@@ -2,6 +2,7 @@ import { Spinner } from "@elves/ui";
 import { type ReactNode, useContext } from "react";
 import { MarkdownView, type RemoteImageAssetLike, type RemoteVideoAssetLike } from "../../engines/markdown";
 import { session as protocolSession } from "../../protocol/core/state";
+import { useStreamPacedText } from "../../stores/streamPacerStore";
 import { useThreadLiveStore } from "../../stores/threadLiveStore";
 import { type ActivityExtraBodyEntry, parseReconnectingStatusItem } from "../workspaceViewProjectors";
 import { ActivityGroup } from "./ActivityGroup";
@@ -33,60 +34,73 @@ import {
 export { MessageVersionPager, QuestionRepliesContent, UserInlineSkillsStrip, buildMessageRowProps, parseQuestionReplyEntries, resolveSubagentCardState };
 export type { MessageRowProps, ParsedQuestionReplyEntries };
 
+function CommentaryMarkdownEntry({
+  entry,
+  props,
+}: {
+  readonly entry: Extract<ActivityExtraBodyEntry, { readonly kind: "commentary" }>;
+  readonly props: MessageRowProps;
+}) {
+  const pacerKey = props.pane.threadId && entry.id ? `${props.pane.threadId}:${entry.id}` : null;
+  const pacedText = useStreamPacedText(pacerKey, entry.text || "", entry.streaming === true);
+  const renderedText = entry.streaming === true ? pacedText : entry.text;
+  return (
+    <article
+      data-message-id={entry.id}
+      data-item-id={entry.id}
+      data-message-role="assistant"
+      data-in-activity="true"
+      // 按 v0.1.3 基线还原（UIP-0127、UIP-0128 / items.js:144, message-actions.js:49 & style.css:2195）：
+      // 活动组内过程说明紧凑排布（padding 4px 0 12px、1rem、1.625 行高、var(--text)）且不挂载底部操作栏（桌面与手机共用）。
+      className="message agent-message commentary min-w-0 w-full pt-1 pb-3 text-[1rem] leading-[1.625] text-fg [overflow-wrap:anywhere] select-text"
+    >
+      <div className="markdown min-w-0 w-full [overflow-wrap:anywhere] leading-[1.625] select-text">
+        <MarkdownView
+          text={renderedText}
+          streaming={entry.streaming === true}
+          remoteImages={entry.remoteImages as readonly RemoteImageAssetLike[] | undefined}
+          remoteVideos={entry.remoteVideos as readonly RemoteVideoAssetLike[] | undefined}
+          onPreviewMedia={props.onPreviewMarkdownMedia}
+          retryOwnerKey={props.retryOwnerKey}
+          mediaReadVersion={props.mediaReadVersion}
+          onRetryMedia={
+            props.onRetryMedia
+              ? (source, alt) => {
+                  const remoteList = entry.remoteImages as readonly RemoteImageAssetLike[] | undefined;
+                  const matched = remoteList?.find(asset => asset.url === source || asset.source === source);
+                  const targetAsset: TranscriptMediaAsset & { readonly source?: string } = {
+                    id: matched?.source || source,
+                    kind: "image",
+                    url: matched?.url || source,
+                    alt: alt || "图片附件",
+                    ...(matched?.source ? { source: matched.source } : {}),
+                  };
+                  return props.onRetryMedia!(targetAsset, { ...props.item, id: entry.id });
+                }
+              : undefined
+          }
+          onCopyImageStatus={props.onCopyImageStatus}
+          onOpenFileLink={props.onOpenFileLink}
+          onOpenBrowser={props.onOpenBrowser}
+          getFileMenuOptions={props.getFileMenuOptions}
+          openFileContextMenu={props.openFileContextMenu}
+          prefetchFileContextMenu={props.prefetchFileContextMenu}
+          verifyImplicitFileRefs={props.verifyImplicitFileRefs}
+          resolveImplicitFileRef={props.resolveImplicitFileRef}
+          probeImplicitFileRefs={props.probeImplicitFileRefs}
+          implicitFileRefOwnerKey={props.implicitFileRefOwnerKey}
+          onCopyCode={props.onCopyCode}
+          renderMermaidBlock={props.renderMermaidBlock}
+          onMermaidModeToggle={props.onToggleActivity}
+        />
+      </div>
+    </article>
+  );
+}
+
 function renderActivityExtraEntry(entry: ActivityExtraBodyEntry, props: MessageRowProps): ReactNode {
   if (entry.kind === "commentary") {
-    return (
-      <article
-        data-message-id={entry.id}
-        data-item-id={entry.id}
-        data-message-role="assistant"
-        data-in-activity="true"
-        // 按 v0.1.3 基线还原（UIP-0127、UIP-0128 / items.js:144, message-actions.js:49 & style.css:2195）：
-        // 活动组内过程说明紧凑排布（padding 4px 0 12px、1rem、1.625 行高、var(--text)）且不挂载底部操作栏（桌面与手机共用）。
-        className="message agent-message commentary min-w-0 w-full pt-1 pb-3 text-[1rem] leading-[1.625] text-fg [overflow-wrap:anywhere] select-text"
-      >
-        <div className="markdown min-w-0 w-full [overflow-wrap:anywhere] leading-[1.625] select-text">
-          <MarkdownView
-            text={entry.text}
-            streaming={entry.streaming === true}
-            remoteImages={entry.remoteImages as readonly RemoteImageAssetLike[] | undefined}
-            remoteVideos={entry.remoteVideos as readonly RemoteVideoAssetLike[] | undefined}
-            onPreviewMedia={props.onPreviewMarkdownMedia}
-            retryOwnerKey={props.retryOwnerKey}
-            mediaReadVersion={props.mediaReadVersion}
-            onRetryMedia={
-              props.onRetryMedia
-                ? (source, alt) => {
-                    const remoteList = entry.remoteImages as readonly RemoteImageAssetLike[] | undefined;
-                    const matched = remoteList?.find(asset => asset.url === source || asset.source === source);
-                    const targetAsset: TranscriptMediaAsset & { readonly source?: string } = {
-                      id: matched?.source || source,
-                      kind: "image",
-                      url: matched?.url || source,
-                      alt: alt || "图片附件",
-                      ...(matched?.source ? { source: matched.source } : {}),
-                    };
-                    return props.onRetryMedia!(targetAsset, { ...props.item, id: entry.id });
-                  }
-                : undefined
-            }
-            onCopyImageStatus={props.onCopyImageStatus}
-            onOpenFileLink={props.onOpenFileLink}
-            onOpenBrowser={props.onOpenBrowser}
-            getFileMenuOptions={props.getFileMenuOptions}
-            openFileContextMenu={props.openFileContextMenu}
-            prefetchFileContextMenu={props.prefetchFileContextMenu}
-            verifyImplicitFileRefs={props.verifyImplicitFileRefs}
-            resolveImplicitFileRef={props.resolveImplicitFileRef}
-            probeImplicitFileRefs={props.probeImplicitFileRefs}
-            implicitFileRefOwnerKey={props.implicitFileRefOwnerKey}
-            onCopyCode={props.onCopyCode}
-            renderMermaidBlock={props.renderMermaidBlock}
-            onMermaidModeToggle={props.onToggleActivity}
-          />
-        </div>
-      </article>
-    );
+    return <CommentaryMarkdownEntry entry={entry} props={props} />;
   }
   if (entry.kind === "subagent") {
     const resolved = resolveRowSubagentCardState(entry.subagent, props);
@@ -133,6 +147,9 @@ function renderRowActivityGroup(props: MessageRowProps, fallbackGroupId: string)
         compacting={props.compacting === true}
         deferWorkingBelow={item.activityDeferWorkingBelow === true}
         historyLoad={item.activityHistoryLoad ?? null}
+        anyHistoryLoading={props.anyHistoryLoading === true}
+        isLoadingOlder={props.isLoadingOlder === true}
+        loadingTurnId={props.loadingTurnId ?? ""}
         onLoadTurnHistory={props.onLoadOlderTurnItems}
         onToggleOpen={props.onToggleActivity}
         renderExtraEntry={entry => renderActivityExtraEntry(entry, props)}

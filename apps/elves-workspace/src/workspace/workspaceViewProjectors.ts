@@ -3551,7 +3551,7 @@ function projectApprovalDockEntry(entry: ReceiptApprovalEntry, arrivalIndex: num
         readNonEmptyString(p.toolName) ??
         readNonEmptyString(p.reason) ??
         entry.serverName ??
-        "请求执行权限");
+        "");
   // 按 6072e9be6 恢复（LP-0459）：旧位置 assets/harness/features/approvals.js:693-708；
   // Codex 权限请求 item/permissions/requestApproval 仅开放「仅本轮授予」与「拒绝」，不开放本会话允许。
   const availableDecisions = isPermissionMethod
@@ -3755,18 +3755,22 @@ function projectQuestionDockEntry(entry: ReceiptQuestionEntry, base: DockQuestio
 
 export function projectDockEntries(approvalsRaw: readonly ReceiptApprovalEntry[], questionsRaw: readonly ReceiptQuestionEntry[]) {
   type TaggedEntry =
-    | { readonly kind: "approval"; readonly entry: ReceiptApprovalEntry; readonly ts: number; readonly seq: number }
-    | { readonly kind: "question"; readonly entry: ReceiptQuestionEntry; readonly ts: number; readonly seq: number };
+    | { readonly kind: "approval"; readonly entry: ReceiptApprovalEntry; readonly arrival: number; readonly ts: number; readonly seq: number }
+    | { readonly kind: "question"; readonly entry: ReceiptQuestionEntry; readonly arrival: number; readonly ts: number; readonly seq: number };
+  // 按 6072e9be6 恢复（LP-0442）：优先按 receiptStore 记录的原始 requests 到达序号 arrivalIndex 排序，避免审批强行排在更早到达的问答之前。
+  const hasExplicitArrival = approvalsRaw.some(e => typeof e.arrivalIndex === "number") || questionsRaw.some(e => typeof e.arrivalIndex === "number");
   const combined: TaggedEntry[] = [
     ...approvalsRaw.map((entry, idx) => ({
       kind: "approval" as const,
       entry,
+      arrival: typeof entry.arrivalIndex === "number" ? entry.arrivalIndex : Number.MAX_SAFE_INTEGER,
       ts: typeof (entry as unknown as { updatedAt?: unknown }).updatedAt === "number" ? (entry as unknown as { updatedAt: number }).updatedAt : idx,
       seq: idx,
     })),
     ...questionsRaw.map((entry, idx) => ({
       kind: "question" as const,
       entry,
+      arrival: typeof entry.arrivalIndex === "number" ? entry.arrivalIndex : Number.MAX_SAFE_INTEGER,
       ts:
         typeof (entry as unknown as { updatedAt?: unknown }).updatedAt === "number"
           ? (entry as unknown as { updatedAt: number }).updatedAt
@@ -3774,7 +3778,7 @@ export function projectDockEntries(approvalsRaw: readonly ReceiptApprovalEntry[]
       seq: approvalsRaw.length + idx,
     })),
   ];
-  combined.sort((a, b) => a.ts - b.ts || a.seq - b.seq);
+  combined.sort((a, b) => (hasExplicitArrival ? a.arrival - b.arrival : 0) || a.ts - b.ts || a.seq - b.seq);
   const arrivalIndexById = new Map<string, number>();
   const dockRequestOrder: string[] = [];
   combined.forEach((item, idx) => {
@@ -4070,11 +4074,31 @@ export function projectSidebarData(sidebar: SidebarState | null): {
   }));
   const pinned: SidebarThreadEntry[] = ((sidebar?.pinned ?? []) as SidebarThreadEntry[]).map(t => ({ ...t, pinned: true }));
   const recent: SidebarThreadEntry[] = ((sidebar?.threads ?? []) as SidebarThreadEntry[]).map(t => (pinnedIds.has(t.id) ? { ...t, pinned: true } : t));
+  // 按 6072e9be6 恢复（LP-0490）：新建会话项目列表必须透传原始 id、name、cwd、roots 与 synthetic，
+  // 交由 buildNewChatProjectSelectOptions / buildWorkspaceProjectOptions 过滤无效空 id 与 synthetic 历史目录、空名兜底 id 并拼接重名 roots 副标题。
+  const projects: NewChatProjectOption[] = (sidebar?.projects ?? []).map(p => {
+    const raw = p as {
+      readonly id?: string;
+      readonly name?: string;
+      readonly path?: string;
+      readonly cwd?: string;
+      readonly roots?: readonly string[];
+      readonly synthetic?: boolean;
+    };
+    return {
+      id: raw.id ?? "",
+      name: raw.name ?? "",
+      path: raw.path ?? raw.cwd,
+      cwd: raw.cwd,
+      ...(Array.isArray(raw.roots) ? { roots: raw.roots } : {}),
+      ...(raw.synthetic === true ? { synthetic: true } : {}),
+    };
+  });
   return {
     groups,
     recent,
     pinned,
-    projects: groups.map(g => ({ id: g.id, name: g.name ?? g.id, path: g.path })),
+    projects,
   };
 }
 

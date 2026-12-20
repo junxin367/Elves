@@ -340,6 +340,22 @@ export function useComposerAutocomplete(params: {
     setAutocompleteIndex(0);
   }, []);
 
+  // 按 6072e9be6 恢复（LP-0107）：应用提示词优化或二次点击恢复原文后清除旧 Esc 斜杠抑制，使光标聚焦到末尾时重新可触发斜杠菜单。
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onOptApplied = (rawEvent: Event) => {
+      const detail = (rawEvent as CustomEvent<{ readonly text?: string }>).detail;
+      resetSlashSuppression();
+      if (typeof detail?.text === "string") {
+        setCaretPos(detail.text.length);
+      }
+    };
+    window.addEventListener("elves:prompt-optimization-applied", onOptApplied);
+    return () => {
+      window.removeEventListener("elves:prompt-optimization-applied", onOptApplied);
+    };
+  }, [resetSlashSuppression]);
+
   const setEscapedSlash = useCallback(
     (entry: EscapedMenuSuppressionEntry | null) => {
       if (!entry) {

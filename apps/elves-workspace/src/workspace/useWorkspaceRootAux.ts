@@ -244,6 +244,8 @@ export interface WorkspaceRootAuxParams {
   readonly threadMissingChecking?: boolean;
   readonly onReloadThread?: (threadId: string) => Promise<unknown>;
   readonly composerEditorHandleRef?: MutableRefObject<PromptEditorHandle | null>;
+  readonly isDraftRebinding?: () => boolean;
+  readonly draftRebindSeq?: number;
   readonly onExpandComposerForQuote?: (opts?: { readonly expandApproval?: boolean }) => void;
 }
 
@@ -448,6 +450,7 @@ function mapSkillCatalogToSlashItems(skills: readonly SkillCatalogEntry[], fallb
       name: skill.name,
       displayName: typeof skill.displayName === "string" && skill.displayName.trim() ? skill.displayName.trim() : undefined,
       description: typeof skill.description === "string" ? skill.description : "",
+      argumentHint: typeof skill.argumentHint === "string" && skill.argumentHint.trim() ? skill.argumentHint.trim() : undefined,
       path: skill.path,
       backend: skill.backend === "codex" || skill.backend === "claude" || skill.backend === "antigravity" ? skill.backend : fallbackBackend,
     }));
@@ -4429,6 +4432,7 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
     authScope,
     authenticated,
     composerEditorHandleRef,
+    isDraftRebinding: params.isDraftRebinding,
     creating,
     selectedThreadId,
     editingQueuedId,
@@ -4444,6 +4448,7 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
   promptOptContextRef.current = {
     authenticated,
     composerEditorHandleRef,
+    isDraftRebinding: params.isDraftRebinding,
     authScope,
     creating,
     selectedThreadId,
@@ -4474,6 +4479,10 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
           promptElement: promptOptContextRef.current.composerEditorHandleRef?.current ?? getMainConversationPane()?.refs?.prompt ?? null,
         }),
       onAfterApplied: ({ focus }) => {
+        // 按 6072e9be6 恢复（LP-0107）：应用优化或恢复原文后广播通知输入区清除旧斜杠抑制状态。
+        if (typeof window !== "undefined" && typeof CustomEvent === "function") {
+          window.dispatchEvent(new CustomEvent("elves:prompt-optimization-applied", { detail: { text: promptOptContextRef.current.draft.text } }));
+        }
         if (!focus) return;
         const editor = promptOptContextRef.current.composerEditorHandleRef?.current;
         if (editor && typeof editor.focus === "function") {
@@ -4483,6 +4492,7 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
       getOwnerScope: () => promptOptContextRef.current.authScope,
       getActiveDraftKey: () => (promptOptContextRef.current.creating ? NEW_CHAT_DRAFT_KEY : (promptOptContextRef.current.selectedThreadId ?? null)),
       getActiveQueuedEditId: () => promptOptContextRef.current.editingQueuedId,
+      isRebinding: () => promptOptContextRef.current.isDraftRebinding?.() === true,
       canOptimize: () => promptOptContextRef.current.supported && !promptOptContextRef.current.readOnly,
       // 按 6072e9be6 恢复（LP-0246）：旧位置 assets/harness/features/composer/session-send-controller.js:906-921；
       // 发起优化时携带当前会话最近一轮完整问答作为 recentContext，新建会话传 null。
@@ -4510,6 +4520,19 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
         await cur.composer.saveDraft(targetId, cur.draft as unknown as ComposerDraftPayload);
       },
       applyActiveDraft: next => {
+        // 按 6072e9be6 恢复（LP-0107 / LP-0507）：同步更新 promptOptContextRef.current.draft，
+        // 避免同帧紧随其后的 registry.notifyHosts() 在 React 重渲染前读到旧文本将 optimized 状态误判改稿并重置为 idle。
+        const mergedDraft = {
+          ...promptOptContextRef.current.draft,
+          text: next.text,
+          skills: next.skills,
+          fileMentions: next.fileMentions,
+          inlineQuotes: next.inlineQuotes,
+        };
+        promptOptContextRef.current = {
+          ...promptOptContextRef.current,
+          draft: mergedDraft,
+        };
         promptOptContextRef.current.updateDraft(prev => ({
           ...prev,
           text: next.text,
@@ -4590,6 +4613,7 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
     draft.skills,
     draft.text,
     editingQueuedId,
+    params.draftRebindSeq,
     readOnly,
     selectedThreadId,
   ]);
@@ -6307,7 +6331,8 @@ export function insertWorkspaceFileMentionFromMenu({
     res = rawResult && typeof rawResult === "object" ? rawResult : { ok: true, path: relPath, isDir };
   } else if (updateDraft) {
     if (readOnly) {
-      res = { ok: false, error: "当前会话为只读，无法编辑输入框。" };
+      // 对齐 6072e9be6 composer-quotes-mentions.js:194（LP-0475）：只读或不可编辑会话统一返回「当前会话暂不可插入文件提及」。
+      res = { ok: false, error: "当前会话暂不可插入文件提及" };
     } else {
       let duplicated = false;
       updateDraft(prev => {

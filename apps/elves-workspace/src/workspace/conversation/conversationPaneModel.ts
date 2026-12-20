@@ -158,8 +158,8 @@ export function createComposerScrollController({
 }
 
 /**
- * 按 6072e9be6 恢复（LP-0592）：旧位置 assets/harness/features/conversation/history-view.js:454-522 & windowed-transcript.js:387-750
- * 收集需要虚拟滚动 Pin 保活的条目 ID：正在行内编辑、流式活跃（含 activeTurnId / passiveActiveTurnId）与跳转高亮锚点。
+ * 按 6072e9be6 恢复（LP-0592 / LP-0294）：旧位置 assets/harness/features/conversation/history-view.js:454-522 & windowed-transcript.js:387-750
+ * 收集需要虚拟滚动 Pin 保活的条目 ID：正在行内编辑、流式活跃（含 activeTurnId / passiveActiveTurnId / turn.status==="inProgress"）与跳转高亮锚点。
  */
 export function collectConversationPinnedItemIds({
   items,
@@ -167,17 +167,26 @@ export function collectConversationPinnedItemIds({
   highlightedMessageId,
   activeTurnId,
   passiveActiveTurnId,
+  turns,
 }: {
   readonly items: readonly TranscriptItem[];
   readonly editingMessageId?: string | null;
   readonly highlightedMessageId?: string | null;
   readonly activeTurnId?: string | null;
   readonly passiveActiveTurnId?: string | null;
+  readonly turns?: readonly { readonly id?: string; readonly status?: unknown }[];
 }): readonly string[] {
   const pinned = new Set<string>();
   const pinnedTurns = new Set<string>();
   if (activeTurnId) pinnedTurns.add(activeTurnId);
   if (passiveActiveTurnId) pinnedTurns.add(passiveActiveTurnId);
+  if (Array.isArray(turns)) {
+    for (const turn of turns) {
+      if (typeof turn?.id === "string" && turn.id && turn.status === "inProgress") {
+        pinnedTurns.add(turn.id);
+      }
+    }
+  }
   if (editingMessageId) {
     pinned.add(editingMessageId);
     const editingItem = items.find(it => it.id === editingMessageId);
@@ -186,12 +195,14 @@ export function collectConversationPinnedItemIds({
   if (highlightedMessageId) {
     pinned.add(highlightedMessageId);
   }
+  // 两遍扫描：先汇总带 streaming/activityRunning 标记的所属轮次，再统一保活整轮全部条目（含前置 userMessage）。
   for (const item of items) {
     if (item.streaming === true || item.activityRunning === true) {
       pinned.add(item.id);
       if (item.turnId) pinnedTurns.add(item.turnId);
-      continue;
     }
+  }
+  for (const item of items) {
     if (item.turnId && pinnedTurns.has(item.turnId)) {
       pinned.add(item.id);
     }

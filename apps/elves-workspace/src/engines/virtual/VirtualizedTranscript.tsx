@@ -683,6 +683,7 @@ function useTranscriptVirtualizer<T extends TranscriptRowItem>({
   runtimeItemsRef,
   pinnedItemIdsRef,
   selectionPinnedRangeRef,
+  selectionPinTick,
   controller,
   anchorExecutor,
 }: {
@@ -697,6 +698,7 @@ function useTranscriptVirtualizer<T extends TranscriptRowItem>({
   readonly runtimeItemsRef: RefObject<readonly T[]>;
   readonly pinnedItemIdsRef: RefObject<ReadonlySet<string>>;
   readonly selectionPinnedRangeRef: RefObject<SelectionPinnedIndexRange | null>;
+  readonly selectionPinTick: number;
   readonly controller: ScrollAnchorController;
   readonly anchorExecutor: TranscriptAnchorExecutor;
 }) {
@@ -737,9 +739,11 @@ function useTranscriptVirtualizer<T extends TranscriptRowItem>({
     [controller, scrollContainerRef],
   );
 
-  // 按 6072e9be6 恢复（LP-0592 / LP-0160）：保活当前阅读锚点、正在行内编辑、流式活跃、跳转锚点与跨轮划词选区行
+  // 按 6072e9be6 恢复（LP-0592 / LP-0160）：保活当前阅读锚点、正在行内编辑、流式活跃、跳转锚点与跨轮划词选区行；
+  // 依赖 selectionPinTick 更新 rangeExtractor 引用，确保选区释放后 TanStack Virtual 立即重算并回收卸载离屏轮次。
   const rangeExtractor = useCallback(
     (range: Parameters<typeof defaultRangeExtractor>[0]) => {
+      void selectionPinTick;
       const indices = defaultRangeExtractor(range);
       const currentItems = runtimeItemsRef.current;
       const pinnedIndices: number[] = [];
@@ -764,7 +768,7 @@ function useTranscriptVirtualizer<T extends TranscriptRowItem>({
         totalCount: currentItems.length,
       });
     },
-    [anchorExecutor, controller, pinnedItemIdsRef, runtimeItemsRef, selectionPinnedRangeRef],
+    [anchorExecutor, controller, pinnedItemIdsRef, runtimeItemsRef, selectionPinTick, selectionPinnedRangeRef],
   );
 
   const virtualizer = useVirtualizer({
@@ -1042,7 +1046,7 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
   );
   const [anchorState, setAnchorState] = useState<ScrollAnchorState>(() => controller.getState());
   const selectionPinnedRangeRef = useRef<SelectionPinnedIndexRange | null>(null);
-  const [, setSelectionPinTick] = useState(0);
+  const [selectionPinTick, setSelectionPinTick] = useState(0);
 
   const prevAutoFollowRef = useRef<boolean>(anchorState.autoFollow);
   const prevSessionKeyRef = useRef<string | null>(sessionKey);
@@ -1154,6 +1158,7 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
     runtimeItemsRef,
     pinnedItemIdsRef,
     selectionPinnedRangeRef,
+    selectionPinTick,
     controller,
     anchorExecutor,
   });

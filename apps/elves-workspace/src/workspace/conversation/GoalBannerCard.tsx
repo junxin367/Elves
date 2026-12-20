@@ -532,7 +532,9 @@ export function GoalBannerCard({
     : displayGoal?.source === "claude" && typeof displayGoal.reason === "string"
       ? displayGoal.reason.trim()
       : "";
-  const recoveryCheckHandler = onCheckReceipt ?? (!compact ? onEdit : undefined);
+  // 按 6072e9be6 恢复（LP-0606 / LP-0386）：主会话无活跃目标但存在待确认编辑回执（pendingRecord）时「核对」优先打开 GoalEditDialog；
+  // 仅存在目标创建恢复（composerRecovery）时继续走 onCheckReceipt 直接查询回执。
+  const recoveryCheckHandler = !compact && !displayGoal && pendingRecord && onEdit ? onEdit : (onCheckReceipt ?? (!compact ? onEdit : undefined));
 
   return (
     <div

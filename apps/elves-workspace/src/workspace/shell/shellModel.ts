@@ -561,6 +561,7 @@ export interface SidebarProjectEntry extends Omit<VirtualSidebarProjectGroup, "t
   readonly id: string;
   readonly projectInstanceIds?: readonly string[];
   readonly roots?: readonly string[];
+  readonly synthetic?: boolean;
   readonly threads?: readonly SidebarThreadEntry[];
 }
 

@@ -78,7 +78,7 @@ export interface ConversationTranscriptStageProps {
     readonly interactions: ReturnType<typeof useConversationPaneInteractions>;
   };
   readonly handlers: {
-    readonly onJumpToMessageWithLock: (messageId: string, entry?: UserMessageNavEntry) => void;
+    readonly onJumpToMessageWithLock: (messageId: string, entry?: UserMessageNavEntry) => boolean;
     readonly onJumpToQuoteSource: (quote: TopQuoteCard) => void;
     readonly onToggleActivity: () => void;
     readonly onTranscriptAreaClick: (event: React.MouseEvent<HTMLDivElement>) => void;
@@ -608,14 +608,19 @@ export function usePaneMediaAndJumpActions({
     [handleJumpToQuoteSource, handleOpenMediaImageWithTrigger, handlePreviewMarkdownMediaWithTrigger, interactions],
   );
 
-  // 按 6072e9be6 恢复（LP-0825）：消息导览与引用跳转前开启编程式导航保护锁，防止近底落点误触发自动跟底与已读上报
+  // 按 6072e9be6 恢复（LP-0825 / LP-0159 / LP-0587）：消息导览与引用跳转前开启编程式导航保护锁，并透传布尔定位结果以驱动目标缺失提示。
   const handleJumpToMessageWithLock = useCallback(
-    (messageId: string, entry?: UserMessageNavEntry) => {
+    (messageId: string, entry?: UserMessageNavEntry): boolean => {
       const host = transcriptHostRef.current;
       const escaped = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(messageId) : messageId.replace(/"/g, '\\"');
       const targetEl = host?.querySelector(`[data-message-id="${escaped}"]`) as HTMLElement | null;
-      beginPaneProgrammaticNavigationToMessage(localScrollAnchorRef.current, host, targetEl as unknown as LocateQuoteDomElement | null, { smooth: true });
-      interactions.handleJumpToMessage(messageId, entry);
+      const isRemoteImmediate = (entry as { readonly loaded?: boolean } | undefined)?.loaded === false;
+      const reducedMotion =
+        typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      beginPaneProgrammaticNavigationToMessage(localScrollAnchorRef.current, host, targetEl as unknown as LocateQuoteDomElement | null, {
+        smooth: !isRemoteImmediate && !reducedMotion,
+      });
+      return interactions.handleJumpToMessage(messageId, entry);
     },
     [interactions, localScrollAnchorRef, transcriptHostRef],
   );

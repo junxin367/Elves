@@ -362,7 +362,13 @@ export function useNavRailRemoteJump({
           onNotice,
         });
         if (outcome.ok) {
-          const jumped = onJumpToMessage(outcome.messageId, { ...entry, messageId: outcome.messageId, turnId: outcome.turnId });
+          // 按 6072e9be6 恢复（LP-0159 / LP-0587）：远端 turnsAround 返回后使用短宏任务等待 React/虚拟列表挂载新轮 DOM
+          // （避免后台/失焦 WebView2 窗口中 requestAnimationFrame 被节流至 1fps 导致定位与缺失提示超时），再执行单次即时（loaded: false -> auto）定位。
+          await new Promise<void>(resolve => setTimeout(resolve, 32));
+          if (abortController.signal.aborted) return;
+          const jumped = onJumpToMessage(outcome.messageId, { ...entry, loaded: false, messageId: outcome.messageId, turnId: outcome.turnId } as Parameters<
+            typeof onJumpToMessage
+          >[1]);
           if (jumped === false) {
             const msg = "目标消息已被删除或回退，无法定位";
             onNotice?.(msg, true);

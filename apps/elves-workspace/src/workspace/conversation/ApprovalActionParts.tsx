@@ -110,7 +110,7 @@ export function summarizeDockRequestShortLabel(entry: DockDeckEntry, fallbackInd
     const rawTitle = resolveQuestionCardTitle(entry.item);
     const brand = rawTitle.replace(/\s*需要你回答.*$/, "").trim();
     const count = entry.item.questions.length;
-    return `${brand || "问答"}${count > 1 ? ` · ${count}题` : ""}`;
+    return `${brand || "Codex"}${count > 1 ? ` · ${count}题` : ""}`;
   }
   if (entry.kind === "elicitation") {
     const rawTitle = (entry.item.title || entry.item.serverName || "").trim();

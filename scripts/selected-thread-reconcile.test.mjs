@@ -403,6 +403,69 @@ test("LP-0493：persistQueuedEdits 处理 sessionStorage 禁用异常（required
       true,
       "finishQueuedMessageEdit 须清理 IndexedDB queue-edit",
     );
+
+    // 4) LP-0493：sidebarController 删除会话触发 onThreadDeleted 内部 persistQueuedEdits 抛错告警时，
+    // 紧随其后的非错误「会话已永久删除」通知不得覆盖该存储告警
+    const sidebarMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/sidebarController.ts");
+    const storesMod = await importWorkspaceModule("apps/elves-workspace/src/stores/index.ts");
+    const sbSession = storesMod.useSessionStore;
+    sbSession.getState().reset();
+    const sbStore = storesMod.createSidebarStore();
+    const sbLive = storesMod.createThreadLiveStore();
+    const sbReceipt = storesMod.createReceiptStore();
+    sbSession.getState().syncFromCoreState({ authenticated: true, connected: true, transportConnected: true, deviceId: "dev-493" });
+    const sbStorage = new Map();
+    Object.defineProperty(globalThis, "sessionStorage", {
+      configurable: true,
+      value: {
+        getItem: k => (sbStorage.has(k) ? sbStorage.get(k) : null),
+        setItem: (k, v) => {
+          if (k === "elves-queue-edits") throw new DOMException("blocked", "SecurityError");
+          sbStorage.set(k, String(v));
+        },
+        removeItem: k => {
+          if (k === "elves-queue-edits") throw new DOMException("blocked", "SecurityError");
+          sbStorage.delete(k);
+        },
+      },
+    });
+    const sbNotices = [];
+    const sbCtrl = sidebarMod.createSidebarController({
+      transport: {
+        action: async () => ({ ok: true, deleted: true, threadId: "t-del-493" }),
+        request: async () => ({ projects: [], recent: [], pinnedThreads: [] }),
+        getAuthScope: () => "scope-493",
+        getAuthEpoch: () => sbReceipt.getState().authEpoch,
+        randomId: () => "rcpt-del-493",
+        isReadOnly: () => false,
+      },
+      sessionStore: sbSession,
+      sidebarStore: sbStore,
+      threadLiveStore: sbLive,
+      receiptStore: sbReceipt,
+      onNotice: (msg, isError = false) => sbNotices.push({ msg, isError }),
+      onThreadDeleted: () => {
+        const delHooks = deletionMod.createWorkspaceThreadDeletionHostHooks({
+          composer: {
+            deleteDraft: async () => {},
+            clearFailedRecoveriesForThread: async () => 0,
+            cancelPromptOptimizationsForThread: () => 0,
+          },
+          getCurrentDeviceId: () => "dev-493",
+          getRecoveryScope: () => "scope-493",
+          getSelectedThreadId: () => "t-del-493",
+          onNotice: (msg, isError = false) => sbNotices.push({ msg, isError }),
+        });
+        delHooks.persistQueuedEdits(false, "t-del-493");
+      },
+    });
+    await sbCtrl.deleteThread({ id: "t-del-493", title: "测试删除" });
+    sbCtrl.dispose();
+    assert.equal(
+      sbNotices.at(-1)?.msg,
+      "无法保存队列编辑草稿，请保持页面打开并完成发送。",
+      "LP-0493：删除会话触发队列编辑存储异常告警时，后续非错误删除成功通知不得同步覆盖该告警",
+    );
   } finally {
     queueState.queuedEdits.clear();
     coreStores.recoveryStore.put = origPut;
@@ -2047,6 +2110,21 @@ test("LP-0600：goalComposerReason 13 条规则、persist/restore/dismissGoalCom
     );
     assert.equal(goalStateMod.goalComposerRecoveries.has("t-goal-ref"), false);
     assert.deepEqual(removedRefs, ["ref-1"]);
+
+    // LP-0600：主会话 Codex 的「+」菜单在旧服务或会话不支持目标时仍保持显示禁用项与原因文案
+    const rulesMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/composer/composer-rules.ts");
+    const legacyGoalItems = rulesMod.resolveComposerAddMenuDescriptors({
+      backend: "codex",
+      capabilities: { canUseGoalAndSchedule: true, canManageAttachments: true },
+      isSidePane: false,
+      goalSupported: false,
+      goalDisabledReason: "当前服务尚不支持创建目标，请更新远程服务；目标草稿会保留",
+      onToggleGoalMode: () => {},
+    });
+    const legacyGoalOpt = legacyGoalItems.find(item => item.id === "goal");
+    assert.ok(legacyGoalOpt, "LP-0600：旧服务不支持 goalComposer 时主会话 Codex「+」菜单仍须显示「目标」项");
+    assert.equal(legacyGoalOpt.disabled, true);
+    assert.match(legacyGoalOpt.description ?? "", /当前服务尚不支持创建目标，请更新远程服务；目标草稿会保留/);
   } finally {
     goalStateMod.goalComposerRecoveries.clear();
     globalThis.sessionStorage = prevStorage;

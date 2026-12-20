@@ -16,7 +16,7 @@ import {
   visibleProjectThreads,
 } from "../../protocol/sidebar/list-state";
 import { sidebarBusy } from "../../protocol/sidebar/actions";
-import { threadDeletionConflict } from "../../protocol/sidebar/thread-deletion";
+import { getQueuedEditPersistErrorSeq, threadDeletionConflict } from "../../protocol/sidebar/thread-deletion";
 import { MAIN_RECEIPT_OWNER_KEY, type ReceiptStoreHook, sideReceiptOwnerKey, useReceiptStore } from "../../stores/receiptStore";
 import { type SidebarProjectGroup, type SidebarState, type SidebarThreadSummary, useSessionStore } from "../../stores/sessionStore";
 import {
@@ -194,6 +194,9 @@ const toSessionSidebarState = (snapshot: RawSidebarResponse): SidebarState => ({
         name: p.name,
         path: p.path,
         cwd: p.cwd,
+        // 按 6072e9be6 恢复（LP-0490）：透传多根路径 roots 与 synthetic 历史目录标记，供新建态项目选择器过滤与重名消歧。
+        ...(Array.isArray(p.roots) ? { roots: p.roots } : {}),
+        ...(typeof p.synthetic === "boolean" ? { synthetic: p.synthetic } : {}),
         pinned: p.pinned,
         instanceId: p.instanceId,
         projectInstanceIds: p.projectInstanceIds,
@@ -1273,9 +1276,15 @@ class SidebarRuntimeController {
           this.syncUnreadBadge(this.latestSnapshot);
           this.persistSidebarDisplaySnapshot(this.latestSnapshot);
         }
+        const persistErrSeqBefore = getQueuedEditPersistErrorSeq();
         this.options.onThreadDeleted?.(threadId, { deviceId, thread: previousThread });
+        const hadQueuedEditStorageError = getQueuedEditPersistErrorSeq() !== persistErrSeqBefore;
         if (!opts.background || opts.followPending) {
           void this.loadSidebar({ cursor: null, fresh: true }).catch(() => {});
+        }
+        // 按 6072e9be6 恢复（LP-0493）：若删除清理队列编辑草稿时触发了存储异常告警，后续普通非错误删除提示不得同步覆盖该告警。
+        if (hadQueuedEditStorageError && !decision.isErrorNotice) {
+          return decision;
         }
       }
     } else if (decision.nextState === "pending" && opts.allowPoll) {

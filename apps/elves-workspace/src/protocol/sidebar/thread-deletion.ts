@@ -64,6 +64,13 @@ const persistGoalComposerRecoveries = () => deletionHostHooks.persistGoalCompose
 const cancelPromptOptimizationsForThread = (...args: any[]) => deletionHostHooks.cancelPromptOptimizationsForThread?.(...args);
 const getRecoveryScope = () => deletionHostHooks.getRecoveryScope?.() ?? deletionHostHooks.recoveryScope ?? null;
 
+let queuedEditPersistErrorSeq = 0;
+
+/** 返回最近一次 persistQueuedEdits 存储异常告警序号，供删除收尾避免以普通成功提示同步覆盖该告警（LP-0493）。 */
+export function getQueuedEditPersistErrorSeq(): number {
+  return queuedEditPersistErrorSeq;
+}
+
 export interface WorkspaceThreadDeletionHostDeps {
   readonly composer: {
     readonly deleteDraft: (threadId: string | null | undefined) => Promise<void>;
@@ -146,6 +153,7 @@ export function createWorkspaceThreadDeletionHostHooks(deps: WorkspaceThreadDele
         }
       } catch {
         if (required) throw new Error("无法保存队列编辑草稿，操作未提交。请允许此网页使用浏览器会话存储。");
+        queuedEditPersistErrorSeq += 1;
         reportNotice("无法保存队列编辑草稿，请保持页面打开并完成发送。", true);
       }
       const targetId = threadIdOverride || deps.getSelectedThreadId() || readMainSessionState().selectedId;

@@ -325,6 +325,9 @@ export interface ActivityGroupProps {
   readonly compacting?: boolean;
   readonly deferWorkingBelow?: boolean;
   readonly historyLoad?: ActivityHistoryLoadMeta | null;
+  readonly anyHistoryLoading?: boolean;
+  readonly isLoadingOlder?: boolean;
+  readonly loadingTurnId?: string;
   readonly onLoadTurnHistory?: (turnId: string, cursor: string) => void | Promise<void>;
   readonly onToggleOpen?: (open: boolean) => void;
   readonly renderExtraEntry?: (entry: ActivityExtraBodyEntry) => ReactNode;

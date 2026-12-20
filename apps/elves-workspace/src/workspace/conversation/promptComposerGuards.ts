@@ -227,6 +227,7 @@ export interface PromptComposerSendControlsInput {
   readonly readOnly?: boolean;
   readonly connected?: boolean;
   readonly deleting?: boolean;
+  readonly instanceDisabled?: boolean;
   readonly pendingReceipt?: boolean;
   readonly attachmentsLoading?: boolean;
 }
@@ -266,6 +267,7 @@ export interface PromptComposerPreSubmitGuardInput {
   readonly readOnly?: boolean;
   readonly connected?: boolean;
   readonly deleting?: boolean;
+  readonly instanceDisabled?: boolean;
   readonly pendingReceipt?: boolean;
   readonly attachmentsLoading?: boolean;
 }
@@ -397,12 +399,14 @@ export function resolvePromptComposerSendControls(input: PromptComposerSendContr
   const blockedState = resolveComposerBlockedState(
     buildComposerGuardSnapshot({
       connected: input.connected !== false,
+      instanceEnabled: input.instanceDisabled !== true,
       readOnly: input.readOnly === true,
       deleting: input.deleting === true,
       creating: false,
       hasThread: true,
       running: Boolean(input.showStopButton),
       compacting: Boolean(input.compacting),
+      goalMode: input.goalMode === true,
       busySending: Boolean(input.sending),
       editingMessage: input.editingMessage === true,
       editingQueued: queuedEditState === "editing",
@@ -433,7 +437,7 @@ export function resolvePromptComposerSendControls(input: PromptComposerSendContr
   const sendTitleOverride =
     blockedBy === "quotes-conflict"
       ? (input.quoteConflictReason ?? "")
-      : blockedBy === "goal"
+      : blockedBy === "goal" || (input.goalMode && Boolean(input.goalReason) && blockedBy === "compacting")
         ? input.goalReason || "当前会话不支持目标模式"
         : blockedBy === "permissions-saving"
           ? "正在保存权限，请稍后发送"

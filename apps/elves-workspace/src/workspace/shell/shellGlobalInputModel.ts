@@ -118,7 +118,8 @@ export function resolveSessionWindowDocumentTitle(sessionTitle: string | null | 
   if (!trimmed || DEFAULT_FALLBACK_WINDOW_TITLES.has(trimmed)) {
     return originalTitle;
   }
-  return trimmed;
+  // 对齐 6072e9be6 side-panel.js:34 与 WorkspaceRootApp：统一带「 · Elves」后缀，避免父子双写竞态覆写掉后缀。（LP-0016 / LP-0685）
+  return trimmed.endsWith(" · Elves") ? trimmed : `${trimmed} · Elves`;
 }
 
 /**

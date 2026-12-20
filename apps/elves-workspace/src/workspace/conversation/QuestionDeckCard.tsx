@@ -41,6 +41,7 @@ export interface QuestionDeckCardProps {
   readonly deckEntries?: readonly DockDeckEntry[];
   readonly activeDeckIndex?: number;
   readonly onSelectDeckRequest?: (id: string) => void;
+  readonly hideMultiStrip?: boolean;
   readonly backgroundApprovalCount: number;
   readonly onCollapse: () => void;
   readonly onSubmit?: (payload: QuestionSubmissionPayload) => void;
@@ -395,6 +396,7 @@ export function QuestionDeckCard({
   deckEntries,
   activeDeckIndex,
   onSelectDeckRequest,
+  hideMultiStrip = false,
   backgroundApprovalCount,
   onCollapse,
   onSubmit,
@@ -603,6 +605,7 @@ export function QuestionDeckCard({
         deckEntries={deckEntries}
         activeDeckIndex={activeDeckIndex}
         onSelectDeckRequest={onSelectDeckRequest}
+        hideMultiStrip={hideMultiStrip}
         allQuestions={allQuestions}
         activeRequestIndex={activeRequestIndex}
         questionRequest={questionRequest}

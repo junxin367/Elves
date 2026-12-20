@@ -5,6 +5,7 @@ import { selectThreadTokenUsageVersion } from "../../stores/threadLiveStore";
 import type { ComposerMetricsSnapshot } from "../conversation/composerFooterHelpers";
 import type { ConversationDockStageOptionalExtras } from "../conversation/ConversationDockStage";
 import {
+  type ActiveGoalSnapshot,
   type ApprovalDockMode,
   type ConversationBackend,
   ConversationPane,
@@ -27,7 +28,14 @@ import {
   formatPromptOptimizationFailureNotice,
   useExternalOwnershipActions,
 } from "../useWorkspaceRootAux";
-import { EMPTY_COMPOSER_DRAFT, projectDockEntries, projectPendingReceipts, projectQueuedMessages, projectTurnsToTranscript } from "../workspaceViewProjectors";
+import {
+  EMPTY_COMPOSER_DRAFT,
+  projectDockEntries,
+  projectPendingReceipts,
+  projectQueuedMessages,
+  projectTurnsToTranscript,
+  resolveApprovalsAllowed,
+} from "../workspaceViewProjectors";
 import {
   type SideSessionViewProps,
   buildSideTabStateSyncPayload,
@@ -41,6 +49,7 @@ import {
   resolveSideQueuePanelProps,
   selectSideRecallableQueuedMessage,
   shouldAutoMarkSidePaneRead,
+  useSideFailedRecoveries,
   useSidePanePresenceAndFocus,
   useSidePromptOptimization,
   useSideSessionDraft,
@@ -210,6 +219,8 @@ function useSideSessionRuntime(params: {
         paneKind: "side",
         paneId,
         initialThreadId: threadId || null,
+        // 按 6072e9be6 恢复（LP-0552）：向侧边控制器透传真实 ephemeral 标记，持久侧边 410 进入 missing_error 占位态而非 SIDE_EXPIRED。
+        ephemeral: isEphemeral,
         capabilityOverrides: { readOnly: isReadOnly },
         // 按 6072e9be6 恢复（LP-0028）：旧位置 assets/harness/features/messages/user-content.js:363,407；
         // 侧边控制器内部已读上报按当前侧边面板所属后端独立判活，且成功后同步清除侧边标签未读状态。
@@ -559,6 +570,9 @@ function useSideSessionProjections(params: {
   const { paneId, threadId, meta, threadSlice, receiptOwner, authState, approval, runtime } = params;
   const { backend, instanceId, isEphemeral, isReadOnly, threadCwd } = meta;
   const isMissing = runtime.missingState.missing || runtime.missingState.checking;
+  // 按 6072e9be6 恢复（LP-0242）：侧边会话审批权限严格按侧边会话自身后端独立判定，不借用主会话权限。
+  const sideCanApprove =
+    !isReadOnly && !isMissing && resolveApprovalsAllowed(threadSlice?.thread ?? { id: threadId, backend }, { session: authState.sessionSnapshot ?? null });
   const pane = useMemo(
     () =>
       createConversationPaneIdentity({
@@ -567,11 +581,11 @@ function useSideSessionProjections(params: {
         threadId: threadId || null,
         backend,
         instanceId,
-        // 按 6072e9be6 恢复（LP-0121 / LP-0085）：旧位置 scripts/conversation-pane-dom.test.mjs:618,745
-        // 持久侧边（ephemeral: false）开放目标模式能力，临时侧边（ephemeral: true）保持禁用；缺失/重查期间同步锁定为只读。
-        capabilityOverrides: { readOnly: isReadOnly || isMissing, canUseGoalAndSchedule: !isEphemeral },
+        // 按 6072e9be6 恢复（LP-0121 / LP-0085 / LP-0242）：旧位置 scripts/conversation-pane-dom.test.mjs:618,745
+        // 持久侧边（ephemeral: false）开放目标模式能力，临时侧边（ephemeral: true）保持禁用；缺失/重查期间同步锁定为只读；审批按本面板后端独立判定。
+        capabilityOverrides: { readOnly: isReadOnly || isMissing, canUseGoalAndSchedule: !isEphemeral, canApprove: sideCanApprove },
       }),
-    [backend, instanceId, isEphemeral, isMissing, isReadOnly, paneId, threadId],
+    [backend, instanceId, isEphemeral, isMissing, isReadOnly, paneId, sideCanApprove, threadId],
   );
   const items = useMemo(
     () => projectTurnsToTranscript(threadSlice?.turns, { backend, sessionPlan: threadSlice?.sessionPlan, cwd: threadCwd }),
@@ -745,10 +759,53 @@ export function SideSessionView(props: SideSessionViewProps) {
     onOpenFile,
   });
 
+  const sideFailedRecoveryItems = useSideFailedRecoveries({
+    composer,
+    threadId,
+    authScope: authState.authScope,
+    readOnly: meta.isReadOnly,
+    sending: receiptOwner?.activities.sending === true,
+    busy: receiptOwner?.activities.busy === true,
+    hasPending: pendingReceipts.length > 0,
+    currentDraft: runtime.draft,
+    onApplyDraft: nextDraft => runtime.updateDraft(() => nextDraft),
+    onNotice,
+  });
+  const combinedSidePendingReceipts = useMemo(
+    () => (sideFailedRecoveryItems.length > 0 ? [...pendingReceipts, ...sideFailedRecoveryItems] : pendingReceipts),
+    [pendingReceipts, sideFailedRecoveryItems],
+  );
+  const resolvedHistoryError = runtime.errorMessage || (threadSlice?.historyError ? threadSlice.historyError : null);
+  const resolvedHistoryErrorCode = runtime.errorCode || (threadSlice?.historyErrorCode ? threadSlice.historyErrorCode : null);
+
+  // 按 6072e9be6 恢复（LP-0122 / LP-0605）：解析侧边会话目标与线程级能力，供顶部紧凑目标条展示 AGY 只读卡与 Codex/Claude 停止按钮。
+  const sideActiveGoal = useMemo<ActiveGoalSnapshot | null>(() => {
+    const rawGoal = rawThread?.goal;
+    if (!rawGoal || typeof rawGoal !== "object" || Array.isArray(rawGoal)) return null;
+    const rec = rawGoal as Record<string, unknown>;
+    const objective = typeof rec.objective === "string" ? rec.objective.trim() : "";
+    const rawStatus = typeof rec.status === "string" ? rec.status.trim() : "";
+    if (!objective || !rawStatus || rawStatus === "complete" || rawStatus === "completed") return null;
+    const mappedStatus = (rawStatus === "active" ? "running" : rawStatus) as ActiveGoalSnapshot["status"];
+    return {
+      ...(rec as unknown as ActiveGoalSnapshot),
+      prompt: objective,
+      status: mappedStatus,
+    };
+  }, [rawThread?.goal]);
+  const sideThreadCapabilities = useMemo<Readonly<Record<string, boolean | undefined>> | null>(() => {
+    const caps = rawThread?.capabilities;
+    if (!caps || typeof caps !== "object" || Array.isArray(caps)) return null;
+    return caps as Readonly<Record<string, boolean | undefined>>;
+  }, [rawThread?.capabilities]);
+
   return (
     <SideConversationPane
       pane={pane}
       items={items}
+      activeGoal={sideActiveGoal}
+      threadCapabilities={sideThreadCapabilities}
+      onReloadGoal={() => void runtime.loadSideThread(true)}
       scrollAnchorRef={scrollAnchorRef}
       windowMode={threadSlice?.windowMode ?? "live_tail"}
       onReturnToLatest={() => void runtime.sideController.returnToLiveTail(threadId)}
@@ -759,9 +816,12 @@ export function SideSessionView(props: SideSessionViewProps) {
       sending={receiptOwner?.activities.sending === true}
       hasOlderItems={threadSlice?.hasOlder === true}
       onAtTopLoadOlder={() => (threadId ? runtime.sideController.loadOlderHistory(threadId).then(() => undefined) : undefined)}
+      onLoadOlderTurnItems={(turnId, cursor) =>
+        threadId ? runtime.sideController.loadOlderTurnItems(threadId, turnId, cursor).then(() => undefined) : undefined
+      }
       historyLoading={runtime.loading && items.length === 0}
-      historyError={items.length === 0 ? runtime.errorMessage : null}
-      historyErrorCode={items.length === 0 ? runtime.errorCode : null}
+      historyError={items.length === 0 ? resolvedHistoryError : null}
+      historyErrorCode={items.length === 0 ? resolvedHistoryErrorCode : null}
       onRetryHistory={() => void runtime.loadSideThread(true)}
       missingThreadError={items.length === 0 && runtime.missingState.missing ? runtime.missingState.reason : null}
       missingThreadChecking={runtime.missingState.checking}
@@ -806,7 +866,7 @@ export function SideSessionView(props: SideSessionViewProps) {
       externalWriterReleasing={sideOwnership.releasing}
       onRetryExternalWriter={sideOwnership.onRetry}
       onReleaseExternalWriter={sideOwnership.onRelease}
-      pendingReceipts={pendingReceipts}
+      pendingReceipts={combinedSidePendingReceipts}
       onCheckPendingReceipt={r => void composer.pollPendingReceipt(ownerKey, r.id, { threadId })}
       onGiveUpPendingReceipt={() => void composer.abandonPendingReceipt(ownerKey)}
       composerMetrics={composerMetrics}

@@ -27,6 +27,8 @@ export interface SidebarProjectGroup {
   name?: string;
   path?: string;
   cwd?: string;
+  roots?: readonly string[];
+  synthetic?: boolean;
   threads?: ReadonlyArray<SidebarThreadSummary>;
 }
 

@@ -1369,6 +1369,57 @@ test("[LP-0522] 失败输入恢复横幅文案、恢复输入/覆盖确认/忽�
     true,
     "sessionRecovery 恢复到输入框后须继续保留直至成功发送",
   );
+
+  // 4) 侧边会话 SideSessionView 必须同样接入失败输入恢复横幅（listFailedRecoveries + restoreFailedRecoveryToDraft）
+  const sideViewSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionView.tsx"), "utf8");
+  const sidePartsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionViewParts.tsx"), "utf8");
+  const sideCombinedSrc = `${sideViewSrc}\n${sidePartsSrc}`;
+  assert.match(sideCombinedSrc, /listFailedRecoveries/, "侧边会话必须订阅并加载 composer.listFailedRecoveries 渲染失败恢复横幅");
+  assert.match(sideCombinedSrc, /restoreFailedRecoveryToDraft/, "侧边会话恢复输入必须走 composer.restoreFailedRecoveryToDraft（含覆盖当前草稿确认）");
+  assert.match(sideCombinedSrc, /failed_recovery/, "侧边会话必须将失败输入恢复条目拼入 pendingReceipts 渲染 [data-role=failed-recovery-row]");
+});
+
+test("[LP-0561] remote/resync 携带 recoveryCurrent 遇 503 sessionStoreSyncing 必须写入 historyError 与 historyErrorCode 而非早退吞错", async () => {
+  const convMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/conversationController.ts");
+  const liveMod = await importWorkspaceModule("apps/elves-workspace/src/stores/threadLiveStore.ts");
+  const receiptMod = await importWorkspaceModule("apps/elves-workspace/src/stores/receiptStore.ts");
+  const live = liveMod.createThreadLiveStore();
+  const receipt = receiptMod.createReceiptStore();
+  const sessionStore = createTestSessionStore({ deviceId: "dev-561", authScope: "scope-561" });
+  const tid = "lpv-561-unit";
+  live.getState().ingestTurnsPatch(tid, {
+    mode: "replace",
+    turns: [{ id: "t-1", status: "completed", items: [{ id: "u-1", type: "userMessage", text: "hi" }] }],
+  });
+  const conv = convMod.createConversationController({
+    transport: {
+      requestJson: async reqPath => {
+        if (reqPath === "/api/read/thread") {
+          return { ok: true, thread: { id: tid, backend: "codex", status: { type: "idle" }, turns: [] } };
+        }
+        if (reqPath === "/api/read/history") {
+          throw Object.assign(new Error("会话索引同步中"), { code: 503, errorCode: "sessionStoreSyncing", notSubmitted: true });
+        }
+        return { ok: true };
+      },
+      getAuthScope: () => "scope-561",
+    },
+    threadLiveStore: live,
+    receiptStore: receipt,
+    sessionStore,
+    paneKind: "main",
+    paneId: "main-561",
+    initialThreadId: tid,
+  });
+  try {
+    const out = await conv.reloadThread(tid, { recoveryCurrent: () => true });
+    assert.equal(out.reason, "session_store_syncing", "recoveryCurrent 分支遇 503 sessionStoreSyncing 不得被 !Array.isArray(data) 早退吞掉");
+    const slice = live.getState().byThreadId[tid];
+    assert.equal(slice?.historyErrorCode, "sessionStoreSyncing");
+    assert.equal(slice?.historyError, "会话索引同步中");
+  } finally {
+    conv.dispose();
+  }
 });
 
 test("[LP-0261] P2-8 主会话（allowCreating: true）非空草稿时失败输入恢复横幅同样开放忽略入口且不清空草稿（搬自 cross-device-recovery-audit:450）", async () => {
@@ -3593,6 +3644,27 @@ test("[LP-0240] Markdown <br> 安全渲染、压缩/审批锁定收敛运行分�
   );
   assertMatches(compactLockedHtml, /class="command-group[^"]*"[^>]*data-running="false"|data-running="false"[^>]*class="command-group/);
   assertNotMatches(compactLockedHtml, /class="command-group[^"]*\brunning\b/, "压缩锁生效时命令分组不得保留 .running 类");
+  // LP-0240：外层 details.activity-group 在压缩锁/审批锁生效时也必须收敛 data-running="false" 且不含 aria-busy="true"
+  assertMatches(
+    compactLockedHtml,
+    /data-activity-group-id="[^"]*"[^>]*data-running="false"/,
+    'LP-0240：压缩锁生效时外层 details.activity-group 必须收敛为 data-running="false"',
+  );
+  const approvalLockedHtml = renderToStaticMarkup(
+    React.createElement(activityGroupMod.ActivityGroup, {
+      groupId: `${lockGroupId}-appr`,
+      steps: lockSteps,
+      running: true,
+      pausedForApproval: true,
+      collapsible: false,
+      defaultOpen: true,
+    }),
+  );
+  assertMatches(
+    approvalLockedHtml,
+    /data-activity-group-id="[^"]*"[^>]*data-running="false"/,
+    'LP-0240：审批锁生效时外层 details.activity-group 必须收敛为 data-running="false"',
+  );
   activityGroupMod.clearActivityGroupUiStateForTest();
 
   // 3) C2-1164：三实例问答卡片与已回答气泡方案 A（:3016-3214）
@@ -5653,7 +5725,14 @@ test("LP-0055：[M4-10C] 4 类回执主侧严格一致：queue_completed / queue
                 {
                   id: "cl-turn-steered",
                   status: "completed",
-                  items: [{ id: "cl-u-steered", type: "userMessage", clientId: "q-cl-steer", text: "待引导的Claude消息" }],
+                  items: [
+                    {
+                      id: "cl-u-steered",
+                      type: "userMessage",
+                      clientId: "q-cl-steer",
+                      content: [{ type: "text", text: "待引导的Claude消息" }],
+                    },
+                  ],
                 },
               ],
             };
@@ -5692,6 +5771,7 @@ test("LP-0055：[M4-10C] 4 类回执主侧严格一致：queue_completed / queue
         getSelectedThreadId: () => sessionStore.getState().selectedThreadId,
         showNotice: () => {},
       });
+      let confirmedTextOnSteer = "";
       const composer = composerCtrlMod.createComposerController({
         transport,
         threadLiveStore: live,
@@ -5701,13 +5781,22 @@ test("LP-0055：[M4-10C] 4 类回执主侧严格一致：queue_completed / queue
         onReloadThread: async tid => {
           if (tid === claudeId) {
             reloadedThread = true;
+            const confirmed = receipt.getState().owners[ownerKey]?.confirmedMessages ?? [];
+            confirmedTextOnSteer = confirmed.map(item => item.text ?? "").join("\n");
             live.getState().ingestTurnsPatch(claudeId, {
               mode: "replace",
               turns: [
                 {
                   id: "cl-turn-steered",
                   status: "completed",
-                  items: [{ id: "cl-u-steered", type: "userMessage", clientId: "q-cl-steer", text: "待引导的Claude消息" }],
+                  items: [
+                    {
+                      id: "cl-u-steered",
+                      type: "userMessage",
+                      clientId: "q-cl-steer",
+                      content: [{ type: "text", text: "待引导的Claude消息" }],
+                    },
+                  ],
                 },
               ],
             });
@@ -5733,12 +5822,47 @@ test("LP-0055：[M4-10C] 4 类回执主侧严格一致：queue_completed / queue
         pendingCleared: receipt.getState().owners[ownerKey]?.pending === null,
         queueIds: (queueSlice?.messages ?? []).map(m => m.id),
         queueRev: queueSlice?.version?.queueRevision ?? null,
-        hasSteeredMessageInBody: bodyText.includes("待引导的Claude消息"),
+        hasSteeredMessageInBody: confirmedTextOnSteer.includes("待引导的Claude消息") || bodyText.includes("待引导的Claude消息"),
         checkedQueue,
         checkedHistory,
         reloadedThread,
       };
+      assert.ok(confirmedTextOnSteer.includes("待引导的Claude消息"), `LP-0055(${mode})：steer_404 须从 nativeItem.content 提取文本，避免生成空气泡`);
       composer.dispose();
+
+      // 4b) approvalController.checkPendingSteerReceipt 404 路径（刷新后队列已清空待引导项，须从 nativeItem.content 提取正文而非空气泡）
+      const liveB = storesMod.createThreadLiveStore();
+      const receiptB = storesMod.createReceiptStore();
+      const sbB = storesMod.createSidebarStore();
+      liveB.getState().ingestThreadMeta(claudeId, { id: claudeId, backend: "claude", status: { type: "active" } });
+      liveB.getState().ingestQueueSnapshot(claudeId, {
+        queueEpoch: "ep-cl-404",
+        queueRevision: 2,
+        queuedMessages: [{ id: "q-cl-rest", text: "剩余Claude排队" }],
+        authoritative: true,
+      });
+      const approvalB = approvalCtrlMod.createApprovalController({
+        transport,
+        threadLiveStore: liveB,
+        receiptStore: receiptB,
+        sidebarStore: sbB,
+        sessionStore,
+      });
+      receiptB.getState().setPending(ownerKey, {
+        clientMessageId: "q-cl-steer",
+        messageId: "q-cl-steer",
+        receiptId: "r-steer-404",
+        threadId: claudeId,
+        action: "steerQueued",
+        state: "unknown",
+      });
+      await approvalB.recoverPendingActions();
+      const confirmedB = receiptB.getState().owners[ownerKey]?.confirmedMessages ?? [];
+      assert.ok(
+        confirmedB.some(item => (item.text ?? "").includes("待引导的Claude消息")),
+        `LP-0055(${mode})：approvalController steer_404 确认后须从 nativeItem.content 提取正文而非产生空气泡`,
+      );
+      approvalB.dispose();
     }
 
     return outcome;

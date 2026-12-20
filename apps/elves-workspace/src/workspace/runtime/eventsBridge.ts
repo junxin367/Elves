@@ -10,6 +10,7 @@ import { applyAgyAskQuestionDedupe } from "../../protocol/conversation/live-inge
 import { acceptedSendItem } from "../../protocol/conversation/pending-state";
 import { applySideIdleReleasedToThread, applyThreadSettingsUpdate, visibleQueueMessageKey } from "../../protocol/conversation/session-model";
 import { mergeItemProjection } from "../../protocol/conversation/transcript-events";
+import { hasStreamPacerListeners, syncStreamText } from "../../protocol/conversation/stream-pacer";
 import {
   clearCompletedLocalEditReverts,
   consumeLocalEditRevertEcho,
@@ -1713,6 +1714,14 @@ class WorkspaceEventsBridgeImpl {
           ? { active: method === "item/started", completed: method === "item/completed", turnId, itemId: incoming.id, updatedAt: this.now() }
           : undefined;
       const updatedTurn = upsertTurnItem(existingTurns, turnId, method, params, incoming);
+      // 按 6072e9be6 恢复（LP-0580）：条目完成时结束流式缓释，立即落定全文并释放该条目游标。
+      if (method === "item/completed" && incoming.id && (incoming.type === "agentMessage" || incoming.type === "assistantMessage")) {
+        const pacerKey = `${targetThreadId}:${incoming.id}`;
+        const finalText = asString((incoming as Record<string, unknown>).text) ?? "";
+        syncStreamText(pacerKey, finalText, { running: false });
+        this.streamPacerStore.publishDisplayedLength(pacerKey, -1, false);
+        addTouched(touched, "streamPacer");
+      }
       // 按 6072e9be6 恢复（LP-0098）：单条目事件（如 contextCompaction）只推进 item touch，不推高整轮 turn touch，
       // 防止先发起的 Claude HTTP 完整历史读取被整轮旧正文挡掉。
       if (updatedTurn) {
@@ -1799,7 +1808,29 @@ class WorkspaceEventsBridgeImpl {
     // 与大驼峰 *Delta 增量事件，以及 summaryPartAdded / patchUpdated。
     if (params.itemId && (params.delta != null || method === "item/reasoning/summaryPartAdded" || method === "item/fileChange/patchUpdated")) {
       const updated = applyItemDeltaToTurns(existingTurns, turnId, method, params);
-      if (updated) upsertTurn(updated);
+      if (updated) {
+        // 按 6072e9be6 恢复（LP-0580）：仅当流式缓释器已绑定 rAF 投影监听时，才同步驱动 stream-pacer 缓释并发布首拍长度，
+        // 避免未启动 pacer 的调用路径卡死在首拍截断字数；真实运行时可由 visibilitychange / reduced-motion 立即冲刷全部尾字。
+        const deltaItemId = asText(params.itemId);
+        if (
+          hasStreamPacerListeners() &&
+          deltaItemId &&
+          !method.includes("commandExecution") &&
+          !method.includes("reasoning") &&
+          method !== "item/fileChange/patchUpdated"
+        ) {
+          const targetItem = updated.items.find(entry => entry.id === deltaItemId);
+          const nextText = asString((targetItem as Record<string, unknown> | undefined)?.text) ?? "";
+          if (nextText.length > 0 && (!targetItem?.type || targetItem.type === "agentMessage" || targetItem.type === "assistantMessage")) {
+            const pacerKey = `${targetThreadId}:${deltaItemId}`;
+            const paced = syncStreamText(pacerKey, nextText, { running: true });
+            const displayedLen = paced && paced.active ? paced.text.length : -1;
+            this.streamPacerStore.publishDisplayedLength(pacerKey, displayedLen, Boolean(paced?.active));
+            addTouched(touched, "streamPacer");
+          }
+        }
+        upsertTurn(updated);
+      }
     }
   }
 

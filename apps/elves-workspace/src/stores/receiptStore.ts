@@ -191,6 +191,7 @@ export interface ReceiptApprovalEntry {
   readonly status: "pending" | "submitting" | "confirming";
   readonly serverName?: string | null;
   readonly params: Readonly<Record<string, unknown>> | null;
+  readonly arrivalIndex?: number;
 }
 
 export interface ReceiptQuestionEntry {
@@ -204,6 +205,7 @@ export interface ReceiptQuestionEntry {
   readonly serverName?: string | null;
   readonly status: "pending" | "submitting" | "confirming";
   readonly params: Readonly<Record<string, unknown>> | null;
+  readonly arrivalIndex?: number;
 }
 
 export interface RequestPartitionVersion {
@@ -521,12 +523,14 @@ export function classifyProtocolRequests(
   const approvals: ReceiptApprovalEntry[] = [];
   const questions: ReceiptQuestionEntry[] = [];
   const seenIds = new Set<string>();
+  let orderCounter = 0;
 
   for (const request of rawRequests) {
     if (!request || typeof request.method !== "string" || !request.method) continue;
     const id = String(request.id ?? "").trim();
     if (!id || seenIds.has(id)) continue;
     seenIds.add(id);
+    const arrivalIndex = orderCounter++;
 
     const params = isPlainRecord(request.params) ? request.params : null;
     const threadId = typeof request.threadId === "string" && request.threadId ? request.threadId : defaultThreadId;
@@ -549,6 +553,7 @@ export function classifyProtocolRequests(
         serverName,
         status,
         params,
+        arrivalIndex,
       });
       continue;
     }
@@ -565,6 +570,7 @@ export function classifyProtocolRequests(
           status,
           serverName,
           params,
+          arrivalIndex,
         });
       } else {
         questions.push({
@@ -578,6 +584,7 @@ export function classifyProtocolRequests(
           serverName,
           status,
           params,
+          arrivalIndex,
         });
       }
       continue;
@@ -598,6 +605,7 @@ export function classifyProtocolRequests(
       status,
       serverName,
       params,
+      arrivalIndex,
     });
   }
 
@@ -2068,8 +2076,17 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
           replaceApprovalRequests(target, filteredRawRequests, partition);
         }
         const mergedClassified = classifyProtocolRequests(target.requests, ingestOptions.threadId ?? null);
-        const nextApprovals = mergedClassified.approvals;
-        const nextQuestions = mergedClassified.questions;
+        // 按 6072e9be6 恢复（LP-0451 / LP-0232）：重读 /api/read/thread 返回相同未结案请求时保留本地 submitting / confirming 态，防止覆盖「核对状态」入口。
+        const prevApprovalStatusById = new Map(base.approvals.map(a => [a.id, a.status] as const));
+        const prevQuestionStatusById = new Map(base.questions.map(q => [q.id, q.status] as const));
+        const nextApprovals = mergedClassified.approvals.map(a => {
+          const prevStatus = prevApprovalStatusById.get(a.id);
+          return a.status === "pending" && (prevStatus === "confirming" || prevStatus === "submitting") ? { ...a, status: prevStatus } : a;
+        });
+        const nextQuestions = mergedClassified.questions.map(q => {
+          const prevStatus = prevQuestionStatusById.get(q.id);
+          return q.status === "pending" && (prevStatus === "confirming" || prevStatus === "submitting") ? { ...q, status: prevStatus } : q;
+        });
         const prevSig = requestListsSignature(base.approvals, base.questions);
         const nextSig = requestListsSignature(nextApprovals, nextQuestions);
         const listChanged = prevSig !== nextSig;

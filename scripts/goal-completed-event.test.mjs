@@ -372,6 +372,13 @@ test("[LP-0130] confirmUnlockGoalEditPending 覆盖弹窗确认、并发重验�
       ]);
     }
   }
+  // LP-0130：GoalEditDialog 表单弹窗须禁用遮罩关闭（closeOnBackdropClick={false}），避免点击嵌套 ConfirmDialog 取消时误关外层编辑弹窗
+  const goalEditDialogSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/GoalEditDialog.tsx"), "utf8");
+  assert.doesNotMatch(
+    goalEditDialogSrc,
+    /<ContainerDialog[\s\S]{0,300}\bcloseOnBackdropClick\s*(?:\n|>|\s*(?!=\{false\}))/,
+    "LP-0130：GoalEditDialog 须禁用遮罩关闭，避免点击嵌套 ConfirmDialog 取消时误关外层编辑弹窗",
+  );
 });
 
 /* ---------- LP-0604：旧位置 features/goal/status.js:494-546 & state.js:325-346 ---------- */
@@ -1428,6 +1435,10 @@ test("[LP-0122] 目标计时调度器响应 visibilitychange 与工作区显隐�
     }),
   );
   assert.doesNotMatch(agyHtml, /<button/, "AGY 只读目标不得渲染操作按钮");
+  // LP-0122：SideSessionView 必须向 SideConversationPane 透传 activeGoal 与 threadCapabilities，支持侧边 AGY 只读目标卡渲染
+  const sideViewSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionView.tsx"), "utf8");
+  assert.match(sideViewSrc, /activeGoal=/, "LP-0122：SideSessionView 必须向 SideConversationPane 透传 activeGoal");
+  assert.match(sideViewSrc, /threadCapabilities=/, "LP-0122：SideSessionView 必须向 SideConversationPane 透传 threadCapabilities");
 
   const emptyGoalRecoveryHtml = renderToStaticMarkup(
     React.createElement(GoalBannerCard, {

@@ -4,6 +4,7 @@ import { canForkOrRewind } from "../../../../../assets/harness/core/action-guard
 import { MarkdownView } from "../../engines/markdown";
 import { type ScrollAnchorController, VirtualizedTranscript } from "../../engines/virtual";
 import { notice as protocolNotice } from "../../protocol/ui/host-hooks";
+import { useStreamPacedText } from "../../stores/streamPacerStore";
 import { resolveUserMessageSkillOptions } from "../workspaceViewProjectors";
 import { ConversationDockStage } from "./ConversationDockStage";
 import {
@@ -122,6 +123,11 @@ function MessageTextBubble({ rowProps, isUser }: { readonly rowProps: MessageRow
     [item, remoteImages, rowProps.onRetryMedia],
   );
 
+  // 按 6072e9be6 恢复（LP-0580）：非用户流式正文经 useStreamPacedText 订阅该条目独立分桶，非流式条目走常量空订阅零开销。
+  const streamPacerKey = !isUser && rowProps.pane.threadId && item.id ? `${rowProps.pane.threadId}:${item.id}` : null;
+  const pacedAssistantText = useStreamPacedText(streamPacerKey, item.text || "", !isUser && item.streaming === true);
+  const renderedMarkdownText = !isUser && item.streaming === true ? pacedAssistantText : item.text;
+
   // 用户拍板 OPT-011（items.js:126,144）：空正文仅引用或仅附件时不产生空 .user-bubble 外框
   if (isUser && !hasVisibleBody) return null;
 
@@ -147,9 +153,9 @@ function MessageTextBubble({ rowProps, isUser }: { readonly rowProps: MessageRow
           存在结构化问答回复时仅按方案 A 渲染问答气泡，与 Markdown 正文互斥。 */}
       {questionReplies.length > 0 ? (
         <QuestionRepliesContent questionReplies={questionReplies} />
-      ) : item.text ? (
+      ) : renderedMarkdownText ? (
         <MarkdownView
-          text={item.text}
+          text={renderedMarkdownText}
           streaming={item.streaming === true}
           userMessage={isUser}
           skills={isUser ? userSkillOpts.skills : undefined}
@@ -358,11 +364,11 @@ function ConversationTranscriptStage({ props, refs, state, handlers }: Conversat
         isStreaming={isStreaming}
         isRunning={confirmedRunning === true}
         hasOlderItems={props.hasOlderItems === true}
-        isLoadingOlder={isLoadingOlder}
+        isLoadingOlder={history.effectiveLoadingOlder}
         historyLoadingTurnId={history.loadingTurnId}
         pinnedItemIds={history.pinnedItemIds}
         settledItemIds={history.settledItemIds}
-        onAtTopLoadOlder={props.onAtTopLoadOlder}
+        onAtTopLoadOlder={props.onAtTopLoadOlder ? history.handleAtTopLoadOlder : undefined}
         nonAbsorbingResizeToken={state.nonAbsorbingResizeToken}
         userSendSignal={state.userSendSignal}
         isBlockedFromReengage={isBlockedFromReengage}
@@ -385,7 +391,7 @@ function ConversationTranscriptStage({ props, refs, state, handlers }: Conversat
             onRetryHistory={props.onRetryHistory}
             onSelectForkSource={props.onSelectForkSource}
             anyHistoryLoading={history.anyHistoryLoading}
-            isLoadingOlder={isLoadingOlder}
+            isLoadingOlder={history.effectiveLoadingOlder}
             loadingTurnId={history.loadingTurnId}
             onRetryTopHistory={history.handleRetryTopHistory}
           />
@@ -418,7 +424,7 @@ function ConversationTranscriptStage({ props, refs, state, handlers }: Conversat
               showTurnGapButton={showTurnGapButton}
               turnId={item.turnId ?? undefined}
               anyHistoryLoading={history.anyHistoryLoading}
-              isLoadingOlder={isLoadingOlder}
+              isLoadingOlder={history.effectiveLoadingOlder}
               loadingTurnId={history.loadingTurnId}
               onLoadTurnOlderItems={handleLoadTurnOlderItems}
               isTurnBoundary={isTurnBoundary}
@@ -437,6 +443,9 @@ function ConversationTranscriptStage({ props, refs, state, handlers }: Conversat
                   onToggleActivity: handlers.onToggleActivity,
                   onLoadOlderTurnItems: handleLoadTurnOlderItems,
                 })}
+                anyHistoryLoading={history.anyHistoryLoading}
+                isLoadingOlder={history.effectiveLoadingOlder}
+                loadingTurnId={history.loadingTurnId}
                 connected={props.connected !== false}
                 compacting={isCompacting}
                 messageEditReady={liveFlags.messageEditReady}
@@ -544,6 +553,34 @@ export function ConversationPane(props: ConversationPaneProps & { readonly media
     return () => binding.dispose();
   }, [pane.paneId, pane.paneKind]);
 
+  const showGoalBanner = Boolean(
+    activeGoal || props.goalRecovery || goalCtrl.mainGoalPendingRecord || (goalCtrl.isCompactGoalPane && goalCtrl.compactGoalState?.pendingVisible),
+  );
+  const goalBannerNode = showGoalBanner ? (
+    <GoalBannerCard
+      paneId={pane.paneId}
+      goal={activeGoal}
+      backend={pane.backend}
+      compact={goalCtrl.isCompactGoalPane}
+      threadCapabilities={props.threadCapabilities ?? null}
+      editing={goalCtrl.isCompactGoalPane ? false : goalCtrl.mainGoalEditing}
+      stopping={goalCtrl.isCompactGoalPane ? goalCtrl.compactGoalStopping : false}
+      pendingRecord={goalCtrl.isCompactGoalPane ? goalCtrl.compactPendingRecord : goalCtrl.mainGoalPendingRecord}
+      currentDeviceId={goalCtrl.compactCurrentDeviceId}
+      hasReceiptRequest={goalCtrl.isCompactGoalPane ? goalCtrl.compactHasReceiptRequest : false}
+      online={props.connected !== false}
+      readOnly={pane.capabilities.readOnly}
+      recovery={props.goalRecovery ?? null}
+      onPause={props.onPauseGoal}
+      onResume={props.onResumeGoal}
+      onEdit={props.onEditGoal}
+      onCancel={goalCtrl.isCompactGoalPane ? goalCtrl.handleCompactCancelGoal : props.onCancelGoal}
+      onCheckReceipt={goalCtrl.isCompactGoalPane ? goalCtrl.handleCompactCheckGoalReceipt : props.onCheckGoalReceipt}
+      onReload={props.onReloadGoal}
+      onManualUnlock={goalCtrl.isCompactGoalPane ? goalCtrl.handleCompactUnlockGoal : props.onManualUnlockGoal}
+    />
+  ) : null;
+
   return (
     <section
       ref={paneRootRef}
@@ -567,38 +604,8 @@ export function ConversationPane(props: ConversationPaneProps & { readonly media
         />
       ) : null}
 
-      {/* 按 6072e9be6 恢复（LP-0386 / LP-0399 / LP-0449 / LP-0605 / LP-0606）：旧位置 assets/harness/channels.js:532 & features/goal/status.js:716-749,883-962；透传 online、editing、pendingRecord 并在无活跃目标但存在待核对回执恢复记录时保留 .goal-recovery-row。 */}
-      {activeGoal || props.goalRecovery || goalCtrl.mainGoalPendingRecord || (goalCtrl.isCompactGoalPane && goalCtrl.compactGoalState?.pendingVisible) ? (
-        <div
-          className={cn(
-            "w-full shrink-0 pt-2",
-            pane.paneKind === "main" ? "pl-[var(--content-padding-start,24px)] pr-[var(--content-padding-end,24px)] max-[760px]:px-3" : "px-3",
-          )}
-        >
-          <GoalBannerCard
-            paneId={pane.paneId}
-            goal={activeGoal}
-            backend={pane.backend}
-            compact={goalCtrl.isCompactGoalPane}
-            threadCapabilities={props.threadCapabilities ?? null}
-            editing={goalCtrl.isCompactGoalPane ? false : goalCtrl.mainGoalEditing}
-            stopping={goalCtrl.isCompactGoalPane ? goalCtrl.compactGoalStopping : false}
-            pendingRecord={goalCtrl.isCompactGoalPane ? goalCtrl.compactPendingRecord : goalCtrl.mainGoalPendingRecord}
-            currentDeviceId={goalCtrl.compactCurrentDeviceId}
-            hasReceiptRequest={goalCtrl.isCompactGoalPane ? goalCtrl.compactHasReceiptRequest : false}
-            online={props.connected !== false}
-            readOnly={pane.capabilities.readOnly}
-            recovery={props.goalRecovery ?? null}
-            onPause={props.onPauseGoal}
-            onResume={props.onResumeGoal}
-            onEdit={props.onEditGoal}
-            onCancel={goalCtrl.isCompactGoalPane ? goalCtrl.handleCompactCancelGoal : props.onCancelGoal}
-            onCheckReceipt={goalCtrl.isCompactGoalPane ? goalCtrl.handleCompactCheckGoalReceipt : props.onCheckGoalReceipt}
-            onReload={props.onReloadGoal}
-            onManualUnlock={goalCtrl.isCompactGoalPane ? goalCtrl.handleCompactUnlockGoal : props.onManualUnlockGoal}
-          />
-        </div>
-      ) : null}
+      {/* 按 6072e9be6 恢复（LP-0122 / LP-0605 / LP-0606）：侧边紧凑目标条渲染于面板顶部；主面板完整目标卡改由 ConversationDockStage 渲染于队列下方、输入框上方。 */}
+      {goalBannerNode && goalCtrl.isCompactGoalPane ? <div className="w-full shrink-0 px-3 pt-2">{goalBannerNode}</div> : null}
 
       <ConversationTranscriptStage
         props={effectiveStageProps}
@@ -626,12 +633,8 @@ export function ConversationPane(props: ConversationPaneProps & { readonly media
         }}
       />
 
-      {/* 按 6072e9be6 恢复（LP-0085）：旧位置 scripts/conversation-pane-dom.test.mjs:745；过期只读态（sideExpiredMode）或外部占用（externalWriter）仍放行挂载 ConversationDockStage 展示替代横幅。 */}
-      {pane.paneKind !== "subagent" &&
-      (dock.hasActiveDock ||
-        Boolean(props.sideExpiredMode) ||
-        props.externalWriter === true ||
-        (!pane.capabilities.readOnly && (pane.capabilities.canApprove || pane.capabilities.canSend))) ? (
+      {/* 按 6072e9be6 恢复（LP-0085 / LP-0508 / LP-0509 / LP-0606）：非 subagent 面板（含只读、过期与外部占用）保持挂载 ConversationDockStage，承载主目标卡、替代横幅及只读态提示词优化入口/弹窗不卸载。 */}
+      {pane.paneKind !== "subagent" ? (
         <div
           ref={composerDockRef}
           data-role="composer-dock-stage"
@@ -653,6 +656,7 @@ export function ConversationPane(props: ConversationPaneProps & { readonly media
             onPreviewAttachmentImage={interactions.handlePreviewAttachmentImage}
             onPreviewAttachmentVideo={interactions.handlePreviewAttachmentVideo}
             onJumpToQuoteSource={handleJumpToQuoteSource}
+            goalBannerSlot={!goalCtrl.isCompactGoalPane ? goalBannerNode : null}
           />
         </div>
       ) : null}

@@ -38,6 +38,9 @@ export interface MessageRowProps {
   readonly forkHistorySupported?: boolean;
   readonly onNotice?: (message: string, isError?: boolean) => void;
   readonly onLoadOlderTurnItems?: (turnId: string, cursor: string) => void | Promise<void>;
+  readonly anyHistoryLoading?: boolean;
+  readonly isLoadingOlder?: boolean;
+  readonly loadingTurnId?: string;
   readonly isDesktopClient: boolean;
   readonly isAndroidContainer: boolean;
   readonly isHighlighted: boolean;

@@ -8,6 +8,7 @@ import {
   type ApprovalDecisionExtra,
   ApprovalPendingConfirmDialog,
   BlockingReplyStatusRow,
+  DockMultiRequestStrip,
   type PendingApprovalConfirm,
   renderSpecialApprovalFooter,
   resolveApprovalIdentity,
@@ -675,59 +676,74 @@ export function ApprovalDock({
           backgroundApprovalCount={resolved.backgroundApprovalCount}
           onExpand={() => onModeChange("card")}
         />
-      ) : resolved.layer === "question" && resolved.activeQuestion ? (
-        <QuestionDeckCard
-          questionRequest={resolved.activeQuestion}
-          allQuestions={questions}
-          activeRequestIndex={activeQuestionIndex}
-          onSelectRequest={setSelectedRequestId}
-          deckEntries={resolved.deck}
-          activeDeckIndex={resolved.activeIndex}
-          onSelectDeckRequest={setSelectedRequestId}
-          backgroundApprovalCount={resolved.backgroundApprovalCount}
-          onCollapse={() => onModeChange("manual-collapse")}
-          onSubmit={onSubmitQuestion}
-          onSkip={onSkipQuestion}
-          onCancel={onCancelQuestion}
-          onCheckAsyncReceipt={onCheckAsyncReceipt}
-          onUnlockAsyncReceipt={onUnlockAsyncReceipt}
-          onProgressChange={handleQuestionProgressChange}
-          isMobile={isMobile}
-          readOnly={readOnly}
-          backendOnline={backendOnline}
-          reducedMotion={reducedMotion}
-        />
-      ) : resolved.layer === "elicitation" && resolved.activeElicitation ? (
-        <ElicitationFormCard
-          request={resolved.activeElicitation}
-          allRequests={elicitations}
-          activeRequestIndex={activeElicitationIndex}
-          onSelectRequest={setSelectedRequestId}
-          deckEntries={resolved.deck}
-          activeDeckIndex={resolved.activeIndex}
-          onSelectDeckRequest={setSelectedRequestId}
-          backgroundApprovalCount={resolved.backgroundApprovalCount}
-          onCollapse={() => onModeChange("manual-collapse")}
-          onSubmit={onSubmitElicitation}
-          isMobile={isMobile}
-          readOnly={readOnly}
-          backendOnline={backendOnline}
-        />
-      ) : resolved.layer === "approval" && resolved.activeApproval ? (
-        <ApprovalActionCard
-          approval={resolved.activeApproval}
-          deckEntries={resolved.deck}
-          activeDeckIndex={resolved.activeIndex}
-          onSelectDeckRequest={setSelectedRequestId}
-          totalApprovalCount={approvals.length}
-          onCollapse={() => onModeChange("manual-collapse")}
-          onDecision={onApproveDecision}
-          onCheckBlockingStatus={onCheckBlockingStatus}
-          isMobile={isMobile}
-          readOnly={readOnly}
-          backendOnline={backendOnline}
-        />
-      ) : null}
+      ) : (
+        <>
+          {/* 按 6072e9be6 恢复（LP-0442）：并发多请求切换条提升至展开态外层，问答/表单/审批三类卡片切换时保持 tablist 原位不卸载。 */}
+          {resolved.deck.length > 1 ? (
+            <DockMultiRequestStrip
+              deckEntries={resolved.deck}
+              activeDeckIndex={resolved.activeIndex}
+              onSelectDeckRequest={setSelectedRequestId}
+              className="mb-1 rounded-[12px] border border-line bg-side"
+            />
+          ) : null}
+          {resolved.layer === "question" && resolved.activeQuestion ? (
+            <QuestionDeckCard
+              questionRequest={resolved.activeQuestion}
+              allQuestions={questions}
+              activeRequestIndex={activeQuestionIndex}
+              onSelectRequest={setSelectedRequestId}
+              deckEntries={resolved.deck}
+              activeDeckIndex={resolved.activeIndex}
+              onSelectDeckRequest={setSelectedRequestId}
+              hideMultiStrip={resolved.deck.length > 1}
+              backgroundApprovalCount={resolved.backgroundApprovalCount}
+              onCollapse={() => onModeChange("manual-collapse")}
+              onSubmit={onSubmitQuestion}
+              onSkip={onSkipQuestion}
+              onCancel={onCancelQuestion}
+              onCheckAsyncReceipt={onCheckAsyncReceipt}
+              onUnlockAsyncReceipt={onUnlockAsyncReceipt}
+              onProgressChange={handleQuestionProgressChange}
+              isMobile={isMobile}
+              readOnly={readOnly}
+              backendOnline={backendOnline}
+              reducedMotion={reducedMotion}
+            />
+          ) : resolved.layer === "elicitation" && resolved.activeElicitation ? (
+            <ElicitationFormCard
+              request={resolved.activeElicitation}
+              allRequests={elicitations}
+              activeRequestIndex={activeElicitationIndex}
+              onSelectRequest={setSelectedRequestId}
+              deckEntries={resolved.deck}
+              activeDeckIndex={resolved.activeIndex}
+              onSelectDeckRequest={setSelectedRequestId}
+              hideMultiStrip={resolved.deck.length > 1}
+              backgroundApprovalCount={resolved.backgroundApprovalCount}
+              onCollapse={() => onModeChange("manual-collapse")}
+              onSubmit={onSubmitElicitation}
+              isMobile={isMobile}
+              readOnly={readOnly}
+              backendOnline={backendOnline}
+            />
+          ) : resolved.layer === "approval" && resolved.activeApproval ? (
+            <ApprovalActionCard
+              approval={resolved.activeApproval}
+              deckEntries={resolved.deck}
+              activeDeckIndex={resolved.activeIndex}
+              onSelectDeckRequest={setSelectedRequestId}
+              totalApprovalCount={approvals.length}
+              onCollapse={() => onModeChange("manual-collapse")}
+              onDecision={onApproveDecision}
+              onCheckBlockingStatus={onCheckBlockingStatus}
+              isMobile={isMobile}
+              readOnly={readOnly}
+              backendOnline={backendOnline}
+            />
+          ) : null}
+        </>
+      )}
     </div>
   );
 }

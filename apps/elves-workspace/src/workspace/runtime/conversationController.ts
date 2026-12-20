@@ -210,6 +210,8 @@ export interface HistoryReadResponse {
   readonly scope?: string;
   readonly turnId?: string;
   readonly order?: readonly string[];
+  // Claude / Antigravity /api/read/history 返回权威全量 turnIds（LP-0591）
+  readonly turnIds?: readonly string[];
   readonly totalTurns?: number;
   readonly sessionPlan?: readonly unknown[] | null;
 }
@@ -493,6 +495,8 @@ export interface ConversationControllerOptions extends BaseRuntimeControllerOpti
   // 按 6072e9be6 恢复（LP-0276 / LP-0573）：生产主路径手动解除压缩锁定经 confirmAction 确认与并发重验后通知侧边面板。
   readonly confirmAction?: (title: string, body: string, confirmLabel?: string, danger?: boolean, kind?: string) => Promise<boolean>;
   readonly onCompactionUnlocked?: (threadId: string) => void;
+  // 按 6072e9be6 恢复（LP-0552）：显式声明侧边会话是否临时，避免持久侧边（ephemeral:false）410 误走 SIDE_EXPIRED。
+  readonly ephemeral?: boolean | null;
   // 按 6072e9be6 恢复（LP-0557）：旧位置 assets/harness/features/conversation/conversation-pane.js:2118-2126；绑定代次变更后通知输入区重绑。
   readonly onRebind?: (options: { readonly expectDraftRestore: boolean }) => void;
 }
@@ -1371,7 +1375,9 @@ class ConversationControllerRuntime {
       threadId: options.initialThreadId ?? null,
       capabilityOverrides: options.capabilityOverrides,
     });
-    this.lifecycleState = createSessionLifecycleState({ ephemeral: this.paneKind === "side" ? null : false });
+    this.lifecycleState = createSessionLifecycleState({
+      ephemeral: typeof options.ephemeral === "boolean" ? options.ephemeral : this.paneKind === "side" ? null : false,
+    });
     activeConversationControllers.add(this);
     if (options.initialThreadId) {
       this.syncSessionLease(options.initialThreadId);
@@ -2135,10 +2141,12 @@ class ConversationControllerRuntime {
     // 用户要求（2026-12-03）：历史消息编辑进行中发生最新页读取时，按两种状态分流：
     // 1) 若本页已带回匹配 clientUserMessageId 的新消息：先退出编辑态、裁掉旧分支并标幂等，再由本页正常落位并唤醒回执；
     // 2) 若尚未包含新消息：早退保持编辑前历史与行内编辑框原位不动，防止提前把编辑框蒸发出空白。（LP-0007 按 6072e9be6 恢复）
+    // 按 6072e9be6 恢复（LP-0591）：Claude / Antigravity /api/read/history 返回权威 turnIds，Codex 可能返回非数组 "asc"，统一归一化为 string[]。
+    const respOrder: readonly string[] | undefined = Array.isArray(resp.order) ? resp.order : Array.isArray(resp.turnIds) ? resp.turnIds : undefined;
     if (localEditInFlight && !confirmedEditTurn && existingTurns.length > 0) {
       if (activeEditTurnId) {
-        const missingFromOrder = Array.isArray(resp.order) && !resp.order.includes(activeEditTurnId);
-        const missingFromCompleteData = !Array.isArray(resp.order) && resp.nextCursor == null && !turnsData.some(turn => turn.id === activeEditTurnId);
+        const missingFromOrder = Array.isArray(respOrder) && !respOrder.includes(activeEditTurnId);
+        const missingFromCompleteData = !Array.isArray(respOrder) && resp.nextCursor == null && !turnsData.some(turn => turn.id === activeEditTurnId);
         if (missingFromOrder || missingFromCompleteData) {
           if (editingMessage?.threadId === threadId) editingMessage.reverted = true;
           noteLocalEditReverted(threadId, activeEditClientId);
@@ -2158,7 +2166,7 @@ class ConversationControllerRuntime {
       if (hasEditPending) {
         this.deps.receiptStore.getState().clearPending(ownerKey, activeEditClientId);
       }
-      const keepIds = new Set<string>([...(Array.isArray(resp.order) ? resp.order : []), ...turnsData.map(turn => turn.id), confirmedEditTurn.id]);
+      const keepIds = new Set<string>([...(Array.isArray(respOrder) ? respOrder : []), ...turnsData.map(turn => turn.id), confirmedEditTurn.id]);
       const cutIndex = activeEditTurnId ? existingTurns.findIndex(turn => turn.id === activeEditTurnId) : -1;
       const pruned =
         cutIndex >= 0
@@ -2182,7 +2190,7 @@ class ConversationControllerRuntime {
       }
     }
     // 遵守 AGENTS.md：历史快照写入前强制经由已确认消息防消失守卫对账，防止空快照或迟到快照抹除已确认消息
-    const reconciled = this.deps.receiptStore.getState().reconcileOwnerTurns(ownerKey, turnsData, { threadId, knownTurnIds: resp.order ?? null });
+    const reconciled = this.deps.receiptStore.getState().reconcileOwnerTurns(ownerKey, turnsData, { threadId, knownTurnIds: respOrder ?? null });
     // 遵守产品规范（product-behavior.md 会话任务清单恢复）：缺少 plan 字段不代表清空，明确返回数组才覆写；
     // 若服务端历史页缺省 plan 但本地实时态已有同轮次 plan，则保留已有 plan。
     // 同时按 LP-0301 经 mergeItemProjection 合并同 ID 条目（保护 AGY 子代理 agentThreadId 与已核对终态），
@@ -2248,7 +2256,7 @@ class ConversationControllerRuntime {
         if (serverTurnIds.has(baseExistingTurns[i]!.id)) lastSharedIdx = i;
       }
       const maxWindowTurnSeq = computeMaxWindowTurnSeq(mergedWithPlanAndItems);
-      const authoritativeTurnIds = !hasNewerLiveClaudeOrder && Array.isArray(resp.order) ? new Set(resp.order) : null;
+      const authoritativeTurnIds = !hasNewerLiveClaudeOrder && Array.isArray(respOrder) ? new Set(respOrder) : null;
       for (let idx = 0; idx < baseExistingTurns.length; idx += 1) {
         const liveTurn = baseExistingTurns[idx]!;
         if (!liveTurn?.id || serverTurnIds.has(liveTurn.id)) continue;
@@ -2293,7 +2301,7 @@ class ConversationControllerRuntime {
     const olderCursor = resp.nextCursor ?? null;
     const shared = { olderCursor, hasOlder: Boolean(olderCursor), hasNewer: false, totalTurns: resp.totalTurns, updatedAt: this.deps.now() };
     if (switchToLiveTail) live.setWindowMode(threadId, { windowMode: "live_tail", ...shared });
-    const effectiveOrder = hasNewerLiveClaudeOrder ? existingTurns.map(t => t.id) : resp.order;
+    const effectiveOrder = hasNewerLiveClaudeOrder ? existingTurns.map(t => t.id) : respOrder;
     live.ingestTurnsPatch(threadId, {
       mode: "replace",
       turns: mergedTurns,
@@ -2315,7 +2323,8 @@ class ConversationControllerRuntime {
       const inFlight = Boolean(pendingAfter && pendingAfter.action === "editMessage" && pendingAfter.threadId === threadId);
       const stillPresent = mergedTurns.some(turn => turn.id === activeEdit.turnId && (turn.items ?? []).some(item => item.id === activeEdit.messageId));
       if (!inFlight && !stillPresent) {
-        void this.onAbortIdleMessageEditFn?.(threadId, { reason: "原编辑消息已从当前记录中移除" });
+        // 按 6072e9be6 恢复（LP-0564）：旧位置 assets/harness/features/conversation/history-view.js:1032 精确原因文案。
+        void this.onAbortIdleMessageEditFn?.(threadId, { reason: "正在编辑的历史消息已不在当前记录中" });
       }
     }
   }
@@ -2885,8 +2894,14 @@ class ConversationControllerRuntime {
         }
 
         // 补偿读取只提交完整且未被新事件超越的快照；历史失败、已切换窗口或新一轮输出均保留现场。
+        // 按 6072e9be6 恢复（LP-0561）：遇到 503 sessionStoreSyncing 时不得在此早退吞掉同步错误，交由下方写入 historyError 与 historyErrorCode 供顶部重试条展示。
         if (opts.recoveryCurrent) {
-          if (fetchHistory && !skippedHistory && (!Array.isArray(historyResp?.data) || (historyResp.threadId != null && historyResp.threadId !== threadId))) {
+          if (
+            fetchHistory &&
+            !skippedHistory &&
+            !historySyncingError &&
+            (!Array.isArray(historyResp?.data) || (historyResp.threadId != null && historyResp.threadId !== threadId))
+          ) {
             return { ok: false, stale: true };
           }
           if (before?.revisions !== this.deps.liveStore.getState().byThreadId[threadId]?.revisions) return { ok: false, superseded: true };
@@ -4241,10 +4256,10 @@ class ConversationControllerRuntime {
       const valid =
         res?.ok === true && res.status === "created" && res.sourceThreadId === id && targetId !== "" && targetId !== id && res.conversationId === targetId;
       if (!valid) {
-        this.deps.receiptStore
-          .getState()
-          .updatePendingState(ownerKey, receiptId, { state: "unknown", error: "分支回执不完整或身份不匹配，请核对原请求，不要重复创建" }, authEpoch);
-        return { status: "unknown", receiptId, error: "分支回执不完整或身份不匹配，请核对原请求，不要重复创建" };
+        // 对齐 6072e9be6 fork.js:61 与 pending.ts:732（LP-0558）：统一精确文案「分支回执身份不匹配，请核对原请求，不要重复创建」。
+        const mismatchMsg = "分支回执身份不匹配，请核对原请求，不要重复创建";
+        this.deps.receiptStore.getState().updatePendingState(ownerKey, receiptId, { state: "unknown", error: mismatchMsg }, authEpoch);
+        return { status: "unknown", receiptId, error: mismatchMsg };
       }
       this.deps.receiptStore.getState().clearPending(ownerKey, receiptId);
       const warning = [res.warning, res.permissionWarning].filter(v => typeof v === "string" && v).join("；");
@@ -4413,7 +4428,8 @@ class ConversationControllerRuntime {
     reloadFn: ((id: string) => Promise<unknown>) | undefined,
     captured: { readonly authEpoch: number; readonly deviceId: string | null; readonly scope: string },
   ): Promise<void> {
-    if (!reloadFn || this.disposed) return;
+    const effectiveReload = reloadFn ?? ((id: string) => this.reloadThread(id));
+    if (this.disposed) return;
     if (
       this.deps.receiptStore.getState().authEpoch !== captured.authEpoch ||
       this.scope() !== captured.scope ||
@@ -4422,7 +4438,7 @@ class ConversationControllerRuntime {
       return;
     }
     try {
-      await reloadFn(threadId);
+      await effectiveReload(threadId);
     } catch (reloadError) {
       if (
         this.disposed ||

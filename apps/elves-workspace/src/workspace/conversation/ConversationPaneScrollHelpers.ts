@@ -254,20 +254,39 @@ export function useConversationPaneInteractions({
   );
 
   const handleJumpToMessage = useCallback(
-    (messageId: string, entry?: UserMessageNavEntry) => {
-      setHighlightedMessageId(messageId);
-      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
-      highlightTimerRef.current = setTimeout(() => {
-        setHighlightedMessageId(prev => (prev === messageId ? null : prev));
-      }, USER_MSG_NAV_FLASH_MS);
-
+    (messageId: string, entry?: UserMessageNavEntry): boolean => {
       const host = transcriptHostRef.current;
-      if (host) {
-        const escaped = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(messageId) : messageId.replace(/"/g, '\\"');
-        const targetEl = host.querySelector(`[data-message-id="${escaped}"]`);
-        if (targetEl instanceof HTMLElement) targetEl.scrollIntoView({ behavior: "smooth", block: "center" });
+      const escapeCss = (val: string) => (typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(val) : val.replace(/"/g, '\\"'));
+      let targetEl: Element | null = messageId ? (host?.querySelector(`[data-message-id="${escapeCss(messageId)}"]`) ?? null) : null;
+      // 按 6072e9be6 恢复（LP-0159 / LP-0587）：远端 turnSeq-only 补载返回的 outcome 仅含 turnId（不含前端占位 messageId），
+      // 若按 messageId 未命中则按 entry.turnId 定位该轮已挂载的用户消息节点；仍缺失则返回 false 触发「目标消息已被删除或回退，无法定位」。
+      if (!targetEl && entry?.turnId && host) {
+        const escapedTurn = escapeCss(entry.turnId);
+        targetEl =
+          host.querySelector(`[data-turn-id="${escapedTurn}"][data-message-id]`) ??
+          host.querySelector(`[data-turn-id="${escapedTurn}"] [data-message-id]`) ??
+          null;
       }
+      if (!(targetEl instanceof HTMLElement)) {
+        onJumpToMessage?.(messageId, entry);
+        return false;
+      }
+      // 按 6072e9be6 恢复（LP-0159）：prefers-reduced-motion 或远端补载后的首次即时定位禁用 smooth 平滑滚动。
+      const reducedMotion =
+        typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      const isRemoteImmediate = (entry as { readonly loaded?: boolean } | undefined)?.loaded === false;
+      const behavior: ScrollBehavior = reducedMotion || isRemoteImmediate ? "auto" : "smooth";
+      if (!reducedMotion) {
+        const resolvedId = targetEl.getAttribute("data-message-id") || messageId;
+        setHighlightedMessageId(resolvedId);
+        if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = setTimeout(() => {
+          setHighlightedMessageId(prev => (prev === resolvedId ? null : prev));
+        }, USER_MSG_NAV_FLASH_MS);
+      }
+      targetEl.scrollIntoView({ behavior, block: "center" });
       onJumpToMessage?.(messageId, entry);
+      return true;
     },
     [onJumpToMessage, transcriptHostRef],
   );

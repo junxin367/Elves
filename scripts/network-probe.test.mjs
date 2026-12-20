@@ -4085,6 +4085,20 @@ test("LP-0107：UI-006 应用优化或恢复原文时重置斜杠菜单与抑制
   assert.equal(inputResetCalls, 2, "提示词优化恢复原文时必须再次重置斜杠抑制");
   assert.equal(currentEscaped, null);
   assert.equal(acModel.evaluateEscapedMenuSuppression(currentEscaped, "/", rawBefore, originalText, "codex").blocked, false);
+
+  // LP-0107：应用优化/恢复原文后须同步更新 promptOptContextRef.current.draft（防止 notifyHosts 同帧误判改稿回退 idle）并派发事件清除旧斜杠抑制
+  const auxSrc = await readFile(resolve(REPO_ROOT, "apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts"), "utf8");
+  const keyHandlersSrc = await readFile(resolve(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/usePromptComposerKeyHandlers.ts"), "utf8");
+  assert.match(
+    auxSrc,
+    /elves:prompt-optimization-applied/,
+    "LP-0107：提示词优化应用或恢复原文后必须派发 elves:prompt-optimization-applied 通知编辑器清除旧斜杠抑制",
+  );
+  assert.match(
+    keyHandlersSrc,
+    /elves:prompt-optimization-applied/,
+    "LP-0107：usePromptComposerKeyHandlers 必须监听 elves:prompt-optimization-applied 调用 resetSlashSuppression",
+  );
 });
 
 // LP-0166：旧用例参考 scripts/harness-ui-state/02-attachments-fast-usage.case.mjs:2558,3697,5403

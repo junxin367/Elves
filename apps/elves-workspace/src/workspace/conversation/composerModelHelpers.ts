@@ -242,7 +242,12 @@ export type DraftPersistenceSaveInput = Omit<PersistedDraftRecord, "key" | "scop
 
 export interface DraftPersistenceAdapter {
   readonly resolveDraftKey: (threadId: string | null | undefined) => string;
-  readonly saveDraft: (scope: string, threadId: string | null | undefined, draft: DraftPersistenceSaveInput) => Promise<PersistedDraftRecord | null>;
+  readonly saveDraft: (
+    scope: string,
+    threadId: string | null | undefined,
+    draft: DraftPersistenceSaveInput,
+    options?: { readonly force?: boolean },
+  ) => Promise<PersistedDraftRecord | null>;
   readonly loadDraft: (scope: string, threadId: string | null | undefined) => Promise<PersistedDraftRecord | null>;
   readonly deleteDraft: (scope: string, threadId: string | null | undefined) => Promise<void>;
   readonly saveFailedRecovery: (record: Omit<FailedInputRecoveryRecord, "createdAtMs">) => Promise<FailedInputRecoveryRecord>;
@@ -279,6 +284,16 @@ export function buildDraftContentFingerprint(
   });
 }
 
+function stripQuoteTransientIds(quotes: readonly TopQuoteCard[] | undefined): readonly Record<string, unknown>[] {
+  if (!Array.isArray(quotes)) return [];
+  return quotes.map(q => {
+    const rec = q as unknown as Record<string, unknown>;
+    const { id: _ignoredId, ...rest } = rec;
+    return rest;
+  });
+}
+
+// 按 6072e9be6 恢复（LP-0599）：语义判等忽略 quotes[].id 临时随机标识，且将 goalMode（如 "auto" 与 true）按布尔语义归一化，避免恢复目标草稿误报冲突。
 export function areDraftContentsEqual(
   a: Pick<
     DraftPersistenceSaveInput,
@@ -289,7 +304,24 @@ export function areDraftContentsEqual(
     "text" | "fileMentions" | "skills" | "inlineQuotes" | "quotes" | "attachments" | "goalMode" | "scheduledAtMs" | "queueInsertBeforeIds"
   >,
 ): boolean {
-  return buildDraftContentFingerprint(a) === buildDraftContentFingerprint(b);
+  const norm = (
+    draft: Pick<
+      DraftPersistenceSaveInput,
+      "text" | "fileMentions" | "skills" | "inlineQuotes" | "quotes" | "attachments" | "goalMode" | "scheduledAtMs" | "queueInsertBeforeIds"
+    >,
+  ) =>
+    JSON.stringify({
+      text: draft.text,
+      fileMentions: draft.fileMentions,
+      skills: draft.skills,
+      inlineQuotes: draft.inlineQuotes,
+      quotes: stripQuoteTransientIds(draft.quotes),
+      attachments: draft.attachments,
+      goalMode: Boolean(normalizeDraftGoalModeValue(draft.goalMode)),
+      scheduledAtMs: typeof draft.scheduledAtMs === "number" && draft.scheduledAtMs > 0 ? draft.scheduledAtMs : null,
+      queueInsertBeforeIds: Array.isArray(draft.queueInsertBeforeIds) ? draft.queueInsertBeforeIds : null,
+    });
+  return norm(a) === norm(b);
 }
 
 export function isDraftContentEmpty(

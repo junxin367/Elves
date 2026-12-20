@@ -73,6 +73,8 @@ export function QuestionProgressBar({
         const isCurrent = idx === stepState.currentIndex;
         const answered = isQuestionAnswered(field, stepState.answers, stepState.customInputs);
         const segLabel = isSingle ? "共 1 题" : `第 ${idx + 1} 题（${answered ? "已作答" : "未作答"}）`;
+        // 按 6072e9be6 恢复（LP-0443）：旧位置 assets/harness/features/approval-deck-render.js:328，title 展示详细状态，aria-label 保持「第 X 题」。
+        const segAriaLabel = `第 ${idx + 1} 题`;
         return (
           <button
             key={field.id}
@@ -81,7 +83,7 @@ export function QuestionProgressBar({
             disabled={isSingle}
             title={segLabel}
             aria-selected={isCurrent}
-            aria-label={segLabel}
+            aria-label={segAriaLabel}
             data-answered={answered ? "true" : "false"}
             onClick={() => {
               if (!isSingle) onJumpTo(idx);
@@ -613,6 +615,7 @@ export function QuestionDeckHeader({
   deckEntries,
   activeDeckIndex,
   onSelectDeckRequest,
+  hideMultiStrip = false,
   allQuestions,
   activeRequestIndex,
   questionRequest,
@@ -626,6 +629,7 @@ export function QuestionDeckHeader({
   readonly deckEntries?: readonly DockDeckEntry[];
   readonly activeDeckIndex?: number;
   readonly onSelectDeckRequest?: (requestId: string) => void;
+  readonly hideMultiStrip?: boolean;
   readonly allQuestions: readonly QuestionRequestItem[];
   readonly activeRequestIndex: number;
   readonly questionRequest: QuestionRequestItem;
@@ -641,7 +645,7 @@ export function QuestionDeckHeader({
 
   return (
     <>
-      {hasUnifiedMultiDeck ? (
+      {hideMultiStrip ? null : hasUnifiedMultiDeck ? (
         <DockMultiRequestStrip deckEntries={deckEntries!} activeDeckIndex={safeDeckIdx} onSelectDeckRequest={onSelectDeckRequest!} />
       ) : allQuestions.length > 1 ? (
         <div

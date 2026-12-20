@@ -1962,6 +1962,7 @@ export interface NormalizedComposerAddMenuDescriptor {
  * 统一委托 buildComposerAddMenuOptions 生成有序菜单描述符，供 React ComposerToolbarMenus 直接映射图标渲染。
  */
 export function resolveComposerAddMenuDescriptors(params: {
+  readonly backend?: string;
   readonly capabilities: { readonly canUseGoalAndSchedule: boolean; readonly canManageAttachments: boolean };
   readonly creating?: boolean;
   readonly isSidePane?: boolean;
@@ -1988,6 +1989,7 @@ export function resolveComposerAddMenuDescriptors(params: {
   readonly onPickImages?: () => void;
 }): NormalizedComposerAddMenuDescriptor[] {
   const {
+    backend,
     capabilities,
     creating = false,
     isSidePane = false,
@@ -2018,9 +2020,12 @@ export function resolveComposerAddMenuDescriptors(params: {
   const showSchedule = Boolean(
     (scheduledSupported !== undefined ? scheduledSupported : capabilities.canUseGoalAndSchedule) && !isSidePane && onOpenScheduleDialog,
   );
-  // 用户明确要求：临时侧边会话不包含目标模式，仅能力显式开启的持久侧边支持。（LP-0085 按 6072e9be6 恢复）
+  // 用户明确要求：临时侧边会话不包含目标模式，仅能力显式开启的持久侧边支持。（LP-0085 / LP-0600 按 6072e9be6 恢复）
+  // 主会话 Codex 始终展示「目标」项：旧服务或当前会话不支持时以禁用态呈现并给出原因文案（session-menu-controller.js:841-859）。
+  const codexMainAlwaysShowGoal = !isSidePane && backend === "codex" && Boolean(goalDisabledReason);
   const showGoal = Boolean(
-    (!isSidePane || capabilities.canUseGoalAndSchedule) && (goalSupported !== undefined ? goalSupported : capabilities.canUseGoalAndSchedule),
+    (!isSidePane || capabilities.canUseGoalAndSchedule) &&
+      (codexMainAlwaysShowGoal || (goalSupported !== undefined ? goalSupported : capabilities.canUseGoalAndSchedule)),
   );
   const rawOptions = buildComposerAddMenuOptions({
     readOnly: disabled,

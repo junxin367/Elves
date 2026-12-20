@@ -288,8 +288,17 @@ export function PromptOptimizationControls({
           savedEffort: dialog.draft.reasoningEffort,
         });
 
+  const handlePromptOptContextMenu = (event: React.MouseEvent) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const pointerType = (event.nativeEvent as PointerEvent | undefined)?.pointerType;
+    // 按 6072e9be6 恢复（LP-0509）：仅 PC 网页与 Windows 客户端响应非触摸右键；只读或服务端不支持时明确弹出提示而非静默无响应。
+    if (!hasSettingsHandler || shouldBlockPromptOptimizationSettingsOpen({ pointerType, isAndroidContainer: state.isAndroidContainer })) return;
+    dialog.openSettings({ pointerType });
+  };
+
   return (
-    <div data-role="prompt-optimization-controls" className="inline-flex shrink-0 items-center">
+    <div data-role="prompt-optimization-controls" className="inline-flex shrink-0 items-center" onContextMenu={handlePromptOptContextMenu}>
       {/* 用户要求 hover 信息跟随 Codex 配色；浏览器原生 title 无法应用网页主题，编辑区改用可访问的普通提示层。（LP-0835 按 6072e9be6 恢复） */}
       <ComposerHoverTooltip content={btn.title} className="shrink-0">
         <button
@@ -299,21 +308,16 @@ export function PromptOptimizationControls({
           aria-busy={btn.isLoading}
           aria-label={btn.ariaLabel}
           title={btn.title}
-          // 对齐 6072e9be6 session-send-controller.js:895,1093,1107（LP-0537 / LP-0538）：空输入保持按钮启用并触发提示；主左键按下时防止抢走编辑器焦点。
-          disabled={disabled || btn.disabled}
+          // 对齐 6072e9be6 session-send-controller.js:895,1093,1107（LP-0537 / LP-0538 / LP-0509）：空输入保持按钮启用并触发提示；只读时用 aria-disabled 保留右键提示能力。
+          disabled={(disabled && !state.readOnly) || btn.disabled}
+          aria-disabled={disabled || btn.disabled || state.readOnly || undefined}
           onPointerDown={event => {
             if (shouldPreventOptimizeButtonPointerDown(event, typeof document !== "undefined" ? document.activeElement : null)) event.preventDefault();
           }}
-          onContextMenu={event => {
-            event.preventDefault();
-            event.stopPropagation();
-            const pointerType = (event.nativeEvent as PointerEvent | undefined)?.pointerType;
-            // 按 6072e9be6 恢复（LP-0509）：仅 PC 网页与 Windows 客户端响应非触摸右键；只读或服务端不支持时明确弹出提示而非静默无响应。
-            if (!hasSettingsHandler || shouldBlockPromptOptimizationSettingsOpen({ pointerType, isAndroidContainer: state.isAndroidContainer })) return;
-            dialog.openSettings({ pointerType });
-          }}
+          onContextMenu={handlePromptOptContextMenu}
           onClick={event => {
             event.preventDefault();
+            if (disabled || btn.disabled || state.readOnly) return;
             if (btn.isLoading) onCancel?.();
             else if (btn.canUndo) onUndo?.();
             else onTrigger?.();
@@ -323,7 +327,7 @@ export function PromptOptimizationControls({
             "prompt-optimize-button elves-focus-ring grid h-7 w-6 shrink-0 cursor-pointer place-items-center rounded-[6px] border-0 p-0 text-fg select-none",
             btn.buttonState === "optimized" ? "bg-[color-mix(in_srgb,var(--green)_14%,transparent)]" : "bg-transparent",
             btn.buttonState === "loading" && "animate-pulse motion-reduce:animate-none",
-            "disabled:cursor-not-allowed disabled:opacity-45",
+            "disabled:cursor-not-allowed disabled:opacity-45 aria-disabled:cursor-not-allowed aria-disabled:opacity-45",
           )}
         >
           {/* 对齐 6072e9be6 conversation.css:235：提示词优化 ✨️ 固定 16px 字号。 */}
@@ -344,6 +348,7 @@ export function PromptOptimizationControls({
             }}
             title="提示词优化设置"
             closeLabel="关闭提示词优化设置"
+            closeDisabled={dialog.saving}
             closeOnBackdropClick={false}
             className="prompt-optimization-settings w-[min(600px,calc(100vw-40px))] max-h-[min(760px,calc(100dvh-40px))]"
             footerClassName="justify-between flex-nowrap"

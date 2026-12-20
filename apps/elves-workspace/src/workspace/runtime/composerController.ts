@@ -1658,8 +1658,14 @@ class ComposerControllerRuntime {
     this.deps = resolveRuntimeStores(options);
     this.sidebarStore = options.sidebarStore ?? useSidebarStore;
     this.draftBacking = options.draftBacking ?? createDefaultDraftBacking();
-    this.draftAdapter = createDraftPersistenceAdapter(this.draftBacking);
     this.customSessionStorage = options.sessionStorage;
+    // 按 6072e9be6 恢复（LP-0494 / LP-0141）：向草稿与失败恢复持久化适配器透传 sessionStorage 与 getDeviceId，
+    // 确保主存储不可用时降级写入 sessionStorage['elves-failed-inputs'] 并执行 256 KiB 总上限校验，同时支持授权归属校验。
+    const resolvedSessionStorage = options.sessionStorage ?? resolveBrowserStorage("sessionStorage");
+    this.draftAdapter = createDraftPersistenceAdapter(this.draftBacking, "elves:drafts:v2", {
+      sessionStorage: resolvedSessionStorage,
+      getDeviceId: () => this.currentDeviceId(),
+    });
     this.customRecoveryStore = options.recoveryStore;
     this.setTimerFn = options.setTimer ?? createDefaultUnrefTimer;
     this.clearTimerFn = options.clearTimer ?? (id => clearTimeout(id as ReturnType<typeof setTimeout>));
@@ -1977,8 +1983,14 @@ class ComposerControllerRuntime {
         }
       }
       const effectiveReason = typeof reason === "string" && reason.trim() ? reason : "操作结果待确认";
-      this.markPendingUnknown(ctx.ownerKey, ctx.clientMessageId, ctx.authEpoch, reason ?? null);
-      await this.emitReceiptEvent(ctx.threadId, { kind: "post_unknown", action: ctx.action, result: { message: effectiveReason } });
+      // 按 6072e9be6 恢复（LP-0518 / LP-0290）：202 pending 属于正常在途等待，保持 sending 态（受 pendingFeedbackReady 防闪现门槛控制），
+      // 仅在真正进入 unknown 态时才调用 markPendingUnknown 并派发 post_unknown。
+      if (status === "pending") {
+        this.deps.receiptStore.getState().updatePendingState(ctx.ownerKey, ctx.clientMessageId, { state: "sending" }, ctx.authEpoch);
+      } else {
+        this.markPendingUnknown(ctx.ownerKey, ctx.clientMessageId, ctx.authEpoch, reason ?? null);
+        await this.emitReceiptEvent(ctx.threadId, { kind: "post_unknown", action: ctx.action, result: { message: effectiveReason } });
+      }
       this.schedulePendingRetry(ctx.ownerKey, ctx.receiptId, status === "pending" ? 2000 : 5000, {
         threadId: ctx.threadId,
         clientUserMessageId: ctx.clientMessageId,
@@ -4211,10 +4223,10 @@ class ComposerControllerRuntime {
     set.add(key);
   }
 
-  saveDraft = (threadId: string | null | undefined, draft: ComposerDraftPayload) => {
+  saveDraft = (threadId: string | null | undefined, draft: ComposerDraftPayload, options?: { readonly force?: boolean }) => {
     const scope = this.scope();
     this.trackDraftKey(scope, this.draftAdapter.resolveDraftKey(threadId));
-    return this.draftAdapter.saveDraft(scope, threadId, draft);
+    return this.draftAdapter.saveDraft(scope, threadId, draft, options);
   };
   loadDraft = (threadId: string | null | undefined) => {
     const scope = this.scope();

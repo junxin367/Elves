@@ -5107,6 +5107,12 @@ describe("LPK-root-pane-02: 逻辑对齐行为测试", () => {
 
     const rootSrc = readFileSync(path.join(WORKSPACE_ROOT, "src", "workspace", "WorkspaceRootApp.tsx"), "utf8");
     assert.match(rootSrc, /正在编辑的历史消息已不在当前记录中/, "WorkspaceRootApp 必须使用「正在编辑的历史消息已不在当前记录中」退出原因文案");
+    const convCtrlSrc = readFileSync(path.join(WORKSPACE_ROOT, "src", "workspace", "runtime", "conversationController.ts"), "utf8");
+    assert.match(
+      convCtrlSrc,
+      /onAbortIdleMessageEditFn\?\.\(threadId,\s*\{\s*reason:\s*"正在编辑的历史消息已不在当前记录中"\s*\}\)/,
+      "LP-0564：conversationController.ts 自动退出原因必须对齐「正在编辑的历史消息已不在当前记录中」",
+    );
   });
 
   // 源自旧代码：assets/harness/features/goal/status.js:716-749,883-907
@@ -5452,6 +5458,11 @@ describe("LPK-pane-goal-01", () => {
     assert.equal(protoCheck.okRes, true);
     assert.deepEqual(protoCheck.busyTrace, [true, false], "删除提交期间必须置忙态并在结束后释放");
     assert.equal(protoCheck.confirmArgs[0]?.title, "删除目标");
+    // LP-0605：SideSessionView 必须透传 activeGoal / threadCapabilities / onReloadGoal，驱动侧边紧凑目标条渲染「停止目标」与待确认回执操作
+    const sideViewSrc = readFileSync(path.join(WORKSPACE_ROOT, "src", "workspace", "reader", "SideSessionView.tsx"), "utf8");
+    assert.match(sideViewSrc, /activeGoal=/, "LP-0605：SideSessionView 必须透传 activeGoal");
+    assert.match(sideViewSrc, /threadCapabilities=/, "LP-0605：SideSessionView 必须透传 threadCapabilities");
+    assert.match(sideViewSrc, /onReloadGoal=/, "LP-0605：SideSessionView 必须透传 onReloadGoal");
     assert.equal(protoCheck.confirmArgs[0]?.msg, "删除当前目标？会话消息会保留。");
     assert.equal(protoCheck.apiCalls[0]?.url, "/api/action/updateGoal");
     assert.equal(protoCheck.apiCalls[0]?.payload?.operation, "delete");
@@ -5832,8 +5843,8 @@ describe("LPK-question-reply-p0-01", () => {
     await session?.close?.();
   });
 
-  // 源自旧位置：assets/harness/channels.js:532 & features/goal/status.js:718-972 & features/sidebar/actions.js:612,675,738
-  test("LP-0399: GoalBannerCard 与 SidebarRenameDialog 透传 online，离线时禁用控件并拦截提交（桌面 & 手机）", async () => {
+  // 源自旧位置：assets/harness/channels.js:532 & features/goal/status.js:718-972 & features/sidebar/actions.js:679,738-741,748
+  test("LP-0399: GoalBannerCard 与 SidebarRenameDialog 透传 online，离线时目标禁控、重命名不禁用控件但提交表单内报错且不发请求（桌面 & 手机）", async () => {
     await session.setViewport(1280, 860, false);
     await openSubScene("lp0399");
     await waitForPageCondition(session.cdp, `Boolean(document.querySelector('#lp0399-goal-a-box .goal-controls button'))`, { timeoutMs: 3000 });
@@ -5887,7 +5898,7 @@ describe("LPK-question-reply-p0-01", () => {
         timeoutMs: 2000,
       });
 
-      // 切换为离线，验证弹窗内保存、重新生成标题、恢复自动命名按钮均被禁用，且提交触发离线错误拦截
+      // 切换为离线：按 6072e9be6 actions.js:679,738-741,748，输入框与按钮仅在保存中禁用，离线提交在表单内显示连接错误且不发请求
       await session.cdp.eval(`window.__lpkQuestionReplyP001.setSidebarOnline(false)`);
       await new Promise(r => setTimeout(r, 80));
       const renameOffline = await session.cdp.eval(`(async () => {
@@ -5902,12 +5913,13 @@ describe("LPK-question-reply-p0-01", () => {
           const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
           setter?.call(input, '离线尝试改名');
           input.dispatchEvent(new Event('input', { bubbles: true }));
+          input.focus();
+          input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
         }
-        await new Promise(r => setTimeout(r, 30));
-        form?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-        await new Promise(r => setTimeout(r, 50));
+        await new Promise(r => setTimeout(r, 80));
         const errText = dialog?.querySelector('[role="alert"]')?.textContent?.trim() || '';
         return {
+          inputDisabled: Boolean(input?.disabled),
           saveDisabled: Boolean(saveBtn?.disabled),
           regenDisabled: Boolean(regenBtn?.disabled),
           resumeDisabled: Boolean(resumeBtn?.disabled),
@@ -5915,9 +5927,10 @@ describe("LPK-question-reply-p0-01", () => {
           logs: window.__lpkQuestionReplyP001.getLogs(),
         };
       })()`);
-      assert.equal(renameOffline.saveDisabled, true, `${vp.platform} 离线时重命名保存按钮必须禁用`);
-      assert.equal(renameOffline.regenDisabled, true, `${vp.platform} 离线时「重新生成标题」按钮必须禁用`);
-      assert.equal(renameOffline.resumeDisabled, true, `${vp.platform} 离线时「恢复自动命名」按钮必须禁用`);
+      assert.equal(renameOffline.inputDisabled, false, `${vp.platform} 离线未保存时重命名输入框不得禁用`);
+      assert.equal(renameOffline.saveDisabled, false, `${vp.platform} 离线未保存时重命名保存按钮不得禁用`);
+      assert.equal(renameOffline.regenDisabled, false, `${vp.platform} 离线未保存时「重新生成标题」按钮不得禁用`);
+      assert.equal(renameOffline.resumeDisabled, false, `${vp.platform} 离线未保存时「恢复自动命名」按钮不得禁用`);
       assert.equal(renameOffline.errText, "当前无法修改此会话名称，请检查连接和授权后重试。", `${vp.platform} 离线提交须展示离线错误提示`);
       assert.equal(renameOffline.logs.renameCalls.length, 0, `${vp.platform} 离线提交不得触发 onSubmitRenameThread`);
 

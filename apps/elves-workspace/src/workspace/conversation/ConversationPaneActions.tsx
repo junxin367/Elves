@@ -5,6 +5,7 @@ import type { ScrollAnchorController } from "../../engines/virtual";
 import { BLOCKED_EXPAND_EXTRA_TOLERANCE_PX, BLOCKED_EXPAND_HOLD_MS } from "../../engines/virtual/scrollAnchor";
 import { getMainConversationPane } from "../../protocol/core/pane-registry";
 import { messageActionState } from "../../protocol/messages/message-actions";
+import { useReceiptStore } from "../../stores/receiptStore";
 import { useThreadLiveStore } from "../../stores/threadLiveStore";
 import { focusPromptEditorWithGuard, resizePromptEditorInput } from "./ConversationDockStage";
 import {
@@ -459,22 +460,28 @@ export function useTranscriptStageHistoryActions({
   const { pane, isLoadingOlder = false, onAtTopLoadOlder, onAutoFollowChange, onRetryHistory } = props;
   const [loadingTurnId, setLoadingTurnId] = useState<string>("");
   const [retryingTopHistory, setRetryingTopHistory] = useState<boolean>(false);
+  const [localLoadingOlder, setLocalLoadingOlder] = useState<boolean>(false);
 
   const liveSlice = useThreadLiveStore(state => (pane.threadId ? (state.byThreadId[pane.threadId] ?? null) : null));
+  const receiptActiveTurnId = useReceiptStore(state => {
+    const ownerKey = pane.paneKind === "side" && pane.threadId ? `side:${pane.threadId}` : "main";
+    return state.owners[ownerKey]?.activities.activeTurnId ?? null;
+  });
   const turnsWithHistoryGap = useMemo(() => collectTurnsWithHistoryGap(liveSlice?.turns), [liveSlice?.turns]);
   const firstGapItemIdByTurn = useMemo(() => buildFirstGapItemIdByTurn(turnsWithHistoryGap, visibleItems), [turnsWithHistoryGap, visibleItems]);
 
-  // 按 6072e9be6 恢复（LP-0592）：收集编辑中、流式活跃（含 passiveActiveTurnId）与跳转锚点轮次的 Pin 保活集合
+  // 按 6072e9be6 恢复（LP-0592 / LP-0294）：收集编辑中、流式活跃（含 thread.activeTurnId / receipt.activeTurnId / passiveActiveTurnId / inProgress turns）与跳转锚点轮次的 Pin 保活集合
   const pinnedItemIds = useMemo(() => {
     const threadRec = liveSlice?.thread as { readonly activeTurnId?: string | null; readonly passiveActiveTurnId?: string | null } | null;
     return collectConversationPinnedItemIds({
       items: visibleItems,
       editingMessageId: props.editingMessageId,
       highlightedMessageId,
-      activeTurnId: threadRec?.activeTurnId ?? null,
+      activeTurnId: threadRec?.activeTurnId ?? receiptActiveTurnId ?? null,
       passiveActiveTurnId: threadRec?.passiveActiveTurnId ?? null,
+      turns: (liveSlice?.turns as readonly { readonly id?: string; readonly status?: unknown }[] | undefined) ?? [],
     });
-  }, [highlightedMessageId, liveSlice?.thread, props.editingMessageId, visibleItems]);
+  }, [highlightedMessageId, liveSlice?.thread, liveSlice?.turns, props.editingMessageId, receiptActiveTurnId, visibleItems]);
 
   // 按 6072e9be6 恢复（LP-0294）：计算历史终态非活跃非编辑无审批条目集合用于精准标注 .is-settled-turn
   const settledItemIds = useMemo(() => {
@@ -497,7 +504,14 @@ export function useTranscriptStageHistoryActions({
     });
   }, [isRunning, liveSlice?.thread, liveSlice?.turns, props.approvals, props.editingMessageId, props.elicitations, props.questions, visibleItems]);
 
-  const anyHistoryLoading = isLoadingOlder || retryingTopHistory || Boolean(loadingTurnId);
+  const effectiveLoadingOlder = isLoadingOlder || localLoadingOlder;
+  const anyHistoryLoading = effectiveLoadingOlder || retryingTopHistory || Boolean(loadingTurnId);
+  // 按 6072e9be6 恢复（LP-0559）：统一包装顶部「加载更早的消息」回调，加载期间同步驱动顶部「加载中…」与全部轮次断层按钮禁用态。
+  const handleAtTopLoadOlder = useCallback(() => {
+    if (!onAtTopLoadOlder || anyHistoryLoading) return;
+    setLocalLoadingOlder(true);
+    return Promise.resolve(onAtTopLoadOlder()).finally(() => setLocalLoadingOlder(false));
+  }, [anyHistoryLoading, onAtTopLoadOlder]);
   const handleRetryTopHistory = useCallback(() => {
     if (!onRetryHistory || anyHistoryLoading) return;
     setRetryingTopHistory(true);
@@ -558,10 +572,12 @@ export function useTranscriptStageHistoryActions({
   return {
     liveSlice,
     loadingTurnId,
+    effectiveLoadingOlder,
     anyHistoryLoading,
     firstGapItemIdByTurn,
     pinnedItemIds,
     settledItemIds,
+    handleAtTopLoadOlder,
     handleRetryTopHistory,
     handleLoadTurnOlderItems,
     handleScrollToVirtualTurn,

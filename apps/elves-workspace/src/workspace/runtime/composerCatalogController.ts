@@ -113,6 +113,7 @@ export interface SkillCatalogEntry {
   readonly path: string;
   readonly displayName?: string;
   readonly description?: string;
+  readonly argumentHint?: string;
   readonly backend?: string;
   readonly scope?: string;
   readonly command?: string;
@@ -848,9 +849,10 @@ class ComposerCatalogControllerRuntime {
   }
 
   private normalizeModelResponse(res: Record<string, unknown>, backend: ConversationBackend, instanceId: string, loadedAt: number): ModelCatalogSnapshot {
-    if (!Array.isArray(res?.data)) throw new Error("模型列表返回格式无效");
+    const rawList = Array.isArray(res?.data) ? res.data : Array.isArray(res?.models) ? res.models : null;
+    if (!rawList) throw new Error("模型列表返回格式无效");
     const allowUltra = res.ultraReasoningEnabled !== false;
-    const normalizedRaw = (res.data as readonly Record<string, unknown>[]).map(item => {
+    const normalizedRaw = (rawList as readonly Record<string, unknown>[]).map(item => {
       const rawId = typeof item.id === "string" && item.id.trim() ? item.id.trim() : typeof item.model === "string" ? item.model.trim() : "";
       const rawModel = typeof item.model === "string" && item.model.trim() ? item.model.trim() : rawId;
       return {

@@ -1,5 +1,5 @@
 import { Button, cn } from "@elves/ui";
-import { type ComponentProps, useEffect, useRef } from "react";
+import { type ComponentProps, type ReactNode, useEffect, useRef } from "react";
 import { buildComposerGuardSnapshot, evaluateComposerGuards } from "../../../../../assets/harness/core/action-guards.js";
 import { fitFloatingApprovalArea } from "../../protocol/composer/composer-rules";
 import type { RelatedOperationBannerItem, RelatedOperationRecord } from "../runtime/relatedOperationController";
@@ -433,6 +433,8 @@ export interface ConversationDockStageProps {
   readonly onPreviewAttachmentImage: (attachment: ComposerAttachmentRef) => void;
   readonly onPreviewAttachmentVideo?: (attachment: ComposerAttachmentRef) => void;
   readonly onJumpToQuoteSource?: (quote: TopQuoteCard) => void;
+  /** 按 6072e9be6 恢复（LP-0606）：主面板目标卡置于队列下方、输入框上方，与 ScheduledMessagesListBar 共存。 */
+  readonly goalBannerSlot?: ReactNode;
 }
 
 /**
@@ -456,6 +458,7 @@ export function ConversationDockStage({
   onPreviewAttachmentImage,
   onPreviewAttachmentVideo,
   onJumpToQuoteSource,
+  goalBannerSlot,
 }: ConversationDockStageProps) {
   const { pane } = props;
   const isSidePane = pane.paneKind === "side";
@@ -613,10 +616,14 @@ export function ConversationDockStage({
               composerDisabled={composerDisabled}
             />
           ) : null}
+
+          {/* 按 6072e9be6 恢复（LP-0606）：主面板目标卡（含空目标恢复行）位于队列区下方、输入框上方。 */}
+          {goalBannerSlot ? <div className="goal-dock-slot mx-[12px] mb-1.5 max-[760px]:mx-[8px]">{goalBannerSlot}</div> : null}
         </div>
 
-        {/* 按 6072e9be6 恢复（LP-0085）：旧位置 scripts/conversation-pane-dom.test.mjs:745；sideExpiredMode 过期只读态与 externalWriter 态仍挂载 PromptComposer 渲染 [data-role="side-expired-banner"] 等替代横幅。 */}
-        {pane.capabilities.canSend || Boolean(props.sideExpiredMode) || props.externalWriter === true ? (
+        {/* 按 6072e9be6 恢复（LP-0085 / LP-0508 / LP-0509）：非 subagent 只读态、过期只读态与 externalWriter 态仍挂载 PromptComposer（内部按 readOnly 禁用发送），保留只读态提示词优化右键提示与设置弹窗不卸载。 */}
+        {pane.paneKind !== "subagent" &&
+        (pane.capabilities.canSend || pane.capabilities.readOnly || Boolean(props.sideExpiredMode) || props.externalWriter === true) ? (
           <PromptComposer
             {...promptComposerBaseProps}
             onPreviewAttachmentVideo={props.onPreviewAttachmentVideo ?? onPreviewAttachmentVideo}

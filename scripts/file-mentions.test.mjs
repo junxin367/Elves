@@ -873,6 +873,49 @@ test("[第 2 轮架构收敛回归] WSL UNC 气泡属性保留与安全边界、
   );
   assert.deepEqual(mismatched.fileMentions, []);
 
+  // 4c) LP-0058 真实主面板撤回链：withdrawQueuedMessageToOrdinaryDraft 在 supportsQueuedWithdrawDraft=true 且服务端 draft 缺 fileMentions 时，
+  // 须用原始排队项 context.composerDraft 按 (_offset, _order) 精修还原手打 @README.md 与跨项目 projectId
+  const withdrawMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/queuedWithdrawModel.ts");
+  const richQueuedMsg = {
+    id: "q-lp0058-1",
+    clientUserMessageId: "client-lp0058-1",
+    createdAt: Date.now() - 5000,
+    text: "手打 @README.md 和 @README.md 再看 @E:/projA/README.md 与 @E:/projA/src/b.ts",
+    prompt: "手打 @README.md 和 @README.md 再看 @E:/projA/README.md 与 @E:/projA/src/b.ts",
+    status: "queued",
+    context: {
+      skills: [],
+      composerDraft: {
+        text: "手打 @README.md 和  再看  与 ",
+        skills: [],
+        fileMentions: [
+          { path: "src/b.ts", projectId: "projA", _offset: 23, _order: 2 },
+          { path: "README.md", projectId: "projA", _offset: 20, _order: 1 },
+          { path: "README.md", _offset: 16, _order: 0 },
+        ],
+      },
+    },
+  };
+  const withdrawn = await withdrawMod.withdrawQueuedMessageToOrdinaryDraft({
+    supportsQueuedWithdrawDraft: true,
+    message: richQueuedMsg,
+    currentQueueIds: ["q-lp0058-1"],
+    withdrawFromServer: async () => ({
+      status: "completed",
+      withdrawnDraft: {
+        text: richQueuedMsg.text,
+        prompt: richQueuedMsg.prompt,
+        skills: [],
+      },
+      queueInsertBeforeIds: [],
+    }),
+    showNotice: () => {},
+  });
+  assert.equal(withdrawn.ok, true);
+  assert.equal(withdrawn.draft?.text, "手打 @README.md 和  再看  与 ", "LP-0058：主面板撤回须保留前文手打 @README.md 原文");
+  assert.equal(withdrawn.draft?.fileMentions?.length, 3, "LP-0058：主面板撤回须还原 3 个 fileMentions");
+  assert.equal(withdrawn.draft?.fileMentions?.filter(item => item.projectId === "projA").length, 2, "LP-0058：主面板撤回须保留 2 个跨项目 projectId=projA");
+
   // 5) composerPrompt 产出的 fileMentionRangeSink 含精确 Unicode 码点 promptRange（含 emoji 代理对）
   const mentionRanges = [];
   const rawBody = "🚀手打 @README.md ";

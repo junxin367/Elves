@@ -2716,7 +2716,7 @@ test("2026-12-18 回归：会话工具调用展示对回 v0.1.3 基线且保留�
 
   // 8) 视图层源码契约：通用工具展开不渲染入参 JSON、含「纯文本」与「显示更多输出」，同时保留 fileChange 新版 MarkdownView diff 渲染
   const convDir = path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation");
-  const activitySrc = readFileSync(path.join(convDir, "ActivityGroup.tsx"), "utf8");
+  const activitySrc = `${readFileSync(path.join(convDir, "ActivityGroup.tsx"), "utf8")}\n${readFileSync(path.join(convDir, "ActivityStepItemDetails.tsx"), "utf8")}`;
   const toolOutputsSrc = readFileSync(path.join(convDir, "ToolOutputViews.tsx"), "utf8");
   const itemViewsSrc = readFileSync(path.join(convDir, "MessageItemViews.tsx"), "utf8");
   assert.equal(activitySrc.includes("step.argumentsText"), false, "ActivityGroup 展开通用工具严禁再渲染原始入参 JSON");
@@ -3452,6 +3452,12 @@ test("[LP-0001] 编辑 agy 消息遇 agyOnboardingRequired 实时/断线重连�
   assert.match(rootSrc, /editingOnboarding\s*:/, "LP-0001：WorkspaceRootApp 必须透传 editingOnboarding");
   assert.match(rootSrc, /onLaunchEditingOnboardingTerminal\s*:/, "LP-0001：WorkspaceRootApp 必须透传 onLaunchEditingOnboardingTerminal");
   assert.match(rootSrc, /onCopyEditingOnboardingCommand\s*:/, "LP-0001：WorkspaceRootApp 必须透传 onCopyEditingOnboardingCommand");
+  const editInlineSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/MessageEditInline.tsx"), "utf8");
+  assert.doesNotMatch(
+    editInlineSrc,
+    /useEffect\(\(\) => \{\s*setText\(extracted\.promptText\);\s*setQuotes\(extracted\.topQuotes\);\s*setInlineQuotes\(extracted\.inlineQuotes\);\s*setLocalValidationError\(""\);\s*\}, \[extracted\]\)/,
+    "LP-0001：MessageEditInline 不得在每次重渲染（extracted 引用变化）时把用户编辑草稿重置回原文，须仅在 item.id 切换时重置",
+  );
 });
 
 test("[LP-0286] 空闲历史行内编辑在目标消失或外部新轮次/压缩时自动退出并保留未提交修改，提交在途中绝不误退（搬自 cross-device-recovery-audit:627）", async () => {
@@ -4008,6 +4014,14 @@ test("[LP-0242] 跨会话隔离：按目标后端判断审批权限，并在 Wor
   const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
   assert.match(rootSrc, /resolveApprovalsAllowed/, "LP-0242：WorkspaceRootApp 生产代码必须调用 resolveApprovalsAllowed");
   assert.match(rootSrc, /capabilityOverrides\s*:\s*\{[\s\S]*?canApprove\s*:/, "LP-0242：createConversationPaneIdentity 必须传入按所属后端判定的 canApprove");
+  // LP-0242：侧边会话视图 SideSessionView 也必须按侧边会话自身后端独立调用 resolveApprovalsAllowed 写入 capabilityOverrides.canApprove
+  const sideSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionView.tsx"), "utf8");
+  assert.match(sideSrc, /resolveApprovalsAllowed/, "LP-0242：SideSessionView 必须按侧边会话自身后端调用 resolveApprovalsAllowed");
+  assert.match(
+    sideSrc,
+    /capabilityOverrides\s*:\s*\{[\s\S]*?canApprove\s*:/,
+    "LP-0242：SideSessionView 必须向 createConversationPaneIdentity 传入独立的 canApprove",
+  );
 });
 
 // LP-0314：旧用例原样搬自 temp/logic-parity/ref/scripts/harness-ui-state/07-ownership-deletion-send-recovery.case.mjs:4703「同授权切到另一会话后原发送成功仍清理原稿，不清当前会话新稿」
@@ -6665,6 +6679,21 @@ test("[LP-0507] 提示词优化跨会话运行态注册表：切走后台完成�
     assert.equal(stateMod.promptOptimizations.has(key), false);
     cc.dispose();
     h.runner.dispose();
+
+    // LP-0507：useWorkspaceRootAux.ts 的 applyActiveDraft 必须同步更新 promptOptContextRef.current.draft，
+    // 避免紧随其后的 registry.notifyHosts() 在 React 重渲染前读到旧文本把 optimized 重置回 idle
+    const auxSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts"), "utf8");
+    const applyBlock = auxSrc.slice(auxSrc.indexOf("applyActiveDraft:"), auxSrc.indexOf("loadBackgroundDraft:"));
+    assert.match(
+      applyBlock,
+      /promptOptContextRef\.current\s*=/,
+      "LP-0507：applyActiveDraft 必须同步刷新 promptOptContextRef.current.draft 以免 notifyHosts 同帧将 optimized 重置为 idle",
+    );
+    assert.match(
+      auxSrc,
+      /isRebinding:\s*\(\)\s*=>\s*promptOptContextRef\.current\.isDraftRebinding/,
+      "LP-0507：createPromptOptimizationRunner 须接入 isDraftRebinding 防止切会话异步加载草稿期间用旧稿签名误清目标优化态",
+    );
   }
 });
 
@@ -6718,6 +6747,14 @@ test("[LP-0508] 提示词优化运行期切换只读保持弹窗打开、禁用�
   assert.equal(engine.getState().canResetDefault, true);
   assert.equal(engine.getState().statusText, "");
   engine.close();
+
+  // LP-0508：ConversationPane 与 ConversationDockStage 对非 subagent 只读面板不得卸载停靠区与提示词优化弹窗
+  const paneSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationPane.tsx"), "utf8");
+  assert.doesNotMatch(
+    paneSrc,
+    /!pane\.capabilities\.readOnly && \(pane\.capabilities\.canApprove \|\| pane\.capabilities\.canSend\)/,
+    "LP-0508：非 subagent 只读面板不得卸载 ConversationDockStage，防止运行期切换只读时销毁提示词优化设置弹窗",
+  );
 });
 
 test("[LP-0509] 提示词优化右键打开门控提示、弹窗防误触关闭与底栏状态区/无障碍标签完整恢复", async () => {
@@ -6757,6 +6794,11 @@ test("[LP-0509] 提示词优化右键打开门控提示、弹窗防误触关闭�
   await engineUnsupported.open();
   assert.equal(engineUnsupported.getState().open, false);
   assert.deepEqual(noticesUnsupported, [{ msg: "当前服务尚不支持提示词优化设置，请更新服务后再试", isErr: true }]);
+
+  // LP-0509：ContainerDialog 支持 closeDisabled 且 ComposerAuxBars 传入 closeDisabled={dialog.saving}，只读时允许右键按钮外层容器弹出只读提示
+  const dialogSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/Dialog.tsx"), "utf8");
+  assert.match(dialogSrc, /closeDisabled\?: boolean/, "LP-0509：ContainerDialog 须支持 closeDisabled 属性禁用关闭按钮");
+  assert.match(auxBarsSrc, /closeDisabled=\{dialog\.saving\}/, "LP-0509：保存请求在途时须将关闭按钮置为禁用（closeDisabled={dialog.saving}）");
 
   // 2) ContainerDialog 必须防误触关闭、配置 closeLabel、包含底栏 status 区与按钮 aria-label
   assert.equal(/closeOnBackdropClick=\{false\}/.test(auxBarsSrc), true, "表单类弹窗必须显式禁用点击遮罩关闭（DESIGN.md 第 87 条）");
@@ -10435,6 +10477,16 @@ test("[LP-0078] 跨会话隔离：新建切换顺序、排队忙态隔离、隐�
   await Promise.resolve();
   assert.equal(fBusy.controller.hasQueuedActionBusyForThread("thread-a"), true);
   assert.equal(fBusy.controller.hasQueuedActionBusyForThread("thread-b"), false);
+  assert.equal(
+    fBusy.receiptStore.getState().getActivityForTarget("main", JSON.stringify(["thread", "thread-a"])).busy,
+    true,
+    "LP-0078：会话 A 队列动作在途时，主面板 thread-a 目标忙态应为 true",
+  );
+  assert.equal(
+    fBusy.receiptStore.getState().getActivityForTarget("main", JSON.stringify(["thread", "thread-b"])).busy,
+    false,
+    "LP-0078：会话 A 队列动作在途时，切到会话 B 目标忙态必须保持 false 不互锁",
+  );
   releaseBusy({ requestId: "rec-1", state: "completed", result: { ok: true, threadId: "thread-a", messageId: "queued-a", queuedMessages: [] } });
   await busyTask;
   assert.equal(fBusy.controller.hasQueuedActionBusyForThread("thread-a"), false);
@@ -10779,6 +10831,25 @@ test("[LP-0526] IME 组合预览不改写 Esc/已插入 Slash 抑制与模型菜
   const fakeDoc = { hidden: false, activeElement: null, querySelector: () => null };
   assert.equal(menusMod.focusSelectedModelMenuOption(fakeMenu, fakeDoc), true);
   assert.equal(focusedItem, "optSelected", "打开已缓存模型菜单应聚焦当前已选中项");
+
+  // 3) LP-0526：composerCatalogController.loadModels 须兼容 { ok: true, models: [...] } 响应格式，不把已选模型降级为 disabled 隐藏项
+  const catalogMod = await server.ssrLoadModule("/src/workspace/runtime/composerCatalogController.ts");
+  const catalogCtrl = catalogMod.createComposerCatalogController({
+    transport: {
+      requestJson: async () => ({
+        ok: true,
+        models: [
+          { id: "claude-sonnet-4-20250514", displayName: "Claude Sonnet 4", defaultReasoningEffort: "medium" },
+          { id: "claude-haiku-3-5", displayName: "Claude Haiku 3.5", defaultReasoningEffort: "low" },
+        ],
+      }),
+      getAuthScope: () => "scope-lp0526",
+    },
+  });
+  const loadedModelsSnap = await catalogCtrl.loadModels({ backend: "claude", instanceId: "claude:lp0526", forceReload: true });
+  assert.equal(loadedModelsSnap.models.length, 2, "LP-0526：loadModels 须解析 { models: [...] } 响应");
+  assert.equal(loadedModelsSnap.models[0]?.id, "claude-sonnet-4-20250514");
+  catalogCtrl.dispose();
 });
 
 test("[LP-0528] 模型菜单加载占位「正在读取可用模型…」、失败顶部错误提示与 ArrowDown/ArrowUp/Home/End 键盘导航（旧位置 session-menu-controller.js:732-774）", async () => {
@@ -10846,6 +10917,14 @@ test("[LP-0528] 模型菜单加载占位「正在读取可用模型…」、失�
   assert.equal(fakeDoc.activeElement, e2, "首项按 ArrowUp 须循环回到尾项");
   fireKey("Home");
   assert.equal(fakeDoc.activeElement, m1);
+
+  // 3) LP-0528：ComposerModelEffortMenu 须在弹层挂载及异步加载完成后通过 effect 聚焦已选模型，而非依赖早于 React 提交的 queueMicrotask
+  const menusSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ComposerToolbarMenus.tsx"), "utf8");
+  assert.match(
+    menusSrc,
+    /focusSelectedModelMenuOption\(menuContentRef\.current\)/,
+    "LP-0528：ComposerModelEffortMenu 须在 React 提交完整模型列表后的 effect 中调用 focusSelectedModelMenuOption(menuContentRef.current)",
+  );
 });
 
 /* ---------- LPK-send-aux-p0-01: LP-0519 / LP-0520 / LP-0521 / LP-0543 / LP-0545 / LP-0547 ---------- */
@@ -12391,6 +12470,15 @@ test("[LP-0565] 单轮较早过程记录补载接线与 AGY 被动唤醒完整�
   rowProps.onLoadOlderTurnItems("turn-gap-1", "cursor-turn-gap-1");
   assert.deepEqual(loadedCalls, [["turn-gap-1", "cursor-turn-gap-1"]], "活动组加载更早过程记录回调须透传 turnId 与 cursor");
   assert.match(paneSrc, /onLoadOlderTurnItems:\s*handleLoadTurnOlderItems/, "ConversationPane 须将 handleLoadTurnOlderItems 透传至 MessageRow/ActivityGroup");
+  // LP-0565：WorkspaceRootApp 与 SideSessionView 须把 conversation.loadOlderTurnItems 接入 ConversationPane.onLoadOlderTurnItems，避免回退整会话分页丢 turnId/itemCursor
+  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  const sideSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionView.tsx"), "utf8");
+  assert.match(
+    rootSrc,
+    /onLoadOlderTurnItems\s*:/,
+    "LP-0565：WorkspaceRootApp 必须向 ConversationPane 传入 onLoadOlderTurnItems 调用 conversation.loadOlderTurnItems",
+  );
+  assert.match(sideSrc, /onLoadOlderTurnItems\s*=/, "LP-0565：SideSessionView 必须向 SideConversationPane 传入 onLoadOlderTurnItems");
 });
 
 // LP-0616：对照旧位置 assets/harness/features/messages/activity.js:109-112, 324-345
@@ -13252,6 +13340,20 @@ test("[LP-0606] 主会话目标卡空目标核对恢复行、查看目标详情�
     pendingRecord: { id: "p1", deviceId: "d1", payload: { threadId: "t1" }, state: "pending" },
   });
   assert.equal(pendingCtrl.editTitle, "目标操作待确认，点击核对回执");
+
+  // LP-0606：主会话 GoalBannerCard 须经 ConversationDockStage 渲染在队列下方、输入框上方，且仅存在待核对编辑回执时恢复行按钮为「核对」
+  const dockSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationDockStage.tsx"), "utf8");
+  const rootMod = await server.ssrLoadModule("/src/workspace/WorkspaceRootApp.tsx");
+  assert.match(dockSrc, /goalBannerSlot/, "LP-0606：ConversationDockStage 须在队列下方、输入框上方承接主会话目标卡 goalBannerSlot");
+  const editRecovery = rootMod.buildActiveGoalRecoveryNotice({
+    pendingRecord: { id: "rec-606", deviceId: "dev-606", state: "unknown", payload: { threadId: "t-606" } },
+    composerRecovery: null,
+    currentDeviceId: "dev-606",
+    online: true,
+    hasReceiptRequest: false,
+  });
+  assert.equal(editRecovery?.checkReceiptLabel, "核对", "LP-0606：无活跃目标但有待确认编辑回执时恢复行按钮文案须为「核对」");
+  assert.equal(editRecovery?.checkReceiptAriaLabel, "核对目标操作回执");
 });
 
 // 旧位置：assets/harness/attachments.js:1717, 1749, 1837-2095
@@ -14069,6 +14171,12 @@ test("[LP-0061] Claude 队列图片能力按会话判定不借用 Codex，新会
     assert.equal(unknownClaudeCompaction.compacting, false, "压缩回执 unknown 不得误判为 compacting=true 进行中");
     assert.equal(unknownClaudeCompaction.compactionState?.state, "unknown", "unknown 恢复横幅状态须继续保留");
     assert.equal(unknownClaudeCompaction.compactionDisabled, true, "unknown 压缩锁定态仍禁止重复触发 /compact");
+    const rootSrc0061 = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+    assert.doesNotMatch(
+      rootSrc0061,
+      /compacting:\s*compactionLocked,\s*\n\s*compactionState,/,
+      "LP-0061：WorkspaceRootApp 传给 ConversationPane 的 compacting 必须使用 compactionInProgress 而非 compactionLocked，避免 unknown 态误报压缩中",
+    );
 
     const ackPendingClaudeCompaction = rootMod.resolveThreadCompactionControlState({
       capabilities: { compact: true },
@@ -15747,6 +15855,28 @@ test("[LP-0488] 主会话输入区 deleting 与 instanceEnabled 同源门禁，�
   }
 
   // 2) 所选实例已禁用（20db3e3e7 / UI-010）：已有会话或新建态选到禁用实例时，发送、+ 菜单、目标与提交流程同步禁用
+  const composerGuardsMod = await server.ssrLoadModule("/src/workspace/conversation/promptComposerGuards.ts");
+  const disabledSendControls = composerGuardsMod.resolvePromptComposerSendControls({
+    isDisabled: false,
+    isPromptDisabled: false,
+    sending: false,
+    showStopButton: false,
+    hasSubmittableContent: true,
+    isSteerAction: false,
+    sendDisposition: "send",
+    instanceDisabled: true,
+    connected: true,
+    readOnly: false,
+    deleting: false,
+  });
+  assert.equal(disabledSendControls.sendDisabled, true, "LP-0488：instanceDisabled=true 时 resolvePromptComposerSendControls 必须禁用发送按钮");
+  const rootSrc0488 = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(
+    rootSrc0488,
+    /claudeCommandSupported\("goal",\s*\{[\s\S]{0,160}nativeCapabilities:/,
+    'LP-0488：WorkspaceRootApp 须将当前实例已加载的 nativeCapabilities 透传给 claudeCommandSupported("goal", ...)',
+  );
+
   const disabledExisting = rootMod.resolveMainComposerInstanceState({
     creating: false,
     selectedThreadId: "thread-disabled-codex",

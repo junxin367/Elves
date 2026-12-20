@@ -226,6 +226,7 @@ export function usePromptComposerSubmitAction(params: {
     readOnly: Boolean(capabilities.readOnly || props.readOnly === true),
     connected: props.connected ?? true,
     deleting: props.deleting === true,
+    instanceDisabled: props.instanceDisabled === true,
     pendingReceipt: hasRealPendingReceipt,
   });
 

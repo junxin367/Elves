@@ -459,6 +459,10 @@ export function Tooltip({
     };
   }, [pinned, sideHoverPoint]);
 
+  const assignTooltipTriggerRef = useCallback((node: HTMLElement | null) => {
+    triggerRef.current = node;
+  }, []);
+
   const hasContent = content !== null && content !== undefined && content !== "";
   if (disabled || !hasContent) {
     return <>{children}</>;
@@ -551,10 +555,6 @@ export function Tooltip({
     : undefined;
 
   const pinnedAsDialog = pinned && Boolean(ariaLabel);
-
-  const assignTooltipTriggerRef = useCallback((node: HTMLElement | null) => {
-    triggerRef.current = node;
-  }, []);
 
   return (
     <BaseTooltip.Root open={effectiveOpen} defaultOpen={undefined} onOpenChange={handleOpenChange} disableHoverablePopup={!allowPointerInteraction}>

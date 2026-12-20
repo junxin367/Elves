@@ -136,6 +136,9 @@ export function MessageEditInline({
   className,
 }: MessageEditInlineProps) {
   const extracted = useMemo(() => extractEditableQuotesFromMessage(item), [item]);
+  const extractedRef = useRef(extracted);
+  extractedRef.current = extracted;
+  const lastEditItemIdRef = useRef(item.id);
   const [text, setText] = useState(extracted.promptText);
   const [quotes, setQuotes] = useState<readonly TopQuoteCard[]>(extracted.topQuotes);
   const [inlineQuotes, setInlineQuotes] = useState<readonly InlineQuoteChip[]>(extracted.inlineQuotes);
@@ -149,12 +152,16 @@ export function MessageEditInline({
   const statusId = `message-editor-status-${idSeed}`;
   const hintId = `message-editor-hint-${idSeed}`;
 
+  // 按 6072e9be6 恢复（LP-0001）：仅在切换编辑目标 item.id 时重置草稿，避免父组件重渲染挂载引导区或回执更新时清空用户输入。
   useEffect(() => {
-    setText(extracted.promptText);
-    setQuotes(extracted.topQuotes);
-    setInlineQuotes(extracted.inlineQuotes);
+    if (lastEditItemIdRef.current === item.id) return;
+    lastEditItemIdRef.current = item.id;
+    const latest = extractedRef.current;
+    setText(latest.promptText);
+    setQuotes(latest.topQuotes);
+    setInlineQuotes(latest.inlineQuotes);
     setLocalValidationError("");
-  }, [extracted]);
+  }, [item.id]);
 
   useEffect(() => {
     setLocalRevealCommand(false);

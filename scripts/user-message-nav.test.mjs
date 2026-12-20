@@ -583,6 +583,14 @@ test("[LP-0589] UserMessageNavRail 键盘漫游：Alt+Arrow 避让、ArrowRight 
   });
   assert.equal(escClosed.kind, "noop", "预览未开启时按 Escape 不拦截冒泡");
   assert.equal(escClosed.stopPropagation, false);
+
+  // LP-0589：原生 DOM keydown 监听必须绑定在 UserMessageNavRail 的 aside 容器上，在事件冒泡到 #messages 前调用 stopPropagation
+  const navRailSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/UserMessageNavRail.tsx"), "utf8");
+  assert.match(
+    navRailSrc,
+    /aside\.addEventListener\(["']keydown["']/,
+    "LP-0589：UserMessageNavRail 必须在原生 aside DOM 上拦截 Escape keydown 并 stopPropagation，防止冒泡到 #messages",
+  );
 });
 
 // LP-0523：旧用例搬自 ref/scripts/harness-ui-state/18-skills-effort-approval-deck.case.mjs:4809 & composer.js:175-308
@@ -760,6 +768,16 @@ test("[LP-0559] 顶部历史分页按钮与轮次断层加载按钮：可见 UI�
   assert.match(turnGapHtml, /disabled=""/);
   assert.match(turnGapHtml, />加载中…<\/button>/);
   assert.doesNotMatch(turnGapHtml, /title=/);
+
+  // LP-0559：ActivityGroup 内部轮次断层按钮同样须设置 aria-label、无 title，并在任意历史加载期间禁用；且 ConversationPaneActions 须统一管理顶部加载态与轮次断层按钮联动禁用
+  const activitySrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ActivityGroup.tsx"), "utf8");
+  assert.match(
+    activitySrc,
+    /resolveHistoryLoadButtonState/,
+    "LP-0559：ActivityGroup 轮次断层按钮必须复用 resolveHistoryLoadButtonState 同步 aria-label、disabled 与加载中…文字",
+  );
+  const paneActionsSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationPaneActions.tsx"), "utf8");
+  assert.match(paneActionsSrc, /handleAtTopLoadOlder/, "LP-0559：ConversationPaneActions 须统一包装顶部加载更早消息状态以同步禁用全部轮次断层按钮");
 });
 
 // LP-0581：旧实现 ref/assets/harness/features/conversation/task-plan-scroll.js:1-265 & product-behavior.md:972-974
@@ -1061,6 +1079,24 @@ test("[LP-0592] VirtualizedTranscript 与 ConversationPane 钉住编辑中/流�
     totalCount: items.length,
   });
   assert.deepEqual(released, [150, 151, 152]);
+
+  // 4) 仅 turn.status === "inProgress"（无 thread.activeTurnId）以及同轮后项 streaming 时，须整轮（含首条 userMessage）均被 Pin 保活
+  const pinnedByTurnStatus = paneMod.collectConversationPinnedItemIds({
+    items: [
+      { id: "u-0", role: "user", turnId: "turn-0", text: "用户0", streaming: false },
+      { id: "a-0", role: "assistant", turnId: "turn-0", text: "回复0", streaming: false },
+      { id: "u-1", role: "user", turnId: "turn-1", text: "用户1", streaming: false },
+      { id: "a-1", role: "assistant", turnId: "turn-1", text: "回复1", streaming: true },
+    ],
+    turns: [
+      { id: "turn-0", status: "inProgress" },
+      { id: "turn-1", status: "completed" },
+    ],
+  });
+  assert.ok(pinnedByTurnStatus.includes("u-0") && pinnedByTurnStatus.includes("a-0"), "turn.status==='inProgress' 轮次全部消息必须被 Pin 保活");
+  assert.ok(pinnedByTurnStatus.includes("u-1") && pinnedByTurnStatus.includes("a-1"), "同轮后项 streaming=true 时前置 userMessage 也必须整轮保活");
+  const paneActionsSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationPaneActions.tsx"), "utf8");
+  assert.match(paneActionsSrc, /turns\s*:/, "ConversationPaneActions 必须将 liveSlice?.turns 传入 collectConversationPinnedItemIds");
 });
 
 // ---------------------------------------------------------------------------
@@ -1403,6 +1439,13 @@ test("[LP-0587] 远端跳转失败/不支持/目标已删中文提示与 Toast �
   assert.equal(recovered.ok, true);
   assert.equal(recovered.messageId, "u-remote-0");
   assert.equal(recovered.turnId, "turn-remote-0");
+
+  // LP-0587 & LP-0159：ConversationPaneScrollHelpers 跳转在 reduced-motion 或远端即时定位下使用非 smooth，且目标 DOM 缺失时返回 false 触发中文提示
+  const scrollHelperSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationPaneScrollHelpers.ts"), "utf8");
+  assert.match(scrollHelperSrc, /prefers-reduced-motion/, "LP-0159：handleJumpToMessage 在 prefers-reduced-motion 下必须降级为 auto 非 smooth 滚动");
+  assert.match(scrollHelperSrc, /return false/, "LP-0587：handleJumpToMessage 在目标 DOM 缺失时必须返回 false 以便触发「目标消息已被删除或回退，无法定位」");
+  const panePartsSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationPaneParts.tsx"), "utf8");
+  assert.match(panePartsSrc, /return interactions\.handleJumpToMessage/, "LP-0587：handleJumpToMessageWithLock 必须透传 handleJumpToMessage 的布尔返回值");
 
   // 5) 抛异常且非 abort → 中文兜底并回调 onNotice；abort 时静默取消
   const thrown = await navMod.runRemoteNavEntryJump({

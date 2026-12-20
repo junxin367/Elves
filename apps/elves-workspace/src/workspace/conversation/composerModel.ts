@@ -406,14 +406,15 @@ export function createDraftPersistenceAdapter(
 
   return {
     resolveDraftKey,
-    async saveDraft(scope, threadId, draft) {
+    async saveDraft(scope, threadId, draft, saveOptions) {
       if (!isOwnedScope(scope)) return null;
       const key = resolveDraftKey(threadId);
       const storageKey = draftStorageKey(scope, key);
       const empty = isDraftContentEmpty(draft);
       const nextFingerprint = empty ? EMPTY_DRAFT_FINGERPRINT : buildDraftContentFingerprint(draft);
       const cached = lastPersistedByStorageKey.get(storageKey);
-      if (cached && cached.fingerprint === nextFingerprint) {
+      // 按 6072e9be6 恢复（LP-0127 / LP-0599）：常规自动保存按指纹未改动零写入；显式恢复草稿（force: true）须强制落盘，避免外部清理存储后被内存缓存跳过。
+      if (saveOptions?.force !== true && cached && cached.fingerprint === nextFingerprint) {
         return cached.record;
       }
       if (empty) {

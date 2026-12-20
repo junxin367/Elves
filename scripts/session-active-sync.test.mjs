@@ -592,6 +592,38 @@ test("[LP-0558] 分支回执校验、切走防抢跳、侧栏刷新失败提示�
   assert.deepEqual(asyncSelected, ["fork-new"]);
   assert.deepEqual(asyncFocused, ["fork-new"]);
   assert.ok(asyncNotices.some(n => !n.isError && n.message === "已分支到新聊天"));
+
+  // 7) 生产 conversationController.forkThreadAtTurn 遇到 sourceThreadId 不匹配回执时，错误文案须严格对齐 6072e9be6「分支回执身份不匹配」
+  const convMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/conversationController.ts");
+  const liveMod = await importWorkspaceModule("apps/elves-workspace/src/stores/threadLiveStore.ts");
+  const receiptMod = await importWorkspaceModule("apps/elves-workspace/src/stores/receiptStore.ts");
+  const sessionMod = await importWorkspaceModule("apps/elves-workspace/src/stores/sessionStore.ts");
+  const conv = convMod.createConversationController({
+    transport: {
+      requestJson: async (_p, _b, opts) => ({
+        requestId: opts?.idempotencyKey || "fork-bad-1",
+        state: "completed",
+        result: { ok: true, status: "created", sourceThreadId: "wrong-source", threadId: "fork-bad", conversationId: "fork-bad" },
+      }),
+      getAuthScope: () => "scope-558",
+      randomId: () => "fork-bad-1",
+    },
+    liveStore: liveMod.createThreadLiveStore(),
+    receiptStore: receiptMod.createReceiptStore(),
+    sessionStore: sessionMod.useSessionStore,
+    paneKind: "main",
+    paneId: "main-558",
+  });
+  try {
+    const mismatchOut = await conv.forkThreadAtTurn("main-src-558", "turn-1");
+    assert.equal(mismatchOut.status, "unknown");
+    assert.ok(
+      String(mismatchOut.error || "").includes("分支回执身份不匹配"),
+      `分支回执身份不匹配错误文案必须包含「分支回执身份不匹配」，实际为：${mismatchOut.error}`,
+    );
+  } finally {
+    conv.dispose();
+  }
 });
 
 // 对应旧实现：assets/harness/features/conversation/selection.js:450-456 & history.js:943-946
@@ -724,6 +756,51 @@ test("[LP-0580] 切后台与动态开启 prefers-reduced-motion: reduce 时立�
     disposeLegacy();
   }
   assert.equal(legacyHandler, null, "卸载时应调用 removeListener 清理旧版监听");
+
+  // 2) 生产链路校验：eventsBridge 收到超长 item/agentMessage/delta 时同步驱动 streamPacer（首帧缓释未吐完尾字），切后台立即落定全文；且 ConversationPane 接入 useStreamPacedText
+  const eventsMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/eventsBridge.ts");
+  const liveMod = await importWorkspaceModule("apps/elves-workspace/src/stores/threadLiveStore.ts");
+  const receiptMod = await importWorkspaceModule("apps/elves-workspace/src/stores/receiptStore.ts");
+  const sidebarMod = await importWorkspaceModule("apps/elves-workspace/src/stores/sidebarStore.ts");
+  const sessionMod = await importWorkspaceModule("apps/elves-workspace/src/stores/sessionStore.ts");
+  const pacerStore = pacerStoreMod.createStreamPacerExternalStore();
+  const fakeDoc2 = createSimpleEventTarget({ hidden: false });
+  const fakeMm2 = createSimpleEventTarget({ matches: false });
+  const prevDoc = globalThis.document;
+  const prevMm = globalThis.matchMedia;
+  globalThis.document = fakeDoc2;
+  globalThis.matchMedia = () => fakeMm2;
+  const stopPacer = pacerStoreMod.installWorkspaceStreamPacer({ store: pacerStore, document: fakeDoc2, matchMedia: () => fakeMm2 });
+  try {
+    const live = liveMod.createThreadLiveStore();
+    const bridge = eventsMod.createWorkspaceEventsBridge({
+      threadLiveStore: live,
+      receiptStore: receiptMod.createReceiptStore(),
+      sidebarStore: sidebarMod.createSidebarStore(),
+      sessionStore: sessionMod.useSessionStore,
+      streamPacerStore: pacerStore,
+    });
+    const tid = "lp-0580-tid";
+    const itemId = "lp-0580-item-1";
+    const fullText = `LP0580_HEAD_${"流式缓释测试正文片段。".repeat(200)}END_TAIL_999`;
+    bridge.receive({ method: "item/started", params: { threadId: tid, turnId: "t-1", item: { id: itemId, type: "agentMessage", text: "" } } });
+    bridge.receive({ method: "item/agentMessage/delta", params: { threadId: tid, turnId: "t-1", itemId, delta: fullText } });
+    const snapBefore = pacerStore.getDisplayedLengthSnapshot(`${tid}:${itemId}`);
+    assert.ok(
+      snapBefore.displayedLength > 0 && snapBefore.displayedLength < fullText.length,
+      "长流式 delta 首帧须进入流式缓释（0 < displayedLength < fullLength）",
+    );
+    fakeDoc2.hidden = true;
+    fakeDoc2.dispatchEvent("visibilitychange");
+    const snapAfter = pacerStore.getDisplayedLengthSnapshot(`${tid}:${itemId}`);
+    assert.equal(snapAfter.displayedLength, -1, "切后台 visibilitychange 后须立即冲刷落定全文");
+  } finally {
+    stopPacer();
+    globalThis.document = prevDoc;
+    globalThis.matchMedia = prevMm;
+  }
+  const paneSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationPane.tsx"), "utf8");
+  assert.match(paneSrc, /useStreamPacedText\(/, "ConversationPane 渲染流式正文必须接入 useStreamPacedText");
 });
 
 // 对应旧实现：assets/harness/features/session/page-lifecycle.js:521-525 & lifecycle.js:rememberPageInputs

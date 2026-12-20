@@ -5395,6 +5395,40 @@ describe("LPK-side-runtime-01: 侧边运行时稳定性、排队隔离、审批�
     );
     assert.ok(genericErrHtml.includes("最新消息加载失败"), "普通历史错误须显示标题“最新消息加载失败”");
     assert.ok(genericErrHtml.includes("重试"));
+
+    // 5) 持久侧边（ephemeral: false）遇 410 不得被误判为临时侧边 SIDE_EXPIRED，须抛出供 missing_error 占位；遇 503 sessionStoreSyncing 须透传至 SideSessionView
+    const convMod = await ssr.ssrLoadModule("/src/workspace/runtime/conversationController.ts");
+    const liveMod = await ssr.ssrLoadModule("/src/stores/threadLiveStore.ts");
+    const receiptMod = await ssr.ssrLoadModule("/src/stores/receiptStore.ts");
+    const sessionMod = await ssr.ssrLoadModule("/src/stores/sessionStore.ts");
+    const sideCtrl410 = convMod.createConversationController({
+      transport: {
+        requestJson: async () => {
+          throw Object.assign(new Error("thread not loaded: side-miss-552"), { code: 410, errorCode: "threadNotFound" });
+        },
+        getAuthScope: () => "scope-552",
+      },
+      liveStore: liveMod.createThreadLiveStore(),
+      receiptStore: receiptMod.createReceiptStore(),
+      sessionStore: sessionMod.useSessionStore,
+      paneKind: "side",
+      paneId: "side-552-410",
+      initialThreadId: "side-miss-552",
+      ephemeral: false,
+    });
+    try {
+      await assert.rejects(
+        () => sideCtrl410.reloadThread("side-miss-552"),
+        err => err?.code === 410,
+        "持久侧边（ephemeral:false）遇 410 必须抛出缺失异常供 missing_error 占位展示「重新检查」，绝不得误走 SIDE_EXPIRED 返回 expired:true",
+      );
+    } finally {
+      sideCtrl410.dispose();
+    }
+    const sideViewSrc = await readFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionView.tsx"), "utf8");
+    const sidePartsSrc = await readFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionViewParts.tsx"), "utf8");
+    assert.match(sideViewSrc, /ephemeral\s*:\s*isEphemeral/, "SideSessionView 创建 sideController 必须传入 ephemeral: isEphemeral");
+    assert.match(sidePartsSrc, /session_store_syncing/, "useSideThreadLoader 必须消费 reloadThread 返回的 session_store_syncing 并更新 errorCode");
   });
 });
 
@@ -6753,5 +6787,22 @@ describe("LPK-reader-p1-07: 任务身份守卫、标签右键菜单、并发无�
     assert.ok(terminalHtml.includes("未找到该侧边会话回执（服务可能已重启），请核对关联会话列表后解除锁定。"));
     assert.ok(terminalHtml.includes('aria-label="确认已核对关联会话列表并解除锁定"'));
     assert.ok(terminalHtml.includes("已核对，解除锁定"));
+  });
+
+  test("LP-0787：侧边会话输入区点击跨项目 @file 芯片须将 opts.projectId 透传给 onOpenFile(path, null, projectId)", async () => {
+    const ssr = await getSsr();
+    const partsMod = await ssr.ssrLoadModule("/src/workspace/reader/SideSessionViewParts.tsx");
+    const calls = [];
+    const handlers = partsMod.createSideDraftAndFileHandlers({
+      updateDraft: () => {},
+      onNotice: () => {},
+      onOpenFile: (filePath, line, sourceProjectId) => {
+        calls.push({ filePath, line, sourceProjectId });
+      },
+    });
+    assert.equal(typeof handlers.onOpenFileMention, "function");
+    handlers.onOpenFileMention("cross-secret.txt", { isDir: false, projectId: "lpv-proj-other" });
+    handlers.onOpenFileMention("dir-entry", { isDir: true, projectId: "lpv-proj-other" });
+    assert.deepEqual(calls, [{ filePath: "cross-secret.txt", line: null, sourceProjectId: "lpv-proj-other" }]);
   });
 });

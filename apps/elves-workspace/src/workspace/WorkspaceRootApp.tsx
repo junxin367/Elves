@@ -1616,6 +1616,7 @@ type ModelCatalogState = {
   readonly ready: boolean;
   readonly fastModeAvailability: unknown;
   readonly fastModelAliases: Readonly<Record<string, string>> | null;
+  readonly nativeCapabilities: Readonly<Record<string, unknown>> | null;
   readonly error: string;
 };
 const EMPTY_MODEL_CATALOG: ModelCatalogState = {
@@ -1628,6 +1629,7 @@ const EMPTY_MODEL_CATALOG: ModelCatalogState = {
   ready: false,
   fastModeAvailability: null,
   fastModelAliases: null,
+  nativeCapabilities: null,
   error: "",
 };
 
@@ -2064,6 +2066,7 @@ export function resolveActiveModelCatalogState(params: {
         ready: true,
         fastModeAvailability: hot.fastModeAvailability ?? null,
         fastModelAliases: hot.fastModelAliases ?? null,
+        nativeCapabilities: (hot.nativeCapabilities as Readonly<Record<string, unknown>> | null | undefined) ?? null,
         error: "",
       };
     }
@@ -2216,6 +2219,7 @@ function useComposerModels(params: {
         ready: true,
         fastModeAvailability: snap.fastModeAvailability ?? null,
         fastModelAliases: snap.fastModelAliases ?? null,
+        nativeCapabilities: (snap.nativeCapabilities as Readonly<Record<string, unknown>> | null | undefined) ?? null,
         error: "",
       });
       // 按 6072e9be6 恢复（LP-0237）：旧位置 assets/harness/features/composer/models.js:168 & capabilities.js:274-305；
@@ -2246,6 +2250,7 @@ function useComposerModels(params: {
           ready: false,
           fastModeAvailability: null,
           fastModelAliases: null,
+          nativeCapabilities: null,
           error: "",
         }));
       const applySnapshot = (snap: Awaited<ReturnType<ComposerController["loadModels"]>>) => {
@@ -2430,6 +2435,7 @@ function useComposerModels(params: {
     manualEffort: activeManual?.effort ?? "",
     choiceVersion: activeManual?.version ?? manualChoice.version,
     allowUltra: activeCatalog.allowUltra,
+    nativeCapabilities: activeCatalog.nativeCapabilities,
     catalogMeta,
     selectModel,
     selectEffort,
@@ -2641,9 +2647,13 @@ export function buildActiveGoalRecoveryNotice({
   const feedbackReady = pendingFeedbackReady(record);
   if (!unavailable && !feedbackReady) return null;
   const customReason = !pendingRecord && typeof composerRecovery?.reason === "string" && composerRecovery.reason.trim() ? composerRecovery.reason.trim() : "";
+  // 按 6072e9be6 恢复（LP-0606 / LP-0386）：编辑目标待确认（pendingRecord）在无活跃目标恢复行展示「核对」（aria-label="核对目标操作回执"），
+  // 创建目标待确认（composerRecovery）沿用「查回执」并保持重新读取与已人工确认入口。
+  const isEditPending = Boolean(pendingRecord && !composerRecovery);
   return {
     text: unavailable ? "目标操作回执属于旧设备授权，已锁定重复提交。" : customReason || "正在确认目标操作结果。",
     canCheckReceipt: !unavailable && feedbackReady && online && !hasReceiptRequest,
+    ...(isEditPending ? { checkReceiptLabel: "核对", checkReceiptAriaLabel: "核对目标操作回执" } : {}),
     canReload: online,
     canUnlock: unavailable || feedbackReady,
   };
@@ -2825,6 +2835,9 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     leaveGuardRef.current = guard;
   }, []);
   const draftDirtyRef = useRef(false);
+  // 按 6072e9be6 恢复（LP-0507）：切会话异步 loadDraft 期间标记重绑态，防止旧会话草稿签名误取消/误清目标会话的并发提示词优化记录。
+  const draftRebindingRef = useRef(false);
+  const [draftRebindSeq, setDraftRebindSeq] = useState(0);
   const draftFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const draftRef = useRef(draft);
   draftRef.current = draft;
@@ -3343,6 +3356,8 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     // Fast 开关保存失败时通过 reloadThread 核对服务端会话详情。
     onReloadThread: threadId => conversation.reloadThread(threadId),
     composerEditorHandleRef,
+    isDraftRebinding: () => draftRebindingRef.current,
+    draftRebindSeq,
   });
 
   useEffect(() => useReaderStore.getState().setActiveSessionScope(activeScopeKey), [activeScopeKey]);
@@ -3543,6 +3558,9 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       const keepCurrentNewChatDraft = Boolean(opts.retainDraft && !threadId && creating);
       const shouldLoadDraft = !keepCurrentNewChatDraft && shouldReloadDraftOnSessionSwitch(isReclickingActiveThread);
       const switchedThread = !isReclickingActiveThread;
+      if (shouldLoadDraft) {
+        draftRebindingRef.current = true;
+      }
       const stayedCurrent = await runGuardedSessionSwitch({
         getEpoch: () => selectionMetaRef.current.epoch,
         switchEpoch,
@@ -3556,7 +3574,12 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           loadedDraftForFocus = loaded
             ? { ...EMPTY_COMPOSER_DRAFT, ...stripPersistedDraftMeta(loaded as unknown as Record<string, unknown>) }
             : EMPTY_COMPOSER_DRAFT;
+          draftRef.current = loadedDraftForFocus;
+          if (selectionMetaRef.current.epoch === switchEpoch) {
+            draftRebindingRef.current = false;
+          }
           setDraft(loadedDraftForFocus);
+          setDraftRebindSeq(v => v + 1);
         },
         afterDraftFocus: () =>
           orchestrateSessionSwitchPromptFocus({
@@ -4552,6 +4575,8 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     void conversation
       .triggerCompaction(targetThreadId, {
         ...(choice ?? {}),
+        // 按 6072e9be6 恢复（LP-0071）：漏收压缩开始事件时 3s 定时器通过 reloadThread 兜底补读会话状态。
+        reloadThread: tid => conversation.reloadThread(tid),
         onAccepted: env => {
           const latestManual = modelState.readManualChoiceSnapshot();
           const currentThread = workspaceStores.threadLive.getState().byThreadId[targetThreadId]?.thread as
@@ -6513,10 +6538,18 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     activeThread: isRunning,
     hasPending: hasActivePendingReceipt,
     unknownGoalRecovery: Boolean(!creating && selectedThreadId && goalComposerRecoveries.get(selectedThreadId)?.recoveryState === "unknown"),
-    // 按 6072e9be6 恢复（LP-0061 C2-0448）：透传 creating 与 instanceId，按当前 Claude 实例目录读取原生 goal 能力。
+    // 按 6072e9be6 恢复（LP-0061 C2-0448 / LP-0488）：透传 creating、instanceId 与已加载的 modelState.nativeCapabilities，按当前 Claude 实例目录读取原生 goal 能力。
     claudeGoalSupported:
       activeBackend !== "claude" ||
-      Boolean(claudeCommandSupported("goal", { creating, instanceId: activeInstanceId, backend: activeBackend, thread: threadRec })),
+      Boolean(
+        claudeCommandSupported("goal", {
+          creating,
+          instanceId: activeInstanceId,
+          backend: activeBackend,
+          thread: threadRec,
+          nativeCapabilities: modelState.nativeCapabilities,
+        }),
+      ),
     // 按 6072e9be6 恢复（LP-0213）：旧位置 scripts/harness-ui-state/13-context-menu-live-store.case.mjs:2676；
     // 经 composer.catalog.antigravityCommandSupported 按当前会话/项目工作区隔离判定 AGY 原生目标能力。
     antigravityGoalSupported:
@@ -6534,6 +6567,15 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   };
   goalComposerReasonContextRef.current = goalComposerReasonContext;
   const goalDisabledReason = activeInstanceDisabled ? "当前会话实例已在设置中停用" : goalComposerReason({ ...goalComposerReasonContext, submitting: false });
+  // 按 6072e9be6 恢复（LP-0600）：已进入 Codex 目标模式且上下文压缩锁定时，发送按钮提示改为提交态精确说明（「可继续编辑目标，压缩完成后再创建」），
+  // 未进入目标模式时仍使用 + 菜单/斜杠菜单的启动态禁用原因（「请等待上下文压缩完成后再设置目标」）。
+  const goalSubmitDisabledReason = activeInstanceDisabled
+    ? "当前会话实例已在设置中停用"
+    : goalComposerReason({ ...goalComposerReasonContext, submitting: true });
+  const effectivePaneGoalDisabledReason =
+    draft.goalMode && goalComposerReasonContext.compactionLocked && activeBackend === "codex" && goalSubmitDisabledReason
+      ? goalSubmitDisabledReason
+      : goalDisabledReason;
 
   // 按 6072e9be6 恢复（LP-0598）：旧位置 assets/harness/features/goal/composer-submission.js:238-346，推导目标输入提交恢复横幅与全套交互回调。
   void goalUiRevision;
@@ -6602,7 +6644,20 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           if (busyNow || inlineOp.editId || aux.editingQueued || mainThreadReadOnly || selectedThreadDeleting) return;
           const cur = draftRef.current;
           const rawDraft = (record.draft ?? {}) as Record<string, unknown>;
-          const nextDraft = {
+          // 按 6072e9be6 恢复（LP-0599）：恢复目标草稿时完整保留 record.draft 中的 scheduledAtMs、queueInsertBeforeIds、permissionMode、permissionBackend 与 goalMode 标识。
+          const restoredScheduledAtMs =
+            typeof rawDraft.scheduledAtMs === "number" && Number.isFinite(rawDraft.scheduledAtMs) && rawDraft.scheduledAtMs > 0 ? rawDraft.scheduledAtMs : null;
+          const restoredQueueInsertBeforeIds = Array.isArray(rawDraft.queueInsertBeforeIds)
+            ? rawDraft.queueInsertBeforeIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+            : null;
+          const restoredPermissionMode =
+            typeof rawDraft.permissionMode === "string" && rawDraft.permissionMode.trim() ? rawDraft.permissionMode.trim() : undefined;
+          const restoredPermissionBackend =
+            rawDraft.permissionBackend === "codex" || rawDraft.permissionBackend === "claude" || rawDraft.permissionBackend === "antigravity"
+              ? rawDraft.permissionBackend
+              : undefined;
+          const restoredGoalMode = (typeof rawDraft.goalMode === "string" && rawDraft.goalMode.trim() ? rawDraft.goalMode.trim() : true) as unknown as boolean;
+          const nextDraft: ComposerDraftPayload = {
             ...EMPTY_COMPOSER_DRAFT,
             text: typeof rawDraft.text === "string" ? rawDraft.text : "",
             skills: Array.isArray(rawDraft.skills) ? rawDraft.skills : [],
@@ -6610,7 +6665,11 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
             inlineQuotes: Array.isArray(rawDraft.inlineQuotes) ? rawDraft.inlineQuotes : [],
             quotes: Array.isArray(rawDraft.quotes) ? rawDraft.quotes : [],
             attachments: Array.isArray(rawDraft.attachments) ? rawDraft.attachments : [],
-            goalMode: true,
+            goalMode: restoredGoalMode,
+            scheduledAtMs: restoredScheduledAtMs,
+            ...(restoredQueueInsertBeforeIds && restoredQueueInsertBeforeIds.length > 0 ? { queueInsertBeforeIds: restoredQueueInsertBeforeIds } : {}),
+            ...(restoredPermissionMode ? { permissionMode: restoredPermissionMode } : {}),
+            ...(restoredPermissionBackend ? { permissionBackend: restoredPermissionBackend } : {}),
           };
           const hasOtherDraft = !areDraftContentsEqual(cur, nextDraft) && Boolean(cur.text || cur.skills.length || cur.attachments.length || cur.goalMode);
           if (hasOtherDraft) {
@@ -6619,7 +6678,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           }
           draftDirtyRef.current = true;
           setDraft(nextDraft);
-          if (selectedThreadId) void composer.saveDraft(selectedThreadId, nextDraft).catch(() => {});
+          void composer.saveDraft(creating ? null : selectedThreadId, nextDraft, { force: true }).catch(() => {});
           focusPromptEditorAtEnd(composerEditorHandleRef.current);
         },
         onDismiss: record => {
@@ -6936,6 +6995,9 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           deleting: selectedThreadDeleting,
           hasOlderItems: threadSlice?.hasOlder === true,
           onAtTopLoadOlder: () => (selectedThreadId ? conversation.loadOlderHistory(selectedThreadId).then(() => undefined) : undefined),
+          // 按 6072e9be6 恢复（LP-0565）：接入单轮较早过程记录补载，携带 turnId 与 itemCursor 请求 /api/read/history。
+          onLoadOlderTurnItems: (turnId, cursor) =>
+            selectedThreadId ? conversation.loadOlderTurnItems(selectedThreadId, turnId, cursor).then(() => undefined) : undefined,
           queuedMessages,
           queuedEditRecovery,
           // 按 6072e9be6 恢复（LP-0062 / LP-0644）：真实透传 thread.capabilities.remoteQueue 与 queueSendNow，并同步队列写操作忙锁。
@@ -7063,7 +7125,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           attachments: draft.attachments,
           scheduledAtMs: draft.scheduledAtMs,
           goalMode: Boolean(draft.goalMode),
-          goalDisabledReason,
+          goalDisabledReason: effectivePaneGoalDisabledReason,
           composerText: draft.text,
           onComposerTextChange: text => {
             updateDraft(p => ({ ...p, text }));
@@ -7779,8 +7841,9 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           }),
           // 按 v0.1.3 基线还原（UIP-0129）与 6072e9be6 恢复（LP-0181）：仅在当前会话子智能体能力启用时向主会话正文透传子智能体打开回调。
           onOpenSubagent: mainSubagentsEnabled ? handleOpenSubagentById : undefined,
-          // 按 v0.1.3 基线还原（UIP-0196）：向 ConversationPane / PromptComposer / ComposerAddMenuButton 透传压缩状态与触发回调（桌面与手机共用）。
-          compacting: compactionLocked,
+          // 按 v0.1.3 基线还原（UIP-0196）与 6072e9be6 恢复（LP-0061）：
+          // 传给 ConversationPane 的 compacting 仅反映已确认进行态 compactionInProgress（unknown 态仅驱动 compactionState 恢复横幅与 compactionDisabled，不得误判为压缩中强制排队或阻断目标入口）。
+          compacting: compactionInProgress,
           compactionState,
           // 按 6072e9be6 恢复（LP-0549）：旧位置 assets/harness/features/conversation/compaction.js:180-239；
           // 补齐 onReloadCompaction 及 online/canReload/isClaude/nativeCommands 透传，避免“重新读取”按钮缺失或离线/Claude 抑制失效。
@@ -7819,6 +7882,8 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           authEpoch: readerAuthEpoch,
           isDesktopClient,
           isAndroidContainer,
+          // 按 6072e9be6 恢复（LP-0475 / LP-0194）：向右侧阅读器与文件上下文菜单透传当前会话只读状态，禁用/隐藏只读会话下的文件提及引用与写操作。
+          sideMenuReadOnly: mainThreadReadOnly,
           // 按 6072e9be6 恢复（LP-0347）：旧位置 assets/harness/session-files.js:1191，仅服务端显式声明 workspaceHtmlPreview === true 时启用 HTML 隔离预览。
           allowHtmlPreview: authState.capabilities.workspaceHtmlPreview === true,
           // 按 6072e9be6 恢复（LP-0799）：旧位置 assets/harness/features/shell.js:818-852 & task-views.js:395-428；

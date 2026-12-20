@@ -237,6 +237,7 @@ export interface ComposerAddMenuButtonProps {
 }
 
 export type BuildComposerAddMenuItemsInput = Omit<ComposerAddMenuButtonProps, "backend" | "contextWindowInfo" | "onOpenIntent"> & {
+  readonly backend?: ConversationBackend;
   readonly compactUsageText?: string;
 };
 

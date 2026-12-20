@@ -1418,6 +1418,44 @@ test("LP-0442：收起胶囊单题/多题/多请求计数与审核身份前缀�
   assert.ok(multiStripHtml.includes('aria-label="待处理请求列表"'), "多请求切换条须带 aria-label「待处理请求列表」");
   assert.ok(multiStripHtml.includes("1. Codex · 3题"), "问答短标签须按品牌+题数生成「1. Codex · 3题」");
   assert.ok(multiStripHtml.includes("2. 终端"), "审核短标签须按身份生成「2. 终端」");
+
+  // LP-0442：非异步 Codex 问答（item/tool/requestUserInput）无 title 时也须按品牌生成「Codex · 3题」；
+  // projectDockEntries 须按原始到达顺序保留请求次序；空标题命令审批收起胶囊回落「等待你的审核确认」而非「请求执行权限」
+  const { projectDockEntries } = await server.ssrLoadModule("/src/workspace/workspaceViewProjectors.ts");
+  const { createReceiptStore } = await server.ssrLoadModule("/src/stores/receiptStore.ts");
+  const rs442 = createReceiptStore();
+  rs442.getState().ingestProtocolRequests(
+    "main",
+    [
+      {
+        id: "q-442-first",
+        method: "item/tool/requestUserInput",
+        params: {
+          questions: [
+            { id: "q1", question: "一？" },
+            { id: "q2", question: "二？" },
+            { id: "q3", question: "三？" },
+          ],
+        },
+      },
+      { id: "ap-442-second", method: "item/commandExecution/requestApproval", params: { command: "" } },
+    ],
+    { threadId: "t-442" },
+  );
+  const owner442 = rs442.getState().owners.main;
+  const projected442 = projectDockEntries(owner442.approvals, owner442.questions);
+  assert.deepEqual(projected442.dockRequestOrder, ["q-442-first", "ap-442-second"], "LP-0442：dockRequestOrder 必须严格保持服务端 requests 到达顺序");
+  const syncMultiStripHtml = renderDockMarkup(ApprovalDock, {
+    approvals: projected442.approvals,
+    questions: projected442.questions,
+    requestOrder: projected442.dockRequestOrder,
+  });
+  assert.ok(syncMultiStripHtml.includes("1. Codex · 3题"), "LP-0442：同步 Codex 问答在多请求切换条中须显示「1. Codex · 3题」");
+  const emptyCmdPillHtml = renderDockMarkup(ApprovalDock, {
+    approvals: projected442.approvals,
+    mode: "manual-collapse",
+  });
+  assert.ok(emptyCmdPillHtml.includes("待审核 · 终端：等待你的审核确认"), "LP-0442：空标题命令审批收起胶囊必须回落「等待你的审核确认」");
 });
 
 // LP-0443：按 6072e9be6 approval-deck-render.js:302-415
@@ -1425,15 +1463,18 @@ test("LP-0443：顶栏进度条整轨/单题/多题/超6题无障碍语义与收
   const server = await getWorkspaceSsrServer();
   const { ApprovalDock } = await server.ssrLoadModule("/src/workspace/conversation/ApprovalDock.tsx");
 
-  // 1) 单题进度条与收起问答按钮
+  // 1) 单题进度条与收起问答按钮（按 6072e9be6 approval-deck-render.js:328：title="共 1 题"，aria-label="第 1 题"）
   const singleQHtml = renderDockMarkup(ApprovalDock, {
     questions: [{ id: "q-1", questions: [{ id: "f1", prompt: "单题" }] }],
   });
   assert.ok(singleQHtml.includes('aria-label="当前第 1 题，共 1 题"'), "进度轨须带「当前第 1 题，共 1 题」");
-  assert.ok(singleQHtml.includes('aria-label="共 1 题"') && singleQHtml.includes('title="共 1 题"'), "单题进度段须标明「共 1 题」");
+  assert.ok(
+    singleQHtml.includes('title="共 1 题"') && singleQHtml.includes('aria-label="第 1 题"'),
+    "LP-0443：单题进度段须设 title=「共 1 题」与 aria-label=「第 1 题」",
+  );
   assert.ok(singleQHtml.includes('aria-label="收起问答"'), "问答卡片收起按钮须为「收起问答」");
 
-  // 2) 多题进度段区分已作答与未作答
+  // 2) 多题进度段区分已作答与未作答（title 区分已作答/未作答，aria-label 为「第 X 题」）
   const multiQHtml = renderDockMarkup(ApprovalDock, {
     questions: [
       {
@@ -1448,8 +1489,14 @@ test("LP-0443：顶栏进度条整轨/单题/多题/超6题无障碍语义与收
     ],
   });
   assert.ok(multiQHtml.includes('aria-label="当前第 1 题，共 3 题"'), "多题进度轨须标明当前题号与总题数");
-  assert.ok(multiQHtml.includes("第 1 题（已作答）"), "已答进度段须标明「已作答」");
-  assert.ok(multiQHtml.includes("第 2 题（未作答）"), "未答进度段须标明「未作答」");
+  assert.ok(
+    multiQHtml.includes('title="第 1 题（已作答）"') && multiQHtml.includes('aria-label="第 1 题"'),
+    "LP-0443：第 1 题进度段须设 title 已作答与 aria-label=「第 1 题」",
+  );
+  assert.ok(
+    multiQHtml.includes('title="第 2 题（未作答）"') && multiQHtml.includes('aria-label="第 2 题"'),
+    "LP-0443：第 2 题进度段须设 title 未作答与 aria-label=「第 2 题」",
+  );
 
   // 3) >6 题连续进度轨
   const sevenQHtml = renderDockMarkup(ApprovalDock, {
@@ -1528,6 +1575,31 @@ test("LP-0451：命令审批展开/收起按钮无障碍标签与阻塞审批 co
   });
   await recheckBlockingApprovalStatus();
   assert.equal(reloaded, 1, "「核对状态」须调用 reloadThread 重读原生待处理状态");
+
+  // 4) LP-0451：重读 /api/read/thread 返回相同未结案审批请求时，receiptStore 必须保留本地 confirming 态不重置为 pending
+  const { createReceiptStore } = await server.ssrLoadModule("/src/stores/receiptStore.ts");
+  const rs451 = createReceiptStore();
+  rs451.getState().ingestProtocolRequests("main", [{ id: "ap-keep-conf", method: "item/commandExecution/requestApproval", params: { command: "echo hi" } }], {
+    threadId: "t-451",
+    requestsEpoch: "ep-1",
+    requestsRevision: 1,
+  });
+  const baseOwner = rs451.getState().owners.main;
+  rs451.getState().setApprovalsAndQuestions("main", {
+    approvals: baseOwner.approvals.map(a => ({ ...a, status: "confirming" })),
+    questions: baseOwner.questions,
+  });
+  // 重读同一未结案请求（revision 推进）
+  rs451.getState().ingestProtocolRequests("main", [{ id: "ap-keep-conf", method: "item/commandExecution/requestApproval", params: { command: "echo hi" } }], {
+    threadId: "t-451",
+    requestsEpoch: "ep-1",
+    requestsRevision: 2,
+  });
+  assert.equal(
+    rs451.getState().owners.main.approvals.find(a => a.id === "ap-keep-conf")?.status,
+    "confirming",
+    "LP-0451：重读线程返回同一未结案审批时必须保留 confirming 态，防止「核对状态」按钮消失",
+  );
 });
 
 // LP-0453：按 6072e9be6 approvals.js:91-94,132-209
@@ -1685,6 +1757,81 @@ test("LP-0490：新建会话项目选择器复用 buildWorkspaceProjectOptions�
   );
   assert.ok(html.includes("proj-fallback-id"), "选中空名称项目时触发器须兜底展示 project.id");
   assert.equal(html.includes("历史目录"), false, "渲染层不得展示 synthetic 历史目录");
+
+  // 真实生产投影链：projectSidebarData 必须保留原始 id/name/synthetic/roots/cwd，不可提前清洗改写导致下游 buildNewChatProjectSelectOptions 失效
+  const projMod = await server.ssrLoadModule("/src/workspace/workspaceViewProjectors.ts");
+  const projected = projMod.projectSidebarData({
+    projects: [
+      { id: "", name: "无效空ID", cwd: "/tmp/empty", threads: [] },
+      { id: "syn-raw", name: "合成目录", synthetic: true, cwd: "/tmp/syn", threads: [] },
+      { id: "dup-a", name: "Dup", roots: ["/r/a", "/r/a2"], cwd: "/r/a", threads: [] },
+      { id: "dup-b", name: "Dup", cwd: "/r/b", threads: [] },
+      { id: "noname-raw", name: "", cwd: "/r/noname", threads: [] },
+    ],
+    pinned: [],
+    threads: [],
+  });
+  const fromProjected = bannersMod.buildNewChatProjectSelectOptions(projected.projects);
+  assert.equal(
+    fromProjected.some(o => o.value === "syn-raw"),
+    false,
+    "经 projectSidebarData 后仍必须过滤 synthetic 历史目录",
+  );
+  assert.equal(
+    fromProjected.some(o => o.label === "无效空ID"),
+    false,
+    "经 projectSidebarData 后仍必须过滤空 id 无效项目",
+  );
+  assert.equal(fromProjected.find(o => o.value === "noname-raw")?.label, "noname-raw", "经 projectSidebarData 后空名项目仍须兜底显示 project.id");
+  assert.equal(
+    fromProjected.find(o => o.value === "dup-a")?.description,
+    "/r/a · /r/a2",
+    "经 projectSidebarData 后重名项目须按 roots.join(' · ') 显示多根路径",
+  );
+  assert.equal(fromProjected.find(o => o.value === "dup-b")?.description, "/r/b", "经 projectSidebarData 后无 roots 重名项目须回退 cwd");
+
+  // 真实侧栏同步链：sidebarController.loadSidebar -> toSessionSidebarState 必须透传 roots 与 synthetic
+  const sidebarMod = await server.ssrLoadModule("/src/workspace/runtime/sidebarController.ts");
+  const storesMod = await server.ssrLoadModule("/src/stores/index.ts");
+  const sessionStore = storesMod.useSessionStore;
+  sessionStore.getState().reset();
+  const sidebarStore = storesMod.createSidebarStore();
+  const threadLiveStore = storesMod.createThreadLiveStore();
+  const receiptStore = storesMod.createReceiptStore();
+  sessionStore.getState().syncFromCoreState({ authenticated: true, connected: true, deviceId: "dev-lp0490" });
+  const sbCtrl = sidebarMod.createSidebarController({
+    transport: {
+      request: async reqPath => {
+        if (reqPath === "/api/read/sidebar") {
+          return {
+            projects: [
+              { id: "syn-sb", name: "App", synthetic: true, cwd: "/tmp/syn", threads: [] },
+              { id: "dup-sb-1", name: "App", roots: ["/repo/x", "/repo/y"], cwd: "/repo/x", threads: [] },
+              { id: "dup-sb-2", name: "App", cwd: "/repo/z", threads: [] },
+            ],
+            recent: [],
+            pinnedThreads: [],
+          };
+        }
+        return {};
+      },
+      getAuthScope: () => "scope-lp0490",
+      getAuthEpoch: () => receiptStore.getState().authEpoch,
+      randomId: () => "id-lp0490",
+      isReadOnly: () => false,
+    },
+    sessionStore,
+    sidebarStore,
+    threadLiveStore,
+    receiptStore,
+  });
+  await sbCtrl.loadSidebar({ fresh: true });
+  const syncedProjects = sessionStore.getState().sidebar.projects;
+  const synEntry = syncedProjects.find(p => p.id === "syn-sb");
+  const dupEntry = syncedProjects.find(p => p.id === "dup-sb-1");
+  assert.equal(synEntry?.synthetic, true, "LP-0490：toSessionSidebarState 必须保留 synthetic 字段");
+  assert.deepEqual(dupEntry?.roots, ["/repo/x", "/repo/y"], "LP-0490：toSessionSidebarState 必须保留 roots 数组");
+  sbCtrl.dispose();
 });
 
 // LP-0467：按 6072e9be6 features/composer/composer-dom.js:21-168（C3-0052~0057 / C4-0189~0190 / C10-0212 / C5-0023）
@@ -2368,6 +2515,46 @@ test("LP-0235：主/侧完整请求快照同步防复活、visualViewport/innerH
   const dockSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ApprovalDock.tsx"), "utf8");
   assert.match(dockSrc, /onCheckBlockingStatus/, "ApprovalDock 须支持 onCheckBlockingStatus 以便侧边面板独立核对原生待处理状态");
   assert.match(dockSrc, /--approval-available-height/, "ApprovalDock 卡片高度须受 var(--approval-available-height) 视口收窄约束");
+
+  // 4) LP-0235：approvalController 收到 202 pending 时请求状态须保持 submitting（非 confirming），等待期仅锁按钮不显未知状态条；
+  // 后续 /api/receipts/* 返回 404 时才切入 confirming 展示未知状态条与核对入口
+  const { createApprovalController } = await server.ssrLoadModule("/src/workspace/runtime/approvalController.ts");
+  const { createReceiptStore: createReceiptStore235 } = await server.ssrLoadModule("/src/stores/receiptStore.ts");
+  const { createThreadLiveStore: createThreadLiveStore235 } = await server.ssrLoadModule("/src/stores/threadLiveStore.ts");
+  const rs235 = createReceiptStore235();
+  rs235.getState().ingestProtocolRequests("main", [{ id: "ap-235-p", method: "item/commandExecution/requestApproval", params: { command: "echo 235" } }], {
+    threadId: "t-235",
+  });
+  let receiptMode = "pending";
+  const ctrl235 = createApprovalController({
+    transport: {
+      requestJson: async url => {
+        if (url === "/api/action/approve") return { ok: true, state: "pending", requestId: "rcpt-235-1", result: null };
+        if (String(url).startsWith("/api/receipts/")) {
+          if (receiptMode === "pending") return { ok: true, state: "pending", requestId: "rcpt-235-1", result: null };
+          throw Object.assign(new Error("receipt not found"), { code: 404 });
+        }
+        return { ok: true };
+      },
+      randomId: () => "rcpt-235-1",
+    },
+    receiptStore: rs235,
+    threadLiveStore: createThreadLiveStore235(),
+    sessionStore: { getState: () => ({ connected: true, readOnly: false, authScope: "s-235" }) },
+  });
+  await ctrl235.submitApproval("main", "t-235", rs235.getState().owners.main.approvals[0], { decision: "allow_once" });
+  assert.equal(
+    rs235.getState().owners.main.approvals.find(a => a.id === "ap-235-p")?.status,
+    "submitting",
+    "LP-0235：202 pending 等待期审批状态必须保持 submitting，不得提前变为 confirming",
+  );
+  receiptMode = "404";
+  await ctrl235.recoverPendingActions();
+  assert.equal(
+    rs235.getState().owners.main.approvals.find(a => a.id === "ap-235-p")?.status,
+    "confirming",
+    "LP-0235：/api/receipts/* 返回 404 后审批状态必须切为 confirming 展示「正在确认操作结果。」与「核对状态」",
+  );
 });
 
 // LP-0595：旧实现参考 assets/harness/features/elicitation-form.js:166-201,437-445 & approvals.js:618

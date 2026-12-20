@@ -327,11 +327,15 @@ export async function requestRemote(path, options, consume, measurements = chann
   if (!candidates.length && read) {
     // 按 6072e9be6 恢复（LP-0671 / LP-0674）：旧位置 assets/harness/features/session/login.js:583-642,695-713；
     // 首屏 GET /api/session 503 或断网失败将主路由置为 failures>0 后，显式恢复探测（recoveryProbe）或冷却期满的只读请求
-    // 须允许重新探测同源线路，避免永久死锁于“当前没有可用的请求线路”；仍严格遵守 429/Retry-After 限流窗与调用方排除集合。
+    // 须允许重新探测同源线路，避免永久死锁于“当前没有可用的请求线路”；
+    // 若 GET /api/session recoveryProbe 使用默认模块 channelMeasurements（非调用方显式排除次通道），不得被陈旧 unavailable 阻断同源主路由；
+    // 仍严格遵守 429/Retry-After 限流窗与调用方显式排除集合。
     const now = Date.now();
-    const fallbackEligible = eligible.filter(route => !excludedByCaller.has(route.origin));
+    const isExplicitSessionRecoveryProbe = pathname === "/api/session" && options.method === "GET" && recoveryProbe === true;
+    const bypassDefaultStaleExclusion = isExplicitSessionRecoveryProbe && measurements === channelMeasurements;
+    const fallbackEligible = bypassDefaultStaleExclusion ? eligible : eligible.filter(route => !excludedByCaller.has(route.origin));
     candidates =
-      (pathname === "/api/session" && options.method === "GET" && recoveryProbe === true) || (pathname.startsWith("/api/receipts/") && options.method === "GET")
+      isExplicitSessionRecoveryProbe || (pathname.startsWith("/api/receipts/") && options.method === "GET")
         ? fallbackEligible.filter(route => health(route).retryAfterUntil <= now)
         : orderedRoutes(fallbackEligible, measurements, { allowCooldownProbe: true });
   }
@@ -606,7 +610,9 @@ export async function raceRemoteRead(path, options, consume, onLatency = null, {
       const cancelled =
         (options.signal?.aborted && options.signal.reason?.name !== "TimeoutError") ||
         (entry.controller.signal.aborted && entry.controller.signal.reason?.name !== "TimeoutError");
-      if (!cancelled && observedGeneration === generation && entry.sequence >= health(route).version)
+      // 主同源 401 属于本机/设备鉴权失效而非网络线路故障，绝不可把同源主路由标脏为 unavailable 阻断紧随其后的本机 401 恢复探测。（LP-0671）
+      const isPrimaryAuthFailure = !route.token && error?.code === 401 && !error?.backendAuthRequired;
+      if (!cancelled && !isPrimaryAuthFailure && observedGeneration === generation && entry.sequence >= health(route).version)
         onLatency({ origin: route.origin, name: names.find(value => value.origin === route.origin)?.name, status: "unavailable" });
       throw error;
     } finally {

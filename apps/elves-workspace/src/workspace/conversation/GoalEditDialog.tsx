@@ -212,7 +212,8 @@ export function GoalEditDialog({
       }}
       title={editorState.title}
       closeLabel="关闭目标编辑并取消草稿"
-      closeOnBackdropClick
+      // 按 DESIGN.md 第 87 条与 6072e9be6 恢复（LP-0130）：表单编辑弹窗禁止遮罩关闭，避免点击嵌套 ConfirmDialog 取消时误关外层编辑弹窗。
+      closeOnBackdropClick={false}
       footer={footer}
       className={cn(
         "goal-edit-dialog w-[min(600px,calc(100%-32px))] max-h-[min(520px,var(--popup-max-height,80dvh),calc(var(--goal-edit-viewport-height,100dvh)-32px))]",

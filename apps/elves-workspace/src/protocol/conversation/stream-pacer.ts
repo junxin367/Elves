@@ -179,6 +179,10 @@ export function unregisterStreamPacerListener(id?: any): any {
   tickListeners.delete(id);
 }
 
+export function hasStreamPacerListeners(): boolean {
+  return tickListeners.size > 0 || tickCallback != null;
+}
+
 export function extractReasoningText(item?: any): any {
   return [item.summary, item.content]
     .flatMap((value: any) => (Array.isArray(value) ? value.map((entry: any) => entry?.text || entry) : [value || ""]))

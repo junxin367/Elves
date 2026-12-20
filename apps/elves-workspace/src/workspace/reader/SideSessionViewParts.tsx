@@ -13,6 +13,7 @@ import type {
   ComposerModelCapability,
   ConversationBackend,
   ConversationPaneProps,
+  PendingReceiptItem,
   PromptEditorBridge,
   PromptEditorHandle,
   QueueDisplayItem,
@@ -28,7 +29,13 @@ import { selectRecallableLastQueuedMessage } from "../conversation/queuedWithdra
 import type { CompactionStateSnapshot } from "../conversation/transcriptFeaturesModel";
 import type { ApprovalController } from "../runtime/approvalController";
 import type { AuthControllerState } from "../runtime/authController";
-import type { ComposerController, ComposerDraftPayload } from "../runtime/composerController";
+import {
+  type ComposerController,
+  type ComposerDraftPayload,
+  type ExtendedFailedInputRecoveryRecord,
+  canRestoreFailedRecovery,
+  isComposerDraftEmpty,
+} from "../runtime/composerController";
 import type { RuntimeTransport } from "../runtime/runtimeTransport";
 import type { SidePresenceManager } from "../runtime/sidePresenceManager";
 import {
@@ -453,9 +460,16 @@ export function useSideThreadLoader(params: {
       setErrorMessage(null);
       setErrorCode(null);
       try {
-        await sideController.reloadThread(threadId);
+        const result = await sideController.reloadThread(threadId);
         loadedThreadRef.current = threadId;
-        setMissingState(INITIAL_MISSING_STATE);
+        if (result && typeof result === "object" && (result as { readonly reason?: unknown }).reason === "session_store_syncing") {
+          const syncRes = result as { readonly message?: string; readonly errorCode?: string };
+          setMissingState(INITIAL_MISSING_STATE);
+          setErrorMessage(syncRes.message || "会话记录正在后台同步");
+          setErrorCode(syncRes.errorCode || SESSION_STORE_SYNCING_ERROR_CODE);
+        } else {
+          setMissingState(INITIAL_MISSING_STATE);
+        }
       } catch (err) {
         // 按 6072e9be6 恢复（LP-0085）：旧位置 assets/harness/features/conversation/session-reader.js:1860,1992
         // 侧边缺失判定统一对齐 isMissingThreadErrorForSession（支持 scope/ephemeral 与未加载 404）。
@@ -692,7 +706,8 @@ export function createSideDraftAndFileHandlers(params: {
     onOpenSkillFile: onOpenFile ? path => onOpenFile(path) : undefined,
     onOpenFileMention: onOpenFile
       ? (filePath, opts) => {
-          if (!opts?.isDir) onOpenFile(filePath);
+          // 按 6072e9be6 恢复（LP-0787）：跨项目 @file 芯片须透传 opts.projectId，避免外层退回侧边 sourceThreadId。
+          if (!opts?.isDir) onOpenFile(filePath, null, opts?.projectId);
         }
       : undefined,
     onOpenFileLink: onOpenFile ? (filePath, line) => onOpenFile(filePath, line) : undefined,
@@ -742,4 +757,119 @@ export function useSidePromptOptimization(ctx: PanePromptOptimizationContext) {
   const onCancelPromptOptimization = useCallback(() => runnerRef.current?.cancel(), []);
   const onUndoPromptOptimization = useCallback(() => runnerRef.current?.undo(), []);
   return { promptOptimization, onTriggerPromptOptimization, onCancelPromptOptimization, onUndoPromptOptimization };
+}
+
+/** 按 6072e9be6 恢复（LP-0522）：侧边会话加载、恢复（非空草稿弹「覆盖当前草稿」确认）与忽略失败输入恢复记录。 */
+export function useSideFailedRecoveries(params: {
+  readonly composer: ComposerController;
+  readonly threadId: string;
+  readonly authScope: string;
+  readonly readOnly: boolean;
+  readonly sending: boolean;
+  readonly busy: boolean;
+  readonly hasPending: boolean;
+  readonly currentDraft: ComposerDraftPayload;
+  readonly onApplyDraft: (next: ComposerDraftPayload) => void;
+  readonly onNotice?: (message: string, isError?: boolean) => void;
+}): readonly PendingReceiptItem[] {
+  const { composer, threadId, authScope, readOnly, sending, busy, hasPending, currentDraft, onApplyDraft, onNotice } = params;
+  const [records, setRecords] = useState<readonly ExtendedFailedInputRecoveryRecord[]>([]);
+  const [restoringIds, setRestoringIds] = useState<ReadonlySet<string>>(() => new Set());
+  const draftRef = useRef(currentDraft);
+  draftRef.current = currentDraft;
+
+  useEffect(() => {
+    let active = true;
+    const refresh = () => {
+      if (!threadId || typeof composer?.listFailedRecoveries !== "function") {
+        if (active) setRecords([]);
+        return;
+      }
+      void composer
+        .listFailedRecoveries(threadId)
+        .then(list => {
+          if (active) setRecords(list);
+        })
+        .catch(() => {
+          if (active) setRecords([]);
+        });
+    };
+    refresh();
+    const unsub = composer.subscribeFailedRecoveries?.(refresh);
+    return () => {
+      active = false;
+      unsub?.();
+    };
+  }, [authScope, composer, threadId]);
+
+  const handleRestore = useCallback(
+    async (rec: ExtendedFailedInputRecoveryRecord) => {
+      if (restoringIds.has(rec.id)) return;
+      setRestoringIds(prev => new Set(prev).add(rec.id));
+      try {
+        const outcome = await composer.restoreFailedRecoveryToDraft({
+          record: rec,
+          currentDraft: draftRef.current,
+          allowCreating: false,
+          onApplyDraft,
+          onError: msg => onNotice?.(msg, true),
+        });
+        if (outcome.status === "restored" && !rec.sessionRecovery) {
+          setRecords(prev => prev.filter(item => item.id !== rec.id));
+        }
+      } finally {
+        setRestoringIds(prev => {
+          if (!prev.has(rec.id)) return prev;
+          const next = new Set(prev);
+          next.delete(rec.id);
+          return next;
+        });
+      }
+    },
+    [composer, onApplyDraft, onNotice, restoringIds],
+  );
+
+  const handleDismiss = useCallback(
+    async (rec: ExtendedFailedInputRecoveryRecord) => {
+      await composer.removeFailedRecovery(rec.id);
+      setRecords(prev => prev.filter(item => item.id !== rec.id));
+    },
+    [composer],
+  );
+
+  const isEmpty = isComposerDraftEmpty(currentDraft);
+  return useMemo<readonly PendingReceiptItem[]>(() => {
+    if (records.length === 0) return [];
+    return records.map(rec => {
+      const restoring = restoringIds.has(rec.id);
+      const restoreAllowed = canRestoreFailedRecovery({
+        allowCreating: false,
+        isComposerEmpty: isEmpty,
+        readOnly,
+        sending,
+        stopping: false,
+        busy,
+        hasPending,
+        editing: false,
+        restoring,
+      });
+      return {
+        id: `failed-recovery:${rec.id}`,
+        text: rec.draft.text,
+        status: "unknown",
+        kind: "failed_recovery",
+        failedRecovery: {
+          id: rec.id,
+          action: rec.action,
+          recoveryReason: rec.recoveryReason,
+          isComposerEmpty: isEmpty,
+          allowCreating: false,
+          restoreDisabled: !restoreAllowed,
+          restoring,
+          onRestore: () => void handleRestore(rec),
+          onDismiss: () => void handleDismiss(rec),
+        },
+      };
+    });
+  }, [busy, handleDismiss, handleRestore, hasPending, isEmpty, readOnly, records, restoringIds, sending]);
 }

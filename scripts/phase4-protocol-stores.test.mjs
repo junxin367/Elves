@@ -2065,6 +2065,13 @@ test("LP-0015：registerSessionLifecycleHooks 生产登记第 2 组 15 个回调
       coreStateMod.setSession({ transport: "remote", device: { id: "dev-lp15" }, capabilities: {} });
       hooks.applyWorkspaceWindowMode();
       assert.equal(fakeDoc.documentElement.dataset.sessionWindow, undefined, "远程网页不得因 sessionWindow 参数进入独立窗口布局");
+
+      // 生产运行时连接 session 后必须主动调用 applyWorkspaceWindowMode() 同步独立窗口标记，且根据 transport 响应式判定
+      assert.match(
+        runtimeSrc,
+        /sessionLifecycleHooks\.applyWorkspaceWindowMode\?\.\(\)/,
+        "useWorkspaceRuntime 拿到 sessionSnapshot 后必须主动调用 applyWorkspaceWindowMode() 清除远程残留或激活桌面 #thread= 独立窗口",
+      );
     } finally {
       coreStateMod.setSession(prevSession);
     }
@@ -2134,6 +2141,41 @@ test("LP-0016：registerSessionLifecycleHooks 生产登记第 3 组 6 个回调�
 
     // 4) warmMarkdownRenderer 返回 Promise
     assert.equal(typeof hooks.warmMarkdownRenderer()?.then, "function");
+
+    // 5) installSessionWindowTitleSync 须同步标题为「<标题> · Elves」，且生产运行时连接后主动安装；shellGlobalInputModel 也保持同后缀
+    const headingNode = { textContent: "LP-0016-动态同步标题" };
+    let observerCb = null;
+    const prevMO = globalThis.MutationObserver;
+    globalThis.MutationObserver = class FakeMO {
+      constructor(cb) {
+        observerCb = cb;
+      }
+      observe() {}
+      disconnect() {}
+    };
+    const prevGetById = fakeDoc.getElementById;
+    fakeDoc.getElementById = id => (id === "app" ? {} : id === "thread-title" ? headingNode : prevGetById(id));
+    try {
+      hooks.installSessionWindowTitleSync();
+      assert.equal(fakeDoc.title, "LP-0016-动态同步标题 · Elves", "独立窗口标题必须带「 · Elves」后缀（对齐 side-panel.js:34）");
+      headingNode.textContent = "更新后的标题";
+      observerCb?.();
+      assert.equal(fakeDoc.title, "更新后的标题 · Elves", "#thread-title 变化后须实时同步为「<新标题> · Elves」");
+    } finally {
+      globalThis.MutationObserver = prevMO;
+      fakeDoc.getElementById = prevGetById;
+    }
+    const shellInputModelMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/shell/shellGlobalInputModel.ts");
+    assert.equal(
+      shellInputModelMod.resolveSessionWindowDocumentTitle("LP-0016-动态同步标题", "Elves"),
+      "LP-0016-动态同步标题 · Elves",
+      "shellGlobalInputModel.resolveSessionWindowDocumentTitle 须统一输出「<标题> · Elves」防止双写覆写",
+    );
+    assert.match(
+      runtimeSrc,
+      /sessionLifecycleHooks\.installSessionWindowTitleSync\?\.\(\)/,
+      "useWorkspaceRuntime 连接后必须主动调用 installSessionWindowTitleSync()",
+    );
   });
 });
 
@@ -3875,7 +3917,7 @@ test("LP-0579：jumpToTurn 本地命中快路径、目标命中校验不覆写�
   ctrl.dispose();
 });
 
-test("LP-0591：threadLiveStore 在 LIVE_TAIL 模式默认 enforceContiguousTail=true 清理空洞前孤立旧轮并保留末尾实时新轮（搬自 windowed-transcript.test.mjs）", () => {
+test("LP-0591：threadLiveStore 在 LIVE_TAIL 模式默认 enforceContiguousTail=true 清理空洞前孤立旧轮并保留末尾实时新轮（搬自 windowed-transcript.test.mjs）", async () => {
   const live = createThreadLiveStore();
   // 先有空洞前孤立旧轮 t1、连续尾部 t3/t4，以及尚未进入 order 的末尾实时新轮 t5
   live.getState().ingestTurnsPatch("codex-long", {
@@ -3912,6 +3954,53 @@ test("LP-0591：threadLiveStore 在 LIVE_TAIL 模式默认 enforceContiguousTail
     live.getState().byThreadId["codex-older"].turns.map(t => t.id),
     ["t1", "t3"],
   );
+
+  // 真实生产路径：conversationController.reloadThread 消费 /api/read/history 返回的权威 turnIds（不含 order）时必须清理空洞前孤立旧轮
+  const convCtrlMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/conversationController.ts");
+  const live2 = createThreadLiveStore();
+  const receipt2 = createReceiptStore();
+  const session2 = sessionStoreMod.createSessionStore ? sessionStoreMod.createSessionStore() : sessionStoreMod.useSessionStore;
+  const tid = "claude-lpv-591-unit";
+  const conv = convCtrlMod.createConversationController({
+    transport: {
+      requestJson: async reqPath => {
+        if (reqPath === "/api/read/thread") {
+          return { ok: true, thread: { id: tid, backend: "claude", status: { type: "idle" }, turns: [] } };
+        }
+        if (reqPath === "/api/read/history") {
+          return {
+            ok: true,
+            backend: "claude",
+            scope: "main",
+            threadId: tid,
+            turnIds: ["t1", "t2", "t3", "t4"],
+            data: [
+              { id: "t4", status: "completed", items: [{ id: "t4-u", type: "userMessage", text: "t4" }] },
+              { id: "t3", status: "completed", items: [{ id: "t3-u", type: "userMessage", text: "t3" }] },
+              { id: "t1", status: "completed", items: [{ id: "t1-u", type: "userMessage", text: "t1" }] },
+            ],
+            nextCursor: "c-2",
+            turnsComplete: false,
+          };
+        }
+        return { ok: true };
+      },
+      getAuthScope: () => "scope-591",
+    },
+    threadLiveStore: live2,
+    receiptStore: receipt2,
+    sessionStore: session2,
+    paneKind: "main",
+    paneId: "main-591",
+    initialThreadId: tid,
+  });
+  await conv.reloadThread(tid);
+  assert.deepEqual(
+    (live2.getState().byThreadId[tid]?.turns ?? []).map(t => t.id),
+    ["t3", "t4"],
+    "conversationController 读取 /api/read/history 的 turnIds 时必须清理空洞 t2 前的孤立旧轮 t1",
+  );
+  conv.dispose();
 });
 
 test("LP-0734：eventsBridge 实时 turn/completed、terminal error 与 turn/started 经 normalizeTurnOutcome 投影侧栏 lastTurnOutcome 与 priority（搬自 harness-core-primitives.test.mjs & list-state.js）", () => {
@@ -4335,6 +4424,61 @@ test("LP-0494：$new 单一新建槽位与小文字失败恢复 256 KiB 上限�
       }),
     err => err?.name === "QuotaExceededError" && /小文字恢复记录已达到会话存储上限。/.test(err.message),
   );
+
+  // 4) 生产 composerController 路径：主存储写入失败时自动降级写入 sessionStorage['elves-failed-inputs']，超 256 KiB 报存储空间不足且保留既有记录
+  const composerCtrlMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/composerController.ts");
+  const ctrlSessionDisk = createMemoryStorageLike();
+  const notices = [];
+  const prevDev = sessionStoreMod.useSessionStore.getState();
+  sessionStoreMod.useSessionStore.setState({ deviceId: "dev-494-ctrl", authScope: '["dev-494-ctrl",1]' });
+  const ctrl = composerCtrlMod.createComposerController({
+    transport: {
+      requestJson: async () => {
+        throw Object.assign(new Error("模拟发送失败"), { code: 500, notSubmitted: true });
+      },
+      getAuthScope: () => '["dev-494-ctrl",1]',
+      randomId: () => `id-494-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
+    },
+    receiptStore: createReceiptStore(),
+    liveStore: createThreadLiveStore(),
+    sessionStore: sessionStoreMod.useSessionStore,
+    draftBacking: {
+      get: () => null,
+      set: () => {
+        throw Object.assign(new Error("localStorage quota exceeded"), { name: "QuotaExceededError" });
+      },
+      remove: () => {},
+    },
+    sessionStorage: ctrlSessionDisk,
+    onNotice: (msg, isError) => notices.push({ msg, isError }),
+  });
+  try {
+    await ctrl.submitMessage({ creating: false, threadId: "t-494-ctrl", backend: "codex", draft: { text: "LP-0494降级正文" } });
+    const rawFallback = ctrlSessionDisk.getItem("elves-failed-inputs") || "";
+    assert.ok(rawFallback.includes("LP-0494降级正文"), "composerController 主存储写入失败时必须降级写入 sessionStorage['elves-failed-inputs']");
+
+    const bigSeed = [1, 2, 3].map(idx => ({
+      id: `pad-${idx}`,
+      key: "t-494-ctrl",
+      action: "send",
+      deviceId: "dev-494-ctrl",
+      recoveryScope: '["dev-494-ctrl",1]',
+      scope: '["dev-494-ctrl",1]',
+      sessionRecovery: true,
+      draft: { text: "A".repeat(idx === 3 ? 81000 : 90000), skills: [], fileMentions: [], inlineQuotes: [], quotes: [], attachments: [] },
+    }));
+    ctrlSessionDisk.setItem("elves-failed-inputs", JSON.stringify(bigSeed));
+    notices.length = 0;
+    await ctrl.submitMessage({ creating: false, threadId: "t-494-ctrl", backend: "codex", draft: { text: "LP-0494超限正文" } });
+    assert.ok(
+      notices.some(n => n.isError && /存储空间不足|会话存储上限/.test(n.msg)),
+      "超出 256 KiB 上限时必须向用户提示存储上限/空间不足",
+    );
+    assert.ok((ctrlSessionDisk.getItem("elves-failed-inputs") || "").includes("pad-1"), "超限时必须保留既有恢复记录");
+  } finally {
+    ctrl.dispose();
+    sessionStoreMod.useSessionStore.setState({ deviceId: prevDev.deviceId, authScope: prevDev.authScope });
+  }
 });
 
 test("LP-0568：可靠提交并发防重提交（reserveReceipt）、selectionToken/operationScope 落盘、recoveryStore 降级/阻断与 post_settled 事件（搬自 06/07/17 & pending.js:90-285）", async () => {
@@ -5312,6 +5456,11 @@ test("LP-0232：审批明确失败清锁报原文、已接受后刷新失败保�
   const firstReq = fxAccepted.receiptStore.getState().owners.main.approvals[0];
   await fxAccepted.ctrl.submitApproval("main", "thread-a", firstReq, { decision: "accept" });
   assert.equal(fxAccepted.ctrl.getApprovalReplyState?.("thread-a", "req-1"), "pending", "等原生快照同步，不变成送达未知");
+  assert.equal(
+    fxAccepted.receiptStore.getState().owners.main.approvals.find(a => a.id === "req-1")?.status,
+    "submitting",
+    "LP-0232：审批已接受但后续 reloadThread 失败时必须保持 submitting（非 confirming），避免提前显示未知核对条",
+  );
   assert.deepEqual(fxAccepted.notices, [], "只读刷新失败不得弹多余通知");
   assert.ok(
     fxAccepted.receiptStore.getState().owners.main.approvals.some(a => a.id === "req-next"),
@@ -6791,7 +6940,22 @@ test("[LP-0671][b5-fix] 本机首屏 /api/session 503 失败后点击重试本�
       );
       assert.equal(requests.length, before429 + 1, "429 Retry-After 窗内不得越界重发");
 
-      // 5) 核对生产 useWorkspaceRuntime.ts 在 onNativeRenewing 中按 6072e9be6 清空远端通道态
+      // 5) 核对生产 useWorkspaceRuntime.ts 在 onNativeRenewing 中按 6072e9be6 清空远端通道态，且当默认 channelMeasurements 残留主同源 unavailable 时，
+      //    本机 401 自动恢复（recoveryProbe:true）仍须真实发出 GET /api/session 而绝不误报「当前没有可用的请求线路」
+      channelsMod.clearRemoteChannels();
+      mode = "ok";
+      channelsMod.setRemoteChannelMeasurements([{ origin: "http://127.0.0.1:46223", status: "unavailable" }]);
+      const beforeStaleUnavailable = requests.length;
+      const recoveredFromStale = await auth.recoverNativeAuth();
+      assert.equal(
+        requests.length,
+        beforeStaleUnavailable + 1,
+        "即使陈旧 channelMeasurements 标记主同源 unavailable，本机恢复探测也必须真实发出 GET /api/session",
+      );
+      assert.equal(recoveredFromStale?.device?.id, "dev-native-b5");
+      assert.equal(auth.getState().phase, "connected");
+      assert.doesNotMatch(auth.getState().errorMessage, /当前没有可用的请求线路/);
+
       const runtimeSrc = fs.readFileSync(path.join(process.cwd(), "apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts"), "utf8");
       assert.match(
         runtimeSrc,
@@ -7156,6 +7320,53 @@ test("[LP-0071] 压缩小事件三端五序补读守卫与授权变更迟到回�
   assert.equal(ctrl2.getCompactionRecord(cid).state, "idle", "授权变化清空后的压缩状态不得被旧回执写回");
   assert.deepEqual(notices, [], "授权变化后的迟到回执不得弹提示");
   ctrl2.dispose();
+
+  // LP-0071：未传 reloadThread 回调且未收到同次开始事件时，3s 补读定时器必须兜底调用 controller.reloadThread 发起 /api/read/thread
+  const { live: live3, receipt: receipt3, sb: sb3, sessionStore: session3 } = createLiveStore02Fixture();
+  const cid3 = "claude-lp0071-fallback";
+  session3.getState().syncFromCoreState({ authenticated: true, connected: true, deviceId: "dev-lp0071", selectedThreadId: cid3 });
+  live3.getState().putLiveSnapshot(cid3, {
+    thread: { id: cid3, backend: "claude", status: { type: "idle" } },
+    turns: [],
+    syncState: "live",
+  });
+  const fallbackReadPaths = [];
+  const scheduledTimers = [];
+  const ctrl3 = createConversationController({
+    initialThreadId: cid3,
+    sessionStore: session3,
+    sidebarStore: sb3,
+    threadLiveStore: live3,
+    receiptStore: receipt3,
+    storage: createMemoryStorageLike(),
+    setTimer: fn => {
+      scheduledTimers.push(fn);
+      return scheduledTimers.length;
+    },
+    clearTimer: () => {},
+    transport: {
+      requestJson: async reqPath => {
+        fallbackReadPaths.push(reqPath);
+        if (reqPath === "/api/action/compact") {
+          return { state: "completed", result: { accepted: true, compactionId: "cmp-71-fb", compaction: { state: "pending", itemId: "cmp-71-fb" } } };
+        }
+        if (reqPath === "/api/read/thread") {
+          return { ok: true, thread: { id: cid3, backend: "claude", status: { type: "idle" }, turns: [] } };
+        }
+        return { ok: true };
+      },
+      randomId: () => "rcpt-lp0071-fb",
+      getAuthScope: () => "dev-lp0071",
+    },
+  });
+  await ctrl3.triggerCompaction(cid3, { compactionItemEvents: true });
+  assert.ok(scheduledTimers.length >= 1, "LP-0071：未收到开始事件应安排 3s 补读定时器");
+  for (const fn of scheduledTimers) await fn();
+  assert.ok(
+    fallbackReadPaths.includes("/api/read/thread"),
+    "LP-0071：triggerCompaction 未传 reloadThread 时，3s 补读兜底必须直接调用 reloadThread 请求 /api/read/thread",
+  );
+  ctrl3.dispose();
 });
 
 test("[LP-0106] 历史编辑交接 10 项全链路边界（搬自 17-history-edit-handoff.case.mjs:2543-2986）", async () => {

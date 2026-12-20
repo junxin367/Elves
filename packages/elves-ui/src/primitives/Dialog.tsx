@@ -671,6 +671,8 @@ export interface ContainerDialogProps {
   /** 可选右对齐固定底栏 */
   footer?: ReactNode;
   showCloseButton?: boolean;
+  /** 禁用右上角关闭按钮（如保存请求在途期间阻止关闭，LP-0509）。 */
+  closeDisabled?: boolean;
   closeLabel?: string;
   /** 关闭按钮图标变体：默认 "default"（0 0 16 16）；"baseline" 复用 v0.1.3 基线 24×24 线性关闭图标（UIP-0292） */
   closeIconVariant?: DialogCloseIconVariant;
@@ -694,6 +696,7 @@ export function ContainerDialog({
   children,
   footer,
   showCloseButton = true,
+  closeDisabled = false,
   closeLabel = "关闭",
   closeIconVariant = "default",
   // 按 6072e9be6 恢复（LP-0807）：旧位置 assets/harness/ui/dialog.js:172,187（默认禁用点击遮罩关闭）
@@ -728,10 +731,11 @@ export function ContainerDialog({
               {showCloseButton ? (
                 <BaseDialog.Close
                   aria-label={closeLabel}
+                  disabled={closeDisabled}
                   className={cn(
                     "elves-focus-ring",
                     "inline-grid h-[30px] w-[30px] shrink-0 place-items-center rounded-[6px] border-0 bg-transparent p-0",
-                    "text-muted cursor-pointer transition-[background-color,color] duration-150 hover:bg-hover hover:text-fg",
+                    "text-muted cursor-pointer transition-[background-color,color] duration-150 hover:enabled:bg-hover hover:enabled:text-fg disabled:cursor-not-allowed disabled:opacity-45",
                   )}
                 >
                   <CloseCrossIcon size={16} variant={closeIconVariant} />

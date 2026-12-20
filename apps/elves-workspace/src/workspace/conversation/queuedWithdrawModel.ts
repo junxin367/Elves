@@ -5,6 +5,7 @@
 import { isLocalInput } from "../../../../../assets/harness/local-inputs.js";
 import { compareInlineAtoms } from "../../protocol/composer/composer-rules";
 import type { ComposerDraftPayload } from "../runtime/composerController";
+import { queuedMessageInputDraft } from "./composerFileMentions";
 import {
   type FallbackAttachmentEntry,
   type FallbackFetchResponseLike,
@@ -533,7 +534,26 @@ export async function withdrawQueuedMessageToOrdinaryDraft(params: WithdrawQueue
           prompt: typeof params.message.prompt === "string" ? params.message.prompt : typeof params.message.text === "string" ? params.message.text : "",
         } as Record<string, unknown>));
 
-  const hydrated = hydrateWithdrawnOrdinaryDraft(rawDraft);
+  const baseHydrated = hydrateWithdrawnOrdinaryDraft(rawDraft);
+  // 按 6072e9be6 恢复（LP-0058）：服务端 draft 缺失 fileMentions/inlineQuotes 且原排队项带 context.composerDraft 时，
+  // 经 queuedMessageInputDraft 按 (_offset, _order) 分段对齐精修，保留手打 @README.md 与跨项目 projectId。
+  const rawContext = params.message.context && typeof params.message.context === "object" ? (params.message.context as Record<string, unknown>) : null;
+  const shouldRefine =
+    !params.supportsQueuedWithdrawDraft ||
+    (Boolean(rawContext?.composerDraft) &&
+      (!baseHydrated.fileMentions || baseHydrated.fileMentions.length === 0) &&
+      (!baseHydrated.inlineQuotes || baseHydrated.inlineQuotes.length === 0));
+  const refined = shouldRefine ? queuedMessageInputDraft(params.message) : null;
+  const hydrated = refined
+    ? {
+        ...baseHydrated,
+        text: refined.text,
+        skills: refined.skills as unknown as ComposerDraftPayload["skills"],
+        fileMentions: refined.fileMentions as unknown as ComposerDraftPayload["fileMentions"],
+        inlineQuotes: refined.inlineQuotes as unknown as ComposerDraftPayload["inlineQuotes"],
+        quotes: (refined.quotes.length > 0 ? refined.quotes : (baseHydrated.quotes ?? [])) as unknown as ComposerDraftPayload["quotes"],
+      }
+    : baseHydrated;
   const resolvedAnchors =
     mergeQueueInsertBeforeIds(null, res.queueInsertBeforeIds ?? fallbackAnchors, {
       removedId: messageId,

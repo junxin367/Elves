@@ -109,12 +109,45 @@ function useNavRailPreviewAndKeyboard({
   const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const previewOpenRef = useRef(false);
+  const previewStateRef = useRef<NavPreviewState | null>(null);
   const suppressNextFocusPreviewRef = useRef(false);
   const pointerInsideRailRef = useRef(false);
   const pointerInsidePreviewRef = useRef(false);
   const pendingFocusBookmarkRef = useRef(false);
 
   previewOpenRef.current = previewState !== null;
+  previewStateRef.current = previewState;
+
+  // 按 6072e9be6 恢复（LP-0589）：原生 DOM keydown 监听挂在 aside 容器上，在事件冒泡出 <aside> 到达 #messages 之前
+  // 截断 Escape（preventDefault + stopPropagation），隐藏预览、抑制 focusin 自动重开并回焦原刻度按钮。
+  useEffect(() => {
+    const aside = asideRef.current;
+    if (!aside || !visible) return;
+    const onNativeKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || !previewStateRef.current) return;
+      const targetIndex = previewStateRef.current.index;
+      event.preventDefault();
+      event.stopPropagation();
+      if (hoverTimerRef.current) {
+        clearTimeout(hoverTimerRef.current);
+        hoverTimerRef.current = null;
+      }
+      if (hideTimerRef.current) {
+        clearTimeout(hideTimerRef.current);
+        hideTimerRef.current = null;
+      }
+      previewOpenRef.current = false;
+      previewStateRef.current = null;
+      setPreviewState(null);
+      setHoveredIdx(-1);
+      suppressNextFocusPreviewRef.current = true;
+      tickRefs.current.get(targetIndex)?.focus();
+    };
+    aside.addEventListener("keydown", onNativeKeyDown);
+    return () => {
+      aside.removeEventListener("keydown", onNativeKeyDown);
+    };
+  }, [asideRef, visible]);
 
   // 按 6072e9be6 恢复（LP-0589）：刻度按 ArrowRight 刚打开预览时，待书签按钮挂载后自动聚焦
   useLayoutEffect(() => {

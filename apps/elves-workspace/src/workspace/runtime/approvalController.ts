@@ -30,7 +30,7 @@ import { backendConnected, privateInputScope, queueCapability, threadReadOnly } 
 import { rememberThreadDisplay } from "../../protocol/session/thread-display";
 import { confirmAction as protocolConfirmAction, notice as protocolNotice } from "../../protocol/ui/host-hooks";
 import type { RawProtocolRequest, ReceiptApprovalEntry, ReceiptOwnerKey, ReceiptQuestionEntry } from "../../stores";
-import type { PendingReceiptDraftSnapshot, PendingReceiptEntry } from "../../stores/receiptStore";
+import { buildReceiptTargetKey, type PendingReceiptDraftSnapshot, type PendingReceiptEntry } from "../../stores/receiptStore";
 import type { ThreadQueueMessage, ThreadTurnItem, ThreadTurnRecord } from "../../stores";
 import type { ExtendedQueuedEditRecoveryState } from "../conversation/QueueRowParts";
 import type { ApprovalDecision, ElicitationRequestItem, ElicitationValidationResult, QuestionFieldItem } from "../conversation/conversationModel";
@@ -292,8 +292,9 @@ class ApprovalControllerRuntime {
   private readonly storage: SimpleStorageLike | null;
   private readonly inFlightRequests = new Set<string>();
   private readonly inFlightQueueActions = new Set<string>();
-  // 按 6072e9be6 恢复（LP-0232）：旧位置 assets/harness/features/approval-state.js:17 & approval-requests.js:239-251
+  // 按 6072e9be6 恢复（LP-0232 / LP-0451）：旧位置 assets/harness/features/approval-state.js:17 & approval-requests.js:239-251
   private readonly approvalReplies = new Map<string, { readonly state: "pending" | "unknown"; readonly updatedAt: number }>();
+  private readonly approvalConfirmTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly asyncQuestionReceipts = new Map<string, AsyncQuestionReceiptRecord>();
   private readonly asyncQuestionReceiptChecks = new Map<string, { readonly receiptId: string; readonly promise: Promise<boolean> }>();
   private readonly questionDrafts = new Map<string, Record<string, unknown>>();
@@ -965,6 +966,28 @@ class ApprovalControllerRuntime {
     return this.settleAsyncErrorOrState(mapKey, record, state === "pending" && !outcomeUnknown ? "pending" : "unknown", env.result?.message);
   }
 
+  private clearApprovalConfirmTimer(replyKey: string): void {
+    const timer = this.approvalConfirmTimers.get(replyKey);
+    if (timer) {
+      clearTimeout(timer);
+      this.approvalConfirmTimers.delete(replyKey);
+    }
+  }
+
+  private scheduleApprovalConfirmEscalation(ownerKey: ReceiptOwnerKey, replyKey: string, requestId: string, authEpoch: number): void {
+    this.clearApprovalConfirmTimer(replyKey);
+    // 按 6072e9be6 恢复（LP-0451）：202 pending 刚落地时先保持 submitting（避免短暂处理闪现核对条），超过反馈阈值（1500ms）仍未结案再升级为 confirming 展示「核对状态」。
+    const timer = setTimeout(() => {
+      this.approvalConfirmTimers.delete(replyKey);
+      if (this.disposed || this.deps.receiptStore.getState().authEpoch !== authEpoch) return;
+      const current = this.approvalReplies.get(replyKey);
+      if (!current || current.state !== "pending") return;
+      this.approvalReplies.set(replyKey, { state: "unknown", updatedAt: this.deps.now() });
+      this.updateRequestItemStatus(ownerKey, requestId, "confirming");
+    }, 1500);
+    this.approvalConfirmTimers.set(replyKey, timer);
+  }
+
   private async sendBlockingDecision(params: {
     readonly ownerKey: ReceiptOwnerKey;
     readonly threadId: string;
@@ -997,12 +1020,15 @@ class ApprovalControllerRuntime {
         // 返回体含完整 requests 快照时直接应用并清理 approvalReplies；仅返回 { ok: true } 时保持 pending 等原生快照同步，
         // 随后静默刷新视图，已明确接受的答复不会因为只读刷新失败而退回“结果未知”、弹多余通知或清除后续审批。
         if (Array.isArray(env.result?.requests)) {
+          this.clearApprovalConfirmTimer(replyKey);
           this.approvalReplies.delete(replyKey);
           this.applyRequestsResult(params.ownerKey, id, params.requestId, env.result, "blocking", authEpoch);
         } else {
+          this.clearApprovalConfirmTimer(replyKey);
           const replyState: "pending" | "unknown" = env.result?.outcomeUnknown === true ? "unknown" : "pending";
           this.approvalReplies.set(replyKey, { state: replyState, updatedAt: this.deps.now() });
-          this.updateRequestItemStatus(params.ownerKey, params.requestId, "confirming");
+          // 按 6072e9be6 恢复（LP-0232）：已明确接受的审批在 reloadThread 刷新期间保持 submitting 等待态，仅 outcomeUnknown 才切入 confirming 未知核对态。
+          this.updateRequestItemStatus(params.ownerKey, params.requestId, replyState === "unknown" ? "confirming" : "submitting");
           if (typeof this.queueHooks.onReloadThread === "function") {
             await Promise.resolve(this.queueHooks.onReloadThread(id)).catch(() => {});
           } else {
@@ -1012,6 +1038,7 @@ class ApprovalControllerRuntime {
         return { status: "completed", requestId: params.requestId };
       }
       if (state === "failed") {
+        this.clearApprovalConfirmTimer(replyKey);
         this.approvalReplies.delete(replyKey);
         const message = env.result?.message || "操作被拒绝";
         this.updateRequestItemStatus(params.ownerKey, params.requestId, "pending");
@@ -1020,7 +1047,13 @@ class ApprovalControllerRuntime {
       }
       track();
       this.approvalReplies.set(replyKey, { state: state === "pending" ? "pending" : "unknown", updatedAt: this.deps.now() });
-      this.updateRequestItemStatus(params.ownerKey, params.requestId, "confirming");
+      // 按 6072e9be6 恢复（LP-0235 / LP-0451）：202 pending 等待期先保持 submitting 禁用按钮，超过反馈阈值（1500ms）仍未结案自动升级为 confirming 展示「核对状态」。
+      this.updateRequestItemStatus(params.ownerKey, params.requestId, state === "pending" ? "submitting" : "confirming");
+      if (state === "pending") {
+        this.scheduleApprovalConfirmEscalation(params.ownerKey, replyKey, params.requestId, authEpoch);
+      } else {
+        this.clearApprovalConfirmTimer(replyKey);
+      }
       return { status: state, requestId: params.requestId, error: env.result?.message };
     } catch (rawError) {
       const err = toApiError(rawError, "审批提交失败");
@@ -1036,7 +1069,7 @@ class ApprovalControllerRuntime {
       }
       track();
       this.approvalReplies.set(replyKey, { state: errState === "pending" ? "pending" : "unknown", updatedAt: this.deps.now() });
-      this.updateRequestItemStatus(params.ownerKey, params.requestId, "confirming");
+      this.updateRequestItemStatus(params.ownerKey, params.requestId, errState === "pending" ? "submitting" : "confirming");
       return { status: errState, requestId: params.requestId, error: err.message };
     } finally {
       this.inFlightRequests.delete(lockKey);
@@ -1497,6 +1530,17 @@ class ApprovalControllerRuntime {
       if (this.deps.receiptStore.getState().authEpoch !== epoch) return;
       if (this.inFlightQueueReceiptIds.has(receiptId)) return;
       const err = toApiError(rawError);
+      if (action.requestId && !queueAction) {
+        // 按 6072e9be6 恢复（LP-0235）：阻塞审批回执轮询返回 404 或错误时从 submitting 转入 confirming 未知态，展示「正在确认操作结果。」与「核对状态」。
+        const replyKey = `${threadId}:${action.requestId}`;
+        this.approvalReplies.set(replyKey, { state: "unknown", updatedAt: this.deps.now() });
+        this.updateRequestItemStatus(ownerKey, action.requestId, "confirming");
+        if (err.code === 404) {
+          this.pendingActions.delete(receiptId);
+          this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
+        }
+        return;
+      }
       if (err.code === 404 && queueAction && isQueueReceiptAction(queueAction)) {
         // 按 6072e9be6 恢复（LP-0065 C2-0589 / C2-0604 / C2-0606）：旧位置 features/conversation/pending.js:800-825
         // 仅 steerQueued 且为 Claude/AGY 会话时查队列+历史核对原生接收；pause/resume/remove 遇 404 绝不误判为引导成功，静默置 receiptMissing=true 保锁。
@@ -1779,7 +1823,8 @@ class ApprovalControllerRuntime {
       state: "sending",
       authEpoch,
     });
-    this.deps.receiptStore.getState().setActivity(params.ownerKey, { busy: true }, authEpoch);
+    const targetKey = buildReceiptTargetKey({ threadId: params.threadId });
+    const releaseActivity = this.deps.receiptStore.getState().beginTargetActivity(params.ownerKey, targetKey, "write", authEpoch);
     try {
       const env = await this.deps.callJson<ReceiptEnvelope<QueueSnapshotLike>>(
         `/api/action/${params.action}`,
@@ -1825,7 +1870,7 @@ class ApprovalControllerRuntime {
     } finally {
       this.inFlightQueueReceiptIds.delete(receiptId);
       if (params.lockKey) this.inFlightQueueActions.delete(params.lockKey);
-      this.deps.receiptStore.getState().setActivity(params.ownerKey, { busy: false }, authEpoch);
+      releaseActivity();
     }
   }
 
@@ -2210,7 +2255,23 @@ class ApprovalControllerRuntime {
               ? history.data.flatMap(turn => (Array.isArray(turn.items) ? turn.items : [])).find(hasNative)
               : undefined;
           if (nativeItem) {
-            const steeredText = typeof nativeItem.text === "string" ? nativeItem.text : undefined;
+            // 按 6072e9be6 恢复（LP-0055）：旧位置 assets/harness/features/conversation/pending.js:817；
+            // Claude/AGY 历史 userMessage 文本位于 content 文本块而非顶层 text，须兼容提取避免产生空气泡。
+            const rawContent = (nativeItem as { readonly content?: unknown }).content;
+            const contentText = Array.isArray(rawContent)
+              ? rawContent
+                  .map(part =>
+                    part &&
+                    typeof part === "object" &&
+                    (part as { readonly type?: unknown }).type === "text" &&
+                    typeof (part as { readonly text?: unknown }).text === "string"
+                      ? (part as { readonly text: string }).text
+                      : "",
+                  )
+                  .join("")
+                  .trim()
+              : "";
+            const steeredText = typeof nativeItem.text === "string" && nativeItem.text.trim() ? nativeItem.text : contentText || undefined;
             syncQueueSnapshot(this.deps.liveStore, threadId, queue, { authoritative: true, updatedAt: this.deps.now() });
             this.confirmSteerDelivery(ownerKey, threadId, { messageId, clientMessageId }, authEpoch, queue, steeredText, compact);
             // 按 6072e9be6 恢复（LP-0055）：旧位置 assets/harness/features/conversation/conversation-pane.js:2854-2860
@@ -2466,7 +2527,7 @@ class ApprovalControllerRuntime {
     }
     const authEpoch = this.deps.receiptStore.getState().authEpoch;
     const receiptId = createIdempotencyKey(this.deps.transport);
-    this.deps.receiptStore.getState().setActivity(ownerKey, { busy: true }, authEpoch);
+    const releaseActivity = this.deps.receiptStore.getState().beginTargetActivity(ownerKey, buildReceiptTargetKey({ threadId: id }), "write", authEpoch);
     this.notifyQueueEditChanged();
     let dismissed = false;
     try {
@@ -2495,7 +2556,7 @@ class ApprovalControllerRuntime {
       this.reportNotice(err.message, true);
       return false;
     } finally {
-      this.deps.receiptStore.getState().setActivity(ownerKey, { busy: false }, authEpoch);
+      releaseActivity();
       this.notifyQueueEditChanged();
     }
   };
@@ -2559,6 +2620,8 @@ class ApprovalControllerRuntime {
     this.questionDrafts.clear();
     this.pendingGoalOperations.clear();
     this.inFlightGoalReceiptChecks.clear();
+    for (const timer of this.approvalConfirmTimers.values()) clearTimeout(timer);
+    this.approvalConfirmTimers.clear();
     this.queueEditListeners.clear();
   };
 }

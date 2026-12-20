@@ -82,7 +82,8 @@ export function SidebarRenameDialog({
     onOpenChange(false);
   }, [authScope, onOpenChange, open]);
 
-  const controlsDisabled = saving || readOnly || !online || deletionLocked;
+  // 按 6072e9be6 恢复（LP-0399）：旧位置 assets/harness/features/sidebar/actions.js:679,738-741,748；
+  // 输入框与操作按钮仅在保存中禁用（disabled={saving}），离线/只读/删除锁定时提交或点击自动命名均在表单内提示连接错误且不发请求（桌面与手机共用）。
   const showAutoNameRow = Boolean(canAutoName && onAutoName && thread);
 
   const handleOpenChange = (nextOpen: boolean) => {
@@ -138,7 +139,11 @@ export function SidebarRenameDialog({
   };
 
   const handleAutoName = async (mode: ThreadAutoNamingMode) => {
-    if (controlsDisabled || !thread || !onAutoName) return;
+    if (saving || !thread || !onAutoName) return;
+    if (readOnly || !online || deletionLocked) {
+      setErrorMessage("当前无法修改此会话名称，请检查连接和授权后重试。");
+      return;
+    }
     const submitScope = liveScopeRef.current;
     setSaving(true);
     setErrorMessage(null);
@@ -178,7 +183,7 @@ export function SidebarRenameDialog({
           <Button variant="secondary" size="md" disabled={saving} aria-label="取消重命名" onClick={() => handleOpenChange(false)}>
             取消
           </Button>
-          <Button variant="primary" size="md" type="submit" form={formId} loading={saving} disabled={controlsDisabled}>
+          <Button variant="primary" size="md" type="submit" form={formId} loading={saving} disabled={saving}>
             {saving ? "保存中…" : "保存"}
           </Button>
         </>
@@ -204,6 +209,13 @@ export function SidebarRenameDialog({
               setValue(event.currentTarget.value);
               if (errorMessage) setErrorMessage(null);
             }}
+            onKeyDown={event => {
+              // 按 6072e9be6 恢复（LP-0399）：提交按钮位于弹窗 footer 外置关联 formId，输入框按 Enter 显式触发 form.requestSubmit 保证离线/在线均可提交校验。
+              if (event.key === "Enter" && !event.nativeEvent.isComposing && !saving) {
+                event.preventDefault();
+                event.currentTarget.form?.requestSubmit();
+              }
+            }}
             className="w-full"
           />
         </div>
@@ -216,7 +228,7 @@ export function SidebarRenameDialog({
               size="sm"
               compact
               type="button"
-              disabled={controlsDisabled}
+              disabled={saving}
               leadingIcon={<Icon name="sparkles" size={13} />}
               onClick={() => void handleAutoName("regenerate")}
             >
@@ -227,7 +239,7 @@ export function SidebarRenameDialog({
               size="sm"
               compact
               type="button"
-              disabled={controlsDisabled}
+              disabled={saving}
               leadingIcon={<Icon name="refresh" size={13} />}
               onClick={() => void handleAutoName("resume")}
             >

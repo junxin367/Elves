@@ -1775,6 +1775,14 @@ test("[LP-0160] VirtualizedTranscript 跨多轮划词选区经 selectionchange �
   // dispose 彻底清理 document selectionchange 监听
   dispose();
   assert.equal(listeners.get("selectionchange")?.size, 0, "dispose() 必须彻底移除 document selectionchange 监听");
+
+  // LP-0160：VirtualizedTranscript.tsx 的 rangeExtractor 依赖必须随 selectionPinTick 重算，否则选区释放后 TanStack Virtual 缓存不回收离屏行
+  const vtSrc = await readFile(path.resolve("apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"), "utf8");
+  assert.match(
+    vtSrc,
+    /rangeExtractor\s*=\s*useCallback[\s\S]*?selectionPinTick/,
+    "LP-0160：rangeExtractor 依赖必须包含 selectionPinTick 以触发选区释放后的虚拟列表重新切片回收",
+  );
 });
 
 // LP-0824：旧用例搬自 ref/scripts/harness-ui-state/19-scroll-install-focus-catalog.case.mjs:405-478
@@ -3213,9 +3221,27 @@ test("[LP-0475] insertFileMention 前置可插守卫、路径安全校验、上�
   assert.equal(pmBridge.canInsertFileMention(handle), false);
   assert.deepEqual(handle.insertFileMention({ path: "src/index.ts" }), { ok: false, error: "当前会话暂不可插入文件提及" });
 
-  // 8) 确认 PromptComposer 已将宿主上下文接入 registerPromptFileMentionHostContext
+  // 8) 确认 PromptComposer 已将宿主上下文接入 registerPromptFileMentionHostContext，且 WorkspaceRootApp 向 reader 透传 sideMenuReadOnly
   const composerSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/PromptComposer.tsx"), "utf8");
   assert.match(composerSrc, /registerPromptFileMentionHostContext\(/, "PromptComposer 必须绑定 registerPromptFileMentionHostContext");
+  const rootSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(
+    rootSrc,
+    /sideMenuReadOnly\s*:\s*mainThreadReadOnly/,
+    "WorkspaceRootApp 必须向 WorkspaceReader 透传 sideMenuReadOnly，确保只读会话隐藏或拦截文件提及引用",
+  );
+  const auxMod = await loadWorkspaceSsr("/src/workspace/useWorkspaceRootAux.ts");
+  const roNotices = [];
+  const roFallback = auxMod.insertWorkspaceFileMentionFromMenu({
+    relPath: "src/app.ts",
+    readOnly: true,
+    editorHandle: null,
+    updateDraft: () => {},
+    showNotice: (msg, isError) => roNotices.push({ msg, isError }),
+  });
+  assert.equal(roFallback?.ok, false);
+  assert.equal(roFallback?.error, "当前会话暂不可插入文件提及");
+  assert.equal(roNotices.at(-1)?.msg, "当前会话暂不可插入文件提及");
 });
 
 test("[LP-0479] deriveComposerSnapshot 目标与引用互斥、localFileInput 与 8 种附件/队列限制文案、压缩期不锁输入附件与 4 态发送状态文案（旧用例 quote-references.test.mjs:1156-1243 & 02-attachments-fast-usage:2422）", async () => {

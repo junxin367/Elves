@@ -86,6 +86,7 @@ import {
 } from "../../protocol/session/connection";
 import {
   type ConnectionIndicatorSnapshot,
+  cancelConnectionProbe,
   connectionReconnecting,
   foregroundReadsRetired,
   initialAuthenticationRequired,
@@ -1325,6 +1326,7 @@ function createRuntimeAssembly(
     notificationOpen?: ReturnType<typeof createNotificationOpenController>;
     sidePresence?: SidePresenceManager;
     pendingHooks?: ReturnType<typeof createWorkspacePendingHostHooks>;
+    sessionLifecycleHooks?: ReturnType<typeof createWorkspaceSessionLifecycleHostHooks>;
   } = {};
   const sidePaneHandles = new Map<string, Set<SidePaneRuntimeHandle>>();
   const resolveSidePaneHandle = (threadId: string, opts?: { readonly visibleOnly?: boolean }): SidePaneRuntimeHandle | null => {
@@ -1434,7 +1436,12 @@ function createRuntimeAssembly(
       if (toastId) dismissToast(toastId);
     },
     closeOverlays: reason => {
-      workspaceStores.closeTopReactOverlay(reason);
+      // 按 6072e9be6 恢复（LP-0019 / LP-0130）：弹出确认弹窗前只收起悬空的菜单/气泡等非模态浮层，
+      // 严禁把正在操作的外层模态弹窗（如 GoalEditDialog）弹出关闭。
+      const top = workspaceStores.overlay.getState().getTopOverlay();
+      if (top && top.kind !== "dialog") {
+        workspaceStores.closeTopReactOverlay(reason);
+      }
     },
     confirmAction: async (title, body, confirmLabel, danger, kind) => {
       if (typeof uiBridgeHandlers.confirmAction === "function") {
@@ -1604,6 +1611,7 @@ function createRuntimeAssembly(
         }
         clearRemoteChannels();
         hostDepsRef.current.clearRemoteChannels?.();
+        cancelConnectionProbe();
         late.events?.stop();
         httpRecoveryAllowed = false;
         recovery.reset();
@@ -1627,6 +1635,9 @@ function createRuntimeAssembly(
       onSessionConnected: async (_session, state, sameIdentity) => {
         // 按 6072e9be6 恢复（LP-0208 / LP-0679 / LP-0068）：连接就绪立即同步协议层 session、readScope 并激活宿主与协议层 readCache。
         if (_session && typeof _session === "object") setSession(_session);
+        // 按 6072e9be6 恢复（LP-0015 / LP-0016）：拿到会话快照后立即按 session.transport 同步独立会话窗口标记与任务栏标题监听。
+        late.sessionLifecycleHooks?.applyWorkspaceWindowMode?.();
+        late.sessionLifecycleHooks?.installSessionWindowTitleSync?.();
         activateWorkspaceReadCache(
           privateInputScope(_session) || state.authScope || state.deviceId || null,
           hostDepsRef.current.readCache ?? protocolReadCache,
@@ -1709,6 +1720,7 @@ function createRuntimeAssembly(
         instanceCatalog.reset();
         clearRemoteChannels();
         hostDepsRef.current.clearRemoteChannels?.();
+        cancelConnectionProbe();
         late.events?.stop();
         if (hasBrowserDom()) {
           disconnect();
@@ -2518,6 +2530,12 @@ function createRuntimeAssembly(
     drainPendingNotificationOpen: sessionLifecycleHooks.drainPendingNotificationOpen,
     setPendingNotificationOpen: sessionLifecycleHooks.setPendingNotificationOpen,
   });
+  late.sessionLifecycleHooks = sessionLifecycleHooks;
+  // 按 6072e9be6 恢复（LP-0015 / LP-0016）：若协议层已持有 session 快照（如二次装配或同步恢复），立即应用独立窗口模式并安装标题同步。
+  if (session) {
+    sessionLifecycleHooks.applyWorkspaceWindowMode?.();
+    sessionLifecycleHooks.installSessionWindowTitleSync?.();
+  }
 
   // 按 6072e9be6 恢复（LP-0017）：登记 protocol/sidebar/list.ts 全部 8 个侧栏优先与草稿保护回调。
   const sidebarListPriorityHooks = createWorkspaceSidebarListPriorityHostHooks({
@@ -3019,7 +3037,6 @@ export function useWorkspaceRuntime(hostDeps: WorkspaceHostDeps = {}) {
   const osPlatform = detectOsPlatform(hostDeps);
   const isDesktopClient = platform === "desktop";
   const isAndroidContainer = platform === "android";
-  const isSessionWindow = hostDeps.isSessionWindow === true || (typeof document !== "undefined" && document.documentElement?.dataset?.sessionWindow === "true");
 
   const [pendingNativeProjectId, setPendingNativeProjectId] = useState<string | null>(null);
   const pendingNativeProjectWaiterRef = useRef<(() => void) | null>(null);
@@ -3033,7 +3050,6 @@ export function useWorkspaceRuntime(hostDeps: WorkspaceHostDeps = {}) {
   }, []);
   const [desktopUpdate, setDesktopUpdate] = useState<DesktopUpdateSnapshot | null>(null);
   const desktopUpdateControllerRef = useRef<DesktopUpdateController | null>(null);
-  const env = { platform, osPlatform, isDesktopClient, isAndroidContainer, isSessionWindow };
   const showNotice = useCallback((message: string, isError = false) => {
     if (!message) return;
     if (typeof hostDepsRef.current.onNotice === "function") hostDepsRef.current.onNotice(message, isError);
@@ -3045,6 +3061,15 @@ export function useWorkspaceRuntime(hostDeps: WorkspaceHostDeps = {}) {
   const controllers = controllersRef.current;
   const [authState, setAuthState] = useState<AuthControllerState>(() => controllers.auth.getState());
   const [indicatorSnapshot, setIndicatorSnapshot] = useState<ConnectionIndicatorSnapshot>(() => readConnectionIndicatorSnapshot());
+  // 按 6072e9be6 恢复（LP-0015）：远程会话（transport==="remote"）强制退出独立会话窗口布局；桌面端根据 dataset.sessionWindow 动态生效。
+  const sessionTransport = (authState.sessionSnapshot as { readonly transport?: unknown } | null | undefined)?.transport;
+  const isSessionWindow =
+    sessionTransport === "remote"
+      ? false
+      : sessionTransport === "desktop"
+        ? typeof document !== "undefined" && document.documentElement?.dataset?.sessionWindow === "true"
+        : hostDeps.isSessionWindow === true || (typeof document !== "undefined" && document.documentElement?.dataset?.sessionWindow === "true");
+  const env = { platform, osPlatform, isDesktopClient, isAndroidContainer, isSessionWindow };
 
   useWorkspaceRuntimeSubscriptions(controllers, hostDepsRef, setAuthState, setIndicatorSnapshot);
   useDesktopUpdateAndNativeProjectBridge({

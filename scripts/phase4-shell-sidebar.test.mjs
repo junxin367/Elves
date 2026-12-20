@@ -1980,10 +1980,10 @@ test("G-1～G-6：捕获阶段模态与子菜单放行、Esc 分级优先级、�
     assert.equal(backRoute.reason, "return-to-sessions");
     assert.equal(returnedSessions, 1);
 
-    // 独立会话窗口标题同步（默认占位回退原标题，真实标题覆盖）
+    // 独立会话窗口标题同步（默认占位回退原标题，真实标题统一带「 · Elves」后缀，对齐 LP-0016）
     assert.equal(resolveSessionWindowDocumentTitle("远程会话", "Elves"), "Elves");
     assert.equal(resolveSessionWindowDocumentTitle("   ", "Elves"), "Elves");
-    assert.equal(resolveSessionWindowDocumentTitle("重构验收会话", "Elves"), "重构验收会话");
+    assert.equal(resolveSessionWindowDocumentTitle("重构验收会话", "Elves"), "重构验收会话 · Elves");
     assert.equal(
       viewProjectors.resolveSessionWindowDocumentTitle({ isSessionWindow: true, authenticated: true, title: "重构验收会话", fallbackTitle: "Elves" }),
       "重构验收会话 · Elves",
@@ -8032,6 +8032,31 @@ test("[LP-0518] 待确认回执区未启用实例横幅、pendingFeedbackReady �
     assert.match(unavailHtml, /回执损坏或属于旧授权。请检查原生会话后人工解除锁定，不会自动重发。/);
     assert.doesNotMatch(unavailHtml, /查回执|核对状态/, "unavailable 回执不显示查回执");
     assert.match(unavailHtml, /已人工确认/, "unavailable 回执须保留人工解除锁定入口");
+
+    // 4) 生产 composerController 收到 /api/action/send 202 pending 时必须保持 sending 态（不得误改为 unknown 致正常在途闪现横幅）
+    const composerMod = await server.ssrLoadModule("/src/workspace/runtime/composerController.ts");
+    const receiptMod = await server.ssrLoadModule("/src/stores/receiptStore.ts");
+    const liveMod = await server.ssrLoadModule("/src/stores/threadLiveStore.ts");
+    const sessionMod = await server.ssrLoadModule("/src/stores/sessionStore.ts");
+    const rStore = receiptMod.createReceiptStore();
+    const ctrl = composerMod.createComposerController({
+      transport: {
+        requestJson: async () => ({ state: "pending", result: null }),
+        getAuthScope: () => "scope-518",
+        randomId: () => "rcpt-518-pending",
+      },
+      receiptStore: rStore,
+      liveStore: liveMod.createThreadLiveStore(),
+      sessionStore: sessionMod.useSessionStore,
+    });
+    try {
+      await ctrl.submitMessage({ creating: false, threadId: "t-518", backend: "codex", draft: { text: "在途测试" } });
+      const pending = rStore.getState().owners.main?.pending;
+      assert.equal(pending?.state, "sending", "收到 202 pending 时回执必须保持 sending 态，绝不可提前置为 unknown");
+      assert.deepEqual(viewProjectors.projectPendingReceipts(pending), [], "正常在途 pending 经 projectPendingReceipts 后不得闪现回执横幅");
+    } finally {
+      ctrl.dispose();
+    }
   } finally {
     await server.close();
   }
@@ -9560,5 +9585,34 @@ test("[LP-0836] openWorkspacePreviewWindow 经 normalizeWorkspacePreview 前置�
       globalThis.getComputedStyle = origGetComputedStyle;
       globalThis.MutationObserver = origMutationObserver;
     }
+  });
+});
+
+test("[LP-0599] Goal 草稿恢复判等忽略 quotes[].id 与 goalMode 归一化，且恢复写回保留 scheduledAtMs / queueInsertBeforeIds / permissionMode / permissionBackend", async () => {
+  await withShellBodySsrServer(async server => {
+    const modelHelpers = await server.ssrLoadModule("/src/workspace/conversation/composerModelHelpers.ts");
+    const a = {
+      text: "LPV_GOAL_599",
+      fileMentions: [],
+      skills: [],
+      inlineQuotes: [],
+      quotes: [{ id: "q-cur-599", text: "引用正文599", label: "引用1" }],
+      attachments: [],
+      goalMode: true,
+      scheduledAtMs: 1800000000000,
+      queueInsertBeforeIds: ["qmsg-599"],
+    };
+    const b = {
+      ...a,
+      goalMode: "auto",
+      quotes: [{ id: "q-rec-599", text: "引用正文599", label: "引用1" }],
+    };
+    assert.equal(modelHelpers.areDraftContentsEqual(a, b), true, "LP-0599：语义相同仅 quotes[].id 不同时 areDraftContentsEqual 必须返回 true，不误报草稿冲突");
+    const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+    const restoreBlock = rootSrc.slice(rootSrc.indexOf("onRestoreDraft: record =>"), rootSrc.indexOf("onRestoreDraft: record =>") + 1600);
+    assert.match(restoreBlock, /scheduledAtMs/, "LP-0599：onRestoreDraft 须保留 record.draft.scheduledAtMs");
+    assert.match(restoreBlock, /queueInsertBeforeIds/, "LP-0599：onRestoreDraft 须保留 record.draft.queueInsertBeforeIds");
+    assert.match(restoreBlock, /permissionMode/, "LP-0599：onRestoreDraft 须保留 record.draft.permissionMode");
+    assert.match(restoreBlock, /permissionBackend/, "LP-0599：onRestoreDraft 须保留 record.draft.permissionBackend");
   });
 });

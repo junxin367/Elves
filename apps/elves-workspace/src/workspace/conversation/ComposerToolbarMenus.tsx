@@ -30,6 +30,7 @@ import {
   ModelEffortOptionButton,
   ModelMenuStatusNotices,
   deriveComposerPermissionView,
+  focusSelectedModelMenuOption,
   handleAddMenuTriggerKeyDown,
   handleModelMenuKeyDown,
   installModelMenuDismissListeners,
@@ -320,6 +321,7 @@ export function ComposerModelEffortMenu({
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const menuContentRef = useRef<HTMLDivElement | null>(null);
   const openGenRef = useRef(0);
+  const focusedOpenGenRef = useRef(0);
 
   const { normalizedModels, visibleModels, activeEntry, effortOptions } = useModelCatalogDerived(
     models,
@@ -330,6 +332,35 @@ export function ComposerModelEffortMenu({
   );
   const showSearch = shouldShowMenuSearch("auto", visibleModels.length, searchLatched);
   useModelMenuAutoEffects(open, showSearch, searchLatched, disabled, connected, triggerRef, menuContentRef, setSearchLatched, setQuery, setOpen);
+
+  // 按 6072e9be6 恢复（LP-0526 / LP-0528）：在模型菜单 Portal 挂载完成或无缓存异步目录到达并提交 DOM 后，
+  // 自动聚焦当前已选中项（按 openGenRef 去重，避免搜索/键盘导航期间重复抢焦）。
+  useEffect(() => {
+    if (!open || openRefreshState.loading || modelsLoading || visibleModels.length === 0) return;
+    const gen = openGenRef.current;
+    if (focusedOpenGenRef.current === gen) return;
+    let raf1 = 0;
+    let raf2 = 0;
+    const tryFocus = () => {
+      if (openGenRef.current !== gen || focusedOpenGenRef.current === gen) return;
+      if (focusSelectedModelMenuOption(menuContentRef.current)) {
+        focusedOpenGenRef.current = gen;
+      }
+    };
+    tryFocus();
+    if (focusedOpenGenRef.current !== gen && typeof requestAnimationFrame === "function") {
+      raf1 = requestAnimationFrame(() => {
+        tryFocus();
+        if (focusedOpenGenRef.current !== gen) {
+          raf2 = requestAnimationFrame(tryFocus);
+        }
+      });
+    }
+    return () => {
+      if (raf1 && typeof cancelAnimationFrame === "function") cancelAnimationFrame(raf1);
+      if (raf2 && typeof cancelAnimationFrame === "function") cancelAnimationFrame(raf2);
+    };
+  }, [modelsLoading, open, openRefreshState.loading, visibleModels.length]);
 
   const trimmedQuery = query.trim().toLowerCase();
   const filteredModels = useMemo(() => {

@@ -626,10 +626,13 @@ export function createWorkspaceSessionLifecycleHostHooks(deps: WorkspaceSessionL
     const host = document.getElementById("app") || document.body;
     if (!host || typeof MutationObserver !== "function") return;
     const fallback = document.title || "Elves";
+    let applied = fallback;
     const sync = () => {
       const heading = document.getElementById("thread-title");
       const text = heading?.textContent?.trim() || "";
-      document.title = text && text !== "远程会话" ? text : fallback;
+      // 对齐 6072e9be6 side-panel.js:34：独立窗口标题格式为「<标题> · Elves」，默认占位「远程会话」回退原标题。
+      const next = text && text !== "远程会话" ? `${text} · Elves` : fallback;
+      if (next !== applied) document.title = applied = next;
     };
     sessionWindowTitleObserver = new MutationObserver(sync);
     sessionWindowTitleObserver.observe(host, { childList: true, subtree: true, characterData: true });

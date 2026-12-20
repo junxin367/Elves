@@ -1922,6 +1922,11 @@ test("LP-0529：Slash 选中后 committed 抑制防复弹、错误态渲染、ar
     false,
     "用户退格改写已插入命令后必须解除 committed 抑制",
   );
+
+  // 5) LP-0529：useWorkspaceRootAux.ts 的 mapSkillCatalogToSlashItems 必须把 skill.argumentHint 透传到 SlashAutocompleteItem
+  const auxSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts"), "utf8");
+  const mapBlock = auxSrc.slice(auxSrc.indexOf("function mapSkillCatalogToSlashItems"), auxSrc.indexOf("interface QuotaWindowMetricsRecord"));
+  assert.match(mapBlock, /argumentHint/, "LP-0529：mapSkillCatalogToSlashItems 必须透传 skill.argumentHint 供 aria-label 拼接");
 });
 
 // 搬运旧断言 harness-core-primitives.test.mjs:2532-2550 & 07-ownership-deletion-send-recovery.case.mjs:3240-3249 + UI-006 focus/selectionchange
