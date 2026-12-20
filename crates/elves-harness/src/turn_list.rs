@@ -4,7 +4,7 @@
 //! - 克隆整个容器为 O(1) 外层 `Arc` 引用计数，且 `Clone` 永远重置局部 `view_pin`，绝不向已发布快照传染强引用；
 //! - 单轮变更（`push`/`last_mut`/`get_mut`/`index_mut`）仅复制外层指针数组与目标单轮，其余未改轮次零拷贝；
 //! - `clear()` 在写盘确认前不销毁与回滚副本共享的 `Arc<TurnSlot>`，仅在落盘成功后经 `clear_slot_after_commit` 注销旧缓存槽；
-//! - 冷加载器优先读 SQLite 主存储，尚未入库时只读惰性回退旧 `*-session-turns/<id>.json`（用户要求计划退役版本：v0.1.5）。
+//! - 冷加载器优先读 SQLite 主存储，尚未入库时只读惰性回退旧 `*-session-turns/<id>.json`（因 v0.1.3 后直接升至 v0.2.0 未发中间小版本，保障旧版升级用户冷历史数据平滑只读迁入；用户要求计划退役版本：v0.2.2）。
 
 use std::ops::{Deref, Index, IndexMut, Range, RangeFrom, RangeFull, RangeTo, RangeToInclusive};
 use std::path::{Path, PathBuf};
@@ -32,7 +32,7 @@ type OnLoadErrorFn = Box<dyn Fn(TurnLoadDiagKind, &str, &Path, &str) + Send + Sy
 
 /// Claude 与 Antigravity 共享的历史正文冷加载器（ARCH-R02 阶段 B / ARCH-R12 / ARCH-R25）：
 /// 1. 优先从必填 `session_store` SQLite 主存储读回并补水还原完整原文；
-/// 2. SQLite 尚未入库时惰性回退只读旧 `*-session-turns/<id>.json`（不删除、不截断旧文件；用户要求计划退役版本：v0.1.5）；
+/// 2. SQLite 尚未入库时惰性回退只读旧 `*-session-turns/<id>.json`（不删除、不截断旧文件；因 v0.1.3 后直接升至 v0.2.0 未发中间小版本，保障旧版升级用户冷历史数据平滑只读迁入；用户要求计划退役版本：v0.2.2）；
 /// 3. 遇瞬时 IO/SQLite 占锁错误返回 `Err(())` 绝不缓存空结果，防止后续覆盖历史。
 pub(crate) struct SqliteTurnLoader {
     session_id: String,
@@ -593,7 +593,7 @@ impl<P: TurnListPolicy> TurnList<P> {
     }
 
     /// 轻量判断会话是否已有正文内容：已加载看内存；未加载时优先按主键查 SQLite `session_meta.turn_count`（阶段 C 真源），
-    /// 尚未入库时才惰性回退检查旧侧文件长度是否大于空数组 `[]`（2 字节；用户要求计划退役版本：v0.1.5），不读盘解析 JSON。
+    /// 尚未入库时才惰性回退检查旧侧文件长度是否大于空数组 `[]`（2 字节；因 v0.1.3 后直接升至 v0.2.0 未发中间小版本，保障旧版升级用户冷历史数据平滑只读迁入；用户要求计划退役版本：v0.2.2），不读盘解析 JSON。
     pub(crate) fn has_any_content_with_legacy(
         &self,
         id: &str,

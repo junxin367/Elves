@@ -330,46 +330,53 @@ fn default_policy_matches_the_confirmed_parameters() {
     assert_eq!(policy.background_pin_max, Duration::from_secs(4 * 60 * 60));
 }
 
-#[tokio::test]
-async fn reclaim_closing_window_never_reports_external_occupancy_and_detects_real_external_after_exit()
- {
-    let (_dir, service, _auth, initial_rt) = audit_fixture(QUIET_FIXTURE, false, false).await;
-    initial_rt.client.close().await;
-    service.runtimes.lock().await.clear();
-
-    let gemini_dir = tempfile::tempdir().unwrap();
-    let gemini_root = gemini_dir.path().join(".gemini");
-    let presence_dir = gemini_root.join("antigravity-cli").join("presence");
-    let convs_dir = gemini_root.join("antigravity-cli").join("conversations");
-    std::fs::create_dir_all(&presence_dir).unwrap();
-    std::fs::create_dir_all(&convs_dir).unwrap();
-    *service.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
-
-    let native_id = "reclaim-window-native";
+/// 为本地占用/回收窗口测试写入一条清空 WSL 信息的独立本地会话记录，并返回 `(thread_id, conv, inst_id)`。
+async fn insert_local_test_conversation(
+    service: &Arc<Antigravity>,
+    native_id: &str,
+) -> (String, super::super::conversation::Conversation, String) {
     let thread_id = format!("antigravity-{native_id}");
-    let lock_path = presence_dir.join(format!("{native_id}.lock"));
-    let db_path = convs_dir.join(format!("{native_id}.db"));
-    std::fs::write(&lock_path, b"").unwrap();
+    let mut conv = service.saved.read_snapshot().conversations["antigravity-audit"].clone();
+    conv.id = thread_id.clone();
+    conv.native_id = native_id.into();
+    conv.config.distribution.clear();
+    conv.config.user.clear();
+    let inst_id = conv.config.instance_id();
+    service
+        .saved
+        .lock()
+        .await
+        .conversations
+        .insert(thread_id.clone(), conv.clone());
+    (thread_id, conv, inst_id)
+}
+
+/// 启动一个持有 `conversations/<native_id>.db` 句柄的假 `agy acp` 进程，等待句柄生效后挂载到 `service.runtimes`。
+async fn spawn_db_holding_runtime(
+    service: &Arc<Antigravity>,
+    gemini_root: &std::path::Path,
+    native_id: &str,
+    thread_id: &str,
+    script: &str,
+) -> Arc<ActiveRuntime> {
+    let db_path = gemini_root
+        .join("antigravity-cli")
+        .join("conversations")
+        .join(format!("{native_id}.db"));
     std::fs::write(&db_path, b"sqlite-placeholder").unwrap();
 
-    // 模拟真实 agy acp：持有 conversations/<id>.db 句柄，收到 stdin EOF 后延迟 220ms 才落盘退出。
     let mut command = crate::process::hidden_tokio_command("node");
     command
-        .args([
-            "-e",
-            "const fs=require('fs'); const fd=fs.openSync(process.argv[1],'r+'); console.log(JSON.stringify({ready:true})); process.stdin.resume(); process.stdin.on('end', () => setTimeout(() => { fs.closeSync(fd); process.exit(0); }, 220));",
-            db_path.to_str().unwrap(),
-        ])
+        .args(["-e", script, db_path.to_str().unwrap()])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     let (client, _channels) = AcpClient::spawn_command(command).await.unwrap();
-    // 等待子进程完成打开 .db 句柄
     #[cfg(windows)]
     {
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        while !super::super::local_store::is_local_session_occupied(&gemini_root, native_id) {
+        while !super::super::local_store::is_local_session_occupied(gemini_root, native_id) {
             assert!(
                 std::time::Instant::now() < deadline,
                 "测试子进程应打开 .db 句柄"
@@ -386,23 +393,61 @@ async fn reclaim_closing_window_never_reports_external_occupancy_and_detects_rea
         false,
         false,
     ));
-    let mut conv = service.saved.read_snapshot().conversations["antigravity-audit"].clone();
-    conv.id = thread_id.clone();
-    conv.native_id = native_id.into();
-    conv.config.distribution.clear();
-    conv.config.user.clear();
-    let inst_id = conv.config.instance_id();
-    service
-        .saved
-        .lock()
-        .await
-        .conversations
-        .insert(thread_id.clone(), conv.clone());
     service
         .runtimes
         .lock()
         .await
-        .insert(thread_id.clone(), runtime.clone());
+        .insert(thread_id.to_string(), runtime.clone());
+    runtime
+}
+
+/// 合并侧栏并读取目标会话行上的 `externalWriter` 布尔值。
+async fn sidebar_external_writer(
+    service: &Arc<Antigravity>,
+    inst_id: &str,
+    thread_id: &str,
+) -> serde_json::Value {
+    let mut sidebar = json!({ "recent": [], "pinnedThreads": [], "projects": [] });
+    service
+        .merge_sidebar_instances(&mut sidebar, Some(&[inst_id.to_string()]))
+        .await;
+    sidebar["recent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == thread_id)
+        .unwrap()["externalWriter"]
+        .clone()
+}
+
+#[tokio::test]
+async fn reclaim_closing_window_never_reports_external_occupancy_and_detects_real_external_after_exit()
+ {
+    let (_dir, service, _auth, initial_rt) = audit_fixture(QUIET_FIXTURE, false, false).await;
+    initial_rt.client.close().await;
+    service.runtimes.lock().await.clear();
+
+    let gemini_dir = tempfile::tempdir().unwrap();
+    let gemini_root = gemini_dir.path().join(".gemini");
+    let presence_dir = gemini_root.join("antigravity-cli").join("presence");
+    let convs_dir = gemini_root.join("antigravity-cli").join("conversations");
+    std::fs::create_dir_all(&presence_dir).unwrap();
+    std::fs::create_dir_all(&convs_dir).unwrap();
+    *service.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
+
+    let native_id = "reclaim-window-native";
+    let lock_path = presence_dir.join(format!("{native_id}.lock"));
+    std::fs::write(&lock_path, b"").unwrap();
+    let (thread_id, conv, inst_id) = insert_local_test_conversation(&service, native_id).await;
+    // 模拟真实 agy acp：持有 conversations/<id>.db 句柄，收到 stdin EOF 后延迟 220ms 才落盘退出。
+    let _runtime = spawn_db_holding_runtime(
+        &service,
+        &gemini_root,
+        native_id,
+        &thread_id,
+        "const fs=require('fs'); const fd=fs.openSync(process.argv[1],'r+'); console.log(JSON.stringify({ready:true})); process.stdin.resume(); process.stdin.on('end', () => setTimeout(() => { fs.closeSync(fd); process.exit(0); }, 220));",
+    )
+    .await;
 
     let policy = ReclaimPolicy {
         idle_after: Duration::ZERO,
@@ -433,18 +478,9 @@ async fn reclaim_closing_window_never_reports_external_occupancy_and_detects_rea
             detail["thread"]["externalWriter"], false,
             "空闲回收关闭窗口内 detail_authorized 不得把自身退出中的 agy 误判为外部占用"
         );
-        let mut sidebar = json!({ "recent": [], "pinnedThreads": [], "projects": [] });
-        service
-            .merge_sidebar_instances(&mut sidebar, Some(&[inst_id.clone()]))
-            .await;
-        let row = sidebar["recent"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|r| r["id"] == thread_id)
-            .unwrap();
         assert_eq!(
-            row["externalWriter"], false,
+            sidebar_external_writer(&service, &inst_id, &thread_id).await,
+            false,
             "空闲回收关闭窗口内 merge_sidebar_instances 不得把自身退出中的 agy 误判为外部占用"
         );
         tokio::time::sleep(Duration::from_millis(15)).await;
@@ -470,17 +506,10 @@ async fn reclaim_closing_window_never_reports_external_occupancy_and_detects_rea
     ext_lock.lock().unwrap();
     let occupied_detail = service.detail_authorized(&thread_id, None).await.unwrap();
     assert_eq!(occupied_detail["thread"]["externalWriter"], true);
-    let mut occupied_sidebar = json!({ "recent": [], "pinnedThreads": [], "projects": [] });
-    service
-        .merge_sidebar_instances(&mut occupied_sidebar, Some(&[inst_id.clone()]))
-        .await;
-    let occupied_row = occupied_sidebar["recent"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|r| r["id"] == thread_id)
-        .unwrap();
-    assert_eq!(occupied_row["externalWriter"], true);
+    assert_eq!(
+        sidebar_external_writer(&service, &inst_id, &thread_id).await,
+        true
+    );
     let log_text = std::fs::read_to_string(&log_path).unwrap_or_default();
     assert!(
         log_text.contains("harness.antigravity_external_occupancy")
@@ -507,7 +536,6 @@ async fn owned_session_lease_exempts_self_blocks_others_and_invalidates_read_cac
     *service.test_gemini_root.lock().unwrap() = Some(gemini_root);
 
     let native_id = "sync-lease-native";
-    let thread_id = format!("antigravity-{native_id}");
     let lock_path = presence_dir.join(format!("{native_id}.lock"));
     std::fs::write(&lock_path, b"").unwrap();
     let lock_file = std::fs::OpenOptions::new()
@@ -517,18 +545,7 @@ async fn owned_session_lease_exempts_self_blocks_others_and_invalidates_read_cac
         .unwrap();
     lock_file.lock().unwrap();
 
-    let mut conv = service.saved.read_snapshot().conversations["antigravity-audit"].clone();
-    conv.id = thread_id.clone();
-    conv.native_id = native_id.into();
-    conv.config.distribution.clear();
-    conv.config.user.clear();
-    let inst_id = conv.config.instance_id();
-    service
-        .saved
-        .lock()
-        .await
-        .conversations
-        .insert(thread_id.clone(), conv.clone());
+    let (thread_id, conv, inst_id) = insert_local_test_conversation(&service, native_id).await;
 
     // 预置一条过期的只读缓存项，验证登记与释放租约都会立刻失效缓存。
     service.read_occupancy_cache.lock().unwrap().insert(
@@ -552,17 +569,10 @@ async fn owned_session_lease_exempts_self_blocks_others_and_invalidates_read_cac
         service.detail_authorized(&thread_id, None).await.unwrap()["thread"]["externalWriter"],
         false
     );
-    let mut sidebar = json!({ "recent": [], "pinnedThreads": [], "projects": [] });
-    service
-        .merge_sidebar_instances(&mut sidebar, Some(&[inst_id.clone()]))
-        .await;
-    let row = sidebar["recent"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|r| r["id"] == thread_id)
-        .unwrap();
-    assert_eq!(row["externalWriter"], false);
+    assert_eq!(
+        sidebar_external_writer(&service, &inst_id, &thread_id).await,
+        false
+    );
 
     // 其他会话或无豁免调用仍严格判定为 Occupied。
     assert_eq!(
@@ -798,56 +808,15 @@ async fn cancelling_close_future_keeps_closing_lease_until_child_exits() {
     *service.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
 
     let native_id = "cancel-close-native";
-    let thread_id = format!("antigravity-{native_id}");
-    let db_path = convs_dir.join(format!("{native_id}.db"));
-    std::fs::write(&db_path, b"sqlite-placeholder").unwrap();
-
-    let mut command = crate::process::hidden_tokio_command("node");
-    command
-        .args([
-            "-e",
-            "const fs=require('fs'), rl=require('readline'); const fd=fs.openSync(process.argv[1],'r+'); console.log(JSON.stringify({ready:true})); rl.createInterface({input:process.stdin}).on('line',l=>{try{const q=JSON.parse(l); if(q.id!=null) console.log(JSON.stringify({id:q.id,result:{}}));}catch{}}); process.stdin.on('end', () => setTimeout(() => { fs.closeSync(fd); process.exit(0); }, 200));",
-            db_path.to_str().unwrap(),
-        ])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    let (client, _channels) = AcpClient::spawn_command(command).await.unwrap();
-    #[cfg(windows)]
-    {
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        while !super::super::local_store::is_local_session_occupied(&gemini_root, native_id) {
-            assert!(std::time::Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    }
-    let runtime = Arc::new(ActiveRuntime::standalone(
-        client,
-        native_id.into(),
-        None::<input_receipt::Source>,
-        json!(null),
-        false,
-        false,
-        false,
-    ));
-    let mut conv = service.saved.read_snapshot().conversations["antigravity-audit"].clone();
-    conv.id = thread_id.clone();
-    conv.native_id = native_id.into();
-    conv.config.distribution.clear();
-    conv.config.user.clear();
-    let inst_id = conv.config.instance_id();
-    service
-        .saved
-        .lock()
-        .await
-        .conversations
-        .insert(thread_id.clone(), conv.clone());
-    service
-        .runtimes
-        .lock()
-        .await
-        .insert(thread_id.clone(), runtime.clone());
+    let (thread_id, _conv, inst_id) = insert_local_test_conversation(&service, native_id).await;
+    let runtime = spawn_db_holding_runtime(
+        &service,
+        &gemini_root,
+        native_id,
+        &thread_id,
+        "const fs=require('fs'), rl=require('readline'); const fd=fs.openSync(process.argv[1],'r+'); console.log(JSON.stringify({ready:true})); rl.createInterface({input:process.stdin}).on('line',l=>{try{const q=JSON.parse(l); if(q.id!=null) console.log(JSON.stringify({id:q.id,result:{}}));}catch{}}); process.stdin.on('end', () => setTimeout(() => { fs.closeSync(fd); process.exit(0); }, 200));",
+    )
+    .await;
 
     let (rt, lease) = {
         let mut runtimes = service.runtimes.lock().await;

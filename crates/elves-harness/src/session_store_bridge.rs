@@ -685,7 +685,7 @@ impl SessionStoreBridge {
 
     /// 为指定会话分配单调递增的镜像代次（按 `session_id` 独立隔离且跨重启不回退，纯内存 O(1)）。
     ///
-    /// 【SQLite 同步镜像/主写（旧 `{id}.json` 只读惰性导入用户要求计划退役版本：v0.1.5；
+    /// 【SQLite 同步镜像/主写（因 v0.1.3 后直接升至 v0.2.0 未发中间小版本，保障旧版升级用户冷历史数据平滑只读迁入；旧 `{id}.json` 只读惰性导入用户要求计划退役版本：v0.2.2；
     /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
     pub(crate) fn next_mirror_generation_for(
         &self,
@@ -828,7 +828,7 @@ impl SessionStoreBridge {
             .cloned()
     }
 
-    /// 【向后兼容惰性导入（用户要求计划退役版本：v0.1.5 移除旧 `{id}.json` 兼容读；
+    /// 【向后兼容惰性导入（因 v0.1.3 后直接升至 v0.2.0 未发中间小版本，保障旧版升级用户冷历史数据平滑只读迁入；用户要求计划退役版本：v0.2.2 移除旧 `{id}.json` 兼容读；
     /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
     ///
     /// 供首次访问只读端点的老会话执行幂等按需导入：在 SQLite 写锁内同时核对
@@ -1731,7 +1731,7 @@ pub(crate) fn build_loaded_memory_snapshot(
     }
 }
 
-/// 【向后兼容惰性导入（用户要求计划退役版本：v0.1.5 移除旧 `{id}.json` 兼容读；
+/// 【向后兼容惰性导入（因 v0.1.3 后直接升至 v0.2.0 未发中间小版本，保障旧版升级用户冷历史数据平滑只读迁入；用户要求计划退役版本：v0.2.2 移除旧 `{id}.json` 兼容读；
 /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
 ///
 /// ARCH-R25 Claude/Antigravity 共用只读导出实现：
@@ -1779,7 +1779,7 @@ pub(crate) async fn export_session_store_snapshot_with_legacy<C: MirrorConversat
 }
 
 /// ARCH-R01 / ARCH-R25：为 Claude / Antigravity 生成统一的无锁内存快照与只读惰性导出入口
-/// （【向后兼容惰性导入（用户要求计划退役版本：v0.1.5 移除旧 `{id}.json` 兼容读；已登记于 `docs/待跟进/架构优化方向索引.md`）】）。
+/// （【向后兼容惰性导入（因 v0.1.3 后直接升至 v0.2.0 未发中间小版本，保障旧版升级用户冷历史数据平滑只读迁入；用户要求计划退役版本：v0.2.2 移除旧 `{id}.json` 兼容读；已登记于 `docs/待跟进/架构优化方向索引.md`）】）。
 macro_rules! impl_backend_session_store_readers {
     (
         $service:ty,
@@ -1806,7 +1806,7 @@ macro_rules! impl_backend_session_store_readers {
                 )
             }
 
-            /// 【向后兼容惰性导入（用户要求计划退役版本：v0.1.5 移除旧 `{id}.json` 兼容读；
+            /// 【向后兼容惰性导入（因 v0.1.3 后直接升至 v0.2.0 未发中间小版本，保障旧版升级用户冷历史数据平滑只读迁入；用户要求计划退役版本：v0.2.2 移除旧 `{id}.json` 兼容读；
             /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
             ///
             /// 只读导出单个存活会话的规范化快照供首次访问只读端点时按需导入 `session-store.db`：

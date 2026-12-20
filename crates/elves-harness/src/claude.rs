@@ -1230,7 +1230,7 @@ impl Claude {
 
     /// 构造 Claude 引擎并挂载必填 `session_store`（ARCH-R02 阶段 C / ARCH-R12）：
     /// 停写旧 `{id}.json` 后，确保重启期活跃/排队 `eager` 会话与 `has_any_content` 统一读取 SQLite 真源，
-    /// 仅当 SQLite 尚未入库时才惰性回退只读旧 `{id}.json`（用户要求计划退役版本：v0.1.5）。
+    /// 仅当 SQLite 尚未入库时才惰性回退只读旧 `{id}.json`（因 v0.1.3 后直接升至 v0.2.0 未发中间小版本，保障旧版升级用户冷历史数据平滑只读迁入；用户要求计划退役版本：v0.2.2）。
     pub(crate) fn new_with_session_store_and_logger(
         directory: &Path,
         session_store: Arc<crate::session_store_bridge::SessionStoreBridge>,

@@ -3,7 +3,6 @@
 
 import { activateRemoteChannels, clearRemoteChannels, handleRemoteChannelEvent, readJsonOverWsOrFallback } from "./channels.js";
 import { classifyApiPriority, runScheduledRequest } from "./core/request-scheduler.js";
-import { configureAndroidDiagnostics, exportAndroidDiagnostics, sendAndroidDiagnostics } from "./diagnostics.js";
 import { createRemoteEventStream } from "./events-client.js";
 import { createAppearanceRuntimeBridge, startAppearance } from "./features/appearance/apply.js";
 import {
@@ -20,11 +19,42 @@ import {
   subscribeAndroidNotificationSettings,
 } from "./platform.js";
 import { getPwaCacheState, retryPwaCache } from "./pwa.js";
-import { createReadCache } from "./recovery-store.js";
 
-const readCache = createReadCache();
+let readCache = null;
 let activeDeviceId = "";
 let noticeTimer = null;
+let diagnosticsPromise = null;
+let diagnosticsConfigured = false;
+
+function loadAndroidDiagnostics() {
+  diagnosticsPromise ??= import("./diagnostics.js").catch(error => {
+    diagnosticsPromise = null;
+    throw error;
+  });
+  return diagnosticsPromise;
+}
+
+function ensureAndroidDiagnosticsConfigured() {
+  return loadAndroidDiagnostics().then(mod => {
+    if (!diagnosticsConfigured) {
+      mod.configureAndroidDiagnostics({
+        getSession: () => ({ deviceId: activeDeviceId }),
+        upload: async (requestId, bundle) => {
+          const response = await fetch("/api/diagnostics", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ requestId, bundle }),
+          });
+          if (!response.ok) throw new Error(`诊断上传失败（HTTP ${response.status}）`);
+          return response.json().catch(() => ({}));
+        },
+      });
+      diagnosticsConfigured = true;
+    }
+    return mod;
+  });
+}
 
 function showFallbackNotice(message, isError = false) {
   const node = document.getElementById("notice");
@@ -111,8 +141,8 @@ export function createHostPlatformDeps() {
     },
     androidDiagnostics: {
       diagnosticsVersion: async () => (await getAndroidAppInfo())?.diagnosticsVersion ?? null,
-      exportDiagnostics: exportAndroidDiagnostics,
-      sendDiagnostics: sendAndroidDiagnostics,
+      exportDiagnostics: () => ensureAndroidDiagnosticsConfigured().then(mod => mod.exportAndroidDiagnostics()),
+      sendDiagnostics: () => ensureAndroidDiagnosticsConfigured().then(mod => mod.sendAndroidDiagnostics()),
     },
   };
 }
@@ -169,7 +199,8 @@ async function bootWorkspace() {
   const root = document.getElementById("app");
   if (!root) return;
   try {
-    const mod = await import("./app/workspace-islands.js");
+    const [mod, recoveryMod] = await Promise.all([import("./app/workspace-islands.js"), readCache ? Promise.resolve(null) : import("./recovery-store.js")]);
+    if (!readCache && recoveryMod) readCache = recoveryMod.createReadCache();
     mod.mountWorkspaceRoot(root, buildHostDeps(mod.createProseMirrorPromptEditor));
   } catch (error) {
     renderBootError(root, error);
@@ -182,18 +213,8 @@ if (typeof window !== "undefined" && typeof document !== "undefined" && document
   document.documentElement.dataset.inputModality = "pointer";
   startAppearance();
   postPlatformMessage("ready");
-  configureAndroidDiagnostics({
-    getSession: () => ({ deviceId: activeDeviceId }),
-    upload: async (requestId, bundle) => {
-      const response = await fetch("/api/diagnostics", {
-        method: "POST",
-        credentials: "same-origin",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ requestId, bundle }),
-      });
-      if (!response.ok) throw new Error(`诊断上传失败（HTTP ${response.status}）`);
-      return response.json().catch(() => ({}));
-    },
-  });
+  if (isAndroidContainer()) {
+    void ensureAndroidDiagnosticsConfigured();
+  }
   void bootWorkspace();
 }

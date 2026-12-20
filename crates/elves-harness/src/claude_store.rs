@@ -357,7 +357,7 @@ pub(super) struct Marks {
 
 /// ARCH-R02 阶段 C / ARCH-R12 SQLite 主写准备结果：
 /// 仅序列化轻量元数据记录（不含正文），正文经单一写入者直写 SQLite WAL，已彻底移除旧 `{id}.json` 写入路径；
-/// 旧 `{id}.json` 仅保留只读惰性导入（用户要求计划退役版本：v0.1.5，不删除既有用户旧文件）。
+/// 旧 `{id}.json` 仅保留只读惰性导入（因 v0.1.3 后直接升至 v0.2.0 未发中间小版本，保障旧版升级用户冷历史数据平滑只读迁入；用户要求计划退役版本：v0.2.2，不删除既有用户旧文件）。
 pub(super) struct PreparedSqlitePrimary {
     pub(super) main_file: Option<(PathBuf, Vec<u8>)>,
     pub(super) sidecar_ids: Vec<String>,
