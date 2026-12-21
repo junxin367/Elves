@@ -76,7 +76,10 @@ export function createWorkspaceHistoryHostHooks(deps: {
   readonly recoverFailedInput: (record: any) => Promise<unknown>;
   readonly applyAcceptedMessageEdit: (params: any) => any;
   readonly syncThreadHash: (id: string, opts?: { readonly replace?: boolean }) => void;
-  readonly markVisibleThreadRead: (threadId?: string | null, opts?: { readonly opened?: boolean; readonly force?: boolean }) => Promise<unknown>;
+  readonly markVisibleThreadRead: (
+    threadId?: string | null,
+    opts?: { readonly opened?: boolean; readonly force?: boolean; readonly clearManualUnreadHold?: boolean },
+  ) => Promise<unknown>;
   readonly finishQueuedMessageEdit: (edit: any) => void;
   readonly getSelectedThreadId: () => string | null;
   readonly clearSentMessageDisplays?: (threadId: string, opts?: any) => void;
@@ -238,10 +241,14 @@ export function createWorkspaceHistoryHostHooks(deps: {
       updateComposer();
       return { handedOff: true, alreadyApplied: false };
     },
-    markVisibleThreadRead: (threadId?: string | null, opts?: { readonly opened?: boolean; readonly force?: boolean }) => {
+    markVisibleThreadRead: (
+      threadId?: string | null,
+      opts?: { readonly opened?: boolean; readonly force?: boolean; readonly clearManualUnreadHold?: boolean },
+    ) => {
       const targetId = typeof threadId === "string" && threadId ? threadId : deps.getSelectedThreadId() || readMainSessionState().selectedId;
       if (!targetId) return Promise.resolve({ reported: false, suppressed: true });
-      return deps.markVisibleThreadRead(targetId, opts?.opened === true ? { force: true } : opts);
+      // 原样透传 opened / clearManualUnreadHold / force，避免把显式打开强转为 force 后绕过执行中守卫或丢失解除保护语义。
+      return deps.markVisibleThreadRead(targetId, opts);
     },
     reconcileQueuedEditRecovery: (threadId?: string, edits?: any[]) => {
       // 按 6072e9be6 恢复（LP-0007）：旧位置 assets/harness/features/queue/queue.js:352-370

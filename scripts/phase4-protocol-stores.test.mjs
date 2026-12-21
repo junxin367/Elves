@@ -1110,6 +1110,7 @@ test("LP-0007：registerHistoryHostHooks 生产全量登记，且编辑提交在
   });
   historyHooks.syncThreadHash(threadId);
   await historyHooks.markVisibleThreadRead(threadId, { opened: true });
+  await historyHooks.markVisibleThreadRead(threadId, { opened: true, clearManualUnreadHold: true });
   historyHooks.resetMessages();
   const placeholder = historyHooks.historyPlaceholder();
   const staleEdit = {
@@ -1133,7 +1134,10 @@ test("LP-0007：registerHistoryHostHooks 生产全量登记，且编辑提交在
     queueStateMod.queuedEdits.delete(threadId);
   }
   assert.deepEqual(hashCalls, [threadId]);
-  assert.equal(readCalls.length, 1);
+  assert.deepEqual(readCalls, [
+    [threadId, { opened: true }],
+    [threadId, { opened: true, clearManualUnreadHold: true }],
+  ]);
   assert.equal(pacerStore.getDisplayedLengthSnapshot(`${threadId}:item-1:text`), IDLE_STREAM_PACER_SNAPSHOT);
   assert.ok(placeholder, "historyPlaceholder 必须返回真实占位节点或结构描述");
   assert.deepEqual(finishedEdits, ["edit-stale-7"], "reconcileQueuedEditRecovery 须清理服务端已不存在的残留编辑");

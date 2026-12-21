@@ -1974,7 +1974,8 @@ function createRuntimeAssembly(
         return;
       }
       if (getSession().selectedThreadId === threadId) {
-        swallow(bundle.conversation.reportThreadRead(threadId));
+        // 对齐侧边面板：turn/completed 刚将本地 hasUnreadTurn 置为 false，主会话贴底自动已读同样须传 force: true 才不会被 hasUnreadState 短路吞掉。
+        swallow(bundle.conversation.reportThreadRead(threadId, { force: true }));
       }
     },
     // 按 6072e9be6 恢复（LP-0091 / AGY-003）：旧位置 assets/harness/features/conversation/history.js:1349,1379 & session-reader.js:2415-2428；

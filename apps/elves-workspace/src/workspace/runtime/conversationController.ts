@@ -3034,7 +3034,12 @@ class ConversationControllerRuntime {
           !opts.recoveryCurrent &&
           latest.hasUnreadTurn === true &&
           !(Array.isArray(latest.requests) && latest.requests.length > 0) &&
-          !isThreadSliceActive(sliceAfter)
+          !isThreadSliceActive(sliceAfter) &&
+          (typeof document === "undefined" || document.hidden !== true) &&
+          (this.isPaneVisibleFn ? this.isPaneVisibleFn() : true) &&
+          this.isFollowingMessagesFor(sliceAfter) !== false &&
+          sliceAfter?.transcriptChecking !== true &&
+          !sliceAfter?.historyError
         ) {
           void this.reportThreadRead(threadId);
         }
@@ -3545,9 +3550,15 @@ class ConversationControllerRuntime {
     }
   };
 
+  private isFollowingMessagesFor(slice: ThreadLiveSlice | undefined, override?: boolean): boolean {
+    if (typeof override === "boolean") return override;
+    if (typeof slice?.savedView?.followMessages === "boolean") return slice.savedView.followMessages;
+    return this.getFollowMessagesFn ? this.getFollowMessagesFn() : this.followMessagesState;
+  }
+
   private hasUnreadState(threadId: string): boolean {
-    const liveUnread = this.deps.liveStore.getState().byThreadId[threadId]?.thread?.hasUnreadTurn;
-    if (typeof liveUnread === "boolean") return liveUnread;
+    // 取 liveStore 与侧栏未读状态的并集，防止 liveStore 滞后的 false 短路屏蔽侧栏仍存在的未读蓝点。
+    if (this.deps.liveStore.getState().byThreadId[threadId]?.thread?.hasUnreadTurn === true) return true;
     const sidebar = this.deps.sessionStore.getState().sidebar as (SidebarState & { readonly unreadSideThreads?: readonly { readonly id?: string }[] }) | null;
     if (!sidebar) return false;
     if (Array.isArray(sidebar.unreadSideThreads) && sidebar.unreadSideThreads.some(item => item?.id === threadId)) return true;
@@ -3594,9 +3605,9 @@ class ConversationControllerRuntime {
     const readScope = this.unreadHoldScope();
     const isSidePane = this.paneKind === "side";
     // 按 6072e9be6 恢复（LP-0039 C2-0722）：旧位置 assets/harness/features/messages/user-content.js:355 & 08-reconnect-side-drafts.case.mjs:4585-4661
-    // 隐藏的侧边标签即使携带 opened: true 也不标记已读，显示后沿用原确认流程提交已读并同步。
+    // 隐藏面板（含主面板与侧边标签）即使携带 opened: true 也不标记已读，显示后沿用原确认流程提交已读并同步。
     const paneVisible = opts.paneVisible ?? (this.isPaneVisibleFn ? this.isPaneVisibleFn() : true);
-    if (isSidePane && paneVisible === false) {
+    if (paneVisible === false) {
       return { reported: false, suppressed: true };
     }
     const sidebarState = this.sidebarStore.getState();
@@ -3615,14 +3626,7 @@ class ConversationControllerRuntime {
     // 按 6072e9be6 恢复（LP-0038 C2-0632 / LP-0638）：旧位置 assets/harness/features/messages/user-content.js:370,374
     // 非显式打开时，若历史仍在校验/报错或阅读位置不在底部（followMessages=false），抑制被动已读；
     // 显式打开主会话（opened: true）绕过 followMessages 与 historyInitialized 立即提交已读。
-    const effectiveFollowMessages =
-      typeof opts.followMessages === "boolean"
-        ? opts.followMessages
-        : typeof slice?.savedView?.followMessages === "boolean"
-          ? slice.savedView.followMessages
-          : this.getFollowMessagesFn
-            ? this.getFollowMessagesFn()
-            : this.followMessagesState;
+    const effectiveFollowMessages = this.isFollowingMessagesFor(slice, opts.followMessages);
     if (!explicitOpen) {
       if (effectiveFollowMessages === false || slice?.transcriptChecking === true || Boolean(slice?.historyError)) {
         return { reported: false, suppressed: true };
@@ -3635,6 +3639,8 @@ class ConversationControllerRuntime {
     const existing = this.inFlightMarkReads.get(id);
     if (existing) return existing;
     const isSideThread = isSidePane || thread?.viewKind === "side";
+    const turnsCountAtStart = slice?.turns.length ?? 0;
+    const lastTurnIdAtStart = turnsCountAtStart > 0 ? (slice?.turns[turnsCountAtStart - 1]?.id ?? null) : null;
     const deferredReloadCallback = opts.onDeferredSidebarReload ?? this.onDeferredSidebarReloadFn ?? null;
     let deferredReloadFired = false;
     const triggerDeferredReloadOnce = deferredReloadCallback
@@ -3666,7 +3672,23 @@ class ConversationControllerRuntime {
               appliedResult = { reported: false, suppressed: true };
               return;
             }
-            const currentThreadMeta = this.deps.liveStore.getState().byThreadId[id]?.thread;
+            const currentSliceNow = this.deps.liveStore.getState().byThreadId[id];
+            const currentThreadMeta = currentSliceNow?.thread;
+            const currentTurnsCount = currentSliceNow?.turns.length ?? 0;
+            const currentLastTurnId = currentTurnsCount > 0 ? (currentSliceNow?.turns[currentTurnsCount - 1]?.id ?? null) : null;
+            // 对齐基线 expectedMessageVersion：在途期间若到达新轮次且标为未读，放弃迟到的旧已读收尾防止抹掉新蓝点，并撤回本次抑制避免吞掉新轮次刷新。
+            if (
+              !explicitClearHold &&
+              !explicitOpen &&
+              currentThreadMeta?.hasUnreadTurn === true &&
+              (currentTurnsCount > turnsCountAtStart || (currentLastTurnId !== null && currentLastTurnId !== lastTurnIdAtStart))
+            ) {
+              this.sidebarStore.getState().cancelReadRefreshSuppression(id, storeToken);
+              cancelSidebarReadSuppression(id, protoToken);
+              this.activeReadSuppressionTokens.delete(id);
+              appliedResult = { reported: false, suppressed: true };
+              return;
+            }
             const currentPriority =
               currentThreadMeta?.priority && typeof currentThreadMeta.priority === "object"
                 ? (currentThreadMeta.priority as Readonly<Record<string, unknown>>)

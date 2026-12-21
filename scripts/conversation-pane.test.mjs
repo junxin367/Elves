@@ -7352,6 +7352,11 @@ test("[LP-0638] markVisibleThreadRead 强守卫不可被 force/opened 绕过、�
       suppressed: true,
     });
     sidebarStore.getState().clearDeletionRecord(threadId, scopeKey);
+    // 1f-2) 主面板隐藏（paneVisible: false）同样不得被 opened/force 绕过
+    assert.deepEqual(await ctrl.reportThreadRead(threadId, { opened: true, force: true, pageHidden: false, paneVisible: false }), {
+      reported: false,
+      suppressed: true,
+    });
     assert.equal(markReadCalls.length, 0, "强守卫拦截分支绝不得发出 markRead 请求");
 
     // 1g) 外部占用主会话（manual-unread.test.mjs P0-1）放行 markRead（设备非只读且非子代理）
@@ -7361,6 +7366,19 @@ test("[LP-0638] markVisibleThreadRead 强守卫不可被 force/opened 绕过、�
     assert.equal(extRes.reported, true, "外部占用主会话在设备非只读时必须放行 markRead");
     transportReadOnly = false;
     liveStore.getState().ingestThreadMeta(threadId, { externalWriter: false, readOnly: false, hasUnreadTurn: true });
+    seedSidebar();
+    markReadCalls.length = 0;
+    markedReadCallbacks.length = 0;
+    sidebarStore.getState().cancelReadRefreshSuppression(threadId);
+    listStateMod.cancelSidebarReadSuppression(threadId);
+
+    // 1h) liveStore.hasUnreadTurn 滞后为 false 但侧栏仍标未读时，取并集不得漏发 markRead
+    liveStore.getState().ingestThreadMeta(threadId, { hasUnreadTurn: false });
+    seedSidebar();
+    const unionRes = await ctrl.reportThreadRead(threadId, { pageHidden: false, followMessages: true });
+    assert.deepEqual(unionRes, { reported: true, suppressed: false }, "侧栏仍为未读时即使 liveStore 为 false 也必须上报 markRead");
+    assert.deepEqual(markReadCalls, [threadId]);
+    liveStore.getState().ingestThreadMeta(threadId, { hasUnreadTurn: true });
     seedSidebar();
     markReadCalls.length = 0;
     markedReadCallbacks.length = 0;
@@ -8398,4 +8416,144 @@ test("[LP-0639] composerCatalogController 加载 Claude Skills 同步写入 prot
     "LP-0639：ConversationPane 须将 skillCatalogRev 显式传入 resolveUserMessageSkillOptions 防止 React Compiler 裁剪依赖",
   );
   cat.dispose();
+});
+
+test("已读对齐基线 6072e9be6 回归：主会话 turn/completed 透传 force、缺失 firstUnread 不误标未读、抑制期补登延迟补拉、在途新轮次防误清与 reloadThread 非贴底拦截", async () => {
+  const { createWorkspaceEventsBridge } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/eventsBridge.ts");
+  const { createConversationController } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/conversationController.ts");
+  const { createThreadLiveStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/threadLiveStore.ts");
+  const { createReceiptStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/receiptStore.ts");
+  const { createSidebarStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/sidebarStore.ts");
+  const { createStreamPacerExternalStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/streamPacerStore.ts");
+  const listStateMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/sidebar/list-state.ts");
+
+  // 1) 源码契约：useWorkspaceRuntime 在 turn/completed 贴底触发主会话自动已读时与侧边面板一致透传 force: true，
+  //    避免被 eventsBridge 刚写入的 hasUnreadTurn: false 短路吞掉。
+  const runtimeSrc = readSource(RUNTIME_DIR, "useWorkspaceRuntime.ts");
+  assert.match(
+    runtimeSrc,
+    /if \(getSession\(\)\.selectedThreadId === threadId\) \{\s*\/\/[^\n]*\s*swallow\(bundle\.conversation\.reportThreadRead\(threadId,\s*\{\s*force:\s*true\s*\}\)\);/,
+    "turn/completed 主会话贴底自动已读必须传 force: true",
+  );
+
+  // 2) eventsBridge：readState 缺少 firstUnread 属性时不误标未读；抑制期内收到远端已读事件立即补登 deferredReadRefreshIds
+  const threadId = "t-read-parity";
+  const sessionStore = createTestSessionStore({
+    selectedThreadId: threadId,
+    readOnly: false,
+    deviceId: "dev-read-parity",
+    sidebar: {
+      threads: [{ id: threadId, title: "已读基线核对", hasUnreadTurn: false, unread: false }],
+      pinned: [],
+      projects: [],
+    },
+  });
+  const liveStore = createThreadLiveStore();
+  const receiptStore = createReceiptStore();
+  const timers = [];
+  const sidebarStore = createSidebarStore({
+    localStorage: createMemoryStorage(),
+    setTimer: (cb, delay) => {
+      const handle = { cb, delay, cleared: false };
+      timers.push(handle);
+      return handle;
+    },
+    clearTimer: handle => {
+      if (handle) handle.cleared = true;
+    },
+  });
+  liveStore.getState().ingestThreadMeta(threadId, { id: threadId, title: "已读基线核对", hasUnreadTurn: false, status: { type: "idle" } });
+  sidebarStore.getState().syncPrioritySnapshot({ recentPriorityIds: [threadId], recentPriorityClearableIds: [] }, null);
+  const sidebarRefreshes = [];
+  const bridge = createWorkspaceEventsBridge({
+    sessionStore,
+    threadLiveStore: liveStore,
+    receiptStore,
+    sidebarStore,
+    streamPacerStore: createStreamPacerExternalStore(),
+    onScheduleSidebarRefresh: method => sidebarRefreshes.push(method),
+  });
+
+  bridge.receive({ method: "thread/readState/changed", params: { threadId, readState: { revision: "r-missing" } } });
+  assert.equal(liveStore.getState().byThreadId[threadId]?.thread?.hasUnreadTurn, false, "缺失 firstUnread 属性不得把已读误标为未读");
+  assert.equal(sessionStore.getState().sidebar.threads[0].hasUnreadTurn, false);
+
+  bridge.receive({ method: "thread/readState/changed", params: { threadId, readState: { firstUnread: "turn-2" } } });
+  assert.equal(liveStore.getState().byThreadId[threadId]?.thread?.hasUnreadTurn, true, "firstUnread 非空应标为未读");
+  bridge.receive({ method: "thread/readState/changed", params: { threadId, readState: { firstUnread: null } } });
+  assert.equal(liveStore.getState().byThreadId[threadId]?.thread?.hasUnreadTurn, false, "firstUnread 为 null 应标为已读");
+
+  // 抑制期内收到 remote/sidebarChanged(reason: "read")，即使侧栏本已已读未变，也必须补登 deferredReadRefreshIds
+  sidebarStore.getState().beginReadRefreshSuppression(threadId, { isCurrentScope: () => true });
+  sidebarRefreshes.length = 0;
+  bridge.receive({ method: "remote/sidebarChanged", params: { threadId, reason: "read" } });
+  assert.equal(sidebarRefreshes.length, 0, "抑制窗口内必须抑制 reason=read 触发的立即刷新");
+  assert.equal(sidebarStore.getState().deferredReadRefreshIds.includes(threadId), true, "被抑制的已读事件必须补登 deferredReadRefreshIds");
+  sidebarStore.getState().cancelReadRefreshSuppression(threadId);
+
+  // 3) 在途 markRead 返回期间若有新轮次到达并标为未读：放弃迟到清除并撤回抑制
+  let releaseMarkRead;
+  const markReadCalls = [];
+  liveStore.getState().ingestTurnsPatch(threadId, { mode: "replace", turns: [{ id: "turn-1", items: [] }], updatedAt: 1 });
+  liveStore.getState().ingestThreadMeta(threadId, { id: threadId, hasUnreadTurn: true, status: { type: "idle" }, updatedAt: 2 });
+  const ctrl = createConversationController({
+    paneId: "main-read-parity",
+    paneKind: "main",
+    initialThreadId: threadId,
+    threadLiveStore: liveStore,
+    sessionStore,
+    receiptStore,
+    sidebarStore,
+    transport: {
+      getAuthScope: () => "scope-read-parity",
+      isReadOnly: () => false,
+      requestJson: async (endpoint, body) => {
+        if (endpoint === "/api/action/markRead") {
+          markReadCalls.push(body?.threadId);
+          await new Promise(resolve => {
+            releaseMarkRead = resolve;
+          });
+          return { ok: true };
+        }
+        if (endpoint === "/api/read/thread") {
+          return { thread: { id: threadId, hasUnreadTurn: true, status: { type: "idle" }, requests: [] } };
+        }
+        if (endpoint === "/api/read/history") {
+          return {
+            data: [
+              { id: "turn-1", items: [] },
+              { id: "turn-2", items: [] },
+            ],
+            order: [],
+          };
+        }
+        return { ok: true };
+      },
+    },
+  });
+  try {
+    const inflight = ctrl.reportThreadRead(threadId, { pageHidden: false, followMessages: true });
+    assert.deepEqual(markReadCalls, [threadId]);
+    // 在途期间新轮次 turn-2 完成并标未读
+    liveStore.getState().ingestTurnsPatch(threadId, {
+      mode: "upsert",
+      turns: [{ id: "turn-2", status: "completed", items: [] }],
+      updatedAt: 3,
+    });
+    liveStore.getState().ingestThreadMeta(threadId, { hasUnreadTurn: true, status: { type: "idle" }, updatedAt: 4 });
+    releaseMarkRead();
+    const raceRes = await inflight;
+    assert.deepEqual(raceRes, { reported: false, suppressed: true }, "在途期间新轮次未读到达后不得抹掉新蓝点");
+    assert.equal(liveStore.getState().byThreadId[threadId]?.thread?.hasUnreadTurn, true);
+    assert.equal(sidebarStore.getState().isReadRefreshSuppressed(threadId), false, "放弃迟到回执时应取消本次抑制窗口");
+
+    // 4) reloadThread 收尾在滚离底部（followMessages=false）时不得误发被动已读
+    markReadCalls.length = 0;
+    ctrl.setFollowMessages(false);
+    await ctrl.reloadThread(threadId);
+    assert.equal(markReadCalls.length, 0, "reloadThread 滚离底部时不得自动触发 markRead");
+  } finally {
+    ctrl.dispose();
+    listStateMod.cancelSidebarReadSuppression(threadId);
+  }
 });

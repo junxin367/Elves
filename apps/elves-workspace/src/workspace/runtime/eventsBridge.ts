@@ -1264,19 +1264,23 @@ class WorkspaceEventsBridgeImpl {
         return { ...item, hasUnreadTurn: false, unread: false, ...(nextPriority !== prevPriority ? { priority: nextPriority } : {}) } as SidebarThreadSummary;
       });
     } else if ((method === "thread/readState/updated" || method === "thread/readState/changed") && !ctx.suppressHeldRead) {
-      const unread = asRecord(params.readState).firstUnread !== null;
-      // 按 6072e9be6 恢复（LP-0024 / LP-0035）：其他端已读事件同步更新 liveStore 与外层侧边标签，并同步收敛旧 priority.attentionState。
-      patchMeta({ hasUnreadTurn: unread });
-      patchSummary(item => {
-        const extended = item as SidebarThreadSummary & { readonly priority?: Readonly<Record<string, unknown>> | null };
-        const prevPriority = extended.priority && typeof extended.priority === "object" ? extended.priority : null;
-        const nextPriority =
-          !unread && prevPriority?.attentionState === "unread"
-            ? { ...prevPriority, attentionState: prevPriority.active === true ? "active" : "idle" }
-            : prevPriority;
-        return { ...item, hasUnreadTurn: unread, unread, ...(nextPriority !== prevPriority ? { priority: nextPriority } : {}) } as SidebarThreadSummary;
-      });
-      this.options.onSideThreadUnreadChanged?.(targetThreadId, unread, "read-state");
+      const readState = asRecord(params.readState);
+      // 对齐基线 live-ingest.js:500 与 list-state.ts:540：缺失 firstUnread 字段时跳过，避免 undefined !== null 误标未读。
+      if (Object.hasOwn(readState, "firstUnread")) {
+        const unread = readState.firstUnread != null;
+        // 按 6072e9be6 恢复（LP-0024 / LP-0035）：其他端已读事件同步更新 liveStore 与外层侧边标签，并同步收敛旧 priority.attentionState。
+        patchMeta({ hasUnreadTurn: unread });
+        patchSummary(item => {
+          const extended = item as SidebarThreadSummary & { readonly priority?: Readonly<Record<string, unknown>> | null };
+          const prevPriority = extended.priority && typeof extended.priority === "object" ? extended.priority : null;
+          const nextPriority =
+            !unread && prevPriority?.attentionState === "unread"
+              ? { ...prevPriority, attentionState: prevPriority.active === true ? "active" : "idle" }
+              : prevPriority;
+          return { ...item, hasUnreadTurn: unread, unread, ...(nextPriority !== prevPriority ? { priority: nextPriority } : {}) } as SidebarThreadSummary;
+        });
+        this.options.onSideThreadUnreadChanged?.(targetThreadId, unread, "read-state");
+      }
     } else if (method === "thread/tokenUsage/updated" && Object.hasOwn(params, "tokenUsage")) {
       // 用量事件可以不带 turnId，也可以明确清空；不能等到下一次打开会话才读取。
       // 按 6072e9be6 恢复（LP-0199 / LP-0315）：旧位置 assets/harness/features/conversation/session-reader.js:2367、history.js:1047-1050、thread-display.js:155；
@@ -1963,6 +1967,14 @@ class WorkspaceEventsBridgeImpl {
       Boolean(eventThreadId) &&
       sidebarState.isReadRefreshSuppressed(eventThreadId!) &&
       ((method === "remote/sidebarChanged" && params.reason === "read") || isReadStateCleared);
+    if (isSuppressedRead && eventThreadId) {
+      // 对齐基线 events.js:364-366：被抑制的已读事件立即补登延迟补拉，避免本端侧栏未变时 5 秒到期漏拉 recentPriorityClearableIds。
+      const suppressionToken = sidebarState.readRefreshSuppressions[eventThreadId]?.token;
+      if (typeof suppressionToken === "number") {
+        sidebarState.markDeferredPriorityReadRefresh(eventThreadId, suppressionToken);
+        touched.add("sidebar");
+      }
+    }
     const statusType = normalizeThreadStatusType(
       (method === "thread/status/changed" ? (asRecord(params.status).status ?? params.status) : null) as ThreadStatusValue,
     );
