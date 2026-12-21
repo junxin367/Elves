@@ -5320,15 +5320,29 @@ describe("LPK-side-runtime-01: 侧边运行时稳定性、排队隔离、审批�
     assert.equal(skelHtml.includes('data-role="ui-state-stage"'), false, "骨架屏须顶部起排，不放 StateStage 4/6 线");
 
     const mainPane = createConversationPaneIdentity({ paneId: "main-skel", paneKind: "main", threadId: "t-loading" });
-    const loadingHtml = renderToStaticMarkup(
+    const mainLoadingHtml = renderToStaticMarkup(
       React.createElement(helpersMod.ConversationDefaultEmptyState, {
         pane: mainPane,
         creating: false,
         historyLoading: true,
       }),
     );
-    assert.ok(loadingHtml.includes('aria-label="正在载入会话内容"'), "首读无缓存加载中须渲染骨架屏");
-    assert.equal(loadingHtml.includes("此会话暂无消息"), false, "首读加载中严禁误显“此会话暂无消息。”");
+    // 按 6072e9be6 基线：主会话首读无缓存对齐 history.js:809-832（居中星轨彗星 +「正在加载最新消息…」），侧边与子智能体沿用纯结构骨架屏
+    assert.ok(mainLoadingHtml.includes("empty-conversation"), "主会话首读无缓存加载中须渲染 .empty-conversation");
+    assert.ok(mainLoadingHtml.includes('class="spinner'), "主会话加载态须含 .spinner 星轨彗星");
+    assert.ok(mainLoadingHtml.includes("正在加载最新消息…"), "主会话加载态须展示「正在加载最新消息…」");
+    assert.equal(mainLoadingHtml.includes("此会话暂无消息"), false, "首读加载中严禁误显“此会话暂无消息。”");
+
+    const sidePane = createConversationPaneIdentity({ paneId: "side-skel", paneKind: "side", threadId: "s-loading" });
+    const sideLoadingHtml = renderToStaticMarkup(
+      React.createElement(helpersMod.ConversationDefaultEmptyState, {
+        pane: sidePane,
+        creating: false,
+        historyLoading: true,
+      }),
+    );
+    assert.ok(sideLoadingHtml.includes('aria-label="正在载入会话内容"'), "侧边会话首读无缓存加载中须渲染纯结构骨架屏");
+    assert.equal(sideLoadingHtml.includes("此会话暂无消息"), false, "侧边首读加载中严禁误显“此会话暂无消息。”");
 
     const rootSrc = await readWorkspaceFile("workspace", "WorkspaceRootApp.tsx");
     const sideSrc = await readWorkspaceFile("workspace", "reader", "SideSessionView.tsx");

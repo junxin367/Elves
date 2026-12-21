@@ -53,36 +53,46 @@ test("UnavailableFileCard 保留 48x56 独立格式图标盒，主会话历史�
   }
 });
 
-test("启动首屏 index.html 与 boot.css 将星轨彗星与加载文案同行居中且零内联样式/零 !important", () => {
+test("启动首屏 index.html 与 boot.css 回归基线 6072e9be6（4:6 偏上纯静态文案、无 Spinner、零内联样式与零 !important）", () => {
   const html = readRepoFile("assets/harness/index.html");
   assert.match(
     html,
-    /<div class="initial-loading-head">[\s\S]*?<svg class="initial-loading-spinner"[\s\S]*?<p id="initial-loading-status">正在加载工作区…<\/p>[\s\S]*?<\/div>/,
+    /<main class="initial-loading" role="status" aria-live="polite">\s*(?:<!--[\s\S]*?-->\s*)?<p id="initial-loading-status">正在加载工作区…<\/p>/,
   );
+  assert.equal(html.includes("initial-loading-head"), false, "index.html 不得再渲染 .initial-loading-head");
+  assert.equal(html.includes("initial-loading-spinner"), false, "index.html 不得再渲染首屏星轨彗星 Spinner，保持与 React InitialLoadingView 一致无跳变");
   assert.doesNotMatch(html, /\bstyle=/, "index.html 须遵守严苛 CSP（style-src 'self'），禁止内联 style 属性");
 
   const sheet = loadHarnessCss();
-  const headEntries = sheet.getDeclarationEntries(".initial-loading-head");
-  assert.ok(headEntries.length > 0, "boot.css 必须包含 .initial-loading-head 规则");
-  for (const entry of headEntries) {
-    assert.equal(entry.important, false, `boot.css .initial-loading-head 禁止 !important: ${entry.prop}`);
+  const rootEntries = sheet.getDeclarationEntries(".initial-loading");
+  assert.ok(rootEntries.length > 0, "boot.css 必须包含 .initial-loading 规则");
+  for (const entry of rootEntries) {
+    assert.equal(entry.important, false, `boot.css .initial-loading 禁止 !important: ${entry.prop}`);
   }
   assert.ok(
-    headEntries.some(e => e.prop === "display" && e.value === "inline-flex"),
-    "boot.css .initial-loading-head 须为 inline-flex",
+    rootEntries.some(e => e.prop === "max-width" && e.value === "480px"),
+    "boot.css .initial-loading 须限定 max-width: 480px",
   );
   assert.ok(
-    headEntries.some(e => e.prop === "align-items" && e.value === "center"),
-    "boot.css .initial-loading-head 须垂直居中对齐",
+    rootEntries.some(e => e.prop === "color" && e.value === "var(--muted)"),
+    "boot.css .initial-loading 文字须使用 var(--muted)",
   );
-
-  const reducedMotionRules = sheet.findRules(".initial-loading-spinner .elves-spinner-rotor", {
-    media: "prefers-reduced-motion: reduce",
-  });
-  assert.ok(reducedMotionRules.length > 0, "boot.css 必须为首屏星轨彗星提供 prefers-reduced-motion: reduce 降级");
-  const reducedEntries = reducedMotionRules.flatMap(rule => rule.declarations ?? []);
+  const beforeEntries = sheet.getDeclarationEntries(".initial-loading::before");
+  const afterEntries = sheet.getDeclarationEntries(".initial-loading::after");
   assert.ok(
-    reducedEntries.some(e => e.prop === "animation" && e.value === "none" && e.important === false),
-    "boot.css prefers-reduced-motion 降级必须为 animation: none 且零 !important",
+    beforeEntries.some(e => e.prop === "flex" && e.value === "4 0 0"),
+    "boot.css .initial-loading::before 须为 4:6 弹簧上半段（flex: 4 0 0）",
+  );
+  assert.ok(
+    afterEntries.some(e => e.prop === "flex" && e.value === "6 0 0"),
+    "boot.css .initial-loading::after 须为 4:6 弹簧下半段（flex: 6 0 0）",
+  );
+  assert.equal(sheet.getDeclarationEntries(".initial-loading-head").length, 0, "boot.css 不得保留已移除的 .initial-loading-head");
+  assert.equal(sheet.getDeclarationEntries(".initial-loading-spinner").length, 0, "boot.css 不得保留已移除的 .initial-loading-spinner");
+  const recoveryEntries = sheet.getDeclarationEntries("#initial-loading-recovery");
+  assert.equal(
+    recoveryEntries.some(e => e.prop === "border"),
+    false,
+    "boot.css #initial-loading-recovery 须保持基线无边框",
   );
 });

@@ -67,94 +67,46 @@
 }
 
 @layer layout {
+  /* 按 6072e9be6 基线还原（features.css:331-336）：首帧 HTML 加载页采用 480px 左对齐、4:6 偏上重心、纯静态灰字与无框折叠说明，
+   * 与 React InitialLoadingView（LoginScreen.tsx）像素一致，消除 2a→2b 挂载跳变。 */
   .initial-loading {
     display: flex;
     flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 14px;
     min-height: 100dvh;
+    max-width: 480px;
+    margin: 0 auto;
     padding: 24px;
-    text-align: center;
     color: var(--muted);
+    line-height: 1.6;
   }
 
-  /* 用户要求首屏加载星轨彗星与提示文案同行居中显示，避免图标独立占行。 */
-  .initial-loading-head {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 8px;
-  }
-
-  .initial-loading-spinner {
+  .initial-loading::before {
+    content: "";
     display: block;
+    flex: 4 0 0;
+  }
+
+  .initial-loading::after {
+    content: "";
+    display: block;
+    flex: 6 0 0;
+  }
+
+  .initial-loading > * {
     flex-shrink: 0;
-    overflow: visible;
-    color: var(--accent-solid, var(--text));
   }
 
-  .initial-loading-spinner .elves-spinner-track {
-    stroke: currentColor;
-    stroke-opacity: 0.22;
-  }
-
-  .initial-loading-spinner .elves-spinner-rotor {
-    transform-origin: 8px 8px;
-    animation: elves-spinner-orbit 1.15s cubic-bezier(0.42, 0.08, 0.58, 0.92) infinite;
-  }
-
-  .initial-loading-spinner .elves-spinner-halo {
-    transform-box: fill-box;
-    transform-origin: center;
-    animation: elves-spinner-halo 1.15s ease-in-out infinite;
-  }
-
-  @keyframes elves-spinner-orbit {
-    to {
-      transform: rotate(360deg);
-    }
-  }
-
-  @keyframes elves-spinner-halo {
-    0%,
-    100% {
-      opacity: 0.18;
-      transform: scale(0.92);
-    }
-    50% {
-      opacity: 0.36;
-      transform: scale(1.12);
-    }
-  }
-
-  @media (prefers-reduced-motion: reduce) {
-    .initial-loading-spinner .elves-spinner-rotor,
-    .initial-loading-spinner .elves-spinner-halo {
-      animation: none;
-    }
-  }
-
-  #initial-loading-status {
+  .initial-loading p {
     margin: 0;
-    font-size: 0.92857rem;
-    color: var(--text);
   }
 
-  #initial-loading-recovery {
-    max-width: 440px;
-    text-align: left;
-    font-size: 0.85714rem;
-    line-height: 1.55;
-    padding: 10px 14px;
-    border: 1px solid var(--line);
-    border-radius: 10px;
-    background: var(--side);
+  .initial-loading > #initial-loading-recovery {
+    margin-top: 12px;
   }
 
   #initial-loading-recovery > summary {
     cursor: pointer;
-    color: var(--text);
+    color: var(--muted);
   }
 
   #initial-loading-recovery a {

@@ -178,9 +178,28 @@ export function ConversationDefaultEmptyState({
     );
   }
 
-  // 按 6072e9be6 恢复（LP-0566）：旧位置 assets/harness/features/conversation/history.js:809-832；
-  // 选中会话尚未初始化历史（historyInitialized === false）且无消息时不误显「此会话暂无消息。」。
+  // 按 6072e9be6 恢复（LP-0566 / 用户要求阶段 5 使用基线效果）：
+  // 主会话首读无缓存对齐 assets/harness/features/conversation/history.js:809-832（4:6 居中 13px 星轨彗星 +「正在加载最新消息…」）；
+  // 侧边与子智能体面板沿用 assets/harness/features/conversation/conversation-pane.js:267-284 的纯结构骨架屏（LP-0551），不误显空会话。
   if (historyLoading || (historyInitialized === false && Boolean(pane.threadId) && !creating)) {
+    if (pane.paneKind === "main") {
+      return (
+        <StateStage data-role="ui-state-stage" className="h-full min-h-[220px] items-center">
+          <div
+            role="status"
+            className="empty-conversation inline-flex items-center justify-center gap-1.5 p-4 text-center text-[length:var(--font-size,14px)] text-muted"
+          >
+            <span
+              aria-hidden="true"
+              className="spinner inline-flex h-[13px] w-[13px] shrink-0 items-center justify-center text-[color:var(--accent-solid,var(--primary-bg))]"
+            >
+              <Spinner size={13} />
+            </span>
+            <span> 正在加载最新消息…</span>
+          </div>
+        </StateStage>
+      );
+    }
     return <ConversationSkeletonPlaceholder />;
   }
 

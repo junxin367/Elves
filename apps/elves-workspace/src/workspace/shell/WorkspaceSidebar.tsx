@@ -15,7 +15,6 @@ import {
   type PopoverMenuItem,
   RevalidatingContainer,
   SearchInput,
-  SkeletonLine,
   StateBlock,
   Tooltip,
   cn,
@@ -226,7 +225,7 @@ export interface WorkspaceSidebarProps {
   readonly sidebarStore?: SidebarStoreHook;
   /** 可选外部注入的 ReceiptStore 实例（默认使用全局 useReceiptStore，用于当前选中行审批/问答实时聚合） */
   readonly receiptStore?: ReceiptStoreHook;
-  /** 首次加载态：展示整行纯骨架 SkeletonLine */
+  /** 首次无缓存加载态（按 6072e9be6 基线保持侧栏空白，不展示骨架屏） */
   readonly loading?: boolean;
   /** 后台刷新态：保留原列表与滚动位置，顶部叠加 2px 扫描线 */
   readonly revalidating?: boolean;
@@ -406,28 +405,6 @@ export function resolveDeletionDeviceId(sessionDeviceId: string | null | undefin
     } catch {}
   }
   return rawScope;
-}
-
-/** 侧栏首次加载态纯骨架：遵循 DESIGN.md 第 28 / 102 条，整行纯骨架且不叠放冗余文字。 */
-function SidebarSkeletonList() {
-  const skeletonRows = [
-    { key: "proj-1", isProject: true, width: "58%" },
-    { key: "th-1", isProject: false, width: "86%" },
-    { key: "th-2", isProject: false, width: "74%" },
-    { key: "th-3", isProject: false, width: "68%" },
-    { key: "proj-2", isProject: true, width: "52%" },
-    { key: "th-4", isProject: false, width: "82%" },
-    { key: "th-5", isProject: false, width: "64%" },
-  ];
-  return (
-    <div role="status" aria-label="正在加载会话列表" className="flex flex-1 flex-col gap-1.5 px-2 py-1.5">
-      {skeletonRows.map(row => (
-        <div key={row.key} className={cn("flex items-center", row.isProject ? "h-9 px-2" : "h-[34px] pr-2.5 pl-7")}>
-          <SkeletonLine variant={row.isProject ? "title" : "sm"} width={row.width} />
-        </div>
-      ))}
-    </div>
-  );
 }
 
 const STANDARD_ACTION_ICONS: Readonly<Record<string, IconName>> = {
@@ -2858,9 +2835,7 @@ export function WorkspaceSidebar({
 
         {/* 对齐 6072e9be6 layout.css:169：通过 -mr-[12px] 将滚动容器延伸至侧栏右缘，配合内部 [scrollbar-gutter:stable] 与 --sidebar-scrollbar-width 让滚动条落入右侧 12px 边距槽。 */}
         <div ref={sidebarContentRef} id="sidebar-content" className="sidebar-content -mr-[12px] flex min-h-0 flex-1 flex-col overflow-x-hidden">
-          {loading && !hasRawData ? (
-            <SidebarSkeletonList />
-          ) : error && !hasRawData ? (
+          {loading && !hasRawData ? null : error && !hasRawData ? (
             <div className="p-2.5">
               <StateBlock
                 kind="error"
