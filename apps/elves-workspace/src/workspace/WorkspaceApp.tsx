@@ -1380,7 +1380,7 @@ export function WorkspaceApp({
               data-slot="workspace-conversation-header"
               className={cn(
                 // 对齐旧基线 layout.css:90,161,334-336,480-489：桌面 52px 最小高度、左 8px（无侧栏按钮的独立窗口 24px）右 24px 留白与 12px 间距。
-                // 按 v0.1.3 基线还原（UIP-0005 / UIP-0006，style.css:3297）：会话顶栏背景统一使用 72% sRGB 半透明 --bg（桌面与手机共用）。
+                // 无背景图态使用 72% sRGB 半透明 --bg；开启背景图态时由 workspace-app.css 切换为 36% 轻度半透明 --bg + 10px 毛玻璃（桌面与手机共用）。
                 "conversation-header flex min-h-[calc(52px+var(--safe-area-top,0px))] shrink-0 items-center justify-between gap-3 border-b border-line bg-[color-mix(in_srgb,var(--bg)_72%,transparent)] pt-[calc(6px+var(--safe-area-top,0px))] pr-[calc(24px+var(--safe-area-right,0px))] pb-[6px]",
                 showHeaderSidebarButton && !relatedHeader ? "pl-[calc(8px+var(--safe-area-left,0px))]" : "pl-[calc(24px+var(--safe-area-left,0px))]",
                 "max-[760px]:min-h-[calc(48px+var(--safe-area-top,0px))] max-[760px]:gap-2 max-[760px]:pt-[calc(3px+var(--safe-area-top,0px))] max-[760px]:pr-[calc(12px+var(--safe-area-right,0px))] max-[760px]:pb-[3px] max-[760px]:pl-[calc(4px+var(--safe-area-left,0px))]",

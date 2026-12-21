@@ -2197,12 +2197,7 @@ test("PKG-S2-TABS-01：标签栏新标签图标/配色、新建与关闭按钮�
   );
   assert.doesNotMatch(tabBarSrc, /workspace-reader-new-tab[^"]*mb-\[3px\]/, "UIP-0041 / UIP-0313：新建标签「+」按钮须移除 mb-[3px] 使垂直坐标与显隐开关齐平");
 
-  // UIP-0042 / UIP-0043 / UIP-0044 / UIP-0045 / UIP-0047：关闭按钮文案与边距、容器与 tablist 无障碍名称
-  assert.match(
-    tabBarSrc,
-    /aria-label=\{`关闭\$\{displayTitle\}`\}\s+title=\{`关闭\$\{displayTitle\}`\}/,
-    "UIP-0047：标签关闭按钮 aria-label 与 title 须还原为基线「关闭<标题>」",
-  );
+  // UIP-0042 / UIP-0043 / UIP-0044 / UIP-0045 / UIP-0047：关闭按钮边距、容器与 tablist 无障碍名称；标签及关闭按钮的提示行为由 workspace-tabs DOM 用例覆盖。
   assert.match(tabBarSrc, /workspace-reader-tab-close[^"]*mr-\[3px\]/, "UIP-0042：标签关闭按钮须保持 mr-[3px]");
   assert.match(tabBarSrc, /aria-label="隐藏标签页"\s+aria-expanded=\{panelOpen\}/, "UIP-0043：展开态显隐开关须声明 aria-expanded={panelOpen}");
   assert.match(readerSrc, /<aside[\s\S]{0,120}aria-label="工作区标签面板"/, "UIP-0044：右侧多标签面板容器 aria-label 须为「工作区标签面板」");

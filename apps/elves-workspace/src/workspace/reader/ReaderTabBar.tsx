@@ -280,12 +280,16 @@ function ReaderTabItem({
         }
       }}
       className={cn(
-        // 100px–220px 自适应胶囊，圆角 8px 8px 4px 4px，不设顶部蓝条/右竖线/非激活 hover 底色（T-02）
-        "workspace-reader-tab group relative mb-[3px] flex min-w-[100px] max-w-[220px] flex-[0_1_auto] items-center rounded-[8px_8px_4px_4px] border",
-        isActive ? "selected border-line bg-bg text-fg" : "border-transparent bg-transparent text-fg-secondary",
+        // 100px–220px 自适应胶囊，圆角 8px 8px 4px 4px，不设顶部蓝条/右竖线（T-02）；
+        // 用户要求（2026-12-20，方案 B 轻玻璃浮层）：未选中标签 hover 使用 62% --bg 轻玻璃底色、65% --line 细描边与主文字色；背景图态由 workspace-app.css 切换为 28% 轻玻璃浮层。
+        "workspace-reader-tab group relative mb-[3px] flex min-w-[100px] max-w-[220px] flex-[0_1_auto] items-center rounded-[8px_8px_4px_4px] border transition-[background-color,border-color,color] duration-150 ease-out",
+        isActive
+          ? "selected border-line bg-bg text-fg"
+          : "border-transparent bg-transparent text-fg-secondary hover:border-[color-mix(in_srgb,var(--line)_65%,transparent)] hover:bg-[color-mix(in_srgb,var(--bg)_62%,transparent)] hover:text-fg",
       )}
     >
       {/* 按 v0.1.3 基线还原（UIP-0309 / UIP-0312）：标签按钮维持 font-size 12px、line-height normal、padding 5px 5px 5px 9px 与 7px 圆角，配合关闭按钮 mr-[3px] 使最小宽标签下按钮宽 71px。 */}
+      {/* 用户要求（2026-12-20）：标签页禁止原生 hover 提示（移除 title，保留 aria-label 无障碍名称）。 */}
       <button
         ref={node => onRegisterButton(index, node)}
         type="button"
@@ -293,7 +297,6 @@ function ReaderTabItem({
         aria-selected={isActive}
         aria-label={tooltip}
         tabIndex={isActive ? 0 : -1}
-        title={tooltip}
         onClick={() => onSelect(tab.id)}
         onKeyDown={event => onKeyDown(event, index, tab.id)}
         className="workspace-reader-tab-select elves-focus-ring flex h-8 min-w-0 max-w-[185px] flex-1 cursor-pointer items-center gap-[6px] rounded-[7px] border-0 bg-transparent py-[5px] pr-[5px] pl-[9px] text-left text-[length:var(--control-font-size-sm,12px)] font-normal leading-[normal] text-inherit outline-none"
@@ -302,11 +305,10 @@ function ReaderTabItem({
         <span className="min-w-0 flex-1 truncate">{displayTitle}</span>
       </button>
       {/* 用户要求关闭按钮保留 24×24 占位防标题抖动；桌面态默认 invisible（含激活态不常显），仅 hover/聚焦或无悬停触屏显现（T-03） */}
-      {/* 按 v0.1.3 基线还原（UIP-0042 / UIP-0047 / UIP-0312，style.css:3088 & session-tools.js:850）：关闭按钮 mr-[3px]，aria-label 与 title 均为「关闭<标题>」。 */}
+      {/* 用户要求（2026-12-20）：标签页内关闭按钮同步移除原生 title 提示，保留 aria-label 为「关闭<标题>」与 mr-[3px]。 */}
       <button
         type="button"
         aria-label={`关闭${displayTitle}`}
-        title={`关闭${displayTitle}`}
         onClick={event => {
           event.preventDefault();
           event.stopPropagation();
@@ -327,7 +329,7 @@ function ReaderTabItem({
  * 右侧多标签工作区 52px 头栏（对齐 T-01~T-06 / 6072e9be6:layout.css:402-502 & session-tools.js）：
  * - 固定 52px 高，与主会话页头底边对齐，padding: 6px 24px 6px 6px，bg-side（自定义背景图下透明叠加 --side-tint）；
  * - 顺序严格为：tablist → +（32×32，紧跟标签后）→ 唯一显隐开关（32×32，ms-auto 贴右 24px），无多余 files/changes/SideSessionMenu；
- * - 单标签 100px–220px、8px 8px 4px 4px 圆角，激活态全框线+bg-bg（无顶部蓝条、无竖线、无非激活 hover 底色）；
+ * - 单标签 100px–220px、8px 8px 4px 4px 圆角，激活态全框线+bg-bg（无顶部蓝条、无竖线；非激活 hover 采用方案 B 轻玻璃浮层）；
  * - 关闭钮 × 桌面态默认 invisible（含激活态也不常显），仅 hover / focus-visible / 无悬停设备显现；
  * - 右键菜单 112px 紧凑宽度、严格 4 项语义图标（无「关闭当前」、全部关闭非红字+顶分隔线），支持 ContextMenu / Shift+F10。
  */

@@ -711,8 +711,12 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
       await new Promise(r => setTimeout(r, 30));
       const activeAfterMiddle = fx.store.getState().sessions["thread:close"].activeTabId;
 
-      // 3) 按钮关闭最后一个标签 t1，自动隐藏右侧面板（按 v0.1.3 基线还原 UIP-0047：aria-label 与 title 均为「关闭<标题>」）
-      const closeBtn1 = document.querySelector(\`[data-reader-tab-id="\${t1}"] button.workspace-reader-tab-close\`);
+      // 3) 标签及关闭按钮保留无障碍名称，不显示原生提示，关闭最后一个标签时隐藏右侧面板。
+      const tabWrap1 = document.querySelector(\`[data-reader-tab-id="\${t1}"]\`);
+      const tabBtn1 = tabWrap1.querySelector('button[role="tab"]');
+      const tabLabel1 = tabBtn1.getAttribute("aria-label");
+      const tabTitle1 = tabBtn1.getAttribute("title");
+      const closeBtn1 = tabWrap1.querySelector("button.workspace-reader-tab-close");
       const closeLabel1 = closeBtn1?.getAttribute("aria-label") ?? null;
       const closeTitle1 = closeBtn1?.getAttribute("title") ?? null;
       closeBtn1?.click();
@@ -724,6 +728,8 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
         activeAfterDelete,
         mdPrevented,
         activeAfterMiddle,
+        tabLabel1,
+        tabTitle1,
         closeLabel1,
         closeTitle1,
         finalOpen: sess.open,
@@ -734,8 +740,10 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
     assert.equal(res.activeAfterDelete, res.t3);
     assert.equal(res.mdPrevented, true, "鼠标中键按下必须阻止浏览器自动滚屏");
     assert.equal(res.activeAfterMiddle, res.t1);
-    assert.equal(res.closeLabel1, "关闭a.ts", "UIP-0047：标签关闭按钮 aria-label 须还原为基线「关闭<标题>」");
-    assert.equal(res.closeTitle1, "关闭a.ts", "UIP-0047：标签关闭按钮 title 须还原为基线「关闭<标题>」");
+    assert.ok(res.tabLabel1?.includes("a.ts"), "标签按钮须保留文件名作为无障碍名称");
+    assert.equal(res.tabTitle1, null, "标签按钮不得设置原生 title 提示");
+    assert.equal(res.closeLabel1, "关闭a.ts", "UIP-0047：标签关闭按钮 aria-label 须保持「关闭<标题>」");
+    assert.equal(res.closeTitle1, null, "用户要求（2026-12-20）：标签页禁止原生 hover 提示，关闭按钮不得设置 title 属性");
     assert.equal(res.finalOpen, false);
     assert.equal(res.finalLen, 0);
   });
