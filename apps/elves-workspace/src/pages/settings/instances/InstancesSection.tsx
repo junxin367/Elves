@@ -143,8 +143,11 @@ function useInstanceSettingsReader(runtimeBridge: SettingsRuntimeBridge, adapter
       }
 
       const cached = adapters.instance.peekInstanceSettings(targetId, "general", inst);
-      const initialRec = cached?.value ?? keepRecord ?? null;
-      setRecord(initialRec);
+      // 遵循 DESIGN.md 第 29 条与基线 6072e9be6（instance-settings.js:2500）：同实例后台刷新或缓存瞬时缺失时保留已显示记录，
+      // 禁止先 setRecord(null) 卸载主体卡片导致高度塌缩、页面滚动条被强制弹回顶部。
+      const sameInstancePrev = refs.recordRef.current?.instanceId === targetId ? refs.recordRef.current : null;
+      const initialRec = cached?.value ?? keepRecord ?? sameInstancePrev ?? null;
+      if (initialRec !== refs.recordRef.current) setRecord(initialRec);
       setRecordIdentity(adapters.instance.getInstanceSettingsIdentity(targetId, "general", inst));
 
       const skipFresh = force || bypassFresh || initialRec?.runtime?.updating === true || needsLoginWatch(loginOp, initialRec);
@@ -500,10 +503,11 @@ function useInstanceLocalState(scope: string, selectedInstanceId?: string, onSel
   const applySelectedId = useCallback(
     (nextId: string, opts: { remember?: boolean; userInitiated?: boolean } = {}) => {
       if (opts.userInitiated) userSelectedRef.current = true;
+      const changed = selectedIdRef.current !== nextId;
       selectedIdRef.current = nextId;
       setSelectedId(nextId);
       if (opts.remember && nextId) rememberSettingsInstance(nextId, scope);
-      onSelectedInstanceChange?.(nextId);
+      if (changed) onSelectedInstanceChange?.(nextId);
     },
     [onSelectedInstanceChange, scope],
   );
@@ -670,6 +674,18 @@ function useInstancesController(props: InstancesSectionProps) {
   const mutations = useInstanceMutations({ runtimeBridge, adapters, scope, canWrite, isUninstalled, currentInstance, core, visibilityQueue, triggerRefresh });
   savePatchRef.current = mutations.saveInstancePatch;
 
+  const catalogBusyFlags = useMemo(
+    () => ({
+      saving: io.saving,
+      resettingMemories: io.resettingMemories,
+      detecting: io.detecting,
+      loading: io.loading,
+      loginBusy,
+      localRuntimeBusy: runtime.localBusy,
+    }),
+    [io.detecting, io.loading, io.resettingMemories, io.saving, loginBusy, runtime.localBusy],
+  );
+
   const handleReloadAll = useInstanceCatalogSync({
     runtimeBridge,
     instanceAdapter: adapters.instance,
@@ -680,14 +696,7 @@ function useInstancesController(props: InstancesSectionProps) {
     refs: core.refs,
     runtimeOpsRef: runtime.runtimeOpsRef,
     loginOpsRef: auth.loginOpsRef,
-    busyFlags: {
-      saving: io.saving,
-      resettingMemories: io.resettingMemories,
-      detecting: io.detecting,
-      loading: io.loading,
-      loginBusy,
-      localRuntimeBusy: runtime.localBusy,
-    },
+    busyFlags: catalogBusyFlags,
     setInstances: core.setInstances,
     setRecord: core.setRecord,
     setDisplayOverrides: core.setDisplayOverrides,

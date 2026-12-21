@@ -431,6 +431,9 @@ export function useInstanceCatalogSync(params: InstanceCatalogSyncParams) {
     [applySelectedId, patchIo, refs.recordRef, refs.userSelectedRef, scope, setRecord, triggerRefresh],
   );
 
+  const selectedInstanceIdPropRef = useRef(selectedInstanceId);
+  selectedInstanceIdPropRef.current = selectedInstanceId;
+
   useEffect(() => {
     let cancelled = false;
     const syncSeq = ++refs.catalogSyncSeqRef.current;
@@ -445,7 +448,9 @@ export function useInstanceCatalogSync(params: InstanceCatalogSyncParams) {
         if (cancelled || !refs.mountedRef.current || syncSeq !== refs.catalogSyncSeqRef.current) return;
         setInstances(sorted);
         patchIo({ detecting: false });
-        selectAndRefresh(sorted, selectedInstanceId || refs.selectedIdRef.current, false, true);
+        // 对齐基线 6072e9be6（instance-settings.js:2879）：仅在挂载时初始化目录并选中初始实例；
+        // 不把 selectedInstanceId 放入依赖数组，防止首次选中回写父组件或手动切换实例后重跑 init() 触发二次刷新。
+        selectAndRefresh(sorted, selectedInstanceIdPropRef.current || refs.selectedIdRef.current, false, true);
 
         // 用户要求设置页移除独立“重新检测实例”按钮，且 WSL 改名后能识别新实例并隐藏旧实例：
         // 进入「会话实例」页时在后台静默执行 15s 防抖强扫实例目录，点击「重新读取」时同步强扫目录后再重读当前实例设置。
@@ -491,7 +496,7 @@ export function useInstanceCatalogSync(params: InstanceCatalogSyncParams) {
     return () => {
       cancelled = true;
     };
-  }, [applySelectedId, instanceAdapter, patchIo, refs, runtimeBridge, selectAndRefresh, selectedInstanceId, setInstances, setRecord, triggerRefresh]);
+  }, [applySelectedId, instanceAdapter, patchIo, refs, runtimeBridge, selectAndRefresh, setInstances, setRecord, triggerRefresh]);
 
   useEffect(() => {
     return runtimeBridge.sharedSettings.subscribe(change => {

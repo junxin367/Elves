@@ -6377,3 +6377,34 @@ test("Android 设备工具：app.js 诊断会话契约匹配 diagnostics.js，�
     "设置页滚动容器安全区须落在容器外边界 margin 上，防止滚动时文字穿透 Android 状态栏",
   );
 });
+
+test("会话实例设置页稳定性：目录初始化不随 selectedInstanceId 重跑、同实例刷新保留原记录、settingsRuntimeBridge 不随无关 authState 重建", () => {
+  const cardSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/instances/InstanceRuntimeCard.tsx"), "utf8");
+  const sectionSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/instances/InstancesSection.tsx"), "utf8");
+  const runtimeSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts"), "utf8");
+
+  const initBlockStart = cardSrc.indexOf("export function useInstanceCatalogSync");
+  const initBlock = cardSrc.slice(initBlockStart, cardSrc.indexOf("useEffect(() => {\n    return runtimeBridge.sharedSettings.subscribe", initBlockStart));
+  assert.match(initBlock, /selectedInstanceIdPropRef\.current\s*\|\|\s*refs\.selectedIdRef\.current/, "init() 应经 ref 读取初始 selectedInstanceId");
+  const depsMatch = initBlock.match(/void init\(\);[\s\S]*?\},\s*\[([^\]]+)\]\);/);
+  assert.ok(depsMatch, "应定位到 useInstanceCatalogSync init() useEffect 依赖数组");
+  assert.doesNotMatch(depsMatch[1], /\bselectedInstanceId\b/, "init() 依赖数组不得包含 selectedInstanceId，避免首次选中或切实例重跑 init()");
+
+  assert.match(
+    sectionSrc,
+    /const sameInstancePrev\s*=\s*refs\.recordRef\.current\?\.instanceId\s*===\s*targetId\s*\?\s*refs\.recordRef\.current\s*:\s*null;[\s\S]{0,120}const initialRec\s*=\s*cached\?\.value\s*\?\?\s*keepRecord\s*\?\?\s*sameInstancePrev\s*\?\?\s*null;/,
+    "同实例刷新缓存瞬时缺失时须保留已显示记录，禁止先 setRecord(null) 塌缩回顶",
+  );
+  assert.match(
+    sectionSrc,
+    /const changed\s*=\s*selectedIdRef\.current\s*!==\s*nextId;[\s\S]{0,160}if\s*\(changed\)\s*onSelectedInstanceChange\?\.\(nextId\);/,
+    "applySelectedId 仅在选中实例真实变化时通知父组件",
+  );
+  assert.match(sectionSrc, /const catalogBusyFlags\s*=\s*useMemo\(/, "传入 useInstanceCatalogSync 的 busyFlags 须经 useMemo 稳定");
+
+  const bridgeMemoStart = runtimeSrc.indexOf("const settingsRuntimeBridge = useMemo");
+  const bridgeMemo = runtimeSrc.slice(bridgeMemoStart, runtimeSrc.indexOf(");\n", bridgeMemoStart) + 2);
+  assert.doesNotMatch(bridgeMemo, /\bauthState\b/, "settingsRuntimeBridge useMemo 不得直接依赖整个 authState 对象");
+  assert.match(bridgeMemo, /bridgeWslIcon/, "settingsRuntimeBridge 须在 wslIcon 标量变化时重建");
+  assert.match(bridgeMemo, /stableCapabilities/, "settingsRuntimeBridge 须在 capabilities 内容变化时重建");
+});

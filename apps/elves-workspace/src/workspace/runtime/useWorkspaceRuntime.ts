@@ -3163,12 +3163,13 @@ function createWorkspaceNativeActions(params: {
 function buildWorkspaceSettingsRuntimeBridge(params: {
   readonly hostDepsRef: MutableRefObject<WorkspaceHostDeps>;
   readonly controllers: WorkspaceRuntimeControllers;
-  readonly authState: AuthControllerState;
+  readonly wslIcon: string | null;
+  readonly capabilities: SettingsRuntimeBridge["platform"]["capabilities"];
   readonly isDesktopClient: boolean;
   readonly isAndroidContainer: boolean;
   readonly refreshInstances: WorkspaceRuntimeControllers["instanceCatalog"]["refresh"];
 }): SettingsRuntimeBridge {
-  const { hostDepsRef, controllers, authState, isDesktopClient, isAndroidContainer, refreshInstances } = params;
+  const { hostDepsRef, controllers, wslIcon, capabilities, isDesktopClient, isAndroidContainer, refreshInstances } = params;
   const deps = hostDepsRef.current;
   const plat = deps.platform;
   const clearCaches = async () => controllers.composer.clearCaches();
@@ -3190,12 +3191,8 @@ function buildWorkspaceSettingsRuntimeBridge(params: {
       authorizationScope: () => controllers.auth.getState().authScope || "local",
       waitForAuthSettled: () => controllers.auth.waitForRecovery(),
       // 按 v0.1.3 基线还原（UIP-0265）：透传 /api/session 返回的原生 WSL 彩色企鹅 PNG（同时覆盖桌面矩阵表头与手机端卡片分组）。
-      wslIcon:
-        authState.wslIcon ??
-        (typeof authState.sessionSnapshot?.wslIcon === "string" && authState.sessionSnapshot.wslIcon.trim() ? authState.sessionSnapshot.wslIcon : null) ??
-        plat?.wslIcon ??
-        null,
-      capabilities: authState.capabilities,
+      wslIcon: wslIcon ?? plat?.wslIcon ?? null,
+      capabilities,
       ...deps.pwa,
       ...(plat?.androidNotifications ? { androidNotifications: plat.androidNotifications } : {}),
       ...(plat?.androidDiagnostics ? { androidDiagnostics: plat.androidDiagnostics } : {}),
@@ -3211,7 +3208,7 @@ function buildWorkspaceSettingsRuntimeBridge(params: {
       // 按 6072e9be6 恢复（LP-0432）：旧位置 assets/harness/features/appearance/dialog.js:1334；
       // 常规页修改「会话缓存数」后立即裁剪协议层 live-store 与 React threadLiveStore 超限空闲会话，始终保护当前选中会话、打开的侧边会话与运行中会话。
       pruneLiveThreadStores: (scope, selectedThreadId) => {
-        const effectiveScope = scope || authState.authScope || privateInputScope(session) || "local";
+        const effectiveScope = scope || controllers.auth.getState().authScope || privateInputScope(session) || "local";
         const primaryId = selectedThreadId ?? getSession().selectedThreadId ?? readMainSessionState().selectedId ?? null;
         const protectedIds = new Set<string>();
         if (primaryId) protectedIds.add(primaryId);
@@ -3319,17 +3316,27 @@ export function useWorkspaceRuntime(hostDeps: WorkspaceHostDeps = {}) {
     [isDesktopClient, showNotice],
   );
 
+  // 仅在真正影响设置桥接的标量字段（wslIcon / capabilities）变化时重建桥接，避免 authState 无关更新清空 SettingsPage 的内存缓存并引发会话实例页重刷回顶。
+  const bridgeWslIcon =
+    authState.wslIcon ??
+    (typeof authState.sessionSnapshot?.wslIcon === "string" && authState.sessionSnapshot.wslIcon.trim() ? authState.sessionSnapshot.wslIcon : null);
+  const bridgeCapabilitiesKey = JSON.stringify(authState.capabilities ?? {});
+  const bridgeCapabilitiesRef = useRef(authState.capabilities);
+  bridgeCapabilitiesRef.current = authState.capabilities;
+  const stableCapabilities = useMemo(() => bridgeCapabilitiesRef.current, [bridgeCapabilitiesKey]);
+
   const settingsRuntimeBridge = useMemo<SettingsRuntimeBridge>(
     () =>
       buildWorkspaceSettingsRuntimeBridge({
         hostDepsRef,
         controllers,
-        authState,
+        wslIcon: bridgeWslIcon,
+        capabilities: stableCapabilities,
         isDesktopClient,
         isAndroidContainer,
         refreshInstances,
       }),
-    [authState, controllers, isAndroidContainer, isDesktopClient, refreshInstances],
+    [bridgeWslIcon, controllers, isAndroidContainer, isDesktopClient, refreshInstances, stableCapabilities],
   );
 
   return {
