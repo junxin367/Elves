@@ -6408,3 +6408,20 @@ test("会话实例设置页稳定性：目录初始化不随 selectedInstanceId 
   assert.match(bridgeMemo, /bridgeWslIcon/, "settingsRuntimeBridge 须在 wslIcon 标量变化时重建");
   assert.match(bridgeMemo, /stableCapabilities/, "settingsRuntimeBridge 须在 capabilities 内容变化时重建");
 });
+
+test("SettingsPromptDialog 对齐基线 6072e9be6：700px 宽度、透明底栏、文字取消按钮、等宽不可拖拽编辑框与无框默认预览", () => {
+  const dlgSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/shared/SettingsPromptDialog.tsx"), "utf8");
+  assert.match(dlgSrc, /defaultPreviewLabel = "默认提示词"/, "默认预览摘要须对齐基线「默认提示词」");
+  assert.match(dlgSrc, /viewportClassName="p-3"/, "弹窗视口须保留 12px 外边距以对齐基线 calc(100% - 24px)");
+  assert.match(dlgSrc, /w-\[min\(700px,100%\)\]/, "弹窗宽度须对齐基线 min(700px, calc(100% - 24px))");
+  assert.match(dlgSrc, /headerClassName="px-4 py-3"/, "弹窗头部内边距须对齐基线 12px 16px");
+  assert.match(dlgSrc, /bodyClassName="gap-2 px-4 py-3"/, "弹窗正文内边距须对齐基线 12px 16px");
+  assert.match(dlgSrc, /footerClassName="gap-3 bg-transparent px-4 pt-3 pb-4"/, "弹窗底栏须对齐基线透明背景与 12px 16px 16px 内边距");
+  assert.match(dlgSrc, /<Button variant="text" size="md" aria-label="取消编辑"/, "取消按钮须对齐基线 text 变体与无障碍名称");
+  assert.match(
+    dlgSrc,
+    /<Textarea[\s\S]{0,160}\bmono\b[\s\S]{0,80}spellCheck=\{false\}[\s\S]{0,480}h-\[clamp\(140px,40dvh,360px\)\] min-h-0 resize-none/,
+    "编辑框须使用等宽字体、关闭拼写检查、限定 clamp(140px, 40dvh, 360px) 高度并禁止拖拽缩放",
+  );
+  assert.match(dlgSrc, /<details className="mt-2 text-\[0\.85714rem\]">/, "默认模板折叠区须对齐基线无外框布局");
+});

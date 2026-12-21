@@ -682,6 +682,9 @@ export interface ContainerDialogProps {
   finalFocus?: BaseDialog.Popup.Props["finalFocus"];
   actionsRef?: RefObject<BaseDialog.Root.Actions | null>;
   className?: string;
+  viewportClassName?: string;
+  headerClassName?: string;
+  titleClassName?: string;
   bodyClassName?: string;
   footerClassName?: string;
 }
@@ -705,6 +708,9 @@ export function ContainerDialog({
   finalFocus,
   actionsRef,
   className,
+  viewportClassName,
+  headerClassName,
+  titleClassName,
   bodyClassName,
   footerClassName,
 }: ContainerDialogProps) {
@@ -713,15 +719,15 @@ export function ContainerDialog({
       {trigger && isValidElement(trigger) ? <BaseDialog.Trigger render={trigger} /> : null}
       <BaseDialog.Portal>
         <DialogBackdrop />
-        <DialogViewport>
+        <DialogViewport className={viewportClassName}>
           <DialogPopup
             initialFocus={initialFocus}
             finalFocus={finalFocus}
             className={cn("flex w-[min(560px,calc(100vw-32px))] max-h-[min(84dvh,720px)] flex-col overflow-hidden", className)}
           >
-            <header className="flex shrink-0 items-center justify-between gap-3 border-b border-line px-[18px] py-3.5">
+            <header className={cn("flex shrink-0 items-center justify-between gap-3 border-b border-line px-[18px] py-3.5", headerClassName)}>
               <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                <BaseDialog.Title className="m-0 text-[1.07143rem] font-semibold leading-[1.35] text-fg">{title}</BaseDialog.Title>
+                <BaseDialog.Title className={cn("m-0 text-[1.07143rem] font-semibold leading-[1.35] text-fg", titleClassName)}>{title}</BaseDialog.Title>
                 {description ? (
                   <BaseDialog.Description className="m-0 text-[length:var(--control-font-size-sm,12px)] leading-[1.45] text-muted">
                     {description}

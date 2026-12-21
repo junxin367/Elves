@@ -71,7 +71,7 @@ export function SettingsPromptDialog({
   description,
   value,
   defaultValue,
-  defaultPreviewLabel = "查看内置默认提示词",
+  defaultPreviewLabel = "默认提示词",
   maxLength = 10000,
   placeholder,
   readOnly = false,
@@ -210,6 +210,7 @@ export function SettingsPromptDialog({
     if (!open || restoreDisabled) return;
     setUseDefault(true);
     setDraftText(typeof displaySnapshot.defaultValue === "string" ? displaySnapshot.defaultValue : "");
+    if (textareaRef.current) textareaRef.current.scrollTop = 0;
     setErrorText("");
   };
 
@@ -278,7 +279,8 @@ export function SettingsPromptDialog({
 
   return (
     <>
-      {/* 按 v0.1.3 基线还原（UIP-0292，桌面与手机端共用提示词弹窗）：右上角关闭图标对齐 viewBox 0 0 24 24 / m6 6 12 12M18 6 6 18。 */}
+      {/* 按基线 6072e9be6（ui/dialog.js:442-565 & features.css:434-455）对齐宽度、头部/正文/底栏间距、透明底栏与文字按钮层级；
+          右上角关闭图标保持 UIP-0292 baseline 24×24 线性图标，保留 UIP-0255/UIP-0293 定稿的默认态顶部提示条、底部状态行及 100% 不透明正文。 */}
       <ContainerDialog
         open={open}
         onOpenChange={handleDialogOpenChange}
@@ -286,21 +288,27 @@ export function SettingsPromptDialog({
         description={displaySnapshot.description}
         closeIconVariant="baseline"
         closeOnBackdropClick={false}
-        className="w-[min(640px,calc(100vw-32px))] max-h-[min(84dvh,720px,calc(var(--settings-prompt-viewport-height,100dvh)-24px))]"
+        viewportClassName="p-3"
+        className="w-[min(700px,100%)] max-h-[min(var(--popup-max-height,84dvh),calc(var(--settings-prompt-viewport-height,100dvh)-24px))]"
+        headerClassName="px-4 py-3"
+        titleClassName="text-[1.14286rem] break-words"
+        bodyClassName="gap-2 px-4 py-3"
+        footerClassName="gap-3 bg-transparent px-4 pt-3 pb-4"
         footer={
-          <div className="flex w-full flex-wrap items-center justify-between gap-2">
-            {/* 按 6072e9be6 恢复（LP-0808）：旧位置 assets/harness/ui/dialog.js:554（defaultValue === undefined 时禁用恢复默认） */}
-            <Button variant="text" size="md" disabled={restoreDisabled} onClick={handleRestoreDefault}>
+          <div className="flex w-full flex-wrap items-center justify-between gap-3">
+            {/* 按 6072e9be6 恢复（LP-0808）：旧位置 assets/harness/ui/dialog.js:500-516,554（恢复默认与取消均为文字按钮，defaultValue === undefined 时禁用恢复默认） */}
+            <Button variant="text" size="md" aria-label={`恢复默认${displaySnapshot.title}`} disabled={restoreDisabled} onClick={handleRestoreDefault}>
               {displaySnapshot.resetLabel}
             </Button>
-            <div className="flex items-center gap-2">
-              <Button variant="secondary" size="md" disabled={saving} onClick={requestClose}>
+            <div className="flex items-center gap-3">
+              <Button variant="text" size="md" aria-label="取消编辑" disabled={saving} onClick={requestClose}>
                 {displaySnapshot.cancelLabel}
               </Button>
               {/* A27 / 按 v0.1.3 基线还原（UIP-0254）：用户要求设置页（含桌面与手机端）按钮按旧版对齐；弹窗初始未修改态（!isDirty）必须禁用“保存”按钮，防止无改动重复提交（对齐 baseline dialog.js:525-533）。 */}
               <Button
                 variant="primary"
                 size="md"
+                aria-label={`保存${displaySnapshot.title}`}
                 loading={saving}
                 disabled={Boolean(blockReason) || !isDirty || (!useDefault && Boolean(validationError))}
                 onClick={() => {
@@ -325,6 +333,8 @@ export function SettingsPromptDialog({
           <div className="flex flex-col gap-1.5">
             <Textarea
               ref={textareaRef}
+              mono
+              spellCheck={false}
               value={useDefault && typeof displaySnapshot.defaultValue === "string" ? displaySnapshot.defaultValue : draftText}
               onChange={event => handleTextChange(event.target.value)}
               readOnly={isLocked || !open}
@@ -332,7 +342,7 @@ export function SettingsPromptDialog({
               rows={10}
               placeholder={displaySnapshot.placeholder}
               aria-label={displaySnapshot.title}
-              className="min-h-[200px] max-h-[380px]"
+              className="h-[clamp(140px,40dvh,360px)] min-h-0 resize-none overscroll-contain bg-[var(--composer-bg,var(--side))] disabled:bg-[var(--composer-bg,var(--side))] focus:bg-[var(--composer-bg,var(--side))]"
             />
             <div className="flex items-center justify-between gap-2 text-[length:var(--menu-description-font-size,11px)] leading-[1.4]">
               {/* 按 6072e9be6 恢复（LP-0809）：旧位置 assets/harness/ui/dialog.js:492-510；saving 态显示「正在保存…」，错误/阻塞/dirty 非法态显示对应文案，常态为空。 */}
@@ -351,9 +361,9 @@ export function SettingsPromptDialog({
           </div>
 
           {showDefaultPreview ? (
-            <details className="rounded-[8px] border border-line bg-side px-3 py-2 text-[length:var(--control-font-size-sm,12px)]">
-              <summary className="cursor-pointer select-none font-medium text-fg-secondary">{displaySnapshot.defaultPreviewLabel}</summary>
-              <pre className="mt-2 mb-0 max-h-[180px] overflow-y-auto whitespace-pre-wrap break-words font-mono text-[length:var(--code-font-size,12px)] leading-[1.55] text-muted">
+            <details className="mt-2 text-[0.85714rem]">
+              <summary className="cursor-pointer select-none text-fg-secondary">{displaySnapshot.defaultPreviewLabel}</summary>
+              <pre className="mt-2 mb-0 max-h-[160px] overflow-auto whitespace-pre-wrap break-words font-mono text-[length:var(--code-font-size,12px)] leading-[1.6] text-muted">
                 {displaySnapshot.defaultValue === null ? "使用原生默认（无附加提示词）" : displaySnapshot.defaultValue}
               </pre>
             </details>
