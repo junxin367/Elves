@@ -185,8 +185,11 @@ export function bindMediaPreviewDismiss(
   };
 
   const isPopupOpen = (): boolean => {
+    // 严格对齐基线 6072e9be6:assets/harness/attachments.js:237-241：
+    // 仅检测挂载在当前 dialog 内部的右键弹层（或全局 #active-popup），绝不扫描模态背景中已被 inert 的其他 [role="menu"] / .elves-menu-popup，
+    // 否则背景存在已展开或常驻菜单（如阅读器会话菜单）时会永久阻断图片/视频灯箱的点空白关闭。
     if (dialog.querySelector?.(OPEN_POPUP_SELECTOR)) return true;
-    if (typeof document !== "undefined" && document.querySelector?.(OPEN_POPUP_SELECTOR)) return true;
+    if (typeof document !== "undefined" && document.getElementById?.("active-popup")) return true;
     return false;
   };
 

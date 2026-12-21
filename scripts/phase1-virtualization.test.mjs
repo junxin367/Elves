@@ -1045,3 +1045,24 @@ test("transcriptAnchorExecutor: 编程式跳转期间禁止陈旧 readingAnchor 
     else globalThis.ResizeObserver = prevResizeObserver;
   }
 });
+
+test("2026-12-21 回归：useTranscriptSessionEffects 显式接收 cancelPendingJumpRef，杜绝发送消息 userSendSignal 递增抛出 ReferenceError 卸载 #root", () => {
+  const repoRoot = path.resolve(import.meta.dirname, "..");
+  const vtSrc = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"), "utf8");
+
+  assert.match(
+    vtSrc,
+    /useTranscriptSessionEffects\(\{[\s\S]*?\bcancelPendingJumpRef,\s*\n\s*savedItemSizesRef,/,
+    "VirtualizedTranscriptCore 调用 useTranscriptSessionEffects 时必须显式传入 cancelPendingJumpRef",
+  );
+  assert.match(
+    vtSrc,
+    /function useTranscriptSessionEffects\(\{[\s\S]*?\bcancelPendingJumpRef,/,
+    "顶层 useTranscriptSessionEffects 必须在解构形参中接收 cancelPendingJumpRef",
+  );
+  assert.match(
+    vtSrc,
+    /readonly cancelPendingJumpRef: \{ readonly current: \(\(\) => void\) \| null \};/,
+    "useTranscriptSessionEffects 类型签名必须显式声明 cancelPendingJumpRef",
+  );
+});

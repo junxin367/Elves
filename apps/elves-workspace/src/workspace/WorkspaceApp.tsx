@@ -427,6 +427,8 @@ export interface WorkspaceAppProps {
   readonly sideSessionMenu?: SideSessionMenuProps;
   /** 关联会话整页顶栏附加项（思考深度 UI-004 / 只读子智能体徽章 / 返回） */
   readonly relatedHeader?: RelatedSessionHeaderState | null;
+  /** 关联整页由全屏侧边创建等待页原地接替时标记 prepared，抑制二次重复滑入（对齐 6072e9be6 layout.css:68） */
+  readonly relatedPrepared?: boolean;
   /** 全局键盘/返回键仲裁扩展钩子（G-1～G-6 / computer-use / 引用浮层 / UI-008 popstate / 前台聚焦） */
   readonly globalInputHooks?: Partial<
     Omit<ShellGlobalInputOptions, "isSessionsRoute" | "mobileSidebarOpen" | "closeMobileSidebar" | "isSessionWindow" | "sessionTitle">
@@ -679,6 +681,7 @@ export function WorkspaceApp({
   sessionTools,
   sideSessionMenu,
   relatedHeader,
+  relatedPrepared = false,
   globalInputHooks,
   className,
 }: WorkspaceAppProps) {
@@ -686,6 +689,7 @@ export function WorkspaceApp({
   const [desktopSidebarOpen, setDesktopSidebarOpen] = useState(!sidebarCollapsed);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [readerResizing, setReaderResizing] = useState(false);
+  const [initialRelatedPrepared, setInitialRelatedPrepared] = useState(() => Boolean(relatedHeader));
   const settingsStage = useSettingsStageTransition();
   const openSidebarBtnRef = useRef<HTMLButtonElement | null>(null);
   const mobileSettingsButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -1184,10 +1188,13 @@ export function WorkspaceApp({
 
   // 按 6072e9be6 恢复（LP-0681）：旧位置 assets/harness/features/session/related.js:160，进入关联会话整页时收起移动端侧栏抽屉。
   useEffect(() => {
+    if (!relatedHeader && initialRelatedPrepared) {
+      setInitialRelatedPrepared(false);
+    }
     if (relatedHeader && useSidebarDrawer && mobileDrawerOpen) {
       closeMobileDrawer({ focus: false });
     }
-  }, [closeMobileDrawer, mobileDrawerOpen, relatedHeader, useSidebarDrawer]);
+  }, [closeMobileDrawer, initialRelatedPrepared, mobileDrawerOpen, relatedHeader, useSidebarDrawer]);
 
   // 按 6072e9be6 恢复（LP-0726 / LP-0681）：旧位置 assets/harness/features/shell.js:181 与 features/session/related.js:176-185；
   // 关联会话顶栏返回按钮异步期间置 disabled 防连点，异步失败时统一捕获并弹出危险提示；子智能体整页自动推导是否返回挂起的子智能体列表。
@@ -1298,8 +1305,9 @@ export function WorkspaceApp({
         onTransitionEnd={handleWorkspaceGridTransitionEnd}
         className={cn(
           "workspace relative min-h-0 min-w-0 flex-1 overflow-hidden",
-          // 按 6072e9be6 恢复（LP-0681）：旧位置 assets/harness/features/session/related.js:156-160，同步关联整页与只读子智能体工作区类名。
+          // 按 6072e9be6 恢复（LP-0681）：旧位置 assets/harness/features/session/related.js:156-160，同步关联整页、原地预备与只读子智能体工作区类名。
           Boolean(relatedHeader) && "related-session-view",
+          Boolean(relatedHeader) && (relatedPrepared || initialRelatedPrepared) && "related-session-prepared",
           relatedHeader?.kind === "subagent" && "related-session-readonly",
           isDesktopGrid && "workspace-desktop-grid",
           isDesktopGrid && isLeftVisuallyCollapsed && "sidebar-collapsed",

@@ -317,7 +317,10 @@ class SidebarRuntimeController {
   };
   private currentDeviceId = () => this.options.transport.getDeviceId?.() ?? this.session.deviceId ?? "";
   private currentScope = () => this.options.transport.getScope?.() ?? this.sb.scope ?? this.currentDeviceId();
-  private enabledInstances = () => this.options.transport.getEnabledInstanceIds?.() ?? this.session.instances.filter(i => i.enabled !== false).map(i => i.id);
+  private enabledInstances = (): readonly string[] | undefined =>
+    this.options.transport.getEnabledInstanceIds
+      ? this.options.transport.getEnabledInstanceIds()
+      : this.session.instances.filter(i => i.enabled !== false).map(i => i.id);
   private isReadOnly = () => Boolean(this.options.transport.getReadOnly?.() ?? this.session.readOnly);
   // 按 6072e9be6 恢复（LP-0355）：旧位置 assets/harness/features/sidebar/actions.js:52, 414
   // 控制器写操作守卫必须校验传输层与目标后端在线态，主面板 Codex 离线时仍允许操作在线 AGY/Claude 会话，传输离线时一律拦截。

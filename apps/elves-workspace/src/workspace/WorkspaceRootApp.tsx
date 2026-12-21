@@ -183,6 +183,7 @@ import {
   createSideCreationHandle,
   dispatchOpenSideSession,
   resolveMobileSideCreationViewModel,
+  runRelatedEnterAnimationLifecycle,
   runRelatedExitAnimationLifecycle,
 } from "./runtime/sidePresenceManager";
 import { type WorkspaceHostDeps, useWorkspaceRuntime } from "./runtime/useWorkspaceRuntime";
@@ -5496,6 +5497,8 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   const [syncedMenuBackgroundTasks, setSyncedMenuBackgroundTasks] = useState<readonly ReaderBackgroundTaskItem[] | null>(null);
   const [backgroundListError, setBackgroundListError] = useState("");
   const [mobileSideCreation, setMobileSideCreation] = useState<(MobileSideCreationState & { readonly parentThreadId: string }) | null>(null);
+  const [relatedSessionPrepared, setRelatedSessionPrepared] = useState(false);
+  const relatedEnterCleanupRef = useRef<(() => void) | null>(null);
   const [renameSideTarget, setRenameSideTarget] = useState<{ readonly item: ReaderSideSessionData; readonly draft: string; readonly busy: boolean } | null>(
     null,
   );
@@ -5873,7 +5876,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   // 按 6072e9be6 恢复（LP-0023 / LP-0667）：PC 桌面端经 openDesktopSideThreadTab 打开右侧同文档标签，非法/自套目标同步拒绝且绝不回落至手机整页；
   // 手机与 Android 容器（即使宽屏平板）同步拒绝桌面分栏，放行走整页关联视图并标已读、聚焦输入框。
   const openSideTab = useCallback(
-    (side: ReaderSideSessionData, opts?: { readonly onViewReady?: () => void }) => {
+    (side: ReaderSideSessionData, opts?: { readonly onViewReady?: () => void; readonly preparedView?: boolean }) => {
       const targetId = typeof side?.threadId === "string" ? side.threadId.trim() : "";
       if (!activeScopeKey || !targetId || !isValidReaderThreadId(targetId) || targetId === selectedThreadId) return;
       const isMobileOrAndroid = effectiveIsMobile || isAndroidContainer;
@@ -5913,6 +5916,49 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           ) {
             return;
           }
+          relatedEnterCleanupRef.current?.();
+          relatedEnterCleanupRef.current = null;
+          const isPrepared = opts?.preparedView === true;
+          setRelatedSessionPrepared(isPrepared);
+          let enterPromise: Promise<void> | null = null;
+          if (!isPrepared && typeof document !== "undefined" && typeof window !== "undefined") {
+            const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches === true;
+            const workspaceEl = document.querySelector<HTMLElement>(".workspace");
+            const convEl = workspaceEl?.querySelector<HTMLElement>(":scope > .conversation");
+            if (workspaceEl && convEl && !reducedMotion) {
+              const backdropLayer = document.createElement("div");
+              backdropLayer.className = "related-session-enter-backdrop";
+              backdropLayer.inert = true;
+              backdropLayer.setAttribute("aria-hidden", "true");
+              const backdropSnapshot = convEl.cloneNode(true) as HTMLElement;
+              backdropSnapshot.removeAttribute("id");
+              for (const el of backdropSnapshot.querySelectorAll("[id]")) el.removeAttribute("id");
+              const originals = [convEl, ...convEl.querySelectorAll<HTMLElement>("*")];
+              const copies = [backdropSnapshot, ...backdropSnapshot.querySelectorAll<HTMLElement>("*")];
+              const scrollPositions: Array<readonly [HTMLElement, number, number]> = [];
+              originals.forEach((src, idx) => {
+                const dst = copies[idx];
+                if (dst && (src.scrollTop || src.scrollLeft)) scrollPositions.push([dst, src.scrollTop, src.scrollLeft]);
+              });
+              backdropLayer.append(backdropSnapshot);
+              workspaceEl.append(backdropLayer);
+              for (const [dst, top, left] of scrollPositions) {
+                dst.scrollTop = top;
+                dst.scrollLeft = left;
+              }
+              const enterLifecycle = runRelatedEnterAnimationLifecycle({
+                conversation: convEl,
+                backdropLayer,
+                onFinished: () => {
+                  if (relatedEnterCleanupRef.current === enterLifecycle.finish) {
+                    relatedEnterCleanupRef.current = null;
+                  }
+                },
+              });
+              relatedEnterCleanupRef.current = enterLifecycle.finish;
+              enterPromise = enterLifecycle.promise;
+            }
+          }
           setRelatedSessionView({
             scope: authState.authScope || authState.deviceId || "local",
             threadId: item.threadId,
@@ -5927,7 +5973,15 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           await switchSessionView({
             thread: { id: item.threadId, title: item.title || "侧边会话" },
           });
-          composerEditorHandleRef.current?.focus?.();
+          if (enterPromise) {
+            void enterPromise.then(() => {
+              if (workspaceStores.session.getState().selectedThreadId === item.threadId) {
+                composerEditorHandleRef.current?.focus?.();
+              }
+            });
+          } else {
+            composerEditorHandleRef.current?.focus?.();
+          }
         },
         markRead: tid => conversation.reportThreadRead(tid),
         onViewReady: opts?.onViewReady,
@@ -6237,7 +6291,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           return;
         }
         if (workspaceStores.session.getState().selectedThreadId === payload.parentThreadId) {
-          cur.openSideTab(created);
+          cur.openSideTab(created, { preparedView: Boolean(sideCreationView?.record) });
         }
       },
       onUpdateSideThreadList: payload => {
@@ -6491,6 +6545,16 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       }),
     [creating, handleReturnToParentSession, modelState.list, selectedThreadId, threadRec],
   );
+
+  useEffect(() => {
+    if (!relatedHeader) {
+      relatedEnterCleanupRef.current?.();
+      relatedEnterCleanupRef.current = null;
+      if (relatedSessionPrepared) setRelatedSessionPrepared(false);
+    }
+  }, [relatedHeader, relatedSessionPrepared]);
+
+  useEffect(() => () => relatedEnterCleanupRef.current?.(), []);
 
   // 按 6072e9be6 恢复（LP-0181）：同授权域缓存已确认的 Claude/Antigravity 子智能体与侧边能力，避免切回会话等待详情期间菜单先灰再亮。
   const relatedCapCacheRef = useRef<Map<string, { subagents?: boolean; sideThreads?: boolean }>>(new Map());
@@ -6970,6 +7034,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         className={className}
         activeRoute={activeRoute}
         relatedHeader={relatedHeader}
+        relatedPrepared={relatedSessionPrepared}
         globalInputHooks={globalInputHooks}
         conversationTitle={activeConversationTitle}
         conversationSubtitle={activeConversationSubtitle}

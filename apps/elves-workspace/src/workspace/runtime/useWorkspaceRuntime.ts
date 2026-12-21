@@ -129,7 +129,7 @@ import {
   setSuppressAutomaticNewChat,
 } from "../../protocol/session/session-lifecycle-hooks";
 import { setProtocolShellHooks } from "../../protocol/session/shell-hooks";
-import { bindReadCache, setReadScope } from "../../protocol/session/thread-cache";
+import { bindReadCache, optionalCachedRead, setReadScope } from "../../protocol/session/thread-cache";
 import {
   createWorkspaceSidebarListPriorityHostHooks,
   installSidebarPrioritySortSync,
@@ -352,6 +352,60 @@ export function activateWorkspaceReadCache(
   if (activeCache !== (protocolReadCache as unknown) && typeof protocolReadCache?.activate === "function") {
     swallow(Promise.resolve(protocolReadCache.activate(normalized)));
   }
+}
+
+function isValidCachedSidebarSnapshot(value: unknown): value is NonNullable<Parameters<SidebarController["applyCachedSidebarSnapshot"]>[0]> {
+  if (!value || typeof value !== "object") return false;
+  const rec = value as Record<string, unknown>;
+  const validItem = (item: unknown) => Boolean(item && typeof item === "object" && typeof (item as { id?: unknown }).id === "string");
+  return Boolean(
+    rec.preferences &&
+      typeof rec.preferences === "object" &&
+      Array.isArray(rec.recent) &&
+      Array.isArray(rec.pinnedThreads) &&
+      Array.isArray(rec.projects) &&
+      rec.recent.every(validItem) &&
+      rec.pinnedThreads.every(validItem) &&
+      rec.projects.every(
+        project =>
+          validItem(project) && Array.isArray((project as { threads?: unknown }).threads) && (project as { threads: unknown[] }).threads.every(validItem),
+      ),
+  );
+}
+
+// 冷启动秒开侧栏：从已激活的 IndexedDB readCache 读取上次持久化的 "sidebar"/"main" 快照；
+// 仅在同授权域且权威 /api/read/sidebar 尚未落地前先行投影，绝不覆盖已返回的新快照或因损坏库阻塞网络首读。
+export async function restoreWorkspaceCachedSidebar(
+  scope: string | null | undefined,
+  hostReadCache:
+    | SettingsRuntimeBridge["readCache"]
+    | { readonly activate?: (scope: string) => Promise<unknown>; readonly get?: (scope: string, kind: string, id: string) => Promise<unknown> | unknown }
+    | null
+    | undefined,
+  sidebar: Pick<SidebarController, "applyCachedSidebarSnapshot" | "getLatestSnapshot">,
+  isCurrent: () => boolean,
+): Promise<boolean> {
+  const normalized = typeof scope === "string" && scope.trim() ? scope.trim() : null;
+  if (!normalized || sidebar.getLatestSnapshot()) return false;
+  const activeCache = (hostReadCache ?? protocolReadCache) as {
+    readonly activate?: (targetScope: string) => Promise<unknown>;
+    readonly get?: (targetScope: string, kind: string, id: string) => Promise<unknown> | unknown;
+  };
+  if (typeof activeCache?.get !== "function") return false;
+  const loadTask = (async () => {
+    if (typeof activeCache.activate === "function") {
+      await activeCache.activate(normalized);
+    }
+    return await activeCache.get!(normalized, "sidebar", "main");
+  })().catch(() => null);
+  const cached = await optionalCachedRead(loadTask);
+  if (!isCurrent() || sidebar.getLatestSnapshot() || !isValidCachedSidebarSnapshot(cached)) return false;
+  return Boolean(sidebar.applyCachedSidebarSnapshot(cached));
+}
+
+function serializeEnabledInstanceKey(ids: readonly string[] | undefined): string {
+  if (!ids) return "__unset__";
+  return JSON.stringify([...ids].sort());
 }
 
 // 按 6072e9be6 恢复（LP-0057 / LP-0060）：旧位置 assets/harness/features/conversation/pending-store.js:14-55 & features/session/login.js；
@@ -933,6 +987,7 @@ export function projectCatalogInstances(
 
 function createInstanceCatalog(transport: RuntimeTransport, settings: SharedSettingsController, sidebar: SidebarController) {
   let generation = 0;
+  let loaded = false;
   let catalog: ReturnType<typeof normalizeEnvironmentInstances> = [];
   // 目录只描述检测结果；主会话和侧栏按设置页的同一份显示偏好选实例，不能自动开启检测到的 AGY。
   const project = () => projectCatalogInstances(catalog, settings.getSnapshot());
@@ -947,6 +1002,7 @@ function createInstanceCatalog(transport: RuntimeTransport, settings: SharedSett
     if (request !== generation || epoch !== transport.getAuthEpoch?.()) return getSession().instances;
     if (!Array.isArray(result?.instances)) throw new Error("服务未返回会话实例目录。");
     catalog = normalizeEnvironmentInstances(result.instances, result.environments).filter(item => item.installed);
+    loaded = true;
     const instances = project();
     workspaceStores.syncFromCoreState({ instances });
     return instances;
@@ -966,8 +1022,10 @@ function createInstanceCatalog(transport: RuntimeTransport, settings: SharedSett
   return {
     refresh,
     subscribe,
+    hasLoaded: () => loaded,
     reset: () => {
       generation++;
+      loaded = false;
       catalog = [];
     },
   };
@@ -1323,6 +1381,7 @@ function createRuntimeAssembly(
     events?: ReturnType<typeof createWorkspaceEventsBridge>;
     streamSupervisor?: ReturnType<typeof createWorkspaceStreamSupervisor>;
     sharedSettings?: SharedSettingsController;
+    instanceCatalog?: ReturnType<typeof createInstanceCatalog>;
     notificationOpen?: ReturnType<typeof createNotificationOpenController>;
     sidePresence?: SidePresenceManager;
     pendingHooks?: ReturnType<typeof createWorkspacePendingHostHooks>;
@@ -1481,8 +1540,33 @@ function createRuntimeAssembly(
     getConnected: isTransportConnected,
     getReadOnly: () => late.bundle?.auth.getState().readOnly === true || getSession().readOnly === true,
     getEnabledInstanceIds: () => {
-      const list = getSession().instances;
-      return list.filter(i => i.enabled !== false).map(i => i.id);
+      if (late.instanceCatalog?.hasLoaded()) {
+        const list = getSession().instances;
+        return list.filter(i => i.enabled !== false).map(i => i.id);
+      }
+      // 冷启动 /api/settings/environments 尚未返回前，直接按 /api/session 带回的 sharedSettings 派生已启用实例，
+      // 既消除 await instanceCatalog.refresh() 串行阻塞，又防止误传空数组 [] 把全部会话过滤为空。
+      const snap = late.sharedSettings?.getSnapshot();
+      if (snap?.ready) {
+        const prefs = extractInstanceDisplayPreferences(snap.settings);
+        if (prefs.sessionInstances && typeof prefs.sessionInstances === "object") {
+          return Object.entries(prefs.sessionInstances)
+            .filter(([, enabled]) => enabled === true)
+            .map(([id]) => id);
+        }
+        if (prefs.sessionTypes && typeof prefs.sessionTypes === "object") {
+          const fallbackIds: string[] = [];
+          if (prefs.sessionTypes.codex !== false) fallbackIds.push("codex:local");
+          if (prefs.sessionTypes.antigravity === true) fallbackIds.push("antigravity:local");
+          const claudeId =
+            typeof (session as { readonly claudeInstanceId?: unknown } | null)?.claudeInstanceId === "string"
+              ? (session as { readonly claudeInstanceId: string }).claudeInstanceId.trim()
+              : "";
+          if (prefs.sessionTypes.claude === true && claudeId) fallbackIds.push(claudeId);
+          return fallbackIds;
+        }
+      }
+      return undefined;
     },
     onUnauthorized: (err: Error) => void late.bundle?.auth.handleUnauthorized(err),
   };
@@ -1638,12 +1722,14 @@ function createRuntimeAssembly(
         // 按 6072e9be6 恢复（LP-0015 / LP-0016）：拿到会话快照后立即按 session.transport 同步独立会话窗口标记与任务栏标题监听。
         late.sessionLifecycleHooks?.applyWorkspaceWindowMode?.();
         late.sessionLifecycleHooks?.installSessionWindowTitleSync?.();
-        activateWorkspaceReadCache(
-          privateInputScope(_session) || state.authScope || state.deviceId || null,
-          hostDepsRef.current.readCache ?? protocolReadCache,
-        );
+        const cacheScope = privateInputScope(_session) || state.authScope || state.deviceId || null;
+        const activeReadCache = hostDepsRef.current.readCache ?? protocolReadCache;
+        activateWorkspaceReadCache(cacheScope, activeReadCache);
         hostDepsRef.current.activateRemoteChannels?.(state.deviceId);
         workspaceStores.sidebar.getState().setScope(state.authScope);
+        if (!sameIdentity && late.sidebar) {
+          swallow(restoreWorkspaceCachedSidebar(cacheScope, activeReadCache, late.sidebar, () => state.authEpoch === ctx.getAuthEpoch()));
+        }
         // 按 6072e9be6 恢复（LP-0491）：授权启动恢复时清理旧版残留 sessionStorage elves-queue-edits 与 IndexedDB queue-edit 记录。
         restoreQueuedEdits();
         swallow(late.pendingHooks?.restorePrivateInputs(_session));
@@ -1679,15 +1765,25 @@ function createRuntimeAssembly(
           snapshot: rawSharedSnapshot,
           supported: state.capabilities.sharedSettings !== false,
         });
-        await instanceCatalog.refresh().catch(error => {
-          if (state.authEpoch === ctx.getAuthEpoch()) showNotice(error instanceof Error ? error.message : "读取会话实例失败。", true);
-        });
-        if (state.authEpoch !== ctx.getAuthEpoch()) return;
+        // 对齐旧基线（lifecycle.ts:616-634）：立即并发启动侧栏读取与初始会话恢复，不串行等待 /api/settings/environments 探测；
+        // 实例目录后台返回后仅当有效启用实例集合发生变化（如某已勾选实例实际未安装）才补刷一次侧栏。
+        const initialEnabledKey = serializeEnabledInstanceKey(ctx.getEnabledInstanceIds?.());
         swallow(late.sidebar?.syncSharedPreferences());
         if (!sameIdentity) swallow(late.sidebar?.loadSidebar({ fresh: true }));
         else recovery.invalidate();
         const initThread = hostDepsRef.current.initialThreadId?.trim();
         if (initThread && !sameIdentity) swallow(bundle.conversation.selectAndLoadThread(initThread));
+        void instanceCatalog
+          .refresh()
+          .then(() => {
+            if (state.authEpoch !== ctx.getAuthEpoch() || sameIdentity) return;
+            if (serializeEnabledInstanceKey(ctx.getEnabledInstanceIds?.()) !== initialEnabledKey) {
+              swallow(late.sidebar?.loadSidebar({ fresh: true }));
+            }
+          })
+          .catch(error => {
+            if (state.authEpoch === ctx.getAuthEpoch()) showNotice(error instanceof Error ? error.message : "读取会话实例失败。", true);
+          });
         if (late.sidebar) {
           // 按 6072e9be6 恢复（LP-0675 / LP-0042）：授权就绪入口经 runWorkspaceNativeProjectBridge 统一报告校验错误，
           // 读取 UI 侧实时 selectionVersion，并等待 UI 真正切页保留草稿打开目标项目后再确认消费原生请求。
@@ -1817,6 +1913,7 @@ function createRuntimeAssembly(
   });
   late.sharedSettings = sharedSettings;
   const instanceCatalog = createInstanceCatalog(transport, sharedSettings, sidebar);
+  late.instanceCatalog = instanceCatalog;
 
   const reader = createReaderController({
     transport,

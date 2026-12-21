@@ -111,7 +111,7 @@ export interface RuntimeTransportContext {
   readonly isRenewing?: () => boolean;
   readonly getConnected?: () => boolean;
   readonly getReadOnly?: () => boolean;
-  readonly getEnabledInstanceIds?: () => readonly string[];
+  readonly getEnabledInstanceIds?: () => readonly string[] | undefined;
   readonly onUnauthorized?: (error: RuntimeApiError) => void;
 }
 

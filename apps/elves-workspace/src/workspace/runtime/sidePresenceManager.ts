@@ -633,6 +633,56 @@ export function runRelatedExitAnimationLifecycle(options: RelatedExitLifecycleOp
   return { finish, promise };
 }
 
+export const RELATED_ENTER_FALLBACK_MS = 280;
+
+export interface RelatedEnterLifecycleOptions {
+  readonly conversation: RelatedExitSnapshotLike;
+  readonly backdropLayer: { readonly remove: () => void };
+  readonly animationName?: string;
+  readonly fallbackMs?: number;
+  readonly onFinished?: () => void;
+}
+
+/**
+ * 手机端点击进入侧边会话整页时的 220ms 右侧滑入生命周期：
+ * 滑入期间保留底层原主会话静态垫片（z-index: 1）与冻结会话菜单（z-index: 18），杜绝左半屏闪空，结束后自动卸载垫片。
+ */
+export function runRelatedEnterAnimationLifecycle(options: RelatedEnterLifecycleOptions): {
+  readonly finish: () => void;
+  readonly promise: Promise<void>;
+} {
+  const targetAnimationName = options.animationName ?? "related-session-enter";
+  const fallbackMs = options.fallbackMs ?? RELATED_ENTER_FALLBACK_MS;
+  let finished = false;
+  let resolvePromise!: () => void;
+  const promise = new Promise<void>(resolve => {
+    resolvePromise = resolve;
+  });
+
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    clearTimeout(timer);
+    options.conversation.removeEventListener("animationend", onAnimation);
+    options.conversation.removeEventListener("animationcancel", onAnimation);
+    options.backdropLayer.remove();
+    options.onFinished?.();
+    resolvePromise();
+  };
+
+  const onAnimation = (event: RelatedExitAnimationEventLike) => {
+    if (event.target === options.conversation && event.animationName === targetAnimationName) {
+      finish();
+    }
+  };
+
+  options.conversation.addEventListener("animationend", onAnimation);
+  options.conversation.addEventListener("animationcancel", onAnimation);
+  const timer = setTimeout(finish, fallbackMs);
+
+  return { finish, promise };
+}
+
 /* ---------- LP-0682 分支 4：手机新建侧边等待页视图模型 ---------- */
 
 export interface MobileSideCreationState {

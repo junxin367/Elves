@@ -1418,6 +1418,7 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
     olderLoadInFlightRef,
     didInitialPositionRef,
     pendingRestoreRef,
+    cancelPendingJumpRef,
     savedItemSizesRef,
     latestSnapshotCtxRef,
     persistCurrentSnapshot,
@@ -1696,6 +1697,7 @@ function useTranscriptSessionEffects({
   olderLoadInFlightRef,
   didInitialPositionRef,
   pendingRestoreRef,
+  cancelPendingJumpRef,
   savedItemSizesRef,
   latestSnapshotCtxRef,
   persistCurrentSnapshot,
@@ -1718,6 +1720,8 @@ function useTranscriptSessionEffects({
   readonly olderLoadInFlightRef: { current: boolean };
   readonly didInitialPositionRef: { current: boolean };
   readonly pendingRestoreRef: { current: TranscriptScrollSnapshot | null };
+  // 用户要求修复发送消息后整页卸载白屏：顶层副作用钩子必须显式接收 cancelPendingJumpRef，避免 userSendSignal 递增触发 ReferenceError 卸载 #root
+  readonly cancelPendingJumpRef: { readonly current: (() => void) | null };
   readonly savedItemSizesRef: { current: ReadonlyMap<string, number> | null };
   readonly latestSnapshotCtxRef: { readonly current: { readonly sessionKey: string | null } };
   readonly persistCurrentSnapshot: (targetSessionKey: string | null, el: HTMLElement | null) => void;
@@ -1770,6 +1774,7 @@ function useTranscriptSessionEffects({
     }
   }, [
     anchorExecutor,
+    cancelPendingJumpRef,
     controller,
     didInitialPositionRef,
     initialScrollSnapshot,
@@ -1801,6 +1806,7 @@ function useTranscriptSessionEffects({
     persistCurrentSnapshot(sessionKey, el);
   }, [
     anchorExecutor,
+    cancelPendingJumpRef,
     controller,
     pendingRestoreRef,
     persistCurrentSnapshot,

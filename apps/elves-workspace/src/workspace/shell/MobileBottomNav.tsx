@@ -48,10 +48,11 @@ export function MobileBottomNav({
 
   const isSettingsActive = activeRoute === "settings";
   const logoutDisabled = disabled || !onLogout || loggingOut;
-  // 对齐 6072e9be6 layout.css:298,308：底栏 .footer-button 使用原生 <button> 保持 16×16px 图标，避免被 Button leadingIcon 压成 13px（1em）。
+  // 对齐 6072e9be6 layout.css:296-309：
+  // 底栏 .footer-button 使用原生 <button> 保持 16×16px 图标、主文字色 text-fg、0.85714rem（12px）、padding 8px 与通用 8px 圆角；仅「设置」按钮为 font-medium。
   // 按 v0.1.3 基线还原（UIP-0014 手机连带）：移除 Tailwind transition 覆盖，沿用 motion-overlays.css @layer base button 规则（background-color/border-color/opacity 0.15s ease）。
   const footerButtonBaseClass =
-    "elves-focus-ring relative inline-flex h-[44px] min-h-[44px] shrink-0 cursor-pointer items-center justify-center gap-2 rounded-[10px] border-0 bg-transparent px-2.5 text-[length:var(--control-font-size-md,13px)] font-medium leading-[1.2] whitespace-nowrap text-muted select-none touch-manipulation hover:enabled:bg-hover hover:enabled:text-fg";
+    "elves-focus-ring relative inline-flex h-[44px] min-h-[44px] shrink-0 cursor-pointer items-center gap-2 rounded-[var(--radius-control,8px)] border-0 bg-transparent p-2 text-left text-[0.85714rem] font-normal leading-[1.2] whitespace-nowrap text-fg select-none touch-manipulation hover:enabled:bg-hover hover:enabled:text-fg";
 
   return (
     <nav
@@ -63,8 +64,8 @@ export function MobileBottomNav({
         paddingBottom: "calc(8px + var(--safe-area-bottom, env(safe-area-inset-bottom, 0px)))",
       }}
       className={cn(
-        // 对齐 6072e9be6 layout.css:306-308：父级 .sidebar 已提供左右 12px 内边距，底栏内边距仅保留 pt-[7px] 与底部 8px+安全区，左右 0px 对齐侧栏内容列。
-        "mobile-sidebar-footer flex w-full shrink-0 items-center justify-between gap-1 border-t border-line bg-side px-0 pt-[7px] select-none [-webkit-user-select:none]",
+        // 对齐 6072e9be6 layout.css:296-308：透明继承父级 .sidebar 底色与自定义背景（不叠加 bg-side），左右 0px 对齐侧栏 12px 内容列，仅保留顶分割线、pt-[7px] 与底部 8px+安全区。
+        "mobile-sidebar-footer mt-auto flex w-full shrink-0 items-center justify-between gap-2 border-t border-line bg-transparent px-0 pt-[7px] select-none [-webkit-user-select:none]",
         className,
       )}
     >
@@ -76,7 +77,7 @@ export function MobileBottomNav({
         aria-current={isSettingsActive ? "page" : undefined}
         aria-label="设置"
         onClick={onOpenSettings}
-        className={cn(footerButtonBaseClass, "disabled:cursor-not-allowed disabled:opacity-45", isSettingsActive && "bg-hover text-fg")}
+        className={cn(footerButtonBaseClass, "font-medium disabled:cursor-not-allowed disabled:opacity-45", isSettingsActive && "bg-hover text-fg")}
       >
         <Icon name="settings" size={16} />
         <span>设置</span>

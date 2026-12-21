@@ -406,11 +406,38 @@
  * 需与 SideSessionMenu.tsx（z-[var(--layer-session-menu,18)]）、WorkspaceApp.tsx（RemoteBackgroundMirrorLayer）及
  * WorkspaceRootApp.tsx（.related-session-exit-layer）同步核对。
  */
+.workspace {
+  overflow: hidden;
+  overflow: clip;
+}
+
 .workspace.related-session-view > .conversation {
   position: relative;
   z-index: calc(var(--layer-sidebar, 20) + 5);
   isolation: isolate;
   background: var(--bg);
+  transform-origin: right center;
+  animation: related-session-enter var(--motion-enter-ms, 220ms) var(--motion-ease-enter, cubic-bezier(0.22, 1, 0.36, 1));
+  will-change: transform, opacity;
+}
+
+.workspace.related-session-view.related-session-prepared > .conversation {
+  animation: none;
+}
+
+.related-session-enter-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.related-session-enter-backdrop > .conversation {
+  height: 100%;
+  width: 100%;
+  background: var(--bg);
+  pointer-events: none;
 }
 
 .related-session-exit-layer {
@@ -432,6 +459,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .workspace.related-session-view > .conversation,
   .related-session-exit-layer > .conversation {
     animation: none;
   }
