@@ -98,7 +98,11 @@ test("F 组静态守卫：页面与测试夹具直接导入 @elves/ui 组件，�
   assert.match(uiButtonSrc, /"danger-soft":\s*\[/, "@elves/ui Button 必须定义 danger-soft 变体");
   assert.match(uiButtonSrc, /border-\[color-mix\(in_srgb,var\(--danger\)_45%,transparent\)\]/, "danger-soft 边框必须为 45% danger 混色");
   assert.match(uiButtonSrc, /bg-\[color-mix\(in_srgb,var\(--danger\)_12%,transparent\)\]/, "danger-soft 底色必须为 12% danger 混色");
-  assert.match(uiButtonSrc, /hover:enabled:bg-\[color-mix\(in_srgb,var\(--danger\)_20%,transparent\)\]/, "danger-soft 悬停色必须为 20% danger 混色");
+  assert.doesNotMatch(
+    uiButtonSrc,
+    /hover:enabled:bg-\[color-mix\(in_srgb,var\(--danger\)_20%,transparent\)\]/,
+    "用户要求（2026-12-21）：danger-soft 去除悬停背景变化",
+  );
   assert.match(uiButtonSrc, /active:enabled:bg-\[color-mix\(in_srgb,var\(--danger\)_26%,transparent\)\]/, "danger-soft 按压色必须为 26% danger 混色");
   assert.match(uiButtonSrc, /text-danger/, "danger-soft 文字色必须使用 text-danger");
 });

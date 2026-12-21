@@ -26,8 +26,8 @@ export const inputVariants = cva(
   [
     "block min-w-[60px] max-w-full rounded-[var(--radius-control,8px)] border border-line py-0",
     "bg-composer text-fg font-sans",
+    // 用户要求（2026-12-21）：去除输入框 hover 视觉变化，仅保留光标与 Focus/Invalid/Disabled 状态。
     "placeholder:text-muted",
-    "hover:not-disabled:not-focus:bg-composer-hover hover:not-disabled:not-focus:placeholder:text-fg-secondary",
     "focus:outline focus:outline-1 focus:-outline-offset-1 focus:outline-focus-ring focus:border-transparent",
     "aria-[invalid=true]:border-danger aria-[invalid=true]:focus:outline-danger aria-[invalid=true]:focus:border-transparent",
     "disabled:opacity-45 disabled:cursor-not-allowed",
@@ -96,7 +96,7 @@ export interface SearchInputProps extends Omit<InputHTMLAttributes<HTMLInputElem
   leadingIcon?: ReactNode;
   /** 按下 Escape 且有输入内容时自动清空（默认 true；在菜单内传 false 以保留 Esc 关闭菜单） */
   clearOnEscape?: boolean;
-  /** 是否启用未聚焦时的悬停高亮底色（默认 true；文件、变更页按用户要求关闭并保持常态底色） */
+  /** 是否启用未聚焦时的悬停高亮底色（已按用户 2026-12-21 要求全局移除悬停高亮，保留该参数兼容现有调用方） */
   hoverHighlight?: boolean;
   /** 清除按钮可访问名称 */
   clearLabel?: string;
@@ -125,7 +125,7 @@ export function SearchInput({
   showSearchIcon = true,
   leadingIcon,
   clearOnEscape = true,
-  hoverHighlight = true,
+  hoverHighlight: _hoverHighlight = false,
   clearLabel = "清除搜索",
   value,
   defaultValue = "",
@@ -204,8 +204,7 @@ export function SearchInput({
         "flex min-w-[60px] max-w-full w-full items-center rounded-[var(--radius-control,8px)] border border-line",
         "bg-composer text-fg font-sans",
         "transition-[background-color,border-color,opacity] duration-[var(--duration-control-color,var(--duration-control,150ms))]",
-        // 默认保留未聚焦悬停抬升至 --composer-hover；仅明确关闭悬停高亮的调用方（如文件、变更页搜索框）保持常态底色。
-        !disabled && hoverHighlight && "hover:not-focus-within:bg-composer-hover",
+        // 用户要求（2026-12-21）：去除搜索输入框 hover 视觉变化，仅保留光标与 focus-within 内描边。
         // DESIGN.md 第 42.1 / 42.2 条：外框统一承接单一 1px 内描边，内部 input 不再叠框
         "focus-within:outline focus-within:outline-1 focus-within:-outline-offset-1 focus-within:outline-focus-ring focus-within:border-transparent",
         invalid && "border-danger focus-within:outline-danger focus-within:border-transparent",
@@ -256,7 +255,7 @@ export function SearchInput({
           className={cn(
             "elves-focus-ring relative inline-flex h-full min-w-8 shrink-0 items-center justify-center",
             "border-0 bg-transparent py-0 pl-2 text-muted cursor-pointer select-none touch-manipulation",
-            "transition-[color,opacity] duration-150 hover:text-fg active:opacity-70",
+            "transition-[color,opacity] duration-150 active:opacity-70",
             "[&>svg]:transition-transform [&>svg]:duration-150 active:[&>svg]:scale-90",
           )}
         >
@@ -291,8 +290,8 @@ export function Textarea({ mono = false, invalid = false, className, ref, ...pro
       className={cn(
         "block min-h-[84px] w-full min-w-0 rounded-[var(--radius-control,8px)] border border-line",
         "bg-composer px-[10px] py-2 text-fg resize-y",
+        // 用户要求（2026-12-21）：去除多行文本框 hover 视觉变化，仅保留光标与 Focus/Invalid/Disabled 状态。
         "placeholder:text-muted",
-        "hover:not-disabled:not-focus:bg-composer-hover hover:not-disabled:not-focus:placeholder:text-fg-secondary",
         "focus:outline focus:outline-1 focus:-outline-offset-1 focus:outline-focus-ring focus:border-transparent",
         "aria-[invalid=true]:border-danger aria-[invalid=true]:focus:outline-danger aria-[invalid=true]:focus:border-transparent",
         "disabled:opacity-45 disabled:cursor-not-allowed disabled:resize-none",

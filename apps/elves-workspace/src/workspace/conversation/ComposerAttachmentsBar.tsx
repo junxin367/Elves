@@ -522,7 +522,8 @@ export function ComposerAttachmentsBar({
                         if (disabled || reading || (locked && !(removableRemote && isRemoteImage))) return;
                         onRemoveAttachment?.(att.id);
                       }}
-                      className="composer-attachment-remove elves-focus-ring grid h-5 w-5 max-[760px]:h-[18px] max-[760px]:w-[18px] cursor-pointer place-items-center rounded-full border border-line bg-composer p-0 text-muted hover:bg-hover hover:text-fg disabled:cursor-not-allowed disabled:opacity-40"
+                      // 用户要求（2026-12-21）：去除附件移除按钮 hover 视觉变化，仅保留光标与焦点/禁用态。
+                      className="composer-attachment-remove elves-focus-ring grid h-5 w-5 max-[760px]:h-[18px] max-[760px]:w-[18px] cursor-pointer place-items-center rounded-full border border-line bg-composer p-0 text-muted disabled:cursor-not-allowed disabled:opacity-40"
                     >
                       <Icon name="close" size={12} />
                     </button>

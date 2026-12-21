@@ -117,7 +117,8 @@ export function SettingsNavSidebar({
                     "max-[760px]:min-h-[44px] max-[760px]:gap-1.5 max-[760px]:rounded-[9px] max-[760px]:px-1.5 max-[760px]:py-2 max-[760px]:text-[0.85714rem] max-[760px]:leading-[1.5]",
                     active
                       ? "bg-selected text-fg"
-                      : "bg-transparent text-fg hover:bg-hover [:root:not([data-input-modality=pointer])_&]:focus-visible:bg-hover",
+                      : // 用户要求（2026-12-21）：去除设置导航项 hover 底色变化，仅保留光标及键盘聚焦/选中态。
+                        "bg-transparent text-fg [:root:not([data-input-modality=pointer])_&]:focus-visible:bg-hover",
                     navDisabled && "cursor-not-allowed opacity-45",
                   )}
                 >

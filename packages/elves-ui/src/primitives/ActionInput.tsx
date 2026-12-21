@@ -60,8 +60,9 @@ export function ActionInputButton({ label, title, className, children, disabled,
       className={cn(
         "relative inline-flex h-full min-h-0 min-w-8 shrink-0 items-center justify-center",
         "border-0 bg-transparent px-2 py-0 text-muted cursor-pointer select-none touch-manipulation",
+        // 用户要求（2026-12-21）：去除动作按钮 hover 视觉变化，仅保留光标与 Active/Focus-visible 状态。
         "transition-[color,opacity] duration-150 motion-reduce:transition-none",
-        "hover:not-disabled:text-fg active:not-disabled:opacity-70",
+        "active:not-disabled:opacity-70",
         "[&>svg]:relative [&>svg]:z-[1] [&>svg]:transition-transform [&>svg]:duration-150 motion-reduce:[&>svg]:transition-none",
         "active:not-disabled:[&>svg]:scale-90 motion-reduce:active:not-disabled:[&>svg]:scale-100",
         "focus-visible:outline-none focus-visible:text-fg",
@@ -146,7 +147,7 @@ export function ActionInput({
         "transition-[background-color,border-color,opacity] duration-[var(--duration-control-color,var(--duration-control,150ms))] motion-reduce:transition-none",
         width === "full" && "w-full",
         width === "auto" && "w-auto",
-        !disabled && !inputFocused && "hover:bg-composer-hover",
+        // 用户要求（2026-12-21）：去除 ActionInput 外框 hover 视觉变化，仅保留光标与 Focus/Invalid/Disabled 状态。
         // 输入框聚焦或键盘 Tab 聚焦内部动作按钮时，外框承接单一 1px 内描边（DESIGN.md 第 42.1 / 42.2 条）
         inputFocused && "outline outline-1 -outline-offset-1 outline-focus-ring border-transparent",
         "has-[:focus-visible]:outline has-[:focus-visible]:outline-1 has-[:focus-visible]:-outline-offset-1 has-[:focus-visible]:outline-focus-ring has-[:focus-visible]:border-transparent",
@@ -276,7 +277,7 @@ export function UnitInput({
         "transition-[background-color,border-color,opacity] duration-[var(--duration-control-color,var(--duration-control,150ms))] motion-reduce:transition-none",
         width === "full" && "w-full",
         width === "auto" && "w-auto",
-        !disabled && "hover:not-focus-within:bg-composer-hover",
+        // 用户要求（2026-12-21）：去除 UnitInput 外框 hover 视觉变化，仅保留光标与 Focus/Invalid/Disabled 状态。
         // DESIGN.md 第 42.1 / 42.2 条：单圈 1px 内描边
         "focus-within:outline focus-within:outline-1 focus-within:-outline-offset-1 focus-within:outline-focus-ring focus-within:border-transparent",
         invalid && "border-danger focus-within:outline-danger focus-within:border-transparent",

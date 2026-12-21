@@ -713,7 +713,7 @@ export function VirtualizedSidebarList({
                     onClick={event => handleRowActivateClick(event, () => toggleSectionById(item.sectionId, !item.collapsed))}
                     onKeyDown={event => handleRowKeyDown(event, virtualRow.index, item)}
                     // 对齐 6072e9be6 layout.css:204-205：分组头 36px 高、内边距 4px 8px 0 8px、11px 常规字重、8px 图文间距。
-                    className="elves-focus-ring flex min-h-[36px] w-full cursor-pointer select-none [-webkit-user-select:none] items-center justify-between gap-2 rounded-[var(--radius-control,8px)] border-0 bg-transparent px-2 pt-1 pb-0 text-left text-[length:var(--menu-description-font-size,11px)] font-normal text-muted hover:text-muted"
+                    className="elves-focus-ring flex min-h-[36px] w-full cursor-pointer select-none [-webkit-user-select:none] items-center justify-between gap-2 rounded-[var(--radius-control,8px)] border-0 bg-transparent px-2 pt-1 pb-0 text-left text-[length:var(--menu-description-font-size,11px)] font-normal text-muted"
                   >
                     {renderSectionRow ? (
                       renderSectionRow(item as FlattenedSidebarSectionRow, context)
@@ -766,7 +766,8 @@ export function VirtualizedSidebarList({
                   onKeyDown={event => handleRowKeyDown(event, virtualRow.index, item)}
                   className={cn(
                     // 对齐 6072e9be6 layout.css:267：项目行固定 32px 高、左 8px 右 0（行尾 34px 槽位与下方会话行对齐）、12px/20px 常规字重。
-                    "elves-focus-ring flex h-[32px] min-h-[32px] w-full cursor-pointer select-none [-webkit-user-select:none] items-center justify-between gap-2 rounded-[var(--radius-control,8px)] border-0 bg-transparent py-0 pl-2 pr-0 text-left text-[length:var(--control-font-size-sm,12px)] font-normal leading-[20px] text-fg hover:bg-[var(--sidebar-row-highlight,var(--hover))]",
+                    // 用户要求（2026-12-21）：去除项目行悬停底色变化，仅保留光标、选中态及行尾「…」悬停显隐。
+                    "elves-focus-ring flex h-[32px] min-h-[32px] w-full cursor-pointer select-none [-webkit-user-select:none] items-center justify-between gap-2 rounded-[var(--radius-control,8px)] border-0 bg-transparent py-0 pl-2 pr-0 text-left text-[length:var(--control-font-size-sm,12px)] font-normal leading-[20px] text-fg",
                     isSelected && "bg-[var(--sidebar-row-highlight,var(--hover))]",
                   )}
                 >
@@ -823,7 +824,7 @@ export function VirtualizedSidebarList({
                   onFocus={() => setFocusedKey(item.key)}
                   onClick={() => onExpandProjectLimit?.(item.projectId, item.totalCount)}
                   onKeyDown={event => handleRowKeyDown(event, virtualRow.index, item)}
-                  className="load-more project-load-more elves-focus-ring m-0 block w-full cursor-pointer select-none [-webkit-user-select:none] rounded-[var(--radius-control,8px)] border-0 bg-transparent py-1 pr-2 pl-8 text-left text-[0.85714rem] font-normal leading-normal text-muted hover:text-fg max-[760px]:min-h-[40px] [@media(hover:none)]:min-h-[40px]"
+                  className="load-more project-load-more elves-focus-ring m-0 block w-full cursor-pointer select-none [-webkit-user-select:none] rounded-[var(--radius-control,8px)] border-0 bg-transparent py-1 pr-2 pl-8 text-left text-[0.85714rem] font-normal leading-normal text-muted max-[760px]:min-h-[40px] [@media(hover:none)]:min-h-[40px]"
                 >
                   查看更多
                 </button>
@@ -863,7 +864,8 @@ export function VirtualizedSidebarList({
                 onKeyDown={event => handleRowKeyDown(event, virtualRow.index, item)}
                 className={cn(
                   // 用户要求选中会话时标题不额外加粗，字号统一使用 --control-font-size-md；对齐旧基线 layout.css:234,270（32px 行高、line-height 24px、子会话左缩进 32px，右侧 34px/42px 操作槽贴齐行尾）。
-                  "elves-focus-ring flex h-[32px] min-h-[32px] w-full cursor-pointer select-none [-webkit-user-select:none] items-center justify-between gap-2 rounded-[var(--radius-control,8px)] border-0 bg-transparent py-0 pr-0 text-left text-[length:var(--control-font-size-md,13px)] leading-[24px] text-fg hover:bg-[var(--sidebar-row-highlight,var(--hover))]",
+                  // 用户要求（2026-12-21）：去除会话行悬停底色变化，仅保留光标、选中态及行尾「…」悬停显隐。
+                  "elves-focus-ring flex h-[32px] min-h-[32px] w-full cursor-pointer select-none [-webkit-user-select:none] items-center justify-between gap-2 rounded-[var(--radius-control,8px)] border-0 bg-transparent py-0 pr-0 text-left text-[length:var(--control-font-size-md,13px)] leading-[24px] text-fg",
                   item.depth === 1 ? "pl-[32px]" : "pl-[8px]",
                   isSelected && "bg-[var(--sidebar-row-highlight,var(--hover))]",
                 )}

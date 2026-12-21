@@ -138,7 +138,8 @@ const FS_SM = "text-[length:var(--control-font-size-sm,12px)]";
 const FS_XS = "text-[length:var(--menu-description-font-size,11px)]";
 const PILL_ON =
   "border-[color-mix(in_srgb,var(--accent-solid)_52%,var(--line))] bg-[color-mix(in_srgb,var(--accent-solid)_12%,var(--composer-bg,var(--bg)))] text-fg";
-const PILL_OFF = "border-line bg-composer text-fg-secondary hover:enabled:bg-composer-hover";
+// 用户要求（2026-12-21）：去除状态胶囊 hover 底色变化，仅保留光标与选中/禁用态。
+const PILL_OFF = "border-line bg-composer text-fg-secondary";
 // 按 v0.1.3 基线还原（UIP-0265 手机连带，style.css:4720-4721）：手机端纯图标实例胶囊高 30px、左右内边距 8px、图文间距 5px（与 14px 勾选框 + 15px 图标自然宽 52px）。
 const PILL_CLS =
   "elves-focus-ring inline-flex h-[30px] shrink-0 items-center justify-center gap-[5px] rounded-[var(--radius-control,8px)] px-2 cursor-pointer select-none touch-manipulation transition-[background-color,border-color,color] duration-150 disabled:opacity-45 disabled:cursor-not-allowed";
@@ -768,7 +769,7 @@ function MatrixDesktopTable({ view }: { view: MatrixViewProps }) {
                   >
                     <div
                       className={cn(
-                        "inline-flex h-5 max-w-full cursor-default items-center justify-center gap-1 rounded-[6px] px-[5px] leading-none transition-[background-color] duration-[var(--duration-control,150ms)] [@media(hover:hover)_and_(pointer:fine)]:hover:bg-hover",
+                        "inline-flex h-5 max-w-full cursor-default items-center justify-center gap-1 rounded-[6px] px-[5px] leading-none",
                         FS_SM,
                         !inst.available && "opacity-[0.58]",
                       )}
@@ -787,8 +788,9 @@ function MatrixDesktopTable({ view }: { view: MatrixViewProps }) {
         </thead>
         <tbody>
           {rows.map(row => (
-            <tr key={row.item.id} className="group hover:bg-hover/50">
-              <td data-matrix-sticky="left" className={cn("sticky left-0 z-[2] bg-card px-4 py-[11px] align-middle group-hover:bg-hover/50", TD_LINE)}>
+            // 用户要求（2026-12-21）：去除扩展矩阵表格行及左右固定列 hover 底色变化。
+            <tr key={row.item.id} className="group">
+              <td data-matrix-sticky="left" className={cn("sticky left-0 z-[2] bg-card px-4 py-[11px] align-middle", TD_LINE)}>
                 <RowTitle row={row} view={view} isMobile={false} />
               </td>
               {instances.map(inst => {
@@ -814,10 +816,7 @@ function MatrixDesktopTable({ view }: { view: MatrixViewProps }) {
                 );
               })}
               {showActions ? (
-                <td
-                  data-matrix-sticky="right"
-                  className={cn("sticky right-0 z-[2] bg-card px-3 py-1.5 text-right align-middle group-hover:bg-hover/50", TD_LINE)}
-                >
+                <td data-matrix-sticky="right" className={cn("sticky right-0 z-[2] bg-card px-3 py-1.5 text-right align-middle", TD_LINE)}>
                   <RowActions row={row} view={view} />
                 </td>
               ) : null}

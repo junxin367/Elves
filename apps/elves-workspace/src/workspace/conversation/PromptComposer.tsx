@@ -227,7 +227,8 @@ function ComposerToolbarRow(toolbar: ComposerToolbarRowProps) {
             className={cn(
               // 按 v0.1.3 基线还原（UIP-0193 / UIP-0194，baseline-src style.css:513,997,1446,1886）：发送主按钮 font-size 22px / line-height 1（计算值 22px），移除 Tailwind transition 覆写以沿用全局 button 0.15s ease（background-color, border-color, opacity）过渡（桌面与手机共用）。
               "send-button inline-grid h-7 w-7 shrink-0 cursor-pointer place-items-center rounded-full border-0 p-0 text-[22px] leading-none",
-              "bg-primary-bg text-primary-fg hover:enabled:bg-primary-hover active:enabled:bg-primary-active",
+              // 用户要求（2026-12-21）：去除发送/停止圆形按钮 hover 变色，仅保留光标及按下态 --primary-active；仍严禁使用自定义按钮色。
+              "bg-primary-bg text-primary-fg active:enabled:bg-primary-active",
               "focus-visible:outline focus-visible:outline-1 focus-visible:outline-focus-ring focus-visible:outline-offset-2",
               "[:root[data-input-modality=pointer]_&]:focus-visible:outline-none",
               "select-none [-webkit-user-select:none]",

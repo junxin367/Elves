@@ -874,7 +874,7 @@ export function Select<T extends string = string>({
             width === "full" && "w-full",
             width === "auto" && "w-auto",
             triggerSizeClasses[size],
-            "hover:not-disabled:bg-composer-hover",
+            // 用户要求（2026-12-21）：去除 Select 触发器 hover 视觉变化，仅保留下拉选项悬停与展开/焦点/无效/禁用态。
             // DESIGN.md 第 42.1 / 42.2 条：展开态统一采用单圈 1px 内描边；键盘焦点由 .elves-focus-ring 按输入模态统一治理
             "aria-[expanded=true]:outline aria-[expanded=true]:outline-1 aria-[expanded=true]:-outline-offset-1 aria-[expanded=true]:outline-focus-ring aria-[expanded=true]:border-transparent aria-[expanded=true]:bg-composer-hover",
             invalid && "border-danger aria-[expanded=true]:outline-danger",
@@ -885,14 +885,14 @@ export function Select<T extends string = string>({
             "min-h-[30px] rounded-full border border-transparent bg-transparent px-[10px] py-[3px]",
             "text-left text-[length:var(--control-font-size-md,13px)] font-normal leading-[1.3] text-fg",
             "whitespace-nowrap cursor-pointer select-none touch-manipulation",
-            "hover:not-disabled:bg-hover aria-[expanded=true]:bg-hover",
+            "aria-[expanded=true]:bg-hover",
           ],
           triggerVariant === "toolbar-ghost" && [
             "inline-flex min-w-0 max-w-full shrink-0 items-center justify-center gap-[5px]",
             "min-h-[30px] rounded-[7px] border-0 bg-transparent px-[6px] py-[4px]",
             "text-left text-[length:var(--control-font-size-md,13px)] font-normal leading-[1.3] text-muted",
             "whitespace-nowrap cursor-pointer select-none touch-manipulation",
-            "hover:not-disabled:bg-composer-hover hover:not-disabled:text-fg aria-[expanded=true]:bg-composer-hover aria-[expanded=true]:text-fg",
+            "aria-[expanded=true]:bg-composer-hover aria-[expanded=true]:text-fg",
           ],
           "disabled:opacity-45 disabled:cursor-not-allowed",
           className,

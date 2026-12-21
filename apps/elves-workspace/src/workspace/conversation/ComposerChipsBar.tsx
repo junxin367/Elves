@@ -147,7 +147,8 @@ function TopQuotePill({
         className={cn(
           "quote-pill inline-flex min-h-[28px] max-w-[min(100%,220px)] shrink-0 items-center rounded-[8px] border border-line",
           "bg-[color-mix(in_srgb,var(--text)_4%,var(--composer-bg,var(--side)))] text-[length:var(--control-font-size-sm,12px)] leading-[1.35] text-fg",
-          "transition-[border-color,background-color] duration-120 hover:border-[color-mix(in_srgb,var(--text)_24%,var(--line))] hover:bg-[color-mix(in_srgb,var(--text)_7%,var(--composer-bg,var(--side)))]",
+          // 用户要求（2026-12-21）：去除引用胶囊及移除按钮 hover 视觉变化，仅保留光标与展开预览态。
+          "transition-[border-color,background-color] duration-120",
           "max-[760px]:min-h-[32px] max-[760px]:max-w-[min(100%,140px)] motion-reduce:transition-none",
         )}
       >
@@ -201,7 +202,7 @@ function TopQuotePill({
                 onRemoveQuote(quote.id);
               }
             }}
-            className="quote-pill-rm elves-focus-ring relative inline-flex min-h-[26px] w-6 shrink-0 cursor-pointer items-center justify-center rounded-r-[7px] border-0 border-l border-[color-mix(in_srgb,var(--line)_65%,transparent)] bg-transparent p-0 text-muted hover:bg-hover hover:text-fg disabled:cursor-not-allowed disabled:opacity-40 max-[760px]:min-h-[32px] max-[760px]:w-8"
+            className="quote-pill-rm elves-focus-ring relative inline-flex min-h-[26px] w-6 shrink-0 cursor-pointer items-center justify-center rounded-r-[7px] border-0 border-l border-[color-mix(in_srgb,var(--line)_65%,transparent)] bg-transparent p-0 text-muted disabled:cursor-not-allowed disabled:opacity-40 max-[760px]:min-h-[32px] max-[760px]:w-8"
           >
             <Icon name="close" size={12} />
           </button>

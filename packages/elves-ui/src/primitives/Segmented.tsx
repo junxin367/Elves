@@ -144,7 +144,7 @@ export function Segmented<T extends string = string>({
                 size === "sm"
                   ? "h-[22px] rounded-[4px] px-2 text-[length:var(--menu-description-font-size,11px)]"
                   : "h-7 rounded-[6px] px-2.5 text-[length:var(--control-font-size-sm,12px)]",
-                !selected && !itemDisabled && "hover:bg-[color-mix(in_srgb,var(--text)_4%,transparent)] hover:text-fg",
+                // 用户要求（2026-12-21）：去除 Segmented 未选项 hover 视觉变化，仅保留光标与选中/焦点/禁用态。
                 selected && "bg-control text-fg shadow-[0_1px_2px_rgba(0,0,0,0.18),inset_0_0_0_1px_color-mix(in_srgb,var(--text)_8%,transparent)]",
                 "disabled:opacity-45 disabled:cursor-not-allowed",
               )}

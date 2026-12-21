@@ -28,7 +28,7 @@ export function Checkbox({ checked, indeterminate = false, className, ref, ...pr
         "border-[color-mix(in_srgb,var(--line)_75%,var(--muted))] bg-composer text-on-accent",
         "cursor-pointer select-none touch-manipulation align-middle",
         "transition-[background-color,border-color,opacity] duration-[var(--duration-control-color,var(--duration-control,150ms))] motion-reduce:transition-none",
-        "hover:not-data-[disabled]:border-fg-secondary",
+        // 用户要求（2026-12-21）：去除 Checkbox hover 边框变色，仅保留光标与选中/半选/焦点/禁用态。
         "data-[checked]:border-accent-solid data-[checked]:bg-accent-solid",
         "data-[indeterminate]:border-accent-solid data-[indeterminate]:bg-accent-solid",
         "data-[disabled]:opacity-45 data-[disabled]:cursor-not-allowed",

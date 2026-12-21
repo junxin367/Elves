@@ -361,7 +361,8 @@ function CommandGroupBlock({
               aria-label={historyLoadBtnState.ariaLabel}
               disabled={historyLoadBtnState.disabled}
               onClick={() => void onLoadTurnHistory?.(historyLoad.turnId, historyLoad.cursor)}
-              className="history-load elves-focus-ring mb-1 w-fit cursor-pointer rounded-[6px] border border-line bg-transparent px-2.5 py-1 text-[length:var(--control-font-size-sm,12px)] text-muted select-none hover:bg-hover hover:text-fg disabled:cursor-not-allowed disabled:opacity-55"
+              // 用户要求（2026-12-21）：去除「加载更早」按钮 hover 视觉变化，仅保留光标与焦点/禁用态。
+              className="history-load elves-focus-ring mb-1 w-fit cursor-pointer rounded-[6px] border border-line bg-transparent px-2.5 py-1 text-[length:var(--control-font-size-sm,12px)] text-muted select-none disabled:cursor-not-allowed disabled:opacity-55"
             >
               {historyLoadBtnState.text}
             </button>

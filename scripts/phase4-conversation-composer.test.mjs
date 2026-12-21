@@ -540,7 +540,7 @@ test("源码合规守卫：核心对话目录满足全部规范与零违规边�
   assert.match(composerSource, /h-7 w-7[\s\S]*rounded-full|w-7 h-7[\s\S]*rounded-full/, "发送/停止按钮必须为固定 28px 圆形");
   // T-D8 真 Bug 守卫：发送/停止按钮必须保持原中性色（bg-primary-bg text-primary-fg），绝不受自定义按钮颜色 bg-button-bg 影响
   assert.match(composerSource, /bg-primary-bg text-primary-fg/, "T-D8：发送/停止按钮必须使用中性主色 bg-primary-bg text-primary-fg");
-  assert.match(composerSource, /hover:enabled:bg-primary-hover/, "T-D8：发送/停止按钮悬停必须使用 --primary-hover");
+  assert.doesNotMatch(composerSource, /hover:enabled:bg-primary-hover/, "用户要求（2026-12-21）：发送/停止按钮去除悬停变色，仅保留光标与按下态");
   assert.match(composerSource, /active:enabled:bg-primary-active/, "T-D8：发送/停止按钮按下必须使用 --primary-active");
   assert.equal(composerSource.includes("bg-button-bg"), false, "T-D8：发送/停止按钮严禁使用受自定义按钮颜色影响的 bg-button-bg");
   assert.equal(composerSource.includes("bg-danger-solid"), false, "T-D8：停止按钮须保留中性色，严禁错用 bg-danger-solid");

@@ -19,35 +19,28 @@ export const buttonVariants = cva(
     "select-none touch-manipulation cursor-pointer",
     "[&_svg]:shrink-0",
   ],
+  // 用户要求（2026-12-21）：除菜单/弹层/弹窗/Toast/Badge 外移除组件 hover 视觉变化，仅保留光标及 Active/Focus/Selected/Disabled 状态。
   {
     variants: {
       variant: {
         primary: [
           "bg-button-bg text-button-fg border-[var(--surface-button-outline,var(--button-outline,transparent))]",
-          "hover:enabled:bg-button-hover active:enabled:bg-button-active",
-          "disabled:hover:bg-button-bg disabled:active:bg-button-bg disabled:border-[var(--surface-button-outline,var(--button-outline,transparent))]",
+          "active:enabled:bg-button-active",
+          "disabled:active:bg-button-bg disabled:border-[var(--surface-button-outline,var(--button-outline,transparent))]",
         ],
-        secondary: ["bg-control text-fg border-line", "hover:enabled:bg-control-hover active:enabled:bg-hover"],
-        accent: [
-          "bg-accent-solid text-on-accent border-accent-solid",
-          "hover:enabled:bg-accent-solid-hover active:enabled:bg-accent-solid-active",
-          "disabled:hover:bg-accent-solid disabled:active:bg-accent-solid",
-        ],
-        danger: [
-          "bg-danger-solid text-on-danger-solid border-danger-solid",
-          "hover:enabled:bg-danger-solid-hover active:enabled:bg-danger-solid-active",
-          "disabled:hover:bg-danger-solid disabled:active:bg-danger-solid",
-        ],
+        secondary: ["bg-control text-fg border-line", "active:enabled:bg-hover"],
+        accent: ["bg-accent-solid text-on-accent border-accent-solid", "active:enabled:bg-accent-solid-active", "disabled:active:bg-accent-solid"],
+        danger: ["bg-danger-solid text-on-danger-solid border-danger-solid", "active:enabled:bg-danger-solid-active", "disabled:active:bg-danger-solid"],
         "danger-soft": [
           "border-[color-mix(in_srgb,var(--danger)_45%,transparent)] bg-[color-mix(in_srgb,var(--danger)_12%,transparent)] text-danger",
-          "hover:enabled:bg-[color-mix(in_srgb,var(--danger)_20%,transparent)] active:enabled:bg-[color-mix(in_srgb,var(--danger)_26%,transparent)]",
-          "disabled:hover:bg-[color-mix(in_srgb,var(--danger)_12%,transparent)] disabled:active:bg-[color-mix(in_srgb,var(--danger)_12%,transparent)]",
+          "active:enabled:bg-[color-mix(in_srgb,var(--danger)_26%,transparent)]",
+          "disabled:active:bg-[color-mix(in_srgb,var(--danger)_12%,transparent)]",
         ],
-        ghost: ["bg-transparent text-fg border-transparent", "hover:enabled:bg-hover active:enabled:bg-hover"],
+        ghost: ["bg-transparent text-fg border-transparent", "active:enabled:bg-hover"],
         // 用户要求（2026-12-18，对齐 6072e9be6 shared-ui.css:26、tokens.css:142 与 conversation.css:4）：
         // Harness 纯图标及透明行内按钮悬停/按压保持透明无灰底，仅按需改变前景色并在按压时降透至 0.65，不继承 ghost 的 hover:bg-hover。
         plain: ["bg-transparent text-fg border-transparent", "active:enabled:opacity-65"],
-        text: ["bg-transparent text-fg border-transparent", "hover:enabled:bg-control-hover active:enabled:bg-hover"],
+        text: ["bg-transparent text-fg border-transparent", "active:enabled:bg-hover"],
       },
       size: {
         sm: "h-8 min-h-8 min-w-[48px] text-[length:var(--control-font-size-sm,12px)]",

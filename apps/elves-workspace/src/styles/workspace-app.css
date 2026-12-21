@@ -556,10 +556,7 @@
   background: var(--appearance-card-bg);
 }
 
-:root[data-has-background="true"] [data-extension-matrix-scroll="true"][data-scroll-left-stuck="true"] tr:hover td[data-matrix-sticky="left"],
-:root[data-has-background="true"] [data-extension-matrix-scroll="true"][data-scroll-right-stuck="true"] tr:hover td[data-matrix-sticky="right"] {
-  background: color-mix(in srgb, var(--appearance-card-bg), var(--text) 4%);
-}
+/* 用户要求（2026-12-21）：扩展矩阵表格行及左右固定列不再响应悬停变色，故移除原 tr:hover 固定列叠色规则。 */
 
 /* 远程会话程序下载（totalBytes 未知时）的不确定进度条平滑滑动动画，遵守减少动态效果 */
 @keyframes elves-download-slide {

@@ -54,7 +54,7 @@ export function Switch({
         "border-[color-mix(in_srgb,var(--line)_82%,var(--muted))] bg-composer",
         "cursor-pointer select-none touch-manipulation align-middle",
         "transition-[background-color,border-color,opacity] duration-[var(--duration-control-color,var(--duration-control,150ms))] motion-reduce:transition-none",
-        "hover:not-data-[disabled]:border-muted",
+        // 用户要求（2026-12-21）：去除 Switch hover 边框变色，仅保留光标与开启/半选/加载/禁用态。
         "data-[checked]:border-accent-solid data-[checked]:bg-accent-solid",
         isMixed && "border-[color-mix(in_srgb,var(--line)_75%,var(--muted))] bg-control-hover",
         "data-[disabled]:opacity-45 data-[disabled]:cursor-not-allowed",

@@ -338,7 +338,7 @@ function TimeUnitSelect({
           "elves-focus-ring inline-flex h-8 min-h-8 w-[72px] min-w-[64px] shrink-0 items-center justify-between gap-1",
           "rounded-[var(--radius-control,8px)] border border-line bg-composer px-2 py-0 text-left text-fg",
           "text-[length:var(--control-font-size-sm,12px)] leading-[1.2] tabular-nums whitespace-nowrap select-none cursor-pointer",
-          "transition-[background-color,border-color] duration-[var(--duration-control-color,var(--duration-control,150ms))] hover:bg-composer-hover",
+          "transition-[background-color,border-color] duration-[var(--duration-control-color,var(--duration-control,150ms))]",
           "data-[popup-open]:outline data-[popup-open]:outline-1 data-[popup-open]:-outline-offset-1 data-[popup-open]:outline-focus-ring data-[popup-open]:border-transparent data-[popup-open]:bg-composer-hover",
         )}
       >
@@ -407,7 +407,7 @@ function isRangeOutOfBounds(startMs: number | null, endMs: number | null, minMs?
 const presetItemClass = cn(
   "elves-focus-ring flex min-h-8 w-full items-center rounded-[var(--radius-control,8px)] border-0 bg-transparent px-2 py-[5px]",
   "text-left text-[length:var(--control-font-size-md,13px)] leading-[1.3] text-fg whitespace-nowrap select-none cursor-pointer",
-  "hover:enabled:bg-control-hover disabled:opacity-35 disabled:cursor-not-allowed",
+  "disabled:opacity-35 disabled:cursor-not-allowed",
   "max-[760px]:min-h-[26px] max-[760px]:w-auto max-[760px]:border max-[760px]:border-line max-[760px]:bg-bg max-[760px]:py-0 max-[760px]:text-[length:var(--control-font-size-sm,12px)]",
 );
 
@@ -558,7 +558,7 @@ function DateTimeCalendarPanel({
           type="button"
           aria-label="上个月"
           onClick={() => onStepMonth(-1)}
-          className="elves-focus-ring inline-grid h-[30px] w-[30px] place-items-center rounded-[6px] border-0 bg-transparent p-0 text-muted cursor-pointer select-none hover:bg-control-hover hover:text-fg"
+          className="elves-focus-ring inline-grid h-[30px] w-[30px] place-items-center rounded-[6px] border-0 bg-transparent p-0 text-muted cursor-pointer select-none"
         >
           <ChevronIcon direction="left" />
         </button>
@@ -569,7 +569,7 @@ function DateTimeCalendarPanel({
           type="button"
           aria-label="下个月"
           onClick={() => onStepMonth(1)}
-          className="elves-focus-ring inline-grid h-[30px] w-[30px] place-items-center rounded-[6px] border-0 bg-transparent p-0 text-muted cursor-pointer select-none hover:bg-control-hover hover:text-fg"
+          className="elves-focus-ring inline-grid h-[30px] w-[30px] place-items-center rounded-[6px] border-0 bg-transparent p-0 text-muted cursor-pointer select-none"
         >
           <ChevronIcon direction="right" />
         </button>
@@ -625,10 +625,9 @@ function DateTimeCalendarPanel({
                         "elves-focus-ring inline-flex h-[28px] w-full max-w-[38px] min-w-0 items-center justify-center rounded-[6px] border-0 bg-transparent p-0",
                         "text-[length:var(--control-font-size-sm,12px)] leading-none text-fg select-none cursor-pointer",
                         cell.outside && !isSelected && "text-muted opacity-55",
-                        !isSelected && allowed && "hover:bg-control-hover",
                         isToday && !isSelected && "font-semibold shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--focus-ring)_65%,transparent)]",
                         isInRange && !isSelected && "bg-[color-mix(in_srgb,var(--accent-solid,var(--focus-ring))_16%,transparent)] text-fg",
-                        isSelected && "bg-button-bg text-button-fg font-semibold opacity-100 hover:bg-button-hover",
+                        isSelected && "bg-button-bg text-button-fg font-semibold opacity-100",
                         !allowed && "opacity-28 cursor-not-allowed",
                       )}
                     >
@@ -825,7 +824,7 @@ function DateTimeTrigger({
           "relative inline-flex w-full min-w-[60px] max-w-full items-center",
           "rounded-[var(--radius-control,8px)] border bg-composer text-fg font-sans leading-[1.2] tabular-nums",
           "transition-[background-color,border-color,opacity] duration-[var(--duration-control-color,var(--duration-control,150ms))]",
-          !disabled && !triggerActiveRing && "hover:bg-composer-hover",
+          // 用户要求（2026-12-21）：去除 DateTimePicker 触发器及内部控件 hover 视觉变化，仅保留光标与展开/选中/禁用态。
           disabled && "opacity-45 cursor-not-allowed",
           triggerSizeClasses[size],
           triggerOutlineClass,
@@ -866,7 +865,7 @@ function DateTimeTrigger({
           className={cn(
             "elves-focus-ring relative inline-flex h-full min-w-8 shrink-0 items-center justify-center py-0 pl-2",
             "border-0 bg-transparent text-muted cursor-pointer select-none touch-manipulation",
-            "transition-[color,opacity] duration-150 hover:enabled:text-fg active:enabled:opacity-70",
+            "transition-[color,opacity] duration-150 active:enabled:opacity-70",
             isOpen && "text-fg",
             "disabled:cursor-not-allowed",
           )}
@@ -896,7 +895,6 @@ function DateTimeTrigger({
           "elves-focus-ring relative inline-flex w-full min-w-[60px] max-w-full items-center justify-between gap-[var(--ui-select-gap,8px)]",
           "rounded-[var(--radius-control,8px)] border bg-composer py-0 text-left text-fg font-sans leading-[1.2] tabular-nums whitespace-nowrap",
           "select-none touch-manipulation cursor-pointer transition-[background-color,border-color,opacity] duration-[var(--duration-control-color,var(--duration-control,150ms))]",
-          !disabled && !isOpen && "hover:bg-composer-hover",
           isOpen && "bg-composer-hover",
           disabled && "opacity-45 cursor-not-allowed",
           triggerSizeClasses[size],

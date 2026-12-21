@@ -159,7 +159,8 @@ export function ThemeModeCards({ bridge, appearanceState, onAppearanceUpdated, c
                     // 按 v0.1.3 基线还原（UIP-0026 / UIP-0281 / UIP-0302 / UIP-0463）：继承 motion-overlays.css 全局 button 0.15s ease 过渡，补齐按钮 line-height: 1.5（14px 下 21px）与下方 0.71429rem 标签（10px×1.2=12px），桌面总高恢复 71px、14px 根字号下 393px 手机端逐条样式对齐 style.css:3815-3822,4110-4112（实测 57×58.33px）
                     "elves-focus-ring appearance-none m-0 flex min-w-0 flex-col items-center gap-[5px] rounded-[10px] border p-1 leading-[1.5] max-[760px]:flex-1",
                     "bg-transparent font-sans cursor-pointer select-none touch-manipulation",
-                    pressed ? "border-focus-ring text-fg" : "border-transparent text-muted hover:bg-hover/60 hover:text-fg",
+                    // 用户要求（2026-12-21）：去除主题模式卡片 hover 视觉变化，仅保留光标与选中边框/文字态。
+                    pressed ? "border-focus-ring text-fg" : "border-transparent text-muted",
                   )}
                 >
                   <span

@@ -7428,7 +7428,7 @@ test("文件页与变更页搜索框关闭未聚焦悬停高亮，其他 SearchI
     (...args) => twMerge(clsx(args)),
   );
   const defaultHtml = renderToStaticMarkup(createElement(SearchInput, { "aria-label": "默认搜索" }));
-  assert.match(defaultHtml, /hover:not-focus-within:bg-composer-hover/, "SearchInput 默认须保留悬停高亮类名");
+  assert.doesNotMatch(defaultHtml, /hover:not-focus-within:bg-composer-hover/, "用户要求（2026-12-21）SearchInput 不得输出悬停高亮类名");
   const flatHtml = renderToStaticMarkup(createElement(SearchInput, { "aria-label": "文件搜索", hoverHighlight: false, className: "bg-side" }));
   assert.doesNotMatch(flatHtml, /hover:not-focus-within:bg-composer-hover/, "hoverHighlight={false} 时不得输出悬停高亮类名");
   assert.match(flatHtml, /\bbg-side\b/, "hoverHighlight={false} 时须保留传入的常态 bg-side");
