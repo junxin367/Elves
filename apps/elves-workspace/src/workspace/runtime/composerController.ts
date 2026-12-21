@@ -1949,6 +1949,28 @@ class ComposerControllerRuntime {
     // AGENTS.md 远程发送铁律：仅确认入队绝不插正文；仅成功直发回执录入已确认防消失池
     // 按 6072e9be6 恢复（LP-0207 / C2-0666）：同步写入完整 content（图片 dataUrl / 技能 / 文件提及），原生空正文接替不闪空。
     if (!opts.isQueued && threadId) {
+      const turns = this.deps.liveStore.getState().byThreadId[threadId]?.turns ?? [];
+      const existingTurnIndex = opts.turnId ? turns.findIndex(turn => turn.id === opts.turnId) : -1;
+      let previousTurnId: string | null = null;
+      let turnIndex = turns.length;
+      let itemIndex = 0;
+      if (existingTurnIndex >= 0) {
+        const existingTurn = turns[existingTurnIndex]!;
+        previousTurnId = existingTurnIndex > 0 ? (turns[existingTurnIndex - 1]?.id ?? null) : null;
+        turnIndex = existingTurnIndex;
+        const hasFormalUserMessage = existingTurn.items.some(item => item?.type === "userMessage" && item?.pendingSteering !== true);
+        if (hasFormalUserMessage) {
+          let insertAt = existingTurn.items.length;
+          while (insertAt > 0 && existingTurn.items[insertAt - 1]?.pendingSteering === true) insertAt -= 1;
+          itemIndex = insertAt;
+        } else {
+          itemIndex = 0;
+        }
+      } else {
+        previousTurnId = turns.at(-1)?.id ?? null;
+        turnIndex = turns.length;
+        itemIndex = 0;
+      }
       const rec = {
         clientMessageId,
         threadId,
@@ -1956,6 +1978,9 @@ class ComposerControllerRuntime {
         messageId: opts.messageId ?? null,
         status: "confirmed" as const,
         text: opts.text,
+        previousTurnId,
+        turnIndex,
+        itemIndex,
         ...(opts.content && opts.content.length > 0 ? { content: opts.content } : {}),
       };
       store.recordConfirmedMessage(ownerKey, rec, authEpoch);

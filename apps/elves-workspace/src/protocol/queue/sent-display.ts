@@ -356,7 +356,9 @@ export function withSentMessageDisplays(
       displayed.splice(index, 0, turn);
     }
     const next: any = turn.items.findIndex((item: any) => item.id === record.nextItemId);
-    turn.items.splice(next >= 0 ? next : Math.min(record.itemIndex ?? turn.items.length, turn.items.length), 0, record.item);
+    const hasFormalUserMessage = turn.items.some((item: any) => item?.type === "userMessage" && item?.pendingSteering !== true);
+    const fallbackItemIndex = record.itemIndex ?? (!hasFormalUserMessage && record.item?.type === "userMessage" ? 0 : turn.items.length);
+    turn.items.splice(next >= 0 ? next : Math.min(fallbackItemIndex, turn.items.length), 0, record.item);
   }
   return displayed;
 }

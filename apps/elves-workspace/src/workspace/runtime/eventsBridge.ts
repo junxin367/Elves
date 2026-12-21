@@ -5,7 +5,7 @@
 
 import { replaceApprovalRequests } from "../../protocol/approval-state";
 import { setPendingPassiveReadThreadId } from "../../protocol/conversation/event-sync";
-import { completedItem } from "../../protocol/conversation/history-state";
+import { completedItem, normalizeDisplayedTurnItems, normalizeDisplayedUserMessage } from "../../protocol/conversation/history-state";
 import { applyAgyAskQuestionDedupe } from "../../protocol/conversation/live-ingest";
 import { acceptedSendItem } from "../../protocol/conversation/pending-state";
 import { applySideIdleReleasedToThread, applyThreadSettingsUpdate, visibleQueueMessageKey } from "../../protocol/conversation/session-model";
@@ -359,8 +359,15 @@ function dedupAgyAskQuestionItemsOnCompleted(items: readonly ThreadTurnItem[]): 
   });
 }
 
-// 按 6072e9be6 恢复（LP-0301 / LP-0236）：旧位置 assets/harness/features/conversation/live-ingest.js:66-152 & 09-claude-codex-history-models.case.mjs:4687
-// 统一经 mergeItemProjection 合并条目，阻止无 agentThreadId 或迟到 item/started 回退已核对终态，同时允许同 ID item/updated 续跑唤醒；
+function pendingSteeringInsertIndex(items: readonly ThreadTurnItem[]): number {
+  let index = items.length;
+  while (index > 0 && items[index - 1]?.pendingSteering === true) index -= 1;
+  return index;
+}
+
+// 按 6072e9be6 恢复（LP-0301 / LP-0236 / UI-024）：旧位置 assets/harness/features/conversation/live-ingest.js:66-177
+// 统一经 normalizeDisplayedUserMessage 与 mergeItemProjection 合并条目，维护双层引导分区单调不变式，
+// 阻止无 agentThreadId 或迟到 item/started 回退已核对终态，同时允许同 ID item/updated 续跑唤醒；
 // 并经 applyAgyAskQuestionDedupe 对 Antigravity 问答实时事件按题干双向精准去重（原位替换保序、反序忽略迟到 fallback、不误删不同题目）。
 function upsertTurnItem(
   existingTurns: readonly ThreadTurnRecord[],
@@ -371,12 +378,14 @@ function upsertTurnItem(
 ): ThreadTurnRecord | null {
   const currentTurn = getOrCreateTurn(existingTurns, turnId);
   const items = [...currentTurn.items];
+  const normalizedIncoming = normalizeDisplayedUserMessage(incoming) as ThreadTurnItem;
   const nextItem: ThreadTurnItem = {
-    ...incoming,
+    ...normalizedIncoming,
     ...compactRecord({
-      status: incoming.status ?? (method === "item/completed" ? "completed" : method === "item/started" ? "inProgress" : undefined),
+      status: normalizedIncoming.status ?? (method === "item/completed" ? "completed" : method === "item/started" ? "inProgress" : undefined),
       remoteItemCompleted: method === "item/completed" ? true : undefined,
-      completed: incoming.type === "contextCompaction" && (method === "item/started" || method === "item/completed") ? method === "item/completed" : undefined,
+      completed:
+        normalizedIncoming.type === "contextCompaction" && (method === "item/started" || method === "item/completed") ? method === "item/completed" : undefined,
       startedAtMs: asOptionalNumber(params.startedAtMs),
       completedAtMs: asOptionalNumber(params.completedAtMs),
     }),
@@ -406,13 +415,37 @@ function upsertTurnItem(
       nextItem.remotePendingInput !== true &&
       nextItem.remoteConfirmedInput !== true,
   );
-  const mergedItem = (replacingConfirmedPlaceholder ? nextItem : previous ? mergeItemProjection(previous, nextItem) : nextItem) as ThreadTurnItem;
+  let mergedItem = (replacingConfirmedPlaceholder ? nextItem : previous ? mergeItemProjection(previous, nextItem) : nextItem) as ThreadTurnItem;
+  // 双层引导状态机单调不可逆（UI-024）：同一条 userMessage 已晋升进正式时间线后，迟到事件不得将其退回 pendingSteering: true。
+  if (
+    previous?.type === "userMessage" &&
+    previous.remotePendingInput !== true &&
+    previous.remoteConfirmedInput !== true &&
+    previous.pendingSteering !== true &&
+    mergedItem.pendingSteering === true
+  ) {
+    const promoted = { ...mergedItem } as Record<string, unknown>;
+    delete promoted.pendingSteering;
+    mergedItem = promoted as unknown as ThreadTurnItem;
+  }
   const agyDedup = applyAgyAskQuestionDedupe(items, mergedItem, idx);
   if (!agyDedup.skipInsertFallback && !agyDedup.replacedFallbackInPlace) {
     if (agyDedup.index >= 0) {
-      items[agyDedup.index] = mergedItem;
-    } else {
+      if (previous?.pendingSteering === true && mergedItem.pendingSteering !== true) {
+        // 引导消息由底部待生效层晋升为正式时间线项：精确归位到所有正式条目之后、剩余待生效引导之前。
+        items.splice(agyDedup.index, 1);
+        items.splice(pendingSteeringInsertIndex(items), 0, mergedItem);
+      } else {
+        items[agyDedup.index] = mergedItem;
+      }
+    } else if (mergedItem.pendingSteering === true) {
       items.push(mergedItem);
+    } else if (mergedItem.type === "userMessage" && !items.some(entry => entry.type === "userMessage" && entry.pendingSteering !== true)) {
+      // UI-024：本轮首条正式 userMessage 晚于助手推理/回复到达时，必须归位到轮次首位而非插到回复下方。
+      items.splice(0, 0, mergedItem);
+    } else {
+      // 保持双层分区不变式：正式条目始终插在尾部待生效引导之前。
+      items.splice(pendingSteeringInsertIndex(items), 0, mergedItem);
     }
   }
   return { ...currentTurn, items };
@@ -1599,8 +1632,20 @@ class WorkspaceEventsBridgeImpl {
       const nextStatus: ThreadStatusValue = started ? "inProgress" : (terminalStatus as ThreadStatusValue);
       let mergedItems: readonly ThreadTurnItem[];
       if (Array.isArray(turnObj.items)) {
-        const incomingItems = turnObj.items as ThreadTurnItem[];
-        if (!started && existing?.items.length) {
+        const incomingItems = normalizeDisplayedTurnItems(turnObj.items) as ThreadTurnItem[];
+        if (incomingItems.length === 0 && existing?.items.length) {
+          // UI-024：Codex turn/started 与部分 turn/completed 常携带空 items: []，严禁用空数组覆盖已收到的 userMessage / 过程条目。
+          mergedItems = started
+            ? existing.items
+            : dedupAgyAskQuestionItemsOnCompleted(
+                existing.items.map(it => {
+                  if (it?.pendingSteering !== true) return it;
+                  const cleared = { ...it } as Record<string, unknown>;
+                  delete cleared.pendingSteering;
+                  return cleared as unknown as ThreadTurnItem;
+                }),
+              );
+        } else if (!started && existing?.items.length) {
           // 按 6072e9be6 恢复（LP-0301）：旧位置 assets/harness/features/conversation/live-ingest.js:620
           // turn/completed 合并携带项时透传 { fromTurnCompleted: true }，防止父轮结束快照回退已核对终态子代理卡片。
           const prevById = new Map(existing.items.map(it => [it.id, it]));
@@ -1611,6 +1656,21 @@ class WorkspaceEventsBridgeImpl {
           // Codex turn/completed 通过 reconcileConfirmedInputOrder 按有序原生快照纠正乱序/连续/逆序引导项位置，并清理同题 AGY fallback。
           reconcileConfirmedInputOrder({ id: turnId, items: mutableItems }, incomingItems, targetThreadId);
           mergedItems = dedupAgyAskQuestionItemsOnCompleted(mutableItems);
+        } else if (started && existing?.items.length) {
+          const prevById = new Map(existing.items.map(it => [it.id, it]));
+          const incomingIds = new Set(incomingItems.map(it => it.id));
+          const merged = incomingItems.map(it => (it?.id && prevById.has(it.id) ? (mergeItemProjection(prevById.get(it.id), it) as ThreadTurnItem) : it));
+          for (const prev of existing.items) {
+            if (prev?.id && incomingIds.has(prev.id)) continue;
+            if (prev?.type === "userMessage" && prev.pendingSteering !== true && !merged.some(it => it.type === "userMessage" && it.pendingSteering !== true)) {
+              merged.splice(0, 0, prev);
+            } else if (prev?.pendingSteering === true) {
+              merged.push(prev);
+            } else {
+              merged.splice(pendingSteeringInsertIndex(merged), 0, prev);
+            }
+          }
+          mergedItems = merged;
         } else {
           const mutableItems = [...incomingItems];
           if (!started) reconcileConfirmedInputOrder({ id: turnId, items: mutableItems }, incomingItems, targetThreadId);
