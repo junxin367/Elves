@@ -2118,7 +2118,8 @@ class ApprovalControllerRuntime {
       state: "sending",
       authEpoch,
     });
-    store.setActivity(ownerKey, { busy: true, sending: true }, authEpoch);
+    // 使用目标级令牌而非直接覆盖 owner.activities，避免与并发发送/写操作释放互相清零。
+    const releaseActivity = store.beginTargetActivity(ownerKey, buildReceiptTargetKey({ threadId: id }), "send", authEpoch);
     this.recordDiag("remote.steer", { phase: "request" });
     const startedAt = typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : this.deps.now();
     try {
@@ -2199,7 +2200,7 @@ class ApprovalControllerRuntime {
         this.steerMessageIds.delete(receiptId);
         this.steerCompactIds.delete(receiptId);
       }
-      this.deps.receiptStore.getState().setActivity(ownerKey, { busy: false, sending: false }, authEpoch);
+      releaseActivity();
     }
   };
 

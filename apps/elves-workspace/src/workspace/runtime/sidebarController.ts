@@ -35,7 +35,7 @@ import {
   toSharedSidebarMode,
   useSidebarStore,
 } from "../../stores/sidebarStore";
-import { type ThreadLiveStoreHook, type ThreadRecordLike, useThreadLiveStore } from "../../stores/threadLiveStore";
+import { type ThreadLiveStoreHook, type ThreadRecordLike, isThreadSliceActive, useThreadLiveStore } from "../../stores/threadLiveStore";
 import { normalizeUnixTimestampMs } from "../../../../../assets/harness/format.js";
 import {
   type InstanceFilterValue,
@@ -1477,7 +1477,7 @@ class SidebarRuntimeController {
     const activeState = this.options.getActiveThreadState?.();
     const selectedIsTarget = sessionState.selectedThreadId === id;
     const storeBusyOrStopping =
-      (selectedIsTarget && (liveSlice?.status === "inProgress" || mainOwner?.activities.busy === true || mainOwner?.activities.stopping === true)) ||
+      (selectedIsTarget && (isThreadSliceActive(liveSlice) || mainOwner?.activities.busy === true || mainOwner?.activities.stopping === true)) ||
       (activeState?.selectedId === id && (activeState.active === true || activeState.busy === true)) ||
       sideOwner?.activities.busy === true ||
       sideOwner?.activities.stopping === true;

@@ -4435,9 +4435,10 @@ class ComposerControllerRuntime {
     const startScope = this.scope();
     const startEpoch = options.bindingEpoch ?? options.getBindingEpoch?.() ?? null;
     this.retryingTurnKeys.add(key);
-    this.deps.receiptStore.getState().setActivity(ownerKey, { busy: true }, startAuthEpoch);
     clearThreadInlineError(id);
     options.onClearInlineError?.(id);
+    // 使用目标级令牌而非直接覆盖 owner.activities，避免与并发发送/写操作释放互相清零。
+    const releaseActivity = this.deps.receiptStore.getState().beginTargetActivity(ownerKey, buildReceiptTargetKey({ threadId: id }), "write", startAuthEpoch);
     try {
       await this.deps.callJson(
         "/api/action/retryTurn",
@@ -4465,7 +4466,7 @@ class ComposerControllerRuntime {
       return false;
     } finally {
       this.retryingTurnKeys.delete(key);
-      this.deps.receiptStore.getState().setActivity(ownerKey, { busy: false }, startAuthEpoch);
+      releaseActivity();
       if (!this.disposed) options.onAfterRetry?.(id);
     }
   };

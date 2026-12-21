@@ -13113,3 +13113,101 @@ test("[LP-0712][LP-0808][LP-0557] 鉴权恢复等待、空 Error 保留及 disco
   const abortIdx = lifecycleSrc.indexOf('abortAllPaneReads("连接已断开")');
   assert.ok(bumpIdx > 0 && abortIdx > bumpIdx, "LP-0557：disconnect 必须先推进主面板 bindingEpoch 再中止只读请求");
 });
+
+test("回归：turn/started 与空闲状态事件不得污染 receiptStore.busy（不误置灰引导/压缩），并发写令牌互不覆盖且删除冲突不退化", async () => {
+  const { createWorkspaceEventsBridge } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/eventsBridge.ts");
+  const { createSidebarController } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/sidebarController.ts");
+  const { buildReceiptTargetKey } = await importWorkspaceModule("apps/elves-workspace/src/stores/receiptStore.ts");
+  const { isThreadSliceActive } = await importWorkspaceModule("apps/elves-workspace/src/stores/threadLiveStore.ts");
+  const server = await getSweepSsrServer();
+  const { resolveQueuedRowStates } = await server.ssrLoadModule("/src/workspace/conversation/QueueSectionParts.tsx");
+  const { resolveThreadCompactionControlState } = await server.ssrLoadModule("/src/workspace/WorkspaceRootApp.tsx");
+
+  const fx = createLiveStore02Fixture();
+  const agyId = "antigravity-bg-resume-1";
+  const sideAgyId = "antigravity-bg-side-1";
+  const agyThread = {
+    id: agyId,
+    backend: "antigravity",
+    status: { type: "idle" },
+    capabilities: { compact: true, remoteQueue: true, queueSendNow: true },
+  };
+  fx.sessionStore.getState().syncFromCoreState({ selectedThreadId: agyId, connected: true, deviceId: "dev-bg-1" });
+  fx.live.getState().putLiveSnapshot(agyId, { thread: agyThread, turns: [] });
+  fx.live.getState().putLiveSnapshot(sideAgyId, { thread: { ...agyThread, id: sideAgyId }, turns: [] });
+
+  const bridge = createWorkspaceEventsBridge({
+    sessionStore: fx.sessionStore,
+    sidebarStore: fx.sb,
+    threadLiveStore: fx.live,
+    receiptStore: fx.receipt,
+  });
+
+  // 1) 无写操作令牌时收到主/侧边 turn/started（模拟退后台重连后重放或晚到）：运行态进 threadLiveStore，receiptStore.busy 保持 false
+  bridge.receive({ method: "turn/started", params: { threadId: agyId, turn: { id: "agy-turn-1", status: "inProgress", items: [] } } });
+  bridge.receive({ method: "turn/started", params: { threadId: sideAgyId, turn: { id: "agy-side-turn-1", status: "inProgress", items: [] } } });
+  const mainTargetKey = buildReceiptTargetKey({ threadId: agyId });
+  const mainActivity = fx.receipt.getState().getActivityForTarget("main", mainTargetKey);
+  assert.equal(isThreadSliceActive(fx.live.getState().byThreadId[agyId]), true, "turn/started 后 threadLiveStore 须处于活跃态");
+  assert.equal(fx.receipt.getState().owners.main?.activities.activeTurnId, "agy-turn-1", "turn/started 仍须维护 activeTurnId");
+  assert.equal(fx.receipt.getState().owners.main?.activities.busy, false, "turn/started 不得写入主会话 receiptStore.busy");
+  assert.equal(mainActivity.busy, false, "无写令牌时 getActivityForTarget.busy 必须为 false");
+  assert.equal(fx.receipt.getState().owners[`side:${sideAgyId}`]?.activities.busy ?? false, false, "turn/started 不得写入侧边会话 receiptStore.busy");
+
+  const queuedRow = resolveQueuedRowStates({
+    item: { id: "q1", text: "设置压缩提示词弹窗对回基线" },
+    index: 0,
+    backend: "antigravity",
+    supportsRemoteQueue: true,
+    supportsQueueSendNow: true,
+    active: true,
+    compacting: false,
+    waitingForForm: false,
+    readOnly: false,
+    busy: mainActivity.busy,
+    connected: true,
+  });
+  assert.equal(queuedRow.primaryDisabled, false, "运行中无写操作在途时队列「引导」按钮不得置灰");
+  assert.equal(queuedRow.menuDisabled, false, "运行中无写操作在途时队列「...」按钮不得置灰");
+
+  const compactCtrl = resolveThreadCompactionControlState({
+    capabilities: { compact: true },
+    thread: agyThread,
+    compaction: null,
+    activeBackend: "antigravity",
+    creating: false,
+    selectedThreadId: agyId,
+    readOnly: false,
+    activeConnected: true,
+    isRunning: true,
+    sendingOrBusy: mainActivity.busy || mainActivity.sending || mainActivity.stopping,
+    hasPendingReceipts: false,
+    editingMessage: false,
+    editingQueued: false,
+  });
+  assert.equal(compactCtrl.compactionDisabled, false, "AGY 运行中无写操作在途时「压缩」按钮不得置灰");
+
+  // 2) 移除 busy 兜底后，sidebarController.hasDeletionConflict 仍须拦截 status={type:'active'} 的运行中会话
+  const sidebarCtrl = createSidebarController({
+    sessionStore: fx.sessionStore,
+    sidebarStore: fx.sb,
+    threadLiveStore: fx.live,
+    receiptStore: fx.receipt,
+  });
+  assert.equal(sidebarCtrl.hasDeletionConflict(agyId), true, "status={type:'active'} 的运行中会话仍须拦截删除");
+
+  // 3) 存在并发写令牌时，释放其一或收到异步空闲快照均不得误清剩余写操作的 busy 锁
+  const releaseSend = fx.receipt.getState().beginTargetActivity("main", mainTargetKey, "send");
+  const releaseRetry = fx.receipt.getState().beginTargetActivity("main", mainTargetKey, "write");
+  assert.equal(fx.receipt.getState().getActivityForTarget("main", mainTargetKey).busy, true);
+  bridge.receive({ method: "thread/status/changed", params: { threadId: agyId, status: { type: "idle" } } });
+  bridge.receive({ method: "thread/read", params: { thread: { ...agyThread, status: { type: "idle" } }, turns: [] } });
+  assert.equal(fx.receipt.getState().owners.main?.activities.busy, true, "异步空闲快照不得覆盖仍在途写操作的 busy 锁");
+  assert.equal(fx.receipt.getState().owners.main?.activities.activeTurnId, null, "空闲快照仍须清理 activeTurnId");
+  releaseSend();
+  assert.equal(fx.receipt.getState().getActivityForTarget("main", mainTargetKey).busy, true, "释放一个写令牌不得误清仍在途的另一个写令牌");
+  assert.equal(fx.receipt.getState().getActivityForTarget("main", mainTargetKey).sending, false, "send 令牌释放后 sending 归零");
+  releaseRetry();
+  assert.equal(fx.receipt.getState().getActivityForTarget("main", mainTargetKey).busy, false, "全部写令牌释放后 busy 归零");
+  assert.equal(fx.receipt.getState().owners.main?.activities.busy, false, "全部写令牌释放后 owner.busy 归零");
+});

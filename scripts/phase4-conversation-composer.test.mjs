@@ -2293,7 +2293,10 @@ test("WSL 实例项目路径显示发行版前缀与 Claude 历史终态同步�
     },
   });
   assert.equal(isThreadSliceActive(threadLiveStore.getState().byThreadId["claude-t1"]), false);
-  assert.equal(Boolean(receiptStore.getState().owners[MAIN_RECEIPT_OWNER_KEY]?.activities?.busy), false);
+  // receiptStore.activities.busy 仅代表前端写操作在途锁，运行态单一真源在 threadLiveStore；
+  // 空闲快照须清理 activeTurnId 与 stopping，不得误清仍在途的写操作 busy 锁。
+  assert.equal(receiptStore.getState().owners[MAIN_RECEIPT_OWNER_KEY]?.activities?.activeTurnId, null);
+  assert.equal(receiptStore.getState().owners[MAIN_RECEIPT_OWNER_KEY]?.activities?.busy, true);
 
   bridge.receive({ method: "thread/name/updated", params: { threadId: "claude-t1", title: "自动命名新标题" } });
   assert.equal(threadLiveStore.getState().byThreadId["claude-t1"]?.thread?.title, "自动命名新标题");

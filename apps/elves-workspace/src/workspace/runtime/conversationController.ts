@@ -85,6 +85,7 @@ import type {
   ThreadTurnRecord,
 } from "../../stores";
 import { MAIN_RECEIPT_OWNER_KEY, isThreadSliceActive, normalizeThreadStatusType, sideReceiptOwnerKey, useSidebarStore } from "../../stores";
+import { buildReceiptTargetKey } from "../../stores/receiptStore";
 import { clearProtocolStreamPacerForThread, streamPacerExternalStore } from "../../stores/streamPacerStore";
 import type {
   ConversationBackend,
@@ -4125,7 +4126,8 @@ class ConversationControllerRuntime {
       scope: currentScope,
       authEpoch,
     });
-    store.setActivity(ownerKey, { busy: true, sending: true }, authEpoch);
+    // 使用目标级令牌而非直接覆盖 owner.activities，避免与并发发送/写操作释放互相清零。
+    const releaseActivity = store.beginTargetActivity(ownerKey, buildReceiptTargetKey({ threadId: id }), "send", authEpoch);
 
     const pickField = (src: unknown, key: string): string | undefined => {
       if (!src || typeof src !== "object") return undefined;
@@ -4266,7 +4268,7 @@ class ConversationControllerRuntime {
       const err = toApiError(rawError, "编辑重发失败");
       return await fail(classifyOperationErrorState(err), err.message, rawError);
     } finally {
-      this.deps.receiptStore.getState().setActivity(ownerKey, { busy: false, sending: false }, authEpoch);
+      releaseActivity();
     }
   };
 
