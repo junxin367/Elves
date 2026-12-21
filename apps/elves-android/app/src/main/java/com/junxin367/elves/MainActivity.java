@@ -2865,7 +2865,7 @@ public final class MainActivity extends Activity {
             "Content-Security-Policy",
             "default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self'; "
                 + "style-src-attr 'unsafe-inline'; style-src-elem 'self' 'unsafe-inline'; "
-                + "img-src 'self' data: " + ServiceOrigin.CHANNEL_MEDIA_SOURCES + "; "
+                + "img-src 'self' https: data:; "
                 + "media-src 'self' " + ServiceOrigin.CHANNEL_MEDIA_SOURCES + "; "
                 + "connect-src 'self' " + ServiceOrigin.CHANNEL_CONNECT_SOURCES + "; object-src 'none'; "
                 + "base-uri 'none'; frame-ancestors 'none'; form-action 'self'"

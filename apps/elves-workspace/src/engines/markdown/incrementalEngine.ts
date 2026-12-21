@@ -331,6 +331,8 @@ export function createIncrementalMarkdownEngine(options: IncrementalMarkdownEngi
     remoteVideos: options.remoteVideos,
     inline: options.inline,
     fileDocument: options.fileDocument,
+    fileDocumentPath: options.fileDocumentPath,
+    fileDocumentThreadId: options.fileDocumentThreadId,
     verifyImplicitFileRefs: options.verifyImplicitFileRefs,
     resolveImplicitFileRef: options.resolveImplicitFileRef,
     inlineQuotes: options.inlineQuotes,

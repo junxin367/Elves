@@ -724,6 +724,8 @@ export function FileDetailView({
             <MarkdownView
               text={fileData.text}
               fileDocument
+              fileDocumentPath={effectivePath}
+              fileDocumentThreadId={tab.sourceThreadId || (tab.scopeKey.startsWith("thread:") ? tab.scopeKey.slice("thread:".length) : undefined)}
               documentTarget={documentTarget}
               documentVisible={visible}
               onDocumentReady={restoreReadingPosition}

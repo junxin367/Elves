@@ -59,6 +59,8 @@ export interface MarkdownRenderOptions {
   readonly remoteVideos?: readonly RemoteVideoAssetLike[];
   readonly inline?: boolean;
   readonly fileDocument?: boolean;
+  readonly fileDocumentPath?: string;
+  readonly fileDocumentThreadId?: string;
   readonly verifyImplicitFileRefs?: boolean;
   readonly resolveImplicitFileRef?: ((path: string, opts?: { includeDirectories?: boolean }) => ImplicitFileVerdict) | null;
   readonly inlineQuotes?: readonly InlineQuoteInputLike[];
@@ -599,6 +601,96 @@ export function createMarkdownRenderer(deps: CreateMarkdownRendererDeps = {}): M
   const safeImagePath = (url: unknown) => (typeof url === "string" && imagePathPattern.test(url) ? url : null);
   const safeVideoPoster = (url: unknown) => (typeof url === "string" && /^\/api\/videos\/[a-f0-9]{64}\/poster$/u.test(url) ? url : null);
 
+  // 用户要求（2026-12-20）：仅在文件预览（fileDocument === true）下安全渲染常见 GFM 排版 HTML（如 README 居中头部、<picture>、徽章）
+  // 与项目内相对路径图片，同时保持聊天消息全转义不变；严格拦截 XSS、DOM Clobbering 与 ../ 路径越界。
+  const FILE_DOC_IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|svg|bmp|ico|avif)$/iu;
+  const FILE_DOC_SAFE_THREAD_ID_RE = /^[A-Za-z0-9_-]{1,120}$/u;
+  const FILE_DOC_SAFE_DIM_RE = /^(?:[1-9]\d{0,3}%?|0)$/u;
+  const FILE_DOC_SAFE_ALIGN_RE = /^(?:left|center|right|justify)$/iu;
+  const FILE_DOC_SAFE_MEDIA_RE = /^\(\s*prefers-color-scheme\s*:\s*(?:light|dark)\s*\)$/iu;
+  const FILE_DOC_WORKSPACE_VIEW_IMAGE_RE = /^\/api\/workspace\/view\/[A-Za-z0-9_-]{1,120}\/[^?#]+$/u;
+  const FILE_DOC_ALLOWED_INTERNAL_CLASSES = new Set([
+    "code-block",
+    "mermaid-block",
+    "code-header",
+    "copy-code",
+    "table-scroll",
+    "local-file-reference",
+    "message-file-reference",
+    "message-file-reference--code",
+    "message-image-link",
+    "message-image",
+    "markdown-file-image",
+    "attachment-placeholder",
+    "pending-file-reference",
+    "markdown-plain-text",
+    "markdown-deferred",
+    "markdown-deferred-status",
+  ]);
+
+  const resolveWorkspaceRelativePath = (rawRef: unknown, basePath?: string): string | null => {
+    const trimmed = String(rawRef ?? "").trim();
+    if (!trimmed || /[\u0000-\u001f\u007f<>"'`\\]/u.test(trimmed)) return null;
+    if (trimmed.startsWith("#") || trimmed.startsWith("//") || trimmed.startsWith("/") || /^[a-z][a-z\d+.-]*:/iu.test(trimmed)) return null;
+    const withoutSuffix = trimmed.split(/[?#]/u, 1)[0]?.trim() ?? "";
+    if (!withoutSuffix) return null;
+    const baseSegments = String(basePath ?? "")
+      .replace(/\\/gu, "/")
+      .replace(/^\.?\//u, "")
+      .split("/")
+      .filter(Boolean);
+    if (baseSegments.length > 0) baseSegments.pop();
+    const resolved = [...baseSegments];
+    for (const rawSeg of withoutSuffix.split("/")) {
+      if (!rawSeg || rawSeg === ".") continue;
+      if (rawSeg === "..") {
+        if (resolved.length === 0) return null;
+        resolved.pop();
+        continue;
+      }
+      let decoded = rawSeg;
+      try {
+        decoded = decodeURIComponent(rawSeg);
+      } catch {
+        return null;
+      }
+      if (!decoded || decoded === "." || decoded === ".." || decoded.includes("/") || decoded.includes("\\")) return null;
+      resolved.push(decoded);
+    }
+    return resolved.length > 0 ? resolved.join("/") : null;
+  };
+
+  const safeHttpsImageUrl = (rawUrl: unknown): string | null => {
+    const value = String(rawUrl ?? "").trim();
+    if (!value || /[\u0000-\u001f\u007f\s<>"'`]/u.test(value) || !/^https:\/\//iu.test(value)) return null;
+    try {
+      const parsed = new URL(value);
+      return parsed.protocol === "https:" ? parsed.href : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const safeWorkspaceViewImageUrl = (rawUrl: unknown): string | null => {
+    const value = String(rawUrl ?? "").trim();
+    if (!value || !FILE_DOC_WORKSPACE_VIEW_IMAGE_RE.test(value)) return null;
+    return FILE_DOC_IMAGE_EXT_RE.test(value) ? value : null;
+  };
+
+  const resolveFileDocumentImageUrl = (rawSrc: unknown, basePath?: string, threadId?: string): string | null => {
+    const directSafe = safeImagePath(rawSrc) ?? safeWorkspaceViewImageUrl(rawSrc) ?? safeHttpsImageUrl(rawSrc);
+    if (directSafe) return directSafe;
+    const cleanThreadId = String(threadId ?? "").trim();
+    if (!FILE_DOC_SAFE_THREAD_ID_RE.test(cleanThreadId)) return null;
+    const relPath = resolveWorkspaceRelativePath(rawSrc, basePath);
+    if (!relPath || !FILE_DOC_IMAGE_EXT_RE.test(relPath)) return null;
+    const encodedPath = relPath
+      .split("/")
+      .map(segment => encodeURIComponent(segment))
+      .join("/");
+    return `/api/workspace/view/${encodeURIComponent(cleanThreadId)}/${encodedPath}`;
+  };
+
   const isLocalReference = (href: unknown) => {
     const value = String(href ?? "").trim();
     if (/^file:/iu.test(value) || /^[a-z]:[\\/]/iu.test(value) || /^\\\\/u.test(value)) return true;
@@ -619,6 +711,8 @@ export function createMarkdownRenderer(deps: CreateMarkdownRendererDeps = {}): M
       skillLink,
       remoteVideos = [],
       fileDocument = false,
+      fileDocumentPath,
+      fileDocumentThreadId,
       verifyImplicitFileRefs = false,
       resolveImplicitFileRef = null,
       inlineQuoteSlots = null,
@@ -918,10 +1012,13 @@ export function createMarkdownRenderer(deps: CreateMarkdownRendererDeps = {}): M
     };
 
     // 用户要求会话表格等内容中的标准 GFM <br>/<br/> 正常渲染为换行而非原样文本；
-    // 仅对无属性的纯 <br>/<br />（含块级连续多行纯 <br>）按匹配次数输出常量 "<br>"，绝不回吐原始 HTML；
-    // 其余标签及带属性变体继续转义防注入；用户消息仅在表格单元格内放行，文件引用标签内同样保持转义。
+    // 会话消息继续严格转义除纯 <br> 外的一切原始 HTML 防注入；
+    // 文件预览模式（fileDocument === true）放行原始 HTML 交由下方 DOMPurify 文件专用白名单与属性钩子统一净化。
     renderer.html = ({ text }: Tokens.HTML | Tokens.Tag) => {
       const raw = String(text ?? "");
+      if (!inFileLabel && fileDocument && !userMessage) {
+        return raw;
+      }
       if (!inFileLabel && (!userMessage || tableDepth > 0) && plainBreakHtml.test(raw)) {
         return "<br>".repeat(raw.match(plainBreakTag)?.length ?? 0);
       }
@@ -970,6 +1067,14 @@ export function createMarkdownRenderer(deps: CreateMarkdownRendererDeps = {}): M
       if (url) {
         const safeUrl = escapeHtml(url);
         return `<a class="message-image-link" href="${safeUrl}" target="_blank" rel="noopener noreferrer"><img class="message-image" data-remote-media="${safeUrl}" alt="${escapeHtml(alt)}" loading="lazy" decoding="async"></a>`;
+      }
+      if (fileDocument && !userMessage) {
+        const resolvedUrl = resolveFileDocumentImageUrl(source, fileDocumentPath, fileDocumentThreadId);
+        if (resolvedUrl) {
+          const safeUrl = escapeHtml(resolvedUrl);
+          const titleAttr = token.title ? ` title="${escapeHtml(token.title)}"` : "";
+          return `<img class="markdown-file-image" src="${safeUrl}" alt="${escapeHtml(alt)}"${titleAttr} referrerpolicy="no-referrer" loading="lazy" decoding="async">`;
+        }
       }
       const label = alt.trim() || "图片";
       const title = source ? ` title="${escapeHtml(source)}"` : "";
@@ -1067,9 +1172,61 @@ export function createMarkdownRenderer(deps: CreateMarkdownRendererDeps = {}): M
     RETURN_TRUSTED_TYPE: false,
   };
 
+  // 文件预览专用 DOMPurify 白名单：放行 GFM 常见排版 HTML（<picture>/<source>/<details>/<summary>/width/height/align），
+  // 严禁 <script>/<iframe>/<svg>/<style>/<form>/<object>/<embed> 与任何事件/内联样式属性。
+  const fileDocumentSanitizeOptions: Record<string, unknown> = {
+    ...sanitizeOptions,
+    ALLOWED_TAGS: [
+      ...(sanitizeOptions.ALLOWED_TAGS as readonly string[]),
+      "center",
+      "details",
+      "figcaption",
+      "figure",
+      "kbd",
+      "mark",
+      "picture",
+      "small",
+      "source",
+      "sub",
+      "summary",
+      "sup",
+    ],
+    ALLOWED_ATTR: [...(sanitizeOptions.ALLOWED_ATTR as readonly string[]), "height", "media", "open", "referrerpolicy", "srcset", "width"],
+    FORBID_TAGS: ["audio", "embed", "form", "iframe", "math", "object", "script", "style", "svg", "video"],
+  };
+
+  let activeFileDocumentSanitize: { readonly basePath?: string; readonly threadId?: string } | null = null;
+
+  const sanitizeWithOptions = (html: string, options?: Pick<MarkdownRenderOptions, "fileDocument" | "fileDocumentPath" | "fileDocumentThreadId">): string => {
+    if (!options?.fileDocument) {
+      return purifier.sanitize(html, sanitizeOptions);
+    }
+    const prev = activeFileDocumentSanitize;
+    activeFileDocumentSanitize = { basePath: options.fileDocumentPath, threadId: options.fileDocumentThreadId };
+    try {
+      return purifier.sanitize(html, fileDocumentSanitizeOptions);
+    } finally {
+      activeFileDocumentSanitize = prev;
+    }
+  };
+
   purifier.addHook?.("uponSanitizeAttribute", (node, data) => {
+    const fileDocCtx = activeFileDocumentSanitize;
+    const tagName = typeof node?.tagName === "string" ? node.tagName.toUpperCase() : "";
+    const isPictureSource = tagName === "SOURCE" && node?.parentElement?.tagName?.toUpperCase?.() === "PICTURE";
     const isFileMentionNode = Boolean(node?.classList?.contains?.("message-file-mention"));
     const isInlineQuoteNode = Boolean(node?.classList?.contains?.("message-inline-quote"));
+    if (fileDocCtx && data.attrName === "class") {
+      const filtered = String(data.attrValue ?? "")
+        .split(/\s+/u)
+        .filter(token => Boolean(token) && (FILE_DOC_ALLOWED_INTERNAL_CLASSES.has(token) || token.startsWith("elves-hl-") || token.startsWith("language-")));
+      if (filtered.length === 0) {
+        data.keepAttr = false;
+      } else {
+        data.attrValue = filtered.join(" ");
+      }
+      return;
+    }
     if (data.attrName === "data-elves-inline-quote" && (!isInlineQuoteNode || data.attrValue !== "1")) {
       data.keepAttr = false;
     }
@@ -1118,12 +1275,68 @@ export function createMarkdownRenderer(deps: CreateMarkdownRendererDeps = {}): M
     if (data.attrName === "data-code-lang" && (!node?.classList?.contains?.("code-block") || !/^[a-zA-Z0-9_+#.-]{1,48}$/u.test(data.attrValue))) {
       data.keepAttr = false;
     }
-    if (data.attrName === "href" && safeHref(data.attrValue) === null && safeImagePath(data.attrValue) === null) {
+    if (data.attrName === "align" && !FILE_DOC_SAFE_ALIGN_RE.test(String(data.attrValue ?? "").trim())) {
       data.keepAttr = false;
     }
-    if (data.attrName === "src" && safeImagePath(data.attrValue) === null && safeVideoPoster(data.attrValue) === null) data.keepAttr = false;
+    if ((data.attrName === "width" || data.attrName === "height") && (!fileDocCtx || !FILE_DOC_SAFE_DIM_RE.test(String(data.attrValue ?? "").trim()))) {
+      data.keepAttr = false;
+    }
+    if (data.attrName === "media" && (!fileDocCtx || !isPictureSource || !FILE_DOC_SAFE_MEDIA_RE.test(String(data.attrValue ?? "").trim()))) {
+      data.keepAttr = false;
+    }
+    if (data.attrName === "referrerpolicy" && (!fileDocCtx || data.attrValue !== "no-referrer")) {
+      data.keepAttr = false;
+    }
+    if (data.attrName === "href") {
+      if (safeHref(data.attrValue) !== null || safeImagePath(data.attrValue) !== null) {
+        if (fileDocCtx && tagName === "A" && /^https?:\/\//iu.test(String(data.attrValue ?? "").trim())) {
+          node?.setAttribute?.("target", "_blank");
+          node?.setAttribute?.("rel", "noopener noreferrer");
+        }
+      } else if (fileDocCtx && tagName === "A") {
+        const relTarget = resolveWorkspaceRelativePath(data.attrValue, fileDocCtx.basePath);
+        if (relTarget) {
+          data.attrValue = "#project-file";
+          node?.setAttribute?.("data-local-file-path", relTarget);
+          node?.classList?.add?.("local-file-reference");
+        } else {
+          data.keepAttr = false;
+        }
+      } else {
+        data.keepAttr = false;
+      }
+    }
+    if (data.attrName === "src") {
+      if (safeImagePath(data.attrValue) !== null || safeVideoPoster(data.attrValue) !== null) {
+        // 已通过会话安全媒体路径校验
+      } else if (fileDocCtx && tagName === "IMG") {
+        const resolved = resolveFileDocumentImageUrl(data.attrValue, fileDocCtx.basePath, fileDocCtx.threadId);
+        if (resolved) {
+          data.attrValue = resolved;
+          node?.setAttribute?.("referrerpolicy", "no-referrer");
+          node?.setAttribute?.("loading", "lazy");
+          node?.setAttribute?.("decoding", "async");
+        } else {
+          data.keepAttr = false;
+        }
+      } else {
+        data.keepAttr = false;
+      }
+    }
     if (data.attrName === "data-remote-media" && safeImagePath(data.attrValue) === null && safeVideoPoster(data.attrValue) === null) data.keepAttr = false;
-    if (data.attrName === "srcset" || data.attrName === "xlink:href") {
+    if (data.attrName === "srcset") {
+      if (fileDocCtx && isPictureSource) {
+        const resolved = resolveFileDocumentImageUrl(data.attrValue, fileDocCtx.basePath, fileDocCtx.threadId);
+        if (resolved) {
+          data.attrValue = resolved;
+        } else {
+          data.keepAttr = false;
+        }
+      } else {
+        data.keepAttr = false;
+      }
+    }
+    if (data.attrName === "xlink:href") {
       data.keepAttr = false;
     }
   });
@@ -1251,7 +1464,7 @@ export function createMarkdownRenderer(deps: CreateMarkdownRendererDeps = {}): M
     } finally {
       activeInlineQuoteSlots = prevSlots;
     }
-    return purifier.sanitize(restoreUnconsumedInlineQuoteSlots(html, inlineQuoteSlots), sanitizeOptions);
+    return sanitizeWithOptions(restoreUnconsumedInlineQuoteSlots(html, inlineQuoteSlots), options);
   }
 
   function sanitizeHtml(html: string): string {
@@ -1269,6 +1482,8 @@ export function createMarkdownRenderer(deps: CreateMarkdownRendererDeps = {}): M
       remoteVideos = [],
       inline = false,
       fileDocument = false,
+      fileDocumentPath,
+      fileDocumentThreadId,
       verifyImplicitFileRefs = false,
       resolveImplicitFileRef = null,
       inlineQuotes = [],
@@ -1311,6 +1526,8 @@ export function createMarkdownRenderer(deps: CreateMarkdownRendererDeps = {}): M
           skillLink,
           remoteVideos,
           fileDocument,
+          fileDocumentPath,
+          fileDocumentThreadId,
           verifyImplicitFileRefs,
           resolveImplicitFileRef,
           inlineQuoteSlots: prepared.inlineQuoteSlots,
@@ -1319,7 +1536,11 @@ export function createMarkdownRenderer(deps: CreateMarkdownRendererDeps = {}): M
     } finally {
       activeInlineQuoteSlots = prevSlots;
     }
-    return purifier.sanitize(restoreUnconsumedInlineQuoteSlots(html, prepared.inlineQuoteSlots), sanitizeOptions);
+    return sanitizeWithOptions(restoreUnconsumedInlineQuoteSlots(html, prepared.inlineQuoteSlots), {
+      fileDocument,
+      fileDocumentPath,
+      fileDocumentThreadId,
+    });
   }
 
   // 顶层分块延迟渲染：仅对未命中前缀缓存的活动块调用 renderHtml() 与 DOMPurify，
@@ -1334,6 +1555,8 @@ export function createMarkdownRenderer(deps: CreateMarkdownRendererDeps = {}): M
       skillLink,
       remoteVideos = [],
       fileDocument = false,
+      fileDocumentPath,
+      fileDocumentThreadId,
       verifyImplicitFileRefs = false,
       resolveImplicitFileRef = null,
       inlineQuotes = [],
@@ -1364,6 +1587,8 @@ export function createMarkdownRenderer(deps: CreateMarkdownRendererDeps = {}): M
         skillLink,
         remoteVideos,
         fileDocument,
+        fileDocumentPath,
+        fileDocumentThreadId,
         verifyImplicitFileRefs,
         resolveImplicitFileRef,
         inlineQuoteSlots: prepared.inlineQuoteSlots,
@@ -1378,7 +1603,11 @@ export function createMarkdownRenderer(deps: CreateMarkdownRendererDeps = {}): M
           const slice = [token] as Token[] & { links?: typeof links };
           slice.links = links;
           const html = engine.parser(slice, { ...options, renderer: ensureRenderer() });
-          return purifier.sanitize(restoreUnconsumedInlineQuoteSlots(html, prepared.inlineQuoteSlots), sanitizeOptions).trim();
+          return sanitizeWithOptions(restoreUnconsumedInlineQuoteSlots(html, prepared.inlineQuoteSlots), {
+            fileDocument,
+            fileDocumentPath,
+            fileDocumentThreadId,
+          }).trim();
         },
       });
     }

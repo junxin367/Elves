@@ -43,17 +43,17 @@ pub fn cache_recovery_html() -> &'static [u8] {
     include_bytes!("../../../assets/harness/cache-recovery.html")
 }
 
-// 用户要求（2026-12-16 经 D8 确认选择选项 A）：
-// 为零补丁接入 @pierre/diffs@1.7.3（其 Shadow DOM 词法 token 配色与列布局写行内 style 属性，
-// 且 hostTheme.js 注入 <style data-theme-css>），工作区 CSP 放开 style-src-attr 'unsafe-inline'
-// 与 style-src-elem 'self' 'unsafe-inline'；其余 script-src 'self'、worker-src 'self'、object-src 'none'、
-// base-uri 'none' 及外联白名单严格不变。需与 apps/elves-android MainActivity.java 及调试/测试 CSP 保持同步。
+// 用户要求（2026-12-16 经 D8 确认选择选项 A；2026-12-20 放行 Markdown 文件预览外链 HTTPS 图片）：
+// - 为零补丁接入 @pierre/diffs@1.7.3 与 hostTheme.js，放开 style-src-attr 'unsafe-inline' 与 style-src-elem 'self' 'unsafe-inline'；
+// - 为支持 README 等 Markdown 文件预览渲染外链徽章/图片（如 img.shields.io，前端强制 referrerpolicy="no-referrer"），img-src 放行 https:；
+// - 其余 script-src 'self'、worker-src 'self'、object-src 'none'、base-uri 'none' 及 connect-src/media-src 白名单严格不变。
+// 需与 apps/elves-android MainActivity.java 保持同步。
 macro_rules! default_csp_str {
     () => {
         concat!(
             "default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self'; ",
             "style-src-attr 'unsafe-inline'; style-src-elem 'self' 'unsafe-inline'; ",
-            "img-src 'self' data: https://*.ngrok-free.app https://*.ngrok-free.dev https://*.ngrok.app https://*.ngrok.dev https://*.ngrok.io https://*.shares.zrok.io; ",
+            "img-src 'self' https: data:; ",
             "media-src 'self' https://*.ngrok-free.app https://*.ngrok-free.dev https://*.ngrok.app https://*.ngrok.dev https://*.ngrok.io https://*.shares.zrok.io; ",
             "connect-src 'self' https://*.ngrok-free.app wss://*.ngrok-free.app https://*.ngrok-free.dev wss://*.ngrok-free.dev https://*.ngrok.app wss://*.ngrok.app https://*.ngrok.dev wss://*.ngrok.dev https://*.ngrok.io wss://*.ngrok.io https://*.shares.zrok.io wss://*.shares.zrok.io; object-src 'none'; base-uri 'none'; ",
             "frame-ancestors 'none'; form-action 'self'"

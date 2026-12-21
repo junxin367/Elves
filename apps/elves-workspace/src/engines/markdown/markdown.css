@@ -367,6 +367,44 @@
   color: var(--text);
 }
 
+/* 用户要求（2026-12-20）：支持 README 等 Markdown 文件内的安全排版 HTML（居中头部、<picture>、徽章与行内图片） */
+.markdown.session-files-markdown div[align="center"],
+.markdown.session-files-markdown p[align="center"],
+.markdown.session-files-markdown center {
+  text-align: center;
+}
+
+.markdown.session-files-markdown div[align="right"],
+.markdown.session-files-markdown p[align="right"] {
+  text-align: right;
+}
+
+.markdown.session-files-markdown picture {
+  display: inline-block;
+  max-width: 100%;
+}
+
+.markdown.session-files-markdown img {
+  max-width: 100%;
+  height: auto;
+  vertical-align: middle;
+}
+
+.markdown.session-files-markdown p > a > img,
+.markdown.session-files-markdown p > img {
+  display: inline-block;
+  margin: 2px;
+}
+
+.markdown.session-files-markdown details {
+  margin: 10px 0;
+}
+
+.markdown.session-files-markdown summary {
+  cursor: pointer;
+  font-weight: 500;
+}
+
 .markdown.session-files-markdown h1 {
   font-size: 1.5em;
 }

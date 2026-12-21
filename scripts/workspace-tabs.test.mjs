@@ -527,6 +527,71 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
     if (sharedServer) await new Promise(resolve => sharedServer.close(resolve));
   });
 
+  test("Markdown 文件预览支持 README 排版并从来源会话解析图片", async () => {
+    const text = [
+      '<div align="center"><picture>',
+      '<source media="(prefers-color-scheme: dark)" srcset="../images/dark.png">',
+      '<img src="../images/light.png" alt="Logo">',
+      "</picture></div>",
+      "",
+      "![Badge](https://example.invalid/badge.svg)",
+      "",
+      "<details><summary>More</summary>Details</details>",
+      '<iframe title="Not allowed"></iframe>',
+    ].join("\n");
+
+    for (const mode of [
+      { theme: "light", mobile: false, width: 1280 },
+      { theme: "dark", mobile: true, width: 390 },
+    ]) {
+      await resetBrowserFixture();
+      await sharedCdp.send("Emulation.setDeviceMetricsOverride", {
+        width: mode.width,
+        height: 800,
+        deviceScaleFactor: 1,
+        mobile: mode.mobile,
+      });
+      try {
+        await evalPage(`(async () => {
+          const fx = window.__readerFixture;
+          fx.setIsMobile(${mode.mobile});
+          document.documentElement.dataset.theme = ${JSON.stringify(mode.theme)};
+          fx.setFileResponder(async path => ({ path, text: ${JSON.stringify(text)}, size: 400 }));
+          fx.store.getState().setActiveSessionScope("thread:readme");
+          fx.store.getState().openTab({ kind: "file", path: "docs/README.md" }, "thread:readme");
+        })()`);
+        await waitForPageCondition(sharedCdp, "Boolean(document.querySelector('.session-files-markdown details'))", 5000);
+        const preview = await evalPage(`(() => {
+          const doc = document.querySelector(".session-files-markdown");
+          return {
+            align: getComputedStyle(doc.querySelector("div[align]")).textAlign,
+            source: doc.querySelector("picture source")?.getAttribute("srcset"),
+            logo: doc.querySelector("picture img")?.getAttribute("src"),
+            badge: doc.querySelector('img[alt="Badge"]')?.getAttribute("src"),
+            referrer: doc.querySelector('img[alt="Badge"]')?.getAttribute("referrerpolicy"),
+            iframe: Boolean(doc.querySelector("iframe")),
+          };
+        })()`);
+        assert.deepEqual(preview, {
+          align: "center",
+          source: "/api/workspace/view/readme/images/dark.png",
+          logo: "/api/workspace/view/readme/images/light.png",
+          badge: "https://example.invalid/badge.svg",
+          referrer: "no-referrer",
+          iframe: false,
+        });
+      } finally {
+        await evalPage("delete document.documentElement.dataset.theme");
+        await sharedCdp.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+      }
+    }
+    await evalPage(`window.__readerFixture.setFileResponder(async path => ({
+      path,
+      text: Array.from({ length: 60 }, (_, idx) => "line " + (idx + 1) + " of " + path).join("\\n"),
+      size: 1024,
+    }))`);
+  });
+
   test("1. 文件标签按类型显示共用图标，专用文件名优先且不改变工具入口图标", async () => {
     await resetBrowserFixture();
     const res = await evalPage(`(async () => {

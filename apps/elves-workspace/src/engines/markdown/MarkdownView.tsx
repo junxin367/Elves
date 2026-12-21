@@ -135,6 +135,8 @@ export interface MarkdownViewProps {
   readonly mediaReadVersion?: number;
   readonly userMessage?: boolean;
   readonly fileDocument?: boolean;
+  readonly fileDocumentPath?: string;
+  readonly fileDocumentThreadId?: string;
   readonly documentTarget?: ComputeTarget;
   readonly documentVisible?: boolean;
   readonly onDocumentReady?: () => void;
@@ -1535,6 +1537,8 @@ function serializeRegisteredImagesSignature(registeredImages: ReadonlyMap<string
 function computeMarkdownEngineConfigSignature(params: {
   readonly userMessage: boolean;
   readonly fileDocument: boolean;
+  readonly fileDocumentPath: string | undefined;
+  readonly fileDocumentThreadId: string | undefined;
   readonly hasSkillLink: boolean;
   readonly verifyImplicitFileRefs: boolean;
   readonly skills: readonly SkillDescriptorLike[] | undefined;
@@ -1547,6 +1551,8 @@ function computeMarkdownEngineConfigSignature(params: {
   return [
     params.userMessage ? "1" : "0",
     params.fileDocument ? "1" : "0",
+    params.fileDocumentPath ?? "",
+    params.fileDocumentThreadId ?? "",
     params.hasSkillLink ? "1" : "0",
     params.verifyImplicitFileRefs ? "1" : "0",
     serializeSkillsSignature(params.skills),
@@ -1576,6 +1582,8 @@ function useMarkdownContent({
   streaming = false,
   userMessage = false,
   fileDocument = false,
+  fileDocumentPath,
+  fileDocumentThreadId,
   skills,
   slashSkills,
   skillLink,
@@ -1596,6 +1604,8 @@ function useMarkdownContent({
       computeMarkdownEngineConfigSignature({
         userMessage,
         fileDocument,
+        fileDocumentPath,
+        fileDocumentThreadId,
         hasSkillLink: typeof skillLink === "function",
         verifyImplicitFileRefs,
         skills,
@@ -1605,7 +1615,20 @@ function useMarkdownContent({
         remoteVideos,
         registeredImages,
       }),
-    [userMessage, fileDocument, skillLink, verifyImplicitFileRefs, skills, slashSkills, inlineQuotes, remoteImages, remoteVideos, registeredImages],
+    [
+      userMessage,
+      fileDocument,
+      fileDocumentPath,
+      fileDocumentThreadId,
+      skillLink,
+      verifyImplicitFileRefs,
+      skills,
+      slashSkills,
+      inlineQuotes,
+      remoteImages,
+      remoteVideos,
+      registeredImages,
+    ],
   );
 
   const createEngine = useCallback(
@@ -1613,6 +1636,8 @@ function useMarkdownContent({
       createIncrementalMarkdownEngine({
         userMessage,
         fileDocument,
+        fileDocumentPath,
+        fileDocumentThreadId,
         skills,
         slashSkills,
         skillLink,
@@ -1622,7 +1647,20 @@ function useMarkdownContent({
         verifyImplicitFileRefs,
         resolveImplicitFileRef,
       }),
-    [userMessage, fileDocument, skills, slashSkills, skillLink, mergedRemoteImages, remoteVideos, inlineQuotes, verifyImplicitFileRefs, resolveImplicitFileRef],
+    [
+      userMessage,
+      fileDocument,
+      fileDocumentPath,
+      fileDocumentThreadId,
+      skills,
+      slashSkills,
+      skillLink,
+      mergedRemoteImages,
+      remoteVideos,
+      inlineQuotes,
+      verifyImplicitFileRefs,
+      resolveImplicitFileRef,
+    ],
   );
 
   const [workerFailed, setWorkerFailed] = useState(false);
