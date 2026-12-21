@@ -325,15 +325,22 @@ test("会话 9 态状态模型：完整 9 态映射、优先级 1..9、仅 runni
   assert.equal(idleState.state, "idle");
   assert.equal(idleState.icon, null);
 
-  // 别名状态归一化
+  // 严格对齐基线 6072e9be6 assets/harness/session-status.js：仅接受 9 态内部名与基线状态名，拒绝未登记别名
   assert.equal(normalizeSessionVisualState("active"), "running");
-  assert.equal(normalizeSessionVisualState("inProgress"), "running");
   assert.equal(normalizeSessionVisualState("approval"), "waitingApproval");
   assert.equal(normalizeSessionVisualState("reply"), "waitingInput");
-  assert.equal(normalizeSessionVisualState("queued"), "scheduled");
-  assert.equal(normalizeSessionVisualState("completed"), "idle");
-  assert.equal(normalizeSessionVisualState("archived"), "idle");
-  assert.equal(normalizeSessionVisualState("disconnected"), "occupied");
+  assert.equal(normalizeSessionVisualState("waiting"), "waitingInput");
+  assert.equal(normalizeSessionVisualState("inProgress"), null);
+  assert.equal(normalizeSessionVisualState("failed"), null);
+  assert.equal(normalizeSessionVisualState("rateLimit"), null);
+  assert.equal(normalizeSessionVisualState("queued"), null);
+  assert.equal(normalizeSessionVisualState("completed"), null);
+  assert.equal(normalizeSessionVisualState("archived"), null);
+  assert.equal(normalizeSessionVisualState("disconnected"), null);
+  // 缺少 nextSendAtMs 的 scheduledMessageCount 与孤立 backgroundTaskCount 不得触发非基线兜底
+  assert.equal(resolveSessionStatus({ scheduledMessageCount: 2 }, fixedNow).state, "idle");
+  assert.equal(resolveSessionStatus({ backgroundTaskCount: 1 }, fixedNow).state, "idle");
+  assert.equal(resolveSessionStatus({ displayStatus: { state: "queued", label: "排队中" } }, fixedNow).state, "idle");
 });
 
 /* ============================================================================
@@ -4490,7 +4497,11 @@ test("LP-0741：优先事项按钮方向键展开、离线/未就绪菜单禁用
 test("[LP-0182] 设备级 readOnly=true 时侧栏会话行与项目行 DOM 不渲染行菜单按钮", () => {
   const badgesSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/SidebarRowBadges.tsx"), "utf8");
   const sidebarSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/WorkspaceSidebar.tsx"), "utf8");
-  assert.match(badgesSrc, /hideMenuButton/, "LP-0182：SidebarThreadActionSlot 须支持 hideMenuButton 不渲染按钮 DOM");
+  assert.equal(badgesSrc.includes("hideMenuButton"), true, "LP-0182：SidebarThreadActionSlot 须支持 hideMenuButton 不渲染按钮 DOM");
+  assert.doesNotMatch(badgesSrc, /data-scheduled-message-count/, "按 6072e9be6 基线，侧栏会话行不得并存定时发送胶囊");
+  assert.doesNotMatch(badgesSrc, /data-background-task-count/, "按 6072e9be6 基线，侧栏会话行不得并存后台任务计数胶囊");
+  assert.doesNotMatch(badgesSrc, /data-deletion-badge/, "按 6072e9be6 基线，侧栏会话行不得并存删除态胶囊");
+  assert.doesNotMatch(badgesSrc, /includePrimaryStatus=\{false\}/, "SidebarThreadActionSlot 不得在主状态左侧叠加副态徽章");
   assert.match(sidebarSrc, /!readOnly\s*\?\s*\(\s*<button[\s\S]{0,120}data-row-menu-button="true"/, "LP-0182：项目行设备级 readOnly 时须不渲染行菜单按钮");
 });
 

@@ -73,14 +73,14 @@ const COMPACT_SIDE_STATUS_ICON_STATES = new Set<ReaderSessionDisplayState>(["occ
 function getSideStatusIconName(state: ReaderSessionDisplayState): IconName {
   switch (state) {
     case "occupied":
-      return "shield";
+      return "sessionLock";
     case "approval":
-      return "check";
+      return "textCheck";
     case "reply":
     case "waiting":
-      return "quote";
+      return "chatMore";
     case "error":
-      return "errorCircle";
+      return "alertTriangle";
     case "background":
       return "terminal";
     case "scheduled":
@@ -153,11 +153,15 @@ function renderTabLeadingIcon(tab: ReaderTab, sideState: ReaderSessionDisplaySta
         data-state={sideState}
         className={cn(
           "workspace-reader-tab-icon inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center",
-          sideState === "active" && "spinner text-accent-solid",
+          // 对齐 6072e9be6 assets/harness/styles/layout.css:438-444：侧边标签状态图标颜色与主列表保持一致。
+          sideState === "active" && "spinner text-status-active",
           sideState === "unread" && "unread",
-          sideState === "error" && "text-danger-text",
-          (sideState === "occupied" || sideState === "approval" || sideState === "waiting") && "text-warning-text",
-          (sideState === "reply" || sideState === "background" || sideState === "scheduled") && "text-info",
+          sideState === "error" && "text-danger",
+          sideState === "occupied" && "text-status-occupied",
+          sideState === "approval" && "text-warning",
+          (sideState === "reply" || sideState === "waiting") && "text-status-reply",
+          sideState === "background" && "text-status-background",
+          sideState === "scheduled" && "text-status-scheduled",
           // 按 v0.1.3 基线还原（UIP-0066，style.css:3062,3068）：标签内非状态前置图标统一使用 var(--muted)，不随激活态加深。
           sideState === "idle" && "text-muted",
         )}

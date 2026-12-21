@@ -120,11 +120,11 @@ export interface SideSessionStatusBadgeInfo {
   readonly tone: "info" | "success" | "warning" | "danger" | "neutral" | "accent";
 }
 
-const VALID_SIDE_STATUS_ICONS = new Set<string>(["sessionLock", "textCheck", "chatMore", "terminal", "clock", "errorCircle"]);
+const VALID_SIDE_STATUS_ICONS = new Set<string>(["sessionLock", "textCheck", "chatMore", "terminal", "clock", "alertTriangle"]);
 
 /**
  * 用户确认侧边列表与主列表共用状态优先级；审批、回复及后台任务各用独立图形和主题配色。（LP-0022 按 6072e9be6 恢复）
- * 旧位置：assets/harness/session-menu.js:931-945
+ * 旧位置：assets/harness/session-menu.js:931-945 & assets/harness/styles/features.css:917-928
  */
 export function SideSessionStatusMark({ badge }: { readonly badge: SideSessionStatusBadgeInfo }) {
   if (badge.state === "idle") return null;
@@ -134,7 +134,7 @@ export function SideSessionStatusMark({ badge }: { readonly badge: SideSessionSt
         role="img"
         aria-label={badge.label}
         title={badge.label}
-        className="session-related-menu-state unread session-related-menu-unread h-[6px] w-[6px] shrink-0 rounded-full bg-[var(--accent-indicator)]"
+        className="session-related-menu-state unread session-related-menu-unread h-[6px] w-[6px] shrink-0 rounded-full bg-[#3076df]"
       />
     );
   }
@@ -144,31 +144,39 @@ export function SideSessionStatusMark({ badge }: { readonly badge: SideSessionSt
         role="img"
         aria-label={badge.label}
         title={badge.label}
-        className="session-related-menu-state active session-related-menu-running inline-flex shrink-0 items-center justify-center text-[color:var(--session-status-active,var(--accent-indicator))]"
+        className="session-related-menu-state active session-related-menu-running inline-flex h-[12px] w-[12px] shrink-0 items-center justify-center text-[color:var(--session-status-active)]"
       >
         <Spinner size={12} aria-hidden="true" className="shrink-0" />
       </span>
     );
   }
-  const iconName = badge.icon && VALID_SIDE_STATUS_ICONS.has(badge.icon) ? (badge.icon as IconName) : badge.state === "error" ? "errorCircle" : null;
+  const normalizedIcon = badge.icon === "warning" ? "alertTriangle" : badge.icon;
+  const iconName =
+    badge.state === "error" ? "alertTriangle" : normalizedIcon && VALID_SIDE_STATUS_ICONS.has(normalizedIcon) ? (normalizedIcon as IconName) : null;
   if (iconName) {
-    const colorClass =
-      badge.state === "error" || badge.tone === "danger"
-        ? "text-danger"
-        : badge.state === "occupied" || badge.state === "approval" || badge.tone === "warning"
-          ? "text-warning-text"
-          : badge.state === "scheduled" || badge.state === "background"
-            ? "text-[color:var(--session-status-scheduled,var(--accent-indicator))]"
-            : "text-[color:var(--session-status-reply,var(--text-secondary))]";
+    const isError = badge.state === "error";
+    const iconSize = isError ? 14 : 12;
+    const sizeClass = isError ? "h-[14px] w-[14px]" : "h-[12px] w-[12px]";
+    const colorClass = isError
+      ? "text-danger"
+      : badge.state === "occupied"
+        ? "text-[color:var(--session-status-occupied)]"
+        : badge.state === "approval"
+          ? "text-warning"
+          : badge.state === "background"
+            ? "text-[color:var(--session-status-background)]"
+            : badge.state === "scheduled"
+              ? "text-[color:var(--session-status-scheduled)]"
+              : "text-[color:var(--session-status-reply)]";
     return (
       <span
         role="img"
         aria-label={badge.label}
         title={badge.label}
         data-status-icon={iconName}
-        className={cn("session-related-menu-state inline-flex shrink-0 items-center justify-center", badge.state, colorClass)}
+        className={cn("session-related-menu-state inline-flex shrink-0 items-center justify-center", sizeClass, badge.state, colorClass)}
       >
-        <Icon name={iconName} size={14} className="shrink-0" />
+        <Icon name={iconName} size={iconSize} className="shrink-0" />
       </span>
     );
   }
@@ -180,13 +188,17 @@ export function SideSessionStatusMark({ badge }: { readonly badge: SideSessionSt
       className={cn(
         "session-related-menu-state h-[6px] w-[6px] shrink-0 rounded-full",
         badge.state,
-        badge.tone === "warning"
-          ? "bg-warning-text"
-          : badge.tone === "danger"
-            ? "bg-danger"
-            : badge.tone === "info"
-              ? "bg-[var(--session-status-scheduled,var(--accent-indicator))]"
-              : "bg-[var(--session-status-reply,var(--text-secondary))]",
+        badge.state === "error"
+          ? "bg-danger"
+          : badge.state === "occupied"
+            ? "bg-[var(--session-status-occupied)]"
+            : badge.state === "approval"
+              ? "bg-warning"
+              : badge.state === "background"
+                ? "bg-[var(--session-status-background)]"
+                : badge.state === "scheduled"
+                  ? "bg-[var(--session-status-scheduled)]"
+                  : "bg-[var(--session-status-reply)]",
       )}
     />
   );

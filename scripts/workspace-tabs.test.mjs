@@ -3143,7 +3143,26 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
     assert.equal(domRes.stateSummary.occupied.icon, "sessionLock");
     assert.equal(domRes.stateSummary.background.icon, "terminal");
     assert.equal(domRes.stateSummary.scheduled.icon, "clock");
-    assert.equal(domRes.stateSummary.error.icon, "errorCircle");
+    assert.equal(domRes.stateSummary.error.icon, "alertTriangle");
+    // 校验侧边菜单状态图标尺寸与配色对齐基线 6072e9be6（features.css:917-928）及右侧标签映射对齐 layout.css:438-444
+    const readerTabBarSrc = await readFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/ReaderTabBar.tsx"), "utf8");
+    const sideMenuPartsCheckSrc = await readFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionMenuParts.tsx"), "utf8");
+    assert.match(sideMenuPartsCheckSrc, /bg-\[#3076df\]/, "侧边菜单未读蓝点须固定 #3076df");
+    assert.match(sideMenuPartsCheckSrc, /--session-status-occupied/, "侧边菜单外部占用须使用 --session-status-occupied");
+    assert.match(sideMenuPartsCheckSrc, /--session-status-background/, "侧边菜单后台任务须使用 --session-status-background");
+    assert.match(sideMenuPartsCheckSrc, /const iconSize = isError \? 14 : 12;/, "侧边菜单非异常状态图标须为 12px，异常为 14px");
+    for (const [key, icon] of [
+      ["occupied", "sessionLock"],
+      ["approval", "textCheck"],
+      ["reply", "chatMore"],
+      ["error", "alertTriangle"],
+    ]) {
+      assert.match(readerTabBarSrc, new RegExp(`case "${key}":[\\s\\S]{0,40}return "${icon}"`), `ReaderTabBar ${key} 图标须对齐基线 ${icon}`);
+    }
+    assert.match(readerTabBarSrc, /sideState === "active" && "spinner text-status-active"/, "ReaderTabBar active 须使用 text-status-active");
+    assert.match(readerTabBarSrc, /sideState === "occupied" && "text-status-occupied"/, "ReaderTabBar occupied 须使用 text-status-occupied");
+    assert.match(readerTabBarSrc, /sideState === "background" && "text-status-background"/, "ReaderTabBar background 须使用 text-status-background");
+    assert.match(readerTabBarSrc, /sideState === "scheduled" && "text-status-scheduled"/, "ReaderTabBar scheduled 须使用 text-status-scheduled");
 
     // 3) 校验拆分后行数门禁（SideSessionMenu.tsx 与 SideSessionMenuParts.tsx 均 <= 850 行）与 globalInputHooks 侧边能力校验
     const sideMenuSrc = await readFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionMenu.tsx"), "utf8");

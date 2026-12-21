@@ -1291,7 +1291,7 @@ function toOptionalIdSet(source: ReadonlySet<string> | readonly string[] | undef
 /**
  * 全量基线工作区会话侧栏：
  * - 双视图（项目视图 ↔ 最近视图）：支持优先事项分组头（显示置顶、加入顺序/状态优先、一键清除已读）与悬停/按压延迟下沉保护、日期分组、本地 +40 与服务端分页及项目内单组展开；
- * - 行副态完整指示：复用 SidebarRowBadges（9 态主图标、后台任务数、定时发送标签、等待审批/回复、外部占用锁、删除中/待核对态灰显锁定）；
+ * - 行状态指示：复用 SidebarThreadActionSlot（按 6072e9be6 基线，右侧固定槽位仅显示单一 9 态主状态图标并与「…」互斥，删除锁定态保持行级灰显，低优先级及删除说明经 title 提示）；
  * - 完整交互：桌面右键 + 键盘 + 移动端 550ms 长按菜单、SidebarRenameDialog 重命名与自动命名、OPT-017 对称已读/未读、4000ms 空搜索自动收起。
  */
 // 按 6072e9be6 恢复（LP-0176）：旧位置 assets/harness/features/sidebar/list.js & 06-sidebar-prompt-queue-receipts.case.mjs:794

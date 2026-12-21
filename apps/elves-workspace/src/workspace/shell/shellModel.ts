@@ -381,13 +381,12 @@ export interface ResolvedSessionStatus extends SessionStatusDefinition {
   readonly ariaLabel: string;
 }
 
-/** 将外部/历史状态名归一化为规范 9 态之一。 */
+/** 将已登记的 9 态状态名归一化为规范视觉状态（严格对齐基线 6072e9be6 assets/harness/session-status.js，不接受未登记别名如 queued/disconnected/completed/archived）。 */
 export function normalizeSessionVisualState(raw: unknown): SessionVisualState | null {
   if (typeof raw !== "string") return null;
   const key = raw.trim();
   switch (key) {
     case "occupied":
-    case "disconnected":
       return "occupied";
     case "waitingApproval":
     case "approval":
@@ -398,22 +397,16 @@ export function normalizeSessionVisualState(raw: unknown): SessionVisualState | 
       return "waitingInput";
     case "running":
     case "active":
-    case "inProgress":
       return "running";
     case "error":
-    case "failed":
-    case "rateLimit":
       return "error";
     case "unread":
       return "unread";
     case "background":
       return "background";
     case "scheduled":
-    case "queued":
       return "scheduled";
     case "idle":
-    case "completed":
-    case "archived":
       return "idle";
     default:
       return null;
@@ -503,18 +496,6 @@ export function resolveSessionStatus(item: SessionStatusInput | null | undefined
   if (visualState !== "idle") {
     const def = SESSION_STATUS_DEFINITIONS[visualState];
     return { ...def, ariaLabel: presented.label || def.defaultAriaLabel };
-  }
-
-  // 兼容仅传入计数摘要字段的简化测试/视图条目
-  const bgCount = countBackgroundTasks(item);
-  if (bgCount > 0) {
-    const def = SESSION_STATUS_DEFINITIONS.background;
-    return { ...def, ariaLabel: `后台任务运行中 · ${bgCount} 项` };
-  }
-  if (typeof item.scheduledMessageCount === "number" && Number.isSafeInteger(item.scheduledMessageCount) && item.scheduledMessageCount > 0) {
-    const def = SESSION_STATUS_DEFINITIONS.scheduled;
-    const ariaLabel = item.scheduledMessageCount > 1 ? `待定时发送 ${item.scheduledMessageCount} 条` : def.defaultAriaLabel;
-    return { ...def, ariaLabel };
   }
 
   const def = SESSION_STATUS_DEFINITIONS.idle;
