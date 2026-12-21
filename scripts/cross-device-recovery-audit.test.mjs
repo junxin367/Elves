@@ -2679,6 +2679,7 @@ test("LP-0241-C2-1240：AGY 原生多题表单配对步进、非末题 3 按钮�
     method: "item/tool/requestUserInput",
     mode: "form",
     title: "Antigravity 需要你回答",
+    message: "The agent has 2 questions.",
     fields: [
       {
         id: "q1",
@@ -2705,8 +2706,48 @@ test("LP-0241-C2-1240：AGY 原生多题表单配对步进、非末题 3 按钮�
     ],
   };
 
-  // 1) 非末题（第 1 / 3 题）：3 个 .question-field，仅当前题可见，顶部 3 段进度条与 1/3 计数，底部 3 按钮为 取消问答 / 拒绝回答 / 下一题
+  // 1) 非末题（第 1 / 3 题）：3 个 .question-field，仅当前题可见，顶部 3 段进度条与 1/3 计数，底部 3 按钮为 取消问答 / 拒绝回答 / 下一题，且过滤 AGY 占位题数导语
   const step0Html = renderToStaticMarkup(React.createElement(ElicitationFormCard, { request: agyRequest, onCollapse: noop, onSubmit: noop }));
+  assert.equal(step0Html.includes("The agent has 2 questions."), false, "AGY 原生表单不得渲染英文题数占位导语");
+  assert.doesNotMatch(step0Html, /<p class="m-0 text-\[length:var\(--control-font-size-sm,12px\)\] text-muted select-text">/, "被过滤的导语不得残留空 <p> 行");
+  const singlePlaceholderHtml = renderToStaticMarkup(
+    React.createElement(ElicitationFormCard, { request: { ...agyRequest, message: "The agent has a question." }, onCollapse: noop, onSubmit: noop }),
+  );
+  assert.equal(singlePlaceholderHtml.includes("The agent has a question."), false, "AGY 单题占位导语同样须被过滤");
+  const rawMethodHtml = renderToStaticMarkup(
+    React.createElement(ElicitationFormCard, { request: { ...agyRequest, message: "item/tool/requestUserInput" }, onCollapse: noop, onSubmit: noop }),
+  );
+  assert.equal(rawMethodHtml.includes("item/tool/requestUserInput"), false, "AGY 原生表单不得渲染裸 RPC 方法名");
+  const mcpBusinessMsgHtml = renderToStaticMarkup(
+    React.createElement(ElicitationFormCard, {
+      request: {
+        id: "mcp-form-1",
+        method: "mcpServer/elicitation/request",
+        mode: "form",
+        serverName: "github-mcp",
+        message: "请填写用于创建 PR 的附加信息",
+        fields: [{ id: "email", kind: "string", format: "email", question: "通知邮箱", required: true }],
+      },
+      onCollapse: noop,
+      onSubmit: noop,
+    }),
+  );
+  assert.ok(mcpBusinessMsgHtml.includes("请填写用于创建 PR 的附加信息"), "MCP 表单须保留自然语言业务说明");
+  const mcpRawMethodHtml = renderToStaticMarkup(
+    React.createElement(ElicitationFormCard, {
+      request: {
+        id: "mcp-form-2",
+        method: "mcpServer/elicitation/request",
+        mode: "form",
+        serverName: "github-mcp",
+        message: "mcpServer/elicitation/request",
+        fields: [{ id: "email", kind: "string", format: "email", question: "通知邮箱", required: true }],
+      },
+      onCollapse: noop,
+      onSubmit: noop,
+    }),
+  );
+  assert.equal(mcpRawMethodHtml.includes("mcpServer/elicitation/request"), false, "MCP 表单不得渲染裸 RPC 方法名");
   assert.equal((step0Html.match(/class="[^"]*question-field(?:\s|")/g) || []).length, 3, "AGY q1 + q1_other 配对后总题数应为 3 题");
   assert.ok(step0Html.includes('data-segment-count="3"'), "AGY 3 题表单顶部应渲染 3 段进度条");
   assert.ok(step0Html.includes("1/3"), "AGY 多题表单顶栏应展示 1/3 步进计数");

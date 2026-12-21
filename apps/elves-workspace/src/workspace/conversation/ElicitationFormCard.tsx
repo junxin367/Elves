@@ -1,5 +1,6 @@
 import { Badge, Button, DateTimePicker, Icon, cn, showToast } from "@elves/ui";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { questionLeadText } from "../../protocol/elicitation-form";
 import { BlockingReplyStatusRow, DockMultiRequestStrip } from "./ApprovalActionParts";
 import {
   type DockDeckEntry,
@@ -549,6 +550,8 @@ export function ElicitationFormCard(props: ElicitationFormCardProps) {
   const cardAriaLabel = `第 ${safeDeckIdx + 1} 项待处理请求，共 ${deckTotal} 项`;
   const effectiveStatusText = readOnly ? "此设备没有问答回复权限，请使用有权限的远程设备处理。" : !backendOnline ? "连接恢复后可以提交回答。" : formStatus;
   const stepperBridge = isNativeFormStepper ? buildElicitationStepperBridge(request, pairedEntries, draft, safeStepIndex) : null;
+  // 与 QuestionDeckCard 复用同一套过滤：去除 AGY 通用英文题数模板与裸 RPC 方法名，仅保留有业务意义的自然语言说明。
+  const leadMessage = questionLeadText({ message: request.message ?? "" }, request.method || "item/tool/requestUserInput");
 
   return (
     <section
@@ -584,7 +587,7 @@ export function ElicitationFormCard(props: ElicitationFormCardProps) {
       )}
 
       <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-3 py-2.5">
-        {request.message ? <p className="m-0 text-[length:var(--control-font-size-sm,12px)] text-muted select-text">{request.message}</p> : null}
+        {leadMessage ? <p className="m-0 text-[length:var(--control-font-size-sm,12px)] text-muted select-text">{leadMessage}</p> : null}
 
         {isRawJsonMode ? (
           /* 按 6072e9be6 恢复（LP-0460）：旧位置 assets/harness/features/approvals.js:741-750 */
