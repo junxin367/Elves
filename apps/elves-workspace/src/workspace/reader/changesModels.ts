@@ -301,21 +301,12 @@ export function formatGitBranchLabel(git: ReaderGitBranchInfo | null | undefined
   return "";
 }
 
-/**
- * 按 6072e9be6 恢复（LP-0777）：旧位置 assets/harness/session-tools/changes-protocol.js:237-244，
- * 完整还原多仓库截断（部分数据未完整读取。）、单仓库截断（变更较多，仅显示部分文件。）与空变更提示（当前项目没有未提交变更。）。
- */
+// 用户要求（2026-12-20）：去除多仓库全局截断/无仓库重复强提示（各仓库异常与截断由仓库内「分支不可用」/报错/「此仓库仅显示部分变更。」承载，无仓库由空态卡片承载），仅旧单仓库模式保留单行截断提示。
 export function formatChangesSummaryLine(entries: ReadonlyArray<ReaderChangeEntry>, meta?: Omit<ReaderChangesPayload, "files"> | null): string {
   if (meta?.repositories) {
-    if (meta.repositories.length === 0) {
-      return meta.message || "当前项目未发现 Git 仓库。";
-    }
-    const count = `${meta.repositories.length} 个仓库 · ${entries.length} 项变更`;
-    return meta.truncated ? `${count}\n${meta.message || "部分数据未完整读取。"}` : count;
+    return meta.repositories.length === 0 ? "" : `${meta.repositories.length} 个仓库 · ${entries.length} 项变更`;
   }
-  if (meta?.truncated) {
-    return "变更较多，仅显示部分文件。";
-  }
+  if (meta?.truncated) return "变更较多，仅显示部分文件。";
   return entries.length > 0 ? `${entries.length} 项变更` : "当前项目没有未提交变更。";
 }
 

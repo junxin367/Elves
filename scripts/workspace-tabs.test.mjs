@@ -4362,16 +4362,16 @@ describe("LPK-reader-03: 阅读器交互、变更汇总与移动端历史栈对�
     assert.match(bgSectionSrc, /role="listitem"/, "纯摘要模式须渲染不可交互 div[role=listitem]");
   });
 
-  // 旧位置：ref/assets/harness/session-tools/changes-protocol.js:237-244
-  test("LP-0777: formatChangesSummaryLine 完整还原多仓库截断、单仓库截断与空变更提示文案", async () => {
+  // 旧位置：ref/assets/harness/session-tools/changes-protocol.js:237-244；2026-12-20 用户要求去除多仓库全局截断/无仓库重复提示
+  test("LP-0777: formatChangesSummaryLine 多仓库仅展示计数（不重复拼全局告警）、单仓库保留截断与空变更文案", async () => {
     const mod = await loadChangesModels();
     const listViewsSrc = await readerFile("ReaderListViews.tsx");
 
-    // 1) 多仓库无仓库
-    assert.equal(mod.formatChangesSummaryLine([], { repositories: [] }), "当前项目未发现 Git 仓库。");
-    assert.equal(mod.formatChangesSummaryLine([], { repositories: [], message: "无可用目录" }), "无可用目录");
+    // 1) 多仓库无仓库：由下方空状态卡片直接展示，汇总行返回空串不重复
+    assert.equal(mod.formatChangesSummaryLine([], { repositories: [] }), "");
+    assert.equal(mod.formatChangesSummaryLine([], { repositories: [], message: "无可用目录" }), "");
 
-    // 2) 多仓库截断：拼接「部分数据未完整读取。」或自定义 message
+    // 2) 多仓库截断：仅保留数量汇总，不在顶部重复拼接全局告警文案
     const multiMeta = {
       repositories: [
         { path: "", root: "/repo" },
@@ -4379,10 +4379,10 @@ describe("LPK-reader-03: 阅读器交互、变更汇总与移动端历史栈对�
       ],
       truncated: true,
     };
-    assert.equal(mod.formatChangesSummaryLine([{ path: "a.ts", section: "unstaged", status: "M" }], multiMeta), "2 个仓库 · 1 项变更\n部分数据未完整读取。");
+    assert.equal(mod.formatChangesSummaryLine([{ path: "a.ts", section: "unstaged", status: "M" }], multiMeta), "2 个仓库 · 1 项变更");
     assert.equal(
       mod.formatChangesSummaryLine([{ path: "a.ts", section: "unstaged", status: "M" }], { ...multiMeta, message: "超出 2000 项上限" }),
-      "2 个仓库 · 1 项变更\n超出 2000 项上限",
+      "2 个仓库 · 1 项变更",
     );
     assert.equal(mod.formatChangesSummaryLine([{ path: "a.ts", section: "unstaged", status: "M" }], { ...multiMeta, truncated: false }), "2 个仓库 · 1 项变更");
 
@@ -4393,7 +4393,7 @@ describe("LPK-reader-03: 阅读器交互、变更汇总与移动端历史栈对�
     );
     assert.equal(mod.formatChangesSummaryLine([{ path: "a.ts", section: "unstaged", status: "M" }], { root: "/repo", truncated: false }), "1 项变更");
     assert.equal(mod.formatChangesSummaryLine([], { root: "/repo", truncated: false }), "当前项目没有未提交变更。");
-    assert.match(listViewsSrc, /whitespace-pre-line/, "变更汇总行须支持多仓库截断换行展示");
+    assert.doesNotMatch(listViewsSrc, /meta\?\.truncated \|\| meta\?\.message/, "变更列表不得渲染冗余全局 meta 强告警横条");
   });
 
   // 旧位置：ref/assets/harness/session-tools/changes-views.js:150-161, 296-301

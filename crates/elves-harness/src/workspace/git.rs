@@ -390,11 +390,13 @@ impl WorkspaceRepositories {
             "repositories": repositories,
             "files": files,
             "truncated": truncated,
-            "message": if truncated {
-                Some("部分仓库或文件未能完整读取，请查看仓库状态后刷新。")
-            } else if self.paths.is_empty() {
+            // 用户要求（2026-12-20）：去除多仓库截断时的全局提示「部分仓库或文件未能完整读取，请查看仓库状态后刷新。」；
+            // 各仓库异常与截断已通过每项 repository.error / repository.truncated 精准返回，此处仅保留无 Git 仓库提示供空态卡片展示。
+            "message": if self.paths.is_empty() {
                 Some("当前项目目录及子目录中未发现 Git 仓库。")
-            } else { None },
+            } else {
+                None
+            },
         }))
     }
 }

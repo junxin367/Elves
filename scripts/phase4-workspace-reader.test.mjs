@@ -1729,8 +1729,9 @@ test("UIP-0324 / UIP-0346 / UIP-0347：文件树与变更列表 52px 页头元�
   assert.equal(formatGitBranchLabel({ branch: null, detachedHead: "0123456789abcdef0123456789abcdef01234567" }), "分离 HEAD · 01234567");
   assert.equal(formatGitBranchLabel({ branch: null, detachedHead: null }), "无 Git 分支");
   assert.equal(formatGitBranchLabel(null), "");
-  assert.equal(formatChangesSummaryLine(changeFiles, changesMeta), "2 个仓库 · 1 项变更\n部分仓库或文件未能完整读取，请查看仓库状态后刷新。");
+  assert.equal(formatChangesSummaryLine(changeFiles, changesMeta), "2 个仓库 · 1 项变更");
   assert.equal(formatChangesSummaryLine(changeFiles, { ...changesMeta, truncated: false }), "2 个仓库 · 1 项变更");
+  assert.equal(formatChangesSummaryLine([], { ...changesMeta, repositories: [] }), "");
   assert.equal(formatChangesSummaryLine(changeFiles, { root: "/repo" }), "1 项变更");
 
   // 3. UIP-0324：readerController.loadDirectory 透传 /api/workspace/files 的 root 与 git 元数据，并在 notModified 静默复核后保持不丢失
@@ -1761,6 +1762,7 @@ test("UIP-0324 / UIP-0346 / UIP-0347：文件树与变更列表 52px 页头元�
   assert.match(listViewsSrc, /title=\{displayWorkspacePath\(repo\.root\) \|\| repo\.label\}/, "仓库分组头 title 必须经 displayWorkspacePath 剥离 \\\\?\\ 前缀");
   assert.match(listViewsSrc, /\$\{repo\.label\} · \$\{repo\.fileCount\}/, "仓库分组头必须按「<目录名> · <数量>」格式显示");
   assert.match(listViewsSrc, /formatChangesSummaryLine\(/, "变更列表必须展示仓库变更汇总行");
+  assert.doesNotMatch(listViewsSrc, /meta\?\.truncated \|\| meta\?\.message/, "变更列表不得再渲染全局 meta.truncated / meta.message 强告警横条");
   assert.match(dispatcherSrc, /<FilesTreeView[\s\S]*?hideDetailHeader=\{hideDetailHeader\}/, "FilesTreeView 必须透传 hideDetailHeader 防止移动端双页头");
   assert.match(dispatcherSrc, /<ChangesListView[\s\S]*?hideDetailHeader=\{hideDetailHeader\}/, "ChangesListView 必须透传 hideDetailHeader 防止移动端双页头");
 });
@@ -3406,10 +3408,10 @@ test("[LP-0778] 变更请求 45s 超时/取消/非 JSON/断网文案、有缓存
   assert.equal(getTab(diffTabId).errorMessage, "工作目录已变化，请返回列表后重新打开文件。");
   ctrl.dispose();
 
-  // 5) ReaderListViews 与 DiffDetailView 必须在有缓存数据时渲染 tab.errorMessage 告警条
+  // 5) 2026-12-20 用户要求：变更列表彻底移除顶部红框告警区（刷新失败静默保留旧列表，无缓存失败由正文居中错误卡片兜底）；DiffDetailView 仍保留缓存降级/目录变化告警条
   const listViewsSrc = readFileSync(path.join(READER_DIR, "ReaderListViews.tsx"), "utf8");
   const diffViewSrc = readFileSync(path.join(READER_DIR, "DiffDetailView.tsx"), "utf8");
-  assert.match(listViewsSrc, /data-changes-cache-notice="true"/, "ChangesListView 须在已有缓存数据时渲染缓存降级告警条");
+  assert.doesNotMatch(listViewsSrc, /data-changes-cache-notice="true"/, "ChangesListView 已彻底移除顶部红框告警横条");
   assert.match(diffViewSrc, /data-diff-cache-notice="true"/, "DiffDetailView 须在已有差异数据时渲染缓存降级/目录变化告警条");
 });
 

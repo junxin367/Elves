@@ -828,28 +828,13 @@ export function ChangesListView({
           />
         </div>
 
-        {/* 按 v0.1.3 基线还原（UIP-0346）并按 6072e9be6 恢复（LP-0777）：恢复搜索框下方仓库与变更数量汇总行及截断换行提示，下方保留 UIP-0353 琥珀色告警横条。 */}
+        {/* 按 v0.1.3 基线还原（UIP-0346）并按用户要求（2026-12-20）精简：
+            仅保留仓库与变更数量汇总行，彻底移除搜索框下方顶部红框告警区（失败/截断由仓库分组内「分支不可用」/报错/「此仓库仅显示部分变更。」承载，
+            无仓库由空状态卡片承载，Harness 断连由全局连接状态体现，刷新失败静默保留旧列表，无缓存失败由正文居中错误卡片兜底）。 */}
         {changesSummaryText ? (
           <p role="status" className="session-tools-status m-0 shrink-0 whitespace-pre-line px-[14px] py-2 text-[0.78571rem] leading-[1.7] text-fg-secondary">
             {changesSummaryText}
           </p>
-        ) : null}
-
-        {/* 按 6072e9be6 恢复（LP-0778）：旧位置 assets/harness/session-tools/changes-store.js:750,850-856，已有缓存但请求失败时明确显示「正在显示上次缓存：...」。 */}
-        {tab.errorMessage && (entries.length > 0 || tab.loadState === "ready") ? (
-          <div
-            role="status"
-            data-changes-cache-notice="true"
-            className="session-tools-status session-tools-cache-note shrink-0 border-b border-line bg-side/50 px-3 py-1.5 text-[length:var(--control-font-size-sm,12px)] text-warning-text"
-          >
-            {tab.errorMessage}
-          </div>
-        ) : null}
-
-        {meta?.truncated || meta?.message ? (
-          <div role="status" className="shrink-0 border-b border-line bg-side/50 px-3 py-1.5 text-[length:var(--control-font-size-sm,12px)] text-warning-text">
-            {meta.message || "变更较多，仅显示部分文件，可刷新或缩小范围后重试。"}
-          </div>
         ) : null}
 
         <div ref={scrollRef} onScroll={handleScroll} className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
