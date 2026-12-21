@@ -303,7 +303,8 @@ function QueuedMessageRow({
             event.preventDefault();
             event.stopPropagation();
           }}
-          className="queued-message-icon queued-drag-handle elves-focus-ring -mx-[6px] grid h-7 w-7 shrink-0 cursor-grab touch-none place-items-center rounded-[6px] border-0 bg-transparent p-1.5 text-muted select-none hover:text-fg active:cursor-grabbing disabled:cursor-default disabled:opacity-40"
+          // 对齐 6072e9be6 conversation.css:1257：禁止触屏长按手柄弹出系统菜单及默认拖拽手势。
+          className="queued-message-icon queued-drag-handle elves-focus-ring -mx-[6px] grid h-7 w-7 shrink-0 cursor-grab touch-none place-items-center rounded-[6px] border-0 bg-transparent p-1.5 text-muted select-none [-webkit-touch-callout:none] [-webkit-user-drag:none] hover:text-fg active:cursor-grabbing disabled:cursor-default disabled:opacity-40"
         >
           <Icon name="queue" size={16} />
         </button>

@@ -12132,6 +12132,23 @@ test("[LP-0644] 队列压缩文案、固定「暂停消息」菜单、菜单键�
   assert.equal(queueMod.isKeyboardContextMenuTrigger({ clientX: 0, clientY: 0, button: -1, pointerType: "" }), true);
   assert.equal(queueMod.isKeyboardContextMenuTrigger({ clientX: 120, clientY: 240, button: 2, pointerType: "mouse" }), false);
   assert.equal(queueMod.isKeyboardContextMenuTrigger({ clientX: 100, clientY: 180, button: 0, pointerType: "touch" }), false);
+
+  // 3) 队列拖拽样式对齐基线 conversation.css:1257,1259-1260：禁系统长按菜单/默认拖拽且拖拽期间禁行内按钮指针事件
+  assert.ok(normalHtml.includes("[-webkit-touch-callout:none]"), "拖拽手柄须禁用 WebKit 长按菜单");
+  assert.ok(normalHtml.includes("[-webkit-user-drag:none]"), "拖拽手柄须禁用默认元素拖拽");
+  const appSheet = loadUiStylesheet("app-workspace");
+  for (const sel of [".queue-reordering", ".queue-reordering .queued-message", ".queue-reordering .queued-drag-handle"]) {
+    assert.ok(
+      appSheet.getDeclarationEntries(sel).some(entry => entry.prop === "cursor" && entry.value === "grabbing"),
+      `${sel} 须在拖拽期间切换 cursor: grabbing`,
+    );
+  }
+  for (const sel of [".queue-reordering .queued-steer-button", ".queue-reordering .queued-menu-button"]) {
+    assert.ok(
+      appSheet.getDeclarationEntries(sel).some(entry => entry.prop === "pointer-events" && entry.value === "none"),
+      `${sel} 须在拖拽期间禁用 pointer-events`,
+    );
+  }
 });
 
 test("[LP-0598] 目标提交恢复横幅全分支与跨会话隔离核对（搬运 cross-device-recovery-audit.test.mjs:966）", async () => {
