@@ -51,7 +51,8 @@ export function applyMobileComposerRevealStyle(
   formEl: ComposerRevealStyleTarget | null | undefined,
   reveal: number,
 ): void {
-  const clamped = Math.max(0, Math.min(1, reveal));
+  const safeReveal = Number.isFinite(reveal) ? reveal : 1;
+  const clamped = Math.max(0, Math.min(1, safeReveal));
   if (inputEl?.style) {
     if (clamped === 1) inputEl.style.removeProperty?.("--composer-rows");
     else inputEl.style.setProperty?.("--composer-rows", `${clamped}fr`);
@@ -151,7 +152,8 @@ export function mountMobileComposerScroll(options: MountMobileComposerScrollOpti
     // reveal 仅在移动端（<= 760px）才会折叠为 < 1；跨越 760px 切回桌面端触发 onMediaChange 时
     // mobile.matches 已为 false，因此必须按 reveal < 1 判定原折叠态，确保底部会话同步恢复贴底跟随。（LP-0487 按 6072e9be6 恢复）
     const wasCollapsed = reveal < 1;
-    reveal = Math.max(0, Math.min(1, value));
+    const safeValue = Number.isFinite(value) ? value : 1;
+    reveal = Math.max(0, Math.min(1, safeValue));
     applyMobileComposerRevealStyle(input, form, reveal);
     const nextCollapsed = isMobileNow() && reveal < 1;
     if (nextCollapsed !== lastCollapsed) {
@@ -170,7 +172,7 @@ export function mountMobileComposerScroll(options: MountMobileComposerScrollOpti
   const expand = (expandOptions?: { readonly recheckFollow?: boolean }) => setReveal(1, expandOptions);
 
   const scroll = (delta: number, target: EventTarget | null, { recheckFollow = true }: { readonly recheckFollow?: boolean } = {}) => {
-    if (!isMobileNow() || !delta || form.classList?.contains?.("is-compact-for-approval") || !canCollapseNow()) {
+    if (!isMobileNow() || !Number.isFinite(delta) || delta === 0 || form.classList?.contains?.("is-compact-for-approval") || !canCollapseNow()) {
       return { expandedNow: false };
     }
     if (typeof HTMLElement === "function" && messages instanceof HTMLElement && canNestedVerticalScrollConsume(target, messages, delta)) {

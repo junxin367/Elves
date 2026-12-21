@@ -8567,3 +8567,261 @@ test("已读对齐基线 6072e9be6 回归：主会话 turn/completed 透传 forc
     listStateMod.cancelSidebarReadSuppression(threadId);
   }
 });
+
+test("2026-12-21 回归（安卓远程会话回复后上滑跳变）：commitLiveTailHistory / reloadThread 短页重读保留连续已加载历史与 olderCursor，杜绝上方内容截断跳变", async () => {
+  const { createConversationController, resolvePreservedEarlierLiveTurns } = await importWorkspaceModule(
+    "apps/elves-workspace/src/workspace/runtime/conversationController.ts",
+  );
+  const { createReceiptStore, createSidebarStore, createThreadLiveStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/index.ts");
+
+  const mkTurn = id => ({ id, status: "completed", items: [{ id: `u-${id}`, type: "userMessage", text: id }] });
+  const fullOrder = Array.from({ length: 10 }, (_, idx) => `t${idx + 1}`);
+
+  // 1) 纯函数验证：全量已加载（t1..t9）下收到 limit:4 最新页（t7..t10），完整保留 t1..t6 且 olderCursor=null
+  const fullLoaded = resolvePreservedEarlierLiveTurns({
+    switchToLiveTail: false,
+    windowMode: "live_tail",
+    hasExistingSlice: true,
+    currentOlderCursor: null,
+    baseExistingTurns: [...fullOrder.slice(0, 9).map(mkTurn), { id: "remote-confirmed-turn:tmp", status: "completed", items: [] }],
+    mergedPageTurns: fullOrder.slice(6).map(mkTurn),
+    appendedLiveTailTurns: [],
+    effectiveOrder: fullOrder,
+    authoritativeOrder: fullOrder,
+    respNextCursor: "6",
+  });
+  assert.deepEqual(
+    fullLoaded.preservedEarlierTurns.map(t => t.id),
+    ["t1", "t2", "t3", "t4", "t5", "t6"],
+    "全量已加载时短页重读必须完整保留 t1..t6 并剔除虚拟确认轮",
+  );
+  assert.equal(fullLoaded.olderCursor, null, "连续覆盖至首轮时 olderCursor 必须保持 null，禁止误重置为 6 触发顶部重复分页");
+
+  // 2) 部分分页已加载（t4..t9, olderCursor="3"）时保留 t4..t6 且 olderCursor="3"；若出现断层（仅 t1..t4 与最新 t7..t10，缺 t5..t6）则不拼接空洞并指向 "6"
+  const partialLoaded = resolvePreservedEarlierLiveTurns({
+    switchToLiveTail: false,
+    windowMode: "live_tail",
+    hasExistingSlice: true,
+    currentOlderCursor: "3",
+    baseExistingTurns: fullOrder.slice(3, 9).map(mkTurn),
+    mergedPageTurns: fullOrder.slice(6).map(mkTurn),
+    appendedLiveTailTurns: [],
+    effectiveOrder: fullOrder,
+    authoritativeOrder: fullOrder,
+    respNextCursor: "6",
+  });
+  assert.deepEqual(
+    partialLoaded.preservedEarlierTurns.map(t => t.id),
+    ["t4", "t5", "t6"],
+  );
+  assert.equal(partialLoaded.olderCursor, "3");
+
+  const gapped = resolvePreservedEarlierLiveTurns({
+    switchToLiveTail: false,
+    windowMode: "live_tail",
+    hasExistingSlice: true,
+    currentOlderCursor: null,
+    baseExistingTurns: fullOrder.slice(0, 4).map(mkTurn),
+    mergedPageTurns: fullOrder.slice(6).map(mkTurn),
+    appendedLiveTailTurns: [],
+    effectiveOrder: fullOrder,
+    authoritativeOrder: fullOrder,
+    respNextCursor: "6",
+  });
+  assert.deepEqual(gapped.preservedEarlierTurns, [], "存在未加载断层 t5..t6 时严禁跨空洞硬拼旧历史");
+  assert.equal(gapped.olderCursor, "6");
+
+  // 3) Codex 游标分页（无 effectiveOrder 数组）同样保留首交集之前的已加载历史与既有 olderCursor
+  const codexPreserved = resolvePreservedEarlierLiveTurns({
+    switchToLiveTail: false,
+    windowMode: "live_tail",
+    hasExistingSlice: true,
+    currentOlderCursor: "cursor-before-t2",
+    baseExistingTurns: fullOrder.slice(1, 9).map(mkTurn),
+    mergedPageTurns: fullOrder.slice(5).map(mkTurn),
+    appendedLiveTailTurns: [],
+    respNextCursor: "cursor-before-t6",
+  });
+  assert.deepEqual(
+    codexPreserved.preservedEarlierTurns.map(t => t.id),
+    ["t2", "t3", "t4", "t5"],
+  );
+  assert.equal(codexPreserved.olderCursor, "cursor-before-t2");
+
+  // 4) 控制器级联调验证：Antigravity 远程会话已加载 t1..t10 后触发 reloadThread（返回倒序最新 4 轮 t10..t7 与 nextCursor="6"），liveStore 轮次与游标零丢失
+  const threadId = "agy:remote-scroll-preserve";
+  const liveStore = createThreadLiveStore();
+  const sessionStore = createTestSessionStore({ selectedThreadId: threadId, readOnly: false, deviceId: "dev-agy-scroll" });
+  const receiptStore = createReceiptStore();
+  const sidebarStore = createSidebarStore({ localStorage: createMemoryStorage() });
+  liveStore.getState().ingestThreadMeta(threadId, { id: threadId, backend: "antigravity", status: { type: "idle" } });
+  liveStore.getState().ingestTurnsPatch(threadId, {
+    mode: "replace",
+    turns: fullOrder.map(mkTurn),
+    order: fullOrder,
+    olderCursor: null,
+    hasOlder: false,
+    totalTurns: 10,
+    updatedAt: 10,
+  });
+
+  const ctrl = createConversationController({
+    paneId: "main-agy-scroll",
+    paneKind: "main",
+    backend: "antigravity",
+    initialThreadId: threadId,
+    threadLiveStore: liveStore,
+    sessionStore,
+    receiptStore,
+    sidebarStore,
+    transport: {
+      getAuthScope: () => "scope-agy-scroll",
+      isReadOnly: () => false,
+      requestJson: async endpoint => {
+        if (endpoint === "/api/read/thread") {
+          return { thread: { id: threadId, backend: "antigravity", status: { type: "idle" }, requests: [] } };
+        }
+        if (endpoint === "/api/read/history") {
+          return {
+            data: [...fullOrder.slice(6).map(mkTurn)].reverse(),
+            turnIds: fullOrder,
+            nextCursor: "6",
+            totalTurns: 10,
+          };
+        }
+        return { ok: true };
+      },
+    },
+  });
+  try {
+    ctrl.setFollowMessages(false);
+    await ctrl.reloadThread(threadId);
+    const slice = liveStore.getState().byThreadId[threadId];
+    assert.deepEqual(
+      slice?.turns.map(t => t.id),
+      fullOrder,
+      "回复完成后触发 limit:4 reloadThread 不得截断上方已加载的 t1..t6 轮次",
+    );
+    assert.equal(slice?.olderCursor, null);
+    assert.equal(slice?.hasOlder, false);
+  } finally {
+    ctrl.dispose();
+  }
+});
+
+test("2026-12-21 边界加固回归：局部窗口实时 claudeOrder 更新不误清 olderCursor、未水合总轮次游标兜底与 loadOlderHistory 跨 DETACHED 切窗竞态隔离", async () => {
+  const { createConversationController, resolvePreservedEarlierLiveTurns } = await importWorkspaceModule(
+    "apps/elves-workspace/src/workspace/runtime/conversationController.ts",
+  );
+  const { createReceiptStore, createSidebarStore, createThreadLiveStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/index.ts");
+
+  const mkTurn = id => ({ id, status: "completed", items: [{ id: `u-${id}`, type: "userMessage", text: id }] });
+
+  // 1) 读取期间发生实时 $session:claudeOrder 推进时，effectiveOrder 仅为当前已加载局部窗口（t13..t21），authoritativeOrder=undefined：
+  //    严禁误把局部窗口首项当成会话第 0 轮清空 olderCursor="12"
+  const partialLiveOrder = Array.from({ length: 9 }, (_, i) => `t${i + 13}`);
+  const liveOrderPreserved = resolvePreservedEarlierLiveTurns({
+    switchToLiveTail: false,
+    windowMode: "live_tail",
+    hasExistingSlice: true,
+    currentOlderCursor: "12",
+    baseExistingTurns: partialLiveOrder.map(mkTurn),
+    mergedPageTurns: partialLiveOrder.slice(5).map(mkTurn),
+    appendedLiveTailTurns: [],
+    effectiveOrder: partialLiveOrder,
+    authoritativeOrder: undefined,
+    respNextCursor: "16",
+    respTotalTurns: 21,
+  });
+  assert.deepEqual(
+    liveOrderPreserved.preservedEarlierTurns.map(t => t.id),
+    ["t13", "t14", "t15", "t16", "t17"],
+  );
+  assert.equal(liveOrderPreserved.olderCursor, "12", "局部窗口实时顺序更新时必须保留真实 olderCursor=12，禁止误置 null");
+
+  // 2) 仅收到 SSE 实时尾轮但尚未拉过首屏分页（currentOlderCursor=null, respTotalTurns=20 > 已加载 5 轮）时，回退采用服务端 nextCursor 保持可上翻
+  const unhydratedSse = resolvePreservedEarlierLiveTurns({
+    switchToLiveTail: false,
+    windowMode: "live_tail",
+    hasExistingSlice: true,
+    currentOlderCursor: null,
+    baseExistingTurns: ["t16", "t17", "t18", "t19", "t20"].map(mkTurn),
+    mergedPageTurns: ["t17", "t18", "t19", "t20"].map(mkTurn),
+    appendedLiveTailTurns: [],
+    respNextCursor: "cursor-before-t17",
+    respTotalTurns: 20,
+  });
+  assert.equal(unhydratedSse.olderCursor, "cursor-before-t17", "未水合全量历史时不得把 olderCursor 卡死在 null");
+
+  // 3) 在途 loadOlderHistory 等待期间若用户经 jumpToTurn 切入 DETACHED 模式，旧分页请求必须被中止/隔离，绝不覆盖 DETACHED 窗口
+  const threadId = "agy:older-vs-detached-race";
+  const liveStore = createThreadLiveStore();
+  const sessionStore = createTestSessionStore({ selectedThreadId: threadId, readOnly: false, deviceId: "dev-race" });
+  const receiptStore = createReceiptStore();
+  const sidebarStore = createSidebarStore({ localStorage: createMemoryStorage() });
+  liveStore.getState().ingestThreadMeta(threadId, { id: threadId, backend: "antigravity", status: { type: "idle" } });
+  liveStore.getState().ingestTurnsPatch(threadId, {
+    mode: "replace",
+    turns: ["t17", "t18", "t19", "t20"].map(mkTurn),
+    olderCursor: "16",
+    hasOlder: true,
+    totalTurns: 20,
+    updatedAt: 1,
+  });
+
+  let releaseOlderRead;
+  let olderSignalAborted = false;
+  const ctrl = createConversationController({
+    paneId: "main-race-guard",
+    paneKind: "main",
+    backend: "antigravity",
+    initialThreadId: threadId,
+    threadLiveStore: liveStore,
+    sessionStore,
+    receiptStore,
+    sidebarStore,
+    transport: {
+      getAuthScope: () => "scope-race",
+      isReadOnly: () => false,
+      requestJson: async (endpoint, _body, options) => {
+        if (endpoint === "/api/read/history") {
+          options?.signal?.addEventListener("abort", () => {
+            olderSignalAborted = true;
+          });
+          await new Promise(resolve => {
+            releaseOlderRead = resolve;
+          });
+          return { data: [mkTurn("t16"), mkTurn("t15")], nextCursor: "14", totalTurns: 20 };
+        }
+        if (endpoint === "/api/read/turnsAround") {
+          return {
+            turns: [mkTurn("t4"), mkTurn("t5"), mkTurn("t6")],
+            anchorTurnId: "t5",
+            anchorTurnSeq: 4,
+            hasOlder: true,
+            hasNewer: true,
+            totalTurns: 20,
+          };
+        }
+        return { ok: true };
+      },
+    },
+  });
+  try {
+    const olderPromise = ctrl.loadOlderHistory(threadId);
+    const jumpRes = await ctrl.jumpToTurn(threadId, { turnId: "t5", turnSeq: 4 });
+    assert.equal(jumpRes.ok, true);
+    assert.equal(olderSignalAborted, true, "发起远端 jumpToTurn 时应立即 abort 在途 history-older 请求");
+    releaseOlderRead();
+    const olderRes = await olderPromise;
+    assert.equal(olderRes.ok, false, "切入 DETACHED 后迟到的 loadOlderHistory 必须放弃提交");
+    assert.equal(liveStore.getState().byThreadId[threadId]?.windowMode, "detached");
+    assert.deepEqual(
+      liveStore.getState().byThreadId[threadId]?.turns.map(t => t.id),
+      ["t4", "t5", "t6"],
+      "DETACHED 窗口轮次绝不能被迟到的旧 LIVE_TAIL 顶部补载污染",
+    );
+  } finally {
+    ctrl.dispose();
+  }
+});

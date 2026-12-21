@@ -1066,3 +1066,273 @@ test("2026-12-21 回归：useTranscriptSessionEffects 显式接收 cancelPending
     "useTranscriptSessionEffects 类型签名必须显式声明 cancelPendingJumpRef",
   );
 });
+
+test("2026-12-21 回归（安卓远程会话上滑跳变）：程序滚动抑制仅吸收目标落点回声并放行触屏惯性、上滑脱附即刻捕获锚点、钳制边界同步刷新锚点与移动端输入栏渐进折叠", () => {
+  // 1) scrollAnchor: 120ms 窗口内精确吸收目标回声（含 maxScrollTop 收缩钳制），但立即放行偏离 >1.5px 的安卓触屏惯性滚动
+  const ctrl = createScrollAnchorController({ initialAutoFollow: false });
+  ctrl.markProgrammaticScroll(1000, 120);
+  ctrl.syncScrollTop(4200);
+
+  const echoRes = ctrl.onScroll({ scrollTop: 4201, scrollHeight: 5000, clientHeight: 800, nowMs: 1016 });
+  assert.equal(echoRes.isProgrammatic, true, "<=1.5px 的程序写入回声必须被吸收");
+
+  // 若真实内容回缩使 maxScrollTop（scrollHeight - clientHeight = 4170）低于原目标 4200，浏览器钳制回声仍视为程序滚动，不误判为用户上滑
+  const clampedEchoRes = ctrl.onScroll({ scrollTop: 4170, scrollHeight: 4970, clientHeight: 800, nowMs: 1024 });
+  assert.equal(clampedEchoRes.isProgrammatic, true, "maxScrollTop 收缩引发的贴底钳制回声不得误判为用户滚动");
+
+  // 同一 120ms 窗口内安卓手指离开屏幕后的合成器惯性继续上滑至 4110（偏离 60px > 1.5px），必须立即解除抑制并作为真实用户上滑结算
+  const flingRes = ctrl.onScroll({ scrollTop: 4110, scrollHeight: 4970, clientHeight: 800, nowMs: 1036 });
+  assert.equal(flingRes.isProgrammatic, false, "触屏惯性偏离程序目标 >1.5px 时必须立即放行以刷新阅读锚点");
+  assert.equal(flingRes.scrollingUp, true);
+  assert.equal(flingRes.state.programmaticScrollUntilMs, 0);
+
+  // 2) transcriptAnchorExecutor: 当目标补偿触发顶部/底部钳制（wasClamped=true）且 scrollTop 已在边界（wrote=false）时，仍须刷新 readingAnchor 清零幽灵债务
+  const prevHtmlElement = globalThis.HTMLElement;
+  const prevResizeObserver = globalThis.ResizeObserver;
+  let roCallback = null;
+  globalThis.HTMLElement = Object;
+  globalThis.ResizeObserver = class {
+    constructor(cb) {
+      roCallback = cb;
+    }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  };
+  try {
+    let scrollTop = 0;
+    let scrollHeight = 4000;
+    const clientHeight = 800;
+    let row0DocTop = 0;
+    let row1DocTop = 180;
+    const scrollEl = {
+      isConnected: true,
+      clientWidth: 390,
+      clientHeight,
+      get scrollHeight() {
+        return scrollHeight;
+      },
+      get scrollTop() {
+        return scrollTop;
+      },
+      set scrollTop(v) {
+        scrollTop = Math.max(0, Math.min(Math.max(0, scrollHeight - clientHeight), v));
+      },
+      style: { setProperty() {}, removeProperty() {} },
+      getBoundingClientRect: () => ({ top: 0, bottom: clientHeight, left: 0, right: 390, width: 390, height: clientHeight }),
+    };
+    const makeRow = (idx, id, getTop, height) => ({
+      isConnected: true,
+      hasAttribute: name => name === "data-index",
+      getAttribute: name => (name === "data-index" ? String(idx) : name === "data-row-id" ? id : null),
+      getBoundingClientRect: () => ({
+        top: getTop() - scrollTop,
+        bottom: getTop() + height - scrollTop,
+        left: 0,
+        right: 390,
+        width: 390,
+        height,
+      }),
+    });
+    const row0 = makeRow(0, "r0", () => row0DocTop, 180);
+    const row1 = makeRow(1, "r1", () => row1DocTop, 260);
+    const listEl = { isConnected: true, clientWidth: 390, children: [row0, row1], querySelector: () => null };
+    const execCtrl = createScrollAnchorController({ initialAutoFollow: false });
+    const executor = createTranscriptAnchorExecutor({
+      controller: execCtrl,
+      getScrollEl: () => scrollEl,
+      getListEl: () => listEl,
+      getRuntimeContext: () => ({ itemCount: 12, isStreamingOrRunning: false }),
+    });
+    executor.attach();
+    executor.syncBaseline("r1");
+    assert.deepEqual(executor.getReadingAnchor(), { rowId: "r1", topOffsetPx: 180 });
+
+    // r0 高度从 180 缩至 60（r1DocTop=60，delta=-120，rawTarget=-120 被钳制到 0，由于 scrollTop 本就是 0，wrote=false）
+    row1DocTop = 60;
+    scrollHeight = 3880;
+    roCallback([{ target: listEl }]);
+    assert.equal(scrollTop, 0);
+    assert.deepEqual(executor.getReadingAnchor(), { rowId: "r0", topOffsetPx: 0 }, "钳制在顶部边界未实际写 scrollTop 时也必须刷新锚点消除残留债务");
+
+    // 随后用户滚到 scrollTop=90（handleScroll 触发 onUserScrollSettled）且发生容器尺寸微调，稳定维持 90 不跳变
+    scrollTop = 90;
+    const userRes = execCtrl.onScroll({ scrollTop: 90, scrollHeight, clientHeight, nowMs: 2000 });
+    assert.equal(userRes.isProgrammatic, false);
+    executor.onUserScrollSettled();
+    roCallback([{ target: scrollEl }]);
+    assert.equal(scrollTop, 90, "消除钳制残留债务后后续滚动与 ResizeObserver 不得发生反向跳变");
+    executor.dispose();
+  } finally {
+    if (prevHtmlElement === undefined) delete globalThis.HTMLElement;
+    else globalThis.HTMLElement = prevHtmlElement;
+    if (prevResizeObserver === undefined) delete globalThis.ResizeObserver;
+    else globalThis.ResizeObserver = prevResizeObserver;
+  }
+
+  // 3) 源码契约：上滑意图同步捕获首帧阅读锚点，且移动端输入栏直接绑定 --composer-rows / --composer-reveal / --composer-toolbar-gap
+  const repoRoot = path.resolve(import.meta.dirname, "..");
+  const vtSrc = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"), "utf8");
+  assert.match(
+    vtSrc,
+    /function applyUserScrollIntentWithAnchor[\s\S]*?direction === "up" && wasFollowing && !nextState\.autoFollow[\s\S]*?anchorExecutor\.onUserScrollSettled\(\)/,
+    "从跟底态首次上滑脱附瞬间必须同步捕获阅读锚点，消除首帧 scroll 前的锚点真空期",
+  );
+  const bodyPartsSrc = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/workspace/conversation/ComposerBodyParts.tsx"), "utf8");
+  assert.match(bodyPartsSrc, /var\(--composer-rows,0fr\)/, "ComposerBodyParts 折叠态必须消费 --composer-rows 跟手渐进高度");
+  assert.match(
+    bodyPartsSrc,
+    /!mobileScrollCollapsed && "max-\[760px\]:transition-\[grid-template-rows,opacity\]/,
+    "仅展开回 1fr 时启用 180ms 过渡，渐进折叠零滞后",
+  );
+  const promptSrc = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/workspace/conversation/PromptComposer.tsx"), "utf8");
+  assert.match(promptSrc, /var\(--composer-toolbar-gap,0px\)/, "PromptComposer 工具栏间距必须消费 --composer-toolbar-gap 避免 -2px 瞬跳");
+});
+
+test("2026-12-21 边界加固回归：同帧未结算用户滚动与 ResizeObserver 排版位移正交分离、滚出视口锚点即刻晋升、无锚点时不误跳慢帧回声与移动端折叠非有限数值防护", async () => {
+  const { applyMobileComposerRevealStyle } = await import(
+    new URL("../apps/elves-workspace/src/workspace/conversation/useMobileComposerScroll.ts", import.meta.url).href
+  );
+  const { createComposerScrollController } = await import(
+    new URL("../apps/elves-workspace/src/workspace/conversation/conversationPaneModel.ts", import.meta.url).href
+  );
+
+  const prevHtmlElement = globalThis.HTMLElement;
+  const prevResizeObserver = globalThis.ResizeObserver;
+  let roCallback = null;
+  globalThis.HTMLElement = Object;
+  globalThis.ResizeObserver = class {
+    constructor(cb) {
+      roCallback = cb;
+    }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  };
+
+  try {
+    let scrollTop = 4300;
+    let scrollHeight = 9000;
+    const clientHeight = 800;
+    let r19DocTop = 4000;
+    let r19Height = 250;
+    let r20DocTop = 4250;
+    const r20Height = 300;
+
+    const scrollEl = {
+      isConnected: true,
+      clientWidth: 390,
+      clientHeight,
+      get scrollHeight() {
+        return scrollHeight;
+      },
+      get scrollTop() {
+        return scrollTop;
+      },
+      set scrollTop(v) {
+        scrollTop = Math.max(0, Math.min(Math.max(0, scrollHeight - clientHeight), v));
+      },
+      style: { setProperty() {}, removeProperty() {} },
+      getBoundingClientRect: () => ({ top: 0, bottom: clientHeight, left: 0, right: 390, width: 390, height: clientHeight }),
+    };
+    const makeRow = (idx, id, getTop, getHeight) => ({
+      isConnected: true,
+      hasAttribute: name => name === "data-index",
+      getAttribute: name => (name === "data-index" ? String(idx) : name === "data-row-id" ? id : null),
+      getBoundingClientRect: () => {
+        const top = getTop() - scrollTop;
+        const h = getHeight();
+        return { top, bottom: top + h, left: 0, right: 390, width: 390, height: h };
+      },
+    });
+    const row19 = makeRow(
+      19,
+      "r19",
+      () => r19DocTop,
+      () => r19Height,
+    );
+    const row20 = makeRow(
+      20,
+      "r20",
+      () => r20DocTop,
+      () => r20Height,
+    );
+    const listEl = { isConnected: true, clientWidth: 390, children: [row19, row20], querySelector: () => null };
+
+    const ctrl = createScrollAnchorController({ initialAutoFollow: true });
+    const executor = createTranscriptAnchorExecutor({
+      controller: ctrl,
+      getScrollEl: () => scrollEl,
+      getListEl: () => listEl,
+      getRuntimeContext: () => ({ itemCount: 30, isStreamingOrRunning: false }),
+    });
+    executor.attach();
+
+    // A) 先在 follow 态触发一次贴底写入（记录 lastProgrammaticScrollTop=8200），随后未调 onUserScrollIntent 直接脱附触发 onUserScrollSettled：
+    //    由于此时 readingAnchor 仍为 null，绝不能因 scrollTop===lastProgrammaticScrollTop 跳过首次锚点捕获
+    scrollTop = 8100;
+    roCallback([{ target: listEl }]);
+    assert.equal(scrollTop, 8200);
+    ctrl.onScroll({ scrollTop: 4300, scrollHeight, clientHeight, nowMs: 2000 });
+    scrollTop = 8200;
+    r19DocTop = 7950;
+    r20DocTop = 8200;
+    executor.onUserScrollSettled();
+    assert.notEqual(executor.getReadingAnchor(), null, "readingAnchor 为空时不得被旧 lastProgrammaticScrollTop 拦截首次锚点捕获");
+
+    // B) 同帧竞态：在 scrollTop=4300 捕获 r20(topOffsetPx=-50)，下一帧 scroll 事件尚未派发前合成器已上滑 -80px（scrollTop=4220），
+    //    同时上方 r19 测量增高 +200px（r20DocTop: 4250 -> 4450）：必须仅补偿 +200px 排版位移（4220 -> 4420），完整保留用户 -80px 上滑！
+    scrollTop = 4300;
+    r19DocTop = 4000;
+    r19Height = 250;
+    r20DocTop = 4250;
+    executor.syncBaseline("r20");
+    assert.deepEqual(executor.getReadingAnchor(), { rowId: "r20", topOffsetPx: -50 });
+
+    scrollTop = 4220;
+    r19Height = 450;
+    r20DocTop = 4450;
+    scrollHeight = 9200;
+    roCallback([{ target: listEl }]);
+    assert.equal(scrollTop, 4420, "同帧未结算用户上滑 -80px 与上方排版 +200px 并发时，必须精确落位 4420 而非抹除用户滚动拉回 4500");
+    assert.deepEqual(executor.getReadingAnchor(), { rowId: "r19", topOffsetPx: -420 }, "补偿后须晋升当前视口顶部可见行 r19 为新锚点");
+
+    // C) 若用户合成器大幅上滑已将旧锚点完全推出视口底边（expectedTop >= clientHeight），RO 严禁按屏外旧锚点反拉视口
+    executor.syncBaseline("r20");
+    scrollTop = 3200; // r20 期望视口 top = (4450 - 4420) - (3200 - 4420) = 1250 >= 800（已滚出视口底部）
+    r19DocTop = 3100;
+    r20DocTop = 4600;
+    roCallback([{ target: listEl }]);
+    assert.equal(scrollTop, 3200, "旧锚点已被用户滚出视口底边时严禁反拉 scrollTop");
+    assert.equal(executor.getReadingAnchor()?.rowId, "r19");
+
+    executor.dispose();
+  } finally {
+    if (prevHtmlElement === undefined) delete globalThis.HTMLElement;
+    else globalThis.HTMLElement = prevHtmlElement;
+    if (prevResizeObserver === undefined) delete globalThis.ResizeObserver;
+    else globalThis.ResizeObserver = prevResizeObserver;
+  }
+
+  // D) 非有限数值（NaN / Infinity）传入移动端输入栏渐进折叠时必须安全归一化，绝不产出 NaNfr / NaNpx
+  const styleBag = new Map();
+  const mockEl = {
+    style: {
+      pointerEvents: "",
+      setProperty: (k, v) => styleBag.set(k, v),
+      removeProperty: k => styleBag.delete(k),
+    },
+  };
+  applyMobileComposerRevealStyle(mockEl, mockEl, Number.NaN);
+  assert.equal(styleBag.get("--composer-reveal"), "1");
+  assert.equal(styleBag.get("--composer-toolbar-gap"), "6px");
+  assert.equal(styleBag.has("--composer-rows"), false);
+
+  const compCtrl = createComposerScrollController({
+    enabled: true,
+    isNarrowViewport: () => true,
+    canCollapseNow: () => true,
+  });
+  compCtrl.scrollConversation(Number.NaN, { scrollTop: 500, scrollHeight: 2000, clientHeight: 700 });
+  assert.equal(compCtrl.getReveal(), 1, "NaN 滚动增量不得污染 reveal 状态");
+});

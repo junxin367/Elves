@@ -507,6 +507,16 @@ function applyDetachedScrollRestore(el: HTMLElement, controller: ScrollAnchorCon
   return maxScrollTop >= targetScrollTop - 1 && Math.abs(el.scrollTop - targetScrollTop) < 1;
 }
 
+/** 用户主动接管滚动意图：在从贴底跟随态切入上滑阅读的同一时刻同步捕获首帧阅读锚点，消除首帧 scroll 前的锚点真空期 */
+function applyUserScrollIntentWithAnchor(controller: ScrollAnchorController, anchorExecutor: TranscriptAnchorExecutor, direction: "up" | "down"): void {
+  const wasFollowing = controller.getState().autoFollow;
+  anchorExecutor.onUserScrollIntent();
+  const nextState = controller.onUserScrollIntent(direction);
+  if (direction === "up" && wasFollowing && !nextState.autoFollow) {
+    anchorExecutor.onUserScrollSettled();
+  }
+}
+
 /** 绑定原生滚轮/触控/滚动条/滚动事件与任务清单嵌套交接（从 VirtualizedTranscript 拆出，保持主组件紧凑可读） */
 function useTranscriptScrollListeners({
   scrollContainerRef,
@@ -573,8 +583,7 @@ function useTranscriptScrollListeners({
         if (used < 0) {
           pendingRestoreRef.current = null;
           onUserCancelPendingJump();
-          anchorExecutor.onUserScrollIntent();
-          controller.onUserScrollIntent("up");
+          applyUserScrollIntentWithAnchor(controller, anchorExecutor, "up");
           notifyUserScrollDelta(used, {
             scrollTop: el.scrollTop,
             scrollHeight: el.scrollHeight,
@@ -584,8 +593,7 @@ function useTranscriptScrollListeners({
         } else if (used > 0 || meta.atBottomDown) {
           pendingRestoreRef.current = null;
           onUserCancelPendingJump();
-          anchorExecutor.onUserScrollIntent();
-          controller.onUserScrollIntent("down");
+          applyUserScrollIntentWithAnchor(controller, anchorExecutor, "down");
           const effectiveDelta = used > 0 ? used : Math.max(0, meta.remaining ?? meta.totalDelta);
           if (effectiveDelta > 0) {
             notifyUserScrollDelta(effectiveDelta, {
@@ -615,8 +623,7 @@ function useTranscriptScrollListeners({
       if (wheelLayerTracker.resolveLayer(nestedCanConsume) === "nested") return;
       pendingRestoreRef.current = null;
       onUserCancelPendingJump();
-      anchorExecutor.onUserScrollIntent();
-      controller.onUserScrollIntent(event.deltaY < 0 ? "up" : "down");
+      applyUserScrollIntentWithAnchor(controller, anchorExecutor, event.deltaY < 0 ? "up" : "down");
       const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? el.clientHeight : 1;
       notifyUserScrollDelta(event.deltaY * unit, {
         scrollTop: el.scrollTop,
@@ -645,8 +652,7 @@ function useTranscriptScrollListeners({
       if (canNestedVerticalScrollConsume(event.target, el, scrollDelta)) return;
       pendingRestoreRef.current = null;
       onUserCancelPendingJump();
-      anchorExecutor.onUserScrollIntent();
-      controller.onUserScrollIntent(scrollDelta < 0 ? "up" : "down");
+      applyUserScrollIntentWithAnchor(controller, anchorExecutor, scrollDelta < 0 ? "up" : "down");
       notifyUserScrollDelta(scrollDelta, {
         scrollTop: el.scrollTop,
         scrollHeight: el.scrollHeight,
@@ -785,9 +791,13 @@ function useTranscriptVirtualizer<T extends TranscriptRowItem>({
     (offset, options, instance) => {
       const el = scrollContainerRef.current;
       anchorExecutor.clearReadingAnchor();
+      const isSmooth = options?.behavior === "smooth";
+      if (isSmooth) {
+        controller.beginProgrammaticNavigation({ smooth: true, targetTop: offset });
+      }
       controller.markProgrammaticScroll();
       elementScroll(offset, options, instance);
-      if (el) {
+      if (el && !isSmooth) {
         controller.syncScrollTop(el.scrollTop);
       }
     },
@@ -898,8 +908,7 @@ function createTranscriptKeyDownHandler(
     if (canNestedVerticalScrollConsume(event.target, el, deltaY)) return;
     pendingRestoreRef.current = null;
     onUserCancelPendingJump();
-    anchorExecutor.onUserScrollIntent();
-    controller.onUserScrollIntent(isUpKey ? "up" : "down");
+    applyUserScrollIntentWithAnchor(controller, anchorExecutor, isUpKey ? "up" : "down");
   };
 }
 

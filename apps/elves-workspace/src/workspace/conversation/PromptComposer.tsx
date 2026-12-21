@@ -147,7 +147,7 @@ function ComposerToolbarRow(toolbar: ComposerToolbarRowProps) {
         // 按 v0.1.3 基线还原手机分支（UIP-0195 连带，baseline-src style.css:1247 & composer.js:79）：<=760px 滚动折叠输入区时同步将工具栏 margin-top 归零（常态 6px / 审批紧凑态 4px）。
         "composer-toolbar flex flex-nowrap items-center justify-between gap-3 max-[760px]:-ml-[7px] max-[760px]:gap-1.5",
         compactForDock ? "mt-[4px]" : "mt-[6px]",
-        mobileScrollCollapsed && "max-[760px]:mt-0",
+        mobileScrollCollapsed && "max-[760px]:mt-[var(--composer-toolbar-gap,0px)]",
       )}
     >
       <div className="composer-controls flex min-w-0 flex-1 flex-nowrap items-center gap-2 overflow-hidden max-[760px]:gap-0">

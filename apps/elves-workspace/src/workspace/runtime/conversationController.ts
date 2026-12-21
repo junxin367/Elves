@@ -13,8 +13,8 @@ import {
   setPendingPassiveReadThreadId,
 } from "../../protocol/conversation/event-sync";
 import { unpackTurnsAroundResult } from "../../protocol/conversation/history";
-import { clearThreadInlineError, completedItem } from "../../protocol/conversation/history-state";
-import { currentLiveThreadLimit, liveThreadMatchesFingerprint } from "../../protocol/conversation/live-store";
+import { clearThreadInlineError, completedItem, legacySentDisplayTurn } from "../../protocol/conversation/history-state";
+import { currentLiveThreadLimit, isVirtualSentTurn, liveThreadMatchesFingerprint } from "../../protocol/conversation/live-store";
 import { acceptedSendItem } from "../../protocol/conversation/pending-state";
 import {
   acquireSessionLease as acquireProtocolSessionLease,
@@ -26,6 +26,7 @@ import {
 } from "../../protocol/conversation/session-model";
 import { clearStreamPacer } from "../../protocol/conversation/stream-pacer";
 import { mergeItemProjection, mergeRemoteImageProjection } from "../../protocol/conversation/transcript-events";
+import { computeContiguousTailOlderCursor } from "../../protocol/conversation/windowed-transcript";
 import { notifySidePanesCompactionChanged, readMainSessionState } from "../../protocol/core/pane-registry";
 import { session as coreSession } from "../../protocol/core/state";
 import { SESSION_STORE_SYNCING_ERROR_CODE, isSessionStoreSyncingError, sessionStoreSyncingMessage } from "../../protocol/core/store";
@@ -577,6 +578,114 @@ function applyChangeBlobsToItem(item: ThreadTurnItem, resolved: ReadonlyMap<stri
     return nextChange;
   });
   return itemMutated ? { ...item, changes: nextChanges } : item;
+}
+
+export interface ResolvePreservedEarlierLiveTurnsInput {
+  readonly switchToLiveTail: boolean;
+  readonly windowMode?: "live_tail" | "detached";
+  readonly hasExistingSlice: boolean;
+  readonly currentOlderCursor?: string | null;
+  readonly baseExistingTurns: readonly ThreadTurnRecord[];
+  readonly mergedPageTurns: readonly ThreadTurnRecord[];
+  readonly appendedLiveTailTurns: readonly ThreadTurnRecord[];
+  readonly effectiveOrder?: readonly string[];
+  readonly authoritativeOrder?: readonly string[];
+  readonly respNextCursor?: string | null;
+  readonly respTotalTurns?: number;
+  readonly threadEvicted?: ReadonlyMap<string, number>;
+  readonly editCutRevAtStart?: number;
+}
+
+export interface ResolvePreservedEarlierLiveTurnsResult {
+  readonly preservedEarlierTurns: readonly ThreadTurnRecord[];
+  readonly olderCursor: string | null;
+}
+
+// 对齐基线 history.ts::applyHistoryPageToState（ARCH-R11）：
+// LIVE_TAIL 增量重读最新页（尤其 Claude / Antigravity limit: 4 短页校准）时，完整保留已加载且与最新页连续衔接的更早历史轮次，
+// 并按权威全量 turnIds（computeContiguousTailOlderCursor）或既有分页游标同步 olderCursor，
+// 彻底杜绝回复完成后重读把上方已加载历史整段截断引发 scrollTop 钳制跳变与顶部重复分页加载。
+export function resolvePreservedEarlierLiveTurns(input: ResolvePreservedEarlierLiveTurnsInput): ResolvePreservedEarlierLiveTurnsResult {
+  const fallbackCursor = input.respNextCursor ?? null;
+  if (
+    input.switchToLiveTail ||
+    input.windowMode === "detached" ||
+    !input.hasExistingSlice ||
+    input.baseExistingTurns.length === 0 ||
+    input.mergedPageTurns.length === 0
+  ) {
+    return { preservedEarlierTurns: [], olderCursor: fallbackCursor };
+  }
+
+  const pageTurnIds = new Set(input.mergedPageTurns.map(turn => turn.id));
+  const appendedIds = new Set(input.appendedLiveTailTurns.map(turn => turn.id));
+  const authoritativeSet = Array.isArray(input.authoritativeOrder) ? new Set(input.authoritativeOrder) : null;
+  const isEligibleEarlierTurn = (turn: ThreadTurnRecord | undefined): turn is ThreadTurnRecord => {
+    if (!turn || typeof turn.id !== "string" || !turn.id) return false;
+    if (pageTurnIds.has(turn.id) || appendedIds.has(turn.id)) return false;
+    if (isVirtualSentTurn(turn) || legacySentDisplayTurn(turn)) return false;
+    if ((turn as { readonly remoteConfirmedDisplay?: boolean }).remoteConfirmedDisplay === true || turn.id.startsWith("remote-sent:")) return false;
+    if (input.threadEvicted && typeof input.editCutRevAtStart === "number") {
+      const evictedRev = input.threadEvicted.get(turn.id);
+      if (evictedRev !== undefined && input.editCutRevAtStart < evictedRev) return false;
+    }
+    if (authoritativeSet && !authoritativeSet.has(turn.id)) return false;
+    return true;
+  };
+
+  let preservedEarlierTurns: ThreadTurnRecord[] = [];
+  if (Array.isArray(input.effectiveOrder) && input.effectiveOrder.length > 0) {
+    const firstPageId = input.mergedPageTurns[0]?.id;
+    const firstPageOrderIdx = firstPageId ? input.effectiveOrder.indexOf(firstPageId) : -1;
+    if (firstPageOrderIdx > 0) {
+      const existingById = new Map<string, ThreadTurnRecord>();
+      for (const turn of input.baseExistingTurns) {
+        if (isEligibleEarlierTurn(turn)) existingById.set(turn.id, turn);
+      }
+      let startIdx = firstPageOrderIdx;
+      while (startIdx > 0) {
+        const prevOrderId = input.effectiveOrder[startIdx - 1];
+        if (!prevOrderId || !existingById.has(prevOrderId)) break;
+        startIdx -= 1;
+      }
+      if (startIdx < firstPageOrderIdx) {
+        preservedEarlierTurns = input.effectiveOrder
+          .slice(startIdx, firstPageOrderIdx)
+          .map(id => existingById.get(id))
+          .filter((turn): turn is ThreadTurnRecord => turn !== undefined);
+      }
+    }
+  } else {
+    const firstSharedIdx = input.baseExistingTurns.findIndex(turn => Boolean(turn?.id && pageTurnIds.has(turn.id)));
+    if (firstSharedIdx > 0) {
+      preservedEarlierTurns = input.baseExistingTurns.slice(0, firstSharedIdx).filter(isEligibleEarlierTurn);
+    }
+  }
+
+  const keptIds = new Set<string>();
+  for (const turn of preservedEarlierTurns) keptIds.add(turn.id);
+  for (const turn of input.mergedPageTurns) keptIds.add(turn.id);
+  for (const turn of input.appendedLiveTailTurns) keptIds.add(turn.id);
+
+  let olderCursor = fallbackCursor;
+  if (Array.isArray(input.authoritativeOrder) && input.authoritativeOrder.length > 0) {
+    // 仅在服务端返回全量权威轮次表（authoritativeOrder，从首轮 index=0 起算）时调用 computeContiguousTailOlderCursor；
+    // 若读取期间发生实时 $session:claudeOrder 更新，effectiveOrder 仅代表当前已加载局部窗口，严禁误算为 index=0 抹掉真实 olderCursor。
+    const computed = computeContiguousTailOlderCursor(input.authoritativeOrder, keptIds);
+    if (computed !== undefined) {
+      olderCursor = computed;
+    }
+  } else if (preservedEarlierTurns.length > 0 && input.currentOlderCursor !== undefined) {
+    const hasUnloadedServerHistory =
+      input.currentOlderCursor === null &&
+      fallbackCursor !== null &&
+      typeof input.respTotalTurns === "number" &&
+      Number.isInteger(input.respTotalTurns) &&
+      input.respTotalTurns > keptIds.size;
+    olderCursor = hasUnloadedServerHistory ? fallbackCursor : input.currentOlderCursor;
+  }
+
+  return { preservedEarlierTurns, olderCursor };
 }
 
 function applyHydratedBlobsToTurns(
@@ -2289,7 +2398,26 @@ class ConversationControllerRuntime {
         if (eligible) appendedLiveTailTurns.push(liveTurn);
       }
     }
-    const { turns: mergedTurns } = applyHydratedBlobsToTurns([...mergedWithPlanAndItems, ...appendedLiveTailTurns], this.getThreadHydratedBlobMap(threadId));
+    const effectiveOrder = hasNewerLiveClaudeOrder ? existingTurns.map(t => t.id) : respOrder;
+    const { preservedEarlierTurns, olderCursor } = resolvePreservedEarlierLiveTurns({
+      switchToLiveTail,
+      windowMode: currentSlice?.windowMode,
+      hasExistingSlice: Boolean(currentSlice),
+      currentOlderCursor: currentSlice?.olderCursor,
+      baseExistingTurns,
+      mergedPageTurns: mergedWithPlanAndItems,
+      appendedLiveTailTurns,
+      effectiveOrder,
+      authoritativeOrder: !hasNewerLiveClaudeOrder && Array.isArray(respOrder) ? respOrder : undefined,
+      respNextCursor: resp.nextCursor,
+      respTotalTurns: resp.totalTurns,
+      threadEvicted,
+      editCutRevAtStart,
+    });
+    const { turns: mergedTurns } = applyHydratedBlobsToTurns(
+      [...preservedEarlierTurns, ...mergedWithPlanAndItems, ...appendedLiveTailTurns],
+      this.getThreadHydratedBlobMap(threadId),
+    );
     // 按 6072e9be6 恢复（LP-0351）：旧位置 assets/harness/features/conversation/history-view.js:1311-1316,1356-1361
     // 识别真实 claude- UUID 会话与 backend === "claude"，Antigravity / Codex 始终清空残留 sessionPlan。
     const isClaudeThread =
@@ -2306,10 +2434,8 @@ class ConversationControllerRuntime {
           ? { sessionPlan: resp.sessionPlan }
           : {}
       : { sessionPlan: null };
-    const olderCursor = resp.nextCursor ?? null;
     const shared = { olderCursor, hasOlder: Boolean(olderCursor), hasNewer: false, totalTurns: resp.totalTurns, updatedAt: this.deps.now() };
     if (switchToLiveTail) live.setWindowMode(threadId, { windowMode: "live_tail", ...shared });
-    const effectiveOrder = hasNewerLiveClaudeOrder ? existingTurns.map(t => t.id) : respOrder;
     live.ingestTurnsPatch(threadId, {
       mode: "replace",
       turns: mergedTurns,
@@ -3186,14 +3312,26 @@ class ConversationControllerRuntime {
     if (!id || currentSlice?.transcriptChecking === true) return { ok: false, loadedCount: 0, hasOlder: Boolean(currentSlice?.olderCursor) };
     const cursor = currentSlice?.olderCursor;
     if (!cursor) return { ok: false, loadedCount: 0, hasOlder: false };
+    const windowModeAtStart = currentSlice?.windowMode ?? "live_tail";
+    const editCutRevAtStart = this.editCutRevision;
     return this.withExclusiveRead("history-older", id, opts.signal, async ({ signal, isStale }) => {
       const resp = await this.deps.callJson<HistoryReadResponse>("/api/read/history", { threadId: id, cursor }, { signal });
-      if (isStale()) return { ok: false, loadedCount: 0, hasOlder: Boolean(cursor) };
-      const olderTurns = Array.isArray(resp?.data) ? [...resp.data].reverse() : [];
       const live = this.deps.liveStore.getState();
+      const sliceNow = live.byThreadId[id];
+      if (isStale() || !sliceNow || sliceNow.windowMode !== windowModeAtStart || sliceNow.transcriptChecking === true) {
+        return { ok: false, loadedCount: 0, hasOlder: Boolean(sliceNow?.olderCursor ?? cursor) };
+      }
+      const rawOlderTurns = Array.isArray(resp?.data) ? [...resp.data].reverse() : [];
+      const threadEvicted = this.evictedEditTurns.get(id);
+      const olderTurns = threadEvicted
+        ? rawOlderTurns.filter(turn => {
+            const evictedRev = turn?.id ? threadEvicted.get(turn.id) : undefined;
+            return evictedRev === undefined || editCutRevAtStart >= evictedRev;
+          })
+        : rawOlderTurns;
       const olderCursor = resp?.nextCursor ?? null;
       const { turns: hydratedOlder } = applyHydratedBlobsToTurns(olderTurns, this.getThreadHydratedBlobMap(id));
-      const turns = mergeUniqueTurns(hydratedOlder, live.byThreadId[id]?.turns ?? []);
+      const turns = mergeUniqueTurns(hydratedOlder, sliceNow.turns);
       const patch = { mode: "replace" as const, turns, olderCursor, hasOlder: Boolean(olderCursor), totalTurns: resp?.totalTurns, updatedAt: this.deps.now() };
       live.ingestTurnsPatch(id, patch);
       this.advanceMediaReadVersion(id);
@@ -3268,6 +3406,8 @@ class ConversationControllerRuntime {
     const before = nonNegativeInt(params.before);
     const after = nonNegativeInt(params.after);
     const body = compactFields({ threadId: id, turnId, turnSeq, before, after });
+    // 发起远端 turnsAround 切窗前同步中止在途的顶部旧页补载，防止迟到旧页覆盖新切入的 DETACHED 窗口。
+    this.activeReads.get("history-older")?.abort(new DOMException("远端跳定位取代顶部历史分页", "AbortError"));
     return this.withExclusiveRead("jump", id, params.signal, async ({ signal, isStale }) => {
       const sliceAtJumpStart = this.deps.liveStore.getState().byThreadId[id];
       const wasDetachedBeforeJump = sliceAtJumpStart?.windowMode === "detached";

@@ -105,7 +105,8 @@ export function createComposerScrollController({
     // reveal 仅在移动端（<= 760px）才会折叠为 < 1；跨越 760px 切回桌面端触发 handleViewportChange 时
     // isNarrowViewport() 已为 false，因此必须按 reveal < 1 判定原折叠态，确保底部会话同步恢复贴底跟随。（LP-0523 按 6072e9be6 恢复）
     const wasCollapsed = reveal < 1;
-    reveal = Math.max(0, Math.min(1, value));
+    const safeValue = Number.isFinite(value) ? value : 1;
+    reveal = Math.max(0, Math.min(1, safeValue));
     onApplyRevealStyle?.(reveal);
     const nextCollapsed = enabled && isNarrowViewport() && reveal < 1;
     if (nextCollapsed !== lastCollapsed) {
@@ -128,7 +129,7 @@ export function createComposerScrollController({
     metrics: { readonly scrollTop: number; readonly scrollHeight: number; readonly clientHeight: number },
     { recheckFollow = true }: { readonly recheckFollow?: boolean } = {},
   ): { readonly expandedNow: boolean } => {
-    if (!enabled || !isNarrowViewport() || !delta || !canCollapseNow()) {
+    if (!enabled || !isNarrowViewport() || !Number.isFinite(delta) || delta === 0 || !canCollapseNow()) {
       return { expandedNow: false };
     }
     if (delta < 0) {

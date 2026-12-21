@@ -375,9 +375,13 @@ export function ComposerEditorSurface({
   return (
     <div
       className={cn(
-        "composer-input min-w-0",
-        "max-[760px]:grid max-[760px]:transition-[grid-template-rows,opacity] max-[760px]:duration-[180ms] max-[760px]:ease-out motion-reduce:transition-none",
-        mobileScrollCollapsed ? "max-[760px]:grid-rows-[0fr] max-[760px]:opacity-0" : "max-[760px]:grid-rows-[1fr] max-[760px]:opacity-100",
+        // 移动端（<=760px）上滑渐进折叠直接跟手消费 --composer-rows / --composer-reveal（零过渡滞后，消除松手后 180ms 迟到高度回缩）；
+        // 仅在展开回 1fr（!mobileScrollCollapsed）时保留 180ms ease-out 过渡（对齐 LP-0824 触底展开容差）。
+        "composer-input min-w-0 max-[760px]:grid motion-reduce:transition-none",
+        !mobileScrollCollapsed && "max-[760px]:transition-[grid-template-rows,opacity] max-[760px]:duration-[180ms] max-[760px]:ease-out",
+        mobileScrollCollapsed
+          ? "max-[760px]:grid-rows-[var(--composer-rows,0fr)] max-[760px]:opacity-[var(--composer-reveal,0)]"
+          : "max-[760px]:grid-rows-[var(--composer-rows,1fr)] max-[760px]:opacity-[var(--composer-reveal,1)]",
       )}
     >
       <div className="composer-input-content relative min-w-0 max-[760px]:min-h-0 max-[760px]:overflow-hidden">
