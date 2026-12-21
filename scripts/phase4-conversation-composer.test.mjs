@@ -17042,9 +17042,23 @@ test("侧边会话显示文档流 Token 统计栏时收敛 .composer-area 20px �
   );
 
   // 4) ComposerFooterBar 侧边单行无 pt-0.5（严格 20px 与主会话齐平），主会话保持 absolute top-full h-[20px]
-  const sideFooterHtml = renderToStaticMarkup(React.createElement(ComposerFooterBar, { metrics: sampleMetrics, isSidePane: true }));
+  const sampleQuota = {
+    backend: "claude",
+    windows: [
+      { key: "five_hour", short: "5h", label: "5小时", remainingPercent: 60 },
+      { key: "seven_day", short: "7d", label: "7天", remainingPercent: 48 },
+    ],
+  };
+  const sideFooterHtml = renderToStaticMarkup(React.createElement(ComposerFooterBar, { metrics: sampleMetrics, quota: sampleQuota, isSidePane: true }));
   assert.match(sideFooterHtml, /\bstatic\b[\s\S]*?\bmin-h-\[20px\]/, "侧边底栏须保持 static + min-h-[20px]");
   assert.doesNotMatch(sideFooterHtml, /data-role="composer-footer-bar"[^>]*\bpt-0\.5\b/, "侧边底栏不得包含多余 pt-0.5（2px）");
-  const mainFooterHtml = renderToStaticMarkup(React.createElement(ComposerFooterBar, { metrics: sampleMetrics, isSidePane: false }));
+  assert.doesNotMatch(sideFooterHtml, /data-role="claude-usage-trigger"/, "侧边会话即使传入额度也不得在底栏展示额度按钮");
+
+  const sideOnlyQuotaDockHtml = renderDock({ composerMetrics: null, quotaSummary: sampleQuota });
+  assert.doesNotMatch(sideOnlyQuotaDockHtml, /data-side-footer-in-flow="true"/, "侧边无统计仅有额度时不得撤掉 20px 底边距");
+  assert.doesNotMatch(sideOnlyQuotaDockHtml, /data-role="claude-usage-trigger"/, "侧边输入区容器即使传入额度也不得渲染额度按钮");
+
+  const mainFooterHtml = renderToStaticMarkup(React.createElement(ComposerFooterBar, { metrics: sampleMetrics, quota: sampleQuota, isSidePane: false }));
   assert.match(mainFooterHtml, /\babsolute inset-x-0 top-full h-\[20px\]/, "主会话底栏须保持 absolute inset-x-0 top-full h-[20px]");
+  assert.match(mainFooterHtml, /data-role="claude-usage-trigger"/, "主会话传入有效额度时仍须正常展示底栏额度按钮");
 });

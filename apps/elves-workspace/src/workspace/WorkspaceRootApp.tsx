@@ -7559,8 +7559,9 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           composerMetrics: aux.composerMetrics,
           // 按 6072e9be6 恢复（LP-0497）：透传活跃轮次实时耗时，驱动 Token 弹窗「本轮耗时」持续刷新。
           activeTurnDurationMs: aux.activeTurnDurationMs,
-          quotaSummary: aux.quotaSummary,
-          onQuotaRefresh: aux.onQuotaRefresh,
+          // 用户要求：侧边会话底部不能显示额度信息（桌面与手机/Android 整页查看侧边会话一致），切回主会话自动恢复展示。
+          quotaSummary: isViewingSideThread ? null : aux.quotaSummary,
+          onQuotaRefresh: isViewingSideThread ? undefined : aux.onQuotaRefresh,
           // 按 6072e9be6 恢复（LP-0170）：手机端整页查看侧边会话时隐藏主面板权限按钮，切回主会话恢复展示。
           sessionPermissionsSupported: sessionPermissionsSupported && !isViewingSideThread,
           onCopyImageNotice: (message, isError) => showNotice(message, isError),

@@ -414,8 +414,9 @@ function buildDockPromptComposerBaseProps(params: {
     onSavePromptOptimizationSettings: props.onSavePromptOptimizationSettings,
     fastMode: props.fastMode,
     onToggleFastMode: props.onToggleFastMode,
-    quotaSummary: props.quotaSummary as ExternalQuotaSummary | null | undefined,
-    onQuotaRefresh: props.onQuotaRefresh,
+    // 用户要求：侧边会话底部不显示额度信息（桌面与手机/Android 整页侧边统一口径）。
+    quotaSummary: isSidePane ? null : (props.quotaSummary as ExternalQuotaSummary | null | undefined),
+    onQuotaRefresh: isSidePane ? undefined : props.onQuotaRefresh,
   };
 }
 
@@ -536,7 +537,7 @@ export function ConversationDockStage({
     pane.paneKind !== "subagent" &&
     (pane.capabilities.canSend || pane.capabilities.readOnly || Boolean(props.sideExpiredMode) || props.externalWriter === true);
   // 与 PromptComposer / ComposerFooterBar 共用可见性判定（不依赖 :has() 以兼容旧版 Android WebView）：
-  // 侧边会话在非过期、非外部占用且实际展示统计或额度底栏时，将外层 20px 底边距收敛为 safe-area-bottom，避免底栏与 padding-bottom 叠加顶高编辑框。
+  // 侧边会话不显示额度信息；仅在非过期、非外部占用且实际展示统计底栏时，将外层 20px 底边距收敛为 safe-area-bottom，避免底栏与 padding-bottom 叠加顶高编辑框。
   const sideFooterInFlow =
     isSidePane &&
     shouldMountPromptComposer &&
@@ -547,6 +548,7 @@ export function ConversationDockStage({
       tokenUsage: props.tokenUsage,
       activeTurnDurationMs: props.activeTurnDurationMs,
       quota: props.quotaSummary as ExternalQuotaSummary | null | undefined,
+      isSidePane: true,
     }).visible;
 
   return (

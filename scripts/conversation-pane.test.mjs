@@ -8371,6 +8371,16 @@ test("[LP-0170] 手机整页查看侧边会话时主面板透传 sessionPermissi
     /canSwitchPermissionMode:\s*sessionPermissionsSupported\s*&&\s*!isViewingSideThread/,
     "LP-0170：手机端整页侧边会话能力投影必须同步关闭 canSwitchPermissionMode",
   );
+  assert.match(
+    rootSrc,
+    /quotaSummary:\s*isViewingSideThread\s*\?\s*null\s*:\s*aux\.quotaSummary/,
+    "手机端整页查看侧边会话时必须屏蔽主面板 quotaSummary，返回主会话自动恢复",
+  );
+  assert.match(
+    rootSrc,
+    /onQuotaRefresh:\s*isViewingSideThread\s*\?\s*undefined\s*:\s*aux\.onQuotaRefresh/,
+    "手机端整页查看侧边会话时必须屏蔽主面板 onQuotaRefresh，返回主会话自动恢复",
+  );
 });
 
 test("[LP-0639] composerCatalogController 加载 Claude Skills 同步写入 protocolSkillCatalogs 并驱动用户气泡解析 /cl-only 且不串味 Codex", async () => {
