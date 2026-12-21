@@ -32,7 +32,10 @@ import {
 } from "../reader/changesModels";
 import {
   buildSessionScopeKey,
+  buildTabDedupeKey,
   estimateJsonByteSize,
+  isHtmlFilePath,
+  isHtmlPreviewTab,
   isMarkdownFilePath,
   isOversizedHtmlPreviewError,
   isSafeHtmlPreviewUrl,
@@ -2653,7 +2656,7 @@ class ReaderRuntimeController {
         // 异步回包按后端规范路径 value.path 复核默认预览态（未指定行号且未手动覆盖偏好时）。
         const currentTab = this.store.sessions[resolved.scopeKey]?.tabs.find(t => t.id === tabId);
         const isPlainText = fileData.previewKind === undefined || fileData.previewKind === "text" || fileData.previewKind === "markdown";
-        if (currentTab && isPlainText && !currentTab.line) {
+        if (currentTab && isPlainText && !currentTab.line && !isHtmlPreviewTab(currentTab)) {
           const hasManualPref =
             (currentTab.preferredSourceMode !== null && currentTab.preferredSourceMode !== undefined) ||
             (currentTab.computedViewMode !== undefined && currentTab.viewMode !== currentTab.computedViewMode);
@@ -2686,18 +2689,37 @@ class ReaderRuntimeController {
     }
     this.mobileOverlay.advanceEpoch();
     const allowHtmlPreview = this.options.getCapabilities?.().workspaceHtmlPreview === true;
-    // 用户要求（2026-12-18 15:33）：所有入口打开 HTML 文件默认使用隔离预览显示；指定正整数行号、显式切回源码或非桌面端继续走源码。
+    // 用户要求（2026-12-18 15:33 & 2026-12-20）：所有入口打开 HTML 文件默认使用隔离预览显示，并与源码共用同一个 file 标签页原地切换；
+    // 指定正整数行号、显式切回源码或非桌面端继续走源码，且已手动切换为源码的同路径标签不被强行弹回预览。
     if (shouldOpenHtmlAsPreview(path, { allowHtmlPreview, line: opts.line, preferSource: opts.preferSource })) {
       const resolved = resolveScopeTarget(target);
       if (!resolved || this.disposed) return null;
+      const dedupeKey = buildTabDedupeKey({
+        kind: "file",
+        scopeKey: resolved.scopeKey,
+        path,
+        sourceThreadId: target.sourceThreadId ?? undefined,
+        sourceProjectId: target.sourceProjectId ?? undefined,
+      });
+      const existingTab = this.store.sessions[resolved.scopeKey]?.tabs.find(t => t.dedupeKey === dedupeKey);
+      if (existingTab?.preferredSourceMode === true) {
+        return this.openScopedTab(
+          target,
+          { kind: "file", path, line: opts.line ?? null, defaultViewMode: "preview" },
+          (_r, tabId) => this.loadFile(target, tabId, path, { window: opts.window, format: opts.format }),
+          { includeSourceThread: true, guard: Boolean(path) },
+        );
+      }
       let oversized = false;
       const opened = this.store.openTab(
         {
           sourceProjectId: target.sourceProjectId ?? undefined,
           sourceThreadId: target.sourceThreadId ?? undefined,
           loadState: "loading",
-          kind: "html-preview",
+          kind: "file",
           path,
+          line: null,
+          defaultViewMode: "preview",
         },
         resolved.scopeKey,
       );
@@ -2708,20 +2730,25 @@ class ReaderRuntimeController {
         },
       });
       if (oversized && !this.disposed) {
-        // 超过 4 MiB（HTTP 413）自动移除预览标签并无缝降级为分块源码滚动视图
-        this.store.closeTab(opened.tab.id, resolved.scopeKey);
-        return this.openScopedTab(
-          target,
-          { kind: "file", path, line: opts.line ?? null },
-          (_r, tabId) => this.loadFile(target, tabId, path, { window: opts.window, format: opts.format }),
-          { includeSourceThread: true, guard: Boolean(path) },
+        // 超过 4 MiB（HTTP 413）在同一个标签内原地降级为分块源码滚动视图，不关闭重建标签
+        this.store.updateTab(
+          opened.tab.id,
+          { viewMode: "source", computedViewMode: "source", preferredSourceMode: true, htmlPreviewData: null, errorMessage: null },
+          resolved.scopeKey,
         );
+        await this.loadFile(target, opened.tab.id, path, { window: opts.window, format: opts.format });
       }
       return opened.tab.id;
     }
     return this.openScopedTab(
       target,
-      { kind: "file", path, line: opts.line ?? null },
+      {
+        kind: "file",
+        path,
+        line: opts.line ?? null,
+        ...(opts.preferSource ? { viewMode: "source", preferredSourceMode: true } : {}),
+        ...(allowHtmlPreview && isHtmlFilePath(path) ? { defaultViewMode: "preview" } : {}),
+      },
       (_r, tabId) => this.loadFile(target, tabId, path, { window: opts.window, format: opts.format }),
       { includeSourceThread: true, guard: Boolean(path) },
     );
@@ -3273,14 +3300,20 @@ class ReaderRuntimeController {
     );
 
   openHtmlPreviewTab = (target: ReaderTargetIdentity, path: string, opts: { readonly reloadSeq?: number } = {}): Promise<string | null> =>
-    this.openScopedTab(target, { kind: "html-preview", path }, (resolved, tabId) => this.loadHtmlPreview(resolved, tabId, path, opts), {
-      includeSourceThread: true,
-      requireLoadResult: true,
-      guard: Boolean(path),
-    });
+    this.openScopedTab(
+      target,
+      { kind: "file", path, line: null, viewMode: "preview", preferredSourceMode: false, defaultViewMode: "preview" },
+      (resolved, tabId) => this.loadHtmlPreview(resolved, tabId, path, opts),
+      {
+        includeSourceThread: true,
+        requireLoadResult: true,
+        guard: Boolean(path),
+      },
+    );
 
   private loadHtmlPreview(resolved: ResolvedScope, tabId: string, path: string, opts: { reloadSeq?: number; quiet?: AbortSignal; onOversized?: () => void }) {
-    const previous = opts.quiet ? this.store.sessions[resolved.scopeKey]?.tabs.find(t => t.id === tabId)?.htmlPreviewData : null;
+    const existingPreview = this.store.sessions[resolved.scopeKey]?.tabs.find(t => t.id === tabId)?.htmlPreviewData ?? null;
+    const previous = opts.quiet ? existingPreview : null;
     const live = this.options.getCapabilities?.().workspaceFilesLive;
     return this.runScopedTabLoad(resolved.scopeKey, tabId, {
       quiet: opts.quiet,
@@ -3309,8 +3342,9 @@ class ReaderRuntimeController {
         if (result.notModified === true && previous) return { value: previous, patch: {} };
         const leaseId = asOptionalString(result?.leaseId) ?? "";
         const previewUrl = asOptionalString(result?.url) ?? "";
-        // 标签中途关闭或授权切换、或地址非法时立即撤销孤儿租约，杜绝服务端泄漏。
-        const valid = this.store.isScopedRequestValid(token);
+        // 标签中途关闭、切回源码、授权切换或地址非法时立即撤销孤儿租约，杜绝服务端泄漏。
+        const currentTab = this.store.sessions[resolved.scopeKey]?.tabs.find(t => t.id === tabId);
+        const valid = this.store.isScopedRequestValid(token) && isHtmlPreviewTab(currentTab);
         if (!valid || result?.ok !== true || !leaseId || !isSafeHtmlPreviewUrl(previewUrl)) {
           if (leaseId) void this.revokeHtmlPreviewLease(leaseId);
           if (!valid) return null;
@@ -3321,7 +3355,7 @@ class ReaderRuntimeController {
           leaseId,
           previewUrl,
           revision: asOptionalString(result.revision),
-          reloadSeq: opts.reloadSeq ?? (previous ? (previous.reloadSeq ?? 0) + 1 : 0),
+          reloadSeq: opts.reloadSeq ?? (existingPreview ? (existingPreview.reloadSeq ?? 0) + 1 : 0),
         };
         return { value: htmlPreviewData, patch: { htmlPreviewData } };
       },
@@ -4426,7 +4460,12 @@ class ReaderRuntimeController {
     if (tab.kind === "diff" && tab.section)
       return this.loadDiff(target, tab.id, { path: tab.path, section: tab.section, repository: tab.repository }, { fresh, quiet });
     if (tab.kind === "files") return this.loadDirectory(target, tab.id, tab.filesMeta?.path ?? tab.path, { quiet });
-    if (tab.kind === "file") return this.loadFile(target, tab.id, tab.path, { quiet });
+    if (tab.kind === "file") {
+      if (isHtmlPreviewTab(tab)) {
+        return this.options.getCapabilities?.().workspaceFilesLive ? this.loadHtmlPreview(resolved, tab.id, tab.path, { quiet }) : undefined;
+      }
+      return this.loadFile(target, tab.id, tab.path, { quiet });
+    }
     if (tab.kind === "html-preview" && this.options.getCapabilities?.().workspaceFilesLive) {
       return this.loadHtmlPreview(resolved, tab.id, tab.path, { quiet });
     }

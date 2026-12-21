@@ -313,14 +313,16 @@ test("测试 2：5 类标签共存、重复目标 dedupeKey 复用、Diff 仓库
     path: "temp/demo.html",
     htmlPreviewData: { path: "temp/demo.html", html: "<h1>Hello</h1>" },
   });
-  const htmlSourceRes = store.getState().openTab({ kind: "file", path: "temp/demo.html" });
+  const htmlSourceRes = store.getState().openTab({ kind: "file", path: "temp/demo.html", viewMode: "source", preferredSourceMode: true });
 
   assert.equal(filesRes.reused, false);
   assert.equal(changesRes.reused, false);
   assert.equal(mdRes.tab.viewMode, "preview", "无行号打开 Markdown 默认进入预览模式");
+  assert.equal(htmlRes.tab.kind, "file", "HTML 预览与源码统一使用 file 标签");
+  assert.equal(htmlRes.tab.viewMode, "preview", "HTML 预览模式打开时 viewMode 应为 preview");
 
-  // 列表与所有详情同时共存（共 9 个独立标签）
-  assert.equal(store.getState().sessions["thread:main"].tabs.length, 9);
+  // 列表与所有详情同时共存（HTML 预览与源码复用同一标签，共 8 个独立标签）
+  assert.equal(store.getState().sessions["thread:main"].tabs.length, 8);
   assert.ok(
     store.getState().sessions["thread:main"].tabs.some(t => t.kind === "files"),
     "打开详情不得关闭 files 列表",
@@ -329,7 +331,10 @@ test("测试 2：5 类标签共存、重复目标 dedupeKey 复用、Diff 仓库
     store.getState().sessions["thread:main"].tabs.some(t => t.kind === "changes"),
     "打开详情不得关闭 changes 列表",
   );
-  assert.notEqual(htmlRes.tab.id, htmlSourceRes.tab.id, "同路径 HTML 源码与沙盒预览应独立共存");
+  assert.equal(htmlSourceRes.reused, true, "同路径 HTML 切到源码必须复用原标签而非新开标签页");
+  assert.equal(htmlSourceRes.tab.id, htmlRes.tab.id, "同路径 HTML 预览与源码必须在同一个标签内原地切换");
+  assert.equal(htmlSourceRes.tab.viewMode, "source");
+  assert.equal(htmlSourceRes.tab.htmlPreviewData, null, "同标签从 HTML 预览切到源码必须清空旧预览数据");
   assert.notEqual(diffUnstaged.tab.id, diffStaged.tab.id, "不同暂存分区 Diff 必须独立");
   assert.notEqual(diffUnstaged.tab.id, diffOtherRepo.tab.id, "不同仓库同名 Diff 必须独立");
 
@@ -340,7 +345,7 @@ test("测试 2：5 类标签共存、重复目标 dedupeKey 复用、Diff 仓库
   assert.equal(dupFile.tab.id, fileRes.tab.id);
   assert.equal(dupFile.tab.scrollTop, 420, "复用标签不得清空原阅读位置");
   assert.equal(store.getState().sessions["thread:main"].activeTabId, fileRes.tab.id);
-  assert.equal(store.getState().sessions["thread:main"].tabs.length, 9);
+  assert.equal(store.getState().sessions["thread:main"].tabs.length, 8);
 
   // Markdown 指定正整数行号重新打开时临时切入源码并记录行号
   const mdWithLine = store.getState().openTab({ kind: "file", path: "docs/guide.md", line: 24 });
@@ -772,7 +777,7 @@ test("测试 7：源码架构与安全合规守卫（VirtualizedDiffView / panel
   assert.match(viewsSource, /<MarkdownView[\s\S]*fileDocument/, "Markdown 文件详情必须复用 Phase 1 MarkdownView");
 
   // 4. WorkspaceReader 接入 Phase 1 OPT-025 panelPushController、桌面专属隐藏保活 HTML iframe、以及移动端 @elves/ui MobileScreen
-  const workspaceSource = `${sources.get("WorkspaceReader.tsx") ?? ""}\n${sources.get("MobileReaderOverlay.tsx") ?? ""}\n${sources.get("useReaderHooks.ts") ?? ""}`;
+  const workspaceSource = `${sources.get("WorkspaceReader.tsx") ?? ""}\n${sources.get("ReaderTabContentDispatcher.tsx") ?? ""}\n${sources.get("MobileReaderOverlay.tsx") ?? ""}\n${sources.get("useReaderHooks.ts") ?? ""}`;
   assert.match(workspaceSource, /createPanelPushController/, "WorkspaceReader 必须接入 Phase 1 panelPushController");
   assert.match(workspaceSource, /acquireAnchorToken/, "拖拽调宽必须经 panelPushController 申请独立 anchorToken");
   assert.match(workspaceSource, /releaseAnchorToken/, "拖拽结束/取消必须释放 anchorToken");
@@ -782,7 +787,11 @@ test("测试 7：源码架构与安全合规守卫（VirtualizedDiffView / panel
     /collectKeptAliveHtmlPreviewTabs\(sessions,\s*\{\s*activeScopeKey\s*\}\)/,
     "WorkspaceReader 必须向 collectKeptAliveHtmlPreviewTabs 透传 activeScopeKey",
   );
-  assert.match(workspaceSource, /!effectiveIsMobile[\s\S]*keptAliveHtmlTabs\.map/, "移动端时严禁在桌面 <aside> 同时挂载保活 HTML iframe");
+  assert.match(
+    workspaceSource,
+    /!effectiveIsMobile[\s\S]*<HtmlPreviewKeepAliveLayer[\s\S]*allHtmlPreviewTabs=\{allHtmlPreviewTabs\}/,
+    "移动端时严禁在桌面 <aside> 同时挂载保活 HTML iframe",
+  );
   assert.match(workspaceSource, /hidden=\{!isCurrentHtmlVisible\}/, "非激活会话或标签的 HTML iframe 必须以 hidden 保活而不卸载");
   assert.match(workspaceSource, /<MobileScreen/, "移动端必须使用 @elves/ui MobileScreen 整页导航");
   assert.match(workspaceSource, /role="separator"/, "桌面端必须提供可键盘访问与拖拽的调宽分隔线");
@@ -2331,8 +2340,10 @@ test("2026-12-18 回归：手机端会话菜单子页面动画对准基线（100
   assert.match(mobileOverlaySrc, /lastSnapshotRef/, "退场 165ms 期间须保留最后有效页面快照防止空壳白屏滑出");
 });
 
-test("2026-12-18 回归：全入口 HTML 文件默认预览显示（带行号/切源码/非桌面保持源码，超 4 MiB HTTP 413 自动降级源码）", async () => {
-  const { shouldOpenHtmlAsPreview, isOversizedHtmlPreviewError } = await importWorkspaceModule("apps/elves-workspace/src/workspace/reader/readerModels.ts");
+test("2026-12-18 & 2026-12-20 回归：全入口 HTML 默认预览且与源码在同一个标签页内原地切换（带行号临时源码/超 4 MiB 413 原地降级/非桌面保持源码）", async () => {
+  const { shouldOpenHtmlAsPreview, isOversizedHtmlPreviewError, isHtmlPreviewTab } = await importWorkspaceModule(
+    "apps/elves-workspace/src/workspace/reader/readerModels.ts",
+  );
   const { createReaderController } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/readerController.ts");
 
   // 1) 纯判定函数全分支
@@ -2346,27 +2357,29 @@ test("2026-12-18 回归：全入口 HTML 文件默认预览显示（带行号/�
   assert.equal(isOversizedHtmlPreviewError({ status: 413 }), true);
   assert.equal(isOversizedHtmlPreviewError({ status: 500 }), false);
 
-  // 2) ReaderController.openFileTab 协议流：默认 HTML 预览 / 带行号进源码 / preferSource 进源码 / 413 自动无缝降级源码 / 非桌面进源码
+  // 2) ReaderController.openFileTab 协议流：默认 HTML 预览 / 带行号同标签临时切源码 / 无行号恢复预览 / preferSource 进源码 / 413 同标签原地降级 / 非桌面进源码
   const validHex40 = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
   const calls = [];
   const store = createReaderStore({ storage: null });
   let htmlCapable = true;
+  let leaseSeq = 0;
   const controller = createReaderController({
     readerStore: store,
     getCapabilities: () => ({ workspaceFilePreview: true, workspaceHtmlPreview: htmlCapable, workspaceChangesLive: false }),
     transport: {
       request: async (endpoint, options = {}) => {
-        calls.push({ endpoint, path: options.body?.path });
+        calls.push({ method: options.method || "GET", endpoint, path: options.body?.path });
         if (endpoint === "/api/workspace/html-preview-session") {
           if (options.body?.path === "huge.html") {
             const err = new Error("HTML 文件超过 4 MiB");
             err.status = 413;
             throw err;
           }
+          leaseSeq += 1;
           return {
             ok: true,
-            leaseId: "lease-default-1",
-            url: `http://elves-preview-${validHex40}.localhost:45223/preview/lease-default-1/${encodeURIComponent(options.body?.path || "demo.html")}`,
+            leaseId: `lease-default-${leaseSeq}`,
+            url: `http://elves-preview-${validHex40}.localhost:45223/preview/lease-default-${leaseSeq}/${encodeURIComponent(options.body?.path || "demo.html")}`,
           };
         }
         return { ok: true, path: options.body?.path, text: "<html><body>ok</body></html>", size: 28 };
@@ -2377,31 +2390,53 @@ test("2026-12-18 回归：全入口 HTML 文件默认预览显示（带行号/�
   const identity = { scopeKey: "thread:html-def-1", threadId: "html-def-1" };
   store.getState().setActiveSessionScope(identity.scopeKey);
 
-  // 默认打开普通 HTML -> 进入 html-preview
+  // 默认打开普通 HTML -> 在 file 标签内进入 preview 模式
   const previewId = await controller.openFileTab(identity, "temp/compare.html");
   const previewTab = store.getState().sessions[identity.scopeKey].tabs.find(t => t.id === previewId);
-  assert.equal(previewTab?.kind, "html-preview", "桌面端打开 HTML 文件默认须进入 html-preview 预览模式");
+  assert.equal(previewTab?.kind, "file", "HTML 预览与源码统一使用 file 标签");
+  assert.equal(previewTab?.viewMode, "preview", "桌面端打开 HTML 文件默认须进入 preview 预览模式");
+  assert.equal(isHtmlPreviewTab(previewTab), true);
 
-  // 带正整数行号 -> 临时进入源码
+  // 带正整数行号打开同一文件 -> 复用同一个标签原地临时切入源码并撤销旧预览租约
   const lineSourceId = await controller.openFileTab(identity, "temp/compare.html", { line: 8 });
   const lineSourceTab = store.getState().sessions[identity.scopeKey].tabs.find(t => t.id === lineSourceId);
+  assert.equal(lineSourceId, previewId, "带行号打开已预览 HTML 必须复用同一个标签页，不得新开第二个标签");
+  assert.equal(store.getState().sessions[identity.scopeKey].tabs.filter(t => t.path === "temp/compare.html").length, 1, "同路径 HTML 只能存在 1 个标签页");
   assert.equal(lineSourceTab?.kind, "file");
+  assert.equal(lineSourceTab?.viewMode, "source");
   assert.equal(lineSourceTab?.line, 8);
+  assert.ok(
+    calls.some(c => c.method === "DELETE" && c.endpoint === "/api/workspace/html-preview-session/lease-default-1"),
+    "带行号临时切入源码时必须立即撤销原 HTML 预览租约",
+  );
 
-  // 显式 preferSource -> 进入源码不回弹
+  // 再次无行号打开同一文件 -> 未污染偏好，自动在同一标签内恢复预览模式
+  const restoredPreviewId = await controller.openFileTab(identity, "temp/compare.html");
+  const restoredPreviewTab = store.getState().sessions[identity.scopeKey].tabs.find(t => t.id === restoredPreviewId);
+  assert.equal(restoredPreviewId, previewId);
+  assert.equal(restoredPreviewTab?.viewMode, "preview", "行号临时切源码不得污染后续无行号默认预览偏好");
+
+  // 显式 preferSource -> 进入源码且后续无行号打开不弹回预览
   const explicitSourceId = await controller.openFileTab(identity, "temp/other.html", { preferSource: true });
   const explicitSourceTab = store.getState().sessions[identity.scopeKey].tabs.find(t => t.id === explicitSourceId);
   assert.equal(explicitSourceTab?.kind, "file");
+  assert.equal(explicitSourceTab?.viewMode, "source");
+  assert.equal(explicitSourceTab?.preferredSourceMode, true);
+  const reopenManualSourceId = await controller.openFileTab(identity, "temp/other.html");
+  assert.equal(reopenManualSourceId, explicitSourceId);
+  assert.equal(
+    store.getState().sessions[identity.scopeKey].tabs.find(t => t.id === reopenManualSourceId)?.viewMode,
+    "source",
+    "用户手动选择源码的 HTML 再次无行号打开应保持源码模式",
+  );
 
-  // 超 4 MiB HTML（后端返回 413）-> 自动移除预览标签并无缝降级打开源码
+  // 超 4 MiB HTML（后端返回 413）-> 在同一个标签内原地降级为源码视图
   const hugeId = await controller.openFileTab(identity, "huge.html");
   const hugeTab = store.getState().sessions[identity.scopeKey].tabs.find(t => t.id === hugeId);
-  assert.equal(hugeTab?.kind, "file", "HTTP 413 超大 HTML 必须自动降级为源码视图");
-  assert.equal(
-    store.getState().sessions[identity.scopeKey].tabs.some(t => t.path === "huge.html" && t.kind === "html-preview"),
-    false,
-    "降级后不得残留失败的 huge.html 预览标签",
-  );
+  assert.equal(hugeTab?.kind, "file", "HTTP 413 超大 HTML 必须原地降级为源码视图");
+  assert.equal(hugeTab?.viewMode, "source");
+  assert.equal(store.getState().sessions[identity.scopeKey].tabs.filter(t => t.path === "huge.html").length, 1, "降级后同路径只应保留 1 个源码标签");
+  assert.equal(isHtmlPreviewTab(hugeTab), false, "降级后不得保持 HTML 预览态");
 
   // 非桌面端（workspaceHtmlPreview=false）-> 保持源码且不请求预览租约
   const prevLeaseCalls = calls.filter(c => c.endpoint === "/api/workspace/html-preview-session").length;
@@ -2409,14 +2444,15 @@ test("2026-12-18 回归：全入口 HTML 文件默认预览显示（带行号/�
   const remoteId = await controller.openFileTab(identity, "remote.html");
   const remoteTab = store.getState().sessions[identity.scopeKey].tabs.find(t => t.id === remoteId);
   assert.equal(remoteTab?.kind, "file", "非桌面端打开 HTML 须保持源码模式");
+  assert.equal(remoteTab?.viewMode, "source");
   assert.equal(calls.filter(c => c.endpoint === "/api/workspace/html-preview-session").length, prevLeaseCalls, "非桌面端绝不能请求预览租约");
   controller.dispose();
 
   // 3) WorkspaceReader 与 FilePreviewStandaloneApp 接线核对
   const readerSrc = readFileSync(path.join(READER_DIR, "WorkspaceReader.tsx"), "utf8");
   const standaloneSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/FilePreviewStandaloneApp.tsx"), "utf8");
-  assert.match(readerSrc, /shouldOpenHtmlAsPreview\(path, \{ allowHtmlPreview: allowHtmlPreview && Boolean\(onLoadHtmlPreview\), line, preferSource \}\)/);
-  assert.match(standaloneSrc, /if \(openedTab\?\.kind === "html-preview"\)/, "独立预览窗打开 HTML 同样须默认挂载 HtmlPreviewView");
+  assert.match(readerSrc, /shouldOpenHtmlAsPreview\(path, \{ allowHtmlPreview: canPreviewHtml, line, preferSource \}\)/);
+  assert.match(standaloneSrc, /if \(isHtmlPreviewTab\(activeTab\)\)/, "独立预览窗打开 HTML 同样须通过 isHtmlPreviewTab 挂载 HtmlPreviewView");
 });
 
 test("2026-12-18 回归：文件树目录展开箭头使用几何对称 SVG chevronRight，避免文本字符旋转后垂直偏移", () => {
@@ -3532,6 +3568,7 @@ async function createTsxHarness(fileName, exportNames, extraScope = {}) {
           startMediaPlayback: sharedMediaDialogs.startMediaPlayback,
         }
       : {}),
+    isHtmlPreviewTab: readerStoreMod.isHtmlPreviewTab,
     isSafeImageSourceUrl,
     isSafeMediaStreamUrl,
     __h: createEl,
@@ -6880,8 +6917,13 @@ test("[LP-0186/0304/0767/0821/0187/0676/0268/0404/0763/0764/0364/0753/0194] Wave
   assert.match(rootSrc, /onRevealInFolder:\s*target\s*=>/, "WorkspaceRootApp 须向 WorkspaceReader 透传 onRevealInFolder");
   assert.match(rootSrc, /resolveAbsolutePath:\s*target\s*=>/, "WorkspaceRootApp 须向 WorkspaceReader 透传 resolveAbsolutePath");
 
-  // 2) LP-0187: HtmlPreviewView 切换「源码」时须同步撤销当前标签 HTML 隔离预览租约
-  assert.match(readerSrc, /onOpenSource=[\s\S]{0,420}htmlPreviewData:\s*null/, "WorkspaceReader onOpenSource 须清空 htmlPreviewData 触发撤销预览租约");
+  // 2) LP-0187 & 2026-12-20: HtmlPreviewView 切换「源码」时须在同一个标签内原地切换并清空 htmlPreviewData 触发撤销预览租约
+  assert.match(
+    readerSrc,
+    /switchHtmlTabToSource[\s\S]{0,420}htmlPreviewData:\s*null/,
+    "WorkspaceReader switchHtmlTabToSource 须清空 htmlPreviewData 触发撤销预览租约",
+  );
+  assert.match(readerSrc, /onSwitchToSource=\{switchHtmlTabToSource\}/, "WorkspaceReader 须将 switchHtmlTabToSource 传给桌面 HTML 保活层");
 
   // 4) LP-0676: loadOpenInTargets 须按 applicationIds 白名单过滤未知目标并去重
   const store676 = createReaderStore({ storage: null });

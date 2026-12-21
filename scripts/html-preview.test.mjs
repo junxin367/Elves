@@ -469,10 +469,17 @@ test("本机桌面端 HTML 默认跨源隔离预览，统一提供预览/源码�
         await controller.openHtmlPreviewTab(identity, "E:/external/demo.html", { reloadSeq: 1 });
         const sourceTabId = await controller.openFileTab(identity, "E:/external/demo.html", { line: 12 });
         const sourceTab = store.getState().sessions[identity.scopeKey].tabs.find(t => t.id === sourceTabId);
+        const tabCountAfterLine = store.getState().sessions[identity.scopeKey].tabs.length;
+        // 再切回预览获取第 3 个租约，随后切换授权验证立即撤销
+        const restoredPreviewTabId = await controller.openHtmlPreviewTab(identity, "E:/external/demo.html");
+        const tabCountAfterRestore = store.getState().sessions[identity.scopeKey].tabs.length;
         const reset = store.getState().resetForAuthChange(2);
         return {
           previewTabId,
           sourceTabId,
+          restoredPreviewTabId,
+          tabCountAfterLine,
+          tabCountAfterRestore,
           sourceKind: sourceTab?.kind,
           sourceLine: sourceTab?.line,
           sourceViewMode: sourceTab?.viewMode,
@@ -489,14 +496,21 @@ test("本机桌面端 HTML 默认跨源隔离预览，统一提供预览/源码�
       ctrlResult.calls.some(c => c.method === "DELETE" && c.endpoint === "/api/workspace/html-preview-session/ctrl-lease-1"),
       "刷新换新租约后必须 DELETE 撤销旧租约",
     );
-    assert.ok(ctrlResult.sourceTabId && ctrlResult.sourceTabId !== ctrlResult.previewTabId);
+    assert.equal(ctrlResult.sourceTabId, ctrlResult.previewTabId, "同路径 HTML 带行号切源码必须复用原标签页，不得新开第二个标签");
+    assert.equal(ctrlResult.restoredPreviewTabId, ctrlResult.previewTabId, "再切回预览必须仍为同一个标签页");
+    assert.equal(ctrlResult.tabCountAfterLine, 1, "切到带行号源码后该文件只能有 1 个标签页");
+    assert.equal(ctrlResult.tabCountAfterRestore, 1, "切回预览后该文件只能有 1 个标签页");
     assert.equal(ctrlResult.sourceKind, "file");
     assert.equal(ctrlResult.sourceLine, 12);
     assert.equal(ctrlResult.sourceViewMode, "source");
+    assert.ok(
+      ctrlResult.calls.some(c => c.method === "DELETE" && c.endpoint === "/api/workspace/html-preview-session/ctrl-lease-2"),
+      "同标签切到源码时必须立即 DELETE 撤销原预览租约",
+    );
     assert.equal(ctrlResult.revokedOnReset, 1);
-    assert.ok(ctrlResult.calls.some(c => c.method === "DELETE" && c.endpoint === "/api/workspace/html-preview-session/ctrl-lease-2"));
+    assert.ok(ctrlResult.calls.some(c => c.method === "DELETE" && c.endpoint === "/api/workspace/html-preview-session/ctrl-lease-3"));
 
-    // 2) 真实 React DOM 验证 sandbox / referrerpolicy / 刷新 / 源码切换 / 外部打开 / 主题变化不重建 iframe
+    // 2) 真实 React DOM 验证 sandbox / referrerpolicy / 刷新 / 同标签原地预览与源码分段切换 / 无安全沙盒与浏览器打开 / 主题变化不重建 iframe
     const result = await evalInPage(
       cdp,
       `(async () => {
@@ -504,6 +518,8 @@ test("本机桌面端 HTML 默认跨源隔离预览，统一提供预览/源码�
         fx.store.getState().setActiveSessionScope("thread:dom-1");
         fx.store.getState().openTab({ kind: "html-preview", path: "temp/demo.html" }, "thread:dom-1");
         await new Promise(r => setTimeout(r, 80));
+        const initialTabId = fx.store.getState().sessions["thread:dom-1"].activeTabId;
+        const initialTabCount = document.querySelectorAll('[data-workspace-reader="desktop"] .workspace-reader-tabs [role="tab"]').length;
         const frame1 = document.querySelector('[data-reader-view="html-preview"] iframe');
         const sandbox = frame1?.getAttribute("sandbox");
         const refPolicy = frame1?.getAttribute("referrerpolicy");
@@ -522,21 +538,35 @@ test("本机桌面端 HTML 默认跨源隔离预览，统一提供预览/源码�
         buttons.find(b => b.getAttribute("aria-label") === "刷新预览" || b.textContent?.includes("刷新"))?.click();
         await new Promise(r => setTimeout(r, 80));
         const src2 = document.querySelector('[data-reader-view="html-preview"] iframe')?.getAttribute("src");
-        // 点击「源码」分段选项打开源码标签（LP-0187：切源码立即撤销当前 HTML 预览租约 lease-2）
+        // 点击「源码」分段选项在同一个标签内原地切到源码（LP-0187：切源码立即撤销当前 HTML 预览租约 lease-2 并销毁 iframe）
         const sourceBtn = [...(previewHost?.querySelectorAll("button, [role='radio']") ?? [])].find(b => b.textContent?.trim() === "源码");
         sourceBtn?.click();
-        await new Promise(r => setTimeout(r, 60));
+        await new Promise(r => setTimeout(r, 80));
+        const sourceTabId = fx.store.getState().sessions["thread:dom-1"].activeTabId;
+        const tabCountAfterSource = document.querySelectorAll('[data-workspace-reader="desktop"] .workspace-reader-tabs [role="tab"]').length;
+        const iframesInSource = document.querySelectorAll("iframe").length;
         const fileView = document.querySelector('[data-reader-view="file"]');
         const fileViewOpen = Boolean(fileView);
         const fileControlsText = [...(fileView?.querySelectorAll("button, [role='radio']") ?? [])].map(b => b.textContent?.trim() || "");
-        // 切回预览拿新租约 lease-3，再更换授权销毁全部 iframe 并按 auth-changed 撤销 lease-3
+        // 点击「预览」分段在同一个标签内原地切回预览（拿新租约 lease-3），再更换授权销毁全部 iframe 并按 auth-changed 撤销 lease-3
         const previewBtn = [...(fileView?.querySelectorAll("button, [role='radio']") ?? [])].find(b => b.textContent?.trim() === "预览");
         previewBtn?.click();
         await new Promise(r => setTimeout(r, 80));
+        const restoredTabId = fx.store.getState().sessions["thread:dom-1"].activeTabId;
+        const tabCountAfterBackToPreview = document.querySelectorAll('[data-workspace-reader="desktop"] .workspace-reader-tabs [role="tab"]').length;
+        const iframesAfterBackToPreview = document.querySelectorAll("iframe").length;
         fx.setAuthEpoch(2);
         await new Promise(r => setTimeout(r, 60));
         const iframesAfterAuth = document.querySelectorAll("iframe").length;
         return {
+          initialTabId,
+          sourceTabId,
+          restoredTabId,
+          initialTabCount,
+          tabCountAfterSource,
+          tabCountAfterBackToPreview,
+          iframesInSource,
+          iframesAfterBackToPreview,
           sandbox,
           refPolicy,
           src1,
@@ -552,6 +582,13 @@ test("本机桌面端 HTML 默认跨源隔离预览，统一提供预览/源码�
       })()`,
     );
 
+    assert.equal(result.initialTabCount, 1, "打开 HTML 文件初始只应有 1 个标签页");
+    assert.equal(result.tabCountAfterSource, 1, "点击「源码」必须在同一个标签页内原地切换，绝不打开第二个标签页");
+    assert.equal(result.sourceTabId, result.initialTabId, "点击「源码」后应保持同一个标签 ID");
+    assert.equal(result.iframesInSource, 0, "切换到「源码」后必须立即销毁原预览 iframe");
+    assert.equal(result.tabCountAfterBackToPreview, 1, "点击「预览」必须在同一个标签页内原地切回，绝不打开第二个标签页");
+    assert.equal(result.restoredTabId, result.initialTabId, "点击「预览」后应保持同一个标签 ID");
+    assert.equal(result.iframesAfterBackToPreview, 1, "切回「预览」后必须重新挂载隔离沙盒 iframe");
     assert.equal(result.sandbox, "allow-scripts allow-same-origin allow-forms");
     assert.equal(result.refPolicy, "no-referrer");
     assert.match(result.src1, /\/preview\/lease-1\/temp\/demo\.html$/);
@@ -559,7 +596,7 @@ test("本机桌面端 HTML 默认跨源隔离预览，统一提供预览/源码�
     assert.equal(result.sameAfterTheme, true, "主题切换不得重建 HTML 预览 iframe");
     assert.equal(result.hasOpenBrowserBtn, false, "HTML 预览不再显示浏览器打开按钮");
     assert.equal(result.hasSandboxBadge, false, "HTML 预览不再显示安全沙盒徽章");
-    assert.equal(result.fileViewOpen, true, "点击源码必须打开源码标签");
+    assert.equal(result.fileViewOpen, true, "点击源码必须在同标签内切换到源码视图");
     assert.equal(result.fileControlsText.includes("预览"), true, "HTML 源码态应提供与 MD 一致的预览选项");
     assert.equal(result.fileControlsText.includes("源码"), true, "HTML 源码态应提供与 MD 一致的源码选项");
     assert.equal(
@@ -1114,11 +1151,17 @@ test("独立预览窗 FilePreviewStandaloneApp HTML 预览降级态点击浏览�
           const browserBtn = btns.find(b => b.textContent?.includes("浏览器打开"));
           browserBtn?.click();
           await new Promise(r => setTimeout(r, 80));
+          // 在独立预览窗内切到源码再核验正常展示源码内容
+          const sourceSeg = [...(standalone?.querySelectorAll("button, [role='radio']") ?? [])].find(b => b.textContent?.trim() === "源码");
+          sourceSeg?.click();
+          await new Promise(r => setTimeout(r, 120));
+          const standaloneSourceText = standalone?.querySelector('[data-reader-view="file"]')?.textContent || "";
           return {
             hasErrBox: Boolean(errBox),
             hasRetry,
             hasSource,
             hasBrowser: Boolean(browserBtn),
+            standaloneSourceText,
             openBrowserCalls: requests.filter(r => r.pathname === "/api/workspace/open-browser"),
           };
         } finally {
@@ -1131,6 +1174,7 @@ test("独立预览窗 FilePreviewStandaloneApp HTML 预览降级态点击浏览�
     assert.equal(result.hasRetry, true);
     assert.equal(result.hasSource, false, "独立预览窗错误降级卡片不得保留查看源码按钮");
     assert.equal(result.hasBrowser, true, "独立预览窗错误降级卡片必须提供浏览器打开按钮");
+    assert.match(result.standaloneSourceText, /standalone/, "独立预览窗原地切到源码后必须正常展示源码内容");
     assert.equal(result.openBrowserCalls.length, 1, "点击浏览器打开必须调用 POST /api/workspace/open-browser");
     assert.equal(result.openBrowserCalls[0].method, "POST");
     assert.deepEqual(result.openBrowserCalls[0].body, {

@@ -15,6 +15,7 @@ import {
   type ReaderTab,
   closeActiveMediaPreviews,
   createReaderStore,
+  isHtmlPreviewTab,
   validWorkspaceMediaPath,
 } from "./reader/index";
 import { createReaderController } from "./runtime/readerController";
@@ -377,7 +378,6 @@ function StandalonePreviewContent({
   bootError,
   retryable,
   activeTab,
-  activeTabId,
   identity,
   store,
   controller,
@@ -386,14 +386,11 @@ function StandalonePreviewContent({
   isDesktopClient,
   onRetry,
   onCopyText,
-  onSetActiveTabId,
-  onSetHtmlPreviewTabId,
 }: {
   readonly bootState: StandaloneBootState;
   readonly bootError: string;
   readonly retryable: boolean;
   readonly activeTab: ReaderTab | null;
-  readonly activeTabId: string | null;
   readonly identity: { readonly scopeKey: string; readonly threadId?: string; readonly projectId?: string } | null;
   readonly store: ReaderStoreHook;
   readonly controller: ReturnType<typeof createReaderController>;
@@ -402,8 +399,6 @@ function StandalonePreviewContent({
   readonly isDesktopClient: boolean;
   readonly onRetry: () => void;
   readonly onCopyText: (text: string) => void;
-  readonly onSetActiveTabId: Dispatch<SetStateAction<string | null>>;
-  readonly onSetHtmlPreviewTabId: Dispatch<SetStateAction<string | null>>;
 }) {
   if (bootState === "loading") {
     return (
@@ -437,22 +432,27 @@ function StandalonePreviewContent({
       </StateStage>
     );
   }
-  if (activeTab.kind === "html-preview") {
+  if (isHtmlPreviewTab(activeTab)) {
     return (
       <HtmlPreviewView
         tab={activeTab}
         onOpenSource={() => {
-          if (activeTabId) {
-            store.getState().selectTab(activeTabId, identity.scopeKey);
-            onSetHtmlPreviewTabId(null);
-            return;
+          // 用户要求（2026-12-20）：独立预览窗同样在同一个文件标签内原地切换「预览 / 源码」并撤销旧预览租约。
+          store.getState().updateTab(
+            activeTab.id,
+            {
+              viewMode: "source",
+              preferredSourceMode: true,
+              computedViewMode: "source",
+              htmlPreviewData: null,
+              loadState: activeTab.fileData ? "ready" : "loading",
+              errorMessage: null,
+            },
+            identity.scopeKey,
+          );
+          if (!activeTab.fileData) {
+            void controller.loadFile(identity, activeTab.id, activeTab.path);
           }
-          void controller.openFileTab(identity, activeTab.path, { preferSource: true }).then(sourceTabId => {
-            if (sourceTabId) {
-              onSetActiveTabId(sourceTabId);
-              onSetHtmlPreviewTabId(null);
-            }
-          });
         }}
         // 用户要求（2026-12-19 02:15 裁决，LP-0187）：独立预览窗 HTML 预览降级态「浏览器打开」走 /api/workspace/open-browser。
         onOpenExternal={filePath => {
@@ -468,7 +468,6 @@ function StandalonePreviewContent({
         onReload={() => void controller.openHtmlPreviewTab(identity, activeTab.path, { reloadSeq: (activeTab.htmlPreviewData?.reloadSeq ?? 0) + 1 })}
         onClose={() => {
           store.getState().closeTab(activeTab.id, identity.scopeKey);
-          onSetHtmlPreviewTabId(null);
         }}
       />
     );
@@ -513,9 +512,7 @@ function StandalonePreviewContent({
       onOpenHtmlPreview={
         allowHtmlPreview
           ? path => {
-              void controller.openHtmlPreviewTab(identity, path).then(nextId => {
-                if (nextId) onSetHtmlPreviewTabId(nextId);
-              });
+              void controller.openHtmlPreviewTab(identity, path);
             }
           : undefined
       }
@@ -539,7 +536,6 @@ export function FilePreviewStandaloneApp({ hostDeps = {}, initialTarget, classNa
   const [retryable, setRetryable] = useState(true);
   const [allowHtmlPreview, setAllowHtmlPreview] = useState(false);
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
-  const [htmlPreviewTabId, setHtmlPreviewTabId] = useState<string | null>(null);
   const capabilitiesRef = useRef<StandalonePreviewCapabilities>({
     workspaceFilePreview: false,
     workspaceHtmlPreview: false,
@@ -581,9 +577,8 @@ export function FilePreviewStandaloneApp({ hostDeps = {}, initialTarget, classNa
   const scopeKey = target ? (target.threadId ? `thread:${target.threadId}` : `new:${target.projectId}`) : null;
   const sessionTabs = store(s => (scopeKey ? s.sessions[scopeKey]?.tabs : undefined));
   const activeTab: ReaderTab | null = useMemo(() => {
-    const id = htmlPreviewTabId ?? activeTabId;
-    return id && sessionTabs ? (sessionTabs.find(t => t.id === id) ?? null) : null;
-  }, [activeTabId, htmlPreviewTabId, sessionTabs]);
+    return activeTabId && sessionTabs ? (sessionTabs.find(t => t.id === activeTabId) ?? null) : null;
+  }, [activeTabId, sessionTabs]);
 
   const targetRef = useRef(target);
   targetRef.current = target;
@@ -606,7 +601,6 @@ export function FilePreviewStandaloneApp({ hostDeps = {}, initialTarget, classNa
       disposePrevious: () => {
         store.getState().disposeAllSessions();
         setActiveTabId(null);
-        setHtmlPreviewTabId(null);
       },
       openTarget: async (resolvedTarget, resolvedScopeKey, capabilities) => {
         capabilitiesRef.current = capabilities;
@@ -629,15 +623,8 @@ export function FilePreviewStandaloneApp({ hostDeps = {}, initialTarget, classNa
         const resolvedScopeKey = scopeKeyRef.current;
         const resolvedTarget = targetRef.current;
         const tabId = next.tabId ?? null;
-        // 用户要求（2026-12-18 15:33）：独立预览窗打开 HTML 文件同样默认直接展示隔离预览（超过 4 MiB 自动降级源码、指定行号临时源码）。
-        const openedTab = tabId && resolvedScopeKey ? (store.getState().sessions[resolvedScopeKey]?.tabs.find(t => t.id === tabId) ?? null) : null;
-        if (openedTab?.kind === "html-preview") {
-          setHtmlPreviewTabId(tabId);
-          setActiveTabId(null);
-        } else {
-          setActiveTabId(tabId);
-          setHtmlPreviewTabId(null);
-        }
+        // 用户要求（2026-12-18 15:33 & 2026-12-20）：独立预览窗打开 HTML 文件同样默认在同一个 file 标签内展示隔离预览（超 4 MiB 原地降级源码、指定行号临时源码）。
+        setActiveTabId(tabId);
         if (resolvedTarget && typeof document !== "undefined") {
           const baseName = resolvedTarget.path.split(/[\\/]/).at(-1) || resolvedTarget.path;
           document.title = `${baseName}${resolvedTarget.kind === "change" ? " · 变更" : ""} · Elves`;
@@ -699,7 +686,6 @@ export function FilePreviewStandaloneApp({ hostDeps = {}, initialTarget, classNa
         bootError={bootError}
         retryable={retryable}
         activeTab={activeTab}
-        activeTabId={activeTabId}
         identity={identity}
         store={store}
         controller={controller}
@@ -708,8 +694,6 @@ export function FilePreviewStandaloneApp({ hostDeps = {}, initialTarget, classNa
         isDesktopClient={isNativeDesktopClient(hostDepsRef.current)}
         onRetry={() => void loadPreview()}
         onCopyText={text => void handleCopyText(text)}
-        onSetActiveTabId={setActiveTabId}
-        onSetHtmlPreviewTabId={setHtmlPreviewTabId}
       />
       <GlobalTextContextMenu isDesktopClient={() => isNativeDesktopClient(hostDepsRef.current)} />
     </main>

@@ -82,7 +82,7 @@ export function FilesTreeHtmlQuickActions({
 }: {
   readonly nodeName: string;
   readonly normalizedPath: string;
-  readonly onOpenFile: (path: string) => void;
+  readonly onOpenFile: (path: string, line?: number | null, preferSource?: boolean) => void;
   readonly onOpenHtmlPreview: (path: string) => void;
 }) {
   return (
@@ -92,7 +92,7 @@ export function FilesTreeHtmlQuickActions({
         size="sm"
         compact
         aria-label={`查看源码：${nodeName}`}
-        onClick={() => onOpenFile(normalizedPath)}
+        onClick={() => onOpenFile(normalizedPath, null, true)}
         className="h-6 min-h-6 min-w-0 px-1.5"
       >
         源码
@@ -101,7 +101,7 @@ export function FilesTreeHtmlQuickActions({
         variant="secondary"
         size="sm"
         compact
-        aria-label={`沙盒预览：${nodeName}`}
+        aria-label={`预览：${nodeName}`}
         onClick={() => onOpenHtmlPreview(normalizedPath)}
         className="h-6 min-h-6 min-w-0 px-1.5"
       >

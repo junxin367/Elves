@@ -105,7 +105,7 @@ function getTabTooltip(tab: ReaderTab): string {
       return `${repoPrefix}${tab.path || tab.title}${sectionText}${sourceSuffix}`;
     }
     case "html-preview":
-      return `HTML 安全沙盒预览：${tab.path || tab.title}${sourceSuffix}`;
+      return `${tab.path || tab.title}${sourceSuffix}`;
     case "side": {
       const badge = tab.sideSessionData ? resolveSideThreadStatusBadge(tab.sideSessionData) : null;
       return badge && badge.state !== "idle" ? `${tab.title}，${badge.label}` : tab.title;

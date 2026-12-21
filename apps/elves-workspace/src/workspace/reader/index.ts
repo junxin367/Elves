@@ -167,6 +167,7 @@ export {
   formatSubagentStatusText,
   groupChangesByRepository,
   isHtmlFilePath,
+  isHtmlPreviewTab,
   isImageFilePath,
   isMarkdownFilePath,
   isOversizedHtmlPreviewError,

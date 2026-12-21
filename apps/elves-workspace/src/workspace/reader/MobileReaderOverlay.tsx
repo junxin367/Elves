@@ -14,6 +14,7 @@ import {
   displayWorkspaceName,
   displayWorkspacePath,
   formatGitBranchLabel,
+  isHtmlPreviewTab,
   resolveMobileReaderBackLabel,
   shouldShowMobileReaderQuoteDock,
 } from "./readerStore";
@@ -246,7 +247,7 @@ function MobileReaderScreenPane({
         className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
       >
         {renderScopeKey && activeTab
-          ? activeTab.kind === "html-preview"
+          ? isHtmlPreviewTab(activeTab)
             ? renderHtmlPreview(renderScopeKey, activeTab)
             : renderTab(renderScopeKey, activeTab, open && !suspended)
           : null}

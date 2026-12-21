@@ -1,5 +1,6 @@
 import { Button, FileIcon, Icon, Segmented, StateBlock, StateStage } from "@elves/ui";
 import { useState } from "react";
+import { formatByteSize } from "../../../../../assets/harness/format.js";
 import {
   HTML_PREVIEW_ISOLATED_ORIGIN_SANDBOX,
   HTML_PREVIEW_SANDBOX,
@@ -42,6 +43,17 @@ export function HtmlPreviewView({ tab, onOpenSource, onOpenExternal, onReload, h
   const frameKey = `${tab.id}:${previewData?.reloadSeq ?? 0}:${localReloadSeq}`;
   const displayPath = displayWorkspacePath(tab.path || tab.title);
   const displayBaseName = displayWorkspaceName((tab.path || tab.title || "").split(/[\\/]/).filter(Boolean).at(-1) || tab.title || "文件");
+  // 与 FileDetailView（UIP-0333）对齐：根目录文件（路径与文件名相同）省略第二行重复路径，避免同标签内切预览/源码时页头高度跳动。
+  const showDetailPathSubtitle = Boolean(displayPath && displayPath.replace(/^(?:\.[\\/])+/u, "") !== displayBaseName);
+  const sizeBytes =
+    typeof previewData?.size === "number"
+      ? previewData.size
+      : typeof tab.fileData?.totalBytes === "number"
+        ? tab.fileData.totalBytes
+        : typeof tab.fileData?.size === "number"
+          ? tab.fileData.size
+          : null;
+  const fileSizeLabel = sizeBytes !== null ? formatByteSize(sizeBytes) : "";
 
   const handleReload = () => {
     setLocalReloadSeq(seq => seq + 1);
@@ -68,9 +80,11 @@ export function HtmlPreviewView({ tab, onOpenSource, onOpenExternal, onReload, h
               <strong title={displayBaseName} className="truncate text-[0.92857rem] font-semibold leading-[1.3] text-fg">
                 {displayBaseName}
               </strong>
-              <span title={displayPath} className="truncate font-mono text-[0.78571rem] leading-[1.3] text-muted">
-                {displayPath}
-              </span>
+              {showDetailPathSubtitle ? (
+                <span title={displayPath} className="truncate font-mono text-[0.78571rem] leading-[1.3] text-muted">
+                  {displayPath}
+                </span>
+              ) : null}
             </div>
           </div>
           <Button
@@ -87,20 +101,29 @@ export function HtmlPreviewView({ tab, onOpenSource, onOpenExternal, onReload, h
         </div>
       ) : null}
 
-      {/* 第 2 层操作栏（与 Markdown 保持一致）：仅提供「预览 / 源码」分段切换 */}
-      <div className="session-tools-detail-controls flex shrink-0 flex-wrap items-center justify-end gap-2 border-b border-line bg-side/40 px-3 py-1">
-        <Segmented<ReaderFileViewMode>
-          size="sm"
-          ariaLabel="切换 HTML 预览与源码"
-          value="preview"
-          onValueChange={mode => {
-            if (mode === "source") onOpenSource(tab.path);
-          }}
-          options={[
-            { value: "preview", label: "预览" },
-            { value: "source", label: "源码" },
-          ]}
-        />
+      {/* 第 2 层操作栏（与 FileDetailView 保持同高 min-h-[30px] py-[1px]）：在同一个标签内原地切换「预览 / 源码」，切换零跳动 */}
+      <div className="session-tools-detail-controls flex min-h-[30px] shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 border-b border-line bg-side/40 px-3 py-[1px]">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1 text-[length:var(--control-font-size-sm,12px)] text-muted">
+          {fileSizeLabel ? (
+            <span className="font-mono text-[0.78571rem] tabular-nums" data-file-size="true">
+              {fileSizeLabel}
+            </span>
+          ) : null}
+        </div>
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+          <Segmented<ReaderFileViewMode>
+            size="sm"
+            ariaLabel="切换 HTML 预览与源码"
+            value="preview"
+            onValueChange={mode => {
+              if (mode === "source") onOpenSource(tab.path);
+            }}
+            options={[
+              { value: "preview", label: "预览", title: "切换到预览" },
+              { value: "source", label: "源码", title: "切换到源码" },
+            ]}
+          />
+        </div>
       </div>
 
       <div className="relative flex min-h-0 flex-1 flex-col bg-bg">

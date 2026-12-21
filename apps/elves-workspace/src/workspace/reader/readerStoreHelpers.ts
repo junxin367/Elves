@@ -9,6 +9,7 @@ import {
   displayWorkspaceName,
   displayWorkspacePath,
   isHtmlFilePath,
+  isHtmlPreviewTab,
   isMarkdownFilePath,
   isValidReaderThreadId,
   normalizeReaderPath,
@@ -17,8 +18,6 @@ import {
   sanitizeOptionalId,
 } from "./readerModels";
 import type {
-  HtmlPreviewLeaseRevokeHandler,
-  HtmlPreviewLeaseRevokeReason,
   OpenReaderTabInput,
   OpenReaderTabResult,
   ReaderFileContent,
@@ -32,6 +31,8 @@ import type {
   ReaderTabKind,
   ScopedRequestToken,
 } from "./readerTypes";
+
+export { extractLeaseDescriptor, revokeHtmlLeasesFromTabs } from "./htmlPreviewModels";
 
 /*
  * ReaderStore 纯辅助原语与内部登记表：
@@ -75,40 +76,6 @@ export function createEmptySessionState(scopeKey: string, defaultWidth: number):
     activeTabId: null,
     tabBarScrollLeft: 0,
   };
-}
-
-export function extractLeaseDescriptor(preview: ReaderHtmlPreviewContent | null | undefined): { leaseId: string; previewUrl?: string } | null {
-  if (!preview) return null;
-  const leaseId = String(preview.leaseId ?? "").trim();
-  const previewUrl = String(preview.previewUrl ?? "").trim() || undefined;
-  if (!leaseId && !previewUrl) return null;
-  return { leaseId, previewUrl };
-}
-
-export function revokeHtmlLeasesFromTabs(
-  tabs: ReadonlyArray<ReaderTab>,
-  handler: HtmlPreviewLeaseRevokeHandler | null,
-  reason: HtmlPreviewLeaseRevokeReason,
-): number {
-  let count = 0;
-  const seen = new Set<string>();
-  for (const tab of tabs) {
-    if (tab.kind !== "html-preview") continue;
-    const desc = extractLeaseDescriptor(tab.htmlPreviewData);
-    if (!desc) continue;
-    const key = `${desc.leaseId}\u0000${desc.previewUrl ?? ""}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    count += 1;
-    if (handler) {
-      try {
-        handler(desc.leaseId, desc.previewUrl, reason);
-      } catch {
-        // 租约撤销回调异常不得阻断标签清理与授权重置流程
-      }
-    }
-  }
-  return count;
 }
 
 interface InternalInFlightRequest {
@@ -252,13 +219,16 @@ function isPathBearingKind(kind: ReaderTabKind): boolean {
   return kind === "file" || kind === "diff" || kind === "html-preview";
 }
 
-function hasInitialTabData(input: OpenReaderTabInput): boolean {
-  switch (input.kind) {
+function hasInitialTabData(input: OpenReaderTabInput, effectiveKind: ReaderTabKind, effectiveViewMode: ReaderFileViewMode): boolean {
+  switch (effectiveKind) {
     case "files":
       return input.filesData !== undefined;
     case "changes":
       return input.changesData !== undefined;
     case "file":
+      if (effectiveViewMode === "preview" && (input.kind === "html-preview" || isHtmlFilePath(input.path ?? ""))) {
+        return input.htmlPreviewData !== undefined && input.htmlPreviewData !== null;
+      }
       return input.fileData !== undefined && input.fileData !== null;
     case "diff":
       return input.diffData !== undefined && input.diffData !== null;
@@ -294,32 +264,41 @@ export function upsertSessionTab(
   replacedHtmlPreview: ReaderHtmlPreviewContent | null;
   removedLauncherId: string | null;
 } | null {
+  // 用户要求（2026-12-20）：HTML 预览与源码统一在同一个 file 标签内原地切换；
+  // 任何传入 kind: "html-preview" 的调用一律归一化为 kind: "file" + 显式预览模式，杜绝同路径出现两个标签页。
+  const requestedHtmlPreview = input.kind === "html-preview";
+  const effectiveKind: ReaderTabKind = requestedHtmlPreview ? "file" : input.kind;
+  const effectiveViewModeInput: ReaderFileViewMode | undefined = input.viewMode ?? (requestedHtmlPreview ? "preview" : undefined);
+  const effectivePreferredSourceInput: boolean | null | undefined =
+    input.preferredSourceMode !== undefined ? input.preferredSourceMode : requestedHtmlPreview ? false : undefined;
+  const effectiveDefaultViewModeInput: ReaderFileViewMode | undefined = input.defaultViewMode ?? (requestedHtmlPreview ? "preview" : undefined);
+
   // 从正文打开子目录时，静默复核仍读该目录，不能跳回工作区根。
-  const normalizedPath = isPathBearingKind(input.kind) || input.kind === "files" ? normalizeReaderPath(input.path) : "";
+  const normalizedPath = isPathBearingKind(effectiveKind) || effectiveKind === "files" ? normalizeReaderPath(input.path) : "";
   // 越界路径（如 ../outside）或空白目标一律拒绝创建文件/变更/HTML 预览标签
-  if (isPathBearingKind(input.kind) && !normalizedPath) {
+  if (isPathBearingKind(effectiveKind) && !normalizedPath) {
     return null;
   }
-  const normalizedRepo = input.kind === "diff" ? normalizeReaderPath(input.repository) || undefined : undefined;
-  const normalizedSection = input.kind === "diff" ? String(input.section ?? "unstaged").trim() || "unstaged" : undefined;
+  const normalizedRepo = effectiveKind === "diff" ? normalizeReaderPath(input.repository) || undefined : undefined;
+  const normalizedSection = effectiveKind === "diff" ? String(input.section ?? "unstaged").trim() || "unstaged" : undefined;
   const sourceThreadId = sanitizeOptionalId(input.sourceThreadId);
   const sourceProjectId = sanitizeOptionalId(input.sourceProjectId);
   const threadId =
-    input.kind === "side" || input.kind === "subagent"
+    effectiveKind === "side" || effectiveKind === "subagent"
       ? sanitizeOptionalId(input.threadId ?? input.sideSessionData?.threadId ?? input.subagentData?.threadId)
       : undefined;
-  if (input.kind === "side" || input.kind === "subagent") {
+  if (effectiveKind === "side" || effectiveKind === "subagent") {
     if (!threadId || !isValidReaderThreadId(threadId)) return null;
     // 禁止把当前主会话自身 ID 打开为右侧侧边/子智能体标签，避免同会话循环自套
     if (scopeKey === `thread:${threadId}`) return null;
   }
   const requestId =
-    input.kind === "side-creation" ? (sanitizeOptionalId(input.requestId ?? input.sideCreationData?.requestId) ?? `side-req-${now}`) : undefined;
-  const taskId = input.kind === "task" ? sanitizeOptionalId(input.taskId ?? input.taskDetailData?.id) : undefined;
-  const launcherNonce = input.kind === "launcher" ? (input.launcherNonce ?? allocateLauncherNonce()) : undefined;
+    effectiveKind === "side-creation" ? (sanitizeOptionalId(input.requestId ?? input.sideCreationData?.requestId) ?? `side-req-${now}`) : undefined;
+  const taskId = effectiveKind === "task" ? sanitizeOptionalId(input.taskId ?? input.taskDetailData?.id) : undefined;
+  const launcherNonce = effectiveKind === "launcher" ? (input.launcherNonce ?? allocateLauncherNonce()) : undefined;
 
   const dedupeKey = buildTabDedupeKey({
-    kind: input.kind,
+    kind: effectiveKind,
     scopeKey,
     path: normalizedPath,
     repository: normalizedRepo,
@@ -339,56 +318,92 @@ export function upsertSessionTab(
 
   if (existingIndex >= 0) {
     const prevTab = existingSession.tabs[existingIndex] as ReaderTab;
-    const nextLine = input.line !== undefined ? sanitizeLineNumber(input.line) : prevTab.line;
+    const nextLine = input.line !== undefined ? sanitizeLineNumber(input.line) : requestedHtmlPreview ? null : prevTab.line;
     // OPT-018：标签页/独立预览窗打开 Markdown（以及本机桌面端 HTML）默认以预览模式展示；仅显式正整数行号或用户手动切换偏好才进入源码。（LP-0764 按 6072e9be6 恢复）
     let effectivePreferred: boolean | null = prevTab.preferredSourceMode ?? null;
     let nextViewMode: ReaderFileViewMode;
     let nextPreviewScrollTop = prevTab.previewScrollTop ?? 0;
     let nextScrollTop = prevTab.scrollTop;
-    if (input.kind === "file") {
+    const nextDefaultViewMode = effectiveDefaultViewModeInput ?? prevTab.defaultViewMode;
+    if (effectiveKind === "file") {
       const manualPref = consumeTabManualViewModePreference(prevTab.id);
       if (manualPref !== null) {
         effectivePreferred = manualPref === "source";
-      } else if (input.preferredSourceMode !== undefined) {
-        effectivePreferred = input.preferredSourceMode;
-      } else if (input.viewMode !== undefined) {
-        effectivePreferred = input.viewMode === "source";
-      } else if (prevTab.computedViewMode !== undefined && prevTab.viewMode !== prevTab.computedViewMode) {
+      }
+      if (effectivePreferredSourceInput !== undefined) {
+        effectivePreferred = effectivePreferredSourceInput;
+      } else if (effectiveViewModeInput !== undefined) {
+        effectivePreferred = effectiveViewModeInput === "source";
+      } else if (manualPref === null && prevTab.computedViewMode !== undefined && prevTab.viewMode !== prevTab.computedViewMode) {
         effectivePreferred = prevTab.viewMode === "source";
       }
       const effectivePath = prevTab.fileData?.path || normalizedPath;
       nextViewMode =
-        input.viewMode !== undefined
-          ? input.viewMode
+        effectiveViewModeInput !== undefined
+          ? effectiveViewModeInput
           : nextLine !== null
             ? "source"
             : effectivePreferred !== null
               ? effectivePreferred
                 ? "source"
                 : "preview"
-              : isMarkdownFilePath(effectivePath)
+              : nextDefaultViewMode === "preview" && isHtmlFilePath(effectivePath)
                 ? "preview"
-                : "source";
+                : isMarkdownFilePath(effectivePath)
+                  ? "preview"
+                  : "source";
       if (prevTab.viewMode === "preview" && nextLine !== null && nextViewMode === "source") {
         nextPreviewScrollTop = prevTab.scrollTop;
       } else if (prevTab.line !== null && prevTab.viewMode === "source" && nextLine === null && nextViewMode === "preview") {
         nextScrollTop = prevTab.previewScrollTop ?? 0;
       }
     } else {
-      nextViewMode = input.viewMode !== undefined ? input.viewMode : prevTab.viewMode;
+      nextViewMode = effectiveViewModeInput !== undefined ? effectiveViewModeInput : prevTab.viewMode;
     }
+
+    const wasHtmlPreview = isHtmlPreviewTab(prevTab);
+    const willBeHtmlPreview = effectiveKind === "file" && nextViewMode === "preview" && isHtmlFilePath(prevTab.fileData?.path || normalizedPath);
+    const leavingHtmlPreview = wasHtmlPreview && !willBeHtmlPreview;
+    const enteringHtmlPreview = !wasHtmlPreview && willBeHtmlPreview;
+
+    const nextFileData = input.fileData !== undefined ? input.fileData : prevTab.fileData;
+    const nextHtmlPreviewData = leavingHtmlPreview
+      ? null
+      : input.htmlPreviewData !== undefined
+        ? input.htmlPreviewData
+        : enteringHtmlPreview
+          ? null
+          : prevTab.htmlPreviewData;
+
     const prevLease = prevTab.htmlPreviewData?.leaseId?.trim();
-    const nextLease = input.htmlPreviewData?.leaseId?.trim();
+    const nextLease = nextHtmlPreviewData?.leaseId?.trim();
     const replacedHtmlPreview =
-      prevTab.kind === "html-preview" && input.htmlPreviewData !== undefined && prevLease && prevLease !== nextLease ? (prevTab.htmlPreviewData ?? null) : null;
+      prevTab.htmlPreviewData && (leavingHtmlPreview || (input.htmlPreviewData !== undefined && prevLease && prevLease !== nextLease))
+        ? prevTab.htmlPreviewData
+        : null;
+
+    // 同一 HTML 标签在预览 ↔ 源码间切换时，若目标模式尚未缓存对应数据，自动重置为 idle 触发加载，避免显示空白或残留另一模式的错误态。
+    let nextLoadState = input.loadState ?? prevTab.loadState;
+    let nextErrorMessage = input.errorMessage !== undefined ? input.errorMessage : prevTab.errorMessage;
+    if (input.loadState === undefined) {
+      if (leavingHtmlPreview) {
+        nextLoadState = nextFileData ? "ready" : "idle";
+        if (input.errorMessage === undefined) nextErrorMessage = null;
+      } else if (enteringHtmlPreview) {
+        nextLoadState = nextHtmlPreviewData ? "ready" : "idle";
+        if (input.errorMessage === undefined) nextErrorMessage = null;
+      }
+    }
 
     const updatedTab: ReaderTab = {
       ...prevTab,
-      ...(input.kind === "files" && input.path !== undefined ? { path: normalizedPath } : {}),
-      title: input.kind === "task" ? "任务详情" : input.title !== undefined ? deriveTabTitle(input.kind, normalizedPath, input.title) : prevTab.title,
+      kind: effectiveKind,
+      ...(effectiveKind === "files" && input.path !== undefined ? { path: normalizedPath } : {}),
+      title: effectiveKind === "task" ? "任务详情" : input.title !== undefined ? deriveTabTitle(effectiveKind, normalizedPath, input.title) : prevTab.title,
       line: nextLine,
       scrollTop: nextScrollTop,
       viewMode: nextViewMode,
+      defaultViewMode: nextDefaultViewMode,
       preferredSourceMode: effectivePreferred,
       computedViewMode: nextViewMode,
       previewScrollTop: nextPreviewScrollTop,
@@ -397,14 +412,14 @@ export function upsertSessionTab(
       spreadsheetLayout: input.spreadsheetLayout ?? prevTab.spreadsheetLayout,
       filterQuery: input.filterQuery ?? prevTab.filterQuery,
       expandedDirs: input.expandedDirs ?? prevTab.expandedDirs,
-      loadState: input.loadState ?? prevTab.loadState,
-      errorMessage: input.errorMessage !== undefined ? input.errorMessage : prevTab.errorMessage,
+      loadState: nextLoadState,
+      errorMessage: nextErrorMessage,
       filesData: input.filesData !== undefined ? input.filesData : prevTab.filesData,
       changesData: input.changesData !== undefined ? input.changesData : prevTab.changesData,
       changesMeta: input.changesMeta !== undefined ? input.changesMeta : prevTab.changesMeta,
-      fileData: input.fileData !== undefined ? input.fileData : prevTab.fileData,
+      fileData: nextFileData,
       diffData: input.diffData !== undefined ? input.diffData : prevTab.diffData,
-      htmlPreviewData: input.htmlPreviewData !== undefined ? input.htmlPreviewData : prevTab.htmlPreviewData,
+      htmlPreviewData: nextHtmlPreviewData,
       sideSessionData: input.sideSessionData !== undefined ? input.sideSessionData : prevTab.sideSessionData,
       sideCreationData: input.sideCreationData !== undefined ? input.sideCreationData : prevTab.sideCreationData,
       subagentData: input.subagentData !== undefined ? input.subagentData : prevTab.subagentData,
@@ -439,29 +454,37 @@ export function upsertSessionTab(
   const sanitizedLine = sanitizeLineNumber(input.line);
   // OPT-018：标签页/独立预览窗打开 Markdown（以及本机桌面端 HTML）默认以预览模式展示；仅显式正整数行号或用户手动切换偏好才进入源码。（LP-0764 按 6072e9be6 恢复）
   const initialPreferredSourceMode: boolean | null =
-    input.preferredSourceMode !== undefined ? input.preferredSourceMode : input.viewMode !== undefined ? input.viewMode === "source" : null;
+    effectivePreferredSourceInput !== undefined
+      ? effectivePreferredSourceInput
+      : effectiveViewModeInput !== undefined
+        ? effectiveViewModeInput === "source"
+        : null;
   const defaultViewMode: ReaderFileViewMode =
-    input.viewMode ??
-    (input.kind === "file"
+    effectiveViewModeInput ??
+    (effectiveKind === "file"
       ? sanitizedLine !== null
         ? "source"
         : initialPreferredSourceMode !== null
           ? initialPreferredSourceMode
             ? "source"
             : "preview"
-          : isMarkdownFilePath(normalizedPath)
+          : effectiveDefaultViewModeInput === "preview" && isHtmlFilePath(normalizedPath)
             ? "preview"
-            : "source"
+            : isMarkdownFilePath(normalizedPath)
+              ? "preview"
+              : "source"
       : "source");
 
   // 用户要求 PC 只在外层标签显示“任务详情”，原生长名称保留在详情和标签提示，不挤压关闭按钮；
   // 原“任务记录”统一改名为“后台任务”，并新增“子智能体”列表标签页。
   const resolvedTitle =
-    input.kind === "task" ? "任务详情" : deriveTabTitle(input.kind, normalizedPath, input.title ?? input.sideSessionData?.title ?? input.subagentData?.name);
+    effectiveKind === "task"
+      ? "任务详情"
+      : deriveTabTitle(effectiveKind, normalizedPath, input.title ?? input.sideSessionData?.title ?? input.subagentData?.name);
 
   const newTab: ReaderTab = {
     id: allocateTabId(),
-    kind: input.kind,
+    kind: effectiveKind,
     scopeKey,
     dedupeKey,
     title: resolvedTitle,
@@ -477,6 +500,7 @@ export function upsertSessionTab(
     line: sanitizedLine,
     scrollTop: 0,
     viewMode: defaultViewMode,
+    defaultViewMode: effectiveDefaultViewModeInput,
     preferredSourceMode: initialPreferredSourceMode,
     computedViewMode: defaultViewMode,
     previewScrollTop: 0,
@@ -485,7 +509,7 @@ export function upsertSessionTab(
     spreadsheetLayout: input.spreadsheetLayout ?? "compact",
     filterQuery: input.filterQuery ?? "",
     expandedDirs: input.expandedDirs ?? [],
-    loadState: input.loadState ?? (hasInitialTabData(input) ? "ready" : "idle"),
+    loadState: input.loadState ?? (hasInitialTabData(input, effectiveKind, defaultViewMode) ? "ready" : "idle"),
     errorMessage: input.errorMessage ?? null,
     filesData: input.filesData,
     changesData: input.changesData,
@@ -493,9 +517,9 @@ export function upsertSessionTab(
     fileData: input.fileData ?? null,
     diffData: input.diffData ?? null,
     htmlPreviewData: input.htmlPreviewData ?? null,
-    sideSessionData: input.sideSessionData ?? (threadId && input.kind === "side" ? { threadId, title: resolvedTitle } : null),
-    sideCreationData: input.sideCreationData ?? (requestId && input.kind === "side-creation" ? { requestId } : null),
-    subagentData: input.subagentData ?? (threadId && input.kind === "subagent" ? { threadId, name: resolvedTitle } : null),
+    sideSessionData: input.sideSessionData ?? (threadId && effectiveKind === "side" ? { threadId, title: resolvedTitle } : null),
+    sideCreationData: input.sideCreationData ?? (requestId && effectiveKind === "side-creation" ? { requestId } : null),
+    subagentData: input.subagentData ?? (threadId && effectiveKind === "subagent" ? { threadId, name: resolvedTitle } : null),
     subagentsData: input.subagentsData ?? null,
     taskRecordsData: input.taskRecordsData ?? null,
     taskDetailData: input.taskDetailData ?? null,

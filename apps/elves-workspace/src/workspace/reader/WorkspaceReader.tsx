@@ -18,7 +18,7 @@ import { HtmlPreviewView, type ReaderCodeQuotePayload } from "./ReaderContentVie
 import { type LauncherActionId, LauncherTabView, type ReaderSessionSlotContext, SessionSlotView } from "./ReaderExtensionViews";
 import { ReaderFileContextMenu, useOpenInAppsPrefetch } from "./ReaderFileContextMenu";
 import { ReaderTabBar } from "./ReaderTabBar";
-import { KeepAliveContentTabSlot, ReaderTabContentDispatcher } from "./ReaderTabContentDispatcher";
+import { HtmlPreviewKeepAliveLayer, KeepAliveContentTabSlot, ReaderTabContentDispatcher } from "./ReaderTabContentDispatcher";
 import {
   type ChangesLruCache,
   type HtmlPreviewLeaseRevokeHandler,
@@ -35,13 +35,17 @@ import {
   type ReaderSubagentItem,
   type ReaderTab,
   type SideSessionMenuSnapshot,
+  collectAllHtmlPreviewTabs,
   collectKeptAliveHtmlPreviewTabs,
   guardTaskDetailStopDispatch,
+  isHtmlFilePath,
+  isHtmlPreviewTab,
   partitionKeepAliveTabs,
   resolveEffectiveReaderWidth,
   shouldOpenHtmlAsPreview,
   useReaderStore,
 } from "./readerStore";
+import { markTabManualViewModePreference } from "./readerStoreHelpers";
 import { type ReaderTabLoaders, useEffectiveMobile, useReaderPanelPush, useScopedTabLoader, useWorkspaceMobileReaderStackBridge } from "./useReaderHooks";
 
 export { DEFAULT_DISPOSE_ON_PAGE_HIDE, handleWorkspaceReaderPageHide };
@@ -188,16 +192,7 @@ export function WorkspaceReader({
   // 分离持久化偏好宽度与当前视口有效渲染宽度：窄屏自动钳位、宽屏自动恢复（T-07）
   const sessionWidth = resolveEffectiveReaderWidth(activeSession?.width ?? preferredWidth ?? READER_DEFAULT_WIDTH, maxAvailableWidth);
   const keptAliveHtmlTabs = useMemo(() => collectKeptAliveHtmlPreviewTabs(sessions, { activeScopeKey }), [sessions, activeScopeKey]);
-  const allHtmlPreviewTabs = useMemo(() => {
-    const entries: Array<{ readonly scopeKey: string; readonly tab: ReaderTab }> = [];
-    for (const session of Object.values(sessions)) {
-      for (const tab of session.tabs) {
-        if (tab.kind === "html-preview") entries.push({ scopeKey: session.scopeKey, tab });
-      }
-    }
-    entries.sort((a, b) => (a.tab.createdAt !== b.tab.createdAt ? a.tab.createdAt - b.tab.createdAt : a.tab.id.localeCompare(b.tab.id)));
-    return entries;
-  }, [sessions]);
+  const allHtmlPreviewTabs = useMemo(() => collectAllHtmlPreviewTabs(sessions), [sessions]);
   const keptAliveHtmlKeys = useMemo(() => new Set(keptAliveHtmlTabs.map(({ scopeKey, tab }) => `${scopeKey}::${tab.id}`)), [keptAliveHtmlTabs]);
   // 按 6072e9be6 恢复（LP-0281）：收集跨会话侧边/子智能体及普通内容标签纳入桌面隐藏保活层，切换/折叠/切会话均保留原 DOM 与滚动位置。
   const { sessionTabs: keptAliveSessionTabs, contentTabs: keptAliveContentTabs } = useMemo(() => partitionKeepAliveTabs(sessions), [sessions]);
@@ -313,15 +308,47 @@ export function WorkspaceReader({
   const openFileInScope = useCallback(
     (scopeKey: string, path: string, line?: number | null, source?: { sourceThreadId?: string; sourceProjectId?: string; preferSource?: boolean }) => {
       const { preferSource, ...tabSource } = source ?? {};
-      // 用户要求（2026-12-18 15:33）：右侧面板与移动端所有打开 HTML 文件的入口（文件树、Markdown 相对链接、右键打开、侧边会话链接）
-      // 只要支持 HTML 隔离预览且未指定正整数行号/未手动要求源码，均默认进入 html-preview 预览显示。
-      if (shouldOpenHtmlAsPreview(path, { allowHtmlPreview: allowHtmlPreview && Boolean(onLoadHtmlPreview), line, preferSource })) {
-        store.getState().openTab({ kind: "html-preview", path, ...tabSource }, scopeKey);
+      const canPreviewHtml = allowHtmlPreview && Boolean(onLoadHtmlPreview);
+      // 用户要求（2026-12-18 15:33 & 2026-12-20）：HTML 文件统一在同一个 file 标签内原地切换预览与源码，不再新开标签页；
+      // 支持 HTML 隔离预览且未指定正整数行号/未手动要求源码时，以 defaultViewMode="preview" 打开（尊重已手动切换的源码偏好）。
+      if (shouldOpenHtmlAsPreview(path, { allowHtmlPreview: canPreviewHtml, line, preferSource })) {
+        store.getState().openTab({ kind: "file", path, line: null, defaultViewMode: "preview", ...tabSource }, scopeKey);
         return;
       }
-      store.getState().openTab({ kind: "file", path, line: line ?? null, ...tabSource }, scopeKey);
+      store.getState().openTab(
+        {
+          kind: "file",
+          path,
+          line: line ?? null,
+          ...(preferSource ? { viewMode: "source", preferredSourceMode: true } : {}),
+          ...(canPreviewHtml && isHtmlFilePath(path) ? { defaultViewMode: "preview" } : {}),
+          ...tabSource,
+        },
+        scopeKey,
+      );
     },
     [allowHtmlPreview, onLoadHtmlPreview, store],
+  );
+
+  // 用户要求（2026-12-20）：HTML 预览与源码必须在同一个文件标签内原地切换显示，不得新开第二个标签页；
+  // 从 HTML 预览切到「源码」时同步清空 htmlPreviewData 触发撤销后端隔离预览租约，若无缓存源码则重置为 idle 触发加载。
+  const switchHtmlTabToSource = useCallback(
+    (scopeKey: string, tab: ReaderTab) => {
+      markTabManualViewModePreference(tab.id, "source");
+      store.getState().updateTab(
+        tab.id,
+        {
+          viewMode: "source",
+          preferredSourceMode: true,
+          computedViewMode: "source",
+          htmlPreviewData: null,
+          loadState: tab.fileData ? "ready" : "idle",
+          errorMessage: null,
+        },
+        scopeKey,
+      );
+    },
+    [store],
   );
 
   const storeAuthEpoch = store(state => state.authEpoch);
@@ -388,7 +415,14 @@ export function WorkspaceReader({
 
   const openHtmlPreviewInScope = useCallback(
     (scopeKey: string, path: string, source?: { sourceThreadId?: string; sourceProjectId?: string }) => {
-      store.getState().openTab({ kind: allowHtmlPreview ? "html-preview" : "file", path, ...source }, scopeKey);
+      // 用户要求（2026-12-20）：在同一个 file 标签内原地切回 HTML 预览模式，复用既有标签而非新建第二个标签页。
+      if (allowHtmlPreview) {
+        store
+          .getState()
+          .openTab({ kind: "file", path, line: null, viewMode: "preview", preferredSourceMode: false, defaultViewMode: "preview", ...source }, scopeKey);
+        return;
+      }
+      store.getState().openTab({ kind: "file", path, ...source }, scopeKey);
     },
     [allowHtmlPreview, store],
   );
@@ -554,7 +588,7 @@ export function WorkspaceReader({
       if (!activeScopeKey) return undefined;
       const supported =
         (targetTab.kind === "changes" && Boolean(onLoadChanges)) ||
-        (targetTab.kind === "file" && Boolean(onLoadFile)) ||
+        (targetTab.kind === "file" && (isHtmlPreviewTab(targetTab) ? Boolean(onLoadHtmlPreview) : Boolean(onLoadFile))) ||
         (targetTab.kind === "diff" && Boolean(onLoadDiff)) ||
         (targetTab.kind === "html-preview" && Boolean(onLoadHtmlPreview)) ||
         (targetTab.kind === "subagents" && Boolean(onLoadSubagents)) ||
@@ -771,49 +805,18 @@ export function WorkspaceReader({
                 );
               })}
 
-              {/* 隐藏保活 HTML 安全沙盒层：仅桌面态挂载（移动端交由 MobileReaderOverlay 独占渲染，杜绝双 iframe 重复执行脚本），165ms 收起过渡期保持可见不首帧瞬隐 */}
-              {/* 按 6072e9be6 恢复（LP-0347）：旧位置 assets/harness/session-tools/html-preview.js:141-152，超出 3 槽 LRU 淘汰的隐藏标签卸载 iframe 并保留挂起占位 DOM，切回自动重建。 */}
-              {allHtmlPreviewTabs.map(({ scopeKey: ownerScopeKey, tab }) => {
-                const entryKey = `${ownerScopeKey}::${tab.id}`;
-                const isKeptAlive = keptAliveHtmlKeys.has(entryKey);
-                const isCurrentHtmlVisible = isDesktopVisible && ownerScopeKey === activeScopeKey && tab.id === activeTabId;
-                return (
-                  <div
-                    key={entryKey}
-                    data-html-keepalive-scope={ownerScopeKey}
-                    data-html-keepalive-tab={tab.id}
-                    data-html-suspended={isKeptAlive ? "false" : "true"}
-                    data-keepalive-visible={isCurrentHtmlVisible ? "true" : "false"}
-                    hidden={!isCurrentHtmlVisible}
-                    aria-hidden={!isCurrentHtmlVisible ? "true" : undefined}
-                    className={cn("min-h-0 flex-1 flex-col", isCurrentHtmlVisible ? "flex" : "hidden")}
-                  >
-                    {isKeptAlive ? (
-                      <HtmlPreviewView
-                        tab={tab}
-                        onOpenSource={filePath => {
-                          // 按 6072e9be6 恢复（LP-0187）：从桌面 HTML 隔离预览切到「源码」时同步撤销当前标签持有的预览隔离源租约，并重置为 idle 供切回「预览」重新签发。
-                          if (tab.htmlPreviewData?.leaseId) {
-                            store.getState().updateTab(tab.id, { htmlPreviewData: null, loadState: "idle" }, ownerScopeKey);
-                          }
-                          openFileInScope(ownerScopeKey, filePath, null, {
-                            sourceThreadId: tab.sourceThreadId,
-                            sourceProjectId: tab.sourceProjectId,
-                            preferSource: true,
-                          });
-                        }}
-                        onOpenExternal={onOpenExternalHtml}
-                        onReload={onLoadHtmlPreview ? () => void loadTabData(ownerScopeKey, tab, { force: true }) : undefined}
-                        onClose={() => store.getState().closeTab(tab.id, ownerScopeKey)}
-                      />
-                    ) : (
-                      <div className="file-preview-status flex min-h-0 flex-1 items-center justify-center px-4 text-sm text-muted">
-                        标签已挂起，切回时自动恢复预览…
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
+              {/* 隐藏保活 HTML 安全沙盒层（同标签原地切换预览/源码，按 3 槽 LRU 保活） */}
+              <HtmlPreviewKeepAliveLayer
+                allHtmlPreviewTabs={allHtmlPreviewTabs}
+                keptAliveHtmlKeys={keptAliveHtmlKeys}
+                isDesktopVisible={isDesktopVisible}
+                activeScopeKey={activeScopeKey}
+                activeTabId={activeTabId}
+                onSwitchToSource={switchHtmlTabToSource}
+                onOpenExternalHtml={onOpenExternalHtml}
+                onReloadTab={onLoadHtmlPreview ? (ownerScopeKey, tab) => void loadTabData(ownerScopeKey, tab, { force: true }) : undefined}
+                onCloseTab={(ownerScopeKey, tabId) => store.getState().closeTab(tabId, ownerScopeKey)}
+              />
             </div>
           </div>
         </aside>
@@ -839,11 +842,8 @@ export function WorkspaceReader({
               tab={tab}
               hideDetailHeader
               showCloseButton={false}
-              onOpenSource={filePath => {
-                if (tab.htmlPreviewData?.leaseId) {
-                  store.getState().updateTab(tab.id, { htmlPreviewData: null, loadState: "idle" }, sKey);
-                }
-                openFileInScope(sKey, filePath, null, { sourceThreadId: tab.sourceThreadId, sourceProjectId: tab.sourceProjectId, preferSource: true });
+              onOpenSource={() => {
+                switchHtmlTabToSource(sKey, tab);
               }}
               onOpenExternal={onOpenExternalHtml}
               onReload={onLoadHtmlPreview ? () => void loadTabData(sKey, tab, { force: true }) : undefined}

@@ -27,6 +27,7 @@ import {
   type ReaderTab,
   type ReaderTaskRecordsSnapshot,
   createChangesLruCache,
+  isHtmlPreviewTab,
   isOversizedHtmlPreviewError,
   mergeTextWindowSegment,
   normalizeReaderPath,
@@ -219,10 +220,11 @@ export function useScopedTabLoader({
         return;
       }
 
+      const loadAsHtmlPreview = isHtmlPreviewTab(tab);
       const hasLoader =
         (tab.kind === "files" && Boolean(onLoadFiles)) ||
         (tab.kind === "changes" && Boolean(onLoadChanges)) ||
-        (tab.kind === "file" && Boolean(onLoadFile)) ||
+        (tab.kind === "file" && (loadAsHtmlPreview ? Boolean(onLoadHtmlPreview) : Boolean(onLoadFile))) ||
         (tab.kind === "diff" && Boolean(onLoadDiff)) ||
         (tab.kind === "html-preview" && Boolean(onLoadHtmlPreview)) ||
         (tab.kind === "subagents" && Boolean(onLoadSubagents)) ||
@@ -259,7 +261,9 @@ export function useScopedTabLoader({
       }
 
       const isIncrementalWindowLoad =
-        tab.kind === "file" && Boolean(options?.window && (options.window.mode === "append" || options.window.mode === "prepend") && tab.fileData);
+        tab.kind === "file" &&
+        !loadAsHtmlPreview &&
+        Boolean(options?.window && (options.window.mode === "append" || options.window.mode === "prepend") && tab.fileData);
       if (!isIncrementalWindowLoad) {
         api.updateTab(tab.id, { loadState: "loading", errorMessage: null }, token.scopeKey, token);
       }
@@ -279,6 +283,12 @@ export function useScopedTabLoader({
             const { files, meta, payload } = normalizeChangesLoaderResult(rawResult);
             cache.setList(projectKey, payload);
             store.getState().updateTab(tab.id, { changesData: files, changesMeta: meta, loadState: "ready", errorMessage: null }, token.scopeKey, token);
+          }
+        } else if (loadAsHtmlPreview && onLoadHtmlPreview) {
+          const htmlPreviewData = await onLoadHtmlPreview({ ...loadCtx, path: tab.path });
+          const latestTab = store.getState().sessions[token.scopeKey]?.tabs.find(t => t.id === tab.id);
+          if (store.getState().isScopedRequestValid(token) && isHtmlPreviewTab(latestTab)) {
+            store.getState().updateTab(tab.id, { htmlPreviewData, loadState: "ready", errorMessage: null }, token.scopeKey, token);
           }
         } else if (tab.kind === "file" && onLoadFile) {
           const rawFileData = await onLoadFile({
@@ -301,11 +311,6 @@ export function useScopedTabLoader({
             cache.setDetail(projectKey, dKey, diffData);
             store.getState().updateTab(tab.id, { diffData, loadState: "ready", errorMessage: null }, token.scopeKey, token);
           }
-        } else if (tab.kind === "html-preview" && onLoadHtmlPreview) {
-          const htmlPreviewData = await onLoadHtmlPreview({ ...loadCtx, path: tab.path });
-          if (store.getState().isScopedRequestValid(token)) {
-            store.getState().updateTab(tab.id, { htmlPreviewData, loadState: "ready", errorMessage: null }, token.scopeKey, token);
-          }
         } else if (tab.kind === "subagents" && onLoadSubagents) {
           const subagentsData = await onLoadSubagents(loadCtx);
           if (store.getState().isScopedRequestValid(token)) {
@@ -325,12 +330,21 @@ export function useScopedTabLoader({
       } catch (error) {
         if (token.signal.aborted || !store.getState().isScopedRequestValid(token)) return;
         if (isIncrementalWindowLoad) return;
-        // 超过 4 MiB 的大 HTML（HTTP 413）自动移除预览标签并无缝降级打开分块源码视图，不展示 413 报错卡。
-        if (tab.kind === "html-preview" && isOversizedHtmlPreviewError(error) && onLoadFile) {
-          const fallbackPath = tab.path;
-          const fallbackSource = { sourceThreadId: tab.sourceThreadId, sourceProjectId: tab.sourceProjectId };
-          store.getState().closeTab(tab.id, token.scopeKey);
-          store.getState().openTab({ kind: "file", path: fallbackPath, line: null, ...fallbackSource }, token.scopeKey);
+        // 超过 4 MiB 的大 HTML（HTTP 413）在同一个标签内原地降级为分块源码视图，不关闭重建标签、不展示 413 报错卡。
+        if (loadAsHtmlPreview && isOversizedHtmlPreviewError(error) && onLoadFile) {
+          store.getState().updateTab(
+            tab.id,
+            {
+              viewMode: "source",
+              computedViewMode: "source",
+              preferredSourceMode: true,
+              htmlPreviewData: null,
+              loadState: "idle",
+              errorMessage: null,
+            },
+            token.scopeKey,
+            token,
+          );
           return;
         }
         const message = error instanceof Error ? error.message : String(error || "读取失败");

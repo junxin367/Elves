@@ -1,3 +1,4 @@
+import { isHtmlPreviewTab } from "../reader/readerModels";
 import type { ReaderStoreHook, ReaderTab } from "../reader/readerTypes";
 import type { RuntimeServerEvent } from "./runtimeTransport";
 
@@ -93,7 +94,7 @@ export function createReaderLiveRefresh(store: ReaderStoreHook, read: ReadVisibl
     const session = key && started && !suspended && !globalThis.document?.hidden ? state.sessions[key] : null;
     const tab = session?.open ? session.tabs.find(item => item.id === session.activeTabId) : undefined;
     const next = tab && (fileViews.has(tab.kind) || tab.kind === "subagents" || tab.kind === "records" || tab.kind === "task") ? tab : undefined;
-    const changed = current?.id !== next?.id || scope !== key || epoch !== state.authEpoch;
+    const changed = current?.id !== next?.id || scope !== key || epoch !== state.authEpoch || isHtmlPreviewTab(current) !== isHtmlPreviewTab(next);
     const expanded = next?.kind === "files" && current?.expandedDirs !== next.expandedDirs;
     if (changed || (next?.loadState === "loading" && current?.loadState !== "loading")) {
       cancel();

@@ -496,8 +496,10 @@ export interface ReaderTab {
   line?: number | null;
   /** 该标签独立阅读滚动位置（px） */
   scrollTop: number;
-  /** Markdown 等文档视图模式（preview / source） */
+  /** 文件视图模式（preview / source；Markdown 与本机桌面端 HTML 均在同一个 file 标签内原地切换） */
   viewMode: ReaderFileViewMode;
+  /** 无行号且无用户手动偏好时的默认视图模式（用于本机桌面端 HTML 默认预览，避免行号临时源码后无法恢复预览） */
+  defaultViewMode?: ReaderFileViewMode;
   /** OPT-018：标签页/独立预览窗打开 Markdown（以及本机桌面端 HTML）默认以预览模式展示；仅显式正整数行号或用户手动切换偏好才进入源码。（LP-0764 按 6072e9be6 恢复） */
   preferredSourceMode?: boolean | null;
   /** 最近一次由打开/复核流程计算出的视图模式，用于识别外部手动切换 viewMode（LP-0764 按 6072e9be6 恢复） */
@@ -559,6 +561,7 @@ export interface OpenReaderTabInput {
   section?: ReaderDiffSection;
   line?: number | null;
   viewMode?: ReaderFileViewMode;
+  defaultViewMode?: ReaderFileViewMode;
   preferredSourceMode?: boolean | null;
   computedViewMode?: ReaderFileViewMode;
   previewScrollTop?: number;
@@ -601,6 +604,7 @@ export type ReaderTabPatch = Partial<
     | "line"
     | "scrollTop"
     | "viewMode"
+    | "defaultViewMode"
     | "preferredSourceMode"
     | "computedViewMode"
     | "previewScrollTop"

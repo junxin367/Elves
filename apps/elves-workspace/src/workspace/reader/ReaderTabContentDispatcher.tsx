@@ -2,7 +2,7 @@ import { cn } from "@elves/ui";
 import { type MouseEvent, type ReactNode, useLayoutEffect, useRef } from "react";
 import type { DiffSelectionQuotePayload } from "../../engines/diff";
 import { type ReaderTargetIdentity, peekWorkspaceProjectSearchCache, searchWorkspaceProjectFiles } from "../runtime/readerController";
-import { ChangesListView, DiffDetailView, FileDetailView, FilesTreeView, type ReaderCodeQuotePayload } from "./ReaderContentViews";
+import { ChangesListView, DiffDetailView, FileDetailView, FilesTreeView, HtmlPreviewView, type ReaderCodeQuotePayload } from "./ReaderContentViews";
 import { hasDiffWrapPreference, readDiffWrapPreference, writeDiffWrapPreference } from "./changesModels";
 import {
   type LauncherActionId,
@@ -347,4 +347,65 @@ export function ReaderTabContentDispatcher({
     case "html-preview":
       return null;
   }
+}
+
+/**
+ * 桌面隐藏保活 HTML 安全沙盒层：
+ * - 仅桌面态挂载（移动端由 MobileReaderOverlay 独占渲染），165ms 收起过渡期保持可见不首帧瞬隐；
+ * - 按 6072e9be6 恢复（LP-0347）：超出 3 槽 LRU 淘汰的隐藏标签卸载 iframe 并保留挂起占位 DOM，切回自动重建。
+ */
+export function HtmlPreviewKeepAliveLayer({
+  allHtmlPreviewTabs,
+  keptAliveHtmlKeys,
+  isDesktopVisible,
+  activeScopeKey,
+  activeTabId,
+  onSwitchToSource,
+  onOpenExternalHtml,
+  onReloadTab,
+  onCloseTab,
+}: {
+  readonly allHtmlPreviewTabs: ReadonlyArray<{ readonly scopeKey: string; readonly tab: ReaderTab }>;
+  readonly keptAliveHtmlKeys: ReadonlySet<string>;
+  readonly isDesktopVisible: boolean;
+  readonly activeScopeKey: string | null;
+  readonly activeTabId: string | null;
+  readonly onSwitchToSource: (scopeKey: string, tab: ReaderTab) => void;
+  readonly onOpenExternalHtml?: (path: string, previewUrl?: string) => void;
+  readonly onReloadTab?: (scopeKey: string, tab: ReaderTab) => void;
+  readonly onCloseTab: (scopeKey: string, tabId: string) => void;
+}) {
+  return (
+    <>
+      {allHtmlPreviewTabs.map(({ scopeKey: ownerScopeKey, tab }) => {
+        const entryKey = `${ownerScopeKey}::${tab.id}`;
+        const isKeptAlive = keptAliveHtmlKeys.has(entryKey);
+        const isCurrentHtmlVisible = isDesktopVisible && ownerScopeKey === activeScopeKey && tab.id === activeTabId;
+        return (
+          <div
+            key={entryKey}
+            data-html-keepalive-scope={ownerScopeKey}
+            data-html-keepalive-tab={tab.id}
+            data-html-suspended={isKeptAlive ? "false" : "true"}
+            data-keepalive-visible={isCurrentHtmlVisible ? "true" : "false"}
+            hidden={!isCurrentHtmlVisible}
+            aria-hidden={!isCurrentHtmlVisible ? "true" : undefined}
+            className={cn("min-h-0 flex-1 flex-col", isCurrentHtmlVisible ? "flex" : "hidden")}
+          >
+            {isKeptAlive ? (
+              <HtmlPreviewView
+                tab={tab}
+                onOpenSource={() => onSwitchToSource(ownerScopeKey, tab)}
+                onOpenExternal={onOpenExternalHtml}
+                onReload={onReloadTab ? () => onReloadTab(ownerScopeKey, tab) : undefined}
+                onClose={() => onCloseTab(ownerScopeKey, tab.id)}
+              />
+            ) : (
+              <div className="file-preview-status flex min-h-0 flex-1 items-center justify-center px-4 text-sm text-muted">标签已挂起，切回时自动恢复预览…</div>
+            )}
+          </div>
+        );
+      })}
+    </>
+  );
 }

@@ -3,18 +3,30 @@ import { normalizeAbsoluteMentionPath, normalizeWorkspaceRelativePath } from "..
 import { formatByteSize, formatDurationMs, nativePngIconData } from "../../../../../assets/harness/format.js";
 import { safeInlineImageSource } from "../../engines/markdown/attachments";
 import type {
-  KeptAliveHtmlPreviewEntry,
   ReaderArchiveData,
   ReaderArchiveEntry,
   ReaderDiffSection,
   ReaderFileContent,
   ReaderFileEntry,
   ReaderFilePreviewKind,
-  ReaderSessionState,
   ReaderTabKind,
   ReaderTextWindowChunk,
   ReaderTextWindowDirection,
 } from "./readerTypes";
+
+export {
+  HTML_PREVIEW_ISOLATED_ORIGIN_SANDBOX,
+  HTML_PREVIEW_MAX_BYTES,
+  HTML_PREVIEW_MAX_KEPT_ALIVE,
+  HTML_PREVIEW_SANDBOX,
+  collectAllHtmlPreviewTabs,
+  collectKeptAliveHtmlPreviewTabs,
+  isHtmlFilePath,
+  isHtmlPreviewTab,
+  isOversizedHtmlPreviewError,
+  isSafeHtmlPreviewUrl,
+  shouldOpenHtmlAsPreview,
+} from "./htmlPreviewModels";
 
 /*
  * 工作区阅读面板核心纯逻辑模型（零 React / DOM 依赖）：
@@ -33,20 +45,7 @@ export const READER_PANEL_WIDTH_STORAGE_KEY = "elvesWorkspacePanelWidth" as cons
 /** 移动端整页切换断点（px），与 DESIGN.md 及产品规范手机断点 <=760px 保持一致 */
 export const READER_MOBILE_BREAKPOINT_PX = 760;
 
-/** 跨会话全局 HTML 预览保活 iframe 最大 LRU 槽位数，防止多会话长期停留造成内存与脚本堆积 */
-export const HTML_PREVIEW_MAX_KEPT_ALIVE = 3;
-
-/**
- * OPT-018 HTML 预览隔离沙盒属性：
- * - 纯内联 srcDoc 严格仅允许 allow-scripts（不透明 origin，绝不开放同源）；
- * - 经 isSafeHtmlPreviewUrl 校验通过的本机隔离预览子域（elves-preview-<40hex>.localhost）使用隔离源白名单，
- *   保障隔离子域内的相对 ES 模块、表单与 Canvas/fetch 正常可用且与主站严格跨源隔离。
- */
-export const HTML_PREVIEW_SANDBOX = "allow-scripts" as const;
-export const HTML_PREVIEW_ISOLATED_ORIGIN_SANDBOX = "allow-scripts allow-same-origin allow-forms" as const;
-
 const MARKDOWN_EXTENSIONS = new Set([".md", ".mdx", ".markdown", ".mdown", ".mkd"]);
-const HTML_EXTENSIONS = new Set([".html", ".htm", ".xhtml"]);
 const IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp", ".ico", ".svg"]);
 const AUDIO_EXTENSIONS = new Set([".mp3", ".wav", ".ogg", ".oga", ".m4a", ".aac", ".flac", ".opus", ".weba"]);
 const VIDEO_EXTENSIONS = new Set([".mp4", ".webm", ".ogv", ".mov", ".m4v", ".mkv"]);
@@ -55,7 +54,6 @@ const SPREADSHEET_EXTENSIONS = new Set([".csv", ".tsv", ".xlsx", ".xls", ".ods"]
 const DOCUMENT_EXTENSIONS = new Set([".docx", ".doc", ".odt", ".rtf"]);
 const ARCHIVE_EXTENSIONS = new Set([".zip", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar", ".jar", ".whl"]);
 
-const ISOLATED_PREVIEW_HOST_RE = /^elves-preview-[0-9a-f]{40}\.localhost$/i;
 // 用户要求文件与变更预览支持 ICO 图标；允许后端返回的 image/x-icon data URL（含 image/vnd.microsoft.icon），严禁未经净化的主动 SVG。
 const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|jpe?g|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon);base64,[A-Za-z0-9+/=\s]+$/i;
 const WORKSPACE_MEDIA_RESOURCE_RE = /^\/api\/workspace\/media\/[a-f0-9]{64}$/u;
@@ -195,7 +193,8 @@ export function buildSessionScopeKey(params: { threadId?: string | null; project
 /**
  * 计算标签稳定去重键（支持全 10 类槽位 + sourceThreadId / sourceProjectId 来源归属隔离）：
  * - files / changes 以作用域和显式来源隔离，静默刷新不能把子会话目录读到主会话标签；
- * - file 与 html-preview 按路径独立，携带 sourceThreadId / sourceProjectId 时不与主会话同名文件串用；
+ * - 用户要求（2026-12-20）：HTML 预览与源码统一在同一个 file 标签内原地切换，不再拆分为两个独立标签；
+ *   因此 html-preview 与 file 共享同一 file:: 去重键，携带 sourceThreadId / sourceProjectId 时仍按来源隔离；
  * - diff 额外包含 repository 与 section，并隔离跨会话/跨项目来源；
  * - side / subagent 按 threadId 复用；side-creation 按 requestId；task 按 taskId；launcher 按 launcherNonce 独立；
  * - subagents / records 按作用域唯一。
@@ -247,7 +246,8 @@ export function buildTabDedupeKey(input: {
     const section = String(input.section ?? "unstaged").trim() || "unstaged";
     return `diff::${scope}::${repo}::${section}::${normalizedPath}${sourceSuffix}`;
   }
-  return `${input.kind}::${scope}::${normalizedPath}${sourceSuffix}`;
+  const normalizedKind = input.kind === "html-preview" ? "file" : input.kind;
+  return `${normalizedKind}::${scope}::${normalizedPath}${sourceSuffix}`;
 }
 
 export function fileExtensionLower(filePath: string): string {
@@ -263,55 +263,8 @@ export function isMarkdownFilePath(filePath: string): boolean {
   return MARKDOWN_EXTENSIONS.has(fileExtensionLower(filePath));
 }
 
-export function isHtmlFilePath(filePath: string): boolean {
-  return HTML_EXTENSIONS.has(fileExtensionLower(filePath));
-}
-
-/**
- * 用户要求（2026-12-18 15:33，对齐 workspace-tools-and-side-sessions.md#内容查看）：
- * 所有入口打开 .html/.htm/.xhtml 文件时，只要当前端支持 HTML 隔离预览（本机桌面端 workspaceHtmlPreview=true）、
- * 未指定正整数行号且未显式请求源码模式（preferSource），一律默认进入独立隔离源 HTML 预览显示。
- */
-export function shouldOpenHtmlAsPreview(
-  filePath: string,
-  options: { readonly allowHtmlPreview?: boolean; readonly line?: number | null; readonly preferSource?: boolean } = {},
-): boolean {
-  if (!options.allowHtmlPreview || options.preferSource) return false;
-  if (typeof options.line === "number" && Number.isInteger(options.line) && options.line > 0) return false;
-  return isHtmlFilePath(filePath);
-}
-
-/**
- * 判定 HTML 隔离预览租约错误是否为「超过 4 MiB」的 HTTP 413 响应（html_preview.rs:475）：
- * 仅依据结构化 status===413 判定，禁止匹配错误文本子串；命中的超大 HTML 自动无缝降级为分块源码视图。
- */
-export function isOversizedHtmlPreviewError(error: unknown): boolean {
-  if (!error || typeof error !== "object") return false;
-  const status = (error as { readonly status?: unknown }).status;
-  return typeof status === "number" && status === 413;
-}
-
 export function isImageFilePath(filePath: string): boolean {
   return IMAGE_EXTENSIONS.has(fileExtensionLower(filePath));
-}
-
-/** 校验 HTML 预览 URL 仅允许受控本机隔离预览来源（http://elves-preview-<40hex>.localhost:<port>/preview/...，拒绝凭据/非法主机/协议） */
-export function isSafeHtmlPreviewUrl(rawUrl: string | null | undefined): boolean {
-  const raw = String(rawUrl ?? "");
-  if (CONTROL_CHAR_RE.test(raw) || raw.includes("\\")) return false;
-  const candidate = raw.trim();
-  if (!candidate) return false;
-  try {
-    const parsed = new URL(candidate);
-    if (parsed.protocol !== "http:") return false;
-    if (parsed.username || parsed.password) return false;
-    if (!parsed.port) return false;
-    if (!ISOLATED_PREVIEW_HOST_RE.test(parsed.hostname)) return false;
-    if (!parsed.pathname.startsWith("/preview/")) return false;
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 /**
@@ -639,8 +592,6 @@ export function computeTextWindowNavigation(fileData: ReaderFileContent | null |
 
 /** 滚动自动加载大文本滑动窗口内存上限（2 MiB，约 8 段 256 KiB 分块，防止超大日志无限增长 OOM）。 */
 export const TEXT_WINDOW_MAX_RETAINED_BYTES = 2 * 1024 * 1024;
-/** HTML 独立隔离源预览体积上限（4 MiB）；超出后直接以大文本源码流滚动加载查看。 */
-export const HTML_PREVIEW_MAX_BYTES = 4 * 1024 * 1024;
 
 function normalizeWindowChunks(fileData: ReaderFileContent): ReaderTextWindowChunk[] {
   if (Array.isArray(fileData.windowChunks) && fileData.windowChunks.length > 0) {
@@ -831,56 +782,6 @@ export function buildArchiveTree(items: ReadonlyArray<ReaderArchiveEntry>): Read
 /** 估算缓存响应 UTF-8 字节大小（直接复用 assets/harness/core/object-capabilities.js::utf8ByteLength 单一真源） */
 export function estimateJsonByteSize(value: unknown): number {
   return utf8ByteLength(JSON.stringify(value) ?? "");
-}
-
-/**
- * 收集全部已打开会话中的 html-preview 标签，执行跨会话全局 LRU 槽位上限（默认 3 槽）淘汰最久未活跃项；
- * - 当传入 `activeScopeKey` 且该会话面板打开、当前激活标签为 `html-preview` 时，无条件优先保留该标签在槽位内，杜绝切回驱逐会话后白屏；
- * - 对保留槽位按稳定创建序输出，确保 WorkspaceReader 持久化挂载的 <iframe> 在切会话/切标签时不发生重排卸载。
- */
-export function collectKeptAliveHtmlPreviewTabs(
-  sessions: Readonly<Record<string, ReaderSessionState>>,
-  options: { readonly maxKeptAlive?: number; readonly activeScopeKey?: string | null } = {},
-): ReadonlyArray<KeptAliveHtmlPreviewEntry> {
-  const entries: KeptAliveHtmlPreviewEntry[] = [];
-  for (const session of Object.values(sessions)) {
-    for (const tab of session.tabs) {
-      if (tab.kind === "html-preview") {
-        entries.push({ scopeKey: session.scopeKey, tab });
-      }
-    }
-  }
-  const rawLimit = options.maxKeptAlive;
-  const maxKeptAlive = typeof rawLimit === "number" && Number.isInteger(rawLimit) && rawLimit >= 1 ? rawLimit : HTML_PREVIEW_MAX_KEPT_ALIVE;
-
-  const activeScopeKey = normalizeScopeKey(options.activeScopeKey);
-  const activeSession = activeScopeKey ? sessions[activeScopeKey] : undefined;
-  const pinnedActiveTabId = activeSession?.open && activeSession.activeTabId ? activeSession.activeTabId : null;
-  const pinnedEntry =
-    pinnedActiveTabId && activeScopeKey ? (entries.find(entry => entry.scopeKey === activeScopeKey && entry.tab.id === pinnedActiveTabId) ?? null) : null;
-
-  let retained: KeptAliveHtmlPreviewEntry[];
-  if (entries.length > maxKeptAlive) {
-    const compareByRecency = (a: KeptAliveHtmlPreviewEntry, b: KeptAliveHtmlPreviewEntry) => {
-      if (b.tab.lastActiveAt !== a.tab.lastActiveAt) return b.tab.lastActiveAt - a.tab.lastActiveAt;
-      if (b.tab.createdAt !== a.tab.createdAt) return b.tab.createdAt - a.tab.createdAt;
-      return b.tab.id.localeCompare(a.tab.id);
-    };
-    if (pinnedEntry) {
-      const others = entries.filter(entry => entry !== pinnedEntry).sort(compareByRecency);
-      retained = [pinnedEntry, ...others.slice(0, Math.max(0, maxKeptAlive - 1))];
-    } else {
-      retained = [...entries].sort(compareByRecency).slice(0, maxKeptAlive);
-    }
-  } else {
-    retained = entries;
-  }
-
-  retained.sort((a, b) => {
-    if (a.tab.createdAt !== b.tab.createdAt) return a.tab.createdAt - b.tab.createdAt;
-    return a.tab.id.localeCompare(b.tab.id);
-  });
-  return retained;
 }
 
 /**

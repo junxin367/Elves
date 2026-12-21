@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { normalizeSessionStatus } from "../../../../../assets/harness/session-status.js";
 import { workerRuntime } from "../../workers/runtime/workerRuntime";
-import { clampReaderWidth, normalizeReaderPath, normalizeScopeKey, sanitizeOptionalId } from "./readerModels";
+import { clampReaderWidth, isHtmlPreviewTab, normalizeReaderPath, normalizeScopeKey, sanitizeOptionalId } from "./readerModels";
 import {
   type CloseTabMode,
   type ReaderWidthStorageLike,
@@ -265,7 +265,7 @@ export function createReaderStore(storeOptions: CreateReaderStoreOptions = {}): 
           if (!normalized) return { activeScopeKey: null };
           const existing = curr.sessions[normalized];
           if (!existing || !existing.activeTabId) return { activeScopeKey: normalized };
-          const targetIdx = existing.tabs.findIndex(tab => tab.id === existing.activeTabId && tab.kind === "html-preview");
+          const targetIdx = existing.tabs.findIndex(tab => tab.id === existing.activeTabId && isHtmlPreviewTab(tab));
           if (targetIdx < 0) return { activeScopeKey: normalized };
           const nextTabs = existing.tabs.slice();
           const prevTab = nextTabs[targetIdx] as ReaderTab;
@@ -638,7 +638,7 @@ export function createReaderStore(storeOptions: CreateReaderStoreOptions = {}): 
           const base = curr.sessions[scopeKey] ?? existing;
           let nextTabs: ReadonlyArray<ReaderTab> = base.tabs;
           if (nextOpen && base.activeTabId) {
-            const targetIdx = base.tabs.findIndex(tab => tab.id === base.activeTabId && tab.kind === "html-preview");
+            const targetIdx = base.tabs.findIndex(tab => tab.id === base.activeTabId && isHtmlPreviewTab(tab));
             if (targetIdx >= 0) {
               const mutableTabs = base.tabs.slice();
               const prevTab = mutableTabs[targetIdx] as ReaderTab;
@@ -732,9 +732,11 @@ export function createReaderStore(storeOptions: CreateReaderStoreOptions = {}): 
         const prevTab = idx >= 0 ? session.tabs[idx] : undefined;
         if (!prevTab) return false;
 
-        if (prevTab.kind === "html-preview" && patch.htmlPreviewData !== undefined) {
+        const switchingOutOfHtmlPreview = patch.viewMode === "source" && isHtmlPreviewTab(prevTab);
+        const effectiveHtmlPreviewPatch = switchingOutOfHtmlPreview && patch.htmlPreviewData === undefined ? null : patch.htmlPreviewData;
+        if (effectiveHtmlPreviewPatch !== undefined) {
           const prevDesc = extractLeaseDescriptor(prevTab.htmlPreviewData);
-          const nextDesc = extractLeaseDescriptor(patch.htmlPreviewData);
+          const nextDesc = extractLeaseDescriptor(effectiveHtmlPreviewPatch);
           if (prevDesc && (prevDesc.leaseId !== (nextDesc?.leaseId ?? "") || prevDesc.previewUrl !== nextDesc?.previewUrl)) {
             if (revokeHtmlLeaseHandler) {
               try {
@@ -761,6 +763,7 @@ export function createReaderStore(storeOptions: CreateReaderStoreOptions = {}): 
         nextTabs[idx] = {
           ...prevTab,
           ...patch,
+          ...(effectiveHtmlPreviewPatch !== undefined ? { htmlPreviewData: effectiveHtmlPreviewPatch } : {}),
           taskDetailData: resolvedTaskDetailData,
           scrollTop: patch.scrollTop !== undefined ? sanitizeNonNegativeNumber(patch.scrollTop, prevTab.scrollTop) : prevTab.scrollTop,
           line: patch.line !== undefined ? sanitizeLineNumber(patch.line) : prevTab.line,
@@ -880,7 +883,7 @@ export function partitionKeepAliveTabs(sessions: Readonly<Record<string, ReaderS
   for (const [scopeKey, session] of Object.entries(sessions)) {
     for (const tab of session.tabs) {
       if (tab.kind === "side" || tab.kind === "subagent") sessionTabs.push({ scopeKey, tab });
-      else if (tab.kind !== "html-preview") contentTabs.push({ scopeKey, tab });
+      else if (!isHtmlPreviewTab(tab)) contentTabs.push({ scopeKey, tab });
     }
   }
   return { sessionTabs, contentTabs };
