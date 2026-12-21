@@ -66,6 +66,7 @@ import { SESSION_STORE_SYNCING_ERROR_CODE, isSessionStoreSyncingError } from "..
 import { isMissingThreadError, returnToParentSession as protocolReturnToParentSession } from "../protocol/session/related";
 import { relatedNavigationOwner, relatedSessionView, setRelatedSessionView, setSideCreationView, sideCreationView } from "../protocol/session/related-state";
 import { type RuntimeMainPaneStateSnapshot, applyForkTurnOutcome, registerRuntimeMainPaneAdapter } from "../protocol/session/session-lifecycle-hooks";
+import { consumeRestoredReadingPositionThread, rememberReadingPosition } from "../protocol/session/thread-cache";
 import { hasUnsentDraftPayload, readStoredThreadHasUnsentDraft } from "../protocol/sidebar/list";
 import { resolveConfirmDialogTone, syncNoticeOwner } from "../protocol/ui/host-hooks";
 import { MAIN_RECEIPT_OWNER_KEY, type SidebarStoreHook, isThreadSliceActive, workspaceStores } from "../stores";
@@ -2592,8 +2593,16 @@ function useThreadHashHistorySync(params: {
     if (!active) return;
     if (!creating && selectedThreadId) {
       syncThreadHash(selectedThreadId, { replace: true });
+      // 对齐基线 6072e9be6（selection.js:523）：主会话选中状态提交后立即持久化 ("view", "last")，避免刚切完会话就关闭程序时丢失；
+      // 刚从持久化 ("view", "last") 恢复的会话跳过本次覆写，保留退出前的 scrollTop/anchor 供离线退避读取与未滚动重开。
+      if (!consumeRestoredReadingPositionThread(selectedThreadId)) {
+        rememberReadingPosition();
+      }
     } else if (prevId && !selectedThreadId) {
+      consumeRestoredReadingPositionThread("");
       syncNewChatHash({ replace: true });
+      // 对齐基线 6072e9be6（selection.js:210,612）：显式回到新建会话时写入 threadId: null，下次重开保持停留在新建页。
+      rememberReadingPosition();
     }
   }, [active, creating, selectedThreadId]);
 

@@ -368,6 +368,7 @@ function ConversationTranscriptStage({ props, refs, state, handlers }: Conversat
         onRegisterScrollToItem={refs.handleRegisterScrollToItem}
         onVirtualScrollTargetMounted={state.interactions.handleVirtualScrollTargetMounted}
         onUserScrollDelta={handlers.onUserScrollDelta}
+        onUserScroll={handlers.onUserScroll}
         onBeforeJumpToBottom={handlers.onBeforeJumpToBottom}
         isDetached={windowMode === "detached"}
         onReturnToLatest={props.onReturnToLatest}
@@ -649,6 +650,7 @@ export function ConversationPane(props: ConversationPaneProps & { readonly media
           onToggleActivity: lifecycle.handleToggleActivity,
           onTranscriptAreaClick: lifecycle.handleTranscriptAreaClick,
           onUserScrollDelta: scrollCtrl.handleUserScrollDelta,
+          onUserScroll: scrollCtrl.handleUserScroll,
           onBeforeJumpToBottom: scrollCtrl.handleBeforeJumpToBottom,
           onReachedBottomRead: lifecycle.handleReachedBottomRead,
           isComposerScrollCollapsed,

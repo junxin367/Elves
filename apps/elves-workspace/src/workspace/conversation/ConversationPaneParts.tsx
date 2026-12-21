@@ -92,6 +92,7 @@ export interface ConversationTranscriptStageProps {
       deltaY: number,
       meta: { readonly scrollTop: number; readonly scrollHeight: number; readonly clientHeight: number; readonly source: "wheel" | "touch" | "taskPlan" },
     ) => { readonly expandedNow?: boolean; readonly extraTolerance?: number } | void;
+    readonly onUserScroll?: () => void;
     readonly onBeforeJumpToBottom: () => void;
     readonly onReachedBottomRead: () => void;
     readonly isComposerScrollCollapsed: () => boolean;

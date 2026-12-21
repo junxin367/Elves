@@ -4,6 +4,7 @@ import { describeMessageObject } from "../../../../../assets/harness/core/object
 import type { ScrollAnchorController } from "../../engines/virtual";
 import { BLOCKED_EXPAND_EXTRA_TOLERANCE_PX, BLOCKED_EXPAND_HOLD_MS } from "../../engines/virtual/scrollAnchor";
 import { getMainConversationPane } from "../../protocol/core/pane-registry";
+import { scheduleReadingPosition } from "../../protocol/session/thread-cache";
 import { messageActionState } from "../../protocol/messages/message-actions";
 import { useReceiptStore } from "../../stores/receiptStore";
 import { useThreadLiveStore } from "../../stores/threadLiveStore";
@@ -404,6 +405,11 @@ export function usePaneComposerScroll({
     [composerScrollController],
   );
 
+  // 对齐基线 6072e9be6（shell.js:205 & conversation-pane.js:1812）：主会话任意非程序滚动（含滚动条拖拽与键盘翻页）停止 500ms 后防抖持久化阅读位置。
+  const handleUserScroll = useCallback(() => {
+    if (pane.paneKind === "main") scheduleReadingPosition();
+  }, [pane.paneKind]);
+
   const handleBeforeJumpToBottom = useCallback(() => {
     jumpingToBottomRef.current = true;
     composerScrollController.expand({ recheckFollow: false });
@@ -435,6 +441,7 @@ export function usePaneComposerScroll({
     composerScrollController,
     internalMobileScrollCollapsed,
     handleUserScrollDelta,
+    handleUserScroll,
     handleBeforeJumpToBottom,
     handleExpandComposerAtBottom,
     handleExpandComposerForQuote,

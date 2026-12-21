@@ -179,6 +179,8 @@ export interface VirtualizedTranscriptProps<T extends TranscriptRowItem = Transc
     deltaY: number,
     meta: { readonly scrollTop: number; readonly scrollHeight: number; readonly clientHeight: number; readonly source: "wheel" | "touch" | "taskPlan" },
   ) => { readonly expandedNow?: boolean; readonly extraTolerance?: number } | void;
+  /** 对齐基线 6072e9be6（conversation-pane.js:1812）：任意非程序真实滚动（滚轮、触摸、滚动条拖拽、键盘翻页）后触发阅读位置防抖保存 */
+  readonly onUserScroll?: () => void;
   /** 按 6072e9be6 恢复（LP-0523）：点击「回到底部」前通知宿主先展开折叠输入区 */
   readonly onBeforeJumpToBottom?: () => void;
   /** 按 6072e9be6 恢复（LP-0554）：是否处于 DETACHED 历史分离窗口（悬浮回底按钮始终可达并直接回归实时尾端） */
@@ -516,6 +518,7 @@ function useTranscriptScrollListeners({
   isBlockedRef,
   onBottomBlockedRef,
   onUserScrollDeltaRef,
+  onUserScrollRef,
   onUserCancelPendingJump,
   maybeTriggerTopLoadOlder,
   onAfterScroll,
@@ -535,6 +538,7 @@ function useTranscriptScrollListeners({
       ) => { readonly expandedNow?: boolean; readonly extraTolerance?: number } | void)
     | undefined
   >;
+  readonly onUserScrollRef: RefObject<(() => void) | undefined>;
   readonly onUserCancelPendingJump: () => void;
   readonly maybeTriggerTopLoadOlder: (scrollEl: HTMLElement, isProgrammatic: boolean, scrollingUp: boolean) => void;
   readonly onAfterScroll: (el: HTMLElement) => void;
@@ -679,6 +683,7 @@ function useTranscriptScrollListeners({
       if (!result.isProgrammatic) {
         pendingRestoreRef.current = null;
         anchorExecutor.onUserScrollSettled();
+        onUserScrollRef.current?.();
       }
       onAfterScroll(el);
       maybeTriggerTopLoadOlder(el, result.isProgrammatic, result.scrollingUp);
@@ -711,6 +716,7 @@ function useTranscriptScrollListeners({
     onBottomBlockedRef,
     onUserCancelPendingJump,
     onUserScrollDeltaRef,
+    onUserScrollRef,
     pendingRestoreRef,
     scrollContainerRef,
     sessionKey,
@@ -1141,6 +1147,7 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
   pinnedItemIds,
   settledItemIds,
   onUserScrollDelta,
+  onUserScroll,
   onBeforeJumpToBottom,
   isDetached = false,
   onReturnToLatest,
@@ -1165,6 +1172,8 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
   onBottomBlockedRef.current = onBottomScrollWhileBlocked;
   const onUserScrollDeltaRef = useRef(onUserScrollDelta);
   onUserScrollDeltaRef.current = onUserScrollDelta;
+  const onUserScrollRef = useRef(onUserScroll);
+  onUserScrollRef.current = onUserScroll;
   const onBeforeJumpToBottomRef = useRef(onBeforeJumpToBottom);
   onBeforeJumpToBottomRef.current = onBeforeJumpToBottom;
   const isDetachedRef = useRef(isDetached);
@@ -1456,6 +1465,7 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
     isBlockedRef,
     onBottomBlockedRef,
     onUserScrollDeltaRef,
+    onUserScrollRef,
     onUserCancelPendingJump: handleUserCancelPendingJump,
     maybeTriggerTopLoadOlder,
     onAfterScroll: handleAfterScroll,

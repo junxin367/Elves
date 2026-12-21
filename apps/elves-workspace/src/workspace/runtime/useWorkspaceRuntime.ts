@@ -63,6 +63,7 @@ import {
 import {
   backendConnected,
   isTransportConnected,
+  normalizeRelatedView,
   privateInputScope,
   queueCapability,
   threadOwnedElsewhere,
@@ -119,7 +120,7 @@ import {
   returnToParentSession,
   sideThreadExpired,
 } from "../../protocol/session/related";
-import { relatedSessionView, setRelatedBackPending, setRelatedSessionView } from "../../protocol/session/related-state";
+import { relatedHistoryKey, relatedSessionView, setRelatedBackPending, setRelatedSessionView } from "../../protocol/session/related-state";
 import {
   createWorkspaceForkReceiptHandler,
   createWorkspaceSessionLifecycleHostHooks,
@@ -129,7 +130,15 @@ import {
   setSuppressAutomaticNewChat,
 } from "../../protocol/session/session-lifecycle-hooks";
 import { setProtocolShellHooks } from "../../protocol/session/shell-hooks";
-import { bindReadCache, optionalCachedRead, setReadScope } from "../../protocol/session/thread-cache";
+import {
+  bindReadCache,
+  discardPersistentThreadDisplay,
+  markRestoredReadingPositionThread,
+  optionalCachedRead,
+  persistentThreadDisplayAllowed,
+  setReadScope,
+} from "../../protocol/session/thread-cache";
+import { rememberThreadDisplay } from "../../protocol/session/thread-display";
 import {
   createWorkspaceSidebarListPriorityHostHooks,
   installSidebarPrioritySortSync,
@@ -401,6 +410,78 @@ export async function restoreWorkspaceCachedSidebar(
   const cached = await optionalCachedRead(loadTask);
   if (!isCurrent() || sidebar.getLatestSnapshot() || !isValidCachedSidebarSnapshot(cached)) return false;
   return Boolean(sidebar.applyCachedSidebarSnapshot(cached));
+}
+
+// 对齐基线 6072e9be6（lifecycle.js:614,644-652 & thread-display.js:169-259）：
+// 正常重开程序时地址栏不含 #thread 参数；从独立 IndexedDB readCache 读取 ("view", "last") 恢复退出前的会话、关联视图与展示缓存。
+// 仅在同授权域、未发生用户切会话且实时地址栏仍无 #thread 时提交恢复；侧边与临时子智能体继续按 persistentThreadDisplayAllowed 拦截并清理。
+export interface RestoreWorkspaceLastSessionParams {
+  readonly scope: string | null | undefined;
+  readonly hostReadCache?:
+    | SettingsRuntimeBridge["readCache"]
+    | {
+        readonly activate?: (targetScope: string) => Promise<unknown>;
+        readonly get?: (targetScope: string, kind: string, id: string) => Promise<unknown> | unknown;
+      }
+    | null;
+  readonly isCurrent: () => boolean;
+  readonly selectThread: (threadId: string, opts: { readonly replaceHistory: true }) => Promise<unknown> | unknown;
+}
+
+const RESTORABLE_THREAD_ID_RE = /^[A-Za-z0-9_-]{1,120}$/;
+
+function readCurrentHashThreadId(): string | null {
+  if (typeof location === "undefined") return null;
+  const raw = new URLSearchParams(location.hash.slice(1)).get("thread");
+  return typeof raw === "string" && raw.trim() ? raw.trim() : null;
+}
+
+export async function restoreWorkspaceLastSession(params: RestoreWorkspaceLastSessionParams): Promise<string | null> {
+  const normalized = typeof params.scope === "string" && params.scope.trim() ? params.scope.trim() : null;
+  if (!normalized || !params.isCurrent() || readCurrentHashThreadId()) return null;
+  const activeCache = (params.hostReadCache ?? protocolReadCache) as {
+    readonly activate?: (targetScope: string) => Promise<unknown>;
+    readonly get?: (targetScope: string, kind: string, id: string) => Promise<unknown> | unknown;
+  };
+  if (typeof activeCache?.get !== "function") return null;
+  const loadTask = (async () => {
+    if (typeof activeCache.activate === "function") {
+      await activeCache.activate(normalized);
+    }
+    const view = (await activeCache.get!(normalized, "view", "last")) as {
+      readonly threadId?: unknown;
+      readonly relatedView?: unknown;
+      readonly ephemeral?: unknown;
+    } | null;
+    const threadId = typeof view?.threadId === "string" && RESTORABLE_THREAD_ID_RE.test(view.threadId) ? view.threadId : null;
+    const display = threadId ? ((await activeCache.get!(normalized, "thread", threadId)) as { readonly id?: unknown } | null) : null;
+    return { view, threadId, display };
+  })().catch(() => null);
+  const saved = await optionalCachedRead(loadTask);
+  if (!saved?.threadId || !params.isCurrent() || readCurrentHashThreadId() || threadDeleted(saved.threadId)) return null;
+  const id = saved.threadId;
+  if (!persistentThreadDisplayAllowed(id, saved.display) || !persistentThreadDisplayAllowed(id, saved.view)) {
+    discardPersistentThreadDisplay(id);
+    return null;
+  }
+  if (saved.display?.id === id) rememberThreadDisplay(saved.display, { persist: false });
+  const restoredRelatedView = normalizeRelatedView(saved.view?.relatedView, id);
+  if (typeof history !== "undefined" && typeof location !== "undefined") {
+    const nextState: Record<string, unknown> = { ...(history.state && typeof history.state === "object" ? (history.state as Record<string, unknown>) : {}) };
+    if (restoredRelatedView) nextState[relatedHistoryKey] = restoredRelatedView;
+    else delete nextState[relatedHistoryKey];
+    history.replaceState(nextState, "", `${location.pathname}${location.search}#thread=${encodeURIComponent(id)}`);
+  }
+  if (restoredRelatedView) setRelatedSessionView(restoredRelatedView);
+  // 标记本次会话由持久化 ("view", "last") 恢复，避免 React 初渲染尚未还原滚动位置时被 useThreadHashHistorySync 用 scrollTop=0 抢先覆写。
+  markRestoredReadingPositionThread(id);
+  try {
+    await params.selectThread(id, { replaceHistory: true });
+  } catch (error) {
+    markRestoredReadingPositionThread(null);
+    throw error;
+  }
+  return id;
 }
 
 function serializeEnabledInstanceKey(ids: readonly string[] | undefined): string {
@@ -1772,7 +1853,30 @@ function createRuntimeAssembly(
         if (!sameIdentity) swallow(late.sidebar?.loadSidebar({ fresh: true }));
         else recovery.invalidate();
         const initThread = hostDepsRef.current.initialThreadId?.trim();
-        if (initThread && !sameIdentity) swallow(bundle.conversation.selectAndLoadThread(initThread));
+        if (initThread && !sameIdentity) {
+          swallow(bundle.conversation.selectAndLoadThread(initThread));
+        } else if (!sameIdentity) {
+          const initialSelectionVersion =
+            typeof uiBridgeHandlers.getSelectionVersion === "function"
+              ? uiBridgeHandlers.getSelectionVersion()
+              : Number(readMainSessionState().selectionVersion ?? 0);
+          const initialBindingEpoch = bundle.conversation.getPaneIdentity().bindingEpoch;
+          // 对齐基线 6072e9be6：正常重启无 URL thread 参数时，自动恢复上次持久化的会话选择与展示缓存。
+          swallow(
+            restoreWorkspaceLastSession({
+              scope: cacheScope,
+              hostReadCache: activeReadCache,
+              isCurrent: () =>
+                state.authEpoch === ctx.getAuthEpoch() &&
+                bundle.conversation.getPaneIdentity().bindingEpoch === initialBindingEpoch &&
+                !getSession().selectedThreadId &&
+                (typeof uiBridgeHandlers.getSelectionVersion === "function"
+                  ? uiBridgeHandlers.getSelectionVersion()
+                  : Number(readMainSessionState().selectionVersion ?? 0)) === initialSelectionVersion,
+              selectThread: (threadId, opts) => bundle.conversation.selectAndLoadThread(threadId, opts),
+            }),
+          );
+        }
         void instanceCatalog
           .refresh()
           .then(() => {

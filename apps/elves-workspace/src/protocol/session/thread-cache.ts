@@ -88,6 +88,15 @@ export function setReadGeneration(value?: any): any {
   return (readGeneration = value);
 }
 let readingPositionRevision: any = 0;
+let restoredReadingPositionThreadId: string | null = null;
+export function markRestoredReadingPositionThread(id: string | null): void {
+  restoredReadingPositionThreadId = typeof id === "string" && id.trim() ? id.trim() : null;
+}
+export function consumeRestoredReadingPositionThread(id: string): boolean {
+  const matched = restoredReadingPositionThreadId !== null && restoredReadingPositionThreadId === id;
+  restoredReadingPositionThreadId = null;
+  return matched;
+}
 export function threadEphemeralState(id?: any, value: any = null): any {
   const flags: any = [
     value?.ephemeral,
@@ -554,11 +563,12 @@ export async function optionalCachedRead(task?: any, timeout: any = 250): Promis
 }
 export function readingPosition(): any {
   const root: any = $("#messages"),
+    scrollRoot: any = root?.querySelector?.('[role="log"]') || root,
     anchor: any = root && visibleMessageAnchor(root);
   const ephemeral: any = threadEphemeralState(readMainSessionState().selectedId);
   return {
     threadId: readMainSessionState().selectedId,
-    scrollTop: root?.scrollTop || 0,
+    scrollTop: scrollRoot?.scrollTop || 0,
     followMessages: readMainSessionState().followMessages,
     ...(typeof ephemeral === "boolean" ? { ephemeral } : {}),
     ...(relatedSessionView ? { relatedView: normalizeRelatedView(relatedSessionView, readMainSessionState().selectedId) } : {}),
@@ -568,6 +578,7 @@ export function readingPosition(): any {
 export function rememberReadingPosition(position: any = null): any {
   clearTimeout(readingPositionTimer);
   readingPositionTimer = null;
+  restoredReadingPositionThreadId = null;
   cacheDisplayData("view", "last", position && position.threadId === readMainSessionState().selectedId ? position : readingPosition());
 }
 export function scheduleReadingPosition(): any {
@@ -636,6 +647,7 @@ export function clearReadViews(): any {
   }
   clearTimeout(readingPositionTimer);
   readingPositionTimer = null;
+  restoredReadingPositionThreadId = null;
   skillCatalogs.clear();
   skillScopeAliases.clear();
   for (const request of skillCatalogRequests.values()) request?.controller?.abort();

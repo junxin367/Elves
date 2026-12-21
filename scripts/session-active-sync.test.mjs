@@ -1769,3 +1769,295 @@ test("[LP-0062 / LP-0067] WorkspaceRootApp 向 projectQueuedMessages 透传 acti
     "WorkspaceRootApp 必须向 projectTurnsToTranscript 统一透传 confirmedMessages 并保留 cwd",
   );
 });
+
+// 长期回归：对齐基线 6072e9be6（lifecycle.js:614,644-652 & thread-display.js:169-259 & shell.js:205），
+// 验证重开程序无 #thread 参数时恢复退出前会话、拦截侧边/临时子智能体/已删除/异步切会话竞态，并防止冷启动初渲染覆写 view:last。
+test("重开程序恢复退出前会话（restoreWorkspaceLastSession）：主会话恢复、新建页保持、hash/竞态/侧边/临时子智能体保护与抛错清理", async () => {
+  const { createServer } = await import("vite");
+  const server = await createServer({
+    configFile: path.join(REPO_ROOT, "apps/elves-workspace/vite.config.ts"),
+    root: path.join(REPO_ROOT, "apps/elves-workspace"),
+    server: { middlewareMode: true, ws: false },
+    appType: "custom",
+    logLevel: "error",
+    optimizeDeps: { noDiscovery: true },
+  });
+  let runtimeMod;
+  let coreStateMod;
+  let threadCacheMod;
+  let relatedStateMod;
+  let storesMod;
+  try {
+    runtimeMod = await server.ssrLoadModule("/src/workspace/runtime/useWorkspaceRuntime.ts");
+    coreStateMod = await server.ssrLoadModule("/src/protocol/core/state.ts");
+    threadCacheMod = await server.ssrLoadModule("/src/protocol/session/thread-cache.ts");
+    relatedStateMod = await server.ssrLoadModule("/src/protocol/session/related-state.ts");
+    storesMod = await server.ssrLoadModule("/src/protocol/core/stores.ts");
+
+    const prevSession = coreStateMod.session;
+    const prevReadScope = threadCacheMod.readScope;
+    const prevRelatedView = relatedStateMod.relatedSessionView;
+    const prevRemove = storesMod.readCache.remove;
+    const prevGet = storesMod.readCache.get;
+
+    const sess = { device: { id: "dev-restore", createdAtMs: 7 }, capabilities: {} };
+    const scope = JSON.stringify(["dev-restore", 7]);
+    const fakeLocation = { pathname: "/", search: "", hash: "" };
+    const replaced = [];
+    const fakeHistory = {
+      state: { keep: "ok" },
+      replaceState(state, _title, url) {
+        this.state = state;
+        const hashIdx = String(url).indexOf("#");
+        fakeLocation.hash = hashIdx >= 0 ? String(url).slice(hashIdx) : "";
+        replaced.push({ state, url });
+      },
+    };
+
+    await withPatchedGlobals({ location: fakeLocation, history: fakeHistory }, async () => {
+      try {
+        coreStateMod.setSession(sess);
+        threadCacheMod.setReadScope(scope);
+        relatedStateMod.setRelatedSessionView(null);
+        threadCacheMod.markRestoredReadingPositionThread(null);
+
+        // 1) 空 hash + 合法主会话：恢复展示缓存、写入 #thread 与 relatedHistoryKey、标记跳过首次覆写并调用 selectThread
+        const selected = [];
+        const removed = [];
+        storesMod.readCache.remove = async (_s, kind, id) => {
+          removed.push([kind, id]);
+        };
+        storesMod.readCache.get = async () => null;
+        const hostCache1 = {
+          activate: async () => {},
+          get: async (_s, kind, id) => {
+            if (kind === "view" && id === "last") {
+              return {
+                threadId: "thread-main-1",
+                scrollTop: 420,
+                followMessages: false,
+                relatedView: { scope, kind: "subagent", threadId: "thread-main-1", parentThreadId: "parent-1", ephemeral: false },
+                ephemeral: false,
+              };
+            }
+            if (kind === "thread" && id === "thread-main-1") {
+              return { id: "thread-main-1", model: "gpt-5.4", reasoningEffort: "high", viewKind: "subagent", ephemeral: false };
+            }
+            return null;
+          },
+        };
+        const restoredId = await runtimeMod.restoreWorkspaceLastSession({
+          scope,
+          hostReadCache: hostCache1,
+          isCurrent: () => true,
+          selectThread: async (id, opts) => {
+            selected.push({ id, opts });
+          },
+        });
+        assert.equal(restoredId, "thread-main-1");
+        assert.equal(fakeLocation.hash, "#thread=thread-main-1");
+        assert.deepEqual(selected, [{ id: "thread-main-1", opts: { replaceHistory: true } }]);
+        assert.equal(
+          threadCacheMod.threadDisplays.get(threadCacheMod.threadDisplayKey("thread-main-1"))?.model,
+          "gpt-5.4",
+          "恢复时必须预填展示缓存（persist: false）",
+        );
+        assert.equal(relatedStateMod.relatedSessionView?.parentThreadId, "parent-1", "恢复持久化子智能体主会话时必须同步恢复 relatedSessionView");
+        assert.equal(replaced[0]?.state?.[relatedStateMod.relatedHistoryKey]?.parentThreadId, "parent-1", "history.replaceState 必须写入 relatedHistoryKey");
+        assert.equal(threadCacheMod.consumeRestoredReadingPositionThread("thread-main-1"), true, "恢复标记须命中一次");
+        assert.equal(threadCacheMod.consumeRestoredReadingPositionThread("thread-main-1"), false, "恢复标记消费后须立即清除");
+
+        // 2) ("view", "last") 为 { threadId: null }（退出前停在新建会话）：不恢复
+        fakeLocation.hash = "";
+        selected.length = 0;
+        const nullRes = await runtimeMod.restoreWorkspaceLastSession({
+          scope,
+          hostReadCache: {
+            activate: async () => {},
+            get: async () => ({ threadId: null }),
+          },
+          isCurrent: () => true,
+          selectThread: async (id, opts) => {
+            selected.push({ id, opts });
+          },
+        });
+        assert.equal(nullRes, null);
+        assert.equal(selected.length, 0);
+        assert.equal(fakeLocation.hash, "");
+
+        // 3) 实时 hash 已有 #thread=：不被 ("view", "last") 覆盖
+        fakeLocation.hash = "#thread=explicit-id";
+        const hashRes = await runtimeMod.restoreWorkspaceLastSession({
+          scope,
+          hostReadCache: hostCache1,
+          isCurrent: () => true,
+          selectThread: async (id, opts) => {
+            selected.push({ id, opts });
+          },
+        });
+        assert.equal(hashRes, null);
+        assert.equal(selected.length, 0);
+        assert.equal(fakeLocation.hash, "#thread=explicit-id");
+
+        // 4) 异步读盘期间 isCurrent() 变为 false：放弃恢复不改 hash、不调用 selectThread
+        fakeLocation.hash = "";
+        let stillCurrent = true;
+        const raceRes = await runtimeMod.restoreWorkspaceLastSession({
+          scope,
+          hostReadCache: {
+            activate: async () => {},
+            get: async (_s, kind, id) => {
+              if (kind === "view" && id === "last") {
+                stillCurrent = false;
+                return { threadId: "thread-race" };
+              }
+              return { id: "thread-race", title: "竞态会话" };
+            },
+          },
+          isCurrent: () => stillCurrent,
+          selectThread: async (id, opts) => {
+            selected.push({ id, opts });
+          },
+        });
+        assert.equal(raceRes, null);
+        assert.equal(selected.length, 0);
+        assert.equal(fakeLocation.hash, "");
+
+        // 5) 侧边会话与临时子智能体：被 persistentThreadDisplayAllowed 拦截并调用清理，不恢复
+        relatedStateMod.setRelatedSessionView(null);
+        for (const blocked of [
+          {
+            id: "side-1",
+            view: { threadId: "side-1", relatedView: { scope, kind: "side", threadId: "side-1", parentThreadId: "p" } },
+            display: { id: "side-1", viewKind: "side" },
+          },
+          {
+            id: "tmp-sub-1",
+            view: { threadId: "tmp-sub-1", relatedView: { scope, kind: "subagent", threadId: "tmp-sub-1", parentThreadId: "p" } },
+            display: { id: "tmp-sub-1", viewKind: "subagent" },
+          },
+        ]) {
+          removed.length = 0;
+          const blockedRes = await runtimeMod.restoreWorkspaceLastSession({
+            scope,
+            hostReadCache: {
+              activate: async () => {},
+              get: async (_s, kind, id) => {
+                if (kind === "view" && id === "last") return blocked.view;
+                if (kind === "thread" && id === blocked.id) return blocked.display;
+                return null;
+              },
+            },
+            isCurrent: () => true,
+            selectThread: async (id, opts) => {
+              selected.push({ id, opts });
+            },
+          });
+          assert.equal(blockedRes, null, `${blocked.id} 不得被恢复`);
+          assert.equal(selected.length, 0);
+          await new Promise(resolve => setTimeout(resolve, 10));
+          assert.ok(
+            removed.some(([k, id]) => k === "thread" && id === blocked.id) && removed.some(([k, id]) => k === "transcript" && id === blocked.id),
+            `${blocked.id} 被拦截后须清理持久化展示缓存`,
+          );
+        }
+
+        // 6) selectThread 抛错时清理 restoredReadingPositionThreadId，不残留跳过标记
+        await assert.rejects(
+          () =>
+            runtimeMod.restoreWorkspaceLastSession({
+              scope,
+              hostReadCache: {
+                activate: async () => {},
+                get: async (_s, kind, id) => (kind === "view" && id === "last" ? { threadId: "thread-err" } : { id: "thread-err" }),
+              },
+              isCurrent: () => true,
+              selectThread: async () => {
+                throw new Error("boom");
+              },
+            }),
+          /boom/,
+        );
+        assert.equal(threadCacheMod.consumeRestoredReadingPositionThread("thread-err"), false, "selectThread 失败时须清回恢复跳过标记");
+      } finally {
+        threadCacheMod.markRestoredReadingPositionThread(null);
+        relatedStateMod.setRelatedSessionView(prevRelatedView);
+        coreStateMod.setSession(prevSession);
+        threadCacheMod.setReadScope(prevReadScope);
+        storesMod.readCache.remove = prevRemove;
+        storesMod.readCache.get = prevGet;
+      }
+    });
+  } finally {
+    await server.close();
+  }
+});
+
+test("阅读位置采集与全路径滚动持久化：readingPosition 读取 [role=log].scrollTop，恢复跳过覆写与真实滚动接线闭环", async () => {
+  const threadCacheMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/session/thread-cache.ts");
+  const lifecycleHooksMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/session/session-lifecycle-hooks.ts");
+  const prevHooks = lifecycleHooksMod.getSessionLifecycleHooks();
+
+  const fakeDoc = createSimpleEventTarget({
+    querySelector: sel =>
+      sel === "#messages"
+        ? {
+            scrollTop: 0,
+            getBoundingClientRect: () => ({ top: 0, bottom: 600 }),
+            querySelector: sub => (sub === '[role="log"]' ? { scrollTop: 512 } : null),
+            querySelectorAll: () => [],
+          }
+        : null,
+  });
+
+  await withPatchedGlobals({ document: fakeDoc }, async () => {
+    const unregister = lifecycleHooksMod.registerRuntimeMainPaneAdapter({
+      getState: () => ({
+        selectedThreadId: "thread-scroll-1",
+        creating: false,
+        thread: { id: "thread-scroll-1" },
+        followMessages: false,
+        bindingEpoch: 1,
+        bindingToken: "tok-s1",
+      }),
+    });
+    try {
+      const pos = threadCacheMod.readingPosition();
+      assert.equal(pos.threadId, "thread-scroll-1");
+      assert.equal(pos.scrollTop, 512, "readingPosition 必须从 #messages [role=log] 读取真实 scrollTop");
+      assert.equal(pos.followMessages, false);
+
+      // 恢复标记在切换至其他会话时一次性消费并返回 false
+      threadCacheMod.markRestoredReadingPositionThread("thread-a");
+      assert.equal(threadCacheMod.consumeRestoredReadingPositionThread("thread-b"), false);
+      assert.equal(threadCacheMod.consumeRestoredReadingPositionThread("thread-a"), false, "被其他会话消费后不得残留跳过标记");
+    } finally {
+      unregister();
+      lifecycleHooksMod.resetSessionLifecycleHooks();
+      lifecycleHooksMod.registerSessionLifecycleHooks(prevHooks);
+    }
+  });
+
+  const runtimeSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts"), "utf8");
+  assert.match(runtimeSrc, /restoreWorkspaceLastSession\s*\(/, "onSessionConnected 必须调用 restoreWorkspaceLastSession");
+  const rootSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(
+    rootSrc,
+    /consumeRestoredReadingPositionThread\(selectedThreadId\)[\s\S]{0,120}rememberReadingPosition\(\)/,
+    "useThreadHashHistorySync 须保护刚恢复会话并在切换后立即写入 view:last",
+  );
+  const actionsSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationPaneActions.tsx"), "utf8");
+  assert.match(
+    actionsSrc,
+    /handleUserScroll\s*=\s*useCallback\(\(\)\s*=>\s*\{[\s\S]{0,80}pane\.paneKind\s*===\s*"main"[\s\S]{0,40}scheduleReadingPosition\(\)/,
+    "仅主面板真实用户滚动触发 scheduleReadingPosition",
+  );
+  const paneSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationPane.tsx"), "utf8");
+  assert.match(paneSrc, /onUserScroll=\{handlers\.onUserScroll\}/, "ConversationPane 必须将 onUserScroll 透传给 VirtualizedTranscript");
+  const vtSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"), "utf8");
+  assert.match(
+    vtSrc,
+    /if\s*\(!result\.isProgrammatic\)\s*\{[\s\S]{0,160}onUserScrollRef\.current\?\.\(\)/,
+    "VirtualizedTranscript 须在任意非程序滚动后调用 onUserScrollRef",
+  );
+});
