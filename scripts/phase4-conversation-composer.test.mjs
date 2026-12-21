@@ -16444,3 +16444,282 @@ test("[UI-012] 新建会话发送成功切入正式会话瞬间在 thread 回包
   });
   assert.equal(afterThreadLoaded.instanceId, "claude:local", "服务端真实 thread.instanceId 到达后须优先使用真值");
 });
+
+test("[attachments-submit] 粘贴/添加的图片与文件草稿须序列化为服务端严格白名单载荷并在回执后匹配清空", async () => {
+  const composerMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/composerController.ts");
+  const attHelpersMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerAttachmentsHelpers.ts");
+  const server = await getComposerSsrServer();
+  const rootMod = await server.ssrLoadModule("/src/workspace/WorkspaceRootApp.tsx");
+
+  const stagedSlot = { id: "43d8fd3e-4ca4-48d1-bf12-6677d5dee751", index: 0, entries: 1 };
+  const stagedImg = {
+    id: `staged-image:${stagedSlot.id}:0:unified`,
+    kind: "staged-image",
+    name: "image.png",
+    mime: "image/png",
+    sizeBytes: 72347,
+    previewUrl: `/api/input-files/${stagedSlot.id}/0/image`,
+    staged: { ...stagedSlot, extraFieldMustStrip: true },
+    legacyDesktop: false,
+  };
+  const inlineImg = {
+    id: "inline-img-1",
+    kind: "image",
+    name: "clip.png",
+    mime: "image/png",
+    sizeBytes: 68,
+    previewUrl: "data:image/png;base64,iVBORw0KGgo=",
+    dataUrl: "data:image/png;base64,iVBORw0KGgo=",
+    width: 1,
+    height: 1,
+  };
+  const stagedFile = {
+    id: "staged-file:batch-1:0",
+    kind: "file",
+    name: "notes.txt",
+    mime: "text/plain",
+    sizeBytes: 256,
+    staged: { id: "11111111-1111-4111-8111-111111111111", index: 0, entries: 1 },
+  };
+  const inlineTextFile = {
+    id: "pasted-txt-1",
+    kind: "file",
+    name: "pasted-text-1.txt",
+    mime: "text/plain",
+    sizeBytes: 5,
+    files: [{ path: "pasted-text-1.txt", data: Buffer.from("hello").toString("base64"), extra: "strip" }],
+    directories: [],
+  };
+  const stagedVideo = {
+    id: "staged-video:batch-2:0",
+    kind: "video",
+    name: "demo.mp4",
+    mime: "video/mp4",
+    sizeBytes: 4096,
+    previewUrl: "/api/input-files/22222222-2222-4222-8222-222222222222/0/video",
+    posterUrl: "/api/input-files/22222222-2222-4222-8222-222222222222/0/video/poster",
+    staged: { id: "22222222-2222-4222-8222-222222222222", index: 0, entries: 1 },
+  };
+  const remoteImg = {
+    id: "remote-1",
+    kind: "image",
+    name: "old.png",
+    mime: "image/png",
+    isRemote: true,
+    remoteKind: "remote",
+    source: "inline:old",
+  };
+
+  // 1) 单源序列化严格遵守 Rust #[serde(deny_unknown_fields)] 字段白名单，剥离 UI 字段并归并 video -> file、跳过 remote 占位项
+  const serializedImages = attHelpersMod.serializeComposerImagesPayload([stagedImg, inlineImg, remoteImg]);
+  assert.deepEqual(serializedImages, [
+    { name: "image.png", mime: "image/png", size: 72347, staged: stagedSlot },
+    { name: "clip.png", mime: "image/png", dataUrl: "data:image/png;base64,iVBORw0KGgo=", size: 68 },
+  ]);
+  const serializedFiles = attHelpersMod.serializeComposerFilesPayload([stagedFile, inlineTextFile, stagedVideo]);
+  assert.deepEqual(serializedFiles, [
+    { kind: "file", name: "notes.txt", size: 256, staged: { id: "11111111-1111-4111-8111-111111111111", index: 0, entries: 1 } },
+    {
+      kind: "file",
+      name: "pasted-text-1.txt",
+      size: 5,
+      files: [{ path: "pasted-text-1.txt", data: Buffer.from("hello").toString("base64") }],
+      directories: [],
+    },
+    { kind: "file", name: "demo.mp4", size: 4096, staged: { id: "22222222-2222-4222-8222-222222222222", index: 0, entries: 1 } },
+  ]);
+
+  // 2) 主面板完整提交流程：PromptSubmitPayload 仅带 attachments -> buildMainSubmitDraftPayload -> submitMessage
+  //    分别覆盖已有会话 send 与新建会话 create，验证发出请求体包含精确 images/files 且回执后 matchingDraft 匹配清空
+  const sentRequests = [];
+  const fx = await createSendAuxTestFixture({
+    callImpl: async (reqPath, payload) => {
+      sentRequests.push({ reqPath, payload });
+      if (reqPath === "/api/action/create") {
+        return { state: "completed", result: { ok: true, threadId: "antigravity-created-img" } };
+      }
+      return { state: "completed", result: { ok: true, threadId: "antigravity-thread-img", turnId: "turn-img-1" } };
+    },
+  });
+  const fullCaps = {
+    unifiedStagedInputs: true,
+    localFileInput: true,
+    imageInput: true,
+    antigravityImageInput: true,
+    sessionSendMode: true,
+  };
+  const sendDraftPayload = rootMod.buildMainSubmitDraftPayload({
+    payload: {
+      text: "增加轻微透明",
+      disposition: "direct",
+      modelId: "gemini-4-neon-high",
+      reasoningEffort: "high",
+      permissionMode: "default",
+      fileMentions: [],
+      skills: [],
+      inlineQuotes: [],
+      quotes: [],
+      attachments: [stagedImg, stagedFile],
+      goalMode: false,
+      scheduledAtMs: null,
+    },
+    creating: false,
+    activeBackend: "antigravity",
+    capabilities: fullCaps,
+    fastModeEnabled: false,
+    compacting: false,
+  });
+  const sendOutcome = await fx.composer.submitMessage(
+    rootMod.buildMainSubmitMessageInput({
+      ownerKey: "main",
+      creating: false,
+      threadId: "antigravity-thread-img",
+      backend: "antigravity",
+      instanceId: "antigravity:local",
+      instanceEnabled: true,
+      capabilities: fullCaps,
+      draft: sendDraftPayload,
+      connected: true,
+      deleting: false,
+      editingMessage: false,
+      editingQueued: false,
+      fastSaving: false,
+      hasPendingReceipt: false,
+      attachmentsLoading: false,
+      quotaLimited: false,
+    }),
+  );
+  assert.equal(sendOutcome.status, "completed");
+  assert.equal(sentRequests.length, 1);
+  assert.equal(sentRequests[0].reqPath, "/api/action/send");
+  assert.deepEqual(sentRequests[0].payload.images, [{ name: "image.png", mime: "image/png", size: 72347, staged: stagedSlot }]);
+  assert.deepEqual(sentRequests[0].payload.files, [
+    { kind: "file", name: "notes.txt", size: 256, staged: { id: "11111111-1111-4111-8111-111111111111", index: 0, entries: 1 } },
+  ]);
+
+  // 回执结案：未改草稿时 matchingDraft 为 true 并清空；发后增删附件时返回 false 保护新草稿
+  const originalDraft = {
+    text: "增加轻微透明",
+    fileMentions: [],
+    skills: [],
+    inlineQuotes: [],
+    quotes: [],
+    attachments: [stagedImg, stagedFile],
+    goalMode: false,
+    scheduledAtMs: null,
+  };
+  assert.equal(composerMod.matchingDraft(originalDraft, sendOutcome.submittedPayload, originalDraft), true, "含暂存图与文件的原草稿发送成功后必须匹配清空");
+  assert.equal(
+    composerMod.matchingDraft({ ...originalDraft, attachments: [stagedImg, inlineImg, stagedFile] }, sendOutcome.submittedPayload, originalDraft),
+    false,
+    "发送期间新增内联图后不得误清草稿",
+  );
+  const target = {
+    creating: false,
+    threadId: "antigravity-thread-img",
+    authEpoch: 1,
+    authScope: "scope-aux",
+    projectId: null,
+    backend: "antigravity",
+    instanceId: "antigravity:local",
+  };
+  assert.equal(
+    rootMod.reconcileSubmitOutcomeDraftUpdate({
+      sentTarget: target,
+      currentTarget: target,
+      outcome: sendOutcome,
+      currentDraft: originalDraft,
+      submittedDraft: originalDraft,
+    }).action,
+    "clear",
+  );
+
+  // 3) 侧边会话与新建会话：纯粘贴内联图片无文本也能正常携带 images 发出，且无文件时不带空 files 字段
+  const sideOutcome = await fx.composer.submitMessage({
+    ownerKey: "side:antigravity-thread-img",
+    isSidePanel: true,
+    creating: false,
+    threadId: "antigravity-thread-img",
+    backend: "antigravity",
+    instanceId: "antigravity:local",
+    capabilities: fullCaps,
+    connected: true,
+    draft: {
+      text: "",
+      attachments: [inlineImg],
+      model: "gemini-4-neon-high",
+    },
+  });
+  assert.equal(sideOutcome.status, "completed");
+  assert.equal(sentRequests.length, 2);
+  assert.deepEqual(sentRequests[1].payload.images, [{ name: "clip.png", mime: "image/png", dataUrl: "data:image/png;base64,iVBORw0KGgo=", size: 68 }]);
+  assert.equal("files" in sentRequests[1].payload, false, "无文件附件时不得发送空 files 字段");
+
+  const createOutcome = await fx.composer.submitMessage({
+    ownerKey: "main",
+    creating: true,
+    threadId: null,
+    projectId: "proj-1",
+    backend: "antigravity",
+    instanceId: "antigravity:local",
+    capabilities: fullCaps,
+    connected: true,
+    draft: {
+      text: "首条带图新建",
+      attachments: [stagedImg],
+    },
+  });
+  assert.equal(createOutcome.status, "completed");
+  assert.equal(sentRequests.length, 3);
+  assert.equal(sentRequests[2].reqPath, "/api/action/create");
+  assert.deepEqual(sentRequests[2].payload.images, [{ name: "image.png", mime: "image/png", size: 72347, staged: stagedSlot }]);
+
+  // 4) 慢回执（pending -> completed）经 pollPendingReceipt 结案时通知宿主清理仍匹配的实时草稿，改稿后不误清
+  const clearHookCalls = [];
+  const slowFx = await createSendAuxTestFixture({
+    callImpl: async reqPath => {
+      if (reqPath === "/api/action/create") {
+        return { state: "pending", result: { ok: true } };
+      }
+      if (reqPath.startsWith("/api/receipts/")) {
+        return { state: "completed", result: { ok: true, threadId: "antigravity-slow-1" } };
+      }
+      return { state: "completed", result: { ok: true } };
+    },
+  });
+  slowFx.composer.setRuntimeHooks({
+    onClearSubmittedDraft: params => clearHookCalls.push(params),
+  });
+  const pendingOutcome = await slowFx.composer.submitMessage({
+    ownerKey: "main",
+    creating: true,
+    threadId: null,
+    projectId: "proj-1",
+    backend: "antigravity",
+    instanceId: "antigravity:local",
+    capabilities: fullCaps,
+    connected: true,
+    draft: {
+      text: "慢创建带图",
+      attachments: [stagedImg, stagedVideo],
+    },
+  });
+  assert.equal(pendingOutcome.status, "pending");
+  const polled = await slowFx.composer.pollPendingReceipt("main", pendingOutcome.receiptId);
+  assert.equal(polled.state, "completed");
+  assert.equal(clearHookCalls.length, 1);
+  assert.equal(clearHookCalls[0].creating, true);
+  assert.equal(clearHookCalls[0].threadId, "antigravity-slow-1");
+  const liveDraft = {
+    text: "慢创建带图",
+    fileMentions: [],
+    skills: [],
+    inlineQuotes: [],
+    quotes: [],
+    attachments: [stagedImg, stagedVideo],
+    goalMode: false,
+    scheduledAtMs: null,
+  };
+  assert.equal(composerMod.isMatchingSubmittedPendingDraft(liveDraft, clearHookCalls[0].submittedDraft), true);
+  assert.equal(composerMod.isMatchingSubmittedPendingDraft({ ...liveDraft, text: "已修改新文字" }, clearHookCalls[0].submittedDraft), false);
+});

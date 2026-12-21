@@ -352,3 +352,94 @@ export function resolveAttachmentTileSpec(attachment: ComposerAttachmentRef, isM
     showHoverTitleInTranscript: false,
   };
 }
+
+function readAttachmentPayloadSize(entry: Readonly<Record<string, unknown>>): number | undefined {
+  const raw = typeof entry.sizeBytes === "number" ? entry.sizeBytes : entry.size;
+  return typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0 ? raw : undefined;
+}
+
+function readStagedSlotPayload(raw: unknown): { readonly id: string; readonly index: number; readonly entries: number } | null {
+  if (!raw || typeof raw !== "object") return null;
+  const slot = raw as Readonly<Record<string, unknown>>;
+  if (typeof slot.id !== "string" || !Number.isInteger(slot.index) || !Number.isInteger(slot.entries)) return null;
+  return { id: slot.id, index: slot.index as number, entries: slot.entries as number };
+}
+
+/**
+ * 将输入区草稿 `attachments` 序列化为服务端 `/api/action/*` 接收的 `payload.images` 数组（单源口径）：
+ * - 严格对齐 Rust `desktop_images.rs::Image` 与 `http_api/validation.rs::validate_input_images_inner` 的字段白名单
+ *   （`#[serde(deny_unknown_fields)]`），剔除前端 UI 字段（`id`/`kind`/`previewUrl`/`sizeBytes`/`legacyDesktop` 等）；
+ * - 兼容新版 `sizeBytes` / `kind: "image"` 与撤回/旧草稿 `size` / `kind: "inline"`，排除远程只读占位图；
+ * - 供 `composerController.ts` 的 `buildSubmitPayload` 与 `matchingDraft` 共用，防止发送载荷与草稿清理核对漂移。
+ */
+export function serializeComposerImagesPayload(attachments: readonly unknown[] | null | undefined): readonly Record<string, unknown>[] {
+  if (!Array.isArray(attachments) || attachments.length === 0) return [];
+  const out: Record<string, unknown>[] = [];
+  for (const raw of attachments) {
+    if (!raw || typeof raw !== "object") continue;
+    const entry = raw as Readonly<Record<string, unknown>>;
+    const kind = entry.kind;
+    if (entry.isRemote === true || entry.remoteKind === "remote" || kind === "remote") continue;
+    if (kind !== "staged-image" && kind !== "image" && kind !== "inline") continue;
+    const name = typeof entry.name === "string" ? entry.name : "";
+    const mime = typeof entry.mime === "string" ? entry.mime : "";
+    const size = readAttachmentPayloadSize(entry);
+    const staged = readStagedSlotPayload(entry.staged);
+    if (staged) {
+      out.push({ name, mime, ...(size !== undefined ? { size } : {}), staged });
+      continue;
+    }
+    if (typeof entry.dataUrl === "string" && entry.dataUrl.length > 0) {
+      out.push({ name, mime, dataUrl: entry.dataUrl, ...(size !== undefined ? { size } : {}) });
+    }
+  }
+  return out;
+}
+
+/**
+ * 将输入区草稿 `attachments` 序列化为服务端 `/api/action/*` 接收的 `payload.files` 数组（单源口径）：
+ * - 严格对齐 Rust `input_files.rs::StagedInput` 与 `Input<InputFile>` 的 `#[serde(deny_unknown_fields)]` 契约，
+ *   剔除前端 UI 字段并将 `video` 归并回 `"file"`；
+ * - 仅输出含有效暂存槽位（`staged`）或内联正文（`files`）的本地文件/文件夹，排除排队远程只读占位项。
+ */
+export function serializeComposerFilesPayload(attachments: readonly unknown[] | null | undefined): readonly Record<string, unknown>[] {
+  if (!Array.isArray(attachments) || attachments.length === 0) return [];
+  const out: Record<string, unknown>[] = [];
+  for (const raw of attachments) {
+    if (!raw || typeof raw !== "object") continue;
+    const entry = raw as Readonly<Record<string, unknown>>;
+    const kind = entry.kind;
+    if (
+      entry.isRemote === true ||
+      entry.remoteKind === "remote-file" ||
+      entry.remoteKind === "remote-folder" ||
+      kind === "remote-file" ||
+      kind === "remote-folder"
+    ) {
+      continue;
+    }
+    if (kind !== "file" && kind !== "folder" && kind !== "video") continue;
+    const normalizedKind = kind === "folder" ? "folder" : "file";
+    const name = typeof entry.name === "string" ? entry.name : "";
+    const size = readAttachmentPayloadSize(entry);
+    const staged = readStagedSlotPayload(entry.staged);
+    if (staged) {
+      out.push({ kind: normalizedKind, name, ...(size !== undefined ? { size } : {}), staged });
+      continue;
+    }
+    if (Array.isArray(entry.files)) {
+      const files = entry.files
+        .filter((f): f is Readonly<Record<string, unknown>> => Boolean(f && typeof f === "object"))
+        .map(f => ({ path: typeof f.path === "string" ? f.path : "", data: typeof f.data === "string" ? f.data : "" }));
+      const directories = Array.isArray(entry.directories) ? entry.directories.filter((d): d is string => typeof d === "string") : [];
+      out.push({
+        kind: normalizedKind,
+        name,
+        ...(size !== undefined ? { size } : {}),
+        files,
+        directories,
+      });
+    }
+  }
+  return out;
+}

@@ -152,6 +152,7 @@ import {
   clearLocalThreadUnreadAfterSend,
   decoratePendingReceiptItems,
   isComposerDraftEmpty,
+  isMatchingSubmittedPendingDraft,
   matchingDraft,
   resolveRevertedEditComposerBackfill,
 } from "./runtime/composerController";
@@ -3529,6 +3530,25 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   }, [flushDirtyDraftNow]);
 
   const { clearQueuedEditMeta, resetNewChatDraftAux } = aux;
+
+  useEffect(() => {
+    // 慢回执（pending -> completed）经 pollPendingReceipt 结案时同步清理仍匹配的实时输入区草稿与附件，
+    // 防止新建或续发走慢回执切入会话后旧文字与图片/视频/文件附件残留在输入框中；用户等待期间改稿则保留不误清。
+    composer.setRuntimeHooks({
+      onClearSubmittedDraft: params => {
+        if (params.ownerKey !== OWNER) return;
+        const current = activeComposerTargetRef.current;
+        const matchesTarget = params.creating
+          ? current.creating || (Boolean(params.threadId) && current.threadId === params.threadId)
+          : !current.creating && Boolean(params.threadId) && current.threadId === params.threadId;
+        if (!matchesTarget) return;
+        if (params.submittedDraft && !isMatchingSubmittedPendingDraft(draftRef.current, params.submittedDraft)) return;
+        resetMainDraftImmediate();
+        clearQueuedEditMeta();
+        if (params.creating) resetNewChatDraftAux();
+      },
+    });
+  }, [clearQueuedEditMeta, composer, resetMainDraftImmediate, resetNewChatDraftAux]);
 
   // 按 6072e9be6 恢复（LP-0638）：统一 5 秒延迟侧栏补拉与侧边菜单未读同步回调，供被动与显式已读共用。
   const handleDeferredSidebarReload = useCallback(() => {

@@ -41,6 +41,7 @@ import { threadDeleted, threadDeletionLocked } from "../../protocol/sidebar/dele
 import { clearThreadUnreadAfterSend } from "../../protocol/sidebar/list-state";
 import { confirmAction } from "../../protocol/ui/host-hooks";
 import type { PendingReceiptEntry, ReceiptOwnerKey, SidebarStoreHook, ThreadLiveStoreHook, useSessionStore } from "../../stores";
+import { serializeComposerFilesPayload, serializeComposerImagesPayload } from "../conversation/composerAttachmentsHelpers";
 import {
   DEFAULT_ABANDONABLE_AFTER_MS,
   MAIN_RECEIPT_OWNER_KEY,
@@ -329,6 +330,25 @@ function isMatchingRecoveryDraft(current: ComposerDraftPayload, target: Composer
   );
 }
 
+/** 慢回执（pending -> completed）结案核对实时草稿是否仍与当初提交一致，避免误清等待期间用户新改写的内容。 */
+export function isMatchingSubmittedPendingDraft(
+  current: ComposerDraftPayload | null | undefined,
+  submitted: Partial<ComposerDraftPayload> | null | undefined,
+): boolean {
+  if (!current || !submitted) return false;
+  return (
+    current.text === (submitted.text ?? "") &&
+    Boolean(current.goalMode) === Boolean(submitted.goalMode) &&
+    (current.scheduledAtMs ?? null) === (submitted.scheduledAtMs ?? null) &&
+    JSON.stringify(current.skills ?? []) === JSON.stringify(submitted.skills ?? []) &&
+    JSON.stringify(current.fileMentions ?? []) === JSON.stringify(submitted.fileMentions ?? []) &&
+    JSON.stringify(current.inlineQuotes ?? []) === JSON.stringify(submitted.inlineQuotes ?? []) &&
+    JSON.stringify(current.quotes ?? []) === JSON.stringify(submitted.quotes ?? []) &&
+    JSON.stringify(serializeComposerImagesPayload(current.attachments)) === JSON.stringify(serializeComposerImagesPayload(submitted.attachments)) &&
+    JSON.stringify(serializeComposerFilesPayload(current.attachments)) === JSON.stringify(serializeComposerFilesPayload(submitted.attachments))
+  );
+}
+
 export interface ComposerRecoveryStoreLike {
   readonly activate: (scope: string, options?: { readonly replace?: boolean }) => Promise<unknown>;
   readonly put: (scope: string, values: Array<{ readonly kind: string; readonly id: string; readonly value: unknown }>) => Promise<unknown>;
@@ -367,6 +387,14 @@ export interface ComposerRuntimeHooks {
   readonly onReceiptEvent?: (threadId: string | null, event: ComposerReceiptEvent) => void | Promise<void>;
   readonly onClearThreadUnread?: (threadId: string, scope: string) => void;
   readonly onSelectCreatedThread?: (threadId: string) => Promise<unknown> | unknown;
+  /** 慢回执（pending -> completed）结案时通知宿主清理仍匹配的实时输入区草稿与附件。 */
+  readonly onClearSubmittedDraft?: (params: {
+    readonly ownerKey: ReceiptOwnerKey;
+    readonly action: string;
+    readonly threadId: string | null;
+    readonly creating: boolean;
+    readonly submittedDraft?: Partial<ComposerDraftPayload> | null;
+  }) => void;
   // 按 6072e9be6 恢复（LP-0258）：旧位置 scripts/harness-ui-state/20-theme-session-isolation-mobile.case.mjs:3373-3488
   // 慢创建回执完成或首轮失败已建出 threadId 时，核对当前视图是否仍停留或切回原新建目标，防止切到其他项目/会话时误强切。
   readonly isCreationTargetInView?: (target: {
@@ -841,7 +869,7 @@ function countDraftTimingAttachments(draft: ComposerSubmitDraft): { readonly ima
   const directFiles = Array.isArray(draft.files) ? draft.files.length : 0;
   const attachments = Array.isArray(draft.attachments) ? draft.attachments : [];
   const attachedImages = attachments.filter(item => item.kind === "image" || item.kind === "staged-image").length;
-  const attachedFiles = attachments.filter(item => item.kind === "file" || item.kind === "folder").length;
+  const attachedFiles = attachments.filter(item => item.kind === "file" || item.kind === "folder" || item.kind === "video").length;
   return {
     imageCount: Math.max(directImages, attachedImages),
     fileCount: Math.max(directFiles, attachedFiles),
@@ -1108,14 +1136,16 @@ function buildConfirmedUserContent(draft: unknown, fallbackText?: string): reado
   const promptText = typeof draftRec?.prompt === "string" ? draftRec.prompt : typeof draftRec?.text === "string" ? draftRec.text : (fallbackText ?? "");
   if (promptText) parts.push({ type: "text", text: promptText });
   const rawFiles = Array.isArray(draftRec?.files) ? (draftRec.files as readonly Record<string, unknown>[]) : [];
-  for (const file of rawFiles) {
+  const fallbackAttachments = Array.isArray(draftRec?.attachments) ? (draftRec.attachments as readonly Record<string, unknown>[]) : [];
+  const fileSources =
+    rawFiles.length > 0 ? rawFiles : fallbackAttachments.filter(entry => entry && (entry.kind === "file" || entry.kind === "folder" || entry.kind === "video"));
+  for (const file of fileSources) {
     if (!file || typeof file !== "object") continue;
     const name = typeof file.name === "string" ? file.name : "";
     const path = typeof file.path === "string" && file.path ? file.path : name;
-    if (name || path) parts.push({ type: "mention", kind: file.kind, name, path });
+    if (name || path) parts.push({ type: "mention", kind: file.kind === "folder" ? "folder" : "file", name, path });
   }
   const rawImages = Array.isArray(draftRec?.images) ? (draftRec.images as readonly Record<string, unknown>[]) : [];
-  const fallbackAttachments = Array.isArray(draftRec?.attachments) ? (draftRec.attachments as readonly Record<string, unknown>[]) : [];
   const imageSources =
     rawImages.length > 0
       ? rawImages
@@ -1232,10 +1262,8 @@ export function matchingDraft(
   const refPerm = typeof refPermSource.permissionMode === "string" && refPermSource.permissionMode ? refPermSource.permissionMode : "configured";
   if (draftPerm !== refPerm) return false;
 
-  const expectedImages = draftAttachments
-    .filter(entry => entry && (entry.kind === "inline" || entry.kind === "staged-image"))
-    .map(({ name, mime, dataUrl, size, staged }) => (staged ? { name, mime, size, staged } : { name, mime, dataUrl, size }));
-  const expectedFiles = draftAttachments.filter(entry => entry && (entry.kind === "file" || entry.kind === "folder"));
+  const expectedImages = serializeComposerImagesPayload(draftAttachments);
+  const expectedFiles = serializeComposerFilesPayload(draftAttachments);
 
   return (
     Boolean(draft.goalMode) === isGoal &&
@@ -1542,7 +1570,11 @@ function buildSubmitPayload(
   trustOverride?: { readonly trustProject: true; readonly expectedProjectPath: string } | null,
 ): Record<string, unknown> {
   const { draft, creating, backend, instanceId, projectId } = input;
-  const { model, reasoningEffort, images, files } = draft;
+  const { model, reasoningEffort } = draft;
+  // 用户提交草稿经 PromptComposer 仅携带 `draft.attachments`，统一复用单源序列化函数生成符合后端严格字段白名单的 `images` / `files`；
+  // 显式传入非空 `draft.images` / `draft.files` 时保持向后兼容优先透传。
+  const images = Array.isArray(draft.images) && draft.images.length > 0 ? draft.images : serializeComposerImagesPayload(draft.attachments);
+  const files = Array.isArray(draft.files) && draft.files.length > 0 ? draft.files : serializeComposerFilesPayload(draft.attachments);
   const effectiveCapsForPerm = input.capabilities ?? (protocolSession?.capabilities as Record<string, boolean | undefined> | undefined);
   const permissionMode = creating
     ? resolveCreationPermissionModePayload({
@@ -1672,6 +1704,7 @@ class ComposerControllerRuntime {
       onReceiptEvent: options.onReceiptEvent,
       onClearThreadUnread: options.onClearThreadUnread,
       onSelectCreatedThread: options.onSelectCreatedThread,
+      onClearSubmittedDraft: options.onClearSubmittedDraft,
       isCreationTargetInView: options.isCreationTargetInView,
       onReloadThread: options.onReloadThread,
       onApplyAcceptedMessageEdit: options.onApplyAcceptedMessageEdit,
@@ -2622,7 +2655,8 @@ class ComposerControllerRuntime {
     }
     const hasLocalFiles =
       (Array.isArray(effectiveInput.draft.files) && effectiveInput.draft.files.length > 0) ||
-      (Array.isArray(effectiveInput.draft.attachments) && effectiveInput.draft.attachments.some(entry => entry.kind === "file" || entry.kind === "folder"));
+      (Array.isArray(effectiveInput.draft.attachments) &&
+        effectiveInput.draft.attachments.some(entry => entry.kind === "file" || entry.kind === "folder" || entry.kind === "video"));
     // 用户要求浏览器也能发送拖入/粘贴的文件；这里只检查服务能力，不再要求本机路径读取桥。（LP-0116 / LP-0541 按 6072e9be6 恢复）
     if (hasLocalFiles && effectiveCaps?.localFileInput !== true) {
       const clientMessageId = input.clientUserMessageId?.trim() || createIdempotencyKey(this.deps.transport);
@@ -3508,6 +3542,108 @@ class ComposerControllerRuntime {
     return true;
   }
 
+  private notifyClearSubmittedDraft(
+    ownerKey: ReceiptOwnerKey,
+    action: string,
+    threadId: string | null,
+    creating: boolean,
+    pending: PendingReceiptEntry | null | undefined,
+  ): void {
+    this.runtimeHooks.onClearSubmittedDraft?.({
+      ownerKey,
+      action,
+      threadId,
+      creating,
+      submittedDraft: pending?.draft as Partial<ComposerDraftPayload> | null | undefined,
+    });
+  }
+
+  private async settlePolledCompletedReceipt(params: {
+    readonly ownerKey: ReceiptOwnerKey;
+    readonly authEpoch: number;
+    readonly currentScope: string;
+    readonly receiptId: string;
+    readonly clientMessageId: string;
+    readonly threadId: string | null;
+    readonly action: string;
+    readonly pending: PendingReceiptEntry | null | undefined;
+    readonly resultPayload: SendResultPayload | undefined;
+    readonly fallbackText?: string;
+  }): Promise<{
+    readonly state: "completed" | "queued" | "unknown";
+    readonly confirmed?: boolean;
+    readonly messageId?: string | null;
+    readonly message?: string;
+  }> {
+    const { ownerKey, authEpoch, currentScope, receiptId, clientMessageId, threadId, action, pending, resultPayload: r, fallbackText } = params;
+    const resultThreadId = (r?.threadId ?? r?.conversationId ?? "").trim() || null;
+    if (action === "send" && threadId && resultThreadId && resultThreadId !== threadId) {
+      this.markPendingUnknown(ownerKey, clientMessageId, authEpoch, "回执会话标识与目标会话不一致");
+      return { state: "unknown", confirmed: false, message: "回执会话标识与目标会话不一致" };
+    }
+    const resolvedThreadId = resultThreadId ?? threadId;
+    const isQueued = action === "send" && isQueuedSendResult(r);
+    this.cancelPendingRetry(ownerKey);
+    if (resolvedThreadId && ["send", "editMessage", "steerQueued", "setGoal", "retryTurn"].includes(action)) {
+      this.clearThreadUnreadOnSend(resolvedThreadId, currentScope);
+    }
+    if (action === "editMessage" && resolvedThreadId) {
+      this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
+      this.cleanupRecoveryReceipt(currentScope, receiptId);
+      // 用户要求（2026-12-03）：回执核对确认编辑送达后同样执行原位原子接替，不走 selectThread(force: true) 清屏。（LP-0571 按 6072e9be6 恢复）
+      const editHandoff = this.runtimeHooks.onApplyAcceptedMessageEdit?.({
+        threadId: resolvedThreadId,
+        turnId: pending?.editPayload?.turnId ?? pending?.turnId ?? null,
+        messageId: pending?.editPayload?.messageId ?? null,
+        prompt: pending?.draft?.text ?? fallbackText ?? "",
+        quotes: pending?.draft?.quotes ?? null,
+        clientUserMessageId: clientMessageId,
+        result: r,
+      });
+      if (!editHandoff) {
+        this.clearOwnerConfirmedDisplays(ownerKey, resolvedThreadId);
+        this.runtimeHooks.onCancelMessageEdit?.();
+        await this.runtimeHooks.onReloadThread?.(resolvedThreadId, { force: true });
+      }
+      await this.emitReceiptEvent(resolvedThreadId, { kind: "send_settled", action, completed: true, queued: false, result: r, editHandoff });
+      return { state: "completed", confirmed: true, messageId: r?.messageId ?? null };
+    }
+    if (action === "create") {
+      this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
+      this.cleanupRecoveryReceipt(currentScope, receiptId);
+      await this.cleanupSubmittedDraftAndSessionRecoveries(NEW_CHAT_DRAFT_KEY);
+      this.notifyClearSubmittedDraft(ownerKey, action, resolvedThreadId, true, pending);
+      // 按 6072e9be6 恢复（LP-0258）：旧位置 scripts/harness-ui-state/20-theme-session-isolation-mobile.case.mjs:3373-3488
+      // 慢创建回执完成时仅当当前视图仍停留或切回原新建目标才自动切入新会话；切到其他项目或会话时不误强切。
+      if (resolvedThreadId && this.shouldSelectCreatedThreadInView(pending)) {
+        await this.runtimeHooks.onSelectCreatedThread?.(resolvedThreadId);
+      }
+      await this.emitReceiptEvent(resolvedThreadId, { kind: "send_settled", action, completed: true, queued: false, result: r });
+      return { state: "completed", confirmed: true, messageId: r?.messageId ?? null };
+    }
+    if (resolvedThreadId) {
+      this.syncQueueAndReloadIfNeeded(resolvedThreadId, r);
+    }
+    const opts = {
+      isQueued,
+      turnId: r?.turnId,
+      messageId: r?.messageId,
+      text: fallbackText ?? pending?.draft?.text,
+      content: buildConfirmedUserContent(pending?.draft, fallbackText),
+    };
+    const settledState = this.confirmDirectOrQueued(ownerKey, authEpoch, resolvedThreadId, clientMessageId, opts);
+    this.cleanupRecoveryReceipt(currentScope, receiptId);
+    await this.cleanupSubmittedDraftAndSessionRecoveries(resolvedThreadId);
+    this.notifyClearSubmittedDraft(ownerKey, action, resolvedThreadId, false, pending);
+    await this.emitReceiptEvent(resolvedThreadId, { kind: "send_settled", action, completed: true, queued: isQueued, result: r });
+    // 按 6072e9be6 恢复（LP-0055）：旧位置 assets/harness/features/conversation/conversation-pane.js:2805-2849
+    // send 成功回执结案（非排队）后主/侧面板统一补读 /api/read/thread，使原生轮次接替并去重展示 1 次。
+    if (resolvedThreadId && !isQueued) {
+      await Promise.resolve(this.runtimeHooks.onReloadThread?.(resolvedThreadId)).catch(() => {});
+    }
+    return { state: settledState, confirmed: true, messageId: r?.messageId ?? null };
+  }
+
   pollPendingReceipt = async (
     ownerKey: ReceiptOwnerKey,
     receiptId: string,
@@ -3546,6 +3682,9 @@ class ComposerControllerRuntime {
         });
         this.cleanupRecoveryReceipt(currentScope, receiptId);
         this.clearThreadUnreadOnSend(threadId, currentScope);
+        if (action === "send") {
+          this.notifyClearSubmittedDraft(ownerKey, action, threadId, false, pending);
+        }
         return { state, confirmed: true, messageId: nativeMatch.messageId };
       }
     }
@@ -3617,71 +3756,18 @@ class ComposerControllerRuntime {
         }
       }
       if (state === "completed") {
-        const r = resultPayload;
-        const resultThreadId = (r?.threadId ?? r?.conversationId ?? "").trim() || null;
-        if (action === "send" && threadId && resultThreadId && resultThreadId !== threadId) {
-          this.markPendingUnknown(ownerKey, clientMessageId, authEpoch, "回执会话标识与目标会话不一致");
-          return { state: "unknown", confirmed: false, message: "回执会话标识与目标会话不一致" };
-        }
-        const resolvedThreadId = resultThreadId ?? threadId;
-        const isQueued = action === "send" && isQueuedSendResult(r);
-        this.cancelPendingRetry(ownerKey);
-        if (resolvedThreadId && ["send", "editMessage", "steerQueued", "setGoal", "retryTurn"].includes(action)) {
-          this.clearThreadUnreadOnSend(resolvedThreadId, currentScope);
-        }
-        if (action === "editMessage" && resolvedThreadId) {
-          this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
-          this.cleanupRecoveryReceipt(currentScope, receiptId);
-          // 用户要求（2026-12-03）：回执核对确认编辑送达后同样执行原位原子接替，不走 selectThread(force: true) 清屏。（LP-0571 按 6072e9be6 恢复）
-          const editHandoff = this.runtimeHooks.onApplyAcceptedMessageEdit?.({
-            threadId: resolvedThreadId,
-            turnId: pending?.editPayload?.turnId ?? pending?.turnId ?? null,
-            messageId: pending?.editPayload?.messageId ?? null,
-            prompt: pending?.draft?.text ?? context.text ?? "",
-            quotes: pending?.draft?.quotes ?? null,
-            clientUserMessageId: clientMessageId,
-            result: r,
-          });
-          if (!editHandoff) {
-            this.clearOwnerConfirmedDisplays(ownerKey, resolvedThreadId);
-            this.runtimeHooks.onCancelMessageEdit?.();
-            await this.runtimeHooks.onReloadThread?.(resolvedThreadId, { force: true });
-          }
-          await this.emitReceiptEvent(resolvedThreadId, { kind: "send_settled", action, completed: true, queued: false, result: r, editHandoff });
-          return { state: "completed", confirmed: true, messageId: r?.messageId ?? null };
-        }
-        if (action === "create") {
-          this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
-          this.cleanupRecoveryReceipt(currentScope, receiptId);
-          await this.cleanupSubmittedDraftAndSessionRecoveries(NEW_CHAT_DRAFT_KEY);
-          // 按 6072e9be6 恢复（LP-0258）：旧位置 scripts/harness-ui-state/20-theme-session-isolation-mobile.case.mjs:3373-3488
-          // 慢创建回执完成时仅当当前视图仍停留或切回原新建目标才自动切入新会话；切到其他项目或会话时不误强切。
-          if (resolvedThreadId && this.shouldSelectCreatedThreadInView(pending)) {
-            await this.runtimeHooks.onSelectCreatedThread?.(resolvedThreadId);
-          }
-          await this.emitReceiptEvent(resolvedThreadId, { kind: "send_settled", action, completed: true, queued: false, result: r });
-          return { state: "completed", confirmed: true, messageId: r?.messageId ?? null };
-        }
-        if (resolvedThreadId) {
-          this.syncQueueAndReloadIfNeeded(resolvedThreadId, r);
-        }
-        const opts = {
-          isQueued,
-          turnId: r?.turnId,
-          messageId: r?.messageId,
-          text: context.text ?? pending?.draft?.text,
-          content: buildConfirmedUserContent(pending?.draft, context.text),
-        };
-        const settledState = this.confirmDirectOrQueued(ownerKey, authEpoch, resolvedThreadId, clientMessageId, opts);
-        this.cleanupRecoveryReceipt(currentScope, receiptId);
-        await this.cleanupSubmittedDraftAndSessionRecoveries(resolvedThreadId);
-        await this.emitReceiptEvent(resolvedThreadId, { kind: "send_settled", action, completed: true, queued: isQueued, result: r });
-        // 按 6072e9be6 恢复（LP-0055）：旧位置 assets/harness/features/conversation/conversation-pane.js:2805-2849
-        // send 成功回执结案（非排队）后主/侧面板统一补读 /api/read/thread，使原生轮次接替并去重展示 1 次。
-        if (resolvedThreadId && !isQueued) {
-          await Promise.resolve(this.runtimeHooks.onReloadThread?.(resolvedThreadId)).catch(() => {});
-        }
-        return { state: settledState, confirmed: true, messageId: r?.messageId ?? null };
+        return await this.settlePolledCompletedReceipt({
+          ownerKey,
+          authEpoch,
+          currentScope,
+          receiptId,
+          clientMessageId,
+          threadId,
+          action,
+          pending,
+          resultPayload,
+          fallbackText: context.text,
+        });
       }
       if (state === "failed") {
         const res = resultPayload;

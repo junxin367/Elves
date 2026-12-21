@@ -60,6 +60,8 @@ export {
   isAcceptedImageMime,
   nextPastedTextFileName,
   resolveAttachmentTileSpec,
+  serializeComposerFilesPayload,
+  serializeComposerImagesPayload,
   shouldFoldPastedText,
   supportsUnifiedStagedImageInput,
   validateAttachmentBatch,
