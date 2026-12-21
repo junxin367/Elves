@@ -3,6 +3,57 @@
 use super::*;
 use crate::queue_input::publish_queue_changed;
 
+fn apply_finished_compaction_usage(
+    c: &mut Conversation,
+    turn_id: &str,
+    prompt_usage: Option<&Value>,
+    standalone: bool,
+    now: u64,
+    owns_turn: bool,
+) -> Option<(Value, Value, String, String)> {
+    let (turn_started, observed_used) = {
+        let turn = c.turns.iter().find(|t| t["id"] == turn_id)?;
+        let started = turn["turnStartedAtMs"].as_u64().unwrap_or(0);
+        let obs = elves_protocol_types::TurnRef::new(turn)
+            .acp_usage_observations()
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.last())
+            .and_then(|entry| entry["tokens"].as_u64());
+        (started, obs)
+    };
+    let can_apply = owns_turn
+        || (c.active_turn_id.is_none()
+            && (turn_started == 0 || c.context_updated_at_ms <= turn_started));
+    if !can_apply {
+        return None;
+    }
+    let before = c.token_usage.clone();
+    // 手动压缩只接受本次回执或同一压缩轮 ACP 通知里的 used。摘要的累计
+    // Token 不是剩余上下文；若用独立压缩模型，继续使用会话模型的窗口。
+    let used = prompt_usage
+        .and_then(|u| u["used"].as_u64())
+        .or(observed_used);
+    projection::merge_compaction_window(
+        &mut c.token_usage,
+        prompt_usage.unwrap_or(&Value::Null),
+        &c.model,
+        standalone,
+    );
+    crate::compaction_facts::update_context(&mut c.token_usage, used);
+    // 已知 used 推进到当前完成时间；未知（null）仅锚定到压缩开始时刻，既不复活压缩前旧请求，也不拦截压缩后新转录回填。
+    if used.is_some() {
+        c.context_updated_at_ms = now;
+    } else if turn_started > c.context_updated_at_ms {
+        c.context_updated_at_ms = turn_started;
+    }
+    Some((
+        before,
+        c.token_usage.clone(),
+        c.model.clone(),
+        c.config.instance_id(),
+    ))
+}
+
 impl Antigravity {
     pub(super) async fn apply_acp_options(
         runtime: &Arc<ActiveRuntime>,
@@ -579,13 +630,6 @@ impl Antigravity {
             })
             .and_then(crate::compaction_facts::model)
             .map(str::to_owned);
-        let restored_cleanly = match &restore {
-            None => true,
-            Some(restore) => {
-                Self::restore_compaction_model_options(runtime, restore, Some(thread_id)).await
-            }
-        };
-
         let (status, error_obj, failed, interrupted, prompt_usage) = match result {
             Ok(value) => {
                 let outcome = projection::parse_prompt_ok_outcome(&value);
@@ -607,6 +651,46 @@ impl Antigravity {
             ),
         };
 
+        // 压缩成功返回即先提交并广播新上下文占用，避免等待替换模型切回原模型/思考深度期间圆圈长期滞留旧值；
+        // 此时仍保持 active_turn_id、compaction 与 compaction_model_restore 直至模型恢复完成，防止新消息抢发到临时模型。
+        let mut usage_updated = false;
+        if !failed && !interrupted {
+            let mut saved = self.saved.lock().await;
+            if let Some(c) = saved
+                .conversations
+                .get_mut(thread_id)
+                .filter(|c| c.can_accept_runtime_write())
+            {
+                let owns_turn = c.active_turn_id.as_deref() == Some(turn_id);
+                if let Some((before, usage, model, instance_id)) = apply_finished_compaction_usage(
+                    c,
+                    turn_id,
+                    prompt_usage.as_ref(),
+                    restore.is_some(),
+                    now,
+                    owns_turn,
+                ) {
+                    let _ = self.persist_locked(&mut saved, Some(thread_id)).await;
+                    saved.publish_now();
+                    self.publish_token_usage_if_display_changed(
+                        thread_id,
+                        &before,
+                        &usage,
+                        &model,
+                        &instance_id,
+                    );
+                    usage_updated = true;
+                }
+            }
+        }
+
+        let restored_cleanly = match &restore {
+            None => true,
+            Some(restore) => {
+                Self::restore_compaction_model_options(runtime, restore, Some(thread_id)).await
+            }
+        };
+
         let standalone_compaction_id = {
             let mut saved = self.saved.lock().await;
             let Some(c) = saved
@@ -625,32 +709,20 @@ impl Antigravity {
             }
             c.compaction = json!({ "state": "idle" });
             let before = c.token_usage.clone();
+            if !usage_updated && !failed && !interrupted {
+                let _ = apply_finished_compaction_usage(
+                    c,
+                    turn_id,
+                    prompt_usage.as_ref(),
+                    restore.is_some(),
+                    now,
+                    owns_turn,
+                );
+            }
             let mut item_snapshot = Value::Null;
             let mut turn_snapshot = Value::Null;
             let mut stop_requested = false;
             if let Some(turn) = c.turns.find_mut(|t| t["id"] == turn_id) {
-                if owns_turn && !failed && !interrupted {
-                    // 手动压缩只接受本次回执或同一压缩轮 ACP 通知里的 used。摘要的累计
-                    // Token 不是剩余上下文；若用独立压缩模型，继续使用会话模型的窗口。
-                    let used = prompt_usage
-                        .as_ref()
-                        .and_then(|u| u["used"].as_u64())
-                        .or_else(|| {
-                            elves_protocol_types::TurnRef::new(turn)
-                                .acp_usage_observations()
-                                .and_then(Value::as_array)?
-                                .last()?["tokens"]
-                                .as_u64()
-                        });
-                    projection::merge_compaction_window(
-                        &mut c.token_usage,
-                        prompt_usage.as_ref().unwrap_or(&Value::Null),
-                        &c.model,
-                        restore.is_some(),
-                    );
-                    crate::compaction_facts::update_context(&mut c.token_usage, used);
-                    c.context_updated_at_ms = now;
-                }
                 stop_requested = elves_protocol_types::TurnRef::new(turn).stop_requested();
                 elves_protocol_types::TurnMut::new(turn).set_stop_requested(false);
                 turn["status"] = json!(status);

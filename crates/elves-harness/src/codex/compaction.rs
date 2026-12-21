@@ -9,6 +9,27 @@ use crate::HarnessAuthorization;
 use crate::codex_service::ServiceDispatchGuard;
 use crate::codex_service::normalize_session_response;
 
+fn merge_reloaded_thread_snapshot(existing: Option<&Value>, thread: &mut Value) {
+    // 替换模型压缩切回原模型时，normalize_session_response 不含 tokenUsage 等实时投影字段；
+    // 必须保留已有快照中的这些字段，防止压缩后刚更新的上下文圆圈用量被整对象覆写清空。
+    let Some(existing) = existing else {
+        return;
+    };
+    for field in [
+        "tokenUsage",
+        "hasUnreadTurn",
+        "readState",
+        "lastTurnOutcome",
+        "goal",
+    ] {
+        if thread.get(field).is_none()
+            && let Some(value) = existing.get(field)
+        {
+            thread[field] = value.clone();
+        }
+    }
+}
+
 fn enqueue_compaction_item(
     data: &mut Data,
     id: &str,
@@ -226,11 +247,9 @@ impl CodexHarness {
             }
             self.remember_settings(id, &response).await?;
             let mut loaded = self.loaded.lock().await;
-            self.projection
-                .write()
-                .await
-                .threads
-                .insert(id.to_owned(), thread);
+            let mut projection = self.projection.write().await;
+            merge_reloaded_thread_snapshot(projection.threads.get(id), &mut thread);
+            projection.threads.insert(id.to_owned(), thread);
             loaded.insert(id.to_owned(), connection.generation.clone());
         } else {
             // 临时切到压缩模型时不改写界面展示的会话模型与持久设置，压缩完后恢复原模型。
@@ -483,5 +502,32 @@ impl CodexHarness {
             self.remember_queue_wait(id, turn, true).await?;
         }
         Ok(json!({"ok":true,"threadId":id,"compaction":compaction}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_reloaded_thread_snapshot_preserves_live_token_usage() {
+        let existing = json!({
+            "id": "t-1",
+            "model": "gpt-old",
+            "tokenUsage": { "last": { "totalTokens": 4_200 }, "modelContextWindow": 200_000 },
+            "hasUnreadTurn": true,
+            "readState": { "firstUnread": "turn-1" },
+            "lastTurnOutcome": { "status": "completed" },
+            "goal": { "objective": "keep" },
+        });
+        let mut reloaded = json!({ "id": "t-1", "model": "gpt-orig" });
+        merge_reloaded_thread_snapshot(Some(&existing), &mut reloaded);
+        assert_eq!(reloaded["model"], "gpt-orig");
+        assert_eq!(reloaded["tokenUsage"]["last"]["totalTokens"], 4_200);
+        assert_eq!(reloaded["tokenUsage"]["modelContextWindow"], 200_000);
+        assert_eq!(reloaded["hasUnreadTurn"], true);
+        assert_eq!(reloaded["readState"]["firstUnread"], "turn-1");
+        assert_eq!(reloaded["lastTurnOutcome"]["status"], "completed");
+        assert_eq!(reloaded["goal"]["objective"], "keep");
     }
 }

@@ -1236,6 +1236,19 @@ impl Claude {
             c.model = model.into();
         }
         let Some(turn) = c.turns.last_mut().filter(|t| t["status"] == "inProgress") else {
+            // 非共享路径下压缩边界可能在轮末或独立压缩完成时到达，此时没有 inProgress 轮次也不能直接丢弃。
+            if frame["type"] == "system" && frame["subtype"] == "compact_boundary" {
+                usage = c.token_usage.clone();
+                super::projection::apply_compact_boundary(&mut usage, &frame);
+                let usage_changed = !usage.is_null() && c.token_usage != usage;
+                if usage_changed {
+                    c.token_usage = usage.clone();
+                    c.updated_at = now_ms();
+                    self.persist_locked(&mut saved).await?;
+                    drop(saved);
+                    self.publish(json!({"method":"thread/tokenUsage/updated","params":{"threadId":id,"tokenUsage":usage}}));
+                }
+            }
             return Ok(());
         };
         if frame["type"] == "stream_event"

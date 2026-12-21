@@ -1305,15 +1305,15 @@ impl Projection {
                 }
             }
             "thread/tokenUsage/updated" => {
-                // 原生用量和压缩完成通知可能以任一顺序到达，不能在完成时再次抹掉新值。
+                // 原生用量和压缩完成通知可能以任一顺序到达，不能在完成时再次抹掉新值；
+                // 但仅匹配当前压缩轮次 turnId 的用量才算压缩后新值，避免切换模型或滞后无 turnId 通知提前锁死完成失效。
                 if self.compactions.contains_key(&id)
                     && frame["params"]["tokenUsage"]["last"]["totalTokens"].is_u64()
                     && let Some(record) = self.compaction_records.iter_mut().rev().find(|r| {
                         r.thread_id == id
                             && r.item["completed"] != true
-                            && frame["params"]["turnId"]
-                                .as_str()
-                                .is_none_or(|turn| turn == r.turn_id)
+                            && !r.turn_id.is_empty()
+                            && frame["params"]["turnId"].as_str() == Some(r.turn_id.as_str())
                     })
                 {
                     record.usage_received = true;
@@ -1866,22 +1866,41 @@ impl Projection {
         if !completed && already_completed {
             return IngestFlow::Stop;
         }
+        let explicit_post_tokens = item["postTokens"].as_u64();
+        let active_compact_turn = self
+            .compactions
+            .get(id)
+            .and_then(|state| state["turnId"].as_str())
+            .unwrap_or("")
+            .to_owned();
+        let effective_turn_id = if !turn_id.is_empty() {
+            turn_id
+        } else {
+            active_compact_turn.as_str()
+        };
+        let has_compact_context =
+            !effective_turn_id.is_empty() || self.compactions.contains_key(id);
         if completed
             && !already_completed
             && !id.is_empty()
-            && !turn_id.is_empty()
-            && item["id"].as_str().is_some_and(|id| !id.is_empty())
+            && has_compact_context
             && crate::conversation_naming::signals::item_is_completed_compaction(item)
-            && !previous.is_some_and(|record| record.usage_received)
+            && (explicit_post_tokens.is_some()
+                || !previous.is_some_and(|record| record.usage_received))
         {
             let thread = self
                 .threads
                 .entry(id.to_owned())
                 .or_insert_with(|| json!({}));
             let usage = &mut thread["tokenUsage"];
-            crate::compaction_facts::update_context(usage, item["postTokens"].as_u64());
-            let event = json!({"method":"thread/tokenUsage/updated",
-                "params":{"threadId":id,"turnId":turn_id,"tokenUsage":usage}});
+            crate::compaction_facts::update_context(usage, explicit_post_tokens);
+            let event = if !effective_turn_id.is_empty() {
+                json!({"method":"thread/tokenUsage/updated",
+                    "params":{"threadId":id,"turnId":effective_turn_id,"tokenUsage":usage}})
+            } else {
+                json!({"method":"thread/tokenUsage/updated",
+                    "params":{"threadId":id,"tokenUsage":usage}})
+            };
             self.push(event);
         }
         self.remember_compaction(
@@ -2777,6 +2796,38 @@ mod tests {
         done["params"]["item"]["postTokens"] = json!(123);
         p.ingest(done);
         assert_eq!(p.threads["main"]["tokenUsage"]["last"]["totalTokens"], 123);
+
+        // 压缩中收到无 turnId 的旧/切换模型用量帧不得提前锁死 completion 失效；
+        // 且完成项明确携带 postTokens 时优先采用 postTokens 覆盖之前收到的用量。
+        p.ingest(compact("item/started", "four", "inProgress"));
+        p.ingest(json!({"method":"thread/tokenUsage/updated","params":{
+            "threadId":"main","tokenUsage":{"last":{"totalTokens":90_000},
+            "modelContextWindow":200_000,"total":{"totalTokens":500_000}}}}));
+        p.ingest(compact("item/completed", "four", "completed"));
+        assert!(
+            p.threads["main"]["tokenUsage"]["last"]["totalTokens"].is_null(),
+            "缺少 turnId 的旧用量通知不得阻止压缩完成时失效旧占用"
+        );
+
+        p.ingest(compact("item/started", "five", "inProgress"));
+        p.ingest(usage(88_000));
+        let mut done_five = compact("item/completed", "five", "completed");
+        done_five["params"]["item"]["postTokens"] = json!(5_400);
+        p.ingest(done_five);
+        assert_eq!(
+            p.threads["main"]["tokenUsage"]["last"]["totalTokens"], 5_400,
+            "完成项明确携带 postTokens 时必须覆盖此前收到的用量"
+        );
+
+        // 活跃压缩中到达缺少 turnId 的完成项仍必须失效并广播。
+        p.ingest(usage(77_000));
+        p.ingest(compact("item/started", "six", "inProgress"));
+        p.ingest(json!({"method":"item/completed","params":{
+            "threadId":"main","item":{"id":"six","type":"contextCompaction","status":"completed"}}}));
+        assert!(
+            p.threads["main"]["tokenUsage"]["last"]["totalTokens"].is_null(),
+            "活跃压缩中缺少 turnId 的完成项仍须失效旧占用"
+        );
     }
 
     #[test]

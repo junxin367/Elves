@@ -1371,6 +1371,41 @@ async fn agy_compaction_invalidates_only_previous_context_when_usage_is_missing(
         assert_eq!(c.token_usage["last"]["totalTokens"], expected);
         assert_eq!(c.token_usage["modelContextWindow"], 1_048_576);
     }
+
+    // 回归：压缩结束时若 used 未知（null），context_updated_at_ms 仅锚定到压缩开始时间，不压掉随后转录回填；
+    // 且即使 active_turn_id 在模型恢复/重连期间已被清空，仍须结算本次压缩轮的上下文占用。
+    let detached_turn = "agy-compact-turn-detached";
+    {
+        let mut saved = ag.saved.lock().await;
+        let c = saved.conversations.get_mut(AUDIT_THREAD_ID).unwrap();
+        c.token_usage = native_1m_token_usage(42_000, None);
+        c.context_updated_at_ms = 500;
+        c.active_turn_id = None;
+        c.compaction = json!({"state":"running","turnId":detached_turn});
+        c.turns.push(json!({"id":detached_turn,"status":"inProgress","turnStartedAtMs":1000,"items":[
+            {"id":"compact-detached","type":"contextCompaction","status":"inProgress","completed":false}
+        ]}));
+    }
+    ag.finish_compaction(
+        AUDIT_THREAD_ID,
+        detached_turn,
+        "compact-detached",
+        &rt,
+        None,
+        5000,
+        200,
+        Ok(json!({"stopReason":"end_turn","usage":{}})),
+    )
+    .await;
+    let c = ag.conversation(AUDIT_THREAD_ID).await.unwrap();
+    assert!(
+        c.token_usage["last"]["totalTokens"].is_null(),
+        "active_turn_id 已被清空且无更新用量时仍须完成压缩失效"
+    );
+    assert_eq!(
+        c.context_updated_at_ms, 1000,
+        "used 未知时时间戳只锚定到 turnStartedAtMs，不得抬高到完成时刻 5000 拦截压缩后转录"
+    );
     rt.client.close().await;
 }
 

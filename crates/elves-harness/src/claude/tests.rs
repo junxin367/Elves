@@ -2622,6 +2622,18 @@ async fn sdk_compaction_usage_accepts_native_boundaries_without_waiting_for_hist
         assert_eq!(usage["modelContextWindow"], 200_000);
         assert!(usage["usedPercentage"].is_null());
     }
+
+    // 回归：非共享路径无 inProgress 轮次时收到 compact_boundary 仍须更新用量并广播，不得静默丢弃。
+    service
+        .ingest(
+            &id,
+            "new-process",
+            json!({"type":"system","subtype":"compact_boundary","uuid":"idle-boundary","compact_metadata":{"post_tokens":2_500}}),
+        )
+        .await
+        .unwrap();
+    let idle_usage = service.conversation(&id).await.unwrap().token_usage;
+    assert_eq!(idle_usage["last"]["totalTokens"], 2_500);
 }
 
 #[tokio::test]
