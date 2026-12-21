@@ -1666,10 +1666,10 @@ function createRuntimeAssembly(
             }),
           );
         }
-        late.events?.start();
         if (hasBrowserDom()) {
           startConnectionPoll(state.deviceId);
         }
+        late.events?.start();
         const rawSharedSnapshot =
           _session && typeof _session === "object" && "sharedSettings" in _session
             ? ((_session as { readonly sharedSettings?: Record<string, unknown> | null }).sharedSettings ?? null)

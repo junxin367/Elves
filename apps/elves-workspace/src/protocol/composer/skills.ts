@@ -441,6 +441,12 @@ async function refreshSkillCatalogRecord(scope?: any, payload?: any, force?: any
     const activeKey: any = activeContext ? skillScopeKey(activeContext.scope) : null;
     skillFlight.abortStaleMainRequests([key, activeKey]);
   }
+  const claude = payload?.backend === "claude";
+  const antigravity = payload?.backend === "antigravity";
+  const isolated: any = claude || antigravity;
+  if (!isolated && !String(payload?.threadId || "").trim() && !String(payload?.projectId || "").trim()) {
+    return null;
+  }
   const effectiveBackground: any = skillFlight.resolveEffectiveBackground(skillPendingKeys(scope, key), { background, replacedRequest });
   const controller: any = typeof AbortController === "function" ? new AbortController() : null;
   const request: any = (async () => {
@@ -449,9 +455,6 @@ async function refreshSkillCatalogRecord(scope?: any, payload?: any, force?: any
       : await api("/api/read/skills", { ...payload, forceReload: force }, undefined, controller?.signal);
     if (controller?.signal?.aborted || !current()) return null;
     if (!Array.isArray(result.data) || !result.data.every(validCachedSkill)) throw new Error("Skill 列表返回格式无效");
-    const claude = payload.backend === "claude";
-    const antigravity = payload.backend === "antigravity";
-    const isolated: any = claude || antigravity;
     if (
       claude &&
       (result.backend !== "claude" ||

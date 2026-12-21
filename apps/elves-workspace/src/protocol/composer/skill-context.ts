@@ -61,13 +61,15 @@ export function resolveSkillTargetContext(options: any = null): any {
               ? creationProject
               : ""
           : "";
+    // 对齐后端契约（codex/reads.rs 要求 Codex 必传非空 threadId 或 projectId）与 resolveWorkspaceSkillsLoadParams：
+    // 新建无项目态下仅 Claude / Antigravity 允许发起无 projectId 的实例全局 Skills 请求；Codex 不发起必返 400“缺少 projectId”的请求。
     const baseScope: any = projectId
       ? `project:${projectId}`
-      : creating && backendCapability("projectlessCreation", isolatedBackend || undefined)
+      : creating && isolatedBackend && backendCapability("projectlessCreation", isolatedBackend)
         ? "projectless"
         : "";
     if (!baseScope) return null;
-    const basePayload: any = { projectId };
+    const basePayload: any = projectId ? { projectId } : {};
     if (!isolatedBackend) return { scope: baseScope, payload: basePayload };
     if (!instanceId) return null;
     return {

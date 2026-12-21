@@ -10,6 +10,7 @@ import {
   loadModels,
   loadSidebar,
   receive,
+  refreshSkillCatalog,
   renderApprovals,
   renderSidebar,
   resolvePending,
@@ -43,7 +44,7 @@ import { recoverQuestionReceipts } from "../approval-requests";
 import { disconnectApprovalResizeObserver } from "../approval-state";
 import { clearPendingFeedbackTimer } from "../composer/send-state";
 import { stopCatalogRefresh } from "../composer/skill-catalog";
-import { refreshCachedCatalogs, refreshSkillCatalog } from "../composer/skills";
+import { refreshCachedCatalogs } from "../composer/skills";
 import { clearAllThreadInlineErrors } from "../conversation/history-state";
 import { markLiveThreadStale } from "../conversation/live-store";
 import { allReceipts, stopReceiptChecks } from "../conversation/receipt-registry";

@@ -505,19 +505,28 @@ export function beginConnectionGrace({
   }
   return true;
 }
-// 线路配置变化时重置延迟测量；存在多条线路时立即重新探测。
+// 线路配置变化时重置延迟测量；单通道或双通道已在线时均立即重新探测，避免顶栏长期停留在“连接中…”。
 export function installChannelConfigurationObserver(): any {
   return observeChannelConfiguration((configuration: any) => {
     const routes: any = remoteChannelRoutes();
-    const signature: any = [configuration?.serverId || "", ...routes.map((route: any) => route.origin)].join("\n");
+    const nextServerId: string = configuration?.serverId || "";
+    const nextRoutesKey: string = routes.map((route: any) => route.origin).join("\n");
+    const signature: any = [nextServerId, nextRoutesKey].filter((_, idx) => idx === 0 || nextRoutesKey.length > 0).join("\n");
     if (signature === connectionRouteSignature) return;
+    const prevParts: string[] = typeof connectionRouteSignature === "string" && connectionRouteSignature ? connectionRouteSignature.split("\n") : [];
+    const prevServerId: string = prevParts[0] || "";
+    const prevRoutesKey: string = prevParts.slice(1).join("\n");
     setConnectionRouteSignature(signature);
+    // 冷启动首次发现 /api/channels 返回 serverId 但实际线路列表未变（如单通道未启用次通道）时，保留刚由 stream-open 测得的 RTT，不误清回“连接中…”。
+    if (prevRoutesKey && prevRoutesKey === nextRoutesKey && (!prevServerId || !nextServerId || prevServerId === nextServerId)) {
+      return;
+    }
     setConnectionLatencyFloor(setConnectionLatencyVersion(connectionLatencyVersion + 1));
     channelRtts.clear();
     setConnectionRtt(null);
     renderConnectionIndicator();
     clearTimeout(connectionLatencyRefresh);
-    if (routes.length > 1)
+    if (routes.length > 1 || isTransportConnected())
       setConnectionLatencyRefresh(
         setTimeout(() => {
           if (session && !getPageLeaving() && !document.hidden) void syncConnectionState().catch(() => {});
