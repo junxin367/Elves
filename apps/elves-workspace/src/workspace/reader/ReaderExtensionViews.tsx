@@ -426,7 +426,8 @@ export function TaskRecordsListView({
         ) : records.length === 0 ? (
           statusNote ? null : (
             <StateStage className="px-4">
-              <StateBlock kind="empty" title="暂无已确认的结束记录" description="暂无已确认的结束记录" />
+              {/* 用户要求（2026-12-21）：去除与标题完全重复的描述信息，保持极简无框空态。 */}
+              <StateBlock kind="empty" title="暂无已确认的结束记录" />
             </StateStage>
           )
         ) : (
@@ -595,7 +596,7 @@ export function TaskDetailView({
         <StateBlock
           kind={isTaskUnsupported ? "empty" : tab.loadState === "error" ? "error" : "empty"}
           title={isTaskUnsupported ? "当前实例不支持后台任务" : tab.loadState === "error" ? "任务读取失败" : "暂无任务详情"}
-          description={isTaskUnsupported ? rawTask?.reason || "当前实例不支持后台任务" : missingDescription}
+          description={isTaskUnsupported ? rawTask?.reason || undefined : missingDescription}
           actions={
             !isTaskUnsupported && onRefresh ? (
               <Button variant="secondary" size="sm" onClick={onRefresh}>

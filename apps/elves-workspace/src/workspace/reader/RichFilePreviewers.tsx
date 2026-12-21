@@ -380,7 +380,8 @@ function SpreadsheetGrid({ sheet, page, wrap, layout }: { sheet: ReaderSpreadshe
   if (sheet.rows.length === 0 || sheet.columnCount === 0) {
     return (
       <StateStage className="px-4">
-        <StateBlock kind="empty" title="此表格为空" description="此工作表为空" />
+        {/* 用户要求（2026-12-21）：去除与标题近义重复的「此工作表为空」描述，统一仅展示「此表格为空」。 */}
+        <StateBlock kind="empty" title="此表格为空" />
       </StateStage>
     );
   }
@@ -785,7 +786,8 @@ export function ArchiveTreePreviewer({ fileData, onRequestFormat, hideHeader = f
   if (!archive || archive.count === 0 || !headerState) {
     return (
       <StateStage className="px-4">
-        <StateBlock kind="empty" title="空压缩包" description="该归档文件中不包含任何条目。" />
+        {/* 用户要求（2026-12-21）：去除与标题近义重复的描述信息，保持极简无框空态。 */}
+        <StateBlock kind="empty" title="空压缩包" />
       </StateStage>
     );
   }

@@ -5459,9 +5459,11 @@ test("[LP-0798] 后台任务记录校验与空态、详情截断 aria-label、�
   });
 
   try {
-    // 记录列表空态文案「暂无已确认的结束记录」，有 reason 时不显示空态
+    // 记录列表空态文案「暂无已确认的结束记录」（不重复渲染 description），有 reason 时不显示空态
     const emptyRecTree = h.render("TaskRecordsListView", { tab: makeRecordsTab(), connected: true });
     assert.match(h.textOf(emptyRecTree), /暂无已确认的结束记录/);
+    const emptyRecBlock = h.find(emptyRecTree, n => n.type === "StateBlock");
+    assert.equal(emptyRecBlock?.props?.description, undefined, "后台任务空态不得重复渲染与标题相同的 description");
 
     const reasonRecTree = h.render("TaskRecordsListView", {
       tab: makeRecordsTab({ taskRecordsData: { threadId: "t-task", records: [], supported: true, reason: "上游暂不可读" } }),

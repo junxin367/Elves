@@ -19,6 +19,18 @@ test("StateBlock default 密度将无底框图标与标题同行排布，compact
   assert.match(source, /\{defaultInlineIcon\}[\s\S]*?\{title\}/);
   // 3. compact 密度保持原有 30x30 横向图标盒与 flex-row 结构
   assert.match(source, /h-\[30px\] w-\[30px\] shrink-0 place-items-center rounded-\[8px\]/);
+  // 4. 外层容器极简无框：无点阵、无外层边框/虚线框、无卡片底色与模糊光晕，背景图下也不铺矩形底
+  assert.doesNotMatch(source, /elves-state-block-dots/, "StateBlock 不得挂载点阵底纹类名");
+  assert.doesNotMatch(source, /relative isolate overflow-hidden border border-line/, "StateBlock 外层不得保留边框容器");
+  assert.doesNotMatch(source, /border-dashed/, "StateBlock loading 态不得保留虚线框");
+  assert.doesNotMatch(source, /blur-\[24px\]/, "StateBlock 不得保留模糊光晕云块");
+  assert.match(source, /"relative bg-transparent"/, "StateBlock 外层必须保持透明无框背景");
+
+  const uiCss = readRepoFile("packages/elves-ui/src/styles/workspace.css");
+  assert.doesNotMatch(uiCss, /\.elves-state-block-dots/, "workspace.css 应清理无用的点阵底纹规则");
+  const appCssNoComments = readRepoFile("apps/elves-workspace/src/styles/workspace-app.css").replace(/\/\*[\s\S]*?\*\//g, "");
+  assert.doesNotMatch(appCssNoComments, /\[data-kind\]\[data-density\]/, "自定义背景图下不得再给 StateBlock 铺设半透明矩形底");
+  assert.doesNotMatch(appCssNoComments, /\[data-kind="loading"\]\[data-density\]/, "自定义背景图下不得再给 StateBlock loading 态铺设底色");
 });
 
 test("UnavailableFileCard 保留 48x56 独立格式图标盒，主会话历史失败态与视频错误保持图标同行对齐", () => {

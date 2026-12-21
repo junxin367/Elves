@@ -72,11 +72,11 @@ function DefaultStateIcon({ kind, compact }: { kind: Exclude<StateBlockKind, "lo
 }
 
 /*
- * 统一双密度状态缺省块（DESIGN.md 第 9 节 + Elves 方案 D+E 融合定稿 + 用户确认同行图标改版）：
+ * 统一双密度状态缺省块（DESIGN.md 第 9 节 + 用户确认极简无框纯图标文字改版）：
  * - 覆盖 empty / no-results / error / permission / loading 五态 × default / compact 双密度；
- * - 用户要求 default 密度不再让图标在顶部独占一行，改为无底框图标（17px 语义线性图标 / 16px 星轨彗星 Spinner）与标题同行居中（7px 间距），说明文字与操作按钮在下方居中；仅传 description 无 title 时图标与正文首行同行对齐；
- * - compact 用于卡片/表格/侧栏横向紧凑（30×30px 图标盒 + 右侧操作槽），保持既有横向结构；
- * - error / permission 仅在局部叠加柔和光晕，不整块铺红。
+ * - 用户要求（2026-12-21）：去除点阵底纹、外层边框与卡片底色（含自定义背景图下的半透明矩形底），采用极简无框纯图标文字呈现；
+ * - default 密度使用无底框图标（17px 语义线性图标 / 16px 星轨彗星 Spinner）与标题同行居中（7px 间距），说明文字使用次要前景色（text-fg-secondary）保障纯文字在深浅底与背景图上的清晰可读性，操作按钮居中在下方；仅传 description 无 title 时图标与正文首行同行对齐；
+ * - compact 用于卡片/表格/侧栏横向紧凑（30×30px 图标盒 + 右侧操作槽），外层同样无框、无点阵、无底色。
  */
 export function StateBlock({ kind, density = "default", title, description, icon, actions, role, className, ref, ...props }: StateBlockProps) {
   const isCompact = density === "compact";
@@ -108,33 +108,16 @@ export function StateBlock({ kind, density = "default", title, description, icon
       data-kind={kind}
       data-density={density}
       className={cn(
-        "relative isolate overflow-hidden border border-line",
-        isLoading ? "rounded-[var(--radius-control,8px)] border-dashed bg-side" : "elves-state-block-dots rounded-[var(--radius-popup,12px)] bg-bg",
-        isError && "border-[color-mix(in_srgb,var(--danger)_28%,var(--line))]",
-        isPermission && "border-[color-mix(in_srgb,var(--warning,#a56200)_28%,var(--line))]",
+        "relative bg-transparent",
         isCompact
-          ? "flex flex-row flex-wrap items-center justify-between gap-x-3 gap-y-2.5 rounded-[var(--radius-control,8px)] px-3.5 py-3 text-left"
+          ? "flex flex-row flex-wrap items-center justify-between gap-x-3 gap-y-2.5 px-2 py-2.5 text-left"
           : isLoading
-            ? "flex flex-col items-center justify-center gap-1.5 p-4 text-center"
-            : "flex flex-col items-center justify-center gap-2 px-[18px] pt-5 pb-[18px] text-center",
+            ? "flex flex-col items-center justify-center gap-1.5 px-4 py-4 text-center"
+            : "flex flex-col items-center justify-center gap-2 px-4 py-5 text-center",
         className,
       )}
       {...props}
     >
-      {/* error / permission 局部柔和光晕，避免大面积染色造成视觉疲劳 */}
-      {isError || isPermission ? (
-        <span
-          aria-hidden="true"
-          className={cn(
-            "pointer-events-none absolute -z-10 rounded-full blur-[24px]",
-            isCompact ? "top-1/2 -left-[18px] h-[92px] w-[132px] -translate-y-1/2" : "-top-[18px] left-1/2 h-[104px] w-[220px] -translate-x-1/2",
-            isError
-              ? "opacity-72 bg-[radial-gradient(circle,color-mix(in_srgb,var(--danger)_22%,transparent)_0%,transparent_72%)]"
-              : "opacity-68 bg-[radial-gradient(circle,color-mix(in_srgb,var(--warning,#a56200)_20%,transparent)_0%,transparent_72%)]",
-          )}
-        />
-      ) : null}
-
       {isCompact ? (
         <div className="flex min-w-0 flex-1 basis-[180px] flex-row items-center gap-2.5">
           {isLoading ? (
@@ -154,7 +137,9 @@ export function StateBlock({ kind, density = "default", title, description, icon
 
           <div className="flex min-w-0 flex-1 flex-col items-start gap-0.5">
             {title ? <div className="font-semibold text-fg text-[length:var(--control-font-size-md,13px)] leading-[1.35]">{title}</div> : null}
-            {description ? <p className="m-0 text-[length:var(--control-font-size-sm,12px)] leading-[1.45] text-muted break-words">{description}</p> : null}
+            {description ? (
+              <p className="m-0 text-[length:var(--control-font-size-sm,12px)] leading-[1.45] text-fg-secondary break-words">{description}</p>
+            ) : null}
           </div>
         </div>
       ) : (
@@ -166,13 +151,13 @@ export function StateBlock({ kind, density = "default", title, description, icon
                 <div className="font-semibold text-fg text-[length:var(--control-font-size-lg,14px)] leading-[1.4]">{title}</div>
               </div>
               {description ? (
-                <p className="m-0 max-w-[380px] text-[length:var(--control-font-size-sm,12px)] leading-[1.55] text-muted break-words">{description}</p>
+                <p className="m-0 max-w-[380px] text-[length:var(--control-font-size-sm,12px)] leading-[1.55] text-fg-secondary break-words">{description}</p>
               ) : null}
             </>
           ) : description ? (
             <div data-slot="state-block-head" className="inline-flex max-w-[380px] min-w-0 items-start justify-center gap-[7px] text-left">
               <span className="inline-flex h-[1.55em] shrink-0 items-center justify-center">{defaultInlineIcon}</span>
-              <p className="m-0 text-[length:var(--control-font-size-sm,12px)] leading-[1.55] text-muted break-words">{description}</p>
+              <p className="m-0 text-[length:var(--control-font-size-sm,12px)] leading-[1.55] text-fg-secondary break-words">{description}</p>
             </div>
           ) : (
             defaultInlineIcon
@@ -180,7 +165,7 @@ export function StateBlock({ kind, density = "default", title, description, icon
         </div>
       )}
 
-      {actions ? <div className={cn("flex flex-wrap items-center gap-2", isCompact ? "shrink-0 justify-end" : "mt-1 justify-center")}>{actions}</div> : null}
+      {actions ? <div className={cn("flex flex-wrap items-center gap-2", isCompact ? "shrink-0 justify-end" : "mt-1.5 justify-center")}>{actions}</div> : null}
     </div>
   );
 }

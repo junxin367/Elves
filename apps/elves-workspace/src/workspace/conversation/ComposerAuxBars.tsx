@@ -139,7 +139,7 @@ export function PromptOptimizationDialogBody({ dialog, effortOptions, effortValu
         density="compact"
         role="alert"
         title="无法读取提示词优化设置"
-        description={dialog.loadError || "无法读取优化设置"}
+        description={dialog.loadError || undefined}
         actions={
           <Button variant="primary" size="sm" onClick={dialog.retryLoad}>
             重试

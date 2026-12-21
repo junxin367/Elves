@@ -377,24 +377,6 @@
     }
   }
 
-  /* StateBlock 细腻径向点阵底纹（方案 D+E） */
-  .elves-state-block-dots::before {
-    content: "";
-    position: absolute;
-    inset: 0;
-    z-index: -2;
-    pointer-events: none;
-    background-image: radial-gradient(color-mix(in srgb, var(--text) 11%, transparent) 1px, transparent 1px);
-    background-size: 14px 14px;
-    mask-image: radial-gradient(ellipse 75% 75% at 50% 42%, #000 30%, transparent 100%);
-    -webkit-mask-image: radial-gradient(ellipse 75% 75% at 50% 42%, #000 30%, transparent 100%);
-  }
-
-  .elves-state-block-dots[data-density="compact"]::before {
-    mask-image: linear-gradient(90deg, rgba(0, 0, 0, 0.72) 0%, rgba(0, 0, 0, 0.14) 55%, transparent 100%);
-    -webkit-mask-image: linear-gradient(90deg, rgba(0, 0, 0, 0.72) 0%, rgba(0, 0, 0, 0.14) 55%, transparent 100%);
-  }
-
   /* 用户要求顶部 Toast（#notice / .elves-toast-item）四边边框粗细统一为 1px，不再加粗左侧边框；
    * 内间距按左右:上下 1.3:1 比例计算并保持四舍五入整数像素：桌面端保持上下 12px、左右 16px（round(12×1.3)=16），
    * 手机端（max-width:760px）使用紧凑间距上下 8px、左右 10px（round(8×1.3)=10），工作区与代理管理器共同复用，

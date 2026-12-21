@@ -1796,7 +1796,8 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
     assert.equal(res.mergedColSpan, "3");
     assert.equal(res.mergedBg, "rgb(23, 54, 93)");
     assert.equal(res.hasRow1000, true);
-    assert.match(res.emptyText, /此工作表为空/);
+    assert.match(res.emptyText, /此表格为空/);
+    assert.equal(res.emptyText.includes("此工作表为空"), false, "空表格不得重复展示「此工作表为空」描述");
     assert.equal(res.preservedRow1000, true, "切换工作表再切回必须保留原页码");
     assert.equal(res.injectedCount, 0, "富文档正文与表格严禁解析 HTML 标签为脚本/图片/外链");
     assert.ok(res.docText.includes("00123"));

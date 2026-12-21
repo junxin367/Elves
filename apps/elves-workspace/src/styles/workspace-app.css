@@ -489,8 +489,8 @@
   }
 }
 
-:root[data-has-background="true"] [data-workspace-surface="card"],
-:root[data-has-background="true"] [data-kind][data-density]:not([data-kind="loading"]) {
+/* 用户要求（2026-12-21）：StateBlock 改用极简无框纯图标文字，不再在自定义背景图下给 [data-kind][data-density] 铺设半透明矩形底色。 */
+:root[data-has-background="true"] [data-workspace-surface="card"] {
   background: var(--appearance-card-translucent);
 }
 
@@ -499,8 +499,7 @@
   background: color-mix(in srgb, var(--appearance-card-translucent), var(--text) 6%);
 }
 
-:root[data-has-background="true"] [data-workspace-surface="subtle"],
-:root[data-has-background="true"] [data-kind="loading"][data-density] {
+:root[data-has-background="true"] [data-workspace-surface="subtle"] {
   background: var(--side-tint);
 }
 
