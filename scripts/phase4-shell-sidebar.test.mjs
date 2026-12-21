@@ -6727,6 +6727,17 @@ test("[LP-0319] 原生添加文件夹切会话取消并消费/换授权保留 + 
       false,
       "更换授权返回 false",
     );
+    // steerQueued / editMessage 等非主输入发送动作，即使会话空闲且 state="sending" 也不得触发主编辑器发送按钮转圈
+    for (const nonComposerAction of ["steerQueued", "editMessage", "reorderQueued", "pauseQueued", "resumeQueued", "removeQueued", "forkThread"]) {
+      assert.equal(
+        receiptStoreMod.isReceiptSending(
+          { ...sendingEntry, action: nonComposerAction },
+          { active: false, selectedThreadId: tid, scope: '["device",1]', creating: false },
+        ),
+        false,
+        `${tid} 下 ${nonComposerAction} 不得触发主编辑器发送按钮转圈`,
+      );
+    }
   }
   const createEntry = {
     clientMessageId: "c-create",

@@ -4126,8 +4126,9 @@ class ConversationControllerRuntime {
       scope: currentScope,
       authEpoch,
     });
-    // 使用目标级令牌而非直接覆盖 owner.activities，避免与并发发送/写操作释放互相清零。
-    const releaseActivity = store.beginTargetActivity(ownerKey, buildReceiptTargetKey({ threadId: id }), "send", authEpoch);
+    // 对齐基线 receipt-context.js / message-edit.js:1224：编辑已发送消息只加 write 忙锁，不得置 sending: true 让底部编辑器发送按钮误转圈；
+    // 同时使用目标级令牌避免与并发发送/写操作释放互相清零。
+    const releaseActivity = store.beginTargetActivity(ownerKey, buildReceiptTargetKey({ threadId: id }), "write", authEpoch);
 
     const pickField = (src: unknown, key: string): string | undefined => {
       if (!src || typeof src !== "object") return undefined;

@@ -10473,11 +10473,15 @@ test("[LP-0065] 队列回执核对校验 messageId/旧快照/空闲补刷、排�
     await Promise.resolve();
     const inFlightRecId = fInFlight.receiptStore.getState().owners.main?.pending?.receiptId;
     assert.ok(inFlightRecId);
+    const inFlightAct = fInFlight.receiptStore.getState().getActivityForTarget("main", JSON.stringify(["thread", "main"]));
+    assert.equal(inFlightAct.busy, true, "引导请求在途须保留目标级 busy 忙锁");
+    assert.equal(inFlightAct.sending, false, "引导请求在途不得置 sending=true 让编辑器发送按钮误转圈");
     await fInFlight.controller.verifySteerQueuedReceipt("main", "main", "queued-a", inFlightRecId);
     assert.notEqual(fInFlight.receiptStore.getState().owners.main?.pending?.receiptMissing, true, "写请求在途时并发 404 不得标记 receiptMissing");
     assert.equal(fInFlight.notices.length, 0);
     resolveInFlight({ requestId: inFlightRecId, state: "completed", result: { ok: true, threadId: "main", messageId: "queued-a", queuedMessages: [] } });
     await steerPromise;
+    assert.equal(fInFlight.receiptStore.getState().getActivityForTarget("main", JSON.stringify(["thread", "main"])).busy, false);
     assert.equal(fInFlight.receiptStore.getState().owners.main?.pending, null);
     assert.equal(fInFlight.calls.filter(c => c.path.startsWith("/api/action/")).length, 1);
 

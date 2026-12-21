@@ -2118,8 +2118,9 @@ class ApprovalControllerRuntime {
       state: "sending",
       authEpoch,
     });
-    // 使用目标级令牌而非直接覆盖 owner.activities，避免与并发发送/写操作释放互相清零。
-    const releaseActivity = store.beginTargetActivity(ownerKey, buildReceiptTargetKey({ threadId: id }), "send", authEpoch);
+    // 对齐基线 receipt-context.js / queue.js：引导排队消息只加 write 忙锁，不得置 sending: true 让编辑器发送按钮误转圈；
+    // 同时使用目标级令牌避免与并发发送/写操作释放互相清零。
+    const releaseActivity = store.beginTargetActivity(ownerKey, buildReceiptTargetKey({ threadId: id }), "write", authEpoch);
     this.recordDiag("remote.steer", { phase: "request" });
     const startedAt = typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : this.deps.now();
     try {

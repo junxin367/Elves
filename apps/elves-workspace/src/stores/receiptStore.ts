@@ -1192,10 +1192,14 @@ export function isPendingOwnerMatch(entry: PendingReceiptEntry | null | undefine
   return Boolean(entryThread && ctxThread && entryThread === ctxThread);
 }
 
+const COMPOSER_SENDING_RECEIPT_ACTIONS = new Set(["send", "sendMessage", "create", "setGoal", "createScheduledMessage"]);
+
 // 按 6072e9be6 恢复（LP-0319 C2-0950）：旧位置 11-compaction-fork-scheduled.case.mjs:2890
-// 三种实例正常等待只用原会话的发送按钮，不覆盖其他会话、换授权记录和真实执行中的停止入口。
+// 三种实例正常等待只用原会话的发送按钮，不覆盖其他会话、换授权记录和真实执行中的停止入口；
+// 同时排除 steerQueued / editMessage 等非主输入发送动作，防止空闲态引导重试或编辑提交误让编辑器发送按钮转圈。
 export function isReceiptSending(entry: PendingReceiptEntry | null | undefined, ctx: PendingOwnerMatchContext & { readonly active?: boolean }): boolean {
   if (!entry || ctx.active === true) return false;
+  if (entry.action && !COMPOSER_SENDING_RECEIPT_ACTIONS.has(entry.action)) return false;
   if (!isPendingOwnerMatch(entry, ctx)) return false;
   if (entry.agySending === true) return entry.state !== "unknown" && entry.state !== "failed";
   return entry.state === "sending";
