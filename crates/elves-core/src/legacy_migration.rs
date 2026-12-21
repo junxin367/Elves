@@ -5,6 +5,11 @@
 //! 2. 新版 Elves 的共享配置、桌面端数据与 CLI 目录统一收敛到 `~/.elves`、`~/.elves/desktop`、`~/.elves/cli`；
 //! 3. 在安装包阶段识别旧版目录（`~/.codex-session-delete`、`%LOCALAPPDATA%\com.elves.app`），
 //!    以只读方式将旧数据单向复制到新版目录，跳过运行态锁、服务端点、私有套接字与临时缓存，且不覆盖新版目录中已存在的文件。
+//!
+//! 【向后兼容保留声明（强制，OPT-022）】
+//! - 用途：在安装升级阶段单向迁移早期旧品牌目录数据至 `~/.elves`，保留原目录不删除不覆盖。
+//! - 计划退役版本（用户要求）：保留至 **`v0.2.2`** 退役移除；到期一并清理调用方（`apps/elves/src-tauri/src/entrypoint.rs`、`crates/elves-harness/src/service.rs` 与 `scripts/installer/windows/Elves.nsi`）。
+//! - 清理台账登记：已在 `docs/待跟进/架构优化方向索引.md`「向后兼容代码退役清理台账」登记。
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -219,6 +224,7 @@ impl MigrationReport {
     }
 }
 
+/// 【向后兼容入口（OPT-022，用户要求计划退役版本：`v0.2.2` 移除；已在 `docs/待跟进/架构优化方向索引.md` 登记清理项）】
 /// 共享状态目录是否已完成过旧版同步标记。
 pub fn legacy_state_migration_completed(target_state_dir: &Path) -> bool {
     target_state_dir
@@ -227,6 +233,7 @@ pub fn legacy_state_migration_completed(target_state_dir: &Path) -> bool {
         .is_file()
 }
 
+/// 【向后兼容入口（OPT-022，用户要求计划退役版本：`v0.2.2` 移除；已在 `docs/待跟进/架构优化方向索引.md` 登记清理项）】
 /// 安装包入口调用：使用默认旧版目录与当前目标 `~/.elves` 目录执行一次旧数据识别与单向同步。
 pub fn migrate_default_legacy_data() -> anyhow::Result<MigrationReport> {
     let target_state_dir = crate::paths::default_app_state_dir();
