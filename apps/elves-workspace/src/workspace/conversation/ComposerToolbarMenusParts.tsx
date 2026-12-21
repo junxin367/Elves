@@ -38,16 +38,19 @@ export function restoreNativeTitleForTooltip(el: NativeTitleElementLike | null |
  * 按 6072e9be6 恢复（LP-0833）：旧位置 assets/harness/ui/tooltip.js:265-300,418-425。
  * 输入区按钮统一接入主题化 300ms Tooltip（含侧边面板指针坐标定位与窗口失焦关闭），悬停时动态抑制原生 title，
  * 外层 span 同步接管禁用按钮悬停/移出，避免 Chromium disabled button 抑制 pointerout 导致气泡残留。
+ * 多行提示文案（含 \n）自动启用 whitespace-pre-line，并支持 popupClassName 定制弹层宽度与排版。
  */
 export function ComposerHoverTooltip({
   content,
   disabled = false,
   className,
+  popupClassName,
   children,
 }: {
   readonly content?: string;
   readonly disabled?: boolean;
   readonly className?: string;
+  readonly popupClassName?: string;
   readonly children: ReactNode;
 }) {
   const wrapRef = useRef<HTMLSpanElement | null>(null);
@@ -76,12 +79,15 @@ export function ComposerHoverTooltip({
     return () => restoreSuppressed();
   }, [disabled]);
 
+  const popupMergedClassName = cn(typeof content === "string" && content.includes("\n") && "whitespace-pre-line", popupClassName);
+
   return (
     <Tooltip
       content={content}
       delay={HOVER_POPUP_DELAY_MS}
       side="top"
       disabled={disabled || !content}
+      className={popupMergedClassName || undefined}
       onOpenChange={nextOpen => {
         if (!nextOpen) restoreSuppressed();
       }}

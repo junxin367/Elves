@@ -719,6 +719,10 @@ export function resolveModelQuotaGroupId(selectedModelId?: string): "gemini" | "
   return /^(?:claude-|gpt-|o1|o3|o4)/iu.test((selectedModelId ?? "").trim()) ? "thirdParty" : "gemini";
 }
 
+/**
+ * 按 6072e9be6 基线恢复（assets/harness/features/composer/claude-usage.js:267-310）：
+ * 首行详细中文倒计时，次行目标实例重置时间与 IANA 时区，本机环境时区不同时追加第三行；非 IANA 时区（如 PST8PDT）回退空串交由未知时区提示兜底。
+ */
 export function formatQuotaResetHoverTitle(
   resetAtMs: number | null,
   timeZone: string | null | undefined,
@@ -727,19 +731,31 @@ export function formatQuotaResetHoverTitle(
 ): string {
   if (!resetAtMs || !Number.isFinite(resetAtMs) || resetAtMs <= nowMs) return "";
   const detailed = formatQuotaResetDetailed(resetAtMs, nowMs);
-  let envTz = "";
+  if (!detailed) return "";
+  let rawEnvTz = "";
   try {
-    envTz = Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+    rawEnvTz = Intl.DateTimeFormat().resolvedOptions().timeZone || "";
   } catch {
-    envTz = "";
+    rawEnvTz = "";
   }
-  const wslTz = typeof timeZone === "string" ? timeZone.trim() : "";
+  const envTz = sanitizeQuotaTimeZone(rawEnvTz) ?? "";
+  const wslTz = sanitizeQuotaTimeZone(timeZone) ?? "";
   if (!wslTz && !(hostLocal && envTz)) return "";
-  const fmt = (tz: string) => formatDateTime(resetAtMs, { includeSeconds: false, timeZone: tz, includeTimeZoneName: true });
-  if (!wslTz) return `${detailed}\n${fmt(envTz)}（${envTz}）`;
-  const wslLine = `${fmt(wslTz)}（${wslTz}）`;
-  const envLine = envTz ? `${fmt(envTz)}（${envTz}）` : "";
-  return `${detailed}\n${wslLine}${envLine && envLine !== wslLine ? `\n${envLine}` : ""}`;
+  try {
+    const fmt = (tz: string) => formatDateTime(resetAtMs, { includeSeconds: false, timeZone: tz, includeTimeZoneName: true });
+    if (!wslTz) {
+      const envAt = fmt(envTz);
+      return envAt ? `${detailed}\n${envAt}（${envTz}）` : "";
+    }
+    const wslAt = fmt(wslTz);
+    if (!wslAt) return "";
+    const wslLine = `${wslAt}（${wslTz}）`;
+    const envAt = envTz ? fmt(envTz) : "";
+    const envLine = envAt ? `${envAt}（${envTz}）` : "";
+    return `${detailed}\n${wslLine}${envLine && envLine !== wslLine ? `\n${envLine}` : ""}`;
+  } catch {
+    return "";
+  }
 }
 
 /** 按 v0.1.3 基线还原（UIP-0181～UIP-0186）：解析 Claude / Antigravity 原生额度字段（usedPercentage / resetsAt / subscriptionType / groups / metrics / lastForecast）。 */

@@ -9246,6 +9246,29 @@ test("[LP-0835] 编辑区与底栏提示统一接入主题化 300ms Tooltip 并�
     "额度预测指标必须包裹 ComposerHoverTooltip",
   );
   assert.match(sources["ComposerFooterBar.tsx"], /<ComposerHoverTooltip[\s\S]*?claude-usage-reset/, "额度重置时间必须包裹 ComposerHoverTooltip");
+  assert.match(
+    sources["ComposerFooterBar.tsx"],
+    /<ComposerHoverTooltip[\s\S]*?popupClassName="w-max max-w-\[min\(420px,calc\(100vw-16px\)\)\] whitespace-pre-line tabular-nums"[\s\S]*?claude-usage-reset/,
+    "额度重置时间 Tooltip 必须启用 whitespace-pre-line、w-max、420px 视口上限与等宽数字保证每条时区独占一行不折断",
+  );
+  const toolbarPartsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ComposerToolbarMenusParts.tsx"), "utf8");
+  assert.match(
+    toolbarPartsSrc,
+    /content\.includes\("\\n"\)\s*&&\s*"whitespace-pre-line"/,
+    "ComposerHoverTooltip 针对含换行符的多行文案必须自动透传 whitespace-pre-line",
+  );
+  const rootAuxMod = await server.ssrLoadModule("/src/workspace/useWorkspaceRootAux.ts");
+  const nowRefMs = Date.UTC(2026, 11, 21, 9, 58, 0);
+  const resetRefMs = Date.UTC(2026, 11, 22, 1, 0, 0);
+  const multiTzHover = rootAuxMod.formatQuotaResetHoverTitle(resetRefMs, "America/Los_Angeles", false, nowRefMs);
+  const hoverLines = multiTzHover.split("\n");
+  assert.equal(hoverLines[0], "15小时2分钟", "额度重置 hover 首行应为详细中文倒计时");
+  assert.match(hoverLines[1] ?? "", /^2026-12-21 17:00 GMT-8（America\/Los_Angeles）$/, "次行应为目标实例重置时间与 IANA 时区单行文案");
+  assert.equal(
+    rootAuxMod.formatQuotaResetHoverTitle(resetRefMs, "PST8PDT", false, nowRefMs),
+    "",
+    "非 IANA 时区标识（如 PST8PDT）必须返回空串以触发未知时区兜底",
+  );
   assert.match(sources["ComposerAutocompleteMenu.tsx"], /<ComposerHoverTooltip[\s\S]*?skill-option/, "Slash 技能选项必须包裹 ComposerHoverTooltip");
 
   // 3) 运行时原生 title 抑制与恢复（对应 10-workspace-metrics-prosemirror.case.mjs:1481-1514）

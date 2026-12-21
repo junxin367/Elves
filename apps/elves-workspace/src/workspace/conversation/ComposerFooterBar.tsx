@@ -647,7 +647,12 @@ export function ExternalQuotaBar({
                     </ComposerHoverTooltip>
                   </div>
                 ) : null}
-                <ComposerHoverTooltip content={resetTitle || undefined} className="ml-auto shrink-0">
+                {/* 按 6072e9be6 基线多行重置时间展示恢复：保留 \n 分行（首行倒计时、下方每条时区独占一行不折断），对齐 420px 视口上限与等宽数字。 */}
+                <ComposerHoverTooltip
+                  content={resetTitle || undefined}
+                  className="ml-auto shrink-0"
+                  popupClassName="w-max max-w-[min(420px,calc(100vw-16px))] whitespace-pre-line tabular-nums"
+                >
                   <span
                     className="claude-usage-reset shrink-0 text-right text-[length:var(--menu-description-font-size,11px)] text-muted"
                     title={resetTitle || undefined}
