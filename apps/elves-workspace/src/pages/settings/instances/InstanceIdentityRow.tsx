@@ -651,6 +651,8 @@ function resolveIdentityPresentation(
         id="settings-general-logout-entry"
         variant="secondary"
         size="sm"
+        // 用户要求：「接入方式」行内全部操作按钮统一为 30px 高度，覆写 Button size="sm" 默认的 32px（h-8 min-h-8）。
+        className="h-[30px] min-h-[30px]"
         aria-label={loginOp.phase === "logging_out" ? logoutBusyAriaLabel : "退出登录"}
         disabled={!canOperateIdentity || loginOp.phase === "logging_out" || loginOp.phase === "confirming_logout"}
         aria-busy={loginOp.phase === "logging_out" || undefined}
@@ -692,6 +694,8 @@ function resolveIdentityPresentation(
               id="settings-general-api-entry"
               variant="secondary"
               size="sm"
+              // 用户要求：「接入方式」行内全部操作按钮统一为 30px 高度，覆写 Button size="sm" 默认的 32px（h-8 min-h-8）。
+              className="h-[30px] min-h-[30px]"
               aria-label="打开 API 设置"
               disabled={!canOperateIdentity}
               onClick={() => onOpenApiSettings(apiEntryBtnRef.current)}
@@ -726,6 +730,8 @@ function resolveIdentityPresentation(
                 variant="ghost"
                 size="sm"
                 iconOnly
+                // 用户要求：「接入方式」行内全部操作按钮统一为 30px 高度；iconOnly 保持 30×30px 正方形热区，覆写 size="sm" 默认的 32×32px。
+                className="h-[30px] min-h-[30px] w-[30px] min-w-[30px]"
                 aria-label={emailRevealed ? "隐藏邮箱" : "显示完整邮箱"}
                 title={emailRevealed ? "隐藏邮箱" : "显示完整邮箱"}
                 aria-pressed={emailRevealed}
@@ -787,6 +793,8 @@ function resolveIdentityPresentation(
               id="settings-general-api-entry"
               variant="secondary"
               size="sm"
+              // 用户要求：「接入方式」行内全部操作按钮统一为 30px 高度，覆写 Button size="sm" 默认的 32px（h-8 min-h-8）。
+              className="h-[30px] min-h-[30px]"
               aria-label="配置 API 接入"
               disabled={!canOperateIdentity || isLaunching || isConfirming}
               leadingIcon={<InstanceActionGlyph name="key" />}
@@ -800,6 +808,8 @@ function resolveIdentityPresentation(
               id="settings-general-login-entry"
               variant="primary"
               size="sm"
+              // 用户要求：「接入方式」行内全部操作按钮统一为 30px 高度，覆写 Button size="sm" 默认的 32px（h-8 min-h-8）。
+              className="h-[30px] min-h-[30px]"
               aria-label={isLaunching ? "正在打开终端登录" : `${supportsApi ? "账号登录" : "登录"}（在终端打开）`}
               aria-busy={isLaunching || undefined}
               disabled={!canOperateIdentity || isLaunching || isConfirming}
@@ -829,7 +839,7 @@ function resolveIdentityPresentation(
 /**
  * 会话实例顶部卡片第 3 行——「接入方式」行：
  * - 用户要求在「显示此实例」下方新增「接入方式」行，统一展示当前实例账号/订阅或 API 名称/地址；
- *   未登录、未接入 API 时采用方案 B（左侧状态说明 + 右侧 28px 纯操作按钮组）；
+ *   未登录、未接入 API 时采用方案 B（左侧状态说明 + 右侧 30px 纯操作按钮组），行内全部操作按钮统一为 30px 高度；
  * - 遵循 DESIGN.md 第 31 / 31.1 条与用户要求：接入 36px 紧凑槽位（min-h-[36px]），
  *   避免登录过渡态/「正在读取账号邮箱…」提示显隐导致该行高度跳动。
  */

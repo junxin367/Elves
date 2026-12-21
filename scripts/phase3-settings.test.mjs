@@ -1757,6 +1757,31 @@ test("会话实例账号行退出登录：三端（Codex / Claude / Antigravity�
   );
   assert.match(identityRowSource, /connection\.canLogout === true && canOpenDesktopApi/);
   assert.match(identityRowSource, /id="settings-general-logout-entry"/);
+  assert.match(
+    identityRowSource,
+    /id="settings-general-logout-entry"[\s\S]*?className="h-\[30px\] min-h-\[30px\]"/,
+    "退出登录按钮必须显式覆写为 30px 高度（h-[30px] min-h-[30px]）",
+  );
+  assert.match(
+    identityRowSource,
+    /id="settings-general-login-entry"[\s\S]*?className="h-\[30px\] min-h-\[30px\]"/,
+    "登录按钮必须显式覆写为 30px 高度（h-[30px] min-h-[30px]）",
+  );
+  assert.match(
+    identityRowSource,
+    /id="settings-general-api-entry"[\s\S]*?className="h-\[30px\] min-h-\[30px\]"[\s\S]*?aria-label="打开 API 设置"/,
+    "API 模式设置按钮必须显式覆写为 30px 高度（h-[30px] min-h-[30px]）",
+  );
+  assert.match(
+    identityRowSource,
+    /id="settings-general-api-entry"[\s\S]*?className="h-\[30px\] min-h-\[30px\]"[\s\S]*?aria-label="配置 API 接入"/,
+    "未登录态 API 接入按钮必须显式覆写为 30px 高度（h-[30px] min-h-[30px]）",
+  );
+  assert.match(
+    identityRowSource,
+    /iconOnly[\s\S]*?className="h-\[30px\] min-h-\[30px\] w-\[30px\] min-w-\[30px\]"[\s\S]*?显示完整邮箱/,
+    "邮箱显隐图标按钮必须显式覆写为 30×30px",
+  );
   assert.match(identityRowSource, /\{plan \?[\s\S]*?\{logoutNode\}/, "退出按钮须位于已登录账号/订阅徽章右侧");
 
   // 2. 三端二次确认文案分别对应各自官方无窗口退出命令

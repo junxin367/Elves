@@ -966,6 +966,15 @@ test("LP-0705 实例开关保留原生默认 indeterminate 三态，且退出登
     "退出登录",
     "退出按钮常态应具备 aria-label='退出登录'",
   );
+  const logoutRect = await sharedBrowser.cdp.eval(`(() => {
+    const r = document.getElementById('settings-general-logout-entry').getBoundingClientRect();
+    const eye = document.querySelector('[aria-label="显示完整邮箱"]')?.getBoundingClientRect();
+    return { height: r.height, width: r.width, eyeHeight: eye?.height, eyeWidth: eye?.width };
+  })()`);
+  assert.equal(logoutRect.height, 30, "退出登录按钮常态渲染高度应为 30px");
+  assert.ok(logoutRect.width >= 45, "退出登录按钮宽度应满足至少 1.5 倍高度");
+  assert.equal(logoutRect.eyeHeight, 30, "邮箱显隐图标按钮渲染高度应为 30px");
+  assert.equal(logoutRect.eyeWidth, 30, "邮箱显隐图标按钮渲染宽度应为 30px");
   await sharedBrowser.cdp.eval("document.getElementById('settings-general-logout-entry').click()");
   await sharedBrowser.waitFor(
     "Boolean([...document.querySelectorAll('[role=\"alertdialog\"] button, [role=\"dialog\"] button')].find(b => (b.textContent || '').trim() === '退出登录'))",
@@ -979,8 +988,67 @@ test("LP-0705 实例开关保留原生默认 indeterminate 三态，且退出登
     "正在退出 Antigravity 账号",
     "Antigravity 退出中应具备 aria-label='正在退出 Antigravity 账号'",
   );
+  const logoutBusyRect = await sharedBrowser.cdp.eval(`(() => {
+    const r = document.getElementById('settings-general-logout-entry').getBoundingClientRect();
+    return { height: r.height, width: r.width };
+  })()`);
+  assert.equal(logoutBusyRect.height, 30, "退出登录按钮加载态渲染高度应保持 30px");
   await sharedBrowser.cdp.eval("window.__SETTINGS_TEST__.pendingResolvers.logout()");
   await sharedBrowser.waitFor("document.getElementById('settings-general-logout-entry')?.getAttribute('aria-busy') !== 'true'");
+
+  // 核对未登录态「登录」按钮渲染高度同为 30px
+  const agyLoggedOutPayload = makeCodexSettingsPayload({
+    instanceId: "antigravity:local",
+    backend: "antigravity",
+    connection: { mode: "account", authenticated: false, email: null, plan: null, canLogin: true, canLogout: false, canConfigureApi: false },
+    settings: { hiddenModelIds: [], persistentSideThreads: false, disableAutoUpdate: false },
+  });
+  await mountInstancesFixture({
+    instances: [{ id: "antigravity:local", backend: "antigravity", label: "Antigravity", installed: true, ready: true }],
+    apiHandlerSource: `async () => (${JSON.stringify(agyLoggedOutPayload)})`,
+  });
+  await sharedBrowser.waitFor("Boolean(document.getElementById('settings-general-login-entry'))");
+  const loginRect = await sharedBrowser.cdp.eval(`(() => {
+    const r = document.getElementById('settings-general-login-entry').getBoundingClientRect();
+    return { height: r.height, width: r.width };
+  })()`);
+  assert.equal(loginRect.height, 30, "登录按钮渲染高度应为 30px");
+  assert.ok(loginRect.width >= 45, "登录按钮宽度应满足至少 1.5 倍高度");
+
+  // 核对 Codex 未登录态「API 接入」与「账号登录」同行均渲染为 30px
+  const codexLoggedOutPayload = makeCodexSettingsPayload({
+    connection: { mode: "account", authenticated: false, email: null, plan: null, canLogin: true, canLogout: false, canConfigureApi: true },
+  });
+  await mountInstancesFixture({
+    instances: [{ id: "codex:local", backend: "codex", label: "Codex", installed: true, ready: true }],
+    apiHandlerSource: `async () => (${JSON.stringify(codexLoggedOutPayload)})`,
+  });
+  await sharedBrowser.waitFor("Boolean(document.getElementById('settings-general-api-entry') && document.getElementById('settings-general-login-entry'))");
+  const codexUnauthRects = await sharedBrowser.cdp.eval(`(() => {
+    const api = document.getElementById('settings-general-api-entry').getBoundingClientRect();
+    const login = document.getElementById('settings-general-login-entry').getBoundingClientRect();
+    return { apiH: api.height, apiW: api.width, loginH: login.height, loginW: login.width };
+  })()`);
+  assert.equal(codexUnauthRects.apiH, 30, "API 接入按钮渲染高度应为 30px");
+  assert.ok(codexUnauthRects.apiW >= 45, "API 接入按钮宽度应满足至少 1.5 倍高度");
+  assert.equal(codexUnauthRects.loginH, 30, "账号登录按钮渲染高度应为 30px");
+  assert.ok(codexUnauthRects.loginW >= 45, "账号登录按钮宽度应满足至少 1.5 倍高度");
+
+  // 核对 Codex API 模式「设置」按钮渲染高度同为 30px
+  const codexApiPayload = makeCodexSettingsPayload({
+    connection: { mode: "api", authenticated: true, apiName: "MyGateway", apiUrl: "https://api.example.com", canConfigureApi: true, canLogout: false },
+  });
+  await mountInstancesFixture({
+    instances: [{ id: "codex:local", backend: "codex", label: "Codex", installed: true, ready: true }],
+    apiHandlerSource: `async () => (${JSON.stringify(codexApiPayload)})`,
+  });
+  await sharedBrowser.waitFor("Boolean(document.getElementById('settings-general-api-entry'))");
+  const codexApiRect = await sharedBrowser.cdp.eval(`(() => {
+    const r = document.getElementById('settings-general-api-entry').getBoundingClientRect();
+    return { height: r.height, width: r.width };
+  })()`);
+  assert.equal(codexApiRect.height, 30, "API 模式设置按钮渲染高度应为 30px");
+  assert.ok(codexApiRect.width >= 45, "API 模式设置按钮宽度应满足至少 1.5 倍高度");
 
   // 切换到 Codex 实例，核对原生默认 null 开关呈 indeterminate（role=checkbox + aria-checked=mixed）
   await mountInstancesFixture({
