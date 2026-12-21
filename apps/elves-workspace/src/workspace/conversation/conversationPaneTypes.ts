@@ -260,9 +260,6 @@ export interface ConversationPaneProps extends Partial<ConversationDockStageOpti
   readonly onRetryTurnError?: (item: TranscriptItem) => void;
   readonly navOwnerScope?: string;
   readonly showUserMessageNavRail?: boolean;
-  /** 按 6072e9be6 恢复（LP-0584 / LP-0587）：透传远端目录加载中禁态与导航失败 Toast 通知回调。 */
-  readonly navSyncLoading?: boolean;
-  readonly onNavNotice?: (message: string, isError?: boolean) => void;
   readonly onJumpToMessage?: (messageId: string, entry?: UserMessageNavEntry) => void;
   readonly onOpenFileLink?: (path: string, line?: number | null) => void;
   readonly onOpenBrowser?: MarkdownViewProps["onOpenBrowser"];

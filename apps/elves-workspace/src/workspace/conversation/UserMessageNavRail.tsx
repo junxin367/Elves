@@ -16,24 +16,17 @@ import {
   USER_MSG_NAV_TICK_STEP_PX,
   computeProximityLevels,
 } from "../../protocol/conversation/user-message-nav";
-import { notice as protocolNotice } from "../../protocol/ui/host-hooks";
 import { useThemeStore } from "../../stores/themeStore";
 import {
   NavPreviewBubble,
   type NavArtifactChip,
+  type NavMediaThumb,
   type NavRemoteEntry,
   type NavRemoteJumpResult,
   type ResolvedNavEntry,
   resolveNavScrollBehavior,
 } from "./UserMessageNavPreview";
-import {
-  type NavPreviewState,
-  NavSyncErrorNotice,
-  NavTickGroup,
-  useNavRailRemoteJump,
-  useNavRailTrackScrub,
-  useNavRailTurnIndexEntries,
-} from "./UserMessageNavRailParts";
+import { type NavPreviewState, NavTickGroup, useNavRailRemoteJump, useNavRailTrackScrub, useNavRailTurnIndexEntries } from "./UserMessageNavRailParts";
 import {
   type NavRailKeyAction,
   type NavRailTurnIndexDriverOptions,
@@ -57,7 +50,7 @@ import {
 } from "./userMessageNavRailModel";
 
 export { USER_MSG_NAV_FLASH_MS, USER_MSG_NAV_TICK_STEP_PX, resolveNavScrollBehavior };
-export type { NavArtifactChip, NavRemoteEntry, NavRemoteJumpResult, ResolvedNavEntry };
+export type { NavArtifactChip, NavMediaThumb, NavRemoteEntry, NavRemoteJumpResult, ResolvedNavEntry };
 export {
   type NavRailKeyAction,
   type NavRailTurnIndexDriverOptions,
@@ -368,16 +361,11 @@ export function UserMessageNavRail({
   remoteEntries,
   readTurnIndex,
   onNavGutterEligibleChange,
-  syncErrorMessage = null,
-  syncLoading = false,
-  onRetrySync,
   onBeforeScrollNavigate,
   onJumpToMessage,
   onJumpToRemoteTurn,
   verifyRemoteTarget,
   onScrollToVirtualTurn,
-  // 按 6072e9be6 恢复（LP-0593）：旧位置 assets/harness/features/conversation/user-message-nav.js:786；未传回调时默认回落全局 protocolNotice。
-  onNotice = protocolNotice,
   storage,
   className,
 }: UserMessageNavRailProps) {
@@ -402,7 +390,7 @@ export function UserMessageNavRail({
   const trackRef = useRef<HTMLDivElement | null>(null);
   const suppressClickUntilRef = useRef<number>(0);
 
-  const { bookmarkStore, bookmarks, loadingEntryId, jumpErrorByEntry, toggleBookmark, executeEntryJump } = useNavRailRemoteJump({
+  const { bookmarkStore, bookmarks, loadingEntryId, toggleBookmark, executeEntryJump } = useNavRailRemoteJump({
     entries,
     visible,
     ownerScope,
@@ -414,7 +402,6 @@ export function UserMessageNavRail({
     onJumpToMessage,
     onJumpToRemoteTurn,
     verifyRemoteTarget,
-    onNotice,
   });
 
   const {
@@ -459,6 +446,7 @@ export function UserMessageNavRail({
     suppressClickUntilRef,
     onBeforeScrollNavigate,
     onJumpToMessage,
+    onExecuteEntryJump: executeEntryJump,
     onScrollToVirtualTurn,
   });
 
@@ -473,9 +461,8 @@ export function UserMessageNavRail({
   );
 
   const livePreviewEntry = useMemo(() => (previewState ? resolveLiveNavPreviewEntry(entries, previewState.entry) : null), [entries, previewState]);
-  const showSyncNotice = Boolean(syncErrorMessage && isDesktopMain && enabled && leftGutterPx >= 48);
   const showTicks = visible && entries.length > 0;
-  if (!showTicks && !showSyncNotice) return null;
+  if (!showTicks) return null;
 
   return (
     <aside
@@ -484,7 +471,6 @@ export function UserMessageNavRail({
       data-entry-count={entries.length}
       data-group-count={groups.length}
       data-reduced-motion={reducedMotion ? "true" : "false"}
-      data-sync-error={showSyncNotice ? "true" : undefined}
       // 按 6072e9be6 恢复（LP-0587）：旧位置 assets/harness/features/conversation/user-message-nav.js:2209
       aria-label="用户消息导航"
       onBlur={handleRootBlur}
@@ -493,83 +479,75 @@ export function UserMessageNavRail({
         className,
       )}
     >
-      {/* 按 6072e9be6 恢复（LP-0584）：旧位置 assets/harness/features/conversation/user-message-nav-status.js:75-87；同步失败时保留本地刻度列表且将重试提示置于 DOM 首位（刻度区用 order-first 维持原视觉顺序）。 */}
-      {showSyncNotice ? <NavSyncErrorNotice syncErrorMessage={syncErrorMessage} syncLoading={syncLoading} onRetrySync={onRetrySync} /> : null}
-
-      {showTicks ? (
+      {/* 用户要求（OPT-035，对齐 Codex App 26.1215.5372.0）：物理移除轨道下方同步失败警告卡，同步失败时静默降级仅展示已加载刻度。 */}
+      <div
+        className="relative flex max-h-[70%] w-7 flex-col"
+        onMouseEnter={() => {
+          pointerInsideRailRef.current = true;
+          if (hideTimerRef.current) {
+            clearTimeout(hideTimerRef.current);
+            hideTimerRef.current = null;
+          }
+        }}
+        onMouseLeave={() => {
+          pointerInsideRailRef.current = false;
+          schedulePreviewHide();
+        }}
+      >
         <div
-          className="relative order-first flex max-h-[70%] w-7 flex-col"
-          onMouseEnter={() => {
-            pointerInsideRailRef.current = true;
-            if (hideTimerRef.current) {
-              clearTimeout(hideTimerRef.current);
-              hideTimerRef.current = null;
-            }
-          }}
-          onMouseLeave={() => {
-            pointerInsideRailRef.current = false;
-            schedulePreviewHide();
-          }}
+          ref={trackRef}
+          role="navigation"
+          // 按 6072e9be6 恢复（LP-0587）：旧位置 assets/harness/features/conversation/user-message-nav.js:2212
+          aria-label="用户消息刻度列表"
+          data-role="user-msg-nav-track"
+          onPointerDown={handleTrackPointerDown}
+          onPointerMove={handleTrackPointerMove}
+          onPointerUp={handleTrackPointerUp}
+          onPointerCancel={handleTrackPointerCancelOrLost}
+          onLostPointerCapture={handleTrackPointerCancelOrLost}
+          className="pointer-events-auto relative flex max-h-full w-7 flex-col items-start overflow-x-hidden overflow-y-auto [scrollbar-width:none]"
         >
-          <div
-            ref={trackRef}
-            role="navigation"
-            // 按 6072e9be6 恢复（LP-0587）：旧位置 assets/harness/features/conversation/user-message-nav.js:2212
-            aria-label="用户消息刻度列表"
-            data-role="user-msg-nav-track"
-            onPointerDown={handleTrackPointerDown}
-            onPointerMove={handleTrackPointerMove}
-            onPointerUp={handleTrackPointerUp}
-            onPointerCancel={handleTrackPointerCancelOrLost}
-            onLostPointerCapture={handleTrackPointerCancelOrLost}
-            className="pointer-events-auto relative flex max-h-full w-7 flex-col items-start overflow-x-hidden overflow-y-auto [scrollbar-width:none]"
-          >
-            {groups.map(group => (
-              <NavTickGroup
-                key={group.key}
-                group={group}
-                bookmarks={bookmarks}
-                activeMessageId={activeMessageId}
-                proximityLevels={proximityLevels}
-                registerTickRef={registerTickRef}
-                onTickClick={handleTickClick}
-                onToggleBookmark={toggleBookmark}
-                onTickFocus={handleTickFocus}
-                onTickKeyDown={handleTickKeyDown}
-                onTickHover={handleTickHover}
-              />
-            ))}
-          </div>
-
-          {previewState && livePreviewEntry ? (
-            <NavPreviewBubble
-              entry={livePreviewEntry}
-              bookmarked={Boolean(livePreviewEntry.bookmarkKey && bookmarks.has(livePreviewEntry.bookmarkKey))}
-              canBookmark={Boolean(livePreviewEntry.bookmarkKey && threadId)}
-              topOffsetPx={previewState.topPx}
-              loading={loadingEntryId === livePreviewEntry.id || loadingEntryId === previewState.entry.id}
-              errorText={jumpErrorByEntry[livePreviewEntry.id] ?? jumpErrorByEntry[previewState.entry.id] ?? ""}
-              bookmarkBtnRef={bookmarkBtnRef}
+          {groups.map(group => (
+            <NavTickGroup
+              key={group.key}
+              group={group}
+              bookmarks={bookmarks}
+              activeMessageId={activeMessageId}
+              proximityLevels={proximityLevels}
+              registerTickRef={registerTickRef}
+              onTickClick={handleTickClick}
               onToggleBookmark={toggleBookmark}
-              onJump={entry => {
-                void executeEntryJump(entry);
-              }}
-              onRetryRemote={entry => {
-                void executeEntryJump(entry);
-              }}
-              onKeyDown={handlePreviewKeyDown}
-              onMouseEnter={() => {
-                pointerInsidePreviewRef.current = true;
-                clearTimers();
-              }}
-              onMouseLeave={() => {
-                pointerInsidePreviewRef.current = false;
-                schedulePreviewHide();
-              }}
+              onTickFocus={handleTickFocus}
+              onTickKeyDown={handleTickKeyDown}
+              onTickHover={handleTickHover}
             />
-          ) : null}
+          ))}
         </div>
-      ) : null}
+
+        {previewState && livePreviewEntry ? (
+          <NavPreviewBubble
+            entry={livePreviewEntry}
+            bookmarked={Boolean(livePreviewEntry.bookmarkKey && bookmarks.has(livePreviewEntry.bookmarkKey))}
+            canBookmark={Boolean(livePreviewEntry.bookmarkKey && threadId)}
+            topOffsetPx={previewState.topPx}
+            loading={loadingEntryId === livePreviewEntry.id || loadingEntryId === previewState.entry.id}
+            bookmarkBtnRef={bookmarkBtnRef}
+            onToggleBookmark={toggleBookmark}
+            onJump={entry => {
+              void executeEntryJump(entry);
+            }}
+            onKeyDown={handlePreviewKeyDown}
+            onMouseEnter={() => {
+              pointerInsidePreviewRef.current = true;
+              clearTimers();
+            }}
+            onMouseLeave={() => {
+              pointerInsidePreviewRef.current = false;
+              schedulePreviewHide();
+            }}
+          />
+        ) : null}
+      </div>
     </aside>
   );
 }

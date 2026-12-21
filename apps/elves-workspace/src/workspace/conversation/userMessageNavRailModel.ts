@@ -1,9 +1,7 @@
 import { USER_MSG_NAV_MIN_GUTTER_PX, USER_MSG_NAV_TICK_STEP_PX, createTurnIndexCache } from "../../protocol/conversation/user-message-nav";
-import { formatNavJumpFailureMessage } from "../../protocol/conversation/user-message-nav-status";
 import { groupNavigationEntries } from "../../protocol/conversation/windowed-transcript";
-import { notice as protocolNotice } from "../../protocol/ui/host-hooks";
 import { type TranscriptItem, USER_MSG_NAV_GROUP_SIZE, type UserMessageNavEntry } from "./conversationModel";
-import type { NavRemoteEntry, NavRemoteJumpResult, ResolvedNavEntry } from "./UserMessageNavPreview";
+import type { NavPreviewContentState, NavRemoteEntry, NavRemoteJumpResult, ResolvedNavEntry } from "./UserMessageNavPreview";
 
 const IDLE_SCHEDULE_TIMEOUT_MS = 240;
 
@@ -63,7 +61,7 @@ export interface NavRailTurnIndexDriverOptions {
   readonly now?: () => number;
 }
 
-function normalizeTurnIndexResponseEntries(response: NavTurnIndexResponseLike | null | undefined): readonly NavRemoteEntry[] {
+export function normalizeTurnIndexResponseEntries(response: NavTurnIndexResponseLike | null | undefined): readonly NavRemoteEntry[] {
   const rawList = Array.isArray(response?.turns) ? response.turns : Array.isArray(response?.entries) ? response.entries : [];
   const usable = rawList
     .filter(item => {
@@ -85,14 +83,20 @@ function normalizeTurnIndexResponseEntries(response: NavTurnIndexResponseLike | 
     const turnId = (typeof raw.turnId === "string" ? raw.turnId.trim() : typeof raw.id === "string" ? raw.id.trim() : "") || null;
     const turnSeq = typeof raw.turnSeq === "number" && Number.isInteger(raw.turnSeq) && raw.turnSeq >= 0 ? raw.turnSeq : null;
     const key = turnId || (turnSeq !== null ? `seq:${turnSeq}` : `remote:${idx}`);
-    const userPreview = (typeof raw.userPreview === "string" ? raw.userPreview.replace(/\s+/g, " ").trim() : "") || "（历史消息）";
+    const cleanedPreview = typeof raw.userPreview === "string" ? raw.userPreview.replace(/\s+/g, " ").trim() : "";
+    const userPreview = cleanedPreview || "（历史消息）";
     const replyPreview = typeof raw.replyPreview === "string" ? raw.replyPreview.replace(/\s+/g, " ").trim() : "";
+    const rawPreviewState = raw.previewState;
+    const previewState: NavPreviewContentState | undefined =
+      rawPreviewState === "loading" || rawPreviewState === "unavailable" || rawPreviewState === "ready" ? rawPreviewState : undefined;
     return {
       id: key,
       ordinal: idx + 1,
       turnId,
       turnSeq,
       userPreview,
+      isFallbackPreview: !cleanedPreview,
+      ...(previewState ? { previewState } : {}),
       replyPreview,
       loaded: false,
       bookmarkKey: turnId || (turnSeq !== null ? `seq:${turnSeq}` : null),
@@ -223,9 +227,6 @@ export interface UserMessageNavRailProps {
   readonly readTurnIndex?: (threadId: string, signal: AbortSignal) => Promise<NavTurnIndexResponseLike>;
   /** 按 6072e9be6 恢复（LP-0280）：通知外层导轨留白是否满足 >=48px，用于在窗口缩窄隐藏时立即中止外部在途 turnIndex 请求。 */
   readonly onNavGutterEligibleChange?: (eligible: boolean) => void;
-  readonly syncErrorMessage?: string | null;
-  readonly syncLoading?: boolean;
-  readonly onRetrySync?: () => void;
   readonly onBeforeScrollNavigate?: () => void;
   readonly onJumpToMessage: (messageId: string, entry: UserMessageNavEntry) => boolean | void;
   readonly onJumpToRemoteTurn?: (entry: ResolvedNavEntry, options: { readonly signal: AbortSignal }) => Promise<NavRemoteJumpResult>;
@@ -236,7 +237,6 @@ export interface UserMessageNavRailProps {
     readonly result: NavRemoteJumpResult;
   }) => boolean;
   readonly onScrollToVirtualTurn?: (entry: ResolvedNavEntry) => void;
-  readonly onNotice?: (message: string, isError?: boolean) => void;
   readonly storage?: Storage;
   readonly className?: string;
 }
@@ -385,6 +385,7 @@ export function mergeLocalAndRemoteNavEntries(
             ...item,
             ordinal: merged.length + 1,
             turnSeq: item.turnSeq ?? remoteSeq,
+            mediaThumbs: item.mediaThumbs && item.mediaThumbs.length > 0 ? item.mediaThumbs : (remote.mediaThumbs ?? []),
             artifacts: item.artifacts.length > 0 ? item.artifacts : (remote.artifacts ?? []),
           });
         }
@@ -401,8 +402,11 @@ export function mergeLocalAndRemoteNavEntries(
       turnId: remote.turnId ?? null,
       turnSeq: remote.turnSeq ?? null,
       userPreview: remote.userPreview,
+      isFallbackPreview: remote.isFallbackPreview,
+      previewState: remote.previewState,
       replyPreview: remote.replyPreview ?? "",
       loaded: remote.loaded === true,
+      mediaThumbs: remote.mediaThumbs ?? [],
       artifacts: remote.artifacts ?? [],
       bookmarkKey: stableKey,
     });
@@ -421,12 +425,12 @@ export function mergeLocalAndRemoteNavEntries(
 
 export type RemoteNavJumpOutcome =
   | { readonly ok: true; readonly messageId: string; readonly turnId: string | null }
-  | { readonly ok: false; readonly aborted: true; readonly errorMessage?: undefined }
-  | { readonly ok: false; readonly aborted?: false; readonly errorMessage: string };
+  | { readonly ok: false; readonly aborted: true }
+  | { readonly ok: false; readonly aborted?: false };
 
 /**
  * 按 6072e9be6 恢复（LP-0111 / C2-1409）：旧位置 assets/harness/features/conversation/user-message-nav.js:1505-1547
- * 在远端轮次补载完成后原地把已打开预览卡绑定到最新 entries 中对应条目，避免预览卡停留在陈旧的 is-remote 快照。
+ * 在远端轮次补载完成后原地把已打开预览卡绑定到最新 entries 中对应条目，避免预览卡停留在陈旧快照。
  */
 export function resolveLiveNavPreviewEntry(entries: readonly ResolvedNavEntry[], previewEntry: ResolvedNavEntry): ResolvedNavEntry {
   const byId = entries.find(item => item.id === previewEntry.id);
@@ -443,20 +447,15 @@ export function resolveLiveNavPreviewEntry(entries: readonly ResolvedNavEntry[],
 }
 
 /**
- * 按 6072e9be6 恢复（LP-0587 / LP-0111）：旧位置 assets/harness/features/conversation/user-message-nav.js:1440-1565
- * 统一执行未加载远端轮次跳转与失败反馈：
- * - 不支持远端跳转时提示「当前会话暂不支持加载该轮历史消息」；
- * - 目标缺失/被删除回退、或接口仅返回 ok:true 但缺少有效目标定位/DOM 节点时提示「目标消息已被删除或回退，无法定位」且绝不误跳相邻消息；
- * - 其余异常经 formatNavJumpFailureMessage 映射为可读中文（兜底「定位目标历史消息失败」）并通知 onNotice。
+ * 用户要求（OPT-035，对齐 Codex App 26.1215.5372.0）：
+ * 点击未加载远端历史补载失败、目标已删除/回退或当前会话不支持远端加载时，采用完全静默中止——
+ * 返回 { ok: false } 终止定位且绝不误跳相邻消息、绝不调用 onNotice 弹报错 Toast；用户再次点击即自动重新发起补载。
  */
 export async function runRemoteNavEntryJump({
   entry,
   signal,
   onJumpToRemoteTurn,
   verifyTarget,
-  // 按 6072e9be6 恢复（LP-0593）：旧位置 assets/harness/features/conversation/user-message-nav.js:11,14,786；
-  // 未显式传入 onNotice 时默认回落全局 protocolNotice，防止远端跳转失败静默吞错。
-  onNotice = protocolNotice,
 }: {
   readonly entry: ResolvedNavEntry;
   readonly signal: AbortSignal;
@@ -471,9 +470,7 @@ export async function runRemoteNavEntryJump({
 }): Promise<RemoteNavJumpOutcome> {
   if (signal.aborted) return { ok: false, aborted: true };
   if (!onJumpToRemoteTurn) {
-    const msg = "当前会话暂不支持加载该轮历史消息";
-    onNotice?.(msg, true);
-    return { ok: false, errorMessage: msg };
+    return { ok: false };
   }
   try {
     const result = await onJumpToRemoteTurn(entry, { signal });
@@ -482,32 +479,24 @@ export async function runRemoteNavEntryJump({
       if (result?.reason === "aborted" || result?.reason === "aborted_or_stale") {
         return { ok: false, aborted: true };
       }
-      const msg = formatNavJumpFailureMessage(result, "定位目标历史消息失败") || "定位目标历史消息失败";
-      onNotice?.(msg, true);
-      return { ok: false, errorMessage: msg };
+      return { ok: false };
     }
     const hasResultTarget = Boolean(result.node || result.messageId || result.turnId || result.found === true);
     const resolvedTurnId = result.turnId ?? entry.turnId ?? null;
     const resolvedMsgId = result.messageId || result.turnId || (result.found === false ? "" : entry.messageId);
     const finalMessageId = resolvedMsgId || resolvedTurnId || entry.messageId;
     if (result.found === false || !hasResultTarget || (!resolvedMsgId && !resolvedTurnId)) {
-      const msg = "目标消息已被删除或回退，无法定位";
-      onNotice?.(msg, true);
-      return { ok: false, errorMessage: msg };
+      return { ok: false };
     }
     if (verifyTarget && !verifyTarget({ messageId: finalMessageId, turnId: resolvedTurnId, entry, result })) {
-      const msg = "目标消息已被删除或回退，无法定位";
-      onNotice?.(msg, true);
-      return { ok: false, errorMessage: msg };
+      return { ok: false };
     }
     return { ok: true, messageId: finalMessageId, turnId: resolvedTurnId };
   } catch (error) {
     if (signal.aborted || (error && typeof error === "object" && (error as { readonly name?: string }).name === "AbortError")) {
       return { ok: false, aborted: true };
     }
-    const msg = formatNavJumpFailureMessage(error, "定位目标历史消息失败") || "定位目标历史消息失败";
-    onNotice?.(msg, true);
-    return { ok: false, errorMessage: msg };
+    return { ok: false };
   }
 }
 

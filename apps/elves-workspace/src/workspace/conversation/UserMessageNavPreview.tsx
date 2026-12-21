@@ -1,4 +1,4 @@
-import { Button, Icon, cn } from "@elves/ui";
+import { Icon, cn } from "@elves/ui";
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
 import type { TranscriptItem, UserMessageNavEntry } from "./conversationModel";
 
@@ -7,6 +7,15 @@ export interface NavArtifactChip {
   readonly kind?: "file" | "tool" | "error" | "media";
 }
 
+export interface NavMediaThumb {
+  readonly id?: string;
+  readonly kind: "image" | "video";
+  readonly url: string;
+  readonly alt?: string;
+}
+
+export type NavPreviewContentState = "ready" | "loading" | "unavailable";
+
 export interface NavRemoteEntry {
   readonly id: string;
   readonly ordinal: number;
@@ -14,8 +23,11 @@ export interface NavRemoteEntry {
   readonly turnId?: string | null;
   readonly turnSeq?: number | null;
   readonly userPreview: string;
+  readonly isFallbackPreview?: boolean;
+  readonly previewState?: NavPreviewContentState;
   readonly replyPreview?: string;
   readonly loaded?: boolean;
+  readonly mediaThumbs?: readonly NavMediaThumb[];
   readonly artifacts?: readonly NavArtifactChip[];
   readonly bookmarkKey?: string | null;
 }
@@ -36,11 +48,18 @@ export interface NavRemoteJumpResult {
 export interface ResolvedNavEntry extends UserMessageNavEntry {
   readonly loaded: boolean;
   readonly turnSeq?: number | null;
+  readonly previewState?: NavPreviewContentState;
+  readonly mediaThumbs?: readonly NavMediaThumb[];
   readonly artifacts: readonly NavArtifactChip[];
   readonly bookmarkKey: string | null;
 }
 
 const MAX_ANCESTOR_WALK_DEPTH = 48;
+const FALLBACK_NAV_PREVIEW_TEXTS = new Set(["[图片附件]", "[视频附件]", "[引用内容]", "（空消息）", "（历史消息）"]);
+
+export function isFallbackNavPreviewText(text: string): boolean {
+  return FALLBACK_NAV_PREVIEW_TEXTS.has(text.trim());
+}
 
 export function isNavShortcutBlockedTarget(target: EventTarget | null, hostEl: HTMLElement | null): boolean {
   if (typeof Element !== "function") return false;
@@ -90,6 +109,29 @@ export function resolveNavScrollBehavior(distancePx: number, viewportHeightPx: n
   return Math.abs(distancePx) <= viewportHeightPx ? "smooth" : "auto";
 }
 
+/**
+ * 用户要求（OPT-035）：直接从前端已加载 TranscriptItem.media 提取可展示 20×20 缩略图，不改后端 /api/read/turnIndex 协议；
+ * 跳过 unavailable 媒体与缺少 posterUrl 的视频，无可用图时由预览卡回退中性占位文字，禁止渲染破损 <img>。
+ */
+export function deriveItemMediaThumbs(item: TranscriptItem | undefined): NavMediaThumb[] {
+  if (!item?.media || item.media.length === 0) return [];
+  const thumbs: NavMediaThumb[] = [];
+  for (const asset of item.media) {
+    if (!asset || asset.unavailable) continue;
+    if (asset.kind === "image") {
+      const url = typeof asset.url === "string" ? asset.url.trim() : "";
+      if (url) thumbs.push({ id: asset.id, kind: "image", url, alt: asset.alt || "图片预览" });
+    } else if (asset.kind === "video") {
+      const posterUrl = typeof asset.posterUrl === "string" ? asset.posterUrl.trim() : "";
+      if (posterUrl) thumbs.push({ id: asset.id, kind: "video", url: posterUrl, alt: asset.alt || "视频预览" });
+    }
+  }
+  return thumbs;
+}
+
+/**
+ * 用户要求（OPT-035）：仅提取编辑文件与文件提及芯片；不再生成「N 个媒体」芯片，避免与 20×20 缩略图或未加载占位文字重复。
+ */
 export function deriveItemArtifacts(item: TranscriptItem | undefined): NavArtifactChip[] {
   if (!item) return [];
   const chips: NavArtifactChip[] = [];
@@ -97,9 +139,6 @@ export function deriveItemArtifacts(item: TranscriptItem | undefined): NavArtifa
     for (const file of item.editedFiles) {
       chips.push({ label: file.displayPath || file.path.split("/").at(-1) || file.path, kind: "file" });
     }
-  }
-  if (item.media && item.media.length > 0) {
-    chips.push({ label: `${item.media.length} 个媒体`, kind: "media" });
   }
   if (item.fileMentions && item.fileMentions.length > 0) {
     for (const mention of item.fileMentions) {
@@ -109,17 +148,45 @@ export function deriveItemArtifacts(item: TranscriptItem | undefined): NavArtifa
   return chips;
 }
 
+export interface NavPreviewAttachmentsView {
+  readonly visibleThumbs: readonly NavMediaThumb[];
+  readonly visibleChips: readonly NavArtifactChip[];
+  readonly overflowCount: number;
+  readonly chipMaxWidthClass: "max-w-[156px]" | "max-w-[106px]";
+}
+
+/**
+ * 用户要求（OPT-035）：20×20 缩略图与 20px 文件芯片在同一条 flex-nowrap 单行附件栏合并展示，配额固定为：
+ * - 纯媒体：最多 3 张缩略图 + 溢出 +N；
+ * - 纯文件：最多 2 个文件芯片（单芯片 max-w-[156px]，双芯片单个 max-w-[106px]）+ 溢出 +N；
+ * - 媒体与文件混排：最多 2 张缩略图 + 1 个文件芯片（max-w-[156px]）+ 合并剩余总数（剩余缩略图 + 剩余文件）的 +N。
+ * 须与归档效果稿 docs/待跟进/attachments/OPT-035/user-message-nav-preview-states.html 保持一致。
+ */
+export function resolveNavPreviewAttachments(
+  mediaThumbs: readonly NavMediaThumb[] | undefined,
+  artifacts: readonly NavArtifactChip[] | undefined,
+): NavPreviewAttachmentsView {
+  const thumbs = (mediaThumbs ?? []).filter(item => Boolean(item && item.url));
+  const chips = (artifacts ?? []).filter(chip => Boolean(chip && chip.label) && (thumbs.length === 0 || chip.kind !== "media"));
+  const hasMixed = thumbs.length > 0 && chips.length > 0;
+  const maxThumbs = hasMixed ? 2 : 3;
+  const maxChips = hasMixed ? 1 : 2;
+  const visibleThumbs = thumbs.slice(0, maxThumbs);
+  const visibleChips = chips.slice(0, maxChips);
+  const overflowCount = thumbs.length - visibleThumbs.length + (chips.length - visibleChips.length);
+  const chipMaxWidthClass = !hasMixed && visibleChips.length > 1 ? "max-w-[106px]" : "max-w-[156px]";
+  return { visibleThumbs, visibleChips, overflowCount, chipMaxWidthClass };
+}
+
 export interface PreviewBubbleProps {
   readonly entry: ResolvedNavEntry;
   readonly bookmarked: boolean;
   readonly canBookmark?: boolean;
   readonly topOffsetPx: number;
   readonly loading: boolean;
-  readonly errorText: string;
   readonly bookmarkBtnRef: React.RefObject<HTMLButtonElement | null>;
   readonly onToggleBookmark: (bookmarkKey: string) => void;
   readonly onJump: (entry: ResolvedNavEntry) => void;
-  readonly onRetryRemote: (entry: ResolvedNavEntry) => void;
   readonly onKeyDown: (event: ReactKeyboardEvent<HTMLDivElement>) => void;
   readonly onMouseEnter: () => void;
   readonly onMouseLeave: () => void;
@@ -131,28 +198,53 @@ export function resolveNavPreviewBookmarkCopy(canBookmark: boolean, bookmarked: 
   return bookmarked ? "取消书签" : "加入书签";
 }
 
-export interface NavPreviewReplyView {
-  readonly stateClass: "is-loading" | "is-error" | "is-remote" | "is-ready" | "is-empty";
-  readonly text: string;
-}
-
-// 按 6072e9be6 恢复（LP-0586）：旧位置 assets/harness/features/conversation/user-message-nav.js:1084-1105
-export function resolveNavPreviewReplyView({
-  loading,
-  errorText,
-  loaded,
-  replyPreview,
-}: {
-  readonly loading: boolean;
-  readonly errorText: string;
-  readonly loaded: boolean;
-  readonly replyPreview: string;
-}): NavPreviewReplyView {
-  if (loading) return { stateClass: "is-loading", text: "正在加载该轮历史…" };
-  if (errorText) return { stateClass: "is-error", text: errorText };
-  if (!loaded) return { stateClass: "is-remote", text: "点击加载并定位该轮历史" };
-  if (replyPreview) return { stateClass: "is-ready", text: replyPreview };
-  return { stateClass: "is-empty", text: "暂无回复" };
+function NavPreviewAttachmentsRow({ attachments, hasTextAbove }: { readonly attachments: NavPreviewAttachmentsView; readonly hasTextAbove: boolean }) {
+  if (attachments.visibleThumbs.length === 0 && attachments.visibleChips.length === 0) return null;
+  return (
+    <div data-role="user-msg-nav-artifacts" className={cn("flex min-w-0 flex-nowrap items-center gap-1", hasTextAbove ? "mt-1.5" : "mt-[2px]")}>
+      {attachments.visibleThumbs.map((thumb, idx) => (
+        <span
+          key={`${thumb.id ?? thumb.url}:${idx}`}
+          data-role="user-msg-nav-thumb"
+          title={thumb.alt || ""}
+          className="relative h-[20px] w-[20px] shrink-0 overflow-hidden rounded-[4px] border border-line bg-side"
+        >
+          <img src={thumb.url} alt={thumb.alt || "图片预览"} className="block h-full w-full object-cover" />
+          {thumb.kind === "video" ? (
+            <span
+              data-role="user-msg-nav-video-badge"
+              aria-hidden="true"
+              className="absolute right-[1px] bottom-[1px] inline-grid h-[10px] w-[10px] place-items-center rounded-full bg-black/72 text-white"
+            >
+              <svg width="6" height="6" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
+                <path d="M3 2.2v7.6L10 6 3 2.2z" />
+              </svg>
+            </span>
+          ) : null}
+        </span>
+      ))}
+      {attachments.visibleChips.map((chip, idx) => (
+        <span
+          key={`${chip.label}:${idx}`}
+          title={chip.label}
+          className={cn(
+            "user-msg-nav-artifact-chip inline-flex h-[20px] min-w-0 flex-[0_1_auto] items-center truncate rounded-[4px] border border-line bg-side px-1.5 text-[10px] leading-[18px] text-fg-secondary",
+            attachments.chipMaxWidthClass,
+          )}
+        >
+          {chip.label}
+        </span>
+      ))}
+      {attachments.overflowCount > 0 ? (
+        <span
+          data-role="user-msg-nav-artifacts-overflow"
+          className="inline-grid h-[20px] min-w-[20px] shrink-0 place-items-center rounded-[4px] border border-line bg-side px-1 text-[10px] font-medium tabular-nums text-fg-secondary"
+        >
+          +{attachments.overflowCount}
+        </span>
+      ) : null}
+    </div>
+  );
 }
 
 export function NavPreviewBubble({
@@ -161,32 +253,29 @@ export function NavPreviewBubble({
   canBookmark,
   topOffsetPx,
   loading,
-  errorText,
   bookmarkBtnRef,
   onToggleBookmark,
   onJump,
-  onRetryRemote,
   onKeyDown,
   onMouseEnter,
   onMouseLeave,
 }: PreviewBubbleProps) {
-  const visibleArtifacts = entry.artifacts.slice(0, 2);
-  const overflowArtifacts = Math.max(0, entry.artifacts.length - visibleArtifacts.length);
   const effectiveCanBookmark = canBookmark !== undefined ? canBookmark : Boolean(entry.bookmarkKey);
   const bookmarkTitle = resolveNavPreviewBookmarkCopy(effectiveCanBookmark, bookmarked);
-  const replyView = resolveNavPreviewReplyView({
-    loading,
-    errorText,
-    loaded: entry.loaded,
-    replyPreview: entry.replyPreview,
-  });
-  const replyStateClass = replyView.stateClass;
+  const previewState: NavPreviewContentState = entry.previewState ?? "ready";
+  const attachments = resolveNavPreviewAttachments(entry.mediaThumbs, entry.artifacts);
+  const trimmedText = typeof entry.userPreview === "string" ? entry.userPreview.trim() : "";
+  const isFallbackText = entry.isFallbackPreview === true || isFallbackNavPreviewText(trimmedText);
+  // 用户要求（OPT-035）：有可用缩略图且用户无正文输入时，隐藏 [图片附件]/[视频附件] 占位文字，仅展示 20×20 缩略图。
+  const showBodyText = previewState === "unavailable" || (Boolean(trimmedText) && !(attachments.visibleThumbs.length > 0 && isFallbackText));
+  const displayText = previewState === "unavailable" ? "预览暂不可用" : trimmedText;
+  const useSubtleText = previewState === "unavailable" || isFallbackText;
 
   return (
     <div
       data-role="user-msg-nav-preview"
       data-entry-id={entry.id}
-      data-reply-state={replyStateClass}
+      data-preview-state={previewState}
       role="region"
       aria-label="用户消息预览"
       onKeyDown={onKeyDown}
@@ -198,7 +287,8 @@ export function NavPreviewBubble({
         "text-[length:var(--control-font-size-sm,12px)] text-fg",
       )}
     >
-      <div className="mb-1 flex items-center justify-between gap-2">
+      {/* 用户要求（OPT-035）：保留顶部 #N 跳转定位与 24×24px 书签按钮，无论是否已加载均统一文案为「跳转定位」；去除底部 AI 回复与红字重试区。 */}
+      <div className="mb-[5px] flex items-center justify-between gap-2">
         <button
           type="button"
           onClick={event => {
@@ -208,7 +298,7 @@ export function NavPreviewBubble({
           className="elves-focus-ring inline-flex min-w-0 cursor-pointer items-center gap-1 rounded-[4px] border-0 bg-transparent p-0 text-left font-medium text-fg hover:text-accent-text"
         >
           <span className="shrink-0 tabular-nums text-muted">#{entry.ordinal}</span>
-          <span className="truncate">{entry.loaded ? "跳转定位" : "点击加载并定位"}</span>
+          <span className="truncate">跳转定位</span>
         </button>
         <button
           ref={bookmarkBtnRef}
@@ -225,7 +315,7 @@ export function NavPreviewBubble({
             if (effectiveCanBookmark && entry.bookmarkKey) onToggleBookmark(entry.bookmarkKey);
           }}
           className={cn(
-            "elves-focus-ring inline-grid h-6 w-6 shrink-0 cursor-pointer place-items-center rounded-[6px] border-0 bg-transparent hover:bg-hover disabled:cursor-not-allowed disabled:opacity-40",
+            "elves-focus-ring inline-grid h-[24px] w-[24px] shrink-0 cursor-pointer place-items-center rounded-[6px] border-0 bg-transparent hover:bg-hover disabled:cursor-not-allowed disabled:opacity-40",
             bookmarked ? "is-bookmarked text-accent-text" : "text-muted hover:text-fg",
           )}
         >
@@ -234,58 +324,43 @@ export function NavPreviewBubble({
         </button>
       </div>
 
-      <p className="m-0 line-clamp-3 break-words text-[length:var(--control-font-size-sm,12px)] leading-[1.45] text-fg">{entry.userPreview}</p>
-
-      {visibleArtifacts.length > 0 ? (
-        <div data-role="user-msg-nav-artifacts" className="mt-1.5 flex flex-wrap items-center gap-1">
-          {visibleArtifacts.map((chip, idx) => (
-            <span
-              key={`${chip.label}:${idx}`}
-              className="user-msg-nav-artifact-chip inline-flex max-w-[110px] truncate rounded-[4px] border border-line bg-side px-1.5 py-0.5 text-[0.71429rem] text-fg-secondary"
-            >
-              {chip.label}
-            </span>
-          ))}
-          {overflowArtifacts > 0 ? (
-            <span data-role="user-msg-nav-artifacts-overflow" className="text-[0.71429rem] tabular-nums text-muted">
-              +{overflowArtifacts}
-            </span>
-          ) : null}
+      {previewState === "loading" ? (
+        <div
+          data-role="user-msg-nav-skeleton"
+          role="status"
+          aria-label="正在加载预览"
+          className="flex animate-pulse flex-col gap-1.5 py-[3px] pb-[2px] motion-reduce:animate-none"
+        >
+          <div data-role="user-msg-nav-skeleton-bar" className="h-[10px] w-full rounded-[4px] bg-fg/10" />
+          <div data-role="user-msg-nav-skeleton-bar" className="h-[10px] w-[82%] rounded-[4px] bg-fg/10" />
         </div>
-      ) : null}
-
-      <div
-        data-role="user-msg-nav-reply"
-        className={cn(
-          "mt-1.5 border-t border-line/70 pt-1.5 text-[length:var(--menu-description-font-size,11px)] leading-[1.4]",
-          replyStateClass,
-          errorText ? "text-danger-text" : "text-muted",
-        )}
-      >
-        {replyView.stateClass === "is-error" ? (
-          <div className="flex items-center justify-between gap-2">
-            <span className="min-w-0 flex-1 break-words">{replyView.text}</span>
-            {/* 按 6072e9be6 恢复（LP-0587）：旧位置 assets/harness/features/conversation/user-message-nav.js:2233 */}
-            <Button
-              variant="text"
-              size="sm"
-              compact
-              data-role="user-msg-nav-retry-jump"
-              aria-label="重试加载目标消息"
-              onClick={event => {
-                event.stopPropagation();
-                onRetryRemote(entry);
-              }}
+      ) : (
+        <>
+          {showBodyText ? (
+            <p
+              data-role="user-msg-nav-preview-text"
+              className={cn(
+                "m-0 line-clamp-3 break-words text-[length:var(--control-font-size-sm,12px)] leading-[1.45]",
+                useSubtleText ? "text-muted" : "text-fg",
+              )}
             >
-              重试
-            </Button>
-          </div>
-        ) : replyView.stateClass === "is-ready" ? (
-          <p className="m-0 line-clamp-2 break-words">{replyView.text}</p>
-        ) : (
-          <span>{replyView.text}</span>
-        )}
-      </div>
+              {displayText}
+            </p>
+          ) : null}
+
+          {previewState === "ready" ? <NavPreviewAttachmentsRow attachments={attachments} hasTextAbove={showBodyText} /> : null}
+
+          {loading ? (
+            <div data-role="user-msg-nav-loading" className="mt-[7px] inline-flex items-center gap-1.5 text-[11px] text-muted">
+              <span
+                aria-hidden="true"
+                className="h-[11px] w-[11px] shrink-0 animate-spin rounded-full border-[1.5px] border-muted/30 border-t-muted motion-reduce:animate-none"
+              />
+              <span>正在加载该轮历史…</span>
+            </div>
+          ) : null}
+        </>
+      )}
     </div>
   );
 }

@@ -811,7 +811,6 @@ function SceneNavRail() {
   const [ownerScope, setOwnerScope] = useState("scope-A");
   const [threadId, setThreadId] = useState("thread-nav-1");
   const [count, setCount] = useState(6);
-  const [syncError, setSyncError] = useState<string | null>(null);
   const [jumpMode, setJumpMode] = useState<"ok" | "not_found" | "503" | "hang">("ok");
   const [activeId, setActiveId] = useState<string>("u-3");
   const [logs, setLogs] = useState<{
@@ -820,14 +819,12 @@ function SceneNavRail() {
     remoteJumps: Array<{ id: string; aborted: boolean }>;
     virtualScrolls: string[];
     notices: Array<{ msg: string; isError: boolean }>;
-    retries: number;
   }>({
     beforeScroll: 0,
     localJumps: [],
     remoteJumps: [],
     virtualScrolls: [],
     notices: [],
-    retries: 0,
   });
 
   const remoteEntries = useMemo(() => {
@@ -843,19 +840,42 @@ function SceneNavRail() {
         userPreview: \`第 \${ord} 条用户提问内容\`,
         replyPreview: ord === 3 ? "" : \`第 \${ord} 条助手回复摘要\`,
         loaded: !isRemote,
+        mediaThumbs:
+          ord === 4
+            ? [
+                { id: "m-img-1", kind: "image" as const, url: TINY_PNG, alt: "截图 1" },
+                { id: "m-vid-2", kind: "video" as const, url: TINY_PNG, alt: "录屏 2" },
+                { id: "m-img-3", kind: "image" as const, url: TINY_PNG, alt: "截图 3" },
+              ]
+            : [],
         artifacts:
           ord === 4
             ? [
                 { label: "ConversationPane.tsx", kind: "file" as const },
                 { label: "ApprovalDock.tsx", kind: "file" as const },
                 { label: "GoalBannerCard.tsx", kind: "file" as const },
-                { label: "MediaLightbox.tsx", kind: "file" as const },
               ]
             : [],
         bookmarkKey: \`bm-\${ord}\`,
       };
     });
   }, [count]);
+
+  const virtualPane = useMemo(
+    () => createConversationPaneIdentity({ paneId: "nav-virtual-main", paneKind: "main", threadId: "thread-nav-virtual", backend: "codex" }),
+    [],
+  );
+  const virtualItems = useMemo(
+    () =>
+      Array.from({ length: 60 }, (_, idx) => ({
+        id: \`vmsg-\${idx}\`,
+        turnId: \`vturn-\${Math.floor(idx / 2)}\`,
+        role: idx % 2 === 0 ? ("user" as const) : ("assistant" as const),
+        text: \`虚拟定位消息 #\${idx + 1}：用于验证屏外卸载消息通过左侧刻度与顶栏跳转定位真实滚回并高亮。\`,
+        createdAtMs: BASE_TS + idx * 1000,
+      })),
+    [],
+  );
 
   const abortTrackersRef = useRef<Array<{ id: string; signal: AbortSignal }>>([]);
 
@@ -866,7 +886,6 @@ function SceneNavRail() {
       setOwnerScope,
       setThreadId,
       setCount,
-      setSyncError,
       setJumpMode,
       setActiveId,
       getLogs: () => logs,
@@ -876,62 +895,71 @@ function SceneNavRail() {
   }, [logs]);
 
   return (
-    <div style={{ display: "flex", gap: 24, alignItems: "flex-start" }}>
-      <div id="nav-rail-host" style={{ position: "relative", width: 320, height: 420, paddingLeft: 12 }}>
-        <UserMessageNavRail
-          items={[]}
-          remoteEntries={remoteEntries}
-          leftGutterPx={leftGutterPx}
-          isDesktopMain={isDesktopMain}
-          ownerScope={ownerScope}
-          threadId={threadId}
-          activeMessageId={activeId}
-          hoverDelayMs={150}
-          storage={storage}
-          syncErrorMessage={syncError}
-          onRetrySync={() => setLogs(prev => ({ ...prev, retries: prev.retries + 1 }))}
-          onBeforeScrollNavigate={() => setLogs(prev => ({ ...prev, beforeScroll: prev.beforeScroll + 1 }))}
-          onJumpToMessage={messageId => {
-            setActiveId(messageId);
-            setLogs(prev => ({ ...prev, localJumps: [...prev.localJumps, messageId] }));
-          }}
-          onScrollToVirtualTurn={entry => {
-            setLogs(prev => ({ ...prev, virtualScrolls: [...prev.virtualScrolls, entry.id] }));
-          }}
-          onJumpToRemoteTurn={(entry, { signal }) => {
-            const record = { id: entry.id, signal };
-            abortTrackersRef.current.push(record);
-            setLogs(prev => ({ ...prev, remoteJumps: [...prev.remoteJumps, { id: entry.id, aborted: signal.aborted }] }));
-            if (jumpMode === "hang") {
-              return new Promise(resolve => {
-                signal.addEventListener("abort", () => resolve({ ok: false, reason: "aborted" }), { once: true });
-              });
-            }
-            if (jumpMode === "not_found") {
-              return Promise.resolve({ ok: false, reason: "not_found_or_unavailable" });
-            }
-            if (jumpMode === "503") {
-              return Promise.resolve({
-                ok: false,
-                code: 503,
-                errorCode: "sessionStoreSyncing",
-                message: "会话存储正在同步，请稍后重试。",
-              });
-            }
-            return Promise.resolve({ ok: true, turnId: entry.turnId, messageId: \`u-\${entry.ordinal}\` });
-          }}
-          onNotice={(msg, isError) => {
-            setLogs(prev => ({ ...prev, notices: [...prev.notices, { msg, isError: Boolean(isError) }] }));
-          }}
-        />
+    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      <div style={{ display: "flex", gap: 24, alignItems: "flex-start" }}>
+        <div id="nav-rail-host" style={{ position: "relative", width: 320, height: 420, paddingLeft: 12 }}>
+          <UserMessageNavRail
+            items={[]}
+            remoteEntries={remoteEntries}
+            leftGutterPx={leftGutterPx}
+            isDesktopMain={isDesktopMain}
+            ownerScope={ownerScope}
+            threadId={threadId}
+            activeMessageId={activeId}
+            hoverDelayMs={150}
+            storage={storage}
+            onBeforeScrollNavigate={() => setLogs(prev => ({ ...prev, beforeScroll: prev.beforeScroll + 1 }))}
+            onJumpToMessage={messageId => {
+              setActiveId(messageId);
+              setLogs(prev => ({ ...prev, localJumps: [...prev.localJumps, messageId] }));
+            }}
+            onScrollToVirtualTurn={entry => {
+              setLogs(prev => ({ ...prev, virtualScrolls: [...prev.virtualScrolls, entry.id] }));
+            }}
+            onJumpToRemoteTurn={(entry, { signal }) => {
+              const record = { id: entry.id, signal };
+              abortTrackersRef.current.push(record);
+              setLogs(prev => ({ ...prev, remoteJumps: [...prev.remoteJumps, { id: entry.id, aborted: signal.aborted }] }));
+              if (jumpMode === "hang") {
+                return new Promise(resolve => {
+                  signal.addEventListener("abort", () => resolve({ ok: false, reason: "aborted" }), { once: true });
+                });
+              }
+              if (jumpMode === "not_found") {
+                return Promise.resolve({ ok: false, reason: "not_found_or_unavailable" });
+              }
+              if (jumpMode === "503") {
+                return Promise.resolve({
+                  ok: false,
+                  code: 503,
+                  errorCode: "sessionStoreSyncing",
+                  message: "会话存储正在同步，请稍后重试。",
+                });
+              }
+              return Promise.resolve({ ok: true, turnId: entry.turnId, messageId: \`u-\${entry.ordinal}\` });
+            }}
+          />
+        </div>
+
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <input id="nav-block-input" type="text" defaultValue="输入框避让" />
+          <div className="workspace-reader">
+            <button id="nav-block-reader-btn" type="button">右侧阅读器按钮</button>
+          </div>
+          <button id="nav-normal-focus-btn" type="button">普通焦点按钮</button>
+        </div>
       </div>
 
-      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-        <input id="nav-block-input" type="text" defaultValue="输入框避让" />
-        <div className="workspace-reader">
-          <button id="nav-block-reader-btn" type="button">右侧阅读器按钮</button>
-        </div>
-        <button id="nav-normal-focus-btn" type="button">普通焦点按钮</button>
+      <div id="nav-virtual-pane-host" style={{ width: 1120, height: 340, display: "flex", border: "1px solid var(--line)" }}>
+        <ConversationPane
+          pane={virtualPane}
+          items={virtualItems}
+          windowMode="live_tail"
+          connected
+          isMobileViewport={false}
+          isAndroidContainer={false}
+          showUserMessageNavRail
+        />
       </div>
     </div>
   );
@@ -4006,76 +4034,152 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
       assert.equal(afterOfflineTick.codexDetailsStillOpen, true, "重渲染与状态变化不得折叠用户已展开的 <details>");
     });
 
-    /* ==================== 7. UserMessageNavRail 全量 20 项视图与交互行为 ==================== */
-    await t.test("7. UserMessageNavRail 门槛、300ms 钳位波浪、书签隔离、产出芯片、远端 AbortSignal/503 重试、拖扫与键盘避让", async () => {
-      await switchScene("nav-rail", '[data-role="user-message-nav-rail"]');
+    /* ==================== 7. UserMessageNavRail 全量视图与 OPT-035 交互行为 ==================== */
+    await t.test("7. UserMessageNavRail 门槛、300ms 钳位、20px 单行缩略图+芯片、书签保色、虚拟屏外定位与静默中止", async () => {
+      await switchScene("nav-rail", '#nav-rail-host [data-role="user-message-nav-rail"]');
 
       // 门槛：3 条隐藏、47px 隐藏、非桌面隐藏
       await cdp.eval(`window.__sceneNav.setCount(3)`);
-      await waitForPageCondition(cdp, `!document.querySelector('[data-role="user-message-nav-rail"]')`, { timeoutMs: 2000 });
+      await waitForPageCondition(cdp, `!document.querySelector('#nav-rail-host [data-role="user-message-nav-rail"]')`, { timeoutMs: 2000 });
       await cdp.eval(`window.__sceneNav.setCount(6); window.__sceneNav.setLeftGutterPx(47)`);
-      await waitForPageCondition(cdp, `!document.querySelector('[data-role="user-message-nav-rail"]')`, { timeoutMs: 2000 });
+      await waitForPageCondition(cdp, `!document.querySelector('#nav-rail-host [data-role="user-message-nav-rail"]')`, { timeoutMs: 2000 });
       await cdp.eval(`window.__sceneNav.setLeftGutterPx(64); window.__sceneNav.setIsDesktopMain(false)`);
-      await waitForPageCondition(cdp, `!document.querySelector('[data-role="user-message-nav-rail"]')`, { timeoutMs: 2000 });
+      await waitForPageCondition(cdp, `!document.querySelector('#nav-rail-host [data-role="user-message-nav-rail"]')`, { timeoutMs: 2000 });
       await cdp.eval(`window.__sceneNav.setIsDesktopMain(true)`);
-      await waitForPageCondition(cdp, `Boolean(document.querySelector('[data-role="user-message-nav-rail"]'))`, { timeoutMs: 2000 });
+      await waitForPageCondition(cdp, `Boolean(document.querySelector('#nav-rail-host [data-role="user-message-nav-rail"]'))`, { timeoutMs: 2000 });
 
-      // 强制 >=300ms 延迟（尽管传入 hoverDelayMs=150）+ 邻项波浪梯度 0/1/2/3 + 产出芯片 2 枚 + +2 + 0ms 连续切项
+      // 强制 >=300ms 延迟（尽管传入 hoverDelayMs=150）+ 邻项波浪梯度 0/1/2/3 + 图文文件混排单行 20×20 缩略图与 20px 文件芯片
       await cdp.eval(`(() => {
-        const tick3 = document.querySelectorAll('[data-role="user-msg-nav-tick"]')[3];
+        const tick3 = document.querySelectorAll('#nav-rail-host [data-role="user-msg-nav-tick"]')[3];
         tick3.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
       })()`);
       const waveImmediate = await cdp.eval(`(() => {
-        const ticks = Array.from(document.querySelectorAll('[data-role="user-msg-nav-tick"]'));
+        const ticks = Array.from(document.querySelectorAll('#nav-rail-host [data-role="user-msg-nav-tick"]'));
         return {
           proximities: ticks.map(t => t.getAttribute('data-proximity')),
-          previewEarly: Boolean(document.querySelector('[data-role="user-msg-nav-preview"]')),
+          previewEarly: Boolean(document.querySelector('#nav-rail-host [data-role="user-msg-nav-preview"]')),
         };
       })()`);
       assert.deepEqual(waveImmediate.proximities, ["3", "2", "1", "0", "1", "2"], "移入刻度 3 必须立即呈现邻项波浪梯度 0/1/2/3");
       assert.equal(waveImmediate.previewEarly, false, "悬停刚进入时不得提前弹出预览卡");
 
       await new Promise(r => setTimeout(r, 180));
-      const stillClosedAt180 = await cdp.eval(`!document.querySelector('[data-role="user-msg-nav-preview"]')`);
+      const stillClosedAt180 = await cdp.eval(`!document.querySelector('#nav-rail-host [data-role="user-msg-nav-preview"]')`);
       assert.equal(stillClosedAt180, true, "即便传入 hoverDelayMs=150，180ms 内仍必须钳位至 >=300ms 禁止提前弹出");
 
-      await waitForPageCondition(cdp, `Boolean(document.querySelector('[data-role="user-msg-nav-preview"]'))`, { timeoutMs: 1000 });
+      await waitForPageCondition(cdp, `Boolean(document.querySelector('#nav-rail-host [data-role="user-msg-nav-preview"]'))`, { timeoutMs: 1000 });
       const previewCheck = await cdp.eval(`(() => {
-        const card = document.querySelector('[data-role="user-msg-nav-preview"]');
-        const chips = Array.from(card.querySelectorAll('.user-msg-nav-artifact-chip')).map(el => el.textContent.trim());
-        const overflow = card.querySelector('[data-role="user-msg-nav-artifacts-overflow"]')?.textContent.trim() || '';
-        const tick2 = document.querySelectorAll('[data-role="user-msg-nav-tick"]')[2];
+        const card = document.querySelector('#nav-rail-host [data-role="user-msg-nav-preview"]');
+        const row = card.querySelector('[data-role="user-msg-nav-artifacts"]');
+        const thumbs = Array.from(card.querySelectorAll('[data-role="user-msg-nav-thumb"]'));
+        const chips = Array.from(card.querySelectorAll('.user-msg-nav-artifact-chip'));
+        const overflow = card.querySelector('[data-role="user-msg-nav-artifacts-overflow"]');
+        const allItems = [...thumbs, ...chips, ...(overflow ? [overflow] : [])];
+        const rects = allItems.map(el => {
+          const r = el.getBoundingClientRect();
+          return { w: el.offsetWidth, h: el.offsetHeight, top: Math.round(r.top) };
+        });
+        const jumpText = card.querySelector('button')?.textContent?.trim() || '';
+        const hasReplySection = Boolean(card.querySelector('[data-role="user-msg-nav-reply"]'));
+        const hasVideoBadge = Boolean(card.querySelector('[data-role="user-msg-nav-video-badge"]'));
+        const tick2 = document.querySelectorAll('#nav-rail-host [data-role="user-msg-nav-tick"]')[2];
         tick2.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
-        return { chips, overflow };
+        return {
+          jumpText,
+          hasReplySection,
+          hasVideoBadge,
+          thumbCount: thumbs.length,
+          chipCount: chips.length,
+          overflowText: overflow?.textContent?.trim() || '',
+          rowWrap: row ? getComputedStyle(row).flexWrap : '',
+          rects,
+        };
       })()`);
-      assert.equal(previewCheck.chips.length, 2, "预览卡产出芯片最多显示 2 枚");
-      assert.equal(previewCheck.overflow, "+2", "超出 2 枚的产出必须折叠为 +2");
-      await waitForPageCondition(cdp, `document.querySelector('[data-role="user-msg-nav-preview"]')?.textContent.includes('暂无回复')`, { timeoutMs: 500 });
+      assert.match(previewCheck.jumpText, /#4\s*跳转定位/, "顶栏按钮文案必须为 #4 跳转定位");
+      assert.equal(previewCheck.hasReplySection, false, "OPT-035：预览卡不得渲染底部 AI 回复区");
+      assert.equal(previewCheck.hasVideoBadge, true, "视频缩略图必须带右下角播放角标");
+      assert.equal(previewCheck.thumbCount, 2, "混排模式最多展示 2 张缩略图");
+      assert.equal(previewCheck.chipCount, 1, "混排模式最多展示 1 个文件芯片");
+      assert.equal(previewCheck.overflowText, "+3", "混排剩余（1 图 + 2 文件）必须合并为 +3");
+      assert.equal(previewCheck.rowWrap, "nowrap", "附件栏必须严格单行 flex-nowrap");
+      assert.equal(previewCheck.rects[0].w, 20, "缩略图计算宽度必须为 20px");
+      assert.equal(previewCheck.rects[0].h, 20, "缩略图计算高度必须为 20px");
+      assert.equal(previewCheck.rects[2].h, 20, "文件芯片计算高度必须为 20px");
+      const firstTop = previewCheck.rects[0].top;
+      assert.ok(
+        previewCheck.rects.every(r => Math.abs(r.top - firstTop) <= 2),
+        "缩略图、文件芯片与 +N 必须严格同行不折行",
+      );
 
-      // 书签：点击不冒泡不触发跳转、持久化、切会话隔离、切回自动恢复
-      await cdp.eval(`document.querySelector('[data-role="user-msg-nav-bookmark-toggle"]').click()`);
-      const bmAfterClick = await cdp.eval(`(() => ({
-        pressed: document.querySelector('[data-role="user-msg-nav-bookmark-toggle"]')?.getAttribute('aria-pressed'),
-        tickMarked: document.querySelectorAll('[data-role="user-msg-nav-tick"]')[2]?.getAttribute('data-bookmarked'),
-        localJumps: window.__sceneNav.getLogs().localJumps.length,
-      }))()`);
+      // 0ms 连续切项到 #3：同样无底部 AI 回复与「暂无回复」
+      await waitForPageCondition(
+        cdp,
+        `document.querySelector('#nav-rail-host [data-role="user-msg-nav-preview"]')?.getAttribute('data-entry-id') === 'nav-3'`,
+        { timeoutMs: 500 },
+      );
+      const card3Text = await cdp.eval(`document.querySelector('#nav-rail-host [data-role="user-msg-nav-preview"]')?.textContent || ''`);
+      assert.equal(card3Text.includes("暂无回复"), false, "OPT-035：不得再显示「暂无回复」");
+
+      // 书签：点击不冒泡不触发跳转、悬停/邻近全阶梯保持主题蓝且宽 >=16px、持久化、切会话隔离、切回恢复
+      await cdp.eval(`document.querySelector('#nav-rail-host [data-role="user-msg-nav-bookmark-toggle"]').click()`);
+      const bmAfterClick = await cdp.eval(`(() => {
+        const tick2 = document.querySelectorAll('#nav-rail-host [data-role="user-msg-nav-tick"]')[2];
+        const bar2 = tick2.querySelector('span');
+        return {
+          pressed: document.querySelector('#nav-rail-host [data-role="user-msg-nav-bookmark-toggle"]')?.getAttribute('aria-pressed'),
+          tickMarked: tick2.getAttribute('data-bookmarked'),
+          localJumps: window.__sceneNav.getLogs().localJumps.length,
+          p0Bg: getComputedStyle(bar2).backgroundColor,
+          p0HasAccentClass: bar2.className.includes('bg-accent-solid'),
+          p0Width: Math.round(bar2.getBoundingClientRect().width),
+        };
+      })()`);
       assert.equal(bmAfterClick.pressed, "true");
       assert.equal(bmAfterClick.tickMarked, "true");
       assert.equal(bmAfterClick.localJumps, 0, "点击书签按钮必须阻断冒泡、不得误触发消息跳转");
+      assert.equal(bmAfterClick.p0HasAccentClass, true, "OPT-035：已加书签刻度在焦点悬停态(p0)必须保持 bg-accent-solid");
+
+      // 移到邻近刻度 #2(p1) 和 #1(p2)：书签刻度 #3 仍保持主题蓝且不窄于 16px
+      const bmProximityCheck = await cdp.eval(`(() => {
+        const ticks = document.querySelectorAll('#nav-rail-host [data-role="user-msg-nav-tick"]');
+        const bar2 = ticks[2].querySelector('span');
+        ticks[1].dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+        return { p1Class: bar2.className, p1Bg: getComputedStyle(bar2).backgroundColor };
+      })()`);
+      await waitForPageCondition(
+        cdp,
+        `document.querySelectorAll('#nav-rail-host [data-role="user-msg-nav-tick"]')[2]?.getAttribute('data-proximity') === '1'`,
+        { timeoutMs: 500 },
+      );
+      const bmP1After = await cdp.eval(`(() => {
+        const bar2 = document.querySelectorAll('#nav-rail-host [data-role="user-msg-nav-tick"]')[2].querySelector('span');
+        return { cls: bar2.className, bg: getComputedStyle(bar2).backgroundColor, hasAccent: bar2.className.includes('bg-accent-solid') };
+      })()`);
+      assert.equal(bmP1After.hasAccent, true, "OPT-035：已加书签刻度在邻近态(p1)必须保持 bg-accent-solid");
+      assert.equal(bmP1After.bg, bmAfterClick.p0Bg, "OPT-035：书签刻度在 p0 与 p1 计算背景色必须完全一致");
+      assert.ok(bmProximityCheck.p1Bg.length > 0);
 
       await cdp.eval(`window.__sceneNav.setThreadId("thread-nav-other")`);
-      await waitForPageCondition(cdp, `document.querySelectorAll('[data-role="user-msg-nav-tick"]')[2]?.getAttribute('data-bookmarked') === 'false'`, {
-        timeoutMs: 2000,
-      });
+      await waitForPageCondition(
+        cdp,
+        `document.querySelectorAll('#nav-rail-host [data-role="user-msg-nav-tick"]')[2]?.getAttribute('data-bookmarked') === 'false'`,
+        {
+          timeoutMs: 2000,
+        },
+      );
       await cdp.eval(`window.__sceneNav.setThreadId("thread-nav-1")`);
-      await waitForPageCondition(cdp, `document.querySelectorAll('[data-role="user-msg-nav-tick"]')[2]?.getAttribute('data-bookmarked') === 'true'`, {
-        timeoutMs: 2000,
-      });
+      await waitForPageCondition(
+        cdp,
+        `document.querySelectorAll('#nav-rail-host [data-role="user-msg-nav-tick"]')[2]?.getAttribute('data-bookmarked') === 'true'`,
+        {
+          timeoutMs: 2000,
+        },
+      );
 
-      // 远端补载 AbortSignal 抢占 + 内部码转译不暴露 + 503 同步重试条
+      // 远端补载 AbortSignal 抢占 + not_found 完全静默中止（无红字、无重试按钮、不弹 Toast、无同步警告卡）
       await cdp.eval(`window.__sceneNav.setJumpMode("hang")`);
       await cdp.eval(`(() => {
-        const ticks = document.querySelectorAll('[data-role="user-msg-nav-tick"]');
+        const ticks = document.querySelectorAll('#nav-rail-host [data-role="user-msg-nav-tick"]');
         ticks[0].click();
         ticks[1].click();
       })()`);
@@ -4086,25 +4190,63 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
 
       await cdp.eval(`window.__sceneNav.setJumpMode("not_found")`);
       await cdp.eval(`(() => {
-        const tick0 = document.querySelectorAll('[data-role="user-msg-nav-tick"]')[0];
+        const tick0 = document.querySelectorAll('#nav-rail-host [data-role="user-msg-nav-tick"]')[0];
         tick0.focus();
         tick0.click();
       })()`);
-      await waitForPageCondition(cdp, `Boolean(document.querySelector('[data-role="user-msg-nav-preview"] .is-error'))`, { timeoutMs: 2000 });
-      const errorText = await cdp.eval(`document.querySelector('[data-role="user-msg-nav-preview"] .is-error').textContent`);
-      assert.equal(errorText.includes("not_found_or_unavailable"), false, "ARCH-R02：绝不得向用户暴露 not_found_or_unavailable 等内部错误码");
+      await waitForPageCondition(cdp, `!document.querySelector('#nav-rail-host [data-role="user-msg-nav-loading"]')`, { timeoutMs: 2000 });
+      const silentCheck = await cdp.eval(`(() => ({
+        hasErrorEl: Boolean(document.querySelector('#nav-rail-host .is-error, #nav-rail-host [data-role="user-msg-nav-retry-jump"]')),
+        hasSyncNotice: Boolean(document.querySelector('#nav-rail-host [data-role="user-msg-nav-sync-notice"], #nav-rail-host [data-sync-error="true"]')),
+        noticeCount: window.__sceneNav.getLogs().notices.length,
+        previewJumpText: document.querySelector('#nav-rail-host [data-role="user-msg-nav-preview"] button')?.textContent?.trim() || '',
+      }))()`);
+      assert.equal(silentCheck.hasErrorEl, false, "OPT-035：远端补载失败必须完全静默中止，不得渲染错误区或重试按钮");
+      assert.equal(silentCheck.hasSyncNotice, false, "OPT-035：不得渲染轨道下方同步警告卡");
+      assert.equal(silentCheck.noticeCount, 0, "OPT-035：远端补载失败不得弹报错 Toast");
+      assert.match(silentCheck.previewJumpText, /#1\s*跳转定位/, "未加载远端条目顶栏文案同样统一为 #1 跳转定位");
 
-      await cdp.eval(`window.__sceneNav.setSyncError("会话索引正在同步，请稍后重试。")`);
-      await waitForPageCondition(cdp, `Boolean(document.querySelector('[data-role="user-message-nav-rail"][data-sync-error="true"] button'))`, {
+      // 缺陷 1 实机级 DOM 验收：在真实虚拟化 ConversationPane 中滚到底部卸载 #1，点击左侧 #1 刻度及顶栏「跳转定位」均能真实滚回并高亮
+      await waitForPageCondition(cdp, `document.querySelectorAll('#nav-virtual-pane-host [data-role="user-msg-nav-tick"]').length === 30`, { timeoutMs: 3000 });
+      await cdp.eval(`(() => {
+        const log = document.querySelector('#nav-virtual-pane-host [role="log"]');
+        log.scrollTop = log.scrollHeight;
+        log.dispatchEvent(new Event('scroll'));
+      })()`);
+      await waitForPageCondition(cdp, `!document.querySelector('#nav-virtual-pane-host [role="log"] [data-message-id="vmsg-0"]')`, { timeoutMs: 2000 });
+      // 模拟真实鼠标点按左侧 #1 刻度（pointerdown + pointerup）
+      await cdp.eval(`(() => {
+        const tick0 = document.querySelectorAll('#nav-virtual-pane-host [data-role="user-msg-nav-tick"]')[0];
+        const rect = tick0.getBoundingClientRect();
+        const opts = { bubbles: true, cancelable: true, button: 0, pointerId: 1, clientX: rect.left + 8, clientY: rect.top + 6 };
+        tick0.dispatchEvent(new PointerEvent('pointerdown', opts));
+        tick0.dispatchEvent(new PointerEvent('pointerup', opts));
+      })()`);
+      await waitForPageCondition(
+        cdp,
+        `Boolean(document.querySelector('#nav-virtual-pane-host [role="log"] [data-message-id="vmsg-0"]')?.closest('.user-msg-nav-flash') || document.querySelector('#nav-virtual-pane-host [role="log"] [data-message-id="vmsg-0"].user-msg-nav-flash'))`,
+        { timeoutMs: 2000 },
+      );
+
+      // 再次滚到底部卸载 #3（vmsg-4），再通过预览卡顶栏「#3 跳转定位」按钮滚回并高亮
+      await cdp.eval(`(() => {
+        const log = document.querySelector('#nav-virtual-pane-host [role="log"]');
+        log.scrollTop = log.scrollHeight;
+        log.dispatchEvent(new Event('scroll'));
+      })()`);
+      await waitForPageCondition(cdp, `!document.querySelector('#nav-virtual-pane-host [role="log"] [data-message-id="vmsg-4"]')`, { timeoutMs: 2000 });
+      await cdp.eval(`document.querySelectorAll('#nav-virtual-pane-host [data-role="user-msg-nav-tick"]')[2].focus()`);
+      await waitForPageCondition(cdp, `Boolean(document.querySelector('#nav-virtual-pane-host [data-role="user-msg-nav-preview"] button'))`, {
         timeoutMs: 2000,
       });
-      await cdp.eval(`document.querySelector('[data-role="user-message-nav-rail"][data-sync-error="true"] button').click()`);
-      const retryCount = await cdp.eval(`window.__sceneNav.getLogs().retries`);
-      assert.equal(retryCount, 1);
+      await cdp.eval(`document.querySelector('#nav-virtual-pane-host [data-role="user-msg-nav-preview"] button').click()`);
+      await waitForPageCondition(
+        cdp,
+        `Boolean(document.querySelector('#nav-virtual-pane-host [role="log"] [data-message-id="vmsg-4"]')?.closest('.user-msg-nav-flash') || document.querySelector('#nav-virtual-pane-host [role="log"] [data-message-id="vmsg-4"].user-msg-nav-flash'))`,
+        { timeoutMs: 2000 },
+      );
 
-      // 恢复目录并验证键盘避让（input / .workspace-reader 不消费 Alt+ArrowDown；普通区域先调 onBeforeScrollNavigate 再导航）
-      await cdp.eval(`window.__sceneNav.setSyncError(null)`);
-      await waitForPageCondition(cdp, `document.querySelectorAll('[data-role="user-msg-nav-tick"]').length === 6`, { timeoutMs: 2000 });
+      // 键盘避让（input / .workspace-reader 不消费 Alt+ArrowDown；普通区域先调 onBeforeScrollNavigate 再导航）
       const beforeNavLogs = await cdp.eval(`window.__sceneNav.getLogs()`);
       await cdp.eval(`(() => {
         const inp = document.getElementById('nav-block-input');
@@ -4127,16 +4269,16 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
       assert.ok(afterAllowed.beforeScroll > beforeNavLogs.beforeScroll, "Alt+ArrowDown 导航前必须先调用 onBeforeScrollNavigate");
 
       // 键盘刻度聚焦 → 等待预览卡挂载 → ArrowRight 移焦书签 → Escape 关闭并回焦刻度
-      await cdp.eval(`document.querySelectorAll('[data-role="user-msg-nav-tick"]')[3].focus()`);
-      await waitForPageCondition(cdp, `Boolean(document.querySelector('[data-role="user-msg-nav-bookmark-toggle"]'))`, { timeoutMs: 2000 });
+      await cdp.eval(`document.querySelectorAll('#nav-rail-host [data-role="user-msg-nav-tick"]')[3].focus()`);
+      await waitForPageCondition(cdp, `Boolean(document.querySelector('#nav-rail-host [data-role="user-msg-nav-bookmark-toggle"]'))`, { timeoutMs: 2000 });
       await cdp.eval(
-        `document.querySelectorAll('[data-role="user-msg-nav-tick"]')[3].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }))`,
+        `document.querySelectorAll('#nav-rail-host [data-role="user-msg-nav-tick"]')[3].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }))`,
       );
       const focusedBookmark = await cdp.eval(`document.activeElement?.getAttribute('data-role') === 'user-msg-nav-bookmark-toggle'`);
       assert.equal(focusedBookmark, true, "刻度按 ArrowRight 应将焦点移入预览卡书签按钮");
       await cdp.eval(`document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`);
-      await waitForPageCondition(cdp, `!document.querySelector('[data-role="user-msg-nav-preview"]')`, { timeoutMs: 2000 });
-      const returnedToTick = await cdp.eval(`document.activeElement === document.querySelectorAll('[data-role="user-msg-nav-tick"]')[3]`);
+      await waitForPageCondition(cdp, `!document.querySelector('#nav-rail-host [data-role="user-msg-nav-preview"]')`, { timeoutMs: 2000 });
+      const returnedToTick = await cdp.eval(`document.activeElement === document.querySelectorAll('#nav-rail-host [data-role="user-msg-nav-tick"]')[3]`);
       assert.equal(returnedToTick, true, "按 Escape 关闭预览卡应将焦点退回原刻度按钮");
     });
 

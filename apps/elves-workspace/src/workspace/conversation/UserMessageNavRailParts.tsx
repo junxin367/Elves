@@ -1,4 +1,4 @@
-import { Button, cn } from "@elves/ui";
+import { cn } from "@elves/ui";
 import {
   type Dispatch,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -14,7 +14,14 @@ import {
 } from "react";
 import { USER_MSG_NAV_MIN_GUTTER_PX, USER_MSG_NAV_TICK_STEP_PX, createBookmarkStore } from "../../protocol/conversation/user-message-nav";
 import { type TranscriptItem, type UserMessageNavEntry, extractUserMessageNavEntries, shouldShowUserMessageNavRail } from "./conversationModel";
-import { type NavRemoteEntry, type NavRemoteJumpResult, type ResolvedNavEntry, deriveItemArtifacts, isNavShortcutBlockedTarget } from "./UserMessageNavPreview";
+import {
+  type NavRemoteEntry,
+  type NavRemoteJumpResult,
+  type ResolvedNavEntry,
+  deriveItemArtifacts,
+  deriveItemMediaThumbs,
+  isNavShortcutBlockedTarget,
+} from "./UserMessageNavPreview";
 import {
   type NavTurnIndexResponseLike,
   type StableNavEntryGroup,
@@ -28,12 +35,51 @@ import {
   scheduleNavIdleTask,
 } from "./userMessageNavRailModel";
 
-const PROXIMITY_BAR_WIDTH_CLASS: Readonly<Record<number, string>> = {
-  0: "w-[26px] bg-fg",
-  1: "w-[20px] bg-fg/80",
-  2: "w-[14px] bg-muted/75",
-  3: "w-[10px] bg-muted/60",
+// 用户要求（OPT-035，对齐效果稿 .tick.bookmarked）：
+// 将悬停邻近阶梯宽度与非书签背景色彻底解耦——已加书签刻度在静止及 proximity 0/1/2/3 全状态始终保持主题蓝 bg-accent-solid，
+// 且宽度不低于静止态 16px（w-4：静止/p3/p2，w-[20px]：p1，w-[26px]：p0）；未加书签刻度维持原有灰度波浪阶梯。
+const PROXIMITY_WIDTH_CLASS: Readonly<Record<number, string>> = {
+  0: "w-[26px]",
+  1: "w-[20px]",
+  2: "w-[14px]",
+  3: "w-[10px]",
 };
+
+const PROXIMITY_BOOKMARKED_WIDTH_CLASS: Readonly<Record<number, string>> = {
+  0: "w-[26px]",
+  1: "w-[20px]",
+  2: "w-[16px]",
+  3: "w-[16px]",
+};
+
+const PROXIMITY_UNBOOKMARKED_BG_CLASS: Readonly<Record<number, string>> = {
+  0: "bg-fg",
+  1: "bg-fg/80",
+  2: "bg-muted/75",
+  3: "bg-muted/60",
+};
+
+export function resolveNavTickBarClassName({
+  isBookmarked,
+  isCurrent,
+  proximity,
+}: {
+  readonly isBookmarked: boolean;
+  readonly isCurrent: boolean;
+  readonly proximity: number | undefined;
+}): string {
+  if (isBookmarked) {
+    const widthClass = proximity !== undefined ? (PROXIMITY_BOOKMARKED_WIDTH_CLASS[proximity] ?? "w-[16px]") : "w-[16px]";
+    return cn(widthClass, "bg-accent-solid");
+  }
+  if (proximity !== undefined) {
+    const widthClass = PROXIMITY_WIDTH_CLASS[proximity];
+    const bgClass = PROXIMITY_UNBOOKMARKED_BG_CLASS[proximity];
+    if (widthClass && bgClass) return cn(widthClass, bgClass);
+  }
+  if (isCurrent) return "w-3.5 bg-fg";
+  return "w-[6px] bg-muted/45 group-hover:w-3.5 group-hover:bg-fg";
+}
 
 export interface NavPreviewState {
   readonly entry: ResolvedNavEntry;
@@ -81,7 +127,6 @@ export const NavTickGroup = memo(function NavTickGroup({
         const isBookmarked = Boolean(entry.bookmarkKey && bookmarks.has(entry.bookmarkKey));
         const isCurrent = activeMessageId === entry.messageId;
         const proximity = proximityLevels ? proximityLevels.get(idx) : undefined;
-        const proximityBarClass = proximity !== undefined ? PROXIMITY_BAR_WIDTH_CLASS[proximity] : undefined;
 
         return (
           <button
@@ -112,13 +157,7 @@ export const NavTickGroup = memo(function NavTickGroup({
             <span
               className={cn(
                 "block h-[3px] rounded-full transition-[width,background-color] duration-150 motion-reduce:transition-none",
-                proximityBarClass
-                  ? proximityBarClass
-                  : isBookmarked
-                    ? "w-4 bg-accent-solid"
-                    : isCurrent
-                      ? "w-3.5 bg-fg"
-                      : "w-[6px] bg-muted/45 group-hover:w-3.5 group-hover:bg-fg",
+                resolveNavTickBarClassName({ isBookmarked, isCurrent, proximity }),
               )}
             />
           </button>
@@ -127,32 +166,6 @@ export const NavTickGroup = memo(function NavTickGroup({
     </div>
   );
 });
-
-/** 按 6072e9be6 恢复（LP-0584）：旧位置 assets/harness/features/conversation/user-message-nav-status.js:75-87 */
-export function NavSyncErrorNotice({
-  syncErrorMessage,
-  syncLoading,
-  onRetrySync,
-}: {
-  readonly syncErrorMessage: string | null;
-  readonly syncLoading: boolean;
-  readonly onRetrySync?: () => void;
-}) {
-  return (
-    <div
-      data-role="user-msg-nav-sync-notice"
-      role="status"
-      className="user-msg-nav-sync-notice pointer-events-auto mt-2 flex w-[200px] flex-col gap-1 rounded-[8px] border border-line bg-surface p-2 text-[0.78571rem] text-warning-text shadow"
-    >
-      <span className="user-msg-nav-sync-text">{syncErrorMessage}</span>
-      {onRetrySync ? (
-        <Button variant="secondary" size="sm" compact disabled={syncLoading} aria-label="重试加载消息目录" onClick={onRetrySync}>
-          重试
-        </Button>
-      ) : null}
-    </div>
-  );
-}
 
 export function useNavRailTurnIndexEntries({
   items,
@@ -236,12 +249,16 @@ export function useNavRailTurnIndexEntries({
 
   const entries = useMemo<readonly ResolvedNavEntry[]>(() => {
     if (!idleReady) return [];
-    const localEntries = extractUserMessageNavEntries(items).map<ResolvedNavEntry>(entry => ({
-      ...entry,
-      loaded: true,
-      artifacts: deriveItemArtifacts(localItemById.get(entry.messageId)),
-      bookmarkKey: entry.id || entry.messageId || null,
-    }));
+    const localEntries = extractUserMessageNavEntries(items).map<ResolvedNavEntry>(entry => {
+      const sourceItem = localItemById.get(entry.messageId);
+      return {
+        ...entry,
+        loaded: true,
+        mediaThumbs: deriveItemMediaThumbs(sourceItem),
+        artifacts: deriveItemArtifacts(sourceItem),
+        bookmarkKey: entry.id || entry.messageId || null,
+      };
+    });
     return mergeLocalAndRemoteNavEntries(localEntries, effectiveRemoteEntries);
   }, [effectiveRemoteEntries, idleReady, items, localItemById]);
 
@@ -269,7 +286,6 @@ export function useNavRailRemoteJump({
   onJumpToMessage,
   onJumpToRemoteTurn,
   verifyRemoteTarget,
-  onNotice,
 }: {
   readonly entries: readonly ResolvedNavEntry[];
   readonly visible: boolean;
@@ -287,7 +303,6 @@ export function useNavRailRemoteJump({
     readonly entry: ResolvedNavEntry;
     readonly result: NavRemoteJumpResult;
   }) => boolean;
-  readonly onNotice?: (message: string, isError?: boolean) => void;
 }) {
   const bookmarkStore = useMemo(
     () =>
@@ -298,14 +313,12 @@ export function useNavRailRemoteJump({
   );
   const [bookmarks, setBookmarks] = useState<Set<string>>(() => (threadId ? new Set<string>(bookmarkStore.list(ownerScope, threadId)) : new Set<string>()));
   const [loadingEntryId, setLoadingEntryId] = useState<string | null>(null);
-  const [jumpErrorByEntry, setJumpErrorByEntry] = useState<Readonly<Record<string, string>>>({});
   const remoteAbortRef = useRef<AbortController | null>(null);
   const lastNavigatedEntryIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     setBookmarks(threadId ? new Set<string>(bookmarkStore.list(ownerScope, threadId)) : new Set<string>());
     setLoadingEntryId(null);
-    setJumpErrorByEntry({});
     lastNavigatedEntryIdRef.current = null;
     remoteAbortRef.current?.abort();
     remoteAbortRef.current = null;
@@ -347,35 +360,21 @@ export function useNavRailRemoteJump({
       const abortController = new AbortController();
       remoteAbortRef.current = abortController;
       setLoadingEntryId(entry.id);
-      setJumpErrorByEntry(prev => {
-        if (!prev[entry.id]) return prev;
-        const next = { ...prev };
-        delete next[entry.id];
-        return next;
-      });
       try {
         const outcome = await runRemoteNavEntryJump({
           entry,
           signal: abortController.signal,
           onJumpToRemoteTurn,
           verifyTarget: verifyRemoteTarget,
-          onNotice,
         });
         if (outcome.ok) {
-          // 按 6072e9be6 恢复（LP-0159 / LP-0587）：远端 turnsAround 返回后使用短宏任务等待 React/虚拟列表挂载新轮 DOM
-          // （避免后台/失焦 WebView2 窗口中 requestAnimationFrame 被节流至 1fps 导致定位与缺失提示超时），再执行单次即时（loaded: false -> auto）定位。
+          // 远端 turnsAround 返回后使用短宏任务等待 React/虚拟列表同步新轮 items（避免失焦窗口 rAF 节流），
+          // 再执行单次即时定位；若目标已不存在/回退，静默中止绝不误跳相邻消息且不弹报错 Toast（OPT-035）。
           await new Promise<void>(resolve => setTimeout(resolve, 32));
           if (abortController.signal.aborted) return;
-          const jumped = onJumpToMessage(outcome.messageId, { ...entry, loaded: false, messageId: outcome.messageId, turnId: outcome.turnId } as Parameters<
+          onJumpToMessage(outcome.messageId, { ...entry, loaded: false, messageId: outcome.messageId, turnId: outcome.turnId } as Parameters<
             typeof onJumpToMessage
           >[1]);
-          if (jumped === false) {
-            const msg = "目标消息已被删除或回退，无法定位";
-            onNotice?.(msg, true);
-            setJumpErrorByEntry(prev => ({ ...prev, [entry.id]: msg }));
-          }
-        } else if (!outcome.aborted) {
-          setJumpErrorByEntry(prev => ({ ...prev, [entry.id]: outcome.errorMessage }));
         }
       } finally {
         if (remoteAbortRef.current === abortController) {
@@ -384,7 +383,7 @@ export function useNavRailRemoteJump({
         }
       }
     },
-    [onBeforeScrollNavigate, onJumpToMessage, onJumpToRemoteTurn, onNotice, verifyRemoteTarget],
+    [onBeforeScrollNavigate, onJumpToMessage, onJumpToRemoteTurn, verifyRemoteTarget],
   );
 
   // 全局 Alt+ArrowUp / Alt+ArrowDown 快捷键（避让 defaultPrevented / 输入区 / 模态框 / 右侧栏 / 隐藏容器，支持跨远端条目）
@@ -413,7 +412,6 @@ export function useNavRailRemoteJump({
     bookmarkStore,
     bookmarks,
     loadingEntryId,
-    jumpErrorByEntry,
     toggleBookmark,
     executeEntryJump,
   };
@@ -431,6 +429,7 @@ export function useNavRailTrackScrub({
   suppressClickUntilRef,
   onBeforeScrollNavigate,
   onJumpToMessage,
+  onExecuteEntryJump,
   onScrollToVirtualTurn,
 }: {
   readonly entries: readonly ResolvedNavEntry[];
@@ -444,8 +443,10 @@ export function useNavRailTrackScrub({
   readonly suppressClickUntilRef: MutableRefObject<number>;
   readonly onBeforeScrollNavigate?: () => void;
   readonly onJumpToMessage: (messageId: string, entry: UserMessageNavEntry) => boolean | void;
+  readonly onExecuteEntryJump: (entry: ResolvedNavEntry) => void | Promise<void>;
   readonly onScrollToVirtualTurn?: (entry: ResolvedNavEntry) => void;
 }) {
+  const pointerDownActiveRef = useRef(false);
   const scrubbingMovedRef = useRef(false);
   const scrubbingEntryRef = useRef<ResolvedNavEntry | null>(null);
   const scrubPointerIdRef = useRef<number | null>(null);
@@ -464,29 +465,35 @@ export function useNavRailTrackScrub({
     [entries, trackRef],
   );
 
+  // 用户要求（OPT-035 缺陷 1 修复）：
+  // 不在 pointerdown 瞬间调用 setPointerCapture，避免吞掉内部刻度 <button> 的原生点击事件；
+  // 仅在 pointermove 实际跨入不同刻度后再捕获指针进入拖扫模式，无拖动点按统一收敛至 onExecuteEntryJump 并防重点击。
   const handleTrackPointerDown = useCallback(
     (event: ReactPointerEvent<HTMLDivElement>) => {
       if (event.button !== 0) return;
       const hit = resolveEntryFromPointerY(event.clientY);
       if (!hit) return;
-      event.currentTarget.setPointerCapture?.(event.pointerId);
+      pointerDownActiveRef.current = true;
       scrubPointerIdRef.current = event.pointerId;
-      setScrubbing(true);
       scrubbingMovedRef.current = false;
       scrubbingEntryRef.current = hit.entry;
       setHoveredIdx(hit.index);
       schedulePreviewShow(hit.entry, hit.topPx, hit.index, true);
     },
-    [resolveEntryFromPointerY, schedulePreviewShow, setHoveredIdx, setScrubbing],
+    [resolveEntryFromPointerY, schedulePreviewShow, setHoveredIdx],
   );
 
   const handleTrackPointerMove = useCallback(
     (event: ReactPointerEvent<HTMLDivElement>) => {
-      if (!scrubbing) return;
+      if (!pointerDownActiveRef.current && !scrubbing) return;
+      if (scrubPointerIdRef.current !== null && event.pointerId !== scrubPointerIdRef.current) return;
       const hit = resolveEntryFromPointerY(event.clientY);
       if (!hit) return;
-      if (scrubbingEntryRef.current?.id !== hit.entry.id) {
+      if (!scrubbingMovedRef.current) {
+        if (scrubbingEntryRef.current?.id === hit.entry.id) return;
         scrubbingMovedRef.current = true;
+        event.currentTarget.setPointerCapture?.(event.pointerId);
+        setScrubbing(true);
       }
       scrubbingEntryRef.current = hit.entry;
       setHoveredIdx(hit.index);
@@ -498,47 +505,51 @@ export function useNavRailTrackScrub({
         else onJumpToMessage(hit.entry.messageId, hit.entry);
       }
     },
-    [onBeforeScrollNavigate, onJumpToMessage, onScrollToVirtualTurn, resolveEntryFromPointerY, scrubbing, setHoveredIdx, setPreviewState],
+    [onBeforeScrollNavigate, onJumpToMessage, onScrollToVirtualTurn, resolveEntryFromPointerY, scrubbing, setHoveredIdx, setPreviewState, setScrubbing],
   );
 
   const handleTrackPointerUp = useCallback(
     (event: ReactPointerEvent<HTMLDivElement>) => {
+      const isActive = pointerDownActiveRef.current || scrubbing;
       const decision = resolveTrackPointerEndAction({
         activePointerId: scrubPointerIdRef.current,
         eventPointerId: event.pointerId,
-        scrubbing,
+        scrubbing: isActive,
         didScrubMove: scrubbingMovedRef.current,
       });
       if (!decision.shouldEnd) return;
-      event.currentTarget.releasePointerCapture?.(event.pointerId);
+      if (scrubbing) {
+        event.currentTarget.releasePointerCapture?.(event.pointerId);
+      }
+      pointerDownActiveRef.current = false;
       scrubPointerIdRef.current = null;
       setScrubbing(false);
       const target = scrubbingEntryRef.current;
       scrubbingEntryRef.current = null;
       scrubbingMovedRef.current = false;
-      if (decision.suppressNextClick) {
-        // 拖扫释放后抑制紧随的合成 click，防止对未加载项误触发远程补载或重复跳转
-        suppressClickUntilRef.current = Date.now() + 260;
-      } else if (target && target.loaded) {
-        onBeforeScrollNavigate?.();
-        onJumpToMessage(target.messageId, target);
+      // 无论拖扫还是无拖动点按，均设置防重窗口抑制后续合成 click 双重触发；无拖动点按统一走 onExecuteEntryJump（覆盖已加载与未加载项）。
+      suppressClickUntilRef.current = Date.now() + 260;
+      if (!decision.suppressNextClick && target) {
+        void onExecuteEntryJump(target);
       }
       schedulePreviewHide();
     },
-    [onBeforeScrollNavigate, onJumpToMessage, schedulePreviewHide, scrubbing, setScrubbing, suppressClickUntilRef],
+    [onExecuteEntryJump, schedulePreviewHide, scrubbing, setScrubbing, suppressClickUntilRef],
   );
 
   // 按 6072e9be6 恢复（LP-0588）：pointercancel 与 lostpointercapture 均清理 scrubbing 防止失焦卡死
   const handleTrackPointerCancelOrLost = useCallback(
     (event: ReactPointerEvent<HTMLDivElement>) => {
+      const isActive = pointerDownActiveRef.current || scrubbing;
       const decision = resolveTrackPointerEndAction({
         activePointerId: scrubPointerIdRef.current,
         eventPointerId: event.pointerId,
-        scrubbing,
+        scrubbing: isActive,
         didScrubMove: scrubbingMovedRef.current,
         isCancelOrLost: true,
       });
       if (!decision.shouldEnd) return;
+      pointerDownActiveRef.current = false;
       scrubPointerIdRef.current = null;
       setScrubbing(false);
       scrubbingMovedRef.current = false;

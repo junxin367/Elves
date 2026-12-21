@@ -380,7 +380,7 @@ export function buildMessageRowProps({
     isLastVisibleTurn,
     threadCapabilities: props.threadCapabilities ?? null,
     forkHistorySupported: props.forkHistorySupported,
-    onNotice: props.onNavNotice ?? props.onQuoteNotice,
+    onNotice: props.onQuoteNotice,
     onLoadOlderTurnItems: onLoadOlderTurnItems ?? props.onLoadOlderTurnItems,
     isDesktopClient: props.isDesktopClient === true,
     isAndroidContainer: props.isAndroidContainer === true,

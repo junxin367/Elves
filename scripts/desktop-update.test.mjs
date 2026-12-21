@@ -537,8 +537,8 @@ test("[LP-0593] 生产桌面更新控制器统一处理 initialFetch/stateSeq/ch
   }
 });
 
-// LP-0593 C1b-0082（旧位置：ref/assets/harness/features/conversation/user-message-nav.js:11,14,786）
-test("[LP-0593] UserMessageNavRail 未显式传 onNotice 时默认回落全局 protocolNotice，ConversationPane 透传含 protocolNotice 兜底", async () => {
+// OPT-035（取代旧 LP-0593 报错弹窗行为）：点击未加载历史补载失败/不支持/目标已删完全静默中止，不调用全局 protocolNotice 弹报错 Toast
+test("[LP-0593] OPT-035 远端导航补载失败/目标缺失完全静默中止，不触发全局 protocolNotice 报错 Toast", async () => {
   const server = await getDesktopUpdateSsrServer();
   const [navMod, hooksMod] = await Promise.all([
     server.ssrLoadModule("/src/workspace/conversation/UserMessageNavRail.tsx"),
@@ -562,21 +562,16 @@ test("[LP-0593] UserMessageNavRail 未显式传 onNotice 时默认回落全局 p
     };
     const ac = new AbortController();
 
-    // 1) 未传 onNotice 且不支持远端跳转 -> 回落全局 protocolNotice
     const r1 = await navMod.runRemoteNavEntryJump({ entry, signal: ac.signal });
     assert.equal(r1.ok, false);
-    assert.deepEqual(notices[0], { msg: "当前会话暂不支持加载该轮历史消息", isError: true });
 
-    // 2) 未传 onNotice 且目标已删除 -> 回落全局 protocolNotice
     const r2 = await navMod.runRemoteNavEntryJump({
       entry,
       signal: ac.signal,
       onJumpToRemoteTurn: async () => ({ ok: true, found: false }),
     });
     assert.equal(r2.ok, false);
-    assert.deepEqual(notices[1], { msg: "目标消息已被删除或回退，无法定位", isError: true });
 
-    // 3) 未传 onNotice 且跳转抛错 -> 回落全局 protocolNotice
     const r3 = await navMod.runRemoteNavEntryJump({
       entry,
       signal: ac.signal,
@@ -585,19 +580,10 @@ test("[LP-0593] UserMessageNavRail 未显式传 onNotice 时默认回落全局 p
       },
     });
     assert.equal(r3.ok, false);
-    assert.equal(notices.length, 3);
-    assert.equal(notices[2].isError, true);
-    assert.match(notices[2].msg, /网络断开|定位目标历史消息失败/);
+    assert.equal(notices.length, 0, "OPT-035：远端导航补载失败必须完全静默中止，严禁触发 protocolNotice 报错 Toast");
   } finally {
     hooksMod.registerProtocolUiHooks({ notice: undefined });
   }
-
-  const paneSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationPane.tsx"), "utf8");
-  assert.match(
-    paneSrc,
-    /<UserMessageNavRail[\s\S]*?onNotice=\{props\.onNavNotice \?\? props\.onQuoteNotice \?\? protocolNotice\}/,
-    "ConversationPane 必须向 UserMessageNavRail 透传含 protocolNotice 兜底的 onNotice",
-  );
 });
 
 // 回归 ①：useWorkspaceRuntime.ts 冷启动 sharedSettings snapshot.ready === false 不得将默认 Codex 实例判为 enabled: false

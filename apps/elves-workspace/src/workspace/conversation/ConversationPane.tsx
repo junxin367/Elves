@@ -4,7 +4,6 @@ import { canForkOrRewind } from "../../../../../assets/harness/core/action-guard
 import { MarkdownView } from "../../engines/markdown";
 import { type ScrollAnchorController, VirtualizedTranscript } from "../../engines/virtual";
 import { getProtocolSkillCatalogRevision, subscribeProtocolSkillCatalogRevision } from "../../protocol/composer/skill-catalog";
-import { notice as protocolNotice } from "../../protocol/ui/host-hooks";
 import { useStreamPacedText } from "../../stores/streamPacerStore";
 import { resolveUserMessageSkillOptions } from "../workspaceViewProjectors";
 import { ConversationDockStage } from "./ConversationDockStage";
@@ -320,15 +319,10 @@ function ConversationTranscriptStage({ props, refs, state, handlers }: Conversat
         remoteEntries={props.navRemoteEntries}
         readTurnIndex={props.onReadTurnIndex}
         onNavGutterEligibleChange={props.onNavGutterEligibleChange}
-        syncErrorMessage={props.navSyncErrorMessage}
-        syncLoading={props.navSyncLoading}
-        onRetrySync={props.onNavRetrySync}
         onBeforeScrollNavigate={handleBeforeScrollNavigate}
         onJumpToMessage={handlers.onJumpToMessageWithLock}
         onJumpToRemoteTurn={props.onJumpToRemoteTurn}
         onScrollToVirtualTurn={handleScrollToVirtualTurn}
-        // 按 6072e9be6 恢复（LP-0593）：旧位置 assets/harness/features/conversation/user-message-nav.js:11,14,786；透传导航错误提示并兜底全局 protocolNotice。
-        onNotice={props.onNavNotice ?? props.onQuoteNotice ?? protocolNotice}
       />
 
       {pane.capabilities.canQuote && props.onQuoteMessage ? (
@@ -494,6 +488,7 @@ export function ConversationPane(props: ConversationPaneProps & { readonly media
 
   const interactions = useConversationPaneInteractions({
     transcriptHostRef,
+    scrollToItemRef,
     threadId: pane.threadId,
     bindingEpoch: pane.bindingEpoch,
     onJumpToMessage: props.onJumpToMessage,

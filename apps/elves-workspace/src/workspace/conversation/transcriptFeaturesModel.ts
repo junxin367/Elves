@@ -230,6 +230,7 @@ export interface UserMessageNavEntry {
   readonly turnId: string | null;
   readonly ordinal: number;
   readonly userPreview: string;
+  readonly isFallbackPreview?: boolean;
   readonly replyPreview: string;
 }
 
@@ -289,13 +290,15 @@ export function extractUserMessageNavEntries(items: readonly TranscriptItem[]): 
           : (userItem.quotes?.length ?? 0) > 0
             ? "[引用内容]"
             : "（空消息）";
-    const userPreview = collapseNavPreview(userItem.text, 240) || fallbackLabel;
+    const rawPreview = collapseNavPreview(userItem.text, 240);
+    const userPreview = rawPreview || fallbackLabel;
     return {
       id: userItem.turnId || userItem.id,
       messageId: userItem.id,
       turnId: userItem.turnId ?? null,
       ordinal: order + 1,
       userPreview,
+      isFallbackPreview: !rawPreview,
       replyPreview,
     };
   });

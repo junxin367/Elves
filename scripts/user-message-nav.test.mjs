@@ -303,116 +303,135 @@ test.after(async () => {
   }
 });
 
-// LP-0586：旧用例搬自 ref/scripts/user-message-nav.test.mjs:992,1428 & user-message-nav.js:1075-1105
-test("[LP-0586] UserMessageNavPreview 书签无稳定标识禁用说明、书签文案与远端加载提示文案", async () => {
+// LP-0586 + OPT-035：预览卡顶栏统一「跳转定位」、书签三态文案、去 AI 回复区、轻加载态、骨架屏与预览暂不可用
+test("[LP-0586] UserMessageNavPreview 统一跳转文案、书签三态、去底部回复区、轻加载与骨架屏/暂不可用态", async () => {
   const server = await getPaneScrollSsrServer();
   const React = await import("react");
   const { renderToStaticMarkup } = await import("react-dom/server");
   const previewMod = await server.ssrLoadModule("/src/workspace/conversation/UserMessageNavPreview.tsx");
 
   assert.equal(typeof previewMod.resolveNavPreviewBookmarkCopy, "function", "UserMessageNavPreview 必须导出 resolveNavPreviewBookmarkCopy");
-  assert.equal(typeof previewMod.resolveNavPreviewReplyView, "function", "UserMessageNavPreview 必须导出 resolveNavPreviewReplyView");
+  assert.equal("resolveNavPreviewReplyView" in previewMod, false, "OPT-035：必须物理删除废弃的 resolveNavPreviewReplyView");
+  assert.equal(typeof previewMod.resolveNavPreviewAttachments, "function", "OPT-035：必须导出 resolveNavPreviewAttachments");
+  assert.equal(typeof previewMod.deriveItemMediaThumbs, "function", "OPT-035：必须导出 deriveItemMediaThumbs");
 
   // 1) 无稳定标识禁用文案 + 可用态加入/取消书签文案
   assert.equal(previewMod.resolveNavPreviewBookmarkCopy(false, false), "该消息尚无稳定标识，暂不支持书签");
   assert.equal(previewMod.resolveNavPreviewBookmarkCopy(true, false), "加入书签");
   assert.equal(previewMod.resolveNavPreviewBookmarkCopy(true, true), "取消书签");
 
-  // 2) 远端加载中 / 远端未加载 / 已加载 / 空回复文案
-  assert.deepEqual(previewMod.resolveNavPreviewReplyView({ loading: true, errorText: "", loaded: false, replyPreview: "" }), {
-    stateClass: "is-loading",
-    text: "正在加载该轮历史…",
-  });
-  assert.deepEqual(previewMod.resolveNavPreviewReplyView({ loading: false, errorText: "", loaded: false, replyPreview: "" }), {
-    stateClass: "is-remote",
-    text: "点击加载并定位该轮历史",
-  });
-  assert.deepEqual(previewMod.resolveNavPreviewReplyView({ loading: false, errorText: "", loaded: true, replyPreview: "真实回复" }), {
-    stateClass: "is-ready",
-    text: "真实回复",
-  });
-  assert.deepEqual(previewMod.resolveNavPreviewReplyView({ loading: false, errorText: "", loaded: true, replyPreview: "" }), {
-    stateClass: "is-empty",
-    text: "暂无回复",
-  });
+  // 2) 实际组件 SSR 渲染校验 DOM 属性与文案
+  const renderCard = (entry, extra = {}) =>
+    renderToStaticMarkup(
+      React.createElement(previewMod.NavPreviewBubble, {
+        entry,
+        bookmarked: false,
+        topOffsetPx: 40,
+        loading: false,
+        bookmarkBtnRef: { current: null },
+        onToggleBookmark: () => {},
+        onJump: () => {},
+        onKeyDown: () => {},
+        onMouseEnter: () => {},
+        onMouseLeave: () => {},
+        ...extra,
+      }),
+    );
 
-  // 3) 实际组件 SSR 渲染校验 DOM 属性与文案
-  const baseProps = {
-    bookmarked: false,
-    topOffsetPx: 40,
-    loading: false,
-    errorText: "",
-    bookmarkBtnRef: { current: null },
-    onToggleBookmark: () => {},
-    onJump: () => {},
-    onRetryRemote: () => {},
-    onKeyDown: () => {},
-    onMouseEnter: () => {},
-    onMouseLeave: () => {},
-  };
-
-  const disabledHtml = renderToStaticMarkup(
-    React.createElement(previewMod.NavPreviewBubble, {
-      ...baseProps,
-      entry: {
-        id: "u-no-key",
-        ordinal: 1,
-        messageId: "u-no-key",
-        turnId: null,
-        userPreview: "无稳定标识消息",
-        replyPreview: "",
-        loaded: false,
-        artifacts: [],
-        bookmarkKey: null,
-      },
-    }),
-  );
+  // 未加载常态：顶栏统一「跳转定位」、无底部回复区、无常驻「点击加载并定位该轮历史」
+  const disabledHtml = renderCard({
+    id: "u-no-key",
+    ordinal: 1,
+    messageId: "u-no-key",
+    turnId: null,
+    userPreview: "无稳定标识消息",
+    replyPreview: "",
+    loaded: false,
+    artifacts: [],
+    bookmarkKey: null,
+  });
   assert.match(disabledHtml, /aria-disabled="true"/);
   assert.match(disabledHtml, /aria-label="该消息尚无稳定标识，暂不支持书签"/);
   assert.match(disabledHtml, /title="该消息尚无稳定标识，暂不支持书签"/);
-  assert.match(disabledHtml, /点击加载并定位该轮历史/);
+  assert.match(disabledHtml, /#1/);
+  assert.match(disabledHtml, />跳转定位</);
+  assert.doesNotMatch(disabledHtml, /点击加载并定位/);
+  assert.doesNotMatch(disabledHtml, /data-role="user-msg-nav-reply"/);
+  assert.doesNotMatch(disabledHtml, /data-role="user-msg-nav-loading"/);
 
-  const loadingHtml = renderToStaticMarkup(
-    React.createElement(previewMod.NavPreviewBubble, {
-      ...baseProps,
-      loading: true,
-      bookmarked: true,
-      entry: {
-        id: "u-1",
-        ordinal: 2,
-        messageId: "u-1",
-        turnId: "t-1",
-        userPreview: "远端轮次",
-        replyPreview: "",
-        loaded: false,
-        artifacts: [],
-        bookmarkKey: "t-1",
-      },
-    }),
+  // 点击未加载项补载中：保留用户消息不清空，底部仅渲染一行轻量加载提示
+  const loadingHtml = renderCard(
+    {
+      id: "u-1",
+      ordinal: 2,
+      messageId: "u-1",
+      turnId: "t-1",
+      userPreview: "远端轮次提问正文",
+      replyPreview: "",
+      loaded: false,
+      artifacts: [],
+      bookmarkKey: "t-1",
+    },
+    { loading: true, bookmarked: true },
   );
   assert.match(loadingHtml, /aria-disabled="false"/);
   assert.match(loadingHtml, /aria-label="取消书签"/);
   assert.match(loadingHtml, /title="取消书签"/);
+  assert.match(loadingHtml, /远端轮次提问正文/);
+  assert.match(loadingHtml, /data-role="user-msg-nav-loading"/);
   assert.match(loadingHtml, /正在加载该轮历史…/);
 
-  const readyHtml = renderToStaticMarkup(
-    React.createElement(previewMod.NavPreviewBubble, {
-      ...baseProps,
-      entry: {
-        id: "u-2",
-        ordinal: 3,
-        messageId: "u-2",
-        turnId: "t-2",
-        userPreview: "本地轮次",
-        replyPreview: "补载回来的真实历史回复",
-        loaded: true,
-        artifacts: [],
-        bookmarkKey: "t-2",
-      },
-    }),
-  );
+  // 已加载消息常态：去除 AI 回复与「暂无回复」，无底部状态栏
+  const readyHtml = renderCard({
+    id: "u-2",
+    ordinal: 3,
+    messageId: "u-2",
+    turnId: "t-2",
+    userPreview: "本地轮次",
+    replyPreview: "不应再展示的 AI 回复",
+    loaded: true,
+    artifacts: [],
+    bookmarkKey: "t-2",
+  });
   assert.match(readyHtml, /aria-label="加入书签"/);
-  assert.match(readyHtml, /补载回来的真实历史回复/);
+  assert.match(readyHtml, />跳转定位</);
+  assert.doesNotMatch(readyHtml, /不应再展示的 AI 回复/);
+  assert.doesNotMatch(readyHtml, /暂无回复/);
+  assert.doesNotMatch(readyHtml, /data-role="user-msg-nav-reply"/);
+
+  // 远端摘要拉取中（骨架屏）：2 条脉冲骨架条，不叠加冗余加载文字
+  const skeletonHtml = renderCard({
+    id: "u-skel",
+    ordinal: 4,
+    messageId: "u-skel",
+    turnId: "t-skel",
+    userPreview: "",
+    replyPreview: "",
+    loaded: false,
+    previewState: "loading",
+    artifacts: [],
+    bookmarkKey: "t-skel",
+  });
+  assert.match(skeletonHtml, /data-role="user-msg-nav-skeleton"/);
+  assert.equal((skeletonHtml.match(/data-role="user-msg-nav-skeleton-bar"/g) || []).length, 2, "骨架屏必须渲染 2 条脉冲骨架条");
+  assert.doesNotMatch(skeletonHtml, /正在加载该轮历史/);
+
+  // 预览暂不可用：中性次要文字，无红字、无重试按钮
+  const unavailableHtml = renderCard({
+    id: "u-unavail",
+    ordinal: 5,
+    messageId: "u-unavail",
+    turnId: "t-unavail",
+    userPreview: "",
+    replyPreview: "",
+    loaded: false,
+    previewState: "unavailable",
+    artifacts: [],
+    bookmarkKey: "t-unavail",
+  });
+  assert.match(unavailableHtml, /预览暂不可用/);
+  assert.match(unavailableHtml, /text-muted/);
+  assert.doesNotMatch(unavailableHtml, /text-danger|user-msg-nav-retry-jump/);
 });
 
 // LP-0588：旧实现 ref/assets/harness/features/conversation/user-message-nav.js:1995-2048,2248-2264
@@ -1113,15 +1132,17 @@ test("[LP-0592] VirtualizedTranscript 与 ConversationPane 钉住编辑中/流�
 // LPK-root-nav-03：LP-0584 / LP-0585 / LP-0587 / LP-0193 / LP-0228 / LP-0562
 // ---------------------------------------------------------------------------
 
-// LP-0584：旧用例搬自 ref/scripts/user-message-nav.test.mjs:2242 & user-message-nav-status.js:56-104
-test("[LP-0584] /api/read/turnIndex 503 sessionStoreSyncing 展示 role=status 同步提示与「重试加载消息目录」按钮，加载中禁用并点击重试恢复目录", async () => {
+// LP-0584 + OPT-035：/api/read/turnIndex 503 同步中静默降级，不渲染同步警告卡、不弹报错 Toast，保留本地刻度并在后续就绪后恢复
+test("[LP-0584] /api/read/turnIndex 503 sessionStoreSyncing 静默降级：无警告卡无 Toast，保留本地刻度并在就绪后自动补齐", async () => {
   const server = await getPaneScrollSsrServer();
   const React = await import("react");
   const { renderToStaticMarkup } = await import("react-dom/server");
   const remoteMod = await server.ssrLoadModule("/src/workspace/conversation/useUserMessageNavRemote.ts");
   const navMod = await server.ssrLoadModule("/src/workspace/conversation/UserMessageNavRail.tsx");
+  const partsMod = await server.ssrLoadModule("/src/workspace/conversation/UserMessageNavRailParts.tsx");
 
   assert.equal(typeof remoteMod.createTurnIndexRemoteController, "function", "useUserMessageNavRemote 必须导出 createTurnIndexRemoteController");
+  assert.equal("NavSyncErrorNotice" in partsMod, false, "OPT-035：必须物理删除 NavSyncErrorNotice 同步警告卡组件");
 
   const serverMsg = "会话记录正在同步中，请稍后重试";
   const notices = [];
@@ -1134,7 +1155,6 @@ test("[LP-0584] /api/read/turnIndex 503 sessionStoreSyncing 展示 role=status �
     replyPreview: `远端回复 #${i}`,
   }));
 
-  const snapshots = [];
   const ctrl = remoteMod.createTurnIndexRemoteController({
     scheduleIdle: cb => {
       cb();
@@ -1150,7 +1170,6 @@ test("[LP-0584] /api/read/turnIndex 503 sessionStoreSyncing 展示 role=status �
       });
     },
     onNotice: (msg, isError) => notices.push({ msg, isError }),
-    onStateChange: state => snapshots.push(state),
   });
 
   ctrl.sync({ enabled: true, scope: "scope-r02", threadId: "thread-r02-index-sync" });
@@ -1158,21 +1177,17 @@ test("[LP-0584] /api/read/turnIndex 503 sessionStoreSyncing 展示 role=status �
 
   const st1 = ctrl.getState();
   assert.equal(fetchAttempt, 1);
-  assert.equal(st1.syncErrorMessage, serverMsg, "503 sessionStoreSyncing 必须直接展示服务端中文消息");
   assert.equal(st1.syncLoading, false, "首轮失败结束后 syncLoading 应复位为 false");
-  assert.ok(
-    notices.some(item => item.msg === serverMsg && item.isError === true),
-    "503 sessionStoreSyncing 必须通过 onNotice 弹出服务端中文提示",
-  );
+  assert.equal(notices.length, 0, "OPT-035：/api/read/turnIndex 503 失败必须静默降级，不得弹出报错 Toast");
 
-  // SSR 校验同步提示条语义：role="status" + 按钮文案「重试」+ aria-label="重试加载消息目录" + 加载中禁用态
+  // 静默降级期间：保留本地已加载刻度，不渲染同步警告卡与「重试加载消息目录」按钮；本地不足门槛则不渲染导轨
   const localItems = Array.from({ length: 4 }, (_, i) => ({
     id: `local-u-${i}`,
     role: "user",
     turnId: `local-t-${i}`,
     text: `本地消息 ${i}`,
   }));
-  const errHtml = renderToStaticMarkup(
+  const degradedHtml = renderToStaticMarkup(
     React.createElement(navMod.UserMessageNavRail, {
       items: localItems,
       leftGutterPx: 96,
@@ -1180,24 +1195,14 @@ test("[LP-0584] /api/read/turnIndex 503 sessionStoreSyncing 展示 role=status �
       enabled: true,
       ownerScope: "scope-r02",
       threadId: "thread-r02-index-sync",
-      syncErrorMessage: st1.syncErrorMessage,
-      syncLoading: false,
-      onRetrySync: () => ctrl.retry(),
+      remoteEntries: st1.remoteEntries,
       onJumpToMessage: () => {},
     }),
   );
-  assert.match(errHtml, /role="status"/, "同步提示容器必须声明 role=status");
-  assert.ok(errHtml.includes(serverMsg), "同步提示条必须渲染服务端中文消息");
-  assert.match(errHtml, /aria-label="重试加载消息目录"/, "重试按钮必须具备 aria-label=重试加载消息目录");
-  assert.match(errHtml, />重试</, "重试按钮可见文案应保持「重试」");
-  assert.match(errHtml, /data-role="user-msg-nav-track"/, "已有本地消息时同步提示条不得抹掉本地刻度列表");
+  assert.match(degradedHtml, /data-role="user-msg-nav-track"/, "目录同步失败时必须保留本地已加载刻度");
+  assert.doesNotMatch(degradedHtml, /user-msg-nav-sync-notice|重试加载消息目录|data-sync-error/, "不得渲染轨道下方同步警告卡");
 
-  // 点击重试进入加载态，按钮须 disabled；加载完成后清空同步提示并恢复全部 5 条远端目录项
-  ctrl.retry();
-  assert.equal(fetchAttempt, 2, "点击重试必须再次请求 /api/read/turnIndex");
-  assert.equal(ctrl.getState().syncLoading, true, "重试请求进行中 syncLoading 必须为 true");
-
-  const loadingHtml = renderToStaticMarkup(
+  const emptyLocalHtml = renderToStaticMarkup(
     React.createElement(navMod.UserMessageNavRail, {
       items: [],
       leftGutterPx: 96,
@@ -1205,21 +1210,21 @@ test("[LP-0584] /api/read/turnIndex 503 sessionStoreSyncing 展示 role=status �
       enabled: true,
       ownerScope: "scope-r02",
       threadId: "thread-r02-index-sync",
-      syncErrorMessage: serverMsg,
-      syncLoading: true,
-      onRetrySync: () => ctrl.retry(),
+      remoteEntries: st1.remoteEntries,
       onJumpToMessage: () => {},
     }),
   );
-  assert.match(loadingHtml, /disabled=""/, "同步重试加载中时重试按钮必须禁用");
+  assert.equal(emptyLocalHtml, "", "本地不足门槛且远端同步失败时静默不显示导轨");
 
+  // 后续同步就绪 / retry 后自动补齐全部 5 条远端目录项
+  ctrl.retry();
+  assert.equal(fetchAttempt, 2);
   resolveSecond?.();
   await new Promise(resolve => setTimeout(resolve, 0));
 
   const st2 = ctrl.getState();
   assert.equal(st2.syncLoading, false);
-  assert.equal(st2.syncErrorMessage, null, "重试成功后必须清空同步提示");
-  assert.equal(st2.remoteEntries?.length, 5, "重试成功后应恢复全部 5 条远端目录项");
+  assert.equal(st2.remoteEntries?.length, 5, "后续同步就绪后应自动补齐全部 5 条远端目录项");
   ctrl.dispose();
 });
 
@@ -1369,8 +1374,8 @@ test("[LP-0585] 双源合并保留同轮多条已确认用户消息与 turnSeq �
   ctrl.dispose();
 });
 
-// LP-0587：旧用例搬自 ref/scripts/user-message-nav.test.mjs:1150,1284,2294 & user-message-nav.js:1440-1545,2170-2235
-test("[LP-0587] 远端跳转失败/不支持/目标已删中文提示与 Toast 通知、全局 Alt+ArrowUp/Down 跨远端步进与无障碍 aria-label 完整对齐", async () => {
+// LP-0587 + OPT-035：远端跳转失败/不支持/目标已删完全静默中止（不弹 Toast、不渲染红字与重试按钮、绝不误跳相邻消息），保留 Alt+Arrow 跨远端与无障碍标签
+test("[LP-0587] 远端跳转失败/不支持/目标已删完全静默中止、全局 Alt+ArrowUp/Down 跨远端步进与无障碍 aria-label 完整对齐", async () => {
   const server = await getPaneScrollSsrServer();
   const React = await import("react");
   const { renderToStaticMarkup } = await import("react-dom/server");
@@ -1393,53 +1398,30 @@ test("[LP-0587] 远端跳转失败/不支持/目标已删中文提示与 Toast �
     bookmarkKey: "turn-remote-0",
   };
 
-  // 1) 未提供 onJumpToRemoteTurn → 报「当前会话暂不支持加载该轮历史消息」并通知
+  // 1) 未提供 onJumpToRemoteTurn / not_found / 目标已删 / 503 / 抛异常 → 均完全静默中止（ok:false、绝不弹报错 Toast、绝不误跳相邻消息）
   const notices = [];
-  const unsupported = await navMod.runRemoteNavEntryJump({
-    entry: remoteEntry,
-    signal: new AbortController().signal,
-    onJumpToRemoteTurn: undefined,
-    onNotice: (msg, isError) => notices.push({ msg, isError }),
-  });
-  assert.equal(unsupported.ok, false);
-  assert.equal(unsupported.errorMessage, "当前会话暂不支持加载该轮历史消息");
-  assert.deepEqual(notices.at(-1), { msg: "当前会话暂不支持加载该轮历史消息", isError: true });
+  const silentCases = [
+    undefined,
+    async () => ({ ok: false, reason: "not_found_or_unavailable" }),
+    async () => ({ ok: true, found: false, turnId: null, messageId: null }),
+    async () => ({ ok: false, reason: "session_store_syncing", errorCode: "sessionStoreSyncing", message: "会话记录正在同步中，请稍后重试" }),
+    async () => {
+      throw new Error("boom");
+    },
+  ];
+  for (const onJumpToRemoteTurn of silentCases) {
+    const res = await navMod.runRemoteNavEntryJump({
+      entry: remoteEntry,
+      signal: new AbortController().signal,
+      onJumpToRemoteTurn,
+      onNotice: (msg, isError) => notices.push({ msg, isError }),
+    });
+    assert.equal(res.ok, false, "失败或目标缺失必须返回 ok:false，绝不误跳相邻消息");
+    assert.notEqual(res.aborted, true);
+  }
+  assert.equal(notices.length, 0, "OPT-035：点击补载失败/目标已删/不支持远端必须完全静默中止，不得调用 onNotice 弹报错 Toast");
 
-  // 2) 返回 not_found_or_unavailable → 中文提示、不泄露内部原因码并触发 Toast 通知
-  const notFound = await navMod.runRemoteNavEntryJump({
-    entry: remoteEntry,
-    signal: new AbortController().signal,
-    onJumpToRemoteTurn: async () => ({ ok: false, reason: "not_found_or_unavailable" }),
-    onNotice: (msg, isError) => notices.push({ msg, isError }),
-  });
-  assert.equal(notFound.ok, false);
-  assert.ok(/[\u4e00-\u9fff]/.test(notFound.errorMessage));
-  assert.ok(!notFound.errorMessage.includes("not_found_or_unavailable"));
-  assert.equal(notices.at(-1)?.isError, true);
-
-  // 3) 远端返回 ok=true 但目标已被删除/回退（found: false 或缺有效定位标识）→ 「目标消息已被删除或回退，无法定位」
-  const missingTarget = await navMod.runRemoteNavEntryJump({
-    entry: remoteEntry,
-    signal: new AbortController().signal,
-    onJumpToRemoteTurn: async () => ({ ok: true, found: false, turnId: null, messageId: null }),
-    onNotice: (msg, isError) => notices.push({ msg, isError }),
-  });
-  assert.equal(missingTarget.ok, false);
-  assert.equal(missingTarget.errorMessage, "目标消息已被删除或回退，无法定位");
-  assert.deepEqual(notices.at(-1), { msg: "目标消息已被删除或回退，无法定位", isError: true });
-
-  // 4) 503 sessionStoreSyncing 重试后恢复成功
-  const serverMsg = "会话记录正在同步中，请稍后重试";
-  const syncing = await navMod.runRemoteNavEntryJump({
-    entry: remoteEntry,
-    signal: new AbortController().signal,
-    onJumpToRemoteTurn: async () => ({ ok: false, reason: "session_store_syncing", errorCode: "sessionStoreSyncing", message: serverMsg }),
-    onNotice: (msg, isError) => notices.push({ msg, isError }),
-  });
-  assert.equal(syncing.ok, false);
-  assert.equal(syncing.errorMessage, serverMsg);
-  assert.deepEqual(notices.at(-1), { msg: serverMsg, isError: true });
-
+  // 再次点击可重新触发并恢复成功
   const recovered = await navMod.runRemoteNavEntryJump({
     entry: remoteEntry,
     signal: new AbortController().signal,
@@ -1450,28 +1432,15 @@ test("[LP-0587] 远端跳转失败/不支持/目标已删中文提示与 Toast �
   assert.equal(recovered.messageId, "u-remote-0");
   assert.equal(recovered.turnId, "turn-remote-0");
 
-  // LP-0587 & LP-0159：ConversationPaneScrollHelpers 跳转在 reduced-motion 或远端即时定位下使用非 smooth，且目标 DOM 缺失时返回 false 触发中文提示
+  // LP-0587 & LP-0159：ConversationPaneScrollHelpers 跳转在 reduced-motion 或远端即时定位下使用非 smooth，且目标缺失时返回 false
   const scrollHelperSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationPaneScrollHelpers.ts"), "utf8");
   assert.match(scrollHelperSrc, /prefers-reduced-motion/, "LP-0159：handleJumpToMessage 在 prefers-reduced-motion 下必须降级为 auto 非 smooth 滚动");
-  assert.match(scrollHelperSrc, /return false/, "LP-0587：handleJumpToMessage 在目标 DOM 缺失时必须返回 false 以便触发「目标消息已被删除或回退，无法定位」");
+  assert.match(scrollHelperSrc, /return false/, "LP-0587：handleJumpToMessage 在目标缺失时必须返回 false");
   const panePartsSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationPaneParts.tsx"), "utf8");
   assert.match(panePartsSrc, /return interactions\.handleJumpToMessage/, "LP-0587：handleJumpToMessageWithLock 必须透传 handleJumpToMessage 的布尔返回值");
 
-  // 5) 抛异常且非 abort → 中文兜底并回调 onNotice；abort 时静默取消
-  const thrown = await navMod.runRemoteNavEntryJump({
-    entry: remoteEntry,
-    signal: new AbortController().signal,
-    onJumpToRemoteTurn: async () => {
-      throw new Error("boom");
-    },
-    onNotice: (msg, isError) => notices.push({ msg, isError }),
-  });
-  assert.equal(thrown.ok, false);
-  assert.equal(thrown.errorMessage, "定位目标历史消息失败");
-  assert.deepEqual(notices.at(-1), { msg: "定位目标历史消息失败", isError: true });
-
+  // abort 时同样静默取消
   const abortCtrl = new AbortController();
-  const noticeCountBeforeAbort = notices.length;
   abortCtrl.abort();
   const aborted = await navMod.runRemoteNavEntryJump({
     entry: remoteEntry,
@@ -1480,9 +1449,9 @@ test("[LP-0587] 远端跳转失败/不支持/目标已删中文提示与 Toast �
     onNotice: (msg, isError) => notices.push({ msg, isError }),
   });
   assert.equal(aborted.aborted, true);
-  assert.equal(notices.length, noticeCountBeforeAbort, "被取消的远端跳转不得弹错误通知");
+  assert.equal(notices.length, 0, "被取消或失败的远端跳转均不得弹错误通知");
 
-  // 6) 全局 Alt+ArrowUp / Alt+ArrowDown 支持跨到远端未加载条目
+  // 2) 全局 Alt+ArrowUp / Alt+ArrowDown 支持跨到远端未加载条目
   const allEntries = [
     remoteEntry,
     { ...remoteEntry, id: "turn-remote-1", ordinal: 2, messageId: "turn-remote-1", turnId: "turn-remote-1", turnSeq: 1 },
@@ -1505,7 +1474,7 @@ test("[LP-0587] 远端跳转失败/不支持/目标已删中文提示与 Toast �
   });
   assert.equal(stepFurtherRemote?.id, "turn-remote-0", "连续按 Alt+ArrowUp 应沿最近导航锚点继续跨到更早远端轮次");
 
-  // 7) 无障碍语义标签（aria-label 与 role）严格对齐旧版
+  // 3) 无障碍语义标签（aria-label 与 role）严格对齐且不再渲染错误重试按钮
   const railHtml = renderToStaticMarkup(
     React.createElement(navMod.UserMessageNavRail, {
       items: Array.from({ length: 4 }, (_, i) => ({ id: `u-${i}`, role: "user", turnId: `t-${i}`, text: `消息 ${i}` })),
@@ -1526,11 +1495,9 @@ test("[LP-0587] 远端跳转失败/不支持/目标已删中文提示与 Toast �
       bookmarked: false,
       topOffsetPx: 40,
       loading: false,
-      errorText: "定位目标历史消息失败",
       bookmarkBtnRef: { current: null },
       onToggleBookmark: () => {},
       onJump: () => {},
-      onRetryRemote: () => {},
       onKeyDown: () => {},
       onMouseEnter: () => {},
       onMouseLeave: () => {},
@@ -1538,7 +1505,7 @@ test("[LP-0587] 远端跳转失败/不支持/目标已删中文提示与 Toast �
   );
   assert.match(previewHtml, /role="region"/, "预览卡必须声明 role=region");
   assert.match(previewHtml, /aria-label="用户消息预览"/, "预览卡 aria-label 必须为「用户消息预览」");
-  assert.match(previewHtml, /aria-label="重试加载目标消息"/, "预览卡重试按钮 aria-label 必须为「重试加载目标消息」");
+  assert.doesNotMatch(previewHtml, /user-msg-nav-retry-jump|text-danger/, "OPT-035：预览卡不得再渲染红色报错或重试按钮");
 });
 
 // LP-0193：旧用例搬自 ref/scripts/windowed-transcript.test.mjs:4317（全部 25 条能力透传断言）
@@ -3432,4 +3399,212 @@ test("[LP-0587] findTranscriptMessageNode 排除右侧导览轨刻度按钮，�
     if (prevHtmlEl === undefined) delete globalThis.HTMLElement;
     else globalThis.HTMLElement = prevHtmlEl;
   }
+});
+
+// ---------------------------------------------------------------------------
+// OPT-035 回归测试：缩略图单行合并配额、书签全阶梯保色、虚拟滚动屏外定位与轨道点击分流
+// ---------------------------------------------------------------------------
+
+test("[OPT-035] 已加载媒体 20x20 缩略图与 20px 文件芯片单行配额、去重及未加载/不可用回退", async () => {
+  const server = await getPaneScrollSsrServer();
+  const React = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const previewMod = await server.ssrLoadModule("/src/workspace/conversation/UserMessageNavPreview.tsx");
+
+  const thumbs = previewMod.deriveItemMediaThumbs({
+    id: "m-media",
+    role: "user",
+    text: "",
+    media: [
+      { id: "img-1", kind: "image", url: "/api/images/1", alt: "截图 1" },
+      { id: "img-bad", kind: "image", url: "/api/images/bad", unavailable: true },
+      { id: "vid-1", kind: "video", url: "/api/v/1", posterUrl: "/api/v/1-poster", alt: "录屏" },
+      { id: "vid-no-poster", kind: "video", url: "/api/v/2" },
+    ],
+    fileMentions: [{ path: "src/App.tsx", label: "App.tsx" }],
+  });
+  assert.deepEqual(
+    thumbs.map(t => ({ kind: t.kind, url: t.url })),
+    [
+      { kind: "image", url: "/api/images/1" },
+      { kind: "video", url: "/api/v/1-poster" },
+    ],
+    "应提取可用图片 url 与有 posterUrl 的视频，过滤 unavailable 及无封面视频",
+  );
+  const fileOnlyChips = previewMod.deriveItemArtifacts({
+    id: "m-media",
+    role: "user",
+    text: "",
+    media: [{ id: "img-1", kind: "image", url: "/api/images/1" }],
+    fileMentions: [{ path: "src/App.tsx", label: "App.tsx" }],
+  });
+  assert.deepEqual(fileOnlyChips, [{ label: "App.tsx", kind: "file" }], "deriveItemArtifacts 严禁再生成「N 个媒体」芯片");
+
+  const mkThumb = (idx, kind = "image") => ({ id: `t-${idx}`, kind, url: `/img/${idx}.png`, alt: `图 ${idx}` });
+  const mkFile = name => ({ label: name, kind: "file" });
+
+  // 1) 纯媒体 5 张 -> 3 张 + +2
+  const pureMedia = previewMod.resolveNavPreviewAttachments([mkThumb(1), mkThumb(2), mkThumb(3), mkThumb(4), mkThumb(5)], []);
+  assert.equal(pureMedia.visibleThumbs.length, 3);
+  assert.equal(pureMedia.visibleChips.length, 0);
+  assert.equal(pureMedia.overflowCount, 2);
+
+  // 2) 纯文件 3 个 -> 2 个 + +1（双芯片 max-w-[106px]）；单文件 max-w-[156px]
+  const pureFiles = previewMod.resolveNavPreviewAttachments([], [mkFile("a.ts"), mkFile("b.ts"), mkFile("c.ts")]);
+  assert.equal(pureFiles.visibleChips.length, 2);
+  assert.equal(pureFiles.overflowCount, 1);
+  assert.equal(pureFiles.chipMaxWidthClass, "max-w-[106px]");
+  assert.equal(previewMod.resolveNavPreviewAttachments([], [mkFile("only.ts")]).chipMaxWidthClass, "max-w-[156px]");
+
+  // 3) 图文文件混排：3 图 + 3 文件 -> 2 图 + 1 文件 + 合并剩余 +3
+  const mixed = previewMod.resolveNavPreviewAttachments([mkThumb(1), mkThumb(2, "video"), mkThumb(3)], [mkFile("a.tsx"), mkFile("b.tsx"), mkFile("c.css")]);
+  assert.equal(mixed.visibleThumbs.length, 2);
+  assert.equal(mixed.visibleChips.length, 1);
+  assert.equal(mixed.overflowCount, 3);
+  assert.equal(mixed.chipMaxWidthClass, "max-w-[156px]");
+
+  const renderPreview = entry =>
+    renderToStaticMarkup(
+      React.createElement(previewMod.NavPreviewBubble, {
+        entry,
+        bookmarked: false,
+        topOffsetPx: 32,
+        loading: false,
+        bookmarkBtnRef: { current: null },
+        onToggleBookmark: () => {},
+        onJump: () => {},
+        onKeyDown: () => {},
+        onMouseEnter: () => {},
+        onMouseLeave: () => {},
+      }),
+    );
+
+  // 纯图无正文：不渲染 [图片附件] 文字节点、附件栏顶距 mt-[2px]、flex-nowrap
+  const pureImgHtml = renderPreview({
+    id: "m-pure",
+    ordinal: 1,
+    messageId: "m-pure",
+    turnId: "t-1",
+    userPreview: "[图片附件]",
+    isFallbackPreview: true,
+    replyPreview: "",
+    loaded: true,
+    mediaThumbs: [mkThumb(1), mkThumb(2, "video")],
+    artifacts: [],
+    bookmarkKey: "t-1",
+  });
+  assert.doesNotMatch(pureImgHtml, /\[图片附件\]/, "有可用缩略图且无正文时不得再显示 [图片附件] 占位字");
+  assert.match(pureImgHtml, /flex-nowrap/);
+  assert.match(pureImgHtml, /mt-\[2px\]/);
+  assert.match(pureImgHtml, /data-role="user-msg-nav-video-badge"/, "视频缩略图右下角必须渲染播放角标");
+
+  // 混排有正文：单行同行显示 2 图 + 1 文件 + +3，顶距 mt-1.5
+  const mixedHtml = renderPreview({
+    id: "m-mixed",
+    ordinal: 2,
+    messageId: "m-mixed",
+    turnId: "t-2",
+    userPreview: "检查样式与组件",
+    replyPreview: "",
+    loaded: true,
+    mediaThumbs: [mkThumb(1), mkThumb(2, "video"), mkThumb(3)],
+    artifacts: [mkFile("UserMessageNavPreview.tsx"), mkFile("WorkspaceRootApp.tsx"), mkFile("workspace.css")],
+    bookmarkKey: "t-2",
+  });
+  assert.match(mixedHtml, /检查样式与组件/);
+  assert.match(mixedHtml, /mt-1\.5/);
+  assert.equal((mixedHtml.match(/data-role="user-msg-nav-thumb"/g) || []).length, 2);
+  assert.equal((mixedHtml.match(/user-msg-nav-artifact-chip/g) || []).length, 1);
+  assert.match(mixedHtml, /\+3/);
+
+  // 未加载或媒体不可用：优雅回退中性 text-muted [图片附件]，不渲染破损 img 与「1 个媒体」芯片
+  const fallbackHtml = renderPreview({
+    id: "m-remote-img",
+    ordinal: 3,
+    messageId: "m-remote-img",
+    turnId: "t-3",
+    userPreview: "[图片附件]",
+    isFallbackPreview: true,
+    replyPreview: "",
+    loaded: false,
+    mediaThumbs: [],
+    artifacts: [],
+    bookmarkKey: "t-3",
+  });
+  assert.match(fallbackHtml, /\[图片附件\]/);
+  assert.match(fallbackHtml, /text-muted/);
+  assert.doesNotMatch(fallbackHtml, /<img|1 个媒体/);
+});
+
+test("[OPT-035] 缺陷 2 修复：已加书签刻度在静止与 proximity 0/1/2/3 全状态保持 bg-accent-solid 且最小宽 16px", async () => {
+  const server = await getPaneScrollSsrServer();
+  const partsMod = await server.ssrLoadModule("/src/workspace/conversation/UserMessageNavRailParts.tsx");
+  assert.equal(typeof partsMod.resolveNavTickBarClassName, "function", "UserMessageNavRailParts 必须导出 resolveNavTickBarClassName");
+
+  const expectedBookmarked = [
+    [undefined, "w-[16px]", "bg-accent-solid"],
+    [3, "w-[16px]", "bg-accent-solid"],
+    [2, "w-[16px]", "bg-accent-solid"],
+    [1, "w-[20px]", "bg-accent-solid"],
+    [0, "w-[26px]", "bg-accent-solid"],
+  ];
+  for (const [proximity, widthCls, colorCls] of expectedBookmarked) {
+    const cls = partsMod.resolveNavTickBarClassName({ isBookmarked: true, isCurrent: false, proximity });
+    assert.ok(cls.includes(colorCls), `书签刻度 proximity=${String(proximity)} 必须保持 ${colorCls}，实得：${cls}`);
+    assert.ok(cls.includes(widthCls), `书签刻度 proximity=${String(proximity)} 宽度必须为 ${widthCls}，实得：${cls}`);
+    assert.ok(!cls.includes("bg-fg") && !cls.includes("bg-muted"), `书签刻度不得被悬停非书签色覆盖，实得：${cls}`);
+  }
+
+  // 未加书签刻度保持既有阶梯
+  assert.match(partsMod.resolveNavTickBarClassName({ isBookmarked: false, isCurrent: false, proximity: 0 }), /w-\[26px\][\s\S]*bg-fg/);
+  assert.match(partsMod.resolveNavTickBarClassName({ isBookmarked: false, isCurrent: false, proximity: 1 }), /w-\[20px\][\s\S]*bg-fg\/80/);
+  assert.match(partsMod.resolveNavTickBarClassName({ isBookmarked: false, isCurrent: false, proximity: 2 }), /w-\[14px\][\s\S]*bg-muted\/75/);
+  assert.match(partsMod.resolveNavTickBarClassName({ isBookmarked: false, isCurrent: false, proximity: 3 }), /w-\[10px\][\s\S]*bg-muted\/60/);
+  assert.match(partsMod.resolveNavTickBarClassName({ isBookmarked: false, isCurrent: true, proximity: undefined }), /w-3\.5[\s\S]*bg-fg/);
+});
+
+test("[OPT-035] 缺陷 1 修复：VirtualizedTranscript.scrollToItem 兼容 id 与 turnId（优先用户消息），轨道点按不吞点击并统一走 executeEntryJump", async () => {
+  const server = await getPaneScrollSsrServer();
+  const vtMod = await server.ssrLoadModule("/src/engines/virtual/VirtualizedTranscript.tsx");
+  const scrollHelperMod = await server.ssrLoadModule("/src/workspace/conversation/ConversationPaneScrollHelpers.ts");
+
+  assert.equal(typeof vtMod.findTranscriptRowIndexForScroll, "function", "VirtualizedTranscript 必须导出 findTranscriptRowIndexForScroll");
+  assert.equal(typeof scrollHelperMod.tryScrollVirtualTarget, "function", "ConversationPaneScrollHelpers 必须导出 tryScrollVirtualTarget");
+
+  const rows = [
+    { id: "sys-1", turnId: "turn-1", role: "system" },
+    { id: "u-1", turnId: "turn-1", role: "user" },
+    { id: "a-1", turnId: "turn-1", role: "assistant" },
+    { id: "a-2", turnId: "turn-2", role: "assistant" },
+  ];
+  assert.equal(vtMod.findTranscriptRowIndexForScroll(rows, "a-1"), 2, "优先精确匹配 entry.id");
+  assert.equal(vtMod.findTranscriptRowIndexForScroll(rows, "turn-1"), 1, "按 turnId 匹配时优先落在该轮首条用户消息");
+  assert.equal(vtMod.findTranscriptRowIndexForScroll(rows, "turn-2"), 3, "该轮无用户消息时回退该轮首条条目");
+  assert.equal(vtMod.findTranscriptRowIndexForScroll(rows, "missing-id"), -1, "目标不存在返回 -1");
+
+  const tried = [];
+  assert.equal(
+    scrollHelperMod.tryScrollVirtualTarget(
+      id => {
+        tried.push(id);
+        return id === "turn-9";
+      },
+      "msg-9",
+      "turn-9",
+    ),
+    true,
+    "messageId 未命中时应自动回退尝试 turnId",
+  );
+  assert.deepEqual(tried, ["msg-9", "turn-9"]);
+  assert.equal(
+    scrollHelperMod.tryScrollVirtualTarget(() => false, "missing", "missing-turn"),
+    false,
+    "目标不在 visibleItems 中必须返回 false",
+  );
+
+  // 源码约束：handleTrackPointerDown 不在按下瞬间 setPointerCapture，且点按统一走 onExecuteEntryJump 并设置防重窗口
+  const partsSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/UserMessageNavRailParts.tsx"), "utf8");
+  const downBlock = partsSrc.slice(partsSrc.indexOf("const handleTrackPointerDown"), partsSrc.indexOf("const handleTrackPointerMove"));
+  assert.doesNotMatch(downBlock, /setPointerCapture/, "handleTrackPointerDown 严禁立即 setPointerCapture 吞掉子按钮原生 click");
+  assert.match(partsSrc, /onExecuteEntryJump/, "轨道点按必须统一收敛至 executeEntryJump（覆盖已加载与未加载项）");
 });

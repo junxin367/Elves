@@ -1,58 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createTurnIndexCache } from "../../protocol/conversation/user-message-nav";
-import { isSessionStoreSyncingError, sessionStoreSyncingMessage } from "../../protocol/core/store";
 import type { TurnIndexResponse } from "../runtime/conversationController";
 import type { NavRemoteEntry, NavRemoteJumpResult, ResolvedNavEntry } from "./UserMessageNavPreview";
-import { scheduleNavIdleTask } from "./UserMessageNavRail";
+import { type NavTurnIndexResponseLike, normalizeTurnIndexResponseEntries, scheduleNavIdleTask } from "./userMessageNavRailModel";
 
 /**
- * 按 6072e9be6 恢复（LP-0306 / LP-0585）：旧位置 assets/harness/features/conversation/user-message-nav.js:478-548
- * 将 /api/read/turnIndex 响应按 turnSeq 升序规范映射为 UserMessageNavRail 消费的 NavRemoteEntry[]。
+ * 将 /api/read/turnIndex 响应按 turnSeq 升序规范映射为 UserMessageNavRail 消费的 NavRemoteEntry[]（复用单源规范化函数）。
  */
 export function mapTurnIndexResponseToNavEntries(response: TurnIndexResponse | null | undefined): readonly NavRemoteEntry[] {
-  const rawRec = response as
-    | { readonly turns?: readonly Readonly<Record<string, unknown>>[]; readonly entries?: readonly Readonly<Record<string, unknown>>[] }
-    | null
-    | undefined;
-  const rawList = Array.isArray(rawRec?.turns) ? rawRec.turns : Array.isArray(rawRec?.entries) ? rawRec.entries : [];
-  const usable = rawList
-    .filter(item => {
-      if (!item || typeof item !== "object") return false;
-      const role = typeof item.role === "string" ? item.role.trim() : "";
-      const preview = typeof item.userPreview === "string" ? item.userPreview.trim() : "";
-      if (role && role !== "user" && !preview) return false;
-      const tid = typeof item.turnId === "string" ? item.turnId.trim() : typeof item.id === "string" ? item.id.trim() : "";
-      const seq = typeof item.turnSeq === "number" && Number.isInteger(item.turnSeq) && item.turnSeq >= 0 ? item.turnSeq : null;
-      return Boolean(tid || seq !== null);
-    })
-    .slice();
-  usable.sort((a, b) => {
-    const seqA = typeof a.turnSeq === "number" && Number.isInteger(a.turnSeq) ? a.turnSeq : null;
-    const seqB = typeof b.turnSeq === "number" && Number.isInteger(b.turnSeq) ? b.turnSeq : null;
-    if (seqA !== null && seqB !== null && seqA !== seqB) return seqA - seqB;
-    return 0;
-  });
-  return usable.map((raw, idx) => {
-    const turnId = (typeof raw.turnId === "string" ? raw.turnId.trim() : typeof raw.id === "string" ? raw.id.trim() : "") || null;
-    const turnSeq = typeof raw.turnSeq === "number" && Number.isInteger(raw.turnSeq) && raw.turnSeq >= 0 ? raw.turnSeq : null;
-    const entryKey = turnId || (turnSeq !== null ? `seq:${turnSeq}` : `remote:${idx}`);
-    const userPreview = (typeof raw.userPreview === "string" ? raw.userPreview.replace(/\s+/g, " ").trim() : "") || "（历史消息）";
-    const replyPreview = typeof raw.replyPreview === "string" ? raw.replyPreview.replace(/\s+/g, " ").trim() : "";
-    return {
-      id: entryKey,
-      ordinal: idx + 1,
-      turnId,
-      turnSeq,
-      userPreview,
-      replyPreview,
-      loaded: false,
-      bookmarkKey: turnId || (turnSeq !== null ? `seq:${turnSeq}` : null),
-    };
-  });
+  return normalizeTurnIndexResponseEntries(response as NavTurnIndexResponseLike | null | undefined);
 }
 
 /**
- * 按 6072e9be6 恢复（LP-0306 / LP-0587）：旧位置 assets/harness/features/conversation/user-message-nav.js:1469-1527
  * 将 conversation.jumpToTurn 返回值规范映射为 UserMessageNavRail 消费的 NavRemoteJumpResult。
  */
 export function mapTurnJumpOutcomeToNavResult(outcome: {
@@ -82,7 +41,6 @@ export function mapTurnJumpOutcomeToNavResult(outcome: {
 
 export interface TurnIndexRemoteState {
   readonly remoteEntries: readonly NavRemoteEntry[] | undefined;
-  readonly syncErrorMessage: string | null;
   readonly syncLoading: boolean;
 }
 
@@ -102,20 +60,14 @@ export interface TurnIndexRemoteControllerOptions {
   readonly maxThreads?: number;
 }
 
-function isTurnIndexSyncingFailure(error: unknown): boolean {
-  if (isSessionStoreSyncingError(error)) return true;
-  if (!error || typeof error !== "object") return false;
-  const err = error as { readonly code?: unknown; readonly status?: unknown; readonly errorCode?: unknown };
-  return err.status === 503 || err.code === 503 || err.errorCode === "session_store_syncing";
-}
-
 /**
- * 按 6072e9be6 恢复（LP-0584 / LP-0585）：旧位置 assets/harness/features/conversation/user-message-nav.js:554-610,1680-1755 & user-message-nav-status.js:56-104
+ * 用户要求（OPT-035，对齐 Codex App 26.1215.5372.0）：
  * 管理 /api/read/turnIndex 远端轻目录的 30s TTL / 32 会话 LRU 缓存、按 scope+threadId 隔离、
- * 空闲帧零阻塞发起、切换会话/授权立即 abort、503 sessionStoreSyncing 提示与单会话局部重试。
+ * 空闲帧零阻塞发起与切换会话/授权立即 abort；同步失败（含 503 sessionStoreSyncing）一律静默降级，
+ * 不弹报错 Toast、不挂载轨道下方警告卡，后续就绪或切回重进时自动补齐。
  */
 export function createTurnIndexRemoteController(options: TurnIndexRemoteControllerOptions) {
-  const { readTurnIndex, onNotice, onStateChange, scheduleIdle = cb => scheduleNavIdleTask(cb), now, ttlMs, maxThreads } = options;
+  const { readTurnIndex, onStateChange, scheduleIdle = cb => scheduleNavIdleTask(cb), now, ttlMs, maxThreads } = options;
   const cache = createTurnIndexCache({
     ...(now ? { now } : {}),
     ...(typeof ttlMs === "number" ? { ttlMs } : {}),
@@ -129,7 +81,6 @@ export function createTurnIndexRemoteController(options: TurnIndexRemoteControll
   let cancelIdle: (() => void) | null = null;
   let state: TurnIndexRemoteState = {
     remoteEntries: undefined,
-    syncErrorMessage: null,
     syncLoading: false,
   };
 
@@ -157,14 +108,14 @@ export function createTurnIndexRemoteController(options: TurnIndexRemoteControll
     const threadId = target.threadId?.trim() || "";
     const scope = target.scope || "";
     if (!target.enabled || !threadId) {
-      emit({ remoteEntries: undefined, syncErrorMessage: null, syncLoading: false });
+      emit({ remoteEntries: undefined, syncLoading: false });
       return;
     }
 
     if (!forceRefresh) {
       const cached = cache.get(scope, threadId) as readonly NavRemoteEntry[] | null;
       if (cached) {
-        emit({ remoteEntries: cached, syncErrorMessage: null, syncLoading: false });
+        emit({ remoteEntries: cached, syncLoading: false });
         return;
       }
     }
@@ -173,7 +124,6 @@ export function createTurnIndexRemoteController(options: TurnIndexRemoteControll
     activeAbort = controller;
     emit({
       remoteEntries: forceRefresh ? state.remoteEntries : undefined,
-      syncErrorMessage: forceRefresh ? state.syncErrorMessage : null,
       syncLoading: true,
     });
 
@@ -186,18 +136,12 @@ export function createTurnIndexRemoteController(options: TurnIndexRemoteControll
           activeAbort = null;
           const mapped = mapTurnIndexResponseToNavEntries(resp);
           cache.set(scope, threadId, mapped);
-          emit({ remoteEntries: mapped, syncErrorMessage: null, syncLoading: false });
+          emit({ remoteEntries: mapped, syncLoading: false });
         })
-        .catch(error => {
+        .catch(() => {
           if (disposed || reqEpoch !== epoch || controller.signal.aborted) return;
           activeAbort = null;
-          if (isTurnIndexSyncingFailure(error)) {
-            const msg = sessionStoreSyncingMessage(error);
-            onNotice?.(msg, true);
-            emit({ remoteEntries: state.remoteEntries, syncErrorMessage: msg, syncLoading: false });
-            return;
-          }
-          emit({ remoteEntries: state.remoteEntries, syncErrorMessage: null, syncLoading: false });
+          emit({ remoteEntries: state.remoteEntries, syncLoading: false });
         });
     });
   };
@@ -248,27 +192,24 @@ export interface UseUserMessageNavRemoteOptions {
     readonly errorCode?: string;
     readonly error?: unknown;
   }>;
-  readonly onNotice?: (message: string, isError?: boolean) => void;
 }
 
 /**
- * 桌面主会话用户消息导航远端目录与跳转 Hook（封装 /api/read/turnIndex 缓存、同步错误重试与 /api/read/turnsAround 跳转）。
+ * 桌面主会话用户消息导航远端目录与跳转 Hook（封装 /api/read/turnIndex 缓存与 /api/read/turnsAround 跳转，失败静默降级）。
  */
-export function useUserMessageNavRemote({ enabled, scope, threadId, readTurnIndex, jumpToTurn, onNotice }: UseUserMessageNavRemoteOptions) {
+export function useUserMessageNavRemote({ enabled, scope, threadId, readTurnIndex, jumpToTurn }: UseUserMessageNavRemoteOptions) {
   const [navState, setNavState] = useState<TurnIndexRemoteState>({
     remoteEntries: undefined,
-    syncErrorMessage: null,
     syncLoading: false,
   });
 
-  const depsRef = useRef({ readTurnIndex, onNotice });
-  depsRef.current = { readTurnIndex, onNotice };
+  const depsRef = useRef({ readTurnIndex });
+  depsRef.current = { readTurnIndex };
 
   const controllerRef = useRef<ReturnType<typeof createTurnIndexRemoteController> | null>(null);
   if (!controllerRef.current) {
     controllerRef.current = createTurnIndexRemoteController({
       readTurnIndex: (tid, signal) => depsRef.current.readTurnIndex(tid, signal),
-      onNotice: (msg, isError) => depsRef.current.onNotice?.(msg, isError),
       onStateChange: next => setNavState(next),
     });
   }
@@ -285,10 +226,6 @@ export function useUserMessageNavRemote({ enabled, scope, threadId, readTurnInde
     [],
   );
 
-  const handleRetrySync = useCallback(() => {
-    controllerRef.current?.retry();
-  }, []);
-
   const handleJumpToRemoteTurn = useCallback(
     async (entry: ResolvedNavEntry, options: { readonly signal: AbortSignal }): Promise<NavRemoteJumpResult> => {
       if (!threadId) return { ok: false, reason: "no_thread" };
@@ -304,9 +241,6 @@ export function useUserMessageNavRemote({ enabled, scope, threadId, readTurnInde
 
   return {
     navRemoteEntries: navState.remoteEntries,
-    navSyncErrorMessage: navState.syncErrorMessage,
-    navSyncLoading: navState.syncLoading,
-    handleNavRetrySync: handleRetrySync,
     handleJumpToRemoteTurn,
   };
 }

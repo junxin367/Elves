@@ -428,8 +428,6 @@ export interface ConversationDockStageOptionalExtras {
   readonly onQuoteNotice?: (message: string, isError?: boolean) => void;
   /** 按 6072e9be6 恢复（LP-0306）：远端用户消息导览目录与跳转透传 */
   readonly navRemoteEntries?: readonly NavRemoteEntry[];
-  readonly navSyncErrorMessage?: string | null;
-  readonly onNavRetrySync?: () => void;
   readonly onJumpToRemoteTurn?: (entry: ResolvedNavEntry, options: { readonly signal: AbortSignal }) => Promise<NavRemoteJumpResult>;
   readonly onScrollToVirtualTurn?: (entry: ResolvedNavEntry) => void;
   /** 按 6072e9be6 恢复（LP-0824）：输入区折叠态触底滚动展开回调 */

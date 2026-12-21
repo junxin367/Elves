@@ -29,7 +29,11 @@ import type {
   collapseTranscriptRetryErrorItems,
   transitionApprovalDockMode,
 } from "./conversationModel";
-import { observeConversationPaneSendTimingMessages, observeConversationPaneSendTimingQueue } from "./conversationPaneModel";
+import {
+  detachAutoFollowBeforeScrollNavigate,
+  observeConversationPaneSendTimingMessages,
+  observeConversationPaneSendTimingQueue,
+} from "./conversationPaneModel";
 import type { ConversationPaneProps as BaseConversationPaneProps } from "./conversationPaneTypes";
 import {
   type LocateQuoteDomElement,
@@ -613,20 +617,23 @@ export function usePaneMediaAndJumpActions({
     [handleJumpToQuoteSource, handleOpenMediaImageWithTrigger, handlePreviewMarkdownMediaWithTrigger, interactions],
   );
 
-  // 按 6072e9be6 恢复（LP-0825 / LP-0159 / LP-0587）：消息导览与引用跳转前开启编程式导航保护锁，并透传布尔定位结果以驱动目标缺失提示。
+  // 按 6072e9be6 恢复（LP-0825 / LP-0159 / LP-0587）+ OPT-035 缺陷 1 修复：
+  // 跳转前先断开贴底自动跟随并开启编程式导航保护锁，DOM 未命中时由 interactions.handleJumpToMessage 经 scrollToItemRef 驱动虚拟列表挂载。
   const handleJumpToMessageWithLock = useCallback(
     (messageId: string, entry?: UserMessageNavEntry): boolean => {
       const host = transcriptHostRef.current;
+      detachAutoFollowBeforeScrollNavigate(localScrollAnchorRef.current, props.onAutoFollowChange);
       const targetEl = findTranscriptMessageNode(host, messageId, entry?.turnId);
       const isRemoteImmediate = (entry as { readonly loaded?: boolean } | undefined)?.loaded === false;
       const reducedMotion =
         typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
       beginPaneProgrammaticNavigationToMessage(localScrollAnchorRef.current, host, targetEl as unknown as LocateQuoteDomElement | null, {
         smooth: !isRemoteImmediate && !reducedMotion,
+        ...(targetEl ? {} : { durationMs: 320 }),
       });
       return interactions.handleJumpToMessage(messageId, entry);
     },
-    [interactions, localScrollAnchorRef, transcriptHostRef],
+    [interactions, localScrollAnchorRef, props.onAutoFollowChange, transcriptHostRef],
   );
 
   return { paneInteractions, handleJumpToQuoteSource, handleJumpToMessageWithLock };

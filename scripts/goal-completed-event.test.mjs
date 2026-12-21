@@ -1513,7 +1513,7 @@ test("[LP-0111] 用户消息导览远端 ok:true 缺失目标禁误跳并报错�
   };
   const notices = [];
 
-  // 1) 模拟接口返回 { ok: true } 但未携带目标定位信息或 DOM/目标校验缺失 -> 仍判失败、通知报错、绝不误跳相邻消息
+  // 1) 模拟接口返回 { ok: true } 但未携带目标定位信息或 DOM/目标校验缺失 -> 仍判失败、完全静默中止、绝不误跳相邻消息且不弹报错 Toast
   const bareOk = await navRailMod.runRemoteNavEntryJump({
     entry: remoteEntry,
     signal: new AbortController().signal,
@@ -1521,9 +1521,6 @@ test("[LP-0111] 用户消息导览远端 ok:true 缺失目标禁误跳并报错�
     onNotice: (msg, isError) => notices.push({ msg, isError }),
   });
   assert.equal(bareOk.ok, false, "接口仅返回 { ok: true } 无目标定位证据时必须判失败，绝不误跳");
-  assert.match(bareOk.errorMessage || "", /删除|回退|无法定位/);
-  assert.match(notices.at(-1)?.msg || "", /删除|回退|无法定位/);
-  assert.equal(notices.at(-1)?.isError, true);
 
   const domMissing = await navRailMod.runRemoteNavEntryJump({
     entry: remoteEntry,
@@ -1533,9 +1530,8 @@ test("[LP-0111] 用户消息导览远端 ok:true 缺失目标禁误跳并报错�
     onNotice: (msg, isError) => notices.push({ msg, isError }),
   });
   assert.equal(domMissing.ok, false, "ok:true 但 DOM 缺失目标节点时必须判失败，绝不误跳相邻消息");
-  assert.match(domMissing.errorMessage || "", /删除|回退|无法定位/);
 
-  // 2) 404 / not_found_or_unavailable 绝不暴露内部原因码；503 sessionStoreSyncing 保留服务端中文提示
+  // 2) 404 / not_found_or_unavailable 与 503 sessionStoreSyncing 均完全静默中止，不弹报错 Toast
   const notFound = await navRailMod.runRemoteNavEntryJump({
     entry: remoteEntry,
     signal: new AbortController().signal,
@@ -1543,8 +1539,6 @@ test("[LP-0111] 用户消息导览远端 ok:true 缺失目标禁误跳并报错�
     onNotice: (msg, isError) => notices.push({ msg, isError }),
   });
   assert.equal(notFound.ok, false);
-  assert.equal(String(notFound.errorMessage || "").includes("not_found_or_unavailable"), false);
-  assert.ok(notices.every(n => !String(n.msg || "").includes("not_found_or_unavailable")));
 
   const syncingMsg = "会话记录正在同步中，请稍后重试";
   const syncing = await navRailMod.runRemoteNavEntryJump({
@@ -1554,7 +1548,7 @@ test("[LP-0111] 用户消息导览远端 ok:true 缺失目标禁误跳并报错�
     onNotice: (msg, isError) => notices.push({ msg, isError }),
   });
   assert.equal(syncing.ok, false);
-  assert.equal(syncing.errorMessage, syncingMsg);
+  assert.equal(notices.length, 0, "OPT-035：远端跳转失败/目标缺失必须完全静默中止，不得调用 onNotice 弹报错 Toast");
 
   // 3) 预览卡远端未加载(is-remote) → 加载中(is-loading) → 已加载(is-ready) 状态流转，打开期间必须同步最新 entries 而不是停留在陈旧快照
   assert.equal(typeof navRailMod.resolveLiveNavPreviewEntry, "function", "必须导出 resolveLiveNavPreviewEntry 以实时同步打开中的预览卡条目");
@@ -1583,11 +1577,9 @@ test("[LP-0111] 用户消息导览远端 ok:true 缺失目标禁误跳并报错�
         canBookmark: true,
         topOffsetPx: 40,
         loading: opts.loading === true,
-        errorText: opts.errorText ?? "",
         bookmarkBtnRef: { current: null },
         onToggleBookmark: () => {},
         onJump: () => {},
-        onRetryRemote: () => {},
         onKeyDown: () => {},
         onMouseEnter: () => {},
         onMouseLeave: () => {},
@@ -1595,23 +1587,20 @@ test("[LP-0111] 用户消息导览远端 ok:true 缺失目标禁误跳并报错�
     );
 
   const remoteHtml = renderPreview(remoteEntry);
-  assert.match(remoteHtml, /data-reply-state="is-remote"/);
+  assert.match(remoteHtml, />跳转定位</, "未加载历史顶栏文案必须统一为「跳转定位」");
+  assert.doesNotMatch(remoteHtml, /data-role="user-msg-nav-reply"|点击加载并定位/, "OPT-035：移除底部回复区与常驻引导");
   assert.doesNotMatch(remoteHtml, /data-role="user-msg-nav-artifacts"/, "无产出时必须隐藏产出芯片容器");
 
   const loadingHtml = renderPreview(remoteEntry, { loading: true });
-  assert.match(loadingHtml, /data-reply-state="is-loading"/);
+  assert.match(loadingHtml, /data-role="user-msg-nav-loading"/);
+  assert.match(loadingHtml, /正在加载该轮历史…/);
 
   const readyHtml = renderPreview(liveAfterLoad);
-  assert.match(readyHtml, /data-reply-state="is-ready"/);
-  assert.match(readyHtml, /已成功加载远端回复/);
+  assert.doesNotMatch(readyHtml, /data-role="user-msg-nav-reply"|已成功加载远端回复/, "OPT-035：已加载预览卡不展示底部 AI 回复");
   assert.match(readyHtml, /data-role="user-msg-nav-artifacts"/);
   assert.match(readyHtml, /\+2/, "4 项产出必须最多显示 2 枚芯片并折叠为 +2");
 
-  const errorRetryHtml = renderPreview(remoteEntry, { errorText: syncingMsg });
-  assert.match(errorRetryHtml, /data-reply-state="is-error"/);
-  assert.match(errorRetryHtml, /data-role="user-msg-nav-retry-jump"/, "503 同步中预览卡必须提供重试按钮");
-
-  // 4) 同步报错横幅展示服务端中文消息与重试按钮
+  // 4) 目录同步失败时静默降级，不渲染轨道下方同步警告卡
   const syncRailHtml = renderToStaticMarkup(
     React.createElement(navRailMod.UserMessageNavRail, {
       items: [],
@@ -1619,14 +1608,10 @@ test("[LP-0111] 用户消息导览远端 ok:true 缺失目标禁误跳并报错�
       isDesktopMain: true,
       enabled: true,
       threadId: "thread-sync",
-      syncErrorMessage: syncingMsg,
-      onRetrySync: () => {},
       onJumpToMessage: () => {},
     }),
   );
-  assert.match(syncRailHtml, /data-role="user-msg-nav-sync-notice"/);
-  assert.match(syncRailHtml, /会话记录正在同步中，请稍后重试/);
-  assert.match(syncRailHtml, /重试加载消息目录/);
+  assert.doesNotMatch(syncRailHtml, /user-msg-nav-sync-notice|重试加载消息目录/);
 });
 
 // 补齐 LP-0794 两处薄透传：workspaceViewProjectors.ts::onLoadSubagents 与 ReaderTabContentDispatcher.tsx::case "subagents"
@@ -1758,12 +1743,10 @@ test("[LP-0840] shouldSuppressReadReport 遵守 autoFollow=false 抑制自动已
   assert.equal(paneMod.shouldSuppressPaneAutoRead({ windowMode: "live_tail", isReadOnly: false, autoFollow: false }), true);
   assert.equal(paneMod.shouldSuppressPaneAutoRead({ windowMode: "live_tail", isReadOnly: false, autoFollow: true }), false);
 
-  // 核对 ConversationPane 真实透传全部 7 条 C1b 回调/状态（GoalBannerCard 2 条 + UserMessageNavRail 4 条 + autoFollow 1 条）
+  // 核对 ConversationPane 真实透传 GoalBannerCard / UserMessageNavRail / autoFollow 有效接线（OPT-035 已移除 syncErrorMessage/onRetrySync 同步警告卡透传）
   const paneSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationPane.tsx"), "utf8");
   assert.match(paneSrc, /onCheckReceipt=/, "ConversationPane 必须透传 GoalBannerCardProps.onCheckReceipt");
   assert.match(paneSrc, /onManualUnlock=/, "ConversationPane 必须透传 GoalBannerCardProps.onManualUnlock");
-  assert.match(paneSrc, /syncErrorMessage=\{props\.navSyncErrorMessage\}/, "ConversationPane 必须透传 UserMessageNavRailProps.syncErrorMessage");
-  assert.match(paneSrc, /onRetrySync=\{props\.onNavRetrySync\}/, "ConversationPane 必须透传 UserMessageNavRailProps.onRetrySync");
   assert.match(paneSrc, /onJumpToRemoteTurn=\{props\.onJumpToRemoteTurn\}/, "ConversationPane 必须透传 UserMessageNavRailProps.onJumpToRemoteTurn");
   assert.match(paneSrc, /onScrollToVirtualTurn=\{handleScrollToVirtualTurn\}/, "ConversationPane 必须透传 UserMessageNavRailProps.onScrollToVirtualTurn");
   assert.match(paneSrc, /autoFollow/, "ConversationPane 必须透传 autoFollow 给已读抑制判定");

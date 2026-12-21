@@ -4048,15 +4048,23 @@ test("[LP-0328] user-message-nav 书签跨授权隔离：WorkspaceRootApp 透传
   // 无稳定键条目 -> 书签按钮禁用（disabled + aria-disabled="true"）
   const disabledPreviewHtml = renderToStaticMarkup(
     React.createElement(NavPreviewBubble, {
-      entry: { id: "u-no-key", messageId: "u-no-key", bookmarkKey: "", preview: "无稳定键消息", index: 4, loaded: true, artifacts: [] },
+      entry: {
+        id: "u-no-key",
+        ordinal: 4,
+        messageId: "u-no-key",
+        turnId: null,
+        bookmarkKey: "",
+        userPreview: "无稳定键消息",
+        replyPreview: "",
+        loaded: true,
+        artifacts: [],
+      },
       bookmarked: false,
       topOffsetPx: 100,
       loading: false,
-      errorText: "",
       bookmarkBtnRef: { current: null },
       onToggleBookmark: () => {},
       onJump: () => {},
-      onRetryRemote: () => {},
       onKeyDown: () => {},
       onMouseEnter: () => {},
       onMouseLeave: () => {},

@@ -5401,10 +5401,9 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   const [renameSideTarget, setRenameSideTarget] = useState<{ readonly item: ReaderSideSessionData; readonly draft: string; readonly busy: boolean } | null>(
     null,
   );
-  // 按 6072e9be6 恢复（LP-0083 / LP-0306 / LP-0280 / LP-0584 / LP-0585 / LP-0587）：抽离远端 /api/read/turnIndex 轻目录缓存（30s TTL / 32 LRU）、
-  // 留白不足隐藏立即 abort（onNavGutterEligibleChange -> navGutterEligible）、经 scheduleNavIdleTask 空闲帧零阻塞调度、503 sessionStoreSyncing 重试与 /api/read/turnsAround 跳转。
+  // 抽离远端 /api/read/turnIndex 轻目录缓存（30s TTL / 32 LRU）、留白不足隐藏立即 abort、空闲帧零阻塞调度与 /api/read/turnsAround 跳转（OPT-035：同步与跳转失败完全静默降级）。
   const [navGutterEligible, setNavGutterEligible] = useState(true);
-  const { navRemoteEntries, navSyncErrorMessage, navSyncLoading, handleNavRetrySync, handleJumpToRemoteTurn } = useUserMessageNavRemote({
+  const { navRemoteEntries, handleJumpToRemoteTurn } = useUserMessageNavRemote({
     enabled:
       !creating && Boolean(selectedThreadId) && authState.authenticated && transportConnected && !effectiveIsMobile && !isAndroidContainer && navGutterEligible,
     scope: authScopeKey,
@@ -5430,7 +5429,6 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         signal.addEventListener("abort", onAbort, { once: true });
       }),
     jumpToTurn: (tid, params) => conversation.jumpToTurn(tid, params),
-    onNotice: showNotice,
   });
   const sideCreationHandlesRef = useRef<Map<string, { readonly handle: SideCreationHandle; canceled: boolean }>>(new Map());
   const mobileSideCreationCanceledRef = useRef<Set<string>>(new Set());
@@ -8010,14 +8008,10 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
               });
             }
           },
-          // 按 6072e9be6 恢复（LP-0306 / LP-0280 / LP-0584 / LP-0585 / LP-0587）：透传远端 /api/read/turnIndex 轻目录、留白可用态回调、加载禁态、跳转与 Toast 通知。
+          // 透传远端 /api/read/turnIndex 轻目录、留白可用态回调与远端轮次跳转（OPT-035：同步与跳转失败静默降级）。
           navRemoteEntries,
           onNavGutterEligibleChange: setNavGutterEligible,
-          navSyncErrorMessage,
-          navSyncLoading,
-          onNavRetrySync: handleNavRetrySync,
           onJumpToRemoteTurn: handleJumpToRemoteTurn,
-          onNavNotice: showNotice,
           onOpenBrowser: path => localFileMenu.openBrowser(path),
           getFileMenuOptions: localFileMenu.getFileMenuOptions,
           prefetchFileContextMenu: localFileMenu.prefetchFileContextMenu,

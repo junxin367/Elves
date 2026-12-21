@@ -30,7 +30,23 @@ import { createTranscriptAnchorExecutor, readRealContentHeight, type TranscriptA
 export interface TranscriptRowItem {
   readonly id: string;
   readonly key?: string;
+  readonly turnId?: string | null;
+  readonly role?: string;
   readonly estimatedHeight?: number;
+}
+
+/**
+ * 用户要求（OPT-035 缺陷 1 修复）：
+ * 虚拟滚动列表按目标标识查找行索引，优先精确匹配条目 id；未命中时按 turnId 匹配且优先落在该轮首条用户消息，
+ * 确保屏外已加载消息与远端 turnsAround 补载写回后的轮次均可准确滚入视口并挂载。
+ */
+export function findTranscriptRowIndexForScroll<T extends TranscriptRowItem>(items: readonly T[], targetId: string): number {
+  if (!targetId) return -1;
+  const exactIdx = items.findIndex(entry => entry.id === targetId);
+  if (exactIdx >= 0) return exactIdx;
+  const userTurnIdx = items.findIndex(entry => entry.turnId === targetId && entry.role === "user");
+  if (userTurnIdx >= 0) return userTurnIdx;
+  return items.findIndex(entry => entry.turnId === targetId);
 }
 
 /**
@@ -1189,13 +1205,14 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
   const latestSnapshotCtxRef = useRef({ sessionKey, items, scopedItemKeys, virtualizer, scrollSnapshotStore });
   latestSnapshotCtxRef.current = { sessionKey, items, scopedItemKeys, virtualizer, scrollSnapshotStore };
 
-  // 按 6072e9be6 恢复（LP-0656）：暴露按条目 ID 滚入虚拟视口的回调，使静态引用胶囊能定位已加载但被虚拟卸载的历史消息。
+  // 按 6072e9be6 恢复（LP-0656）+ OPT-035 缺陷 1 修复：暴露按条目 ID / turnId 滚入虚拟视口的回调，
+  // 使引用定位与用户消息导航均能驱动已加载但被虚拟卸载的屏外消息及远端补载消息挂载。
   useEffect(() => {
     if (!onRegisterScrollToItem) return;
-    const scrollToItem = (itemId: string): boolean => {
-      if (!itemId) return false;
+    const scrollToItem = (targetId: string): boolean => {
+      if (!targetId) return false;
       const cur = latestSnapshotCtxRef.current;
-      const idx = cur.items.findIndex(entry => entry.id === itemId);
+      const idx = findTranscriptRowIndexForScroll(cur.items, targetId);
       if (idx < 0) return false;
       controller.beginProgrammaticNavigation({ smooth: false, durationMs: 320 });
       cur.virtualizer.scrollToIndex(idx, { align: "center" });
