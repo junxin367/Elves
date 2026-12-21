@@ -381,7 +381,8 @@ export function QueuedRowControls({
               open={moreMenuOpen}
               onOpenChange={setMoreMenuOpen}
               items={menuItems}
-              side="top"
+              // 用户要求对齐 6072e9be6 queue.js:724-733 与 ui/popup.js:783：排队更多菜单默认优先向下展开，下方放不下且上方更大时自动向上翻转。
+              side="bottom"
               menuWidth={112}
               popupAutoWidth
               trigger={

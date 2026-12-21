@@ -12149,6 +12149,12 @@ test("[LP-0644] 队列压缩文案、固定「暂停消息」菜单、菜单键�
       `${sel} 须在拖拽期间禁用 pointer-events`,
     );
   }
+  const queuePartsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/QueueSectionParts.tsx"), "utf8");
+  assert.match(
+    queuePartsSrc,
+    /<PopoverMenu[\s\S]{0,260}side="bottom"[\s\S]{0,200}data-role="queued-more-btn"/,
+    "队列更多菜单须对齐基线优先向下展开（side=bottom）",
+  );
 });
 
 test("[LP-0598] 目标提交恢复横幅全分支与跨会话隔离核对（搬运 cross-device-recovery-audit.test.mjs:966）", async () => {
