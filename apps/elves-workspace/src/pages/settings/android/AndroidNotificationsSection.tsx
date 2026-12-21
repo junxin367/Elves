@@ -187,6 +187,7 @@ function DeviceStatusCard({ androidState, settings, busy, pendingAction, onActio
   return (
     <SettingsSection title="本机状态">
       <SettingsCard>
+        {/* 对齐基线 6072e9be6（features.css:430,1536）：手机端窄列下标题、状态徽章与说明占满整行宽度，双操作按钮移至下方右对齐并支持换行，避免挤压竖排或遮挡徽章。 */}
         <SettingRow
           title="系统通知权限"
           badge={
@@ -195,8 +196,10 @@ function DeviceStatusCard({ androidState, settings, busy, pendingAction, onActio
             </Badge>
           }
           description={perm.text}
+          stackOnNarrow
+          controlClassName="max-[760px]:justify-end"
           control={
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center justify-end gap-2">
               {androidState.permission !== "granted" ? (
                 <Button
                   variant={androidState.permission === "prompt" ? "primary" : "secondary"}
@@ -446,7 +449,7 @@ export function AndroidNotificationsSection({ bridge, fromLogin = false, classNa
   const summaryText = feedback.text || (androidState?.supported ? buildNotificationSummary(androidState, effectiveSettings) : "");
 
   return (
-    <div data-testid="settings-section-android-notifications" className={cn("appearance-subpage flex flex-col gap-6", className)}>
+    <div data-testid="settings-section-android-notifications" className={cn("appearance-subpage flex flex-col", className)}>
       <header className="mb-3.5 flex flex-col max-[760px]:mb-2.5">
         <h2 className="m-0 text-[1.65rem] font-semibold leading-[1.35] text-fg max-[760px]:text-[1.4rem]">通知事件</h2>
         <p className="mt-1 mb-0 text-[0.85714rem] leading-[1.5] text-fg-secondary">
@@ -471,7 +474,7 @@ export function AndroidNotificationsSection({ bridge, fromLogin = false, classNa
       ) : androidState && !androidState.supported ? (
         <StateBlock kind="permission" density="compact" title="暂不支持通知设置" description="当前 Android App 版本暂不支持通知设置，请更新 App。" />
       ) : androidState ? (
-        <>
+        <div className="flex flex-col gap-6">
           <NotificationSwitchesCard
             settings={effectiveSettings}
             canWriteShared={canWriteShared}
@@ -498,7 +501,7 @@ export function AndroidNotificationsSection({ bridge, fromLogin = false, classNa
               {summaryText}
             </p>
           ) : null}
-        </>
+        </div>
       ) : null}
     </div>
   );

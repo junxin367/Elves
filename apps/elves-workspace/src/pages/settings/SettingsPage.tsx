@@ -549,10 +549,10 @@ export function SettingsPage({
         <div
           ref={contentScrollRef}
           data-testid="settings-content-scroll"
+          // 对齐基线 6072e9be6（features.css:508）：安全区落在滚动容器外边界而非内部 padding，防止页面上滑时文字穿透 Android 沉浸式状态栏，同时保持外层 bg-bg 通顶通底。
           className={cn(
             "flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto",
-            "pt-[calc(32px+var(--safe-area-top,0px))] pr-[var(--safe-area-right,0px)] pb-[calc(40px+var(--safe-area-bottom,0px))]",
-            "max-[760px]:pt-[calc(20px+var(--safe-area-top,0px))] max-[760px]:pb-[calc(20px+var(--safe-area-bottom,0px))]",
+            "mt-[var(--safe-area-top,0px)] mr-[var(--safe-area-right,0px)] mb-[var(--safe-area-bottom,0px)] pt-8 pb-10 max-[760px]:py-5",
           )}
         >
           {/* 用户要求（UIP-0240 / A27）：右侧设置页内容保留 1000px 上限并相对整个软件可视区域精确居中（继承顶层 --main-nav-width: 52px，1920px 视口左右各 460px，登录前无主导航回退 0px）；手机端（<=760px）切为左右 16px 紧凑对称边距，自定义指令页撑满可视剩余高度。须与 workspace-app.css [data-slot="elves-workspace-app"] 同步核对。 */}

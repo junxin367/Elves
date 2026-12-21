@@ -6342,3 +6342,38 @@ test("[LP-0834] 富文本固定说明在 scroll/resize/blur 无条件关闭且�
   assert.match(matrixSrc, /pinOnClick\s+dismissOnViewportChange/, "LP-0834：ExtensionMatrixShell 富文本说明须开启 dismissOnViewportChange");
   assert.match(matrixSrc, /<Tooltip\s+delay=\{350\}\s+content=\{tip\}>/, "LP-0834：编辑 Skill 按钮 Tooltip 须显式设置 delay={350}");
 });
+
+test("Android 设备工具：app.js 诊断会话契约匹配 diagnostics.js，诊断日志/通知事件窄屏堆叠且设置滚动区安全区置外边界", () => {
+  const appSrc = readFileSync(path.join(REPO_ROOT, "assets/harness/app.js"), "utf8");
+  assert.match(
+    appSrc,
+    /getSession:\s*\(\)\s*=>\s*\(activeDeviceId\s*\?\s*\{\s*device:\s*\{\s*id:\s*activeDeviceId\s*\}\s*\}\s*:\s*null\)/,
+    "app.js configureAndroidDiagnostics.getSession 必须返回 { device: { id } }，匹配 diagnostics.js::getSession()?.device?.id",
+  );
+  assert.doesNotMatch(appSrc, /getSession:\s*\(\)\s*=>\s*\(\{\s*deviceId:\s*activeDeviceId\s*\}\)/, "不得再使用错误的 deviceId 扁平字段");
+  assert.match(appSrc, /payload\?\.message/, "诊断上传失败时应透出服务端 ApiError.message");
+
+  const diagSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/android/AndroidDiagnosticsSection.tsx"), "utf8");
+  const notifSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/android/AndroidNotificationsSection.tsx"), "utf8");
+  const pageSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/SettingsPage.tsx"), "utf8");
+
+  assert.match(
+    diagSrc,
+    /<SettingRow[\s\S]{0,220}title="运行日志"[\s\S]{0,220}stackOnNarrow[\s\S]{0,120}controlClassName="max-\[760px\]:justify-end"/,
+    "诊断日志双按钮行在窄屏须上下堆叠并右对齐，防挤成单字竖条",
+  );
+  assert.doesNotMatch(diagSrc, /settings-section-android-diagnostics"[\s\S]{0,80}gap-6/, "诊断日志根节点不得叠加 gap-6 与 header mb-9/mb-8");
+
+  assert.match(
+    notifSrc,
+    /<SettingRow[\s\S]{0,320}title="系统通知权限"[\s\S]{0,320}stackOnNarrow[\s\S]{0,120}controlClassName="max-\[760px\]:justify-end"/,
+    "通知事件系统通知权限双按钮行在窄屏须上下堆叠并右对齐，防竖排与按钮遮挡徽章",
+  );
+  assert.doesNotMatch(notifSrc, /settings-section-android-notifications"[\s\S]{0,80}gap-6/, "通知事件根节点不得叠加 gap-6 与 header mb-3.5/mb-2.5");
+
+  assert.match(
+    pageSrc,
+    /data-testid="settings-content-scroll"[\s\S]{0,400}mt-\[var\(--safe-area-top,0px\)\][\s\S]{0,160}mb-\[var\(--safe-area-bottom,0px\)\]/,
+    "设置页滚动容器安全区须落在容器外边界 margin 上，防止滚动时文字穿透 Android 状态栏",
+  );
+});

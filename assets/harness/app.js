@@ -38,7 +38,8 @@ function ensureAndroidDiagnosticsConfigured() {
   return loadAndroidDiagnostics().then(mod => {
     if (!diagnosticsConfigured) {
       mod.configureAndroidDiagnostics({
-        getSession: () => ({ deviceId: activeDeviceId }),
+        // 对齐基线 6072e9be6（app.js:117 & diagnostics.js:410,418,435,451）：须返回 { device: { id } } 结构，避免诊断上传与主动拉取均误判未连接。
+        getSession: () => (activeDeviceId ? { device: { id: activeDeviceId } } : null),
         upload: async (requestId, bundle) => {
           const response = await fetch("/api/diagnostics", {
             method: "POST",
@@ -46,8 +47,12 @@ function ensureAndroidDiagnosticsConfigured() {
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ requestId, bundle }),
           });
-          if (!response.ok) throw new Error(`诊断上传失败（HTTP ${response.status}）`);
-          return response.json().catch(() => ({}));
+          const payload = await response.json().catch(() => null);
+          if (!response.ok) {
+            const msg = typeof payload?.message === "string" && payload.message.trim() ? payload.message.trim() : "";
+            throw new Error(msg || `诊断上传失败（HTTP ${response.status}）`);
+          }
+          return payload ?? {};
         },
       });
       diagnosticsConfigured = true;

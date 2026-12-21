@@ -108,7 +108,7 @@ export function AndroidDiagnosticsSection({ bridge, fromLogin = false, className
   };
 
   return (
-    <div data-testid="settings-section-android-diagnostics" className={cn("flex flex-col gap-6", className)}>
+    <div data-testid="settings-section-android-diagnostics" className={cn("flex flex-col", className)}>
       <header className="mb-9 flex flex-col max-[760px]:mb-8">
         <h2 className="m-0 text-[1.65rem] font-semibold leading-[1.35] text-fg max-[760px]:text-[1.4rem]">诊断日志</h2>
       </header>
@@ -118,12 +118,15 @@ export function AndroidDiagnosticsSection({ bridge, fromLogin = false, className
       ) : (
         <SettingsSection>
           <SettingsCard>
+            {/* 对齐基线 6072e9be6（features.css:430,1536）：手机端窄列下标题说明占满整行宽度，双操作按钮移至下方右对齐且可换行，避免挤压成单字竖条。 */}
             <SettingRow
               title="运行日志"
               description={rowDescription}
               disabled={!supported}
+              stackOnNarrow
+              controlClassName="max-[760px]:justify-end"
               control={
-                <div className="flex flex-wrap items-center gap-2">
+                <div className="flex flex-wrap items-center justify-end gap-2">
                   <Button
                     id="appearance-diagnostics-export"
                     variant="secondary"
