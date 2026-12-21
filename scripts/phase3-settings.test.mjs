@@ -1973,6 +1973,32 @@ test("内置背景图片预设与方案 A 融合卡片：默认晴雾波纹 + 30
     true,
     "开启背景图时，移动端全屏阅读器顶栏应采用 --side-tint 保持底图连续性",
   );
+  // 方案 A 回归：右侧标签页顶栏与主会话顶栏透明度及毛玻璃完全一致，消除左右交界色差断层。
+  assert.equal(
+    hasRule(sel => sel.includes("data-has-background") && sel.includes(".workspace-reader-toolbar"), "background", "var(--side-tint)"),
+    false,
+    "开启背景图时，右侧标签页顶栏不得再归入 --side-tint 组",
+  );
+  assert.equal(
+    hasRule(
+      sel => sel.includes("data-has-background") && sel.includes(".workspace-reader-toolbar"),
+      "background",
+      val => val.includes("color-mix") && val.includes("var(--bg)") && val.includes("36%"),
+    ),
+    true,
+    "开启背景图时，右侧标签页顶栏应与主会话顶栏一致使用 36% sRGB 半透明 --bg",
+  );
+  assert.equal(
+    hasRule(sel => sel.includes("data-has-background") && sel.includes(".workspace-reader-toolbar"), "backdrop-filter", "blur(10px)"),
+    true,
+    "开启背景图时，右侧标签页顶栏应与主会话顶栏一致使用 blur(10px) 毛玻璃",
+  );
+  const readerTabBarSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/ReaderTabBar.tsx"), "utf8");
+  assert.match(
+    readerTabBarSource,
+    /workspace-reader-toolbar[^\n"]*bg-\[color-mix\(in_srgb,var\(--bg\)_72%,transparent\)\]/,
+    "无背景图时，右侧标签页顶栏应与主会话顶栏一致使用 72% sRGB 半透明 --bg",
+  );
 });
 
 test("Phase 3 外观背景同步：syncRemoteBackground 仅维护 #remote-background，严禁向 React 容器注入 .remote-background-layer", async () => {

@@ -327,13 +327,12 @@
   background-color: transparent;
 }
 
-/* 会话顶栏不归入 --side-tint 组：无背景图时由自身 72% sRGB 半透明 --bg 承载，开启背景图时由下方规则切换为 36% 轻度透明 + 毛玻璃（桌面与手机共用）。 */
+/* 会话顶栏与右侧标签页顶栏不归入 --side-tint 组：无背景图时均由自身 72% sRGB 半透明 --bg 承载，开启背景图时由下方规则统一为 36% 轻度透明 + 毛玻璃（避免左右交界色差断层）。 */
 :root[data-has-background="true"] [data-slot="main-navigation"],
 :root[data-has-background="true"] [data-main-navigation="true"],
 :root[data-has-background="true"] [data-slot="workspace-sidebar"],
 :root[data-has-background="true"] [data-workspace-sidebar="true"],
 :root[data-has-background="true"] [data-slot="mobile-reader-header"],
-:root[data-has-background="true"] .workspace-reader-toolbar,
 :root[data-has-background="true"] [data-testid="settings-page"] > aside {
   background: var(--side-tint);
 }
@@ -362,10 +361,12 @@
   background: color-mix(in srgb, var(--text) 8%, transparent);
 }
 
-/* 用户要求（2026-12-20，会话内容顶部增加轻度透明逻辑）：开启背景图态下会话顶栏改用 36% sRGB 半透明 --bg 搭配 10px 毛玻璃模糊，
-   既让底层背景图自然透出、与右侧阅读器顶栏及下方会话内容过渡协调，又在浅色/深色复杂底图下维持标题与操作按钮的清晰可读性；
+/* 用户要求（2026-12-20 会话顶栏轻度透明；2026-12-21 方案 A 右侧标签页顶栏完全对齐会话顶栏）：
+   开启背景图态下会话顶栏与右侧标签页顶栏统一改用 36% sRGB 半透明 --bg 搭配 10px 毛玻璃模糊，消除左右交界色差断层，
+   并在浅色/深色复杂底图下维持标题、标签与操作按钮的清晰可读性；
    仅写标准 backdrop-filter 由 LightningCSS 自动补齐前置 -webkit- 前缀，避免后置前缀声明覆盖裁掉标准 backdrop-filter。 */
-:root[data-has-background="true"] [data-slot="workspace-conversation-header"] {
+:root[data-has-background="true"] [data-slot="workspace-conversation-header"],
+:root[data-has-background="true"] .workspace-reader-toolbar {
   background: color-mix(in srgb, var(--bg) 36%, transparent);
   backdrop-filter: blur(10px);
 }

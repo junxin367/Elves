@@ -331,7 +331,7 @@ function ReaderTabItem({
 
 /**
  * 右侧多标签工作区 52px 头栏（对齐 T-01~T-06 / 6072e9be6:layout.css:402-502 & session-tools.js）：
- * - 固定 52px 高，与主会话页头底边对齐，padding: 6px 24px 6px 6px，bg-side（自定义背景图下透明叠加 --side-tint）；
+ * - 固定 52px 高，与主会话页头底边对齐，padding: 6px 24px 6px 6px，背景透明度与主会话页头完全对齐（无背景图 72% --bg；自定义背景图下由 workspace-app.css 切换为 36% --bg + 10px 毛玻璃）；
  * - 顺序严格为：tablist → +（32×32，紧跟标签后）→ 唯一显隐开关（32×32，ms-auto 贴右 24px），无多余 files/changes/SideSessionMenu；
  * - 单标签 100px–220px、8px 8px 4px 4px 圆角，激活态全框线+bg-bg（无顶部蓝条、无竖线；非激活 hover 采用方案 B 轻玻璃浮层）；
  * - 关闭钮 × 桌面态默认 invisible（含激活态也不常显），仅 hover / focus-visible / 无悬停设备显现；
@@ -525,7 +525,8 @@ export function ReaderTabBar({
     <header
       className={cn(
         // 52px 与主会话页头底边对齐；两处右内边距均为 24px、按钮 32px，确保右上角显隐开关坐标完全固定。
-        "workspace-reader-toolbar flex min-h-[52px] min-w-0 shrink-0 items-center gap-[3px] border-b border-line bg-side pt-[6px] pr-[24px] pb-[6px] pl-[6px] select-none",
+        // 用户要求（2026-12-21，方案 A）：标签页顶栏背景透明度完全对齐主会话页头（无背景图态 72% sRGB 半透明 --bg；开启背景图态由 workspace-app.css 切换为 36% --bg + 10px 毛玻璃）。
+        "workspace-reader-toolbar flex min-h-[52px] min-w-0 shrink-0 items-center gap-[3px] border-b border-line bg-[color-mix(in_srgb,var(--bg)_72%,transparent)] pt-[6px] pr-[24px] pb-[6px] pl-[6px] select-none",
         toggleDetached && "workspace-reader-toolbar-toggle-detached",
       )}
     >
