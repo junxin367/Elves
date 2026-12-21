@@ -302,7 +302,8 @@ function InlineMessageEditorSlot({ props }: { readonly props: MessageRowProps })
   const threadCwd = typeof threadRecord?.cwd === "string" ? threadRecord.cwd : "";
 
   return (
-    <div className="w-full max-w-[85%]">
+    /* 用户要求已发送消息编辑交互 UI（除按钮外）与 6072e9be6 基线对齐：行内编辑框占满消息列 100% 宽度，不再限宽 85%。 */
+    <div className="w-full min-w-0">
       <MessageEditInline
         item={item}
         backend={pane.backend}

@@ -13386,6 +13386,36 @@ test("[LP-0287] Codex/Claude 历史消息逐条开放编辑、AGY 末条门控�
     );
     assert.ok(stageHtml.includes(expectedText), `阶段 ${stage} 须展示 ${expectedText}`);
   }
+
+  // 4) 已发送消息编辑 UI（除按钮外）对齐 6072e9be6 基线：全宽槽位、18px 灰底无边框容器、聚焦 1px --line 外描边、透明 54px/180px 输入框与可折行提示
+  const rowSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationMessageRow.tsx"), "utf8");
+  assert.doesNotMatch(rowSrc, /<div className="w-full max-w-\[85%\]">\s*<MessageEditInline/, "行内编辑槽位须占满 100% 消息宽度");
+  assert.match(hintHtml, /rounded-\[18px\] border-0 bg-hover px-\[14px\] py-\[12px\]/, "编辑容器须对齐基线 18px 圆角灰底无边框与 12px 14px 内边距");
+  assert.match(hintHtml, /focus-within:outline focus-within:outline-1 focus-within:outline-line/, "编辑容器聚焦须对齐基线 1px --line 外描边");
+  assert.match(
+    hintHtml,
+    /message-editor-input[^"]*max-h-\[var\(--prompt-editor-max-height,180px\)\][^"]*min-h-\[54px\][^"]*border-0 bg-transparent p-0 \[font:inherit\] leading-\[1\.625\]/,
+    "编辑文本框须对齐基线透明无边框、54px~180px、继承字体与 1.625 行高",
+  );
+  assert.match(hintHtml, /message-editor-actions mt-\[10px\] flex flex-nowrap items-center justify-end gap-\[6px\]/, "操作行须对齐基线顶部 10px 与 6px 间距");
+  assert.match(hintHtml, /message-editor-revert-hint[^"]*\[overflow-wrap:anywhere\]/, "回退提示须可折行");
+  assert.doesNotMatch(hintHtml, /<span class="truncate">提交会回退本轮已修改的文件<\/span>/, "回退提示不得单行截断");
+  assert.match(errHtml, /message-editor-status[^"]*\[overflow-wrap:anywhere\]/, "错误/状态文案须可折行");
+  assert.doesNotMatch(errHtml, /message-editor-status[^"]*\btruncate\b/, "错误/状态文案不得单行截断");
+  const onboardingHtml = renderToStaticMarkup(
+    React.createElement(editMod.MessageEditInline, {
+      item: agyLatest,
+      backend: "antigravity",
+      onboarding: { command: "agy --login", instanceLabel: "默认" },
+      isDesktopClient: false,
+      onSave: () => {},
+      onCancel: () => {},
+    }),
+  );
+  assert.match(onboardingHtml, /message-editor-onboarding mt-2/, "引导面板须与文本框保持 8px 顶部间距");
+  assert.match(onboardingHtml, /message-editor-onboarding-head[^"]*text-\[var\(--warning-text,var\(--warning\)\)\]/, "引导头部须整体使用 --warning-text");
+  assert.match(onboardingHtml, /message-editor-onboarding-cmd[^"]*select-text \[-webkit-user-select:text\]/, "引导命令块须允许正常划选复制");
+  assert.match(onboardingHtml, /message-editor-onboarding-actions flex flex-wrap items-center gap-2/, "引导按钮区须使用 8px 间距");
 });
 
 // 旧位置：assets/harness/features/goal/status.js:883-962

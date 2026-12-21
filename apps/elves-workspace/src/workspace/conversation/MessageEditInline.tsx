@@ -78,8 +78,8 @@ function resizeMessageEditorTextarea(input: HTMLTextAreaElement | null, { follow
   const style = typeof getComputedStyle === "function" ? getComputedStyle(input) : null;
   const parsedMin = style ? Number.parseFloat(style.minHeight) : Number.NaN;
   const parsedMax = style ? Number.parseFloat(style.maxHeight) : Number.NaN;
-  const minHeight = Number.isFinite(parsedMin) && parsedMin > 0 ? parsedMin : 56;
-  const maxHeight = Number.isFinite(parsedMax) && parsedMax > 0 ? parsedMax : 240;
+  const minHeight = Number.isFinite(parsedMin) && parsedMin > 0 ? parsedMin : 54;
+  const maxHeight = Number.isFinite(parsedMax) && parsedMax > 0 ? parsedMax : 180;
   const contentHeight = Math.max(minHeight, input.scrollHeight);
   const targetHeight = Math.min(maxHeight, contentHeight);
   input.style.height = `${targetHeight}px`;
@@ -347,17 +347,22 @@ export function MessageEditInline({
       data-reverts-files={revertsFiles ? "true" : "false"}
       aria-busy={evaluated.formAriaBusy ? "true" : "false"}
       onSubmit={handleFormSubmit}
-      className={cn("message-editor flex w-full flex-col gap-2 rounded-[14px] border border-focus-ring bg-composer p-3 text-fg", className)}
+      // 用户要求已发送消息编辑交互 UI（除按钮外）与 6072e9be6 基线 conversation.css:1019,1053 对齐：全宽无边框圆角 18px 灰底、聚焦内描边 1px --line。
+      className={cn(
+        "message-editor m-0 box-border flex w-full min-w-0 flex-col rounded-[18px] border-0 bg-hover px-[14px] py-[12px] text-fg focus-within:outline focus-within:outline-1 focus-within:outline-line",
+        className,
+      )}
     >
       {/* 按 6072e9be6 恢复（LP-0012）：复用 ComposerQuotesStrip 呈现分裂式顶部引用胶囊与轻量预览 Popover，
-          仅当存在顶部引用时挂载；移除全部顶部引用或卸载编辑器时精准销毁所属 Popover，不误关主输入框预览。 */}
+          仅当存在顶部引用时挂载；移除全部顶部引用或卸载编辑器时精准销毁所属 Popover，不误关主输入框预览。
+          保留 ComposerQuotesStrip 自带 mb-2（8px）对齐基线 .composer-context-bar margin-bottom。 */}
       {quotes.length > 0 ? (
         <ComposerQuotesStrip
           quotes={quotes}
           disabled={!canMutateQuotes}
           compactForDock={false}
           dataRole="edit-unwrapped-quotes"
-          className="message-editor-quotes mb-0"
+          className="message-editor-quotes"
           onJumpToQuoteSource={onJumpToQuoteSource}
           onRemoveQuote={handleRemoveQuote}
           onClearAllQuotes={handleClearAllQuotes}
@@ -373,7 +378,8 @@ export function MessageEditInline({
         rows={2}
         onChange={handleChange}
         onKeyDown={handleKeyDown}
-        className="message-editor-input max-h-[240px] min-h-[56px] w-full resize-none rounded-[8px] border border-line bg-bg px-2.5 py-2 font-sans text-[length:var(--font-size,14px)] leading-[1.5] text-fg outline-none focus:border-focus-ring read-only:opacity-65"
+        // 对齐 6072e9be6 conversation.css:1020-1021：透明无边框无内边距、54px～--prompt-editor-max-height、继承字体且行高 1.625。
+        className="message-editor-input m-0 box-border block max-h-[var(--prompt-editor-max-height,180px)] min-h-[54px] w-full resize-none overflow-y-hidden border-0 bg-transparent p-0 [font:inherit] leading-[1.625] text-fg outline-none focus:outline-none read-only:opacity-65"
       />
 
       {/* 按 6072e9be6 恢复（LP-0627）：旧位置 assets/harness/features/messages/message-edit.js:846-939；
@@ -421,26 +427,27 @@ function MessageEditOnboardingPanel(props: {
       id={onboardingId}
       role="alert"
       data-role="message-editor-onboarding"
-      className="message-editor-onboarding flex flex-col gap-2 rounded-[10px] border border-warning/35 bg-[color-mix(in_srgb,var(--warning)_8%,var(--composer-bg,var(--side)))] p-2.5 text-[length:var(--control-font-size-sm,12px)] leading-[1.45] text-fg"
+      // 对齐 6072e9be6 conversation.css:1043-1051（按钮样式按用户要求保留现有 Button）
+      className="message-editor-onboarding mt-2 flex flex-col gap-2 rounded-[var(--radius-control,8px)] border border-[color-mix(in_srgb,var(--warning-text,var(--warning))_30%,var(--line))] bg-[color-mix(in_srgb,var(--warning-text,var(--warning))_8%,var(--bg))] px-3 py-2.5 text-fg"
     >
-      <div className="message-editor-onboarding-head flex items-start gap-1.5">
-        <span className="message-editor-onboarding-icon inline-flex h-[1.45em] shrink-0 items-center justify-center text-warning-text" aria-hidden="true">
-          <Icon name="alertTriangle" size={13} />
+      <div className="message-editor-onboarding-head flex items-start gap-1.5 text-[length:var(--control-font-size-sm,0.85714rem)] leading-[1.45] text-[var(--warning-text,var(--warning))]">
+        <span className="message-editor-onboarding-icon inline-flex h-[1.45em] shrink-0 items-center justify-center" aria-hidden="true">
+          <Icon name="alertTriangle" size="1em" className="shrink-0" />
         </span>
-        <span className="message-editor-onboarding-text min-w-0 flex-1 break-words">{view.text}</span>
+        <span className="message-editor-onboarding-text min-w-0 flex-1 [overflow-wrap:anywhere]">{view.text}</span>
       </div>
 
       {view.showCommand ? (
         <code
           data-role="message-editor-onboarding-cmd"
-          className="message-editor-onboarding-cmd block overflow-x-auto rounded-[6px] border border-line bg-bg px-2 py-1.5 font-mono text-[length:var(--menu-description-font-size,11px)] text-fg select-all"
+          className="message-editor-onboarding-cmd m-0 block min-w-0 rounded-[var(--radius-control,8px)] border border-line bg-bg px-2 py-1.5 font-[family-name:var(--code-font-family,ui-monospace,SFMono-Regular,Menlo,Consolas,monospace)] text-[length:var(--control-font-size-sm,0.85714rem)] leading-[1.45] text-fg [overflow-wrap:anywhere] select-text [-webkit-user-select:text]"
         >
           {view.command}
         </code>
       ) : null}
 
       {view.showActions ? (
-        <div className="message-editor-onboarding-actions flex flex-wrap items-center gap-1.5">
+        <div className="message-editor-onboarding-actions flex flex-wrap items-center gap-2">
           {view.showOpenButton ? (
             <Button
               type="button"
@@ -503,61 +510,59 @@ function MessageEditActionsRow(props: {
   // submitting 与 pending 确认送达阶段均保持发送按钮 aria-busy="true" 与锁宽 sessionActive 星轨彗星加载态。
   const buttonLoading = submitting || evaluated.inProgress;
   return (
-    /* 操作行严格保持单行不折行（flex-nowrap），左侧承载回退文件警告或状态文本，右侧固定取消/发送按钮 */
-    <div className="message-editor-actions flex flex-nowrap items-center justify-between gap-2">
-      <div className="flex min-w-0 flex-1 items-center gap-1.5">
-        {evaluated.statusText ? (
-          <small
-            id={statusId}
-            role="status"
-            data-role="message-editor-status"
-            className={cn(
-              "message-editor-status truncate text-[length:var(--control-font-size-sm,12px)] leading-[1.45] select-text",
-              effectiveError ? "error-text text-danger-text" : "text-muted",
-            )}
+    /* 操作行对齐 6072e9be6 conversation.css:1022,1033-1040：单行不折行、顶部 10px、间距 6px；左侧文案可自然换行不截断（按钮保留原样） */
+    <div className="message-editor-actions mt-[10px] flex flex-nowrap items-center justify-end gap-[6px]">
+      {evaluated.statusText ? (
+        <small
+          id={statusId}
+          role="status"
+          data-role="message-editor-status"
+          className={cn(
+            "message-editor-status m-0 block min-w-0 flex-1 text-[length:var(--control-font-size-sm,0.85714rem)] leading-[1.45] [overflow-wrap:anywhere] select-text",
+            effectiveError ? "error-text text-danger-text" : "text-muted",
+          )}
+        >
+          {evaluated.statusText}
+        </small>
+      ) : evaluated.showRevertHint ? (
+        <small
+          id={hintId}
+          data-role="message-editor-revert-hint"
+          className="message-editor-hint message-editor-revert-hint m-0 inline-flex min-w-0 flex-1 items-start gap-[5px] text-[length:var(--control-font-size-sm,0.85714rem)] leading-[1.45] text-[var(--warning-text,var(--warning))] [overflow-wrap:anywhere]"
+        >
+          <span className="message-editor-hint-icon inline-flex h-[1.45em] shrink-0 items-center justify-center" aria-hidden="true">
+            <Icon name="alertTriangle" size="1em" className="shrink-0" />
+          </span>
+          <span>提交会回退本轮已修改的文件</span>
+        </small>
+      ) : versions.length > 1 ? (
+        <div
+          data-role="message-edit-version-switcher"
+          className="mr-auto inline-flex shrink-0 items-center gap-1 text-[length:var(--menu-description-font-size,11px)] text-muted"
+        >
+          <button
+            type="button"
+            aria-label="上一历史版本"
+            disabled={evaluated.locked || activeVersionIndex <= 0}
+            onClick={() => onSelectVersion(activeVersionIndex - 1)}
+            className="elves-focus-ring inline-grid h-6 w-6 cursor-pointer place-items-center rounded-[5px] border-0 bg-transparent text-muted hover:bg-hover disabled:opacity-35"
           >
-            {evaluated.statusText}
-          </small>
-        ) : evaluated.showRevertHint ? (
-          <small
-            id={hintId}
-            data-role="message-editor-revert-hint"
-            className="message-editor-hint message-editor-revert-hint inline-flex min-w-0 items-start gap-1 text-[length:var(--control-font-size-sm,12px)] leading-[1.45] text-warning-text"
+            <Icon name="chevronLeft" size={13} />
+          </button>
+          <Badge variant="neutral" size="sm">
+            版本 {activeVersionIndex + 1}/{versions.length}
+          </Badge>
+          <button
+            type="button"
+            aria-label="下一历史版本"
+            disabled={evaluated.locked || activeVersionIndex >= versions.length - 1}
+            onClick={() => onSelectVersion(activeVersionIndex + 1)}
+            className="elves-focus-ring inline-grid h-6 w-6 cursor-pointer place-items-center rounded-[5px] border-0 bg-transparent text-muted hover:bg-hover disabled:opacity-35"
           >
-            <span className="message-editor-hint-icon inline-flex h-[1.45em] shrink-0 items-center justify-center" aria-hidden="true">
-              <Icon name="alertTriangle" size={12} />
-            </span>
-            <span className="truncate">提交会回退本轮已修改的文件</span>
-          </small>
-        ) : versions.length > 1 ? (
-          <div
-            data-role="message-edit-version-switcher"
-            className="inline-flex shrink-0 items-center gap-1 text-[length:var(--menu-description-font-size,11px)] text-muted"
-          >
-            <button
-              type="button"
-              aria-label="上一历史版本"
-              disabled={evaluated.locked || activeVersionIndex <= 0}
-              onClick={() => onSelectVersion(activeVersionIndex - 1)}
-              className="elves-focus-ring inline-grid h-6 w-6 cursor-pointer place-items-center rounded-[5px] border-0 bg-transparent text-muted hover:bg-hover disabled:opacity-35"
-            >
-              <Icon name="chevronLeft" size={13} />
-            </button>
-            <Badge variant="neutral" size="sm">
-              版本 {activeVersionIndex + 1}/{versions.length}
-            </Badge>
-            <button
-              type="button"
-              aria-label="下一历史版本"
-              disabled={evaluated.locked || activeVersionIndex >= versions.length - 1}
-              onClick={() => onSelectVersion(activeVersionIndex + 1)}
-              className="elves-focus-ring inline-grid h-6 w-6 cursor-pointer place-items-center rounded-[5px] border-0 bg-transparent text-muted hover:bg-hover disabled:opacity-35"
-            >
-              <Icon name="chevronRight" size={13} />
-            </button>
-          </div>
-        ) : null}
-      </div>
+            <Icon name="chevronRight" size={13} />
+          </button>
+        </div>
+      ) : null}
 
       <div className="flex shrink-0 items-center gap-1.5">
         <Button
