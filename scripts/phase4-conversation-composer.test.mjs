@@ -1198,7 +1198,7 @@ test("Wave 4 源码守卫：workspace/conversation 全目录零 text-[var(--、�
 
 /* ---------- 16. 回归补齐（harness-ui-state 02/04/05/06/08/09/10/18 与 cross-device-recovery-audit 输入区/队列/草稿/附件/额度/统计） ---------- */
 
-test("[harness-ui-state 02 回归] 超长粘贴文本 16KiB 自动折叠、统一暂存架构、额外图片格式/ICO 预览与媒体预览点击边界", () => {
+test("[harness-ui-state 02 回归] 超长粘贴文本 5000 字符自动折叠、统一暂存架构、额外图片格式/ICO 预览与媒体预览点击边界", () => {
   const {
     MAX_COMPOSER_IMAGE_COUNT,
     PASTED_TEXT_FOLD_THRESHOLD_CHARS,
@@ -1212,12 +1212,13 @@ test("[harness-ui-state 02 回归] 超长粘贴文本 16KiB 自动折叠、统�
     supportsUnifiedStagedImageInput,
   } = model;
 
-  // 1) 8 张图片上限与 16 KiB 超长粘贴折叠阈值
+  // 1) 8 张图片上限与 5,000 字符超长粘贴折叠阈值（参考 Codex App KO = 5e3）
   assert.equal(MAX_COMPOSER_IMAGE_COUNT, 8, "全实例单条固定最多 8 张图片");
-  assert.equal(PASTED_TEXT_FOLD_THRESHOLD_CHARS, 16 * 1024, "超长粘贴折叠阈值须为 16 KiB（16384 字符）");
+  assert.equal(PASTED_TEXT_FOLD_THRESHOLD_CHARS, 5_000, "超长粘贴折叠阈值须为 5,000 字符");
   assert.equal(shouldFoldPastedText("短文本"), false);
-  assert.equal(shouldFoldPastedText("a".repeat(16 * 1024)), true);
-  assert.equal(shouldFoldPastedText("a".repeat(16 * 1024), { allowFileInputs: false }), false, "不允许文件输入时不折叠");
+  assert.equal(shouldFoldPastedText("a".repeat(4_999)), false, "4,999 字符不得触发折叠");
+  assert.equal(shouldFoldPastedText("a".repeat(5_000)), true, "5,000 字符须触发折叠");
+  assert.equal(shouldFoldPastedText("a".repeat(5_000), { allowFileInputs: false }), false, "不允许文件输入时不折叠");
 
   // 2) 递增命名 pasted-text-N.txt、切换会话中止返回 handled=true 防串页污染、超附件数与超内联上限保护
   const shortRes = foldPastedTextToAttachment("hello");
@@ -4938,7 +4939,7 @@ class LpFakeFileReader {
   }
 }
 
-test("[LP-0114] 本地附件验证、40MiB流式暂存、切实例自动转内联、7MiB远程暂存、16KiB长文本折叠、原生剪贴板分类与混选防串页（搬自 02-attachments-fast-usage.case.mjs）", async () => {
+test("[LP-0114] 本地附件验证、40MiB流式暂存、切实例自动转内联、7MiB远程暂存、5000字符长文本折叠、原生剪贴板分类与混选防串页（搬自 02-attachments-fast-usage.case.mjs）", async () => {
   const bridgeMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/localInputsBridge.ts");
   const attMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerAttachments.ts");
   const server = await getComposerSsrServer();
@@ -5249,6 +5250,46 @@ test("[LP-0114] 本地附件验证、40MiB流式暂存、切实例自动转内�
     }),
     false,
   );
+  // 直接 DOM paste 边界：4,999 字符不折叠，5,000 字符触发折叠
+  const domFoldCalls = [];
+  const domPasteCoordinator = handlersMod.createLocalPasteCoordinator({
+    getBridge: () => null,
+    getAttachments: () => [],
+    isDisabled: () => false,
+    isLocked: () => false,
+    isReading: () => false,
+    setReading: () => {},
+    getVersion: () => 1,
+    allowFileInputs: () => true,
+    onAddAttachments: () => {},
+    foldPastedTextImpl: async raw => {
+      domFoldCalls.push(raw.length);
+      return { handled: true, attachment: { id: "dom-fold-1", kind: "file", name: "pasted-text-1.txt", mime: "text/plain" } };
+    },
+  });
+  assert.equal(
+    domPasteCoordinator.handlePaste({
+      clipboardData: { files: [], types: ["text/plain"], getData: t => (t === "text/plain" ? "a".repeat(4_999) : "") },
+      preventDefault() {
+        assert.fail("4,999 字符直接粘贴不应触发折叠");
+      },
+    }),
+    false,
+  );
+  let domPrevented = false;
+  assert.equal(
+    domPasteCoordinator.handlePaste({
+      clipboardData: { files: [], types: ["text/plain"], getData: t => (t === "text/plain" ? "a".repeat(5_000) : "") },
+      preventDefault() {
+        domPrevented = true;
+      },
+    }),
+    true,
+    "5,000 字符直接粘贴必须触发折叠",
+  );
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(domPrevented, true);
+  assert.deepEqual(domFoldCalls, [5_000]);
   // 仅目录剪贴板无 DOM paste 时走延时 CF_HDROP 恢复
   coordinator.handleShortcut({ key: "v", ctrlKey: true, altKey: false, shiftKey: false, repeat: false });
   assert.equal(timers.length, 1);
@@ -13520,7 +13561,7 @@ test("[LP-0393] 编辑区图片/视频缩略图预览、禁用/锁定态原因�
   assert.equal(overRes.handled, true);
   assert.equal(overRes.error, "粘贴文本超过 12 MiB 内联附件上限，未能折叠为附件");
 
-  const failFoldRes = await attMod.foldPastedTextAsync("x".repeat(16 * 1024 + 32), {
+  const failFoldRes = await attMod.foldPastedTextAsync("x".repeat(5_000 + 32), {
     allowFileInputs: true,
     unifiedStagedInputs: true,
     stageTransferredInputsImpl: async () => {

@@ -9,9 +9,9 @@ export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 export const MAX_TOTAL_BYTES = 12 * 1024 * 1024;
 export const MAX_IMAGE_DIMENSION = 16_384;
 export const MAX_IMAGE_PIXELS = 100_000_000;
-// 用户要求超长粘贴文本自动折叠为文件附件，避免粘贴大段日志或代码卡顿编辑框；
-// 16 KiB（16384 字符）以上且当前允许文件输入时自动生成 pasted-text-N.txt 附件。
-export const LONG_PASTE_TEXT_THRESHOLD = 16 * 1024;
+// 用户要求参考 Codex App（26.1215.5372.0，KO = 5e3）将超长粘贴文本自动折叠为文件附件，避免大段日志或代码卡顿编辑框；
+// 按 JS 字符串长度 text.length >= 5000 判断（非 UTF-8 字节数），且当前允许文件输入时统一生成 pasted-text-N.txt 附件（不转 .md）。
+export const LONG_PASTE_TEXT_THRESHOLD = 5_000;
 export const remoteImagePattern = /^\/api\/images\/[A-Za-z0-9_-]{20,128}$/u;
 export const supportedMimes = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
 // 用户要求增加图片格式；额外格式在客户端解码并转为 PNG，发送和恢复仍使用原生引擎支持的四种格式。

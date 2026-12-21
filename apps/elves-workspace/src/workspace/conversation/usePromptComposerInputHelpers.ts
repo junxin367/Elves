@@ -5,6 +5,7 @@ import {
   type AttachmentFetchFn,
   type FoldPastedTextOptions,
   type FoldPastedTextResult,
+  PASTED_TEXT_FOLD_THRESHOLD_CHARS,
   type StageTransferredInputsFn,
   dispatchDropAttachments,
   hasTransferFiles,
@@ -289,7 +290,7 @@ export function applyPastedInlineMentions(
   return { handled: true, notices };
 }
 
-/** 处理纯文本/HTML 粘贴：16 KiB 超长文本折叠与行内芯片还原（LP-0471 / LP-0553）。 */
+/** 处理纯文本/HTML 粘贴：5,000 字符超长文本折叠与行内芯片还原（LP-0471 / LP-0553）。 */
 export function handlePastedTextAndMentions(ctx: {
   readonly event: { readonly target?: EventTarget | null; preventDefault(): void };
   readonly plainText: string;
@@ -302,12 +303,12 @@ export function handlePastedTextAndMentions(ctx: {
 }): boolean {
   const { event, plainText, html, canAttach, params, runGuarded, foldAsync, consumeForcePlainPaste } = ctx;
   const allowFiles = canAttach && (params.allowFileInputs ? params.allowFileInputs() : true);
-  if (plainText.length >= 16 * 1024 && allowFiles && params.isReading()) {
+  if (plainText.length >= PASTED_TEXT_FOLD_THRESHOLD_CHARS && allowFiles && params.isReading()) {
     event.preventDefault();
     params.onAddAttachments([], "附件正在读取，请稍后再粘贴长文本");
     return true;
   }
-  if (plainText.length >= 16 * 1024 && allowFiles && !params.isDisabled() && !params.isLocked()) {
+  if (plainText.length >= PASTED_TEXT_FOLD_THRESHOLD_CHARS && allowFiles && !params.isDisabled() && !params.isLocked()) {
     event.preventDefault();
     // 用户要求超长粘贴文本自动折叠为文件附件；仅未触发折叠（如被条件跳过）且会话与编辑模式均未变化时回退插入，
     // 期间若用户继续打字则按最新光标位置插入，避免过期选区覆写正文。（LP-0471 按 6072e9be6 恢复）

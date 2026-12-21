@@ -2115,6 +2115,7 @@ test("[LP-0831] 全局文本右键菜单、#prompt 富文本剪切/复制/粘贴
       classifyLocalInputsBatch: composerAttachmentsMod.classifyLocalInputsBatch,
       dispatchDropAttachments: composerAttachmentsMod.dispatchDropAttachments,
       foldPastedTextAsync: composerAttachmentsMod.foldPastedTextAsync,
+      PASTED_TEXT_FOLD_THRESHOLD_CHARS: composerAttachmentsMod.PASTED_TEXT_FOLD_THRESHOLD_CHARS,
       hasTransferFiles: composerAttachmentsMod.hasTransferFiles,
       readImageFilesBatch: composerAttachmentsMod.readImageFilesBatch,
       applyInlineTriggerReplacement: composerAutocompleteMod.applyInlineTriggerReplacement,
@@ -2632,7 +2633,7 @@ test("[LP-0831] 全局文本右键菜单、#prompt 富文本剪切/复制/粘贴
     assert.equal(pmHost.handleContextMenuCopy, undefined, "destroy 后须清理宿主 handleContextMenuCopy");
     assert.equal(pmHost.handleContextMenuCut, undefined, "destroy 后须清理宿主 handleContextMenuCut");
 
-    // Part C：usePromptComposerHandlers pasteFromClipboardBridge 支持桌面 CF_HDROP、剪贴板图片与 16KiB 长文本折叠
+    // Part C：usePromptComposerHandlers pasteFromClipboardBridge 支持桌面 CF_HDROP、剪贴板图片与 5000 字符长文本折叠
     const addedAttachments = [];
     const foldCalls = [];
     let desktopBridge = null;
@@ -2689,11 +2690,16 @@ test("[LP-0831] 全局文本右键菜单、#prompt 富文本剪切/复制/粘贴
     assert.ok(addedAttachments.length > 0 && addedAttachments.at(-1).next.length === 1, "剪贴板图片必须写入附件列表");
     assert.equal(addedAttachments.at(-1).next[0].mime, "image/png");
 
-    // C2) 16 KiB 超长纯文本右键粘贴自动折叠为附件并返回 true
-    const longText = "A".repeat(16 * 1024 + 10);
+    // C2) 4,999 字符不折叠；5,000 字符纯文本右键粘贴自动折叠为附件并返回 true
+    const underThresholdText = "A".repeat(4_999);
+    clipboardItems = [{ types: ["text/plain"], getType: async () => new Blob([underThresholdText], { type: "text/plain" }) }];
+    assert.equal(await coordinator.pasteFromClipboardBridge(), false, "4,999 字符纯文本右键粘贴不得触发折叠");
+    assert.equal(foldCalls.length, 0, "4,999 字符纯文本不得调用 foldPastedText");
+
+    const longText = "A".repeat(5_000);
     clipboardItems = [{ types: ["text/plain"], getType: async () => new Blob([longText], { type: "text/plain" }) }];
     const longFolded = await coordinator.pasteFromClipboardBridge();
-    assert.equal(longFolded, true, "16 KiB 超长纯文本右键粘贴必须折叠为附件并返回 true");
+    assert.equal(longFolded, true, "5,000 字符纯文本右键粘贴必须折叠为附件并返回 true");
     assert.equal(foldCalls.at(-1), longText.length);
 
     // C3) 普通短文本返回 false 交由上层富文本/文本路径处理
@@ -2915,6 +2921,7 @@ test("[LP-0299] 本机 Codex 选择/拖放/截图粘贴/侧边拖放保留大图
       classifyLocalInputsBatch: attMod.classifyLocalInputsBatch,
       dispatchDropAttachments: attMod.dispatchDropAttachments,
       foldPastedTextAsync: attMod.foldPastedTextAsync,
+      PASTED_TEXT_FOLD_THRESHOLD_CHARS: attMod.PASTED_TEXT_FOLD_THRESHOLD_CHARS,
       hasTransferFiles: attMod.hasTransferFiles,
       readImageFilesBatch: attMod.readImageFilesBatch,
       applyInlineTriggerReplacement: acMod.applyInlineTriggerReplacement,

@@ -4,6 +4,7 @@ import { useStagedImageAutoInline } from "./ComposerAttachmentsBar";
 import {
   type FoldPastedTextOptions,
   type FoldPastedTextResult,
+  PASTED_TEXT_FOLD_THRESHOLD_CHARS,
   captureDropAttachmentsSync,
   classifyLocalInputsBatch,
   dispatchDropAttachments,
@@ -183,7 +184,7 @@ async function readNativePasteInputs(params: LocalPasteCoordinatorParams, fallba
 }
 
 // 按 6072e9be6 恢复（LP-0831）：旧位置 assets/harness/attachments.js:2287-2326；
-// 右键粘贴先读桌面 CF_HDROP 桥接，再读浏览器剪贴板位图图片与 16 KiB 长文本自动折叠；短文本与富文本芯片返回 false 交由上层解析。
+// 右键粘贴先读桌面 CF_HDROP 桥接，再读浏览器剪贴板位图图片与 5,000 字符长文本自动折叠；短文本与富文本芯片返回 false 交由上层解析。
 async function pasteFromContextMenuClipboard(
   params: LocalPasteCoordinatorParams,
   foldAsync: (rawText: string, options: FoldPastedTextOptions) => Promise<FoldPastedTextResult>,
@@ -238,7 +239,7 @@ async function pasteFromContextMenuClipboard(
   const allowFiles = typeof params.allowFileInputs === "function" ? params.allowFileInputs() : true;
   if (clip.text && allowFiles) {
     const normalized = clip.text.replace(/\r\n?/g, "\n");
-    if (normalized.length >= 16 * 1024) {
+    if (normalized.length >= PASTED_TEXT_FOLD_THRESHOLD_CHARS) {
       if (params.isReading()) {
         params.onAddAttachments([], "附件正在读取，请稍后再粘贴长文本");
         return true;
@@ -409,7 +410,7 @@ export function createLocalPasteCoordinator(params: LocalPasteCoordinatorParams)
 
 /**
  * 封装 PromptComposer 的补全、附件读取锁、防串页版本守卫、CF_HDROP 粘贴与键盘交互控制器。
- * 用户要求对齐 Slash 抑制、中文 IME 实时联想、桌面 __ELVES_LOCAL_INPUTS__ 桥接、16 KiB 长文本折叠与切会话防串页。
+ * 用户要求对齐 Slash 抑制、中文 IME 实时联想、桌面 __ELVES_LOCAL_INPUTS__ 桥接、5,000 字符长文本折叠与切会话防串页。
  */
 export function usePromptComposerHandlers(options: UsePromptComposerHandlersOptions) {
   const {

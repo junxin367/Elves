@@ -3,6 +3,7 @@
 
 import { encodeBase64Bytes, formatByteSize } from "../../../../../assets/harness/format.js";
 import { stageTransferredInputs } from "../../../../../assets/harness/transfer-inputs.js";
+import { LONG_PASTE_TEXT_THRESHOLD } from "../../engines/markdown/attachments";
 import type { ComposerAttachmentRef } from "./conversationCoreModel";
 import {
   type ExtendedComposerAttachmentRef,
@@ -39,9 +40,9 @@ declare module "../../../../../assets/harness/transfer-inputs.js" {
 
 // 用户要求 Codex/Claude/Antigravity 单条固定最多 8 张；添加、粘贴、拖拽与草稿/队列恢复共用此值，并与 Rust MAX_INPUT_IMAGE_COUNT 同步。
 export const MAX_COMPOSER_IMAGE_COUNT = MAX_IMAGE_ATTACHMENTS;
-// 用户要求超长粘贴文本自动折叠为文件附件，避免粘贴大段日志或代码卡顿编辑框；
-// 16 KiB（16384 字符）以上且当前允许文件输入时自动生成 pasted-text-N.txt 附件。
-export const PASTED_TEXT_FOLD_THRESHOLD_CHARS = 16 * 1024;
+// 用户要求参考 Codex App（26.1215.5372.0，KO = 5e3）将超长粘贴文本自动折叠为文件附件，避免大段日志或代码卡顿编辑框；
+// 复用 LONG_PASTE_TEXT_THRESHOLD 作为单一真源（按 JS 字符串长度 text.length >= 5000 判断），且保持统一 pasted-text-N.txt（不转 .md）。
+export const PASTED_TEXT_FOLD_THRESHOLD_CHARS = LONG_PASTE_TEXT_THRESHOLD;
 // 用户要求增加图片格式；额外格式在客户端解码并转为 PNG，发送和恢复仍使用原生引擎支持的四种格式。
 export const EXTRA_DECODABLE_IMAGE_MIMES = new Set(["image/bmp", "image/x-ms-bmp", "image/avif", "image/tiff", "image/svg+xml", "image/heic", "image/heif"]);
 export const PREVIEW_ONLY_ICO_MIMES = new Set(["image/x-icon", "image/vnd.microsoft.icon"]);
