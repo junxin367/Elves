@@ -434,13 +434,13 @@ export interface ConversationDockStageOptionalExtras {
   readonly onExpandComposerAtBottom?: () => void;
   /** 按 6072e9be6 恢复（LP-0235）：阻塞审批未知态「核对状态」按钮回调（侧边会话可独立重读侧边线程） */
   readonly onCheckBlockingStatus?: () => void | Promise<void>;
-  /** 按 6072e9be6 恢复（LP-0551）：首读无缓存加载期间展示纯结构骨架屏，禁止误显空态 */
+  /** 首读无缓存加载期间展示主会话同款居中星轨彗星 +「正在加载最新消息…」（主/侧边/子智能体统一，不用骨架屏），禁止误显空态 */
   readonly historyLoading?: boolean;
   /** 按 6072e9be6 恢复（LP-0552）：历史加载错误码（区分 SESSION_STORE_SYNCING_ERROR_CODE 同步中标题） */
   readonly historyErrorCode?: string | null;
   /** 按 6072e9be6 恢复（LP-0552）：侧边/子智能体记录缺失占位错误说明（传入空串表示使用默认缺失文案） */
   readonly missingThreadError?: string | null;
-  /** 按 6072e9be6 恢复（LP-0552）：缺失会话重新检查中，保持缺失保护并展示骨架屏 */
+  /** 按 6072e9be6 恢复（LP-0552）：缺失会话重新检查中，保持缺失保护并展示居中加载态（不用骨架屏） */
   readonly missingThreadChecking?: boolean;
   /** 按 6072e9be6 恢复（LP-0552）：缺失会话占位「重新检查」按钮回调 */
   readonly onRecheckMissingThread?: () => void | Promise<void>;

@@ -5302,54 +5302,61 @@ describe("LPK-side-runtime-01: 侧边运行时稳定性、排队隔离、审批�
     assert.equal(routedQuotes[0].sourceThreadId, "sa-1");
   });
 
-  // LP-0551（6072e9be6 assets/harness/features/conversation/conversation-pane.js:267-284）
-  test("LP-0551: 首读无缓存加载期间渲染纯结构骨架屏（正在载入会话内容），不误显空态或文字加载提示", async () => {
+  // LP-0551 & 用户要求（2026-12-22）：主会话、侧边会话与子智能体内容加载态统一对齐基线 history.js:809-832，不使用骨架屏
+  test("LP-0551: 主会话、侧边会话与子智能体首读无缓存均渲染居中星轨彗星加载态，不使用骨架屏且不误显空态", async () => {
     const ssr = await getSsr();
     const helpersMod = await ssr.ssrLoadModule("/src/workspace/conversation/ConversationPaneHelpers.tsx");
     const { createConversationPaneIdentity } = await ssr.ssrLoadModule("/src/workspace/conversation/conversationCoreModel.ts");
 
-    assert.equal(typeof helpersMod.ConversationSkeletonPlaceholder, "function", "必须导出 ConversationSkeletonPlaceholder 纯结构骨架屏");
-    const skelHtml = renderToStaticMarkup(React.createElement(helpersMod.ConversationSkeletonPlaceholder));
-    assert.ok(skelHtml.includes('class="conversation-pane-skeleton'), "骨架屏根节点须保留 .conversation-pane-skeleton");
-    assert.ok(skelHtml.includes('role="status"'), "骨架屏须设 role='status'");
-    assert.ok(skelHtml.includes('aria-label="正在载入会话内容"'), "骨架屏须设 aria-label='正在载入会话内容'");
-    assert.equal((skelHtml.match(/conversation-pane-skeleton-group/g) ?? []).length, 3, "骨架屏须渲染 3 组骨架块");
-    assert.equal((skelHtml.match(/is-user/g) ?? []).length, 1);
-    assert.equal((skelHtml.match(/is-assistant/g) ?? []).length, 2);
-    assert.equal(skelHtml.includes("正在加载"), false, "纯结构骨架屏严禁叠加任何文字加载提示");
-    assert.equal(skelHtml.includes('data-role="ui-state-stage"'), false, "骨架屏须顶部起排，不放 StateStage 4/6 线");
+    assert.equal(helpersMod.ConversationSkeletonPlaceholder, undefined, "应移除已废弃的 ConversationSkeletonPlaceholder 骨架屏导出");
+    assert.equal(typeof helpersMod.ConversationLoadingPlaceholder, "function", "必须导出 ConversationLoadingPlaceholder 统一加载占位");
 
-    const mainPane = createConversationPaneIdentity({ paneId: "main-skel", paneKind: "main", threadId: "t-loading" });
-    const mainLoadingHtml = renderToStaticMarkup(
-      React.createElement(helpersMod.ConversationDefaultEmptyState, {
-        pane: mainPane,
-        creating: false,
-        historyLoading: true,
-      }),
-    );
-    // 按 6072e9be6 基线：主会话首读无缓存对齐 history.js:809-832（居中星轨彗星 +「正在加载最新消息…」），侧边与子智能体沿用纯结构骨架屏
-    assert.ok(mainLoadingHtml.includes("empty-conversation"), "主会话首读无缓存加载中须渲染 .empty-conversation");
-    assert.ok(mainLoadingHtml.includes('class="spinner'), "主会话加载态须含 .spinner 星轨彗星");
-    assert.ok(mainLoadingHtml.includes("正在加载最新消息…"), "主会话加载态须展示「正在加载最新消息…」");
-    assert.equal(mainLoadingHtml.includes("此会话暂无消息"), false, "首读加载中严禁误显“此会话暂无消息。”");
+    const assertBaselineSpinnerLoading = (html, label) => {
+      assert.ok(html.includes('data-role="ui-state-stage"'), `${label}须使用 StateStage 4:6 居中布局`);
+      assert.ok(html.includes("empty-conversation"), `${label}须渲染 .empty-conversation`);
+      assert.ok(html.includes('role="status"'), `${label}须设 role='status'`);
+      assert.ok(html.includes('class="spinner'), `${label}须含 .spinner 星轨彗星`);
+      assert.ok(html.includes("正在加载最新消息…"), `${label}须展示「正在加载最新消息…」`);
+      assert.equal(html.includes("conversation-pane-skeleton"), false, `${label}严禁渲染 .conversation-pane-skeleton 骨架屏`);
+      assert.equal(html.includes("正在载入会话内容"), false, `${label}严禁保留旧骨架屏 aria-label`);
+      assert.equal(html.includes("此会话暂无消息"), false, `${label}严禁误显“此会话暂无消息。”`);
+      assert.equal(html.includes("子智能体暂无输出记录"), false, `${label}严禁误显“子智能体暂无输出记录。”`);
+    };
 
-    const sidePane = createConversationPaneIdentity({ paneId: "side-skel", paneKind: "side", threadId: "s-loading" });
-    const sideLoadingHtml = renderToStaticMarkup(
-      React.createElement(helpersMod.ConversationDefaultEmptyState, {
-        pane: sidePane,
-        creating: false,
-        historyLoading: true,
-      }),
-    );
-    assert.ok(sideLoadingHtml.includes('aria-label="正在载入会话内容"'), "侧边会话首读无缓存加载中须渲染纯结构骨架屏");
-    assert.equal(sideLoadingHtml.includes("此会话暂无消息"), false, "侧边首读加载中严禁误显“此会话暂无消息。”");
+    const loadingHtml = renderToStaticMarkup(React.createElement(helpersMod.ConversationLoadingPlaceholder));
+    assertBaselineSpinnerLoading(loadingHtml, "ConversationLoadingPlaceholder");
+
+    for (const [paneKind, paneId, threadId, label] of [
+      ["main", "main-load", "t-loading", "主会话"],
+      ["side", "side-load", "s-loading", "侧边会话"],
+      ["subagent", "subagent-load", "sa-loading", "子智能体"],
+    ]) {
+      const pane = createConversationPaneIdentity({ paneId, paneKind, threadId });
+      const htmlLoading = renderToStaticMarkup(
+        React.createElement(helpersMod.ConversationDefaultEmptyState, {
+          pane,
+          creating: false,
+          historyLoading: true,
+        }),
+      );
+      assertBaselineSpinnerLoading(htmlLoading, `${label} historyLoading`);
+
+      const htmlUninitialized = renderToStaticMarkup(
+        React.createElement(helpersMod.ConversationDefaultEmptyState, {
+          pane,
+          creating: false,
+          historyInitialized: false,
+        }),
+      );
+      assertBaselineSpinnerLoading(htmlUninitialized, `${label} historyInitialized=false`);
+    }
 
     const rootSrc = await readWorkspaceFile("workspace", "WorkspaceRootApp.tsx");
     const sideSrc = await readWorkspaceFile("workspace", "reader", "SideSessionView.tsx");
     const subagentSrc = await readWorkspaceFile("workspace", "reader", "SubagentSessionView.tsx");
     assert.match(rootSrc, /\bhistoryLoading\s*:/, "WorkspaceRootApp 须向主 ConversationPane 透传 historyLoading");
-    assert.match(sideSrc, /\bhistoryLoading=/, "SideSessionView 须透传 historyLoading 以渲染纯骨架屏");
-    assert.match(subagentSrc, /\bhistoryLoading=/, "SubagentSessionView 须透传 historyLoading 以渲染纯骨架屏");
+    assert.match(sideSrc, /\bhistoryLoading=/, "SideSessionView 须透传 historyLoading 以渲染统一加载态");
+    assert.match(subagentSrc, /\bhistoryLoading=/, "SubagentSessionView 须透传 historyLoading 以渲染统一加载态");
   });
 
   // LP-0552（6072e9be6 assets/harness/features/conversation/conversation-pane.js:924-938,1138-1176,1325-1384）
@@ -5480,7 +5487,12 @@ describe("LPK-side-runtime-01: 侧边运行时稳定性、排队隔离、审批�
         onRecheckMissingThread: () => {},
       }),
     );
-    assert.ok(checkingHtml.includes('aria-label="正在载入会话内容"'), "missing 重新检查中须保持缺失保护并显示骨架屏");
+    assert.ok(checkingHtml.includes('data-role="ui-state-stage"'), "missing 重新检查中须使用 StateStage 4:6 居中布局");
+    assert.ok(checkingHtml.includes("empty-conversation"), "missing 重新检查中须渲染 .empty-conversation");
+    assert.ok(checkingHtml.includes('class="spinner'), "missing 重新检查中须渲染星轨彗星 Spinner");
+    assert.ok(checkingHtml.includes("正在加载最新消息…"), "missing 重新检查中须展示「正在加载最新消息…」");
+    assert.equal(checkingHtml.includes("conversation-pane-skeleton"), false, "missing 重新检查中不得渲染骨架屏");
+    assert.equal(checkingHtml.includes("conversation-missing-error"), false, "missing 重新检查中不得同时显示错误文案");
 
     assert.equal(typeof helpersMod.executeMissingThreadRecheck, "function", "必须导出 executeMissingThreadRecheck 状态机");
     const offlineStates = [];

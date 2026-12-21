@@ -65,39 +65,32 @@ export {
 export type { MissingThreadState, PromptEditorApprovalElement };
 
 /**
- * 按 6072e9be6 恢复（LP-0551）：旧位置 assets/harness/features/conversation/conversation-pane.js:267-284
- * 遵循 DESIGN.md 第 28 / 101 / 102 条：首读无缓存时仅渲染纯结构骨架屏（顶部起排，不放 StateStage 4/6 线），
- * 绝不叠加“正在加载最新消息…”文字或 Harness 启动过渡提示。
+ * 会话内容统一加载占位（主会话、侧边会话与子智能体共用）：
+ * 用户要求（2026-12-22）：子代理与侧边会话内容加载效果均对齐主会话基线（6072e9be6 assets/harness/features/conversation/history.js:809-832），
+ * 统一渲染 4:6 线居中 13px 星轨彗星 +「正在加载最新消息…」，不使用骨架屏（覆盖首读无缓存与缺失重查态）。
  */
-export function ConversationSkeletonPlaceholder() {
-  const groups: ReadonlyArray<{ readonly kind: "user" | "assistant"; readonly widths: readonly string[] }> = [
-    { kind: "user", widths: ["56%", "38%"] },
-    { kind: "assistant", widths: ["84%", "92%", "64%"] },
-    { kind: "assistant", widths: ["84%", "92%", "64%"] },
-  ];
+export function ConversationLoadingPlaceholder() {
   return (
-    <div role="status" aria-label="正在载入会话内容" className="conversation-pane-skeleton mx-auto flex w-full max-w-[950px] flex-col gap-5 px-4 py-6">
-      {groups.map((group, groupIdx) => (
-        <div
-          key={`${group.kind}-${groupIdx}`}
-          className={cn("conversation-pane-skeleton-group flex flex-col gap-2.5", `is-${group.kind}`, group.kind === "user" ? "items-end" : "items-start")}
+    <StateStage data-role="ui-state-stage" className="h-full min-h-[220px] items-center">
+      <div
+        role="status"
+        className="empty-conversation inline-flex items-center justify-center gap-1.5 p-4 text-center text-[length:var(--font-size,14px)] text-muted"
+      >
+        <span
+          aria-hidden="true"
+          className="spinner inline-flex h-[13px] w-[13px] shrink-0 items-center justify-center text-[color:var(--accent-solid,var(--primary-bg))]"
         >
-          {group.widths.map((width, lineIdx) => (
-            <span
-              key={`${groupIdx}-${lineIdx}`}
-              style={{ width }}
-              className="ui-skel elves-skeleton-shimmer conversation-pane-skeleton-line block h-3.5 rounded-full bg-surface-subtle"
-            />
-          ))}
-        </div>
-      ))}
-    </div>
+          <Spinner size={13} />
+        </span>
+        <span> 正在加载最新消息…</span>
+      </div>
+    </StateStage>
   );
 }
 
 /**
- * S5 会话区无框默认空态/欢迎页/骨架屏/缺失占位/历史加载失败态（对齐 6072e9be6:selection-state.js & history-view.js & conversation-pane.js）：
- * - 首读无缓存加载期渲染纯结构骨架屏（LP-0551），不误显“此会话暂无消息。”；
+ * S5 会话区无框默认空态/欢迎页/统一加载态/缺失占位/历史加载失败态（对齐 6072e9be6:selection-state.js & history.js:809-832）：
+ * - 主会话、侧边与子智能体首读无缓存加载期及缺失重查期均渲染居中 13px 星轨彗星 +「正在加载最新消息…」，不误显“此会话暂无消息。”且不用骨架屏；
  * - 侧边/子智能体缺失态展示专属标题+说明+“重新检查”按钮（LP-0552）；
  * - 历史加载失败区分“会话记录同步中”与“最新消息加载失败”+“重试”按钮（LP-0552）。
  */
@@ -126,7 +119,7 @@ export function ConversationDefaultEmptyState({
 }) {
   if (missingThreadError !== undefined && missingThreadError !== null) {
     if (missingThreadChecking) {
-      return <ConversationSkeletonPlaceholder />;
+      return <ConversationLoadingPlaceholder />;
     }
     const missingTitle = pane.paneKind === "subagent" ? "子智能体记录不可用" : "侧边会话已关闭或不存在";
     const missingDescription = missingThreadError.trim() || "原生会话已关闭、过期或无法找到，当前标签不会影响主会话。";
@@ -178,29 +171,10 @@ export function ConversationDefaultEmptyState({
     );
   }
 
-  // 按 6072e9be6 恢复（LP-0566 / 用户要求阶段 5 使用基线效果）：
-  // 主会话首读无缓存对齐 assets/harness/features/conversation/history.js:809-832（4:6 居中 13px 星轨彗星 +「正在加载最新消息…」）；
-  // 侧边与子智能体面板沿用 assets/harness/features/conversation/conversation-pane.js:267-284 的纯结构骨架屏（LP-0551），不误显空会话。
+  // 用户要求（2026-12-22）：主会话、侧边会话与子智能体首读无缓存均对齐基线 history.js:809-832
+  // （4:6 居中 13px 星轨彗星 +「正在加载最新消息…」），不使用骨架屏且不误显空会话。
   if (historyLoading || (historyInitialized === false && Boolean(pane.threadId) && !creating)) {
-    if (pane.paneKind === "main") {
-      return (
-        <StateStage data-role="ui-state-stage" className="h-full min-h-[220px] items-center">
-          <div
-            role="status"
-            className="empty-conversation inline-flex items-center justify-center gap-1.5 p-4 text-center text-[length:var(--font-size,14px)] text-muted"
-          >
-            <span
-              aria-hidden="true"
-              className="spinner inline-flex h-[13px] w-[13px] shrink-0 items-center justify-center text-[color:var(--accent-solid,var(--primary-bg))]"
-            >
-              <Spinner size={13} />
-            </span>
-            <span> 正在加载最新消息…</span>
-          </div>
-        </StateStage>
-      );
-    }
-    return <ConversationSkeletonPlaceholder />;
+    return <ConversationLoadingPlaceholder />;
   }
 
   if (pane.paneKind === "subagent") {
