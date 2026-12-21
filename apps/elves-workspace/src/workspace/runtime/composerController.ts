@@ -25,7 +25,7 @@ import { stagedImageUrl } from "../../../../../assets/harness/local-inputs.js";
 import { classifyInlineSendFailure, resolveTypedGoalPrefix } from "../../protocol/composer/composer-rules";
 import { composerPrompt, serializeComposerPromptParts } from "../../protocol/composer/prompt-serializer";
 import { sendSyncSatisfied } from "../../protocol/composer/send-state";
-import { beginSendTiming } from "../../protocol/composer/send-timing";
+import { beginSendTiming, reportSendSubmitBlocked } from "../../protocol/composer/send-timing";
 import { evaluateSendSubmissionPolicy } from "../../protocol/composer/session-send-rules";
 import { compactionLocked, compactionQueueSendReason, currentCompaction } from "../../protocol/conversation/compaction";
 import { clearThreadInlineError, setThreadInlineError } from "../../protocol/conversation/history-state";
@@ -2328,6 +2328,18 @@ class ComposerControllerRuntime {
     if (!instanceGuard.allowed) {
       const clientMessageId = input.clientUserMessageId?.trim() || createIdempotencyKey(this.deps.transport);
       const msg = instanceGuard.reason || "当前会话实例已在设置中停用";
+      reportSendSubmitBlocked({
+        action: resolveActionKind(input),
+        backend: input.backend,
+        stage: "submit_controller",
+        reasonCode: "instance_disabled",
+        creating: input.creating,
+        instanceId: input.instanceId || undefined,
+        threadId,
+        hasProjectId: Boolean((input.projectId ?? "").trim()),
+        silent: false,
+        reason: msg,
+      });
       this.reportNotice(msg, true);
       return {
         action: resolveActionKind(input),
@@ -2346,6 +2358,17 @@ class ComposerControllerRuntime {
     if (fastSavingNow) {
       const clientMessageId = input.clientUserMessageId?.trim() || createIdempotencyKey(this.deps.transport);
       const msg = "正在保存 Fast 设置，请稍后再发送";
+      reportSendSubmitBlocked({
+        action: resolveActionKind(input),
+        backend: input.backend,
+        stage: "submit_controller",
+        reasonCode: "fast_saving",
+        creating: input.creating,
+        instanceId: input.instanceId || undefined,
+        threadId,
+        silent: false,
+        reason: msg,
+      });
       this.reportNotice(msg, false);
       return {
         action: resolveActionKind(input),
@@ -2362,6 +2385,17 @@ class ComposerControllerRuntime {
     if (permissionsSavingNow) {
       const clientMessageId = input.clientUserMessageId?.trim() || createIdempotencyKey(this.deps.transport);
       const msg = "正在保存权限，请稍后发送";
+      reportSendSubmitBlocked({
+        action: resolveActionKind(input),
+        backend: input.backend,
+        stage: "submit_controller",
+        reasonCode: "permissions_saving",
+        creating: input.creating,
+        instanceId: input.instanceId || undefined,
+        threadId,
+        silent: false,
+        reason: msg,
+      });
       this.reportNotice(msg, false);
       return {
         action: resolveActionKind(input),
@@ -2374,8 +2408,23 @@ class ComposerControllerRuntime {
         suppressNotice: true,
       };
     }
-    const cancelPreSend = (msg?: string, isError = true): SubmitMessageOutcome => {
+    const cancelPreSend = (msg?: string, isError = true, reasonCode = "pre_send_cancelled"): SubmitMessageOutcome => {
       const clientMessageId = input.clientUserMessageId?.trim() || createIdempotencyKey(this.deps.transport);
+      reportSendSubmitBlocked({
+        action: resolveActionKind(input),
+        backend: input.backend,
+        stage: "submit_controller",
+        reasonCode,
+        creating: input.creating,
+        instanceId: input.instanceId || undefined,
+        threadId,
+        hasProjectId: Boolean((input.projectId ?? "").trim()),
+        connected: input.connected !== false,
+        hasPendingReceipt: input.hasPendingReceipt === true,
+        promptChars: (input.draft.text ?? "").length,
+        silent: !msg,
+        ...(msg ? { reason: msg } : {}),
+      });
       if (msg) this.reportNotice(msg, isError);
       return {
         action: resolveActionKind(input),
@@ -2391,8 +2440,8 @@ class ComposerControllerRuntime {
     // 按 6072e9be6 恢复（LP-0540）：旧位置 assets/harness/features/composer/session-send-controller.js:1519,1529
     // 删除锁定/已删除会话与历史消息编辑态禁止发起普通发送。
     const isDeletingNow = !input.creating && (input.deleting === true || (threadId !== null && (threadDeletionLocked(threadId) || threadDeleted(threadId))));
-    if (isDeletingNow) return cancelPreSend();
-    if (input.editingMessage === true) return cancelPreSend();
+    if (isDeletingNow) return cancelPreSend(undefined, true, "deleting");
+    if (input.editingMessage === true) return cancelPreSend(undefined, true, "editing_message");
 
     const effectiveCaps = input.capabilities ?? (protocolSession?.capabilities as Record<string, boolean | undefined> | undefined);
     const liveSlice = threadId ? this.deps.liveStore.getState().byThreadId[threadId] : undefined;
@@ -2412,7 +2461,8 @@ class ComposerControllerRuntime {
     const supportsScheduledNow = effectiveCaps ? effectiveCaps.scheduledMessages !== false : true;
     const preSendNotify = (guard: { readonly code?: string; readonly reason?: string }) => {
       const mapped = resolvePreSendBlockNotice(guard);
-      return mapped ? cancelPreSend(mapped.msg, mapped.isError) : cancelPreSend();
+      const code = typeof guard.code === "string" && guard.code ? guard.code : "guard_blocked";
+      return mapped ? cancelPreSend(mapped.msg, mapped.isError, code) : cancelPreSend(undefined, true, code);
     };
 
     // 按 6072e9be6 恢复（LP-0059 / LP-0540）：旧位置 assets/harness/features/composer/session-send-controller.js:1545-1588
@@ -2489,7 +2539,7 @@ class ComposerControllerRuntime {
         }),
       );
       if (!scheduleGuard.allowed) {
-        return cancelPreSend(scheduleGuard.reason || "定时发送暂不可用", true);
+        return cancelPreSend(scheduleGuard.reason || "定时发送暂不可用", true, "schedule_guard_blocked");
       }
     }
 
@@ -2506,19 +2556,18 @@ class ComposerControllerRuntime {
       !this.disposed &&
       this.deps.receiptStore.getState().authEpoch === preReadAuthEpoch &&
       (typeof input.isCreationContextCurrent !== "function" || input.isCreationContextCurrent() === true);
-    const hasPostPreReadBlock = () => {
+    const resolvePostPreReadBlockReason = (): string => {
       const curStore = this.deps.receiptStore.getState();
       const targetPending = curStore.getPendingForTarget(ownerKey, submitTargetKey);
       const targetActivity = curStore.getActivityForTarget(ownerKey, submitTargetKey);
-      return (
-        !isCreateStillCurrent() ||
-        this.inFlightSubmitOwners.has(submitLockKey) ||
-        Boolean(targetPending && targetPending.state !== "failed") ||
-        targetActivity.busy === true ||
-        targetActivity.stopping === true ||
-        input.hasPendingReceipt === true ||
-        !connectedNow
-      );
+      if (!isCreateStillCurrent()) return "post_preload_target_changed";
+      if (this.inFlightSubmitOwners.has(submitLockKey)) return "post_preload_in_flight";
+      if (targetPending && targetPending.state !== "failed") return "post_preload_pending_receipt";
+      if (targetActivity.busy === true) return "post_preload_activity_busy";
+      if (targetActivity.stopping === true) return "post_preload_activity_stopping";
+      if (input.hasPendingReceipt === true) return "post_preload_has_pending_receipt";
+      if (!connectedNow) return "post_preload_offline";
+      return "";
     };
     const nativeCodexDefaults =
       input.creating && input.backend === "codex" && effectiveCaps?.codexSessionDefaults === true && typeof input.loadCodexCreationDefaults === "function";
@@ -2532,17 +2581,18 @@ class ComposerControllerRuntime {
             ? input.loadModelsForCreate({ includeAvailable: false, allowStaleCache: false })
             : this.catalog.loadModels({ backend: "codex", instanceId: input.instanceId ?? "", projectId: input.projectId });
         const [defaults, loadedCatalog] = await Promise.all([input.loadCodexCreationDefaults!(true), loadModelsPromise]);
-        if (!defaults) return cancelPreSend();
+        if (!defaults) return cancelPreSend(undefined, true, "codex_defaults_empty");
         codexDefaults = defaults;
         codexLoadedCatalog = loadedCatalog;
       } catch (error) {
         if (isCreateStillCurrent()) {
           const msg = error instanceof Error ? error.message : String(error ?? "");
-          return cancelPreSend(`无法确认新会话模型：${msg || "未知错误"}`, true);
+          return cancelPreSend(`无法确认新会话模型：${msg || "未知错误"}`, true, "codex_preload_error");
         }
-        return cancelPreSend();
+        return cancelPreSend(undefined, true, "preload_error_stale_target");
       }
-      if (hasPostPreReadBlock()) return cancelPreSend();
+      const postBlock = resolvePostPreReadBlockReason();
+      if (postBlock) return cancelPreSend(undefined, true, postBlock);
     } else if (input.creating && input.backend === "codex" && input.instanceId) {
       // 按 6072e9be6 恢复（LP-0207 / C2-0654）：无显式 loadCodexCreationDefaults 时若当前实例模型目录仍在途，同样等待目录返回后再解析记住的模型与深度。
       const inFlightModels = this.catalog.getInFlightModelsPromise(input.instanceId);
@@ -2552,7 +2602,8 @@ class ComposerControllerRuntime {
         } catch {
           // 在途目录失败时保留当前草稿与缓存继续后续校验
         }
-        if (hasPostPreReadBlock()) return cancelPreSend();
+        const postBlock = resolvePostPreReadBlockReason();
+        if (postBlock) return cancelPreSend(undefined, true, postBlock);
       }
     }
     const cachedCodexCatalog =
@@ -2591,11 +2642,12 @@ class ComposerControllerRuntime {
       } catch (error) {
         if (isCreateStillCurrent()) {
           const msg = error instanceof Error ? error.message : String(error ?? "");
-          return cancelPreSend(`无法确认 ${targetLabel} 新会话设置：${msg || "未知错误"}`, true);
+          return cancelPreSend(`无法确认 ${targetLabel} 新会话设置：${msg || "未知错误"}`, true, "isolated_preload_error");
         }
-        return cancelPreSend();
+        return cancelPreSend(undefined, true, "preload_error_stale_target");
       }
-      if (hasPostPreReadBlock()) return cancelPreSend();
+      const postBlock = resolvePostPreReadBlockReason();
+      if (postBlock) return cancelPreSend(undefined, true, postBlock);
       if (needsModels) {
         const modelsObj =
           !Array.isArray(loadedModelsResult) && loadedModelsResult && typeof loadedModelsResult === "object"
@@ -2604,16 +2656,16 @@ class ComposerControllerRuntime {
         const modelsArr = Array.isArray(loadedModelsResult) ? loadedModelsResult : Array.isArray(modelsObj?.models) ? modelsObj.models : null;
         const loadedAt = typeof modelsObj?.loadedAt === "number" ? modelsObj.loadedAt : 0;
         if (Array.isArray(modelsArr) && modelsArr.length === 0 && !(loadedAt > 0)) {
-          return cancelPreSend(`无法确认 ${targetLabel} 新会话设置：模型目录尚未就绪，请稍后重试`, true);
+          return cancelPreSend(`无法确认 ${targetLabel} 新会话设置：模型目录尚未就绪，请稍后重试`, true, "models_not_ready");
         }
       }
       // 用户要求（UI-023）：新建 Claude / Antigravity 会话发前读取实例权限命中错误缓存时，必须保留输入并给出明确原因，不得无提示静默吞掉发送点击。
       if (needsPermissions && loadedPermsResult && typeof loadedPermsResult === "object" && "error" in loadedPermsResult && loadedPermsResult.error) {
         if (isCreateStillCurrent()) {
           const permErrMsg = typeof loadedPermsResult.error === "string" ? loadedPermsResult.error : String(loadedPermsResult.error);
-          return cancelPreSend(`无法确认 ${targetLabel} 新会话设置：${permErrMsg || "实例权限读取失败"}`, true);
+          return cancelPreSend(`无法确认 ${targetLabel} 新会话设置：${permErrMsg || "实例权限读取失败"}`, true, "permissions_error");
         }
-        return cancelPreSend();
+        return cancelPreSend(undefined, true, "permissions_error_stale_target");
       }
       // 按 6072e9be6 恢复（LP-0177 / C2-0656）：完整模型目录与同一权限读取就绪后，恢复记住的模型、思考深度（含 Max）与受支持权限。
       const isolatedPatch = resolveIsolatedRememberedDraftPatch(effectiveInput, loadedModelsResult, loadedPermsResult);
@@ -2642,7 +2694,7 @@ class ComposerControllerRuntime {
       isSidePanel: input.isSidePanel,
     });
     if (typedGoalResolution.blocked) {
-      return cancelPreSend(typedGoalResolution.reason || "当前会话暂不支持设置目标", true);
+      return cancelPreSend(typedGoalResolution.reason || "当前会话暂不支持设置目标", true, "goal_blocked");
     }
     if (typedGoalResolution.draft !== effectiveInput.draft) {
       effectiveInput = { ...effectiveInput, draft: typedGoalResolution.draft };
@@ -2677,13 +2729,13 @@ class ComposerControllerRuntime {
     // 用户要求（2026-12-08）：去除斜杠命令附带引用的提示与拦截，统一目标模式与引用互斥单源口径：
     // 仅真实 goalMode 或非 goalMode 下最终序列化文本 finalPrompt 精确命中 `/goal`（isGoalSlashPrompt）时阻断提交并保留草稿。（LP-0541 按 6072e9be6 恢复）
     if ((resolvedGoalMode && hasQuotes) || (hasQuotes && isGoalSlashPrompt(finalPrompt))) {
-      return cancelPreSend("目标模式暂不支持附带引用，请先清空引用或取消目标模式。", true);
+      return cancelPreSend("目标模式暂不支持附带引用，请先清空引用或取消目标模式。", true, "quotes_conflict");
     }
     if (hasQuotes && effectiveCaps && effectiveCaps.quotedReferences !== true) {
-      return cancelPreSend("当前运行的服务尚不支持内容引用，请更新程序后再发送；引用已保留。", true);
+      return cancelPreSend("当前运行的服务尚不支持内容引用，请更新程序后再发送；引用已保留。", true, "quotes_unsupported");
     }
     if ((effectiveInput.draft.attachments ?? []).some(entry => ["remote", "remote-file", "remote-folder"].includes(entry.kind))) {
-      return cancelPreSend("草稿含原排队消息的附件，请重新添加或移除这些附件后发送；修改已保留。", true);
+      return cancelPreSend("草稿含原排队消息的附件，请重新添加或移除这些附件后发送；修改已保留。", true, "remote_attachment_blocked");
     }
     const draftImages = Array.isArray(effectiveInput.draft.images) ? effectiveInput.draft.images : [];
     const hasStagedImages =
@@ -2694,7 +2746,11 @@ class ComposerControllerRuntime {
       effectiveCaps?.unifiedStagedInputs !== true &&
       (input.backend === "claude" || input.backend === "antigravity" || effectiveCaps?.desktopCodexImageInput !== true)
     ) {
-      return cancelPreSend(input.stagedImageConversionNote || "草稿中的原图只能在支持原图发送的本机 Codex 会话使用，附件已保留。", true);
+      return cancelPreSend(
+        input.stagedImageConversionNote || "草稿中的原图只能在支持原图发送的本机 Codex 会话使用，附件已保留。",
+        true,
+        "staged_image_unsupported",
+      );
     }
     const hasLocalFiles =
       (Array.isArray(effectiveInput.draft.files) && effectiveInput.draft.files.length > 0) ||
@@ -2715,10 +2771,10 @@ class ComposerControllerRuntime {
     }
     const hasImages = draftImages.length > 0 || (effectiveInput.draft.attachments ?? []).some(entry => entry.kind === "image" || entry.kind === "staged-image");
     if (hasImages && effectiveCaps && !hasBackendSubmitCapability("imageInput", input.backend, effectiveCaps)) {
-      return cancelPreSend("当前服务版本尚不支持图片发送，附件已保留，请先更新程序。", true);
+      return cancelPreSend("当前服务版本尚不支持图片发送，附件已保留，请先更新程序。", true, "images_unsupported");
     }
     if (input.backend === "antigravity" && resolvedGoalMode && !finalPrompt.trim()) {
-      return cancelPreSend("Antigravity 原生目标需要填写目标描述", true);
+      return cancelPreSend("Antigravity 原生目标需要填写目标描述", true, "agy_goal_empty");
     }
     if (
       input.creating &&
@@ -2726,7 +2782,7 @@ class ComposerControllerRuntime {
       effectiveCaps &&
       !hasBackendSubmitCapability("projectlessCreation", input.backend, effectiveCaps)
     ) {
-      return cancelPreSend("当前服务版本尚不支持无项目会话，草稿已保留，请先更新程序或选择已有项目。", true);
+      return cancelPreSend("当前服务版本尚不支持无项目会话，草稿已保留，请先更新程序或选择已有项目。", true, "project_required");
     }
 
     // 按 6072e9be6 恢复（LP-0081）：Antigravity 序列化后拦截 /goal 控制子命令，有效 Skill 前置放行、空路径失效 Skill 剥离后仍拦截。
@@ -2781,7 +2837,11 @@ class ComposerControllerRuntime {
     if (!finalSendGuard.allowed) {
       const isEmptyDraft = finalSendGuard.code === ACTION_GUARD_CODES.EMPTY_DRAFT;
       const isThreadNotLoaded = finalSendGuard.code === ACTION_GUARD_CODES.THREAD_NOT_LOADED;
-      return cancelPreSend(!isThreadNotLoaded && finalSendGuard.reason ? finalSendGuard.reason : undefined, !isEmptyDraft);
+      return cancelPreSend(
+        !isThreadNotLoaded && finalSendGuard.reason ? finalSendGuard.reason : undefined,
+        !isEmptyDraft,
+        finalSendGuard.code || "final_send_guard",
+      );
     }
 
     // 按 6072e9be6 恢复（LP-0053）：旧位置 assets/harness/features/composer/session-send-controller.js:1805-1837
@@ -2800,7 +2860,7 @@ class ComposerControllerRuntime {
       capabilities: input.capabilities,
     });
     if (compactionBlockReason) {
-      return cancelPreSend(compactionBlockReason, true);
+      return cancelPreSend(compactionBlockReason, true, "compaction_blocked");
     }
 
     // ARCH-003（LP-0059 / LP-0541）：旧位置 assets/harness/features/composer/session-send-controller.js:1843-1873
@@ -2844,12 +2904,24 @@ class ComposerControllerRuntime {
           : null,
     });
     if (sendPolicy.willQueueSubmission && sendPolicy.queueGuard && !sendPolicy.queueGuard.allowed) {
-      return cancelPreSend(sendPolicy.queueGuard.reason || "当前会话暂不支持消息排队", true);
+      return cancelPreSend(sendPolicy.queueGuard.reason || "当前会话暂不支持消息排队", true, "queue_guard_blocked");
     }
     // 按 6072e9be6 恢复（LP-0053 / LP-0258）：旧位置 assets/harness/features/composer/session-send-controller.js:2002-2013
     // 同步防重入锁按当前发送目标隔离：同目标连点或异步落盘期间静默取消重复提交，跨会话/跨新建目标允许并发独立发送。
     if (this.inFlightSubmitOwners.has(submitLockKey)) {
       const clientMessageId = input.clientUserMessageId?.trim() || createIdempotencyKey(this.deps.transport);
+      reportSendSubmitBlocked({
+        action: resolveActionKind(effectiveInput),
+        backend: effectiveInput.backend,
+        stage: "submit_controller",
+        reasonCode: "in_flight_submit_owner",
+        creating: effectiveInput.creating,
+        instanceId: effectiveInput.instanceId || undefined,
+        threadId,
+        hasProjectId: Boolean((effectiveInput.projectId ?? "").trim()),
+        hasInFlightOwner: true,
+        silent: true,
+      });
       return {
         action: resolveActionKind(effectiveInput),
         disposition: "direct",
@@ -2865,6 +2937,19 @@ class ComposerControllerRuntime {
     // 并发预占防重提交（reserveReceipt 语义）：同目标存在未结案待确认回执时拒绝覆盖或重复提交，不同会话互不阻塞。
     const existingPending = store.getPendingForTarget(ownerKey, submitTargetKey);
     if (existingPending && existingPending.state !== "failed") {
+      reportSendSubmitBlocked({
+        action: resolveActionKind(effectiveInput),
+        backend: effectiveInput.backend,
+        stage: "submit_controller",
+        reasonCode: "pending_receipt_active",
+        creating: effectiveInput.creating,
+        instanceId: effectiveInput.instanceId || undefined,
+        threadId,
+        hasProjectId: Boolean((effectiveInput.projectId ?? "").trim()),
+        hasPendingReceipt: true,
+        silent: false,
+        reason: "此会话还有待确认的操作，请勿重复提交。",
+      });
       throw Object.assign(new Error("此会话还有待确认的操作，请勿重复提交。"), { notSubmitted: true });
     }
     this.inFlightSubmitOwners.add(submitLockKey);
@@ -2992,11 +3077,35 @@ class ComposerControllerRuntime {
           });
           if (this.deps.receiptStore.getState().authEpoch !== authEpoch || !isCreateStillCurrent()) {
             timing.markStage("projectTrustMs", Math.max(0, timingNow() - trustStartedAt));
+            reportSendSubmitBlocked({
+              action: ctx.action,
+              backend: effectiveInput.backend,
+              stage: "submit_controller",
+              reasonCode: "project_trust_stale_target",
+              requestId: receiptId,
+              creating: effectiveInput.creating,
+              instanceId: effectiveInput.instanceId || undefined,
+              hasProjectId: Boolean((effectiveInput.projectId ?? "").trim()),
+              targetChanged: true,
+              silent: true,
+            });
             this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
             return { ...this.outcomeBase(ctx), status: "cancelled" };
           }
           if (trustResp?.instanceId !== expectedInstanceId || typeof trustResp?.trustPath !== "string" || !trustResp.trustPath) {
             timing.markStage("projectTrustMs", Math.max(0, timingNow() - trustStartedAt));
+            reportSendSubmitBlocked({
+              action: ctx.action,
+              backend: effectiveInput.backend,
+              stage: "submit_controller",
+              reasonCode: "project_trust_mismatch",
+              requestId: receiptId,
+              creating: effectiveInput.creating,
+              instanceId: effectiveInput.instanceId || undefined,
+              hasProjectId: Boolean((effectiveInput.projectId ?? "").trim()),
+              silent: false,
+              reason: "项目目录信任检查结果不匹配，草稿已保留，请重新选择项目后重试。",
+            });
             throw createLocalApiError("项目目录信任检查结果不匹配，草稿已保留，请重新选择项目后重试。", 409);
           }
           if (trustResp.trusted !== true) {
@@ -3018,6 +3127,18 @@ class ComposerControllerRuntime {
                   );
             if (!confirmed || this.deps.receiptStore.getState().authEpoch !== authEpoch || !isCreateStillCurrent()) {
               timing.markStage("projectTrustMs", Math.max(0, timingNow() - trustStartedAt));
+              reportSendSubmitBlocked({
+                action: ctx.action,
+                backend: effectiveInput.backend,
+                stage: "submit_controller",
+                reasonCode: confirmed ? "project_trust_stale_target" : "project_trust_cancelled",
+                requestId: receiptId,
+                creating: effectiveInput.creating,
+                instanceId: effectiveInput.instanceId || undefined,
+                hasProjectId: Boolean((effectiveInput.projectId ?? "").trim()),
+                targetChanged: confirmed,
+                silent: true,
+              });
               this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
               return { ...this.outcomeBase(ctx), status: "cancelled" };
             }
@@ -3026,10 +3147,35 @@ class ComposerControllerRuntime {
           timing.markStage("projectTrustMs", Math.max(0, timingNow() - trustStartedAt));
         }
         if (typeof input.prepareAsync === "function" && !(await input.prepareAsync())) {
+          reportSendSubmitBlocked({
+            action: ctx.action,
+            backend: effectiveInput.backend,
+            stage: "submit_controller",
+            reasonCode: "prepare_async_cancelled",
+            requestId: receiptId,
+            creating: effectiveInput.creating,
+            instanceId: effectiveInput.instanceId || undefined,
+            threadId,
+            silent: true,
+          });
           this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
           return { ...this.outcomeBase(ctx), status: "cancelled" };
         }
-        if (this.deps.receiptStore.getState().authEpoch !== authEpoch) return { ...this.outcomeBase(ctx), status: "cancelled" };
+        if (this.deps.receiptStore.getState().authEpoch !== authEpoch) {
+          reportSendSubmitBlocked({
+            action: ctx.action,
+            backend: effectiveInput.backend,
+            stage: "submit_controller",
+            reasonCode: "auth_epoch_changed",
+            requestId: receiptId,
+            creating: effectiveInput.creating,
+            instanceId: effectiveInput.instanceId || undefined,
+            threadId,
+            targetChanged: true,
+            silent: true,
+          });
+          return { ...this.outcomeBase(ctx), status: "cancelled" };
+        }
         ctx.disposition = this.resolveDispositionAfterPrepare(ctx);
         const payload = buildSubmitPayload(effectiveInput, ctx.disposition, clientMessageId, trustOverride);
         // 按 6072e9be6 恢复（LP-0177）：提交时将原草稿快照登记到 submittedDrafts（显式权限仅记原草稿显式值，不含发送阶段补齐的默认权限），供回执结案 matchingDraft 校验。

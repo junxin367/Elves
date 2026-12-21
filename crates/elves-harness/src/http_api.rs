@@ -2152,10 +2152,59 @@ pub(super) async fn action(
     State(state): State<WebState>,
     Path(action): Path<String>,
     headers: HeaderMap,
-    Json(mut payload): Json<Value>,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    // 用户要求增加日志便于排查“新建会话/发送点击无效果”：
+    // 提前采集纯元数据摘要，若在进入 execute_with_timing 前被鉴权或参数校验拒绝则写入 send_timing.http_rejected，严禁记录正文或凭据。
+    let track_reject = crate::send_timing::is_submit_diagnostic_action(&action);
+    let reject_meta =
+        track_reject.then(|| crate::send_timing::HttpActionMeta::from_payload(&payload));
+    let idempotency_key = track_reject
+        .then(|| {
+            headers
+                .get("idempotency-key")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+        })
+        .flatten();
+    let mut authed_device_id: Option<String> = None;
+    let mut entered_execution = false;
+    let logger = state.controller.diagnostic_logger();
+    let desktop_channel = state.desktop;
+    let result = action_inner(
+        state,
+        action.clone(),
+        headers,
+        payload,
+        &mut authed_device_id,
+        &mut entered_execution,
+    )
+    .await;
+    if !entered_execution && let (Err(err), Some(meta)) = (&result, reject_meta.as_ref()) {
+        crate::send_timing::log_http_action_rejected(
+            &logger,
+            &action,
+            err,
+            meta,
+            authed_device_id.as_deref(),
+            idempotency_key.as_deref(),
+            desktop_channel,
+        );
+    }
+    result
+}
+
+async fn action_inner(
+    state: WebState,
+    action: String,
+    headers: HeaderMap,
+    mut payload: Value,
+    authed_device_id: &mut Option<String>,
+    entered_execution: &mut bool,
 ) -> Result<Json<Value>, ApiError> {
     let http_started_at = Instant::now();
     let device = authorized(&state, &headers).await?;
+    *authed_device_id = Some(device.id.clone());
     if state.settings.read_only {
         return Err(ApiError::new(403, "当前为只读访问"));
     }
@@ -2381,6 +2430,7 @@ pub(super) async fn action(
     } else if action == "cancelPromptOptimize" {
         payload = json!({"requestId": prompt_optimization_request_id(&device.id, payload["requestId"].as_str().unwrap_or(""))?});
     }
+    *entered_execution = true;
     state
         .controller
         .execute_with_timing(device, id, action, payload, http_started_at, state.desktop)

@@ -1,6 +1,7 @@
 import { Button, Icon, cn, showToast } from "@elves/ui";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { formatSendShortcutLabels } from "../../protocol/composer/composer-rules";
+import { reportSendSubmitBlocked } from "../../protocol/composer/send-timing";
 import type { PromptEditorApprovalElement } from "./ComposerBanners";
 import { type PromptEditorSizingElement, syncPromptEditorHeight } from "./ComposerBodyParts";
 import { type ConversationBackend, type ConversationPaneCapabilities, type InlineQuoteChip, decideSendDisposition } from "./conversationModel";
@@ -510,9 +511,55 @@ export function usePromptComposerSubmission(props: PromptComposerProps) {
   const lineCount = useMemo(() => (text ? text.split(/\r\n|\r|\n/u).length : 0), [text]);
 
   const submitCurrentPrompt = useCallback(() => {
-    if (isDisabled || sending || submittingSyncRef.current || !hasSubmittableContent) return;
+    if (isDisabled || sending || submittingSyncRef.current || !hasSubmittableContent) {
+      const reasonCode = isDisabled
+        ? !connected
+          ? "offline"
+          : "is_disabled"
+        : sending
+          ? "sending_prop_true"
+          : submittingSyncRef.current
+            ? "submitting_sync_locked"
+            : "empty_draft";
+      reportSendSubmitBlocked({
+        action: props.creating ? "create" : "send",
+        backend,
+        stage: "composer_submit",
+        reasonCode,
+        creating: Boolean(props.creating),
+        instanceId: props.selectedInstanceId || undefined,
+        threadId: props.creating ? null : (props.threadId ?? null),
+        hasProjectId: Boolean(props.selectedProjectId?.trim()),
+        hasSubmittableContent,
+        connected,
+        sending,
+        submittingSync: submittingSyncRef.current,
+        disabled: isDisabled,
+        isPromptDisabled,
+        readOnly: Boolean(capabilities.readOnly),
+        promptChars: text.length,
+        quoteCount: quotes.length + inlineQuotes.length,
+        silent: true,
+      });
+      return;
+    }
     const blockNotice = validatePromptComposerSubmission(props);
     if (blockNotice) {
+      reportSendSubmitBlocked({
+        action: props.creating ? "create" : "send",
+        backend,
+        stage: "composer_submit",
+        reasonCode: "submission_validation",
+        creating: Boolean(props.creating),
+        instanceId: props.selectedInstanceId || undefined,
+        threadId: props.creating ? null : (props.threadId ?? null),
+        hasProjectId: Boolean(props.selectedProjectId?.trim()),
+        hasSubmittableContent,
+        connected,
+        promptChars: text.length,
+        silent: false,
+        reason: blockNotice.message,
+      });
       showToast(blockNotice.message, blockNotice.variant ? { variant: blockNotice.variant } : undefined);
       return;
     }
@@ -542,11 +589,15 @@ export function usePromptComposerSubmission(props: PromptComposerProps) {
     }
   }, [
     attachments,
+    backend,
+    capabilities.readOnly,
+    connected,
     fileMentions,
     goalMode,
     hasSubmittableContent,
     inlineQuotes,
     isDisabled,
+    isPromptDisabled,
     permissionMode,
     props,
     quotes,

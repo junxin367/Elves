@@ -1,6 +1,7 @@
 import { showToast } from "@elves/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { session as coreSession } from "../../protocol/core/state";
+import { reportSendSubmitBlocked } from "../../protocol/composer/send-timing";
 import { useSessionStore } from "../../stores/sessionStore";
 import { selectThreadMeta, useThreadLiveStore } from "../../stores/threadLiveStore";
 import { isThreadFastSaving, isThreadPermissionsSaving, subscribeComposerSavingState } from "../runtime/composerController";
@@ -258,6 +259,28 @@ export function usePromptComposerSubmitAction(params: {
       pendingReceipt: hasRealPendingReceipt,
     });
     if (!guard.allowed) {
+      reportSendSubmitBlocked({
+        action: props.creating ? "create" : "send",
+        backend,
+        stage: "composer_submit",
+        reasonCode: guard.code || "guard_blocked",
+        blockedBy: sendControls.blockedBy || undefined,
+        creating: Boolean(props.creating),
+        instanceId: props.selectedInstanceId || undefined,
+        threadId: props.creating ? null : viewState.selectedThreadId,
+        hasProjectId: Boolean(props.selectedProjectId?.trim()),
+        hasSubmittableContent,
+        connected: props.connected ?? true,
+        sending,
+        disabled: isDisabled,
+        isPromptDisabled,
+        readOnly: Boolean(capabilities.readOnly || props.readOnly === true),
+        hasPendingReceipt: hasRealPendingReceipt,
+        promptChars: text.length,
+        quoteCount: (props.quotes?.length ?? 0) + inlineQuotes.length,
+        silent: false,
+        reason: guard.reason,
+      });
       showToast(guard.reason, { variant: guard.isError ? "error" : "info" });
       return;
     }

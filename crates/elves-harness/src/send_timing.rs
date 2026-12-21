@@ -471,6 +471,11 @@ pub(crate) fn is_tracked_action(action: &str) -> bool {
     matches!(action, "send" | "create" | "setGoal" | "steerQueued")
 }
 
+/// 参与发送拦截与 HTTP 前置拒绝诊断日志的动作集合（含定时消息创建）。
+pub(crate) fn is_submit_diagnostic_action(action: &str) -> bool {
+    is_tracked_action(action) || action == "createScheduledMessage"
+}
+
 pub(crate) async fn scope<F: Future>(collector: Arc<Collector>, fut: F) -> F::Output {
     CURRENT.scope(collector, fut).await
 }
@@ -1045,7 +1050,244 @@ fn sanitize_client_report(
     Ok(Value::Object(detail))
 }
 
-/// 轻量前端发送耗时上报路由：仅接受白名单统计字段，写入同一诊断日志 `elves.log`。
+/// 用户要求增加日志便于排查“新建会话/发送点击无效果”：
+/// 仅提取 HTTP `/api/action/*` 前置拒绝时所需的纯元数据摘要，严禁拷贝正文、路径或凭据。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct HttpActionMeta {
+    pub(crate) backend: Option<&'static str>,
+    pub(crate) instance_id: Option<String>,
+    pub(crate) has_project_id: bool,
+    pub(crate) has_thread_id: bool,
+    pub(crate) goal_mode: bool,
+    pub(crate) prompt_chars: u64,
+    pub(crate) image_count: u64,
+    pub(crate) file_count: u64,
+    pub(crate) quote_count: u64,
+}
+
+impl HttpActionMeta {
+    pub(crate) fn from_payload(payload: &Value) -> Self {
+        let Some(obj) = payload.as_object() else {
+            return Self::default();
+        };
+        let backend = match obj.get("backend").and_then(Value::as_str) {
+            Some("codex") => Some("codex"),
+            Some("claude") => Some("claude"),
+            Some("antigravity") => Some("antigravity"),
+            _ => None,
+        };
+        let instance_id = obj
+            .get("instanceId")
+            .and_then(Value::as_str)
+            .filter(|s| elves_core::is_ascii_token(s, 160, false, TIMING_TOKEN_EXTRA))
+            .map(str::to_owned);
+        let has_project_id = obj
+            .get("projectId")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_thread_id = obj
+            .get("threadId")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        let goal_mode = obj
+            .get("goalMode")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let prompt_chars = obj
+            .get("prompt")
+            .and_then(Value::as_str)
+            .map(|s| s.chars().count().min(1_000_000) as u64)
+            .unwrap_or(0);
+        let array_len = |key: &str| {
+            obj.get(key)
+                .and_then(Value::as_array)
+                .map(|a| a.len().min(1024) as u64)
+                .unwrap_or(0)
+        };
+        Self {
+            backend,
+            instance_id,
+            has_project_id,
+            has_thread_id,
+            goal_mode,
+            prompt_chars,
+            image_count: array_len("images"),
+            file_count: array_len("files"),
+            quote_count: array_len("quotes"),
+        }
+    }
+}
+
+fn sanitize_safe_reason(value: &str, max_chars: usize) -> String {
+    value
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+pub(crate) fn log_http_action_rejected(
+    logger: &diagnostic_log::DiagnosticLogger,
+    action: &str,
+    err: &ApiError,
+    meta: &HttpActionMeta,
+    device_id: Option<&str>,
+    idempotency_key: Option<&str>,
+    desktop_channel: bool,
+) {
+    if !is_submit_diagnostic_action(action) {
+        return;
+    }
+    let mut detail = Map::new();
+    detail.insert("action".into(), json!(action));
+    detail.insert("httpStatus".into(), json!(err.status_code()));
+    if let Some(code) = err.error_code() {
+        detail.insert("errorCode".into(), json!(code));
+    }
+    let reason = sanitize_safe_reason(&err.message, 240);
+    if !reason.is_empty() {
+        detail.insert("reason".into(), json!(reason));
+    }
+    detail.insert("desktopChannel".into(), json!(desktop_channel));
+    detail.insert("authFailed".into(), json!(device_id.is_none()));
+    if let Some(dev) = device_id {
+        detail.insert("deviceId".into(), json!(dev));
+    }
+    let valid_req_id =
+        idempotency_key.filter(|s| elves_core::is_ascii_token(s, 100, false, TIMING_TOKEN_EXTRA));
+    detail.insert("hasIdempotencyKey".into(), json!(valid_req_id.is_some()));
+    if let Some(req_id) = valid_req_id {
+        detail.insert("requestId".into(), json!(req_id));
+    }
+    if let Some(backend) = meta.backend {
+        detail.insert("backend".into(), json!(backend));
+    }
+    if let Some(instance_id) = &meta.instance_id {
+        detail.insert("instanceId".into(), json!(instance_id));
+    }
+    detail.insert("hasProjectId".into(), json!(meta.has_project_id));
+    detail.insert("hasThreadId".into(), json!(meta.has_thread_id));
+    detail.insert("goalMode".into(), json!(meta.goal_mode));
+    detail.insert("promptChars".into(), json!(meta.prompt_chars));
+    detail.insert("imageCount".into(), json!(meta.image_count));
+    detail.insert("fileCount".into(), json!(meta.file_count));
+    detail.insert("quoteCount".into(), json!(meta.quote_count));
+    let _ = logger.append("send_timing.http_rejected", Value::Object(detail));
+}
+
+fn sanitize_client_blocked_report(
+    payload: &Value,
+    device: &Device,
+    desktop_channel: bool,
+) -> Result<Value, ApiError> {
+    let Some(obj) = payload.as_object() else {
+        return Err(ApiError::new(400, "发送拦截上报格式无效"));
+    };
+    let action = obj
+        .get("action")
+        .and_then(Value::as_str)
+        .filter(|s| is_submit_diagnostic_action(s))
+        .ok_or_else(|| ApiError::new(400, "发送动作类型无效"))?;
+    let backend = obj
+        .get("backend")
+        .and_then(Value::as_str)
+        .filter(|s| matches!(*s, "codex" | "claude" | "antigravity" | "unknown"))
+        .ok_or_else(|| ApiError::new(400, "会话后端类型无效"))?;
+    let stage = obj
+        .get("stage")
+        .and_then(Value::as_str)
+        .filter(|s| {
+            matches!(
+                *s,
+                "toolbar_click"
+                    | "form_submit"
+                    | "composer_submit"
+                    | "root_submit"
+                    | "submit_controller"
+            )
+        })
+        .ok_or_else(|| ApiError::new(400, "发送拦截阶段无效"))?;
+    let reason_code = obj
+        .get("reasonCode")
+        .and_then(Value::as_str)
+        .filter(|s| elves_core::is_ascii_token(s, 80, false, TIMING_TOKEN_EXTRA))
+        .ok_or_else(|| ApiError::new(400, "缺少有效的拦截原因码"))?;
+
+    let mut detail = Map::new();
+    detail.insert("action".into(), json!(action));
+    detail.insert("backend".into(), json!(backend));
+    detail.insert("stage".into(), json!(stage));
+    detail.insert("reasonCode".into(), json!(reason_code));
+    detail.insert("deviceId".into(), json!(device.id));
+    detail.insert("desktopChannel".into(), json!(desktop_channel));
+
+    if let Some(surface) = obj
+        .get("clientSurface")
+        .and_then(Value::as_str)
+        .filter(|s| matches!(*s, "desktop" | "android" | "web"))
+    {
+        detail.insert("clientSurface".into(), json!(surface));
+    }
+    for (field, max_len) in [
+        ("requestId", 100usize),
+        ("instanceId", 160usize),
+        ("threadId", 160usize),
+        ("blockedBy", 64usize),
+    ] {
+        if let Some(value) = obj
+            .get(field)
+            .and_then(Value::as_str)
+            .filter(|s| elves_core::is_ascii_token(s, max_len, false, TIMING_TOKEN_EXTRA))
+        {
+            detail.insert(field.into(), json!(value));
+        }
+    }
+    for field in [
+        "creating",
+        "hasProjectId",
+        "hasSubmittableContent",
+        "connected",
+        "activeConnected",
+        "backendConnected",
+        "transportConnected",
+        "sending",
+        "submittingSync",
+        "disabled",
+        "isPromptDisabled",
+        "readOnly",
+        "hasPendingReceipt",
+        "hasInFlightOwner",
+        "activityBusy",
+        "activityStopping",
+        "targetChanged",
+        "silent",
+    ] {
+        if let Some(value) = obj.get(field).and_then(Value::as_bool) {
+            detail.insert(field.into(), json!(value));
+        }
+    }
+    for (field, max) in [
+        ("promptChars", 1_000_000u64),
+        ("imageCount", 128u64),
+        ("fileCount", 512u64),
+        ("quoteCount", 128u64),
+    ] {
+        if let Some(value) = obj.get(field).and_then(|val| bounded_u64(val, max)) {
+            detail.insert(field.into(), json!(value));
+        }
+    }
+    if let Some(raw_reason) = obj.get("reason").and_then(Value::as_str) {
+        let reason = sanitize_safe_reason(raw_reason, 240);
+        if !reason.is_empty() {
+            detail.insert("reason".into(), json!(reason));
+        }
+    }
+    Ok(Value::Object(detail))
+}
+
+/// 轻量前端发送耗时与发前拦截上报路由：仅接受白名单统计字段，写入同一诊断日志 `elves.log`。
 pub(crate) async fn report(
     State(state): State<WebState>,
     headers: HeaderMap,
@@ -1055,11 +1297,22 @@ pub(crate) async fn report(
     if state.settings.read_only {
         return Err(ApiError::new(403, "当前为只读访问"));
     }
-    let detail = sanitize_client_report(&payload, &device, state.desktop)?;
+    let (event_name, detail) =
+        if payload.get("event").and_then(Value::as_str) == Some("client_blocked") {
+            (
+                "send_timing.client_blocked",
+                sanitize_client_blocked_report(&payload, &device, state.desktop)?,
+            )
+        } else {
+            (
+                "send_timing.client",
+                sanitize_client_report(&payload, &device, state.desktop)?,
+            )
+        };
     let _ = state
         .controller
         .diagnostic_logger()
-        .append("send_timing.client", detail);
+        .append(event_name, detail);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1283,5 +1536,138 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn sanitize_client_blocked_report_keeps_whitelist_and_drops_sensitive_fields() {
+        let device = Device {
+            id: "dev-blocked".into(),
+            name: "Desktop".into(),
+            token_hash: String::new(),
+            created_at_ms: 0,
+            expires_at_ms: 0,
+            last_seen_at_ms: 0,
+            key_id: String::new(),
+            public_origin: None,
+            client_id_hash: String::new(),
+        };
+        let sanitized = sanitize_client_blocked_report(
+            &json!({
+                "event": "client_blocked",
+                "action": "create",
+                "backend": "antigravity",
+                "stage": "submit_controller",
+                "reasonCode": "post_preload_pending_receipt",
+                "clientSurface": "desktop",
+                "instanceId": "antigravity:local",
+                "creating": true,
+                "hasProjectId": false,
+                "hasPendingReceipt": true,
+                "silent": true,
+                "promptChars": 42,
+                "imageCount": 1,
+                "fileCount": 0,
+                "quoteCount": 2,
+                "reason": "预读后\n待确认",
+                "prompt": "严禁落盘的用户正文",
+                "text": "严禁落盘的草稿",
+                "path": "C:/secret/file.txt"
+            }),
+            &device,
+            true,
+        )
+        .expect("valid blocked report");
+        assert!(sanitized.get("prompt").is_none());
+        assert!(sanitized.get("text").is_none());
+        assert!(sanitized.get("path").is_none());
+        assert_eq!(sanitized["action"], "create");
+        assert_eq!(sanitized["stage"], "submit_controller");
+        assert_eq!(sanitized["reasonCode"], "post_preload_pending_receipt");
+        assert_eq!(sanitized["creating"], true);
+        assert_eq!(sanitized["silent"], true);
+        assert_eq!(sanitized["deviceId"], "dev-blocked");
+        assert_eq!(sanitized["reason"], "预读后 待确认");
+
+        assert!(
+            sanitize_client_blocked_report(
+                &json!({"action": "rename", "backend": "codex", "stage": "root_submit", "reasonCode": "offline"}),
+                &device,
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            sanitize_client_blocked_report(
+                &json!({"action": "create", "backend": "codex", "stage": "unknown_stage", "reasonCode": "offline"}),
+                &device,
+                true
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn log_http_action_rejected_writes_metadata_without_prompt_or_token() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("http-rejected.jsonl");
+        let logger = diagnostic_log::DiagnosticLogger::with_path(path.clone());
+        let meta = HttpActionMeta::from_payload(&json!({
+            "backend": "codex",
+            "instanceId": "codex:local",
+            "projectId": "proj-1",
+            "prompt": "绝不能写入日志的秘密消息",
+            "images": [{"url": "data:image/png;base64,secret"}],
+            "quotes": [{"id": "q1"}]
+        }));
+        log_http_action_rejected(
+            &logger,
+            "create",
+            &ApiError::new(400, "消息不能为空或超过 128 KiB"),
+            &meta,
+            Some("dev-1"),
+            Some("req-create-1"),
+            true,
+        );
+        log_http_action_rejected(
+            &logger,
+            "create",
+            &ApiError::device_unauthorized("未授权"),
+            &meta,
+            None,
+            Some("bad key with space"),
+            false,
+        );
+        // 非发送类操作不写入 http_rejected，避免日志噪音。
+        log_http_action_rejected(
+            &logger,
+            "rename",
+            &ApiError::new(400, "标题无效"),
+            &meta,
+            Some("dev-1"),
+            None,
+            true,
+        );
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("绝不能写入日志的秘密消息"));
+        assert!(!raw.contains("data:image/png;base64,secret"));
+        assert!(!raw.contains("bad key with space"));
+        let rows: Vec<Value> = raw
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["event"], "send_timing.http_rejected");
+        assert_eq!(rows[0]["detail"]["action"], "create");
+        assert_eq!(rows[0]["detail"]["httpStatus"], 400);
+        assert_eq!(rows[0]["detail"]["authFailed"], false);
+        assert_eq!(rows[0]["detail"]["deviceId"], "dev-1");
+        assert_eq!(rows[0]["detail"]["requestId"], "req-create-1");
+        assert_eq!(rows[0]["detail"]["hasProjectId"], true);
+        assert_eq!(rows[0]["detail"]["imageCount"], 1);
+        assert_eq!(rows[0]["detail"]["quoteCount"], 1);
+        assert_eq!(rows[1]["detail"]["httpStatus"], 401);
+        assert_eq!(rows[1]["detail"]["authFailed"], true);
+        assert!(rows[1]["detail"].get("deviceId").is_none());
+        assert_eq!(rows[1]["detail"]["hasIdempotencyKey"], false);
     }
 }

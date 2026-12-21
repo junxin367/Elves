@@ -268,14 +268,170 @@ export function observeSendTimingQueue(threadId?: any, root?: any, durationMs: a
   }
 }
 
+export interface SendSubmitBlockedReport {
+  readonly action?: string;
+  readonly backend?: string;
+  readonly stage: "toolbar_click" | "form_submit" | "composer_submit" | "root_submit" | "submit_controller";
+  readonly reasonCode: string;
+  readonly requestId?: string;
+  readonly instanceId?: string;
+  readonly threadId?: string | null;
+  readonly blockedBy?: string;
+  readonly creating?: boolean;
+  readonly hasProjectId?: boolean;
+  readonly hasSubmittableContent?: boolean;
+  readonly connected?: boolean;
+  readonly activeConnected?: boolean;
+  readonly backendConnected?: boolean;
+  readonly transportConnected?: boolean;
+  readonly sending?: boolean;
+  readonly submittingSync?: boolean;
+  readonly disabled?: boolean;
+  readonly isPromptDisabled?: boolean;
+  readonly readOnly?: boolean;
+  readonly hasPendingReceipt?: boolean;
+  readonly hasInFlightOwner?: boolean;
+  readonly activityBusy?: boolean;
+  readonly activityStopping?: boolean;
+  readonly targetChanged?: boolean;
+  readonly silent?: boolean;
+  readonly promptChars?: number;
+  readonly imageCount?: number;
+  readonly fileCount?: number;
+  readonly quoteCount?: number;
+  readonly reason?: string;
+}
+
+const blockedReportCooldownMs = 1000;
+const lastBlockedReportAt = new Map<string, number>();
+const diagnosticSubmitActions = new Set(["send", "create", "setGoal", "createScheduledMessage", "steerQueued"]);
+
+/** 重置发前拦截上报节流状态（仅测试或切换会话作用域辅助使用）。 */
+export function resetSendSubmitBlockedThrottle(): void {
+  lastBlockedReportAt.clear();
+}
+
+/**
+ * 构建发送拦截安全元数据并做 1 秒同键节流后静默上报至 elves.log（event: send_timing.client_blocked）。
+ * 用户要求增加日志便于排查“新建会话/发送点击无效果”，严禁传入正文、草稿内容、文件路径或凭据。
+ */
+export function reportSendSubmitBlocked(input: SendSubmitBlockedReport): void {
+  try {
+    const rawAction = typeof input.action === "string" && diagnosticSubmitActions.has(input.action) ? input.action : input.creating ? "create" : "send";
+    const backend = input.backend === "codex" || input.backend === "claude" || input.backend === "antigravity" ? input.backend : "unknown";
+    const reasonCode = typeof input.reasonCode === "string" && input.reasonCode.trim() ? input.reasonCode.trim().slice(0, 80) : "unknown";
+    const now = nowMs();
+    const dedupeKey = `${input.stage}|${rawAction}|${input.creating ? "1" : "0"}|${backend}|${input.instanceId ?? ""}|${reasonCode}`;
+    const prevAt = lastBlockedReportAt.get(dedupeKey);
+    if (prevAt !== undefined && now >= prevAt && now - prevAt < blockedReportCooldownMs) return;
+    if (lastBlockedReportAt.size >= 64) {
+      for (const [k, ts] of lastBlockedReportAt) {
+        if (now - ts >= blockedReportCooldownMs || now < ts) lastBlockedReportAt.delete(k);
+      }
+      if (lastBlockedReportAt.size >= 64) lastBlockedReportAt.clear();
+    }
+    lastBlockedReportAt.set(dedupeKey, now);
+
+    const payload: Record<string, unknown> = {
+      event: "client_blocked",
+      action: rawAction,
+      backend,
+      stage: input.stage,
+      reasonCode,
+      clientSurface: detectClientSurface(),
+    };
+    if (typeof input.requestId === "string" && input.requestId.trim()) payload.requestId = input.requestId.trim().slice(0, 100);
+    if (typeof input.instanceId === "string" && input.instanceId.trim()) payload.instanceId = input.instanceId.trim().slice(0, 160);
+    if (typeof input.threadId === "string" && input.threadId.trim()) payload.threadId = input.threadId.trim().slice(0, 160);
+    if (typeof input.blockedBy === "string" && input.blockedBy.trim()) payload.blockedBy = input.blockedBy.trim().slice(0, 64);
+    for (const key of [
+      "creating",
+      "hasProjectId",
+      "hasSubmittableContent",
+      "connected",
+      "activeConnected",
+      "backendConnected",
+      "transportConnected",
+      "sending",
+      "submittingSync",
+      "disabled",
+      "isPromptDisabled",
+      "readOnly",
+      "hasPendingReceipt",
+      "hasInFlightOwner",
+      "activityBusy",
+      "activityStopping",
+      "targetChanged",
+      "silent",
+    ] as const) {
+      if (typeof input[key] === "boolean") payload[key] = input[key];
+    }
+    for (const key of ["promptChars", "imageCount", "fileCount", "quoteCount"] as const) {
+      const value = input[key];
+      if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) payload[key] = value;
+    }
+    if (typeof input.reason === "string" && input.reason.trim()) payload.reason = input.reason.trim().slice(0, 240);
+    reportSendTiming(payload);
+  } catch {}
+}
+
+/** 上报禁用的发送按钮被点击或只读表单提交的诊断事件（禁用 button 不触发 click，由外层 pointerdown 捕获）。 */
+export function reportComposerSendEventBlocked(
+  props: {
+    readonly creating?: boolean;
+    readonly backend?: string;
+    readonly selectedInstanceId?: string;
+    readonly selectedProjectId?: string | null;
+    readonly connected?: boolean;
+    readonly text?: string;
+    readonly capabilities?: { readonly readOnly?: boolean };
+    readonly readOnly?: boolean;
+    readonly attachments?: readonly { readonly kind?: string }[];
+    readonly quotes?: readonly unknown[];
+    readonly inlineQuotes?: readonly unknown[];
+  },
+  context: {
+    readonly stage: "toolbar_click" | "form_submit";
+    readonly reasonCode: string;
+    readonly blockedBy?: string;
+    readonly threadId?: string | null;
+    readonly sending?: boolean;
+    readonly disabled?: boolean;
+  },
+): void {
+  const attachments = props.attachments ?? [];
+  const quoteCount = (props.quotes?.length ?? 0) + (props.inlineQuotes?.length ?? 0);
+  reportSendSubmitBlocked({
+    action: props.creating ? "create" : "send",
+    backend: props.backend,
+    stage: context.stage,
+    reasonCode: context.reasonCode,
+    blockedBy: context.blockedBy || undefined,
+    creating: Boolean(props.creating),
+    instanceId: props.selectedInstanceId || undefined,
+    threadId: props.creating ? null : (context.threadId ?? null),
+    hasProjectId: Boolean(props.selectedProjectId?.trim()),
+    connected: props.connected ?? true,
+    sending: context.sending,
+    disabled: context.disabled,
+    readOnly: Boolean(props.capabilities?.readOnly || props.readOnly === true),
+    promptChars: props.text?.length ?? 0,
+    imageCount: attachments.filter(a => a.kind === "image" || a.kind === "staged-image").length,
+    fileCount: attachments.filter(a => a.kind === "file" || a.kind === "folder" || a.kind === "video").length,
+    quoteCount,
+    silent: true,
+  });
+}
+
 export function reportSendTiming(payload?: any): any {
   try {
     const controller: any = typeof AbortController === "function" ? new AbortController() : null;
     const timer: any = controller ? setTimeout(() => controller.abort(), 5000) : null;
+    timer?.unref?.();
     const done = () => {
       if (timer) clearTimeout(timer);
     };
-    // 耗时统计走静默后台上报，绝不阻塞主发送、不触发重新登录，也不向用户报错。
+    // 耗时统计与发前拦截诊断走静默后台上报，绝不阻塞主发送、不触发重新登录，也不向用户报错。
     void requestRemote(
       "/api/diagnostics/send-timing",
       {

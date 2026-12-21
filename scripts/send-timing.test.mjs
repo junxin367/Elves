@@ -2599,10 +2599,11 @@ test("[LP-0052] 发送计时在真实队列移除与用户消息 DOM 渲染后�
 });
 
 test("[LP-0515] composerController 发送/新建/目标全链路接入 beginSendTiming、阶段耗时、三端 clientSurface、授权中止与取消静默", async () => {
-  const [storesMod, composerMod, approvalMod] = await loadModulesSequentially([
+  const [storesMod, composerMod, approvalMod, sendTimingMod] = await loadModulesSequentially([
     "/src/stores/index.ts",
     "/src/workspace/runtime/composerController.ts",
     "/src/workspace/runtime/approvalController.ts",
+    "/src/protocol/composer/send-timing.ts",
   ]);
 
   // 1) desktop / android / web 三端 clientSurface + precheckMs / projectTrustMs / requestMs / postSyncMs + 取消不发诊断
@@ -2611,6 +2612,7 @@ test("[LP-0515] composerController 发送/新建/目标全链路接入 beginSend
     { name: "android", env: { desktop: false, android: true }, expected: "android" },
     { name: "web", env: { desktop: false, android: false }, expected: "web" },
   ]) {
+    sendTimingMod.resetSendSubmitBlockedThrottle();
     await withPatchedTimingEnv(surfaceCase.env, async ({ reports, setNow }) => {
       const tid = `t-515-${surfaceCase.name}`;
       const { sessionStore, threadLiveStore, receiptStore } = createTimingTestStores(storesMod, tid, { backend: "claude" });
@@ -2669,8 +2671,8 @@ test("[LP-0515] composerController 发送/新建/目标全链路接入 beginSend
       assert.ok(Number.isFinite(hit.stages.postSyncMs));
       assert.ok(!JSON.stringify(hit).includes("绝密新建提示词不得落入诊断"));
 
-      // 信任弹窗取消 -> 未发出请求，不得上报 send-timing
-      const countBefore = reports.length;
+      // 信任弹窗取消 -> 未发出请求，不得上报耗时 send-timing，但须上报 client_blocked 诊断且不泄露正文。
+      const timingCountBefore = reports.filter(r => r.event !== "client_blocked").length;
       const cancelled = await composer.submitMessage({
         creating: true,
         projectId: "proj-1",
@@ -2682,7 +2684,11 @@ test("[LP-0515] composerController 发送/新建/目标全链路接入 beginSend
       });
       assert.equal(cancelled.status, "cancelled");
       await new Promise(resolve => setTimeout(resolve, 10));
-      assert.equal(reports.length, countBefore, "信任确认取消时不得上报 send-timing");
+      assert.equal(reports.filter(r => r.event !== "client_blocked").length, timingCountBefore, "信任确认取消时不得上报耗时 send-timing");
+      const blockedHit = reports.find(r => r.event === "client_blocked" && r.reasonCode === "project_trust_cancelled");
+      assert.ok(blockedHit, "信任确认取消时须上报 client_blocked 原因");
+      assert.equal(blockedHit.silent, true);
+      assert.ok(!JSON.stringify(blockedHit).includes("取消内容"));
     });
   }
 
@@ -4395,4 +4401,73 @@ test("[LP-0548] 输入时提前启动 Claude CLI：90 秒节流续期、12 项�
   }
   assert.equal(h4.warm({ threadId: "claude-lru-0" }), true, "第 1 条被 32 上限淘汰后应允许重新预热");
   h4.ctrl.dispose();
+});
+
+test("前端 reportSendSubmitBlocked 仅上报白名单元数据并执行 1 秒同键节流", async () => {
+  await withSendTimingModule({ desktop: true, now: 5000 }, ({ context, reports, setNow }) => {
+    context.resetSendSubmitBlockedThrottle();
+    context.reportSendSubmitBlocked({
+      action: "create",
+      backend: "antigravity",
+      stage: "root_submit",
+      reasonCode: "offline",
+      creating: true,
+      instanceId: "antigravity:local",
+      hasProjectId: false,
+      activeConnected: false,
+      backendConnected: true,
+      transportConnected: false,
+      promptChars: 12,
+      silent: true,
+      prompt: "严禁泄露正文",
+      text: "严禁泄露草稿",
+    });
+    // 1 秒内同键连点仅上报 1 次。
+    setNow(5500);
+    context.reportSendSubmitBlocked({
+      action: "create",
+      backend: "antigravity",
+      stage: "root_submit",
+      reasonCode: "offline",
+      creating: true,
+      instanceId: "antigravity:local",
+    });
+    // 超过 1 秒后再次上报，且禁用发送按钮点击辅助函数准确汇总附件计数。
+    setNow(6100);
+    context.reportComposerSendEventBlocked(
+      {
+        creating: true,
+        backend: "codex",
+        selectedInstanceId: "codex:local",
+        selectedProjectId: "proj-1",
+        connected: true,
+        text: "",
+        capabilities: { readOnly: false },
+        attachments: [{ kind: "image" }, { kind: "file" }, { kind: "folder" }],
+        quotes: [{ id: "q1" }],
+      },
+      {
+        stage: "toolbar_click",
+        reasonCode: "empty",
+        blockedBy: "empty",
+        sending: false,
+        disabled: false,
+      },
+    );
+    assert.equal(reports.length, 2);
+    assert.equal(reports[0].path, "/api/diagnostics/send-timing");
+    assert.equal(reports[0].body.event, "client_blocked");
+    assert.equal(reports[0].body.action, "create");
+    assert.equal(reports[0].body.stage, "root_submit");
+    assert.equal(reports[0].body.reasonCode, "offline");
+    assert.equal(reports[0].body.silent, true);
+    assert.equal(reports[0].body.prompt, undefined);
+    assert.equal(reports[0].body.text, undefined);
+    assert.equal(reports[1].body.stage, "toolbar_click");
+    assert.equal(reports[1].body.reasonCode, "empty");
+    assert.equal(reports[1].body.imageCount, 1);
+    assert.equal(reports[1].body.fileCount, 2);
+    assert.equal(reports[1].body.quoteCount, 1);
+    assert.equal(reports[1].body.hasProjectId, true);
+  });
 });

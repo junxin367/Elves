@@ -14,6 +14,7 @@ import {
 } from "../pages/remote-access/index";
 import { normalizeSendShortcut, normalizeSessionSendMode, resolveEffectiveSessionSendMode, resolveTypedGoalPrefix } from "../protocol/composer/composer-rules";
 import { pendingFeedbackReady } from "../protocol/composer/send-state";
+import { reportSendSubmitBlocked } from "../protocol/composer/send-timing";
 import {
   compactionInProgress as isProtocolCompactionInProgress,
   compactionLocked as isProtocolCompactionLocked,
@@ -3950,7 +3951,25 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
 
   const handleSubmitPrompt = useCallback(
     async (payload: PromptSubmitPayload) => {
-      if (!activeConnected || !resolveBackendConnected(activeBackend)) return;
+      const backendConnectedNow = resolveBackendConnected(activeBackend);
+      if (!activeConnected || !backendConnectedNow) {
+        reportSendSubmitBlocked({
+          action: creating ? "create" : "send",
+          backend: activeBackend,
+          stage: "root_submit",
+          reasonCode: !activeConnected ? "offline" : "backend_offline",
+          creating,
+          instanceId: activeInstanceId || undefined,
+          threadId: creating ? null : selectedThreadId,
+          hasProjectId: Boolean(selectedProjectId?.trim()),
+          activeConnected,
+          backendConnected: backendConnectedNow,
+          transportConnected: sessionState.transportConnected === true,
+          promptChars: (payload.text ?? "").length,
+          silent: true,
+        });
+        return;
+      }
       // 按 6072e9be6 恢复（LP-0062 C2-0460）：压缩锁定期间普通提交前经 compactionQueueSendReason 校验未知回执、旧设备授权与服务端能力。
       const compactionSubmitReason = resolveCompactionSubmitBlockReason({
         creating,
@@ -3960,6 +3979,18 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         compactionLocked: compactionLockedRef.current || Boolean(!creating && selectedThreadId && isProtocolCompactionLocked(selectedThreadId)),
       });
       if (compactionSubmitReason) {
+        reportSendSubmitBlocked({
+          action: creating ? "create" : "send",
+          backend: activeBackend,
+          stage: "root_submit",
+          reasonCode: "compaction_blocked",
+          creating,
+          instanceId: activeInstanceId || undefined,
+          threadId: creating ? null : selectedThreadId,
+          hasProjectId: Boolean(selectedProjectId?.trim()),
+          silent: false,
+          reason: compactionSubmitReason,
+        });
         showNotice(compactionSubmitReason, true);
         return;
       }
@@ -3989,6 +4020,18 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           submitting: true,
         });
         if (goalSubmitReason) {
+          reportSendSubmitBlocked({
+            action: creating ? "create" : "setGoal",
+            backend: activeBackend,
+            stage: "root_submit",
+            reasonCode: "goal_blocked",
+            creating,
+            instanceId: activeInstanceId || undefined,
+            threadId: creating ? null : selectedThreadId,
+            hasProjectId: Boolean(selectedProjectId?.trim()),
+            silent: false,
+            reason: goalSubmitReason,
+          });
           showNotice(goalSubmitReason, true);
           return;
         }
@@ -4168,6 +4211,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       selectedProjectId,
       selectedThreadDeleting,
       selectedThreadId,
+      sessionState.transportConnected,
       sharedSettingsScopeKey,
       sharedSettingsSnap.scope,
       sharedSettingsSnap.settings.sessionSendMode,

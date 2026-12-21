@@ -1,6 +1,7 @@
 import { cn, showToast } from "@elves/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { readModelCatalogForInstance } from "../../protocol/composer/model-catalog";
+import { reportComposerSendEventBlocked } from "../../protocol/composer/send-timing";
 import { resolvePromptComposerModelsLoading } from "./composerViewModelHelpers";
 import { ComposerAttachmentNote, ComposerAttachmentsBar } from "./ComposerAttachmentsBar";
 import { ComposerAutocompleteMenu } from "./ComposerAutocompleteMenu";
@@ -177,7 +178,21 @@ function ComposerToolbarRow(toolbar: ComposerToolbarRowProps) {
       </div>
 
       {/* RIGHT END: sendWrap（上方悬浮 .composer-send-status + 28×28px 圆形发送/引导/停止按钮） */}
-      <div className="composer-send relative flex shrink-0 flex-nowrap items-center">
+      <div
+        className="composer-send relative flex shrink-0 flex-nowrap items-center"
+        onPointerDownCapture={() => {
+          // 用户要求增加日志：disabled 原生 button 不触发 click，在容器 pointerdown 捕获阶段记下禁用态点击原因（严禁记正文）。
+          if (!sendControls.sendDisabled || showStopButton) return;
+          reportComposerSendEventBlocked(props, {
+            stage: "toolbar_click",
+            reasonCode: sendControls.blockedBy || "send_disabled",
+            blockedBy: sendControls.blockedBy,
+            threadId: selectedThreadId,
+            sending,
+            disabled: isDisabled,
+          });
+        }}
+      >
         <span
           role="status"
           aria-live="polite"
@@ -642,8 +657,10 @@ export function PromptComposer(props: PromptComposerExtendedProps) {
         data-send-disposition={sendDisposition}
         data-background-tasks={showBgTaskGlow ? "active" : "idle"}
         onSubmit={event => {
+          const isRo = Boolean(capabilities.readOnly || props.readOnly === true);
+          if (isRo) reportComposerSendEventBlocked(props, { stage: "form_submit", reasonCode: "read_only", threadId: viewState.selectedThreadId });
           handlePromptComposerFormSubmit(event, {
-            readOnly: Boolean(capabilities.readOnly || props.readOnly === true),
+            readOnly: isRo,
             primaryButtonAction: sendControls.primaryButtonAction,
             onStop: props.onStop,
             onSubmit: handleSubmitCurrentPrompt,
