@@ -3163,6 +3163,31 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
     assert.match(readerTabBarSrc, /sideState === "occupied" && "text-status-occupied"/, "ReaderTabBar occupied 须使用 text-status-occupied");
     assert.match(readerTabBarSrc, /sideState === "background" && "text-status-background"/, "ReaderTabBar background 须使用 text-status-background");
     assert.match(readerTabBarSrc, /sideState === "scheduled" && "text-status-scheduled"/, "ReaderTabBar scheduled 须使用 text-status-scheduled");
+    // 校验阅读器标签页选中与 hover 效果统一由 workspace-app.css 的 --reader-tab-* 语义变量驱动，避免在 --bg 顶栏上用 --bg 叠 --bg 失效
+    const appWorkspaceSheet = loadUiStylesheet("app-workspace");
+    assert.doesNotMatch(readerTabBarSrc, /hover:bg-\[color-mix\(in_srgb,var\(--bg\)/, "ReaderTabBar 不得再在 --bg 顶栏上叠加 --bg hover 底色");
+    const hasVarRule = (selMatcher, prop) =>
+      appWorkspaceSheet.allRules.some(rule => selMatcher(rule.selectorText) && rule.declarations.some(d => d.prop === prop));
+    assert.equal(
+      hasVarRule(sel => sel === ":root", "--reader-tab-hover-bg"),
+      true,
+      "workspace-app.css 须集中定义 --reader-tab-hover-bg",
+    );
+    assert.equal(
+      hasVarRule(sel => sel === ":root", "--reader-tab-selected-bg"),
+      true,
+      "workspace-app.css 须集中定义 --reader-tab-selected-bg",
+    );
+    assert.equal(
+      appWorkspaceSheet.allRules.some(
+        rule =>
+          rule.selectorText === ".workspace-reader-tab:not(.selected):hover" &&
+          Array.isArray(rule.media) &&
+          rule.media.some(m => m.includes("hover: hover") && m.includes("pointer: fine")),
+      ),
+      true,
+      "未选中标签 hover 须限制在精细指针设备，避免触屏粘滞",
+    );
 
     // 3) 校验拆分后行数门禁（SideSessionMenu.tsx 与 SideSessionMenuParts.tsx 均 <= 850 行）与 globalInputHooks 侧边能力校验
     const sideMenuSrc = await readFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionMenu.tsx"), "utf8");

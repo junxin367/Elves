@@ -285,11 +285,10 @@ function ReaderTabItem({
       }}
       className={cn(
         // 100px–220px 自适应胶囊，圆角 8px 8px 4px 4px，不设顶部蓝条/右竖线（T-02）；
-        // 用户要求（2026-12-20，方案 B 轻玻璃浮层）：未选中标签 hover 使用 62% --bg 轻玻璃底色、65% --line 细描边与主文字色；背景图态由 workspace-app.css 切换为 28% 轻玻璃浮层。
-        "workspace-reader-tab group relative mb-[3px] flex min-w-[100px] max-w-[220px] flex-[0_1_auto] items-center rounded-[8px_8px_4px_4px] border transition-[background-color,border-color,color] duration-150 ease-out",
-        isActive
-          ? "selected border-line bg-bg text-fg"
-          : "border-transparent bg-transparent text-fg-secondary hover:border-[color-mix(in_srgb,var(--line)_65%,transparent)] hover:bg-[color-mix(in_srgb,var(--bg)_62%,transparent)] hover:text-fg",
+        // 用户要求（2026-12-21）：选中态与 hover 效果统一交由 workspace-app.css 的 --reader-tab-* 语义变量驱动，
+        // 适配浅/深色、自定义主题配色与背景图透明度，避免在 72% / 36% --bg 顶栏上用 --bg 叠 --bg 造成反差消失。
+        "workspace-reader-tab group relative mb-[3px] flex min-w-[100px] max-w-[220px] flex-[0_1_auto] items-center rounded-[8px_8px_4px_4px] border transition-[background-color,border-color,color,box-shadow] duration-150 ease-out",
+        isActive && "selected",
       )}
     >
       {/* 按 v0.1.3 基线还原（UIP-0309 / UIP-0312）：标签按钮维持 font-size 12px、line-height normal、padding 5px 5px 5px 9px 与 7px 圆角，配合关闭按钮 mr-[3px] 使最小宽标签下按钮宽 71px。 */}
@@ -320,7 +319,7 @@ function ReaderTabItem({
         }}
         className={cn(
           "workspace-reader-tab-close elves-focus-ring mr-[3px] inline-grid h-6 w-6 shrink-0 cursor-pointer place-items-center rounded-[5px] border-0 bg-transparent p-0 text-[16px] leading-none text-muted",
-          "invisible hover:text-fg group-hover:visible focus-visible:visible [@media(hover:none)]:visible",
+          "invisible hover:bg-[color-mix(in_srgb,var(--text)_10%,transparent)] hover:text-fg group-hover:visible focus-visible:visible [@media(hover:none)]:visible",
         )}
       >
         ×
@@ -333,7 +332,7 @@ function ReaderTabItem({
  * 右侧多标签工作区 52px 头栏（对齐 T-01~T-06 / 6072e9be6:layout.css:402-502 & session-tools.js）：
  * - 固定 52px 高，与主会话页头底边对齐，padding: 6px 24px 6px 6px，背景透明度与主会话页头完全对齐（无背景图 72% --bg；自定义背景图下由 workspace-app.css 切换为 36% --bg + 10px 毛玻璃）；
  * - 顺序严格为：tablist → +（32×32，紧跟标签后）→ 唯一显隐开关（32×32，ms-auto 贴右 24px），无多余 files/changes/SideSessionMenu；
- * - 单标签 100px–220px、8px 8px 4px 4px 圆角，激活态全框线+bg-bg（无顶部蓝条、无竖线；非激活 hover 采用方案 B 轻玻璃浮层）；
+ * - 单标签 100px–220px、8px 8px 4px 4px 圆角，选中态与 hover 效果统一由 workspace-app.css 的 --reader-tab-* 语义变量驱动（全主题与背景图透明态自适应，无顶部蓝条、无竖线）；
  * - 关闭钮 × 桌面态默认 invisible（含激活态也不常显），仅 hover / focus-visible / 无悬停设备显现；
  * - 右键菜单 112px 紧凑宽度、严格 4 项语义图标（无「关闭当前」、全部关闭非红字+顶分隔线），支持 ContextMenu / Shift+F10。
  */

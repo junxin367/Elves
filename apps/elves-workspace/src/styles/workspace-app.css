@@ -343,16 +343,84 @@
   background: var(--bg);
 }
 
-:root[data-has-background="true"] .workspace-reader-tab.selected {
-  background: var(--appearance-card-translucent);
+/* 用户要求（2026-12-21）：重新设计阅读器标签页选中与 hover 效果，统一适配浅/深色、自定义主题配色与背景图透明度。
+ * - 设计原则：Selected = 抬升实感胶囊（固定 1px 描边 + 轻投影/内高光）；Hover = 轻盈半透预览层；Selected 优先级高于 Hover，切换零尺寸跳动。
+ * - 修正旧版在 72% / 36% --bg 顶栏上用 --bg 叠 --bg 导致反差消失的问题；全部颜色由 --bg / --text / --line-heavy 语义变量派生，兼容任意自定义主题。
+ * - 注意：hover 仅在 @media (hover: hover) and (pointer: fine) 生效，避免触屏点按后残留粘滞悬停态；与 ReaderTabBar.tsx 的 .workspace-reader-tab 联动。 */
+:root {
+  --reader-tab-hover-bg: color-mix(in srgb, var(--text) 6%, transparent);
+  --reader-tab-hover-border: transparent;
+  --reader-tab-selected-bg: var(--bg);
+  --reader-tab-selected-border: var(--line-heavy);
+  --reader-tab-selected-shadow: 0 1px 2px color-mix(in srgb, var(--text) 7%, transparent);
 }
 
-/* 用户要求（2026-12-20，方案 B 轻玻璃浮层）：开启背景图态下未选中阅读器标签 hover 采用 28% --bg 轻玻璃底色与 32% --bg 细高光描边，
-   呈现选中态（52% --appearance-card-translucent）的前置预览感，点击切换衔接顺滑且不依赖 !important。 */
-:root[data-has-background="true"] .workspace-reader-tab:not(.selected):hover {
-  background: color-mix(in srgb, var(--bg) 28%, transparent);
-  border-color: color-mix(in srgb, var(--bg) 32%, transparent);
+:root[data-theme="dark"] {
+  --reader-tab-hover-bg: color-mix(in srgb, var(--text) 7%, transparent);
+  --reader-tab-hover-border: transparent;
+  --reader-tab-selected-bg: color-mix(in srgb, var(--bg) 89%, var(--text) 11%);
+  --reader-tab-selected-border: color-mix(in srgb, var(--text) 15%, transparent);
+  --reader-tab-selected-shadow: inset 0 1px 0 color-mix(in srgb, var(--text) 8%, transparent), 0 1px 2px rgba(0, 0, 0, 0.28);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --reader-tab-hover-bg: color-mix(in srgb, var(--text) 7%, transparent);
+    --reader-tab-hover-border: transparent;
+    --reader-tab-selected-bg: color-mix(in srgb, var(--bg) 89%, var(--text) 11%);
+    --reader-tab-selected-border: color-mix(in srgb, var(--text) 15%, transparent);
+    --reader-tab-selected-shadow: inset 0 1px 0 color-mix(in srgb, var(--text) 8%, transparent), 0 1px 2px rgba(0, 0, 0, 0.28);
+  }
+}
+
+/* 开启背景图态（顶栏 36% --bg + blur(10px)）：
+ * - hover 使用双色预混半透明面 + 细边缘，兼顾亮/暗/高饱和壁纸（避免单向变亮或变暗在反向壁纸上失明）；
+ * - selected 提升至 84% 磨砂表面并配内高光与轻投影，压住杂色背景保障文字 >= 4.5:1 可读性。 */
+:root[data-has-background="true"] {
+  --reader-tab-hover-bg: color-mix(in srgb, color-mix(in srgb, var(--bg) 88%, var(--text) 12%) 42%, transparent);
+  --reader-tab-hover-border: color-mix(in srgb, var(--text) 13%, transparent);
+  --reader-tab-selected-bg: color-mix(in srgb, var(--bg) 84%, transparent);
+  --reader-tab-selected-border: color-mix(in srgb, var(--text) 16%, transparent);
+  --reader-tab-selected-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.58), 0 1px 3px rgba(0, 0, 0, 0.1);
+}
+
+:root[data-has-background="true"][data-theme="dark"] {
+  --reader-tab-hover-bg: color-mix(in srgb, color-mix(in srgb, var(--bg) 76%, var(--text) 24%) 38%, transparent);
+  --reader-tab-hover-border: color-mix(in srgb, var(--text) 12%, transparent);
+  --reader-tab-selected-bg: color-mix(in srgb, color-mix(in srgb, var(--bg) 86%, var(--text) 14%) 84%, transparent);
+  --reader-tab-selected-border: color-mix(in srgb, var(--text) 20%, transparent);
+  --reader-tab-selected-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 4px rgba(0, 0, 0, 0.34);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root[data-has-background="true"]:not([data-theme="light"]) {
+    --reader-tab-hover-bg: color-mix(in srgb, color-mix(in srgb, var(--bg) 76%, var(--text) 24%) 38%, transparent);
+    --reader-tab-hover-border: color-mix(in srgb, var(--text) 12%, transparent);
+    --reader-tab-selected-bg: color-mix(in srgb, color-mix(in srgb, var(--bg) 86%, var(--text) 14%) 84%, transparent);
+    --reader-tab-selected-border: color-mix(in srgb, var(--text) 20%, transparent);
+    --reader-tab-selected-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 4px rgba(0, 0, 0, 0.34);
+  }
+}
+
+.workspace-reader-tab {
+  border-color: transparent;
+  background-color: transparent;
+  color: var(--text-secondary);
+}
+
+.workspace-reader-tab.selected {
+  border-color: var(--reader-tab-selected-border);
+  background-color: var(--reader-tab-selected-bg);
+  box-shadow: var(--reader-tab-selected-shadow);
   color: var(--text);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .workspace-reader-tab:not(.selected):hover {
+    border-color: var(--reader-tab-hover-border);
+    background-color: var(--reader-tab-hover-bg);
+    color: var(--text);
+  }
 }
 
 /* 对齐 6072e9be6 features.css:2201：存在背景图片时设置子导航选中项改用文字色 8% 半透明底，透出底图，
