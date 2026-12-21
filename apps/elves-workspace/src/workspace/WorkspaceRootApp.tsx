@@ -1818,11 +1818,22 @@ export interface ResolvedMainComposerInstanceState {
   readonly creationInstanceReady: boolean;
 }
 
+export interface PendingCreatedThreadHandover {
+  readonly threadId: string;
+  readonly authEpoch?: number;
+  readonly backend: ConversationBackend;
+  readonly instanceId: string;
+  readonly model?: string;
+  readonly reasoningEffort?: string;
+  readonly fastMode?: boolean;
+}
+
 export function resolveMainComposerInstanceState(input: {
   readonly creating: boolean;
   readonly selectedThreadId: string | null;
   readonly thread?: Readonly<{ readonly id?: string; readonly backend?: string; readonly instanceId?: string }> | null;
   readonly selectedInstanceId?: string;
+  readonly pendingCreatedThread?: Pick<PendingCreatedThreadHandover, "threadId" | "backend" | "instanceId"> | null;
   readonly instances: readonly MainComposerInstanceCatalogEntry[];
   readonly checkInstanceEnabled?: (instanceId: string) => unknown;
 }): ResolvedMainComposerInstanceState {
@@ -1868,11 +1879,14 @@ export function resolveMainComposerInstanceState(input: {
 
   const tid = typeof input.selectedThreadId === "string" ? input.selectedThreadId.trim() : "";
   const threadInst = readNonEmptyString(input.thread?.instanceId);
-  const backend: ConversationBackend = tid ? inferConversationBackend(readNonEmptyString(input.thread?.backend), tid) : "codex";
+  // 用户要求（UI-012）：新建会话发送成功切入正式会话后，在 thread 详情回包前保留原新建所选实例，
+  // 避免回退到同后端首个冷实例而触发底部模型区与 Fast 按钮多余加载态；仅严格匹配当前 threadId，防止串用到其他会话。
+  const createdHandover = !threadInst && tid && input.pendingCreatedThread && input.pendingCreatedThread.threadId === tid ? input.pendingCreatedThread : null;
+  const backend: ConversationBackend = tid ? inferConversationBackend(readNonEmptyString(input.thread?.backend) ?? createdHandover?.backend, tid) : "codex";
   const matchedByBackend =
     enabledList.find(item => inferConversationBackend(item.backend, item.id) === backend) ??
     allInstances.find(item => inferConversationBackend(item.backend, item.id) === backend);
-  const instanceId = threadInst ?? matchedByBackend?.id ?? "";
+  const instanceId = threadInst ?? readNonEmptyString(createdHandover?.instanceId) ?? matchedByBackend?.id ?? "";
   const instanceEnabled = instanceId ? isKnownEnabled(instanceId) : true;
   return {
     backend,
@@ -2840,6 +2854,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   } | null>(null);
   const [missingThreadId, setMissingThreadId] = useState<string | null>(null);
   const [loadingThreadId, setLoadingThreadId] = useState<string | null>(null);
+  const [pendingCreatedThread, setPendingCreatedThread] = useState<PendingCreatedThreadHandover | null>(null);
   const closedSideAutoReturnRef = useRef<string | null>(null);
   const lastSavedNewChatRef = useRef("");
 
@@ -2980,6 +2995,29 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     };
   }, [flushDirtyDraftNow, runtime]);
 
+  // 用户要求（UI-012）：仅在新建切入对应正式会话且 thread 详情尚未回包的过渡窗口内复用原新建实例/模型/Fast 偏好，
+  // 一旦真实详情回包、切走会话、回到新建或切换授权，立即失效，绝不覆盖服务端真值或串用到其他会话。
+  const activeCreatedHandover =
+    !creating &&
+    selectedThreadId &&
+    !threadSlice?.thread &&
+    pendingCreatedThread?.threadId === selectedThreadId &&
+    (pendingCreatedThread.authEpoch === undefined || pendingCreatedThread.authEpoch === authState.authEpoch)
+      ? pendingCreatedThread
+      : null;
+  useEffect(() => {
+    if (!pendingCreatedThread) return;
+    if (
+      creating ||
+      !selectedThreadId ||
+      pendingCreatedThread.threadId !== selectedThreadId ||
+      (pendingCreatedThread.authEpoch !== undefined && pendingCreatedThread.authEpoch !== authState.authEpoch) ||
+      Boolean(threadSlice?.thread)
+    ) {
+      setPendingCreatedThread(null);
+    }
+  }, [authState.authEpoch, creating, pendingCreatedThread, selectedThreadId, threadSlice?.thread]);
+
   // 按 6072e9be6 恢复（LP-0488）：旧位置 assets/harness/features/composer/composer.js:97-105
   // 统一经 resolveMainComposerInstanceState 解析新建态/已有会话态的 backend、instanceId 与启用态，防止 codex:local 停用误伤新建 Claude/AGY。
   const mainInstanceState = useMemo(
@@ -2989,9 +3027,10 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         selectedThreadId,
         thread: threadSlice?.thread ?? null,
         selectedInstanceId,
+        pendingCreatedThread: activeCreatedHandover,
         instances: sessionState.instances,
       }),
-    [creating, selectedInstanceId, selectedThreadId, sessionState.instances, threadSlice?.thread],
+    [activeCreatedHandover, creating, selectedInstanceId, selectedThreadId, sessionState.instances, threadSlice?.thread],
   );
   const activeBackend: ConversationBackend = mainInstanceState.backend;
   const activeInstanceId = mainInstanceState.instanceId;
@@ -3110,8 +3149,8 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     instanceId: activeInstanceId,
     creating,
     threadId: creating ? undefined : (selectedThreadId ?? undefined),
-    threadModel: creating ? undefined : threadSlice?.thread?.model,
-    threadEffort: creating ? undefined : threadSlice?.thread?.reasoningEffort,
+    threadModel: creating ? undefined : (threadSlice?.thread?.model ?? activeCreatedHandover?.model),
+    threadEffort: creating ? undefined : (threadSlice?.thread?.reasoningEffort ?? activeCreatedHandover?.reasoningEffort),
     rememberedNewChat,
     codexCreationDefaults,
     codexSessionDefaultsEnabled,
@@ -3376,7 +3415,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     sharedPromptOptimization: sharedSettingsSnap.settings.promptOptimization,
     isAndroidContainer,
     authScope: authScopeKey,
-    threadFastMode: typeof rawThreadFastMode === "boolean" ? rawThreadFastMode : undefined,
+    threadFastMode: typeof rawThreadFastMode === "boolean" ? rawThreadFastMode : activeCreatedHandover?.fastMode,
     threadMeta: (threadSlice?.thread as Record<string, unknown> | undefined) ?? null,
     // 按 v0.1.3 基线还原（UIP-0167）：透传当前会话轮次记录供 useWorkspaceRootAux 推导工具耗时与压缩耗时（桌面与手机共用）。
     threadTurns: creating ? undefined : (threadSlice?.turns as readonly Readonly<Record<string, unknown>>[] | undefined),
@@ -3984,6 +4023,28 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         currentDraft: draftRef.current,
         submittedDraft: submittedDraftSnapshot,
       });
+      const transitionToCreatedThread = (createdThreadId: string) => {
+        const handoverBackend = sentTarget.backend ?? activeBackend;
+        const handoverInstanceId = sentTarget.instanceId ?? activeInstanceId;
+        setPendingCreatedThread({
+          threadId: createdThreadId,
+          authEpoch: sentTarget.authEpoch,
+          backend: handoverBackend,
+          instanceId: handoverInstanceId,
+          model: readNonEmptyString(submitDraft.model) ?? readNonEmptyString(payload.modelId),
+          reasoningEffort: readNonEmptyString(submitDraft.reasoningEffort),
+          fastMode:
+            typeof submitDraft.fastMode === "boolean"
+              ? submitDraft.fastMode
+              : aux.fastMode?.visible && !aux.fastMode.loading
+                ? aux.fastMode.enabled
+                : undefined,
+        });
+        resetNewChatDraftAux();
+        setCreationResetToken(v => v + 1);
+        setCreating(false);
+        void conversation.selectAndLoadThread(createdThreadId, { backend: handoverBackend, instanceId: handoverInstanceId }).catch(() => {});
+      };
       if (outcome.status === "completed" || outcome.status === "queued") {
         setInlineErrorRevision(v => v + 1);
         if (outcome.action === "createScheduledMessage" && !sentTarget.creating && sentTarget.threadId) {
@@ -4005,10 +4066,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         }
         if (sentTarget.creating && outcome.threadId && sameAuth) {
           if (autoSelectCreated) {
-            resetNewChatDraftAux();
-            setCreationResetToken(v => v + 1);
-            setCreating(false);
-            void conversation.selectAndLoadThread(outcome.threadId, { backend: activeBackend, instanceId: activeInstanceId }).catch(() => {});
+            transitionToCreatedThread(outcome.threadId);
           }
           void sidebar.loadSidebar({ fresh: true }).catch(() => {});
         }
@@ -4018,10 +4076,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         }
         if (outcome.inlineError) setInlineErrorRevision(v => v + 1);
         if (autoSelectCreated && outcome.threadId && sameAuth) {
-          resetNewChatDraftAux();
-          setCreationResetToken(v => v + 1);
-          setCreating(false);
-          void conversation.selectAndLoadThread(outcome.threadId, { backend: activeBackend, instanceId: activeInstanceId }).catch(() => {});
+          transitionToCreatedThread(outcome.threadId);
           void sidebar.loadSidebar({ fresh: true }).catch(() => {});
         }
         if (outcome.error && !outcome.suppressNotice && sameAuth) {
@@ -4041,7 +4096,9 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       aux.explicitDraftPermissionMode,
       aux.fastMode?.disabled,
       aux.fastMode?.enabled,
+      aux.fastMode?.loading,
       aux.fastMode?.saving,
+      aux.fastMode?.visible,
       aux.permissionSaving,
       aux.queueInsertBeforeIds,
       clearQueuedEditMeta,

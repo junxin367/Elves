@@ -16358,4 +16358,81 @@ test("[LP-0257] 冷切实例无内存缓存时 modelsLoading 判定为 true 避�
     false,
     "已有内存热缓存目录时 0ms 展示模型名且不闪加载态",
   );
+  // UI-012：已有可用模型目录期间触发后台静默刷新（paneCatalog.promise 非空）不得将底部模型区重新打回加载态
+  assert.equal(
+    helperMod.resolvePromptComposerModelsLoading({
+      modelsCount: 2,
+      paneCatalog: { promise: Promise.resolve(), loadedAt: 1000 },
+      modelLoadError: "",
+      hasTarget: true,
+    }),
+    false,
+    "UI-012：已有可用模型目录时后台静默刷新 promise 在途不得触发 modelsLoading",
+  );
+  // 冷实例或硬驱逐清空目录（modelsCount=0）且请求在途时仍须显示加载态
+  assert.equal(
+    helperMod.resolvePromptComposerModelsLoading({
+      modelsCount: 0,
+      paneCatalog: { promise: Promise.resolve(), loadedAt: 0 },
+      modelLoadError: "",
+      hasTarget: true,
+    }),
+    true,
+    "UI-012：冷实例或硬驱逐无目录且请求在途时仍须判定加载中",
+  );
+  assert.equal(
+    helperMod.resolvePromptComposerModelsLoading({
+      modelsCount: 0,
+      paneCatalog: { promise: null, loadedAt: 1000 },
+      modelLoadError: "",
+      hasTarget: true,
+    }),
+    false,
+    "已完成读取且确为空目录时不再停留加载态",
+  );
+});
+
+test("[UI-012] 新建会话发送成功切入正式会话瞬间在 thread 回包前保留原非默认实例，切走或回包后绝不串用", async () => {
+  const server = await getComposerSsrServer();
+  const rootMod = await server.ssrLoadModule("/src/workspace/WorkspaceRootApp.tsx");
+  const multiInstances = [
+    { id: "claude:local", backend: "claude", enabled: true, connected: true, label: "Claude 本机" },
+    { id: "claude:wsl:us", backend: "claude", enabled: true, connected: true, label: "Claude WSL" },
+  ];
+  const handover = { threadId: "claude-new-1", backend: "claude", instanceId: "claude:wsl:us" };
+
+  // 1) 新建提交成功后 thread 详情尚未回包：严格命中 threadId 时保留非默认实例 claude:wsl:us，不回退到首个实例 claude:local
+  const duringHandover = rootMod.resolveMainComposerInstanceState({
+    creating: false,
+    selectedThreadId: "claude-new-1",
+    thread: null,
+    selectedInstanceId: "claude:wsl:us",
+    pendingCreatedThread: handover,
+    instances: multiInstances,
+  });
+  assert.equal(duringHandover.backend, "claude");
+  assert.equal(duringHandover.instanceId, "claude:wsl:us", "新建切入对应 thread 详情回包前须保留原非默认实例");
+  assert.equal(duringHandover.instanceEnabled, true);
+
+  // 2) 切换到其他未加载会话时绝不串用上一个新建会话的 pendingCreatedThread
+  const switchedOther = rootMod.resolveMainComposerInstanceState({
+    creating: false,
+    selectedThreadId: "claude-other-2",
+    thread: null,
+    selectedInstanceId: "claude:wsl:us",
+    pendingCreatedThread: handover,
+    instances: multiInstances,
+  });
+  assert.equal(switchedOther.instanceId, "claude:local", "切到其他未加载会话不得串用旧新建交接实例");
+
+  // 3) 真实 thread 详情回包后优先以服务端真值为准
+  const afterThreadLoaded = rootMod.resolveMainComposerInstanceState({
+    creating: false,
+    selectedThreadId: "claude-new-1",
+    thread: { id: "claude-new-1", backend: "claude", instanceId: "claude:local" },
+    selectedInstanceId: "claude:wsl:us",
+    pendingCreatedThread: handover,
+    instances: multiInstances,
+  });
+  assert.equal(afterThreadLoaded.instanceId, "claude:local", "服务端真实 thread.instanceId 到达后须优先使用真值");
 });

@@ -238,16 +238,16 @@ function matchComposerModelDisplayName(models: readonly ComposerModelCapability[
   return "";
 }
 
-// 按 6072e9be6 恢复（LP-0257）：冷切实例或重载水合首帧尚未填充内存目录且无错误时，立即判定为加载中，
-// 避免在 useEffect 同步登记 promise 之前闪现「模型信息暂不可用」；已有内存热缓存（modelsCount > 0）时返回 false 以 0ms 展示模型名。
+// 用户要求（OPT-001 / UI-012）：已有可用模型目录（modelsCount > 0）时后台静默刷新不得触发加载态，
+// 仅在无可用模型目录（冷实例首次加载或硬驱逐重读）且在途或首帧未水合时判定加载中，避免闪现「模型信息暂不可用」。
 export function resolvePromptComposerModelsLoading(input: {
   readonly modelsCount: number;
   readonly paneCatalog: { readonly promise?: unknown; readonly loadedAt?: unknown } | null | undefined;
   readonly modelLoadError: string;
   readonly hasTarget: boolean;
 }): boolean {
-  if (input.paneCatalog?.promise) return true;
   if (input.modelsCount > 0) return false;
+  if (input.paneCatalog?.promise) return true;
   const loadedAt = typeof input.paneCatalog?.loadedAt === "number" ? input.paneCatalog.loadedAt : 0;
   return Boolean(input.hasTarget && !input.modelLoadError && loadedAt <= 0);
 }
