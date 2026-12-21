@@ -108,30 +108,31 @@ opt-level = 2
 [profile.release.package.elves-manager]
 opt-level = 2
 
-# 用户要求缩短日常编译等待：release-fast 进一步降低自身 crate 的优化等级，正式安装包仍使用 release。
-# 不使用 package."*"，否则会覆盖 build-override 并让第三方构建脚本与过程宏也按高优化重新编译。
+# 用户要求缩短日常编译等待：release-fast 将自身 crate 设为 opt-level=0（关闭 LLVM -O1 与 256 CGU 间的 ThinLTO-local，
+# 消除 34 万行 elves-harness 的 .pre-lto.bc 生成与跨单元优化耗时），第三方依赖仍保持 opt-level=3，正式安装包仍使用 release。
+# 不使用 package."*"，否则会覆盖 build-override 并让第三方构建脚本与过程宏也按低/高优化重新编译。
 [profile.release-fast]
 inherits = "release"
 incremental = true
 codegen-units = 256
 
 [profile.release-fast.package.elves-assets]
-opt-level = 1
+opt-level = 0
 
 [profile.release-fast.package.elves-core]
-opt-level = 1
+opt-level = 0
 
 [profile.release-fast.package.elves-harness]
-opt-level = 1
+opt-level = 0
 
 [profile.release-fast.package.elves-protocol-types]
-opt-level = 1
+opt-level = 0
 
 [profile.release-fast.package.elves-session-store]
-opt-level = 1
+opt-level = 0
 
 [profile.release-fast.package.elves]
-opt-level = 1
+opt-level = 0
 
 [profile.release-fast.package.elves-manager]
-opt-level = 1
+opt-level = 0

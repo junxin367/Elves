@@ -7,7 +7,7 @@
 ## 编译与资源处理
 
 - Windows MSVC 目标在 `.cargo/config.toml` 中启用工具链内置的 `rust-lld`（`lld-link` 模式）替代默认 `link.exe`，缩短百兆级可执行文件链接耗时。
-- 正式 `release` 保持第三方核心依赖默认 `opt-level=3`，将 `Cargo.toml` 列出的工作区 crate（`elves-assets`、`elves-core`、`elves-harness`、`elves-protocol-types`、`elves-session-store`、`elves`、`elves-manager`）设为 `opt-level=2`，同时开启增量编译、64 个代码生成单元与 `strip="symbols"`，兼顾 LLVM 编译速度与 NSIS 压缩输入体积；`release-fast` 再将工作区 crate 的 `opt-level` 调整为 `1`，并使用 256 个代码生成单元，适合本机快速验收。第三方构建脚本与过程宏沿用各 profile 的原配置，不通过 `package."*"` 覆盖改变其优化参数。
+- 正式 `release` 保持第三方核心依赖默认 `opt-level=3`，将 `Cargo.toml` 列出的工作区 crate（`elves-assets`、`elves-core`、`elves-harness`、`elves-protocol-types`、`elves-session-store`、`elves`、`elves-manager`）设为 `opt-level=2`，同时开启增量编译、64 个代码生成单元与 `strip="symbols"`，兼顾 LLVM 编译速度与 NSIS 压缩输入体积；`release-fast` 将上述工作区 crate 的 `opt-level` 调整为 `0`（关闭 LLVM `-O1` 与 256 个代码生成单元间的 ThinLTO-local，第三方依赖仍保持 `opt-level=3`），适合本机快速验收。第三方构建脚本与过程宏沿用各 profile 的原配置，不通过 `package."*"` 覆盖改变其优化参数。
 - 安装包脚本 `scripts/build-windows-installer.ps1` 在单次 `cargo build` 中并行编译 `elves`、`elves-manager` 与轻量纯 Rust 解压器 `elves-unpack`（统一 feature 解析，避免重复编译公共依赖）；源产物完成完整内嵌资源与工具字节校验后，复制阶段改用 SHA-256 逐字节核对，不再生成或向 GitHub 发布便携版副本。
 - 安装包载荷由 `scripts/pack-installer-payload.mjs` 使用 Node 22 内置多线程 zstd 预压为 `dist/windows/app/elves-payload.zst`（正式默认 L9+LDM 128 MiB 窗口，`-FastCompression` 走 L3），`Elves.nsi` 层设置 `SetCompress off` 消除单线程 LZMA 近 5 分钟瓶颈；安装阶段由释放到 `$PLUGINSDIR` 的 `elves-unpack.exe` 流式解压并逐文件校验 SHA-256，解压后再复制生成临时 `elves-shutdown-helper.exe`（`elves-unpack.exe` 与 `elves-payload.zst` 均不安装到 `$INSTDIR`）。
 - 网页只在不依赖业务代码的 `elves-assets` 中内嵌一次，Harness 和客户端共用资源表。资源通过非内联函数访问，减少网页字节变化向大型业务 crate 的编译传播。
@@ -73,6 +73,21 @@ npm --prefix apps/elves-management run build:manager
 本轮将正式 `release` 保持在 `opt-level=3`，开启 `incremental` 并将 `codegen-units` 设为 `64`。首次切换 profile 会重新建立 release 依赖缓存，冷构建耗时 `516s`，不作为优化收益；缓存建立后，无源码变化的重复构建为 `18.27s`，Harness 单文件注释变更后的 release 增量构建为 `129s`。临时探针已移除，未进入源码和产物。
 
 该配置主要缩短本机和持续集成中的重复 release 构建；干净机器首次构建仍受完整优化和依赖编译影响。正式安装包继续使用同一 `release` profile，不切换到 `release-fast`。
+
+## 2026-12-21 release-fast 工作区 `opt-level=0` 实测
+
+随着 `elves-harness` 增长至 294 个 `.rs` 文件 / 341,002 行，`release-fast` 原 `opt-level=1` + `codegen-units=256` 在 Windows 上会触发 crate 内 ThinLTO-local（产出 256 个 `.pre-lto.bc` 共 231.6 MiB 与 `thin-lto-past-keys.bin`），并叠加 403.4 MiB `dep-graph.bin` / 276.6 MiB `query-cache.bin`，实测 `elves-debug.exe` 构建中 `elves-harness` 单项耗时约 18 分钟（整包 Cargo 1108.37s）。
+
+本轮仅将 `Cargo.toml` 中 `[profile.release-fast]` 下 7 个工作区 crate 的 `opt-level` 从 `1` 改为 `0`（第三方依赖保持 `opt-level=3`，正式 `release` 不变），在保留本机运行中的 `elves.exe` 与 `elves-debug.exe` 不受影响的前提下，以 `cargo build --locked --profile release-fast -p elves-harness --lib --features debug-edition` 实测：
+
+| 指标 | 优化前（`opt-level=1`） | 优化后（`opt-level=0`） |
+| --- | ---: | ---: |
+| `elves-harness` 完整构建 | 约 18 min（`elves-debug.exe` 总计 1108.37s，无第三方重编） | **154.7s**（连带全量重编第三方依赖总计 **246s**） |
+| 无改动二次构建 | — | **0.35s**（命令墙钟 0.47s） |
+| 单文件注释改动热缓存增量 | — | **25.18s**（命令墙钟 25.38s） |
+| `elves-harness` 增量产物 | 1221.0 MiB（含 256 个 `.pre-lto.bc` / 231.6 MiB + `thin-lto-past-keys.bin`） | **979.0 MiB**（0 个 `.pre-lto.bc`，无 `thin-lto-past-keys.bin`） |
+
+临时注释探针已还原。注：因单包 `-p elves-harness` 与 `-p elves` 的 feature 解析集合不同，本次首次运行额外重编了部分第三方依赖；后续执行 `build-windows-debug.ps1` / `build-windows-client.ps1` 仍可能首次补编少量差异依赖，但 `elves-harness` 主瓶颈已从约 18 分钟降至 2.5 分钟级（热缓存增量约 25s）。
 
 相关检查入口：
 
