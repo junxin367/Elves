@@ -490,7 +490,8 @@ test("R1 审查回归守卫：Portal z-index 层级上下文、CSS @source 隔�
   const tooltipSrc = readUi("packages/elves-ui/src/primitives/Tooltip.tsx");
   assert.match(buttonSrc, /"danger-soft":/);
   assert.match(buttonSrc, /--surface-button-outline,var\(--button-outline,transparent\)/);
-  assert.match(inputSrc, /!disabled && "hover:not-focus-within:bg-composer-hover"/);
+  assert.match(inputSrc, /hoverHighlight = true/);
+  assert.match(inputSrc, /!disabled && hoverHighlight && "hover:not-focus-within:bg-composer-hover"/);
   assert.match(popoverSrc, /useOverlayZIndex/);
   assert.match(tooltipSrc, /useOverlayZIndex/);
 });

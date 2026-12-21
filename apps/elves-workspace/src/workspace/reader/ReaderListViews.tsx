@@ -457,11 +457,13 @@ export function FilesTreeView({
       {!hideDetailHeader ? <ReaderListHeader title="文件" path={filesHeaderPath} git={tab.filesMeta?.git} /> : null}
 
       <div className="session-tools-page session-tools-changes flex min-h-0 flex-1 flex-col overflow-hidden">
-        {/* 按 v0.1.3 基线还原（UIP-0324 / UIP-0325 / UIP-0326）：52px 页头下方搜索框外边距 10px 14px 0、外框 36px（输入框高 34px、宽 638px、left=1267px、padding-left 10px）、无前置放大镜图标，placeholder 与 aria-label 均为「搜索项目文件」，文件树不重复挂载刷新按钮（保留错误态重试入口）。 */}
+        {/* 按 v0.1.3 基线还原（UIP-0324 / UIP-0325 / UIP-0326）：52px 页头下方搜索框外边距 10px 14px 0、外框 36px（输入框高 34px、宽 638px、left=1267px、padding-left 10px）、无前置放大镜图标，placeholder 与 aria-label 均为「搜索项目文件」，文件树不重复挂载刷新按钮（保留错误态重试入口）。
+            用户要求（2026-12-21）：文件页与变更页搜索框关闭未聚焦悬停高亮底色（hoverHighlight={false}），桌面与手机、浅深主题均保持常态 --side 底色；聚焦内描边、输入与清除交互不变。 */}
         <div className="relative flex shrink-0 items-center px-[14px] pt-[10px]">
           <SearchInput
             size="md"
             showSearchIcon={false}
+            hoverHighlight={false}
             value={tab.filterQuery}
             placeholder="搜索项目文件"
             aria-label="搜索项目文件"
@@ -812,12 +814,14 @@ export function ChangesListView({
         />
       ) : null}
 
-      {/* 按 v0.1.3 基线还原（UIP-0346 / UIP-0348 / UIP-0349）：正文容器紧贴 52px 页头下方（bodyTop=104px），搜索框外边距 10px 14px 0、外框 36px（输入框高 34px、宽 638px、top=115px、left=1267px、padding-left 10px）、无前置放大镜图标，placeholder 与 aria-label 均为「搜索当前变更文件」。 */}
+      {/* 按 v0.1.3 基线还原（UIP-0346 / UIP-0348 / UIP-0349）：正文容器紧贴 52px 页头下方（bodyTop=104px），搜索框外边距 10px 14px 0、外框 36px（输入框高 34px、宽 638px、top=115px、left=1267px、padding-left 10px）、无前置放大镜图标，placeholder 与 aria-label 均为「搜索当前变更文件」。
+          用户要求（2026-12-21）：变更页与文件页搜索框同步关闭未聚焦悬停高亮底色（hoverHighlight={false}），桌面与手机、浅深主题均保持常态 --side 底色；聚焦内描边、输入与清除交互不变。 */}
       <section aria-label="变更" className="session-tools-page session-tools-changes flex min-h-0 flex-1 flex-col overflow-hidden">
         <div className="flex shrink-0 items-center px-[14px] pt-[10px]">
           <SearchInput
             size="md"
             showSearchIcon={false}
+            hoverHighlight={false}
             value={tab.filterQuery}
             placeholder="搜索当前变更文件"
             aria-label="搜索当前变更文件"

@@ -7319,3 +7319,115 @@ test("[LP-0781] Diff 有缓存遇 500 保留缓存并标「正在显示上次缓
   assert.ok(listCalls >= 1, "LP-0781：409 冲突后须自动刷新变更列表");
   ctrl781.dispose();
 });
+
+test("文件页与变更页搜索框关闭未聚焦悬停高亮，其他 SearchInput 默认保留", async () => {
+  const controllerMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/readerController.ts");
+  const helpersMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/reader/readerStoreHelpers.ts");
+  const changesModelsMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/reader/changesModels.ts");
+  const fileIconStub = Object.assign(props => ({ type: "FileIcon", props }), { displayName: "FileIcon" });
+  const listPartsHarness = await createTsxHarness(
+    "ReaderListViewsParts.tsx",
+    [
+      "ChangesListEmptyOrErrorState",
+      "ChangesSectionItemButton",
+      "FilesTreeCacheErrorBanner",
+      "FilesTreeEmptyOrErrorState",
+      "FilesTreeHtmlQuickActions",
+      "useRestoredScrollTop",
+      "useWorkspaceRowGesture",
+    ],
+    { ...readerStoreMod, ...helpersMod, ...controllerMod, FileIcon: fileIconStub },
+  );
+  const harness = await createTsxHarness("ReaderListViews.tsx", ["FilesTreeView", "ChangesListView"], {
+    ...readerStoreMod,
+    ...helpersMod,
+    ...controllerMod,
+    ...changesModelsMod,
+    ...listPartsHarness.exports,
+    SearchInput: Object.assign(props => ({ type: "SearchInput", props }), { displayName: "SearchInput" }),
+    FileIcon: fileIconStub,
+    useVirtualizer: ({ count }) => ({
+      getTotalSize: () => count * 30,
+      getVirtualItems: () => Array.from({ length: count }, (_, index) => ({ index, key: `r-${index}`, start: index * 30 })),
+      measureElement: () => {},
+    }),
+  });
+
+  const baseTab = {
+    id: "tab-hover-check",
+    scopeKey: "thread:hover-check",
+    dedupeKey: "files::thread:hover-check",
+    title: "文件",
+    path: "",
+    scrollTop: 0,
+    viewMode: "preview",
+    wrapLines: false,
+    filterQuery: "",
+    expandedDirs: [],
+    loadState: "ready",
+    errorMessage: null,
+    createdAt: 1,
+    lastActiveAt: 1,
+  };
+
+  const filesTree = harness.render("FilesTreeView", {
+    tab: {
+      ...baseTab,
+      kind: "files",
+      filesData: [{ path: "README.md", name: "README.md", isDirectory: false, kind: "file", size: 64 }],
+      filesMeta: { root: "D:/repo", path: "" },
+    },
+    onFilterChange() {},
+    onToggleDir() {},
+    onOpenFile() {},
+    onOpenHtmlPreview() {},
+    onScrollTopChange() {},
+  });
+  const filesSearch = harness.find(filesTree, n => n.type === "SearchInput");
+  assert.ok(filesSearch, "文件页须渲染 SearchInput");
+  assert.equal(filesSearch.props.hoverHighlight, false, "文件页搜索框须传入 hoverHighlight={false}");
+
+  const changesTree = harness.render("ChangesListView", {
+    tab: {
+      ...baseTab,
+      id: "tab-changes-hover-check",
+      kind: "changes",
+      dedupeKey: "changes::thread:hover-check",
+      title: "变更",
+      changesData: [{ path: "src/index.ts", section: "unstaged", status: "M" }],
+      changesMeta: { root: "D:/repo" },
+    },
+    onFilterChange() {},
+    onOpenDiff() {},
+    onScrollTopChange() {},
+  });
+  const changesSearch = harness.find(changesTree, n => n.type === "SearchInput");
+  assert.ok(changesSearch, "变更页须渲染 SearchInput");
+  assert.equal(changesSearch.props.hoverHighlight, false, "变更页搜索框须传入 hoverHighlight={false}");
+
+  const { createElement, useRef, useState } = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const { transformWithOxc } = await import("vite");
+  const { cva } = await import("class-variance-authority");
+  const { clsx } = await import("clsx");
+  const { twMerge } = await import("tailwind-merge");
+  const inputPath = path.join(REPO_ROOT, "packages/elves-ui/src/primitives/Input.tsx");
+  const inputTransformed = await transformWithOxc(readFileSync(inputPath, "utf8"), inputPath, {
+    lang: "tsx",
+    jsx: { runtime: "classic", pragma: "createElement", pragmaFrag: "Fragment" },
+  });
+  const inputCode = inputTransformed.code.replace(/^import[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "").replace(/\bexport\s+(?=(?:const|function)\s)/g, "");
+  const { SearchInput } = new Function("createElement", "Fragment", "useRef", "useState", "cva", "cn", `${inputCode}\nreturn { SearchInput };`)(
+    createElement,
+    Symbol.for("react.fragment"),
+    useRef,
+    useState,
+    cva,
+    (...args) => twMerge(clsx(args)),
+  );
+  const defaultHtml = renderToStaticMarkup(createElement(SearchInput, { "aria-label": "默认搜索" }));
+  assert.match(defaultHtml, /hover:not-focus-within:bg-composer-hover/, "SearchInput 默认须保留悬停高亮类名");
+  const flatHtml = renderToStaticMarkup(createElement(SearchInput, { "aria-label": "文件搜索", hoverHighlight: false, className: "bg-side" }));
+  assert.doesNotMatch(flatHtml, /hover:not-focus-within:bg-composer-hover/, "hoverHighlight={false} 时不得输出悬停高亮类名");
+  assert.match(flatHtml, /\bbg-side\b/, "hoverHighlight={false} 时须保留传入的常态 bg-side");
+});

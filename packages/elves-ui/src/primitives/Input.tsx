@@ -96,6 +96,8 @@ export interface SearchInputProps extends Omit<InputHTMLAttributes<HTMLInputElem
   leadingIcon?: ReactNode;
   /** 按下 Escape 且有输入内容时自动清空（默认 true；在菜单内传 false 以保留 Esc 关闭菜单） */
   clearOnEscape?: boolean;
+  /** 是否启用未聚焦时的悬停高亮底色（默认 true；文件、变更页按用户要求关闭并保持常态底色） */
+  hoverHighlight?: boolean;
   /** 清除按钮可访问名称 */
   clearLabel?: string;
   /** 值变更便捷回调 */
@@ -123,6 +125,7 @@ export function SearchInput({
   showSearchIcon = true,
   leadingIcon,
   clearOnEscape = true,
+  hoverHighlight = true,
   clearLabel = "清除搜索",
   value,
   defaultValue = "",
@@ -201,7 +204,8 @@ export function SearchInput({
         "flex min-w-[60px] max-w-full w-full items-center rounded-[var(--radius-control,8px)] border border-line",
         "bg-composer text-fg font-sans",
         "transition-[background-color,border-color,opacity] duration-[var(--duration-control-color,var(--duration-control,150ms))]",
-        !disabled && "hover:not-focus-within:bg-composer-hover",
+        // 默认保留未聚焦悬停抬升至 --composer-hover；仅明确关闭悬停高亮的调用方（如文件、变更页搜索框）保持常态底色。
+        !disabled && hoverHighlight && "hover:not-focus-within:bg-composer-hover",
         // DESIGN.md 第 42.1 / 42.2 条：外框统一承接单一 1px 内描边，内部 input 不再叠框
         "focus-within:outline focus-within:outline-1 focus-within:-outline-offset-1 focus-within:outline-focus-ring focus-within:border-transparent",
         invalid && "border-danger focus-within:outline-danger focus-within:border-transparent",
