@@ -4620,6 +4620,7 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
           text: el.textContent.trim(),
           nativeId: el.dataset.nativeInterruption || '',
           title: el.getAttribute('title') || '',
+          textAlign: getComputedStyle(el).textAlign,
         }));
       })()`);
       assert.equal(notes.length, 3, `应渲染 3 条 turn-end.muted，实测：${JSON.stringify(notes)}`);
@@ -4628,6 +4629,7 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
       assert.equal(notes[2].text, "已停止");
       assert.equal(notes[2].nativeId, "ni-99");
       assert.equal(notes[2].title, "Claude 原生中断记录：[Request interrupted by user]");
+      assert.equal(notes[2].textAlign, "right", "轮次结束/已停止标记应按基线右对齐");
     });
 
     await t.test("9d. LP-0617: ActivityGroup 不可折叠守卫、折叠恢复内部 .tool-output 滚动位与展开触发 historyLoad 补载", async () => {

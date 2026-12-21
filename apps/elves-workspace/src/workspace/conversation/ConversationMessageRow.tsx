@@ -226,6 +226,7 @@ export function renderSpecialRoleRow(props: MessageRowProps): ReactNode | null {
   if (item.role === "system") {
     // 按 6072e9be6 恢复（LP-0563）：旧位置 assets/harness/features/conversation/history-view.js:895-913；
     // Claude 原生撤回/未回复结束提示与轮次中断“已停止”标记以 <small class="turn-end muted"> 呈现并保留原生中断悬浮说明。
+    // 用户要求（v0.1.3 基线 .turn-end { display: block; text-align: right }）：轮次结束/中断“已停止”提示必须与基线一致右对齐显示。
     if (item.turnEndNote) {
       return (
         <div className="w-full py-0.5">
@@ -233,7 +234,7 @@ export function renderSpecialRoleRow(props: MessageRowProps): ReactNode | null {
             data-role="turn-end-note"
             data-native-interruption={item.turnEndNote.nativeInterruptionId || undefined}
             title={item.turnEndNote.nativeInterruptionTitle || undefined}
-            className="turn-end muted block text-[length:var(--control-font-size-sm,12px)] text-muted select-text"
+            className="turn-end muted block text-right text-[length:var(--control-font-size-sm,12px)] text-muted select-text"
           >
             {item.turnEndNote.text}
           </small>
