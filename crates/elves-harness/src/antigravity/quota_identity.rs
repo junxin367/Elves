@@ -249,14 +249,22 @@ impl Identity {
         self.native_at = at;
     }
 
-    fn reconcile(&mut self, config: &EnvConfig, desktop: Option<String>) -> bool {
+    fn reconcile(
+        &mut self,
+        config: &EnvConfig,
+        desktop: Option<String>,
+        desktop_switch_at: Option<u64>,
+    ) -> bool {
         // 账号与版本仅在实例配置变更或桌面登录账号切换时重置，不因超过 72 小时自动清空已有邮箱与等级。
         if self.config != *config || self.desktop != desktop || self.scope.is_empty() {
             // 仅在真正发生已知账号切换、登出后换到不同账号或配置变更时推进 changed_at 并记录原因；
-            // 首次从未确认邮箱(None)补齐到登录邮箱，或登出后经桌面重新登录回同一邮箱均不视为换号，
-            // 避免屏蔽长达 7 天的本地额度窗口统计与历史预估。
+            // 首次从未确认邮箱(None)补齐到登录邮箱，或登出后经桌面重新登录回同一邮箱均不视为换号。
+            // 桌面换号优先锚定 app_storage.json 的修改时间（且不早于旧水位），避免外部先切号发消息、Elves 稍后才探测时误杀新窗口。
             let same_config = self.config == *config;
             let keep_signed_out = same_config && self.signed_out && desktop.is_none();
+            let switch_at = desktop_switch_at
+                .unwrap_or_else(now_ms)
+                .max(self.changed_at);
             let same_email_relogin = if same_config
                 && self.signed_out
                 && let Some(mail) = desktop.as_deref()
@@ -283,9 +291,9 @@ impl Identity {
                         .and_then(ChangedReason::from_str),
                 )
             } else if self.signed_out && desktop.is_some() {
-                (None, now_ms(), Some(ChangedReason::Logout))
+                (None, switch_at, Some(ChangedReason::Logout))
             } else if self.email.is_some() && self.email != desktop {
-                (None, now_ms(), Some(ChangedReason::Switch))
+                (None, switch_at, Some(ChangedReason::Switch))
             } else {
                 (None, self.changed_at, self.changed_reason)
             };
@@ -703,6 +711,14 @@ impl Antigravity {
                         && p.parent()?.symlink_metadata().ok()?.is_dir())
                     .then_some((p.clone(), m.len(), m.modified().ok()?))
                 });
+                let now_check = now_ms();
+                let desktop_switch_at = stamp
+                    .as_ref()
+                    .and_then(|(_, _, modified)| {
+                        modified.duration_since(SystemTime::UNIX_EPOCH).ok()
+                    })
+                    .and_then(|d| u64::try_from(d.as_millis()).ok())
+                    .filter(|&ms| ms > 0 && ms <= now_check);
                 let desktop = if stamp.is_some()
                     && cached.as_ref().is_some_and(|i| i.desktop_stamp == stamp)
                 {
@@ -763,12 +779,16 @@ impl Antigravity {
                             restored.desktop = desktop.clone();
                             restored.signed_out_origin = None;
                             if let Some(prev) = previous.as_ref() {
+                                let switch_at = desktop_switch_at
+                                    .unwrap_or(now_check)
+                                    .max(prev.changed_at)
+                                    .max(restored.changed_at);
                                 if prev.email.is_some() && prev.email != restored.email {
-                                    // 多账号切回历史账号时刷新 changed_at 并持久化，防止切换前其他账号的本地转录混入当前窗口消耗预测。
-                                    restored.changed_at = now_ms();
+                                    // 多账号切回历史账号时以 app_storage.json 修改时间锚定 changed_at 并持久化，既隔离切换前其他账号的本地转录，又不误伤切号后的首条消息。
+                                    restored.changed_at = switch_at;
                                     restored.changed_reason = Some(ChangedReason::Switch);
                                 } else if prev.signed_out {
-                                    restored.changed_at = now_ms();
+                                    restored.changed_at = switch_at;
                                     restored.changed_reason = Some(ChangedReason::Logout);
                                 } else if prev.changed_at > restored.changed_at {
                                     // 即便经由未确认邮箱中间态切回历史存档，changed_at 水位也绝不倒退，防止跨账号污染。
@@ -789,8 +809,9 @@ impl Antigravity {
                 } else {
                     let mut account =
                         previous.unwrap_or_else(|| Identity::new(&cfg, desktop.clone()));
-                    let changed =
-                        account.reconcile(&cfg, desktop) || first || healed_legacy_changed_at;
+                    let changed = account.reconcile(&cfg, desktop, desktop_switch_at)
+                        || first
+                        || healed_legacy_changed_at;
                     (account, changed)
                 };
                 account.desktop_stamp = stamp;

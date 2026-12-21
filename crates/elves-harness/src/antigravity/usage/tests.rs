@@ -87,11 +87,13 @@ fn ts_offset_rfc3339(base_ms: u64, delta_ms: i64) -> String {
 }
 
 fn five_hour_spec(group_id: &str, end_ms: u64) -> ActiveWindowSpec {
+    let start_ms = end_ms - 5 * 3600 * 1000;
     ActiveWindowSpec {
         group_id: group_id.into(),
         window_key: "fiveHour".into(),
-        start_ms: end_ms - 5 * 3600 * 1000,
+        start_ms,
         end_ms,
+        scan_start_ms: start_ms,
     }
 }
 
@@ -1554,10 +1556,75 @@ fn normalizes_cli_usage_groups_and_epoch_zero_reset_times() {
     let windows = collect_active_windows(&usage);
     let earliest = windows.iter().map(|s| s.start_ms).min().unwrap();
     let latest = windows.iter().map(|s| s.start_ms).max().unwrap();
+    let latest_end = windows.iter().map(|s| s.end_ms).max().unwrap();
     assert_eq!(local_windows(&usage, earliest).len(), windows.len());
+    let clamped = local_windows(&usage, latest + 1);
+    assert_eq!(
+        clamped.len(),
+        windows.len(),
+        "跨换号未过期窗口应保留并钳位扫描下界"
+    );
     assert!(
-        local_windows(&usage, latest + 1).is_empty(),
-        "本实例旧窗口跨换号时间时不能用于预测"
+        clamped
+            .iter()
+            .all(|w| w.scan_start_ms == latest + 1 && w.start_ms <= latest),
+        "跨换号窗口的 scan_start_ms 必须钳位到 changed_at，同时保留完整 start_ms"
+    );
+    assert!(
+        local_windows(&usage, latest_end).is_empty(),
+        "在换号前已结束的旧窗口必须过滤"
+    );
+}
+
+#[test]
+fn clamped_scan_start_excludes_pre_switch_calls_and_counts_post_switch_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let gemini = dir.path().join(".gemini");
+    let now = now_ms();
+    let end_ms = now + 2 * 3600 * 1000;
+    let full_start = end_ms - 5 * 3600 * 1000;
+    let switch_at = now - 30 * 60 * 1000;
+    let pre_switch_ts = ts_offset_rfc3339(switch_at, -10 * 60 * 1000);
+    let post_switch_ts = ts_offset_rfc3339(switch_at, 5 * 60 * 1000);
+    let line_old = json!({
+        "type": "PLANNER_RESPONSE",
+        "step_index": 1,
+        "created_at": pre_switch_ts,
+        "model": "gemini-2.5-pro",
+        "input_tokens": 9000,
+        "output_tokens": 1000
+    })
+    .to_string();
+    let line_new = json!({
+        "type": "PLANNER_RESPONSE",
+        "step_index": 2,
+        "created_at": post_switch_ts,
+        "model": "gemini-2.5-pro",
+        "input_tokens": 300,
+        "output_tokens": 200
+    })
+    .to_string();
+    write_transcript_lines(
+        &gemini,
+        "antigravity",
+        "conv-switch",
+        &[&line_old, &line_new],
+    );
+    let spec = ActiveWindowSpec {
+        group_id: "gemini".into(),
+        window_key: "fiveHour".into(),
+        start_ms: full_start,
+        end_ms,
+        scan_start_ms: switch_at,
+    };
+    let metrics = scan_local_transcript_windows(&gemini, &[spec], &json!({}), now);
+    let bucket = &metrics["gemini:fiveHour"];
+    assert_eq!(bucket["windowStartMs"].as_u64(), Some(full_start));
+    assert_eq!(bucket["windowEndMs"].as_u64(), Some(end_ms));
+    assert_eq!(
+        bucket["usedTokens"].as_u64(),
+        Some(500),
+        "跨换号窗口只能累计换号后的 500 token，绝不能混入换号前的 10000 token"
     );
 }
 
@@ -1773,7 +1840,7 @@ async fn explicit_logout_clears_persisted_quota_snapshot_and_switch_back_refresh
         Some(back_to_a.changed_at),
         "刷新后的 changed_at 必须持久化到 SQLite"
     );
-    // 跨越切换时刻的旧 5h 窗口起点早于 back_to_a.changed_at，必须被 local_windows 过滤，防跨账号混算。
+    // 跨越切换时刻的未过期 5h 窗口保留完整 windowStartMs，但 scan_start_ms 必须钳位至 back_to_a.changed_at，隔离切回前账号 B 的本地转录。
     let cross_window_end = ts_offset_rfc3339(back_to_a.changed_at, 4 * 3600 * 1000);
     let cross_usage = gemini_usage_snapshot(
         back_to_a.changed_at,
@@ -1783,10 +1850,14 @@ async fn explicit_logout_clears_persisted_quota_snapshot_and_switch_back_refresh
         10.0,
         Value::Null,
     );
-    assert!(
-        local_windows(&cross_usage, back_to_a.changed_at).is_empty(),
-        "跨越切回时刻的窗口不得使用本地转录推算"
+    let clamped_windows = local_windows(&cross_usage, back_to_a.changed_at);
+    assert_eq!(
+        clamped_windows.len(),
+        1,
+        "跨越切回时刻的未过期窗口应保留并钳位扫描下界"
     );
+    assert_eq!(clamped_windows[0].scan_start_ms, back_to_a.changed_at);
+    assert!(clamped_windows[0].start_ms < back_to_a.changed_at);
 
     // 4. 账号 A 显式登出：登出态对外必须立刻隐藏旧额度（新临时 scope 返回 Null），
     //    同时在 SQLite 中保留账号 A（供同邮箱掉线重登恢复预测）与账号 B 的历史快照，
@@ -2354,7 +2425,13 @@ async fn token_001_first_email_discovery_keeps_changed_at_zero_while_real_switch
         )
         .await;
     assert!(switched.changed_at > 0);
-    assert!(local_windows(&usage, switched.changed_at).is_empty());
+    let switched_windows = local_windows(&usage, switched.changed_at);
+    assert_eq!(switched_windows.len(), 2);
+    assert!(
+        switched_windows
+            .iter()
+            .all(|w| w.scan_start_ms == switched.changed_at && w.start_ms < switched.changed_at)
+    );
 
     // 3. 显式登出并重新登录同一邮箱时，恢复登出前的 scope 与 changed_at 保留未重置窗口统计；
     //    登出后换登不同邮箱时，changed_at 必须推进以隔离跨账号本地转录。
@@ -2488,6 +2565,7 @@ fn token_001_local_transcript_window_scan_dedup_rewind_stale_dir_unreachable_and
             window_key: "sevenDay".into(),
             start_ms: seven_end - 7 * 24 * 3600 * 1000,
             end_ms: seven_end,
+            scan_start_ms: seven_end - 7 * 24 * 3600 * 1000,
         },
     ];
     // 在 cli_path 追加一条 DONE CHECKPOINT（200 input + 50 output = 250）

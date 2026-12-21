@@ -103,6 +103,9 @@ struct ActiveWindowSpec {
     window_key: String,
     start_ms: u64,
     end_ms: u64,
+    /// 实际扫描本地转录的下界（跨换号窗口时钳位为 `start_ms.max(changed_at)`，隔离旧账号消耗；
+    /// 输出 JSON 的 `windowStartMs` 仍保持完整窗口起点 `start_ms` 以匹配前端与快照校验）。
+    scan_start_ms: u64,
 }
 
 impl Antigravity {
@@ -1934,21 +1937,14 @@ impl Antigravity {
         let scope = &owner.scope;
         let now = now_ms();
         let usage_observed_at = usage["observedAtMs"].as_u64().unwrap_or(0);
-        // AGY 转录未逐调用标注账号；跨越已知换号/退出时间的窗口不拿旧账号消耗推算新账号额度。
-        // 仅跳过已过重置时间的过期窗口；TUI 瞬时超时导致的 historical=true 不应冻结当前活跃窗口的本地消耗统计。
-        let all_unexpired: Vec<ActiveWindowSpec> = collect_active_windows(usage)
-            .into_iter()
-            .filter(|s| s.end_ms > now)
+        // AGY 转录未逐调用标注账号；跨越已知换号/退出时间的未过期窗口不再整窗丢弃（避免 5h/7d 长期空白），
+        // 而是将本地转录扫描下界精准钳位为 `start_ms.max(owner.changed_at)`，只累计换号后的本机真实消耗。
+        let specs = active_local_window_specs(usage, owner.changed_at, now);
+        let filtered_windows: Vec<String> = specs
+            .iter()
+            .filter(|spec| spec.scan_start_ms > spec.start_ms)
+            .map(|spec| format!("{}:{}", spec.group_id, spec.window_key))
             .collect();
-        let mut specs = Vec::with_capacity(all_unexpired.len());
-        let mut filtered_windows = Vec::new();
-        for spec in all_unexpired {
-            if spec.start_ms >= owner.changed_at {
-                specs.push(spec);
-            } else {
-                filtered_windows.push(format!("{}:{}", spec.group_id, spec.window_key));
-            }
-        }
         let windows_sig = serialize_window_specs(&specs);
         let lock = self.lock(&format!("quota-local:{instance}")).await;
         let _guard = lock.lock().await;
@@ -3764,11 +3760,13 @@ fn collect_active_windows(usage: &Value) -> Vec<ActiveWindowSpec> {
             else {
                 continue;
             };
+            let start_ms = end_ms.saturating_sub(duration_ms);
             specs.push(ActiveWindowSpec {
                 group_id: group_id.to_owned(),
                 window_key: key.to_owned(),
-                start_ms: end_ms.saturating_sub(duration_ms),
+                start_ms,
                 end_ms,
+                scan_start_ms: start_ms,
             });
         }
     }
@@ -3778,7 +3776,11 @@ fn collect_active_windows(usage: &Value) -> Vec<ActiveWindowSpec> {
 fn local_windows(usage: &Value, changed_at: u64) -> Vec<ActiveWindowSpec> {
     collect_active_windows(usage)
         .into_iter()
-        .filter(|w| w.start_ms >= changed_at)
+        .filter(|w| w.end_ms > changed_at)
+        .map(|mut w| {
+            w.scan_start_ms = w.start_ms.max(changed_at);
+            w
+        })
         .collect()
 }
 
@@ -3793,7 +3795,13 @@ fn serialize_window_specs(specs: &[ActiveWindowSpec]) -> Value {
     json!(
         specs
             .iter()
-            .map(|s| json!([s.group_id, s.window_key, s.start_ms, s.end_ms]))
+            .map(|s| json!([
+                s.group_id,
+                s.window_key,
+                s.start_ms,
+                s.end_ms,
+                s.scan_start_ms
+            ]))
             .collect::<Vec<_>>()
     )
 }
@@ -3919,7 +3927,7 @@ fn scan_local_transcript_windows_detailed(
             incomplete_windows: Vec::new(),
         };
     }
-    let earliest_start = specs.iter().map(|s| s.start_ms).min().unwrap_or(0);
+    let earliest_start = specs.iter().map(|s| s.scan_start_ms).min().unwrap_or(0);
 
     // 1. 先跨三个产品目录按 conv_id 选出最新有效转录文件，再统一扫描：
     //    避免旧/空的 antigravity 目录提前抢注 seen_convs 导致活跃 antigravity-cli 转录被丢弃；
@@ -4261,7 +4269,7 @@ fn scan_local_transcript_windows_detailed(
         }
         if file_bad_at_ms > 0 {
             for (idx, spec) in specs.iter().enumerate() {
-                if spec.start_ms <= file_bad_at_ms {
+                if spec.scan_start_ms <= file_bad_at_ms {
                     acc[idx].incomplete = true;
                 }
             }
@@ -4272,7 +4280,7 @@ fn scan_local_transcript_windows_detailed(
             };
             for (idx, spec) in specs.iter().enumerate() {
                 if spec.group_id == call.group_id
-                    && call.ts_ms >= spec.start_ms
+                    && call.ts_ms >= spec.scan_start_ms
                     && call.ts_ms <= spec.end_ms
                 {
                     acc[idx].tokens = acc[idx].tokens.saturating_add(call.step_tokens);
