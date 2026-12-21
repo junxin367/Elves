@@ -1042,7 +1042,7 @@ function reconcilePendingVirtualScrollTarget<T extends TranscriptRowItem>(params
   readonly controller: ScrollAnchorController;
   readonly anchorExecutor: TranscriptAnchorExecutor;
   readonly virtualizer: {
-    readonly getOffsetForIndex: (index: number, align?: "auto" | "start" | "center" | "end") => [number, string] | undefined;
+    readonly getOffsetForIndex: (index: number, align?: "auto" | "start" | "center" | "end") => readonly [number, string] | undefined;
     readonly scrollToIndex: (index: number, options?: { readonly align?: "auto" | "start" | "center" | "end" }) => void;
     readonly cancelScroll?: () => void;
   };
