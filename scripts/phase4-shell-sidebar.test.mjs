@@ -2015,6 +2015,10 @@ test("Open in 14+ 目标、WSL/本机严格隔离、外部占用不隐藏、固�
   } = openInModel;
 
   assert.ok(OPEN_IN_TARGET_SPECS.length >= 20, "Open in 必须完整覆盖服务端 14+ 目标与三实例 CLI / WSL");
+  assert.ok(
+    OPEN_IN_TARGET_SPECS.some(spec => spec.id === "winc" && spec.label === "Winc" && spec.fallbackKind === "editor"),
+    "Open in 必须包含 Winc 编辑器规格并允许前后端白名单放行",
+  );
   assert.equal(OPEN_IN_SUBMENU_WIDTH, 178);
   assert.equal(OPEN_IN_SUBMENU_CACHE_TTL_MS, 30_000);
 

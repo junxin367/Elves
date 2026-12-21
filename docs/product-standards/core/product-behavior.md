@@ -1299,7 +1299,7 @@ Elves Windows 本机客户端的 Open in 由本机 Harness 独立检测和启动
 
 对于已支持的编辑器、GitHub Desktop、Git Bash、Cmder 和 PowerShell，保留各应用原有的识别顺序。例如 Sublime Text 依次查 `App Paths`、常见安装目录和 `PATH`；均未命中时，才到 Windows「打开方式」的 `Software\Classes\Applications\<exe>\shell\open\command` 查找。对每个候选 EXE 先查当前用户，再查整机；只接受文件名匹配且实际存在的本地绝对 EXE 路径，不执行登记命令或沿用其中的参数。此规则不新增菜单应用，也不改变 File Explorer、WSL 或本机实例 CLI 的识别方式。
 
-支持 VS Code、Visual Studio、IntelliJ IDEA、Sublime Text、GitHub Desktop、File Explorer、Git Bash、Cmder、Rider、PowerShell、WSL 以及实例 CLI 入口（Codex CLI、Claude CLI、Antigravity CLI）；只显示当前服务实际检测到的目标，前后端应用 ID 列表同步维护。
+支持 VS Code、Visual Studio、IntelliJ IDEA、Sublime Text、GitHub Desktop、File Explorer、Git Bash、Cmder、Rider、Winc、PowerShell、WSL 以及实例 CLI 入口（Codex CLI、Claude CLI、Antigravity CLI）；只显示当前服务实际检测到的目标，前后端应用 ID 列表同步维护。
 
 IDEA 检查 App Paths、PATH 和常见 JetBrains 安装目录。PowerShell 优先使用 PowerShell 7，缺少时使用系统 Windows PowerShell。PowerShell、WSL 和实例 CLI 在已安装 Windows Terminal 时使用独立窗口，并明确指定所选程序和会话目录（本机 `.cmd`/`.bat` 包装脚本经 `cmd.exe /c` 传独立参数）；缺少 Windows Terminal 时正常显示启动所选程序。
 

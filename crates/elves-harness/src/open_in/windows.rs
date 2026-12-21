@@ -236,6 +236,33 @@ fn find_jetbrains_toolbox_executable(toolbox_app_dir: &str, relative_exe: &str) 
     })
 }
 
+fn find_scoop_executable(app_dir: &str, relative_exe: &str) -> Option<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(scoop) = std::env::var_os("SCOOP") {
+        roots.push(PathBuf::from(scoop));
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        roots.push(PathBuf::from(profile).join("scoop"));
+    }
+    if let Some(global_scoop) = std::env::var_os("SCOOP_GLOBAL") {
+        roots.push(PathBuf::from(global_scoop));
+    }
+    if let Some(program_data) = std::env::var_os("ProgramData") {
+        roots.push(PathBuf::from(program_data).join("scoop"));
+    }
+    roots
+        .into_iter()
+        .filter(|path| path.is_absolute())
+        .find_map(|root| {
+            let candidate = root
+                .join("apps")
+                .join(app_dir)
+                .join("current")
+                .join(relative_exe);
+            executable(candidate)
+        })
+}
+
 fn find_application_uncached(target: &str) -> Option<PathBuf> {
     match target {
         "vscode" => app_path("Code.exe")
@@ -356,6 +383,19 @@ fn find_application_uncached(target: &str) -> Option<PathBuf> {
             })
             .or_else(|| registered_open_with("rider64.exe"))
             .or_else(|| registered_open_with("rider.exe")),
+        // 用户要求 Open in 支持 Winc 编辑器：依次探测 App Paths、标准 MSI/NSIS 安装目录、Scoop 真实程序路径（保留原图标而非 shim）、PATH（含便携版 bin 父目录）及 Windows 打开方式登记。
+        "winc" => app_path("winc.exe")
+            .or_else(|| installed(&[r"Winc\winc.exe", r"Programs\Winc\winc.exe"]))
+            .or_else(|| find_scoop_executable("winc", "winc.exe"))
+            .or_else(|| {
+                in_path("winc.exe").or_else(|| {
+                    std::env::var_os("PATH")
+                        .into_iter()
+                        .flat_map(|value| std::env::split_paths(&value).collect::<Vec<_>>())
+                        .find_map(|directory| executable(directory.join("../winc.exe")))
+                })
+            })
+            .or_else(|| registered_open_with("winc.exe")),
         _ => None,
     }
 }
@@ -1346,7 +1386,14 @@ mod tests {
     fn file_editors_receive_exact_file_and_terminals_use_parent_directory() {
         let root = Path::new(r"E:\repo");
         let file = Path::new(r"E:\repo\子目录 with spaces\a;b.ts");
-        for target in ["vscode", "visualStudio", "intellij", "sublimeText", "rider"] {
+        for target in [
+            "vscode",
+            "visualStudio",
+            "intellij",
+            "sublimeText",
+            "rider",
+            "winc",
+        ] {
             let editor = command_spec(
                 &application(target, r"C:\Apps\editor.exe"),
                 root,

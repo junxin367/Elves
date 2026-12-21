@@ -33,6 +33,8 @@ export const OPEN_IN_TARGET_SPECS: readonly OpenInTargetSpec[] = [
   { id: "gitBash", label: "Git Bash", fallbackKind: "terminal" },
   { id: "cmder", label: "Cmder", fallbackKind: "terminal" },
   { id: "rider", label: "Rider", fallbackKind: "editor" },
+  // 用户要求 Open in 增加 Winc 程序支持，与后端 open_in.rs TARGET_SPECS 同步维护。
+  { id: "winc", label: "Winc", fallbackKind: "editor" },
   { id: "powershell", label: "PowerShell", fallbackKind: "terminal" },
   { id: "vscodeInsiders", label: "VS Code Insiders", fallbackKind: "editor" },
   { id: "cursor", label: "Cursor", fallbackKind: "editor" },

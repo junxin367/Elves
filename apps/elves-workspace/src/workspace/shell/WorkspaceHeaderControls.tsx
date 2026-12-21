@@ -330,6 +330,19 @@ function OpenInFallbackGlyph({ targetId, sizeClass }: { readonly targetId: strin
       </span>
     );
   }
+  if (targetId === "winc") {
+    return (
+      <span
+        aria-hidden="true"
+        className={cn(
+          "workspace-open-in-app-icon workspace-open-in-winc inline-flex shrink-0 items-center justify-center font-['Segoe_UI',sans-serif] leading-none font-extrabold text-[#3b82f6] dark:text-[#60a5fa]",
+          sizeClass,
+        )}
+      >
+        W
+      </span>
+    );
+  }
   if (targetId === "rider" || targetId === "intellij" || targetId === "idea") {
     return (
       <span aria-hidden="true" className={cn("workspace-open-in-app-icon inline-flex shrink-0 items-center justify-center", sizeClass)}>

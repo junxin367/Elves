@@ -110,6 +110,13 @@ const TARGET_SPECS: &[TargetSpec] = &[
         file_mode: FileTargetMode::FileTextEditor,
         kind: TargetKind::Standard,
     },
+    // 用户要求 Open in 支持打开 Winc 编辑器（目录/会话与文本文件打开方式共用，前后端应用 ID 列表同步维护）。
+    TargetSpec {
+        id: "winc",
+        label: "Winc",
+        file_mode: FileTargetMode::FileTextEditor,
+        kind: TargetKind::Standard,
+    },
     TargetSpec {
         id: "powershell",
         label: "PowerShell",
@@ -1200,6 +1207,9 @@ mod tests {
             "一级在 File Explorer 打开须放行 fileManager"
         );
         assert!(validate_open(&json!({"threadId":"main","target":"vscode"})).is_ok());
+        assert!(validate_open(&json!({"threadId":"main","target":"winc"})).is_ok());
+        let winc_file = json!({"threadId":"main","path":"src/app.ts","target":"winc"});
+        assert!(validate_open(&winc_file).is_ok());
         assert_eq!(
             validate_open(&json!({"projectId":"project-1","target":"fileManager"})).unwrap(),
             json!({"projectId":"project-1"})
@@ -1306,7 +1316,8 @@ mod tests {
                 "visualStudio",
                 "intellij",
                 "sublimeText",
-                "rider"
+                "rider",
+                "winc"
             ],
             "文本文件仅保留文本编辑器与紧随 VS Code 后的 Default app，去除 File Explorer 与仓库/终端工具"
         );
@@ -1341,7 +1352,8 @@ mod tests {
                 "visualStudio",
                 "intellij",
                 "sublimeText",
-                "rider"
+                "rider",
+                "winc"
             ]
         );
 

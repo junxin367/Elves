@@ -87,6 +87,7 @@ pub(super) fn find_application(target: &str) -> Option<PathBuf> {
         "sublimeText" => find_app_bundle(&["Sublime Text.app"]),
         "githubDesktop" => find_app_bundle(&["GitHub Desktop.app"]),
         "rider" => find_app_bundle(&["Rider.app"]),
+        "winc" => find_app_bundle(&["Winc.app", "winc.app"]),
         "powershell" => find_terminal_app(),
         _ => None,
     }
