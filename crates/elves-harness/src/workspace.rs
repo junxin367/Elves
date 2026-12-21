@@ -28,6 +28,7 @@ use super::{ApiError, HarnessAuthorization, WebState};
 
 mod fs_policy;
 pub(crate) mod html_preview;
+pub(crate) mod index_service;
 pub(super) mod live;
 pub(super) mod preview;
 
@@ -35,6 +36,7 @@ use fs_policy::{
     EntryTarget, StrictWorkspacePathKind, canonical_target_allowed, classify_entry, open_local,
     probe_strict_workspace_kind, resolve_branch_dir, safe_local_path, tracked_local_target,
 };
+pub(crate) use index_service::WorkspaceIndexService;
 
 const MAX_STATUS_BYTES: usize = 2 * 1024 * 1024;
 const MAX_FILES: usize = 2_000;
@@ -63,8 +65,6 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(40);
 const MAX_REPOSITORIES: usize = 256;
 const MAX_REPOSITORY_DIRECTORIES: usize = 20_000;
 const MAX_REPOSITORY_ENTRIES: usize = 100_000;
-const MAX_SEARCH_DIRECTORIES: usize = 20_000;
-const MAX_SEARCH_ENTRIES: usize = 200_000;
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
 // 用户选择方案 A：行内 `@` 工作区文件/目录模糊检索常量与缓存预算。
 const MENTION_SEARCH_DEFAULT_LIMIT: usize = 60;
@@ -74,10 +74,13 @@ const MENTION_INDEX_BUILD_TIMEOUT: Duration = Duration::from_secs(4);
 const MENTION_SCAN_MIN_TIMEOUT: Duration = Duration::from_millis(1_500);
 const MENTION_GIT_LS_TIMEOUT: Duration = Duration::from_millis(3_500);
 const MENTION_GIT_STATUS_TIMEOUT: Duration = Duration::from_millis(1_200);
+#[cfg(test)]
 const MAX_MENTION_INDEX_CACHE_ROOTS: usize = 8;
+#[cfg(test)]
 const MENTION_INDEX_CACHE_TTL: Duration = Duration::from_secs(9);
-const MAX_MENTION_GIT_LS_BYTES: usize = 8 * 1024 * 1024;
+#[cfg(test)]
 const MAX_MENTION_BFS_DIRECTORIES: usize = 15_000;
+#[cfg(test)]
 const MAX_MENTION_INDEX_ENTRIES: usize = 80_000;
 const MAX_WORKSPACE_FILES: usize = 10_000;
 const REPOSITORY_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1155,12 +1158,14 @@ fn evaluate_paths_exist_batch(
         classified,
         local_unrestricted,
         false,
+        None,
         cancelled,
         deadline,
     )
     .map(|(results, _)| results)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_paths_exist_batch_with_options(
     workspace_root: &Path,
     harness_roots: Vec<PathBuf>,
@@ -1168,6 +1173,7 @@ fn evaluate_paths_exist_batch_with_options(
     // 本机客户端可查看本机任意位置的文件（见 local_unrestricted_target），正文里的外部绝对路径据此确认存在；其他设备为 false。
     local_unrestricted: bool,
     include_directories: bool,
+    hot_snapshot: Option<&index_service::WorkspaceSnapshot>,
     cancelled: &AtomicBool,
     deadline: Instant,
 ) -> Result<
@@ -1177,28 +1183,12 @@ fn evaluate_paths_exist_batch_with_options(
     ),
     ApiError,
 > {
-    // 对齐 harness_file_target 语义：先保留逻辑 raw_root 用于前缀匹配，再一次性预规范化 canonical_root，
-    // 既避免 64 条循环中重复 canonicalize，又杜绝引擎目录含软链/Junction 时正反双向漂移。
-    let prepared_harness_roots: Vec<(PathBuf, Option<PathBuf>)> = if include_directories {
-        Vec::new()
-    } else {
-        harness_roots
-            .into_iter()
-            .map(|raw_root| {
-                let canonical = std::fs::canonicalize(&raw_root).ok().filter(|canon| {
-                    canon.is_dir() && is_allowed_local_or_same_wsl(&raw_root, canon)
-                });
-                (raw_root, canonical)
-            })
-            .collect()
-    };
-    let canonical_workspace_root = if include_directories {
-        std::fs::canonicalize(workspace_root)
-            .ok()
-            .filter(|canon| canon.is_dir())
-    } else {
-        None
-    };
+    // 惰性规范化：仅当批次内实际出现未命中 `WorkspaceSnapshot` 内存快路径的目标时才首次调用 `canonicalize`，
+    // 避免常规热命中批次在每次调用时无谓损耗多次磁盘元数据系统调用。
+    let mut raw_harness_roots = Some(harness_roots);
+    let mut prepared_harness_roots: Option<Vec<(PathBuf, Option<PathBuf>)>> = None;
+    let mut canonical_workspace_root: Option<Option<PathBuf>> = None;
+
     let mut map = serde_json::Map::with_capacity(classified.len());
     let mut kinds = if include_directories {
         serde_json::Map::with_capacity(classified.len())
@@ -1210,11 +1200,25 @@ fn evaluate_paths_exist_batch_with_options(
             return Err(ApiError::new(503, "路径存在性校验超时，请稍后重试"));
         }
         if include_directories {
-            // 用户/产品约束：开启 includeDirectories 时仅允许探测当前工作区物理根内的常规文件与目录，
-            // 复用严格相对路径、符号链接逃逸拒绝与 `.git` 拒绝规则，绝不落入外部路径或引擎目录。
+            if let ClassifiedPathExistTarget::Workspace(ref relative) = target
+                && let Some(entry) =
+                    hot_snapshot.and_then(|snapshot| snapshot.lookup_relative(relative))
+                && entry.is_within_workspace()
+                && !entry.is_symlink()
+            {
+                let kind_label = if entry.is_dir() { "directory" } else { "file" };
+                map.insert(requested.clone(), Value::Bool(true));
+                kinds.insert(requested, Value::String(kind_label.to_owned()));
+                continue;
+            }
             let kind = match target {
                 ClassifiedPathExistTarget::Workspace(relative) => {
-                    canonical_workspace_root.as_deref().and_then(|canon_root| {
+                    let canon_opt = canonical_workspace_root.get_or_insert_with(|| {
+                        std::fs::canonicalize(workspace_root)
+                            .ok()
+                            .filter(|canon| canon.is_dir())
+                    });
+                    canon_opt.as_deref().and_then(|canon_root| {
                         probe_strict_workspace_kind(workspace_root, canon_root, &relative)
                     })
                 }
@@ -1238,11 +1242,21 @@ fn evaluate_paths_exist_batch_with_options(
         }
         let exists = match target {
             ClassifiedPathExistTarget::Workspace(relative) => {
-                open_local(workspace_root, &relative).is_ok_and(|file| file.is_some())
+                if let Some(entry) =
+                    hot_snapshot.and_then(|snapshot| snapshot.lookup_relative(&relative))
+                    && !entry.is_symlink()
+                {
+                    !entry.is_dir()
+                } else {
+                    open_local(workspace_root, &relative).is_ok_and(|file| file.is_some())
+                }
             }
             ClassifiedPathExistTarget::ExternalAbsolute(effective) => {
+                let roots = prepared_harness_roots.get_or_insert_with(|| {
+                    prepare_harness_roots_lazy(raw_harness_roots.take().unwrap_or_default())
+                });
                 let mut matched = false;
-                for (raw_root, canonical_root) in &prepared_harness_roots {
+                for (raw_root, canonical_root) in roots.iter() {
                     match project_relative_path(raw_root, &effective, false) {
                         Ok(relative) => {
                             if let Some(canonical) = canonical_root {
@@ -1267,6 +1281,64 @@ fn evaluate_paths_exist_batch_with_options(
         map.insert(requested, Value::Bool(exists));
     }
     Ok((map, kinds))
+}
+
+fn prepare_harness_roots_lazy(roots: Vec<PathBuf>) -> Vec<(PathBuf, Option<PathBuf>)> {
+    roots
+        .into_iter()
+        .map(|raw_root| {
+            let canonical = std::fs::canonicalize(&raw_root)
+                .ok()
+                .filter(|canon| canon.is_dir() && is_allowed_local_or_same_wsl(&raw_root, canon));
+            (raw_root, canonical)
+        })
+        .collect()
+}
+
+/// 纯内存零线程切换短路：当整批 `paths-exist` 目标全部命中新鲜 `WorkspaceSnapshot`（或明确属于 `Invalid`）时直接返回，
+/// 省去 `spawn_blocking` 线程调度与任何文件系统系统调用。
+fn try_resolve_paths_exist_all_hot(
+    classified: &[(String, ClassifiedPathExistTarget)],
+    include_directories: bool,
+    snapshot: &index_service::WorkspaceSnapshot,
+) -> Option<(
+    serde_json::Map<String, Value>,
+    serde_json::Map<String, Value>,
+)> {
+    let mut map = serde_json::Map::with_capacity(classified.len());
+    let mut kinds = if include_directories {
+        serde_json::Map::with_capacity(classified.len())
+    } else {
+        serde_json::Map::new()
+    };
+    for (requested, target) in classified {
+        match target {
+            ClassifiedPathExistTarget::Workspace(relative) => {
+                let entry = snapshot.lookup_relative(relative)?;
+                if entry.is_symlink() {
+                    return None;
+                }
+                if include_directories {
+                    if !entry.is_within_workspace() {
+                        return None;
+                    }
+                    let kind_label = if entry.is_dir() { "directory" } else { "file" };
+                    map.insert(requested.clone(), Value::Bool(true));
+                    kinds.insert(requested.clone(), Value::String(kind_label.to_owned()));
+                } else {
+                    map.insert(requested.clone(), Value::Bool(!entry.is_dir()));
+                }
+            }
+            ClassifiedPathExistTarget::ExternalAbsolute(_) if include_directories => {
+                map.insert(requested.clone(), Value::Bool(false));
+            }
+            ClassifiedPathExistTarget::ExternalAbsolute(_) => return None,
+            ClassifiedPathExistTarget::Invalid => {
+                map.insert(requested.clone(), Value::Bool(false));
+            }
+        }
+    }
+    Some((map, kinds))
 }
 
 // 用户选择方案 2：正文隐式文件引用批量存在性校验接口（只读），避免把无协议网址、示例路径或不存在的外部路径误标为本地文件链接。
@@ -1355,6 +1427,23 @@ pub(super) async fn paths_exist_value(
         };
         let (classified, needs_harness_roots) =
             classify_paths_exist_targets(&cwd, &workspace_root, unique_paths, path_base);
+        let current_topo = state
+            .controller
+            .workspace
+            .changes()
+            .current_topology(&workspace_root)
+            .await;
+        let hot_snapshot = state
+            .controller
+            .workspace
+            .path_index()
+            .peek_fresh(&workspace_root, current_topo);
+        if let Some(ref snapshot) = hot_snapshot
+            && let Some(resolved) =
+                try_resolve_paths_exist_all_hot(&classified, include_directories, snapshot)
+        {
+            return Ok::<_, ApiError>(resolved);
+        }
         // 工作区已解析成功时，引擎目录查询（含 WSL 子进程探测）任意失败均降级为空列表，避免单条外部示例路径毒死整批工作区文件。
         let harness_roots = if needs_harness_roots && !include_directories {
             super::preferences::harness_file_roots(&context)
@@ -1374,6 +1463,7 @@ pub(super) async fn paths_exist_value(
                 classified,
                 local_unrestricted,
                 include_directories,
+                hot_snapshot.as_ref(),
                 &cancelled,
                 deadline,
             )
@@ -1570,6 +1660,11 @@ async fn browse_workspace_value(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
+    let include_ignored = match payload.get("includeIgnored") {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return Err(ApiError::new(400, "文件搜索条件无效")),
+    };
     if payload.get("path").is_some_and(|value| !value.is_string()) || requested.len() > 16 * 1024 {
         return Err(ApiError::new(400, "文件路径无效"));
     }
@@ -1589,11 +1684,15 @@ async fn browse_workspace_value(
         )
         .await?;
         let watch = live::FileWatch::start(state, &payload, &root, outside_workspace).await?;
+        // 架构级分流：文件检索独立走统一 `WorkspaceIndexService` 内存快照与可取消打分快路径，
+        // 不再在每次按键搜索时拉起 `branch_metadata` 与 `populate_directory_branches` 子仓库 Git 子进程。
+        if !content && !query.trim().is_empty() {
+            let value = search_workspace_files_fast(state, &root, &query, include_ignored).await?;
+            return Ok::<_, ApiError>(watch.attach(value));
+        }
         let (mut value, root, branch_directory) = tokio::task::spawn_blocking(move || {
             let mut value = if content {
                 project_file_content(&root, &path)?
-            } else if !query.trim().is_empty() {
-                project_search(&root, &query)?
             } else {
                 project_directory(&root, &path)?
             };
@@ -2489,127 +2588,131 @@ pub(super) fn project_directory_preview(
     })))
 }
 
+async fn search_workspace_files_fast(
+    state: &WebState,
+    root: &Path,
+    query: &str,
+    include_ignored: bool,
+) -> Result<Value, ApiError> {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let _cancel_guard = CancelGuard(cancelled.clone());
+    let changes_reg = state.controller.workspace.changes();
+    let snapshot = state
+        .controller
+        .workspace
+        .path_index()
+        .get_or_build(
+            root,
+            index_service::IndexScanLimits::production(),
+            SEARCH_TIMEOUT,
+            cancelled.clone(),
+            || changes_reg.current_topology(root),
+        )
+        .await?;
+    let hot_changes = changes_reg.hot_change_statuses(root).await;
+    let cached_git_status = if hot_changes.is_none() {
+        let topo = changes_reg.current_topology(root).await;
+        state
+            .controller
+            .workspace
+            .path_index()
+            .peek_fresh_git_status(root, topo)
+    } else {
+        None
+    };
+    let root_buf = root.to_path_buf();
+    let query_owned = query.to_owned();
+    let rank_cancelled = cancelled.clone();
+    tokio::task::spawn_blocking(move || {
+        format_project_search_from_snapshot(
+            &root_buf,
+            &query_owned,
+            include_ignored,
+            &snapshot,
+            hot_changes.as_ref(),
+            cached_git_status.as_ref(),
+            Some(&rank_cancelled),
+        )
+    })
+    .await
+    .map_err(|_| ApiError::new(503, "搜索项目文件失败"))?
+}
+
+#[cfg(test)]
 fn project_search(root: &Path, query: &str) -> Result<Value, ApiError> {
-    let query = query.trim().to_lowercase();
-    let started = Instant::now();
-    let mut files = Vec::new();
-    // 常规目录与符号链接目录分队列遍历，仅在出栈准备 read_dir 时登记 visited_dirs：
-    // 确保任意深度的项目常规目录严格优先于浅层符号链接（避免 latest -> releases/v2 抢占原路径搜索结果）。
-    let mut regular_pending = vec![(PathBuf::new(), std::fs::canonicalize(root).ok())];
-    let mut linked_pending: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
-    let mut visited_dirs = HashSet::new();
-    let mut directories_scanned = 0usize;
-    let mut entries_scanned = 0usize;
-    let mut truncated = false;
-    'search: while let Some((relative, canonical_self)) =
-        regular_pending.pop().or_else(|| linked_pending.pop())
-    {
-        if let Some(canonical) = canonical_self
-            && !visited_dirs.insert(canonical)
-        {
-            continue;
+    let cancelled = AtomicBool::new(false);
+    let build = index_service::scan_workspace_snapshot(
+        root,
+        index_service::IndexScanLimits::production(),
+        &cancelled,
+        Instant::now() + SEARCH_TIMEOUT,
+    )?;
+    let snapshot = index_service::WorkspaceSnapshot::from_build(build, None);
+    format_project_search_from_snapshot(root, query, false, &snapshot, None, None, None)
+}
+
+fn format_project_search_from_snapshot(
+    root: &Path,
+    raw_query: &str,
+    include_ignored: bool,
+    snapshot: &index_service::WorkspaceSnapshot,
+    hot_changes: Option<&HashMap<String, String>>,
+    cached_git_status: Option<&index_service::CachedGitStatusSnapshot>,
+    cancelled: Option<&AtomicBool>,
+) -> Result<Value, ApiError> {
+    let query_display = index_service::fold_lowercase(raw_query.trim());
+    let outcome = index_service::rank_entries(
+        &snapshot.entries,
+        index_service::RankSearchParams {
+            consumer: index_service::SearchConsumer::FilesPanel,
+            query: raw_query,
+            limit: MAX_FILES,
+            include_ignored,
+            is_changed: |path| {
+                hot_changes.is_some_and(|map| map.contains_key(path))
+                    || cached_git_status.is_some_and(|cached| cached.contains_changed_path(path))
+            },
+            cancelled,
+        },
+    );
+    if outcome.cancelled {
+        return Err(ApiError::new(503, "工作区文件检索已取消，请稍后重试"));
+    }
+    let effective_ignored = include_ignored || outcome.auto_included_ignored;
+    // P1-1 修复：`truncated` 仅表达「当前搜索匹配数超过 2000 条展示上限」；
+    // 背景忽略目录（如大体积 temp/）自身的扫描上限通过独立 `indexTruncated` 暴露，绝不在仅命中 1 条文件时误报 2000 项截断。
+    let truncated = outcome.total_matches > MAX_FILES;
+    let index_truncated = snapshot.truncated_for(effective_ignored);
+    let mut files = Vec::with_capacity(outcome.indices.len());
+    for idx in outcome.indices {
+        let entry = &snapshot.entries[idx];
+        let mut item = serde_json::Map::with_capacity(5);
+        item.insert("name".into(), json!(entry.name()));
+        item.insert("path".into(), json!(entry.path()));
+        item.insert(
+            "kind".into(),
+            json!(if entry.is_dir() { "directory" } else { "file" }),
+        );
+        if !entry.is_dir() {
+            item.insert("size".into(), json!(entry.size()));
         }
-        if directories_scanned >= MAX_SEARCH_DIRECTORIES || started.elapsed() >= SEARCH_TIMEOUT {
-            truncated = true;
-            break;
+        if entry.is_ignored() {
+            item.insert("ignored".into(), json!(true));
         }
-        directories_scanned += 1;
-        let directory = root.join(&relative);
-        let entries = match std::fs::read_dir(&directory) {
-            Ok(entries) => entries,
-            Err(_) if relative.as_os_str().is_empty() => {
-                return Err(ApiError::new(404, "项目目录不存在或无法读取"));
-            }
-            Err(_) => continue,
-        };
-        for entry in entries {
-            entries_scanned += 1;
-            if entries_scanned > MAX_SEARCH_ENTRIES || started.elapsed() >= SEARCH_TIMEOUT {
-                truncated = true;
-                break 'search;
-            }
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(_) if relative.as_os_str().is_empty() => {
-                    return Err(ApiError::new(403, "无法读取项目目录"));
-                }
-                Err(_) => continue,
-            };
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            let child = if relative.as_os_str().is_empty() {
-                name.clone()
-            } else {
-                format!("{}/{name}", relative.to_string_lossy().replace('\\', "/"))
-            };
-            if !safe_relative_path(&child) {
-                continue;
-            }
-            let entry_path = entry.path();
-            // 复用 fs_policy::classify_entry 统一归类普通项与符号链接/重解析点，保持与文件树完全同源的安全边界。
-            match classify_entry(root, &entry_path, true) {
-                Ok(EntryTarget::Directory {
-                    canonical: canonical_dir,
-                    is_symlink,
-                }) => {
-                    if is_search_skipped_directory(&name) {
-                        continue;
-                    }
-                    if canonical_dir
-                        .as_ref()
-                        .is_some_and(|canonical| visited_dirs.contains(canonical))
-                    {
-                        continue;
-                    }
-                    if is_symlink {
-                        linked_pending.push((PathBuf::from(&child), canonical_dir));
-                    } else {
-                        regular_pending.push((PathBuf::from(&child), canonical_dir));
-                    }
-                }
-                Ok(EntryTarget::File { size, .. }) => {
-                    if !child.to_ascii_lowercase().contains(&query) {
-                        continue;
-                    }
-                    if files.len() == MAX_FILES {
-                        truncated = true;
-                        break 'search;
-                    }
-                    files.push(json!({
-                        "name": name,
-                        "path": child,
-                        "kind": "file",
-                        "size": size
-                    }));
-                }
-                Ok(EntryTarget::Unsupported) | Err(_) => continue,
-            }
-        }
+        files.push(Value::Object(item));
     }
     Ok(json!({
         "ok": true,
         "root": strip_verbatim_prefix(root, false).to_string_lossy().replace('\\', "/"),
         "path": "",
-        "query": query,
+        "query": query_display,
         "files": files,
-        "truncated": truncated
+        "truncated": truncated,
+        "indexTruncated": index_truncated,
+        "includeIgnored": include_ignored,
+        "autoIncludedIgnored": outcome.auto_included_ignored,
+        "ignoredMatchCount": outcome.ignored_match_count,
     }))
-}
-
-fn is_search_skipped_directory(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        ".git"
-            | "node_modules"
-            | ".pnpm"
-            | "target"
-            | "dist"
-            | "build"
-            | "temp"
-            | "test-results"
-            | ".idea"
-    )
 }
 
 fn project_file_content(root: &Path, path: &str) -> Result<Value, ApiError> {

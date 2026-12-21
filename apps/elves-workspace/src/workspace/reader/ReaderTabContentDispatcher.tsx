@@ -1,8 +1,14 @@
 import { cn } from "@elves/ui";
 import { type MouseEvent, type ReactNode, useLayoutEffect, useRef } from "react";
 import type { DiffSelectionQuotePayload } from "../../engines/diff";
-import { type ReaderTargetIdentity, peekWorkspaceProjectSearchCache, searchWorkspaceProjectFiles } from "../runtime/readerController";
+import {
+  type ReaderTargetIdentity,
+  loadWorkspaceDirectoryChildren,
+  peekWorkspaceProjectSearchCache,
+  searchWorkspaceProjectFiles,
+} from "../runtime/readerController";
 import { ChangesListView, DiffDetailView, FileDetailView, FilesTreeView, HtmlPreviewView, type ReaderCodeQuotePayload } from "./ReaderContentViews";
+import { revealPathInFilesTab } from "./ReaderListViewsParts";
 import { hasDiffWrapPreference, readDiffWrapPreference, writeDiffWrapPreference } from "./changesModels";
 import {
   type LauncherActionId,
@@ -190,10 +196,15 @@ export function ReaderTabContentDispatcher({
           hideDetailHeader={hideDetailHeader}
           allowHtmlPreview={allowHtmlPreview}
           onFilterChange={query => store.getState().updateTab(tab.id, { filterQuery: query }, scopeKey)}
+          onToggleIncludeIgnored={next => store.getState().updateTab(tab.id, { includeIgnored: next }, scopeKey)}
+          onRevealInTree={(targetPath, isDirectory) =>
+            revealPathInFilesTab({ store, scopeKey, tab, targetPath, isDirectory, loadDirChildren: loadWorkspaceDirectoryChildren })
+          }
+          onConsumeRevealTarget={() => store.getState().updateTab(tab.id, { revealTargetPath: null }, scopeKey)}
           // 按 6072e9be6 恢复（LP-0766）：旧位置 assets/harness/session-files.js:1766-1815,2367-2382，
-          // 接入后端 POST /api/workspace/files 全项目递归搜索与同 root 缓存命中。
-          onSearchFiles={hasFilesLoader ? (query, signal) => searchWorkspaceProjectFiles(searchTarget, query, signal) : undefined}
-          peekCachedSearch={hasFilesLoader ? query => peekWorkspaceProjectSearchCache(searchTarget, query, tab.filesMeta?.root) : undefined}
+          // 接入后端 POST /api/workspace/files 统一索引搜索、同 root 缓存命中与忽略层开关。
+          onSearchFiles={hasFilesLoader ? (query, signal, opts) => searchWorkspaceProjectFiles(searchTarget, query, signal, opts) : undefined}
+          peekCachedSearch={hasFilesLoader ? (query, opts) => peekWorkspaceProjectSearchCache(searchTarget, query, tab.filesMeta?.root, opts) : undefined}
           onToggleDir={dirPath => onToggleDir(scopeKey, tab, dirPath)}
           onOpenFile={(filePath, line, preferSource) =>
             onOpenFile(scopeKey, filePath, line, { ...inheritedSource, ...(preferSource ? { preferSource: true } : {}) })

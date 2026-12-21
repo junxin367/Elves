@@ -1,20 +1,15 @@
 import { Badge, Button, FileIcon, Icon, SearchInput, Spinner, cn } from "@elves/ui";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { type MouseEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import {
-  type FlattenedFileTreeRow,
-  type ProjectFileSearchDriver,
-  type ProjectFileSearchState,
-  type WorkspaceRowContextGestureController,
-  createProjectFileSearchDriver,
-  flattenVisibleFileTree,
-} from "../runtime/readerController";
+import { type FlattenedFileTreeRow, type WorkspaceRowContextGestureController, flattenVisibleFileTree } from "../runtime/readerController";
 import {
   ChangesListEmptyOrErrorState,
   ChangesSectionItemButton,
+  FilesSearchIgnoredToggle,
   FilesTreeCacheErrorBanner,
   FilesTreeEmptyOrErrorState,
   FilesTreeHtmlQuickActions,
+  useFilesTreeSearchController,
   useRestoredScrollTop,
   useWorkspaceRowGesture,
 } from "./ReaderListViewsParts";
@@ -32,7 +27,6 @@ import {
   buildChangesGroupKey,
   displayWorkspaceName,
   displayWorkspacePath,
-  filterFileTree,
   formatChangesSummaryLine,
   formatFileEntryMetaLabel,
   formatGitBranchLabel,
@@ -148,10 +142,15 @@ export interface FilesTreeViewProps {
   hideDetailHeader?: boolean;
   allowHtmlPreview?: boolean;
   onFilterChange: (query: string) => void;
-  /** 按 6072e9be6 恢复（LP-0766）：全项目后端递归搜索回调（POST /api/workspace/files 带 query）。 */
-  onSearchFiles?: (query: string, signal: AbortSignal) => Promise<ReaderFilesPayload | null>;
+  /** 切换文件搜索是否包含 .gitignore 忽略层条目 */
+  onToggleIncludeIgnored?: (nextIncludeIgnored: boolean) => void;
+  /** 从搜索结果点击目录或执行「在文件树中定位」时退出筛选、展开祖先目录并滚动高亮目标行 */
+  onRevealInTree?: (targetPath: string, isDirectory: boolean) => void;
+  onConsumeRevealTarget?: () => void;
+  /** 按 6072e9be6 恢复（LP-0766）：全项目后端统一索引搜索回调（POST /api/workspace/files 带 query 与可选 includeIgnored）。 */
+  onSearchFiles?: (query: string, signal: AbortSignal, opts?: { readonly includeIgnored?: boolean }) => Promise<ReaderFilesPayload | null>;
   /** 按 6072e9be6 恢复（LP-0766）：同 root 命中本地搜索缓存，用于防抖后瞬时回填。 */
-  peekCachedSearch?: (query: string) => ReaderFilesPayload | null;
+  peekCachedSearch?: (query: string, opts?: { readonly includeIgnored?: boolean }) => ReaderFilesPayload | null;
   onToggleDir: (dirPath: string) => void;
   onOpenFile: (path: string, line?: number | null, preferSource?: boolean) => void;
   onOpenHtmlPreview: (path: string) => void;
@@ -185,12 +184,27 @@ interface FilesTreeRowProps {
   readonly virtualIndex: number;
   readonly measureElement: (node: HTMLElement | null) => void;
   readonly allowHtmlPreview: boolean;
+  readonly isSearchMatchRow: boolean;
+  readonly isSelectedRow: boolean;
   readonly tab: ReaderTab;
   readonly rowGesture: WorkspaceRowContextGestureController;
   readonly actions: FilesTreeRowActions;
+  readonly onRevealInSearch?: (targetPath: string, isDirectory: boolean) => void;
 }
 
-function FilesTreeRow({ flatRow, virtualStart, virtualIndex, measureElement, allowHtmlPreview, tab, rowGesture, actions }: FilesTreeRowProps) {
+function FilesTreeRow({
+  flatRow,
+  virtualStart,
+  virtualIndex,
+  measureElement,
+  allowHtmlPreview,
+  isSearchMatchRow,
+  isSelectedRow,
+  tab,
+  rowGesture,
+  actions,
+  onRevealInSearch,
+}: FilesTreeRowProps) {
   const { entry: node, normalizedPath, depth, expanded, rowKind, statusKind, statusText } = flatRow;
   const depthIndentStyle = depth > 0 ? { paddingLeft: `${6 + depth * 18}px` } : undefined;
   // 按 6072e9be6 恢复（LP-0767）：旧位置 assets/harness/session-files.js:1733-1739,1758-1760，渲染子目录懒加载与失败状态行。
@@ -219,20 +233,23 @@ function FilesTreeRow({ flatRow, virtualStart, virtualIndex, measureElement, all
     );
   }
   const rowTitle = displayWorkspacePath(normalizedPath);
+  const parentDir = isSearchMatchRow ? getParentDirectoryPath(normalizedPath) : "";
   const ctxTarget = {
     kind: node.isDirectory ? "directory" : "file",
     path: normalizedPath,
     absolutePath: node.absolutePath,
     sourceThreadId: tab.sourceThreadId,
     sourceProjectId: tab.sourceProjectId,
+    ...(isSearchMatchRow ? { revealTabId: tab.id } : {}),
     ...(typeof node.size === "number" ? { size: node.size } : {}),
   } as ReaderFileContextTarget;
   // 用户要求：超过 4 MiB 的 HTML 不走隔离预览租约，文件树点击直接以分块源码滚动加载打开。
   const htmlCapable =
     !node.isDirectory && allowHtmlPreview && isHtmlFilePath(normalizedPath) && !(typeof node.size === "number" && node.size > HTML_PREVIEW_MAX_BYTES);
   const isUnsupported = !node.isDirectory && node.kind === "unsupported";
+  const fadeTrailingClass = htmlCapable ? "transition-opacity duration-150 group-hover:opacity-0 group-focus-within:opacity-0" : undefined;
 
-  // 用户要求文件树中的文件与目录右键/手机长按均使用工作区上下文菜单（目录开放「引用此目录到输入框」与路径复制，不含纯文件打开项）；不支持项保持原交互。（LP-0767 按 6072e9be6 恢复）
+  // 用户要求文件树中的文件与目录右键/手机长按均使用工作区上下文菜单（目录开放「引用此目录到输入框」与路径复制，搜索态额外开放「在文件树中定位」）。
   return (
     <div
       role="none"
@@ -246,20 +263,26 @@ function FilesTreeRow({ flatRow, virtualStart, virtualIndex, measureElement, all
         role="treeitem"
         aria-level={depth + 1}
         aria-expanded={node.isDirectory ? expanded : undefined}
-        aria-selected={false}
+        aria-selected={isSelectedRow}
         disabled={isUnsupported}
         title={rowTitle}
         data-path={normalizedPath}
         data-depth={depth}
+        data-ignored={node.ignored ? "true" : undefined}
         onClick={event => {
           if (rowGesture.shouldSuppressClick(ctxTarget)) {
             event.preventDefault();
             event.stopPropagation();
             return;
           }
-          if (node.isDirectory) actions.onToggleDir(normalizedPath);
-          else if (htmlCapable) actions.onOpenHtmlPreview(normalizedPath);
-          else actions.onOpenFile(normalizedPath, null, isHtmlFilePath(normalizedPath));
+          if (node.isDirectory) {
+            if (isSearchMatchRow && onRevealInSearch) onRevealInSearch(normalizedPath, true);
+            else actions.onToggleDir(normalizedPath);
+          } else if (htmlCapable) {
+            actions.onOpenHtmlPreview(normalizedPath);
+          } else {
+            actions.onOpenFile(normalizedPath, null, isHtmlFilePath(normalizedPath));
+          }
         }}
         onContextMenu={isUnsupported ? undefined : event => rowGesture.onContextMenu(event, ctxTarget)}
         onKeyDown={isUnsupported ? undefined : event => rowGesture.onKeyDown(event, ctxTarget)}
@@ -280,6 +303,8 @@ function FilesTreeRow({ flatRow, virtualStart, virtualIndex, measureElement, all
         className={cn(
           FILE_TREE_ROW_BUTTON_BASE_CLASS,
           isUnsupported ? "cursor-not-allowed opacity-[0.58]" : "cursor-pointer hover:bg-hover",
+          isSelectedRow && "bg-hover",
+          node.ignored && !isUnsupported && "opacity-75",
           htmlCapable && "group-hover:bg-hover",
         )}
       >
@@ -289,7 +314,7 @@ function FilesTreeRow({ flatRow, virtualStart, virtualIndex, measureElement, all
           data-expanded={node.isDirectory ? String(expanded) : undefined}
           className="session-files-twist inline-flex h-4 w-3 shrink-0 items-center justify-center text-muted"
         >
-          {node.isDirectory ? (
+          {node.isDirectory && !isSearchMatchRow ? (
             <Icon
               name="chevronRight"
               size={12}
@@ -309,13 +334,25 @@ function FilesTreeRow({ flatRow, virtualStart, virtualIndex, measureElement, all
         >
           {node.isDirectory ? <FileIcon folder expanded={expanded} /> : <FileIcon path={normalizedPath} />}
         </span>
-        <span className="session-tools-file-copy flex min-w-0 flex-1 flex-col">
-          <strong className="session-tools-file-name truncate font-medium">{displayWorkspaceName(node.name || normalizedPath)}</strong>
+        <span className="session-tools-file-copy flex min-w-0 flex-1 items-baseline gap-1.5 overflow-hidden">
+          <strong className={cn("session-tools-file-name truncate font-medium", parentDir ? "max-w-[68%] shrink-0" : "max-w-full")}>
+            {displayWorkspaceName(node.name || normalizedPath)}
+          </strong>
+          {parentDir ? (
+            <span data-file-parent-hint="true" className="min-w-[2.5em] flex-1 truncate text-[0.75rem] leading-none text-muted">
+              {displayWorkspacePath(parentDir)}
+            </span>
+          ) : null}
         </span>
-        <FileEntryTrailingMeta
-          entry={node}
-          className={htmlCapable ? "transition-opacity duration-150 group-hover:opacity-0 group-focus-within:opacity-0" : undefined}
-        />
+        {isSearchMatchRow && node.ignored ? (
+          <span
+            data-file-ignored-badge="true"
+            className={cn("shrink-0 rounded-[3px] border border-line/80 bg-side px-1 py-0 text-[0.67857rem] leading-[1.35] text-muted", fadeTrailingClass)}
+          >
+            已忽略
+          </span>
+        ) : null}
+        <FileEntryTrailingMeta entry={node} className={fadeTrailingClass} />
       </button>
       {htmlCapable ? (
         <FilesTreeHtmlQuickActions
@@ -335,6 +372,9 @@ export function FilesTreeView({
   // 按 6072e9be6 恢复（LP-0347）：旧位置 assets/harness/session-files.js:1191，默认关闭 HTML 隔离预览。
   allowHtmlPreview = false,
   onFilterChange,
+  onToggleIncludeIgnored,
+  onRevealInTree,
+  onConsumeRevealTarget,
   onSearchFiles,
   peekCachedSearch,
   onToggleDir,
@@ -358,21 +398,35 @@ export function FilesTreeView({
     onItemImmediatePrefetch,
     onItemHoverCancel,
   });
-  const [searchState, setSearchState] = useState<ProjectFileSearchState>({ searching: false, matches: null, truncated: false, error: null });
-  const [dirLoadTick, setDirLoadTick] = useState(0);
-  const searchDriverRef = useRef<ProjectFileSearchDriver | null>(null);
-  if (!searchDriverRef.current) searchDriverRef.current = createProjectFileSearchDriver(setSearchState);
-
-  useEffect(() => () => searchDriverRef.current?.cancel(), [tab.id]);
-  useEffect(() => searchDriverRef.current?.subscribeDirLoadState(tab.scopeKey, tab.id, () => setDirLoadTick(n => n + 1)), [tab.id, tab.scopeKey]);
-
-  const handleFilterInputChange = useCallback(
-    (nextQuery: string) => {
-      onFilterChange(nextQuery);
-      searchDriverRef.current?.updateQuery(nextQuery, { onSearchFiles, peekCachedSearch });
-    },
-    [onFilterChange, onSearchFiles, peekCachedSearch],
-  );
+  const {
+    searchDriverRef,
+    searchState,
+    effectiveIncludeIgnored,
+    highlightedPath,
+    isFiltering,
+    usingRemoteMatches,
+    flatRows,
+    clampedSearchIndex,
+    handleFilterInputChange,
+    handleToggleIgnored,
+    handleRevealInSearch,
+    consumePendingReveal,
+    handleSearchKeyDown,
+  } = useFilesTreeSearchController({
+    tab,
+    allowHtmlPreview,
+    scrollRef,
+    onFilterChange,
+    onToggleIncludeIgnored,
+    onRevealInTree,
+    onConsumeRevealTarget,
+    onSearchFiles,
+    peekCachedSearch,
+    onToggleDir,
+    onOpenFile,
+    onOpenHtmlPreview,
+    onLoadDirChildren,
+  });
 
   const entries = tab.filesData ?? [];
   const filesSubPath = tab.filesMeta?.path ?? tab.path;
@@ -382,35 +436,6 @@ export function FilesTreeView({
       ? `${tab.filesMeta.root}/${filesSubPath}`
       : tab.filesMeta.root
     : filesSubPath || "当前会话工作目录";
-  const filteredEntries = useMemo(() => filterFileTree(entries, tab.filterQuery), [entries, tab.filterQuery]);
-  const expandedSet = useMemo(() => new Set(tab.expandedDirs), [tab.expandedDirs]);
-  const isFiltering = tab.filterQuery.trim().length > 0;
-  const usingRemoteMatches = isFiltering && searchState.matches !== null;
-  const dirLoadState = useMemo(
-    () => searchDriverRef.current?.getDirLoadState(tab.scopeKey, tab.id) ?? { pending: new Set<string>(), errors: {} },
-    [dirLoadTick, tab.id, tab.scopeKey],
-  );
-  const flatRows = useMemo<ReadonlyArray<FlattenedFileTreeRow>>(
-    () =>
-      usingRemoteMatches
-        ? (searchState.matches ?? []).map(entry => ({ entry, normalizedPath: normalizeReaderPath(entry.path), depth: 0, expanded: false }))
-        : flattenVisibleFileTree(filteredEntries, expandedSet, isFiltering, {
-            pendingDirs: dirLoadState.pending,
-            dirErrors: dirLoadState.errors,
-            showUnloadedPlaceholder: true,
-          }),
-    [dirLoadState.errors, dirLoadState.pending, expandedSet, filteredEntries, isFiltering, searchState.matches, usingRemoteMatches],
-  );
-  useEffect(() => {
-    if (isFiltering || usingRemoteMatches) return;
-    for (const row of flatRows) {
-      if (row.rowKind !== "status" || row.statusKind !== "loading") continue;
-      const dirPath = normalizeReaderPath(row.entry.path);
-      if (!dirPath || dirLoadState.pending.has(dirPath) || dirLoadState.errors[dirPath]) continue;
-      if (onLoadDirChildren) void onLoadDirChildren(dirPath);
-      else void searchDriverRef.current?.loadDirChildren(tab, dirPath);
-    }
-  }, [dirLoadState.errors, dirLoadState.pending, flatRows, isFiltering, onLoadDirChildren, tab, usingRemoteMatches]);
 
   const treeVirtualizer = useVirtualizer({
     count: flatRows.length,
@@ -419,6 +444,15 @@ export function FilesTreeView({
     getItemKey: idx => flatRows[idx]?.normalizedPath ?? idx,
     overscan: 12,
   });
+
+  useEffect(() => {
+    consumePendingReveal((idx, opts) => treeVirtualizer.scrollToIndex(idx, opts));
+  }, [consumePendingReveal, treeVirtualizer]);
+
+  const handleSearchInputKeyDown = useCallback(
+    (event: Parameters<typeof handleSearchKeyDown>[0]) => handleSearchKeyDown(event, (idx, opts) => treeVirtualizer.scrollToIndex(idx, opts)),
+    [handleSearchKeyDown, treeVirtualizer],
+  );
 
   const virtualTreeRows = treeVirtualizer.getVirtualItems();
   const showTree = (entries.length > 0 || usingRemoteMatches) && flatRows.length > 0;
@@ -469,6 +503,7 @@ export function FilesTreeView({
             aria-label="搜索项目文件"
             clearLabel="清除项目文件搜索"
             onValueChange={handleFilterInputChange}
+            onKeyDown={handleSearchInputKeyDown}
             className="session-tools-file-search-control session-files-search-host min-w-0 flex-1 bg-side text-[length:var(--control-font-size-sm,12px)] leading-[1.4]"
             inputClassName="session-tools-file-search"
           />
@@ -505,7 +540,17 @@ export function FilesTreeView({
             搜索或切换目录时文件树顶边坐标 0px 跳动，且不再在搜索框与列表间插入“正在搜索项目文件…”。 */}
         <div className="flex h-7 min-h-7 shrink-0 items-center justify-between gap-2 border-b border-line bg-side/40 px-3 text-[0.78571rem] text-muted">
           <span className="min-w-0 truncate">{tab.sourceProjectId ? `项目 ${tab.sourceProjectId}` : "当前工作区"}</span>
-          <span className={cn("shrink-0 tabular-nums", searchState.error && "text-danger-text")}>{metaRightText}</span>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {isFiltering && (usingRemoteMatches || effectiveIncludeIgnored) ? (
+              <FilesSearchIgnoredToggle
+                includeIgnored={effectiveIncludeIgnored}
+                autoIncludedIgnored={!searchState.error && searchState.autoIncludedIgnored === true}
+                ignoredMatchCount={searchState.error ? 0 : (searchState.ignoredMatchCount ?? 0)}
+                onToggle={handleToggleIgnored}
+              />
+            ) : null}
+            <span className={cn("shrink-0 tabular-nums", searchState.error && "text-danger-text")}>{metaRightText}</span>
+          </div>
         </div>
 
         {/* 按 6072e9be6 恢复（LP-0763）：旧位置 assets/harness/session-files.js:1613-1623，
@@ -538,6 +583,9 @@ export function FilesTreeView({
               {virtualTreeRows.map(virtualRow => {
                 const flatRow = flatRows[virtualRow.index];
                 if (!flatRow) return null;
+                const isSelectedRow = isFiltering
+                  ? virtualRow.index === clampedSearchIndex
+                  : Boolean(highlightedPath && flatRow.rowKind !== "status" && flatRow.normalizedPath === highlightedPath);
                 return (
                   <FilesTreeRow
                     key={virtualRow.key}
@@ -546,9 +594,12 @@ export function FilesTreeView({
                     virtualIndex={virtualRow.index}
                     measureElement={treeVirtualizer.measureElement}
                     allowHtmlPreview={allowHtmlPreview}
+                    isSearchMatchRow={usingRemoteMatches}
+                    isSelectedRow={isSelectedRow}
                     tab={tab}
                     rowGesture={rowGesture}
                     actions={rowActions}
+                    onRevealInSearch={handleRevealInSearch}
                   />
                 );
               })}
@@ -667,14 +718,14 @@ function ChangesRepoGroupSection({
                   onClick={() => onToggleSection(secKey)}
                   className={cn(
                     "elves-focus-ring flex h-8 w-full items-center justify-between gap-2 border-0 bg-side/50 px-3 text-left",
-                    "text-[0.85714rem] font-semibold text-fg-secondary cursor-pointer hover:bg-hover",
+                    "text-[0.78571rem] font-medium text-fg-secondary cursor-pointer hover:bg-hover",
                   )}
                 >
                   <span className="flex min-w-0 items-center gap-1.5">
                     <Icon name={isSecCollapsed ? "chevronRight" : "chevronDown"} size={14} className="text-muted" />
                     <span className="truncate">{group.label}</span>
                   </span>
-                  <Badge variant="neutral" size="sm">
+                  <Badge variant="neutral" size="sm" className="h-[18px] text-[0.71429rem]">
                     {group.items.length}
                   </Badge>
                 </button>
@@ -836,7 +887,10 @@ export function ChangesListView({
             仅保留仓库与变更数量汇总行，彻底移除搜索框下方顶部红框告警区（失败/截断由仓库分组内「分支不可用」/报错/「此仓库仅显示部分变更。」承载，
             无仓库由空状态卡片承载，Harness 断连由全局连接状态体现，刷新失败静默保留旧列表，无缓存失败由正文居中错误卡片兜底）。 */}
         {changesSummaryText ? (
-          <p role="status" className="session-tools-status m-0 shrink-0 whitespace-pre-line px-[14px] py-2 text-[0.78571rem] leading-[1.7] text-fg-secondary">
+          <p
+            role="status"
+            className="session-tools-status m-0 shrink-0 whitespace-pre-line px-[14px] py-2 text-left text-[0.78571rem] leading-[1.7] text-fg-secondary"
+          >
             {changesSummaryText}
           </p>
         ) : null}

@@ -544,24 +544,82 @@ export function filterSlashAutocompleteItems(
   return { skills: rank("skill"), commands: rank("command") };
 }
 
-/** 过滤并排序 `@` 工作区文件候选项（优先文件名精确/前缀命中，再回退路径包含；对齐旧版 60 条上限）。 */
+function subsequenceMentionFuzzyBonus(origPath: string, lowerPath: string, queryLower: string): number {
+  if (!queryLower) return 0;
+  let qi = 0;
+  let prevMatched = false;
+  let prevSep = true;
+  let bonus = 0;
+  const sameLen = origPath.length === lowerPath.length;
+  for (let i = 0; i < lowerPath.length; i += 1) {
+    const ch = lowerPath[i];
+    const prevCode = i > 0 ? origPath.charCodeAt(i - 1) : 0;
+    const currCode = origPath.charCodeAt(i);
+    const isCamel = sameLen && i > 0 && prevCode >= 97 && prevCode <= 122 && currCode >= 65 && currCode <= 90;
+    if (ch === queryLower[qi]) {
+      if (prevMatched) bonus += 12;
+      if (prevSep || isCamel) bonus += 18;
+      prevMatched = true;
+      qi += 1;
+      if (qi === queryLower.length) return 100 + Math.min(350, bonus);
+    } else {
+      prevMatched = false;
+    }
+    prevSep = ch === "/" || ch === "-" || ch === "_" || ch === ".";
+  }
+  return 0;
+}
+
+function scoreSingleMentionToken(orig: string, norm: string, origBase: string, base: string, token: string): number {
+  if (base === token || norm === token) return 5000;
+  if (base.startsWith(token)) return 4000 - Math.min(500, base.length);
+  if (norm.startsWith(token)) return 3000 - Math.min(500, norm.length);
+  if (base.includes(token)) return 2000 - Math.min(500, base.indexOf(token));
+  if (norm.includes(token)) return 1000 - Math.min(500, norm.indexOf(token));
+  const baseFuzzy = subsequenceMentionFuzzyBonus(origBase, base, token);
+  return baseFuzzy > 0 ? 500 + baseFuzzy : subsequenceMentionFuzzyBonus(orig, norm, token);
+}
+
+/**
+ * 过滤并排序 `@` 工作区文件候选项：
+ * 与后端 `WorkspaceIndexService` 打分模型对齐（精确 > 前缀 > 子串 > 驼峰/多段路径子序列模糊，并支持 `@"reader views"` 多词分词检索，
+ * 同分保留后端 Git 变更与浅层顺序，上限 60 条），杜绝后端已命中的模糊缩写或多词查询被前端二次字面过滤误杀（P1-2）。
+ */
 export function filterFileMentionCandidates(files: readonly WorkspaceFileCandidate[], rawQuery: string, limit = 60): WorkspaceFileCandidate[] {
-  const q = rawQuery.trim().toLowerCase();
+  const normalized = rawQuery.trim().replaceAll("\\", "/");
+  const cleaned = (normalized.startsWith("./") && normalized.length > 2 ? normalized.slice(2) : normalized).replace(/^\/+|\/+$/g, "");
+  const q = cleaned.toLowerCase();
   if (!q) return files.slice(0, limit);
+  const tokens = q.split(/\s+/).filter(Boolean);
   return files
-    .map(file => {
-      const norm = file.path.toLowerCase();
-      const base = norm.split("/").at(-1) ?? norm;
+    .map((file, order) => {
+      const orig = file.path.replaceAll("\\", "/");
+      const norm = orig.toLowerCase();
+      const slashIdx = norm.lastIndexOf("/");
+      const base = slashIdx >= 0 ? norm.slice(slashIdx + 1) : norm;
+      const origBase = slashIdx >= 0 && orig.length === norm.length ? orig.slice(slashIdx + 1) : base;
       let score = 0;
-      if (base === q) score = 5000;
-      else if (base.startsWith(q)) score = 4000 - base.length;
-      else if (norm.startsWith(q)) score = 3000 - norm.length;
-      else if (base.includes(q)) score = 2000 - base.indexOf(q);
-      else if (norm.includes(q)) score = 1000 - norm.indexOf(q);
-      return { file, score };
+      if (tokens.length <= 1) {
+        score = scoreSingleMentionToken(orig, norm, origBase, base, tokens[0] ?? q);
+      } else {
+        let sum = 0;
+        let maxTokenScore = 0;
+        let allMatched = true;
+        for (const token of tokens) {
+          const tokenScore = scoreSingleMentionToken(orig, norm, origBase, base, token);
+          if (tokenScore <= 0) {
+            allMatched = false;
+            break;
+          }
+          sum += tokenScore;
+          if (tokenScore > maxTokenScore) maxTokenScore = tokenScore;
+        }
+        score = allMatched ? Math.trunc((maxTokenScore + sum / tokens.length) / 2) : 0;
+      }
+      return { file, order, score };
     })
     .filter(entry => entry.score > 0)
-    .sort((a, b) => b.score - a.score)
+    .sort((a, b) => b.score - a.score || a.order - b.order)
     .slice(0, limit)
     .map(entry => entry.file);
 }

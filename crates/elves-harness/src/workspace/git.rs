@@ -272,21 +272,11 @@ impl WorkspaceRepositories {
                     continue;
                 };
                 // 用户要求变更页不把 .claude/、.agents/ 内的 worktree 识别为额外仓库。
-                // 这里只停止子仓库发现，主仓库中这些目录的普通文件仍由 Git 正常计算变更。
-                if is_search_skipped_directory(&name)
+                // 这里只停止子仓库发现，主仓库中这些目录的普通文件仍由 Git 正常计算变更；
+                // 其余依赖与构建产物目录统一委托 `index_service::is_background_watch_excluded_directory`。
+                if super::index_service::is_background_watch_excluded_directory(&name)
                     || name.eq_ignore_ascii_case(".claude")
                     || name.eq_ignore_ascii_case(".agents")
-                    || matches!(
-                        name.as_str(),
-                        ".venv"
-                            | "venv"
-                            | "__pycache__"
-                            | ".gradle"
-                            | ".next"
-                            | "coverage"
-                            | "out"
-                            | "tmp"
-                    )
                 {
                     continue;
                 }
@@ -299,8 +289,8 @@ impl WorkspaceRepositories {
                     truncated = true;
                     continue;
                 }
-                // Windows 目录联接不一定被 file_type 标为 symlink，额外按重解析属性阻断。
-                match std::fs::symlink_metadata(entry.path()) {
+                // Windows 下 entry.metadata() 直接复用 FindNextFileW 缓存（零系统调用）并阻断 NTFS 目录联接。
+                match entry.metadata() {
                     Ok(metadata) if !elves_core::is_link_metadata(&metadata) => {
                         pending.push_back(child)
                     }

@@ -17,6 +17,7 @@ import { MobileReaderOverlay } from "./MobileReaderOverlay";
 import { HtmlPreviewView, type ReaderCodeQuotePayload } from "./ReaderContentViews";
 import { type LauncherActionId, LauncherTabView, type ReaderSessionSlotContext, SessionSlotView } from "./ReaderExtensionViews";
 import { ReaderFileContextMenu, useOpenInAppsPrefetch } from "./ReaderFileContextMenu";
+import { revealPathInFilesTab } from "./ReaderListViewsParts";
 import { ReaderTabBar } from "./ReaderTabBar";
 import { HtmlPreviewKeepAliveLayer, KeepAliveContentTabSlot, ReaderTabContentDispatcher } from "./ReaderTabContentDispatcher";
 import {
@@ -882,6 +883,19 @@ export function WorkspaceReader({
         onOpenInApp={onOpenInApp}
         onRetryOpenInApps={target => openInPrefetch.loadNow(target, { force: true })}
         onRevealInFolder={onRevealInFolder}
+        onRevealInTree={target => {
+          if (!activeScopeKey || !target.revealTabId) return;
+          const targetTab = store.getState().sessions[activeScopeKey]?.tabs.find(t => t.id === target.revealTabId);
+          if (!targetTab || targetTab.kind !== "files") return;
+          revealPathInFilesTab({
+            store,
+            scopeKey: activeScopeKey,
+            tab: targetTab,
+            targetPath: target.path,
+            isDirectory: target.kind === "directory",
+            loadDirChildren: loadWorkspaceDirectoryChildren,
+          });
+        }}
         // 按 6072e9be6 恢复（LP-0611）：透传移动端全屏覆盖态标记，确保手机文件/变更整页插入行内 @path 时不抢焦并弹出「已插入 @...」轻提示。
         onQuoteTarget={onQuoteFileTarget ? target => onQuoteFileTarget({ ...target, inMobileFullScreen: isMobileScreenOpen }) : undefined}
         onCopyText={onCopyText}

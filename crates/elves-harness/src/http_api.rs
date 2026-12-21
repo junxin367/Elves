@@ -1616,6 +1616,7 @@ pub(super) fn workspace_identity(payload: &Value) -> Result<Value, ApiError> {
                 | "section"
                 | "ifRevision"
                 | "query"
+                | "includeIgnored"
                 | "allRepositories"
                 | "repository"
                 | "live"

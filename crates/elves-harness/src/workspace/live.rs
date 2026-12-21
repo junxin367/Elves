@@ -92,11 +92,17 @@ fn now() -> u64 {
 }
 
 impl Registry {
-    /// 读取工作区实时变更监听器的当前 generation（纯内存非阻塞，不触发新建监听），
-    /// 供 `@` 文件检索索引缓存感知文件变更并立即失效。
-    pub(super) async fn current_generation(&self, root: &Path) -> Option<u64> {
+    /// 读取工作区监听器的目录拓扑版本与就绪标记（纯内存非阻塞），供统一 `WorkspaceIndexService` 判断快照新鲜度。
+    pub(super) async fn current_topology(
+        &self,
+        root: &Path,
+    ) -> Option<super::index_service::WorkspaceWatchTopology> {
         let entry = self.inner.entries.lock().await.get(root).cloned()?;
-        Some(entry.generation.load(Ordering::Acquire))
+        Some(super::index_service::WorkspaceWatchTopology {
+            topology_version: entry.topology.load(Ordering::Acquire),
+            generation: entry.generation.load(Ordering::Acquire),
+            watch_ready: entry.watch_ready.load(Ordering::Acquire),
+        })
     }
 
     /// 尝试零阻塞复用变更页热缓存中的 Git 变更路径及状态映射；未命中或正持锁刷新时返回 `None`，
@@ -318,6 +324,14 @@ impl Entry {
         if topology {
             self.watch_dirty.store(true, Ordering::Release);
             self.topology.fetch_add(1, Ordering::AcqRel);
+            if let Some(controller) = self.controller.upgrade() {
+                controller.workspace.path_index().mark_dirty(&self.root);
+            }
+        } else if let Some(controller) = self.controller.upgrade() {
+            controller
+                .workspace
+                .path_index()
+                .mark_git_status_dirty(&self.root);
         }
         self.generation.fetch_add(1, Ordering::AcqRel);
         // 通知只含随机监听 ID，不广播目录、文件名或所属会话；300ms 合并写入风暴。
@@ -362,10 +376,18 @@ impl Entry {
                                     .iter()
                                     .any(|path| relevant_path(&entry.root, path))
                             {
-                                entry.changed(!matches!(
-                                    event.kind,
-                                    EventKind::Modify(notify::event::ModifyKind::Data(_))
-                                ));
+                                let ignore_rule_edited = event.paths.iter().any(|path| {
+                                    path.file_name().is_some_and(|name| {
+                                        name == ".gitignore" || name == "exclude"
+                                    })
+                                });
+                                entry.changed(
+                                    ignore_rule_edited
+                                        || !matches!(
+                                            event.kind,
+                                            EventKind::Modify(notify::event::ModifyKind::Data(_))
+                                        ),
+                                );
                             }
                         }
                         Err(_) => {
@@ -430,13 +452,9 @@ fn relevant_path(root: &Path, path: &Path) -> bool {
             )
         });
     }
-    !parts.iter().any(|part| {
-        is_search_skipped_directory(part)
-            || matches!(
-                part.as_ref(),
-                ".venv" | "venv" | "__pycache__" | ".gradle" | ".next" | "coverage" | "out" | "tmp"
-            )
-    })
+    !parts
+        .iter()
+        .any(|part| super::index_service::is_background_watch_excluded_directory(part))
 }
 
 fn watch_paths(root: &Path) -> (Vec<(PathBuf, RecursiveMode)>, bool) {

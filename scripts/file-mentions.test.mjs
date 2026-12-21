@@ -644,6 +644,29 @@ test("[行内 @文件提及] @ 候选弹窗菜单项禁用 hover 提示（移除
   assert.notEqual(optId0, optId1, "相邻候选的 ARIA option id 必须唯一");
   assert.match(optId0, /^ac-main-opt-[A-Za-z0-9_-]+$/, "option id 仅包含合法安全字符");
 
+  // 1b) P1-2 回归：后端返回的驼峰/子序列模糊缩写候选（如 @RLV -> ReaderListViews.tsx）不得被前端二次过滤误杀
+  const fuzzyFiles = filterFileMentionCandidates(
+    [
+      { path: "apps/elves-workspace/src/workspace/reader/ReaderListViews.tsx", isDir: false },
+      { path: "apps/elves-workspace/src/workspace/reader/ReaderListViewsParts.tsx", isDir: false },
+      { path: "docs/other.md", isDir: false },
+    ],
+    "RLV",
+  );
+  assert.equal(fuzzyFiles.length, 2, "@RLV 驼峰模糊缩写必须保留后端命中的 ReaderListViews 候选并剔除无关项");
+  assert.equal(fuzzyFiles[0].path, "apps/elves-workspace/src/workspace/reader/ReaderListViews.tsx");
+
+  const multiWordFiles = filterFileMentionCandidates(
+    [
+      { path: "apps/elves-workspace/src/workspace/reader/ReaderListViews.tsx", isDir: false },
+      { path: "apps/elves-workspace/src/workspace/reader/WorkspaceReader.tsx", isDir: false },
+      { path: "docs/other.md", isDir: false },
+    ],
+    "reader views",
+  );
+  assert.equal(multiWordFiles.length, 1, '@"reader views" 引号内多词查询必须保留同时命中各分词的候选');
+  assert.equal(multiWordFiles[0].path, "apps/elves-workspace/src/workspace/reader/ReaderListViews.tsx");
+
   // 2) 源码与模板契约：@ 候选菜单区禁止 title 属性、保留 aria-label、外层采用 overflow-y-auto（W-33）且不抢焦点
   const filesListBlock = menuSource.slice(menuSource.indexOf('data-role="autocomplete-files-list"'));
   assert.equal(/\btitle=/.test(filesListBlock), false, "@ 文件候选菜单项及其子节点均不得包含 title 属性");

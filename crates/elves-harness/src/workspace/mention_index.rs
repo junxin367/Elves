@@ -2,6 +2,7 @@
 
 use super::*;
 
+#[cfg(test)]
 #[derive(Clone, Debug)]
 pub(super) struct MentionIndexEntry {
     pub(super) path: String,
@@ -14,16 +15,23 @@ pub(super) struct MentionIndexEntry {
 
 #[derive(Clone, Debug)]
 pub(super) struct MentionChangeSet {
-    pub(super) exact: HashMap<String, String>,
+    pub(super) exact: Arc<HashMap<String, String>>,
     /// `--untracked-files=normal` 返回的未跟踪目录前缀（不含尾 `/`），用于标记其下全部文件/目录为新增变更。
-    pub(super) untracked_dirs: Vec<String>,
+    pub(super) untracked_dirs: Arc<Vec<String>>,
 }
 
 impl MentionChangeSet {
     pub(super) fn empty() -> Self {
         Self {
-            exact: HashMap::new(),
-            untracked_dirs: Vec::new(),
+            exact: Arc::new(HashMap::new()),
+            untracked_dirs: Arc::new(Vec::new()),
+        }
+    }
+
+    pub(super) fn from_cached(cached: super::index_service::CachedGitStatusSnapshot) -> Self {
+        Self {
+            exact: cached.exact,
+            untracked_dirs: cached.untracked_dirs,
         }
     }
 
@@ -31,7 +39,7 @@ impl MentionChangeSet {
         if let Some(status) = self.exact.get(path) {
             return Some(status.as_str());
         }
-        for dir in &self.untracked_dirs {
+        for dir in self.untracked_dirs.iter() {
             if path == dir
                 || (path.len() > dir.len()
                     && path.starts_with(dir.as_str())
@@ -44,6 +52,7 @@ impl MentionChangeSet {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug)]
 pub(super) struct MentionIndexSnapshot {
     pub(super) loaded_at: Instant,
@@ -51,16 +60,18 @@ pub(super) struct MentionIndexSnapshot {
     pub(super) watch_generation: Option<u64>,
     pub(super) entries: Arc<Vec<MentionIndexEntry>>,
     pub(super) truncated: bool,
+    #[allow(dead_code)]
     pub(super) changes: Arc<MentionChangeSet>,
 }
 
-/// 工作区 `@` 行内文件/目录检索短 TTL 内存索引缓存：
-/// 最多缓存 8 个工作区根、TTL 9 秒，并绑定 `workspace_changes` generation 变化即时失效。
+/// 保留供历史边界单测直接断言残缺索引不入缓存；生产环境已统一收敛至 `WorkspaceIndexService`。
+#[cfg(test)]
 #[derive(Default)]
 pub(crate) struct MentionIndexCache {
     pub(super) entries: std::sync::Mutex<HashMap<PathBuf, MentionIndexSnapshot>>,
 }
 
+#[cfg(test)]
 impl MentionIndexCache {
     pub(super) fn get(
         &self,
@@ -84,14 +95,14 @@ impl MentionIndexCache {
     pub(super) fn insert(&self, root: PathBuf, snapshot: MentionIndexSnapshot) {
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         map.retain(|_, item| item.loaded_at.elapsed() < MENTION_INDEX_CACHE_TTL);
-        if !map.contains_key(&root) && map.len() >= MAX_MENTION_INDEX_CACHE_ROOTS {
-            if let Some(oldest) = map
+        if !map.contains_key(&root)
+            && map.len() >= MAX_MENTION_INDEX_CACHE_ROOTS
+            && let Some(oldest) = map
                 .iter()
                 .min_by_key(|(_, item)| item.last_used)
                 .map(|(key, _)| key.clone())
-            {
-                map.remove(&oldest);
-            }
+        {
+            map.remove(&oldest);
         }
         map.insert(root, snapshot);
     }
@@ -108,27 +119,15 @@ pub(super) struct MentionSearchItem {
     pub(super) change_status: Option<String>,
 }
 
-pub(super) fn is_mention_skipped_directory(name: &str) -> bool {
-    is_search_skipped_directory(name)
-        || matches!(
-            name.to_ascii_lowercase().as_str(),
-            ".venv" | "venv" | "__pycache__" | ".gradle" | ".next" | "coverage" | "out" | "tmp"
-        )
-}
-
+#[cfg(test)]
 pub(super) fn canonical_within_workspace_no_git(
     canonical_root: &Path,
     canonical_target: &Path,
 ) -> bool {
-    if !canonical_target.starts_with(canonical_root) {
-        return false;
-    }
-    canonical_target
-        .strip_prefix(canonical_root)
-        .ok()
-        .is_some_and(|rel| !path_has_git_component(rel))
+    super::index_service::canonical_within_workspace(canonical_root, canonical_target)
 }
 
+#[cfg(test)]
 pub(super) fn make_mention_entry(path: String, is_dir: bool) -> MentionIndexEntry {
     let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
     let depth = path.bytes().filter(|&b| b == b'/').count();
@@ -144,6 +143,7 @@ pub(super) fn make_mention_entry(path: String, is_dir: bool) -> MentionIndexEntr
     }
 }
 
+#[cfg(test)]
 pub(super) struct MentionIndexBuild {
     pub(super) entries: Vec<MentionIndexEntry>,
     pub(super) limit_truncated: bool,
@@ -151,6 +151,7 @@ pub(super) struct MentionIndexBuild {
     pub(super) cancelled: bool,
 }
 
+#[cfg(test)]
 impl MentionIndexBuild {
     pub(super) fn truncated(&self) -> bool {
         self.limit_truncated || self.timed_out || self.cancelled
@@ -161,9 +162,7 @@ impl MentionIndexBuild {
     }
 }
 
-/// 处理 `git ls-files -z --cached --others --exclude-standard` 字节流：
-/// 严格校验每个条目及父目录位于 `canonical_root` 常规文件/目录边界内（排除 `.git` 与工作区外软链接），
-/// 并在内存中补全父目录条目；显式区分受限上限截断与超时/取消中途退出，防止残缺索引写入缓存。
+#[cfg(test)]
 pub(super) fn index_from_git_ls_files(
     root: &Path,
     bytes: &[u8],
@@ -316,124 +315,31 @@ pub(super) fn index_from_git_ls_files(
     })
 }
 
-/// 非 Git 工作区或 `git ls-files` 失败时的 BFS 扫描兜底：
-/// 跳过 `is_mention_skipped_directory`，上限 15,000 目录 / 80,000 条目，严格拒绝工作区外软链接与 `.git`；
-/// 显式区分上限截断与超时/取消中途退出。
+/// 统一委托 `index_service::scan_workspace_snapshot` 构建工作区提及快照：
+#[cfg(test)]
 pub(super) fn index_from_bfs_scan(
     root: &Path,
     cancelled: &AtomicBool,
     deadline: Instant,
 ) -> Result<MentionIndexBuild, ApiError> {
-    let canonical_root =
-        std::fs::canonicalize(root).map_err(|_| ApiError::new(404, "项目目录不存在或无法读取"))?;
-    let mut pending = VecDeque::from([String::new()]);
-    let mut visited_dirs = HashSet::from([canonical_root.clone()]);
-    let mut entries = Vec::new();
-    let mut directories_scanned = 0usize;
-    let mut limit_truncated = false;
-    let mut timed_out = false;
-    let mut is_cancelled = false;
-
-    'scan: while let Some(relative) = pending.pop_front() {
-        if cancelled.load(Ordering::Acquire) {
-            is_cancelled = true;
-            break;
-        }
-        if Instant::now() >= deadline {
-            timed_out = true;
-            break;
-        }
-        if directories_scanned >= MAX_MENTION_BFS_DIRECTORIES {
-            limit_truncated = true;
-            break;
-        }
-        directories_scanned += 1;
-        let dir_path = if relative.is_empty() {
-            root.to_path_buf()
-        } else {
-            root.join(&relative)
-        };
-        let read_dir = match std::fs::read_dir(&dir_path) {
-            Ok(iter) => iter,
-            Err(_) if relative.is_empty() => {
-                return Err(ApiError::new(404, "项目目录不存在或无法读取"));
-            }
-            Err(_) => continue,
-        };
-        for item in read_dir {
-            if cancelled.load(Ordering::Acquire) {
-                is_cancelled = true;
-                break 'scan;
-            }
-            if Instant::now() >= deadline {
-                timed_out = true;
-                break 'scan;
-            }
-            if entries.len() >= MAX_MENTION_INDEX_ENTRIES {
-                limit_truncated = true;
-                break 'scan;
-            }
-            let Ok(entry) = item else {
-                continue;
-            };
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            let child = if relative.is_empty() {
-                name.clone()
-            } else {
-                format!("{relative}/{name}")
-            };
-            if !safe_relative_path(&child) {
-                continue;
-            }
-            let entry_path = entry.path();
-            let Ok(meta) = std::fs::symlink_metadata(&entry_path) else {
-                continue;
-            };
-            if elves_core::is_link_metadata(&meta) {
-                let (Ok(target_meta), Ok(canon)) = (
-                    std::fs::metadata(&entry_path),
-                    std::fs::canonicalize(&entry_path),
-                ) else {
-                    continue;
-                };
-                if !canonical_within_workspace_no_git(&canonical_root, &canon) {
-                    continue;
-                }
-                if target_meta.is_dir() {
-                    if is_mention_skipped_directory(&name) {
-                        continue;
-                    }
-                    entries.push(make_mention_entry(child.clone(), true));
-                    if visited_dirs.insert(canon) {
-                        pending.push_back(child);
-                    }
-                } else if target_meta.is_file() {
-                    entries.push(make_mention_entry(child, false));
-                }
-            } else if meta.is_dir() {
-                if is_mention_skipped_directory(&name) {
-                    continue;
-                }
-                entries.push(make_mention_entry(child.clone(), true));
-                if let Ok(canon) = std::fs::canonicalize(&entry_path) {
-                    if canonical_within_workspace_no_git(&canonical_root, &canon)
-                        && visited_dirs.insert(canon)
-                    {
-                        pending.push_back(child);
-                    }
-                }
-            } else if meta.is_file() {
-                entries.push(make_mention_entry(child, false));
-            }
-        }
-    }
+    let limits = super::index_service::IndexScanLimits {
+        max_primary_entries: MAX_MENTION_INDEX_ENTRIES,
+        max_ignored_entries: 0,
+        max_directories: MAX_MENTION_BFS_DIRECTORIES,
+        max_ignored_directories: 0,
+    };
+    let build = super::index_service::scan_workspace_snapshot(root, limits, cancelled, deadline)?;
+    let entries = build
+        .entries
+        .into_iter()
+        .filter(|entry| entry.is_within_workspace() && !entry.is_ignored())
+        .map(|entry| make_mention_entry(entry.path().to_owned(), entry.is_dir()))
+        .collect();
     Ok(MentionIndexBuild {
         entries,
-        limit_truncated,
-        timed_out,
-        cancelled: is_cancelled,
+        limit_truncated: build.primary_truncated,
+        timed_out: build.timed_out,
+        cancelled: build.cancelled,
     })
 }
 
@@ -495,8 +401,8 @@ pub(super) fn parse_mention_change_statuses(
         exact.entry(raw_path.to_owned()).or_insert(status);
     }
     MentionChangeSet {
-        exact,
-        untracked_dirs,
+        exact: Arc::new(exact),
+        untracked_dirs: Arc::new(untracked_dirs),
     }
 }
 
@@ -505,6 +411,7 @@ pub(super) struct MentionSearchBudgets {
     pub(super) request_timeout: Duration,
     pub(super) index_build_timeout: Duration,
     pub(super) scan_min_timeout: Duration,
+    #[allow(dead_code)]
     pub(super) git_ls_timeout: Duration,
     pub(super) git_status_timeout: Duration,
 }
@@ -532,30 +439,40 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<GitOutput, ApiError>>,
 {
-    if let Some(hot) = state
-        .controller
-        .workspace
-        .changes()
-        .hot_change_statuses(root)
-        .await
-    {
+    let changes_reg = state.controller.workspace.changes();
+    if let Some(hot) = changes_reg.hot_change_statuses(root).await {
         return MentionChangeSet {
-            exact: hot,
-            untracked_dirs: Vec::new(),
+            exact: Arc::new(hot),
+            untracked_dirs: Arc::new(Vec::new()),
         };
     }
     if !is_git_repo || timeout.is_zero() {
         return MentionChangeSet::empty();
     }
+    let path_index = state.controller.workspace.path_index();
+    let current_topo = changes_reg.current_topology(root).await;
+    if let Some(cached) = path_index.peek_fresh_git_status(root, current_topo) {
+        return MentionChangeSet::from_cached(cached);
+    }
     let output = tokio::time::timeout(timeout, fetch_status()).await;
     match output {
         Ok(Ok(out)) if out.success || out.truncated => {
-            parse_mention_change_statuses(&out.bytes, out.truncated)
+            let parsed = parse_mention_change_statuses(&out.bytes, out.truncated);
+            path_index.insert_git_status(
+                root,
+                super::index_service::CachedGitStatusSnapshot::from_arcs(
+                    parsed.exact.clone(),
+                    parsed.untracked_dirs.clone(),
+                    current_topo,
+                ),
+            );
+            parsed
         }
         _ => MentionChangeSet::empty(),
     }
 }
 
+#[cfg(test)]
 pub(super) async fn load_mention_change_set(
     state: &WebState,
     root: &Path,
@@ -580,37 +497,12 @@ pub(super) async fn load_mention_change_set(
     .await
 }
 
-/// 子序列模糊打分（大小写已小写化）；命中返回 `Some(bonus)`（0..=40），未命中返回 `None`。
+#[cfg(test)]
 pub(super) fn subsequence_fuzzy_bonus(target: &str, query: &str) -> Option<i32> {
-    let mut q_chars = query.chars();
-    let mut current = q_chars.next()?;
-    let mut prev_matched = false;
-    let mut prev_sep = true;
-    let mut bonus = 0i32;
-    for ch in target.chars() {
-        if ch == current {
-            if prev_matched {
-                bonus += 4;
-            }
-            if prev_sep {
-                bonus += 6;
-            }
-            prev_matched = true;
-            match q_chars.next() {
-                Some(next) => current = next,
-                None => return Some(bonus.min(40)),
-            }
-        } else {
-            prev_matched = false;
-        }
-        prev_sep = matches!(ch, '/' | '-' | '_' | '.');
-    }
-    None
+    super::index_service::ranker::subsequence_fuzzy_bonus(target, query)
 }
 
-/// 非空查询打分（大小写不敏感）：
-/// 精确 basename(600+) > basename 前缀(500) > basename 子串(400+) > 路径段前缀(300) > 路径子串(200) > 子序列模糊(100..=140)，
-/// Git 变更项小额加分(+25，小于档位间隔 100)，确保排序稳定且高相关度优先。
+#[cfg(test)]
 pub(super) fn score_mention_entry(
     entry: &MentionIndexEntry,
     query_lower: &str,
@@ -658,6 +550,7 @@ pub(super) fn score_mention_entry(
     Some(base_score + if changed { 25 } else { 0 })
 }
 
+#[cfg(test)]
 fn build_mention_search_item(
     entry: &MentionIndexEntry,
     changes: &MentionChangeSet,
@@ -672,6 +565,7 @@ fn build_mention_search_item(
     }
 }
 
+#[cfg(test)]
 pub(super) fn select_mention_items(
     entries: &[MentionIndexEntry],
     changes: &MentionChangeSet,
@@ -749,6 +643,7 @@ pub(super) fn select_mention_items(
     (items, total > limit)
 }
 
+#[cfg(test)]
 pub(super) fn finalize_mention_index_build(
     state: &WebState,
     root: PathBuf,
@@ -882,7 +777,7 @@ where
     crate::workspace_identity(&identity)?;
 
     let request_deadline = Instant::now() + budgets.request_timeout;
-    let (root, snapshot) = tokio::time::timeout(budgets.request_timeout, async {
+    let (root, snapshot, changes) = tokio::time::timeout(budgets.request_timeout, async {
         let cwd = crate::workspace_context(state, &identity, &authorization).await?;
         let root = match resolve_workspace_root(cwd, &authorization).await {
             Ok(root) => root,
@@ -891,82 +786,27 @@ where
             }
             Err(error) => return Err(error),
         };
-        let watch_generation = state
-            .controller
-            .workspace
-            .changes()
-            .current_generation(&root)
-            .await;
-        if let Some(cached) = state
-            .controller
-            .workspace
-            .mention_index()
-            .get(&root, watch_generation)
-        {
-            return Ok::<_, ApiError>((root, cached));
-        }
-        let permit = state
-            .controller
-            .workspace
-            .acquire_mention_search_slot()
-            .await
-            .map_err(|_| ApiError::new(503, "工作区文件检索繁忙，请稍后重试"))?;
-        let watch_generation = state
-            .controller
-            .workspace
-            .changes()
-            .current_generation(&root)
-            .await;
-        if let Some(cached) = state
-            .controller
-            .workspace
-            .mention_index()
-            .get(&root, watch_generation)
-        {
-            return Ok((root, cached));
-        }
+        let changes_reg = state.controller.workspace.changes();
+        let path_index = state.controller.workspace.path_index();
         let cancelled = Arc::new(AtomicBool::new(false));
         let _cancel_guard = CancelGuard(cancelled.clone());
 
-        let root_for_marker = root.clone();
-        let is_git_repo =
+        let initial_topo = changes_reg.current_topology(&root).await;
+        let hot_snapshot = path_index.peek_fresh(&root, initial_topo);
+        let is_git_repo = if let Some(ref hot) = hot_snapshot {
+            hot.has_git_marker
+        } else {
+            let root_for_marker = root.clone();
             tokio::task::spawn_blocking(move || has_repository_marker(&root_for_marker))
                 .await
-                .unwrap_or(false);
-
-        // 并行执行 `git ls-files` 与 `load_mention_change_set`，并为后续 `spawn_blocking` 扫描循环
-        // 独立保留至少 `scan_min_timeout`（生产默认值 1500ms）的有效时间预算（不超过请求总超时）。
-        let remaining_before_git = request_deadline.saturating_duration_since(Instant::now());
-        let git_budget = remaining_before_git.saturating_sub(budgets.scan_min_timeout);
-        let git_ls_timeout = budgets.git_ls_timeout.min(git_budget);
-        let git_status_timeout = budgets.git_status_timeout.min(git_budget);
-
-        let git_ls_fut = async {
-            if is_git_repo && !git_ls_timeout.is_zero() {
-                match tokio::time::timeout(
-                    git_ls_timeout,
-                    git(
-                        &root,
-                        &[
-                            "ls-files",
-                            "-z",
-                            "--cached",
-                            "--others",
-                            "--exclude-standard",
-                        ],
-                        MAX_MENTION_GIT_LS_BYTES,
-                        &authorization,
-                    ),
-                )
-                .await
-                {
-                    Ok(Ok(out)) if out.success || out.truncated => Some((out.bytes, out.truncated)),
-                    _ => None,
-                }
-            } else {
-                None
-            }
+                .unwrap_or(false)
         };
+
+        let remaining = request_deadline.saturating_duration_since(Instant::now());
+        let git_status_timeout = budgets
+            .git_status_timeout
+            .min(remaining.saturating_sub(budgets.scan_min_timeout));
+
         let changes_fut = load_mention_change_set_with_fetcher(
             state,
             &root,
@@ -974,38 +814,64 @@ where
             git_status_timeout,
             || fetch_status(&root, &authorization),
         );
-        let (git_ls_result, changes) = tokio::join!(git_ls_fut, changes_fut);
 
-        let now = Instant::now();
-        let remaining_for_scan = request_deadline.saturating_duration_since(now);
-        let scan_deadline = now + remaining_for_scan.min(budgets.index_build_timeout);
-
-        let root_for_scan = root.clone();
-        let cancelled_for_scan = cancelled.clone();
-        let build = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            if let Some((bytes, input_truncated)) = git_ls_result {
-                index_from_git_ls_files(
-                    &root_for_scan,
-                    &bytes,
-                    input_truncated,
-                    &cancelled_for_scan,
-                    scan_deadline,
-                )
-            } else {
-                index_from_bfs_scan(&root_for_scan, &cancelled_for_scan, scan_deadline)
+        let index_fut = async {
+            if let Some(hot) = hot_snapshot {
+                return Ok::<_, ApiError>(hot);
             }
-        })
-        .await
-        .map_err(|_| ApiError::new(503, "工作区文件索引构建失败"))??;
+            let _permit = state
+                .controller
+                .workspace
+                .acquire_mention_search_slot()
+                .await
+                .map_err(|_| ApiError::new(503, "工作区文件检索繁忙，请稍后重试"))?;
+            let build_budget = request_deadline
+                .saturating_duration_since(Instant::now())
+                .min(budgets.index_build_timeout);
+            path_index
+                .get_or_build(
+                    &root,
+                    super::index_service::IndexScanLimits::production(),
+                    build_budget,
+                    cancelled.clone(),
+                    || changes_reg.current_topology(&root),
+                )
+                .await
+        };
 
-        finalize_mention_index_build(state, root, watch_generation, build, changes)
+        let (snapshot_res, changes) = tokio::join!(index_fut, changes_fut);
+        Ok::<_, ApiError>((root, snapshot_res?, changes))
     })
     .await
     .map_err(|_| ApiError::new(503, "工作区文件检索超时，请稍后重试"))??;
 
-    let (items, result_truncated) =
-        select_mention_items(&snapshot.entries, &snapshot.changes, &query, limit);
+    let outcome = super::index_service::rank_entries(
+        &snapshot.entries,
+        super::index_service::RankSearchParams {
+            consumer: super::index_service::SearchConsumer::MentionPopup,
+            query: &query,
+            limit,
+            include_ignored: false,
+            is_changed: |path| changes.status_for(path).is_some(),
+            cancelled: None,
+        },
+    );
+    let items: Vec<MentionSearchItem> = outcome
+        .indices
+        .into_iter()
+        .map(|idx| {
+            let entry = &snapshot.entries[idx];
+            let status = changes.status_for(entry.path()).map(str::to_owned);
+            MentionSearchItem {
+                path: entry.path().to_owned(),
+                name: entry.name().to_owned(),
+                kind: if entry.is_dir() { "directory" } else { "file" },
+                changed: status.is_some(),
+                change_status: status,
+            }
+        })
+        .collect();
+    let result_truncated = outcome.total_matches > limit;
     authorization
         .check()
         .await
@@ -1016,7 +882,7 @@ where
             .to_string_lossy()
             .replace('\\', "/"),
         "query": query,
-        "truncated": snapshot.truncated || result_truncated,
+        "truncated": snapshot.truncated_for(outcome.auto_included_ignored) || result_truncated,
         "items": items,
     }))
 }

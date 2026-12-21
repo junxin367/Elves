@@ -55,6 +55,8 @@ export interface ReaderFileEntry {
   /** 后端返回的条目类型（如 directory / file / unsupported），用于文件列表右侧元信息展示 */
   kind?: string;
   size?: number;
+  /** 条目是否来自 .gitignore / .git/info/exclude 忽略层（用于搜索结果分层标识与弱化展示） */
+  ignored?: boolean;
   /** 子仓库目录的 Git 信息（用于文件夹行右侧紧凑分支胶囊） */
   repository?: ReaderFileRepositoryInfo | null;
   /** 可选原始绝对路径（用于本机右键复制绝对路径/定位文件夹） */
@@ -81,6 +83,9 @@ export interface ReaderFilesMeta {
   revision?: string;
   truncated?: boolean;
   git?: ReaderGitBranchInfo | null;
+  includeIgnored?: boolean;
+  autoIncludedIgnored?: boolean;
+  ignoredMatchCount?: number;
 }
 
 export interface ReaderFilesPayload extends ReaderFilesMeta {
@@ -460,6 +465,8 @@ export interface ReaderFileContextTarget {
   readonly sourceThreadId?: string;
   readonly sourceProjectId?: string;
   readonly changeEntry?: ReaderChangeEntry;
+  /** 文件面板搜索态行右键时携带所属文件树标签 ID，用于提供「在文件树中定位」闭环 */
+  readonly revealTabId?: string;
   // 按 6072e9be6 恢复（LP-0611）：透传权威文件能力（目录判定）与移动端全屏标记。
   readonly capabilities?: Readonly<Record<string, unknown>> | null;
   readonly inMobileFullScreen?: boolean;
@@ -513,6 +520,10 @@ export interface ReaderTab {
   spreadsheetLayout?: "compact" | "original";
   /** 列表标签筛选词（files / changes 各自独立保存） */
   filterQuery: string;
+  /** 文件搜索是否显式包含 .gitignore 忽略层条目 */
+  includeIgnored?: boolean;
+  /** 从搜索结果执行「在文件树中定位」时的待聚焦高亮相对路径 */
+  revealTargetPath?: string | null;
   /** 文件树已展开目录路径列表 */
   expandedDirs: ReadonlyArray<string>;
   loadState: ReaderTabLoadState;
@@ -612,6 +623,8 @@ export type ReaderTabPatch = Partial<
     | "showLineNumbers"
     | "spreadsheetLayout"
     | "filterQuery"
+    | "includeIgnored"
+    | "revealTargetPath"
     | "expandedDirs"
     | "loadState"
     | "errorMessage"

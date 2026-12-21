@@ -101,6 +101,7 @@ import {
 
 const FILE_CACHE_MAX_BYTES = 16 * 1024 * 1024;
 const FILE_CACHE_MAX_ENTRIES = 24;
+const PROJECT_SEARCH_CACHE_MAX_ENTRIES = 32;
 const OPEN_IN_CACHE_TTL_MS = 30_000;
 const OPEN_IN_CACHE_MAX_ENTRIES = 64;
 const OPEN_IN_TEXT_EDITORS_CACHE_MAX_ENTRIES = 32;
@@ -637,8 +638,7 @@ function resolveScopeTarget(target: ReaderTargetIdentity): ResolvedScope | null 
   return null;
 }
 
-function normalizeDirectoryEntries(rawFiles: unknown): ReaderFileEntry[] {
-  const collator = new Intl.Collator("zh-CN", { numeric: true, sensitivity: "base" });
+function parseRawFileEntries(rawFiles: unknown): ReaderFileEntry[] {
   const list: ReaderFileEntry[] = [];
   for (const raw of asArray(rawFiles)) {
     const rec = asRecord(raw);
@@ -659,13 +659,24 @@ function normalizeDirectoryEntries(rawFiles: unknown): ReaderFileEntry[] {
       isDirectory: rec.kind === "directory" || rec.isDirectory === true,
       kind: asOptionalString(rec.kind),
       size: asOptionalNumber(rec.size),
+      ...(rec.ignored === true ? { ignored: true } : {}),
       repository,
       absolutePath: asString(rec.absolutePath),
     });
   }
-  return list.sort((a, b) =>
+  return list;
+}
+
+function normalizeDirectoryEntries(rawFiles: unknown): ReaderFileEntry[] {
+  const collator = new Intl.Collator("zh-CN", { numeric: true, sensitivity: "base" });
+  return parseRawFileEntries(rawFiles).sort((a, b) =>
     a.isDirectory !== b.isDirectory ? (a.isDirectory ? -1 : 1) : collator.compare(a.name, b.name) || collator.compare(a.path, b.path),
   );
+}
+
+/** 搜索结果归一化：严格保留后端 `PathRanker` 返回的多维相关性排序，禁止二次按字母序覆盖。 */
+function normalizeSearchEntries(rawFiles: unknown): ReaderFileEntry[] {
+  return parseRawFileEntries(rawFiles);
 }
 
 function normalizeFilePreview(raw: Record<string, unknown>, requestedPath: string, enhanced = true): ReaderFileContent {
@@ -889,19 +900,29 @@ export function getFileWindowReadState(scopeKey: string, tabId: string): FileWin
  * 按 6072e9be6 恢复（LP-0766）：旧位置 assets/harness/session-files.js:1766-1811，
  * 供文件树视图直接调用活跃控制器的后端全项目递归搜索（POST /api/workspace/files 带 query）与 root 一致性缓存命中。
  */
-export function searchWorkspaceProjectFiles(target: ReaderTargetIdentity, query: string, signal?: AbortSignal): Promise<ReaderFilesPayload | null> {
+export function searchWorkspaceProjectFiles(
+  target: ReaderTargetIdentity,
+  query: string,
+  signal?: AbortSignal,
+  opts?: { readonly includeIgnored?: boolean },
+): Promise<ReaderFilesPayload | null> {
   for (const controller of activeReaderControllers) {
     if (!controller.isDisposed()) {
-      return controller.searchProjectFiles(target, query, { signal });
+      return controller.searchProjectFiles(target, query, { signal, includeIgnored: opts?.includeIgnored });
     }
   }
   return Promise.resolve(null);
 }
 
-export function peekWorkspaceProjectSearchCache(target: ReaderTargetIdentity, query: string, expectedRoot?: string | null): ReaderFilesPayload | null {
+export function peekWorkspaceProjectSearchCache(
+  target: ReaderTargetIdentity,
+  query: string,
+  expectedRoot?: string | null,
+  opts?: { readonly includeIgnored?: boolean },
+): ReaderFilesPayload | null {
   for (const controller of activeReaderControllers) {
     if (!controller.isDisposed()) {
-      return controller.peekProjectFileSearchCache(target, query, expectedRoot);
+      return controller.peekProjectFileSearchCache(target, query, expectedRoot, opts);
     }
   }
   return null;
@@ -1282,17 +1303,22 @@ export interface ProjectFileSearchState {
   readonly matches: ReadonlyArray<ReaderFileEntry> | null;
   readonly truncated: boolean;
   readonly error: string | null;
+  readonly autoIncludedIgnored?: boolean;
+  readonly ignoredMatchCount?: number;
 }
 
 export interface ProjectFileSearchDriver {
   readonly updateQuery: (
     query: string,
     opts: {
-      readonly onSearchFiles?: (query: string, signal: AbortSignal) => Promise<ReaderFilesPayload | null>;
-      readonly peekCachedSearch?: (query: string) => ReaderFilesPayload | null;
+      readonly includeIgnored?: boolean;
+      readonly immediate?: boolean;
+      readonly onSearchFiles?: (query: string, signal: AbortSignal, opts?: { readonly includeIgnored?: boolean }) => Promise<ReaderFilesPayload | null>;
+      readonly peekCachedSearch?: (query: string, opts?: { readonly includeIgnored?: boolean }) => ReaderFilesPayload | null;
     },
-  ) => void;
+  ) => Promise<void> | undefined;
   readonly cancel: () => void;
+  readonly reset: () => void;
   readonly navigateParent: (
     tab: Pick<ReaderTab, "id" | "scopeKey" | "sourceThreadId" | "sourceProjectId">,
     nextPath: string,
@@ -1307,13 +1333,22 @@ export interface ProjectFileSearchDriver {
 
 /**
  * 按 6072e9be6 恢复（LP-0766）：旧位置 assets/harness/session-files.js:1766-1815,2367-2382，
- * 180ms 防抖发起全项目后端递归搜索，递增 epoch 并中止旧请求，命中同 root 缓存即时渲染，清空立即恢复目录树。
+ * 180ms 防抖发起全项目后端递归搜索（显式切换「包含忽略项」时支持 immediate 零延迟重查），递增 epoch 并中止旧请求。
  */
 export function createProjectFileSearchDriver(onStateChange: (next: ProjectFileSearchState) => void): ProjectFileSearchDriver {
+  const idleState: ProjectFileSearchState = {
+    searching: false,
+    matches: null,
+    truncated: false,
+    error: null,
+    autoIncludedIgnored: false,
+    ignoredMatchCount: 0,
+  };
   let timer: ReturnType<typeof setTimeout> | null = null;
   let epoch = 0;
   let controller: AbortController | null = null;
-  let currentState: ProjectFileSearchState = { searching: false, matches: null, truncated: false, error: null };
+  let lastQueryLower = "";
+  let currentState: ProjectFileSearchState = idleState;
 
   const emit = (patch: Partial<ProjectFileSearchState>) => {
     currentState = { ...currentState, ...patch };
@@ -1330,40 +1365,77 @@ export function createProjectFileSearchDriver(onStateChange: (next: ProjectFileS
     controller = null;
   };
 
+  const reset = () => {
+    cancel();
+    lastQueryLower = "";
+    currentState = idleState;
+    onStateChange(currentState);
+  };
+
   return {
     cancel,
+    reset,
     navigateParent: (tab, nextPath) => navigateWorkspaceFilesDirectory(tab, nextPath),
     loadDirChildren: (tab, dirPath) => loadWorkspaceDirectoryChildren(tab, dirPath),
     getDirLoadState: (scopeKey, tabId) => getWorkspaceDirectoryLoadState(scopeKey, tabId),
     subscribeDirLoadState: (scopeKey, tabId, listener) => subscribeWorkspaceDirectoryLoadState(scopeKey, tabId, listener),
-    updateQuery(query, { onSearchFiles, peekCachedSearch }) {
+    updateQuery(query, { includeIgnored = false, immediate = false, onSearchFiles, peekCachedSearch }) {
       cancel();
       const normalized = query.trim();
       if (!normalized) {
-        emit({ searching: false, matches: null, truncated: false, error: null });
+        lastQueryLower = "";
+        emit(idleState);
         return;
       }
       if (!onSearchFiles) {
         emit({ searching: false });
         return;
       }
-      // 搜索防抖期间同步点亮搜索框内联微旋转环，不在常驻元信息栏重复写“正在搜索项目文件…”。（LP-0766 按 6072e9be6 恢复）
-      emit({ searching: true, error: null });
+      const nextLower = normalized.toLowerCase();
+      const relatedToPrev = Boolean(lastQueryLower) && (nextLower.startsWith(lastQueryLower) || lastQueryLower.startsWith(nextLower));
+      lastQueryLower = nextLower;
+      const instantCached = peekCachedSearch?.(normalized, { includeIgnored }) ?? null;
+      // 搜索防抖期间点亮内联微旋转环；从空查询或无关旧词切换且未命中本地缓存时立即清空旧 matches，彻底杜绝闪现上一次搜索结果（P1-R2-1）。
+      if (instantCached) {
+        emit({
+          searching: true,
+          error: null,
+          matches: instantCached.files,
+          truncated: instantCached.truncated === true,
+          autoIncludedIgnored: instantCached.autoIncludedIgnored === true,
+          ignoredMatchCount: instantCached.ignoredMatchCount ?? 0,
+        });
+      } else if (!relatedToPrev) {
+        emit({ ...idleState, searching: true });
+      } else {
+        emit({ searching: true, error: null });
+      }
       const activeEpoch = ++epoch;
-      timer = setTimeout(() => {
+      const runRequest = () => {
         timer = null;
         if (activeEpoch !== epoch) return;
-        const cached = peekCachedSearch?.(normalized) ?? null;
+        const cached = peekCachedSearch?.(normalized, { includeIgnored }) ?? null;
         if (cached) {
-          emit({ matches: cached.files, truncated: cached.truncated === true });
+          emit({
+            matches: cached.files,
+            truncated: cached.truncated === true,
+            autoIncludedIgnored: cached.autoIncludedIgnored === true,
+            ignoredMatchCount: cached.ignoredMatchCount ?? 0,
+          });
         }
         const nextController = new AbortController();
         controller = nextController;
-        return Promise.resolve(onSearchFiles(normalized, nextController.signal))
+        return Promise.resolve(onSearchFiles(normalized, nextController.signal, { includeIgnored }))
           .then(result => {
             if (activeEpoch !== epoch || nextController.signal.aborted) return;
             if (result) {
-              emit({ matches: result.files, truncated: result.truncated === true, error: null });
+              emit({
+                matches: result.files,
+                truncated: result.truncated === true,
+                autoIncludedIgnored: result.autoIncludedIgnored === true,
+                ignoredMatchCount: result.ignoredMatchCount ?? 0,
+                error: null,
+              });
             }
           })
           .catch(error => {
@@ -1373,7 +1445,12 @@ export function createProjectFileSearchDriver(onStateChange: (next: ProjectFileS
           .finally(() => {
             if (activeEpoch === epoch) emit({ searching: false });
           });
-      }, FILE_SEARCH_DEBOUNCE_MS);
+      };
+      if (immediate) {
+        return runRequest();
+      }
+      timer = setTimeout(runRequest, FILE_SEARCH_DEBOUNCE_MS);
+      return undefined;
     },
   };
 }
@@ -1689,6 +1766,7 @@ class ReaderRuntimeController {
     { readonly scopeKey: string; readonly projectCacheKey: string; readonly detailKey: string; readonly detail: ReaderDiffContent; readonly authEpoch: number }
   >();
   private readonly fileCache = new Map<string, { readonly value: Record<string, unknown>; readonly bytes: number }>();
+  private readonly projectSearchCache = new Map<string, Record<string, unknown>>();
   private readonly directoryRevisions = new WeakMap<readonly ReaderFileEntry[], string>();
   private readonly pendingDirectoryLoads = new Map<string, AbortController>();
   private readonly directoryLoadStates = new Map<string, { pending: Set<string>; errors: Record<string, string> }>();
@@ -1798,6 +1876,7 @@ class ReaderRuntimeController {
     if (!tab) return false;
     if (fileDataSnapshot !== undefined && tab.fileData !== fileDataSnapshot) return false;
     this.fileCache.clear();
+    this.projectSearchCache.clear();
     const message = status === 401 || status === 403 ? "文件访问授权已失效" : "文件已变化或不可用，请重新打开";
     this.store.updateTab(tabId, { loadState: "error", fileData: null, errorMessage: message }, scopeKey);
     if (status === 401) {
@@ -2033,6 +2112,17 @@ class ReaderRuntimeController {
     }
   }
 
+  /** 独立维护 32 槽项目文件搜索 LRU 缓存，避免连续输入搜索词时把已打开文件正文和目录树挤出 24 槽 fileCache。 */
+  private retainSearchResponse(cacheKey: string, value: Record<string, unknown>): void {
+    this.projectSearchCache.delete(cacheKey);
+    this.projectSearchCache.set(cacheKey, value);
+    while (this.projectSearchCache.size > PROJECT_SEARCH_CACHE_MAX_ENTRIES) {
+      const oldest = this.projectSearchCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.projectSearchCache.delete(oldest);
+    }
+  }
+
   private notifyMissingFileTarget(target: ReaderTargetIdentity, tabId?: string, quiet?: AbortSignal): void {
     const candidateScope = target.scopeKey?.trim() || this.store.activeScopeKey;
     const targetTab = candidateScope && tabId ? this.store.sessions[candidateScope]?.tabs.find(t => t.id === tabId) : undefined;
@@ -2091,10 +2181,12 @@ class ReaderRuntimeController {
       const secondaryChannel = rec?.secondaryChannel === true;
       if (stillCurrent && status === 401 && !secondaryChannel) {
         this.fileCache.clear();
+        this.projectSearchCache.clear();
         this.options.transport.onUnauthorized?.(toRuntimeApiError(error, `读取失败（HTTP 401）`));
       }
       if (stillCurrent && status !== undefined && [403, 404, 409, 422].includes(status) && opts.cacheKey) {
         this.fileCache.delete(opts.cacheKey);
+        this.projectSearchCache.delete(opts.cacheKey);
       }
       if (timedOut || controller.signal.reason?.name === "TimeoutError" || rec?.name === "TimeoutError") {
         throw new Error(FILES_TIMEOUT_MESSAGE);
@@ -2303,12 +2395,20 @@ class ReaderRuntimeController {
    * 按 6072e9be6 恢复（LP-0766）：旧位置 assets/harness/session-files.js:1788-1795，
    * 仅当真实缓存存在且 cached.root 与当前目录列表 root 一致时才命中（双空 root 不得误命中）。
    */
-  peekProjectFileSearchCache = (target: ReaderTargetIdentity, query: string, expectedRoot?: string | null): ReaderFilesPayload | null => {
+  peekProjectFileSearchCache = (
+    target: ReaderTargetIdentity,
+    query: string,
+    expectedRoot?: string | null,
+    opts?: { readonly includeIgnored?: boolean },
+  ): ReaderFilesPayload | null => {
     const resolved = resolveScopeTarget(target);
     const normalized = query.trim();
     if (!resolved || !normalized || !expectedRoot) return null;
-    const cacheKey = JSON.stringify(["files", resolved.projectCacheKey, "", normalized]);
-    const cached = this.fileCache.get(cacheKey)?.value;
+    const includeIgnored = opts?.includeIgnored === true;
+    const cacheKey = JSON.stringify(
+      includeIgnored ? ["files", resolved.projectCacheKey, "", normalized, true] : ["files", resolved.projectCacheKey, "", normalized],
+    );
+    const cached = this.projectSearchCache.get(cacheKey);
     if (!cached || asOptionalString(cached.root) !== expectedRoot) return null;
     const rawGit = cached.git && typeof cached.git === "object" ? (cached.git as ReaderGitBranchInfo) : null;
     return {
@@ -2316,19 +2416,22 @@ class ReaderRuntimeController {
       path: asOptionalString(cached.path) ?? "",
       revision: asOptionalString(cached.revision),
       truncated: asBoolean(cached.truncated),
+      includeIgnored: asBoolean(cached.includeIgnored),
+      autoIncludedIgnored: asBoolean(cached.autoIncludedIgnored),
+      ignoredMatchCount: asOptionalNumber(cached.ignoredMatchCount),
       git: rawGit,
-      files: normalizeDirectoryEntries(cached.files),
+      files: normalizeSearchEntries(cached.files),
     };
   };
 
   /**
    * 按 6072e9be6 恢复（LP-0766）：旧位置 assets/harness/session-files.js:1766-1811，
-   * 向后端 POST /api/workspace/files（带 query）发起全项目递归搜索（覆盖未展开子目录），支持缓存与 2000 项截断。
+   * 向后端 POST /api/workspace/files（带 query 与可选 includeIgnored）发起统一索引搜索，严格保留后端相关性排序。
    */
   searchProjectFiles = async (
     target: ReaderTargetIdentity,
     query: string,
-    opts: { readonly signal?: AbortSignal } = {},
+    opts: { readonly signal?: AbortSignal; readonly includeIgnored?: boolean } = {},
   ): Promise<ReaderFilesPayload | null> => {
     if (this.disposed) return null;
     const normalized = query.trim();
@@ -2338,14 +2441,18 @@ class ReaderRuntimeController {
       throw new Error(FILES_UNAVAILABLE_MESSAGE);
     }
     const authEpoch = this.store.authEpoch;
-    const cacheKey = JSON.stringify(["files", resolved.projectCacheKey, "", normalized]);
-    const cached = this.fileCache.get(cacheKey)?.value;
+    const includeIgnored = opts.includeIgnored === true;
+    const cacheKey = JSON.stringify(
+      includeIgnored ? ["files", resolved.projectCacheKey, "", normalized, true] : ["files", resolved.projectCacheKey, "", normalized],
+    );
+    const cached = this.projectSearchCache.get(cacheKey);
     const eff = await this.requestWorkspaceFileEndpoint(
       "/api/workspace/files",
       {
         ...resolved.payload,
         path: "",
         query: normalized,
+        ...(includeIgnored ? { includeIgnored: true } : {}),
         ifRevision: asString(cached?.revision),
         live: this.options.getCapabilities?.().workspaceFilesLive || undefined,
       },
@@ -2355,7 +2462,7 @@ class ReaderRuntimeController {
       throw new DOMException("搜索已取消", "AbortError");
     }
     if (eff !== cached && eff && eff.notModified !== true) {
-      this.retainFileResponse(cacheKey, eff);
+      this.retainSearchResponse(cacheKey, eff);
     }
     const rawGit = eff.git && typeof eff.git === "object" ? (eff.git as ReaderGitBranchInfo) : null;
     return {
@@ -2363,8 +2470,11 @@ class ReaderRuntimeController {
       path: asOptionalString(eff.path) ?? "",
       revision: asOptionalString(eff.revision),
       truncated: asBoolean(eff.truncated),
+      includeIgnored: asBoolean(eff.includeIgnored),
+      autoIncludedIgnored: asBoolean(eff.autoIncludedIgnored),
+      ignoredMatchCount: asOptionalNumber(eff.ignoredMatchCount),
       git: rawGit,
-      files: normalizeDirectoryEntries(eff.files),
+      files: normalizeSearchEntries(eff.files),
     };
   };
 
@@ -4440,7 +4550,10 @@ class ReaderRuntimeController {
   };
 
   startLiveRefresh = () => this.live.start();
-  handleWorkspaceChanged = (watchId?: string) => this.live.notify(watchId ? { method: "workspace/changed", params: { watchId } } : { method: "remote/resync" });
+  handleWorkspaceChanged = (watchId?: string) => {
+    this.projectSearchCache.clear();
+    return this.live.notify(watchId ? { method: "workspace/changed", params: { watchId } } : { method: "remote/resync" });
+  };
   handleReaderEvent = (event: RuntimeServerEvent) => {
     this.live.notify(event);
     for (const listener of this.readerEventListeners) listener(event);
@@ -4491,6 +4604,7 @@ class ReaderRuntimeController {
     this.clearOpenInCaches();
     this.openInCacheScope = null;
     this.fileCache.clear();
+    this.projectSearchCache.clear();
     this.abortDirectoryChildLoads();
     this.changesCache.clearAll();
     for (const timer of this.conflictRefreshTimers.values()) clearTimeout(timer);

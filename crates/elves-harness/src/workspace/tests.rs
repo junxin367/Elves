@@ -6352,3 +6352,268 @@ async fn mention_search_does_not_cache_timed_out_or_cancelled_partial_index() {
         "受限上限截断的有效索引应当缓存"
     );
 }
+
+#[tokio::test]
+async fn workspace_index_service_unifies_gitignore_layers_ranking_and_live_invalidation() {
+    let (_fixture, _state, repo) = fixture_repo().await;
+    let root = &repo.root;
+    std::fs::create_dir_all(root.join("apps/elves-workspace/src/workspace/reader")).unwrap();
+    std::fs::create_dir_all(root.join("temp/snapshots/v1")).unwrap();
+    std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+    std::fs::write(root.join(".gitignore"), "temp/\nnode_modules/\n").unwrap();
+    std::fs::write(
+        root.join("apps/elves-workspace/src/workspace/reader/ReaderListViews.tsx"),
+        "export function FilesTreeView() {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("temp/changes-font-comparison-20261221.html"),
+        "<!doctype html><title>cmp</title>\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("temp/snapshots/v1/ReaderListViews.tsx"),
+        "// ignored snapshot duplicate\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("node_modules/pkg/index.js"),
+        "module.exports = 1;\n",
+    )
+    .unwrap();
+
+    let (state, headers) = fixture_web_state(&repo);
+
+    // 1) 主层存在命中时默认屏蔽 temp/ 快照副本噪音，同时上报 ignoredMatchCount=1；多段路径缩写 w/r/RLV 精准命中。
+    let primary_hit = fixture_response_json(
+        files(
+            State(state.clone()),
+            headers.clone(),
+            Json(json!({"threadId": "thread-1", "path": "", "query": "w/r/RLV"})),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    let primary_files = primary_hit["files"].as_array().unwrap();
+    assert_eq!(primary_files.len(), 1);
+    assert_eq!(
+        primary_files[0]["path"],
+        "apps/elves-workspace/src/workspace/reader/ReaderListViews.tsx"
+    );
+    assert_eq!(primary_hit["autoIncludedIgnored"], false);
+
+    let name_hit = fixture_response_json(
+        files(
+            State(state.clone()),
+            headers.clone(),
+            Json(json!({"threadId": "thread-1", "path": "", "query": "ReaderListViews"})),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(name_hit["files"].as_array().unwrap().len(), 1);
+    assert_eq!(name_hit["ignoredMatchCount"], 1);
+
+    // 2) 显式开启 includeIgnored=true 时同时返回主层与忽略层，且主层排在忽略层之前并标注 ignored=true。
+    let both_layers = fixture_response_json(
+        files(
+            State(state.clone()),
+            headers.clone(),
+            Json(json!({
+                "threadId": "thread-1",
+                "path": "",
+                "query": "ReaderListViews",
+                "includeIgnored": true
+            })),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    let both_files = both_layers["files"].as_array().unwrap();
+    assert_eq!(both_files.len(), 2);
+    assert_eq!(
+        both_files[0]["path"],
+        "apps/elves-workspace/src/workspace/reader/ReaderListViews.tsx"
+    );
+    assert_eq!(
+        both_files[1]["path"],
+        "temp/snapshots/v1/ReaderListViews.tsx"
+    );
+    assert_eq!(both_files[1]["ignored"], true);
+
+    // 3) 主层零命中时（如搜 temp 下的临时对比稿 changes-font-comparison-20261221.html）自动穿透回退 Ignored 层！
+    let auto_fallback = fixture_response_json(
+        files(
+            State(state.clone()),
+            headers.clone(),
+            Json(json!({
+                "threadId": "thread-1",
+                "path": "",
+                "query": "changes-font-comparison-20261221.html"
+            })),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    let fallback_files = auto_fallback["files"].as_array().unwrap();
+    assert_eq!(fallback_files.len(), 1);
+    assert_eq!(
+        fallback_files[0]["path"],
+        "temp/changes-font-comparison-20261221.html"
+    );
+    assert_eq!(fallback_files[0]["ignored"], true);
+    assert_eq!(auto_fallback["autoIncludedIgnored"], true);
+    assert_eq!(auto_fallback["truncated"], false);
+
+    // 4) HardPrune 目录（node_modules）即使开启 includeIgnored 也绝不泄漏到结果中，且目录本身可被检索。
+    let nm_res = fixture_response_json(
+        files(
+            State(state.clone()),
+            headers.clone(),
+            Json(json!({
+                "threadId": "thread-1",
+                "path": "",
+                "query": "node_modules",
+                "includeIgnored": true
+            })),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(nm_res["files"].as_array().unwrap().len(), 0);
+
+    let dir_res = fixture_response_json(
+        files(
+            State(state.clone()),
+            headers.clone(),
+            Json(json!({"threadId": "thread-1", "path": "", "query": "workspace/reader"})),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    let dir_files = dir_res["files"].as_array().unwrap();
+    assert_eq!(
+        dir_files[0]["path"],
+        "apps/elves-workspace/src/workspace/reader"
+    );
+    assert_eq!(dir_files[0]["kind"], "directory");
+
+    // 4b) 尾斜杠目录作用域（`workspace/reader/`）优先命中该目录内直接子文件，且根斜杠 `/` 仅展示顶层项不触发假截断。
+    let trailing_slash_res = fixture_response_json(
+        files(
+            State(state.clone()),
+            headers.clone(),
+            Json(json!({"threadId": "thread-1", "path": "", "query": "workspace/reader/"})),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        trailing_slash_res["files"][0]["path"],
+        "apps/elves-workspace/src/workspace/reader/ReaderListViews.tsx"
+    );
+    let root_slash_res = fixture_response_json(
+        files(
+            State(state.clone()),
+            headers.clone(),
+            Json(json!({"threadId": "thread-1", "path": "", "query": "/"})),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert!(
+        root_slash_res["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| !item["path"].as_str().unwrap().contains('/')),
+        "仅输入 `/` 时应仅展示工作区顶层条目而不倾泻深层子树"
+    );
+
+    // 5) paths-exist 命中热快照内存短路，同时刚写入磁盘尚未刷新的新文件仍能经磁盘兜底返回 true；mark_dirty 立即失效旧快照。
+    std::fs::write(root.join("fresh-unindexed.txt"), "new").unwrap();
+    let exist_res = paths_exist_value(
+        &state,
+        repo.authorization.device.clone(),
+        json!({
+            "threadId": "thread-1",
+            "includeDirectories": true,
+            "paths": [
+                "apps/elves-workspace/src/workspace/reader/ReaderListViews.tsx",
+                "apps/elves-workspace/src/workspace/reader",
+                "fresh-unindexed.txt",
+                "missing-nope.txt"
+            ]
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        exist_res["results"]["apps/elves-workspace/src/workspace/reader/ReaderListViews.tsx"],
+        true
+    );
+    assert_eq!(
+        exist_res["kinds"]["apps/elves-workspace/src/workspace/reader"],
+        "directory"
+    );
+    assert_eq!(exist_res["results"]["fresh-unindexed.txt"], true);
+    assert_eq!(exist_res["results"]["missing-nope.txt"], false);
+
+    // 6) 浅层忽略目录 temp/ 实时创建与删除文件时，无需人工 mark_dirty 也能经 mtime 指纹即时失效刷新。
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let probe_path = root.join("temp/_live_probe_1221.txt");
+    std::fs::write(&probe_path, "probe").unwrap();
+    let probe_hit = fixture_response_json(
+        files(
+            State(state.clone()),
+            headers.clone(),
+            Json(json!({"threadId": "thread-1", "path": "", "query": "_live_probe_1221"})),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(probe_hit["files"].as_array().unwrap().len(), 1);
+    assert_eq!(probe_hit["files"][0]["path"], "temp/_live_probe_1221.txt");
+
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    std::fs::remove_file(&probe_path).unwrap();
+    let probe_gone = fixture_response_json(
+        files(
+            State(state.clone()),
+            headers.clone(),
+            Json(json!({"threadId": "thread-1", "path": "", "query": "_live_probe_1221"})),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(probe_gone["files"].as_array().unwrap().len(), 0);
+
+    assert!(
+        state
+            .controller
+            .workspace
+            .path_index()
+            .peek_fresh(root, None)
+            .is_some()
+    );
+    state.controller.workspace.path_index().mark_dirty(root);
+    assert!(
+        state
+            .controller
+            .workspace
+            .path_index()
+            .peek_fresh(root, None)
+            .is_none(),
+        "mark_dirty 后旧快照必须立即失效"
+    );
+}

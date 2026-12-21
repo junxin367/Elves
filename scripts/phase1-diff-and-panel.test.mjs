@@ -2524,6 +2524,30 @@ test("LP-0766: 大文本分段/格式分页加载「正在读取…」与非 401
               files: [{ name: "a.ts", path: "a.ts", kind: "file", size: 10 }],
             };
           }
+          if (opts.body?.query === "ranked") {
+            const withIgnored = opts.body?.includeIgnored === true;
+            return {
+              ok: true,
+              root: "D:/repo",
+              path: "",
+              revision: withIgnored ? "rev-r-ign" : "rev-r-pri",
+              truncated: false,
+              includeIgnored: withIgnored,
+              autoIncludedIgnored: false,
+              ignoredMatchCount: 1,
+              files: withIgnored
+                ? [
+                    { name: "z_exact.ts", path: "packages/core/z_exact.ts", kind: "file", size: 88 },
+                    { name: "a_sub.ts", path: "apps/web/a_sub.ts", kind: "file", size: 44 },
+                    { name: "temp-report.html", path: "temp/temp-report.html", kind: "file", size: 120, ignored: true },
+                    { name: "nested", path: "packages/nested", kind: "directory" },
+                  ]
+                : [
+                    { name: "z_exact.ts", path: "packages/core/z_exact.ts", kind: "file", size: 88 },
+                    { name: "a_sub.ts", path: "apps/web/a_sub.ts", kind: "file", size: 44 },
+                  ],
+            };
+          }
           return {
             ok: true,
             root: "D:/repo",
@@ -2630,6 +2654,8 @@ test("LP-0766: 大文本分段/格式分页加载「正在读取…」与非 401
   });
   let currentFilter = "";
   const searchSignals = [];
+  const openedFiles = [];
+  const toggledDirs = [];
   const makeFilesProps = () => ({
     tab: {
       id: "files-search-lp-0766",
@@ -2653,13 +2679,17 @@ test("LP-0766: 大文本分段/格式分页加载「正在读取…」与非 401
     onFilterChange: q => {
       currentFilter = q;
     },
-    onSearchFiles: async (query, signal) => {
-      searchSignals.push({ query, signal });
-      return ctrl.searchProjectFiles(target, query, { signal });
+    onSearchFiles: async (query, signal, opts) => {
+      searchSignals.push({ query, signal, opts });
+      return ctrl.searchProjectFiles(target, query, { signal, includeIgnored: opts?.includeIgnored });
     },
-    peekCachedSearch: query => ctrl.peekProjectFileSearchCache(target, query, "D:/repo"),
-    onToggleDir() {},
-    onOpenFile() {},
+    peekCachedSearch: (query, opts) => ctrl.peekProjectFileSearchCache(target, query, "D:/repo", opts),
+    onToggleDir(dir) {
+      toggledDirs.push(dir);
+    },
+    onOpenFile(filePath) {
+      openedFiles.push(filePath);
+    },
     onOpenHtmlPreview() {},
     onScrollTopChange() {},
   });
@@ -2694,6 +2724,43 @@ test("LP-0766: 大文本分段/格式分页加载「正在读取…」与非 401
     v = filesTreeHost.render(makeFilesProps());
     assert.equal(v.text.includes("packages"), true, "清空搜索后必须恢复原始目录树");
     assert.equal(v.text.includes("搜索结果较多"), false);
+
+    // 相关性保序、父目录路径消歧、忽略层开关即时重查、键盘导航与目录定位展开
+    searchInput.props.onValueChange("ranked");
+    await scheduled.at(-1).fn();
+    v = filesTreeHost.render(makeFilesProps());
+    const rankedRows = v.nodes.filter(n => n.props?.role === "treeitem");
+    assert.deepEqual(
+      rankedRows.map(n => n.props?.["data-path"]),
+      ["packages/core/z_exact.ts", "apps/web/a_sub.ts"],
+      "搜索结果必须严格保留后端相关性排序，禁止按字母序覆盖",
+    );
+    assert.equal(v.text.includes("packages/core"), true, "扁平搜索结果行须展示父目录相对路径以区分同名文件");
+    const ignoredToggleBtn = v.nodes.find(n => n.props?.["data-files-toggle-ignored"] === "true");
+    assert.ok(ignoredToggleBtn, "存在未展开忽略层命中时应在元信息栏展示忽略项切换入口");
+    await ignoredToggleBtn.props.onClick();
+    v = filesTreeHost.render(makeFilesProps());
+    assert.equal(searchRequests.at(-1)?.body?.includeIgnored, true, "点击忽略项开关应立即以 includeIgnored: true 重新查询");
+    assert.ok(
+      v.nodes.some(n => n.props?.["data-file-ignored-badge"] === "true"),
+      "来自 .gitignore 忽略层的结果行须展示「已忽略」视觉标签",
+    );
+    const activeInput = v.nodes.find(n => n.type?.displayName === "SearchInput");
+    activeInput.props.onKeyDown({ key: "ArrowDown", nativeEvent: {}, preventDefault() {} });
+    v = filesTreeHost.render(makeFilesProps());
+    v.nodes.find(n => n.type?.displayName === "SearchInput").props.onKeyDown({ key: "Enter", nativeEvent: {}, preventDefault() {} });
+    assert.equal(openedFiles.at(-1), "apps/web/a_sub.ts", "搜索框 ArrowDown + Enter 应直接打开当前高亮文件");
+    const dirMatchBtn = v.nodes.find(n => n.props?.["data-path"] === "packages/nested");
+    assert.ok(dirMatchBtn, "搜索结果须支持文件夹命中");
+    dirMatchBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    assert.equal(currentFilter, "", "搜索态点击命中目录应自动清空筛选并回到文件树");
+    assert.deepEqual(toggledDirs, ["packages", "packages/nested"], "搜索态点击目录应自动逐级展开祖先目录链并定位");
+
+    // P1-R2-1 回归：定位清空筛选后立即输入无关新词（Cargo.toml），180ms 防抖期间严禁闪现上一次旧搜索结果
+    v = filesTreeHost.render(makeFilesProps());
+    v.nodes.find(n => n.type?.displayName === "SearchInput").props.onValueChange("Cargo.toml");
+    v = filesTreeHost.render(makeFilesProps());
+    assert.equal(v.text.includes("z_exact.ts"), false, "定位清空后输入新词的 180ms 防抖期内严禁闪现上一次旧搜索结果");
   } finally {
     globalThis.setTimeout = origSetTimeout;
     globalThis.clearTimeout = origClearTimeout;

@@ -224,6 +224,7 @@ interface ReaderFileContextMenuSharedOptions {
   readonly onOpenInApp?: (target: ReaderFileContextTarget, app: OpenInAppTarget) => void;
   readonly onRetryOpenInApps?: (target: ReaderFileContextTarget) => void;
   readonly onRevealInFolder?: (target: ReaderFileContextTarget) => void;
+  readonly onRevealInTree?: (target: ReaderFileContextTarget) => void;
   readonly onQuoteTarget?: (target: ReaderFileContextTarget) => void;
   readonly onDeleteTarget?: (target: ReaderFileContextTarget) => void;
 }
@@ -283,6 +284,7 @@ export function buildReaderFileContextMenuItems({
   onOpenInApp,
   onRetryOpenInApps,
   onRevealInFolder,
+  onRevealInTree,
   onQuoteTarget,
   onDeleteTarget,
   copyText,
@@ -429,6 +431,18 @@ export function buildReaderFileContextMenuItems({
         items.push(createDescriptorMenuItem(desc, "delete-target", "trash", { danger: true, includeSeparator: true }));
         break;
     }
+  }
+
+  if (target.revealTabId && onRevealInTree && !resolvedOutsideWorkspace && normalizedRel) {
+    const insertAt = items.findIndex(item => item.id === "quote-target" || item.id === "copy-absolute-path" || item.id === "copy-relative-path");
+    const revealItem: ContextMenuItem = {
+      id: "reveal-in-tree",
+      label: "在文件树中定位",
+      icon: <Icon name="folder" size={14} />,
+      onSelect: () => onRevealInTree(target),
+    };
+    if (insertAt >= 0) items.splice(insertAt, 0, revealItem);
+    else items.push(revealItem);
   }
 
   return items;
