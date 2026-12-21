@@ -25,7 +25,12 @@ import {
   type ScrollAnchorController,
   type ScrollAnchorState,
 } from "./scrollAnchor";
-import { createTranscriptAnchorExecutor, readRealContentHeight, type TranscriptAnchorExecutor } from "./transcriptAnchorExecutor";
+import {
+  type TranscriptAnchorExecutor,
+  computeCenteredScrollTopForElement,
+  createTranscriptAnchorExecutor,
+  readRealContentHeight,
+} from "./transcriptAnchorExecutor";
 
 export interface TranscriptRowItem {
   readonly id: string;
@@ -184,6 +189,8 @@ export interface VirtualizedTranscriptProps<T extends TranscriptRowItem = Transc
   readonly onReachedBottomRead?: () => void;
   /** 按 6072e9be6 恢复（LP-0656）：注册按条目 ID 滚动进虚拟视口的回调，支撑静态引用胶囊定位虚拟窗口外历史消息 */
   readonly onRegisterScrollToItem?: (fn: ((itemId: string) => boolean) | null) => void;
+  /** 屏外目标经虚拟列表收敛挂载并居中到位时的回调，供上层触发 1400ms 高亮脉冲（避免固定延时重试漏掉高亮） */
+  readonly onVirtualScrollTargetMounted?: (itemId: string, element: HTMLElement) => void;
   /** 回到底部按钮常规无障碍文案 */
   readonly jumpToBottomLabel?: string;
   /** 回到底部按钮执行中无障碍文案 */
@@ -509,6 +516,7 @@ function useTranscriptScrollListeners({
   isBlockedRef,
   onBottomBlockedRef,
   onUserScrollDeltaRef,
+  onUserCancelPendingJump,
   maybeTriggerTopLoadOlder,
   onAfterScroll,
 }: {
@@ -527,6 +535,7 @@ function useTranscriptScrollListeners({
       ) => { readonly expandedNow?: boolean; readonly extraTolerance?: number } | void)
     | undefined
   >;
+  readonly onUserCancelPendingJump: () => void;
   readonly maybeTriggerTopLoadOlder: (scrollEl: HTMLElement, isProgrammatic: boolean, scrollingUp: boolean) => void;
   readonly onAfterScroll: (el: HTMLElement) => void;
 }): void {
@@ -559,6 +568,7 @@ function useTranscriptScrollListeners({
       onConversationScroll: (used, meta) => {
         if (used < 0) {
           pendingRestoreRef.current = null;
+          onUserCancelPendingJump();
           anchorExecutor.onUserScrollIntent();
           controller.onUserScrollIntent("up");
           notifyUserScrollDelta(used, {
@@ -569,6 +579,7 @@ function useTranscriptScrollListeners({
           });
         } else if (used > 0 || meta.atBottomDown) {
           pendingRestoreRef.current = null;
+          onUserCancelPendingJump();
           anchorExecutor.onUserScrollIntent();
           controller.onUserScrollIntent("down");
           const effectiveDelta = used > 0 ? used : Math.max(0, meta.remaining ?? meta.totalDelta);
@@ -599,6 +610,7 @@ function useTranscriptScrollListeners({
       const nestedCanConsume = canNestedVerticalScrollConsume(event.target, el, event.deltaY);
       if (wheelLayerTracker.resolveLayer(nestedCanConsume) === "nested") return;
       pendingRestoreRef.current = null;
+      onUserCancelPendingJump();
       anchorExecutor.onUserScrollIntent();
       controller.onUserScrollIntent(event.deltaY < 0 ? "up" : "down");
       const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? el.clientHeight : 1;
@@ -628,6 +640,7 @@ function useTranscriptScrollListeners({
       if (el.scrollHeight <= el.clientHeight + 1) return;
       if (canNestedVerticalScrollConsume(event.target, el, scrollDelta)) return;
       pendingRestoreRef.current = null;
+      onUserCancelPendingJump();
       anchorExecutor.onUserScrollIntent();
       controller.onUserScrollIntent(scrollDelta < 0 ? "up" : "down");
       notifyUserScrollDelta(scrollDelta, {
@@ -646,6 +659,7 @@ function useTranscriptScrollListeners({
       // 点击或拖拽滚动条时仅解除程序滚动抑制，交由紧随其后的真实 scroll 方向判定上滑解除或下滑贴底，不再无条件强制按上滑解锁
       if (isVerticalScrollbarPointerDown(el, event)) {
         pendingRestoreRef.current = null;
+        onUserCancelPendingJump();
         controller.clearProgrammaticScroll();
         anchorExecutor.onUserScrollIntent();
       }
@@ -695,6 +709,7 @@ function useTranscriptScrollListeners({
     maybeTriggerTopLoadOlder,
     onAfterScroll,
     onBottomBlockedRef,
+    onUserCancelPendingJump,
     onUserScrollDeltaRef,
     pendingRestoreRef,
     scrollContainerRef,
@@ -759,17 +774,18 @@ function useTranscriptVirtualizer<T extends TranscriptRowItem>({
 
   const getItemKey = useCallback((index: number) => scopedItemKeys[index] ?? index, [scopedItemKeys]);
 
-  // W3：显式滚动命令经自定义 scrollToFn 包裹程序滚动抑制窗口，防止被 onScroll 误判为用户上滑
+  // W3：显式滚动命令经自定义 scrollToFn 包裹程序滚动抑制窗口并清除陈旧阅读锚点，防止被 onScroll 误判为用户上滑或被 ResizeObserver 拉回原处
   const handleVirtualizerScrollTo = useCallback<typeof elementScroll>(
     (offset, options, instance) => {
       const el = scrollContainerRef.current;
+      anchorExecutor.clearReadingAnchor();
       controller.markProgrammaticScroll();
       elementScroll(offset, options, instance);
       if (el) {
         controller.syncScrollTop(el.scrollTop);
       }
     },
-    [controller, scrollContainerRef],
+    [anchorExecutor, controller, scrollContainerRef],
   );
 
   // 按 6072e9be6 恢复（LP-0592 / LP-0160）：保活当前阅读锚点、正在行内编辑、流式活跃、跳转锚点与跨轮划词选区行；
@@ -860,6 +876,7 @@ function createTranscriptKeyDownHandler(
   pendingRestoreRef: RefObject<TranscriptScrollSnapshot | null>,
   controller: ScrollAnchorController,
   anchorExecutor: TranscriptAnchorExecutor,
+  onUserCancelPendingJump: () => void,
 ) {
   return (event: KeyboardEvent<HTMLDivElement>) => {
     const el = scrollContainerRef.current;
@@ -874,6 +891,7 @@ function createTranscriptKeyDownHandler(
     const deltaY = isUpKey ? -1 : 1;
     if (canNestedVerticalScrollConsume(event.target, el, deltaY)) return;
     pendingRestoreRef.current = null;
+    onUserCancelPendingJump();
     anchorExecutor.onUserScrollIntent();
     controller.onUserScrollIntent(isUpKey ? "up" : "down");
   };
@@ -994,6 +1012,93 @@ function triggerTopLoadOlderIfEligible(
   }
 }
 
+interface PendingVirtualScrollTarget {
+  readonly targetId: string;
+  readonly resolvedItemId: string;
+  attempts: number;
+  readonly maxAttempts: number;
+}
+
+const MAX_PENDING_VIRTUAL_SCROLL_ATTEMPTS = 16;
+
+function findMountedRowElById(listEl: HTMLElement | null, itemId: string): HTMLElement | null {
+  if (!listEl || !itemId) return null;
+  const escaped = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(itemId) : itemId.replace(/["\\]/g, "\\$&");
+  const rowEl = listEl.querySelector<HTMLElement>(`:scope > [data-index][data-row-id="${escaped}"]`);
+  return rowEl ?? null;
+}
+
+/**
+ * 在 ResizeObserver 回调（W1）或 useLayoutEffect 内同步收敛待定位的虚拟列表目标：
+ * - 目标行已挂载：计算居中钳位 scrollTop 并同步对齐，收敛完成（误差 < 1.5px 或达到钳位边界/重试上限）后
+ *   取消 TanStack 残余 scrollState、捕获新视口阅读锚点并回调触发 1400ms 高亮脉冲；
+ * - 目标行仍未挂载（前序行实测高度远超估算值）：按最新偏移重算并再次触发 scrollToIndex，零 setTimeout / 零 rAF 追帧。
+ */
+function reconcilePendingVirtualScrollTarget<T extends TranscriptRowItem>(params: {
+  readonly scrollEl: HTMLElement | null;
+  readonly listEl: HTMLElement | null;
+  readonly items: readonly T[];
+  readonly pendingRef: { current: PendingVirtualScrollTarget | null };
+  readonly controller: ScrollAnchorController;
+  readonly anchorExecutor: TranscriptAnchorExecutor;
+  readonly virtualizer: {
+    readonly getOffsetForIndex: (index: number, align?: "auto" | "start" | "center" | "end") => [number, string] | undefined;
+    readonly scrollToIndex: (index: number, options?: { readonly align?: "auto" | "start" | "center" | "end" }) => void;
+    readonly cancelScroll?: () => void;
+  };
+  readonly onTargetMounted?: (itemId: string, element: HTMLElement) => void;
+}): boolean {
+  const { scrollEl, listEl, items, pendingRef, controller, anchorExecutor, virtualizer, onTargetMounted } = params;
+  const pending = pendingRef.current;
+  if (!pending || !scrollEl) return false;
+
+  let idx = findTranscriptRowIndexForScroll(items, pending.resolvedItemId);
+  if (idx < 0 && pending.targetId !== pending.resolvedItemId) {
+    idx = findTranscriptRowIndexForScroll(items, pending.targetId);
+  }
+  if (idx < 0) {
+    pendingRef.current = null;
+    return false;
+  }
+
+  const matchedItem = items[idx]!;
+  const rowEl = findMountedRowElById(listEl, matchedItem.id);
+  if (rowEl) {
+    const targetEl = rowEl.querySelector<HTMLElement>("article[data-message-id]") ?? rowEl;
+    const clampedTarget = computeCenteredScrollTopForElement(scrollEl, targetEl);
+    if (Math.abs(clampedTarget - scrollEl.scrollTop) >= 1 && pending.attempts < pending.maxAttempts) {
+      pending.attempts += 1;
+      virtualizer.cancelScroll?.();
+      controller.markProgrammaticScroll();
+      scrollEl.scrollTop = clampedTarget;
+      controller.syncScrollTop(scrollEl.scrollTop);
+    }
+    const settledTarget = computeCenteredScrollTopForElement(scrollEl, targetEl);
+    if (Math.abs(settledTarget - scrollEl.scrollTop) < 1.5 || pending.attempts >= pending.maxAttempts) {
+      pendingRef.current = null;
+      virtualizer.cancelScroll?.();
+      controller.beginProgrammaticNavigation({ smooth: false, targetTop: scrollEl.scrollTop, durationMs: 160 });
+      // 优先锚定刚居中的目标行本身，防止目标上方刚挂载的 overscan 行在后续测量变高时把目标顶离视口中心。
+      anchorExecutor.syncBaseline(matchedItem.id);
+      onTargetMounted?.(matchedItem.id, targetEl);
+    }
+    return true;
+  }
+
+  if (pending.attempts >= pending.maxAttempts) {
+    pendingRef.current = null;
+    return false;
+  }
+  const offsetInfo = virtualizer.getOffsetForIndex(idx, "center");
+  if (offsetInfo && Math.abs(offsetInfo[0] - scrollEl.scrollTop) >= 1) {
+    pending.attempts += 1;
+    controller.beginProgrammaticNavigation({ smooth: false, durationMs: 600 });
+    anchorExecutor.clearReadingAnchor();
+    virtualizer.scrollToIndex(idx, { align: "center" });
+  }
+  return true;
+}
+
 /**
  * 基于 `@tanstack/react-virtual` 的动态高度会话正文虚拟滚动引擎。
  *
@@ -1041,6 +1146,7 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
   onReturnToLatest,
   onReachedBottomRead,
   onRegisterScrollToItem,
+  onVirtualScrollTargetMounted,
   jumpToBottomLabel = "跳转到最新消息",
   runningJumpToBottomLabel = "会话正在执行，跳转到最新消息",
   // 按 v0.1.3 基线还原（UIP-0138）：正文滚动容器默认无障碍名称恢复为「会话消息」（桌面与手机共用）
@@ -1067,6 +1173,11 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
   onReturnToLatestRef.current = onReturnToLatest;
   const onReachedBottomReadRef = useRef(onReachedBottomRead);
   onReachedBottomReadRef.current = onReachedBottomRead;
+  const onVirtualScrollTargetMountedRef = useRef(onVirtualScrollTargetMounted);
+  onVirtualScrollTargetMountedRef.current = onVirtualScrollTargetMounted;
+  const pendingScrollTargetRef = useRef<PendingVirtualScrollTarget | null>(null);
+  const programmaticNavResizeRef = useRef<((scrollEl: HTMLElement) => boolean) | null>(null);
+  const cancelPendingJumpRef = useRef<(() => void) | null>(null);
   const pinnedItemIdSet = useMemo(() => new Set<string>(pinnedItemIds ?? []), [pinnedItemIds]);
   const pinnedItemIdsRef = useRef<ReadonlySet<string>>(pinnedItemIdSet);
   pinnedItemIdsRef.current = pinnedItemIdSet;
@@ -1111,6 +1222,7 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
         savedItemSizesRef.current = null;
       },
       onApplyShrinkBuffer: (el, bufferPx) => applyShrinkBufferCssVar(el, bufferPx),
+      onProgrammaticNavResize: scrollEl => programmaticNavResizeRef.current?.(scrollEl) ?? false,
     }),
   );
 
@@ -1205,22 +1317,70 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
   const latestSnapshotCtxRef = useRef({ sessionKey, items, scopedItemKeys, virtualizer, scrollSnapshotStore });
   latestSnapshotCtxRef.current = { sessionKey, items, scopedItemKeys, virtualizer, scrollSnapshotStore };
 
-  // 按 6072e9be6 恢复（LP-0656）+ OPT-035 缺陷 1 修复：暴露按条目 ID / turnId 滚入虚拟视口的回调，
-  // 使引用定位与用户消息导航均能驱动已加载但被虚拟卸载的屏外消息及远端补载消息挂载。
+  const reconcilePendingJump = useCallback(
+    (scrollEl: HTMLElement | null) =>
+      reconcilePendingVirtualScrollTarget({
+        scrollEl,
+        listEl: listContainerRef.current,
+        items: latestSnapshotCtxRef.current.items,
+        pendingRef: pendingScrollTargetRef,
+        controller,
+        anchorExecutor,
+        virtualizer: latestSnapshotCtxRef.current.virtualizer,
+        onTargetMounted: (itemId, el) => onVirtualScrollTargetMountedRef.current?.(itemId, el),
+      }),
+    [anchorExecutor, controller],
+  );
+  programmaticNavResizeRef.current = scrollEl => reconcilePendingJump(scrollEl);
+
+  const handleUserCancelPendingJump = useCallback(() => {
+    if (pendingScrollTargetRef.current) {
+      pendingScrollTargetRef.current = null;
+      latestSnapshotCtxRef.current.virtualizer.cancelScroll?.();
+    }
+  }, []);
+  cancelPendingJumpRef.current = handleUserCancelPendingJump;
+
+  // 覆盖目标行刚挂载且高度恰好等于估算值（未触发新 ResizeObserver）的边界：绘制前同步居中收敛并触发高亮。
+  useLayoutEffect(() => {
+    if (!pendingScrollTargetRef.current) return;
+    reconcilePendingJump(scrollContainerRef.current);
+  }, [items, reconcilePendingJump, virtualItems]);
+
+  // 按 6072e9be6 恢复（LP-0656）+ OPT-035 缺陷 1 修复 + 跨大高度未测量收敛修复：
+  // 登记待定位目标并清除陈旧 readingAnchor，通过 ResizeObserver（W1）与 useLayoutEffect 同步居中收敛，避免被拽回原位。
   useEffect(() => {
     if (!onRegisterScrollToItem) return;
     const scrollToItem = (targetId: string): boolean => {
-      if (!targetId) return false;
+      if (!targetId) {
+        pendingScrollTargetRef.current = null;
+        return false;
+      }
       const cur = latestSnapshotCtxRef.current;
       const idx = findTranscriptRowIndexForScroll(cur.items, targetId);
-      if (idx < 0) return false;
-      controller.beginProgrammaticNavigation({ smooth: false, durationMs: 320 });
+      if (idx < 0) {
+        pendingScrollTargetRef.current = null;
+        return false;
+      }
+      const resolvedItemId = cur.items[idx]!.id;
+      controller.beginProgrammaticNavigation({ smooth: false, durationMs: 600 });
+      anchorExecutor.clearReadingAnchor();
+      pendingScrollTargetRef.current = {
+        targetId,
+        resolvedItemId,
+        attempts: 0,
+        maxAttempts: MAX_PENDING_VIRTUAL_SCROLL_ATTEMPTS,
+      };
+      if (findMountedRowElById(listContainerRef.current, resolvedItemId)) {
+        reconcilePendingJump(scrollContainerRef.current);
+        return true;
+      }
       cur.virtualizer.scrollToIndex(idx, { align: "center" });
       return true;
     };
     onRegisterScrollToItem(scrollToItem);
     return () => onRegisterScrollToItem(null);
-  }, [controller, onRegisterScrollToItem]);
+  }, [anchorExecutor, controller, onRegisterScrollToItem, reconcilePendingJump]);
 
   const persistCurrentSnapshot = useCallback(
     (targetSessionKey: string | null, el: HTMLElement | null) => {
@@ -1295,19 +1455,21 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
     isBlockedRef,
     onBottomBlockedRef,
     onUserScrollDeltaRef,
+    onUserCancelPendingJump: handleUserCancelPendingJump,
     maybeTriggerTopLoadOlder,
     onAfterScroll: handleAfterScroll,
   });
 
   const handleKeyDown = useMemo(
-    () => createTranscriptKeyDownHandler(scrollContainerRef, pendingRestoreRef, controller, anchorExecutor),
-    [anchorExecutor, controller],
+    () => createTranscriptKeyDownHandler(scrollContainerRef, pendingRestoreRef, controller, anchorExecutor, handleUserCancelPendingJump),
+    [anchorExecutor, controller, handleUserCancelPendingJump],
   );
 
   const handleJumpToBottomClick = useCallback(() => {
     // 按 6072e9be6 恢复（LP-0554）：旧位置 assets/harness/features/conversation/conversation-pane.js:1823-1840
     // DETACHED 模式点击回底按钮直接走 returnToLiveTail 回归实时尾端，不走本地滚底也不上报已读；
     // LIVE_TAIL 模式展开折叠输入区、恢复 autoFollow、清收缩缓冲并滚底后触发 triggerReachedBottomRead。
+    handleUserCancelPendingJump();
     if (isDetachedRef.current && typeof onReturnToLatestRef.current === "function") {
       onReturnToLatestRef.current();
       return;
@@ -1321,7 +1483,7 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
     anchorExecutor.syncBaseline();
     persistCurrentSnapshot(sessionKey, el);
     onReachedBottomReadRef.current?.();
-  }, [anchorExecutor, controller, persistCurrentSnapshot, pinContainerToBottom, sessionKey]);
+  }, [anchorExecutor, controller, handleUserCancelPendingJump, persistCurrentSnapshot, pinContainerToBottom, sessionKey]);
 
   const effectiveOlderLoading = isLoadingOlder || localLoadingOlder;
   // 按 6072e9be6 恢复（LP-0559）：拆分会话顶部翻页与单轮过程记录补载锁，单轮 itemCursor 在途时不锁死顶部「加载更早的消息」按钮。
@@ -1579,6 +1741,7 @@ function useTranscriptSessionEffects({
       prevSessionKeyRef.current = sessionKey;
       olderLoadInFlightRef.current = false;
       didInitialPositionRef.current = false;
+      cancelPendingJumpRef.current?.();
       const nextStorageKey = normalizeTranscriptScrollSnapshotKey(sessionKey);
       const incoming = initialScrollSnapshot ?? (nextStorageKey ? scrollSnapshotStore.get(nextStorageKey) : null);
       savedItemSizesRef.current = incoming?.itemSizes ?? null;
@@ -1629,6 +1792,7 @@ function useTranscriptSessionEffects({
     if (userSendSignal === undefined || prevUserSendSignalRef.current === userSendSignal) return;
     prevUserSendSignalRef.current = userSendSignal;
     pendingRestoreRef.current = null;
+    cancelPendingJumpRef.current?.();
     controller.onUserSendMessage();
     const el = scrollContainerRef.current;
     applyShrinkBufferCssVar(el, 0);

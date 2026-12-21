@@ -18,9 +18,8 @@ import {
 import { flattenSidebarTree } from "../apps/elves-workspace/src/engines/virtual/sidebarTree.ts";
 import { importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 
-const { captureFirstVisibleRowAnchor, createTranscriptAnchorExecutor, decideShrinkBufferPolicy } = await importWorkspaceModule(
-  "apps/elves-workspace/src/engines/virtual/transcriptAnchorExecutor.ts",
-);
+const { captureFirstVisibleRowAnchor, computeCenteredScrollTopForElement, createTranscriptAnchorExecutor, decideShrinkBufferPolicy } =
+  await importWorkspaceModule("apps/elves-workspace/src/engines/virtual/transcriptAnchorExecutor.ts");
 
 test("scrollAnchor: 导出阈值常量与 Elves 产品规范真源 100% 一致", () => {
   assert.equal(MAX_SCROLL_SHRINK_BUFFER_PX, 160);
@@ -908,6 +907,135 @@ test("[LP-0149] 非切页 ResizeObserver 容器高度缩至 0 再恢复正常高
     // 源码守卫：VirtualizedTranscript handleScroll 同步拦截 clientHeight <= 0
     const vtSrc = readFileSync(path.resolve(import.meta.dirname, "..", "apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"), "utf8");
     assert.match(vtSrc, /if\s*\(\s*el\.clientHeight\s*<=\s*0\s*\)\s*return;/, "VirtualizedTranscript handleScroll 须忽略零高度触发的归零滚动");
+
+    executor.dispose();
+  } finally {
+    if (prevHtmlElement === undefined) delete globalThis.HTMLElement;
+    else globalThis.HTMLElement = prevHtmlElement;
+    if (prevResizeObserver === undefined) delete globalThis.ResizeObserver;
+    else globalThis.ResizeObserver = prevResizeObserver;
+  }
+});
+
+test("transcriptAnchorExecutor: 编程式跳转期间禁止陈旧 readingAnchor 拉回，并支持 syncBaseline 指定目标行锚定", () => {
+  const prevHtmlElement = globalThis.HTMLElement;
+  const prevResizeObserver = globalThis.ResizeObserver;
+  let roCallback = null;
+  globalThis.HTMLElement = Object;
+  globalThis.ResizeObserver = class {
+    constructor(cb) {
+      roCallback = cb;
+    }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  };
+
+  try {
+    let scrollHeight = 20000;
+    const clientHeight = 800;
+    let scrollTop = 0;
+    let row0TopDoc = 72;
+    let targetTopDoc = 14800;
+    const targetHeight = 160;
+    const scrollEl = {
+      isConnected: true,
+      clientWidth: 900,
+      clientHeight,
+      get scrollHeight() {
+        return scrollHeight;
+      },
+      get scrollTop() {
+        return scrollTop;
+      },
+      set scrollTop(v) {
+        scrollTop = Math.max(0, Math.min(Math.max(0, scrollHeight - clientHeight), v));
+      },
+      style: { setProperty() {}, removeProperty() {} },
+      getBoundingClientRect: () => ({ top: 0, bottom: clientHeight, left: 0, right: 900, width: 900, height: clientHeight }),
+    };
+    const row0 = {
+      isConnected: true,
+      hasAttribute: name => name === "data-index",
+      getAttribute: name => (name === "data-index" ? "0" : name === "data-row-id" ? "row-0" : null),
+      getBoundingClientRect: () => ({
+        top: row0TopDoc - scrollTop,
+        bottom: row0TopDoc + 120 - scrollTop,
+        left: 0,
+        right: 900,
+        width: 900,
+        height: 120,
+      }),
+    };
+    const targetRow = {
+      isConnected: true,
+      hasAttribute: name => name === "data-index",
+      getAttribute: name => (name === "data-index" ? "81" : name === "data-row-id" ? "row-target" : null),
+      getBoundingClientRect: () => ({
+        top: targetTopDoc - scrollTop,
+        bottom: targetTopDoc + targetHeight - scrollTop,
+        left: 0,
+        right: 900,
+        width: 900,
+        height: targetHeight,
+      }),
+    };
+    const listEl = {
+      isConnected: true,
+      clientWidth: 900,
+      children: [row0, targetRow],
+      querySelector: () => null,
+    };
+
+    const controller = createScrollAnchorController({ initialAutoFollow: false });
+    let resizeHookCalls = 0;
+    const executor = createTranscriptAnchorExecutor({
+      controller,
+      getScrollEl: () => scrollEl,
+      getListEl: () => listEl,
+      getRuntimeContext: () => ({ itemCount: 90, isStreamingOrRunning: false }),
+      onProgrammaticNavResize: () => {
+        resizeHookCalls += 1;
+        return true;
+      },
+    });
+
+    executor.attach();
+    executor.onUserScrollSettled();
+    assert.deepEqual(executor.getReadingAnchor(), { rowId: "row-0", topOffsetPx: 72 });
+
+    // 验证居中公式与贴顶/贴底钳位
+    assert.equal(computeCenteredScrollTopForElement(scrollEl, targetRow), 14480);
+    targetTopDoc = 40;
+    assert.equal(computeCenteredScrollTopForElement(scrollEl, targetRow), 0);
+    targetTopDoc = 19950;
+    assert.equal(computeCenteredScrollTopForElement(scrollEl, targetRow), 19200);
+    targetTopDoc = 14800;
+
+    // 发起编程式跳转：滚到目标消息居中处 14480，即使 row-0 仍留在 DOM，RO 也绝不能把 scrollTop 拽回 0
+    controller.beginProgrammaticNavigation({ smooth: false, durationMs: 600 });
+    executor.clearReadingAnchor();
+    scrollEl.scrollTop = 14480;
+    scrollHeight = 20500;
+    roCallback([{ target: listEl }]);
+    assert.equal(resizeHookCalls, 1, "编程式跳转期间 RO 应调用 onProgrammaticNavResize 推进目标收敛");
+    assert.equal(scrollEl.scrollTop, 14480, "编程式跳转期间绝不能被陈旧 readingAnchor 拉回原位置 0");
+    assert.equal(executor.getReadingAnchor(), null, "未显式 syncBaseline 前不得误抓过渡态第 0 行");
+
+    // 居中完成后锁定目标行本身作为 readingAnchor（即使仍在 160ms 保护期内，RO 也不得清空该目标锚点）；
+    // 模拟目标上方未测量 overscan 行变高把文档下移 500px，目标行须在保护期内与保护期后都纹丝不动。
+    executor.syncBaseline("row-target");
+    assert.deepEqual(executor.getReadingAnchor(), { rowId: "row-target", topOffsetPx: 320 });
+    row0TopDoc = 72;
+    targetTopDoc = 15300;
+    scrollHeight = 21000;
+    roCallback([{ target: listEl }]);
+    assert.equal(scrollEl.scrollTop, 14980, "编程式跳转保护期内上方未测量行变高后须继续维持刚居中的目标行纹丝不动");
+    controller.clearProgrammaticNavigation();
+    targetTopDoc = 15700;
+    scrollHeight = 21400;
+    roCallback([{ target: listEl }]);
+    assert.equal(scrollEl.scrollTop, 15380, "保护期结束后上方行变高仍须维持刚居中的目标行纹丝不动");
 
     executor.dispose();
   } finally {

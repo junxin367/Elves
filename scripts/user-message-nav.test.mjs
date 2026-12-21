@@ -3632,9 +3632,19 @@ test("[OPT-035] 缺陷 1 修复：VirtualizedTranscript.scrollToItem 兼容 id �
     "目标不在 visibleItems 中必须返回 false",
   );
 
-  // 源码约束：handleTrackPointerDown 不在按下瞬间 setPointerCapture，且点按统一走 onExecuteEntryJump 并设置防重窗口
+  // 源码约束：handleTrackPointerDown 不在按下瞬间 setPointerCapture，且点按统一走 onExecuteEntryJump 并设置防重窗口；
+  // 远端补载返回后不得再依赖固定 setTimeout(32) 盲等 React commit 或 tryFinishMount 重试，改由 pendingRemoteJump + ResizeObserver 收敛居中与高亮。
   const partsSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/UserMessageNavRailParts.tsx"), "utf8");
   const downBlock = partsSrc.slice(partsSrc.indexOf("const handleTrackPointerDown"), partsSrc.indexOf("const handleTrackPointerMove"));
   assert.doesNotMatch(downBlock, /setPointerCapture/, "handleTrackPointerDown 严禁立即 setPointerCapture 吞掉子按钮原生 click");
   assert.match(partsSrc, /onExecuteEntryJump/, "轨道点按必须统一收敛至 executeEntryJump（覆盖已加载与未加载项）");
+  assert.doesNotMatch(partsSrc, /setTimeout\(resolve,\s*32\)/, "executeEntryJump 不得依赖固定 32ms 盲等 React commit");
+  const scrollHelpersSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationPaneScrollHelpers.ts"), "utf8");
+  assert.match(scrollHelpersSrc, /pendingRemoteJumpRef/, "远端补载当帧未 commit 时须登记待定位意图等待新 visibleItems 提交");
+  assert.doesNotMatch(scrollHelpersSrc, /tryFinishMount/, "不得再用仅重试 2 次的 setTimeout 盲等屏外节点挂载");
+  assert.match(scrollHelpersSrc, /behavior === "auto" && tryScrollVirtualTarget/, "即时定位已挂载目标须统一经 scrollToItem 锁定目标行锚点");
+  const vtSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"), "utf8");
+  assert.match(vtSrc, /onVirtualScrollTargetMounted/, "VirtualizedTranscript 须在目标挂载居中到位后回调触发高亮");
+  assert.match(vtSrc, /clearReadingAnchor/, "VirtualizedTranscript 须在编程式滚动前清除陈旧 readingAnchor");
+  assert.match(vtSrc, /cancelScroll/, "VirtualizedTranscript 须在目标到位或用户滚动时取消 TanStack 残余 scrollState");
 });

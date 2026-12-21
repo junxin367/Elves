@@ -1,5 +1,5 @@
 import { type ContextMenuItem, Icon, cn, copyText } from "@elves/ui";
-import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { canForkOrRewind } from "../../../../../assets/harness/core/action-guards.js";
 import { MarkdownView } from "../../engines/markdown";
 import { type ScrollAnchorController, VirtualizedTranscript } from "../../engines/virtual";
@@ -366,6 +366,7 @@ function ConversationTranscriptStage({ props, refs, state, handlers }: Conversat
         isBlockedFromReengage={isBlockedFromReengage}
         onBottomScrollWhileBlocked={handleBottomScrollWhileBlocked}
         onRegisterScrollToItem={refs.handleRegisterScrollToItem}
+        onVirtualScrollTargetMounted={state.interactions.handleVirtualScrollTargetMounted}
         onUserScrollDelta={handlers.onUserScrollDelta}
         onBeforeJumpToBottom={handlers.onBeforeJumpToBottom}
         isDetached={windowMode === "detached"}
@@ -489,6 +490,7 @@ export function ConversationPane(props: ConversationPaneProps & { readonly media
   const interactions = useConversationPaneInteractions({
     transcriptHostRef,
     scrollToItemRef,
+    scrollAnchorRef: localScrollAnchorRef,
     threadId: pane.threadId,
     bindingEpoch: pane.bindingEpoch,
     onJumpToMessage: props.onJumpToMessage,
@@ -507,6 +509,12 @@ export function ConversationPane(props: ConversationPaneProps & { readonly media
   // 透传 autoFollow 变更守卫与 dock 生命周期（LP-0840 / LP-0554）
   const lifecycle = usePaneReadAndDockLifecycle({ props, localScrollAnchorRef, jumpingToBottomRef });
   const { dock } = lifecycle;
+
+  // 远端 turnsAround 返回后若当帧尚未 commit 新 visibleItems，在下次 commit 完成时同步消费待定位目标（零固定延时盲等）。
+  const { flushPendingRemoteJump } = interactions;
+  useLayoutEffect(() => {
+    flushPendingRemoteJump(lifecycle.visibleItems);
+  }, [flushPendingRemoteJump, lifecycle.visibleItems]);
 
   const selectedModel = useMemo(() => models.find(m => m.id === selectedModelId) ?? null, [models, selectedModelId]);
   const sessionKey = `${pane.paneId}:${pane.threadId ?? "$new"}:${pane.bindingEpoch}`;

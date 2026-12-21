@@ -368,10 +368,8 @@ export function useNavRailRemoteJump({
           verifyTarget: verifyRemoteTarget,
         });
         if (outcome.ok) {
-          // 远端 turnsAround 返回后使用短宏任务等待 React/虚拟列表同步新轮 items（避免失焦窗口 rAF 节流），
-          // 再执行单次即时定位；若目标已不存在/回退，静默中止绝不误跳相邻消息且不弹报错 Toast（OPT-035）。
-          await new Promise<void>(resolve => setTimeout(resolve, 32));
-          if (abortController.signal.aborted) return;
+          // 远端 turnsAround 返回后直接交由 ConversationPane 定位（若新窗口尚未 commit 到 visibleItems，则由其 pendingRemoteJump 监听下一轮 commit 自动执行，
+          // 替代旧固定 32ms 盲等）；目标不存在或已被删除时静默中止，绝不误跳相邻消息且不弹报错 Toast（OPT-035）。
           onJumpToMessage(outcome.messageId, { ...entry, loaded: false, messageId: outcome.messageId, turnId: outcome.turnId } as Parameters<
             typeof onJumpToMessage
           >[1]);

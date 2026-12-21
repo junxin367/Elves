@@ -219,6 +219,7 @@ export function tryScrollVirtualTarget(scrollToItem: ((targetId: string) => bool
 export function useConversationPaneInteractions({
   transcriptHostRef,
   scrollToItemRef,
+  scrollAnchorRef,
   threadId,
   bindingEpoch,
   onJumpToMessage,
@@ -227,6 +228,9 @@ export function useConversationPaneInteractions({
 }: {
   readonly transcriptHostRef: RefObject<HTMLDivElement | null>;
   readonly scrollToItemRef?: RefObject<((targetId: string) => boolean) | null>;
+  readonly scrollAnchorRef?: RefObject<{
+    readonly beginProgrammaticNavigation?: (opts?: { readonly smooth?: boolean; readonly durationMs?: number }) => unknown;
+  } | null>;
   readonly threadId: string | null;
   readonly bindingEpoch: number;
   readonly onJumpToMessage?: (messageId: string, entry?: UserMessageNavEntry) => void;
@@ -265,18 +269,15 @@ export function useConversationPaneInteractions({
   });
 
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const pendingJumpTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const pendingJumpRafRef = useRef<number | null>(null);
+  const pendingRemoteJumpRef = useRef<{
+    readonly messageId: string;
+    readonly entry?: UserMessageNavEntry;
+    readonly itemsAtRequest: readonly TranscriptItem[] | null;
+  } | null>(null);
+  const latestVisibleItemsRef = useRef<readonly TranscriptItem[] | null>(null);
 
   const clearPendingVirtualJump = useCallback(() => {
-    if (pendingJumpTimerRef.current) {
-      clearTimeout(pendingJumpTimerRef.current);
-      pendingJumpTimerRef.current = null;
-    }
-    if (pendingJumpRafRef.current !== null && typeof cancelAnimationFrame === "function") {
-      cancelAnimationFrame(pendingJumpRafRef.current);
-      pendingJumpRafRef.current = null;
-    }
+    pendingRemoteJumpRef.current = null;
   }, []);
 
   // 用户要求（I-07 / V-02）：切换会话 threadId 或 bindingEpoch 时自动关闭当前打开的图片/视频灯箱，避免跨会话残留预览
@@ -307,79 +308,101 @@ export function useConversationPaneInteractions({
     [clearPendingVirtualJump],
   );
 
-  const focusMountedMessageNode = useCallback((targetEl: HTMLElement, messageId: string, behavior: ScrollBehavior, reducedMotion: boolean) => {
-    if (!reducedMotion) {
-      const resolvedId = targetEl.getAttribute("data-message-id") || messageId;
-      setHighlightedMessageId(resolvedId);
-      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
-      highlightTimerRef.current = setTimeout(() => {
-        setHighlightedMessageId(prev => (prev === resolvedId ? null : prev));
-      }, USER_MSG_NAV_FLASH_MS);
-    }
-    targetEl.scrollIntoView({ behavior, block: "center" });
-  }, []);
+  const focusMountedMessageNode = useCallback(
+    (targetEl: HTMLElement, messageId: string, behavior: ScrollBehavior, reducedMotion: boolean, shouldScroll = true) => {
+      if (!reducedMotion) {
+        const resolvedId = targetEl.getAttribute("data-message-id") || messageId;
+        setHighlightedMessageId(resolvedId);
+        if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = setTimeout(() => {
+          setHighlightedMessageId(prev => (prev === resolvedId ? null : prev));
+        }, USER_MSG_NAV_FLASH_MS);
+      }
+      if (shouldScroll) {
+        targetEl.scrollIntoView({ behavior, block: "center" });
+      }
+    },
+    [],
+  );
 
-  const handleJumpToMessage = useCallback(
-    (messageId: string, entry?: UserMessageNavEntry): boolean => {
-      clearPendingVirtualJump();
+  const handleVirtualScrollTargetMounted = useCallback(
+    (itemId: string, element: HTMLElement) => {
+      const reducedMotion =
+        typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      // 虚拟列表已在 ResizeObserver（W1）或 useLayoutEffect 内完成同步居中对齐，此处仅触发 1400ms 高亮脉冲，不二次调用 scrollIntoView。
+      focusMountedMessageNode(element, itemId, "auto", reducedMotion, false);
+    },
+    [focusMountedMessageNode],
+  );
+
+  const executeJumpToMessage = useCallback(
+    (messageId: string, entry?: UserMessageNavEntry, fromPendingFlush = false): boolean => {
+      if (!fromPendingFlush) {
+        clearPendingVirtualJump();
+      }
       // 按 6072e9be6 恢复（LP-0159）：prefers-reduced-motion 或远端补载后的首次即时定位禁用 smooth 平滑滚动。
       const reducedMotion =
         typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
       const isRemoteImmediate = (entry as { readonly loaded?: boolean } | undefined)?.loaded === false;
       const behavior: ScrollBehavior = reducedMotion || isRemoteImmediate ? "auto" : "smooth";
 
-      let targetEl = findTranscriptMessageNode(transcriptHostRef.current, messageId, entry?.turnId);
+      const targetEl = findTranscriptMessageNode(transcriptHostRef.current, messageId, entry?.turnId);
       if (targetEl) {
+        // 即时定位（远端 turnsAround 返回或 prefers-reduced-motion）优先走 VirtualizedTranscript.scrollToItem，
+        // 统一经 syncBaseline(targetRowId) 锁定目标行锚点并清理 TanStack 残余 scrollState，
+        // 防止目标上方刚挂载的 overscan 行在后续测量变高时将已居中目标顶离视口（实测曾偏移 20~3950px）。
+        if (behavior === "auto" && tryScrollVirtualTarget(scrollToItemRef?.current, messageId, entry?.turnId)) {
+          onJumpToMessage?.(messageId, entry);
+          return true;
+        }
+        if (fromPendingFlush) {
+          scrollAnchorRef?.current?.beginProgrammaticNavigation?.({ smooth: false, durationMs: 160 });
+        }
         focusMountedMessageNode(targetEl, messageId, behavior, reducedMotion);
         onJumpToMessage?.(messageId, entry);
         return true;
       }
 
-      // 用户要求（OPT-035 缺陷 1 修复）：目标消息处于屏外被虚拟列表卸载时，先经 scrollToItem 驱动虚拟列表滚动挂载，
-      // 再同步/下一帧居中微调并触发 1400ms 高亮闪烁；未命中 visibleItems 返回 false 绝不误跳相邻消息。
+      // 用户要求（OPT-035 缺陷 1 修复）：目标消息处于屏外被虚拟列表卸载时，交由 VirtualizedTranscript 的 scrollToItem
+      // 在 ResizeObserver（W1）与 useLayoutEffect 内同步收敛居中并回调高亮，避免固定 setTimeout 盲等重试及被旧阅读锚点拉回。
       const scrolled = tryScrollVirtualTarget(scrollToItemRef?.current, messageId, entry?.turnId);
-      if (!scrolled) {
-        onJumpToMessage?.(messageId, entry);
-        return false;
-      }
-
-      targetEl = findTranscriptMessageNode(transcriptHostRef.current, messageId, entry?.turnId);
-      if (targetEl) {
-        focusMountedMessageNode(targetEl, messageId, "auto", reducedMotion);
+      if (scrolled) {
         onJumpToMessage?.(messageId, entry);
         return true;
       }
 
-      let settled = false;
-      const tryFinishMount = (remainingRetries: number) => {
-        if (settled) return;
-        const mountedEl = findTranscriptMessageNode(transcriptHostRef.current, messageId, entry?.turnId);
-        if (mountedEl) {
-          settled = true;
-          clearPendingVirtualJump();
-          focusMountedMessageNode(mountedEl, messageId, "auto", reducedMotion);
-          return;
-        }
-        if (remainingRetries <= 0) return;
-        pendingJumpTimerRef.current = setTimeout(() => {
-          pendingJumpTimerRef.current = null;
-          tryFinishMount(remainingRetries - 1);
-        }, 32);
-      };
-      if (typeof requestAnimationFrame === "function") {
-        pendingJumpRafRef.current = requestAnimationFrame(() => {
-          pendingJumpRafRef.current = null;
-          tryFinishMount(2);
-        });
+      // 远端 turnsAround 刚写回 store 时 React 可能尚未提交新 visibleItems：登记一次待定位意图等待新窗口 commit；
+      // 若下一次新窗口提交后仍未命中，则静默中止并返回 false，绝不误跳相邻消息。
+      if (!fromPendingFlush && isRemoteImmediate) {
+        pendingRemoteJumpRef.current = {
+          messageId,
+          entry,
+          itemsAtRequest: latestVisibleItemsRef.current,
+        };
+        return false;
       }
-      pendingJumpTimerRef.current = setTimeout(() => {
-        pendingJumpTimerRef.current = null;
-        tryFinishMount(2);
-      }, 32);
+
       onJumpToMessage?.(messageId, entry);
-      return true;
+      return false;
     },
-    [clearPendingVirtualJump, focusMountedMessageNode, onJumpToMessage, scrollToItemRef, transcriptHostRef],
+    [clearPendingVirtualJump, focusMountedMessageNode, onJumpToMessage, scrollAnchorRef, scrollToItemRef, transcriptHostRef],
+  );
+
+  const handleJumpToMessage = useCallback(
+    (messageId: string, entry?: UserMessageNavEntry): boolean => executeJumpToMessage(messageId, entry, false),
+    [executeJumpToMessage],
+  );
+
+  const flushPendingRemoteJump = useCallback(
+    (visibleItems: readonly TranscriptItem[]) => {
+      latestVisibleItemsRef.current = visibleItems;
+      const pending = pendingRemoteJumpRef.current;
+      if (!pending) return;
+      if (visibleItems === pending.itemsAtRequest) return;
+      pendingRemoteJumpRef.current = null;
+      executeJumpToMessage(pending.messageId, pending.entry, true);
+    },
+    [executeJumpToMessage],
   );
 
   const handleJumpToQuoteSource = useCallback(
@@ -486,6 +509,8 @@ export function useConversationPaneInteractions({
     videoLightboxState,
     closeVideoLightbox,
     handleJumpToMessage,
+    handleVirtualScrollTargetMounted,
+    flushPendingRemoteJump,
     handleJumpToQuoteSource,
     handleOpenMediaImage,
     handlePreviewMarkdownMedia,
