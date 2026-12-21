@@ -320,6 +320,7 @@ export interface ActivityGroupProps {
   readonly pausedForApproval?: boolean;
   readonly compacting?: boolean;
   readonly deferWorkingBelow?: boolean;
+  readonly reserveTrailingWorkSlot?: boolean;
   readonly historyLoad?: ActivityHistoryLoadMeta | null;
   readonly anyHistoryLoading?: boolean;
   readonly isLoadingOlder?: boolean;

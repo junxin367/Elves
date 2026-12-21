@@ -146,6 +146,7 @@ function renderRowActivityGroup(props: MessageRowProps, fallbackGroupId: string)
         pausedForApproval={pausedForApproval}
         compacting={props.compacting === true}
         deferWorkingBelow={item.activityDeferWorkingBelow === true}
+        reserveTrailingWorkSlot={item.activityReserveTrailingWorkSlot === true}
         historyLoad={item.activityHistoryLoad ?? null}
         anyHistoryLoading={props.anyHistoryLoading === true}
         isLoadingOlder={props.isLoadingOlder === true}

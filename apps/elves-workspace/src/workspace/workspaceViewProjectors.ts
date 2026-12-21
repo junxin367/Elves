@@ -180,6 +180,8 @@ declare module "./conversation/conversationCoreModel" {
     readonly activityKey?: string;
     /** 底部存在 pendingSteering 气泡时抑制上方“正在思考”流光，仅保留真实进行中工具进度（LP-0051） */
     readonly activityDeferWorkingBelow?: boolean;
+    /** 运行中轮次的末段活动组（且尚无最终正文）预留底部工作行高度，避免下一段思考流光把过程说明往上顶（UI-018） */
+    readonly activityReserveTrailingWorkSlot?: boolean;
     /** 绑定至该活动组的轮次较早过程记录分页参数（LP-0617 / LP-0051） */
     readonly activityHistoryLoad?: { readonly turnId: string; readonly cursor: string };
     /** 轮次终态提示（Claude 原生未回复/撤回提示与轮次中断“已停止”，LP-0563） */
@@ -3311,6 +3313,7 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
 
     const activityParts = content.filter((part): part is Extract<TurnContentPart, { readonly kind: "activity" }> => part.kind === "activity");
     const headerPart = timing.live ? activityParts[0] : activityParts.at(-1);
+    const lastActivityPart = activityParts.at(-1);
     const deferWorkingBelow = pendingSteerings.length > 0;
     let activitySeq = 0;
     for (const part of content) {
@@ -3322,6 +3325,7 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
       activitySeq += 1;
       const showSummary = part === headerPart;
       const collapsible = part.collapsible && showSummary;
+      const reserveTrailingWorkSlot = timing.live && timelineFinalIndex < 0 && !deferWorkingBelow && part === lastActivityPart;
       const firstEntry = part.entries[0];
       const firstEntryId = firstEntry ? (firstEntry.kind === "step" ? firstEntry.step.id : firstEntry.id) : "";
       // 区分“带较早过程记录按钮的空占位”与“纯等待思考占位”，防止同轮存在 pendingSteering 时与底部 pending-thinking 键冲突覆盖。（LP-0051 按 6072e9be6 恢复）
@@ -3344,6 +3348,7 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
         activitySummaryLabel: showSummary ? timing.summaryLabel : null,
         activityWorkCount: part.entries.length,
         ...(deferWorkingBelow ? { activityDeferWorkingBelow: true } : {}),
+        ...(reserveTrailingWorkSlot ? { activityReserveTrailingWorkSlot: true } : {}),
         ...(part.historyLoad ? { activityHistoryLoad: part.historyLoad } : {}),
       });
     }

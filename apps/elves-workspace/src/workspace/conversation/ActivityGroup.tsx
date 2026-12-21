@@ -402,6 +402,7 @@ export function ActivityGroup({
   pausedForApproval = false,
   compacting = false,
   deferWorkingBelow = false,
+  reserveTrailingWorkSlot = false,
   historyLoad = null,
   anyHistoryLoading = false,
   isLoadingOlder = false,
@@ -594,6 +595,21 @@ export function ActivityGroup({
               });
               if (pendingHistoryLoad) {
                 renderedBlocks.unshift(renderCommandGroup("history", [], false, pendingHistoryLoad));
+              }
+              const lastBlock = renderBlocks.at(-1);
+              if (effectiveWorking && !deferWorkingBelow && reserveTrailingWorkSlot && lastBlock && lastBlock.kind !== "command-group") {
+                // UI-018：运行中活动组以过程说明等非工具块收尾时，按 1:1 高度预留尾部工作行槽位，
+                // 避免下一段“正在思考”/工具汇总到达瞬间触发高度突增把上方正文向上顶跳。
+                renderedBlocks.push(
+                  <div
+                    key="trailing-work-slot"
+                    aria-hidden="true"
+                    data-trailing-work-slot="true"
+                    className="pointer-events-none select-none mt-[2px] mb-2 min-h-[26px] max-[760px]:min-h-[32px] [@media(hover:none)]:min-h-[32px] py-[3px] text-[1rem] leading-[1.4]"
+                  >
+                    {"\u00A0"}
+                  </div>,
+                );
               }
               return renderedBlocks;
             })()
