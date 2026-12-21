@@ -681,9 +681,27 @@ export interface ComposerFooterBarProps {
 }
 
 /**
+ * 统一判断输入区外置底栏是否实际渲染可见内容（供 ComposerFooterBar 与 ConversationDockStage 共用单一真源，
+ * 避免侧边会话在无统计、过期或外部占用态误撤 `.composer-area` 的 20px 底部预留空间）。
+ */
+export function resolveComposerFooterVisibility(params: {
+  readonly metrics?: ComposerMetricsSnapshot | null;
+  readonly tokenUsage?: SessionTokenUsageMetrics | null;
+  readonly activeTurnDurationMs?: number | null;
+  readonly quota?: ExternalQuotaSummary | null;
+}): { readonly hasMetrics: boolean; readonly hasQuota: boolean; readonly visible: boolean } {
+  const derivedSnapshot = deriveMetricsSnapshot(params.metrics, params.tokenUsage);
+  const hasMetrics = isComposerMetricsDisplayable(derivedSnapshot, params.activeTurnDurationMs ?? null);
+  const hasQuota = Boolean(
+    params.quota && ((params.quota.windows?.length ?? 0) > 0 || (params.quota.groups?.some(group => group.windows.length > 0) ?? false)),
+  );
+  return { hasMetrics, hasQuota, visible: hasMetrics || hasQuota };
+}
+
+/**
  * 输入区外置底栏（C-15，对齐基线 6072e9be6 conversation.css:131-164）：
  * - 主面板绝对定位在 `.composer-anchor` 底部外侧 `top-full h-[20px] px-[12px]`，占用 `.composer-area` 既有 20px 底边距，绝不撑高输入框；
- * - 侧边窄面板按组折行保持完整统计可见；
+ * - 侧边窄面板按组折行保持完整统计可见（单行 20px，无额外 pt，配合 ConversationDockStage 收敛外层 20px 底边距对齐主面板）；
  * - 左侧展示 `.composer-metrics` 会话 Token 统计（点击 2 列 subgrid `$` 明细），右侧展示 `.claude-usage` 5h/7d 额度条（点击 320px 弹层）。
  */
 export function ComposerFooterBar({
@@ -699,9 +717,12 @@ export function ComposerFooterBar({
   className,
 }: ComposerFooterBarProps) {
   const footerRef = useRef<HTMLDivElement | null>(null);
-  const derivedSnapshot = deriveMetricsSnapshot(metrics, tokenUsage);
-  const hasMetrics = isComposerMetricsDisplayable(derivedSnapshot, activeTurnDurationMs ?? null);
-  const hasQuota = Boolean(quota && ((quota.windows?.length ?? 0) > 0 || (quota.groups?.some(group => group.windows.length > 0) ?? false)));
+  const { hasMetrics, hasQuota, visible } = resolveComposerFooterVisibility({
+    metrics,
+    tokenUsage,
+    activeTurnDurationMs,
+    quota,
+  });
 
   // 按 v0.1.3 基线还原（UIP-0180）：主面板（桌面与手机共用）按右侧额度触发器实测宽度 + 2px 写入 --composer-quota-width，
   // 驱动左侧统计触发器 max-width: calc(100% - 24px - var(--composer-quota-width, 0px))，溢出时同步开启 10px 柔和渐隐；重置时清除残留 data-overflow。
@@ -714,7 +735,7 @@ export function ComposerFooterBar({
     return bindComposerFooterMetricsLayout(footerRef.current, isSidePane);
   }, [hasMetrics, hasQuota, isSidePane, metrics, tokenUsage, quota, selectedModelId]);
 
-  if (!hasMetrics && !hasQuota) return null;
+  if (!visible) return null;
 
   return (
     <div
@@ -722,8 +743,9 @@ export function ComposerFooterBar({
       data-role="composer-footer-bar"
       className={cn(
         "composer-footer-bar text-fg",
+        // 用户要求（2026-12-21）并对齐 v0.1.3 / 6072e9be6 基线：侧边底栏去掉多余 pt-0.5（2px），单行保持严格 20px 与主会话齐平。
         isSidePane
-          ? "static flex min-h-[20px] w-full min-w-0 flex-wrap items-center justify-between gap-x-[7px] gap-y-0 px-[14px] pt-0.5"
+          ? "static flex min-h-[20px] w-full min-w-0 flex-wrap items-center justify-between gap-x-[7px] gap-y-0 px-[14px]"
           : "pointer-events-none absolute inset-x-0 top-full h-[20px]",
         className,
       )}

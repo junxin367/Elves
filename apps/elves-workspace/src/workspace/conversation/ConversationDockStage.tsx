@@ -6,7 +6,7 @@ import type { RelatedOperationBannerItem, RelatedOperationRecord } from "../runt
 import { ApprovalDock } from "./ApprovalDock";
 import { GoalComposerRecoveryBanner } from "./ComposerAuxBars";
 import { ClaudeGoalNoticeBanner } from "./ComposerBanners";
-import type { ExternalQuotaSummary } from "./ComposerFooterBar";
+import { type ExternalQuotaSummary, resolveComposerFooterVisibility } from "./ComposerFooterBar";
 import type { SlashAutocompleteItem } from "./composerAutocompleteModel";
 import {
   APPROVAL_OUTSIDE_EXEMPT_SELECTOR,
@@ -439,7 +439,7 @@ export interface ConversationDockStageProps {
 
 /**
  * 底部文档流停靠区内部内容（C-01 + Q-01 + Q-06，对齐 6072e9be6 composer-dom.js:23-44 & conversation.css:1428-1449）：
- * - `.composer-area` 去除多余 `gap-2`，内边距 `pt-[4px] pb-[calc(20px+var(--safe-area-bottom,0px))] pl-[var(--content-padding-start,24px)] pr-[var(--content-padding-end,24px)] max-[760px]:px-3`，
+ * - `.composer-area` 去除多余 `gap-2`，内边距 `pt-[4px] pb-[calc(20px+var(--safe-area-bottom,0px))] pl-[var(--content-padding-start,24px)] pr-[var(--content-padding-end,24px)] max-[760px]:px-3`（侧边会话实际渲染文档流底部统计栏时收敛为 `pb-[var(--safe-area-bottom,0px)]`，避免与 static min-h-[20px] 统计栏叠加顶高编辑框），
  *   主面板宽度与居中完全由外层 `--content-padding-start` / `--content-padding-end` 驱动（未开阅读器 50vw 居中，开阅读器列内对称居中）；
  * - 将 Queue / Scheduled / Goal 统一包入 `.composer-context`（`mx-[12px] max-[760px]:mx-[8px] -mb-[1px]`，与 `.composer` 顶部 1px 无缝叠合；空态零占位）；
  * - 问答态启用 `.composer-dock-stage.is-qa-overlap`（收起态附加 `.is-approval-collapsed`），与 `workspace-app.css` Grid `1 / 1` 叠压规则精确联动。
@@ -532,11 +532,30 @@ export function ConversationDockStage({
     return attachApprovalAreaViewportFit(approvalAreaRef.current, { clearWhenEmpty: true });
   }, [hasActiveDock, isQaOverlap, isApprovalCollapsed, hasComposerContextContent, queuedItems.length]);
 
+  const shouldMountPromptComposer =
+    pane.paneKind !== "subagent" &&
+    (pane.capabilities.canSend || pane.capabilities.readOnly || Boolean(props.sideExpiredMode) || props.externalWriter === true);
+  // 与 PromptComposer / ComposerFooterBar 共用可见性判定（不依赖 :has() 以兼容旧版 Android WebView）：
+  // 侧边会话在非过期、非外部占用且实际展示统计或额度底栏时，将外层 20px 底边距收敛为 safe-area-bottom，避免底栏与 padding-bottom 叠加顶高编辑框。
+  const sideFooterInFlow =
+    isSidePane &&
+    shouldMountPromptComposer &&
+    !props.sideExpiredMode &&
+    !props.externalWriter &&
+    resolveComposerFooterVisibility({
+      metrics: props.composerMetrics,
+      tokenUsage: props.tokenUsage,
+      activeTurnDurationMs: props.activeTurnDurationMs,
+      quota: props.quotaSummary as ExternalQuotaSummary | null | undefined,
+    }).visible;
+
   return (
     <div
       data-role="composer-area"
+      data-side-footer-in-flow={sideFooterInFlow ? "true" : undefined}
       className={cn(
-        "composer-area w-full shrink-0 pt-[4px] pb-[calc(20px+var(--safe-area-bottom,0px))]",
+        "composer-area w-full shrink-0 pt-[4px]",
+        sideFooterInFlow ? "pb-[var(--safe-area-bottom,0px)]" : "pb-[calc(20px+var(--safe-area-bottom,0px))]",
         isSidePane ? "px-3" : "pl-[var(--content-padding-start,24px)] pr-[var(--content-padding-end,24px)] max-[760px]:px-3",
       )}
     >
@@ -622,8 +641,7 @@ export function ConversationDockStage({
         </div>
 
         {/* 按 6072e9be6 恢复（LP-0085 / LP-0508 / LP-0509）：非 subagent 只读态、过期只读态与 externalWriter 态仍挂载 PromptComposer（内部按 readOnly 禁用发送），保留只读态提示词优化右键提示与设置弹窗不卸载。 */}
-        {pane.paneKind !== "subagent" &&
-        (pane.capabilities.canSend || pane.capabilities.readOnly || Boolean(props.sideExpiredMode) || props.externalWriter === true) ? (
+        {shouldMountPromptComposer ? (
           <PromptComposer
             {...promptComposerBaseProps}
             onPreviewAttachmentVideo={props.onPreviewAttachmentVideo ?? onPreviewAttachmentVideo}

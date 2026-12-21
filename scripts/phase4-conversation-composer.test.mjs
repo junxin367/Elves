@@ -16906,3 +16906,81 @@ test("[UI-023] 会话渲染已编辑文件时机、引用图标统一、暂停�
   );
   assert.equal(fallbackSelectHtml.includes("Antigravity"), true, "冷启动兜底选项应格式化为可读品牌名 Antigravity");
 });
+
+test("侧边会话显示文档流 Token 统计栏时收敛 .composer-area 20px 底边距并移除多余 pt-0.5", async () => {
+  const React = (await import("react")).default;
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const server = await getComposerSsrServer();
+  const { ConversationDockStage } = await server.ssrLoadModule("/src/workspace/conversation/ConversationDockStage.tsx");
+  const { ComposerFooterBar } = await server.ssrLoadModule("/src/workspace/conversation/ComposerFooterBar.tsx");
+
+  const sampleMetrics = {
+    source: "antigravity",
+    turnId: "turn-1",
+    tokensPerSecond: 134,
+    steps: 1,
+    turnTokens: 371000,
+    totalTokens: 371000,
+  };
+  const sidePane = createConversationPaneIdentity({ paneId: "side-pane-1", paneKind: "side", threadId: "side-1", backend: "antigravity" });
+  const mainPane = createConversationPaneIdentity({ paneId: "main-pane-1", paneKind: "main", threadId: "main-1", backend: "antigravity" });
+
+  const renderDock = propsOverride =>
+    renderToStaticMarkup(
+      React.createElement(ConversationDockStage, {
+        props: {
+          pane: sidePane,
+          items: [],
+          connected: true,
+          ...propsOverride,
+        },
+        currentDockMode: "card",
+        updateDockMode: () => {},
+        dispatchDockEvent: () => {},
+        effectiveApprovals: [],
+        effectiveQuestions: [],
+        effectiveElicitations: [],
+        hasActiveDock: false,
+        compactComposerForDock: false,
+        onSubmitPrompt: () => {},
+        onPreviewAttachmentImage: () => {},
+      }),
+    );
+
+  // 1) 侧边有统计且可编辑 -> 收敛 bottom padding 为 safe-area-bottom，避免叠加顶高编辑框
+  const sideWithMetricsHtml = renderDock({ composerMetrics: sampleMetrics });
+  assert.match(sideWithMetricsHtml, /data-side-footer-in-flow="true"/, "侧边有可展示统计时须标记 data-side-footer-in-flow");
+  assert.match(sideWithMetricsHtml, /pb-\[var\(--safe-area-bottom,0px\)\]/, "侧边有统计时须将 .composer-area 底边距收敛为 safe-area-bottom");
+  assert.doesNotMatch(
+    sideWithMetricsHtml,
+    /data-role="composer-area"[^>]*pb-\[calc\(20px\+var\(--safe-area-bottom,0px\)\)\]/,
+    "侧边有统计时不得同时保留 20px 底边距",
+  );
+
+  // 2) 侧边无统计 / 过期 / 外部占用 -> 保持原 20px 底边距
+  for (const [label, extra] of [
+    ["无统计", { composerMetrics: null }],
+    ["过期只读", { composerMetrics: sampleMetrics, sideExpiredMode: "expired" }],
+    ["外部占用", { composerMetrics: sampleMetrics, externalWriter: true }],
+  ]) {
+    const html = renderDock(extra);
+    assert.doesNotMatch(html, /data-side-footer-in-flow="true"/, `侧边${label}态不得撤掉底边距`);
+    assert.match(html, /data-role="composer-area"[^>]*pb-\[calc\(20px\+var\(--safe-area-bottom,0px\)\)\]/, `侧边${label}态须保留 20px 底边距`);
+  }
+
+  // 3) 主会话有统计 -> 保持原 20px 底边距 + 绝对定位底栏
+  const mainWithMetricsHtml = renderDock({ pane: mainPane, composerMetrics: sampleMetrics });
+  assert.doesNotMatch(mainWithMetricsHtml, /data-side-footer-in-flow="true"/, "主会话底栏绝对定位，不得撤掉 20px 底边距");
+  assert.match(
+    mainWithMetricsHtml,
+    /data-role="composer-area"[^>]*pb-\[calc\(20px\+var\(--safe-area-bottom,0px\)\)\]/,
+    "主会话须保留 20px 底边距供绝对定位底栏复用",
+  );
+
+  // 4) ComposerFooterBar 侧边单行无 pt-0.5（严格 20px 与主会话齐平），主会话保持 absolute top-full h-[20px]
+  const sideFooterHtml = renderToStaticMarkup(React.createElement(ComposerFooterBar, { metrics: sampleMetrics, isSidePane: true }));
+  assert.match(sideFooterHtml, /\bstatic\b[\s\S]*?\bmin-h-\[20px\]/, "侧边底栏须保持 static + min-h-[20px]");
+  assert.doesNotMatch(sideFooterHtml, /data-role="composer-footer-bar"[^>]*\bpt-0\.5\b/, "侧边底栏不得包含多余 pt-0.5（2px）");
+  const mainFooterHtml = renderToStaticMarkup(React.createElement(ComposerFooterBar, { metrics: sampleMetrics, isSidePane: false }));
+  assert.match(mainFooterHtml, /\babsolute inset-x-0 top-full h-\[20px\]/, "主会话底栏须保持 absolute inset-x-0 top-full h-[20px]");
+});
