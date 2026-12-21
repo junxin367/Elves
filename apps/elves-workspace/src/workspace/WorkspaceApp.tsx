@@ -384,7 +384,11 @@ export function createWorkspaceContextMenuQuoteResolver(config: WorkspaceContext
 
 function WorkspaceRouteSkeleton() {
   return (
-    <div aria-busy="true" className="mx-auto flex w-full max-w-[1000px] flex-col gap-3 px-6 py-8" data-slot="workspace-route-skeleton">
+    <div
+      aria-busy="true"
+      className="mx-auto flex w-full max-w-[1000px] flex-col gap-3 px-6 pt-[calc(32px+var(--safe-area-top,0px))] pb-[calc(32px+var(--safe-area-bottom,0px))]"
+      data-slot="workspace-route-skeleton"
+    >
       <SkeletonLine className="w-[30%]" variant="h2" />
       <SkeletonLine className="w-[85%]" />
       <SkeletonLine className="w-[62%]" variant="sub" />

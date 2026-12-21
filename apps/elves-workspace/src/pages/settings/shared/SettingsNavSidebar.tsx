@@ -47,10 +47,17 @@ export function SettingsNavSidebar({
   onRequestBack,
 }: SettingsNavSidebarProps) {
   return (
-    <aside aria-label="设置分类" className={cn("flex w-[222px] shrink-0 flex-col border-r border-line bg-side", "max-[760px]:w-[max(104px,7.42857rem)]")}>
+    <aside
+      aria-label="设置分类"
+      className={cn(
+        "flex w-[calc(222px+var(--safe-area-left,0px))] shrink-0 flex-col border-r border-line bg-side pl-[var(--safe-area-left,0px)]",
+        "max-[760px]:w-[calc(max(104px,7.42857rem)+var(--safe-area-left,0px))]",
+      )}
+    >
       {/* 用户要求手机独立覆盖层（mobileOverlay，对应基线 [data-settings-mobile=true]）顶部保留「设置」标题与关闭按钮，不提供返回箭头、也不显示「返回登录」；
-          桌面窄窗依靠左侧主导航，不重复显示关闭按钮。标题行高两端统一 32px（基线 .appearance-heading h2 line-height:32px），与 32px 关闭按钮等高。 */}
-      <div className="flex items-center justify-between gap-2 pt-5 pr-3 pb-2 pl-5 max-[760px]:pt-3 max-[760px]:pr-1.5 max-[760px]:pb-1 max-[760px]:pl-2.5">
+          桌面窄窗依靠左侧主导航，不重复显示关闭按钮。标题行高两端统一 32px（基线 .appearance-heading h2 line-height:32px），与 32px 关闭按钮等高；
+          顶部与底部补齐 --safe-area-top / --safe-area-bottom（对齐 6072e9be6 features.css:508），避免 Android 沉浸式状态栏遮挡「设置」与关闭按钮且保持 bg-side 通顶通底。 */}
+      <div className="flex items-center justify-between gap-2 pt-[calc(20px+var(--safe-area-top,0px))] pr-3 pb-2 pl-5 max-[760px]:pt-[calc(12px+var(--safe-area-top,0px))] max-[760px]:pr-1.5 max-[760px]:pb-1 max-[760px]:pl-2.5">
         {fromLogin && !mobileOverlay ? (
           <Button variant="ghost" size="md" leadingIcon={<Icon name="chevronLeft" size="1em" />} data-testid="settings-login-return" onClick={onRequestBack}>
             返回登录
@@ -81,8 +88,8 @@ export function SettingsNavSidebar({
       <nav
         aria-label="设置导航"
         className={cn(
-          "flex flex-1 flex-col gap-[28px] overflow-y-auto px-2.5 pt-2 pb-5",
-          "max-[760px]:gap-6 max-[760px]:px-1 max-[760px]:pt-1.5 max-[760px]:pb-4",
+          "flex flex-1 flex-col gap-[28px] overflow-y-auto px-2.5 pt-2 pb-[calc(20px+var(--safe-area-bottom,0px))]",
+          "max-[760px]:gap-6 max-[760px]:px-1 max-[760px]:pt-1.5 max-[760px]:pb-[calc(16px+var(--safe-area-bottom,0px))]",
         )}
       >
         {groups.map(group => (

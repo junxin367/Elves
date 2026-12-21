@@ -1171,6 +1171,12 @@ test("源码守卫：SettingsPage 满足 4 组 12 子页架构、1000px 上限�
   // 基线 .appearance-nav-group 内导航项无额外间隙（桌面 34px / 手机 44px 行距），标题行高两端统一 32px
   assert.equal(/data-nav-group=\{group\.id\} className="[^"]*\bgap-/.test(navSidebarSource), false, "导航分组内不得追加 gap，避免行距比基线多 2px");
   assert.equal(navSidebarSource.includes("max-[760px]:leading-[28px]"), false, "手机端标题行高须保持基线 32px");
+  // Android / 手机端沉浸式状态栏与手势条安全区（对齐 6072e9be6 features.css:508 .appearance-screen --safe-area-*）
+  assert.match(navSidebarSource, /--safe-area-top/, "设置页左侧导航栏顶部必须预留 --safe-area-top，防止与 Android 状态栏重叠");
+  assert.match(navSidebarSource, /--safe-area-bottom/, "设置页左侧导航栏底部必须预留 --safe-area-bottom");
+  assert.match(navSidebarSource, /--safe-area-left/, "设置页左侧导航栏必须兼容横屏左侧安全区 --safe-area-left");
+  assert.match(pageSource, /--safe-area-top/, "设置页右侧滚动区顶部必须预留 --safe-area-top，防止子页标题与 Android 状态栏重叠");
+  assert.match(pageSource, /--safe-area-bottom/, "设置页右侧滚动区底部必须预留 --safe-area-bottom");
 
   // SettingReadonlyValue 36px 等高、自动压缩阈值隐藏左侧 cliPreview、权限迟到选择绑定 revision
   assert.match(settingRowSource, /min-h-9/, "SettingReadonlyValue 须对齐 36px 控件高度防止切换实例跳动");
