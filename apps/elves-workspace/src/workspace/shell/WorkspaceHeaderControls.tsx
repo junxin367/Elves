@@ -1099,7 +1099,9 @@ export function RelatedSessionHeaderExtras({ state }: { state: RelatedSessionHea
   const backAriaLabel = resolveRelatedSessionBackAriaLabel(state);
   return (
     <div data-slot="related-session-header-extras" className="flex shrink-0 items-center gap-1.5">
-      {state.modelLabel || state.effortLabel ? (
+      {/* 用户要求（2026-12-20）并按 6072e9be6 基线还原（thread-display.js:49-53）：
+          仅只读子智能体在关联整页顶栏显示模型与思考深度标签，侧边会话顶栏不展示该标签信息。 */}
+      {state.kind === "subagent" && (state.modelLabel || state.effortLabel) ? (
         <span
           id="related-session-model"
           title={state.effortLabel ? `思考深度：${state.effortLabel}` : state.modelLabel}

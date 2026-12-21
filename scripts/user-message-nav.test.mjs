@@ -2943,8 +2943,38 @@ test("[LP-0168] 手机端关联整页覆盖原会话菜单：保持挂载并透�
   // 3) 源码接线守卫：WorkspaceRootApp 必须向 sideSessionMenu 传递 covered，WorkspaceApp 不得再以 !relatedHeader 卸载 SideSessionMenu
   const appSource = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceApp.tsx"), "utf8");
   assert.equal(appSource.includes("sideSessionMenu && !relatedHeader"), false, "WorkspaceApp 不得用 !relatedHeader 条件卸载 SideSessionMenu");
+  assert.ok(appSource.includes('dataSlot="related-session-background"'), "关联会话整页必须挂载 RemoteBackgroundMirrorLayer 镜像背景层防止盖掉底图");
   const rootSource = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
   assert.ok(rootSource.includes("covered: sideMenuCovered"), "WorkspaceRootApp 必须向 sideSessionMenu 传递 covered 属性");
+
+  // 4) 层级覆盖守卫：常驻会话菜单须落在 --layer-session-menu（18 层），关联整页 .conversation 须在更高层级并保留实底遮挡下层菜单
+  const sideMenuSource = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionMenu.tsx"), "utf8");
+  assert.ok(
+    sideMenuSource.includes("z-[var(--layer-session-menu,18)]"),
+    "SideSessionMenu PopoverContent 必须固定在 --layer-session-menu（18 层），不得停留在 200 层盖住关联会话整页",
+  );
+  const { loadUiStylesheet } = await import("./harness-css-helper.mjs");
+  const appSheet = loadUiStylesheet("app-workspace");
+  assert.equal(
+    appSheet.hasDeclaration(".workspace.related-session-view > .conversation", "z-index", "calc(var(--layer-sidebar, 20) + 5)"),
+    true,
+    "关联会话整页 .conversation 必须声明高于会话菜单（18 层）且低于普通菜单（200 层）的 z-index",
+  );
+  assert.equal(
+    appSheet.hasDeclaration(".workspace.related-session-view > .conversation", "isolation", "isolate"),
+    true,
+    "关联会话整页 .conversation 必须声明 isolation: isolate 以隔离内部背景镜像层",
+  );
+  assert.equal(
+    appSheet.hasDeclaration(".workspace.related-session-view > .conversation", "background", "var(--bg)"),
+    true,
+    "关联会话整页 .conversation 必须保留不透明 var(--bg) 实底遮挡下层会话菜单",
+  );
+  assert.equal(
+    appSheet.hasDeclaration(".related-session-exit-layer", "z-index", "299"),
+    true,
+    "关联会话退出快照层 .related-session-exit-layer 必须保留 299 层覆盖退场",
+  );
 });
 
 // LP-0530：对应旧源码 ref/assets/harness/features/composer/session-menu-controller.js:1415-1763

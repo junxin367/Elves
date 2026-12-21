@@ -1058,10 +1058,14 @@ export function resolveRelatedSessionHeaderState(params: {
         ? relatedMatch.kind
         : null;
   if (!kind) return null;
-  const rawModel = readNonEmptyString(params.thread?.model);
+  // 用户要求（2026-12-20）并按 6072e9be6 基线还原（thread-display.js:49-53）：
+  // 仅只读子智能体（kind === "subagent"）在关联整页顶栏显示模型与思考深度标签；
+  // 侧边会话（kind === "side"）底部输入区已有模型与思考深度选择器，顶栏不展示该标签信息。
+  const showModelMeta = kind === "subagent";
+  const rawModel = showModelMeta ? readNonEmptyString(params.thread?.model) : null;
   const matchedModel = rawModel ? params.models.find(m => m.id === rawModel || m.model === rawModel) : undefined;
   const modelLabel = matchedModel?.label || matchedModel?.displayName || rawModel || undefined;
-  const rawEffort = readNonEmptyString(params.thread?.reasoningEffort);
+  const rawEffort = showModelMeta ? readNonEmptyString(params.thread?.reasoningEffort) : null;
   const effortLabel = rawEffort ? formatReasoningEffortLabel(rawEffort) : undefined;
   return {
     kind,

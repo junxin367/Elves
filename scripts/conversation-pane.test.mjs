@@ -1969,7 +1969,8 @@ test("[LP-0845] WorkspaceRootApp 透传 globalInputHooks 与 relatedHeader：全
   });
   assert.ok(sideHeader);
   assert.equal(sideHeader.kind, "side");
-  assert.equal(sideHeader.effortLabel, "中");
+  assert.equal(sideHeader.modelLabel, undefined, "侧边会话顶栏不得展示模型标签（对齐原基线 thread-display.js:49-53）");
+  assert.equal(sideHeader.effortLabel, undefined, "侧边会话顶栏不得展示思考深度标签（对齐原基线 thread-display.js:49-53）");
   assert.equal(sideHeader.readOnly, false);
 });
 

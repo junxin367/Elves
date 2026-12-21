@@ -199,6 +199,16 @@ export function SideSessionMenu({
     if (isOpen) setOpen(false);
   }, [isOpen, setOpen, workspaceVisible]);
 
+  // 用户要求（2026-12-20 & 基线 session-menu.js:1109-1110）：关联会话/工具整页覆盖下层菜单时关闭二级右键菜单并释放菜单内焦点，
+  // 原主会话菜单留在 --layer-session-menu（18 层）被上层整页物理遮挡而不卸载，返回后原位露出。
+  useEffect(() => {
+    if (!covered) return;
+    setSideCtxMenu(prev => (prev.open ? { open: false, item: null, point: null } : prev));
+    if (typeof document !== "undefined" && scrollContainerRef.current?.contains(document.activeElement)) {
+      (document.activeElement as HTMLElement | null)?.blur?.();
+    }
+  }, [covered]);
+
   const resolvedMenu = useMemo(() => {
     if (covered && frozenSnapshotRef.current)
       return { snapshot: frozenSnapshotRef.current, effectiveSubagentsEnabled: subagentsEnabled, nextPreserved: preservedSubagentsRef.current };
@@ -570,12 +580,17 @@ export function SideSessionMenu({
         {/* 按 v0.1.3 基线还原（UIP-0023 / UIP-0025 / UIP-0318 / UIP-0319，baseline-src session-menu.js:88 & style.css:3427,3434,3738）：
             外层弹层声明 role="menu" 与 aria-label="会话菜单"，设置 data-direction="left" 对齐基线 transform-origin: right top（300px 0px）120ms 退场，
             统一使用控件表面 var(--control-bg, var(--side)) 并承载 max-height（默认 min(480px, 80dvh) / 动态 --side-menu-max-height）与 overflow-y: auto，桌面与手机共用。 */}
+        {/* 用户要求（2026-12-20 & 基线 layout.css:71-73）：常驻会话菜单留在 --layer-session-menu（18 层），
+            低于移动端侧栏抽屉（20 层）、关联会话整页（25 层）、设置覆盖层（30 层）与普通下拉菜单（200 层），
+            确保手机/Android 进入侧边会话或只读子智能体整页时由 .workspace.related-session-view > .conversation 物理覆盖，
+            不会浮在侧边会话上方，返回主会话后原位露出。 */}
         <PopoverContent
           ref={scrollContainerRef}
           role="menu"
           aria-label="会话菜单"
           data-direction="left"
           positionerAnchor={virtualAnchorRef.current}
+          positionerClassName="session-related-menu-positioner z-[var(--layer-session-menu,18)]"
           side="bottom"
           align="end"
           sideOffset={SIDE_MENU_EDGE_GAP_PX}

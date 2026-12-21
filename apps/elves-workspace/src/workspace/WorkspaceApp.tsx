@@ -1367,6 +1367,14 @@ export function WorkspaceApp({
         ) : null}
 
         <div className="conversation flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+          {/* 用户要求（2026-12-20 & 基线 features.css:2237）：手机/Android 关联会话整页覆盖在下层会话菜单（18 层）之上，
+              由 workspace-app.css 保留不透明 var(--bg) 与 isolation: isolate 阻隔下层菜单透出，开启背景图片时同步镜像整窗底图。 */}
+          {Boolean(relatedHeader) ? (
+            <RemoteBackgroundMirrorLayer
+              dataSlot="related-session-background"
+              className={useMobileBottomNav ? undefined : "inset-y-0 left-[-52px] right-auto w-[100vw] max-w-none"}
+            />
+          ) : null}
           {showConversationHeader ? (
             <header
               data-slot="workspace-conversation-header"

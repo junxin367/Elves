@@ -9165,12 +9165,23 @@ test("[LP-0681] 关联会话整页布局：工作区类名、隐藏侧栏/连接
     assert.equal(headerControls.resolveRelatedSessionBackAriaLabel({ kind: "subagent", returnsToSubagentList: false }), "返回主会话");
     assert.equal(headerControls.resolveRelatedSessionBackAriaLabel({ kind: "side" }), "返回主会话");
 
+    const subagentWithModelHtml = renderToStaticMarkup(
+      React.createElement(headerControls.RelatedSessionHeaderExtras, {
+        state: { kind: "subagent", modelLabel: "gpt-6.2-sol", effortLabel: "极高", readOnly: true, onBack: () => {} },
+      }),
+    );
+    assert.ok(subagentWithModelHtml.includes('id="related-session-model"'), "只读子智能体整页顶栏应继续展示模型与思考深度标签");
+    assert.ok(subagentWithModelHtml.includes("gpt-6.2-sol"), "只读子智能体顶栏应显示模型名");
+    assert.ok(subagentWithModelHtml.includes("思考深度 极高"), "只读子智能体顶栏应显示思考深度");
+
     const sideHtml = renderToStaticMarkup(
       React.createElement(headerControls.RelatedSessionHeaderExtras, {
-        state: { kind: "side", onBack: () => {} },
+        state: { kind: "side", modelLabel: "gpt-6.2-sol", effortLabel: "极高", onBack: () => {} },
       }),
     );
     assert.ok(sideHtml.includes('aria-label="返回主会话"'), "侧边/直连关联整页返回按钮 aria-label 须为「返回主会话」");
+    assert.equal(sideHtml.includes('id="related-session-model"'), false, "侧边会话整页顶栏不得渲染模型与思考深度标签");
+    assert.equal(sideHtml.includes("思考深度"), false, "侧边会话整页顶栏不得输出思考深度文案");
 
     // 2) WorkspaceApp：关联整页挂载 .related-session-view / .related-session-readonly 并隐藏 #open-sidebar 与 #connection-state
     const relatedAppHtml = renderToStaticMarkup(
