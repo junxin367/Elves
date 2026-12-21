@@ -1977,8 +1977,14 @@ function createRuntimeAssembly(
         swallow(bundle.conversation.reportThreadRead(threadId));
       }
     },
-    // 按 6072e9be6 恢复（LP-0091）：旧位置 assets/harness/features/conversation/session-reader.js:2415-2428；
-    // 将服务端事件派发给已挂载的右侧非主面板，经 handlePaneEvent 按终态与 historyFingerprint 决定是否补读历史。
+    // 按 6072e9be6 恢复（LP-0091 / AGY-003）：旧位置 assets/harness/features/conversation/history.js:1349,1379 & session-reader.js:2415-2428；
+    // 将服务端终态/回空闲事件同步派发给当前主会话面板与已挂载的右侧非主面板，经 handlePaneEvent 刷新 messageEditReady / editableMessage 并按指纹决定是否补读历史。
+    onMainPaneEvent: (threadId, event) => {
+      if (getSession().selectedThreadId !== threadId || !isTransportConnected() || foregroundReadsRetired) return;
+      if (bundle.conversation.getLifecycleState().availability === "missing") return;
+      const pending = bundle.conversation.handlePaneEvent(event);
+      if (pending) swallow(pending);
+    },
     onSidePaneEvent: (threadId, event) => {
       const sideHandle = resolveSidePaneHandle(threadId);
       if (!sideHandle?.handleEvent) return;

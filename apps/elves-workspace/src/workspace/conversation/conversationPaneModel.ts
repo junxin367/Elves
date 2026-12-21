@@ -623,6 +623,7 @@ export function resolveLiveTurnEditFlags(
   readonly threadRequestsCount: number;
 } {
   const liveThreadEditRec = liveSlice?.thread as {
+    readonly capabilities?: { readonly messageEditHistory?: boolean } | null;
     readonly messageEditReady?: boolean;
     readonly editableMessage?: { readonly turnId?: string | null; readonly messageId?: string | null } | null;
     readonly requests?: readonly unknown[];
@@ -631,7 +632,13 @@ export function resolveLiveTurnEditFlags(
   const editableMessage = liveThreadEditRec && Object.hasOwn(liveThreadEditRec, "editableMessage") ? (liveThreadEditRec.editableMessage ?? null) : undefined;
   const threadRequestsCount = Array.isArray(liveThreadEditRec?.requests) ? liveThreadEditRec.requests.length : 0;
   let itemEditable: boolean | undefined;
-  if (item.role === "user" && Array.isArray(liveSlice?.turns)) {
+  // 按 6072e9be6 恢复（AGY-003 / syncEditableMessageMetadata）：非 messageEditHistory 引擎（如 Antigravity）在详情已带回权威 editableMessage 时，
+  // 直接由 editableMessage 同步推导单条可编辑标记，避免 skipInitialHistoryIfFresh 跳过 /api/read/history 或详情先于历史返回时被运行期旧 editable:false 卡死。
+  if (item.role === "user" && liveThreadEditRec?.capabilities?.messageEditHistory !== true && editableMessage !== undefined) {
+    itemEditable = Boolean(
+      editableMessage && editableMessage.messageId === item.id && (!editableMessage.turnId || !item.turnId || editableMessage.turnId === item.turnId),
+    );
+  } else if (item.role === "user" && Array.isArray(liveSlice?.turns)) {
     const matchedTurn = item.turnId ? liveSlice.turns.find(t => t?.id === item.turnId) : undefined;
     const candidateItems = (matchedTurn?.items ?? liveSlice.turns.flatMap(t => t?.items ?? [])) as ReadonlyArray<{
       readonly id?: string;
@@ -685,13 +692,16 @@ export function resolveEffectiveEditableTarget(params: {
   if (!isUser) return false;
   const rawMessageMeta = (item as { readonly messageMetadata?: { readonly editable?: boolean } | null }).messageMetadata;
   const explicitEditable = typeof itemEditable === "boolean" ? itemEditable : typeof rawMessageMeta?.editable === "boolean" ? rawMessageMeta.editable : null;
-  if (explicitEditable === false) return false;
-  if (historyEditSupported) return editSupported;
+  if (historyEditSupported) {
+    return explicitEditable === false ? false : editSupported;
+  }
   if (editableMessage !== undefined) {
+    if (!editSupported) return false;
     return Boolean(
       editableMessage && editableMessage.messageId === item.id && (!editableMessage.turnId || !item.turnId || editableMessage.turnId === item.turnId),
     );
   }
+  if (explicitEditable === false) return false;
   return typeof isLastUserMessage === "boolean" ? isLastUserMessage : editSupported;
 }
 

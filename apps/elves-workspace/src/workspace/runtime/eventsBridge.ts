@@ -133,7 +133,8 @@ export interface WorkspaceEventsBridgeOptions {
   // 收到 thread/tokenUsage/updated 后先即时刷新上下文环再执行后续 composer 更新，确保下游异常不阻断用量环刷新。
   readonly onContextUsageUpdated?: (threadId: string, tokenUsage: unknown) => void;
   readonly onTokenUsageComposerUpdated?: (threadId: string) => void;
-  // 按 6072e9be6 恢复（LP-0091）：事件投影完成后派发给右侧非主会话面板，按终态与指纹执行轻量重读
+  // 按 6072e9be6 恢复（LP-0091 / AGY-003）：事件投影完成后派发给主会话面板与右侧非主会话面板，按终态与指纹执行轻量重读
+  readonly onMainPaneEvent?: (threadId: string, event: RuntimeServerEvent) => void;
   readonly onSidePaneEvent?: (threadId: string, event: RuntimeServerEvent) => void;
   readonly onThreadNameUpdated?: (threadId: string, title: string) => void;
   readonly onSideIdleReleased?: (threadId: string, detail?: { readonly ephemeral: boolean; readonly expired: boolean }) => void;
@@ -1583,6 +1584,7 @@ class WorkspaceEventsBridgeImpl {
         readonly touchTurns?: readonly string[];
         readonly touchFields?: readonly string[];
         readonly touchItems?: readonly string[];
+        readonly syncState?: "live" | "stale";
       },
     ) => {
       this.threadLiveStore.getState().ingestTurnsPatch(targetThreadId, {
@@ -1593,6 +1595,7 @@ class WorkspaceEventsBridgeImpl {
         ...(extra?.touchTurns !== undefined ? { touchTurns: extra.touchTurns } : {}),
         ...(extra?.touchFields?.length ? { touchFields: extra.touchFields } : {}),
         ...(extra?.touchItems?.length ? { touchItems: extra.touchItems } : {}),
+        ...(extra?.syncState ? { syncState: extra.syncState } : {}),
         fromLiveTail: true,
         updatedAt: this.now(),
       });
@@ -1688,7 +1691,16 @@ class WorkspaceEventsBridgeImpl {
         ...(started && typeof params.startedAtMs === "number" ? { turnStartedAtMs: params.startedAtMs } : {}),
         ...(!started && typeof params.completedAtMs === "number" ? { turnCompletedAtMs: params.completedAtMs } : {}),
       };
-      upsertTurn(turnRecord);
+      // 按 6072e9be6 恢复（live-ingest.ts:700-708）：Codex 逐条编辑元数据（messageMetadata.editable）仅由 /api/read/history 下发，
+      // 本轮完成/停止后若用户消息缺失 messageMetadata，按需标 stale 以便紧随其后的终态轻量重读静默补齐。
+      const historyEditCap =
+        (this.threadLiveStore.getState().byThreadId[targetThreadId]?.thread?.capabilities as { readonly messageEditHistory?: boolean } | null | undefined)
+          ?.messageEditHistory === true;
+      const needsHistoryEditMetadata =
+        !started &&
+        historyEditCap &&
+        turnRecord.items.some(it => it?.type === "userMessage" && !(it as { readonly messageMetadata?: unknown }).messageMetadata);
+      upsertTurn(turnRecord, undefined, needsHistoryEditMetadata ? { syncState: "stale" } : undefined);
       // 按 6072e9be6 恢复（UI-023 / events.js:689-698）：turn/started 与 turn/completed 携带 items 时均核销匹配的慢回执，避免轮次已结束仍滞留隐藏 sending 回执锁死下次发送。
       this.resolvePendingIfMatched(targetThreadId, turnRecord.items);
       if (!started) {
@@ -1972,8 +1984,9 @@ class WorkspaceEventsBridgeImpl {
     if (targetThreadId) {
       this.applySidebarAndMeta(method, targetThreadId, params, { scope, selectedId, isSuppressedRead, suppressHeldRead, statusType }, touched);
       if (!suppressHeldRead) this.applyTurnProjection(method, targetThreadId, params, nativeError, { scope, selectedId }, touched);
-      // 按 6072e9be6 恢复（LP-0091）：旧位置 assets/harness/features/conversation/session-reader.js:2415-2428；
-      // 投影完成后向已注册的非主面板派发事件，由 handlePaneEvent 裁决终态轻量重读与 historyFingerprint 跳过。
+      // 按 6072e9be6 恢复（LP-0091 / AGY-003）：旧位置 assets/harness/features/conversation/history.js:1349,1379 & session-reader.js:2415-2428；
+      // 投影完成后同步向主面板与已注册的非主面板派发事件，由 handlePaneEvent 裁决终态轻量重读与 historyFingerprint 跳过。
+      this.options.onMainPaneEvent?.(targetThreadId, event);
       this.options.onSidePaneEvent?.(targetThreadId, event);
     }
     const shouldRefresh = !(isSuppressedRead || isOwnPriorityEcho) && SIDEBAR_REFRESH_METHODS.has(method);

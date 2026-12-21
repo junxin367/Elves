@@ -2765,12 +2765,13 @@ class ConversationControllerRuntime {
     return this.reloadThread(id, { signal: opts.signal });
   };
 
-  // 按 6072e9be6 恢复（LP-0091）：旧位置 assets/harness/features/conversation/session-reader.js:2418-2428
-  // 非主面板仅对明确终态/空闲状态触发轻量重读，并通过 skipInitialHistoryIfFresh 核对 historyFingerprint，一致时免发 /api/read/history。
+  // 按 6072e9be6 恢复（LP-0091 / AGY-003）：旧位置 assets/harness/features/conversation/history.js:1349-1350,1373-1380 & session-reader.js:2418-2428
+  // 主面板与非主面板统一对明确终态/空闲状态触发轻量重读（点击停止确认中断后及时同步服务端 messageEditReady 与 editableMessage 恢复最后一条消息编辑），
+  // 并通过 skipInitialHistoryIfFresh 核对 historyFingerprint，一致时免发 /api/read/history。
   handlePaneEvent = (event: RuntimeServerEvent | null | undefined): Promise<unknown> | null => {
-    if (this.paneKind === "main" || !event || typeof event.method !== "string") return null;
+    if (!event || typeof event.method !== "string") return null;
     const threadId = this.paneIdentity.threadId;
-    if (!threadId) return null;
+    if (!threadId || this.lifecycleState.availability === "missing") return null;
     const params = (event.params && typeof event.params === "object" ? event.params : {}) as Record<string, unknown>;
     const errRecord = params.error && typeof params.error === "object" ? (params.error as Record<string, unknown>) : null;
     const evtThreadId =

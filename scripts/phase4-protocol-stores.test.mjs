@@ -7205,10 +7205,167 @@ test("[LP-0091][b5-fix] 生产链路 eventsBridge -> useWorkspaceRuntime -> Side
   assert.match(sideViewSrc, /sideController\.handlePaneEvent\(/, "SideSessionView 必须在注册侧边面板句柄时接通 sideController.handlePaneEvent");
 
   const runtimeSrc = fs.readFileSync(path.join(process.cwd(), "apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts"), "utf8");
+  assert.match(runtimeSrc, /onMainPaneEvent\s*:/, "useWorkspaceRuntime 必须将 onMainPaneEvent 接入 createWorkspaceEventsBridge");
   assert.match(runtimeSrc, /onSidePaneEvent\s*:/, "useWorkspaceRuntime 必须将 onSidePaneEvent 接入 createWorkspaceEventsBridge");
 
   bridge.dispose();
   sideController.dispose();
+});
+
+test("[AGY-003] 主面板点击停止收到 turn/completed(interrupted) 后经 onMainPaneEvent 轻量重读恢复最后一条消息可编辑", async () => {
+  const [
+    { createWorkspaceEventsBridge },
+    { createConversationController },
+    { createSidebarStore },
+    { resolveLiveTurnEditFlags, resolveEffectiveEditableTarget },
+  ] = await Promise.all([
+    importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/eventsBridge.ts"),
+    importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/conversationController.ts"),
+    importWorkspaceModule("apps/elves-workspace/src/stores/sidebarStore.ts"),
+    importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/conversationPaneModel.ts"),
+  ]);
+
+  const threadId = "antigravity-stop-edit-main";
+  const turnId = "agy-turn-stop-1";
+  const messageId = `${turnId}-user`;
+  const apiCalls = [];
+  const serverFingerprint = {
+    latestTurnId: turnId,
+    turnCount: 1,
+    latestTurnStatus: "interrupted",
+    latestItemCount: 1,
+    incompleteItemCount: 0,
+    latestItemId: messageId,
+  };
+
+  sessionStoreMod.useSessionStore.getState().reset();
+  sessionStoreMod.useSessionStore.getState().syncFromCoreState({ selectedThreadId: threadId });
+  const liveStore = createThreadLiveStore();
+  const sidebarStore = createSidebarStore();
+  const receiptStore = createReceiptStore();
+
+  // 模拟停止请求在途（turn 仍为 inProgress、messageEditReady=false、editableMessage=null、messageMetadata.editable=false）
+  liveStore.getState().ingestThreadMeta(threadId, {
+    id: threadId,
+    backend: "antigravity",
+    status: { type: "active" },
+    capabilities: { messageEdit: true, messageEditHistory: false, messageEditRevertsFiles: true },
+    messageEditReady: false,
+    editableMessage: null,
+  });
+  liveStore.getState().ingestTurnsPatch(threadId, {
+    mode: "replace",
+    turns: [
+      {
+        id: turnId,
+        status: "inProgress",
+        items: [
+          {
+            id: messageId,
+            type: "userMessage",
+            content: [{ type: "text", text: "停止前的最后一条消息" }],
+            messageMetadata: { turnId, messageId, editable: false },
+          },
+        ],
+      },
+    ],
+    totalTurns: 1,
+    syncState: "live",
+  });
+
+  const mainController = createConversationController({
+    paneId: "main-pane",
+    paneKind: "main",
+    initialThreadId: threadId,
+    threadLiveStore: liveStore,
+    receiptStore,
+    sidebarStore,
+    transport: {
+      getAuthScope: () => "agy-stop-scope",
+      requestJson: async p => {
+        apiCalls.push(p);
+        if (p === "/api/read/thread") {
+          return {
+            thread: {
+              id: threadId,
+              backend: "antigravity",
+              status: { type: "idle" },
+              capabilities: { messageEdit: true, messageEditHistory: false, messageEditRevertsFiles: true },
+              messageEditReady: true,
+              editableMessage: { turnId, messageId, editable: true },
+              requests: [],
+              historyFingerprint: serverFingerprint,
+            },
+          };
+        }
+        if (p === "/api/read/history") {
+          return { data: [], nextCursor: null, totalTurns: 1 };
+        }
+        return { ok: true };
+      },
+    },
+  });
+
+  const inflight = [];
+  const mainBridge = createWorkspaceEventsBridge({
+    sessionStore: sessionStoreMod.useSessionStore,
+    sidebarStore,
+    threadLiveStore: liveStore,
+    receiptStore,
+    onMainPaneEvent: (tid, evt) => {
+      if (tid !== threadId) return;
+      const p = mainController.handlePaneEvent(evt);
+      if (p) inflight.push(p);
+    },
+  });
+
+  // 服务端推送 turn/completed(interrupted)，即使条目仍残留旧 editable:false 且指纹命中跳过 /api/read/history，也必须恢复可编辑
+  mainBridge.receive({
+    method: "turn/completed",
+    params: {
+      threadId,
+      turnId,
+      turn: {
+        id: turnId,
+        status: "interrupted",
+        items: [
+          {
+            id: messageId,
+            type: "userMessage",
+            content: [{ type: "text", text: "停止前的最后一条消息" }],
+            messageMetadata: { turnId, messageId, editable: false },
+          },
+        ],
+      },
+    },
+  });
+
+  assert.equal(inflight.length, 1, "主面板收到 turn/completed(interrupted) 后必须触发轻量重读");
+  await Promise.all(inflight.splice(0));
+  assert.deepEqual(apiCalls, ["/api/read/thread"], "指纹一致时应仅请求 /api/read/thread");
+
+  const sliceAfter = liveStore.getState().byThreadId[threadId];
+  assert.equal(sliceAfter?.thread?.messageEditReady, true, "重读后 messageEditReady 应恢复为 true");
+  const transcriptItem = { id: messageId, role: "user", turnId, text: "停止前的最后一条消息" };
+  const flags = resolveLiveTurnEditFlags(sliceAfter, transcriptItem);
+  assert.equal(flags.messageEditReady, true);
+  assert.equal(flags.itemEditable, true, "权威 editableMessage 命中末条消息时不应被旧 messageMetadata.editable=false 锁死");
+  assert.equal(
+    resolveEffectiveEditableTarget({
+      isUser: true,
+      item: { ...transcriptItem, messageMetadata: { turnId, messageId, editable: false } },
+      itemEditable: flags.itemEditable,
+      editSupported: true,
+      historyEditSupported: false,
+      editableMessage: flags.editableMessage,
+      isLastUserMessage: true,
+    }),
+    true,
+    "停止并确认中断后最后一条用户消息必须恢复可编辑",
+  );
+
+  mainBridge.dispose();
+  mainController.dispose();
 });
 
 test("[LP-0071] 压缩小事件三端五序补读守卫与授权变更迟到回执隔离（搬自 11-compaction-fork-scheduled.case.mjs:666,871）", async () => {
