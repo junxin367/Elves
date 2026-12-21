@@ -364,10 +364,8 @@ export function QueuedRowControls({
               title={primaryTitle}
               aria-label={primaryAriaLabel}
               onClick={onPrimaryClick}
-              className={cn(
-                "queued-steer-button elves-focus-ring inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-[7px] border-0 bg-transparent px-[7px] text-[length:var(--control-font-size-sm,12px)] hover:enabled:bg-hover hover:enabled:text-fg disabled:cursor-not-allowed disabled:opacity-45",
-                manualPaused ? "text-warning-text" : "text-muted",
-              )}
+              // 用户要求（UI-023）：暂停态排队项「重试」按钮保持与重构前 6072e9be6 基线一致的次要文本色（conversation.css:1271 color: var(--muted)），不使用亮橙告警色。
+              className="queued-steer-button elves-focus-ring inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-[7px] border-0 bg-transparent px-[7px] text-[length:var(--control-font-size-sm,12px)] text-muted hover:enabled:bg-hover hover:enabled:text-fg disabled:cursor-not-allowed disabled:opacity-45"
             >
               {pendingInFlight ? (
                 <Spinner size={12} data-icon="sessionActive" />

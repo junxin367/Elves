@@ -388,7 +388,7 @@ function useSideComposerActions(params: {
         setEditingQueued(false);
         setQueueInsertBeforeIds([]);
         runtime.clearDraft();
-      } else if (outcome.error) onNotice?.(outcome.error, outcome.status === "failed");
+      } else if (outcome.error && !outcome.suppressNotice) onNotice?.(outcome.error, outcome.status === "failed");
     },
     [backend, composer, instanceId, isReadOnly, onNotice, ownerKey, paneOnline, rawThread?.quotaLimited, runtime, threadId],
   );

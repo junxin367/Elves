@@ -1193,7 +1193,9 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
       return true;
     },
 
-    // 按 6072e9be6 恢复（LP-0300）：旧位置 assets/harness/features/conversation/session-reader.js:2158-2163
+    // 按 6072e9be6 恢复（LP-0300 & UI-023）：旧位置 assets/harness/features/conversation/session-reader.js:2158-2163
+    // transcriptChecking 仅标记前端历史分页指纹核对中，与 ingestTurnsPatch 同属轮次展示维度（递增 turnsRev），
+    // 严禁递增 statusRev，否则 reloadThread 内部切换 transcriptChecking 会误触发 runtimeChanged=true 并用旧 active 状态覆盖服务端 idle 快照。
     setTranscriptChecking: (rawThreadId, checking) => {
       const threadId = normalizeOptionalId(rawThreadId);
       if (!threadId) return false;
@@ -1202,12 +1204,12 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
       const base = existing ?? createInitialThreadSlice(threadId, now());
       const nextChecking = checking === true;
       if (existing && base.transcriptChecking === nextChecking) return false;
-      const nextStatusRev = base.statusRev + 1;
+      const nextTurnsRev = base.turnsRev + 1;
       const nextSlice: ThreadLiveSlice = {
         ...base,
         transcriptChecking: nextChecking,
-        statusRev: nextStatusRev,
-        revisions: buildRevisions(base.turnsRev, base.metaRev, base.queueRev, nextStatusRev),
+        turnsRev: nextTurnsRev,
+        revisions: buildRevisions(nextTurnsRev, base.metaRev, base.queueRev, base.statusRev),
       };
       markLru(threadId);
       set({ byThreadId: { ...currentMap, [threadId]: nextSlice } });

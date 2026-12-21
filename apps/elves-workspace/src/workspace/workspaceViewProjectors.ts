@@ -3369,8 +3369,10 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
       }
     }
 
-    // 按 v0.1.3 基线还原（UIP-0130 / edited-files.js:274-368）：结合 turn.diff 与补丁归并计算每文件及标题总增删行统计，并透传 turn.itemsComplete。
-    if (turnEditedFiles.size > 0) {
+    // 按 6072e9be6 基线还原（UI-023 / history-view.js:869-872 & edited-files.js:274-368）：
+    // 用户要求会话渲染时已编辑文件汇总卡显示时机与重构前基线一致——仅当本轮已有最终回复锚点，且轮次已结束或已进入 final_answer 最终回复阶段时才渲染，
+    // 禁止在思考或工具调用仍在流式执行期间提前把「已编辑 N 个文件」挂在活跃过程行下方。
+    if (turnEditedFiles.size > 0 && timelineFinalIndex >= 0 && (!turnRunning || timelineItems[timelineFinalIndex]?.phase === "final_answer")) {
       const { statistics, fromTurnDiff } = computeTurnEditedFileStatistics(turn);
       const editedFiles: TranscriptEditedFileEntry[] = [...turnEditedFiles.values()].map(entry => {
         const stats = lookupEditedFileStats(statistics, entry.key, entry.displayPath, fromTurnDiff);

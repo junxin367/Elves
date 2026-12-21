@@ -4316,7 +4316,6 @@ test("[LP-0004] 已编辑文件卡点击文件行在卡片内展开修改记录�
       id: "turn-win-1",
       status: "completed",
       items: [
-        { id: "a-1", type: "agentMessage", text: "done", status: "completed", phase: "final_answer" },
         {
           id: "fc-1",
           type: "fileChange",
@@ -4330,6 +4329,7 @@ test("[LP-0004] 已编辑文件卡点击文件行在卡片内展开修改记录�
             { path: "E:\\code\\proj\\src\\empty.ts", kind: "add", diff: "" },
           ],
         },
+        { id: "a-1", type: "agentMessage", text: "done", status: "completed", phase: "final_answer" },
       ],
     },
   ];
@@ -16722,4 +16722,187 @@ test("[attachments-submit] 粘贴/添加的图片与文件草稿须序列化为�
   };
   assert.equal(composerMod.isMatchingSubmittedPendingDraft(liveDraft, clearHookCalls[0].submittedDraft), true);
   assert.equal(composerMod.isMatchingSubmittedPendingDraft({ ...liveDraft, text: "已修改新文字" }, clearHookCalls[0].submittedDraft), false);
+});
+
+test("[UI-023] 会话渲染已编辑文件时机、引用图标统一、暂停队列配色、状态版本号、慢回执静默与新建预检回归", async () => {
+  const React = (await import("react")).default;
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const server = await getComposerSsrServer();
+  const projectorsMod = await server.ssrLoadModule("/src/workspace/workspaceViewProjectors.ts");
+  const userLayerPartsMod = await server.ssrLoadModule("/src/workspace/conversation/UserMessageLayerParts.tsx");
+  const staticQuotesMod = await server.ssrLoadModule("/src/workspace/conversation/StaticUserQuotesBar.tsx");
+  const queueMod = await server.ssrLoadModule("/src/workspace/conversation/QueueSection.tsx");
+  const instanceSelectMod = await server.ssrLoadModule("/src/pages/settings/shared/InstanceSelectField.tsx");
+  const rootMod = await server.ssrLoadModule("/src/workspace/WorkspaceRootApp.tsx");
+  const liveStoreMod = await importWorkspaceModule("apps/elves-workspace/src/stores/threadLiveStore.ts");
+
+  // 1) EditedFilesSummaryCard：流式思考/工具调用中途（无最终回复或未进入 final_answer）不提前渲染，进入 final_answer 或轮次结束后渲染
+  const midTurnItems = [
+    { id: "u-1", type: "userMessage", content: [{ type: "text", text: "重构文件" }] },
+    { id: "fc-1", type: "fileChange", status: "completed", changes: [{ path: "src/a.ts", kind: "update", status: "completed", diff: "@@ -1 +1 @@\n-a\n+b" }] },
+    { id: "r-1", type: "reasoning", summary: ["思考中"], status: "inProgress" },
+  ];
+  const midTurnProjected = projectorsMod.projectTurnsToTranscript([{ id: "turn-mid", status: "inProgress", items: midTurnItems }], { threadId: "t-ui023" });
+  assert.equal(
+    midTurnProjected.some(it => it.kind === "editedFilesSummary"),
+    false,
+    "执行中途尚未产生最终回复时不得提前显示已编辑文件汇总卡",
+  );
+
+  const streamingCommentaryProjected = projectorsMod.projectTurnsToTranscript(
+    [
+      {
+        id: "turn-mid",
+        status: "inProgress",
+        items: [...midTurnItems, { id: "a-mid", type: "agentMessage", phase: "commentary", text: "正在继续检查", status: "inProgress" }],
+      },
+    ],
+    { threadId: "t-ui023" },
+  );
+  assert.equal(
+    streamingCommentaryProjected.some(it => it.kind === "editedFilesSummary"),
+    false,
+    "执行中途 commentary 中间播报阶段不得提前显示已编辑文件汇总卡",
+  );
+
+  const finalAnswerStreamingProjected = projectorsMod.projectTurnsToTranscript(
+    [
+      {
+        id: "turn-mid",
+        status: "inProgress",
+        items: [...midTurnItems, { id: "a-final", type: "agentMessage", phase: "final_answer", text: "已完成修改", status: "inProgress" }],
+      },
+    ],
+    { threadId: "t-ui023" },
+  );
+  assert.equal(
+    finalAnswerStreamingProjected.some(it => it.kind === "editedFilesSummary"),
+    true,
+    "进入 final_answer 最终回复阶段时应显示已编辑文件汇总卡",
+  );
+
+  // 2) 引用图标单一真源：resolveQuoteIconMeta 与行内短引用 enhanceInlineQuoteElements 统一图标规格
+  assert.deepEqual(userLayerPartsMod.resolveQuoteIconMeta({ id: "q1", kind: "file", sourcePath: "docs/spec.md" }), {
+    name: "code",
+    colorClass: "text-accent-text",
+  });
+  assert.deepEqual(userLayerPartsMod.resolveQuoteIconMeta({ id: "q1b", kind: "workspaceFile", sourcePath: "docs/spec.md" }), {
+    name: "file",
+    colorClass: "text-accent-text",
+  });
+  assert.deepEqual(userLayerPartsMod.resolveQuoteIconMeta({ id: "q1c", kind: "workspaceFile", sourcePath: "docs", fileKind: "folder" }), {
+    name: "folder",
+    colorClass: "text-accent-text",
+  });
+  assert.deepEqual(userLayerPartsMod.resolveQuoteIconMeta({ id: "q1d", kind: "doc", sourcePath: "docs/spec.md" }), {
+    name: "file",
+    colorClass: "text-muted",
+  });
+  assert.deepEqual(userLayerPartsMod.resolveQuoteIconMeta({ id: "q2", kind: "diff", sourcePath: "src/app.ts" }), {
+    name: "fileChange",
+    colorClass: "text-warning-text",
+  });
+  assert.deepEqual(userLayerPartsMod.resolveQuoteIconMeta({ id: "q3", kind: "code", text: "const x = 1;" }), {
+    name: "code",
+    colorClass: "text-accent-text",
+  });
+  assert.deepEqual(userLayerPartsMod.resolveQuoteIconMeta({ id: "q4", kind: "message", role: "error", text: "报错" }), {
+    name: "quote",
+    colorClass: "text-danger-text",
+  });
+  assert.equal(typeof staticQuotesMod.enhanceInlineQuoteElements, "function");
+
+  // 3) 消息队列暂停后：排队行无琥珀告警底色/降透，行内「重试」按钮保持基线 text-muted
+  const pausedQueueHtml = renderToStaticMarkup(
+    React.createElement(queueMod.QueueSection, {
+      backend: "antigravity",
+      items: [{ id: "qm-1", text: "排队待发消息", paused: true, manualPaused: true }],
+      queuePaused: true,
+      active: false,
+      readOnly: false,
+      busy: false,
+      connected: true,
+    }),
+  );
+  assert.equal(pausedQueueHtml.includes("var(--warning)_6%"), false, "暂停后排队项不得叠加暖琥珀底色");
+  assert.equal(pausedQueueHtml.includes("text-warning-text"), false, "暂停后排队项重试按钮不得使用亮橙告警文字色");
+
+  // 4) setTranscriptChecking 仅推进 turnsRev，严禁推进 statusRev 干扰 reloadThread 的 runtimeChanged 判定
+  const liveStore = liveStoreMod.createThreadLiveStore();
+  liveStore.getState().ingestStatus("t-rev", { status: "active", updatedAt: 100 });
+  const statusRevBefore = liveStore.getState().byThreadId["t-rev"].statusRev;
+  const turnsRevBefore = liveStore.getState().byThreadId["t-rev"].turnsRev;
+  liveStore.getState().setTranscriptChecking("t-rev", true);
+  assert.equal(liveStore.getState().byThreadId["t-rev"].statusRev, statusRevBefore, "setTranscriptChecking 严禁递增 statusRev");
+  assert.equal(liveStore.getState().byThreadId["t-rev"].turnsRev, turnsRevBefore + 1, "setTranscriptChecking 应递增 turnsRev");
+
+  // 5) 202 pending 慢回执返回 suppressNotice=true（防误弹红色「操作结果待确认」Toast），且隐藏防闪现期 isPendingReceiptVisibleInBanner=false
+  const pendingFx = await createSendAuxTestFixture({
+    callImpl: async () => ({ state: "pending", result: { ok: true } }),
+  });
+  const slowOut = await pendingFx.composer.submitMessage({
+    ownerKey: "main",
+    creating: false,
+    threadId: "antigravity-slow-msg",
+    backend: "antigravity",
+    instanceId: "antigravity:local",
+    connected: true,
+    draft: { text: "测试慢回执静默" },
+  });
+  assert.equal(slowOut.status, "pending");
+  assert.equal(slowOut.error, "操作结果待确认");
+  assert.equal(slowOut.suppressNotice, true, "202 pending 正常在途回执必须静默不弹错误 Toast");
+  assert.equal(pendingFx.notices.length, 0, "202 pending 正常在途回执不得经 onNotice 弹出错误提示");
+  const hiddenSendingEntry = {
+    receiptId: "r-hidden",
+    clientMessageId: "c-hidden",
+    action: "send",
+    state: "sending",
+    startedAtMs: Date.now(),
+    feedbackReady: false,
+  };
+  assert.equal(
+    rootMod.isPendingReceiptVisibleInBanner(hiddenSendingEntry, { currentDeviceId: "dev-1", backend: "antigravity" }),
+    false,
+    "尚未到达可见门槛的隐藏 sending 回执不得直接触发无横幅门禁死锁",
+  );
+  assert.equal(
+    rootMod.isPendingReceiptVisibleInBanner({ ...hiddenSendingEntry, state: "unknown" }, { currentDeviceId: "dev-1", backend: "antigravity" }),
+    true,
+    "已进入 unknown 可见横幅态的回执必须正常激活待确认门禁",
+  );
+
+  // 6) 新建 AGY/Claude 会话发前预检权限返回 { error } 对象时必须弹出明确错误提示，不得无提示静默取消
+  const permErrFx = await createSendAuxTestFixture({
+    callImpl: async () => ({ state: "completed", result: { ok: true, threadId: "never-called" } }),
+  });
+  const permErrOut = await permErrFx.composer.submitMessage({
+    ownerKey: "main",
+    creating: true,
+    threadId: null,
+    backend: "antigravity",
+    instanceId: "antigravity:wsl:wsl-cc-us",
+    connected: true,
+    capabilities: { sessionPermissions: true },
+    rememberedNewChat: { model: "gemini-4-helium", reasoningEffort: "high", permissionMode: "autoEdit" },
+    loadModelsForCreate: async () => ({ models: [{ id: "gemini-4-helium" }], loadedAt: 1000 }),
+    loadPermissionsForCreate: async () => ({ error: "会话实例暂不可用，请重新检测" }),
+    draft: { text: "新建发送预检失败显式报错" },
+  });
+  assert.equal(permErrOut.status, "cancelled");
+  assert.equal(permErrOut.suppressNotice, true, "cancelPreSend 已主动调用 onNotice 提示，返回值 suppressNotice=true 防调用方重复弹窗");
+  assert.equal(permErrFx.notices.length, 1, "预读实例权限命中错误缓存时必须经 onNotice 显式弹出错误提示");
+  assert.equal(permErrFx.notices[0].isError, true);
+  assert.match(String(permErrFx.notices[0].message || ""), /无法确认 Antigravity 新会话设置：会话实例暂不可用，请重新检测/);
+  assert.match(String(permErrOut.error || ""), /无法确认 Antigravity 新会话设置：会话实例暂不可用，请重新检测/);
+
+  // 7) 设置页实例选择器冷启动未加载完目录时，fallback 选项应展示人类可读品牌名而非裸 ID
+  const fallbackSelectHtml = renderToStaticMarkup(
+    React.createElement(instanceSelectMod.InstanceSelectField, {
+      instances: [],
+      value: "antigravity:local",
+      onValueChange: () => {},
+    }),
+  );
+  assert.equal(fallbackSelectHtml.includes("Antigravity"), true, "冷启动兜底选项应格式化为可读品牌名 Antigravity");
 });

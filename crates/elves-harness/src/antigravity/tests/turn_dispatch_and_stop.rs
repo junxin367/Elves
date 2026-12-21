@@ -1289,3 +1289,32 @@ async fn send_mode_steer_falls_back_silently_on_restricted_states() {
 
     rt.client.close().await;
 }
+
+#[tokio::test]
+async fn audit_repeated_stop_force_closes_unresponsive_single_session_turn() {
+    let (_dir, ag, auth, rt) = audit_fixture(AUDIT_ACCEPT, true, true).await;
+    let first = ag
+        .command("stop", &json!({"threadId": AUDIT_THREAD_ID}), &auth)
+        .await
+        .unwrap();
+    assert_eq!(first["stopRequested"], true);
+    assert_ne!(first["forced"], true);
+    assert!(
+        rt.client.is_live(),
+        "首次停止仅发送取消通知，不提前强关存活 ACP 进程"
+    );
+
+    let second = ag
+        .command("stop", &json!({"threadId": AUDIT_THREAD_ID}), &auth)
+        .await
+        .unwrap();
+    assert_eq!(second["stopRequested"], true);
+    assert_eq!(
+        second["forced"], true,
+        "同一 inProgress 轮次重复点击停止且原生迟迟不结束时，单会话宿主应在宽限后优雅强关并返回 forced=true"
+    );
+    assert!(
+        !rt.client.is_live(),
+        "强制回收后卡死的单会话 ACP 客户端应已关闭"
+    );
+}

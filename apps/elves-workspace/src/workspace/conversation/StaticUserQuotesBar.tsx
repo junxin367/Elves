@@ -61,10 +61,11 @@ export interface LocateQuoteTargetOptions {
 }
 
 const INLINE_QUOTE_CLICK_MAX_MOVE_PX = 6;
+// 用户要求（UI-023 & OPT-011 方案 F）：已发送消息气泡内的行内短引用图标必须与编辑框 .inline-quote（prosemirror-prompt.js:80-82 & ui/icons.js:213-215）一致，
+// 统一采用 24×24 画布、1.6 线宽、对话气泡双引号（quote）与带斜杠代码尖括号（code）。
 const INLINE_QUOTE_SVG_PATHS: Readonly<Record<string, string>> = {
-  code: '<path d="m16 18 6-6-6-6"/><path d="m8 6-6 6 6 6"/>',
-  quote:
-    '<path d="M16 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/><path d="M5 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/>',
+  code: '<path d="m8 7-5 5 5 5m8-10 5 5-5 5m-3-12-2 14"/>',
+  quote: '<path d="M5 5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-6l-4 3v-3H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z"/><path d="M10.2 9.2 8.8 13M15.2 9.2 13.8 13"/>',
 };
 
 interface InlineQuoteNodeLike {
@@ -86,7 +87,7 @@ function createInlineQuoteIconNode(kind: string): unknown {
     svg.setAttribute("height", "14");
     svg.setAttribute("fill", "none");
     svg.setAttribute("stroke", "currentColor");
-    svg.setAttribute("stroke-width", "1.8");
+    svg.setAttribute("stroke-width", "1.6");
     svg.setAttribute("stroke-linecap", "round");
     svg.setAttribute("stroke-linejoin", "round");
     svg.setAttribute("aria-hidden", "true");

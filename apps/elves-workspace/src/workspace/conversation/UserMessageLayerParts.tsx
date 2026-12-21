@@ -15,7 +15,7 @@ import {
 import type { MouseEvent } from "react";
 import * as quotesModelModule from "../../../../../assets/harness/features/quotes/model.js";
 import type { RemoteVideoAssetLike } from "../../engines/markdown";
-import { extractSelectionQuoteCandidate, isMentionOwnedByInlineFileMentions } from "./composerFileMentions";
+import { extractSelectionQuoteCandidate, isMentionOwnedByInlineFileMentions, quoteIconName } from "./composerFileMentions";
 import type { TopQuoteCard, TranscriptItem, TranscriptMediaAsset } from "./conversationModel";
 import type { MessageQuoteSelectionPayload, VideoPreviewTarget } from "./conversationPaneTypes";
 import type { TranscriptEventPayload } from "./TranscriptEventLine";
@@ -260,12 +260,22 @@ export function resolveStaticQuoteDisplayText(quote: TopQuoteCard): string {
   return singleLine || "引用内容";
 }
 
-export function resolveQuoteIconMeta(quote: TopQuoteCard): { readonly name: "file" | "terminal" | "alertTriangle" | "quote"; readonly colorClass: string } {
-  if (quote.role === "error") return { name: "alertTriangle", colorClass: "text-danger-text" };
-  if (quote.kind === "diff") return { name: "file", colorClass: "text-warning-text" };
-  if (quote.kind === "file" || quote.kind === "workspaceFile") return { name: "file", colorClass: "text-accent-text" };
-  if (quote.kind === "code") return { name: "terminal", colorClass: "text-accent-text" };
-  return { name: "quote", colorClass: "text-muted" };
+// 用户要求（UI-023）：编辑框顶部引用胶囊与已发送气泡顶部引用胶囊共用同一套图标与语义色真源（对齐 6072e9be6 quotes/model.js::quoteIconName、render.js:545,648 与 conversation.css:1658-1663）。
+export function resolveQuoteIconMeta(quote: TopQuoteCard): {
+  readonly name: "folder" | "file" | "fileChange" | "code" | "quote";
+  readonly colorClass: string;
+} {
+  const raw = quoteIconName({ kind: quote.kind, path: quote.sourcePath, fileKind: quote.fileKind });
+  const name = raw === "folder" ? "folder" : raw === "document" ? "file" : raw === "fileChange" ? "fileChange" : raw === "code" ? "code" : "quote";
+  const colorClass =
+    quote.role === "error"
+      ? "text-danger-text"
+      : quote.kind === "diff"
+        ? "text-warning-text"
+        : quote.kind === "file" || quote.kind === "workspaceFile" || quote.kind === "code"
+          ? "text-accent-text"
+          : "text-muted";
+  return { name, colorClass };
 }
 
 export interface UserFileCapsuleEntry {

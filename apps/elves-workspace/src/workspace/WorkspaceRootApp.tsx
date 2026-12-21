@@ -245,6 +245,20 @@ export function resolveMainSideExpiredMode(params: {
   return null;
 }
 
+export function isPendingReceiptVisibleInBanner(
+  entry: Parameters<typeof projectPendingReceipts>[0],
+  options: { readonly currentDeviceId?: string | null; readonly backend?: ConversationBackend },
+): boolean {
+  return (
+    Boolean(entry && entry.state !== "failed") &&
+    projectPendingReceipts(entry, {
+      currentDeviceId: options.currentDeviceId ?? null,
+      backend: options.backend,
+      instanceDisabled: false,
+    }).some(item => item.kind !== "instance_disabled" && item.kind !== "failed_recovery")
+  );
+}
+
 // 用户要求当前会话再次点击也能立即清除蓝点（含 OPT-017 手动标记未读的会话）；
 // 同一会话的快速路径不会重新读取详情，因此详情已完整且无历史报错时直接走快路径解除手动未读保护并提交已读。（LP-0576 / LP-0039 按 6072e9be6 恢复）
 export function shouldUseActiveThreadFastPath(params: {
@@ -1865,7 +1879,7 @@ export function resolveMainComposerInstanceState(input: {
   if (input.creating) {
     const exactMatch = selectedId ? allInstances.find(item => item.id === selectedId) : undefined;
     const fallbackEnabled = enabledList.find(item => item.connected !== false && item.ready !== false) ?? enabledList[0];
-    const targetEntry = exactMatch ?? fallbackEnabled ?? allInstances[0];
+    const targetEntry = exactMatch ?? fallbackEnabled ?? allInstances.find(item => item.ready !== false) ?? allInstances[0];
     const backend: ConversationBackend = targetEntry
       ? inferConversationBackend(targetEntry.backend, targetEntry.id)
       : selectedId
@@ -3074,9 +3088,14 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   const authScopeKey = authState.authScope || "local";
   const sharedSettingsScopeKey = authState.authenticated ? authState.authScope || authState.deviceId || "local" : "";
   const transportConnected = sessionState.transportConnected === true;
+  // 按 6072e9be6 恢复（UI-023 / composer.js:128 & product-behavior.md 远程项目视图）：
+  // 输入区连接态仅反映前后端服务通道与目标后端在线态，不得将新建态「暂无已启用/已探测就绪实例」混同为网络连接中断；
+  // 当服务在线且至少一个后端引擎就绪、仅当前尚未启用或尚未选定就绪实例时保持在线态，交由实例停用横幅与发送门禁提示开启实例。
+  const unreadyCreationWithOnlineService = creating && !mainInstanceState.creationInstanceReady && creationInstance?.ready !== true && transportConnected;
   const activeConnected =
-    (!creating || mainInstanceState.creationInstanceReady || creationInstance?.ready === true) &&
-    resolveBackendConnected(activeBackend, { transportConnected });
+    unreadyCreationWithOnlineService && resolveAnyBackendConnected({ transportConnected })
+      ? true
+      : resolveBackendConnected(activeBackend, { transportConnected });
   const codexSessionDefaultsEnabled = authState.capabilities.codexSessionDefaults === true;
   const [defaultsCatalogVersion, setDefaultsCatalogVersion] = useState(0);
   const bumpDefaultsCatalogVersion = useCallback(() => setDefaultsCatalogVersion(v => v + 1), []);
@@ -4000,7 +4019,18 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         fastModeEnabled: Boolean(aux.fastMode?.enabled && !aux.fastMode?.disabled),
         compacting: compactionInProgressRef.current,
       });
-      const livePending = workspaceStores.receipt.getState().getPendingForTarget(OWNER, mainTargetKey);
+      let livePending = workspaceStores.receipt.getState().getPendingForTarget(OWNER, mainTargetKey);
+      const bannerOpts = { currentDeviceId: authState.deviceId || null, backend: activeBackend };
+      // 按 6072e9be6 恢复（UI-023 / composer.js:124 receiptInView）：发前待确认回执门禁必须与顶部可见回执横幅同源；
+      // 若存在滞留于隐藏防闪现期的慢回执且当前已无在途发送锁，先即时轮询核对一次（已结案则当场放行，未结案则推进为可见横幅），消除「无横幅却报待确认回执」死锁。
+      if (livePending && livePending.state !== "failed" && !isPendingReceiptVisibleInBanner(livePending, bannerOpts)) {
+        const liveActivity = workspaceStores.receipt.getState().getActivityForTarget(OWNER, mainTargetKey);
+        if (!liveActivity.sending && !liveActivity.busy && livePending.receiptId) {
+          await composer.pollPendingReceipt(OWNER, livePending.receiptId, { threadId: creating ? null : selectedThreadId }).catch(() => {});
+          livePending = workspaceStores.receipt.getState().getPendingForTarget(OWNER, mainTargetKey);
+        }
+      }
+      const effectiveHasPendingReceipt = isPendingReceiptVisibleInBanner(livePending, bannerOpts);
       const attachmentsLoadingNow = draftRef.current.attachments.some(att => {
         const rec = att as { readonly loading?: boolean; readonly status?: string };
         return rec.loading === true || rec.status === "loading";
@@ -4025,7 +4055,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           editingQueued: aux.editingQueued,
           fastSaving: aux.fastMode?.saving === true,
           permissionsSaving: aux.permissionSaving,
-          hasPendingReceipt: Boolean(livePending && livePending.state !== "failed"),
+          hasPendingReceipt: effectiveHasPendingReceipt,
           attachmentsLoading: attachmentsLoadingNow,
           quotaLimited: (threadSlice?.thread as Record<string, unknown> | undefined)?.quotaLimited === true,
           rememberedNewChat,

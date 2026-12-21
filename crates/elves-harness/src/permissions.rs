@@ -739,14 +739,39 @@ async fn settings_inner(
         .controller
         .authorization(device, write.then_some("setPermissions"));
     let environments = super::preferences::detect(&state.controller.state_dir, false).await;
-    let target = config_target(&environments, instance)?;
-    if !target.installed {
-        return Err(ApiError::new(
-            409,
-            "该实例尚未安装，请先在「会话实例」页完成安装",
-        ));
-    }
-    if target.backend == "antigravity" {
+    let target = match config_target(&environments, instance) {
+        Ok(target) => {
+            if !target.installed {
+                return Err(ApiError::new(
+                    409,
+                    "该实例尚未安装，请先在「会话实例」页完成安装",
+                ));
+            }
+            Some(target)
+        }
+        Err(err) if instance.starts_with("antigravity:wsl:") => {
+            // 用户要求（UI-023）：Antigravity 默认权限保存在本机 Elves 实例偏好文件中（不读写 WSL 内配置文件）；
+            // 当 WSL 探针降级暂未带回可执行文件路径、但该 WSL 发行版仍在系统中且已被历史会话登记为已知实例时（对齐 /api/settings/environments 的 add_known_instances 口径），
+            // 允许继续读写默认权限偏好，避免新建会话发前预检报 404「会话实例暂不可用，请重新检测」。
+            let mut known = super::instances::catalog(&environments);
+            state
+                .controller
+                .engines
+                .antigravity()
+                .add_known_instances(&environments, &mut known)
+                .await;
+            if known
+                .iter()
+                .any(|item| item.id == instance && item.installed)
+            {
+                None
+            } else {
+                return Err(err);
+            }
+        }
+        Err(err) => return Err(err),
+    };
+    if target.as_ref().is_none_or(|t| t.backend == "antigravity") {
         // Antigravity 默认权限模式按实例保存在 Elves 偏好文件，新会话创建时经官方 ACP session/set_mode 应用，
         // 不向谷歌原生 settings.json 写入未定义字段。
         let _serial = config_lock_for(instance, write).await;
@@ -808,6 +833,9 @@ async fn settings_inner(
             "readOnly": state.settings.read_only
         }));
     }
+    let Some(target) = target else {
+        return Err(ApiError::new(404, "会话实例暂不可用，请重新检测"));
+    };
     let supported_modes = match &target.claude_config {
         Some(config) => Some(claude_modes(config).await),
         None => None,

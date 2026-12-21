@@ -2026,7 +2026,20 @@ class ComposerControllerRuntime {
         clientUserMessageId: ctx.clientMessageId,
         text: ctx.input.draft.text,
       });
-      return { ...this.outcomeBase(ctx), status, error: effectiveReason };
+      // 按 6072e9be6 恢复（UI-023 / session-send-controller.js:2195-2202）：
+      // 202 pending 正常在途异步等待及已由回执池承接的 unknown 状态不重复弹红色错误 Toast「操作结果待确认」，仅在无在途回执承接时兜底提示。
+      const targetKey = buildReceiptTargetKey(
+        ctx.input.creating
+          ? { creating: true, backend: ctx.input.backend, instanceId: ctx.input.instanceId ?? "", projectId: ctx.input.projectId ?? "" }
+          : { threadId: ctx.threadId },
+      );
+      const hasTrackedReceipt = Boolean(this.deps.receiptStore.getState().getPendingForTarget(ctx.ownerKey, targetKey));
+      return {
+        ...this.outcomeBase(ctx),
+        status,
+        error: effectiveReason,
+        suppressNotice: status === "pending" || hasTrackedReceipt,
+      };
     }
     // 按 6072e9be6 恢复（LP-0492 / LP-0568 / LP-0545）：旧位置 assets/harness/features/composer/session-send-controller.js:2203-2217
     const errRec = rawError && typeof rawError === "object" ? (rawError as Record<string, unknown>) : null;
@@ -2569,7 +2582,12 @@ class ComposerControllerRuntime {
           return cancelPreSend(`无法确认 ${targetLabel} 新会话设置：模型目录尚未就绪，请稍后重试`, true);
         }
       }
+      // 用户要求（UI-023）：新建 Claude / Antigravity 会话发前读取实例权限命中错误缓存时，必须保留输入并给出明确原因，不得无提示静默吞掉发送点击。
       if (needsPermissions && loadedPermsResult && typeof loadedPermsResult === "object" && "error" in loadedPermsResult && loadedPermsResult.error) {
+        if (isCreateStillCurrent()) {
+          const permErrMsg = typeof loadedPermsResult.error === "string" ? loadedPermsResult.error : String(loadedPermsResult.error);
+          return cancelPreSend(`无法确认 ${targetLabel} 新会话设置：${permErrMsg || "实例权限读取失败"}`, true);
+        }
         return cancelPreSend();
       }
       // 按 6072e9be6 恢复（LP-0177 / C2-0656）：完整模型目录与同一权限读取就绪后，恢复记住的模型、思考深度（含 Max）与受支持权限。
@@ -4157,7 +4175,7 @@ class ComposerControllerRuntime {
       if (isScopeValid()) {
         // 用户要求 AGY 停止只按真实回执提示：取消通知写入仅表示已请求，不能提前显示“已停止”。
         // Claude 沿用既有强制结束及清理回执，AGY 的轮次结束等待原生事件。（LP-0288 按 6072e9be6 恢复）
-        const backend = options.backend ?? (id.startsWith("claude:") ? "claude" : /^(?:antigravity|agy):/.test(id) ? "antigravity" : "codex");
+        const backend = options.backend ?? (/^claude[-:]/.test(id) ? "claude" : /^(?:antigravity|agy)[-:]/.test(id) ? "antigravity" : "codex");
         const claude = backend === "claude";
         const agy = backend === "antigravity";
         const noticeText = result?.cleanupPending
@@ -4173,6 +4191,13 @@ class ComposerControllerRuntime {
                 : "已请求停止并清理此会话的后台终端";
         options.onNotice?.(noticeText, false);
         if (isSameBinding() && (!options.getCurrentThreadId || options.getCurrentThreadId() === id)) {
+          // 用户要求（UI-023）：服务端明确返回 stopped=true（会话本已空闲/停止）时，立即复位前端本地活跃态与被动唤醒残留，避免重读跳过或合并时界面继续卡在停止按钮。
+          if (result?.stopped === true) {
+            const nowMs = this.deps.now();
+            const live = this.deps.liveStore.getState();
+            live.ingestThreadMeta(id, { passiveActiveTurnId: null, passiveStartedAtMs: null, updatedAt: nowMs });
+            live.ingestStatus(id, { status: { type: "idle" }, updatedAt: nowMs });
+          }
           await options.reloadThread?.(id).catch(() => {});
         }
       }

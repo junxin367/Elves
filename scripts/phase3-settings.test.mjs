@@ -6243,7 +6243,11 @@ test("[LP-0686] ConversationNamingSection 底栏按钮补传空闲与忙碌态 a
 
 test("[LP-0711] InstanceSelectField 不可用占位选项描述须包含「暂不可用」", () => {
   const fieldSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/shared/InstanceSelectField.tsx"), "utf8");
-  assert.match(fieldSrc, /description:\s*"当前实例暂不可用"/, "LP-0711：不可用占位项须含「暂不可用」描述");
+  assert.match(
+    fieldSrc,
+    /description:\s*instances\.length === 0 \? "正在检测实例环境" : "当前实例暂不可用"/,
+    "LP-0711/UI-023：冷启动空目录显示「正在检测实例环境」，目录就绪后不可用占位项须含「当前实例暂不可用」描述",
+  );
 });
 
 test("[LP-0719] InstructionsSection 切页重进后保留含草稿的不可用原实例并恢复草稿与提示", () => {

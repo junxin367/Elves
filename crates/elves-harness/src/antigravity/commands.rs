@@ -1491,6 +1491,7 @@ impl Antigravity {
             .await
             .map_err(|failure| map_dispatch_api_error("Antigravity 停止请求发送失败", failure))?;
         let mut passive_stop_gen = None;
+        let mut already_stop_requested = false;
         {
             let mut saved = self.saved.lock().await;
             if let Some(conv) = saved.conversations.get_mut(id) {
@@ -1498,6 +1499,8 @@ impl Antigravity {
                     turn["status"] == "inProgress"
                         && turn_id.as_deref().is_some_and(|tid| turn["id"] == tid)
                 }) {
+                    already_stop_requested =
+                        elves_protocol_types::TurnRef::new(turn).stop_requested();
                     elves_protocol_types::TurnMut::new(turn).set_stop_requested(true);
                     if storage_error.is_none()
                         && let Err(failure) = self.persist_locked(&mut saved, Some(id)).await
@@ -1533,8 +1536,62 @@ impl Antigravity {
             error.outcome_unknown = true;
             return Err(error.into());
         }
+        // 用户要求（UI-023）：首次点击停止保持等待原生 prompt 取消结果；若同一 inProgress 轮次此前已发送过停止请求仍未退出，
+        // 且当前 ACP 宿主未承载其他并发活跃会话，则在短暂宽限后执行优雅强关（遵循 AGY-012 WSL Linux 优先回收）唤醒卡死轮次并返回 forced=true。
+        if already_stop_requested
+            && let Some(ref active_tid) = turn_id
+            && self
+                .try_force_close_unresponsive_stop(id, active_tid, &runtime)
+                .await
+        {
+            return Ok(
+                json!({ "ok": true, "threadId": id, "stopRequested": true, "forced": true }),
+            );
+        }
         // 此回执只确认取消通知已写入；执行状态及工具终态仍由原生 prompt 最终结果收尾。
         Ok(json!({ "ok": true, "threadId": id, "stopRequested": true }))
+    }
+
+    async fn try_force_close_unresponsive_stop(
+        self: &Arc<Self>,
+        thread_id: &str,
+        turn_id: &str,
+        runtime: &Arc<ActiveRuntime>,
+    ) -> bool {
+        if runtime
+            .host
+            .as_ref()
+            .is_some_and(|host| host.active_session_count() > 1)
+        {
+            return false;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
+        loop {
+            let still_running = {
+                let saved = self.saved.read_snapshot();
+                saved
+                    .conversations
+                    .get(thread_id)
+                    .and_then(|c| c.turns.iter().find(|t| t["id"] == turn_id))
+                    .is_some_and(|t| t["status"] == "inProgress")
+            };
+            if !still_running || !runtime.client.is_live() {
+                return false;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "harness.antigravity_stop_forced",
+            json!({ "threadId": thread_id, "turnId": turn_id }),
+        );
+        runtime
+            .client
+            .close_gracefully(Duration::from_millis(1500))
+            .await;
+        true
     }
 
     async fn cmd_respond_pending(

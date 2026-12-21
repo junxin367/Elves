@@ -276,11 +276,11 @@ function QueuedMessageRow({
         setMoreMenuOpen(false);
         setContextPoint({ x: event.clientX, y: event.clientY });
       }}
+      // 用户要求（UI-023）：消息队列暂停后排队项保持重构前 6072e9be6 基线配色（conversation.css:1202,1262），不叠加暖琥珀底色与文字降透。
       className={cn(
         "queued-message flex h-[34px] min-h-[34px] max-[760px]:h-[36px] max-[760px]:min-h-[36px] min-w-0 items-center gap-2 pr-[7px] pl-[10px]",
         "[&+.queued-message]:shadow-[inset_0_1px_var(--line)]",
         reorderAllowed && "cursor-grab",
-        alreadyPaused && "bg-[color-mix(in_srgb,var(--warning)_6%,transparent)]",
         isDragging && "queued-dragging relative z-[1] bg-hover opacity-65 shadow-[inset_0_0_0_1px_var(--line)]",
         isDragTarget && "bg-accent-solid/10 shadow-[inset_0_2px_0_var(--accent-solid)]",
       )}
@@ -321,7 +321,7 @@ function QueuedMessageRow({
         </span>
       ) : null}
 
-      <p className={cn("queued-message-text m-0 min-w-0 flex-1 truncate text-[1rem] leading-[1.4] text-muted", alreadyPaused && "opacity-80")}>{previewText}</p>
+      <p className="queued-message-text m-0 min-w-0 flex-1 truncate text-[1rem] leading-[1.4] text-muted">{previewText}</p>
 
       <QueuedRowControls
         item={item}

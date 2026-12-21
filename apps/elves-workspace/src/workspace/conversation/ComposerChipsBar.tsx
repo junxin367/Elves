@@ -1,8 +1,9 @@
-import { Button, Icon, type IconName, PopoverContent, PopoverRoot, PopoverTrigger, cn } from "@elves/ui";
+import { Button, Icon, PopoverContent, PopoverRoot, PopoverTrigger, cn } from "@elves/ui";
 import { type KeyboardEvent, useEffect, useState } from "react";
 import { getSidebar } from "../../protocol/core/state";
 import { ComposerHoverTooltip } from "./ComposerToolbarMenus";
-import { quoteDisplayLabel, quoteIconName } from "./composerFileMentions";
+import { resolveQuoteIconMeta } from "./UserMessageLayerParts";
+import { quoteDisplayLabel } from "./composerFileMentions";
 import type { FileMentionChip, InlineQuoteChip, SkillChip, TopQuoteCard } from "./conversationCoreModel";
 
 /**
@@ -94,21 +95,6 @@ function formatScheduledTimeLabel(ms: number): string {
   return `${hh}:${mm}`;
 }
 
-function mapQuoteChipIcon(quote: TopQuoteCard): IconName {
-  const raw = quoteIconName({ kind: quote.kind, path: quote.sourcePath, fileKind: quote.fileKind });
-  if (raw === "folder") return "folderClosed";
-  if (raw === "document" || raw === "fileChange") return "file";
-  if (raw === "code") return "terminal";
-  return "quote";
-}
-
-function quoteIconToneClass(quote: TopQuoteCard): string {
-  if (quote.role === "error") return "text-danger-text";
-  if (quote.kind === "diff") return "text-warning-text";
-  if (quote.kind === "file" || quote.kind === "workspaceFile" || quote.kind === "code") return "text-accent-text";
-  return "text-muted";
-}
-
 function TopQuotePill({
   quote,
   disabled,
@@ -139,8 +125,7 @@ function TopQuotePill({
   const effectiveOpen = !disabled && open;
   const label = quoteDisplayLabel(quote);
   const isMono = Boolean(quote.sourcePath || quote.kind === "code");
-  const iconName = mapQuoteChipIcon(quote);
-  const iconTone = quoteIconToneClass(quote);
+  const { name: iconName, colorClass: iconTone } = resolveQuoteIconMeta(quote);
   const canLocate = Boolean(onJumpToQuoteSource && (quote.sourceMessageId || quote.sourcePath));
   const isWorkspaceFile = quote.kind === "workspaceFile";
   const isCodeBody = quote.kind === "code" || quote.kind === "file" || quote.kind === "diff";

@@ -62,10 +62,20 @@ export interface InstanceSelectFieldProps {
   className?: string;
 }
 
+function formatFallbackInstanceId(rawId: string): { readonly label: string; readonly backend?: string } {
+  if (rawId === "codex:local") return { label: "Codex", backend: "codex" };
+  if (rawId === "claude:local") return { label: "Claude", backend: "claude" };
+  if (rawId === "antigravity:local") return { label: "Antigravity", backend: "antigravity" };
+  if (rawId.startsWith("claude:wsl:")) return { label: "Claude · WSL", backend: "claude" };
+  if (rawId.startsWith("antigravity:wsl:")) return { label: "Antigravity · WSL", backend: "antigravity" };
+  if (rawId.startsWith("codex:")) return { label: "Codex", backend: "codex" };
+  return { label: rawId };
+}
+
 function resolveInstanceDisplayName(item: SettingsInstanceRecord | InstanceSelectItem): string {
   const label = typeof item.label === "string" && item.label.trim() ? item.label.trim() : "";
   if (label) return label;
-  const name = typeof item.name === "string" && item.name.trim() ? item.name.trim() : item.id;
+  const name = typeof item.name === "string" && item.name.trim() ? item.name.trim() : formatFallbackInstanceId(item.id).label;
   return item.distribution ? `${name} · ${item.distribution}` : name;
 }
 
@@ -126,13 +136,15 @@ export function InstanceSelectField({
       };
     });
 
-    // 若外部传入的当前实例已不在目录中，保留原值禁用选项（含「暂不可用」说明），避免静默切换目标实例。（LP-0711 按 6072e9be6 恢复）
+    // 若外部传入的当前实例尚未返回或已不在目录中，保留原值禁用选项并格式化人类可读实例名（避免裸露 antigravity:local 等内部 ID）。（LP-0711 & UI-023）
     if (value && !mapped.some(opt => opt.value === value)) {
+      const fallback = formatFallbackInstanceId(value);
       mapped.unshift({
         value,
-        label: value,
-        description: "当前实例暂不可用",
+        label: fallback.label,
+        description: instances.length === 0 ? "正在检测实例环境" : "当前实例暂不可用",
         disabled: true,
+        ...(fallback.backend ? { icon: <InstanceBrandIcon backend={fallback.backend} size={15} /> } : {}),
       });
     }
     return mapped;

@@ -1589,7 +1589,14 @@ class WorkspaceEventsBridgeImpl {
         this.options.onAbortIdleMessageEdit?.(targetThreadId, { reason: "会话已开始新轮次" });
       }
       const existing = existingTurns.find(entry => entry.id === turnId);
-      const nextStatus: ThreadStatusValue = started ? "inProgress" : ((turnObj.error ? "failed" : (turnObj.status ?? "completed")) as ThreadStatusValue);
+      const rawTurnStatus = typeof turnObj.status === "string" ? turnObj.status : "";
+      // 用户要求（UI-023）：turn/completed 必须收敛为明确终态（completed / failed / interrupted），防止残留 inProgress 让会话结束后仍卡在执行中状态。
+      const terminalStatus = turnObj.error
+        ? "failed"
+        : rawTurnStatus === "failed" || rawTurnStatus === "interrupted" || rawTurnStatus === "completed"
+          ? rawTurnStatus
+          : "completed";
+      const nextStatus: ThreadStatusValue = started ? "inProgress" : (terminalStatus as ThreadStatusValue);
       let mergedItems: readonly ThreadTurnItem[];
       if (Array.isArray(turnObj.items)) {
         const incomingItems = turnObj.items as ThreadTurnItem[];
@@ -1622,16 +1629,30 @@ class WorkspaceEventsBridgeImpl {
         ...(!started && typeof params.completedAtMs === "number" ? { turnCompletedAtMs: params.completedAtMs } : {}),
       };
       upsertTurn(turnRecord);
-      if (started) this.resolvePendingIfMatched(targetThreadId, turnRecord.items);
+      // 按 6072e9be6 恢复（UI-023 / events.js:689-698）：turn/started 与 turn/completed 携带 items 时均核销匹配的慢回执，避免轮次已结束仍滞留隐藏 sending 回执锁死下次发送。
+      this.resolvePendingIfMatched(targetThreadId, turnRecord.items);
       if (!started) {
         this.options.onCompactionLifecycle?.({ method }, { threadId: targetThreadId, turnId, turn: turnObj });
       }
-      // 按 6072e9be6 恢复（LP-0024 / LP-0112）：侧边 turn/completed 与主会话共用可见跟随未读规则，DETACHED 历史窗口绝不误消未读或触发 markRead。
+      // 按 6072e9be6 恢复（LP-0024 / LP-0112 & UI-023 / live-ingest.js:647-662）：
+      // turn/started 与 turn/completed 同步清空残留 passiveActiveTurnId，防止 AGY 被动唤醒标记在轮次结束后悬留。
       const isVisible = this.isVisibleThread(targetThreadId, ctx.selectedId);
       const isDetached = this.threadLiveStore.getState().byThreadId[targetThreadId]?.windowMode === "detached";
       const unread = !started && (isDetached || !isVisible || !(this.options.isFollowingMessages?.(targetThreadId) ?? true) || this.isHidden());
-      if (!started) {
-        this.threadLiveStore.getState().ingestThreadMeta(targetThreadId, { hasUnreadTurn: unread, updatedAt: this.now() });
+      if (started) {
+        this.threadLiveStore.getState().ingestThreadMeta(targetThreadId, {
+          passiveActiveTurnId: null,
+          passiveStartedAtMs: null,
+          updatedAt: this.now(),
+        });
+        touched.add("threadLive");
+      } else {
+        this.threadLiveStore.getState().ingestThreadMeta(targetThreadId, {
+          hasUnreadTurn: unread,
+          passiveActiveTurnId: null,
+          passiveStartedAtMs: null,
+          updatedAt: this.now(),
+        });
         touched.add("threadLive");
       }
       this.commitTurnActivity(targetThreadId, started ? { type: "active" } : nextStatus, started, started ? turnId : null, unread, touched, undefined, {

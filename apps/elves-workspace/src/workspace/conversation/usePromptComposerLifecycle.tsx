@@ -1,7 +1,8 @@
 import { Button, Icon, cn, showToast } from "@elves/ui";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { formatSendShortcutLabels } from "../../protocol/composer/composer-rules";
 import type { PromptEditorApprovalElement } from "./ComposerBanners";
+import { type PromptEditorSizingElement, syncPromptEditorHeight } from "./ComposerBodyParts";
 import { type ConversationBackend, type ConversationPaneCapabilities, type InlineQuoteChip, decideSendDisposition } from "./conversationModel";
 import type { PromptComposerProps, PromptEditorBridge, PromptEditorDocSnapshot, PromptEditorHandle, PromptEditorMountOptions } from "./promptComposerTypes";
 import { notifyPromptEndFocusSync, syncPromptSelectionAfterGoalBadge } from "./prosemirrorPromptBridge";
@@ -260,7 +261,10 @@ export function useProseMirrorLifecycle({
     pmHandleRef.current?.syncEditable?.();
   }, [isDisabled]);
 
-  useEffect(() => {
+  // 用户要求（UI-023）：发送多行消息清空草稿后会话编辑框必须立即恢复单行默认 80px 高度。
+  // 子组件 ComposerEditorSurface 的 useLayoutEffect 先于父级钩子执行，若在晚一拍的 useEffect 中以 { silent: true } 清空 ProseMirror，
+  // 测高时会读到清空前的多行 DOM 并锁死 ~180px；此处在同一布局阶段同步 setDoc 后立即复测宿主高度。
+  useLayoutEffect(() => {
     const handle = pmHandleRef.current;
     const prevHasGoal = prevHasGoalRef.current;
     prevHasGoalRef.current = currentDocSnapshot.hasGoal;
@@ -271,6 +275,9 @@ export function useProseMirrorLifecycle({
     }
     latestDocSignatureFromPmRef.current = null;
     handle.setDoc(currentDocSnapshot, { silent: true });
+    syncPromptEditorHeight(pmHostRef.current as unknown as PromptEditorSizingElement | null, Boolean(callbacksRef.current.compactForDock), {
+      text: currentDocSnapshot.text,
+    });
     // 用户要求（2026-12-09）：通过左下角「+」菜单点击「目标」后光标必须落在「目标」标签之后（与 `/` 路径一致）。（LP-0506 按 6072e9be6 恢复）
     if (!prevHasGoal && currentDocSnapshot.hasGoal) {
       const targetOffset = Math.max(0, Math.min(latestCaretOffsetRef.current, currentDocSnapshot.text.length));
@@ -280,7 +287,7 @@ export function useProseMirrorLifecycle({
       // 切换会话并完成最终草稿（含排队编辑接替）写入 ProseMirror 后，同步触发挂起的末尾定位请求。
       notifyPromptEndFocusSync();
     }
-  }, [currentDocSignature, currentDocSnapshot, isDisabled]);
+  }, [currentDocSignature, currentDocSnapshot, isDisabled, pmHostRef]);
 
   return { pmMounted, pmHandleRef };
 }
