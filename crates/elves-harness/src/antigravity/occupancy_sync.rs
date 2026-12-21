@@ -1031,103 +1031,111 @@ impl Antigravity {
             }
         };
 
-        match lookup_cache(probe_epoch_before) {
+        let stale_or_cold = match lookup_cache(probe_epoch_before) {
             CacheLookup::Fresh(states) => return states,
-            CacheLookup::Stale(states) => {
-                if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
-                    let should_spawn = self
-                        .sidebar_wsl_occupancy_refreshing
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(instance.to_owned());
-                    if should_spawn {
-                        let service = controller.engines.antigravity().clone();
-                        let inst_owned = instance.to_owned();
-                        let cfg_owned = config.clone();
-                        let ids_owned = ids.to_vec();
-                        let prev_states = states.clone();
-                        let expected_epoch = probe_epoch_before;
-                        tokio::spawn(async move {
-                            struct RefreshGuard {
-                                set: Arc<std::sync::Mutex<HashSet<String>>>,
-                                key: String,
-                            }
-                            impl Drop for RefreshGuard {
-                                fn drop(&mut self) {
-                                    self.set
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .remove(&self.key);
-                                }
-                            }
-                            let _guard = RefreshGuard {
-                                set: Arc::clone(&service.sidebar_wsl_occupancy_refreshing),
-                                key: inst_owned.clone(),
-                            };
-                            let gate = service
-                                .lock(&format!("sidebar-wsl-occupancy:{inst_owned}"))
-                                .await;
-                            let _singleflight = gate.lock().await;
-                            // 若等待锁期间租约代次已变化或缓存已被其他请求刷新至新鲜，跳过旧快照探测，避免自身进程污染缓存或旧子集覆盖新超集。
-                            let current_epoch =
-                                service.read_occupancy_cache_epoch.load(Ordering::Acquire);
-                            if current_epoch != expected_epoch {
-                                return;
-                            }
-                            let already_fresh = {
-                                let guard = service
-                                    .sidebar_wsl_occupancy_cache
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner());
-                                guard.get(&inst_owned).is_some_and(|entry| {
-                                    entry.epoch == current_epoch
-                                        && entry.checked_at.elapsed()
-                                            < SIDEBAR_WSL_OCCUPANCY_FRESH_TTL
-                                        && ids_owned.iter().all(|id| entry.states.contains_key(id))
-                                })
-                            };
-                            if already_fresh {
-                                return;
-                            }
-                            // 目标 WSL 已停止时不可能存在外部进程占锁，直接清空旧缓存并按全未占用收敛，绝不冷启 WSL。
-                            let fresh = if !service.is_wsl_running(&cfg_owned.distribution).await {
-                                service
-                                    .sidebar_wsl_occupancy_cache
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .remove(&inst_owned);
-                                ids_owned
-                                    .iter()
-                                    .map(|id| (id.clone(), None))
-                                    .collect::<HashMap<String, Option<&'static str>>>()
-                            } else {
-                                service
-                                    .probe_and_cache_sidebar_wsl_occupancy(
-                                        &inst_owned,
-                                        &cfg_owned,
-                                        &ids_owned,
-                                    )
-                                    .await
-                                    .0
-                            };
-                            // 仅对比本次实际探测成功的键；探测失败缺失的键不得被误判为“已释放”引发重复广播风暴。
-                            let changed = ids_owned.iter().any(|id| {
-                                let Some(after_opt) = fresh.get(id) else {
-                                    return false;
-                                };
-                                let before = prev_states.get(id).and_then(|v| *v).is_some();
-                                let after = after_opt.is_some();
-                                before != after
-                            });
-                            if changed {
-                                service.publish(json!({ "method": "remote/sidebarChanged" }));
-                            }
-                        });
-                    }
-                    return states;
+            CacheLookup::Stale(states) => Some(states),
+            CacheLookup::Miss => {
+                #[cfg(not(test))]
+                {
+                    Some(HashMap::new())
+                }
+                #[cfg(test)]
+                {
+                    None
                 }
             }
-            CacheLookup::Miss => {}
+        };
+        if let Some(states) = stale_or_cold
+            && let Some(controller) = self.controller.get().and_then(Weak::upgrade)
+        {
+            let should_spawn = self
+                .sidebar_wsl_occupancy_refreshing
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(instance.to_owned());
+            if should_spawn {
+                let service = controller.engines.antigravity().clone();
+                let inst_owned = instance.to_owned();
+                let cfg_owned = config.clone();
+                let ids_owned = ids.to_vec();
+                let prev_states = states.clone();
+                let expected_epoch = probe_epoch_before;
+                tokio::spawn(async move {
+                    struct RefreshGuard {
+                        set: Arc<std::sync::Mutex<HashSet<String>>>,
+                        key: String,
+                    }
+                    impl Drop for RefreshGuard {
+                        fn drop(&mut self) {
+                            self.set
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&self.key);
+                        }
+                    }
+                    let _guard = RefreshGuard {
+                        set: Arc::clone(&service.sidebar_wsl_occupancy_refreshing),
+                        key: inst_owned.clone(),
+                    };
+                    let gate = service
+                        .lock(&format!("sidebar-wsl-occupancy:{inst_owned}"))
+                        .await;
+                    let _singleflight = gate.lock().await;
+                    // 若等待锁期间租约代次已变化或缓存已被其他请求刷新至新鲜，跳过旧快照探测，避免自身进程污染缓存或旧子集覆盖新超集。
+                    let current_epoch = service.read_occupancy_cache_epoch.load(Ordering::Acquire);
+                    if current_epoch != expected_epoch {
+                        return;
+                    }
+                    let already_fresh = {
+                        let guard = service
+                            .sidebar_wsl_occupancy_cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard.get(&inst_owned).is_some_and(|entry| {
+                            entry.epoch == current_epoch
+                                && entry.checked_at.elapsed() < SIDEBAR_WSL_OCCUPANCY_FRESH_TTL
+                                && ids_owned.iter().all(|id| entry.states.contains_key(id))
+                        })
+                    };
+                    if already_fresh {
+                        return;
+                    }
+                    // 目标 WSL 已停止时不可能存在外部进程占锁，直接清空旧缓存并按全未占用收敛，绝不冷启 WSL。
+                    let fresh = if !service.is_wsl_running(&cfg_owned.distribution).await {
+                        service
+                            .sidebar_wsl_occupancy_cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&inst_owned);
+                        ids_owned
+                            .iter()
+                            .map(|id| (id.clone(), None))
+                            .collect::<HashMap<String, Option<&'static str>>>()
+                    } else {
+                        service
+                            .probe_and_cache_sidebar_wsl_occupancy(
+                                &inst_owned,
+                                &cfg_owned,
+                                &ids_owned,
+                            )
+                            .await
+                            .0
+                    };
+                    // 仅对比本次实际探测成功的键；探测失败缺失的键不得被误判为“已释放”引发重复广播风暴。
+                    let changed = ids_owned.iter().any(|id| {
+                        let Some(after_opt) = fresh.get(id) else {
+                            return false;
+                        };
+                        let before = prev_states.get(id).and_then(|v| *v).is_some();
+                        let after = after_opt.is_some();
+                        before != after
+                    });
+                    if changed {
+                        service.publish(json!({ "method": "remote/sidebarChanged" }));
+                    }
+                });
+            }
+            return states;
         }
 
         let gate = self

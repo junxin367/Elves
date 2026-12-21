@@ -10,6 +10,49 @@ use crate::codex_service::{attached_parent_id, normalize_session_response, norma
 
 // 40 只限制一次引擎读取的条数；执行中的轮次必须读取全部分页，不能因此隐藏“继续”等开头输入。
 const HISTORY_ITEM_PAGE_LIMIT: usize = 40;
+#[cfg_attr(test, allow(dead_code))]
+const CODEX_SIDEBAR_SEED_FILE: &str = "codex-sidebar-cache.json";
+#[cfg_attr(test, allow(dead_code))]
+const CODEX_SIDEBAR_SEED_MAX_ROWS: usize = 250;
+const CODEX_SIDEBAR_SEED_MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+#[cfg_attr(test, allow(dead_code))]
+fn persist_codex_sidebar_seed(state_dir: &std::path::Path, rows: &[Value], project_rows: &[Value]) {
+    let payload = json!({
+        "rows": rows,
+        "projectRows": project_rows,
+    });
+    let Ok(bytes) = serde_json::to_vec(&payload) else {
+        return;
+    };
+    let target = state_dir.join(CODEX_SIDEBAR_SEED_FILE);
+    let tmp = state_dir.join(format!("{CODEX_SIDEBAR_SEED_FILE}.tmp"));
+    if std::fs::write(&tmp, &bytes).is_ok() {
+        if std::fs::rename(&tmp, &target).is_err() {
+            let _ = std::fs::write(&target, &bytes);
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+fn load_codex_sidebar_seed(state_dir: &std::path::Path) -> Option<(Vec<Value>, Vec<Value>)> {
+    let path = state_dir.join(CODEX_SIDEBAR_SEED_FILE);
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > CODEX_SIDEBAR_SEED_MAX_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    let parsed: Value = serde_json::from_slice(&bytes).ok()?;
+    let rows = parsed["rows"].as_array()?.clone();
+    let project_rows = parsed["projectRows"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if rows.is_empty() && project_rows.is_empty() {
+        return None;
+    }
+    Some((rows, project_rows))
+}
 
 fn read_api_model_rows(path: &std::path::Path) -> anyhow::Result<Vec<Value>> {
     // API 设置最多 128 项（见 instance_settings_api::MAX_API_MODELS），每项含内嵌指令和能力，
@@ -472,6 +515,8 @@ impl CodexHarness {
             self.native_pinned_threads(),
             async { Ok::<_, anyhow::Error>(self.sidebar_project_preferences().await) }
         )?;
+        #[cfg(not(test))]
+        let seed_project_rows = project_rows.clone();
         // 用户要求 App 添加的项目也进入目录；只合并明确保存的项目，不从会话 cwd 合成。
         let mut projects = self.merge_local_projects(desktop.merge(project_rows)).await;
         // 侧栏只需要置顶、排序与轻量活跃队列标识，不能复制整份消息队列、图片和历史回执。
@@ -547,6 +592,18 @@ impl CodexHarness {
             // 置顶会话不受最近列表分页影响；合并时使用原生置顶读取的最新元数据，并按 ID 去重。
             rows.retain(|row| !thread_pins.contains(row["id"].as_str().unwrap_or("")));
             rows.extend(pins);
+        }
+        #[cfg(not(test))]
+        {
+            let seed_dir = self.state_dir.clone();
+            let seed_rows: Vec<Value> = rows
+                .iter()
+                .take(CODEX_SIDEBAR_SEED_MAX_ROWS)
+                .cloned()
+                .collect();
+            tokio::task::spawn_blocking(move || {
+                persist_codex_sidebar_seed(&seed_dir, &seed_rows, &seed_project_rows);
+            });
         }
         let owned = self.loaded.lock().await.clone();
         // 托盘后台未读角标等轻量侧栏读取跳过外部写入者探测，避免后台周期扫描进程句柄。
@@ -685,6 +742,168 @@ impl CodexHarness {
             "sideThreadsError":if persistent_errors.is_empty() {Value::Null} else {json!(persistent_errors.join("；"))},
             "unreadSideThreads":unread_sides,"creationAvailable":true,"preferences":preferences}),
         )
+    }
+
+    /// 冷启动 `codex app-server` 尚未完成握手与首轮 `thread/list` 前，
+    /// 从本地落盘种子叠加当前 `Store` 与 `Projection` 即时返回已知会话列表（`complete: false`），消除首屏子进程启动阻塞。
+    #[cfg_attr(test, allow(dead_code))]
+    pub(super) async fn cold_start_cached_sidebar(&self) -> Option<Value> {
+        let seed_dir = self.state_dir.clone();
+        let (rows, project_rows) =
+            tokio::task::spawn_blocking(move || load_codex_sidebar_seed(&seed_dir))
+                .await
+                .ok()
+                .flatten()?;
+        let (desktop, project_warning) = self.sidebar_project_preferences().await;
+        let mut projects = self.merge_local_projects(desktop.merge(project_rows)).await;
+        let (
+            thread_pins,
+            project_pins,
+            project_pin_overrides,
+            project_pin_revisions,
+            preferences,
+            active_queue_threads,
+            stored_persistent_sides,
+        ) = {
+            let snap = self.store_read();
+            (
+                snap.0.thread_pins.clone(),
+                snap.0.project_pins.clone(),
+                snap.0.project_pin_overrides.clone(),
+                snap.0.project_pin_desktop_revisions.clone(),
+                snap.0.preferences.clone(),
+                snap.0.active_queue_thread_ids(),
+                snap.0.persistent_sides.clone(),
+            )
+        };
+        let projection = self.projection.read().await;
+        let mut side_ids = Vec::new();
+        let mut side_parents = serde_json::Map::new();
+        let mut unread_sides = Vec::new();
+        let mut side_attention = std::collections::HashMap::<String, Value>::new();
+        let mut seen_sides = HashSet::<String>::new();
+        for (id, side) in &stored_persistent_sides {
+            if projection.is_deleted(id) || !seen_sides.insert(id.clone()) {
+                continue;
+            }
+            side_ids.push(id.clone());
+            side_parents.insert(id.clone(), json!(side.parent));
+        }
+        for (id, parent) in &projection.persistent_sides {
+            if projection.is_deleted(id) || !seen_sides.insert(id.clone()) {
+                continue;
+            }
+            side_ids.push(id.clone());
+            side_parents.insert(id.clone(), json!(parent));
+        }
+        collect_ephemeral_sides_for_sidebar(
+            &projection,
+            &mut side_ids,
+            &mut side_parents,
+            &mut unread_sides,
+            &mut side_attention,
+            Some(&mut seen_sides),
+        )
+        .ok()?;
+        let mut recent = Vec::new();
+        for row in rows {
+            let raw_id = row["id"].as_str().unwrap_or("");
+            if raw_id.is_empty() || projection.is_deleted(raw_id) || seen_sides.contains(raw_id) {
+                continue;
+            }
+            let Ok(mut thread) = normalize_thread(&row) else {
+                continue;
+            };
+            let project_index = assigned_index(&row, &projects);
+            thread["projectId"] = project_index
+                .map(|index| projects[index]["id"].clone())
+                .unwrap_or(Value::Null);
+            let pinned_by_section =
+                row["section"]["id"].as_str() == Some("01984de2-8f74-7c91-a3b2-5c5e937cf318");
+            thread["pinned"] = json!(thread_pins.contains(raw_id) || pinned_by_section);
+            thread = projection.thread(raw_id, thread);
+            thread["externalWriter"] = Value::Null;
+            thread["hasActiveQueue"] = json!(active_queue_threads.contains(raw_id));
+            if let Some(attention) = side_attention.get(raw_id) {
+                thread["sideThreadAttention"] = attention.clone();
+            }
+            if let Some(index) = project_index {
+                let project = &mut projects[index];
+                if let Some(entries) = project["threads"].as_array_mut() {
+                    entries.push(thread.clone());
+                }
+                project["recencyAt"] = json!(
+                    project["recencyAt"]
+                        .as_u64()
+                        .unwrap_or(0)
+                        .max(thread["recencyAt"].as_u64().unwrap_or(0))
+                );
+            }
+            recent.push(thread);
+        }
+        drop(projection);
+        desktop.apply_order(
+            &mut projects,
+            &project_pins,
+            &project_pin_overrides,
+            &project_pin_revisions,
+        );
+        let pins: Vec<_> = recent
+            .iter()
+            .filter(|t| t["pinned"] == true)
+            .cloned()
+            .collect();
+        let preferences = if preferences.is_object() {
+            preferences
+        } else {
+            json!({"mode":"project","chats":"updated_at","projects":"updated_at","pinned":"manual"})
+        };
+        Some(json!({
+            "ok": true,
+            "nativeBridge": "harness",
+            "complete": false,
+            "projects": projects,
+            "recent": recent,
+            "pinnedThreads": pins,
+            "pinnedThreadsComplete": false,
+            "nextCursor": null,
+            "sideThreadIds": side_ids,
+            "sideThreadParents": side_parents,
+            "projectPreferencesWarning": project_warning,
+            "sideThreadsComplete": false,
+            "sideThreadsError": Value::Null,
+            "unreadSideThreads": unread_sides,
+            "creationAvailable": true,
+            "preferences": preferences,
+        }))
+    }
+
+    #[cfg_attr(test, allow(dead_code))]
+    pub(super) fn spawn_cold_start_sidebar_warmup(self: &Arc<Self>) {
+        use std::sync::atomic::Ordering;
+        if self
+            .cold_start_warming
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let service = self.clone();
+        super::execution::spawn_service(self.audit.clone(), "cold-start-sidebar", async move {
+            struct WarmupReset<'a>(&'a std::sync::atomic::AtomicBool);
+            impl Drop for WarmupReset<'_> {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _guard = WarmupReset(&service.cold_start_warming);
+            if service.start().await.is_ok() && service.sidebar_with_options(true).await.is_ok() {
+                service.projection.write().await.push(json!({
+                    "method": "remote/sidebarChanged",
+                    "params": {"reason": "codexColdStart"}
+                }));
+            }
+        });
     }
 
     pub(super) async fn workspace_context(&self, payload: &Value) -> anyhow::Result<Value> {

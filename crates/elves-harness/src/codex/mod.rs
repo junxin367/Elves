@@ -146,6 +146,7 @@ pub(super) struct CodexHarness {
     state_dir: std::path::PathBuf,
     #[cfg(test)]
     project_codex_home: std::path::PathBuf,
+    cold_start_warming: AtomicBool,
     pub enabled: AtomicBool,
 }
 
@@ -324,6 +325,7 @@ impl CodexHarness {
             state_dir: directory.to_path_buf(),
             #[cfg(test)]
             project_codex_home: directory.to_path_buf(),
+            cold_start_warming: AtomicBool::new(false),
             enabled: AtomicBool::new(false),
         }))
     }
@@ -1699,6 +1701,13 @@ impl CodexHarness {
                 false
             };
         let lightweight_sidebar = action == "sidebar" && payload["lightweight"] == true;
+        #[cfg(not(test))]
+        if action == "sidebar" && !lightweight_sidebar && !self.catalog.is_loaded().await {
+            if let Some(cached) = self.cold_start_cached_sidebar().await {
+                self.spawn_cold_start_sidebar_warmup();
+                return Ok(cached);
+            }
+        }
         if !retained_side
             && !retained_deletion
             && !local_project

@@ -82,6 +82,11 @@ impl Catalog {
         (state.rows.values().cloned().collect(), state.complete)
     }
 
+    #[cfg_attr(test, allow(dead_code))]
+    pub async fn is_loaded(&self) -> bool {
+        self.state.lock().await.loaded
+    }
+
     pub async fn snapshot(
         self: &Arc<Self>,
         runtime: &Arc<Runtime>,

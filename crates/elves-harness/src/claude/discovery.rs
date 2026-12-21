@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use elves_protocol_types::{TurnMut, TurnRef};
 
 use super::*;
@@ -747,9 +749,14 @@ impl Claude {
         let mut ownership = HashMap::new();
         if include_occupancy && !instances.is_empty() {
             const CLAUDE_OCCUPANCY_CACHE_TTL: Duration = Duration::from_secs(4);
+            #[cfg(not(test))]
+            const CLAUDE_OCCUPANCY_STALE_TTL: Duration = Duration::from_secs(120);
             type ClaudeOccupancyCacheMap =
                 HashMap<(u64, (String, Vec<String>)), (Instant, HashMap<String, bool>)>;
             static CLAUDE_OCCUPANCY_CACHE: OnceLock<std::sync::Mutex<ClaudeOccupancyCacheMap>> =
+                OnceLock::new();
+            #[cfg(not(test))]
+            static CLAUDE_OCCUPANCY_REFRESHING: OnceLock<std::sync::Mutex<HashSet<String>>> =
                 OnceLock::new();
             let cache =
                 CLAUDE_OCCUPANCY_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
@@ -761,37 +768,98 @@ impl Claude {
                         ids.sort();
                         let cache_key = (probe_epoch_before, (instance.clone(), ids.clone()));
                         #[cfg(not(test))]
-                        if let Some(hit) = cache
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner())
-                            .get(&cache_key)
-                            .filter(|(at, _)| at.elapsed() < CLAUDE_OCCUPANCY_CACHE_TTL)
-                            .map(|(_, states)| states.clone())
                         {
-                            return (instance, hit);
+                            let (fresh_hit, stale_hit) = {
+                                let guard = cache.lock().unwrap_or_else(|error| error.into_inner());
+                                if let Some((at, states)) = guard.get(&cache_key) {
+                                    let age = at.elapsed();
+                                    if age < CLAUDE_OCCUPANCY_CACHE_TTL {
+                                        (Some(states.clone()), None)
+                                    } else if age < CLAUDE_OCCUPANCY_STALE_TTL {
+                                        (None, Some(states.clone()))
+                                    } else {
+                                        (None, None)
+                                    }
+                                } else {
+                                    (None, None)
+                                }
+                            };
+                            if let Some(hit) = fresh_hit {
+                                return (instance, hit);
+                            }
+                            let prev_states = stale_hit.unwrap_or_default();
+                            let refreshing = CLAUDE_OCCUPANCY_REFRESHING
+                                .get_or_init(|| std::sync::Mutex::new(HashSet::new()));
+                            let should_spawn = refreshing
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .insert(instance.clone());
+                            if should_spawn {
+                                let inst_owned = instance.clone();
+                                let prev_for_cmp = prev_states.clone();
+                                tokio::spawn(async move {
+                                    struct ClaudeGuard(
+                                        &'static std::sync::Mutex<HashSet<String>>,
+                                        String,
+                                    );
+                                    impl Drop for ClaudeGuard {
+                                        fn drop(&mut self) {
+                                            self.0
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner())
+                                                .remove(&self.1);
+                                        }
+                                    }
+                                    let _guard = ClaudeGuard(refreshing, inst_owned);
+                                    let mut merged = HashMap::new();
+                                    let mut all_chunks_ok = true;
+                                    for chunk in ids.chunks(4096) {
+                                        match service
+                                            .external_writers_for_sidebar(&config, chunk)
+                                            .await
+                                        {
+                                            Ok(states) => merged.extend(states),
+                                            Err(_) => {
+                                                all_chunks_ok = false;
+                                            }
+                                        }
+                                    }
+                                    let changed = all_chunks_ok
+                                        && merged.iter().any(|(id, held)| {
+                                            prev_for_cmp.get(id).copied().unwrap_or(false) != *held
+                                        });
+                                    let inserted = crate::cache::insert_epoch_ttl_cache(
+                                        cache,
+                                        all_chunks_ok,
+                                        &service.occupancy_cache_epoch,
+                                        CLAUDE_OCCUPANCY_STALE_TTL,
+                                        32,
+                                        cache_key,
+                                        merged,
+                                    );
+                                    if inserted && changed {
+                                        service
+                                            .publish(json!({ "method": "remote/sidebarChanged" }));
+                                    }
+                                });
+                            }
+                            return (instance, prev_states);
                         }
-                        let mut merged = HashMap::new();
-                        let mut all_chunks_ok = true;
-                        for chunk in ids.chunks(4096) {
-                            match service.external_writers_for_sidebar(&config, chunk).await {
-                                Ok(states) => merged.extend(states),
-                                Err(_) => {
-                                    all_chunks_ok = false;
+                        #[cfg(test)]
+                        {
+                            let _ = cache;
+                            let _ = cache_key;
+                            let _ = CLAUDE_OCCUPANCY_CACHE_TTL;
+                            let mut merged = HashMap::new();
+                            for chunk in ids.chunks(4096) {
+                                if let Ok(states) =
+                                    service.external_writers_for_sidebar(&config, chunk).await
+                                {
+                                    merged.extend(states);
                                 }
                             }
+                            (instance, merged)
                         }
-                        // 仅当全部分片探测成功且期间未发生释放/失效（epoch 未变化）时才写入缓存，避免把探测异常误缓存为空占用。
-                        #[cfg(not(test))]
-                        crate::cache::insert_epoch_ttl_cache(
-                            cache,
-                            all_chunks_ok,
-                            &service.occupancy_cache_epoch,
-                            CLAUDE_OCCUPANCY_CACHE_TTL,
-                            32,
-                            cache_key,
-                            merged.clone(),
-                        );
-                        (instance, merged)
                     }
                 },
             ))
