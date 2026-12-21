@@ -188,8 +188,12 @@ export function ThemeModeCards({ bridge, appearanceState, onAppearanceUpdated, c
         <SettingRow
           title="光照阈值"
           description={`光线达到此数值后切换为浅色，当前 ${formatAmbientLux(ambientStatus)} lux`}
+          stackOnNarrow
+          controlClassName="max-[760px]:justify-end"
           control={
-            <div className="inline-flex items-center gap-2.5">
+            /* 对齐基线 6072e9be6（features.css:394,412,1537,1545-1546）：手机端（<=760px）与主题模式行一致上下堆叠，
+               标题说明占满整行宽度，滑块（80px～120px 弹性）与不换行数值靠右对齐，防止挤压成单字竖条。 */
+            <div className="inline-flex min-w-[100px] max-w-full items-center gap-2.5 max-[760px]:w-full max-[760px]:justify-end">
               <input
                 id="appearance-auto-light-lux"
                 type="range"
@@ -204,12 +208,12 @@ export function ThemeModeCards({ bridge, appearanceState, onAppearanceUpdated, c
                   } as CSSProperties
                 }
                 onChange={event => handleLuxChange(event.target.value)}
-                className="h-8 w-[160px] max-w-full min-w-[48px] cursor-pointer max-[760px]:w-full max-[760px]:max-w-[120px]"
+                className="h-8 w-[160px] max-w-full min-w-[48px] cursor-pointer max-[760px]:w-[80px] max-[760px]:max-w-[120px] max-[760px]:flex-1"
               />
               <output
                 htmlFor="appearance-auto-light-lux"
                 aria-hidden="true"
-                className="min-w-[46px] text-right font-mono text-[length:var(--control-font-size-sm,12px)] text-fg-secondary tabular-nums"
+                className="min-w-[46px] shrink-0 whitespace-nowrap text-right font-mono text-[length:var(--control-font-size-sm,12px)] text-fg-secondary tabular-nums"
               >
                 {currentLightLux} lux
               </output>

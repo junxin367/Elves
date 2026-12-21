@@ -1993,6 +1993,9 @@ test("[LP-0428] 外观页光照阈值初始同步已缓存环境光读数、Andr
   assert.equal(rangeInput.props.style["--range-fill"], `${(5 / 35) * 100}%`);
   assert.equal(outputNode.props.htmlFor, "appearance-auto-light-lux");
   assert.equal(outputNode.props.children.join(""), "10 lux");
+  assert.equal(luxRow.props.stackOnNarrow, true, "光照阈值行在手机窄屏须上下堆叠，对齐基线 .appearance-mode-card .appearance-field");
+  assert.equal(luxRow.props.controlClassName, "max-[760px]:justify-end", "光照阈值滑块组在手机窄屏须靠右对齐");
+  assert.match(String(outputNode.props.className ?? ""), /\bwhitespace-nowrap\b/, "光照阈值读数 output 须禁止换行");
 
   // 2b) 传感器实时读数格式化（两位小数 / 0 / null 不伪装 0 lux）且不覆盖滑块阈值
   for (const [lux, displayed] of [
