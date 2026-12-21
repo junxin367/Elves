@@ -201,6 +201,8 @@ export function MessageRowShell({
     capturedSelectionRef,
     item,
     pane,
+    isAndroidContainer,
+    isDesktopClient,
     onQuoteMessage: props.onQuoteMessage,
     messageMenuItems,
   });

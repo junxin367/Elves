@@ -38,6 +38,8 @@ export {
 
 export interface QuoteSelectionToolbarProps {
   readonly containerRef: RefObject<HTMLElement | null>;
+  /** 会话或视图切换键：变化时立即收起残留划词引用条与浏览器选区（对齐 6072e9be6 selection.js:142,266,598）。 */
+  readonly sessionKey?: string | null;
   readonly enabled?: boolean;
   readonly isAndroidContainer?: boolean;
   /** 移动端全屏文件/变更页留页连续收集态：当前已收集引用总数与「返回会话」回调 */
@@ -293,6 +295,7 @@ function useQuoteSelectionListeners({
  */
 export function QuoteSelectionToolbar({
   containerRef,
+  sessionKey,
   enabled = true,
   isAndroidContainer = false,
   inMobileFullScreen = false,
@@ -343,9 +346,20 @@ export function QuoteSelectionToolbar({
     updateMobileCandidate(null);
   }, [cancelPendingTimers, hideDesktopBarImmediate, updateMobileCandidate]);
 
+  const prevSessionKeyRef = useRef(sessionKey);
+
   useEffect(() => {
     if (!enabled) dismissAllSelectionBars();
   }, [dismissAllSelectionBars, enabled]);
+
+  // 用户要求切换会话时立即清除底部「引用所选内容」条及桌面浮动选区条（对齐 6072e9be6 selection.js:142,266,598）；
+  // 仅在 sessionKey 实际变化时清理，保留全屏留页已收集计数 collectedQuoteCount。
+  useEffect(() => {
+    if (prevSessionKeyRef.current === sessionKey) return;
+    prevSessionKeyRef.current = sessionKey;
+    dismissAllSelectionBars();
+    clearBrowserSelection();
+  }, [dismissAllSelectionBars, sessionKey]);
 
   const readToolbarSize = useCallback((): { readonly width: number; readonly height: number } | null => {
     const el = desktopToolbarRef.current;

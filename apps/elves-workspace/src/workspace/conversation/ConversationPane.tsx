@@ -328,6 +328,7 @@ function ConversationTranscriptStage({ props, refs, state, handlers }: Conversat
       {pane.capabilities.canQuote && props.onQuoteMessage ? (
         <QuoteSelectionToolbar
           containerRef={refs.transcriptHostRef}
+          sessionKey={state.sessionKey}
           enabled={pane.capabilities.canQuote}
           isAndroidContainer={isAndroidContainer}
           inMobileFullScreen={props.inMobileFullScreen}

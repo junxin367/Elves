@@ -6681,3 +6681,76 @@ test("[LP-0610] WorkspaceRootApp 经 buildImplicitFileRefProps 收口透传 work
   assert.match(rootSrc, /workspacePathsExist\s*:\s*authState\.capabilities\.workspacePathsExist\s*===\s*true/);
   assert.match(rootSrc, /\.\.\.buildImplicitFileRefProps\(/);
 });
+
+test("回归：Android/触屏选词不弹深色右键菜单，且切换会话清除「引用所选内容」按钮", async () => {
+  const { evaluateMessageContextMenuEvent } = await loadWorkspaceSsr("/src/workspace/conversation/UserMessageLayerParts.tsx");
+  const prevWindow = globalThis.window;
+  const prevDoc = globalThis.document;
+  const prevAndroid = globalThis.ElvesAndroid;
+  const prevNavigator = globalThis.navigator;
+  const prevElement = globalThis.Element;
+  try {
+    globalThis.Element = class {};
+    let prevented = 0;
+    const makeEvent = (pointerType = "mouse") => ({
+      defaultPrevented: false,
+      clientX: 120,
+      clientY: 240,
+      target: null,
+      nativeEvent: { pointerType },
+      preventDefault: () => {
+        prevented += 1;
+      },
+    });
+    const baseArgs = {
+      container: null,
+      item: { id: "m-1", role: "assistant", text: "Gemini 客户端" },
+      threadId: "t-1",
+      canQuote: true,
+      messageMenuItems: [{ id: "copy", label: "复制", onSelect: () => {} }],
+    };
+
+    // 1) 显式 Android 容器、pointerType="touch" 与全局 ElvesAndroid 桥均须退让系统菜单且不 preventDefault
+    globalThis.window = { matchMedia: () => ({ matches: false }), getSelection: () => null };
+    globalThis.document = { documentElement: { dataset: {} } };
+    assert.equal(evaluateMessageContextMenuEvent({ ...baseArgs, event: makeEvent("mouse"), isAndroidContainer: true }), null);
+    assert.equal(evaluateMessageContextMenuEvent({ ...baseArgs, event: makeEvent("touch"), isDesktopClient: true }), null);
+    globalThis.ElvesAndroid = { postMessage: () => {} };
+    assert.equal(evaluateMessageContextMenuEvent({ ...baseArgs, event: makeEvent("mouse"), isDesktopClient: false }), null);
+    delete globalThis.ElvesAndroid;
+    // 2) 非桌面端 coarse+no-hover 触屏同样退让
+    globalThis.window = { matchMedia: query => ({ matches: query === "(hover: none) and (pointer: coarse)" }), getSelection: () => null };
+    assert.equal(evaluateMessageContextMenuEvent({ ...baseArgs, event: makeEvent("mouse"), isDesktopClient: false }), null);
+    assert.equal(prevented, 0, "Android/触屏环境绝不得调用 event.preventDefault()");
+
+    // 3) 桌面端鼠标右键仍正常接管
+    globalThis.window = { matchMedia: () => ({ matches: false }), getSelection: () => null };
+    const desktopMenu = evaluateMessageContextMenuEvent({ ...baseArgs, event: makeEvent("mouse"), isDesktopClient: true });
+    assert.ok(desktopMenu && desktopMenu.open === true, "桌面端鼠标右键须继续弹出菜单");
+    assert.equal(prevented, 1);
+  } finally {
+    globalThis.window = prevWindow;
+    globalThis.document = prevDoc;
+    globalThis.ElvesAndroid = prevAndroid;
+    globalThis.Element = prevElement;
+    if (prevNavigator !== undefined) {
+      Object.defineProperty(globalThis, "navigator", { value: prevNavigator, configurable: true });
+    }
+  }
+
+  // 4) 核对 TextContextMenu Android 桥识别与 QuoteSelectionToolbar 切会话清理接线
+  const [textMenuSrc, toolbarSrc, paneSrc, mobileOverlaySrc, panePartsSrc, staticQuotesSrc] = await Promise.all([
+    readFile(path.join(rootDir, "packages/elves-ui/src/components/TextContextMenu.tsx"), "utf8"),
+    readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/QuoteSelectionToolbar.tsx"), "utf8"),
+    readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/ConversationPane.tsx"), "utf8"),
+    readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/reader/MobileReaderOverlay.tsx"), "utf8"),
+    readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/ConversationPaneParts.tsx"), "utf8"),
+    readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/StaticUserQuotesBar.tsx"), "utf8"),
+  ]);
+  assert.match(textMenuSrc, /g\.ElvesAndroid[\s\S]{0,80}postMessage/, "TextContextMenu 默认 Android 检测须识别 ElvesAndroid.postMessage");
+  assert.match(toolbarSrc, /prevSessionKeyRef\.current === sessionKey[\s\S]{0,160}dismissAllSelectionBars\(\);\s*clearBrowserSelection\(\);/);
+  assert.match(paneSrc, /<QuoteSelectionToolbar[\s\S]{0,120}sessionKey=\{state\.sessionKey\}/);
+  assert.match(mobileOverlaySrc, /<QuoteSelectionToolbar[\s\S]{0,160}sessionKey=/);
+  assert.match(panePartsSrc, /useControlledMessageContextMenu\(\{[\s\S]{0,160}isAndroidContainer,[\s\S]{0,80}isDesktopClient,/);
+  assert.match(staticQuotesSrc, /evaluateMessageContextMenuEvent\(\{[\s\S]{0,200}isAndroidContainer,[\s\S]{0,80}isDesktopClient,/);
+});

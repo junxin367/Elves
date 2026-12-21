@@ -10,6 +10,7 @@ import {
   platformContextShortcuts,
   selectionContainsPoint,
   serializeRichSkillSelection,
+  shouldYieldToNativeTouchMenu,
   showToast,
 } from "@elves/ui";
 import type { MouseEvent } from "react";
@@ -153,13 +154,15 @@ export interface EvaluatedMessageContextMenu {
   readonly selectedText: string;
 }
 
-/** 评估消息行右键事件：放行图片/视频/文件链接与子菜单，优先匹配正文非空选区菜单，否则打开消息级菜单。 */
+/** 评估消息行右键事件：Android/触屏退让系统原生选字菜单，桌面端放行图片/视频/文件链接与子菜单，优先匹配正文非空选区菜单。 */
 export function evaluateMessageContextMenuEvent({
   event,
   container,
   item,
   threadId,
   canQuote,
+  isAndroidContainer,
+  isDesktopClient,
   onQuoteMessage,
   messageMenuItems,
 }: {
@@ -168,11 +171,35 @@ export function evaluateMessageContextMenuEvent({
   readonly item: TranscriptItem;
   readonly threadId: string | null;
   readonly canQuote: boolean;
+  readonly isAndroidContainer?: boolean;
+  readonly isDesktopClient?: boolean;
   readonly onQuoteMessage?: (payload: MessageQuoteSelectionPayload) => void;
   readonly messageMenuItems: readonly ContextMenuItem[];
 }): EvaluatedMessageContextMenu | null {
   if (event.defaultPrevented) return null;
   if (event.target instanceof Element && event.target.closest(NON_MESSAGE_MENU_TARGET_SELECTOR)) {
+    return null;
+  }
+
+  // 用户要求对齐 6072e9be6 text-context-menu.js:21-26：Android / 触屏环境长按选字退让给系统原生菜单，不弹深色右键菜单也不 preventDefault。
+  const g = typeof globalThis !== "undefined" ? (globalThis as Record<string, unknown>) : null;
+  const detectedAndroid =
+    Boolean(isAndroidContainer) ||
+    typeof (g?.ElvesAndroid as { readonly postMessage?: unknown } | undefined)?.postMessage === "function" ||
+    Boolean(g?.__ELVES_ANDROID__) ||
+    (typeof document !== "undefined" && document.documentElement?.dataset?.platform === "android") ||
+    (typeof navigator !== "undefined" && /ElvesAndroid/i.test(navigator.userAgent || ""));
+  const nativeEvent = event.nativeEvent as PointerEvent | undefined;
+  const coarseNoHover =
+    typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(hover: none) and (pointer: coarse)").matches;
+  if (
+    shouldYieldToNativeTouchMenu({
+      isAndroidContainer: detectedAndroid,
+      pointerType: typeof nativeEvent?.pointerType === "string" ? nativeEvent.pointerType : null,
+      isDesktopClient: Boolean(isDesktopClient),
+      coarseNoHover,
+    })
+  ) {
     return null;
   }
 

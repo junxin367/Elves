@@ -122,6 +122,7 @@ function defaultIsDesktopClient(): boolean {
 
 function defaultIsAndroidContainer(): boolean {
   const g = globalThis as Record<string, unknown>;
+  if (typeof (g.ElvesAndroid as { readonly postMessage?: unknown } | undefined)?.postMessage === "function") return true;
   if (g.__ELVES_ANDROID__) return true;
   if (typeof document !== "undefined" && document.documentElement?.dataset?.platform === "android") return true;
   if (typeof navigator !== "undefined" && /ElvesAndroid/i.test(navigator.userAgent || "")) return true;

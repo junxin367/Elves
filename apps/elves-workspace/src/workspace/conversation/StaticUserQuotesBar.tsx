@@ -607,6 +607,8 @@ export function useControlledMessageContextMenu({
   capturedSelectionRef,
   item,
   pane,
+  isAndroidContainer,
+  isDesktopClient,
   onQuoteMessage,
   messageMenuItems,
 }: {
@@ -614,6 +616,8 @@ export function useControlledMessageContextMenu({
   readonly capturedSelectionRef: { current: string };
   readonly item: ExtendedTranscriptItem;
   readonly pane: ConversationPaneIdentity;
+  readonly isAndroidContainer?: boolean;
+  readonly isDesktopClient?: boolean;
   readonly onQuoteMessage?: (payload: MessageQuoteSelectionPayload) => void;
   readonly messageMenuItems: readonly ContextMenuItem[];
 }) {
@@ -633,6 +637,8 @@ export function useControlledMessageContextMenu({
         item,
         threadId: pane.threadId,
         canQuote: pane.capabilities.canQuote,
+        isAndroidContainer,
+        isDesktopClient,
         onQuoteMessage,
         messageMenuItems,
       });
@@ -646,7 +652,7 @@ export function useControlledMessageContextMenu({
         minWidth: evaluated.minWidth,
       });
     },
-    [capturedSelectionRef, item, messageMenuItems, onQuoteMessage, pane.capabilities.canQuote, pane.threadId, rowRef],
+    [capturedSelectionRef, isAndroidContainer, isDesktopClient, item, messageMenuItems, onQuoteMessage, pane.capabilities.canQuote, pane.threadId, rowRef],
   );
 
   const handleMenuOpenChange = useCallback((nextOpen: boolean) => {

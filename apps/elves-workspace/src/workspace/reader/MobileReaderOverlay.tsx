@@ -256,6 +256,7 @@ function MobileReaderScreenPane({
         {quoteToolbarEnabled ? (
           <QuoteSelectionToolbar
             containerRef={contentRef}
+            sessionKey={`${renderScopeKey ?? ""}:${activeTab?.id ?? ""}`}
             enabled={quoteToolbarEnabled}
             isAndroidContainer={isAndroidContainer}
             inMobileFullScreen={open && !suspended}
