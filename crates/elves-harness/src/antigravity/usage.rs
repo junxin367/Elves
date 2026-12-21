@@ -2417,6 +2417,10 @@ pub(crate) fn parse_agy_models_stdout(stdout: &str) -> Option<Value> {
 /// 本机无 MCP 隔离目录中最多保留的最近 `agy` 诊断日志文件数量（OPT-014：每次查询新增 ~12–15 KB 日志，
 /// 保留最近 4 份可兼顾并发查询（usage/models/login --status）不删活跃句柄并将目录体积稳定在 ~1 MB）。
 const MAX_ISOLATED_AGY_LOG_FILES: usize = 4;
+/// 官方 `agy 1.6.x` 统一会话存在性标记（0 字节非凭据文件）：Windows 下从系统 Credential Manager 读取
+/// unified keyring token 前会先检测 `%USERPROFILE%\.gemini\antigravity-unified-session` 是否存在；
+/// 仅同步其存在性（绝不读取任何凭据文件），既保住无 MCP 隔离，也在用户 `agy logout` 后同步移除。
+const AGY_UNIFIED_SESSION_MARKER: &str = "antigravity-unified-session";
 
 fn local_isolated_agy_home_dir() -> PathBuf {
     crate::paths::default_app_state_dir()
@@ -2463,9 +2467,39 @@ fn prune_isolated_agy_logs(iso_home: &Path, keep: usize) {
     }
 }
 
-/// 准备本机固定无 MCP 隔离 HOME 目录（创建空 `.gemini/config/` 并修剪旧日志）。
-fn prepare_local_isolated_agy_home_at(iso_home: &Path) -> std::io::Result<()> {
+/// 仅按存在性同步官方 `agy 1.6.x` 0 字节统一会话标记（不读取文件内容、不触碰凭据文件）：
+/// 真实 Home 存在时在隔离 `.gemini/` 下确保存在空标记；不存在（未登录或已 `agy logout`）时清理隔离残留。
+fn sync_local_unified_session_marker(
+    real_home: Option<&Path>,
+    iso_home: &Path,
+) -> std::io::Result<()> {
+    let iso_marker = iso_home.join(".gemini").join(AGY_UNIFIED_SESSION_MARKER);
+    let real_has_marker = real_home
+        .map(|home| home.join(".gemini").join(AGY_UNIFIED_SESSION_MARKER))
+        .is_some_and(|path| std::fs::metadata(path).is_ok_and(|meta| meta.is_file()));
+    if real_has_marker {
+        if std::fs::metadata(&iso_marker).is_err() {
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&iso_marker)?;
+        }
+    } else if let Err(err) = std::fs::remove_file(&iso_marker)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// 准备本机固定无 MCP 隔离 HOME 目录（创建空 `.gemini/config/`、同步统一会话存在性标记并修剪旧日志）。
+fn prepare_local_isolated_agy_home_at(
+    iso_home: &Path,
+    real_home: Option<&Path>,
+) -> std::io::Result<()> {
     std::fs::create_dir_all(iso_home.join(".gemini").join("config"))?;
+    sync_local_unified_session_marker(real_home, iso_home)?;
     prune_isolated_agy_logs(iso_home, MAX_ISOLATED_AGY_LOG_FILES);
     Ok(())
 }
@@ -2473,7 +2507,8 @@ fn prepare_local_isolated_agy_home_at(iso_home: &Path) -> std::io::Result<()> {
 /// 构造本机隔离的官方短命令（无窗口启动、显式禁用自动更新）：
 /// - `CliHomeMode::IsolatedNoMcp`（OPT-014 用户要求）：对 `usage --json`、`login --status`、`models`
 ///   将 `USERPROFILE`、`HOME` 及工作目录指向 `~/.elves/isolated-runtime/agy-usage-home`（空 `.gemini/config/`），
-///   Windows 下 OAuth 凭据走系统 Credential Manager 不依赖目录文件，可彻底跳过用户 MCP 启动；
+///   Windows 下 OAuth 凭据走系统 Credential Manager，仅按存在性同步 0 字节 `.gemini/antigravity-unified-session`
+///   标记供 `agy 1.6.x` 启用 keyring 认证并彻底跳过用户 MCP 启动；
 ///   若目录准备失败则写诊断日志并回退至用户真实 Home，绝不改写用户正式目录。
 /// - `CliHomeMode::UserHome`：用于 `agy logout` 等变更正式状态的命令，保持用户真实 Home。
 ///
@@ -2494,10 +2529,11 @@ fn build_isolated_cli_command(
         super::quota_tui::AGY_DISABLE_AUTO_UPDATE_ENV,
         super::quota_tui::AGY_DISABLE_AUTO_UPDATE_VALUE,
     );
+    let real_home = directories::BaseDirs::new().map(|base| base.home_dir().to_path_buf());
     let mut isolated_ready = false;
     if home_mode == CliHomeMode::IsolatedNoMcp {
         let iso_home = local_isolated_agy_home_dir();
-        match prepare_local_isolated_agy_home_at(&iso_home) {
+        match prepare_local_isolated_agy_home_at(&iso_home, real_home.as_deref()) {
             Ok(()) => {
                 cmd.env("USERPROFILE", &iso_home);
                 cmd.env("HOME", &iso_home);
@@ -2516,11 +2552,11 @@ fn build_isolated_cli_command(
             }
         }
     }
-    if !isolated_ready && let Some(base) = directories::BaseDirs::new() {
-        let home = base.home_dir();
-        if home.is_dir() {
-            cmd.current_dir(home);
-        }
+    if !isolated_ready
+        && let Some(home) = real_home.as_deref()
+        && home.is_dir()
+    {
+        cmd.current_dir(home);
     }
     Ok(cmd)
 }

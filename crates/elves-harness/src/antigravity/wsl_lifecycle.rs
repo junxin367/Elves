@@ -72,7 +72,8 @@ const WSL_GRACEFUL_WRAPPER_SCRIPT: &str = wsl_graceful_wrapper_core!();
 /// OPT-014（用户要求，2026-12-13 实机验证）：对只读查询命令（`agy usage --json`、`agy login --status`、
 /// `agy models`）先在目标 WSL 用户下准备固定无 MCP 隔离目录（`$HOME/.cache/elves/agy-usage-home`，空 `.gemini/config/`），
 /// 仅当真实 `$HOME/.gemini/antigravity-cli` 已存在时建立目录软链（而非单文件软链，避免 token 刷新原子 `rename()`
-/// 替换断链，同时不读取或复制凭据文件）；若真实目录尚不存在则清理悬空软链并保持空目录、绝不修改真实 `$HOME`；
+/// 替换断链，同时不读取或复制凭据文件），并按存在性同步 `agy 1.6.x` 0 字节统一会话标记 `.gemini/antigravity-unified-session`；
+/// 若真实目录尚不存在则清理悬空软链并保持空目录、绝不修改真实 `$HOME`；
 /// 若目录或软链准备失败则保留真实 `$HOME` 安全回退，防止已登录实例被误判 401 登出。
 const WSL_ISOLATED_GRACEFUL_WRAPPER_SCRIPT: &str = concat!(
     r#"_rh="${HOME%/}"; case "$_rh" in /*) _ih="$_rh/.cache/elves/agy-usage-home"; "#,
@@ -82,6 +83,8 @@ const WSL_ISOLATED_GRACEFUL_WRAPPER_SCRIPT: &str = concat!(
     r#"[ -L "$_d" ] || rm -rf "$_d" 2>/dev/null || true; "#,
     r#"ln -sfn "$_s" "$_d" 2>/dev/null || true; fi; "#,
     r#"elif [ -L "$_d" ]; then rm -f "$_d" 2>/dev/null || true; fi; "#,
+    r#"_m=.gemini/antigravity-unified-session; "#,
+    r#"if [ -f "$_rh/$_m" ]; then : >>"$_ih/$_m" 2>/dev/null; else rm -f "$_ih/$_m" 2>/dev/null; fi; "#,
     r#"if { [ ! -d "$_s" ] || [ -L "$_d" ]; } && cd "$_ih" 2>/dev/null; then export HOME="$_ih"; fi; "#,
     r#"fi;; esac; "#,
     wsl_graceful_wrapper_core!(),
@@ -1196,10 +1199,11 @@ mod tests {
         assert!(
             isolated_wrapper.contains(".cache/elves/agy-usage-home")
                 && isolated_wrapper.contains(".gemini/antigravity-cli")
+                && isolated_wrapper.contains("antigravity-unified-session")
                 && isolated_wrapper.contains("readlink")
                 && isolated_wrapper.contains("ln -sfn")
                 && isolated_wrapper.contains(r#"export HOME="$_ih""#),
-            "IsolatedNoMcp 模式须包含目录软链与隔离 HOME 切换逻辑：{isolated_wrapper}"
+            "IsolatedNoMcp 模式须包含目录软链、统一会话标记同步与隔离 HOME 切换逻辑：{isolated_wrapper}"
         );
         assert!(isolated_wrapper.ends_with(WSL_GRACEFUL_WRAPPER_SCRIPT));
         assert_eq!(

@@ -1364,9 +1364,33 @@ fn isolated_cli_commands_preserve_program_and_wsl_login_environment() {
 #[test]
 fn local_isolated_agy_home_prepares_empty_config_and_prunes_stale_logs() {
     let temp = tempfile::tempdir().unwrap();
+    let real_home = temp.path().join("real-home");
     let iso_home = temp.path().join("agy-usage-home");
-    prepare_local_isolated_agy_home_at(&iso_home).unwrap();
+    let real_marker = real_home.join(".gemini").join(AGY_UNIFIED_SESSION_MARKER);
+    let iso_marker = iso_home.join(".gemini").join(AGY_UNIFIED_SESSION_MARKER);
+
+    // 1) 真实目录无统一会话标记时，不创建标记文件
+    prepare_local_isolated_agy_home_at(&iso_home, Some(&real_home)).unwrap();
     assert!(iso_home.join(".gemini").join("config").is_dir());
+    assert!(
+        !iso_marker.exists(),
+        "真实 Home 未存在统一会话标记时不得伪造"
+    );
+
+    // 2) 真实目录存在 0 字节统一会话标记时，同步生成 0 字节标记供 agy 1.6.x 启用 keyring 认证
+    std::fs::create_dir_all(real_marker.parent().unwrap()).unwrap();
+    std::fs::write(&real_marker, b"").unwrap();
+    prepare_local_isolated_agy_home_at(&iso_home, Some(&real_home)).unwrap();
+    assert!(iso_marker.is_file(), "应同步创建统一会话存在性标记");
+    assert_eq!(std::fs::metadata(&iso_marker).unwrap().len(), 0);
+
+    // 3) 模拟 agy logout 移除真实目录标记后，隔离目录残留标记须同步清除
+    std::fs::remove_file(&real_marker).unwrap();
+    prepare_local_isolated_agy_home_at(&iso_home, Some(&real_home)).unwrap();
+    assert!(
+        !iso_marker.exists(),
+        "真实 Home 登出移除标记后隔离目录须同步清理"
+    );
 
     let log_dir = iso_home.join(".gemini").join("antigravity-cli").join("log");
     std::fs::create_dir_all(&log_dir).unwrap();
