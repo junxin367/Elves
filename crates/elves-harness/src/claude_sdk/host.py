@@ -142,9 +142,22 @@ class Host:
         self.last = {}
         self.started = {}
         self.task_started_at = {}
-        # duration_api_ms 是 CLI 进程累计值。新建会话从零起；恢复进程第一份结果只作基线，不借用上次会话的累计量。
+        # duration_api_ms 在 Claude Code 2.1.337/2.1.341 实测为跨进程会话累计值（--resume 首轮会继承历史累计）。
+        # 临时修复方案（2026-12-21）：若启动规格传入上次 result 持久化的 initial_api_duration_ms，则用作首轮差分起点，
+        # 并标记 resumed_baseline=True；首轮消费时保留 0 <= delta <= wall 与无排队/无子代理校验，失败则发出拒绝诊断并重置基线。
+        # 若后续 CLI 变更累计口径或出现异常速度，可结合 claude.sdk.api_baseline_rejected / from_resumed_baseline 日志移除本初始基线透传。
         argv = spec.get("argv") or []
-        self.api_baseline = (-1, 0) if "--session-id" in argv and "--resume" not in argv else None
+        initial_api = spec.get("initial_api_duration_ms")
+        valid_initial = type(initial_api) is int and 0 <= initial_api <= 9_007_199_254_740_991
+        if "--session-id" in argv and "--resume" not in argv:
+            self.api_baseline = (-1, 0)
+            self.resumed_baseline = False
+        elif valid_initial:
+            self.api_baseline = (-1, initial_api)
+            self.resumed_baseline = True
+        else:
+            self.api_baseline = None
+            self.resumed_baseline = False
         # 生成耗时独立于 CLI 累计 API 时间；在持有原生输出的宿主记录，Harness 断线不会丢失首尾 Token。
         self.generation_current = None
         self.generation_open_messages = 0
@@ -246,11 +259,16 @@ class Host:
         kind, sub = frame.get("type"), frame.get("subtype")
         self.observe_generation(frame)
         if kind == "result":
-            receipt = self.api_timing(frame)
-            if receipt:
+            baseline_receipt, timing_receipt, rejected_receipt = self.api_timing(frame)
+            if baseline_receipt:
+                self.last["api_baseline"] = baseline_receipt
+                self.forward_value(baseline_receipt)
+            if timing_receipt:
                 # 断开 Harness 不影响原生计时；重连仅补发有身份的数字，不重放 result 中的用户内容。
-                self.last["api_timing"] = receipt
-                self.forward_value(receipt)
+                self.last["api_timing"] = timing_receipt
+                self.forward_value(timing_receipt)
+            if rejected_receipt:
+                self.forward_value(rejected_receipt)
         elif kind == "system":
             if sub == "init":
                 self.last["init"] = frame
@@ -362,37 +380,64 @@ class Host:
 
     def api_timing(self, frame):
         if frame.get("session_id") != self.session or frame.get("parent_tool_use_id") is not None:
-            return None
+            return None, None, None
         index, cumulative = frame.get("result_index"), frame.get("duration_api_ms")
         def valid(value):
             return type(value) is int and 0 <= value <= 9_007_199_254_740_991
         if not valid(index) or not valid(cumulative):
             self.api_baseline = None
-            return None
+            self.resumed_baseline = False
+            return None, None, None
+        # 无论本轮是否允许计速，只要 duration_api_ms 合法都先更新并转发持久化基线，防止排队/报错轮导致后续重启断链。
+        baseline = {"type": "host_api_baseline", "session_id": self.session, "duration_api_ms": cumulative}
         previous = self.api_baseline
         if previous and index <= previous[0]:
-            return None
+            return baseline, None, None
+        was_resumed = self.resumed_baseline
         self.api_baseline = (index, cumulative)
+        self.resumed_baseline = False
+        def reject(reason):
+            if not was_resumed:
+                return baseline, None, None
+            return baseline, None, {
+                "type": "host_api_baseline_rejected",
+                "session_id": self.session,
+                "reason": reason,
+                "result_index": index,
+                "duration_api_ms": cumulative,
+                "prev_duration_api_ms": previous[1] if previous else None,
+                "duration_ms": frame.get("duration_ms") if valid(frame.get("duration_ms")) else None,
+            }
         if frame.get("is_error") is True or frame.get("subtype", "success") != "success":
-            return None
+            return reject("non_success")
         # 进程累计值可能包含排队轮次或子代理工作；即使知道主消息 ID 也不能把这些用时全部归给主轮次。
         agents = frame.get("subagent_stats")
-        if (frame.get("queued_turn_count", 0) != 0
-                or (agents is not None and (not isinstance(agents, dict)
-                    or agents.get("spawned", 0) != 0 or agents.get("completed", 0) != 0))):
-            return None
+        if frame.get("queued_turn_count", 0) != 0:
+            return reject("queued_overlap")
+        if (agents is not None and (not isinstance(agents, dict)
+                or agents.get("spawned", 0) != 0 or agents.get("completed", 0) != 0)):
+            return reject("subagent")
+        if not previous or index != previous[0] + 1:
+            return reject("index_gap")
         owner, messages = frame.get("user_message_uuid"), frame.get("begun_message_ids")
-        if (not previous or index != previous[0] + 1 or not isinstance(owner, str) or not SESSION_PATTERN.fullmatch(owner)
+        if (not isinstance(owner, str) or not SESSION_PATTERN.fullmatch(owner)
                 or frame.get("user_message_uuids") != [owner] or not isinstance(messages, list)
                 or not 0 < len(messages) <= 2048
                 or not all(isinstance(m, str) and 0 < len(m) <= 256 for m in messages)
                 or len(set(messages)) != len(messages)):
-            return None
+            return reject("identity_mismatch")
         delta, wall = cumulative - previous[1], frame.get("duration_ms")
-        if not valid(wall) or not 0 <= delta <= wall:
-            return None
-        return {"type": "host_api_timing", "session_id": self.session, "user_id": owner,
-                "message_ids": messages, "duration_ms": delta}
+        if not valid(wall):
+            return reject("invalid_wall")
+        if delta < 0:
+            return reject("cumulative_regressed")
+        if delta > wall:
+            return reject("delta_exceeds_wall")
+        receipt = {"type": "host_api_timing", "session_id": self.session, "user_id": owner,
+                   "message_ids": messages, "duration_ms": delta}
+        if was_resumed:
+            receipt["from_resumed_baseline"] = True
+        return baseline, receipt, None
 
     def has_work(self):
         tasks = {task.get("task_id") for task in (self.last.get("tasks") or {}).get("tasks") or []
@@ -451,7 +496,7 @@ class Host:
                 emit(connection, {"type": "host_hello", "pid": self.cli.pid, "state": self.state,
                                   "tasks": len(self.started), "requests": len(self.requests)})
                 # 补发仍然有效的状态；CLI 在断线期间发出的未决审批也一并重放。
-                for name in ("init", "state", "status", "tasks", "api_timing", "generation_timings"):
+                for name in ("init", "state", "status", "tasks", "api_baseline", "api_timing", "generation_timings"):
                     if name in self.last:
                         emit(connection, self.last[name])
                 for frame in list(self.started.values()):

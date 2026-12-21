@@ -116,6 +116,7 @@ pub(super) struct PeerState {
     preview_text: String,
     preview_user: String,
     // 已核验请求集合的耗时回执独立于对话状态和后台任务；只经合成快照交给统计，不渲染正文。
+    api_baseline: Option<Value>,
     api_timing: Option<Value>,
     generation_timings: Option<Value>,
     /// 当前活跃轮次的瞬态 API 重试状态（来自 `system/api_retry`）；收到正文、结果或空闲时清空。
@@ -149,6 +150,7 @@ impl PeerState {
             message_id: String::new(),
             preview_text: String::new(),
             preview_user: String::new(),
+            api_baseline: None,
             api_timing: None,
             generation_timings: None,
             api_retry: None,
@@ -255,6 +257,12 @@ impl PeerState {
             Some("host_generation_timings") => {
                 if self.generation_timings.as_ref() != Some(frame) {
                     self.generation_timings = Some(frame.clone());
+                    seen.dirty = true;
+                }
+            }
+            Some("host_api_baseline") => {
+                if self.api_baseline.as_ref() != Some(frame) {
+                    self.api_baseline = Some(frame.clone());
                     seen.dirty = true;
                 }
             }
@@ -805,6 +813,9 @@ impl PeerState {
     /// `changes` 是对端自己登记的设置变更（目前只有需要重启才生效的完全访问权限）。
     pub(super) fn compose(&self, reader: &Value, changes: &Value) -> Value {
         let mut frame = reader.clone();
+        if let Some(baseline) = &self.api_baseline {
+            frame["api_baseline"] = baseline.clone();
+        }
         if let Some(receipt) = &self.api_timing {
             frame["api_timing"] = receipt.clone();
         }

@@ -150,6 +150,7 @@ impl Backend for LocalBackend {
             default_env,
             pipe_name: None,
             lock_dir: None,
+            initial_api_duration_ms: spec.initial_api_duration_ms,
         };
         local_host::connect_or_spawn_host(&spec.native_id, host_spec).await
     }
@@ -176,10 +177,14 @@ impl Backend for WslBackend {
         let stderr = child.stderr.take().context("Claude 宿主 stderr 不可用")?;
         // 第一行告诉连接端：没有宿主时如何启动 CLI（会话状态事件是对端判断执行状态的依据）。
         // 用户要求三端未填自动压缩阈值时默认均按 95% 处理：default_env 仅在目标 WSL 环境及用户/项目 settings.json 均未显式配置时才注入，绝不覆盖显式设置。
-        let attach = json!({"type":"host_attach","spec":{
+        let mut attach_spec = json!({
             "argv":argv,"cwd":self.linux_cwd,"attach_only":spec.attach_only,
             "env":{"CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS":"1"},
-            "default_env":{"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": crate::instance_settings::AUTO_COMPACT_DEFAULT_PERCENT.to_string()}}});
+            "default_env":{"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": crate::instance_settings::AUTO_COMPACT_DEFAULT_PERCENT.to_string()}});
+        if let Some(initial_api) = spec.initial_api_duration_ms {
+            attach_spec["initial_api_duration_ms"] = json!(initial_api);
+        }
+        let attach = json!({"type":"host_attach","spec": attach_spec});
         stdin.write_all(format!("{attach}\n").as_bytes()).await?;
         stdin.flush().await?;
         Ok(Io {
@@ -212,15 +217,22 @@ impl Backend for WslBackend {
 ///
 /// 两个方向各用一条独立管道：上层丢弃写端时对端读到结束，随即释放 CLI 和读取器连接，
 /// 执行中的任务留给宿主继续，空闲则宿主自行收尾。
-pub(super) fn connect(
+pub(super) fn connect_with_baseline(
     backend: Arc<dyn Backend>,
     native_id: &str,
     resumed: bool,
+    initial_api_duration_ms: Option<u64>,
 ) -> (
     impl AsyncWrite + Send + Unpin + 'static,
     impl AsyncRead + Send + Unpin + 'static,
 ) {
-    connect_with(backend, native_id, resumed, IDLE_STOP)
+    connect_with_options(
+        backend,
+        native_id,
+        resumed,
+        IDLE_STOP,
+        initial_api_duration_ms,
+    )
 }
 
 pub(super) fn connect_with(
@@ -232,6 +244,19 @@ pub(super) fn connect_with(
     impl AsyncWrite + Send + Unpin + 'static,
     impl AsyncRead + Send + Unpin + 'static,
 ) {
+    connect_with_options(backend, native_id, resumed, idle_stop, None)
+}
+
+fn connect_with_options(
+    backend: Arc<dyn Backend>,
+    native_id: &str,
+    resumed: bool,
+    idle_stop: Duration,
+    initial_api_duration_ms: Option<u64>,
+) -> (
+    impl AsyncWrite + Send + Unpin + 'static,
+    impl AsyncRead + Send + Unpin + 'static,
+) {
     // 共享快照含整段原生历史投影，单帧可达 64 MiB；管道缓冲只影响吞吐，不限制帧大小。
     let (host_writer, peer_reader) = tokio::io::duplex(1 << 20);
     let (peer_writer, host_reader) = tokio::io::duplex(1 << 20);
@@ -239,6 +264,7 @@ pub(super) fn connect_with(
         native_id: native_id.to_owned(),
         resumed,
         idle_stop,
+        initial_api_duration_ms,
     };
     drop(peer::start(backend, spec, peer_reader, peer_writer));
     (host_writer, host_reader)

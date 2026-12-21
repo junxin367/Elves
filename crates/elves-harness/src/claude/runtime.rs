@@ -104,7 +104,8 @@ impl Claude {
                 scripts,
             })
         };
-        let (writer, reader) = sdk::connect(backend, &c.native_id, c.resumed);
+        let (writer, reader) =
+            sdk::connect_with_baseline(backend, &c.native_id, c.resumed, c.last_duration_api_ms);
         // 重启前仍在执行（或有后台任务）的会话：接回 WSL 内继续运行的宿主；空闲会话不启动 CLI。
         let attach = c.resumed
             && (c.active()
@@ -758,6 +759,7 @@ impl Claude {
             native_history_head: String::new(),
             spent_requests: BTreeMap::new(),
             compaction_model_restore: None,
+            last_duration_api_ms: None,
             last_turn_outcome: Value::Null,
         };
         // 模型与 Skill 目录共用原生初始化方式；探测不恢复已有会话，不发送模型消息。
@@ -1395,10 +1397,28 @@ impl Claude {
                 c.queued_messages = accepted;
                 c.resumed = true;
                 restore_shared_images(&c.turns, &mut projected);
+                // 临时修复方案（2026-12-21）：无论本轮是否产出速度，只要 result 含合法 duration_api_ms 即持久化最新累计基线防断链。
+                if frame["api_baseline"]["session_id"].as_str() == Some(native_id)
+                    && let Some(ms) = frame["api_baseline"]["duration_api_ms"].as_u64()
+                    && c.last_duration_api_ms != Some(ms)
+                {
+                    c.last_duration_api_ms = Some(ms);
+                }
                 // 计时独立于正文：两份同源投影在比较前补同一数字，单独的耗时回执不刷新正文、侧栏和未读。
                 let receipt = &frame["api_timing"];
-                if let Some((index, ms)) = crate::session_metrics::claude_api_timing_update(&c.turns, receipt, native_id) {
+                if let Some((index, ms)) =
+                    crate::session_metrics::claude_api_timing_update(&c.turns, receipt, native_id)
+                {
                     ProtoTurnMut::new(&mut c.turns[index]).set_metrics_llm_duration_ms(ms);
+                    if receipt["from_resumed_baseline"] == true {
+                        super::diagnose_event(
+                            "claude.sdk.api_timing_resumed",
+                            json!({
+                                "native_id": native_id.chars().take(8).collect::<String>(),
+                                "durationMs": ms,
+                            }),
+                        );
+                    }
                 }
                 crate::session_metrics::retain_claude_api_timings(&mut projected, &c.turns);
                 if let Some((index, ms)) = crate::session_metrics::claude_api_timing_update(&projected, receipt, native_id) {

@@ -137,6 +137,7 @@ impl Claude {
             native_history_head: String::new(),
             spent_requests: BTreeMap::new(),
             compaction_model_restore: None,
+            last_duration_api_ms: None,
             last_turn_outcome: Value::Null,
         };
         let process = {

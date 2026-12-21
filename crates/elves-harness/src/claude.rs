@@ -235,6 +235,11 @@ pub(crate) struct Conversation {
     spent_requests: BTreeMap<String, Value>,
     #[serde(default)]
     compaction_model_restore: Option<CompactionModelRestore>,
+    // 临时修复方案（2026-12-21）：实测 Claude Code 2.1.337/2.1.341 `--resume` 首轮 duration_api_ms 跨进程累加；
+    // 仅持久化上次 result 的累计值作为下次恢复差分基线（即使该轮因排队/报错未计速也须更新防断链）。
+    // 若后续 CLI 更改累计口径或出现异常速度，可结合 claude.sdk.api_baseline_rejected / api_timing_resumed 日志判断是否移除。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_duration_api_ms: Option<u64>,
 }
 
 crate::session_store_bridge::impl_mirror_conversation!(Conversation, "claude");

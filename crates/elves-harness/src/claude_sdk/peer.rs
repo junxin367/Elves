@@ -74,6 +74,8 @@ pub(in crate::claude) struct CliSpec {
     pub(in crate::claude) permission_mode: Option<String>,
     /// 只接入已经在运行的宿主，不存在就不启动新的 CLI（重启后恢复执行中的任务时使用）。
     pub(in crate::claude) attach_only: bool,
+    /// 临时修复方案（2026-12-21）：上次 result 持久化的 duration_api_ms，用作 --resume 首轮差分基线。
+    pub(in crate::claude) initial_api_duration_ms: Option<u64>,
 }
 
 #[async_trait]
@@ -87,6 +89,7 @@ pub(in crate::claude) struct PeerSpec {
     pub(in crate::claude) native_id: String,
     pub(in crate::claude) resumed: bool,
     pub(in crate::claude) idle_stop: Duration,
+    pub(in crate::claude) initial_api_duration_ms: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -302,6 +305,7 @@ pub(super) fn start(
     let launch = CliSpec {
         native_id: spec.native_id.clone(),
         resumed: spec.resumed,
+        initial_api_duration_ms: spec.initial_api_duration_ms,
         ..CliSpec::default()
     };
     let inner = Arc::new(Inner {
@@ -1068,6 +1072,29 @@ impl Inner {
                 return;
             }
             Some("host_stderr") => return,
+            Some("host_api_baseline") => {
+                // 同步更新内存中的启动参数，确保同一 peer 空闲回收后再次 spawn_cli 仍带着最新基线。
+                if frame["session_id"].as_str() == Some(self.spec.native_id.as_str())
+                    && let Some(ms) = frame["duration_api_ms"].as_u64()
+                {
+                    lock(&self.launch).initial_api_duration_ms = Some(ms);
+                }
+            }
+            Some("host_api_baseline_rejected") => {
+                // 临时基线方案诊断日志：记录 --resume 首轮差分被拒绝的精确原因，供后续判断是否移除。
+                diagnose(
+                    "api_baseline_rejected",
+                    &self.spec.native_id,
+                    json!({
+                        "reason": frame["reason"],
+                        "resultIndex": frame["result_index"],
+                        "durationApiMs": frame["duration_api_ms"],
+                        "prevDurationApiMs": frame["prev_duration_api_ms"],
+                        "durationMs": frame["duration_ms"],
+                    }),
+                );
+                return;
+            }
             Some("host_error") => {
                 let message = frame["message"].as_str().unwrap_or("Claude 宿主拒绝了连接");
                 *lock(&self.exit_detail) = message.to_owned();

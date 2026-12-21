@@ -86,6 +86,9 @@ pub(crate) struct LocalHostSpec {
     /// 仅用于测试隔离锁目录；生产留空使用 Elves 本地状态目录。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lock_dir: Option<PathBuf>,
+    /// 临时修复方案（2026-12-21）：透传上次 result 持久化的 duration_api_ms 作为 --resume 首轮差分基线。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_api_duration_ms: Option<u64>,
 }
 
 /// 校验会话标识格式（与 `host.py` `SESSION_PATTERN` 一致：标准小写 UUID）。
@@ -513,6 +516,7 @@ struct HostCore {
     task_started_at: HashMap<String, u64>,
     task_started_order: VecDeque<String>,
     api_baseline: Option<(i64, i64)>,
+    resumed_baseline: bool,
     generation_current: Option<GenerationCurrent>,
     generation_open_messages: usize,
     generation_timings: HashMap<String, u64>,
@@ -527,13 +531,21 @@ struct HostCore {
 }
 
 impl HostCore {
-    fn new(argv: &[String]) -> Self {
+    fn new(argv: &[String], initial_api_duration_ms: Option<u64>) -> Self {
+        // duration_api_ms 在 Claude Code 2.1.337/2.1.341 实测为跨进程会话累计值（--resume 首轮会继承历史累计）。
+        // 临时修复方案（2026-12-21）：若传入上次 result 持久化的 initial_api_duration_ms，则作为首轮差分起点，
+        // 并保留 0 <= delta <= wall 与无排队/无子代理校验；失败时仅记录拒绝原因并重置基线。
+        // 若后续 CLI 更改累计口径或出现异常速度，可结合 claude.sdk.api_baseline_rejected / from_resumed_baseline 日志移除本透传。
         let has_session_id = argv.iter().any(|item| item == "--session-id");
         let has_resume = argv.iter().any(|item| item == "--resume");
-        let api_baseline = if has_session_id && !has_resume {
-            Some((-1, 0))
+        let (api_baseline, resumed_baseline) = if has_session_id && !has_resume {
+            (Some((-1, 0)), false)
+        } else if let Some(initial) =
+            initial_api_duration_ms.filter(|&v| v <= 9_007_199_254_740_991)
+        {
+            (Some((-1, initial as i64)), true)
         } else {
-            None
+            (None, false)
         };
         Self {
             client: None,
@@ -550,6 +562,7 @@ impl HostCore {
             task_started_at: HashMap::new(),
             task_started_order: VecDeque::new(),
             api_baseline,
+            resumed_baseline,
             generation_current: None,
             generation_open_messages: 0,
             generation_timings: HashMap::new(),
@@ -657,9 +670,17 @@ impl HostCore {
 
         match kind.as_deref() {
             Some("result") => {
-                if let Some(receipt) = self.api_timing(session, frame) {
+                let (baseline, timing, rejected) = self.api_timing(session, frame);
+                if let Some(baseline) = baseline {
+                    self.last.insert("api_baseline", baseline.clone());
+                    synthetic.push(baseline);
+                }
+                if let Some(receipt) = timing {
                     self.last.insert("api_timing", receipt.clone());
                     synthetic.push(receipt);
+                }
+                if let Some(rejected) = rejected {
+                    synthetic.push(rejected);
                 }
             }
             Some("system") => match sub.as_deref() {
@@ -920,89 +941,136 @@ impl HostCore {
         None
     }
 
-    fn api_timing(&mut self, session: &str, frame: &Value) -> Option<Value> {
+    fn api_timing(
+        &mut self,
+        session: &str,
+        frame: &Value,
+    ) -> (Option<Value>, Option<Value>, Option<Value>) {
         if frame.get("session_id").and_then(Value::as_str) != Some(session)
             || frame
                 .get("parent_tool_use_id")
                 .is_some_and(|v| !v.is_null())
         {
-            return None;
+            return (None, None, None);
         }
         let Some(index) = elves_core::valid_safe_int(frame.get("result_index")) else {
             self.api_baseline = None;
-            return None;
+            self.resumed_baseline = false;
+            return (None, None, None);
         };
         let Some(cumulative) = elves_core::valid_safe_int(frame.get("duration_api_ms")) else {
             self.api_baseline = None;
-            return None;
+            self.resumed_baseline = false;
+            return (None, None, None);
         };
+        // 无论本轮是否允许计速，只要 duration_api_ms 合法都先更新并转发持久化基线，防止排队/报错轮导致后续重启断链。
+        let baseline = Some(json!({
+            "type": "host_api_baseline",
+            "session_id": session,
+            "duration_api_ms": cumulative,
+        }));
         let previous = self.api_baseline;
         if let Some((prev_index, _)) = previous
             && index <= prev_index
         {
-            return None;
+            return (baseline, None, None);
         }
+        let was_resumed = self.resumed_baseline;
         self.api_baseline = Some((index, cumulative));
+        self.resumed_baseline = false;
+        let reject = |reason: &str| -> (Option<Value>, Option<Value>, Option<Value>) {
+            if !was_resumed {
+                return (baseline.clone(), None, None);
+            }
+            let wall = elves_core::valid_safe_int(frame.get("duration_ms"));
+            (
+                baseline.clone(),
+                None,
+                Some(json!({
+                    "type": "host_api_baseline_rejected",
+                    "session_id": session,
+                    "reason": reason,
+                    "result_index": index,
+                    "duration_api_ms": cumulative,
+                    "prev_duration_api_ms": previous.map(|(_, prev)| prev),
+                    "duration_ms": wall,
+                })),
+            )
+        };
         if frame["is_error"] == true || frame["subtype"].as_str().is_some_and(|s| s != "success") {
-            return None;
+            return reject("non_success");
         }
 
         let queued_nonzero = frame
             .get("queued_turn_count")
             .is_some_and(|v| v != &json!(0));
         if queued_nonzero {
-            return None;
+            return reject("queued_overlap");
         }
         if let Some(agents) = frame.get("subagent_stats")
             && !agents.is_null()
         {
             let Some(obj) = agents.as_object() else {
-                return None;
+                return reject("subagent");
             };
             if obj.get("spawned").is_some_and(|v| v != &json!(0))
                 || obj.get("completed").is_some_and(|v| v != &json!(0))
             {
-                return None;
+                return reject("subagent");
             }
         }
 
-        let (prev_index, prev_cumulative) = previous?;
+        let Some((prev_index, prev_cumulative)) = previous else {
+            return (baseline, None, None);
+        };
         if index != prev_index + 1 {
-            return None;
+            return reject("index_gap");
         }
-        let owner = frame.get("user_message_uuid").and_then(Value::as_str)?;
-        if !is_valid_session_id(owner) {
-            return None;
+        let Some(owner) = frame.get("user_message_uuid").and_then(Value::as_str) else {
+            return reject("identity_mismatch");
+        };
+        if !is_valid_session_id(owner) || frame.get("user_message_uuids") != Some(&json!([owner])) {
+            return reject("identity_mismatch");
         }
-        if frame.get("user_message_uuids") != Some(&json!([owner])) {
-            return None;
-        }
-        let raw_messages = frame.get("begun_message_ids").and_then(Value::as_array)?;
+        let Some(raw_messages) = frame.get("begun_message_ids").and_then(Value::as_array) else {
+            return reject("identity_mismatch");
+        };
         if raw_messages.is_empty() || raw_messages.len() > 2048 {
-            return None;
+            return reject("identity_mismatch");
         }
         let mut seen = HashSet::with_capacity(raw_messages.len());
         let mut messages = Vec::with_capacity(raw_messages.len());
         for item in raw_messages {
-            let text = item.as_str()?;
+            let Some(text) = item.as_str() else {
+                return reject("identity_mismatch");
+            };
             let char_len = text.chars().count();
             if char_len == 0 || char_len > 256 || !seen.insert(text) {
-                return None;
+                return reject("identity_mismatch");
             }
             messages.push(text.to_owned());
         }
         let delta = cumulative - prev_cumulative;
-        let wall = elves_core::valid_safe_int(frame.get("duration_ms"))?;
-        if delta < 0 || delta > wall {
-            return None;
+        let Some(wall) = elves_core::valid_safe_int(frame.get("duration_ms")) else {
+            return reject("invalid_wall");
+        };
+        if delta < 0 {
+            return reject("cumulative_regressed");
         }
-        Some(json!({
+        if delta > wall {
+            return reject("delta_exceeds_wall");
+        }
+        let mut receipt = json!({
             "type": "host_api_timing",
             "session_id": session,
             "user_id": owner,
             "message_ids": messages,
             "duration_ms": delta,
-        }))
+        });
+        if was_resumed {
+            receipt["from_resumed_baseline"] = json!(true);
+        }
+        (baseline, Some(receipt), None)
     }
 }
 
@@ -1018,7 +1086,7 @@ pub(crate) struct LocalHost {
 
 impl LocalHost {
     pub(crate) fn new(session: String, spec: LocalHostSpec, config: HostTimingConfig) -> Self {
-        let core = HostCore::new(&spec.argv);
+        let core = HostCore::new(&spec.argv, spec.initial_api_duration_ms);
         Self {
             session,
             spec,
@@ -1256,6 +1324,7 @@ impl LocalHost {
                     "state",
                     "status",
                     "tasks",
+                    "api_baseline",
                     "api_timing",
                     "generation_timings",
                 ] {
@@ -1672,6 +1741,7 @@ mod tests {
                 default_env: BTreeMap::new(),
                 pipe_name: None,
                 lock_dir: None,
+                initial_api_duration_ms: None,
             },
             HostTimingConfig::default(),
         );
@@ -1769,11 +1839,14 @@ mod tests {
     fn host_core_observes_api_timing_generation_and_task_timestamps() {
         let session = "12345678-9abc-def0-1234-56789abcdef0";
         let owner = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
-        let mut core = HostCore::new(&[
-            "claude.exe".to_owned(),
-            "--session-id".to_owned(),
-            session.to_owned(),
-        ]);
+        let mut core = HostCore::new(
+            &[
+                "claude.exe".to_owned(),
+                "--session-id".to_owned(),
+                session.to_owned(),
+            ],
+            None,
+        );
 
         // task_started 注入 _elvesTaskStartedAtMs，并在 background_tasks_changed 中沿用。
         let mut started = json!({
@@ -1818,7 +1891,7 @@ mod tests {
         assert_eq!(gen_syn[0]["type"], "host_generation_timings");
         assert_eq!(gen_syn[0]["messages"][0]["message_id"], "msg_1");
 
-        // result 差分出 host_api_timing。
+        // result 同时发出持久化基线 host_api_baseline 与差分计时 host_api_timing。
         let mut result_frame = json!({
             "type": "result",
             "session_id": session,
@@ -1831,10 +1904,131 @@ mod tests {
             "begun_message_ids": ["msg_1"]
         });
         let (res_syn, _) = core.observe(session, &mut result_frame);
-        assert_eq!(res_syn.len(), 1);
-        assert_eq!(res_syn[0]["type"], "host_api_timing");
-        assert_eq!(res_syn[0]["duration_ms"], 420);
-        assert_eq!(res_syn[0]["user_id"], owner);
+        assert_eq!(res_syn.len(), 2);
+        assert_eq!(res_syn[0]["type"], "host_api_baseline");
+        assert_eq!(res_syn[0]["duration_api_ms"], 420);
+        assert_eq!(res_syn[1]["type"], "host_api_timing");
+        assert_eq!(res_syn[1]["duration_ms"], 420);
+        assert_eq!(res_syn[1]["user_id"], owner);
+        assert!(res_syn[1].get("from_resumed_baseline").is_none());
+    }
+
+    #[test]
+    fn host_core_resumed_baseline_diff_reject_and_continuity() {
+        let session = "12345678-9abc-def0-1234-56789abcdef0";
+        let owner = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let resume_argv = [
+            "claude.exe".to_owned(),
+            "--resume".to_owned(),
+            session.to_owned(),
+        ];
+
+        // 1) --resume 首轮带持久化基线：2652 - 1975 = 677ms <= 1525ms，标记 from_resumed_baseline=true。
+        let mut resumed = HostCore::new(&resume_argv, Some(1975));
+        let mut r0 = json!({
+            "type": "result",
+            "session_id": session,
+            "result_index": 0,
+            "duration_api_ms": 2652,
+            "duration_ms": 1525,
+            "queued_turn_count": 0,
+            "user_message_uuid": owner,
+            "user_message_uuids": [owner],
+            "begun_message_ids": ["msg_r0"]
+        });
+        let (syn0, _) = resumed.observe(session, &mut r0);
+        assert_eq!(syn0.len(), 2);
+        assert_eq!(syn0[0]["type"], "host_api_baseline");
+        assert_eq!(syn0[0]["duration_api_ms"], 2652);
+        assert_eq!(syn0[1]["type"], "host_api_timing");
+        assert_eq!(syn0[1]["duration_ms"], 677);
+        assert_eq!(syn0[1]["from_resumed_baseline"], true);
+
+        // 2) 同进程第 2 轮不再带 from_resumed_baseline。
+        let mut r1 = json!({
+            "type": "result",
+            "session_id": session,
+            "result_index": 1,
+            "duration_api_ms": 3190,
+            "duration_ms": 550,
+            "queued_turn_count": 0,
+            "user_message_uuid": owner,
+            "user_message_uuids": [owner],
+            "begun_message_ids": ["msg_r1"]
+        });
+        let (syn1, _) = resumed.observe(session, &mut r1);
+        assert_eq!(syn1[1]["type"], "host_api_timing");
+        assert_eq!(syn1[1]["duration_ms"], 538);
+        assert!(syn1[1].get("from_resumed_baseline").is_none());
+
+        // 3) 遇到回退为从 0 累计的 CLI 版本：拒绝首轮并发出 cumulative_regressed，同时更新基线。
+        let mut regressed = HostCore::new(&resume_argv, Some(2000));
+        let mut reg_r0 = json!({
+            "type": "result",
+            "session_id": session,
+            "result_index": 0,
+            "duration_api_ms": 400,
+            "duration_ms": 500,
+            "queued_turn_count": 0,
+            "user_message_uuid": owner,
+            "user_message_uuids": [owner],
+            "begun_message_ids": ["msg_reg0"]
+        });
+        let (reg_syn, _) = regressed.observe(session, &mut reg_r0);
+        assert_eq!(reg_syn[0]["duration_api_ms"], 400);
+        assert_eq!(reg_syn[1]["type"], "host_api_baseline_rejected");
+        assert_eq!(reg_syn[1]["reason"], "cumulative_regressed");
+
+        // 4) 外部原生终端插聊导致 delta > wall：拒绝首轮并发出 delta_exceeds_wall。
+        let mut external = HostCore::new(&resume_argv, Some(1000));
+        let mut ext_r0 = json!({
+            "type": "result",
+            "session_id": session,
+            "result_index": 0,
+            "duration_api_ms": 5000,
+            "duration_ms": 600,
+            "queued_turn_count": 0,
+            "user_message_uuid": owner,
+            "user_message_uuids": [owner],
+            "begun_message_ids": ["msg_ext0"]
+        });
+        let (ext_syn, _) = external.observe(session, &mut ext_r0);
+        assert_eq!(ext_syn[0]["duration_api_ms"], 5000);
+        assert_eq!(ext_syn[1]["type"], "host_api_baseline_rejected");
+        assert_eq!(ext_syn[1]["reason"], "delta_exceeds_wall");
+
+        // 5) 首轮因排队被拒时仍推进基线不断链，下一轮正常差分。
+        let mut queued = HostCore::new(&resume_argv, Some(1000));
+        let mut q_r0 = json!({
+            "type": "result",
+            "session_id": session,
+            "result_index": 0,
+            "duration_api_ms": 1800,
+            "duration_ms": 900,
+            "queued_turn_count": 1,
+            "user_message_uuid": owner,
+            "user_message_uuids": [owner],
+            "begun_message_ids": ["msg_q0"]
+        });
+        let (q_syn0, _) = queued.observe(session, &mut q_r0);
+        assert_eq!(q_syn0[0]["duration_api_ms"], 1800);
+        assert_eq!(q_syn0[1]["type"], "host_api_baseline_rejected");
+        assert_eq!(q_syn0[1]["reason"], "queued_overlap");
+        let mut q_r1 = json!({
+            "type": "result",
+            "session_id": session,
+            "result_index": 1,
+            "duration_api_ms": 2200,
+            "duration_ms": 500,
+            "queued_turn_count": 0,
+            "user_message_uuid": owner,
+            "user_message_uuids": [owner],
+            "begun_message_ids": ["msg_q1"]
+        });
+        let (q_syn1, _) = queued.observe(session, &mut q_r1);
+        assert_eq!(q_syn1[0]["duration_api_ms"], 2200);
+        assert_eq!(q_syn1[1]["type"], "host_api_timing");
+        assert_eq!(q_syn1[1]["duration_ms"], 400);
     }
 
     #[cfg(windows)]
@@ -1890,6 +2084,7 @@ rl.on("close", () => process.exit(0));
             default_env: BTreeMap::new(),
             pipe_name: Some(pipe_name.clone()),
             lock_dir: Some(dir.path().join("locks")),
+            initial_api_duration_ms: None,
         };
 
         // attach_only 宿主尚未启动时必须返回 host_exit(error:"none")。
@@ -2009,6 +2204,7 @@ rl.on("close", () => process.exit(0));
             default_env: BTreeMap::new(),
             pipe_name: Some(pipe_name),
             lock_dir: Some(dir.path().join("locks")),
+            initial_api_duration_ms: None,
         };
 
         let host_task = tokio::spawn(run_host_server_with_config(
