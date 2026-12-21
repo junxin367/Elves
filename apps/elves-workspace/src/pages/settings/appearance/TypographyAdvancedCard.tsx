@@ -1,4 +1,4 @@
-import { Button, DraftInput, Select, type SelectOption, cn } from "@elves/ui";
+import { DraftInput, Select, type SelectOption, cn } from "@elves/ui";
 import { type ReactNode, useMemo, useState } from "react";
 import { detectAvailableFontOptions, isValidFontFamily } from "../model/appearanceColorFont";
 import { APPEARANCE_BOUNDS, FONT_WEIGHT_CHOICES, type FontWeightChoice, parseAppearanceNumberInput } from "../model/appearanceModel";
@@ -37,7 +37,6 @@ interface FontSizeRowProps {
   min: number;
   max: number;
   value: number;
-  leadingControl?: ReactNode;
   onCommit: (nextSize: number) => void;
 }
 
@@ -45,7 +44,7 @@ interface FontSizeRowProps {
  * 统一字号输入行（用户特定要求：所有字号统一改为带单位数字输入框并接入公共内嵌后缀数字框组件，Enter 或失焦才应用；
  * 界面 10～32、代码 8～32、文件阅读 6～32，最大值统一 32px 且超出按 32 填入，低于下限/空值/小数恢复旧值，并接入 0 增高错误容器）。
  */
-function FontSizeRow({ id, title, description, min, max, value, leadingControl, onCommit }: FontSizeRowProps) {
+function FontSizeRow({ id, title, description, min, max, value, onCommit }: FontSizeRowProps) {
   const [error, setError] = useState<string>("");
 
   return (
@@ -55,33 +54,30 @@ function FontSizeRow({ id, title, description, min, max, value, leadingControl, 
       error={error}
       reserveErrorSlot={!description}
       control={
-        <div className="inline-flex items-center gap-2">
-          {leadingControl}
-          <DraftInput<number>
-            id={id}
-            unit="px"
-            width={120}
-            size="md"
-            min={min}
-            max={max}
-            step={1}
-            aria-label={title}
-            aria-description={`输入 ${min}～${max}px，按 Enter 或离开输入框应用`}
-            data-appearance-escape="restore"
-            value={String(value)}
-            parse={raw => {
-              const parsed = parseAppearanceNumberInput(raw, { min, max, clampToMax: true });
-              if (!parsed.valid || parsed.value === null) {
-                return { valid: false, error: `范围 ${min}～${max}px 整数` };
-              }
-              return { valid: true, value: parsed.value, normalizedDraft: String(parsed.value) };
-            }}
-            onErrorChange={setError}
-            onCommit={nextValue => {
-              if (nextValue !== value) onCommit(nextValue);
-            }}
-          />
-        </div>
+        <DraftInput<number>
+          id={id}
+          unit="px"
+          width={120}
+          size="md"
+          min={min}
+          max={max}
+          step={1}
+          aria-label={title}
+          aria-description={`输入 ${min}～${max}px，按 Enter 或离开输入框应用`}
+          data-appearance-escape="restore"
+          value={String(value)}
+          parse={raw => {
+            const parsed = parseAppearanceNumberInput(raw, { min, max, clampToMax: true });
+            if (!parsed.valid || parsed.value === null) {
+              return { valid: false, error: `范围 ${min}～${max}px 整数` };
+            }
+            return { valid: true, value: parsed.value, normalizedDraft: String(parsed.value) };
+          }}
+          onErrorChange={setError}
+          onCommit={nextValue => {
+            if (nextValue !== value) onCommit(nextValue);
+          }}
+        />
       }
     />
   );
@@ -155,7 +151,7 @@ function FontGroupRows({
 /**
  * 外观设置：「高级」折叠区内的字体与排版卡片。
  * - 通过 detectAvailableFontOptions 在当前设备 Canvas 探测 39 种字体并保留已存自定义字体；
- * - 提供界面字体/字号/字重与实时预览句、代码字体/字号/字重与实时预览块，以及文件阅读字号与恢复默认 (13px)。
+ * - 提供界面字体/字号/字重与实时预览句、代码字体/字号/字重与实时预览块，以及文件阅读字号。
  */
 export function TypographyAdvancedCard({ bridge, appearanceState, onAppearanceUpdated, defaultOpen = false, className }: TypographyAdvancedCardProps) {
   const uiFontOptions = useMemo<SelectOption<string>[]>(() => detectAvailableFontOptions(appearanceState.uiFont), [appearanceState.uiFont]);
@@ -267,18 +263,6 @@ export function TypographyAdvancedCard({ bridge, appearanceState, onAppearanceUp
               min={readingBounds.min}
               max={readingBounds.max}
               value={appearanceState.fileReadingFontSize}
-              leadingControl={
-                <Button
-                  id="appearance-file-reading-font-reset"
-                  variant="text"
-                  size="md"
-                  disabled={appearanceState.fileReadingFontSize === readingBounds.default}
-                  title={`恢复为 ${readingBounds.default}px`}
-                  onClick={() => applyUpdate({ fileReadingFontSize: readingBounds.default })}
-                >
-                  恢复默认
-                </Button>
-              }
               onCommit={fileReadingFontSize => applyUpdate({ fileReadingFontSize })}
             />
           </SettingsCard>

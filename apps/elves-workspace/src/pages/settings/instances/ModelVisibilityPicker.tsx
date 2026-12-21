@@ -1,20 +1,5 @@
-import {
-  Badge,
-  Button,
-  Checkbox,
-  Icon,
-  Input,
-  MODEL_MENU_MAX_WIDTH,
-  MODEL_MENU_MIN_WIDTH,
-  PopoverContent,
-  PopoverRoot,
-  PopoverTrigger,
-  SearchInput,
-  cn,
-  shouldShowMenuSearch,
-  useOverlayRegistration,
-} from "@elves/ui";
-import { type CompositionEvent, type KeyboardEvent, type ReactNode, type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Badge, Button, Checkbox, Icon, Input, PopoverMenu, type PopoverMenuItem, cn } from "@elves/ui";
+import { type KeyboardEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { type ClaudeApiMappingRow, type InstanceApiModelChoice, type InstanceApiValidationErrors, getClaudeRoleLabel } from "../model/instanceSettingsModel";
 import type { SettingsRuntimeBridge } from "../runtimeBridge";
@@ -113,154 +98,9 @@ function buildVisibilitySummary(models: readonly ModelVisibilityItem[], hiddenId
   return `已显示 ${visibleCount}/${models.length} 个模型`;
 }
 
-function ModelVisibilityMenuBody({
-  models,
-  hasBelowDescription,
-  hiddenSet,
-  hiddenCount,
-  disabled,
-  searchVisible,
-  inputValue,
-  emptyHint,
-  searchInputRef,
-  listRef,
-  onInputChange,
-  onCompositionStart,
-  onCompositionEnd,
-  onClearSearch,
-  onToggleModel,
-  onShowAll,
-}: {
-  models: readonly ModelVisibilityItem[];
-  hasBelowDescription: boolean;
-  hiddenSet: ReadonlySet<string>;
-  hiddenCount: number;
-  disabled: boolean;
-  searchVisible: boolean;
-  inputValue: string;
-  emptyHint: string;
-  searchInputRef: RefObject<HTMLInputElement | null>;
-  listRef: RefObject<HTMLDivElement | null>;
-  onInputChange: (raw: string, isComposing: boolean) => void;
-  onCompositionStart: () => void;
-  onCompositionEnd: (event: CompositionEvent<HTMLInputElement>) => void;
-  onClearSearch: () => void;
-  onToggleModel: (modelId: string) => void;
-  onShowAll: () => void;
-}) {
-  return (
-    <>
-      {searchVisible ? (
-        <div className="shrink-0 p-[var(--menu-padding,4px)]">
-          <SearchInput
-            ref={searchInputRef}
-            size="sm"
-            compact
-            clearOnEscape={false}
-            aria-label="搜索模型"
-            placeholder="搜索模型"
-            value={inputValue}
-            onChange={event => {
-              const nativeComposing = "isComposing" in event.nativeEvent && Boolean(event.nativeEvent.isComposing);
-              onInputChange(event.target.value, nativeComposing);
-            }}
-            onCompositionStart={onCompositionStart}
-            onCompositionEnd={onCompositionEnd}
-            onClear={onClearSearch}
-          />
-        </div>
-      ) : null}
-
-      <div
-        ref={listRef}
-        role="menu"
-        aria-label="可选模型列表"
-        onKeyDown={event => {
-          if (event.nativeEvent?.isComposing) return;
-          if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
-          const items = Array.from(listRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitemcheckbox"]:not(:disabled)') ?? []);
-          if (!items.length) return;
-          event.preventDefault();
-          const currentIndex = items.indexOf(document.activeElement as HTMLButtonElement);
-          let nextIndex = 0;
-          if (event.key === "Home") nextIndex = 0;
-          else if (event.key === "End") nextIndex = items.length - 1;
-          else if (event.key === "ArrowDown") nextIndex = currentIndex >= 0 ? (currentIndex + 1) % items.length : 0;
-          else nextIndex = currentIndex >= 0 ? (currentIndex - 1 + items.length) % items.length : items.length - 1;
-          items[nextIndex]?.focus({ preventScroll: false });
-        }}
-        className="flex max-h-[300px] min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain p-[var(--menu-padding,4px)]"
-      >
-        {models.length === 0 ? (
-          <div className="px-[var(--menu-item-padding-inline,10px)] py-3 text-center text-[length:var(--menu-description-font-size,11px)] text-muted">
-            {emptyHint}
-          </div>
-        ) : (
-          models.map(item => {
-            const label = item.displayName || item.model;
-            const hasSeparateId = label !== item.model;
-            const checked = !hiddenSet.has(item.model);
-            return (
-              <button
-                key={item.model}
-                type="button"
-                role="menuitemcheckbox"
-                aria-checked={checked}
-                disabled={disabled}
-                onClick={() => onToggleModel(item.model)}
-                className={cn(
-                  "elves-focus-ring flex w-full min-w-0 shrink-0 items-center gap-2.5 rounded-[var(--radius-control,8px)] border-0 bg-transparent",
-                  "px-[var(--menu-item-padding-inline,10px)] py-[var(--menu-item-padding-block,5px)] text-left text-[length:var(--menu-font-size,13px)] leading-[1.4] text-fg",
-                  hasBelowDescription ? "min-h-[var(--menu-item-described-height,52px)]" : "min-h-[var(--menu-item-height,32px)]",
-                  "cursor-pointer select-none outline-none hover:not-disabled:bg-hover disabled:opacity-45 disabled:cursor-not-allowed",
-                )}
-              >
-                <Checkbox checked={checked} tabIndex={-1} aria-hidden="true" className="pointer-events-none" />
-                <span className="flex min-w-0 flex-1 flex-col gap-[var(--menu-label-gap,4px)]">
-                  <span className="menu-item-name truncate">{label}</span>
-                  {hasSeparateId ? (
-                    <span
-                      title={item.model}
-                      className="menu-description truncate font-mono text-[length:var(--menu-description-font-size,11px)] leading-[1.5] text-muted"
-                    >
-                      {item.model}
-                    </span>
-                  ) : hasBelowDescription ? (
-                    /* 用户要求（DESIGN.md 第 54.1 条）：同组存在带第二行模型 ID 的项时，无第二行项保持同高基线且模型名留在第一行、第二行留空。 */
-                    <span
-                      aria-hidden="true"
-                      data-slot="menu-description-spacer"
-                      className="menu-description block h-[1.5em] max-w-full min-w-0 text-[length:var(--menu-description-font-size,11px)] leading-[1.5]"
-                    />
-                  ) : null}
-                </span>
-              </button>
-            );
-          })
-        )}
-      </div>
-
-      <div className="shrink-0 border-t border-menu-divider p-[var(--menu-padding,4px)]">
-        <button
-          type="button"
-          disabled={disabled || hiddenCount === 0}
-          onClick={onShowAll}
-          className={cn(
-            "elves-focus-ring flex min-h-8 w-full items-center justify-center rounded-[var(--radius-control,8px)] border-0 bg-transparent",
-            "px-2.5 py-1 text-[length:var(--control-font-size-sm,12px)] font-medium text-fg cursor-pointer select-none",
-            "hover:not-disabled:bg-hover disabled:opacity-45 disabled:cursor-not-allowed",
-          )}
-        >
-          全部显示
-        </button>
-      </div>
-    </>
-  );
-}
-
 /**
- * 会话实例「显示模型」多选区块：
- * 用户要求所有会话实例统一提供「显示模型」且采用可搜索多选菜单，连续勾选提交期间保持弹层打开并由底部「全部显示」一键恢复。
+ * 会话实例「显示模型」多选区块（对齐基线 6072e9be6 features/settings/instance-settings.js:498-514,1448-1478）：
+ * 统一复用公共 PopoverMenu（右侧“✓”勾选标记，不使用复选框），支持 9 项起自动搜索、连续勾选保持弹层展开及底部「全部显示」一键恢复。
  */
 export function ModelVisibilityPicker({
   models,
@@ -271,104 +111,59 @@ export function ModelVisibilityPicker({
   id = "settings-general-hiddenModelIds",
 }: ModelVisibilityPickerProps) {
   const [open, setOpen] = useState(false);
-  const [openedByKeyboard, setOpenedByKeyboard] = useState(false);
-  const [inputValue, setInputValue] = useState("");
-  const [appliedQuery, setAppliedQuery] = useState("");
-  const [stickySearchVisible, setStickySearchVisible] = useState(false);
-
-  const searchInputRef = useRef<HTMLInputElement | null>(null);
-  const triggerRef = useRef<HTMLButtonElement | null>(null);
-  const popupRef = useRef<HTMLDivElement | null>(null);
-  const listRef = useRef<HTMLDivElement | null>(null);
-  const isComposingRef = useRef(false);
-  const pendingFocusEdgeRef = useRef<"first" | "last" | "default" | null>(null);
 
   const hiddenSet = useMemo(() => new Set(hiddenModelIds), [hiddenModelIds]);
   const summary = useMemo(() => buildVisibilitySummary(models, hiddenModelIds), [models, hiddenModelIds]);
   const triggerDisabled = disabled || (!models.length && !hiddenModelIds.length);
-  const searchVisible = shouldShowMenuSearch("auto", models.length, stickySearchVisible);
 
   useEffect(() => {
     if (triggerDisabled && open) setOpen(false);
   }, [triggerDisabled, open]);
 
-  useEffect(() => {
-    if (open && searchVisible && !stickySearchVisible) setStickySearchVisible(true);
-  }, [open, searchVisible, stickySearchVisible]);
-
-  // 按 6072e9be6 恢复（LP-0704）：旧位置 features/settings/instance-settings.js:508-514（键盘展开后按 Home/End/方向键聚焦首末项）
-  useEffect(() => {
-    if (!open || !pendingFocusEdgeRef.current) return;
-    const edge = pendingFocusEdgeRef.current;
-    pendingFocusEdgeRef.current = null;
-    const focusEdgeItem = () => {
-      const items = Array.from(listRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitemcheckbox"]:not(:disabled)') ?? []);
-      if (!items.length) return;
-      const target = edge === "last" ? items[items.length - 1] : items[0];
-      target?.focus?.({ preventScroll: false });
-    };
-    if (typeof requestAnimationFrame === "function") requestAnimationFrame(focusEdgeItem);
-    else queueMicrotask(focusEdgeItem);
-  }, [open]);
-
   const handleOpenChange = (nextOpen: boolean) => {
     if (triggerDisabled && nextOpen) return;
     setOpen(nextOpen);
-    if (nextOpen) {
-      setStickySearchVisible(shouldShowMenuSearch("auto", models.length, false));
-    } else {
-      isComposingRef.current = false;
-      pendingFocusEdgeRef.current = null;
-      setOpenedByKeyboard(false);
-      setInputValue("");
-      setAppliedQuery("");
-      setStickySearchVisible(false);
-    }
   };
 
   const handleTriggerKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
     if (triggerDisabled || event.nativeEvent?.isComposing) return;
     if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Home" || event.key === "End") {
       event.preventDefault();
-      pendingFocusEdgeRef.current = event.key === "Home" ? "first" : event.key === "End" ? "last" : "default";
-      setOpenedByKeyboard(true);
       handleOpenChange(true);
     }
   };
 
-  useOverlayRegistration(open, () => handleOpenChange(false), {
-    kind: "menu",
-    containsNode: node => Boolean(popupRef.current?.contains(node) || triggerRef.current?.contains(node)),
-  });
-
-  const normalizedQuery = appliedQuery.trim().toLowerCase();
-  const filteredModels = useMemo(() => {
-    if (!normalizedQuery) return models;
-    return models.filter(item => {
-      const label = (item.displayName || item.model).toLowerCase();
-      return label.includes(normalizedQuery) || item.model.toLowerCase().includes(normalizedQuery);
-    });
-  }, [models, normalizedQuery]);
-  // 用户要求：仅当当前展示列表中存在任一模型显示第二行 ID 时，才启用双行基线并将无第二行项留在第一行、第二行留空；全单行时保持垂直居中。
-  const hasBelowDescription = useMemo(
-    () => filteredModels.some(entry => Boolean(entry.displayName && entry.displayName.trim() && entry.displayName.trim() !== entry.model)),
-    [filteredModels],
+  const toggleModel = useCallback(
+    (modelId: string) => {
+      if (disabled) return;
+      const next = new Set(hiddenModelIds);
+      if (next.has(modelId)) next.delete(modelId);
+      else next.add(modelId);
+      onChangeHiddenModelIds([...next]);
+    },
+    [disabled, hiddenModelIds, onChangeHiddenModelIds],
   );
 
-  const commitQuery = (next: string) => {
-    setAppliedQuery(next);
-    if (listRef.current) listRef.current.scrollTop = 0;
-  };
+  const menuItems = useMemo<PopoverMenuItem[]>(
+    () =>
+      models.map(item => {
+        const label = item.displayName || item.model;
+        return {
+          id: item.model,
+          label,
+          description: label === item.model ? undefined : item.model,
+          keywords: [item.model],
+          checkable: true,
+          selected: !hiddenSet.has(item.model),
+          keepOpen: true,
+          disabled,
+          onSelect: () => toggleModel(item.model),
+        };
+      }),
+    [models, hiddenSet, disabled, toggleModel],
+  );
 
-  const toggleModel = (modelId: string) => {
-    if (disabled) return;
-    const next = new Set(hiddenModelIds);
-    if (next.has(modelId)) next.delete(modelId);
-    else next.add(modelId);
-    onChangeHiddenModelIds([...next]);
-  };
-
-  const emptyHint = capabilityError ? `未能返回模型列表（${capabilityError}）` : normalizedQuery ? "未找到匹配的模型" : "尚未取得当前实例的完整模型目录";
+  const emptyHint = capabilityError ? `未能返回模型列表（${capabilityError}）` : "尚未取得当前实例的完整模型目录";
 
   return (
     <SettingsSection title="显示模型">
@@ -378,80 +173,59 @@ export function ModelVisibilityPicker({
           description="仅隐藏选择列表，已有会话保留当前模型。"
           stackOnNarrow
           control={
-            <PopoverRoot open={open} onOpenChange={handleOpenChange}>
-              <PopoverTrigger
-                ref={triggerRef}
-                id={id}
-                disabled={triggerDisabled}
-                aria-label="显示模型"
-                aria-description={`当前状态：${summary}`}
-                title={`显示模型：${summary}`}
-                onKeyDown={handleTriggerKeyDown}
-                className={cn(
-                  // 对齐 6072e9be6 features.css:1622：显示模型多选触发器复用 --settings-model-width（240px，360～760px 连续收缩）
-                  "elves-focus-ring inline-flex h-9 min-h-9 w-[calc(240*var(--ui-narrow-unit,1px))] max-w-full shrink-0 items-center justify-between gap-2",
-                  "rounded-[var(--radius-control,8px)] border border-line bg-composer px-[var(--ui-control-pad-x,10px)] py-0",
-                  "text-left text-[length:var(--control-font-size-md,13px)] leading-[1.2] text-fg select-none cursor-pointer",
-                  "transition-[background-color,border-color,opacity] duration-150 hover:not-disabled:bg-composer-hover",
-                  "focus-visible:border-transparent aria-[expanded=true]:border-transparent aria-[expanded=true]:bg-composer-hover",
-                  "aria-[expanded=true]:outline aria-[expanded=true]:outline-1 aria-[expanded=true]:-outline-offset-1 aria-[expanded=true]:outline-focus-ring",
-                  "disabled:opacity-45 disabled:cursor-not-allowed max-[760px]:w-full",
-                )}
-              >
-                <span className="min-w-0 flex-1 truncate">{summary}</span>
-                <Icon name="chevronDown" size={12} className="shrink-0 text-muted" />
-              </PopoverTrigger>
-
-              <PopoverContent
-                ref={popupRef}
-                open={open}
-                anchorRef={triggerRef}
-                initialFocus={openedByKeyboard ? false : searchVisible ? searchInputRef : true}
-                style={{ minWidth: `${MODEL_MENU_MIN_WIDTH}px`, maxWidth: `min(${MODEL_MENU_MAX_WIDTH}px, calc(100vw - 16px))` }}
-                className="w-[min(320px,calc(100vw-16px))]"
-              >
-                <ModelVisibilityMenuBody
-                  models={filteredModels}
-                  hasBelowDescription={hasBelowDescription}
-                  hiddenSet={hiddenSet}
-                  hiddenCount={hiddenModelIds.length}
-                  disabled={disabled}
-                  searchVisible={searchVisible}
-                  inputValue={inputValue}
-                  emptyHint={emptyHint}
-                  searchInputRef={searchInputRef}
-                  listRef={listRef}
-                  onInputChange={(raw, nativeComposing) => {
-                    setInputValue(raw);
-                    if (!nativeComposing && !isComposingRef.current) commitQuery(raw);
-                  }}
-                  onCompositionStart={() => {
-                    isComposingRef.current = true;
-                  }}
-                  onCompositionEnd={event => {
-                    isComposingRef.current = false;
-                    setInputValue(event.currentTarget.value);
-                    commitQuery(event.currentTarget.value);
-                    Promise.resolve().then(() => {
-                      const node = searchInputRef.current;
-                      if (node?.isConnected) {
-                        setInputValue(node.value);
-                        commitQuery(node.value);
-                      }
-                    });
-                  }}
-                  onClearSearch={() => {
-                    isComposingRef.current = false;
-                    setInputValue("");
-                    commitQuery("");
-                  }}
-                  onToggleModel={toggleModel}
-                  onShowAll={() => {
+            <PopoverMenu
+              open={open}
+              onOpenChange={handleOpenChange}
+              items={menuItems}
+              showCheck
+              searchMode="auto"
+              searchLabel="搜索模型"
+              searchPlaceholder="搜索模型"
+              menuWidth="model"
+              menuLabel="可选模型列表"
+              emptyText={emptyHint}
+              trigger={
+                <button
+                  type="button"
+                  id={id}
+                  disabled={triggerDisabled}
+                  aria-label="显示模型"
+                  aria-description={`当前状态：${summary}`}
+                  title={`显示模型：${summary}`}
+                  onKeyDown={handleTriggerKeyDown}
+                  className={cn(
+                    // 对齐 6072e9be6 features.css:1622：显示模型多选触发器复用 --settings-model-width（240px，360～760px 连续收缩）
+                    "elves-focus-ring inline-flex h-9 min-h-9 w-[calc(240*var(--ui-narrow-unit,1px))] max-w-full shrink-0 items-center justify-between gap-2",
+                    "rounded-[var(--radius-control,8px)] border border-line bg-composer px-[var(--ui-control-pad-x,10px)] py-0",
+                    "text-left text-[length:var(--control-font-size-md,13px)] leading-[1.2] text-fg select-none cursor-pointer",
+                    "transition-[background-color,border-color,opacity] duration-150 hover:not-disabled:bg-composer-hover",
+                    "focus-visible:border-transparent aria-[expanded=true]:border-transparent aria-[expanded=true]:bg-composer-hover",
+                    "aria-[expanded=true]:outline aria-[expanded=true]:outline-1 aria-[expanded=true]:-outline-offset-1 aria-[expanded=true]:outline-focus-ring",
+                    "disabled:opacity-45 disabled:cursor-not-allowed max-[760px]:w-full",
+                  )}
+                >
+                  <span className="min-w-0 flex-1 truncate">{summary}</span>
+                  <Icon name="chevronDown" size={12} className="shrink-0 text-muted" />
+                </button>
+              }
+              footer={
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={disabled || hiddenModelIds.length === 0}
+                  onClick={() => {
                     if (!disabled && hiddenModelIds.length) onChangeHiddenModelIds([]);
                   }}
-                />
-              </PopoverContent>
-            </PopoverRoot>
+                  className={cn(
+                    "elves-focus-ring flex min-h-[var(--menu-item-height,32px)] w-full min-w-0 items-center rounded-[var(--radius-control,8px)] border-0 bg-transparent",
+                    "px-[var(--menu-item-padding-inline,10px)] py-[var(--menu-item-padding-block,5px)] text-left text-[length:var(--menu-font-size,13px)] leading-[1.4] text-fg",
+                    "cursor-pointer select-none outline-none hover:not-disabled:bg-hover disabled:opacity-45 disabled:cursor-not-allowed",
+                  )}
+                >
+                  全部显示
+                </button>
+              }
+            />
           }
         />
       </SettingsCard>

@@ -70,6 +70,7 @@ export interface SettingRowProps {
   stackOnNarrow?: boolean;
   disabled?: boolean;
   className?: string;
+  copyClassName?: string;
   controlClassName?: string;
 }
 
@@ -95,6 +96,7 @@ export function SettingRow({
   stackOnNarrow = false,
   disabled = false,
   className,
+  copyClassName,
   controlClassName,
 }: SettingRowProps) {
   const hasError = Boolean(error && error.trim());
@@ -119,7 +121,7 @@ export function SettingRow({
           stackOnNarrow ? "max-[760px]:flex-col max-[760px]:items-stretch max-[760px]:gap-2" : "max-[760px]:flex-wrap max-[760px]:gap-2.5",
         )}
       >
-        <div className={cn("flex min-w-0 flex-1 flex-col", isCompactErrorSlot ? "min-h-[36px] justify-center gap-[2px]" : "gap-1.5")}>
+        <div className={cn("flex min-w-0 flex-1 flex-col", isCompactErrorSlot ? "min-h-[36px] justify-center gap-[2px]" : "gap-1.5", copyClassName)}>
           <div className="flex flex-wrap items-center gap-2">
             {htmlFor ? (
               <label

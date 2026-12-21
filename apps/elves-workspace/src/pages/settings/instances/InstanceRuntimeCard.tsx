@@ -918,19 +918,22 @@ export function InstanceRuntimeCard(props: InstanceRuntimeCardProps) {
             }
           />
 
+          {/* 对齐基线 6072e9be6 features.css:1377-1385,1683-1700：左栏 flex: 1 1 180px，右栏 flex: 0 1 62% + min-width: 0，避免长路径挤压左栏或溢出卡片 */}
           <SettingRow
             title="程序路径"
             stackOnNarrow
             description={runtime.installSource || undefined}
+            copyClassName="flex-[1_1_180px] max-[760px]:flex-none"
+            controlClassName="min-w-0 shrink flex-[0_1_62%] gap-1.5 max-[760px]:flex-none max-[760px]:w-full max-[760px]:max-w-full max-[760px]:items-start max-[760px]:justify-between max-[760px]:gap-2"
             control={
               pathParts ? (
-                <div className="flex min-w-0 max-w-[min(360px,100%)] items-center gap-1.5 max-[760px]:w-full max-[760px]:max-w-full max-[760px]:items-start max-[760px]:justify-between max-[760px]:gap-2">
+                <>
                   <span
                     title={runtime.path}
-                    className="inline-flex min-w-0 max-w-full items-center rounded-[6px] border border-[color-mix(in_srgb,var(--line)_70%,transparent)] bg-[color-mix(in_srgb,var(--code)_65%,transparent)] px-2 py-1 font-mono text-[length:var(--code-font-size,12px)] leading-[1.5] text-fg-secondary select-text max-[760px]:block max-[760px]:flex-1 max-[760px]:whitespace-normal max-[760px]:break-all"
+                    className="inline-flex min-w-0 max-w-full items-baseline rounded-[6px] border border-[color-mix(in_srgb,var(--line)_70%,transparent)] bg-[color-mix(in_srgb,var(--code)_65%,transparent)] px-2 py-1 font-mono text-[length:var(--code-font-size,12px)] leading-[1.5] text-fg-secondary select-text max-[760px]:block max-[760px]:flex-1 max-[760px]:whitespace-normal max-[760px]:[overflow-wrap:anywhere] max-[760px]:break-all"
                   >
                     {pathParts.prefix ? <span className="min-w-0 truncate max-[760px]:inline max-[760px]:whitespace-normal">{pathParts.prefix}</span> : null}
-                    <span className="shrink-0 whitespace-nowrap max-[760px]:inline max-[760px]:whitespace-normal">{pathParts.tail}</span>
+                    <span className="shrink-0 whitespace-nowrap font-medium text-fg max-[760px]:inline max-[760px]:whitespace-normal">{pathParts.tail}</span>
                   </span>
                   <Button
                     id="settings-general-copy-path"
@@ -939,11 +942,12 @@ export function InstanceRuntimeCard(props: InstanceRuntimeCardProps) {
                     iconOnly
                     aria-label="复制程序路径"
                     title="复制程序路径"
+                    className={cn("rounded-[6px] text-muted hover:enabled:text-fg", copiedPath && "text-success-text hover:enabled:text-success-text")}
                     onClick={() => void handleCopyPath()}
                   >
-                    <Icon name={copiedPath ? "check" : "copy"} size={16} className={copiedPath ? "text-success-text" : undefined} />
+                    <Icon name={copiedPath ? "check" : "copy"} size={16} />
                   </Button>
-                </div>
+                </>
               ) : (
                 <span className="text-[length:var(--control-font-size-md,13px)] text-muted">未检测到可执行文件</span>
               )

@@ -525,6 +525,8 @@ export interface PopoverMenuItem {
   role?: "menuitem" | "menuitemcheckbox" | "menuitemradio";
   /** 便捷声明复选菜单项（等价于 role="menuitemcheckbox" 并按 selected 输出 aria-checked） */
   checkable?: boolean;
+  /** 对齐基线 6072e9be6 ui/popup.js：点击后保持菜单展开（用于多选切换） */
+  keepOpen?: boolean;
   onSelect?: () => void;
 }
 
@@ -824,7 +826,7 @@ export function PopoverMenu({
     if (item.disabled) return;
     item.onSelect?.();
     onSelect?.(item);
-    handleOpenChange(false);
+    if (!item.keepOpen) handleOpenChange(false);
   };
 
   const highlightItemAt = (index: number) => {
