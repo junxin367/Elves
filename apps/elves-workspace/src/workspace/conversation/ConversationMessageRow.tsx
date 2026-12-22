@@ -89,6 +89,7 @@ function CommentaryMarkdownEntry({
           resolveImplicitFileRef={props.resolveImplicitFileRef}
           probeImplicitFileRefs={props.probeImplicitFileRefs}
           implicitFileRefOwnerKey={props.implicitFileRefOwnerKey}
+          implicitFileRefCacheKey={props.implicitFileRefCacheKey}
           onCopyCode={props.onCopyCode}
           renderMermaidBlock={props.renderMermaidBlock}
           onMermaidModeToggle={props.onToggleActivity}

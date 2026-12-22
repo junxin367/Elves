@@ -544,9 +544,13 @@ export function buildImplicitFileRefProps(params: {
   readonly authEpoch: number;
   readonly scopeKey: string | null;
   readonly workspaceCwd: string;
+  readonly pathsOwnerKey?: string | null;
   readonly peekPathExists: MarkdownViewProps["resolveImplicitFileRef"];
   readonly probePaths: MarkdownViewProps["probeImplicitFileRefs"];
-}): Pick<MarkdownViewProps, "verifyImplicitFileRefs" | "resolveImplicitFileRef" | "probeImplicitFileRefs" | "implicitFileRefOwnerKey"> {
+}): Pick<
+  MarkdownViewProps,
+  "verifyImplicitFileRefs" | "resolveImplicitFileRef" | "probeImplicitFileRefs" | "implicitFileRefOwnerKey" | "implicitFileRefCacheKey"
+> {
   const verifyImplicitFileRefs = Boolean(
     params.workspacePathsExistSupported && params.canVerifyPaths && !params.creating && params.selectedThreadId && params.scopeKey,
   );
@@ -555,6 +559,7 @@ export function buildImplicitFileRefProps(params: {
     resolveImplicitFileRef: params.peekPathExists,
     probeImplicitFileRefs: params.probePaths,
     implicitFileRefOwnerKey: params.scopeKey ? `${params.authEpoch}:${params.scopeKey}:${params.workspaceCwd || ""}` : null,
+    ...(params.pathsOwnerKey !== undefined ? { implicitFileRefCacheKey: params.pathsOwnerKey } : {}),
   };
 }
 
@@ -8186,7 +8191,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           onOpenBrowser: path => localFileMenu.openBrowser(path),
           getFileMenuOptions: localFileMenu.getFileMenuOptions,
           prefetchFileContextMenu: localFileMenu.prefetchFileContextMenu,
-          // 按 6072e9be6 恢复（LP-0303）：向主会话正文透传 workspacePathsExist 批量探活与待确认隐式文件引用原位升级回调。
+          // 按 6072e9be6 恢复（LP-0303）：向主会话正文透传 workspacePathsExist 批量探活、工作区级缓存作用域与待确认隐式文件引用原位升级回调。
           ...buildImplicitFileRefProps({
             workspacePathsExistSupported: authState.capabilities.workspacePathsExist === true,
             canVerifyPaths: localFileMenu.canVerifyPaths(),
@@ -8195,6 +8200,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
             authEpoch: readerAuthEpoch,
             scopeKey: activeScopeKey,
             workspaceCwd: readNonEmptyString(activeThreadMeta?.cwd) ?? sidebarData.projects.find(p => p.id === selectedProjectId)?.path ?? "",
+            pathsOwnerKey: localFileMenu.pathsOwnerKey,
             peekPathExists: localFileMenu.peekPathExists,
             probePaths: localFileMenu.probePaths,
           }),
@@ -8373,6 +8379,8 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
               explorerIconFallback={explorerIconFallback}
               parentThreadId={selectedThreadId}
               workspaceCwd={readNonEmptyString(activeThreadMeta?.cwd) ?? sidebarData.projects.find(p => p.id === selectedProjectId)?.path ?? ""}
+              workspaceLinuxCwd={readNonEmptyString(activeThreadRecord?.linuxCwd) ?? null}
+              wslDistribution={readNonEmptyString(activeThreadRecord?.wslDistribution) ?? fallbackThreadMeta?.wslDistribution ?? null}
               composer={composer}
               approval={approval}
               sidePresence={controllers.sidePresence}

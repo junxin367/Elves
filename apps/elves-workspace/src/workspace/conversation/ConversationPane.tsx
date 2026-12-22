@@ -178,6 +178,7 @@ function MessageTextBubble({ rowProps, isUser }: { readonly rowProps: MessageRow
           resolveImplicitFileRef={rowProps.resolveImplicitFileRef}
           probeImplicitFileRefs={rowProps.probeImplicitFileRefs}
           implicitFileRefOwnerKey={rowProps.implicitFileRefOwnerKey}
+          implicitFileRefCacheKey={rowProps.implicitFileRefCacheKey}
           onCopyCode={rowProps.onCopyCode}
           renderMermaidBlock={rowProps.renderMermaidBlock}
           onMermaidModeToggle={rowProps.onToggleActivity}

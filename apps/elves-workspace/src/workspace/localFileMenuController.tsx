@@ -7,6 +7,7 @@ import {
 import { normalizeWorkspaceRelativePath, resolveActionableFileReference } from "../../../../assets/harness/file-reference.js";
 import { openAndroidBrowser } from "../../../../assets/harness/platform.js";
 import { type DeferredLocalFileMenuHost, type LocalFileMenuOption, registerDeferredLocalFileMenuDriver } from "../engines/markdown/markdown";
+import { bumpSettledMarkdownPathsEpoch } from "../engines/markdown/settledSnapshotCache";
 import { relatedSessionView } from "../protocol/session/related-state";
 import type { ReaderController, ReaderTargetIdentity } from "./runtime/readerController";
 import type { RuntimeTransport } from "./runtime/runtimeTransport";
@@ -22,8 +23,9 @@ const OWNER_WORKSPACE_ROOT_CACHE_MAX = 32;
 const OPEN_IN_SUBMENU_CACHE_TTL_MS = 30_000;
 const OPEN_IN_SUBMENU_CACHE_MAX = 64;
 const OPEN_IN_TEXT_EDITORS_CACHE_MAX = 32;
-// 用户选择方案 2：正文隐式文件引用批量存在性探测缓存（15s 短缓存，最多 512 项，单批上限 64 条且受 192 KiB 字节预算约束）。（LP-0610 按 6072e9be6 恢复）
-const FILE_PATHS_EXIST_CACHE_TTL_MS = 15000;
+// 正文隐式文件引用工作区级批量存在性探测缓存：与服务端 workspace/changed 事件及断连/换授权实时失效联动，
+// 保留 5 分钟兜底 TTL（最多 512 项，单批上限 64 条且受 192 KiB 字节预算约束），消除同工作区切回已打开会话时的两层跳变重探。
+const FILE_PATHS_EXIST_CACHE_TTL_MS = 300_000;
 const FILE_PATHS_EXIST_CACHE_MAX = 512;
 const FILE_PATHS_EXIST_BATCH_LIMIT = 64;
 const FILE_PATHS_EXIST_MAX_PATH_BYTES = 16 * 1024;
@@ -817,6 +819,7 @@ export function createWorkspacePathsExistController(config: {
   const invalidate = () => {
     cache.clear();
     cacheEpoch += 1;
+    bumpSettledMarkdownPathsEpoch();
     for (const batch of batches.values()) {
       for (const waiters of batch.waiters.values()) {
         for (const resolve of waiters) resolve(null);
@@ -835,6 +838,7 @@ export function createWorkspacePathsExistController(config: {
 }
 
 let activePathsExistController: WorkspacePathsExistController | null = null;
+let activePathsExistTransport: RuntimeTransport | null = null;
 
 export function supportsWorkspacePathsExist(): boolean {
   return activePathsExistController?.supportsWorkspacePathsExist() === true;
@@ -1741,6 +1745,32 @@ export function resolveLocalFileMenuOwnerKey(params: {
   ]);
 }
 
+function normalizeWorkspaceRootForCacheKey(rawPath: string | null | undefined): string {
+  const trimmed = typeof rawPath === "string" ? stripExtendedPathPrefix(rawPath).trim() : "";
+  if (!trimmed) return "";
+  const slashed = trimmed.replaceAll("\\", "/");
+  const stripped = slashed.length > 1 ? slashed.replace(/\/+$/u, "") : slashed;
+  const normalized = /^[a-z]:$/iu.test(stripped) ? `${stripped}/` : stripped || "/";
+  return /^[a-z]:\//iu.test(normalized) ? `${normalized[0]!.toUpperCase()}${normalized.slice(1)}` : normalized;
+}
+
+/**
+ * 工作区级路径存在性缓存作用域键：路径是否存在取决于工作区文件系统根（cwd / linuxCwd / wslDistribution）与授权代次，
+ * 与具体 threadId 解耦，使同一项目下切换主会话或打开侧边会话可直接同步复用已验证的路径真值，避免退回第一层 <code> 闪烁。
+ */
+export function resolveWorkspacePathsExistOwnerKey(params: {
+  readonly authEpoch: number;
+  readonly workspaceCwd: string;
+  readonly workspaceLinuxCwd?: string | null;
+  readonly wslDistribution?: string | null;
+}): string | null {
+  const cleanCwd = normalizeWorkspaceRootForCacheKey(params.workspaceCwd);
+  if (!cleanCwd) return null;
+  const cleanLinuxCwd = normalizeWorkspaceRootForCacheKey(params.workspaceLinuxCwd);
+  const cleanWsl = typeof params.wslDistribution === "string" ? params.wslDistribution.trim() : "";
+  return JSON.stringify([params.authEpoch, cleanCwd, cleanLinuxCwd, cleanWsl]);
+}
+
 /**
  * 会话正文内本地文件链接右键菜单控制器（对齐 6072e9be6 features/local-files.js + UI-005）：
  * - 15s 文件能力缓存（/api/workspace/file-capabilities）+ 在途去重 + 悬停/右键按下预热；
@@ -2015,8 +2045,16 @@ export function useLocalFileContextMenu(params: UseLocalFileContextMenuParams) {
     selectedProjectId,
     workspaceCwd,
   });
+  const currentPathsOwnerKey = resolveWorkspacePathsExistOwnerKey({
+    authEpoch,
+    workspaceCwd,
+    workspaceLinuxCwd,
+    wslDistribution,
+  });
   const latestOwnerKeyRef = useRef<string | null>(currentOwnerKey);
   latestOwnerKeyRef.current = currentOwnerKey;
+  const latestPathsOwnerKeyRef = useRef<string | null>(currentPathsOwnerKey);
+  latestPathsOwnerKeyRef.current = currentPathsOwnerKey;
 
   const openInCacheRef = useRef<LocalFileOpenInCache | null>(null);
   if (!openInCacheRef.current) {
@@ -2089,19 +2127,59 @@ export function useLocalFileContextMenu(params: UseLocalFileContextMenuParams) {
 
   const pathsExistControllerRef = useRef<WorkspacePathsExistController | null>(null);
   if (!pathsExistControllerRef.current) {
-    pathsExistControllerRef.current = createWorkspacePathsExistController({
-      isSupported: () => workspacePathsExistRef.current === true,
-      request: (endpoint, init) => transportRef.current.request(endpoint, init),
-    });
+    // 同传输实例的侧边/子智能体面板（skipGlobalOpenListener: true）共享主宿主的工作区路径控制器，禁止覆盖全局 activePathsExistController。
+    pathsExistControllerRef.current =
+      skipGlobalOpenListener && activePathsExistController && activePathsExistTransport === transport
+        ? activePathsExistController
+        : createWorkspacePathsExistController({
+            isSupported: () => workspacePathsExistRef.current === true,
+            request: (endpoint, init) => transportRef.current.request(endpoint, init),
+          });
   }
-  activePathsExistController = pathsExistControllerRef.current;
+  if (!skipGlobalOpenListener) {
+    activePathsExistController = pathsExistControllerRef.current;
+    activePathsExistTransport = transport;
+  }
 
+  const mountedRef = useRef(true);
   useEffect(() => {
+    mountedRef.current = true;
+    const ownedController = pathsExistControllerRef.current;
+    // StrictMode 二次挂载或热更新时重新登记宿主工作区路径控制器，防止 cleanup 置空后侧边面板失联。
+    if (!skipGlobalOpenListener && ownedController) {
+      activePathsExistController = ownedController;
+      activePathsExistTransport = transport;
+    }
+    return () => {
+      mountedRef.current = false;
+      if (!skipGlobalOpenListener && activePathsExistController === ownedController) {
+        activePathsExistController = null;
+        activePathsExistTransport = null;
+      }
+    };
+  }, [skipGlobalOpenListener, transport]);
+
+  // 严格分离「会话标签切换（scopeKey）」与「授权代次变更（authEpoch）」生命周期：
+  // 1) 切换会话仅取消上一会话尚未弹出的右键等待菜单，绝不清空工作区路径缓存（防止父级 useEffect 后于子级 HtmlBlockView 执行时误杀同轮在途探活批次）；
+  // 2) 仅在授权代次真正变化时清空全部能力与路径缓存（跳过首次挂载，避免首帧误递增 epoch）。
+  const prevScopeKeyRef = useRef(scopeKey);
+  useEffect(() => {
+    if (prevScopeKeyRef.current === scopeKey) return;
+    prevScopeKeyRef.current = scopeKey;
+    deferredControllerRef.current?.cancelPending();
+  }, [scopeKey]);
+
+  const prevAuthEpochRef = useRef(authEpoch);
+  useEffect(() => {
+    if (prevAuthEpochRef.current === authEpoch) return;
+    prevAuthEpochRef.current = authEpoch;
     openInCacheRef.current?.clear();
     deferredControllerRef.current?.cancelPending();
     deferredControllerRef.current?.invalidateCache();
-    pathsExistControllerRef.current?.invalidate();
-  }, [authEpoch, scopeKey]);
+    if (!skipGlobalOpenListener || pathsExistControllerRef.current !== activePathsExistController) {
+      pathsExistControllerRef.current?.invalidate();
+    }
+  }, [authEpoch, skipGlobalOpenListener]);
 
   const buildPayload = useCallback(
     (path: string, extra: Record<string, unknown> = {}): Record<string, unknown> | null => {
@@ -2381,27 +2459,27 @@ export function useLocalFileContextMenu(params: UseLocalFileContextMenuParams) {
   const canVerifyPaths = useCallback(() => pathsExistControllerRef.current?.supportsWorkspacePathsExist() === true, []);
   const peekPathExists = useCallback(
     (path: string, options: { readonly includeDirectories?: boolean } | null = null): VerifiedFilePathVerdict | null => {
-      if (!currentOwnerKey || !workspaceCwd.trim() || !pathsExistControllerRef.current) return null;
+      if (!currentOwnerKey || !currentPathsOwnerKey || !pathsExistControllerRef.current) return null;
       const reference = resolveActionableFileReference(path);
-      return reference ? pathsExistControllerRef.current.peekVerifiedFilePath(currentOwnerKey, reference.path, options) : false;
+      return reference ? pathsExistControllerRef.current.peekVerifiedFilePath(currentPathsOwnerKey, reference.path, options) : false;
     },
-    [currentOwnerKey, workspaceCwd],
+    [currentOwnerKey, currentPathsOwnerKey],
   );
   const probePaths = useCallback(
     (paths: readonly string[], options: { readonly includeKinds?: boolean } | null = null): Promise<Map<string, VerifiedFilePathVerdict> | null> => {
-      if (!currentOwnerKey || !effectiveThreadId || !workspaceCwd.trim() || !pathsExistControllerRef.current?.supportsWorkspacePathsExist()) {
+      if (!currentOwnerKey || !currentPathsOwnerKey || !effectiveThreadId || !pathsExistControllerRef.current?.supportsWorkspacePathsExist()) {
         return Promise.resolve(null);
       }
-      const capturedOwnerKey = currentOwnerKey;
+      const capturedPathsOwnerKey = currentPathsOwnerKey;
       return pathsExistControllerRef.current.probeWorkspacePathsExist({
-        ownerKey: capturedOwnerKey,
+        ownerKey: capturedPathsOwnerKey,
         threadId: effectiveThreadId,
         paths,
-        owns: () => latestOwnerKeyRef.current === capturedOwnerKey,
+        owns: () => mountedRef.current && latestPathsOwnerKeyRef.current === capturedPathsOwnerKey,
         includeKinds: options?.includeKinds === true,
       });
     },
-    [currentOwnerKey, effectiveThreadId, workspaceCwd],
+    [currentOwnerKey, currentPathsOwnerKey, effectiveThreadId],
   );
   const invalidateFileMenuCapabilities = useCallback(() => {
     openInCacheRef.current?.clear();
@@ -2418,6 +2496,7 @@ export function useLocalFileContextMenu(params: UseLocalFileContextMenuParams) {
     canVerifyPaths,
     peekPathExists,
     probePaths,
+    pathsOwnerKey: currentPathsOwnerKey,
     invalidateFileMenuCapabilities,
   };
 }

@@ -7,6 +7,7 @@ import { privateInputScope } from "../../protocol/session/capabilities";
 import { workspaceStores } from "../../stores";
 import type { ReceiptOwnerSlice } from "../../stores/receiptStore";
 import type { ApprovalDecisionExtra } from "../conversation/ApprovalDock";
+import type { ComposerMetricsSnapshot } from "../conversation/composerFooterHelpers";
 import { type MissingThreadState, executeMissingThreadRecheck } from "../conversation/ConversationPaneHelpers";
 import { canAddQuoteToComposer } from "../conversation/composerFileMentions";
 import type {
@@ -40,8 +41,14 @@ import {
 } from "../runtime/composerController";
 import type { ReaderController } from "../runtime/readerController";
 import type { RuntimeTransport } from "../runtime/runtimeTransport";
-import type { SidePresenceManager } from "../runtime/sidePresenceManager";
-import { applyComposerQuoteAction } from "../useWorkspaceRootAux";
+import { type SidePresenceManager, buildSideSessionMetricsInput } from "../runtime/sidePresenceManager";
+import {
+  applyComposerQuoteAction,
+  createSessionMetricsController,
+  formatPromptOptimizationAppliedNotice,
+  formatPromptOptimizationFailureNotice,
+  useExternalOwnershipActions,
+} from "../useWorkspaceRootAux";
 import {
   EMPTY_COMPOSER_DRAFT,
   buildQuestionAnswerMap,
@@ -65,6 +72,8 @@ export interface SideSessionViewProps {
   readonly explorerIconFallback?: string | null;
   readonly parentThreadId?: string | null;
   readonly workspaceCwd?: string;
+  readonly workspaceLinuxCwd?: string | null;
+  readonly wslDistribution?: string | null;
   readonly composer: ComposerController;
   readonly approval: ApprovalController;
   readonly sidePresence: SidePresenceManager;
@@ -981,4 +990,190 @@ export function useSideFailedRecoveries(params: {
       };
     });
   }, [busy, handleDismiss, handleRestore, hasPending, isEmpty, readOnly, records, restoringIds, sending]);
+}
+
+type SideThreadSliceLike = ReturnType<typeof workspaceStores.threadLive.getState>["byThreadId"][string] | undefined;
+type SideReceiptOwnerLike = ReturnType<typeof workspaceStores.receipt.getState>["owners"][string] | undefined;
+type SideSessionMetaLike = ReturnType<typeof useSideSessionMeta>;
+
+/** 按 6072e9be6 恢复（LP-0025）：侧边面板独立的 Token 统计控制器，页面或面板隐藏时立即中止读取并清空定时器。 */
+export function useSideSessionMetrics(params: {
+  readonly props: SideSessionViewProps;
+  readonly meta: SideSessionMetaLike;
+  readonly rawThread: Readonly<Record<string, unknown>> | undefined;
+  readonly turns: readonly Readonly<Record<string, unknown>>[] | undefined;
+  readonly isRunning: boolean;
+  readonly tokenUsageVersion: number;
+}): ComposerMetricsSnapshot | null {
+  const { props, meta, rawThread, turns, isRunning, tokenUsageVersion } = params;
+  const { context, transport, authState } = props;
+  const [composerMetrics, setComposerMetrics] = useState<ComposerMetricsSnapshot | null>(null);
+  const controllerRef = useRef<ReturnType<typeof createSessionMetricsController> | null>(null);
+  const transportRef = useRef(transport);
+  transportRef.current = transport;
+
+  const metricsInput = useMemo(
+    () =>
+      buildSideSessionMetricsInput({
+        authenticated: authState.authenticated,
+        connected: meta.paneOnline,
+        visible: context.visible,
+        capabilities: authState.capabilities,
+        authScope: authState.authScope,
+        backend: meta.backend,
+        instanceId: meta.instanceId,
+        threadId: context.threadId,
+        threadMeta: rawThread,
+        turns,
+        isRunning,
+        tokenUsageVersion,
+      }),
+    [
+      authState.authScope,
+      authState.authenticated,
+      authState.capabilities,
+      context.threadId,
+      context.visible,
+      isRunning,
+      meta.backend,
+      meta.instanceId,
+      meta.paneOnline,
+      rawThread,
+      tokenUsageVersion,
+      turns,
+    ],
+  );
+  const latestInputRef = useRef(metricsInput);
+  latestInputRef.current = metricsInput;
+
+  useEffect(() => {
+    if (!controllerRef.current) {
+      controllerRef.current = createSessionMetricsController({
+        requestMetrics: (payload, { signal, resourcePriority }) =>
+          transportRef.current.request<Record<string, unknown>>("/api/read/sessionMetrics", {
+            method: "POST",
+            body: payload,
+            signal,
+            resourcePriority,
+          }),
+        getCachedMetrics: tid => workspaceStores.threadLive.getState().byThreadId[tid]?.thread?.sessionMetrics ?? null,
+        onSnapshot: (value, snapMeta) => {
+          setComposerMetrics(value);
+          if (value && snapMeta?.threadId) {
+            workspaceStores.threadLive.getState().ingestThreadMeta(snapMeta.threadId, { sessionMetrics: value });
+          }
+        },
+      });
+    }
+    controllerRef.current.sync(metricsInput);
+  }, [metricsInput]);
+
+  useEffect(() => {
+    const onVisChange = () => controllerRef.current?.sync(latestInputRef.current);
+    if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisChange);
+    return () => {
+      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisChange);
+      controllerRef.current?.dispose();
+      controllerRef.current = null;
+    };
+  }, []);
+
+  return composerMetrics;
+}
+
+/** 侧边会话外围辅助控制器（外部占用、Token 统计）Hook。 */
+export function useSideAuxiliaryControllers(params: {
+  readonly props: SideSessionViewProps;
+  readonly meta: SideSessionMetaLike;
+  readonly threadSlice: SideThreadSliceLike;
+  readonly rawThread: Readonly<Record<string, unknown>> | undefined;
+  readonly isRunning: boolean;
+  readonly tokenUsageVersion: number;
+  readonly runtime: {
+    readonly sideController: {
+      readonly getPaneIdentity: () => { readonly bindingEpoch: number };
+      readonly reloadThread: (id: string) => Promise<unknown>;
+    };
+  };
+  readonly editorHandleRef: MutableRefObject<PromptEditorHandle | null>;
+}) {
+  const { props, meta, threadSlice, rawThread, isRunning, tokenUsageVersion, runtime, editorHandleRef } = params;
+  const { transport, authState, onNotice } = props;
+  const { threadId } = props.context;
+
+  // 按 6072e9be6 恢复（LP-0536 C3-0122）：侧边会话外部占用重试与释放复用统一外部占用控制器，仅核对占用并在释放后回焦。
+  const sideOwnership = useExternalOwnershipActions({
+    creating: false,
+    threadId: threadId || null,
+    thread: rawThread ?? null,
+    externalWriter: threadSlice?.externalWriter === true,
+    sessionSnapshot: (authState.sessionSnapshot as Readonly<Record<string, unknown>> | null) ?? null,
+    authScope: authState.authScope,
+    getSelectionToken: () => runtime.sideController.getPaneIdentity().bindingEpoch,
+    connected: meta.paneOnline,
+    readOnly: meta.isReadOnly,
+    reloadThread: id => runtime.sideController.reloadThread(id),
+    getLatestThread: id => (workspaceStores.threadLive.getState().byThreadId[id]?.thread as Readonly<Record<string, unknown>> | undefined) ?? null,
+    transport,
+    showNotice: (msg, isErr) => onNotice?.(msg, isErr),
+    onReleasedFocus: () => editorHandleRef.current?.focus?.(),
+  });
+
+  const composerMetrics = useSideSessionMetrics({
+    props,
+    meta,
+    rawThread,
+    turns: threadSlice?.turns as readonly Readonly<Record<string, unknown>>[] | undefined,
+    isRunning,
+    tokenUsageVersion,
+  });
+
+  return { sideOwnership, composerMetrics };
+}
+
+/** 构造侧边会话提示词优化控制器上下文，供 SideSessionView 直接接入 useSidePromptOptimization（LP-0113）。 */
+export function buildSidePromptOptContext(params: {
+  readonly props: SideSessionViewProps;
+  readonly paneId: string;
+  readonly meta: SideSessionMetaLike;
+  readonly threadSlice: SideThreadSliceLike;
+  readonly receiptOwner: SideReceiptOwnerLike;
+  readonly missing: boolean;
+  readonly draft: ComposerDraftPayload;
+  readonly updateDraft: (updater: (prev: ComposerDraftPayload) => ComposerDraftPayload) => void;
+  readonly editorHandleRef: MutableRefObject<PromptEditorHandle | null>;
+}): PanePromptOptimizationContext {
+  const { props, paneId, meta, threadSlice, receiptOwner, missing, draft, updateDraft, editorHandleRef } = params;
+  const { context, composer, authState, isAndroidContainer = false, onNotice } = props;
+  return {
+    paneKind: "side",
+    paneId,
+    ownerScope: authState.authScope,
+    deviceId: authState.deviceId || null,
+    draftKey: context.threadId || null,
+    supported: authState.capabilities.promptOptimization === true,
+    settingsSupported: authState.capabilities.promptOptimizationSettings === true,
+    readOnly: meta.isReadOnly || missing,
+    blocked: !meta.paneOnline || receiptOwner?.activities.sending === true || Boolean(receiptOwner?.pending),
+    visible: context.visible,
+    isAndroidContainer,
+    draft,
+    turns: threadSlice?.turns,
+    applyDraft: next => updateDraft(p => ({ ...p, text: next.text, skills: next.skills, fileMentions: next.fileMentions, inlineQuotes: next.inlineQuotes })),
+    loadDraft: tid =>
+      composer.loadDraft(tid).then(d => {
+        if (!d) return null;
+        const { key: _k, scope: _s, updatedAtMs: _u, ...clean } = d as unknown as Record<string, unknown>;
+        return { ...EMPTY_COMPOSER_DRAFT, ...clean } as typeof EMPTY_COMPOSER_DRAFT;
+      }),
+    saveDraft: (tid, next) => composer.saveDraft(tid, { ...EMPTY_COMPOSER_DRAFT, ...next } as ComposerDraftPayload),
+    optimizePrompt: p => composer.optimizePrompt(p),
+    cancelPromptOptimization: id => composer.cancelPromptOptimization(id),
+    showNotice: (msg, isErr) => onNotice?.(msg, isErr),
+    onAppliedNotice: (mode, tokens) => onNotice?.(formatPromptOptimizationAppliedNotice(mode, tokens)),
+    formatFailureNotice: formatPromptOptimizationFailureNotice,
+    onAfterApplied: ({ focus }) => {
+      if (focus) editorHandleRef.current?.focus?.();
+    },
+  };
 }

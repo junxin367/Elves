@@ -192,6 +192,7 @@ import type { ActiveMessageEditSnapshot, AgyOnboardingFailureDetail } from "./co
 import { createConversationController, createConversationRuntimeBundle, syncNewChatHash, syncThreadHash } from "./conversationRuntimeIndex";
 import { createNotificationOpenController, installNotificationOpenListener } from "./notificationOpen";
 import { createWorkspaceRecovery } from "./workspaceRecovery";
+import { invalidateWorkspacePathsExist } from "../localFileMenuController";
 import { ELVES_RESET_CLAUDE_USAGE_EVENT } from "../useWorkspaceRootAux";
 import {
   ELVES_FLUSH_DEFERRED_SIDEBAR_EVENT,
@@ -1955,6 +1956,7 @@ function createRuntimeAssembly(
         }
         late.sidebar?.handleAuthChanged("");
         late.reader?.handleAuthChanged(resetCtx.authEpoch);
+        invalidateWorkspacePathsExist();
         late.sidePresence?.resetForAuthChange();
         late.sharedSettings?.reset();
       },
@@ -2130,6 +2132,7 @@ function createRuntimeAssembly(
       }
     },
     refreshWorkspace: async () => {
+      invalidateWorkspacePathsExist();
       reader.handleWorkspaceChanged();
       return Boolean(await sidebar.loadSidebar({ fresh: true, resourcePriority: "background" }));
     },
@@ -2261,7 +2264,10 @@ function createRuntimeAssembly(
       }
     },
     onReaderEvent: reader.handleReaderEvent,
-    onWorkspaceChanged: reader.handleWorkspaceChanged,
+    onWorkspaceChanged: watchId => {
+      invalidateWorkspacePathsExist();
+      reader.handleWorkspaceChanged(watchId);
+    },
     // 按 6072e9be6 恢复（LP-0006）：服务端推送 skills/changed 时失效并通知重拉 Skill 补全目录，不误清模型缓存。
     onSkillsChanged: () => {
       swallow(bundle.composer.catalog.invalidateSkillCatalog());
@@ -2314,7 +2320,10 @@ function createRuntimeAssembly(
       return true;
     },
     onResyncThread: id => recovery.invalidate(id),
-    onResyncAll: () => recovery.invalidate(),
+    onResyncAll: () => {
+      invalidateWorkspacePathsExist();
+      recovery.invalidate();
+    },
     onNotice: showNotice,
   });
   late.events = eventsBridge;
@@ -2693,6 +2702,7 @@ function createRuntimeAssembly(
       swallow(bundle.recoverReceipts());
     },
     invalidateFileMenuCapabilities: () => {
+      invalidateWorkspacePathsExist();
       reader.handleWorkspaceChanged();
     },
     cancelPendingFileContextMenu: () => {

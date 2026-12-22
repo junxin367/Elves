@@ -7209,3 +7209,155 @@ test("侧边会话划词与右键引用门控、短/长引用路由与编辑器�
   assert.match(sideSource, /onRegisterExpandComposerForQuote=\{handleRegisterExpandComposerForQuote\}/);
   assert.match(sideSource, /onCopySelection=\{onCopyText \? text => onCopyText\(text\) : undefined\}/);
 });
+
+test("回归：MarkdownView 流式尾块跳过探活与 true->false 同引用补探、定态直出零重探、跨工作区不串写及侧边 WSL 元数据回退", async () => {
+  const ssr = await getQuoteSsrServer();
+  const settledCacheMod = await ssr.ssrLoadModule("/src/engines/markdown/settledSnapshotCache.ts");
+  const mdRendererMod = await ssr.ssrLoadModule("/src/engines/markdown/markdownRenderer.ts");
+  const mdMod = await ssr.ssrLoadModule("/src/engines/markdown/markdown.ts");
+  const sideMenuMod = await ssr.ssrLoadModule("/src/workspace/reader/useSideLocalFileMenu.ts");
+  const mdViewSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/engines/markdown/MarkdownView.tsx"), "utf8");
+  const sideMenuSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/reader/useSideLocalFileMenu.ts"), "utf8");
+  const sideViewSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/reader/SideSessionView.tsx"), "utf8");
+  const rootSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+
+  settledCacheMod.clearSettledMarkdownSnapshots();
+
+  // 1) 首轮冷打开（pending）-> 异步探活写入缓存 -> 二次切回同步直出 <a>（零 pending，入 settledSnapshotCache）-> 三次切回 O(1) 命中
+  const sampleText = "查看 `apps/elves-manager/src-tauri/build.rs` 即可";
+  const cache = new Map();
+  let probeCalls = 0;
+  const renderer = mdRendererMod.createMarkdownRenderer();
+  const firstHtml = renderer.markdown(sampleText, [], {
+    verifyImplicitFileRefs: true,
+    resolveImplicitFileRef: p => (cache.has(p) ? cache.get(p) : null),
+  });
+  assert.match(firstHtml, /data-pending-file-path="apps\/elves-manager\/src-tauri\/build\.rs"/);
+  assert.match(firstHtml, /class="pending-file-reference"/);
+
+  const scopeA = '[1,"E:/repo-a","",""]';
+  const cacheKeyA = settledCacheMod.buildSettledMarkdownCacheKey({
+    text: sampleText,
+    streaming: false,
+    fileDocument: false,
+    configSignature: "cfg-test",
+    verifyImplicitFileRefs: true,
+    implicitFileRefCacheKey: scopeA,
+  });
+  const firstSnap = {
+    settledBlocks: [],
+    tailBlocks: [],
+    blocks: [{ id: "h-1", kind: "html", tokenType: "paragraph", raw: sampleText, rawHtml: firstHtml, html: firstHtml }],
+    boundary: 0,
+    hasDefinitions: false,
+    source: sampleText,
+    effectiveText: sampleText,
+    streaming: false,
+    stats: { totalLexedChars: 0, lastUpdateLexedChars: 0, fullReparseCount: 1, codePrefixHits: 0, tablePrefixHits: 0, prefixReuseHits: 0 },
+  };
+  settledCacheMod.storeSettledMarkdownSnapshot(cacheKeyA, firstSnap);
+  assert.equal(settledCacheMod.peekSettledMarkdownSnapshot(cacheKeyA), null, "首轮含 pending 节点的快照严禁写入定态缓存");
+
+  // 模拟探活完成并写入工作区缓存
+  probeCalls += 1;
+  cache.set("apps/elves-manager/src-tauri/build.rs", true);
+  const secondHtml = renderer.markdown(sampleText, [], {
+    verifyImplicitFileRefs: true,
+    resolveImplicitFileRef: p => (cache.has(p) ? cache.get(p) : null),
+  });
+  assert.doesNotMatch(secondHtml, /data-pending-file-path=/, "二次切回同步命中工作区缓存后必须一步产出终态 <a>");
+  assert.match(secondHtml, /<a class="local-file-reference message-file-reference message-file-reference--implicit message-file-reference--code"/);
+  assert.equal(probeCalls, 1);
+
+  const secondSnap = { ...firstSnap, blocks: [{ ...firstSnap.blocks[0], rawHtml: secondHtml, html: secondHtml }] };
+  settledCacheMod.storeSettledMarkdownSnapshot(cacheKeyA, secondSnap);
+  assert.equal(settledCacheMod.peekSettledMarkdownSnapshot(cacheKeyA), secondSnap, "终态快照应可被第三次切回直接命中");
+
+  // 2) 流式尾块 [data-streaming-active-block="true"] 跳过探活，去掉标记（streamingActive: true -> false）后立即补探
+  const origDoc = globalThis.document;
+  globalThis.document = {
+    createElement: tag => {
+      const node = createFakeDomEl(tag);
+      node.addEventListener = () => {};
+      node.removeEventListener = () => {};
+      return node;
+    },
+    createTextNode: text => ({ nodeType: 3, textContent: String(text ?? "") }),
+  };
+  try {
+    let streamingFlag = true;
+    const classes = new Set(["pending-file-reference"]);
+    const attrMap = new Map([
+      ["class", "pending-file-reference"],
+      ["data-pending-file-path", "apps/elves-manager/src-tauri/build.rs"],
+    ]);
+    const tailEl = {
+      tagName: "CODE",
+      isConnected: true,
+      dataset: { pendingFilePath: "apps/elves-manager/src-tauri/build.rs" },
+      textContent: "apps/elves-manager/src-tauri/build.rs",
+      children: [],
+      replacedWith: null,
+      closest: sel => (sel === "[data-streaming-active-block='true']" && streamingFlag ? {} : null),
+      classList: { contains: c => classes.has(c), add: c => classes.add(c), remove: c => classes.delete(c) },
+      hasAttribute: k => attrMap.has(k),
+      getAttribute: k => (attrMap.has(k) ? attrMap.get(k) : null),
+      setAttribute: (k, v) => attrMap.set(k, String(v)),
+      removeAttribute: k => attrMap.delete(k),
+      replaceWith(node) {
+        tailEl.replacedWith = node;
+        tailEl.isConnected = false;
+      },
+    };
+    const root = {
+      querySelector: sel => (sel === "[data-pending-file-path]" ? tailEl : null),
+      querySelectorAll: sel => (sel === "[data-pending-file-path]" ? [tailEl] : []),
+    };
+    let tailProbeCount = 0;
+    const opts = mdMod.createImplicitFileRefResolveOptions({
+      canVerifyPaths: () => true,
+      isOwnerReady: () => true,
+      getOwnerKey: () => "1:thread:t-stream:E:/repo",
+      ownsKey: () => true,
+      peekPathExists: () => null,
+      probePaths: async paths => {
+        tailProbeCount += 1;
+        return new Map(paths.map(p => [p, true]));
+      },
+    });
+    const duringStreamSettled = await mdMod.resolvePendingFileReferencesInRoot(root, opts);
+    assert.equal(duringStreamSettled, 0, "流式活跃尾块必须跳过探活");
+    assert.equal(tailProbeCount, 0);
+    assert.equal(tailEl.replacedWith, null);
+
+    // 流式结束（同 block.html DOM 节点，仅移除 data-streaming-active-block）
+    streamingFlag = false;
+    const afterStreamSettled = await mdMod.resolvePendingFileReferencesInRoot(root, opts);
+    assert.equal(afterStreamSettled, 1, "流式结束移除标记后必须立即原位升级为 <a>");
+    assert.equal(tailProbeCount, 1);
+    assert.equal(tailEl.replacedWith?.tagName, "A");
+    assert.equal(tailEl.replacedWith?.dataset?.localFilePath, "apps/elves-manager/src-tauri/build.rs");
+  } finally {
+    globalThis.document = origDoc;
+  }
+
+  // 3) 关键源码契约核验：MarkdownView 同 citation 切换作用域防串写、TableBlockView 缓存直出图标增强、流式尾块依赖、侧边 WSL 回退与透传
+  assert.match(mdViewSrc, /snapshotCacheKeyRef\.current\s*===\s*settledCacheKey/, "useMarkdownContent 必须核对 snapshotCacheKeyRef 防止跨工作区串写缓存");
+  assert.match(mdViewSrc, /streamingActive=\{streaming\s*&&\s*index\s*>=\s*snapshot\.settledBlocks\.length\}/, "MarkdownView 必须标记流式尾块");
+  assert.match(
+    mdViewSrc,
+    /const TableBlockView[\s\S]*?bindLocalFileReferences\(el,\s*bindOptions\);[\s\S]*?mentionCleanups\.push\(\.\.\.enhanceMessageFileMentions\(el,\s*notify\(\)\)\);/,
+    "TableBlockView 挂载时必须直接调用 enhanceMessageFileMentions 补齐缓存直出 @path 图标",
+  );
+  assert.match(
+    mdViewSrc,
+    /\[block\.html,\s*callbacks\.implicitFileRefOwnerKey,\s*callbacks\.verifyImplicitFileRefs,\s*hasCustomProber,\s*streamingActive\]/,
+    "HtmlBlockView 探活 effect 必须依赖 streamingActive 以在 true->false 时原位补探",
+  );
+  assert.equal(typeof sideMenuMod.useSideLocalFileMenu, "function");
+  assert.match(sideMenuSrc, /implicitFileRefCacheKey:\s*menu\.pathsOwnerKey/);
+  assert.match(sideMenuSrc, /rawThreadCwd[\s\S]*?props\.workspaceLinuxCwd[\s\S]*?props\.wslDistribution/, "侧边仅在回退父 cwd 时继承父 WSL 元数据");
+  assert.match(sideViewSrc, /\{\.\.\.sideLocalFileMenu\.implicitFileRefProps\}/);
+  assert.match(rootSrc, /workspaceLinuxCwd=\{readNonEmptyString\(activeThreadRecord\?\.linuxCwd\)/);
+  assert.match(rootSrc, /wslDistribution=\{readNonEmptyString\(activeThreadRecord\?\.wslDistribution\)/);
+});

@@ -1315,6 +1315,7 @@ async function loadLocalFileMenuExports(extraScope = {}) {
   const fileRef = await import("../assets/harness/file-reference.js");
   const openInModel = await importWorkspaceModule("apps/elves-workspace/src/workspace/shell/openInModel.ts");
   const markdownMod = await importWorkspaceModule("apps/elves-workspace/src/engines/markdown/markdown.ts");
+  const settledCacheMod = await importWorkspaceModule("apps/elves-workspace/src/engines/markdown/settledSnapshotCache.ts");
   return loadTsxModule(
     "apps/elves-workspace/src/workspace/localFileMenuController.tsx",
     {
@@ -1334,6 +1335,7 @@ async function loadLocalFileMenuExports(extraScope = {}) {
       renderOpenInTargetIcon: () => null,
       openAndroidBrowser: async () => {},
       registerDeferredLocalFileMenuDriver: markdownMod.registerDeferredLocalFileMenuDriver ?? (() => {}),
+      bumpSettledMarkdownPathsEpoch: settledCacheMod.bumpSettledMarkdownPathsEpoch,
       ...extraScope,
     },
     [
@@ -1355,6 +1357,8 @@ async function loadLocalFileMenuExports(extraScope = {}) {
       "peekVerifiedFilePath",
       "probeWorkspacePathsExist",
       "invalidateWorkspacePathsExist",
+      "resolveWorkspacePathsExistOwnerKey",
+      "useLocalFileContextMenu",
     ],
   );
 }
@@ -5817,4 +5821,197 @@ test("[LP-0186/0304/0767/0821] 文件树右键菜单 8 项顺序、目录路径�
   const missingEntry = missingItems.find(i => i.id === "open-in-apps")?.submenu?.[0];
   assert.equal(missingEntry?.label, "文件不存在或已删除");
   assert.equal(missingEntry?.disabled, true);
+});
+
+test("回归：工作区级 pathsOwnerKey 归一化隔离、切会话不误杀在途探活批次、同工作区零重探与侧边共享控制器不覆盖全局", async () => {
+  const settledCacheMod = await importWorkspaceModule("apps/elves-workspace/src/engines/markdown/settledSnapshotCache.ts");
+  const baseMod = await loadLocalFileMenuExports();
+  const resolveKey = baseMod.resolveWorkspacePathsExistOwnerKey;
+
+  // 1) Windows 盘符/斜杠/末尾斜杠/扩展前缀归一化，空 cwd 返回 null，跨目录/WSL/authEpoch 严格隔离
+  assert.equal(resolveKey({ authEpoch: 1, workspaceCwd: "" }), null);
+  assert.equal(resolveKey({ authEpoch: 1, workspaceCwd: "   " }), null);
+  assert.equal(resolveKey({ authEpoch: 1, workspaceCwd: null }), null);
+  const winCanonical = resolveKey({ authEpoch: 2, workspaceCwd: "E:/repo" });
+  assert.equal(resolveKey({ authEpoch: 2, workspaceCwd: "e:\\repo\\" }), winCanonical);
+  assert.equal(resolveKey({ authEpoch: 2, workspaceCwd: "\\\\?\\E:\\repo\\" }), winCanonical);
+  assert.equal(resolveKey({ authEpoch: 2, workspaceCwd: "c:\\" }), resolveKey({ authEpoch: 2, workspaceCwd: "C:/" }));
+  assert.equal(resolveKey({ authEpoch: 2, workspaceCwd: "/home/dev/repo/" }), resolveKey({ authEpoch: 2, workspaceCwd: "/home/dev/repo" }));
+  assert.equal(resolveKey({ authEpoch: 2, workspaceCwd: "/" }), resolveKey({ authEpoch: 2, workspaceCwd: "///" }));
+  assert.notEqual(resolveKey({ authEpoch: 2, workspaceCwd: "E:/repo" }), resolveKey({ authEpoch: 3, workspaceCwd: "E:/repo" }));
+  assert.notEqual(resolveKey({ authEpoch: 2, workspaceCwd: "E:/repo" }), resolveKey({ authEpoch: 2, workspaceCwd: "E:/other" }));
+  assert.notEqual(
+    resolveKey({ authEpoch: 2, workspaceCwd: "E:/repo", workspaceLinuxCwd: "/mnt/e/repo", wslDistribution: "Ubuntu" }),
+    resolveKey({ authEpoch: 2, workspaceCwd: "E:/repo", workspaceLinuxCwd: "/mnt/e/repo", wslDistribution: "Debian" }),
+  );
+  assert.notEqual(
+    resolveKey({ authEpoch: 2, workspaceCwd: "E:/repo", workspaceLinuxCwd: "/home/a/repo", wslDistribution: "Ubuntu" }),
+    resolveKey({ authEpoch: 2, workspaceCwd: "E:/repo", workspaceLinuxCwd: "/home/b/repo", wslDistribution: "Ubuntu" }),
+  );
+
+  // 2) 最小可控 React Hooks 运行器：验证切 scopeKey 不误杀同轮在途探活、同工作区零重探、workspace/changed 双向刷新与 authEpoch 失效
+  const createHookHost = () => {
+    const refs = [];
+    const effects = [];
+    let refCursor = 0;
+    let effectCursor = 0;
+    const depsEqual = (a, b) => Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => Object.is(v, b[i]));
+    return {
+      hooks: {
+        useRef: init => {
+          const i = refCursor++;
+          if (!(i in refs)) refs[i] = { current: init };
+          return refs[i];
+        },
+        useCallback: fn => fn,
+        useEffect: (fn, deps) => {
+          const i = effectCursor++;
+          const prev = effects[i];
+          if (!prev || !depsEqual(prev.deps, deps)) {
+            effects[i] = { fn, deps, cleanup: prev?.cleanup ?? null, dirty: true };
+          }
+        },
+      },
+      render: fn => {
+        refCursor = 0;
+        effectCursor = 0;
+        const result = fn();
+        for (const eff of effects) {
+          if (eff?.dirty) {
+            eff.cleanup?.();
+            eff.cleanup = eff.fn() ?? null;
+            eff.dirty = false;
+          }
+        }
+        return result;
+      },
+      unmount: () => {
+        for (const eff of effects) {
+          eff?.cleanup?.();
+          if (eff) eff.cleanup = null;
+        }
+      },
+    };
+  };
+
+  const mainHost = createHookHost();
+  const sideHost = createHookHost();
+  const sharedMod = await loadLocalFileMenuExports({
+    useRef: v => (activeHookHost ?? mainHost).hooks.useRef(v),
+    useCallback: fn => fn,
+    useEffect: (fn, deps) => (activeHookHost ?? mainHost).hooks.useEffect(fn, deps),
+  });
+  var activeHookHost = mainHost;
+
+  const existingFiles = new Set(["apps/elves-manager/src-tauri/build.rs"]);
+  const probeRequests = [];
+  const transport = {
+    request: async (endpoint, init) => {
+      if (endpoint === "/api/workspace/paths-exist") {
+        probeRequests.push(init.body);
+        const results = {};
+        const kinds = {};
+        for (const p of init.body.paths) {
+          const exists = existingFiles.has(p);
+          results[p] = exists;
+          if (exists) kinds[p] = "file";
+        }
+        return { ok: true, results, kinds };
+      }
+      return { ok: true };
+    },
+  };
+  const noopReader = { loadOpenInTargets: async () => ({ targets: [], root: "" }), openInApplication: async () => {} };
+  const makeMenuParams = overrides => ({
+    scopeKey: "thread:t-1",
+    authEpoch: 1,
+    readerIdentity: { scopeKey: "thread:t-1", threadId: "t-1" },
+    workspaceCwd: "E:/repo",
+    isDesktopClient: true,
+    isAndroidContainer: false,
+    workspaceOpenIn: false,
+    workspacePathsExist: true,
+    readOnly: false,
+    creating: false,
+    selectedThreadId: "t-1",
+    selectedProjectId: null,
+    transport,
+    reader: noopReader,
+    onOpenFile: () => {},
+    onQuoteFileMention: () => {},
+    onCopyText: () => {},
+    onShowNotice: () => {},
+    ...overrides,
+  });
+
+  // 2a) 主宿主渲染 t-1 并入队探活批次，在同一微任务内切换 scopeKey 到同工作区 t-2：在途批次不得被误杀
+  activeHookHost = mainHost;
+  const menuT1 = mainHost.render(() => sharedMod.useLocalFileContextMenu(makeMenuParams({ scopeKey: "thread:t-1", selectedThreadId: "t-1" })));
+  const pendingProbe = menuT1.probePaths(["apps/elves-manager/src-tauri/build.rs", "docs/later-created.md"]);
+  // 切换会话（父级 useEffect([scopeKey]) 执行）
+  const menuT2 = mainHost.render(() =>
+    sharedMod.useLocalFileContextMenu(
+      makeMenuParams({
+        scopeKey: "thread:t-2",
+        selectedThreadId: "t-2",
+        readerIdentity: { scopeKey: "thread:t-2", threadId: "t-2" },
+        workspaceCwd: "e:\\repo\\",
+      }),
+    ),
+  );
+  assert.equal(menuT2.pathsOwnerKey, menuT1.pathsOwnerKey, "同工作区跨会话路径作用域键必须一致");
+  const probeRes = await pendingProbe;
+  assert.equal(probeRes?.get("apps/elves-manager/src-tauri/build.rs"), true, "切会话不得误杀同轮已入队的探活批次");
+  assert.equal(probeRes?.get("docs/later-created.md"), false);
+  assert.equal(probeRequests.length, 1);
+
+  // 2b) 切回 t-1 与留在 t-2 均同步命中 peekPathExists 且零重复请求
+  assert.equal(menuT2.peekPathExists("apps/elves-manager/src-tauri/build.rs"), true);
+  assert.equal(menuT2.peekPathExists("docs/later-created.md"), false);
+  const menuT1Again = mainHost.render(() => sharedMod.useLocalFileContextMenu(makeMenuParams({ scopeKey: "thread:t-1", selectedThreadId: "t-1" })));
+  assert.equal(menuT1Again.peekPathExists("apps/elves-manager/src-tauri/build.rs"), true);
+  assert.deepEqual((await menuT1Again.probePaths(["apps/elves-manager/src-tauri/build.rs"]))?.get("apps/elves-manager/src-tauri/build.rs"), true);
+  assert.equal(probeRequests.length, 1, "同工作区切回已打开会话不得重复请求 /api/workspace/paths-exist");
+
+  // 2c) 侧边面板（skipGlobalOpenListener: true）共享主宿主控制器，卸载时不破坏全局实例
+  activeHookHost = sideHost;
+  const sideMenu = sideHost.render(() =>
+    sharedMod.useLocalFileContextMenu(
+      makeMenuParams({
+        scopeKey: "thread:t-1",
+        selectedThreadId: "side-9",
+        parentThreadId: "t-1",
+        viewKind: "side",
+        skipGlobalOpenListener: true,
+      }),
+    ),
+  );
+  assert.equal(sideMenu.peekPathExists("apps/elves-manager/src-tauri/build.rs"), true, "同 transport 侧边面板应直接共享主宿主路径缓存");
+  sideHost.unmount();
+  assert.equal(
+    sharedMod.peekVerifiedFilePath(menuT1.pathsOwnerKey, "apps/elves-manager/src-tauri/build.rs"),
+    true,
+    "侧边面板卸载不得清空或覆盖主宿主全局 activePathsExistController",
+  );
+
+  // 2d) workspace/changed 触发 invalidateWorkspacePathsExist()：新建文件从 missing -> true，已删文件从 true -> missing
+  const epochBeforeInvalidate = settledCacheMod.getSettledMarkdownPathsEpoch();
+  existingFiles.add("docs/later-created.md");
+  existingFiles.delete("apps/elves-manager/src-tauri/build.rs");
+  sharedMod.invalidateWorkspacePathsExist();
+  assert.ok(settledCacheMod.getSettledMarkdownPathsEpoch() > epochBeforeInvalidate, "invalidate 必须推进 settledMarkdownPathsEpoch");
+  assert.equal(menuT1Again.peekPathExists("apps/elves-manager/src-tauri/build.rs"), null);
+  assert.equal(menuT1Again.peekPathExists("docs/later-created.md"), null);
+  const refreshed = await menuT1Again.probePaths(["apps/elves-manager/src-tauri/build.rs", "docs/later-created.md"]);
+  assert.equal(refreshed?.get("apps/elves-manager/src-tauri/build.rs"), false, "已删文件在 workspace/changed 后必须退回 false");
+  assert.equal(refreshed?.get("docs/later-created.md"), true, "新建文件在 workspace/changed 后必须刷新为 true");
+
+  // 2e) authEpoch 变更清空路径缓存并推进代次
+  activeHookHost = mainHost;
+  const epochBeforeAuth = settledCacheMod.getSettledMarkdownPathsEpoch();
+  const menuAuth2 = mainHost.render(() => sharedMod.useLocalFileContextMenu(makeMenuParams({ scopeKey: "thread:t-1", selectedThreadId: "t-1", authEpoch: 2 })));
+  assert.ok(settledCacheMod.getSettledMarkdownPathsEpoch() > epochBeforeAuth, "authEpoch 变更必须失效路径缓存");
+  assert.equal(menuAuth2.peekPathExists("docs/later-created.md"), null);
+  mainHost.unmount();
+  assert.equal(sharedMod.supportsWorkspacePathsExist(), false, "主宿主卸载后应释放全局 activePathsExistController");
 });

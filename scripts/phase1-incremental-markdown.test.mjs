@@ -2342,3 +2342,112 @@ test("LP-0814: 图片右键菜单统一接入、键盘触发首项聚焦与回�
     rmSync(cacheDir, { recursive: true, force: true });
   }
 });
+
+test("回归：settledSnapshotCache 拒绝未决中间态（HTML/Table）、绑定代次失效与 256 容量 LRU 淘汰", async () => {
+  const settledCacheMod = await import(`${markdownDirUrl}/settledSnapshotCache.ts`);
+  settledCacheMod.clearSettledMarkdownSnapshots();
+
+  const makeHtmlSnapshot = (html, { streaming = false } = {}) => ({
+    settledBlocks: [],
+    tailBlocks: [],
+    blocks: [{ id: "h-1", kind: "html", tokenType: "paragraph", raw: html, rawHtml: html, html }],
+    boundary: 0,
+    hasDefinitions: false,
+    source: html,
+    effectiveText: html,
+    streaming,
+    stats: { totalLexedChars: 0, lastUpdateLexedChars: 0, fullReparseCount: 1, codePrefixHits: 0, tablePrefixHits: 0, prefixReuseHits: 0 },
+  });
+  const makeTableSnapshot = ({ thead = "<tr><th>a</th></tr>", committed = [], active = null }) => ({
+    settledBlocks: [],
+    tailBlocks: [],
+    blocks: [
+      {
+        id: "t-1",
+        kind: "table",
+        tokenType: "table",
+        raw: "|a|",
+        rawHtml: "",
+        html: "",
+        theadInnerHtml: thead,
+        committedRows: committed.map((tr, i) => ({ id: `r-${i}`, raw: tr, trHtml: `<tr>${tr}</tr>`, trInnerHtml: tr })),
+        activeRow: active ? { id: "r-active", raw: active, trHtml: `<tr>${active}</tr>`, trInnerHtml: active } : null,
+        closed: true,
+      },
+    ],
+    boundary: 0,
+    hasDefinitions: false,
+    source: "|a|",
+    effectiveText: "|a|",
+    streaming: false,
+    stats: { totalLexedChars: 0, lastUpdateLexedChars: 0, fullReparseCount: 1, codePrefixHits: 0, tablePrefixHits: 0, prefixReuseHits: 0 },
+  });
+
+  // 1) 非安全边界返回 null
+  const baseKeyParams = {
+    text: "见 `src/app.ts`",
+    streaming: false,
+    fileDocument: false,
+    configSignature: "sig-1",
+    verifyImplicitFileRefs: true,
+    implicitFileRefCacheKey: '[1,"E:/repo","",""]',
+  };
+  assert.equal(settledCacheMod.buildSettledMarkdownCacheKey({ ...baseKeyParams, streaming: true }), null);
+  assert.equal(settledCacheMod.buildSettledMarkdownCacheKey({ ...baseKeyParams, fileDocument: true }), null);
+  assert.equal(settledCacheMod.buildSettledMarkdownCacheKey({ ...baseKeyParams, text: "" }), null);
+  assert.equal(settledCacheMod.buildSettledMarkdownCacheKey({ ...baseKeyParams, hasCustomSkillLinkOnText: true }), null);
+  assert.equal(settledCacheMod.buildSettledMarkdownCacheKey({ ...baseKeyParams, implicitFileRefCacheKey: null }), null);
+  assert.equal(settledCacheMod.buildSettledMarkdownCacheKey({ ...baseKeyParams, implicitFileRefCacheKey: "   " }), null);
+
+  // 2) 拒绝含 data-pending-file-path= 的中间态快照（HTML、Table thead/committedRows/activeRow）与 streaming 快照
+  const pendingHtml = '<p><code class="pending-file-reference" data-pending-file-path="src/app.ts">src/app.ts</code></p>';
+  const settledHtml = '<p><a class="local-file-reference" data-local-file-path="src/app.ts">src/app.ts</a></p>';
+  const pendingKey = settledCacheMod.buildSettledMarkdownCacheKey(baseKeyParams);
+  assert.ok(pendingKey);
+  assert.equal(settledCacheMod.snapshotHasPendingImplicitFileRefs(makeHtmlSnapshot(pendingHtml)), true);
+  assert.equal(settledCacheMod.snapshotHasPendingImplicitFileRefs(makeTableSnapshot({ thead: '<tr><th data-pending-file-path="a.ts">a</th></tr>' })), true);
+  assert.equal(settledCacheMod.snapshotHasPendingImplicitFileRefs(makeTableSnapshot({ committed: ['<td data-pending-file-path="b.ts">b</td>'] })), true);
+  assert.equal(settledCacheMod.snapshotHasPendingImplicitFileRefs(makeTableSnapshot({ active: '<td data-pending-file-path="c.ts">c</td>' })), true);
+  settledCacheMod.storeSettledMarkdownSnapshot(pendingKey, makeHtmlSnapshot(pendingHtml));
+  assert.equal(settledCacheMod.peekSettledMarkdownSnapshot(pendingKey), null, "含 pending 节点的 HTML 快照不得入缓存");
+  settledCacheMod.storeSettledMarkdownSnapshot(pendingKey, makeTableSnapshot({ active: '<td data-pending-file-path="c.ts">c</td>' }));
+  assert.equal(settledCacheMod.peekSettledMarkdownSnapshot(pendingKey), null, "含 pending 节点的 Table activeRow 快照不得入缓存");
+  settledCacheMod.storeSettledMarkdownSnapshot(pendingKey, makeHtmlSnapshot(settledHtml, { streaming: true }));
+  assert.equal(settledCacheMod.peekSettledMarkdownSnapshot(pendingKey), null, "streaming 快照不得入缓存");
+
+  // 3) 终态快照命中复用 + bumpSettledMarkdownPathsEpoch 仅失效路径敏感条目并保留 no-implicit 条目
+  const settledSnap = makeHtmlSnapshot(settledHtml);
+  const noImplicitKey = settledCacheMod.buildSettledMarkdownCacheKey({
+    ...baseKeyParams,
+    verifyImplicitFileRefs: false,
+    implicitFileRefCacheKey: null,
+  });
+  const noImplicitSnap = makeHtmlSnapshot("<p>plain text</p>");
+  settledCacheMod.storeSettledMarkdownSnapshot(pendingKey, settledSnap);
+  settledCacheMod.storeSettledMarkdownSnapshot(noImplicitKey, noImplicitSnap);
+  assert.equal(settledCacheMod.peekSettledMarkdownSnapshot(pendingKey), settledSnap, "终态快照应按 === 引用复用");
+  assert.equal(settledCacheMod.peekSettledMarkdownSnapshot(noImplicitKey), noImplicitSnap);
+
+  const prevEpoch = settledCacheMod.getSettledMarkdownPathsEpoch();
+  assert.equal(settledCacheMod.bumpSettledMarkdownPathsEpoch(), prevEpoch + 1);
+  assert.equal(settledCacheMod.peekSettledMarkdownSnapshot(pendingKey), null, "旧代次路径敏感键推进代次后必须立即失效");
+  const nextEpochKey = settledCacheMod.buildSettledMarkdownCacheKey(baseKeyParams);
+  assert.notEqual(nextEpochKey, pendingKey);
+  assert.equal(settledCacheMod.peekSettledMarkdownSnapshot(nextEpochKey), null);
+  assert.equal(settledCacheMod.peekSettledMarkdownSnapshot(noImplicitKey), noImplicitSnap, "no-implicit 快照不得被工作区路径代次误清");
+
+  // 4) 256 容量 LRU 淘汰（命中 k0 刷新热度后再写入第 257 项，应淘汰 k1 而保留 k0）
+  settledCacheMod.clearSettledMarkdownSnapshots();
+  const keys = Array.from({ length: 257 }, (_, i) =>
+    settledCacheMod.buildSettledMarkdownCacheKey({ ...baseKeyParams, verifyImplicitFileRefs: false, text: `msg-${i}` }),
+  );
+  const snaps = keys.map((_, i) => makeHtmlSnapshot(`<p>msg-${i}</p>`));
+  for (let i = 0; i < 256; i++) {
+    settledCacheMod.storeSettledMarkdownSnapshot(keys[i], snaps[i]);
+  }
+  assert.equal(settledCacheMod.peekSettledMarkdownSnapshot(keys[0]), snaps[0], "访问 k0 刷新其 LRU 热度");
+  settledCacheMod.storeSettledMarkdownSnapshot(keys[256], snaps[256]);
+  assert.equal(settledCacheMod.peekSettledMarkdownSnapshot(keys[0]), snaps[0], "最近命中的 k0 必须留在 256 容量 LRU 中");
+  assert.equal(settledCacheMod.peekSettledMarkdownSnapshot(keys[1]), null, "最久未用的 k1 必须被淘汰");
+  assert.equal(settledCacheMod.peekSettledMarkdownSnapshot(keys[256]), snaps[256]);
+});

@@ -95,6 +95,7 @@ export interface MessageRowProps {
   readonly resolveImplicitFileRef?: MarkdownViewProps["resolveImplicitFileRef"];
   readonly probeImplicitFileRefs?: MarkdownViewProps["probeImplicitFileRefs"];
   readonly implicitFileRefOwnerKey?: MarkdownViewProps["implicitFileRefOwnerKey"];
+  readonly implicitFileRefCacheKey?: MarkdownViewProps["implicitFileRefCacheKey"];
   readonly onCopyCode?: (code: string, language: string) => void;
   readonly renderMermaidBlock?: (props: MermaidBlockRenderProps) => ReactNode;
 }
@@ -428,6 +429,7 @@ export function buildMessageRowProps({
     resolveImplicitFileRef: props.resolveImplicitFileRef,
     probeImplicitFileRefs: props.probeImplicitFileRefs,
     implicitFileRefOwnerKey: props.implicitFileRefOwnerKey,
+    implicitFileRefCacheKey: props.implicitFileRefCacheKey,
     onCopyCode: props.onCopyCode,
     renderMermaidBlock: props.renderMermaidBlock,
   };

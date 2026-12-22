@@ -28,9 +28,23 @@ export function useSideLocalFileMenu(params: {
   const { props, threadId, rawThread, isReadOnly, onOpenFile } = params;
   const parentFromScope = props.context.scopeKey.startsWith("thread:") ? props.context.scopeKey.slice(7) : null;
   const effectiveParentId = parentFromScope || props.parentThreadId || null;
-  const sideCwd = (typeof rawThread?.cwd === "string" && rawThread.cwd.trim()) || props.workspaceCwd || "";
-  const sideLinuxCwd = typeof rawThread?.linuxCwd === "string" ? rawThread.linuxCwd : null;
-  const sideWslDistro = typeof rawThread?.wslDistribution === "string" ? rawThread.wslDistribution : null;
+  const rawThreadCwd = typeof rawThread?.cwd === "string" ? rawThread.cwd.trim() : "";
+  const sideCwd = rawThreadCwd || props.workspaceCwd || "";
+  // 仅在回退复用父会话 workspaceCwd 时继承父会话 linuxCwd / wslDistribution，保证同工作区共享路径缓存且跨项目绝不串味。
+  const sideLinuxCwd = rawThreadCwd
+    ? typeof rawThread?.linuxCwd === "string"
+      ? rawThread.linuxCwd
+      : null
+    : typeof rawThread?.linuxCwd === "string"
+      ? rawThread.linuxCwd
+      : (props.workspaceLinuxCwd ?? null);
+  const sideWslDistro = rawThreadCwd
+    ? typeof rawThread?.wslDistribution === "string"
+      ? rawThread.wslDistribution
+      : null
+    : typeof rawThread?.wslDistribution === "string"
+      ? rawThread.wslDistribution
+      : (props.wslDistribution ?? null);
   const readerIdentity = useMemo(
     () => ({ scopeKey: props.context.scopeKey, threadId: effectiveParentId || threadId }),
     [effectiveParentId, props.context.scopeKey, threadId],
@@ -43,9 +57,11 @@ export function useSideLocalFileMenu(params: {
       }) as unknown as NonNullable<SideSessionViewProps["reader"]>,
     [],
   );
-  return useLocalFileContextMenu({
+  const workspacePathsExistSupported = props.authState.capabilities.workspacePathsExist === true;
+  const authEpoch = props.authEpoch ?? 0;
+  const menu = useLocalFileContextMenu({
     scopeKey: props.context.scopeKey,
-    authEpoch: props.authEpoch ?? 0,
+    authEpoch,
     readerIdentity,
     workspaceCwd: sideCwd,
     workspaceLinuxCwd: sideLinuxCwd,
@@ -54,6 +70,7 @@ export function useSideLocalFileMenu(params: {
     isAndroidContainer: props.isAndroidContainer === true,
     workspaceOpenIn: props.workspaceOpenInSupported === true,
     workspaceFileCapabilities: props.workspaceFileCapabilities !== false,
+    workspacePathsExist: workspacePathsExistSupported,
     explorerIconFallback: props.explorerIconFallback ?? null,
     readOnly: isReadOnly,
     creating: false,
@@ -69,4 +86,16 @@ export function useSideLocalFileMenu(params: {
     onCopyText: text => props.onCopyText?.(text),
     onShowNotice: (msg, isError) => props.onNotice?.(msg, isError),
   });
+  const sideScopeKey = threadId ? `${props.context.scopeKey}:side:${threadId}` : null;
+  const verifyImplicitFileRefs = Boolean(workspacePathsExistSupported && menu.canVerifyPaths() && threadId && sideScopeKey);
+  return {
+    ...menu,
+    implicitFileRefProps: {
+      verifyImplicitFileRefs,
+      resolveImplicitFileRef: menu.peekPathExists,
+      probeImplicitFileRefs: menu.probePaths,
+      implicitFileRefOwnerKey: sideScopeKey ? `${authEpoch}:${sideScopeKey}:${sideCwd}` : null,
+      implicitFileRefCacheKey: menu.pathsOwnerKey,
+    },
+  };
 }

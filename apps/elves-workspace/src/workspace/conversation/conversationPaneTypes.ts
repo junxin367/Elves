@@ -271,6 +271,7 @@ export interface ConversationPaneProps extends Partial<ConversationDockStageOpti
   readonly resolveImplicitFileRef?: MarkdownViewProps["resolveImplicitFileRef"];
   readonly probeImplicitFileRefs?: MarkdownViewProps["probeImplicitFileRefs"];
   readonly implicitFileRefOwnerKey?: MarkdownViewProps["implicitFileRefOwnerKey"];
+  readonly implicitFileRefCacheKey?: MarkdownViewProps["implicitFileRefCacheKey"];
   readonly onCopyImageStatus?: MarkdownViewProps["onCopyImageStatus"];
   /** 按 6072e9be6 恢复（LP-0266）：绑定会话/选择代次/设备授权标识并返回 Promise 的图片重读契约 */
   readonly retryOwnerKey?: string;

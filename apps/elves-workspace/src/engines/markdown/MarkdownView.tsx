@@ -61,6 +61,7 @@ import {
   mountMermaidBlockWithRoot,
   resolveImagePreviewTarget,
 } from "./mediaActions";
+import { buildSettledMarkdownCacheKey, peekSettledMarkdownSnapshot, storeSettledMarkdownSnapshot } from "./settledSnapshotCache";
 import type {
   CodeLineBucket,
   CodeMarkdownBlock,
@@ -155,6 +156,8 @@ export interface MarkdownViewProps {
     options?: { readonly includeKinds?: boolean },
   ) => Promise<Map<string, ImplicitFileVerdict> | null>;
   readonly implicitFileRefOwnerKey?: string | null;
+  /** 工作区级隐式路径存在性缓存作用域键（同工作区跨会话共享，未水合或测试匿名闭包时为空以跳过定态快照缓存） */
+  readonly implicitFileRefCacheKey?: string | null;
   readonly isImplicitFileRefOwnerReady?: () => boolean;
   readonly ownsImplicitFileRefOwner?: (ownerKey: string | null) => boolean;
   readonly allowHttpImages?: boolean;
@@ -424,22 +427,27 @@ function resolveImplicitFileRefsInElement(
   isDisposed: () => boolean,
   extra?: { readonly onSettled?: () => void },
 ): void {
+  const current = resolveLatestMarkdownCallbacks(callbacks);
   if (
-    callbacks.fileDocument ||
-    !(callbacks.implicitFileRefProber || (callbacks.verifyImplicitFileRefs && (callbacks.probeImplicitFileRefs || callbacks.resolveImplicitFileRef)))
+    current.fileDocument ||
+    !(current.implicitFileRefProber || (current.verifyImplicitFileRefs && (current.probeImplicitFileRefs || current.resolveImplicitFileRef)))
   ) {
     return;
   }
   void resolvePendingFileReferencesInRoot(
     el,
     createImplicitFileRefResolveOptions(
-      callbacks.implicitFileRefProber ?? {
-        canVerifyPaths: () => callbacks.verifyImplicitFileRefs,
-        isOwnerReady: callbacks.isImplicitFileRefOwnerReady,
-        getOwnerKey: () => callbacks.implicitFileRefOwnerKey ?? null,
-        ownsKey: callbacks.ownsImplicitFileRefOwner,
-        peekPathExists: callbacks.resolveImplicitFileRef,
-        probePaths: callbacks.probeImplicitFileRefs,
+      current.implicitFileRefProber ?? {
+        canVerifyPaths: () => resolveLatestMarkdownCallbacks(callbacks).verifyImplicitFileRefs,
+        isOwnerReady: current.isImplicitFileRefOwnerReady,
+        getOwnerKey: () => resolveLatestMarkdownCallbacks(callbacks).implicitFileRefOwnerKey ?? null,
+        ownsKey: key => {
+          const latest = resolveLatestMarkdownCallbacks(callbacks);
+          if (latest.ownsImplicitFileRefOwner) return latest.ownsImplicitFileRefOwner(key);
+          return (latest.implicitFileRefOwnerKey ?? null) === key;
+        },
+        peekPathExists: (filePath, options) => resolveLatestMarkdownCallbacks(callbacks).resolveImplicitFileRef?.(filePath, options) ?? null,
+        probePaths: (paths, options) => resolveLatestMarkdownCallbacks(callbacks).probeImplicitFileRefs?.(paths, options) ?? Promise.resolve(null),
       },
       { bindOptions, isDisposed, ...(extra?.onSettled ? { onSettled: extra.onSettled } : {}) },
     ),
@@ -813,31 +821,56 @@ const CodeBlockView = memo(function CodeBlockView({
 /**
  * 表格已完成行单元（仅渲染 DOMPurify 净化后的 <tr> 内部单元格 HTML；引用 === 不变时 memo 跳过重渲染）。
  */
-const TableRowView = memo(function TableRowView({ row }: { readonly row: TableRowBlock }) {
+const TableRowView = memo(function TableRowView({ row, streamingActive = false }: { readonly row: TableRowBlock; readonly streamingActive?: boolean }) {
   // 仅允许来自 markdownRenderer.ts DOMPurify 净化后的单元格 HTML
-  return <tr dangerouslySetInnerHTML={{ __html: row.trInnerHtml }} />;
+  return <tr data-streaming-active-block={streamingActive ? "true" : undefined} dangerouslySetInnerHTML={{ __html: row.trInnerHtml }} />;
 });
 
 const TableBlockView = memo(function TableBlockView({
   block,
   callbacks,
+  streamingActive = false,
 }: {
   readonly block: TableMarkdownBlock;
   readonly callbacks: MarkdownInteractionCallbacks;
+  readonly streamingActive?: boolean;
 }) {
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const latestCallbacksRef = useRef<MarkdownInteractionCallbacks>(callbacks);
+  latestCallbacksRef.current = callbacks;
+  const hasCustomProber = Boolean(callbacks.implicitFileRefProber);
 
   useEffect(() => {
     const el = rootRef.current;
     if (!el) return;
     let disposed = false;
-    const bindOptions = createLocalFileBindOptions(callbacks);
+    const mentionCleanups: Array<() => void> = [];
+    const currentCb = resolveLatestMarkdownCallbacks(latestCallbacksRef.current);
+    const bindOptions = createLocalFileBindOptions(currentCb);
+    const notify = () => resolveLatestMarkdownCallbacks(latestCallbacksRef.current).onNotice;
     bindLocalFileReferences(el, bindOptions);
-    resolveImplicitFileRefsInElement(el, callbacks, bindOptions, () => disposed);
+    // 直接命中工作区缓存或 settledSnapshotCache 产出的 <a>/<span> 提及不含 data-pending-file-path，挂载时即须增强图标、消歧前缀与点击提示。
+    mentionCleanups.push(...enhanceMessageFileMentions(el, notify()));
+    resolveImplicitFileRefsInElement(el, currentCb, bindOptions, () => disposed, {
+      onSettled: () => {
+        if (!disposed) {
+          mentionCleanups.push(...enhanceMessageFileMentions(el, notify()));
+        }
+      },
+    });
     return () => {
       disposed = true;
+      for (const cleanup of mentionCleanups) cleanup();
     };
-  }, [block.committedRows.length, block.activeRow?.raw, callbacks]);
+  }, [
+    block.theadInnerHtml,
+    block.committedRows.length,
+    block.activeRow?.raw,
+    callbacks.implicitFileRefOwnerKey,
+    callbacks.verifyImplicitFileRefs,
+    hasCustomProber,
+    streamingActive,
+  ]);
 
   const hasBody = block.committedRows.length > 0 || block.activeRow !== null;
 
@@ -851,7 +884,7 @@ const TableBlockView = memo(function TableBlockView({
             {block.committedRows.map(row => (
               <TableRowView key={row.id} row={row} />
             ))}
-            {block.activeRow ? <TableRowView key={block.activeRow.id} row={block.activeRow} /> : null}
+            {block.activeRow ? <TableRowView key={block.activeRow.id} row={block.activeRow} streamingActive={streamingActive} /> : null}
           </tbody>
         ) : null}
       </table>
@@ -1154,9 +1187,11 @@ export function resolveLatestMarkdownCallbacks<T extends { readonly latestRef?: 
 const HtmlBlockView = memo(function HtmlBlockView({
   block,
   callbacks,
+  streamingActive = false,
 }: {
   readonly block: HtmlMarkdownBlock;
   readonly callbacks: MarkdownInteractionCallbacks;
+  readonly streamingActive?: boolean;
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const latestCallbacksRef = useRef<MarkdownInteractionCallbacks>(callbacks);
@@ -1197,12 +1232,6 @@ const HtmlBlockView = memo(function HtmlBlockView({
     cleanups.push(...enhanceMessageSkillReferences(el, skillOpener));
     cleanups.push(...enhanceMessageFileMentions(el, dynamicNotice));
     cleanups.push(...enhanceMessageInlineQuotes(el, initialCallbacks.inlineQuotes, dynamicQuoteActivator));
-    // 按 6072e9be6 恢复（LP-0303 / LP-0610）：对已挂载 DOM 中的待确认隐式文件引用节点执行同步缓存直定与异步双桶批量补探，并在定态后补增强 @path 文件提及。
-    resolveImplicitFileRefsInElement(el, initialCallbacks, bindOptions, () => disposed, {
-      onSettled: () => {
-        if (!disposed) cleanups.push(...enhanceMessageFileMentions(el, dynamicNotice));
-      },
-    });
 
     // 按 6072e9be6 恢复（LP-0389 / LP-0622）：旧位置 assets/harness/attachments.js:861-919 & features/messages/media.js:159-238
     // 正文图片经 loadAttachmentThumbnail / startImageRecovery 先试多线路缩略图再回退原图，全部失败才进入重试占位。
@@ -1410,42 +1439,61 @@ const HtmlBlockView = memo(function HtmlBlockView({
     }
   }, [block.html, callbacks.mediaReadVersion]);
 
-  // 隐式文件引用 owner 就绪后补探未定态节点（不卸载已有 .message-skill / .image-load-retry 监听）。
+  // 按 6072e9be6 恢复（LP-0303 / LP-0610）并修复流式定态漏探盲区：
+  // 统一在此单点监听块内容、隐式路径归属键、验证开关与流式尾块结束（streamingActive: true -> false，即便 block.html 引用复用未变），
+  // 流式活跃尾块跳过半截路径探活，定态后立即执行同步缓存直定与异步双桶补探（不卸载已有 .message-skill / .image-load-retry 监听）。
+  const hasCustomProber = Boolean(callbacks.implicitFileRefProber);
   useEffect(() => {
     const el = containerRef.current;
-    if (!el || !callbacks.implicitFileRefOwnerKey) return;
+    if (!el || streamingActive) return;
     if (!el.querySelector(".pending-file-reference, [data-pending-file-path]")) return;
     let cancelled = false;
+    const mentionCleanups: Array<() => void> = [];
     const currentCb = resolveLatestMarkdownCallbacks(latestCallbacksRef.current);
     const bindOptions = createLocalFileBindOptions(currentCb);
+    const dynamicNotice = (message: string, isError?: boolean) => {
+      const cb = resolveLatestMarkdownCallbacks(latestCallbacksRef.current);
+      if (cb.onNotice) cb.onNotice(message, isError);
+      else protocolNotice(message, isError);
+    };
     resolveImplicitFileRefsInElement(el, currentCb, bindOptions, () => cancelled, {
       onSettled: () => {
-        if (!cancelled) enhanceMessageFileMentions(el, resolveLatestMarkdownCallbacks(latestCallbacksRef.current).onNotice);
+        if (!cancelled) mentionCleanups.push(...enhanceMessageFileMentions(el, dynamicNotice));
       },
     });
     return () => {
       cancelled = true;
+      for (const cleanup of mentionCleanups) cleanup();
     };
-  }, [block.html, callbacks.implicitFileRefOwnerKey]);
+  }, [block.html, callbacks.implicitFileRefOwnerKey, callbacks.verifyImplicitFileRefs, hasCustomProber, streamingActive]);
 
   // 仅允许来自 markdownRenderer.ts DOMPurify 净化后的块级 HTML
-  return <div ref={containerRef} className="md-block" dangerouslySetInnerHTML={{ __html: block.html }} />;
+  return (
+    <div
+      ref={containerRef}
+      className="md-block"
+      data-streaming-active-block={streamingActive ? "true" : undefined}
+      dangerouslySetInnerHTML={{ __html: block.html }}
+    />
+  );
 });
 
 const MarkdownBlockView = memo(function MarkdownBlockView({
   block,
   callbacks,
+  streamingActive = false,
 }: {
   readonly block: MarkdownBlock;
   readonly callbacks: MarkdownInteractionCallbacks;
+  readonly streamingActive?: boolean;
 }) {
   switch (block.kind) {
     case "code":
       return <CodeBlockView block={block} callbacks={callbacks} />;
     case "table":
-      return <TableBlockView block={block} callbacks={callbacks} />;
+      return <TableBlockView block={block} callbacks={callbacks} streamingActive={streamingActive} />;
     case "html":
-      return <HtmlBlockView block={block} callbacks={callbacks} />;
+      return <HtmlBlockView block={block} callbacks={callbacks} streamingActive={streamingActive} />;
   }
 });
 
@@ -1592,6 +1640,7 @@ function useMarkdownContent({
   inlineQuotes,
   verifyImplicitFileRefs = false,
   resolveImplicitFileRef,
+  implicitFileRefCacheKey,
   registeredImages,
   frameBudgetMs = DEFAULT_FRAME_BUDGET_MS,
   viewportMount,
@@ -1663,6 +1712,16 @@ function useMarkdownContent({
     ],
   );
 
+  const settledCacheKey = buildSettledMarkdownCacheKey({
+    text,
+    streaming,
+    fileDocument,
+    configSignature,
+    verifyImplicitFileRefs,
+    implicitFileRefCacheKey,
+    hasCustomSkillLinkOnText: typeof skillLink === "function" && /SKILL\.md/iu.test(text),
+  });
+
   const [workerFailed, setWorkerFailed] = useState(false);
   const failDocument = useCallback(() => setWorkerFailed(true), []);
   // 只迁移文件预览；聊天、流式和明确禁用视口挂载的调用保留原增量引擎。
@@ -1674,52 +1733,90 @@ function useMarkdownContent({
     text.length > LONG_FILE_PARSE_THRESHOLD_CHARS &&
     !workerFailed &&
     typeof Worker === "function";
-  // 单一惰性初始化：首次挂载仅创建一个引擎并产出首帧快照，后续由 engineRef 直接复用
+  // 单一惰性初始化：命中已定态快照 LRU 缓存时零引擎构造、零 marked/DOMPurify 重算；未命中时创建引擎产出首帧快照并按定态条件入池。
   const [initialBoot] = useState<{
     readonly signature: string;
-    readonly engine: IncrementalMarkdownEngine;
+    readonly cacheKey: string | null;
+    readonly engine: IncrementalMarkdownEngine | null;
     readonly snapshot: IncrementalMarkdownSnapshot;
     readonly longPending: boolean;
   }>(() => {
+    if (!useDocumentWorker) {
+      const cached = peekSettledMarkdownSnapshot(settledCacheKey);
+      if (cached) return { signature: configSignature, cacheKey: settledCacheKey, engine: null, snapshot: cached, longPending: false };
+    }
     const engine = createEngine();
-    if (useDocumentWorker) return { signature: configSignature, engine, snapshot: engine.getSnapshot(), longPending: false };
+    if (useDocumentWorker) return { signature: configSignature, cacheKey: null, engine, snapshot: engine.getSnapshot(), longPending: false };
     if (fileDocument && !streaming && text.length > LONG_FILE_PARSE_THRESHOLD_CHARS) {
       const progress = engine.beginLongParse(text);
-      return { signature: configSignature, engine, snapshot: progress.snapshot, longPending: !progress.done };
+      return { signature: configSignature, cacheKey: null, engine, snapshot: progress.snapshot, longPending: !progress.done };
     }
-    return { signature: configSignature, engine, snapshot: engine.update(text, { streaming }), longPending: false };
+    const firstSnapshot = engine.update(text, { streaming });
+    storeSettledMarkdownSnapshot(settledCacheKey, firstSnapshot);
+    return { signature: configSignature, cacheKey: settledCacheKey, engine, snapshot: firstSnapshot, longPending: false };
   });
 
-  const engineRef = useRef<IncrementalMarkdownEngine>(initialBoot.engine);
+  const engineRef = useRef<IncrementalMarkdownEngine | null>(initialBoot.engine);
   const fileEngine = useMemo(
-    () => (useDocumentWorker ? (initialBoot.signature === configSignature ? initialBoot.engine : createEngine()) : null),
+    () => (useDocumentWorker ? (initialBoot.signature === configSignature && initialBoot.engine ? initialBoot.engine : createEngine()) : null),
     [configSignature, createEngine, initialBoot, useDocumentWorker],
   );
   const engineSignatureRef = useRef<string>(initialBoot.signature);
+  const snapshotCacheKeyRef = useRef<string | null>(initialBoot.cacheKey);
   const schedulerRef = useFrameBudgetScheduler(frameBudgetMs);
   const [snapshot, setSnapshot] = useState<IncrementalMarkdownSnapshot>(initialBoot.snapshot);
+  const snapshotRef = useRef<IncrementalMarkdownSnapshot>(initialBoot.snapshot);
+  snapshotRef.current = snapshot;
 
   useEffect(() => {
     if (useDocumentWorker) return;
     let active = true;
     const scheduler = schedulerRef.current;
-    let engine = engineRef.current;
+    const isLongFile = fileDocument && !streaming && text.length > LONG_FILE_PARSE_THRESHOLD_CHARS;
+    const sameCacheScope = snapshotCacheKeyRef.current === settledCacheKey;
 
-    if (engineSignatureRef.current !== configSignature) {
+    if (
+      !isLongFile &&
+      engineSignatureRef.current === configSignature &&
+      sameCacheScope &&
+      snapshotRef.current.source === text &&
+      snapshotRef.current.streaming === streaming
+    ) {
+      storeSettledMarkdownSnapshot(settledCacheKey, snapshotRef.current);
+      return;
+    }
+
+    if (!isLongFile) {
+      const cached = peekSettledMarkdownSnapshot(settledCacheKey);
+      if (cached) {
+        engineSignatureRef.current = configSignature;
+        snapshotCacheKeyRef.current = settledCacheKey;
+        snapshotRef.current = cached;
+        setSnapshot(prev => (prev === cached ? prev : cached));
+        return;
+      }
+    }
+
+    let engine = engineRef.current;
+    if (!engine || engineSignatureRef.current !== configSignature || (!isLongFile && !sameCacheScope)) {
       engine = createEngine();
       engineRef.current = engine;
       engineSignatureRef.current = configSignature;
+      snapshotCacheKeyRef.current = null;
     }
 
     // 大 Markdown 文件预览（OPT-029）：按安全空行分片，每帧在预算内步进解析，避免长文首屏卡主线程。
-    if (fileDocument && !streaming && text.length > LONG_FILE_PARSE_THRESHOLD_CHARS) {
+    if (isLongFile) {
       let rafId: number | null = null;
       const startProgress = engine.beginLongParse(text);
+      snapshotCacheKeyRef.current = null;
+      snapshotRef.current = startProgress.snapshot;
       setSnapshot(startProgress.snapshot);
       if (!startProgress.done) {
         const pump = () => {
           if (!active) return;
-          const step = engine.stepLongParse(frameBudgetMs);
+          const step = engine!.stepLongParse(frameBudgetMs);
+          snapshotRef.current = step.snapshot;
           setSnapshot(step.snapshot);
           if (!step.done) {
             rafId = typeof requestAnimationFrame === "function" ? requestAnimationFrame(pump) : (setTimeout(pump, 0) as unknown as number);
@@ -1737,14 +1834,19 @@ function useMarkdownContent({
     }
 
     const current = engine.getSnapshot();
-    if (current.source === text && current.streaming === streaming) {
+    if (current.source === text && current.streaming === streaming && snapshotCacheKeyRef.current === settledCacheKey) {
+      snapshotRef.current = current;
+      storeSettledMarkdownSnapshot(settledCacheKey, current);
       setSnapshot(prev => (prev === current ? prev : current));
       return;
     }
 
     const commit = () => {
       if (!active) return;
-      const next = engine.update(text, { streaming });
+      const next = engine!.update(text, { streaming });
+      snapshotCacheKeyRef.current = settledCacheKey;
+      snapshotRef.current = next;
+      storeSettledMarkdownSnapshot(settledCacheKey, next);
       setSnapshot(prev => (prev === next ? prev : next));
     };
 
@@ -1756,7 +1858,7 @@ function useMarkdownContent({
     return () => {
       active = false;
     };
-  }, [configSignature, createEngine, fileDocument, frameBudgetMs, streaming, text, useDocumentWorker]);
+  }, [configSignature, createEngine, fileDocument, frameBudgetMs, settledCacheKey, streaming, text, useDocumentWorker]);
 
   return { fileEngine, snapshot, failDocument, frameBudgetMs, fileDocument };
 }
@@ -1993,7 +2095,7 @@ export function MarkdownView(props: MarkdownViewProps) {
           useViewportMounting ? (
             <ViewportMountedBlock key={block.id} block={block} eager={index < VIEWPORT_EAGER_BLOCKS} callbacks={callbacks} />
           ) : (
-            <MarkdownBlockView key={block.id} block={block} callbacks={callbacks} />
+            <MarkdownBlockView key={block.id} block={block} callbacks={callbacks} streamingActive={streaming && index >= snapshot.settledBlocks.length} />
           ),
         )
       )}

@@ -103,6 +103,16 @@ export {
   type TablePrefixAdvanceResult,
   type TablePrefixCheckpoint,
 } from "./tablePrefix";
+export {
+  buildSettledMarkdownCacheKey,
+  bumpSettledMarkdownPathsEpoch,
+  clearSettledMarkdownSnapshots,
+  getSettledMarkdownPathsEpoch,
+  peekSettledMarkdownSnapshot,
+  snapshotHasPendingImplicitFileRefs,
+  storeSettledMarkdownSnapshot,
+  type SettledMarkdownCacheKeyParams,
+} from "./settledSnapshotCache";
 export type {
   CodeFenceState,
   CodeLineBucket,
