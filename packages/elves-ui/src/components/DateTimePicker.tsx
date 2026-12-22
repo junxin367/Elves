@@ -1312,7 +1312,16 @@ export function DateTimePicker({
       />
 
       <BasePopover.Portal>
-        <BasePopover.Positioner anchor={triggerContainerRef} side={side} align={resolvedAlign} sideOffset={4} collisionPadding={8} className={overlayZ.menu}>
+        {/* 对齐 6072e9be6 ui/datetime.js:322-334：日期面板仅在上下方向翻转，禁止极矮视口下翻到侧轴。 */}
+        <BasePopover.Positioner
+          anchor={triggerContainerRef}
+          side={side}
+          align={resolvedAlign}
+          sideOffset={4}
+          collisionPadding={8}
+          collisionAvoidance={{ fallbackAxisSide: "none" }}
+          className={overlayZ.menu}
+        >
           {/*
            * 用户要求（OPT-002 & DESIGN.md 99.5）：日期时间浮层属于高频效率菜单，复用 .elves-menu-popup 实现
            * 打开 0ms 即时显示，与菜单组件统一使用 120ms 关闭淡出（Ease-In 微缩放 + 透明度）；

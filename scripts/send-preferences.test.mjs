@@ -1898,3 +1898,22 @@ test("[Wave2] 聊天定时发送全链路：控制器前台合流/撤回/取消�
     "LP-0851：WorkspaceRootApp 须向主面板透传当前会话 scheduledMessages 列表",
   );
 });
+
+test("ScheduledSendDialog 与定时消息更多菜单对齐基线 6072e9be6：420px 宽、提示放回 body 底部、md 按钮且菜单 side=bottom", () => {
+  const auxSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ComposerAuxBarsParts.tsx"), "utf8");
+  const dlgStart = auxSrc.indexOf("export function ScheduledSendDialog");
+  const listStart = auxSrc.indexOf("export function ScheduledMessagesListBar");
+  const dlgSrc = auxSrc.slice(dlgStart, listStart);
+  const listSrc = auxSrc.slice(listStart, auxSrc.indexOf("export interface GoalStatusBarProps"));
+
+  assert.match(dlgSrc, /w-\[min\(420px,calc\(100vw-32px\)\)\]/, "定时发送弹窗宽度须对齐基线 420px");
+  assert.match(dlgSrc, /max-h-\[calc\(100dvh-32px\)\]/, "定时发送弹窗最大高度须对齐基线 calc(100dvh - 32px)");
+  assert.doesNotMatch(dlgSrc, /\bdescription=/, "定时发送弹窗 header 不得放置 description（避免推低触发器导致日期面板向上翻转）");
+  assert.match(dlgSrc, /headerClassName="gap-4 px-4 py-3"/, "定时发送弹窗 header 内边距须对齐基线 12px 16px");
+  assert.match(dlgSrc, /bodyClassName="gap-0 p-4"/, "定时发送弹窗 body 内边距须对齐基线 16px 且无多余 gap");
+  assert.match(dlgSrc, /footerClassName="bg-bg px-4 py-3"/, "定时发送弹窗 footer 须使用 bg-bg 与 12px 16px 内边距");
+  assert.match(dlgSrc, /可设置当前时间起未来 24 小时内的时间/, "定时发送提示文案须放回 body 底部并对齐基线文案");
+  assert.match(dlgSrc, /variant="text" size="md" aria-label="取消定时发送设置"/, "取消按钮须对齐基线 text/md 36px 与无障碍标签");
+  assert.match(dlgSrc, /variant="primary" size="md" aria-label="确认定时发送时间"/, "确定按钮须对齐基线 primary/md 36px 与无障碍标签");
+  assert.match(listSrc, /<PopoverMenu[\s\S]{0,240}side="bottom"[\s\S]{0,260}aria-label="定时消息操作"/, "定时消息更多菜单须对齐基线优先向下展开");
+});

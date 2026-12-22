@@ -48,22 +48,30 @@ export function ScheduledSendDialog({ open, onOpenChange, initialAtMs = null, on
       open={open}
       onOpenChange={handleOpenChange}
       title="定时发送"
-      description="可设置当前时间起未来 24 小时内的发送时间"
+      closeLabel="关闭定时发送设置"
       closeOnBackdropClick={false}
+      // 用户要求（2026-12-22）：定时发送弹窗尺寸与内部结构严格对齐 6072e9be6 基线（scheduled-message.js:134-195 & conversation.css:1132-1149）：
+      // 宽 min(420px, 100vw - 32px)、最大高 calc(100dvh - 32px)、header 不放 description（55px 高）、提示文案留回 body 底部、footer bg-bg 且按钮 md 36px，
+      // 避免触发器相对视口中线下移导致 DateTimePicker 在 360×800 / 1280×720 等视口下由向下展开误翻为向上。
+      className="w-[min(420px,calc(100vw-32px))] max-h-[calc(100dvh-32px)]"
+      headerClassName="gap-4 px-4 py-3"
+      titleClassName="text-[1.08rem]"
+      bodyClassName="gap-0 p-4"
+      footerClassName="bg-bg px-4 py-3"
       footer={
         <>
-          <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
+          <Button variant="text" size="md" aria-label="取消定时发送设置" onClick={() => onOpenChange(false)}>
             取消
           </Button>
-          <Button variant="primary" size="sm" onClick={handleConfirm}>
+          <Button variant="primary" size="md" aria-label="确认定时发送时间" onClick={handleConfirm}>
             确定
           </Button>
         </>
       }
     >
-      <div className="flex flex-col gap-2">
+      <div className="flex flex-col gap-[7px]">
         {/* 用户要求触发器顶部的标题不触发日期时间组件（使用 span 而非 label 转发点击或聚焦） */}
-        <span className="text-[length:var(--control-font-size-sm,12px)] font-medium text-fg">发送时间</span>
+        <span className="text-[0.85714rem] leading-[1.42857] text-muted">发送时间</span>
         <DateTimePicker
           mode="datetime"
           size="md"
@@ -75,12 +83,14 @@ export function ScheduledSendDialog({ open, onOpenChange, initialAtMs = null, on
           invalid={Boolean(errorMsg)}
           onChange={handleSelectMs}
         />
-        {errorMsg ? (
-          <p role="alert" className="m-0 text-[length:var(--menu-description-font-size,11px)] text-danger-text">
-            {errorMsg}
-          </p>
-        ) : null}
       </div>
+      {errorMsg ? (
+        <p role="alert" className="mt-2.5 mb-0 min-h-[1.5em] text-[0.78571rem] leading-[1.5] text-danger-text">
+          {errorMsg}
+        </p>
+      ) : (
+        <p className="mt-2.5 mb-0 min-h-[1.5em] text-[0.78571rem] leading-[1.5] text-muted">可设置当前时间起未来 24 小时内的时间</p>
+      )}
     </ContainerDialog>
   );
 }
@@ -172,7 +182,8 @@ export function ScheduledMessagesListBar({
               <div className="scheduled-message-actions flex shrink-0 items-center gap-0.5">
                 <PopoverMenu
                   items={menuItems}
-                  side="top"
+                  // 对齐 6072e9be6 scheduled-message.js:669-677 与 ui/popup.js:783：定时消息更多菜单默认优先向下展开，下方放不下且上方更大时自动向上翻转。
+                  side="bottom"
                   menuWidth={112}
                   popupAutoWidth
                   trigger={
