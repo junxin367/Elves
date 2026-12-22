@@ -307,7 +307,12 @@ export function WorkspaceReader({
   }, [activeScopeKey, activeTab, sessionOpen, loadTabData]);
 
   const openFileInScope = useCallback(
-    (scopeKey: string, path: string, line?: number | null, source?: { sourceThreadId?: string; sourceProjectId?: string; preferSource?: boolean }) => {
+    (
+      scopeKey: string,
+      path: string,
+      line?: number | null,
+      source?: { sourceThreadId?: string; sourceProjectId?: string; preferSource?: boolean; mobileParentTabId?: string | null },
+    ) => {
       const { preferSource, ...tabSource } = source ?? {};
       const canPreviewHtml = allowHtmlPreview && Boolean(onLoadHtmlPreview);
       // 用户要求（2026-12-18 15:33 & 2026-12-20）：HTML 文件统一在同一个 file 标签内原地切换预览与源码，不再新开标签页；
@@ -409,13 +414,16 @@ export function WorkspaceReader({
       if (!directAllowed && !sameTickSiblingFromSameSide) {
         return;
       }
-      openFileInScope(ownerScopeKey, filePath, line, sourceProjectId ? { sourceProjectId } : { sourceThreadId: tab.threadId });
+      openFileInScope(ownerScopeKey, filePath, line, {
+        ...(sourceProjectId ? { sourceProjectId } : { sourceThreadId: tab.threadId }),
+        mobileParentTabId: tab.id,
+      });
     },
     [authEpoch, openFileInScope, store],
   );
 
   const openHtmlPreviewInScope = useCallback(
-    (scopeKey: string, path: string, source?: { sourceThreadId?: string; sourceProjectId?: string }) => {
+    (scopeKey: string, path: string, source?: { sourceThreadId?: string; sourceProjectId?: string; mobileParentTabId?: string | null }) => {
       // 用户要求（2026-12-20）：在同一个 file 标签内原地切回 HTML 预览模式，复用既有标签而非新建第二个标签页。
       if (allowHtmlPreview) {
         store
@@ -429,20 +437,21 @@ export function WorkspaceReader({
   );
 
   const openDiffInScope = useCallback(
-    (scopeKey: string, entry: ReaderChangeEntry, source?: { sourceThreadId?: string; sourceProjectId?: string }) => {
+    (scopeKey: string, entry: ReaderChangeEntry, source?: { sourceThreadId?: string; sourceProjectId?: string; mobileParentTabId?: string | null }) => {
       store.getState().openTab({ kind: "diff", path: entry.path, repository: entry.repository, section: entry.section, ...source }, scopeKey);
     },
     [store],
   );
 
   const openSubagentInScope = useCallback(
-    (scopeKey: string, agent: ReaderSubagentItem) => {
-      // 用户要求 PC 右侧标签页与手机独立整页均可从子智能体列表进入只读子智能体详情（手机沿 MOBILE_PARENT_BY_KIND.subagent="subagents" 返回列表）。
+    (scopeKey: string, agent: ReaderSubagentItem, mobileParentTabId?: string | null) => {
+      // 用户要求 PC 右侧标签页与手机独立整页均可从子智能体列表进入只读子智能体详情，并记录来源标签 ID 供手机端准确返回。
       store.getState().openTab(
         {
           kind: "subagent",
           threadId: agent.id,
           title: agent.name || agent.title || "子智能体",
+          ...(mobileParentTabId !== undefined ? { mobileParentTabId } : {}),
           subagentData: {
             threadId: agent.id,
             name: agent.name || agent.title,
@@ -461,8 +470,13 @@ export function WorkspaceReader({
   );
 
   const openTaskInScope = useCallback(
-    (scopeKey: string, task: ReaderBackgroundTaskItem) => {
-      store.getState().openTab({ kind: "task", taskId: task.id, title: "任务详情", taskDetailData: task }, scopeKey);
+    (scopeKey: string, task: ReaderBackgroundTaskItem, mobileParentTabId?: string | null) => {
+      store
+        .getState()
+        .openTab(
+          { kind: "task", taskId: task.id, title: "任务详情", taskDetailData: task, ...(mobileParentTabId !== undefined ? { mobileParentTabId } : {}) },
+          scopeKey,
+        );
     },
     [store],
   );
@@ -870,13 +884,21 @@ export function WorkspaceReader({
         resolveAbsolutePath={resolveAbsolutePath}
         onOpenInRightTab={target => {
           if (!activeScopeKey) return;
-          const src = { sourceThreadId: target.sourceThreadId, sourceProjectId: target.sourceProjectId };
+          const src = {
+            sourceThreadId: target.sourceThreadId,
+            sourceProjectId: target.sourceProjectId,
+            mobileParentTabId: activeTabId ?? null,
+          };
           if (target.kind === "change" && target.changeEntry) openDiffInScope(activeScopeKey, target.changeEntry, src);
           else openFileInScope(activeScopeKey, target.path, null, src);
         }}
         onOpenHtmlPreview={target => {
           if (!activeScopeKey) return;
-          openHtmlPreviewInScope(activeScopeKey, target.path, { sourceThreadId: target.sourceThreadId, sourceProjectId: target.sourceProjectId });
+          openHtmlPreviewInScope(activeScopeKey, target.path, {
+            sourceThreadId: target.sourceThreadId,
+            sourceProjectId: target.sourceProjectId,
+            mobileParentTabId: activeTabId ?? null,
+          });
         }}
         onOpenBrowser={onOpenBrowser}
         onOpenIndependentWindow={onOpenIndependentWindow}

@@ -60,15 +60,30 @@ export interface SettingsPageProps {
   className?: string;
 }
 
+// 仅认定真正可见的浮层/弹层，排除设置页背后 [hidden]/[inert] 常驻工作区以及侧栏「最近会话」等裸 [role="listbox"]（与 useMobileComposerScroll.ts 口径一致）。
+const ACTIVE_DOM_OVERLAY_SELECTOR = [
+  "dialog[open]",
+  '[role="dialog"]:not([data-ending-style])',
+  '[role="alertdialog"]:not([data-ending-style])',
+  '[role="menu"]:not([data-ending-style])',
+  ".elves-menu-popup:not([data-ending-style])",
+  '[data-base-ui-portal] [role="listbox"]:not([data-ending-style])',
+  '.elves-menu-popup [role="listbox"]:not([data-ending-style])',
+].join(", ");
+
+function isVisibleActiveOverlayElement(el: Element): boolean {
+  if (typeof el.closest !== "function") return true;
+  return !el.closest('[hidden], [inert], [aria-hidden="true"]');
+}
+
 function hasActiveDomOverlay(): boolean {
-  if (typeof document === "undefined") return false;
-  if (document.querySelector("dialog[open]")) return true;
-  // 排除正处于退场动效期的弹层（data-ending-style），避免刚关闭弹层后紧按 Esc 无法返回。
-  return Boolean(
-    document.querySelector(
-      '[role="dialog"]:not([data-ending-style]), [role="alertdialog"]:not([data-ending-style]), [role="listbox"]:not([data-ending-style]), [role="menu"]:not([data-ending-style]), .elves-menu-popup:not([data-ending-style])',
-    ),
-  );
+  if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") return false;
+  // 排除正处于退场动效期的弹层（data-ending-style），避免刚关闭弹层后紧按 Esc / 返回键无法返回。
+  const candidates = document.querySelectorAll(ACTIVE_DOM_OVERLAY_SELECTOR);
+  for (const el of candidates) {
+    if (isVisibleActiveOverlayElement(el)) return true;
+  }
+  return false;
 }
 
 function isReducedMotionPreferred(): boolean {

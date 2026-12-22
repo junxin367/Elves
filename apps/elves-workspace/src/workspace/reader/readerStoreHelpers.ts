@@ -1,4 +1,5 @@
 import { formatByteSize } from "../../../../../assets/harness/format.js";
+import { resolveNextMobileParentTabId } from "./readerMobileOrigin";
 import {
   HTML_PREVIEW_MAX_BYTES,
   READER_DEFAULT_WIDTH,
@@ -15,6 +16,7 @@ import {
   normalizeReaderPath,
   normalizeScopeKey,
   resolveFilePreviewKind,
+  resolveReusedTabViewModeState,
   sanitizeOptionalId,
 } from "./readerModels";
 import type {
@@ -319,47 +321,16 @@ export function upsertSessionTab(
   if (existingIndex >= 0) {
     const prevTab = existingSession.tabs[existingIndex] as ReaderTab;
     const nextLine = input.line !== undefined ? sanitizeLineNumber(input.line) : requestedHtmlPreview ? null : prevTab.line;
-    // OPT-018：标签页/独立预览窗打开 Markdown（以及本机桌面端 HTML）默认以预览模式展示；仅显式正整数行号或用户手动切换偏好才进入源码。（LP-0764 按 6072e9be6 恢复）
-    let effectivePreferred: boolean | null = prevTab.preferredSourceMode ?? null;
-    let nextViewMode: ReaderFileViewMode;
-    let nextPreviewScrollTop = prevTab.previewScrollTop ?? 0;
-    let nextScrollTop = prevTab.scrollTop;
-    const nextDefaultViewMode = effectiveDefaultViewModeInput ?? prevTab.defaultViewMode;
-    if (effectiveKind === "file") {
-      const manualPref = consumeTabManualViewModePreference(prevTab.id);
-      if (manualPref !== null) {
-        effectivePreferred = manualPref === "source";
-      }
-      if (effectivePreferredSourceInput !== undefined) {
-        effectivePreferred = effectivePreferredSourceInput;
-      } else if (effectiveViewModeInput !== undefined) {
-        effectivePreferred = effectiveViewModeInput === "source";
-      } else if (manualPref === null && prevTab.computedViewMode !== undefined && prevTab.viewMode !== prevTab.computedViewMode) {
-        effectivePreferred = prevTab.viewMode === "source";
-      }
-      const effectivePath = prevTab.fileData?.path || normalizedPath;
-      nextViewMode =
-        effectiveViewModeInput !== undefined
-          ? effectiveViewModeInput
-          : nextLine !== null
-            ? "source"
-            : effectivePreferred !== null
-              ? effectivePreferred
-                ? "source"
-                : "preview"
-              : nextDefaultViewMode === "preview" && isHtmlFilePath(effectivePath)
-                ? "preview"
-                : isMarkdownFilePath(effectivePath)
-                  ? "preview"
-                  : "source";
-      if (prevTab.viewMode === "preview" && nextLine !== null && nextViewMode === "source") {
-        nextPreviewScrollTop = prevTab.scrollTop;
-      } else if (prevTab.line !== null && prevTab.viewMode === "source" && nextLine === null && nextViewMode === "preview") {
-        nextScrollTop = prevTab.previewScrollTop ?? 0;
-      }
-    } else {
-      nextViewMode = effectiveViewModeInput !== undefined ? effectiveViewModeInput : prevTab.viewMode;
-    }
+    const { nextDefaultViewMode, effectivePreferred, nextViewMode, nextPreviewScrollTop, nextScrollTop } = resolveReusedTabViewModeState({
+      prevTab,
+      effectiveKind,
+      normalizedPath,
+      nextLine: nextLine ?? null,
+      effectiveViewModeInput,
+      effectivePreferredSourceInput,
+      effectiveDefaultViewModeInput,
+      manualPref: effectiveKind === "file" ? consumeTabManualViewModePreference(prevTab.id) : null,
+    });
 
     const wasHtmlPreview = isHtmlPreviewTab(prevTab);
     const willBeHtmlPreview = effectiveKind === "file" && nextViewMode === "preview" && isHtmlFilePath(prevTab.fileData?.path || normalizedPath);
@@ -395,9 +366,20 @@ export function upsertSessionTab(
       }
     }
 
+    const nextMobileParentTabId = resolveNextMobileParentTabId({
+      existingSession,
+      input,
+      shouldActivate,
+      shouldAutoOpen,
+      replaceIdx,
+      targetTabId: prevTab.id,
+      prevTab,
+    });
+
     const updatedTab: ReaderTab = {
       ...prevTab,
       kind: effectiveKind,
+      ...(nextMobileParentTabId !== undefined ? { mobileParentTabId: nextMobileParentTabId } : {}),
       ...(effectiveKind === "files" && input.path !== undefined ? { path: normalizedPath } : {}),
       title: effectiveKind === "task" ? "任务详情" : input.title !== undefined ? deriveTabTitle(effectiveKind, normalizedPath, input.title) : prevTab.title,
       line: nextLine,
@@ -482,6 +464,15 @@ export function upsertSessionTab(
       ? "任务详情"
       : deriveTabTitle(effectiveKind, normalizedPath, input.title ?? input.sideSessionData?.title ?? input.subagentData?.name);
 
+  const newMobileParentTabId =
+    resolveNextMobileParentTabId({
+      existingSession,
+      input,
+      shouldActivate,
+      shouldAutoOpen,
+      replaceIdx,
+    }) ?? null;
+
   const newTab: ReaderTab = {
     id: allocateTabId(),
     kind: effectiveKind,
@@ -489,6 +480,7 @@ export function upsertSessionTab(
     dedupeKey,
     title: resolvedTitle,
     path: normalizedPath,
+    mobileParentTabId: newMobileParentTabId,
     ...(sourceThreadId ? { sourceThreadId } : {}),
     ...(sourceProjectId ? { sourceProjectId } : {}),
     ...(threadId ? { threadId } : {}),

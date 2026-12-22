@@ -2,6 +2,7 @@ import { utf8ByteLength } from "../../../../../assets/harness/core/object-capabi
 import { normalizeAbsoluteMentionPath, normalizeWorkspaceRelativePath } from "../../../../../assets/harness/file-reference.js";
 import { formatByteSize, formatDurationMs, nativePngIconData } from "../../../../../assets/harness/format.js";
 import { safeInlineImageSource } from "../../engines/markdown/attachments";
+import { isHtmlFilePath } from "./htmlPreviewModels";
 import type {
   ReaderArchiveData,
   ReaderArchiveEntry,
@@ -9,6 +10,8 @@ import type {
   ReaderFileContent,
   ReaderFileEntry,
   ReaderFilePreviewKind,
+  ReaderFileViewMode,
+  ReaderTab,
   ReaderTabKind,
   ReaderTextWindowChunk,
   ReaderTextWindowDirection,
@@ -782,6 +785,68 @@ export function buildArchiveTree(items: ReadonlyArray<ReaderArchiveEntry>): Read
 /** 估算缓存响应 UTF-8 字节大小（直接复用 assets/harness/core/object-capabilities.js::utf8ByteLength 单一真源） */
 export function estimateJsonByteSize(value: unknown): number {
   return utf8ByteLength(JSON.stringify(value) ?? "");
+}
+
+/**
+ * 计算复用标签时的视图模式、偏好与滚动位置（OPT-018 / LP-0764）：
+ * Markdown 与本机桌面端 HTML 默认预览；显式正整数行号或用户手动切换偏好优先源码。
+ */
+export function resolveReusedTabViewModeState(params: {
+  readonly prevTab: ReaderTab;
+  readonly effectiveKind: ReaderTabKind;
+  readonly normalizedPath: string;
+  readonly nextLine: number | null;
+  readonly effectiveViewModeInput: ReaderFileViewMode | undefined;
+  readonly effectivePreferredSourceInput: boolean | null | undefined;
+  readonly effectiveDefaultViewModeInput: ReaderFileViewMode | undefined;
+  readonly manualPref: ReaderFileViewMode | null;
+}): {
+  readonly nextDefaultViewMode: ReaderFileViewMode | undefined;
+  readonly effectivePreferred: boolean | null;
+  readonly nextViewMode: ReaderFileViewMode;
+  readonly nextPreviewScrollTop: number;
+  readonly nextScrollTop: number;
+} {
+  const { prevTab, effectiveKind, normalizedPath, nextLine, effectiveViewModeInput, effectivePreferredSourceInput, effectiveDefaultViewModeInput, manualPref } =
+    params;
+  let effectivePreferred: boolean | null = prevTab.preferredSourceMode ?? null;
+  let nextPreviewScrollTop = prevTab.previewScrollTop ?? 0;
+  let nextScrollTop = prevTab.scrollTop;
+  const nextDefaultViewMode = effectiveDefaultViewModeInput ?? prevTab.defaultViewMode;
+  if (effectiveKind !== "file") {
+    return {
+      nextDefaultViewMode,
+      effectivePreferred,
+      nextViewMode: effectiveViewModeInput !== undefined ? effectiveViewModeInput : prevTab.viewMode,
+      nextPreviewScrollTop,
+      nextScrollTop,
+    };
+  }
+  if (manualPref !== null) effectivePreferred = manualPref === "source";
+  if (effectivePreferredSourceInput !== undefined) effectivePreferred = effectivePreferredSourceInput;
+  else if (effectiveViewModeInput !== undefined) effectivePreferred = effectiveViewModeInput === "source";
+  else if (manualPref === null && prevTab.computedViewMode !== undefined && prevTab.viewMode !== prevTab.computedViewMode) {
+    effectivePreferred = prevTab.viewMode === "source";
+  }
+  const effectivePath = prevTab.fileData?.path || normalizedPath;
+  const nextViewMode: ReaderFileViewMode =
+    effectiveViewModeInput !== undefined
+      ? effectiveViewModeInput
+      : nextLine !== null
+        ? "source"
+        : effectivePreferred !== null
+          ? effectivePreferred
+            ? "source"
+            : "preview"
+          : nextDefaultViewMode === "preview" && isHtmlFilePath(effectivePath)
+            ? "preview"
+            : isMarkdownFilePath(effectivePath)
+              ? "preview"
+              : "source";
+  if (prevTab.viewMode === "preview" && nextLine !== null && nextViewMode === "source") nextPreviewScrollTop = prevTab.scrollTop;
+  else if (prevTab.line !== null && prevTab.viewMode === "source" && nextLine === null && nextViewMode === "preview")
+    nextScrollTop = prevTab.previewScrollTop ?? 0;
+  return { nextDefaultViewMode, effectivePreferred, nextViewMode, nextPreviewScrollTop, nextScrollTop };
 }
 
 /**

@@ -7433,3 +7433,126 @@ test("文件页与变更页搜索框关闭未聚焦悬停高亮，其他 SearchI
   assert.doesNotMatch(flatHtml, /hover:not-focus-within:bg-composer-hover/, "hoverHighlight={false} 时不得输出悬停高亮类名");
   assert.match(flatHtml, /\bbg-side\b/, "hoverHighlight={false} 时须保留传入的常态 bg-side");
 });
+
+test("手机端阅读器返回路径严格记忆真实打开来源：会话直达覆盖残留旧列表与复用文件、列表进入回对应列表、防环及父标签失效回会话", async () => {
+  const hooksH = await createTsxHarness("useReaderHooks.ts", ["resolveMobileReaderStack", "resolveMobileReaderBackTargetTab"], {
+    useLayoutEffect: () => {},
+    createPanelPushController: () => ({}),
+    createReaderResizeSessionController: () => ({}),
+    useMobileReaderHistoryBack: () => ({ backPending: false, requestBack() {} }),
+    ...readerStoreMod,
+  });
+  const { resolveMobileReaderStack } = hooksH.exports;
+  const scopeKey = "thread:mobile-origin";
+  const store = readerStoreMod.createReaderStore();
+  store.getState().setActiveSessionScope(scopeKey);
+
+  // 1) 从文件页打开 fileA，再收起阅读器返回会话（残留 files 与 fileA 标签）
+  const filesTab = store.getState().openTab({ kind: "files", title: "打开文件", mobileParentTabId: null }, scopeKey).tab;
+  const fileFromList = store.getState().openTab({ kind: "file", path: "src/a.ts", mobileParentTabId: filesTab.id }, scopeKey).tab;
+  assert.equal(fileFromList.mobileParentTabId, filesTab.id, "从文件页打开文件须记住文件页标签 ID");
+  assert.deepEqual(
+    resolveMobileReaderStack(true, fileFromList, store.getState().sessions[scopeKey].tabs).map(t => t.id),
+    [filesTab.id, fileFromList.id],
+    "从文件页进入的文件须形成 [files, file] 返回栈",
+  );
+  store.getState().setPanelOpen(false, scopeKey);
+
+  // 2) 残留旧 files 标签时，从会话直达新文件 fileNew（显式 null）须仅 1 层直接返回会话页
+  const fileDirectNew = store.getState().openTab({ kind: "file", path: "src/new.ts", mobileParentTabId: null }, scopeKey).tab;
+  assert.equal(fileDirectNew.mobileParentTabId, null, "从会话直达新文件须记录 mobileParentTabId = null");
+  assert.equal(readerStoreMod.resolveMobileReaderParentTab(true, fileDirectNew, store.getState().sessions[scopeKey].tabs), null);
+  assert.deepEqual(
+    resolveMobileReaderStack(true, fileDirectNew, store.getState().sessions[scopeKey].tabs).map(t => t.id),
+    [fileDirectNew.id],
+  );
+  store.getState().setPanelOpen(false, scopeKey);
+
+  // 3) 复用此前从文件页打开的同一 fileA，但本次从会话直达（mobileParentTabId: null）须覆盖为返回会话
+  const fileDirectReused = store.getState().openTab({ kind: "file", path: "src/a.ts", mobileParentTabId: null }, scopeKey).tab;
+  assert.equal(fileDirectReused.id, fileFromList.id, "同路径文件应复用原标签");
+  assert.equal(fileDirectReused.mobileParentTabId, null, "会话直达复用旧文件标签须覆盖来源为 null");
+  assert.deepEqual(
+    resolveMobileReaderStack(true, fileDirectReused, store.getState().sessions[scopeKey].tabs).map(t => t.id),
+    [fileDirectReused.id],
+  );
+  store.getState().setPanelOpen(false, scopeKey);
+
+  // 4) 再次从文件页打开 fileA（不传 mobileParentTabId 时先激活 filesTab 再打开）须自动推导并恢复回文件页
+  store.getState().selectTab(filesTab.id, scopeKey);
+  store.getState().setPanelOpen(true, scopeKey);
+  const fileReopenedFromFiles = store.getState().openTab({ kind: "file", path: "src/a.ts" }, scopeKey).tab;
+  assert.equal(fileReopenedFromFiles.mobileParentTabId, filesTab.id, "在文件页展开态打开文件须自动推导父标签为 filesTab");
+  assert.deepEqual(
+    resolveMobileReaderStack(true, fileReopenedFromFiles, store.getState().sessions[scopeKey].tabs).map(t => t.id),
+    [filesTab.id, fileReopenedFromFiles.id],
+  );
+
+  // 5) 在变更页展开态进入 diff / 右键打开文件须回溯变更页，且 MobileReaderOverlay 文案准确为「返回变更列表」
+  store.getState().setPanelOpen(false, scopeKey);
+  const changesTab = store.getState().openTab({ kind: "changes", title: "变更", mobileParentTabId: null }, scopeKey).tab;
+  const diffFromChanges = store.getState().openTab({ kind: "diff", path: "src/a.ts", section: "unstaged", mobileParentTabId: changesTab.id }, scopeKey).tab;
+  const fileFromChanges = store.getState().openTab({ kind: "file", path: "src/from-changes.ts", mobileParentTabId: changesTab.id }, scopeKey).tab;
+  assert.equal(readerStoreMod.resolveMobileReaderParentTab(true, diffFromChanges, store.getState().sessions[scopeKey].tabs)?.id, changesTab.id);
+  assert.equal(readerStoreMod.resolveMobileReaderParentTab(true, fileFromChanges, store.getState().sessions[scopeKey].tabs)?.id, changesTab.id);
+
+  const overlayH = await createMobileOverlayHarness();
+  try {
+    const fileFromChangesTree = overlayH.render("MobileReaderOverlay", {
+      open: true,
+      scopeKey,
+      activeTab: fileFromChanges,
+      parentListTab: changesTab,
+      onBack: () => {},
+      renderTab: () => null,
+      renderHtmlPreview: () => null,
+    });
+    const detailBackBtn = overlayH.findAll(fileFromChangesTree, n => n.type === "Button" && n.props?.className?.includes("session-tools-back"))[1];
+    assert.equal(detailBackBtn?.props?.["aria-label"], "返回变更列表", "从变更页右键打开文件时返回按钮须标为「返回变更列表」");
+  } finally {
+    overlayH.unmount();
+  }
+
+  // 6) fileA -> fileB -> fileA 复用防环保护，不形成死环
+  store.getState().setPanelOpen(false, scopeKey);
+  const cycleA = store.getState().openTab({ kind: "file", path: "src/cycle-a.ts", mobileParentTabId: null }, scopeKey).tab;
+  const cycleB = store.getState().openTab({ kind: "file", path: "src/cycle-b.ts", mobileParentTabId: cycleA.id }, scopeKey).tab;
+  const cycleAReused = store.getState().openTab({ kind: "file", path: "src/cycle-a.ts", mobileParentTabId: cycleB.id }, scopeKey).tab;
+  assert.equal(cycleAReused.mobileParentTabId, null, "cycleA 被 cycleB 反向跳回复用时须保留原来源，避免形成环");
+  assert.deepEqual(
+    resolveMobileReaderStack(true, cycleAReused, store.getState().sessions[scopeKey].tabs).map(t => t.id),
+    [cycleA.id],
+  );
+
+  // 7) 父标签已关闭时须退回会话页（null），不得误跳至其他残留列表标签
+  const subagentsTab = store.getState().openTab({ kind: "subagents", title: "子智能体", mobileParentTabId: null }, scopeKey).tab;
+  const subTab = store.getState().openTab({ kind: "subagent", threadId: "sub-origin-1", mobileParentTabId: subagentsTab.id }, scopeKey).tab;
+  const fileUnderSub = store.getState().openTab({ kind: "file", path: "src/under-sub.ts", mobileParentTabId: subTab.id }, scopeKey).tab;
+  assert.deepEqual(
+    resolveMobileReaderStack(true, fileUnderSub, store.getState().sessions[scopeKey].tabs).map(t => t.id),
+    [subagentsTab.id, subTab.id, fileUnderSub.id],
+    "从 subagents 列表进入 subagent 再进 file 须维持 3 层栈",
+  );
+  store.getState().closeTab(subTab.id, scopeKey);
+  assert.equal(
+    readerStoreMod.resolveMobileReaderParentTab(true, fileUnderSub, store.getState().sessions[scopeKey].tabs),
+    null,
+    "来源 subagent 标签已关闭时须回退会话页，不得误跳到残留 files 标签",
+  );
+
+  // 8) 残留 subagents / records 列表时，从会话直达 subagent / task（null）返回会话页
+  const recordsTab = store.getState().openTab({ kind: "records", title: "后台任务", mobileParentTabId: null }, scopeKey).tab;
+  const directSub = store.getState().openTab({ kind: "subagent", threadId: "sub-direct-1", mobileParentTabId: null }, scopeKey).tab;
+  const directTask = store.getState().openTab({ kind: "task", taskId: "task-direct-1", mobileParentTabId: null }, scopeKey).tab;
+  const tabsNow = store.getState().sessions[scopeKey].tabs;
+  assert.ok(tabsNow.some(t => t.id === subagentsTab.id) && tabsNow.some(t => t.id === recordsTab.id));
+  assert.equal(readerStoreMod.resolveMobileReaderParentTab(true, directSub, tabsNow), null);
+  assert.equal(readerStoreMod.resolveMobileReaderParentTab(true, directTask, tabsNow), null);
+
+  // 9) WorkspaceRootApp 会话直达入口源码守卫
+  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(rootSrc, /reader\.openFileTab\(readerIdentity,\s*path,\s*\{\s*line,\s*mobileParentTabId:\s*null\s*\}\)/, "会话正文文件直达须显式传 null");
+  assert.match(rootSrc, /reader\.openFileTab\(targetId,\s*path,\s*\{\s*mobileParentTabId:\s*null\s*\}\)/, "输入框 @file 直达须显式传 null");
+  assert.match(rootSrc, /singleInstance:\s*params\.isMobile,\s*mobileParentTabId:\s*null/, "会话引用 Diff 直达须显式传 null");
+  assert.match(rootSrc, /store\.openTab\(\{\s*kind,\s*title:\s*titleMap\[kind\],\s*mobileParentTabId:\s*null\s*\}/, "主导航打开一级工具列表须显式传 null");
+});

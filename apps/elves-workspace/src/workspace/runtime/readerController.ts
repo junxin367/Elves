@@ -2478,7 +2478,10 @@ class ReaderRuntimeController {
     };
   };
 
-  openFilesTab = (target: ReaderTargetIdentity, opts: { readonly path?: string; readonly query?: string } = {}): Promise<string | null> => {
+  openFilesTab = (
+    target: ReaderTargetIdentity,
+    opts: { readonly path?: string; readonly query?: string; readonly mobileParentTabId?: string | null } = {},
+  ): Promise<string | null> => {
     if (!this.disposed && !resolveScopeTarget(target)) {
       this.options.onNotice?.(FILES_UNAVAILABLE_MESSAGE, false);
       return Promise.resolve(null);
@@ -2486,7 +2489,12 @@ class ReaderRuntimeController {
     this.mobileOverlay.advanceEpoch();
     return this.openScopedTab(
       target,
-      { kind: "files", path: opts.path, filterQuery: opts.query ?? "" },
+      {
+        kind: "files",
+        path: opts.path,
+        filterQuery: opts.query ?? "",
+        ...(opts.mobileParentTabId !== undefined ? { mobileParentTabId: opts.mobileParentTabId } : {}),
+      },
       (_r, tabId) => this.loadDirectory(target, tabId, opts.path ?? "", { query: opts.query }),
       { includeSourceThread: true },
     );
@@ -2791,8 +2799,10 @@ class ReaderRuntimeController {
       readonly window?: ReaderFileWindowRequest;
       readonly format?: ReaderFileFormatRequest;
       readonly preferSource?: boolean;
+      readonly mobileParentTabId?: string | null;
     } = {},
   ): Promise<string | null> => {
+    const mobileParentPatch = opts.mobileParentTabId !== undefined ? { mobileParentTabId: opts.mobileParentTabId } : {};
     if (!this.disposed && path && !resolveScopeTarget(target)) {
       this.options.onNotice?.(FILES_UNAVAILABLE_MESSAGE, false);
       return null;
@@ -2815,7 +2825,7 @@ class ReaderRuntimeController {
       if (existingTab?.preferredSourceMode === true) {
         return this.openScopedTab(
           target,
-          { kind: "file", path, line: opts.line ?? null, defaultViewMode: "preview" },
+          { kind: "file", path, line: opts.line ?? null, defaultViewMode: "preview", ...mobileParentPatch },
           (_r, tabId) => this.loadFile(target, tabId, path, { window: opts.window, format: opts.format }),
           { includeSourceThread: true, guard: Boolean(path) },
         );
@@ -2830,6 +2840,7 @@ class ReaderRuntimeController {
           path,
           line: null,
           defaultViewMode: "preview",
+          ...mobileParentPatch,
         },
         resolved.scopeKey,
       );
@@ -2858,6 +2869,7 @@ class ReaderRuntimeController {
         line: opts.line ?? null,
         ...(opts.preferSource ? { viewMode: "source", preferredSourceMode: true } : {}),
         ...(allowHtmlPreview && isHtmlFilePath(path) ? { defaultViewMode: "preview" } : {}),
+        ...mobileParentPatch,
       },
       (_r, tabId) => this.loadFile(target, tabId, path, { window: opts.window, format: opts.format }),
       { includeSourceThread: true, guard: Boolean(path) },
@@ -3142,8 +3154,10 @@ class ReaderRuntimeController {
       readonly fresh?: boolean;
       readonly snapshot?: unknown;
       readonly singleInstance?: boolean;
+      readonly mobileParentTabId?: string | null;
     } = {},
   ): Promise<boolean> => {
+    const mobileParentPatch = opts.mobileParentTabId !== undefined ? { mobileParentTabId: opts.mobileParentTabId } : {};
     this.lastOpenChangeOutcome = "missing";
     const resolved = resolveScopeTarget(target);
     if (!resolved || this.disposed || !change.path) return false;
@@ -3196,6 +3210,7 @@ class ReaderRuntimeController {
           line: opts.line ?? null,
           loadState: "loading",
           errorMessage: null,
+          ...mobileParentPatch,
         },
         resolved.scopeKey,
       );
@@ -3342,6 +3357,7 @@ class ReaderRuntimeController {
               line: opts.line ?? null,
               loadState: "loading",
               errorMessage: null,
+              ...mobileParentPatch,
             },
             resolved.scopeKey,
           );
@@ -3400,11 +3416,18 @@ class ReaderRuntimeController {
   openDiffTab = (
     target: ReaderTargetIdentity,
     change: ReaderDiffTarget,
-    opts: { readonly line?: number | null; readonly fresh?: boolean } = {},
+    opts: { readonly line?: number | null; readonly fresh?: boolean; readonly mobileParentTabId?: string | null } = {},
   ): Promise<string | null> =>
     this.openScopedTab(
       target,
-      { kind: "diff", path: change.path, section: change.section, repository: change.repository, line: opts.line ?? null },
+      {
+        kind: "diff",
+        path: change.path,
+        section: change.section,
+        repository: change.repository,
+        line: opts.line ?? null,
+        ...(opts.mobileParentTabId !== undefined ? { mobileParentTabId: opts.mobileParentTabId } : {}),
+      },
       (_r, tabId) => this.loadDiff(target, tabId, change, { fresh: opts.fresh }),
       { includeSourceThread: true, guard: Boolean(change.path) },
     );

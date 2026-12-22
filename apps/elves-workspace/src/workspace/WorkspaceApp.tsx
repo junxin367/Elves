@@ -938,10 +938,12 @@ export function WorkspaceApp({
   }, [activeScopeKey, isDesktopReaderMode, reader?.launcherCapabilities, readerStoreHook]);
 
   // 挂载壳层全局输入仲裁（G-1～G-6 / W-15 / W-19 / UI-008 / 独立窗口标题同步 / F5 拦截 / Ctrl+Alt+S 新建侧边）
+  // 切进设置页时会刻意保留 mobileDrawerOpen 以避免滑入与返回会话期间露出正文，
+  // 因此仅在会话页激活时才把移动侧栏抽屉视作可被全局返回键关闭的打开状态。
   useShellGlobalInput({
     ...globalInputHooks,
     isSessionsRoute: isSessionsActive,
-    mobileSidebarOpen: useSidebarDrawer && mobileDrawerOpen,
+    mobileSidebarOpen: isSessionsActive && useSidebarDrawer && mobileDrawerOpen,
     closeMobileSidebar: closeMobileDrawer,
     canReturnToSessions: globalInputHooks?.canReturnToSessions ?? !isSessionsActive,
     returnToSessions:

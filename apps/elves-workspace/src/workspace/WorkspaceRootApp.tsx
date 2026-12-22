@@ -1579,7 +1579,7 @@ export async function openWorkspaceQuoteChangeLink(params: {
     readonly openChange: (
       target: { readonly scopeKey?: string; readonly threadId?: string | null; readonly projectId?: string | null; readonly sourceProjectId?: string | null },
       change: { readonly path: string; readonly section: "staged" | "unstaged" | "untracked"; readonly repository?: string },
-      opts?: { readonly line?: number | null; readonly singleInstance?: boolean },
+      opts?: { readonly line?: number | null; readonly singleInstance?: boolean; readonly mobileParentTabId?: string | null },
     ) => Promise<boolean>;
     readonly getLastOpenChangeOutcome?: () => "opened" | "missing" | "aborted";
   };
@@ -1600,7 +1600,7 @@ export async function openWorkspaceQuoteChangeLink(params: {
   const opened = await params.reader.openChange(
     targetIdentity,
     { path: params.path, section, ...(params.options?.repository ? { repository: params.options.repository } : {}) },
-    { line: params.options?.line ?? null, singleInstance: params.isMobile },
+    { line: params.options?.line ?? null, singleInstance: params.isMobile, mobileParentTabId: null },
   );
   // 退场/并发切换主动中止本次 openChange 时返回 true，防止 locateQuoteTarget 误把用户返回当成变更消失而降级重开文件页。
   if (!opened && params.reader.getLastOpenChangeOutcome?.() === "aborted") return true;
@@ -5438,7 +5438,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     transport,
     reader,
     onOpenFile: (path, line) => {
-      if (hasReaderTarget && activeScopeKey) void reader.openFileTab(readerIdentity, path, { line });
+      if (hasReaderTarget && activeScopeKey) void reader.openFileTab(readerIdentity, path, { line, mobileParentTabId: null });
     },
     onOpenIndependentWindow: independentWindowAvailable({ isDesktopClient })
       ? path => {
@@ -5503,7 +5503,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       if (!activeScopeKey) return;
       const store = useReaderStore.getState();
       const titleMap = { changes: "变更", files: "打开文件", records: "后台任务", subagents: "子智能体" } as const;
-      store.openTab({ kind, title: titleMap[kind] }, activeScopeKey);
+      store.openTab({ kind, title: titleMap[kind], mobileParentTabId: null }, activeScopeKey);
       store.setPanelOpen(true, activeScopeKey);
     },
     [activeScopeKey],
@@ -5843,6 +5843,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           kind: "subagent",
           threadId: targetId,
           title: agent.name || agent.title || "子智能体",
+          mobileParentTabId: null,
           subagentData: {
             threadId: targetId,
             name: agent.name || agent.title,
@@ -5897,7 +5898,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     (task: ReaderBackgroundTaskItem) => {
       if (!activeScopeKey) return;
       const store = useReaderStore.getState();
-      store.openTab({ kind: "task", taskId: task.id, title: "任务详情", taskDetailData: task }, activeScopeKey);
+      store.openTab({ kind: "task", taskId: task.id, title: "任务详情", taskDetailData: task, mobileParentTabId: null }, activeScopeKey);
       store.setPanelOpen(true, activeScopeKey);
     },
     [activeScopeKey],
@@ -7610,8 +7611,8 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           onOpenFileMention: (path, opts) => {
             const targetId = opts?.projectId ? { scopeKey: `new:${opts.projectId}`, projectId: opts.projectId } : readerIdentity;
             if (!targetId.scopeKey) return;
-            if (opts?.isDir) void reader.openFilesTab(targetId, { path });
-            else void reader.openFileTab(targetId, path);
+            if (opts?.isDir) void reader.openFilesTab(targetId, { path, mobileParentTabId: null });
+            else void reader.openFileTab(targetId, path, { mobileParentTabId: null });
           },
           // 按 6072e9be6 恢复（LP-0266 / LP-0622）：按所属轮次精准重读并校验 threadId/selectionEpoch/authEpoch/deviceId，并透传 mediaReadVersion 触发版本推进自动重载。
           ...({ mediaReadVersion: mainMediaReadVersion } as Record<string, unknown>),
@@ -8150,7 +8151,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           // 按 6072e9be6 恢复（LP-0653）：等待 reader.openFileTab 完成并核验文件确实加载成功，失败时抛出错误让 locateQuoteTarget 弹出对应中文失败提示。
           onOpenFileLink: async (path, line) => {
             if (!hasReaderTarget || !activeScopeKey) throw new Error("");
-            const tabId = await reader.openFileTab(readerIdentity, path, { line });
+            const tabId = await reader.openFileTab(readerIdentity, path, { line, mobileParentTabId: null });
             if (!tabId) throw new Error("");
             const tab = useReaderStore.getState().sessions[activeScopeKey]?.tabs.find(t => t.id === tabId);
             if (!tab || tab.loadState === "error" || (tab.kind === "file" && !tab.fileData)) {

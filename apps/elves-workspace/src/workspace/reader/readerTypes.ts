@@ -489,6 +489,8 @@ export interface ReaderTab {
   sourceThreadId?: string;
   /** 归属来源项目 ID（跨项目 @file 引用或独立项目作用域绑定，绝不误借主会话项目） */
   sourceProjectId?: string;
+  /** 手机端整页返回路径记忆：null 表示从会话页直达（返回会话），string 表示来源标签 ID，undefined 仅兼容未走 openTab 的旧合成对象 */
+  mobileParentTabId?: string | null;
   /** 侧边会话 / 子智能体目标线程 ID（side / subagent） */
   threadId?: string;
   /** 新建侧边会话请求 ID（side-creation） */
@@ -564,6 +566,7 @@ export interface OpenReaderTabInput {
   title?: string;
   sourceThreadId?: string;
   sourceProjectId?: string;
+  mobileParentTabId?: string | null;
   threadId?: string;
   requestId?: string;
   taskId?: string;
@@ -612,6 +615,7 @@ export type ReaderTabPatch = Partial<
     | "title"
     | "sourceThreadId"
     | "sourceProjectId"
+    | "mobileParentTabId"
     | "line"
     | "scrollTop"
     | "viewMode"

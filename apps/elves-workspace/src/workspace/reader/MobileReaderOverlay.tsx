@@ -136,14 +136,31 @@ function MobileReaderScreenPane({
   const branchTitle = branchLabel ? (branchInfo?.branch === branchLabel ? `当前分支：${branchLabel}` : branchLabel) : "";
   // 按 6072e9be6 恢复（LP-0774 / LP-0330 / LP-0681）：旧位置 assets/harness/session-tools/changes-pages.js:89-96,123-130、
   // assets/harness/features/session/related.js:180-185 与 scripts/conversation-pane-parity-subagents.test.mjs:963-970，
-  // 区分返回会话、返回主会话与返回列表无障碍名称：单层直达子智能体/侧边整页返回「返回主会话」，双层从子智能体列表进入返回「返回子智能体列表」，
-  // H3 子智能体详情打开文件时返回按钮回退到子智能体会话而不误标「返回文件列表」。
-  const backAriaLabel =
-    layer === "detail" && parentTabKind === "subagent"
-      ? "返回会话"
-      : layer === "list" && (activeTab?.kind === "subagent" || activeTab?.kind === "side")
-        ? "返回主会话"
-        : resolveMobileReaderBackLabel(layer, activeTab?.kind);
+  // 按真实父层类型输出返回无障碍名称（例如从变更页右键打开文件返回「返回变更列表」，从子智能体打开文件返回「返回会话」）。
+  const backAriaLabel = (() => {
+    if (layer === "detail" && parentTabKind) {
+      switch (parentTabKind) {
+        case "files":
+          return "返回文件列表";
+        case "changes":
+          return "返回变更列表";
+        case "subagents":
+          return "返回子智能体列表";
+        case "records":
+          return "返回后台任务列表";
+        case "subagent":
+        case "side":
+          return "返回会话";
+        case "file":
+        case "html-preview":
+          return "返回";
+      }
+    }
+    if (layer === "list" && (activeTab?.kind === "subagent" || activeTab?.kind === "side")) {
+      return "返回主会话";
+    }
+    return resolveMobileReaderBackLabel(layer, activeTab?.kind);
+  })();
   // 按 6072e9be6 恢复（LP-0191）：子智能体与侧边会话整页由内部 ConversationPane 独立承载 QuoteSelectionToolbar，外层不重复挂载第二个 dock。
   const quoteToolbarEnabled =
     open && !suspended && activeTab?.kind !== "subagent" && activeTab?.kind !== "side" && Boolean(onQuoteSelection || collectedQuoteCount > 0);

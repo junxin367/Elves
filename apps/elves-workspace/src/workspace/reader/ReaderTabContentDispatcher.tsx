@@ -107,12 +107,20 @@ export interface ReaderTabContentDispatcherProps {
     scopeKey: string,
     path: string,
     line?: number | null,
-    source?: { sourceThreadId?: string; sourceProjectId?: string; preferSource?: boolean },
+    source?: { sourceThreadId?: string; sourceProjectId?: string; preferSource?: boolean; mobileParentTabId?: string | null },
   ) => void;
-  readonly onOpenHtmlPreview: (scopeKey: string, path: string, source?: { sourceThreadId?: string; sourceProjectId?: string }) => void;
-  readonly onOpenDiff: (scopeKey: string, entry: ReaderChangeEntry, source?: { sourceThreadId?: string; sourceProjectId?: string }) => void;
-  readonly onOpenSubagent: (scopeKey: string, agent: ReaderSubagentItem) => void;
-  readonly onOpenTask: (scopeKey: string, task: ReaderBackgroundTaskItem) => void;
+  readonly onOpenHtmlPreview: (
+    scopeKey: string,
+    path: string,
+    source?: { sourceThreadId?: string; sourceProjectId?: string; mobileParentTabId?: string | null },
+  ) => void;
+  readonly onOpenDiff: (
+    scopeKey: string,
+    entry: ReaderChangeEntry,
+    source?: { sourceThreadId?: string; sourceProjectId?: string; mobileParentTabId?: string | null },
+  ) => void;
+  readonly onOpenSubagent: (scopeKey: string, agent: ReaderSubagentItem, mobileParentTabId?: string | null) => void;
+  readonly onOpenTask: (scopeKey: string, task: ReaderBackgroundTaskItem, mobileParentTabId?: string | null) => void;
   readonly onLauncherAction: (scopeKey: string, launcherTabId: string, action: LauncherActionId) => void;
   readonly onToggleDir: (scopeKey: string, tab: ReaderTab, dirPath: string) => void;
   readonly onItemContextMenu: (event: MouseEvent<HTMLElement>, target: ReaderFileContextTarget) => void;
@@ -207,9 +215,9 @@ export function ReaderTabContentDispatcher({
           peekCachedSearch={hasFilesLoader ? (query, opts) => peekWorkspaceProjectSearchCache(searchTarget, query, tab.filesMeta?.root, opts) : undefined}
           onToggleDir={dirPath => onToggleDir(scopeKey, tab, dirPath)}
           onOpenFile={(filePath, line, preferSource) =>
-            onOpenFile(scopeKey, filePath, line, { ...inheritedSource, ...(preferSource ? { preferSource: true } : {}) })
+            onOpenFile(scopeKey, filePath, line, { ...inheritedSource, mobileParentTabId: tab.id, ...(preferSource ? { preferSource: true } : {}) })
           }
-          onOpenHtmlPreview={filePath => onOpenHtmlPreview(scopeKey, filePath, inheritedSource)}
+          onOpenHtmlPreview={filePath => onOpenHtmlPreview(scopeKey, filePath, { ...inheritedSource, mobileParentTabId: tab.id })}
           onItemContextMenu={onItemContextMenu}
           onItemHoverPrefetch={onItemHoverPrefetch}
           onItemImmediatePrefetch={onItemImmediatePrefetch}
@@ -226,7 +234,7 @@ export function ReaderTabContentDispatcher({
           // 按 v0.1.3 基线还原（UIP-0346）：移动端由 MobileReaderOverlay 独立提供整页顶栏，透传 hideDetailHeader 避免双页头叠加。
           hideDetailHeader={hideDetailHeader}
           onFilterChange={query => store.getState().updateTab(tab.id, { filterQuery: query }, scopeKey)}
-          onOpenDiff={entry => onOpenDiff(scopeKey, entry, inheritedSource)}
+          onOpenDiff={entry => onOpenDiff(scopeKey, entry, { ...inheritedSource, mobileParentTabId: tab.id })}
           onItemContextMenu={onItemContextMenu}
           onItemHoverPrefetch={onItemHoverPrefetch}
           onItemImmediatePrefetch={onItemImmediatePrefetch}
@@ -253,8 +261,10 @@ export function ReaderTabContentDispatcher({
           onToggleLineNumbers={() => store.getState().updateTab(tab.id, { showLineNumbers: tab.showLineNumbers === false }, scopeKey)}
           onLoadTextWindow={hasFileLoader ? windowReq => onReloadTab(scopeKey, tab, { force: true, window: windowReq }) : undefined}
           onRequestFormat={hasFileLoader ? formatReq => onReloadTab(scopeKey, tab, { force: true, format: formatReq }) : undefined}
-          onOpenFileLink={(filePath, line) => onOpenFile(scopeKey, filePath, line, inheritedSource)}
-          onOpenHtmlPreview={allowHtmlPreview ? filePath => onOpenHtmlPreview(scopeKey, filePath, inheritedSource) : undefined}
+          onOpenFileLink={(filePath, line) => onOpenFile(scopeKey, filePath, line, { ...inheritedSource, mobileParentTabId: tab.id })}
+          onOpenHtmlPreview={
+            allowHtmlPreview ? filePath => onOpenHtmlPreview(scopeKey, filePath, { ...inheritedSource, mobileParentTabId: tab.id }) : undefined
+          }
           onOpenExternalHtml={onOpenExternalHtml ? filePath => onOpenExternalHtml(filePath) : undefined}
           onOpenInDefaultApp={onOpenInDefaultApp}
           onDownloadFile={onDownloadFile}
@@ -310,7 +320,7 @@ export function ReaderTabContentDispatcher({
           subagentsPending={launcherCapabilities?.subagentsPending}
           subagentsCapabilityUnknown={launcherCapabilities?.subagentsCapabilityUnknown}
           threadId={subagentsThreadId}
-          onOpenSubagent={agent => onOpenSubagent(scopeKey, agent)}
+          onOpenSubagent={agent => onOpenSubagent(scopeKey, agent, tab.id)}
           onRefresh={hasSubagentsLoader ? () => onReloadTab(scopeKey, tab, { force: true }) : undefined}
         />
       );
@@ -324,7 +334,7 @@ export function ReaderTabContentDispatcher({
           // 按 6072e9be6 恢复（LP-0798）：旧位置 assets/harness/task-views.js:594-642,663-670，透传 connected 与 visible 驱动断线提示与行点击 owned 守卫。
           connected={connected}
           visible={visible}
-          onOpenTask={task => onOpenTask(scopeKey, task)}
+          onOpenTask={task => onOpenTask(scopeKey, task, tab.id)}
           onRefresh={hasTaskRecordsLoader ? () => onReloadTab(scopeKey, tab, { force: true }) : undefined}
         />
       );
@@ -349,7 +359,7 @@ export function ReaderTabContentDispatcher({
           scopeKey={scopeKey}
           visible={visible}
           onOpenFile={(filePath, line, sourceProjectId) =>
-            onOpenFile(scopeKey, filePath, line, sourceProjectId ? { sourceProjectId } : { sourceThreadId: tab.threadId })
+            onOpenFile(scopeKey, filePath, line, { ...(sourceProjectId ? { sourceProjectId } : { sourceThreadId: tab.threadId }), mobileParentTabId: tab.id })
           }
           renderSideSession={renderSideSession}
           renderSubagent={renderSubagent}

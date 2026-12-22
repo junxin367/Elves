@@ -6425,3 +6425,142 @@ test("SettingsPromptDialog 对齐基线 6072e9be6：700px 宽度、透明底栏�
   );
   assert.match(dlgSrc, /<details className="mt-2 text-\[0\.85714rem\]">/, "默认模板折叠区须对齐基线无外框布局");
 });
+
+test("SettingsPage 返回键仲裁：后台 hidden/inert 工作区与侧栏裸 listbox 不拦截 elves-native-back 与 Escape，真实可见浮层仍拦截", async () => {
+  const origWindow = globalThis.window;
+  const origDocument = globalThis.document;
+  const origUseOverlayStore = globalThis.useOverlayStore;
+  const winListeners = new Map();
+  let queryNodes = [];
+  const lastSelectors = [];
+
+  const mockWindow = {
+    matchMedia: () => ({ matches: false }),
+    addEventListener(type, fn) {
+      let set = winListeners.get(type);
+      if (!set) {
+        set = new Set();
+        winListeners.set(type, set);
+      }
+      set.add(fn);
+    },
+    removeEventListener(type, fn) {
+      winListeners.get(type)?.delete(fn);
+    },
+  };
+  const mockDocument = {
+    activeElement: null,
+    querySelector: () => null,
+    querySelectorAll(selector) {
+      lastSelectors.push(selector);
+      return queryNodes;
+    },
+  };
+
+  globalThis.window = mockWindow;
+  globalThis.document = mockDocument;
+  const dispatchCaptured = (type, extra = {}) => {
+    const event = {
+      type,
+      defaultPrevented: false,
+      isComposing: false,
+      stopped: false,
+      preventDefault() {
+        this.defaultPrevented = true;
+      },
+      stopImmediatePropagation() {
+        this.stopped = true;
+      },
+      ...extra,
+    };
+    for (const fn of [...(winListeners.get(type) ?? [])]) {
+      fn(event);
+    }
+    return event;
+  };
+
+  const makeEl = ({ selectorHits = [], closestHit = null } = {}) => ({
+    selectorHits,
+    closest(sel) {
+      return closestHit && sel.includes(closestHit) ? {} : null;
+    },
+  });
+
+  const globals = {
+    ...createSettingsPageHarnessGlobals(navMod),
+    useOverlayStore: {
+      getState: () => ({ hasOpenOverlay: () => false }),
+    },
+  };
+  const settingsHarness = await createNodeTsxHarness("apps/elves-workspace/src/pages/settings/SettingsPage.tsx", globals);
+  let backCalls = 0;
+  try {
+    const mockBridge = {
+      platform: { isAndroidContainer: true, isConnected: () => true, readOnly: () => false, authorizationScope: () => "scope-back", capabilities: {} },
+      sharedSettings: { getSnapshot: () => ({ epoch: "e1", settings: {} }), subscribe: () => () => {} },
+      hostActions: {},
+    };
+    const mockAdapters = {
+      instance: {
+        readInstanceSettings: async () => ({}),
+        readEnvironments: async () => ({ environments: [], types: [], instances: [] }),
+      },
+      config: { readPermissions: async () => ({}), readInstructions: async () => ({}), handleSharedSettingsChange: () => {} },
+      extension: { preloadMcpMatrix: async () => {}, preloadSkillsMatrix: async () => {} },
+      shared: { readConversationNamingDefaults: async () => ({}) },
+    };
+    settingsHarness.render(settingsHarness.mod.SettingsPage, {
+      initialPage: "general",
+      mobileOverlay: true,
+      runtimeBridge: mockBridge,
+      adapters: mockAdapters,
+      onBack: () => {
+        backCalls += 1;
+      },
+    });
+    assert.ok((winListeners.get("elves-native-back")?.size ?? 0) > 0, "SettingsPage 须在 window 捕获阶段监听 elves-native-back");
+
+    // 1) 后台 [hidden]/[inert]/[aria-hidden="true"] 祖先内的元素不拦截返回键
+    queryNodes = [makeEl({ closestHit: "[hidden]" }), makeEl({ closestHit: "[inert]" }), makeEl({ closestHit: '[aria-hidden="true"]' })];
+    const backEv1 = dispatchCaptured("elves-native-back");
+    assert.equal(backEv1.defaultPrevented, true, "后台 hidden/inert/aria-hidden 元素不得拦截 elves-native-back");
+    assert.equal(backEv1.stopped, true);
+    assert.equal(backCalls, 1, "首次按返回键须立即触发 onBack");
+    assert.ok(lastSelectors.length > 0, "hasActiveDomOverlay 须使用 querySelectorAll 查询候选浮层");
+    assert.doesNotMatch(lastSelectors[0], /(?:^|,\s*)\[role="listbox"\]/, "选择器不得直接匹配常驻侧栏裸 [role='listbox']");
+    assert.match(lastSelectors[0], /\[data-base-ui-portal\] \[role="listbox"\]/, "选择器须继续匹配 Portal 内的下拉 listbox");
+    assert.match(lastSelectors[0], /\.elves-menu-popup \[role="listbox"\]/, "选择器须继续匹配 .elves-menu-popup 内的下拉 listbox");
+
+    // 2) 桌面端 Escape 同样不被后台隐藏/inert 工作区拦截
+    const escEv1 = dispatchCaptured("keydown", { key: "Escape" });
+    assert.equal(escEv1.defaultPrevented, true, "后台 hidden/inert 元素不得拦截 Escape");
+    assert.equal(backCalls, 2);
+
+    // 3) 真实可见浮层仍拦截返回键与 Escape
+    queryNodes = [makeEl({ closestHit: null })];
+    const backEv2 = dispatchCaptured("elves-native-back");
+    assert.equal(backEv2.defaultPrevented, false, "真实可见浮层打开时 elves-native-back 须礼让浮层");
+    const escEv2 = dispatchCaptured("keydown", { key: "Escape" });
+    assert.equal(escEv2.defaultPrevented, false, "真实可见浮层打开时 Escape 须礼让浮层");
+    assert.equal(backCalls, 2);
+
+    // 4) WorkspaceApp 仅在会话页激活时向 useShellGlobalInput 传入 mobileSidebarOpen，且切进设置页仍保留 mobileDrawerOpen
+    const workspaceAppSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceApp.tsx"), "utf8");
+    assert.match(
+      workspaceAppSrc,
+      /mobileSidebarOpen:\s*isSessionsActive\s*&&\s*useSidebarDrawer\s*&&\s*mobileDrawerOpen/,
+      "WorkspaceApp 传入 useShellGlobalInput 的 mobileSidebarOpen 须限定 isSessionsActive",
+    );
+    assert.match(
+      workspaceAppSrc,
+      /if\s*\(\s*resolved\s*!==\s*"settings"\s*&&\s*resolved\s*!==\s*"sessions"\s*\)\s*\{\s*setMobileDrawerOpen\(false\);\s*\}/,
+      "切进设置页时仍须保留 mobileDrawerOpen，避免滑入及返回会话期间露出正文",
+    );
+  } finally {
+    settingsHarness.unmount();
+    globalThis.window = origWindow;
+    globalThis.document = origDocument;
+    if (origUseOverlayStore === undefined) delete globalThis.useOverlayStore;
+    else globalThis.useOverlayStore = origUseOverlayStore;
+  }
+});

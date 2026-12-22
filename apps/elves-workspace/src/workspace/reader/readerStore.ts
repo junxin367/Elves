@@ -865,6 +865,12 @@ const MOBILE_READER_PARENT_BY_KIND: Partial<Record<ReaderTab["kind"], ReaderTab[
 // 手机端子智能体详情内打开文件时优先回溯到来源 subagent 详情（再逐级退回挂起的 subagents 列表），避免丢失挂起返回栈。
 export function resolveMobileReaderParentTab(effectiveIsMobile: boolean, activeTab: ReaderTab | null, sessionTabs: ReadonlyArray<ReaderTab>): ReaderTab | null {
   if (!effectiveIsMobile || !activeTab) return null;
+  // 用户要求：手机端按实际打开来源返回上一页——从会话直达（null）直接回会话，
+  // 从文件/变更/子智能体/任务等页面进入（string）只回溯对应来源标签；仅未走 openTab 的旧合成对象（undefined）保留静态回退。
+  if (activeTab.mobileParentTabId !== undefined) {
+    if (activeTab.mobileParentTabId === null) return null;
+    return sessionTabs.find(item => item.id === activeTab.mobileParentTabId && item.id !== activeTab.id) ?? null;
+  }
   if ((activeTab.kind === "file" || activeTab.kind === "html-preview") && activeTab.sourceThreadId) {
     const sourceSubagent = sessionTabs.find(item => item.kind === "subagent" && item.threadId === activeTab.sourceThreadId && item.id !== activeTab.id);
     if (sourceSubagent) return sourceSubagent;
