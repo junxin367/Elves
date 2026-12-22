@@ -83,6 +83,11 @@ export function usePromptContextMenuPasteBinding(params: {
   readonly skills: NonNullable<PromptComposerProps["skills"]>;
   readonly fileMentions: NonNullable<PromptComposerProps["fileMentions"]>;
   readonly inlineQuotes: NonNullable<PromptComposerProps["inlineQuotes"]>;
+  readonly allowGoalBadge?: boolean;
+  readonly allowScheduledBadge?: boolean;
+  readonly hasTopQuotes?: boolean;
+  readonly onSetGoalMode?: (next: boolean) => void;
+  readonly onSetScheduledAt?: (ms: number | null) => void;
   readonly slashItems: NonNullable<PromptComposerProps["slashItems"]>;
   readonly onSelectSkillItem?: PromptComposerProps["onSelectSkillItem"];
   readonly onSelectFileMentionItem?: PromptComposerProps["onSelectFileMentionItem"];
@@ -132,8 +137,13 @@ export function usePromptContextMenuPasteBinding(params: {
           existingSkills: cur.skills,
           existingFileMentions: cur.fileMentions,
           existingInlineQuotes: cur.inlineQuotes,
+          allowGoalBadge: cur.allowGoalBadge !== false,
+          allowScheduledBadge: cur.allowScheduledBadge !== false,
+          hasTopQuotes: cur.hasTopQuotes === true,
           onSelectSkillItem: cur.onSelectSkillItem,
           onSelectFileMentionItem: cur.onSelectFileMentionItem,
+          onSetGoalMode: cur.onSetGoalMode,
+          onSetScheduledAt: cur.onSetScheduledAt,
           onNotice: cur.onNotice,
         });
       },
@@ -524,6 +534,9 @@ export function usePromptComposerEditorRuntime(params: {
   readonly currentDocSignature: string;
   readonly isPromptDisabled: boolean;
   readonly compactForDock: boolean;
+  readonly allowGoalBadge?: boolean;
+  readonly allowScheduledBadge?: boolean;
+  readonly hasTopQuotes?: boolean;
   readonly sendControls: PromptComposerSendControls;
   readonly handlers: ReturnType<typeof usePromptComposerHandlers>;
   readonly effectiveOnNotice?: (message: string, isError?: boolean) => void;
@@ -542,6 +555,9 @@ export function usePromptComposerEditorRuntime(params: {
     currentDocSignature,
     isPromptDisabled,
     compactForDock,
+    allowGoalBadge,
+    allowScheduledBadge,
+    hasTopQuotes,
     sendControls,
     handlers,
     effectiveOnNotice,
@@ -647,6 +663,14 @@ export function usePromptComposerEditorRuntime(params: {
     skills,
     fileMentions,
     inlineQuotes,
+    allowGoalBadge,
+    allowScheduledBadge,
+    hasTopQuotes,
+    onSetGoalMode: next => {
+      if (!next) props.onClearGoalMode?.();
+      else if (!props.goalMode) props.onToggleGoalMode?.();
+    },
+    onSetScheduledAt: props.onSetScheduledAt,
     slashItems: props.slashItems ?? [],
     onSelectSkillItem: props.onSelectSkillItem,
     onSelectFileMentionItem: props.onSelectFileMentionItem,

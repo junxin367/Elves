@@ -1750,6 +1750,62 @@ test("LP-0076：hydrateWithdrawnOrdinaryDraft 还原无 kind 的 raw.images 为 
   assert.equal(extraDraft.attachments[0].kind, "image", "raw.images 无 staged 时还原为 image 而非 file");
   assert.equal(extraDraft.attachments[1].kind, "video", "raw.videos 须还原为 video 并保留 staged");
   assert.equal(extraDraft.attachments[1].staged.id, "33333333-3333-4333-8333-333333333333");
+
+  // 嵌套 draft.composerDraft（Rust restage_queued_draft 实际返回结构）：须无损还原 fileMentions / inlineQuotes / skills / quotes
+  const nestedRestored = hydrateWithdrawnOrdinaryDraft({
+    prompt: "@python/sc-video-engine/temp/eval-arch/step2-compare.html 增加素材轨道让我可以看看选择了哪些素材，时长是多少",
+    skills: [],
+    composerDraft: {
+      text: " 增加素材轨道让我可以看看选择了哪些素材，时长是多少",
+      skills: [],
+      fileMentions: [
+        {
+          path: "python/sc-video-engine/temp/eval-arch/step2-compare.html",
+          name: "step2-compare.html",
+          isDir: false,
+          _offset: 0,
+          _order: 0,
+        },
+      ],
+    },
+  });
+  assert.equal(nestedRestored.text, " 增加素材轨道让我可以看看选择了哪些素材，时长是多少");
+  assert.equal(nestedRestored.fileMentions.length, 1);
+  assert.equal(nestedRestored.fileMentions[0].path, "python/sc-video-engine/temp/eval-arch/step2-compare.html");
+  assert.equal(nestedRestored.fileMentions[0]._offset, 0);
+
+  const nestedWithQuotes = hydrateWithdrawnOrdinaryDraft({
+    prompt: "/review @src/a.ts 「关键结论」 请核对",
+    skills: [],
+    quotes: [{ id: "tq-1", kind: "file", path: "README.md", text: "说明" }],
+    composerDraft: {
+      text: "   请核对",
+      skills: [{ name: "review", path: "antigravity-skill:review", _offset: 0, _order: 0 }],
+      fileMentions: [{ path: "src/a.ts", name: "a.ts", isDir: false, _offset: 1, _order: 1 }],
+      inlineQuotes: [{ id: "iq-1", kind: "message", text: "关键结论", sourceMessageId: "m-1", _offset: 2, _order: 2 }],
+      quotes: [{ id: "tq-1", kind: "file", path: "README.md", text: "说明" }],
+    },
+  });
+  assert.equal(nestedWithQuotes.skills.length, 1);
+  assert.equal(nestedWithQuotes.skills[0].name, "review");
+  assert.equal(nestedWithQuotes.fileMentions.length, 1);
+  assert.equal(nestedWithQuotes.inlineQuotes.length, 1);
+  assert.equal(nestedWithQuotes.inlineQuotes[0].id, "iq-1");
+  assert.equal(nestedWithQuotes.inlineQuotes[0]._offset, 2);
+  assert.equal(nestedWithQuotes.quotes.length, 1);
+
+  // prompt 与嵌套 composerDraft 不一致且无引用时拒绝盲信
+  const mismatchedNested = hydrateWithdrawnOrdinaryDraft({
+    prompt: "实际发送的正文",
+    skills: [],
+    composerDraft: {
+      text: "过期草稿",
+      skills: [],
+      fileMentions: [{ path: "src/stale.ts", name: "stale.ts", isDir: false, _offset: 0, _order: 0 }],
+    },
+  });
+  assert.equal(mismatchedNested.text, "实际发送的正文");
+  assert.equal(mismatchedNested.fileMentions.length, 0);
 });
 
 test("LP-0276：生产主路径 conversationController.manuallyUnlockCompaction 表驱动 5 分支（守卫、确认、取消、并发重验与 onUnlocked）", async () => {

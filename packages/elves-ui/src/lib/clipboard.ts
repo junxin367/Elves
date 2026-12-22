@@ -69,9 +69,8 @@ function escapeClipboardHtml(value: unknown): string {
 }
 
 function isCommandSkillPath(rawPath: string): boolean {
-  return String(rawPath ?? "")
-    .trim()
-    .startsWith("command:");
+  const path = String(rawPath ?? "").trim();
+  return path.startsWith("claude-skill:") || path.startsWith("antigravity-skill:");
 }
 
 function notifyClipboardCopied(): void {
@@ -216,13 +215,27 @@ export function serializeRichSkillSelection(range: Range | null | undefined): { 
   if (!range || range.collapsed || typeof range.cloneContents !== "function") return null;
   const fragment = range.cloneContents();
   const RICH_CHIP_SELECTOR =
-    ".inline-skill[data-skill-path], .message-skill[data-skill-path], .inline-file[data-file-mention-path], .message-file-mention[data-file-mention-path], .inline-quote[data-inline-quote-text], .message-inline-quote[data-inline-quote-text]";
-  const buildSkillHtml = (rawName: string, rawPath: string, label: string) =>
-    `<span class="inline-skill" data-elves-skill="1" data-skill-name="${escapeClipboardHtml(rawName)}" data-skill-path="${escapeClipboardHtml(rawPath)}" data-skill-display-name="${escapeClipboardHtml(label)}">${escapeClipboardHtml(label)}</span>`;
-  const buildFileMentionHtml = (path: string, isDir: boolean, displayText: string) => {
+    '.inline-skill[data-skill-path], .message-skill[data-skill-path], .inline-file[data-file-mention-path], .message-file-mention[data-file-mention-path], .inline-quote[data-inline-quote-text], .message-inline-quote[data-inline-quote-text], .inline-goal[data-elves-goal="1"], .inline-scheduled[data-elves-scheduled="1"][data-scheduled-at-ms]';
+  const buildGoalHtml = () => `<span class="inline-goal" data-elves-goal="1" contenteditable="false" aria-label="目标模式">目标</span>`;
+  const buildScheduledHtml = (sendAtMs: number, label: string) =>
+    `<span class="inline-scheduled" data-elves-scheduled="1" data-scheduled-at-ms="${sendAtMs}" contenteditable="false" role="button" aria-label="${escapeClipboardHtml(label)}">${escapeClipboardHtml(label)}</span>`;
+  const buildSkillHtml = (rawName: string, rawPath: string, label: string, backend = "") => {
+    const cmdBackend = rawPath.startsWith("claude-skill:")
+      ? "claude"
+      : rawPath.startsWith("antigravity-skill:")
+        ? "antigravity"
+        : backend === "claude" || backend === "antigravity"
+          ? backend
+          : "";
+    const backendAttr = cmdBackend ? ` data-skill-backend="${escapeClipboardHtml(cmdBackend)}"` : "";
+    return `<span class="inline-skill" data-elves-skill="1" data-skill-name="${escapeClipboardHtml(rawName)}" data-skill-path="${escapeClipboardHtml(rawPath)}" data-skill-display-name="${escapeClipboardHtml(label)}"${backendAttr}>${escapeClipboardHtml(label)}</span>`;
+  };
+  const buildFileMentionHtml = (path: string, isDir: boolean, displayText: string, meta?: { projectId?: string; unresolved?: boolean }) => {
     const token = formatClipboardFileMentionToken(path, isDir);
     const label = displayText || `${path.split("/").at(-1) || path}${isDir ? "/" : ""}`;
-    return `<span class="inline-file" data-elves-file-mention="1" data-file-mention-path="${escapeClipboardHtml(path)}" data-file-mention-dir="${isDir ? "true" : "false"}" data-file-mention-token="${escapeClipboardHtml(token)}">${escapeClipboardHtml(label)}</span>`;
+    const projectAttr = meta?.projectId ? ` data-file-mention-project-id="${escapeClipboardHtml(meta.projectId)}"` : "";
+    const unresolvedAttr = meta?.unresolved ? ` data-file-mention-unresolved="true"` : "";
+    return `<span class="inline-file" data-elves-file-mention="1" data-file-mention-path="${escapeClipboardHtml(path)}" data-file-mention-dir="${isDir ? "true" : "false"}"${projectAttr}${unresolvedAttr} data-file-mention-token="${escapeClipboardHtml(token)}">${escapeClipboardHtml(label)}</span>`;
   };
   const readInlineQuoteAttrs = (el: HTMLElement): InlineQuoteAttrs => {
     const text = String(el?.dataset?.inlineQuoteText || el?.getAttribute?.("data-inline-quote-text") || "").trim();
@@ -252,6 +265,17 @@ export function serializeRichSkillSelection(range: Range | null | undefined): { 
     const ancestorEl = ancestor?.nodeType === 1 ? (ancestor as Element) : ancestor?.parentElement;
     const host = ancestorEl?.closest?.(RICH_CHIP_SELECTOR) as HTMLElement | null;
     if (!host) return null;
+    if (host.getAttribute?.("data-elves-goal") === "1" || host.classList?.contains?.("inline-goal")) {
+      const selectedText = String(fragment?.textContent || range.toString?.() || "").trim();
+      if (!selectedText) return null;
+      return { plain: "", html: buildGoalHtml() };
+    }
+    if (host.getAttribute?.("data-elves-scheduled") === "1" || host.classList?.contains?.("inline-scheduled")) {
+      const sendAtMs = Number(host.dataset?.scheduledAtMs || host.getAttribute?.("data-scheduled-at-ms") || "");
+      const label = String(host.querySelector?.(".inline-skill-name")?.textContent || host.textContent || "").trim();
+      if (!Number.isSafeInteger(sendAtMs) || sendAtMs <= 0 || !label) return null;
+      return { plain: "", html: buildScheduledHtml(sendAtMs, label) };
+    }
     if (host.classList?.contains?.("inline-quote") || host.classList?.contains?.("message-inline-quote")) {
       const attrs = readInlineQuoteAttrs(host);
       const fullText = String(host.querySelector?.(".inline-quote-label")?.textContent || host.textContent || "").trim();
@@ -264,15 +288,18 @@ export function serializeRichSkillSelection(range: Range | null | undefined): { 
     if (host.classList?.contains?.("inline-file") || host.classList?.contains?.("message-file-mention")) {
       const parsed = parseClipboardFileMentionPath(host.dataset?.fileMentionPath || host.getAttribute?.("data-file-mention-path") || "");
       const isDir = host.dataset?.fileMentionDir === "true" || host.getAttribute?.("data-file-mention-dir") === "true" || parsed.isDirHint;
+      const projectId = String(host.dataset?.fileMentionProjectId || host.getAttribute?.("data-file-mention-project-id") || "").trim();
+      const unresolved = host.dataset?.fileMentionUnresolved === "true" || host.getAttribute?.("data-file-mention-unresolved") === "true";
       const fullText = String(host.querySelector?.(".inline-file-name")?.textContent || host.textContent || "").trim();
       const selectedText = String(fragment?.textContent || range.toString?.() || "").trim();
       if (!parsed.path || !selectedText) return null;
       const token = formatClipboardFileMentionToken(parsed.path, isDir);
       if (fullText && selectedText !== fullText && selectedText !== parsed.path && selectedText !== token) return null;
-      return { plain: token, html: buildFileMentionHtml(parsed.path, isDir, fullText || selectedText) };
+      return { plain: token, html: buildFileMentionHtml(parsed.path, isDir, fullText || selectedText, { projectId, unresolved }) };
     }
     const rawName = String(host.dataset?.skillName || host.getAttribute?.("data-skill-name") || "").trim();
     const rawPath = String(host.dataset?.skillPath || host.getAttribute?.("data-skill-path") || "").trim();
+    const rawBackend = String(host.dataset?.skillBackend || host.getAttribute?.("data-skill-backend") || "").trim();
     const attrDisplay = String(host.dataset?.skillDisplayName || host.getAttribute?.("data-skill-display-name") || "").trim();
     const fullText = String(host.querySelector?.(".inline-skill-name")?.textContent || host.textContent || "").trim();
     const selectedText = String(fragment?.textContent || range.toString?.() || "").trim();
@@ -281,7 +308,7 @@ export function serializeRichSkillSelection(range: Range | null | undefined): { 
     if (selectedText !== rawName && (!expectedDisplay || selectedText !== expectedDisplay)) return null;
     const label = attrDisplay || selectedText || rawName;
     const plainLabel = isCommandSkillPath(rawPath) ? `/${rawName}` : label;
-    return { plain: plainLabel, html: buildSkillHtml(rawName, rawPath, label) };
+    return { plain: plainLabel, html: buildSkillHtml(rawName, rawPath, label, rawBackend) };
   }
 
   let plain = "";
@@ -319,7 +346,26 @@ export function serializeRichSkillSelection(range: Range | null | undefined): { 
     const el = node as HTMLElement;
     if (el.hasAttribute?.("data-prompt-tail")) return;
     const cls = el.classList;
-    if (cls?.contains?.("inline-goal") || cls?.contains?.("inline-scheduled")) return;
+    if (cls?.contains?.("inline-goal") || cls?.contains?.("inline-scheduled")) {
+      // 用户要求（2026-12-22）：保留目标与定时发送标记到富文本剪贴板 HTML，纯文本输出仍为空以免污染正文。
+      if (el.getAttribute?.("data-elves-goal") === "1" || cls?.contains?.("inline-goal")) {
+        const visibleText = String(el.textContent || "").trim();
+        if (visibleText) {
+          hasCompleteRichChip = true;
+          html += buildGoalHtml();
+          hasContent = true;
+        }
+      } else {
+        const sendAtMs = Number(el.dataset?.scheduledAtMs || el.getAttribute?.("data-scheduled-at-ms") || "");
+        const label = String(el.querySelector?.(".inline-skill-name")?.textContent || el.textContent || "").trim();
+        if (Number.isSafeInteger(sendAtMs) && sendAtMs > 0 && label) {
+          hasCompleteRichChip = true;
+          html += buildScheduledHtml(sendAtMs, label);
+          hasContent = true;
+        }
+      }
+      return;
+    }
     if (cls?.contains?.("inline-quote") || cls?.contains?.("message-inline-quote")) {
       const attrs = readInlineQuoteAttrs(el);
       const visibleText = String(el.querySelector?.(".inline-quote-label")?.textContent || el.textContent || "").trim();
@@ -340,6 +386,8 @@ export function serializeRichSkillSelection(range: Range | null | undefined): { 
     if (cls?.contains?.("inline-file") || cls?.contains?.("message-file-mention")) {
       const parsed = parseClipboardFileMentionPath(el.dataset?.fileMentionPath || el.getAttribute?.("data-file-mention-path") || "");
       const isDir = el.dataset?.fileMentionDir === "true" || el.getAttribute?.("data-file-mention-dir") === "true" || parsed.isDirHint;
+      const projectId = String(el.dataset?.fileMentionProjectId || el.getAttribute?.("data-file-mention-project-id") || "").trim();
+      const unresolved = el.dataset?.fileMentionUnresolved === "true" || el.getAttribute?.("data-file-mention-unresolved") === "true";
       const visibleText = String(el.querySelector?.(".inline-file-name")?.textContent || el.textContent || "").trim();
       if (!visibleText) return;
       const expectedDisplay = String(el.dataset?.fileMentionDisplay || el.getAttribute?.("data-file-mention-display") || "").trim();
@@ -349,7 +397,7 @@ export function serializeRichSkillSelection(range: Range | null | undefined): { 
       if (!isPartial && parsed.path) {
         hasCompleteRichChip = true;
         plain += formatClipboardFileMentionToken(parsed.path, isDir);
-        html += buildFileMentionHtml(parsed.path, isDir, expectedDisplay || visibleText);
+        html += buildFileMentionHtml(parsed.path, isDir, expectedDisplay || visibleText, { projectId, unresolved });
       } else {
         plain += visibleText;
         html += escapeClipboardHtml(visibleText);
@@ -360,6 +408,7 @@ export function serializeRichSkillSelection(range: Range | null | undefined): { 
     if (cls?.contains?.("inline-skill") || cls?.contains?.("message-skill")) {
       const rawName = String(el.dataset?.skillName || el.getAttribute?.("data-skill-name") || "").trim();
       const rawPath = String(el.dataset?.skillPath || el.getAttribute?.("data-skill-path") || "").trim();
+      const rawBackend = String(el.dataset?.skillBackend || el.getAttribute?.("data-skill-backend") || "").trim();
       const attrDisplay = String(el.dataset?.skillDisplayName || el.getAttribute?.("data-skill-display-name") || "").trim();
       const visibleText = String(el.querySelector?.(".inline-skill-name")?.textContent || el.textContent || "").trim();
       // 跨节点拖选仅擦到标签前缘图标或偏移 0 时，cloneContents() 会生成空文字外壳，直接跳过以免凭空伪造完整 Skill。
@@ -370,7 +419,7 @@ export function serializeRichSkillSelection(range: Range | null | undefined): { 
       plain += !isPartial && isCommandSkillPath(rawPath) && rawName ? `/${rawName}` : label;
       if (!isPartial && rawName && rawPath) {
         hasCompleteRichChip = true;
-        html += buildSkillHtml(rawName, rawPath, label);
+        html += buildSkillHtml(rawName, rawPath, label, rawBackend);
       } else {
         html += escapeClipboardHtml(label);
       }

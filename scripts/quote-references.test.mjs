@@ -4853,6 +4853,153 @@ test("[LP-0119] ProseMirror 富文本编辑器单事务插入 Skill 原子节点
   assert.equal(pmApi.pmPosToPlainOffset(clipDoc, beforeChipPos), 3);
   assert.equal(pmApi.pmPosToPlainOffset(clipDoc, afterChipPos), 3);
 
+  // 1b) 用户要求（2026-12-22）：goalBadge / scheduledBadge 支持富文本复制粘贴还原（保留 data-elves-*，校验未来 24h 有效期与互斥）
+  const futureSchedMs = Date.now() + 2 * 3600_000;
+  const expiredSchedMs = Date.now() - 60_000;
+  const goalToDom = schema.nodes.goalBadge.spec.toDOM(goalNode);
+  assert.equal(goalToDom[1]["data-elves-goal"], "1");
+  const schedNodeFuture = schema.nodes.scheduledBadge.create({ sendAtMs: futureSchedMs });
+  const schedToDom = schema.nodes.scheduledBadge.spec.toDOM(schedNodeFuture);
+  assert.equal(schedToDom[1]["data-elves-scheduled"], "1");
+  assert.equal(schedToDom[1]["data-scheduled-at-ms"], String(futureSchedMs));
+  assert.deepEqual(schema.nodes.goalBadge.spec.parseDOM[0].getAttrs({ textContent: "目标" }), {});
+  assert.equal(schema.nodes.goalBadge.spec.parseDOM[0].getAttrs({ textContent: "  " }), false);
+  assert.deepEqual(
+    schema.nodes.scheduledBadge.spec.parseDOM[0].getAttrs({
+      textContent: "定时发送 · 今天 15:00",
+      getAttribute: k => (k === "data-scheduled-at-ms" ? String(futureSchedMs) : null),
+    }),
+    { sendAtMs: futureSchedMs },
+  );
+  assert.equal(
+    schema.nodes.scheduledBadge.spec.parseDOM[0].getAttrs({
+      textContent: "定时发送 · 今天 08:00",
+      getAttribute: k => (k === "data-scheduled-at-ms" ? String(expiredSchedMs) : null),
+    }),
+    false,
+    "已过期定时时间戳不得经 parseDOM 还原",
+  );
+
+  // 验证 serializePmRangeForClipboard 仅选中 goalBadge / scheduledBadge 时仍标记 plainOnly=false 并输出富文本 HTML
+  const origDoc = globalThis.document;
+  const origWin = globalThis.window;
+  globalThis.document = {
+    createElement(tag) {
+      const attrs = {};
+      const children = [];
+      return {
+        nodeType: 1,
+        tagName: tag.toUpperCase(),
+        attributes: attrs,
+        childNodes: children,
+        setAttribute(k, v) {
+          attrs[k] = String(v);
+        },
+        appendChild(node) {
+          if (node?.nodeType === 11) children.push(...node.childNodes);
+          else children.push(node);
+          return node;
+        },
+        append(...nodes) {
+          for (const node of nodes) {
+            if (node?.nodeType === 11) children.push(...node.childNodes);
+            else children.push(node);
+          }
+        },
+        get innerHTML() {
+          return children
+            .map(n =>
+              n.nodeType === 3
+                ? n.data
+                : `<${n.tagName.toLowerCase()}${Object.entries(n.attributes)
+                    .map(([k, v]) => ` ${k}="${v}"`)
+                    .join("")}>${n.innerHTML}</${n.tagName.toLowerCase()}>`,
+            )
+            .join("");
+        },
+      };
+    },
+    createDocumentFragment() {
+      const children = [];
+      return {
+        nodeType: 11,
+        childNodes: children,
+        appendChild(node) {
+          children.push(node);
+          return node;
+        },
+      };
+    },
+    createTextNode(text) {
+      return { nodeType: 3, data: String(text) };
+    },
+  };
+  globalThis.window = { document: globalThis.document };
+  try {
+    const goalOnlyDoc = pmApi.buildDocFromParts("", [], true, null);
+    const goalClip = pmApi.serializePmRangeForClipboard(goalOnlyDoc, 1, 2);
+    assert.equal(goalClip?.plainOnly, false, "仅选中 goalBadge 时须输出富文本剪贴板载荷");
+    assert.equal(goalClip?.plain, "", "goalBadge 纯文本仍须为空");
+    assert.match(goalClip?.html || "", /data-elves-goal="1"/);
+
+    const schedOnlyDoc = pmApi.buildDocFromParts(" 内容", [], false, futureSchedMs);
+    const schedClip = pmApi.serializePmRangeForClipboard(schedOnlyDoc, 1, 2);
+    assert.equal(schedClip?.plainOnly, false, "仅选中 scheduledBadge 时须输出富文本剪贴板载荷");
+    assert.equal(schedClip?.plain, "");
+    assert.match(schedClip?.html || "", new RegExp(`data-scheduled-at-ms="${futureSchedMs}"`));
+  } finally {
+    if (origDoc === undefined) delete globalThis.document;
+    else globalThis.document = origDoc;
+    if (origWin === undefined) delete globalThis.window;
+    else globalThis.window = origWin;
+  }
+
+  // 验证 parsePastedInlineMentionsFromHtml（带轻量 DOMParser）识别标记并忽略无 data-elves-* 的伪造 class
+  const origDomParser = globalThis.DOMParser;
+  globalThis.DOMParser = class {
+    parseFromString(html) {
+      const nodes = [];
+      const re = /<span([^>]*)>([^<]*)<\/span>|([^<]+)/g;
+      let m;
+      while ((m = re.exec(html))) {
+        if (m[3] !== undefined) {
+          nodes.push({ nodeType: 3, data: m[3] });
+          continue;
+        }
+        const attrStr = m[1] || "";
+        const attrs = {};
+        for (const am of attrStr.matchAll(/([\w-]+)="([^"]*)"/g)) attrs[am[1]] = am[2];
+        const clsList = (attrs.class || "").split(/\s+/).filter(Boolean);
+        nodes.push({
+          nodeType: 1,
+          tagName: "SPAN",
+          classList: { contains: c => clsList.includes(c) },
+          textContent: m[2] || "",
+          hasAttribute: k => Object.prototype.hasOwnProperty.call(attrs, k),
+          getAttribute: k => attrs[k] ?? null,
+          childNodes: [],
+        });
+      }
+      return { body: { childNodes: nodes } };
+    }
+  };
+  try {
+    const parsedGoal = rulesMod.parsePastedInlineMentionsFromHtml('<span class="inline-goal" data-elves-goal="1">目标</span> 推进', "codex");
+    assert.equal(parsedGoal?.hasGoal, true);
+    assert.equal(parsedGoal?.text, " 推进");
+    const parsedSched = rulesMod.parsePastedInlineMentionsFromHtml(
+      `<span class="inline-scheduled" data-elves-scheduled="1" data-scheduled-at-ms="${futureSchedMs}">定时发送 · 今天 15:00</span> 检查`,
+      "antigravity",
+    );
+    assert.equal(parsedSched?.scheduledAtMs, futureSchedMs);
+    assert.equal(parsedSched?.text, " 检查");
+    const spoofedGoal = rulesMod.parsePastedInlineMentionsFromHtml('<span class="inline-goal">目标</span> 文本', "codex");
+    assert.equal(spoofedGoal, null, '无 data-elves-goal="1" 的外部 HTML 不得伪造目标模式');
+  } finally {
+    if (origDomParser === undefined) delete globalThis.DOMParser;
+    else globalThis.DOMParser = origDomParser;
+  }
+
   // 2) skill-path.js 安全校验与 composerPrompt 失效 Skill 剥离
   assert.equal(
     composerPrompt(

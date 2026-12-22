@@ -91,6 +91,11 @@ export interface UsePromptComposerHandlersOptions {
   readonly skills?: readonly SkillChip[];
   readonly fileMentions?: readonly FileMentionChip[];
   readonly inlineQuotes?: readonly InlineQuoteChip[];
+  readonly allowGoalBadge?: boolean;
+  readonly allowScheduledBadge?: boolean;
+  readonly hasTopQuotes?: boolean;
+  readonly onSetGoalMode?: (next: boolean) => void;
+  readonly onSetScheduledAt?: (ms: number | null) => void;
   readonly attachments: readonly ComposerAttachmentRef[];
   readonly onAddAttachments?: (next: readonly ComposerAttachmentRef[], notice?: string) => void;
   readonly onRemoveAttachment?: (attachmentId: string) => void;
@@ -463,13 +468,19 @@ export function usePromptComposerHandlers(options: UsePromptComposerHandlersOpti
     unifiedStagedInputs,
     allowFileInputs,
     allowDesktopImages,
+    pmHostRef: options.pmHostRef,
     slashItems: options.slashItems,
     skills: options.skills,
     fileMentions: options.fileMentions,
     inlineQuotes: options.inlineQuotes,
+    allowGoalBadge: options.allowGoalBadge !== false,
+    allowScheduledBadge: options.allowScheduledBadge !== false,
+    hasTopQuotes: options.hasTopQuotes === true,
     onTextChange: options.onTextChange,
     onSelectSkillItem: options.onSelectSkillItem,
     onSelectFileMentionItem: options.onSelectFileMentionItem,
+    onSetGoalMode: options.onSetGoalMode,
+    onSetScheduledAt: options.onSetScheduledAt,
     onAddAttachments,
     onNotice,
   };
@@ -523,6 +534,7 @@ export function usePromptComposerHandlers(options: UsePromptComposerHandlersOpti
         isUnifiedStaged: () => latestRef.current.unifiedStagedInputs,
         allowDesktopImages: () => latestRef.current.allowDesktopImages,
         getBackend: () => latestRef.current.backend,
+        getPmHost: () => latestRef.current.pmHostRef?.current ?? null,
         getEditingQueued: () => latestRef.current.editingQueued,
         isDisposed: () => !mountedRef.current,
         getText: () => latestRef.current.text,
@@ -531,8 +543,13 @@ export function usePromptComposerHandlers(options: UsePromptComposerHandlersOpti
         getExistingFileMentions: () => latestRef.current.fileMentions ?? [],
         getExistingInlineQuotes: () => latestRef.current.inlineQuotes ?? [],
         getKnownSkillsById: () => indexKnownSkillsByPath(latestRef.current.slashItems),
+        canPasteGoalBadge: () => latestRef.current.allowGoalBadge,
+        canPasteScheduledBadge: () => latestRef.current.allowScheduledBadge,
+        hasTopQuotes: () => latestRef.current.hasTopQuotes,
         onSelectSkillItem: skill => latestRef.current.onSelectSkillItem?.(skill),
         onSelectFileMentionItem: mention => latestRef.current.onSelectFileMentionItem?.(mention),
+        onSetGoalMode: next => latestRef.current.onSetGoalMode?.(next),
+        onSetScheduledAt: ms => latestRef.current.onSetScheduledAt?.(ms),
         // 按 6072e9be6 恢复（LP-0474）：旧位置 assets/harness/features/composer/composer-editor-bindings.js:142-172，透传粘贴 Skill 上限与去重提示。
         onNotice: (message, isError) => latestRef.current.onNotice?.(message, isError),
         onFallbackInsertText: (inserted, range) => {

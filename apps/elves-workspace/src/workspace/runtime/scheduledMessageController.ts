@@ -5,6 +5,7 @@
 //   仅当前前台真实读取错误提示一次、退后台/断线退役读取保留列表、取消被拒显式提示原因、撤回编辑先读核验再原子撤回并保留前置空格。
 
 import type { ScheduledMessageItem } from "../conversation/composerAutocompleteModel";
+import { queuedMessageInputDraft } from "../conversation/composerFileMentions";
 import { type ReceiptEnvelope, createIdempotencyKey, normalizeReceiptEnvelopeState, toApiError } from "./authController";
 
 export interface ScheduledMessageSummary {
@@ -121,10 +122,44 @@ export function buildScheduledWithdrawalDraft(
   withdrawalId: string,
 ): ScheduledWithdrawalDraftResult {
   const source = result.draft;
-  const rawPrompt = typeof source.prompt === "string" ? source.prompt : "";
-  const rawSkills = Array.isArray(source.skills) ? (source.skills as Record<string, unknown>[]) : [];
-  const rawMentions = Array.isArray(source.fileMentions) ? (source.fileMentions as Record<string, unknown>[]) : [];
-  const rawInlineQuotes = Array.isArray(source.inlineQuotes) ? (source.inlineQuotes as Record<string, unknown>[]) : [];
+  const rawComposerDraft = source.composerDraft && typeof source.composerDraft === "object" ? (source.composerDraft as Record<string, unknown>) : null;
+  const hasTopFileMentions = Array.isArray(source.fileMentions) && source.fileMentions.length > 0;
+  const hasTopInlineQuotes = Array.isArray(source.inlineQuotes) && source.inlineQuotes.length > 0;
+  const fromComposerDraft =
+    rawComposerDraft && !hasTopFileMentions && !hasTopInlineQuotes
+      ? queuedMessageInputDraft({
+          text: typeof source.prompt === "string" ? source.prompt : "",
+          prompt: typeof source.prompt === "string" ? source.prompt : "",
+          context: {
+            prompt: typeof source.prompt === "string" ? source.prompt : "",
+            skills: Array.isArray(source.skills) ? source.skills : [],
+            quotes: Array.isArray(source.quotes) ? source.quotes : [],
+            composerDraft: rawComposerDraft,
+          },
+        })
+      : null;
+  const rawPrompt =
+    fromComposerDraft && typeof fromComposerDraft.text === "string" ? fromComposerDraft.text : typeof source.prompt === "string" ? source.prompt : "";
+  const rawSkills =
+    fromComposerDraft && fromComposerDraft.skills.length > 0
+      ? (fromComposerDraft.skills as Record<string, unknown>[])
+      : Array.isArray(source.skills)
+        ? (source.skills as Record<string, unknown>[])
+        : [];
+  const rawMentions = hasTopFileMentions
+    ? (source.fileMentions as Record<string, unknown>[])
+    : fromComposerDraft
+      ? (fromComposerDraft.fileMentions as Record<string, unknown>[])
+      : Array.isArray(source.fileMentions)
+        ? (source.fileMentions as Record<string, unknown>[])
+        : [];
+  const rawInlineQuotes = hasTopInlineQuotes
+    ? (source.inlineQuotes as Record<string, unknown>[])
+    : fromComposerDraft
+      ? (fromComposerDraft.inlineQuotes as Record<string, unknown>[])
+      : Array.isArray(source.inlineQuotes)
+        ? (source.inlineQuotes as Record<string, unknown>[])
+        : [];
   const hasLeadingTokenAtZero =
     rawSkills.some(item => Number(item._offset || 0) === 0) ||
     rawMentions.some(item => Number(item._offset || 0) === 0) ||
@@ -136,7 +171,12 @@ export function buildScheduledWithdrawalDraft(
     ? (source.images as Record<string, unknown>[]).map(img => ({ ...img, kind: img.staged ? "staged-image" : "inline" }))
     : [];
   const files = Array.isArray(source.files) ? (source.files as Record<string, unknown>[]).map(file => ({ ...file })) : [];
-  const quotes = Array.isArray(source.quotes) ? (source.quotes as Record<string, unknown>[]).map(entry => ({ ...entry })) : [];
+  const quotes =
+    fromComposerDraft && fromComposerDraft.quotes.length > 0
+      ? fromComposerDraft.quotes.map(entry => ({ ...entry }))
+      : Array.isArray(source.quotes)
+        ? (source.quotes as Record<string, unknown>[]).map(entry => ({ ...entry }))
+        : [];
   const permissionMode = typeof source.permissionMode === "string" && source.permissionMode.trim() ? source.permissionMode.trim() : undefined;
   return {
     text: shift ? ` ${rawPrompt}` : rawPrompt,

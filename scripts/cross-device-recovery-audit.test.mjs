@@ -3651,6 +3651,47 @@ test("LP-0542：queuedDraftEditing 能力门控、stopGeneration 真实回执与
     });
     assert.equal(Object.hasOwn(sentCalls.at(-1).body, "composerDraft"), false, "goalMode 下不得携带 composerDraft");
 
+    // 4) 未显式传入 draft.composerDraft 时，三后端（codex/claude/antigravity）在 queuedDraftEditing === true 且非 goalMode 下须自动构造完整 composerDraft
+    for (const backendName of ["codex", "claude", "antigravity"]) {
+      const cmdSkill =
+        backendName === "codex"
+          ? { name: "audit", path: "/skills/audit/SKILL.md", _offset: 1, _order: 0 }
+          : { name: "review", path: `${backendName}-skill:review`, backend: backendName, command: "review", _offset: 1, _order: 0 };
+      const sentCountBefore = sentCalls.length;
+      const submitRes = await controller.submitMessage({
+        creating: false,
+        threadId: `t-auto-draft-${backendName}`,
+        backend: backendName,
+        capabilities: { queuedDraftEditing: true, quotedReferences: true },
+        draft: {
+          text: " 检查 ",
+          skills: [cmdSkill],
+          fileMentions: [{ path: "python/sc-video-engine/temp/eval-arch/step2-compare.html", projectId: "proj-eval", unresolved: true, _offset: 4, _order: 1 }],
+          inlineQuotes: [{ id: "iq-auto-1", kind: "message", text: "短引用", role: "assistant", _offset: 4, _order: 2 }],
+          quotes: [{ id: "tq-auto-1", kind: "file", sourcePath: "README.md", text: "长引用内容" }],
+        },
+      });
+      assert.equal(submitRes.status, "completed", `${backendName} submitMessage 须成功发送：${submitRes.error || ""}`);
+      assert.equal(sentCalls.length, sentCountBefore + 1);
+      const autoBody = sentCalls.at(-1).body;
+      assert.ok(autoBody.composerDraft && typeof autoBody.composerDraft === "object", `${backendName} 未显式传 composerDraft 时须自动构造`);
+      assert.equal(autoBody.composerDraft.text, " 检查 ");
+      assert.equal(autoBody.composerDraft.skills.length, 1);
+      assert.equal(autoBody.composerDraft.fileMentions.length, 1);
+      assert.equal(autoBody.composerDraft.fileMentions[0].path, "python/sc-video-engine/temp/eval-arch/step2-compare.html");
+      assert.equal(autoBody.composerDraft.fileMentions[0].projectId, "proj-eval");
+      assert.equal("unresolved" in autoBody.composerDraft.fileMentions[0], false, "composerDraft.fileMentions 不得携带后端白名单外的 unresolved");
+      assert.ok(
+        Array.isArray(autoBody.composerDraft.fileMentions[0].promptRange) &&
+          autoBody.composerDraft.fileMentions[0].promptRange[1] > autoBody.composerDraft.fileMentions[0].promptRange[0],
+        "跨项目 fileMentions 须附带精确 promptRange",
+      );
+      assert.equal(autoBody.composerDraft.inlineQuotes.length, 1);
+      assert.equal(autoBody.composerDraft.inlineQuotes[0].id, "iq-auto-1");
+      assert.equal(autoBody.composerDraft.quotes.length, 1);
+      assert.ok(Array.isArray(autoBody.quotes) && autoBody.quotes.length === 2, "顶层 quotes 须同时包含顶部引用与行内短引用");
+    }
+
     // 4) stopGeneration：区分 6 种服务端真实回执文案 + 错误提示“停止失败” + reloadThread & onAfterStop + compacting/stopping 守卫
     const notices = [];
     const reloaded = [];

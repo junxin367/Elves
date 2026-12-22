@@ -167,7 +167,13 @@ export interface ProseMirrorPromptModule {
     prompt: HTMLElement,
     parsedInline: unknown,
     knownById: Map<string, unknown>,
-    options?: { readonly rangeOverride?: unknown; readonly backend?: string },
+    options?: {
+      readonly rangeOverride?: unknown;
+      readonly backend?: string;
+      readonly allowGoal?: boolean;
+      readonly allowScheduled?: boolean;
+      readonly hasTopQuotes?: boolean;
+    },
   ) => {
     readonly handled?: boolean;
     readonly skippedOnly?: boolean;
@@ -176,6 +182,10 @@ export interface ProseMirrorPromptModule {
     readonly skillOverflowed?: boolean;
     readonly fileOverflowed?: boolean;
     readonly quoteOverflowed?: boolean;
+    readonly insertedGoal?: boolean;
+    readonly insertedScheduled?: boolean;
+    readonly goalRejectedReason?: string;
+    readonly scheduledRejectedReason?: string;
   } | null;
   readonly pastePmCodexSkills?: (
     prompt: HTMLElement,

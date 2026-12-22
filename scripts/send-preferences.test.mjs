@@ -1823,6 +1823,32 @@ test("[Wave2] 聊天定时发送全链路：控制器前台合流/撤回/取消�
   assert.equal(withdrawRes.draft?.text, " 撤回后正文", "LP-0145：撤回恢复草稿首部须补 1 空格避免紧贴定时芯片");
   assert.equal(withdrawRes.draft?.scheduledMessage?.withdrawalId, "wd-1");
 
+  // 嵌套 draft.composerDraft（Rust withdrawScheduledMessage 实际返回结构）：须无损还原并随前导空格整体后移 +1
+  const nestedSchedDraft = schedCtrlMod.buildScheduledWithdrawalDraft(
+    {
+      sendAtMs: Date.now() + 60_000,
+      draft: {
+        prompt: "@src/demo.ts 「重要」 定时检查",
+        skills: [],
+        quotes: [{ id: "tq-s1", kind: "file", path: "README.md", text: "说明" }],
+        composerDraft: {
+          text: "  定时检查",
+          skills: [],
+          fileMentions: [{ path: "src/demo.ts", name: "demo.ts", isDir: false, _offset: 0, _order: 0 }],
+          inlineQuotes: [{ id: "iq-s1", kind: "message", text: "重要", _offset: 1, _order: 1 }],
+          quotes: [{ id: "tq-s1", kind: "file", path: "README.md", text: "说明" }],
+        },
+      },
+    },
+    "wd-nested-1",
+  );
+  assert.equal(nestedSchedDraft.text, "   定时检查");
+  assert.equal(nestedSchedDraft.fileMentions.length, 1);
+  assert.equal(nestedSchedDraft.fileMentions[0]._offset, 1, "前导补空格后 fileMention._offset 须同步 +1");
+  assert.equal(nestedSchedDraft.inlineQuotes.length, 1);
+  assert.equal(nestedSchedDraft.inlineQuotes[0]._offset, 2, "前导补空格后 inlineQuote._offset 须同步 +1");
+  assert.equal(nestedSchedDraft.quotes.length, 1);
+
   // 2) LP-0517：ScheduledMessagesListBar 空正文显示「（仅附件）」且保留引用角标与状态文案
   const auxPartsMod = await loadWorkspaceSsrModule("/src/workspace/conversation/ComposerAuxBarsParts.tsx");
   const listHtml = renderToStaticMarkup(

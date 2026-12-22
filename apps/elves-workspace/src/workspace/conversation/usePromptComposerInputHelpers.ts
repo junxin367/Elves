@@ -1,5 +1,6 @@
 import { showToast } from "@elves/ui";
 import { type ChangeEvent, type DragEvent, type MutableRefObject, type RefObject, useCallback } from "react";
+import { skillIdentity } from "../../../../../assets/harness/skill-path.js";
 import { parsePastedCodexSkills, parsePastedInlineMentionsFromHtml } from "../../protocol/composer/composer-rules";
 import {
   type AttachmentFetchFn,
@@ -58,9 +59,12 @@ export interface PastedCodexSkillsPayload {
 }
 
 export interface PastedInlineMentionsPayload {
+  readonly text?: string;
   readonly skills?: readonly Partial<SkillChip>[];
   readonly fileMentions?: readonly Partial<FileMentionChip>[];
   readonly inlineQuotes?: readonly Partial<InlineQuoteChip>[];
+  readonly hasGoal?: boolean;
+  readonly scheduledAtMs?: number | null;
 }
 
 export interface ApplyPastedMentionsOptions {
@@ -71,8 +75,13 @@ export interface ApplyPastedMentionsOptions {
   readonly existingSkills?: readonly SkillChip[];
   readonly existingFileMentions?: readonly FileMentionChip[];
   readonly existingInlineQuotes?: readonly InlineQuoteChip[];
+  readonly allowGoalBadge?: boolean;
+  readonly allowScheduledBadge?: boolean;
+  readonly hasTopQuotes?: boolean;
   readonly onSelectSkillItem?: (skill: SkillChip) => void;
   readonly onSelectFileMentionItem?: (mention: FileMentionChip) => void;
+  readonly onSetGoalMode?: (next: boolean) => void;
+  readonly onSetScheduledAt?: (ms: number | null) => void;
   readonly onNotice?: (message: string, isError?: boolean) => void;
 }
 
@@ -92,6 +101,7 @@ export interface LocalPasteCoordinatorParams {
   readonly onAddAttachments: (next: readonly ComposerAttachmentRef[], notice?: string) => void;
   /** LP-0471：异步长文本折叠被跳过时的回退插入守卫与行内芯片粘贴依赖 */
   readonly getBackend?: () => ConversationBackend;
+  readonly getPmHost?: () => HTMLElement | null;
   readonly allowEdit?: () => boolean;
   readonly getEditingMessage?: () => unknown;
   readonly getEditingQueued?: () => unknown;
@@ -103,8 +113,13 @@ export interface LocalPasteCoordinatorParams {
   readonly getExistingFileMentions?: () => readonly FileMentionChip[];
   readonly getExistingInlineQuotes?: () => readonly InlineQuoteChip[];
   readonly getKnownSkillsById?: () => Map<string, unknown>;
+  readonly canPasteGoalBadge?: () => boolean;
+  readonly canPasteScheduledBadge?: () => boolean;
+  readonly hasTopQuotes?: () => boolean;
   readonly onSelectSkillItem?: (skill: SkillChip) => void;
   readonly onSelectFileMentionItem?: (mention: FileMentionChip) => void;
+  readonly onSetGoalMode?: (next: boolean) => void;
+  readonly onSetScheduledAt?: (ms: number | null) => void;
   readonly onFallbackInsertText?: (text: string, range: { readonly start: number; readonly end: number; readonly sameText: boolean }) => void;
   readonly onNotice?: (message: string, isError?: boolean) => void;
   readonly foldPastedTextImpl?: (rawText: string, options: FoldPastedTextOptions) => Promise<FoldPastedTextResult>;
@@ -200,7 +215,10 @@ export function applyPastedInlineMentions(
   const skills = parsedInline?.skills ?? [];
   const files = parsedInline?.fileMentions ?? [];
   const quotes = parsedInline?.inlineQuotes ?? [];
-  if (skills.length === 0 && files.length === 0 && quotes.length === 0) return { handled: false, notices: [] };
+  const wantsGoal = parsedInline?.hasGoal === true;
+  const rawScheduledMs = Number(parsedInline?.scheduledAtMs);
+  const wantsScheduled = Number.isSafeInteger(rawScheduledMs) && rawScheduledMs > 0;
+  if (skills.length === 0 && files.length === 0 && quotes.length === 0 && !wantsGoal && !wantsScheduled) return { handled: false, notices: [] };
   const notices: PasteNoticeRecord[] = [];
   const runtime = getMountedProseMirrorRuntime(options.pmHost ?? null);
   const pmMod = runtime?.getModule();
@@ -208,8 +226,13 @@ export function applyPastedInlineMentions(
     const res = pmMod.pastePmInlineMentions(runtime.element, parsedInline, options.knownSkillsById ?? new Map(), {
       rangeOverride: options.rangeOverride ?? null,
       backend: options.backend ?? "",
+      allowGoal: options.allowGoalBadge !== false,
+      allowScheduled: options.allowScheduledBadge !== false,
+      hasTopQuotes: options.hasTopQuotes === true,
     });
     if (!res?.handled) return { handled: false, notices };
+    if (res.goalRejectedReason) emitPasteNotice(notices, res.goalRejectedReason, true, options.onNotice);
+    if (res.scheduledRejectedReason) emitPasteNotice(notices, res.scheduledRejectedReason, true, options.onNotice);
     if (res.skippedOnly) {
       if (res.skillOverflowed || res.overflowed) emitPasteNotice(notices, `最多选择 ${MAX_CODEX_SKILLS} 项 Skill`, true, options.onNotice);
       else if ((res.duplicateCount ?? 0) > 0) emitPasteNotice(notices, "已选择该 Skill", false, options.onNotice);
@@ -276,6 +299,26 @@ export function applyPastedInlineMentions(
     }
     quoteCount += 1;
     inserted += 1;
+  }
+  const nowMs = Date.now();
+  if (wantsScheduled) {
+    if (options.allowScheduledBadge === false) {
+      emitPasteNotice(notices, "当前会话暂不支持定时发送，未还原定时标记", true, options.onNotice);
+    } else if (!(rawScheduledMs > nowMs && rawScheduledMs <= nowMs + 24 * 60 * 60 * 1000)) {
+      emitPasteNotice(notices, "定时时间已过期或超出 24 小时范围，未还原定时标记", true, options.onNotice);
+    } else {
+      options.onSetScheduledAt?.(rawScheduledMs);
+      inserted += 1;
+    }
+  } else if (wantsGoal) {
+    if (options.allowGoalBadge === false) {
+      emitPasteNotice(notices, "当前会话暂不支持目标模式，未还原目标模式", true, options.onNotice);
+    } else if (options.hasTopQuotes || quoteCount > 0) {
+      emitPasteNotice(notices, "目标模式暂不支持附带引用，未还原目标模式", true, options.onNotice);
+    } else {
+      options.onSetGoalMode?.(true);
+      inserted += 1;
+    }
   }
 
   const skippedOnly = inserted === 0 && !fileOverflowed && !quoteOverflowed;
@@ -371,8 +414,13 @@ export function handlePastedTextAndMentions(ctx: {
   const forcePlainPaste = consumeForcePlainPaste();
   if (!forcePlainPaste && !params.isDisabled() && !params.isReadOnly?.()) {
     const backend = params.getBackend ? params.getBackend() : "codex";
-    const targetEl = event.target as HTMLElement | null;
-    const pmHost = targetEl && typeof targetEl.closest === "function" ? targetEl.closest<HTMLElement>('[data-role="prosemirror-host"]') : null;
+    const rawTarget = event.target as (Node & { readonly closest?: (selector: string) => Element | null }) | null;
+    // 浏览器 contenteditable 粘贴事件 target 可能为 Text 节点（无 .closest），回退父元素并兜底取绑定宿主 pmHostRef，避免误落入丢引用的 fallback 分支。
+    const targetEl = rawTarget && rawTarget.nodeType === 3 ? rawTarget.parentElement : (rawTarget as HTMLElement | null);
+    const pmHost =
+      (targetEl && typeof targetEl.closest === "function" ? targetEl.closest<HTMLElement>('[data-role="prosemirror-host"]') : null) ??
+      params.getPmHost?.() ??
+      null;
     const pasteOpts: ApplyPastedMentionsOptions = {
       pmHost,
       backend,
@@ -380,8 +428,13 @@ export function handlePastedTextAndMentions(ctx: {
       existingSkills: params.getExistingSkills?.(),
       existingFileMentions: params.getExistingFileMentions?.(),
       existingInlineQuotes: params.getExistingInlineQuotes?.(),
+      allowGoalBadge: params.canPasteGoalBadge ? params.canPasteGoalBadge() : true,
+      allowScheduledBadge: params.canPasteScheduledBadge ? params.canPasteScheduledBadge() : true,
+      hasTopQuotes: params.hasTopQuotes ? params.hasTopQuotes() : false,
       onSelectSkillItem: params.onSelectSkillItem,
       onSelectFileMentionItem: params.onSelectFileMentionItem,
+      onSetGoalMode: params.onSetGoalMode,
+      onSetScheduledAt: params.onSetScheduledAt,
       onNotice: params.onNotice,
     };
     const parsedInline = html ? parsePastedInlineMentionsFromHtml(html, backend) : null;
@@ -475,7 +528,7 @@ export function indexKnownSkillsByPath(slashItems: readonly SlashAutocompleteIte
   const map = new Map<string, unknown>();
   for (const item of slashItems) {
     if (item.kind === "skill" && item.path) {
-      map.set(`${item.backend ?? ""}:${item.path}`.toLowerCase(), item);
+      map.set(skillIdentity(item), item);
     }
   }
   return map;

@@ -6,6 +6,7 @@ import { encodeBase64Bytes } from "../../../../../assets/harness/format.js";
 import { isLocalInput } from "../../../../../assets/harness/local-inputs.js";
 import { canonicalImageMime } from "../../engines/markdown/attachments";
 import type { ComposerDraftPayload } from "../runtime/composerController";
+import { queuedMessageInputDraft } from "./composerFileMentions";
 import type { ComposerAttachmentRef, FileMentionChip, InlineQuoteChip, SkillChip, TopQuoteCard } from "./conversationModel";
 
 const MAX_FALLBACK_INLINE_IMAGE_BYTES = 5 * 1024 * 1024;
@@ -196,7 +197,12 @@ export function extractQueuedInputParts(message: Readonly<Record<string, unknown
         id: readNonEmptyString(q.id) ?? `withdrawn-iq-${index}`,
         kind: q.kind === "code" ? "code" : "message",
         text: readNonEmptyString(q.text) ?? readNonEmptyString(q.preview) ?? "",
-        role: readNonEmptyString(q.role),
+        ...(readNonEmptyString(q.role) ? { role: readNonEmptyString(q.role) } : {}),
+        ...(readNonEmptyString(q.sourceMessageId) ? { sourceMessageId: readNonEmptyString(q.sourceMessageId) } : {}),
+        ...(readNonEmptyString(q.sourceThreadId) ? { sourceThreadId: readNonEmptyString(q.sourceThreadId) } : {}),
+        ...(readNonEmptyString(q.language) ? { language: readNonEmptyString(q.language) } : {}),
+        ...(typeof q._offset === "number" && Number.isFinite(q._offset) ? { _offset: q._offset } : {}),
+        ...(typeof q._order === "number" && Number.isSafeInteger(q._order) && q._order >= 0 ? { _order: q._order } : {}),
       });
     });
   }
@@ -337,15 +343,48 @@ function toComposerAttachmentRef(raw: Record<string, unknown>, index: number, de
 /** 将服务端 removeQueued(returnDraft: true) 返回的权威 draft 或前端兜底草稿统一还原为 ComposerDraftPayload 片段。 */
 export function hydrateWithdrawnOrdinaryDraft(raw: Readonly<Record<string, unknown>>): Partial<ComposerDraftPayload> {
   const prompt = readNonEmptyString(raw.prompt) ?? (typeof raw.text === "string" ? raw.text : "");
-  const fileMentions = Array.isArray(raw.fileMentions) ? (raw.fileMentions as FileMentionChip[]) : [];
-  const skills = Array.isArray(raw.skills) ? (raw.skills as SkillChip[]) : [];
+  const rawComposerDraft = raw.composerDraft && typeof raw.composerDraft === "object" ? (raw.composerDraft as Record<string, unknown>) : null;
+  const hasTopFileMentions = Array.isArray(raw.fileMentions) && raw.fileMentions.length > 0;
+  const hasTopInlineQuotes = Array.isArray(raw.inlineQuotes) && raw.inlineQuotes.length > 0;
+  // Rust restage_queued_draft 返回嵌套 draft.composerDraft（不平铺 fileMentions / inlineQuotes）；
+  // 顶层缺失时复用 queuedMessageInputDraft 校验结构一致性后还原正文与芯片偏移。
+  const fromComposerDraft =
+    rawComposerDraft && !hasTopFileMentions && !hasTopInlineQuotes
+      ? queuedMessageInputDraft({
+          text: prompt,
+          prompt,
+          context: {
+            prompt,
+            skills: Array.isArray(raw.skills) ? raw.skills : [],
+            quotes: Array.isArray(raw.quotedReferences) ? raw.quotedReferences : Array.isArray(raw.quotes) ? raw.quotes : [],
+            composerDraft: rawComposerDraft,
+          },
+        })
+      : null;
+  const fileMentions = hasTopFileMentions
+    ? (raw.fileMentions as FileMentionChip[])
+    : fromComposerDraft
+      ? (fromComposerDraft.fileMentions as unknown as FileMentionChip[])
+      : Array.isArray(raw.fileMentions)
+        ? (raw.fileMentions as FileMentionChip[])
+        : [];
+  const skills =
+    fromComposerDraft && fromComposerDraft.skills.length > 0
+      ? (fromComposerDraft.skills as unknown as SkillChip[])
+      : Array.isArray(raw.skills)
+        ? (raw.skills as SkillChip[])
+        : [];
   const rawQuotes = Array.isArray(raw.quotedReferences) ? raw.quotedReferences : Array.isArray(raw.quotes) ? raw.quotes : [];
   const quotes: TopQuoteCard[] = [];
   const inlineQuotes: InlineQuoteChip[] = [];
 
-  if (Array.isArray(raw.inlineQuotes)) {
+  if (Array.isArray(raw.inlineQuotes) && raw.inlineQuotes.length > 0) {
     for (const item of raw.inlineQuotes) {
       if (item && typeof item === "object") inlineQuotes.push(item as InlineQuoteChip);
+    }
+  } else if (fromComposerDraft) {
+    for (const item of fromComposerDraft.inlineQuotes) {
+      if (item && typeof item === "object") inlineQuotes.push(item as unknown as InlineQuoteChip);
     }
   }
   rawQuotes.forEach((entry, index) => {
@@ -357,6 +396,12 @@ export function hydrateWithdrawnOrdinaryDraft(raw: Readonly<Record<string, unkno
       quotes.push(normalized.top);
     }
   });
+  if (quotes.length === 0 && fromComposerDraft && fromComposerDraft.quotes.length > 0) {
+    fromComposerDraft.quotes.forEach((entry, index) => {
+      const normalized = normalizeQuoteRecord(entry, index);
+      if (normalized?.top) quotes.push(normalized.top);
+    });
+  }
 
   // 按 6072e9be6 恢复（LP-0076）：区分 raw.images（默认 staged-image / image）与 raw.videos（默认 video），避免无 kind 字段时误落为 file。
   const typedEntries: Array<{ readonly entry: unknown; readonly defaultKind: ComposerAttachmentRef["kind"] }> = [];
@@ -383,5 +428,6 @@ export function hydrateWithdrawnOrdinaryDraft(raw: Readonly<Record<string, unkno
     attachments.push(toComposerAttachmentRef(entry as Record<string, unknown>, index, defaultKind));
   });
 
-  return { text: prompt, fileMentions, skills, quotes, inlineQuotes, attachments };
+  const resolvedText = fromComposerDraft && typeof fromComposerDraft.text === "string" ? fromComposerDraft.text : prompt;
+  return { text: resolvedText, fileMentions, skills, quotes, inlineQuotes, attachments };
 }

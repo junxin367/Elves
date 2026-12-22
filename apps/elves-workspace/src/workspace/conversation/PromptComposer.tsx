@@ -520,6 +520,15 @@ export function PromptComposer(props: PromptComposerExtendedProps) {
   // 按 6072e9be6 恢复（LP-0474）：旧位置 assets/harness/features/composer/composer-editor-bindings.js:142-172，将提示回调接入粘贴与右键粘贴链路。
   const effectiveOnNotice = resolvePromptComposerNoticeHandler(props);
   const effectiveDraftTargetKey = props.isSidePane ? (props.paneId ?? "side") : props.creating ? "$new" : (viewState.selectedThreadId ?? "");
+  // 用户要求（2026-12-22）：复制粘贴目标/定时标记须受当前会话能力及引用互斥约束。
+  const allowGoalBadge = Boolean(viewState.goalSupported && (!props.isSidePane || capabilities.canUseGoalAndSchedule) && !props.goalDisabledReason);
+  const allowScheduledBadge = Boolean(
+    !props.creating &&
+      !props.isSidePane &&
+      props.onSetScheduledAt &&
+      (props.supportsScheduled !== undefined ? props.supportsScheduled === true : capabilities.canUseGoalAndSchedule),
+  );
+  const hasTopQuotes = Boolean((props.quotes?.length ?? 0) > 0);
   const handlers = usePromptComposerHandlers({
     paneId,
     draftTargetKey: effectiveDraftTargetKey,
@@ -537,6 +546,14 @@ export function PromptComposer(props: PromptComposerExtendedProps) {
     skills,
     fileMentions,
     inlineQuotes,
+    allowGoalBadge,
+    allowScheduledBadge,
+    hasTopQuotes,
+    onSetGoalMode: next => {
+      if (!next) props.onClearGoalMode?.();
+      else if (!props.goalMode) props.onToggleGoalMode?.();
+    },
+    onSetScheduledAt: props.onSetScheduledAt,
     attachments,
     onAddAttachments: props.onAddAttachments,
     onRemoveAttachment: props.onRemoveAttachment,
@@ -570,6 +587,9 @@ export function PromptComposer(props: PromptComposerExtendedProps) {
     currentDocSignature: submission.currentDocSignature,
     isPromptDisabled,
     compactForDock,
+    allowGoalBadge,
+    allowScheduledBadge,
+    hasTopQuotes,
     sendControls,
     handlers,
     effectiveOnNotice,

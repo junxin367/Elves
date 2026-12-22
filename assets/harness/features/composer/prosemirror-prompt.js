@@ -524,8 +524,18 @@ export const promptSchema = new Schema({
       leafText() {
         return "";
       },
+      parseDOM: [
+        {
+          tag: 'span[data-elves-goal="1"]',
+          getAttrs(dom) {
+            const visibleText = cleanAtomDisplayName(dom.textContent || "");
+            return visibleText ? {} : false;
+          },
+        },
+      ],
       toDOM() {
-        return ["span", { class: "inline-goal", contenteditable: "false", "aria-label": "目标模式" }, "目标"];
+        // 用户要求（2026-12-22）：目标模式标记支持复制粘贴还原，写入 data-elves-goal="1" 供剪贴板解析与 parseDOM 识别。
+        return ["span", { class: "inline-goal", "data-elves-goal": "1", contenteditable: "false", "aria-label": "目标模式" }, "目标"];
       },
     },
     scheduledBadge: {
@@ -538,31 +548,47 @@ export const promptSchema = new Schema({
       leafText() {
         return "";
       },
+      parseDOM: [
+        {
+          tag: 'span[data-elves-scheduled="1"][data-scheduled-at-ms]',
+          getAttrs(dom) {
+            const visibleText = cleanAtomDisplayName(dom.textContent || "");
+            if (!visibleText) return false;
+            const sendAtMs = Number(dom.getAttribute?.("data-scheduled-at-ms") || "");
+            return isValidPastedScheduledAt(sendAtMs) ? { sendAtMs } : false;
+          },
+        },
+      ],
       toDOM(node) {
-        const label = `定时发送 · ${sessionScheduledTimeLabel(node.attrs.sendAtMs)}`;
-        return ["span", { class: "inline-scheduled", contenteditable: "false", role: "button", "aria-label": label }, label];
+        const sendAtMs = Number(node.attrs.sendAtMs);
+        const label = `定时发送 · ${sessionScheduledTimeLabel(sendAtMs)}`;
+        // 用户要求（2026-12-22）：定时发送标记支持复制粘贴还原，保留毫秒时间戳供未来 24 小时范围校验后还原。
+        return [
+          "span",
+          {
+            class: "inline-scheduled",
+            "data-elves-scheduled": "1",
+            ...(Number.isSafeInteger(sendAtMs) && sendAtMs > 0 ? { "data-scheduled-at-ms": String(sendAtMs) } : {}),
+            contenteditable: "false",
+            role: "button",
+            "aria-label": label,
+          },
+          label,
+        ];
       },
     },
   },
   marks: {},
 });
 
-const baseClipboardSerializer = DOMSerializer.fromSchema(promptSchema);
-const clipboardDomSerializer = new DOMSerializer(
-  {
-    ...baseClipboardSerializer.nodes,
-    // 合法 DOMOutputSpec 兜底（防止直接调用 serializeNode 时抛 RangeError）；
-    // 实际序列化片段前由下方 serializeFragment 经 sanitizePastedFragment 彻底剥离 goalBadge / scheduledBadge。
-    goalBadge: () => ["span", { "data-elves-omit": "1" }],
-    scheduledBadge: () => ["span", { "data-elves-omit": "1" }],
-  },
-  baseClipboardSerializer.marks,
-);
-const origSerializeFragment = clipboardDomSerializer.serializeFragment.bind(clipboardDomSerializer);
-clipboardDomSerializer.serializeFragment = (fragment, options, target) => {
-  const cleaned = sanitizePastedFragment(fragment, true).fragment;
-  return origSerializeFragment(cleaned, options, target);
-};
+const MAX_SCHEDULED_PASTE_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+function isValidPastedScheduledAt(sendAtMs, nowMs = Date.now()) {
+  return Number.isSafeInteger(sendAtMs) && sendAtMs > nowMs && sendAtMs <= nowMs + MAX_SCHEDULED_PASTE_WINDOW_MS;
+}
+
+// 用户要求（2026-12-22）：目标与定时标记随富文本剪贴板序列化保留，粘贴阶段统一校验能力、互斥与未来 24 小时有效期。
+const clipboardDomSerializer = DOMSerializer.fromSchema(promptSchema);
 
 function isAtomNode(node) {
   return Boolean(node && ATOM_NODE_NAMES.has(node.type.name));
@@ -923,11 +949,7 @@ export function serializePmRangeForClipboard(doc, from, to, { includePlainOnly =
   if (!doc || !(to > from)) return null;
   let hasRichAtom = false;
   doc.nodesBetween(from, to, (node, pos) => {
-    if (
-      (node.type.name === "skillMention" || node.type.name === "fileMention" || node.type.name === "inlineQuote") &&
-      pos >= from &&
-      pos + node.nodeSize <= to
-    ) {
+    if (isAtomNode(node) && pos >= from && pos + node.nodeSize <= to) {
       hasRichAtom = true;
     }
   });
@@ -1204,13 +1226,30 @@ function createInvariantsPlugin(options = {}) {
   });
 }
 
-// 粘贴/拖拽 Slice 净化：禁止外部 HTML 注入 goalBadge/scheduledBadge；跨后端或禁用 Skill 时将 skillMention 降级为纯文本。
-function sanitizePastedFragment(fragment, skillsAllowed, backend = "") {
+// 粘贴/拖拽 Slice 净化（用户要求 2026-12-22 支持目标与定时复制粘贴还原）：
+// 仅保留首个有效且符合能力/时间窗约束的 goalBadge / scheduledBadge；跨后端或禁用 Skill 时将 skillMention 降级为纯文本。
+function sanitizePastedFragment(fragment, skillsAllowed, backend = "", opts = {}, state = { seenLead: false }) {
+  const allowGoal = opts.allowGoal !== false;
+  const allowScheduled = opts.allowScheduled !== false;
   const out = [];
   let changed = false;
   fragment.forEach(node => {
-    if (node.type.name === "goalBadge" || node.type.name === "scheduledBadge") {
-      changed = true;
+    if (node.type.name === "goalBadge") {
+      if (!allowGoal || state.seenLead) {
+        changed = true;
+        return;
+      }
+      state.seenLead = true;
+      out.push(node);
+      return;
+    }
+    if (node.type.name === "scheduledBadge") {
+      if (!allowScheduled || state.seenLead || !isValidPastedScheduledAt(Number(node.attrs?.sendAtMs))) {
+        changed = true;
+        return;
+      }
+      state.seenLead = true;
+      out.push(node);
       return;
     }
     if (node.type.name === "skillMention" && !skillNodeAllowed(node, skillsAllowed, backend)) {
@@ -1259,7 +1298,7 @@ function sanitizePastedFragment(fragment, skillsAllowed, backend = "") {
       return;
     }
     if (node.childCount > 0) {
-      const childRes = sanitizePastedFragment(node.content, skillsAllowed, backend);
+      const childRes = sanitizePastedFragment(node.content, skillsAllowed, backend, opts, state);
       if (childRes.changed) {
         changed = true;
         out.push(node.copy(childRes.fragment));
@@ -1273,9 +1312,9 @@ function sanitizePastedFragment(fragment, skillsAllowed, backend = "") {
   return { fragment: changed ? Fragment.fromArray(out) : fragment, changed };
 }
 
-function sanitizePastedSlice(slice, skillsAllowed, backend = "") {
+function sanitizePastedSlice(slice, skillsAllowed, backend = "", opts = {}) {
   if (!slice?.content?.size) return slice;
-  const res = sanitizePastedFragment(slice.content, skillsAllowed, backend);
+  const res = sanitizePastedFragment(slice.content, skillsAllowed, backend, opts);
   return res.changed ? new Slice(res.fragment, slice.openStart, slice.openEnd) : slice;
 }
 
@@ -1570,6 +1609,8 @@ export function mountProseMirrorPrompt(prompt, hooks = {}) {
     isReadOnly: () => Boolean(hooks.isReadOnly?.()),
     allowSkills: () => (typeof hooks.allowSkills === "function" ? hooks.allowSkills() !== false : true),
     allowedSkillBackend: () => (typeof hooks.allowedSkillBackend === "function" ? String(hooks.allowedSkillBackend() || "") : ""),
+    allowGoal: () => (typeof hooks.allowGoal === "function" ? hooks.allowGoal() !== false : true),
+    allowScheduled: () => (typeof hooks.allowScheduled === "function" ? hooks.allowScheduled() !== false : true),
     resolveProjectName: pid => (typeof hooks.resolveProjectName === "function" ? String(hooks.resolveProjectName(pid) || "") : ""),
     getCurrentProjectId: () => (typeof hooks.getCurrentProjectId === "function" ? String(hooks.getCurrentProjectId() || "") : ""),
     onDocChanged: info => hooks.onDocChanged?.(info),
@@ -1634,7 +1675,11 @@ export function mountProseMirrorPrompt(prompt, hooks = {}) {
       editable: () => !disabled && !resolvedHooks.isReadOnly(),
       clipboardSerializer: clipboardDomSerializer,
       clipboardTextSerializer: slice => serializePmSliceText(slice),
-      transformPasted: slice => sanitizePastedSlice(slice, resolvedHooks.allowSkills(), resolvedHooks.allowedSkillBackend()),
+      transformPasted: slice =>
+        sanitizePastedSlice(slice, resolvedHooks.allowSkills(), resolvedHooks.allowedSkillBackend(), {
+          allowGoal: resolvedHooks.allowGoal(),
+          allowScheduled: resolvedHooks.allowScheduled(),
+        }),
       handleDrop(activeView, event, _slice, moved) {
         if (disabled || resolvedHooks.isReadOnly()) {
           event.preventDefault();
@@ -2129,10 +2174,13 @@ function resolvePastedSkillCatalogEntry(item, knownById) {
   const id = skillIdentity(item);
   const catalog = knownById?.get?.(id);
   const source = catalog || item;
+  const rawPath = String(source.path || "").trim();
+  const rawBackend = commandSkillBackendFromPath(rawPath) || (source.backend === "claude" || source.backend === "antigravity" ? source.backend : "");
   const resolved = {
     name: source.name,
-    path: source.path,
+    path: rawPath,
     ...(source.displayName ? { displayName: source.displayName } : {}),
+    ...(rawBackend ? { backend: rawBackend } : {}),
   };
   return { id, resolved };
 }
@@ -2160,9 +2208,9 @@ function appendPastedSkillPart({ item, knownById, remainingSkillIds, remainingSk
   return "inserted";
 }
 
-function commitPastedPartsTransaction(ctrl, from, to, parts) {
+function commitPastedPartsTransaction(ctrl, from, to, parts, leadBadge = null) {
   const view = ctrl.view;
-  // 构造多段落 ProseMirror Slice，一步替换 [from, to]。
+  // 构造多段落 ProseMirror Slice，一步替换 [from, to] 并可选在同一事务内写入置顶 goalBadge / scheduledBadge（Ctrl+Z 一步完整撤回）。
   const paraRows = [[]];
   const pushText = str => {
     const segments = String(str).split("\n");
@@ -2185,18 +2233,36 @@ function commitPastedPartsTransaction(ctrl, from, to, parts) {
       const rawName = String(part.skill.name || "").trim();
       const rawPath = String(part.skill.path || "").trim();
       const displayName = typeof part.skill.displayName === "string" ? part.skill.displayName.trim() : "";
+      const rawBackend =
+        commandSkillBackendFromPath(rawPath) || (part.skill.backend === "claude" || part.skill.backend === "antigravity" ? part.skill.backend : "");
       paraRows[paraRows.length - 1].push(
         promptSchema.nodes.skillMention.create({
           name: rawName,
           path: rawPath,
           displayName: displayName && displayName !== rawName ? displayName : "",
+          backend: rawBackend,
         }),
       );
     }
   }
   const paragraphs = paraRows.map(nodes => promptSchema.nodes.paragraph.create(null, nodes));
   const slice = new Slice(Fragment.fromArray(paragraphs), 1, 1);
-  const tr = closeHistory(view.state.tr).replaceRange(from, to, slice).setMeta("inputType", "insertFromPaste").scrollIntoView();
+  let tr = closeHistory(view.state.tr).replaceRange(from, to, slice);
+  if (leadBadge?.type === "scheduledBadge") {
+    const firstChild = tr.doc.child(0)?.firstChild;
+    const badgeNode = promptSchema.nodes.scheduledBadge.create({ sendAtMs: leadBadge.sendAtMs });
+    if (firstChild?.type.name === "goalBadge" || firstChild?.type.name === "scheduledBadge") {
+      tr = tr.replaceWith(1, 2, badgeNode);
+    } else {
+      tr = tr.insert(1, badgeNode);
+    }
+  } else if (leadBadge?.type === "goalBadge") {
+    const firstChild = tr.doc.child(0)?.firstChild;
+    if (firstChild?.type.name !== "goalBadge" && firstChild?.type.name !== "scheduledBadge") {
+      tr = tr.insert(1, promptSchema.nodes.goalBadge.create());
+    }
+  }
+  tr = tr.setMeta("inputType", "insertFromPaste").scrollIntoView();
   // 粘贴完成后显式将选区折叠到插入内容末尾，避免替换非折叠选区/全选后继续输入覆写刚粘贴的 Skill。
   const caretPos = clampInlinePos(tr.doc, tr.mapping.map(to, 1), -1);
   tr.setSelection(TextSelection.create(tr.doc, caretPos));
@@ -2204,13 +2270,21 @@ function commitPastedPartsTransaction(ctrl, from, to, parts) {
   ctrl.closeHistoryGroup();
 }
 
-// 单事务混合插入粘贴解析出的 Skill 芯片、工作区 @文件提及芯片、行内短引用芯片与多行正文：
-// 按 (_offset, _order) 精确还原相邻混排顺序，同时执行 Skill 后端校验/去重/16 项上限、文件 32 项上限与行内引用 10 项上限降级。
-export function pastePmInlineMentions(prompt, parsedInline, knownById, { rangeOverride = null, backend = "" } = {}) {
+// 单事务混合插入粘贴解析出的 Skill 芯片、工作区 @文件提及芯片、行内短引用芯片、目标/定时置顶标记与多行正文：
+// 按 (_offset, _order) 精确还原相邻混排顺序，同时执行 Skill 后端校验/去重/16 项上限、文件 32 项上限、行内引用 10 项上限及目标/定时互斥与有效期校验。
+export function pastePmInlineMentions(
+  prompt,
+  parsedInline,
+  knownById,
+  { rangeOverride = null, backend = "", allowGoal = true, allowScheduled = true, hasTopQuotes = false } = {},
+) {
   const hasSkills = Boolean(parsedInline?.skills?.length);
   const hasFiles = Boolean(parsedInline?.fileMentions?.length);
   const hasInlineQuotes = Boolean(parsedInline?.inlineQuotes?.length);
-  if (!hasSkills && !hasFiles && !hasInlineQuotes) return { handled: false };
+  const wantsGoal = parsedInline?.hasGoal === true;
+  const rawScheduledMs = Number(parsedInline?.scheduledAtMs);
+  const wantsScheduled = Number.isSafeInteger(rawScheduledMs) && rawScheduledMs > 0;
+  if (!hasSkills && !hasFiles && !hasInlineQuotes && !wantsGoal && !wantsScheduled) return { handled: false };
   const target = preparePmPasteTarget(prompt, rangeOverride);
   if (!target) return { handled: false };
   const { ctrl, from, to, doc } = target;
@@ -2220,6 +2294,8 @@ export function pastePmInlineMentions(prompt, parsedInline, knownById, { rangeOv
   let remainingSkillCount = 0;
   let remainingFileCount = 0;
   let remainingQuoteCount = 0;
+  let existingLeadType = "";
+  let existingScheduledMs = 0;
   doc.descendants((node, pos) => {
     const insideReplaced = pos >= from && pos + node.nodeSize <= to;
     if (insideReplaced) return;
@@ -2231,6 +2307,9 @@ export function pastePmInlineMentions(prompt, parsedInline, knownById, { rangeOv
     } else if (node.type.name === "inlineQuote") {
       remainingQuoteCount++;
       if (node.attrs?.id) remainingQuoteIds.add(node.attrs.id);
+    } else if (node.type.name === "goalBadge" || node.type.name === "scheduledBadge") {
+      existingLeadType = node.type.name;
+      if (node.type.name === "scheduledBadge") existingScheduledMs = Number(node.attrs?.sendAtMs) || 0;
     }
   });
 
@@ -2329,13 +2408,44 @@ export function pastePmInlineMentions(prompt, parsedInline, knownById, { rangeOv
   }
   if (srcCursor < sourceText.length) parts.push({ type: "text", text: sourceText.slice(srcCursor) });
 
-  if (!insertedSkillCount && !insertedFileCount && !insertedQuoteCount && !hasDegradedText && !sourceText) {
+  let leadBadge = null;
+  let insertedGoal = false;
+  let insertedScheduled = false;
+  let goalRejectedReason = "";
+  let scheduledRejectedReason = "";
+  if (wantsScheduled) {
+    if (!allowScheduled) {
+      scheduledRejectedReason = "当前会话暂不支持定时发送，未还原定时标记";
+    } else if (!isValidPastedScheduledAt(rawScheduledMs)) {
+      scheduledRejectedReason = "定时时间已过期或超出 24 小时范围，未还原定时标记";
+    } else if (existingLeadType !== "scheduledBadge" || existingScheduledMs !== rawScheduledMs) {
+      leadBadge = { type: "scheduledBadge", sendAtMs: rawScheduledMs };
+      insertedScheduled = true;
+    }
+  } else if (wantsGoal) {
+    if (!allowGoal) {
+      goalRejectedReason = "当前会话暂不支持目标模式，未还原目标模式";
+    } else if (existingLeadType === "scheduledBadge") {
+      goalRejectedReason = "当前已设置定时发送，未还原目标模式";
+    } else if (hasTopQuotes || remainingQuoteCount + insertedQuoteCount > 0) {
+      goalRejectedReason = "目标模式暂不支持附带引用，未还原目标模式";
+    } else if (existingLeadType !== "goalBadge") {
+      leadBadge = { type: "goalBadge" };
+      insertedGoal = true;
+    }
+  }
+
+  if (!insertedSkillCount && !insertedFileCount && !insertedQuoteCount && !hasDegradedText && !sourceText && !leadBadge) {
     return {
       handled: true,
       inserted: 0,
       insertedSkills: 0,
       insertedFiles: 0,
       insertedQuotes: 0,
+      insertedGoal: false,
+      insertedScheduled: false,
+      goalRejectedReason,
+      scheduledRejectedReason,
       duplicateCount,
       overflowed: skillOverflowed,
       skillOverflowed,
@@ -2345,13 +2455,17 @@ export function pastePmInlineMentions(prompt, parsedInline, knownById, { rangeOv
     };
   }
 
-  commitPastedPartsTransaction(ctrl, from, to, parts);
+  commitPastedPartsTransaction(ctrl, from, to, parts, leadBadge);
   return {
     handled: true,
-    inserted: insertedSkillCount + insertedFileCount + insertedQuoteCount,
+    inserted: insertedSkillCount + insertedFileCount + insertedQuoteCount + (leadBadge ? 1 : 0),
     insertedSkills: insertedSkillCount,
     insertedFiles: insertedFileCount,
     insertedQuotes: insertedQuoteCount,
+    insertedGoal,
+    insertedScheduled,
+    goalRejectedReason,
+    scheduledRejectedReason,
     duplicateCount,
     overflowed: skillOverflowed || fileOverflowed || quoteOverflowed,
     skillOverflowed,

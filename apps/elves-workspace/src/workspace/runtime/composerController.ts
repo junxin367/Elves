@@ -52,7 +52,13 @@ import {
 } from "../../stores";
 import { buildReceiptTargetKey, isOrdinaryInputPendingRecord } from "../../stores/receiptStore";
 import type { PendingReceiptItem } from "../conversation/ComposerBanners";
-import { serializeQuotesPayload } from "../conversation/composerFileMentions";
+import {
+  MAX_FILE_MENTIONS,
+  MAX_INLINE_QUOTES,
+  serializeFileMentionDraftEntry,
+  serializeInlineQuoteDraftEntry,
+  serializeQuotesPayload,
+} from "../conversation/composerFileMentions";
 import {
   appendSmallInputRecoveryToStorage,
   readSmallInputRecoveriesFromStorage,
@@ -1573,6 +1579,61 @@ function resolveActionKind(input: Pick<SubmitMessageInput, "creating" | "draft">
   return validScheduledAt(input.draft.scheduledAtMs) !== null ? "createScheduledMessage" : "send";
 }
 
+const MAX_COMPOSER_DRAFT_ORDER = 100_000;
+
+/**
+ * 按 6072e9be6 input-content.js 构造随 send / create / createScheduledMessage 提交的 composerDraft，
+ * 使排队取回与定时撤回在 Codex / Claude / Antigravity 三端均可无损还原 @file（含跨项目 projectId 与 promptRange）、
+ * 行内短引用、Skill（含 _offset/_order）与顶部引用。
+ */
+function buildAutoComposerDraft(params: {
+  readonly draft: ComposerSubmitDraft;
+  readonly isGoalSubmission: boolean;
+  readonly serializedMentions: readonly Record<string, unknown>[];
+  readonly fileMentionsWithRanges: readonly { readonly sourceIndex?: number; readonly promptRange?: readonly number[] }[];
+  readonly inlineQuotesDraft: readonly Record<string, unknown>[];
+  readonly topQuotes: readonly Record<string, unknown>[];
+}): Record<string, unknown> {
+  const text = String(params.draft.text ?? "");
+  const textLen = text.length;
+  const rangeBySourceIndex = new Map<number, readonly number[]>();
+  for (const entry of params.fileMentionsWithRanges) {
+    if (
+      Number.isInteger(entry?.sourceIndex) &&
+      Array.isArray(entry?.promptRange) &&
+      entry.promptRange.length === 2 &&
+      (entry.promptRange[1] as number) > (entry.promptRange[0] as number)
+    ) {
+      rangeBySourceIndex.set(entry.sourceIndex as number, entry.promptRange);
+    }
+  }
+  const fileMentionsForDraft = params.serializedMentions.map((entry, idx) => {
+    const range = rangeBySourceIndex.get(idx);
+    return range ? { ...entry, promptRange: [...range] } : entry;
+  });
+  const skills = (Array.isArray(params.draft.skills) ? params.draft.skills : [])
+    .filter(skill => typeof skill?.path === "string" && skill.path.trim().length > 0)
+    .map(skill => {
+      const rawOffset = (skill as { readonly _offset?: unknown })._offset;
+      const rawOrder = (skill as { readonly _order?: unknown })._order;
+      return {
+        name: skill.name,
+        path: skill.path,
+        _offset: typeof rawOffset === "number" && Number.isFinite(rawOffset) ? Math.max(0, Math.min(textLen, rawOffset)) : 0,
+        ...(typeof rawOrder === "number" && Number.isSafeInteger(rawOrder) && rawOrder >= 0 && rawOrder <= MAX_COMPOSER_DRAFT_ORDER
+          ? { _order: rawOrder }
+          : {}),
+      };
+    });
+  return {
+    text,
+    skills,
+    ...(fileMentionsForDraft.length > 0 ? { fileMentions: fileMentionsForDraft } : {}),
+    ...(!params.isGoalSubmission && params.inlineQuotesDraft.length > 0 ? { inlineQuotes: params.inlineQuotesDraft } : {}),
+    ...(!params.isGoalSubmission && params.topQuotes.length > 0 ? { quotes: params.topQuotes } : {}),
+  };
+}
+
 function buildSubmitPayload(
   input: SubmitMessageInput,
   disposition: SendDisposition,
@@ -1602,20 +1663,37 @@ function buildSubmitPayload(
   // 按 6072e9be6 恢复（LP-0790）：旧位置 assets/harness/features/composer/session-send-controller.js:1944
   // 对齐 Codex App：发送载荷统一复用 skill-path.js::isCodexPayloadSkill 过滤空路径、命令型及非 Codex 后端 Skill。
   const skills = backend === "codex" ? (draft.skills ?? []).filter(isCodexPayloadSkill).map(({ name, path }) => ({ name, path })) : [];
+  const textLen = String(draft.text ?? "").length;
+  const serializedMentions = (Array.isArray(draft.fileMentions) ? draft.fileMentions : [])
+    .map(entry => serializeFileMentionDraftEntry(entry, textLen))
+    .filter((entry): entry is Record<string, unknown> => Boolean(entry))
+    .slice(0, MAX_FILE_MENTIONS);
+  const inlineQuotesDraft =
+    !isGoalSubmission && Array.isArray(draft.inlineQuotes)
+      ? draft.inlineQuotes
+          .map(entry => serializeInlineQuoteDraftEntry(entry, textLen))
+          .filter((entry): entry is Record<string, unknown> => Boolean(entry))
+          .slice(0, MAX_INLINE_QUOTES)
+      : [];
   const hasInlineParts = (draft.inlineQuotes?.length ?? 0) > 0 || (draft.fileMentions?.length ?? 0) > 0 || (draft.skills?.length ?? 0) > 0;
   let promptText = draft.prompt ?? draft.text;
   let inlineQuotesWithRanges: readonly Record<string, unknown>[] = [];
+  let fileMentionsWithRanges: readonly { readonly sourceIndex?: number; readonly promptRange?: readonly number[] }[] = [];
   if (draft.prompt === undefined && hasInlineParts) {
     // 统一走 prompt-serializer 序列化行内短引用、@file 与 Skill 芯片，生成后端校验所需的精确 Unicode 码点 promptRange。
-    const serialized = serializeComposerPromptParts(draft.text, draft.skills ?? [], isGoalSubmission, draft.fileMentions ?? [], draft.inlineQuotes ?? []);
+    const serialized = serializeComposerPromptParts(draft.text, draft.skills ?? [], isGoalSubmission, serializedMentions, inlineQuotesDraft);
     promptText = serialized.prompt;
     inlineQuotesWithRanges = Array.isArray(serialized.inlineQuotesWithRanges) ? serialized.inlineQuotesWithRanges : [];
+    fileMentionsWithRanges = Array.isArray(serialized.fileMentionsWithRanges) ? serialized.fileMentionsWithRanges : [];
   }
-  const normalizedTopQuotes = (draft.quotes ?? []).map(item => ({
-    ...item,
-    ...(item.sourcePath && !("path" in item && (item as { path?: string }).path) ? { path: item.sourcePath } : {}),
-  }));
-  const mergedQuotes = serializeQuotesPayload([...normalizedTopQuotes, ...inlineQuotesWithRanges]);
+  const normalizedTopQuotes = (draft.quotes ?? [])
+    .filter(item => !item || typeof item !== "object" || (item as { readonly placement?: string }).placement !== "inline")
+    .map(item => ({
+      ...item,
+      ...(item.sourcePath && !("path" in item && (item as { path?: string }).path) ? { path: item.sourcePath } : {}),
+    }));
+  const topQuotesPayload = !isGoalSubmission ? serializeQuotesPayload(normalizedTopQuotes) : [];
+  const mergedQuotes = serializeQuotesPayload([...topQuotesPayload, ...inlineQuotesWithRanges]);
   const quotes = mergedQuotes.length > 0 ? mergedQuotes : undefined;
   const sendAtMs = action === "createScheduledMessage" ? validScheduledAt(draft.scheduledAtMs) : null;
   const isSend = action === "send";
@@ -1628,8 +1706,21 @@ function buildSubmitPayload(
       ? [...draft.queueInsertBeforeIds]
       : undefined;
   // 按 6072e9be6 恢复（LP-0542）：旧位置 assets/harness/features/composer/session-send-controller.js:1947
-  // 仅非目标模式且服务端声明 capabilities.queuedDraftEditing === true 时携带 composerDraft。
+  // 仅非目标模式且服务端声明 capabilities.queuedDraftEditing === true 时携带 composerDraft；
+  // 上层未显式构造 draft.composerDraft 时按单一真源自动组装，修复排队编辑与定时撤回丢失 @file / 引用 / Skill。
   const queuedDraftEditing = effectiveCaps?.queuedDraftEditing === true;
+  const resolvedComposerDraft =
+    !isGoalSubmission && queuedDraftEditing
+      ? (draft.composerDraft ??
+        buildAutoComposerDraft({
+          draft,
+          isGoalSubmission,
+          serializedMentions,
+          fileMentionsWithRanges,
+          inlineQuotesDraft,
+          topQuotes: topQuotesPayload,
+        }))
+      : undefined;
   const optional = compactFields({
     instanceId,
     clientUserMessageId: !creating && !isGoalSubmission ? clientMessageId : undefined,
@@ -1639,7 +1730,7 @@ function buildSubmitPayload(
     sendMode,
     queueOnly: isSend && draft.queueOnly === true,
     queueInsertBeforeIds,
-    composerDraft: !isGoalSubmission && queuedDraftEditing ? draft.composerDraft : undefined,
+    composerDraft: resolvedComposerDraft,
     model,
     reasoningEffort,
     permissionMode,

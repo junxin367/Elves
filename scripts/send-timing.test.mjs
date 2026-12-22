@@ -1497,6 +1497,132 @@ test("LP-0471：撤销重做不强滚底、粘贴解析行内芯片与上限提�
     "超出 10 处行内短引用必须提示上限",
   );
 
+  // 目标与定时标记粘贴回退校验：有效未来时间触发 onSetScheduledAt，过期时间/无能力/引用互斥给出提示
+  const badgeNotices = [];
+  const appliedBadges = [];
+  const validFuture = Date.now() + 3600_000;
+  handlersMod.applyPastedInlineMentions(
+    { hasGoal: true, inlineQuotes: [{ id: "q-x", kind: "message", text: "冲突引用" }] },
+    { onSetGoalMode: v => appliedBadges.push({ goal: v }), onNotice: (msg, isErr) => badgeNotices.push({ msg, isErr }) },
+  );
+  assert.ok(badgeNotices.some(n => n.msg.includes("目标模式暂不支持附带引用") && n.isErr));
+  handlersMod.applyPastedInlineMentions(
+    { scheduledAtMs: Date.now() - 10_000 },
+    { onSetScheduledAt: v => appliedBadges.push({ sched: v }), onNotice: (msg, isErr) => badgeNotices.push({ msg, isErr }) },
+  );
+  assert.ok(badgeNotices.some(n => n.msg.includes("定时时间已过期或超出 24 小时范围") && n.isErr));
+  handlersMod.applyPastedInlineMentions(
+    { scheduledAtMs: validFuture },
+    {
+      allowScheduledBadge: false,
+      onSetScheduledAt: v => appliedBadges.push({ sched: v }),
+      onNotice: (msg, isErr) => badgeNotices.push({ msg, isErr }),
+    },
+  );
+  assert.ok(badgeNotices.some(n => n.msg.includes("当前会话暂不支持定时发送") && n.isErr));
+  handlersMod.applyPastedInlineMentions(
+    { hasGoal: true },
+    { onSetGoalMode: v => appliedBadges.push({ goal: v }), onNotice: (msg, isErr) => badgeNotices.push({ msg, isErr }) },
+  );
+  handlersMod.applyPastedInlineMentions(
+    { scheduledAtMs: validFuture },
+    { onSetScheduledAt: v => appliedBadges.push({ sched: v }), onNotice: (msg, isErr) => badgeNotices.push({ msg, isErr }) },
+  );
+  assert.deepEqual(appliedBadges, [{ goal: true }, { sched: validFuture }]);
+
+  // indexKnownSkillsByPath 键须与 skill-path.js::skillIdentity 严格一致，确保粘贴时可命中目录元信息
+  const { skillIdentity } = await import("../assets/harness/skill-path.js");
+  const knownSkillMap = handlersMod.indexKnownSkillsByPath([
+    { kind: "skill", name: "review", path: "antigravity-skill:review", displayName: "Review", backend: "antigravity" },
+  ]);
+  assert.equal(
+    knownSkillMap.get(skillIdentity({ name: "review", path: "antigravity-skill:review" }))?.displayName,
+    "Review",
+    "indexKnownSkillsByPath 键格式须与 skillIdentity 一致",
+  );
+
+  // Ctrl+V 在 Text 节点 target 或缺少 target.closest 时须通过 parentElement / getPmHost 定位到 ProseMirror 宿主
+  {
+    const bridgeMod = await loadComposerSsrModule("/src/workspace/conversation/prosemirrorPromptBridge.ts");
+    const pmPromptMod = await import("../assets/harness/features/composer/prosemirror-prompt.js");
+    const fakeHost = {
+      nodeType: 1,
+      dataset: {},
+      classList: { toggle() {} },
+      setAttribute() {},
+      getAttribute: () => "false",
+      addEventListener() {},
+      removeEventListener() {},
+      contains: () => true,
+      blur() {},
+    };
+    const pastedCalls = [];
+    const fakePmModule = {
+      mountProseMirrorPrompt: () => ({
+        view: {
+          state: { doc: { content: { size: 2 }, descendants() {} }, selection: { from: 1, to: 1, empty: true } },
+          isDestroyed: false,
+          focus() {},
+          destroy() {},
+        },
+        getDisabled: () => false,
+        setDisabled() {},
+        syncEditable() {},
+        resetState() {},
+        undo: () => false,
+        redo: () => false,
+        closeHistoryGroup() {},
+        destroy() {},
+      }),
+      buildDocFromParts: pmPromptMod.buildDocFromParts,
+      extractStateFromDoc: pmPromptMod.extractStateFromDoc,
+      pastePmCodexSkills: (_el, parsed, knownById) => {
+        pastedCalls.push({ kind: "skill", parsed, knownSize: knownById.size });
+        return { handled: true, inserted: 1, duplicateCount: 0, overflowed: false, skippedOnly: false };
+      },
+    };
+    const bridge = bridgeMod.createProseMirrorPromptBridge(fakePmModule);
+    const editorHandle = bridge.createPromptEditor({
+      element: fakeHost,
+      placeholder: "",
+      readOnly: false,
+      disabled: false,
+      allowSkills: true,
+      allowedSkillBackend: "codex",
+      sendShortcut: "ctrl_enter",
+      initialSnapshot: { text: "", skills: [], fileMentions: [], inlineQuotes: [], hasGoal: false, scheduledAtMs: null },
+      onDocChanged() {},
+    });
+    try {
+      const coordTextNode = handlersMod.createLocalPasteCoordinator({
+        getBridge: () => null,
+        getAttachments: () => [],
+        isDisabled: () => false,
+        isLocked: () => false,
+        isReading: () => false,
+        setReading() {},
+        getVersion: () => 1,
+        getBackend: () => "codex",
+        getPmHost: () => fakeHost,
+        getKnownSkillsById: () => knownSkillMap,
+        onAddAttachments() {},
+      });
+      const handledFromTextNode = coordTextNode.handlePaste({
+        target: { nodeType: 3, parentElement: { closest: () => null } },
+        clipboardData: {
+          files: [],
+          getData: type => (type === "text/plain" ? "[$demo](/skills/demo/SKILL.md)" : ""),
+        },
+        preventDefault() {},
+      });
+      assert.equal(handledFromTextNode, true);
+      assert.equal(pastedCalls.length, 1, "Text 节点 target 须通过 getPmHost 走 ProseMirror AST 粘贴而非落入丢引用回退分支");
+      assert.equal(pastedCalls[0].knownSize, 1);
+    } finally {
+      editorHandle.destroy();
+    }
+  }
+
   // Ctrl+Shift+V 250ms 纯文本粘贴窗期内跳过 Codex Skill 还原
   {
     const pastedSkills = [];

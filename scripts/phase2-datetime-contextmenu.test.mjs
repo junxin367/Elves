@@ -662,6 +662,84 @@ test("W-26 统一剪贴板模块（lib/clipboard.ts）：完整导出、降级�
   const clipSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/lib/clipboard.ts"), "utf8");
   const clipCodeOnly = clipSrc.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
   assert.equal(/apps\/|assets\/harness\//.test(clipCodeOnly), false, "lib/clipboard.ts 代码不得引用业务层或旧脚本目录");
+
+  // 验证 serializeRichSkillSelection 保留命令 Skill backend/前导斜杠与文件提及 projectId/unresolved
+  const makeChipEl = (classes, attrs, labelText) => ({
+    nodeType: 1,
+    tagName: "SPAN",
+    classList: { contains: name => classes.includes(name) },
+    dataset: {},
+    attributes: attrs,
+    getAttribute(key) {
+      return this.attributes[key] ?? null;
+    },
+    hasAttribute(key) {
+      return Object.prototype.hasOwnProperty.call(this.attributes, key);
+    },
+    querySelector() {
+      return { textContent: labelText };
+    },
+    textContent: labelText,
+    childNodes: [],
+  });
+  const agySkillEl = makeChipEl(
+    ["inline-skill", "message-skill"],
+    {
+      "data-skill-name": "review",
+      "data-skill-path": "antigravity-skill:review",
+      "data-skill-backend": "antigravity",
+      "data-skill-display-name": "Review",
+    },
+    "Review",
+  );
+  const crossFileEl = makeChipEl(
+    ["inline-file", "message-file-mention"],
+    {
+      "data-file-mention-path": "src/app.ts",
+      "data-file-mention-dir": "false",
+      "data-file-mention-project-id": "proj-b",
+      "data-file-mention-unresolved": "true",
+    },
+    "app.ts",
+  );
+  const serialized = clipboardLib.serializeRichSkillSelection({
+    collapsed: false,
+    cloneContents() {
+      return {
+        querySelector: () => agySkillEl,
+        childNodes: [agySkillEl, { nodeType: 3, data: " " }, crossFileEl],
+      };
+    },
+  });
+  assert.ok(serialized, "含命令 Skill 与跨项目文件提及的选区须返回富文本剪贴板载荷");
+  assert.equal(serialized.plain, "/review @src/app.ts", "Antigravity 命令 Skill 纯文本须保留前导 /");
+  assert.match(serialized.html, /data-skill-backend="antigravity"/);
+  assert.match(serialized.html, /data-file-mention-project-id="proj-b"/);
+  assert.match(serialized.html, /data-file-mention-unresolved="true"/);
+
+  // 验证 serializeRichSkillSelection 保留 goalBadge / scheduledBadge（纯文本为空，HTML 保留 data-elves-* 与时间戳）
+  const futureMs = Date.now() + 3600_000;
+  const goalEl = makeChipEl(["inline-goal"], { "data-elves-goal": "1" }, "目标");
+  const scheduledEl = makeChipEl(["inline-scheduled"], { "data-elves-scheduled": "1", "data-scheduled-at-ms": String(futureMs) }, "定时发送 · 今天 15:00");
+  const goalClip = clipboardLib.serializeRichSkillSelection({
+    collapsed: false,
+    cloneContents: () => ({
+      querySelector: () => goalEl,
+      childNodes: [goalEl, { nodeType: 3, data: " 推进任务" }],
+    }),
+  });
+  assert.equal(goalClip?.plain, " 推进任务", "goalBadge 纯文本输出须保持为空");
+  assert.match(goalClip?.html || "", /data-elves-goal="1"/);
+
+  const schedClip = clipboardLib.serializeRichSkillSelection({
+    collapsed: false,
+    cloneContents: () => ({
+      querySelector: () => scheduledEl,
+      childNodes: [scheduledEl],
+    }),
+  });
+  assert.equal(schedClip?.plain, "", "仅选中 scheduledBadge 时纯文本须为空");
+  assert.match(schedClip?.html || "", new RegExp(`data-elves-scheduled="1"[^>]*data-scheduled-at-ms="${futureMs}"`));
 });
 
 test("UI-003 指针焦点抑制、零 !important 及 W-10/15/16/19/20/21/22/24 规格守卫", () => {

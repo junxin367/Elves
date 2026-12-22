@@ -964,13 +964,22 @@ function extractClipboardHtmlFragment(html?: any): any {
 
 function parsePastedInlineMentionsCore(
   html?: any,
-  { backend = "codex", includeSkills = true, includeFileMentions = true, includeInlineQuotes = false, includeOrder = true }: any = {},
+  {
+    backend = "codex",
+    includeSkills = true,
+    includeFileMentions = true,
+    includeInlineQuotes = false,
+    includeLeadBadges = false,
+    includeOrder = true,
+  }: any = {},
 ): any {
   if (typeof html !== "string" || typeof DOMParser !== "function") return null;
   const mayHaveSkill: any = includeSkills && html.includes("data-skill-path");
   const mayHaveFile: any = includeFileMentions && html.includes("data-file-mention-path");
   const mayHaveInlineQuote: any = includeInlineQuotes && html.includes("data-inline-quote-text");
-  if (!mayHaveSkill && !mayHaveFile && !mayHaveInlineQuote) return null;
+  const mayHaveGoal: any = includeLeadBadges && html.includes("data-elves-goal");
+  const mayHaveScheduled: any = includeLeadBadges && html.includes("data-elves-scheduled");
+  if (!mayHaveSkill && !mayHaveFile && !mayHaveInlineQuote && !mayHaveGoal && !mayHaveScheduled) return null;
   const targetBackend: any = backend === "claude" || backend === "antigravity" ? backend : "codex";
   let doc: any = null;
   try {
@@ -984,6 +993,8 @@ function parsePastedInlineMentionsCore(
   let hasContent: any = false;
   let pendingBlockBreak: any = false;
   let inlineOrder: any = 0;
+  let hasGoal = false;
+  let scheduledAtMs: number | null = null;
   const skills: any = [];
   const fileMentions: any = [];
   const inlineQuotes: any = [];
@@ -1008,7 +1019,38 @@ function parsePastedInlineMentionsCore(
     if (node.nodeType !== 1) return;
     if (node.hasAttribute?.("data-prompt-tail")) return;
     const cls: any = node.classList;
-    if (cls?.contains?.("inline-goal") || cls?.contains?.("inline-scheduled")) return;
+    if (cls?.contains?.("inline-goal") || cls?.contains?.("inline-scheduled")) {
+      // 用户要求（2026-12-22）：支持目标模式与定时发送标记复制粘贴还原；
+      // 仅识别带 data-elves-goal="1" / data-elves-scheduled="1" 且可见文字非空的本产品标记，防止外部 HTML 误注入。
+      if (includeLeadBadges) {
+        if (node.getAttribute?.("data-elves-goal") === "1" && sanitizeDisplayName(node.textContent || "")) {
+          hasGoal = true;
+          hasContent = true;
+        } else if (node.getAttribute?.("data-elves-scheduled") === "1" && sanitizeDisplayName(node.textContent || "")) {
+          const parsedMs = Number(node.getAttribute?.("data-scheduled-at-ms") || "");
+          if (scheduledAtMs == null && Number.isSafeInteger(parsedMs) && parsedMs > 0) {
+            scheduledAtMs = parsedMs;
+            hasContent = true;
+          }
+        }
+      }
+      return;
+    }
+    if (includeLeadBadges && node.getAttribute?.("data-elves-goal") === "1") {
+      if (sanitizeDisplayName(node.textContent || "")) {
+        hasGoal = true;
+        hasContent = true;
+      }
+      return;
+    }
+    if (includeLeadBadges && node.getAttribute?.("data-elves-scheduled") === "1") {
+      const parsedMs = Number(node.getAttribute?.("data-scheduled-at-ms") || "");
+      if (sanitizeDisplayName(node.textContent || "") && scheduledAtMs == null && Number.isSafeInteger(parsedMs) && parsedMs > 0) {
+        scheduledAtMs = parsedMs;
+        hasContent = true;
+      }
+      return;
+    }
     if (includeInlineQuotes) {
       const hasElvesQuoteMarker: any = Boolean(
         node.getAttribute?.("data-elves-inline-quote") === "1" || cls?.contains?.("inline-quote") || cls?.contains?.("message-inline-quote"),
@@ -1138,7 +1180,7 @@ function parsePastedInlineMentionsCore(
     if (block && hasContent) pendingBlockBreak = true;
   };
   for (const child of Array.from(root.childNodes || [])) visit(child, "BODY", false);
-  return { text, skills, fileMentions, inlineQuotes };
+  return { text, skills, fileMentions, inlineQuotes, hasGoal: scheduledAtMs != null ? false : hasGoal, scheduledAtMs };
 }
 
 export function parsePastedSkillsFromHtml(html?: any, backend: any = "codex"): any {
@@ -1213,9 +1255,12 @@ export function parsePastedInlineMentionsFromHtml(html?: any, optionsOrBackend: 
     includeSkills: true,
     includeFileMentions: true,
     includeInlineQuotes: true,
+    includeLeadBadges: true,
     includeOrder: true,
   });
-  if (!parsed || (!parsed.skills.length && !parsed.fileMentions.length && !parsed.inlineQuotes.length)) return null;
+  if (!parsed || (!parsed.skills.length && !parsed.fileMentions.length && !parsed.inlineQuotes.length && !parsed.hasGoal && parsed.scheduledAtMs == null)) {
+    return null;
+  }
   return parsed;
 }
 
