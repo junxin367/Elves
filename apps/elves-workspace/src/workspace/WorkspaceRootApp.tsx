@@ -2510,6 +2510,7 @@ export { resolveThreadCompactionControlState };
 // 同步地址栏 #thread=<id> 并在浏览器前进/后退时切换对应会话或新建页；手机端阅读器返回栈保留当前 #thread=<id> 不误触发切换。
 function useThreadHashHistorySync(params: {
   readonly active: boolean;
+  readonly authScope: string;
   readonly creating: boolean;
   readonly selectedThreadId: string | null;
   readonly selectedProjectId: string | null;
@@ -2524,13 +2525,16 @@ function useThreadHashHistorySync(params: {
     readonly replaceHistory?: boolean;
   }) => Promise<void>;
 }) {
-  const { active, creating, selectedThreadId, selectedProjectId, sidebar, onSwitchSessionView } = params;
+  const { active, authScope, creating, selectedThreadId, selectedProjectId, sidebar, onSwitchSessionView } = params;
   const prevSelectedThreadIdRef = useRef<string | null>(selectedThreadId);
+  const prevAuthScopeRef = useRef<string>(authScope);
 
   useEffect(() => {
     const prevId = prevSelectedThreadIdRef.current;
+    const prevScope = prevAuthScopeRef.current;
     prevSelectedThreadIdRef.current = selectedThreadId;
-    if (!active) return;
+    prevAuthScopeRef.current = authScope;
+    if (!active || !authScope) return;
     if (!creating && selectedThreadId) {
       syncThreadHash(selectedThreadId, { replace: true });
       // 对齐基线 6072e9be6（selection.js:523）：主会话选中状态提交后立即持久化 ("view", "last")，避免刚切完会话就关闭程序时丢失；
@@ -2538,13 +2542,13 @@ function useThreadHashHistorySync(params: {
       if (!consumeRestoredReadingPositionThread(selectedThreadId)) {
         rememberReadingPosition();
       }
-    } else if (prevId && !selectedThreadId) {
+    } else if (prevScope === authScope && prevId && !selectedThreadId) {
       consumeRestoredReadingPositionThread("");
       syncNewChatHash({ replace: true });
-      // 对齐基线 6072e9be6（selection.js:210,612）：显式回到新建会话时写入 threadId: null，下次重开保持停留在新建页。
-      rememberReadingPosition();
+      // 对齐基线 6072e9be6（selection.js:210,612）：仅同一授权域内显式回到新建会话时写入 threadId: null，登出/换授权重置绝不误清空原记录。
+      rememberReadingPosition(null, { allowClear: true });
     }
-  }, [active, creating, selectedThreadId]);
+  }, [active, authScope, creating, selectedThreadId]);
 
   useEffect(() => {
     if (!active || typeof window === "undefined") return;
@@ -2963,6 +2967,9 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         setSelectedProjectId(targetProjectId);
         // 按 v0.1.3 基线还原（UIP-0037 / selection.js:118）：进入新建会话时清理地址栏 #thread 参数。
         syncNewChatHash();
+        if (!selectedThreadId) {
+          rememberReadingPosition(null, { allowClear: true });
+        }
       } finally {
         if (!cancelled) runtime.consumePendingNativeProject();
       }
@@ -3269,9 +3276,12 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         ? threadLoadError.message
         : (readNonEmptyString(threadSlice?.historyError) ?? "")
       : "";
+  // 当 sessionStore.selectedThreadId 已由恢复/发首条消息写入而 React creating 状态尚未在下一帧 effect 置回 false 时，
+  // 主面板快照须反映真实 selectedThreadId，消除这 1 帧空窗内切后台读到 null 的边界竞态。
+  const effectiveCreatingForLivePane = creating && !selectedThreadId;
   mainPaneLiveRef.current = {
-    selectedThreadId: creating ? null : selectedThreadId,
-    creating,
+    selectedThreadId: effectiveCreatingForLivePane ? null : selectedThreadId,
+    creating: effectiveCreatingForLivePane,
     thread: (threadSlice?.thread as Record<string, unknown> | null) ?? null,
     followMessages: mainScrollAnchorRef.current?.getState().autoFollow ?? true,
     bindingEpoch: selectionMetaRef.current.epoch,
@@ -3622,6 +3632,9 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         syncNoticeOwner();
         setCreating(true);
         setSelectedProjectId(opts.projectId ?? null);
+        if (!selectedThreadId) {
+          rememberReadingPosition(null, { allowClear: true });
+        }
         if (!opts.retainDraft) {
           setCreationResetToken(v => v + 1);
           resetNewChatDraftAux();
@@ -3786,6 +3799,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
 
   useThreadHashHistorySync({
     active: authState.authenticated && authState.phase === "connected",
+    authScope: authState.authScope,
     creating,
     selectedThreadId,
     selectedProjectId,

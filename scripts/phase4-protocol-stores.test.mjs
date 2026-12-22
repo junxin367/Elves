@@ -13376,11 +13376,29 @@ test("[LP-0068][b7] 真实 readCache 激活与多实例统一：访问含 goal �
   threadCacheMod.threadDisplays.clear();
 
   try {
-    // 1) 生产连接激活链必须导出并调用 activateWorkspaceReadCache，统一绑定宿主 hostReadCache 并激活 scope（否则未激活时 put 必然被拒绝）
+    // 1) 生产连接激活链必须导出并调用 activateWorkspaceReadCache，统一绑定宿主 hostReadCache 并仅激活单一实例（不再并发打开 protocolReadCache 第二连接）
     assert.equal(typeof threadCacheMod.bindReadCache, "function", "thread-cache 必须导出 bindReadCache 以统一宿主与协议层 readCache 实例");
     assert.equal(typeof rtMod.activateWorkspaceReadCache, "function", "useWorkspaceRuntime 必须导出 activateWorkspaceReadCache 并在 onSessionConnected 激活");
-    rtMod.activateWorkspaceReadCache(scope68, hostReadCache);
+    const storesMod68 = await server.ssrLoadModule("/src/protocol/core/stores.ts");
+    const origProtocolActivate = storesMod68.readCache.activate;
+    let protocolActivateCalls = 0;
+    storesMod68.readCache.activate = async (...args) => {
+      protocolActivateCalls += 1;
+      return origProtocolActivate.apply(storesMod68.readCache, args);
+    };
+    try {
+      rtMod.activateWorkspaceReadCache(scope68, hostReadCache);
+    } finally {
+      storesMod68.readCache.activate = origProtocolActivate;
+    }
     assert.equal(hostReadCache.getActiveOwner(), scope68, "激活后宿主 readCache 的 owner 必须等于当前授权 scope");
+    assert.equal(protocolActivateCalls, 0, "绑定宿主 hostReadCache 后不得再并发激活 protocolReadCache 打开第二条 IndexedDB 连接");
+    await hostReadCache.put(scope68, "thread", "delegated-check", { id: "delegated-check", ok: true });
+    assert.deepEqual(
+      await storesMod68.readCache.get(scope68, "thread", "delegated-check"),
+      { id: "delegated-check", ok: true },
+      "绑定宿主 hostReadCache 后，协议层 core/stores::readCache 必须自动委托至同一宿主实例",
+    );
 
     const { liveStore, deferredReads, conv } = createDeferredReadConversationHarness({
       threadId,

@@ -9,6 +9,7 @@
 import { copyText as copyTextToClipboard, dismissToast, showToast } from "@elves/ui";
 import { type Dispatch, type MutableRefObject, type SetStateAction, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { clearRemoteChannels } from "../../../../../assets/harness/channels.js";
+import { recordDiagnostic as defaultRecordDiagnostic } from "../../../../../assets/harness/diagnostics.js";
 import { createScheduledMessageController } from "./scheduledMessageController";
 import { sharedEventsAvailable } from "../../../../../assets/harness/events-client.js";
 import { appearance as legacyAppearance } from "../../../../../assets/harness/features/appearance/theme.js";
@@ -347,6 +348,12 @@ export function createWorkspaceClearPrivateInputsHandler(
 
 // 按 6072e9be6 恢复（LP-0068）：旧位置 assets/harness/features/session/thread-display.js:166,191；
 // 连接就绪后统一绑定并激活宿主与协议层 readCache，确保 rememberThreadDisplay 与 selectAndLoadThread 读写同一已激活的 IndexedDB 实例。
+// 真机冷启动实测：首屏 React 挂载 + IndexedDB 打开在 Android WebView 上常达 240ms–285ms，
+// 原 250ms 超时位于临界线导致偶发放弃恢复并落回新建会话页；放宽至 1500ms（与 recovery-store 1000ms openTimeout 配套），
+// 正常快盘读取仍立即返回，不增加额外等待，同时保留对损坏/卡死库的兜底上限。
+export const RESTORE_LAST_SESSION_CACHE_TIMEOUT_MS = 1500;
+const RESTORE_CACHED_SIDEBAR_TIMEOUT_MS = 800;
+
 export function activateWorkspaceReadCache(
   scope: string | null | undefined,
   hostReadCache?:
@@ -359,11 +366,9 @@ export function activateWorkspaceReadCache(
   const normalized = typeof scope === "string" && scope.trim() ? scope.trim() : null;
   setReadScope(normalized);
   if (!normalized) return;
+  // 协议层已统一经 getActiveReadCache() 复用唯一 activeCache 实例，不再并发激活 protocolReadCache 打开第二条 IndexedDB 连接。
   if (typeof activeCache?.activate === "function") {
     swallow(Promise.resolve(activeCache.activate(normalized)));
-  }
-  if (activeCache !== (protocolReadCache as unknown) && typeof protocolReadCache?.activate === "function") {
-    swallow(Promise.resolve(protocolReadCache.activate(normalized)));
   }
 }
 
@@ -411,7 +416,7 @@ export async function restoreWorkspaceCachedSidebar(
     }
     return await activeCache.get!(normalized, "sidebar", "main");
   })().catch(() => null);
-  const cached = await optionalCachedRead(loadTask);
+  const cached = await optionalCachedRead(loadTask, RESTORE_CACHED_SIDEBAR_TIMEOUT_MS);
   if (!isCurrent() || sidebar.getLatestSnapshot() || !isValidCachedSidebarSnapshot(cached)) return false;
   return Boolean(sidebar.applyCachedSidebarSnapshot(cached));
 }
@@ -430,6 +435,10 @@ export interface RestoreWorkspaceLastSessionParams {
     | null;
   readonly isCurrent: () => boolean;
   readonly selectThread: (threadId: string, opts: { readonly replaceHistory: true }) => Promise<unknown> | unknown;
+  /** 可选覆盖读盘兜底超时（毫秒），默认 RESTORE_LAST_SESSION_CACHE_TIMEOUT_MS（1500ms）。 */
+  readonly cacheTimeoutMs?: number;
+  /** 可选诊断上报钩子（默认直连 diagnostics.js recordDiagnostic）。 */
+  readonly recordDiagnostic?: (name: string, fields?: Record<string, unknown>) => void;
 }
 
 const RESTORABLE_THREAD_ID_RE = /^[A-Za-z0-9_-]{1,120}$/;
@@ -448,6 +457,23 @@ export async function restoreWorkspaceLastSession(params: RestoreWorkspaceLastSe
     readonly get?: (targetScope: string, kind: string, id: string) => Promise<unknown> | unknown;
   };
   if (typeof activeCache?.get !== "function") return null;
+  const startedAt = typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
+  const elapsedMs = () => {
+    const now = typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
+    return Math.max(0, Math.round(now - startedAt));
+  };
+  const emitRestoreDiag = (fields: Record<string, unknown>) => {
+    const sink = params.recordDiagnostic ?? defaultRecordDiagnostic;
+    try {
+      sink("session.restore", { durationMs: elapsedMs(), ...fields });
+    } catch {
+      /* 诊断上报失败不得阻断会话恢复。 */
+    }
+  };
+  const timeoutMs =
+    typeof params.cacheTimeoutMs === "number" && Number.isFinite(params.cacheTimeoutMs) && params.cacheTimeoutMs > 0
+      ? params.cacheTimeoutMs
+      : RESTORE_LAST_SESSION_CACHE_TIMEOUT_MS;
   const loadTask = (async () => {
     if (typeof activeCache.activate === "function") {
       await activeCache.activate(normalized);
@@ -458,14 +484,33 @@ export async function restoreWorkspaceLastSession(params: RestoreWorkspaceLastSe
       readonly ephemeral?: unknown;
     } | null;
     const threadId = typeof view?.threadId === "string" && RESTORABLE_THREAD_ID_RE.test(view.threadId) ? view.threadId : null;
-    const display = threadId ? ((await activeCache.get!(normalized, "thread", threadId)) as { readonly id?: unknown } | null) : null;
-    return { view, threadId, display };
-  })().catch(() => null);
-  const saved = await optionalCachedRead(loadTask);
-  if (!saved?.threadId || !params.isCurrent() || readCurrentHashThreadId() || threadDeleted(saved.threadId)) return null;
+    // thread 展示元数据仅用于首屏预填与侧边/子智能体辅助判断；单条读取失败不得连带丢弃已命中的 ("view", "last")。
+    const display = threadId
+      ? ((await Promise.resolve(activeCache.get!(normalized, "thread", threadId)).catch(() => null)) as { readonly id?: unknown } | null)
+      : null;
+    return { ok: true as const, view, threadId, display };
+  })().catch(() => ({ ok: false as const, view: null, threadId: null, display: null }));
+  const saved = await optionalCachedRead(loadTask, timeoutMs);
+  if (saved === null) {
+    emitRestoreDiag({ phase: "failure", decision: "cancelled", reason: "timeout" });
+    return null;
+  }
+  if (!saved.ok) {
+    emitRestoreDiag({ phase: "failure", decision: "cancelled", reason: "native-failed" });
+    return null;
+  }
+  if (!saved.threadId) {
+    emitRestoreDiag({ phase: "complete", decision: "cancelled", reason: "success" });
+    return null;
+  }
+  if (!params.isCurrent() || readCurrentHashThreadId() || threadDeleted(saved.threadId)) {
+    emitRestoreDiag({ phase: "complete", decision: "cancelled", reason: "cancelled", threadId: saved.threadId });
+    return null;
+  }
   const id = saved.threadId;
   if (!persistentThreadDisplayAllowed(id, saved.display) || !persistentThreadDisplayAllowed(id, saved.view)) {
     discardPersistentThreadDisplay(id);
+    emitRestoreDiag({ phase: "complete", decision: "cancelled", reason: "cancelled", threadId: id });
     return null;
   }
   if (saved.display?.id === id) rememberThreadDisplay(saved.display, { persist: false });
@@ -479,6 +524,7 @@ export async function restoreWorkspaceLastSession(params: RestoreWorkspaceLastSe
   if (restoredRelatedView) setRelatedSessionView(restoredRelatedView);
   // 标记本次会话由持久化 ("view", "last") 恢复，避免 React 初渲染尚未还原滚动位置时被 useThreadHashHistorySync 用 scrollTop=0 抢先覆写。
   markRestoredReadingPositionThread(id);
+  emitRestoreDiag({ phase: "complete", decision: "applied", reason: "success", threadId: id });
   try {
     await params.selectThread(id, { replaceHistory: true });
   } catch (error) {
@@ -1881,7 +1927,7 @@ function createRuntimeAssembly(
         const initThread = hostDepsRef.current.initialThreadId?.trim();
         if (initThread && !sameIdentity) {
           swallow(bundle.conversation.selectAndLoadThread(initThread));
-        } else if (!sameIdentity) {
+        } else if (!sameIdentity && hostDepsRef.current.isSessionWindow !== true) {
           const initialSelectionVersion =
             typeof uiBridgeHandlers.getSelectionVersion === "function"
               ? uiBridgeHandlers.getSelectionVersion()
@@ -1939,6 +1985,7 @@ function createRuntimeAssembly(
       onAfterAuthReset: resetCtx => {
         currentRecoveryScope = null;
         setReadScope(null);
+        markRestoredReadingPositionThread(null);
         // 按 6072e9be6 恢复（LP-0002）：连接重置或登出时清除旧授权留下的待跳转通知。
         late.notificationOpen?.setPending(null);
         httpRecoveryAllowed = false;

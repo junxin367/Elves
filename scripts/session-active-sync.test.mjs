@@ -1986,6 +1986,62 @@ test("重开程序恢复退出前会话（restoreWorkspaceLastSession）：主�
           /boom/,
         );
         assert.equal(threadCacheMod.consumeRestoredReadingPositionThread("thread-err"), false, "selectThread 失败时须清回恢复跳过标记");
+
+        // 7) 慢盘读盘（超过旧 250ms 阈值的 320ms）在默认 1500ms 窗口内仍须成功恢复，且可选 thread 元数据读错不得丢弃已命中的 view/last
+        fakeLocation.hash = "";
+        selected.length = 0;
+        const restoreDiagnostics = [];
+        const slowRestoredId = await runtimeMod.restoreWorkspaceLastSession({
+          scope,
+          hostReadCache: {
+            activate: async () => {
+              await new Promise(resolve => setTimeout(resolve, 160));
+            },
+            get: async (_s, kind, id) => {
+              if (kind === "view" && id === "last") {
+                await new Promise(resolve => setTimeout(resolve, 160));
+                return { threadId: "thread-slow-idb" };
+              }
+              if (kind === "thread" && id === "thread-slow-idb") {
+                throw new Error("corrupt-thread-entry");
+              }
+              return null;
+            },
+          },
+          isCurrent: () => true,
+          selectThread: async (id, opts) => {
+            selected.push({ id, opts });
+          },
+          recordDiagnostic: (name, fields) => restoreDiagnostics.push({ name, fields }),
+        });
+        assert.equal(slowRestoredId, "thread-slow-idb", "320ms 慢盘冷启动不得再因旧 250ms 超时丢回新建页");
+        assert.deepEqual(selected, [{ id: "thread-slow-idb", opts: { replaceHistory: true } }]);
+        assert.equal(restoreDiagnostics.at(-1)?.name, "session.restore");
+        assert.equal(restoreDiagnostics.at(-1)?.fields?.decision, "applied");
+        assert.equal(restoreDiagnostics.at(-1)?.fields?.reason, "success");
+        assert.equal(restoreDiagnostics.at(-1)?.fields?.threadId, "thread-slow-idb");
+
+        // 8) 超过 cacheTimeoutMs 仍未返回时安全回退并上报 timeout 诊断
+        fakeLocation.hash = "";
+        selected.length = 0;
+        restoreDiagnostics.length = 0;
+        const timedOutRes = await runtimeMod.restoreWorkspaceLastSession({
+          scope,
+          cacheTimeoutMs: 30,
+          hostReadCache: {
+            activate: async () => {},
+            get: () => new Promise(resolve => setTimeout(() => resolve({ threadId: "thread-too-slow" }), 120)),
+          },
+          isCurrent: () => true,
+          selectThread: async (id, opts) => {
+            selected.push({ id, opts });
+          },
+          recordDiagnostic: (name, fields) => restoreDiagnostics.push({ name, fields }),
+        });
+        assert.equal(timedOutRes, null);
+        assert.equal(selected.length, 0);
+        assert.equal(restoreDiagnostics.at(-1)?.fields?.phase, "failure");
+        assert.equal(restoreDiagnostics.at(-1)?.fields?.reason, "timeout");
       } finally {
         threadCacheMod.markRestoredReadingPositionThread(null);
         relatedStateMod.setRelatedSessionView(prevRelatedView);
@@ -2045,13 +2101,108 @@ test("阅读位置采集与全路径滚动持久化：readingPosition 读取 [ro
     }
   });
 
+  // 被动隐藏/退出时（selectedId === null）不得覆写清空 view:last，仅显式 allowClear: true 允许写入 { threadId: null }
+  const coreStateMod2 = await importWorkspaceModule("apps/elves-workspace/src/protocol/core/state.ts");
+  const prevSess2 = coreStateMod2.session;
+  const prevScope2 = threadCacheMod.readScope;
+  const prevBound2 = threadCacheMod.getActiveReadCache();
+  const putCalls = [];
+  const scope2 = JSON.stringify(["dev-rp", 9]);
+  await withPatchedGlobals({ document: fakeDoc }, async () => {
+    const unregisterEmpty = lifecycleHooksMod.registerRuntimeMainPaneAdapter({
+      getState: () => ({
+        selectedThreadId: null,
+        creating: true,
+        thread: null,
+        followMessages: true,
+        bindingEpoch: 1,
+        bindingToken: "tok-empty",
+      }),
+    });
+    try {
+      coreStateMod2.setSession({ device: { id: "dev-rp", createdAtMs: 9 }, capabilities: {} });
+      threadCacheMod.setReadScope(scope2);
+      threadCacheMod.bindReadCache({
+        put: async (_s, kind, id, value) => {
+          putCalls.push({ kind, id, value });
+          return true;
+        },
+      });
+      threadCacheMod.markRestoredReadingPositionThread("thread-keep");
+      threadCacheMod.rememberReadingPosition();
+      assert.equal(putCalls.length, 0, "未传 allowClear 且当前无选中会话时，被动 rememberReadingPosition 不得把 view:last 覆写为 null");
+      assert.equal(threadCacheMod.consumeRestoredReadingPositionThread("thread-keep"), true, "被动空态跳过保存时不得提前清空 restoredReadingPositionThreadId");
+
+      threadCacheMod.rememberReadingPosition(null, { allowClear: true });
+      assert.equal(putCalls.length, 1, "显式 allowClear: true 必须持久化 { threadId: null }");
+      assert.equal(putCalls[0].kind, "view");
+      assert.equal(putCalls[0].id, "last");
+      assert.equal(putCalls[0].value.threadId, null);
+
+      // 桌面独立会话窗口（dataset.sessionWindow === "true"）不得覆写主窗口共享的 view:last
+      putCalls.length = 0;
+      const prevDocEl = fakeDoc.documentElement;
+      fakeDoc.documentElement = { dataset: { sessionWindow: "true" } };
+      try {
+        threadCacheMod.rememberReadingPosition({ threadId: "thread-side-win" }, { allowClear: true });
+        assert.equal(putCalls.length, 0, "独立会话窗口不得向主窗口共享的 view:last 写盘");
+      } finally {
+        fakeDoc.documentElement = prevDocEl;
+      }
+
+      // discardPersistentThreadDisplay（含 applyThreadDeletion）必须并行删除 transcript/thread 并在 view:last 匹配时一并清理，不误删其他会话
+      const deletedKeys = [];
+      let currentViewLast = { threadId: "thread-del-1" };
+      threadCacheMod.bindReadCache({
+        put: async () => true,
+        get: async (_s, kind, id) => (kind === "view" && id === "last" ? currentViewLast : null),
+        remove: async (_s, kind, id) => {
+          deletedKeys.push(`${kind}:${id}`);
+          if (kind === "view" && id === "last") currentViewLast = null;
+        },
+      });
+      threadCacheMod.discardPersistentThreadDisplay("thread-del-1");
+      await new Promise(resolve => setTimeout(resolve, 15));
+      assert.deepEqual(deletedKeys, ["transcript:thread-del-1", "thread:thread-del-1", "view:last"], "删除命中 view:last 的会话须一并清理 view:last");
+
+      deletedKeys.length = 0;
+      currentViewLast = { threadId: "thread-other" };
+      threadCacheMod.discardPersistentThreadDisplay("thread-del-2");
+      await new Promise(resolve => setTimeout(resolve, 15));
+      assert.deepEqual(deletedKeys, ["transcript:thread-del-2", "thread:thread-del-2"], "删除非当前 view:last 会话不得误删其他会话的 view:last");
+    } finally {
+      unregisterEmpty();
+      threadCacheMod.markRestoredReadingPositionThread(null);
+      threadCacheMod.bindReadCache(prevBound2);
+      threadCacheMod.setReadScope(prevScope2);
+      coreStateMod2.setSession(prevSess2);
+      lifecycleHooksMod.resetSessionLifecycleHooks();
+      lifecycleHooksMod.registerSessionLifecycleHooks(prevHooks);
+    }
+  });
+
   const runtimeSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts"), "utf8");
   assert.match(runtimeSrc, /restoreWorkspaceLastSession\s*\(/, "onSessionConnected 必须调用 restoreWorkspaceLastSession");
+  assert.match(runtimeSrc, /!sameIdentity && hostDepsRef\.current\.isSessionWindow !== true/, "独立会话窗口不得反抢主窗口的 restoreWorkspaceLastSession");
+  assert.match(runtimeSrc, /onAfterAuthReset[\s\S]{0,260}markRestoredReadingPositionThread\(null\)/, "登出/换授权重置后须复位恢复跳过标记");
   const rootSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
   assert.match(
     rootSrc,
     /consumeRestoredReadingPositionThread\(selectedThreadId\)[\s\S]{0,120}rememberReadingPosition\(\)/,
     "useThreadHashHistorySync 须保护刚恢复会话并在切换后立即写入 view:last",
+  );
+  assert.match(
+    rootSrc,
+    /else if \(prevScope === authScope && prevId && !selectedThreadId\)[\s\S]{0,240}rememberReadingPosition\(null,\s*\{\s*allowClear:\s*true\s*\}\)/,
+    "仅同一授权域内显式切回新建会话才允许携带 allowClear: true 持久化 threadId: null",
+  );
+  const deletionSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/protocol/sidebar/thread-deletion.ts"), "utf8");
+  assert.match(deletionSrc, /discardPersistentThreadDisplay\(id\)/, "applyThreadDeletion 必须通过 discardPersistentThreadDisplay 同步清理匹配的 view:last");
+  const pageLifecycleSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/protocol/session/page-lifecycle.ts"), "utf8");
+  assert.match(
+    pageLifecycleSrc,
+    /rememberReadingPosition\(\);\s*flushPendingTranscriptPersists\(\);\s*rememberTranscript\(\);/,
+    "visibilitychange 隐藏时须先排队写入轻量 view:last 再写入大体积 transcript",
   );
   const actionsSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationPaneActions.tsx"), "utf8");
   assert.match(

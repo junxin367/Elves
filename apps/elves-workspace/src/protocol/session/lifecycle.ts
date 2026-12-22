@@ -515,12 +515,14 @@ export function suspendPage(): any {
   setStreamRetry(null);
 }
 export function rememberPageInputs(): any {
-  flushPendingTranscriptPersists();
   if (session && getMainPaneRef("prompt")) {
     rememberDraft();
-    rememberTranscript();
     rememberReadingPosition();
+    flushPendingTranscriptPersists();
+    rememberTranscript();
+    return;
   }
+  flushPendingTranscriptPersists();
 }
 export async function connect(signal?: any): Promise<any> {
   if (connecting) return connecting;

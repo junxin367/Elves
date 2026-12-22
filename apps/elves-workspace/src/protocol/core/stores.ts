@@ -81,5 +81,36 @@ export const recoveryStore = /** @type {RecoveryStore} */ (/** @type {unknown} *
 /** @type {TranscriptCache} */
 export const transcriptCache = /** @type {TranscriptCache} */ (/** @type {unknown} */ (createTranscriptCache()));
 
+const BIND_READ_CACHE = Symbol.for("elves.bindReadCache");
+const defaultReadCache = /** @type {ReadCache} */ (/** @type {unknown} */ (createReadCache()));
+let activeReadCacheTarget: any = defaultReadCache;
+const readCacheOverrides = new Map<PropertyKey, unknown>();
+
+function bindSharedReadCacheTarget(nextCache?: any): any {
+  readCacheOverrides.clear();
+  activeReadCacheTarget = nextCache && nextCache !== readCache ? nextCache : defaultReadCache;
+  return activeReadCacheTarget;
+}
+
+// 统一宿主与协议层 readCache 委托代理：宿主绑定后，所有直接引用 core/stores::readCache 的协议模块
+// 自动复用同一实例与同一条 IndexedDB 连接，不再并发打开第二条连接造成冷启动锁竞争。
 /** @type {ReadCache} */
-export const readCache = /** @type {ReadCache} */ (/** @type {unknown} */ (createReadCache()));
+export const readCache: any = new Proxy(
+  {},
+  {
+    get(_target, prop) {
+      if (prop === BIND_READ_CACHE) return bindSharedReadCacheTarget;
+      if (readCacheOverrides.has(prop)) return readCacheOverrides.get(prop);
+      const value = activeReadCacheTarget?.[prop];
+      return typeof value === "function" ? value.bind(activeReadCacheTarget) : value;
+    },
+    set(_target, prop, value) {
+      readCacheOverrides.set(prop, value);
+      return true;
+    },
+    deleteProperty(_target, prop) {
+      readCacheOverrides.delete(prop);
+      return true;
+    },
+  },
+);

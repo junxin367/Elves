@@ -526,6 +526,9 @@ export function createReadCache({
   let owner = null,
     generation = 0,
     lifecycle = Promise.resolve();
+  let activePromise = null,
+    activeRevision = 0,
+    activateFailed = false;
   let opSeq = 0;
   // 内存态在途读写叠加层：在 get() 走独立 readonly 事务不阻塞于写队列的同时，
   // 严格保证同 key / 同 kind 的 Read-Your-Own-Writes（删后不复活旧值、写后立即可读），并保留内存 LRU accessedAt。
@@ -557,7 +560,10 @@ export function createReadCache({
         readIndex = meta.get("index");
       readIndex.onsuccess = () => {
         try {
-          if (!scope || owner !== scope || revision !== generation || readOwner.result !== scope) throw new Error("只读快照所属授权已变化");
+          if (!scope || owner !== scope || revision !== generation || readOwner.result !== scope) {
+            if (readOwner.result !== scope && activeRevision === revision) activePromise = null;
+            throw new Error("只读快照所属授权已变化");
+          }
           work(tx, Array.isArray(readIndex.result) ? readIndex.result : [], done, fail);
         } catch (error) {
           fail(error);
@@ -574,10 +580,73 @@ export function createReadCache({
     pendingKindInvalidations.clear();
     accessedAtOverlay.clear();
   };
+  const activateScope = scope => {
+    if (typeof scope !== "string" || !scope) return Promise.reject(new Error("只读快照缺少授权身份"));
+    if (owner !== scope) {
+      owner = scope;
+      generation++;
+      activePromise = null;
+      activeRevision = 0;
+      activateFailed = false;
+      clearPendingState();
+    } else if (activePromise && activeRevision === generation) {
+      return activePromise;
+    }
+    const revision = generation;
+    activateFailed = false;
+    // 冷启动多个模块会先后调用 activate(同 scope)：复用在途/已完成 Promise，
+    // 且优先用 readonly 事务核验 meta.owner，已匹配时免开 readwrite 排他锁，消除启动阶段写锁排队。
+    const task = enqueueLifecycle(async () => {
+      const matched = await transaction((tx, done, fail) => {
+        const read = tx.objectStore("meta").get("owner");
+        read.onsuccess = () => {
+          if (owner !== scope || generation !== revision) {
+            fail(new Error("授权已变化"));
+            return;
+          }
+          done(read.result === scope);
+        };
+      }, "readonly");
+      if (matched) return;
+      await transaction((tx, done, fail) => {
+        const meta = tx.objectStore("meta"),
+          read = meta.get("owner");
+        read.onsuccess = () => {
+          if (owner !== scope || generation !== revision) {
+            fail(new Error("授权已变化"));
+            return;
+          }
+          if (read.result !== scope) {
+            tx.objectStore("records").clear();
+            meta.put([], "index");
+            meta.put(scope, "owner");
+          }
+          done();
+        };
+      });
+    }).catch(error => {
+      if (activeRevision === revision && activePromise === task) {
+        activePromise = null;
+        activateFailed = true;
+      }
+      throw error;
+    });
+    activeRevision = revision;
+    activePromise = task;
+    return task;
+  };
+  // 仅当首次 activate(scope) 瞬态失败（如 IndexedDB 打开超时）时在后续读写前自动补激活自愈；
+  // 若已激活成功但被其他页签改写 meta.owner，activateFailed 为 false，仍严格按归属变化拒绝而不劫持其他页签。
+  const retryFailedActivation = (scope, revision) => {
+    if (owner === scope && generation === revision && activateFailed && !activePromise) {
+      void activateScope(scope).catch(() => {});
+    }
+  };
   const removeRecord = (scope, kind, id) => {
     const key = recordKey(kind, id),
       revision = generation;
     if (!scope || owner !== scope) return Promise.reject(new Error("只读快照所属授权已变化"));
+    retryFailedActivation(scope, revision);
     const opId = ++opSeq;
     pendingWrites.set(key, { scope, revision, kind, opId, type: "delete" });
     return deleteOwnedReadCacheEntries({
@@ -667,39 +736,14 @@ export function createReadCache({
     return { hit: false, value: null };
   };
   return {
-    activate(scope) {
-      if (typeof scope !== "string" || !scope) return Promise.reject(new Error("只读快照缺少授权身份"));
-      if (owner !== scope) {
-        owner = scope;
-        generation++;
-        clearPendingState();
-      }
-      const revision = generation;
-      return enqueueLifecycle(() =>
-        transaction((tx, done, fail) => {
-          const meta = tx.objectStore("meta"),
-            read = meta.get("owner");
-          read.onsuccess = () => {
-            if (owner !== scope || generation !== revision) {
-              fail(new Error("授权已变化"));
-              return;
-            }
-            if (read.result !== scope) {
-              tx.objectStore("records").clear();
-              meta.put([], "index");
-              meta.put(scope, "owner");
-            }
-            done();
-          };
-        }),
-      );
-    },
+    activate: activateScope,
     get(scope, kind, id) {
       const key = recordKey(kind, id),
         revision = generation;
       if (!scope || owner !== scope || revision !== generation) return Promise.reject(new Error("只读快照所属授权已变化"));
       const immediate = readPending(scope, revision, kind, key);
       if (immediate.hit) return Promise.resolve(immediate.value);
+      retryFailedActivation(scope, revision);
       // 使用独立 readonly 事务读取，避免被后台不相关 key 的 put() 写盘队列和 meta 写锁阻塞切会话热路径。
       return lifecycle.then(() => {
         if (!scope || owner !== scope || revision !== generation) return Promise.reject(new Error("只读快照所属授权已变化"));
@@ -745,6 +789,7 @@ export function createReadCache({
       if (!readCacheKinds.has(kind)) return Promise.reject(new Error("缓存类型无效"));
       const revision = generation;
       if (!scope || owner !== scope || revision !== generation) return Promise.reject(new Error("只读快照所属授权已变化"));
+      retryFailedActivation(scope, revision);
       return lifecycle.then(() => {
         if (!scope || owner !== scope || revision !== generation) return Promise.reject(new Error("只读快照所属授权已变化"));
         return owned(
@@ -867,6 +912,7 @@ export function createReadCache({
       const opId = ++opSeq,
         expiresAt = now() + maxAge;
       pendingWrites.set(key, { scope, revision, kind, opId, type: "put", serialized, expiresAt });
+      retryFailedActivation(scope, revision);
       const evictedKeys = [];
       let committedTime = 0;
       return enqueue(() =>
@@ -925,6 +971,7 @@ export function createReadCache({
       if (!scope || owner !== scope) return Promise.reject(new Error("只读快照所属授权已变化"));
       const revision = generation,
         opId = ++opSeq;
+      retryFailedActivation(scope, revision);
       pendingKindInvalidations.set(kind, { scope, revision, opId });
       for (const [key, entry] of pendingWrites) {
         if (entry.kind === kind && entry.scope === scope && entry.revision === revision && entry.opId < opId) {
@@ -950,6 +997,9 @@ export function createReadCache({
     clear(scope = owner) {
       owner = null;
       generation++;
+      activePromise = null;
+      activeRevision = 0;
+      activateFailed = false;
       clearPendingState();
       return enqueueLifecycle(() =>
         transaction((tx, done) => {

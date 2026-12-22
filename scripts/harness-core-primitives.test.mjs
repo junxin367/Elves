@@ -5512,6 +5512,57 @@ test("[LP-0760] recovery-store.js clear/owned/removeIfStaleOrCorrupt 过期、�
   });
   const cache = createReadCache({ indexedDB: rcIdb, now: () => fakeNow });
   await cache.activate("scope-a");
+  const modeCountAfterFirstActivate = modes.length;
+  await Promise.all([cache.activate("scope-a"), cache.activate("scope-a")]);
+  assert.equal(modes.length, modeCountAfterFirstActivate, "同 scope 重复/并发 activate 必须复用在途/已完成结果，不再排队额外事务");
+  await cache.put("scope-a", "thread", "t-1", { id: "t-1", title: "缓存标题" });
+
+  // 模拟冷启动：meta.owner 已匹配当前 scope 时，新实例 activate 必须仅走 readonly 事务、不开 readwrite 排他锁
+  const coldModes = [];
+  const coldCache = createReadCache({
+    indexedDB: createP0FakeIndexedDb(rcStores, mode => {
+      coldModes.push(mode);
+      return null;
+    }),
+    now: () => fakeNow,
+  });
+  await Promise.all([coldCache.activate("scope-a"), coldCache.activate("scope-a")]);
+  assert.deepEqual(coldModes, ["readonly"], "冷启动 meta.owner 已匹配时，并发 activate 须去重并仅执行一次 readonly 校验");
+  assert.deepEqual(await coldCache.get("scope-a", "thread", "t-1"), { id: "t-1", title: "缓存标题" });
+
+  // 跨页签改写 meta.owner 触发 owned 校验失败后，再次 activate(同 scope) 必须能够重新认领而非卡死在旧完成态
+  rcStores.meta.set("owner", "scope-hijacked");
+  await assert.rejects(() => coldCache.get("scope-a", "thread", "t-1"), /所属授权已变化/);
+  await coldCache.activate("scope-a");
+  assert.equal(rcStores.meta.get("owner"), "scope-a", "跨页签失主后再次 activate 须重新认领 owner");
+
+  // 首次 activate(scope) 因瞬态错误（如打开超时）失败后，后续 put/get 须自动补激活自愈；
+  // 而激活成功后遭跨页签改写 meta.owner 时仍严格拒绝，绝不劫持其他页签授权。
+  const flakyStores = { records: new Map(), meta: new Map() };
+  let failOpenOnce = true;
+  const baseFlakyIdb = createP0FakeIndexedDb(flakyStores);
+  const flakyIdb = {
+    open(name, version) {
+      if (failOpenOnce) {
+        failOpenOnce = false;
+        const req = { result: null, error: new Error("transient-open-fail"), onupgradeneeded: null, onsuccess: null, onerror: null };
+        queueMicrotask(() => req.onerror?.());
+        return req;
+      }
+      return baseFlakyIdb.open(name, version);
+    },
+  };
+  const flakyCache = createReadCache({ indexedDB: flakyIdb, now: () => fakeNow });
+  await assert.rejects(() => flakyCache.activate("scope-flaky"), /transient-open-fail/);
+  assert.equal(await flakyCache.put("scope-flaky", "view", "last", { threadId: "t-healed" }), true, "首次 activate 瞬态失败后，后续 put 须自动补激活自愈");
+  assert.deepEqual(await flakyCache.get("scope-flaky", "view", "last"), { threadId: "t-healed" });
+  flakyStores.meta.set("owner", "scope-other-tab");
+  await assert.rejects(
+    () => flakyCache.put("scope-flaky", "view", "last", { threadId: "t-hijack" }),
+    /所属授权已变化/,
+    "已激活成功后被跨页签换主必须继续拒绝，不得自动劫持",
+  );
+
   await cache.put("scope-a", "thread", "t-1", { id: "t-1", title: "缓存标题" });
 
   const putGate = Promise.withResolvers();

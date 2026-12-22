@@ -545,9 +545,10 @@ export function installPageLifecycle(): () => void {
       resetClaudeUsage();
       resetComposerMetrics();
       if (session) {
+        // 先排队写入轻量 ("view", "last") 再序列化大体积 transcript，避免移动端划掉进程时被大快照堵住。
+        rememberReadingPosition();
         flushPendingTranscriptPersists();
         rememberTranscript();
-        rememberReadingPosition();
       }
       retireForegroundReads();
       stopActivityTimer();

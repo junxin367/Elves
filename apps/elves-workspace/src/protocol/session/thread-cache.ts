@@ -62,10 +62,13 @@ export const threadDisplays = new Map<any, any>();
 export const cachedModelCatalogs = new Map<any, any>();
 const modelCatalogMemoryCache: any = createTimestampedMemoryCache({ store: cachedModelCatalogs });
 // 按 6072e9be6 恢复（LP-0068）：旧位置 assets/harness/core/stores.js & features/session/thread-cache.js:123-132
-// 统一协议层与宿主注入的 readCache 实例，避免 app.js 与 protocol/core/stores.ts 各自持有独立未激活实例导致 thread 缓存无法落盘。
+// 统一协议层与宿主注入的 readCache 实例，避免 app.js 与 protocol/core/stores.ts 各自持有独立未激活实例导致 thread 缓存无法落盘或双连接锁竞争。
+const BIND_READ_CACHE = Symbol.for("elves.bindReadCache");
 let activeReadCache: any = readCache;
 export function bindReadCache(nextCache?: any): any {
   activeReadCache = nextCache || readCache;
+  const bindShared = (readCache as Record<symbol, unknown> | null)?.[BIND_READ_CACHE];
+  if (typeof bindShared === "function") bindShared(nextCache);
   return activeReadCache;
 }
 export function getActiveReadCache(): any {
@@ -114,8 +117,9 @@ export function discardPersistentThreadDisplay(id?: any): any {
     positionRevision = readingPositionRevision;
   if (!scope || scope !== privateInputScope(session)) return;
   void (async () => {
-    await activeReadCache.remove(scope, "transcript", id);
-    await activeReadCache.remove(scope, "thread", id);
+    // 并行同步发起 transcript 与 thread 移除，确保同一微任务周期内双键即进入清理队列。
+    await Promise.all([Promise.resolve(activeReadCache.remove(scope, "transcript", id)), Promise.resolve(activeReadCache.remove(scope, "thread", id))]);
+    if (typeof activeReadCache.get !== "function") return;
     const position = await activeReadCache.get(scope, "view", "last");
     if (
       generation === readGeneration &&
@@ -575,13 +579,27 @@ export function readingPosition(): any {
     anchor: anchor?.key ? { key: anchor.key, offset: anchor.offset } : null,
   };
 }
-export function rememberReadingPosition(position: any = null): any {
+function isIndependentSessionWindow(): boolean {
+  if (typeof document !== "undefined" && document.documentElement?.dataset?.sessionWindow === "true") return true;
+  if (typeof location !== "undefined" && typeof location.search === "string") {
+    return new URLSearchParams(location.search).get("sessionWindow") === "1";
+  }
+  return false;
+}
+export function rememberReadingPosition(position: any = null, options?: { readonly allowClear?: boolean }): any {
   clearTimeout(readingPositionTimer);
   readingPositionTimer = null;
+  // 桌面独立会话窗口（?sessionWindow=1）不写入主窗口共享的 ("view", "last")，防止独立窗口劫持主窗口下次冷启动恢复目标。
+  if (isIndependentSessionWindow()) return;
+  const nextPosition = position && position.threadId === readMainSessionState().selectedId ? position : readingPosition();
+  // 仅显式切入新建会话（allowClear: true）才允许写入 { threadId: null }；
+  // 冷启动恢复未落地或超时被动停留在新建页时，visibilitychange / pagehide 等被动保存不得把原会话覆写清空。
+  if (!nextPosition?.threadId && options?.allowClear !== true) return;
   restoredReadingPositionThreadId = null;
-  cacheDisplayData("view", "last", position && position.threadId === readMainSessionState().selectedId ? position : readingPosition());
+  cacheDisplayData("view", "last", nextPosition);
 }
 export function scheduleReadingPosition(): any {
+  if (isIndependentSessionWindow()) return;
   clearTimeout(readingPositionTimer);
   readingPositionTimer = setTimeout(rememberReadingPosition, 500);
 }

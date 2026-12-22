@@ -2,7 +2,7 @@ import { $, notice } from "../ui/host-hooks";
 import { renderApprovals, renderSidebar, showWelcome, updateComposer } from "../core/actions";
 import { cancelPaneOptimizationsForThread, getMainPaneRef, readMainSessionState } from "../core/pane-registry";
 import { getBusy, getSidebar, getStopping, session } from "../core/state";
-import { readCache, recoveryStore, transcriptCache } from "../core/stores";
+import { recoveryStore, transcriptCache } from "../core/stores";
 import { approvalDrafts, approvalReplies, blockingRequestStates, questionDrafts, questionReplyReceipts } from "../approval-state";
 import { compactionLocked, compactions, persistCompactions } from "../conversation/compaction";
 import { clearThreadInlineError } from "../conversation/history-state";
@@ -25,7 +25,15 @@ import { queuedActionBusy, queuedEditChain, queuedEditChecks, queuedEdits, sanit
 import { antigravityThreadId, privateInputScope } from "../session/capabilities";
 import { returnToParentSession } from "../session/related";
 import { relatedBackPending, relatedSessionView } from "../session/related-state";
-import { cacheDisplayData, readScope, sidebarSnapshot, threadDisplayKey, threadDisplays, threadEphemeralState } from "../session/thread-cache";
+import {
+  cacheDisplayData,
+  discardPersistentThreadDisplay,
+  readScope,
+  sidebarSnapshot,
+  threadDisplayKey,
+  threadDisplays,
+  threadEphemeralState,
+} from "../session/thread-cache";
 import { sessionMenu, sessionTools } from "../session/shell-hooks";
 import { sidebarBusy } from "./actions";
 import { clearManualUnreadHold } from "./list-state";
@@ -181,8 +189,8 @@ export function applyThreadDeletion(id?: any, deviceId: any = deletionHostHooks.
   if (session?.device.id === deviceId) removeLiveThreadStore(privateInputScope(session), id);
   if (session?.device.id === deviceId) threadDisplays.delete(threadDisplayKey(id));
   if (readScope && session?.device.id === deviceId) {
-    void readCache.remove(readScope, "transcript", id).catch(() => {});
-    void readCache.remove(readScope, "thread", id).catch(() => {});
+    // 除移除 transcript/thread 外，同步校验并在 ("view", "last") 指向被删会话时一并清除，防止删后立即强杀导致下次冷启动误恢复已删会话。
+    discardPersistentThreadDisplay(id);
   }
   const key: any = threadDeletionKey(id, deviceId),
     previous: any = threadDeletions.get(key);
