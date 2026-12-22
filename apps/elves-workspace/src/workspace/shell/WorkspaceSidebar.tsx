@@ -80,6 +80,7 @@ import {
 import { SidebarRecentView } from "./SidebarRecentView";
 import { SidebarRenameDialog, type ThreadAutoNamingMode } from "./SidebarRenameDialog";
 import { type RowMenuOpenOptions, SidebarThreadActionSlot, handleRowMenuButtonKeyDown } from "./SidebarRowBadges";
+import { type SidebarMenuRowAnchorSnapshot, captureSidebarMenuRowAnchor, useSidebarContextMenuAnchorSync } from "./sidebarContextMenuAnchor";
 import { renderOpenInTargetIcon } from "./WorkspaceHeaderControls";
 import {
   OPEN_IN_SUBMENU_CACHE_TTL_MS,
@@ -1495,6 +1496,10 @@ export function WorkspaceSidebar({
   const [contextMenuTarget, setContextMenuTarget] = useState<ActiveContextMenuTarget | null>(null);
   const [contextMenuOpen, setContextMenuOpen] = useState(false);
   const [renameTarget, setRenameTarget] = useState<SidebarThreadEntry | null>(null);
+  const sidebarPanelRef = useRef<HTMLElement | null>(null);
+  const sidebarContentRef = useRef<HTMLDivElement | null>(null);
+  const lastScrollbarWidthRef = useRef<number>(0);
+  const menuAnchorSnapshotRef = useRef<SidebarMenuRowAnchorSnapshot | null>(null);
 
   const { handleRowPointerDown, handleRowContextMenu, consumeRecentContextMenu, consumeSwallowedClick, disposeGesture } = useSidebarLongPress();
 
@@ -2281,15 +2286,33 @@ export function WorkspaceSidebar({
   // S6 BUG ④：仅真实桌面宽屏环境且 canOpenInWindow 为真时显示「独立窗口打开」（对齐 openInModel.ts:436）。
   const effectiveCanOpenInWindow = platform === "desktop" && canOpenInWindow && isWideViewport !== false && !drawerMode;
 
+  const findThreadByRowKey = useCallback(
+    (rowKey: string): SidebarThreadEntry | null => {
+      const idx = rowKey.lastIndexOf(":");
+      const threadId = idx >= 0 ? rowKey.slice(idx + 1) : rowKey;
+      if (!threadId) return null;
+      for (const item of [...(liveRecentThreads ?? []), ...livePinnedThreads]) {
+        if (item.id === threadId) return item;
+      }
+      for (const group of liveGroups) {
+        const hit = (group.threads ?? []).find(item => item.id === threadId);
+        if (hit) return hit;
+      }
+      return null;
+    },
+    [liveGroups, livePinnedThreads, liveRecentThreads],
+  );
+
   // 用户要求右键菜单不能因侧栏刷新再次弹出，也不能沿用刷新前的屏幕坐标；
   // 侧栏原位复用同一触发按钮时直接保留原绑定并跳过无变化菜单重建，换绑新行时按行内偏移重算锚点。
   const contextMenuItems = useMemo<ContextMenuItem[]>(() => {
     if (!contextMenuTarget) return [];
     if (contextMenuTarget.kind === "project") {
+      const liveProject = liveGroups.find(item => item.id === contextMenuTarget.project.id) ?? contextMenuTarget.project;
       const openInExplorerAvailable = canOpenInExplorer || Boolean(onOpenProjectInExplorer);
-      const projectHasDirectory = Boolean((contextMenuTarget.project.cwd ?? contextMenuTarget.project.path)?.trim());
+      const projectHasDirectory = Boolean((liveProject.cwd ?? liveProject.path)?.trim());
       return buildProjectContextMenuItems({
-        pinned: contextMenuTarget.project.pinned,
+        pinned: liveProject.pinned,
         platform,
         canOpenInExplorer: openInExplorerAvailable,
         openInExplorerDisabled: openInExplorerAvailable && !projectHasDirectory,
@@ -2308,11 +2331,11 @@ export function WorkspaceSidebar({
         disabled: desc.disabled || (desc.id === "remove-project" && !onRemoveProject),
         danger: desc.danger,
         separatorBefore: desc.separatorBefore,
-        onSelect: () => dispatchProjectAction(desc.id, contextMenuTarget.project),
+        onSelect: () => dispatchProjectAction(desc.id, liveProject),
       }));
     }
 
-    const rawThread = contextMenuTarget.thread;
+    const rawThread = findThreadByRowKey(contextMenuTarget.thread.id) ?? contextMenuTarget.thread;
     const isPinned = Boolean(rawThread.pinned || pinnedThreadIdSet.has(rawThread.id));
     const thread = isPinned !== Boolean(rawThread.pinned) ? { ...rawThread, pinned: isPinned } : rawThread;
     const status = resolveSessionStatus(thread);
@@ -2422,8 +2445,10 @@ export function WorkspaceSidebar({
     effectiveCanOpenInWindow,
     effectiveScope,
     explorerIconFallback,
+    findThreadByRowKey,
     getThreadDeletion,
     isThreadBackendConnected,
+    liveGroups,
     onAddFolder,
     onLoadThreadOpenInTargets,
     onOpenProjectInExplorer,
@@ -2473,46 +2498,44 @@ export function WorkspaceSidebar({
     [canOpenInLocalApp, onLoadThreadOpenInTargets, rowMenuDisabled, storeScope],
   );
 
-  const findThreadByRowKey = useCallback(
-    (rowKey: string): SidebarThreadEntry | null => {
-      const idx = rowKey.lastIndexOf(":");
-      const threadId = idx >= 0 ? rowKey.slice(idx + 1) : rowKey;
-      if (!threadId) return null;
-      for (const item of [...(liveRecentThreads ?? []), ...livePinnedThreads]) {
-        if (item.id === threadId) return item;
-      }
-      for (const group of liveGroups) {
-        const hit = (group.threads ?? []).find(item => item.id === threadId);
-        if (hit) return hit;
-      }
-      return null;
+  const openThreadContextMenu = useCallback(
+    (thread: SidebarThreadEntry, inPrioritySection: boolean, point: ContextMenuPoint, opts?: RowMenuOpenOptions, rowKey?: string) => {
+      menuAnchorSnapshotRef.current = captureSidebarMenuRowAnchor({
+        root: sidebarContentRef.current,
+        descriptor: { kind: "thread", targetId: thread.id, rowKey: rowKey ?? null },
+        point,
+        alignRightEdge: Boolean(opts?.restoreFocusTarget),
+      });
+      setContextMenuTarget({
+        kind: "thread",
+        thread,
+        inPrioritySection,
+        point,
+        restoreFocusOnClose: opts?.restoreFocusOnClose ?? false,
+        restoreFocusTarget: opts?.restoreFocusTarget ?? null,
+      });
+      setContextMenuOpen(true);
     },
-    [liveGroups, livePinnedThreads, liveRecentThreads],
+    [],
   );
 
-  const openThreadContextMenu = useCallback((thread: SidebarThreadEntry, inPrioritySection: boolean, point: ContextMenuPoint, opts?: RowMenuOpenOptions) => {
-    setContextMenuTarget({
-      kind: "thread",
-      thread,
-      inPrioritySection,
-      point,
-      restoreFocusOnClose: opts?.restoreFocusOnClose ?? false,
-      restoreFocusTarget: opts?.restoreFocusTarget ?? null,
-    });
-    setContextMenuOpen(true);
-  }, []);
-
   const handleRecentOpenThreadContextMenu = useCallback(
-    (thread: SidebarThreadEntry, inPrioritySection: boolean, point: ContextMenuPoint, opts?: RowMenuOpenOptions) => {
+    (thread: SidebarThreadEntry, inPrioritySection: boolean, point: ContextMenuPoint, opts?: RowMenuOpenOptions, rowKey?: string) => {
       if (!opts) {
-        const prefix = inPrioritySection ? "recent:priority:" : "recent:";
-        const candidateKeys = [`${prefix}${thread.id}`, `recent:pinned:${thread.id}`, `recent:regular:${thread.id}`];
+        const candidateKeys = rowKey
+          ? [rowKey]
+          : [
+              `${inPrioritySection ? "priority" : "pinned"}:${thread.id}`,
+              `recent:${inPrioritySection ? "priority:" : ""}${thread.id}`,
+              `recent:pinned:${thread.id}`,
+              `recent:regular:${thread.id}`,
+            ];
         for (const key of candidateKeys) {
-          const handled = consumeRecentContextMenu(key, point, (pt, openOpts) => openThreadContextMenu(thread, inPrioritySection, pt, openOpts));
+          const handled = consumeRecentContextMenu(key, point, (pt, openOpts) => openThreadContextMenu(thread, inPrioritySection, pt, openOpts, key));
           if (handled !== null) return;
         }
       }
-      openThreadContextMenu(thread, inPrioritySection, point, opts);
+      openThreadContextMenu(thread, inPrioritySection, point, opts, rowKey);
     },
     [consumeRecentContextMenu, openThreadContextMenu],
   );
@@ -2550,6 +2573,12 @@ export function WorkspaceSidebar({
       const rowKey = `project:${project.id}`;
       const isProjectMenuOpen = contextMenuOpen && contextMenuTarget?.kind === "project" && contextMenuTarget.project.id === project.id;
       const openMenuAt = (point: ContextMenuPoint, opts?: RowMenuOpenOptions) => {
+        menuAnchorSnapshotRef.current = captureSidebarMenuRowAnchor({
+          root: sidebarContentRef.current,
+          descriptor: { kind: "project", targetId: project.id, rowKey },
+          point,
+          alignRightEdge: Boolean(opts?.restoreFocusTarget),
+        });
         setContextMenuTarget({
           kind: "project",
           project,
@@ -2560,7 +2589,11 @@ export function WorkspaceSidebar({
         setContextMenuOpen(true);
       };
       return (
-        <div {...buildRowContextMenuHandlers(rowKey, openMenuAt)} className="group/project flex min-w-0 flex-1 items-center justify-between gap-2">
+        <div
+          data-sidebar-row-key={rowKey}
+          {...buildRowContextMenuHandlers(rowKey, openMenuAt)}
+          className="group/project flex min-w-0 flex-1 items-center justify-between gap-2"
+        >
           {/* 对齐旧基线 sidebar/list.js:1757：项目行仅使用展开/折叠文件夹图标 + 项目名称，不加左侧箭头与右侧数字计数。 */}
           {/* 按 6072e9be6 恢复（LP-0739）：旧位置 assets/harness/features/sidebar/list.js:1747,1757；悬浮提示完整项目目录。 */}
           <span title={project.cwd || project.path || project.name || row.label} className="inline-flex min-w-0 flex-1 items-center gap-2">
@@ -2612,10 +2645,11 @@ export function WorkspaceSidebar({
       const rowKey = `thread:${row.projectId ?? "pinned"}:${thread.id}`;
       const { status, badges, titleText, titleTooltip, threadBackend } = resolveProjectThreadRowMeta(thread, getThreadDeletion(thread.id));
       // S6 BUG ②：项目视图中不存在「优先事项」分组，inPrioritySection 恒为 false，禁止误显「移出分组」（仅最近视图优先事项分组显示）。
-      const openMenuAt = (point: ContextMenuPoint, opts?: RowMenuOpenOptions) => openThreadContextMenu(thread, false, point, opts);
+      const openMenuAt = (point: ContextMenuPoint, opts?: RowMenuOpenOptions) => openThreadContextMenu(thread, false, point, opts, rowKey);
 
       return (
         <div
+          data-sidebar-row-key={rowKey}
           data-deletion-locked={badges.isDeletionLocked ? "true" : undefined}
           {...buildRowContextMenuHandlers(rowKey, openMenuAt, () => prefetchThreadOpenInTargets(thread))}
           className={cn("group/thread flex min-w-0 flex-1 items-center justify-between gap-2", badges.isDeletionLocked && "opacity-60")}
@@ -2676,9 +2710,26 @@ export function WorkspaceSidebar({
   // 用户要求会话栏滚动条位于右侧边距内、不占用内容区域：
   // 实测 #sidebar-content 的真实滚动条占位宽度（配合 scrollbar-gutter:stable 与负右边距），写入 --sidebar-scrollbar-width 以精确抵消右侧内边距；
   // 隐藏或桌面折叠态（sidebarPanel.offsetWidth <= 0）保留上次有效值避免误写；Windows/Linux 经典细滚动条落入右侧 12px 边距槽位，macOS/Android 覆盖式滚动条（0px）保留完整 12px 右侧留白。
-  const sidebarPanelRef = useRef<HTMLElement | null>(null);
-  const sidebarContentRef = useRef<HTMLDivElement | null>(null);
-  const lastScrollbarWidthRef = useRef<number>(0);
+  const closeSidebarContextMenu = useCallback(() => {
+    menuAnchorSnapshotRef.current = null;
+    setContextMenuOpen(false);
+    setContextMenuTarget(null);
+  }, []);
+  const moveSidebarContextMenuPoint = useCallback((nextPoint: ContextMenuPoint) => {
+    setContextMenuTarget(prev => (prev ? { ...prev, point: nextPoint } : prev));
+  }, []);
+  useSidebarContextMenuAnchorSync({
+    open: contextMenuOpen,
+    sidebarVisible,
+    sidebarOpen: effectiveSidebarOpen,
+    drawerMode,
+    contentRef: sidebarContentRef,
+    snapshotRef: menuAnchorSnapshotRef,
+    currentPoint: contextMenuTarget?.point ?? null,
+    syncKey: effectiveViewMode === "recent" ? displayedRecentView : displayedTree,
+    onMovePoint: moveSidebarContextMenuPoint,
+    onClose: closeSidebarContextMenu,
+  });
 
   useEffect(() => {
     const panel = sidebarPanelRef.current;
@@ -2920,6 +2971,8 @@ export function WorkspaceSidebar({
                   onSelectThread={thread => onSelectThread?.(thread)}
                   onOpenThreadContextMenu={handleRecentOpenThreadContextMenu}
                   onRowPointerDown={handleRecentRowPointerDown}
+                  onRowContextMenu={handleRowContextMenu}
+                  onDisposeRowMenuGesture={disposeGesture}
                   consumeSwallowedLongPressClick={consumeSwallowedClick}
                   onShowMoreLocalRecent={() => sidebarStore.getState().expandRecentLimit(RECENT_LIMIT_STEP)}
                   onLoadMoreServer={onLoadMore}
@@ -3007,7 +3060,10 @@ export function WorkspaceSidebar({
           restoreFocusTarget={contextMenuTarget?.restoreFocusTarget ?? null}
           onOpenChange={nextOpen => {
             setContextMenuOpen(nextOpen);
-            if (!nextOpen) setContextMenuTarget(null);
+            if (!nextOpen) {
+              menuAnchorSnapshotRef.current = null;
+              setContextMenuTarget(null);
+            }
           }}
           isDesktopClient={platform === "desktop"}
           isAndroidContainer={platform === "android"}

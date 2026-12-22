@@ -41,12 +41,14 @@ export {
 
 export {
   COMPACT_CONTEXT_MENU_MIN_WIDTH,
+  CONTEXT_MENU_MAX_HEIGHT,
   CONTEXT_MENU_MIN_WIDTH,
   CONTEXT_MENU_VIEWPORT_MARGIN,
   CONTEXT_SUBMENU_OFFSET,
   computeContextMenuPosition,
   computeSubmenuPosition,
   platformContextShortcuts,
+  resolveContextMenuMaxHeight,
   shouldYieldToNativeTouchMenu,
   type ContextMenuPositionParams,
   type ContextMenuPositionResult,

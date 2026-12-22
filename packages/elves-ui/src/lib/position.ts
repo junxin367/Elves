@@ -16,23 +16,38 @@ export interface HorizontalViewportRect {
   width: number;
 }
 
+export interface ViewportRect extends HorizontalViewportRect {
+  top: number;
+  height: number;
+}
+
 export type MenuHorizontalAlign = "start" | "end";
+
+/**
+ * 读取当前实际可视区域的完整四边几何（包含手机缩放、软键盘或地址栏伸缩产生的 offsetLeft / offsetTop 与实际 width / height）；
+ * 水平与垂直维度独立校验并在缺失 visualViewport 时各自回退到 window.innerWidth / window.innerHeight。
+ */
+export function getVisualViewportRect(fallbackWidth = 1366, fallbackHeight = 768): ViewportRect {
+  if (typeof window === "undefined") {
+    return { left: 0, top: 0, width: fallbackWidth, height: fallbackHeight };
+  }
+  const vv = window.visualViewport;
+  const hasVvWidth = Boolean(vv && Number.isFinite(vv.width) && vv.width > 0);
+  const hasVvHeight = Boolean(vv && Number.isFinite(vv.height) && vv.height > 0);
+  const left = hasVvWidth && vv && Number.isFinite(vv.offsetLeft) ? vv.offsetLeft : 0;
+  const top = hasVvHeight && vv && Number.isFinite(vv.offsetTop) ? vv.offsetTop : 0;
+  const width = hasVvWidth && vv ? vv.width : Number.isFinite(window.innerWidth) && window.innerWidth > 0 ? window.innerWidth : fallbackWidth;
+  const height = hasVvHeight && vv ? vv.height : Number.isFinite(window.innerHeight) && window.innerHeight > 0 ? window.innerHeight : fallbackHeight;
+  return { left, top, width, height };
+}
 
 /**
  * 读取当前实际可视区域的水平边界（包含缩放和平移产生的 offsetLeft 与实际 width）；
  * 无 visualViewport 环境时回退到 window.innerWidth。
  */
 export function getVisualViewportHorizontalRect(fallbackWidth = 1366): HorizontalViewportRect {
-  if (typeof window === "undefined") return { left: 0, width: fallbackWidth };
-  const vv = window.visualViewport;
-  if (vv && Number.isFinite(vv.width) && vv.width > 0) {
-    return {
-      left: Number.isFinite(vv.offsetLeft) ? vv.offsetLeft : 0,
-      width: vv.width,
-    };
-  }
-  const width = Number.isFinite(window.innerWidth) && window.innerWidth > 0 ? window.innerWidth : fallbackWidth;
-  return { left: 0, width };
+  const { left, width } = getVisualViewportRect(fallbackWidth);
+  return { left, width };
 }
 
 /**

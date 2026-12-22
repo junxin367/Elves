@@ -9752,3 +9752,92 @@ test("[LP-0599] Goal 草稿恢复判等忽略 quotes[].id 与 goalMode 归一化
     assert.match(restoreBlock, /permissionBackend/, "LP-0599：onRestoreDraft 须保留 record.draft.permissionBackend");
   });
 });
+
+test("侧栏右键菜单定位回归：最近视图统一接入长按手势控制器与行内相对偏移刷新/滚动跟随", async () => {
+  const { importWorkspaceModule } = await import("./workspace-ts-test-loader.mjs");
+  const anchorMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/shell/sidebarContextMenuAnchor.ts");
+
+  // 1) 行内相对偏移纯几何评估：保持原位、随列表重排/滚动平移、滚出侧栏可视区或行移除时自动关闭
+  const baseRow = { left: 12, top: 140, right: 268, bottom: 188, width: 256, height: 48 };
+  const scroller = { left: 0, top: 96, right: 280, bottom: 720, width: 280, height: 624 };
+  const pointerSnap = {
+    kind: "thread",
+    targetId: "t-anchor-1",
+    rowKey: "priority:t-anchor-1",
+    hadInitialDom: true,
+    initialPoint: { x: 92, y: 162 },
+    hasRowOffset: true,
+    offsetX: 92 - baseRow.left,
+    offsetY: 162 - baseRow.top,
+    offsetFromRight: 92 - baseRow.right,
+    alignRightEdge: false,
+  };
+
+  assert.deepEqual(
+    anchorMod.evaluateSidebarMenuRowAnchor({
+      snapshot: pointerSnap,
+      rowRect: baseRow,
+      scrollerRect: scroller,
+      currentPoint: { x: 92, y: 162 },
+    }),
+    { action: "keep" },
+  );
+
+  // 列表上方插入新会话使目标行下移 49px：保留同一弹层并按行内相对偏移重算 point
+  assert.deepEqual(
+    anchorMod.evaluateSidebarMenuRowAnchor({
+      snapshot: pointerSnap,
+      rowRect: { ...baseRow, top: 189, bottom: 237 },
+      scrollerRect: scroller,
+      currentPoint: { x: 92, y: 162 },
+    }),
+    { action: "move", point: { x: 92, y: 211 } },
+  );
+
+  // 点击行尾「…」按钮（alignRightEdge: true）后拖拽拉宽侧栏 40px：水平坐标随行右缘同步平移
+  const buttonSnap = {
+    ...pointerSnap,
+    initialPoint: { x: 266, y: 182 },
+    offsetX: 266 - baseRow.left,
+    offsetY: 182 - baseRow.top,
+    offsetFromRight: -2,
+    alignRightEdge: true,
+  };
+  assert.deepEqual(
+    anchorMod.evaluateSidebarMenuRowAnchor({
+      snapshot: buttonSnap,
+      rowRect: { ...baseRow, right: 308, width: 296 },
+      scrollerRect: { ...scroller, right: 320, width: 320 },
+      currentPoint: { x: 266, y: 182 },
+    }),
+    { action: "move", point: { x: 306, y: 182 } },
+  );
+
+  // 目标行滚出 .sidebar-content 顶边或底边、或刷新后从 DOM 消失时必须立即关闭菜单
+  assert.deepEqual(
+    anchorMod.evaluateSidebarMenuRowAnchor({
+      snapshot: pointerSnap,
+      rowRect: { ...baseRow, top: 44, bottom: 92 },
+      scrollerRect: scroller,
+      currentPoint: { x: 92, y: 162 },
+    }),
+    { action: "close" },
+  );
+  assert.deepEqual(
+    anchorMod.evaluateSidebarMenuRowAnchor({
+      snapshot: pointerSnap,
+      rowRect: null,
+      scrollerRect: scroller,
+      currentPoint: { x: 92, y: 162 },
+    }),
+    { action: "close" },
+  );
+
+  // 2) 最近视图 SidebarRecentView 与 WorkspaceSidebar 长按手势和 rowKey 接线一致性守卫
+  const recentSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/SidebarRecentView.tsx"), "utf8");
+  const sidebarSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/WorkspaceSidebar.tsx"), "utf8");
+  assert.match(recentSrc, /data-sidebar-row-key=\{rowKey\}/, "最近视图会话行须挂载 data-sidebar-row-key 供行内偏移重算与长按衔接");
+  assert.match(recentSrc, /onRowContextMenu\(event,\s*openMenuAt,\s*rowKey\)/, "最近视图 onContextMenu 须统一经过 onRowContextMenu 手势控制器");
+  assert.match(sidebarSrc, /onRowContextMenu=\{handleRowContextMenu\}/, "WorkspaceSidebar 须向 SidebarRecentView 注入 handleRowContextMenu");
+  assert.match(sidebarSrc, /useSidebarContextMenuAnchorSync\(/, "WorkspaceSidebar 须挂载侧栏右键菜单锚点跟随与越界关闭同步器");
+});

@@ -594,16 +594,70 @@ test("lib/position.ts 与 contextMenuUtils：65%/35% 水平展开、visualViewpo
   // 右边缘 8px 避让
   assert.equal(positionLib.menuHorizontalLeft({ left: 950, right: 998 }, 240, { left: 0, width: 1000 }), 752);
 
-  // 验证 getVisualViewportHorizontalRect 读取 visualViewport.offsetLeft / width
+  // 验证 getVisualViewportHorizontalRect 与 getVisualViewportRect 读取 visualViewport.offsetLeft / offsetTop / width / height 及独立回退
   const prevWindow = globalThis.window;
   try {
-    globalThis.window = { innerWidth: 1200, visualViewport: { offsetLeft: 120, width: 800 } };
+    globalThis.window = { innerWidth: 1200, innerHeight: 900, visualViewport: { offsetLeft: 120, offsetTop: 84, width: 800, height: 520 } };
     assert.deepEqual(positionLib.getVisualViewportHorizontalRect(), { left: 120, width: 800 });
-    globalThis.window = { innerWidth: 1200 };
+    assert.deepEqual(positionLib.getVisualViewportRect(), { left: 120, top: 84, width: 800, height: 520 });
+    globalThis.window = { innerWidth: 1200, innerHeight: 900, visualViewport: { offsetLeft: 60, width: 800 } };
+    assert.deepEqual(positionLib.getVisualViewportRect(), { left: 60, top: 0, width: 800, height: 900 });
+    globalThis.window = { innerWidth: 1200, innerHeight: 900 };
     assert.deepEqual(positionLib.getVisualViewportHorizontalRect(), { left: 0, width: 1200 });
+    assert.deepEqual(positionLib.getVisualViewportRect(), { left: 0, top: 0, width: 1200, height: 900 });
   } finally {
     globalThis.window = prevWindow;
   }
+
+  // 验证手机缩放 / 软键盘 / 地址栏偏移（viewportLeft / viewportTop > 0）下一级菜单与二级子菜单的四边安全边距钳位与翻转
+  const shiftedTopLeft = computeContextMenuPosition({
+    anchorX: 18,
+    anchorY: 40,
+    menuWidth: 224,
+    menuHeight: 180,
+    viewportWidth: 350,
+    viewportHeight: 460,
+    viewportLeft: 40,
+    viewportTop: 120,
+  });
+  assert.equal(shiftedTopLeft.left, 48, "主菜单左边界须计入 viewportLeft + 8px 安全边距");
+  assert.equal(shiftedTopLeft.top, 128, "主菜单顶边界须计入 viewportTop + 8px 安全边距");
+
+  const shiftedBottomRight = computeContextMenuPosition({
+    anchorX: 360,
+    anchorY: 540,
+    menuWidth: 224,
+    menuHeight: 180,
+    viewportWidth: 350,
+    viewportHeight: 460,
+    viewportLeft: 40,
+    viewportTop: 120,
+  });
+  assert.equal(shiftedBottomRight.flippedX, true);
+  assert.equal(shiftedBottomRight.flippedY, true);
+  assert.equal(shiftedBottomRight.left, 136);
+  assert.equal(shiftedBottomRight.top, 360);
+
+  const shiftedSubmenu = computeSubmenuPosition({
+    parentRect: { left: 220, right: 370, top: 122, bottom: 154 },
+    submenuWidth: 160,
+    submenuHeight: 120,
+    viewportWidth: 350,
+    viewportHeight: 460,
+    viewportLeft: 40,
+    viewportTop: 120,
+  });
+  assert.equal(shiftedSubmenu.direction, "left");
+  assert.equal(shiftedSubmenu.left, 64);
+  assert.equal(shiftedSubmenu.top, 128, "子菜单顶边界须计入 viewportTop + 8px 安全边距");
+
+  // 验证 ContextMenu 退场尺寸冻结、退场中途重开同步清 closing、先写限高再测量及 visualViewport/scroll 监听
+  const cmSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/components/ContextMenu.tsx"), "utf8");
+  assert.match(cmSrc, /frozenLayoutRef/, "ContextMenu 退场 120ms 期间须冻结 width / minWidth 防止清空目标瞬间跳宽");
+  assert.match(cmSrc, /const isClosing = !currentOpen && closing/, "退场中途快速重开须在渲染期同步清除 data-ending-style");
+  assert.match(cmSrc, /node\.style\.maxHeight = `\$\{targetMaxHeight\}px`/, "测量前须先同步当前视口可用 maxHeight 消除上次残留限高失真");
+  assert.match(cmSrc, /vv\?\.addEventListener\("scroll",\s*handleResize\)/, "须监听 visualViewport scroll 同步重定位");
+  assert.match(cmSrc, /document\.addEventListener\("scroll",\s*handleExternalScroll/, "须监听菜单外部捕获期 scroll 同步重定位");
 
   // 通用菜单组件均须接入 useAutoMenuHorizontalAlign，不得把默认 align 写死为 "start"
   for (const rel of [

@@ -22,11 +22,13 @@ export {
   MENU_HORIZONTAL_BOUNDARY_RATIO,
   MENU_VIEWPORT_PADDING_PX,
   getVisualViewportHorizontalRect,
+  getVisualViewportRect,
   menuHorizontalAlign,
   menuHorizontalLeft,
   type HorizontalAnchorRect,
   type HorizontalViewportRect,
   type MenuHorizontalAlign,
+  type ViewportRect,
 } from "./lib/position";
 export {
   useAutoMenuHorizontalAlign,

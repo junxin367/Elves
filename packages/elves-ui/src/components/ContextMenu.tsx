@@ -15,6 +15,7 @@ import {
 import { createPortal } from "react-dom";
 import { cn } from "../lib/cn";
 import { MENU_EXIT_DURATION_MS, prefersReducedMotion } from "../lib/motion";
+import { getVisualViewportRect } from "../lib/position";
 import { useOverlayRegistration, useOverlayZIndex } from "../primitives/OverlayLayerContext";
 import {
   COMPACT_CONTEXT_MENU_MIN_WIDTH,
@@ -23,6 +24,7 @@ import {
   CONTEXT_MENU_VIEWPORT_MARGIN,
   computeContextMenuPosition,
   computeSubmenuPosition,
+  resolveContextMenuMaxHeight,
   shouldYieldToNativeTouchMenu,
 } from "./contextMenuUtils";
 
@@ -475,7 +477,45 @@ function ContextMenuPanel({
   );
 }
 
-/** 独立管理打开态的外部点击关闭、视口缩放重定位及全局键盘导航（上下、左右展开收起子菜单、Enter 与 Esc）。 */
+function measureMainMenuPosition({
+  node,
+  anchorX,
+  anchorY,
+  fallbackWidth,
+  maxHeightLimit,
+}: {
+  node: HTMLDivElement | null;
+  anchorX: number;
+  anchorY: number;
+  fallbackWidth: number;
+  maxHeightLimit: number;
+}): { left: number; top: number; maxHeight: number; flippedY: boolean } {
+  const viewport = getVisualViewportRect();
+  const targetMaxHeight = resolveContextMenuMaxHeight(viewport.height, CONTEXT_MENU_VIEWPORT_MARGIN, maxHeightLimit);
+  // 先把当前视口的可用 maxHeight 同步写到 DOM，消除上次展开残留限高或未限高导致的测量失真，
+  // 并采用不受 CSS transform 缩放污染的 offsetWidth / offsetHeight 一步精算翻转与 top（对齐 6072e9be6 ui/popup.js:780-785）。
+  if (node) {
+    node.style.maxHeight = `${targetMaxHeight}px`;
+  }
+  const rect = node?.getBoundingClientRect();
+  const measuredWidth = (node && node.offsetWidth > 0 ? node.offsetWidth : rect?.width) || fallbackWidth;
+  const measuredHeight = (node && node.offsetHeight > 0 ? node.offsetHeight : rect?.height) || 200;
+  const computed = computeContextMenuPosition({
+    anchorX,
+    anchorY,
+    menuWidth: measuredWidth,
+    menuHeight: measuredHeight,
+    viewportWidth: viewport.width,
+    viewportHeight: viewport.height,
+    viewportLeft: viewport.left,
+    viewportTop: viewport.top,
+    margin: CONTEXT_MENU_VIEWPORT_MARGIN,
+    maxHeightLimit,
+  });
+  return { left: computed.left, top: computed.top, maxHeight: computed.maxHeight, flippedY: computed.flippedY };
+}
+
+/** 独立管理打开态的外部点击关闭、视口缩放/平移/外部滚动重定位及全局键盘导航（上下、左右展开收起子菜单、Enter 与 Esc）。 */
 function useContextMenuInteractions({
   currentOpen,
   isSubmenuOpen,
@@ -531,6 +571,13 @@ function useContextMenuInteractions({
     const handleResize = () => {
       repositionMainMenu();
       repositionSubmenu();
+    };
+
+    // 对齐 6072e9be6 composer-menus.js:43：菜单外部滚动容器或视口发生滚动时同步重定位，忽略菜单自身内部滚动。
+    const handleExternalScroll = (event: Event) => {
+      const target = event.target instanceof Node ? event.target : null;
+      if (target && (menuRef.current?.contains(target) || submenuRef.current?.contains(target))) return;
+      handleResize();
     };
 
     const handleKeyDown = (event: globalThis.KeyboardEvent) => {
@@ -612,13 +659,20 @@ function useContextMenuInteractions({
       }
     };
 
+    const vv = window.visualViewport;
     document.addEventListener("pointerdown", handlePointerDown, { capture: true });
     document.addEventListener("keydown", handleKeyDown, { capture: true });
+    document.addEventListener("scroll", handleExternalScroll, { capture: true, passive: true });
     window.addEventListener("resize", handleResize);
+    vv?.addEventListener("resize", handleResize);
+    vv?.addEventListener("scroll", handleResize);
     return () => {
       document.removeEventListener("pointerdown", handlePointerDown, { capture: true });
       document.removeEventListener("keydown", handleKeyDown, { capture: true });
+      document.removeEventListener("scroll", handleExternalScroll, { capture: true });
       window.removeEventListener("resize", handleResize);
+      vv?.removeEventListener("resize", handleResize);
+      vv?.removeEventListener("scroll", handleResize);
     };
   }, [
     currentOpen,
@@ -676,7 +730,9 @@ export function ContextMenu({
   const shouldFocusFirstOnOpen = Boolean(restoreFocusOnClose ?? openedByKeyboard);
   const effectivePoint = anchorPoint ?? uncontrolledPoint;
 
-  // 用户要求（OPT-002）：菜单关闭统一呈现 120ms 淡出；逻辑态与焦点恢复立即完成，视觉节点淡出后回收。
+  // 用户要求（OPT-002 & DESIGN.md 99.5）：打开 0ms 即时挂载显示，关闭统一呈现 120ms 淡出；
+  // 关闭中途快速重开必须同步清除 data-ending-style（scale 0.96 / -4px），确保同帧 useLayoutEffect 测量到 1:1 真实尺寸。
+  const [prevOpenState, setPrevOpenState] = useState(currentOpen);
   const [rendered, setRendered] = useState(currentOpen);
   const [closing, setClosing] = useState(false);
   const closeTimerRef = useRef<number | null>(null);
@@ -694,8 +750,34 @@ export function ContextMenu({
   const preloadControllersRef = useRef<Map<string, AbortController>>(new Map());
   const [asyncSubmenus, setAsyncSubmenus] = useState<Record<string, AsyncSubmenuState>>({});
 
+  if (prevOpenState !== currentOpen) {
+    setPrevOpenState(currentOpen);
+    if (currentOpen) {
+      setRendered(true);
+      setClosing(false);
+      if (!shouldFocusFirstOnOpen) {
+        setHighlightedIndex(-1);
+      }
+      setOpenSubmenuIndex(-1);
+      setRenderedSubmenuIndex(-1);
+      setSubmenuClosing(false);
+      setSubmenuHighlightedIndex(-1);
+    } else if (rendered) {
+      if (prefersReducedMotion()) {
+        setClosing(false);
+        setRendered(false);
+      } else {
+        setClosing(true);
+      }
+      setRenderedSubmenuIndex(-1);
+      setSubmenuClosing(false);
+    }
+  }
+  const isRendered = currentOpen || rendered;
+  const isClosing = !currentOpen && closing;
+
   // 按 v0.1.3 基线还原（UIP-0098 / UIP-0103）：一级右键菜单初值 maxHeight 对齐默认上限 360px。
-  const [menuPos, setMenuPos] = useState({ left: effectivePoint.x, top: effectivePoint.y, maxHeight });
+  const [menuPos, setMenuPos] = useState({ left: effectivePoint.x, top: effectivePoint.y, maxHeight, flippedY: false });
   const [submenuPos, setSubmenuPos] = useState<{ left: number; top: number; maxHeight: number; direction: "right" | "left" | "overlap" }>({
     left: effectivePoint.x,
     top: effectivePoint.y,
@@ -723,13 +805,19 @@ export function ContextMenu({
     }
   }, []);
 
-  // 用户要求（2026-12-16 动效对齐）：120ms 退场期间调用方可能立即清空 target/items，
-  // 冻结退场前最后一份非空菜单项快照，防止菜单在淡出首帧塌陷为空白条（对齐 6072e9be6 ui/menu-parts.js）。
+  // 用户要求（2026-12-16 动效对齐）：120ms 退场期间调用方可能立即清空 target/items/width/minWidth，
+  // 同步冻结退场前最后一份菜单项与尺寸约束快照，防止淡出期间塌陷为空白条或发生宽度跳变（对齐 6072e9be6 ui/menu-parts.js）。
   const frozenItemsRef = useRef<ReadonlyArray<ContextMenuItem>>(items);
+  const frozenLayoutRef = useRef<{ width: number | undefined; minWidth: number }>({ width, minWidth });
   if (currentOpen && items.length > 0) {
     frozenItemsRef.current = items;
   }
+  if (currentOpen) {
+    frozenLayoutRef.current = { width, minWidth };
+  }
   const effectiveItems = !currentOpen && items.length === 0 ? frozenItemsRef.current : items;
+  const effectiveWidth = currentOpen ? width : frozenLayoutRef.current.width;
+  const effectiveMinWidth = currentOpen ? minWidth : frozenLayoutRef.current.minWidth;
   const { entries: mainEntries, actions: mainActions } = useMemo(() => normalizeEntries(effectiveItems), [effectiveItems]);
   const mainShowCheck = useMemo(() => mainActions.some(item => item.selected !== undefined), [mainActions]);
 
@@ -935,29 +1023,17 @@ export function ContextMenu({
     if (currentOpen) {
       clearSubmenuCloseDelay();
       clearSubmenuExitTimer();
-      setRendered(true);
-      setClosing(false);
-      if (!shouldFocusFirstOnOpen) {
-        setHighlightedIndex(-1);
-      }
-      setOpenSubmenuIndex(-1);
-      setRenderedSubmenuIndex(-1);
-      setSubmenuClosing(false);
-      setSubmenuHighlightedIndex(-1);
       return;
     }
 
-    if (!rendered) return;
+    if (!isRendered) return;
     clearSubmenuCloseDelay();
     if (prefersReducedMotion()) {
       setClosing(false);
       setRendered(false);
-      setRenderedSubmenuIndex(-1);
-      setSubmenuClosing(false);
       return;
     }
 
-    setClosing(true);
     closeTimerRef.current = window.setTimeout(() => {
       closeTimerRef.current = null;
       setClosing(false);
@@ -972,22 +1048,20 @@ export function ContextMenu({
         closeTimerRef.current = null;
       }
     };
-  }, [clearSubmenuCloseDelay, clearSubmenuExitTimer, currentOpen, rendered, shouldFocusFirstOnOpen]);
+  }, [clearSubmenuCloseDelay, clearSubmenuExitTimer, currentOpen, isRendered]);
 
   const repositionMainMenu = useCallback(() => {
     if (typeof window === "undefined") return;
-    const rect = menuRef.current?.getBoundingClientRect();
-    const computed = computeContextMenuPosition({
+    const next = measureMainMenuPosition({
+      node: menuRef.current,
       anchorX: effectivePoint.x,
       anchorY: effectivePoint.y,
-      menuWidth: rect?.width || width || minWidth,
-      menuHeight: rect?.height || 200,
-      viewportWidth: window.visualViewport?.width || window.innerWidth,
-      viewportHeight: window.visualViewport?.height || window.innerHeight,
-      margin: CONTEXT_MENU_VIEWPORT_MARGIN,
+      fallbackWidth: width || minWidth,
       maxHeightLimit: maxHeight,
     });
-    setMenuPos({ left: computed.left, top: computed.top, maxHeight: computed.maxHeight });
+    setMenuPos(prev =>
+      prev.left === next.left && prev.top === next.top && prev.maxHeight === next.maxHeight && prev.flippedY === next.flippedY ? prev : next,
+    );
   }, [effectivePoint.x, effectivePoint.y, maxHeight, minWidth, width]);
 
   const repositionSubmenu = useCallback(() => {
@@ -997,16 +1071,21 @@ export function ContextMenu({
     const rowRect = anchorEl?.getBoundingClientRect();
     if (!parentMenuRect || !rowRect) return;
 
-    const subRect = submenuRef.current?.getBoundingClientRect();
-    setSubmenuPos(
-      computeSubmenuPosition({
-        parentRect: { left: parentMenuRect.left, right: parentMenuRect.right, top: rowRect.top, bottom: rowRect.bottom },
-        submenuWidth: subRect?.width || resolvedSubmenuWidth || resolvedSubmenuMinWidth,
-        submenuHeight: subRect?.height || 160,
-        viewportWidth: window.visualViewport?.width || window.innerWidth,
-        viewportHeight: window.visualViewport?.height || window.innerHeight,
-        margin: CONTEXT_MENU_VIEWPORT_MARGIN,
-      }),
+    const subNode = submenuRef.current;
+    const subRect = subNode?.getBoundingClientRect();
+    const viewport = getVisualViewportRect();
+    const next = computeSubmenuPosition({
+      parentRect: { left: parentMenuRect.left, right: parentMenuRect.right, top: rowRect.top, bottom: rowRect.bottom },
+      submenuWidth: (subNode && subNode.offsetWidth > 0 ? subNode.offsetWidth : subRect?.width) || resolvedSubmenuWidth || resolvedSubmenuMinWidth,
+      submenuHeight: (subNode && subNode.offsetHeight > 0 ? subNode.offsetHeight : subRect?.height) || 160,
+      viewportWidth: viewport.width,
+      viewportHeight: viewport.height,
+      viewportLeft: viewport.left,
+      viewportTop: viewport.top,
+      margin: CONTEXT_MENU_VIEWPORT_MARGIN,
+    });
+    setSubmenuPos(prev =>
+      prev.left === next.left && prev.top === next.top && prev.maxHeight === next.maxHeight && prev.direction === next.direction ? prev : next,
     );
   }, [isSubmenuOpen, openSubmenuIndex, resolvedSubmenuMinWidth, resolvedSubmenuWidth]);
 
@@ -1023,7 +1102,7 @@ export function ContextMenu({
         previousFocusRef.current = active && active !== document.body && active !== document.documentElement ? active : null;
       }
     }
-    if (!rendered || focusedForCurrentOpenRef.current) return;
+    if (!isRendered || focusedForCurrentOpenRef.current) return;
     focusedForCurrentOpenRef.current = true;
     // 按 6072e9be6 恢复（LP-0814）：旧位置 assets/harness/ui/popup.js:218-232
     // 键盘 Shift+F10 / ContextMenu 打开上下文菜单时自动聚焦首个可用菜单项，指针右键不抢焦点。
@@ -1038,11 +1117,11 @@ export function ContextMenu({
         firstBtn.focus({ preventScroll: true });
       }
     }
-  }, [currentOpen, isControlled, mainActions, rendered, restoreFocusTarget, shouldFocusFirstOnOpen]);
+  }, [currentOpen, isControlled, isRendered, mainActions, restoreFocusTarget, shouldFocusFirstOnOpen]);
 
   useLayoutEffect(() => {
-    if (rendered && currentOpen) repositionMainMenu();
-  }, [rendered, currentOpen, items, repositionMainMenu]);
+    if (isRendered && currentOpen) repositionMainMenu();
+  }, [isRendered, currentOpen, items, repositionMainMenu]);
 
   useLayoutEffect(() => {
     if (isSubmenuOpen) repositionSubmenu();
@@ -1193,15 +1272,16 @@ export function ContextMenu({
   }, []);
 
   const portalNode =
-    rendered && typeof document !== "undefined"
+    isRendered && typeof document !== "undefined"
       ? createPortal(
           <>
             <div
               ref={menuRef}
               role="menu"
               aria-label={ariaLabel}
-              aria-hidden={closing ? "true" : undefined}
-              data-ending-style={closing ? "" : undefined}
+              aria-hidden={isClosing ? "true" : undefined}
+              data-ending-style={isClosing ? "" : undefined}
+              data-direction={menuPos.flippedY ? "up" : "down"}
               // 弹出右键菜单时保护正文或输入框当前划词选区不丢失（同步绑定 pointerdown 与 mousedown，按 6072e9be6 恢复 LP-0820）
               onPointerDown={handleMenuSurfacePointerDown}
               onMouseDown={event => event.preventDefault()}
@@ -1222,12 +1302,14 @@ export function ContextMenu({
               style={{
                 left: `${menuPos.left}px`,
                 top: `${menuPos.top}px`,
-                ...(width !== undefined ? { width: `min(${width}px, calc(100vw - 16px))` } : { width: "max-content", minWidth: `${minWidth}px` }),
+                ...(effectiveWidth !== undefined
+                  ? { width: `min(${effectiveWidth}px, calc(100vw - 16px))` }
+                  : { width: "max-content", minWidth: `${effectiveMinWidth}px` }),
                 maxHeight: `${menuPos.maxHeight}px`,
               }}
               className={cn(
                 "elves-menu-popup fixed flex max-w-[calc(100vw-16px)] flex-col overflow-y-auto overscroll-contain outline-none",
-                width === undefined && minWidth === CONTEXT_MENU_MIN_WIDTH && "min-w-[176px]",
+                effectiveWidth === undefined && effectiveMinWidth === CONTEXT_MENU_MIN_WIDTH && "min-w-[176px]",
                 overlayZ.menu,
                 "font-sans text-[length:var(--menu-font-size,13px)] leading-[1.4]",
                 className,
@@ -1274,8 +1356,8 @@ export function ContextMenu({
                 tabIndex={-1}
                 aria-label={activeSubmenuParent?.label}
                 aria-busy={isSubmenuBusy ? "true" : undefined}
-                aria-hidden={closing || submenuClosing ? "true" : undefined}
-                data-ending-style={closing || submenuClosing ? "" : undefined}
+                aria-hidden={isClosing || submenuClosing ? "true" : undefined}
+                data-ending-style={isClosing || submenuClosing ? "" : undefined}
                 data-direction={submenuPos.direction}
                 onPointerEnter={() => clearSubmenuCloseDelay()}
                 onMouseEnter={() => clearSubmenuCloseDelay()}

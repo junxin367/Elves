@@ -2,7 +2,7 @@ import { Button, type ContextMenuPoint, Icon, PopoverMenu, type PopoverMenuItem,
 import { type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import type { PreparedRecentSidebarView } from "../../stores/sidebarStore";
 import { EraserIcon, InstanceBackendIcon, SlidersHorizontalIcon } from "./ShellIcons";
-import { SidebarThreadActionSlot } from "./SidebarRowBadges";
+import { type RowMenuOpenOptions, SidebarThreadActionSlot } from "./SidebarRowBadges";
 import {
   buildThreadRowTitleTooltip,
   resolveSessionStatus,
@@ -41,8 +41,24 @@ export interface SidebarRecentViewProps {
   readonly onPriorityAreaHoverChange: (hovering: boolean, pointerType?: string) => void;
   readonly onSidebarPressChange?: (pressing: boolean) => void;
   readonly onSelectThread: (thread: SidebarThreadEntry) => void;
-  readonly onOpenThreadContextMenu: (thread: SidebarThreadEntry, inPrioritySection: boolean, point: ContextMenuPoint) => void;
-  readonly onRowPointerDown: (event: ReactPointerEvent<HTMLElement>, openMenu: (point: ContextMenuPoint) => void, rowKey: string) => void;
+  readonly onOpenThreadContextMenu: (
+    thread: SidebarThreadEntry,
+    inPrioritySection: boolean,
+    point: ContextMenuPoint,
+    opts?: RowMenuOpenOptions,
+    rowKey?: string,
+  ) => void;
+  readonly onRowPointerDown: (
+    event: ReactPointerEvent<HTMLElement>,
+    openMenu: (point: ContextMenuPoint, opts?: RowMenuOpenOptions) => void,
+    rowKey: string,
+  ) => void;
+  readonly onRowContextMenu?: (
+    event: ReactMouseEvent<HTMLElement>,
+    openMenu: (point: ContextMenuPoint, opts?: RowMenuOpenOptions) => void,
+    rowKey: string,
+  ) => void;
+  readonly onDisposeRowMenuGesture?: () => void;
   readonly consumeSwallowedLongPressClick: (rowKey: string) => boolean;
   readonly onShowMoreLocalRecent: () => void;
   readonly onLoadMoreServer?: () => void;
@@ -123,6 +139,8 @@ export function SidebarRecentView({
   onSelectThread,
   onOpenThreadContextMenu,
   onRowPointerDown,
+  onRowContextMenu,
+  onDisposeRowMenuGesture,
   consumeSwallowedLongPressClick,
   onShowMoreLocalRecent,
   onLoadMoreServer,
@@ -146,13 +164,14 @@ export function SidebarRecentView({
     const projectName = resolveThreadProjectName(thread, view.projectNameById);
     const isSelected = selectedThreadId === thread.id;
     const isMenuOpen = activeMenuThreadId === thread.id;
-    const openMenuAt = (point: ContextMenuPoint) => onOpenThreadContextMenu(thread, inPrioritySection, point);
+    const openMenuAt = (point: ContextMenuPoint, opts?: RowMenuOpenOptions) => onOpenThreadContextMenu(thread, inPrioritySection, point, opts, rowKey);
 
     const handleKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
       if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
         event.preventDefault();
+        onDisposeRowMenuGesture?.();
         const rect = event.currentTarget.getBoundingClientRect();
-        openMenuAt({ x: Math.round(rect.right), y: Math.round(rect.bottom) });
+        openMenuAt({ x: Math.round(rect.right), y: Math.round(rect.bottom) }, { restoreFocusOnClose: true, restoreFocusTarget: event.currentTarget });
         return;
       }
       if (event.key === "Enter" || event.key === " ") {
@@ -172,6 +191,7 @@ export function SidebarRecentView({
         aria-disabled={badges.isDeletionLocked || undefined}
         data-row-kind="thread"
         data-thread-id={thread.id}
+        data-sidebar-row-key={rowKey}
         data-priority-row={inPrioritySection ? "true" : undefined}
         data-deletion-locked={badges.isDeletionLocked ? "true" : undefined}
         onClick={() => {
@@ -186,6 +206,10 @@ export function SidebarRecentView({
         onContextMenu={(event: ReactMouseEvent<HTMLDivElement>) => {
           event.preventDefault();
           event.stopPropagation();
+          if (onRowContextMenu) {
+            onRowContextMenu(event, openMenuAt, rowKey);
+            return;
+          }
           openMenuAt({ x: event.clientX, y: event.clientY });
         }}
         className={cn(

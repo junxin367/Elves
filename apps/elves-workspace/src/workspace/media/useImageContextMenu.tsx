@@ -11,6 +11,7 @@ import {
   cn,
   computeContextMenuPosition,
   copyImage,
+  getVisualViewportRect,
   isKeyboardContextMenuEvent,
   showToast,
 } from "@elves/ui";
@@ -216,15 +217,18 @@ export function DialogInlineImageMenu({ open, point, ariaLabel, keyboardTriggere
         (node as HTMLElement & { showPopover: () => void }).showPopover();
       } catch {}
     }
-    const width = node?.getBoundingClientRect().width || COMPACT_IMAGE_MENU_MIN_WIDTH;
-    const height = node?.getBoundingClientRect().height || 40;
+    const width = (node && node.offsetWidth > 0 ? node.offsetWidth : node?.getBoundingClientRect().width) || COMPACT_IMAGE_MENU_MIN_WIDTH;
+    const height = (node && node.offsetHeight > 0 ? node.offsetHeight : node?.getBoundingClientRect().height) || 40;
+    const viewport = getVisualViewportRect();
     const computed = computeContextMenuPosition({
       anchorX: point.x,
       anchorY: point.y,
       menuWidth: width,
       menuHeight: height,
-      viewportWidth: window.visualViewport?.width || window.innerWidth,
-      viewportHeight: window.visualViewport?.height || window.innerHeight,
+      viewportWidth: viewport.width,
+      viewportHeight: viewport.height,
+      viewportLeft: viewport.left,
+      viewportTop: viewport.top,
     });
     setPos({ left: computed.left, top: computed.top });
 

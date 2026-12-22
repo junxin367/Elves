@@ -100,6 +100,10 @@ export interface ContextMenuPositionParams {
   menuHeight: number;
   viewportWidth: number;
   viewportHeight: number;
+  /** 可视视口左偏移（如手机缩放/平移时的 visualViewport.offsetLeft，默认 0） */
+  viewportLeft?: number;
+  /** 可视视口顶偏移（如手机缩放/软键盘/地址栏伸缩时的 visualViewport.offsetTop，默认 0） */
+  viewportTop?: number;
   margin?: number;
   /** 一级菜单最大高度上限（默认 360px，并与 80% 视口高及视口安全边距取小） */
   maxHeightLimit?: number;
@@ -119,9 +123,21 @@ function clampAxis(value: number, min: number, max: number): number {
 }
 
 /**
+ * 计算一级右键菜单的可用最大高度上限（默认受 360px、80% 视口高与上下安全边距三重钳制）。
+ */
+export function resolveContextMenuMaxHeight(viewportHeight: number, margin = CONTEXT_MENU_VIEWPORT_MARGIN, maxHeightLimit = CONTEXT_MENU_MAX_HEIGHT): number {
+  const safeMargin = Math.max(0, Number.isFinite(margin) ? margin : CONTEXT_MENU_VIEWPORT_MARGIN);
+  const vh = Math.max(0, Number.isFinite(viewportHeight) ? viewportHeight : 0);
+  const viewportMaxHeight = Math.max(0, Math.floor(vh - safeMargin * 2));
+  const ceiling = Number.isFinite(maxHeightLimit) && maxHeightLimit > 0 ? maxHeightLimit : CONTEXT_MENU_MAX_HEIGHT;
+  return Math.min(viewportMaxHeight, Math.floor(Math.min(ceiling, vh * 0.8)));
+}
+
+/**
  * 计算右键菜单防溢出视口四边自动翻转坐标：
- * - 水平默认向右展开；触及右边缘时向左翻转，并始终受 [margin, viewportWidth - margin - menuWidth] 夹紧；
- * - 垂直默认向下展开；触及底边缘时向上翻转，并始终受 [margin, viewportHeight - margin - menuHeight] 夹紧；
+ * - 计入 visualViewport 的 viewportLeft / viewportTop 偏移，兼容手机缩放、地址栏伸缩与软键盘顶起；
+ * - 水平默认向右展开；触及右边缘时向左翻转，并始终受 [viewportLeft + margin, viewportLeft + viewportWidth - margin - menuWidth] 夹紧；
+ * - 垂直默认向下展开；触及底边缘时向上翻转，并始终受 [viewportTop + margin, viewportTop + viewportHeight - margin - menuHeight] 夹紧；
  * - 视口不足时确保左/顶边不越出安全边距，并返回可用 maxHeight 供菜单内部滚动。
  */
 export function computeContextMenuPosition({
@@ -131,50 +147,54 @@ export function computeContextMenuPosition({
   menuHeight,
   viewportWidth,
   viewportHeight,
+  viewportLeft = 0,
+  viewportTop = 0,
   margin = CONTEXT_MENU_VIEWPORT_MARGIN,
   maxHeightLimit = CONTEXT_MENU_MAX_HEIGHT,
 }: ContextMenuPositionParams): ContextMenuPositionResult {
   const safeMargin = Math.max(0, Number.isFinite(margin) ? margin : CONTEXT_MENU_VIEWPORT_MARGIN);
   const vw = Math.max(0, Number.isFinite(viewportWidth) ? viewportWidth : 0);
   const vh = Math.max(0, Number.isFinite(viewportHeight) ? viewportHeight : 0);
+  const vx = Number.isFinite(viewportLeft) ? viewportLeft : 0;
+  const vy = Number.isFinite(viewportTop) ? viewportTop : 0;
   const mw = Math.max(0, Number.isFinite(menuWidth) ? menuWidth : 0);
   const mh = Math.max(0, Number.isFinite(menuHeight) ? menuHeight : 0);
-  const ax = Number.isFinite(anchorX) ? anchorX : safeMargin;
-  const ay = Number.isFinite(anchorY) ? anchorY : safeMargin;
+  const minLeft = vx + safeMargin;
+  const minTop = vy + safeMargin;
+  const ax = Number.isFinite(anchorX) ? anchorX : minLeft;
+  const ay = Number.isFinite(anchorY) ? anchorY : minTop;
 
-  const maxLeft = Math.max(safeMargin, vw - safeMargin - mw);
-  const maxTop = Math.max(safeMargin, vh - safeMargin - mh);
+  const maxLeft = Math.max(minLeft, vx + vw - safeMargin - mw);
+  const maxTop = Math.max(minTop, vy + vh - safeMargin - mh);
 
   let left = ax;
   let flippedX = false;
-  if (ax + mw > vw - safeMargin) {
+  if (ax + mw > vx + vw - safeMargin) {
     const candidateLeft = ax - mw;
-    const spaceLeft = ax - safeMargin;
-    const spaceRight = vw - safeMargin - ax;
-    if (candidateLeft >= safeMargin || spaceLeft > spaceRight) {
+    const spaceLeft = ax - minLeft;
+    const spaceRight = vx + vw - safeMargin - ax;
+    if (candidateLeft >= minLeft || spaceLeft > spaceRight) {
       flippedX = true;
       left = candidateLeft;
     }
   }
-  left = clampAxis(left, safeMargin, maxLeft);
+  left = clampAxis(left, minLeft, maxLeft);
 
   let top = ay;
   let flippedY = false;
-  if (ay + mh > vh - safeMargin) {
+  if (ay + mh > vy + vh - safeMargin) {
     const candidateTop = ay - mh;
-    const spaceAbove = ay - safeMargin;
-    const spaceBelow = vh - safeMargin - ay;
-    if (candidateTop >= safeMargin || spaceAbove > spaceBelow) {
+    const spaceAbove = ay - minTop;
+    const spaceBelow = vy + vh - safeMargin - ay;
+    if (candidateTop >= minTop || spaceAbove > spaceBelow) {
       flippedY = true;
       top = candidateTop;
     }
   }
-  top = clampAxis(top, safeMargin, maxTop);
+  top = clampAxis(top, minTop, maxTop);
 
   // 按 v0.1.3 基线还原（UIP-0098 / UIP-0103，ui/popup.js:628）：一级菜单 max-height 受默认 360px 与 80% 视口高双重钳制（二级子菜单仍保持 vh - 2*margin）。
-  const viewportMaxHeight = Math.max(0, Math.floor(vh - safeMargin * 2));
-  const ceiling = Number.isFinite(maxHeightLimit) && maxHeightLimit > 0 ? maxHeightLimit : CONTEXT_MENU_MAX_HEIGHT;
-  const maxHeight = Math.min(viewportMaxHeight, Math.floor(Math.min(ceiling, vh * 0.8)));
+  const maxHeight = resolveContextMenuMaxHeight(vh, safeMargin, maxHeightLimit);
   return {
     left: Math.round(left),
     top: Math.round(top),
@@ -190,6 +210,8 @@ export interface SubmenuPositionParams {
   submenuHeight: number;
   viewportWidth: number;
   viewportHeight: number;
+  viewportLeft?: number;
+  viewportTop?: number;
   margin?: number;
   offset?: number;
 }
@@ -212,6 +234,8 @@ export function computeSubmenuPosition({
   submenuHeight,
   viewportWidth,
   viewportHeight,
+  viewportLeft = 0,
+  viewportTop = 0,
   margin = CONTEXT_MENU_VIEWPORT_MARGIN,
   offset = CONTEXT_SUBMENU_OFFSET,
 }: SubmenuPositionParams): SubmenuPositionResult {
@@ -219,13 +243,17 @@ export function computeSubmenuPosition({
   const safeOffset = Number.isFinite(offset) ? offset : CONTEXT_SUBMENU_OFFSET;
   const vw = Math.max(0, Number.isFinite(viewportWidth) ? viewportWidth : 0);
   const vh = Math.max(0, Number.isFinite(viewportHeight) ? viewportHeight : 0);
+  const vx = Number.isFinite(viewportLeft) ? viewportLeft : 0;
+  const vy = Number.isFinite(viewportTop) ? viewportTop : 0;
   const sw = Math.max(0, Number.isFinite(submenuWidth) ? submenuWidth : 0);
   const sh = Math.max(0, Number.isFinite(submenuHeight) ? submenuHeight : 0);
+  const minLeft = vx + safeMargin;
+  const minTop = vy + safeMargin;
 
   const rightCandidate = parentRect.right - safeOffset;
   const leftCandidate = parentRect.left - sw + safeOffset;
-  const rightSpace = vw - safeMargin - rightCandidate;
-  const leftSpace = parentRect.left + safeOffset - safeMargin;
+  const rightSpace = vx + vw - safeMargin - rightCandidate;
+  const leftSpace = parentRect.left + safeOffset - minLeft;
   const fitsRight = rightSpace >= sw;
   const fitsLeft = leftSpace >= sw;
 
@@ -239,10 +267,10 @@ export function computeSubmenuPosition({
     rawLeft = leftCandidate;
   }
 
-  const maxLeft = Math.max(safeMargin, vw - safeMargin - sw);
-  const maxTop = Math.max(safeMargin, vh - safeMargin - sh);
-  const left = clampAxis(rawLeft, safeMargin, maxLeft);
-  const top = clampAxis(parentRect.top - safeOffset, safeMargin, maxTop);
+  const maxLeft = Math.max(minLeft, vx + vw - safeMargin - sw);
+  const maxTop = Math.max(minTop, vy + vh - safeMargin - sh);
+  const left = clampAxis(rawLeft, minLeft, maxLeft);
+  const top = clampAxis(parentRect.top - safeOffset, minTop, maxTop);
 
   return {
     left: Math.round(left),
