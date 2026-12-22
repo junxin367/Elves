@@ -1225,7 +1225,8 @@ function buildCompactionEventPresentation(item: TranscriptEventPayload): Transcr
                 : "尚未收到明确的压缩完成状态，请以原生会话为准。";
   const model = sanitizeEventModelName(item.compactionModel) || sanitizeEventModelName(item.model);
   const modelSource = item.compactionModelSource || (item.backend === "antigravity" && item.source === "manual" ? "inferred" : "");
-  const suffix = modelSource === "specified" ? "（指定）" : modelSource === "inferred" ? "（推定）" : "";
+  // 用户要求压缩模型展示去除「（推定）」后缀，直接显示型号；保留「（指定）」与底层 compactionModelSource 证据等级用于合并防降级。
+  const suffix = modelSource === "specified" ? "（指定）" : "";
   const details = [lead, `压缩模型：${item.outcome === "noop" ? "未执行压缩" : model ? `${model}${suffix}` : "未记录"}`];
   const at = [item.recordedAtMs, item.completedAtMs, item.startedAtMs].find(isValidEventTimestampMs);
   // 用户要求压缩详情气泡的记录时间、Token 与耗时统一复用 format.js（YYYY-MM-DD HH:mm:ss、k/M/B 且不附带 Token 后缀、d/h/m/s/ms）。（LP-0619 按 6072e9be6 恢复）

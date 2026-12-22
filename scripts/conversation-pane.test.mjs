@@ -4630,7 +4630,8 @@ test("[LP-0138] 压缩提示行多态展示、展开态同次持久化复用、A
     const chosen = { ...cp, compactionModel: "c", compactionModelSource: "specified" };
     const late = transcriptEventsMod.mergeItemProjection(transcriptEventsMod.mergeItemProjection(inferred, native), chosen);
     assert.deepEqual([late.compactionModel, late.compactionModelSource, late.durationMs], ["b", "native", 1234]);
-    assert.match(renderEvent(inferred).ariaLabel, /压缩模型：a（推定）\n记录时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/);
+    assert.match(renderEvent(inferred).ariaLabel, /压缩模型：a\n记录时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/);
+    assert.doesNotMatch(renderEvent(inferred).ariaLabel, /（推定）/);
     assert.match(renderEvent(chosen).ariaLabel, /压缩模型：c（指定）/);
     const text = renderEvent(late).ariaLabel;
     assert.match(text, /摘要输入：120\n摘要输出：0\n压缩耗时：1\.23s（实测）/);
