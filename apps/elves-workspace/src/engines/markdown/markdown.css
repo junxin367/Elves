@@ -124,6 +124,13 @@
   border-radius: 6px;
 }
 
+/* 用户要求（2026-12-22）：开启背景图片时行内代码改用“前景色薄雾”方案 A（无边框），
+ * 无背景图时保持原有 var(--code)；使用 :not(pre) > code 排除 .code-block pre code 与普通 <pre><code>，
+ * 避免代码块内部叠加第二层底色。需与 assets/harness/styles/tokens.css（--inline-code-bg）同步核对。 */
+:root[data-has-background="true"] .markdown :not(pre) > code {
+  background: var(--inline-code-bg);
+}
+
 .markdown hr {
   border: 0;
   border-top: 1px solid var(--line);

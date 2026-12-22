@@ -257,6 +257,9 @@
     --scrollbar-thumb-hover: var(--line-heavy);
     --hover: #eeeeee;
     --code: #f7f7f7;
+    /* 用户要求（2026-12-22）：开启背景图片时行内代码采用“前景色薄雾”方案 A（浅色 6% / 深色 10% --text），
+     * 避免浅色主题实心纯白 --code 在底图上呈突兀补丁块（深色实心灰同理）；随 --text 过渡，不注册独立 @property。 */
+    --inline-code-bg: color-mix(in srgb, var(--text) 6%, transparent);
     --accent: #171717;
     --on-accent: #ffffff;
     --danger: #b42318;
@@ -382,6 +385,7 @@
       --line-heavy: rgba(237, 237, 237, 0.156);
       --hover: #303030;
       --code: #222222;
+      --inline-code-bg: color-mix(in srgb, var(--text) 10%, transparent);
       --accent: #eeeeee;
       --on-accent: #171717;
       --menu-shadow: 0 12px 32px rgba(0, 0, 0, 0.44), 0 2px 8px rgba(0, 0, 0, 0.28);
@@ -417,6 +421,7 @@
       inset 0 1px 0 rgba(255, 255, 255, 0.06);
     --side-tint: rgba(0, 0, 0, 0.16);
     --appearance-card-translucent: rgba(45, 45, 45, 0.52);
+    --inline-code-bg: color-mix(in srgb, var(--text) 10%, transparent);
     --session-status-active: #3d9be4;
     --warning: #f4bb4f;
     --warning-text: #f4bb4f;

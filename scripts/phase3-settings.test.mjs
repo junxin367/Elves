@@ -2005,6 +2005,52 @@ test("内置背景图片预设与方案 A 融合卡片：默认晴雾波纹 + 30
     /workspace-reader-toolbar[^\n"]*bg-\[color-mix\(in_srgb,var\(--bg\)_72%,transparent\)\]/,
     "无背景图时，右侧标签页顶栏应与主会话顶栏一致使用 72% sRGB 半透明 --bg",
   );
+  // 方案 A（前景色薄雾）回归：开启背景图时行内代码使用 --inline-code-bg（浅 6% / 深 10% --text），并排除 <pre><code>。
+  const declOf = (rule, prop) => rule?.declarations.findLast(d => d.prop === prop)?.value;
+  const hasDecl = (rule, prop) => Boolean(rule?.declarations.some(d => d.prop === prop));
+  const lightInlineCodeRule = sheet.findRules(":root", { media: null }).find(r => hasDecl(r, "--inline-code-bg"));
+  assert.equal(
+    declOf(lightInlineCodeRule, "--inline-code-bg"),
+    "color-mix(in srgb, var(--text) 6%, transparent)",
+    "浅色 :root 必须声明 6% 前景色薄雾 --inline-code-bg",
+  );
+  const darkOsInlineCodeRule = sheet
+    .findRules(':root:not([data-theme="light"])', { media: /prefers-color-scheme:\s*dark/ })
+    .find(r => hasDecl(r, "--inline-code-bg"));
+  assert.equal(
+    declOf(darkOsInlineCodeRule, "--inline-code-bg"),
+    "color-mix(in srgb, var(--text) 10%, transparent)",
+    '系统深色模式下 :root:not([data-theme="light"]) 必须覆写 10% 前景色薄雾 --inline-code-bg',
+  );
+  const manualDarkInlineCodeRule = sheet.findRules(':root[data-theme="dark"]', { media: null }).find(r => hasDecl(r, "--inline-code-bg"));
+  assert.equal(
+    declOf(manualDarkInlineCodeRule, "--inline-code-bg"),
+    "color-mix(in srgb, var(--text) 10%, transparent)",
+    '手动深色模式 :root[data-theme="dark"] 必须声明 10% 前景色薄雾 --inline-code-bg',
+  );
+  assert.equal(
+    hasRule(
+      sel => sel.includes("data-has-background") && sel.includes(".markdown") && /:not\(pre\)\s*>\s*code/.test(sel),
+      "background",
+      "var(--inline-code-bg)",
+    ),
+    true,
+    "开启背景图时，行内代码（:not(pre) > code）应改用 --inline-code-bg 避免白块突兀并排除代码块",
+  );
+  assert.equal(
+    hasRule(sel => sel === ".markdown code", "background", "var(--code)"),
+    true,
+    "无背景图时，.markdown code 应保留原有 var(--code)",
+  );
+  assert.equal(
+    hasRule(
+      sel => sel === ".code-block pre code",
+      "background",
+      val => val === "none" || val === "0 0",
+    ),
+    true,
+    "代码块内部 pre code 应保持 background: none / 0 0 不叠加第二层底色",
+  );
 });
 
 test("Phase 3 外观背景同步：syncRemoteBackground 仅维护 #remote-background，严禁向 React 容器注入 .remote-background-layer", async () => {
