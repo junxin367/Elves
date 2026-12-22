@@ -6690,6 +6690,32 @@ describe("LPK-p0-dom-catalog-01", () => {
     assert.equal(layout.hasTimeControls, true);
     assert.equal(layout.confirmText, "确定");
 
+    // 用户要求（2026-12-22）与 DESIGN.md 第 43.1 条：日期格彼此紧挨，悬停须用底色标出当前指向的日期；已选、禁用日期不响应悬停
+    // 运行环境可能没有鼠标设备（悬停样式包在 @media (hover: hover) 内），按实际能力断言：支持悬停则必须有底色，不支持则不得出现
+    const supportsHover = await session.cdp.eval(`matchMedia("(hover: hover)").matches`);
+    const readDayBackground = async (date, hovered) => {
+      const point = await session.cdp.eval(`(() => {
+        const r = document.querySelector('[role="dialog"] button[data-date="${date}"]').getBoundingClientRect();
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+      })()`);
+      await session.cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", ...(hovered ? point : { x: 1, y: 1 }), button: "none" });
+      return session.cdp.eval(`(async () => {
+        const el = document.querySelector('[role="dialog"] button[data-date="${date}"]');
+        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+        await Promise.all(el.getAnimations().map(a => a.finished.catch(() => {})));
+        return getComputedStyle(el).backgroundColor;
+      })()`);
+    };
+    const dayHover = {};
+    for (const [key, date] of Object.entries({ selected: "2026-12-01", available: "2026-12-02", disabled: "2026-12-03" })) {
+      dayHover[key] = [await readDayBackground(date, false), await readDayBackground(date, true)];
+    }
+    assert.equal(dayHover.available[0], "rgba(0, 0, 0, 0)", "未选日期静止时不应有底色");
+    assert.equal(dayHover.available[1] !== dayHover.available[0], supportsHover, "未选且可选的日期悬停时必须用底色标出（无悬停能力的设备不显示）");
+    assert.equal(dayHover.selected[1], dayHover.selected[0], "已选日期悬停时必须保持选中底色");
+    assert.equal(dayHover.disabled[1], dayHover.disabled[0], "禁用日期不得响应悬停");
+    await session.cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 1, y: 1, button: "none" });
+
     // C2-0024：快捷项和时分下拉实时更新，Esc 撤销并回焦图标按钮
     await pressEsc();
     await waitForPageCondition(session.cdp, `!document.querySelector('[role="dialog"][aria-label="选择日期与时间"]')`, { timeoutMs: 2000 });
@@ -6769,6 +6795,10 @@ describe("LPK-p0-dom-catalog-01", () => {
     const [dec5, dec8, dec10, dec12] = await session.cdp.eval(`[5, 8, 10, 12].map(d => new Date(2026, 11, d).getTime())`);
     const afterPreset = await session.cdp.eval(`window.__lpkP0Dom01.getDtState().range`);
     assert.deepEqual(afterPreset, { start: dec5, end: dec12 }, "C2-0027: 点击范围预设应立即同步范围并高亮区间");
+    const inRangeRest = await readDayBackground("2026-12-08", false);
+    assert.notEqual(inRangeRest, "rgba(0, 0, 0, 0)", "区间内日期静止时应有区间底色");
+    assert.equal(await readDayBackground("2026-12-08", true), inRangeRest, "区间内日期自带底色，悬停时必须保持，不得变浅");
+    await session.cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 1, y: 1, button: "none" });
     await session.cdp.eval(`document.querySelector('[role="dialog"] button[data-date="2026-12-10"]')?.click()`);
     await waitForPageCondition(session.cdp, `window.__lpkP0Dom01.getDtState().range.end === null`, { timeoutMs: 2000 });
     assert.deepEqual(await session.cdp.eval(`window.__lpkP0Dom01.getDtState().range`), { start: dec10, end: null });

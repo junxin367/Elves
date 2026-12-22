@@ -6804,6 +6804,35 @@ test("SettingsPage 返回键仲裁：后台 hidden/inert 工作区与侧栏裸 l
   }
 });
 
+test("设置导航：未选中项悬停用底色标出当前项且限可用项，选中项只保留选中底色（DESIGN.md 第 43.1 条）", async () => {
+  const { SettingsNavSidebar } = await loadTsxModuleExports("apps/elves-workspace/src/pages/settings/shared/SettingsNavSidebar.tsx", ["SettingsNavSidebar"], {
+    Button: "Button",
+    Icon: "Icon",
+    getSettingsPageAvailability: navMod.getSettingsPageAvailability,
+  });
+  const navContext = { isAndroidContainer: false, connected: true, fromLogin: false, capabilities: {} };
+  const tree = SettingsNavSidebar({
+    groups: navMod.getVisibleSettingsNavGroups(navContext),
+    currentPage: "appearance",
+    navContext,
+    fromLogin: false,
+    showBackAction: false,
+    mobileOverlay: false,
+    onSelectPage() {},
+    onPreloadPage() {},
+    onRequestBack() {},
+  });
+  const items = findTreeNodes(tree, n => n.type === "button" && Boolean(n.props?.["data-settings-page"]));
+  const selected = items.filter(n => n.props["aria-current"] === "page");
+  const others = items.filter(n => n.props["aria-current"] !== "page");
+  assert.equal(selected.length, 1);
+  assert.ok(others.length > 1, `应渲染多个未选中导航项，实得 ${others.length}`);
+  for (const item of others) {
+    assert.match(item.props.className, /(?:^|\s)hover:enabled:bg-hover(?:\s|$)/, `${item.props["data-settings-page"]} 未选中时悬停须显示底色，且只限可用项`);
+  }
+  assert.doesNotMatch(selected[0].props.className, /(?:^|\s)hover:/, "选中项不得被悬停底色覆盖");
+});
+
 test("SettingsNavSidebar 手机端分组间距 12px 且导航按钮右侧内边距 0px，不影响桌面端布局", () => {
   const navSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/shared/SettingsNavSidebar.tsx"), "utf8");
   assert.match(navSrc, /gap-\[28px\]/, "桌面端分组间距须保持 28px");

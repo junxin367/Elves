@@ -629,6 +629,9 @@ function DateTimeCalendarPanel({
                         cell.outside && !isSelected && "text-muted opacity-55",
                         isToday && !isSelected && "font-semibold shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--focus-ring)_65%,transparent)]",
                         isInRange && !isSelected && "bg-[color-mix(in_srgb,var(--accent-solid,var(--focus-ring))_16%,transparent)] text-fg",
+                        // 用户要求（2026-12-22）：日期格彼此紧挨、没有分界，按 DESIGN.md 第 43.1 条恢复悬停底色，标出当前指向哪一天；
+                        // 只作用于静止时没有底色的可选日期：已选与区间内日期自带底色，悬停时保持原样（否则区间内会变浅，像被挖掉一格）；禁用日期不响应，触屏不显示。
+                        !isSelected && !isInRange && allowed && "hover:bg-control-hover",
                         isSelected && "bg-button-bg text-button-fg font-semibold opacity-100",
                         !allowed && "opacity-28 cursor-not-allowed",
                       )}
@@ -826,7 +829,7 @@ function DateTimeTrigger({
           "relative inline-flex w-full min-w-[60px] max-w-full items-center",
           "rounded-[var(--radius-control,8px)] border bg-composer text-fg font-sans leading-[1.2] tabular-nums",
           "transition-[background-color,border-color,opacity] duration-[var(--duration-control-color,var(--duration-control,150ms))]",
-          // 用户要求（2026-12-21）：去除 DateTimePicker 触发器及内部控件 hover 视觉变化，仅保留光标与展开/选中/禁用态。
+          // 用户要求（2026-12-21）：去除 DateTimePicker 触发器及内部控件 hover 视觉变化，仅保留光标与展开/选中/禁用态；日期格除外（2026-12-22 恢复，见日历网格处注释）。
           disabled && "opacity-45 cursor-not-allowed",
           triggerSizeClasses[size],
           triggerOutlineClass,
