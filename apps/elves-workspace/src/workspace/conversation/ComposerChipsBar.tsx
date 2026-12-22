@@ -278,12 +278,12 @@ function TopQuotePill({
                 size="sm"
                 compact
                 aria-label="定位到原内容位置"
+                leadingIcon={<Icon name="locate" size="1em" />}
                 onClick={() => {
                   setOpen(false);
                   onJumpToQuoteSource?.(quote);
                 }}
               >
-                <Icon name="locate" size={14} />
                 定位原内容
               </Button>
             ) : null}

@@ -2572,6 +2572,11 @@ test("[LP-0654] 引用内容预览浮层无障碍标签、跨项目名、workspa
   );
   assert.match(inlineHtml, /role="dialog"[^>]*aria-label="引用内容预览"/, '引用预览浮层必须声明 aria-label="引用内容预览"');
   assert.match(inlineHtml, /aria-label="定位到原内容位置"[^>]*>[\s\S]*定位原内容/, '有来源时必须渲染「定位原内容」按钮及 aria-label="定位到原内容位置"');
+  assert.match(
+    inlineHtml,
+    /aria-label="定位到原内容位置"[^>]*>[\s\S]*?<span[^>]*h-\[1em\][^>]*>[\s\S]*?data-icon="locate"[\s\S]*?<\/span><span class="min-w-0 truncate">定位原内容<\/span>/,
+    "「定位原内容」图标必须走 Button leadingIcon 槽位与文字同行居中，不得塞入 truncate 子节点导致纵向堆叠",
+  );
   assert.match(inlineHtml, /移除此引用/, "移除按钮文案必须为「移除此引用」");
 
   // 3) TopQuotePill 源码核对 role="dialog"、aria-label="引用内容预览"、workspaceFile 实时引用文案、定位原内容与移除此引用
@@ -2579,7 +2584,11 @@ test("[LP-0654] 引用内容预览浮层无障碍标签、跨项目名、workspa
   assert.match(chipsSrc, /aria-label="引用内容预览"/, 'TopQuotePill PopoverContent 必须带 aria-label="引用内容预览"');
   assert.match(chipsSrc, /定位原内容/, "TopQuotePill 必须渲染「定位原内容」按钮");
   assert.match(chipsSrc, /aria-label="定位到原内容位置"/, 'TopQuotePill 定位按钮必须带 aria-label="定位到原内容位置"');
-  assert.match(chipsSrc, /name="locate"/, "定位原内容按钮必须带 locate 图标");
+  assert.match(
+    chipsSrc,
+    /leadingIcon=\{<Icon name="locate" size="1em" \/>\}/,
+    "TopQuotePill 定位原内容按钮必须通过 Button leadingIcon 渲染 locate 图标，避免纵向堆叠",
+  );
   assert.match(chipsSrc, /移除此引用/, "TopQuotePill 移除按钮文案必须为「移除此引用」");
   // 回归（LP-0654）：PopoverTrigger 必须位于 ComposerHoverTooltip 外侧，防止打开浮层后 disabled={effectiveOpen} 卸载重建触发器导致再点不关、Esc 不还焦
   assert.doesNotMatch(
