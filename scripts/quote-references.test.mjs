@@ -6901,3 +6901,162 @@ test("回归：Android/触屏选词不弹深色右键菜单，且切换会话清
   assert.match(panePartsSrc, /useControlledMessageContextMenu\(\{[\s\S]{0,160}isAndroidContainer,[\s\S]{0,80}isDesktopClient,/);
   assert.match(staticQuotesSrc, /evaluateMessageContextMenuEvent\(\{[\s\S]{0,200}isAndroidContainer,[\s\S]{0,80}isDesktopClient,/);
 });
+
+// 长期回归：侧边会话划选与右键引用必须接入 SideSessionView，且仅写入本侧边会话自身草稿与编辑器、不可写/隐藏态卸载监听。
+test("侧边会话划词与右键引用门控、短/长引用路由与编辑器回焦接线", async () => {
+  const ssr = await getQuoteSsrServer();
+  const sideMod = await ssr.ssrLoadModule("/src/workspace/reader/SideSessionView.tsx");
+  assert.equal(typeof sideMod.resolveSideCanQuote, "function", "SideSessionView 必须导出 resolveSideCanQuote");
+  assert.equal(typeof sideMod.createSideQuoteMessageHandler, "function", "SideSessionView 必须导出 createSideQuoteMessageHandler");
+
+  // 1) 门控：仅当前可见、非只读、非缺失/重查、非过期/闲置释放、非外部占用且有 threadId 时开启引用菜单
+  const baseGate = { readOnly: false, missing: false, sideExpiredMode: null, externalWriter: false, threadId: "side-1", visible: true };
+  assert.equal(sideMod.resolveSideCanQuote(baseGate), true);
+  assert.equal(sideMod.resolveSideCanQuote({ ...baseGate, visible: false }), false, "隐藏的侧边标签不得残留全局选区引用监听");
+  assert.equal(sideMod.resolveSideCanQuote({ ...baseGate, readOnly: true }), false);
+  assert.equal(sideMod.resolveSideCanQuote({ ...baseGate, missing: true }), false);
+  assert.equal(sideMod.resolveSideCanQuote({ ...baseGate, sideExpiredMode: "expired" }), false);
+  assert.equal(sideMod.resolveSideCanQuote({ ...baseGate, sideExpiredMode: "idle_released" }), false);
+  assert.equal(sideMod.resolveSideCanQuote({ ...baseGate, externalWriter: true }), false);
+  assert.equal(sideMod.resolveSideCanQuote({ ...baseGate, threadId: "" }), false);
+
+  // 2) 路由：短引用走侧边编辑器 insertInlineQuote，长/带路径引用走侧边顶部 quotes，展开紧凑态并同步 + rAF 补帧回焦
+  const prevRaf = globalThis.requestAnimationFrame;
+  const rafQueue = [];
+  globalThis.requestAnimationFrame = cb => {
+    rafQueue.push(cb);
+    return rafQueue.length;
+  };
+  try {
+    let draft = {
+      text: "",
+      skills: [],
+      fileMentions: [],
+      inlineQuotes: [],
+      quotes: [],
+      attachments: [],
+      goalMode: false,
+      scheduledAtMs: null,
+    };
+    const events = [];
+    const notices = [];
+    const editorHandle = {
+      getSnapshot: () => ({ text: draft.text, skills: [], fileMentions: [], inlineQuotes: draft.inlineQuotes, hasGoal: false, scheduledAtMs: null }),
+      insertInlineQuote: q => {
+        events.push(`inline:${q.sourceThreadId}:${q.text}`);
+        draft = { ...draft, inlineQuotes: [...draft.inlineQuotes, q] };
+      },
+      focus: () => {
+        events.push("focus");
+      },
+    };
+    const handler = sideMod.createSideQuoteMessageHandler({
+      threadId: "side-1",
+      readOnly: false,
+      canAdd: true,
+      getDraft: () => draft,
+      getEditorHandle: () => editorHandle,
+      updateDraft: updater => {
+        draft = updater(draft);
+      },
+      expandComposer: () => {
+        events.push("expand");
+      },
+      onNotice: (msg, isErr) => {
+        notices.push({ msg, isErr: Boolean(isErr) });
+      },
+    });
+
+    handler({
+      message: { id: "m-1", role: "assistant", text: "短引用示例" },
+      selectedText: "短引用示例",
+      kind: "message",
+      role: "assistant",
+    });
+    assert.deepEqual(events, ["expand", "inline:side-1:短引用示例", "focus"]);
+    assert.equal(draft.quotes.length, 0);
+    assert.equal(draft.inlineQuotes.length, 1);
+    assert.equal(draft.inlineQuotes[0].sourceThreadId, "side-1");
+    assert.equal(rafQueue.length, 1, "引用后须调度 rAF 补帧回焦");
+    rafQueue.shift()();
+    assert.equal(events.at(-1), "focus");
+
+    // 无 insertInlineQuote 句柄时回退写入侧边 draft.inlineQuotes
+    let fallbackDraft = { ...draft, inlineQuotes: [], quotes: [] };
+    const fallbackHandler = sideMod.createSideQuoteMessageHandler({
+      threadId: "side-2",
+      readOnly: false,
+      canAdd: true,
+      getDraft: () => fallbackDraft,
+      getEditorHandle: () => null,
+      updateDraft: updater => {
+        fallbackDraft = updater(fallbackDraft);
+      },
+      onNotice: (msg, isErr) => notices.push({ msg, isErr: Boolean(isErr) }),
+    });
+    fallbackHandler({
+      message: { id: "m-fb", role: "assistant", text: "回退短引用" },
+      selectedText: "回退短引用",
+      kind: "message",
+      role: "assistant",
+    });
+    assert.equal(fallbackDraft.inlineQuotes.length, 1);
+    assert.equal(fallbackDraft.inlineQuotes[0].sourceThreadId, "side-2");
+    assert.equal(rafQueue.length, 1, "无 insertInlineQuote 回退路径也须调度 rAF 补帧回焦");
+    rafQueue.shift()();
+
+    // 多行/带路径引用走侧边顶部 quotes，且重复顶部引用拦截并提示
+    events.length = 0;
+    const longText = "第一行引用内容\n第二行引用内容";
+    handler({
+      message: { id: "m-2", role: "assistant", text: longText },
+      selectedText: longText,
+      kind: "message",
+      role: "assistant",
+    });
+    assert.equal(draft.quotes.length, 1);
+    assert.equal(draft.quotes[0].sourceThreadId, "side-1");
+    assert.deepEqual(events, ["expand", "focus"]);
+    assert.equal(rafQueue.length, 1);
+    rafQueue.shift()();
+    assert.equal(events.at(-1), "focus");
+
+    handler({
+      message: { id: "m-2", role: "assistant", text: longText },
+      selectedText: longText,
+      kind: "message",
+      role: "assistant",
+    });
+    assert.equal(draft.quotes.length, 1, "重复顶部引用不得重复写入");
+    assert.equal(notices.length, 1);
+
+    // canAdd: false 拒绝写入、不展开、不聚焦并给出提示
+    const blockedEvents = [];
+    const blockedNotices = [];
+    const blockedHandler = sideMod.createSideQuoteMessageHandler({
+      threadId: "side-1",
+      readOnly: true,
+      canAdd: false,
+      getDraft: () => draft,
+      getEditorHandle: () => editorHandle,
+      updateDraft: () => blockedEvents.push("update"),
+      expandComposer: () => blockedEvents.push("expand"),
+      onNotice: (msg, isErr) => blockedNotices.push({ msg, isErr: Boolean(isErr) }),
+    });
+    blockedHandler({
+      message: { id: "m-3", role: "assistant", text: "禁止引用" },
+      selectedText: "禁止引用",
+    });
+    assert.deepEqual(blockedEvents, []);
+    assert.equal(blockedNotices.length, 1);
+  } finally {
+    globalThis.requestAnimationFrame = prevRaf;
+  }
+
+  // 3) SideSessionView 接线校验：必须透传 canQuote、onQuoteMessage、onRegisterExpandComposerForQuote 与 onCopySelection
+  const sideSource = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/reader/SideSessionView.tsx"), "utf8");
+  assert.match(sideSource, /canQuote:\s*canSideQuote/);
+  assert.match(sideSource, /onQuoteMessage=\{handleSideQuoteMessage\}/);
+  assert.match(sideSource, /onRegisterExpandComposerForQuote=\{handleRegisterExpandComposerForQuote\}/);
+  assert.match(sideSource, /onCopySelection=\{onCopyText \? text => onCopyText\(text\) : undefined\}/);
+});

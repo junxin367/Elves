@@ -43,10 +43,12 @@ import {
   createSideCompactionHandlers,
   createSideDockActionHandlers,
   createSideDraftAndFileHandlers,
+  createSideQuoteMessageHandler,
   findSideHydrateToolTarget,
   maybeReturnSideDetachedToLiveTail,
   notifySideQueueOutcome,
   projectSideCompactionState,
+  resolveSideCanQuote,
   resolveSideQueuePanelProps,
   selectSideRecallableQueuedMessage,
   shouldAutoMarkSidePaneRead,
@@ -64,7 +66,9 @@ export {
   buildSideTabStateSyncPayload,
   clearTopQuotesOnlyFromDraft,
   createSideCompactionHandlers,
+  createSideQuoteMessageHandler,
   projectSideCompactionState,
+  resolveSideCanQuote,
   resolveSideQueuePanelProps,
   selectSideRecallableQueuedMessage,
   shouldAutoMarkSidePaneRead,
@@ -576,6 +580,8 @@ function useSideAuxiliaryControllers(params: {
 function useSideSessionProjections(params: {
   readonly paneId: string;
   readonly threadId: string;
+  readonly visible: boolean;
+  readonly externalWriter: boolean;
   readonly meta: SideSessionMeta;
   readonly threadSlice: SideThreadSlice;
   readonly receiptOwner: SideReceiptOwner;
@@ -583,12 +589,21 @@ function useSideSessionProjections(params: {
   readonly approval: ApprovalController;
   readonly runtime: ReturnType<typeof useSideSessionRuntime>;
 }) {
-  const { paneId, threadId, meta, threadSlice, receiptOwner, authState, approval, runtime } = params;
+  const { paneId, threadId, visible, externalWriter, meta, threadSlice, receiptOwner, authState, approval, runtime } = params;
   const { backend, instanceId, isEphemeral, isReadOnly, threadCwd } = meta;
   const isMissing = runtime.missingState.missing || runtime.missingState.checking;
   // 按 6072e9be6 恢复（LP-0242）：侧边会话审批权限严格按侧边会话自身后端独立判定，不借用主会话权限。
   const sideCanApprove =
     !isReadOnly && !isMissing && resolveApprovalsAllowed(threadSlice?.thread ?? { id: threadId, backend }, { session: authState.sessionSnapshot ?? null });
+  // 用户要求（2026-12-22）：侧边会话划选与右键引用仅在当前可见且可写时启用，隐藏或不可写标签卸载工具条并关闭右键引用入口。
+  const canSideQuote = resolveSideCanQuote({
+    readOnly: isReadOnly,
+    missing: isMissing,
+    sideExpiredMode: meta.sideExpiredMode,
+    externalWriter,
+    threadId,
+    visible,
+  });
   const pane = useMemo(
     () =>
       createConversationPaneIdentity({
@@ -599,9 +614,9 @@ function useSideSessionProjections(params: {
         instanceId,
         // 按 6072e9be6 恢复（LP-0121 / LP-0085 / LP-0242）：旧位置 scripts/conversation-pane-dom.test.mjs:618,745
         // 持久侧边（ephemeral: false）开放目标模式能力，临时侧边（ephemeral: true）保持禁用；缺失/重查期间同步锁定为只读；审批按本面板后端独立判定。
-        capabilityOverrides: { readOnly: isReadOnly || isMissing, canUseGoalAndSchedule: !isEphemeral, canApprove: sideCanApprove },
+        capabilityOverrides: { readOnly: isReadOnly || isMissing, canUseGoalAndSchedule: !isEphemeral, canApprove: sideCanApprove, canQuote: canSideQuote },
       }),
-    [backend, instanceId, isEphemeral, isMissing, isReadOnly, paneId, sideCanApprove, threadId],
+    [backend, canSideQuote, instanceId, isEphemeral, isMissing, isReadOnly, paneId, sideCanApprove, threadId],
   );
   const sideConfirmed = threadSlice?.windowMode === "detached" ? undefined : receiptOwner?.confirmedMessages;
   const items = useMemo(
@@ -650,6 +665,7 @@ function useSideSessionProjections(params: {
 
   return {
     pane,
+    canSideQuote,
     items,
     queuedIds,
     approvals,
@@ -683,7 +699,11 @@ export function SideSessionView(props: SideSessionViewProps) {
   const [dockMode, setDockMode] = useState<ApprovalDockMode>("card");
   const scrollAnchorRef = useRef<ScrollAnchorController | null>(null);
   const editorHandleRef = useRef<PromptEditorHandle | null>(null);
+  const expandComposerForQuoteRef = useRef<((opts?: { readonly expandApproval?: boolean }) => void) | null>(null);
   const sideDraftRef = useRef<ComposerDraftPayload>(EMPTY_COMPOSER_DRAFT);
+  const handleRegisterExpandComposerForQuote = useCallback((fn: ((opts?: { readonly expandApproval?: boolean }) => void) | null) => {
+    expandComposerForQuoteRef.current = fn;
+  }, []);
 
   const rawThread = threadSlice?.thread as Record<string, unknown> | undefined;
   const meta = useSideSessionMeta({
@@ -727,6 +747,7 @@ export function SideSessionView(props: SideSessionViewProps) {
 
   const {
     pane,
+    canSideQuote,
     items,
     queuedIds,
     approvals,
@@ -741,6 +762,8 @@ export function SideSessionView(props: SideSessionViewProps) {
   } = useSideSessionProjections({
     paneId,
     threadId,
+    visible: context.visible,
+    externalWriter: threadSlice?.externalWriter === true,
     meta,
     threadSlice,
     receiptOwner,
@@ -748,6 +771,24 @@ export function SideSessionView(props: SideSessionViewProps) {
     approval,
     runtime,
   });
+
+  // 用户要求（2026-12-22）：将侧边会话划词浮动条与右键引用接入侧边自身草稿与编辑器，避免缺少 onQuoteMessage 导致无引用菜单。
+  const handleSideQuoteMessage = useMemo(
+    () =>
+      canSideQuote
+        ? createSideQuoteMessageHandler({
+            threadId,
+            readOnly: meta.isReadOnly,
+            canAdd: canSideQuote,
+            getDraft: () => sideDraftRef.current,
+            getEditorHandle: () => editorHandleRef.current,
+            updateDraft: runtime.updateDraft,
+            expandComposer: () => expandComposerForQuoteRef.current?.({ expandApproval: true }),
+            onNotice,
+          })
+        : undefined,
+    [canSideQuote, meta.isReadOnly, onNotice, runtime.updateDraft, threadId],
+  );
 
   const { handleSubmitPrompt, handleStopRun, queueActionHandlers } = useSideComposerActions({
     props,
@@ -860,6 +901,9 @@ export function SideSessionView(props: SideSessionViewProps) {
       prefetchFileContextMenu={sideLocalFileMenu.prefetchFileContextMenu}
       composerText={runtime.draft.text}
       composerEditorHandleRef={editorHandleRef}
+      onQuoteMessage={handleSideQuoteMessage}
+      onRegisterExpandComposerForQuote={handleRegisterExpandComposerForQuote}
+      onCopySelection={onCopyText ? text => onCopyText(text) : undefined}
       promptOptimization={sidePromptOpt.promptOptimization}
       onTriggerPromptOptimization={sidePromptOpt.onTriggerPromptOptimization}
       onCancelPromptOptimization={sidePromptOpt.onCancelPromptOptimization}

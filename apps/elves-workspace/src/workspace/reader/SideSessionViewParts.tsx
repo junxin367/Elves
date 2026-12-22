@@ -8,11 +8,13 @@ import { workspaceStores } from "../../stores";
 import type { ReceiptOwnerSlice } from "../../stores/receiptStore";
 import type { ApprovalDecisionExtra } from "../conversation/ApprovalDock";
 import { type MissingThreadState, executeMissingThreadRecheck } from "../conversation/ConversationPaneHelpers";
+import { canAddQuoteToComposer } from "../conversation/composerFileMentions";
 import type {
   ApprovalDecision,
   ComposerModelCapability,
   ConversationBackend,
   ConversationPaneProps,
+  MessageQuoteSelectionPayload,
   PendingReceiptItem,
   PromptEditorBridge,
   PromptEditorHandle,
@@ -39,9 +41,11 @@ import {
 import type { ReaderController } from "../runtime/readerController";
 import type { RuntimeTransport } from "../runtime/runtimeTransport";
 import type { SidePresenceManager } from "../runtime/sidePresenceManager";
+import { applyComposerQuoteAction } from "../useWorkspaceRootAux";
 import {
   EMPTY_COMPOSER_DRAFT,
   buildQuestionAnswerMap,
+  createQuoteCardFromMessage,
   inferConversationBackend,
   type projectDockEntries,
   readNonEmptyString,
@@ -296,6 +300,73 @@ export function selectSideRecallableQueuedMessage<T extends Readonly<Record<stri
  */
 export function clearTopQuotesOnlyFromDraft<T extends { readonly quotes: readonly unknown[] }>(draft: T): T {
   return { ...draft, quotes: [] };
+}
+
+/**
+ * 用户要求（2026-12-22）：优化侧边会话划词与右键未出现引用菜单的问题。
+ * 复用 canAddQuoteToComposer 单源校验，仅在侧边面板当前可见、未只读、未缺失/重查、未过期/闲置释放且未被外部占用时启用引用菜单，
+ * 避免后台隐藏标签残留全局选区监听或在不可写态弹出无效引用入口。
+ */
+export function resolveSideCanQuote(params: {
+  readonly readOnly: boolean;
+  readonly missing: boolean;
+  readonly sideExpiredMode: "expired" | "idle_released" | null;
+  readonly externalWriter: boolean;
+  readonly threadId: string;
+  readonly visible: boolean;
+}): boolean {
+  if (!params.visible) return false;
+  return canAddQuoteToComposer({
+    readOnly: params.readOnly,
+    disabled: params.missing || Boolean(params.sideExpiredMode) || params.externalWriter,
+    creating: false,
+    threadId: params.threadId,
+  });
+}
+
+/**
+ * 用户要求（2026-12-22）：侧边会话划词浮动条与右键引用统一写入本侧边会话自身草稿与编辑器，绝不串扰主会话。
+ * 复用 createQuoteCardFromMessage + applyComposerQuoteAction 保持短引用行内插值、长/带路径引用入顶部栏、去重与字符上限语义一致；
+ * 展开紧凑态后同步 + requestAnimationFrame 补帧回焦侧边编辑框（对齐 LP-0476）。
+ */
+export function createSideQuoteMessageHandler(params: {
+  readonly threadId: string;
+  readonly readOnly: boolean;
+  readonly canAdd: boolean;
+  readonly getDraft: () => ComposerDraftPayload;
+  readonly getEditorHandle: () => PromptEditorHandle | null;
+  readonly updateDraft: (updater: (prev: ComposerDraftPayload) => ComposerDraftPayload) => void;
+  readonly expandComposer?: () => void;
+  readonly onNotice?: (message: string, isError?: boolean) => void;
+}): (payload: MessageQuoteSelectionPayload) => void {
+  return payload => {
+    const draft = params.getDraft();
+    const editorHandle = params.getEditorHandle();
+    const liveSnapshot = editorHandle?.getSnapshot?.();
+    const insertInline = editorHandle?.insertInlineQuote;
+    const card = createQuoteCardFromMessage(payload.message, payload.selectedText, params.threadId || null, payload);
+    applyComposerQuoteAction(card, {
+      canAdd: params.canAdd,
+      readOnly: params.readOnly,
+      creating: false,
+      selectedProjectId: null,
+      selectedThreadId: params.threadId || null,
+      existingTopQuotes: draft.quotes,
+      existingInlineQuotes: liveSnapshot ? liveSnapshot.inlineQuotes : draft.inlineQuotes,
+      updateDraft: params.updateDraft,
+      insertInlineQuote: insertInline ? quote => insertInline(quote) : undefined,
+      expandComposer: params.expandComposer,
+      focusEditor: () => {
+        editorHandle?.focus?.();
+        if (typeof requestAnimationFrame === "function") {
+          requestAnimationFrame(() => {
+            params.getEditorHandle()?.focus?.();
+          });
+        }
+      },
+      showNotice: (msg, isErr) => params.onNotice?.(msg, isErr),
+    });
+  };
 }
 
 export function maybeReturnSideDetachedToLiveTail(
