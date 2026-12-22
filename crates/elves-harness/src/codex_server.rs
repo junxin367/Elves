@@ -89,10 +89,17 @@ fn server_root() -> PathBuf {
 }
 
 fn normalized_path(path: &Path) -> String {
-    let text = path.to_string_lossy().replace('/', "\\");
-    text.trim_start_matches(r"\\?\")
-        .trim_end_matches('\\')
-        .to_lowercase()
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy().replace('/', "\\");
+        text.trim_start_matches(r"\\?\")
+            .trim_end_matches('\\')
+            .to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        elves_core::normalized_fs_path_key(path)
+    }
 }
 
 fn server_key(codex_home: &Path) -> String {

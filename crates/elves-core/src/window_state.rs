@@ -273,6 +273,9 @@ pub trait NativeWindowAdapter {
 
     fn is_minimized(&self) -> bool;
     fn is_maximized(&self) -> bool;
+    fn is_fullscreen(&self) -> bool {
+        false
+    }
     fn physical_inner_size(&self) -> Option<(u32, u32)>;
     fn scale_factor(&self) -> Option<f64>;
     fn outer_position(&self) -> Option<(i32, i32)>;
@@ -296,6 +299,7 @@ pub fn sample_native_window<W: NativeWindowAdapter>(
         WindowSnapshot {
             minimized: window.is_minimized(),
             maximized: window.is_maximized(),
+            fullscreen: window.is_fullscreen(),
             physical_size: window.physical_inner_size(),
             scale_factor: window.scale_factor(),
             outer_position: window.outer_position(),
@@ -375,6 +379,10 @@ macro_rules! define_tauri_window_adapter {
                 self.0.is_maximized().unwrap_or(false)
             }
 
+            fn is_fullscreen(&self) -> bool {
+                self.0.is_fullscreen().unwrap_or(false)
+            }
+
             fn physical_inner_size(&self) -> Option<(u32, u32)> {
                 self.0.inner_size().ok().map(|s| (s.width, s.height))
             }
@@ -433,18 +441,23 @@ macro_rules! define_tauri_window_adapter {
 pub struct WindowSnapshot {
     pub minimized: bool,
     pub maximized: bool,
+    pub fullscreen: bool,
     pub physical_size: Option<(u32, u32)>,
     pub scale_factor: Option<f64>,
     pub outer_position: Option<(i32, i32)>,
     pub hwnd_raw: isize,
 }
 
-/// 统一从实时窗口采样更新 `WindowState`（内部自动换算逻辑尺寸并在最大化缺坐标时调用 Win32 还原坐标兜底）。
+/// 统一从实时窗口采样更新 `WindowState`（内部自动换算逻辑尺寸并在最大化缺坐标时调用 Win32 还原坐标兜底）：
+/// macOS 绿灯原生 Spaces 全屏（`fullscreen = true` 且 `maximized = false`）期间跳过采样，避免全屏分辨率覆盖用户普通浮动窗口尺寸与位置。
 pub fn apply_window_snapshot(
     state: &mut WindowState,
     snapshot: WindowSnapshot,
     constraints: WindowBoundsConstraints,
 ) {
+    if snapshot.fullscreen {
+        return;
+    }
     let logical_size = if !snapshot.minimized && !snapshot.maximized {
         snapshot
             .physical_size
@@ -776,6 +789,31 @@ mod tests {
         assert!(state.maximized);
         assert_eq!((state.width, state.height), (1040.0, 720.0));
         assert_eq!((state.x, state.y), (Some(310), Some(160)));
+
+        // macOS 原生全屏（fullscreen=true, maximized=false）不覆写既有普通尺寸、位置与最大化标记。
+        let mut mac_state = WindowState {
+            width: 1120.0,
+            height: 780.0,
+            x: Some(180),
+            y: Some(90),
+            maximized: false,
+        };
+        apply_window_snapshot(
+            &mut mac_state,
+            WindowSnapshot {
+                minimized: false,
+                maximized: false,
+                fullscreen: true,
+                physical_size: Some((3024, 1964)),
+                scale_factor: Some(2.0),
+                outer_position: Some((0, 0)),
+                hwnd_raw: 0,
+            },
+            WindowBoundsConstraints::ELVES_CLIENT,
+        );
+        assert_eq!((mac_state.width, mac_state.height), (1120.0, 780.0));
+        assert_eq!((mac_state.x, mac_state.y), (Some(180), Some(90)));
+        assert!(!mac_state.maximized);
     }
 
     #[test]

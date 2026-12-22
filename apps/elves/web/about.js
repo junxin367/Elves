@@ -31,6 +31,7 @@ applyAboutTheme(params.get("theme"));
 
 const version = (params.get("version") || "未知").slice(0, 160);
 const resourceRevision = (params.get("resourceRevision") || "未知").slice(0, 32);
+const platformLabel = (params.get("platform") || "").trim().slice(0, 64);
 
 const versionNode = document.getElementById("about-version");
 if (versionNode) {
@@ -41,6 +42,10 @@ const revisionNode = document.getElementById("about-resource-revision");
 if (revisionNode) {
   revisionNode.textContent = resourceRevision;
   revisionNode.title = resourceRevision;
+}
+const platformNode = document.getElementById("about-platform");
+if (platformNode && platformLabel) {
+  platformNode.textContent = platformLabel;
 }
 
 const confirmButton = document.getElementById("about-confirm");

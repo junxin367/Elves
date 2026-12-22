@@ -5,7 +5,13 @@
   "bundle": {
     "active": true,
     "targets": ["app", "dmg"],
-    "icon": ["icons/elves-app-icon.png"],
+    "icon": [
+      "icons/elves-macos-icon-32.png",
+      "icons/elves-macos-icon-128.png",
+      "icons/elves-macos-icon-256.png",
+      "icons/elves-macos-icon-512.png",
+      "icons/elves-macos-icon.png"
+    ],
     "macOS": {
       "minimumSystemVersion": "13.0",
       "entitlements": "Entitlements.plist",

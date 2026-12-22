@@ -350,6 +350,12 @@ export function validOptionalInlineQuotes(value) {
   return value.every(entry => Boolean(normalizeInlineQuoteEntry(entry)));
 }
 
+/**
+ * 输出提交给后端的行内引用草稿条目。
+ * @param {unknown} entry
+ * @param {number | null} [maxOffset]
+ * @returns {Record<string, unknown> | null}
+ */
 export function serializeInlineQuoteDraftEntry(entry, maxOffset = null) {
   const normalized = normalizeInlineQuoteEntry(entry, maxOffset);
   if (!normalized) return null;

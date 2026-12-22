@@ -57,14 +57,23 @@ export function SettingsNavSidebar({
       {/* 用户要求手机独立覆盖层（mobileOverlay，对应基线 [data-settings-mobile=true]）顶部保留「设置」标题与关闭按钮，不提供返回箭头、也不显示「返回登录」；
           桌面窄窗依靠左侧主导航，不重复显示关闭按钮。标题行高两端统一 32px（基线 .appearance-heading h2 line-height:32px），与 32px 关闭按钮等高；
           顶部与底部补齐 --safe-area-top / --safe-area-bottom（对齐 6072e9be6 features.css:508），避免 Android 沉浸式状态栏遮挡「设置」与关闭按钮且保持 bg-side 通顶通底。 */}
-      <div className="flex items-center justify-between gap-2 pt-[calc(20px+var(--safe-area-top,0px))] pr-3 pb-2 pl-5 max-[760px]:pt-[calc(12px+var(--safe-area-top,0px))] max-[760px]:pr-1.5 max-[760px]:pb-1 max-[760px]:pl-2.5">
+      <div
+        data-slot="settings-nav-header"
+        data-tauri-drag-region=""
+        className="flex items-center justify-between gap-2 pt-[calc(20px+var(--safe-area-top,0px))] pr-3 pb-2 pl-5 max-[760px]:pt-[calc(12px+var(--safe-area-top,0px))] max-[760px]:pr-1.5 max-[760px]:pb-1 max-[760px]:pl-2.5"
+      >
         {fromLogin && !mobileOverlay ? (
           <Button variant="ghost" size="md" leadingIcon={<Icon name="chevronLeft" size="1em" />} data-testid="settings-login-return" onClick={onRequestBack}>
             返回登录
           </Button>
         ) : (
-          <div className="flex min-w-0 items-center gap-2">
-            <h1 id="appearance-title" tabIndex={-1} className="m-0 text-[1.07143rem] font-semibold leading-[32px] text-fg outline-none">
+          <div data-tauri-drag-region="" className="flex min-w-0 items-center gap-2">
+            <h1
+              id="appearance-title"
+              data-tauri-drag-region=""
+              tabIndex={-1}
+              className="m-0 text-[1.07143rem] font-semibold leading-[32px] text-fg outline-none"
+            >
               设置
             </h1>
           </div>
@@ -126,8 +135,9 @@ export function SettingsNavSidebar({
                     "max-[760px]:min-h-[44px] max-[760px]:gap-1.5 max-[760px]:rounded-[9px] max-[760px]:py-2 max-[760px]:pr-0 max-[760px]:pl-1.5 max-[760px]:text-[0.85714rem] max-[760px]:leading-[1.5]",
                     active
                       ? "bg-selected text-fg"
-                      : // 用户要求（2026-12-21）：去除设置导航项 hover 底色变化，仅保留光标及键盘聚焦/选中态。
-                        "bg-transparent text-fg [:root:not([data-input-modality=pointer])_&]:focus-visible:bg-hover",
+                      : // 用户要求（2026-12-22）：设置导航项彼此紧挨、没有分界，按 DESIGN.md 第 43.1 条恢复悬停底色，标出当前指向哪一项；
+                        // 只作用于未选中且可用的项，选中项保持 bg-selected，触屏不显示（Tailwind hover 变体仅在 hover: hover 设备生效）。
+                        "bg-transparent text-fg hover:enabled:bg-hover [:root:not([data-input-modality=pointer])_&]:focus-visible:bg-hover",
                     navDisabled && "cursor-not-allowed opacity-45",
                   )}
                 >

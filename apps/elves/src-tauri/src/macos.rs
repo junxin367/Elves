@@ -59,6 +59,7 @@ const MAX_WINDOW_TITLE_CHARS: usize = 200;
 const COOKIE_VERIFY_MAX_ATTEMPTS: usize = 20;
 const COOKIE_VERIFY_INTERVAL: Duration = Duration::from_millis(15);
 
+const MENU_ABOUT_ID: &str = "macos_open_about";
 const MENU_SHOW_ID: &str = "macos_show_main";
 const MENU_ADD_FOLDER_ID: &str = "macos_add_folder";
 const MENU_MANAGER_ID: &str = "macos_open_proxy_manager";
@@ -1357,10 +1358,13 @@ fn quit_macos_app(app: &tauri::AppHandle) {
 
 fn build_macos_menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
     let app_submenu = Submenu::new(app, TITLE, true)?;
-    app_submenu.append(&PredefinedMenuItem::about(
+    // 对齐 Windows 自定义双栏关于窗口（展示程序版本、构建号与内嵌资源版本），替代无资源版本的系统默认 NSAboutPanel。
+    app_submenu.append(&MenuItem::with_id(
         app,
-        Some(&format!("关于 {TITLE}")),
-        None,
+        MENU_ABOUT_ID,
+        format!("关于 {TITLE}"),
+        true,
+        None::<&str>,
     )?)?;
     app_submenu.append(&PredefinedMenuItem::separator(app)?)?;
     app_submenu.append(&MenuItem::with_id(
@@ -1461,9 +1465,16 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     }
 
     // 菜单事件统一收口到全局 `app.on_menu_event`，避免在此重复注册 `on_menu_event` 导致菜单点击被触发两次。
-    let mut tray = TrayIconBuilder::with_id(TRAY_ID)
+    // 使用 44×44（22pt @2x）分层单色蝶翼模板图标，避免把 256×256 全彩应用图标直接当成 template 染成实心色块。
+    let tray_icon = tauri::image::Image::new_owned(
+        elves_core::macos_env::macos_tray_template_rgba_44(),
+        elves_core::macos_env::MACOS_TRAY_TEMPLATE_SIZE,
+        elves_core::macos_env::MACOS_TRAY_TEMPLATE_SIZE,
+    );
+    TrayIconBuilder::with_id(TRAY_ID)
         .tooltip(TITLE)
         .menu(&tray_menu)
+        .icon(tray_icon)
         .icon_as_template(true)
         .show_menu_on_left_click(false)
         .on_tray_icon_event(|icon, event| {
@@ -1478,12 +1489,118 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
             if is_left_click {
                 show_and_focus_main(icon.app_handle());
             }
-        });
-    if let Some(default_icon) = app.default_window_icon() {
-        tray = tray.icon(default_icon.clone());
-    }
-    tray.build(app)?;
+        })
+        .build(app)?;
     Ok(())
+}
+
+fn current_macos_about_dark(app: &tauri::AppHandle, state: &MacClientState) -> bool {
+    if let Ok(themes) = state.window_themes.lock()
+        && let Some(entry) = themes.get(MAIN_WINDOW_LABEL)
+    {
+        return entry.theme.dark;
+    }
+    app.get_webview_window(MAIN_WINDOW_LABEL)
+        .and_then(|win| win.theme().ok())
+        .map(|theme| matches!(theme, Theme::Dark))
+        .unwrap_or_else(|| current_system_theme(state) == "dark")
+}
+
+fn open_macos_about_window(app: &tauri::AppHandle) {
+    let main_app = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let state = main_app.state::<Arc<MacClientState>>();
+        if state.exiting.load(Ordering::Acquire) {
+            return;
+        }
+        let dark = current_macos_about_dark(&main_app, &state);
+        let theme_name = if dark { "dark" } else { "light" };
+        let appearance_theme = AppBarAppearance::new(dark).theme;
+        if let Some(existing) = main_app.get_webview_window(ABOUT_WINDOW_LABEL) {
+            apply_macos_window_appearance(&existing, &appearance_theme);
+            let _ = existing.eval(format!("window.__elvesPrepareAbout?.({theme_name:?});"));
+            let _ = existing.center();
+            let _ = existing.show();
+            let _ = existing.set_focus();
+            return;
+        }
+
+        let mut parsed = Url::parse("tauri://localhost/about.html").expect("valid about url");
+        let base_version = crate::updates::format_version_with_build(
+            env!("CARGO_PKG_VERSION"),
+            crate::updates::current_build_number(),
+        );
+        let display_version = if elves_core::paths::is_debug_edition() {
+            format!("{base_version}-debug")
+        } else {
+            base_version
+        };
+        let platform_label = match std::env::consts::ARCH {
+            "aarch64" => "macOS arm64",
+            "x86_64" => "macOS x64",
+            other => other,
+        };
+        parsed
+            .query_pairs_mut()
+            .append_pair("version", &display_version)
+            .append_pair(
+                "resourceRevision",
+                &elves_assets::resource_revision().to_string(),
+            )
+            .append_pair("theme", theme_name)
+            .append_pair("platform", platform_label);
+        let app_rel = match parsed.query() {
+            Some(query) => format!("about.html?{query}"),
+            None => "about.html".to_owned(),
+        };
+        let [r, g, b] = appearance_theme.background;
+        let Ok(window) = WebviewWindowBuilder::new(
+            &main_app,
+            ABOUT_WINDOW_LABEL,
+            WebviewUrl::App(app_rel.into()),
+        )
+        .title(format!("关于 {TITLE}"))
+        .inner_size(512.0, 288.0)
+        .background_color(Color(r, g, b, 255))
+        .resizable(false)
+        .minimizable(false)
+        .maximizable(false)
+        .center()
+        .visible(false)
+        // 屏蔽 WKWebView 原生右键“重新加载”菜单，保持自定义关于窗口与 Windows 端一致。
+        .initialization_script(
+            "window.addEventListener('contextmenu', event => event.preventDefault());",
+        )
+        .on_navigation(|url| {
+            let is_local = (url.scheme() == "tauri" && url.host_str() == Some("localhost"))
+                || matches!(url.host_str(), Some("tauri.localhost"));
+            if is_local {
+                return true;
+            }
+            open_external_url(url.clone());
+            false
+        })
+        .build() else {
+            return;
+        };
+        apply_macos_window_appearance(&window, &appearance_theme);
+        let close_window = window.clone();
+        window.on_window_event(move |event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let app_handle = close_window.app_handle();
+                let exiting = app_handle
+                    .state::<Arc<MacClientState>>()
+                    .exiting
+                    .load(Ordering::Acquire);
+                if !exiting {
+                    api.prevent_close();
+                    let _ = close_window.hide();
+                }
+            }
+        });
+        let _ = window.show();
+        let _ = window.set_focus();
+    });
 }
 
 /// 构造与 Windows `desktop_updates::DesktopUpdateSnapshot` 同构的快照，
@@ -2174,7 +2291,11 @@ pub fn run() -> anyhow::Result<()> {
     let app = tauri::Builder::default()
         .manage(client_state.clone())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            show_and_focus_main(app);
+            // tauri-plugin-single-instance 在 macOS 的 Unix socket 监听线程中回调，统一调度回 AppKit 主线程唤醒窗口。
+            let handle = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                show_and_focus_main(&handle);
+            });
         }))
         .invoke_handler(tauri::generate_handler![
             client_startup_state,
@@ -2198,6 +2319,7 @@ pub fn run() -> anyhow::Result<()> {
             let menu = build_macos_menu(app)?;
             app.set_menu(menu)?;
             app.on_menu_event(|app_handle, event| match event.id().as_ref() {
+                MENU_ABOUT_ID => open_macos_about_window(app_handle),
                 MENU_SHOW_ID => show_and_focus_main(app_handle),
                 MENU_ADD_FOLDER_ID => add_folder(app_handle),
                 MENU_MANAGER_ID => open_proxy_manager(),
@@ -2306,7 +2428,14 @@ pub fn run() -> anyhow::Result<()> {
             has_visible_windows,
             ..
         } => {
-            if !has_visible_windows {
+            // 若用户仅保留了独立会话窗/预览窗/关于窗而把主窗口红灯关闭（隐藏）或最小化，
+            // AppKit 仍会传入 has_visible_windows=true；此时点击 Dock 图标同样必须恢复主窗口。
+            let main_hidden_or_minimized = app_handle
+                .get_webview_window(MAIN_WINDOW_LABEL)
+                .is_some_and(|window| {
+                    !window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(false)
+                });
+            if !has_visible_windows || main_hidden_or_minimized {
                 show_and_focus_main(app_handle);
             }
         }

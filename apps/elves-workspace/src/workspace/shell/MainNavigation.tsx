@@ -352,6 +352,7 @@ export function MainNavigation({
       data-main-navigation="true"
       data-shell-platform={platform}
       data-platform={osPlatform !== "unknown" ? osPlatform : undefined}
+      data-tauri-drag-region={isMacDesktop ? "" : undefined}
       style={{
         width: `${MAIN_NAV_WIDTH_PX}px`,
         paddingLeft: `${MAIN_NAV_PADDING_X_PX}px`,

@@ -154,6 +154,12 @@ pub fn default_user_runtime_candidates() -> Vec<PathBuf> {
         } else {
             candidates.push(local_bin.join("codex"));
         }
+        if cfg!(target_os = "macos") {
+            candidates.extend(crate::macos_env::macos_executable_candidates(
+                "codex",
+                Some(dirs.home_dir()),
+            ));
+        }
     }
     candidates.retain(|path| !is_desktop_codex_path(path));
     // 用户要求减少重启时的重复探测：这里只收集候选，由调用方统一探测版本并排序。
@@ -187,6 +193,7 @@ pub fn is_desktop_codex_path(path: &Path) -> bool {
         || normalized.contains("\\windowsapps\\openai.codexbeta_")
         || normalized.contains("\\app\\resources\\codex.exe")
         || normalized.contains("\\app\\resources\\codex")
+        || normalized.contains("\\codex.app\\contents\\")
 }
 
 pub fn probe_codex_cli_version(executable: &Path) -> Option<CodexCliVersion> {

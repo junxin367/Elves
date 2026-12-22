@@ -4,5 +4,17 @@
   "local": true,
   "remote": {"urls": ["http://127.0.0.1:*/*"]},
   "webviews": ["elves-content", "elves-content-session-*"],
-  "permissions": ["remote-appearance", "remote-resource-cache", "remote-session-window", "remote-taskbar-badge", "remote-local-inputs", "remote-project-navigation", "remote-desktop-authentication", "remote-desktop-updates"]
+  "permissions": [
+    "remote-appearance",
+    "remote-resource-cache",
+    "remote-session-window",
+    "remote-taskbar-badge",
+    "remote-local-inputs",
+    "remote-project-navigation",
+    "remote-desktop-authentication",
+    "remote-desktop-updates",
+    "core:window:allow-start-dragging",
+    "core:window:allow-internal-toggle-maximize",
+    "core:window:allow-toggle-maximize"
+  ]
 }

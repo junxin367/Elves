@@ -674,6 +674,12 @@ export function FilePreviewStandaloneApp({ hostDeps = {}, initialTarget, classNa
   }, []);
 
   const identity = useMemo(() => (target && scopeKey ? { scopeKey, threadId: target.threadId, projectId: target.projectId } : null), [scopeKey, target]);
+  const isMacOverlayWindow = typeof document !== "undefined" && document.documentElement.dataset.platform === "macos";
+  const macOverlayTitle = useMemo(() => {
+    if (!target) return "文件预览";
+    const baseName = target.path.split(/[\\/]/).at(-1) || target.path;
+    return target.kind === "change" ? `${baseName} · 变更` : baseName;
+  }, [target]);
 
   return (
     <main
@@ -681,6 +687,17 @@ export function FilePreviewStandaloneApp({ hostDeps = {}, initialTarget, classNa
       data-slot="elves-file-preview-standalone"
       className={cn("flex h-full min-h-screen w-full flex-col overflow-hidden bg-[var(--bg)] text-[var(--text)]", className)}
     >
+      {isMacOverlayWindow ? (
+        <div
+          data-slot="macos-standalone-titlebar"
+          data-tauri-drag-region=""
+          className="flex h-9 w-full shrink-0 items-center justify-center border-b border-line bg-side px-20 select-none [-webkit-user-select:none]"
+        >
+          <span data-tauri-drag-region="" className="truncate text-[12px] font-medium text-fg-secondary">
+            {macOverlayTitle}
+          </span>
+        </div>
+      ) : null}
       <StandalonePreviewContent
         bootState={bootState}
         bootError={bootError}

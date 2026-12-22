@@ -1301,6 +1301,18 @@ export function WorkspaceApp({
         <MainNavigation {...navigation} autoSwitchMobile={false} activeRoute={safeRoute} onSelectRoute={handleSelectRoute} className={navigation.className} />
       ) : null}
 
+      {/* macOS 原生桌面壳在设置页与远程会话页顶部提供固定拖拽热区：
+          left-[52px] 避开左侧固定主导航（已自带拖拽区），h-7（28px）对齐远程会话页 pt-7 与设置页 pt-8 顶部留白，
+          z-[15] 位于滚动内容之上、弹窗/浮层（>=200）之下；仅 macOS Tauri 桌面壳且非会话页渲染，对 Windows / Web / Android 零 DOM 扰动。 */}
+      {navigation.platform === "desktop" && navigation.osPlatform === "macos" && !isSessionsActive ? (
+        <div
+          aria-hidden="true"
+          data-slot="macos-stage-drag-region"
+          data-tauri-drag-region=""
+          className="fixed top-0 right-0 left-[52px] z-[15] h-7 select-none"
+        />
+      ) : null}
+
       {/* 会话工作区层常驻挂载：切往远程会话/设置时仅 hidden + inert 隐藏，严禁卸载草稿与保活 HTML iframe */}
       <div
         ref={workspaceStageRef}
@@ -1392,6 +1404,7 @@ export function WorkspaceApp({
           {showConversationHeader ? (
             <header
               data-slot="workspace-conversation-header"
+              data-tauri-drag-region=""
               className={cn(
                 // 对齐旧基线 layout.css:90,161,334-336,480-489：桌面 52px 最小高度、左 8px（无侧栏按钮的独立窗口 24px）右 24px 留白与 12px 间距。
                 // 无背景图态使用 72% sRGB 半透明 --bg；开启背景图态时由 workspace-app.css 切换为 36% 轻度半透明 --bg + 10px 毛玻璃（桌面与手机共用）。
@@ -1400,7 +1413,7 @@ export function WorkspaceApp({
                 "max-[760px]:min-h-[calc(48px+var(--safe-area-top,0px))] max-[760px]:gap-2 max-[760px]:pt-[calc(3px+var(--safe-area-top,0px))] max-[760px]:pr-[calc(12px+var(--safe-area-right,0px))] max-[760px]:pb-[3px] max-[760px]:pl-[calc(4px+var(--safe-area-left,0px))]",
               )}
             >
-              <div className="flex min-w-0 flex-1 items-center gap-3 max-[760px]:gap-2">
+              <div data-tauri-drag-region="" className="flex min-w-0 flex-1 items-center gap-3 max-[760px]:gap-2">
                 {/* 按 6072e9be6 恢复（LP-0681）：旧位置 assets/harness/features/session/related.js:161-164，关联会话整页隐藏 #open-sidebar 与 #connection-state。 */}
                 {showHeaderSidebarButton && !relatedHeader ? (
                   // 按 v0.1.3 基线还原（UIP-0008 / UIP-0011 / UIP-0077，style.css:534-536 & shell.js:327）：
@@ -1429,25 +1442,31 @@ export function WorkspaceApp({
                     用户要求（UI-001）：去除会话标题区状态图标（原 #thread-state 圆圈感叹号）；
                     用户要求已选会话顶部显示对应品牌；图标独立于标题文字，新建/欢迎页不残留旧品牌；
                     用户要求新建会话顶部说明按所选实例的本机/WSL 环境动态切换。 */}
-                <div className="thread-heading flex min-w-0 flex-1 flex-col justify-center gap-[5px]">
-                  <div className="flex min-w-0 items-center gap-[3px]">
+                <div data-tauri-drag-region="" className="thread-heading flex min-w-0 flex-1 flex-col justify-center gap-[5px]">
+                  <div data-tauri-drag-region="" className="flex min-w-0 items-center gap-[3px]">
                     {!creatingConversation && conversationBackend ? (
                       // 对齐 6072e9be6 conversation.css:421-422：标题栏品牌图标按 1em 与标题字号联动（PC 14px / Mobile 12px，随 --font-size 缩放）。
                       <span
                         id="thread-backend-icon"
                         data-backend={conversationBackend}
+                        data-tauri-drag-region=""
                         className="inline-flex shrink-0 items-center justify-center text-[1rem] leading-none max-[760px]:text-[0.85714rem]"
                       >
                         <InstanceBackendIcon backend={conversationBackend} size="1em" />
                       </span>
                     ) : null}
-                    <h2 id="thread-title" className="m-0 min-w-0 truncate text-[1rem] font-semibold [line-height:normal] text-fg max-[760px]:text-[0.85714rem]">
+                    <h2
+                      id="thread-title"
+                      data-tauri-drag-region=""
+                      className="m-0 min-w-0 truncate text-[1rem] font-semibold [line-height:normal] text-fg max-[760px]:text-[0.85714rem]"
+                    >
                       {conversationTitle || "Elves"}
                     </h2>
                   </div>
                   {conversationSubtitle ? (
                     <span
                       id="thread-path"
+                      data-tauri-drag-region=""
                       title={conversationSubtitle}
                       className="truncate text-[0.71429rem] [line-height:normal] text-muted max-[760px]:text-[0.64286rem]"
                     >
@@ -1549,6 +1568,14 @@ export function WorkspaceApp({
           entering={settingsStage.transition === "entering"}
           onEnterSettled={settingsStage.settle}
         >
+          {navigation.platform === "desktop" && navigation.osPlatform === "macos" ? (
+            <div
+              aria-hidden="true"
+              data-slot="macos-stage-drag-region"
+              data-tauri-drag-region=""
+              className="fixed top-0 right-0 left-[52px] z-[15] h-7 select-none [-webkit-user-select:none]"
+            />
+          ) : null}
           {/* 按 6072e9be6 恢复（LP-0408）：旧位置 assets/harness/core/lazy-page.js:130-228；经 DeferredPageHost 承载有限重试上限、错误恢复与加载期返回监听 */}
           {safeRoute === "remote-access" ? (
             <DeferredPageHost

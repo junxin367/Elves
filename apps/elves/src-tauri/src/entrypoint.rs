@@ -25,6 +25,10 @@ pub fn run() {
             return;
         }
     }
+    // macOS 从 Finder / Dock 启动时 launchd 仅提供极简 PATH（不含 Homebrew / nvm / fnm / Antigravity 等目录）；
+    // 在高频毫秒级钩子（timing-hook / statusline-sink）退出之后、任何子服务与多线程运行时初始化之前一次性补齐用户登录 Shell PATH。
+    elves_core::macos_env::hydrate_gui_path_once();
+
     // 本机 Windows Claude 常驻宿主模式：`elves.exe --claude-host --session <uuid>`。
     // 用户要求：托盘退出或重启 Harness 时保活执行中的本机 Claude 会话；安装程序覆盖升级时与代理服务一并关闭。
     {

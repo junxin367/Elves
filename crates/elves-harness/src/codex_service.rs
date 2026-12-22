@@ -625,13 +625,18 @@ async fn discover_candidates() -> Vec<Candidate> {
             add(path, false);
         }
     }
-    let mut discovery_command =
-        crate::process::hidden_tokio_command(if cfg!(windows) { "where.exe" } else { "sh" });
-    discovery_command.args(if cfg!(windows) {
-        vec!["codex".to_string()]
+    let mut discovery_command = if cfg!(windows) {
+        let mut cmd = crate::process::hidden_tokio_command("where.exe");
+        cmd.arg("codex");
+        cmd
     } else {
-        vec!["-lc".to_string(), "command -v codex".to_string()]
-    });
+        // macOS 默认登录 Shell 为 zsh，用户 PATH 常配置在 ~/.zprofile / ~/.zshrc；避免硬编码 sh 漏掉用户级目录。
+        let shell =
+            elves_core::macos_env::resolve_unix_login_shell(std::env::var_os("SHELL").as_deref());
+        let mut cmd = crate::process::hidden_tokio_command(shell);
+        cmd.args(["-lc", "command -v codex"]);
+        cmd
+    };
     if let Ok(output) = discovery_command.output().await {
         for line in String::from_utf8_lossy(&output.stdout).lines() {
             let path = PathBuf::from(line.trim());

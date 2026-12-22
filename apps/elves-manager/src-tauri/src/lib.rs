@@ -302,6 +302,47 @@ fn try_lock_window_instance(directory: &Path) -> std::io::Result<Option<fs::File
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn resolve_enclosing_app_bundle(executable: &Path) -> Option<PathBuf> {
+    // `.app` 包标准结构：`<Parent>/<Name>.app/Contents/MacOS/<binary>`。
+    let macos_dir = executable.parent()?;
+    if macos_dir.file_name().and_then(|n| n.to_str()) != Some("MacOS") {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name().and_then(|n| n.to_str()) != Some("Contents") {
+        return None;
+    }
+    let bundle_dir = contents_dir.parent()?;
+    let is_app = bundle_dir
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"));
+    is_app.then(|| bundle_dir.to_path_buf())
+}
+
+#[cfg(target_os = "macos")]
+fn reopen_existing_macos_app() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(bundle) = resolve_enclosing_app_bundle(&exe) else {
+        return false;
+    };
+    if !bundle.is_dir() {
+        return false;
+    }
+    // 经 LaunchServices 发送 Reopen 事件唤回已运行实例（不创建新进程），兜底 /tmp socket 失效或瞬态竞态场景。
+    elves_core::process::hidden_command("/usr/bin/open")
+        .arg("-a")
+        .arg(&bundle)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 fn window_instance_lock_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
     tauri::plugin::Builder::new("manager-window-lock")
         .setup(|app, _| {
@@ -310,6 +351,11 @@ fn window_instance_lock_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
                     app.manage(WindowInstanceLock { _file: file });
                 }
                 Ok(None) => {
+                    #[cfg(target_os = "macos")]
+                    if !reopen_existing_macos_app() {
+                        report_already_open();
+                    }
+                    #[cfg(not(target_os = "macos"))]
                     report_already_open();
                     std::process::exit(0);
                 }
@@ -577,9 +623,15 @@ fn build_macos_manager_tray(app: &tauri::App) -> tauri::Result<()> {
     )?;
     let tray_menu = Menu::with_items(app, &[&show_item, &reload_item, &quit_item])?;
 
-    let mut builder = TrayIconBuilder::with_id(MANAGER_TRAY_ID)
+    let tray_icon = tauri::image::Image::new_owned(
+        elves_core::macos_env::macos_tray_template_rgba_44(),
+        elves_core::macos_env::MACOS_TRAY_TEMPLATE_SIZE,
+        elves_core::macos_env::MACOS_TRAY_TEMPLATE_SIZE,
+    );
+    let _ = TrayIconBuilder::with_id(MANAGER_TRAY_ID)
         .menu(&tray_menu)
         .tooltip("Elves 代理管理器")
+        .icon(tray_icon)
         .icon_as_template(true)
         .show_menu_on_left_click(false)
         .on_tray_icon_event(|tray, event| {
@@ -591,11 +643,8 @@ fn build_macos_manager_tray(app: &tauri::App) -> tauri::Result<()> {
             {
                 focus_main_window(tray.app_handle());
             }
-        });
-    if let Some(icon) = app.default_window_icon().cloned() {
-        builder = builder.icon(icon);
-    }
-    let _ = builder.build(app)?;
+        })
+        .build(app)?;
     Ok(())
 }
 
@@ -615,7 +664,11 @@ fn focus_main_window(app: &tauri::AppHandle) {
 pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
-            focus_main_window(app)
+            // macOS 上 tauri-plugin-single-instance 从 Tokio 异步监听任务回调，统一调度回 AppKit 主线程恢复并聚焦原窗口。
+            let handle = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                focus_main_window(&handle);
+            });
         }))
         .plugin(window_instance_lock_plugin())
         .invoke_handler(tauri::generate_handler![
@@ -694,10 +747,8 @@ pub fn run() {
         .expect("Elves 代理管理器启动失败");
     app.run(|app, event| match event {
         #[cfg(target_os = "macos")]
-        tauri::RunEvent::Reopen {
-            has_visible_windows: false,
-            ..
-        } => {
+        tauri::RunEvent::Reopen { .. } => {
+            // 单窗代理管理器无论是红灯隐藏、Cmd+H 隐藏、最小化还是位于其他 Space，点击 Dock 或 open -a 均可靠唤回并聚焦原窗口。
             focus_main_window(app);
         }
         tauri::RunEvent::ExitRequested { .. } => {
@@ -775,5 +826,25 @@ mod tests {
         assert!(!should_intercept_manager_close(false, false));
         assert_eq!(manager_background_for_theme(true), (24, 24, 24, 255));
         assert_eq!(manager_background_for_theme(false), (248, 250, 252, 255));
+    }
+
+    #[test]
+    fn resolve_enclosing_app_bundle_matches_macos_bundle_layout_only() {
+        assert_eq!(
+            resolve_enclosing_app_bundle(Path::new(
+                "/Applications/Elves Proxy Manager.app/Contents/MacOS/elves-manager"
+            )),
+            Some(PathBuf::from("/Applications/Elves Proxy Manager.app"))
+        );
+        assert_eq!(
+            resolve_enclosing_app_bundle(Path::new("/usr/local/bin/elves-manager")),
+            None
+        );
+        assert_eq!(
+            resolve_enclosing_app_bundle(Path::new(
+                "/Applications/NotABundle/Contents/MacOS/elves-manager"
+            )),
+            None
+        );
     }
 }

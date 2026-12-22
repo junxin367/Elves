@@ -512,6 +512,35 @@
 
 /* ---------- 未分层高优先级规则区（优先于全部 @layer，零强制声明） ---------- */
 
+/* macOS TitleBarStyle::Overlay 交通灯水平避让（红黄绿占 x: 14..68px, y: 10..26px；主导航固定 52px 宽，绿灯向右探出约 16px）：
+ * 1) 会话侧栏顶栏（桌面常驻列或 <=760px 贴 52px 导航展开的抽屉）左内边距扩至 24px（叠加上层 12px 共 88px >= 76px）；
+ * 2) 侧栏折叠态、独立会话窗口及 <=760px 桌面窄窗下，紧贴 52px 主导航的会话页头左内边距扩至 32px（52 + 32 = 84px >= 76px），避让 #open-sidebar 汉堡按钮；
+ * 3) 设置页左侧分类顶栏：工作区内（贴 52px 主导航）左内边距 32px，登录前无主导航态左内边距 84px。 */
+:root[data-platform="macos"] [data-slot="elves-workspace-app"][data-mobile-nav="false"] [data-slot="sidebar-header-block"] > .sidebar-header {
+  padding-left: calc(var(--macos-titlebar-inset-left, 76px) - 52px);
+}
+
+:root[data-platform="macos"]
+  [data-slot="elves-workspace-app"][data-mobile-nav="false"]
+  :is(.sidebar-collapsed, [data-session-window="true"])
+  [data-slot="workspace-conversation-header"] {
+  padding-left: calc(var(--macos-titlebar-inset-left, 76px) - 52px + 8px);
+}
+
+@media (max-width: 760px) {
+  :root[data-platform="macos"] [data-slot="elves-workspace-app"][data-mobile-nav="false"] [data-slot="workspace-conversation-header"] {
+    padding-left: calc(var(--macos-titlebar-inset-left, 76px) - 52px + 8px);
+  }
+}
+
+:root[data-platform="macos"] [data-slot="elves-workspace-app"][data-mobile-nav="false"] [data-slot="settings-nav-header"] {
+  padding-left: calc(var(--macos-titlebar-inset-left, 76px) - 52px + 8px);
+}
+
+:root[data-platform="macos"] [data-testid="settings-page"][data-from-login="true"] [data-slot="settings-nav-header"] {
+  padding-left: calc(var(--macos-titlebar-inset-left, 76px) + 8px);
+}
+
 /* DESIGN.md 第 42.2 条 & UI-003，按 v0.1.3 基线还原（UIP-0015 / UIP-0054 / UIP-0179 / UIP-0188 / UIP-0208 / UIP-0215 / UIP-0233 / UIP-0236 / UIP-0243，baseline-src style.css:490, 4406）：
  * - 键盘模式（:not([data-input-modality="pointer"])）下 .elves-focus-ring:focus-visible 显示 1px 内描边（outline-offset: -1px）并透明化边框防双层边框；
  * - 指针模式（data-input-modality="pointer"）下：

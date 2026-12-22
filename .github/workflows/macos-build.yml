@@ -32,6 +32,8 @@ jobs:
     timeout-minutes: 60
     env:
       MACOS_TARGET: ${{ inputs.target || 'aarch64-apple-darwin' }}
+      # 统一锁定与 tauri.macos.conf.json minimumSystemVersion 一致的最低系统部署目标，避免 C/ObjC 依赖按宿主机 macOS 15 链接导致低版本运行崩溃。
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -54,6 +56,7 @@ jobs:
 
       - name: Typecheck and build modern workspace & proxy manager
         run: |
+          npm --prefix apps/elves-management run assets:brand
           npm run workspace:check
           npm run workspace:build
           npm --prefix apps/elves-management run check
@@ -61,21 +64,30 @@ jobs:
 
       - name: Verify Rust core & harness tests on macOS
         run: |
-          cargo test --locked -p elves-core --test command_policy
-          cargo test --locked -p elves-core --lib process::tests
-          cargo test --locked -p elves-core --lib desktop_launch::tests
-          cargo test --locked -p elves-core --lib window_state::tests
-          cargo test --locked -p elves-harness --lib open_in::tests
-          cargo test --locked -p elves-harness --lib open_in::macos::tests
-          cargo test --locked -p elves-harness --lib claude::local::holders::tests
-          cargo test --locked -p elves-harness --lib desktop::tests
-          cargo test --locked -p elves-harness --lib service::tests::owned_unix_service_state
-          cargo test --locked -p elves-harness --lib service::tests::startup_owned_pid_guard
-          cargo test --locked -p elves --lib local_inputs
-          cargo test --locked -p elves --lib macos_cache
-          cargo test --locked -p elves --lib resource_cache
-          cargo test --locked -p elves --lib macos::tests
-          cargo test --locked -p elves-manager --lib
+          set -euo pipefail
+          HOST_TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
+          TARGET_ARGS=()
+          if [ "${MACOS_TARGET}" = "${HOST_TRIPLE}" ]; then
+            TARGET_ARGS=(--target "${MACOS_TARGET}")
+          fi
+          # 使用 ${TARGET_ARGS[@]+"..."} 兼容 bash 3.2 set -u 下空数组展开，避免报 unbound variable。
+          cargo test --locked ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} -p elves-core --test command_policy
+          cargo test --locked ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} -p elves-core --lib macos_env::tests
+          cargo test --locked ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} -p elves-core --lib process::tests
+          cargo test --locked ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} -p elves-core --lib desktop_launch::tests
+          cargo test --locked ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} -p elves-core --lib window_state::tests
+          cargo test --locked ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} -p elves-harness --lib open_in::tests
+          cargo test --locked ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} -p elves-harness --lib open_in::macos::tests
+          cargo test --locked ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} -p elves-harness --lib memory_report::tests
+          cargo test --locked ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} -p elves-harness --lib claude::local::holders::tests
+          cargo test --locked ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} -p elves-harness --lib desktop::tests
+          cargo test --locked ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} -p elves-harness --lib service::tests::owned_unix_service_state
+          cargo test --locked ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} -p elves-harness --lib service::tests::startup_owned_pid_guard
+          cargo test --locked ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} -p elves --lib local_inputs
+          cargo test --locked ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} -p elves --lib macos_cache
+          cargo test --locked ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} -p elves --lib resource_cache
+          cargo test --locked ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} -p elves --lib macos::tests
+          cargo test --locked ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} -p elves-manager --lib
 
       - name: Check Elves & Proxy Manager macOS targets
         run: |
@@ -93,15 +105,25 @@ jobs:
           TAURI_CLI_VERSION: "2.11.1"
         run: |
           set -euo pipefail
+          BUNDLE_DIR="target/${MACOS_TARGET}/release/bundle/macos"
+          DMG_DIR="target/${MACOS_TARGET}/release/bundle/dmg"
+          DIST_DIR="dist/macos"
+          rm -rf "${DIST_DIR}"
+          mkdir -p "${DIST_DIR}"
+
           if [ -z "${APPLE_SIGNING_IDENTITY:-}" ]; then
-            echo "未配置 APPLE_SIGNING_IDENTITY，执行未签名 .app 打包验收。"
+            echo "未配置 APPLE_SIGNING_IDENTITY，执行未签名构建 + Ad-hoc 重签打包流程。"
             # 必须显式 unset 空字符串环境变量，否则 Tauri 会把空字符串视作有效配置触发 `codesign --sign ""` 与空凭据 `notarytool` 崩溃。
             unset APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD
             (cd apps/elves && npx --yes "@tauri-apps/cli@${TAURI_CLI_VERSION}" build --target "${MACOS_TARGET}" --config "${GITHUB_WORKSPACE}/apps/elves/src-tauri/tauri.macos.conf.json" --bundles app --no-sign -- --locked)
             (cd apps/elves-manager && npx --yes "@tauri-apps/cli@${TAURI_CLI_VERSION}" build --target "${MACOS_TARGET}" --config "${GITHUB_WORKSPACE}/apps/elves-manager/src-tauri/tauri.macos.conf.json" --bundles app --no-sign -- --locked)
-            # 提示：未签名 `.app` 在 Apple Silicon 本地验包时，如遇系统签名校验拦截，可按需本地执行：
-            #   codesign --force --deep --sign - "Elves.app"
-            #   codesign --force --deep --sign - "Elves Proxy Manager.app"
+
+            # Cargo release 开启了 strip = "symbols"，必须在打包归档前对整个 .app 执行 Ad-hoc 重签并严格校验，
+            # 否则 Apple Silicon 内核与 Gatekeeper 会因 Mach-O Linker-Signed 签名失效直接判定应用已损坏。
+            codesign --force --deep --sign - "${BUNDLE_DIR}/Elves.app"
+            codesign --force --deep --sign - "${BUNDLE_DIR}/Elves Proxy Manager.app"
+            codesign --verify --deep --strict --verbose=2 "${BUNDLE_DIR}/Elves.app"
+            codesign --verify --deep --strict --verbose=2 "${BUNDLE_DIR}/Elves Proxy Manager.app"
           else
             echo "检测到签名身份配置，执行签名 .app/.dmg 打包流程。"
             # 仅保留非空公证/证书 Secret，其余为空变量一律 unset，避免误触发空凭据公证或证书导入失败。
@@ -114,12 +136,21 @@ jobs:
             (cd apps/elves-manager && npx --yes "@tauri-apps/cli@${TAURI_CLI_VERSION}" build --target "${MACOS_TARGET}" --config "${GITHUB_WORKSPACE}/apps/elves-manager/src-tauri/tauri.macos.conf.json" --bundles app,dmg -- --locked)
           fi
 
+          # 校验主二进制可执行位（0755）并统一使用 macOS 原生 ditto 封装 .app.zip：
+          # 严禁让 actions/upload-artifact 直接上传裸 .app 目录（其内置 ZIP 归档会剥离 POSIX +x 可执行权限与符号链接，导致下载解压后双击无法启动）。
+          test -x "${BUNDLE_DIR}/Elves.app/Contents/MacOS/elves"
+          test -x "${BUNDLE_DIR}/Elves Proxy Manager.app/Contents/MacOS/elves-manager"
+          ditto -c -k --sequesterRsrc --keepParent "${BUNDLE_DIR}/Elves.app" "${DIST_DIR}/Elves-${MACOS_TARGET}.app.zip"
+          ditto -c -k --sequesterRsrc --keepParent "${BUNDLE_DIR}/Elves Proxy Manager.app" "${DIST_DIR}/Elves-Proxy-Manager-${MACOS_TARGET}.app.zip"
+          if [ -d "${DMG_DIR}" ]; then
+            find "${DMG_DIR}" -maxdepth 1 -type f -name "*.dmg" -exec cp -p {} "${DIST_DIR}/" \;
+          fi
+
       - name: Upload macOS bundle artifacts
         uses: actions/upload-artifact@v4
         with:
           name: elves-macos-${{ env.MACOS_TARGET }}
-          path: |
-            target/${{ env.MACOS_TARGET }}/release/bundle/macos/*.app
-            target/${{ env.MACOS_TARGET }}/release/bundle/dmg/*.dmg
+          # 仅上传已清空重建的 dist/macos/ 目录（内含 .app.zip 与可选 .dmg），避免未签名模式缺 .dmg 时产生通配符告警。
+          path: dist/macos/
           if-no-files-found: error
           retention-days: 7

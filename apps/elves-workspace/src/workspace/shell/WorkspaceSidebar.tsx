@@ -1108,10 +1108,12 @@ function SidebarToolbar({
        由父级 workspace-sidebar-inner 提供 16px 12px 外边距；顶栏 .sidebar-header 内边距 0 8px 16px（高 48px）、品牌 7px 间距 24px 行高、
        右侧 3 个按钮固定 28×32px 零间距，下方紧接 36px 恒高新建会话/搜索槽。 */
     <div className="flex shrink-0 flex-col" data-slot="sidebar-header-block">
-      <div className="sidebar-header flex items-center justify-between gap-2 px-2 pb-4">
-        <div className="sidebar-brand flex min-w-0 items-center gap-[7px]" data-slot="sidebar-brand">
-          <img src={PRODUCT_LOGO_SRC} alt="Elves" width={24} height={24} className="block size-6 shrink-0 object-contain" />
-          <span className="truncate text-[1.14286rem] font-semibold leading-[24px] text-fg">Elves</span>
+      <div data-tauri-drag-region="" className="sidebar-header flex items-center justify-between gap-2 px-2 pb-4">
+        <div data-tauri-drag-region="" className="sidebar-brand flex min-w-0 items-center gap-[7px]" data-slot="sidebar-brand">
+          <img data-tauri-drag-region="" src={PRODUCT_LOGO_SRC} alt="Elves" width={24} height={24} className="block size-6 shrink-0 object-contain" />
+          <span data-tauri-drag-region="" className="truncate text-[1.14286rem] font-semibold leading-[24px] text-fg">
+            Elves
+          </span>
         </div>
 
         <div className="sidebar-header-actions flex shrink-0 items-center gap-0" data-slot="sidebar-header-actions">

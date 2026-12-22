@@ -521,6 +521,7 @@ export function ReaderTabBar({
 
   return (
     <header
+      data-tauri-drag-region=""
       className={cn(
         // 52px 与主会话页头底边对齐；两处右内边距均为 24px、按钮 32px，确保右上角显隐开关坐标完全固定。
         // 用户要求（2026-12-22）：方案 A 贴底对齐（pt-[10px] pb-0 items-end），标签高 42px（1px 上框 + 40px 内容 + 1px pb）并随 tablist mb-[-1px] 压线 1px；

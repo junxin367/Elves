@@ -18,6 +18,7 @@ pub mod layered_compaction;
 pub mod legacy_migration;
 pub mod local_proxy_service;
 mod log_limits;
+pub mod macos_env;
 pub mod model_capabilities;
 pub mod model_catalog;
 pub mod models;

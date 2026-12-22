@@ -441,6 +441,9 @@ export function normalizeFileMentionEntry(entry, textLength = null) {
 
 /**
  * 输出提交给后端的严格草稿条目（基础 4 键，含有效 `_order` / 来源 `projectId` 时透传，不含 `unresolved`，与 `queue_input.rs` 白名单严格对齐）。
+ * @param {unknown} entry
+ * @param {number | null} [textLength]
+ * @returns {Record<string, unknown> | null}
  */
 export function serializeFileMentionDraftEntry(entry, textLength = null) {
   const normalized = normalizeFileMentionEntry(entry, textLength);

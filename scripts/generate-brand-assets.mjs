@@ -169,6 +169,32 @@ function debugVariant(svgText) {
   </svg>`;
 }
 
+function macosTrayMonochrome(svgText) {
+  // macOS 菜单栏 Template Image 规范要求纯黑（#000000）+ Alpha 通道；系统根据深浅壁纸自动着色，
+  // 下翼保留 0.68 半透明与中/上翼实心叠层，避免 22pt 小尺寸下退化为无层次色块。
+  const lower = cleanMonoShape(sourceTag(svgText, "path", 'id="mark-lower"'), "0.68").replace('fill="white"', 'fill="#000000"');
+  const mid = cleanMonoShape(sourceTag(svgText, "path", 'id="mark-mid"')).replace('fill="white"', 'fill="#000000"');
+  const upper = cleanMonoShape(sourceTag(svgText, "path", 'id="mark-upper"')).replace('fill="white"', 'fill="#000000"');
+  return centeredScale(`<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">${lower}${mid}${upper}</svg>`, 0.86);
+}
+
+function withMacosSquirclePlate(value, { scale = 0.58 } = {}) {
+  // 遵循 Apple HIG macOS 11+ 应用图标网格规范：1024×1024 透明画布居中承载 824×824 圆角矩形底板（四周留出 100px 光学呼吸区，圆角 185px），
+  // 复用炭石墨灰金属底与悬浮前景，避免满铺无边距图形在 Dock 中显得异常硕大或糊成一团。
+  const offset = +(512 * (1 - scale)).toFixed(2);
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+    <defs>
+      <linearGradient id="mac-plate-bg" x1="0.1" y1="0" x2="0.9" y2="1"><stop offset="0%" stop-color="#32394A"/><stop offset="52%" stop-color="#222734"/><stop offset="100%" stop-color="#171A24"/></linearGradient>
+      <radialGradient id="mac-plate-sheen" cx="30%" cy="15%" r="68%"><stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.1"/><stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/></radialGradient>
+    </defs>
+    <rect x="100" y="112" width="824" height="824" rx="185" fill="#000000" fill-opacity="0.22"/>
+    <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#mac-plate-bg)"/>
+    <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#mac-plate-sheen)"/>
+    <rect x="108" y="108" width="808" height="808" rx="177" fill="none" stroke="#FFFFFF" stroke-opacity="0.12" stroke-width="4"/>
+    <g transform="translate(${offset} ${offset}) scale(${scale})">${innerSvg(value)}</g>
+  </svg>`;
+}
+
 const appIconPng = png(darkSvg, 256);
 const appIconIco = ico(darkSvg);
 const debugSvg = debugVariant(darkSvg);
@@ -177,11 +203,35 @@ const debugIconIco = ico(debugSvg);
 const mobileDarkFgSvg = graphiteForeground(darkSvg);
 const pwaSvg = withGraphitePlate(mobileDarkFgSvg, { rx: 224, scale: 0.7 });
 const appleTouchSvg = withGraphitePlate(mobileDarkFgSvg, { rx: 0, scale: 0.7 });
+const macosSquircleSvg = withMacosSquirclePlate(mobileDarkFgSvg);
+// Tauri macOS bundler 由 PNG 列表生成 .icns；补齐 32 / 128 / 256 / 512 / 1024 五档槽位，避免 Finder 列表或低分屏缩略图模糊。
+const macosAppIconFrames = [
+  [32, "32"],
+  [128, "128"],
+  [256, "256"],
+  [512, "512"],
+  [1024, ""],
+].map(([size, suffix]) => ({
+  size,
+  suffix,
+  bytes: png(macosSquircleSvg, size),
+}));
+const macosTrayTemplatePng = png(macosTrayMonochrome(darkSvg), 44);
 
 for (const [path, bytes] of [
   ["apps/elves/src-tauri/icons/elves-app-icon.png", appIconPng],
   ["apps/elves/src-tauri/icons/elves-debug-icon.png", debugIconPng],
+  ...macosAppIconFrames.map(({ suffix, bytes }) => [
+    suffix ? `apps/elves/src-tauri/icons/elves-macos-icon-${suffix}.png` : "apps/elves/src-tauri/icons/elves-macos-icon.png",
+    bytes,
+  ]),
+  ["apps/elves/src-tauri/icons/elves-macos-tray-template.png", macosTrayTemplatePng],
   ["apps/elves-manager/src-tauri/icons/icon.png", appIconPng],
+  ...macosAppIconFrames.map(({ suffix, bytes }) => [
+    suffix ? `apps/elves-manager/src-tauri/icons/macos-icon-${suffix}.png` : "apps/elves-manager/src-tauri/icons/macos-icon.png",
+    bytes,
+  ]),
+  ["apps/elves-manager/src-tauri/icons/macos-tray-template.png", macosTrayTemplatePng],
   ["assets/harness/icons/elves-pwa-192.png", png(pwaSvg, 192)],
   ["assets/harness/icons/elves-pwa-512.png", png(pwaSvg, 512)],
   ["assets/harness/icons/elves-apple-touch-icon.png", png(appleTouchSvg, 180)],
@@ -201,4 +251,4 @@ await copyFile(darkSource, resolve(root, "apps/elves/web/elves-about-logo.svg"))
 await copyFile(lightSource, resolve(root, "apps/elves/web/elves-about-logo-light.svg"));
 await save("apps/elves-android/app/src/main/res/drawable-nodpi/elves_launcher_foreground.png", png(adaptive(mobileDarkFgSvg), 1024));
 await save("apps/elves-android/app/src/main/res/drawable-nodpi/elves_launcher_monochrome.png", png(adaptive(monochrome(darkSvg)), 1024));
-console.log("已从双主题无底板品牌 SVG 生成 Windows（主程序与代理管理器）、PWA、Apple touch、Android 图标及深浅启动/关于页 SVG。");
+console.log("已从双主题无底板品牌 SVG 生成 Windows、macOS（32/128/256/512/1024 图标与菜单栏单色模板）、PWA、Apple touch、Android 图标及深浅启动/关于页 SVG。");

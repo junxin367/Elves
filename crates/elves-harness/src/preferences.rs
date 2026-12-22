@@ -217,6 +217,9 @@ fn native_environment() -> Environment {
                 })
                 .chain(if cfg!(windows) {
                     vec![home.join(format!(".local/bin/{}.exe", kind.command))]
+                } else if cfg!(target_os = "macos") {
+                    // macOS 复用 macos_env 单一候选表，覆盖 Homebrew、Node 版本管理器与 Antigravity.app 内置 bin。
+                    elves_core::macos_env::macos_executable_candidates(kind.command, Some(&home))
                 } else {
                     vec![home.join(format!(".local/bin/{}", kind.command))]
                 })

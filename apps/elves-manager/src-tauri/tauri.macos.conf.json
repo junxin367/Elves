@@ -5,7 +5,13 @@
   "bundle": {
     "active": true,
     "targets": ["app", "dmg"],
-    "icon": ["icons/icon.png"],
+    "icon": [
+      "icons/macos-icon-32.png",
+      "icons/macos-icon-128.png",
+      "icons/macos-icon-256.png",
+      "icons/macos-icon-512.png",
+      "icons/macos-icon.png"
+    ],
     "macOS": {
       "minimumSystemVersion": "13.0",
       "entitlements": "Entitlements.plist",

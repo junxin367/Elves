@@ -111,7 +111,89 @@ mod platform {
     }
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+mod platform {
+    use serde_json::{Map, Value};
+
+    // macOS XNU `<mach/task_info.h>` 稳定 ABI（MACH_TASK_BASIC_INFO = 20，固定 48 字节 = 12 个 natural_t）。
+    const MACH_TASK_BASIC_INFO: u32 = 20;
+    const MACH_TASK_BASIC_INFO_COUNT: u32 = 12;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct TimeValue {
+        seconds: i32,
+        microseconds: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct MachTaskBasicInfo {
+        virtual_size: u64,
+        resident_size: u64,
+        resident_size_max: u64,
+        user_time: TimeValue,
+        system_time: TimeValue,
+        policy: i32,
+        suspend_count: i32,
+    }
+
+    unsafe extern "C" {
+        // Darwin libSystem 导出当前进程 Mach task 端口全局变量 `mach_task_self_`。
+        static mach_task_self_: u32;
+        fn task_info(
+            target_task: u32,
+            flavor: u32,
+            task_info_out: *mut i32,
+            task_info_out_cnt: *mut u32,
+        ) -> i32;
+    }
+
+    pub(super) fn process_memory() -> Option<Value> {
+        let mut memory = Map::new();
+        let mut info = MachTaskBasicInfo::default();
+        let mut count = MACH_TASK_BASIC_INFO_COUNT;
+        // SAFETY: `info` 为栈上对齐的 `MachTaskBasicInfo`（48 字节 = 12 个 `i32`），`count` 按内核契约传入并在返回后校验。
+        let kr = unsafe {
+            task_info(
+                mach_task_self_,
+                MACH_TASK_BASIC_INFO,
+                (&raw mut info).cast::<i32>(),
+                &raw mut count,
+            )
+        };
+        if kr == 0 && info.resident_size > 0 {
+            memory.insert(
+                "workingSetBytes".to_owned(),
+                Value::from(info.resident_size),
+            );
+            if info.resident_size_max > 0 {
+                memory.insert(
+                    "peakWorkingSetBytes".to_owned(),
+                    Value::from(info.resident_size_max),
+                );
+            }
+        }
+        if !memory.contains_key("peakWorkingSetBytes") {
+            let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+            // SAFETY: `usage` 为有效可写 `libc::rusage` 结构体；macOS `getrusage` 的 `ru_maxrss` 单位为字节（区别于 Linux 的 KiB）。
+            if unsafe { libc::getrusage(libc::RUSAGE_SELF, &raw mut usage) } == 0
+                && usage.ru_maxrss > 0
+            {
+                let max_rss = u64::try_from(usage.ru_maxrss).unwrap_or(0);
+                if max_rss > 0 {
+                    memory.insert("peakWorkingSetBytes".to_owned(), Value::from(max_rss));
+                    memory
+                        .entry("workingSetBytes".to_owned())
+                        .or_insert_with(|| Value::from(max_rss));
+                }
+            }
+        }
+        (!memory.is_empty()).then_some(Value::Object(memory))
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 mod platform {
     pub(super) fn process_memory() -> Option<serde_json::Value> {
         None
@@ -138,7 +220,23 @@ mod tests {
         );
     }
 
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn process_memory_reports_nonzero_working_set_on_macos() {
+        let memory = process_memory();
+        assert!(
+            memory["workingSetBytes"]
+                .as_u64()
+                .is_some_and(|bytes| bytes > 0)
+        );
+        assert!(
+            memory["peakWorkingSetBytes"]
+                .as_u64()
+                .is_some_and(|bytes| bytes > 0)
+        );
+    }
+
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     #[test]
     fn process_memory_returns_null_when_platform_unsupported() {
         assert!(process_memory().is_null());
