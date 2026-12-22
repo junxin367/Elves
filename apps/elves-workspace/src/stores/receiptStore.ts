@@ -137,6 +137,7 @@ export interface ReceiptActivityState {
   readonly stopping: boolean;
   readonly sending: boolean;
   readonly activeTurnId: string | null;
+  readonly sendingPhase?: "sending" | "syncing";
 }
 
 export interface ReceiptTargetIdentity {
@@ -152,6 +153,7 @@ export interface ReceiptActivityToken {
   readonly ownerKey: string;
   readonly targetKey: string;
   readonly kind: "send" | "write" | "stop";
+  readonly phase?: "sending" | "syncing";
   readonly authEpoch: number;
 }
 
@@ -340,6 +342,7 @@ export interface ReceiptStoreState {
   readonly setActivity: (ownerKey: ReceiptOwnerKey, patch: Partial<ReceiptActivityState>, authEpoch?: number, targetKey?: string | null) => boolean;
   readonly clearActivity: (ownerKey: ReceiptOwnerKey) => boolean;
   readonly beginTargetActivity: (ownerKey: ReceiptOwnerKey, targetKey: string, kind?: "send" | "write" | "stop", authEpoch?: number) => () => void;
+  readonly setTargetActivityPhase: (ownerKey: ReceiptOwnerKey, targetKey: string, phase: "sending" | "syncing", authEpoch?: number) => boolean;
   readonly getActivityForTarget: (ownerKey: ReceiptOwnerKey, targetKey: string) => ReceiptActivityState;
   readonly getPendingForTarget: (ownerKey: ReceiptOwnerKey, targetKey: string) => PendingReceiptEntry | null;
   readonly findPendingByReceiptId: (ownerKey: ReceiptOwnerKey, receiptId: string) => PendingReceiptEntry | null;
@@ -471,19 +474,50 @@ const STABLE_ACTIVITY_STATE_CACHE: Readonly<Record<string, ReceiptActivityState>
 
 const ACTIVE_TURN_ACTIVITY_CACHE = new Map<string, ReceiptActivityState>();
 
-function stableActivityState(busy: boolean, stopping: boolean, sending: boolean, activeTurnId: string | null = null): ReceiptActivityState {
+function stableActivityState(
+  busy: boolean,
+  stopping: boolean,
+  sending: boolean,
+  activeTurnId: string | null = null,
+  sendingPhase?: "sending" | "syncing",
+): ReceiptActivityState {
+  const effectivePhase = sending && sendingPhase === "syncing" ? "syncing" : undefined;
   const key = `${busy ? "1" : "0"}${stopping ? "1" : "0"}${sending ? "1" : "0"}`;
-  if (!activeTurnId) return STABLE_ACTIVITY_STATE_CACHE[key] ?? IDLE_RECEIPT_ACTIVITY;
-  const fullKey = `${key}:${activeTurnId}`;
+  if (!activeTurnId && !effectivePhase) return STABLE_ACTIVITY_STATE_CACHE[key] ?? IDLE_RECEIPT_ACTIVITY;
+  const fullKey = `${key}:${activeTurnId ?? ""}:${effectivePhase ?? ""}`;
   const cached = ACTIVE_TURN_ACTIVITY_CACHE.get(fullKey);
   if (cached) return cached;
   if (ACTIVE_TURN_ACTIVITY_CACHE.size >= 32) {
     const oldestKey = ACTIVE_TURN_ACTIVITY_CACHE.keys().next().value;
     if (oldestKey !== undefined) ACTIVE_TURN_ACTIVITY_CACHE.delete(oldestKey);
   }
-  const next = Object.freeze({ busy, stopping, sending, activeTurnId });
+  const next = Object.freeze({ busy, stopping, sending, activeTurnId, ...(effectivePhase ? { sendingPhase: effectivePhase } : {}) });
   ACTIVE_TURN_ACTIVITY_CACHE.set(fullKey, next);
   return next;
+}
+
+function reduceActivityTokens(tokens: Iterable<ReceiptActivityToken>): {
+  readonly busy: boolean;
+  readonly stopping: boolean;
+  readonly sending: boolean;
+  readonly sendingPhase: "sending" | "syncing" | undefined;
+} {
+  let busy = false;
+  let stopping = false;
+  let sending = false;
+  let hasSendingToken = false;
+  let hasSyncingToken = false;
+  for (const token of tokens) {
+    if (token.kind === "stop") stopping = true;
+    else busy = true;
+    if (token.kind === "send") {
+      sending = true;
+      if (token.phase === "syncing") hasSyncingToken = true;
+      else hasSendingToken = true;
+    }
+  }
+  const sendingPhase = sending && hasSyncingToken && !hasSendingToken ? "syncing" : undefined;
+  return { busy, stopping, sending, sendingPhase };
 }
 
 /**
@@ -1459,18 +1493,13 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
       prevActiveTurnId: string | null,
     ): ReceiptActivityState => {
       const prefix = `${ownerKey}::`;
-      let busy = false;
-      let stopping = false;
-      let sending = false;
+      const allTokens: ReceiptActivityToken[] = [];
       for (const [bucketKey, tokens] of Object.entries(targetMap)) {
         if (!bucketKey.startsWith(prefix) || tokens.length === 0) continue;
-        for (const token of tokens) {
-          if (token.kind === "stop") stopping = true;
-          else busy = true;
-          if (token.kind === "send") sending = true;
-        }
+        allTokens.push(...tokens);
       }
-      return stableActivityState(busy, stopping, sending, prevActiveTurnId);
+      const { busy, stopping, sending, sendingPhase } = reduceActivityTokens(allTokens);
+      return stableActivityState(busy, stopping, sending, prevActiveTurnId, sendingPhase);
     };
 
     const pickRemainingPendingForOwner = (ownerKey: string, pendingMap: Readonly<Record<string, PendingReceiptEntry>>): PendingReceiptEntry | null => {
@@ -1872,6 +1901,38 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
         };
       },
 
+      setTargetActivityPhase: (rawOwnerKey, rawTargetKey, phase, authEpoch) => {
+        const ownerKey = normalizeReceiptOwnerKey(rawOwnerKey);
+        if (!ownerKey || isStaleAuthEpoch(authEpoch)) return false;
+        const targetKey = typeof rawTargetKey === "string" ? rawTargetKey.trim() : "";
+        const bucketKey = makeTargetBucketKey(ownerKey, targetKey || "*");
+        const st = get();
+        const bucket = st.targetActivities[bucketKey];
+        if (!bucket || bucket.length === 0) return false;
+        let changed = false;
+        const nextBucket = bucket.map(token => {
+          if (token.kind !== "send") return token;
+          const nextPhase = phase === "syncing" ? "syncing" : undefined;
+          if (token.phase === nextPhase) return token;
+          changed = true;
+          return Object.freeze({ ...token, phase: nextPhase });
+        });
+        if (!changed) return false;
+        const nextTargets: Record<string, readonly ReceiptActivityToken[]> = { ...st.targetActivities, [bucketKey]: nextBucket };
+        const curOwner = st.owners[ownerKey];
+        const nextOwners = curOwner
+          ? {
+              ...st.owners,
+              [ownerKey]: {
+                ...curOwner,
+                activities: aggregateOwnerActivityFromTargets(ownerKey, nextTargets, curOwner.activities.activeTurnId),
+              },
+            }
+          : st.owners;
+        set({ targetActivities: nextTargets, owners: nextOwners });
+        return true;
+      },
+
       getActivityForTarget: (rawOwnerKey, rawTargetKey) => {
         const ownerKey = normalizeReceiptOwnerKey(rawOwnerKey);
         if (!ownerKey) return IDLE_RECEIPT_ACTIVITY;
@@ -1881,18 +1942,11 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
         if (targetKey) {
           const matched = st.targetActivities[makeTargetBucketKey(ownerKey, targetKey)];
           if (matched && matched.length > 0) {
-            let busy = false;
-            let stopping = false;
-            let sending = false;
-            for (const token of matched) {
-              if (token.kind === "stop") stopping = true;
-              else busy = true;
-              if (token.kind === "send") sending = true;
-            }
+            const reduced = reduceActivityTokens(matched);
             const ownerMatchesTarget = Boolean(owner && (!owner.activityTargetKey || owner.activityTargetKey === targetKey));
-            if (ownerMatchesTarget && owner?.activities.stopping === true) stopping = true;
+            const stopping = reduced.stopping || Boolean(ownerMatchesTarget && owner?.activities.stopping === true);
             const activeTurnId = ownerMatchesTarget ? (owner?.activities.activeTurnId ?? null) : null;
-            return stableActivityState(busy, stopping, sending, activeTurnId);
+            return stableActivityState(reduced.busy, stopping, reduced.sending, activeTurnId, reduced.sendingPhase);
           }
         }
         const prefix = `${ownerKey}::`;

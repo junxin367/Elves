@@ -5626,6 +5626,175 @@ test("LP-0148：sendSyncSatisfied 接入发送控制器与 eventsBridge：AGY �
   fx.composer.dispose();
 });
 
+test("发送状态机时序：点击立即置位 sending，落盘失败干净释放，受理后先清草稿再保持 syncing 至同步满足，新建会话令牌原子迁移", async () => {
+  const { createWorkspaceEventsBridge } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/eventsBridge.ts");
+  const { resolveComposerPrimaryAction } = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerViewModelHelpers.ts");
+  const { buildReceiptTargetKey } = await importWorkspaceModule("apps/elves-workspace/src/stores/receiptStore.ts");
+
+  // 1) recoveryStore.put 挂起期间，sending 与 pending 必须已经同步置位；大附件落盘失败时干净释放不泄漏
+  let resolvePut;
+  let rejectPut;
+  const mockRecovery = {
+    activate: async () => {},
+    put: async () =>
+      await new Promise((resolve, reject) => {
+        resolvePut = resolve;
+        rejectPut = reject;
+      }),
+    remove: async () => {},
+  };
+  let resolveReload;
+  const fx = createPendingSend02Fixture(
+    async reqPath => {
+      if (reqPath === "/api/action/send")
+        return { state: "completed", result: { ok: true, threadId: "t-timing-1", turnId: "turn-1", deliveryState: "accepted" } };
+      if (reqPath === "/api/action/create")
+        return { state: "completed", result: { ok: true, threadId: "t-created-1", turnId: "turn-c1", deliveryState: "accepted" } };
+      return { ok: true };
+    },
+    { recoveryStore: mockRecovery },
+  );
+  fx.composer.setRuntimeHooks({
+    onReloadThread: () =>
+      new Promise(resolve => {
+        resolveReload = resolve;
+      }),
+  });
+  const tid = "t-timing-1";
+  const targetKey = buildReceiptTargetKey({ threadId: tid });
+  fx.sessionStore.getState().syncFromCoreState({ selectedThreadId: tid, connected: true, deviceId: "dev-timing" });
+  fx.live.getState().putLiveSnapshot(tid, { thread: { id: tid, backend: "codex", status: { type: "idle" } }, turns: [] });
+
+  let draftCleared = false;
+  let sendingWhenAccepted = null;
+  let pendingWhenAccepted = null;
+  const sendP = fx.composer.submitMessage({
+    threadId: tid,
+    backend: "codex",
+    clientUserMessageId: "c-timing-1",
+    draft: { text: "测试发送衔接" },
+    onAccepted: () => {
+      sendingWhenAccepted = fx.receipt.getState().getActivityForTarget("main", targetKey).sending;
+      pendingWhenAccepted = fx.receipt.getState().getPendingForTarget("main", targetKey);
+      draftCleared = true;
+    },
+  });
+  await Promise.resolve();
+  assert.equal(fx.receipt.getState().getActivityForTarget("main", targetKey).sending, true, "recoveryStore.put 挂起期间 sending 须已为 true");
+  assert.equal(fx.receipt.getState().getPendingForTarget("main", targetKey)?.state, "sending", "recoveryStore.put 挂起期间 pending 须已为 sending");
+  resolvePut();
+
+  // 等待进入 syncing（reloadThread 挂起）
+  for (let i = 0; i < 20 && !resolveReload; i += 1) await new Promise(r => setTimeout(r, 2));
+  assert.equal(sendingWhenAccepted, true, "onAccepted 清草稿时 sending 仍须保持为 true");
+  assert.equal(pendingWhenAccepted, null, "onAccepted 调用前 pending 已结案清理");
+  assert.equal(draftCleared, true, "释放 sending 之前须已执行 onAccepted 清草稿");
+  const syncingAct = fx.receipt.getState().getActivityForTarget("main", targetKey);
+  assert.equal(syncingAct.sending, true, "视图尚未同步到位时须继续保持 sending");
+  assert.equal(syncingAct.sendingPhase, "syncing", "视图尚未同步到位时 sendingPhase 须切为 syncing");
+  assert.equal(
+    resolveComposerPrimaryAction({ backend: "codex", sending: syncingAct.sending, active: false, hasSendableInput: !draftCleared }),
+    "sending",
+    "syncing 期间主按钮不得回闪为未发送 send",
+  );
+
+  const bridge = createWorkspaceEventsBridge({
+    sessionStore: fx.sessionStore,
+    sidebarStore: fx.sb,
+    threadLiveStore: fx.live,
+    receiptStore: fx.receipt,
+    onLiveTurnActivity: id => fx.composer.tryReleaseSendSync(id),
+  });
+  bridge.receive({ method: "turn/started", params: { threadId: tid, turn: { id: "turn-1", status: "inProgress", items: [] } } });
+  const afterSyncAct = fx.receipt.getState().getActivityForTarget("main", targetKey);
+  assert.equal(afterSyncAct.sending, false, "收到 turn/started 后 tryReleaseSendSync 须立即释放 syncing");
+  assert.equal(
+    resolveComposerPrimaryAction({ backend: "codex", sending: afterSyncAct.sending, active: true, hasSendableInput: !draftCleared }),
+    "stop",
+    "草稿已清且已进入执行态，按钮须直接从 sending 切到 stop，零中间 send 帧",
+  );
+  resolveReload();
+  await sendP;
+
+  // 2) 大载荷落盘失败 -> 干净释放 pending 与 sending（不泄漏卡死）
+  const largeDraft = { text: "大".repeat(140_000) };
+  const failP = fx.composer.submitMessage({
+    threadId: tid,
+    backend: "codex",
+    clientUserMessageId: "c-timing-fail",
+    draft: largeDraft,
+  });
+  await Promise.resolve();
+  assert.equal(fx.receipt.getState().getActivityForTarget("main", targetKey).sending, true);
+  rejectPut(Object.assign(new Error("idb failed"), { name: "QuotaExceededError" }));
+  await assert.rejects(
+    () => failP,
+    err => err?.notSubmitted === true,
+  );
+  assert.equal(fx.receipt.getState().getActivityForTarget("main", targetKey).sending, false, "落盘失败后必须释放 sending");
+  assert.equal(fx.receipt.getState().getPendingForTarget("main", targetKey), null, "落盘失败后必须清理预置 pending");
+
+  // 3) 排队（queued）受理：释放前先清草稿，但不进入 syncing 等待 reloadThread
+  let queueAcceptedSending = null;
+  let queuedReloadCalls = 0;
+  const fxQueue = createPendingSend02Fixture(async () => ({
+    state: "completed",
+    result: { ok: true, threadId: tid, queued: true, messageId: "q-1" },
+  }));
+  fxQueue.composer.setRuntimeHooks({
+    onReloadThread: async () => {
+      queuedReloadCalls += 1;
+    },
+  });
+  fxQueue.live.getState().putLiveSnapshot(tid, { thread: { id: tid, backend: "codex", status: { type: "active" } }, turns: [] });
+  await fxQueue.composer.submitMessage({
+    threadId: tid,
+    backend: "codex",
+    draft: { text: "排队消息" },
+    onAccepted: info => {
+      assert.equal(info.isQueued, true);
+      queueAcceptedSending = fxQueue.receipt.getState().getActivityForTarget("main", targetKey).sending;
+    },
+  });
+  assert.equal(queueAcceptedSending, true, "排队受理时 onAccepted 清草稿阶段 sending 仍须为 true");
+  assert.equal(queuedReloadCalls, 0, "排队受理不应进入 syncing 阻塞等待 onReloadThread");
+  assert.equal(fxQueue.receipt.getState().getActivityForTarget("main", targetKey).sending, false);
+
+  // 4) 新建会话 create：活动令牌原子迁移至新 threadId（旧新建目标立清不泄漏，新目标保持 syncing 直至切入加载完成）
+  let resolveSelect;
+  const newTargetKey = buildReceiptTargetKey({ creating: true, backend: "codex", instanceId: "codex:local", projectId: "proj-1" });
+  const createdTargetKey = buildReceiptTargetKey({ threadId: "t-created-1" });
+  const fxCreate = createPendingSend02Fixture(async () => ({
+    state: "completed",
+    result: { ok: true, threadId: "t-created-1", turnId: "turn-c1", deliveryState: "accepted" },
+  }));
+  const createP = fxCreate.composer.submitMessage({
+    creating: true,
+    projectId: "proj-1",
+    backend: "codex",
+    instanceId: "codex:local",
+    draft: { text: "新建第一条" },
+    onAccepted: () => {
+      fxCreate.sessionStore.getState().syncFromCoreState({ selectedThreadId: "t-created-1", connected: true, deviceId: "dev-timing" });
+      return new Promise(resolve => {
+        resolveSelect = resolve;
+      });
+    },
+  });
+  for (let i = 0; i < 20 && !resolveSelect; i += 1) await new Promise(r => setTimeout(r, 2));
+  assert.equal(fxCreate.receipt.getState().getActivityForTarget("main", newTargetKey).sending, false, "新建令牌须从原新建目标迁走，避免残留拦截（UI-026）");
+  const migratedAct = fxCreate.receipt.getState().getActivityForTarget("main", createdTargetKey);
+  assert.equal(migratedAct.sending, true, "新建令牌须原子迁移至新 threadId 目标");
+  assert.equal(migratedAct.sendingPhase, "syncing", "新会话切入加载期间须保持 syncing");
+  resolveSelect();
+  await createP;
+  assert.equal(fxCreate.receipt.getState().getActivityForTarget("main", createdTargetKey).sending, false, "切入加载完成后新目标须释放 syncing");
+
+  fx.composer.dispose();
+  fxQueue.composer.dispose();
+  fxCreate.composer.dispose();
+});
+
 test("LP-0296：threadLiveStore 会话租约保护与零租约 LRU 回收，conversationController.dispatchLifecycle 真实执行 6 类副作用（搬自 conversation-pane.test.mjs:1632）", async () => {
   const { createConversationController } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/conversationController.ts");
 

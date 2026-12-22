@@ -185,6 +185,15 @@ export interface SubmitMessageInput {
   readonly configuredSendMode?: "queue" | "steer";
   readonly goalSupported?: boolean;
   readonly goalBlockReason?: string;
+  /** 服务端确认受理（completed / queued）后、释放发送活动锁之前同步调用：用于先清空已提交草稿并在新建会话时启动切入加载，消除“发送中 → 未发送上箭头 → 执行中”回闪。 */
+  readonly onAccepted?: (info: {
+    readonly status: "completed" | "queued";
+    readonly action: SubmitMessageOutcome["action"];
+    readonly threadId: string | null;
+    readonly turnId: string | null;
+    readonly messageId: string | null;
+    readonly isQueued: boolean;
+  }) => void | Promise<unknown>;
 }
 
 export interface SubmitMessageOutcome {
@@ -735,13 +744,14 @@ export interface WarmSessionInput {
 
 interface ActiveSendSyncEntry {
   readonly ownerKey: ReceiptOwnerKey;
+  targetKey: string;
   threadId: string | null;
   readonly clientUserMessageId: string;
   turnId: string | null;
   creating: boolean;
   readonly authEpoch: number;
   released: boolean;
-  readonly releaseActivity: () => void;
+  releaseActivity: () => void;
 }
 
 type SendCtx = {
@@ -2120,7 +2130,7 @@ class ComposerControllerRuntime {
     }
   }
 
-  private async settleCompletedSend(ctx: SendCtx, res: SendResultPayload | undefined): Promise<SubmitMessageOutcome> {
+  private async settleCompletedSend(ctx: SendCtx, res: SendResultPayload | undefined, syncEntry?: ActiveSendSyncEntry): Promise<SubmitMessageOutcome> {
     const resultThreadId = (res?.threadId ?? res?.conversationId ?? "").trim() || null;
     // 按 6072e9be6 恢复（LP-0073）：旧位置 assets/harness/features/queue/queue.js:435-436 & sent-display.js
     // 已有会话发送回执若返回与目标会话不一致的 threadId/conversationId，拒绝确认并保留为 unknown，防止跨会话串写。
@@ -2178,6 +2188,16 @@ class ComposerControllerRuntime {
     const confirmedContent = buildConfirmedUserContent(ctx.input.draft);
     const opts = { isQueued, turnId: res?.turnId, messageId: res?.messageId, text: ctx.input.draft.text, content: confirmedContent };
     const status = this.confirmDirectOrQueued(ctx.ownerKey, ctx.authEpoch, ctx.action === "send" ? tid : null, ctx.clientMessageId, opts);
+    // 对齐基线 6072e9be6 session-send-controller.js:2108-2160：在释放 sending 活动态之前先通知宿主清空已提交草稿，
+    // 防止释放瞬间出现“sending=false、pending=null、草稿仍在”导致按钮先回闪成未发送上箭头再变执行中。
+    const acceptedSyncTask = ctx.input.onAccepted?.({
+      status,
+      action: ctx.action,
+      threadId: tid,
+      turnId: res?.turnId ?? null,
+      messageId: res?.messageId ?? null,
+      isQueued,
+    });
     this.cleanupRecoveryReceipt(ctx.scope, ctx.receiptId);
     const draftKey = ctx.input.creating ? NEW_CHAT_DRAFT_KEY : tid;
     await this.cleanupSubmittedDraftAndSessionRecoveries(draftKey, ctx.submittedPayload);
@@ -2185,6 +2205,7 @@ class ComposerControllerRuntime {
       // 用户要求（OPT-017）：发送新消息确认受理/入队后解除手动未读保护并清除本地未读蓝点。（LP-0545 / LP-0048 按 6072e9be6 恢复）
       this.clearThreadUnreadOnSend(tid, ctx.scope);
     }
+    await this.syncSettledSend(ctx, tid, res?.turnId ?? null, isQueued, syncEntry, acceptedSyncTask);
     if (ctx.action === "createScheduledMessage") {
       // 按 6072e9be6 恢复（LP-0542 C4-0420 / LP-0851）：定时发送创建成功后提示目标发送时间。
       const sendAtMs = validScheduledAt(ctx.input.draft.scheduledAtMs);
@@ -2199,6 +2220,58 @@ class ComposerControllerRuntime {
       ...(ctx.submittedPayload ? { submittedPayload: ctx.submittedPayload } : {}),
     };
     return { ...this.outcomeBase(ctx, tid), status, ...extra };
+  }
+
+  // 对齐基线 6072e9be6 session-send-controller.js:2125-2160：
+  // 直发受理后若会话视图尚未同步到执行态或本轮消息，保持“同步中…”直到 tryReleaseSendSync 提前命中或同步重载完成；
+  // 新建会话同步将活动令牌原子迁移至新 threadId 目标，不残留到原新建页（UI-026）。
+  private async syncSettledSend(
+    ctx: SendCtx,
+    tid: string | null,
+    turnId: string | null,
+    isQueued: boolean,
+    syncEntry: ActiveSendSyncEntry | undefined,
+    acceptedSyncTask: void | Promise<unknown>,
+  ): Promise<void> {
+    if (!syncEntry || syncEntry.released || isQueued || !tid) return;
+    if (ctx.action !== "send" && ctx.action !== "create") return;
+    const store = this.deps.receiptStore.getState();
+    if (store.authEpoch !== ctx.authEpoch) return;
+    if (turnId) syncEntry.turnId = turnId;
+    if (ctx.input.creating) {
+      const nextTargetKey = buildReceiptTargetKey({ threadId: tid });
+      const releaseNew = store.beginTargetActivity(ctx.ownerKey, nextTargetKey, "send", ctx.authEpoch);
+      const releaseOld = syncEntry.releaseActivity;
+      syncEntry.targetKey = nextTargetKey;
+      syncEntry.threadId = tid;
+      syncEntry.creating = false;
+      syncEntry.releaseActivity = releaseNew;
+      releaseOld();
+    }
+    const selectedId = ctx.ownerKey === MAIN_RECEIPT_OWNER_KEY ? this.deps.sessionStore.getState().selectedThreadId : tid;
+    const slice = this.deps.liveStore.getState().byThreadId[tid];
+    const alreadySynced = Boolean(
+      slice &&
+        sendSyncSatisfied(
+          { threadId: tid, turnId: syncEntry.turnId, clientUserMessageId: syncEntry.clientUserMessageId },
+          {
+            creating: false,
+            selectedId,
+            thread: slice.thread,
+            turns: new Map(slice.turns.map(t => [t.id, t])),
+            active: isThreadSliceActive(slice),
+          },
+        ),
+    );
+    if (alreadySynced) {
+      syncEntry.released = true;
+      syncEntry.releaseActivity();
+      return;
+    }
+    const syncTask = acceptedSyncTask ?? (typeof this.runtimeHooks.onReloadThread === "function" ? this.runtimeHooks.onReloadThread(tid) : undefined);
+    if (!syncTask) return;
+    this.deps.receiptStore.getState().setTargetActivityPhase(ctx.ownerKey, syncEntry.targetKey, "syncing", ctx.authEpoch);
+    await Promise.resolve(syncTask).catch(() => {});
   }
 
   // 输入时提前启动 Claude CLI：用户要求缩短首条消息的等待（CLI 冷启动实测 6–29 秒，带 MCP 服务时更久）。（LP-0101 / LP-0547 / LP-0548 按 6072e9be6 恢复：旧位置 assets/harness/features/composer/warm.js:1-36）
@@ -3003,45 +3076,8 @@ class ComposerControllerRuntime {
       const timingNow = () => timing.now();
       const precheckStartedAt = timingNow();
       const draftSnapshot = normalizeDraft(input.draft, input.backend);
-      let recoveryRef: string | null = null;
-      const activeRecoveryStore = this.resolveRecoveryStore();
-      // 按 6072e9be6 恢复（LP-0568）：旧位置 assets/harness/features/conversation/pending.js:154-175
-      // 带草稿操作优先落盘 IndexedDB recoveryStore(pending+active)；失败时小体量（≤128 KiB）降级会话存储并提示，大载荷阻断提交。
-      if (activeRecoveryStore && (ctx.action === "send" || ctx.action === "create" || ctx.action === "setGoal")) {
-        const persistStartedAt = timingNow();
-        const persistRecord = {
-          id: receiptId,
-          action: ctx.action,
-          deviceId,
-          selectionToken,
-          operationScope: currentScope,
-          recoveryScope: currentScope,
-          payload: { threadId, projectId: input.projectId, backend: input.backend, instanceId: input.instanceId, clientUserMessageId: clientMessageId },
-          draft: draftSnapshot,
-          time: this.deps.now(),
-        };
-        try {
-          await activeRecoveryStore.activate(currentScope, { replace: false });
-          if (this.deps.receiptStore.getState().authEpoch !== authEpoch) {
-            throw Object.assign(new Error("设备授权已更换，操作未提交。"), { notSubmitted: true });
-          }
-          await activeRecoveryStore.put(currentScope, [
-            { kind: "pending", id: receiptId, value: persistRecord },
-            { kind: "active", id: receiptId, value: { id: receiptId } },
-          ]);
-          recoveryRef = receiptId;
-          timing.markStage("receiptPersistMs", Math.max(0, timingNow() - persistStartedAt));
-        } catch (error) {
-          if ((error as { readonly notSubmitted?: boolean })?.notSubmitted === true || this.deps.receiptStore.getState().authEpoch !== authEpoch) {
-            throw error;
-          }
-          if (!smallInputStorageRecord(persistRecord)) {
-            const wrapped = error instanceof Error ? error : new Error(String(error));
-            throw Object.assign(new Error(recoveryStorageMessage(wrapped, true)), { notSubmitted: true });
-          }
-          this.reportNotice("浏览器本地草稿存储不可用；本次回执将保存在会话存储，未发送草稿仅保留在本页。", true);
-        }
-      }
+      // 对齐基线 6072e9be6 session-send-controller.js:2002-2016：先同步置位 pending 与发送中活动态（立即呈现“发送中…”星轨彗星），
+      // 再执行 IndexedDB recoveryStore 落盘与请求，消除点击发送后几十毫秒的无反馈空窗。
       // 发送中绝不提前插正文：仅登记 pending 与发送中活动态（绝不伪造 activeTurnId 启动占位令牌）
       // 按 6072e9be6 恢复（LP-0289 / LP-0568）：提交前将普通发送/创建草稿、作用域与选择令牌一并持久化到待确认回执，防止刷新丢失。
       if (!input.creating && threadId) clearThreadInlineError(threadId);
@@ -3054,7 +3090,7 @@ class ComposerControllerRuntime {
         state: "sending",
         agySending,
         draft: draftSnapshot,
-        recoveryRef,
+        recoveryRef: null,
         deviceId: deviceId || null,
         selectionToken,
         operationScope: currentScope,
@@ -3068,6 +3104,7 @@ class ComposerControllerRuntime {
       const releaseSendActivity = store.beginTargetActivity(ownerKey, submitTargetKey, "send", authEpoch);
       const syncEntry: ActiveSendSyncEntry = {
         ownerKey,
+        targetKey: submitTargetKey,
         threadId,
         clientUserMessageId: clientMessageId,
         turnId: null,
@@ -3077,8 +3114,61 @@ class ComposerControllerRuntime {
         releaseActivity: releaseSendActivity,
       };
       this.activeSendSyncs.set(submitLockKey, syncEntry);
-      timing.markStage("precheckMs", Math.max(0, timingNow() - precheckStartedAt));
+      let recoveryStageError: unknown = null;
+      let hasRecoveryStageError = false;
       try {
+        let recoveryRef: string | null = null;
+        const activeRecoveryStore = this.resolveRecoveryStore();
+        // 按 6072e9be6 恢复（LP-0568）：旧位置 assets/harness/features/conversation/pending.js:154-175
+        // 带草稿操作优先落盘 IndexedDB recoveryStore(pending+active)；失败时小体量（≤128 KiB）降级会话存储并提示，大载荷阻断提交。
+        if (activeRecoveryStore && (ctx.action === "send" || ctx.action === "create" || ctx.action === "setGoal")) {
+          const persistStartedAt = timingNow();
+          const persistRecord = {
+            id: receiptId,
+            action: ctx.action,
+            deviceId,
+            selectionToken,
+            operationScope: currentScope,
+            recoveryScope: currentScope,
+            payload: { threadId, projectId: input.projectId, backend: input.backend, instanceId: input.instanceId, clientUserMessageId: clientMessageId },
+            draft: draftSnapshot,
+            time: this.deps.now(),
+          };
+          try {
+            await activeRecoveryStore.activate(currentScope, { replace: false });
+            if (this.deps.receiptStore.getState().authEpoch !== authEpoch) {
+              throw Object.assign(new Error("设备授权已更换，操作未提交。"), { notSubmitted: true });
+            }
+            await activeRecoveryStore.put(currentScope, [
+              { kind: "pending", id: receiptId, value: persistRecord },
+              { kind: "active", id: receiptId, value: { id: receiptId } },
+            ]);
+            recoveryRef = receiptId;
+            if (this.deps.receiptStore.getState().authEpoch === authEpoch) {
+              this.deps.receiptStore.getState().updatePendingState(ownerKey, clientMessageId, { recoveryRef }, authEpoch);
+            }
+            timing.markStage("receiptPersistMs", Math.max(0, timingNow() - persistStartedAt));
+          } catch (error) {
+            if ((error as { readonly notSubmitted?: boolean })?.notSubmitted === true || this.deps.receiptStore.getState().authEpoch !== authEpoch) {
+              if (this.deps.receiptStore.getState().authEpoch === authEpoch) {
+                this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
+              }
+              recoveryStageError = error;
+              hasRecoveryStageError = true;
+            } else if (!smallInputStorageRecord(persistRecord)) {
+              this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
+              const wrapped = error instanceof Error ? error : new Error(String(error));
+              recoveryStageError = Object.assign(new Error(recoveryStorageMessage(wrapped, true)), { notSubmitted: true });
+              hasRecoveryStageError = true;
+            } else {
+              this.reportNotice("浏览器本地草稿存储不可用；本次回执将保存在会话存储，未发送草稿仅保留在本页。", true);
+            }
+          }
+        }
+        if (hasRecoveryStageError) {
+          throw recoveryStageError;
+        }
+        timing.markStage("precheckMs", Math.max(0, timingNow() - precheckStartedAt));
         let trustOverride: { readonly trustProject: true; readonly expectedProjectPath: string } | null = null;
         if (input.creating && input.backend === "claude" && input.requireClaudeProjectTrust === true && input.projectId) {
           const trustStartedAt = timingNow();
@@ -3241,7 +3331,7 @@ class ComposerControllerRuntime {
             });
           }
           const postSyncStartedAt = timingNow();
-          const settled = await this.settleCompletedSend(ctx, env.result);
+          const settled = await this.settleCompletedSend(ctx, env.result, syncEntry);
           timing.setContext({ outcome: settled.status === "queued" ? "queued" : settled.status === "unknown" ? "unknown" : "completed" });
           timing.markStage("postSyncMs", Math.max(0, timingNow() - postSyncStartedAt));
           return settled;
@@ -3249,6 +3339,9 @@ class ComposerControllerRuntime {
         timing.setContext({ outcome: envState === "pending" ? "pending" : envState === "failed" ? "failed" : "unknown" });
         return await this.settleIncompleteSend(ctx, envState, env.result?.message, env.result);
       } catch (rawError) {
+        if (hasRecoveryStageError) {
+          throw rawError;
+        }
         const err = toApiError(rawError, "消息发送失败");
         const rawObj = rawError as { readonly pendingFeedback?: boolean; readonly deliveryPending?: boolean; readonly code?: number } | null | undefined;
         const errCode =
@@ -3277,8 +3370,10 @@ class ComposerControllerRuntime {
       } finally {
         timing.flush();
         if (this.activeSendSyncs.get(submitLockKey) === syncEntry) this.activeSendSyncs.delete(submitLockKey);
-        syncEntry.released = true;
-        releaseSendActivity();
+        if (!syncEntry.released) {
+          syncEntry.released = true;
+          syncEntry.releaseActivity();
+        }
       }
     } finally {
       this.inFlightSubmitOwners.delete(submitLockKey);

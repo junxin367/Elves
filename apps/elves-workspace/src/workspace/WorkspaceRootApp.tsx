@@ -149,6 +149,7 @@ import {
   type ComposerDraftPayload,
   type ExtendedFailedInputRecoveryRecord,
   type SubmitMessageInput,
+  type SubmitMessageOutcome,
   canEditMessagesForActivity,
   canRestoreFailedRecovery,
   clearLocalThreadUnreadAfterSend,
@@ -1951,6 +1952,7 @@ export function buildMainSubmitMessageInput(params: {
   readonly configuredSendMode?: "queue" | "steer";
   readonly goalSupported?: boolean;
   readonly goalBlockReason?: string;
+  readonly onAccepted?: SubmitMessageInput["onAccepted"];
 }): SubmitMessageInput {
   return {
     ownerKey: params.ownerKey,
@@ -1979,6 +1981,7 @@ export function buildMainSubmitMessageInput(params: {
     ...(params.configuredSendMode ? { configuredSendMode: params.configuredSendMode } : {}),
     ...(params.goalSupported !== undefined ? { goalSupported: params.goalSupported } : {}),
     ...(params.goalBlockReason !== undefined ? { goalBlockReason: params.goalBlockReason } : {}),
+    ...(params.onAccepted ? { onAccepted: params.onAccepted } : {}),
   };
 }
 
@@ -4090,6 +4093,78 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       });
       // 按 6072e9be6 恢复（LP-0540 / LP-0405 / LP-0087 / LP-0488）：经 buildMainSubmitMessageInput 透传发前门禁（含 instanceEnabled/deleting/permissionsSaving/goalSupported）与新建预读参数。
       const submittedDraftSnapshot = draftRef.current;
+      const transitionToCreatedThread = (createdThreadId: string): Promise<unknown> => {
+        const handoverBackend = sentTarget.backend ?? activeBackend;
+        const handoverInstanceId = sentTarget.instanceId ?? activeInstanceId;
+        setPendingCreatedThread({
+          threadId: createdThreadId,
+          authEpoch: sentTarget.authEpoch,
+          backend: handoverBackend,
+          instanceId: handoverInstanceId,
+          model: readNonEmptyString(submitDraft.model) ?? readNonEmptyString(payload.modelId),
+          reasoningEffort: readNonEmptyString(submitDraft.reasoningEffort),
+          fastMode:
+            typeof submitDraft.fastMode === "boolean"
+              ? submitDraft.fastMode
+              : aux.fastMode?.visible && !aux.fastMode.loading
+                ? aux.fastMode.enabled
+                : undefined,
+        });
+        resetNewChatDraftAux();
+        setCreationResetToken(v => v + 1);
+        setCreating(false);
+        return conversation.selectAndLoadThread(createdThreadId, { backend: handoverBackend, instanceId: handoverInstanceId }).catch(() => {});
+      };
+      let acceptedHandled = false;
+      const applyAcceptedSubmit = (accepted: {
+        readonly status: "completed" | "queued";
+        readonly action: SubmitMessageOutcome["action"];
+        readonly threadId: string | null;
+      }): void | Promise<unknown> => {
+        if (acceptedHandled) return;
+        acceptedHandled = true;
+        const currentTarget = activeComposerTargetRef.current;
+        const sameAuth = sentTarget.authEpoch === currentTarget.authEpoch && sentTarget.authScope === currentTarget.authScope;
+        const autoSelectCreated = shouldAutoSelectCreatedThread(sentTarget, currentTarget, accepted);
+        const draftUpdate = reconcileSubmitOutcomeDraftUpdate({
+          sentTarget,
+          currentTarget,
+          outcome: { status: accepted.status },
+          currentDraft: draftRef.current,
+          submittedDraft: submittedDraftSnapshot,
+        });
+        setInlineErrorRevision(v => v + 1);
+        if (accepted.action === "createScheduledMessage" && !sentTarget.creating && sentTarget.threadId) {
+          void scheduledMsgCtrl.reloadScheduledMessages(sentTarget.threadId).catch(() => {});
+        }
+        // 用户要求（OPT-017）：发送新消息确认受理/入队后解除手动未读保护并清除本地未读蓝点。（LP-0545 按 6072e9be6 恢复）
+        if (!sentTarget.creating && sentTarget.threadId) {
+          clearLocalThreadUnreadAfterSend(sentTarget.threadId, {
+            scope: sentTarget.authScope || undefined,
+            sidebarStore: workspaceStores.sidebar,
+            sessionStore: workspaceStores.session,
+            liveStore: workspaceStores.threadLive,
+          });
+          if (
+            accepted.status === "completed" &&
+            accepted.action !== "createScheduledMessage" &&
+            workspaceStores.session.getState().selectedThreadId === sentTarget.threadId &&
+            workspaceStores.threadLive.getState().byThreadId[sentTarget.threadId]?.windowMode === "detached"
+          ) {
+            void conversation.returnToLiveTail(sentTarget.threadId).catch(() => {});
+          }
+        }
+        if (draftUpdate.action === "clear") {
+          draftDirtyRef.current = false;
+          setDraft(draftUpdate.draft);
+          clearQueuedEditMeta();
+        }
+        if (sentTarget.creating && accepted.threadId && sameAuth) {
+          const syncTask = autoSelectCreated ? transitionToCreatedThread(accepted.threadId) : undefined;
+          void sidebar.loadSidebar({ fresh: true }).catch(() => {});
+          return syncTask;
+        }
+      };
       const outcome = await composer.submitMessage(
         buildMainSubmitMessageInput({
           ownerKey: OWNER,
@@ -4116,6 +4191,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           isCreationContextCurrent: () => isSameComposerSendTarget(sentTarget, activeComposerTargetRef.current),
           configuredSendMode: submitPreferredSendMode,
           goalSupported: goalCapabilitySupported,
+          onAccepted: applyAcceptedSubmit,
         }),
       );
       const currentTarget = activeComposerTargetRef.current;
@@ -4130,60 +4206,9 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         currentDraft: draftRef.current,
         submittedDraft: submittedDraftSnapshot,
       });
-      const transitionToCreatedThread = (createdThreadId: string) => {
-        const handoverBackend = sentTarget.backend ?? activeBackend;
-        const handoverInstanceId = sentTarget.instanceId ?? activeInstanceId;
-        setPendingCreatedThread({
-          threadId: createdThreadId,
-          authEpoch: sentTarget.authEpoch,
-          backend: handoverBackend,
-          instanceId: handoverInstanceId,
-          model: readNonEmptyString(submitDraft.model) ?? readNonEmptyString(payload.modelId),
-          reasoningEffort: readNonEmptyString(submitDraft.reasoningEffort),
-          fastMode:
-            typeof submitDraft.fastMode === "boolean"
-              ? submitDraft.fastMode
-              : aux.fastMode?.visible && !aux.fastMode.loading
-                ? aux.fastMode.enabled
-                : undefined,
-        });
-        resetNewChatDraftAux();
-        setCreationResetToken(v => v + 1);
-        setCreating(false);
-        void conversation.selectAndLoadThread(createdThreadId, { backend: handoverBackend, instanceId: handoverInstanceId }).catch(() => {});
-      };
       if (outcome.status === "completed" || outcome.status === "queued") {
-        setInlineErrorRevision(v => v + 1);
-        if (outcome.action === "createScheduledMessage" && !sentTarget.creating && sentTarget.threadId) {
-          void scheduledMsgCtrl.reloadScheduledMessages(sentTarget.threadId).catch(() => {});
-        }
-        // 用户要求（OPT-017）：发送新消息确认受理/入队后解除手动未读保护并清除本地未读蓝点。（LP-0545 按 6072e9be6 恢复）
-        if (!sentTarget.creating && sentTarget.threadId) {
-          clearLocalThreadUnreadAfterSend(sentTarget.threadId, {
-            scope: sentTarget.authScope || undefined,
-            sidebarStore: workspaceStores.sidebar,
-            sessionStore: workspaceStores.session,
-            liveStore: workspaceStores.threadLive,
-          });
-          if (
-            outcome.status === "completed" &&
-            outcome.action !== "createScheduledMessage" &&
-            workspaceStores.session.getState().selectedThreadId === sentTarget.threadId &&
-            workspaceStores.threadLive.getState().byThreadId[sentTarget.threadId]?.windowMode === "detached"
-          ) {
-            void conversation.returnToLiveTail(sentTarget.threadId).catch(() => {});
-          }
-        }
-        if (draftUpdate.action === "clear") {
-          draftDirtyRef.current = false;
-          setDraft(draftUpdate.draft);
-          clearQueuedEditMeta();
-        }
-        if (sentTarget.creating && outcome.threadId && sameAuth) {
-          if (autoSelectCreated) {
-            transitionToCreatedThread(outcome.threadId);
-          }
-          void sidebar.loadSidebar({ fresh: true }).catch(() => {});
+        if (!acceptedHandled) {
+          void applyAcceptedSubmit({ status: outcome.status, action: outcome.action, threadId: outcome.threadId });
         }
       } else {
         if (draftUpdate.action === "restore") {
@@ -4191,7 +4216,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         }
         if (outcome.inlineError) setInlineErrorRevision(v => v + 1);
         if (autoSelectCreated && outcome.threadId && sameAuth) {
-          transitionToCreatedThread(outcome.threadId);
+          void transitionToCreatedThread(outcome.threadId);
           void sidebar.loadSidebar({ fresh: true }).catch(() => {});
         }
         if (outcome.error && !outcome.suppressNotice && sameAuth) {
@@ -7357,6 +7382,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           isStreaming: isRunning,
           confirmedRunning: selectedThreadId ? isRunning : false,
           sending: mainTargetSending,
+          sendStatusText: mainTargetSending && mainTargetActivity.sendingPhase === "syncing" ? "同步中…" : undefined,
           deleting: selectedThreadDeleting,
           hasOlderItems: threadSlice?.hasOlder === true,
           onAtTopLoadOlder: () => (selectedThreadId ? conversation.loadOlderHistory(selectedThreadId).then(() => undefined) : undefined),

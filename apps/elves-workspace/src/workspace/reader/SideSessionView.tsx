@@ -376,6 +376,15 @@ function useSideComposerActions(params: {
   const handleSubmitPrompt = useCallback(
     async (payload: PromptSubmitPayload) => {
       if (!threadId || !paneOnline || isReadOnly) return;
+      let acceptedHandled = false;
+      const applyAcceptedSubmit = (accepted: { readonly status: "completed" | "queued"; readonly action: string }) => {
+        if (acceptedHandled) return;
+        acceptedHandled = true;
+        setEditingQueued(false);
+        setQueueInsertBeforeIds([]);
+        runtime.clearDraft();
+        if (accepted.status === "completed" && accepted.action !== "createScheduledMessage") returnDetachedSideTail();
+      };
       const outcome = await composer.submitMessage({
         ownerKey,
         creating: false,
@@ -388,12 +397,10 @@ function useSideComposerActions(params: {
           model: payload.modelId,
           ...(queueInsertBeforeIdsRef.current.length > 0 ? { queueInsertBeforeIds: queueInsertBeforeIdsRef.current } : {}),
         },
+        onAccepted: applyAcceptedSubmit,
       });
       if (outcome.status === "completed" || outcome.status === "queued") {
-        setEditingQueued(false);
-        setQueueInsertBeforeIds([]);
-        runtime.clearDraft();
-        if (outcome.status === "completed" && outcome.action !== "createScheduledMessage") returnDetachedSideTail();
+        if (!acceptedHandled) applyAcceptedSubmit({ status: outcome.status, action: outcome.action });
       } else if (outcome.error && !outcome.suppressNotice) onNotice?.(outcome.error, outcome.status === "failed");
     },
     [backend, composer, instanceId, isReadOnly, onNotice, ownerKey, paneOnline, rawThread?.quotaLimited, runtime, threadId],
@@ -818,6 +825,7 @@ export function SideSessionView(props: SideSessionViewProps) {
       confirmedRunning={isRunning}
       isStreaming={isRunning}
       sending={receiptOwner?.activities.sending === true}
+      sendStatusText={receiptOwner?.activities.sending && receiptOwner?.activities.sendingPhase === "syncing" ? "同步中…" : undefined}
       hasOlderItems={threadSlice?.hasOlder === true}
       onAtTopLoadOlder={() => (threadId ? runtime.sideController.loadOlderHistory(threadId).then(() => undefined) : undefined)}
       onLoadOlderTurnItems={(turnId, cursor) =>
