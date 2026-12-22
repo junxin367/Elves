@@ -48,6 +48,8 @@ export interface TurnIndexRemoteTarget {
   readonly enabled: boolean;
   readonly scope: string;
   readonly threadId: string | null;
+  readonly revisionKey?: string | number | null;
+  readonly turnCount?: number | null;
 }
 
 export interface TurnIndexRemoteControllerOptions {
@@ -100,7 +102,7 @@ export function createTurnIndexRemoteController(options: TurnIndexRemoteControll
     }
   };
 
-  const runFetch = (target: TurnIndexRemoteTarget, forceRefresh: boolean) => {
+  const runFetch = (target: TurnIndexRemoteTarget, forceRefresh: boolean, preserveStale = forceRefresh) => {
     if (disposed) return;
     abortInFlight();
     epoch += 1;
@@ -123,7 +125,7 @@ export function createTurnIndexRemoteController(options: TurnIndexRemoteControll
     const controller = new AbortController();
     activeAbort = controller;
     emit({
-      remoteEntries: forceRefresh ? state.remoteEntries : undefined,
+      remoteEntries: preserveStale ? state.remoteEntries : undefined,
       syncLoading: true,
     });
 
@@ -150,10 +152,31 @@ export function createTurnIndexRemoteController(options: TurnIndexRemoteControll
     getState: (): TurnIndexRemoteState => state,
     sync(target: TurnIndexRemoteTarget) {
       const nextThreadId = target.threadId?.trim() || null;
-      const changed = currentTarget.enabled !== target.enabled || currentTarget.scope !== target.scope || currentTarget.threadId !== nextThreadId;
-      currentTarget = { enabled: target.enabled, scope: target.scope, threadId: nextThreadId };
-      if (!changed) return;
-      runFetch(currentTarget, false);
+      const identityChanged = currentTarget.enabled !== target.enabled || currentTarget.scope !== target.scope || currentTarget.threadId !== nextThreadId;
+      const revisionChanged =
+        !identityChanged &&
+        target.enabled &&
+        Boolean(nextThreadId) &&
+        target.revisionKey !== undefined &&
+        currentTarget.revisionKey !== undefined &&
+        target.revisionKey !== currentTarget.revisionKey;
+      const shrank =
+        revisionChanged && typeof target.turnCount === "number" && typeof currentTarget.turnCount === "number" && target.turnCount < currentTarget.turnCount;
+      currentTarget = {
+        enabled: target.enabled,
+        scope: target.scope,
+        threadId: nextThreadId,
+        revisionKey: target.revisionKey,
+        turnCount: target.turnCount,
+      };
+      if (identityChanged) {
+        runFetch(currentTarget, false, false);
+        return;
+      }
+      if (revisionChanged && nextThreadId) {
+        cache.invalidate(target.scope, nextThreadId);
+        runFetch(currentTarget, true, !shrank);
+      }
     },
     retry() {
       if (disposed || !currentTarget.enabled || !currentTarget.threadId) return;
@@ -176,6 +199,8 @@ export interface UseUserMessageNavRemoteOptions {
   readonly enabled: boolean;
   readonly scope: string;
   readonly threadId: string | null;
+  readonly revisionKey?: string | number | null;
+  readonly turnCount?: number | null;
   readonly readTurnIndex: (threadId: string, signal: AbortSignal) => Promise<TurnIndexResponse>;
   readonly jumpToTurn: (
     threadId: string,
@@ -197,7 +222,7 @@ export interface UseUserMessageNavRemoteOptions {
 /**
  * 桌面主会话用户消息导航远端目录与跳转 Hook（封装 /api/read/turnIndex 缓存与 /api/read/turnsAround 跳转，失败静默降级）。
  */
-export function useUserMessageNavRemote({ enabled, scope, threadId, readTurnIndex, jumpToTurn }: UseUserMessageNavRemoteOptions) {
+export function useUserMessageNavRemote({ enabled, scope, threadId, revisionKey, turnCount, readTurnIndex, jumpToTurn }: UseUserMessageNavRemoteOptions) {
   const [navState, setNavState] = useState<TurnIndexRemoteState>({
     remoteEntries: undefined,
     syncLoading: false,
@@ -215,8 +240,8 @@ export function useUserMessageNavRemote({ enabled, scope, threadId, readTurnInde
   }
 
   useEffect(() => {
-    controllerRef.current?.sync({ enabled, scope, threadId });
-  }, [enabled, scope, threadId]);
+    controllerRef.current?.sync({ enabled, scope, threadId, revisionKey, turnCount });
+  }, [enabled, revisionKey, scope, threadId, turnCount]);
 
   useEffect(
     () => () => {

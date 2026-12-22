@@ -47,7 +47,7 @@ import {
 } from "../../stores/receiptStore";
 import { type SidebarProjectGroup, type SidebarState, type SidebarThreadSummary, useSessionStore } from "../../stores/sessionStore";
 import { type SidebarStoreHook, type UnreadBadgeSnapshotInput, useSidebarStore } from "../../stores/sidebarStore";
-import { type StreamPacerExternalStore, bindHostStreamPacer, streamPacerExternalStore } from "../../stores/streamPacerStore";
+import { type StreamPacerExternalStore, bindHostStreamPacer, clearProtocolStreamPacerForThread, streamPacerExternalStore } from "../../stores/streamPacerStore";
 import {
   type AnchoredCompactionEntry,
   type ThreadLiveStoreHook,
@@ -1068,6 +1068,28 @@ class WorkspaceEventsBridgeImpl {
     }
   }
 
+  private exitDetachedWindowOnEditRewind(threadId: string, nowMs: number, touched: Set<TouchedStoreName>): void {
+    const slice = this.threadLiveStore.getState().byThreadId[threadId];
+    if (slice?.windowMode === "detached") {
+      if (
+        this.threadLiveStore.getState().setWindowMode(threadId, {
+          windowMode: "live_tail",
+          anchorTurnId: null,
+          anchorTurnSeq: null,
+          hasNewer: false,
+          olderCursor: slice.olderCursor,
+          hasOlder: slice.hasOlder,
+          updatedAt: nowMs,
+        })
+      ) {
+        touched.add("threadLive");
+      }
+    }
+    if (clearProtocolStreamPacerForThread(threadId, this.streamPacerStore) > 0) {
+      addTouched(touched, "streamPacer");
+    }
+  }
+
   private purgeOwnersEvictedBranch(
     threadId: string,
     evictedTurns: readonly ThreadTurnRecord[],
@@ -1268,6 +1290,8 @@ class WorkspaceEventsBridgeImpl {
             : existingTurns.filter(t => !isVirtualSentTurn(t) && authoritativeIds.has(t.id) && !turnsToApply.some(inc => inc.id === t.id));
         const nextTurns = [...preservedPrefix, ...turnsToApply];
         const nextOrder = turnIds ?? nextTurns.map(t => t.id);
+        const handoffNowMs = this.now();
+        this.exitDetachedWindowOnEditRewind(threadId, handoffNowMs, touched);
         if (
           this.threadLiveStore.getState().ingestTurnsPatch(threadId, {
             mode: "replace",
@@ -1816,6 +1840,9 @@ class WorkspaceEventsBridgeImpl {
     // 按 6072e9be6 恢复（UI-023 / events.js:689-698）：turn/started 与 turn/completed 携带 items 时均核销匹配的慢回执，避免轮次已结束仍滞留隐藏 sending 回执锁死下次发送。
     this.resolvePendingIfMatched(targetThreadId, turnRecord.items);
     if (!started) {
+      if (clearProtocolStreamPacerForThread(targetThreadId, this.streamPacerStore) > 0) {
+        addTouched(touched, "streamPacer");
+      }
       this.options.onCompactionLifecycle?.({ method }, { threadId: targetThreadId, turnId, turn: turnObj });
     }
     // 按 6072e9be6 恢复（LP-0024 / LP-0112 & UI-023 / live-ingest.js:647-662）：
@@ -1950,6 +1977,7 @@ class WorkspaceEventsBridgeImpl {
               items: [incoming],
               turnStartedAtMs: nowMs,
             };
+            this.exitDetachedWindowOnEditRewind(targetThreadId, nowMs, touched);
             this.threadLiveStore.getState().ingestTurnsPatch(targetThreadId, {
               mode: "replace",
               turns: [...preserved, rebuiltTurn],
@@ -2063,6 +2091,9 @@ class WorkspaceEventsBridgeImpl {
     }
     if (nativeError) {
       if (nativeError.terminal) {
+        if (clearProtocolStreamPacerForThread(targetThreadId, this.streamPacerStore) > 0) {
+          addTouched(touched, "streamPacer");
+        }
         const base = existingTurns.find(entry => entry.id === turnId) ?? { id: turnId, items: [] };
         upsertTurn({ ...base, status: "failed", error: nativeError.turnError, turnCompletedAtMs: this.now() });
         this.commitTurnActivity(

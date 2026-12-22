@@ -597,11 +597,12 @@ test("源码合规守卫：核心对话目录满足全部规范与零违规边�
   for (const [label, relPath] of [
     ["Select", "packages/elves-ui/src/primitives/Select.tsx"],
     ["PopoverMenu", "packages/elves-ui/src/primitives/PopoverMenu.tsx"],
-    ["ModelVisibilityPicker", "apps/elves-workspace/src/pages/settings/instances/ModelVisibilityPicker.tsx"],
   ]) {
     const src = readFileSync(path.join(REPO_ROOT, relPath), "utf8");
     assert.match(src, /data-slot="menu-description-spacer"[\s\S]*h-\[1\.5em\]/, `${label} 同组存在下方描述时，无第二行项须保留第一行位置并将第二行留空`);
   }
+  const modelVisibilityPickerSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/instances/ModelVisibilityPicker.tsx"), "utf8");
+  assert.match(modelVisibilityPickerSrc, /<PopoverMenu[\s\S]*items=\{menuItems\}/, "ModelVisibilityPicker 须复用公共 PopoverMenu 继承双行描述空行占位规范");
   assert.match(toolbarMenusSource, /menuWidth=\{300\}/, "+ 菜单须保持 300px 宽度规范");
   assert.match(
     toolbarMenusSource,

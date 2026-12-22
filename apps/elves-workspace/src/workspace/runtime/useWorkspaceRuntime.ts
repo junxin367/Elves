@@ -2500,6 +2500,47 @@ function createRuntimeAssembly(
     },
   });
   late.pendingHooks = pendingHooks;
+  const reloadRuntimeThread = async (tid: string, opts?: { readonly force?: boolean }) => {
+    const safeId = typeof tid === "string" ? tid.trim() : "";
+    if (!safeId) return bundle.conversation.reloadThread();
+    if (getSession().selectedThreadId === safeId) {
+      return opts?.force ? bundle.conversation.selectAndLoadThread(safeId) : bundle.conversation.reloadThread(safeId);
+    }
+    const sideHandle = resolveSidePaneHandle(safeId);
+    if (sideHandle?.reloadThread) return sideHandle.reloadThread();
+    if (targets().includes(safeId)) {
+      const sidePane = createConversationController({
+        transport: conversationTransport,
+        paneKind: "side",
+        initialThreadId: safeId,
+      });
+      try {
+        return await sidePane.reloadThread(safeId);
+      } finally {
+        sidePane.dispose();
+      }
+    }
+    return undefined;
+  };
+  bundle.approval.setQueueRuntimeHooks({
+    onNotice: showNotice,
+    confirmAction: (title, body, label, danger, kind) => protocolUiHooks.confirmAction(title, body, label, danger, kind ?? "queue"),
+    getDeviceId: () => bundle.auth.getState().deviceId || session?.device?.id || "",
+    getRecoveryScope: resolveRecoveryScope,
+    getSelectedThreadId: () => getSession().selectedThreadId,
+    onReloadThread: tid => reloadRuntimeThread(tid),
+    onScheduleReload: tid => {
+      void reloadRuntimeThread(tid).catch(() => {});
+    },
+    onClearThreadUnread: tid => {
+      clearThreadUnreadAfterSend(tid, {
+        scope: resolveRecoveryScope() || undefined,
+        pane: getMainConversationPane(),
+        onChanged: () => workspaceStores.sidebar.setState(s => ({ revision: s.revision + 1 })),
+      });
+    },
+    onRequestsChanged: (tid, reqs) => syncApprovalRequestViews(tid, reqs),
+  });
   // 按 6072e9be6 恢复（LP-0492 / LP-0568 ～ LP-0572 / LP-0597 / LP-0651）：将生产 composerController 接线到统一的未读清理、新建跳转、原位编辑交接、目标与队列回执回调。
   bundle.composer.setRuntimeHooks({
     onNotice: showNotice,
@@ -2511,7 +2552,7 @@ function createRuntimeAssembly(
       });
     },
     onSelectCreatedThread: tid => pendingHooks.selectCreatedThread(tid),
-    onReloadThread: (tid, opts) => (opts?.force ? bundle.conversation.selectAndLoadThread(tid) : bundle.conversation.reloadThread(tid)),
+    onReloadThread: (tid, opts) => reloadRuntimeThread(tid, opts),
     // 按 6072e9be6 恢复（LP-0293）：回执恢复与编辑原位切换统一单源经 pendingHooks -> bundle.conversation.applyAcceptedMessageEdit。
     onApplyAcceptedMessageEdit: params => pendingHooks.applyAcceptedMessageEdit(params),
     onCancelMessageEdit: () => pendingHooks.cancelMessageEdit(),

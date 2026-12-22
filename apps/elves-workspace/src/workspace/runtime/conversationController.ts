@@ -1600,7 +1600,7 @@ class ConversationControllerRuntime {
     const targetId = (rawThreadId ?? this.paneIdentity.threadId ?? "").trim();
     const abortedReads = targetId ? this.abortThreadReads(targetId, "重置正文视图") : this.abortDisplayReads("重置正文视图");
     const clearedPacerEntries = targetId ? clearProtocolStreamPacerForThread(targetId) : streamPacerExternalStore.clearAllPacerEntries();
-    clearStreamPacer(targetId || undefined);
+    if (!targetId) clearStreamPacer();
     if (targetId) {
       clearThreadInlineError(targetId);
       this.pendingRenderDirtyThreads.delete(targetId);
@@ -2130,6 +2130,10 @@ class ConversationControllerRuntime {
     const resolved = (threadId ?? this.paneIdentity.threadId ?? "").trim();
     return resolved ? sideReceiptOwnerKey(resolved) : MAIN_RECEIPT_OWNER_KEY;
   };
+
+  private resolveCurrentPaneThreadId(): string | null {
+    return this.paneKind === "main" ? (this.deps.sessionStore.getState().selectedThreadId ?? this.paneIdentity.threadId) : this.paneIdentity.threadId;
+  }
 
   private latestHistoryBody(threadId: string): Record<string, unknown> {
     const b = this.paneIdentity.backend;
@@ -3955,7 +3959,7 @@ class ConversationControllerRuntime {
     const ownerKey = this.getOwnerKey(id);
     const store = this.deps.receiptStore.getState();
     const authEpoch = store.authEpoch;
-    const selectedId = this.deps.sessionStore.getState().selectedThreadId ?? this.paneIdentity.threadId;
+    const selectedId = this.resolveCurrentPaneThreadId();
 
     // 已切离该会话：绝不改动前台会话，取消延迟写盘并清理旧缓存，防止切回闪出旧历史。
     if (selectedId !== id) {
@@ -4009,6 +4013,18 @@ class ConversationControllerRuntime {
 
     if (editingMessage?.threadId === id) setEditingMessage(null);
     const nowMs = this.deps.now();
+    if (liveSlice?.windowMode === "detached") {
+      live.setWindowMode(id, {
+        windowMode: "live_tail",
+        anchorTurnId: null,
+        anchorTurnSeq: null,
+        hasNewer: false,
+        olderCursor: liveSlice.olderCursor,
+        hasOlder: liveSlice.hasOlder,
+        updatedAt: nowMs,
+      });
+    }
+    clearProtocolStreamPacerForThread(id);
     const resultTurnId = typeof res?.turnId === "string" && res.turnId ? res.turnId : null;
     const nextMsgId = (typeof res?.messageId === "string" && res.messageId) || (typeof res?.item?.id === "string" && res.item.id) || null;
     const resultItem = res?.item && res.item.type === "userMessage" ? res.item : null;
@@ -4568,7 +4584,7 @@ class ConversationControllerRuntime {
           continue;
         }
         this.deps.receiptStore.getState().clearPending(ownerKey, pending.clientMessageId);
-        const currentSelected = this.deps.sessionStore.getState().selectedThreadId ?? this.paneIdentity.threadId;
+        const currentSelected = this.resolveCurrentPaneThreadId();
         if (currentSelected === sourceThreadId) {
           await opts.onForkCompleted?.(targetId, sourceThreadId);
         }
@@ -4744,7 +4760,7 @@ class ConversationControllerRuntime {
       if (rawCur.state !== "running" && !rawCur.nativeConfirmed) {
         this.setCompactionRecord(threadId, { state: "idle", turnId: rawCur.baselineTurnId ?? null, itemId: rawCur.baselineItemId ?? null });
       }
-      const selectedId = this.deps.sessionStore.getState().selectedThreadId ?? this.paneIdentity.threadId;
+      const selectedId = this.resolveCurrentPaneThreadId();
       const smallEvents = this.resolveCompactionItemEventsEnabled(opts.compactionItemEvents);
       if (smallEvents && this.isCompactionOnline() && selectedId === threadId) {
         (opts.onQueuedSendResult ?? this.onCompactionQueuedResultFn)?.(threadId, { ...env.result, queueSyncPending: true });
@@ -4789,7 +4805,7 @@ class ConversationControllerRuntime {
           (!expected || expected === "pending-manual-context-compaction" || expected === value.liveItemId),
       );
     if (seen(latest)) return latest;
-    const selectedId = this.deps.sessionStore.getState().selectedThreadId ?? this.paneIdentity.threadId;
+    const selectedId = this.resolveCurrentPaneThreadId();
     const smallEvents = this.resolveCompactionItemEventsEnabled(opts.compactionItemEvents);
     if (smallEvents && this.isCompactionOnline() && selectedId === threadId && (latest.state === "pending" || latest.state === "running")) {
       if (this.pendingCompactionStartTimers.has(threadId)) return latest;
@@ -4956,7 +4972,7 @@ class ConversationControllerRuntime {
   // 真实未知或旧设备授权异常点击“重新读取”时重新加载目标会话，跨 await 核对授权域与选中会话后报告压缩状态或错误（不吞错）。
   recoverCompaction = async (threadId: string, opts: { readonly reloadThread?: (id: string) => Promise<unknown> } = {}): Promise<boolean> => {
     const id = threadId.trim();
-    const selectedNow = this.deps.sessionStore.getState().selectedThreadId ?? this.paneIdentity.threadId;
+    const selectedNow = this.resolveCurrentPaneThreadId();
     if (!id || !this.isCompactionOnline() || selectedNow !== id) return false;
     const authEpoch = this.deps.receiptStore.getState().authEpoch;
     const scopeAtStart = this.scope();
@@ -4966,7 +4982,7 @@ class ConversationControllerRuntime {
       this.deps.receiptStore.getState().authEpoch === authEpoch &&
       this.scope() === scopeAtStart &&
       (!deviceAtStart || this.resolveCompactionDeviceId() === deviceAtStart) &&
-      (this.deps.sessionStore.getState().selectedThreadId ?? this.paneIdentity.threadId) === id;
+      this.resolveCurrentPaneThreadId() === id;
     try {
       if (typeof opts.reloadThread === "function") await opts.reloadThread(id);
       else await this.reloadThread(id);

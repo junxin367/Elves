@@ -4165,6 +4165,14 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
             sessionStore: workspaceStores.session,
             liveStore: workspaceStores.threadLive,
           });
+          if (
+            outcome.status === "completed" &&
+            outcome.action !== "createScheduledMessage" &&
+            workspaceStores.session.getState().selectedThreadId === sentTarget.threadId &&
+            workspaceStores.threadLive.getState().byThreadId[sentTarget.threadId]?.windowMode === "detached"
+          ) {
+            void conversation.returnToLiveTail(sentTarget.threadId).catch(() => {});
+          }
         }
         if (draftUpdate.action === "clear") {
           draftDirtyRef.current = false;
@@ -5519,11 +5527,18 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   );
   // 抽离远端 /api/read/turnIndex 轻目录缓存（30s TTL / 32 LRU）、留白不足隐藏立即 abort、空闲帧零阻塞调度与 /api/read/turnsAround 跳转（OPT-035：同步与跳转失败完全静默降级）。
   const [navGutterEligible, setNavGutterEligible] = useState(true);
+  const navTurnCount = !creating && selectedThreadId ? (threadSlice?.order?.length ?? threadSlice?.totalTurns ?? threadSlice?.turns.length ?? null) : null;
+  const navRevisionKey =
+    !creating && selectedThreadId
+      ? `${threadSlice?.order?.length ?? -1}:${threadSlice?.order?.at(-1) ?? ""}:${threadSlice?.turns.length ?? 0}:${threadSlice?.turns.at(-1)?.id ?? ""}:${threadSlice?.totalTurns ?? -1}:${readNonEmptyString(threadRec?.editHistoryHead) ?? ""}`
+      : null;
   const { navRemoteEntries, handleJumpToRemoteTurn } = useUserMessageNavRemote({
     enabled:
       !creating && Boolean(selectedThreadId) && authState.authenticated && transportConnected && !effectiveIsMobile && !isAndroidContainer && navGutterEligible,
     scope: authScopeKey,
     threadId: creating ? null : selectedThreadId,
+    revisionKey: navRevisionKey,
+    turnCount: navTurnCount,
     readTurnIndex: (tid, signal) =>
       new Promise((resolve, reject) => {
         if (signal.aborted) {
@@ -7357,7 +7372,19 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           queuedEditRecoveryBusy: Boolean(mainTargetBusy || isStoppingRun || mainWithdrawingQueued || displayFallback.fromDisplayCache),
           // 按 6072e9be6 恢复（LP-0642 / LP-0645 / LP-0078）：队列写操作异常与失败结果经 notifyDockOutcome 按 threadId 隔离提示，后台不串显。
           onReorderQueued: withThread((tid, ids: readonly string[]) => notifyDockOutcome(approval.reorderQueuedMessages(OWNER, tid, queuedIds, ids), tid)),
-          onSteerQueued: withThread((tid, item: QueueDisplayItem) => notifyDockOutcome(approval.steerQueuedMessage(OWNER, tid, item.id), tid)),
+          onSteerQueued: withThread((tid, item: QueueDisplayItem) => {
+            const promise = approval.steerQueuedMessage(OWNER, tid, item.id);
+            notifyDockOutcome(promise, tid);
+            void promise.then(outcome => {
+              if (
+                outcome.status === "completed" &&
+                workspaceStores.session.getState().selectedThreadId === tid &&
+                workspaceStores.threadLive.getState().byThreadId[tid]?.windowMode === "detached"
+              ) {
+                void conversation.returnToLiveTail(tid).catch(() => {});
+              }
+            });
+          }),
           onPauseQueued: withThread((tid, item: QueueDisplayItem) => notifyDockOutcome(approval.pauseQueuedMessage(OWNER, tid, item.id), tid)),
           onResumeQueued: withThread((tid, item: QueueDisplayItem) => {
             const wasActive = isThreadSliceActive(workspaceStores.threadLive.getState().byThreadId[tid]);
@@ -8029,6 +8056,12 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
                   sessionStore: workspaceStores.session,
                   liveStore: workspaceStores.threadLive,
                 });
+                if (
+                  workspaceStores.session.getState().selectedThreadId === retryThreadId &&
+                  workspaceStores.threadLive.getState().byThreadId[retryThreadId]?.windowMode === "detached"
+                ) {
+                  void conversation.returnToLiveTail(retryThreadId).catch(() => {});
+                }
               }
             } finally {
               setInlineOp(prev => ({ ...prev, retryId: null }));

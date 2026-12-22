@@ -16,6 +16,7 @@ const BACKLOG_CATCHUP_FACTOR = 0.12;
 const FIRST_FRAME_STEP_MS = 16.67;
 
 const entries = new Map<any, any>();
+const mainTickListeners = new Map<any, any>();
 const tickListeners = new Map<any, any>();
 let tickCallback: any = null;
 let frameId: any = null;
@@ -32,11 +33,26 @@ function keyBelongsToScope(key?: any, keyPrefix: any = ""): any {
 function notifyTickListeners(dirtyKeys?: any): any {
   if (!dirtyKeys) {
     tickCallback?.();
-    for (const listener of tickListeners.values()) listener();
+    const seen = new Set<any>();
+    for (const listener of mainTickListeners.values()) {
+      if (!seen.has(listener)) {
+        seen.add(listener);
+        listener();
+      }
+    }
+    for (const listener of tickListeners.values()) {
+      if (!seen.has(listener)) {
+        seen.add(listener);
+        listener();
+      }
+    }
     return;
   }
   const mainKeys: any = dirtyKeys.filter((key: any) => !String(key).startsWith(PANE_KEY_PREFIX));
-  if (mainKeys.length) tickCallback?.(mainKeys);
+  if (mainKeys.length) {
+    tickCallback?.(mainKeys);
+    for (const listener of mainTickListeners.values()) listener(mainKeys);
+  }
   if (tickListeners.size) {
     const paneKeys: any = dirtyKeys.filter((key: any) => String(key).startsWith(PANE_KEY_PREFIX));
     if (paneKeys.length) {
@@ -169,6 +185,16 @@ export function setStreamPacerTickHandler(onTick?: any): any {
   tickCallback = typeof onTick === "function" ? onTick : null;
 }
 
+export function registerMainStreamPacerListener(id?: any, onTick?: any): any {
+  if (!id || typeof onTick !== "function") return;
+  mainTickListeners.set(id, onTick);
+}
+
+export function unregisterMainStreamPacerListener(id?: any): any {
+  if (!id) return;
+  mainTickListeners.delete(id);
+}
+
 export function registerStreamPacerListener(id?: any, onTick?: any): any {
   if (!id || typeof onTick !== "function") return;
   tickListeners.set(id, onTick);
@@ -180,7 +206,7 @@ export function unregisterStreamPacerListener(id?: any): any {
 }
 
 export function hasStreamPacerListeners(): boolean {
-  return tickListeners.size > 0 || tickCallback != null;
+  return tickListeners.size > 0 || mainTickListeners.size > 0 || tickCallback != null;
 }
 
 export function extractReasoningText(item?: any): any {
@@ -425,19 +451,37 @@ export function flushMainStreamPacer(): any {
 }
 
 export function clearStreamPacer(keyPrefix: any = null): any {
-  if (keyPrefix == null) {
+  const resolvedPrefix = keyPrefix && typeof keyPrefix === "object" && typeof keyPrefix.keyPrefix === "string" ? keyPrefix.keyPrefix : keyPrefix;
+  if (resolvedPrefix == null) {
     // 保持对既有单面板清空语义的兼容：未传前缀时仅清理主面板条目，不干扰独立挂载的右侧面板。
     for (const key of [...entries.keys()]) {
       if (keyBelongsToScope(key, "")) entries.delete(key);
     }
-  } else if (keyPrefix === "*") {
+  } else if (resolvedPrefix === "*") {
     entries.clear();
-  } else {
+  } else if (typeof resolvedPrefix === "string") {
     for (const key of [...entries.keys()]) {
-      if (keyBelongsToScope(key, keyPrefix)) entries.delete(key);
+      if (keyBelongsToScope(key, resolvedPrefix)) entries.delete(key);
     }
   }
   if (!hasAnyPendingEntry()) cancelLoop();
+}
+
+export function clearStreamPacerForThread(threadId?: any): number {
+  const normalized = typeof threadId === "string" ? threadId.trim() : "";
+  if (!normalized || !entries.size) return 0;
+  const directPrefix = `${normalized}:`;
+  const scopedInfix = `:${normalized}:`;
+  let removed = 0;
+  for (const key of [...entries.keys()]) {
+    const k = String(key);
+    if (k.startsWith(directPrefix) || k.includes(scopedInfix)) {
+      entries.delete(key);
+      removed += 1;
+    }
+  }
+  if (removed > 0 && !hasAnyPendingEntry()) cancelLoop();
+  return removed;
 }
 
 export function dropStreamPacerKey(key?: any): any {

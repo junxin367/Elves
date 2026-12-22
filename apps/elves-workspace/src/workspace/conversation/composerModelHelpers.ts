@@ -495,3 +495,36 @@ export function planNewChatInstanceSwitch(input: {
     closeOverlays: true,
   };
 }
+
+export interface QuotaWindowMetric {
+  readonly key: "fiveHour" | "sevenDay";
+  readonly short: "5h" | "7d";
+  readonly label: "5 小时" | "7 天";
+  readonly usedPercent: number;
+  readonly remainingPercent: number;
+  readonly resetAtMs: number | null;
+  readonly historical?: boolean;
+}
+
+export interface QuotaGroupSummary {
+  readonly id: "gemini" | "thirdParty" | string;
+  readonly label: string;
+  readonly windows: readonly QuotaWindowMetric[];
+}
+
+export interface InstanceQuotaSummary {
+  readonly backend: "claude" | "antigravity";
+  readonly accountEmail?: string;
+  readonly subscriptionLabel?: string;
+  readonly windows?: readonly QuotaWindowMetric[];
+  readonly groups?: readonly QuotaGroupSummary[];
+  readonly observedAtMs?: number;
+  readonly refreshing?: boolean;
+}
+
+/** 排序并解析 AGY 额度分组（固定左 Gemini、右 Claude · GPT，对齐 claude-usage.js）。 */
+export function sortAntigravityQuotaGroups(groups: readonly QuotaGroupSummary[] | undefined): QuotaGroupSummary[] {
+  if (!Array.isArray(groups) || groups.length === 0) return [];
+  const rank = (id: string) => (id === "gemini" ? 0 : id === "thirdParty" ? 1 : 2);
+  return [...groups].sort((a, b) => rank(a.id) - rank(b.id));
+}

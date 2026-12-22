@@ -298,6 +298,16 @@ export function clearTopQuotesOnlyFromDraft<T extends { readonly quotes: readonl
   return { ...draft, quotes: [] };
 }
 
+export function maybeReturnSideDetachedToLiveTail(
+  threadId: string,
+  windowMode: string | undefined,
+  sideController: { readonly returnToLiveTail: (threadId: string) => Promise<unknown> },
+): void {
+  if (threadId && windowMode === "detached") {
+    void sideController.returnToLiveTail(threadId).catch(() => {});
+  }
+}
+
 /**
  * 按 6072e9be6 恢复（LP-0027）：旧位置 assets/harness/features/conversation/compaction.js & scripts/harness-ui-state/19-scroll-install-focus-catalog.case.mjs:3193-3310。
  * 投影侧边会话压缩状态至 CompactionStatusBanner 统一输入，正常压缩态不弹横幅，未知/旧设备授权异常态展示侧边恢复横幅。
@@ -729,10 +739,12 @@ export function createSideDraftAndFileHandlers(params: {
 export function notifySideQueueOutcome(
   promise: Promise<{ readonly status?: string; readonly error?: string }>,
   onNotice?: (message: string, isError?: boolean) => void,
+  onCompleted?: () => void,
 ): void {
   void promise.then(
     outcome => {
-      if (outcome?.status === "failed" && outcome.error) onNotice?.(outcome.error, true);
+      if (outcome?.status === "completed") onCompleted?.();
+      else if (outcome?.status === "failed" && outcome.error) onNotice?.(outcome.error, true);
     },
     err => {
       onNotice?.(err instanceof Error && err.message ? err.message : "队列操作失败", true);

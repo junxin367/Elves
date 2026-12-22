@@ -13514,3 +13514,174 @@ test("2026-12-21 生产三缺陷与第二轮边界回归：窗口老化防堆叠
     coreStateMod.setSession(prevSession);
   }
 });
+
+test("Milestone-3 会话消息深度边界回归：流式缓释主键帧驱动与清理、回执轮询编辑结案、脱离窗口编辑回归尾部与侧边面板隔离", async () => {
+  const pacerProtoMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/conversation/stream-pacer.ts");
+
+  // (A) 60fps stream-pacer 主面板键 (`${threadId}:${itemId}`) 必须响应 stepStreamPacerForTest 并按 `${threadId}:` 精确隔离清理
+  pacerProtoMod.clearStreamPacer();
+  const extPacer = createStreamPacerExternalStore();
+  const unbindPacer = streamPacerMod.bindProtocolStreamPacer({ store: extPacer });
+  try {
+    const chunk60 = "流式首段输出后进入工具调用停顿，依靠 rAF 持续排空剩余文本而不卡死在首帧几个字符。".repeat(3);
+    const seed1 = pacerProtoMod.syncStreamText("thread-1:item-a", chunk60, { running: true });
+    const seed10 = pacerProtoMod.syncStreamText("thread-10:item-b", chunk60, { running: true });
+    extPacer.publishDisplayedLength("thread-1:item-a", seed1.text.length, seed1.active);
+    extPacer.publishDisplayedLength("thread-10:item-b", seed10.text.length, seed10.active);
+    assert.equal(seed1.active, true, "长增量首帧应处于未排空渐进状态");
+    assert.ok(seed1.text.length < chunk60.length);
+
+    let tickNotifications = 0;
+    const unsubA = extPacer.subscribeItemPacer("thread-1:item-a", () => {
+      tickNotifications += 1;
+    });
+    for (let frame = 0; frame < 80; frame += 1) {
+      pacerProtoMod.stepStreamPacerForTest(16);
+    }
+    unsubA();
+
+    assert.ok(tickNotifications > 0, "rAF 帧推进必须触发主面板键的外部 store 监听通知");
+    const snapDrained = extPacer.getDisplayedLengthSnapshot("thread-1:item-a");
+    assert.equal(snapDrained.displayedLength, chunk60.length, "rAF 帧推进必须将主面板外部 store 游标推进至全文末尾");
+    assert.equal(snapDrained.isStreaming, false);
+
+    streamPacerMod.clearProtocolStreamPacerForThread("thread-1", extPacer);
+    assert.equal(extPacer.getTrackedEntryCount(), 1, "清理 thread-1 不得因无冒号前缀误删 thread-10");
+    assert.deepEqual(pacerProtoMod.streamPacerRenderState("thread-1:item-a"), { active: false, displayedLength: -1 });
+    assert.equal(extPacer.getDisplayedLengthSnapshot("thread-10:item-b").displayedLength, chunk60.length);
+  } finally {
+    unbindPacer();
+    pacerProtoMod.clearStreamPacer();
+  }
+
+  // (B) pollPendingReceipt 命中 nativeMatch 且 action === "editMessage" 时：零网络结案编辑并回调 onApplyAcceptedMessageEdit，绝不写入幽灵 confirmedMessages
+  {
+    const sess = resetSweepSessionStore();
+    const live = createThreadLiveStore();
+    const receipts = createReceiptStore();
+    const tid = "m3-edit-poll-t1";
+    sess.setState({ selectedThreadId: tid, deviceId: "dev-m3", authScope: "scope-m3", transportConnected: true });
+    live.getState().ingestThreadMeta(tid, { id: tid, backend: "claude", status: { type: "idle" } });
+    live.getState().ingestTurnsPatch(tid, {
+      mode: "replace",
+      turns: [
+        {
+          id: "turn-edited-1",
+          status: "completed",
+          items: [{ id: "u-edit-1", clientId: "cid-edit-poll-1", type: "userMessage", content: [{ type: "text", text: "编辑后的新提问" }] }],
+        },
+      ],
+      order: ["turn-edited-1"],
+      updatedAt: 100,
+    });
+    receipts.getState().setPending(MAIN_RECEIPT_OWNER_KEY, {
+      clientMessageId: "cid-edit-poll-1",
+      receiptId: "rid-edit-1",
+      action: "editMessage",
+      state: "unknown",
+      authEpoch: 1,
+      threadId: tid,
+      draft: { text: "编辑后的新提问" },
+      editPayload: { turnId: "turn-old-1", messageId: "msg-old-1" },
+    });
+    let appliedEditPayload = null;
+    const composer = composerCtrlMod.createComposerController({
+      sessionStore: sess,
+      threadLiveStore: live,
+      receiptStore: receipts,
+      transport: {
+        getDeviceId: () => "dev-m3",
+        getAuthScope: () => "scope-m3",
+        getAuthEpoch: () => 1,
+        requestJson: async () => {
+          throw new Error("nativeMatched fast path must remain zero-network");
+        },
+      },
+      onApplyAcceptedMessageEdit: payload => {
+        appliedEditPayload = payload;
+      },
+    });
+    const outcome = await composer.pollPendingReceipt(MAIN_RECEIPT_OWNER_KEY, "rid-edit-1", {
+      threadId: tid,
+      clientUserMessageId: "cid-edit-poll-1",
+    });
+    assert.equal(outcome.state, "completed");
+    assert.equal(outcome.confirmed, true);
+    assert.equal(receipts.getState().owners[MAIN_RECEIPT_OWNER_KEY].pending, null, "编辑回执结案后 pending 须清空");
+    assert.equal(
+      receipts.getState().owners[MAIN_RECEIPT_OWNER_KEY].confirmedMessages.length,
+      0,
+      "editMessage 命中原生轮次结案时严禁误走 confirmDirectOrQueued 产生重复蓝色确认气泡",
+    );
+    assert.equal(appliedEditPayload?.turnId, "turn-old-1", "必须触发 onApplyAcceptedMessageEdit 关闭行内编辑框并裁剪旧分支");
+    assert.equal(appliedEditPayload?.clientUserMessageId, "cid-edit-poll-1");
+  }
+
+  // (C) windowMode === "detached" 历史浏览态下接受消息编辑（applyAcceptedMessageEdit）与侧边面板（paneKind: "side"）跨会话隔离
+  {
+    const sess = resetSweepSessionStore();
+    const live = createThreadLiveStore();
+    const receipts = createReceiptStore();
+    const sb = sidebarStoreMod.createSidebarStore();
+    const mainTid = "m3-main-selected";
+    const sideTid = "m3-side-detached";
+    sess.setState({ selectedThreadId: mainTid, deviceId: "dev-m3", authScope: "scope-m3", transportConnected: true });
+    live.getState().ingestThreadMeta(sideTid, { id: sideTid, backend: "claude", status: { type: "idle" } });
+    live.getState().ingestTurnsPatch(sideTid, {
+      mode: "replace",
+      turns: [
+        { id: "s-t1", turnSeq: 1, status: "completed", items: [{ id: "su-1", type: "userMessage", content: [{ type: "text", text: "第一轮" }] }] },
+        { id: "s-t2", turnSeq: 2, status: "completed", items: [{ id: "su-2", type: "userMessage", content: [{ type: "text", text: "待编辑第二轮" }] }] },
+        { id: "s-t3", turnSeq: 3, status: "completed", items: [{ id: "su-3", type: "userMessage", content: [{ type: "text", text: "旧第三轮" }] }] },
+      ],
+      order: ["s-t1", "s-t2", "s-t3"],
+      updatedAt: 100,
+    });
+    const sideCtrl = convCtrlMod.createConversationController({
+      paneKind: "side",
+      initialThreadId: sideTid,
+      sessionStore: sess,
+      threadLiveStore: live,
+      receiptStore: receipts,
+      sidebarStore: sb,
+      transport: {
+        getDeviceId: () => "dev-m3",
+        getAuthScope: () => "scope-m3",
+        getAuthEpoch: () => 1,
+        requestJson: async () => ({ thread: { id: sideTid, turns: [] } }),
+      },
+    });
+    live.getState().setWindowMode(sideTid, { windowMode: "detached", anchorTurnId: "s-t2", anchorTurnSeq: 2, hasOlder: true, hasNewer: true });
+    assert.equal(live.getState().byThreadId[sideTid].windowMode, "detached");
+
+    const applied = sideCtrl.applyAcceptedMessageEdit({
+      threadId: sideTid,
+      turnId: "s-t2",
+      messageId: "su-2",
+      prompt: "侧边脱离窗口编辑后新提问",
+      clientUserMessageId: "side-edit-cid-1",
+    });
+    assert.equal(applied?.applied, true, "侧边控制器在主面板选中其他会话时仍须按自身 paneIdentity 正常应用编辑裁剪");
+    assert.equal(live.getState().byThreadId[sideTid].windowMode, "live_tail", "历史脱离窗口内完成消息编辑分叉后必须自动切回 live_tail 以接收后续实时流");
+    assert.equal(live.getState().byThreadId[sideTid].hasNewer, false, "旧未来分支已被裁剪，hasNewer 必须清零");
+
+    const sideBridge = eventsBridgeMod.createWorkspaceEventsBridge({
+      threadLiveStore: live,
+      receiptStore: receipts,
+      sessionStore: sess,
+      sidebarStore: sb,
+      streamPacerStore: createStreamPacerExternalStore(),
+      conversationController: sideCtrl,
+      transport: { getDeviceId: () => "dev-m3", getAuthScope: () => "scope-m3", getAuthEpoch: () => 1 },
+    });
+    sideBridge.receive({
+      method: "item/agentMessage/delta",
+      params: { threadId: sideTid, turnId: "s-t2-new", itemId: "sa-2", delta: "侧边新流式回复" },
+    });
+    assert.equal(
+      live.getState().byThreadId[sideTid].turns.some(t => t.id === "s-t2-new"),
+      true,
+      "切回 live_tail 后实时流增量必须立即写入侧边会话而非被 isDetached 静默丢弃",
+    );
+  }
+});

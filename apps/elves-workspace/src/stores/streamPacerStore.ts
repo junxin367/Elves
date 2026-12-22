@@ -5,11 +5,13 @@
 
 import { useCallback, useSyncExternalStore } from "react";
 import {
-  clearStreamPacer,
+  clearStreamPacerForThread,
   flushStreamPacer,
   installStreamPacer,
+  registerMainStreamPacerListener,
   registerStreamPacerListener,
   streamPacerRenderState,
+  unregisterMainStreamPacerListener,
   unregisterStreamPacerListener,
 } from "../protocol/conversation/stream-pacer";
 
@@ -413,11 +415,15 @@ export function bindHostStreamPacer(registerListener: HostStreamPacerRegisterFn,
 export function bindProtocolStreamPacer(options: Omit<BindHostStreamPacerOptions, "unregisterListener" | "readHostRenderState"> = {}): () => void {
   return bindHostStreamPacer(
     (id, onTick) => {
+      registerMainStreamPacerListener(id, onTick);
       registerStreamPacerListener(id, onTick);
     },
     {
       ...options,
-      unregisterListener: id => unregisterStreamPacerListener(id),
+      unregisterListener: id => {
+        unregisterMainStreamPacerListener(id);
+        unregisterStreamPacerListener(id);
+      },
       readHostRenderState: hostKey => {
         const state = streamPacerRenderState(hostKey);
         if (!state) return null;
@@ -429,8 +435,10 @@ export function bindProtocolStreamPacer(options: Omit<BindHostStreamPacerOptions
 
 /** 同步清理协议层与投影层指定会话的流式平滑条目。 */
 export function clearProtocolStreamPacerForThread(threadId: string, store: StreamPacerExternalStore = streamPacerExternalStore): number {
-  if (threadId) clearStreamPacer({ keyPrefix: `${threadId}:` });
-  return store.clearThreadPacerEntries(threadId);
+  const normalized = typeof threadId === "string" ? threadId.trim() : "";
+  const removedProtocol = normalized ? clearStreamPacerForThread(normalized) : 0;
+  const removedStore = store.clearThreadPacerEntries(normalized);
+  return Math.max(removedProtocol, removedStore);
 }
 
 export interface InstallWorkspaceStreamPacerOptions {

@@ -3648,3 +3648,83 @@ test("[OPT-035] 缺陷 1 修复：VirtualizedTranscript.scrollToItem 兼容 id �
   assert.match(vtSrc, /clearReadingAnchor/, "VirtualizedTranscript 须在编程式滚动前清除陈旧 readingAnchor");
   assert.match(vtSrc, /cancelScroll/, "VirtualizedTranscript 须在目标到位或用户滚动时取消 TanStack 残余 scrollState");
 });
+
+test("[Milestone-3] createTurnIndexRemoteController 按 revisionKey 失效 30s 缓存并在轮次回退缩减时立即清空陈旧远端刻度", async () => {
+  const remoteMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/useUserMessageNavRemote.ts");
+  const editMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/messages/message-edit.ts");
+
+  let fetchCalls = 0;
+  let serverTurns = [
+    { turnId: "t-1", turnSeq: 1, messages: [{ id: "m-1", preview: "第一问" }] },
+    { turnId: "t-2", turnSeq: 2, messages: [{ id: "m-2", preview: "旧分支第二问" }] },
+  ];
+  const stateSnapshots = [];
+  const ctrl = remoteMod.createTurnIndexRemoteController({
+    readTurnIndex: async () => {
+      fetchCalls += 1;
+      return { turns: serverTurns };
+    },
+    scheduleIdle: cb => {
+      cb();
+      return () => {};
+    },
+    onStateChange: st => {
+      stateSnapshots.push(st);
+    },
+  });
+
+  try {
+    ctrl.sync({
+      scope: "dev-1",
+      threadId: "nav-edit-t1",
+      enabled: true,
+      revisionKey: "2:t-1:t-2:0",
+      turnCount: 2,
+    });
+    await new Promise(r => setTimeout(r, 10));
+    assert.equal(fetchCalls, 1);
+    assert.equal(ctrl.getState().remoteEntries?.length, 2);
+
+    // 同一 revisionKey 重复 sync（例如 60fps 流式 delta 期间）命中 30s 缓存，0 额外请求
+    ctrl.sync({
+      scope: "dev-1",
+      threadId: "nav-edit-t1",
+      enabled: true,
+      revisionKey: "2:t-1:t-2:0",
+      turnCount: 2,
+    });
+    await new Promise(r => setTimeout(r, 10));
+    assert.equal(fetchCalls, 1, "流式输出期间 revisionKey 未变不得重复请求 turnIndex");
+
+    // 编辑回退导致轮次数缩减（2 -> 1）且 revisionKey 变化：立即清空旧 remoteEntries 并失效 30s 缓存重新拉取
+    stateSnapshots.length = 0;
+    serverTurns = [{ turnId: "t-1", turnSeq: 1, messages: [{ id: "m-1", preview: "第一问" }] }];
+    ctrl.sync({
+      scope: "dev-1",
+      threadId: "nav-edit-t1",
+      enabled: true,
+      revisionKey: "1:t-1:t-1:1",
+      turnCount: 1,
+    });
+    assert.equal(
+      stateSnapshots.some(st => st.remoteEntries === undefined),
+      true,
+      "轮次缩减瞬间须同步清空陈旧远端刻度防止闪现幽灵项",
+    );
+    await new Promise(r => setTimeout(r, 10));
+    assert.equal(fetchCalls, 2, "revisionKey 变化必须立即失效 30s 缓存重拉最新 turnIndex");
+    assert.deepEqual(
+      ctrl.getState().remoteEntries?.map(e => e.turnId),
+      ["t-1"],
+    );
+
+    // 已登记编辑淘汰的 turnId 必须在帧 0 被 isTurnIdEvictedByEdit 识别拦截
+    editMod.resetMessageEditProtocolState();
+    editMod.recordEvictedEditTurns("nav-edit-t1", [{ id: "t-dead-branch", items: [] }]);
+    assert.equal(editMod.isTurnIdEvictedByEdit("nav-edit-t1", "t-dead-branch"), true);
+    assert.equal(editMod.isTurnIdEvictedByEdit("nav-edit-t1", "t-1"), false);
+  } finally {
+    ctrl.dispose();
+    editMod.resetMessageEditProtocolState();
+  }
+});

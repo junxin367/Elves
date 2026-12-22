@@ -430,7 +430,7 @@ function MessageEditOnboardingPanel(props: {
       // 对齐 6072e9be6 conversation.css:1043-1051（按钮样式按用户要求保留现有 Button）
       className="message-editor-onboarding mt-2 flex flex-col gap-2 rounded-[var(--radius-control,8px)] border border-[color-mix(in_srgb,var(--warning-text,var(--warning))_30%,var(--line))] bg-[color-mix(in_srgb,var(--warning-text,var(--warning))_8%,var(--bg))] px-3 py-2.5 text-fg"
     >
-      <div className="message-editor-onboarding-head flex items-start gap-1.5 text-[length:var(--control-font-size-sm,0.85714rem)] leading-[1.45] text-[var(--warning-text,var(--warning))]">
+      <div className="message-editor-onboarding-head flex items-start gap-1.5 text-[length:var(--control-font-size-sm,0.85714rem)] leading-[1.45] text-[color:var(--warning-text,var(--warning))]">
         <span className="message-editor-onboarding-icon inline-flex h-[1.45em] shrink-0 items-center justify-center" aria-hidden="true">
           <Icon name="alertTriangle" size="1em" className="shrink-0" />
         </span>
@@ -528,7 +528,7 @@ function MessageEditActionsRow(props: {
         <small
           id={hintId}
           data-role="message-editor-revert-hint"
-          className="message-editor-hint message-editor-revert-hint m-0 inline-flex min-w-0 flex-1 items-start gap-[5px] text-[length:var(--control-font-size-sm,0.85714rem)] leading-[1.45] text-[var(--warning-text,var(--warning))] [overflow-wrap:anywhere]"
+          className="message-editor-hint message-editor-revert-hint m-0 inline-flex min-w-0 flex-1 items-start gap-[5px] text-[length:var(--control-font-size-sm,0.85714rem)] leading-[1.45] text-[color:var(--warning-text,var(--warning))] [overflow-wrap:anywhere]"
         >
           <span className="message-editor-hint-icon inline-flex h-[1.45em] shrink-0 items-center justify-center" aria-hidden="true">
             <Icon name="alertTriangle" size="1em" className="shrink-0" />

@@ -216,29 +216,15 @@ export function tryScrollVirtualTarget(scrollToItem: ((targetId: string) => bool
   return false;
 }
 
-export function useConversationPaneInteractions({
-  transcriptHostRef,
-  scrollToItemRef,
-  scrollAnchorRef,
+function useConversationMediaLightboxes({
   threadId,
   bindingEpoch,
-  onJumpToMessage,
-  onJumpToQuoteSource,
   onOpenVideo,
 }: {
-  readonly transcriptHostRef: RefObject<HTMLDivElement | null>;
-  readonly scrollToItemRef?: RefObject<((targetId: string) => boolean) | null>;
-  readonly scrollAnchorRef?: RefObject<{
-    readonly beginProgrammaticNavigation?: (opts?: { readonly smooth?: boolean; readonly durationMs?: number }) => unknown;
-  } | null>;
   readonly threadId: string | null;
   readonly bindingEpoch: number;
-  readonly onJumpToMessage?: (messageId: string, entry?: UserMessageNavEntry) => void;
-  readonly onJumpToQuoteSource?: (quote: TopQuoteCard) => void;
   readonly onOpenVideo?: (target: VideoPreviewTarget) => void;
 }) {
-  const [leftGutterPx, setLeftGutterPx] = useState(0);
-  const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
   const [lightboxState, setLightboxState] = useState<{
     open: boolean;
     src: string;
@@ -268,6 +254,139 @@ export function useConversationPaneInteractions({
     title: "",
   });
 
+  // 用户要求（I-07 / V-02）：切换会话 threadId 或 bindingEpoch 时自动关闭当前打开的图片/视频灯箱，避免跨会话残留预览
+  useEffect(() => {
+    setLightboxState(prev => (prev.open ? { ...prev, open: false } : prev));
+    setVideoLightboxState(prev => (prev.open ? { ...prev, open: false } : prev));
+  }, [threadId, bindingEpoch]);
+
+  const handleOpenMediaImage = useCallback((asset: TranscriptMediaAsset, allMedia: readonly TranscriptMediaAsset[]) => {
+    const images = allMedia.filter(entry => entry.kind === "image" && Boolean(entry.url));
+    const idx = Math.max(
+      0,
+      images.findIndex(entry => entry.id === asset.id),
+    );
+    setLightboxState({
+      open: true,
+      src: asset.url,
+      alt: asset.alt || "预览图片",
+      items: images,
+      activeIndex: idx,
+      isFlowchart: false,
+      allowSvg: shouldAllowSvgInLightbox(asset.url, false),
+    });
+  }, []);
+
+  const handlePreviewMarkdownMedia = useCallback((target: MediaPreviewTarget) => {
+    if (!target.src) return;
+    const item: TranscriptMediaAsset = { id: target.src, kind: "image", url: target.src, alt: target.alt || "预览图片" };
+    const isFlowchart = target.kind === "mermaid";
+    setLightboxState({
+      open: true,
+      src: target.src,
+      alt: target.alt || "预览图片",
+      items: [item],
+      activeIndex: 0,
+      isFlowchart,
+      allowSvg: shouldAllowSvgInLightbox(target.src, isFlowchart),
+    });
+  }, []);
+
+  const handlePreviewAttachmentImage = useCallback((attachment: ComposerAttachmentRef) => {
+    const src = attachment.previewUrl || attachment.dataUrl || "";
+    if (!src) return;
+    const item: TranscriptMediaAsset = { id: attachment.id, kind: "image", url: src, alt: attachment.name };
+    setLightboxState({
+      open: true,
+      src,
+      alt: attachment.name,
+      items: [item],
+      activeIndex: 0,
+      isFlowchart: false,
+      allowSvg: shouldAllowSvgInLightbox(src, false),
+    });
+  }, []);
+
+  const handlePreviewVideo = useCallback(
+    (target: VideoPreviewTarget) => {
+      if (!target.src) return;
+      if (onOpenVideo) {
+        onOpenVideo(target);
+        return;
+      }
+      setVideoLightboxState({
+        open: true,
+        src: target.src,
+        poster: target.poster,
+        title: target.title || "视频预览",
+      });
+    },
+    [onOpenVideo],
+  );
+
+  const handleOpenMediaVideo = useCallback(
+    (asset: TranscriptMediaAsset) => {
+      if (!asset.url) return;
+      handlePreviewVideo({
+        src: asset.url,
+        poster: asset.posterUrl,
+        title: asset.name || asset.alt || "视频附件",
+      });
+    },
+    [handlePreviewVideo],
+  );
+
+  const handlePreviewAttachmentVideo = useCallback(
+    (attachment: ComposerAttachmentRef) => {
+      const target = buildAttachmentVideoPreviewTarget(attachment);
+      if (target) handlePreviewVideo(target);
+    },
+    [handlePreviewVideo],
+  );
+
+  const closeVideoLightbox = useCallback(() => {
+    setVideoLightboxState(prev => (prev.open ? { ...prev, open: false } : prev));
+  }, []);
+
+  return {
+    lightboxState,
+    setLightboxState,
+    videoLightboxState,
+    closeVideoLightbox,
+    handleOpenMediaImage,
+    handlePreviewMarkdownMedia,
+    handlePreviewAttachmentImage,
+    handlePreviewAttachmentVideo,
+    handlePreviewVideo,
+    handleOpenMediaVideo,
+  };
+}
+
+export function useConversationPaneInteractions({
+  transcriptHostRef,
+  scrollToItemRef,
+  scrollAnchorRef,
+  threadId,
+  bindingEpoch,
+  onJumpToMessage,
+  onJumpToQuoteSource,
+  onOpenVideo,
+}: {
+  readonly transcriptHostRef: RefObject<HTMLDivElement | null>;
+  readonly scrollToItemRef?: RefObject<((targetId: string) => boolean) | null>;
+  readonly scrollAnchorRef?: RefObject<{
+    readonly beginProgrammaticNavigation?: (opts?: { readonly smooth?: boolean; readonly durationMs?: number }) => unknown;
+  } | null>;
+  readonly threadId: string | null;
+  readonly bindingEpoch: number;
+  readonly onJumpToMessage?: (messageId: string, entry?: UserMessageNavEntry) => void;
+  readonly onJumpToQuoteSource?: (quote: TopQuoteCard) => void;
+  readonly onOpenVideo?: (target: VideoPreviewTarget) => void;
+}) {
+  const [leftGutterPx, setLeftGutterPx] = useState(0);
+  const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
+  const mediaLightboxes = useConversationMediaLightboxes({ threadId, bindingEpoch, onOpenVideo });
+
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingRemoteJumpRef = useRef<{
     readonly messageId: string;
@@ -280,11 +399,8 @@ export function useConversationPaneInteractions({
     pendingRemoteJumpRef.current = null;
   }, []);
 
-  // 用户要求（I-07 / V-02）：切换会话 threadId 或 bindingEpoch 时自动关闭当前打开的图片/视频灯箱，避免跨会话残留预览
   useEffect(() => {
     clearPendingVirtualJump();
-    setLightboxState(prev => (prev.open ? { ...prev, open: false } : prev));
-    setVideoLightboxState(prev => (prev.open ? { ...prev, open: false } : prev));
   }, [clearPendingVirtualJump, threadId, bindingEpoch]);
 
   useEffect(() => {
@@ -413,111 +529,14 @@ export function useConversationPaneInteractions({
     [handleJumpToMessage, onJumpToQuoteSource],
   );
 
-  const handleOpenMediaImage = useCallback((asset: TranscriptMediaAsset, allMedia: readonly TranscriptMediaAsset[]) => {
-    const images = allMedia.filter(entry => entry.kind === "image" && Boolean(entry.url));
-    const idx = Math.max(
-      0,
-      images.findIndex(entry => entry.id === asset.id),
-    );
-    setLightboxState({
-      open: true,
-      src: asset.url,
-      alt: asset.alt || "预览图片",
-      items: images,
-      activeIndex: idx,
-      isFlowchart: false,
-      allowSvg: shouldAllowSvgInLightbox(asset.url, false),
-    });
-  }, []);
-
-  const handlePreviewMarkdownMedia = useCallback((target: MediaPreviewTarget) => {
-    if (!target.src) return;
-    const item: TranscriptMediaAsset = { id: target.src, kind: "image", url: target.src, alt: target.alt || "预览图片" };
-    const isFlowchart = target.kind === "mermaid";
-    setLightboxState({
-      open: true,
-      src: target.src,
-      alt: target.alt || "预览图片",
-      items: [item],
-      activeIndex: 0,
-      isFlowchart,
-      allowSvg: shouldAllowSvgInLightbox(target.src, isFlowchart),
-    });
-  }, []);
-
-  const handlePreviewAttachmentImage = useCallback((attachment: ComposerAttachmentRef) => {
-    const src = attachment.previewUrl || attachment.dataUrl || "";
-    if (!src) return;
-    const item: TranscriptMediaAsset = { id: attachment.id, kind: "image", url: src, alt: attachment.name };
-    setLightboxState({
-      open: true,
-      src,
-      alt: attachment.name,
-      items: [item],
-      activeIndex: 0,
-      isFlowchart: false,
-      allowSvg: shouldAllowSvgInLightbox(src, false),
-    });
-  }, []);
-
-  const handlePreviewVideo = useCallback(
-    (target: VideoPreviewTarget) => {
-      if (!target.src) return;
-      if (onOpenVideo) {
-        onOpenVideo(target);
-        return;
-      }
-      setVideoLightboxState({
-        open: true,
-        src: target.src,
-        poster: target.poster,
-        title: target.title || "视频预览",
-      });
-    },
-    [onOpenVideo],
-  );
-
-  const handleOpenMediaVideo = useCallback(
-    (asset: TranscriptMediaAsset) => {
-      if (!asset.url) return;
-      handlePreviewVideo({
-        src: asset.url,
-        poster: asset.posterUrl,
-        title: asset.name || asset.alt || "视频附件",
-      });
-    },
-    [handlePreviewVideo],
-  );
-
-  const handlePreviewAttachmentVideo = useCallback(
-    (attachment: ComposerAttachmentRef) => {
-      const target = buildAttachmentVideoPreviewTarget(attachment);
-      if (target) handlePreviewVideo(target);
-    },
-    [handlePreviewVideo],
-  );
-
-  const closeVideoLightbox = useCallback(() => {
-    setVideoLightboxState(prev => (prev.open ? { ...prev, open: false } : prev));
-  }, []);
-
   return {
     leftGutterPx,
     highlightedMessageId,
-    lightboxState,
-    setLightboxState,
-    videoLightboxState,
-    closeVideoLightbox,
+    ...mediaLightboxes,
     handleJumpToMessage,
     handleVirtualScrollTargetMounted,
     flushPendingRemoteJump,
     handleJumpToQuoteSource,
-    handleOpenMediaImage,
-    handlePreviewMarkdownMedia,
-    handlePreviewAttachmentImage,
-    handlePreviewAttachmentVideo,
-    handlePreviewVideo,
-    handleOpenMediaVideo,
   };
 }
 

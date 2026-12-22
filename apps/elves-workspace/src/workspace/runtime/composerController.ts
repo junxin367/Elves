@@ -2209,8 +2209,10 @@ class ComposerControllerRuntime {
     if (this.deps.transport.isReadOnly?.(id) === true) return false;
     // 按 6072e9be6 恢复（LP-0145 / LP-0258）：按当前会话目标读取发送/写活动态，其他会话发送在途不得误拦当前空闲 Claude 会话预热。
     const warmTargetKey = buildReceiptTargetKey({ threadId: id });
-    const ownerActivity = this.deps.receiptStore.getState().getActivityForTarget(MAIN_RECEIPT_OWNER_KEY, warmTargetKey);
-    if (ownerActivity.busy || ownerActivity.sending) return false;
+    const receiptState = this.deps.receiptStore.getState();
+    const mainActivity = receiptState.getActivityForTarget(MAIN_RECEIPT_OWNER_KEY, warmTargetKey);
+    const sideActivity = receiptState.getActivityForTarget(sideReceiptOwnerKey(id), warmTargetKey);
+    if (mainActivity.busy || mainActivity.sending || sideActivity.busy || sideActivity.sending) return false;
     const slice = this.deps.liveStore.getState().byThreadId[id];
     const threadRec = slice?.thread as
       | {
@@ -3763,6 +3765,64 @@ class ComposerControllerRuntime {
     });
   }
 
+  private async settlePolledNativeMatchedReceipt(params: {
+    readonly ownerKey: ReceiptOwnerKey;
+    readonly authEpoch: number;
+    readonly currentScope: string;
+    readonly receiptId: string;
+    readonly clientMessageId: string;
+    readonly threadId: string;
+    readonly action: string;
+    readonly pending: PendingReceiptEntry | null | undefined;
+    readonly nativeMessageId: string | null;
+    readonly fallbackText?: string;
+  }): Promise<{
+    readonly state: "completed" | "queued";
+    readonly confirmed: true;
+    readonly messageId: string | null;
+  }> {
+    const { ownerKey, authEpoch, currentScope, receiptId, clientMessageId, threadId, action, pending, nativeMessageId, fallbackText } = params;
+    this.cancelPendingRetry(ownerKey);
+    this.clearThreadUnreadOnSend(threadId, currentScope);
+    const syntheticResult: SendResultPayload = {
+      deliveryState: "accepted",
+      threadId,
+      ...(nativeMessageId ? { messageId: nativeMessageId } : {}),
+    };
+    if (action === "editMessage") {
+      this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
+      this.cleanupRecoveryReceipt(currentScope, receiptId);
+      const editHandoff = this.runtimeHooks.onApplyAcceptedMessageEdit?.({
+        threadId,
+        turnId: pending?.editPayload?.turnId ?? pending?.turnId ?? null,
+        messageId: pending?.editPayload?.messageId ?? null,
+        prompt: pending?.draft?.text ?? fallbackText ?? "",
+        quotes: pending?.draft?.quotes ?? null,
+        clientUserMessageId: clientMessageId,
+        result: syntheticResult,
+      });
+      if (!editHandoff) {
+        this.clearOwnerConfirmedDisplays(ownerKey, threadId);
+        this.runtimeHooks.onCancelMessageEdit?.();
+      }
+      await this.emitReceiptEvent(threadId, { kind: "send_settled", action, completed: true, queued: false, result: syntheticResult, editHandoff });
+      return { state: "completed", confirmed: true, messageId: nativeMessageId };
+    }
+    const state = this.confirmDirectOrQueued(ownerKey, authEpoch, threadId, clientMessageId, {
+      isQueued: false,
+      messageId: nativeMessageId ?? undefined,
+      text: fallbackText ?? pending?.draft?.text,
+      content: buildConfirmedUserContent(pending?.draft, fallbackText),
+    });
+    this.cleanupRecoveryReceipt(currentScope, receiptId);
+    await this.cleanupSubmittedDraftAndSessionRecoveries(threadId);
+    if (action === "send") {
+      this.notifyClearSubmittedDraft(ownerKey, action, threadId, false, pending);
+    }
+    await this.emitReceiptEvent(threadId, { kind: "send_settled", action, completed: true, queued: false, result: syntheticResult });
+    return { state, confirmed: true, messageId: nativeMessageId };
+  }
+
   private async settlePolledCompletedReceipt(params: {
     readonly ownerKey: ReceiptOwnerKey;
     readonly authEpoch: number;
@@ -3878,19 +3938,18 @@ class ComposerControllerRuntime {
     if (canConfirmNative && threadId && clientMessageId) {
       const nativeMatch = this.findAcceptedNativeMessage(threadId, clientMessageId);
       if (nativeMatch) {
-        this.cancelPendingRetry(ownerKey);
-        const state = this.confirmDirectOrQueued(ownerKey, authEpoch, threadId, clientMessageId, {
-          isQueued: false,
-          messageId: nativeMatch.messageId,
-          text: context.text ?? pending?.draft?.text,
-          content: buildConfirmedUserContent(pending?.draft, context.text),
+        return await this.settlePolledNativeMatchedReceipt({
+          ownerKey,
+          authEpoch,
+          currentScope,
+          receiptId,
+          clientMessageId,
+          threadId,
+          action,
+          pending,
+          nativeMessageId: nativeMatch.messageId,
+          fallbackText: context.text,
         });
-        this.cleanupRecoveryReceipt(currentScope, receiptId);
-        this.clearThreadUnreadOnSend(threadId, currentScope);
-        if (action === "send") {
-          this.notifyClearSubmittedDraft(ownerKey, action, threadId, false, pending);
-        }
-        return { state, confirmed: true, messageId: nativeMatch.messageId };
       }
     }
     try {

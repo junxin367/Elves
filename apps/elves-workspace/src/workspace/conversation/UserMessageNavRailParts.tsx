@@ -13,6 +13,7 @@ import {
   useState,
 } from "react";
 import { USER_MSG_NAV_MIN_GUTTER_PX, USER_MSG_NAV_TICK_STEP_PX, createBookmarkStore } from "../../protocol/conversation/user-message-nav";
+import { isTurnIdEvictedByEdit } from "../../protocol/messages/message-edit";
 import { type TranscriptItem, type UserMessageNavEntry, extractUserMessageNavEntries, shouldShowUserMessageNavRail } from "./conversationModel";
 import {
   type NavRemoteEntry,
@@ -259,8 +260,12 @@ export function useNavRailTurnIndexEntries({
         bookmarkKey: entry.id || entry.messageId || null,
       };
     });
-    return mergeLocalAndRemoteNavEntries(localEntries, effectiveRemoteEntries);
-  }, [effectiveRemoteEntries, idleReady, items, localItemById]);
+    const prunedRemoteEntries =
+      threadId && effectiveRemoteEntries
+        ? effectiveRemoteEntries.filter(entry => !(entry.turnId && isTurnIdEvictedByEdit(threadId, entry.turnId)))
+        : effectiveRemoteEntries;
+    return mergeLocalAndRemoteNavEntries(localEntries, prunedRemoteEntries);
+  }, [effectiveRemoteEntries, idleReady, items, localItemById, threadId]);
 
   const visible = idleReady && shouldShowUserMessageNavRail(entries.length, leftGutterPx, { isDesktopMain, enabled });
   const prevGroupsRef = useRef<readonly StableNavEntryGroup<ResolvedNavEntry>[]>([]);

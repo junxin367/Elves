@@ -44,6 +44,7 @@ import {
   createSideDockActionHandlers,
   createSideDraftAndFileHandlers,
   findSideHydrateToolTarget,
+  maybeReturnSideDetachedToLiveTail,
   notifySideQueueOutcome,
   projectSideCompactionState,
   resolveSideQueuePanelProps,
@@ -78,6 +79,7 @@ export interface SidePaneRuntimeHandle {
   }) => Promise<{ readonly reported: boolean; readonly suppressed: boolean }>;
   /** 按 6072e9be6 恢复（LP-0091）：接收运行时派发事件，对非主面板终态/空闲事件执行轻量重读与指纹核对 */
   readonly handleEvent?: (event: RuntimeServerEvent) => Promise<unknown> | null;
+  readonly reloadThread?: () => Promise<unknown>;
 }
 
 type SideThreadSlice = ReturnType<typeof workspaceStores.threadLive.getState>["byThreadId"][string] | undefined;
@@ -288,6 +290,7 @@ function useSideSessionRuntime(params: {
         if (!paneOnlineRef.current || missingRef.current) return null;
         return sideController.handlePaneEvent(event);
       },
+      reloadThread: () => sideController.reloadThread(threadId),
     });
   }, [reportSideRead, scrollAnchorRef, sideController, threadId]);
 
@@ -368,6 +371,8 @@ function useSideComposerActions(params: {
   const queueInsertBeforeIdsRef = useRef<readonly string[]>(queueInsertBeforeIds);
   queueInsertBeforeIdsRef.current = queueInsertBeforeIds;
 
+  const returnDetachedSideTail = () =>
+    maybeReturnSideDetachedToLiveTail(threadId, workspaceStores.threadLive.getState().byThreadId[threadId]?.windowMode, runtime.sideController);
   const handleSubmitPrompt = useCallback(
     async (payload: PromptSubmitPayload) => {
       if (!threadId || !paneOnline || isReadOnly) return;
@@ -388,6 +393,7 @@ function useSideComposerActions(params: {
         setEditingQueued(false);
         setQueueInsertBeforeIds([]);
         runtime.clearDraft();
+        if (outcome.status === "completed" && outcome.action !== "createScheduledMessage") returnDetachedSideTail();
       } else if (outcome.error && !outcome.suppressNotice) onNotice?.(outcome.error, outcome.status === "failed");
     },
     [backend, composer, instanceId, isReadOnly, onNotice, ownerKey, paneOnline, rawThread?.quotaLimited, runtime, threadId],
@@ -442,14 +448,12 @@ function useSideComposerActions(params: {
 
   // 按 6072e9be6 恢复（LP-0645）：旧位置 assets/harness/features/queue/queue.js:975-979
   // 侧边会话队列写操作（含引导/排序/暂停/恢复/删除）统一捕获 409 与网络异常并通过 onNotice 提示，不静默吞错。
-  const notifyQueueOutcome = useCallback(
-    (promise: Promise<{ readonly status?: string; readonly error?: string }>) => notifySideQueueOutcome(promise, onNotice),
-    [onNotice],
-  );
+  const notifyQueueOutcome = (promise: Promise<{ readonly status?: string; readonly error?: string }>, onDone?: () => void) =>
+    notifySideQueueOutcome(promise, onNotice, onDone);
 
   const queueActionHandlers = {
     onReorderQueued: (ids: readonly string[]) => notifyQueueOutcome(approval.reorderQueuedMessages(ownerKey, threadId, queuedIds, ids)),
-    onSteerQueued: (item: QueueDisplayItem) => notifyQueueOutcome(approval.steerQueuedMessage(ownerKey, threadId, item.id)),
+    onSteerQueued: (item: QueueDisplayItem) => notifyQueueOutcome(approval.steerQueuedMessage(ownerKey, threadId, item.id), returnDetachedSideTail),
     onPauseQueued: (item: QueueDisplayItem) => notifyQueueOutcome(approval.pauseQueuedMessage(ownerKey, threadId, item.id)),
     onResumeQueued: (item: QueueDisplayItem) => notifyQueueOutcome(approval.resumeQueuedMessage(ownerKey, threadId, item.id)),
     onEditQueued: (item: QueueDisplayItem) => void handleWithdrawQueuedToDraft(item),

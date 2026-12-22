@@ -1,6 +1,8 @@
 // ComposerFooterBar 纯数据派生与格式化辅助模块（保持单文件规模受控，零 React 依赖）
 
 import { isValidNonNegativeNumber } from "../../../../../assets/harness/format.js";
+import { buildComposerMetricsPresentation } from "../../protocol/composer/metrics";
+import type { ExternalQuotaSummary } from "../useWorkspaceRootAux";
 import type { SessionTokenUsageMetrics } from "./conversationModel";
 
 export interface ContextWindowUsageInput {
@@ -173,4 +175,60 @@ export function buildMetricsUsageFields(snapshot: ComposerMetricsSnapshot): {
   if (isValidNonNegativeNumber(snapshot.turnTokens)) totals.push({ slot: "turnTotal", label: "本轮", tokens: snapshot.turnTokens });
   if (isValidNonNegativeNumber(snapshot.totalTokens)) totals.push({ slot: "sessionTotal", label: "累计", tokens: snapshot.totalTokens });
   return { title, fields, totals, hasBillingCost: false };
+}
+
+// 按 6072e9be6 恢复（LP-0100）：旧位置 assets/harness/features/composer/metrics.js:615-645；
+// 仅当存在至少一项真实可展示底栏数值（速度/步数/本轮或总用量）时返回 true，AGY 全部未知时隐藏底栏并关闭旧明细。
+export function isComposerMetricsDisplayable(snapshot: ComposerMetricsSnapshot | null | undefined, activeTurnDurationMs: number | null = null): boolean {
+  return Boolean(snapshot && buildComposerMetricsPresentation(snapshot, { activeTurnDurationMs }));
+}
+
+// 按 6072e9be6 恢复（LP-0270）：旧位置 assets/harness/features/composer/metrics.js:372-383,629,754-765,898-918
+// 用户要求（2026-12-09）：新一轮已发起但新轮 Token 数据尚未更新时，点击弹窗仍须正常打开并继续显示上一轮已有数据，
+// 待新一轮数据返回后再无缝刷新为新一轮数据；切换会话立即关闭并清空旧弹窗与读秒计时器。（LP-0270 按 6072e9be6 恢复）
+export function resolveComposerMetricsPopoverState(params: {
+  readonly desiredOpen: boolean;
+  readonly openSessionKey: string;
+  readonly sessionKey: string;
+  readonly snapshot: ComposerMetricsSnapshot | null | undefined;
+  readonly activeTurnDurationMs?: number | null;
+  readonly cacheCountdown?: { readonly label: string } | null;
+  readonly now?: number;
+  readonly connected?: boolean;
+  readonly canLiveTick?: boolean;
+}) {
+  const presentation = buildComposerMetricsPresentation(params.snapshot, {
+    activeTurnDurationMs: params.activeTurnDurationMs ?? null,
+    cacheCountdown: params.cacheCountdown ?? null,
+    now: params.now,
+  });
+  const visible = Boolean(params.snapshot && presentation);
+  const open = Boolean(params.desiredOpen && visible && params.openSessionKey === params.sessionKey);
+  const usage = visible && params.snapshot ? buildMetricsUsageFields(params.snapshot) : null;
+  const detailKey =
+    usage && presentation && params.snapshot
+      ? JSON.stringify([params.snapshot.turnId ?? null, usage.title, usage.fields, usage.totals, presentation.orderedTimings])
+      : null;
+  const shouldRunDurationTimer = Boolean(open && presentation?.turnDuration?.live && params.connected !== false && params.canLiveTick !== false);
+  return { open, sessionKey: params.sessionKey, detailKey, shouldRunDurationTimer, presentation, usage };
+}
+
+/**
+ * 统一判断输入区外置底栏是否实际渲染可见内容（供 ComposerFooterBar 与 ConversationDockStage 共用单一真源，
+ * 避免侧边会话在无统计、过期或外部占用态误撤 `.composer-area` 的 20px 底部预留空间）。
+ */
+export function resolveComposerFooterVisibility(params: {
+  readonly metrics?: ComposerMetricsSnapshot | null;
+  readonly tokenUsage?: SessionTokenUsageMetrics | null;
+  readonly activeTurnDurationMs?: number | null;
+  readonly quota?: ExternalQuotaSummary | null;
+  readonly isSidePane?: boolean;
+}): { readonly hasMetrics: boolean; readonly hasQuota: boolean; readonly visible: boolean } {
+  const derivedSnapshot = deriveMetricsSnapshot(params.metrics, params.tokenUsage);
+  const hasMetrics = isComposerMetricsDisplayable(derivedSnapshot, params.activeTurnDurationMs ?? null);
+  // 用户要求：侧边会话底部不显示额度信息（桌面与手机/Android 整页侧边统一口径），仅保留统计底栏。
+  const hasQuota =
+    !params.isSidePane &&
+    Boolean(params.quota && ((params.quota.windows?.length ?? 0) > 0 || (params.quota.groups?.some(group => group.windows.length > 0) ?? false)));
+  return { hasMetrics, hasQuota, visible: hasMetrics || hasQuota };
 }

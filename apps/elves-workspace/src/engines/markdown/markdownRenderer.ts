@@ -1016,11 +1016,11 @@ export function createMarkdownRenderer(deps: CreateMarkdownRendererDeps = {}): M
     // 文件预览模式（fileDocument === true）放行原始 HTML 交由下方 DOMPurify 文件专用白名单与属性钩子统一净化。
     renderer.html = ({ text }: Tokens.HTML | Tokens.Tag) => {
       const raw = String(text ?? "");
-      if (!inFileLabel && fileDocument && !userMessage) {
-        return raw;
-      }
       if (!inFileLabel && (!userMessage || tableDepth > 0) && plainBreakHtml.test(raw)) {
         return "<br>".repeat(raw.match(plainBreakTag)?.length ?? 0);
+      }
+      if (!inFileLabel && fileDocument && !userMessage) {
+        return raw.replace(plainBreakTag, "<br>");
       }
       return escapeHtml(text);
     };
