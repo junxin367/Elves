@@ -241,13 +241,13 @@ function MobileReaderScreenPane({
             : null}
           <Button
             ref={backButtonRef}
-            variant="ghost"
+            variant="text"
             size="sm"
             compact
             disabled={backPending}
             aria-label={backAriaLabel}
             onClick={onBack}
-            className="session-tools-back h-8 min-h-8 min-w-[48px] px-[5px] text-[length:var(--control-font-size-sm,12px)] font-medium text-fg"
+            className="session-tools-back h-8 min-h-8 min-w-[48px] border-0 px-[5px] text-[length:var(--control-font-size-sm,12px)] font-medium text-fg"
           >
             返回
           </Button>

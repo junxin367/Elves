@@ -1033,14 +1033,19 @@ export function WorkspaceSessionToolsTrigger({
   }, [onOpenReaderChanges, onOpenReaderFiles, state]);
 
   const hasToolsTrigger = !state?.hidden && (items.length > 0 || showEmptyTrigger);
+  const renderSessionMenu = Boolean(sessionMenuNode && !state?.hidden);
+  const renderFallbackTools = !sessionMenuNode && hasToolsTrigger;
+  const renderReaderToggle = Boolean(showReaderToggle && onToggleReader);
+  // 关联会话整页等场景下菜单与阅读器开关均隐藏时不得输出空 div，避免外层 flex gap-2/gap-3 把 #related-session-back 向左多推 8px/12px。
+  if (!renderSessionMenu && !renderFallbackTools && !renderReaderToggle) {
+    return null;
+  }
 
   return (
     <div className="flex shrink-0 items-center gap-3 max-[760px]:gap-2" data-slot="workspace-header-tools">
-      {sessionMenuNode ? (
-        !state?.hidden ? (
-          sessionMenuNode
-        ) : null
-      ) : hasToolsTrigger ? (
+      {renderSessionMenu ? (
+        sessionMenuNode
+      ) : renderFallbackTools ? (
         <PopoverMenu
           open={open}
           onOpenChange={next => {
@@ -1138,14 +1143,14 @@ export function RelatedSessionHeaderExtras({ state }: { state: RelatedSessionHea
         <Button
           id="related-session-back"
           type="button"
-          variant="ghost"
+          variant="text"
           size="sm"
           disabled={Boolean(state.backPending)}
           aria-label={backAriaLabel}
           onClick={state.onBack}
-          className="h-7 px-2 text-[length:var(--control-font-size-sm,12px)]"
+          className="h-auto min-h-[var(--control-menu-height,36px)] shrink-0 border-0 px-[var(--ui-control-pad-x,10px)] py-0 text-[length:var(--control-font-size-sm,12px)] whitespace-nowrap"
         >
-          {/* 对齐 6072e9be6 shell.js:161：关联会话返回按钮保持纯文字「返回」，不额外叠加左箭头图标。 */}
+          {/* 对齐 6072e9be6 layout.css:75 & shell.js:161：关联会话返回按钮保持纯文字「返回」无边框，桌面高 36px、手机/触屏高 44px（--control-menu-height），水平内边距跟随 --ui-control-pad-x（5~10px）。 */}
           返回
         </Button>
       ) : null}

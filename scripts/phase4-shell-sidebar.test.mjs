@@ -9208,6 +9208,29 @@ test("[LP-0681] 关联会话整页布局：工作区类名、隐藏侧栏/连接
     assert.ok(sideHtml.includes('aria-label="返回主会话"'), "侧边/直连关联整页返回按钮 aria-label 须为「返回主会话」");
     assert.equal(sideHtml.includes('id="related-session-model"'), false, "侧边会话整页顶栏不得渲染模型与思考深度标签");
     assert.equal(sideHtml.includes("思考深度"), false, "侧边会话整页顶栏不得输出思考深度文案");
+    // 对齐 6072e9be6 layout.css:75：#related-session-back 采用 text 变体、无边框、--control-menu-height（桌面 36 / 手机 44）与 --ui-control-pad-x（5~10px）
+    assert.ok(sideHtml.includes('data-variant="text"'), "#related-session-back 须使用 variant='text'");
+    assert.ok(sideHtml.includes("min-h-[var(--control-menu-height,36px)]"), "#related-session-back 须按 --control-menu-height 对齐基线高度");
+    assert.ok(sideHtml.includes("px-[var(--ui-control-pad-x,10px)]"), "#related-session-back 须按 --ui-control-pad-x 对齐基线水平内边距");
+    assert.equal(sideHtml.includes("h-7"), false, "#related-session-back 不得硬编码 h-7 (28px)");
+    // 关联整页菜单与阅读器开关均隐藏时，WorkspaceSessionToolsTrigger 必须返回 null，避免空 div 触发 gap-2 把返回按钮推偏 8px
+    const hiddenToolsHtml = renderToStaticMarkup(
+      React.createElement(headerControls.WorkspaceSessionToolsTrigger, {
+        state: { hidden: true },
+        showReaderToggle: false,
+        showEmptyTrigger: false,
+      }),
+    );
+    assert.equal(hiddenToolsHtml, "", "WorkspaceSessionToolsTrigger 全隐藏时须返回 null，不得留下空 workspace-header-tools 占位 div");
+    const mobileOverlaySrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/MobileReaderOverlay.tsx"), "utf8");
+    const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+    assert.match(mobileOverlaySrc, /variant="text"[\s\S]{0,220}session-tools-back h-8 min-h-8 min-w-\[48px\] border-0 px-\[5px\]/);
+    assert.match(
+      rootSrc,
+      /session-tools-heading flex min-h-\[48px\] shrink-0 items-center justify-between gap-\[6px\] border-b border-line py-\[3px\] pr-2 pl-3/,
+      "手机侧边创建整页顶栏内边距须与基线 features.css:838（左 12px / 右 8px / 上下 3px）对齐",
+    );
+    assert.match(rootSrc, /variant="text"[\s\S]{0,220}session-tools-back h-8 min-h-8 min-w-\[48px\] border-0 px-\[5px\]/);
 
     // 2) WorkspaceApp：关联整页挂载 .related-session-view / .related-session-readonly 并隐藏 #open-sidebar 与 #connection-state
     const relatedAppHtml = renderToStaticMarkup(

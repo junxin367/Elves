@@ -8673,15 +8673,16 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
             const vm = resolveMobileSideCreationViewModel(mobileSideCreation);
             return (
               <MobileScreen open onClose={handleRequestMobileSideCreationBack} showBackButton={false} ariaLabel={vm.title} className="side-creation-screen">
-                <header className="session-tools-heading flex min-h-[48px] shrink-0 items-center justify-between gap-[6px] border-b border-line px-3 py-1">
+                {/* 对齐 6072e9be6 features.css:838：手机整页工具顶栏统一左 12px / 右 8px / 上下 3px，返回按钮 48×32px 无框纯文字。 */}
+                <header className="session-tools-heading flex min-h-[48px] shrink-0 items-center justify-between gap-[6px] border-b border-line py-[3px] pr-2 pl-3">
                   <h1 className="m-0 min-w-0 truncate text-[0.85714rem] font-semibold text-fg">{vm.title}</h1>
                   <Button
-                    variant="ghost"
+                    variant="text"
                     size="sm"
                     compact
                     aria-label={vm.backAriaLabel}
                     onClick={handleRequestMobileSideCreationBack}
-                    className="session-tools-back h-8 min-h-8 min-w-[48px] px-[5px] text-[length:var(--control-font-size-sm,12px)] font-medium text-fg"
+                    className="session-tools-back h-8 min-h-8 min-w-[48px] border-0 px-[5px] text-[length:var(--control-font-size-sm,12px)] font-medium text-fg"
                   >
                     {vm.backLabel}
                   </Button>
