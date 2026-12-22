@@ -18,7 +18,8 @@ use crate::session_metrics_cost as billing;
 
 const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
 const CACHE_CAPACITY: usize = 64;
-const LEDGER_VERSION: u32 = 4;
+// v5：统一 TurnInputIdentity 输入分类与多模态指纹，忽略无文本无媒体空帧与 /compact 控制帧，自动重建旧空串碰撞账本。
+const LEDGER_VERSION: u32 = 5;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Ledger {
@@ -369,20 +370,41 @@ impl Ledger {
         // 先于 checkpoint_origin.observe 处理 `/rewind` 后的 USER_INPUT 步骤号倒退：
         // 与 local_store 共用 is_user_input_rewind 口径，完整回卷 users/calls/checkpoints/manual_checkpoints
         // 及 checkpoint_origin.last_checkpoint 水位，确保回退后的新检查点与手动压缩基线均不丢失。
-        if kind == "USER_INPUT"
+        if (kind == "USER_INPUT" || entry["source"] == "USER")
             && let Some(step) = entry["step_index"].as_u64()
+            && !matches!(
+                local_store::classify_native_user_entry(&entry),
+                local_store::NativeUserClassification::IgnoredEmpty
+            )
         {
             let has_tail = self.users.range(step..).next().is_some()
                 || self.calls.range(step..).next().is_some()
                 || self.checkpoints.range(step..).next().is_some()
                 || self.manual_checkpoints.range(step..).next().is_some();
             if has_tail {
-                let existing_ts = self
-                    .users
-                    .range(step..)
-                    .next()
-                    .map(|(_, (ts, _))| *ts)
-                    .filter(|&ts| ts > 0);
+                let existing_ts = [
+                    self.users
+                        .range(step..)
+                        .next()
+                        .map(|(&s, (ts, _))| (s, *ts)),
+                    self.manual_checkpoints
+                        .range(step..)
+                        .next()
+                        .map(|(&s, &ts)| (s, ts)),
+                    self.checkpoints
+                        .range(step..)
+                        .next()
+                        .map(|(&s, cp)| (s, cp.at)),
+                    self.calls
+                        .range(step..)
+                        .next()
+                        .and_then(|(&s, (_, u))| u["lastObservedAtMs"].as_u64().map(|ts| (s, ts))),
+                ]
+                .into_iter()
+                .flatten()
+                .filter(|(_, ts)| *ts > 0)
+                .min_by_key(|(s, _)| *s)
+                .map(|(_, ts)| ts);
                 let new_ts = Some(timestamp(&entry["created_at"])).filter(|&ts| ts > 0);
                 if local_store::is_user_input_rewind(step, existing_ts, new_ts) {
                     let _ = self.users.split_off(&step);
@@ -431,14 +453,12 @@ impl Ledger {
         };
         let at = timestamp(&entry["created_at"]);
         if kind == "USER_INPUT" || entry["source"] == "USER" {
-            let raw_text =
-                local_store::extract_user_request_text(entry["content"].as_str().unwrap_or(""));
-            // 剥离 AGY 侧边首条物理分界前缀再算轮次指纹，保证首条托管轮次（干净原文）的用量、计费与耗时回填命中。
-            let text = super::sides::strip_side_boundary_prefix(&raw_text)
-                .map(str::trim)
-                .unwrap_or(raw_text.as_str());
-            self.users.insert(step, (at, elves_core::sha256_hex(text)));
-            // UI-002：只保存时间与正文指纹，但不能淘汰旧输入身份；回退和迟到补正仍需要它。
+            if let local_store::NativeUserClassification::TurnInput { identity, .. } =
+                local_store::classify_native_user_entry(&entry)
+            {
+                // UI-002：只保存时间与规范复合指纹（兼容纯文本与纯多模态媒体），忽略空帧与 /compact 控制帧防止切裂上一有效轮次。
+                self.users.insert(step, (at, identity.fingerprint));
+            }
             return;
         }
         let usage = planner_usage(&entry);
@@ -1241,5 +1261,210 @@ mod tests {
             managed_turns[0]["_agyCheckpoints"].as_array().map(Vec::len),
             Some(1)
         );
+    }
+
+    #[test]
+    fn empty_and_compact_user_inputs_do_not_split_ledger_or_drop_witnesses_while_pure_media_isolates_hashes()
+     {
+        // 复现 d0f28a59-029b-4d51-afd5-6683d980f1f3 场景：
+        // 1) step 62 正常用户输入后，step 67 出现无文本无媒体的空 USER_INPUT，不得切裂 68/70/72 的 331,971 tokens 与检查点归属；
+        // 2) 纯单图与纯双图 USER_INPUT 各自生成独立非空复合指纹，不退化为 sha256("") 碰撞。
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transcript_full.jsonl");
+        let rows = [
+            json!({
+                "step_index": 62,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-12-22T07:19:24Z",
+                "content": "<USER_REQUEST>\n第一轮提问\n</USER_REQUEST>"
+            }),
+            json!({
+                "step_index": 63,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-22T07:19:27Z",
+                "model": "gemini-helium-xhigh",
+                "input_tokens": 2739,
+                "cache_read_tokens": 101820,
+                "output_tokens": 349,
+                "content": "初步查看"
+            }),
+            json!({
+                "step_index": 66,
+                "source": "USER",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-12-22T07:19:33Z",
+                "content": "The following is an <EPHEMERAL_MESSAGE> not actually sent by the user.\n\n<EPHEMERAL_MESSAGE>\nstep reminder\n</EPHEMERAL_MESSAGE>"
+            }),
+            json!({
+                "step_index": 67,
+                "source": "USER",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-12-22T07:19:36Z",
+                "content": "<USER_REQUEST>\n\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nts\n</ADDITIONAL_METADATA>"
+            }),
+            json!({
+                "step_index": 68,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-22T07:19:42Z",
+                "model": "gemini-helium-xhigh",
+                "input_tokens": 2626,
+                "cache_read_tokens": 104552,
+                "output_tokens": 2017,
+                "content": "继续完成"
+            }),
+            json!({
+                "step_index": 69,
+                "source": "SYSTEM",
+                "type": "CHECKPOINT",
+                "status": "DONE",
+                "created_at": "2026-12-22T07:19:48Z",
+                "input_tokens": 1000,
+                "cache_read_tokens": 0,
+                "output_tokens": 200
+            }),
+            json!({
+                "step_index": 73,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-12-22T07:20:10Z",
+                "content": "<USER_REQUEST>\n</USER_REQUEST>",
+                "media": [{ "mime_type": "image/png", "uri": "file:///brain/d0f28a59/.user_uploaded/a.png" }]
+            }),
+            json!({
+                "step_index": 74,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-22T07:20:13Z",
+                "model": "gemini-helium-xhigh",
+                "input_tokens": 500,
+                "cache_read_tokens": 1000,
+                "output_tokens": 120,
+                "content": "单图分析"
+            }),
+            json!({
+                "step_index": 80,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-12-22T07:20:30Z",
+                "content": "<USER_REQUEST>\n</USER_REQUEST>",
+                "media": [
+                    { "mime_type": "image/png", "uri": "file:///brain/d0f28a59/.user_uploaded/b.png" },
+                    { "mime_type": "image/png", "uri": "file:///brain/d0f28a59/.user_uploaded/c.png" }
+                ]
+            }),
+            json!({
+                "step_index": 81,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-22T07:20:34Z",
+                "model": "gemini-helium-xhigh",
+                "input_tokens": 600,
+                "cache_read_tokens": 1500,
+                "output_tokens": 240,
+                "content": "双图对比"
+            }),
+        ];
+        let mut raw = rows
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        raw.push('\n');
+        std::fs::write(&path, &raw).unwrap();
+
+        let snap = read_file(&path).unwrap();
+        let parsed = local_store::parse_transcript_jsonl(&raw, "d0f28a59");
+        assert_eq!(
+            snap.turns.len(),
+            parsed.turns.len(),
+            "增量账本与全文投影的轮次边界必须严格一致"
+        );
+        assert_eq!(snap.turns.len(), 3);
+        // step 63 (104908) + step 68 (109195) 完整归属至 step 62，绝不被空 step 66/67 切裂。
+        assert_eq!(snap.turns[0]["_acpUsage"]["totalTokens"], 104_908 + 109_195);
+        assert_eq!(snap.turns[0]["_acpUsage"]["outputTokens"], 349 + 2017);
+        assert_eq!(
+            snap.request_steps.get(&62).map(Vec::len),
+            Some(2),
+            "step 63 与 step 68 两个速度证人均须留在 step 62 名下"
+        );
+        assert_eq!(
+            snap.checkpoints.len(),
+            1,
+            "空 step 66/67 不得清空 step 62 的自动压缩检查点归属"
+        );
+
+        let empty_sha = elves_core::sha256_hex("");
+        let h1 = snap.turns[1]["_metricsUserHash"].as_str().unwrap();
+        let h2 = snap.turns[2]["_metricsUserHash"].as_str().unwrap();
+        assert_ne!(h1, empty_sha);
+        assert_ne!(h2, empty_sha);
+        assert_ne!(h1, h2, "纯单图与纯双图必须拥有互不碰撞的独立指纹");
+
+        // 边界补充：首步 step 0 为手动 /compact（不入 ledger.users）后执行 /rewind 回退到 step 0，
+        // 账本须与全文解析一致回卷 manual_checkpoints 与旧调用。
+        let compact_rewind_rows = [
+            json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-12-22T08:00:00Z",
+                "content": "<USER_REQUEST>\n/compact\n</USER_REQUEST>"
+            }),
+            json!({
+                "step_index": 1,
+                "source": "SYSTEM",
+                "type": "CHECKPOINT",
+                "status": "DONE",
+                "created_at": "2026-12-22T08:00:02Z"
+            }),
+            json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-12-22T08:01:00Z",
+                "content": "<USER_REQUEST>\n回退重发首问\n</USER_REQUEST>"
+            }),
+            json!({
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-22T08:01:03Z",
+                "model": "gemini-helium-high",
+                "input_tokens": 100,
+                "cache_read_tokens": 0,
+                "output_tokens": 25,
+                "content": "ok"
+            }),
+        ];
+        let mut ledger = Ledger {
+            complete: true,
+            ..Default::default()
+        };
+        for row in compact_rewind_rows {
+            consume(&mut ledger, row);
+        }
+        let rewound_snap = ledger.snapshot();
+        assert_eq!(rewound_snap.turns.len(), 1);
+        assert!(
+            rewound_snap.context_checkpoint.is_none(),
+            "step 0 手动 /compact 被回退后不得残留旧 manual_checkpoints 基线"
+        );
+        assert_eq!(total(&rewound_snap.usage), Some(125));
     }
 }

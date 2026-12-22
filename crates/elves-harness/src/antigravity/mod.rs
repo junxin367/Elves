@@ -69,7 +69,8 @@ const TURNS_DIR: &str = "antigravity-session-turns";
 // v12 重新投影原生后台计时器、进度与子代理唤醒，区分父轮收尾与后台等待。
 // v15 为本地/托管历史轮次回填 `_agyForkMessageId`（`step-<N>`）供 `agy 1.5.28+` 按轮分叉。
 // v16 按完成的压缩检查点重新核对上下文占用，不能继续展示压缩前的历史值。
-const TRANSCRIPT_PROJECTION_VERSION: u8 = 16;
+// v17 统一无文本/纯媒体 USER_INPUT 身份真源并投影外部多模态附件展示胶囊。
+const TRANSCRIPT_PROJECTION_VERSION: u8 = 17;
 const MAX_MAINTENANCE_BACKUPS: usize = 50;
 const MAX_MAINTENANCE_REASON_CHARS: usize = 256;
 const CATALOG_TTL: Duration = Duration::from_secs(300);
@@ -3708,6 +3709,8 @@ pub(super) fn project_antigravity_displayed_turn_with_edit(
                 obj.remove("pendingSteering");
             }
             if item["type"] == "userMessage" {
+                // 在剥离内部 `_agyExternalMedia` 前补齐公开可见的外部多模态胶囊项，兼容存量空 content 历史消息。
+                local_store::ensure_external_media_content_mentions(item);
                 // 用户要求（2026-12-02 / 2026-12-09）：Antigravity 仅开放最后一条原始用户消息经官方 `/rewind` 编辑，
                 // 队列门控对齐 Claude（放行普通/已暂停排队消息与取回草稿），较早历史轮次、运行中、等待审批、外部占用、含引导或未确认消息时保持 editable: false。
                 let is_editable = editable_target.is_some_and(|(t_id, m_id)| {

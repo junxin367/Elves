@@ -354,13 +354,13 @@ impl SubagentObserver {
         let source = row["source"].as_str().unwrap_or("");
 
         if kind == "USER_INPUT" || source == "USER" {
-            let raw_text =
-                local_store::extract_user_request_text(row["content"].as_str().unwrap_or(""));
-            self.current_user_text = super::sides::strip_side_boundary_prefix(&raw_text)
-                .map(|s| s.trim().to_owned())
-                .unwrap_or(raw_text);
-            self.current_turn_started_at_ms = ts_ms;
-            self.batch = None;
+            if let local_store::NativeUserClassification::TurnInput { identity, .. } =
+                local_store::classify_native_user_entry(row)
+            {
+                self.current_user_text = identity.text;
+                self.current_turn_started_at_ms = ts_ms;
+                self.batch = None;
+            }
             return;
         }
 

@@ -732,12 +732,12 @@ pub(super) fn match_saved_turn(
 ) -> Option<usize> {
     if is_local_turn(saved) {
         if !allow_step_fallback {
-            // 外部轮次的 id 按步骤号生成，回退后同一步骤号会被新输入复用，必须连文本与起始时间一并核对。
-            let text = parsed_turn_user_text(saved);
+            // 外部轮次的 id 按步骤号生成，回退后同一步骤号会被新输入复用，必须连复合输入身份（含纯媒体）与起始时间一并核对。
+            let fp = local_store::parsed_turn_input_fingerprint(saved);
             let start = turn_start_ms(saved);
             return parsed_turns.iter().rposition(|pt| {
                 pt["id"] == saved["id"]
-                    && parsed_turn_user_text(pt) == text
+                    && local_store::parsed_turn_input_fingerprint(pt) == fp
                     && turn_start_ms(pt) == start
             });
         }
@@ -764,8 +764,8 @@ pub(super) fn match_saved_turn(
     let turn_end = turn_end_ms(saved);
     if let Some(items) = saved["items"].as_array() {
         for item in items.iter().rev().filter(|i| i["type"] == "userMessage") {
-            let text = user_message_text(item);
-            if text.is_empty() {
+            let candidates = local_store::candidate_identities_for_user_item(item);
+            if candidates.is_empty() {
                 continue;
             }
             let sent = item["sentAtMs"]
@@ -791,10 +791,12 @@ pub(super) fn match_saved_turn(
                 sent.max(anchor_start).saturating_add(30_000)
             };
             if let Some(idx) = parsed_turns.iter().rposition(|pt| {
-                parsed_turn_user_text(pt).as_deref() == Some(text.as_str()) && {
-                    let ts = turn_start_ms(pt);
-                    ts > 0 && ts >= win_start && ts <= win_end
-                }
+                local_store::parsed_turn_input_fingerprint(pt)
+                    .is_some_and(|fp| candidates.iter().any(|c| c.fingerprint == fp))
+                    && {
+                        let ts = turn_start_ms(pt);
+                        ts > 0 && ts >= win_start && ts <= win_end
+                    }
             }) {
                 return Some(idx);
             }
@@ -876,7 +878,8 @@ pub(super) fn match_usage_turns<T: std::borrow::Borrow<Value>>(
     parsed_turns: &[Value],
     include_empty_native: bool,
 ) -> BTreeMap<usize, Vec<usize>> {
-    let mut inputs: HashMap<String, Vec<(u64, usize)>> = HashMap::new();
+    let mut inputs: HashMap<String, Vec<(u64, usize, usize)>> = HashMap::new();
+    let mut slot_used: Vec<bool> = Vec::new();
     for (index, turn_item) in saved_turns.iter().enumerate() {
         let turn = turn_item.borrow();
         if is_inherited_turn(turn) {
@@ -896,47 +899,40 @@ pub(super) fn match_usage_turns<T: std::borrow::Borrow<Value>>(
             if at == 0 {
                 continue;
             }
-            let text = user_message_text(item);
-            // 原生 created_at 精度为秒；同秒相同文本若对应多个轮次则保持未知，不串用。
-            inputs
-                .entry(elves_core::sha256_hex(&text))
-                .or_default()
-                .push((at / 1000 * 1000, index));
+            let identities = local_store::candidate_identities_for_user_item(item);
+            if identities.is_empty() {
+                continue;
+            }
+            let slot_id = slot_used.len();
+            slot_used.push(false);
+            let at_sec = at / 1000 * 1000;
+            // 原生 created_at 精度为秒；同秒相同指纹若对应多个轮次则保持未知，不串用。
+            // 同一消息的主身份与剥离回退文件路径后的纯净身份共享同一 slot_id，命中任一即同步标占。
+            for id in identities {
+                inputs
+                    .entry(id.fingerprint)
+                    .or_default()
+                    .push((at_sec, index, slot_id));
+            }
         }
     }
-    // 为每个同指纹托管输入槽位记录占用标记，实现保序分配：
+    // 为每个托管用户消息槽位记录占用标记，实现保序分配：
     // 1) 优先未占用正向槽（*start <= at 且延迟 <= 2 分钟、不越过下一有效轮）；
     // 2) 否则优先未占用负向槽（at < *start 且 <= 10 秒 WSL 滞后、不早于前序有效轮、不越过下一有效轮）；
     // 3) 兜底已占用正向槽（仅当不落入任何未占用后继同文槽的 10 秒负向容差时），兼顾单轮重复输入与 WSL 连续同文不串账。
-    let mut used_slots: HashMap<String, Vec<bool>> = inputs
-        .iter()
-        .map(|(fp, list)| (fp.clone(), vec![false; list.len()]))
-        .collect();
     let mut matched: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (native_index, native) in parsed_turns.iter().enumerate() {
         let at = native["turnStartedAtMs"].as_u64().unwrap_or(0);
         if at == 0 {
             continue;
         }
-        // 统计缓存只保留输入指纹，完整历史读取仍使用原生正文；不在 2 秒热路径长期复制用户消息。
-        let fingerprint = TurnRef::new(native)
-            .metrics_user_hash()
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
-                let text = native["items"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find(|i| i["type"] == "userMessage")
-                    .and_then(|i| i["content"].as_array())
-                    .map(|parts| elves_core::join_json_text_parts(parts))
-                    .unwrap_or_default();
-                elves_core::sha256_hex(text.trim())
-            });
+        // 统计缓存只保留规范输入指纹（含多模态媒体计数），完整历史读取仍使用原生正文；不在 2 秒热路径长期复制用户消息。
+        let Some(fingerprint) = local_store::parsed_turn_input_fingerprint(native) else {
+            continue;
+        };
         let Some(candidates) = inputs.get(&fingerprint) else {
             continue;
         };
-        let used = used_slots.get_mut(&fingerprint).unwrap();
 
         // 查找托管轮次的前序/后继有效起始秒（跳过 turnStartedAtMs == 0 的缺时间戳轮次，避免误封杀前序轮）。
         let forward_ok = |start: u64, index: usize| -> bool {
@@ -956,23 +952,26 @@ pub(super) fn match_usage_turns<T: std::borrow::Borrow<Value>>(
 
         let chosen_start = candidates
             .iter()
-            .enumerate()
-            .filter(|(slot, (start, index))| !used[*slot] && forward_ok(*start, *index))
-            .map(|(_, (start, _))| *start)
+            .filter(|(start, index, slot_id)| {
+                !slot_used.get(*slot_id).copied().unwrap_or(true) && forward_ok(*start, *index)
+            })
+            .map(|(start, _, _)| *start)
             .max()
             .or_else(|| {
                 candidates
                     .iter()
-                    .enumerate()
-                    .filter(|(slot, (start, index))| !used[*slot] && backward_ok(*start, *index))
-                    .map(|(_, (start, _))| *start)
+                    .filter(|(start, index, slot_id)| {
+                        !slot_used.get(*slot_id).copied().unwrap_or(true)
+                            && backward_ok(*start, *index)
+                    })
+                    .map(|(start, _, _)| *start)
                     .min()
             })
             .or_else(|| {
                 candidates
                     .iter()
-                    .filter(|(start, index)| forward_ok(*start, *index))
-                    .map(|(start, _)| *start)
+                    .filter(|(start, index, _)| forward_ok(*start, *index))
+                    .map(|(start, _, _)| *start)
                     .max()
             });
         let Some(chosen_start) = chosen_start else {
@@ -980,24 +979,22 @@ pub(super) fn match_usage_turns<T: std::borrow::Borrow<Value>>(
         };
         let owners: HashSet<_> = candidates
             .iter()
-            .filter(|(start, _)| *start == chosen_start)
-            .map(|(_, index)| *index)
+            .filter(|(start, _, _)| *start == chosen_start)
+            .map(|(_, index, _)| *index)
             .collect();
-        if owners.len() == 1 {
+        if owners.len() == 1
+            && let Some(&owner_idx) = owners.iter().next()
+        {
             // 无论是否导出空用量原生轮，统一标记其占用的托管输入槽位，
             // 确保 sync_turn_usage_from_transcript 与 reconciled_session_usage 的保序归属完全一致。
-            if let Some(slot) = candidates
-                .iter()
-                .enumerate()
-                .position(|(slot, (start, _))| *start == chosen_start && !used[slot])
+            if let Some((_, _, slot_id)) = candidates.iter().find(|(start, _, slot_id)| {
+                *start == chosen_start && !slot_used.get(*slot_id).copied().unwrap_or(true)
+            }) && let Some(flag) = slot_used.get_mut(*slot_id)
             {
-                used[slot] = true;
+                *flag = true;
             }
             if include_empty_native || TurnRef::new(native).has_acp_usage() {
-                matched
-                    .entry(*owners.iter().next().unwrap())
-                    .or_default()
-                    .push(native_index);
+                matched.entry(owner_idx).or_default().push(native_index);
             }
         }
     }
@@ -1283,34 +1280,40 @@ pub(super) fn sync_turn_question_answers_from_transcript<T: crate::turn_cache::T
     saved_turns: &mut [T],
     parsed_turns: &[Value],
 ) {
-    let turn_user_text = |turn: &Value| -> String {
-        turn["items"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|i| i["type"] == "userMessage")
-            .and_then(|i| i["content"].as_array())
-            .map(|parts| elves_core::join_json_text_parts(parts).trim().to_owned())
-            .unwrap_or_default()
-    };
     let mut parsed_cursor = 0usize;
     for saved_slot in saved_turns.iter_mut() {
-        let saved_user = turn_user_text(saved_slot.as_value());
-        if saved_user.is_empty() {
+        if is_inherited_turn(saved_slot.as_value()) {
             continue;
         }
-        let Some(offset) = parsed_turns[parsed_cursor..]
-            .iter()
-            .position(|pt| turn_user_text(pt) == saved_user)
-        else {
-            continue;
-        };
-        let parsed = &parsed_turns[parsed_cursor + offset];
-        parsed_cursor += offset + 1;
-        let native_answers: Vec<(Vec<String>, Value)> = parsed["items"]
+        let user_candidate_groups: Vec<Vec<local_store::TurnInputIdentity>> = saved_slot.as_value()
+            ["items"]
             .as_array()
             .into_iter()
             .flatten()
+            .filter(|i| i["type"] == "userMessage")
+            .map(local_store::candidate_identities_for_user_item)
+            .filter(|group| !group.is_empty())
+            .collect();
+        if user_candidate_groups.is_empty() {
+            continue;
+        }
+        let mut matched_native_indices = Vec::new();
+        for candidates in &user_candidate_groups {
+            if let Some(offset) = parsed_turns[parsed_cursor..].iter().position(|pt| {
+                local_store::parsed_turn_input_fingerprint(pt)
+                    .is_some_and(|fp| candidates.iter().any(|c| c.fingerprint == fp))
+            }) {
+                let matched_idx = parsed_cursor + offset;
+                matched_native_indices.push(matched_idx);
+                parsed_cursor = matched_idx + 1;
+            }
+        }
+        if matched_native_indices.is_empty() {
+            continue;
+        }
+        let native_answers: Vec<(Vec<String>, Value)> = matched_native_indices
+            .into_iter()
+            .flat_map(|idx| parsed_turns[idx]["items"].as_array().into_iter().flatten())
             .filter(|item| is_agy_ask_question_item(item) && has_question_answers_array(item))
             .filter_map(|item| {
                 let answers = item["questionAnswers"].as_array()?;
@@ -1411,5 +1414,127 @@ mod tests {
         assert!(decorated.get("_agySpawnAccepted").is_none());
         assert!(decorated.get("_agySpawnCompletedAtMs").is_none());
         assert_eq!(decorated["result"]["_meta"]["version"], 1);
+    }
+
+    #[test]
+    fn pure_media_turns_match_usage_rewind_and_project_public_capsules() {
+        let raw = [
+            json!({
+                "step_index": 10,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-12-22T07:20:00Z",
+                "content": "<USER_REQUEST>\n</USER_REQUEST>",
+                "media": [{ "mime_type": "image/png", "uri": "file:///brain/d0f28a59/.user_uploaded/shot1.png" }]
+            }),
+            json!({
+                "step_index": 11,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-22T07:20:03Z",
+                "model": "gemini-helium-xhigh",
+                "input_tokens": 1200,
+                "cache_read_tokens": 0,
+                "output_tokens": 300,
+                "content": "截图1分析完毕"
+            }),
+            json!({
+                "step_index": 15,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-12-22T07:20:20Z",
+                "content": "<USER_REQUEST>\n</USER_REQUEST>",
+                "media": [
+                    { "mime_type": "image/png", "uri": "file:///brain/d0f28a59/.user_uploaded/shot2.png" },
+                    { "mime_type": "application/pdf", "uri": "file:///brain/d0f28a59/.user_uploaded/spec.pdf" }
+                ]
+            }),
+            json!({
+                "step_index": 16,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-22T07:20:25Z",
+                "model": "gemini-helium-xhigh",
+                "input_tokens": 2000,
+                "cache_read_tokens": 1200,
+                "output_tokens": 500,
+                "content": "截图2与文档分析完毕"
+            }),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+
+        let parsed = local_store::parse_transcript_jsonl(&raw, "d0f28a59");
+        assert_eq!(parsed.turns.len(), 2);
+
+        // 校验纯媒体外部轮在公开清洗后仍保有 externalAcpMedia mention，不再变成 content: [] 空壳。
+        let mut displayed = parsed.turns[0].clone();
+        super::super::test_project_displayed_turn(
+            "antigravity-d0f28a59",
+            "d0f28a59",
+            &mut displayed,
+        );
+        let content = displayed["items"][0]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 1);
+        assert_eq!(content[0]["type"], "mention");
+        assert_eq!(content[0]["name"], "shot1.png");
+        assert_eq!(content[0]["externalAcpMedia"], true);
+
+        // 校验托管纯单图与纯双媒体轮按复合指纹精准对账，互不碰撞，且支持按内容匹配（用于外部 /rewind 淘汰与分叉步号回填）。
+        let t1_ms = chrono::DateTime::parse_from_rfc3339("2026-12-22T07:20:00Z")
+            .unwrap()
+            .timestamp_millis() as u64;
+        let t2_ms = chrono::DateTime::parse_from_rfc3339("2026-12-22T07:20:20Z")
+            .unwrap()
+            .timestamp_millis() as u64;
+        let mut managed = vec![
+            json!({
+                "id": "agy-turn-1",
+                "status": "completed",
+                "turnStartedAtMs": t1_ms,
+                "turnCompletedAtMs": t1_ms + 4000,
+                "items": [{
+                    "id": "agy-turn-1-user",
+                    "type": "userMessage",
+                    "sentAtMs": t1_ms,
+                    "content": [{ "type": "localImage", "path": "C:/staged/shot1.png" }]
+                }]
+            }),
+            json!({
+                "id": "agy-turn-2",
+                "status": "completed",
+                "turnStartedAtMs": t2_ms,
+                "turnCompletedAtMs": t2_ms + 6000,
+                "items": [{
+                    "id": "agy-turn-2-user",
+                    "type": "userMessage",
+                    "sentAtMs": t2_ms,
+                    "content": [
+                        { "type": "localImage", "path": "C:/staged/shot2.png" },
+                        { "type": "mention", "kind": "file", "name": "spec.pdf", "path": "C:/staged/spec.pdf", "acpMedia": true }
+                    ]
+                }]
+            }),
+        ];
+        sync_turn_usage_from_transcript(&mut managed, &parsed.turns);
+        sync_turn_fork_message_ids_from_transcript(&mut managed, &parsed.turns);
+        assert_eq!(managed[0]["_acpUsage"]["totalTokens"], 1500);
+        assert_eq!(managed[1]["_acpUsage"]["totalTokens"], 3700);
+        assert_eq!(managed[0]["_agyForkMessageId"], "step-11");
+        assert_eq!(managed[1]["_agyForkMessageId"], "step-16");
+        assert_eq!(
+            match_saved_turn_by_content(&managed[0], &parsed.turns),
+            Some(0)
+        );
+        assert_eq!(
+            match_saved_turn_by_content(&managed[1], &parsed.turns),
+            Some(1)
+        );
     }
 }

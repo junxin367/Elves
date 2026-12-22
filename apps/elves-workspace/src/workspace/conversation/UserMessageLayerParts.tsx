@@ -333,7 +333,7 @@ export function collectUserFileCapsules(item: ExtendedTranscriptItem, explicitTh
   for (const att of item.attachments ?? []) {
     if (att.kind !== "file" && att.kind !== "folder") continue;
     rawCandidates.push({
-      path: att.path || att.name,
+      path: att.path ?? "",
       name: att.name || (att.path ? att.path.split(/[\\/]/).at(-1) || att.path : "文件"),
       isDir: att.kind === "folder",
       isUploadAttachment: true,
@@ -384,13 +384,13 @@ export function UserFileAttachmentsStrip({
         const content = (
           <>
             {/* 对齐 6072e9be6 conversation.css:853：已发送文件胶囊图标固定 16px；用户要求（2026-12-22）：取消 "..." 改为 12px → 35% 尾部渐隐。 */}
-            <FileIcon path={entry.path} folder={entry.isDir} size={16} />
+            <FileIcon path={entry.path || entry.name} folder={entry.isDir} size={16} />
             <span className="user-file-attachment-label min-w-0 overflow-hidden whitespace-nowrap">{entry.name}</span>
           </>
         );
         const pillClass =
           "message-file-attachment elves-focus-ring inline-flex min-h-8 max-w-[min(100%,200px)] max-[760px]:max-w-[168px] flex-none items-center gap-1.5 rounded-[16px] border border-line bg-[color-mix(in_srgb,var(--text)_6%,var(--side))] px-2.5 py-[5px] text-[0.85714rem] leading-[20px] text-fg select-none [-webkit-user-select:none]";
-        if (onOpenFileLink && !entry.isDir) {
+        if (onOpenFileLink && !entry.isDir && entry.path) {
           return (
             <button
               key={entry.key}
@@ -407,7 +407,7 @@ export function UserFileAttachmentsStrip({
           );
         }
         return (
-          <span key={entry.key} data-role="user-file-capsule" data-file-path={entry.path} aria-label={accessibleLabel} className={pillClass}>
+          <span key={entry.key} data-role="user-file-capsule" data-file-path={entry.path || undefined} aria-label={accessibleLabel} className={pillClass}>
             {content}
           </span>
         );

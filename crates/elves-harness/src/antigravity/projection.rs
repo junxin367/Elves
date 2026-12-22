@@ -830,13 +830,21 @@ pub(crate) fn build_user_message_content(
         .flatten()
     {
         if let Some(file_name) = entry["fileName"].as_str().filter(|s| !s.is_empty()) {
-            content.push(json!({
+            let mut mention = json!({
                 "type": "mention",
                 "kind": "file",
                 "name": file_name,
                 "path": "",
                 "externalAcpMedia": true,
-            }));
+            });
+            if let Some(mime) = entry["mimeType"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                mention["mime"] = json!(mime);
+            }
+            content.push(mention);
         }
     }
     content

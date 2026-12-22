@@ -67,29 +67,28 @@ impl Origin {
             self.last_model = None;
             self.pending_model = None;
         }
-        // 新用户输入开启下一轮，不能用跨轮等待时间计算上一轮的压缩耗时。
+        // 新用户输入开启下一轮，不能用跨轮等待时间计算上一轮的压缩耗时；
+        // 无文本且无媒体的空输入帧保持当前轮次归属与待结算检查点状态不断裂。
         if row["type"] == "USER_INPUT" || row["source"] == "USER" {
-            self.last_model = None;
-            self.pending_model = None;
-            self.pending_duration = None;
-            let raw_text = super::local_store::extract_user_request_text(
-                row["content"].as_str().unwrap_or(""),
-            );
-            // AGY 侧边首条非斜杠消息落盘时带有 `<side_conversation_boundary>` 物理分界前缀，
-            // 须先剥离再算 `user_hash`，避免托管轮次（存干净原文）与检查点归属哈希失配。
-            let text = super::sides::strip_side_boundary_prefix(&raw_text)
-                .map(str::trim)
-                .unwrap_or(raw_text.as_str());
-            self.manual = text == "/compact";
-            if !self.manual {
-                self.owner = row["step_index"]
-                    .as_u64()
-                    .filter(|_| !text.is_empty())
-                    .map(|step| NativeAnchor {
+            match super::local_store::classify_native_user_entry(row) {
+                super::local_store::NativeUserClassification::IgnoredEmpty => return None,
+                super::local_store::NativeUserClassification::ManualCompact => {
+                    self.last_model = None;
+                    self.pending_model = None;
+                    self.pending_duration = None;
+                    self.manual = true;
+                }
+                super::local_store::NativeUserClassification::TurnInput { identity, .. } => {
+                    self.last_model = None;
+                    self.pending_model = None;
+                    self.pending_duration = None;
+                    self.manual = false;
+                    self.owner = row["step_index"].as_u64().map(|step| NativeAnchor {
                         step,
                         at: elves_core::rfc3339_field_ms(row, "created_at").unwrap_or(0),
-                        user_hash: Some(elves_core::sha256_hex(text)),
+                        user_hash: Some(identity.fingerprint),
                     });
+                }
             }
             return None;
         }
@@ -333,14 +332,9 @@ impl Checkpoint {
             if at / 1000 > self.owner.at / 1000 || local && at / 1000 != self.owner.at / 1000 {
                 return false;
             }
-            let text = i["content"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|p| p["text"].as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            elves_core::sha256_hex(text.trim()) == *fingerprint
+            super::local_store::candidate_identities_for_user_item(i)
+                .iter()
+                .any(|c| c.fingerprint == *fingerprint)
         })
     }
 }

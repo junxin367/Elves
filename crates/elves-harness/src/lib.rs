@@ -628,6 +628,38 @@ impl HarnessController {
                 item["fileAttachments"] = Value::Array(historical);
             }
         }
+        let external_media_chips: Vec<Value> = item["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|part| part["type"] == "mention" && part["externalAcpMedia"] == true)
+            .filter_map(|part| {
+                let name = part["name"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?;
+                let mut chip = json!({
+                    "kind": part["kind"].as_str().unwrap_or("file"),
+                    "name": name,
+                    "path": "",
+                });
+                if let Some(mime) = part["mime"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    chip["mime"] = json!(mime);
+                }
+                Some(chip)
+            })
+            .collect();
+        if !external_media_chips.is_empty() {
+            if let Some(existing) = item["fileAttachments"].as_array_mut() {
+                existing.extend(external_media_chips);
+            } else {
+                item["fileAttachments"] = Value::Array(external_media_chips);
+            }
+        }
         for content in item["content"].as_array_mut().into_iter().flatten() {
             if content["type"] != "mention" || content["kind"].is_string() {
                 continue;

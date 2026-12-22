@@ -49,8 +49,13 @@ pub(crate) fn collect_transcript_branches(text: &str) -> TranscriptBranches {
             rows.push(None);
             continue;
         };
-        if entry["type"].as_str() == Some("USER_INPUT")
+        if (entry["type"].as_str() == Some("USER_INPUT")
+            || entry["source"].as_str() == Some("USER"))
             && let Some(step) = entry["step_index"].as_u64()
+            && !matches!(
+                classify_native_user_entry(&entry),
+                NativeUserClassification::IgnoredEmpty
+            )
             && let Some(cut_idx) = rows.iter().position(|row| {
                 row.as_ref()
                     .and_then(|(_, e)| e["step_index"].as_u64())
@@ -285,7 +290,13 @@ impl<'a> TranscriptRowParser<'a> {
         {
             self.usage_complete = false;
         }
-        if (entry_type == "USER_INPUT" || source == "USER") && entry["step_index"].is_u64() {
+        if (entry_type == "USER_INPUT" || source == "USER")
+            && entry["step_index"].is_u64()
+            && matches!(
+                classify_native_user_entry(&entry),
+                NativeUserClassification::TurnInput { .. }
+            )
+        {
             self.usage_inputs.insert(step_index, ts_ms);
         }
         if entry_type == "PLANNER_RESPONSE"
@@ -346,8 +357,7 @@ impl<'a> TranscriptRowParser<'a> {
                 true
             }
             _ if source == "USER" => {
-                self.handle_fallback_user_source(&entry, step_index, ts_ms, entry_status);
-                true
+                self.handle_user_input(&entry, step_index, ts_ms, entry_status)
             }
             _ => true,
         };
@@ -389,38 +399,14 @@ impl<'a> TranscriptRowParser<'a> {
         entry_status: &str,
     ) -> bool {
         self.pending_tool_batch = None;
-        let raw_content = entry["content"].as_str().unwrap_or("");
-        let user_text = extract_user_request_text(raw_content);
-        // 提取外部本地转录用户消息自带的 media 元数据（`.user_uploaded/<file>`），供编辑重发时安全保留或 Fail-Closed 拦截静默丢图。
-        let marker = format!("/brain/{}/.user_uploaded/", self.native_id);
-        let external_media: Vec<Value> = entry["media"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|item| {
-                let mime = item["mime_type"].as_str().unwrap_or("").trim();
-                let uri = item["uri"].as_str().unwrap_or("").replace('\\', "/");
-                let file_name = uri
-                    .split_once(&marker)
-                    .map(|(_, rest)| rest.trim())
-                    .filter(|rest| {
-                        !rest.is_empty()
-                            && !rest.contains('/')
-                            && !rest.contains('\\')
-                            && !matches!(*rest, "." | "..")
-                    })
-                    .unwrap_or("");
-                json!({
-                    "mimeType": mime,
-                    "fileName": file_name,
-                })
-            })
-            .collect();
-        // 原生 /compact 会记录一条仅含 `/compact` 的 USER_INPUT 与紧随的 CHECKPOINT；
-        // 重读本地轨迹时不将控制命令伪装成普通用户消息泡。
-        if (user_text.is_empty() && external_media.is_empty()) || user_text.trim() == "/compact" {
+        let NativeUserClassification::TurnInput {
+            raw_user_text: user_text,
+            identity,
+        } = classify_native_user_entry(entry)
+        else {
             return false;
-        }
+        };
+        let external_media = extract_native_external_media(entry, self.native_id);
         let mut content = Vec::new();
         if !user_text.is_empty() {
             content.push(json!({ "type": "text", "text": user_text }));
@@ -435,6 +421,7 @@ impl<'a> TranscriptRowParser<'a> {
         }
         if !external_media.is_empty() {
             ItemMut::new(&mut user_item).set_agy_external_media(json!(external_media));
+            ensure_external_media_content_mentions(&mut user_item);
         }
         if ts_ms > 0 {
             user_item["sentAtMs"] = json!(ts_ms);
@@ -453,9 +440,11 @@ impl<'a> TranscriptRowParser<'a> {
             "turnCompletedAtMs": ts_ms,
             "items": [user_item],
         });
-        TurnMut::new(&mut turn).set_native_request_timestamps(true);
+        let mut turn_mut = TurnMut::new(&mut turn);
+        turn_mut.set_native_request_timestamps(true);
+        turn_mut.set_metrics_user_hash(identity.fingerprint);
         if let Some(real_step) = entry["step_index"].as_u64() {
-            TurnMut::new(&mut turn).set_agy_fork_message_id(format!("step-{real_step}"));
+            turn_mut.set_agy_fork_message_id(format!("step-{real_step}"));
         }
         self.turns.push(turn);
         true
@@ -808,25 +797,6 @@ impl<'a> TranscriptRowParser<'a> {
         }
     }
 
-    fn handle_fallback_user_source(
-        &mut self,
-        entry: &Value,
-        step_index: u64,
-        ts_ms: u64,
-        entry_status: &str,
-    ) {
-        self.pending_tool_batch = None;
-        let user_text = extract_user_request_text(entry["content"].as_str().unwrap_or(""));
-        if !user_text.is_empty() {
-            let status = if is_canceled_step_status(entry_status) {
-                "interrupted"
-            } else {
-                "completed"
-            };
-            push_single_user_turn(&mut self.turns, step_index, ts_ms, status, &user_text);
-        }
-    }
-
     /// 汇总各轮次与全局 Token 用量、上下文窗口兜底与后台任务等待状态，输出 `LocalTranscript`。
     fn finish(mut self) -> LocalTranscript {
         let mut groups: BTreeMap<usize, Vec<Value>> = BTreeMap::new();
@@ -966,13 +936,18 @@ pub(crate) fn extract_user_request_text(raw: &str) -> String {
             .unwrap_or(after);
         return body.trim().to_owned();
     }
-    let without_meta = raw
-        .split("<ADDITIONAL_METADATA>")
-        .next()
-        .unwrap_or(raw)
-        .split("<USER_SETTINGS>")
-        .next()
-        .unwrap_or(raw);
+    let mut without_meta = raw;
+    for marker in [
+        "<ADDITIONAL_METADATA>",
+        "<USER_SETTINGS>",
+        "The following is an <EPHEMERAL_MESSAGE>",
+        "The following is a <EPHEMERAL_MESSAGE>",
+        "<EPHEMERAL_MESSAGE>",
+        "The following is a <SYSTEM_MESSAGE>",
+        "<SYSTEM_MESSAGE>",
+    ] {
+        without_meta = without_meta.split(marker).next().unwrap_or(without_meta);
+    }
     without_meta.trim().to_owned()
 }
 
