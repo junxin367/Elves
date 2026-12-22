@@ -2289,8 +2289,8 @@ test("PKG-S1-READER-01：React #185 同代次重置幂等、Cargo.lock Shiki 增
   );
   assert.match(
     tabBarSrc,
-    /role="tablist"\s+aria-label="工作区标签页"[\s\S]*?workspace-reader-tabs[^"]*items-stretch/,
-    "UIP-0311：tablist aria-label 须为「工作区标签页」且 items-stretch",
+    /role="tablist"\s+aria-label="工作区标签页"[\s\S]*?workspace-reader-tabs[^"]*items-center/,
+    "UIP-0311：tablist aria-label 须为「工作区标签页」且配合悬浮圆角标签垂直居中（items-center）",
   );
   assert.match(
     tabBarSrc,
@@ -2328,20 +2328,27 @@ test("PKG-S2-TABS-01：标签栏新标签图标/配色、新建与关闭按钮�
     "UIP-0046 / UIP-0314：新建标签「+」按钮 aria-label 与 title 须均为「新建标签页」",
   );
   assert.doesNotMatch(tabBarSrc, /workspace-reader-new-tab[^"]*mb-\[3px\]/, "UIP-0041 / UIP-0313：新建标签「+」按钮须移除 mb-[3px] 使垂直坐标与显隐开关齐平");
-  // 用户要求（2026-12-22）：方案 A 贴底无缝融合，仅调整形状与贴底对齐，不改动颜色/透明度/hover/selected 逻辑
+  // 用户要求（2026-12-22）：右侧标签调整为悬浮圆角标签（34px 高、10px 四角全圆角闭合），在 52px 顶栏内垂直居中不压底线
   assert.match(
     tabBarSrc,
-    /workspace-reader-toolbar flex min-h-\[52px\] min-w-0 shrink-0 items-end gap-\[3px\] border-b border-line bg-\[color-mix\(in_srgb,var\(--bg\)_72%,transparent\)\] pt-\[10px\] pr-\[24px\] pb-0 pl-\[6px\]/,
-    "方案 A：标签栏须维持 52px 高与 72% 背景透明度，改为 items-end + pt-[10px] pb-0 贴底",
+    /workspace-reader-toolbar flex min-h-\[52px\] min-w-0 shrink-0 items-center gap-\[4px\] border-b border-line bg-\[color-mix\(in_srgb,var\(--bg\)_72%,transparent\)\] py-0 pr-\[24px\] pl-\[8px\]/,
+    "悬浮圆角标签：标签栏须维持 52px 高与 72% 背景透明度，使用 items-center + py-0 pl-[8px] gap-[4px]",
   );
-  assert.match(tabBarSrc, /workspace-reader-tabs relative z-\[1\] mb-\[-1px\][^"]*items-stretch/, "方案 A：tablist 须以 mb-[-1px] 压住顶栏 1px 底线");
   assert.match(
     tabBarSrc,
-    /workspace-reader-tab group relative flex[^"]*rounded-t-\[10px\] rounded-b-none border border-b-0 pb-\[1px\]/,
-    "方案 A：标签须为顶部 10px 圆角、底边平直去底框（border-b-0）",
+    /workspace-reader-tabs flex min-w-0 flex-\[0_1_auto\] items-center gap-\[4px\]/,
+    "悬浮圆角标签：tablist 须去除 mb-[-1px] 压线偏移并使用 items-center gap-[4px]",
   );
-  assert.match(tabBarSrc, /workspace-reader-new-tab[^"]*mb-\[9\.5px\]/, "方案 A：+ 按钮须保持 top=9.5px 与显隐开关齐平");
-  assert.match(tabBarSrc, /workspace-reader-toggle[^"]*ms-auto mb-\[9\.5px\]/, "方案 A：显隐开关须保持 top=9.5px 贴右 24px");
+  assert.doesNotMatch(tabBarSrc, /workspace-reader-tabs[^"]*mb-\[-1px\]/, "悬浮圆角标签：tablist 不得再压住顶栏底线");
+  assert.match(
+    tabBarSrc,
+    /workspace-reader-tab group relative flex h-\[34px\] min-w-\[100px\] max-w-\[220px\] flex-\[0_1_auto\] items-center rounded-\[10px\] border transition-/,
+    "悬浮圆角标签：标签须为 34px 高、四角 10px 圆角且四边闭合",
+  );
+  assert.doesNotMatch(tabBarSrc, /workspace-reader-tab[^"]*border-b-0/, "悬浮圆角标签：标签不得去掉底边框");
+  assert.match(tabBarSrc, /workspace-reader-tab-select[^"]*flex h-full min-w-0/, "悬浮圆角标签：标签内按钮须 h-full 随 34px 外框垂直居中");
+  assert.doesNotMatch(tabBarSrc, /workspace-reader-new-tab[^"]*mb-\[9\.5px\]/, "悬浮圆角标签：+ 按钮由顶栏 items-center 自动居中（top=9.5px）");
+  assert.doesNotMatch(tabBarSrc, /workspace-reader-toggle[^"]*mb-\[9\.5px\]/, "悬浮圆角标签：显隐开关由顶栏 items-center 自动居中（top=9.5px）");
 
   // UIP-0042 / UIP-0043 / UIP-0044 / UIP-0045 / UIP-0047：关闭按钮边距、容器与 tablist 无障碍名称；标签及关闭按钮的提示行为由 workspace-tabs DOM 用例覆盖。
   assert.match(tabBarSrc, /workspace-reader-tab-close[^"]*mr-\[3px\]/, "UIP-0042：标签关闭按钮须保持 mr-[3px]");

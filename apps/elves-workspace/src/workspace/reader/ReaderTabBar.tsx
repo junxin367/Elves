@@ -284,9 +284,9 @@ function ReaderTabItem({
         }
       }}
       className={cn(
-        // 用户要求（2026-12-22）：采用方案 A 贴底无缝融合，仅调整形状与贴底对齐消除底部空隙，不改动任何颜色/透明度/阴影/hover 逻辑；
-        // 顶部 10px 圆角、底边平直并去掉底边框（border-b-0），配合 tablist 的 mb-[-1px] 压住顶栏 1px 底线实现无缝衔接。
-        "workspace-reader-tab group relative flex min-w-[100px] max-w-[220px] flex-[0_1_auto] items-center rounded-t-[10px] rounded-b-none border border-b-0 pb-[1px] transition-[background-color,border-color,color,box-shadow] duration-150 ease-out",
+        // 用户要求（2026-12-22）：右侧标签改为四角闭合的悬浮圆角标签（34px 高、10px 圆角、四边 1px 描边），
+        // 在 52px 顶栏（内高 51px）内垂直居中（上下各留 8.5px 间隙，不再贴底压线）；颜色/透明度/阴影/hover 仍由 workspace-app.css 语义变量驱动。
+        "workspace-reader-tab group relative flex h-[34px] min-w-[100px] max-w-[220px] flex-[0_1_auto] items-center rounded-[10px] border transition-[background-color,border-color,color,box-shadow] duration-150 ease-out",
         isActive && "selected",
       )}
     >
@@ -301,7 +301,7 @@ function ReaderTabItem({
         tabIndex={isActive ? 0 : -1}
         onClick={() => onSelect(tab.id)}
         onKeyDown={event => onKeyDown(event, index, tab.id)}
-        className="workspace-reader-tab-select elves-focus-ring flex h-[40px] min-w-0 max-w-[185px] flex-1 cursor-pointer items-center gap-[6px] rounded-[7px] border-0 bg-transparent py-[5px] pr-[5px] pl-[9px] text-left text-[length:var(--control-font-size-sm,12px)] font-normal leading-[normal] text-inherit outline-none"
+        className="workspace-reader-tab-select elves-focus-ring flex h-full min-w-0 max-w-[185px] flex-1 cursor-pointer items-center gap-[6px] rounded-[7px] border-0 bg-transparent py-[5px] pr-[5px] pl-[9px] text-left text-[length:var(--control-font-size-sm,12px)] font-normal leading-[normal] text-inherit outline-none"
       >
         {renderTabLeadingIcon(tab, sideState)}
         <span className="min-w-0 flex-1 truncate">{displayTitle}</span>
@@ -329,9 +329,9 @@ function ReaderTabItem({
 
 /**
  * 右侧多标签工作区 52px 头栏（对齐 T-01~T-06 / 6072e9be6:layout.css:402-502 & session-tools.js）：
- * - 固定 52px 高，与主会话页头底边对齐，padding: 6px 24px 6px 6px，背景透明度与主会话页头完全对齐（无背景图 72% --bg；自定义背景图下由 workspace-app.css 切换为 36% --bg + 10px 毛玻璃）；
+ * - 固定 52px 高，与主会话页头底边对齐，padding: 0 24px 0 8px，背景透明度与主会话页头完全对齐（无背景图 72% --bg；自定义背景图下由 workspace-app.css 切换为 36% --bg + 10px 毛玻璃）；
  * - 顺序严格为：tablist → +（32×32，紧跟标签后）→ 唯一显隐开关（32×32，ms-auto 贴右 24px），无多余 files/changes/SideSessionMenu；
- * - 单标签 100px–220px、8px 8px 4px 4px 圆角，选中态与 hover 效果统一由 workspace-app.css 的 --reader-tab-* 语义变量驱动（全主题与背景图透明态自适应，无顶部蓝条、无竖线）；
+ * - 单标签 100px–220px、34px 高、四角 10px 圆角闭合悬浮（52px 顶栏内垂直居中，不压底线），选中态与 hover 效果统一由 workspace-app.css 的 --reader-tab-* 语义变量驱动（全主题与背景图透明态自适应，无顶部蓝条、无竖线）；
  * - 关闭钮 × 桌面态默认 invisible（含激活态也不常显），仅 hover / focus-visible / 无悬停设备显现；
  * - 右键菜单 112px 紧凑宽度、严格 4 项语义图标（无「关闭当前」、全部关闭非红字+顶分隔线），支持 ContextMenu / Shift+F10。
  */
@@ -524,20 +524,20 @@ export function ReaderTabBar({
       data-tauri-drag-region=""
       className={cn(
         // 52px 与主会话页头底边对齐；两处右内边距均为 24px、按钮 32px，确保右上角显隐开关坐标完全固定。
-        // 用户要求（2026-12-22）：方案 A 贴底对齐（pt-[10px] pb-0 items-end），标签高 42px（1px 上框 + 40px 内容 + 1px pb）并随 tablist mb-[-1px] 压线 1px；
+        // 用户要求（2026-12-22）：悬浮圆角标签在 52px 顶栏内垂直居中（items-center py-0 pl-[8px] gap-[4px]），不压顶栏底线；
         // 保持背景透明度逻辑完全不变（无背景图态 72% --bg；背景图态由 workspace-app.css 切换 36% --bg + 10px 毛玻璃）。
-        "workspace-reader-toolbar flex min-h-[52px] min-w-0 shrink-0 items-end gap-[3px] border-b border-line bg-[color-mix(in_srgb,var(--bg)_72%,transparent)] pt-[10px] pr-[24px] pb-0 pl-[6px] select-none",
+        "workspace-reader-toolbar flex min-h-[52px] min-w-0 shrink-0 items-center gap-[4px] border-b border-line bg-[color-mix(in_srgb,var(--bg)_72%,transparent)] py-0 pr-[24px] pl-[8px] select-none",
         toggleDetached && "workspace-reader-toolbar-toggle-detached",
       )}
     >
-      {/* 按 v0.1.3 基线还原（UIP-0045 / UIP-0311）：tablist 的 aria-label 为「工作区标签页」、align-items 为 stretch。 */}
+      {/* 按 v0.1.3 基线还原（UIP-0045 / UIP-0311）：tablist 的 aria-label 为「工作区标签页」，随悬浮圆角标签垂直居中（items-center）。 */}
       <div
         ref={tablistRef}
         role="tablist"
         aria-label="工作区标签页"
         onWheel={handleTablistWheel}
         onScroll={event => onScrollLeftChange(event.currentTarget.scrollLeft)}
-        className="workspace-reader-tabs relative z-[1] mb-[-1px] flex min-w-0 flex-[0_1_auto] items-stretch gap-[3px] overflow-x-auto overflow-y-hidden [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        className="workspace-reader-tabs flex min-w-0 flex-[0_1_auto] items-center gap-[4px] overflow-x-auto overflow-y-hidden [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
       >
         {tabs.map((tab, index) => (
           <ReaderTabItem
@@ -569,7 +569,7 @@ export function ReaderTabBar({
           title="新建标签页"
           onClick={onOpenLauncher}
           // 用户要求（2026-12-18，对齐 6072e9be6 tokens.css:142 & session-tools.js:68）：阅读器头栏「+」纯图标按钮悬停保持透明无灰底。
-          className="workspace-reader-new-tab elves-focus-ring mb-[9.5px] inline-grid h-8 w-8 shrink-0 cursor-pointer place-items-center rounded-[8px] border-0 bg-transparent p-0 text-fg-secondary hover:text-fg active:enabled:opacity-65"
+          className="workspace-reader-new-tab elves-focus-ring inline-grid h-8 w-8 shrink-0 cursor-pointer place-items-center rounded-[8px] border-0 bg-transparent p-0 text-fg-secondary hover:text-fg active:enabled:opacity-65"
         >
           <Icon name="plus" size={16} />
         </button>
@@ -586,7 +586,7 @@ export function ReaderTabBar({
           title="隐藏标签页"
           onClick={onHidePanel}
           // 用户要求（2026-12-18，对齐 6072e9be6 tokens.css:142 & session-tools.js:90）：阅读器显隐开关纯图标按钮悬停保持透明无灰底。
-          className="workspace-reader-toggle elves-focus-ring ms-auto mb-[9.5px] inline-grid h-8 w-8 shrink-0 cursor-pointer place-items-center rounded-[8px] border-0 bg-transparent p-0 text-fg active:enabled:opacity-65"
+          className="workspace-reader-toggle elves-focus-ring ms-auto inline-grid h-8 w-8 shrink-0 cursor-pointer place-items-center rounded-[8px] border-0 bg-transparent p-0 text-fg active:enabled:opacity-65"
         >
           <Icon name="readerToggleExpanded" size={18} />
         </button>
