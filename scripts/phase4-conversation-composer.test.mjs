@@ -17,7 +17,9 @@ const protocolGoalState = await importWorkspaceModule("apps/elves-workspace/src/
 
 const {
   ACTIVITY_CROSSFADE_MS,
+  ACTIVITY_DWELL_EPSILON_MS,
   ACTIVITY_DWELL_MS,
+  ACTIVITY_DWELL_TIMER_JITTER_MS,
   APPROVAL_DOCK_COLLAPSED_HEIGHT_PX,
   APPROVAL_DOCK_MOBILE_ACTION_HEIGHT_PX,
   COMPOSER_SEND_BUTTON_SIZE_PX,
@@ -84,12 +86,14 @@ const {
   rebindConversationPane,
   resolveActiveDockLayer,
   resolveActivityCrossfadeMs,
+  resolveActivityExitingTitleWidthPx,
   resolveApprovalDockCollapsedHeightPx,
   resolveCompactionBannerState,
   resolveComposerReasoningEffortOptions,
   resolveIntegrationToolName,
   resolvePaneCapabilities,
   sanitizeQuestionIntro,
+  shouldResetActivityDwellTimer,
   shouldShowOptimisticMessageInTranscript,
   shouldShowUserMessageNavRail,
   shouldSuppressReadReport,
@@ -235,6 +239,8 @@ test("shouldShowOptimisticMessageInTranscript：sending / guiding / queued / unk
 
 test("过程摘要流式平滑：420ms dwell 尾帧合并、320ms 空窗思考回退、180ms 淡换与 reducedMotion 归零", () => {
   assert.equal(ACTIVITY_DWELL_MS, 420);
+  assert.equal(ACTIVITY_DWELL_EPSILON_MS, 12);
+  assert.equal(ACTIVITY_DWELL_TIMER_JITTER_MS, 10);
   assert.equal(THINKING_FALLBACK_DELAY_MS, 320);
   assert.equal(ACTIVITY_CROSSFADE_MS, 180);
   assert.equal(resolveActivityCrossfadeMs(false), 180);
@@ -307,6 +313,28 @@ test("过程摘要流式平滑：420ms dwell 尾帧合并、320ms 空窗思考�
   const tApprovalPaused = computeActivityDisplayTransition({ current: tReason2.nextState, target: step2, nowMs: 3100, pausedForApproval: true });
   assert.equal(tApprovalPaused.waitMs, 0);
   assert.equal(tApprovalPaused.crossfadeMs, 0);
+
+  // 对齐 6072e9be6 activity.js:21,239：剩余停留 <=12ms 直接提交过渡；13ms 仍挂起等待
+  const tEpsWait = computeActivityDisplayTransition({ current: t0.nextState, target: step2, nowMs: 1407 });
+  assert.equal(tEpsWait.action, "schedule-wait");
+  assert.equal(tEpsWait.waitMs, 13);
+  const tEpsCommit = computeActivityDisplayTransition({ current: t0.nextState, target: step2, nowMs: 1408 });
+  assert.equal(tEpsCommit.action, "commit-crossfade");
+  assert.equal(tEpsCommit.waitMs, 0);
+  assert.equal(tEpsCommit.crossfadeMs, 180);
+  assert.equal(tEpsCommit.nextState.committed?.text, "正在修改文件");
+
+  // 对齐 6072e9be6 activity.js:249：定时器到期差值 <=10ms 复用原定时器，超过 10ms 或无在途定时器时重建
+  assert.equal(shouldResetActivityDwellTimer(false, 1420, 1420), true);
+  assert.equal(shouldResetActivityDwellTimer(true, 1420, 1430), false);
+  assert.equal(shouldResetActivityDwellTimer(true, 1420, 1410), false);
+  assert.equal(shouldResetActivityDwellTimer(true, 1420, 1431), true);
+
+  // 对齐 6072e9be6 activity.js:161-163：退场旧标题宽度在容器 >48px 时按 groupWidth - 40 封顶
+  assert.equal(resolveActivityExitingTitleWidthPx(0, 200), null);
+  assert.equal(resolveActivityExitingTitleWidthPx(120, 300), 120);
+  assert.equal(resolveActivityExitingTitleWidthPx(240, 200), 160);
+  assert.equal(resolveActivityExitingTitleWidthPx(120, 48), 120);
 });
 
 /* ---------- 6. 审批 / 提问三态停靠与叠层零增高 ---------- */

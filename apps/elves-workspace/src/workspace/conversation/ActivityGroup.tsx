@@ -27,8 +27,10 @@ import {
   type ActivitySmoothedDisplayOptions,
   type ExitingTitleGhost,
   nowTimestampMs,
+  resolveActivityExitingTitleWidthPx,
   resolveCommandGroupBlockRunning,
   resolveCommandGroupHistoryPresentation,
+  shouldResetActivityDwellTimer,
 } from "./activityStreamModel";
 import { ActivityFoldChevron, CommandGroupStateIcon, TOOL_PRESENTATION_ICON_MAP } from "./MessageItemViews";
 
@@ -56,6 +58,7 @@ function useActivitySmoothedDisplay({
   pausedForApproval,
   reducedMotion,
   titleMeasureRef,
+  groupRef,
 }: ActivitySmoothedDisplayOptions) {
   const [pageHidden, setPageHidden] = useState(() => (typeof document !== "undefined" ? document.hidden === true : false));
   const targetPresentation = useMemo(() => summarizeActivitySteps(steps, running, { preferActiveTool }), [steps, running, preferActiveTool]);
@@ -67,6 +70,7 @@ function useActivitySmoothedDisplay({
 
   const displayStateRef = useRef(displayState);
   const dwellTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingDueAtRef = useRef(0);
   const crossfadeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const crossfadeRafRef = useRef<number | null>(null);
 
@@ -81,6 +85,14 @@ function useActivitySmoothedDisplay({
     return () => document.removeEventListener("visibilitychange", handleVisibilityChange);
   }, []);
 
+  const clearDwellTimer = () => {
+    if (dwellTimerRef.current !== null) {
+      clearTimeout(dwellTimerRef.current);
+      dwellTimerRef.current = null;
+    }
+    pendingDueAtRef.current = 0;
+  };
+
   const clearCrossfadeTimers = () => {
     if (crossfadeTimerRef.current !== null) {
       clearTimeout(crossfadeTimerRef.current);
@@ -94,7 +106,7 @@ function useActivitySmoothedDisplay({
 
   useEffect(
     () => () => {
-      if (dwellTimerRef.current !== null) clearTimeout(dwellTimerRef.current);
+      clearDwellTimer();
       displayStateRef.current = activityGroupCacheApi.flushOnUnmount(groupId, blockId, displayStateRef.current, nowTimestampMs());
       clearCrossfadeTimers();
     },
@@ -109,9 +121,11 @@ function useActivitySmoothedDisplay({
         setEnteringActive(false);
         return;
       }
-      const measuredWidth = titleMeasureRef.current ? Math.ceil(titleMeasureRef.current.getBoundingClientRect().width) : null;
+      const rawWidth = titleMeasureRef.current ? titleMeasureRef.current.getBoundingClientRect().width : 0;
+      const groupWidth = groupRef?.current ? groupRef.current.getBoundingClientRect().width : 0;
+      const widthPx = resolveActivityExitingTitleWidthPx(rawWidth, groupWidth);
       // 首帧以 opacity-100（fading: false）挂载离场幽灵节点，下一动画帧切至 opacity-0，确保真实触发 ACTIVITY_EXIT_MS 交叉淡出
-      setExitingGhost({ text: prevText, widthPx: measuredWidth && measuredWidth > 0 ? measuredWidth : null, fading: false });
+      setExitingGhost({ text: prevText, widthPx, fading: false });
       setEnteringActive(true);
       const finishEnter = () => {
         crossfadeRafRef.current = null;
@@ -127,11 +141,6 @@ function useActivitySmoothedDisplay({
       }, Math.max(crossfadeMs, ACTIVITY_EXIT_MS) + 20);
     };
 
-    if (dwellTimerRef.current !== null) {
-      clearTimeout(dwellTimerRef.current);
-      dwellTimerRef.current = null;
-    }
-
     const prevCommittedText = displayStateRef.current.committed?.text;
     const transition = computeActivityDisplayTransition({
       current: displayStateRef.current,
@@ -145,6 +154,30 @@ function useActivitySmoothedDisplay({
 
     displayStateRef.current = transition.nextState;
     activityGroupCacheApi.persistCommandState(groupId, blockId, transition.nextState);
+
+    if (transition.action === "schedule-wait" && transition.waitMs > 0) {
+      // 对齐 6072e9be6 activity.js:249：到期差值 <=10ms 时复用原定时器做尾帧合并，避免高频重渲染重建定时器。
+      const desiredDueAt = transition.nextState.pendingDueAtMs;
+      if (shouldResetActivityDwellTimer(dwellTimerRef.current !== null, pendingDueAtRef.current, desiredDueAt)) {
+        clearDwellTimer();
+        pendingDueAtRef.current = desiredDueAt;
+        dwellTimerRef.current = setTimeout(() => {
+          dwellTimerRef.current = null;
+          pendingDueAtRef.current = 0;
+          const beforeFlushText = displayStateRef.current.committed?.text;
+          const flushed = flushPendingActivityTransition(displayStateRef.current, nowTimestampMs(), reducedMotion);
+          displayStateRef.current = flushed.nextState;
+          activityGroupCacheApi.persistCommandState(groupId, blockId, flushed.nextState);
+          setDisplayState(flushed.nextState);
+          if (flushed.action === "commit-crossfade") {
+            triggerCrossfade(beforeFlushText, flushed.crossfadeMs);
+          }
+        }, transition.waitMs);
+      }
+      return;
+    }
+
+    clearDwellTimer();
     setDisplayState(transition.nextState);
 
     if (transition.action === "commit-crossfade") {
@@ -155,23 +188,8 @@ function useActivitySmoothedDisplay({
       clearCrossfadeTimers();
       setExitingGhost(null);
       setEnteringActive(false);
-      return;
     }
-
-    if (transition.action === "schedule-wait" && transition.waitMs > 0) {
-      dwellTimerRef.current = setTimeout(() => {
-        dwellTimerRef.current = null;
-        const beforeFlushText = displayStateRef.current.committed?.text;
-        const flushed = flushPendingActivityTransition(displayStateRef.current, nowTimestampMs(), reducedMotion);
-        displayStateRef.current = flushed.nextState;
-        activityGroupCacheApi.persistCommandState(groupId, blockId, flushed.nextState);
-        setDisplayState(flushed.nextState);
-        if (flushed.action === "commit-crossfade") {
-          triggerCrossfade(beforeFlushText, flushed.crossfadeMs);
-        }
-      }, transition.waitMs);
-    }
-  }, [blockId, groupId, targetPresentation, reducedMotion, pageHidden, pausedForApproval, titleMeasureRef]);
+  }, [blockId, groupId, targetPresentation, reducedMotion, pageHidden, pausedForApproval, titleMeasureRef, groupRef]);
 
   return { committed: displayState.committed ?? targetPresentation, exitingGhost, enteringActive };
 }
@@ -213,6 +231,7 @@ function CommandGroupBlock({
   handlers,
 }: CommandGroupBlockProps) {
   const [open, setOpen] = useState(() => defaultOpen || readActivityGroupUiCache(groupId)?.openCommandGroups.has(blockId) === true);
+  const groupRef = useRef<HTMLDetailsElement | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
   const prevOpenRef = useRef(open);
   const titleMeasureRef = useRef<HTMLSpanElement | null>(null);
@@ -233,6 +252,7 @@ function CommandGroupBlock({
     pausedForApproval,
     reducedMotion,
     titleMeasureRef,
+    groupRef,
   });
   const {
     isHistoryOnly,
@@ -250,6 +270,7 @@ function CommandGroupBlock({
 
   return (
     <details
+      ref={groupRef}
       open={open}
       aria-busy={displayPresentation.active ? "true" : "false"}
       data-running={displayPresentation.active ? "true" : "false"}

@@ -1,10 +1,10 @@
 // 过程摘要 / 活动分组流式平滑模型（420ms dwell / 320ms idle-gap / 180ms crossfade）。
 // 零 DOM、零 React 依赖，可由 Node 单测直接导入并与 React 视图层共用同一真源。
 
-// 用户确认方案 A（docs/product-standards/core/product-behavior.md 第 66 行）：
-// 折叠过程分组摘要行跨步骤切换至少停留 420ms（停留期内尾帧合并，不排队重播旧步骤）；
+// 用户确认方案 A（docs/product-standards/core/product-behavior.md 第 80 行）：
+// 折叠过程分组摘要行跨步骤切换至少停留 420ms（停留期内尾帧合并，不排队重播旧步骤；<=12ms 容差直接提交，定时器偏差 <=10ms 不重建）；
 // 非思考项完成后的空窗兜底「正在思考」延迟 320ms 显现以吸收短间隙闪烁；
-// 切换时使用 180ms 纯 opacity 交叉淡入淡出（退场 140ms 锁宽避免截断），prefers-reduced-motion 下归零。
+// 切换时使用 180ms 纯 opacity 交叉淡入淡出（退场 140ms 锁宽并按容器宽 - 40px 封顶避免压住箭头），prefers-reduced-motion 下归零。
 import {
   type ToolPresentationIcon,
   type ToolResultPart,
@@ -14,6 +14,8 @@ import {
 } from "./toolPresentationModel";
 
 export const ACTIVITY_DWELL_MS = 420;
+export const ACTIVITY_DWELL_EPSILON_MS = 12;
+export const ACTIVITY_DWELL_TIMER_JITTER_MS = 10;
 export const THINKING_FALLBACK_DELAY_MS = 320;
 export const ACTIVITY_CROSSFADE_MS = 180;
 export const ACTIVITY_EXIT_MS = 140;
@@ -109,6 +111,24 @@ export function createInitialActivityDisplayState(): ActivityDisplayState {
     idleGapKey: "",
     idleGapSinceMs: 0,
   });
+}
+
+/** 判断停留等待定时器是否需要新建或重建（对齐 6072e9be6 activity.js:249，到期差值 <=10ms 时复用原定时器做尾帧合并）。 */
+export function shouldResetActivityDwellTimer(hasActiveTimer: boolean, prevDueAtMs: number, nextDueAtMs: number): boolean {
+  return !hasActiveTimer || Math.abs(nextDueAtMs - prevDueAtMs) > ACTIVITY_DWELL_TIMER_JITTER_MS;
+}
+
+/**
+ * 计算退场旧标题锁宽上限（对齐 6072e9be6 activity.js:161-163）：
+ * 摘要行网格固定列宽为 16px 图标 + 6px 间距 + 6px 间距 + 12px 箭头 = 40px；
+ * 容器宽度 > 48px 时以 groupWidth - 40 封顶，避免退场文案压住右侧箭头。
+ */
+export function resolveActivityExitingTitleWidthPx(prevWidth: number, groupWidth: number): number | null {
+  const normalizedPrev = Number.isFinite(prevWidth) ? Math.ceil(prevWidth) : 0;
+  if (normalizedPrev <= 0) return null;
+  const normalizedGroup = Number.isFinite(groupWidth) ? Math.floor(groupWidth) : 0;
+  const maxWidth = normalizedGroup > 48 ? normalizedGroup - 40 : normalizedPrev;
+  return Math.min(normalizedPrev, maxWidth);
 }
 
 /** 根据系统减少动态效果偏好解析活动摘要交叉淡换时长（180ms 或 0ms）。 */
@@ -505,7 +525,8 @@ export function computeActivityDisplayTransition(input: ActivityTransitionInput)
   }
 
   const crossfadeMs = resolveActivityCrossfadeMs(reducedMotion);
-  if (waitMs <= 0) {
+  // 对齐 6072e9be6 activity.js:21,239：剩余停留 <=12ms 直接提交过渡，避免只差几毫秒仍排短定时器。
+  if (waitMs <= ACTIVITY_DWELL_EPSILON_MS) {
     return {
       nextState: Object.freeze({ committed: target, committedAtMs: nowMs, pending: null, pendingDueAtMs: 0, idleGapKey: "", idleGapSinceMs: 0 }),
       action: crossfadeMs > 0 ? "commit-crossfade" : "commit-immediate",
@@ -701,4 +722,5 @@ export interface ActivitySmoothedDisplayOptions {
   readonly pausedForApproval: boolean;
   readonly reducedMotion: boolean;
   readonly titleMeasureRef: { readonly current: HTMLSpanElement | null };
+  readonly groupRef?: { readonly current: HTMLElement | null };
 }
