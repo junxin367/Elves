@@ -20,6 +20,7 @@ const actionGuardsMod = await import(new URL("../assets/harness/core/action-guar
 const coreModel = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/conversationCoreModel.ts");
 const approvalModel = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/approvalElicitationModel.ts");
 const activityModel = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/activityStreamModel.ts");
+const titleEmphasis = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/activityTitleEmphasis.ts");
 const transcriptFeatures = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/transcriptFeaturesModel.ts");
 const composerModel = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerModel.ts");
 const turnErrorModel = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/turnErrorModel.ts");
@@ -8873,5 +8874,92 @@ test("2026-12-21 边界加固回归：局部窗口实时 claudeOrder 更新不�
     );
   } finally {
     ctrl.dispose();
+  }
+});
+
+test("折叠思考摘要轻量星号强调解析：渲染成对 */**/***，aria-label 去标记，非配对与非思考标题保持原文", async () => {
+  assert.deepEqual(titleEmphasis.parseActivityTitleEmphasis("**Building baseline diff**"), [{ kind: "strong", text: "Building baseline diff" }]);
+  assert.deepEqual(titleEmphasis.parseActivityTitleEmphasis("正在 **分析** *A* 与 ***B***"), [
+    { kind: "text", text: "正在 " },
+    { kind: "strong", text: "分析" },
+    { kind: "text", text: " " },
+    { kind: "em", text: "A" },
+    { kind: "text", text: " 与 " },
+    { kind: "strong-em", text: "B" },
+  ]);
+  assert.deepEqual(titleEmphasis.parseActivityTitleEmphasis("正在**「分析」**"), [
+    { kind: "text", text: "正在" },
+    { kind: "strong", text: "「分析」" },
+  ]);
+  assert.deepEqual(titleEmphasis.parseActivityTitleEmphasis("*x*"), [{ kind: "em", text: "x" }]);
+  assert.deepEqual(titleEmphasis.parseActivityTitleEmphasis("*unclosed **bold**"), [
+    { kind: "text", text: "*unclosed " },
+    { kind: "strong", text: "bold" },
+  ]);
+  for (const literal of ["**未闭合", "2 * 3 * 4", "src/**/*.ts", "****", "** **", "**a **", "**a***", "*a**", "**"]) {
+    assert.deepEqual(titleEmphasis.parseActivityTitleEmphasis(literal), [{ kind: "text", text: literal }], `不应误解析：${literal}`);
+    assert.equal(titleEmphasis.stripActivityTitleEmphasis(literal), literal);
+  }
+  assert.equal(titleEmphasis.stripActivityTitleEmphasis("**Building baseline diff**"), "Building baseline diff");
+
+  const reasoningPres = activityModel.summarizeActivitySteps([{ id: "r-em", kind: "reasoning", title: "**Building baseline diff**", status: "running" }], true);
+  assert.equal(reasoningPres.text, "**Building baseline diff**", "summarizeActivitySteps 保持原 text 契约");
+  assert.equal(activityModel.resolveCommandGroupHistoryPresentation(reasoningPres, 1, false).ariaLabel, "Building baseline diff，1 条思考记录");
+
+  const toolPres = activityModel.summarizeActivitySteps(
+    [{ id: "t-em", kind: "dynamicToolCall", tool: "read_file", arguments: { title: "读取 src/*foo*.ts" }, title: "读取 src/*foo*.ts", status: "running" }],
+    true,
+  );
+  assert.equal(activityModel.resolveCommandGroupHistoryPresentation(toolPres, 1, false).ariaLabel, "读取 src/*foo*.ts，1 次工具调用");
+
+  const { React, renderToStaticMarkup, activityGroupMod } = await loadWorkspaceSsrRuntime();
+  activityGroupMod.clearActivityGroupUiStateForTest();
+  try {
+    const boldHtml = renderToStaticMarkup(
+      React.createElement(activityGroupMod.ActivityGroup, {
+        groupId: "act-reasoning-bold",
+        steps: [{ id: "r-bold", kind: "reasoning", title: "**Building baseline diff**", status: "running" }],
+        running: true,
+        collapsible: false,
+        defaultOpen: false,
+      }),
+    );
+    assert.match(boldHtml, /aria-label="Building baseline diff，1 条思考记录"/);
+    assert.match(boldHtml, /<strong class="font-semibold">Building baseline diff<\/strong>/);
+    assert.equal(boldHtml.includes("**Building baseline diff**"), false);
+
+    const mixedHtml = renderToStaticMarkup(
+      React.createElement(activityGroupMod.ActivityGroup, {
+        groupId: "act-reasoning-mixed",
+        steps: [{ id: "r-mixed", kind: "reasoning", title: "*重点* 和 ***核心***", status: "running" }],
+        running: true,
+        collapsible: false,
+        defaultOpen: false,
+      }),
+    );
+    assert.match(mixedHtml, /<em class="italic">重点<\/em> 和 <strong class="font-semibold"><em class="italic">核心<\/em><\/strong>/);
+
+    const toolHtml = renderToStaticMarkup(
+      React.createElement(activityGroupMod.ActivityGroup, {
+        groupId: "act-tool-glob",
+        steps: [
+          {
+            id: "t-glob",
+            kind: "dynamicToolCall",
+            tool: "read_file",
+            arguments: { title: "读取 src/*foo*.ts" },
+            title: "读取 src/*foo*.ts",
+            status: "running",
+          },
+        ],
+        running: true,
+        collapsible: false,
+        defaultOpen: false,
+      }),
+    );
+    assert.match(toolHtml, /读取 src\/\*foo\*\.ts/);
+    assert.equal(/<(?:strong|em)\b/.test(toolHtml), false);
+  } finally {
+    activityGroupMod.clearActivityGroupUiStateForTest();
   }
 });

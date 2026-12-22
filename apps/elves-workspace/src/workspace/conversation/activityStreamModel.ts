@@ -5,6 +5,7 @@
 // 折叠过程分组摘要行跨步骤切换至少停留 420ms（停留期内尾帧合并，不排队重播旧步骤；<=12ms 容差直接提交，定时器偏差 <=10ms 不重建）；
 // 非思考项完成后的空窗兜底「正在思考」延迟 320ms 显现以吸收短间隙闪烁；
 // 切换时使用 180ms 纯 opacity 交叉淡入淡出（退场 140ms 锁宽并按容器宽 - 40px 封顶避免压住箭头），prefers-reduced-motion 下归零。
+import { stripActivityTitleEmphasis } from "./activityTitleEmphasis";
 import {
   type ToolPresentationIcon,
   type ToolResultPart,
@@ -595,7 +596,9 @@ export function resolveCommandGroupHistoryPresentation(
   const presentation = isHistoryOnly
     ? { ...committed, text: "较早的过程记录", description: "展开后加载较早的过程记录", active: false, thinking: false }
     : committed;
-  const ariaLabel = presentation.description ? `${presentation.text}，${presentation.description}` : presentation.text;
+  // 思考摘要展示层会解析成对 `*` 强调标记，无障碍标签同步去除星号以免朗读原始符号。
+  const accessibleText = !isHistoryOnly && presentation.kind === "reasoning" ? stripActivityTitleEmphasis(presentation.text) : presentation.text;
+  const ariaLabel = presentation.description ? `${accessibleText}，${presentation.description}` : accessibleText;
   return { isHistoryOnly, presentation, ariaLabel };
 }
 
@@ -707,6 +710,7 @@ export function resolveActivityStepDisplayMeta(step: ActivityStepItem, backgroun
 
 export interface ExitingTitleGhost {
   readonly text: string;
+  readonly kind?: ActivityStepKind;
   readonly widthPx: number | null;
   readonly fading: boolean;
 }

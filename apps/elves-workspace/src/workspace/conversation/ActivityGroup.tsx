@@ -25,6 +25,7 @@ import {
 } from "./conversationModel";
 import {
   type ActivitySmoothedDisplayOptions,
+  type ActivityStepKind,
   type ExitingTitleGhost,
   nowTimestampMs,
   resolveActivityExitingTitleWidthPx,
@@ -32,6 +33,7 @@ import {
   resolveCommandGroupHistoryPresentation,
   shouldResetActivityDwellTimer,
 } from "./activityStreamModel";
+import { parseActivityTitleEmphasis } from "./activityTitleEmphasis";
 import { ActivityFoldChevron, CommandGroupStateIcon, TOOL_PRESENTATION_ICON_MAP } from "./MessageItemViews";
 
 export {
@@ -47,6 +49,35 @@ function formatActivityDuration(durationMs: number | null | undefined, running: 
   if (typeof durationMs !== "number" || !Number.isFinite(durationMs) || durationMs < 0) return "";
   const formatted = formatDurationMs(durationMs, { precision: "seconds", minSeconds: 1, locale: "zh", fallback: "" });
   return formatted ? `${running ? "已处理" : "用时"} ${formatted}` : "";
+}
+
+// 用户要求（2026-12-22）：思考摘要行避免引入完整 Markdown 引擎，仅在 reasoning 摘要上轻量渲染成对 `*` / `**` / `***` 强调。
+function renderActivityGroupTitle(text: string, kind: ActivityStepKind | undefined) {
+  if (kind !== "reasoning" || !text.includes("*")) return text;
+  return parseActivityTitleEmphasis(text).map((run, index) => {
+    if (run.kind === "strong-em") {
+      return (
+        <strong key={index} className="font-semibold">
+          <em className="italic">{run.text}</em>
+        </strong>
+      );
+    }
+    if (run.kind === "strong") {
+      return (
+        <strong key={index} className="font-semibold">
+          {run.text}
+        </strong>
+      );
+    }
+    if (run.kind === "em") {
+      return (
+        <em key={index} className="italic">
+          {run.text}
+        </em>
+      );
+    }
+    return run.text;
+  });
 }
 
 function useActivitySmoothedDisplay({
@@ -114,7 +145,7 @@ function useActivitySmoothedDisplay({
   );
 
   useEffect(() => {
-    const triggerCrossfade = (prevText: string | undefined, crossfadeMs: number) => {
+    const triggerCrossfade = (prevText: string | undefined, prevKind: ActivityStepKind | undefined, crossfadeMs: number) => {
       clearCrossfadeTimers();
       if (crossfadeMs <= 0 || !prevText) {
         setExitingGhost(null);
@@ -125,7 +156,7 @@ function useActivitySmoothedDisplay({
       const groupWidth = groupRef?.current ? groupRef.current.getBoundingClientRect().width : 0;
       const widthPx = resolveActivityExitingTitleWidthPx(rawWidth, groupWidth);
       // 首帧以 opacity-100（fading: false）挂载离场幽灵节点，下一动画帧切至 opacity-0，确保真实触发 ACTIVITY_EXIT_MS 交叉淡出
-      setExitingGhost({ text: prevText, widthPx, fading: false });
+      setExitingGhost({ text: prevText, kind: prevKind, widthPx, fading: false });
       setEnteringActive(true);
       const finishEnter = () => {
         crossfadeRafRef.current = null;
@@ -141,7 +172,7 @@ function useActivitySmoothedDisplay({
       }, Math.max(crossfadeMs, ACTIVITY_EXIT_MS) + 20);
     };
 
-    const prevCommittedText = displayStateRef.current.committed?.text;
+    const prevCommitted = displayStateRef.current.committed;
     const transition = computeActivityDisplayTransition({
       current: displayStateRef.current,
       target: targetPresentation,
@@ -164,13 +195,13 @@ function useActivitySmoothedDisplay({
         dwellTimerRef.current = setTimeout(() => {
           dwellTimerRef.current = null;
           pendingDueAtRef.current = 0;
-          const beforeFlushText = displayStateRef.current.committed?.text;
+          const beforeFlush = displayStateRef.current.committed;
           const flushed = flushPendingActivityTransition(displayStateRef.current, nowTimestampMs(), reducedMotion);
           displayStateRef.current = flushed.nextState;
           activityGroupCacheApi.persistCommandState(groupId, blockId, flushed.nextState);
           setDisplayState(flushed.nextState);
           if (flushed.action === "commit-crossfade") {
-            triggerCrossfade(beforeFlushText, flushed.crossfadeMs);
+            triggerCrossfade(beforeFlush?.text, beforeFlush?.kind, flushed.crossfadeMs);
           }
         }, transition.waitMs);
       }
@@ -181,7 +212,7 @@ function useActivitySmoothedDisplay({
     setDisplayState(transition.nextState);
 
     if (transition.action === "commit-crossfade") {
-      triggerCrossfade(prevCommittedText, transition.crossfadeMs);
+      triggerCrossfade(prevCommitted?.text, prevCommitted?.kind, transition.crossfadeMs);
       return;
     }
     if (transition.action === "commit-immediate" || transition.action === "commit-inline") {
@@ -341,7 +372,7 @@ function CommandGroupBlock({
                 exitingGhost.fading ? "opacity-0" : "opacity-100",
               )}
             >
-              {exitingGhost.text}
+              {renderActivityGroupTitle(exitingGhost.text, exitingGhost.kind)}
             </span>
           ) : null}
 
@@ -357,7 +388,7 @@ function CommandGroupBlock({
               displayPresentation.active ? "working-label" : "text-inherit",
             )}
           >
-            {displayPresentation.text}
+            {renderActivityGroupTitle(displayPresentation.text, displayPresentation.kind)}
           </span>
         </span>
 
