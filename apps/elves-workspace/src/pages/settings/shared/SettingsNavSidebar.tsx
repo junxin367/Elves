@@ -46,6 +46,9 @@ export function SettingsNavSidebar({
   onPreloadPage,
   onRequestBack,
 }: SettingsNavSidebarProps) {
+  // 仅 macOS Overlay 标题栏桌面端开启拖拽属性，Windows/Web/Android 禁止通过设置标题拖动窗口。
+  const macDragRegion = typeof document !== "undefined" && document.documentElement.dataset.platform === "macos" ? "" : undefined;
+
   return (
     <aside
       aria-label="设置分类"
@@ -59,7 +62,7 @@ export function SettingsNavSidebar({
           顶部与底部补齐 --safe-area-top / --safe-area-bottom（对齐 6072e9be6 features.css:508），避免 Android 沉浸式状态栏遮挡「设置」与关闭按钮且保持 bg-side 通顶通底。 */}
       <div
         data-slot="settings-nav-header"
-        data-tauri-drag-region=""
+        data-tauri-drag-region={macDragRegion}
         className="flex items-center justify-between gap-2 pt-[calc(20px+var(--safe-area-top,0px))] pr-3 pb-2 pl-5 max-[760px]:pt-[calc(12px+var(--safe-area-top,0px))] max-[760px]:pr-1.5 max-[760px]:pb-1 max-[760px]:pl-2.5"
       >
         {fromLogin && !mobileOverlay ? (
@@ -67,10 +70,10 @@ export function SettingsNavSidebar({
             返回登录
           </Button>
         ) : (
-          <div data-tauri-drag-region="" className="flex min-w-0 items-center gap-2">
+          <div data-tauri-drag-region={macDragRegion} className="flex min-w-0 items-center gap-2">
             <h1
               id="appearance-title"
-              data-tauri-drag-region=""
+              data-tauri-drag-region={macDragRegion}
               tabIndex={-1}
               className="m-0 text-[1.07143rem] font-semibold leading-[32px] text-fg outline-none"
             >

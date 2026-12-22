@@ -1,0 +1,13 @@
+{
+  "identifier": "macos-window-drag",
+  "description": "仅 macOS Overlay 标题栏客户端允许网页通过 data-tauri-drag-region 拖动窗口及双击标题区最大化/还原；Windows 使用独立 36px 原生顶栏，禁止向网页授予任何 core:window:* 权限。",
+  "platforms": ["macOS"],
+  "local": true,
+  "remote": { "urls": ["http://127.0.0.1:*/*"] },
+  "webviews": ["elves-content", "elves-content-session-*"],
+  "permissions": [
+    "core:window:allow-start-dragging",
+    "core:window:allow-internal-toggle-maximize",
+    "core:window:allow-toggle-maximize"
+  ]
+}

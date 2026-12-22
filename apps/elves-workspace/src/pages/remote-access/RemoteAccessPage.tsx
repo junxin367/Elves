@@ -120,6 +120,9 @@ export function RemoteAccessPage({
 
   const devices = Array.isArray(state.status?.devices) ? state.status.devices : [];
 
+  // 仅 macOS Overlay 标题栏桌面端开启拖拽属性，Windows/Web/Android 禁止通过页面标题拖动窗口。
+  const macDragRegion = typeof document !== "undefined" && document.documentElement.dataset.platform === "macos" ? "" : undefined;
+
   return (
     <section
       aria-label="远程会话"
@@ -127,9 +130,9 @@ export function RemoteAccessPage({
       className="flex min-h-0 min-w-0 flex-1 flex-col overflow-auto bg-bg px-[clamp(20px,4vw,56px)] pt-7 pb-10 text-fg max-[760px]:px-4 max-[760px]:pt-5 max-[760px]:pb-8"
     >
       <div className="mx-auto flex w-full max-w-[1000px] flex-1 flex-col">
-        <header data-tauri-drag-region="" className="mb-6 flex flex-wrap items-center justify-between gap-4">
-          <div data-tauri-drag-region="" className="flex min-w-0 items-center gap-2.5">
-            <h1 data-tauri-drag-region="" className="m-0 text-[1.5rem] font-semibold leading-[1.3] text-fg">
+        <header data-tauri-drag-region={macDragRegion} className="mb-6 flex flex-wrap items-center justify-between gap-4">
+          <div data-tauri-drag-region={macDragRegion} className="flex min-w-0 items-center gap-2.5">
+            <h1 data-tauri-drag-region={macDragRegion} className="m-0 text-[1.5rem] font-semibold leading-[1.3] text-fg">
               远程会话
             </h1>
 

@@ -1103,15 +1103,25 @@ function SidebarToolbar({
     return () => handle.cancel();
   }, [searchClosing, searchControlRef]);
 
+  // 仅 macOS Overlay 标题栏桌面端开启拖拽属性，Windows/Web/Android 禁止通过侧栏顶栏拖动窗口。
+  const macDragRegion = typeof document !== "undefined" && document.documentElement.dataset.platform === "macos" ? "" : undefined;
+
   return (
     /* 对齐旧基线 layout.css:170-203 与 shell.js:157-160（2026-12-18 13:04 用户明确要求左侧会话列表触发按钮按原基线对齐主会话顶栏最左 #open-sidebar）：
        由父级 workspace-sidebar-inner 提供 16px 12px 外边距；顶栏 .sidebar-header 内边距 0 8px 16px（高 48px）、品牌 7px 间距 24px 行高、
        右侧 3 个按钮固定 28×32px 零间距，下方紧接 36px 恒高新建会话/搜索槽。 */
     <div className="flex shrink-0 flex-col" data-slot="sidebar-header-block">
-      <div data-tauri-drag-region="" className="sidebar-header flex items-center justify-between gap-2 px-2 pb-4">
-        <div data-tauri-drag-region="" className="sidebar-brand flex min-w-0 items-center gap-[7px]" data-slot="sidebar-brand">
-          <img data-tauri-drag-region="" src={PRODUCT_LOGO_SRC} alt="Elves" width={24} height={24} className="block size-6 shrink-0 object-contain" />
-          <span data-tauri-drag-region="" className="truncate text-[1.14286rem] font-semibold leading-[24px] text-fg">
+      <div data-tauri-drag-region={macDragRegion} className="sidebar-header flex items-center justify-between gap-2 px-2 pb-4">
+        <div data-tauri-drag-region={macDragRegion} className="sidebar-brand flex min-w-0 items-center gap-[7px]" data-slot="sidebar-brand">
+          <img
+            data-tauri-drag-region={macDragRegion}
+            src={PRODUCT_LOGO_SRC}
+            alt="Elves"
+            width={24}
+            height={24}
+            className="block size-6 shrink-0 object-contain"
+          />
+          <span data-tauri-drag-region={macDragRegion} className="truncate text-[1.14286rem] font-semibold leading-[24px] text-fg">
             Elves
           </span>
         </div>

@@ -283,10 +283,11 @@ test("外观连续变化合并为最新颜色并串行同步，模式来自实�
 
 test("原生顶栏不授予网页窗口控制权限，项目跳转仅接收原生已选项目", async () => {
   const capability = async file => JSON.parse(await readFile(new URL(`src-tauri/capabilities/${file}.json`, base), "utf8"));
-  const [appearance, connection, about, configuration, debugConfiguration] = await Promise.all([
+  const [appearance, connection, about, macDrag, configuration, debugConfiguration] = await Promise.all([
     capability("content-appearance"),
     capability("connection-page"),
     capability("about-page"),
+    capability("macos-window-drag"),
     readFile(new URL("src-tauri/tauri.conf.json", base), "utf8").then(JSON.parse),
     readFile(new URL("src-tauri/tauri.debug.conf.json", base), "utf8").then(JSON.parse),
   ]);
@@ -310,7 +311,17 @@ test("原生顶栏不授予网页窗口控制权限，项目跳转仅接收原�
   assert.equal(about.remote, undefined);
   assert.deepEqual(about.webviews, ["elves-about"]);
   assert.deepEqual(about.permissions, ["about-close"]);
-  assert.deepEqual(configuration.app.security.capabilities, ["connection-page", "content-appearance", "about-page"]);
+  // macOS Overlay 标题栏窗口拖拽与双击最大化权限必须严格隔离在 platforms=["macOS"]，不得泄漏到 Windows。
+  assert.deepEqual(macDrag.platforms, ["macOS"]);
+  assert.equal(macDrag.local, true);
+  assert.deepEqual(macDrag.remote, { urls: ["http://127.0.0.1:*/*"] });
+  assert.deepEqual(macDrag.webviews, ["elves-content", "elves-content-session-*"]);
+  assert.deepEqual(macDrag.permissions, [
+    "core:window:allow-start-dragging",
+    "core:window:allow-internal-toggle-maximize",
+    "core:window:allow-toggle-maximize",
+  ]);
+  assert.deepEqual(configuration.app.security.capabilities, ["connection-page", "content-appearance", "about-page", "macos-window-drag"]);
   // Debug 并存版须与正式版保持版本、安全能力与 CSP 一致，仅隔离 identifier、productName 与图标。
   assert.equal(debugConfiguration.version, configuration.version);
   assert.equal(debugConfiguration.identifier, "com.elves.app.debug");
@@ -325,6 +336,36 @@ test("原生顶栏不授予网页窗口控制权限，项目跳转仅接收原�
   assert.match(command, /webview\.window\(\)\.label\(\) != WINDOW_LABEL/);
   assert.match(command, /allows_service_url/);
   assert.doesNotMatch(command, /choose_project_folder|add_local_folder|service_admin_request/);
+});
+
+test("会话标题栏与各顶栏仅在 macOS Overlay 桌面端标记 data-tauri-drag-region", async () => {
+  const files = [
+    "apps/elves-workspace/src/workspace/WorkspaceApp.tsx",
+    "apps/elves-workspace/src/workspace/shell/WorkspaceSidebar.tsx",
+    "apps/elves-workspace/src/workspace/reader/ReaderTabBar.tsx",
+    "apps/elves-workspace/src/pages/remote-access/RemoteAccessPage.tsx",
+    "apps/elves-workspace/src/pages/settings/shared/SettingsNavSidebar.tsx",
+  ];
+  for (const relPath of files) {
+    const source = await readFile(new URL(`../${relPath}`, import.meta.url), "utf8");
+    const lines = source.split(/\r?\n/);
+    for (let index = 0; index < lines.length; index += 1) {
+      const line = lines[index];
+      if (!line.includes('data-tauri-drag-region=""')) continue;
+      // 仅允许 macOS 专属条件分支（macos-stage-drag-region）保留静态空串，其余顶栏/标题必须受 macDragRegion 控制。
+      const windowText = lines.slice(Math.max(0, index - 5), index + 1).join("\n");
+      assert.match(windowText, /data-slot="macos-stage-drag-region"/, `${relPath}:${index + 1} 不得无条件写入静态 data-tauri-drag-region=""`);
+    }
+  }
+  const workspaceApp = await readFile(new URL("../apps/elves-workspace/src/workspace/WorkspaceApp.tsx", import.meta.url), "utf8");
+  assert.match(workspaceApp, /const isMacDesktop = navigation\.platform === "desktop" && navigation\.osPlatform === "macos";/);
+  assert.match(workspaceApp, /const macDragRegion = isMacDesktop \? "" : undefined;/);
+  const headerSlice = workspaceApp.slice(
+    workspaceApp.indexOf('data-slot="workspace-conversation-header"'),
+    workspaceApp.indexOf('data-slot="workspace-header-right"'),
+  );
+  assert.doesNotMatch(headerSlice, /data-tauri-drag-region=""/);
+  assert.ok((headerSlice.match(/data-tauri-drag-region=\{macDragRegion\}/g) || []).length >= 6);
 });
 
 async function withSimulatedBridge(fn) {

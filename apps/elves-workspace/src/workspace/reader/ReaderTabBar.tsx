@@ -519,9 +519,12 @@ export function ReaderTabBar({
     openContextMenuAtElement(event.currentTarget, tabId, index, isKeyboard ? undefined : { x: event.clientX, y: event.clientY });
   };
 
+  // 仅 macOS Overlay 标题栏桌面端开启拖拽属性，Windows/Web/Android 禁止通过右侧标签顶栏拖动窗口。
+  const macDragRegion = typeof document !== "undefined" && document.documentElement.dataset.platform === "macos" ? "" : undefined;
+
   return (
     <header
-      data-tauri-drag-region=""
+      data-tauri-drag-region={macDragRegion}
       className={cn(
         // 52px 与主会话页头底边对齐；两处右内边距均为 24px、按钮 32px，确保右上角显隐开关坐标完全固定。
         // 用户要求（2026-12-22）：悬浮圆角标签在 52px 顶栏内垂直居中（items-center py-0 pl-[8px] gap-[4px]），不压顶栏底线；

@@ -2,7 +2,7 @@
   "identifier": "content-appearance",
   "description": "仅本机 127.0.0.1 工作区页面可同步配色与未读角标、管理公开网页缓存、打开同来源窗口及接收用户选取/粘贴的本机附件；收紧远程通配以避免 elves-preview-*.localhost 等子 iframe 触达 Tauri IPC，原生仍逐次复核来源。",
   "local": true,
-  "remote": {"urls": ["http://127.0.0.1:*/*"]},
+  "remote": { "urls": ["http://127.0.0.1:*/*"] },
   "webviews": ["elves-content", "elves-content-session-*"],
   "permissions": [
     "remote-appearance",
@@ -12,9 +12,6 @@
     "remote-local-inputs",
     "remote-project-navigation",
     "remote-desktop-authentication",
-    "remote-desktop-updates",
-    "core:window:allow-start-dragging",
-    "core:window:allow-internal-toggle-maximize",
-    "core:window:allow-toggle-maximize"
+    "remote-desktop-updates"
   ]
 }
