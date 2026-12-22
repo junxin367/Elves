@@ -828,7 +828,7 @@ export function createSideDraftAndFileHandlers(params: {
           if (!opts?.isDir) onOpenFile(filePath, null, opts?.projectId);
         }
       : undefined,
-    onOpenFileLink: onOpenFile ? (filePath, line) => onOpenFile(filePath, line) : undefined,
+    onOpenFileLink: onOpenFile ? (filePath, line, opts) => onOpenFile(filePath, line, opts?.projectId ?? undefined) : undefined,
   };
 }
 

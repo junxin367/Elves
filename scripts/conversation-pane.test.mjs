@@ -3286,6 +3286,61 @@ test("[LP-0621] 已发送用户消息四层结构 threadCwd 去重、缺失本�
   );
   assertMatches(imgRowHtml, /class="attachment-placeholder[^"]*"[^>]*>图片附件 · 请在 Codex 桌面查看<\/span>/);
 
+  // 场景 F：多后端缺失图片与工具结果占位文案须按后端准确输出（Claude / Antigravity / 默认 Codex）
+  const toolPresMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/toolPresentationModel.ts");
+  for (const [backend, expectedClause] of [
+    ["claude", "请在 Claude 查看"],
+    ["antigravity", "请在 Antigravity 查看"],
+    ["codex", "请在 Codex 桌面查看"],
+    [undefined, "请在 Codex 桌面查看"],
+  ]) {
+    const turnsProjected = viewProjectors.projectTurnsToTranscript(
+      [
+        {
+          id: `t-img-${backend ?? "default"}`,
+          status: "completed",
+          items: [
+            {
+              id: `u-img-${backend ?? "default"}`,
+              type: "userMessage",
+              content: [{ type: "localImage", path: "/local/missing.png" }],
+              remoteImages: [],
+            },
+            {
+              id: `tool-img-${backend ?? "default"}`,
+              type: "mcpToolCall",
+              tool: "demo_tool",
+              status: "completed",
+              result: {
+                content: [{ type: "image" }, { type: "audio", data: "AAAA" }],
+              },
+            },
+          ],
+        },
+      ],
+      backend ? { backend } : undefined,
+    );
+    const userItem = turnsProjected.find(it => it.id === `u-img-${backend ?? "default"}`);
+    assert.equal(userItem?.missingImagePlaceholders?.[0]?.label, `图片附件 · ${expectedClause}`);
+
+    const directParts = toolPresMod.extractToolResultParts(
+      {
+        result: {
+          content: [{ type: "image" }, { type: "audio", data: "AAAA" }],
+        },
+      },
+      backend,
+    );
+    assert.deepEqual(directParts, [
+      { type: "image", source: "", placeholderText: `工具返回的图片暂不可用，${expectedClause}。` },
+      { type: "text", text: `此类型工具结果${expectedClause}。` },
+    ]);
+
+    const activity = turnsProjected.find(it => it.role === "activity");
+    const stepParts = activity?.activitySteps?.[0]?.resultParts;
+    assert.deepEqual(stepParts, directParts, `backend=${backend ?? "default"} 经 projectTurnsToTranscript 投影的工具结果占位应一致`);
+  }
+
   // 3) 分支 3：type === "error" 匹配 Reconnecting X/Y -> 无 additionalDetails 渲染纯 div.reconnecting-status.is-plain；有详情渲染 <details class="reconnecting-status muted">
   const projectedReconnect = viewProjectors.projectTurnsToTranscript([
     {

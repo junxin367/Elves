@@ -128,8 +128,33 @@ fn path(value: &str) -> Option<String> {
             | "/api/events/ws"
             | "/api/diagnostics"
             | "/api/diagnostics/send-timing"
+            | "/api/settings/environments"
+            | "/api/settings/instructions"
+            | "/api/settings/permissions"
+            | "/api/settings/instance"
+            | "/api/settings/instance-api"
+            | "/api/settings/mcp"
+            | "/api/settings/skills"
+            | "/api/settings/conversation-naming"
+            | "/api/settings/shared"
+            | "/api/settings/claude-recap"
+            | "/api/settings/prompt-optimization"
+            | "/api/workspace/context"
             | "/api/workspace/changes"
             | "/api/workspace/change"
+            | "/api/workspace/files"
+            | "/api/workspace/file"
+            | "/api/workspace/preview"
+            | "/api/workspace/file-capabilities"
+            | "/api/workspace/paths-exist"
+            | "/api/workspace/mention-search"
+            | "/api/workspace/html-preview-session"
+            | "/api/workspace/open-browser"
+            | "/api/workspace/open-in-targets"
+            | "/api/workspace/open-in"
+            | "/api/workspace/open-agy-onboarding"
+            | "/api/browser/tunnel"
+            | "/api/input-files"
             | "/api/receipts"
             | "/other"
             | "/api/images/:id"
@@ -155,6 +180,18 @@ fn path(value: &str) -> Option<String> {
                 // 定时消息读取故障需要区分接口；只保留固定路径，不记录查询参数、请求体或消息正文。
                 | "scheduledMessages"
                 | "relatedThreads"
+                | "workspaceContext"
+                | "projectTrust"
+                | "claudeUsage"
+                | "antigravityUsage"
+                | "sessionMetrics"
+                | "sidePresence"
+                | "backgroundTasks"
+                | "backgroundTaskDetail"
+                | "backgroundTaskRecords"
+                | "newSessionDefaults"
+                | "fast"
+                | "harnessDiagnostics"
         )
     {
         return Some(value);
@@ -174,6 +211,7 @@ fn path(value: &str) -> Option<String> {
                 | "cancelPromptOptimize"
                 | "compact"
                 | "markRead"
+                | "markUnread"
                 | "removeQueued"
                 | "pauseQueued"
                 | "resumeQueued"
@@ -184,6 +222,21 @@ fn path(value: &str) -> Option<String> {
                 | "dismissQueuedEdit"
                 | "steerQueued"
                 | "editMessage"
+                | "forkThread"
+                | "retryTurn"
+                | "warmSession"
+                | "setPermissions"
+                | "setFast"
+                | "releaseExternalHolders"
+                | "stopBackgroundTask"
+                | "clearRecentPriority"
+                | "createScheduledMessage"
+                | "updateScheduledMessage"
+                | "cancelScheduledMessage"
+                | "withdrawScheduledMessage"
+                | "nameConversation"
+                | "openWorkspace"
+                | "harnessDiagnostics"
                 | "pinProject"
                 | "removeProject"
                 | "pinThread"
@@ -1976,6 +2029,47 @@ mod tests {
                 400,
                 "应以 400 拒绝无效维护请求：{payload}"
             );
+        }
+    }
+
+    #[test]
+    fn diagnostics_retains_new_api_path_whitelists() {
+        for (raw, expected) in [
+            (
+                "/api/read/antigravityUsage?force=1#frag",
+                "/api/read/antigravityUsage",
+            ),
+            ("/api/read/claudeUsage?scope=all", "/api/read/claudeUsage"),
+            (
+                "/api/read/workspaceContext?threadId=t1",
+                "/api/read/workspaceContext",
+            ),
+            ("/api/action/forkThread", "/api/action/forkThread"),
+            (
+                "/api/action/harnessDiagnostics",
+                "/api/action/harnessDiagnostics",
+            ),
+            (
+                "/api/workspace/mention-search?q=secret",
+                "/api/workspace/mention-search",
+            ),
+            ("/api/workspace/open-in", "/api/workspace/open-in"),
+            ("/api/settings/environments", "/api/settings/environments"),
+            ("/api/settings/skills", "/api/settings/skills"),
+        ] {
+            assert_eq!(
+                path(raw),
+                Some(expected.to_owned()),
+                "路径白名单应保留 {raw}"
+            );
+        }
+        for rejected in [
+            "/api/read/unknownSecret",
+            "/api/action/unknownDanger",
+            "/api/settings/privateKey",
+            "/api/workspace/arbitrary",
+        ] {
+            assert_eq!(path(rejected), None, "未知路径必须继续过滤：{rejected}");
         }
     }
 }

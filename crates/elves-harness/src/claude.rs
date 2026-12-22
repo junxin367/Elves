@@ -178,7 +178,7 @@ pub(crate) struct Conversation {
     backend: String,
     id: String,
     native_id: String,
-    project_id: Value,
+    pub(crate) project_id: Value,
     pub(crate) cwd: String,
     pub(crate) linux_cwd: String,
     pub(crate) config: WslConfig,
@@ -1775,19 +1775,56 @@ impl Claude {
         .context("Claude 原生后台会话关闭等待超时")?
     }
 
-    pub fn wsl_distribution(&self) -> Option<String> {
-        // 用户要求显示实际 WSL 系统名称；只读显式配置，不通过启动发行版或 Claude 获取展示名称。
-        self.config().ok().map(|config| config.distribution)
+    /// 仅读取用户显式落盘的 `remote-claude-wsl.json`，未配置时返回 `Ok(None)`，绝不在生产环境伪造测试发行版 `wsl-elves-us`。
+    pub(crate) fn explicit_config(&self) -> anyhow::Result<Option<WslConfig>> {
+        let bytes = match std::fs::read(self.directory.join("remote-claude-wsl.json")) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let config: WslConfig =
+            serde_json::from_slice(&bytes).context("Claude WSL 配置格式无效")?;
+        crate::instances::validate_instance_env_config(&config)?;
+        Ok(Some(config))
+    }
+
+    pub(crate) fn explicit_or_test_config(&self) -> Option<WslConfig> {
+        match self.explicit_config() {
+            Ok(Some(cfg)) => Some(cfg),
+            Ok(None) => {
+                #[cfg(test)]
+                {
+                    let cfg = WslConfig::default();
+                    crate::instances::validate_instance_env_config(&cfg)
+                        .ok()
+                        .map(|()| cfg)
+                }
+                #[cfg(not(test))]
+                {
+                    None
+                }
+            }
+            Err(_) => None,
+        }
     }
 
     pub(super) fn config(&self) -> anyhow::Result<WslConfig> {
-        let config: WslConfig = match std::fs::read(self.directory.join("remote-claude-wsl.json")) {
-            Ok(bytes) => serde_json::from_slice(&bytes).context("Claude WSL 配置格式无效")?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => WslConfig::default(),
-            Err(e) => return Err(e.into()),
-        };
-        crate::instances::validate_instance_env_config(&config)?;
-        Ok(config)
+        if let Some(config) = self.explicit_config()? {
+            return Ok(config);
+        }
+        #[cfg(test)]
+        {
+            let config = WslConfig::default();
+            crate::instances::validate_instance_env_config(&config)?;
+            Ok(config)
+        }
+        #[cfg(not(test))]
+        {
+            Err(error(
+                409,
+                "未配置默认 Claude 实例，请先在设置中启用 Claude 实例",
+            ))
+        }
     }
 
     pub async fn instance_id(&self, thread_id: &str) -> anyhow::Result<String> {
@@ -1804,7 +1841,9 @@ impl Claude {
         environments: &[super::preferences::Environment],
         instances: &mut Vec<super::instances::Instance>,
     ) {
-        let default = self.config().ok().map(|config| config.instance_id());
+        let default = self
+            .explicit_or_test_config()
+            .map(|config| config.instance_id());
         let conversations = self.saved.read_snapshot();
         use crate::instances::KnownInstanceConfigSource as _;
         super::instances::append_known_backend_instances(
@@ -3158,9 +3197,16 @@ fn native_project(sidebar: &Value, config: &WslConfig, linux_cwd: &str) -> (Valu
             }
         }
     }
-    found
-        .map(|(_, id, path)| (id, path))
-        .unwrap_or_else(|| (Value::Null, linux_cwd.to_owned()))
+    found.map(|(_, id, path)| (id, path)).unwrap_or_else(|| {
+        let display_cwd = if cfg!(windows) && !config.is_local() && linux_cwd.starts_with('/') {
+            crate::preferences::wsl_path(&config.distribution, linux_cwd)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| linux_cwd.to_owned())
+        } else {
+            linux_cwd.to_owned()
+        };
+        (Value::Null, display_cwd)
+    })
 }
 
 mod commands;

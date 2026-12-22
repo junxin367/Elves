@@ -367,7 +367,7 @@ export function SubagentSessionView({
       onReturnToConversationFromMobileScreen={onReturnToConversationFromMobileScreen}
       onCopyMessageText={text => onCopyText?.(text)}
       onCopyCode={code => onCopyText?.(code)}
-      onOpenFileLink={onOpenFile ? (path, line) => onOpenFile(path, line) : undefined}
+      onOpenFileLink={onOpenFile ? (path, line, opts) => onOpenFile(path, line, opts?.projectId ?? undefined) : undefined}
       isDesktopClient={isDesktopClient}
       isAndroidContainer={isAndroidContainer}
       className="min-h-0 min-w-0 flex-1"

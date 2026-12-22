@@ -261,7 +261,11 @@ export interface ConversationPaneProps extends Partial<ConversationDockStageOpti
   readonly navOwnerScope?: string;
   readonly showUserMessageNavRail?: boolean;
   readonly onJumpToMessage?: (messageId: string, entry?: UserMessageNavEntry) => void;
-  readonly onOpenFileLink?: (path: string, line?: number | null) => void;
+  readonly onOpenFileLink?: (
+    path: string,
+    line?: number | null,
+    options?: { readonly threadId?: string | null; readonly projectId?: string | null },
+  ) => void | Promise<void>;
   readonly onOpenBrowser?: MarkdownViewProps["onOpenBrowser"];
   readonly getFileMenuOptions?: MarkdownViewProps["getFileMenuOptions"];
   readonly openFileContextMenu?: MarkdownViewProps["openFileContextMenu"];

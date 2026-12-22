@@ -1662,7 +1662,8 @@ function createRuntimeAssembly(
         }
         if (prefs.sessionTypes && typeof prefs.sessionTypes === "object") {
           const fallbackIds: string[] = [];
-          if (prefs.sessionTypes.codex !== false) fallbackIds.push("codex:local");
+          const codexInstalled = (session as { readonly codexInstalled?: unknown } | null)?.codexInstalled !== false;
+          if (codexInstalled && prefs.sessionTypes.codex !== false) fallbackIds.push("codex:local");
           if (prefs.sessionTypes.antigravity === true) fallbackIds.push("antigravity:local");
           const claudeId =
             typeof (session as { readonly claudeInstanceId?: unknown } | null)?.claudeInstanceId === "string"

@@ -16246,6 +16246,28 @@ test("[LP-0488] 主会话输入区 deleting 与 instanceEnabled 同源门禁，�
   assert.equal(disabledNewAllOff.instanceEnabled, false, "全部实例停用时新建页不得因空 instanceId 误判为启用");
   assert.equal(disabledNewAllOff.instanceDisabled, true);
 
+  // 场景 D：新建态 selectedInstanceId="codex:local" 但 codex:local 停用时，须自动回退至已启用且就绪的 Claude 或 Antigravity 实例
+  for (const fallbackTarget of [
+    { id: "claude:local", backend: "claude", label: "Claude" },
+    { id: "antigravity:local", backend: "antigravity", label: "Antigravity" },
+  ]) {
+    const fallbackResolved = rootMod.resolveMainComposerInstanceState({
+      creating: true,
+      selectedThreadId: null,
+      thread: null,
+      selectedInstanceId: "codex:local",
+      instances: [
+        { id: "codex:local", backend: "codex", enabled: false, ready: false, connected: false, label: "Codex" },
+        { id: fallbackTarget.id, backend: fallbackTarget.backend, enabled: true, ready: true, connected: true, label: fallbackTarget.label },
+      ],
+    });
+    assert.equal(fallbackResolved.instanceId, fallbackTarget.id);
+    assert.equal(fallbackResolved.backend, fallbackTarget.backend);
+    assert.equal(fallbackResolved.instanceEnabled, true);
+    assert.equal(fallbackResolved.instanceDisabled, false);
+    assert.equal(fallbackResolved.creationInstanceReady, true);
+  }
+
   const disabledGuards = rootMod.evaluateMainComposerGuards({
     creating: false,
     hasThread: true,

@@ -219,8 +219,11 @@ impl HarnessController {
             // 新建会话（无 threadId）：省略 instanceId 但 backend 为 claude / antigravity 时回退各自默认实例的 WSL 配置；
             // 有 target_project_id 时拉取目标项目全部 roots 与 Git 工作区根，消除别名与多 root 误判跨项目。
             if wsl_distro.is_none() && payload["instanceId"].as_str().is_none_or(str::is_empty) {
-                if payload["backend"] == "claude" {
-                    wsl_distro = self.engines.claude().wsl_distribution();
+                if payload["backend"] == "claude"
+                    && let Ok(cfg) = self.claude_default_config().await
+                    && !cfg.distribution.is_empty()
+                {
+                    wsl_distro = Some(cfg.distribution);
                 } else if payload["backend"] == "antigravity"
                     && let Ok(cfg) = self.antigravity_default_config().await
                     && !cfg.distribution.is_empty()
@@ -372,8 +375,30 @@ impl HarnessController {
         preserve_inline_abs_mentions: bool,
         authorization: &HarnessAuthorization,
     ) {
+        self.resolve_workspace_mentions_and_quote_paths(
+            payload,
+            assembled,
+            cross_resolved,
+            preserve_inline_abs_mentions,
+            true,
+            authorization,
+        )
+        .await;
+    }
+
+    async fn resolve_workspace_mentions_and_quote_paths(
+        &self,
+        payload: &mut Value,
+        assembled: Option<&mut quote_refs::AssembledMessage>,
+        cross_resolved: Option<&CrossProjectResolvedPaths>,
+        preserve_inline_abs_mentions: bool,
+        write_codex_mentions: bool,
+        authorization: &HarnessAuthorization,
+    ) {
         if payload["goalMode"] == true {
-            quote_refs::set_codex_workspace_mentions(payload, Vec::new());
+            if write_codex_mentions {
+                quote_refs::set_codex_workspace_mentions(payload, Vec::new());
+            }
             return;
         }
         let target_project_id = cross_resolved
@@ -395,19 +420,21 @@ impl HarnessController {
                     resolved_scoped
                         .insert((Some(src_pid.clone()), rel_path.clone()), full_str.clone());
                 }
-                push_unique_workspace_mention(
-                    &mut mentions,
-                    &mut seen_physical,
-                    rel_path,
-                    full_str,
-                    *from_quote,
-                );
+                if write_codex_mentions {
+                    push_unique_workspace_mention(
+                        &mut mentions,
+                        &mut seen_physical,
+                        rel_path,
+                        full_str,
+                        *from_quote,
+                    );
+                }
             }
         }
 
         // 1.5) 历史编辑 `editMessage` 场景：用户保留了正文中原已改写好的跨项目绝对路径 `@E:/projA/...` 时，
         // 对照已登记本地受信任项目边界严格核验并补回 `_workspaceMentions`，既不放行非法路径又不误删保留提及。
-        if preserve_inline_abs_mentions {
+        if write_codex_mentions && preserve_inline_abs_mentions {
             let inline_abs =
                 quote_refs::extract_inline_absolute_workspace_mentions(pure_prompt_text);
             if !inline_abs.is_empty() {
@@ -457,14 +484,16 @@ impl HarnessController {
                 }
             }
         }
-        for rel_path in quote_refs::extract_inline_workspace_mentions(pure_prompt_text) {
-            if seen_rels.insert(rel_path.clone()) {
-                let name = std::path::Path::new(&rel_path)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or(&rel_path)
-                    .to_owned();
-                candidates.push((name, rel_path, None, false));
+        if write_codex_mentions {
+            for rel_path in quote_refs::extract_inline_workspace_mentions(pure_prompt_text) {
+                if seen_rels.insert(rel_path.clone()) {
+                    let name = std::path::Path::new(&rel_path)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&rel_path)
+                        .to_owned();
+                    candidates.push((name, rel_path, None, false));
+                }
             }
         }
 
@@ -479,13 +508,21 @@ impl HarnessController {
             };
             if let Some(identity) = identity
                 && let Ok(ctx_res) = self
-                    .call_codex_backend("workspaceContext", identity, authorization)
+                    .call_backend("workspaceContext", identity, authorization)
                     .await
                 && let Ok(ctx) = native_result(ctx_res)
                 && ctx["hostId"] == "local"
                 && let Some(cwd_str) = ctx["cwd"].as_str().filter(|s| !s.is_empty())
             {
-                let cwd = PathBuf::from(cwd_str);
+                let cwd = if cfg!(windows)
+                    && let Some(distro) = ctx["wslDistribution"].as_str().filter(|s| !s.is_empty())
+                    && matches!(ctx["backend"].as_str(), Some("claude" | "antigravity"))
+                {
+                    let linux = ctx["linuxCwd"].as_str().unwrap_or(cwd_str);
+                    preferences::wsl_path(distro, linux).unwrap_or_else(|_| PathBuf::from(cwd_str))
+                } else {
+                    PathBuf::from(cwd_str)
+                };
                 if cwd.is_absolute() {
                     let meta_by_rel: HashMap<String, (String, bool)> = candidates
                         .iter()
@@ -518,8 +555,9 @@ impl HarnessController {
                                     );
                                 }
                             }
-                            if seen_physical
-                                .insert(quote_refs::normalize_mention_cmp_path(&full_str, true))
+                            if write_codex_mentions
+                                && seen_physical
+                                    .insert(quote_refs::normalize_mention_cmp_path(&full_str, true))
                             {
                                 mentions.push(json!({
                                     "name": name,
@@ -537,10 +575,38 @@ impl HarnessController {
         if let Some(assembled_mut) = assembled {
             assembled_mut.attach_resolved_workspace_paths_scoped(&resolved_scoped);
         }
-        quote_refs::set_codex_workspace_mentions(payload, mentions);
+        if write_codex_mentions {
+            quote_refs::set_codex_workspace_mentions(payload, mentions);
+        }
     }
 
-    /// 校验、组装带引用的发送/编辑载荷，解析 Codex 原位整文件与行内 `@path` mention（含跨项目来源解析）并回填单源 `resolved_path`，随后暂存旁路索引。
+    /// 将 `QuoteSummary.resolved_path` 同步写入序列化后的 `payload["quotes"]`（`QuotedReferenceInput` 不含 `resolved_path` 字段）。
+    fn attach_resolved_paths_to_serialized_quotes(
+        serialized_quotes: &mut Value,
+        summaries: &[quote_refs::QuoteSummary],
+    ) {
+        let Some(items) = serialized_quotes.as_array_mut() else {
+            return;
+        };
+        for (idx, item) in items.iter_mut().enumerate() {
+            let Some(obj) = item.as_object_mut() else {
+                continue;
+            };
+            let item_id = obj.get("id").and_then(Value::as_str);
+            let summary = summaries
+                .get(idx)
+                .filter(|s| item_id.is_none_or(|id| s.id == id))
+                .or_else(|| item_id.and_then(|id| summaries.iter().find(|s| s.id == id)));
+            if let Some(full) = summary
+                .and_then(|s| s.resolved_path.as_deref())
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert("resolvedPath".into(), json!(full));
+            }
+        }
+    }
+
+    /// 校验、组装带引用的发送/编辑载荷，解析原位整文件与（Codex）行内 `@path` mention（含跨项目来源解析）并回填单源 `resolved_path`，随后序列化并暂存旁路索引。
     pub(crate) async fn prepare_quote_submission(
         &self,
         action: &str,
@@ -585,17 +651,20 @@ impl HarnessController {
             quote_refs::default_title_source(&assembled.pure_prompt, &assembled.quotes);
         let naming_source =
             quote_refs::naming_prompt_source(&assembled.pure_prompt, &assembled.quotes);
-        let sanitized_quotes = quote_refs::sanitize_quotes_for_storage(&assembled.quotes);
-        if codex_request {
-            Box::pin(self.resolve_codex_workspace_mentions(
-                payload,
-                Some(&mut assembled),
-                Some(&cross),
-                action == "editMessage",
-                authorization,
-            ))
-            .await;
-        }
+        Box::pin(self.resolve_workspace_mentions_and_quote_paths(
+            payload,
+            Some(&mut assembled),
+            Some(&cross),
+            action == "editMessage",
+            codex_request,
+            authorization,
+        ))
+        .await;
+        let mut sanitized_quotes = quote_refs::sanitize_quotes_for_storage(&assembled.quotes);
+        Self::attach_resolved_paths_to_serialized_quotes(
+            &mut sanitized_quotes,
+            &assembled.entry.quotes,
+        );
         payload["prompt"] = json!(assembled.assembled_prompt);
         payload["quotes"] = sanitized_quotes;
         // 保留前端 composerDraft.text 与 inlineQuotes（含 `_offset`/`_order`）原文不覆写，

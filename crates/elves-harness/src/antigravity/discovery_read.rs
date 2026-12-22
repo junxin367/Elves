@@ -1084,6 +1084,32 @@ impl Antigravity {
         let linux_cwd = Self::linux_cwd(config, &probe_cwd).await?;
         let effective_cwd = if config.is_local() {
             probe_cwd.clone()
+        } else if linux_cwd == "~" {
+            // `wsl.exe --cd ~` 支持波浪号，但 JSON-RPC `session/new` 不经 Shell 展开 `~`，需传真实绝对路径。
+            let detected_home = crate::preferences::peek_or_local(&self.directory)
+                .await
+                .and_then(|envs| {
+                    envs.into_iter()
+                        .find(|e| {
+                            crate::preferences::environment_matches_wsl(
+                                e,
+                                &config.distribution,
+                                &config.user,
+                                true,
+                            )
+                        })
+                        .map(|e| e.home)
+                })
+                .filter(|h| h.starts_with('/'));
+            detected_home.unwrap_or_else(|| {
+                if config.user == "root" {
+                    "/root".into()
+                } else if !config.user.is_empty() {
+                    format!("/home/{}", config.user)
+                } else {
+                    "/tmp".into()
+                }
+            })
         } else {
             linux_cwd.clone()
         };

@@ -651,11 +651,6 @@ impl Claude {
         self.catalog_store.hard_invalidate(instance_id).await;
     }
 
-    pub async fn models(self: &Arc<Self>, cwd: &str, force: bool) -> anyhow::Result<Value> {
-        let config = self.config()?;
-        self.models_in(config, cwd, force).await
-    }
-
     pub async fn models_in(
         self: &Arc<Self>,
         config: WslConfig,

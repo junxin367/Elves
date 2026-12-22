@@ -208,7 +208,7 @@ const toSessionSidebarState = (snapshot: RawSidebarResponse): SidebarState => ({
         ...(Array.isArray(p.roots) ? { roots: p.roots } : {}),
         ...(typeof p.synthetic === "boolean" ? { synthetic: p.synthetic } : {}),
         pinned: p.pinned,
-        instanceId: p.instanceId,
+        instanceId: typeof p.instanceId === "string" && p.instanceId ? p.instanceId : undefined,
         projectInstanceIds: p.projectInstanceIds,
         threads: (p.threads ?? []) as readonly SidebarThreadSummary[],
       }) satisfies SidebarProjectGroup,

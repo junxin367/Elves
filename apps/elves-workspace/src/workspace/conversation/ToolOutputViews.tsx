@@ -2,7 +2,7 @@ import { Button, Icon, cn } from "@elves/ui";
 import { useMemo, useRef, useState } from "react";
 import { MarkdownView } from "../../engines/markdown";
 import type { ToolResultPart, TranscriptMediaAsset } from "./conversationModel";
-import { resolveBackendTruncatedNote, slicePaginatedText } from "./toolPresentationModel";
+import { formatViewInNativeClientClause, resolveBackendTruncatedNote, slicePaginatedText } from "./toolPresentationModel";
 import {
   type PendingHydrationLookup,
   type ToolHydrateCallback,
@@ -215,6 +215,7 @@ export function GenericToolOutputBody({
   hydrationActionLabel,
   getPendingHydration,
   outputDataRole,
+  backend,
   onHydrate,
   onOpenMediaImage,
   className,
@@ -232,6 +233,7 @@ export function GenericToolOutputBody({
   readonly hydrationActionLabel?: string;
   readonly getPendingHydration?: PendingHydrationLookup;
   readonly outputDataRole?: string;
+  readonly backend?: string | null;
   readonly onHydrate?: ToolHydrateCallback;
   readonly onOpenMediaImage?: (asset: TranscriptMediaAsset, allMedia: readonly TranscriptMediaAsset[]) => void;
   readonly className?: string;
@@ -332,7 +334,7 @@ export function GenericToolOutputBody({
           if (!entry.part.source) {
             return (
               <span key={entry.key} className="attachment-placeholder my-2 block text-[0.85714rem] text-muted">
-                工具返回的图片暂不可用，请在 Codex 桌面查看。
+                {entry.part.placeholderText || `工具返回的图片暂不可用，${formatViewInNativeClientClause(backend)}。`}
               </span>
             );
           }

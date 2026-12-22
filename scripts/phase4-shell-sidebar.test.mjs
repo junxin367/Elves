@@ -482,6 +482,41 @@ test("实例多选筛选、置顶项目/会话保序、WSL 实例隔离与折叠
   );
 });
 
+test("无 Codex 边界（场景 A）：手动添加文件夹 instanceId 为空时在仅启用 Claude / WSL Claude / Antigravity 下保持可见", () => {
+  const projected = viewProjectors.projectSidebarData({
+    projects: [
+      { id: "elves-project-manual-null", name: "手动目录Null", cwd: "E:/manual-null", instanceId: null, threads: [] },
+      { id: "elves-project-manual-empty", name: "手动目录Empty", cwd: "E:/manual-empty", instanceId: "", threads: [] },
+      { id: "elves-project-codex-only", name: "仅Codex目录", cwd: "E:/codex-only", instanceId: "codex:local", threads: [] },
+    ],
+    threads: [],
+    pinned: [],
+    nextCursor: null,
+    hasMore: false,
+  });
+  assert.equal(projected.groups[0].instanceId, undefined, "instanceId: null 须归一化为 undefined");
+  assert.equal(projected.groups[1].instanceId, undefined, "instanceId: 空串 须归一化为 undefined");
+  assert.equal(projected.groups[2].instanceId, "codex:local");
+
+  for (const enabledOnly of [
+    [{ id: "claude:local", backend: "claude", enabled: true, ready: true, label: "Claude" }],
+    [{ id: "claude:wsl:wsl-elves-us", backend: "claude", enabled: true, ready: true, label: "Claude WSL" }],
+    [{ id: "antigravity:local", backend: "antigravity", enabled: true, ready: true, label: "Antigravity" }],
+  ]) {
+    const res = filterAndFlattenSidebar({
+      groups: projected.groups,
+      instances: enabledOnly,
+      instanceFilter: "all",
+      query: "",
+    });
+    assert.deepEqual(
+      res.flattenedItems.filter(row => row.kind === "project").map(row => row.projectId),
+      ["elves-project-manual-null", "elves-project-manual-empty"],
+      `仅启用 ${enabledOnly[0].id} 时无会话的手动添加文件夹必须可见，且仅归属 codex:local 的空项目不可见`,
+    );
+  }
+});
+
 test("OPT-026：部分侧栏快照不补回已移除项目的旧最近或置顶会话，不按相同目录误伤其他会话", async () => {
   const { mergeIncompleteSidebar } = await importWorkspaceModule("apps/elves-workspace/src/protocol/sidebar/list-state.ts");
   const hidden = { id: "hidden", projectId: "a" };

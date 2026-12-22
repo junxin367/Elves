@@ -1700,6 +1700,13 @@ impl CodexHarness {
             } else {
                 false
             };
+        let saved_project_action = (action == "pinProject"
+            || (action == "workspaceContext" && payload["threadId"].is_null()))
+            && if let Some(id) = payload["projectId"].as_str() {
+                self.saved_workspace_context(id).await.is_some()
+            } else {
+                false
+            };
         let lightweight_sidebar = action == "sidebar" && payload["lightweight"] == true;
         #[cfg(not(test))]
         if action == "sidebar" && !lightweight_sidebar && !self.catalog.is_loaded().await {
@@ -1714,20 +1721,23 @@ impl CodexHarness {
             && !lightweight_sidebar
             && !matches!(
                 action,
-                "sidePresence"
+                "sort"
+                    | "sidePresence"
                     | "backgroundTasks"
                     | "backgroundTaskDetail"
                     | "backgroundTaskRecords"
                     | "stopBackgroundTask"
             )
         {
-            self.start().await.map_err(|failure| {
-                if action == "deleteThread" {
+            if let Err(failure) = self.start().await
+                && !(saved_project_action && crate::codex_service::is_cli_not_found_error(&failure))
+            {
+                return Err(if action == "deleteThread" {
                     deletion::delete_preflight_failure(failure)
                 } else {
                     failure
-                }
-            })?;
+                });
+            }
         }
         let result = match action {
             "sidePresence" => {

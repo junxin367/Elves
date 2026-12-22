@@ -175,7 +175,7 @@ async fn spawn_service_with(allow_private: bool) -> anyhow::Result<RunningServic
         }
     }
     let message = if errors.is_empty() {
-        "未找到 Codex CLI 可执行文件".to_string()
+        CODEX_CLI_NOT_FOUND_MSG.to_string()
     } else {
         format!("无法启动 Codex CLI app-server：{}", errors.join("；"))
     };
@@ -184,6 +184,14 @@ async fn spawn_service_with(allow_private: bool) -> anyhow::Result<RunningServic
         json!({ "error": truncate_error(&message) }),
     );
     bail!(message)
+}
+
+pub(crate) const CODEX_CLI_NOT_FOUND_MSG: &str = "未找到 Codex CLI 可执行文件";
+
+pub(crate) fn is_cli_not_found_error(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.to_string().contains(CODEX_CLI_NOT_FOUND_MSG))
 }
 
 async fn spawn_candidate(

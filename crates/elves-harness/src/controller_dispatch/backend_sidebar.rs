@@ -49,6 +49,16 @@ impl HarnessController {
             {
                 Ok(value) => value,
                 Err(failure)
+                    if is_sidebar && crate::codex_service::is_cli_not_found_error(&failure) =>
+                {
+                    // 本机未安装 Codex CLI 时不阻断侧栏，也不伪造“Codex 项目目录暂不可用”告警，直接回退本地文件夹与已启用实例发现。
+                    authorization.check().await?;
+                    self.engines
+                        .codex()
+                        .folder_sidebar(lightweight_sidebar)
+                        .await
+                }
+                Err(failure)
                     if is_sidebar
                         && enabled_instances.as_ref().map_or(include_claude, |ids| {
                             ids.iter().any(|id| {
@@ -345,7 +355,7 @@ impl HarnessController {
         &self,
         id: &str,
     ) -> anyhow::Result<claude::WslConfig> {
-        if let Ok(default) = self.engines.claude().config()
+        if let Some(default) = self.engines.claude().explicit_or_test_config()
             && id == default.instance_id()
         {
             return Ok(default);
@@ -361,6 +371,87 @@ impl HarnessController {
             user: instance.user,
             executable: instance.executable,
         })
+    }
+
+    pub(crate) async fn claude_default_config(&self) -> anyhow::Result<claude::WslConfig> {
+        if let Some(explicit) = self.engines.claude().explicit_config()? {
+            return Ok(explicit);
+        }
+        let environments = preferences::detect(&self.state_dir, false).await;
+        let enabled_ids = self
+            .engines
+            .shared_settings()
+            .enabled_instance_ids_with_prefix("claude:")
+            .await;
+        let mut candidates: Vec<_> = instances::catalog(&environments)
+            .into_iter()
+            .filter(|instance| instance.backend == "claude" && instance.ready)
+            .collect();
+        // 优先使用共享设置中已启用的 Claude 实例；同优先级下优先本机 Windows Claude，其次 WSL Claude。
+        candidates.sort_by_key(|instance| {
+            (
+                !enabled_ids.iter().any(|id| id == &instance.id),
+                !instance.distribution.is_empty(),
+            )
+        });
+        if let Some(instance) = candidates.into_iter().next() {
+            return Ok(claude::WslConfig {
+                distribution: instance.distribution,
+                user: instance.user,
+                executable: instance.executable,
+            });
+        }
+        #[cfg(test)]
+        if let Some(test_cfg) = self.engines.claude().explicit_or_test_config() {
+            return Ok(test_cfg);
+        }
+        Err(ApiError::new(409, "未检测到可用的 Claude 实例（需要官方 claude CLI）").into())
+    }
+
+    /// 为 `/api/session` 提供零 `wsl.exe` 阻塞的首屏实例提示（`codexInstalled`、`claudeInstanceId`、`claudeWslDistribution`）。
+    pub(crate) async fn session_bootstrap_instance_hints(
+        &self,
+    ) -> (bool, Option<String>, Option<String>) {
+        if let Some(environments) = preferences::peek_or_local(&self.state_dir).await {
+            let catalog = instances::catalog(&environments);
+            let mut codex_installed = catalog
+                .iter()
+                .any(|item| item.id == "codex:local" && item.installed);
+            #[cfg(test)]
+            if self.engines.test_backend().is_some() {
+                codex_installed = true;
+            }
+            if let Ok(Some(explicit)) = self.engines.claude().explicit_config() {
+                let id = explicit.instance_id();
+                let distro = (!explicit.distribution.is_empty()).then_some(explicit.distribution);
+                return (codex_installed, Some(id), distro);
+            }
+            let enabled_ids = self
+                .engines
+                .shared_settings()
+                .enabled_instance_ids_with_prefix("claude:")
+                .await;
+            let mut claude_candidates: Vec<_> = catalog
+                .into_iter()
+                .filter(|item| item.backend == "claude" && item.ready)
+                .collect();
+            claude_candidates.sort_by_key(|item| {
+                (
+                    !enabled_ids.iter().any(|id| id == &item.id),
+                    !item.distribution.is_empty(),
+                )
+            });
+            if let Some(chosen) = claude_candidates.into_iter().next() {
+                let distro = (!chosen.distribution.is_empty()).then_some(chosen.distribution);
+                return (codex_installed, Some(chosen.id), distro);
+            }
+            return (codex_installed, None, None);
+        }
+        let fallback = self.engines.claude().explicit_or_test_config();
+        let id = fallback.as_ref().map(|cfg| cfg.instance_id());
+        let distro =
+            fallback.and_then(|cfg| (!cfg.distribution.is_empty()).then_some(cfg.distribution));
+        (true, id, distro)
     }
 
     /// 按共享设置中已启用的 Antigravity 实例执行一次启动期纯只读会话发现预热。

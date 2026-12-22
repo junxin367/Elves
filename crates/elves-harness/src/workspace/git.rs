@@ -33,7 +33,7 @@ pub(super) fn verify_cached_workspace_root(
             }
             cursor = cursor.parent()?;
         }
-        if !workspace_root_matches(cwd, &entry.root) {
+        if !workspace_root_matches(&canonical_cwd, &entry.root) {
             return None;
         }
         return Some(entry.root.clone());
@@ -44,7 +44,7 @@ pub(super) fn verify_cached_workspace_root(
             return None;
         }
     }
-    if !workspace_root_matches(cwd, &entry.root) {
+    if !workspace_root_matches(&canonical_cwd, &entry.root) {
         return None;
     }
     Some(entry.root.clone())
@@ -132,22 +132,23 @@ pub(crate) async fn resolve_workspace_root(
     let (verified_root, cache_entry) = tokio::task::spawn_blocking(move || {
         let root = std::fs::canonicalize(root)
             .map_err(|_| ApiError::new(404, "当前会话的工作目录已失效"))?;
-        if !workspace_root_matches(&cwd, &root) {
+        let canonical_cwd = std::fs::canonicalize(&cwd)
+            .map_err(|_| ApiError::new(404, "当前会话的工作目录已失效"))?;
+        // Windows 下传入的 cwd 常不带 `\\?\` 前缀（如 add_local_folder 返回值），与 canonicalize(root) 直接 starts_with 会误判 403。
+        if !workspace_root_matches(&canonical_cwd, &root) {
             return Err(ApiError::new(403, "项目目录与当前会话不一致"));
         }
-        let cache_entry = std::fs::canonicalize(&cwd).ok().map(|canonical_cwd| {
-            let git_marker = if is_git_repo {
-                git_marker_fingerprint(&root)
-            } else {
-                None
-            };
-            WorkspaceRootCacheEntry {
-                root: root.clone(),
-                canonical_cwd,
-                is_git_repo,
-                git_marker,
-                loaded_at: Instant::now(),
-            }
+        let git_marker = if is_git_repo {
+            git_marker_fingerprint(&root)
+        } else {
+            None
+        };
+        let cache_entry = Some(WorkspaceRootCacheEntry {
+            root: root.clone(),
+            canonical_cwd,
+            is_git_repo,
+            git_marker,
+            loaded_at: Instant::now(),
         });
         Ok((root, cache_entry))
     })

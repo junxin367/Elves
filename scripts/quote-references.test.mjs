@@ -1475,6 +1475,36 @@ test("[LP-0653] locateQuoteTarget 跨面板消息定位、隐藏侧边激活核�
   // 14) 兜底无法定位
   assert.equal(await quotesBarMod.locateQuoteTarget({ id: "q-unk", kind: "file", text: "" }, { onNotice }), false);
   assert.equal(notices.at(-1).msg, "无法定位该引用来源");
+
+  // 15) 跨项目/跨会话文件引用经 locateQuoteFromConversationPane 必须完整透传第 3 参数 scope ({ threadId, projectId })
+  const capturedOpenCalls = [];
+  const crossLocated = await quotesBarMod.locateQuoteFromConversationPane(
+    {
+      id: "q-cross-file",
+      kind: "workspaceFile",
+      sourcePath: "src/cross.ts",
+      lineStart: 12,
+      sourceThreadId: "thread-origin-1",
+      sourceProjectId: "proj-origin-1",
+      text: "const x = 1;",
+    },
+    {
+      hostEl: null,
+      controller: null,
+      openFile: async (filePath, line, scope) => {
+        capturedOpenCalls.push({ filePath, line, scope });
+      },
+      onNotice,
+    },
+  );
+  assert.equal(crossLocated, true);
+  assert.deepEqual(capturedOpenCalls, [
+    {
+      filePath: "src/cross.ts",
+      line: 12,
+      scope: { threadId: "thread-origin-1", projectId: "proj-origin-1" },
+    },
+  ]);
 });
 
 // LP-0305：旧用例搬自 ref/scripts/quote-references.test.mjs:2528,2599,3157

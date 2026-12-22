@@ -1089,6 +1089,325 @@ async fn sidebar_without_codex_reads_saved_projects_without_starting_the_backend
 }
 
 #[tokio::test]
+async fn sort_and_pin_local_project_succeed_without_codex_cli() {
+    let temp_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../temp");
+    std::fs::create_dir_all(&temp_root).unwrap();
+    let directory = tempfile::Builder::new()
+        .prefix("sort-pin-no-codex-")
+        .tempdir_in(&temp_root)
+        .unwrap();
+    install_test_access_key(directory.path());
+    // 不安装 OfflineTestBackend，真实走 CodexHarness::call 分派路径；sort 与本地项目 pinProject 均不得触发 start() / Codex CLI。
+    let controller = HarnessController::new(directory.path().to_path_buf()).unwrap();
+    controller.publish_access_policy(&RemoteAccessSettings {
+        enabled: true,
+        ..Default::default()
+    });
+    controller.tunnel.set_running(true);
+    let device = register_test_device(
+        &controller,
+        "sort-pin-device",
+        "无 Codex 排序置顶测试",
+        "sort-pin-token",
+        3_600_000,
+    )
+    .await;
+    let auth = controller.authorization(device, Some("send"));
+    let folder = directory.path().join("pin-sort-no-codex");
+    std::fs::create_dir(&folder).unwrap();
+    let project = controller
+        .engines
+        .codex()
+        .add_local_folder(folder.to_str().unwrap())
+        .await
+        .unwrap();
+    let project_id = project["id"].as_str().unwrap();
+
+    for payload in [
+        json!({"target":"grouping","mode":"manual","grouping":"list"}),
+        json!({"target":"chats","mode":"manual"}),
+        json!({"target":"projects","mode":"updated_at"}),
+        json!({"target":"pinned","mode":"updated_at"}),
+    ] {
+        let res = call_ok(&auth, "sort", payload).await;
+        assert_eq!(res, json!({"ok": true}));
+    }
+    let pin_res = call_ok(
+        &auth,
+        "pinProject",
+        json!({"projectId": project_id, "pinned": true}),
+    )
+    .await;
+    assert_eq!(pin_res, json!({"ok": true}));
+    let merged = controller
+        .engines
+        .codex()
+        .merge_local_projects(vec![])
+        .await;
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0]["id"], project_id);
+    assert_eq!(merged[0]["pinned"], true);
+    assert!(crate::codex_service::is_cli_not_found_error(
+        &anyhow::anyhow!(crate::codex_service::CODEX_CLI_NOT_FOUND_MSG)
+    ));
+    assert!(!crate::codex_service::is_cli_not_found_error(
+        &anyhow::anyhow!("Codex unavailable")
+    ));
+}
+
+#[tokio::test]
+async fn session_bootstrap_and_sidebar_without_codex_do_not_leak_wsl_elves_us() {
+    let temp_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../temp");
+    std::fs::create_dir_all(&temp_root).unwrap();
+    let dir_claude = tempfile::Builder::new()
+        .prefix("session-only-claude-")
+        .tempdir_in(&temp_root)
+        .unwrap();
+    install_test_access_key(dir_claude.path());
+    // 不注入 test_backend，真实走 catalog.installed 判定；仅本机 claude:local 就绪且未安装 codex。
+    let ctrl_claude = HarnessController::new(dir_claude.path().to_path_buf()).unwrap();
+    ctrl_claude.publish_access_policy(&RemoteAccessSettings {
+        enabled: true,
+        ..Default::default()
+    });
+    ctrl_claude.tunnel.set_running(true);
+    let fake_claude = dir_claude
+        .path()
+        .join("fake-claude")
+        .to_string_lossy()
+        .into_owned();
+    let claude_only_env: preferences::Environment = serde_json::from_value(json!({
+        "id": "local",
+        "label": "本机",
+        "distribution": "",
+        "user": "",
+        "home": dir_claude.path().to_string_lossy(),
+        "claudeExecutable": fake_claude,
+        "executables": { "claude": fake_claude },
+        "configured": false,
+        "error": null,
+        "codexHome": dir_claude.path().join("isolated-codex").to_string_lossy(),
+        "claudeHome": dir_claude.path().join("isolated-claude").to_string_lossy()
+    }))
+    .unwrap();
+    preferences::fixture_environments(dir_claude.path(), vec![claude_only_env]).await;
+    let state_claude = test_web_state(ctrl_claude.clone());
+    let (_, headers_claude) = login_cookie_headers(&state_claude).await;
+    let session_claude = http_api::session(axum::extract::State(state_claude), headers_claude)
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(session_claude["codexInstalled"], false, "{session_claude}");
+    assert_eq!(
+        session_claude["claudeInstanceId"], "claude:local",
+        "{session_claude}"
+    );
+    assert!(
+        session_claude["claudeWslDistribution"].is_null(),
+        "{session_claude}"
+    );
+
+    let dir_agy = tempfile::Builder::new()
+        .prefix("session-only-agy-")
+        .tempdir_in(&temp_root)
+        .unwrap();
+    install_test_access_key(dir_agy.path());
+    let ctrl_agy = HarnessController::new(dir_agy.path().to_path_buf()).unwrap();
+    ctrl_agy.publish_access_policy(&RemoteAccessSettings {
+        enabled: true,
+        ..Default::default()
+    });
+    ctrl_agy.tunnel.set_running(true);
+    let fake_agy = dir_agy
+        .path()
+        .join("fake-agy")
+        .to_string_lossy()
+        .into_owned();
+    let agy_only_env: preferences::Environment = serde_json::from_value(json!({
+        "id": "local",
+        "label": "本机",
+        "distribution": "",
+        "user": "",
+        "home": dir_agy.path().to_string_lossy(),
+        "claudeExecutable": "",
+        "executables": { "antigravity": fake_agy },
+        "configured": false,
+        "error": null,
+        "codexHome": dir_agy.path().join("isolated-codex").to_string_lossy(),
+        "claudeHome": dir_agy.path().join("isolated-claude").to_string_lossy()
+    }))
+    .unwrap();
+    preferences::fixture_environments(dir_agy.path(), vec![agy_only_env]).await;
+    let state_agy = test_web_state(ctrl_agy.clone());
+    let (_, headers_agy) = login_cookie_headers(&state_agy).await;
+    let session_agy = http_api::session(axum::extract::State(state_agy), headers_agy)
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(session_agy["codexInstalled"], false, "{session_agy}");
+    assert!(session_agy["claudeInstanceId"].is_null(), "{session_agy}");
+    assert!(
+        session_agy["claudeWslDistribution"].is_null(),
+        "{session_agy}"
+    );
+
+    // 验证当 Codex 返回 CODEX_CLI_NOT_FOUND_MSG 时，sidebar 静默回退本地文件夹列表且无虚假告警。
+    struct MissingCodexCli;
+    #[async_trait]
+    impl TestRemoteBackend for MissingCodexCli {
+        async fn call(&self, action: &str, _: Value) -> anyhow::Result<Value> {
+            assert_eq!(action, "sidebar");
+            anyhow::bail!("{}", crate::codex_service::CODEX_CLI_NOT_FOUND_MSG);
+        }
+    }
+    let (sidebar_dir, sidebar_auth) = harness_authorization_fixture(None).await;
+    let engines = &sidebar_auth.controller.engines;
+    assert!(engines.set_test_backend(Arc::new(MissingCodexCli)).is_ok());
+    let folder = sidebar_dir.path().join("local-only-project");
+    std::fs::create_dir(&folder).unwrap();
+    let project = engines
+        .codex()
+        .add_local_folder(folder.to_str().unwrap())
+        .await
+        .unwrap();
+    for ids in [
+        json!(["codex:local"]),
+        json!(["codex:local", "claude:local"]),
+        json!(["codex:local", "antigravity:local"]),
+        json!(["claude:local"]),
+    ] {
+        let sidebar = call_ok(
+            &sidebar_auth,
+            "sidebar",
+            json!({"enabledInstanceIds": ids, "lightweight": true}),
+        )
+        .await;
+        assert!(sidebar["projectPreferencesWarning"].is_null(), "{sidebar}");
+        assert!(
+            sidebar["projects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["id"] == project["id"]),
+            "{sidebar}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn workspace_context_for_saved_app_project_falls_back_when_codex_cli_missing() {
+    let temp_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../temp");
+    std::fs::create_dir_all(&temp_root).unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("saved-app-ctx-")
+        .tempdir_in(&temp_root)
+        .unwrap();
+    install_test_access_key(dir.path());
+    let project_dir = dir.path().join("legacy-app-workspace");
+    std::fs::create_dir(&project_dir).unwrap();
+    let cwd = project_dir.to_string_lossy().into_owned();
+    std::fs::write(
+        dir.path().join(".codex-global-state.json"),
+        serde_json::to_vec(&json!({
+            "local-projects": {
+                "legacy-app-proj": {
+                    "name": "历史 App 项目",
+                    "rootPaths": [cwd]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let controller = HarnessController::new(dir.path().to_path_buf()).unwrap();
+    controller.engines.set_harness_connected(true);
+    assert!(controller.engines.is_harness_connected());
+    let codex = controller.engines.codex();
+    // 校验 codex/mod.rs saved_project_action 条件与 codex/reads.rs 无连接回退逻辑均命中该历史项目。
+    let saved_ctx = codex.saved_workspace_context("legacy-app-proj").await;
+    if let Some(saved) = saved_ctx {
+        assert_eq!(saved["cwd"], cwd);
+        assert_eq!(saved["projectId"], "legacy-app-proj");
+    }
+    let resolved = codex
+        .workspace_context(&json!({"projectId": "legacy-app-proj"}))
+        .await
+        .unwrap();
+    assert_eq!(resolved["ok"], true, "{resolved}");
+    assert_eq!(resolved["cwd"], cwd, "{resolved}");
+    assert_eq!(resolved["projectId"], "legacy-app-proj", "{resolved}");
+    assert!(crate::codex_service::is_cli_not_found_error(
+        &anyhow::anyhow!(crate::codex_service::CODEX_CLI_NOT_FOUND_MSG)
+    ));
+}
+
+#[tokio::test]
+async fn harness_diagnostics_respects_disabled_codex_and_enabled_claude_only() {
+    struct ForbidCodexDiagSidebar(std::sync::atomic::AtomicUsize);
+    #[async_trait]
+    impl TestRemoteBackend for ForbidCodexDiagSidebar {
+        async fn call(&self, action: &str, _: Value) -> anyhow::Result<Value> {
+            if action == "sidebar" {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                anyhow::bail!("codex:local 已禁用，diagnostics 不应请求 Codex sidebar");
+            }
+            anyhow::bail!("unexpected action: {action}");
+        }
+    }
+
+    let (dir, auth) = harness_fixture_with_store(None).await;
+    let auth = desktop_authorization(auth).await;
+    let controller = &auth.controller;
+    let backend = Arc::new(ForbidCodexDiagSidebar(Default::default()));
+    assert!(controller.engines.set_test_backend(backend.clone()).is_ok());
+    let local_env: preferences::Environment = serde_json::from_value(json!({
+        "id": "local",
+        "label": "本机",
+        "distribution": "",
+        "user": "",
+        "home": dir.path().to_string_lossy(),
+        "claudeExecutable": dir.path().join("fake-claude").to_string_lossy(),
+        "executables": {"claude": dir.path().join("fake-claude").to_string_lossy()},
+        "configured": false,
+        "error": null,
+        "codexHome": dir.path().join("isolated-codex").to_string_lossy(),
+        "claudeHome": dir.path().join("isolated-claude").to_string_lossy()
+    }))
+    .unwrap();
+    preferences::fixture_environments(dir.path(), vec![local_env]).await;
+    controller
+        .engines
+        .shared_settings()
+        .update(
+            &json!({
+                "operation": "save",
+                "expectedRevision": 0,
+                "patch": {
+                    "sessionInstances": {
+                        "codex:local": false,
+                        "claude:local": true
+                    }
+                }
+            }),
+            &auth,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        controller.diagnostic_enabled_instance_ids().await,
+        vec!["claude:local".to_owned()]
+    );
+    let snapshot = call_ok(&auth, "harnessDiagnostics", json!({})).await;
+    assert_eq!(snapshot["ok"], true, "{snapshot}");
+    assert_eq!(
+        backend.0.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "禁用 codex:local 且仅启用 claude:local 时，harnessDiagnostics 不得强拉 codex sidebar"
+    );
+}
+
+#[tokio::test]
 async fn session_instances_route_rejects_cross_instance_writes_and_filters_disabled_rows() {
     let (directory, authorization) = native_pin_fixture(json!({})).await;
     let controller = &authorization.controller;

@@ -2,16 +2,6 @@ use super::*;
 use crate::queue_input::publish_queue_changed;
 
 impl Claude {
-    pub async fn create(
-        self: &Arc<Self>,
-        payload: &Value,
-        cwd: &str,
-        authorization: &HarnessAuthorization,
-    ) -> anyhow::Result<Value> {
-        let config = self.config()?;
-        self.create_in(config, payload, cwd, authorization).await
-    }
-
     pub async fn create_in(
         self: &Arc<Self>,
         config: WslConfig,

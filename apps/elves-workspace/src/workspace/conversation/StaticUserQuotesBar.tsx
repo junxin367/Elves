@@ -295,7 +295,11 @@ export function locateQuoteFromConversationPane(
     readonly controller: ScrollAnchorController | null;
     readonly scrollToItem?: ((messageId: string) => boolean) | null;
     readonly openChange?: LocateQuoteTargetOptions["openChange"];
-    readonly openFile?: (path: string, line?: number | null) => void;
+    readonly openFile?: (
+      path: string,
+      line?: number | null,
+      options?: { readonly threadId?: string | null; readonly projectId?: string | null },
+    ) => void | Promise<void>;
     readonly onNotice?: (message: string, isError?: boolean) => void;
   },
 ): Promise<boolean> {
@@ -314,8 +318,8 @@ export function locateQuoteFromConversationPane(
     activateThreadTab: threadId => useReaderStore.getState().activateThreadTab(threadId),
     openChange: ctx.openChange,
     openFile: ctx.openFile
-      ? async (filePath, line) => {
-          await ctx.openFile?.(filePath, line);
+      ? async (filePath, line, scope) => {
+          await ctx.openFile?.(filePath, line, scope);
         }
       : undefined,
     onNotice: ctx.onNotice,

@@ -1458,6 +1458,8 @@ pub(super) async fn session(
         .shared_settings()
         .snapshot()
         .await?;
+    let (codex_installed, claude_instance_id, claude_wsl_distribution) =
+        state.controller.session_bootstrap_instance_hints().await;
     let mut response = json!({"ok":true,"device":device.public(),
         "sharedSettings":shared_settings,
         "serviceConnected":service_connected,
@@ -1465,8 +1467,8 @@ pub(super) async fn session(
         "toolRuntime":crate::tool_runtime::current().diagnostic_value(),
         "readOnly":policy.read_only,"allowApprovals":policy.allow_approvals && native_write_available,
         "claudeAllowApprovals":policy.allow_approvals,
-        "claudeWslDistribution":state.controller.engines.claude().wsl_distribution(),
-        "claudeInstanceId":state.controller.engines.claude().config().ok().map(|config| config.instance_id()),
+        "claudeWslDistribution":claude_wsl_distribution,
+        "claudeInstanceId":claude_instance_id,
         "diagnosticsRequest":diagnostics_request,
         "capabilities":{"imageInput":native_write_available,"localFileInput":true,"queuedImageRemoval":native_write_available,
         "queuedImageEditing":native_write_available,"queueEditRecovery":native_write_available,
@@ -1481,6 +1483,7 @@ pub(super) async fn session(
         // 用户要求仅本机开放宿主机应用启动；远程 PC、手机与 Android 不声明此能力。
         "sessionMetrics":true,"workspaceOpenIn":open_in::available(&state, &device),
         "claudeSessions":true,"claudeProjectTrust":true,"claudeSubscriptionUsage":true}});
+    response["codexInstalled"] = json!(codex_installed);
     response["capabilities"]["queuedDraftEditing"] = json!(native_write_available);
     response["capabilities"]["conversationNamingMessages"] = json!(true);
     // 老页面的 Claude/AGY 删除确认只承诺移出列表，必须经新版永久删除确认才能改变原生历史。

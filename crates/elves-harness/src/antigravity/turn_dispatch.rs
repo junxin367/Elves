@@ -26,14 +26,27 @@ impl Antigravity {
         authorization.check().await?;
 
         let goal_mode = payload["goalMode"] == true;
-        let resolved_cwd = if cwd.is_empty() {
-            if config.is_local() {
-                let dir = self.directory.join("antigravity-workspaces");
-                std::fs::create_dir_all(&dir)?;
-                dir.to_string_lossy().into_owned()
-            } else {
-                String::new()
+        struct StandaloneWorkspaceGuard(Option<PathBuf>);
+        impl Drop for StandaloneWorkspaceGuard {
+            fn drop(&mut self) {
+                if let Some(dir) = self.0.take() {
+                    let _ = std::fs::remove_dir(&dir);
+                }
             }
+        }
+        let mut standalone_guard = StandaloneWorkspaceGuard(None);
+        let resolved_cwd = if cwd.is_empty() {
+            // 与 Claude 无项目会话（claude-workspaces/<uuid>）对齐：
+            // 本地与 WSL 均分配会话专属隔离工作目录，WSL 实例经 Self::linux_cwd 映射为 `/mnt/<drive>/...` 绝对路径，
+            // 避免 JSON-RPC `session/new` 收到未展开的 `"~"`，并保证工作区 8 个文件接口与 Open in（WSL / CLI 续接）可用。
+            let dir = self
+                .directory
+                .join("antigravity-workspaces")
+                .join(uuid::Uuid::new_v4().to_string());
+            std::fs::create_dir_all(&dir)?;
+            let path_text = dir.to_string_lossy().into_owned();
+            standalone_guard.0 = Some(dir);
+            path_text
         } else {
             cwd.to_owned()
         };
@@ -171,6 +184,7 @@ impl Antigravity {
                 return Err(err);
             }
         }
+        standalone_guard.0 = None;
         // 必须在正式会话写入 saved 后，再以正式会话 ID 注册 runtime 并启动监听泵，
         // 避免 session/update（思考、工具、回复）与 session/request_permission 误投到临时占位 ID 而丢失。
         let runtime = mount

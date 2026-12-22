@@ -524,8 +524,18 @@ export function syncProtocolCreationTarget(input: {
   readonly instanceId?: string | null;
 }): void {
   setCreationProject(input.projectId ?? "");
-  assignCreationBackend(input.backend || "codex");
-  setCreationInstanceId(input.instanceId || "codex:local");
+  const hasExplicitInstance = input.instanceId !== undefined;
+  const cleanInstanceId = typeof input.instanceId === "string" ? input.instanceId.trim() : "";
+  const derivedBackend = cleanInstanceId.startsWith("claude:")
+    ? "claude"
+    : cleanInstanceId.startsWith("antigravity:")
+      ? "antigravity"
+      : cleanInstanceId.startsWith("codex:")
+        ? "codex"
+        : "";
+  const nextBackend = (typeof input.backend === "string" && input.backend.trim()) || derivedBackend || "codex";
+  assignCreationBackend(nextBackend);
+  setCreationInstanceId(hasExplicitInstance ? cleanInstanceId : nextBackend === "codex" ? "codex:local" : "");
 }
 
 function readHeaderText(value: unknown): string {

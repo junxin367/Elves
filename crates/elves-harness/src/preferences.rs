@@ -1203,6 +1203,50 @@ pub(super) async fn detect(directory: &Path, force: bool) -> Vec<Environment> {
         .clone()
 }
 
+/// 供 `/api/session` 首屏握手零 `wsl.exe` 阻塞地读取当前已知环境目录：
+/// - 测试构建仅在显式注入 `fixture_environments` 时返回夹具，否则返回 `None` 保持单测与宿主机隔离；
+/// - 正式运行优先命中 `ENVIRONMENTS` 内存快照，未命中时仅在阻塞线程池读取本机 `PATH` 与已落盘的 `wsl-environments-cache.json`。
+#[allow(unreachable_code)]
+pub(crate) async fn peek_or_local(directory: &Path) -> Option<Vec<Environment>> {
+    #[cfg(test)]
+    {
+        return TEST_ENVIRONMENTS
+            .get_or_init(|| Mutex::new(BTreeMap::new()))
+            .lock()
+            .await
+            .get(directory)
+            .cloned();
+    }
+    if let Some(snap) = ENVIRONMENTS
+        .get_or_init(|| std::sync::RwLock::new(HashMap::new()))
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(directory)
+        .cloned()
+    {
+        return Some(snap.values.clone());
+    }
+    let dir_owned = directory.to_path_buf();
+    let values = tokio::task::spawn_blocking(move || {
+        let local = native_environment();
+        let persisted = load_persisted_wsl_environments(&dir_owned);
+        let mut entries: Vec<Environment> =
+            persisted.into_values().map(|entry| entry.env).collect();
+        entries.sort_by(|a, b| {
+            a.distribution
+                .to_ascii_lowercase()
+                .cmp(&b.distribution.to_ascii_lowercase())
+        });
+        let mut all = Vec::with_capacity(1 + entries.len());
+        all.push(local);
+        all.extend(entries);
+        all
+    })
+    .await
+    .unwrap_or_else(|_| vec![native_environment()]);
+    Some(values)
+}
+
 pub(super) async fn environments_value(
     state: &WebState,
     device: crate::Device,
@@ -1358,6 +1402,56 @@ async fn probe_verified_wsl_environment(
 pub(super) async fn harness_file_roots(context: &Value) -> Result<Vec<PathBuf>, ApiError> {
     // 用户要求文件访问覆盖当前 harness 的配置、指令、Skill 和插件；
     // 目录只由服务端确认的实例推导，不能接受客户端指定用户目录或借用另一实例。
+    // 新建会话按 projectId 读取 workspaceContext 时不含 threadId / backend / instanceId，
+    // 远程端在新建态切换 Claude / Antigravity（含已检测 WSL 实例）点击已选 Skill 芯片预览 SKILL.md 时放行已确认的引擎目录。
+    if context["threadId"].is_null()
+        && context.get("backend").is_none()
+        && context.get("instanceId").is_none()
+        && context.get("projectId").is_some_and(|v| !v.is_null())
+    {
+        let mut all_roots = Vec::new();
+        let local_env = native_environment();
+        for b in ["codex", "claude", "antigravity"] {
+            if let Ok(roots) = harness_roots(&local_env, b) {
+                for root in roots {
+                    if !all_roots.contains(&root) {
+                        all_roots.push(root);
+                    }
+                }
+            }
+        }
+        let mut cached_wsl_envs: Vec<Environment> = ENVIRONMENTS
+            .get_or_init(|| std::sync::RwLock::new(HashMap::new()))
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .flat_map(|snap| snap.values.iter().cloned())
+            .filter(|env| !env.distribution.is_empty() && env.error.is_none())
+            .collect();
+        #[cfg(test)]
+        {
+            cached_wsl_envs = TEST_ENVIRONMENTS
+                .get_or_init(|| Mutex::new(BTreeMap::new()))
+                .lock()
+                .await
+                .values()
+                .flat_map(|list| list.iter().cloned())
+                .filter(|env| !env.distribution.is_empty() && env.error.is_none())
+                .collect();
+        }
+        for env in &cached_wsl_envs {
+            for b in ["claude", "antigravity"] {
+                if let Ok(roots) = harness_roots(env, b) {
+                    for root in roots {
+                        if !all_roots.contains(&root) {
+                            all_roots.push(root);
+                        }
+                    }
+                }
+            }
+        }
+        return Ok(all_roots);
+    }
     let backend = context["backend"].as_str().unwrap_or("codex");
     let environment = match backend {
         "codex"
@@ -2001,6 +2095,51 @@ mod tests {
                 403
             );
         }
+    }
+
+    #[tokio::test]
+    async fn harness_file_roots_allows_local_and_cached_wsl_engine_dirs_for_new_session_project_context()
+     {
+        let local_env = native_environment();
+        let temp = tempfile::tempdir().unwrap();
+        let wsl_env: Environment = serde_json::from_value(json!({
+            "id": "wsl:fixture-distro",
+            "label": "WSL · fixture-distro",
+            "distribution": "fixture-distro",
+            "user": "elves-test",
+            "home": "/home/elves-test",
+            "claudeExecutable": "/usr/local/bin/claude",
+            "executables": {"claude": "/usr/local/bin/claude"},
+            "configured": false,
+            "error": null,
+            "codexHome": "",
+            "claudeHome": "/home/elves-test/.claude"
+        }))
+        .unwrap();
+        fixture_environments(temp.path(), vec![wsl_env.clone()]).await;
+
+        let roots = harness_file_roots(&json!({"threadId": null, "projectId": "proj-1"}))
+            .await
+            .unwrap();
+        for backend in ["claude", "antigravity"] {
+            for expected in harness_roots(&local_env, backend).unwrap() {
+                assert!(
+                    roots.contains(&expected),
+                    "新建项目上下文应放行本机 {backend} 目录 {expected:?}，实际：{roots:?}"
+                );
+            }
+            for expected in harness_roots(&wsl_env, backend).unwrap() {
+                assert!(
+                    roots.contains(&expected),
+                    "新建项目上下文应放行已缓存 WSL {backend} 目录 {expected:?}，实际：{roots:?}"
+                );
+            }
+        }
+        TEST_ENVIRONMENTS
+            .get_or_init(|| Mutex::new(BTreeMap::new()))
+            .lock()
+            .await
+            .remove(temp.path());
     }
 
     #[test]

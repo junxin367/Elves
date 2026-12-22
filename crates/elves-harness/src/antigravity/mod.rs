@@ -2757,7 +2757,7 @@ impl Antigravity {
         if cwd.is_empty() {
             return Ok("~".into());
         }
-        if cwd.starts_with('/') {
+        if cwd.starts_with('/') && !cwd.starts_with("//?/") {
             return Ok(cwd.to_owned());
         }
         let path = Path::new(cwd);
@@ -2778,10 +2778,14 @@ impl Antigravity {
                 }
             }
         }
-        let bytes = cwd.as_bytes();
+        let clean = cwd
+            .strip_prefix(r"\\?\")
+            .or_else(|| cwd.strip_prefix("//?/"))
+            .unwrap_or(cwd);
+        let bytes = clean.as_bytes();
         if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
             let drive = (bytes[0] as char).to_ascii_lowercase();
-            let rest = cwd[2..].replace('\\', "/");
+            let rest = clean[2..].replace('\\', "/");
             let rest = rest.trim_start_matches('/');
             return Ok(if rest.is_empty() {
                 format!("/mnt/{drive}")

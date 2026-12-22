@@ -75,6 +75,7 @@ import {
   extractCommandText,
   extractToolResultParts,
   flushPendingActivityTransition,
+  formatViewInNativeClientClause,
   genericToolPresentation,
   isGenericToolFailed,
   splitActivityBlocks,
@@ -1702,7 +1703,7 @@ function readToolSurface(rec: Record<string, unknown>): Record<string, unknown> 
   return undefined;
 }
 
-function projectActivityStep(raw: ThreadTurnItem, stepIndex = 0): ActivityStepItem | null {
+function projectActivityStep(raw: ThreadTurnItem, stepIndex = 0, backend?: ConversationBackend): ActivityStepItem | null {
   const rec = raw as Record<string, unknown>;
   const status = normalizeActivityStatus(raw.status);
   const durationMs = typeof rec.durationMs === "number" && Number.isFinite(rec.durationMs) ? rec.durationMs : undefined;
@@ -1845,7 +1846,7 @@ function projectActivityStep(raw: ThreadTurnItem, stepIndex = 0): ActivityStepIt
     const errMsg =
       typeof rec.error === "object" && rec.error ? readNonEmptyString((rec.error as Record<string, unknown>).message) : readNonEmptyString(rec.error);
     const { pipeline, isDeferredPipeline, outputDeferred, deferredBlobId, outputPreview, deferredByteLen } = resolveDeferredStepFields(raw, rec, status);
-    const rawParts = extractToolResultParts(rec);
+    const rawParts = extractToolResultParts(rec, backend);
     const fallbackOutput = readNonEmptyString(raw.aggregatedOutput) ?? readNonEmptyString(raw.output);
     const resultParts: readonly ToolResultPart[] = rawParts.length > 0 ? rawParts : fallbackOutput ? [{ type: "text", text: fallbackOutput }] : [];
     const textOutput =
@@ -2710,7 +2711,7 @@ function projectClaudeQuestionReplyItem(raw: ThreadTurnItem, turnId: string, rep
 
 // 按 6072e9be6 恢复（LP-0621）：旧位置 assets/harness/features/messages/items.js:65-81；
 // userMessage.content 含 image/localImage 但 remoteImages 中无对应缩略图且非可直显地址时，投影占位「图片附件 · 请在 Codex 桌面查看」。
-function projectUserMissingImagePlaceholders(raw: ThreadTurnItem): UserMissingImagePlaceholder[] {
+function projectUserMissingImagePlaceholders(raw: ThreadTurnItem, backend?: ConversationBackend): UserMissingImagePlaceholder[] {
   if (!Array.isArray(raw.content) || raw.content.length === 0) return [];
   const rec = raw as Record<string, unknown>;
   const remoteImages = Array.isArray(rec.remoteImages) ? rec.remoteImages : Array.isArray(rec.images) ? rec.images : [];
@@ -2737,7 +2738,7 @@ function projectUserMissingImagePlaceholders(raw: ThreadTurnItem): UserMissingIm
     placeholders.push({
       id: `${raw.id}-missing-img-${i}`,
       ...(source ? { source } : {}),
-      label: "图片附件 · 请在 Codex 桌面查看",
+      label: `图片附件 · ${formatViewInNativeClientClause(backend)}`,
     });
   }
   return placeholders;
@@ -2789,11 +2790,17 @@ export function parseReconnectingStatusItem(message: unknown, additionalDetails?
   };
 }
 
-function projectUserMessageItem(raw: ThreadTurnItem, turnId: string, pendingSteering = false, threadCwd?: string): ExtendedTranscriptItem {
+function projectUserMessageItem(
+  raw: ThreadTurnItem,
+  turnId: string,
+  pendingSteering = false,
+  threadCwd?: string,
+  backend?: ConversationBackend,
+): ExtendedTranscriptItem {
   const { text, rawText, questionReplies } = resolveUserDisplayContent(raw);
   const createdAtMs = resolveProjectedMessageSentAtMs(raw);
   const media = projectUserMedia(raw);
-  const missingImagePlaceholders = projectUserMissingImagePlaceholders(raw);
+  const missingImagePlaceholders = projectUserMissingImagePlaceholders(raw, backend);
   const attachments = projectUserFileAttachments(raw);
   const { quotes, inlineQuotes } = projectUserQuotes(raw);
   const rec = raw as Record<string, unknown>;
@@ -3238,7 +3245,7 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
 
       if (raw.type === "userMessage") {
         flushActivity();
-        content.push({ kind: "item", item: projectUserMessageItem(raw, turn.id, false, options?.cwd) });
+        content.push({ kind: "item", item: projectUserMessageItem(raw, turn.id, false, options?.cwd, options?.backend) });
         continue;
       }
       if (PROTOCOL_TRANSCRIPT_EVENT_TYPES.has(raw.type)) {
@@ -3270,7 +3277,7 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
         content.push({ kind: "item", item: projectClaudeQuestionReplyItem(raw, turn.id, claudeReplies) });
         continue;
       }
-      const step = projectActivityStep(raw, workSteps.length);
+      const step = projectActivityStep(raw, workSteps.length, options?.backend);
       if (step) {
         workSteps.push(step);
         workEntries.push({ kind: "step", step });
@@ -3476,7 +3483,7 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
 
     if (pendingSteerings.length > 0) {
       for (const pendingItem of pendingSteerings) {
-        items.push(projectUserMessageItem(pendingItem, turn.id, true, options?.cwd));
+        items.push(projectUserMessageItem(pendingItem, turn.id, true, options?.cwd, options?.backend));
       }
       if (turnRunning && !suppressWorkingPlaceholder) {
         // 复用 `${turn.id}:pending-thinking` 节点：待生效引导转正进入正式时间线后，
@@ -4177,7 +4184,7 @@ export function projectSidebarData(sidebar: SidebarState | null): {
     id: p.id || `project-${idx}`,
     name: p.name || p.path || p.cwd || "未命名项目",
     path: p.path ?? p.cwd,
-    instanceId: p.instanceId,
+    instanceId: typeof p.instanceId === "string" && p.instanceId ? p.instanceId : undefined,
     projectInstanceIds: p.projectInstanceIds,
     pinned: p.pinned === true,
     threads: ((p.threads ?? []) as SidebarThreadEntry[]).map(t => (pinnedIds.has(t.id) ? { ...t, pinned: true } : t)),

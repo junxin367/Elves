@@ -1392,10 +1392,13 @@ impl CodexHarness {
         };
         let project_pin_revision = if action == "pinProject" && !own_project {
             let preferences = self.project_preferences().await?;
+            let native_projects = if self.runtime.connection().await.is_ok() {
+                self.list_all("project/list", json!({"limit":100})).await?
+            } else {
+                Vec::new()
+            };
             let projects = self
-                .merge_local_projects(
-                    preferences.merge(self.list_all("project/list", json!({"limit":100})).await?),
-                )
+                .merge_local_projects(preferences.merge(native_projects))
                 .await;
             let id = required(payload, "projectId")?;
             let project = projects

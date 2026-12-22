@@ -324,6 +324,13 @@ test("[LP-0324] 慢回执新建会话切走再切回原新建页自动切入，�
     composerModelMod.syncProtocolCreationTarget({ projectId: "proj-2", backend: "codex", instanceId: "codex:local" });
     mainState = { selectedThreadId: null, creating: true, thread: null, bindingEpoch: 4, bindingToken: "tok-4" };
     assert.equal(receiptCtxMod.receiptInView(createRec), false, "切去 proj-2 新建页后不得再匹配 proj-1 回执");
+    // 显式传入 instanceId: "" 或非 Codex 后端时不得强行回退写死 "codex:local"
+    composerModelMod.syncProtocolCreationTarget({ projectId: "", backend: "claude", instanceId: "" });
+    assert.equal(creationStateMod.creationBackend, "claude");
+    assert.equal(creationStateMod.creationInstanceId, "", 'syncProtocolCreationTarget 传入 instanceId: "" 时必须保留空串不得篡改为 codex:local');
+    composerModelMod.syncProtocolCreationTarget({ projectId: "", backend: "antigravity" });
+    assert.equal(creationStateMod.creationBackend, "antigravity");
+    assert.equal(creationStateMod.creationInstanceId, "", "非 Codex 后端省略 instanceId 时不得篡改为 codex:local");
   } finally {
     unregisterPane();
     coreStateMod.setSession(prevSession);

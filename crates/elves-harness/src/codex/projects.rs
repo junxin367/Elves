@@ -336,8 +336,8 @@ impl CodexHarness {
             .unwrap_or(&cwd)
             .to_owned();
         let project = json!({"id":id,"harnessProjectId":id,"serverProjectId":null,
-            "name":name,"cwd":cwd,"roots":[cwd],"threads":[],"backend":"codex",
-            "instanceId":"codex:local","createdAt":elves_core::now_ms(),"updatedAt":elves_core::now_ms()});
+            "name":name,"cwd":cwd,"roots":[cwd],"threads":[],"backend":null,
+            "instanceId":null,"createdAt":elves_core::now_ms(),"updatedAt":elves_core::now_ms()});
         let roots_key = project_roots_key(&project);
         let mut store = self.store.lock().await;
         // 只有用户通过本机“添加文件夹”明确选中同一目录才恢复，普通发现和侧栏刷新不得复活项目。
@@ -529,7 +529,27 @@ impl CodexHarness {
             if let Some(id) = by_roots.get(&project_root_keys(&existing["roots"]))
                 && let Some(item) = imported.remove(id)
             {
-                existing["projectInstanceIds"] = item["projectInstanceIds"].clone();
+                let mut merged_ids: Vec<String> = existing["projectInstanceIds"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
+                for candidate in item["projectInstanceIds"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                {
+                    if !merged_ids
+                        .iter()
+                        .any(|existing_id| existing_id == candidate)
+                    {
+                        merged_ids.push(candidate.to_owned());
+                    }
+                }
+                existing["projectInstanceIds"] = json!(merged_ids);
             }
         }
         let store = self.store_read();
@@ -616,8 +636,27 @@ impl CodexHarness {
                 let project = &mut projects[index];
                 project["id"] = json!(id);
                 project["harnessProjectId"] = json!(id);
+                if let Some(prev_inst) = project["instanceId"].as_str().filter(|s| !s.is_empty()) {
+                    let prev_owned = prev_inst.to_owned();
+                    let mut list: Vec<String> = project["projectInstanceIds"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect();
+                    if !list.iter().any(|item| item == &prev_owned) {
+                        list.push(prev_owned);
+                    }
+                    project["projectInstanceIds"] = json!(list);
+                }
+                project["backend"] = Value::Null;
+                project["instanceId"] = Value::Null;
             } else {
-                projects.push(local.clone());
+                let mut entry = local.clone();
+                entry["backend"] = Value::Null;
+                entry["instanceId"] = Value::Null;
+                projects.push(entry);
             }
         }
         for project in &mut projects {
@@ -1126,6 +1165,60 @@ mod tests {
         );
         assert_eq!(harness.merge_local_projects(projects).await.len(), 1);
         assert!(harness.add_local_folder("relative-folder").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn local_folder_and_merged_legacy_records_clear_instance_id_for_non_codex_sidebars() {
+        let directory = tempfile::tempdir().unwrap();
+        let folder = directory.path().join("no-codex-folder");
+        std::fs::create_dir(&folder).unwrap();
+        let harness = CodexHarness::new(directory.path()).unwrap();
+        let added = harness
+            .add_local_folder(folder.to_str().unwrap())
+            .await
+            .unwrap();
+        assert!(added["instanceId"].is_null(), "{added}");
+        assert!(added["backend"].is_null(), "{added}");
+
+        let id = added["id"].as_str().unwrap().to_owned();
+        let roots = added["roots"].clone();
+        // 模拟旧版本已落盘的 codex:local 归属记录：经 merge_local_projects 后须清空 instanceId/backend。
+        {
+            let mut store = harness.store.lock().await;
+            let legacy = store.data.local_projects.get_mut(&id).unwrap();
+            legacy["backend"] = json!("codex");
+            legacy["instanceId"] = json!("codex:local");
+        }
+        let standalone = harness.merge_local_projects(vec![]).await;
+        assert_eq!(standalone.len(), 1);
+        assert!(standalone[0]["instanceId"].is_null(), "{standalone:?}");
+        assert!(standalone[0]["backend"].is_null(), "{standalone:?}");
+
+        let merged_with_native = harness
+            .merge_local_projects(vec![json!({
+                "id": "native-legacy",
+                "roots": roots,
+                "backend": "codex",
+                "instanceId": "codex:local",
+                "threads": []
+            })])
+            .await;
+        assert_eq!(merged_with_native.len(), 1);
+        assert!(
+            merged_with_native[0]["instanceId"].is_null(),
+            "{merged_with_native:?}"
+        );
+        assert!(
+            merged_with_native[0]["backend"].is_null(),
+            "{merged_with_native:?}"
+        );
+        let inst_ids: Vec<&str> = merged_with_native[0]["projectInstanceIds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(inst_ids.contains(&"codex:local"), "{merged_with_native:?}");
     }
 
     fn preferences(state: Value) -> ProjectPreferences {

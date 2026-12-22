@@ -262,7 +262,7 @@ impl HarnessController {
                 let config = if !target.claude_thread {
                     match &target.instance_id {
                         Some(id) => Some(self.claude_instance_config(id).await?),
-                        None => None,
+                        None => Some(self.claude_default_config().await?),
                     }
                 } else {
                     None
@@ -290,7 +290,7 @@ impl HarnessController {
                 let config = if !target.antigravity_thread {
                     match &target.instance_id {
                         Some(id) => Some(self.antigravity_instance_config(id).await?),
-                        None => None,
+                        None => Some(self.antigravity_default_config().await?),
                     }
                 } else {
                     None
@@ -482,7 +482,7 @@ impl HarnessController {
             let config = if let Some(id) = &target.instance_id {
                 self.claude_instance_config(id).await?
             } else {
-                self.engines.claude().config()?
+                self.claude_default_config().await?
             };
             self.engines
                 .claude()
@@ -813,7 +813,7 @@ impl HarnessController {
                         c.config.is_local(),
                         &c.config.distribution,
                         &c.config.user,
-                        None,
+                        Some(&c.project_id),
                     ))
                 }
                 HarnessAction::Read(ReadAction::Models) => {
@@ -894,14 +894,12 @@ impl HarnessController {
         let selected_config = {
             let _stage = send_timing::stage("resolveProjectMs");
             if let Some(id) = instance_id {
-                Some(self.claude_instance_config(id).await?)
+                self.claude_instance_config(id).await?
             } else {
-                None
+                self.claude_default_config().await?
             }
         };
-        if let Some(cfg) = &selected_config {
-            send_timing::set_instance_id(&cfg.instance_id());
-        }
+        send_timing::set_instance_id(&selected_config.instance_id());
         let cwd = self
             .resolve_local_project_cwd(payload, "Claude", authorization)
             .await?;
@@ -920,50 +918,28 @@ impl HarnessController {
             );
             match action_kind {
                 HarnessAction::Read(ReadAction::ProjectTrust) => {
-                    let config = match selected_config {
-                        Some(config) => config,
-                        None => self.engines.claude().config()?,
-                    };
                     self.engines
                         .claude()
-                        .project_trust(config, &cwd, None, None)
+                        .project_trust(selected_config, &cwd, None, None)
                         .await
                 }
                 HarnessAction::Read(ReadAction::Models) => {
-                    if let Some(config) = selected_config {
-                        self.engines
-                            .claude()
-                            .models_in(config, &cwd, payload["forceReload"] == true)
-                            .await
-                    } else {
-                        self.engines
-                            .claude()
-                            .models(&cwd, payload["forceReload"] == true)
-                            .await
-                    }
-                }
-                HarnessAction::Read(ReadAction::Skills) => {
-                    let config = match selected_config {
-                        Some(config) => config,
-                        None => self.engines.claude().config()?,
-                    };
                     self.engines
                         .claude()
-                        .skills_in(config, &cwd, payload["forceReload"] == true)
+                        .models_in(selected_config, &cwd, payload["forceReload"] == true)
+                        .await
+                }
+                HarnessAction::Read(ReadAction::Skills) => {
+                    self.engines
+                        .claude()
+                        .skills_in(selected_config, &cwd, payload["forceReload"] == true)
                         .await
                 }
                 HarnessAction::Command(CommandAction::Create) => {
-                    if let Some(config) = selected_config {
-                        self.engines
-                            .claude()
-                            .create_in(config, payload, &cwd, authorization)
-                            .await
-                    } else {
-                        self.engines
-                            .claude()
-                            .create(payload, &cwd, authorization)
-                            .await
-                    }
+                    self.engines
+                        .claude()
+                        .create_in(selected_config, payload, &cwd, authorization)
+                        .await
                 }
                 _ => Err(ApiError::new(400, "此操作需要已创建的 Claude 会话").into()),
             }

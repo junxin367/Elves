@@ -44,6 +44,75 @@ impl HarnessController {
         .unwrap_or(Value::Null)
     }
 
+    pub(crate) async fn diagnostic_enabled_instance_ids(&self) -> Vec<String> {
+        let settings = self
+            .engines
+            .shared_settings()
+            .snapshot()
+            .await
+            .ok()
+            .and_then(|snap| snap.get("settings").cloned())
+            .unwrap_or_else(|| json!({}));
+        if let Some(map) = settings["sessionInstances"].as_object() {
+            let mut ids: Vec<String> = map
+                .iter()
+                .filter_map(|(id, val)| (val.as_bool() == Some(true)).then(|| id.clone()))
+                .collect();
+            ids.sort_by(|a, b| {
+                (a != "codex:local")
+                    .cmp(&(b != "codex:local"))
+                    .then_with(|| a.cmp(b))
+            });
+            return ids;
+        }
+        let session_types = settings["sessionTypes"].as_object();
+        let codex_type_on = session_types
+            .and_then(|m| m.get("codex"))
+            .and_then(Value::as_bool)
+            != Some(false);
+        let claude_type_on = session_types
+            .and_then(|m| m.get("claude"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        let agy_type_on = session_types
+            .and_then(|m| m.get("antigravity"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        if let Some(environments) = preferences::peek_or_local(&self.state_dir).await {
+            let catalog = instances::catalog(&environments);
+            let mut codex_installed = catalog
+                .iter()
+                .any(|item| item.id == "codex:local" && item.installed);
+            #[cfg(test)]
+            if self.engines.test_backend().is_some() {
+                codex_installed = true;
+            }
+            let mut ids = Vec::new();
+            if codex_installed && codex_type_on {
+                ids.push("codex:local".to_owned());
+            }
+            for item in &catalog {
+                if !item.ready {
+                    continue;
+                }
+                let allow = match item.backend.as_str() {
+                    "claude" => claude_type_on || !codex_installed,
+                    "antigravity" => agy_type_on || !codex_installed,
+                    _ => false,
+                };
+                if allow && !ids.iter().any(|existing| existing == &item.id) {
+                    ids.push(item.id.clone());
+                }
+            }
+            return ids;
+        }
+        if codex_type_on {
+            vec!["codex:local".to_owned()]
+        } else {
+            Vec::new()
+        }
+    }
+
     pub(crate) async fn harness_diagnostics(
         &self,
         payload: &Value,
@@ -53,20 +122,26 @@ impl HarnessController {
             .as_str()
             .filter(|id| notification_thread_id(&json!(id)).is_some())
             .map(str::to_owned);
-        let mut enabled_instance_ids = vec!["codex:local".to_owned()];
-        // 目标是 Claude / Antigravity 会话时只补查该会话所属实例，避免诊断入口默认扫描所有环境。
-        if let Some(id) = thread_id
-            .as_deref()
-            .filter(|id| claude::Claude::owns_id(id))
-            && let Ok(instance_id) = self.engines.claude().instance_id(id).await
+        let mut enabled_instance_ids = self.diagnostic_enabled_instance_ids().await;
+        // 目标会话所属实例若未在当前启用列表中，按需补入该实例以保证单会话定位完整。
+        let target_instance_id = if let Some(id) = thread_id.as_deref() {
+            if claude::Claude::owns_id(id) {
+                self.engines.claude().instance_id(id).await.ok()
+            } else if antigravity::Antigravity::owns_id(id) {
+                self.engines.antigravity().instance_id(id).await.ok()
+            } else {
+                Some("codex:local".to_owned())
+            }
+        } else {
+            None
+        };
+        if let Some(inst_id) = target_instance_id
+            && !inst_id.is_empty()
+            && !enabled_instance_ids
+                .iter()
+                .any(|existing| existing == &inst_id)
         {
-            enabled_instance_ids.push(instance_id);
-        } else if let Some(id) = thread_id
-            .as_deref()
-            .filter(|id| antigravity::Antigravity::owns_id(id))
-            && let Ok(instance_id) = self.engines.antigravity().instance_id(id).await
-        {
-            enabled_instance_ids.push(instance_id);
+            enabled_instance_ids.push(inst_id);
         }
         let sidebar = self
             .call_backend(

@@ -5510,3 +5510,220 @@ async fn claude_public_exports_strip_leaked_internal_keys_and_keep_contract_keys
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn existing_claude_session_workspace_context_returns_project_id_and_skips_same_project_rewrite()
+ {
+    let (directory, auth) = crate::tests::service_dispatch_fixture().await;
+    let project_dir = directory.path().join("claude-proj");
+    std::fs::create_dir_all(project_dir.join("src")).unwrap();
+    std::fs::write(project_dir.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    let project = auth
+        .controller
+        .engines
+        .codex()
+        .add_local_folder(project_dir.to_str().unwrap())
+        .await
+        .unwrap();
+    let project_id = project["id"].as_str().unwrap().to_owned();
+    let cwd = project["cwd"].as_str().unwrap().to_owned();
+
+    let (_unused_dir, _unused_service, mut c) = fixture();
+    c.project_id = json!(project_id);
+    c.cwd = cwd.clone();
+    c.linux_cwd = cwd;
+    c.config = WslConfig {
+        distribution: String::new(),
+        user: String::new(),
+        executable: "claude".into(),
+    };
+    let thread_id = c.id.clone();
+    insert_conversation(auth.controller.engines.claude(), &c).await;
+
+    let ctx = auth
+        .controller
+        .call_authorized("workspaceContext", json!({ "threadId": thread_id }), &auth)
+        .await
+        .unwrap();
+    assert_eq!(ctx["ok"], true, "{ctx}");
+    assert_eq!(ctx["backend"], "claude", "{ctx}");
+    assert_eq!(ctx["hostId"], "local", "{ctx}");
+    assert_eq!(ctx["projectId"], project_id, "{ctx}");
+    assert!(ctx["wslDistribution"].is_null(), "{ctx}");
+
+    let payload = json!({
+        "threadId": thread_id,
+        "composerDraft": {
+            "fileMentions": [
+                {
+                    "projectId": project_id,
+                    "path": "src/lib.rs",
+                    "isDir": false
+                }
+            ]
+        }
+    });
+    let resolved = auth
+        .controller
+        .resolve_cross_project_paths(&payload, &[], &auth)
+        .await
+        .unwrap();
+    assert!(resolved.is_same_project(&project_id));
+    assert!(
+        !resolved.has_display_paths(),
+        "同项目引用不应触发跨项目路径改写：{:?}",
+        resolved.display_map()
+    );
+}
+
+#[tokio::test]
+async fn prepare_quote_submission_populates_resolved_path_for_claude_and_codex() {
+    use async_trait::async_trait;
+
+    let (_directory, auth) = crate::tests::service_dispatch_fixture().await;
+    // 项目目录放在仓库外的独立临时目录，避免 git rev-parse --show-toplevel 上溯到仓库根目录。
+    let project_temp = tempfile::tempdir().unwrap();
+    let project_dir = project_temp.path().join("quote-proj");
+    std::fs::create_dir_all(project_dir.join("src")).unwrap();
+    let demo_file = project_dir.join("src/demo.rs");
+    std::fs::write(&demo_file, "pub fn demo() {}\n").unwrap();
+    let project = auth
+        .controller
+        .engines
+        .codex()
+        .add_local_folder(project_dir.to_str().unwrap())
+        .await
+        .unwrap();
+    let project_id = project["id"].as_str().unwrap().to_owned();
+    let cwd = project["cwd"].as_str().unwrap().to_owned();
+    let expected_resolved = std::path::PathBuf::from(&cwd)
+        .join("src")
+        .join("demo.rs")
+        .to_string_lossy()
+        .into_owned();
+
+    // 1) codex_request = false（已有 Claude 会话）
+    let (_d, _s, mut c) = fixture();
+    c.project_id = json!(project_id);
+    c.cwd = cwd.clone();
+    c.linux_cwd = cwd.clone();
+    c.config = WslConfig {
+        distribution: String::new(),
+        user: String::new(),
+        executable: "claude".into(),
+    };
+    let claude_tid = c.id.clone();
+    insert_conversation(auth.controller.engines.claude(), &c).await;
+    let ctx_check = auth
+        .controller
+        .call_backend("workspaceContext", json!({ "threadId": claude_tid }), &auth)
+        .await
+        .unwrap();
+    let batch_check = crate::workspace::resolve_strict_workspace_targets_batch(
+        std::path::PathBuf::from(&cwd),
+        vec![("src/demo.rs".into(), Some(false))],
+        &auth,
+    )
+    .await
+    .unwrap();
+    let mut claude_payload = json!({
+        "threadId": claude_tid,
+        "prompt": "查看这个文件",
+        "quotes": [{
+            "id": "q-claude",
+            "kind": "workspaceFile",
+            "path": "src/demo.rs",
+            "text": "pub fn demo() {}"
+        }]
+    });
+    let claude_res = auth
+        .controller
+        .prepare_quote_submission("send", &mut claude_payload, false, &auth)
+        .await
+        .unwrap();
+    let (_, _, claude_entry) = claude_res.unwrap();
+    assert_eq!(
+        claude_payload["quotes"][0]["resolvedPath"].as_str(),
+        Some(expected_resolved.as_str()),
+        "codex_request=false（Claude）下 payload.quotes[0].resolvedPath 必须回填物理路径：ctx={ctx_check} batch={batch_check:?} entry={claude_entry:?} payload={claude_payload}"
+    );
+    assert!(
+        claude_payload.get("_workspaceMentions").is_none(),
+        "codex_request=false 不得写入 Codex 专用 _workspaceMentions"
+    );
+
+    // 2) codex_request = true（Codex 会话；使用独立控制器以安装 CodexQuoteBackend，避免与 service_dispatch_fixture 的 OnceLock 冲突）
+    struct CodexQuoteBackend(String);
+    #[async_trait]
+    impl crate::TestRemoteBackend for CodexQuoteBackend {
+        async fn call(&self, action: &str, payload: Value) -> anyhow::Result<Value> {
+            assert_eq!(action, "workspaceContext");
+            assert_eq!(payload["threadId"], "codex-quote-t1");
+            Ok(json!({
+                "ok": true,
+                "hostId": "local",
+                "threadId": "codex-quote-t1",
+                "cwd": self.0,
+                "backend": "codex",
+                "instanceId": "codex:local"
+            }))
+        }
+    }
+    let codex_dir = tempfile::tempdir().unwrap();
+    crate::tests::install_test_access_key(codex_dir.path());
+    let codex_ctrl = crate::HarnessController::new(codex_dir.path().to_path_buf()).unwrap();
+    codex_ctrl.publish_access_policy(&crate::RemoteAccessSettings {
+        enabled: true,
+        ..Default::default()
+    });
+    codex_ctrl.tunnel.set_running(true);
+    assert!(
+        codex_ctrl
+            .engines
+            .set_test_backend(Arc::new(CodexQuoteBackend(cwd.clone())))
+            .is_ok()
+    );
+    let codex_device = {
+        let mut auth_state = codex_ctrl.auth.lock_state().await;
+        let device = crate::Device {
+            id: "codex-quote-device".into(),
+            name: "Codex 引用路径测试".into(),
+            token_hash: elves_core::sha256_hex("codex-quote-token"),
+            client_id_hash: String::new(),
+            key_id: auth_state.access_key.as_ref().unwrap().id.clone(),
+            created_at_ms: now_ms(),
+            expires_at_ms: now_ms() + 3_600_000,
+            last_seen_at_ms: now_ms(),
+            public_origin: None,
+        };
+        auth_state.devices.push(device.clone());
+        device
+    };
+    let codex_auth = codex_ctrl.authorization(codex_device, Some("send"));
+    let mut codex_payload = json!({
+        "threadId": "codex-quote-t1",
+        "prompt": "查看这个文件",
+        "quotes": [{
+            "id": "q-codex",
+            "kind": "workspaceFile",
+            "path": "src/demo.rs",
+            "text": "pub fn demo() {}"
+        }]
+    });
+    let codex_res = codex_ctrl
+        .prepare_quote_submission("send", &mut codex_payload, true, &codex_auth)
+        .await
+        .unwrap();
+    assert!(codex_res.is_some());
+    assert_eq!(
+        codex_payload["quotes"][0]["resolvedPath"].as_str(),
+        Some(expected_resolved.as_str()),
+        "codex_request=true（Codex）下 payload.quotes[0].resolvedPath 必须回填物理路径：{codex_payload}"
+    );
+    assert!(
+        codex_payload["_workspaceMentions"]
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty()),
+        "codex_request=true 应同步写入 _workspaceMentions：{codex_payload}"
+    );
+}

@@ -962,7 +962,7 @@ impl CodexHarness {
         });
     }
 
-    pub(super) async fn workspace_context(&self, payload: &Value) -> anyhow::Result<Value> {
+    pub(crate) async fn workspace_context(&self, payload: &Value) -> anyhow::Result<Value> {
         if let Some(id) = payload["threadId"].as_str() {
             // 优先命中内存 projection（临时侧边会话 + 已同步的活跃主会话/子智能体），
             // 消除每次右键探测 /api/workspace/file-capabilities 或 open-in-targets 的跨进程 thread/read IPC 往返。
@@ -1005,7 +1005,11 @@ impl CodexHarness {
             return Ok(context);
         }
         // App 已保存但尚未迁入引擎的项目也可读文件；写入前重新读记录，不使用展示缓存。
-        let native = self.list_all("project/list", json!({"limit":100})).await?;
+        let native = if self.runtime.connection().await.is_ok() {
+            self.list_all("project/list", json!({"limit":100})).await?
+        } else {
+            Vec::new()
+        };
         // 原生项目可独立使用；App 文件损坏不能阻断已知原生项目的配置、文件或新建。
         // 只有解析 App 别名或 App 独有项目时，才要求重新读取有效的 App 项目记录。
         let desktop = if native.iter().any(|project| project["id"] == id) {

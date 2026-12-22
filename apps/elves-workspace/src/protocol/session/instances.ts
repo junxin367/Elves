@@ -39,8 +39,16 @@ export function availableSessionInstances(): any {
   // 用户要求实例显示名不拼接“本机”“WSL”；目录未返回时的默认名称也遵循同一规则。
   // 启动初期在 /api/settings/environments 返回前，也要把共享设置中已启用的 Antigravity 实例纳入候选，
   // 避免点击历史 Antigravity 会话时误判为“此会话实例尚未启用”并卡在“正在读取模型...”。
+  const codexInstalled = session?.codexInstalled !== false;
   const fallback: any = [
-    { id: "codex:local", backend: "codex", label: "Codex", ready: true, legacyDefault: true },
+    {
+      id: "codex:local",
+      backend: "codex",
+      label: "Codex",
+      installed: codexInstalled,
+      ready: codexInstalled,
+      legacyDefault: codexInstalled,
+    },
     ...(session?.claudeInstanceId
       ? [
           {

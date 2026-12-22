@@ -1318,3 +1318,72 @@ async fn audit_repeated_stop_force_closes_unresponsive_single_session_turn() {
         "强制回收后卡死的单会话 ACP 客户端应已关闭"
     );
 }
+
+#[tokio::test]
+async fn linux_cwd_strips_extended_prefix_and_projectless_create_cleans_up_workspace_on_failure() {
+    let wsl_cfg = EnvConfig {
+        distribution: "wsl-elves-us".into(),
+        user: "elves-test".into(),
+        executable: "agy".into(),
+    };
+    assert_eq!(
+        Antigravity::linux_cwd(&wsl_cfg, r"\\?\E:\code\repo")
+            .await
+            .unwrap(),
+        "/mnt/e/code/repo"
+    );
+    assert_eq!(
+        Antigravity::linux_cwd(&wsl_cfg, "//?/D:/work/app")
+            .await
+            .unwrap(),
+        "/mnt/d/work/app"
+    );
+    assert_eq!(
+        Antigravity::linux_cwd(&wsl_cfg, r"\\?\E:\").await.unwrap(),
+        "/mnt/e"
+    );
+    assert_eq!(Antigravity::linux_cwd(&wsl_cfg, "").await.unwrap(), "~");
+
+    let local_cfg = EnvConfig {
+        distribution: String::new(),
+        user: String::new(),
+        executable: if cfg!(windows) {
+            r"C:\tools\agy.exe".into()
+        } else {
+            "/usr/local/bin/agy".into()
+        },
+    };
+    assert_eq!(
+        Antigravity::linux_cwd(&local_cfg, r"\\?\E:\code\repo")
+            .await
+            .unwrap(),
+        ""
+    );
+
+    // 无项目会话创建在分配 antigravity-workspaces/<uuid> 后若提前失败（/goal pause 返回 400），
+    // StandaloneWorkspaceGuard 须自动清理空目录，不遗留孤立占位目录。
+    let (dir, ag, auth, rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
+    let err = ag
+        .create_in(local_cfg, &json!({"prompt": "/goal pause"}), "", &auth)
+        .await
+        .unwrap_err();
+    rt.client.close().await;
+    assert_eq!(
+        err.downcast_ref::<ApiError>().unwrap().status_code(),
+        400,
+        "非法 /goal 控制词应返回 400：{err:#}"
+    );
+    let ws_root = dir.path().join("antigravity-workspaces");
+    let remaining: Vec<_> = if ws_root.exists() {
+        std::fs::read_dir(&ws_root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    assert!(
+        remaining.is_empty(),
+        "无项目会话创建失败后不应残留空隔离目录：{remaining:?}"
+    );
+}

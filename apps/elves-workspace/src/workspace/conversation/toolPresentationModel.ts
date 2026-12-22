@@ -48,7 +48,14 @@ export interface GenericToolPresentation {
   readonly explore?: boolean;
 }
 
-export type ToolResultPart = { readonly type: "text"; readonly text: string } | { readonly type: "image"; readonly source: string };
+export type ToolResultPart =
+  { readonly type: "text"; readonly text: string } | { readonly type: "image"; readonly source: string; readonly placeholderText?: string };
+
+export function formatViewInNativeClientClause(backend?: string | null): string {
+  if (backend === "claude") return "请在 Claude 查看";
+  if (backend === "antigravity") return "请在 Antigravity 查看";
+  return "请在 Codex 桌面查看";
+}
 
 export interface ToolPresentationInput {
   readonly kind?: string;
@@ -432,8 +439,11 @@ export function detectSkillReadInfo(raw: Record<string, unknown>): { readonly na
 }
 
 /** 对齐基线 tool-info.js:183-224::toolResultParts：递归解包 MCP / 动态工具 / Claude&AGY 网页搜索的全部结果段。 */
-export function extractToolResultParts(raw: Record<string, unknown>): readonly ToolResultPart[] {
+export function extractToolResultParts(raw: Record<string, unknown>, backend?: string | null): readonly ToolResultPart[] {
   const parts: ToolResultPart[] = [];
+  const nativeClientClause = formatViewInNativeClientClause(backend);
+  const imageUnavailableText = `工具返回的图片暂不可用，${nativeClientClause}。`;
+  const unsupportedPartText = `此类型工具结果${nativeClientClause}。`;
   const append = (content: unknown, depth = 0) => {
     if (!Array.isArray(content)) return;
     for (const entry of content) {
@@ -479,7 +489,7 @@ export function extractToolResultParts(raw: Record<string, unknown>): readonly T
             : typeof rec.data === "string" && typeof rec.mimeType === "string"
               ? `data:${rec.mimeType};base64,${rec.data}`
               : "";
-        parts.push({ type: "image", source });
+        parts.push(source ? { type: "image", source } : { type: "image", source, placeholderText: imageUnavailableText });
       } else if (
         (type === "resource" || type === "embedded_resource") &&
         rec.resource &&
@@ -491,7 +501,7 @@ export function extractToolResultParts(raw: Record<string, unknown>): readonly T
         const text = [rec.title || rec.name || "资源", rec.uri, rec.description].filter(v => typeof v === "string" && v).join("\n");
         parts.push({ type: "text", text });
       } else {
-        parts.push({ type: "text", text: "此类型工具结果请在 Codex 桌面查看。" });
+        parts.push({ type: "text", text: unsupportedPartText });
       }
     }
   };

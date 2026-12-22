@@ -1598,14 +1598,14 @@ export async function openWorkspaceQuoteChangeLink(params: {
   readonly path: string;
   readonly options?: { readonly section?: string; readonly repository?: string; readonly line?: number; readonly projectId?: string | null };
 }): Promise<boolean> {
-  if (!params.hasReaderTarget || !params.activeScopeKey || !params.path) return false;
+  const crossProjectId = params.options?.projectId?.trim() || "";
+  if ((!params.hasReaderTarget && !crossProjectId) || !params.activeScopeKey || !params.path) return false;
   const rawSection = params.options?.section;
   const section: "staged" | "unstaged" | "untracked" =
     rawSection === "staged" || rawSection === "untracked" || rawSection === "unstaged" ? rawSection : "unstaged";
   // 按 6072e9be6 恢复（LP-0773）：跨项目 diff 引用显式携带 sourceProjectId/projectId 并剥离主会话 threadId，确保后端按跨项目读取变更。
-  const crossProjectId = params.options?.projectId?.trim() || "";
   const targetIdentity = crossProjectId
-    ? { scopeKey: params.readerIdentity.scopeKey, projectId: crossProjectId, sourceProjectId: crossProjectId }
+    ? { scopeKey: params.readerIdentity.scopeKey || params.activeScopeKey, projectId: crossProjectId, sourceProjectId: crossProjectId }
     : params.readerIdentity;
   const opened = await params.reader.openChange(
     targetIdentity,
@@ -1890,9 +1890,10 @@ export function resolveMainComposerInstanceState(input: {
   };
 
   if (input.creating) {
-    const exactMatch = selectedId ? allInstances.find(item => item.id === selectedId) : undefined;
+    const exactEnabledMatch = selectedId ? enabledList.find(item => item.id === selectedId) : undefined;
+    const exactCatalogMatch = selectedId && enabledList.length === 0 ? allInstances.find(item => item.id === selectedId) : undefined;
     const fallbackEnabled = enabledList.find(item => item.connected !== false && item.ready !== false) ?? enabledList[0];
-    const targetEntry = exactMatch ?? fallbackEnabled ?? allInstances.find(item => item.ready !== false) ?? allInstances[0];
+    const targetEntry = exactEnabledMatch ?? fallbackEnabled ?? exactCatalogMatch ?? allInstances.find(item => item.ready !== false) ?? allInstances[0];
     const backend: ConversationBackend = targetEntry
       ? inferConversationBackend(targetEntry.backend, targetEntry.id)
       : selectedId
@@ -2934,6 +2935,13 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
 
   // 首次只启用 AGY 时，后端和实例 ID 必须取同一条目录记录，不能先用默认 Codex 加载或派发。
   const creationInstance = enabledInstances.find(item => item.id === selectedInstanceId) ?? enabledInstances.find(item => item.ready) ?? enabledInstances[0];
+
+  useEffect(() => {
+    if (!selectedInstanceId || sessionState.instances.length === 0) return;
+    if (enabledInstances.some(item => item.id === selectedInstanceId)) return;
+    const nextFallback = (enabledInstances.find(item => item.ready) ?? enabledInstances[0])?.id ?? "";
+    setSelectedInstanceId(nextFallback);
+  }, [enabledInstances, selectedInstanceId, sessionState.instances.length]);
 
   useEffect(() => {
     if (selectedThreadId && creating) setCreating(false);
@@ -7585,7 +7593,10 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           sessionPermissionsSupported: sessionPermissionsSupported && !isViewingSideThread,
           onCopyImageNotice: (message, isError) => showNotice(message, isError),
           onOpenFileMention: (path, opts) => {
-            const targetId = opts?.projectId ? { scopeKey: `new:${opts.projectId}`, projectId: opts.projectId } : readerIdentity;
+            const crossProjectId = opts?.projectId?.trim() || "";
+            const targetId = crossProjectId
+              ? { scopeKey: readerIdentity.scopeKey || `new:${crossProjectId}`, projectId: crossProjectId, sourceProjectId: crossProjectId }
+              : readerIdentity;
             if (!targetId.scopeKey) return;
             if (opts?.isDir) void reader.openFilesTab(targetId, { path, mobileParentTabId: null });
             else void reader.openFileTab(targetId, path, { mobileParentTabId: null });
@@ -8125,9 +8136,16 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           },
           retryingTurnErrorId: inlineOp.retryId,
           // 按 6072e9be6 恢复（LP-0653）：等待 reader.openFileTab 完成并核验文件确实加载成功，失败时抛出错误让 locateQuoteTarget 弹出对应中文失败提示。
-          onOpenFileLink: async (path, line) => {
-            if (!hasReaderTarget || !activeScopeKey) throw new Error("");
-            const tabId = await reader.openFileTab(readerIdentity, path, { line, mobileParentTabId: null });
+          onOpenFileLink: async (path, line, scope) => {
+            const crossProjectId = scope?.projectId?.trim() || "";
+            const crossThreadId = !crossProjectId ? scope?.threadId?.trim() || "" : "";
+            if ((!hasReaderTarget && !crossProjectId && !crossThreadId) || !activeScopeKey) throw new Error("");
+            const targetIdentity = crossProjectId
+              ? { scopeKey: readerIdentity.scopeKey, projectId: crossProjectId, sourceProjectId: crossProjectId }
+              : crossThreadId
+                ? { scopeKey: readerIdentity.scopeKey, threadId: crossThreadId, sourceThreadId: crossThreadId }
+                : readerIdentity;
+            const tabId = await reader.openFileTab(targetIdentity, path, { line, mobileParentTabId: null });
             if (!tabId) throw new Error("");
             const tab = useReaderStore.getState().sessions[activeScopeKey]?.tabs.find(t => t.id === tabId);
             if (!tab || tab.loadState === "error" || (tab.kind === "file" && !tab.fileData)) {
