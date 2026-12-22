@@ -4421,11 +4421,13 @@ test("[LP-0004] 已编辑文件卡点击文件行在卡片内展开修改记录�
   assert.match(closedHtml, /<summary[^>]*title="src\/app\.ts"/, "文件行 summary 必须保留完整相对路径 title 悬停说明");
   assert.match(closedHtml, /再显示 1 个文件/, "超过 3 个文件时必须显示展开按钮");
 
-  // 模拟展开第 2 个无 diff 文件行并跨虚拟列表卸载重挂：必须恢复 open 状态并展示标题与兜底文案
+  // 模拟展开第 2 个无 diff 文件行并跨虚拟列表卸载重挂：必须恢复 open 状态，不渲染已移除的顶部说明标题，且保留兜底文案
   setEditedFileRowOpenStateForTest(sampleFiles, "E:\\code\\proj\\src\\empty.ts", true);
   const reopenedHtml = renderToStaticMarkup(React.createElement(EditedFilesSummaryCard, { files: sampleFiles }));
   assert.match(reopenedHtml, /<details[^>]*data-file-path="E:\\code\\proj\\src\\empty\.ts"[^>]*open=""/, "卸载重挂后已展开的文件行必须保持 open");
-  assert.match(reopenedHtml, /此轮文件修改记录（按操作顺序）/, "展开详情必须包含标题「此轮文件修改记录（按操作顺序）」");
+  assert.doesNotMatch(reopenedHtml, /此轮文件修改记录（按操作顺序）/, "展开详情不得再展示已移除的「此轮文件修改记录（按操作顺序）」标题");
+  assert.match(reopenedHtml, /edited-files-heading flex items-center justify-between/, "标题行须为单行左右排布");
+  assert.match(reopenedHtml, /edited-files-icon inline-flex h-7 w-7/, "图标底框须为紧凑 28×28 尺寸");
   assert.match(reopenedHtml, /新增[\s\S]*该次修改未提供差异内容。/, "无 diff 文件展开后必须显示「该次修改未提供差异内容。」");
   clearEditedFilesOpenStateForTest();
 

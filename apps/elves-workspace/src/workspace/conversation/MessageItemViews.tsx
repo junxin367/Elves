@@ -299,9 +299,9 @@ export interface EditedFilesSummaryCardProps {
 }
 
 // 用户要求（edited-files.js:458 & conversation.css:1061-1087，LP-0004 按 6072e9be6 恢复）：
-// - 图标尺寸仅按图形规格设置，不承担布局职责：底框尺寸（40×40）与居中由独立容器 .edited-files-icon 承载，内部 fileChange 图标保持 20px；
+// - 图标尺寸仅按图形规格设置，不承担布局职责：用户要求（2026-12-22）按基线调整为紧凑单行标题头，底框尺寸（28×28）与居中由独立容器 .edited-files-icon 承载，内部 fileChange 图标保持 16px，左侧图标与标题同行、右侧展示总增删行 +N -M；
 // - 文件路径拆分为浅色目录前缀 + 前景色文件名（.edited-files-name），不叠多余标签徽章，右侧展示 +N -M；
-// - 每个文件行统一为 <details class="edited-files-row">，点击在卡片内按操作顺序展开此轮修改记录（绝不冒充 Git 未暂存差异），跨虚拟列表卸载保留展开状态并触发 onToggleOpen 锚定；
+// - 每个文件行统一为 <details class="edited-files-row">，点击在卡片内按操作顺序展开此轮修改记录（用户要求 2026-12-22 移除展开详情顶部「此轮文件修改记录（按操作顺序）」标题），跨虚拟列表卸载保留展开状态并触发 onToggleOpen 锚定；
 // - 超过 3 个文件时折叠，底部渲染全宽按钮“再显示 N 个文件 / 收起”（select-none 满足 T-D6）；
 // - 文件阅读字号覆盖差异正文（var(--file-reading-font-size, 13px)），文件名与汇总列表继续使用原界面字号。
 export function EditedFilesSummaryCard({ files, incomplete = false, cardKey, onToggleOpen, className }: EditedFilesSummaryCardProps) {
@@ -343,22 +343,22 @@ export function EditedFilesSummaryCard({ files, incomplete = false, cardKey, onT
         className,
       )}
     >
-      <div className="edited-files-heading flex items-center gap-3 px-3.5 max-[760px]:px-3 py-3 font-semibold leading-[1.5]">
-        <span className="edited-files-icon inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-[10px] bg-bg text-muted" aria-hidden="true">
-          <Icon name="fileChange" size={20} />
-        </span>
-        <div className="edited-files-title grid min-w-0 flex-1 gap-[3px]">
+      <div className="edited-files-heading flex items-center justify-between gap-3 px-3.5 max-[760px]:px-3 py-2.5 font-semibold leading-[1.5]">
+        <div className="edited-files-title flex min-w-0 flex-1 items-center gap-2.5">
+          <span className="edited-files-icon inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] bg-bg text-muted" aria-hidden="true">
+            <Icon name="fileChange" size={16} />
+          </span>
           <span className="truncate font-semibold text-fg">{incomplete ? `已加载 ${files.length} 个文件的修改` : `已编辑 ${files.length} 个文件`}</span>
-          {totalAdditions !== null && totalDeletions !== null ? (
-            <span
-              className="edited-files-counts inline-flex items-center gap-1 whitespace-nowrap text-[0.85714rem] font-normal tabular-nums"
-              aria-label={`新增 ${totalAdditions} 行，删除 ${totalDeletions} 行`}
-            >
-              <span className="diff-added text-success-text">+{totalAdditions}</span>
-              <span className="diff-deleted text-danger-text">-{totalDeletions}</span>
-            </span>
-          ) : null}
         </div>
+        {totalAdditions !== null && totalDeletions !== null ? (
+          <span
+            className="edited-files-counts inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-[0.85714rem] font-normal tabular-nums"
+            aria-label={`新增 ${totalAdditions} 行，删除 ${totalDeletions} 行`}
+          >
+            <span className="diff-added text-success-text">+{totalAdditions}</span>
+            <span className="diff-deleted text-danger-text">-{totalDeletions}</span>
+          </span>
+        ) : null}
       </div>
 
       <div className="edited-files-list block min-w-0 border-t border-line">
@@ -403,8 +403,7 @@ export function EditedFilesSummaryCard({ files, incomplete = false, cardKey, onT
                 {statsNode}
               </summary>
               {isRowOpen ? (
-                <div className="edited-files-detail min-w-0 px-3.5 max-[760px]:px-3 pb-3 select-text">
-                  <div className="edited-files-detail-label pt-1 pb-[7px] text-[0.75rem] text-muted">此轮文件修改记录（按操作顺序）</div>
+                <div className="edited-files-detail min-w-0 px-3.5 max-[760px]:px-3 pt-1 pb-3 select-text">
                   <pre className="edited-files-diff m-0 max-h-[300px] overflow-auto rounded-[8px] bg-code px-3 py-2.5 font-mono text-[length:var(--file-reading-font-size,13px)] leading-[1.65] text-fg-secondary select-text">
                     <code>{formatEditedFileRecordsText(file)}</code>
                   </pre>
