@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { loadUiStylesheet } from "./harness-css-helper.mjs";
+import { loadHarnessCss, loadUiStylesheet } from "./harness-css-helper.mjs";
 import { REPO_ROOT, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 
 const READER_DIR = path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader");
@@ -1418,6 +1418,138 @@ test("变更详情页正文容器不保留四周外边距，文本 Diff 平铺�
   assert.match(diffViewCodeOnly, /elves-skeleton-shimmer/);
   assert.match(pierreCss, /\.session-tools-diff-skeleton-gutter\s*\{[\s\S]*?width:\s*44px;/);
   assert.match(pierreCss, /\.session-tools-diff-skeleton-hunk\s*\{[\s\S]*?height:\s*26px;/);
+});
+
+test("方案 B 轻柔半透阅读纸：背景图态统一文件/变更/查看文件/Diff 透明度且不涉及侧边会话与子会话", () => {
+  const sheet = loadHarnessCss();
+  const declOf = (rule, prop) => rule?.declarations.findLast(d => d.prop === prop)?.value;
+  const hasDecl = (rule, prop) => Boolean(rule?.declarations.some(d => d.prop === prop));
+  const hasRule = (selMatcher, prop, valMatcher) =>
+    sheet.allRules.some(
+      rule =>
+        selMatcher(rule.selectorText) &&
+        rule.declarations.some(d => d.prop === prop && (typeof valMatcher === "function" ? valMatcher(d.value) : d.value === valMatcher)),
+    );
+
+  // 1) 浅色 / 系统深色 / 手动深色三处核心 --reader-* 令牌
+  const lightRoot = sheet.findRules(":root", { media: null }).find(r => hasDecl(r, "--reader-header-bg"));
+  assert.equal(declOf(lightRoot, "--reader-header-bg"), "color-mix(in srgb, var(--bg) 36%, transparent)");
+  assert.equal(declOf(lightRoot, "--reader-tab-selected-mist"), "color-mix(in srgb, var(--text) 3%, transparent)");
+  assert.equal(declOf(lightRoot, "--reader-search-bg"), "color-mix(in srgb, var(--bg) 54%, transparent)");
+  assert.equal(declOf(lightRoot, "--reader-list-bg"), "var(--reader-header-bg)");
+  assert.equal(declOf(lightRoot, "--reader-bar-bg"), "var(--reader-header-bg)");
+  assert.equal(declOf(lightRoot, "--reader-section-bg"), "transparent");
+  assert.equal(declOf(lightRoot, "--reader-detail-bg"), "color-mix(in srgb, var(--bg) 44%, transparent)");
+  assert.equal(declOf(lightRoot, "--reader-gutter-bg"), "color-mix(in srgb, var(--side) 46%, transparent)");
+  assert.equal(declOf(lightRoot, "--reader-diff-add-bg"), "color-mix(in srgb, #daf3df 62%, transparent)");
+
+  const darkOsRoot = sheet.findRules(':root:not([data-theme="light"])', { media: /prefers-color-scheme:\s*dark/ }).find(r => hasDecl(r, "--reader-detail-bg"));
+  const manualDarkRoot = sheet.findRules(':root[data-theme="dark"]', { media: null }).find(r => hasDecl(r, "--reader-detail-bg"));
+  for (const rule of [darkOsRoot, manualDarkRoot]) {
+    assert.equal(declOf(rule, "--reader-tab-selected-mist"), "color-mix(in srgb, var(--text) 5%, transparent)");
+    assert.equal(declOf(rule, "--reader-search-bg"), "color-mix(in srgb, var(--text) 6%, transparent)");
+    assert.equal(declOf(rule, "--reader-detail-bg"), "color-mix(in srgb, var(--bg) 46%, transparent)");
+    assert.equal(declOf(rule, "--reader-gutter-bg"), "color-mix(in srgb, var(--side) 50%, transparent)");
+    assert.equal(declOf(rule, "--reader-diff-add-bg"), "color-mix(in srgb, #163f2b 58%, transparent)");
+  }
+
+  // 2) 严格作用域隔离：仅覆盖 files / changes / file / diff，不包含 side / subagent
+  const tabRule = sheet.allRules.find(r => r.selectorText.includes("data-has-background") && r.selectorText.includes(".workspace-reader-tab.selected"));
+  assert.ok(tabRule, "背景图态下文件/变更相关 4 类选中标签必须对齐页头底色");
+  assert.match(tabRule.selectorText, /data-reader-tab-kind="?files"?/);
+  assert.match(tabRule.selectorText, /data-reader-tab-kind="?diff"?/);
+  assert.doesNotMatch(tabRule.selectorText, /side|subagent|records|task/);
+  assert.equal(declOf(tabRule, "background-color"), "var(--reader-tab-selected-mist)");
+
+  assert.equal(
+    hasRule(
+      sel => sel.includes("data-has-background") && sel.includes(".session-tools-heading") && !sel.includes("side") && !sel.includes("subagent"),
+      "background",
+      "var(--reader-header-bg)",
+    ),
+    true,
+    "4 类视图页头应统一使用 --reader-header-bg",
+  );
+  assert.equal(
+    hasRule(sel => sel.includes("data-has-background") && sel.includes(".session-tools-file-search-control"), "background", "var(--reader-search-bg)"),
+    true,
+    "文件与变更搜索框应使用 --reader-search-bg 告别实心 bg-side",
+  );
+  assert.equal(
+    hasRule(sel => sel.includes("data-has-background") && sel.includes(".session-tools-repo-header"), "background", "var(--reader-repo-bg)"),
+    true,
+    "变更仓库头应使用 --reader-repo-bg",
+  );
+  assert.equal(
+    hasRule(
+      sel => sel.includes("data-has-background") && sel.includes(".session-tools-page") && !sel.includes("overflow"),
+      "background",
+      "var(--reader-list-bg)",
+    ),
+    true,
+    "文件与变更页整块 .session-tools-page 应统一承接 --reader-list-bg，消除搜索框/汇总行与页头、列表间的横带割裂",
+  );
+  assert.equal(
+    hasRule(
+      sel => sel.includes("data-has-background") && sel.includes(".session-tools-files-meta"),
+      "background",
+      val => val === "transparent" || val === "0 0",
+    ),
+    true,
+    "文件页元信息条应保持透明融入统一列表底面，不再单独叠涂色带",
+  );
+  // 对齐守卫：文件页「当前工作区」元信息栏高度、行高与间距须与变更页汇总行一致
+  const listViewsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/ReaderListViews.tsx"), "utf8");
+  assert.match(
+    listViewsSrc,
+    /session-tools-files-meta flex min-h-\[calc\(1rem\*0\.78571\*1\.7\+16px\)\] shrink-0 items-center justify-between gap-2 border-b border-line bg-side\/40 px-\[14px\] pt-2 pb-\[7px\] text-\[0\.78571rem\] leading-\[1\.7\] text-muted/,
+    "文件页「当前工作区」元信息栏必须与变更页汇总行保持一致的高度、行高与 14px/8px 间距（pb-[7px] 扣抵 1px 底边线）",
+  );
+  assert.equal(
+    hasRule(sel => sel.includes("data-has-background") && sel.includes(".session-tools-section-header"), "background", "var(--reader-section-bg)"),
+    true,
+    "变更分区头应使用 --reader-section-bg",
+  );
+  assert.equal(
+    hasRule(sel => sel.includes("data-has-background") && sel.includes(".session-tools-line-gutter-track"), "background", "var(--reader-gutter-bg)"),
+    true,
+    "源码行号槽应统一使用 --reader-gutter-bg",
+  );
+
+  // 3) Diff 滚动容器、宿主透明防双重叠底与骨架屏同源
+  assert.equal(
+    hasRule(sel => sel.includes("data-has-background") && sel.includes(".elves-pierre-diff-scroller"), "background-color", "var(--reader-detail-bg)"),
+    true,
+    "Diff 滚动容器应使用 --reader-detail-bg",
+  );
+  assert.equal(
+    hasRule(
+      sel => sel.includes("data-has-background") && sel.includes(".elves-pierre-diff-host"),
+      "--diffs-bg",
+      val => val === "transparent" || val === "0 0",
+    ),
+    true,
+    "Diff 宿主 --diffs-bg 必须置透明防止与滚动容器双重叠底",
+  );
+  assert.equal(
+    hasRule(sel => sel.includes("data-has-background") && sel.includes(".elves-pierre-diff-host"), "--diffs-bg-addition-override", "var(--reader-diff-add-bg)"),
+    true,
+    "Diff 新增行背景应映射 --reader-diff-add-bg 半透语义令牌",
+  );
+  assert.equal(
+    hasRule(sel => sel.includes("data-has-background") && sel.includes(".session-tools-diff-skeleton"), "background-color", "var(--reader-detail-bg)"),
+    true,
+    "Diff 骨架屏应与真实 Diff 容器共用 --reader-detail-bg 消除加载闪烁",
+  );
+  assert.equal(
+    hasRule(
+      sel => sel === ".elves-pierre-diff-scroller",
+      "background-color",
+      val => val.replace(/\s+/g, "") === "var(--code,#f7f7f7)",
+    ),
+    true,
+    "无背景图时 Diff 容器应保留原有 var(--code)",
+  );
 });
 
 test("文件查看精简工具栏（无复制/复制路径/行号/沙盒预览/浏览器打开）且行号列自适应等宽并对齐 v0.1.3 配色", () => {

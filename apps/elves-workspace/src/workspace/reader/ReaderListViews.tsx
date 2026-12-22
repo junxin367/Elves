@@ -536,9 +536,11 @@ export function FilesTreeView({
           </div>
         ) : null}
 
-        {/* 遵循 DESIGN.md 第 31.1 条与用户要求：使用常驻固定 28px 元信息栏替代反复显隐的 listStatus，
-            搜索或切换目录时文件树顶边坐标 0px 跳动，且不再在搜索框与列表间插入“正在搜索项目文件…”。 */}
-        <div className="flex h-7 min-h-7 shrink-0 items-center justify-between gap-2 border-b border-line bg-side/40 px-3 text-[0.78571rem] text-muted">
+        {/* 遵循 DESIGN.md 第 31.1 条与用户要求（2026-12-22）：
+            使用常驻固定元信息栏替代反复显隐的 listStatus，且高度、行高与左右/上下间距严格对齐变更页汇总行
+            （px-[14px] py-2 / text-[0.78571rem] / leading-[1.7]，pb-[7px] 扣除 1px 底边框使外框总高与文字基线同变更页 0px 偏差，
+            左右 14px 与上方搜索框齐平），切换「文件」「变更」两页时位置无跳动。 */}
+        <div className="session-tools-files-meta flex min-h-[calc(1rem*0.78571*1.7+16px)] shrink-0 items-center justify-between gap-2 border-b border-line bg-side/40 px-[14px] pt-2 pb-[7px] text-[0.78571rem] leading-[1.7] text-muted">
           <span className="min-w-0 truncate">{tab.sourceProjectId ? `项目 ${tab.sourceProjectId}` : "当前工作区"}</span>
           <div className="flex shrink-0 items-center gap-1.5">
             {isFiltering && (usingRemoteMatches || effectiveIncludeIgnored) ? (
@@ -663,7 +665,7 @@ function ChangesRepoGroupSection({
           title={displayWorkspacePath(repo.root) || repo.label}
           onClick={() => onToggleRepo(repo.key)}
           className={cn(
-            "elves-focus-ring flex min-h-9 w-full items-center justify-between gap-2 border-0 border-b border-line/70 bg-side/90 px-3 py-1.5 text-left",
+            "session-tools-repo-header elves-focus-ring flex min-h-9 w-full items-center justify-between gap-2 border-0 border-b border-line/70 bg-side/90 px-3 py-1.5 text-left",
             "cursor-pointer transition-colors duration-150 hover:bg-hover",
           )}
         >
@@ -717,7 +719,7 @@ function ChangesRepoGroupSection({
                   aria-expanded={!isSecCollapsed}
                   onClick={() => onToggleSection(secKey)}
                   className={cn(
-                    "elves-focus-ring flex h-8 w-full items-center justify-between gap-2 border-0 bg-side/50 px-3 text-left",
+                    "session-tools-section-header elves-focus-ring flex h-8 w-full items-center justify-between gap-2 border-0 bg-side/50 px-3 text-left",
                     "text-[0.78571rem] font-medium text-fg-secondary cursor-pointer hover:bg-hover",
                   )}
                 >

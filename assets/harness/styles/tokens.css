@@ -260,6 +260,27 @@
     /* 用户要求（2026-12-22）：开启背景图片时行内代码采用“前景色薄雾”方案 A（浅色 6% / 深色 10% --text），
      * 避免浅色主题实心纯白 --code 在底图上呈突兀补丁块（深色实心灰同理）；随 --text 过渡，不注册独立 @property。 */
     --inline-code-bg: color-mix(in srgb, var(--text) 6%, transparent);
+    /* 用户要求（2026-12-22 方案 B · 轻柔半透阅读纸）：
+     * 开启背景图片时统一驱动文件页、变更页、查看文件与 Diff 详情的透明度层级（不含侧边会话与子会话）；
+     * 页头与顶部 36% --bg + blur(10px) 标签栏同透度衔接，详情正文 44%/46% --bg 柔和托底并兼顾可读性，
+     * 不注册独立 @property，随 --bg / --side / --text 自动过渡。 */
+    --reader-header-bg: color-mix(in srgb, var(--bg) 36%, transparent);
+    /* 选中标签坐落在已有 36% --bg 底色的 .workspace-reader-toolbar 内，仅叠极轻前景色微区分，避免 36%+36% 叠出 59% 浓白块。 */
+    --reader-tab-selected-mist: color-mix(in srgb, var(--text) 3%, transparent);
+    --reader-search-bg: color-mix(in srgb, var(--bg) 54%, transparent);
+    --reader-bar-bg: var(--reader-header-bg);
+    --reader-repo-bg: color-mix(in srgb, var(--text) 3.5%, transparent);
+    --reader-section-bg: transparent;
+    --reader-list-bg: var(--reader-header-bg);
+    --reader-detail-bg: color-mix(in srgb, var(--bg) 44%, transparent);
+    --reader-gutter-bg: color-mix(in srgb, var(--side) 46%, transparent);
+    --reader-chip-bg: color-mix(in srgb, var(--text) 5%, transparent);
+    --reader-md-code-bg: color-mix(in srgb, var(--text) 5%, transparent);
+    --reader-diff-add-bg: color-mix(in srgb, #daf3df 62%, transparent);
+    --reader-diff-add-num-bg: color-mix(in srgb, #daf3df 68%, transparent);
+    --reader-diff-del-bg: color-mix(in srgb, #ffe0dd 62%, transparent);
+    --reader-diff-del-num-bg: color-mix(in srgb, #ffe0dd 68%, transparent);
+    --reader-diff-hunk-bg: color-mix(in srgb, #e8f0ff 68%, transparent);
     --accent: #171717;
     --on-accent: #ffffff;
     --danger: #b42318;
@@ -386,6 +407,20 @@
       --hover: #303030;
       --code: #222222;
       --inline-code-bg: color-mix(in srgb, var(--text) 10%, transparent);
+      --reader-tab-selected-mist: color-mix(in srgb, var(--text) 5%, transparent);
+      --reader-search-bg: color-mix(in srgb, var(--text) 6%, transparent);
+      --reader-bar-bg: var(--reader-header-bg);
+      --reader-repo-bg: color-mix(in srgb, var(--text) 5.5%, transparent);
+      --reader-section-bg: transparent;
+      --reader-detail-bg: color-mix(in srgb, var(--bg) 46%, transparent);
+      --reader-gutter-bg: color-mix(in srgb, var(--side) 50%, transparent);
+      --reader-chip-bg: color-mix(in srgb, var(--text) 8%, transparent);
+      --reader-md-code-bg: color-mix(in srgb, var(--text) 9%, transparent);
+      --reader-diff-add-bg: color-mix(in srgb, #163f2b 58%, transparent);
+      --reader-diff-add-num-bg: color-mix(in srgb, #163f2b 66%, transparent);
+      --reader-diff-del-bg: color-mix(in srgb, #492826 58%, transparent);
+      --reader-diff-del-num-bg: color-mix(in srgb, #492826 66%, transparent);
+      --reader-diff-hunk-bg: color-mix(in srgb, #223851 62%, transparent);
       --accent: #eeeeee;
       --on-accent: #171717;
       --menu-shadow: 0 12px 32px rgba(0, 0, 0, 0.44), 0 2px 8px rgba(0, 0, 0, 0.28);
@@ -422,6 +457,20 @@
     --side-tint: rgba(0, 0, 0, 0.16);
     --appearance-card-translucent: rgba(45, 45, 45, 0.52);
     --inline-code-bg: color-mix(in srgb, var(--text) 10%, transparent);
+    --reader-tab-selected-mist: color-mix(in srgb, var(--text) 5%, transparent);
+    --reader-search-bg: color-mix(in srgb, var(--text) 6%, transparent);
+    --reader-bar-bg: var(--reader-header-bg);
+    --reader-repo-bg: color-mix(in srgb, var(--text) 5.5%, transparent);
+    --reader-section-bg: transparent;
+    --reader-detail-bg: color-mix(in srgb, var(--bg) 46%, transparent);
+    --reader-gutter-bg: color-mix(in srgb, var(--side) 50%, transparent);
+    --reader-chip-bg: color-mix(in srgb, var(--text) 8%, transparent);
+    --reader-md-code-bg: color-mix(in srgb, var(--text) 9%, transparent);
+    --reader-diff-add-bg: color-mix(in srgb, #163f2b 58%, transparent);
+    --reader-diff-add-num-bg: color-mix(in srgb, #163f2b 66%, transparent);
+    --reader-diff-del-bg: color-mix(in srgb, #492826 58%, transparent);
+    --reader-diff-del-num-bg: color-mix(in srgb, #492826 66%, transparent);
+    --reader-diff-hunk-bg: color-mix(in srgb, #223851 62%, transparent);
     --session-status-active: #3d9be4;
     --warning: #f4bb4f;
     --warning-text: #f4bb4f;

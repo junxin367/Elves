@@ -93,16 +93,26 @@
   }
 }
 
+/* 用户要求（2026-12-22 方案 B · 轻柔半透阅读纸）：
+ * 开启背景图时，Diff 滚动容器统一承担 --reader-detail-bg（浅色 44% / 深色 46% --bg），
+ * 宿主内 --diffs-bg / --diffs-bg-context-override 置透明避免双重叠底，行号槽、Hunk 与增删行改用半透语义令牌。
+ * 置于浅/深主题块之后确保稳压实色覆盖；无背景图时保持原实色 var(--code) 与增删底色不变。 */
 :root[data-has-background="true"] .elves-pierre-diff-scroller {
-  background-color: var(--code);
+  background-color: var(--reader-detail-bg);
 }
 
 :root[data-has-background="true"] .elves-pierre-diff-host {
-  --diffs-bg: var(--code);
-  --diffs-light-bg: var(--code);
-  --diffs-dark-bg: var(--code);
-  --diffs-bg-context-override: var(--code);
-  --diffs-bg-context-gutter-override: color-mix(in srgb, var(--side) 70%, var(--code));
+  --diffs-bg: transparent;
+  --diffs-light-bg: transparent;
+  --diffs-dark-bg: transparent;
+  --diffs-bg-context-override: transparent;
+  --diffs-bg-context-gutter-override: var(--reader-gutter-bg);
+  --diffs-bg-buffer-override: var(--reader-gutter-bg);
+  --diffs-bg-separator-override: var(--reader-diff-hunk-bg);
+  --diffs-bg-addition-override: var(--reader-diff-add-bg);
+  --diffs-bg-addition-number-override: var(--reader-diff-add-num-bg);
+  --diffs-bg-deletion-override: var(--reader-diff-del-bg);
+  --diffs-bg-deletion-number-override: var(--reader-diff-del-num-bg);
 }
 
 /* 对齐 6072e9be6 changes-views.js 增删计数与首次加载纯骨架占位样式 */
@@ -153,9 +163,13 @@
   --diff-skel-del-bar: color-mix(in srgb, #ff9c97 26%, transparent);
 }
 
+/* 方案 B（2026-12-22）：骨架屏与真实 Diff 容器共用 --reader-detail-bg / --reader-gutter-bg / 半透增删色，消除加载完成时的底色跳变。 */
 :root[data-has-background="true"] .session-tools-diff-skeleton {
-  background-color: color-mix(in srgb, var(--code, #f7f7f7) 64%, transparent);
-  --diff-skel-gutter: color-mix(in srgb, var(--side, #f4f4f5) 54%, transparent);
+  background-color: var(--reader-detail-bg);
+  --diff-skel-gutter: var(--reader-gutter-bg);
+  --diff-skel-hunk-bg: var(--reader-diff-hunk-bg);
+  --diff-skel-add-bg: var(--reader-diff-add-bg);
+  --diff-skel-del-bg: var(--reader-diff-del-bg);
 }
 
 .session-tools-diff-skeleton-hunk {

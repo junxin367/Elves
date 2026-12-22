@@ -1645,8 +1645,86 @@
   pointer-events: none;
 }
 
+/* 用户要求（2026-12-22 方案 B · 轻柔半透阅读纸）：
+ * 仅作用于文件页（files）、变更页（changes）、查看文件（file）与变更详情（diff），不改动侧边会话与子会话；
+ * 选中标签与下方 36% 页头无缝对齐，消除旧版列表 72%+模糊 / 详情 60% 无模糊 / 实心搜索框 / 90% 仓库头 / 实心 Diff 的断层；
+ * 置于未分层区域覆盖 Tailwind 工具类，无背景图模式保持原样式不变。需与 tokens.css（--reader-*）及 pierreDiff.css 同步核对。 */
+:root[data-has-background="true"]
+  .workspace-reader-tab.selected:is(
+    [data-reader-tab-kind="files"],
+    [data-reader-tab-kind="changes"],
+    [data-reader-tab-kind="file"],
+    [data-reader-tab-kind="diff"]
+  ) {
+  background-color: var(--reader-tab-selected-mist);
+  box-shadow: none;
+}
+
+:root[data-has-background="true"]
+  :is([data-reader-view="files"], [data-reader-view="changes"], [data-reader-view="file"], [data-reader-view="diff"])
+  .session-tools-heading {
+  background: var(--reader-header-bg);
+  backdrop-filter: none;
+}
+
+:root[data-has-background="true"] :is([data-reader-view="files"], [data-reader-view="changes"]) .session-tools-file-search-control {
+  background: var(--reader-search-bg);
+}
+
+/* 用户要求（2026-12-22 方案 B 优化：消除搜索框/元信息条/汇总行与页头、列表间的横带割裂）：
+ * 整块 .session-tools-page 与页头统一承接 --reader-list-bg（即 36% --bg），
+ * 内部元信息条、汇总行、分区头与滚动容器全部保持 transparent，避免四阶斑马纹或双重叠底。 */
+:root[data-has-background="true"]
+  :is([data-reader-view="file"], [data-reader-view="diff"])
+  :is(.session-tools-detail-controls, .session-tools-cache-note, [data-file-window-status], [data-file-status-banner]),
+:root[data-has-background="true"] [data-reader-view="diff"] > [role="status"] {
+  background: var(--reader-bar-bg);
+}
+
+:root[data-has-background="true"] :is([data-reader-view="files"], [data-reader-view="changes"]) .session-tools-page {
+  background: var(--reader-list-bg);
+}
+
+:root[data-has-background="true"]
+  :is([data-reader-view="files"], [data-reader-view="changes"])
+  :is(.session-tools-files-meta, .session-tools-cache-note),
+:root[data-has-background="true"] [data-change-repo] p[role="status"] {
+  background: transparent;
+}
+
+:root[data-has-background="true"] [data-reader-view="changes"] .session-tools-repo-header {
+  background: var(--reader-repo-bg);
+}
+
+:root[data-has-background="true"] [data-reader-view="changes"] .session-tools-section-header {
+  background: var(--reader-section-bg);
+}
+
+:root[data-has-background="true"] [data-reader-view="changes"] :is(.session-tools-repo-header, .session-tools-section-header):hover {
+  background: var(--hover);
+}
+
+:root[data-has-background="true"] :is([data-reader-view="files"], [data-reader-view="changes"]) .session-tools-page > :is(.overflow-auto, .overflow-y-auto) {
+  background: transparent;
+}
+
+:root[data-has-background="true"] [data-reader-view="file"] > .overflow-auto {
+  background: var(--reader-detail-bg);
+}
+
+/* 查看文件 Markdown 表格 th/td 复用 markdown.css 的全局共享透明规则，仅同步代码块容器底色。 */
+:root[data-has-background="true"] [data-reader-view="file"] .markdown.session-files-markdown .code-block {
+  background: var(--reader-md-code-bg);
+}
+
+:root[data-has-background="true"]
+  :is([data-reader-view="files"], [data-reader-view="changes"], [data-reader-view="file"], [data-reader-view="diff"])
+  :is(.workspace-branch, .session-files-repository) {
+  background: var(--reader-chip-bg);
+}
+
 :root[data-has-background="true"] .session-tools-line-gutter-track {
-  background: var(--side-tint);
+  background: var(--reader-gutter-bg);
 }
 
 html[data-page-hidden="true"] .session-active-rotor,
