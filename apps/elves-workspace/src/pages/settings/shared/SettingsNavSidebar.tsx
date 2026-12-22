@@ -89,7 +89,8 @@ export function SettingsNavSidebar({
         aria-label="设置导航"
         className={cn(
           "flex flex-1 flex-col gap-[28px] overflow-y-auto px-2.5 pt-2 pb-[calc(20px+var(--safe-area-bottom,0px))]",
-          "max-[760px]:gap-6 max-[760px]:px-1 max-[760px]:pt-1.5 max-[760px]:pb-[calc(16px+var(--safe-area-bottom,0px))]",
+          // 用户要求（2026-12-22）：手机端（<=760px）分组间距由 24px（gap-6）调整为 12px（gap-3）；外层水平内边距仍保留 4px（px-1）。
+          "max-[760px]:gap-3 max-[760px]:px-1 max-[760px]:pt-1.5 max-[760px]:pb-[calc(16px+var(--safe-area-bottom,0px))]",
         )}
       >
         {groups.map(group => (
@@ -121,7 +122,8 @@ export function SettingsNavSidebar({
                     // 指针态 focus-visible 保持透明底色与 outline-offset: -1px（由 .elves-focus-ring 统一治理），仅键盘导航聚焦未选中项时展示 var(--hover) 反馈。
                     "elves-focus-ring flex min-h-[34px] w-full items-center gap-2.5 rounded-[10px] border-0 px-2.5 py-[7px] text-left text-[1rem] font-normal leading-[1.42857] text-fg",
                     "cursor-pointer select-none whitespace-nowrap",
-                    "max-[760px]:min-h-[44px] max-[760px]:gap-1.5 max-[760px]:rounded-[9px] max-[760px]:px-1.5 max-[760px]:py-2 max-[760px]:text-[0.85714rem] max-[760px]:leading-[1.5]",
+                    // 用户要求（2026-12-22）：手机端（<=760px）按钮右侧内边距由 6px（px-1.5）调为 0px（保留左 6px / 上下 8px），为「自定义指令」释放 6px 文字槽宽（63px → 69px）。
+                    "max-[760px]:min-h-[44px] max-[760px]:gap-1.5 max-[760px]:rounded-[9px] max-[760px]:py-2 max-[760px]:pr-0 max-[760px]:pl-1.5 max-[760px]:text-[0.85714rem] max-[760px]:leading-[1.5]",
                     active
                       ? "bg-selected text-fg"
                       : // 用户要求（2026-12-21）：去除设置导航项 hover 底色变化，仅保留光标及键盘聚焦/选中态。

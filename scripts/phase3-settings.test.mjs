@@ -6564,3 +6564,13 @@ test("SettingsPage 返回键仲裁：后台 hidden/inert 工作区与侧栏裸 l
     else globalThis.useOverlayStore = origUseOverlayStore;
   }
 });
+
+test("SettingsNavSidebar 手机端分组间距 12px 且导航按钮右侧内边距 0px，不影响桌面端布局", () => {
+  const navSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/shared/SettingsNavSidebar.tsx"), "utf8");
+  assert.match(navSrc, /gap-\[28px\]/, "桌面端分组间距须保持 28px");
+  assert.match(navSrc, /max-\[760px\]:gap-3\b/, "手机端分组间距须为 12px（gap-3）");
+  assert.match(navSrc, /max-\[760px\]:px-1\b/, "手机端外层导航容器水平内边距须保持 4px（px-1）");
+  assert.doesNotMatch(navSrc, /max-\[760px\]:gap-6\b/, "手机端不得保留旧的 24px 分组间距");
+  assert.match(navSrc, /px-2\.5 py-\[7px\]/, "桌面端导航按钮内边距须保持不变");
+  assert.match(navSrc, /max-\[760px\]:py-2 max-\[760px\]:pr-0 max-\[760px\]:pl-1\.5\b/, "手机端导航按钮须保留左 6px 与上下 8px，右侧内边距为 0px");
+});
