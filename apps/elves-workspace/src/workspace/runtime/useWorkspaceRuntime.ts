@@ -133,14 +133,17 @@ import {
 } from "../../protocol/session/session-lifecycle-hooks";
 import { setProtocolShellHooks } from "../../protocol/session/shell-hooks";
 import {
+  type FastLastViewStorageLike,
+  RESTORABLE_THREAD_ID_RE,
   bindReadCache,
   discardPersistentThreadDisplay,
   markRestoredReadingPositionThread,
   optionalCachedRead,
   persistentThreadDisplayAllowed,
+  readFastLastView,
   setReadScope,
+  writeFastLastView,
 } from "../../protocol/session/thread-cache";
-import { rememberThreadDisplay } from "../../protocol/session/thread-display";
 import {
   createWorkspaceSidebarListPriorityHostHooks,
   installSidebarPrioritySortSync,
@@ -439,9 +442,11 @@ export interface RestoreWorkspaceLastSessionParams {
   readonly cacheTimeoutMs?: number;
   /** 可选诊断上报钩子（默认直连 diagnostics.js recordDiagnostic）。 */
   readonly recordDiagnostic?: (name: string, fields?: Record<string, unknown>) => void;
+  /** 可选覆盖 ("view", "last") 同步快读镜像存储（默认 globalThis.localStorage，传 null 禁用镜像直走 IndexedDB）。 */
+  readonly lastViewStorage?: FastLastViewStorageLike | null;
+  /** 可选时钟注入（供测试验证 7 天 TTL 过期回退）。 */
+  readonly now?: () => number;
 }
-
-const RESTORABLE_THREAD_ID_RE = /^[A-Za-z0-9_-]{1,120}$/;
 
 function readCurrentHashThreadId(): string | null {
   if (typeof location === "undefined") return null;
@@ -456,7 +461,6 @@ export async function restoreWorkspaceLastSession(params: RestoreWorkspaceLastSe
     readonly activate?: (targetScope: string) => Promise<unknown>;
     readonly get?: (targetScope: string, kind: string, id: string) => Promise<unknown> | unknown;
   };
-  if (typeof activeCache?.get !== "function") return null;
   const startedAt = typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
   const elapsedMs = () => {
     const now = typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
@@ -470,51 +474,69 @@ export async function restoreWorkspaceLastSession(params: RestoreWorkspaceLastSe
       /* 诊断上报失败不得阻断会话恢复。 */
     }
   };
-  const timeoutMs =
-    typeof params.cacheTimeoutMs === "number" && Number.isFinite(params.cacheTimeoutMs) && params.cacheTimeoutMs > 0
-      ? params.cacheTimeoutMs
-      : RESTORE_LAST_SESSION_CACHE_TIMEOUT_MS;
-  const loadTask = (async () => {
-    if (typeof activeCache.activate === "function") {
-      await activeCache.activate(normalized);
+  const storageOptions = { storage: params.lastViewStorage, now: params.now };
+  // 方案一：优先同步读取同 scope 的 localStorage ("view", "last") 镜像，在首个 await 之前（+0ms）即可完成判定并发起会话请求；
+  // 镜像未命中（首次升级、过期、损坏或存储受限）时再回退 IndexedDB。
+  const fastMirror = readFastLastView(normalized, storageOptions);
+  type RestorableView = {
+    readonly threadId?: unknown;
+    readonly relatedView?: unknown;
+    readonly ephemeral?: unknown;
+  };
+  let view: RestorableView | null = null;
+  const fromFastMirror = fastMirror.hit;
+  if (fastMirror.hit) {
+    view = fastMirror.view;
+  } else {
+    if (typeof activeCache?.get !== "function") return null;
+    const timeoutMs =
+      typeof params.cacheTimeoutMs === "number" && Number.isFinite(params.cacheTimeoutMs) && params.cacheTimeoutMs > 0
+        ? params.cacheTimeoutMs
+        : RESTORE_LAST_SESSION_CACHE_TIMEOUT_MS;
+    // 方案三：回退 IndexedDB 时仅读取 ("view", "last")，不再串行阻塞等待 get("thread", id)；
+    // thread 展示元数据由 selectAndLoadThread 内部的 LP-0068 路径与网络请求并发预读。
+    const loadTask = (async () => {
+      if (typeof activeCache.activate === "function") {
+        await activeCache.activate(normalized);
+      }
+      const loaded = (await activeCache.get!(normalized, "view", "last")) as RestorableView | null;
+      return { ok: true as const, view: loaded };
+    })().catch(() => ({ ok: false as const, view: null }));
+    const saved = await optionalCachedRead(loadTask, timeoutMs);
+    if (saved === null) {
+      emitRestoreDiag({ phase: "failure", decision: "cancelled", reason: "timeout" });
+      return null;
     }
-    const view = (await activeCache.get!(normalized, "view", "last")) as {
-      readonly threadId?: unknown;
-      readonly relatedView?: unknown;
-      readonly ephemeral?: unknown;
-    } | null;
-    const threadId = typeof view?.threadId === "string" && RESTORABLE_THREAD_ID_RE.test(view.threadId) ? view.threadId : null;
-    // thread 展示元数据仅用于首屏预填与侧边/子智能体辅助判断；单条读取失败不得连带丢弃已命中的 ("view", "last")。
-    const display = threadId
-      ? ((await Promise.resolve(activeCache.get!(normalized, "thread", threadId)).catch(() => null)) as { readonly id?: unknown } | null)
-      : null;
-    return { ok: true as const, view, threadId, display };
-  })().catch(() => ({ ok: false as const, view: null, threadId: null, display: null }));
-  const saved = await optionalCachedRead(loadTask, timeoutMs);
-  if (saved === null) {
-    emitRestoreDiag({ phase: "failure", decision: "cancelled", reason: "timeout" });
-    return null;
+    if (!saved.ok) {
+      emitRestoreDiag({ phase: "failure", decision: "cancelled", reason: "native-failed" });
+      return null;
+    }
+    view = saved.view;
   }
-  if (!saved.ok) {
-    emitRestoreDiag({ phase: "failure", decision: "cancelled", reason: "native-failed" });
-    return null;
-  }
-  if (!saved.threadId) {
+  const threadId = typeof view?.threadId === "string" && RESTORABLE_THREAD_ID_RE.test(view.threadId) ? view.threadId : null;
+  if (!threadId) {
+    if (!fromFastMirror && view && typeof view === "object" && params.isCurrent()) {
+      writeFastLastView(normalized, view, storageOptions);
+    }
     emitRestoreDiag({ phase: "complete", decision: "cancelled", reason: "success" });
     return null;
   }
-  if (!params.isCurrent() || readCurrentHashThreadId() || threadDeleted(saved.threadId)) {
-    emitRestoreDiag({ phase: "complete", decision: "cancelled", reason: "cancelled", threadId: saved.threadId });
+  if (!params.isCurrent() || readCurrentHashThreadId() || threadDeleted(threadId)) {
+    emitRestoreDiag({ phase: "complete", decision: "cancelled", reason: "cancelled", threadId });
     return null;
   }
-  const id = saved.threadId;
-  if (!persistentThreadDisplayAllowed(id, saved.display) || !persistentThreadDisplayAllowed(id, saved.view)) {
+  const id = threadId;
+  if (!persistentThreadDisplayAllowed(id, view)) {
+    if (fromFastMirror) writeFastLastView(normalized, { threadId: null }, storageOptions);
     discardPersistentThreadDisplay(id);
     emitRestoreDiag({ phase: "complete", decision: "cancelled", reason: "cancelled", threadId: id });
     return null;
   }
-  if (saved.display?.id === id) rememberThreadDisplay(saved.display, { persist: false });
-  const restoredRelatedView = normalizeRelatedView(saved.view?.relatedView, id);
+  if (!fromFastMirror) {
+    // 首次升级或镜像缺失经 IndexedDB 恢复命中后顺手回填镜像，确保后续冷启动直接走同步快读路径。
+    writeFastLastView(normalized, view, storageOptions);
+  }
+  const restoredRelatedView = normalizeRelatedView(view?.relatedView, id);
   if (typeof history !== "undefined" && typeof location !== "undefined") {
     const nextState: Record<string, unknown> = { ...(history.state && typeof history.state === "object" ? (history.state as Record<string, unknown>) : {}) };
     if (restoredRelatedView) nextState[relatedHistoryKey] = restoredRelatedView;

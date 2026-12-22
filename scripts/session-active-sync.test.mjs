@@ -1828,9 +1828,20 @@ test("重开程序恢复退出前会话（restoreWorkspaceLastSession）：主�
         relatedStateMod.setRelatedSessionView(null);
         threadCacheMod.markRestoredReadingPositionThread(null);
 
-        // 1) 空 hash + 合法主会话：恢复展示缓存、写入 #thread 与 relatedHistoryKey、标记跳过首次覆写并调用 selectThread
+        // 1) 空 hash + 合法主会话：回退 IndexedDB 仅读 ("view", "last")（不阻塞于 get("thread", id)）、写入 #thread 与 relatedHistoryKey、回填快读镜像并调用 selectThread
         const selected = [];
         const removed = [];
+        const threadGetCalls = [];
+        const makeMemoryStorage = () => {
+          const map = new Map();
+          return {
+            map,
+            getItem: key => (map.has(key) ? map.get(key) : null),
+            setItem: (key, val) => map.set(key, String(val)),
+            removeItem: key => map.delete(key),
+          };
+        };
+        const memStorage1 = makeMemoryStorage();
         storesMod.readCache.remove = async (_s, kind, id) => {
           removed.push([kind, id]);
         };
@@ -1847,8 +1858,10 @@ test("重开程序恢复退出前会话（restoreWorkspaceLastSession）：主�
                 ephemeral: false,
               };
             }
-            if (kind === "thread" && id === "thread-main-1") {
-              return { id: "thread-main-1", model: "gpt-5.4", reasoningEffort: "high", viewKind: "subagent", ephemeral: false };
+            if (kind === "thread") {
+              threadGetCalls.push(id);
+              // 故意挂起永不返回：方案三解耦后 restoreWorkspaceLastSession 不得阻塞在 get("thread", id) 上
+              return new Promise(() => {});
             }
             return null;
           },
@@ -1856,6 +1869,7 @@ test("重开程序恢复退出前会话（restoreWorkspaceLastSession）：主�
         const restoredId = await runtimeMod.restoreWorkspaceLastSession({
           scope,
           hostReadCache: hostCache1,
+          lastViewStorage: memStorage1,
           isCurrent: () => true,
           selectThread: async (id, opts) => {
             selected.push({ id, opts });
@@ -1864,15 +1878,130 @@ test("重开程序恢复退出前会话（restoreWorkspaceLastSession）：主�
         assert.equal(restoredId, "thread-main-1");
         assert.equal(fakeLocation.hash, "#thread=thread-main-1");
         assert.deepEqual(selected, [{ id: "thread-main-1", opts: { replaceHistory: true } }]);
+        assert.deepEqual(threadGetCalls, [], "restoreWorkspaceLastSession 不得串行等待 get('thread', id)，由 selectAndLoadThread 并发预读");
         assert.equal(
-          threadCacheMod.threadDisplays.get(threadCacheMod.threadDisplayKey("thread-main-1"))?.model,
-          "gpt-5.4",
-          "恢复时必须预填展示缓存（persist: false）",
+          threadCacheMod.readFastLastView(scope, { storage: memStorage1 }).view?.threadId,
+          "thread-main-1",
+          "首次经 IndexedDB 恢复命中后须回填 localStorage 快读镜像",
         );
         assert.equal(relatedStateMod.relatedSessionView?.parentThreadId, "parent-1", "恢复持久化子智能体主会话时必须同步恢复 relatedSessionView");
         assert.equal(replaced[0]?.state?.[relatedStateMod.relatedHistoryKey]?.parentThreadId, "parent-1", "history.replaceState 必须写入 relatedHistoryKey");
         assert.equal(threadCacheMod.consumeRestoredReadingPositionThread("thread-main-1"), true, "恢复标记须命中一次");
         assert.equal(threadCacheMod.consumeRestoredReadingPositionThread("thread-main-1"), false, "恢复标记消费后须立即清除");
+
+        // 1b) 方案一：命中 localStorage 快读镜像时在同一同步帧（首个 await 前）即触发 hash/诊断/selectThread，完全不等待慢 IndexedDB
+        fakeLocation.hash = "";
+        selected.length = 0;
+        const syncEvents = [];
+        let slowIdbTouched = 0;
+        const fastDiag = [];
+        const syncPromise = runtimeMod.restoreWorkspaceLastSession({
+          scope,
+          lastViewStorage: memStorage1,
+          hostReadCache: {
+            activate: async () => {
+              slowIdbTouched++;
+              await new Promise(resolve => setTimeout(resolve, 300));
+            },
+            get: async () => {
+              slowIdbTouched++;
+              await new Promise(resolve => setTimeout(resolve, 300));
+              return { threadId: "wrong-idb-fallback" };
+            },
+          },
+          isCurrent: () => true,
+          selectThread: async (id, opts) => {
+            syncEvents.push(`select:${id}`);
+            selected.push({ id, opts });
+          },
+          recordDiagnostic: (name, fields) => fastDiag.push({ name, fields }),
+        });
+        assert.deepEqual(syncEvents, ["select:thread-main-1"], "命中 localStorage 快读镜像必须在首个 await 前同一同步帧触发 selectThread");
+        assert.equal(fakeLocation.hash, "#thread=thread-main-1", "同步快读命中时须同帧更新 location.hash");
+        assert.equal(fastDiag.at(-1)?.fields?.decision, "applied", "同步快读命中时须同帧产出 session.restore 诊断事件");
+        assert.equal(await syncPromise, "thread-main-1");
+        assert.equal(slowIdbTouched, 0, "命中快读镜像时不得访问慢 IndexedDB");
+        assert.ok((fastDiag.at(-1)?.fields?.durationMs ?? 999) < 20, "同步快读命中恢复耗时须显著低于 20ms");
+
+        // 1c) 镜像明确记录新建会话 { threadId: null } 时直接同步停在新建页，不回退到可能滞后的 IndexedDB 复活旧会话
+        fakeLocation.hash = "";
+        selected.length = 0;
+        slowIdbTouched = 0;
+        threadCacheMod.writeFastLastView(scope, { threadId: null }, { storage: memStorage1 });
+        const fastEmptyRes = await runtimeMod.restoreWorkspaceLastSession({
+          scope,
+          lastViewStorage: memStorage1,
+          hostReadCache: {
+            activate: async () => {
+              slowIdbTouched++;
+            },
+            get: async () => {
+              slowIdbTouched++;
+              return { threadId: "stale-idb-thread" };
+            },
+          },
+          isCurrent: () => true,
+          selectThread: async (id, opts) => {
+            selected.push({ id, opts });
+          },
+        });
+        assert.equal(fastEmptyRes, null);
+        assert.equal(selected.length, 0);
+        assert.equal(slowIdbTouched, 0, "快读镜像已确认停在新建会话时不得回退 IndexedDB 复活旧会话");
+
+        // 1d) 镜像跨 scope 隔离、7 天 TTL 过期与损坏 JSON 自动清理后安全回退 IndexedDB 并回填
+        fakeLocation.hash = "";
+        selected.length = 0;
+        let fakeClock = 10_000;
+        const isoStorage = makeMemoryStorage();
+        threadCacheMod.writeFastLastView(JSON.stringify(["other-device", 1]), { threadId: "foreign-thread" }, { storage: isoStorage, now: () => fakeClock });
+        const crossScopeRes = await runtimeMod.restoreWorkspaceLastSession({
+          scope,
+          lastViewStorage: isoStorage,
+          now: () => fakeClock,
+          hostReadCache: {
+            activate: async () => {},
+            get: async (_s, kind, id) => (kind === "view" && id === "last" ? { threadId: "own-idb-thread" } : null),
+          },
+          isCurrent: () => true,
+          selectThread: async (id, opts) => selected.push({ id, opts }),
+        });
+        assert.equal(crossScopeRes, "own-idb-thread", "不同 scope 的快读镜像必须忽略并回退本 scope IndexedDB");
+        assert.equal(threadCacheMod.readFastLastView(scope, { storage: isoStorage, now: () => fakeClock }).view?.threadId, "own-idb-thread");
+
+        fakeLocation.hash = "";
+        selected.length = 0;
+        fakeClock += threadCacheMod.FAST_LAST_VIEW_DEFAULT_MAX_AGE_MS + 1;
+        const expiredRes = await runtimeMod.restoreWorkspaceLastSession({
+          scope,
+          lastViewStorage: isoStorage,
+          now: () => fakeClock,
+          hostReadCache: {
+            activate: async () => {},
+            get: async (_s, kind, id) => (kind === "view" && id === "last" ? { threadId: "refreshed-after-expiry" } : null),
+          },
+          isCurrent: () => true,
+          selectThread: async (id, opts) => selected.push({ id, opts }),
+        });
+        assert.equal(expiredRes, "refreshed-after-expiry", "超过 7 天 TTL 的快读镜像必须失效并回退 IndexedDB");
+        assert.equal(threadCacheMod.readFastLastView(scope, { storage: isoStorage, now: () => fakeClock }).view?.threadId, "refreshed-after-expiry");
+
+        fakeLocation.hash = "";
+        selected.length = 0;
+        isoStorage.setItem(threadCacheMod.FAST_LAST_VIEW_STORAGE_KEY, "{broken-json");
+        const corruptMirrorRes = await runtimeMod.restoreWorkspaceLastSession({
+          scope,
+          lastViewStorage: isoStorage,
+          now: () => fakeClock,
+          hostReadCache: {
+            activate: async () => {},
+            get: async (_s, kind, id) => (kind === "view" && id === "last" ? { threadId: "recovered-from-corrupt" } : null),
+          },
+          isCurrent: () => true,
+          selectThread: async (id, opts) => selected.push({ id, opts }),
+        });
+        assert.equal(corruptMirrorRes, "recovered-from-corrupt", "损坏镜像必须自动清理并安全回退 IndexedDB");
+        assert.equal(threadCacheMod.readFastLastView(scope, { storage: isoStorage, now: () => fakeClock }).view?.threadId, "recovered-from-corrupt");
 
         // 2) ("view", "last") 为 { threadId: null }（退出前停在新建会话）：不恢复
         fakeLocation.hash = "";
@@ -2101,14 +2230,21 @@ test("阅读位置采集与全路径滚动持久化：readingPosition 读取 [ro
     }
   });
 
-  // 被动隐藏/退出时（selectedId === null）不得覆写清空 view:last，仅显式 allowClear: true 允许写入 { threadId: null }
+  // 被动隐藏/退出时（selectedId === null）不得覆写清空 view:last，仅显式 allowClear: true 允许写入 { threadId: null }；
+  // 同时验证 localStorage 快读镜像与 cacheDisplayData / discardPersistentThreadDisplay / clearReadViews 保持同步一致。
   const coreStateMod2 = await importWorkspaceModule("apps/elves-workspace/src/protocol/core/state.ts");
   const prevSess2 = coreStateMod2.session;
   const prevScope2 = threadCacheMod.readScope;
   const prevBound2 = threadCacheMod.getActiveReadCache();
   const putCalls = [];
   const scope2 = JSON.stringify(["dev-rp", 9]);
-  await withPatchedGlobals({ document: fakeDoc }, async () => {
+  const lsBacking = new Map();
+  const fakeLocalStorage = {
+    getItem: key => (lsBacking.has(key) ? lsBacking.get(key) : null),
+    setItem: (key, val) => lsBacking.set(key, String(val)),
+    removeItem: key => lsBacking.delete(key),
+  };
+  await withPatchedGlobals({ document: fakeDoc, localStorage: fakeLocalStorage }, async () => {
     const unregisterEmpty = lifecycleHooksMod.registerRuntimeMainPaneAdapter({
       getState: () => ({
         selectedThreadId: null,
@@ -2127,10 +2263,26 @@ test("阅读位置采集与全路径滚动持久化：readingPosition 读取 [ro
           putCalls.push({ kind, id, value });
           return true;
         },
+        clear: async () => {},
       });
+      // 先通过 cacheDisplayData 写入合法会话，确认同步镜像已写入且仅保留白名单字段（剥离敏感/大体积字段）
+      threadCacheMod.cacheDisplayData("view", "last", {
+        threadId: "thread-keep",
+        scrollTop: 300,
+        followMessages: false,
+        secretLeak: "must-not-be-stored",
+      });
+      const initialMirror = threadCacheMod.readFastLastView(scope2);
+      assert.equal(initialMirror.hit, true);
+      assert.equal(initialMirror.view.threadId, "thread-keep");
+      assert.equal(initialMirror.view.scrollTop, 300);
+      assert.equal("secretLeak" in initialMirror.view, false, "快读镜像必须白名单裁剪，绝不持久化无关或敏感字段");
+
+      putCalls.length = 0;
       threadCacheMod.markRestoredReadingPositionThread("thread-keep");
       threadCacheMod.rememberReadingPosition();
       assert.equal(putCalls.length, 0, "未传 allowClear 且当前无选中会话时，被动 rememberReadingPosition 不得把 view:last 覆写为 null");
+      assert.equal(threadCacheMod.readFastLastView(scope2).view?.threadId, "thread-keep", "被动空态跳过保存时不得清空 localStorage 镜像");
       assert.equal(threadCacheMod.consumeRestoredReadingPositionThread("thread-keep"), true, "被动空态跳过保存时不得提前清空 restoredReadingPositionThreadId");
 
       threadCacheMod.rememberReadingPosition(null, { allowClear: true });
@@ -2138,21 +2290,25 @@ test("阅读位置采集与全路径滚动持久化：readingPosition 读取 [ro
       assert.equal(putCalls[0].kind, "view");
       assert.equal(putCalls[0].id, "last");
       assert.equal(putCalls[0].value.threadId, null);
+      assert.equal(threadCacheMod.readFastLastView(scope2).hit, true);
+      assert.equal(threadCacheMod.readFastLastView(scope2).view?.threadId, null, "显式切新建会话必须同步把快读镜像更新为 threadId: null");
 
-      // 桌面独立会话窗口（dataset.sessionWindow === "true"）不得覆写主窗口共享的 view:last
+      // 桌面独立会话窗口（dataset.sessionWindow === "true"）不得覆写主窗口共享的 view:last 及快读镜像
       putCalls.length = 0;
       const prevDocEl = fakeDoc.documentElement;
       fakeDoc.documentElement = { dataset: { sessionWindow: "true" } };
       try {
         threadCacheMod.rememberReadingPosition({ threadId: "thread-side-win" }, { allowClear: true });
         assert.equal(putCalls.length, 0, "独立会话窗口不得向主窗口共享的 view:last 写盘");
+        assert.equal(threadCacheMod.readFastLastView(scope2).view?.threadId, null, "独立会话窗口不得覆写主窗口共享的快读镜像");
       } finally {
         fakeDoc.documentElement = prevDocEl;
       }
 
-      // discardPersistentThreadDisplay（含 applyThreadDeletion）必须并行删除 transcript/thread 并在 view:last 匹配时一并清理，不误删其他会话
+      // discardPersistentThreadDisplay（含 applyThreadDeletion）必须同步清空匹配的快读镜像、并行删除 transcript/thread 并在 view:last 匹配时一并清理，不误删其他会话
       const deletedKeys = [];
       let currentViewLast = { threadId: "thread-del-1" };
+      threadCacheMod.writeFastLastView(scope2, currentViewLast);
       threadCacheMod.bindReadCache({
         put: async () => true,
         get: async (_s, kind, id) => (kind === "view" && id === "last" ? currentViewLast : null),
@@ -2160,16 +2316,30 @@ test("阅读位置采集与全路径滚动持久化：readingPosition 读取 [ro
           deletedKeys.push(`${kind}:${id}`);
           if (kind === "view" && id === "last") currentViewLast = null;
         },
+        clear: async () => {},
       });
       threadCacheMod.discardPersistentThreadDisplay("thread-del-1");
+      assert.equal(threadCacheMod.readFastLastView(scope2).view?.threadId, null, "删除命中 view:last 的会话必须在同步阶段即把快读镜像清为 null，防强杀复活");
       await new Promise(resolve => setTimeout(resolve, 15));
       assert.deepEqual(deletedKeys, ["transcript:thread-del-1", "thread:thread-del-1", "view:last"], "删除命中 view:last 的会话须一并清理 view:last");
 
       deletedKeys.length = 0;
       currentViewLast = { threadId: "thread-other" };
+      threadCacheMod.writeFastLastView(scope2, currentViewLast);
       threadCacheMod.discardPersistentThreadDisplay("thread-del-2");
+      assert.equal(threadCacheMod.readFastLastView(scope2).view?.threadId, "thread-other", "删除其他会话不得误清指向 thread-other 的快读镜像");
       await new Promise(resolve => setTimeout(resolve, 15));
       assert.deepEqual(deletedKeys, ["transcript:thread-del-2", "thread:thread-del-2"], "删除非当前 view:last 会话不得误删其他会话的 view:last");
+
+      // clearReadViews 仅清理匹配 previousScope 的快读镜像
+      await threadCacheMod.clearReadViews();
+      assert.equal(threadCacheMod.readFastLastView(scope2).hit, false, "clearReadViews 必须清理原授权域的快读镜像");
+
+      const otherScope = JSON.stringify(["dev-other", 1]);
+      threadCacheMod.setReadScope(scope2);
+      threadCacheMod.writeFastLastView(otherScope, { threadId: "keep-other-scope" });
+      await threadCacheMod.clearReadViews();
+      assert.equal(threadCacheMod.readFastLastView(otherScope).view?.threadId, "keep-other-scope", "clearReadViews 不得误删其他授权域已写入的快读镜像");
     } finally {
       unregisterEmpty();
       threadCacheMod.markRestoredReadingPositionThread(null);

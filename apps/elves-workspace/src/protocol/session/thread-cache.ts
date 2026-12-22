@@ -111,11 +111,183 @@ export function threadEphemeralState(id?: any, value: any = null): any {
   ];
   return flags.includes(true) ? true : flags.includes(false) ? false : undefined;
 }
+export const RESTORABLE_THREAD_ID_RE = /^[A-Za-z0-9_-]{1,120}$/;
+export const FAST_LAST_VIEW_STORAGE_KEY = "elves-last-view-v1";
+export const FAST_LAST_VIEW_DEFAULT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+
+export interface FastLastViewStorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+}
+
+export interface FastLastViewValue {
+  readonly threadId: string | null;
+  readonly scrollTop: number;
+  readonly followMessages: boolean;
+  readonly ephemeral?: boolean;
+  readonly relatedView?: ReturnType<typeof normalizeRelatedView>;
+  readonly anchor: { readonly key: string; readonly offset: number } | null;
+}
+
+export type FastLastViewReadResult = { readonly hit: true; readonly view: FastLastViewValue } | { readonly hit: false; readonly view: null };
+
+function resolveFastLastViewStorage(custom?: FastLastViewStorageLike | null): FastLastViewStorageLike | null {
+  if (custom !== undefined) return custom;
+  try {
+    return typeof globalThis !== "undefined" && globalThis.localStorage ? globalThis.localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeFastLastView(value: any): FastLastViewValue {
+  const threadId = typeof value?.threadId === "string" && RESTORABLE_THREAD_ID_RE.test(value.threadId) ? value.threadId : null;
+  const scrollTop = typeof value?.scrollTop === "number" && Number.isFinite(value.scrollTop) && value.scrollTop >= 0 ? value.scrollTop : 0;
+  const followMessages = typeof value?.followMessages === "boolean" ? value.followMessages : true;
+  const relatedView = threadId ? normalizeRelatedView(value?.relatedView, threadId) : null;
+  const rawAnchor = value?.anchor;
+  const anchor =
+    rawAnchor &&
+    typeof rawAnchor === "object" &&
+    typeof rawAnchor.key === "string" &&
+    rawAnchor.key.length > 0 &&
+    rawAnchor.key.length <= 256 &&
+    typeof rawAnchor.offset === "number" &&
+    Number.isFinite(rawAnchor.offset)
+      ? { key: rawAnchor.key, offset: rawAnchor.offset }
+      : null;
+  return {
+    threadId,
+    scrollTop,
+    followMessages,
+    ...(typeof value?.ephemeral === "boolean" ? { ephemeral: value.ephemeral } : {}),
+    ...(relatedView ? { relatedView } : {}),
+    anchor,
+  };
+}
+
+// ("view", "last") 的 localStorage 同步快读镜像：仅保存白名单轻量视图元数据（约 150B，不含正文或凭据），
+// 与 IndexedDB 沿用相同的单 scope 归属校验与 7 天 TTL，让冷启动在拿到 cacheScope 的同一同步帧（+0ms）即可发起会话读取，
+// 同时在移动端划掉后台进程瞬间借助同步写盘避免异步 IndexedDB 队列丢写。
+export function readFastLastView(
+  scope: string | null | undefined,
+  options?: { readonly storage?: FastLastViewStorageLike | null; readonly now?: () => number },
+): FastLastViewReadResult {
+  const normalizedScope = typeof scope === "string" && scope.trim() && scope.length <= 1024 ? scope.trim() : null;
+  if (!normalizedScope) return { hit: false, view: null };
+  const storage = resolveFastLastViewStorage(options?.storage);
+  if (!storage) return { hit: false, view: null };
+  let raw: string | null;
+  try {
+    raw = storage.getItem(FAST_LAST_VIEW_STORAGE_KEY);
+  } catch {
+    return { hit: false, view: null };
+  }
+  if (!raw) return { hit: false, view: null };
+  let record: any;
+  try {
+    record = JSON.parse(raw);
+  } catch {
+    try {
+      storage.removeItem(FAST_LAST_VIEW_STORAGE_KEY);
+    } catch {
+      /* 清理损坏镜像失败不影响回退 IndexedDB。 */
+    }
+    return { hit: false, view: null };
+  }
+  if (!record || typeof record !== "object" || record.version !== 1 || record.scope !== normalizedScope) {
+    return { hit: false, view: null };
+  }
+  const currentNow = typeof options?.now === "function" ? options.now() : Date.now();
+  if (typeof record.expiresAt !== "number" || !Number.isFinite(record.expiresAt) || record.expiresAt <= currentNow) {
+    try {
+      storage.removeItem(FAST_LAST_VIEW_STORAGE_KEY);
+    } catch {
+      /* 忽略清理失败。 */
+    }
+    return { hit: false, view: null };
+  }
+  if (!record.view || typeof record.view !== "object" || Array.isArray(record.view)) {
+    return { hit: false, view: null };
+  }
+  return { hit: true, view: sanitizeFastLastView(record.view) };
+}
+
+export function writeFastLastView(
+  scope: string | null | undefined,
+  value: any,
+  options?: { readonly maxAge?: number; readonly storage?: FastLastViewStorageLike | null; readonly now?: () => number },
+): boolean {
+  const normalizedScope = typeof scope === "string" && scope.trim() && scope.length <= 1024 ? scope.trim() : null;
+  if (!normalizedScope) return false;
+  const storage = resolveFastLastViewStorage(options?.storage);
+  if (!storage) return false;
+  const maxAge =
+    typeof options?.maxAge === "number" && Number.isFinite(options.maxAge) && options.maxAge > 0 ? options.maxAge : FAST_LAST_VIEW_DEFAULT_MAX_AGE_MS;
+  const currentNow = typeof options?.now === "function" ? options.now() : Date.now();
+  try {
+    storage.setItem(
+      FAST_LAST_VIEW_STORAGE_KEY,
+      JSON.stringify({
+        version: 1,
+        scope: normalizedScope,
+        expiresAt: currentNow + maxAge,
+        view: sanitizeFastLastView(value),
+      }),
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function clearFastLastView(scope?: string | null, options?: { readonly storage?: FastLastViewStorageLike | null }): boolean {
+  const storage = resolveFastLastViewStorage(options?.storage);
+  if (!storage) return false;
+  const normalizedScope = typeof scope === "string" && scope.trim() ? scope.trim() : null;
+  if (!normalizedScope) {
+    try {
+      storage.removeItem(FAST_LAST_VIEW_STORAGE_KEY);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  let raw: string | null;
+  try {
+    raw = storage.getItem(FAST_LAST_VIEW_STORAGE_KEY);
+  } catch {
+    return false;
+  }
+  if (!raw) return false;
+  try {
+    const record = JSON.parse(raw);
+    if (record && typeof record === "object" && record.scope && record.scope !== normalizedScope) {
+      return false;
+    }
+  } catch {
+    /* JSON 损坏时一并清理。 */
+  }
+  try {
+    storage.removeItem(FAST_LAST_VIEW_STORAGE_KEY);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function discardPersistentThreadDisplay(id?: any): any {
   const scope = readScope,
     generation = readGeneration,
     positionRevision = readingPositionRevision;
   if (!scope || scope !== privateInputScope(session)) return;
+  // 同步阶段先校验并清空指向被删会话的 localStorage 镜像（明确写入 threadId: null 而非删除键），
+  // 防止删会话后立即强杀进程时冷启动回退到尚未落盘的 IndexedDB 复活已删会话。
+  const fastMirror = readFastLastView(scope);
+  if (fastMirror.hit && fastMirror.view.threadId === id) {
+    writeFastLastView(scope, { threadId: null });
+  }
   void (async () => {
     // 并行同步发起 transcript 与 thread 移除，确保同一微任务周期内双键即进入清理队列。
     await Promise.all([Promise.resolve(activeReadCache.remove(scope, "transcript", id)), Promise.resolve(activeReadCache.remove(scope, "thread", id))]);
@@ -127,8 +299,10 @@ export function discardPersistentThreadDisplay(id?: any): any {
       scope === privateInputScope(session) &&
       positionRevision === readingPositionRevision &&
       position?.threadId === id
-    )
+    ) {
+      writeFastLastView(scope, { threadId: null });
       await activeReadCache.remove(scope, "view", "last");
+    }
   })().catch(() => {});
 }
 export function persistentThreadDisplayAllowed(id?: any, value?: any): any {
@@ -150,7 +324,10 @@ export function cacheDisplayData(kind?: any, id?: any, value?: any, options?: an
     if (!persistentThreadDisplayAllowed(threadId, value) || value?.viewKind === "side" || relatedThreadViews.get(threadId)?.kind === "side") return;
   }
   if (kind === "sidebar") value = { ...value, sideThreadIds: [], unreadSideThreads: [] };
-  if (kind === "view") readingPositionRevision++;
+  if (kind === "view") {
+    readingPositionRevision++;
+    if (id === "last") writeFastLastView(readScope, value, { maxAge: options?.maxAge });
+  }
   void activeReadCache.put(readScope, kind, id, value, options).catch(() => {});
 }
 export function threadDisplayKey(id?: any): any {
@@ -697,5 +874,6 @@ export function clearReadViews(): any {
   setModelDefaults({ model: "", reasoningEffort: "" });
   setModelLoadError("");
   setModelsScope("");
+  clearFastLastView(previousScope);
   return activeReadCache.clear(previousScope).catch(() => {});
 }

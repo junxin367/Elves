@@ -206,6 +206,8 @@ async function bootWorkspace() {
   try {
     const [mod, recoveryMod] = await Promise.all([import("./app/workspace-islands.js"), readCache ? Promise.resolve(null) : import("./recovery-store.js")]);
     if (!readCache && recoveryMod) readCache = recoveryMod.createReadCache();
+    // 在 mountWorkspaceRoot 发起 GET /api/session 前立即预打开 IndexedDB 句柄，隐藏 LevelDB 冷打开开销。
+    void readCache?.warmOpen?.();
     mod.mountWorkspaceRoot(root, buildHostDeps(mod.createProseMirrorPromptEditor));
   } catch (error) {
     renderBootError(root, error);

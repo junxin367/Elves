@@ -64,6 +64,7 @@ import { createReadCache, createRecoveryStore, createTranscriptCache } from "../
 
 /**
  * @typedef {Object} ReadCache
+ * @property {() => Promise<boolean>} [warmOpen]
  * @property {(scope: string) => Promise<void>} activate
  * @property {(scope: string, kind: ReadCacheKind, id: string) => Promise<unknown>} get
  * @property {(scope: string, kind: ReadCacheKind) => Promise<ReadCacheEntry[]>} list

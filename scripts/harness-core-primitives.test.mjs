@@ -5517,18 +5517,60 @@ test("[LP-0760] recovery-store.js clear/owned/removeIfStaleOrCorrupt 过期、�
   assert.equal(modes.length, modeCountAfterFirstActivate, "同 scope 重复/并发 activate 必须复用在途/已完成结果，不再排队额外事务");
   await cache.put("scope-a", "thread", "t-1", { id: "t-1", title: "缓存标题" });
 
-  // 模拟冷启动：meta.owner 已匹配当前 scope 时，新实例 activate 必须仅走 readonly 事务、不开 readwrite 排他锁
+  // 模拟冷启动：warmOpen() 提前打开句柄且不开启任何事务，并与并发 activate 共享同一 open() 请求；
+  // meta.owner 已匹配当前 scope 时，并发 activate 须去重并仅执行一次 readonly 校验、不开 readwrite 排他锁。
   const coldModes = [];
+  let coldOpenCalls = 0;
+  const coldBaseIdb = createP0FakeIndexedDb(rcStores, mode => {
+    coldModes.push(mode);
+    return null;
+  });
+  const coldIdb = {
+    open(name, version) {
+      coldOpenCalls++;
+      return coldBaseIdb.open(name, version);
+    },
+  };
   const coldCache = createReadCache({
-    indexedDB: createP0FakeIndexedDb(rcStores, mode => {
-      coldModes.push(mode);
-      return null;
-    }),
+    indexedDB: coldIdb,
     now: () => fakeNow,
   });
-  await Promise.all([coldCache.activate("scope-a"), coldCache.activate("scope-a")]);
+  assert.equal(await coldCache.warmOpen(), true, "warmOpen 正常打开句柄应返回 true");
+  assert.equal(coldOpenCalls, 1, "warmOpen 只应发起一次 indexedDB.open");
+  assert.deepEqual(coldModes, [], "warmOpen 不得开启任何事务或触碰 meta.owner");
+  await Promise.all([coldCache.warmOpen(), coldCache.activate("scope-a"), coldCache.activate("scope-a")]);
+  assert.equal(coldOpenCalls, 1, "warmOpen 与后续并发 activate 必须复用已打开数据库句柄");
   assert.deepEqual(coldModes, ["readonly"], "冷启动 meta.owner 已匹配时，并发 activate 须去重并仅执行一次 readonly 校验");
   assert.deepEqual(await coldCache.get("scope-a", "thread", "t-1"), { id: "t-1", title: "缓存标题" });
+
+  // warmOpen 首次打开失败时须静默返回 false 并清空 opening 状态，绝不阻断后续正式 activate 重试成功
+  let warmFailOnce = true;
+  const warmRetryStores = { records: new Map(), meta: new Map() };
+  const warmRetryBase = createP0FakeIndexedDb(warmRetryStores);
+  const warmRetryCache = createReadCache({
+    indexedDB: {
+      open(name, version) {
+        if (warmFailOnce) {
+          warmFailOnce = false;
+          const req = { result: null, error: new Error("warm-open-fail"), onupgradeneeded: null, onsuccess: null, onerror: null };
+          queueMicrotask(() => req.onerror?.());
+          return req;
+        }
+        return warmRetryBase.open(name, version);
+      },
+    },
+    now: () => fakeNow,
+  });
+  assert.equal(await warmRetryCache.warmOpen(), false, "warmOpen 遇底层打开失败须吞错返回 false");
+  await warmRetryCache.activate("scope-warm-retry");
+  assert.equal(warmRetryStores.meta.get("owner"), "scope-warm-retry", "warmOpen 失败后正式 activate 必须仍能重新打开并激活");
+
+  const appBootSrc = await readFile(new URL("../assets/harness/app.js", import.meta.url), "utf8");
+  assert.match(
+    appBootSrc,
+    /readCache\s*=\s*recoveryMod\.createReadCache\(\);[\s\S]{0,160}void readCache\?\.warmOpen\?\.\(\);/,
+    "app.js 在 bootWorkspace 创建 readCache 后必须立即调用 warmOpen() 预打开 IndexedDB",
+  );
 
   // 跨页签改写 meta.owner 触发 owned 校验失败后，再次 activate(同 scope) 必须能够重新认领而非卡死在旧完成态
   rcStores.meta.set("owner", "scope-hijacked");

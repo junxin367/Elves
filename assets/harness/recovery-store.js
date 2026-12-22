@@ -120,7 +120,7 @@ function createIndexedDbClient({ indexedDB, databaseName, storeNames, openTimeou
       }
     });
   }
-  return { transaction };
+  return { open, transaction };
 }
 
 export function createSerialQueue() {
@@ -541,7 +541,7 @@ export function createReadCache({
     lifecycle = next.catch(() => {});
     return next;
   };
-  const { transaction } = createIndexedDbClient({
+  const { open, transaction } = createIndexedDbClient({
     indexedDB,
     databaseName,
     storeNames: ["records", "meta"],
@@ -736,6 +736,14 @@ export function createReadCache({
     return { hit: false, value: null };
   };
   return {
+    // 冷启动提前打开 IndexedDB 句柄，将 Chromium 打开 LevelDB 的耗时隐藏在 /api/session 网络往返期间；
+    // 仅建立连接，不开启事务、不读任何授权数据，也不修改 owner/generation 状态。
+    warmOpen() {
+      return open().then(
+        () => true,
+        () => false,
+      );
+    },
     activate: activateScope,
     get(scope, kind, id) {
       const key = recordKey(kind, id),
