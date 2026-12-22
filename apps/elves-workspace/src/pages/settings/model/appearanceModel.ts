@@ -25,8 +25,14 @@ export interface BackgroundPresetDefinition {
 
 export const BACKGROUND_PRESET_NONE = "none" as const;
 export const BACKGROUND_PRESET_CUSTOM = "custom" as const;
-// 用户特定要求（2026-12-17）：默认选中内置背景「晴雾波纹」（parity-mist），默认透明度 30%。
-export const DEFAULT_BACKGROUND_PRESET_ID: BuiltinBackgroundPresetId = "parity-mist";
+// 用户特定要求（2026-12-22）：默认背景按主题明暗区分——白色系列（浅色 light）用「晴雾波纹」（parity-mist），否则（深色 dark）用「远山层岚」（misty-peaks），默认透明度 30%。
+export const DEFAULT_LIGHT_BACKGROUND_PRESET_ID: BuiltinBackgroundPresetId = "parity-mist";
+export const DEFAULT_DARK_BACKGROUND_PRESET_ID: BuiltinBackgroundPresetId = "misty-peaks";
+export const DEFAULT_BACKGROUND_PRESET_ID: BuiltinBackgroundPresetId = DEFAULT_LIGHT_BACKGROUND_PRESET_ID;
+
+export function defaultBackgroundPresetForTheme(theme: ResolvedThemeSurface): BuiltinBackgroundPresetId {
+  return theme === "light" ? DEFAULT_LIGHT_BACKGROUND_PRESET_ID : DEFAULT_DARK_BACKGROUND_PRESET_ID;
+}
 
 // 与 assets/harness/features/appearance/background-presets.js 保持同构内置背景图清单。
 export const BUILTIN_BACKGROUND_PRESETS: readonly BackgroundPresetDefinition[] = Object.freeze([
@@ -67,6 +73,7 @@ export interface AppearanceSettings {
   fileReadingFontSize: number;
   contrast: number;
   backgroundPreset: BackgroundPresetId;
+  backgroundPresetCustomized: boolean;
   backgroundOpacity: number;
   backgroundFit: BackgroundFit;
   conversationWidth: number;
@@ -89,7 +96,7 @@ export const FONT_WEIGHT_CHOICES: readonly FontWeightChoice[] = Object.freeze([4
 // 用户特定要求（同步 assets/harness/features/appearance/theme.js 与产品规范）：
 // - 默认字号为界面 14px（10～32px）、代码 12px（8～32px）、文件阅读 13px（6～32px）；
 // - 对比度范围 0～100%（浅色默认 45、深色默认 60）；
-// - 背景图片默认选中内置「晴雾波纹」（parity-mist），默认透明度 30%（范围 1～100%）；
+// - 背景图片未手动选择时，浅色主题默认「晴雾波纹」（parity-mist）、深色主题默认「远山层岚」（misty-peaks），默认透明度 30%（范围 1～100%）；
 // - 会话正文宽度上限默认 950px（范围 320～3840px）；
 // - 实时会话缓存数默认 4 个（范围 1～20 个，仅保存于当前客户端）；
 // - Android 自动主题光照阈值默认 10 lux（范围 5～40 lux）。
@@ -113,6 +120,7 @@ export const DEFAULT_APPEARANCE_SETTINGS: Readonly<AppearanceSettings> = Object.
   fileReadingFontSize: APPEARANCE_BOUNDS.fileReadingFontSize.default,
   contrast: APPEARANCE_BOUNDS.contrast.lightDefault,
   backgroundPreset: DEFAULT_BACKGROUND_PRESET_ID,
+  backgroundPresetCustomized: false,
   backgroundOpacity: APPEARANCE_BOUNDS.backgroundOpacity.default,
   backgroundFit: "cover",
   conversationWidth: APPEARANCE_BOUNDS.conversationWidth.default,
@@ -315,6 +323,7 @@ function resolveBaseAppearance(base: Partial<AppearanceSettings>): AppearanceSet
     ),
     contrast: clampInteger(base.contrast, APPEARANCE_BOUNDS.contrast.min, APPEARANCE_BOUNDS.contrast.max, APPEARANCE_BOUNDS.contrast.lightDefault),
     backgroundPreset: normalizeBackgroundPreset(base.backgroundPreset, DEFAULT_APPEARANCE_SETTINGS.backgroundPreset),
+    backgroundPresetCustomized: typeof base.backgroundPresetCustomized === "boolean" ? base.backgroundPresetCustomized : false,
     backgroundOpacity: clampInteger(
       base.backgroundOpacity,
       APPEARANCE_BOUNDS.backgroundOpacity.min,
@@ -379,6 +388,10 @@ export function clampAppearanceSettings(
     backgroundPreset: has("backgroundPreset")
       ? normalizeBackgroundPreset(patch.backgroundPreset, resolvedBase.backgroundPreset)
       : resolvedBase.backgroundPreset,
+    backgroundPresetCustomized:
+      has("backgroundPresetCustomized") && typeof patch.backgroundPresetCustomized === "boolean"
+        ? patch.backgroundPresetCustomized
+        : resolvedBase.backgroundPresetCustomized,
     backgroundOpacity: has("backgroundOpacity")
       ? clampInteger(patch.backgroundOpacity, APPEARANCE_BOUNDS.backgroundOpacity.min, APPEARANCE_BOUNDS.backgroundOpacity.max, resolvedBase.backgroundOpacity)
       : resolvedBase.backgroundOpacity,

@@ -21,6 +21,7 @@ import {
   currentAutomaticThemeLightLux,
   currentFileReadingFontSize,
   defaultAppearance,
+  defaultBackgroundPresetForTheme,
   defaultCodeFont,
   defaultUiFont,
   deleteRemoteBackground,
@@ -188,6 +189,13 @@ export function syncRemoteBackground() {
   } else image.removeAttribute("src");
   if (typeof syncCurrentAndroidSystemBars === "function") syncCurrentAndroidSystemBars();
 }
+// 用户特定要求（2026-12-22）：未手动选定背景图时，浅色主题默认使用「晴雾波纹」（parity-mist），深色主题默认使用「远山层岚」（misty-peaks）。
+function syncDefaultBackgroundForTheme() {
+  if (!appearance.backgroundPresetCustomized) {
+    appearance.backgroundPreset = defaultBackgroundPresetForTheme(appearance.theme);
+  }
+}
+
 function applyAutomaticAppearance(save = false, { immediate = false, reason = "timer", now = Date.now() } = {}) {
   if (appearance.themeMode !== "auto") {
     resetAutomaticThemeCompensation();
@@ -225,6 +233,7 @@ function applyAutomaticAppearance(save = false, { immediate = false, reason = "t
   const transition = beginThemeDiagnosticTransition(next, reason);
   setAutomaticThemeCandidate(null);
   appearance.theme = next;
+  syncDefaultBackgroundForTheme();
   if (android && night && next === "dark" && previousTheme === "light") {
     setAutomaticThemeLuxShift(0);
     setAutomaticThemeLightDrop(0);
@@ -264,6 +273,7 @@ export function setAppearanceThemeMode(mode, { theme = null } = {}) {
   if (mode === "auto") appearance.theme = automaticAppearanceTheme();
   // 用户要求自动/浅色/深色三个预览选项；浅色和深色仍沿用原有 manual 存储与自动模式切换约束。
   else if (["light", "dark"].includes(theme)) appearance.theme = theme;
+  syncDefaultBackgroundForTheme();
   const transition =
     previousMode !== mode || previousTheme !== appearance.theme
       ? beginThemeDiagnosticTransition(appearance.theme, "manual", { previousTheme, previousMode })
@@ -511,6 +521,7 @@ export function createAppearanceRuntimeBridge() {
       await writeRemoteBackground(record);
       setRemoteBackground(record);
       appearance.backgroundPreset = BACKGROUND_PRESET_CUSTOM;
+      appearance.backgroundPresetCustomized = true;
       rememberCustomRemoteBackgroundPresence(true);
       applyAppearance(true);
     },
@@ -518,9 +529,10 @@ export function createAppearanceRuntimeBridge() {
       await deleteRemoteBackground();
       setRemoteBackground({ dataUrl: "", name: "" });
       rememberCustomRemoteBackgroundPresence(false);
-      // 删除自定义图片时：若当前正使用该自定义图则切回「无背景」并禁用透明度/铺法；若当前使用自带背景则保持原自带背景不变。
+      // 删除自定义图片时：若当前正使用该自定义图则切回「无背景」并锁定为手动选择；若当前使用自带背景则保持原自带背景不变。
       if (appearance.backgroundPreset === BACKGROUND_PRESET_CUSTOM) {
         appearance.backgroundPreset = BACKGROUND_PRESET_NONE;
+        appearance.backgroundPresetCustomized = true;
       }
       applyAppearance(true);
     },

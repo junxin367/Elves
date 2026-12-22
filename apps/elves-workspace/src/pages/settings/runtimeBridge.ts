@@ -8,6 +8,7 @@ import {
   BUILTIN_BACKGROUND_PRESETS,
   BUILTIN_THEME_PRESETS,
   DEFAULT_APPEARANCE_SETTINGS,
+  defaultBackgroundPresetForTheme,
   type BackgroundPresetDefinition,
   type BackgroundPresetId,
   type ThemePaletteColors,
@@ -61,6 +62,7 @@ export interface SettingsAppearanceRuntimeState {
   projectThreadLimit: 5 | 10 | 20 | 50;
   liveThreadCacheLimit: number;
   backgroundPreset: BackgroundPresetId;
+  backgroundPresetCustomized?: boolean;
   backgroundOpacity: number;
   backgroundFit: "cover" | "contain";
   remoteBackground: RemoteBackgroundRecord;
@@ -229,14 +231,14 @@ function defaultPalettesRecord(): Record<string, { light: ThemePaletteColors; da
   return result;
 }
 
-function createInitialAppearanceRuntimeState(): SettingsAppearanceRuntimeState {
+function createInitialAppearanceRuntimeState(theme: "light" | "dark" = "light"): SettingsAppearanceRuntimeState {
   const palettes = defaultPalettesRecord();
   const fallbackPalette = palettes.elver ?? {
     light: { background: "#ffffff", foreground: "#1a1c1f", accent: "#0078d4", button: "#16a34a", contrast: 45 },
     dark: { background: "#222222", foreground: "#d4d4d4", accent: "#0078d4", button: "#16a34a", contrast: 60 },
   };
   return {
-    theme: "light",
+    theme,
     themeMode: "manual",
     automaticThemeLightLux: APPEARANCE_BOUNDS.automaticThemeLightLux.default,
     fontSize: DEFAULT_APPEARANCE_SETTINGS.fontSize,
@@ -252,7 +254,8 @@ function createInitialAppearanceRuntimeState(): SettingsAppearanceRuntimeState {
     conversationWidth: DEFAULT_APPEARANCE_SETTINGS.conversationWidth,
     projectThreadLimit: DEFAULT_APPEARANCE_SETTINGS.projectThreadLimit,
     liveThreadCacheLimit: DEFAULT_APPEARANCE_SETTINGS.liveThreadCacheLimit,
-    backgroundPreset: DEFAULT_APPEARANCE_SETTINGS.backgroundPreset,
+    backgroundPreset: defaultBackgroundPresetForTheme(theme),
+    backgroundPresetCustomized: false,
     backgroundOpacity: DEFAULT_APPEARANCE_SETTINGS.backgroundOpacity,
     backgroundFit: DEFAULT_APPEARANCE_SETTINGS.backgroundFit,
     remoteBackground: { dataUrl: "", name: "" },
@@ -303,24 +306,33 @@ export function createNoopSettingsRuntimeBridge(overrides: PartialSettingsRuntim
     appearanceButtonColor: palette => (typeof palette.button === "string" && /^#[0-9a-f]{6}$/i.test(palette.button) ? palette.button : null),
     readRemoteBackground: async () => (appearanceState.remoteBackground.dataUrl ? { ...appearanceState.remoteBackground } : null),
     saveRemoteBackground: async record => {
-      appearanceState = { ...appearanceState, backgroundPreset: BACKGROUND_PRESET_CUSTOM, remoteBackground: { ...record } };
-    },
-    clearRemoteBackground: async () => {
       appearanceState = {
         ...appearanceState,
-        backgroundPreset: appearanceState.backgroundPreset === BACKGROUND_PRESET_CUSTOM ? BACKGROUND_PRESET_NONE : appearanceState.backgroundPreset,
+        backgroundPreset: BACKGROUND_PRESET_CUSTOM,
+        backgroundPresetCustomized: true,
+        remoteBackground: { ...record },
+      };
+    },
+    clearRemoteBackground: async () => {
+      const wasCustom = appearanceState.backgroundPreset === BACKGROUND_PRESET_CUSTOM;
+      appearanceState = {
+        ...appearanceState,
+        backgroundPreset: wasCustom ? BACKGROUND_PRESET_NONE : appearanceState.backgroundPreset,
+        backgroundPresetCustomized: wasCustom ? true : appearanceState.backgroundPresetCustomized,
         remoteBackground: { dataUrl: "", name: "" },
       };
     },
     setAppearanceThemeMode: (mode, options) => {
+      const nextTheme = mode === "manual" && (options?.theme === "light" || options?.theme === "dark") ? options.theme : appearanceState.theme;
       appearanceState = {
         ...appearanceState,
         themeMode: mode,
-        ...(mode === "manual" && (options?.theme === "light" || options?.theme === "dark") ? { theme: options.theme } : {}),
+        theme: nextTheme,
+        ...(!appearanceState.backgroundPresetCustomized ? { backgroundPreset: defaultBackgroundPresetForTheme(nextTheme) } : {}),
       };
     },
     resetAppearanceToDefaults: async () => {
-      appearanceState = createInitialAppearanceRuntimeState();
+      appearanceState = createInitialAppearanceRuntimeState(appearanceState.theme);
     },
     getAmbientLightStatus: () => ({ supported: false, lux: null }),
     subscribeAndroidAmbientLight: () => () => {},

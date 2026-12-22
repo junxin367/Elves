@@ -207,6 +207,19 @@
   background: var(--side);
 }
 
+/* 用户要求（2026-12-22）：开启背景图片时 Markdown 表头参考其他会话内容的轻度透明处理，
+ * 复用与 --side 同源的 --side-tint（对齐扩展矩阵表头、侧栏、主导航与分段轨道）；
+ * 数据单元格叠加 28% --bg 轻透底色（轻于顶栏 36% 与卡片 52%），仅用于与底图柔和区分并保持行内代码清晰；
+ * 该规则同时覆盖会话正文（.markdown）与文件查看器 Markdown 预览（.markdown.session-files-markdown），
+ * 无背景图时表头保留不透明 var(--side)、单元格保持透明。 */
+:root[data-has-background="true"] .markdown th {
+  background: var(--side-tint);
+}
+
+:root[data-has-background="true"] .markdown td {
+  background: color-mix(in srgb, var(--bg) 28%, transparent);
+}
+
 /* 仅作用于 .markdown 正文内图片，严禁裸写 .message-image 击穿用户附件缩略图（80×80 / 50×50）的工具类宽高。 */
 .markdown .message-image-link {
   display: block;

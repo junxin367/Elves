@@ -1,12 +1,18 @@
 // 内置背景图片预设注册表（零 DOM 依赖，与 apps/elves-workspace/src/pages/settings/model/appearanceModel.ts 同步）：
-// 用户特定要求（2026-12-17）：
-// - 默认选中内置背景「晴雾波纹」（parity-mist，复刻 parity-compare-preview.html 自定义背景图算法）；
+// 用户特定要求（2026-12-22）：
+// - 默认背景按当前主题明暗区分：白色系列（浅色 light）默认「晴雾波纹」（parity-mist），否则（深色 dark）默认「远山层岚」（misty-peaks）；
 // - 默认背景透明度为 30%（见 theme.js backgroundOpacityDefault）；
 // - 同时提供多张轻量离线自带背景图供用户选择，并与「无背景」（none）及用户本地上传图片（custom）互斥切换。
 
 export const BACKGROUND_PRESET_NONE = "none";
 export const BACKGROUND_PRESET_CUSTOM = "custom";
-export const DEFAULT_BACKGROUND_PRESET_ID = "parity-mist";
+export const DEFAULT_LIGHT_BACKGROUND_PRESET_ID = "parity-mist";
+export const DEFAULT_DARK_BACKGROUND_PRESET_ID = "misty-peaks";
+export const DEFAULT_BACKGROUND_PRESET_ID = DEFAULT_LIGHT_BACKGROUND_PRESET_ID;
+
+export function defaultBackgroundPresetForTheme(theme) {
+  return theme === "light" ? DEFAULT_LIGHT_BACKGROUND_PRESET_ID : DEFAULT_DARK_BACKGROUND_PRESET_ID;
+}
 
 export const BUILTIN_BACKGROUND_PRESETS = Object.freeze([
   Object.freeze({ id: "parity-mist", label: "晴雾波纹", src: "/backgrounds/parity-mist.png" }),

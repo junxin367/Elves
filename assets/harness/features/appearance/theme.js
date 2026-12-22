@@ -7,6 +7,9 @@ import {
   BACKGROUND_PRESET_NONE,
   BUILTIN_BACKGROUND_PRESETS,
   DEFAULT_BACKGROUND_PRESET_ID,
+  DEFAULT_DARK_BACKGROUND_PRESET_ID,
+  DEFAULT_LIGHT_BACKGROUND_PRESET_ID,
+  defaultBackgroundPresetForTheme,
   findBuiltinBackgroundPreset,
   listBuiltinBackgroundPresets,
   normalizeBackgroundPreset,
@@ -41,11 +44,14 @@ export {
   BACKGROUND_PRESET_NONE,
   BUILTIN_BACKGROUND_PRESETS,
   DEFAULT_BACKGROUND_PRESET_ID,
+  DEFAULT_DARK_BACKGROUND_PRESET_ID,
+  DEFAULT_LIGHT_BACKGROUND_PRESET_ID,
   THEME_ID_PATTERN,
   appearanceContrastMax,
   appearanceContrastMin,
   appearanceThemes,
   cloneThemeColors,
+  defaultBackgroundPresetForTheme,
   fallbackThemePalette,
   findBuiltinBackgroundPreset,
   getDefaultThemePresetId,
@@ -365,8 +371,8 @@ export const fontStack = (family, fallback) => (family ? `${JSON.stringify(famil
 export const projectThreadLimits = [5, 10, 20, 50];
 export const backgroundOpacityMin = 1,
   backgroundOpacityMax = 100;
-// 用户特定要求（2026-12-17）：默认选中自带背景「晴雾波纹」（parity-mist），背景图片默认透明度调整为 30%（范围 1～100%），
-// 已保存的自定义透明度与自定义背景继续保留；同步核对 appearanceModel.ts、BackgroundImageCard.tsx 及产品规范。
+// 用户特定要求（2026-12-22）：默认背景按主题明暗区分（浅色「晴雾波纹」parity-mist、深色「远山层岚」misty-peaks），默认透明度 30%（范围 1～100%），
+// 未手动选择背景时随主题明暗切换自动更新；已保存的自定义透明度与自定义背景继续保留。同步核对 appearanceModel.ts、BackgroundImageCard.tsx 及产品规范。
 export const backgroundOpacityDefault = 30;
 const LEGACY_BACKGROUND_OPACITY_DEFAULT = 5;
 // 用户要求界面、代码、文件阅读三项字号的最大值统一为 32px（最小值与默认值：界面 10/14、代码 8/12、阅读 6/13）；
@@ -425,8 +431,9 @@ export function defaultAppearance(theme = systemAppearanceTheme()) {
     fileReadingFontSize: fileReadingFontDefault,
     projectThreadLimit: 5,
     liveThreadCacheLimit: liveThreadCacheDefault,
-    // 用户特定要求（2026-12-17）：首次使用与「恢复默认外观」默认选中自带背景「晴雾波纹」并配 30% 透明度。
-    backgroundPreset: DEFAULT_BACKGROUND_PRESET_ID,
+    // 用户特定要求（2026-12-22）：首次使用与「恢复默认外观」按主题明暗选择默认背景（浅色「晴雾波纹」、深色「远山层岚」），配 30% 透明度并保持未手动锁定态。
+    backgroundPreset: defaultBackgroundPresetForTheme(theme),
+    backgroundPresetCustomized: false,
     backgroundOpacity: backgroundOpacityDefault,
     backgroundFit: "cover",
   };
@@ -443,7 +450,10 @@ export function readAppearance() {
   try {
     const saved = JSON.parse(localStorage.getItem("elves-web-appearance") || "null");
     if (!saved || typeof saved !== "object") {
-      if (hasKnownCustomRemoteBackground() === "1") value.backgroundPreset = BACKGROUND_PRESET_CUSTOM;
+      if (hasKnownCustomRemoteBackground() === "1") {
+        value.backgroundPreset = BACKGROUND_PRESET_CUSTOM;
+        value.backgroundPresetCustomized = true;
+      }
       return value;
     }
     if (!isPlainRecord(saved.customPaletteOverrides) && (isPlainRecord(saved.palettes) || isPlainRecord(saved.colors))) {
@@ -461,10 +471,24 @@ export function readAppearance() {
     for (const key of ["uiFontWeight", "codeFontWeight"]) if ([400, 500, 600].includes(saved[key])) value[key] = saved[key];
     if (Number.isInteger(saved.codeFontSize)) value.codeFontSize = Math.min(fontSizeMax, Math.max(8, saved.codeFontSize));
     value.automaticThemeLightLux = normalizeAutomaticThemeLightLux(saved.automaticThemeLightLux);
-    const hasSavedBackgroundPreset = typeof saved.backgroundPreset === "string" && saved.backgroundPreset.trim().length > 0;
+    const themeDefaultPreset = defaultBackgroundPresetForTheme(value.theme);
+    const rawSavedPreset = typeof saved.backgroundPreset === "string" ? saved.backgroundPreset.trim() : "";
+    const hasSavedBackgroundPreset = rawSavedPreset.length > 0;
     const hasKnownCustomBg = hasKnownCustomRemoteBackground() === "1";
     if (hasSavedBackgroundPreset) {
-      value.backgroundPreset = normalizeBackgroundPreset(saved.backgroundPreset.trim(), DEFAULT_BACKGROUND_PRESET_ID);
+      const isKnownSavedPreset =
+        rawSavedPreset === BACKGROUND_PRESET_NONE || rawSavedPreset === BACKGROUND_PRESET_CUSTOM || Boolean(findBuiltinBackgroundPreset(rawSavedPreset));
+      if (!isKnownSavedPreset) {
+        value.backgroundPreset = themeDefaultPreset;
+        value.backgroundPresetCustomized = false;
+      } else {
+        // 升级兼容：旧版无 backgroundPresetCustomized 字段且统一写死默认 parity-mist；
+        // 非旧默认预设（含 none、custom、其他内置背景）均视为用户手动选择予以保留，未标记的旧 parity-mist 视为未手动锁定并随当前主题解析。
+        const customized =
+          typeof saved.backgroundPresetCustomized === "boolean" ? saved.backgroundPresetCustomized : rawSavedPreset !== DEFAULT_LIGHT_BACKGROUND_PRESET_ID;
+        value.backgroundPresetCustomized = customized;
+        value.backgroundPreset = customized ? rawSavedPreset : themeDefaultPreset;
+      }
       if (Number.isInteger(saved.backgroundOpacity)) {
         value.backgroundOpacity = Math.min(backgroundOpacityMax, Math.max(backgroundOpacityMin, saved.backgroundOpacity));
       }
@@ -472,13 +496,15 @@ export function readAppearance() {
       // 按 v0.1.3 基线还原（UIP-0002、UIP-0245）：老版本存档升级且此前已上传自定义背景图（elves-has-remote-background-v1="1"、无 backgroundPreset）时，
       // 无缝继承为 custom 并保留用户已调透明度（桌面与手机共用同一顶层外观初始化链路）。
       value.backgroundPreset = BACKGROUND_PRESET_CUSTOM;
+      value.backgroundPresetCustomized = true;
       if (Number.isInteger(saved.backgroundOpacity)) {
         value.backgroundOpacity = Math.min(backgroundOpacityMax, Math.max(backgroundOpacityMin, saved.backgroundOpacity));
       }
     } else {
-      // 老版本存档升级：此前未启用背景图且未记录 backgroundPreset，升级后默认启用「晴雾波纹」；
+      // 老版本存档升级：此前未启用背景图且未记录 backgroundPreset，升级后按主题明暗默认启用「晴雾波纹」或「远山层岚」；
       // 若存档仅残留旧版不可编辑默认值 5%，自动切至新默认 30%，避免默认底图几乎不可见。
-      value.backgroundPreset = DEFAULT_BACKGROUND_PRESET_ID;
+      value.backgroundPreset = themeDefaultPreset;
+      value.backgroundPresetCustomized = false;
       if (Number.isInteger(saved.backgroundOpacity) && saved.backgroundOpacity !== LEGACY_BACKGROUND_OPACITY_DEFAULT) {
         value.backgroundOpacity = Math.min(backgroundOpacityMax, Math.max(backgroundOpacityMin, saved.backgroundOpacity));
       }
@@ -513,6 +539,7 @@ export function localAppearance(value = appearance) {
     "fileReadingFontSize",
     "liveThreadCacheLimit",
     "backgroundPreset",
+    "backgroundPresetCustomized",
     "backgroundOpacity",
     "backgroundFit",
   ];

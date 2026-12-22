@@ -298,6 +298,7 @@ export async function mountSettingsIslandInBrowser(
       projectThreadLimit: 10,
       liveThreadCacheLimit: 4,
       backgroundPreset: "parity-mist",
+      backgroundPresetCustomized: false,
       backgroundOpacity: 30,
       backgroundFit: "cover",
       remoteBackground: { dataUrl: "", name: "" },
@@ -329,18 +330,26 @@ export async function mountSettingsIslandInBrowser(
         readRemoteBackground: async () => (appearanceState.remoteBackground.dataUrl ? structuredClone(appearanceState.remoteBackground) : null),
         saveRemoteBackground: async rec => {
           appearanceState.backgroundPreset = "custom";
+          appearanceState.backgroundPresetCustomized = true;
           appearanceState.remoteBackground = { dataUrl: String(rec?.dataUrl || ""), name: String(rec?.name || "") };
         },
         clearRemoteBackground: async () => {
           appearanceState.remoteBackground = { dataUrl: "", name: "" };
-          if (appearanceState.backgroundPreset === "custom") appearanceState.backgroundPreset = "none";
+          if (appearanceState.backgroundPreset === "custom") {
+            appearanceState.backgroundPreset = "none";
+            appearanceState.backgroundPresetCustomized = true;
+          }
         },
         setAppearanceThemeMode(mode, opts = {}) {
           appearanceState.themeMode = mode;
           if (opts?.theme) appearanceState.theme = opts.theme;
+          if (!appearanceState.backgroundPresetCustomized) {
+            appearanceState.backgroundPreset = appearanceState.theme === "light" ? "parity-mist" : "misty-peaks";
+          }
         },
         resetAppearanceToDefaults: async () => {
-          appearanceState.backgroundPreset = "parity-mist";
+          appearanceState.backgroundPreset = appearanceState.theme === "light" ? "parity-mist" : "misty-peaks";
+          appearanceState.backgroundPresetCustomized = false;
           appearanceState.backgroundOpacity = 30;
           appearanceState.remoteBackground = { dataUrl: "", name: "" };
         },

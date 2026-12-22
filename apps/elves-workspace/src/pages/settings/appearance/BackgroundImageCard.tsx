@@ -8,6 +8,7 @@ import {
   BUILTIN_BACKGROUND_PRESETS,
   type BackgroundFit,
   type BackgroundPresetId,
+  defaultBackgroundPresetForTheme,
   normalizeBackgroundPreset,
   parseAppearanceNumberInput,
   resolveActiveBackground,
@@ -205,7 +206,7 @@ function useBackgroundFileActions(
 
 /**
  * 外观设置：背景图片分组卡片（方案 A 融合版，用户确认 2026-12-17）。
- * - 「图片」与自带背景画廊融合为单一区块，移除重复的「上传 / 移除」行：首格「无背景」一键关闭底图，中间为内置自带背景（默认选中「晴雾波纹」），
+ * - 「图片」与自带背景画廊融合为单一区块，移除重复的「上传 / 移除」行：首格「无背景」一键关闭底图，中间为内置自带背景（未手动选择时浅色默认「晴雾波纹」、深色默认「远山层岚」并随明暗模式切换），
  *   末尾为本地图片槽（未上传时点击上传 PNG/JPG/WebP/GIF，上传后原地展示缩略图、文件名与右上角独立删除按钮，删除后恢复上传入口）；
  * - 选中态统一使用 1px 单线内描边（对齐 ThemeModeCards 与 DESIGN.md 第 42.2 条），自定义卡片采用兄弟按钮结构避免点击歧义（DESIGN.md 第 61 条）；
  * - 下方保留透明度数字框（默认 30%）与图片铺法 Select，以及卡片外 0 位移预留错误槽。
@@ -217,7 +218,7 @@ export function BackgroundImageCard({ bridge, appearanceState, externalBusy = fa
   const presets = bridge.appearance.listBackgroundPresets?.() ?? BUILTIN_BACKGROUND_PRESETS;
   const remoteBackground = appearanceState.remoteBackground;
   const hasCustomFile = Boolean(remoteBackground.dataUrl);
-  const selectedPreset = normalizeBackgroundPreset(appearanceState.backgroundPreset);
+  const selectedPreset = normalizeBackgroundPreset(appearanceState.backgroundPreset, defaultBackgroundPresetForTheme(appearanceState.theme));
   const activeBackground = resolveActiveBackground(selectedPreset, remoteBackground);
   const hasActiveBackground = Boolean(activeBackground);
   const controlsBusy = busy || externalBusy;
@@ -232,7 +233,8 @@ export function BackgroundImageCard({ bridge, appearanceState, externalBusy = fa
 
   const selectPreset = (presetId: BackgroundPresetId) => {
     if (controlsBusy || selectedPreset === presetId) return;
-    applySetting({ backgroundPreset: presetId });
+    // 用户特定要求（2026-12-22）：用户手动切换背景后锁定该选择，不再随主题明暗自动切换默认值。
+    applySetting({ backgroundPreset: presetId, backgroundPresetCustomized: true });
   };
 
   const tileButtonClass = (selected: boolean) =>

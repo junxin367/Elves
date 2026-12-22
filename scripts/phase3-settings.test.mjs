@@ -188,6 +188,7 @@ test("clampAppearanceSettings：默认字号与外观边界严格对齐产品规
   assert.equal(defaults.fileReadingFontSize, 13);
   assert.equal(defaults.contrast, 45);
   assert.equal(defaults.backgroundPreset, "parity-mist");
+  assert.equal(defaults.backgroundPresetCustomized, false);
   assert.equal(defaults.backgroundOpacity, 30);
   assert.equal(defaults.backgroundFit, "cover");
   assert.equal(defaults.conversationWidth, 950);
@@ -1826,15 +1827,31 @@ test("会话命名实例过滤：Claude 账号登录方式禁用且不出现在�
   assert.match(namingSource, /Claude 账号登录实例暂不支持用于会话命名/);
 });
 
-test("内置背景图片预设与方案 A 融合卡片：默认晴雾波纹 + 30% 透明度、资源同步与自定义上传删除链路", async () => {
-  const { BUILTIN_BACKGROUND_PRESETS, DEFAULT_BACKGROUND_PRESET_ID, normalizeBackgroundPreset, resolveActiveBackground } = appearanceModelMod;
+test("内置背景图片预设与方案 A 融合卡片：浅色默认晴雾波纹/深色默认远山层岚 + 30% 透明度、自动跟随与自定义上传删除链路", async () => {
+  const {
+    BUILTIN_BACKGROUND_PRESETS,
+    DEFAULT_BACKGROUND_PRESET_ID,
+    DEFAULT_DARK_BACKGROUND_PRESET_ID,
+    DEFAULT_LIGHT_BACKGROUND_PRESET_ID,
+    defaultBackgroundPresetForTheme,
+    normalizeBackgroundPreset,
+    resolveActiveBackground,
+  } = appearanceModelMod;
   const runtimeBridgeMod = await importWorkspaceModule("apps/elves-workspace/src/pages/settings/runtimeBridge.ts");
 
-  // 1. 前后端内置背景预设清单严格同构，默认选中「晴雾波纹」与 30% 默认透明度，且所有静态资源文件真实存在于 assets/harness/backgrounds/
+  // 1. 前后端内置背景预设清单严格同构，浅色默认「晴雾波纹」、深色默认「远山层岚」与 30% 默认透明度，且静态资源文件真实存在于 assets/harness/backgrounds/
   const harnessThemeSource = readFileSync(path.join(REPO_ROOT, "assets/harness/features/appearance/theme.js"), "utf8");
   assert.match(harnessThemeSource, /export const backgroundOpacityDefault = 30;/);
   assert.equal(DEFAULT_BACKGROUND_PRESET_ID, "parity-mist");
+  assert.equal(DEFAULT_LIGHT_BACKGROUND_PRESET_ID, "parity-mist");
+  assert.equal(DEFAULT_DARK_BACKGROUND_PRESET_ID, "misty-peaks");
   assert.equal(harnessBgPresets.DEFAULT_BACKGROUND_PRESET_ID, "parity-mist");
+  assert.equal(harnessBgPresets.DEFAULT_LIGHT_BACKGROUND_PRESET_ID, "parity-mist");
+  assert.equal(harnessBgPresets.DEFAULT_DARK_BACKGROUND_PRESET_ID, "misty-peaks");
+  assert.equal(defaultBackgroundPresetForTheme("light"), "parity-mist");
+  assert.equal(defaultBackgroundPresetForTheme("dark"), "misty-peaks");
+  assert.equal(harnessBgPresets.defaultBackgroundPresetForTheme("light"), "parity-mist");
+  assert.equal(harnessBgPresets.defaultBackgroundPresetForTheme("dark"), "misty-peaks");
   assert.deepEqual(
     BUILTIN_BACKGROUND_PRESETS.map(item => ({ id: item.id, label: item.label, src: item.src })),
     harnessBgPresets.BUILTIN_BACKGROUND_PRESETS.map(item => ({ id: item.id, label: item.label, src: item.src })),
@@ -1851,6 +1868,7 @@ test("内置背景图片预设与方案 A 融合卡片：默认晴雾波纹 + 30
   assert.equal(normalizeBackgroundPreset("custom"), "custom");
   assert.equal(normalizeBackgroundPreset("aurora-mist"), "aurora-mist");
   assert.equal(normalizeBackgroundPreset("non-existent-id"), "parity-mist");
+  assert.equal(normalizeBackgroundPreset("non-existent-id", defaultBackgroundPresetForTheme("dark")), "misty-peaks");
   assert.equal(resolveActiveBackground("none", { dataUrl: "data:image/png;base64,AA==", name: "a.png" }), null);
   assert.deepEqual(resolveActiveBackground("parity-mist", { dataUrl: "", name: "" }), {
     kind: "preset",
@@ -1866,31 +1884,50 @@ test("内置背景图片预设与方案 A 融合卡片：默认晴雾波纹 + 30
     name: "my.png",
   });
 
-  // 3. 运行时桥接状态联动：默认晴雾波纹 + 30%、上传自动切 custom、删除在 custom 态切 none / 在自带态保留原预设、恢复默认回晴雾波纹
+  // 3. 运行时桥接状态联动：未手动选择时随浅/深色切换；手动选择/上传/删除后锁定；恢复默认按当前主题回归并重新允许自动跟随
   const bridge = runtimeBridgeMod.createNoopSettingsRuntimeBridge();
   assert.equal(bridge.appearance.getState().backgroundPreset, "parity-mist");
+  assert.equal(bridge.appearance.getState().backgroundPresetCustomized, false);
   assert.equal(bridge.appearance.getState().backgroundOpacity, 30);
+
+  bridge.appearance.setAppearanceThemeMode("manual", { theme: "dark" });
+  assert.equal(bridge.appearance.getState().backgroundPreset, "misty-peaks");
+  bridge.appearance.setAppearanceThemeMode("manual", { theme: "light" });
+  assert.equal(bridge.appearance.getState().backgroundPreset, "parity-mist");
+
   await bridge.appearance.saveRemoteBackground({ dataUrl: "data:image/png;base64,AA==", name: "custom.png" });
   assert.equal(bridge.appearance.getState().backgroundPreset, "custom");
+  assert.equal(bridge.appearance.getState().backgroundPresetCustomized, true);
   assert.equal(bridge.appearance.getState().remoteBackground.name, "custom.png");
 
+  // 手动切换后，再切深/浅色不再覆盖当前背景
+  bridge.appearance.setAppearanceThemeMode("manual", { theme: "dark" });
+  assert.equal(bridge.appearance.getState().backgroundPreset, "custom");
+
   // 切到自带预设后删除自定义图，不打断当前自带预设
-  bridge.appearance.updateState({ backgroundPreset: "aurora-mist" });
+  bridge.appearance.updateState({ backgroundPreset: "aurora-mist", backgroundPresetCustomized: true });
   await bridge.appearance.clearRemoteBackground();
   assert.equal(bridge.appearance.getState().backgroundPreset, "aurora-mist");
   assert.equal(bridge.appearance.getState().remoteBackground.dataUrl, "");
 
-  // 当前正使用自定义图时删除，自动切回「无背景」
+  // 当前正使用自定义图时删除，自动切回「无背景」并保持锁定，切主题不冒出默认图
   await bridge.appearance.saveRemoteBackground({ dataUrl: "data:image/png;base64,BB==", name: "custom2.png" });
   assert.equal(bridge.appearance.getState().backgroundPreset, "custom");
   await bridge.appearance.clearRemoteBackground();
   assert.equal(bridge.appearance.getState().backgroundPreset, "none");
+  assert.equal(bridge.appearance.getState().backgroundPresetCustomized, true);
+  bridge.appearance.setAppearanceThemeMode("manual", { theme: "light" });
+  assert.equal(bridge.appearance.getState().backgroundPreset, "none");
 
-  // 恢复默认外观回到「晴雾波纹」与 30% 透明度
+  // 深色下恢复默认外观回到「远山层岚」与 30% 透明度，并解除锁定重新跟随明暗切换
+  bridge.appearance.setAppearanceThemeMode("manual", { theme: "dark" });
   bridge.appearance.updateState({ backgroundOpacity: 18 });
   await bridge.appearance.resetAppearanceToDefaults();
-  assert.equal(bridge.appearance.getState().backgroundPreset, "parity-mist");
+  assert.equal(bridge.appearance.getState().backgroundPreset, "misty-peaks");
+  assert.equal(bridge.appearance.getState().backgroundPresetCustomized, false);
   assert.equal(bridge.appearance.getState().backgroundOpacity, 30);
+  bridge.appearance.setAppearanceThemeMode("manual", { theme: "light" });
+  assert.equal(bridge.appearance.getState().backgroundPreset, "parity-mist");
 
   // 4. BackgroundImageCard 方案 A 融合结构核对（无重复独立移除按钮行、包含画廊网格与独立兄弟删除按钮）
   const bgCardSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/appearance/BackgroundImageCard.tsx"), "utf8");
@@ -2051,6 +2088,31 @@ test("内置背景图片预设与方案 A 融合卡片：默认晴雾波纹 + 30
     true,
     "代码块内部 pre code 应保持 background: none / 0 0 不叠加第二层底色",
   );
+  // Markdown 表格表头与单元格：无背景图保持不透明 var(--side)/透明，开启背景图分别使用 --side-tint 与 28% --bg 轻透底色
+  assert.equal(
+    hasRule(sel => sel === ".markdown th", "background", "var(--side)"),
+    true,
+    "无背景图时，.markdown th 应保留原有 var(--side)",
+  );
+  assert.equal(
+    hasRule(sel => sel.includes("data-has-background") && sel.includes(".markdown th"), "background", "var(--side-tint)"),
+    true,
+    "开启背景图时，.markdown th 应改用 --side-tint 轻度透明色罩",
+  );
+  assert.equal(
+    hasRule(sel => sel.includes("data-has-background") && sel.includes(".markdown td"), "background", "color-mix(in srgb, var(--bg) 28%, transparent)"),
+    true,
+    "开启背景图时，.markdown td 应叠加 28% --bg 轻透底色以柔和区分底图",
+  );
+  assert.equal(
+    hasRule(
+      sel => sel.includes(".session-files-markdown") && /\b(?:th|td)\b/.test(sel),
+      "background",
+      () => true,
+    ),
+    false,
+    "文件查看器 .session-files-markdown 不得另行覆写 th/td 背景，须与会话正文共用同一套表格透明规则",
+  );
 });
 
 test("Phase 3 外观背景同步：syncRemoteBackground 仅维护 #remote-background，严禁向 React 容器注入 .remote-background-layer", async () => {
@@ -2195,6 +2257,7 @@ test("Phase 3 外观冷启动回归（UIP-0002、UIP-0245）：老版本自定�
       "elves-has-remote-background-v1": "1",
     });
     assert.equal(legacyCustom.appearance.backgroundPreset, "custom", "老版本自定义背景存档冷启动必须继承 custom，不得因 TDZ 回落 parity-mist");
+    assert.equal(legacyCustom.appearance.backgroundPresetCustomized, true);
     assert.equal(legacyCustom.appearance.backgroundOpacity, 3, "老版本自定义背景存档须保留原有透明度");
     assert.equal(legacyCustom.appearance.backgroundFit, "cover");
 
@@ -2204,6 +2267,7 @@ test("Phase 3 外观冷启动回归（UIP-0002、UIP-0245）：老版本自定�
       "elves-has-remote-background-v1": "1",
     });
     assert.equal(legacyCustomFive.appearance.backgroundPreset, "custom");
+    assert.equal(legacyCustomFive.appearance.backgroundPresetCustomized, true);
     assert.equal(legacyCustomFive.appearance.backgroundOpacity, 5);
     assert.equal(legacyCustomFive.appearance.backgroundFit, "contain");
 
@@ -2212,24 +2276,151 @@ test("Phase 3 外观冷启动回归（UIP-0002、UIP-0245）：老版本自定�
       "elves-has-remote-background-v1": "1",
     });
     assert.equal(presenceOnly.appearance.backgroundPreset, "custom");
+    assert.equal(presenceOnly.appearance.backgroundPresetCustomized, true);
 
-    // 4. 老版本无自定义背景（标记为 "0" 且旧透明度 5%）按新版本升级为 parity-mist + 30%
-    const legacyNone = await runColdImport("legacy-no-bg", {
+    // 4. 老版本无自定义背景（标记为 "0" 且旧透明度 5%）：深色升级为 misty-peaks + 30%，浅色升级为 parity-mist + 30%
+    const legacyNoneDark = await runColdImport("legacy-no-bg-dark", {
       "elves-web-appearance": JSON.stringify({ theme: "dark", backgroundOpacity: 5, backgroundFit: "cover" }),
       "elves-has-remote-background-v1": "0",
     });
-    assert.equal(legacyNone.appearance.backgroundPreset, "parity-mist");
-    assert.equal(legacyNone.appearance.backgroundOpacity, 30);
+    assert.equal(legacyNoneDark.appearance.backgroundPreset, "misty-peaks");
+    assert.equal(legacyNoneDark.appearance.backgroundPresetCustomized, false);
+    assert.equal(legacyNoneDark.appearance.backgroundOpacity, 30);
 
-    // 5. 新版已显式保存 backgroundPreset（如 none）时优先遵守显式选择，不被 presence="1" 覆写
+    const legacyNoneLight = await runColdImport("legacy-no-bg-light", {
+      "elves-web-appearance": JSON.stringify({ theme: "light", backgroundOpacity: 5, backgroundFit: "cover" }),
+      "elves-has-remote-background-v1": "0",
+    });
+    assert.equal(legacyNoneLight.appearance.backgroundPreset, "parity-mist");
+    assert.equal(legacyNoneLight.appearance.backgroundPresetCustomized, false);
+    assert.equal(legacyNoneLight.appearance.backgroundOpacity, 30);
+
+    // 5. 旧版深色存档带旧统一默认 parity-mist 且无手动标记时自动升级为 misty-peaks；带显式手动标记时保留 parity-mist
+    const legacyDefaultDark = await runColdImport("legacy-default-dark-parity-mist", {
+      "elves-web-appearance": JSON.stringify({ theme: "dark", backgroundPreset: "parity-mist", backgroundOpacity: 30 }),
+      "elves-has-remote-background-v1": "0",
+    });
+    assert.equal(legacyDefaultDark.appearance.backgroundPreset, "misty-peaks");
+    assert.equal(legacyDefaultDark.appearance.backgroundPresetCustomized, false);
+
+    const explicitDarkParityMist = await runColdImport("explicit-dark-parity-mist", {
+      "elves-web-appearance": JSON.stringify({ theme: "dark", backgroundPreset: "parity-mist", backgroundPresetCustomized: true, backgroundOpacity: 25 }),
+      "elves-has-remote-background-v1": "0",
+    });
+    assert.equal(explicitDarkParityMist.appearance.backgroundPreset, "parity-mist");
+    assert.equal(explicitDarkParityMist.appearance.backgroundPresetCustomized, true);
+    assert.equal(explicitDarkParityMist.appearance.backgroundOpacity, 25);
+
+    const invalidPresetDark = await runColdImport("invalid-preset-dark", {
+      "elves-web-appearance": JSON.stringify({ theme: "dark", backgroundPreset: "unknown-preset", backgroundOpacity: 20 }),
+      "elves-has-remote-background-v1": "0",
+    });
+    assert.equal(invalidPresetDark.appearance.backgroundPreset, "misty-peaks");
+    assert.equal(invalidPresetDark.appearance.backgroundPresetCustomized, false);
+
+    // 6. 新版已显式保存 backgroundPreset（如 none）时优先遵守显式选择，不被 presence="1" 覆写
     const explicitNone = await runColdImport("explicit-none", {
       "elves-web-appearance": JSON.stringify({ theme: "dark", backgroundPreset: "none", backgroundOpacity: 15, backgroundFit: "cover" }),
       "elves-has-remote-background-v1": "1",
     });
     assert.equal(explicitNone.appearance.backgroundPreset, "none");
+    assert.equal(explicitNone.appearance.backgroundPresetCustomized, true);
     assert.equal(explicitNone.appearance.backgroundOpacity, 15);
   } finally {
     globalThis.localStorage = prevLocalStorage;
+  }
+});
+
+test("默认背景跟随主题明暗切换（apply.js）：未手动锁定随浅/深/自动切换，手动选择后锁定并随 localAppearance 持久化", async () => {
+  const prevDocument = globalThis.document;
+  const prevLocalStorage = globalThis.localStorage;
+  const prevMatchMedia = globalThis.matchMedia;
+  const prevWindow = globalThis.window;
+
+  const storageMap = new Map();
+  const attrs = new Map();
+  const remoteBg = {
+    hidden: true,
+    style: { opacity: "", objectFit: "" },
+    getAttribute: name => (attrs.has(name) ? attrs.get(name) : null),
+    setAttribute: (name, value) => attrs.set(name, String(value)),
+    removeAttribute: name => attrs.delete(name),
+    addEventListener() {},
+    get src() {
+      return attrs.get("src") ?? "";
+    },
+    set src(value) {
+      attrs.set("src", String(value));
+    },
+  };
+  const docEl = {
+    dataset: {},
+    classList: { add() {}, remove() {} },
+    style: { colorScheme: "", setProperty() {}, removeProperty() {}, getPropertyValue: () => "" },
+    getAnimations: () => [],
+  };
+  globalThis.document = {
+    documentElement: docEl,
+    querySelector: sel => (sel === "#remote-background" ? remoteBg : null),
+    querySelectorAll: () => [],
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.localStorage = createMemoryStorageStub(storageMap);
+  globalThis.window = { ...prevWindow, __ELVES_CLIENT__: null };
+  let prefersDark = true;
+  globalThis.matchMedia = query => ({
+    matches: query === "(prefers-color-scheme: dark)" ? prefersDark : false,
+    addEventListener() {},
+    removeEventListener() {},
+  });
+
+  const themeMod = await import(pathToFileURL(path.join(REPO_ROOT, "assets/harness/features/appearance/theme.js")).href);
+  const applyMod = await import(pathToFileURL(path.join(REPO_ROOT, "assets/harness/features/appearance/apply.js")).href);
+  const prevAppearanceSnapshot = { ...themeMod.appearance };
+  try {
+    themeMod.setAppearance({
+      ...themeMod.defaultAppearance("light"),
+      theme: "light",
+      themeMode: "manual",
+    });
+    assert.equal(themeMod.appearance.backgroundPreset, "parity-mist");
+    assert.equal(themeMod.appearance.backgroundPresetCustomized, false);
+
+    // 1. 未手动选背景时：浅色 → 深色 → 自动（系统浅色）均自动同步对应默认背景并写入 localStorage
+    applyMod.setAppearanceThemeMode("manual", { theme: "dark" });
+    assert.equal(themeMod.appearance.backgroundPreset, "misty-peaks");
+    assert.equal(remoteBg.getAttribute("src"), "/backgrounds/misty-peaks.svg");
+    const savedDark = JSON.parse(storageMap.get("elves-web-appearance") || "{}");
+    assert.equal(savedDark.backgroundPreset, "misty-peaks");
+    assert.equal(savedDark.backgroundPresetCustomized, false);
+
+    prefersDark = false;
+    applyMod.setAppearanceThemeMode("auto");
+    assert.equal(themeMod.appearance.theme, "light");
+    assert.equal(themeMod.appearance.backgroundPreset, "parity-mist");
+    assert.equal(remoteBg.getAttribute("src"), "/backgrounds/parity-mist.png");
+
+    // 2. 用户手动锁定「晴雾波纹」后，切到深色不再自动覆写，且 localAppearance 保留 backgroundPresetCustomized: true
+    themeMod.appearance.backgroundPreset = "parity-mist";
+    themeMod.appearance.backgroundPresetCustomized = true;
+    applyMod.setAppearanceThemeMode("manual", { theme: "dark" });
+    assert.equal(themeMod.appearance.theme, "dark");
+    assert.equal(themeMod.appearance.backgroundPreset, "parity-mist");
+    assert.equal(remoteBg.getAttribute("src"), "/backgrounds/parity-mist.png");
+    const savedLocked = JSON.parse(storageMap.get("elves-web-appearance") || "{}");
+    assert.equal(savedLocked.backgroundPreset, "parity-mist");
+    assert.equal(savedLocked.backgroundPresetCustomized, true);
+
+    // 3. BackgroundImageCard 手动切换预设时同步传入 backgroundPresetCustomized: true
+    const bgCardSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/appearance/BackgroundImageCard.tsx"), "utf8");
+    assert.match(bgCardSource, /applySetting\(\{\s*backgroundPreset:\s*presetId,\s*backgroundPresetCustomized:\s*true\s*\}\)/);
+  } finally {
+    themeMod.setAppearance(prevAppearanceSnapshot);
+    globalThis.document = prevDocument;
+    globalThis.localStorage = prevLocalStorage;
+    globalThis.matchMedia = prevMatchMedia;
+    globalThis.window = prevWindow;
   }
 });
 
@@ -3771,6 +3962,8 @@ test("LP-0438：恢复默认外观保留共享与本地非外观设置、清空 
     idbDeleteShouldFail = false;
     await bridge.resetAppearanceToDefaults();
     assert.equal(themeMod.appearance.theme, "dark", "恢复默认外观须保留当前明暗 theme");
+    assert.equal(themeMod.appearance.backgroundPreset, "misty-peaks", "深色主题恢复默认外观须选中远山层岚");
+    assert.equal(themeMod.appearance.backgroundPresetCustomized, false, "恢复默认外观须重置手动背景锁定态");
     assert.equal(themeMod.appearance.fontSize, 14, "字号应恢复默认 14px");
     assert.equal(themeMod.appearance.themePreset, "elver", "主题预设应恢复默认 elver");
     assert.equal(themeMod.appearance.conversationWidth, 1180, "不得清空 conversationWidth");
