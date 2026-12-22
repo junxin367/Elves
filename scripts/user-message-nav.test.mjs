@@ -3470,6 +3470,85 @@ test("[OPT-035] 已加载媒体 20x20 缩略图与 20px 文件芯片单行配额
   });
   assert.deepEqual(fileOnlyChips, [{ label: "App.tsx", kind: "file" }], "deriveItemArtifacts 严禁再生成「N 个媒体」芯片");
 
+  // 已加载上传文件/文件夹（含 pasted-text-N.txt 与 Windows 路径）须进入文件芯片，跳过图片/视频附件，并按 path+label 去重
+  const uploadedChips = previewMod.deriveItemArtifacts({
+    id: "m-files",
+    role: "user",
+    text: "",
+    media: [{ id: "img-1", kind: "image", url: "/api/images/1" }],
+    fileMentions: [
+      { path: "E:\\repo\\src\\App.tsx", isDir: false },
+      { path: "a/index.ts", isDir: false },
+    ],
+    attachments: [
+      { id: "a1", kind: "file", name: "pasted-text-1.txt" },
+      { id: "a2", kind: "folder", name: "components", path: "E:\\repo\\src\\components" },
+      { id: "a3", kind: "file", path: "E:\\repo\\src\\App.tsx", name: "App.tsx" },
+      { id: "a4", kind: "file", path: "b/index.ts", name: "index.ts" },
+      { id: "a5", kind: "file", path: "E:\\repo\\logs\\raw.log" },
+      { id: "a6", kind: "image", name: "shot.png" },
+      { id: "a7", kind: "staged-image", name: "staged.png" },
+      { id: "a8", kind: "video", name: "demo.mp4" },
+    ],
+  });
+  assert.deepEqual(
+    uploadedChips,
+    [
+      { label: "App.tsx", kind: "file" },
+      { label: "index.ts", kind: "file" },
+      { label: "pasted-text-1.txt", kind: "file" },
+      { label: "components", kind: "file" },
+      { label: "index.ts", kind: "file" },
+      { label: "raw.log", kind: "file" },
+    ],
+    "deriveItemArtifacts 应提取 file/folder 上传附件（兼容反斜杠路径）、跳过媒体附件，并对同路径文件去重而保留异目录同名文件",
+  );
+
+  // extractUserMessageNavEntries：无正文纯上传文件 / 纯 @file 应回退 [文件附件]，真正空消息仍回退（空消息）
+  const featuresMod = await server.ssrLoadModule("/src/workspace/conversation/transcriptFeaturesModel.ts");
+  const fallbackEntries = featuresMod.extractUserMessageNavEntries([
+    {
+      id: "u-upload",
+      turnId: "t-upload",
+      role: "user",
+      text: "",
+      sendStatus: "confirmed",
+      attachments: [{ id: "att-1", kind: "file", name: "pasted-text-1.txt" }],
+    },
+    {
+      id: "u-folder",
+      turnId: "t-folder",
+      role: "user",
+      text: "",
+      sendStatus: "confirmed",
+      attachments: [{ id: "att-2", kind: "folder", name: "docs" }],
+    },
+    {
+      id: "u-mention",
+      turnId: "t-mention",
+      role: "user",
+      text: "",
+      sendStatus: "confirmed",
+      fileMentions: [{ path: "src/App.tsx" }],
+    },
+    {
+      id: "u-empty",
+      turnId: "t-empty",
+      role: "user",
+      text: "",
+      sendStatus: "confirmed",
+    },
+  ]);
+  assert.deepEqual(
+    fallbackEntries.map(e => ({ id: e.messageId, preview: e.userPreview, fallback: e.isFallbackPreview })),
+    [
+      { id: "u-upload", preview: "[文件附件]", fallback: true },
+      { id: "u-folder", preview: "[文件附件]", fallback: true },
+      { id: "u-mention", preview: "[文件附件]", fallback: true },
+      { id: "u-empty", preview: "（空消息）", fallback: true },
+    ],
+  );
+
   const mkThumb = (idx, kind = "image") => ({ id: `t-${idx}`, kind, url: `/img/${idx}.png`, alt: `图 ${idx}` });
   const mkFile = name => ({ label: name, kind: "file" });
 
@@ -3564,6 +3643,95 @@ test("[OPT-035] 已加载媒体 20x20 缩略图与 20px 文件芯片单行配额
   assert.match(fallbackHtml, /\[图片附件\]/);
   assert.match(fallbackHtml, /text-muted/);
   assert.doesNotMatch(fallbackHtml, /<img|1 个媒体/);
+
+  // 纯文件无正文：隐藏 [文件附件] / （空消息）占位字，直接展示单行 20px 文件芯片（mt-[2px]）
+  const pureFileHtml = renderPreview({
+    id: "m-pure-file",
+    ordinal: 4,
+    messageId: "m-pure-file",
+    turnId: "t-4",
+    userPreview: "[文件附件]",
+    isFallbackPreview: true,
+    replyPreview: "",
+    loaded: true,
+    mediaThumbs: [],
+    artifacts: [mkFile("pasted-text-1.txt")],
+    bookmarkKey: "t-4",
+  });
+  assert.doesNotMatch(pureFileHtml, /\[文件附件\]/, "有可用文件芯片且无正文时不得再显示 [文件附件] 占位字");
+  assert.match(pureFileHtml, /pasted-text-1\.txt/);
+  assert.match(pureFileHtml, /max-w-\[156px\]/);
+  assert.match(pureFileHtml, /flex-nowrap/);
+  assert.match(pureFileHtml, /mt-\[2px\]/);
+
+  const pureEmptyLabelWithChipHtml = renderPreview({
+    id: "m-empty-with-chip",
+    ordinal: 5,
+    messageId: "m-empty-with-chip",
+    turnId: "t-5",
+    userPreview: "（空消息）",
+    isFallbackPreview: true,
+    replyPreview: "",
+    loaded: true,
+    mediaThumbs: [],
+    artifacts: [mkFile("a.txt"), mkFile("b.txt"), mkFile("c.txt")],
+    bookmarkKey: "t-5",
+  });
+  assert.doesNotMatch(pureEmptyLabelWithChipHtml, /（空消息）/, "有可用文件芯片且无正文时不得再显示（空消息）");
+  assert.equal((pureEmptyLabelWithChipHtml.match(/user-msg-nav-artifact-chip/g) || []).length, 2);
+  assert.match(pureEmptyLabelWithChipHtml, /max-w-\[106px\]/);
+  assert.match(pureEmptyLabelWithChipHtml, /\+1/);
+
+  // 边界：有文件芯片但图片无缩略图或存在引用占位字时，不得误隐藏 [图片附件] / [引用内容]
+  const imgFallbackWithFileHtml = renderPreview({
+    id: "m-img-missing-plus-file",
+    ordinal: 6,
+    messageId: "m-img-missing-plus-file",
+    turnId: "t-6",
+    userPreview: "[图片附件]",
+    isFallbackPreview: true,
+    replyPreview: "",
+    loaded: true,
+    mediaThumbs: [],
+    artifacts: [mkFile("pasted-text-1.txt")],
+    bookmarkKey: "t-6",
+  });
+  assert.match(imgFallbackWithFileHtml, /\[图片附件\]/, "无可用缩略图时必须保留 [图片附件] 提示");
+  assert.match(imgFallbackWithFileHtml, /pasted-text-1\.txt/);
+  assert.match(imgFallbackWithFileHtml, /mt-1\.5/);
+
+  const quoteFallbackWithFileHtml = renderPreview({
+    id: "m-quote-plus-file",
+    ordinal: 7,
+    messageId: "m-quote-plus-file",
+    turnId: "t-7",
+    userPreview: "[引用内容]",
+    isFallbackPreview: true,
+    replyPreview: "",
+    loaded: true,
+    mediaThumbs: [],
+    artifacts: [mkFile("pasted-text-1.txt")],
+    bookmarkKey: "t-7",
+  });
+  assert.match(quoteFallbackWithFileHtml, /\[引用内容\]/, "存在引用回退字时不得因文件芯片误隐藏");
+  assert.match(quoteFallbackWithFileHtml, /pasted-text-1\.txt/);
+
+  // 远端未加载纯文件（无芯片）：保留中性 text-muted [文件附件]
+  const remoteFileFallbackHtml = renderPreview({
+    id: "m-remote-file",
+    ordinal: 8,
+    messageId: "m-remote-file",
+    turnId: "t-8",
+    userPreview: "[文件附件]",
+    isFallbackPreview: true,
+    replyPreview: "",
+    loaded: false,
+    mediaThumbs: [],
+    artifacts: [],
+    bookmarkKey: "t-8",
+  });
+  assert.match(remoteFileFallbackHtml, /\[文件附件\]/);
+  assert.match(remoteFileFallbackHtml, /text-muted/);
 });
 
 test("[OPT-035] 缺陷 2 修复：已加书签刻度在静止与 proximity 0/1/2/3 全状态保持 bg-accent-solid 且最小宽 16px", async () => {

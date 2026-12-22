@@ -287,9 +287,11 @@ export function extractUserMessageNavEntries(items: readonly TranscriptItem[]): 
         ? "[图片附件]"
         : userItem.media?.some(m => m.kind === "video")
           ? "[视频附件]"
-          : (userItem.quotes?.length ?? 0) > 0
-            ? "[引用内容]"
-            : "（空消息）";
+          : userItem.attachments?.some(a => a.kind === "file" || a.kind === "folder") || (userItem.fileMentions?.length ?? 0) > 0
+            ? "[文件附件]"
+            : (userItem.quotes?.length ?? 0) > 0
+              ? "[引用内容]"
+              : "（空消息）";
     const rawPreview = collapseNavPreview(userItem.text, 240);
     const userPreview = rawPreview || fallbackLabel;
     return {

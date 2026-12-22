@@ -55,7 +55,7 @@ export interface ResolvedNavEntry extends UserMessageNavEntry {
 }
 
 const MAX_ANCESTOR_WALK_DEPTH = 48;
-const FALLBACK_NAV_PREVIEW_TEXTS = new Set(["[图片附件]", "[视频附件]", "[引用内容]", "（空消息）", "（历史消息）"]);
+const FALLBACK_NAV_PREVIEW_TEXTS = new Set(["[图片附件]", "[视频附件]", "[文件附件]", "[引用内容]", "（空消息）", "（历史消息）"]);
 
 export function isFallbackNavPreviewText(text: string): boolean {
   return FALLBACK_NAV_PREVIEW_TEXTS.has(text.trim());
@@ -130,19 +130,41 @@ export function deriveItemMediaThumbs(item: TranscriptItem | undefined): NavMedi
 }
 
 /**
- * 用户要求（OPT-035）：仅提取编辑文件与文件提及芯片；不再生成「N 个媒体」芯片，避免与 20×20 缩略图或未加载占位文字重复。
+ * 提取用户消息的文件芯片：覆盖编辑文件、文件提及与上传文件/文件夹附件（含 pasted-text-N.txt）；
+ * 跳过图片/视频附件，且不再生成「N 个媒体」芯片（OPT-035），避免与 20×20 缩略图或未加载占位文字重复。
+ * 按规范化路径与标签去重，保留异目录同名文件。
  */
 export function deriveItemArtifacts(item: TranscriptItem | undefined): NavArtifactChip[] {
   if (!item) return [];
   const chips: NavArtifactChip[] = [];
+  const seen = new Set<string>();
+  const pushFileChip = (pathOrKey: string, label: string) => {
+    const cleanLabel = label.trim();
+    if (!cleanLabel) return;
+    const key = `${pathOrKey.trim().replaceAll("\\", "/")}\u0000${cleanLabel}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    chips.push({ label: cleanLabel, kind: "file" });
+  };
   if (item.editedFiles && item.editedFiles.length > 0) {
     for (const file of item.editedFiles) {
-      chips.push({ label: file.displayPath || file.path.split("/").at(-1) || file.path, kind: "file" });
+      const label = file.displayPath || file.path.split(/[\\/]/).at(-1) || file.path;
+      pushFileChip(file.path || label, label);
     }
   }
   if (item.fileMentions && item.fileMentions.length > 0) {
     for (const mention of item.fileMentions) {
-      chips.push({ label: mention.path.split("/").at(-1) || mention.path, kind: "file" });
+      const label = mention.path.split(/[\\/]/).at(-1) || mention.path;
+      pushFileChip(mention.path || label, label);
+    }
+  }
+  if (item.attachments && item.attachments.length > 0) {
+    for (const att of item.attachments) {
+      if (att.kind !== "file" && att.kind !== "folder") continue;
+      const rawPath = att.path ?? "";
+      const fallbackName = rawPath ? rawPath.split(/[\\/]/).at(-1) || rawPath : "文件";
+      const label = att.name?.trim() || fallbackName;
+      pushFileChip(rawPath || label, label);
     }
   }
   return chips;
@@ -266,8 +288,11 @@ export function NavPreviewBubble({
   const attachments = resolveNavPreviewAttachments(entry.mediaThumbs, entry.artifacts);
   const trimmedText = typeof entry.userPreview === "string" ? entry.userPreview.trim() : "";
   const isFallbackText = entry.isFallbackPreview === true || isFallbackNavPreviewText(trimmedText);
-  // 用户要求（OPT-035）：有可用缩略图且用户无正文输入时，隐藏 [图片附件]/[视频附件] 占位文字，仅展示 20×20 缩略图。
-  const showBodyText = previewState === "unavailable" || (Boolean(trimmedText) && !(attachments.visibleThumbs.length > 0 && isFallbackText));
+  // 用户要求（OPT-035）：有可用缩略图且用户无正文输入时，隐藏占位文字，仅展示 20×20 缩略图；
+  // 纯文件/文件提及无正文时同样隐藏 [文件附件]/（空消息）仅展示文件芯片，且不误隐藏无缩略图的 [图片附件] 或 [引用内容]。
+  const hideFallbackForThumbs = attachments.visibleThumbs.length > 0 && isFallbackText;
+  const hideFallbackForChips = isFallbackText && attachments.visibleChips.length > 0 && (trimmedText === "[文件附件]" || trimmedText === "（空消息）");
+  const showBodyText = previewState === "unavailable" || (Boolean(trimmedText) && !hideFallbackForThumbs && !hideFallbackForChips);
   const displayText = previewState === "unavailable" ? "预览暂不可用" : trimmedText;
   const useSubtleText = previewState === "unavailable" || isFallbackText;
 
