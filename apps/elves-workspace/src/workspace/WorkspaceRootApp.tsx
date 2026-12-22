@@ -4639,7 +4639,8 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         editingQueued: aux.editingQueued,
       },
     };
-    const confirmed = !creating && selectedThreadId ? receiptOwner?.confirmedMessages : undefined;
+    const isDetachedWindow = threadSlice?.windowMode === "detached";
+    const confirmed = !creating && selectedThreadId && !isDetachedWindow ? receiptOwner?.confirmedMessages : undefined;
     // 按 6072e9be6 恢复（LP-0618 / LP-0619）：按当前会话能力动态计算压缩期间不可排队原因，并透传模型目录供 modelChanged/modelRerouted 映射 displayName。
     const memoThreadCaps =
       threadRec?.capabilities && typeof threadRec.capabilities === "object" && !Array.isArray(threadRec.capabilities)
@@ -4660,6 +4661,8 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       ...projectOpts,
       cwd: transcriptThreadCwd,
       confirmedMessages: confirmed,
+      knownTurnIds: threadSlice?.order ?? undefined,
+      hasOlder: threadSlice?.hasOlder === true,
       models: modelState.list,
       compactionQueueSendReason: resolvedCompactionQueueReason,
     });
@@ -4700,8 +4703,11 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     selectedThreadDeleting,
     selectedThreadId,
     threadRec,
+    threadSlice?.hasOlder,
+    threadSlice?.order,
     threadSlice?.sessionPlan,
     threadSlice?.turns,
+    threadSlice?.windowMode,
     transcriptThreadCwd,
   ]);
   const retiredThreadIdsRef = useRef<Set<string>>(new Set());

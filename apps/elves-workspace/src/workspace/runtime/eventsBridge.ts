@@ -11,18 +11,24 @@ import { acceptedSendItem } from "../../protocol/conversation/pending-state";
 import { applySideIdleReleasedToThread, applyThreadSettingsUpdate, visibleQueueMessageKey } from "../../protocol/conversation/session-model";
 import { mergeItemProjection } from "../../protocol/conversation/transcript-events";
 import { hasStreamPacerListeners, syncStreamText } from "../../protocol/conversation/stream-pacer";
+import { isVirtualSentTurn } from "../../protocol/conversation/live-store";
 import {
   clearCompletedLocalEditReverts,
+  clearEvictedEditTurns,
+  collectEvictedBranchIdentities,
   consumeLocalEditRevertEcho,
   editingMessage,
   isLocalMessageEditInFlight,
   isMessageEditApplied,
+  isTurnEvictedByEdit,
+  isTurnIdEvictedByEdit,
   markMessageEditApplied,
   noteLocalEditReverted,
+  recordEvictedEditTurns,
   setEditingMessage,
   settleLocalEditRevertAfterApply,
 } from "../../protocol/messages/message-edit";
-import { reconcileConfirmedInputOrder } from "../../protocol/queue/sent-display";
+import { reconcileConfirmedInputOrder, sentMessageIdentities } from "../../protocol/queue/sent-display";
 import { antigravityThreadId, claudeThreadId } from "../../protocol/session/capabilities";
 import { stream as protocolStream } from "../../protocol/session/connection-state";
 import { subscribePageLifecycleResume } from "../../protocol/session/page-lifecycle";
@@ -237,6 +243,80 @@ function parseNativeErrorEvent(params: Record<string, unknown>): ParsedNativeErr
 function itemMatchesClientId(item: ThreadTurnItem | null | undefined, clientId: string): boolean {
   if (!item || item.type !== "userMessage" || item.remotePendingInput === true) return false;
   return Boolean(acceptedSendItem([item], clientId)) || item.clientMessageId === clientId;
+}
+
+function collectItemUserIdentities(item: ThreadTurnItem | null | undefined): string[] {
+  if (!item || item.type !== "userMessage") return [];
+  const out = new Set<string>();
+  for (const id of sentMessageIdentities(item) as string[]) {
+    if (typeof id === "string" && id.trim()) out.add(id.trim());
+  }
+  for (const extra of [item.clientId, item.clientMessageId, item.serverUserMessageId, item.nativeId]) {
+    if (typeof extra === "string" && extra.trim()) out.add(extra.trim());
+  }
+  return [...out];
+}
+
+function collectIncomingNativeUserIdentities(turns: readonly ThreadTurnRecord[]): Set<string> {
+  const ids = new Set<string>();
+  for (const turn of turns) {
+    if (typeof turn?._nativeUserId === "string" && turn._nativeUserId.trim()) {
+      ids.add(turn._nativeUserId.trim());
+    }
+    for (const item of asArray<ThreadTurnItem>(turn?.items)) {
+      if (item?.type !== "userMessage" || (item.remotePendingInput === true && item.remoteConfirmedInput !== true)) continue;
+      for (const id of collectItemUserIdentities(item)) ids.add(id);
+    }
+  }
+  return ids;
+}
+
+function syntheticTurnSupersededByIdentities(turn: ThreadTurnRecord | null | undefined, nativeIds: ReadonlySet<string>): boolean {
+  if (!turn || nativeIds.size === 0 || !isVirtualSentTurn(turn)) return false;
+  return asArray<ThreadTurnItem>(turn.items).some(item => collectItemUserIdentities(item).some(id => nativeIds.has(id)));
+}
+
+function orderClaudeIncomingTurns(turns: readonly ThreadTurnRecord[], turnIds?: readonly string[]): ThreadTurnRecord[] {
+  if (!Array.isArray(turnIds) || turnIds.length === 0 || turns.length <= 1) return [...turns];
+  const indexById = new Map<string, number>();
+  for (let i = 0; i < turnIds.length; i += 1) indexById.set(turnIds[i]!, i);
+  return [...turns].sort((a, b) => {
+    const ia = indexById.get(a.id) ?? Number.MAX_SAFE_INTEGER;
+    const ib = indexById.get(b.id) ?? Number.MAX_SAFE_INTEGER;
+    return ia - ib;
+  });
+}
+
+function computeStaleClaudeTurnIds(
+  threadId: string,
+  existingTurns: readonly ThreadTurnRecord[],
+  incomingTurns: readonly ThreadTurnRecord[],
+  turnIds?: readonly string[],
+): string[] {
+  const validIds = Array.isArray(turnIds) ? new Set(turnIds) : null;
+  const incomingByNativeUid = new Map<string, string>();
+  for (const inc of incomingTurns) {
+    const nuid = typeof inc?._nativeUserId === "string" ? inc._nativeUserId.trim() : "";
+    if (nuid && inc.id) incomingByNativeUid.set(nuid, inc.id);
+  }
+  const stale: string[] = [];
+  for (const existing of existingTurns) {
+    if (!existing?.id || isVirtualSentTurn(existing)) continue;
+    if (isTurnEvictedByEdit(threadId, existing)) {
+      stale.push(existing.id);
+      continue;
+    }
+    if (validIds && !validIds.has(existing.id)) {
+      stale.push(existing.id);
+      continue;
+    }
+    const existingNativeUid = typeof existing._nativeUserId === "string" ? existing._nativeUserId.trim() : "";
+    const promotedTurnId = existingNativeUid ? incomingByNativeUid.get(existingNativeUid) : undefined;
+    if (promotedTurnId && promotedTurnId !== existing.id) {
+      stale.push(existing.id);
+    }
+  }
+  return stale;
 }
 
 /** 直接委托原样迁移真源 `protocol/conversation/session-model.ts::visibleQueueMessageKey`。 */
@@ -727,6 +807,7 @@ class WorkspaceEventsBridgeImpl {
       // 按 6072e9be6 恢复（LP-0018）：移除实时切片前保留线程快照（含侧边父会话关系），供删除收尾判定手机/Android 侧边退回父会话。
       const previousThread = this.threadLiveStore.getState().byThreadId[threadId]?.thread ?? null;
       const deviceId = this.options.transport?.getDeviceId?.() ?? this.sessionStore.getState().deviceId ?? undefined;
+      clearEvictedEditTurns(threadId);
       this.clearThreadLiveRuntime(threadId, touched);
       this.receiptStore.getState().removeOwner(sideReceiptOwnerKey(threadId));
       this.receiptStore.getState().removeConfirmedMessages(MAIN_RECEIPT_OWNER_KEY, [threadId]);
@@ -810,6 +891,7 @@ class WorkspaceEventsBridgeImpl {
         }
         return this.result(method, threadId, touched);
       }
+      clearEvictedEditTurns(threadId);
       this.clearThreadLiveRuntime(threadId, touched);
       for (const ownerKey of this.resolveOwners(threadId)) {
         this.receiptStore.getState().clearPending(ownerKey);
@@ -963,22 +1045,71 @@ class WorkspaceEventsBridgeImpl {
     return null;
   }
 
+  private acknowledgeOwnersNativeTurns(
+    threadId: string,
+    turns: readonly ThreadTurnRecord[],
+    touched: Set<TouchedStoreName>,
+    knownTurnIds?: readonly string[],
+  ): void {
+    if (turns.length === 0) return;
+    const slice = this.threadLiveStore.getState().byThreadId[threadId];
+    const effectiveKnown = knownTurnIds ?? slice?.order ?? undefined;
+    for (const ownerKey of this.resolveOwners(threadId)) {
+      if (
+        this.receiptStore.getState().acknowledgeNativeTurns(ownerKey, turns, {
+          threadId,
+          knownTurnIds: effectiveKnown,
+          hasOlder: slice?.hasOlder === true,
+        })
+      ) {
+        touched.add("receipt");
+      }
+    }
+  }
+
+  private purgeOwnersEvictedBranch(
+    threadId: string,
+    evictedTurns: readonly ThreadTurnRecord[],
+    extraIds: readonly (string | null | undefined)[],
+    clearAllForThread: boolean,
+    touched: Set<TouchedStoreName>,
+  ): void {
+    const { turnIds, messageIdentities } = collectEvictedBranchIdentities(evictedTurns, extraIds);
+    for (const ownerKey of this.resolveOwners(threadId)) {
+      if (
+        this.receiptStore.getState().removeConfirmedMessagesForBranch(ownerKey, {
+          threadId,
+          evictedTurnIds: turnIds,
+          messageIdentities,
+          clearAllForThread,
+        }) > 0
+      ) {
+        touched.add("receipt");
+      }
+    }
+  }
+
   private handleClaudeHistory(threadId: string, params: Record<string, unknown>, touched: Set<TouchedStoreName>): EventsBridgeDispatchResult {
     const threadObj = asRecord(params.thread);
-    const turns = asArray<ThreadTurnRecord>(params.turns);
-    const turnIds = Array.isArray(params.turnIds) ? params.turnIds.filter((id): id is string => typeof id === "string" && id.length > 0) : undefined;
+    const rawTurns = asArray<ThreadTurnRecord>(params.turns);
+    const rawTurnIds = Array.isArray(params.turnIds) ? params.turnIds.filter((id): id is string => typeof id === "string" && id.length > 0) : undefined;
     // 用户要求（2026-12-03）：Claude 权威快照已携带本次编辑确认的新消息时，立即在同一帧内原位退出编辑态、清理旧分支并接替正文：
     // 1) 未带回本次编辑确认的新消息时，暂不写入 liveStore 或刷新主面板，保住行内编辑框与分阶段进度；
     // 2) 带回确认新消息时，先退出编辑态并在共享 liveStore 上裁剪旧分支，再经单源路径合并与同帧渲染。（LP-0106 按 6072e9be6 恢复）
     const activeEdit = !params.preview ? this.findInFlightEditForThread(threadId) : null;
-    let confirmedClaudeEditHandoff: { readonly editedTurnId: string | null; readonly clientMessageId: string } | null = null;
+    let confirmedClaudeEditHandoff: {
+      readonly editedTurnId: string | null;
+      readonly editedMessageId: string | null;
+      readonly clientMessageId: string;
+      readonly confirmedTurnId: string;
+    } | null = null;
     if (activeEdit) {
       const confirmedEditTurn = activeEdit.clientMessageId
-        ? (turns.find(turn => Boolean(acceptedSendItem(turn?.items || [], activeEdit.clientMessageId))) ?? null)
+        ? (rawTurns.find(turn => Boolean(acceptedSendItem(turn?.items || [], activeEdit.clientMessageId))) ?? null)
         : null;
       if (!confirmedEditTurn) {
         if (activeEdit.turnId) {
-          const snapshotIds = turnIds ?? turns.map(t => t?.id).filter((id): id is string => typeof id === "string" && id.length > 0);
+          const snapshotIds = rawTurnIds ?? rawTurns.map(t => t?.id).filter((id): id is string => typeof id === "string" && id.length > 0);
           if (!snapshotIds.includes(activeEdit.turnId)) {
             if (editingMessage?.threadId === threadId) editingMessage.reverted = true;
             noteLocalEditReverted(threadId, activeEdit.clientMessageId);
@@ -991,7 +1122,12 @@ class WorkspaceEventsBridgeImpl {
       if (activeEdit.clientMessageId) {
         markMessageEditApplied(threadId, activeEdit.clientMessageId);
         settleLocalEditRevertAfterApply(threadId, activeEdit.clientMessageId);
-        confirmedClaudeEditHandoff = { editedTurnId: activeEdit.turnId, clientMessageId: activeEdit.clientMessageId };
+        confirmedClaudeEditHandoff = {
+          editedTurnId: activeEdit.turnId,
+          editedMessageId: activeEdit.messageId,
+          clientMessageId: activeEdit.clientMessageId,
+          confirmedTurnId: confirmedEditTurn.id,
+        };
       }
       this.options.onFollowMessagesChange?.(threadId, true);
       if (activeEdit.ownerKey && activeEdit.clientMessageId) {
@@ -1002,11 +1138,12 @@ class WorkspaceEventsBridgeImpl {
         this.options.onWakeEditReceipt?.(threadId, activeEdit.clientMessageId);
       }
     }
+    const turns = !params.preview ? rawTurns.filter(turn => !isTurnEvictedByEdit(threadId, turn)) : rawTurns;
+    const turnIds = !params.preview && rawTurnIds ? rawTurnIds.filter(id => !isTurnIdEvictedByEdit(threadId, id)) : rawTurnIds;
     if (!params.preview && threadObj.id === threadId) {
       const { queuedMessages, queuedEdits, queueEpoch, queueRevision, ...meta } = threadObj;
       const nowMs = this.now();
       if (this.threadLiveStore.getState().ingestThreadMeta(threadId, { ...(meta as Partial<ThreadRecordLike>), updatedAt: nowMs })) touched.add("threadLive");
-      // 同步更新切片状态与外部占用，防止 Claude 轮次完成后 slice.status 滞留 active 导致输入框停在停止按钮态。
       if (threadObj.status !== undefined || typeof threadObj.externalWriter === "boolean") {
         if (
           this.threadLiveStore.getState().ingestStatus(threadId, {
@@ -1054,12 +1191,13 @@ class WorkspaceEventsBridgeImpl {
     }
     const isMetadataOnly = params.metadataOnly === true;
     const existingSlice = this.threadLiveStore.getState().byThreadId[threadId];
+    const existingTurns = existingSlice?.turns ?? [];
     const isDetached = existingSlice?.windowMode === "detached";
-    let turnsToApply: readonly ThreadTurnRecord[] = turns;
+    let turnsToApply: readonly ThreadTurnRecord[] = params.preview === true ? turns : orderClaudeIncomingTurns(turns, turnIds);
     let previewTouchItems: string[] | undefined;
     if (params.preview === true) {
       // 用户要求 Claude 正文稳定：终端预览只能更新当前临时气泡，不能用其附带的旧快照覆盖正式消息。（LP-0040 按 6072e9be6 恢复）
-      const currentTurnsById = new Map((existingSlice?.turns ?? []).map(t => [t.id, t]));
+      const currentTurnsById = new Map(existingTurns.map(t => [t.id, t]));
       const acceptedPreviewTurns: ThreadTurnRecord[] = [];
       const touchedPreviewItemKeys: string[] = [];
       for (const value of turns) {
@@ -1086,7 +1224,6 @@ class WorkspaceEventsBridgeImpl {
             item.text.trim().length > 0,
         );
         if (!preview) continue;
-        // 与前台 events.js 保持一致的单调前缀校验，防止乱序短预览覆盖较长实时预览。
         const previous = current.items.find(item => item.id === previewId && item._nativePreview === true);
         if (previous && typeof previous.text === "string" && typeof preview.text === "string") {
           const before = previous.text.replace(/\s/gu, "");
@@ -1102,23 +1239,33 @@ class WorkspaceEventsBridgeImpl {
       turnsToApply = acceptedPreviewTurns;
       previewTouchItems = touchedPreviewItemKeys;
     }
-    if (turnsToApply.length > 0 || (isDetached && params.preview === true && !isMetadataOnly)) {
+    const sessionPlanPatch = !params.preview && Array.isArray(params.sessionPlan) ? { sessionPlan: params.sessionPlan as readonly unknown[] } : {};
+    const staleNativeTurnIds = !params.preview && !isMetadataOnly ? computeStaleClaudeTurnIds(threadId, existingTurns, turnsToApply, turnIds) : [];
+    const hasAuthoritativeMetaPatch = !params.preview && !isMetadataOnly && (turnIds !== undefined || Array.isArray(params.sessionPlan));
+    if (
+      turnsToApply.length > 0 ||
+      staleNativeTurnIds.length > 0 ||
+      hasAuthoritativeMetaPatch ||
+      confirmedClaudeEditHandoff !== null ||
+      (isDetached && params.preview === true && !isMetadataOnly)
+    ) {
       if (confirmedClaudeEditHandoff) {
-        const existingTurns = existingSlice?.turns ?? [];
         const authoritativeIds = new Set(turnIds ?? turnsToApply.map(t => t.id));
         const cutIndex = confirmedClaudeEditHandoff.editedTurnId ? existingTurns.findIndex(t => t.id === confirmedClaudeEditHandoff.editedTurnId) : -1;
+        const evictedSlice = cutIndex >= 0 ? existingTurns.slice(cutIndex) : existingTurns.filter(t => !authoritativeIds.has(t.id));
+        recordEvictedEditTurns(threadId, [...evictedSlice, confirmedClaudeEditHandoff.editedTurnId], confirmedClaudeEditHandoff.confirmedTurnId);
+        this.purgeOwnersEvictedBranch(
+          threadId,
+          evictedSlice,
+          [confirmedClaudeEditHandoff.editedTurnId, confirmedClaudeEditHandoff.editedMessageId],
+          cutIndex === 0 && !existingSlice?.hasOlder,
+          touched,
+        );
         const preservedPrefix =
           cutIndex >= 0
-            ? existingTurns.slice(0, cutIndex).filter(t => !turnsToApply.some(inc => inc.id === t.id))
-            : existingTurns.filter(t => authoritativeIds.has(t.id) && !turnsToApply.some(inc => inc.id === t.id));
-        const orderedIncoming = turnIds
-          ? [...turnsToApply].sort((a, b) => {
-              const ia = turnIds.indexOf(a.id);
-              const ib = turnIds.indexOf(b.id);
-              return (ia < 0 ? Number.MAX_SAFE_INTEGER : ia) - (ib < 0 ? Number.MAX_SAFE_INTEGER : ib);
-            })
-          : [...turnsToApply];
-        const nextTurns = [...preservedPrefix, ...orderedIncoming];
+            ? existingTurns.slice(0, cutIndex).filter(t => !isVirtualSentTurn(t) && !turnsToApply.some(inc => inc.id === t.id))
+            : existingTurns.filter(t => !isVirtualSentTurn(t) && authoritativeIds.has(t.id) && !turnsToApply.some(inc => inc.id === t.id));
+        const nextTurns = [...preservedPrefix, ...turnsToApply];
         const nextOrder = turnIds ?? nextTurns.map(t => t.id);
         if (
           this.threadLiveStore.getState().ingestTurnsPatch(threadId, {
@@ -1126,6 +1273,7 @@ class WorkspaceEventsBridgeImpl {
             turns: nextTurns,
             order: nextOrder,
             touchFields: ["$session:claudeOrder"],
+            ...sessionPlanPatch,
             fromLiveTail: true,
             metadataOnly: isMetadataOnly,
             updatedAt: this.now(),
@@ -1134,68 +1282,27 @@ class WorkspaceEventsBridgeImpl {
           touched.add("threadLive");
         }
       } else {
-        // 按 6072e9be6 恢复（LP-0293）：旧位置 17-history-edit-handoff.case.mjs:2015-2050；
-        // Claude 单轮编辑 HTTP 200 先于 Frame 2 完成时，liveStore 中留有 remote-confirmed-turn:* 合成轮；
-        // 后续权威 claude/history/updated 带回同 clientId 原生轮次时，移除被接替的合成轮防止双渲染。
-        const existingTurns = existingSlice?.turns ?? [];
-        const incomingUserClientIds = new Set<string>();
-        if (!params.preview) {
-          for (const turn of turnsToApply) {
-            for (const item of asArray<ThreadTurnItem>(turn.items)) {
-              if (item?.type !== "userMessage") continue;
-              const cid =
-                typeof item.clientId === "string"
-                  ? item.clientId
-                  : typeof (item as { readonly clientMessageId?: unknown }).clientMessageId === "string"
-                    ? (item as { readonly clientMessageId: string }).clientMessageId
-                    : "";
-              if (cid) incomingUserClientIds.add(cid);
-            }
-          }
-        }
+        // 对齐 live-ingest.ts:335-346 与 LP-0293：
+        // 1) 全量识别 sentMessageIdentities 及 _nativeUserId，移除已被原生轮次接替的 remote-confirmed-turn:* 合成轮；
+        // 2) 同步剔除不在权威 turnIds 内（已回退或 _nativeUserId 晋升为 clientId）的陈旧原生轮，杜绝新旧 ID 双气泡与旧轮滞留。
+        const incomingUserIdentities = !params.preview ? collectIncomingNativeUserIdentities(turnsToApply) : new Set<string>();
         const hasSupersededSyntheticTurn =
-          !params.preview &&
-          incomingUserClientIds.size > 0 &&
-          existingTurns.some(turn => {
-            if (!turn?.id?.startsWith("remote-confirmed-turn:")) return false;
-            return asArray<ThreadTurnItem>(turn.items).some(item => {
-              const cid =
-                typeof item?.clientId === "string"
-                  ? item.clientId
-                  : typeof (item as { readonly clientMessageId?: unknown } | undefined)?.clientMessageId === "string"
-                    ? (item as { readonly clientMessageId: string }).clientMessageId
-                    : "";
-              return Boolean(cid && incomingUserClientIds.has(cid));
-            });
-          });
+          !params.preview && incomingUserIdentities.size > 0 && existingTurns.some(turn => syntheticTurnSupersededByIdentities(turn, incomingUserIdentities));
         if (hasSupersededSyntheticTurn) {
+          const staleSet = new Set(staleNativeTurnIds);
           const incomingById = new Map(turnsToApply.map(t => [t.id, t]));
           const filteredExisting = existingTurns.filter(turn => {
-            if (!turn?.id?.startsWith("remote-confirmed-turn:")) return !incomingById.has(turn.id);
-            const matched = asArray<ThreadTurnItem>(turn.items).some(item => {
-              const cid =
-                typeof item?.clientId === "string"
-                  ? item.clientId
-                  : typeof (item as { readonly clientMessageId?: unknown } | undefined)?.clientMessageId === "string"
-                    ? (item as { readonly clientMessageId: string }).clientMessageId
-                    : "";
-              return Boolean(cid && incomingUserClientIds.has(cid));
-            });
-            return !matched;
+            if (staleSet.has(turn.id)) return false;
+            if (syntheticTurnSupersededByIdentities(turn, incomingUserIdentities)) return false;
+            return !incomingById.has(turn.id);
           });
-          const mergedTurns = [...filteredExisting, ...turnsToApply];
-          const orderedTurns = turnIds
-            ? [...mergedTurns].sort((a, b) => {
-                const ia = turnIds.indexOf(a.id);
-                const ib = turnIds.indexOf(b.id);
-                return (ia < 0 ? Number.MAX_SAFE_INTEGER : ia) - (ib < 0 ? Number.MAX_SAFE_INTEGER : ib);
-              })
-            : mergedTurns;
+          const orderedTurns = orderClaudeIncomingTurns([...filteredExisting, ...turnsToApply], turnIds);
           if (
             this.threadLiveStore.getState().ingestTurnsPatch(threadId, {
               mode: "replace",
               turns: orderedTurns,
               ...(turnIds ? { order: turnIds, touchFields: ["$session:claudeOrder"] } : {}),
+              ...sessionPlanPatch,
               fromLiveTail: true,
               metadataOnly: isMetadataOnly,
               updatedAt: this.now(),
@@ -1207,7 +1314,9 @@ class WorkspaceEventsBridgeImpl {
           this.threadLiveStore.getState().ingestTurnsPatch(threadId, {
             mode: "upsert",
             turns: turnsToApply,
+            ...(staleNativeTurnIds.length > 0 ? { removeTurnIds: staleNativeTurnIds } : {}),
             ...(!params.preview && turnIds ? { order: turnIds, touchFields: ["$session:claudeOrder"] } : {}),
+            ...sessionPlanPatch,
             ...(params.preview === true ? { touchTurns: [], touchItems: previewTouchItems } : {}),
             fromLiveTail: true,
             metadataOnly: isMetadataOnly,
@@ -1217,15 +1326,17 @@ class WorkspaceEventsBridgeImpl {
           touched.add("threadLive");
         }
       }
-      if (
-        !params.preview &&
-        turnsToApply.length > 0 &&
-        this.resolvePendingIfMatched(
-          threadId,
-          turnsToApply.flatMap(t => asArray<ThreadTurnItem>(t.items)),
-        )
-      )
-        touched.add("receipt");
+      if (!params.preview && turnsToApply.length > 0) {
+        this.acknowledgeOwnersNativeTurns(threadId, turnsToApply, touched, turnIds);
+        if (
+          this.resolvePendingIfMatched(
+            threadId,
+            turnsToApply.flatMap(t => asArray<ThreadTurnItem>(t.items)),
+          )
+        ) {
+          touched.add("receipt");
+        }
+      }
     }
     const refresh = !params.preview;
     if (refresh) this.options.onScheduleSidebarRefresh?.("claude/history/updated");
@@ -1572,6 +1683,185 @@ class WorkspaceEventsBridgeImpl {
     addTouched(touched, "receipt", "sidebar");
   }
 
+  private applyTurnLifecycleEvent(
+    method: "turn/started" | "turn/completed",
+    targetThreadId: string,
+    turnId: string,
+    turnObj: Record<string, unknown>,
+    params: Record<string, unknown>,
+    existingTurns: readonly ThreadTurnRecord[],
+    ctx: { readonly scope: string; readonly selectedId: string | null },
+    touched: Set<TouchedStoreName>,
+    upsertTurn: (
+      turn: ThreadTurnRecord,
+      compaction?: { readonly active: boolean; readonly completed: boolean; readonly turnId: string; readonly itemId: string; readonly updatedAt: number },
+      extra?: {
+        readonly sessionPlan?: readonly unknown[] | null;
+        readonly touchTurns?: readonly string[];
+        readonly touchFields?: readonly string[];
+        readonly touchItems?: readonly string[];
+        readonly syncState?: "live" | "stale";
+        readonly removeTurnIds?: readonly string[];
+      },
+    ) => void,
+  ): void {
+    if (isTurnEvictedByEdit(targetThreadId, { ...turnObj, id: turnId })) return;
+    const started = method === "turn/started";
+    if (started) {
+      // Codex App 的终态投影不能被迟到的同一轮 turn/started 复活；原生事件重放时保留完成结果。（LP-0035 / LP-0734 按 6072e9be6 恢复）
+      const liveOutcome = this.threadLiveStore.getState().byThreadId[targetThreadId]?.thread?.lastTurnOutcome as
+        | { readonly turnId?: string | null; readonly status?: string }
+        | null
+        | undefined;
+      const sidebarRows = [...(this.sessionStore.getState().sidebar?.threads ?? []), ...(this.sessionStore.getState().sidebar?.pinned ?? [])];
+      const sidebarOutcome = (
+        sidebarRows.find(item => item?.id === targetThreadId) as
+          | (SidebarThreadSummary & { readonly lastTurnOutcome?: { readonly turnId?: string | null; readonly status?: string } | null })
+          | undefined
+      )?.lastTurnOutcome;
+      const isTerminalOutcome = (outcome: { readonly turnId?: string | null; readonly status?: string } | null | undefined) =>
+        Boolean(outcome?.turnId === turnId && typeof outcome.status === "string" && ["completed", "failed", "interrupted"].includes(outcome.status));
+      if (isTerminalOutcome(liveOutcome) || isTerminalOutcome(sidebarOutcome)) {
+        return;
+      }
+      this.sidebarStore.getState().clearManualUnreadHold(targetThreadId, ctx.scope);
+      // 按 6072e9be6 恢复（LP-0286）：旧位置 assets/harness/features/conversation/events.js:633-634
+      this.options.onAbortIdleMessageEdit?.(targetThreadId, { reason: "会话已开始新轮次" });
+    }
+    const existing = existingTurns.find(entry => entry.id === turnId);
+    const rawTurnStatus = typeof turnObj.status === "string" ? turnObj.status : "";
+    // 用户要求（UI-023）：turn/completed 必须收敛为明确终态（completed / failed / interrupted），防止残留 inProgress 让会话结束后仍卡在执行中状态。
+    const terminalStatus = turnObj.error
+      ? "failed"
+      : rawTurnStatus === "failed" || rawTurnStatus === "interrupted" || rawTurnStatus === "completed"
+        ? rawTurnStatus
+        : "completed";
+    const nextStatus: ThreadStatusValue = started ? "inProgress" : (terminalStatus as ThreadStatusValue);
+    let mergedItems: readonly ThreadTurnItem[];
+    if (Array.isArray(turnObj.items)) {
+      const incomingItems = normalizeDisplayedTurnItems(turnObj.items) as ThreadTurnItem[];
+      if (incomingItems.length === 0 && existing?.items.length) {
+        // UI-024：Codex turn/started 与部分 turn/completed 常携带空 items: []，严禁用空数组覆盖已收到的 userMessage / 过程条目。
+        mergedItems = started
+          ? existing.items
+          : dedupAgyAskQuestionItemsOnCompleted(
+              existing.items.map(it => {
+                if (it?.pendingSteering !== true) return it;
+                const cleared = { ...it } as Record<string, unknown>;
+                delete cleared.pendingSteering;
+                return cleared as unknown as ThreadTurnItem;
+              }),
+            );
+      } else if (!started && existing?.items.length) {
+        // 按 6072e9be6 恢复（LP-0301）：旧位置 assets/harness/features/conversation/live-ingest.js:620
+        // turn/completed 合并携带项时透传 { fromTurnCompleted: true }，防止父轮结束快照回退已核对终态子代理卡片。
+        const prevById = new Map(existing.items.map(it => [it.id, it]));
+        const mutableItems = incomingItems.map(it =>
+          it?.id && prevById.has(it.id) ? (mergeItemProjection(prevById.get(it.id), it, { fromTurnCompleted: true }) as ThreadTurnItem) : it,
+        );
+        // 按 6072e9be6 恢复（LP-0069 / LP-0236）：旧位置 assets/harness/features/conversation/live-ingest.js:635-639
+        // Codex turn/completed 通过 reconcileConfirmedInputOrder 按有序原生快照纠正乱序/连续/逆序引导项位置，并清理同题 AGY fallback。
+        reconcileConfirmedInputOrder({ id: turnId, items: mutableItems }, incomingItems, targetThreadId);
+        mergedItems = dedupAgyAskQuestionItemsOnCompleted(mutableItems);
+      } else if (started && existing?.items.length) {
+        const prevById = new Map(existing.items.map(it => [it.id, it]));
+        const incomingIds = new Set(incomingItems.map(it => it.id));
+        const merged = incomingItems.map(it => (it?.id && prevById.has(it.id) ? (mergeItemProjection(prevById.get(it.id), it) as ThreadTurnItem) : it));
+        for (const prev of existing.items) {
+          if (prev?.id && incomingIds.has(prev.id)) continue;
+          if (prev?.type === "userMessage" && prev.pendingSteering !== true && !merged.some(it => it.type === "userMessage" && it.pendingSteering !== true)) {
+            merged.splice(0, 0, prev);
+          } else if (prev?.pendingSteering === true) {
+            merged.push(prev);
+          } else {
+            merged.splice(pendingSteeringInsertIndex(merged), 0, prev);
+          }
+        }
+        mergedItems = merged;
+      } else {
+        const mutableItems = [...incomingItems];
+        if (!started) reconcileConfirmedInputOrder({ id: turnId, items: mutableItems }, incomingItems, targetThreadId);
+        mergedItems = !started ? dedupAgyAskQuestionItemsOnCompleted(mutableItems) : mutableItems;
+      }
+    } else {
+      mergedItems = existing?.items ?? [];
+    }
+    const turnRecord: ThreadTurnRecord = {
+      ...(existing ?? { id: turnId, items: [] }),
+      ...(turnObj as Partial<ThreadTurnRecord>),
+      id: turnId,
+      status: nextStatus,
+      items: mergedItems,
+      ...(started && typeof params.startedAtMs === "number" ? { turnStartedAtMs: params.startedAtMs } : {}),
+      ...(!started && typeof params.completedAtMs === "number" ? { turnCompletedAtMs: params.completedAtMs } : {}),
+    };
+    // 按 6072e9be6 恢复（live-ingest.ts:700-708）：Codex 逐条编辑元数据（messageMetadata.editable）仅由 /api/read/history 下发，
+    // 本轮完成/停止后若用户消息缺失 messageMetadata，按需标 stale 以便紧随其后的终态轻量重读静默补齐。
+    const historyEditCap =
+      (this.threadLiveStore.getState().byThreadId[targetThreadId]?.thread?.capabilities as { readonly messageEditHistory?: boolean } | null | undefined)
+        ?.messageEditHistory === true;
+    const needsHistoryEditMetadata =
+      !started && historyEditCap && turnRecord.items.some(it => it?.type === "userMessage" && !(it as { readonly messageMetadata?: unknown }).messageMetadata);
+    const turnNativeIds = collectIncomingNativeUserIdentities([turnRecord]);
+    const supersededSyntheticIds =
+      turnNativeIds.size > 0 ? existingTurns.filter(t => t.id !== turnId && syntheticTurnSupersededByIdentities(t, turnNativeIds)).map(t => t.id) : [];
+    upsertTurn(turnRecord, undefined, {
+      ...(needsHistoryEditMetadata ? { syncState: "stale" as const } : {}),
+      ...(supersededSyntheticIds.length > 0 ? { removeTurnIds: supersededSyntheticIds } : {}),
+    });
+    this.acknowledgeOwnersNativeTurns(targetThreadId, [turnRecord], touched);
+    // 按 6072e9be6 恢复（UI-023 / events.js:689-698）：turn/started 与 turn/completed 携带 items 时均核销匹配的慢回执，避免轮次已结束仍滞留隐藏 sending 回执锁死下次发送。
+    this.resolvePendingIfMatched(targetThreadId, turnRecord.items);
+    if (!started) {
+      this.options.onCompactionLifecycle?.({ method }, { threadId: targetThreadId, turnId, turn: turnObj });
+    }
+    // 按 6072e9be6 恢复（LP-0024 / LP-0112 & UI-023 / live-ingest.js:647-662）：
+    // turn/started 与 turn/completed 同步清空残留 passiveActiveTurnId，防止 AGY 被动唤醒标记在轮次结束后悬留。
+    const isVisible = this.isVisibleThread(targetThreadId, ctx.selectedId);
+    const isDetached = this.threadLiveStore.getState().byThreadId[targetThreadId]?.windowMode === "detached";
+    const unread = !started && (isDetached || !isVisible || !(this.options.isFollowingMessages?.(targetThreadId) ?? true) || this.isHidden());
+    if (started) {
+      this.threadLiveStore.getState().ingestThreadMeta(targetThreadId, {
+        passiveActiveTurnId: null,
+        passiveStartedAtMs: null,
+        updatedAt: this.now(),
+      });
+      touched.add("threadLive");
+    } else {
+      this.threadLiveStore.getState().ingestThreadMeta(targetThreadId, {
+        hasUnreadTurn: unread,
+        passiveActiveTurnId: null,
+        passiveStartedAtMs: null,
+        updatedAt: this.now(),
+      });
+      touched.add("threadLive");
+    }
+    this.commitTurnActivity(targetThreadId, started ? { type: "active" } : nextStatus, started ? turnId : null, unread, touched, undefined, {
+      skipSidebarPatch: true,
+    });
+    this.options.onLiveTurnActivity?.(targetThreadId);
+    if (started) {
+      this.applySidebarStartedProjection(targetThreadId, { ...turnObj, id: turnId, status: turnObj.status ?? { type: "active" } }, touched);
+    } else {
+      this.applySidebarOutcomeProjection(
+        targetThreadId,
+        {
+          ...turnObj,
+          id: turnId,
+          status: nextStatus,
+          ...(typeof params.completedAtMs === "number" ? { completedAtMs: params.completedAtMs } : {}),
+        },
+        unread,
+        touched,
+      );
+    }
+    if (!started) {
+      if (!unread && !isDetached) this.options.onMarkVisibleThreadRead?.(targetThreadId);
+      this.options.onSideThreadUnreadChanged?.(targetThreadId, unread, "turn-completed");
+    }
+    return;
+  }
+
   private applyTurnProjection(
     method: string,
     targetThreadId: string,
@@ -1593,11 +1883,13 @@ class WorkspaceEventsBridgeImpl {
         readonly touchFields?: readonly string[];
         readonly touchItems?: readonly string[];
         readonly syncState?: "live" | "stale";
+        readonly removeTurnIds?: readonly string[];
       },
     ) => {
       this.threadLiveStore.getState().ingestTurnsPatch(targetThreadId, {
         mode: "upsert",
         turns: [turn],
+        ...(extra?.removeTurnIds?.length ? { removeTurnIds: extra.removeTurnIds } : {}),
         ...(compaction ? { compaction } : {}),
         ...(extra?.sessionPlan !== undefined ? { sessionPlan: extra.sessionPlan } : {}),
         ...(extra?.touchTurns !== undefined ? { touchTurns: extra.touchTurns } : {}),
@@ -1610,154 +1902,7 @@ class WorkspaceEventsBridgeImpl {
       touched.add("threadLive");
     };
     if (method === "turn/started" || method === "turn/completed") {
-      const started = method === "turn/started";
-      if (started) {
-        // Codex App 的终态投影不能被迟到的同一轮 turn/started 复活；原生事件重放时保留完成结果。（LP-0035 / LP-0734 按 6072e9be6 恢复）
-        const liveOutcome = this.threadLiveStore.getState().byThreadId[targetThreadId]?.thread?.lastTurnOutcome as
-          | { readonly turnId?: string | null; readonly status?: string }
-          | null
-          | undefined;
-        const sidebarRows = [...(this.sessionStore.getState().sidebar?.threads ?? []), ...(this.sessionStore.getState().sidebar?.pinned ?? [])];
-        const sidebarOutcome = (
-          sidebarRows.find(item => item?.id === targetThreadId) as
-            | (SidebarThreadSummary & { readonly lastTurnOutcome?: { readonly turnId?: string | null; readonly status?: string } | null })
-            | undefined
-        )?.lastTurnOutcome;
-        const isTerminalOutcome = (outcome: { readonly turnId?: string | null; readonly status?: string } | null | undefined) =>
-          Boolean(outcome?.turnId === turnId && typeof outcome.status === "string" && ["completed", "failed", "interrupted"].includes(outcome.status));
-        if (isTerminalOutcome(liveOutcome) || isTerminalOutcome(sidebarOutcome)) {
-          return;
-        }
-        this.sidebarStore.getState().clearManualUnreadHold(targetThreadId, ctx.scope);
-        // 按 6072e9be6 恢复（LP-0286）：旧位置 assets/harness/features/conversation/events.js:633-634
-        this.options.onAbortIdleMessageEdit?.(targetThreadId, { reason: "会话已开始新轮次" });
-      }
-      const existing = existingTurns.find(entry => entry.id === turnId);
-      const rawTurnStatus = typeof turnObj.status === "string" ? turnObj.status : "";
-      // 用户要求（UI-023）：turn/completed 必须收敛为明确终态（completed / failed / interrupted），防止残留 inProgress 让会话结束后仍卡在执行中状态。
-      const terminalStatus = turnObj.error
-        ? "failed"
-        : rawTurnStatus === "failed" || rawTurnStatus === "interrupted" || rawTurnStatus === "completed"
-          ? rawTurnStatus
-          : "completed";
-      const nextStatus: ThreadStatusValue = started ? "inProgress" : (terminalStatus as ThreadStatusValue);
-      let mergedItems: readonly ThreadTurnItem[];
-      if (Array.isArray(turnObj.items)) {
-        const incomingItems = normalizeDisplayedTurnItems(turnObj.items) as ThreadTurnItem[];
-        if (incomingItems.length === 0 && existing?.items.length) {
-          // UI-024：Codex turn/started 与部分 turn/completed 常携带空 items: []，严禁用空数组覆盖已收到的 userMessage / 过程条目。
-          mergedItems = started
-            ? existing.items
-            : dedupAgyAskQuestionItemsOnCompleted(
-                existing.items.map(it => {
-                  if (it?.pendingSteering !== true) return it;
-                  const cleared = { ...it } as Record<string, unknown>;
-                  delete cleared.pendingSteering;
-                  return cleared as unknown as ThreadTurnItem;
-                }),
-              );
-        } else if (!started && existing?.items.length) {
-          // 按 6072e9be6 恢复（LP-0301）：旧位置 assets/harness/features/conversation/live-ingest.js:620
-          // turn/completed 合并携带项时透传 { fromTurnCompleted: true }，防止父轮结束快照回退已核对终态子代理卡片。
-          const prevById = new Map(existing.items.map(it => [it.id, it]));
-          const mutableItems = incomingItems.map(it =>
-            it?.id && prevById.has(it.id) ? (mergeItemProjection(prevById.get(it.id), it, { fromTurnCompleted: true }) as ThreadTurnItem) : it,
-          );
-          // 按 6072e9be6 恢复（LP-0069 / LP-0236）：旧位置 assets/harness/features/conversation/live-ingest.js:635-639
-          // Codex turn/completed 通过 reconcileConfirmedInputOrder 按有序原生快照纠正乱序/连续/逆序引导项位置，并清理同题 AGY fallback。
-          reconcileConfirmedInputOrder({ id: turnId, items: mutableItems }, incomingItems, targetThreadId);
-          mergedItems = dedupAgyAskQuestionItemsOnCompleted(mutableItems);
-        } else if (started && existing?.items.length) {
-          const prevById = new Map(existing.items.map(it => [it.id, it]));
-          const incomingIds = new Set(incomingItems.map(it => it.id));
-          const merged = incomingItems.map(it => (it?.id && prevById.has(it.id) ? (mergeItemProjection(prevById.get(it.id), it) as ThreadTurnItem) : it));
-          for (const prev of existing.items) {
-            if (prev?.id && incomingIds.has(prev.id)) continue;
-            if (prev?.type === "userMessage" && prev.pendingSteering !== true && !merged.some(it => it.type === "userMessage" && it.pendingSteering !== true)) {
-              merged.splice(0, 0, prev);
-            } else if (prev?.pendingSteering === true) {
-              merged.push(prev);
-            } else {
-              merged.splice(pendingSteeringInsertIndex(merged), 0, prev);
-            }
-          }
-          mergedItems = merged;
-        } else {
-          const mutableItems = [...incomingItems];
-          if (!started) reconcileConfirmedInputOrder({ id: turnId, items: mutableItems }, incomingItems, targetThreadId);
-          mergedItems = !started ? dedupAgyAskQuestionItemsOnCompleted(mutableItems) : mutableItems;
-        }
-      } else {
-        mergedItems = existing?.items ?? [];
-      }
-      const turnRecord: ThreadTurnRecord = {
-        ...(existing ?? { id: turnId, items: [] }),
-        ...(turnObj as Partial<ThreadTurnRecord>),
-        id: turnId,
-        status: nextStatus,
-        items: mergedItems,
-        ...(started && typeof params.startedAtMs === "number" ? { turnStartedAtMs: params.startedAtMs } : {}),
-        ...(!started && typeof params.completedAtMs === "number" ? { turnCompletedAtMs: params.completedAtMs } : {}),
-      };
-      // 按 6072e9be6 恢复（live-ingest.ts:700-708）：Codex 逐条编辑元数据（messageMetadata.editable）仅由 /api/read/history 下发，
-      // 本轮完成/停止后若用户消息缺失 messageMetadata，按需标 stale 以便紧随其后的终态轻量重读静默补齐。
-      const historyEditCap =
-        (this.threadLiveStore.getState().byThreadId[targetThreadId]?.thread?.capabilities as { readonly messageEditHistory?: boolean } | null | undefined)
-          ?.messageEditHistory === true;
-      const needsHistoryEditMetadata =
-        !started &&
-        historyEditCap &&
-        turnRecord.items.some(it => it?.type === "userMessage" && !(it as { readonly messageMetadata?: unknown }).messageMetadata);
-      upsertTurn(turnRecord, undefined, needsHistoryEditMetadata ? { syncState: "stale" } : undefined);
-      // 按 6072e9be6 恢复（UI-023 / events.js:689-698）：turn/started 与 turn/completed 携带 items 时均核销匹配的慢回执，避免轮次已结束仍滞留隐藏 sending 回执锁死下次发送。
-      this.resolvePendingIfMatched(targetThreadId, turnRecord.items);
-      if (!started) {
-        this.options.onCompactionLifecycle?.({ method }, { threadId: targetThreadId, turnId, turn: turnObj });
-      }
-      // 按 6072e9be6 恢复（LP-0024 / LP-0112 & UI-023 / live-ingest.js:647-662）：
-      // turn/started 与 turn/completed 同步清空残留 passiveActiveTurnId，防止 AGY 被动唤醒标记在轮次结束后悬留。
-      const isVisible = this.isVisibleThread(targetThreadId, ctx.selectedId);
-      const isDetached = this.threadLiveStore.getState().byThreadId[targetThreadId]?.windowMode === "detached";
-      const unread = !started && (isDetached || !isVisible || !(this.options.isFollowingMessages?.(targetThreadId) ?? true) || this.isHidden());
-      if (started) {
-        this.threadLiveStore.getState().ingestThreadMeta(targetThreadId, {
-          passiveActiveTurnId: null,
-          passiveStartedAtMs: null,
-          updatedAt: this.now(),
-        });
-        touched.add("threadLive");
-      } else {
-        this.threadLiveStore.getState().ingestThreadMeta(targetThreadId, {
-          hasUnreadTurn: unread,
-          passiveActiveTurnId: null,
-          passiveStartedAtMs: null,
-          updatedAt: this.now(),
-        });
-        touched.add("threadLive");
-      }
-      this.commitTurnActivity(targetThreadId, started ? { type: "active" } : nextStatus, started ? turnId : null, unread, touched, undefined, {
-        skipSidebarPatch: true,
-      });
-      this.options.onLiveTurnActivity?.(targetThreadId);
-      if (started) {
-        this.applySidebarStartedProjection(targetThreadId, { ...turnObj, id: turnId, status: turnObj.status ?? { type: "active" } }, touched);
-      } else {
-        this.applySidebarOutcomeProjection(
-          targetThreadId,
-          {
-            ...turnObj,
-            id: turnId,
-            status: nextStatus,
-            ...(typeof params.completedAtMs === "number" ? { completedAtMs: params.completedAtMs } : {}),
-          },
-          unread,
-          touched,
-        );
-      }
-      if (!started) {
-        if (!unread && !isDetached) this.options.onMarkVisibleThreadRead?.(targetThreadId);
-        this.options.onSideThreadUnreadChanged?.(targetThreadId, unread, "turn-completed");
-      }
+      this.applyTurnLifecycleEvent(method, targetThreadId, turnId, turnObj, params, existingTurns, ctx, touched, upsertTurn);
       return;
     }
     if ((method === "item/started" || method === "item/updated" || method === "item/completed") && params.item && typeof params.item === "object") {
@@ -1783,7 +1928,19 @@ class WorkspaceEventsBridgeImpl {
               return;
             }
             const nowMs = this.now();
-            const preserved = existingTurns.slice(0, cutIndex).filter(t => t.id !== turnId);
+            const currentSlice = this.threadLiveStore.getState().byThreadId[targetThreadId];
+            const evictedSlice = existingTurns.slice(cutIndex);
+            recordEvictedEditTurns(targetThreadId, evictedSlice, turnId);
+            this.purgeOwnersEvictedBranch(
+              targetThreadId,
+              evictedSlice,
+              [activeEdit.turnId, activeEdit.messageId],
+              cutIndex === 0 && !currentSlice?.hasOlder,
+              touched,
+            );
+            const evictedIdSet = new Set(evictedSlice.map(t => t.id).filter(id => id !== turnId));
+            const prunedOrder = currentSlice?.order ? currentSlice.order.filter(oid => !evictedIdSet.has(oid)) : undefined;
+            const preserved = existingTurns.slice(0, cutIndex).filter(t => t.id !== turnId && !isVirtualSentTurn(t));
             const rebuiltTurn: ThreadTurnRecord = {
               id: turnId,
               status: "inProgress",
@@ -1793,9 +1950,11 @@ class WorkspaceEventsBridgeImpl {
             this.threadLiveStore.getState().ingestTurnsPatch(targetThreadId, {
               mode: "replace",
               turns: [...preserved, rebuiltTurn],
+              ...(prunedOrder ? { order: prunedOrder } : {}),
               fromLiveTail: true,
               updatedAt: nowMs,
             });
+            this.acknowledgeOwnersNativeTurns(targetThreadId, [rebuiltTurn], touched, prunedOrder);
             this.threadLiveStore.getState().ingestThreadMeta(targetThreadId, {
               status: { type: "active" },
               lastTurnOutcome: null,
@@ -1813,6 +1972,7 @@ class WorkspaceEventsBridgeImpl {
           }
         }
       }
+      if (isTurnEvictedByEdit(targetThreadId, { id: turnId, items: [incoming] })) return;
       if (method === "item/started" && incoming.type === "contextCompaction") {
         // 按 6072e9be6 恢复（LP-0286）：旧位置 assets/harness/features/conversation/events.js:740-741
         this.options.onAbortIdleMessageEdit?.(targetThreadId, { reason: "会话正在压缩上下文" });
@@ -1834,10 +1994,17 @@ class WorkspaceEventsBridgeImpl {
       // 防止先发起的 Claude HTTP 完整历史读取被整轮旧正文挡掉。
       if (updatedTurn) {
         const isExistingTurn = existingTurns.some(t => t.id === turnId);
+        const itemNativeIds = incoming.type === "userMessage" ? collectIncomingNativeUserIdentities([updatedTurn]) : new Set<string>();
+        const supersededSyntheticIds =
+          itemNativeIds.size > 0 ? existingTurns.filter(t => t.id !== turnId && syntheticTurnSupersededByIdentities(t, itemNativeIds)).map(t => t.id) : [];
         upsertTurn(updatedTurn, compaction, {
           ...(isExistingTurn ? { touchTurns: [] } : {}),
           ...(incoming.id ? { touchItems: [`${turnId}:${incoming.id}`] } : {}),
+          ...(supersededSyntheticIds.length > 0 ? { removeTurnIds: supersededSyntheticIds } : {}),
         });
+        if (incoming.type === "userMessage") {
+          this.acknowledgeOwnersNativeTurns(targetThreadId, [updatedTurn], touched);
+        }
       }
       if (incoming.type === "contextCompaction" && (method === "item/started" || method === "item/completed")) {
         this.options.onCompactionLifecycle?.({ method }, { threadId: targetThreadId, turnId, item: incoming });
@@ -1914,6 +2081,7 @@ class WorkspaceEventsBridgeImpl {
     // 对齐原样迁移真源 protocol/conversation/live-ingest.ts:163：覆盖所有小写 /delta（item/agentMessage/delta、item/plan/delta 等）
     // 与大驼峰 *Delta 增量事件，以及 summaryPartAdded / patchUpdated。
     if (params.itemId && (params.delta != null || method === "item/reasoning/summaryPartAdded" || method === "item/fileChange/patchUpdated")) {
+      if (isTurnIdEvictedByEdit(targetThreadId, turnId)) return;
       const updated = applyItemDeltaToTurns(existingTurns, turnId, method, params);
       if (updated) {
         // 按 6072e9be6 恢复（LP-0580）：仅当流式缓释器已绑定 rAF 投影监听时，才同步驱动 stream-pacer 缓释并发布首拍长度，

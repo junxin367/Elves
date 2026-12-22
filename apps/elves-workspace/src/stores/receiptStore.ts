@@ -12,6 +12,7 @@ import { mcpToolApprovalPresentation, replaceApprovalRequests, requestsSnapshotI
 import { claudeGiveUpDelayMs, pendingFeedbackReady } from "../protocol/composer/send-state";
 import { evaluateSendSubmissionPolicy } from "../protocol/composer/session-send-rules";
 import { acceptedSendItem } from "../protocol/conversation/pending-state";
+import { resetMessageEditProtocolState } from "../protocol/messages/message-edit";
 import { receiptById, removeReceipt } from "../protocol/conversation/receipt-registry";
 import { session as protocolSession, setSession as setProtocolSession } from "../protocol/core/state";
 import { confirmSendDisplay, sentMessageDisplays, sentMessageIdentities, withSentMessageDisplays } from "../protocol/queue/sent-display";
@@ -240,6 +241,8 @@ export interface ReconcileConfirmedMessagesOptions {
   readonly explicitRemovalIds?: ReadonlyArray<string> | ReadonlySet<string>;
   /** 后端权威全量轮次顺序（AGY / Claude）：已被原生接替且滚出窗口的旧轮不再孤立补插提问（对齐 AGY-010） */
   readonly knownTurnIds?: ReadonlyArray<string> | ReadonlySet<string> | null;
+  /** 当前窗口是否存在尚未加载的更早历史轮次（用于无全量 knownTurnIds 的分页后端识别已滑出窗口上方的旧已接替轮次） */
+  readonly hasOlder?: boolean;
   /** 按 6072e9be6 恢复（LP-0065）：按目标会话隔离已确认展示池，切到其他会话时不串显原会话引导正文 */
   readonly threadId?: string | null;
 }
@@ -250,6 +253,8 @@ export interface ReconcileConfirmedMessagesResult {
   readonly preservedClientMessageIds: readonly string[];
   readonly rejectedUnconfirmedIds: readonly string[];
   readonly removedIds: readonly string[];
+  readonly updatedRecords?: readonly ConfirmedMessageRecord[];
+  readonly recordsChanged?: boolean;
 }
 
 export interface IngestRequestsOptions {
@@ -355,6 +360,21 @@ export interface ReceiptStoreState {
   readonly resolveRequest: (ownerKey: ReceiptOwnerKey, requestId: string | number, options?: ResolveRequestOptions) => boolean;
   readonly recordConfirmedMessage: (ownerKey: ReceiptOwnerKey, record: ConfirmedMessageRecord, authEpoch?: number) => boolean;
   readonly removeConfirmedMessages: (ownerKey: ReceiptOwnerKey, ids: ReadonlyArray<string>) => number;
+  readonly removeConfirmedMessagesForBranch: (
+    ownerKey: ReceiptOwnerKey,
+    options: {
+      readonly threadId: string;
+      readonly evictedTurnIds?: ReadonlyArray<string>;
+      readonly messageIdentities?: ReadonlyArray<string>;
+      readonly clearAllForThread?: boolean;
+    },
+  ) => number;
+  readonly acknowledgeNativeTurns: (
+    ownerKey: ReceiptOwnerKey,
+    incomingTurns: readonly ThreadTurnRecord[],
+    options?: ReconcileConfirmedMessagesOptions,
+  ) => boolean;
+  readonly settleConfirmedMessages: (ownerKey: ReceiptOwnerKey, threadId?: string | null) => number;
   readonly reconcileOwnerTurns: (
     ownerKey: ReceiptOwnerKey,
     incomingTurns: readonly ThreadTurnRecord[],
@@ -732,6 +752,7 @@ export function reconcileConfirmedMessages(
   }
 
   let displayedTurns: ThreadTurnRecord[];
+  const matchedUpdatesByClientId = new Map<string, ConfirmedMessageRecord>();
   const trackedEntries: Array<{
     readonly record: ConfirmedMessageRecord;
     readonly entry: any;
@@ -785,7 +806,10 @@ export function reconcileConfirmedMessages(
       trackedEntries.push({ record, entry, initialNativeMarker });
     }
 
-    displayedTurns = withSentMessageDisplays(cleanedTurns, targetThreadId, knownTurnIds ? { knownTurnIds } : {}) as ThreadTurnRecord[];
+    displayedTurns = withSentMessageDisplays(cleanedTurns, targetThreadId, {
+      ...(knownTurnIds ? { knownTurnIds } : {}),
+      ...(options.hasOlder === true ? { hasOlder: true } : {}),
+    }) as ThreadTurnRecord[];
 
     const displayedItemSet = new Set<unknown>();
     const displayedItems: ThreadTurnItem[] = [];
@@ -801,6 +825,38 @@ export function reconcileConfirmedMessages(
         (entry.nativeItem && entry.nativeItem !== initialNativeMarker) || Boolean(acceptedSendItem(displayedItems, record.clientMessageId));
       if (matchedByProtocol) {
         matchedClientMessageIds.push(record.clientMessageId);
+        const nextTurnId =
+          typeof entry.turnId === "string" && entry.turnId && !entry.turnId.startsWith("remote-confirmed-turn:") ? entry.turnId : (record.turnId ?? null);
+        const rawNativeId =
+          typeof (entry.nativeItem as { readonly id?: unknown } | null)?.id === "string" ? (entry.nativeItem as { readonly id: string }).id : null;
+        const nextNativeId = rawNativeId && !rawNativeId.startsWith("remote-confirmed-input:") ? rawNativeId : (record.nativeId ?? null);
+        const nextPrevTurnId = entry.previousTurnId !== undefined ? entry.previousTurnId : record.previousTurnId;
+        const nextNextTurnId = entry.nextTurnId !== undefined ? entry.nextTurnId : record.nextTurnId;
+        const nextNextItemId = entry.nextItemId !== undefined ? entry.nextItemId : record.nextItemId;
+        const nextTurnIndex = typeof entry.index === "number" && entry.index >= 0 ? entry.index : record.turnIndex;
+        const nextItemIndex = typeof entry.itemIndex === "number" && entry.itemIndex >= 0 ? entry.itemIndex : record.itemIndex;
+        if (
+          record.nativeMatched !== true ||
+          nextTurnId !== (record.turnId ?? null) ||
+          nextNativeId !== (record.nativeId ?? null) ||
+          nextPrevTurnId !== record.previousTurnId ||
+          nextNextTurnId !== record.nextTurnId ||
+          nextNextItemId !== record.nextItemId ||
+          nextTurnIndex !== record.turnIndex ||
+          nextItemIndex !== record.itemIndex
+        ) {
+          matchedUpdatesByClientId.set(record.clientMessageId, {
+            ...record,
+            nativeMatched: true,
+            turnId: nextTurnId,
+            nativeId: nextNativeId,
+            previousTurnId: nextPrevTurnId,
+            nextTurnId: nextNextTurnId,
+            nextItemId: nextNextItemId,
+            turnIndex: nextTurnIndex,
+            itemIndex: nextItemIndex,
+          });
+        }
       } else if (entry.item && displayedItemSet.has(entry.item)) {
         preservedClientMessageIds.push(record.clientMessageId);
       }
@@ -834,12 +890,36 @@ export function reconcileConfirmedMessages(
     }
   }
 
+  let recordsChanged = false;
+  let updatedRecords: readonly ConfirmedMessageRecord[] = confirmed;
+  if (matchedUpdatesByClientId.size > 0 || removalSet.size > 0) {
+    const nextList: ConfirmedMessageRecord[] = [];
+    for (const record of confirmed) {
+      if (removalSet.size > 0 && collectConfirmedRecordIdentities(record).some(id => removalSet.has(id))) {
+        recordsChanged = true;
+        continue;
+      }
+      const patched = matchedUpdatesByClientId.get(record.clientMessageId);
+      if (patched) {
+        recordsChanged = true;
+        nextList.push(patched);
+      } else {
+        nextList.push(record);
+      }
+    }
+    if (recordsChanged) {
+      updatedRecords = nextList.length > 0 ? nextList : EMPTY_CONFIRMED_MESSAGES;
+    }
+  }
+
   return {
     turns: displayedTurns,
     matchedClientMessageIds,
     preservedClientMessageIds,
     rejectedUnconfirmedIds,
     removedIds,
+    updatedRecords,
+    recordsChanged,
   };
 }
 
@@ -2253,13 +2333,27 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
         if (!isConfirmedRecordAllowedInTranscript(record)) return false;
 
         const base = getOrCreateOwner(ownerKey);
-        const index = base.confirmedMessages.findIndex(item => item.clientMessageId === record.clientMessageId);
+        const incomingIdentities = new Set(collectConfirmedRecordIdentities(record));
+        const index = base.confirmedMessages.findIndex(item => {
+          if (item.clientMessageId === record.clientMessageId) return true;
+          if (record.threadId && item.threadId && item.threadId !== record.threadId) return false;
+          return collectConfirmedRecordIdentities(item).some(id => incomingIdentities.has(id));
+        });
+        const existingRecord = index >= 0 ? base.confirmedMessages[index] : undefined;
         const nextOrder =
           typeof record.confirmationOrder === "number"
             ? record.confirmationOrder
-            : base.confirmedMessages.reduce((max, item) => Math.max(max, item.confirmationOrder ?? 0), 0) + 1;
+            : typeof existingRecord?.confirmationOrder === "number"
+              ? existingRecord.confirmationOrder
+              : base.confirmedMessages.reduce((max, item) => Math.max(max, item.confirmationOrder ?? 0), 0) + 1;
         const normalized: ConfirmedMessageRecord = {
+          ...(existingRecord ?? {}),
           ...record,
+          clientMessageId: existingRecord?.clientMessageId || record.clientMessageId,
+          turnId: record.turnId ?? existingRecord?.turnId ?? null,
+          messageId: record.messageId ?? existingRecord?.messageId ?? null,
+          nativeId: record.nativeId ?? existingRecord?.nativeId ?? null,
+          text: record.text !== undefined ? record.text : existingRecord?.text,
           confirmationOrder: nextOrder,
           confirmed: true,
         };
@@ -2291,10 +2385,82 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
         return removedCount;
       },
 
+      removeConfirmedMessagesForBranch: (rawOwnerKey, branchOpts) => {
+        const ownerKey = normalizeReceiptOwnerKey(rawOwnerKey);
+        const targetThreadId = typeof branchOpts?.threadId === "string" ? branchOpts.threadId.trim() : "";
+        if (!ownerKey || !targetThreadId) return 0;
+        const existing = get().owners[ownerKey];
+        if (!existing || existing.confirmedMessages.length === 0) return 0;
+        const evictedTurnSet = toNormalizedIdSet(branchOpts.evictedTurnIds);
+        const msgIdSet = toNormalizedIdSet(branchOpts.messageIdentities);
+        const clearAll = branchOpts.clearAllForThread === true;
+        const remaining = existing.confirmedMessages.filter(record => {
+          const sameThread = !record.threadId || record.threadId === targetThreadId;
+          if (!sameThread) return true;
+          if (clearAll && record.threadId === targetThreadId) return false;
+          if (record.turnId && evictedTurnSet.has(record.turnId)) return false;
+          if (record.previousTurnId && evictedTurnSet.has(record.previousTurnId)) return false;
+          if (msgIdSet.size > 0 && collectConfirmedRecordIdentities(record).some(id => msgIdSet.has(id))) return false;
+          return true;
+        });
+        const removedCount = existing.confirmedMessages.length - remaining.length;
+        if (removedCount === 0) return 0;
+        commitOwner(ownerKey, {
+          ...existing,
+          confirmedMessages: remaining.length > 0 ? remaining : EMPTY_CONFIRMED_MESSAGES,
+        });
+        return removedCount;
+      },
+
+      acknowledgeNativeTurns: (rawOwnerKey, incomingTurns, reconcileOptions = {}) => {
+        const ownerKey = normalizeReceiptOwnerKey(rawOwnerKey);
+        if (!ownerKey || !Array.isArray(incomingTurns) || incomingTurns.length === 0) return false;
+        const existing = get().owners[ownerKey];
+        if (!existing || existing.confirmedMessages.length === 0) return false;
+        const result = reconcileConfirmedMessages(existing.confirmedMessages, incomingTurns, reconcileOptions);
+        if (!result.recordsChanged || !result.updatedRecords) return false;
+        commitOwner(ownerKey, {
+          ...existing,
+          confirmedMessages: result.updatedRecords,
+        });
+        return true;
+      },
+
+      settleConfirmedMessages: (rawOwnerKey, threadId = null) => {
+        const ownerKey = normalizeReceiptOwnerKey(rawOwnerKey);
+        if (!ownerKey) return 0;
+        const existing = get().owners[ownerKey];
+        if (!existing || existing.confirmedMessages.length === 0) return 0;
+        const targetThreadId = typeof threadId === "string" && threadId.trim() ? threadId.trim() : null;
+        let settledCount = 0;
+        const nextList = existing.confirmedMessages.map(record => {
+          if (targetThreadId && record.threadId && record.threadId !== targetThreadId) return record;
+          if (record.nativeMatched === true && record.settled !== true) {
+            settledCount += 1;
+            return { ...record, settled: true };
+          }
+          return record;
+        });
+        if (settledCount === 0) return 0;
+        commitOwner(ownerKey, {
+          ...existing,
+          confirmedMessages: nextList,
+        });
+        return settledCount;
+      },
+
       reconcileOwnerTurns: (rawOwnerKey, incomingTurns, reconcileOptions = {}) => {
         const ownerKey = normalizeReceiptOwnerKey(rawOwnerKey);
-        const confirmed = ownerKey ? (get().owners[ownerKey]?.confirmedMessages ?? EMPTY_CONFIRMED_MESSAGES) : EMPTY_CONFIRMED_MESSAGES;
-        return reconcileConfirmedMessages(confirmed, incomingTurns, reconcileOptions);
+        const existing = ownerKey ? get().owners[ownerKey] : undefined;
+        const confirmed = existing?.confirmedMessages ?? EMPTY_CONFIRMED_MESSAGES;
+        const result = reconcileConfirmedMessages(confirmed, incomingTurns, reconcileOptions);
+        if (ownerKey && existing && result.recordsChanged && result.updatedRecords) {
+          commitOwner(ownerKey, {
+            ...existing,
+            confirmedMessages: result.updatedRecords,
+          });
+        }
+        return result;
       },
 
       resolveSendDisposition: (rawOwnerKey, input) => {
@@ -2331,6 +2497,7 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
       },
 
       resetForAuthChange: nextAuthEpoch => {
+        resetMessageEditProtocolState();
         // 更换授权/登出时彻底清空所有面板的 pending、activities、deferredErrors、approvals、questions 与 confirmedMessages，
         // 同时推进单调 authEpoch 阻断旧授权下仍在途的异步响应回灌。
         const currentEpoch = get().authEpoch;

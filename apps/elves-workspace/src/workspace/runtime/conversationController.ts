@@ -34,16 +34,23 @@ import { transcriptCache } from "../../protocol/core/stores";
 import { randomId } from "../../protocol/core/util";
 import { notice, confirmAction as protocolConfirmAction, syncNoticeOwner } from "../../protocol/ui/host-hooks";
 import {
+  collectEvictedBranchIdentities,
   editingMessage,
+  getEditCutRevision,
+  getEvictedEditTurnsMap,
   isLocalMessageEditInFlight,
   isMessageEditApplied,
+  isTurnEvictedByEdit,
+  isTurnIdEvictedByEdit,
   markMessageEditApplied,
   noteLocalEditReverted,
   noteLocalMessageEditFailed,
   noteLocalMessageEditStarted,
+  recordEvictedEditTurns,
   setEditingMessage,
   settleLocalEditRevertAfterApply,
 } from "../../protocol/messages/message-edit";
+import { sentMessageIdentities } from "../../protocol/queue/sent-display";
 import { antigravityThreadId, claudeThreadId, normalizeRelatedView, privateInputScope } from "../../protocol/session/capabilities";
 import {
   applyRelatedThreadMetadata,
@@ -625,9 +632,10 @@ export function resolvePreservedEarlierLiveTurns(input: ResolvePreservedEarlierL
     if (pageTurnIds.has(turn.id) || appendedIds.has(turn.id)) return false;
     if (isVirtualSentTurn(turn) || legacySentDisplayTurn(turn)) return false;
     if ((turn as { readonly remoteConfirmedDisplay?: boolean }).remoteConfirmedDisplay === true || turn.id.startsWith("remote-sent:")) return false;
-    if (input.threadEvicted && typeof input.editCutRevAtStart === "number") {
-      const evictedRev = input.threadEvicted.get(turn.id);
-      if (evictedRev !== undefined && input.editCutRevAtStart < evictedRev) return false;
+    if (input.threadEvicted) {
+      if (input.threadEvicted.has(turn.id)) return false;
+      const nativeUid = typeof turn._nativeUserId === "string" ? turn._nativeUserId.trim() : "";
+      if (nativeUid && input.threadEvicted.has(nativeUid)) return false;
     }
     if (authoritativeSet && !authoritativeSet.has(turn.id)) return false;
     return true;
@@ -1126,21 +1134,21 @@ export function mergeHistoryItemsWithLive(
       const itemKey = `${serverTurn.id}:${live.id}`;
       const keepLiveNewer = elevatedItemKeys?.has(itemKey) === true;
       const liveTouched = touchedItems ? touchedItems.has(itemKey) : false;
-      const liveClientId =
-        typeof (live as { readonly clientId?: unknown }).clientId === "string"
-          ? (live as { readonly clientId: string }).clientId
-          : typeof (live as { readonly clientMessageId?: unknown }).clientMessageId === "string"
-            ? (live as { readonly clientMessageId: string }).clientMessageId
-            : null;
+      const liveIdentities = new Set<string>();
+      for (const id of sentMessageIdentities(live) as string[]) {
+        if (typeof id === "string" && id.trim()) liveIdentities.add(id.trim());
+      }
+      for (const extra of [live.clientId, live.clientMessageId, live.serverUserMessageId, live.nativeId]) {
+        if (typeof extra === "string" && extra.trim()) liveIdentities.add(extra.trim());
+      }
       const hasMatchedNativeUser = Boolean(
         live.remoteConfirmedInput === true &&
-          liveClientId &&
-          mergedItems.some(
-            entry =>
-              entry.type === "userMessage" &&
-              ((entry as { readonly clientId?: unknown }).clientId === liveClientId ||
-                (entry as { readonly clientMessageId?: unknown }).clientMessageId === liveClientId),
-          ),
+          liveIdentities.size > 0 &&
+          mergedItems.some(entry => {
+            if (entry.type !== "userMessage") return false;
+            const entryIds = [...(sentMessageIdentities(entry) as string[]), entry.clientId, entry.clientMessageId, entry.serverUserMessageId, entry.nativeId];
+            return entryIds.some(id => typeof id === "string" && id.trim().length > 0 && liveIdentities.has(id.trim()));
+          }),
       );
       const keepConfirmedProjection = live.remoteConfirmedInput === true && !hasMatchedNativeUser;
       if (!keepConfirmedProjection && !keepLiveNewer && !((streaming || liveTurnCompleted) && (liveTouched || live.status === "inProgress"))) continue;
@@ -1399,8 +1407,6 @@ class ConversationControllerRuntime {
   private readonly mediaReadListeners = new Set<() => void>();
   private followMessagesState = true;
   private readonly activeReadSuppressionTokens = new Map<string, { readonly storeToken: number; readonly protoToken: unknown }>();
-  private editCutRevision = 0;
-  private readonly evictedEditTurns = new Map<string, Map<string, number>>();
   private readonly pendingTranscriptPersists = new Map<string, { readonly threadId: string; timer: unknown; readonly run: () => void }>();
   private readonly onFailedRecoverySavedFn: ((record: FailedInputRecoveryRecord) => void) | null;
   private readonly persistTranscriptSnapshotFn: ((threadId: string, snapshot: Record<string, unknown>) => void) | null;
@@ -1629,6 +1635,7 @@ class ConversationControllerRuntime {
           {
             thread: existingSlice.thread,
             turns: [],
+            order: null,
             sessionPlan: null,
             transcriptEvents: [],
             savedView: null,
@@ -1644,6 +1651,7 @@ class ConversationControllerRuntime {
         live.ingestTurnsPatch(targetId, {
           mode: "replace",
           turns: [],
+          order: null,
           transcriptEvents: [],
           sessionPlan: null,
           savedView: null,
@@ -2222,15 +2230,9 @@ class ConversationControllerRuntime {
     const rawTurnsData = Array.isArray(resp.data) ? [...resp.data].reverse() : [];
     // 按 6072e9be6 恢复（LP-0293）：旧位置 assets/harness/features/messages/message-edit.js:493-496 & 17-history-edit-handoff.case.mjs:1855-1869；
     // 过滤编辑确认之前发起的迟到历史读取带回的已回退旧轮次，阻止旧分支复活。
-    const threadEvicted = this.evictedEditTurns.get(threadId);
     const editCutRevAtStart = reconcileBaseline?.editCutRevAtStart;
-    const turnsData =
-      threadEvicted && typeof editCutRevAtStart === "number"
-        ? rawTurnsData.filter(turn => {
-            const evictedRev = turn?.id ? threadEvicted.get(turn.id) : undefined;
-            return evictedRev === undefined || editCutRevAtStart >= evictedRev;
-          })
-        : rawTurnsData;
+    const turnsData = rawTurnsData.filter(turn => !isTurnEvictedByEdit(threadId, turn));
+    const threadEvicted = getEvictedEditTurnsMap(threadId);
     const ownerKey = this.getOwnerKey(threadId);
     const live = this.deps.liveStore.getState();
     const currentSlice = live.byThreadId[threadId];
@@ -2259,7 +2261,8 @@ class ConversationControllerRuntime {
     // 1) 若本页已带回匹配 clientUserMessageId 的新消息：先退出编辑态、裁掉旧分支并标幂等，再由本页正常落位并唤醒回执；
     // 2) 若尚未包含新消息：早退保持编辑前历史与行内编辑框原位不动，防止提前把编辑框蒸发出空白。（LP-0007 按 6072e9be6 恢复）
     // 按 6072e9be6 恢复（LP-0591）：Claude / Antigravity /api/read/history 返回权威 turnIds，Codex 可能返回非数组 "asc"，统一归一化为 string[]。
-    const respOrder: readonly string[] | undefined = Array.isArray(resp.order) ? resp.order : Array.isArray(resp.turnIds) ? resp.turnIds : undefined;
+    const rawRespOrder: readonly string[] | undefined = Array.isArray(resp.order) ? resp.order : Array.isArray(resp.turnIds) ? resp.turnIds : undefined;
+    const respOrder: readonly string[] | undefined = rawRespOrder ? rawRespOrder.filter(id => !isTurnIdEvictedByEdit(threadId, id)) : undefined;
     if (localEditInFlight && !confirmedEditTurn && existingTurns.length > 0) {
       if (activeEditTurnId) {
         const missingFromOrder = Array.isArray(respOrder) && !respOrder.includes(activeEditTurnId);
@@ -2285,6 +2288,16 @@ class ConversationControllerRuntime {
       }
       const keepIds = new Set<string>([...(Array.isArray(respOrder) ? respOrder : []), ...turnsData.map(turn => turn.id), confirmedEditTurn.id]);
       const cutIndex = activeEditTurnId ? existingTurns.findIndex(turn => turn.id === activeEditTurnId) : -1;
+      const evictedTurns =
+        cutIndex >= 0 ? existingTurns.slice(cutIndex).filter(turn => !keepIds.has(turn.id)) : existingTurns.filter(turn => !keepIds.has(turn.id));
+      recordEvictedEditTurns(threadId, [...evictedTurns, activeEditTurnId], confirmedEditTurn.id);
+      const { turnIds: evictedTurnIds, messageIdentities } = collectEvictedBranchIdentities(evictedTurns, [activeEditTurnId]);
+      this.deps.receiptStore.getState().removeConfirmedMessagesForBranch(ownerKey, {
+        threadId,
+        evictedTurnIds,
+        messageIdentities,
+        clearAllForThread: cutIndex === 0 && !currentSlice?.hasOlder,
+      });
       const pruned =
         cutIndex >= 0
           ? [...existingTurns.slice(0, cutIndex), ...existingTurns.slice(cutIndex).filter(turn => keepIds.has(turn.id))]
@@ -2307,7 +2320,11 @@ class ConversationControllerRuntime {
       }
     }
     // 遵守 AGENTS.md：历史快照写入前强制经由已确认消息防消失守卫对账，防止空快照或迟到快照抹除已确认消息
-    const reconciled = this.deps.receiptStore.getState().reconcileOwnerTurns(ownerKey, turnsData, { threadId, knownTurnIds: respOrder ?? null });
+    const reconciled = this.deps.receiptStore.getState().reconcileOwnerTurns(ownerKey, turnsData, {
+      threadId,
+      knownTurnIds: respOrder ?? currentSlice?.order ?? null,
+      hasOlder: Boolean(resp.nextCursor || currentSlice?.hasOlder),
+    });
     // 遵守产品规范（product-behavior.md 会话任务清单恢复）：缺少 plan 字段不代表清空，明确返回数组才覆写；
     // 若服务端历史页缺省 plan 但本地实时态已有同轮次 plan，则保留已有 plan。
     // 同时按 LP-0301 经 mergeItemProjection 合并同 ID 条目（保护 AGY 子代理 agentThreadId 与已核对终态），
@@ -2377,7 +2394,7 @@ class ConversationControllerRuntime {
       for (let idx = 0; idx < baseExistingTurns.length; idx += 1) {
         const liveTurn = baseExistingTurns[idx]!;
         if (!liveTurn?.id || serverTurnIds.has(liveTurn.id)) continue;
-        if ((liveTurn as { readonly remoteConfirmedDisplay?: boolean }).remoteConfirmedDisplay === true || liveTurn.id.startsWith("remote-sent:")) continue;
+        if (isVirtualSentTurn(liveTurn) || isTurnEvictedByEdit(threadId, liveTurn)) continue;
         const touchedAfterStart = afterStartProbe.isTurnTouchedAfter(liveTurn.id);
         const touchedSinceDetached = sinceDetachedProbe?.isTurnTouchedAfter(liveTurn.id) ?? false;
         const isActiveTurn = liveTurn.status === "inProgress";
@@ -2398,7 +2415,14 @@ class ConversationControllerRuntime {
         if (eligible) appendedLiveTailTurns.push(liveTurn);
       }
     }
-    const effectiveOrder = hasNewerLiveClaudeOrder ? existingTurns.map(t => t.id) : respOrder;
+    const liveAuthoritativeOrder =
+      hasNewerLiveClaudeOrder && Array.isArray(currentSlice?.order) && currentSlice.order.length > 0
+        ? currentSlice.order.filter(id => !isTurnIdEvictedByEdit(threadId, id))
+        : undefined;
+    const effectiveOrder = hasNewerLiveClaudeOrder
+      ? (liveAuthoritativeOrder ?? existingTurns.filter(t => !isVirtualSentTurn(t) && !isTurnEvictedByEdit(threadId, t)).map(t => t.id))
+      : respOrder;
+    const authoritativeOrder = hasNewerLiveClaudeOrder ? liveAuthoritativeOrder : Array.isArray(respOrder) ? respOrder : undefined;
     const { preservedEarlierTurns, olderCursor } = resolvePreservedEarlierLiveTurns({
       switchToLiveTail,
       windowMode: currentSlice?.windowMode,
@@ -2408,10 +2432,10 @@ class ConversationControllerRuntime {
       mergedPageTurns: mergedWithPlanAndItems,
       appendedLiveTailTurns,
       effectiveOrder,
-      authoritativeOrder: !hasNewerLiveClaudeOrder && Array.isArray(respOrder) ? respOrder : undefined,
+      authoritativeOrder,
       respNextCursor: resp.nextCursor,
       respTotalTurns: resp.totalTurns,
-      threadEvicted,
+      threadEvicted: getEvictedEditTurnsMap(threadId) ?? threadEvicted,
       editCutRevAtStart,
     });
     const { turns: mergedTurns } = applyHydratedBlobsToTurns(
@@ -2777,8 +2801,11 @@ class ConversationControllerRuntime {
         // 按 6072e9be6 恢复（LP-0292）：旧位置 assets/harness/features/conversation/transcript.js:57 & selection.js
         // 切会话时清空旧被动唤醒待已读与打开版本状态。
         resetNotifiedPassiveState();
-        // 按 6072e9be6 恢复（LP-0325）：旧位置 assets/harness/features/conversation/selection.js:368；切离会话时解除原会话手动未读保护。
-        if (prevId) this.sidebarStore.getState().clearManualUnreadHold(prevId, this.unreadHoldScope());
+        // 按 6072e9be6 恢复（LP-0325 / AGY-010）：切离会话时解除原会话手动未读保护，并将原会话已命中原生的确认记录标记 settled，防止再切回分页窗口时旧提问重排到顶部或末尾。
+        if (prevId) {
+          this.sidebarStore.getState().clearManualUnreadHold(prevId, this.unreadHoldScope());
+          this.deps.receiptStore.getState().settleConfirmedMessages(this.getOwnerKey(prevId), prevId);
+        }
         // 切换主会话时清空上一会话的审批/问答缓存及 requestsEpoch 门控，防止跨后端切换（如 Claude -> Codex -> Claude）永久退役实例 epoch。
         const ownerKey = this.getOwnerKey(id);
         this.deps.receiptStore.getState().resetOwnerRequests(ownerKey);
@@ -2845,6 +2872,8 @@ class ConversationControllerRuntime {
       const [snapshot, view] = (await Promise.all([this.readCache.get(currentScope, "transcript", id), this.readCache.get(currentScope, "view", "last")])) as [
         {
           readonly turns?: readonly ThreadTurnRecord[];
+          readonly claudeOrder?: readonly string[] | null;
+          readonly order?: readonly string[] | null;
           readonly transcriptEvents?: readonly Readonly<Record<string, unknown>>[];
           readonly sessionPlan?: readonly unknown[] | null;
           readonly olderCursor?: string | null;
@@ -2874,9 +2903,20 @@ class ConversationControllerRuntime {
         if (deviceId) {
           transcriptCache.put(deviceId, id, { ...snapshot, ...mergedView, sessionPlan: filteredPlan }, null);
         }
+        const cachedTurns = snapshot.turns.filter(turn => !isTurnEvictedByEdit(id, turn));
+        const rawCachedOrder = Array.isArray(snapshot.order) ? snapshot.order : Array.isArray(snapshot.claudeOrder) ? snapshot.claudeOrder : undefined;
+        const cachedOrder = rawCachedOrder ? rawCachedOrder.filter(tid => !isTurnIdEvictedByEdit(id, tid)) : undefined;
+        if (cachedTurns.length > 0) {
+          this.deps.receiptStore.getState().acknowledgeNativeTurns(this.getOwnerKey(id), cachedTurns, {
+            threadId: id,
+            knownTurnIds: cachedOrder ?? null,
+            hasOlder: Boolean(snapshot.olderCursor),
+          });
+        }
         this.deps.liveStore.getState().ingestTurnsPatch(id, {
           mode: "replace",
-          turns: snapshot.turns,
+          turns: cachedTurns,
+          ...(cachedOrder ? { order: cachedOrder } : {}),
           ...(Array.isArray(snapshot.transcriptEvents) ? { transcriptEvents: snapshot.transcriptEvents } : {}),
           sessionPlan: filteredPlan,
           savedView: mergedView,
@@ -2967,7 +3007,7 @@ class ConversationControllerRuntime {
       try {
         const before = this.deps.liveStore.getState().byThreadId[threadId];
         let historyReadSliceAtStart = before;
-        let editCutRevAtStart = this.editCutRevision;
+        let editCutRevAtStart = getEditCutRevision();
         const usageAtStart = before?.thread?.tokenUsage;
         const statusRevAtStart = before?.statusRev ?? 0;
         // 按 6072e9be6 恢复（LP-0354）：旧位置 assets/harness/features/conversation/session-reader.js:2139-2155
@@ -3010,7 +3050,7 @@ class ConversationControllerRuntime {
         }
         if (serialThreadFirst && fetchHistory && !useLiveFreshSkip) {
           historyReadSliceAtStart = this.deps.liveStore.getState().byThreadId[threadId];
-          editCutRevAtStart = this.editCutRevision;
+          editCutRevAtStart = getEditCutRevision();
           historyResp = await fetchHistorySafe();
           if (isStale() || this.sidebarStore.getState().isThreadDeleted(threadId) || (opts.recoveryCurrent && !opts.recoveryCurrent())) {
             return { ok: false, stale: true };
@@ -3037,7 +3077,7 @@ class ConversationControllerRuntime {
             this.deps.liveStore.getState().setTranscriptChecking(threadId, true);
             this.activeReads.get("history-older")?.abort(new DOMException("指纹失配补拉中止旧页请求", "AbortError"));
             historyReadSliceAtStart = this.deps.liveStore.getState().byThreadId[threadId];
-            editCutRevAtStart = this.editCutRevision;
+            editCutRevAtStart = getEditCutRevision();
             historyResp = await fetchHistorySafe();
             if (isStale() || (opts.recoveryCurrent && !opts.recoveryCurrent())) return { ok: false, stale: true };
           }
@@ -3313,7 +3353,7 @@ class ConversationControllerRuntime {
     const cursor = currentSlice?.olderCursor;
     if (!cursor) return { ok: false, loadedCount: 0, hasOlder: false };
     const windowModeAtStart = currentSlice?.windowMode ?? "live_tail";
-    const editCutRevAtStart = this.editCutRevision;
+    const editCutRevAtStart = getEditCutRevision();
     return this.withExclusiveRead("history-older", id, opts.signal, async ({ signal, isStale }) => {
       const resp = await this.deps.callJson<HistoryReadResponse>("/api/read/history", { threadId: id, cursor }, { signal });
       const live = this.deps.liveStore.getState();
@@ -3321,16 +3361,18 @@ class ConversationControllerRuntime {
       if (isStale() || !sliceNow || sliceNow.windowMode !== windowModeAtStart || sliceNow.transcriptChecking === true) {
         return { ok: false, loadedCount: 0, hasOlder: Boolean(sliceNow?.olderCursor ?? cursor) };
       }
+      void editCutRevAtStart;
       const rawOlderTurns = Array.isArray(resp?.data) ? [...resp.data].reverse() : [];
-      const threadEvicted = this.evictedEditTurns.get(id);
-      const olderTurns = threadEvicted
-        ? rawOlderTurns.filter(turn => {
-            const evictedRev = turn?.id ? threadEvicted.get(turn.id) : undefined;
-            return evictedRev === undefined || editCutRevAtStart >= evictedRev;
-          })
-        : rawOlderTurns;
+      const olderTurns = rawOlderTurns.filter(turn => !isTurnEvictedByEdit(id, turn));
       const olderCursor = resp?.nextCursor ?? null;
       const { turns: hydratedOlder } = applyHydratedBlobsToTurns(olderTurns, this.getThreadHydratedBlobMap(id));
+      if (hydratedOlder.length > 0) {
+        this.deps.receiptStore.getState().acknowledgeNativeTurns(this.getOwnerKey(id), hydratedOlder, {
+          threadId: id,
+          knownTurnIds: sliceNow.order,
+          hasOlder: Boolean(olderCursor),
+        });
+      }
       const turns = mergeUniqueTurns(hydratedOlder, sliceNow.turns);
       const patch = { mode: "replace" as const, turns, olderCursor, hasOlder: Boolean(olderCursor), totalTurns: resp?.totalTurns, updatedAt: this.deps.now() };
       live.ingestTurnsPatch(id, patch);
@@ -3970,22 +4012,14 @@ class ConversationControllerRuntime {
     const resultTurnId = typeof res?.turnId === "string" && res.turnId ? res.turnId : null;
     const nextMsgId = (typeof res?.messageId === "string" && res.messageId) || (typeof res?.item?.id === "string" && res.item.id) || null;
     const resultItem = res?.item && res.item.type === "userMessage" ? res.item : null;
-    const preserved = existingTurns.slice(0, cutIndex).filter(turn => !resultTurnId || turn.id !== resultTurnId);
-    const removedIds = existingTurns
-      .slice(cutIndex)
-      .map(turn => turn.id)
-      .filter(tid => !resultTurnId || tid !== resultTurnId);
-    if (removedIds.length > 0) {
-      this.editCutRevision += 1;
-      let threadEvicted = this.evictedEditTurns.get(id);
-      if (!threadEvicted) {
-        threadEvicted = new Map<string, number>();
-        this.evictedEditTurns.set(id, threadEvicted);
-      }
-      for (const rid of removedIds) {
-        threadEvicted.set(rid, this.editCutRevision);
-      }
-    }
+    const preserved = existingTurns.slice(0, cutIndex).filter(turn => (!resultTurnId || turn.id !== resultTurnId) && !isVirtualSentTurn(turn));
+    const evictedSlice = existingTurns.slice(cutIndex);
+    recordEvictedEditTurns(id, evictedSlice, resultTurnId);
+    const { turnIds: evictedTurnIds, messageIdentities } = collectEvictedBranchIdentities(evictedSlice, [editedTurnId, editedMessageId]);
+    const evictedOrderRemoveSet = new Set(evictedTurnIds.filter(tid => !resultTurnId || tid !== resultTurnId));
+    const prunedSliceOrder = liveSlice?.order
+      ? [...liveSlice.order.filter(oid => !evictedOrderRemoveSet.has(oid)), ...(resultTurnId && !liveSlice.order.includes(resultTurnId) ? [resultTurnId] : [])]
+      : undefined;
     const attachments =
       input.originalAttachments ??
       (edit as { readonly preservedAttachments?: MessageEditOriginalAttachments | null } | null)?.preservedAttachments ??
@@ -3998,7 +4032,12 @@ class ConversationControllerRuntime {
     const preservedRemoteVideos = Array.isArray(attachments?.remoteVideos) && attachments.remoteVideos.length > 0 ? attachments.remoteVideos : null;
     const confirmedContent = [...(effectivePrompt ? [{ type: "text", text: effectivePrompt }] : []), ...nonTextContent];
 
-    if (editedMessageId) store.removeConfirmedMessages(ownerKey, [editedMessageId]);
+    store.removeConfirmedMessagesForBranch(ownerKey, {
+      threadId: id,
+      evictedTurnIds,
+      messageIdentities,
+      clearAllForThread: cutIndex === 0 && !liveSlice?.hasOlder,
+    });
     if (effectiveClientId) {
       store.recordConfirmedMessage(
         ownerKey,
@@ -4035,7 +4074,12 @@ class ConversationControllerRuntime {
         items: [confirmedUserItem],
         turnStartedAtMs: nowMs,
       };
-      live.ingestTurnsPatch(id, { mode: "replace", turns: [...preserved, nextTurn], updatedAt: nowMs });
+      live.ingestTurnsPatch(id, {
+        mode: "replace",
+        turns: [...preserved, nextTurn],
+        ...(prunedSliceOrder ? { order: prunedSliceOrder } : {}),
+        updatedAt: nowMs,
+      });
       const alreadyTerminal = nextTurnStatus === "completed" || nextTurnStatus === "failed" || nextTurnStatus === "interrupted";
       live.ingestThreadMeta(id, {
         messageEditReady: false,
@@ -4046,8 +4090,12 @@ class ConversationControllerRuntime {
     } else {
       // 无 turnId（如 Claude 热会话 HTTP 200）：保留裁剪后的前序轮次，新气泡交由 confirmedMessages 对账置于末尾，
       // 补回更早历史后新气泡保持在末尾而不倒插到顶部或伪造旧 turnId。
-      const reconciled = this.deps.receiptStore.getState().reconcileOwnerTurns(ownerKey, preserved, { threadId: id });
-      live.ingestTurnsPatch(id, { mode: "replace", turns: reconciled.turns, updatedAt: nowMs });
+      const reconciled = this.deps.receiptStore.getState().reconcileOwnerTurns(ownerKey, preserved, {
+        threadId: id,
+        knownTurnIds: prunedSliceOrder ?? null,
+        hasOlder: liveSlice?.hasOlder === true,
+      });
+      live.ingestTurnsPatch(id, { mode: "replace", turns: reconciled.turns, ...(prunedSliceOrder ? { order: prunedSliceOrder } : {}), updatedAt: nowMs });
       live.ingestThreadMeta(id, {
         messageEditReady: false,
         editableMessage: null,

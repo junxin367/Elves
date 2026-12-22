@@ -228,7 +228,7 @@ export function reconcileConfirmedInputOrder(turn?: any, orderedItems?: any, thr
 export function withSentMessageDisplays(
   source: any = [...readMainSessionState().turns.values()],
   targetThreadId: any = readMainSessionState().selectedId,
-  { knownTurnIds }: any = {},
+  { knownTurnIds, hasOlder = false }: any = {},
 ): any {
   if (!targetThreadId || !session) return source;
   // 用户要求（AGY-010，2026-12-06）：持续上翻后返回底部，不能出现一批只有提问、没有 AI 回复的旧消息。
@@ -346,6 +346,20 @@ export function withSentMessageDisplays(
     if (!turn && record.settled) continue;
     // 原生正文已接替、所属轮次在权威顺序里却不在当前窗口：属于窗口退出，不是原生未同步，不补插孤立提问。
     if (!turn && record.nativeItem && windowIsKnown && knownTurnIdSet.has(record.turnId)) continue;
+    // 无全量 knownTurnIds 的分页后端（如 Codex）：当记录已被真实原生轮次接替、当前为非空局部尾窗口（hasOlder=true）
+    // 且其所属轮次与前序锚点均已滑出窗口上方时，同样属于窗口老化退出，禁止在局部窗口顶部堆叠孤立用户提问。
+    if (
+      !turn &&
+      record.nativeItem &&
+      hasOlder === true &&
+      source.length > 0 &&
+      typeof record.turnId === "string" &&
+      record.turnId.length > 0 &&
+      !record.turnId.startsWith("remote-confirmed-turn:") &&
+      (!record.previousTurnId || !sourceIds.has(record.previousTurnId))
+    ) {
+      continue;
+    }
     if (!turn) {
       turn = { id: record.turnId || `remote-confirmed-turn:${record.clientId}`, status: "completed", items: [] };
       const next: any = displayed.findIndex((turn: any) => turn.id === record.nextTurnId);

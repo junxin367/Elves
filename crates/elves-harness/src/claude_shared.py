@@ -692,19 +692,32 @@ class NativeHistory:
         identity = row.get("uuid")
         if not identity or row.get("isSidechain") or identity in self.parents:
             return
-        parent = row.get("parentUuid", self.head)
+        fallback_head = self.current_head()
+        parent = row.get("parentUuid", fallback_head)
         if parent and parent not in self.parents:
-            # 旧存档/不完整控制记录的父节点可能缺失；没有完整回退证据时保留原有顺序，不能误删已确认消息。
-            parent = self.head
+            # 旧存档/不完整控制记录的父节点可能缺失；存在活跃 cut_before 时锚定 current_head，禁止把新节点误挂回已回退死分支。
+            parent = fallback_head
         if row.get("subtype") == "compact_boundary":
             # 压缩边界是上下文变换，历史仍连续；不能把压缩误判为用户回退。
             logical = row.get("logicalParentUuid")
-            parent = logical if logical in self.parents else self.head
+            parent = logical if logical in self.parents else fallback_head
         self.parents[identity] = parent
         if row.get("type") in ("user", "assistant", "system", "attachment"):
+            if self.cut_before and self._descends_from(identity, self.cut_before):
+                return
             self.head = identity
-            if self.cut_before and real_user(row) and identity != self.cut_before:
+            if self.cut_before and identity != self.cut_before:
                 self.cut_before = None
+
+    def _descends_from(self, identity, ancestor):
+        seen = set()
+        cursor = identity
+        while cursor and cursor not in seen:
+            if cursor == ancestor:
+                return True
+            seen.add(cursor)
+            cursor = self.parents.get(cursor)
+        return False
 
     def select(self, rows):
         head = self.parents.get(self.cut_before) if self.cut_before else self.head
@@ -2360,6 +2373,7 @@ class NativeSession:
                 for row in self.all_messages if row["uuid"] not in active
                 and row.get("type") == "assistant" and row.get("message", {}).get("usage")
             ]
+        self._bind_exact_native_uuid_intents()
         # 原生 prompt 的 UUID 是原程序生成的；按已受理顺序关联网页 client ID，重连仍保留关联。
         mapped = set(self.clients)
         for index, row in enumerate(self.messages):
@@ -2405,6 +2419,26 @@ class NativeSession:
                 self.retain_web_images(row)
         # 必须在 pending 核销并写入 self.clients 之后记录计数，避免首次核销后 250ms 轮询误触发多余的 history.select()。
         self._last_clients_count = len(self.clients)
+
+    def _bind_exact_native_uuid_intents(self):
+        waiting = [intent for intent in self.pending if intent.get("_nativeUuid")]
+        if not waiting:
+            return
+        # 对端以原生用户消息 UUID 发送；在文本模糊匹配之前优先精确绑定 clientUserMessageId，
+        # 确保首帧快照即以 client_id 投影且避免同文消息串领或 native_uuid -> client_id 二次翻跳。
+        rows = {row.get("uuid"): row for row in self.all_messages if row.get("uuid")}
+        for row in self.all_messages:
+            attachment = row.get("attachment")
+            source = attachment.get("source_uuid") if isinstance(attachment, dict) else None
+            if source and row.get("type") == "user" and row.get("uuid"):
+                rows.setdefault(source, row)
+        for intent in waiting:
+            row = rows.get(intent["_nativeUuid"])
+            if row is None:
+                continue
+            self.clients[row["uuid"]] = intent["clientUserMessageId"]
+            self.pending.remove(intent)
+            self.retain_web_images(row, intent)
 
     def preview_context(self):
         # 绑定当前原生用户和已落盘正文；工具状态、用量及 pending 变化不更换预览身份。
@@ -2477,27 +2511,6 @@ class SdkReader(NativeSession):
 
     def read_messages(self):
         super().read_messages()
-        waiting = [intent for intent in self.pending if intent.get("_nativeUuid")]
-        if not waiting:
-            return
-        # 对端以原生用户消息 UUID 发送；记录出现同一 UUID 就是精确确认，不依赖正文逐字相同
-        # （Skill 展开、命令改写后正文可能不同）。关联方式与按正文关联一致，只是身份更强。
-        rows = {row.get("uuid"): row for row in self.all_messages if row.get("uuid")}
-        # 执行中被吸收的引导消息没有以发送帧 UUID 为身份的原生行：CLI 另生成行 uuid，原帧 UUID 只在 source_uuid 里。
-        # 不补这一步，正文被 Skill 展开或命令改写后无法按文本认出，待确认记录会一直残留。
-        for row in self.all_messages:
-            attachment = row.get("attachment")
-            source = attachment.get("source_uuid") if isinstance(attachment, dict) else None
-            if source and row.get("type") == "user" and row.get("uuid"):
-                rows.setdefault(source, row)
-        for intent in waiting:
-            row = rows.get(intent["_nativeUuid"])
-            if row is None:
-                continue
-            self.clients[row["uuid"]] = intent["clientUserMessageId"]
-            self.pending.remove(intent)
-            self.retain_web_images(row, intent)
-        self._last_clients_count = len(self.clients)
 
     def expire_compaction(self):
         if self.compaction_ended_at is None or self.compaction_screen_active:

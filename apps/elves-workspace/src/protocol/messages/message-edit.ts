@@ -4,7 +4,8 @@ import { scheduleMessages, updateComposer } from "../core/actions";
 import { readMainSessionState } from "../core/pane-registry";
 import { getBusy, session } from "../core/state";
 import { randomId } from "../core/util";
-import { pending } from "../conversation/pending-state";
+import { acceptedSendItem, pending } from "../conversation/pending-state";
+import { sentMessageIdentities } from "../queue/sent-display";
 import { receiptForPayload } from "../conversation/receipt-registry";
 import { claudeThreadId, privateInputScope } from "../session/capabilities";
 import { notice } from "../ui/host-hooks";
@@ -420,7 +421,7 @@ export function abortIdleMessageEdit(threadId?: any, { reason = "", preserveDraf
 
 // 幂等去重表：记录已完成原位接替的 (scope, threadId, clientUserMessageId)，
 // 防止 item/updated、claude/history/updated、readHistoryPage、submitMessageEdit 与 resolvePending 多路径重复裁剪或闪屏。
-const appliedMessageEdits = new Set<any>();
+const appliedMessageEdits = new Map<string, number>();
 // 本地编辑回退回声追踪：按 (scope, threadId) 记下已提交编辑是否已见过 remote/threadReverted；
 // Claude 热会话（emit_snapshot: false）及跨连接乱序下 HTTP 200 可能先于 SSE remote/threadReverted 到达，
 // 凭一次性短 TTL 回声凭证吸收本次编辑自己的回退事件，避免误删已确认新气泡或触发 selectThread 清屏，
@@ -557,9 +558,9 @@ export function markMessageEditApplied(threadId?: any, clientUserMessageId?: any
   const key: any = appliedMessageEditKey(threadId, clientUserMessageId);
   if (!key) return;
   appliedMessageEdits.delete(key);
-  appliedMessageEdits.add(key);
-  while (appliedMessageEdits.size > 32) {
-    const oldest: any = appliedMessageEdits.values().next().value;
+  appliedMessageEdits.set(key, sharedEditCutRevision);
+  while (appliedMessageEdits.size > 64) {
+    const oldest: any = appliedMessageEdits.keys().next().value;
     if (oldest === undefined) break;
     appliedMessageEdits.delete(oldest);
   }
@@ -573,4 +574,175 @@ export function isLocalMessageEditInFlight(threadId: any = readMainSessionState(
   const receipt: any = activeReceipt || receiptForPayload({ threadId }) || pending;
   if (receipt?.action === "editMessage" && receipt.payload?.threadId === threadId) return true;
   return Boolean(editingMessage?.threadId === threadId && (editingMessage.submitting || getBusy()));
+}
+
+// 编辑回退裁剪轮次单源注册表：跨 conversationController（HTTP 历史读取）与 eventsBridge（SSE 增量帧）共享，
+// 杜绝编辑 HTTP 200 返回后晚到的旧分支快照（如大体积 WSL 会话尚未完成 ingest_shared_snapshot 时的旧历史读或旧 SSE）使已裁剪轮次复活。
+let sharedEditCutRevision = 0;
+const evictedEditTurnsByThread = new Map<string, Map<string, number>>();
+
+function trimEvictedEditTurns(): void {
+  while (evictedEditTurnsByThread.size > 32) {
+    const oldest = evictedEditTurnsByThread.keys().next().value;
+    if (oldest === undefined) break;
+    evictedEditTurnsByThread.delete(oldest);
+  }
+}
+
+function appliedClientIdsForThreadSince(threadId: string, minRevision: number): string[] {
+  const scope: string = privateInputScope(session) || "";
+  const out: string[] = [];
+  for (const [rawKey, rev] of appliedMessageEdits.entries()) {
+    if (rev < minRevision) continue;
+    try {
+      const parsed = JSON.parse(String(rawKey));
+      if (Array.isArray(parsed) && parsed[0] === scope && parsed[1] === threadId && typeof parsed[2] === "string" && parsed[2]) {
+        out.push(parsed[2]);
+      }
+    } catch {}
+  }
+  return out;
+}
+
+export function getEditCutRevision(): number {
+  return sharedEditCutRevision;
+}
+
+export function getEvictedEditTurnsMap(threadId?: string | null): ReadonlyMap<string, number> | undefined {
+  const key = localEditRevertKey(threadId);
+  return key ? evictedEditTurnsByThread.get(key) : undefined;
+}
+
+export function recordEvictedEditTurns(
+  threadId: string | null | undefined,
+  turnsOrIds: ReadonlyArray<string | { readonly id?: string | null; readonly _nativeUserId?: unknown } | null | undefined>,
+  replacementTurnId: string | null = null,
+): number {
+  const key = localEditRevertKey(threadId);
+  if (!key || !Array.isArray(turnsOrIds) || turnsOrIds.length === 0) return sharedEditCutRevision;
+  const idsToEvict = new Set<string>();
+  const replacement = typeof replacementTurnId === "string" && replacementTurnId.trim() ? replacementTurnId.trim() : null;
+  for (const entry of turnsOrIds) {
+    if (!entry) continue;
+    if (typeof entry === "string") {
+      const trimmed = entry.trim();
+      if (trimmed && trimmed !== replacement && !trimmed.startsWith("remote-confirmed-turn:")) idsToEvict.add(trimmed);
+      continue;
+    }
+    const tid = typeof entry.id === "string" ? entry.id.trim() : "";
+    if (tid && tid !== replacement && !tid.startsWith("remote-confirmed-turn:")) idsToEvict.add(tid);
+    const nativeUid = typeof entry._nativeUserId === "string" ? entry._nativeUserId.trim() : "";
+    if (nativeUid && nativeUid !== replacement) idsToEvict.add(nativeUid);
+  }
+  if (idsToEvict.size === 0) return sharedEditCutRevision;
+  sharedEditCutRevision += 1;
+  let threadMap = evictedEditTurnsByThread.get(key);
+  if (!threadMap) {
+    threadMap = new Map<string, number>();
+    evictedEditTurnsByThread.set(key, threadMap);
+    trimEvictedEditTurns();
+  }
+  if (replacement) threadMap.delete(replacement);
+  for (const id of idsToEvict) {
+    threadMap.delete(id);
+    threadMap.set(id, sharedEditCutRevision);
+  }
+  while (threadMap.size > 128) {
+    const oldest = threadMap.keys().next().value;
+    if (oldest === undefined) break;
+    threadMap.delete(oldest);
+  }
+  return sharedEditCutRevision;
+}
+
+export function unmarkEvictedEditTurn(threadId: string | null | undefined, turnId: string | null | undefined): void {
+  const key = localEditRevertKey(threadId);
+  const tid = typeof turnId === "string" ? turnId.trim() : "";
+  if (!key || !tid) return;
+  evictedEditTurnsByThread.get(key)?.delete(tid);
+}
+
+export function clearEvictedEditTurns(threadId: string | null | undefined = null): void {
+  if (!threadId) {
+    evictedEditTurnsByThread.clear();
+    return;
+  }
+  const key = localEditRevertKey(threadId);
+  if (key) evictedEditTurnsByThread.delete(key);
+}
+
+export function isTurnIdEvictedByEdit(threadId: string | null | undefined, turnId: string | null | undefined): boolean {
+  const key = localEditRevertKey(threadId);
+  const tid = typeof turnId === "string" ? turnId.trim() : "";
+  if (!key || !tid) return false;
+  return evictedEditTurnsByThread.get(key)?.has(tid) === true;
+}
+
+export function isTurnEvictedByEdit(
+  threadId: string | null | undefined,
+  turn: { readonly id?: string | null; readonly _nativeUserId?: unknown; readonly items?: readonly unknown[] } | null | undefined,
+): boolean {
+  if (!threadId || !turn) return false;
+  const key = localEditRevertKey(threadId);
+  const threadMap = key ? evictedEditTurnsByThread.get(key) : undefined;
+  if (!threadMap || threadMap.size === 0) return false;
+  const tid = typeof turn.id === "string" ? turn.id.trim() : "";
+  const nativeUid = typeof turn._nativeUserId === "string" ? turn._nativeUserId.trim() : "";
+  const tidRev = tid ? threadMap.get(tid) : undefined;
+  const nativeRev = nativeUid ? threadMap.get(nativeUid) : undefined;
+  if (tidRev === undefined && nativeRev === undefined) return false;
+  const maxEvictedRev = Math.max(tidRev ?? 0, nativeRev ?? 0);
+  // 仅当轮次携带不早于本次裁剪代次（appliedRev >= maxEvictedRev）的新编辑 clientUserMessageId 时才解除同 turnId 复用标记，
+  // 严防连续二次编辑同一轮（v1 -> v2）时，上一版已淘汰的 v1 快照命中历史 appliedMessageEdits 误复活。
+  const items = Array.isArray(turn.items) ? turn.items : [];
+  if (items.length > 0) {
+    const appliedCids = appliedClientIdsForThreadSince(threadId, maxEvictedRev);
+    if (appliedCids.some(cid => Boolean(acceptedSendItem(items, cid)))) {
+      if (tid) threadMap.delete(tid);
+      if (nativeUid) threadMap.delete(nativeUid);
+      return false;
+    }
+  }
+  return true;
+}
+
+export function collectEvictedBranchIdentities(
+  evictedTurns: ReadonlyArray<{ readonly id?: string | null; readonly _nativeUserId?: unknown; readonly items?: readonly any[] } | null | undefined>,
+  extraIds: ReadonlyArray<string | null | undefined> = [],
+): { readonly turnIds: string[]; readonly messageIdentities: string[] } {
+  const turnIdSet = new Set<string>();
+  const msgIdSet = new Set<string>();
+  for (const extra of extraIds) {
+    if (typeof extra === "string" && extra.trim()) msgIdSet.add(extra.trim());
+  }
+  for (const turn of evictedTurns) {
+    if (!turn) continue;
+    const tid = typeof turn.id === "string" ? turn.id.trim() : "";
+    if (tid) {
+      turnIdSet.add(tid);
+      msgIdSet.add(tid);
+    }
+    const nativeUid = typeof turn._nativeUserId === "string" ? turn._nativeUserId.trim() : "";
+    if (nativeUid) {
+      turnIdSet.add(nativeUid);
+      msgIdSet.add(nativeUid);
+    }
+    const items = Array.isArray(turn.items) ? turn.items : [];
+    for (const item of items) {
+      if (!item || typeof item !== "object") continue;
+      for (const id of sentMessageIdentities(item)) {
+        if (typeof id === "string" && id.trim()) msgIdSet.add(id.trim());
+      }
+      for (const candidate of [item.id, item.clientId, item.clientMessageId, item.clientUserMessageId, item.serverUserMessageId, item.nativeId]) {
+        if (typeof candidate === "string" && candidate.trim()) msgIdSet.add(candidate.trim());
+      }
+    }
+  }
+  return { turnIds: [...turnIdSet], messageIdentities: [...msgIdSet] };
+}
+
+export function resetMessageEditProtocolState(): void {
+  appliedMessageEdits.clear();
+  pendingLocalEditReverts.clear();
+  evictedEditTurnsByThread.clear();
 }

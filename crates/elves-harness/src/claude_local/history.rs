@@ -1379,15 +1379,16 @@ impl NativeHistory {
         {
             return;
         }
+        let fallback_head = self.current_head();
         let mut parent = match row.get("parentUuid") {
             Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
             Some(Value::Null) => None,
-            _ => self.head.clone(),
+            _ => fallback_head.clone(),
         };
         if let Some(ref p) = parent
             && !self.parents.contains_key(p)
         {
-            parent = self.head.clone();
+            parent = fallback_head.clone();
         }
         if row.get("subtype").and_then(Value::as_str) == Some("compact_boundary") {
             let logical = row
@@ -1395,20 +1396,41 @@ impl NativeHistory {
                 .and_then(Value::as_str)
                 .filter(|id| self.parents.contains_key(*id))
                 .map(str::to_owned);
-            parent = logical.or_else(|| self.head.clone());
+            parent = logical.or(fallback_head);
         }
         self.parents.insert(identity.to_owned(), parent);
         if matches!(kind, Some("user" | "assistant" | "system" | "attachment")) {
+            if self
+                .cut_before
+                .as_deref()
+                .is_some_and(|cut| self.descends_from(identity, cut))
+            {
+                return;
+            }
             self.head = Some(identity.to_owned());
             if self
                 .cut_before
                 .as_deref()
                 .is_some_and(|cut| cut != identity)
-                && real_user(row)
             {
                 self.cut_before = None;
             }
         }
+    }
+
+    fn descends_from(&self, identity: &str, ancestor: &str) -> bool {
+        let mut seen = HashSet::new();
+        let mut cursor = Some(identity.to_owned());
+        while let Some(cur) = cursor {
+            if cur == ancestor {
+                return true;
+            }
+            if !seen.insert(cur.clone()) {
+                break;
+            }
+            cursor = self.parents.get(&cur).cloned().flatten();
+        }
+        false
     }
 
     pub(super) fn current_head(&self) -> Option<String> {

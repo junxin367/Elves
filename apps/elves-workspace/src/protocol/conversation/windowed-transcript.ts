@@ -353,11 +353,46 @@ export function reconcileLiveTailTurns(order?: any, turnsMap?: any, { transcript
     while (first > 0 && turnsMap.has(order[first - 1])) --first;
     if (first < order.length) keepFrom = first;
   }
-  const entries: any = order
-    .slice(keepFrom)
-    .filter((id: any) => turnsMap.has(id))
-    .map((id: any) => [id, turnsMap.get(id)]);
-  entries.push(...[...turnsMap].filter(([id]: any) => !known.has(id)));
+  const keptOrderIds: any = order.slice(keepFrom).filter((id: any) => turnsMap.has(id));
+  const keptKnownSet = new Set<any>(keptOrderIds);
+  const originalEntries: any = [...turnsMap.entries()];
+  const isAnchoredVirtual = (id: any, turn: any) =>
+    Boolean(turn?.remoteConfirmedDisplay === true || (typeof id === "string" && (id.startsWith("remote-confirmed-turn:") || id.startsWith("remote-sent:"))));
+  // 保持已锚定在已知轮次之间的虚拟确认轮相对位置稳定，消除 SSE order 重排与 sent-display 按锚点补插之间的首尾乒乓跳变；
+  // 真实未知新轮（如刚收到 turn/started 尚未进入 order 的尾部轮次）仍固定置于末尾。
+  const leadingVirtual: any = [];
+  const virtualAfterKnown = new Map<any, any[]>();
+  const trailingUnknown: any = [];
+  let lastKeptKnownId: any = null;
+  for (let idx = 0; idx < originalEntries.length; idx += 1) {
+    const [id, turn] = originalEntries[idx];
+    if (keptKnownSet.has(id)) {
+      lastKeptKnownId = id;
+      continue;
+    }
+    if (known.has(id)) continue;
+    const hasLaterKeptKnown = originalEntries.slice(idx + 1).some(([laterId]: any) => keptKnownSet.has(laterId));
+    if (isAnchoredVirtual(id, turn) && hasLaterKeptKnown) {
+      if (lastKeptKnownId !== null) {
+        const bucket = virtualAfterKnown.get(lastKeptKnownId) ?? [];
+        bucket.push([id, turn]);
+        virtualAfterKnown.set(lastKeptKnownId, bucket);
+      } else if (keepFrom === 0) {
+        leadingVirtual.push([id, turn]);
+      } else {
+        trailingUnknown.push([id, turn]);
+      }
+    } else {
+      trailingUnknown.push([id, turn]);
+    }
+  }
+  const entries: any = [...leadingVirtual];
+  for (const id of keptOrderIds) {
+    entries.push([id, turnsMap.get(id)]);
+    const anchored = virtualAfterKnown.get(id);
+    if (anchored) entries.push(...anchored);
+  }
+  entries.push(...trailingUnknown);
   turnsMap.clear();
   for (const [id, turn] of entries) turnsMap.set(id, turn);
   const prunedTurnIds: any = [];

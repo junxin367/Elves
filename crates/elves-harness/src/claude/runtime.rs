@@ -1610,7 +1610,8 @@ impl Claude {
                     // 状态或队列变化只带会话元数据；不让它们排在真正的压缩开始事件前占用手机带宽。
                     let mut params = json!({"threadId":id,"thread":view,"turns":[],"metadataOnly":!history_changed});
                     if history_changed {
-                        params["turns"] = json!(c.turns.iter().rev().take(20)
+                        let recent_start = c.turns.len().saturating_sub(20);
+                        params["turns"] = json!(c.turns[recent_start..].iter()
                             .filter(|t| changed_turns.contains(&t["id"])).map(|t| c.displayed_turn(t)).collect::<Vec<_>>());
                         params["turnIds"] = json!(c.turns.iter().map(|t| &t["id"]).collect::<Vec<_>>());
                         params["sessionPlan"] = tools::session_plan(&c.turns);

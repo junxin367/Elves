@@ -160,6 +160,8 @@ export interface ThreadLiveSlice {
   readonly threadId: string;
   readonly thread: ThreadRecordLike | null;
   readonly turns: readonly ThreadTurnRecord[];
+  /** 服务端下发的权威全量轮次 ID 顺序（Claude / Antigravity），无全量顺序的后端为 null */
+  readonly order: readonly string[] | null;
   /** 仅 Claude 会话维护会话级最新任务清单；Codex / Antigravity 按轮次保存在各自 turn.plan */
   readonly sessionPlan: readonly unknown[] | null;
   // 按 6072e9be6 恢复（LP-0069）：旧位置 scripts/harness-ui-state/09-claude-codex-history-models.case.mjs:4893
@@ -221,6 +223,7 @@ export interface AnchoredCompactionsResult {
 export interface PutLiveSnapshotInput {
   readonly thread?: ThreadRecordLike | null;
   readonly turns?: readonly ThreadTurnRecord[];
+  readonly order?: readonly string[] | null;
   readonly sessionPlan?: readonly unknown[] | null;
   readonly notifiedQueueEdits?: readonly ThreadQueueEdit[];
   readonly transcriptEvents?: readonly Readonly<Record<string, unknown>>[];
@@ -246,7 +249,7 @@ export interface IngestTurnsPatchInput {
   readonly turns?: readonly ThreadTurnRecord[];
   readonly removeTurnIds?: readonly string[];
   /** 权威轮次排序（如 Claude / AGY claudeOrder 或 Codex 窗口顺序） */
-  readonly order?: readonly string[];
+  readonly order?: readonly string[] | null;
   /** 按 6072e9be6 恢复（LP-0591）：LIVE_TAIL 默认 true 按权威 order 收敛连续尾部并清理空洞前孤立旧轮；加载更早历史等场景可显式传 false */
   readonly enforceContiguousTail?: boolean;
   /** 标记来自实时尾部流事件：当切片处于 detached 模式时不破坏历史阅读窗口，仅标记 hasNewer=true */
@@ -544,6 +547,7 @@ function createInitialThreadSlice(threadId: string, nowMs: number): ThreadLiveSl
     threadId,
     thread: null,
     turns: EMPTY_TURNS,
+    order: null,
     sessionPlan: null,
     notifiedQueueEdits: EMPTY_QUEUE_EDITS,
     transcriptEvents: EMPTY_TRANSCRIPT_EVENTS,
@@ -574,6 +578,29 @@ function createInitialThreadSlice(threadId: string, nowMs: number): ThreadLiveSl
     tokenUsageVersion: 0,
     revisions,
   };
+}
+
+function resolveNextSliceOrder(
+  baseOrder: readonly string[] | null,
+  patchOrder: readonly string[] | null | undefined,
+  removeTurnIds?: readonly string[],
+): readonly string[] | null {
+  if (patchOrder === null) return null;
+  if (Array.isArray(patchOrder)) {
+    const normalized = patchOrder.filter((id): id is string => typeof id === "string" && id.length > 0);
+    if (baseOrder && baseOrder.length === normalized.length && baseOrder.every((id, idx) => id === normalized[idx])) {
+      return baseOrder;
+    }
+    return Object.freeze(normalized);
+  }
+  if (baseOrder && Array.isArray(removeTurnIds) && removeTurnIds.length > 0) {
+    const removeSet = new Set(removeTurnIds.filter((id): id is string => typeof id === "string" && id.length > 0));
+    if (removeSet.size > 0) {
+      const pruned = baseOrder.filter(id => !removeSet.has(id));
+      return pruned.length === baseOrder.length ? baseOrder : Object.freeze(pruned);
+    }
+  }
+  return baseOrder;
 }
 
 function buildRevisions(turnsRev: number, metaRev: number, queueRev: number, statusRev: number): ThreadLiveRevisions {
@@ -670,7 +697,7 @@ function applyTurnsPatchToList(
   return { nextTurns: assembled, changed: true };
 }
 
-function reorderTurnsIfNeeded(turns: ThreadTurnRecord[], order: readonly string[] | undefined, enforceContiguousTail = true): ThreadTurnRecord[] {
+function reorderTurnsIfNeeded(turns: ThreadTurnRecord[], order: readonly string[] | null | undefined, enforceContiguousTail = true): ThreadTurnRecord[] {
   if (!Array.isArray(order) || order.length === 0 || turns.length === 0) {
     return turns;
   }
@@ -741,6 +768,8 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
       // 处于 detached 模式时来自实时尾部的流事件不得覆盖或污染当前阅读窗口，仅在非 metadataOnly 时将 hasNewer 标为 true。
       const allowSessionPlan = isClaudeSessionPlanThread(threadId, base.thread);
       if (controller.isDetached() && patch.fromLiveTail === true) {
+        const nextOrder = resolveNextSliceOrder(base.order, patch.order, patch.removeTurnIds);
+        const orderChanged = nextOrder !== base.order;
         const nextCompaction = patch.compaction !== undefined ? patch.compaction : base.compaction;
         const nextSessionPlan = allowSessionPlan ? (patch.sessionPlan !== undefined ? patch.sessionPlan : base.sessionPlan) : null;
         const nextHistoryError = patch.historyError !== undefined ? patch.historyError : base.historyError;
@@ -755,7 +784,16 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
         const shouldMarkHasNewer = patch.metadataOnly !== true;
         const hasNewerChanged = shouldMarkHasNewer && base.hasNewer !== true;
 
-        if (existing && !hasNewerChanged && !compactionChanged && !sessionPlanChanged && !totalTurnsChanged && !syncStateChanged && !historyErrChanged) {
+        if (
+          existing &&
+          !hasNewerChanged &&
+          !orderChanged &&
+          !compactionChanged &&
+          !sessionPlanChanged &&
+          !totalTurnsChanged &&
+          !syncStateChanged &&
+          !historyErrChanged
+        ) {
           markLru(threadId);
           return false;
         }
@@ -781,6 +819,7 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
         const nextSlice: ThreadLiveSlice = {
           ...base,
           ...nextTracker,
+          order: nextOrder,
           sessionPlan: nextSessionPlan,
           hasNewer: Boolean(snap.hasNewer),
           compaction: nextCompaction,
@@ -798,7 +837,9 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
         return true;
       }
 
-      const { nextTurns, changed: turnsChanged } = applyTurnsPatchToList(base.turns, patch, !controller.isDetached());
+      const nextOrder = resolveNextSliceOrder(base.order, patch.order, patch.removeTurnIds);
+      const effectivePatch = patch.order === undefined && nextOrder !== null && !controller.isDetached() ? { ...patch, order: nextOrder } : patch;
+      const { nextTurns, changed: turnsChanged } = applyTurnsPatchToList(base.turns, effectivePatch, !controller.isDetached());
       // 窗口元数据更新委托 `protocol/conversation/windowed-transcript.ts::updateWindowMeta`
       const metaUpdate: Record<string, unknown> = {};
       if (patch.olderCursor !== undefined) metaUpdate.olderCursor = normalizeOptionalId(patch.olderCursor);
@@ -825,6 +866,7 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
       const nextSavedView = patch.savedView !== undefined ? patch.savedView : base.savedView;
 
       const metaFieldChanged =
+        nextOrder !== base.order ||
         nextOlderCursor !== base.olderCursor ||
         nextHasOlder !== base.hasOlder ||
         nextHasNewer !== base.hasNewer ||
@@ -863,6 +905,7 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
         ...base,
         ...nextTracker,
         turns: nextTurns,
+        order: nextOrder,
         sessionPlan: nextSessionPlan,
         transcriptEvents: nextTranscriptEvents,
         savedView: nextSavedView,
@@ -1285,6 +1328,7 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
       const base = existing ?? createInitialThreadSlice(threadId, nowMs);
       const nextThread = snapshot.thread !== undefined ? snapshot.thread : base.thread;
       const nextTurns = Array.isArray(snapshot.turns) ? [...snapshot.turns] : base.turns;
+      const nextOrder = resolveNextSliceOrder(base.order, snapshot.order);
       const allowSessionPlan = isClaudeSessionPlanThread(threadId, nextThread);
       const nextSessionPlan = allowSessionPlan ? (snapshot.sessionPlan !== undefined ? snapshot.sessionPlan : base.sessionPlan) : null;
       const nextTracker = advanceTouchTracker(base, {
@@ -1310,6 +1354,7 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
         ...nextTracker,
         thread: nextThread,
         turns: nextTurns,
+        order: nextOrder,
         sessionPlan: nextSessionPlan,
         notifiedQueueEdits: Array.isArray(snapshot.notifiedQueueEdits) ? [...snapshot.notifiedQueueEdits] : base.notifiedQueueEdits,
         transcriptEvents: Array.isArray(snapshot.transcriptEvents) ? [...snapshot.transcriptEvents] : base.transcriptEvents,

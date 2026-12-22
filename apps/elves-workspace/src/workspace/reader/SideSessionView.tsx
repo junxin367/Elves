@@ -33,7 +33,7 @@ import {
   projectDockEntries,
   projectPendingReceipts,
   projectQueuedMessages,
-  projectTurnsToTranscript,
+  projectSideTranscriptItems,
   resolveApprovalsAllowed,
 } from "../workspaceViewProjectors";
 import {
@@ -592,9 +592,10 @@ function useSideSessionProjections(params: {
       }),
     [backend, instanceId, isEphemeral, isMissing, isReadOnly, paneId, sideCanApprove, threadId],
   );
+  const sideConfirmed = threadSlice?.windowMode === "detached" ? undefined : receiptOwner?.confirmedMessages;
   const items = useMemo(
-    () => projectTurnsToTranscript(threadSlice?.turns, { backend, sessionPlan: threadSlice?.sessionPlan, cwd: threadCwd }),
-    [backend, threadCwd, threadSlice?.sessionPlan, threadSlice?.turns],
+    () => projectSideTranscriptItems(threadSlice, sideConfirmed, { backend, threadId, cwd: threadCwd }),
+    [backend, sideConfirmed, threadCwd, threadId, threadSlice],
   );
   const queuedMessages = useMemo(() => projectQueuedMessages(threadSlice?.queue.messages), [threadSlice?.queue.messages]);
   const { approvals, questions, elicitations, dockRequestOrder } = useMemo(

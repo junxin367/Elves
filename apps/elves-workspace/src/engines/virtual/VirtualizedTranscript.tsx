@@ -730,6 +730,33 @@ function useTranscriptScrollListeners({
   ]);
 }
 
+const MAX_LIVE_MEASURED_SIZES = 512;
+
+function resolveTranscriptHeightSlotKey(item: TranscriptRowItem | null | undefined): string | null {
+  if (!item || typeof item !== "object") return null;
+  const rec = item as unknown as Record<string, unknown>;
+  const id = typeof item.id === "string" ? item.id : "";
+  if (rec.role === "user") {
+    const rawCid =
+      (typeof rec.clientId === "string" && rec.clientId) ||
+      (typeof rec.clientUserMessageId === "string" && rec.clientUserMessageId) ||
+      (typeof rec.serverClientUserMessageId === "string" && rec.serverClientUserMessageId) ||
+      (id.startsWith("remote-confirmed-input:") ? id.slice("remote-confirmed-input:".length) : id);
+    return rawCid ? `user:${rawCid}` : null;
+  }
+  return null;
+}
+
+function recordBoundedMapSize(map: Map<string, number>, key: string, size: number): void {
+  if (map.has(key)) map.delete(key);
+  map.set(key, size);
+  while (map.size > MAX_LIVE_MEASURED_SIZES) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
 /** 创建并配置会话正文虚拟列表实例（A2：关闭 TanStack 滚动补偿，并在阅读态保活锚点行连续区间） */
 function useTranscriptVirtualizer<T extends TranscriptRowItem>({
   items,
@@ -762,15 +789,41 @@ function useTranscriptVirtualizer<T extends TranscriptRowItem>({
   readonly controller: ScrollAnchorController;
   readonly anchorExecutor: TranscriptAnchorExecutor;
 }) {
+  const liveMeasuredRef = useRef<{
+    sessionKey: string | null;
+    byId: Map<string, number>;
+    bySlot: Map<string, number>;
+  }>({
+    sessionKey,
+    byId: new Map(),
+    bySlot: new Map(),
+  });
+  if (liveMeasuredRef.current.sessionKey !== sessionKey) {
+    liveMeasuredRef.current = {
+      sessionKey,
+      byId: new Map(),
+      bySlot: new Map(),
+    };
+  }
+
   const scopedItemKeys = useMemo(() => buildScopedTranscriptItemKeys(items, sessionKey), [items, sessionKey]);
 
   const estimateItemSize = useCallback(
     (index: number) => {
       const item = items[index];
       if (!item) return DEFAULT_ESTIMATED_ITEM_HEIGHT_PX;
+      const liveSize = liveMeasuredRef.current.byId.get(item.id);
+      if (typeof liveSize === "number" && Number.isFinite(liveSize) && liveSize > 0) {
+        return liveSize;
+      }
       const savedSize = savedItemSizesRef.current?.get(item.id);
       if (typeof savedSize === "number" && Number.isFinite(savedSize) && savedSize > 0) {
         return savedSize;
+      }
+      const slotKey = resolveTranscriptHeightSlotKey(item);
+      const slotSize = slotKey ? liveMeasuredRef.current.bySlot.get(slotKey) : undefined;
+      if (typeof slotSize === "number" && Number.isFinite(slotSize) && slotSize > 0) {
+        return slotSize;
       }
       if (estimateSize) {
         const estimated = estimateSize(index, item);
@@ -857,6 +910,14 @@ function useTranscriptVirtualizer<T extends TranscriptRowItem>({
         entry?.borderBoxSize?.[0]?.blockSize ?? (typeof element.getBoundingClientRect === "function" ? element.getBoundingClientRect().height : 0);
       if (measured <= 0 && typeof cachedSize === "number" && cachedSize > 0) {
         return cachedSize;
+      }
+      if (measured > 0 && Number.isInteger(idx)) {
+        const currentItem = runtimeItemsRef.current[idx];
+        if (currentItem?.id) {
+          recordBoundedMapSize(liveMeasuredRef.current.byId, currentItem.id, measured);
+          const slotKey = resolveTranscriptHeightSlotKey(currentItem);
+          if (slotKey) recordBoundedMapSize(liveMeasuredRef.current.bySlot, slotKey, measured);
+        }
       }
       return measured;
     },

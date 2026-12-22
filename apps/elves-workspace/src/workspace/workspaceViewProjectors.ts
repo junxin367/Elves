@@ -2177,7 +2177,8 @@ export interface ProjectTurnsOptions {
   readonly transcriptEvents?: ReadonlyMap<string, unknown>;
   // 按 6072e9be6 恢复（LP-0067）：旧位置 assets/harness/features/queue/sent-display.js；历史同步空档合并已确认消息并按 confirmationOrder 保序。
   readonly confirmedMessages?: readonly ConfirmedMessageRecord[];
-  readonly knownTurnIds?: readonly string[];
+  readonly knownTurnIds?: readonly string[] | null;
+  readonly hasOlder?: boolean;
   readonly explicitRemovalIds?: readonly string[];
 }
 
@@ -3075,6 +3076,29 @@ type TurnContentPart =
 
 // 按 v0.1.3 基线还原（UIP-0126、UIP-0127、UIP-0128、UIP-0129 / history-view.js:426-694）：
 // 将整轮中间过程说明（commentary）、工具步骤与子智能体归并至统一活动组（含 activity-continuation 续接组与整轮耗时），仅最终回复独立挂载操作栏（桌面与手机共用）。
+export function projectSideTranscriptItems(
+  threadSlice:
+    | {
+        readonly turns?: readonly ThreadTurnRecord[];
+        readonly sessionPlan?: readonly unknown[] | null;
+        readonly order?: readonly string[] | null;
+        readonly hasOlder?: boolean;
+        readonly windowMode?: string;
+      }
+    | null
+    | undefined,
+  confirmedMessages: readonly ConfirmedMessageRecord[] | undefined,
+  opts: { readonly backend?: ConversationBackend; readonly threadId?: string | null; readonly cwd?: string },
+): ExtendedTranscriptItem[] {
+  return projectTurnsToTranscript(threadSlice?.turns, {
+    ...opts,
+    sessionPlan: threadSlice?.sessionPlan,
+    confirmedMessages: threadSlice?.windowMode === "detached" ? undefined : confirmedMessages,
+    knownTurnIds: threadSlice?.order ?? undefined,
+    hasOlder: threadSlice?.hasOlder === true,
+  });
+}
+
 export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | undefined, options?: ProjectTurnsOptions): ExtendedTranscriptItem[] {
   const items: ExtendedTranscriptItem[] = [];
   const rawTurnList = turns ?? [];
@@ -3087,7 +3111,9 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
   const turnList =
     scopedConfirmed.length > 0
       ? reconcileConfirmedMessages(scopedConfirmed, rawTurnList, {
+          threadId: options?.threadId,
           knownTurnIds: options?.knownTurnIds,
+          hasOlder: options?.hasOlder,
           explicitRemovalIds: options?.explicitRemovalIds,
         }).turns
       : rawTurnList;

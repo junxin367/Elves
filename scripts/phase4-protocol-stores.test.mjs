@@ -13211,3 +13211,306 @@ test("回归：turn/started 与空闲状态事件不得污染 receiptStore.busy�
   assert.equal(fx.receipt.getState().getActivityForTarget("main", mainTargetKey).busy, false, "全部写令牌释放后 busy 归零");
   assert.equal(fx.receipt.getState().owners.main?.activities.busy, false, "全部写令牌释放后 owner.busy 归零");
 });
+
+test("2026-12-21 生产三缺陷与第二轮边界回归：窗口老化防堆叠、WSL 大会话编辑防旧轮复活与防双无时间戳气泡、连续多次编辑修订号守卫及虚拟锚点保序", async () => {
+  const prevSession = coreStateMod.session;
+  coreStateMod.setSession({ device: { id: "dev-20261221", createdAtMs: 1 }, capabilities: {} });
+  msgEditProtoMod.resetMessageEditProtocolState();
+  msgEditProtoMod.setEditingMessage(null);
+  try {
+    // 1) 问题1 + 边界：receiptStore 同消息多身份去重、命中原生后回写 nativeMatched/turnId，空快照保持桥接，knownTurnIds 与 Codex hasOlder 局部窗口均不堆叠孤立旧提问
+    const rs = createReceiptStore();
+    rs.getState().recordConfirmedMessage("main", { clientMessageId: "cid-m1", messageId: "q-m1", threadId: "codex-win", status: "confirmed", text: "第一问" });
+    rs.getState().recordConfirmedMessage("main", {
+      clientMessageId: "steer-rcpt-1",
+      messageId: "q-m1",
+      threadId: "codex-win",
+      status: "confirmed",
+      text: "第一问",
+    });
+    assert.equal(rs.getState().owners.main.confirmedMessages.length, 1, "同一排队消息跨引导回执 ID 不得录入双份 ConfirmedMessageRecord");
+
+    rs.getState().recordConfirmedMessage("main", { clientMessageId: "cid-m2", threadId: "codex-win", status: "confirmed", text: "第二问" });
+    const nativeWindow1 = [
+      {
+        id: "t1",
+        status: "completed",
+        items: [
+          { id: "u1", clientId: "cid-m1", type: "userMessage", text: "第一问" },
+          { id: "a1", type: "agentMessage", text: "答1" },
+        ],
+      },
+      {
+        id: "t2",
+        status: "completed",
+        items: [
+          { id: "u2", clientId: "cid-m2", type: "userMessage", text: "第二问" },
+          { id: "a2", type: "agentMessage", text: "答2" },
+        ],
+      },
+    ];
+    rs.getState().reconcileOwnerTurns("main", nativeWindow1, { threadId: "codex-win" });
+    assert.equal(
+      rs.getState().owners.main.confirmedMessages.every(r => r.nativeMatched === true && Boolean(r.turnId)),
+      true,
+      "命中原生轮次后必须回写 nativeMatched 与 turnId",
+    );
+
+    const emptyGap = rs.getState().reconcileOwnerTurns("main", [], { threadId: "codex-win" });
+    assert.equal(emptyGap.turns.length, 2, "空快照历史空档仍须桥接保活已确认消息");
+
+    const partialTail = [
+      {
+        id: "t19",
+        status: "completed",
+        items: [
+          { id: "u19", type: "userMessage", text: "第19问" },
+          { id: "a19", type: "agentMessage", text: "答19" },
+        ],
+      },
+      {
+        id: "t20",
+        status: "completed",
+        items: [
+          { id: "u20", type: "userMessage", text: "第20问" },
+          { id: "a20", type: "agentMessage", text: "答20" },
+        ],
+      },
+    ];
+    const codexAged = rs.getState().reconcileOwnerTurns("main", partialTail, { threadId: "codex-win", hasOlder: true });
+    assert.deepEqual(
+      codexAged.turns.map(t => t.id),
+      ["t19", "t20"],
+      "Codex 局部尾窗口（hasOlder=true）不得在顶部堆叠已滑出窗口的旧提问",
+    );
+    const claudeAged = rs.getState().reconcileOwnerTurns("main", partialTail, { threadId: "codex-win", knownTurnIds: ["t1", "t2", "t19", "t20"] });
+    assert.deepEqual(
+      claudeAged.turns.map(t => t.id),
+      ["t19", "t20"],
+      "Claude/AGY 权威 knownTurnIds 局部窗口不得重放窗口外旧提问",
+    );
+
+    // 2) 问题2（图1 wsl-cc-us 竞态）+ 连续二次编辑边界：HTTP 200 后紧跟未完成快照重算的旧 /api/read/history 与旧 SSE 不复活 ReA，_nativeUserId 晋升为 clientId 不出双 RCA 气泡
+    const wid = "claude-wsl-6m";
+    const live = createThreadLiveStore();
+    const receipt = createReceiptStore();
+    const sess = resetSweepSessionStore();
+    const sb = sidebarStoreMod.createSidebarStore();
+    sess.setState({ selectedThreadId: wid, deviceId: "dev-20261221", authScope: "scope-20261221", transportConnected: true });
+    live.getState().ingestThreadMeta(wid, { id: wid, backend: "claude", status: { type: "idle" } });
+    const oldReaTurn = {
+      id: "u2-rea",
+      _nativeUserId: "native-u2-rea",
+      status: "completed",
+      items: [
+        {
+          id: "u2-rea",
+          clientId: "u2-rea",
+          type: "userMessage",
+          sentAtMs: 1700000000000,
+          content: [{ type: "text", text: "使用ReA cli看看gemini的桥接为什么会这样" }],
+        },
+        { id: "tool-read", type: "commandExecution", status: "completed", command: "ls" },
+      ],
+    };
+    const oldTailTurn = {
+      id: "cid-after-rea",
+      _nativeUserId: "native-u3-old",
+      status: "completed",
+      items: [{ id: "cid-after-rea", clientId: "cid-after-rea", type: "userMessage", content: [{ type: "text", text: "后续被一并回退的消息" }] }],
+    };
+    receipt.getState().recordConfirmedMessage("main", {
+      clientMessageId: "cid-after-rea",
+      threadId: wid,
+      turnId: "cid-after-rea",
+      status: "confirmed",
+      text: "后续被一并回退的消息",
+    });
+    live.getState().ingestTurnsPatch(wid, {
+      mode: "replace",
+      turns: [{ id: "t1", _nativeUserId: "native-u1", status: "completed", items: [{ id: "t1", type: "userMessage", text: "首问" }] }, oldReaTurn, oldTailTurn],
+      order: ["t1", "u2-rea", "cid-after-rea"],
+      updatedAt: 10,
+    });
+
+    let activeEditCid = "";
+    let staleBackendSnapshot = true;
+    const ctrl = convCtrlMod.createConversationController({
+      paneKind: "main",
+      initialThreadId: wid,
+      threadLiveStore: live,
+      receiptStore: receipt,
+      sessionStore: sess,
+      sidebarStore: sb,
+      transport: {
+        randomId: () => `cid-${Math.random().toString(36).slice(2, 9)}`,
+        getAuthScope: () => "scope-20261221",
+        getAuthEpoch: () => 1,
+        getDeviceId: () => "dev-20261221",
+        requestJson: async (url, init) => {
+          const body = init?.body ?? init ?? {};
+          if (url === "/api/action/editMessage") {
+            activeEditCid = body.clientUserMessageId;
+            return {
+              state: "completed",
+              result: { ok: true, confirmed: true, threadId: wid, messageId: activeEditCid, clientUserMessageId: activeEditCid, deliveryState: "accepted" },
+            };
+          }
+          if (url === "/api/read/thread") return { thread: { id: wid, backend: "claude", status: { type: "active" } } };
+          if (url === "/api/read/history" && staleBackendSnapshot) {
+            return {
+              ok: true,
+              threadId: wid,
+              turnIds: ["t1", "u2-rea", "cid-after-rea"],
+              data: [
+                oldTailTurn,
+                oldReaTurn,
+                { id: "t1", _nativeUserId: "native-u1", status: "completed", items: [{ id: "t1", type: "userMessage", text: "首问" }] },
+              ],
+              nextCursor: null,
+            };
+          }
+          return { ok: true, threadId: wid, turnIds: ["t1", activeEditCid], data: [], nextCursor: null };
+        },
+      },
+    });
+    const bridge = eventsBridgeMod.createWorkspaceEventsBridge({
+      threadLiveStore: live,
+      receiptStore: receipt,
+      sessionStore: sess,
+      sidebarStore: sb,
+      streamPacerStore: createStreamPacerExternalStore(),
+      transport: { getAuthScope: () => "scope-20261221", getAuthEpoch: () => 1, getDeviceId: () => "dev-20261221" },
+    });
+
+    await ctrl.submitMessageEdit({
+      threadId: wid,
+      turnId: "u2-rea",
+      messageId: "u2-rea",
+      prompt: "使用RCA cli看看gemini的桥接为什么会这样",
+      reloadThread: tid => ctrl.reloadThread(tid),
+    });
+    const editCidV1 = activeEditCid;
+    bridge.receive({
+      method: "claude/history/updated",
+      params: { threadId: wid, thread: { id: wid, status: { type: "active" } }, turnIds: ["t1", "u2-rea"], turns: [oldReaTurn] },
+    });
+    const afterStaleRace = live.getState().byThreadId[wid].turns;
+    assert.equal(
+      afterStaleRace.some(t => t.id === "u2-rea" || t.id === "cid-after-rea"),
+      false,
+      "编辑后滞后的旧快照重读与晚到 SSE 均不得复活已裁剪的 ReA 或后续旧轮",
+    );
+    assert.equal(afterStaleRace.length, 2, "仅保留 t1 与 1 条新 RCA 确认气泡");
+
+    // 模拟先到达未映射 native_user UUID 快照，随后晋升为 editCidV1：必须原地替换旧 UUID 轮并核销合成轮，严禁出现双 RCA 气泡
+    bridge.receive({
+      method: "claude/history/updated",
+      params: {
+        threadId: wid,
+        thread: { id: wid, status: { type: "active" } },
+        turnIds: ["t1", "native-rca-v1"],
+        turns: [
+          {
+            id: "native-rca-v1",
+            _nativeUserId: "native-rca-v1",
+            status: "inProgress",
+            items: [
+              {
+                id: "native-rca-v1",
+                clientId: "native-rca-v1",
+                type: "userMessage",
+                content: [{ type: "text", text: "使用RCA cli看看gemini的桥接为什么会这样" }],
+              },
+            ],
+          },
+        ],
+      },
+    });
+    bridge.receive({
+      method: "claude/history/updated",
+      params: {
+        threadId: wid,
+        thread: { id: wid, status: { type: "idle" } },
+        turnIds: ["t1", editCidV1],
+        sessionPlan: [{ step: "核查桥接", status: "completed" }],
+        turns: [
+          {
+            id: editCidV1,
+            _nativeUserId: "native-rca-v1",
+            status: "completed",
+            items: [
+              {
+                id: editCidV1,
+                clientId: editCidV1,
+                type: "userMessage",
+                sentAtMs: 1700000010000,
+                content: [{ type: "text", text: "使用RCA cli看看gemini的桥接为什么会这样" }],
+              },
+            ],
+          },
+        ],
+      },
+    });
+    assert.deepEqual(
+      live.getState().byThreadId[wid].turns.map(t => t.id),
+      ["t1", editCidV1],
+      "_nativeUserId 晋升为 clientId 后必须淘汰旧 UUID 轮与合成确认轮，仅留唯一 RCA 轮",
+    );
+    assert.equal(live.getState().byThreadId[wid].sessionPlan?.length, 1, "claude/history/updated 须同步写入 sessionPlan");
+
+    // 连续二次编辑同一轮（v1 -> v2）：旧 v1 虽曾记入 appliedMessageEdits，但被二次编辑淘汰后绝不得凭旧修订号复活
+    staleBackendSnapshot = false;
+    await ctrl.submitMessageEdit({
+      threadId: wid,
+      turnId: editCidV1,
+      messageId: editCidV1,
+      prompt: "使用RCA cli v2",
+    });
+    const editCidV2 = activeEditCid;
+    bridge.receive({
+      method: "claude/history/updated",
+      params: {
+        threadId: wid,
+        thread: { id: wid, status: { type: "active" } },
+        turnIds: ["t1", editCidV1],
+        turns: [
+          {
+            id: editCidV1,
+            _nativeUserId: "native-rca-v1",
+            status: "completed",
+            items: [{ id: editCidV1, clientId: editCidV1, type: "userMessage", content: [{ type: "text", text: "使用RCA cli看看gemini的桥接为什么会这样" }] }],
+          },
+        ],
+      },
+    });
+    assert.equal(
+      live.getState().byThreadId[wid].turns.some(t => t.id === editCidV1),
+      false,
+      "连续二次编辑后上一版 v1 快照不得命中旧 appliedMessageEdits 复活",
+    );
+    assert.equal(
+      live.getState().byThreadId[wid].turns.some(t => t.id === `remote-confirmed-turn:${editCidV2}`),
+      true,
+    );
+
+    // 3) 问题3：reconcileLiveTailTurns 对锚定在已知轮次之间的虚拟确认轮保持相对位置稳定，不发生首尾乒乓互换
+    const { reconcileLiveTailTurns } = await import("../apps/elves-workspace/src/protocol/conversation/windowed-transcript.ts");
+    const anchoredMap = new Map([
+      ["k1", { id: "k1", items: [] }],
+      ["remote-confirmed-turn:mid", { id: "remote-confirmed-turn:mid", remoteConfirmedDisplay: true, items: [] }],
+      ["k2", { id: "k2", items: [] }],
+      ["live-tail-new", { id: "live-tail-new", status: "inProgress", items: [] }],
+    ]);
+    reconcileLiveTailTurns(["k1", "k2"], anchoredMap, { enforceContiguousTail: true });
+    assert.deepEqual(
+      [...anchoredMap.keys()],
+      ["k1", "remote-confirmed-turn:mid", "k2", "live-tail-new"],
+      "锚定虚拟轮保持在 k1 与 k2 之间不跳往尾部，真实未知新轮保持在末尾",
+    );
+  } finally {
+    msgEditProtoMod.resetMessageEditProtocolState();
+    msgEditProtoMod.setEditingMessage(null);
+    coreStateMod.setSession(prevSession);
+  }
+});
