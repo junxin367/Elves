@@ -221,7 +221,7 @@ pub(crate) fn validate_browser_url(raw: &str) -> Result<&str, LaunchError> {
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 fn default_title_hint(action: &LaunchAction) -> String {
     match action {
         LaunchAction::Executable { current_dir, .. } => current_dir
@@ -238,11 +238,9 @@ fn default_title_hint(action: &LaunchAction) -> String {
 }
 
 /// 从文件或目录路径提取小写窗口标题提示；
-/// 对 Windows 盘符根目录（如 `E:\`）归一化为 `(e:)`，以匹配各语言版本 Explorer 的卷标题。
+/// 对 Windows 盘符根目录（如 `E:\`）归一化为 `(e:)`，以匹配各语言版本 Explorer 的卷标题；
+/// 同时按 `\` / `/` 解析 Windows 盘符路径末段，确保在 macOS/Linux 上执行跨平台单测结果一致。
 pub fn path_title_hint(path: &Path) -> String {
-    if let Some(name) = path.file_name() {
-        return name.to_string_lossy().to_lowercase();
-    }
     let normalized = strip_verbatim_prefix(path, false)
         .to_string_lossy()
         .into_owned();
@@ -255,6 +253,17 @@ pub fn path_title_hint(path: &Path) -> String {
         && let Some(segment) = rest.split('\\').rfind(|part| !part.is_empty())
     {
         return segment.to_lowercase();
+    }
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+        && let Some(segment) = trimmed.split(['\\', '/']).rfind(|part| !part.is_empty())
+    {
+        return segment.to_lowercase();
+    }
+    if let Some(name) = path.file_name() {
+        return name.to_string_lossy().to_lowercase();
     }
     normalized.to_lowercase()
 }
