@@ -7,7 +7,6 @@ Android 使用 `apps/elves-android/version.properties` 独立版本，与Elves �
 | 触发条件 | 检查与产物 | 是否发布 |
 | --- | --- | --- |
 | PR 修改 Android 相关文件 | `pr-build.yml` 执行 Debug 构建和 lint，不读取签名 secrets；无关 PR 跳过 Android job | 否 |
-| `main` 推送 Android 相关文件 | `android-apk.yml` 正式签名 Release、lint、APK 元信息与摘要校验，上传 Actions Artifacts | 否 |
 | 推送 `android-v<versionName>` 标签 | 正式构建后校验标签、版本和递增的 `versionCode`，发布独立 Android Release | 是 |
 | 手动 Debug | 指定 ref 或当前 workflow ref 构建、lint，上传 Actions Artifacts | 否 |
 | 手动 Release，tag 留空 | 当前 workflow ref 正式构建、lint，上传 Actions Artifacts | 否 |

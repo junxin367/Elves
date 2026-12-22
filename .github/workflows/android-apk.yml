@@ -1,21 +1,11 @@
 name: Android APK
 run-name: Android ${{ inputs.tag || github.ref_name }} ${{ inputs.configuration || 'Release' }}
 
+# 用户要求（2026-12-22）：推送 main 分支代码不自动触发 Android APK 构建，
+# 仅在推送 android-v* 发布标签或手动 workflow_dispatch 时执行；避免日常提交频繁占用 runner。
 on:
   push:
-    branches: [main]
     tags: ["android-v*"]
-    paths:
-      - "apps/elves-android/**"
-      - "!apps/elves-android/**/build/**"
-      - "!apps/elves-android/.gradle/**"
-      - "!apps/elves-android/local.properties"
-      - "assets/harness/**"
-      - "packages/elves-ui/**"
-      - "apps/elves-workspace/**"
-      - "scripts/*android*.ps1"
-      - "build.ps1"
-      - ".github/workflows/android-apk.yml"
   workflow_dispatch:
     inputs:
       configuration:
