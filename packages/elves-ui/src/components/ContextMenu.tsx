@@ -70,7 +70,7 @@ export interface ContextMenuActionItem {
   type?: "item";
   id: string;
   label: string;
-  /** 可选原生悬停提示（LP-0334 按 6072e9be6 恢复：文件不存在删除提示与 title 一致） */
+  /** 兼容保留的数据字段；按用户要求菜单项按钮不再向 DOM 渲染浏览器原生 title 悬停提示，无障碍禁用说明统一经 ariaLabel 透传 */
   title?: string;
   /** 可选无障碍说明（LP-0197 / LP-0741 按 6072e9be6 恢复：透传禁用完整原因至 aria-label） */
   ariaLabel?: string;
@@ -381,7 +381,7 @@ function ContextMenuPanel({
             }}
             type="button"
             role="menuitem"
-            title={item.title}
+            // 按用户要求右键/操作菜单项不再向 DOM 渲染浏览器原生 title 悬停提示，读屏说明保留 ariaLabel
             aria-label={item.ariaLabel}
             disabled={item.disabled}
             aria-haspopup={isSubmenuParent ? "menu" : undefined}
@@ -437,7 +437,6 @@ function ContextMenuPanel({
               <span className="flex min-w-0 flex-1 flex-col gap-[var(--menu-label-gap,4px)]">
                 <span className="min-w-0 truncate whitespace-nowrap">{item.label}</span>
                 <span
-                  title={item.description}
                   className={cn(
                     "menu-description block max-w-full min-w-0 truncate text-[length:var(--menu-description-font-size,11px)] leading-[1.5]",
                     highlighted ? "text-fg-secondary" : "text-muted",

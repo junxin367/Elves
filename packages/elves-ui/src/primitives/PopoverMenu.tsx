@@ -322,8 +322,8 @@ export function MenuHelpLink({ help, inHeader = false, className }: MenuHelpLink
 
 /**
  * 弹层顶部标题与帮助栏（供 Select 与 PopoverMenu 共用，W-21）：
- * 用户要求 Codex 顶部标题与“了解更多”同一行（.popup-header）；完整标题保留在 DOM 和悬停提示中，
- * 窄屏优先保留帮助入口，标题省略但完整文字仍可通过 title 提示读取。
+ * 用户要求 Codex 顶部标题与“了解更多”同一行（.popup-header）；窄屏优先保留帮助入口，标题单行省略，
+ * 且按用户要求不再设置浏览器原生 title 悬停提示。
  */
 export function MenuPopupHeader({
   title,
@@ -342,7 +342,6 @@ export function MenuPopupHeader({
     return (
       <div data-popup-header="true" className="popup-header flex min-w-0 shrink-0 items-center gap-[var(--menu-item-gap,8px)] border-b border-menu-divider">
         <div
-          title={title}
           className={cn(
             "popup-title min-w-0 flex-1 truncate py-[var(--menu-item-padding-block,5px)] pl-[var(--menu-item-padding-inline,10px)] pr-0 text-[length:var(--menu-font-size,13px)] leading-[1.4] text-fg select-none",
             titleClassName,
@@ -359,7 +358,6 @@ export function MenuPopupHeader({
     <>
       {title ? (
         <div
-          title={title}
           className={cn(
             "popup-title shrink-0 px-[var(--menu-item-padding-inline,10px)] py-[var(--menu-item-padding-block,5px)] text-[length:var(--menu-font-size,13px)] leading-[1.4] text-fg select-none",
             titleClassName,
@@ -1058,10 +1056,9 @@ export function PopoverMenu({
                           >
                             <span className={cn("menu-item-name", isInlineDesc ? "shrink-0" : "min-w-0 [overflow-wrap:anywhere]")}>{item.label}</span>
                             {item.description ? (
-                              /* 用户要求菜单项中的描述文本保持单行、不换行，超出显示范围的部分隐藏（省略号截断，完整内容保留在 title 提示中）；
+                              /* 用户要求菜单项中的描述文本保持单行、不换行，超出显示范围的部分隐藏（省略号截断），且不再设置浏览器原生 title 提示；
                                * 仅约束菜单项描述，保留 .popup-note 与空状态等独立说明块多行可读。 */
                               <span
-                                title={item.description}
                                 className={cn(
                                   "menu-description block max-w-full min-w-0 truncate text-[length:var(--menu-description-font-size,11px)] leading-[1.5]",
                                   isInlineDesc && "flex-1",

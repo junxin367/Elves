@@ -996,11 +996,17 @@ test("LP-0003：兼容 6 个旧版 elves-* 存储键（授权归属、失败输�
 });
 
 test("LP-0334：文件不存在删除提示带 title 无重试按钮，open-in 30 秒短缓存强制复核失败或换授权自动清空（搬运 03-files 用例）", async () => {
-  // 1) ContextMenu 源码断言：文件不存在错误仅渲染禁用项且同时设置 title="文件不存在或已删除"，button 透传 title={item.title}
-  // 对齐旧用例 03-files-subagents-filters.case.mjs:3537-3557,3681-3686
+  // 1) ContextMenu 源码断言：文件不存在错误仅渲染禁用项且保留 data 字段 title="文件不存在或已删除"，button 不再渲染浏览器原生 title
+  // 对齐旧用例 03-files-subagents-filters.case.mjs:3537-3557,3681-3686 与后续去除菜单原生 title 要求
   const contextMenuSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/components/ContextMenu.tsx"), "utf8");
-  assert.match(contextMenuSrc, /title\?:\s*string/, "ContextMenuActionItem 必须支持 title 字段");
-  assert.match(contextMenuSrc, /title=\{item\.title\}/, "ContextMenuPanel 按钮必须透传 title={item.title}");
+  assert.match(contextMenuSrc, /title\?:\s*string/, "ContextMenuActionItem 必须保留 title 数据字段兼容调用方");
+  assert.doesNotMatch(contextMenuSrc, /title=\{item\.(?:title|description)\}/, "ContextMenuPanel 不得向 DOM 渲染浏览器原生 title");
+  const popoverMenuSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/PopoverMenu.tsx"), "utf8");
+  assert.doesNotMatch(popoverMenuSrc, /<(?:div|span|button)\b[^>]*\btitle=\{(?:title|item\.description)\}/, "PopoverMenu 标题与描述不得渲染浏览器原生 title");
+  const selectSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/Select.tsx"), "utf8");
+  assert.doesNotMatch(selectSrc, /title=\{option\.(?:label|description)\}/, "Select 下拉选项与描述不得渲染浏览器原生 title");
+  const toolbarMenusSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ComposerToolbarMenus.tsx"), "utf8");
+  assert.doesNotMatch(toolbarMenusSrc, /role="menuitemradio"[\s\S]{0,160}title=\{entry\.displayName\}/, "模型菜单选项不得渲染浏览器原生 title");
   assert.match(
     contextMenuSrc,
     /文件不存在或已删除[\s\S]{0,160}title:\s*"文件不存在或已删除"|title:\s*"文件不存在或已删除"[\s\S]{0,160}文件不存在或已删除/,

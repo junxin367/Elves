@@ -560,7 +560,6 @@ export function ComposerModelEffortMenu({
                   role="menuitemradio"
                   aria-checked={selected}
                   aria-label={entry.displayName}
-                  title={entry.displayName}
                   onClick={() => handleSelectModel(entry)}
                   className={cn(
                     "elves-focus-ring flex w-full shrink-0 cursor-pointer items-center justify-between gap-[var(--menu-item-gap,8px)] rounded-[var(--radius-control,8px)] border-0 bg-transparent px-[var(--menu-item-padding-inline,10px)] py-[var(--menu-item-padding-block,5px)] text-left text-[length:var(--menu-font-size,13px)] leading-[1.4] text-fg select-none hover:bg-hover",

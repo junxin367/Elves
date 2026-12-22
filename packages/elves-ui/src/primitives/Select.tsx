@@ -694,10 +694,10 @@ export function Select<T extends string = string>({
         type="button"
         role="option"
         // 按 v0.1.3 基线还原（UIP-0121）：选项按钮显式设置 aria-label={option.label}，使无障碍名称仅含短标题、不拼接下方描述（桌面与手机共用）。
+        // 按用户要求不再为下拉选项设置浏览器原生 title 悬停提示。
         aria-label={option.label}
         aria-selected={isSelected}
         disabled={option.disabled}
-        title={option.label}
         data-value={option.value}
         data-pinned={isPinnedItem ? "true" : undefined}
         data-description-placement={placement}
@@ -745,7 +745,6 @@ export function Select<T extends string = string>({
           <span className={cn("menu-item-name", isInlineDesc ? "shrink-0" : "min-w-0 [overflow-wrap:anywhere]", option.labelClassName)}>{option.label}</span>
           {option.description ? (
             <span
-              title={option.description}
               className={cn(
                 "menu-description block max-w-full min-w-0 truncate text-[length:var(--menu-description-font-size,11px)] leading-[1.5]",
                 isInlineDesc && "flex-1",

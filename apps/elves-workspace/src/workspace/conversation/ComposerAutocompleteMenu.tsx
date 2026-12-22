@@ -291,7 +291,7 @@ function SlashAutocompleteBody({
               const label = (item.displayName || item.name).replace(/^\/+/, "");
               const accessibleLabel = resolveSlashOptionAccessibleLabel(item as SlashAutocompleteItemWithHint);
               return (
-                // 按 6072e9be6 恢复（LP-0835）：旧位置 assets/harness/ui/tooltip.js:5-160；Slash 技能候选项改用主题化 300ms 提示层。
+                // 按 6072e9be6 恢复（LP-0835）：旧位置 assets/harness/ui/tooltip.js:5-160；Slash 技能候选项改用主题化 300ms 提示层，不再设置原生 title。
                 <ComposerHoverTooltip key={item.id} content={item.description || label} className="block w-full min-w-0">
                   <button
                     id={optionId}
@@ -301,7 +301,6 @@ function SlashAutocompleteBody({
                     aria-label={accessibleLabel}
                     disabled={item.disabled}
                     aria-disabled={item.disabled || undefined}
-                    title={item.description || label}
                     onMouseEnter={() => {
                       if (!item.disabled) onActiveIndexChange(idx);
                     }}

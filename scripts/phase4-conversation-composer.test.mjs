@@ -9421,7 +9421,7 @@ test("[LP-0835] 编辑区与底栏提示统一接入主题化 300ms Tooltip 并�
       onSelectFileMention: () => {},
     }),
   );
-  assert.ok(slashHtml.includes('title="代码审查技能"'));
+  assert.doesNotMatch(slashHtml, /skill-option[^>]*\stitle="/, "Slash 技能补全选项不得设置浏览器原生 title");
   const atHtml = renderToStaticMarkup(
     React.createElement(menuMod.ComposerAutocompleteMenu, {
       activeQuery: { trigger: "@", start: 0, end: 1, raw: "@", query: "" },
