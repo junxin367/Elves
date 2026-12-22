@@ -3834,6 +3834,51 @@ test("[LP-0352] 缓存倒计时无总用量时隐藏，切换会话、隐藏页�
     /createComposerMetricsCacheTimerController/,
     "ComposerFooterBar 必须经 createComposerMetricsCacheTimerController 管理缓存倒计时生命周期",
   );
+  // 长期回归：对齐基线 6072e9be6（metrics.js:775），渲染期与 sync 均读取实时 Date.now()，防止陈旧 state nowMs 导致显示超过模型 TTL。
+  assert.doesNotMatch(
+    footerSrc,
+    /const \[nowMs, setNowMs\] = useState\(\(\) => Date\.now\(\)\)/,
+    "ComposerMetricsStrip 不得将参与倒计时计算的 nowMs 冻结在挂载初值 useState 中",
+  );
+  assert.match(footerSrc, /const nowMs = Date\.now\(\);/, "ComposerMetricsStrip 须在每次渲染时读取实时 Date.now()");
+  assert.match(
+    footerSrc,
+    /const cacheCountdown = resolveComposerMetricsCacheCountdown\(snapshot, nowMs\);/,
+    "ComposerMetricsStrip 须直接按实时 nowMs 计算 cacheCountdown，不得用旧 nowMs 包裹 useMemo",
+  );
+  assert.match(
+    footerSrc,
+    /cacheTimerCtrlRef\.current\?\.sync\(\{ snapshot, sessionKey, connected, now: Date\.now\(\) \}\);/,
+    "ComposerMetricsStrip 同步 cacheTimer 时须传入实时 Date.now()",
+  );
+
+  // 推进虚拟时钟模拟停留在会话 6 分钟后收到 15 分钟缓存窗口：渲染输出必须为「缓存 15分」，不得出现「缓存 21分」
+  const origDateNow = Date.now;
+  let fakeNow = baseNow;
+  Date.now = () => fakeNow;
+  try {
+    const initialHtml = renderToStaticMarkup(
+      React.createElement(footerMod.ComposerMetricsStrip, {
+        metrics: { ...fullSnap, cacheExpiresAtMs: fakeNow + 15 * 60_000 },
+        connected: true,
+        sessionKey: "thread-cache-ttl",
+      }),
+    );
+    assert.match(initialHtml, /缓存 15分/, "初始 15 分钟缓存窗口须显示缓存 15分");
+
+    fakeNow = baseNow + 6 * 60_000;
+    const afterWaitHtml = renderToStaticMarkup(
+      React.createElement(footerMod.ComposerMetricsStrip, {
+        metrics: { ...fullSnap, cacheExpiresAtMs: fakeNow + 15 * 60_000 },
+        connected: true,
+        sessionKey: "thread-cache-ttl",
+      }),
+    );
+    assert.match(afterWaitHtml, /缓存 15分/, "时钟推进 6 分钟后收到新 15 分钟窗口须显示缓存 15分，而非 21分");
+    assert.doesNotMatch(afterWaitHtml, /21分/);
+  } finally {
+    Date.now = origDateNow;
+  }
 });
 
 // LP-0352：旧用例搬自 scripts/harness-ui-state/10-workspace-metrics-prosemirror.case.mjs:2559「会话底栏统计离线中止读取，旧回执不回写且重新连接立即补读」

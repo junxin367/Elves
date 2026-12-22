@@ -205,21 +205,24 @@ export function ComposerMetricsStrip({
   // 按 6072e9be6 恢复（LP-0270）：旧位置 assets/harness/features/composer/metrics.js:372-383；
   // 弹窗打开态绑定当前 sessionKey，切换会话时同步收起旧弹窗并停止读秒，防止跨会话残留。
   const [detailPopover, setDetailPopover] = useState<{ readonly open: boolean; readonly sessionKey: string }>(() => ({ open: false, sessionKey }));
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  // 对齐基线 6072e9be6（features/composer/metrics.js:775）：tickNowMs 仅用作定时器/弹窗触发重绘信号，
+  // 计算缓存倒计时、同步定时器与本轮耗时时统一读取实时 Date.now()，避免挂载或无计时期间滞后导致显示超过模型 TTL（如 15 分钟模型显示 21 分钟）。
+  const [tickNowMs, setTickNowMs] = useState(() => Date.now());
+  const nowMs = Date.now();
   // 按 6072e9be6 恢复（LP-0352）：旧位置 assets/harness/features/composer/metrics.js:774-776；无总用量时隐藏缓存倒计时且不创建计时器。
-  const cacheCountdown = useMemo(() => resolveComposerMetricsCacheCountdown(snapshot, nowMs), [snapshot, nowMs]);
+  const cacheCountdown = resolveComposerMetricsCacheCountdown(snapshot, nowMs);
   // 按 v0.1.3 基线还原（UIP-0173，baseline-src ui/tooltip.js:55-59,68）：锚定首组文字 .composer-metric-group（桌面 x=499px、手机与侧边一致）并保留 6px 上下间距（y=778.84px）。
   const firstGroupRef = useRef<HTMLSpanElement | null>(null);
   const cacheTimerCtrlRef = useRef<ReturnType<typeof createComposerMetricsCacheTimerController> | null>(null);
   if (!cacheTimerCtrlRef.current) {
     cacheTimerCtrlRef.current = createComposerMetricsCacheTimerController({
-      onTick: () => setNowMs(Date.now()),
+      onTick: () => setTickNowMs(Date.now()),
     });
   }
   const durationTimerCtrlRef = useRef<ReturnType<typeof createComposerMetricsDurationTimerController> | null>(null);
   if (!durationTimerCtrlRef.current) {
     durationTimerCtrlRef.current = createComposerMetricsDurationTimerController({
-      onTick: () => setNowMs(Date.now()),
+      onTick: () => setTickNowMs(Date.now()),
     });
   }
 
@@ -232,8 +235,8 @@ export function ComposerMetricsStrip({
   }, []);
 
   useEffect(() => {
-    cacheTimerCtrlRef.current?.sync({ snapshot, sessionKey, connected, now: nowMs });
-  }, [snapshot, sessionKey, connected, nowMs]);
+    cacheTimerCtrlRef.current?.sync({ snapshot, sessionKey, connected, now: Date.now() });
+  }, [snapshot, sessionKey, connected, tickNowMs]);
 
   // 按 v0.1.3 基线还原（UIP-0167）：透传由轮次记录补齐的工具/压缩耗时并按 8 项基线顺序展示（桌面与手机共用）。
   // 用户要求工具和压缩耗时只进入对应轮次的 Token 弹窗，不改底栏及其他页面；未返回字段整项省略。（LP-0498 按 6072e9be6 恢复）
@@ -291,7 +294,7 @@ export function ComposerMetricsStrip({
     <PopoverRoot
       open={detailOpen}
       onOpenChange={nextOpen => {
-        if (nextOpen) setNowMs(Date.now());
+        if (nextOpen) setTickNowMs(Date.now());
         setDetailPopover({ open: nextOpen, sessionKey });
       }}
     >
