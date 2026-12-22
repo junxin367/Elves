@@ -659,20 +659,21 @@ impl HarnessController {
                         .side_presence(payload, authorization)
                         .await
                 }
-                HarnessAction::Read(
-                    ReadAction::BackgroundTaskRecords | ReadAction::BackgroundTaskDetail,
-                ) => {
+                HarnessAction::Read(ReadAction::BackgroundTasks) => {
+                    self.engines.antigravity().live_background_tasks(id).await
+                }
+                HarnessAction::Read(ReadAction::BackgroundTaskDetail) => {
                     self.engines
                         .antigravity()
-                        .task_records(id, payload["taskId"].as_str())
+                        .background_task_detail(id, payload["taskId"].as_str())
                         .await
                 }
-                HarnessAction::Read(ReadAction::BackgroundTasks)
-                | HarnessAction::Command(CommandAction::StopBackgroundTask) => Err(ApiError::new(
-                    409,
-                    "AGY 尚无已验证的实时后台任务列表和单任务停止接口",
-                )
-                .into()),
+                HarnessAction::Read(ReadAction::BackgroundTaskRecords) => {
+                    self.engines.antigravity().task_records(id, None).await
+                }
+                HarnessAction::Command(CommandAction::StopBackgroundTask) => {
+                    Err(ApiError::new(409, "AGY 后台命令为只读展示，不支持单任务停止").into())
+                }
                 HarnessAction::Command(cmd) => {
                     self.engines
                         .antigravity()

@@ -58,6 +58,7 @@ export interface ConversationPaneCapabilities {
   readonly canUseSkills: boolean;
   readonly canUseGoalAndSchedule: boolean;
   readonly canQuote: boolean;
+  readonly backgroundTasksIndicator?: boolean;
   readonly readOnly: boolean;
 }
 

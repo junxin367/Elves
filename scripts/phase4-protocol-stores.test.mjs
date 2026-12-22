@@ -14112,3 +14112,54 @@ test("Milestone-3 会话消息深度边界回归：流式缓释主键帧驱动�
     );
   }
 });
+
+test("OPT-036：thread/status/changed 实时同步 backgroundTaskItems 至 threadLiveStore 与侧栏，归零 [] 清空过期摘要", async () => {
+  const { createWorkspaceEventsBridge } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/eventsBridge.ts");
+  const { createSidebarStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/sidebarStore.ts");
+  const { useSessionStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/sessionStore.ts");
+
+  const prevSnap = useSessionStore.getState();
+  try {
+    const tid = "agy-live-bg-1";
+    const live = createThreadLiveStore();
+    const receipt = createReceiptStore();
+    const sb = createSidebarStore();
+    useSessionStore.getState().syncFromCoreState({
+      selectedThreadId: tid,
+      sidebar: {
+        threads: [{ id: tid, backend: "antigravity", status: { type: "active" }, backgroundTaskItems: [], backgroundTasks: "1 shell" }],
+        pinned: [],
+        projects: [],
+      },
+    });
+    live.getState().ingestThreadMeta(tid, { id: tid, backend: "antigravity", backgroundTaskItems: [], backgroundTasks: "1 shell" });
+
+    const bridge = createWorkspaceEventsBridge({
+      sessionStore: useSessionStore,
+      threadLiveStore: live,
+      receiptStore: receipt,
+      sidebarStore: sb,
+      getSelectedThreadId: () => tid,
+    });
+
+    const runningItem = { id: "task-39", kind: "shell", status: "running", name: "git diff", canStop: false, outputKind: "live" };
+    bridge.receive({
+      method: "thread/status/changed",
+      params: { threadId: tid, status: { type: "active" }, backgroundTaskItems: [runningItem] },
+    });
+    assert.deepEqual(live.getState().byThreadId[tid].thread.backgroundTaskItems, [runningItem]);
+    assert.deepEqual(useSessionStore.getState().sidebar.threads.find(item => item.id === tid)?.backgroundTaskItems, [runningItem]);
+
+    bridge.receive({
+      method: "thread/status/changed",
+      params: { threadId: tid, status: { type: "idle" }, backgroundTaskItems: [] },
+    });
+    assert.deepEqual(live.getState().byThreadId[tid].thread.backgroundTaskItems, []);
+    assert.equal(live.getState().byThreadId[tid].thread.backgroundTasks, null, "空明细 [] 须清空 threadLiveStore 旧摘要");
+    const rowAfter = useSessionStore.getState().sidebar.threads.find(item => item.id === tid);
+    assert.deepEqual(rowAfter?.backgroundTaskItems, []);
+    assert.equal(rowAfter?.backgroundTasks, undefined, "空明细 [] 须清空侧栏旧摘要");
+  } finally {
+    useSessionStore.getState().syncFromCoreState({ selectedThreadId: prevSnap.selectedThreadId, sidebar: prevSnap.sidebar });
+  }
+});

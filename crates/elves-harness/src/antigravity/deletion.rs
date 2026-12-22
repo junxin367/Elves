@@ -1288,6 +1288,7 @@ impl permanent::Backend for Antigravity {
             self.requests.lock().await.remove(id);
             self.syncing_discovered.lock().await.remove(id);
             self.subagent_discovery_cache.lock().await.remove(id);
+            self.remove_live_task_tracker(id);
             if let Ok(mut tracker) = self.side_presence.lock() {
                 tracker.remove_thread(id);
             }

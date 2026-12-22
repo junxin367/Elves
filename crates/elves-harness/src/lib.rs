@@ -148,6 +148,7 @@ pub mod storage_upgrade;
 #[cfg(windows)]
 mod terminal_launch;
 
+pub mod managed_hooks;
 mod service;
 mod video;
 mod workspace;
@@ -160,6 +161,7 @@ use credentials::lock_access_key_store;
 use credentials::{AccessKey, AccessKeyStore};
 pub use credentials::{access_credentials_status, configure_access_key};
 pub use frp_tunnel::program_directory as frp_program_directory;
+pub use managed_hooks::{UNINSTALL_MANAGED_HOOKS_ARG, run_uninstall_managed_hooks_for_installer};
 #[cfg(not(windows))]
 pub use service::stop_owned_unix_service_fallback;
 pub use service::{

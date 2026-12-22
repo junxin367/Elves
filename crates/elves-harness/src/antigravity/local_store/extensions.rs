@@ -439,7 +439,8 @@ pub(crate) fn compute_skills_mcp_fingerprint(
     let mut records: Vec<String> = Vec::new();
 
     push_file_fingerprint(&mut records, "mcp", &mcp_config_path(root));
-    // 同步跟踪 `~/.gemini/config/skills.json` 及工作区 `.agents/skills.json`（含顶层 `exclude` 开关变更），确保共享宿主及时温和换代。
+    push_file_fingerprint(&mut records, "hooks_json", &hooks_config_path(root));
+    // 同步跟踪 `~/.gemini/config/{hooks,skills}.json` 及工作区 `.agents/skills.json`，确保共享宿主在扩展或钩子变更后及时温和换代。
     push_file_fingerprint(&mut records, "skills_json", &skills_config_path(root));
     if let Some(ws) = workspace_root.filter(|p| p.is_absolute()) {
         push_file_fingerprint(
@@ -621,6 +622,7 @@ async fn update_json_toggle_config(
     expected_revision: &str,
     change: &Value,
     labels: ToggleConfigLabels,
+    wsl_write_target: Option<(&str, &str)>,
     authorization: &HarnessAuthorization,
     apply: impl FnOnce(&mut Value, &str, bool) -> Result<(), ApiError>,
 ) -> Result<(), ApiError> {
@@ -639,6 +641,20 @@ async fn update_json_toggle_config(
     let mut document = parse_json_config_document(&text, labels.file_label)?;
     apply(&mut document, id, enabled)?;
     let output = elves_core::format_json_preserving_style(&text, &document);
+    if let Some((distribution, user)) =
+        wsl_write_target.filter(|_| crate::managed_hooks::should_use_wsl_user_write(false, path))
+    {
+        return crate::managed_hooks::write_wsl_hook_json_guarded(
+            distribution,
+            user,
+            path,
+            &text,
+            &revision,
+            &output,
+            authorization,
+        )
+        .await;
+    }
     let permit = authorization
         .prepare_dispatch()
         .await
@@ -721,6 +737,7 @@ pub(crate) async fn update_mcp_server_enabled(
             invalid_enabled_err: "MCP 开关必须为布尔值",
             conflict_err: "Antigravity MCP 配置已变化，请重新读取后再保存",
         },
+        None,
         authorization,
         |document, id, enabled| {
             let server = document["mcpServers"]
@@ -745,40 +762,49 @@ pub(crate) async fn update_mcp_server_enabled(
     .await
 }
 
+fn build_raw_hook_inventory_row(name: &str, val: &Value, read_only: bool) -> Value {
+    let enabled = val["enabled"].as_bool().unwrap_or(true);
+    let mut events = Vec::new();
+    let mut rule_count = 0usize;
+    for event in HOOK_EVENTS {
+        if let Some(arr) = val.get(*event).and_then(Value::as_array)
+            && !arr.is_empty()
+        {
+            events.push(*event);
+            rule_count += arr.len();
+        }
+    }
+    let description = if events.is_empty() {
+        "未配置事件处理器".to_owned()
+    } else {
+        format!("{}（共 {} 条）", events.join("、"), rule_count)
+    };
+    json!({
+        "id": name,
+        "name": name,
+        "description": description,
+        "enabled": enabled,
+        "canToggle": !read_only,
+    })
+}
+
 /// 读取 Antigravity 用户级 `~/.gemini/config/hooks.json`（只返回具名钩子、监听事件和启停状态，不暴露 shell 命令原文）。
 pub(crate) fn read_hooks_inventory(gemini_root: &Path) -> Result<(Value, String), ApiError> {
     let path = hooks_config_path(gemini_root);
     let (document, revision) = read_json_config_object(&path, "Antigravity hooks.json")?;
-    let map = document.as_object().expect("已校验为 JSON 对象");
+    let Some(map) = document.as_object() else {
+        return Err(ApiError::new(
+            422,
+            "Antigravity hooks.json 必须为 JSON 对象",
+        ));
+    };
     let rows: Vec<(String, Value)> = map
         .iter()
         .filter(|(_, val)| val.is_object())
         .map(|(name, val)| {
-            let enabled = val["enabled"].as_bool().unwrap_or(true);
-            let mut events = Vec::new();
-            let mut rule_count = 0usize;
-            for event in HOOK_EVENTS {
-                if let Some(arr) = val.get(*event).and_then(Value::as_array)
-                    && !arr.is_empty()
-                {
-                    events.push(*event);
-                    rule_count += arr.len();
-                }
-            }
-            let description = if events.is_empty() {
-                "未配置事件处理器".to_owned()
-            } else {
-                format!("{}（共 {} 条）", events.join("、"), rule_count)
-            };
             (
                 name.to_ascii_lowercase(),
-                json!({
-                    "id": name,
-                    "name": name,
-                    "description": description,
-                    "enabled": enabled,
-                    "canToggle": true,
-                }),
+                build_raw_hook_inventory_row(name, val, false),
             )
         })
         .collect();
@@ -793,11 +819,78 @@ pub(crate) fn read_hooks_inventory(gemini_root: &Path) -> Result<(Value, String)
     ))
 }
 
+/// 读取 Antigravity `hooks.json` 并合并 Elves 内置 `elves_*` 受管钩子（含未安装占位与语法损坏零覆盖错误上报）。
+pub(crate) fn read_hooks_inventory_with_managed(
+    gemini_root: &Path,
+    is_local: bool,
+    read_only: bool,
+) -> Result<(Value, String), ApiError> {
+    let path = hooks_config_path(gemini_root);
+    let (text, revision) = permissions::read_file(&path)?;
+    let parsed_doc: Option<Value> = if text.trim().is_empty() {
+        Some(json!({}))
+    } else {
+        serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}'))
+            .ok()
+            .filter(Value::is_object)
+    };
+    let Some(document) = parsed_doc else {
+        let _ = elves_core::diagnostic_log::append_diagnostic_log(
+            "managed_hooks.corrupt_hooks_json_detected",
+            json!({ "path": path.display().to_string() }),
+        );
+        return Ok((
+            json!({
+                "data": [],
+                "enabled": Value::Null,
+                "error": "Antigravity hooks.json 存在 JSON 语法损坏或非对象结构，未覆盖原文件；请先修复文件语法后再重新读取。",
+                "message": "仅管理所选实例的用户级 ~/.gemini/config/hooks.json；检测到文件语法无效时自动锁定写入以保护原文件。",
+            }),
+            revision,
+        ));
+    };
+    let Some(map) = document.as_object() else {
+        return Err(ApiError::new(
+            422,
+            "Antigravity hooks.json 必须为 JSON 对象",
+        ));
+    };
+    let managed_id = crate::managed_hooks::HOOK_ANTIGRAVITY_COMMAND_TIMEOUT;
+    let mut rows: Vec<(String, Value)> = map
+        .iter()
+        .filter(|(name, val)| val.is_object() && name.as_str() != managed_id)
+        .map(|(name, val)| {
+            (
+                name.to_ascii_lowercase(),
+                build_raw_hook_inventory_row(name, val, read_only),
+            )
+        })
+        .collect();
+    rows.push((
+        managed_id.to_owned(),
+        crate::managed_hooks::build_antigravity_managed_hook_row(
+            map.get(managed_id),
+            is_local,
+            read_only,
+        ),
+    ));
+    let data = sort_keyed_rows(rows);
+    Ok((
+        json!({
+            "data": data,
+            "enabled": Value::Null,
+            "message": "仅管理所选实例的用户级 ~/.gemini/config/hooks.json；Elves 受管钩子支持独立启停、手动卸载与重装，插件钩子继续由插件管理。",
+        }),
+        revision,
+    ))
+}
+
 /// 切换 `~/.gemini/config/hooks.json` 中已有具名钩子的 `enabled` 字段。
 pub(crate) async fn update_hook_enabled(
     gemini_root: &Path,
     expected_revision: &str,
     change: &Value,
+    wsl_write_target: Option<(&str, &str)>,
     authorization: &HarnessAuthorization,
 ) -> Result<(), ApiError> {
     let path = hooks_config_path(gemini_root);
@@ -811,6 +904,7 @@ pub(crate) async fn update_hook_enabled(
             invalid_enabled_err: "钩子开关必须为布尔值",
             conflict_err: "Antigravity 钩子配置已变化，请重新读取后再保存",
         },
+        wsl_write_target,
         authorization,
         |document, id, enabled| {
             let hook = document

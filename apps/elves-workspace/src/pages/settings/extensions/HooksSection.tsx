@@ -3,7 +3,7 @@
 // - Codex / Claude 顶部展示「钩子设置」卡片与「开启钩子」三态总开关（支持原生默认 null）；Antigravity 无总开关；
 // - 钩子条目列表支持独立开关即时保存（含回执核对与失败锁写回滚）、只读原因/状态展示，复用 instanceAdapter 60s 热缓存与 60ms IDB 持久快照竞速。
 
-import { RevalidatingContainer, SkeletonBox, SkeletonLine, StateBlock, Switch, Tooltip, cn, showToast } from "@elves/ui";
+import { Badge, Button, RevalidatingContainer, SkeletonBox, SkeletonLine, StateBlock, Switch, Tooltip, cn, showToast } from "@elves/ui";
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { isAbortError } from "../adapter/httpClient";
 import {
@@ -116,15 +116,20 @@ function HooksInventoryBody({
   busyKey,
   onToggleGlobal,
   onToggleRow,
+  onInstallRow,
+  onUninstallRow,
 }: {
   record: InstanceSettingsPayload;
   disabled: boolean;
   busyKey: string;
   onToggleGlobal: (next: boolean) => void;
   onToggleRow: (row: InstanceInventoryRow, next: boolean) => void;
+  onInstallRow: (row: InstanceInventoryRow) => void;
+  onUninstallRow: (row: InstanceInventoryRow) => void;
 }) {
   const inventory = record.inventory ?? { data: [] };
   const rows = Array.isArray(inventory.data) ? inventory.data : [];
+  const hasInventoryError = typeof inventory.error === "string" && inventory.error.trim().length > 0;
   // Antigravity 的 hooks.json 按具名钩子单独声明 enabled，无全局总开关。
   const showGlobalSwitch = record.backend !== "antigravity";
 
@@ -146,13 +151,13 @@ function HooksInventoryBody({
 
       {inventory.message ? <p className={cn("m-0 px-0.5 leading-[1.5] text-muted", FS_XS)}>{inventory.message}</p> : null}
 
-      {rows.length === 0 ? (
+      {hasInventoryError || rows.length === 0 ? (
         /* 对齐线上基线 .ui-state-block.instance-settings-inventory-empty：直接呈现在分组区域外，留 12px 边距不套多余卡片壳。 */
         <StateBlock
-          kind={inventory.error ? "error" : "empty"}
+          kind={hasInventoryError ? "error" : "empty"}
           density="compact"
           className="m-3"
-          title={inventory.error ? "无法读取钩子" : "暂无钩子"}
+          title={hasInventoryError ? "无法读取钩子" : "暂无钩子"}
           description={inventory.error || "所选实例尚未返回钩子。"}
         />
       ) : (
@@ -163,19 +168,54 @@ function HooksInventoryBody({
               const label = row.name || row.id || row.path || "未命名钩子";
               const desc = row.description || row.transport || undefined;
               const inherited = row.enabled == null && (row.canToggle === true || Object.prototype.hasOwnProperty.call(row, "enabled"));
-              let control: ReactNode = null;
+              let primaryControl: ReactNode = null;
               if (row.canToggle === true) {
-                control = (
+                primaryControl = (
                   <TriStateSwitch label={label} value={row.enabled} disabled={disabled} loading={busyKey === rowId} onChange={next => onToggleRow(row, next)} />
                 );
               } else if (row.readOnlyReason) {
-                control = <SettingReadonlyValue>{row.readOnlyReason}</SettingReadonlyValue>;
+                primaryControl = <SettingReadonlyValue>{row.readOnlyReason}</SettingReadonlyValue>;
               } else if (typeof row.enabled === "boolean") {
-                control = <SettingReadonlyValue>{row.enabled ? "已开启" : "已关闭"}</SettingReadonlyValue>;
+                primaryControl = <SettingReadonlyValue>{row.enabled ? "已开启" : "已关闭"}</SettingReadonlyValue>;
               } else if (inherited) {
-                control = <SettingReadonlyValue>使用原生默认</SettingReadonlyValue>;
+                primaryControl = <SettingReadonlyValue>使用原生默认</SettingReadonlyValue>;
               }
-              return <SettingRow key={rowId} title={label} description={desc} control={control} />;
+              let control: ReactNode = primaryControl;
+              if (row.canUninstall === true && row.id) {
+                control = (
+                  <div className="flex items-center gap-2.5">
+                    {primaryControl}
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={disabled}
+                      loading={busyKey === `${rowId}:uninstall`}
+                      aria-label={`卸载受管钩子 ${label}`}
+                      onClick={() => onUninstallRow(row)}
+                    >
+                      卸载
+                    </Button>
+                  </div>
+                );
+              } else if (row.installed === false && row.canInstall === true && row.id) {
+                control = (
+                  <div className="flex items-center gap-2.5">
+                    {primaryControl}
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={disabled}
+                      loading={busyKey === `${rowId}:install`}
+                      aria-label={`安装受管钩子 ${label}`}
+                      onClick={() => onInstallRow(row)}
+                    >
+                      安装
+                    </Button>
+                  </div>
+                );
+              }
+              const badge = row.managed ? <Badge variant="neutral">Elves 受管钩子</Badge> : undefined;
+              return <SettingRow key={rowId} title={label} badge={badge} description={desc} control={control} />;
             })}
           </SettingsCard>
         </SettingsSection>
@@ -204,14 +244,28 @@ interface HooksEngineState {
 function assertHookSaveMatches(settings: Record<string, unknown>, res: InstanceSettingsPayload) {
   // 核对保存回执中的实际值与提交目标一致，防止外部并发覆盖导致静默漂移。
   for (const [k, v] of Object.entries(settings)) {
-    const actual =
-      k === "enabled"
-        ? res.inventory?.enabled
-        : k === "hook" && v && typeof v === "object"
-          ? res.inventory?.data?.find(row => row.id === (v as { id: string }).id)?.enabled
-          : undefined;
-    const expectedVal = k === "hook" && v && typeof v === "object" ? (v as { enabled: boolean }).enabled : v;
-    if (actual !== expectedVal) throw new Error("保存结果与所选设置不一致，请重新读取核对。");
+    if (k === "hook" && v && typeof v === "object") {
+      const patch = v as { id: string; enabled?: boolean; action?: string };
+      const matched = res.inventory?.data?.find(row => row.id === patch.id);
+      if (patch.action === "install") {
+        if (!matched || matched.installed !== true || matched.enabled !== true) {
+          throw new Error("安装受管钩子结果与预期不一致，请重新读取核对。");
+        }
+        continue;
+      }
+      if (patch.action === "uninstall") {
+        if (!matched || matched.installed !== false) {
+          throw new Error("卸载受管钩子结果与预期不一致，请重新读取核对。");
+        }
+        continue;
+      }
+      if (matched?.enabled !== patch.enabled) {
+        throw new Error("保存结果与所选设置不一致，请重新读取核对。");
+      }
+      continue;
+    }
+    const actual = k === "enabled" ? res.inventory?.enabled : undefined;
+    if (actual !== v) throw new Error("保存结果与所选设置不一致，请重新读取核对。");
   }
 }
 
@@ -502,7 +556,8 @@ export function HooksSection(props: HooksSectionProps) {
   const { bridge, className } = props;
   const { state, currentInstances, effectiveSelectedId, setSelected, syncCatalogAndLoad, saveHooks } = useHooksSettings(props);
   const isReadOnly = !bridge.platform.isConnected() || bridge.platform.readOnly() || Boolean(state.record?.readOnly);
-  const writeLocked = isReadOnly || state.needsRead || state.saving || state.loading || state.detecting;
+  const hasInventoryError = Boolean(state.record?.inventory?.error);
+  const writeLocked = isReadOnly || hasInventoryError || state.needsRead || state.saving || state.loading || state.detecting;
   const loadingInitial = (state.detecting || state.loading) && !state.record;
 
   // 用户要求对齐线上基线：正常加载与空闲态底栏不显示多余常驻说明；仅输出真实状态/错误/只读提示，首读骨架期「重新读取」按钮禁用但不转圈。
@@ -552,6 +607,12 @@ export function HooksSection(props: HooksSectionProps) {
             onToggleGlobal={next => void saveHooks({ enabled: next }, "__global__")}
             onToggleRow={(row, next) => {
               if (row.id) void saveHooks({ hook: { id: row.id, enabled: next } }, row.id);
+            }}
+            onInstallRow={row => {
+              if (row.id) void saveHooks({ hook: { id: row.id, action: "install" } }, `${row.id}:install`);
+            }}
+            onUninstallRow={row => {
+              if (row.id) void saveHooks({ hook: { id: row.id, action: "uninstall" } }, `${row.id}:uninstall`);
             }}
           />
         ) : null}

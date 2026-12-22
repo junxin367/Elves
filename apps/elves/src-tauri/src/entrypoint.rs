@@ -62,6 +62,7 @@ pub fn run() {
             "--launch-unelevated"
                 | "--stop-clients"
                 | "--stop-remaining-elves"
+                | "--uninstall-managed-hooks"
                 | "--install-harness-upgrade"
                 | "--migrate-legacy-data"
         ) || arg == elves_core::local_proxy_service::PROXY_SERVICE_ARG
@@ -142,6 +143,15 @@ pub fn run() {
                     "accessDeniedPids": report.access_denied_pids,
                 }),
             );
+        }
+        return;
+    }
+    // OPT-036：NSIS 真正卸载（Section "Uninstall"）时在删除 elves.exe 前按正式版台账清理全部 Elves 受管钩子与脚本目录，
+    // 复用 ELVES_USER_PROFILE 定位原交互用户目录，保留用户自有钩子及 ~/.elves 会话与设置数据，离线 WSL 跳过不阻塞卸载。
+    if std::env::args().any(|arg| arg == elves_harness::UNINSTALL_MANAGED_HOOKS_ARG) {
+        let report = elves_harness::run_uninstall_managed_hooks_for_installer();
+        for line in &report.summary_lines {
+            installer_output(line);
         }
         return;
     }

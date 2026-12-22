@@ -169,6 +169,10 @@ export interface InstanceInventoryRow {
   enabled?: boolean | null;
   defaultEnabled?: boolean;
   readOnlyReason?: string;
+  managed?: boolean;
+  installed?: boolean;
+  canInstall?: boolean;
+  canUninstall?: boolean;
 }
 
 export interface InstanceInventoryPayload {
@@ -409,6 +413,7 @@ export function validateInstanceSettingsResponse(
     const inv = raw.inventory;
     if (
       !isPlainRecord(inv) ||
+      (inv.error != null && typeof inv.error !== "string") ||
       !Array.isArray(inv.data) ||
       inv.data.some(
         row =>
@@ -416,7 +421,11 @@ export function validateInstanceSettingsResponse(
           typeof (row.name || row.id || row.path) !== "string" ||
           (row.canToggle === true && typeof row.id !== "string") ||
           (row.enabled != null && typeof row.enabled !== "boolean") ||
-          (row.defaultEnabled != null && typeof row.defaultEnabled !== "boolean"),
+          (row.defaultEnabled != null && typeof row.defaultEnabled !== "boolean") ||
+          (row.managed != null && typeof row.managed !== "boolean") ||
+          (row.installed != null && typeof row.installed !== "boolean") ||
+          (row.canInstall != null && typeof row.canInstall !== "boolean") ||
+          (row.canUninstall != null && typeof row.canUninstall !== "boolean"),
       ) ||
       (section === "hooks" && (!Object.prototype.hasOwnProperty.call(inv, "enabled") || (inv.enabled !== null && typeof inv.enabled !== "boolean")))
     ) {

@@ -13,6 +13,7 @@ import {
   type PromptSubmitPayload,
   type QueueDisplayItem,
   createConversationPaneIdentity,
+  resolveComposerHasBackgroundTasks,
 } from "../conversation/index";
 import type { ApprovalController } from "../runtime/approvalController";
 import type { AuthControllerState } from "../runtime/authController";
@@ -482,8 +483,14 @@ function useSideSessionProjections(params: {
         backend,
         instanceId,
         // 按 6072e9be6 恢复（LP-0121 / LP-0085 / LP-0242）：旧位置 scripts/conversation-pane-dom.test.mjs:618,745
-        // 持久侧边（ephemeral: false）开放目标模式能力，临时侧边（ephemeral: true）保持禁用；缺失/重查期间同步锁定为只读；审批按本面板后端独立判定。
-        capabilityOverrides: { readOnly: isReadOnly || isMissing, canUseGoalAndSchedule: !isEphemeral, canApprove: sideCanApprove, canQuote: canSideQuote },
+        // 持久侧边（ephemeral: false）开放目标模式能力，临时侧边（ephemeral: true）保持禁用；缺失/重查期间同步锁定为只读；审批与后台任务提示按本面板所属会话独立判定。
+        capabilityOverrides: {
+          readOnly: isReadOnly || isMissing,
+          canUseGoalAndSchedule: !isEphemeral,
+          canApprove: sideCanApprove,
+          canQuote: canSideQuote,
+          backgroundTasksIndicator: true,
+        },
       }),
     [backend, canSideQuote, instanceId, isEphemeral, isMissing, isReadOnly, paneId, sideCanApprove, threadId],
   );
@@ -548,6 +555,36 @@ function useSideSessionProjections(params: {
     sideCompactionHandlers,
     handleHydrateToolOutput,
   };
+}
+
+function useSideSessionOverlayState(params: {
+  readonly missing: boolean;
+  readonly checking: boolean;
+  readonly sideExpiredMode: string | null;
+  readonly paneOnline: boolean;
+  readonly threadId: string;
+  readonly rawThread: Record<string, unknown> | null | undefined;
+  readonly sessionCapabilities: AuthControllerState["capabilities"];
+}) {
+  // 按 6072e9be6 恢复（LP-0122 / LP-0605）：解析侧边会话目标与线程级能力，供顶部紧凑目标条展示 AGY 只读卡与 Codex/Claude 停止按钮。
+  const sideActiveGoal = useMemo<ActiveGoalSnapshot | null>(() => resolveSideActiveGoalSnapshot(params.rawThread?.goal), [params.rawThread?.goal]);
+  const sideThreadCapabilities = useMemo<Readonly<Record<string, boolean | undefined>> | null>(() => {
+    const caps = params.rawThread?.capabilities;
+    if (!caps || typeof caps !== "object" || Array.isArray(caps)) return null;
+    return caps as Readonly<Record<string, boolean | undefined>>;
+  }, [params.rawThread?.capabilities]);
+  const sideHasBackgroundTasks =
+    !params.missing &&
+    !params.checking &&
+    !params.sideExpiredMode &&
+    resolveComposerHasBackgroundTasks({
+      creating: false,
+      connected: params.paneOnline,
+      selectedThreadId: params.threadId || null,
+      thread: params.rawThread ?? null,
+      sessionCapabilities: params.sessionCapabilities,
+    });
+  return { sideActiveGoal, sideThreadCapabilities, sideHasBackgroundTasks };
 }
 
 const SideConversationPane = ConversationPane as ComponentType<ConversationPaneProps & Partial<ConversationDockStageOptionalExtras>>;
@@ -736,18 +773,21 @@ export function SideSessionView(props: SideSessionViewProps) {
   const resolvedHistoryError = runtime.errorMessage || (threadSlice?.historyError ? threadSlice.historyError : null);
   const resolvedHistoryErrorCode = runtime.errorCode || (threadSlice?.historyErrorCode ? threadSlice.historyErrorCode : null);
 
-  // 按 6072e9be6 恢复（LP-0122 / LP-0605）：解析侧边会话目标与线程级能力，供顶部紧凑目标条展示 AGY 只读卡与 Codex/Claude 停止按钮。
-  const sideActiveGoal = useMemo<ActiveGoalSnapshot | null>(() => resolveSideActiveGoalSnapshot(rawThread?.goal), [rawThread?.goal]);
-  const sideThreadCapabilities = useMemo<Readonly<Record<string, boolean | undefined>> | null>(() => {
-    const caps = rawThread?.capabilities;
-    if (!caps || typeof caps !== "object" || Array.isArray(caps)) return null;
-    return caps as Readonly<Record<string, boolean | undefined>>;
-  }, [rawThread?.capabilities]);
+  const { sideActiveGoal, sideThreadCapabilities, sideHasBackgroundTasks } = useSideSessionOverlayState({
+    missing: runtime.missingState.missing,
+    checking: runtime.missingState.checking,
+    sideExpiredMode: meta.sideExpiredMode,
+    paneOnline: meta.paneOnline,
+    threadId,
+    rawThread,
+    sessionCapabilities: authState.capabilities,
+  });
 
   return (
     <SideConversationPane
       pane={pane}
       items={items}
+      hasBackgroundTasks={sideHasBackgroundTasks}
       activeGoal={sideActiveGoal}
       threadCapabilities={sideThreadCapabilities}
       onReloadGoal={() => void runtime.loadSideThread(true)}

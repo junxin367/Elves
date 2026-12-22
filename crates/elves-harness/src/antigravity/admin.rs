@@ -534,6 +534,7 @@ impl Antigravity {
                 "localTranscriptLen": file_len,
             }),
         );
+        self.remove_live_task_tracker(thread_id);
         self.publish(json!({
             "method": "remote/threadReverted",
             "params": { "threadId": thread_id },
@@ -768,6 +769,7 @@ impl Antigravity {
                 "turnsCount": turns_count,
             }),
         );
+        self.remove_live_task_tracker(thread_id);
         self.publish(json!({
             "method": "remote/threadReverted",
             "params": { "threadId": thread_id },

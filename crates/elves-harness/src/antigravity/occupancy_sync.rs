@@ -181,7 +181,8 @@ impl Antigravity {
             }
         };
         if reverted {
-            // 外部 `/rewind` 让已展示的轮次被移除：先通知前端清掉该会话的缓存与待确认展示，再触发重读。
+            // 外部 `/rewind` 让已展示的轮次被移除：先清掉增量后台任务游标并通知前端清缓存，再触发重读。
+            self.remove_live_task_tracker(id);
             self.publish(json!({
                 "method": "remote/threadReverted",
                 "params": { "threadId": id }
@@ -708,7 +709,8 @@ impl Antigravity {
                                 "threadId":thread_id_owned,"reason":"antigravity_background_receipt"}}));
                         }
                         if outcome.reverted {
-                            // 外部 `/rewind` 让已展示的轮次被移除：落盘成功后先通知前端清缓存，再由调用方广播重读。
+                            // 外部 `/rewind` 让已展示的轮次被移除：落盘成功后先清掉增量后台任务游标并通知前端清缓存，再由调用方广播重读。
+                            service.remove_live_task_tracker(&thread_id_owned);
                             service.publish(json!({
                                 "method": "remote/threadReverted",
                                 "params": { "threadId": thread_id_owned }

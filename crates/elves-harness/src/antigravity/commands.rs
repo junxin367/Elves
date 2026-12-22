@@ -1127,6 +1127,7 @@ impl Antigravity {
             publish_queue_changed(self.queue(id), |event| self.publish(event)).await;
         }
         self.subagent_discovery_cache.lock().await.remove(id);
+        self.remove_live_task_tracker(id);
         Ok(())
     }
 
@@ -1136,6 +1137,7 @@ impl Antigravity {
         c: &mut Conversation,
         prewarmed: &mut Option<PrewarmedAcpClient>,
     ) -> anyhow::Result<()> {
+        self.remove_live_task_tracker(id);
         self.publish(json!({
             "method": "remote/threadReverted",
             "params": { "threadId": id }

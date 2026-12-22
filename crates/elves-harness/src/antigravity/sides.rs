@@ -1010,6 +1010,7 @@ impl Antigravity {
                 } else {
                     c.created_at
                 };
+                let bg_items = self.cached_live_background_task_items(&c, live_self, now_ms());
                 let item = json!({
                     "id": c.id,
                     "title": if c.title.trim().is_empty() { SIDE_DEFAULT_TITLE } else { c.title.as_str() },
@@ -1019,7 +1020,7 @@ impl Antigravity {
                     "running": active,
                     "hasUnreadTurn": c.unread,
                     "externalWriter": external_writer,
-                    "backgroundTaskItems": [],
+                    "backgroundTaskItems": bg_items,
                     "status": status,
                     "priority": priority,
                     "lastTurnOutcome": last_turn_outcome,

@@ -293,6 +293,51 @@ impl Antigravity {
             .await;
     }
 
+    /// OPT-036：在宿主准备与指纹计算前对目标 Antigravity 实例执行幂等受管钩子自动安装/升级：
+    /// - 严格遵循 Windows 本机零闪窗豁免门禁、`userRemoved: true` 卸载记忆及坏 `hooks.json` 零覆盖保护；
+    /// - 无差异零写盘，对账异常仅记日志不阻塞会话启动；单测仅在显式配置隔离 `test_gemini_root` 时触发。
+    async fn reconcile_managed_hooks_before_host_prepare(
+        &self,
+        config: &EnvConfig,
+        gemini_root: Option<&Path>,
+    ) {
+        #[cfg(test)]
+        if self
+            .test_gemini_root
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .is_none()
+        {
+            return;
+        }
+        let Some(root) = gemini_root
+            .filter(|p| p.is_absolute())
+            .map(Path::to_path_buf)
+        else {
+            return;
+        };
+        let state_dir = self.directory.clone();
+        let instance_id = config.instance_id();
+        let is_local = config.is_local();
+        let distribution = config.distribution.clone();
+        let user = config.user.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let user_home = root.parent();
+            let target = crate::managed_hooks::AntigravityHookTarget {
+                instance_id: &instance_id,
+                is_local,
+                distribution: &distribution,
+                user: &user,
+                gemini_root: &root,
+                user_home_root: user_home,
+                instance_home_display: None,
+            };
+            let _ = crate::managed_hooks::reconcile_antigravity_managed_hooks(&state_dir, &target);
+        })
+        .await;
+    }
+
     /// 已完成进程启动、`initialize` 与 `authenticate` 握手但尚未绑定具体会话（未触碰任何 `.db` 或 `presence/*.lock`）
     /// 的预热多路复用 ACP 宿主，供 `/rewind` 期间并行预热并在回退完成后直接接棒入池执行 `session/resume` 或 `session/new`。
     pub(super) async fn prewarm_acp_client(
@@ -310,6 +355,8 @@ impl Antigravity {
             effective_cwd,
         ) = self.resolve_host_launch_spec(c, create_new).await?;
         self.reconcile_local_junction_skills_before_host_prepare(&c.config, gemini_root.as_deref())
+            .await;
+        self.reconcile_managed_hooks_before_host_prepare(&c.config, gemini_root.as_deref())
             .await;
         let bundle = self
             .spawn_ready_host_bundle(
@@ -350,6 +397,8 @@ impl Antigravity {
         // OPT-015：在指纹计算与复用/冷启动前先完成本机外部 NTFS Junction 幂等对账，
         // 若 `skills.json` 发生增量更新，紧随的指纹比对会自然感知并温和 Draining 旧宿主换代。
         self.reconcile_local_junction_skills_before_host_prepare(&c.config, gemini_root.as_deref())
+            .await;
+        self.reconcile_managed_hooks_before_host_prepare(&c.config, gemini_root.as_deref())
             .await;
         // 用户要求（2026-12-08，方案 A）：每次获取宿主前做毫秒级只读元数据指纹比对，
         // 若磁盘上 Skills 或 MCP 配置已变动，先温和 Draining 旧宿主（不打断运行中父会话）再按需拉起最新宿主。

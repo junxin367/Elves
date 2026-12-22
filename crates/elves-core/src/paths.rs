@@ -342,7 +342,7 @@ fn skip_default_state_dir_for_unconfigured_test_with(
 /// 判断当前进程是否属于未显式重定向默认状态目录的 Cargo 测试可执行文件。
 /// 供诊断日志与压缩缓存快照复用，避免测试在未指定落点（`set_app_state_dir_for_tests` 或 `ELVES_STATE_DIR`）时
 /// 读写用户真实状态目录。
-pub(crate) fn skip_default_state_dir_for_unconfigured_test() -> bool {
+pub fn skip_default_state_dir_for_unconfigured_test() -> bool {
     static TEST_EXECUTABLE: OnceLock<bool> = OnceLock::new();
     let test_executable = *TEST_EXECUTABLE
         .get_or_init(|| std::env::current_exe().is_ok_and(|path| is_cargo_test_executable(&path)));

@@ -6846,3 +6846,138 @@ test("SettingsNavSidebar 手机端分组间距 12px 且导航按钮右侧内边�
   assert.match(navSrc, /px-2\.5 py-\[7px\]/, "桌面端导航按钮内边距须保持不变");
   assert.match(navSrc, /max-\[760px\]:py-2 max-\[760px\]:pr-0 max-\[760px\]:pl-1\.5\b/, "手机端导航按钮须保留左 6px 与上下 8px，右侧内边距为 0px");
 });
+
+test("OPT-036：HooksSection 受管钩子支持已安装启停/卸载、未安装占位重装及 Windows 本机豁免态展示", async () => {
+  const savedPayloads = [];
+  const hookId = "elves_antigravity_command_timeout";
+  const wslInst = { id: "antigravity:wsl:Ubuntu:dev", backend: "antigravity", installed: true, ready: true, distribution: "Ubuntu", user: "dev" };
+  let currentRecord = {
+    instanceId: wslInst.id,
+    backend: "antigravity",
+    revision: "rev-1",
+    inventory: {
+      enabled: null,
+      data: [
+        { id: hookId, name: hookId, description: "默认 90s 超时唤醒", enabled: true, canToggle: true, managed: true, installed: true, canUninstall: true },
+      ],
+    },
+  };
+  const harness = await createNodeTsxHarness("apps/elves-workspace/src/pages/settings/extensions/HooksSection.tsx", {
+    __exports: ["HooksSection"],
+    Tooltip: ({ children }) => children ?? null,
+    isAbortError: httpClientMod.isAbortError,
+    applySharedPreferencesToInstances,
+    extractInstanceDisplayPreferences: instAdapterMod.extractInstanceDisplayPreferences,
+    readRememberedSettingsInstance: () => "",
+    rememberSettingsInstance: () => {},
+    resolveInstanceSelectionOnSync: () => ({ kind: "selected", instanceId: wslInst.id }),
+  });
+
+  const adapter = {
+    peekInstanceSettings: () => ({ value: currentRecord, fresh: true, blocked: false }),
+    readInstanceSettings: async () => currentRecord,
+    readEnvironments: async () => ({ instances: [wslInst] }),
+    getInstanceSettingsIdentity: () => "id-1",
+    abortInstanceSettingsRead: () => {},
+    invalidateInstanceSettings: () => {},
+    storeInstanceSettings: (_id, _sec, value) => value,
+    saveInstanceSettings: async req => {
+      savedPayloads.push(req.settings);
+      const act = req.settings.hook?.action;
+      if (act === "uninstall") {
+        currentRecord = {
+          ...currentRecord,
+          revision: "rev-2",
+          inventory: {
+            enabled: null,
+            data: [
+              {
+                id: hookId,
+                name: hookId,
+                enabled: null,
+                canToggle: false,
+                managed: true,
+                installed: false,
+                canInstall: true,
+                canUninstall: false,
+                readOnlyReason: "未安装",
+              },
+            ],
+          },
+        };
+      } else if (act === "install") {
+        currentRecord = {
+          ...currentRecord,
+          revision: "rev-3",
+          inventory: {
+            enabled: null,
+            data: [{ id: hookId, name: hookId, enabled: true, canToggle: true, managed: true, installed: true, canInstall: false, canUninstall: true }],
+          },
+        };
+      }
+      return currentRecord;
+    },
+  };
+  const bridge = {
+    platform: { isConnected: () => true, readOnly: () => false, authorizationScope: () => "local" },
+    sharedSettings: { getSnapshot: () => ({}), subscribe: () => () => {} },
+  };
+  const props = { bridge, adapter, instances: [wslInst], selectedInstanceId: wslInst.id, active: true };
+  const localInst = { id: "antigravity:local", backend: "antigravity", installed: true, ready: true };
+  const exemptProps = { bridge, adapter, instances: [wslInst, localInst], selectedInstanceId: localInst.id, active: true };
+  try {
+    let tree = expandTree(harness.render(harness.mod.HooksSection, props));
+    await new Promise(resolve => setTimeout(resolve, 10));
+    tree = expandTree(harness.render(harness.mod.HooksSection, props));
+
+    const rowSym = Symbol.for("elves.test.SettingRow");
+    const btnSym = Symbol.for("elves.test.Button");
+    const roSym = Symbol.for("elves.test.SettingReadonlyValue");
+
+    const row1 = findTreeNodes(tree, n => n.type === rowSym && n.props?.title === hookId)[0];
+    assert.ok(row1?.props?.badge, "已安装受管钩子须展示 Elves 受管钩子徽标");
+    const uninstBtn = findTreeNodes(row1.props.control, n => n.type === btnSym && n.props?.["aria-label"] === `卸载受管钩子 ${hookId}`)[0];
+    assert.ok(uninstBtn, "已安装受管钩子须提供卸载按钮");
+    uninstBtn.props.onClick();
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.deepEqual(savedPayloads[0], { hook: { id: hookId, action: "uninstall" } });
+
+    tree = expandTree(harness.render(harness.mod.HooksSection, props));
+    const row2 = findTreeNodes(tree, n => n.type === rowSym && n.props?.title === hookId)[0];
+    const instBtn = findTreeNodes(row2.props.control, n => n.type === btnSym && n.props?.["aria-label"] === `安装受管钩子 ${hookId}`)[0];
+    assert.ok(instBtn, "卸载后须保留未安装占位与安装按钮");
+    instBtn.props.onClick();
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.deepEqual(savedPayloads[1], { hook: { id: hookId, action: "install" } });
+
+    currentRecord = {
+      instanceId: localInst.id,
+      backend: "antigravity",
+      revision: "rev-local-1",
+      inventory: {
+        enabled: null,
+        data: [
+          {
+            id: hookId,
+            name: hookId,
+            enabled: null,
+            canToggle: false,
+            managed: true,
+            installed: false,
+            canInstall: false,
+            canUninstall: false,
+            readOnlyReason: "Windows 本机默认豁免",
+          },
+        ],
+      },
+    };
+    tree = expandTree(harness.render(harness.mod.HooksSection, exemptProps));
+    await new Promise(resolve => setTimeout(resolve, 10));
+    tree = expandTree(harness.render(harness.mod.HooksSection, exemptProps));
+    const row3 = findTreeNodes(tree, n => n.type === rowSym && n.props?.title === hookId)[0];
+    assert.equal(findTreeNodes(row3.props.control, n => n.type === btnSym).length, 0, "Windows 本机豁免态不得渲染安装或卸载按钮");
+    assert.equal(findTreeNodes(row3.props.control, n => n.type === roSym).length, 1, "Windows 本机豁免态须展示只读说明");
+  } finally {
+    harness.unmount();
+  }
+});

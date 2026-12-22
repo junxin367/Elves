@@ -1562,6 +1562,12 @@ class WorkspaceEventsBridgeImpl {
           ...(enteringActive ? { messageEditReady: false, editableMessage: null } : {}),
         });
       }
+      if (Array.isArray(params.backgroundTaskItems)) {
+        patchMeta({
+          backgroundTaskItems: params.backgroundTaskItems,
+          ...(params.backgroundTaskItems.length === 0 ? { backgroundTasks: null } : {}),
+        });
+      }
       if (IDLE_SETTLED_STATUS_SET.has(ctx.statusType)) {
         const authEpoch = this.options.transport?.getAuthEpoch?.();
         const threadTargetKey = buildReceiptTargetKey({ threadId: targetThreadId });

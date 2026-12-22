@@ -19,8 +19,8 @@ enum Previous {
     },
 }
 
-#[derive(PartialEq)]
-enum Launch {
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Launch {
     Command(String),
     Timer {
         prompt: String,
@@ -30,7 +30,7 @@ enum Launch {
 }
 
 impl Launch {
-    fn from_call(call: &Value) -> Option<Self> {
+    pub(super) fn from_call(call: &Value) -> Option<Self> {
         let args = &call["args"];
         match call["name"].as_str()? {
             "run_command" => Some(Self::Command(args["CommandLine"].as_str()?.to_owned())),
@@ -43,7 +43,7 @@ impl Launch {
         }
     }
 
-    fn matches(&self, description: Option<&str>, single: bool) -> bool {
+    pub(super) fn matches(&self, description: Option<&str>, single: bool) -> bool {
         match self {
             Self::Command(cmd) => !cmd.is_empty() && description.map_or(single, |text| text == cmd),
             Self::Timer {
@@ -90,24 +90,39 @@ pub(super) struct TaskNotices {
     pub(super) tasks: Vec<Value>,
 }
 
-fn launch_id(content: &str) -> Option<&str> {
+pub(super) fn parse_launch_id_and_created_at(content: &str) -> Option<(&str, Option<u64>)> {
     let mut lines = content.lines();
     let first = lines.next()?;
     if let Some(id) = first.strip_prefix(LAUNCH) {
-        return Some(id);
+        return Some((id, None));
     }
-    let _ = chrono::DateTime::parse_from_rfc3339(first.strip_prefix("Created At: ")?).ok()?;
-    lines.next()?.strip_prefix(LAUNCH)
+    let dt = chrono::DateTime::parse_from_rfc3339(first.strip_prefix("Created At: ")?).ok()?;
+    let created_ms = u64::try_from(dt.timestamp_millis())
+        .ok()
+        .filter(|&ms| ms > 0);
+    let id = lines.next()?.strip_prefix(LAUNCH)?;
+    Some((id, created_ms))
 }
 
-fn task_step(id: &str, session: &str) -> Option<u64> {
+fn launch_id(content: &str) -> Option<&str> {
+    parse_launch_id_and_created_at(content).map(|(id, _)| id)
+}
+
+pub(super) fn extract_launch_description(content: &str) -> Option<&str> {
+    content.split_once("\nTask Description: ").map(|(_, text)| {
+        text.rsplit_once("\nTask logs are available at: file:///")
+            .map_or(text, |(name, _)| name)
+    })
+}
+
+pub(super) fn task_step(id: &str, session: &str) -> Option<u64> {
     let suffix = id.strip_prefix(session)?.strip_prefix("/task-")?;
     (!session.is_empty() && !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
         .then(|| suffix.parse().ok())
         .flatten()
 }
 
-fn item_task_id(item: &Value) -> Option<&str> {
+pub(super) fn item_task_id(item: &Value) -> Option<&str> {
     item["backgroundTaskId"]
         .as_str()
         .or_else(|| match item["type"].as_str()? {
@@ -248,6 +263,10 @@ fn result<'a>(
     }
 }
 
+pub(super) fn parse_task_result_step(content: &str, session: &str) -> Option<u64> {
+    result(content, session).map(|(step, _, _, _)| step)
+}
+
 impl TaskNotices {
     pub(super) fn project_waits(&self, turns: &mut [Value]) {
         for (task, turn) in self.tasks.iter().zip(&self.task_turns) {
@@ -358,11 +377,10 @@ impl TaskNotices {
             {
                 return;
             }
-            let batch = self.batch.as_ref().unwrap();
-            let description = content.split_once("\nTask Description: ").map(|(_, text)| {
-                text.rsplit_once("\nTask logs are available at: file:///")
-                    .map_or(text, |(name, _)| name)
-            });
+            let Some(batch) = self.batch.as_ref() else {
+                return;
+            };
+            let description = extract_launch_description(content);
             // 用户要求并行命令也能记录：按同批原生命令和完整描述核对，不用耗时或结果顺序猜归属。
             let matches: Vec<_> = batch
                 .calls

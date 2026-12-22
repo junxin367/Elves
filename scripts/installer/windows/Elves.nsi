@@ -1236,9 +1236,14 @@ Section "Install"
 SectionEnd
 
 Section "Uninstall"
-  !insertmacro StopClients "$INSTDIR\elves.exe" "[1/3] " un.ElevateUninstallerAndQuit
-  !insertmacro PrepareShutdown "$INSTDIR\elves.exe" uninstall "卸载" "[2/3] "
-  !insertmacro StopElves "$INSTDIR\elves.exe" "[3/3] "
+  !insertmacro StopClients "$INSTDIR\elves.exe" "[1/4] " un.ElevateUninstallerAndQuit
+  !insertmacro PrepareShutdown "$INSTDIR\elves.exe" uninstall "卸载" "[2/4] "
+  !insertmacro StopElves "$INSTDIR\elves.exe" "[3/4] "
+  DetailPrint "[4/4] 正在清理 Elves 受管钩子配置（保留用户自定义钩子与会话数据）…"
+  ${If} ${FileExists} "$INSTDIR\elves.exe"
+    nsExec::ExecToLog '"$INSTDIR\elves.exe" --uninstall-managed-hooks'
+    Pop $0
+  ${EndIf}
   DetailPrint "正在移除 Elves 程序文件与快捷方式（保留用户数据）…"
   !insertmacro RemoveObsoleteElvesFiles "$INSTDIR"
   !insertmacro RemoveObsoleteElvesShortcuts

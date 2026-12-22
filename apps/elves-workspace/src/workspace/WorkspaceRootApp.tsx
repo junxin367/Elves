@@ -5705,6 +5705,15 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         (typeof thread?.id === "string" && thread.id) ||
         "";
       if (!tid) return;
+      if (event.method === "thread/status/changed" && Array.isArray(params.backgroundTaskItems)) {
+        const nextTasks = params.backgroundTaskItems as readonly ReaderBackgroundTaskItem[];
+        if (!bgTaskWatcherDepsRef.current.creating && tid === bgTaskWatcherDepsRef.current.selectedThreadId) {
+          setSyncedMenuBackgroundTasks(nextTasks.filter(entry => entry?.status === "running"));
+          // 首读 refreshSideMenuData 尚未返回（prev 为空或不属于当前会话）时保持返回 prev，
+          // 仅靠 syncedMenuBackgroundTasks 即时点亮菜单呼吸图标，避免空列表遮蔽 sideMenuPrevSnapshot。
+          setSideMenuSnapshot(prev => (prev && prev.threadId === tid ? { ...prev, backgroundTasks: nextTasks, backgroundTasksSummary: undefined } : prev));
+        }
+      }
       const item = params.item && typeof params.item === "object" ? (params.item as { readonly type?: string; readonly id?: string }) : null;
       bgTaskWatcherRef.current?.observe(tid, event.method, item);
     });

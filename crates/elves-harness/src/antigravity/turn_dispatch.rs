@@ -1090,13 +1090,20 @@ impl Antigravity {
             .finalize_settled_turn_in_saved(thread_id, turn_id, result, injected_side_boundary, now)
             .await
         {
-            FinalizeTurnLockedOutcome::Rejected => return false,
-            FinalizeTurnLockedOutcome::TurnMissing => return turn_missing_session,
+            FinalizeTurnLockedOutcome::Rejected => {
+                self.clear_live_background_tasks_and_notify(thread_id).await;
+                return false;
+            }
+            FinalizeTurnLockedOutcome::TurnMissing => {
+                self.clear_live_background_tasks_and_notify(thread_id).await;
+                return turn_missing_session;
+            }
             FinalizeTurnLockedOutcome::Settled {
                 final_turn,
                 token_usage_event,
             } => (final_turn, token_usage_event),
         };
+        self.clear_live_background_tasks_and_notify(thread_id).await;
         if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
             controller.engines.conversation_naming().on_turn_settled(
                 thread_id,

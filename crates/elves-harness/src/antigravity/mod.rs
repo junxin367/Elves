@@ -30,6 +30,7 @@ pub(crate) use rewind_tui::{instance_display_label, onboarding_display_command};
 mod sides;
 pub(crate) use sides::strip_side_boundary_prefix;
 mod deletion;
+mod live_tasks;
 mod request_timing;
 mod steering;
 pub(crate) mod subagents;
@@ -902,6 +903,7 @@ pub(crate) struct Antigravity {
     subagent_discovery_cache: Mutex<HashMap<String, CachedSubagentDiscovery>>,
     live_subagent_binds: std::sync::Mutex<HashMap<String, bool>>,
     subagent_bind_scans: std::sync::Mutex<HashMap<String, (String, u64, u64, u64)>>,
+    live_task_trackers: std::sync::Mutex<HashMap<String, live_tasks::ThreadLiveTaskEntry>>,
     syncing_discovered: Mutex<HashSet<String>>,
     /// 同一会话并发切入（detail + history）的本地转录同步 singleflight，避免并发双读 32 MiB 文件与双落盘。
     transcript_sync_inflight:
@@ -1451,6 +1453,7 @@ impl Antigravity {
             subagent_discovery_cache: Mutex::new(HashMap::new()),
             live_subagent_binds: std::sync::Mutex::new(HashMap::new()),
             subagent_bind_scans: std::sync::Mutex::new(HashMap::new()),
+            live_task_trackers: std::sync::Mutex::new(HashMap::new()),
             syncing_discovered: Mutex::new(HashSet::new()),
             transcript_sync_inflight: std::sync::Mutex::new(HashMap::new()),
             owned_sessions: Arc::new(OwnedSessionTracker::default()),
@@ -2246,6 +2249,34 @@ impl Antigravity {
     /// 不打断运行中会话，后续新会话/空闲恢复/分叉自动换新加载最新 MCP。
     pub(crate) fn notify_mcp_changed(&self) {
         self.acp_pool.drain_all_hosts("mcp_changed");
+    }
+
+    /// OPT-036：设置页安装、启停或卸载指定实例的钩子后，回收空闲会话挂载并将该实例存量共享宿主温和标为 `Draining`
+    /// （不强杀正在执行的会话），确保后续新轮次立即加载最新 `hooks.json`。
+    pub(crate) async fn on_hooks_settings_changed(&self, instance_id: &str) {
+        let waiting_ids = self.waiting_request_thread_ids().await;
+        let idle_ids: Vec<String> = {
+            let saved = self.saved.lock().await;
+            saved
+                .conversations
+                .values()
+                .filter(|c| {
+                    !c.deleted
+                        && c.config.instance_id() == instance_id
+                        && !c.active()
+                        && !c.compacting()
+                        && !c.has_pending_native_wait()
+                        && !waiting_ids.contains(&c.id)
+                })
+                .map(|c| c.id.clone())
+                .collect()
+        };
+        for id in idle_ids {
+            self.try_reclaim_idle_session_runtime(&id, None, "hooks_settings_reclaim", |_| true)
+                .await;
+        }
+        self.acp_pool
+            .drain_hosts_by_instance(instance_id, None, "hooks_settings_changed");
     }
 
     async fn lock(&self, key: &str) -> Arc<Mutex<()>> {
@@ -3069,6 +3100,15 @@ impl Antigravity {
         {
             thread["capabilities"]["supportsSteering"] = json!(rt.supports_steering);
         }
+        // OPT-036：详情接口同步返回双证据核实的运行中后台 Shell 命令快照（含空数组 []），避免刷新抹除或残留运行提示。
+        let live_shells = self.sync_live_background_tasks(id, false).await;
+        let live_now = now_ms();
+        thread["backgroundTaskItems"] = json!(
+            live_shells
+                .iter()
+                .map(|shell| live_tasks::build_live_shell_item(shell, live_now))
+                .collect::<Vec<_>>()
+        );
         crate::service_history::apply_waiting_requests(&mut thread, req_list);
         thread["requestsKnown"] = json!(true);
         thread["requestsEpoch"] = json!(self.epoch);

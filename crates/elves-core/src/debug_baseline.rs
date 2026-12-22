@@ -100,6 +100,9 @@ const NEVER_COPY_EXACT_NAMES: &[&str] = &[
     "antigravity-workspaces",
     "login-signals",
     "onboarding-signals",
+    // 受管钩子与本机 Junction 宿主环境映射台账：与正式版物理隔离，防止 Debug 重置或卸载误伤正式版实例配置
+    "managed-hooks.json",
+    "antigravity-junction-skills.json",
     // 已删除功能
     "harness-scheduled-messages.json",
 ];

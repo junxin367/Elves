@@ -570,6 +570,7 @@ impl Antigravity {
                 inst_id.clone(),
                 Self::command_catalog_cwd_key(&c.config, &c.cwd),
             );
+            let has_live_rt = live.get(&c.id).is_some_and(|sid| sid == &c.native_id);
             let mut view = c.view_with_capabilities(
                 waiting.contains_key(&c.id),
                 &self.epoch,
@@ -579,6 +580,8 @@ impl Antigravity {
                 instance_fork_history_support.get(&inst_id).copied(),
                 instance_side_support.get(&inst_id).copied(),
             );
+            view["backgroundTaskItems"] =
+                json!(self.cached_live_background_task_items(c, has_live_rt, now_ms(),));
             crate::service_history::apply_waiting_requests(
                 &mut view,
                 waiting.get(&c.id).cloned().unwrap_or_default(),
