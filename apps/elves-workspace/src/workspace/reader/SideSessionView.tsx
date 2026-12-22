@@ -2,7 +2,6 @@ import { type ComponentType, type MutableRefObject, useCallback, useEffect, useM
 import type { ScrollAnchorController } from "../../engines/virtual/index";
 import { isThreadSliceActive, sideReceiptOwnerKey, workspaceStores } from "../../stores";
 import { selectThreadTokenUsageVersion } from "../../stores/threadLiveStore";
-import { resolveThreadCompactionControlState } from "../conversation/compactionControl";
 import type { ContextWindowUsageInput } from "../conversation/composerFooterHelpers";
 import type { ConversationDockStageOptionalExtras } from "../conversation/ConversationDockStage";
 import {
@@ -47,11 +46,14 @@ import {
   selectSideRecallableQueuedMessage,
   shouldAutoMarkSidePaneRead,
   useSideAuxiliaryControllers,
+  useSideCompactionControls,
   useSideFailedRecoveries,
   useSidePanePresenceAndFocus,
   useSidePromptOptimization,
+  useSideSendingState,
   useSideSessionDraft,
   useSideSessionMeta,
+  useSideSubmittedDraftClear,
   useSideThreadLoader,
 } from "./SideSessionViewParts";
 import { resolveSideActiveGoalSnapshot, useSideLocalFileMenu } from "./useSideLocalFileMenu";
@@ -287,6 +289,18 @@ function useSideComposerActions(params: {
 
   const returnDetachedSideTail = () =>
     maybeReturnSideDetachedToLiveTail(threadId, workspaceStores.threadLive.getState().byThreadId[threadId]?.windowMode, runtime.sideController);
+  useSideSubmittedDraftClear({
+    composer,
+    ownerKey,
+    threadId,
+    sideDraftRef,
+    onClearMatched: () => {
+      setEditingQueued(false);
+      setQueueInsertBeforeIds([]);
+      runtime.clearDraft();
+    },
+  });
+
   const handleSubmitPrompt = useCallback(
     async (payload: PromptSubmitPayload) => {
       if (!threadId || !paneOnline || isReadOnly) return;
@@ -492,63 +506,21 @@ function useSideSessionProjections(params: {
     queuedEditRecovery,
     queueSendNowSupported: authState.capabilities.queueSendNow === true,
   });
-  // 按 6072e9be6 恢复（LP-0027）：侧边会话统一复用 CompactionStatusBanner（正常态不弹横幅，未知/旧授权支持侧边独立恢复解锁）。
-  const sideCompaction = useMemo(
-    () => projectSideCompactionState(threadSlice?.compaction ?? null, authState.deviceId),
-    [authState.deviceId, threadSlice?.compaction],
-  );
-  // 按 6072e9be6 基线对齐（session-menu-controller.js:798-845）：侧边会话与主会话共用 resolveThreadCompactionControlState，
-  // 确保 Antigravity 执行中（threadCaps.compact !== false）与支持原生排队的 Claude 执行中不误置灰压缩按钮。
-  const sideCompactionControl = useMemo(
-    () =>
-      resolveThreadCompactionControlState({
-        capabilities: authState.capabilities,
-        thread: (threadSlice?.thread as Record<string, unknown> | undefined) ?? null,
-        compaction: (threadSlice?.compaction as Record<string, unknown> | undefined) ?? null,
-        activeBackend: backend,
-        instanceId,
-        creating: false,
-        selectedThreadId: threadId || null,
-        readOnly: isReadOnly || isMissing || Boolean(meta.sideExpiredMode) || externalWriter,
-        activeConnected: meta.paneOnline,
-        isRunning,
-        sendingOrBusy: receiptOwner?.activities.sending === true || receiptOwner?.activities.busy === true || receiptOwner?.activities.stopping === true,
-        hasPendingReceipts: pendingReceipts.length > 0,
-        editingMessage: false,
-        // 侧边会话排队取回采用无损合并进草稿，不进入受限 editingQueued 态。
-        editingQueued: false,
-      }),
-    [
-      authState.capabilities,
-      backend,
-      externalWriter,
-      instanceId,
-      isMissing,
-      isReadOnly,
-      isRunning,
-      meta.paneOnline,
-      meta.sideExpiredMode,
-      pendingReceipts.length,
-      receiptOwner?.activities.busy,
-      receiptOwner?.activities.sending,
-      receiptOwner?.activities.stopping,
-      threadId,
-      threadSlice?.compaction,
-      threadSlice?.thread,
-    ],
-  );
-  const sideCompactionHandlers = useMemo(
-    () =>
-      createSideCompactionHandlers({
-        threadId,
-        compactionDisabled: sideCompactionControl.compactionDisabled,
-        sideController: runtime.sideController,
-        loadSideThread: runtime.loadSideThread,
-        touchThread: tid => workspaceStores.threadLive.getState().touchThread(tid),
-        onNotice,
-      }),
-    [onNotice, runtime.loadSideThread, runtime.sideController, sideCompactionControl.compactionDisabled, threadId],
-  );
+  const { sideCompaction, sideCompactionControl, sideCompactionHandlers } = useSideCompactionControls({
+    authState,
+    threadSlice,
+    backend,
+    instanceId,
+    threadId,
+    readOnly: isReadOnly || isMissing || Boolean(meta.sideExpiredMode) || externalWriter,
+    paneOnline: meta.paneOnline,
+    isRunning,
+    receiptOwner,
+    hasPendingReceipts: pendingReceipts.length > 0,
+    sideController: runtime.sideController,
+    loadSideThread: runtime.loadSideThread,
+    onNotice,
+  });
   const handleHydrateToolOutput = useCallback(
     (itemId: string) => {
       if (!threadId) return;
@@ -736,12 +708,21 @@ export function SideSessionView(props: SideSessionViewProps) {
     onOpenFile,
   });
 
+  const { sideSending, sideSendStatusText } = useSideSendingState({
+    composer,
+    receiptOwner,
+    authScope: authState.authScope,
+    threadId,
+    isRunning,
+    threadSlice,
+  });
+
   const sideFailedRecoveryItems = useSideFailedRecoveries({
     composer,
     threadId,
     authScope: authState.authScope,
     readOnly: meta.isReadOnly,
-    sending: receiptOwner?.activities.sending === true,
+    sending: sideSending,
     busy: receiptOwner?.activities.busy === true,
     hasPending: pendingReceipts.length > 0,
     currentDraft: runtime.draft,
@@ -777,8 +758,8 @@ export function SideSessionView(props: SideSessionViewProps) {
       onHydrateToolOutput={handleHydrateToolOutput}
       confirmedRunning={isRunning}
       isStreaming={isRunning}
-      sending={receiptOwner?.activities.sending === true}
-      sendStatusText={receiptOwner?.activities.sending && receiptOwner?.activities.sendingPhase === "syncing" ? "同步中…" : undefined}
+      sending={sideSending}
+      sendStatusText={sideSendStatusText}
       hasOlderItems={threadSlice?.hasOlder === true}
       onAtTopLoadOlder={() => (threadId ? runtime.sideController.loadOlderHistory(threadId).then(() => undefined) : undefined)}
       onLoadOlderTurnItems={(turnId, cursor) =>

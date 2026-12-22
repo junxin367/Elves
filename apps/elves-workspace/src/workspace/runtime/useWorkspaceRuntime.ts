@@ -2298,6 +2298,7 @@ function createRuntimeAssembly(
     onLiveTurnActivity: threadId => {
       bundle.composer.tryReleaseSendSync(threadId);
     },
+    onPendingMatchedByStream: info => bundle.composer.handleStreamMatchedPending(info),
     // 按 6072e9be6 恢复（LP-0054）：跨 queueEpoch 迟到非权威快照触发 needsReload 时立即补读权威队列。
     onReloadQueue: threadId => {
       swallow(bundle.approval.reloadQueue(threadId));

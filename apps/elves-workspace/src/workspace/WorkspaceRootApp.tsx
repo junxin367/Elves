@@ -4092,8 +4092,8 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           }
         }
         if (draftUpdate.action === "clear") {
-          draftDirtyRef.current = false;
-          setDraft(draftUpdate.draft);
+          // 同步取消尚未触发的 300ms 防抖保存定时器并置空 draftRef，防止快捷键快速发送后旧草稿迟到反写存储。
+          resetMainDraftImmediate();
           clearQueuedEditMeta();
         }
         if (sentTarget.creating && accepted.threadId && sameAuth) {

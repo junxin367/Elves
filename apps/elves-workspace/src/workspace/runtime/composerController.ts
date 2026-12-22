@@ -98,6 +98,7 @@ import {
   type PermissionUpdateResult,
   createComposerCatalogController,
 } from "./composerCatalogController";
+import { type ActiveSendSyncEntry, ComposerSendSyncTracker, type SubmittedDraftClearListener, buildComposerSubmitLockKey } from "./composerSendSyncTracker";
 
 export {
   type ComposerCatalogController,
@@ -746,18 +747,6 @@ export interface WarmSessionInput {
   readonly text?: string;
   readonly creating?: boolean;
   readonly capabilities?: Readonly<Record<string, boolean | undefined>> | null;
-}
-
-interface ActiveSendSyncEntry {
-  readonly ownerKey: ReceiptOwnerKey;
-  targetKey: string;
-  threadId: string | null;
-  readonly clientUserMessageId: string;
-  turnId: string | null;
-  creating: boolean;
-  readonly authEpoch: number;
-  released: boolean;
-  releaseActivity: () => void;
 }
 
 type SendCtx = {
@@ -1772,7 +1761,7 @@ class ComposerControllerRuntime {
   private readonly inFlightPermissionLoads = new Map<string, Promise<Record<string, unknown>>>();
   private readonly warmedAt = new Map<string, number>();
   private readonly retryingTurnKeys = new Set<string>();
-  private readonly activeSendSyncs = new Map<string, ActiveSendSyncEntry>();
+  private readonly sendSyncTracker: ComposerSendSyncTracker;
   // 按 6072e9be6 恢复（LP-0053 / LP-0258）：旧位置 assets/harness/features/composer/session-send-controller.js:2002-2013 & receipt-context.js:45-216
   // 主面板按目标归属键（已有会话 threadId / 新建目标 [backend, instanceId, projectId]）隔离同步防重入锁，阻断同目标连点双发同时放行跨会话并发发送。
   private readonly inFlightSubmitOwners = new Set<string>();
@@ -1786,6 +1775,7 @@ class ComposerControllerRuntime {
 
   constructor(options: ComposerControllerOptions) {
     this.deps = resolveRuntimeStores(options);
+    this.sendSyncTracker = new ComposerSendSyncTracker(this.deps);
     this.sidebarStore = options.sidebarStore ?? useSidebarStore;
     this.draftBacking = options.draftBacking ?? createDefaultDraftBacking();
     this.customSessionStorage = options.sessionStorage;
@@ -1822,6 +1812,11 @@ class ComposerControllerRuntime {
       ...hooks,
       ...(hooks.queueHooks ? { queueHooks: { ...this.runtimeHooks.queueHooks, ...hooks.queueHooks } } : {}),
     };
+  };
+
+  /** 订阅慢回执（202 pending / 实时流早到）结案清草稿通知，供主会话与多个侧边会话面板独立监听而不互相覆盖。 */
+  subscribeSubmittedDraftClear = (listener: SubmittedDraftClearListener): (() => void) => {
+    return this.sendSyncTracker.subscribeSubmittedDraftClear(listener);
   };
 
   private resolveRecoveryStore(): ComposerRecoveryStoreLike | null {
@@ -2128,6 +2123,7 @@ class ComposerControllerRuntime {
     status: "pending" | "unknown" | "failed",
     reason?: string,
     rawError?: unknown,
+    syncEntry?: ActiveSendSyncEntry,
   ): Promise<SubmitMessageOutcome> {
     if (status !== "failed") {
       // 按 6072e9be6 恢复（LP-0569 / LP-0545）：旧位置 assets/harness/features/conversation/pending.js:327-385 & session-send-controller.js:2195-2199
@@ -2135,7 +2131,11 @@ class ComposerControllerRuntime {
       if (ctx.action === "send" && ctx.threadId) {
         const nativeMatch = this.findAcceptedNativeMessage(ctx.threadId, ctx.clientMessageId);
         if (nativeMatch) {
-          return await this.settleCompletedSend(ctx, { threadId: ctx.threadId, messageId: nativeMatch.messageId ?? undefined, deliveryState: "accepted" });
+          return await this.settleCompletedSend(
+            ctx,
+            { threadId: ctx.threadId, messageId: nativeMatch.messageId ?? undefined, deliveryState: "accepted" },
+            syncEntry,
+          );
         }
       }
       const effectiveReason = typeof reason === "string" && reason.trim() ? reason : "操作结果待确认";
@@ -2143,6 +2143,7 @@ class ComposerControllerRuntime {
       // 仅在真正进入 unknown 态时才调用 markPendingUnknown 并派发 post_unknown。
       if (status === "pending") {
         this.deps.receiptStore.getState().updatePendingState(ctx.ownerKey, ctx.clientMessageId, { state: "sending" }, ctx.authEpoch);
+        this.sendSyncTracker.retainForPendingReceipt(syncEntry);
       } else {
         this.markPendingUnknown(ctx.ownerKey, ctx.clientMessageId, ctx.authEpoch, reason ?? null);
         await this.emitReceiptEvent(ctx.threadId, { kind: "post_unknown", action: ctx.action, result: { message: effectiveReason } });
@@ -2240,129 +2241,94 @@ class ComposerControllerRuntime {
       }
     }
     this.cancelPendingRetry(ctx.ownerKey);
-    if (isGoalSubmission && typeof this.runtimeHooks.onApplyGoalComposerReceipt === "function") {
-      // 按 6072e9be6 恢复（LP-0597）：旧位置 assets/harness/features/goal/composer-submission.js:45-179
-      // 目标提交统一经 onApplyGoalComposerReceipt 分阶段结案（Claude /goal、goalSubmission、consumedCreation 与恢复锁定）。
-      const pendingEntry = this.deps.receiptStore.getState().owners[ctx.ownerKey]?.pending;
-      const goalRecord = {
-        ...(pendingEntry ?? {
-          clientMessageId: ctx.clientMessageId,
-          receiptId: ctx.receiptId,
-          threadId: ctx.threadId,
+    // 新建会话在执行可能切换选中会话的回调及后续异步磁盘清理前，先在新 threadId 目标挂上 send 令牌（Make-Before-Break），
+    // 待 onAccepted 同步清完草稿并启动切入加载后立即释放原新建页令牌，消除跨 await 渲染的未发送空窗与原新建页残留（UI-026）。
+    const finishCreatedHandover = ctx.input.creating ? this.sendSyncTracker.beginCreatedTargetHandover(syncEntry, tid) : () => {};
+    try {
+      if (isGoalSubmission && typeof this.runtimeHooks.onApplyGoalComposerReceipt === "function") {
+        // 按 6072e9be6 恢复（LP-0597）：旧位置 assets/harness/features/goal/composer-submission.js:45-179
+        // 目标提交统一经 onApplyGoalComposerReceipt 分阶段结案（Claude /goal、goalSubmission、consumedCreation 与恢复锁定）。
+        const pendingEntry = this.deps.receiptStore.getState().owners[ctx.ownerKey]?.pending;
+        const goalRecord = {
+          ...(pendingEntry ?? {
+            clientMessageId: ctx.clientMessageId,
+            receiptId: ctx.receiptId,
+            threadId: ctx.threadId,
+            action: ctx.action,
+            state: "sending" as const,
+            createdAt: this.deps.now(),
+            abandonableAfterMs: DEFAULT_ABANDONABLE_AFTER_MS,
+            error: null,
+          }),
+          id: ctx.receiptId,
           action: ctx.action,
-          state: "sending" as const,
-          createdAt: this.deps.now(),
-          abandonableAfterMs: DEFAULT_ABANDONABLE_AFTER_MS,
-          error: null,
-        }),
-        id: ctx.receiptId,
-        action: ctx.action,
-        deviceId: this.currentDeviceId(),
-        operationScope: ctx.scope,
-        recoveryScope: ctx.scope,
-        recoveryRef: pendingEntry?.recoveryRef ?? null,
-        payload: {
-          threadId: ctx.threadId,
-          projectId: ctx.input.projectId ?? null,
-          backend: ctx.input.backend,
-          instanceId: ctx.input.instanceId ?? null,
-          goalMode: true,
-        },
-        draft: normalizeDraft(ctx.input.draft, ctx.input.backend),
-      };
-      await this.runtimeHooks.onApplyGoalComposerReceipt(
-        goalRecord,
-        { state: "completed", result: res ?? {} },
-        { allowSelection: ctx.input.creating === true },
-      );
-    }
-    const confirmedContent = buildConfirmedUserContent(ctx.input.draft);
-    const opts = { isQueued, turnId: res?.turnId, messageId: res?.messageId, text: ctx.input.draft.text, content: confirmedContent };
-    const status = this.confirmDirectOrQueued(ctx.ownerKey, ctx.authEpoch, ctx.action === "send" ? tid : null, ctx.clientMessageId, opts);
-    // 对齐基线 6072e9be6 session-send-controller.js:2108-2160：在释放 sending 活动态之前先通知宿主清空已提交草稿，
-    // 防止释放瞬间出现“sending=false、pending=null、草稿仍在”导致按钮先回闪成未发送上箭头再变执行中。
-    const acceptedSyncTask = ctx.input.onAccepted?.({
-      status,
-      action: ctx.action,
-      threadId: tid,
-      turnId: res?.turnId ?? null,
-      messageId: res?.messageId ?? null,
-      isQueued,
-    });
-    this.cleanupRecoveryReceipt(ctx.scope, ctx.receiptId);
-    const draftKey = ctx.input.creating ? NEW_CHAT_DRAFT_KEY : tid;
-    await this.cleanupSubmittedDraftAndSessionRecoveries(draftKey, ctx.submittedPayload);
-    if (tid && (ctx.action === "send" || ctx.action === "setGoal")) {
-      // 用户要求（OPT-017）：发送新消息确认受理/入队后解除手动未读保护并清除本地未读蓝点。（LP-0545 / LP-0048 按 6072e9be6 恢复）
-      this.clearThreadUnreadOnSend(tid, ctx.scope);
-    }
-    await this.syncSettledSend(ctx, tid, res?.turnId ?? null, isQueued, syncEntry, acceptedSyncTask);
-    if (ctx.action === "createScheduledMessage") {
-      // 按 6072e9be6 恢复（LP-0542 C4-0420 / LP-0851）：定时发送创建成功后提示目标发送时间。
-      const sendAtMs = validScheduledAt(ctx.input.draft.scheduledAtMs);
-      const label = sendAtMs ? formatScheduledTime(sendAtMs) : "";
-      this.reportNotice(label ? `已设置定时发送 · ${label}` : "已设置定时发送", false);
-    }
-    await this.emitReceiptEvent(tid, { kind: "post_settled", action: ctx.action, completed: true, queued: isQueued, result: res });
-    const extra = {
-      turnId: res?.turnId ?? null,
-      messageId: res?.messageId ?? null,
-      steeringFallback: res?.steeringFallback === true,
-      ...(ctx.submittedPayload ? { submittedPayload: ctx.submittedPayload } : {}),
-    };
-    return { ...this.outcomeBase(ctx, tid), status, ...extra };
-  }
-
-  // 对齐基线 6072e9be6 session-send-controller.js:2125-2160：
-  // 直发受理后若会话视图尚未同步到执行态或本轮消息，保持“同步中…”直到 tryReleaseSendSync 提前命中或同步重载完成；
-  // 新建会话同步将活动令牌原子迁移至新 threadId 目标，不残留到原新建页（UI-026）。
-  private async syncSettledSend(
-    ctx: SendCtx,
-    tid: string | null,
-    turnId: string | null,
-    isQueued: boolean,
-    syncEntry: ActiveSendSyncEntry | undefined,
-    acceptedSyncTask: void | Promise<unknown>,
-  ): Promise<void> {
-    if (!syncEntry || syncEntry.released || isQueued || !tid) return;
-    if (ctx.action !== "send" && ctx.action !== "create") return;
-    const store = this.deps.receiptStore.getState();
-    if (store.authEpoch !== ctx.authEpoch) return;
-    if (turnId) syncEntry.turnId = turnId;
-    if (ctx.input.creating) {
-      const nextTargetKey = buildReceiptTargetKey({ threadId: tid });
-      const releaseNew = store.beginTargetActivity(ctx.ownerKey, nextTargetKey, "send", ctx.authEpoch);
-      const releaseOld = syncEntry.releaseActivity;
-      syncEntry.targetKey = nextTargetKey;
-      syncEntry.threadId = tid;
-      syncEntry.creating = false;
-      syncEntry.releaseActivity = releaseNew;
-      releaseOld();
-    }
-    const selectedId = ctx.ownerKey === MAIN_RECEIPT_OWNER_KEY ? this.deps.sessionStore.getState().selectedThreadId : tid;
-    const slice = this.deps.liveStore.getState().byThreadId[tid];
-    const alreadySynced = Boolean(
-      slice &&
-        sendSyncSatisfied(
-          { threadId: tid, turnId: syncEntry.turnId, clientUserMessageId: syncEntry.clientUserMessageId },
-          {
-            creating: false,
-            selectedId,
-            thread: slice.thread,
-            turns: new Map(slice.turns.map(t => [t.id, t])),
-            active: isThreadSliceActive(slice),
+          deviceId: this.currentDeviceId(),
+          operationScope: ctx.scope,
+          recoveryScope: ctx.scope,
+          recoveryRef: pendingEntry?.recoveryRef ?? null,
+          payload: {
+            threadId: ctx.threadId,
+            projectId: ctx.input.projectId ?? null,
+            backend: ctx.input.backend,
+            instanceId: ctx.input.instanceId ?? null,
+            goalMode: true,
           },
-        ),
-    );
-    if (alreadySynced) {
-      syncEntry.released = true;
-      syncEntry.releaseActivity();
-      return;
+          draft: normalizeDraft(ctx.input.draft, ctx.input.backend),
+        };
+        await this.runtimeHooks.onApplyGoalComposerReceipt(
+          goalRecord,
+          { state: "completed", result: res ?? {} },
+          { allowSelection: ctx.input.creating === true },
+        );
+      }
+      const confirmedContent = buildConfirmedUserContent(ctx.input.draft);
+      const opts = { isQueued, turnId: res?.turnId, messageId: res?.messageId, text: ctx.input.draft.text, content: confirmedContent };
+      const status = this.confirmDirectOrQueued(ctx.ownerKey, ctx.authEpoch, ctx.action === "send" ? tid : null, ctx.clientMessageId, opts);
+      // 对齐基线 6072e9be6 session-send-controller.js:2108-2160：在释放 sending 活动态之前先通知宿主清空已提交草稿，
+      // 防止释放瞬间出现“sending=false、pending=null、草稿仍在”导致按钮先回闪成未发送上箭头再变执行中。
+      const acceptedSyncTask = ctx.input.onAccepted?.({
+        status,
+        action: ctx.action,
+        threadId: tid,
+        turnId: res?.turnId ?? null,
+        messageId: res?.messageId ?? null,
+        isQueued,
+      });
+      finishCreatedHandover();
+      this.cleanupRecoveryReceipt(ctx.scope, ctx.receiptId);
+      const draftKey = ctx.input.creating ? NEW_CHAT_DRAFT_KEY : tid;
+      await this.cleanupSubmittedDraftAndSessionRecoveries(draftKey, ctx.submittedPayload);
+      if (tid && (ctx.action === "send" || ctx.action === "setGoal")) {
+        // 用户要求（OPT-017）：发送新消息确认受理/入队后解除手动未读保护并清除本地未读蓝点。（LP-0545 / LP-0048 按 6072e9be6 恢复）
+        this.clearThreadUnreadOnSend(tid, ctx.scope);
+      }
+      await this.sendSyncTracker.syncAfterAccepted({
+        entry: syncEntry,
+        action: ctx.action,
+        threadId: tid,
+        turnId: res?.turnId ?? null,
+        isQueued,
+        authEpoch: ctx.authEpoch,
+        syncTask: acceptedSyncTask,
+        reloadThread: this.runtimeHooks.onReloadThread,
+      });
+      if (ctx.action === "createScheduledMessage") {
+        // 按 6072e9be6 恢复（LP-0542 C4-0420 / LP-0851）：定时发送创建成功后提示目标发送时间。
+        const sendAtMs = validScheduledAt(ctx.input.draft.scheduledAtMs);
+        const label = sendAtMs ? formatScheduledTime(sendAtMs) : "";
+        this.reportNotice(label ? `已设置定时发送 · ${label}` : "已设置定时发送", false);
+      }
+      await this.emitReceiptEvent(tid, { kind: "post_settled", action: ctx.action, completed: true, queued: isQueued, result: res });
+      const extra = {
+        turnId: res?.turnId ?? null,
+        messageId: res?.messageId ?? null,
+        steeringFallback: res?.steeringFallback === true,
+        ...(ctx.submittedPayload ? { submittedPayload: ctx.submittedPayload } : {}),
+      };
+      return { ...this.outcomeBase(ctx, tid), status, ...extra };
+    } finally {
+      finishCreatedHandover();
     }
-    const syncTask = acceptedSyncTask ?? (typeof this.runtimeHooks.onReloadThread === "function" ? this.runtimeHooks.onReloadThread(tid) : undefined);
-    if (!syncTask) return;
-    this.deps.receiptStore.getState().setTargetActivityPhase(ctx.ownerKey, syncEntry.targetKey, "syncing", ctx.authEpoch);
-    await Promise.resolve(syncTask).catch(() => {});
   }
 
   // 输入时提前启动 Claude CLI：用户要求缩短首条消息的等待（CLI 冷启动实测 6–29 秒，带 MCP 服务时更久）。（LP-0101 / LP-0547 / LP-0548 按 6072e9be6 恢复：旧位置 assets/harness/features/composer/warm.js:1-36）
@@ -2426,54 +2392,72 @@ class ComposerControllerRuntime {
 
   // 按 6072e9be6 恢复（LP-0148）：旧位置 assets/harness/features/composer/send-state.js:17 & 13-context-menu-live-store.case.mjs:3188,3632
   migrateSendSyncThread = (ownerKey: ReceiptOwnerKey, newThreadId: string, turnId?: string | null): boolean => {
-    const trimmed = newThreadId.trim();
-    if (!trimmed) return false;
-    let entry = this.activeSendSyncs.get(ownerKey);
-    if (!entry) {
-      for (const candidate of this.activeSendSyncs.values()) {
-        if (candidate.ownerKey === ownerKey && !candidate.released && (candidate.creating || !candidate.threadId)) {
-          entry = candidate;
-          break;
-        }
-      }
-    }
-    if (!entry) return false;
-    entry.threadId = trimmed;
-    entry.creating = false;
-    if (typeof turnId === "string" && turnId) entry.turnId = turnId;
-    return true;
+    return this.sendSyncTracker.migrateThread(ownerKey, newThreadId, turnId);
   };
 
-  // 按 6072e9be6 恢复（LP-0148 / LP-0258）：流式思考/回复到达或直发已可见时，经 sendSyncSatisfied 立即释放当前目标活动锁，不压住停止入口也不误清其他会话。
+  // 按 6072e9be6 恢复（LP-0148 / LP-0258）：仅在已受理清稿进入 syncing 阶段后，当流式思考/回复到达或直发已可见时立即释放活动锁。
   tryReleaseSendSync = (threadId: string, opts: { readonly selectedId?: string | null; readonly creating?: boolean } = {}): boolean => {
-    const targetId = threadId.trim();
-    if (!targetId) return false;
-    const slice = this.deps.liveStore.getState().byThreadId[targetId];
-    if (!slice) return false;
-    const selectedId = opts.selectedId !== undefined ? opts.selectedId : this.deps.sessionStore.getState().selectedThreadId;
-    const turnsMap = new Map(slice.turns.map(t => [t.id, t]));
-    const active = isThreadSliceActive(slice);
-    let releasedAny = false;
-    for (const entry of this.activeSendSyncs.values()) {
-      if (entry.released || entry.threadId !== targetId) continue;
-      if (this.deps.receiptStore.getState().authEpoch !== entry.authEpoch) continue;
-      const satisfied = sendSyncSatisfied(
-        { threadId: targetId, turnId: entry.turnId, clientUserMessageId: entry.clientUserMessageId },
-        {
-          creating: opts.creating === true || entry.creating,
-          selectedId: entry.ownerKey === MAIN_RECEIPT_OWNER_KEY ? selectedId : targetId,
-          thread: slice.thread,
-          turns: turnsMap,
-          active,
-        },
-      );
-      if (satisfied) {
-        entry.released = true;
-        entry.releaseActivity();
-        releasedAny = true;
-      }
+    return this.sendSyncTracker.tryReleaseSendSync(threadId, opts);
+  };
+
+  /**
+   * 处理实时流（SSE/WS）匹配到待确认回执 clientMessageId 的结案：
+   * - 若该目标当前正处于 HTTP submitMessage 在途中，交由 HTTP 回包统一结案（保留 pending 供回包闪断快检）；
+   * - 若已转为后台慢回执（202 pending / unknown / 跨刷新恢复），先同步清空仍匹配的编辑区草稿、清理恢复记录，再释放活动锁。
+   */
+  handleStreamMatchedPending = (info: {
+    readonly ownerKey: ReceiptOwnerKey;
+    readonly threadId: string;
+    readonly pending: PendingReceiptEntry;
+    readonly isQueued: boolean;
+    readonly messageId: string | null;
+  }): boolean => {
+    const { ownerKey, threadId, pending, isQueued, messageId } = info;
+    const targetKey = buildReceiptTargetKey({ threadId });
+    const lockKey = buildComposerSubmitLockKey(ownerKey, targetKey);
+    if (this.inFlightSubmitOwners.has(lockKey)) {
+      return false;
     }
-    return releasedAny;
+    const store = this.deps.receiptStore.getState();
+    const authEpoch = store.authEpoch;
+    const currentScope = this.scope();
+    const receiptId = pending.receiptId ?? "";
+    const action = pending.action ?? "send";
+    const claimedSync = this.sendSyncTracker.claimPendingEntry(ownerKey, receiptId);
+    try {
+      this.cancelPendingRetry(ownerKey);
+      this.clearThreadUnreadOnSend(threadId, currentScope);
+      if (action === "editMessage") {
+        store.clearPending(ownerKey, pending.clientMessageId);
+        this.cleanupRecoveryReceipt(currentScope, receiptId);
+        const editHandoff = this.runtimeHooks.onApplyAcceptedMessageEdit?.({
+          threadId,
+          turnId: pending.editPayload?.turnId ?? pending.turnId ?? null,
+          messageId: pending.editPayload?.messageId ?? null,
+          prompt: pending.draft?.text ?? "",
+          quotes: pending.draft?.quotes ?? null,
+          clientUserMessageId: pending.clientMessageId,
+          result: { deliveryState: "accepted", threadId, ...(messageId ? { messageId } : {}) },
+        });
+        if (!editHandoff) {
+          this.clearOwnerConfirmedDisplays(ownerKey, threadId);
+          this.runtimeHooks.onCancelMessageEdit?.();
+        }
+        return true;
+      }
+      this.confirmDirectOrQueued(ownerKey, authEpoch, threadId, pending.clientMessageId, {
+        isQueued,
+        messageId: messageId ?? undefined,
+        text: pending.draft?.text,
+        content: buildConfirmedUserContent(pending.draft),
+      });
+      this.notifyClearSubmittedDraft(ownerKey, action, threadId, false, pending);
+      this.cleanupRecoveryReceipt(currentScope, receiptId);
+      void this.cleanupSubmittedDraftAndSessionRecoveries(threadId).catch(() => {});
+      return true;
+    } finally {
+      this.sendSyncTracker.releaseEntry(claimedSync);
+    }
   };
 
   submitMessage = async (input: SubmitMessageInput): Promise<SubmitMessageOutcome> => {
@@ -2716,7 +2700,7 @@ class ComposerControllerRuntime {
     const submitTargetKey = buildReceiptTargetKey(
       input.creating ? { creating: true, backend: input.backend, instanceId: input.instanceId ?? "", projectId: input.projectId ?? "" } : { threadId },
     );
-    const submitLockKey = ownerKey === MAIN_RECEIPT_OWNER_KEY && submitTargetKey ? `${ownerKey}::${submitTargetKey}` : ownerKey;
+    const submitLockKey = buildComposerSubmitLockKey(ownerKey, submitTargetKey);
     const preReadAuthEpoch = this.deps.receiptStore.getState().authEpoch;
     const isCreateStillCurrent = () =>
       !this.disposed &&
@@ -3192,19 +3176,16 @@ class ComposerControllerRuntime {
         scope: currentScope,
         authEpoch,
       });
-      const releaseSendActivity = store.beginTargetActivity(ownerKey, submitTargetKey, "send", authEpoch);
-      const syncEntry: ActiveSendSyncEntry = {
+      const syncEntry = this.sendSyncTracker.begin({
+        lockKey: submitLockKey,
         ownerKey,
+        receiptId,
         targetKey: submitTargetKey,
         threadId,
         clientUserMessageId: clientMessageId,
-        turnId: null,
         creating: input.creating === true,
         authEpoch,
-        released: false,
-        releaseActivity: releaseSendActivity,
-      };
-      this.activeSendSyncs.set(submitLockKey, syncEntry);
+      });
       let recoveryStageError: unknown = null;
       let hasRecoveryStageError = false;
       try {
@@ -3428,7 +3409,7 @@ class ComposerControllerRuntime {
           return settled;
         }
         timing.setContext({ outcome: envState === "pending" ? "pending" : envState === "failed" ? "failed" : "unknown" });
-        return await this.settleIncompleteSend(ctx, envState, env.result?.message, env.result);
+        return await this.settleIncompleteSend(ctx, envState, env.result?.message, env.result, syncEntry);
       } catch (rawError) {
         if (hasRecoveryStageError) {
           throw rawError;
@@ -3455,16 +3436,12 @@ class ComposerControllerRuntime {
             this.reportNotice(msg, true);
             return { ...this.outcomeBase(ctx), status: "pending", error: msg };
           }
-          return await this.settleIncompleteSend(ctx, "pending", msg, rawError);
+          return await this.settleIncompleteSend(ctx, "pending", msg, rawError, syncEntry);
         }
-        return await this.settleIncompleteSend(ctx, classifyOperationErrorState(err) === "failed" ? "failed" : "unknown", err.message, rawError);
+        return await this.settleIncompleteSend(ctx, classifyOperationErrorState(err) === "failed" ? "failed" : "unknown", err.message, rawError, syncEntry);
       } finally {
         timing.flush();
-        if (this.activeSendSyncs.get(submitLockKey) === syncEntry) this.activeSendSyncs.delete(submitLockKey);
-        if (!syncEntry.released) {
-          syncEntry.released = true;
-          syncEntry.releaseActivity();
-        }
+        this.sendSyncTracker.finalizeSubmit(submitLockKey, syncEntry);
       }
     } finally {
       this.inFlightSubmitOwners.delete(submitLockKey);
@@ -3942,13 +3919,16 @@ class ComposerControllerRuntime {
     creating: boolean,
     pending: PendingReceiptEntry | null | undefined,
   ): void {
-    this.runtimeHooks.onClearSubmittedDraft?.({
-      ownerKey,
-      action,
-      threadId,
-      creating,
-      submittedDraft: pending?.draft as Partial<ComposerDraftPayload> | null | undefined,
-    });
+    this.sendSyncTracker.notifySubmittedDraftClear(
+      {
+        ownerKey,
+        action,
+        threadId,
+        creating,
+        submittedDraft: pending?.draft as Partial<ComposerDraftPayload> | null | undefined,
+      },
+      this.runtimeHooks.onClearSubmittedDraft,
+    );
   }
 
   private async settlePolledNativeMatchedReceipt(params: {
@@ -3968,45 +3948,50 @@ class ComposerControllerRuntime {
     readonly messageId: string | null;
   }> {
     const { ownerKey, authEpoch, currentScope, receiptId, clientMessageId, threadId, action, pending, nativeMessageId, fallbackText } = params;
-    this.cancelPendingRetry(ownerKey);
-    this.clearThreadUnreadOnSend(threadId, currentScope);
-    const syntheticResult: SendResultPayload = {
-      deliveryState: "accepted",
-      threadId,
-      ...(nativeMessageId ? { messageId: nativeMessageId } : {}),
-    };
-    if (action === "editMessage") {
-      this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
-      this.cleanupRecoveryReceipt(currentScope, receiptId);
-      const editHandoff = this.runtimeHooks.onApplyAcceptedMessageEdit?.({
+    const claimedSync = this.sendSyncTracker.claimPendingEntry(ownerKey, receiptId);
+    try {
+      this.cancelPendingRetry(ownerKey);
+      this.clearThreadUnreadOnSend(threadId, currentScope);
+      const syntheticResult: SendResultPayload = {
+        deliveryState: "accepted",
         threadId,
-        turnId: pending?.editPayload?.turnId ?? pending?.turnId ?? null,
-        messageId: pending?.editPayload?.messageId ?? null,
-        prompt: pending?.draft?.text ?? fallbackText ?? "",
-        quotes: pending?.draft?.quotes ?? null,
-        clientUserMessageId: clientMessageId,
-        result: syntheticResult,
-      });
-      if (!editHandoff) {
-        this.clearOwnerConfirmedDisplays(ownerKey, threadId);
-        this.runtimeHooks.onCancelMessageEdit?.();
+        ...(nativeMessageId ? { messageId: nativeMessageId } : {}),
+      };
+      if (action === "editMessage") {
+        this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
+        this.cleanupRecoveryReceipt(currentScope, receiptId);
+        const editHandoff = this.runtimeHooks.onApplyAcceptedMessageEdit?.({
+          threadId,
+          turnId: pending?.editPayload?.turnId ?? pending?.turnId ?? null,
+          messageId: pending?.editPayload?.messageId ?? null,
+          prompt: pending?.draft?.text ?? fallbackText ?? "",
+          quotes: pending?.draft?.quotes ?? null,
+          clientUserMessageId: clientMessageId,
+          result: syntheticResult,
+        });
+        if (!editHandoff) {
+          this.clearOwnerConfirmedDisplays(ownerKey, threadId);
+          this.runtimeHooks.onCancelMessageEdit?.();
+        }
+        await this.emitReceiptEvent(threadId, { kind: "send_settled", action, completed: true, queued: false, result: syntheticResult, editHandoff });
+        return { state: "completed", confirmed: true, messageId: nativeMessageId };
       }
-      await this.emitReceiptEvent(threadId, { kind: "send_settled", action, completed: true, queued: false, result: syntheticResult, editHandoff });
-      return { state: "completed", confirmed: true, messageId: nativeMessageId };
+      const state = this.confirmDirectOrQueued(ownerKey, authEpoch, threadId, clientMessageId, {
+        isQueued: false,
+        messageId: nativeMessageId ?? undefined,
+        text: fallbackText ?? pending?.draft?.text,
+        content: buildConfirmedUserContent(pending?.draft, fallbackText),
+      });
+      if (action === "send") {
+        this.notifyClearSubmittedDraft(ownerKey, action, threadId, false, pending);
+      }
+      this.cleanupRecoveryReceipt(currentScope, receiptId);
+      await this.cleanupSubmittedDraftAndSessionRecoveries(threadId);
+      await this.emitReceiptEvent(threadId, { kind: "send_settled", action, completed: true, queued: false, result: syntheticResult });
+      return { state, confirmed: true, messageId: nativeMessageId };
+    } finally {
+      this.sendSyncTracker.releaseEntry(claimedSync);
     }
-    const state = this.confirmDirectOrQueued(ownerKey, authEpoch, threadId, clientMessageId, {
-      isQueued: false,
-      messageId: nativeMessageId ?? undefined,
-      text: fallbackText ?? pending?.draft?.text,
-      content: buildConfirmedUserContent(pending?.draft, fallbackText),
-    });
-    this.cleanupRecoveryReceipt(currentScope, receiptId);
-    await this.cleanupSubmittedDraftAndSessionRecoveries(threadId);
-    if (action === "send") {
-      this.notifyClearSubmittedDraft(ownerKey, action, threadId, false, pending);
-    }
-    await this.emitReceiptEvent(threadId, { kind: "send_settled", action, completed: true, queued: false, result: syntheticResult });
-    return { state, confirmed: true, messageId: nativeMessageId };
   }
 
   private async settlePolledCompletedReceipt(params: {
@@ -4034,65 +4019,95 @@ class ComposerControllerRuntime {
     }
     const resolvedThreadId = resultThreadId ?? threadId;
     const isQueued = action === "send" && isQueuedSendResult(r);
-    this.cancelPendingRetry(ownerKey);
-    if (resolvedThreadId && ["send", "editMessage", "steerQueued", "setGoal", "retryTurn"].includes(action)) {
-      this.clearThreadUnreadOnSend(resolvedThreadId, currentScope);
-    }
-    if (action === "editMessage" && resolvedThreadId) {
-      this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
-      this.cleanupRecoveryReceipt(currentScope, receiptId);
-      // 用户要求（2026-12-03）：回执核对确认编辑送达后同样执行原位原子接替，不走 selectThread(force: true) 清屏。（LP-0571 按 6072e9be6 恢复）
-      const editHandoff = this.runtimeHooks.onApplyAcceptedMessageEdit?.({
-        threadId: resolvedThreadId,
-        turnId: pending?.editPayload?.turnId ?? pending?.turnId ?? null,
-        messageId: pending?.editPayload?.messageId ?? null,
-        prompt: pending?.draft?.text ?? fallbackText ?? "",
-        quotes: pending?.draft?.quotes ?? null,
-        clientUserMessageId: clientMessageId,
-        result: r,
-      });
-      if (!editHandoff) {
-        this.clearOwnerConfirmedDisplays(ownerKey, resolvedThreadId);
-        this.runtimeHooks.onCancelMessageEdit?.();
-        await this.runtimeHooks.onReloadThread?.(resolvedThreadId, { force: true });
+    const claimedSync = this.sendSyncTracker.claimPendingEntry(ownerKey, receiptId);
+    const finishCreatedHandover = action === "create" ? this.sendSyncTracker.beginCreatedTargetHandover(claimedSync, resolvedThreadId) : () => {};
+    try {
+      this.cancelPendingRetry(ownerKey);
+      if (resolvedThreadId && ["send", "editMessage", "steerQueued", "setGoal", "retryTurn"].includes(action)) {
+        this.clearThreadUnreadOnSend(resolvedThreadId, currentScope);
       }
-      await this.emitReceiptEvent(resolvedThreadId, { kind: "send_settled", action, completed: true, queued: false, result: r, editHandoff });
-      return { state: "completed", confirmed: true, messageId: r?.messageId ?? null };
-    }
-    if (action === "create") {
-      this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
-      this.cleanupRecoveryReceipt(currentScope, receiptId);
-      await this.cleanupSubmittedDraftAndSessionRecoveries(NEW_CHAT_DRAFT_KEY);
-      this.notifyClearSubmittedDraft(ownerKey, action, resolvedThreadId, true, pending);
-      // 按 6072e9be6 恢复（LP-0258）：旧位置 scripts/harness-ui-state/20-theme-session-isolation-mobile.case.mjs:3373-3488
-      // 慢创建回执完成时仅当当前视图仍停留或切回原新建目标才自动切入新会话；切到其他项目或会话时不误强切。
-      if (resolvedThreadId && this.shouldSelectCreatedThreadInView(pending)) {
-        await this.runtimeHooks.onSelectCreatedThread?.(resolvedThreadId);
+      if (action === "editMessage" && resolvedThreadId) {
+        this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
+        this.cleanupRecoveryReceipt(currentScope, receiptId);
+        // 用户要求（2026-12-03）：回执核对确认编辑送达后同样执行原位原子接替，不走 selectThread(force: true) 清屏。（LP-0571 按 6072e9be6 恢复）
+        const editHandoff = this.runtimeHooks.onApplyAcceptedMessageEdit?.({
+          threadId: resolvedThreadId,
+          turnId: pending?.editPayload?.turnId ?? pending?.turnId ?? null,
+          messageId: pending?.editPayload?.messageId ?? null,
+          prompt: pending?.draft?.text ?? fallbackText ?? "",
+          quotes: pending?.draft?.quotes ?? null,
+          clientUserMessageId: clientMessageId,
+          result: r,
+        });
+        if (!editHandoff) {
+          this.clearOwnerConfirmedDisplays(ownerKey, resolvedThreadId);
+          this.runtimeHooks.onCancelMessageEdit?.();
+          await this.runtimeHooks.onReloadThread?.(resolvedThreadId, { force: true });
+        }
+        await this.emitReceiptEvent(resolvedThreadId, { kind: "send_settled", action, completed: true, queued: false, result: r, editHandoff });
+        return { state: "completed", confirmed: true, messageId: r?.messageId ?? null };
       }
-      await this.emitReceiptEvent(resolvedThreadId, { kind: "send_settled", action, completed: true, queued: false, result: r });
-      return { state: "completed", confirmed: true, messageId: r?.messageId ?? null };
+      if (action === "create") {
+        this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
+        this.notifyClearSubmittedDraft(ownerKey, action, resolvedThreadId, true, pending);
+        // 按 6072e9be6 恢复（LP-0258）：慢创建回执完成时仅当当前视图仍停留或切回原新建目标才自动切入新会话；切到其他项目或会话时不误强切。
+        const shouldSelect = Boolean(resolvedThreadId && this.shouldSelectCreatedThreadInView(pending));
+        const selectTask = shouldSelect && resolvedThreadId ? this.runtimeHooks.onSelectCreatedThread?.(resolvedThreadId) : undefined;
+        finishCreatedHandover();
+        this.cleanupRecoveryReceipt(currentScope, receiptId);
+        await this.cleanupSubmittedDraftAndSessionRecoveries(NEW_CHAT_DRAFT_KEY);
+        if (shouldSelect && resolvedThreadId) {
+          await this.sendSyncTracker.syncAfterAccepted({
+            entry: claimedSync,
+            action,
+            threadId: resolvedThreadId,
+            turnId: r?.turnId ?? null,
+            isQueued: false,
+            authEpoch,
+            syncTask: selectTask,
+            reloadThread: this.runtimeHooks.onReloadThread,
+          });
+          await Promise.resolve(selectTask);
+        }
+        await this.emitReceiptEvent(resolvedThreadId, { kind: "send_settled", action, completed: true, queued: false, result: r });
+        return { state: "completed", confirmed: true, messageId: r?.messageId ?? null };
+      }
+      if (resolvedThreadId) {
+        this.syncQueueAndReloadIfNeeded(resolvedThreadId, r);
+      }
+      const opts = {
+        isQueued,
+        turnId: r?.turnId,
+        messageId: r?.messageId,
+        text: fallbackText ?? pending?.draft?.text,
+        content: buildConfirmedUserContent(pending?.draft, fallbackText),
+      };
+      const settledState = this.confirmDirectOrQueued(ownerKey, authEpoch, resolvedThreadId, clientMessageId, opts);
+      // 先同步清空编辑区仍匹配的草稿，再执行异步恢复清理与会话重读，杜绝释放期间暴露未发送上箭头。
+      this.notifyClearSubmittedDraft(ownerKey, action, resolvedThreadId, false, pending);
+      this.cleanupRecoveryReceipt(currentScope, receiptId);
+      await this.cleanupSubmittedDraftAndSessionRecoveries(resolvedThreadId);
+      await this.emitReceiptEvent(resolvedThreadId, { kind: "send_settled", action, completed: true, queued: isQueued, result: r });
+      // 按 6072e9be6 恢复（LP-0055）：send 成功回执结案（非排队）后主/侧面板统一补读 /api/read/thread，使原生轮次接替并去重展示 1 次。
+      if (resolvedThreadId && !isQueued) {
+        const reloadTask = this.runtimeHooks.onReloadThread?.(resolvedThreadId);
+        await this.sendSyncTracker.syncAfterAccepted({
+          entry: claimedSync,
+          action,
+          threadId: resolvedThreadId,
+          turnId: r?.turnId ?? null,
+          isQueued: false,
+          authEpoch,
+          syncTask: reloadTask,
+        });
+        this.sendSyncTracker.releaseEntry(claimedSync);
+        await Promise.resolve(reloadTask).catch(() => {});
+      }
+      return { state: settledState, confirmed: true, messageId: r?.messageId ?? null };
+    } finally {
+      finishCreatedHandover();
+      this.sendSyncTracker.releaseEntry(claimedSync);
     }
-    if (resolvedThreadId) {
-      this.syncQueueAndReloadIfNeeded(resolvedThreadId, r);
-    }
-    const opts = {
-      isQueued,
-      turnId: r?.turnId,
-      messageId: r?.messageId,
-      text: fallbackText ?? pending?.draft?.text,
-      content: buildConfirmedUserContent(pending?.draft, fallbackText),
-    };
-    const settledState = this.confirmDirectOrQueued(ownerKey, authEpoch, resolvedThreadId, clientMessageId, opts);
-    this.cleanupRecoveryReceipt(currentScope, receiptId);
-    await this.cleanupSubmittedDraftAndSessionRecoveries(resolvedThreadId);
-    this.notifyClearSubmittedDraft(ownerKey, action, resolvedThreadId, false, pending);
-    await this.emitReceiptEvent(resolvedThreadId, { kind: "send_settled", action, completed: true, queued: isQueued, result: r });
-    // 按 6072e9be6 恢复（LP-0055）：旧位置 assets/harness/features/conversation/conversation-pane.js:2805-2849
-    // send 成功回执结案（非排队）后主/侧面板统一补读 /api/read/thread，使原生轮次接替并去重展示 1 次。
-    if (resolvedThreadId && !isQueued) {
-      await Promise.resolve(this.runtimeHooks.onReloadThread?.(resolvedThreadId)).catch(() => {});
-    }
-    return { state: settledState, confirmed: true, messageId: r?.messageId ?? null };
   }
 
   pollPendingReceipt = async (
@@ -5064,6 +5079,7 @@ class ComposerControllerRuntime {
   };
   dispose = (): void => {
     this.disposed = true;
+    this.sendSyncTracker.dispose();
     for (const ownerKey of [...this.retryTimers.keys()]) {
       this.cancelPendingRetry(ownerKey);
     }

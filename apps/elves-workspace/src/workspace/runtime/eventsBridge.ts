@@ -38,6 +38,7 @@ import { notifyThreadDisplayCacheRevision } from "./conversationController";
 import { normalizeTurnOutcome } from "../../protocol/sidebar/list-state";
 import {
   MAIN_RECEIPT_OWNER_KEY,
+  type PendingReceiptEntry,
   type RawProtocolRequest,
   type ReceiptOwnerKey,
   type ReceiptStoreHook,
@@ -192,6 +193,14 @@ export interface WorkspaceEventsBridgeOptions {
   ) => void;
   // 按 6072e9be6 恢复（LP-0148）：旧位置 assets/harness/features/composer/send-state.js:17
   readonly onLiveTurnActivity?: (threadId: string) => void;
+  /** 实时流原生消息或队列快照匹配待确认回执 clientMessageId 时委托发送控制器统一结案与清草稿，避免 HTTP 在途误删或慢回执残留草稿。 */
+  readonly onPendingMatchedByStream?: (info: {
+    readonly ownerKey: ReceiptOwnerKey;
+    readonly threadId: string;
+    readonly pending: PendingReceiptEntry;
+    readonly isQueued: boolean;
+    readonly messageId: string | null;
+  }) => boolean;
   // 按 6072e9be6 恢复（LP-0054）：旧位置 assets/harness/features/conversation/live-ingest.js:477 & queue/queue.js:397
   // 跨 queueEpoch 迟到非权威队列快照触发 needsReload 时，立即补读权威 /api/read/queue。
   readonly onReloadQueue?: (threadId: string) => void | Promise<unknown>;
@@ -578,10 +587,18 @@ class WorkspaceEventsBridgeImpl {
     for (const ownerKey of this.resolveOwners(threadId)) {
       const pending = this.receiptStore.getState().owners[ownerKey]?.pending;
       if (!pending || pending.threadId !== threadId) continue;
-      if (
-        items.some(item => itemMatchesClientId(item, pending.clientMessageId)) ||
-        (pending.action !== "editMessage" && (queued?.some(msg => queueMessageClientId(msg) === pending.clientMessageId) ?? false))
-      ) {
+      const matchedItem = items.find(item => itemMatchesClientId(item, pending.clientMessageId));
+      const matchedQueue =
+        !matchedItem && pending.action !== "editMessage" ? queued?.find(msg => queueMessageClientId(msg) === pending.clientMessageId) : undefined;
+      if (matchedItem || matchedQueue) {
+        if (typeof this.options.onPendingMatchedByStream === "function") {
+          const messageId =
+            asString((matchedItem as Record<string, unknown> | undefined)?.id ?? (matchedQueue as Record<string, unknown> | undefined)?.id) ?? null;
+          if (this.options.onPendingMatchedByStream({ ownerKey, threadId, pending, isQueued: Boolean(matchedQueue), messageId })) {
+            resolved = true;
+          }
+          continue;
+        }
         if (this.receiptStore.getState().clearPending(ownerKey, pending.clientMessageId)) resolved = true;
       }
     }

@@ -5,7 +5,7 @@ import { session as coreSession } from "../../protocol/core/state";
 import { SESSION_STORE_SYNCING_ERROR_CODE, isSessionStoreSyncingError } from "../../protocol/core/store";
 import { privateInputScope } from "../../protocol/session/capabilities";
 import { workspaceStores } from "../../stores";
-import type { ReceiptOwnerSlice } from "../../stores/receiptStore";
+import { type ReceiptOwnerSlice, isReceiptSending } from "../../stores/receiptStore";
 import type { ApprovalDecisionExtra } from "../conversation/ApprovalDock";
 import type { ComposerMetricsSnapshot } from "../conversation/composerFooterHelpers";
 import { type MissingThreadState, executeMissingThreadRecheck } from "../conversation/ConversationPaneHelpers";
@@ -29,6 +29,7 @@ import {
   createPanePromptOptimizationRunner,
 } from "../conversation/promptOptimizationState";
 import { selectRecallableLastQueuedMessage } from "../conversation/queuedWithdrawModel";
+import { resolveThreadCompactionControlState } from "../conversation/compactionControl";
 import type { CompactionStateSnapshot } from "../conversation/transcriptFeaturesModel";
 import type { ApprovalController } from "../runtime/approvalController";
 import type { AuthControllerState } from "../runtime/authController";
@@ -38,6 +39,7 @@ import {
   type ExtendedFailedInputRecoveryRecord,
   canRestoreFailedRecovery,
   isComposerDraftEmpty,
+  isMatchingSubmittedPendingDraft,
 } from "../runtime/composerController";
 import type { ReaderController } from "../runtime/readerController";
 import type { RuntimeTransport } from "../runtime/runtimeTransport";
@@ -1176,4 +1178,139 @@ export function buildSidePromptOptContext(params: {
       if (focus) editorHandleRef.current?.focus?.();
     },
   };
+}
+
+/** 侧边会话慢回执（202 pending / 实时流早到）结案时同步清空仍匹配的当前侧边草稿，不覆盖等待期新输入且不污染主会话。 */
+export function useSideSubmittedDraftClear(params: {
+  readonly composer: ComposerController;
+  readonly ownerKey: string;
+  readonly threadId: string;
+  readonly sideDraftRef: MutableRefObject<ComposerDraftPayload>;
+  readonly onClearMatched: () => void;
+}): void {
+  const { composer, ownerKey, threadId, sideDraftRef, onClearMatched } = params;
+  const clearRef = useRef(onClearMatched);
+  clearRef.current = onClearMatched;
+  useEffect(() => {
+    return composer.subscribeSubmittedDraftClear(cleared => {
+      if (cleared.ownerKey !== ownerKey || cleared.creating || !threadId || cleared.threadId !== threadId) return;
+      if (cleared.submittedDraft && !isMatchingSubmittedPendingDraft(sideDraftRef.current, cleared.submittedDraft)) return;
+      clearRef.current();
+    });
+  }, [composer, ownerKey, sideDraftRef, threadId]);
+}
+
+/** 统一计算侧边会话发送态（含跨刷新慢回执），并在 syncing 阶段视图到位时及时释放同步锁。 */
+export function useSideSendingState(params: {
+  readonly composer: ComposerController;
+  readonly receiptOwner: SideReceiptOwnerLike;
+  readonly authScope?: string;
+  readonly threadId: string;
+  readonly isRunning: boolean;
+  readonly threadSlice: SideThreadSliceLike;
+}): { readonly sideSending: boolean; readonly sideSendStatusText: string | undefined } {
+  const { composer, receiptOwner, authScope, threadId, isRunning, threadSlice } = params;
+  const sideSending =
+    receiptOwner?.activities.sending === true ||
+    isReceiptSending(receiptOwner?.pending, {
+      scope: authScope || "default",
+      creating: false,
+      selectedThreadId: threadId,
+      active: isRunning,
+    });
+  const sendingPhase = receiptOwner?.activities.sendingPhase;
+  useEffect(() => {
+    if (!sideSending || sendingPhase !== "syncing" || !threadId) return;
+    composer.tryReleaseSendSync(threadId);
+  }, [composer, isRunning, sendingPhase, sideSending, threadId, threadSlice?.thread, threadSlice?.turns]);
+  return {
+    sideSending,
+    sideSendStatusText: sideSending && sendingPhase === "syncing" ? "同步中…" : undefined,
+  };
+}
+
+/** 统一聚合侧边会话压缩状态、门控与操作回调（LP-0027）。 */
+export function useSideCompactionControls(params: {
+  readonly authState: AuthControllerState;
+  readonly threadSlice: SideThreadSliceLike;
+  readonly backend: ConversationBackend;
+  readonly instanceId: string;
+  readonly threadId: string;
+  readonly readOnly: boolean;
+  readonly paneOnline: boolean;
+  readonly isRunning: boolean;
+  readonly receiptOwner: SideReceiptOwnerLike;
+  readonly hasPendingReceipts: boolean;
+  readonly sideController: Parameters<typeof createSideCompactionHandlers>[0]["sideController"];
+  readonly loadSideThread: (force?: boolean) => Promise<void>;
+  readonly onNotice?: (message: string, isError?: boolean) => void;
+}) {
+  const {
+    authState,
+    threadSlice,
+    backend,
+    instanceId,
+    threadId,
+    readOnly,
+    paneOnline,
+    isRunning,
+    receiptOwner,
+    hasPendingReceipts,
+    sideController,
+    loadSideThread,
+    onNotice,
+  } = params;
+  const sideCompaction = useMemo(
+    () => projectSideCompactionState(threadSlice?.compaction ?? null, authState.deviceId),
+    [authState.deviceId, threadSlice?.compaction],
+  );
+  // 按 6072e9be6 基线对齐（session-menu-controller.js:798-845）：侧边会话与主会话共用 resolveThreadCompactionControlState，
+  // 确保 Antigravity 执行中（threadCaps.compact !== false）与支持原生排队的 Claude 执行中不误置灰压缩按钮。
+  const sideCompactionControl = useMemo(
+    () =>
+      resolveThreadCompactionControlState({
+        capabilities: authState.capabilities,
+        thread: (threadSlice?.thread as Record<string, unknown> | undefined) ?? null,
+        compaction: (threadSlice?.compaction as Record<string, unknown> | undefined) ?? null,
+        activeBackend: backend,
+        instanceId,
+        creating: false,
+        selectedThreadId: threadId || null,
+        readOnly,
+        activeConnected: paneOnline,
+        isRunning,
+        sendingOrBusy: receiptOwner?.activities.sending === true || receiptOwner?.activities.busy === true || receiptOwner?.activities.stopping === true,
+        hasPendingReceipts,
+        editingMessage: false,
+        editingQueued: false,
+      }),
+    [
+      authState.capabilities,
+      backend,
+      hasPendingReceipts,
+      instanceId,
+      isRunning,
+      paneOnline,
+      readOnly,
+      receiptOwner?.activities.busy,
+      receiptOwner?.activities.sending,
+      receiptOwner?.activities.stopping,
+      threadId,
+      threadSlice?.compaction,
+      threadSlice?.thread,
+    ],
+  );
+  const sideCompactionHandlers = useMemo(
+    () =>
+      createSideCompactionHandlers({
+        threadId,
+        compactionDisabled: sideCompactionControl.compactionDisabled,
+        sideController,
+        loadSideThread,
+        touchThread: tid => workspaceStores.threadLive.getState().touchThread(tid),
+        onNotice,
+      }),
+    [loadSideThread, onNotice, sideCompactionControl.compactionDisabled, sideController, threadId],
+  );
+  return { sideCompaction, sideCompactionControl, sideCompactionHandlers };
 }

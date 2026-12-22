@@ -5577,10 +5577,12 @@ test("LP-0454：审批/问答请求变化即时同步主侧栏、侧边标签与
   assert.equal(syncedChanges[1].count, 0);
 });
 
-test("LP-0148：sendSyncSatisfied 接入发送控制器与 eventsBridge：AGY 收到思考/回复立即释放同步中，新建会话迁移归属（搬自 13-context-menu-live-store.case.mjs:3188,3632）", async () => {
+test("LP-0148：sendSyncSatisfied 接入发送控制器与 eventsBridge：在途 sending 严禁被早到事件提前释放，受理后 syncing 收到思考/回复立即释放，新建会话迁移归属", async () => {
   const { createWorkspaceEventsBridge } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/eventsBridge.ts");
+  const { resolveComposerPrimaryAction } = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerViewModelHelpers.ts");
 
   let resolveSend;
+  let resolveReload;
   const fx = createPendingSend02Fixture(async path => {
     if (path === "/api/action/send") {
       return await new Promise(resolve => {
@@ -5588,6 +5590,12 @@ test("LP-0148：sendSyncSatisfied 接入发送控制器与 eventsBridge：AGY �
       });
     }
     return { ok: true };
+  });
+  fx.composer.setRuntimeHooks({
+    onReloadThread: () =>
+      new Promise(resolve => {
+        resolveReload = resolve;
+      }),
   });
   const agyId = "antigravity-sync-1";
   fx.sessionStore.getState().syncFromCoreState({ selectedThreadId: agyId, connected: true, deviceId: "dev-148" });
@@ -5603,27 +5611,277 @@ test("LP-0148：sendSyncSatisfied 接入发送控制器与 eventsBridge：AGY �
     threadLiveStore: fx.live,
     receiptStore: fx.receipt,
     onLiveTurnActivity: tid => fx.composer.tryReleaseSendSync(tid),
+    onPendingMatchedByStream: info => fx.composer.handleStreamMatchedPending(info),
   });
 
+  let draftCleared = false;
   const sendPromise = fx.composer.submitMessage({
     threadId: agyId,
     backend: "antigravity",
     clientUserMessageId: "c-sync-1",
     draft: { text: "思考测试" },
+    onAccepted: () => {
+      draftCleared = true;
+    },
   });
   await new Promise(r => setTimeout(r, 5));
   assert.equal(fx.receipt.getState().owners.main.activities.sending, true, "发送进行中处于 sending 态");
 
+  // 1) AGY 真实运行特征：HTTP /api/action/send 等待转录确认尚未返回（草稿未清）时，实时流 turn/started 先到达
   bridge.receive({ method: "turn/started", params: { threadId: agyId, turn: { id: "agy-t1", status: "inProgress", items: [] } } });
-  bridge.receive({ method: "item/started", params: { threadId: agyId, turnId: "agy-t1", item: { id: "u1", type: "userMessage", clientId: "c-sync-1" } } });
-  bridge.receive({ method: "item/started", params: { threadId: agyId, turnId: "agy-t1", item: { id: "r1", type: "reasoning", summary: ["思考中"] } } });
-  assert.equal(fx.receipt.getState().owners.main.activities.sending, false, "AGY 收到思考中条目且处于活跃态后必须立即释放同步中，不压住停止按钮");
-  assert.equal(fx.receipt.getState().owners.main.activities.busy, false);
+  assert.equal(draftCleared, false, "HTTP 尚未受理返回前草稿保留");
+  assert.equal(fx.receipt.getState().owners.main.activities.sending, true, "HTTP 在途 sending 阶段严禁被早到 turn/started 提前释放");
+  assert.equal(
+    resolveComposerPrimaryAction({
+      backend: "antigravity",
+      sending: fx.receipt.getState().owners.main.activities.sending,
+      active: true,
+      hasSendableInput: !draftCleared,
+    }),
+    "sending",
+    "草稿未清期间主按钮必须维持 sending，不得退回未发送 send 上箭头",
+  );
 
+  // 2) HTTP /api/action/send 确认受理返回：同步清空草稿，且因会话已在执行态同步到位立即释放，一步切为 stop
   resolveSend({ state: "completed", result: { ok: true, threadId: agyId, turnId: "agy-t1", deliveryState: "accepted" } });
   await sendPromise;
+  assert.equal(draftCleared, true);
+  assert.equal(fx.receipt.getState().owners.main.activities.sending, false, "受理清稿后已满足同步条件须立即释放，不压住停止按钮");
+  assert.equal(
+    resolveComposerPrimaryAction({
+      backend: "antigravity",
+      sending: fx.receipt.getState().owners.main.activities.sending,
+      active: true,
+      hasSendableInput: !draftCleared,
+    }),
+    "stop",
+    "受理清稿后按钮一步从 sending 切到 stop，零未发送中间帧",
+  );
+
+  // 3) 若 HTTP 先返回（视图尚处于 idle 进入 syncing），随后收到思考流则立即提前释放 syncing
+  resolveSend = null;
+  resolveReload = null;
+  bridge.receive({ method: "turn/completed", params: { threadId: agyId, turn: { id: "agy-t1", status: "completed", items: [] } } });
+  fx.live.getState().putLiveSnapshot(agyId, {
+    thread: { id: agyId, backend: "antigravity", status: { type: "idle" } },
+    turns: [],
+  });
+  let draftCleared2 = false;
+  const sendP2 = fx.composer.submitMessage({
+    threadId: agyId,
+    backend: "antigravity",
+    clientUserMessageId: "c-sync-2",
+    draft: { text: "第二条" },
+    onAccepted: () => {
+      draftCleared2 = true;
+    },
+  });
+  for (let i = 0; i < 20 && !resolveSend; i += 1) await new Promise(r => setTimeout(r, 2));
+  resolveSend({ state: "completed", result: { ok: true, threadId: agyId, turnId: "agy-t2", deliveryState: "accepted" } });
+  for (let i = 0; i < 20 && !resolveReload; i += 1) await new Promise(r => setTimeout(r, 2));
+  assert.equal(draftCleared2, true);
+  assert.equal(fx.receipt.getState().owners.main.activities.sendingPhase, "syncing");
+  bridge.receive({ method: "turn/started", params: { threadId: agyId, turn: { id: "agy-t2", status: "inProgress", items: [] } } });
+  bridge.receive({ method: "item/started", params: { threadId: agyId, turnId: "agy-t2", item: { id: "r2", type: "reasoning", summary: ["思考中"] } } });
+  assert.equal(fx.receipt.getState().owners.main.activities.sending, false, "syncing 阶段收到思考条目立即释放，不阻塞停止按钮");
+  resolveReload();
+  await sendP2;
+
   assert.equal(typeof fx.composer.migrateSendSyncThread, "function", "composerController 必须支持新建会话活动归属迁移");
   fx.composer.dispose();
+});
+
+test("发送状态机边界：执行中流式并发排队/引导不掉发送态，新建跨异步清理零空窗，202 慢回执保活/双路清稿/异常释放与主侧边多订阅隔离", async () => {
+  const { createWorkspaceEventsBridge } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/eventsBridge.ts");
+  const { resolveComposerPrimaryAction } = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerViewModelHelpers.ts");
+  const { buildReceiptTargetKey, sideReceiptOwnerKey } = await importWorkspaceModule("apps/elves-workspace/src/stores/receiptStore.ts");
+
+  // 1) 执行中会话持续推送流式 item/updated 期间提交排队消息：在途保持 sending，受理清稿后一步回 stop
+  let resolveInFlightSend;
+  const tidActive = "agy-running-1";
+  const keyActive = buildReceiptTargetKey({ threadId: tidActive });
+  const fxStream = createPendingSend02Fixture(async path => {
+    if (path === "/api/action/send") {
+      return await new Promise(r => {
+        resolveInFlightSend = r;
+      });
+    }
+    return { ok: true };
+  });
+  fxStream.sessionStore.getState().syncFromCoreState({ selectedThreadId: tidActive, connected: true, deviceId: "dev-b1" });
+  fxStream.live.getState().putLiveSnapshot(tidActive, {
+    thread: { id: tidActive, backend: "antigravity", status: { type: "active" } },
+    turns: [{ id: "t-run", status: "inProgress", items: [{ id: "m1", type: "agentMessage", text: "输出中" }] }],
+  });
+  const streamBridge = createWorkspaceEventsBridge({
+    sessionStore: fxStream.sessionStore,
+    sidebarStore: fxStream.sb,
+    threadLiveStore: fxStream.live,
+    receiptStore: fxStream.receipt,
+    onLiveTurnActivity: id => fxStream.composer.tryReleaseSendSync(id),
+    onPendingMatchedByStream: info => fxStream.composer.handleStreamMatchedPending(info),
+  });
+  let queuedDraftCleared = false;
+  const qPromise = fxStream.composer.submitMessage({
+    threadId: tidActive,
+    backend: "antigravity",
+    clientUserMessageId: "c-q-stream",
+    draft: { text: "执行中追加" },
+    onAccepted: () => {
+      queuedDraftCleared = true;
+    },
+  });
+  for (let i = 0; i < 20 && !resolveInFlightSend; i += 1) await new Promise(r => setTimeout(r, 2));
+  streamBridge.receive({
+    method: "item/updated",
+    params: { threadId: tidActive, turnId: "t-run", item: { id: "m1", type: "agentMessage", text: "输出中更多内容" } },
+  });
+  assert.equal(fxStream.receipt.getState().getActivityForTarget("main", keyActive).sending, true, "流式 chunk 不得提前释放排队提交的 sending");
+  resolveInFlightSend({ state: "completed", result: { ok: true, threadId: tidActive, queued: true, messageId: "q-msg-1" } });
+  await qPromise;
+  assert.equal(queuedDraftCleared, true);
+  assert.equal(
+    resolveComposerPrimaryAction({
+      backend: "antigravity",
+      sending: fxStream.receipt.getState().getActivityForTarget("main", keyActive).sending,
+      active: true,
+      hasSendableInput: !queuedDraftCleared,
+    }),
+    "stop",
+  );
+  fxStream.composer.dispose();
+
+  // 2) 新建会话跨异步草稿持久化清理（cleanupSubmittedDraftAndSessionRecoveries 挂起）期间：新会话已持锁、原新建页已释放（零空窗）
+  let resolveDraftRemove;
+  const baseMem = new Map();
+  const gaplessStores = createLiveStore02Fixture();
+  const gaplessComposer = composerCtrlMod.createComposerController({
+    transport: {
+      requestJson: async () => ({ state: "completed", result: { ok: true, threadId: "agy-created-gapless", turnId: "turn-new", deliveryState: "accepted" } }),
+      getAuthScope: () => "scope-gapless",
+      getAuthEpoch: () => gaplessStores.receipt.getState().authEpoch,
+      randomId: () => `gap-${Math.random()}`,
+      isReadOnly: () => false,
+    },
+    receiptStore: gaplessStores.receipt,
+    threadLiveStore: gaplessStores.live,
+    sessionStore: gaplessStores.sessionStore,
+    draftBacking: {
+      get: k => baseMem.get(k) ?? null,
+      set: (k, v) => baseMem.set(k, v),
+      remove: () =>
+        new Promise(r => {
+          resolveDraftRemove = r;
+        }),
+    },
+    recoveryStore: null,
+  });
+  await gaplessComposer.saveDraft(null, { text: "新建无空窗", fileMentions: [], skills: [], inlineQuotes: [], quotes: [], attachments: [], goalMode: false });
+  const newKey = buildReceiptTargetKey({ creating: true, backend: "antigravity", instanceId: "antigravity:local", projectId: "p-new" });
+  const createdTid = "agy-created-gapless";
+  const createdKey = buildReceiptTargetKey({ threadId: createdTid });
+  let resolveCreatedLoad;
+  const gaplessP = gaplessComposer.submitMessage({
+    creating: true,
+    projectId: "p-new",
+    backend: "antigravity",
+    instanceId: "antigravity:local",
+    draft: { text: "新建无空窗" },
+    onAccepted: () => {
+      gaplessStores.sessionStore.getState().syncFromCoreState({ selectedThreadId: createdTid, connected: true, deviceId: "dev-b2" });
+      return new Promise(r => {
+        resolveCreatedLoad = r;
+      });
+    },
+  });
+  for (let i = 0; i < 20 && !resolveDraftRemove; i += 1) await new Promise(r => setTimeout(r, 2));
+  assert.equal(gaplessStores.receipt.getState().getActivityForTarget("main", newKey).sending, false, "切视图瞬间原新建页令牌已释放");
+  assert.equal(gaplessStores.receipt.getState().getActivityForTarget("main", createdKey).sending, true, "跨异步磁盘清理期间新会话目标必须已持 sending 锁");
+  resolveDraftRemove();
+  for (let i = 0; i < 20 && !resolveCreatedLoad; i += 1) await new Promise(r => setTimeout(r, 2));
+  resolveCreatedLoad();
+  await gaplessP;
+  assert.equal(gaplessStores.receipt.getState().getActivityForTarget("main", createdKey).sending, false);
+  gaplessComposer.dispose();
+
+  // 3) 202 pending 慢回执（主会话与侧边会话）：保活 -> 遇 turn/started 不掉回未发送 -> 轮询/实时流双路先清稿再释放 -> 转 unknown 立即防死锁释放
+  let nextPollResponse = { state: "completed", result: { ok: true, threadId: "agy-slow-t1", turnId: "t-s1", deliveryState: "accepted" } };
+  const fxSlow = createPendingSend02Fixture(async path => {
+    if (path === "/api/action/send") return { state: "pending", result: { ok: true } };
+    if (path.startsWith("/api/receipts/")) return nextPollResponse;
+    return { ok: true };
+  });
+  const slowTid = "agy-slow-t1";
+  const slowKey = buildReceiptTargetKey({ threadId: slowTid });
+  const sideOwner = sideReceiptOwnerKey(slowTid);
+  fxSlow.sessionStore.getState().syncFromCoreState({ selectedThreadId: slowTid, connected: true, deviceId: "dev-slow" });
+  fxSlow.live.getState().putLiveSnapshot(slowTid, { thread: { id: slowTid, backend: "antigravity", status: { type: "idle" } }, turns: [] });
+
+  const clearedOwners = [];
+  const unsubMain = fxSlow.composer.subscribeSubmittedDraftClear(p => {
+    if (p.ownerKey === "main") {
+      assert.equal(fxSlow.receipt.getState().getActivityForTarget("main", slowKey).sending, true, "慢回执清草稿瞬间 sending 仍须为 true");
+      clearedOwners.push(`main:${p.threadId}`);
+    }
+  });
+  const unsubSide = fxSlow.composer.subscribeSubmittedDraftClear(p => {
+    if (p.ownerKey === sideOwner) {
+      assert.equal(fxSlow.receipt.getState().getActivityForTarget(sideOwner, slowKey).sending, true, "侧边慢回执清草稿瞬间 sending 仍须为 true");
+      clearedOwners.push(`${sideOwner}:${p.threadId}`);
+    }
+  });
+  const slowBridge = createWorkspaceEventsBridge({
+    sessionStore: fxSlow.sessionStore,
+    sidebarStore: fxSlow.sb,
+    threadLiveStore: fxSlow.live,
+    receiptStore: fxSlow.receipt,
+    onLiveTurnActivity: id => fxSlow.composer.tryReleaseSendSync(id),
+    onPendingMatchedByStream: info => fxSlow.composer.handleStreamMatchedPending(info),
+  });
+
+  // 3a) 主会话 202 pending 后收到 turn/started 进入 active -> 仍保持 sending，pollPendingReceipt 结案先清稿再释放
+  const pOut1 = await fxSlow.composer.submitMessage({ threadId: slowTid, backend: "antigravity", clientUserMessageId: "cm-slow-1", draft: { text: "慢发1" } });
+  assert.equal(pOut1.status, "pending");
+  slowBridge.receive({ method: "turn/started", params: { threadId: slowTid, turn: { id: "t-s1", status: "inProgress", items: [] } } });
+  assert.equal(fxSlow.receipt.getState().getActivityForTarget("main", slowKey).sending, true, "202 pending 等待期收到 turn/started 仍须保活 sending");
+  await fxSlow.composer.pollPendingReceipt("main", pOut1.receiptId);
+  assert.deepEqual(clearedOwners, [`main:${slowTid}`]);
+  assert.equal(fxSlow.receipt.getState().getActivityForTarget("main", slowKey).sending, false);
+
+  // 3b) 侧边会话 202 pending 后实时流先推来匹配 clientId 的 userMessage -> 走 onPendingMatchedByStream 先清侧边草稿再释放
+  const pOutSide = await fxSlow.composer.submitMessage({
+    ownerKey: sideOwner,
+    isSidePanel: true,
+    threadId: slowTid,
+    backend: "antigravity",
+    clientUserMessageId: "cm-side-stream",
+    draft: { text: "侧边慢发" },
+  });
+  assert.equal(pOutSide.status, "pending");
+  assert.equal(fxSlow.receipt.getState().getActivityForTarget(sideOwner, slowKey).sending, true, "侧边 202 pending 期间须保活 sending");
+  slowBridge.receive({
+    method: "item/started",
+    params: { threadId: slowTid, turnId: "t-s1", item: { id: "u-side", type: "userMessage", clientId: "cm-side-stream" } },
+  });
+  assert.deepEqual(clearedOwners, [`main:${slowTid}`, `${sideOwner}:${slowTid}`], "实时流命中侧边慢回执须触发侧边清草稿且不污染主会话");
+  assert.equal(fxSlow.receipt.getState().getActivityForTarget(sideOwner, slowKey).sending, false, "实时流结案清稿后须立即释放侧边 sending");
+
+  // 3c) 202 pending 轮询转为 unknown -> 订阅守卫立即自动释放 sending（交由顶部待确认横幅锁定，绝不死锁转圈）
+  nextPollResponse = { state: "unknown", result: { message: "暂未确认" } };
+  const pOutUnknown = await fxSlow.composer.submitMessage({
+    threadId: slowTid,
+    backend: "codex",
+    clientUserMessageId: "cm-slow-unk",
+    draft: { text: "转未知" },
+  });
+  assert.equal(fxSlow.receipt.getState().getActivityForTarget("main", slowKey).sending, true);
+  const unkPolled = await fxSlow.composer.pollPendingReceipt("main", pOutUnknown.receiptId);
+  assert.equal(unkPolled.state, "unknown");
+  assert.equal(fxSlow.receipt.getState().getActivityForTarget("main", slowKey).sending, false, "转入 unknown 后必须立即释放活动锁防死锁");
+
+  unsubMain();
+  unsubSide();
+  fxSlow.composer.dispose();
 });
 
 test("发送状态机时序：点击立即置位 sending，落盘失败干净释放，受理后先清草稿再保持 syncing 至同步满足，新建会话令牌原子迁移", async () => {
