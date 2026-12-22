@@ -230,7 +230,7 @@ export function MessageActionBar({
   readonly canFork: boolean;
   readonly forkDisabled?: boolean;
   readonly forkDisabledReason?: string;
-  /** 按 6072e9be6 恢复（LP-0625）：可选当前毫秒时间戳；未传时在本地 0 点自动触发刷新，避免跨日/跨 7 天沿用过期相对时间。 */
+  /** 按 6072e9be6 恢复（LP-0625）：可选当前毫秒时间戳；未传时在本地 0 点自动触发刷新，避免跨日/跨周沿用过期相对时间。 */
   readonly nowMs?: number;
   readonly onCopy: () => void;
   readonly onEdit?: () => void;
@@ -243,7 +243,7 @@ export function MessageActionBar({
   const midnightTickNowMs = useMidnightTimestampTick(shouldTickMidnight);
   const effectiveNowMs = nowMs ?? midnightTickNowMs;
   // 按 6072e9be6 恢复（LP-0625）：旧位置 assets/harness/features/messages/message-actions.js:76-80；
-  // 将相对时间依赖与当前日期锚点纳入记忆化，确保跨本地 0 点与跨 7 天重绘即时刷新。
+  // 将相对时间依赖与当前日期锚点纳入记忆化，确保跨本地 0 点与跨周重绘即时刷新。
   const timestamp = useMemo(() => formatMessageTimestamp(effectiveSentAtMs, effectiveNowMs), [effectiveSentAtMs, effectiveNowMs]);
 
   const effectiveCanCopy = contextCaps ? contextCaps.canCopy : canCopy;

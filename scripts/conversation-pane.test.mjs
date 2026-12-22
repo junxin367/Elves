@@ -2786,6 +2786,7 @@ test("[LP-0625] MessageActionBar 统一委托 messageActionState：forkDisabled 
   const sentAtMs = new Date(2026, 2, 5, 23, 50, 0).getTime();
   const sameDayNow = new Date(2026, 2, 5, 23, 55, 0).getTime();
   const nextDayNow = new Date(2026, 2, 6, 0, 5, 0).getTime();
+  const nextWeekMondayNow = new Date(2026, 2, 9, 0, 5, 0).getTime();
   const afterSevenDaysNow = new Date(2026, 2, 20, 12, 0, 0).getTime();
 
   const item = { id: "a-time-1", role: "assistant", text: "测试时间刷新", createdAtMs: sentAtMs, turnId: "t-time-1" };
@@ -2817,6 +2818,18 @@ test("[LP-0625] MessageActionBar 统一委托 messageActionState：forkDisabled 
       onFork: () => {},
     }),
   );
+  const nextWeekMondayHtml = renderToStaticMarkup(
+    React.createElement(layersMod.MessageActionBar, {
+      item,
+      isUser: false,
+      canCopy: true,
+      canEdit: false,
+      canFork: true,
+      nowMs: nextWeekMondayNow,
+      onCopy: () => {},
+      onFork: () => {},
+    }),
+  );
   const afterWeekHtml = renderToStaticMarkup(
     React.createElement(layersMod.MessageActionBar, {
       item,
@@ -2832,11 +2845,15 @@ test("[LP-0625] MessageActionBar 统一委托 messageActionState：forkDisabled 
 
   const expectedSameDay = formatMod.formatMessageTimestamp(sentAtMs, sameDayNow).text;
   const expectedNextDay = formatMod.formatMessageTimestamp(sentAtMs, nextDayNow).text;
+  const expectedNextWeekMonday = formatMod.formatMessageTimestamp(sentAtMs, nextWeekMondayNow).text;
   const expectedAfterWeek = formatMod.formatMessageTimestamp(sentAtMs, afterSevenDaysNow).text;
   assert.notEqual(expectedSameDay, expectedNextDay);
+  assert.equal(expectedNextDay, "星期四23:50");
+  assert.equal(expectedNextWeekMonday, "3月5日 23:50");
   assert.equal(sameDayHtml.includes(`>${expectedSameDay}</time>`), true, "同日相对时间戳应随 nowMs 渲染");
   assert.equal(nextDayHtml.includes(`>${expectedNextDay}</time>`), true, "跨本地 0 点重绘必须刷新相对时间戳");
-  assert.equal(afterWeekHtml.includes(`>${expectedAfterWeek}</time>`), true, "跨 7 天重绘必须切换为日期文案");
+  assert.equal(nextWeekMondayHtml.includes(`>${expectedNextWeekMonday}</time>`), true, "跨入新一周周一重绘必须切换为月日文案");
+  assert.equal(afterWeekHtml.includes(`>${expectedAfterWeek}</time>`), true, "跨周重绘必须切换为日期文案");
   assertMatches(sameDayHtml, /data-fork-disabled="true"/, "forkDisabled=true 必须透传至 ⋯ 按钮状态");
 
   // 超大异常时间戳不渲染 <time> 空壳

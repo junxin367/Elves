@@ -507,10 +507,10 @@ export function formatScheduledTime(value, now = Date.now()) {
   return sameLocalDay(date, current) ? `今天 ${clock}` : `${date.getMonth() + 1}月${date.getDate()}日 ${clock}`;
 }
 
-// 用户要求消息气泡旁发送时间按方案 A 对齐 Codex App（UDV9），按本地日历日差值分三档输出 24 小时制：
+// 用户要求消息气泡旁发送时间按本地日历日分三档输出 24 小时制，且仅限当前本地自然周（周一为每周第一天）内显示星期几：
 // - 当天（dayDiff === 0）：HH:mm；
-// - 过去 1～6 天（-6 <= dayDiff <= -1）：星期XHH:mm；
-// - 7 天前及更早（dayDiff <= -7，含跨年）或异常未来时间（dayDiff > 0）：M月D日 HH:mm；
+// - 当前本地本周内早于今天的日期（dayDiff < 0 且距今天数 <= 本周已过天数 (current.getDay() + 6) % 7）：星期XHH:mm；
+// - 上周及更早（含跨年，例如周一时上周四不显示星期四）或异常未来时间（dayDiff > 0）：M月D日 HH:mm；
 // 跨年不追加年份，hover title 统一保留完整 YYYY-MM-DD HH:mm:ss（与产品规范 product-behavior.md 保持同步）。
 /**
  * @param {number | Date | null | undefined} value
@@ -523,10 +523,11 @@ export function formatMessageTimestamp(value, now = Date.now()) {
   const current = toValidDate(now) || new Date();
   const clock = formatTimeOnly(date, { includeSeconds: false });
   const dayDiff = localCalendarDayDiff(date, current);
+  const daysSinceMonday = (current.getDay() + 6) % 7;
   let text;
   if (dayDiff === 0) {
     text = clock;
-  } else if (dayDiff < 0 && dayDiff > -7) {
+  } else if (dayDiff < 0 && dayDiff >= -daysSinceMonday) {
     text = `${ZH_WEEKDAYS[date.getDay()]}${clock}`;
   } else {
     text = `${date.getMonth() + 1}月${date.getDate()}日 ${clock}`;

@@ -1667,11 +1667,27 @@ test("LP-0103：日期格式午夜补零/时区/消息时间/额度重置、Butt
   assert.equal(msgYesterday.title, "2026-03-05 00:05:09");
   const msgAcrossMidnight = formatMod.formatMessageTimestamp(new Date(2026, 2, 5, 23, 59, 59).getTime(), new Date(2026, 2, 6, 0, 0, 0).getTime());
   assert.equal(msgAcrossMidnight.text, "星期四23:59");
+  // 同周周日（2026-03-08）仍属本周，显示星期四；跨入下周一（2026-03-09）即改显示月日
+  const msgSameWeekSunday = formatMod.formatMessageTimestamp(localMidnight, new Date(2026, 2, 8, 23, 59, 0).getTime());
+  assert.equal(msgSameWeekSunday.text, "星期四00:05");
+  const msgNextMonday = formatMod.formatMessageTimestamp(localMidnight, new Date(2026, 2, 9, 0, 0, 0).getTime());
+  assert.equal(msgNextMonday.text, "3月5日 00:05");
+  assert.equal(msgNextMonday.title, "2026-03-05 00:05:09");
+  const msgPrevWeekSundayOnMonday = formatMod.formatMessageTimestamp(new Date(2026, 2, 8, 23, 59, 0).getTime(), new Date(2026, 2, 9, 0, 0, 0).getTime());
+  assert.equal(msgPrevWeekSundayOnMonday.text, "3月8日 23:59");
+  const msgPrevWeekSundayOnTuesday = formatMod.formatMessageTimestamp(new Date(2026, 2, 8, 23, 59, 0).getTime(), new Date(2026, 2, 10, 12, 0, 0).getTime());
+  assert.equal(msgPrevWeekSundayOnTuesday.text, "3月8日 23:59");
+  const msgMondayOnSunday = formatMod.formatMessageTimestamp(new Date(2026, 2, 2, 0, 0, 0).getTime(), new Date(2026, 2, 8, 23, 59, 0).getTime());
+  assert.equal(msgMondayOnSunday.text, "星期一00:00");
   const msgSixDaysAgo = formatMod.formatMessageTimestamp(localMidnight, new Date(2026, 2, 11, 23, 59, 0).getTime());
-  assert.equal(msgSixDaysAgo.text, "星期四00:05");
+  assert.equal(msgSixDaysAgo.text, "3月5日 00:05");
   const msgSevenDaysAgo = formatMod.formatMessageTimestamp(localMidnight, new Date(2026, 2, 12, 0, 0, 0).getTime());
   assert.equal(msgSevenDaysAgo.text, "3月5日 00:05");
   assert.equal(msgSevenDaysAgo.title, "2026-03-05 00:05:09");
+  const msgCrossYearSameWeek = formatMod.formatMessageTimestamp(new Date(2026, 11, 28, 23, 50, 0).getTime(), new Date(2027, 0, 1, 10, 0, 0).getTime());
+  assert.equal(msgCrossYearSameWeek.text, "星期一23:50");
+  const msgCrossYearPrevWeek = formatMod.formatMessageTimestamp(new Date(2026, 11, 27, 23, 50, 0).getTime(), new Date(2027, 0, 1, 10, 0, 0).getTime());
+  assert.equal(msgCrossYearPrevWeek.text, "12月27日 23:50");
   const msgLeapDay = formatMod.formatMessageTimestamp(new Date(2024, 1, 29, 9, 8, 7).getTime(), new Date(2024, 2, 7, 9, 8, 7).getTime());
   assert.equal(msgLeapDay.text, "2月29日 09:08");
   assert.equal(msgLeapDay.title, "2024-02-29 09:08:07");
