@@ -615,177 +615,15 @@ impl Antigravity {
                         Option<(&'static str, Option<i32>)>,
                     )> = Vec::new();
                     if config.is_local() {
-                        if let Some(root) = self.resolve_gemini_root(config).await {
-                            let mut ids = ids.clone();
-                            ids.sort();
-                            let exempt_pids = self
-                                .acp_pool
-                                .local_pids_holding_idle_natives(instance, &ids);
-                            // 对齐 WSL 侧短 TTL 占用缓存：4 秒内同一 epoch/实例/免检集直接复用结果，
-                            // 避免热刷新侧栏高频独占打开全部会话 `.db` 与调用 Windows Restart Manager。
-                            const LOCAL_OCCUPANCY_TTL: Duration = Duration::from_secs(4);
-                            #[cfg(not(test))]
-                            const LOCAL_OCCUPANCY_STALE_TTL: Duration = Duration::from_secs(120);
-                            type LocalOccupancyCacheKey =
-                                (u64, (String, Vec<String>, Vec<(String, Vec<u32>)>));
-                            type LocalOccupancyCacheMap = HashMap<
-                                LocalOccupancyCacheKey,
-                                (
-                                    Instant,
-                                    Vec<((String, String), Option<(&'static str, Option<i32>)>)>,
-                                ),
-                            >;
-                            static LOCAL_OCCUPANCY_CACHE: OnceLock<
-                                std::sync::Mutex<LocalOccupancyCacheMap>,
-                            > = OnceLock::new();
-                            #[cfg(not(test))]
-                            static LOCAL_OCCUPANCY_REFRESHING: OnceLock<
-                                std::sync::Mutex<HashSet<String>>,
-                            > = OnceLock::new();
-                            let cache = LOCAL_OCCUPANCY_CACHE
-                                .get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-                            let mut exempt_sorted: Vec<(String, Vec<u32>)> = exempt_pids
-                                .iter()
-                                .map(|(native_id, pids)| {
-                                    let mut sorted_pids = pids.clone();
-                                    sorted_pids.sort_unstable();
-                                    (native_id.clone(), sorted_pids)
-                                })
-                                .collect();
-                            exempt_sorted.sort_by(|left, right| left.0.cmp(&right.0));
-                            let cache_key = (
+                        per_instance.extend(
+                            self.sidebar_local_occupancy_for_instance(
+                                instance,
+                                config,
+                                ids,
                                 probe_epoch_before,
-                                (instance.clone(), ids.clone(), exempt_sorted),
-                            );
-                            #[cfg(not(test))]
-                            {
-                                let (fresh_hit, stale_hit) = {
-                                    let guard =
-                                        cache.lock().unwrap_or_else(|error| error.into_inner());
-                                    if let Some((at, rows)) = guard.get(&cache_key) {
-                                        let age = at.elapsed();
-                                        if age < LOCAL_OCCUPANCY_TTL {
-                                            (Some(rows.clone()), None)
-                                        } else if age < LOCAL_OCCUPANCY_STALE_TTL {
-                                            (None, Some(rows.clone()))
-                                        } else {
-                                            (None, None)
-                                        }
-                                    } else {
-                                        (None, None)
-                                    }
-                                };
-                                if let Some(cached) = fresh_hit {
-                                    per_instance.extend(cached);
-                                    return per_instance;
-                                }
-                                if let Some(controller) =
-                                    self.controller.get().and_then(Weak::upgrade)
-                                {
-                                    let prev_rows = stale_hit.unwrap_or_default();
-                                    let refreshing = LOCAL_OCCUPANCY_REFRESHING
-                                        .get_or_init(|| std::sync::Mutex::new(HashSet::new()));
-                                    let should_spawn = refreshing
-                                        .lock()
-                                        .unwrap_or_else(|error| error.into_inner())
-                                        .insert(instance.clone());
-                                    if should_spawn {
-                                        let service = controller.engines.antigravity().clone();
-                                        let inst_owned = instance.clone();
-                                        let ids_owned = ids.clone();
-                                        let prev_occupied: HashSet<String> = prev_rows
-                                            .iter()
-                                            .filter_map(|((_, nid), hit)| {
-                                                hit.is_some().then(|| nid.clone())
-                                            })
-                                            .collect();
-                                        tokio::spawn(async move {
-                                            struct LocalGuard(&'static std::sync::Mutex<HashSet<String>>, String);
-                                            impl Drop for LocalGuard {
-                                                fn drop(&mut self) {
-                                                    self.0
-                                                        .lock()
-                                                        .unwrap_or_else(|e| e.into_inner())
-                                                        .remove(&self.1);
-                                                }
-                                            }
-                                            let _guard = LocalGuard(refreshing, inst_owned.clone());
-                                            let states = tokio::task::spawn_blocking(move || {
-                                                local_store::local_session_occupancy_detailed_with_exempt(
-                                                    &root,
-                                                    &ids_owned,
-                                                    true,
-                                                    &exempt_pids,
-                                                )
-                                            })
-                                            .await
-                                            .unwrap_or_default();
-                                            let next_occupied: HashSet<String> = states
-                                                .iter()
-                                                .filter_map(|(nid, hit)| {
-                                                    hit.is_some().then(|| nid.clone())
-                                                })
-                                                .collect();
-                                            let mapped: Vec<_> = states
-                                                .into_iter()
-                                                .map(|(id, hit)| {
-                                                    (
-                                                        (inst_owned.clone(), id),
-                                                        hit.map(|h| (h.kind.as_str(), h.os_error)),
-                                                    )
-                                                })
-                                                .collect();
-                                            let inserted = crate::cache::insert_epoch_ttl_cache(
-                                                cache,
-                                                true,
-                                                &service.read_occupancy_cache_epoch,
-                                                LOCAL_OCCUPANCY_STALE_TTL,
-                                                16,
-                                                cache_key,
-                                                mapped,
-                                            );
-                                            if inserted && next_occupied != prev_occupied {
-                                                service.publish(json!({
-                                                    "method": "remote/sidebarChanged"
-                                                }));
-                                            }
-                                        });
-                                    }
-                                    per_instance.extend(prev_rows);
-                                    return per_instance;
-                                }
-                            }
-                            let states = tokio::task::spawn_blocking(move || {
-                                local_store::local_session_occupancy_detailed_with_exempt(
-                                    &root,
-                                    &ids,
-                                    true,
-                                    &exempt_pids,
-                                )
-                            })
-                            .await
-                            .unwrap_or_default();
-                            let mapped: Vec<_> = states
-                                .into_iter()
-                                .map(|(id, hit)| {
-                                    (
-                                        (instance.clone(), id),
-                                        hit.map(|h| (h.kind.as_str(), h.os_error)),
-                                    )
-                                })
-                                .collect();
-                            #[cfg(not(test))]
-                            crate::cache::insert_epoch_ttl_cache(
-                                cache,
-                                true,
-                                &self.read_occupancy_cache_epoch,
-                                LOCAL_OCCUPANCY_STALE_TTL,
-                                16,
-                                cache_key,
-                                mapped.clone(),
-                            );
-                            per_instance.extend(mapped);
-                        }
+                            )
+                            .await,
+                        );
                     } else {
                         let states = self
                             .sidebar_wsl_occupancy_for_instance(
@@ -978,6 +816,159 @@ impl Antigravity {
                 threads.push(row);
             }
         }
+    }
+
+    async fn sidebar_local_occupancy_for_instance(
+        &self,
+        instance: &str,
+        config: &EnvConfig,
+        raw_ids: &[String],
+        probe_epoch_before: u64,
+    ) -> Vec<((String, String), Option<(&'static str, Option<i32>)>)> {
+        let Some(root) = self.resolve_gemini_root(config).await else {
+            return Vec::new();
+        };
+        let mut ids = raw_ids.to_vec();
+        ids.sort();
+        let exempt_pids = self
+            .acp_pool
+            .local_pids_holding_idle_natives(instance, &ids);
+        // 对齐 WSL 侧短 TTL 占用缓存：4 秒内同一 epoch/实例/免检集直接复用结果，
+        // 避免热刷新侧栏高频独占打开全部会话 `.db` 与调用 Windows Restart Manager。
+        const LOCAL_OCCUPANCY_TTL: Duration = Duration::from_secs(4);
+        const LOCAL_OCCUPANCY_STALE_TTL: Duration = Duration::from_secs(120);
+        type LocalOccupancyCacheKey = (u64, (String, Vec<String>, Vec<(String, Vec<u32>)>));
+        type LocalOccupancyCacheMap = HashMap<
+            LocalOccupancyCacheKey,
+            (
+                Instant,
+                Vec<((String, String), Option<(&'static str, Option<i32>)>)>,
+            ),
+        >;
+        static LOCAL_OCCUPANCY_CACHE: OnceLock<std::sync::Mutex<LocalOccupancyCacheMap>> =
+            OnceLock::new();
+        static LOCAL_OCCUPANCY_REFRESHING: OnceLock<std::sync::Mutex<HashSet<String>>> =
+            OnceLock::new();
+        let cache = LOCAL_OCCUPANCY_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+        let mut exempt_sorted: Vec<(String, Vec<u32>)> = exempt_pids
+            .iter()
+            .map(|(native_id, pids)| {
+                let mut sorted_pids = pids.clone();
+                sorted_pids.sort_unstable();
+                (native_id.clone(), sorted_pids)
+            })
+            .collect();
+        exempt_sorted.sort_by(|left, right| left.0.cmp(&right.0));
+        let cache_key = (
+            probe_epoch_before,
+            (instance.to_owned(), ids.clone(), exempt_sorted),
+        );
+        // 仅在已挂载完整 HarnessController 的运行态启用进程级 SWR 缓存（独立单测无 controller，直接实时探测避免跨用例串扰）。
+        if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
+            let (fresh_hit, stale_hit) = {
+                let guard = cache.lock().unwrap_or_else(|error| error.into_inner());
+                if let Some((at, rows)) = guard.get(&cache_key) {
+                    let age = at.elapsed();
+                    if age < LOCAL_OCCUPANCY_TTL {
+                        (Some(rows.clone()), None)
+                    } else if age < LOCAL_OCCUPANCY_STALE_TTL {
+                        (None, Some(rows.clone()))
+                    } else {
+                        (None, None)
+                    }
+                } else {
+                    (None, None)
+                }
+            };
+            if let Some(cached) = fresh_hit {
+                return cached;
+            }
+            let prev_rows = stale_hit.unwrap_or_default();
+            let refreshing =
+                LOCAL_OCCUPANCY_REFRESHING.get_or_init(|| std::sync::Mutex::new(HashSet::new()));
+            let should_spawn = refreshing
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .insert(instance.to_owned());
+            if should_spawn {
+                let service = controller.engines.antigravity().clone();
+                let inst_owned = instance.to_owned();
+                let ids_owned = ids.clone();
+                let prev_occupied: HashSet<String> = prev_rows
+                    .iter()
+                    .filter_map(|((_, nid), hit)| hit.is_some().then(|| nid.clone()))
+                    .collect();
+                tokio::spawn(async move {
+                    struct LocalGuard(&'static std::sync::Mutex<HashSet<String>>, String);
+                    impl Drop for LocalGuard {
+                        fn drop(&mut self) {
+                            self.0
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&self.1);
+                        }
+                    }
+                    let _guard = LocalGuard(refreshing, inst_owned.clone());
+                    let states = tokio::task::spawn_blocking(move || {
+                        local_store::local_session_occupancy_detailed_with_exempt(
+                            &root,
+                            &ids_owned,
+                            true,
+                            &exempt_pids,
+                        )
+                    })
+                    .await
+                    .unwrap_or_default();
+                    let next_occupied: HashSet<String> = states
+                        .iter()
+                        .filter_map(|(nid, hit)| hit.is_some().then(|| nid.clone()))
+                        .collect();
+                    let mapped: Vec<_> = states
+                        .into_iter()
+                        .map(|(id, hit)| {
+                            (
+                                (inst_owned.clone(), id),
+                                hit.map(|h| (h.kind.as_str(), h.os_error)),
+                            )
+                        })
+                        .collect();
+                    let inserted = crate::cache::insert_epoch_ttl_cache(
+                        cache,
+                        true,
+                        &service.read_occupancy_cache_epoch,
+                        LOCAL_OCCUPANCY_STALE_TTL,
+                        16,
+                        cache_key,
+                        mapped,
+                    );
+                    if inserted && next_occupied != prev_occupied {
+                        service.publish(json!({
+                            "method": "remote/sidebarChanged"
+                        }));
+                    }
+                });
+            }
+            return prev_rows;
+        }
+        let states = tokio::task::spawn_blocking(move || {
+            local_store::local_session_occupancy_detailed_with_exempt(
+                &root,
+                &ids,
+                true,
+                &exempt_pids,
+            )
+        })
+        .await
+        .unwrap_or_default();
+        states
+            .into_iter()
+            .map(|(id, hit)| {
+                (
+                    (instance.to_owned(), id),
+                    hit.map(|h| (h.kind.as_str(), h.os_error)),
+                )
+            })
+            .collect()
     }
 
     pub(super) fn command_catalog_cwd_key(config: &EnvConfig, cwd: &str) -> String {

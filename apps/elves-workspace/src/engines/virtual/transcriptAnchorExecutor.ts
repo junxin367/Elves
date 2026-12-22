@@ -71,6 +71,8 @@ export interface TranscriptAnchorExecutorOptions {
   };
   readonly onWidthChanged?: () => void;
   readonly onApplyShrinkBuffer?: (scrollEl: HTMLElement, bufferPx: number) => void;
+  /** W1/W2 程序化写入 scrollEl.scrollTop 后的同帧同步回调（用于立即对齐虚拟器 scrollOffset，消除下一帧 scroll 前的窗口错位） */
+  readonly onScrollTopWritten?: (scrollTop: number) => void;
   /**
    * 编程式跳转保护窗口内（mode === "reading" 且 isProgrammaticNavigationActive() === true）触发 ResizeObserver 时的同步回调（W1）。
    * 返回 true 表示已处理或正在收敛目标滚动位置，禁止旧 readingAnchor 将视口拉回原处。
@@ -217,6 +219,7 @@ function reconcileReadingAnchor(
   controller: ScrollAnchorController,
   currentAnchor: ReadingRowAnchor | null,
   anchorScrollTop: number | null,
+  hasNewlyMeasuredRows: boolean = false,
 ): { readonly nextAnchor: ReadingRowAnchor | null; readonly nextAnchorScrollTop: number | null; readonly writtenScrollTop: number | null } {
   const currentScrollTop = Math.max(0, scrollEl.scrollTop);
   if (!currentAnchor) {
@@ -237,8 +240,10 @@ function reconcileReadingAnchor(
   if (hasUnsettledUserScroll && scrollRect.height > 0) {
     const expectedTopFromScroll = currentAnchor.topOffsetPx - userScrollDelta;
     const expectedBottomFromScroll = expectedTopFromScroll + anchorRect.height;
-    if (expectedTopFromScroll >= scrollRect.height - 0.5 || expectedBottomFromScroll <= 0.5) {
-      // 用户合成器滚动在下一帧 scroll 事件结算前已将旧锚点完全滚出视口：直接切换至当前视口首条可见行，严禁按屏外旧行反拉视口
+    const scrolledPastDownward = expectedBottomFromScroll <= 0.5;
+    // 上滑跨页（如 PageUp / 快速滚轮）若同时挂载了上方未测高 overscan 行（hasNewlyMeasuredRows=true），旧锚点仍精准反映上方文档流膨胀量，必须先补偿再换锚。
+    const scrolledPastUpward = expectedTopFromScroll >= scrollRect.height - 0.5 && !hasNewlyMeasuredRows;
+    if (scrolledPastDownward || scrolledPastUpward) {
       const captured = captureFirstVisibleRowAnchor(scrollEl, listEl);
       return { nextAnchor: captured, nextAnchorScrollTop: captured ? currentScrollTop : null, writtenScrollTop: null };
     }
@@ -306,12 +311,13 @@ function applyPostResizeAnchorAlignment(params: {
   readonly motionAnchor: CenterReadingAnchor | null;
   readonly readingAnchor: ReadingRowAnchor | null;
   readonly readingAnchorScrollTop: number | null;
+  readonly hasNewlyMeasuredRows: boolean;
 }): {
   readonly nextReadingAnchor: ReadingRowAnchor | null;
   readonly nextReadingAnchorScrollTop: number | null;
   readonly writtenScrollTop: number | null;
 } {
-  const { mode, scrollEl, listEl, controller, motionAnchor, readingAnchor, readingAnchorScrollTop } = params;
+  const { mode, scrollEl, listEl, controller, motionAnchor, readingAnchor, readingAnchorScrollTop, hasNewlyMeasuredRows } = params;
   // W1：在 ResizeObserver 回调内同步修正 scrollTop（排版之后、绘制之前）
   if (mode === "motion") {
     if (motionAnchor) {
@@ -330,7 +336,7 @@ function applyPostResizeAnchorAlignment(params: {
   }
 
   if (listEl) {
-    const aligned = reconcileReadingAnchor(scrollEl, listEl, controller, readingAnchor, readingAnchorScrollTop);
+    const aligned = reconcileReadingAnchor(scrollEl, listEl, controller, readingAnchor, readingAnchorScrollTop, hasNewlyMeasuredRows);
     return {
       nextReadingAnchor: aligned.nextAnchor,
       nextReadingAnchorScrollTop: aligned.nextAnchorScrollTop,
@@ -526,8 +532,152 @@ export function computeCenteredScrollTopForElement(scrollEl: HTMLElement, target
   return Math.max(0, Math.min(maxScrollTop, scrollEl.scrollTop + centerDelta));
 }
 
+interface AnchorResizeRuntimeState {
+  prevContainerWidth: number;
+  prevListWidth: number;
+  prevRealContentHeight: number;
+  pendingPostMotionNonAbsorb: boolean;
+  pendingNonAbsorbingLayout: boolean;
+  pendingSkipFollowAlign: boolean;
+  readingAnchor: ReadingRowAnchor | null;
+  readingAnchorScrollTop: number | null;
+  readingAnchorIsNavTarget: boolean;
+  lastProgrammaticScrollTop: number | null;
+  lastKnownScrollTop: number;
+  collapsedHeightSnapshot: CollapsedHeightSnapshot | null;
+}
+
+function processTranscriptResizeEntries(params: {
+  readonly entries: readonly ResizeObserverEntry[];
+  readonly state: AnchorResizeRuntimeState;
+  readonly measuredRows: WeakSet<Element>;
+  readonly controller: TranscriptAnchorExecutorOptions["controller"];
+  readonly getScrollEl: TranscriptAnchorExecutorOptions["getScrollEl"];
+  readonly getListEl: TranscriptAnchorExecutorOptions["getListEl"];
+  readonly getRuntimeContext: TranscriptAnchorExecutorOptions["getRuntimeContext"];
+  readonly onWidthChanged?: () => void;
+  readonly onScrollTopWritten?: (scrollTop: number) => void;
+  readonly onProgrammaticNavResize?: (scrollEl: HTMLElement) => void;
+  readonly applyShrinkBuffer: (scrollEl: HTMLElement, shrinkBufferPx: number) => void;
+  readonly isMotionActive: () => boolean;
+  readonly getMotionAnchor: () => CenterReadingAnchor | null;
+  readonly getMode: () => TranscriptAnchorMode;
+}): void {
+  const {
+    entries,
+    state,
+    measuredRows,
+    controller,
+    getScrollEl,
+    getListEl,
+    getRuntimeContext,
+    onWidthChanged,
+    onScrollTopWritten,
+    onProgrammaticNavResize,
+    applyShrinkBuffer,
+  } = params;
+  const scrollEl = getScrollEl();
+  const listEl = getListEl();
+  if (!scrollEl || !scrollEl.isConnected) return;
+
+  const collapseRes = handleCollapsedHeightTransition({
+    scrollEl,
+    listEl,
+    controller,
+    readingAnchor: state.readingAnchor,
+    lastKnownScrollTop: state.lastKnownScrollTop,
+    snapshot: state.collapsedHeightSnapshot,
+  });
+  state.collapsedHeightSnapshot = collapseRes.nextSnapshot;
+  state.readingAnchor = collapseRes.nextReadingAnchor;
+  if (collapseRes.handled && scrollEl.clientHeight > 0) {
+    state.readingAnchorScrollTop = state.readingAnchor ? Math.max(0, scrollEl.scrollTop) : null;
+  }
+  if (collapseRes.writtenScrollTop !== null) {
+    state.lastProgrammaticScrollTop = collapseRes.writtenScrollTop;
+    state.lastKnownScrollTop = collapseRes.writtenScrollTop;
+    onScrollTopWritten?.(collapseRes.writtenScrollTop);
+  }
+  if (collapseRes.handled) {
+    if (scrollEl.clientHeight > 0) {
+      const { itemCount } = getRuntimeContext();
+      if (scrollEl.clientWidth > 0) state.prevContainerWidth = scrollEl.clientWidth;
+      if (listEl && listEl.clientWidth > 0) state.prevListWidth = listEl.clientWidth;
+      state.prevRealContentHeight = readRealContentHeight(scrollEl, controller.getState().shrinkBufferPx, itemCount);
+    }
+    return;
+  }
+
+  const hasNewlyMeasuredRows = detectNewlyMeasuredRows(entries, measuredRows);
+  const { itemCount, isStreamingOrRunning } = getRuntimeContext();
+  const containerWidth = scrollEl.clientWidth;
+  const listWidth = listEl ? listEl.clientWidth : 0;
+  const widthChanged =
+    (state.prevContainerWidth > 0 && Math.abs(containerWidth - state.prevContainerWidth) >= 1) ||
+    (state.prevListWidth > 0 && listWidth > 0 && Math.abs(listWidth - state.prevListWidth) >= 1);
+
+  if (containerWidth > 0) state.prevContainerWidth = containerWidth;
+  if (listWidth > 0) state.prevListWidth = listWidth;
+  if (widthChanged) onWidthChanged?.();
+
+  const beforeHeight = state.prevRealContentHeight;
+  const afterHeight = readRealContentHeight(scrollEl, controller.getState().shrinkBufferPx, itemCount);
+  state.prevRealContentHeight = afterHeight;
+
+  const policy = decideShrinkBufferPolicy({
+    hasItems: itemCount > 0,
+    widthChanged,
+    inLayoutMotion: params.isMotionActive(),
+    isPostLayoutMotionAlign: state.pendingPostMotionNonAbsorb,
+    nonAbsorbingTokenTriggered: state.pendingNonAbsorbingLayout,
+    hasNewlyMeasuredRows,
+    isStreamingOrRunning,
+  });
+  state.pendingPostMotionNonAbsorb = false;
+  state.pendingNonAbsorbingLayout = false;
+  const skipFollowAlign = state.pendingSkipFollowAlign;
+  state.pendingSkipFollowAlign = false;
+
+  settleShrinkBufferByPolicy(scrollEl, controller, policy, beforeHeight, afterHeight, applyShrinkBuffer);
+
+  // 编程式跳转保护期内（如用户消息导航 / 引用跳转 / 远端 turnsAround 窗口替换后）：
+  // - 若尚未锁定目标锚点（readingAnchorIsNavTarget === false），清除跳转前陈旧 readingAnchor 并交由 onProgrammaticNavResize 推进收敛；
+  // - 若目标已居中到位并通过 syncBaseline(targetRowId) 锁定，保留并继续走 reconcileReadingAnchor 确保目标纹丝不动。
+  const mode = params.getMode();
+  if (mode === "follow" && skipFollowAlign) {
+    state.lastKnownScrollTop = Math.max(0, scrollEl.scrollTop);
+    return;
+  }
+  if (mode === "reading" && controller.isProgrammaticNavigationActive() && !state.readingAnchorIsNavTarget) {
+    state.readingAnchor = null;
+    state.readingAnchorScrollTop = null;
+    state.lastProgrammaticScrollTop = null;
+    onProgrammaticNavResize?.(scrollEl);
+    state.lastKnownScrollTop = Math.max(0, scrollEl.scrollTop);
+    return;
+  }
+
+  const aligned = applyPostResizeAnchorAlignment({
+    mode,
+    scrollEl,
+    listEl,
+    controller,
+    motionAnchor: params.getMotionAnchor(),
+    readingAnchor: state.readingAnchor,
+    readingAnchorScrollTop: state.readingAnchorScrollTop,
+    hasNewlyMeasuredRows,
+  });
+  state.readingAnchor = aligned.nextReadingAnchor;
+  state.readingAnchorScrollTop = aligned.nextReadingAnchorScrollTop;
+  if (aligned.writtenScrollTop !== null) {
+    state.lastProgrammaticScrollTop = aligned.writtenScrollTop;
+    onScrollTopWritten?.(aligned.writtenScrollTop);
+  }
+  state.lastKnownScrollTop = Math.max(0, scrollEl.scrollTop);
+}
+
 export function createTranscriptAnchorExecutor(options: TranscriptAnchorExecutorOptions): TranscriptAnchorExecutor {
-  const { controller, getScrollEl, getListEl, getRuntimeContext, onWidthChanged, onProgrammaticNavResize } = options;
+  const { controller, getScrollEl, getListEl, getRuntimeContext, onWidthChanged, onScrollTopWritten, onProgrammaticNavResize } = options;
   const applyShrinkBuffer = options.onApplyShrinkBuffer ?? defaultApplyShrinkBufferCssVar;
 
   let observer: ResizeObserver | null = null;
@@ -536,33 +686,33 @@ export function createTranscriptAnchorExecutor(options: TranscriptAnchorExecutor
   let observedTopSpacerEl: HTMLElement | null = null;
   const observedRows = new Set<HTMLElement>();
   const measuredRows = new WeakSet<Element>();
-
-  let prevContainerWidth = 0;
-  let prevListWidth = 0;
-  let prevRealContentHeight = 0;
-
-  let pendingPostMotionNonAbsorb = false;
-  let pendingNonAbsorbingLayout = false;
-  let pendingSkipFollowAlign = false;
-  let readingAnchor: ReadingRowAnchor | null = null;
-  let readingAnchorScrollTop: number | null = null;
-  let readingAnchorIsNavTarget = false;
-  let lastProgrammaticScrollTop: number | null = null;
-  let lastKnownScrollTop = 0;
-  let collapsedHeightSnapshot: CollapsedHeightSnapshot | null = null;
+  const state: AnchorResizeRuntimeState = {
+    prevContainerWidth: 0,
+    prevListWidth: 0,
+    prevRealContentHeight: 0,
+    pendingPostMotionNonAbsorb: false,
+    pendingNonAbsorbingLayout: false,
+    pendingSkipFollowAlign: false,
+    readingAnchor: null,
+    readingAnchorScrollTop: null,
+    readingAnchorIsNavTarget: false,
+    lastProgrammaticScrollTop: null,
+    lastKnownScrollTop: 0,
+    collapsedHeightSnapshot: null,
+  };
 
   const syncMeasuredBaselines = (scrollEl: HTMLElement, listEl: HTMLElement | null) => {
     const { itemCount } = getRuntimeContext();
-    prevRealContentHeight = readRealContentHeight(scrollEl, controller.getState().shrinkBufferPx, itemCount);
-    if (scrollEl.clientWidth > 0) prevContainerWidth = scrollEl.clientWidth;
-    if (scrollEl.clientHeight > 0) lastKnownScrollTop = Math.max(0, scrollEl.scrollTop);
-    if (listEl && listEl.clientWidth > 0) prevListWidth = listEl.clientWidth;
+    state.prevRealContentHeight = readRealContentHeight(scrollEl, controller.getState().shrinkBufferPx, itemCount);
+    if (scrollEl.clientWidth > 0) state.prevContainerWidth = scrollEl.clientWidth;
+    if (scrollEl.clientHeight > 0) state.lastKnownScrollTop = Math.max(0, scrollEl.scrollTop);
+    if (listEl && listEl.clientWidth > 0) state.prevListWidth = listEl.clientWidth;
   };
 
   const clearShrinkBufferImmediate = (scrollEl: HTMLElement) => {
     const { itemCount } = getRuntimeContext();
     const realHeight = readRealContentHeight(scrollEl, controller.getState().shrinkBufferPx, itemCount);
-    prevRealContentHeight = realHeight;
+    state.prevRealContentHeight = realHeight;
     const res = controller.onContentResize({
       beforeContentHeight: realHeight,
       afterContentHeight: realHeight,
@@ -576,13 +726,13 @@ export function createTranscriptAnchorExecutor(options: TranscriptAnchorExecutor
     const scrollEl = getScrollEl();
     const listEl = getListEl();
     if (!controller.getState().autoFollow && !motion.isActive()) {
-      readingAnchor = capturePreferredRowAnchor(scrollEl, listEl, preferredAnchorRowId);
-      readingAnchorScrollTop = readingAnchor && scrollEl ? Math.max(0, scrollEl.scrollTop) : null;
-      readingAnchorIsNavTarget = Boolean(preferredAnchorRowId && readingAnchor?.rowId === preferredAnchorRowId);
+      state.readingAnchor = capturePreferredRowAnchor(scrollEl, listEl, preferredAnchorRowId);
+      state.readingAnchorScrollTop = state.readingAnchor && scrollEl ? Math.max(0, scrollEl.scrollTop) : null;
+      state.readingAnchorIsNavTarget = Boolean(preferredAnchorRowId && state.readingAnchor?.rowId === preferredAnchorRowId);
     } else {
-      readingAnchor = null;
-      readingAnchorScrollTop = null;
-      readingAnchorIsNavTarget = false;
+      state.readingAnchor = null;
+      state.readingAnchorScrollTop = null;
+      state.readingAnchorIsNavTarget = false;
     }
   };
 
@@ -593,12 +743,13 @@ export function createTranscriptAnchorExecutor(options: TranscriptAnchorExecutor
     clearShrinkBufferImmediate,
     syncMeasuredBaselines,
     onProgrammaticScrollWritten: top => {
-      lastProgrammaticScrollTop = top;
-      lastKnownScrollTop = Math.max(0, top);
+      state.lastProgrammaticScrollTop = top;
+      state.lastKnownScrollTop = Math.max(0, top);
+      onScrollTopWritten?.(top);
     },
     refreshReadingAnchor,
     markPostMotionNonAbsorb: value => {
-      pendingPostMotionNonAbsorb = value;
+      state.pendingPostMotionNonAbsorb = value;
     },
   });
 
@@ -607,126 +758,39 @@ export function createTranscriptAnchorExecutor(options: TranscriptAnchorExecutor
     return controller.getState().autoFollow ? "follow" : "reading";
   };
 
-  const handleResizeEntries = (entries: readonly ResizeObserverEntry[]) => {
-    const scrollEl = getScrollEl();
-    const listEl = getListEl();
-    if (!scrollEl || !scrollEl.isConnected) return;
-
-    const collapseRes = handleCollapsedHeightTransition({
-      scrollEl,
-      listEl,
-      controller,
-      readingAnchor,
-      lastKnownScrollTop,
-      snapshot: collapsedHeightSnapshot,
-    });
-    collapsedHeightSnapshot = collapseRes.nextSnapshot;
-    readingAnchor = collapseRes.nextReadingAnchor;
-    if (collapseRes.handled && scrollEl.clientHeight > 0) {
-      readingAnchorScrollTop = readingAnchor ? Math.max(0, scrollEl.scrollTop) : null;
-    }
-    if (collapseRes.writtenScrollTop !== null) {
-      lastProgrammaticScrollTop = collapseRes.writtenScrollTop;
-      lastKnownScrollTop = collapseRes.writtenScrollTop;
-    }
-    if (collapseRes.handled) {
-      if (scrollEl.clientHeight > 0) {
-        const { itemCount } = getRuntimeContext();
-        if (scrollEl.clientWidth > 0) prevContainerWidth = scrollEl.clientWidth;
-        if (listEl && listEl.clientWidth > 0) prevListWidth = listEl.clientWidth;
-        prevRealContentHeight = readRealContentHeight(scrollEl, controller.getState().shrinkBufferPx, itemCount);
-      }
-      return;
-    }
-
-    const hasNewlyMeasuredRows = detectNewlyMeasuredRows(entries, measuredRows);
-
-    const { itemCount, isStreamingOrRunning } = getRuntimeContext();
-    const containerWidth = scrollEl.clientWidth;
-    const listWidth = listEl ? listEl.clientWidth : 0;
-    const widthChanged =
-      (prevContainerWidth > 0 && Math.abs(containerWidth - prevContainerWidth) >= 1) ||
-      (prevListWidth > 0 && listWidth > 0 && Math.abs(listWidth - prevListWidth) >= 1);
-
-    if (containerWidth > 0) prevContainerWidth = containerWidth;
-    if (listWidth > 0) prevListWidth = listWidth;
-    if (widthChanged) onWidthChanged?.();
-
-    const beforeHeight = prevRealContentHeight;
-    const afterHeight = readRealContentHeight(scrollEl, controller.getState().shrinkBufferPx, itemCount);
-    prevRealContentHeight = afterHeight;
-
-    const policy = decideShrinkBufferPolicy({
-      hasItems: itemCount > 0,
-      widthChanged,
-      inLayoutMotion: motion.isActive(),
-      isPostLayoutMotionAlign: pendingPostMotionNonAbsorb,
-      nonAbsorbingTokenTriggered: pendingNonAbsorbingLayout,
-      hasNewlyMeasuredRows,
-      isStreamingOrRunning,
-    });
-    pendingPostMotionNonAbsorb = false;
-    pendingNonAbsorbingLayout = false;
-    const skipFollowAlign = pendingSkipFollowAlign;
-    pendingSkipFollowAlign = false;
-
-    settleShrinkBufferByPolicy(scrollEl, controller, policy, beforeHeight, afterHeight, applyShrinkBuffer);
-
-    // 编程式跳转保护期内（如用户消息导航 / 引用跳转 / 远端 turnsAround 窗口替换后）：
-    // - 若尚未锁定目标锚点（readingAnchorIsNavTarget === false），清除跳转前陈旧 readingAnchor 并交由 onProgrammaticNavResize 推进收敛，
-    //   严禁旧锚点在 ResizeObserver 回调内将 scrollTop 拽回跳转前位置；
-    // - 若目标已居中到位并通过 syncBaseline(targetRowId) 锁定（readingAnchorIsNavTarget === true），必须保留并继续走
-    //   reconcileReadingAnchor，确保目标上方刚挂载的 overscan 行测量变高时目标仍纹丝不动居中在视口内。
-    const mode = getMode();
-    if (mode === "follow" && skipFollowAlign) {
-      // 对齐基线 6072e9be6（activity.js:324-328 & conversation-pane.js:1980）：
-      // 用户展开/收起第 2 层命令组或第 3 层工具明细时不强制滚到最底部，保留当前阅读位置与既有 autoFollow 状态。
-      lastKnownScrollTop = Math.max(0, scrollEl.scrollTop);
-      return;
-    }
-    if (mode === "reading" && controller.isProgrammaticNavigationActive()) {
-      if (!readingAnchorIsNavTarget) {
-        readingAnchor = null;
-        readingAnchorScrollTop = null;
-        lastProgrammaticScrollTop = null;
-        onProgrammaticNavResize?.(scrollEl);
-        lastKnownScrollTop = Math.max(0, scrollEl.scrollTop);
-        return;
-      }
-    }
-
-    const aligned = applyPostResizeAnchorAlignment({
-      mode,
-      scrollEl,
-      listEl,
-      controller,
-      motionAnchor: motion.getAnchor(),
-      readingAnchor,
-      readingAnchorScrollTop,
-    });
-    readingAnchor = aligned.nextReadingAnchor;
-    readingAnchorScrollTop = aligned.nextReadingAnchorScrollTop;
-    if (aligned.writtenScrollTop !== null) {
-      lastProgrammaticScrollTop = aligned.writtenScrollTop;
-    }
-    lastKnownScrollTop = Math.max(0, scrollEl.scrollTop);
-  };
-
   const ensureObserver = (): ResizeObserver | null => {
     if (observer) return observer;
     if (typeof ResizeObserver !== "function") return null;
     observer = new ResizeObserver(entries => {
-      handleResizeEntries(entries);
+      processTranscriptResizeEntries({
+        entries,
+        state,
+        measuredRows,
+        controller,
+        getScrollEl,
+        getListEl,
+        getRuntimeContext,
+        onWidthChanged,
+        onScrollTopWritten,
+        onProgrammaticNavResize,
+        applyShrinkBuffer,
+        isMotionActive: () => motion.isActive(),
+        getMotionAnchor: () => motion.getAnchor(),
+        getMode,
+      });
     });
     return observer;
   };
+
+  // 提前创建锚定执行器 ResizeObserver，保证按 W3C 实例注册顺序早于 TanStack Virtual 内部元素 observer 触发 W1 滚动补偿。
+  ensureObserver();
 
   const attach = () => {
     const ro = ensureObserver();
     const scrollEl = getScrollEl();
     const listEl = getListEl();
     if (scrollEl) syncMeasuredBaselines(scrollEl, listEl);
-    else if (listEl && listEl.clientWidth > 0) prevListWidth = listEl.clientWidth;
+    else if (listEl && listEl.clientWidth > 0) state.prevListWidth = listEl.clientWidth;
     const bound = bindObserverContainerTargets({
       ro,
       scrollEl,
@@ -754,33 +818,52 @@ export function createTranscriptAnchorExecutor(options: TranscriptAnchorExecutor
   };
 
   const onUserScrollIntent = () => {
-    lastProgrammaticScrollTop = null;
-    readingAnchorIsNavTarget = false;
+    state.lastProgrammaticScrollTop = null;
+    state.readingAnchorIsNavTarget = false;
   };
 
   const clearReadingAnchor = () => {
-    readingAnchor = null;
-    readingAnchorScrollTop = null;
-    readingAnchorIsNavTarget = false;
-    lastProgrammaticScrollTop = null;
+    state.readingAnchor = null;
+    state.readingAnchorScrollTop = null;
+    state.readingAnchorIsNavTarget = false;
+    state.lastProgrammaticScrollTop = null;
+  };
+
+  const hasUnmeasuredConnectedRows = (): boolean => {
+    for (const rowEl of observedRows) {
+      if (rowEl.isConnected && !measuredRows.has(rowEl)) {
+        return true;
+      }
+    }
+    return false;
   };
 
   const onUserScrollSettled = () => {
     const scrollEl = getScrollEl();
     if (scrollEl && scrollEl.clientHeight <= 0) return;
-    if (scrollEl) lastKnownScrollTop = Math.max(0, scrollEl.scrollTop);
-    if (readingAnchor !== null && scrollEl && lastProgrammaticScrollTop !== null && Math.abs(scrollEl.scrollTop - lastProgrammaticScrollTop) < 0.5) {
-      // 慢帧下浏览器迟到的程序写回 scroll 回声事件（scrollTop 与本执行器刚写入的值一致且已有锚点），不覆写既有阅读锚点
-      lastProgrammaticScrollTop = null;
+    if (scrollEl) state.lastKnownScrollTop = Math.max(0, scrollEl.scrollTop);
+    if (
+      state.readingAnchor !== null &&
+      scrollEl &&
+      state.lastProgrammaticScrollTop !== null &&
+      Math.abs(scrollEl.scrollTop - state.lastProgrammaticScrollTop) < 0.5
+    ) {
+      state.lastProgrammaticScrollTop = null;
       return;
     }
-    lastProgrammaticScrollTop = null;
+    state.lastProgrammaticScrollTop = null;
+    // TanStack Virtual 在 scroll 监听内以 flushSync 挂载新 overscan 行但跳过同步测高时，DOM 正处于 W1 ResizeObserver 补偿前的瞬态偏移；
+    // 若旧 readingAnchor 仍在 DOM 中，交由同帧紧随其后的 W1 reconcileReadingAnchor 先补偿高度差再刷新锚点，防止误把上方刚撑开的长消息记为新锚点。
+    const listEl = getListEl();
+    if (state.readingAnchor !== null && listEl && hasUnmeasuredConnectedRows() && findMountedRowById(listEl, state.readingAnchor.rowId) !== null) {
+      return;
+    }
     refreshReadingAnchor();
   };
 
   const markNonAbsorbingChange = (options?: { readonly preserveScroll?: boolean }) => {
-    pendingNonAbsorbingLayout = true;
-    pendingSkipFollowAlign = options?.preserveScroll === true;
+    state.pendingNonAbsorbingLayout = true;
+    state.pendingSkipFollowAlign = options?.preserveScroll === true;
     const scrollEl = getScrollEl();
     if (scrollEl) {
       clearShrinkBufferImmediate(scrollEl);
@@ -788,11 +871,11 @@ export function createTranscriptAnchorExecutor(options: TranscriptAnchorExecutor
   };
 
   const syncBaseline = (preferredAnchorRowId?: string | null) => {
-    collapsedHeightSnapshot = null;
+    state.collapsedHeightSnapshot = null;
     const scrollEl = getScrollEl();
     const listEl = getListEl();
     if (scrollEl) syncMeasuredBaselines(scrollEl, listEl);
-    else if (listEl && listEl.clientWidth > 0) prevListWidth = listEl.clientWidth;
+    else if (listEl && listEl.clientWidth > 0) state.prevListWidth = listEl.clientWidth;
     refreshReadingAnchor(preferredAnchorRowId);
   };
 
@@ -806,10 +889,10 @@ export function createTranscriptAnchorExecutor(options: TranscriptAnchorExecutor
     observedTopSpacerEl = null;
     observedRows.clear();
     motion.reset();
-    readingAnchor = null;
-    readingAnchorScrollTop = null;
-    readingAnchorIsNavTarget = false;
-    collapsedHeightSnapshot = null;
+    state.readingAnchor = null;
+    state.readingAnchorScrollTop = null;
+    state.readingAnchorIsNavTarget = false;
+    state.collapsedHeightSnapshot = null;
   };
 
   return {
@@ -821,7 +904,7 @@ export function createTranscriptAnchorExecutor(options: TranscriptAnchorExecutor
     clearReadingAnchor,
     markNonAbsorbingChange,
     syncBaseline,
-    getReadingAnchor: () => readingAnchor,
+    getReadingAnchor: () => state.readingAnchor,
     getMode,
     beginLayoutMotion: motion.beginLayoutMotion,
     alignLayoutMotion: motion.alignLayoutMotion,

@@ -128,6 +128,79 @@ pub(crate) trait QueuedEditStore {
     fn compact_completed_edits(&mut self);
 }
 
+pub(crate) fn find_queue_message<'a, M: QueuedEditMessage>(
+    messages: &'a [M],
+    message_id: &str,
+) -> Option<&'a M> {
+    messages.iter().find(|m| m.message_id() == message_id)
+}
+
+pub(crate) fn mark_queue_message_editing<M>(
+    messages: &mut [M],
+    message_id: &str,
+) -> Result<(), ApiError>
+where
+    M: QueuedEditMessage + crate::queue_input::QueueMessageAccess,
+{
+    let slot = messages
+        .iter_mut()
+        .find(|m| m.message_id() == message_id)
+        .ok_or_else(|| ApiError::new(409, ERR_QUEUE_MESSAGE_CHANGED))?;
+    *slot.as_queue_message_mut().state = EDIT_STATE_EDITING.into();
+    Ok(())
+}
+
+pub(crate) fn replace_queue_editing_message<M: QueuedEditMessage>(
+    messages: &mut [M],
+    message_id: &str,
+    replacement: M,
+) -> Result<(), ApiError> {
+    let slot = messages
+        .iter_mut()
+        .find(|m| m.message_id() == message_id && m.state() == EDIT_STATE_EDITING)
+        .ok_or_else(|| ApiError::new(409, ERR_EDITING_MESSAGE_CHANGED))?;
+    *slot = replacement;
+    Ok(())
+}
+
+pub(crate) fn get_queue_edit_record<E, M: QueuedEditMessage>(
+    edits: &BTreeMap<String, E>,
+    edit_id: &str,
+    extract: impl FnOnce(&E) -> (&str, &M, &Value, Option<&str>),
+) -> Option<QueuedEditRecord<M>> {
+    let edit = edits.get(edit_id)?;
+    let (state, original, result, fingerprint) = extract(edit);
+    Some(QueuedEditRecord {
+        thread_id: String::new(),
+        message_id: original.message_id().to_owned(),
+        state: state.to_owned(),
+        original: original.clone(),
+        result: result.clone(),
+        fingerprint: fingerprint.map(str::to_owned),
+    })
+}
+
+pub(crate) fn normalize_paused_canceled_message<M: crate::queue_input::QueueMessageAccess>(
+    queue_paused: bool,
+    skip_direct: bool,
+    message: &mut M,
+) {
+    let fields = message.as_queue_message_mut();
+    if queue_paused
+        && (!skip_direct || !fields.direct)
+        && (fields.state.is_empty()
+            || *fields.state == "queued"
+            || (*fields.state == "paused" && *fields.manual_paused))
+    {
+        let was_manual = *fields.manual_paused;
+        *fields.state = "paused".into();
+        *fields.manual_paused = false;
+        if was_manual || fields.reason.is_empty() {
+            *fields.reason = "原队列已暂停，请手动重试".into();
+        }
+    }
+}
+
 fn is_editable_queue_state(state: &str) -> bool {
     matches!(state, "" | "queued" | "paused")
 }

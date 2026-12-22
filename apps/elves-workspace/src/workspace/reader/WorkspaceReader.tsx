@@ -14,10 +14,10 @@ import {
 import { canSessionSlotOpenFile } from "../runtime/sidePresenceManager";
 import { focusWorkspaceReaderToggle, formatReaderSeparatorValueText, handleDesktopReaderEscape } from "./readerInteractionModels";
 import { MobileReaderOverlay } from "./MobileReaderOverlay";
-import { HtmlPreviewView, type ReaderCodeQuotePayload } from "./ReaderContentViews";
-import { type LauncherActionId, LauncherTabView, type ReaderSessionSlotContext, SessionSlotView } from "./ReaderExtensionViews";
-import { ReaderFileContextMenu, useOpenInAppsPrefetch } from "./ReaderFileContextMenu";
-import { revealPathInFilesTab } from "./ReaderListViewsParts";
+import type { ReaderCodeQuotePayload } from "./ReaderContentViews";
+import { type LauncherActionId, LauncherTabView, type ReaderSessionSlotContext } from "./ReaderExtensionViews";
+import { useOpenInAppsPrefetch } from "./ReaderFileContextMenu";
+import { KeepAliveSessionTabLayer, WorkspaceReaderFileMenu, renderWorkspaceReaderMobileHtmlPreview } from "./WorkspaceReaderFileMenu";
 import { ReaderTabBar } from "./ReaderTabBar";
 import { HtmlPreviewKeepAliveLayer, KeepAliveContentTabSlot, ReaderTabContentDispatcher } from "./ReaderTabContentDispatcher";
 import {
@@ -793,32 +793,17 @@ export function WorkspaceReader({
               ) : null}
 
               {/* 隐藏保活同文档侧边会话与子智能体层：桌面 165ms 收起过渡期间（isDesktopVisible）保持当前标签可见不首帧瞬隐，切标签或彻底收起后再隐藏保活不卸载 */}
-              {keptAliveSessionTabs.map(({ scopeKey: ownerScopeKey, tab }) => {
-                const isCurrentPaneVisible = isDesktopVisible && ownerScopeKey === activeScopeKey && tab.id === activeTabId;
-                const isCurrentPaneActive = sessionOpen && ownerScopeKey === activeScopeKey && tab.id === activeTabId;
-                return (
-                  <div
-                    key={`${ownerScopeKey}::${tab.id}`}
-                    data-session-keepalive-scope={ownerScopeKey}
-                    data-session-keepalive-tab={tab.id}
-                    data-keepalive-visible={isCurrentPaneVisible ? "true" : "false"}
-                    hidden={!isCurrentPaneVisible}
-                    aria-hidden={!isCurrentPaneVisible ? "true" : undefined}
-                    className={cn("min-h-0 flex-1 flex-col", isCurrentPaneVisible ? "flex" : "hidden")}
-                  >
-                    <SessionSlotView
-                      tab={tab}
-                      scopeKey={ownerScopeKey}
-                      visible={isCurrentPaneActive}
-                      onOpenFile={(filePath, line, sourceProjectId) =>
-                        openFileFromSessionSlot(ownerScopeKey, tab, storeAuthEpoch, isCurrentPaneActive, filePath, line, sourceProjectId)
-                      }
-                      renderSideSession={renderSideSession}
-                      renderSubagent={renderSubagent}
-                    />
-                  </div>
-                );
-              })}
+              <KeepAliveSessionTabLayer
+                tabs={keptAliveSessionTabs}
+                isDesktopVisible={isDesktopVisible}
+                sessionOpen={sessionOpen}
+                activeScopeKey={activeScopeKey}
+                activeTabId={activeTabId}
+                storeAuthEpoch={storeAuthEpoch}
+                onOpenFileFromSlot={openFileFromSessionSlot}
+                renderSideSession={renderSideSession}
+                renderSubagent={renderSubagent}
+              />
 
               {/* 隐藏保活 HTML 安全沙盒层（同标签原地切换预览/源码，按 3 槽 LRU 保活） */}
               <HtmlPreviewKeepAliveLayer
@@ -852,74 +837,43 @@ export function WorkspaceReader({
           onBack={requestMobileBack}
           onRefreshTab={resolveMobileTabRefresh}
           renderTab={(sKey, tab, vis) => renderDispatchedView(sKey, tab, vis, true)}
-          renderHtmlPreview={(sKey, tab) => (
-            <HtmlPreviewView
-              tab={tab}
-              hideDetailHeader
-              showCloseButton={false}
-              onOpenSource={() => {
-                switchHtmlTabToSource(sKey, tab);
-              }}
-              onOpenExternal={onOpenExternalHtml}
-              onReload={onLoadHtmlPreview ? () => void loadTabData(sKey, tab, { force: true }) : undefined}
-              onClose={() => store.getState().closeTab(tab.id, sKey)}
-            />
-          )}
+          renderHtmlPreview={(sKey, tab) =>
+            renderWorkspaceReaderMobileHtmlPreview({
+              scopeKey: sKey,
+              tab,
+              onSwitchToSource: switchHtmlTabToSource,
+              onOpenExternalHtml,
+              onReload: onLoadHtmlPreview ? (ownerKey, targetTab) => void loadTabData(ownerKey, targetTab, { force: true }) : undefined,
+              onClose: (ownerKey, tabId) => store.getState().closeTab(tabId, ownerKey),
+            })
+          }
         />
       ) : null}
 
-      <ReaderFileContextMenu
+      <WorkspaceReaderFileMenu
         open={fileContextMenu.open}
-        anchorPoint={fileContextMenu.point}
+        point={fileContextMenu.point}
         target={fileContextMenu.target}
-        onOpenChange={nextOpen => {
-          if (!nextOpen) setFileContextMenu({ open: false, point: null, target: null });
-        }}
+        onClose={() => setFileContextMenu({ open: false, point: null, target: null })}
+        store={store}
+        activeScopeKey={activeScopeKey}
+        activeTabId={activeTabId ?? null}
         isDesktopClient={isDesktopClient}
         isAndroidContainer={isAndroidContainer}
         allowHtmlPreview={allowHtmlPreview}
         readOnly={sideMenuReadOnly}
         openInApps={openInApps}
-        openInAppsEntry={openInPrefetch.getEntry(fileContextMenu.target)}
+        openInPrefetch={openInPrefetch}
+        isMobileScreenOpen={isMobileScreenOpen}
         resolveAbsolutePath={resolveAbsolutePath}
-        onOpenInRightTab={target => {
-          if (!activeScopeKey) return;
-          const src = {
-            sourceThreadId: target.sourceThreadId,
-            sourceProjectId: target.sourceProjectId,
-            mobileParentTabId: activeTabId ?? null,
-          };
-          if (target.kind === "change" && target.changeEntry) openDiffInScope(activeScopeKey, target.changeEntry, src);
-          else openFileInScope(activeScopeKey, target.path, null, src);
-        }}
-        onOpenHtmlPreview={target => {
-          if (!activeScopeKey) return;
-          openHtmlPreviewInScope(activeScopeKey, target.path, {
-            sourceThreadId: target.sourceThreadId,
-            sourceProjectId: target.sourceProjectId,
-            mobileParentTabId: activeTabId ?? null,
-          });
-        }}
+        openDiffInScope={openDiffInScope}
+        openFileInScope={openFileInScope}
+        openHtmlPreviewInScope={openHtmlPreviewInScope}
         onOpenBrowser={onOpenBrowser}
         onOpenIndependentWindow={onOpenIndependentWindow}
         onOpenInApp={onOpenInApp}
-        onRetryOpenInApps={target => openInPrefetch.loadNow(target, { force: true })}
         onRevealInFolder={onRevealInFolder}
-        onRevealInTree={target => {
-          if (!activeScopeKey || !target.revealTabId) return;
-          const targetTab = store.getState().sessions[activeScopeKey]?.tabs.find(t => t.id === target.revealTabId);
-          if (!targetTab || targetTab.kind !== "files") return;
-          revealPathInFilesTab({
-            store,
-            scopeKey: activeScopeKey,
-            tab: targetTab,
-            targetPath: target.path,
-            isDirectory: target.kind === "directory",
-            loadDirChildren: loadWorkspaceDirectoryChildren,
-          });
-        }}
-        // 按 6072e9be6 恢复（LP-0611）：透传移动端全屏覆盖态标记，确保手机文件/变更整页插入行内 @path 时不抢焦并弹出「已插入 @...」轻提示。
-        onQuoteTarget={onQuoteFileTarget ? target => onQuoteFileTarget({ ...target, inMobileFullScreen: isMobileScreenOpen }) : undefined}
+        onQuoteFileTarget={onQuoteFileTarget}
         onCopyText={onCopyText}
       />
     </>

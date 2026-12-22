@@ -749,13 +749,11 @@ impl Claude {
         let mut ownership = HashMap::new();
         if include_occupancy && !instances.is_empty() {
             const CLAUDE_OCCUPANCY_CACHE_TTL: Duration = Duration::from_secs(4);
-            #[cfg(not(test))]
             const CLAUDE_OCCUPANCY_STALE_TTL: Duration = Duration::from_secs(120);
             type ClaudeOccupancyCacheMap =
                 HashMap<(u64, (String, Vec<String>)), (Instant, HashMap<String, bool>)>;
             static CLAUDE_OCCUPANCY_CACHE: OnceLock<std::sync::Mutex<ClaudeOccupancyCacheMap>> =
                 OnceLock::new();
-            #[cfg(not(test))]
             static CLAUDE_OCCUPANCY_REFRESHING: OnceLock<std::sync::Mutex<HashSet<String>>> =
                 OnceLock::new();
             let cache =
@@ -767,8 +765,7 @@ impl Claude {
                     async move {
                         ids.sort();
                         let cache_key = (probe_epoch_before, (instance.clone(), ids.clone()));
-                        #[cfg(not(test))]
-                        {
+                        if service.controller.get().and_then(Weak::upgrade).is_some() {
                             let (fresh_hit, stale_hit) = {
                                 let guard = cache.lock().unwrap_or_else(|error| error.into_inner());
                                 if let Some((at, states)) = guard.get(&cache_key) {
@@ -845,21 +842,15 @@ impl Claude {
                             }
                             return (instance, prev_states);
                         }
-                        #[cfg(test)]
-                        {
-                            let _ = cache;
-                            let _ = cache_key;
-                            let _ = CLAUDE_OCCUPANCY_CACHE_TTL;
-                            let mut merged = HashMap::new();
-                            for chunk in ids.chunks(4096) {
-                                if let Ok(states) =
-                                    service.external_writers_for_sidebar(&config, chunk).await
-                                {
-                                    merged.extend(states);
-                                }
+                        let mut merged = HashMap::new();
+                        for chunk in ids.chunks(4096) {
+                            if let Ok(states) =
+                                service.external_writers_for_sidebar(&config, chunk).await
+                            {
+                                merged.extend(states);
                             }
-                            (instance, merged)
                         }
+                        (instance, merged)
                     }
                 },
             ))

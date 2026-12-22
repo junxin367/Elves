@@ -1251,7 +1251,7 @@ test("测试 15：Reader 域收口守卫（清理 diffMode / 单一真源导入 
 
   // 5. W-03/W-04：SessionSlotView 去除开发占位提示并在 WorkspaceReader 桌面保活层同步 visible
   const extSrc = sources.get("ReaderExtensionViews.tsx") ?? "";
-  const readerSrc = sources.get("WorkspaceReader.tsx") ?? "";
+  const readerSrc = `${sources.get("WorkspaceReader.tsx") ?? ""}\n${sources.get("WorkspaceReaderFileMenu.tsx") ?? ""}`;
   assert.doesNotMatch(extSrc, /请通过 renderSideSession 插槽挂载/, "SessionSlotView 不得展示开发态占位提示");
   assert.doesNotMatch(extSrc, /请通过 renderSubagent 插槽挂载/, "SessionSlotView 不得展示开发态占位提示");
   assert.match(readerSrc, /data-session-keepalive-tab/, "WorkspaceReader 桌面端必须保活 side/subagent 会话面板");
@@ -1888,7 +1888,10 @@ test("UIP-0324 / UIP-0346 / UIP-0347：文件树与变更列表 52px 页头元�
   assert.equal(tab(filesTabId).filesMeta?.git?.branch, "main");
 
   // 4. 源码结构守卫：桌面 52px 页头、变更汇总行、title 去 \\?\ 与移动端 hideDetailHeader 透传防双页头
-  const listViewsSrc = readFileSync(path.join(READER_DIR, "ReaderListViews.tsx"), "utf8");
+  const listViewsSrc = [
+    readFileSync(path.join(READER_DIR, "ReaderListViews.tsx"), "utf8"),
+    readFileSync(path.join(READER_DIR, "ReaderListViewsParts.tsx"), "utf8"),
+  ].join("\n");
   const dispatcherSrc = readFileSync(path.join(READER_DIR, "ReaderTabContentDispatcher.tsx"), "utf8");
   assert.match(listViewsSrc, /className="session-tools-heading flex min-h-\[52px\]/, "文件树与变更列表必须恢复 52px .session-tools-heading 页头");
   assert.match(listViewsSrc, /title=\{displayWorkspacePath\(repo\.root\) \|\| repo\.label\}/, "仓库分组头 title 必须经 displayWorkspacePath 剥离 \\\\?\\ 前缀");
@@ -4384,10 +4387,13 @@ async function createFilesTreeTestHarness(controllerMod) {
     "ReaderListViewsParts.tsx",
     [
       "ChangesListEmptyOrErrorState",
+      "ChangesRepoGroupSection",
       "ChangesSectionItemButton",
+      "FilesSearchIgnoredToggle",
       "FilesTreeCacheErrorBanner",
       "FilesTreeEmptyOrErrorState",
       "FilesTreeHtmlQuickActions",
+      "useFilesTreeSearchController",
       "useRestoredScrollTop",
       "useWorkspaceRowGesture",
     ],
@@ -7484,10 +7490,13 @@ test("文件页与变更页搜索框关闭未聚焦悬停高亮，其他 SearchI
     "ReaderListViewsParts.tsx",
     [
       "ChangesListEmptyOrErrorState",
+      "ChangesRepoGroupSection",
       "ChangesSectionItemButton",
+      "FilesSearchIgnoredToggle",
       "FilesTreeCacheErrorBanner",
       "FilesTreeEmptyOrErrorState",
       "FilesTreeHtmlQuickActions",
+      "useFilesTreeSearchController",
       "useRestoredScrollTop",
       "useWorkspaceRowGesture",
     ],

@@ -547,7 +547,8 @@ test("源码合规守卫：核心对话目录满足全部规范与零违规边�
   // 5. 核对核心组件与规范结构契约
   const paneSource = readFileSync(path.join(convDir, "ConversationPane.tsx"), "utf8");
   const dockSource = readFileSync(path.join(convDir, "ApprovalDock.tsx"), "utf8");
-  const composerSource = readFileSync(path.join(convDir, "PromptComposer.tsx"), "utf8");
+  const composerSource =
+    readFileSync(path.join(convDir, "PromptComposer.tsx"), "utf8") + "\n" + readFileSync(path.join(convDir, "PromptComposerControls.tsx"), "utf8");
   const activitySource = readFileSync(path.join(convDir, "ActivityGroup.tsx"), "utf8");
 
   assert.match(paneSource, /VirtualizedTranscript/, "ConversationPane 必须集成 VirtualizedTranscript");

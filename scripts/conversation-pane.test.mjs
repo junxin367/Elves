@@ -130,6 +130,26 @@ test("多实例会话面板能力集（main / side / subagent）与 bindingEpoch
   assert.throws(() => coreModel.rebindConversationPane(subagentPane, "t-sub-2"), /禁止跨线程重绑/);
 });
 
+function makeTestBaseRowProps(overrides = {}) {
+  return {
+    pausedForApproval: false,
+    isDesktopClient: false,
+    isAndroidContainer: false,
+    isHighlighted: false,
+    isEditing: false,
+    editingSubmitting: false,
+    sendShortcut: "ctrl_enter",
+    retryingTurnError: false,
+    collapsedRetryCount: 0,
+    onToggleActivity: () => {},
+    onOpenMediaImage: () => {},
+    onOpenMediaVideo: () => {},
+    onPreviewMarkdownMedia: () => {},
+    onPreviewVideo: () => {},
+    ...overrides,
+  };
+}
+
 /* ==================== 2. pane-registry / live-store / stream-pacer / activity-state 联调 ==================== */
 
 test("pane-registry、live-store 与 stream-pacer 多面板隔离、LRU 保护及按前缀独立冲刷", () => {
@@ -968,7 +988,7 @@ test("UIP-0156 / UIP-0294：projectTurnsToTranscript 与 deriveMediaFileName 从
   assert.equal(media[3].alt, "demo.mp4", "远程视频缺少 name 时也应从 source 提取文件名");
 });
 
-test("UIP-0149 / UIP-0153~0156 / UIP-0294：菜单分支图标 13px、用户媒体条单行横向滚动与灯箱兜底对齐 v0.1.3 基线（含手机分支与 UIP-0157 保留）", () => {
+test("UIP-0149 / UIP-0153~0156 / UIP-0294：菜单分支图标 13px、用户媒体条单行横向滚动与灯箱兜底对齐 v0.1.3 基线（含手机分支与 2026-12-22 去悬停高亮）", () => {
   // UIP-0149：助手回复 ⋯ 更多菜单「分支到新聊天」图标 13px×13px
   const userLayersSrc = readSource(CONV_DIR, "UserMessageLayers.tsx");
   const forkEntryMatch = userLayersSrc.match(/id:\s*"fork-turn"[\s\S]*?onSelect:/);
@@ -986,7 +1006,11 @@ test("UIP-0149 / UIP-0153~0156 / UIP-0294：菜单分支图标 13px、用户媒�
   assert.match(stripTagMatch[0], /\boverflow-x-auto\b/, ".user-attachments 须恢复 overflow-x-auto（UIP-0155）");
   assert.match(stripTagMatch[0], /\boverflow-y-hidden\b/, ".user-attachments 须恢复 overflow-y-hidden（UIP-0155）");
   assert.match(stripTagMatch[0], /\boverscroll-x-contain\b/, ".user-attachments 须保留 overscroll-x-contain");
-  assert.match(mediaLightboxSrc, /transition-opacity hover:opacity-90/, "UIP-0157 保留项：缩略图悬停透明度过渡不得被回退");
+  assert.doesNotMatch(
+    mediaLightboxSrc,
+    /transition-opacity hover:opacity-90/,
+    "用户要求（2026-12-22，commit 2b5449877）：已发送图片缩略图已去除 hover 透明度变化，仅保留手型光标与键盘焦点环",
+  );
   assert.match(mediaLightboxSrc, /message-video-name[\s\S]*?max-\[760px\]:px-1\.5/, "手机端 <=760px 视频卡片文件名左右内边距须收紧为 6px（style.css:2418）");
 
   // UIP-0154：ConversationMessageRow 不得向 MessageMediaStrip 传入 justify-end 覆盖主轴对齐
@@ -1331,7 +1355,8 @@ test("[LP-0522] 失败输入恢复横幅文案、恢复输入/覆盖确认/忽�
   // 4) 侧边会话 SideSessionView 必须同样接入失败输入恢复横幅（listFailedRecoveries + restoreFailedRecoveryToDraft）
   const sideViewSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionView.tsx"), "utf8");
   const sidePartsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionViewParts.tsx"), "utf8");
-  const sideCombinedSrc = `${sideViewSrc}\n${sidePartsSrc}`;
+  const sideHooksSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionViewHooks.tsx"), "utf8");
+  const sideCombinedSrc = `${sideViewSrc}\n${sidePartsSrc}\n${sideHooksSrc}`;
   assert.match(sideCombinedSrc, /listFailedRecoveries/, "侧边会话必须订阅并加载 composer.listFailedRecoveries 渲染失败恢复横幅");
   assert.match(sideCombinedSrc, /restoreFailedRecoveryToDraft/, "侧边会话恢复输入必须走 composer.restoreFailedRecoveryToDraft（含覆盖当前草稿确认）");
   assert.match(sideCombinedSrc, /failed_recovery/, "侧边会话必须将失败输入恢复条目拼入 pendingReceipts 渲染 [data-role=failed-recovery-row]");
@@ -2710,26 +2735,12 @@ test("[LP-0412] 消息操作栏统一走 describeMessageObject / messageActionSt
   );
   const standaloneStreamingHtml = renderToStaticMarkup(
     React.createElement(rowMod.MessageRowContentLayers, {
-      props: {
+      props: makeTestBaseRowProps({
         item: { id: "a-s2", role: "assistant", text: "半截流式", streaming: true, turnId: "t-2" },
         isLastItem: true,
         pane: codexPane,
         isRunning: true,
-        pausedForApproval: false,
-        isDesktopClient: false,
-        isAndroidContainer: false,
-        isHighlighted: false,
-        isEditing: false,
-        editingSubmitting: false,
-        sendShortcut: "ctrl_enter",
-        retryingTurnError: false,
-        collapsedRetryCount: 0,
-        onToggleActivity: () => {},
-        onOpenMediaImage: () => {},
-        onOpenMediaVideo: () => {},
-        onPreviewMarkdownMedia: () => {},
-        onPreviewVideo: () => {},
-      },
+      }),
       isUser: false,
       isPendingSteering: false,
       hasCopyableText: true,
@@ -3255,26 +3266,12 @@ test("[LP-0621] 已发送用户消息四层结构 threadCwd 去重、缺失本�
 
   const imgRowHtml = renderToStaticMarkup(
     React.createElement(rowMod.MessageRowContentLayers, {
-      props: {
+      props: makeTestBaseRowProps({
         item: userImgItem,
         isLastItem: true,
         pane: makeMainPaneFixture("codex"),
         isRunning: false,
-        pausedForApproval: false,
-        isDesktopClient: false,
-        isAndroidContainer: false,
-        isHighlighted: false,
-        isEditing: false,
-        editingSubmitting: false,
-        sendShortcut: "ctrl_enter",
-        retryingTurnError: false,
-        collapsedRetryCount: 0,
-        onToggleActivity: () => {},
-        onOpenMediaImage: () => {},
-        onOpenMediaVideo: () => {},
-        onPreviewMarkdownMedia: () => {},
-        onPreviewVideo: () => {},
-      },
+      }),
       isUser: true,
       isPendingSteering: false,
       hasCopyableText: true,
@@ -3307,25 +3304,11 @@ test("[LP-0621] 已发送用户消息四层结构 threadCwd 去重、缺失本�
   assert.equal(detailItem?.reconnectingStatus?.label, "正在重新连接 1/3");
   assert.equal(detailItem?.reconnectingStatus?.detail, "连接重置 https://status.example.com/health");
 
-  const baseRowProps = {
+  const baseRowProps = makeTestBaseRowProps({
     isLastItem: false,
     pane: makeMainPaneFixture("codex"),
     isRunning: true,
-    pausedForApproval: false,
-    isDesktopClient: false,
-    isAndroidContainer: false,
-    isHighlighted: false,
-    isEditing: false,
-    editingSubmitting: false,
-    sendShortcut: "ctrl_enter",
-    retryingTurnError: false,
-    collapsedRetryCount: 0,
-    onToggleActivity: () => {},
-    onOpenMediaImage: () => {},
-    onOpenMediaVideo: () => {},
-    onPreviewMarkdownMedia: () => {},
-    onPreviewVideo: () => {},
-  };
+  });
   const plainHtml = renderToStaticMarkup(rowMod.renderSpecialRoleRow({ ...baseRowProps, item: plainItem }));
   assertMatches(plainHtml, /<div[^>]*class="reconnecting-status muted is-plain[^"]*"[^>]*>正在重新连接 2\/5<\/div>/);
   assertNotMatches(plainHtml, /<details/, "无 additionalDetails 时不得渲染 <details>");
@@ -5501,27 +5484,34 @@ test("LP-0055：[M4-10C] 4 类回执主侧严格一致：queue_completed / queue
     const codexId = "codex-m4-10c";
     const claudeId = "claude-00000000-0000-4000-8000-000000000055";
     const makeOwner = tid => (mode === "side" ? `side:${tid}` : "main");
-
-    // 1) queue_completed (pauseQueued -> 触发 /api/read/queue 权威重读，清 pending，paused===true & queueRev===2)
-    {
-      const ownerKey = makeOwner(codexId);
+    const setupReceiptCase = ({ threadId, backend, statusType, selectedThreadId = threadId, randomId, requestJson }) => {
+      const ownerKey = makeOwner(threadId);
       const live = storesMod.createThreadLiveStore();
       const receipt = storesMod.createReceiptStore();
       const sb = storesMod.createSidebarStore();
       const sessionStore = storesMod.useSessionStore;
       sessionStore.getState().reset();
-      sessionStore.setState({ authenticated: true, connected: true, readOnly: false, deviceId: "dev-55", selectedThreadId: codexId });
-      live.getState().ingestThreadMeta(codexId, { id: codexId, backend: "codex", status: { type: "active" } });
-      live.getState().ingestQueueSnapshot(codexId, {
-        queueEpoch: "ep-r1",
-        queueRevision: 1,
-        queuedMessages: [{ id: "q-rcpt-1", text: "待暂停排队项", paused: false, manualPaused: false }],
-        authoritative: true,
-      });
+      sessionStore.setState({ authenticated: true, connected: true, readOnly: false, deviceId: "dev-55", selectedThreadId });
+      live.getState().ingestThreadMeta(threadId, { id: threadId, backend, status: { type: statusType } });
+      const transport = {
+        requestJson,
+        getAuthScope: () => "scope-55",
+        getAuthEpoch: () => receipt.getState().authEpoch,
+        randomId: () => randomId,
+        isReadOnly: () => false,
+      };
+      return { ownerKey, live, receipt, sb, sessionStore, transport };
+    };
 
+    // 1) queue_completed (pauseQueued -> 触发 /api/read/queue 权威重读，清 pending，paused===true & queueRev===2)
+    {
       const updatedQueue = [{ id: "q-rcpt-1", text: "待暂停排队项", paused: true, manualPaused: true }];
       let readQueueCalls = 0;
-      const transport = {
+      const { ownerKey, live, receipt, sb, sessionStore, transport } = setupReceiptCase({
+        threadId: codexId,
+        backend: "codex",
+        statusType: "active",
+        randomId: "id-55-1",
         requestJson: async reqPath => {
           if (reqPath === "/api/receipts/r-q-ok") {
             return {
@@ -5536,11 +5526,13 @@ test("LP-0055：[M4-10C] 4 类回执主侧严格一致：queue_completed / queue
           }
           return { ok: true };
         },
-        getAuthScope: () => "scope-55",
-        getAuthEpoch: () => receipt.getState().authEpoch,
-        randomId: () => "id-55-1",
-        isReadOnly: () => false,
-      };
+      });
+      live.getState().ingestQueueSnapshot(codexId, {
+        queueEpoch: "ep-r1",
+        queueRevision: 1,
+        queuedMessages: [{ id: "q-rcpt-1", text: "待暂停排队项", paused: false, manualPaused: false }],
+        authoritative: true,
+      });
       const approval = approvalCtrlMod.createApprovalController({ transport, threadLiveStore: live, receiptStore: receipt, sidebarStore: sb, sessionStore });
       const composer = composerCtrlMod.createComposerController({
         transport,
@@ -5587,23 +5579,12 @@ test("LP-0055：[M4-10C] 4 类回执主侧严格一致：queue_completed / queue
 
     // 2) queue_failed (pauseQueued 409 失败 -> 清回执并刷新权威空队列)
     {
-      const ownerKey = makeOwner(codexId);
-      const live = storesMod.createThreadLiveStore();
-      const receipt = storesMod.createReceiptStore();
-      const sb = storesMod.createSidebarStore();
-      const sessionStore = storesMod.useSessionStore;
-      sessionStore.getState().reset();
-      sessionStore.setState({ authenticated: true, connected: true, readOnly: false, deviceId: "dev-55", selectedThreadId: codexId });
-      live.getState().ingestThreadMeta(codexId, { id: codexId, backend: "codex", status: { type: "active" } });
-      live.getState().ingestQueueSnapshot(codexId, {
-        queueEpoch: "ep-r2",
-        queueRevision: 1,
-        queuedMessages: [{ id: "q-rcpt-fail", text: "即将失败清空项", paused: false }],
-        authoritative: true,
-      });
-
       let readQueueCalls = 0;
-      const transport = {
+      const { ownerKey, live, receipt, sb, sessionStore, transport } = setupReceiptCase({
+        threadId: codexId,
+        backend: "codex",
+        statusType: "active",
+        randomId: "id-55-2",
         requestJson: async reqPath => {
           if (reqPath === "/api/receipts/r-q-fail") {
             return { requestId: "r-q-fail", state: "failed", result: { ok: false, code: 409, message: "队列项状态冲突" } };
@@ -5614,11 +5595,13 @@ test("LP-0055：[M4-10C] 4 类回执主侧严格一致：queue_completed / queue
           }
           return { ok: true };
         },
-        getAuthScope: () => "scope-55",
-        getAuthEpoch: () => receipt.getState().authEpoch,
-        randomId: () => "id-55-2",
-        isReadOnly: () => false,
-      };
+      });
+      live.getState().ingestQueueSnapshot(codexId, {
+        queueEpoch: "ep-r2",
+        queueRevision: 1,
+        queuedMessages: [{ id: "q-rcpt-fail", text: "即将失败清空项", paused: false }],
+        authoritative: true,
+      });
       const approval = approvalCtrlMod.createApprovalController({ transport, threadLiveStore: live, receiptStore: receipt, sidebarStore: sb, sessionStore });
       const composer = composerCtrlMod.createComposerController({
         transport,
@@ -5670,17 +5653,12 @@ test("LP-0055：[M4-10C] 4 类回执主侧严格一致：queue_completed / queue
 
     // 3) send_settled (send 成功回执 -> 清回执 + 触发 /api/read/thread 补读 + 正文去重精确 1 次)
     {
-      const ownerKey = makeOwner(codexId);
-      const live = storesMod.createThreadLiveStore();
-      const receipt = storesMod.createReceiptStore();
-      const sb = storesMod.createSidebarStore();
-      const sessionStore = storesMod.useSessionStore;
-      sessionStore.getState().reset();
-      sessionStore.setState({ authenticated: true, connected: true, readOnly: false, deviceId: "dev-55", selectedThreadId: codexId });
-      live.getState().ingestThreadMeta(codexId, { id: codexId, backend: "codex", status: { type: "idle" } });
-
       let readThreadCalls = 0;
-      const transport = {
+      const { ownerKey, live, receipt, sb, sessionStore, transport } = setupReceiptCase({
+        threadId: codexId,
+        backend: "codex",
+        statusType: "idle",
+        randomId: "id-55-3",
         requestJson: async reqPath => {
           if (reqPath === "/api/receipts/r-send-ok") {
             return {
@@ -5691,11 +5669,7 @@ test("LP-0055：[M4-10C] 4 类回执主侧严格一致：queue_completed / queue
           }
           return { ok: true };
         },
-        getAuthScope: () => "scope-55",
-        getAuthEpoch: () => receipt.getState().authEpoch,
-        randomId: () => "id-55-3",
-        isReadOnly: () => false,
-      };
+      });
       const composer = composerCtrlMod.createComposerController({
         transport,
         threadLiveStore: live,
@@ -5747,34 +5721,15 @@ test("LP-0055：[M4-10C] 4 类回执主侧严格一致：queue_completed / queue
 
     // 4) steer_404_confirmed (Claude steerQueued 404 -> 核对 queue + history，清 pending，同步剩余队列，落入正文并重载线程)
     {
-      const ownerKey = makeOwner(claudeId);
-      const live = storesMod.createThreadLiveStore();
-      const receipt = storesMod.createReceiptStore();
-      const sb = storesMod.createSidebarStore();
-      const sessionStore = storesMod.useSessionStore;
-      sessionStore.getState().reset();
-      sessionStore.setState({
-        authenticated: true,
-        connected: true,
-        readOnly: false,
-        deviceId: "dev-55",
-        selectedThreadId: mode === "main" ? claudeId : "other-main",
-      });
-      live.getState().ingestThreadMeta(claudeId, { id: claudeId, backend: "claude", status: { type: "active" } });
-      live.getState().ingestQueueSnapshot(claudeId, {
-        queueEpoch: "ep-cl-404",
-        queueRevision: 1,
-        queuedMessages: [
-          { id: "q-cl-steer", text: "待引导的Claude消息" },
-          { id: "q-cl-rest", text: "剩余Claude排队" },
-        ],
-        authoritative: true,
-      });
-
       let checkedQueue = false;
       let checkedHistory = false;
       let reloadedThread = false;
-      const transport = {
+      const { ownerKey, live, receipt, sb, sessionStore, transport } = setupReceiptCase({
+        threadId: claudeId,
+        backend: "claude",
+        statusType: "active",
+        selectedThreadId: mode === "main" ? claudeId : "other-main",
+        randomId: "id-55-4",
         requestJson: async reqPath => {
           if (reqPath === "/api/receipts/r-steer-404") {
             throw Object.assign(new Error("receipt not found"), { code: 404 });
@@ -5805,11 +5760,16 @@ test("LP-0055：[M4-10C] 4 类回执主侧严格一致：queue_completed / queue
           }
           return { ok: true };
         },
-        getAuthScope: () => "scope-55",
-        getAuthEpoch: () => receipt.getState().authEpoch,
-        randomId: () => "id-55-4",
-        isReadOnly: () => false,
-      };
+      });
+      live.getState().ingestQueueSnapshot(claudeId, {
+        queueEpoch: "ep-cl-404",
+        queueRevision: 1,
+        queuedMessages: [
+          { id: "q-cl-steer", text: "待引导的Claude消息" },
+          { id: "q-cl-rest", text: "剩余Claude排队" },
+        ],
+        authoritative: true,
+      });
       const pendingHooks = pendingMod.createWorkspacePendingHostHooks({
         auth: {
           getState: () => ({ authEpoch: receipt.getState().authEpoch, deviceId: "dev-55", authScope: "scope-55", authenticated: true, readOnly: false }),
@@ -6238,7 +6198,7 @@ test("[LP-0555] 多面板捕获阶段焦点登记、resetTranscriptState 统一�
   const sidebarMod = await importWorkspaceModule("apps/elves-workspace/src/stores/sidebarStore.ts");
   const sessionMod = await importWorkspaceModule("apps/elves-workspace/src/stores/sessionStore.ts");
   const streamPacerStoreMod = await importWorkspaceModule("apps/elves-workspace/src/stores/streamPacerStore.ts");
-  const composerSrc = readSource(CONV_DIR, "PromptComposer.tsx");
+  const composerSrc = `${readSource(CONV_DIR, "PromptComposer.tsx")}\n${readSource(CONV_DIR, "PromptComposerControls.tsx")}`;
   const paneSrc = readSource(CONV_DIR, "ConversationPane.tsx");
   const runtimeSrc = readSource(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/runtime"), "useWorkspaceRuntime.ts");
 
@@ -6613,7 +6573,7 @@ test("[LP-0113][Suite 7][R3-BUG4] 双面板同屏双向异步提示词优化零�
   const optHelpers = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/promptOptimizationHelpers.ts");
   const optState = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/promptOptimizationState.ts");
   const sideViewSrc = readFileSync(path.join(REPO_ROOT, "apps", "elves-workspace", "src", "workspace", "reader", "SideSessionView.tsx"), "utf8");
-  const sidePartsSrc = readFileSync(path.join(REPO_ROOT, "apps", "elves-workspace", "src", "workspace", "reader", "SideSessionViewParts.tsx"), "utf8");
+  const sidePartsSrc = `${readFileSync(path.join(REPO_ROOT, "apps", "elves-workspace", "src", "workspace", "reader", "SideSessionViewParts.tsx"), "utf8")}\n${readFileSync(path.join(REPO_ROOT, "apps", "elves-workspace", "src", "workspace", "reader", "SideSessionViewHooks.tsx"), "utf8")}`;
 
   assert.equal(typeof optHelpers.canPromptOptimizationHostTakeFocus, "function", "promptOptimizationHelpers 须导出 canPromptOptimizationHostTakeFocus");
   assert.equal(typeof optState.createPanePromptOptimizationRunner, "function", "promptOptimizationState 须导出 createPanePromptOptimizationRunner");

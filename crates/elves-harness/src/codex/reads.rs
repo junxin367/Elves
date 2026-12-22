@@ -16,6 +16,167 @@ const CODEX_SIDEBAR_SEED_FILE: &str = "codex-sidebar-cache.json";
 const CODEX_SIDEBAR_SEED_MAX_ROWS: usize = 250;
 const CODEX_SIDEBAR_SEED_MAX_BYTES: u64 = 8 * 1024 * 1024;
 
+fn default_sidebar_preferences(preferences: Value) -> Value {
+    if preferences.is_object() {
+        preferences
+    } else {
+        json!({"mode":"project","chats":"updated_at","projects":"updated_at","pinned":"manual"})
+    }
+}
+
+fn append_thread_to_project(projects: &mut [Value], project_index: usize, thread: &Value) {
+    let project = &mut projects[project_index];
+    if let Some(entries) = project["threads"].as_array_mut() {
+        entries.push(thread.clone());
+    }
+    project["recencyAt"] = json!(
+        project["recencyAt"]
+            .as_u64()
+            .unwrap_or(0)
+            .max(thread["recencyAt"].as_u64().unwrap_or(0))
+    );
+}
+
+fn collect_stored_and_projected_sides(
+    projection: &super::projection::Projection,
+    stored_persistent_sides: &std::collections::BTreeMap<
+        String,
+        super::persistent_sides::PersistentSide,
+    >,
+    side_ids: &mut Vec<String>,
+    side_parents: &mut serde_json::Map<String, Value>,
+    seen_sides: &mut HashSet<String>,
+) {
+    for (id, side) in stored_persistent_sides {
+        if projection.is_deleted(id) || !seen_sides.insert(id.clone()) {
+            continue;
+        }
+        side_ids.push(id.clone());
+        side_parents.insert(id.clone(), json!(side.parent));
+    }
+    for (id, parent) in &projection.persistent_sides {
+        if projection.is_deleted(id) || !seen_sides.insert(id.clone()) {
+            continue;
+        }
+        side_ids.push(id.clone());
+        side_parents.insert(id.clone(), json!(parent));
+    }
+}
+
+struct SidebarSidesBundle {
+    side_ids: Vec<String>,
+    side_parents: serde_json::Map<String, Value>,
+    unread_sides: Vec<Value>,
+    side_attention: std::collections::HashMap<String, Value>,
+    seen_sides: HashSet<String>,
+}
+
+fn collect_sidebar_sides_bundle(
+    projection: &super::projection::Projection,
+    stored_persistent_sides: &std::collections::BTreeMap<
+        String,
+        super::persistent_sides::PersistentSide,
+    >,
+) -> anyhow::Result<SidebarSidesBundle> {
+    let mut side_ids = Vec::new();
+    let mut side_parents = serde_json::Map::new();
+    let mut unread_sides = Vec::new();
+    let mut side_attention = std::collections::HashMap::<String, Value>::new();
+    let mut seen_sides = HashSet::<String>::new();
+    collect_stored_and_projected_sides(
+        projection,
+        stored_persistent_sides,
+        &mut side_ids,
+        &mut side_parents,
+        &mut seen_sides,
+    );
+    collect_ephemeral_sides_for_sidebar(
+        projection,
+        &mut side_ids,
+        &mut side_parents,
+        &mut unread_sides,
+        &mut side_attention,
+        Some(&mut seen_sides),
+    )?;
+    Ok(SidebarSidesBundle {
+        side_ids,
+        side_parents,
+        unread_sides,
+        side_attention,
+        seen_sides,
+    })
+}
+
+struct SidebarThreadBuildContext<'a> {
+    projection: &'a super::projection::Projection,
+    projects: Option<&'a mut [Value]>,
+    thread_pins: &'a std::collections::BTreeSet<String>,
+    active_queue_threads: &'a HashSet<String>,
+    side_attention: &'a std::collections::HashMap<String, Value>,
+    seen_sides: Option<&'a HashSet<String>>,
+    ownership: Option<&'a std::collections::HashMap<String, bool>>,
+    background_tasks: Option<&'a std::collections::HashMap<String, Vec<Value>>>,
+    check_pinned_section: bool,
+}
+
+fn collect_sidebar_recent_threads(
+    rows: Vec<Value>,
+    mut ctx: SidebarThreadBuildContext<'_>,
+) -> Vec<Value> {
+    let mut recent = Vec::new();
+    for row in rows {
+        let raw_id = row["id"].as_str().unwrap_or("");
+        if let Some(seen) = ctx.seen_sides {
+            if raw_id.is_empty() || ctx.projection.is_deleted(raw_id) || seen.contains(raw_id) {
+                continue;
+            }
+        } else if ctx.projection.is_deleted(raw_id) {
+            continue;
+        }
+        let Ok(mut thread) = normalize_thread(&row) else {
+            continue;
+        };
+        let project_index = ctx
+            .projects
+            .as_deref()
+            .and_then(|projects| assigned_index(&row, projects));
+        if let Some(projects) = ctx.projects.as_deref() {
+            thread["projectId"] = project_index
+                .map(|index| projects[index]["id"].clone())
+                .unwrap_or(Value::Null);
+        } else {
+            // 后台未读查询不扫描目录，保留原生明确提供的 ID 以排除已移除项目的会话。
+            thread["projectId"] = row["projectId"].clone();
+        }
+        let pinned_by_section = ctx.check_pinned_section
+            && row["section"]["id"].as_str() == Some("01984de2-8f74-7c91-a3b2-5c5e937cf318");
+        thread["pinned"] = json!(ctx.thread_pins.contains(raw_id) || pinned_by_section);
+        thread = ctx.projection.thread(raw_id, thread);
+        let thread_id = thread["id"].as_str().unwrap_or(raw_id).to_owned();
+        if let Some(ownership) = ctx.ownership {
+            // 仅后台已核对的外部写入者显示锁；核对失败为 null，不阻断整个目录，也不当作确认释放。
+            thread["externalWriter"] = json!(ownership.get(thread_id.as_str()));
+        } else {
+            thread["externalWriter"] = Value::Null;
+        }
+        thread["hasActiveQueue"] = json!(ctx.active_queue_threads.contains(thread_id.as_str()));
+        if let Some(items) = ctx
+            .background_tasks
+            .and_then(|map| map.get(thread_id.as_str()))
+        {
+            thread["backgroundTaskItems"] = json!(items);
+        }
+        if let Some(attention) = ctx.side_attention.get(thread_id.as_str()) {
+            thread["sideThreadAttention"] = attention.clone();
+        }
+        if let (Some(projects), Some(index)) = (ctx.projects.as_deref_mut(), project_index) {
+            append_thread_to_project(projects, index, &thread);
+        }
+        recent.push(thread);
+    }
+    recent
+}
+
 #[cfg_attr(test, allow(dead_code))]
 fn persist_codex_sidebar_seed(state_dir: &std::path::Path, rows: &[Value], project_rows: &[Value]) {
     let payload = json!({
@@ -426,64 +587,34 @@ impl CodexHarness {
             )
         };
         let projection = self.projection.read().await;
-        let mut side_ids = Vec::new();
-        let mut side_parents = serde_json::Map::new();
-        let mut unread_sides = Vec::new();
-        let mut side_attention = std::collections::HashMap::<String, Value>::new();
-        let mut seen_sides = std::collections::HashSet::<String>::new();
-        for (id, side) in &stored_persistent_sides {
-            if projection.is_deleted(id) || !seen_sides.insert(id.clone()) {
-                continue;
-            }
-            side_ids.push(id.clone());
-            side_parents.insert(id.clone(), json!(side.parent));
-        }
-        for (id, parent) in &projection.persistent_sides {
-            if projection.is_deleted(id) || !seen_sides.insert(id.clone()) {
-                continue;
-            }
-            side_ids.push(id.clone());
-            side_parents.insert(id.clone(), json!(parent));
-        }
-        collect_ephemeral_sides_for_sidebar(
-            &projection,
-            &mut side_ids,
-            &mut side_parents,
-            &mut unread_sides,
-            &mut side_attention,
-            Some(&mut seen_sides),
-        )?;
-        let mut recent = Vec::new();
-        for row in rows {
-            let raw_id = row["id"].as_str().unwrap_or("");
-            if raw_id.is_empty() || projection.is_deleted(raw_id) || seen_sides.contains(raw_id) {
-                continue;
-            }
-            let Ok(mut thread) = normalize_thread(&row) else {
-                continue;
-            };
-            // 后台未读查询不扫描目录，保留原生明确提供的 ID 以排除已移除项目的会话。
-            thread["projectId"] = row["projectId"].clone();
-            thread["pinned"] = json!(thread_pins.contains(raw_id));
-            thread = projection.thread(raw_id, thread);
-            thread["externalWriter"] = Value::Null;
-            thread["hasActiveQueue"] = json!(active_queue_threads.contains(raw_id));
-            if let Some(attention) = side_attention.get(raw_id) {
-                thread["sideThreadAttention"] = attention.clone();
-            }
-            recent.push(thread);
-        }
+        let SidebarSidesBundle {
+            side_ids,
+            side_parents,
+            unread_sides,
+            side_attention,
+            seen_sides,
+        } = collect_sidebar_sides_bundle(&projection, &stored_persistent_sides)?;
+        let recent = collect_sidebar_recent_threads(
+            rows,
+            SidebarThreadBuildContext {
+                projection: &projection,
+                projects: None,
+                thread_pins: &thread_pins,
+                active_queue_threads: &active_queue_threads,
+                side_attention: &side_attention,
+                seen_sides: Some(&seen_sides),
+                ownership: None,
+                background_tasks: None,
+                check_pinned_section: false,
+            },
+        );
         drop(projection);
         let pins: Vec<_> = recent
             .iter()
             .filter(|t| t["pinned"] == true)
             .cloned()
             .collect();
-        let preferences = if preferences.is_object() {
-            preferences
-        } else {
-            json!({"mode":"project","chats":"updated_at","projects":"updated_at","pinned":"manual"})
-        };
+        let preferences = default_sidebar_preferences(preferences);
         Ok(json!({
             "ok": true,
             "nativeBridge": "harness",
@@ -620,7 +751,6 @@ impl CodexHarness {
         } else {
             std::collections::HashMap::new()
         };
-        let mut recent = Vec::new();
         let (persistent, persistent_errors) = self.persistent_sidebar_rows().await;
         // 用户要求三端会话列表统一显示已确认的后台任务终端图标：
         // 在持有 projection 锁之前批量核对当前活跃连接已加载的主会话与持久侧边运行中后台终端。
@@ -672,43 +802,20 @@ impl CodexHarness {
             &mut side_attention,
             None,
         )?;
-        for row in rows {
-            if projection.is_deleted(row["id"].as_str().unwrap_or("")) {
-                continue;
-            }
-            let Ok(mut thread) = normalize_thread(&row) else {
-                continue;
-            };
-            let project_index = assigned_index(&row, &projects);
-            thread["projectId"] = project_index
-                .map(|index| projects[index]["id"].clone())
-                .unwrap_or(Value::Null);
-            thread["pinned"] = json!(thread_pins.contains(thread["id"].as_str().unwrap_or("")));
-            thread = projection.thread(thread["id"].as_str().unwrap_or(""), thread.clone());
-            let thread_id = thread["id"].as_str().unwrap_or("").to_owned();
-            // 仅后台已核对的外部写入者显示锁；核对失败为 null，不阻断整个目录，也不当作确认释放。
-            thread["externalWriter"] = json!(ownership.get(thread_id.as_str()));
-            thread["hasActiveQueue"] = json!(active_queue_threads.contains(thread_id.as_str()));
-            if let Some(items) = background_tasks.get(thread_id.as_str()) {
-                thread["backgroundTaskItems"] = json!(items);
-            }
-            if let Some(attention) = side_attention.get(thread_id.as_str()) {
-                thread["sideThreadAttention"] = attention.clone();
-            }
-            if let Some(index) = project_index {
-                let project = &mut projects[index];
-                if let Some(entries) = project["threads"].as_array_mut() {
-                    entries.push(thread.clone());
-                }
-                project["recencyAt"] = json!(
-                    project["recencyAt"]
-                        .as_u64()
-                        .unwrap_or(0)
-                        .max(thread["recencyAt"].as_u64().unwrap_or(0))
-                );
-            }
-            recent.push(thread);
-        }
+        let recent = collect_sidebar_recent_threads(
+            rows,
+            SidebarThreadBuildContext {
+                projection: &projection,
+                projects: Some(&mut projects),
+                thread_pins: &thread_pins,
+                active_queue_threads: &active_queue_threads,
+                side_attention: &side_attention,
+                seen_sides: None,
+                ownership: Some(&ownership),
+                background_tasks: Some(&background_tasks),
+                check_pinned_section: false,
+            },
+        );
         drop(projection);
         desktop.apply_order(
             &mut projects,
@@ -729,11 +836,7 @@ impl CodexHarness {
                 .collect();
             pins.sort_by_key(|thread| positions[thread["id"].as_str().unwrap()]);
         }
-        let preferences = if preferences.is_object() {
-            preferences
-        } else {
-            json!({"mode":"project","chats":"updated_at","projects":"updated_at","pinned":"manual"})
-        };
+        let preferences = default_sidebar_preferences(preferences);
         Ok(
             json!({"ok":true,"nativeBridge":"harness","complete":complete,"projects":projects,
             "recent":recent,"pinnedThreads":pins,"pinnedThreadsComplete":pinned_threads_complete,
@@ -777,70 +880,27 @@ impl CodexHarness {
             )
         };
         let projection = self.projection.read().await;
-        let mut side_ids = Vec::new();
-        let mut side_parents = serde_json::Map::new();
-        let mut unread_sides = Vec::new();
-        let mut side_attention = std::collections::HashMap::<String, Value>::new();
-        let mut seen_sides = HashSet::<String>::new();
-        for (id, side) in &stored_persistent_sides {
-            if projection.is_deleted(id) || !seen_sides.insert(id.clone()) {
-                continue;
-            }
-            side_ids.push(id.clone());
-            side_parents.insert(id.clone(), json!(side.parent));
-        }
-        for (id, parent) in &projection.persistent_sides {
-            if projection.is_deleted(id) || !seen_sides.insert(id.clone()) {
-                continue;
-            }
-            side_ids.push(id.clone());
-            side_parents.insert(id.clone(), json!(parent));
-        }
-        collect_ephemeral_sides_for_sidebar(
-            &projection,
-            &mut side_ids,
-            &mut side_parents,
-            &mut unread_sides,
-            &mut side_attention,
-            Some(&mut seen_sides),
-        )
-        .ok()?;
-        let mut recent = Vec::new();
-        for row in rows {
-            let raw_id = row["id"].as_str().unwrap_or("");
-            if raw_id.is_empty() || projection.is_deleted(raw_id) || seen_sides.contains(raw_id) {
-                continue;
-            }
-            let Ok(mut thread) = normalize_thread(&row) else {
-                continue;
-            };
-            let project_index = assigned_index(&row, &projects);
-            thread["projectId"] = project_index
-                .map(|index| projects[index]["id"].clone())
-                .unwrap_or(Value::Null);
-            let pinned_by_section =
-                row["section"]["id"].as_str() == Some("01984de2-8f74-7c91-a3b2-5c5e937cf318");
-            thread["pinned"] = json!(thread_pins.contains(raw_id) || pinned_by_section);
-            thread = projection.thread(raw_id, thread);
-            thread["externalWriter"] = Value::Null;
-            thread["hasActiveQueue"] = json!(active_queue_threads.contains(raw_id));
-            if let Some(attention) = side_attention.get(raw_id) {
-                thread["sideThreadAttention"] = attention.clone();
-            }
-            if let Some(index) = project_index {
-                let project = &mut projects[index];
-                if let Some(entries) = project["threads"].as_array_mut() {
-                    entries.push(thread.clone());
-                }
-                project["recencyAt"] = json!(
-                    project["recencyAt"]
-                        .as_u64()
-                        .unwrap_or(0)
-                        .max(thread["recencyAt"].as_u64().unwrap_or(0))
-                );
-            }
-            recent.push(thread);
-        }
+        let SidebarSidesBundle {
+            side_ids,
+            side_parents,
+            unread_sides,
+            side_attention,
+            seen_sides,
+        } = collect_sidebar_sides_bundle(&projection, &stored_persistent_sides).ok()?;
+        let recent = collect_sidebar_recent_threads(
+            rows,
+            SidebarThreadBuildContext {
+                projection: &projection,
+                projects: Some(&mut projects),
+                thread_pins: &thread_pins,
+                active_queue_threads: &active_queue_threads,
+                side_attention: &side_attention,
+                seen_sides: Some(&seen_sides),
+                ownership: None,
+                background_tasks: None,
+                check_pinned_section: true,
+            },
+        );
         drop(projection);
         desktop.apply_order(
             &mut projects,
@@ -853,11 +913,7 @@ impl CodexHarness {
             .filter(|t| t["pinned"] == true)
             .cloned()
             .collect();
-        let preferences = if preferences.is_object() {
-            preferences
-        } else {
-            json!({"mode":"project","chats":"updated_at","projects":"updated_at","pinned":"manual"})
-        };
+        let preferences = default_sidebar_preferences(preferences);
         Some(json!({
             "ok": true,
             "nativeBridge": "harness",

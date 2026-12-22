@@ -478,6 +478,10 @@ export function createModelVisibilityPickerGlobals(instModelMod, exportName, ove
   return {
     __exports: [exportName],
     Checkbox: Symbol.for("elves.test.Checkbox"),
+    PopoverMenu: props => ({
+      type: Symbol.for("elves.test.PopoverMenu"),
+      props: { ...(props || {}), children: [props?.trigger, props?.footer] },
+    }),
     PopoverRoot: Symbol.for("elves.test.PopoverRoot"),
     PopoverTrigger: Symbol.for("elves.test.PopoverTrigger"),
     PopoverContent: Symbol.for("elves.test.PopoverContent"),
@@ -608,4 +612,50 @@ export async function loadWorkspaceTsxInNode(relPath, scope, exportNames, repoRo
   const keys = Object.keys(scope);
   const factory = new Function(...keys, `${bodyCode}\nreturn ${returnExpr};`);
   return { src, exports: factory(...keys.map(k => scope[k])) };
+}
+
+export function buildSampleSkillQueuedMessages() {
+  return {
+    codexQueued: {
+      id: "q-codex",
+      text: "> [AI] 日志\n\n$fai-ops 排查报错",
+      context: {
+        quotes: [{ id: "q1", kind: "message", text: "日志" }],
+        composerDraft: {
+          text: "排查报错",
+          skills: [{ name: "fai-ops", path: "/home/u/.codex/skills/fai-ops/SKILL.md", _offset: 0 }],
+        },
+      },
+    },
+    claudeQueued: {
+      id: "q-claude",
+      text: "/fai-ops 排查报错\n\n> [AI] 日志",
+      context: {
+        quotes: [{ id: "q1", kind: "message", text: "日志" }],
+        composerDraft: {
+          text: "排查报错",
+          skills: [{ name: "fai-ops", command: "fai-ops", backend: "claude", path: "claude-skill:fai-ops", _offset: 0 }],
+        },
+      },
+    },
+    agyQueued: {
+      id: "q-agy",
+      text: "/root-cause-analysis 定位超时\n\n> [AI] 超时栈",
+      context: {
+        quotes: [{ id: "q1", kind: "message", text: "超时栈" }],
+        composerDraft: {
+          text: "定位超时",
+          skills: [
+            {
+              name: "root-cause-analysis",
+              command: "root-cause-analysis",
+              backend: "antigravity",
+              path: "antigravity-skill:root-cause-analysis",
+              _offset: 0,
+            },
+          ],
+        },
+      },
+    },
+  };
 }

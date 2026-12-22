@@ -1806,6 +1806,29 @@ fn build_preview(quote: &QuotedReferenceInput) -> String {
     sanitize_single_line(&quote.text, MAX_PREVIEW_CHARS)
 }
 
+fn format_first_quote_title_source(
+    kind: &str,
+    label: &str,
+    path: Option<&str>,
+    text: &str,
+) -> String {
+    if kind == "workspaceFile" {
+        return label.to_owned();
+    }
+    let snippet = sanitize_single_line(text, 80);
+    if !snippet.is_empty() {
+        if let Some(path) = path {
+            let base = Path::new(path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(path);
+            return format!("{base} {snippet}");
+        }
+        return snippet;
+    }
+    label.to_owned()
+}
+
 /// 生成供会话默认标题（侧边 15 字 / Claude 30 字 / AGY 36 字）使用的纯净文本：
 /// 纯提问非空时直接返回纯提问；仅引用无提问（方案 B）时回退取首条引用摘要，避免首行 `> [AI]` 污染标题。
 pub(crate) fn default_title_source(pure_prompt: &str, quotes: &[QuotedReferenceInput]) -> String {
@@ -1816,21 +1839,8 @@ pub(crate) fn default_title_source(pure_prompt: &str, quotes: &[QuotedReferenceI
     let Some(first) = quotes.first() else {
         return String::new();
     };
-    if first.kind == "workspaceFile" {
-        return resolve_display_label(first);
-    }
-    let snippet = sanitize_single_line(&first.text, 80);
-    if !snippet.is_empty() {
-        if let Some(path) = first.path.as_deref() {
-            let base = Path::new(path)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(path);
-            return format!("{base} {snippet}");
-        }
-        return snippet;
-    }
-    resolve_display_label(first)
+    let label = resolve_display_label(first);
+    format_first_quote_title_source(&first.kind, &label, first.path.as_deref(), &first.text)
 }
 
 /// 生成供 AI 自动命名使用的文本：纯提问置于最前（避免被 `FIRST_INPUT_CHARS = 2000` 截断），
@@ -1863,21 +1873,12 @@ fn naming_prompt_from_summaries(pure_prompt: &str, summaries: &[QuoteSummary]) -
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(first.path.as_deref().unwrap_or("引用内容"));
-        if first.kind == "workspaceFile" {
-            return label.to_owned();
-        }
-        let snippet = sanitize_single_line(&first.preview, 80);
-        if !snippet.is_empty() {
-            if let Some(path) = first.path.as_deref() {
-                let base = Path::new(path)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or(path);
-                return format!("{base} {snippet}");
-            }
-            return snippet;
-        }
-        return label.to_owned();
+        return format_first_quote_title_source(
+            &first.kind,
+            label,
+            first.path.as_deref(),
+            &first.preview,
+        );
     }
     let labels: Vec<String> = summaries
         .iter()
@@ -2598,12 +2599,7 @@ fn normalize_inline_absolute_mention_path(raw: &str) -> Option<String> {
     {
         return None;
     }
-    let bytes = unified.as_bytes();
-    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/' {
-        let rest = &unified[3..];
-        if rest.contains(':') {
-            return None;
-        }
+    let collect_safe_abs_segments = |rest: &str| -> Option<String> {
         let mut parts = Vec::new();
         for seg in rest.split('/') {
             if seg.is_empty() || seg == "." {
@@ -2614,13 +2610,16 @@ fn normalize_inline_absolute_mention_path(raw: &str) -> Option<String> {
             }
             parts.push(seg);
         }
-        return (!parts.is_empty()).then(|| {
-            format!(
-                "{}:/{}",
-                (bytes[0] as char).to_ascii_uppercase(),
-                parts.join("/")
-            )
-        });
+        (!parts.is_empty()).then(|| parts.join("/"))
+    };
+    let bytes = unified.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/' {
+        let rest = &unified[3..];
+        if rest.contains(':') {
+            return None;
+        }
+        return collect_safe_abs_segments(rest)
+            .map(|joined| format!("{}:/{joined}", (bytes[0] as char).to_ascii_uppercase()));
     }
     let wsl_unc = if lower.starts_with("//wsl.localhost/") {
         Some(("wsl.localhost", &unified["//wsl.localhost/".len()..]))
@@ -2641,30 +2640,10 @@ fn normalize_inline_absolute_mention_path(raw: &str) -> Option<String> {
         {
             return None;
         }
-        let mut parts = Vec::new();
-        for seg in tail.split('/') {
-            if seg.is_empty() || seg == "." {
-                continue;
-            }
-            if seg == ".." || seg.eq_ignore_ascii_case(".git") || seg.ends_with([' ', '.']) {
-                return None;
-            }
-            parts.push(seg);
-        }
-        return (!parts.is_empty()).then(|| format!("//{host}/{distro}/{}", parts.join("/")));
+        return collect_safe_abs_segments(tail).map(|joined| format!("//{host}/{distro}/{joined}"));
     }
     if unified.starts_with('/') && !unified.starts_with("//") && !unified.contains(':') {
-        let mut parts = Vec::new();
-        for seg in unified[1..].split('/') {
-            if seg.is_empty() || seg == "." {
-                continue;
-            }
-            if seg == ".." || seg.eq_ignore_ascii_case(".git") || seg.ends_with([' ', '.']) {
-                return None;
-            }
-            parts.push(seg);
-        }
-        return (!parts.is_empty()).then(|| format!("/{}", parts.join("/")));
+        return collect_safe_abs_segments(&unified[1..]).map(|joined| format!("/{joined}"));
     }
     None
 }
@@ -2712,6 +2691,29 @@ pub(crate) fn sanitize_top_quotes_for_draft(quotes: &[QuotedReferenceInput]) -> 
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    fn sample_workspace_file_quote(id: &str, path: &str) -> QuotedReferenceInput {
+        QuotedReferenceInput {
+            id: id.into(),
+            kind: "workspaceFile".into(),
+            role: None,
+            label: None,
+            source_message_id: None,
+            source_thread_id: None,
+            source_project_id: None,
+            path: Some(path.into()),
+            line_start: None,
+            line_end: None,
+            language: None,
+            section: None,
+            repository: None,
+            location: None,
+            file_kind: Some("file".into()),
+            placement: None,
+            prompt_range: None,
+            text: String::new(),
+        }
+    }
 
     fn sample_message_quote(text: &str) -> QuotedReferenceInput {
         QuotedReferenceInput {
@@ -3056,26 +3058,10 @@ mod tests {
         // 空正文仅引用 workspaceFile
         let ws_only = assemble_message(
             "",
-            vec![QuotedReferenceInput {
-                id: "q-ws".into(),
-                kind: "workspaceFile".into(),
-                role: None,
-                label: None,
-                source_message_id: None,
-                source_thread_id: None,
-                source_project_id: None,
-                path: Some("crates/elves-harness/src/lib.rs".into()),
-                line_start: None,
-                line_end: None,
-                language: None,
-                section: None,
-                repository: None,
-                location: None,
-                file_kind: Some("file".into()),
-                placement: None,
-                prompt_range: None,
-                text: String::new(),
-            }],
+            vec![sample_workspace_file_quote(
+                "q-ws",
+                "crates/elves-harness/src/lib.rs",
+            )],
             None,
         )
         .unwrap();
@@ -3224,26 +3210,7 @@ mod tests {
             "帮我修复登录超时重连 bug",
             vec![
                 sample_message_quote(&"长输出日志".repeat(600)),
-                QuotedReferenceInput {
-                    id: "q-ws-link".into(),
-                    kind: "workspaceFile".into(),
-                    role: None,
-                    label: None,
-                    source_message_id: None,
-                    source_thread_id: None,
-                    source_project_id: None,
-                    path: Some("src/alias.rs".into()),
-                    line_start: None,
-                    line_end: None,
-                    language: None,
-                    section: None,
-                    repository: None,
-                    location: None,
-                    file_kind: Some("file".into()),
-                    placement: None,
-                    prompt_range: None,
-                    text: String::new(),
-                },
+                sample_workspace_file_quote("q-ws-link", "src/alias.rs"),
             ],
             Some("cid-r3".into()),
         )

@@ -8,28 +8,19 @@ import { ComposerAutocompleteMenu } from "./ComposerAutocompleteMenu";
 import { shouldResetSlashSuppressionForOptimization } from "./ComposerBanners";
 import { ComposerBlockedFallback, ComposerEditorSurface, ComposerTopBanners } from "./ComposerBodyParts";
 import { ComposerChipsBar } from "./ComposerChipsBar";
-import { ComposerFooterBar, ContextUsageRingButton } from "./ComposerFooterBar";
-import { ComposerAddMenuButton, ComposerHoverTooltip, ComposerModelEffortMenu } from "./ComposerToolbarMenus";
+import { ComposerFooterBar } from "./ComposerFooterBar";
 import {
   ComposerHiddenFileInput,
-  ComposerSendButtonIcon,
-  ComposerToolbarFastToggle,
-  ComposerToolbarLeadingControls,
-  ComposerToolbarOptimizationControl,
-  type ComposerToolbarRowProps,
+  ComposerToolbarRow,
   PromptComposerOverlays,
-  buildComposerAddMenuBaseProps,
   buildComposerFormSurfaceProps,
-  buildComposerModelMenuBaseProps,
   buildComposerToolbarRowProps,
 } from "./PromptComposerControls";
 import { usePromptComposerEditorRuntime, usePromptComposerSubmitAction, usePromptComposerViewState } from "./PromptComposerParts";
-import { COMPOSER_SEND_BUTTON_SIZE_PX } from "./conversationModel";
 import type { PromptComposerSendControls } from "./promptComposerGuards";
 import {
   type ComposerApprovalFocusPromptLike,
   type PromptComposerExtendedProps,
-  buildPromptComposerAddMenuGuardSnapshot,
   createWrappedProjectChangeHandler,
   handleComposerFileMentionChipOpen,
   handleComposerFormFocusIn,
@@ -95,155 +86,6 @@ export type {
   PromptEditorMountOptions,
   PromptSubmitPayload,
 } from "./promptComposerTypes";
-
-/**
- * 底部工具栏（C-10 + C-13 + C-14，严格分区）：
- * `[LEFT: addBtn(30px圆), permissionsBtn]` — `flex-1` — `[RIGHT: optimizeBtn, contextInfoBtn, fastBtn, modelBtn, sendWrap]`
- */
-function ComposerToolbarRow(toolbar: ComposerToolbarRowProps) {
-  const {
-    props,
-    viewModel,
-    sendControls,
-    goalSupported,
-    localFilesDisabled,
-    isDisabled,
-    sending,
-    showStopButton,
-    compactForDock,
-    mobileScrollCollapsed,
-    onSubmitCurrent,
-    onSendButtonPointerDown,
-    onCloseAutocompleteMenus,
-    selectedThreadId,
-    threadMeta,
-    permissionsSaving,
-    fastSaving,
-    onUndoPromptOptimization,
-  } = toolbar;
-  const { backend, capabilities, tokenUsage = null, contextWindowInfo = null } = props;
-  const addMenuGuardSnapshot = buildPromptComposerAddMenuGuardSnapshot(props, {
-    selectedThreadId,
-    threadMeta,
-    goalSupported,
-    sending,
-    queuedEditState: sendControls.queuedEditState,
-    permissionsSaving,
-    fastSaving,
-  });
-  const addMenuBaseProps = buildComposerAddMenuBaseProps(toolbar, addMenuGuardSnapshot);
-  const modelMenuBaseProps = buildComposerModelMenuBaseProps(toolbar);
-
-  const isSteerAction = viewModel.sendIconKind === "steer";
-  // 用户要求（composer-view-model.js:769）：发送中采用 16px 星轨彗星（sessionActive），可引导态采用 steer 图标，停止态采用 stop，常规采用 arrowUp
-  // 按 6072e9be6 恢复（LP-0481 / LP-0064）：主按钮 aria-label 与 title 统一由 deriveComposerSnapshot 推导，发送禁用/取回 starting/非当前编辑态由 resolvePromptComposerSendControls 收口。
-  const primaryButtonAction = sendControls.primaryButtonAction;
-  const baseActionLabel = viewModel.sendAriaLabel;
-  const primaryButtonTitle = sendControls.sendTitleOverride || viewModel.sendTitle;
-
-  return (
-    <div
-      className={cn(
-        // 按 v0.1.3 基线还原手机分支（UIP-0195 连带，baseline-src style.css:1247 & composer.js:79）：<=760px 滚动折叠输入区时同步将工具栏 margin-top 归零（常态 6px / 审批紧凑态 4px）。
-        "composer-toolbar flex flex-nowrap items-center justify-between gap-3 max-[760px]:-ml-[7px] max-[760px]:gap-1.5",
-        compactForDock ? "mt-[4px]" : "mt-[6px]",
-        mobileScrollCollapsed && "max-[760px]:mt-[var(--composer-toolbar-gap,0px)]",
-      )}
-    >
-      <div className="composer-controls flex min-w-0 flex-1 flex-nowrap items-center gap-2 overflow-hidden max-[760px]:gap-0">
-        {/* LEFT: addBtn(30px圆) + permissionsBtn */}
-        {/* 按 6072e9be6 恢复（LP-0532 / LP-0126）：打开「+」菜单前刷新 Antigravity 命令/Skill 目录并互斥关闭当前 Slash/@ 补全浮层；拆分 localFilesSupported（隐藏）与 localFilesDisabled（旧服务禁用）。 */}
-        <ComposerAddMenuButton {...addMenuBaseProps} localFilesDisabled={localFilesDisabled} onCloseAutocompleteMenus={onCloseAutocompleteMenus} />
-
-        <ComposerToolbarLeadingControls
-          props={props}
-          isDisabled={isDisabled}
-          sending={sending}
-          selectedThreadId={selectedThreadId}
-          threadMeta={threadMeta}
-          permissionsSaving={permissionsSaving}
-        />
-
-        {/* 中间弹性留白，严格把右侧功能群组贴靠发送按钮 */}
-        <div className="min-w-0 flex-1" aria-hidden="true" />
-
-        {/* RIGHT: optimizeBtn, contextInfoBtn, fastBtn, modelBtn */}
-        <ComposerToolbarOptimizationControl props={props} isDisabled={isDisabled} onUndoPromptOptimization={onUndoPromptOptimization} />
-        <ContextUsageRingButton contextWindowInfo={contextWindowInfo} tokenUsage={tokenUsage} />
-        <ComposerToolbarFastToggle props={props} isDisabled={isDisabled} />
-
-        {/* W-17：合并模型 + 思考深度复合弹层，宽度采用 menuWidth="model"（250px～350px 自适应） */}
-        {/* 按 6072e9be6 恢复（LP-0482 / LP-0527 / LP-0348 / LP-0555）：旧位置 assets/harness/features/composer/session-menu-controller.js:542-547 & conversation-pane.js:2574；模型按钮透传当前面板 backend={backend} 以区分 Claude 别名匹配与 Codex/AGY 解析，在目录加载中、失败或空列表时保持可见，禁用态按 resolveModelButtonDisabled 独立计算，硬离线自动收起菜单，选后恢复编辑器焦点 */}
-        {capabilities.canSwitchModel ? <ComposerModelEffortMenu backend={backend} {...modelMenuBaseProps} /> : null}
-      </div>
-
-      {/* RIGHT END: sendWrap（上方悬浮 .composer-send-status + 28×28px 圆形发送/引导/停止按钮） */}
-      <div
-        className="composer-send relative flex shrink-0 flex-nowrap items-center"
-        onPointerDownCapture={() => {
-          // 用户要求增加日志：disabled 原生 button 不触发 click，在容器 pointerdown 捕获阶段记下禁用态点击原因（严禁记正文）。
-          if (!sendControls.sendDisabled || showStopButton) return;
-          reportComposerSendEventBlocked(props, {
-            stage: "toolbar_click",
-            reasonCode: sendControls.blockedBy || "send_disabled",
-            blockedBy: sendControls.blockedBy,
-            threadId: selectedThreadId,
-            sending,
-            disabled: isDisabled,
-          });
-        }}
-      >
-        <span
-          role="status"
-          aria-live="polite"
-          className="composer-send-status pointer-events-none absolute bottom-[calc(100%+6px)] left-1/2 z-[1] -translate-x-1/2 text-[0.78571rem] whitespace-nowrap text-muted empty:hidden"
-        >
-          {sendControls.effectiveSendStatusText}
-        </span>
-
-        {/*
-         * 用户明确要求（T-D8，同步核对原 tokens.css:118 与 conversation.css:447-458,605）：
-         * 外观自定义“按钮颜色”仅作用普通主操作按钮；输入区发送/停止按钮始终保留原中性色
-         * `bg-primary-bg text-primary-fg`（悬停 `--primary-hover` / 按下 `--primary-active`），
-         * 不受 `--button-bg`/`--button-text` 影响，停止态亦采用同一中性色底色与图标。
-         * 用户特定要求（C-14 / T-D2）：发送/停止按钮固定 28×28px 圆形（w-7 h-7 rounded-full），
-         * 图标 18px strokeWidth=1.8（发送中态 16px 星轨彗星 Spinner，保持 opacity-100 cursor-wait）。
-         */}
-        <ComposerHoverTooltip content={primaryButtonTitle} className="shrink-0">
-          <button
-            type="button"
-            data-role="composer-send-button"
-            data-action={primaryButtonAction}
-            data-queued-edit-state={sendControls.queuedEditState || undefined}
-            aria-label={baseActionLabel}
-            title={primaryButtonTitle}
-            disabled={sendControls.sendDisabled}
-            onPointerDown={onSendButtonPointerDown}
-            onClick={() => {
-              if (showStopButton) props.onStop?.();
-              else onSubmitCurrent();
-            }}
-            style={{ width: `${COMPOSER_SEND_BUTTON_SIZE_PX}px`, height: `${COMPOSER_SEND_BUTTON_SIZE_PX}px` }}
-            className={cn(
-              // 按 v0.1.3 基线还原（UIP-0193 / UIP-0194，baseline-src style.css:513,997,1446,1886）：发送主按钮 font-size 22px / line-height 1（计算值 22px），移除 Tailwind transition 覆写以沿用全局 button 0.15s ease（background-color, border-color, opacity）过渡（桌面与手机共用）。
-              "send-button inline-grid h-7 w-7 shrink-0 cursor-pointer place-items-center rounded-full border-0 p-0 text-[22px] leading-none",
-              // 用户要求（2026-12-21）：去除发送/停止圆形按钮 hover 变色，仅保留光标及按下态 --primary-active；仍严禁使用自定义按钮色。
-              "bg-primary-bg text-primary-fg active:enabled:bg-primary-active",
-              "focus-visible:outline focus-visible:outline-1 focus-visible:outline-focus-ring focus-visible:outline-offset-2",
-              "[:root[data-input-modality=pointer]_&]:focus-visible:outline-none",
-              "select-none [-webkit-user-select:none]",
-              sendControls.showSendingSpinner
-                ? "cursor-wait opacity-100 disabled:cursor-wait disabled:opacity-100"
-                : "disabled:cursor-not-allowed disabled:opacity-45",
-            )}
-          >
-            <ComposerSendButtonIcon sendControls={sendControls} showStopButton={showStopButton} isSteerAction={isSteerAction} />
-          </button>
-        </ComposerHoverTooltip>
-      </div>
-    </div>
-  );
-}
 
 /** 绑定 ProseMirror 宿主上下文、粘贴拦截、行内芯片点击、ARIA 同步、placeholder 就地更新与新建项目刷新事件 */
 function usePromptComposerHostEffects(params: {

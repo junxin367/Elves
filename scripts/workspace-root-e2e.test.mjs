@@ -9,6 +9,7 @@ import { CdpClient } from "./harness-browser-cdp.mjs";
 import { findHeadlessBrowserExecutable, launchHeadlessBrowserProcess } from "./harness-browser-launcher.mjs";
 import { harnessResourceContentTypes } from "./harness-resources.mjs";
 import { buildInstanceSettingsRecord } from "./parity/fixtures/parity-fixtures.mjs";
+import { attachWebSocketConnection as attachSimpleWs, readJsonBody } from "./parity/mock-harness-server.mjs";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 const HARNESS_ROOT = path.join(REPO_ROOT, "assets", "harness");
@@ -18,97 +19,9 @@ const VALID_ACCESS_KEY = "Elves-E2E-Secret-Key-2026!";
 
 const ONE_PIXEL_PNG_DATA_URL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=";
 
-function encodeWsFrame(opcode, payloadBuf) {
-  const payload = Buffer.isBuffer(payloadBuf) ? payloadBuf : Buffer.from(String(payloadBuf), "utf8");
-  const len = payload.length;
-  let header;
-  if (len < 126) {
-    header = Buffer.from([0x80 | opcode, len]);
-  } else if (len < 65536) {
-    header = Buffer.alloc(4);
-    header[0] = 0x80 | opcode;
-    header[1] = 126;
-    header.writeUInt16BE(len, 2);
-  } else {
-    header = Buffer.alloc(10);
-    header[0] = 0x80 | opcode;
-    header[1] = 127;
-    header.writeBigUInt64BE(BigInt(len), 2);
-  }
-  return Buffer.concat([header, payload]);
-}
-
-function attachSimpleWs(socket, head, { onMessage, onClose }) {
-  let buffer = Buffer.isBuffer(head) && head.length ? Buffer.from(head) : Buffer.alloc(0);
-  const sendText = text => {
-    if (!socket.destroyed) socket.write(encodeWsFrame(0x1, Buffer.from(text, "utf8")));
-  };
-  socket.on("data", chunk => {
-    buffer = Buffer.concat([buffer, chunk]);
-    while (buffer.length >= 2) {
-      const first = buffer[0];
-      const second = buffer[1];
-      const opcode = first & 0x0f;
-      const masked = (second & 0x80) !== 0;
-      let payloadLen = second & 0x7f;
-      let offset = 2;
-      if (payloadLen === 126) {
-        if (buffer.length < 4) return;
-        payloadLen = buffer.readUInt16BE(2);
-        offset = 4;
-      } else if (payloadLen === 127) {
-        if (buffer.length < 10) return;
-        payloadLen = Number(buffer.readBigUInt64BE(2));
-        offset = 10;
-      }
-      const maskLen = masked ? 4 : 0;
-      if (buffer.length < offset + maskLen + payloadLen) return;
-      const maskKey = masked ? buffer.subarray(offset, offset + 4) : null;
-      offset += maskLen;
-      const data = Buffer.from(buffer.subarray(offset, offset + payloadLen));
-      buffer = buffer.subarray(offset + payloadLen);
-      if (maskKey) {
-        for (let i = 0; i < data.length; i++) data[i] ^= maskKey[i % 4];
-      }
-      if (opcode === 0x8) {
-        try {
-          socket.write(encodeWsFrame(0x8, Buffer.alloc(0)));
-        } catch {}
-        socket.end();
-        return;
-      }
-      if (opcode === 0x9) {
-        socket.write(encodeWsFrame(0x0a, data));
-        continue;
-      }
-      if (opcode === 0x1) onMessage?.(data.toString("utf8"), sendText);
-    }
-  });
-  socket.on("close", () => onClose?.());
-  socket.on("error", () => onClose?.());
-  return { sendText, close: () => socket.destroy() };
-}
-
 function resolveMime(relPath) {
   const ext = path.extname(relPath).toLowerCase();
   return harnessResourceContentTypes[ext] || "application/octet-stream";
-}
-
-function readJsonBody(req) {
-  return new Promise(resolve => {
-    let raw = "";
-    req.setEncoding("utf8");
-    req.on("data", chunk => {
-      raw += chunk;
-    });
-    req.on("end", () => {
-      try {
-        resolve(raw ? JSON.parse(raw) : {});
-      } catch {
-        resolve({});
-      }
-    });
-  });
 }
 
 function buildStrictCsp(port, { desktop = true } = {}) {

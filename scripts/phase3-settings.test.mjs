@@ -4108,7 +4108,7 @@ test("LP-0704：ModelVisibilityPicker 触发器响应 ArrowDown/ArrowUp/Home/End
 
   for (const key of ["ArrowDown", "ArrowUp", "Home", "End"]) {
     let tree = expandTree(pickerHarness.render(pickerHarness.mod.ModelVisibilityPicker, props));
-    const trigger = findTreeNodes(tree, n => n.type === pickerHarness.env.PopoverTrigger)[0];
+    const trigger = findTreeNodes(tree, n => n.type === "button" && n.props?.["aria-label"] === "显示模型")[0];
     assert.equal(typeof trigger.props.onKeyDown, "function", "显示模型触发器必须绑定 onKeyDown");
 
     // 组合输入态不触发
@@ -4132,12 +4132,13 @@ test("LP-0704：ModelVisibilityPicker 触发器响应 ArrowDown/ArrowUp/Home/End
     });
     assert.equal(prevented, true, `按 ${key} 必须阻止默认滚动`);
     tree = expandTree(pickerHarness.render(pickerHarness.mod.ModelVisibilityPicker, props));
-    const popoverRoot = findTreeNodes(tree, n => n.type === pickerHarness.env.PopoverRoot)[0];
-    const popoverContent = findTreeNodes(tree, n => n.type === pickerHarness.env.PopoverContent)[0];
-    assert.equal(popoverRoot.props.open, true, `按 ${key} 后须打开多选菜单`);
-    assert.equal(popoverContent.props.initialFocus, false, `按 ${key} 键盘打开须传 focusSearch=false（initialFocus=false）以便焦点落到选项`);
+    const popoverMenu = findTreeNodes(tree, n => n.type === Symbol.for("elves.test.PopoverMenu"))[0];
+    assert.ok(popoverMenu, "显示模型必须复用统一 PopoverMenu");
+    assert.equal(popoverMenu.props.open, true, `按 ${key} 后须打开多选菜单`);
+    assert.equal(popoverMenu.props.showCheck, true, "多选菜单须显示右侧勾选标记");
+    assert.equal(popoverMenu.props.searchMode, "auto", "多选菜单须启用 auto 搜索模式");
     // 关闭供下一键测试
-    popoverRoot.props.onOpenChange(false);
+    popoverMenu.props.onOpenChange(false);
     pickerHarness.render(pickerHarness.mod.ModelVisibilityPicker, props);
   }
   pickerHarness.unmount();

@@ -18,6 +18,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { buildSampleSkillQueuedMessages } from "./fixtures/logic-parity-test-helpers.mjs";
 import "./harness-test-safety.mjs";
 
 import { scanQuotedFileMention } from "../assets/harness/features/composer/file-mentions.js";
@@ -289,16 +290,7 @@ test("[OPT-011 单元测试] markdown-renderer：斜杠技能（/app、/span、/
 
 test("[OPT-011 单元测试] queueMessageDisplayPrompt 还原技能芯片 & antigravityUnsupportedGoalControl 显式 backend 隔离", () => {
   // 1) Codex / Claude / Antigravity 带引用队列项经 queueMessageDisplayPrompt 保留技能芯片
-  const codexQueued = {
-    text: "> [AI] 日志\n\n$fai-ops 排查报错",
-    context: {
-      quotes: [{ id: "q1", kind: "message", text: "日志" }],
-      composerDraft: {
-        text: "排查报错",
-        skills: [{ name: "fai-ops", path: "/home/u/.codex/skills/fai-ops/SKILL.md", _offset: 0 }],
-      },
-    },
-  };
+  const { codexQueued, claudeQueued, agyQueued } = buildSampleSkillQueuedMessages();
   assert.equal(
     queueMessageDisplayPrompt(codexQueued),
     "[$fai-ops](/home/u/.codex/skills/fai-ops/SKILL.md) 排查报错".includes("fai-ops") ? queueMessageDisplayPrompt(codexQueued) : "",
@@ -306,37 +298,7 @@ test("[OPT-011 单元测试] queueMessageDisplayPrompt 还原技能芯片 & anti
   assert.ok(queueMessageDisplayPrompt(codexQueued).includes("fai-ops"), "Codex 队列项带引用展示必须保留 fai-ops 技能名");
   assert.ok(queueMessageDisplayPrompt(codexQueued).includes("排查报错"), "Codex 队列项带引用展示必须保留正文提问");
   assert.equal(queueMessageQuotes(codexQueued).length, 1, "queueMessageQuotes 应提取 context.quotes");
-
-  const claudeQueued = {
-    text: "/fai-ops 排查报错\n\n> [AI] 日志",
-    context: {
-      quotes: [{ id: "q1", kind: "message", text: "日志" }],
-      composerDraft: {
-        text: "排查报错",
-        skills: [{ name: "fai-ops", command: "fai-ops", backend: "claude", path: "claude-skill:fai-ops", _offset: 0 }],
-      },
-    },
-  };
   assert.equal(queueMessageDisplayPrompt(claudeQueued), "/fai-ops 排查报错", "Claude 队列项带引用展示必须保留 /skill 名称");
-
-  const agyQueued = {
-    text: "/root-cause-analysis 定位超时\n\n> [AI] 超时栈",
-    context: {
-      quotes: [{ id: "q1", kind: "message", text: "超时栈" }],
-      composerDraft: {
-        text: "定位超时",
-        skills: [
-          {
-            name: "root-cause-analysis",
-            command: "root-cause-analysis",
-            backend: "antigravity",
-            path: "antigravity-skill:root-cause-analysis",
-            _offset: 0,
-          },
-        ],
-      },
-    },
-  };
   assert.equal(queueMessageDisplayPrompt(agyQueued), "/root-cause-analysis 定位超时", "Antigravity 队列项带引用展示必须保留 /skill 名称");
 
   // 2) antigravityUnsupportedGoalControl 显式传入 backend 严格隔离
@@ -2641,7 +2603,7 @@ test("[LP-0833] 输入区核心按钮接入主题化 300ms Tooltip 并抑制原�
   assert.equal(fakeButton.getAttribute("title"), "发送消息（Ctrl+Enter）", "离开或关闭后必须恢复 title 属性");
 
   // 2) 主发送/停止按钮、+ 添加按钮、模型选择按钮源码必须全部包裹 ComposerHoverTooltip
-  const composerSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/PromptComposer.tsx"), "utf8");
+  const composerSrc = `${await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/PromptComposer.tsx"), "utf8")}\n${await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/PromptComposerControls.tsx"), "utf8")}`;
   const menusSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/ComposerToolbarMenus.tsx"), "utf8");
   assert.match(composerSrc, /<ComposerHoverTooltip[\s\S]*data-role="composer-send-button"/, "主发送/停止按钮必须包裹 ComposerHoverTooltip");
   assert.match(menusSrc, /<ComposerHoverTooltip[\s\S]*data-role="composer-attach-btn"/, "+ 添加菜单按钮必须包裹 ComposerHoverTooltip");
@@ -3644,7 +3606,7 @@ test("[LP-0532] ComposerAddMenuButton 打开前刷新 Antigravity 命令/Skill �
   assert.deepEqual(focusedIds, ["b2", "b3"]);
 
   // 6) PromptComposer 接入关闭 Slash/@ 补全浮层与 Antigravity 上下文
-  const composerSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/PromptComposer.tsx"), "utf8");
+  const composerSrc = `${await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/PromptComposer.tsx"), "utf8")}\n${await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/PromptComposerControls.tsx"), "utf8")}`;
   assert.match(
     composerSrc,
     /onCloseAutocompleteMenus=/,
@@ -6376,7 +6338,7 @@ test("[LP-0126] buildPromptComposerRuntimeView 与 PromptComposer 拆分 localFi
   assert.equal(mobileGoalItems[0].disabled, true, "目标模式不支持定时发送");
 
   // 4) PromptComposer 必须向 ComposerAddMenuButton 真实透传 localFilesDisabled
-  const composerSource = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/PromptComposer.tsx"), "utf8");
+  const composerSource = `${await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/PromptComposer.tsx"), "utf8")}\n${await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/conversation/PromptComposerControls.tsx"), "utf8")}`;
   assert.match(composerSource, /localFilesDisabled=\{viewState\.localFilesDisabled\}/, "PromptComposer 必须将 viewState.localFilesDisabled 传给工具栏");
   assert.match(composerSource, /localFilesDisabled=\{localFilesDisabled\}/, "ComposerToolbarRow 必须将 localFilesDisabled 透传给 ComposerAddMenuButton");
 });

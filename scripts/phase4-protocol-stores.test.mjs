@@ -11218,6 +11218,42 @@ function resetSweepSessionStore() {
   return sessionStoreMod.useSessionStore;
 }
 
+function createDeferredReadConversationHarness({ threadId, deviceId, scope, readCache, ssrConvCtrlMod, sidebarStoreMod }) {
+  const liveStore = createThreadLiveStore();
+  const receiptStore = createReceiptStore();
+  const sessionStore = resetSweepSessionStore();
+  const sidebarStore = sidebarStoreMod.createSidebarStore();
+  sessionStore.setState({ selectedThreadId: threadId, deviceId, authScope: scope, transportConnected: true });
+  const deferredReads = [];
+  const callJson = async (url, init) => {
+    const body = init?.body ?? init ?? {};
+    if (url === "/api/read/thread") {
+      return await new Promise(resolve => deferredReads.push({ threadId: body.threadId, resolve }));
+    }
+    if (url === "/api/read/history") {
+      return { ok: true, threadId: body.threadId, data: [], nextCursor: null };
+    }
+    return { ok: true };
+  };
+  const conv = ssrConvCtrlMod.createConversationController({
+    paneKind: "main",
+    initialThreadId: threadId,
+    threadLiveStore: liveStore,
+    receiptStore,
+    sessionStore,
+    sidebarStore,
+    readCache,
+    transport: {
+      requestJson: callJson,
+      randomId: () => `id-${Math.random().toString(36).slice(2, 8)}`,
+      getAuthScope: () => scope,
+      getAuthEpoch: () => 1,
+      getDeviceId: () => deviceId,
+    },
+  });
+  return { liveStore, receiptStore, sessionStore, sidebarStore, deferredReads, conv };
+}
+
 test("[LP-0097][sweep] ConversationMessageRow 活动组内错误条目透传 entry.errorPayload 渲染紧凑无边框 ActivityErrorRow", async () => {
   const server = await getSweepSsrServer();
   const rowMod = await server.ssrLoadModule("/src/workspace/conversation/ConversationMessageRow.tsx");
@@ -11294,19 +11330,25 @@ test("[LP-0093][sweep] WorkspaceRootApp 历史已回退发送失败经单源 res
     "WorkspaceRootApp 必须单源调用 composerController.resolveRevertedEditComposerBackfill 而非重复实现",
   );
 
-  let cleared = 0;
-  let focused = 0;
-  let forcedThread = "";
-  let restoredDraft = null;
-  const notices = [];
-  await rootMod.executeMainMessageEditSubmit({
+  const makeRevertedEditArgs = ({
+    text,
+    receiptId,
+    clientUserMessageId,
+    error,
+    draftText,
+    applyRestoredDraft,
+    focusPromptEditor,
+    forceSelectThread,
+    onClearEdit,
+    onNotice,
+  }) => ({
     validationInput: {
       threadId: "claude-reverted-fail",
       selectedThreadId: "claude-reverted-fail",
       turnId: "last-turn",
       messageId: "user-last",
       backend: "claude",
-      text: "回退后待重试的新问题",
+      text,
       originalText: "旧问题",
       quotes: [],
       inlineQuotes: [],
@@ -11327,22 +11369,20 @@ test("[LP-0093][sweep] WorkspaceRootApp 历史已回退发送失败经单源 res
     },
     submitMessageEdit: async () => ({
       status: "failed",
-      receiptId: "rcpt-93",
-      clientUserMessageId: "cid-93",
+      receiptId,
+      clientUserMessageId,
       revertedBeforeFail: true,
-      error: "历史已回退，修改后的消息未发送，可直接重新发送",
+      error,
     }),
     clearUnread: () => {},
     reloadThread: async () => {},
-    forceSelectThread: async tid => {
-      forcedThread = tid;
-    },
+    forceSelectThread: forceSelectThread ?? (async () => {}),
     loadSidebar: async () => {},
     isStillSameSelection: () => true,
     isStillSameScope: () => true,
     isStillEditingThis: () => true,
     getCurrentDraft: () => ({
-      text: "",
+      text: draftText,
       skills: [],
       fileMentions: [],
       inlineQuotes: [],
@@ -11351,21 +11391,43 @@ test("[LP-0093][sweep] WorkspaceRootApp 历史已回退发送失败经单源 res
       goalMode: false,
       scheduledAtMs: null,
     }),
-    applyRestoredDraft: draft => {
-      restoredDraft = draft;
-    },
-    focusPromptEditor: () => {
-      focused += 1;
-    },
+    applyRestoredDraft,
+    focusPromptEditor: focusPromptEditor ?? (() => {}),
     onStartSubmitting: () => {},
-    onClearEdit: () => {
-      cleared += 1;
-    },
+    onClearEdit: onClearEdit ?? (() => {}),
     onEditError: () => {},
     onEditOnboarding: () => {},
-    onNotice: (msg, isErr) => notices.push({ msg, isErr }),
+    onNotice: onNotice ?? (() => {}),
     onFinishSubmitting: () => {},
   });
+
+  let cleared = 0;
+  let focused = 0;
+  let forcedThread = "";
+  let restoredDraft = null;
+  const notices = [];
+  await rootMod.executeMainMessageEditSubmit(
+    makeRevertedEditArgs({
+      text: "回退后待重试的新问题",
+      receiptId: "rcpt-93",
+      clientUserMessageId: "cid-93",
+      error: "历史已回退，修改后的消息未发送，可直接重新发送",
+      draftText: "",
+      forceSelectThread: async tid => {
+        forcedThread = tid;
+      },
+      applyRestoredDraft: draft => {
+        restoredDraft = draft;
+      },
+      focusPromptEditor: () => {
+        focused += 1;
+      },
+      onClearEdit: () => {
+        cleared += 1;
+      },
+      onNotice: (msg, isErr) => notices.push({ msg, isErr }),
+    }),
+  );
 
   assert.equal(cleared, 1, "历史已回退发送失败必须自动退出幽灵编辑态");
   assert.equal(restoredDraft?.text, "回退后待重试的新问题", "主输入区为空时必须安全回填编辑正文");
@@ -11375,67 +11437,18 @@ test("[LP-0093][sweep] WorkspaceRootApp 历史已回退发送失败经单源 res
 
   // 主输入区已有草稿或附件时绝不覆盖
   let overwritten = false;
-  await rootMod.executeMainMessageEditSubmit({
-    validationInput: {
-      threadId: "claude-reverted-fail",
-      selectedThreadId: "claude-reverted-fail",
-      turnId: "last-turn",
-      messageId: "user-last",
-      backend: "claude",
+  await rootMod.executeMainMessageEditSubmit(
+    makeRevertedEditArgs({
       text: "不应覆盖",
-      originalText: "旧问题",
-      quotes: [],
-      inlineQuotes: [],
-      busy: false,
-      stopping: false,
-      hasPending: false,
-      submitting: false,
-      onboardingLaunching: false,
-      readOnly: false,
-      sentMessageEditAllowed: true,
-      connected: true,
-      compactionLocked: false,
-      isActiveThread: false,
-      stale: false,
-      messageEditHistory: true,
-      quotedReferencesSupported: true,
-      messageEditModelSettingsSupported: false,
-    },
-    submitMessageEdit: async () => ({
-      status: "failed",
       receiptId: "rcpt-93-b",
       clientUserMessageId: "cid-93-b",
-      revertedBeforeFail: true,
       error: "历史已回退",
+      draftText: "用户已有草稿",
+      applyRestoredDraft: () => {
+        overwritten = true;
+      },
     }),
-    clearUnread: () => {},
-    reloadThread: async () => {},
-    forceSelectThread: async () => {},
-    loadSidebar: async () => {},
-    isStillSameSelection: () => true,
-    isStillSameScope: () => true,
-    isStillEditingThis: () => true,
-    getCurrentDraft: () => ({
-      text: "用户已有草稿",
-      skills: [],
-      fileMentions: [],
-      inlineQuotes: [],
-      quotes: [],
-      attachments: [],
-      goalMode: false,
-      scheduledAtMs: null,
-    }),
-    applyRestoredDraft: () => {
-      overwritten = true;
-    },
-    focusPromptEditor: () => {},
-    onStartSubmitting: () => {},
-    onClearEdit: () => {},
-    onEditError: () => {},
-    onEditOnboarding: () => {},
-    onNotice: () => {},
-    onFinishSubmitting: () => {},
-  });
+  );
   assert.equal(overwritten, false, "主输入区已有内容时不得覆盖用户草稿");
 });
 
@@ -11756,39 +11769,13 @@ test("[LP-0068][sweep] 持久化目标与队列展示缓存全链路：conversat
   };
 
   try {
-    const liveStore = createThreadLiveStore();
-    const receiptStore = createReceiptStore();
-    const sessionStore = resetSweepSessionStore();
-    const sidebarStore = sidebarStoreMod.createSidebarStore();
-    sessionStore.setState({ selectedThreadId: "main-68", deviceId: "dev-lp68", authScope: scope68, transportConnected: true });
-
-    const deferredReads = [];
-    const callJson = async (url, init) => {
-      const body = init?.body ?? init ?? {};
-      if (url === "/api/read/thread") {
-        return await new Promise(resolve => deferredReads.push({ threadId: body.threadId, resolve }));
-      }
-      if (url === "/api/read/history") {
-        return { ok: true, threadId: body.threadId, data: [], nextCursor: null };
-      }
-      return { ok: true };
-    };
-
-    const conv = ssrConvCtrlMod.createConversationController({
-      paneKind: "main",
-      initialThreadId: "main-68",
-      threadLiveStore: liveStore,
-      receiptStore,
-      sessionStore,
-      sidebarStore,
+    const { liveStore, receiptStore, sessionStore, sidebarStore, deferredReads, conv } = createDeferredReadConversationHarness({
+      threadId: "main-68",
+      deviceId: "dev-lp68",
+      scope: scope68,
       readCache: ssrCoreStoresMod.readCache,
-      transport: {
-        requestJson: callJson,
-        randomId: () => `id-${Math.random().toString(36).slice(2, 8)}`,
-        getAuthScope: () => scope68,
-        getAuthEpoch: () => 1,
-        getDeviceId: () => "dev-lp68",
-      },
+      ssrConvCtrlMod,
+      sidebarStoreMod,
     });
 
     const loadMain = conv.selectAndLoadThread("main-68");
@@ -13395,39 +13382,13 @@ test("[LP-0068][b7] 真实 readCache 激活与多实例统一：访问含 goal �
     rtMod.activateWorkspaceReadCache(scope68, hostReadCache);
     assert.equal(hostReadCache.getActiveOwner(), scope68, "激活后宿主 readCache 的 owner 必须等于当前授权 scope");
 
-    const liveStore = createThreadLiveStore();
-    const receiptStore = createReceiptStore();
-    const sessionStore = resetSweepSessionStore();
-    const sidebarStore = sidebarStoreMod.createSidebarStore();
-    sessionStore.setState({ selectedThreadId: threadId, deviceId: "dev-b07-68", authScope: scope68, transportConnected: true });
-
-    const deferredReads = [];
-    const callJson = async (url, init) => {
-      const body = init?.body ?? init ?? {};
-      if (url === "/api/read/thread") {
-        return await new Promise(resolve => deferredReads.push({ threadId: body.threadId, resolve }));
-      }
-      if (url === "/api/read/history") {
-        return { ok: true, threadId: body.threadId, data: [], nextCursor: null };
-      }
-      return { ok: true };
-    };
-
-    const conv = ssrConvCtrlMod.createConversationController({
-      paneKind: "main",
-      initialThreadId: threadId,
-      threadLiveStore: liveStore,
-      receiptStore,
-      sessionStore,
-      sidebarStore,
+    const { liveStore, deferredReads, conv } = createDeferredReadConversationHarness({
+      threadId,
+      deviceId: "dev-b07-68",
+      scope: scope68,
       readCache: hostReadCache,
-      transport: {
-        requestJson: callJson,
-        randomId: () => `id-68-${Math.random().toString(36).slice(2, 6)}`,
-        getAuthScope: () => scope68,
-        getAuthEpoch: () => 1,
-        getDeviceId: () => "dev-b07-68",
-      },
+      ssrConvCtrlMod,
+      sidebarStoreMod,
     });
 
     // 2) 访问含 goal 与 queuedMessages 的会话，必须真正写入宿主 readCache('thread', threadId)（且不写 transcript/view 破坏 LP-0576）

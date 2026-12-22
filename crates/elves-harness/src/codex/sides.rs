@@ -2321,29 +2321,7 @@ impl CodexHarness {
                 .as_ref()
                 .and_then(|value| value["turnId"].as_str().map(str::to_owned))
                 .or_else(|| active.clone());
-            let mut message = Queued::new(payload.clone(), authorization);
-            // Fast 在实际派发时读取当前会话档位；队列本身不冻结模型、思考深度或 Fast。
-            if let Some(obj) = message.payload.as_object_mut() {
-                for key in ["model", "reasoningEffort", "serviceTier"] {
-                    obj.remove(key);
-                }
-            }
-            if side
-                .queue
-                .queues
-                .get(id)
-                .is_some_and(|queue| queue.len() >= 100)
-            {
-                return Err(error(429, "此会话的待发送消息已达上限"));
-            }
-            if serde_json::to_vec(&side.queue)?.len() + serde_json::to_vec(&message)?.len()
-                > MAX_QUEUE_BYTES
-            {
-                return Err(error(
-                    429,
-                    "侧边会话的待发送内容已达 16 MiB，请先处理现有队列",
-                ));
-            }
+            let message = build_validated_side_queued_message(side, id, payload, authorization)?;
             let response = permit.commit(|| {
                 Ok(commit_side_queue_enqueue(
                     side,
@@ -2437,28 +2415,7 @@ impl CodexHarness {
                 .as_ref()
                 .and_then(|value| value["turnId"].as_str().map(str::to_owned))
                 .or_else(|| live_active.clone());
-            let mut message = Queued::new(payload.clone(), authorization);
-            if let Some(obj) = message.payload.as_object_mut() {
-                for key in ["model", "reasoningEffort", "serviceTier"] {
-                    obj.remove(key);
-                }
-            }
-            if side
-                .queue
-                .queues
-                .get(id)
-                .is_some_and(|queue| queue.len() >= 100)
-            {
-                return Err(error(429, "此会话的待发送消息已达上限"));
-            }
-            if serde_json::to_vec(&side.queue)?.len() + serde_json::to_vec(&message)?.len()
-                > MAX_QUEUE_BYTES
-            {
-                return Err(error(
-                    429,
-                    "侧边会话的待发送内容已达 16 MiB，请先处理现有队列",
-                ));
-            }
+            let message = build_validated_side_queued_message(side, id, payload, authorization)?;
             let response = permit.commit(|| {
                 Ok(commit_side_queue_enqueue(
                     side,
@@ -2507,28 +2464,9 @@ impl CodexHarness {
                 "turn/start"
             };
             if method == "turn/start" {
-                // 每个新轮次沿用创建时的原生权限；忽略客户端权限覆盖，父会话或全局后续变化不改写侧边快照。
                 let projection = self.projection.read().await;
                 let side = &projection.sides.threads[id];
-                for (key, value) in side.permissions.as_object().into_iter().flatten() {
-                    params[key] = value.clone();
-                }
-                // 用户要求每个新轮次都保留继承的 Plan/Default，包括队列续发和压缩后的发送。
-                // collaborationMode 会优先决定模型与深度，因此必须同步侧边自身当前选择，保留源模式的自定义指令。
-                let model = params["model"]
-                    .as_str()
-                    .filter(|model| !model.is_empty())
-                    .or_else(|| side.metadata["model"].as_str())
-                    .ok_or_else(|| error(503, "无法确认侧边会话协作模式使用的模型"))?
-                    .to_owned();
-                let effort = params
-                    .get("effort")
-                    .cloned()
-                    .unwrap_or_else(|| side.metadata["reasoningEffort"].clone());
-                let mut mode = side.collaboration_mode.clone();
-                mode["settings"]["model"] = json!(model);
-                mode["settings"]["reasoning_effort"] = effort;
-                params["collaborationMode"] = mode;
+                apply_side_turn_start_params(side, &mut params)?;
             }
             if method == "turn/start"
                 && let Err(failure) = self.apply_fast_to_turn(id, &mut params).await
@@ -2609,23 +2547,7 @@ impl CodexHarness {
                             if side.closed || side.closing || side.expired || side.generation != generation {
                                 return Err(error(410, "侧边会话已过期，不能恢复或重新执行"));
                             }
-                            for (key, value) in side.permissions.as_object().into_iter().flatten() {
-                                params[key] = value.clone();
-                            }
-                            let model = params["model"]
-                                .as_str()
-                                .filter(|model| !model.is_empty())
-                                .or_else(|| side.metadata["model"].as_str())
-                                .ok_or_else(|| error(503, "无法确认侧边会话协作模式使用的模型"))?
-                                .to_owned();
-                            let effort = params
-                                .get("effort")
-                                .cloned()
-                                .unwrap_or_else(|| side.metadata["reasoningEffort"].clone());
-                            let mut mode = side.collaboration_mode.clone();
-                            mode["settings"]["model"] = json!(model);
-                            mode["settings"]["reasoning_effort"] = effort;
-                            params["collaborationMode"] = mode;
+                            apply_side_turn_start_params(side, &mut params)?;
                         }
                         drop(projection);
                         permit_slot.take();
@@ -3037,6 +2959,62 @@ struct SideQueueEnqueueOptions<'a> {
     /// `Some((anchor, compacting))` 时写入等待门禁；`None` 时表示无活跃轮次与压缩，将非 paused 门禁保持为 ready。
     wait_gate: Option<(Option<String>, bool)>,
     steering_fallback_reason: Option<&'static str>,
+}
+
+fn build_validated_side_queued_message(
+    side: &SideThread,
+    id: &str,
+    payload: &Value,
+    authorization: &HarnessAuthorization,
+) -> anyhow::Result<Queued> {
+    let mut message = Queued::new(payload.clone(), authorization);
+    // Fast 在实际派发时读取当前会话档位；队列本身不冻结模型、思考深度或 Fast。
+    if let Some(obj) = message.payload.as_object_mut() {
+        for key in ["model", "reasoningEffort", "serviceTier"] {
+            obj.remove(key);
+        }
+    }
+    if side
+        .queue
+        .queues
+        .get(id)
+        .is_some_and(|queue| queue.len() >= 100)
+    {
+        return Err(error(429, "此会话的待发送消息已达上限"));
+    }
+    if serde_json::to_vec(&side.queue)?.len() + serde_json::to_vec(&message)?.len()
+        > MAX_QUEUE_BYTES
+    {
+        return Err(error(
+            429,
+            "侧边会话的待发送内容已达 16 MiB，请先处理现有队列",
+        ));
+    }
+    Ok(message)
+}
+
+fn apply_side_turn_start_params(side: &SideThread, params: &mut Value) -> anyhow::Result<()> {
+    // 每个新轮次沿用创建时的原生权限；忽略客户端权限覆盖，父会话或全局后续变化不改写侧边快照。
+    for (key, value) in side.permissions.as_object().into_iter().flatten() {
+        params[key] = value.clone();
+    }
+    // 用户要求每个新轮次都保留继承的 Plan/Default，包括队列续发和压缩后的发送。
+    // collaborationMode 会优先决定模型与深度，因此必须同步侧边自身当前选择，保留源模式的自定义指令。
+    let model = params["model"]
+        .as_str()
+        .filter(|model| !model.is_empty())
+        .or_else(|| side.metadata["model"].as_str())
+        .ok_or_else(|| error(503, "无法确认侧边会话协作模式使用的模型"))?
+        .to_owned();
+    let effort = params
+        .get("effort")
+        .cloned()
+        .unwrap_or_else(|| side.metadata["reasoningEffort"].clone());
+    let mut mode = side.collaboration_mode.clone();
+    mode["settings"]["model"] = json!(model);
+    mode["settings"]["reasoning_effort"] = effort;
+    params["collaborationMode"] = mode;
+    Ok(())
 }
 
 fn commit_side_queue_enqueue(

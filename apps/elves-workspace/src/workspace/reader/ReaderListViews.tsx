@@ -1,10 +1,10 @@
-import { Badge, Button, FileIcon, Icon, SearchInput, Spinner, cn } from "@elves/ui";
+import { Button, FileIcon, Icon, SearchInput, Spinner, cn } from "@elves/ui";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { type MouseEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { type FlattenedFileTreeRow, type WorkspaceRowContextGestureController, flattenVisibleFileTree } from "../runtime/readerController";
 import {
   ChangesListEmptyOrErrorState,
-  ChangesSectionItemButton,
+  ChangesRepoGroupSection,
   FilesSearchIgnoredToggle,
   FilesTreeCacheErrorBanner,
   FilesTreeEmptyOrErrorState,
@@ -13,10 +13,8 @@ import {
   useRestoredScrollTop,
   useWorkspaceRowGesture,
 } from "./ReaderListViewsParts";
-import { formatChangeDirectoryLine } from "./changesModels";
 import { getParentDirectoryPath } from "./readerStoreHelpers";
 import {
-  type ChangesRepositoryGroup,
   HTML_PREVIEW_MAX_BYTES,
   type ReaderChangeEntry,
   type ReaderFileContextTarget,
@@ -24,7 +22,6 @@ import {
   type ReaderFilesPayload,
   type ReaderGitBranchInfo,
   type ReaderTab,
-  buildChangesGroupKey,
   displayWorkspaceName,
   displayWorkspacePath,
   formatChangesSummaryLine,
@@ -86,13 +83,7 @@ export function FileEntryTrailingMeta({ entry, className }: { readonly entry: Re
   );
 }
 
-/**
- * 按 v0.1.3 基线还原（UIP-0324 / UIP-0346）：项目文件树与变更列表顶部 52px 页头。
- * 对齐 baseline-src/assets/harness/style.css:3274,3283-3311：
- * - min-h 52px、padding 6px 12px、gap 8px、1px 底边框、72% 透明底色（开启底图时 10px 模糊）；
- * - 左侧双行（gap 5px）：1rem/600 标题 + 0.71429rem 路径（--text-secondary）与带 Git 图标/边框的分支胶囊（最大占 45%，不撑高路径行）；
- * - 右侧按页面承接 32×32 无框刷新按钮（变更列表有、文件树无）。
- */
+/** 按 v0.1.3 基线还原（UIP-0324 / UIP-0346）：项目文件树与变更列表顶部 52px 页头。 */
 function ReaderListHeader({
   title,
   path,
@@ -112,7 +103,6 @@ function ReaderListHeader({
     <header className="session-tools-heading flex min-h-[52px] shrink-0 items-center justify-between gap-2 border-b border-line bg-[color-mix(in_srgb,var(--bg)_72%,transparent)] px-3 py-1.5 [[data-has-background=true]_&]:backdrop-blur-[10px]">
       <div className="session-tools-heading-copy flex min-w-0 flex-1 flex-col gap-[5px]">
         <h1 className="m-0 min-w-0 truncate text-[1rem] leading-[normal] font-semibold text-fg">{title}</h1>
-        {/* 用户要求路径与分支清楚区分：路径和带图标、边框的分支标签使用独立元素，长文本分别省略。 */}
         <div className="session-tools-heading-location flex min-h-0 min-w-0 items-center gap-2 text-[0.71429rem] leading-[normal]">
           <span title={displayPath} className="session-tools-heading-path min-w-0 flex-[0_1_auto] truncate text-fg-secondary">
             {displayPath}
@@ -626,142 +616,6 @@ export interface ChangesListViewProps {
   onItemHoverCancel?: () => void;
   onRefresh?: () => void;
   onScrollTopChange: (scrollTop: number) => void;
-}
-
-function ChangesRepoGroupSection({
-  repo,
-  needle,
-  isRepoCollapsed,
-  collapsedMap,
-  sourceThreadId,
-  sourceProjectId,
-  rowGesture,
-  onToggleRepo,
-  onToggleSection,
-  onOpenDiff,
-  onItemHoverPrefetch,
-  onItemHoverCancel,
-}: {
-  readonly repo: ChangesRepositoryGroup;
-  readonly needle: string;
-  readonly isRepoCollapsed: boolean;
-  readonly collapsedMap: Readonly<Record<string, boolean>>;
-  readonly sourceThreadId?: string;
-  readonly sourceProjectId?: string;
-  readonly rowGesture: WorkspaceRowContextGestureController;
-  readonly onToggleRepo: (repoKey: string) => void;
-  readonly onToggleSection: (sectionKey: string) => void;
-  readonly onOpenDiff: (entry: ReaderChangeEntry) => void;
-  readonly onItemHoverPrefetch?: (target: ReaderFileContextTarget) => void;
-  readonly onItemHoverCancel?: () => void;
-}) {
-  return (
-    <div data-change-repo={repo.path || "root"} className="flex flex-col">
-      {repo.useRepoHeader ? (
-        /* 按 v0.1.3 基线还原（UIP-0347）：分组头 title 经 displayWorkspacePath 剥离 \\?\ 前缀，标题按「<目录名> · <数量>」呈现。 */
-        <button
-          type="button"
-          aria-expanded={!isRepoCollapsed}
-          title={displayWorkspacePath(repo.root) || repo.label}
-          onClick={() => onToggleRepo(repo.key)}
-          className={cn(
-            "session-tools-repo-header elves-focus-ring flex min-h-9 w-full items-center justify-between gap-2 border-0 border-b border-line/70 bg-side/90 px-3 py-1.5 text-left",
-            "cursor-pointer transition-colors duration-150 hover:bg-hover",
-          )}
-        >
-          {/* 用户要求路径与分支清楚区分：路径和带图标、边框的分支标签使用独立元素，长文本分别省略。 */}
-          <span className="flex min-w-0 flex-1 items-center gap-1.5">
-            <Icon name={isRepoCollapsed ? "chevronRight" : "chevronDown"} size={14} className="text-muted" />
-            <span className="session-tools-repository-label min-w-0 flex-[0_1_auto] truncate text-[0.85714rem] font-semibold text-fg">
-              {`${repo.label} · ${repo.fileCount}`}
-            </span>
-            {repo.branchLabel ? (
-              <Badge
-                variant={repo.git?.unavailable ? "neutral" : "info"}
-                size="sm"
-                title={repo.git?.branch === repo.branchLabel ? `当前分支：${repo.branchLabel}` : repo.branchLabel}
-                className="shrink-0 border border-line"
-              >
-                <Icon name="gitBranch" size={13} />
-                <span className="max-w-[120px] truncate">{repo.branchLabel}</span>
-              </Badge>
-            ) : null}
-          </span>
-          {repo.additions > 0 || repo.deletions > 0 ? (
-            <span className="flex shrink-0 items-center gap-1.5 font-mono text-[0.78571rem] tabular-nums">
-              {repo.additions > 0 ? <span className="text-success-text">+{repo.additions}</span> : null}
-              {repo.deletions > 0 ? <span className="text-danger-text">-{repo.deletions}</span> : null}
-            </span>
-          ) : null}
-        </button>
-      ) : null}
-
-      {!isRepoCollapsed ? (
-        <div className="divide-y divide-line/60">
-          {repo.error ? (
-            <p role="status" className="m-0 px-3 py-2 text-[length:var(--control-font-size-sm,12px)] text-danger-text">
-              {repo.error}
-            </p>
-          ) : null}
-          {repo.truncated ? (
-            <p role="status" className="m-0 bg-side/40 px-3 py-1.5 text-[length:var(--menu-description-font-size,11px)] text-warning-text">
-              此仓库仅显示部分变更。
-            </p>
-          ) : null}
-
-          {repo.sections.map(group => {
-            const secKey = buildChangesGroupKey(repo.path, group.section);
-            const isSecCollapsed = !needle && collapsedMap[secKey] === true;
-            return (
-              <section key={secKey} aria-label={`${repo.label} ${group.label}`}>
-                <button
-                  type="button"
-                  aria-expanded={!isSecCollapsed}
-                  onClick={() => onToggleSection(secKey)}
-                  className={cn(
-                    "session-tools-section-header elves-focus-ring flex h-8 w-full items-center justify-between gap-2 border-0 bg-side/50 px-3 text-left",
-                    "text-[0.78571rem] font-medium text-fg-secondary cursor-pointer hover:bg-hover",
-                  )}
-                >
-                  <span className="flex min-w-0 items-center gap-1.5">
-                    <Icon name={isSecCollapsed ? "chevronRight" : "chevronDown"} size={14} className="text-muted" />
-                    <span className="truncate">{group.label}</span>
-                  </span>
-                  <Badge variant="neutral" size="sm" className="h-[18px] text-[0.71429rem]">
-                    {group.items.length}
-                  </Badge>
-                </button>
-
-                {!isSecCollapsed ? (
-                  <div className="py-1">
-                    {group.items.map(item => {
-                      // 按 6072e9be6 恢复（LP-0782）：旧位置 assets/harness/session-tools/changes-views.js:296-301，保留「{directory} · 原路径：{oldPath}」副行格式。
-                      const directoryLine = formatChangeDirectoryLine(item.path, item.oldPath);
-                      const rowKey = `${item.repository ?? ""}::${item.section}::${item.path}`;
-                      return (
-                        <ChangesSectionItemButton
-                          key={rowKey}
-                          item={item}
-                          directoryLine={directoryLine}
-                          useRepoHeader={repo.useRepoHeader}
-                          sourceThreadId={sourceThreadId}
-                          sourceProjectId={sourceProjectId}
-                          rowGesture={rowGesture}
-                          onOpenDiff={onOpenDiff}
-                          onItemHoverPrefetch={onItemHoverPrefetch}
-                          onItemHoverCancel={onItemHoverCancel}
-                        />
-                      );
-                    })}
-                  </div>
-                ) : null}
-              </section>
-            );
-          })}
-        </div>
-      ) : null}
-    </div>
-  );
 }
 
 export function ChangesListView({

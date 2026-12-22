@@ -1,13 +1,15 @@
-import { Icon, Spinner } from "@elves/ui";
+import { Icon, Spinner, cn } from "@elves/ui";
 import { useEffect, useRef } from "react";
 import { formatScheduledTime } from "../../../../../assets/harness/format.js";
+import { reportComposerSendEventBlocked } from "../../protocol/composer/send-timing";
 import { FastModeToggle, PromptOptimizationControls, ScheduledSendDialog } from "./ComposerAuxBars";
 import { shouldResetSlashSuppressionForOptimization } from "./ComposerBanners";
-import { ComposerPermissionSelect } from "./ComposerToolbarMenus";
+import { ContextUsageRingButton } from "./ComposerFooterBar";
+import { ComposerAddMenuButton, ComposerHoverTooltip, ComposerModelEffortMenu, ComposerPermissionSelect } from "./ComposerToolbarMenus";
 import type { DerivedComposerSnapshot } from "./composerViewModel";
-import type { SendDisposition } from "./conversationModel";
+import { COMPOSER_SEND_BUTTON_SIZE_PX, type SendDisposition } from "./conversationModel";
 import type { PromptComposerSendControls } from "./promptComposerGuards";
-import { type PromptComposerExtendedProps, resolvePromptComposerPermissionSelectProps } from "./promptComposerModel";
+import { type PromptComposerExtendedProps, buildPromptComposerAddMenuGuardSnapshot, resolvePromptComposerPermissionSelectProps } from "./promptComposerModel";
 import type { PromptComposerProps, PromptEditorHandle } from "./promptComposerTypes";
 import type { usePromptComposerHandlers } from "./usePromptComposerHandlers";
 import { InlineQuotePreviewPopover, type InlineQuotePreviewState } from "./usePromptComposerLifecycle";
@@ -515,5 +517,135 @@ export function PromptComposerOverlays({
         />
       ) : null}
     </>
+  );
+}
+
+/**
+ * 底部工具栏（C-10 + C-13 + C-14，严格分区）：
+ * `[LEFT: addBtn(30px圆), permissionsBtn]` — `flex-1` — `[RIGHT: optimizeBtn, contextInfoBtn, fastBtn, modelBtn, sendWrap]`
+ */
+export function ComposerToolbarRow(toolbar: ComposerToolbarRowProps) {
+  const {
+    props,
+    viewModel,
+    sendControls,
+    goalSupported,
+    localFilesDisabled,
+    isDisabled,
+    sending,
+    showStopButton,
+    compactForDock,
+    mobileScrollCollapsed,
+    onSubmitCurrent,
+    onSendButtonPointerDown,
+    onCloseAutocompleteMenus,
+    selectedThreadId,
+    threadMeta,
+    permissionsSaving,
+    fastSaving,
+    onUndoPromptOptimization,
+  } = toolbar;
+  const { backend, capabilities, tokenUsage = null, contextWindowInfo = null } = props;
+  const addMenuGuardSnapshot = buildPromptComposerAddMenuGuardSnapshot(props, {
+    selectedThreadId,
+    threadMeta,
+    goalSupported,
+    sending,
+    queuedEditState: sendControls.queuedEditState,
+    permissionsSaving,
+    fastSaving,
+  });
+  const addMenuBaseProps = buildComposerAddMenuBaseProps(toolbar, addMenuGuardSnapshot);
+  const modelMenuBaseProps = buildComposerModelMenuBaseProps(toolbar);
+
+  const isSteerAction = viewModel.sendIconKind === "steer";
+  const primaryButtonAction = sendControls.primaryButtonAction;
+  const baseActionLabel = viewModel.sendAriaLabel;
+  const primaryButtonTitle = sendControls.sendTitleOverride || viewModel.sendTitle;
+
+  return (
+    <div
+      className={cn(
+        "composer-toolbar flex flex-nowrap items-center justify-between gap-3 max-[760px]:-ml-[7px] max-[760px]:gap-1.5",
+        compactForDock ? "mt-[4px]" : "mt-[6px]",
+        mobileScrollCollapsed && "max-[760px]:mt-[var(--composer-toolbar-gap,0px)]",
+      )}
+    >
+      <div className="composer-controls flex min-w-0 flex-1 flex-nowrap items-center gap-2 overflow-hidden max-[760px]:gap-0">
+        <ComposerAddMenuButton {...addMenuBaseProps} localFilesDisabled={localFilesDisabled} onCloseAutocompleteMenus={onCloseAutocompleteMenus} />
+
+        <ComposerToolbarLeadingControls
+          props={props}
+          isDisabled={isDisabled}
+          sending={sending}
+          selectedThreadId={selectedThreadId}
+          threadMeta={threadMeta}
+          permissionsSaving={permissionsSaving}
+        />
+
+        <div className="min-w-0 flex-1" aria-hidden="true" />
+
+        <ComposerToolbarOptimizationControl props={props} isDisabled={isDisabled} onUndoPromptOptimization={onUndoPromptOptimization} />
+        <ContextUsageRingButton contextWindowInfo={contextWindowInfo} tokenUsage={tokenUsage} />
+        <ComposerToolbarFastToggle props={props} isDisabled={isDisabled} />
+
+        {capabilities.canSwitchModel ? <ComposerModelEffortMenu backend={backend} {...modelMenuBaseProps} /> : null}
+      </div>
+
+      <div
+        className="composer-send relative flex shrink-0 flex-nowrap items-center"
+        onPointerDownCapture={() => {
+          if (!sendControls.sendDisabled || showStopButton) return;
+          reportComposerSendEventBlocked(props, {
+            stage: "toolbar_click",
+            reasonCode: sendControls.blockedBy || "send_disabled",
+            blockedBy: sendControls.blockedBy,
+            threadId: selectedThreadId,
+            sending,
+            disabled: isDisabled,
+          });
+        }}
+      >
+        <span
+          role="status"
+          aria-live="polite"
+          className="composer-send-status pointer-events-none absolute bottom-[calc(100%+6px)] left-1/2 z-[1] -translate-x-1/2 text-[0.78571rem] whitespace-nowrap text-muted empty:hidden"
+        >
+          {sendControls.effectiveSendStatusText}
+        </span>
+
+        {/* 用户明确要求（T-D8）：输入区发送/停止按钮始终保留原中性色，不受自定义按钮色影响；固定 28×28px 圆形。 */}
+        <ComposerHoverTooltip content={primaryButtonTitle} className="shrink-0">
+          <button
+            type="button"
+            data-role="composer-send-button"
+            data-action={primaryButtonAction}
+            data-queued-edit-state={sendControls.queuedEditState || undefined}
+            aria-label={baseActionLabel}
+            title={primaryButtonTitle}
+            disabled={sendControls.sendDisabled}
+            onPointerDown={onSendButtonPointerDown}
+            onClick={() => {
+              if (showStopButton) props.onStop?.();
+              else onSubmitCurrent();
+            }}
+            style={{ width: `${COMPOSER_SEND_BUTTON_SIZE_PX}px`, height: `${COMPOSER_SEND_BUTTON_SIZE_PX}px` }}
+            className={cn(
+              "send-button inline-grid h-7 w-7 shrink-0 cursor-pointer place-items-center rounded-full border-0 p-0 text-[22px] leading-none",
+              // 用户要求（2026-12-21）：去除发送/停止圆形按钮 hover 变色，仅保留光标及按下态 --primary-active。
+              "bg-primary-bg text-primary-fg active:enabled:bg-primary-active",
+              "focus-visible:outline focus-visible:outline-1 focus-visible:outline-focus-ring focus-visible:outline-offset-2",
+              "[:root[data-input-modality=pointer]_&]:focus-visible:outline-none",
+              "select-none [-webkit-user-select:none]",
+              sendControls.showSendingSpinner
+                ? "cursor-wait opacity-100 disabled:cursor-wait disabled:opacity-100"
+                : "disabled:cursor-not-allowed disabled:opacity-45",
+            )}
+          >
+            <ComposerSendButtonIcon sendControls={sendControls} showStopButton={showStopButton} isSteerAction={isSteerAction} />
+          </button>
+        </ComposerHoverTooltip>
+      </div>
+    </div>
   );
 }

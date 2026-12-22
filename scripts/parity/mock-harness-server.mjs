@@ -62,7 +62,7 @@ function buildProductionParityCsp(port, { desktop = true } = {}) {
   return `${base}; frame-src 'self' http://*.localhost:${port}`;
 }
 
-function encodeWsFrame(opcode, payloadBuf) {
+export function encodeWsFrame(opcode, payloadBuf) {
   const payload = Buffer.isBuffer(payloadBuf) ? payloadBuf : Buffer.from(String(payloadBuf), "utf8");
   const len = payload.length;
   let header;
@@ -82,7 +82,7 @@ function encodeWsFrame(opcode, payloadBuf) {
   return Buffer.concat([header, payload]);
 }
 
-function attachWebSocketConnection(socket, head, { onMessage, onClose }) {
+export function attachWebSocketConnection(socket, head, { onMessage, onClose }) {
   let buffer = Buffer.isBuffer(head) && head.length ? Buffer.from(head) : Buffer.alloc(0);
   const sendText = text => {
     if (!socket.destroyed) socket.write(encodeWsFrame(0x1, Buffer.from(text, "utf8")));
@@ -133,7 +133,7 @@ function attachWebSocketConnection(socket, head, { onMessage, onClose }) {
   return { sendText, close: () => socket.destroy() };
 }
 
-function readJsonBody(req) {
+export function readJsonBody(req) {
   return new Promise(resolve => {
     let raw = "";
     req.setEncoding("utf8");

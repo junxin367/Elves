@@ -5,6 +5,7 @@ import { registerHooks } from "node:module";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { analyzeSendTimingLines, parseDurationMs } from "./analyze-send-timing.mjs";
+import { buildSampleSkillQueuedMessages } from "./fixtures/logic-parity-test-helpers.mjs";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
 import { importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 
@@ -2906,47 +2907,7 @@ test("[LP-0081] 队列项技能芯片还原、fast/permissions-saving 拦截、s
   ]);
 
   // 1) 搬运 quote-references.test.mjs:761 — projectQueuedMessages 经 queueMessageDisplayPrompt 还原技能芯片
-  const codexQueued = {
-    id: "q-codex",
-    text: "> [AI] 日志\n\n$fai-ops 排查报错",
-    context: {
-      quotes: [{ id: "q1", kind: "message", text: "日志" }],
-      composerDraft: {
-        text: "排查报错",
-        skills: [{ name: "fai-ops", path: "/home/u/.codex/skills/fai-ops/SKILL.md", _offset: 0 }],
-      },
-    },
-  };
-  const claudeQueued = {
-    id: "q-claude",
-    text: "/fai-ops 排查报错\n\n> [AI] 日志",
-    context: {
-      quotes: [{ id: "q1", kind: "message", text: "日志" }],
-      composerDraft: {
-        text: "排查报错",
-        skills: [{ name: "fai-ops", command: "fai-ops", backend: "claude", path: "claude-skill:fai-ops", _offset: 0 }],
-      },
-    },
-  };
-  const agyQueued = {
-    id: "q-agy",
-    text: "/root-cause-analysis 定位超时\n\n> [AI] 超时栈",
-    context: {
-      quotes: [{ id: "q1", kind: "message", text: "超时栈" }],
-      composerDraft: {
-        text: "定位超时",
-        skills: [
-          {
-            name: "root-cause-analysis",
-            command: "root-cause-analysis",
-            backend: "antigravity",
-            path: "antigravity-skill:root-cause-analysis",
-            _offset: 0,
-          },
-        ],
-      },
-    },
-  };
+  const { codexQueued, claudeQueued, agyQueued } = buildSampleSkillQueuedMessages();
   const projectedQueue = projectorsMod.projectQueuedMessages([codexQueued, claudeQueued, agyQueued]);
   assert.equal(projectedQueue[0].displayPrompt, "$fai-ops 排查报错", "Codex 队列项带引用展示必须经 queueMessageDisplayPrompt 保留 $skill 名称");
   assert.equal(projectedQueue[1].displayPrompt, "/fai-ops 排查报错", "Claude 队列项带引用展示必须保留 /skill 名称");
@@ -3999,7 +3960,11 @@ test("[LP-0536] quotaLimited 全链路禁用发送与前拦截、侧边线程独
   assert.equal(retryNotices[0]?.msg, "检查会话占用失败：网络断开");
   assert.equal(retryNotices[0]?.isErr, true);
 
-  const sideSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionView.tsx"), "utf8");
+  const sideSrc = [
+    readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionView.tsx"), "utf8"),
+    readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionViewParts.tsx"), "utf8"),
+    readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionViewHooks.tsx"), "utf8"),
+  ].join("\n");
   assert.match(sideSrc, /useExternalOwnershipActions\(/, "SideSessionView 必须接入外部占用重试与释放控制器");
   assert.match(sideSrc, /onRetryExternalWriter=/, "SideSessionView 必须透传 onRetryExternalWriter");
   assert.match(sideSrc, /quotaLimited:\s*rawThread\?\.quotaLimited === true/, "SideSessionView.handleSubmitPrompt 必须透传 quotaLimited");
@@ -4398,7 +4363,11 @@ test("[LP-0074] 排队取回深度回归：定时首空格/纯芯片/混合_orde
   });
   assert.equal(claudeBlocked, null, "Claude 无 remoteQueue 时不得触发上键取回");
 
-  const sideSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionView.tsx"), "utf8");
+  const sideSrc = [
+    readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionView.tsx"), "utf8"),
+    readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionViewParts.tsx"), "utf8"),
+    readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionViewHooks.tsx"), "utf8"),
+  ].join("\n");
   assert.match(sideSrc, /executeQueuedMessageWithdrawToDraft\(/, "SideSessionView 必须复用 executeQueuedMessageWithdrawToDraft 合并草稿");
   assert.match(sideSrc, /selectSideRecallableQueuedMessage\(/, "SideSessionView 必须使用 selectSideRecallableQueuedMessage 过滤上键取回");
   assert.doesNotMatch(sideSrc, /setEditingQueued\(true\)/, "排队消息取回即普通草稿，侧边会话不得进入受限 editingQueued=true 态");

@@ -65,6 +65,53 @@ function buildConfirmDialogConfig(payload: PendingConfirm | null): { title: stri
  * 仅在 Elves 本机客户端主导航显示，调用本机独占接口 /api/desktop/remote-access/*；
  * 严格对齐 6072e9be6 三段分区结构：远程会话网页、公网入口（含 zrok 下的 ngrok 第二线路）、访问密钥与设备授权。
  */
+function useRemoteAccessConfirm(params: {
+  readonly actions: ReturnType<typeof useRemoteAccessActions>;
+  readonly accessKeyConfigured: boolean | undefined;
+  readonly keyValue: string;
+  readonly mountedRef: { readonly current: boolean };
+}) {
+  const { actions, accessKeyConfigured, keyValue, mountedRef } = params;
+  // 统一危险/重要确认弹窗状态（保留退场期间文案不闪空，DESIGN.md 第 99.4 条）
+  const [confirmState, setConfirmState] = useState<ConfirmDialogState>({ open: false, payload: null });
+  const [confirmBusy, setConfirmBusy] = useState(false);
+  const confirmDialogConfig = useMemo(() => buildConfirmDialogConfig(confirmState.payload), [confirmState.payload]);
+
+  const handleRequestSaveKey = useCallback(() => {
+    const nextKey = keyValue.trim();
+    const error = validateAccessKey(nextKey);
+    if (error) {
+      showToast(error, { variant: "danger" });
+      return;
+    }
+    if (accessKeyConfigured !== false) {
+      setConfirmState({ open: true, payload: { kind: "replaceKey", nextKey } });
+      return;
+    }
+    void actions.executeSaveKey(nextKey);
+  }, [accessKeyConfigured, actions, keyValue]);
+
+  const handleConfirmAction = useCallback(async () => {
+    const payload = confirmState.payload;
+    if (!payload) return;
+    setConfirmBusy(true);
+    try {
+      if (payload.kind === "replaceKey") {
+        await actions.executeSaveKey(payload.nextKey);
+      } else if (payload.kind === "revokeDevice") {
+        await actions.executeRevokeDevice(payload.device);
+      }
+    } finally {
+      if (mountedRef.current) {
+        setConfirmBusy(false);
+        setConfirmState(prev => ({ ...prev, open: false }));
+      }
+    }
+  }, [actions, confirmState.payload, mountedRef]);
+
+  return { confirmState, setConfirmState, confirmBusy, confirmDialogConfig, handleRequestSaveKey, handleConfirmAction };
+}
+
 export function RemoteAccessPage({
   adapter: injectedAdapter,
   isDesktopClient: desktopOverride,
@@ -79,44 +126,13 @@ export function RemoteAccessPage({
   const state = useRemoteAccessState({ adapter, desktopAllowed, disablePolling });
   const actions = useRemoteAccessActions({ adapter, state, onCopyText });
 
-  // 统一危险/重要确认弹窗状态（保留退场期间文案不闪空，DESIGN.md 第 99.4 条）
-  const [confirmState, setConfirmState] = useState<ConfirmDialogState>({ open: false, payload: null });
-  const [confirmBusy, setConfirmBusy] = useState(false);
-
   const fieldErrors = useMemo(() => validateRemoteAccessFieldErrors(state.settings), [state.settings]);
-  const confirmDialogConfig = useMemo(() => buildConfirmDialogConfig(confirmState.payload), [confirmState.payload]);
-
-  const handleRequestSaveKey = useCallback(() => {
-    const nextKey = state.keyValue.trim();
-    const error = validateAccessKey(nextKey);
-    if (error) {
-      showToast(error, { variant: "danger" });
-      return;
-    }
-    if (state.credentials?.accessKeyConfigured !== false) {
-      setConfirmState({ open: true, payload: { kind: "replaceKey", nextKey } });
-      return;
-    }
-    void actions.executeSaveKey(nextKey);
-  }, [actions, state.credentials?.accessKeyConfigured, state.keyValue]);
-
-  const handleConfirmAction = useCallback(async () => {
-    const payload = confirmState.payload;
-    if (!payload) return;
-    setConfirmBusy(true);
-    try {
-      if (payload.kind === "replaceKey") {
-        await actions.executeSaveKey(payload.nextKey);
-      } else if (payload.kind === "revokeDevice") {
-        await actions.executeRevokeDevice(payload.device);
-      }
-    } finally {
-      if (state.refs.mountedRef.current) {
-        setConfirmBusy(false);
-        setConfirmState(prev => ({ ...prev, open: false }));
-      }
-    }
-  }, [actions, confirmState.payload, state.refs.mountedRef]);
+  const { confirmState, setConfirmState, confirmBusy, confirmDialogConfig, handleRequestSaveKey, handleConfirmAction } = useRemoteAccessConfirm({
+    actions,
+    accessKeyConfigured: state.credentials?.accessKeyConfigured,
+    keyValue: state.keyValue,
+    mountedRef: state.refs.mountedRef,
+  });
 
   const devices = Array.isArray(state.status?.devices) ? state.status.devices : [];
 

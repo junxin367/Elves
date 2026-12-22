@@ -260,17 +260,11 @@ impl crate::queue_edit::QueuedEditStore for RemoteQueue {
     }
 
     fn find_message(&self, _thread_id: &str, message_id: &str) -> Option<&Self::Message> {
-        self.messages.iter().find(|m| m.id == message_id)
+        crate::queue_edit::find_queue_message(&self.messages, message_id)
     }
 
     fn mark_message_editing(&mut self, _thread_id: &str, message_id: &str) -> Result<(), ApiError> {
-        let slot = self
-            .messages
-            .iter_mut()
-            .find(|m| m.id == message_id)
-            .ok_or_else(|| ApiError::new(409, "队列消息已变化"))?;
-        slot.state = crate::queue_edit::EDIT_STATE_EDITING.into();
-        Ok(())
+        crate::queue_edit::mark_queue_message_editing(&mut self.messages, message_id)
     }
 
     fn replace_editing_message(
@@ -279,27 +273,24 @@ impl crate::queue_edit::QueuedEditStore for RemoteQueue {
         message_id: &str,
         replacement: Self::Message,
     ) -> Result<(), ApiError> {
-        let slot = self
-            .messages
-            .iter_mut()
-            .find(|m| m.id == message_id && m.state == crate::queue_edit::EDIT_STATE_EDITING)
-            .ok_or_else(|| ApiError::new(409, "编辑中的消息已变化"))?;
-        *slot = replacement;
-        Ok(())
+        crate::queue_edit::replace_queue_editing_message(
+            &mut self.messages,
+            message_id,
+            replacement,
+        )
     }
 
     fn get_edit(
         &self,
         edit_id: &str,
     ) -> Option<crate::queue_edit::QueuedEditRecord<Self::Message>> {
-        let edit = self.edits.get(edit_id)?;
-        Some(crate::queue_edit::QueuedEditRecord {
-            thread_id: String::new(),
-            message_id: edit.original.id.clone(),
-            state: edit.state.clone(),
-            original: edit.original.clone(),
-            result: edit.result.clone(),
-            fingerprint: edit.fingerprint.clone(),
+        crate::queue_edit::get_queue_edit_record(&self.edits, edit_id, |edit| {
+            (
+                edit.state.as_str(),
+                &edit.original,
+                &edit.result,
+                edit.fingerprint.as_deref(),
+            )
         })
     }
 
@@ -337,19 +328,7 @@ impl crate::queue_edit::QueuedEditStore for RemoteQueue {
 
     fn normalize_canceled_message(&self, _thread_id: &str, message: &mut Self::Message) {
         // 取消编辑必须保留原暂停状态；若编辑期间队列转为系统暂停，还原后的待发项（含原手动暂停项）须同步升级为系统暂停。
-        if self.paused
-            && !message.direct
-            && (message.state.is_empty()
-                || message.state == "queued"
-                || (message.state == "paused" && message.manual_paused))
-        {
-            let was_manual = message.manual_paused;
-            message.state = "paused".into();
-            message.manual_paused = false;
-            if was_manual || message.reason.is_empty() {
-                message.reason = "原队列已暂停，请手动重试".into();
-            }
-        }
+        crate::queue_edit::normalize_paused_canceled_message(self.paused, true, message);
     }
 
     fn compact_completed_edits(&mut self) {
