@@ -203,8 +203,42 @@ const debugIconIco = ico(debugSvg);
 const mobileDarkFgSvg = graphiteForeground(darkSvg);
 const pwaSvg = withGraphitePlate(mobileDarkFgSvg, { rx: 224, scale: 0.7 });
 const appleTouchSvg = withGraphitePlate(mobileDarkFgSvg, { rx: 0, scale: 0.7 });
+function icns(svgText) {
+  // 直接按 Apple ICNS 容器格式封装 16～1024 全档 PNG 槽位（含 Retina @2x），
+  // 供 Tauri macOS bundler 原样拷贝至 Contents/Resources，彻底规避其运行时 PNG→ICNS 转换报 `No matching IconType`。
+  const slots = [
+    ["icp4", 16],
+    ["ic11", 32],
+    ["icp5", 32],
+    ["ic12", 64],
+    ["ic07", 128],
+    ["ic13", 256],
+    ["ic08", 256],
+    ["ic14", 512],
+    ["ic09", 512],
+    ["ic10", 1024],
+  ];
+  const frameCache = new Map();
+  const chunks = [];
+  let totalLength = 8;
+  for (const [osType, size] of slots) {
+    if (!frameCache.has(size)) frameCache.set(size, png(svgText, size));
+    const frame = frameCache.get(size);
+    const chunkHeader = Buffer.alloc(8);
+    chunkHeader.write(osType, 0, 4, "ascii");
+    chunkHeader.writeUInt32BE(8 + frame.length, 4);
+    chunks.push(chunkHeader, frame);
+    totalLength += 8 + frame.length;
+  }
+  const fileHeader = Buffer.alloc(8);
+  fileHeader.write("icns", 0, 4, "ascii");
+  fileHeader.writeUInt32BE(totalLength, 4);
+  return Buffer.concat([fileHeader, ...chunks]);
+}
+
 const macosSquircleSvg = withMacosSquirclePlate(mobileDarkFgSvg);
-// Tauri macOS bundler 由 PNG 列表生成 .icns；补齐 32 / 128 / 256 / 512 / 1024 五档槽位，避免 Finder 列表或低分屏缩略图模糊。
+// 同时保留 32 / 128 / 256 / 512 / 1024 PNG 资产并生成标准多槽位 .icns 供 tauri.macos.conf.json 直接打包。
+const macosAppIconIcns = icns(macosSquircleSvg);
 const macosAppIconFrames = [
   [32, "32"],
   [128, "128"],
@@ -244,7 +278,9 @@ for (const [path, bytes] of [
 }
 await save("apps/elves/src-tauri/icons/elves-app-icon.ico", appIconIco);
 await save("apps/elves/src-tauri/icons/elves-debug-icon.ico", debugIconIco);
+await save("apps/elves/src-tauri/icons/elves-macos-icon.icns", macosAppIconIcns);
 await save("apps/elves-manager/src-tauri/icons/icon.ico", appIconIco);
+await save("apps/elves-manager/src-tauri/icons/macos-icon.icns", macosAppIconIcns);
 await copyFile(darkSource, resolve(root, "apps/elves/web/elves-startup-logo.svg"));
 await copyFile(lightSource, resolve(root, "apps/elves/web/elves-startup-logo-light.svg"));
 await copyFile(darkSource, resolve(root, "apps/elves/web/elves-about-logo.svg"));

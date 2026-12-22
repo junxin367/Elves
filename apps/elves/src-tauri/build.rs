@@ -44,6 +44,7 @@ fn main() {
         println!("cargo:rerun-if-changed=tauri.macos.conf.json");
         println!("cargo:rerun-if-changed=Info.plist");
         println!("cargo:rerun-if-changed=Entitlements.plist");
+        println!("cargo:rerun-if-changed=icons/elves-macos-icon.icns");
         println!("cargo:rerun-if-changed=icons/elves-macos-icon.png");
         println!("cargo:rerun-if-changed=icons/elves-macos-icon-512.png");
         println!("cargo:rerun-if-changed=icons/elves-macos-icon-256.png");

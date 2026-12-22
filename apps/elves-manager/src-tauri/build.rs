@@ -9,6 +9,7 @@ fn main() {
     }
     #[cfg(target_os = "macos")]
     for icon in [
+        "icons/macos-icon.icns",
         "icons/macos-icon.png",
         "icons/macos-icon-512.png",
         "icons/macos-icon-256.png",
