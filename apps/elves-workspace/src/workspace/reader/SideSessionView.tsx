@@ -2,7 +2,8 @@ import { type ComponentType, type MutableRefObject, useCallback, useEffect, useM
 import type { ScrollAnchorController } from "../../engines/virtual/index";
 import { isThreadSliceActive, sideReceiptOwnerKey, workspaceStores } from "../../stores";
 import { selectThreadTokenUsageVersion } from "../../stores/threadLiveStore";
-import type { ComposerMetricsSnapshot } from "../conversation/composerFooterHelpers";
+import { resolveThreadCompactionControlState } from "../conversation/compactionControl";
+import type { ComposerMetricsSnapshot, ContextWindowUsageInput } from "../conversation/composerFooterHelpers";
 import type { ConversationDockStageOptionalExtras } from "../conversation/ConversationDockStage";
 import {
   type ActiveGoalSnapshot,
@@ -582,14 +583,16 @@ function useSideSessionProjections(params: {
   readonly threadId: string;
   readonly visible: boolean;
   readonly externalWriter: boolean;
+  readonly isRunning: boolean;
   readonly meta: SideSessionMeta;
   readonly threadSlice: SideThreadSlice;
   readonly receiptOwner: SideReceiptOwner;
   readonly authState: AuthControllerState;
   readonly approval: ApprovalController;
   readonly runtime: ReturnType<typeof useSideSessionRuntime>;
+  readonly onNotice?: (message: string, isError?: boolean) => void;
 }) {
-  const { paneId, threadId, visible, externalWriter, meta, threadSlice, receiptOwner, authState, approval, runtime } = params;
+  const { paneId, threadId, visible, externalWriter, isRunning, meta, threadSlice, receiptOwner, authState, approval, runtime, onNotice } = params;
   const { backend, instanceId, isEphemeral, isReadOnly, threadCwd } = meta;
   const isMissing = runtime.missingState.missing || runtime.missingState.checking;
   // 按 6072e9be6 恢复（LP-0242）：侧边会话审批权限严格按侧边会话自身后端独立判定，不借用主会话权限。
@@ -642,15 +645,57 @@ function useSideSessionProjections(params: {
     () => projectSideCompactionState(threadSlice?.compaction ?? null, authState.deviceId),
     [authState.deviceId, threadSlice?.compaction],
   );
+  // 按 6072e9be6 基线对齐（session-menu-controller.js:798-845）：侧边会话与主会话共用 resolveThreadCompactionControlState，
+  // 确保 Antigravity 执行中（threadCaps.compact !== false）与支持原生排队的 Claude 执行中不误置灰压缩按钮。
+  const sideCompactionControl = useMemo(
+    () =>
+      resolveThreadCompactionControlState({
+        capabilities: authState.capabilities,
+        thread: (threadSlice?.thread as Record<string, unknown> | undefined) ?? null,
+        compaction: (threadSlice?.compaction as Record<string, unknown> | undefined) ?? null,
+        activeBackend: backend,
+        instanceId,
+        creating: false,
+        selectedThreadId: threadId || null,
+        readOnly: isReadOnly || isMissing || Boolean(meta.sideExpiredMode) || externalWriter,
+        activeConnected: meta.paneOnline,
+        isRunning,
+        sendingOrBusy: receiptOwner?.activities.sending === true || receiptOwner?.activities.busy === true || receiptOwner?.activities.stopping === true,
+        hasPendingReceipts: pendingReceipts.length > 0,
+        editingMessage: false,
+        // 侧边会话排队取回采用无损合并进草稿，不进入受限 editingQueued 态。
+        editingQueued: false,
+      }),
+    [
+      authState.capabilities,
+      backend,
+      externalWriter,
+      instanceId,
+      isMissing,
+      isReadOnly,
+      isRunning,
+      meta.paneOnline,
+      meta.sideExpiredMode,
+      pendingReceipts.length,
+      receiptOwner?.activities.busy,
+      receiptOwner?.activities.sending,
+      receiptOwner?.activities.stopping,
+      threadId,
+      threadSlice?.compaction,
+      threadSlice?.thread,
+    ],
+  );
   const sideCompactionHandlers = useMemo(
     () =>
       createSideCompactionHandlers({
         threadId,
+        compactionDisabled: sideCompactionControl.compactionDisabled,
         sideController: runtime.sideController,
         loadSideThread: runtime.loadSideThread,
         touchThread: tid => workspaceStores.threadLive.getState().touchThread(tid),
+        onNotice,
       }),
-    [runtime.loadSideThread, runtime.sideController, threadId],
+    [onNotice, runtime.loadSideThread, runtime.sideController, sideCompactionControl.compactionDisabled, threadId],
   );
   const handleHydrateToolOutput = useCallback(
     (itemId: string) => {
@@ -675,6 +720,7 @@ function useSideSessionProjections(params: {
     pendingReceipts,
     sideQueueProps,
     sideCompaction,
+    sideCompactionControl,
     sideCompactionHandlers,
     handleHydrateToolOutput,
   };
@@ -757,6 +803,7 @@ export function SideSessionView(props: SideSessionViewProps) {
     pendingReceipts,
     sideQueueProps,
     sideCompaction,
+    sideCompactionControl,
     sideCompactionHandlers,
     handleHydrateToolOutput,
   } = useSideSessionProjections({
@@ -764,12 +811,14 @@ export function SideSessionView(props: SideSessionViewProps) {
     threadId,
     visible: context.visible,
     externalWriter: threadSlice?.externalWriter === true,
+    isRunning,
     meta,
     threadSlice,
     receiptOwner,
     authState,
     approval,
     runtime,
+    onNotice,
   });
 
   // 用户要求（2026-12-22）：将侧边会话划词浮动条与右键引用接入侧边自身草稿与编辑器，避免缺少 onQuoteMessage 导致无引用菜单。
@@ -912,6 +961,12 @@ export function SideSessionView(props: SideSessionViewProps) {
       onClearAllQuotes={() => runtime.updateDraft(clearTopQuotesOnlyFromDraft)}
       compacting={sideCompaction.compacting}
       compactionState={sideCompaction.compactionState}
+      canCompact={sideCompactionControl.canCompact}
+      compactionDisabled={sideCompactionControl.compactionDisabled}
+      compactionOnline={meta.paneOnline}
+      compactionCanReload={meta.paneOnline}
+      compactionIsClaude={meta.backend === "claude"}
+      onTriggerCompaction={sideCompactionHandlers.onTriggerCompaction}
       onCheckCompactionReceipt={sideCompactionHandlers.onCheckCompactionReceipt}
       onReloadCompaction={sideCompactionHandlers.onReloadCompaction}
       onManualUnlockCompaction={sideCompactionHandlers.onManualUnlockCompaction}
@@ -928,6 +983,8 @@ export function SideSessionView(props: SideSessionViewProps) {
       pendingReceipts={combinedSidePendingReceipts}
       onCheckPendingReceipt={r => void composer.pollPendingReceipt(ownerKey, r.id, { threadId })}
       onGiveUpPendingReceipt={() => void composer.abandonPendingReceipt(ownerKey)}
+      // 按 6072e9be6 基线对齐（composer-view-model.js:842）：向侧边会话上下文圆环及「+」/「/」压缩菜单透传当前侧边线程 tokenUsage，避免显示空态 "—"。
+      contextWindowInfo={(rawThread?.tokenUsage as ContextWindowUsageInput | null | undefined) ?? null}
       composerMetrics={composerMetrics}
       instanceDisplayName={meta.instanceDisplayName}
       models={models}

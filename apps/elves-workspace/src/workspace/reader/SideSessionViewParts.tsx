@@ -420,23 +420,38 @@ export function projectSideCompactionState(
 }
 
 /**
- * 按 6072e9be6 恢复（LP-0027）：为侧边会话提供独立压缩查回执、重新读取与人工解锁回调，仅作用于当前侧边会话，绝不误触主会话重绘。
+ * 按 6072e9be6 恢复（LP-0027 / 2026-12-22 补齐触发入口）：为侧边会话提供独立上下文压缩触发、查回执、重新读取与人工解锁回调，
+ * 仅作用于当前侧边会话，绝不误触主会话重绘。
  */
 export function createSideCompactionHandlers(params: {
   readonly threadId: string;
+  readonly compactionDisabled?: boolean;
   readonly sideController: {
+    readonly triggerCompaction?: (threadId: string, choice?: { readonly reloadThread?: (id: string) => Promise<unknown> }) => Promise<unknown>;
     readonly checkCompactionReceipt: (threadId: string) => Promise<unknown>;
     readonly manuallyUnlockCompaction: (threadId: string, options?: { readonly onUnlocked?: () => void }) => Promise<boolean>;
   };
   readonly loadSideThread: (forceReload?: boolean) => Promise<unknown>;
   readonly touchThread: (threadId: string) => void;
+  readonly onNotice?: (message: string, isError?: boolean) => void;
 }): {
+  readonly onTriggerCompaction: () => void;
   readonly onCheckCompactionReceipt: () => void;
   readonly onReloadCompaction: () => void;
   readonly onManualUnlockCompaction: () => void;
 } {
-  const { threadId, sideController, loadSideThread, touchThread } = params;
+  const { threadId, compactionDisabled = false, sideController, loadSideThread, touchThread, onNotice } = params;
   return {
+    onTriggerCompaction: () => {
+      if (!threadId || compactionDisabled || typeof sideController.triggerCompaction !== "function") return;
+      void sideController
+        .triggerCompaction(threadId, {
+          reloadThread: () => loadSideThread(true),
+        })
+        .catch(error => {
+          onNotice?.(error instanceof Error ? error.message : "上下文压缩失败", true);
+        });
+    },
     onCheckCompactionReceipt: () => {
       if (!threadId) return;
       void sideController.checkCompactionReceipt(threadId);

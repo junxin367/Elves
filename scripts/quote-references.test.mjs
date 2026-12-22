@@ -6697,6 +6697,110 @@ test("[LP-0027] SideSessionView 接入侧边独立压缩恢复横幅与回调：
   assert.match(sideSource, /onManualUnlockCompaction=\{sideCompactionHandlers\.onManualUnlockCompaction\}/);
 });
 
+test("2026-12-22 回归：侧边会话透传 contextWindowInfo 上下文用量，且执行中按基线规则开放 Antigravity/支持排队 Claude 压缩入口", async () => {
+  const ssr = await getQuoteSsrServer();
+  const compactionMod = await ssr.ssrLoadModule("/src/workspace/conversation/compactionControl.ts");
+  const sidePartsMod = await ssr.ssrLoadModule("/src/workspace/reader/SideSessionViewParts.tsx");
+  const footerHelpersMod = await ssr.ssrLoadModule("/src/workspace/conversation/composerFooterHelpers.ts");
+
+  const baseParams = {
+    capabilities: { compact: true },
+    compaction: null,
+    creating: false,
+    selectedThreadId: "side-t1",
+    readOnly: false,
+    activeConnected: true,
+    isRunning: true,
+    sendingOrBusy: false,
+    hasPendingReceipts: false,
+    editingMessage: false,
+    editingQueued: false,
+  };
+
+  // Antigravity 执行中默认允许压缩（除非 thread.capabilities.compact === false）
+  const agyRunning = compactionMod.resolveThreadCompactionControlState({
+    ...baseParams,
+    activeBackend: "antigravity",
+    thread: { id: "side-t1", capabilities: { compact: true } },
+  });
+  assert.equal(agyRunning.canCompact, true);
+  assert.equal(agyRunning.compactionDisabled, false);
+
+  const agyUnsupported = compactionMod.resolveThreadCompactionControlState({
+    ...baseParams,
+    activeBackend: "antigravity",
+    thread: { id: "side-t1", capabilities: { compact: false } },
+  });
+  assert.equal(agyUnsupported.compactionDisabled, true);
+
+  // Codex 执行中保持禁用（对齐基线 6072e9be6 session-menu-controller.js:806）
+  const codexRunning = compactionMod.resolveThreadCompactionControlState({
+    ...baseParams,
+    activeBackend: "codex",
+    thread: { id: "side-t1", capabilities: { compact: true } },
+  });
+  assert.equal(codexRunning.canCompact, true);
+  assert.equal(codexRunning.compactionDisabled, true);
+
+  // Claude 执行中仅在 remoteQueue / nativeQueue 可用时放行
+  const claudeNoQueue = compactionMod.resolveThreadCompactionControlState({
+    ...baseParams,
+    activeBackend: "claude",
+    thread: { id: "side-t1", capabilities: { compact: true, remoteQueue: false, nativeQueue: false } },
+  });
+  assert.equal(claudeNoQueue.compactionDisabled, true);
+
+  const claudeWithQueue = compactionMod.resolveThreadCompactionControlState({
+    ...baseParams,
+    activeBackend: "claude",
+    thread: { id: "side-t1", capabilities: { compact: true, remoteQueue: true } },
+  });
+  assert.equal(claudeWithQueue.compactionDisabled, false);
+
+  // onTriggerCompaction 在禁用态拦截、可用态触发 sideController.triggerCompaction
+  const calls = [];
+  const disabledHandlers = sidePartsMod.createSideCompactionHandlers({
+    threadId: "side-t1",
+    compactionDisabled: true,
+    sideController: {
+      triggerCompaction: async tid => calls.push(tid),
+      checkCompactionReceipt: async () => {},
+      manuallyUnlockCompaction: async () => true,
+    },
+    loadSideThread: async () => {},
+    touchThread: () => {},
+  });
+  disabledHandlers.onTriggerCompaction();
+  assert.equal(calls.length, 0, "禁用态不得触发侧边压缩请求");
+
+  const enabledHandlers = sidePartsMod.createSideCompactionHandlers({
+    threadId: "side-t1",
+    compactionDisabled: false,
+    sideController: {
+      triggerCompaction: async tid => calls.push(tid),
+      checkCompactionReceipt: async () => {},
+      manuallyUnlockCompaction: async () => true,
+    },
+    loadSideThread: async () => {},
+    touchThread: () => {},
+  });
+  enabledHandlers.onTriggerCompaction();
+  assert.deepEqual(calls, ["side-t1"], "可用态必须触发当前侧边会话压缩请求");
+
+  // 确认 contextWindowInfo 透传与 resolveContextUsageInput 还原一致
+  const sideSource = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/reader/SideSessionView.tsx"), "utf8");
+  assert.match(sideSource, /contextWindowInfo=\{\(rawThread\?\.tokenUsage as ContextWindowUsageInput \| null \| undefined\) \?\? null\}/);
+  assert.match(sideSource, /canCompact=\{sideCompactionControl\.canCompact\}/);
+  assert.match(sideSource, /compactionDisabled=\{sideCompactionControl\.compactionDisabled\}/);
+  assert.match(sideSource, /onTriggerCompaction=\{sideCompactionHandlers\.onTriggerCompaction\}/);
+  assert.match(sideSource, /compactionOnline=\{meta\.paneOnline\}/);
+  assert.match(sideSource, /compactionCanReload=\{meta\.paneOnline\}/);
+  assert.match(sideSource, /compactionIsClaude=\{meta\.backend === "claude"\}/);
+
+  const sampleUsage = { modelContextWindow: 200000, last: { totalTokens: 84000 } };
+  assert.deepEqual(footerHelpersMod.resolveContextUsageInput(sampleUsage, null), sampleUsage);
+});
+
 // LP-0027 尾项：旧用例搬自 ref/scripts/harness-ui-state/19-scroll-install-focus-catalog.case.mjs:4959-4974 & :3193-3300
 test("[LP-0027] Skill 后台预热拦截 sideIdleReleased 与 threadMissing/threadMissingChecking，主会话透传 onReloadCompaction", async () => {
   const ssr = await getQuoteSsrServer();
