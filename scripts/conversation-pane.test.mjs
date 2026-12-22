@@ -3885,6 +3885,38 @@ test("[LP-0240] Markdown <br> 安全渲染、压缩/审批锁定收敛运行分�
   const manyReplies = viewProjectors.extractClaudeQuestionReplies(fixtures.manyItem);
   const manyHtml = renderToStaticMarkup(React.createElement(rowMod.QuestionRepliesContent, { questionReplies: manyReplies }));
   assert.equal((manyHtml.match(/class="user-reply-entry/g) || []).length, 35, "超过 32 项多选与冗余逗号应完整解析且不漏入补充");
+
+  // 6) 对齐基线 6072e9be6：提问卡片与已回答气泡共用绿色 4px 圆角行内推荐徽标，且选项标签保持普通行内流（禁用 flex-wrap 以免长文本挤成单独一行）
+  const prefixOptionHtml = renderToStaticMarkup(
+    React.createElement(dockStageMod.QuestionOptionLabelContent, {
+      label: "(Recommended) 保留现有架构并补充长文案边界用例以确保推荐标签与正文首行同行展示",
+    }),
+  );
+  assertMatches(prefixOptionHtml, /class="question-option-copy[^"]*whitespace-normal[^"]*\[overflow-wrap:anywhere\]"/);
+  assertMatches(prefixOptionHtml, /class="question-option-label block\b[^"]*"/);
+  assertNotMatches(
+    prefixOptionHtml,
+    /class="question-option-label[^"]*\b(?:inline-flex|flex-wrap)\b/,
+    "选项标签不得使用 inline-flex/flex-wrap 导致推荐徽标单独一行",
+  );
+  assertMatches(
+    prefixOptionHtml,
+    /class="question-rec-badge inline-block rounded-\[4px\] bg-\[color-mix\(in_srgb,var\(--green\)_14%,transparent\)\] px-\[5px\] py-0 align-\[1px\] text-\[0\.71429rem\] font-semibold leading-\[1\.45\] whitespace-nowrap text-\[color:color-mix\(in_srgb,var\(--green\)_72%,currentColor\)\] question-rec-badge--prefix ml-0 mr-\[5px\]"[^>]*>推荐<\/span><span class="question-option-label-text">/,
+  );
+  const suffixOptionHtml = renderToStaticMarkup(
+    React.createElement(dockStageMod.QuestionOptionLabelContent, {
+      label: "延迟 320ms 再切换到下一状态（推荐）",
+    }),
+  );
+  assertMatches(
+    suffixOptionHtml,
+    /<span class="question-option-label-text">延迟 320ms 再切换到下一状态<\/span><span data-role="question-rec-badge" data-rec-position="suffix" class="question-rec-badge inline-block rounded-\[4px\] bg-\[color-mix\(in_srgb,var\(--green\)_14%,transparent\)\] px-\[5px\] py-0 align-\[1px\] text-\[0\.71429rem\] font-semibold leading-\[1\.45\] whitespace-nowrap text-\[color:color-mix\(in_srgb,var\(--green\)_72%,currentColor\)\] ml-\[5px\]">推荐<\/span>/,
+  );
+  assertMatches(
+    agyHtml,
+    /class="question-rec-badge inline-block rounded-\[4px\] bg-\[color-mix\(in_srgb,var\(--green\)_14%,transparent\)\][^"]*question-rec-badge--prefix ml-0 mr-\[5px\]"/,
+    "已回答气泡须与问答卡片复用同一绿色 4px 圆角行内推荐徽标",
+  );
 });
 
 test("[LP-0640] userDisplayContent 保留 displayText 原文并解析 Codex 异步问答回复与原生浏览器上下文包装（旧位置 user-content.js:66-177）", () => {

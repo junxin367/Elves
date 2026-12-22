@@ -5,7 +5,7 @@ import { session as protocolSession } from "../../protocol/core/state";
 import type { MessageEditCapabilities, MessageEditOnboardingState } from "../../protocol/messages/message-edit";
 import { useThreadLiveStore } from "../../stores/threadLiveStore";
 import { type ParsedQuestionReplyEntries, parseQuestionReplyEntries } from "../workspaceViewProjectors";
-import type { QuestionOptionDisplay } from "./ConversationDockStage";
+import { type QuestionOptionDisplay, QuestionRecBadge } from "./ConversationDockStage";
 import type { useConversationPaneInteractions } from "./ConversationPaneHelpers";
 import {
   type ConversationPaneIdentity,
@@ -248,18 +248,7 @@ export function UserInlineSkillsStrip({
 export { parseQuestionReplyEntries, type ParsedQuestionReplyEntries };
 
 function QuestionReplyEntryOptionLabel({ entry }: { readonly entry: QuestionOptionDisplay }) {
-  const badge = entry.recommended ? (
-    <span
-      data-role="question-rec-badge"
-      data-rec-position={entry.recommendedPosition ?? "suffix"}
-      className={cn(
-        "question-rec-badge inline-flex shrink-0 items-center rounded-full bg-accent-solid/14 px-1.5 py-[1px] text-[0.71429rem] font-medium leading-[1.35] text-accent-text",
-        entry.recommendedPosition === "prefix" ? "question-rec-badge--prefix ml-0 mr-[5px]" : "ml-1.5",
-      )}
-    >
-      推荐
-    </span>
-  ) : null;
+  const badge = entry.recommended ? <QuestionRecBadge position={entry.recommendedPosition === "prefix" ? "prefix" : "suffix"} /> : null;
   return (
     <>
       {entry.recommendedPosition === "prefix" ? badge : null}

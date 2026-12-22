@@ -14,6 +14,7 @@ import {
   DockComposerContextBar,
   type QuestionOptionDisplay,
   QuestionOptionLabelContent,
+  QuestionRecBadge,
   attachApprovalComposerFocusListeners,
   createApprovalComposerFocusOverlayDescriptor,
   focusInvalidElicitationField,
@@ -43,6 +44,7 @@ import type { QueueDisplayItem } from "./QueueSection";
 export {
   APPROVAL_OUTSIDE_EXEMPT_SELECTOR,
   QuestionOptionLabelContent,
+  QuestionRecBadge,
   attachApprovalComposerFocusListeners,
   createApprovalComposerFocusOverlayDescriptor,
   focusInvalidElicitationField,

@@ -340,25 +340,33 @@ export function focusInvalidElicitationField(
   return true;
 }
 
-export function QuestionOptionLabelContent({ label, description = "" }: { readonly label: string; readonly description?: string }) {
-  const display = splitQuestionOptionDisplay(label, description);
-  const badge = display.recommended ? (
+// 按基线 6072e9be6（conversation.css:1319-1321 & docs/product-standards/core/product-behavior.md）恢复：
+// 提问卡片与已回答用户气泡共用绿色 4px 圆角行内推荐徽标，严禁改用 inline-flex flex-wrap 容器，
+// 以免选项文字较长时 Flexbox 将整个文字块或后置标签挤成单独一行。
+export function QuestionRecBadge({ position }: { readonly position: "prefix" | "suffix" }) {
+  return (
     <span
       data-role="question-rec-badge"
-      data-rec-position={display.recommendedPosition ?? "suffix"}
+      data-rec-position={position}
       className={cn(
-        "question-rec-badge inline-flex shrink-0 items-center rounded-full bg-accent-solid/14 px-1.5 py-[1px] text-[0.71429rem] font-medium leading-[1.35] text-accent-text",
-        display.recommendedPosition === "prefix" ? "question-rec-badge--prefix mr-1.5" : "ml-1.5",
+        "question-rec-badge inline-block rounded-[4px] bg-[color-mix(in_srgb,var(--green)_14%,transparent)] px-[5px] py-0 align-[1px] text-[0.71429rem] font-semibold leading-[1.45] whitespace-nowrap text-[color:color-mix(in_srgb,var(--green)_72%,currentColor)]",
+        position === "prefix" ? "question-rec-badge--prefix ml-0 mr-[5px]" : "ml-[5px]",
       )}
     >
       推荐
     </span>
-  ) : null;
+  );
+}
+
+export function QuestionOptionLabelContent({ label, description = "" }: { readonly label: string; readonly description?: string }) {
+  const display = splitQuestionOptionDisplay(label, description);
+  const badge = display.recommended ? <QuestionRecBadge position={display.recommendedPosition === "prefix" ? "prefix" : "suffix"} /> : null;
   return (
-    <span className="question-option-copy flex min-w-0 flex-1 flex-col gap-[2px] leading-[1.45]">
-      <span className="question-option-label inline-flex flex-wrap items-center text-[0.89286rem] font-medium leading-[1.42] text-fg">
+    <span className="question-option-copy flex min-w-0 flex-1 flex-col gap-[2px] whitespace-normal leading-[1.45] [overflow-wrap:anywhere]">
+      {/* 对齐基线 6072e9be6 conversation.css:1317,1520：普通行内文本流排布，确保推荐标签始终与首行/末行文字同行 */}
+      <span className="question-option-label block text-[0.89286rem] font-medium leading-[1.42] text-fg">
         {display.recommendedPosition === "prefix" ? badge : null}
-        <span className="question-option-label-text break-words">{display.label}</span>
+        <span className="question-option-label-text">{display.label}</span>
         {display.recommendedPosition === "suffix" ? badge : null}
       </span>
       {display.description ? <span className="question-option-desc text-[0.78571rem] leading-[1.45] text-muted">{display.description}</span> : null}
