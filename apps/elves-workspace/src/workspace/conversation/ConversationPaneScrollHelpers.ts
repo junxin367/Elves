@@ -14,7 +14,7 @@ import {
   shouldSuppressReadReport,
 } from "./conversationModel";
 import type { VideoPreviewTarget } from "./conversationPaneTypes";
-import { buildStagedVideoUrl, safeInlineSvgSource } from "./localInputsBridge";
+import { buildStagedVideoUrl, resolveAttachmentOriginalImageSrc, safeInlineSvgSource } from "./localInputsBridge";
 
 // 按 6072e9be6 恢复（LP-0390）：计算 MediaLightbox allowSvg 标记，放行安全内联 SVG 与流程图
 export function shouldAllowSvgInLightbox(src: string | undefined, isFlowchart = false): boolean {
@@ -292,8 +292,10 @@ function useConversationMediaLightboxes({
     });
   }, []);
 
+  // 用户要求（2026-12-22）：点击输入框图片放大预览与缩略图、右键复制复用同一原图解析真源 resolveAttachmentOriginalImageSrc，
+  // 确保队列/定时取回缺少 previewUrl 的 staged-image 可正常放大查看，且剥离 /thumbnail 后缀显示完整原图。
   const handlePreviewAttachmentImage = useCallback((attachment: ComposerAttachmentRef) => {
-    const src = attachment.previewUrl || attachment.dataUrl || "";
+    const src = resolveAttachmentOriginalImageSrc(attachment);
     if (!src) return;
     const item: TranscriptMediaAsset = { id: attachment.id, kind: "image", url: src, alt: attachment.name };
     setLightboxState({

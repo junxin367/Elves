@@ -8,6 +8,7 @@ import { canonicalImageMime } from "../../engines/markdown/attachments";
 import type { ComposerDraftPayload } from "../runtime/composerController";
 import { queuedMessageInputDraft } from "./composerFileMentions";
 import type { ComposerAttachmentRef, FileMentionChip, InlineQuoteChip, SkillChip, TopQuoteCard } from "./conversationModel";
+import { type RawDesktopLocalInput, buildStagedImageUrl } from "./localInputsBridge";
 
 const MAX_FALLBACK_INLINE_IMAGE_BYTES = 5 * 1024 * 1024;
 const SUPPORTED_FALLBACK_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
@@ -325,8 +326,13 @@ function toComposerAttachmentRef(raw: Record<string, unknown>, index: number, de
           : rawKind === "folder"
             ? "folder"
             : "file";
+  const legacyDesktop = raw.legacyDesktop === true;
+  const stagedSlot = hasStaged ? (raw.staged as RawDesktopLocalInput["staged"]) : undefined;
   const dataUrl = readNonEmptyString(raw.dataUrl);
-  const previewUrl = readNonEmptyString(raw.previewUrl) ?? readNonEmptyString(raw.url) ?? dataUrl;
+  // 用户要求（2026-12-22）：队列取回的 staged-image 须补齐原图 previewUrl（服务端 restage_queued_image 仅返回 staged 槽位），
+  // 保持与正常添加图片一致，确保放大预览与重新排队缩略图均可用。
+  const stagedPreviewUrl = kind === "staged-image" && stagedSlot ? (buildStagedImageUrl({ staged: stagedSlot, legacyDesktop }) ?? undefined) : undefined;
+  const previewUrl = readNonEmptyString(raw.previewUrl) ?? readNonEmptyString(raw.url) ?? stagedPreviewUrl ?? dataUrl;
   return {
     id: readNonEmptyString(raw.id) ?? `withdrawn-att-${index}`,
     kind,
@@ -337,6 +343,7 @@ function toComposerAttachmentRef(raw: Record<string, unknown>, index: number, de
     ...(Number.isSafeInteger(raw.size) ? { size: raw.size as number } : {}),
     ...(dataUrl ? { dataUrl } : {}),
     ...(hasStaged ? { staged: { ...(raw.staged as Record<string, unknown>) } } : {}),
+    ...(hasStaged && legacyDesktop ? { legacyDesktop: true } : {}),
   } as ComposerAttachmentRef;
 }
 

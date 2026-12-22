@@ -1,6 +1,7 @@
 import { Button, FileIcon, Icon } from "@elves/ui";
 import { performAndroidHapticFeedback } from "../../../../../assets/harness/platform.js";
 import type { ComposerAttachmentRef } from "./conversationCoreModel";
+import { resolveAttachmentOriginalImageSrc } from "./localInputsBridge";
 import type { QueuedEditRecoveryState } from "./transcriptFeaturesModel";
 
 export type ExtendedQueuedEditRecoveryState = QueuedEditRecoveryState & {
@@ -399,7 +400,7 @@ export function QueuedInlineAttachments({ attachments }: { readonly attachments?
   const mediaThumb = firstMedia
     ? firstMedia.kind === "video"
       ? firstMedia.posterUrl || firstMedia.previewUrl
-      : firstMedia.previewUrl || firstMedia.dataUrl
+      : resolveAttachmentOriginalImageSrc(firstMedia)
     : "";
   const mediaNames = media.map(item => item.name).filter(Boolean);
   const imageTitle = media.length > 1 ? `共 ${media.length} 张图片${mediaNames.length ? `：${mediaNames.join("、")}` : ""}` : firstMedia?.name || "图片附件";

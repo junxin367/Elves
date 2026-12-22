@@ -1736,9 +1736,56 @@ test("LP-0076：hydrateWithdrawnOrdinaryDraft 还原无 kind 的 raw.images 为 
   assert.equal(restored.attachments.length, 3, "取回普通草稿须同时还原图片、视频与文件附件");
   assert.equal(restored.attachments[0].kind, "staged-image", "服务端重暂存图片无 kind 字段时应还原为 staged-image");
   assert.deepEqual(restored.attachments[0].staged, { id: "11111111-1111-4111-8111-111111111111", index: 0, entries: 1 });
+  assert.equal(
+    restored.attachments[0].previewUrl,
+    "/api/input-files/11111111-1111-4111-8111-111111111111/0/image",
+    "取回的 staged-image 须补齐原图 previewUrl，确保放大预览与重新排队缩略图可用",
+  );
   assert.equal(restored.attachments[1].kind, "file");
   assert.equal(restored.attachments[1].staged.id, "22222222-2222-4222-8222-222222222222", "视频保留暂存槽位用于普通草稿封面预览与播放");
   assert.equal(restored.attachments[2].name, "doc.txt");
+
+  // 旧版桌面 staged-image（legacyDesktop: true）须保留标记并生成 /api/desktop/input-files/... 原图地址
+  const legacyRestored = hydrateWithdrawnOrdinaryDraft({
+    prompt: "旧桌面暂存图",
+    images: [
+      {
+        name: "legacy.png",
+        mime: "image/png",
+        size: 512,
+        legacyDesktop: true,
+        staged: { id: "44444444-4444-4444-8444-444444444444", index: 0, entries: 1 },
+      },
+    ],
+  });
+  assert.equal(legacyRestored.attachments[0].legacyDesktop, true);
+  assert.equal(legacyRestored.attachments[0].previewUrl, "/api/desktop/input-files/44444444-4444-4444-8444-444444444444/0/image");
+
+  // 放大预览与队列行缩略图须统一复用 resolveAttachmentOriginalImageSrc（即使历史草稿缺 previewUrl 或带 /thumbnail 后缀也可看原图）
+  const { resolveAttachmentOriginalImageSrc } = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/localInputsBridge.ts");
+  assert.equal(
+    resolveAttachmentOriginalImageSrc({
+      id: "legacy-missing-preview",
+      kind: "staged-image",
+      name: "no-preview.png",
+      staged: { id: "11111111-1111-4111-8111-111111111111", index: 0, entries: 1 },
+    }),
+    "/api/input-files/11111111-1111-4111-8111-111111111111/0/image",
+  );
+  assert.equal(
+    resolveAttachmentOriginalImageSrc({
+      id: "thumb-url",
+      kind: "image",
+      name: "remote.png",
+      previewUrl: "/api/images/abcdefghijklmnopqrst1234/thumbnail",
+    }),
+    "/api/images/abcdefghijklmnopqrst1234",
+  );
+  const { readFile } = await import("node:fs/promises");
+  const scrollHelpersSrc = await readFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationPaneScrollHelpers.ts"), "utf8");
+  assert.match(scrollHelpersSrc, /const handlePreviewAttachmentImage = useCallback\([\s\S]{0,160}resolveAttachmentOriginalImageSrc\(attachment\)/);
+  const queuePartsSrc = await readFile(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/QueueRowParts.tsx"), "utf8");
+  assert.match(queuePartsSrc, /resolveAttachmentOriginalImageSrc\(firstMedia\)/);
 
   // 额外分支：无 staged 的内联图片与 raw.videos 项
   const extraDraft = hydrateWithdrawnOrdinaryDraft({

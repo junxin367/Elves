@@ -1830,6 +1830,14 @@ test("[Wave2] 聊天定时发送全链路：控制器前台合流/撤回/取消�
       draft: {
         prompt: "@src/demo.ts 「重要」 定时检查",
         skills: [],
+        images: [
+          {
+            name: "sched.png",
+            mime: "image/png",
+            size: 321,
+            staged: { id: "55555555-5555-4555-8555-555555555555", index: 0, entries: 1 },
+          },
+        ],
         quotes: [{ id: "tq-s1", kind: "file", path: "README.md", text: "说明" }],
         composerDraft: {
           text: "  定时检查",
@@ -1848,6 +1856,13 @@ test("[Wave2] 聊天定时发送全链路：控制器前台合流/撤回/取消�
   assert.equal(nestedSchedDraft.inlineQuotes.length, 1);
   assert.equal(nestedSchedDraft.inlineQuotes[0]._offset, 2, "前导补空格后 inlineQuote._offset 须同步 +1");
   assert.equal(nestedSchedDraft.quotes.length, 1);
+  assert.equal(nestedSchedDraft.attachments.length, 1);
+  assert.equal(nestedSchedDraft.attachments[0].kind, "staged-image");
+  assert.equal(
+    nestedSchedDraft.attachments[0].previewUrl,
+    "/api/input-files/55555555-5555-4555-8555-555555555555/0/image",
+    "定时撤回暂存图片须补齐原图 previewUrl",
+  );
 
   // 2) LP-0517：ScheduledMessagesListBar 空正文显示「（仅附件）」且保留引用角标与状态文案
   const auxPartsMod = await loadWorkspaceSsrModule("/src/workspace/conversation/ComposerAuxBarsParts.tsx");

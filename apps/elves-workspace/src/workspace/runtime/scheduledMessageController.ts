@@ -6,6 +6,7 @@
 
 import type { ScheduledMessageItem } from "../conversation/composerAutocompleteModel";
 import { queuedMessageInputDraft } from "../conversation/composerFileMentions";
+import { type RawDesktopLocalInput, buildStagedImageUrl } from "../conversation/localInputsBridge";
 import { type ReceiptEnvelope, createIdempotencyKey, normalizeReceiptEnvelopeState, toApiError } from "./authController";
 
 export interface ScheduledMessageSummary {
@@ -168,7 +169,18 @@ export function buildScheduledWithdrawalDraft(
   const shiftList = (list: readonly Record<string, unknown>[]) =>
     list.map(item => (typeof item._offset === "number" ? { ...item, _offset: item._offset + shift } : { ...item }));
   const images = Array.isArray(source.images)
-    ? (source.images as Record<string, unknown>[]).map(img => ({ ...img, kind: img.staged ? "staged-image" : "inline" }))
+    ? (source.images as Record<string, unknown>[]).map(img => {
+        const kind = img.staged ? "staged-image" : "inline";
+        const legacyDesktop = img.legacyDesktop === true;
+        // 与排队取回保持一致：定时撤回返回的暂存图缺 previewUrl 时通过 buildStagedImageUrl 补齐原图地址，支持立即放大查看。
+        const previewUrl =
+          (typeof img.previewUrl === "string" && img.previewUrl.trim()) ||
+          (typeof img.url === "string" && img.url.trim()) ||
+          (img.staged ? buildStagedImageUrl({ staged: img.staged as RawDesktopLocalInput["staged"], legacyDesktop }) : null) ||
+          (typeof img.dataUrl === "string" && img.dataUrl.trim()) ||
+          undefined;
+        return { ...img, kind, ...(previewUrl ? { previewUrl } : {}), ...(legacyDesktop ? { legacyDesktop: true } : {}) };
+      })
     : [];
   const files = Array.isArray(source.files) ? (source.files as Record<string, unknown>[]).map(file => ({ ...file })) : [];
   const quotes =
