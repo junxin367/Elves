@@ -22,6 +22,11 @@ on:
         options:
           - macos-latest
           - macos-15-intel
+      skip_tests:
+        description: "跳过 Rust 单测 job（仅在同提交已通过单测、需快速补打 .app 包时勾选）"
+        required: false
+        default: false
+        type: boolean
   push:
     tags:
       - "macos-*"
@@ -34,8 +39,11 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  macos-client:
-    name: Build Elves macOS (${{ inputs.target || 'aarch64-apple-darwin' }})
+  # 拆分并行的测试与打包两个 job，各自独享 60 分钟上限并独立缓存 Rust 编译产物，
+  # 避免冷缓存 macOS runner 上串行执行单测 + 重复 cargo check + 双应用 release 打包撞上超时。
+  macos-tests:
+    name: Test Elves macOS (${{ inputs.target || 'aarch64-apple-darwin' }})
+    if: ${{ !inputs.skip_tests }}
     runs-on: ${{ inputs.runner || 'macos-latest' }}
     timeout-minutes: 60
     env:
@@ -59,15 +67,19 @@ jobs:
           targets: ${{ env.MACOS_TARGET }}
           components: rustfmt
 
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "macos-tests-${{ inputs.runner || 'macos-latest' }}"
+          cache-on-failure: true
+
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Typecheck and build modern workspace & proxy manager
+      - name: Build assets required for Rust tests
         run: |
           npm --prefix apps/elves-management run assets:brand
-          npm run workspace:check
           npm run workspace:build
-          npm --prefix apps/elves-management run check
           npm --prefix apps/elves-management run build:manager
 
       - name: Verify Rust core & harness tests on macOS
@@ -97,9 +109,47 @@ jobs:
           cargo test --locked ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} -p elves --lib macos::tests
           cargo test --locked ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} -p elves-manager --lib
 
-      - name: Check Elves & Proxy Manager macOS targets
+  macos-bundle:
+    name: Build Elves macOS (${{ inputs.target || 'aarch64-apple-darwin' }})
+    runs-on: ${{ inputs.runner || 'macos-latest' }}
+    timeout-minutes: 60
+    env:
+      MACOS_TARGET: ${{ inputs.target || 'aarch64-apple-darwin' }}
+      # 统一锁定与 tauri.macos.conf.json minimumSystemVersion 一致的最低系统部署目标，避免 C/ObjC 依赖按宿主机 macOS 15 链接导致低版本运行崩溃。
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ env.MACOS_TARGET }}
+          components: rustfmt
+
+      - name: Cache Rust release dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "macos-bundle-${{ inputs.runner || 'macos-latest' }}-${{ inputs.target || 'aarch64-apple-darwin' }}"
+          cache-on-failure: true
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Typecheck and build modern workspace & proxy manager
         run: |
-          cargo check --locked --target "${MACOS_TARGET}" -p elves -p elves-manager
+          npm --prefix apps/elves-management run assets:brand
+          npm run workspace:check
+          npm run workspace:build
+          npm --prefix apps/elves-management run check
+          npm --prefix apps/elves-management run build:manager
 
       - name: Build Elves & Proxy Manager macOS bundles
         env:
@@ -144,15 +194,18 @@ jobs:
             (cd apps/elves-manager && npx --yes "@tauri-apps/cli@${TAURI_CLI_VERSION}" build --target "${MACOS_TARGET}" --config "${GITHUB_WORKSPACE}/apps/elves-manager/src-tauri/tauri.macos.conf.json" --bundles app,dmg -- --locked)
           fi
 
-          # 校验主二进制可执行位（0755）并统一使用 macOS 原生 ditto 封装 .app.zip：
+          # 校验主二进制可执行位（0755）、目标架构并统一使用 macOS 原生 ditto 封装 .app.zip：
           # 严禁让 actions/upload-artifact 直接上传裸 .app 目录（其内置 ZIP 归档会剥离 POSIX +x 可执行权限与符号链接，导致下载解压后双击无法启动）。
           test -x "${BUNDLE_DIR}/Elves.app/Contents/MacOS/elves"
           test -x "${BUNDLE_DIR}/Elves Proxy Manager.app/Contents/MacOS/elves-manager"
+          file "${BUNDLE_DIR}/Elves.app/Contents/MacOS/elves"
+          file "${BUNDLE_DIR}/Elves Proxy Manager.app/Contents/MacOS/elves-manager"
           ditto -c -k --sequesterRsrc --keepParent "${BUNDLE_DIR}/Elves.app" "${DIST_DIR}/Elves-${MACOS_TARGET}.app.zip"
           ditto -c -k --sequesterRsrc --keepParent "${BUNDLE_DIR}/Elves Proxy Manager.app" "${DIST_DIR}/Elves-Proxy-Manager-${MACOS_TARGET}.app.zip"
           if [ -d "${DMG_DIR}" ]; then
             find "${DMG_DIR}" -maxdepth 1 -type f -name "*.dmg" -exec cp -p {} "${DIST_DIR}/" \;
           fi
+          ls -lh "${DIST_DIR}"
 
       - name: Upload macOS bundle artifacts
         uses: actions/upload-artifact@v4
