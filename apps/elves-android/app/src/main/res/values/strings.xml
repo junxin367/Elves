@@ -1,6 +1,6 @@
 <resources>
     <string name="app_name">Elves</string>
-    <string name="login_description">输入访问密钥，继续使用你的 Codex 会话。</string>
+    <string name="login_description">输入访问密钥，继续使用你的会话。</string>
     <string name="login_origin_label">服务链接</string>
     <string name="login_origin_hint">https://域名 或 http://服务器地址:端口</string>
     <string name="login_key_label">访问密钥</string>

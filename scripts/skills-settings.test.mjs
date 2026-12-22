@@ -957,7 +957,7 @@ async function mountWorkspaceLoginInBrowser(browser, { android = false, apiHandl
 }
 
 // LP-0672（旧位置 assets/harness/features/session/login.js:186,191-226；旧用例 01-navigation-settings.case.mjs）
-test("[LP-0672] 远程登录页副标题与显示/隐藏密钥按钮切换后保留原光标选区", async () => {
+test("[LP-0672] 远程登录页副标题、错误提示预留高度不挤压布局与显示/隐藏密钥按钮保留光标选区", async () => {
   await mountWorkspaceLoginInBrowser(sharedBrowser, {
     apiHandlerSource: `async path => {
       if (path === "/api/session") throw Object.assign(new Error("未授权"), { code: 401 });
@@ -968,7 +968,38 @@ test("[LP-0672] 远程登录页副标题与显示/隐藏密钥按钮切换后保
   await sharedBrowser.waitFor("Boolean(document.getElementById('elves-access-key'))");
 
   const subtitle = await sharedBrowser.cdp.eval(`document.querySelector('header p')?.textContent?.trim() || ""`);
-  assert.equal(subtitle, "输入访问密钥，继续使用你的 Codex 会话。", "登录页副标题必须与 6072e9be6 login.js:186 一致");
+  assert.equal(subtitle, "输入访问密钥，继续使用你的会话。", "登录页副标题须移除 Codex 单一指代并与 Android 保持一致");
+
+  const measureRects = () =>
+    sharedBrowser.cdp.eval(`(() => {
+      const top = sel => document.querySelector(sel)?.getBoundingClientRect().top ?? null;
+      return {
+        headerTop: top("header"),
+        inputTop: top("#elves-access-key"),
+        submitTop: top("#elves-login-submit"),
+        statusTop: top("#pair-status"),
+        helpTop: top("details"),
+        hintHidden: document.getElementById("elves-login-hint")?.hidden ?? null,
+        hintText: document.getElementById("elves-login-hint")?.textContent?.trim() || "",
+      };
+    })()`);
+
+  const beforeErrorRects = await measureRects();
+  assert.equal(beforeErrorRects.hintHidden, false, "提示槽位应始终占位，不使用 hidden 切换引发跳动");
+  assert.equal(beforeErrorRects.hintText, "");
+
+  await sharedBrowser.cdp.eval(`(() => {
+    const input = document.getElementById("elves-access-key");
+    window.__ISLAND__.setReactInputValue(input, "short");
+    document.getElementById("elves-login-submit").click();
+  })()`);
+  await sharedBrowser.waitFor(`(document.getElementById("elves-login-hint")?.textContent || "").includes("8–256")`);
+  const withErrorRects = await measureRects();
+  assert.equal(withErrorRects.headerTop, beforeErrorRects.headerTop, "校验错误提示出现时标题位置不得上移");
+  assert.equal(withErrorRects.inputTop, beforeErrorRects.inputTop, "校验错误提示出现时输入框位置不得偏移");
+  assert.equal(withErrorRects.submitTop, beforeErrorRects.submitTop, "校验错误提示出现时主按钮位置不得下移");
+  assert.equal(withErrorRects.statusTop, beforeErrorRects.statusTop, "校验错误提示出现时状态文字位置不得下移");
+  assert.equal(withErrorRects.helpTop, beforeErrorRects.helpTop, "校验错误提示出现时帮助折叠栏位置不得下移");
 
   await sharedBrowser.cdp.eval(`(() => {
     const input = document.getElementById("elves-access-key");

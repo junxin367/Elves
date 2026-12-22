@@ -349,8 +349,8 @@ function RemoteAccessKeyPanel({
   onOpenSettings,
 }: RemoteAccessKeyPanelProps) {
   return (
-    // 按 6072e9be6 恢复（LP-0672）：旧位置 assets/harness/features/session/login.js:186
-    <LoginPanel description="输入访问密钥，继续使用你的 Codex 会话。">
+    // 用户要求（2026-12-22）：Elves 已支持 Codex/Claude/Antigravity 多实例，移除副标题中的 Codex 单一指代，与 Android strings.xml 保持一致。
+    <LoginPanel description="输入访问密钥，继续使用你的会话。">
       <form noValidate aria-busy={isAuthenticating || isChecking} onSubmit={onSubmit} className="m-0 grid gap-0">
         <label htmlFor="elves-access-key" className="mb-2 text-[0.85714rem] leading-[1.5] font-medium text-fg">
           访问密钥
@@ -392,12 +392,12 @@ function RemoteAccessKeyPanel({
             </ActionInputButton>
           }
         />
+        {/* 用户要求（2026-12-22，遵循 DESIGN.md 第 31/31.1 条）：校验与错误提示始终预留 1 行稳定高度（min-h-[1.7em]，留 0.1em 余量覆盖中英文混排与 LayoutUnit 亚像素取整），避免出现/消失时挤压标题与主按钮；需同步核对下方主按钮 mt-2（总间距 6+18.7+8≈33px）。 */}
         <p
           id="elves-login-hint"
           aria-live="polite"
           aria-atomic="true"
-          hidden={!effectiveError}
-          className={cn("mt-[7px] mb-0 text-[0.78571rem] leading-[1.6]", effectiveError ? "whitespace-pre-wrap text-danger" : "text-muted")}
+          className={cn("mt-1.5 mb-0 min-h-[1.7em] text-[0.78571rem] leading-[1.6]", effectiveError ? "whitespace-pre-wrap text-danger" : "text-muted")}
         >
           {effectiveError}
         </p>
@@ -408,7 +408,7 @@ function RemoteAccessKeyPanel({
           type="submit"
           loading={isAuthenticating || isChecking}
           disabled={isAuthenticating || isChecking || isLocked || (!authState.authenticated && !accessKey.trim())}
-          className="mt-[18px] flex h-auto min-h-[46px] w-full gap-2 font-semibold"
+          className="mt-2 flex h-auto min-h-[46px] w-full gap-2 font-semibold"
         >
           {submitLabel}
         </Button>
