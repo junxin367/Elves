@@ -16,7 +16,13 @@ use anyhow::{Context, bail, ensure};
 use base64::Engine;
 #[cfg(windows)]
 use elves_core::windows_integration::ProcessJob;
-use picker::{Candidate, Evidence, Focus, PickerInspection, PickerScreenDiag, Target};
+pub(super) use picker::TargetSpec;
+use picker::{
+    Candidate, FocusedSlot, NavigationAction, PageSnapshot, PickerInspection, PickerScreenDiag,
+    Target, TargetResolution, plan_navigation_step,
+};
+#[cfg(test)]
+use picker::{Evidence, Focus};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
@@ -29,8 +35,12 @@ const INIT_TIMEOUT: Duration = Duration::from_secs(25);
 const PICKER_TIMEOUT: Duration = Duration::from_secs(10);
 const SELECT_TIMEOUT: Duration = Duration::from_secs(4);
 // 与实际 PTY 尺寸共用，中文宽字符和光标定位必须落在与官方终端相同的单元格上。
+// 用户要求（2026-12-22）：保持 `ROWS = 40`；实测 Windows `agy 1.6.2`（`COLS = 160`）下 `/rewind`
+// 末页固定显示 `floor((40 - 8) / 4) = 8` 项（最多 7 条消息 + `> (current)`），免翻页。
+// 须与 `conversation.rs` 的 `Conversation::MAX_EDITABLE_TURNS` 联动核对。
 const ROWS: NonZeroU16 = NonZeroU16::new(40).unwrap();
 const COLS: NonZeroU16 = NonZeroU16::new(160).unwrap();
+const MAX_NAV_CORRECTIONS: u8 = 6;
 // 连续观察同一候选至少 120ms 再操作；300ms 仍读不全时每阶段最多请求一次无按键重绘。
 const PICKER_SETTLE: Duration = Duration::from_millis(120);
 const PICKER_REDRAW_AFTER: Duration = Duration::from_millis(300);
@@ -337,6 +347,7 @@ fn screen_diag_json(diag: &PickerScreenDiag, cursor: (u16, u16)) -> Value {
     Value::Object(map)
 }
 
+#[cfg(test)]
 fn candidate_diag_json(candidate: &Candidate) -> Value {
     let mut map = serde_json::Map::new();
     map.insert("focus".into(), json!(candidate.focus.as_str()));
@@ -349,13 +360,13 @@ fn candidate_diag_json(candidate: &Candidate) -> Value {
     Value::Object(map)
 }
 
-pub(super) async fn rewind_last_message(
+pub(super) async fn rewind_target_message(
     config: &EnvConfig,
     thread_id: &str,
     native_id: &str,
     cwd: &str,
     linux_cwd: &str,
-    expected_text: &str,
+    spec: &TargetSpec,
     pty_ready: tokio::sync::oneshot::Sender<()>,
     occupancy_lease: Option<super::OwnedSessionLease>,
 ) -> anyhow::Result<RewindOutcome> {
@@ -368,7 +379,7 @@ pub(super) async fn rewind_last_message(
     let native_id = native_id.to_owned();
     let cwd = cwd.to_owned();
     let linux_cwd = linux_cwd.to_owned();
-    let expected_text = expected_text.to_owned();
+    let spec = spec.clone();
     tokio::task::spawn_blocking(move || {
         run_blocking(
             &config,
@@ -376,7 +387,7 @@ pub(super) async fn rewind_last_message(
             &native_id,
             &cwd,
             &linux_cwd,
-            &expected_text,
+            &spec,
             pty_ready,
             occupancy_lease,
         )
@@ -391,7 +402,7 @@ fn run_blocking(
     native_id: &str,
     cwd: &str,
     linux_cwd: &str,
-    expected_text: &str,
+    spec: &TargetSpec,
     pty_ready: tokio::sync::oneshot::Sender<()>,
     occupancy_lease: Option<super::OwnedSessionLease>,
 ) -> anyhow::Result<RewindOutcome> {
@@ -436,7 +447,7 @@ fn run_blocking(
     // 必须在 openpty（Windows CreatePseudoConsole）返回并建立好终端后才触发预热，
     // 避免 ConPTY 创建期间的临时可继承管道句柄被并发子进程继承。
     let _ = pty_ready.send(());
-    terminal.execute(native_id, expected_text)
+    terminal.execute(native_id, spec)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1434,70 +1445,44 @@ impl RewindTerminal {
         Ok(true)
     }
 
-    fn wait_for_candidate(
+    fn inspect_page(&self) -> (picker::PageInspection, (u16, u16)) {
+        let output = self.output.lock().unwrap_or_else(|e| e.into_inner());
+        let screen = output.screen.screen();
+        (
+            PageSnapshot::inspect(&screen.contents()),
+            screen.cursor_position(),
+        )
+    }
+
+    fn wait_for_opened_page(
         &mut self,
         native_id: &str,
-        target: &Target,
-        opened: Option<&Candidate>,
-    ) -> anyhow::Result<Candidate> {
-        let (focus, phase, timeout) = if opened.is_some() {
-            (Focus::Last, "select_last", SELECT_TIMEOUT)
-        } else {
-            (Focus::Current, "open_picker", PICKER_TIMEOUT)
-        };
+        spec: &TargetSpec,
+    ) -> anyhow::Result<(PageSnapshot, usize)> {
         let started = Instant::now();
         let pty_start = self.output_stats();
         let mut attempt_started = started;
-        let mut observed: Option<Candidate> = None;
+        let mut observed: Option<(PageSnapshot, TargetResolution)> = None;
         let mut changed_at = started;
         let mut redrawn = false;
-        let mut redraw_count: u8 = 0;
-        let mut redraw_at_ms: Option<u64> = None;
-        let mut redraw_pty_start: Option<PtyOutputStats> = None;
         let mut reopen_attempts: u8 = 0;
         let mut reopen_aborted = false;
-        let mut reopen_reasons: Vec<&'static str> = Vec::new();
         let mut empty_picker_since: Option<Instant> = None;
-        let mut last_mismatch_candidate: Option<Candidate> = None;
+        let mut last_mismatch: Option<(PageSnapshot, TargetResolution)> = None;
         let mut confirmed_mismatch = false;
-        let mut polls = 0u32;
-        let mut observed_changes = 0u32;
-        let mut ever_saw_header = false;
-        let mut ever_saw_footer = false;
-        let mut ever_saw_enter_select = false;
-        let mut ever_saw_esc_cancel = false;
-        let mut ever_saw_current = false;
-        let mut ever_saw_selected_current = false;
-        let mut ever_saw_rewind_cmd = false;
-        let mut ever_parsed_candidate = false;
-        let mut ever_saw_wrong_focus = false;
-        let mut first_parse_reject: Option<&'static str> = None;
-        let mut best_stage: &'static str = "none";
-        let mut stage_rank = 0u8;
-        let mut promote_stage = |rank: u8, name: &'static str| {
-            if rank > stage_rank {
-                stage_rank = rank;
-                best_stage = name;
-            }
-        };
         loop {
-            polls = polls.saturating_add(1);
             if let Err(err) = self.check_alive("核对 /rewind 面板", true) {
-                let (inspection, cursor) = self.inspect_screen();
-                let now = Instant::now();
+                let (inspection, cursor) = self.inspect_page();
                 let mut extra = serde_json::Map::new();
-                extra.insert("expectedFocus".into(), json!(focus.as_str()));
-                extra.insert("polls".into(), json!(polls));
-                extra.insert("redrawn".into(), json!(redrawn));
+                extra.insert("expectedOffset".into(), json!(spec.expected_offset));
                 extra.insert("reopenAttempts".into(), json!(reopen_attempts));
-                extra.insert("reopenReasons".into(), json!(reopen_reasons));
                 extra.insert(
                     "pty".into(),
-                    pty_delta_json(pty_start, self.output_stats(), now),
+                    pty_delta_json(pty_start, self.output_stats(), Instant::now()),
                 );
                 extra.insert("screen".into(), screen_diag_json(&inspection.diag, cursor));
                 self.log_phase_detail(
-                    phase,
+                    "open_picker",
                     Some("failed"),
                     Some(started.elapsed()),
                     None,
@@ -1507,91 +1492,42 @@ impl RewindTerminal {
                 );
                 return Err(err);
             }
-            let (inspection, cursor) = self.inspect_screen();
+            let (inspection, cursor) = self.inspect_page();
             let diag = &inspection.diag;
-            ever_saw_header |= diag.has_header_anywhere;
-            ever_saw_footer |= diag.has_footer;
-            ever_saw_enter_select |= diag.has_enter_select;
-            ever_saw_esc_cancel |= diag.has_esc_cancel;
-            ever_saw_current |= diag.has_current_anywhere;
-            ever_saw_selected_current |= diag.has_selected_current;
-            ever_saw_rewind_cmd |= diag.has_rewind_cmd;
-            if first_parse_reject.is_none() && diag.parse_reject != "ok" {
-                first_parse_reject = Some(diag.parse_reject);
-            }
-            if diag.has_rewind_cmd {
-                promote_stage(1, "rewind_cmd");
-            }
-            if diag.has_header_anywhere || diag.has_footer || diag.has_current_anywhere {
-                promote_stage(2, "picker_landmarks");
-            }
-            let is_empty_static_picker = focus == Focus::Current
-                && diag.parse_reject == "no_entry_above_current"
+            let is_empty_static_picker = diag.parse_reject == "no_entry_above_current"
                 && diag.has_header_anywhere
                 && diag.has_footer
                 && diag.has_selected_current;
             let is_splash_now = diag.is_splash_only;
-            let mut parsed_other_focus = None;
-            if let Some(parsed) = inspection.candidate.as_ref() {
-                ever_parsed_candidate = true;
-                if parsed.focus != focus {
-                    ever_saw_wrong_focus = true;
-                    parsed_other_focus = Some(candidate_diag_json(parsed));
-                    promote_stage(3, "candidate_wrong_focus");
-                }
-            }
-            let candidate = inspection.candidate.filter(|c| c.focus == focus);
+            let cur_state = inspection
+                .page
+                .filter(|p| p.focused == FocusedSlot::Current)
+                .map(|p| {
+                    let res = p.resolve_target(spec);
+                    (p, res)
+                });
             let now = Instant::now();
-            if candidate != observed {
-                observed = candidate;
+            if cur_state != observed {
+                observed = cur_state;
                 changed_at = now;
-                observed_changes = observed_changes.saturating_add(1);
             }
             let settled = now.duration_since(changed_at) >= PICKER_SETTLE;
-            let (evidence, evidence_detail) = observed
-                .as_ref()
-                .map_or((Evidence::Incomplete, "no_candidate"), |c| {
-                    target.compare_detailed(c)
-                });
-            if observed.is_some() {
-                match evidence {
-                    Evidence::Incomplete => promote_stage(4, "candidate_incomplete"),
-                    Evidence::Different => promote_stage(5, "candidate_different"),
-                    Evidence::Matches => promote_stage(6, "candidate_matches"),
-                }
-            }
-            if let Some(row) = observed.take_if(|row| {
-                settled
-                    && evidence == Evidence::Matches
-                    && opened.is_none_or(|first| first.same_entry(row))
-            }) {
+            if settled
+                && let Some((page, TargetResolution::Resolved(target_idx))) = observed.clone()
+            {
                 let mut extra = serde_json::Map::new();
-                extra.insert("expectedFocus".into(), json!(focus.as_str()));
-                extra.insert("evidenceDetail".into(), json!(evidence_detail));
-                extra.insert("candidate".into(), candidate_diag_json(&row));
-                extra.insert("targetTextChars".into(), json!(target.text_chars()));
-                extra.insert(
-                    "targetFirstLineChars".into(),
-                    json!(target.first_line_chars()),
-                );
-                extra.insert("polls".into(), json!(polls));
-                extra.insert("observedChanges".into(), json!(observed_changes));
-                extra.insert("redrawn".into(), json!(redrawn));
-                extra.insert("redrawCount".into(), json!(redraw_count));
-                if let Some(ms) = redraw_at_ms {
-                    extra.insert("redrawAtMs".into(), json!(ms));
-                }
+                extra.insert("expectedOffset".into(), json!(spec.expected_offset));
+                extra.insert("targetIdx".into(), json!(target_idx));
+                extra.insert("entryCount".into(), json!(page.entries.len()));
+                extra.insert("total".into(), json!(page.total));
                 extra.insert("reopenAttempts".into(), json!(reopen_attempts));
-                extra.insert("reopenAborted".into(), json!(reopen_aborted));
-                if !reopen_reasons.is_empty() {
-                    extra.insert("reopenReasons".into(), json!(reopen_reasons));
-                }
+                extra.insert("redrawn".into(), json!(redrawn));
                 extra.insert(
                     "pty".into(),
                     pty_delta_json(pty_start, self.output_stats(), now),
                 );
                 self.log_phase_detail(
-                    phase,
+                    "open_picker",
                     Some("matched"),
                     Some(started.elapsed()),
                     None,
@@ -1599,167 +1535,90 @@ impl RewindTerminal {
                     None,
                     Some(extra),
                 );
-                return Ok(row);
+                return Ok((page, target_idx));
             }
-            // 仅在 open_picker 阶段对“空面板”或“首次疑似半载不一致”尝试 Esc 关闭并重开 `/rewind`；
-            // select_last（已发上移键）严禁重开，保持只读复核。
-            if focus == Focus::Current {
-                let remaining = timeout.saturating_sub(now.duration_since(started));
-                if is_empty_static_picker {
-                    let since = *empty_picker_since.get_or_insert(now);
-                    if !reopen_aborted
-                        && reopen_attempts < MAX_PICKER_REOPEN_ATTEMPTS
-                        && now.duration_since(since) >= PICKER_EMPTY_REOPEN_SETTLE
-                        && remaining >= PICKER_REOPEN_MIN_REMAINING
-                    {
-                        if self.reopen_picker(remaining)? {
-                            reopen_attempts += 1;
-                            reopen_reasons.push("empty_picker");
-                            observed = None;
-                            changed_at = Instant::now();
-                            attempt_started = changed_at;
-                            redrawn = false;
-                            redraw_at_ms = None;
-                            redraw_pty_start = None;
-                            empty_picker_since = None;
-                            continue;
-                        } else {
-                            reopen_aborted = true;
-                            reopen_reasons.push("empty_reopen_aborted");
-                        }
-                    }
-                } else {
-                    empty_picker_since = None;
-                }
-
-                if settled && evidence == Evidence::Different {
-                    let same_as_prev_mismatch = last_mismatch_candidate.is_some()
-                        && last_mismatch_candidate.as_ref() == observed.as_ref();
-                    if same_as_prev_mismatch && reopen_attempts >= 1 && !is_splash_now {
-                        // 重开前后历史均非欢迎页且列表末条与总数完全相同，确认是真实目标不一致，快速失败。
-                        confirmed_mismatch = true;
-                    } else if !reopen_aborted
-                        && reopen_attempts < MAX_PICKER_REOPEN_ATTEMPTS
-                        && remaining >= PICKER_REOPEN_MIN_REMAINING
-                    {
-                        last_mismatch_candidate = observed.take();
-                        if self.reopen_picker(remaining)? {
-                            reopen_attempts += 1;
-                            reopen_reasons.push("stale_mismatch");
-                            changed_at = Instant::now();
-                            attempt_started = changed_at;
-                            redrawn = false;
-                            redraw_at_ms = None;
-                            redraw_pty_start = None;
-                            empty_picker_since = None;
-                            continue;
-                        }
-                        // 未能安全关闭并重开时中止后续重开，恢复 observed 交由超时/不一致路径收尾。
-                        reopen_aborted = true;
-                        reopen_reasons.push("mismatch_reopen_aborted");
-                        observed = last_mismatch_candidate.take();
-                    }
-                }
-            }
-            if confirmed_mismatch || now.duration_since(started) >= timeout {
-                let plain_before_esc = self.plain_output();
-                let final_stats = self.output_stats();
-                let (final_diag, final_cursor) = (inspection.diag, cursor);
-                let _ = self.send(b"\x1b");
-                let (outcome, reason) = if settled && evidence == Evidence::Different {
-                    (
-                        "mismatch",
-                        "Antigravity /rewind 面板中的末条消息与预期编辑目标不一致，未执行回退",
-                    )
-                } else if focus == Focus::Current
-                    && observed.is_none()
-                    && is_no_rewindable_messages(&plain_before_esc)
+            let remaining = PICKER_TIMEOUT.saturating_sub(now.duration_since(started));
+            if is_empty_static_picker {
+                let since = *empty_picker_since.get_or_insert(now);
+                if !reopen_aborted
+                    && reopen_attempts < MAX_PICKER_REOPEN_ATTEMPTS
+                    && now.duration_since(since) >= PICKER_EMPTY_REOPEN_SETTLE
+                    && remaining >= PICKER_REOPEN_MIN_REMAINING
                 {
-                    ("empty", "Antigravity 原生会话没有可回退的历史消息")
-                } else {
-                    (
+                    if self.reopen_picker(remaining)? {
+                        reopen_attempts += 1;
+                        observed = None;
+                        changed_at = Instant::now();
+                        attempt_started = changed_at;
+                        redrawn = false;
+                        empty_picker_since = None;
+                        continue;
+                    }
+                    reopen_aborted = true;
+                }
+            } else {
+                empty_picker_since = None;
+            }
+            if settled
+                && matches!(
+                    observed.as_ref().map(|(_, r)| r),
+                    Some(TargetResolution::Mismatch(_) | TargetResolution::Ambiguous(_))
+                )
+            {
+                let same_as_prev = last_mismatch.is_some() && last_mismatch == observed;
+                if same_as_prev && reopen_attempts >= 1 && !is_splash_now {
+                    confirmed_mismatch = true;
+                } else if !reopen_aborted
+                    && reopen_attempts < MAX_PICKER_REOPEN_ATTEMPTS
+                    && remaining >= PICKER_REOPEN_MIN_REMAINING
+                {
+                    last_mismatch = observed.take();
+                    if self.reopen_picker(remaining)? {
+                        reopen_attempts += 1;
+                        changed_at = Instant::now();
+                        attempt_started = changed_at;
+                        redrawn = false;
+                        empty_picker_since = None;
+                        continue;
+                    }
+                    reopen_aborted = true;
+                    observed = last_mismatch.take();
+                }
+            }
+            if confirmed_mismatch || now.duration_since(started) >= PICKER_TIMEOUT {
+                let plain_before_esc = self.plain_output();
+                let _ = self.send(b"\x1b");
+                let (outcome, reason) = match observed.as_ref().map(|(_, r)| *r) {
+                    Some(TargetResolution::Mismatch("target_not_on_last_page")) => (
+                        "out_of_page",
+                        "目标消息不在当前 /rewind 末页可见范围内（不执行自动翻页），未执行回退",
+                    ),
+                    Some(TargetResolution::Ambiguous(_)) => (
+                        "ambiguous",
+                        "Antigravity /rewind 面板存在多条相同文本且无法唯一确认目标消息，未执行回退",
+                    ),
+                    Some(TargetResolution::Mismatch(_)) => (
+                        "mismatch",
+                        "Antigravity /rewind 面板中的目标消息与预期编辑目标不一致，未执行回退",
+                    ),
+                    None if is_no_rewindable_messages(&plain_before_esc) => {
+                        ("empty", "Antigravity 原生会话没有可回退的历史消息")
+                    }
+                    _ => (
                         "unconfirmed",
-                        "无法确认 Antigravity /rewind 面板的最后一条消息，未执行回退",
-                    )
+                        "无法确认 Antigravity /rewind 面板中的目标消息，未执行回退",
+                    ),
                 };
                 let mut extra = serde_json::Map::new();
-                extra.insert("expectedFocus".into(), json!(focus.as_str()));
-                extra.insert("targetTextChars".into(), json!(target.text_chars()));
-                extra.insert(
-                    "targetFirstLineChars".into(),
-                    json!(target.first_line_chars()),
-                );
-                extra.insert("settled".into(), json!(settled));
-                extra.insert(
-                    "stableForMs".into(),
-                    json!(now.saturating_duration_since(changed_at).as_millis() as u64),
-                );
-                extra.insert(
-                    "evidence".into(),
-                    json!(if observed.is_some() {
-                        evidence.as_str()
-                    } else {
-                        "none"
-                    }),
-                );
-                extra.insert("evidenceDetail".into(), json!(evidence_detail));
-                if let (Some(first), Some(cur)) = (opened, observed.as_ref()) {
-                    extra.insert("sameEntry".into(), json!(first.same_entry(cur)));
-                }
-                if let Some(cur) = observed.as_ref() {
-                    extra.insert("candidate".into(), candidate_diag_json(cur));
-                } else if let Some(parsed) = parsed_other_focus {
-                    extra.insert("parsedOtherFocus".into(), parsed);
-                }
-                extra.insert("polls".into(), json!(polls));
-                extra.insert("observedChanges".into(), json!(observed_changes));
-                extra.insert("redrawn".into(), json!(redrawn));
-                extra.insert("redrawCount".into(), json!(redraw_count));
-                if let Some(ms) = redraw_at_ms {
-                    extra.insert("redrawAtMs".into(), json!(ms));
-                }
+                extra.insert("expectedOffset".into(), json!(spec.expected_offset));
                 extra.insert("reopenAttempts".into(), json!(reopen_attempts));
-                extra.insert("reopenAborted".into(), json!(reopen_aborted));
-                if !reopen_reasons.is_empty() {
-                    extra.insert("reopenReasons".into(), json!(reopen_reasons));
+                extra.insert("screen".into(), screen_diag_json(diag, cursor));
+                if let Some((_, res)) = observed.as_ref() {
+                    extra.insert("resolution".into(), json!(res.as_str()));
                 }
-                extra.insert("confirmedMismatch".into(), json!(confirmed_mismatch));
-                extra.insert("pty".into(), pty_delta_json(pty_start, final_stats, now));
-                if let Some(rs) = redraw_pty_start {
-                    extra.insert(
-                        "ptyAfterRedraw".into(),
-                        pty_delta_json(rs, final_stats, now),
-                    );
-                }
-                extra.insert(
-                    "history".into(),
-                    json!({
-                        "everSawHeader": ever_saw_header,
-                        "everSawFooter": ever_saw_footer,
-                        "everSawEnterSelect": ever_saw_enter_select,
-                        "everSawEscCancel": ever_saw_esc_cancel,
-                        "everSawCurrent": ever_saw_current,
-                        "everSawSelectedCurrent": ever_saw_selected_current,
-                        "everSawRewindCmd": ever_saw_rewind_cmd,
-                        "everParsedCandidate": ever_parsed_candidate,
-                        "everSawWrongFocus": ever_saw_wrong_focus,
-                        "firstParseReject": first_parse_reject,
-                        "bestStage": best_stage,
-                    }),
-                );
-                extra.insert("screen".into(), screen_diag_json(&final_diag, final_cursor));
-                extra.insert(
-                    "plainFlags".into(),
-                    json!({
-                        "recentPlainBytes": plain_before_esc.len(),
-                        "hasStatuslineError": is_statusline_error_output(&plain_before_esc),
-                        "hasTrustPrompt": is_workspace_trust_prompt(&plain_before_esc),
-                        "hasNoRewindable": is_no_rewindable_messages(&plain_before_esc),
-                    }),
-                );
                 let poll_diag = self.snapshot_poll_diag(native_id);
                 self.log_phase_detail(
-                    phase,
+                    "open_picker",
                     Some(outcome),
                     Some(started.elapsed()),
                     None,
@@ -1773,10 +1632,6 @@ impl RewindTerminal {
                 && empty_picker_since.is_none()
                 && now.duration_since(attempt_started) >= PICKER_REDRAW_AFTER
             {
-                // 缺帧时仅刷新画面，不再发方向键或回车；重绘后重新观察候选是否稳定。
-                redraw_count = redraw_count.saturating_add(1);
-                redraw_at_ms = Some(now.duration_since(started).as_millis() as u64);
-                redraw_pty_start = Some(self.output_stats());
                 self.trigger_redraw_resize();
                 observed = None;
                 changed_at = Instant::now();
@@ -1786,9 +1641,178 @@ impl RewindTerminal {
         }
     }
 
-    fn execute(mut self, native_id: &str, expected_text: &str) -> anyhow::Result<RewindOutcome> {
+    /// 闭环导航至目标条目：首轮按当前位置批量发送方向键减少多条编辑延迟，
+    /// 随后回读真实光标位置；若出现少移/过冲（按键丢失或连发），自动按偏差反向纠偏（最多 `MAX_NAV_CORRECTIONS` 轮），
+    /// 面板内容中途变化时重新校验唯一匹配；无法收敛则按 `Esc` 取消。
+    fn navigate_to_target(
+        &mut self,
+        native_id: &str,
+        spec: &TargetSpec,
+        opened: &PageSnapshot,
+        initial_target_idx: usize,
+    ) -> anyhow::Result<(PageSnapshot, usize)> {
+        let mut target_idx = initial_target_idx;
+        let initial_delta = opened.entries.len().saturating_sub(target_idx).max(1);
+        let timeout = if initial_delta <= 1 {
+            SELECT_TIMEOUT
+        } else {
+            SELECT_TIMEOUT + Duration::from_millis((initial_delta as u64).saturating_mul(250))
+        };
+        let started = Instant::now();
+        let mut correction_round: u8 = 0;
+        let mut last_action = NavigationAction::MoveUp(initial_delta);
+        self.clear_output();
+        if let Err(err) = self.send(&b"\x1b[A".repeat(initial_delta)) {
+            self.log_phase(
+                "select_target",
+                Some("failed"),
+                Some(started.elapsed()),
+                None,
+                Some("向 /rewind 面板发送初始上移按键失败"),
+            );
+            return Err(err);
+        }
+        let mut observed: Option<PageSnapshot> = None;
+        let mut changed_at = Instant::now();
+        let mut redrawn = false;
+        let mut last_send_at = changed_at;
+        loop {
+            self.check_alive("定位 /rewind 目标条目", true)?;
+            let (inspection, cursor) = self.inspect_page();
+            let now = Instant::now();
+            if inspection.page != observed {
+                observed = inspection.page;
+                changed_at = now;
+            }
+            let settled = now.duration_since(changed_at) >= PICKER_SETTLE;
+            if settled && let Some(ref page) = observed {
+                // 若面板条目列表或总条数在导航途中变化，重新按多信号校验目标位置。
+                if !page.same_layout(opened) {
+                    match page.resolve_target(spec) {
+                        TargetResolution::Resolved(new_idx) => target_idx = new_idx,
+                        res => {
+                            let _ = self.send(b"\x1b");
+                            let reason = match res {
+                                TargetResolution::Mismatch(_) => {
+                                    "Antigravity /rewind 面板中的目标消息与预期编辑目标不一致，未执行回退"
+                                }
+                                _ => {
+                                    "导航期间 Antigravity /rewind 面板内容发生变化且无法唯一确认目标，未执行回退"
+                                }
+                            };
+                            let mut extra = serde_json::Map::new();
+                            extra.insert("resolution".into(), json!(res.as_str()));
+                            extra.insert(
+                                "screen".into(),
+                                screen_diag_json(&inspection.diag, cursor),
+                            );
+                            self.log_phase_detail(
+                                "select_target",
+                                Some("layout_changed"),
+                                Some(started.elapsed()),
+                                None,
+                                Some(reason),
+                                None,
+                                Some(extra),
+                            );
+                            bail!("{reason}");
+                        }
+                    }
+                }
+                match plan_navigation_step(
+                    page.focused,
+                    page.entries.len(),
+                    target_idx,
+                    correction_round,
+                ) {
+                    NavigationAction::Confirm => {
+                        let mut extra = serde_json::Map::new();
+                        extra.insert("expectedOffset".into(), json!(spec.expected_offset));
+                        extra.insert("targetIdx".into(), json!(target_idx));
+                        extra.insert("initialDelta".into(), json!(initial_delta));
+                        extra.insert("correctionRounds".into(), json!(correction_round));
+                        extra.insert("redrawn".into(), json!(redrawn));
+                        self.log_phase_detail(
+                            "select_target",
+                            Some("matched"),
+                            Some(started.elapsed()),
+                            None,
+                            None,
+                            None,
+                            Some(extra),
+                        );
+                        return Ok((page.clone(), target_idx));
+                    }
+                    action => {
+                        if correction_round >= MAX_NAV_CORRECTIONS {
+                            let _ = self.send(b"\x1b");
+                            let reason =
+                                "Antigravity /rewind 光标未能稳定停留在目标消息上，未执行回退";
+                            let mut extra = serde_json::Map::new();
+                            extra.insert("correctionRounds".into(), json!(correction_round));
+                            extra.insert("focused".into(), json!(page.focused.as_str()));
+                            extra.insert("targetIdx".into(), json!(target_idx));
+                            self.log_phase_detail(
+                                "select_target",
+                                Some("unconverged"),
+                                Some(started.elapsed()),
+                                None,
+                                Some(reason),
+                                None,
+                                Some(extra),
+                            );
+                            bail!("{reason}");
+                        }
+                        let seq: Vec<u8> = match action {
+                            NavigationAction::MoveUp(n) => b"\x1b[A".repeat(n),
+                            NavigationAction::MoveDown(n) => b"\x1b[B".repeat(n),
+                            NavigationAction::Confirm => unreachable!(),
+                        };
+                        correction_round = correction_round.saturating_add(1);
+                        last_action = action;
+                        self.clear_output();
+                        self.send(&seq)?;
+                        observed = None;
+                        changed_at = Instant::now();
+                        last_send_at = changed_at;
+                        redrawn = false;
+                        continue;
+                    }
+                }
+            }
+            if now.duration_since(started) >= timeout {
+                let _ = self.send(b"\x1b");
+                let reason = "无法确认 Antigravity /rewind 选中的目标消息，未执行回退";
+                let mut extra = serde_json::Map::new();
+                extra.insert("expectedOffset".into(), json!(spec.expected_offset));
+                extra.insert("targetIdx".into(), json!(target_idx));
+                extra.insert("correctionRounds".into(), json!(correction_round));
+                extra.insert("lastAction".into(), json!(format!("{last_action:?}")));
+                extra.insert("screen".into(), screen_diag_json(&inspection.diag, cursor));
+                let poll_diag = self.snapshot_poll_diag(native_id);
+                self.log_phase_detail(
+                    "select_target",
+                    Some("unconfirmed"),
+                    Some(started.elapsed()),
+                    None,
+                    Some(reason),
+                    Some(&poll_diag),
+                    Some(extra),
+                );
+                bail!("{reason}");
+            }
+            if !redrawn && now.duration_since(last_send_at) >= PICKER_REDRAW_AFTER {
+                self.trigger_redraw_resize();
+                observed = None;
+                changed_at = Instant::now();
+                redrawn = true;
+            }
+            std::thread::sleep(self.poll_interval());
+        }
+    }
+
+    fn execute(mut self, native_id: &str, spec: &TargetSpec) -> anyhow::Result<RewindOutcome> {
         let execute_started = Instant::now();
-        let target = Target::new(expected_text);
         // 阶段 1：等待目标会话恢复并进入空闲可交互态（含带待审阅 Artifact 时的 `reviewing`）；
         // 若首次在 TUI 打开该目录触发信任提示，按确认继续。
         let init_started = Instant::now();
@@ -2025,22 +2049,11 @@ impl RewindTerminal {
                 Some(extra),
             );
         }
-        let opened = self.wait_for_candidate(native_id, &target, None)?;
+        let (opened_page, initial_target_idx) = self.wait_for_opened_page(native_id, spec)?;
 
-        // 阶段 3：上移一次选中最后一条用户消息，核对光标已离开 `> (current)` 且命中目标消息后再回车确认。
-        let select_started = Instant::now();
-        self.clear_output();
-        if let Err(err) = self.send(b"\x1b[A") {
-            self.log_phase(
-                "select_last",
-                Some("failed"),
-                Some(select_started.elapsed()),
-                None,
-                Some("向 /rewind 面板发送上移按键失败"),
-            );
-            return Err(err);
-        }
-        let selected = self.wait_for_candidate(native_id, &target, Some(&opened))?;
+        // 阶段 3：闭环导航并校验光标落在目标条目（首轮批量移动，偏差时 `↑`/`↓` 自动纠偏）。
+        let (selected_page, selected_idx) =
+            self.navigate_to_target(native_id, spec, &opened_page, initial_target_idx)?;
 
         // 阶段 4：排空在途旧回调后回车确认官方 `/rewind`，通过严格更新的 statusLine 与稳态窗口区分原位回退与单轮清空。
         let confirm_started = Instant::now();
@@ -2058,21 +2071,24 @@ impl RewindTerminal {
             }
         };
         let drain_elapsed = confirm_started.elapsed();
-        // 用户要求：即使之前选中过目标，排空回调期间光标或文字发生变化也不得按确认回车。
-        let (recheck_inspection, recheck_cursor) = self.inspect_screen();
-        if recheck_inspection.candidate.as_ref() != Some(&selected) {
+        // 用户要求：即使之前选中过目标，排空回调期间光标或列表发生变化也不得按确认回车。
+        let (recheck_inspection, recheck_cursor) = self.inspect_page();
+        let recheck_ok = recheck_inspection.page.as_ref().is_some_and(|page| {
+            page.focused == FocusedSlot::Entry(selected_idx)
+                && page.same_layout(&selected_page)
+                && page.entries.get(selected_idx) == selected_page.entries.get(selected_idx)
+        });
+        if !recheck_ok {
             let _ = self.send(b"\x1b");
-            let reason = "无法再次确认 Antigravity /rewind 选中的末条消息，未执行回退";
+            let reason = "无法再次确认 Antigravity /rewind 选中的目标消息，未执行回退";
             let mut extra = serde_json::Map::new();
             extra.insert("drainMs".into(), json!(drain_elapsed.as_millis() as u64));
             extra.insert("drainSnapshotChanges".into(), json!(drain_snapshot_changes));
+            extra.insert("targetIdx".into(), json!(selected_idx));
             extra.insert(
                 "screen".into(),
                 screen_diag_json(&recheck_inspection.diag, recheck_cursor),
             );
-            if let Some(parsed) = recheck_inspection.candidate.as_ref() {
-                extra.insert("candidate".into(), candidate_diag_json(parsed));
-            }
             self.log_phase_detail(
                 "confirm",
                 Some("unconfirmed"),
@@ -2739,6 +2755,99 @@ mod tests {
         assert!(!is_rewind_completed_prompt(spaced_picker));
     }
 
+    #[test]
+    fn page_snapshot_resolves_multi_entry_neighbors_duplicates_and_closed_loop_steps() {
+        let make_page = |selected_idx: Option<usize>, items: &[(&str, &str)]| -> String {
+            let mut out = String::from("Rewind Conversation\n");
+            for (idx, (text, age)) in items.iter().enumerate() {
+                let prefix = if selected_idx == Some(idx) { ">" } else { " " };
+                out.push_str(&format!("{prefix} {text} ({age})\n"));
+            }
+            let cur_prefix = if selected_idx.is_none() { ">" } else { " " };
+            out.push_str(&format!("{cur_prefix} (current)\n"));
+            out.push_str("  [38-45 of 45 items]\nKeyboard: ↑/↓ Navigate  enter Select  esc Cancel");
+            out
+        };
+        let seven_items = [
+            ("alpha first", "7m ago"),
+            ("continue", "6m ago"),
+            ("middle task", "5m ago"),
+            ("continue", "4m ago"),
+            ("steer step", "3m ago"),
+            ("follow up", "2m ago"),
+            ("last prompt", "1m ago"),
+        ];
+        // 1) 末页 7 条完整解析 + 中间光标聚焦识别。
+        let opened = PageSnapshot::inspect(&make_page(None, &seven_items))
+            .page
+            .expect("必须完整解析 7 条末页");
+        assert_eq!(opened.entries.len(), 7);
+        assert_eq!(opened.focused, FocusedSlot::Current);
+        assert_eq!(opened.total, Some(45));
+        let mid_focused = PageSnapshot::inspect(&make_page(Some(4), &seven_items))
+            .page
+            .expect("必须识别中间条目光标");
+        assert_eq!(mid_focused.focused, FocusedSlot::Entry(4));
+
+        // 2) 同文消歧：两条 "continue" 仅靠邻域指纹唯一锁定第 2 条（index=3，offset=4）。
+        let dup_spec = TargetSpec::new("continue", 4, Some("middle task"), Some("steer step"));
+        assert_eq!(
+            opened.resolve_target(&dup_spec),
+            TargetResolution::Resolved(3)
+        );
+        // 若预期偏移漂移（如 5 而不是 4），唯一邻域仍可自动纠偏到真实条目 index=3。
+        let drifted_dup_spec =
+            TargetSpec::new("continue", 5, Some("middle task"), Some("steer step"));
+        assert_eq!(
+            opened.resolve_target(&drifted_dup_spec),
+            TargetResolution::Resolved(3)
+        );
+        // 唯一正文但偏移漂移且邻域吻合：自愈定位到 index=4。
+        let drifted_unique = TargetSpec::new("steer step", 2, Some("continue"), Some("follow up"));
+        assert_eq!(
+            opened.resolve_target(&drifted_unique),
+            TargetResolution::Resolved(4)
+        );
+        // 既无邻域匹配又重复同文：必须拒绝猜测。
+        let ambig_spec = TargetSpec::new("continue", 1, None, None);
+        assert_eq!(
+            opened.resolve_target(&ambig_spec),
+            TargetResolution::Ambiguous("duplicate_target_text")
+        );
+        // 预期偏移超出末页可见条数且文本不存在：报告 out-of-page 不盲翻页。
+        let out_of_page = TargetSpec::new("ancient prompt", 8, None, None);
+        assert_eq!(
+            opened.resolve_target(&out_of_page),
+            TargetResolution::Mismatch("target_not_on_last_page")
+        );
+
+        // 3) 闭环导航决策：首轮批量上移，少移继续上移，过冲自动下移，第 2 轮起退回单步收敛。
+        assert_eq!(
+            plan_navigation_step(FocusedSlot::Current, 7, 2, 0),
+            NavigationAction::MoveUp(5)
+        );
+        assert_eq!(
+            plan_navigation_step(FocusedSlot::Entry(4), 7, 2, 1),
+            NavigationAction::MoveUp(2)
+        );
+        assert_eq!(
+            plan_navigation_step(FocusedSlot::Entry(1), 7, 2, 1),
+            NavigationAction::MoveDown(1)
+        );
+        assert_eq!(
+            plan_navigation_step(FocusedSlot::Entry(5), 7, 2, 2),
+            NavigationAction::MoveUp(1)
+        );
+        assert_eq!(
+            plan_navigation_step(FocusedSlot::Entry(0), 7, 2, 2),
+            NavigationAction::MoveDown(1)
+        );
+        assert_eq!(
+            plan_navigation_step(FocusedSlot::Entry(2), 7, 2, 1),
+            NavigationAction::Confirm
+        );
+    }
+
     fn test_panel(selected: bool, label: &str) -> String {
         let (row, current) = if selected { (">", " ") } else { (" ", ">") };
         format!(
@@ -2979,7 +3088,7 @@ if ($k.Key -eq 'Enter') {
                     Ok((cmd, true))
                 })
                 .unwrap();
-            let outcome = terminal.execute("fixture", text);
+            let outcome = terminal.execute("fixture", &TargetSpec::new(text, 1, None, None));
             if selected == text {
                 assert_eq!(outcome.unwrap(), RewindOutcome::RewoundInPlace);
             } else {

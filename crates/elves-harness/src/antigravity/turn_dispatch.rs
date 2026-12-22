@@ -1411,7 +1411,28 @@ impl Antigravity {
         if goal_cleared {
             c.goal = Value::Null;
         }
-        let turn_snapshot = turn.clone();
+        // 方案 B（2026-12-22）：若本轮曾吸收已确认落盘（非 `pendingSteering`）的运行中引导消息，
+        // 在轮次结算时按原生 `USER_INPUT` 边界拆分为独立轮次，保证原轮与引导轮各自只有单条 `userMessage`，
+        // 均可在停止/结束后独立经官方 `/rewind` 编辑重发。
+        let split_parts = Conversation::split_settled_turn_at_steered_users(turn);
+        let did_split = split_parts.is_some();
+        let turn_snapshot = if let Some(parts) = split_parts {
+            let final_part = parts.last().cloned().unwrap_or_else(|| turn.clone());
+            let split_pos = c.turns.iter().position(|t| t["id"] == turn_id);
+            if let Some(pos) = split_pos {
+                let arcs = c.turns.as_arcs();
+                let mut rebuilt: Vec<Value> = Vec::with_capacity(arcs.len() + parts.len() - 1);
+                rebuilt.extend(arcs[..pos].iter().map(|t| (**t).clone()));
+                rebuilt.extend(parts);
+                rebuilt.extend(arcs[pos + 1..].iter().map(|t| (**t).clone()));
+                c.turns = rebuilt.into();
+            }
+            c.last_turn_outcome =
+                encode_cached_outcome(crate::service_history::latest_turn_outcome(&c.turns, false));
+            final_part
+        } else {
+            turn.clone()
+        };
         let has_waiting = self
             .requests
             .lock()
@@ -1419,6 +1440,7 @@ impl Antigravity {
             .get(thread_id)
             .is_some_and(|m| !m.is_empty());
         let displayed = c.displayed_turn_with_edit(&turn_snapshot, !has_waiting && !c.is_side());
+        let final_turn_id = displayed["id"].as_str().unwrap_or(turn_id).to_owned();
         let _ = self.persist_locked(&mut saved, Some(thread_id)).await;
         // 在释放 saved 写锁前同步发布快照与 turn/completed，确保紧随其后的被动唤醒 thread/status/changed(active) 绝不抢先到达。
         saved.publish_now();
@@ -1443,11 +1465,21 @@ impl Antigravity {
             "method": "turn/completed",
             "params": {
                 "threadId": thread_id,
-                "turnId": turn_id,
+                "turnId": final_turn_id,
                 "turn": displayed,
                 "completedAtMs": now,
             }
         }));
+        if did_split {
+            // 仅在真正拆分引导轮次时触发单会话静默重同步，让订阅面板及时展示拆分后的独立轮次与编辑按钮。
+            self.publish(json!({
+                "method": "remote/resync",
+                "params": {
+                    "threadId": thread_id,
+                    "reason": "antigravity_steered_turn_split",
+                }
+            }));
+        }
         FinalizeTurnLockedOutcome::Settled {
             final_turn: displayed,
             token_usage_event: usage_ev,

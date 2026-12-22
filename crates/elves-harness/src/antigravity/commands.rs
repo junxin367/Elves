@@ -793,8 +793,9 @@ impl Antigravity {
                 .await
             }
         }));
+        let rewind_spec = c.build_rewind_target_spec(prepared.target_idx, &prepared.original_text);
         let outcome = match self
-            .rewind_last_message_via_tui(&c, &prepared.original_text, pty_ready_tx)
+            .rewind_target_via_tui(&c, &rewind_spec, pty_ready_tx)
             .await
         {
             Ok(outcome) => outcome,
@@ -893,37 +894,50 @@ impl Antigravity {
         self.ensure_idle_for_edit(id, c).await?;
         // 回退前强制校验并同步最新本地转录（Fail-Closed），避免外部新增轮次或未落盘轮次导致误回退上一轮。
         self.sync_local_transcript_strict_for_edit(id, c).await?;
+        // 方案 B（2026-12-22）：若目标会话仍保留旧版“已结算同轮多条用户消息”，先幂等拆分为独立轮次并落盘。
+        let _ = self.split_legacy_steered_turns_if_needed(id).await?;
         *c = self.conversation(id).await?;
         self.ensure_idle_for_edit(id, c).await?;
         if !c.edit_history_head.is_empty()
             && payload["historyHead"].as_str() != Some(c.edit_history_head.as_str())
         {
-            return Err(error(409, "最后一条消息已变化，请取消后重新编辑。"));
+            return Err(error(409, "会话历史已变化，请取消后重新编辑。"));
         }
-        let Some((editable_turn_id, editable_msg_id)) = c.editable_last_message() else {
+        let req_turn_id = payload["turnId"].as_str().unwrap_or("");
+        let req_msg_id = payload["messageId"].as_str().unwrap_or("");
+        let Some(target_idx) = c.editable_turn_target_at(req_turn_id, req_msg_id) else {
+            let too_old = c
+                .turns
+                .iter()
+                .position(|t| t["id"].as_str() == Some(req_turn_id))
+                .is_some_and(|idx| {
+                    idx.saturating_add(Conversation::MAX_EDITABLE_TURNS) < c.turns.len()
+                });
+            if too_old {
+                return Err(error(
+                    409,
+                    format!(
+                        "Antigravity 仅支持编辑最近 {} 条消息（避免终端回退面板翻页），请返回较新消息后重试。",
+                        Conversation::MAX_EDITABLE_TURNS
+                    ),
+                ));
+            }
             return Err(error(
                 409,
-                "当前仅支持编辑 Antigravity 空闲会话的最后一条原始用户消息",
+                format!(
+                    "当前仅支持编辑 Antigravity 空闲会话最近 {} 条合规的原始用户消息。",
+                    Conversation::MAX_EDITABLE_TURNS
+                ),
             ));
         };
-        if payload["turnId"].as_str() != Some(editable_turn_id.as_str())
-            || payload["messageId"].as_str() != Some(editable_msg_id.as_str())
-        {
-            return Err(error(
-                409,
-                "Antigravity 仅支持编辑最后一条消息，请取消后重新编辑。",
-            ));
-        }
-        let target_idx = c.turns.len() - 1;
         let original = c.turns[target_idx]["items"]
             .as_array()
             .and_then(|items| {
                 items.iter().find(|item| {
-                    item["type"] == "userMessage"
-                        && item["id"].as_str() == Some(editable_msg_id.as_str())
+                    item["type"] == "userMessage" && item["id"].as_str() == Some(req_msg_id)
                 })
             })
-            .ok_or_else(|| error(409, "最后一条消息已变化，请取消后重新编辑。"))?;
+            .ok_or_else(|| error(409, "会话历史已变化，请取消后重新编辑。"))?;
         let original_text = original["content"]
             .as_array()
             .into_iter()

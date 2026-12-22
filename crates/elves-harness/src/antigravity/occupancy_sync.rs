@@ -26,16 +26,16 @@ impl Antigravity {
         .flatten()
     }
 
-    pub(super) async fn rewind_last_message_via_tui(
+    pub(super) async fn rewind_target_via_tui(
         &self,
         c: &Conversation,
-        expected_text: &str,
+        spec: &rewind_tui::TargetSpec,
         pty_ready: tokio::sync::oneshot::Sender<()>,
     ) -> anyhow::Result<rewind_tui::RewindOutcome> {
         #[cfg(test)]
         if let Some(handler) = self.test_rewind_override.lock().unwrap().clone() {
             let _ = pty_ready.send(());
-            return handler(c, expected_text);
+            return handler(c, spec.raw_text());
         }
         let rewind_lease = self.acquire_owned_session_lease(
             &c.config.instance_id(),
@@ -43,13 +43,13 @@ impl Antigravity {
             Some(&c.id),
             "rewind_tui",
         );
-        rewind_tui::rewind_last_message(
+        rewind_tui::rewind_target_message(
             &c.config,
             &c.id,
             &c.native_id,
             &c.cwd,
             &c.linux_cwd,
-            expected_text,
+            spec,
             pty_ready,
             rewind_lease,
         )

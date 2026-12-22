@@ -1328,6 +1328,7 @@ impl Antigravity {
                 let native_id = conversation.native_id.clone();
                 let interrupted_outcome =
                     normalize_loaded_turns(conversation.turns.untracked_arcs_mut(), &native_id);
+                let _ = Conversation::split_steered_turns_in_shared(&mut conversation.turns);
                 if let Some((pause_key, main_interrupted)) = interrupted_outcome.as_ref()
                     && !conversation.remote_queue.messages.is_empty()
                 {
@@ -3179,6 +3180,38 @@ impl Antigravity {
         }))
     }
 
+    /// 方案 B（2026-12-22）：将已结算轮次中旧版“同轮多条已确认用户消息”幂等拆分为独立轮次并落盘。
+    /// 正常单用户会话仅做 O(N) 快速只读扫描即返回 `Ok(false)`，不获取写锁、不改写磁盘。
+    pub(super) async fn split_legacy_steered_turns_if_needed(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<bool> {
+        let needs_split = self
+            .saved
+            .read_snapshot()
+            .conversations
+            .get(id)
+            .is_some_and(|c| {
+                c.turns.is_loaded()
+                    && c.turns
+                        .iter()
+                        .any(Conversation::has_splittable_steered_turn)
+            });
+        if !needs_split {
+            return Ok(false);
+        }
+        let mut saved = self.saved.lock().await;
+        let Some(conv) = saved.conversations.get_mut(id) else {
+            return Ok(false);
+        };
+        if !Conversation::split_steered_turns_in_shared(&mut conv.turns) {
+            return Ok(false);
+        }
+        self.persist_locked(&mut saved, Some(id)).await?;
+        saved.publish_now();
+        Ok(true)
+    }
+
     pub(crate) async fn task_records(
         &self,
         id: &str,
@@ -3305,19 +3338,24 @@ impl Antigravity {
                 {
                     return Ok(refreshed_response);
                 }
-                let editable_target =
-                    if allow_edit && total_turns > 0 && stored_turn_seq + 1 == total_turns {
-                        usize::try_from(stored_turn_seq)
-                            .ok()
-                            .and_then(|idx| c.editable_last_message_from_turn(idx, &turn))
-                    } else {
-                        None
-                    };
+                let editable_targets: Vec<(String, String)> = if allow_edit
+                    && total_turns > 0
+                    && stored_turn_seq.saturating_add(Conversation::MAX_EDITABLE_TURNS as i64)
+                        >= total_turns
+                {
+                    usize::try_from(stored_turn_seq)
+                        .ok()
+                        .and_then(|idx| c.editable_last_message_from_turn(idx, &turn))
+                        .into_iter()
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 project_antigravity_displayed_turn_with_edit(
                     &c.id,
                     &c.native_id,
                     &mut turn,
-                    editable_target.as_ref(),
+                    &editable_targets,
                 );
                 self.reconcile_history_subagent_cards(&c, std::slice::from_mut(&mut turn))
                     .await;
@@ -3345,13 +3383,41 @@ impl Antigravity {
                     return Ok(refreshed_response);
                 }
                 let total = page.turn_ids.len();
-                let editable_target = if allow_edit && page.end_index == total && total > 0 {
-                    raw_turns
-                        .first()
-                        .and_then(|latest| c.editable_last_message_from_turn(total - 1, latest))
-                } else {
-                    None
-                };
+                let tail_window_start = total.saturating_sub(Conversation::MAX_EDITABLE_TURNS);
+                let has_legacy_steered = page.end_index > tail_window_start
+                    && raw_turns
+                        .iter()
+                        .any(Conversation::has_splittable_steered_turn);
+                if has_legacy_steered {
+                    let _ = self.conversation(id).await;
+                    let _ = self.split_legacy_steered_turns_if_needed(id).await;
+                    if let Ok(reloaded) = self.conversation(id).await {
+                        return self
+                            .history_from_turns_slice(
+                                &reloaded,
+                                id,
+                                &reloaded.turns,
+                                payload,
+                                allow_edit,
+                                true,
+                            )
+                            .await;
+                    }
+                }
+                let editable_targets: Vec<(String, String)> =
+                    if allow_edit && page.end_index > tail_window_start && total > 0 {
+                        raw_turns
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(rev_offset, raw)| {
+                                // `turns_desc` 按倒序排列：`page.end_index - 1 - rev_offset` 即全局轮次下标。
+                                let global_idx = page.end_index.checked_sub(1 + rev_offset)?;
+                                c.editable_message_for_turn_at(total, global_idx, raw)
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                 let mut turns: Vec<Value> = raw_turns
                     .into_iter()
                     .map(|mut turn| {
@@ -3359,7 +3425,7 @@ impl Antigravity {
                             &c.id,
                             &c.native_id,
                             &mut turn,
-                            editable_target.as_ref(),
+                            &editable_targets,
                         );
                         turn
                     })
@@ -3464,13 +3530,14 @@ impl Antigravity {
         allow_edit: bool,
         defer_outputs: bool,
     ) -> anyhow::Result<Value> {
-        let editable_target = if allow_edit {
-            turns_slice
-                .len()
-                .checked_sub(1)
-                .and_then(|idx| c.editable_last_message_from_turn(idx, turns_slice[idx].borrow()))
+        let editable_targets: Vec<(String, String)> = if allow_edit {
+            let len = turns_slice.len();
+            let start = len.saturating_sub(Conversation::MAX_EDITABLE_TURNS);
+            (start..len)
+                .filter_map(|idx| c.editable_last_message_from_turn(idx, turns_slice[idx].borrow()))
+                .collect()
         } else {
-            None
+            Vec::new()
         };
         let project_one = |turn_seq: usize, raw: &Value| -> anyhow::Result<Value> {
             let mut turn = if defer_outputs {
@@ -3487,7 +3554,7 @@ impl Antigravity {
                 &c.id,
                 &c.native_id,
                 &mut turn,
-                editable_target.as_ref(),
+                &editable_targets,
             );
             Ok(turn)
         };
@@ -3673,7 +3740,7 @@ fn write_unique_maintenance_backup(
 /// 对 `/api/read/turnsAround` 读出的 Antigravity 轮次执行与 `Conversation::displayed_turn_with_edit(..., false)`
 /// 一致的纯展示投影与 `Strict` 公开边界清洗（不触碰冷会话读盘与外部进程占用探测）。
 fn project_antigravity_displayed_turn(thread_id: &str, native_id: &str, turn: &mut Value) {
-    project_antigravity_displayed_turn_with_edit(thread_id, native_id, turn, None);
+    project_antigravity_displayed_turn_with_edit(thread_id, native_id, turn, &[]);
 }
 
 /// 统一的 Antigravity 轮次展示投影与公开边界清洗（`Conversation::displayed_turn_with_edit`、
@@ -3682,7 +3749,7 @@ pub(super) fn project_antigravity_displayed_turn_with_edit(
     thread_id: &str,
     native_id: &str,
     turn: &mut Value,
-    editable_target: Option<&(String, String)>,
+    editable_targets: &[(String, String)],
 ) {
     let skip_timestamps =
         elves_protocol_types::TurnRef::new(turn).agy_replayed_without_timestamps();
@@ -3711,9 +3778,9 @@ pub(super) fn project_antigravity_displayed_turn_with_edit(
             if item["type"] == "userMessage" {
                 // 在剥离内部 `_agyExternalMedia` 前补齐公开可见的外部多模态胶囊项，兼容存量空 content 历史消息。
                 local_store::ensure_external_media_content_mentions(item);
-                // 用户要求（2026-12-02 / 2026-12-09）：Antigravity 仅开放最后一条原始用户消息经官方 `/rewind` 编辑，
-                // 队列门控对齐 Claude（放行普通/已暂停排队消息与取回草稿），较早历史轮次、运行中、等待审批、外部占用、含引导或未确认消息时保持 editable: false。
-                let is_editable = editable_target.is_some_and(|(t_id, m_id)| {
+                // 用户要求（2026-12-22）：保持 ROWS = 40，开放最近 MAX_EDITABLE_TURNS（7）条合规轮次的原始用户消息经官方 `/rewind` 编辑，
+                // 队列门控对齐 Claude（放行普通/已暂停排队消息与取回草稿），较早轮次、运行中、等待审批、外部占用、含引导或未确认消息时保持 editable: false。
+                let is_editable = editable_targets.iter().any(|(t_id, m_id)| {
                     turn_id.as_str() == Some(t_id.as_str())
                         && item["id"].as_str() == Some(m_id.as_str())
                 });

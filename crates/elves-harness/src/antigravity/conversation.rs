@@ -873,19 +873,223 @@ impl Conversation {
     /// 必须保留的边界：只放行原生确认取消的 `interrupted`，且 `error` 为空——服务重启时把进行中轮次补记为
     /// `interrupted` 会同时写入 `error`，那种轮次原生是否已落盘用户消息未验证，继续拒绝；`failed` 同样未验证，继续拒绝。
     /// 目标是否真是原生末条消息仍由 `/rewind` 面板末条文本核对兜底，不一致时在回退前取消。
-    pub(super) fn editable_last_message(&self) -> Option<(String, String)> {
-        let last_idx = self.turns.len().checked_sub(1)?;
-        let last = self.turns.get(last_idx)?;
-        self.editable_last_message_from_turn(last_idx, last)
+    /// 用户要求（2026-12-22）：保持 `ROWS = 40`，开放最近 `MAX_EDITABLE_TURNS`（7）条合规轮次编辑；
+    /// 实测 Windows `agy 1.6.2`（`COLS = 160`）下 `/rewind` 末页固定显示 `floor((40 - 8) / 4) = 8` 项（7 条消息 + `> (current)`），免翻页。
+    /// 须与 `rewind_tui.rs` 的 `ROWS` 联动核对。
+    pub(super) const MAX_EDITABLE_TURNS: usize = 7;
+
+    /// 判断轮次是否属于“已结算且含 ≥ 2 条已确认（非 `pendingSteering`）用户消息”的待拆轮形态。
+    pub(super) fn has_splittable_steered_turn(turn: &Value) -> bool {
+        if turn["status"] == "inProgress" {
+            return false;
+        }
+        let Some(items) = turn["items"].as_array() else {
+            return false;
+        };
+        let mut confirmed_users = 0usize;
+        for item in items {
+            if item["type"] == "userMessage" && item["pendingSteering"] != true {
+                confirmed_users += 1;
+                if confirmed_users >= 2 {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
-    /// 按显式传入的最后一轮计算可编辑目标（供 SQLite 主读路径在不唤醒冷会话 `OnceLock` 的前提下复用同一判定）。
-    pub(super) fn editable_last_message_from_turn(
+    /// 提取轮次中第一条原始用户消息的可读文本（供多条 `/rewind` 的邻域消歧指纹使用）。
+    pub(super) fn extract_turn_user_text(turn: &Value) -> Option<String> {
+        let user = turn["items"]
+            .as_array()?
+            .iter()
+            .find(|item| item["type"] == "userMessage")?;
+        let text = user["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|part| part["type"] == "text")
+            .filter_map(|part| part["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        Some(text)
+    }
+
+    /// 方案 B（2026-12-22）：将已结算轮次中已确认落盘（非 `pendingSteering`）的后续引导 `userMessage`
+    /// 按原生 `USER_INPUT` 边界拆分为独立轮次，保证每轮仅含单条原始用户消息并可独立经 `/rewind` 编辑。
+    /// 未命中拆分条件时返回 `None`（普通单用户轮次零分配）。
+    pub(super) fn split_settled_turn_at_steered_users(turn: &Value) -> Option<Vec<Value>> {
+        if !Self::has_splittable_steered_turn(turn) {
+            return None;
+        }
+        let items = turn["items"].as_array()?;
+        let orig_turn_id = turn["id"].as_str().unwrap_or("");
+        let mut split_points: Vec<usize> = Vec::new();
+        let mut saw_first_confirmed = false;
+        for (idx, item) in items.iter().enumerate() {
+            if item["type"] == "userMessage" && item["pendingSteering"] != true {
+                if saw_first_confirmed {
+                    split_points.push(idx);
+                } else {
+                    saw_first_confirmed = true;
+                }
+            }
+        }
+        if split_points.is_empty() {
+            return None;
+        }
+        let mut bounds = Vec::with_capacity(split_points.len() + 2);
+        bounds.push(0usize);
+        bounds.extend(split_points);
+        bounds.push(items.len());
+        let seg_count = bounds.len() - 1;
+        let mut result = Vec::with_capacity(seg_count);
+        for seg_idx in 0..seg_count {
+            let start = bounds[seg_idx];
+            let end = bounds[seg_idx + 1];
+            let is_first = seg_idx == 0;
+            let is_last = seg_idx + 1 == seg_count;
+            let seg_items = items[start..end].to_vec();
+            let first_user = &seg_items[0];
+            let seg_started_at = if is_first {
+                turn.get("turnStartedAtMs")
+                    .or_else(|| turn.get("startedAtMs"))
+                    .or_else(|| first_user.get("sentAtMs"))
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            } else {
+                first_user.get("sentAtMs").cloned().unwrap_or(Value::Null)
+            };
+            let seg_id = if is_first {
+                orig_turn_id.to_owned()
+            } else {
+                let client_id = first_user["clientId"].as_str().filter(|s| !s.is_empty());
+                if let Some(cid) = client_id {
+                    format!("{orig_turn_id}-steer-turn-{cid}")
+                } else {
+                    let item_id = first_user["id"].as_str().unwrap_or("steer");
+                    format!("{item_id}-turn")
+                }
+            };
+            let mut seg = if is_last {
+                let mut cloned = turn.clone();
+                if let Some(obj) = cloned.as_object_mut() {
+                    obj.insert("id".into(), json!(seg_id));
+                    obj.insert("items".into(), Value::Array(seg_items));
+                    obj.insert("turnStartedAtMs".into(), seg_started_at.clone());
+                    obj.insert("startedAtMs".into(), seg_started_at);
+                    obj.insert("_pendingPrompts".into(), json!(0));
+                }
+                cloned
+            } else {
+                let next_started = items[end].get("sentAtMs").cloned().unwrap_or(Value::Null);
+                let completed_at = if !next_started.is_null() {
+                    next_started
+                } else {
+                    seg_items
+                        .iter()
+                        .rev()
+                        .find_map(|it| {
+                            it.get("completedAtMs")
+                                .or_else(|| it.get("sentAtMs"))
+                                .filter(|v| !v.is_null())
+                                .cloned()
+                        })
+                        .unwrap_or_else(|| seg_started_at.clone())
+                };
+                json!({
+                    "id": seg_id,
+                    "status": "completed",
+                    "startedAtMs": seg_started_at.clone(),
+                    "turnStartedAtMs": seg_started_at,
+                    "completedAt": completed_at.clone(),
+                    "turnCompletedAtMs": completed_at,
+                    "items": seg_items,
+                    "_pendingPrompts": 0,
+                })
+            };
+            if let Some(obj) = seg.as_object_mut() {
+                // 清理旧的硬编码 editable: false，展示层按最新滑窗动态投影。
+                obj.remove("_pendingUserItem");
+            }
+            result.push(seg);
+        }
+        Some(result)
+    }
+
+    pub(super) fn split_steered_turns_in_shared(turns: &mut SharedTurns) -> bool {
+        let needs_split = turns.iter().any(Self::has_splittable_steered_turn);
+        if !needs_split {
+            return false;
+        }
+        let mut next: Vec<Value> = Vec::with_capacity(turns.len() + 2);
+        for turn in turns.iter() {
+            if let Some(parts) = Self::split_settled_turn_at_steered_users(turn) {
+                next.extend(parts);
+            } else {
+                next.push(turn.clone());
+            }
+        }
+        *turns = next.into();
+        true
+    }
+
+    /// 判定某轮是否属于原生 `/rewind` 会列出的真实用户轮次（排除纯压缩轮次和无用户消息的系统轮次）。
+    pub(super) fn is_rewindable_user_turn(turn: &Value) -> bool {
+        !turn["id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("agy-compact-turn-"))
+            && turn["items"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|it| it["type"] == "userMessage"))
+    }
+
+    /// 构造多条 `/rewind` 闭环校验所需的 `TargetSpec`（预期倒序位置仅计真实用户轮次，并附前后邻域文本指纹）。
+    pub(super) fn build_rewind_target_spec(
         &self,
-        last_idx: usize,
-        last: &Value,
-    ) -> Option<(String, String)> {
-        if self.deleted
+        target_idx: usize,
+        original_text: &str,
+    ) -> rewind_tui::TargetSpec {
+        let expected_offset = self.turns[target_idx..]
+            .iter()
+            .filter(|turn| Self::is_rewindable_user_turn(turn))
+            .count()
+            .max(1);
+        let older_text = (0..target_idx)
+            .rev()
+            .find(|&idx| Self::is_rewindable_user_turn(&self.turns[idx]))
+            .and_then(|idx| Self::extract_turn_user_text(&self.turns[idx]));
+        let newer_text = (target_idx + 1..self.turns.len())
+            .find(|&idx| Self::is_rewindable_user_turn(&self.turns[idx]))
+            .and_then(|idx| Self::extract_turn_user_text(&self.turns[idx]));
+        rewind_tui::TargetSpec::new(
+            original_text,
+            expected_offset,
+            older_text.as_deref(),
+            newer_text.as_deref(),
+        )
+    }
+
+    /// 在末尾 `MAX_EDITABLE_TURNS` 窗口内按 `(turn_id, message_id)` 定位合规可编辑轮次索引。
+    pub(super) fn editable_turn_target_at(&self, turn_id: &str, message_id: &str) -> Option<usize> {
+        if !self.editable_window_open() {
+            return None;
+        }
+        let len = self.turns.len();
+        let start = len.saturating_sub(Self::MAX_EDITABLE_TURNS);
+        for idx in (start..len).rev() {
+            if let Some((t_id, m_id)) = self.editable_last_message_from_turn(idx, &self.turns[idx])
+                && t_id == turn_id
+                && m_id == message_id
+            {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    pub(super) fn editable_window_open(&self) -> bool {
+        !(self.deleted
             || self.is_side()
             || self.native_id.is_empty()
             || (self.discovered && !self.history_loaded)
@@ -893,8 +1097,51 @@ impl Conversation {
             || self.compacting()
             || crate::queue_input::has_unconfirmed_message_state(
                 self.remote_queue.messages.iter().map(|m| m.state.as_str()),
-            )
-        {
+            ))
+    }
+
+    pub(super) fn editable_last_message(&self) -> Option<(String, String)> {
+        let last_idx = self.turns.len().checked_sub(1)?;
+        let last = self.turns.get(last_idx)?;
+        self.editable_last_message_from_turn(last_idx, last)
+    }
+
+    /// 仅在尾部 `MAX_EDITABLE_TURNS`（7）窗口内收集全部合规可编辑目标，保持 O(7) 常量开销。
+    pub(super) fn editable_turn_targets(&self) -> Vec<(String, String)> {
+        if !self.editable_window_open() {
+            return Vec::new();
+        }
+        let len = self.turns.len();
+        let start = len.saturating_sub(Self::MAX_EDITABLE_TURNS);
+        let mut out = Vec::with_capacity(len - start);
+        for idx in start..len {
+            if let Some(pair) = self.editable_last_message_from_turn(idx, &self.turns[idx]) {
+                out.push(pair);
+            }
+        }
+        out
+    }
+
+    /// 按显式 `total_turns` 与轮次索引检查该轮是否落入末尾 `MAX_EDITABLE_TURNS` 窗口并满足单轮编辑门禁。
+    pub(super) fn editable_message_for_turn_at(
+        &self,
+        total_turns: usize,
+        turn_idx: usize,
+        turn: &Value,
+    ) -> Option<(String, String)> {
+        if turn_idx.saturating_add(Self::MAX_EDITABLE_TURNS) < total_turns {
+            return None;
+        }
+        self.editable_last_message_from_turn(turn_idx, turn)
+    }
+
+    /// 按显式传入的轮次计算可编辑目标（供 SQLite 主读路径在不唤醒冷会话 `OnceLock` 的前提下复用同一判定）。
+    pub(super) fn editable_last_message_from_turn(
+        &self,
+        last_idx: usize,
+        last: &Value,
+    ) -> Option<(String, String)> {
+        if !self.editable_window_open() {
             return None;
         }
         if !matches!(last["status"].as_str(), Some("completed" | "interrupted"))
@@ -933,16 +1180,16 @@ impl Conversation {
 
     pub(super) fn displayed_turn_with_edit(&self, turn: &Value, allow_edit: bool) -> Value {
         let mut value = turn.clone();
-        let editable_target = if allow_edit {
-            self.editable_last_message()
+        let editable_targets = if allow_edit {
+            self.editable_turn_targets()
         } else {
-            None
+            Vec::new()
         };
         super::project_antigravity_displayed_turn_with_edit(
             &self.id,
             &self.native_id,
             &mut value,
-            editable_target.as_ref(),
+            &editable_targets,
         );
         value
     }
@@ -1202,7 +1449,12 @@ impl Conversation {
         let known_side_support = catalog_supports_side.or(self.supports_native_side);
         let supports_native_side =
             known_side_support.unwrap_or(false) && !self.native_id.is_empty() && !self.is_side();
-        let editable_target = if has_waiting_request || self.is_side() || !self.turns.is_loaded() {
+        let editable_targets = if has_waiting_request || self.is_side() || !self.turns.is_loaded() {
+            Vec::new()
+        } else {
+            self.editable_turn_targets()
+        };
+        let editable_last = if has_waiting_request || self.is_side() || !self.turns.is_loaded() {
             None
         } else {
             self.editable_last_message()
@@ -1215,10 +1467,11 @@ impl Conversation {
             "goalResume": false,
             "goalClear": false,
             "goalEdit": false,
-            // 用户要求（2026-12-02）：Antigravity 仅开放最后一条消息经官方 `/rewind` 编辑；
-            // messageEditHistory 保持 false（不支持任意历史轮次），messageEditRevertsFiles 为 true 以在前端按钮行左侧提示会回退文件。
+            // 用户要求（2026-12-22）：保持 ROWS = 40，开放最近 MAX_EDITABLE_TURNS（7）条合规轮次经官方 `/rewind` 编辑
+            // （免翻页）；messageEditHistory 设为 true 以按各条 messageMetadata.editable 开放最近 7 条，更早轮次仍保持 false。
+            // messageEditRevertsFiles 为 true 以在前端按钮行左侧提示会回退文件。
             "messageEdit": true,
-            "messageEditHistory": false,
+            "messageEditHistory": true,
             "messageEditRevertsFiles": true,
             "messageEditModelSettings": true,
             "queue": true,
@@ -1308,7 +1561,7 @@ impl Conversation {
             "passiveStartedAtMs": self.passive_wakeup.started_at_ms,
             "lastTurnOutcome": last_turn_outcome,
             "priority": priority,
-            "editableMessage": editable_target.as_ref().map(|(turn_id, message_id)| json!({
+            "editableMessage": editable_last.as_ref().map(|(turn_id, message_id)| json!({
                 "turnId": turn_id,
                 "messageId": message_id,
                 "editable": true,
@@ -1318,7 +1571,7 @@ impl Conversation {
             } else {
                 json!(self.edit_history_head)
             },
-            "messageEditReady": editable_target.is_some(),
+            "messageEditReady": !editable_targets.is_empty(),
             "compaction": if self.compaction.is_object() {
                 self.compaction.clone()
             } else {

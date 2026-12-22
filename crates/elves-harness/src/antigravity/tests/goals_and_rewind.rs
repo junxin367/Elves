@@ -690,7 +690,7 @@ rl.on('line',line=>{
     let c = ag.conversation("antigravity-audit").await.unwrap();
     let view = c.view(false, "audit", None, None);
     assert_eq!(view["capabilities"]["messageEdit"], true);
-    assert_eq!(view["capabilities"]["messageEditHistory"], false);
+    assert_eq!(view["capabilities"]["messageEditHistory"], true);
     assert_eq!(view["capabilities"]["messageEditRevertsFiles"], true);
     assert_eq!(view["capabilities"]["messageEditModelSettings"], true);
     assert_eq!(view["messageEditReady"], true);
@@ -698,7 +698,8 @@ rl.on('line',line=>{
     assert_eq!(view["editableMessage"]["messageId"], "user-2");
     assert_eq!(
         c.displayed_turn(&c.turns[0])["items"][0]["messageMetadata"]["editable"],
-        false
+        true,
+        "2 轮会话在 ROWS=40 末页 7 轮窗口内，首轮同样可编辑"
     );
     assert_eq!(
         c.displayed_turn(&c.turns[1])["items"][0]["messageMetadata"]["editable"],
@@ -741,19 +742,92 @@ rl.on('line',line=>{
     let err_missing_head = ag.command("editMessage", &json!({
         "threadId": "antigravity-audit", "turnId": "turn-2", "messageId": "user-2", "prompt": "edited-no-head"
     }), &auth).await.unwrap_err();
-    assert!(err_missing_head.to_string().contains("最后一条消息已变化"));
-    let err_first = ag
+    assert!(err_missing_head.to_string().contains("会话历史已变化"));
+    // 构造超出 MAX_EDITABLE_TURNS（7）窗口的 8 轮临时检查：第 0 轮须标 editable=false，第 1..=7 轮均须可编辑；
+    // 且 8 轮会话直接对第 0 轮发起 editMessage 必须在触发 /rewind 前返回 409 且不关闭现有 ACP 连接。
+    {
+        let mut probe8 = c.clone();
+        let eight_turns: Vec<Value> = (1..=8)
+            .map(|n| {
+                json!({
+                    "id": format!("t-{n}"),
+                    "status": "completed",
+                    "items": [{ "id": format!("u-{n}"), "type": "userMessage", "content": [{ "type": "text", "text": format!("msg {n}") }] }]
+                })
+            })
+            .collect();
+        probe8.turns = eight_turns.into();
+        assert_eq!(
+            probe8.displayed_turn(&probe8.turns[0])["items"][0]["messageMetadata"]["editable"],
+            false,
+            "超出最近 7 轮窗口的历史轮次必须保持不可编辑"
+        );
+        for idx in 1..8 {
+            assert_eq!(
+                probe8.displayed_turn(&probe8.turns[idx])["items"][0]["messageMetadata"]["editable"],
+                true,
+                "第 {} 轮处于最近 7 轮窗口内，必须允许编辑",
+                idx + 1
+            );
+        }
+        // 验证纯压缩轮次不计入 expected_offset，且前后邻域指纹正确跳过压缩轮。
+        let mut with_compact = probe8.clone();
+        with_compact.turns = vec![
+            json!({ "id": "t-1", "status": "completed", "items": [{ "id": "u-1", "type": "userMessage", "content": [{ "type": "text", "text": "alpha" }] }] }),
+            json!({ "id": "agy-compact-turn-1", "status": "completed", "items": [{ "id": "c-1", "type": "contextCompaction" }] }),
+            json!({ "id": "t-2", "status": "completed", "items": [{ "id": "u-2", "type": "userMessage", "content": [{ "type": "text", "text": "beta" }] }] }),
+        ]
+        .into();
+        let spec = with_compact.build_rewind_target_spec(0, "alpha");
+        assert_eq!(
+            spec.expected_offset, 2,
+            "预期偏移量不得把纯压缩轮计入用户消息数"
+        );
+        assert!(spec.older_neighbor.is_none());
+        assert!(spec.newer_neighbor.is_some());
+    }
+    let orig_turns_snapshot = ag
+        .conversation("antigravity-audit")
+        .await
+        .unwrap()
+        .turns
+        .clone();
+    {
+        let mut saved = ag.saved.lock().await;
+        let conv = saved.conversations.get_mut("antigravity-audit").unwrap();
+        let mut extra = vec![
+            json!({ "id": "turn-old", "status": "completed", "items": [{ "id": "user-old", "type": "userMessage", "content": [{ "type": "text", "text": "old" }] }] }),
+        ];
+        for n in 2..=7 {
+            extra.push(json!({
+                "id": format!("turn-pad-{n}"),
+                "status": "completed",
+                "items": [{ "id": format!("user-pad-{n}"), "type": "userMessage", "content": [{ "type": "text", "text": format!("pad-{n}") }] }]
+            }));
+        }
+        extra.extend(orig_turns_snapshot.iter().cloned());
+        conv.turns = extra.into();
+    }
+    let err_too_old = ag
         .command(
             "editMessage",
             &json!({
-                "threadId": "antigravity-audit", "turnId": "turn-1", "messageId": "user-1",
-                "historyHead": "agy-head-2", "prompt": "edited-1"
+                "threadId": "antigravity-audit", "turnId": "turn-old", "messageId": "user-old",
+                "historyHead": "agy-head-2", "prompt": "edited-old"
             }),
             &auth,
         )
         .await
         .unwrap_err();
-    assert!(err_first.to_string().contains("仅支持编辑最后一条消息"));
+    assert!(err_too_old.to_string().contains("仅支持编辑最近 7 条消息"));
+    {
+        let mut saved = ag.saved.lock().await;
+        saved
+            .conversations
+            .get_mut("antigravity-audit")
+            .unwrap()
+            .turns = orig_turns_snapshot;
+    }
     assert_eq!(rewind_calls.load(Ordering::SeqCst), 0);
     assert!(
         ag.runtimes
@@ -1582,6 +1656,78 @@ async fn editable_last_message_blocks_acp_trailing_error_and_allows_mid_turn_err
     assert_eq!(ok_view["lastTurnOutcome"]["status"], "completed");
     assert_eq!(ok_view["lastTurnOutcome"]["kind"], "completed");
     assert_eq!(ok_view["priority"]["error"], false);
+}
+
+/// 方案 B 回归：已结算轮次含已确认引导 `userMessage`（类似 `d5d899c6`）时须按原生 `USER_INPUT` 边界
+/// 幂等拆分为独立轮次，保证两轮均可独立编辑；仍处 `pendingSteering: true` 或 `inProgress` 的轮次严禁提前拆分。
+#[tokio::test]
+async fn steered_settled_turn_splits_into_editable_independent_turns_and_preserves_pending() {
+    let (_dir, ag, _auth, _rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
+    let tid = AUDIT_THREAD_ID;
+    let legacy_turn = json!({
+        "id": "agy-turn-orig",
+        "status": "interrupted",
+        "startedAtMs": 1000,
+        "turnStartedAtMs": 1000,
+        "completedAt": 9000,
+        "turnCompletedAtMs": 9000,
+        "_stopRequested": true,
+        "_promptStop": "cancelled",
+        "_pendingPrompts": 0,
+        "plan": [{ "step": "检查", "status": "inProgress" }],
+        "items": [
+            { "id": "agy-turn-orig-user", "type": "userMessage", "content": [{ "type": "text", "text": "原问题" }], "sentAtMs": 1000, "messageMetadata": { "editable": false } },
+            { "id": "agy-msg-1", "type": "agentMessage", "status": "completed", "text": "前段回复" },
+            { "id": "agy-turn-orig-steer-m2", "clientId": "m2", "type": "userMessage", "content": [{ "type": "text", "text": "引导问题" }], "sentAtMs": 5000, "messageMetadata": { "editable": false } },
+            { "id": "agy-thought-2", "type": "reasoning", "status": "completed" }
+        ]
+    });
+    let parts =
+        Conversation::split_settled_turn_at_steered_users(&legacy_turn).expect("必须拆出 2 轮");
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0]["id"], "agy-turn-orig");
+    assert_eq!(parts[0]["status"], "completed");
+    assert_eq!(parts[0]["turnCompletedAtMs"], 5000);
+    assert!(parts[0].get("_stopRequested").is_none());
+    assert!(parts[0].get("plan").is_none());
+    assert_eq!(parts[0]["items"].as_array().unwrap().len(), 2);
+    assert_eq!(parts[1]["id"], "agy-turn-orig-steer-turn-m2");
+    assert_eq!(parts[1]["status"], "interrupted");
+    assert_eq!(parts[1]["turnStartedAtMs"], 5000);
+    assert_eq!(parts[1]["_stopRequested"], true);
+    assert_eq!(parts[1]["plan"][0]["step"], "检查");
+    assert_eq!(parts[1]["items"].as_array().unwrap().len(), 2);
+    // 幂等性：再次对拆分后各轮执行不得继续拆分。
+    assert!(Conversation::split_settled_turn_at_steered_users(&parts[0]).is_none());
+    assert!(Conversation::split_settled_turn_at_steered_users(&parts[1]).is_none());
+
+    // 未确认落盘的 `pendingSteering: true` 与运行中轮次一律不拆。
+    let mut running = legacy_turn.clone();
+    running["status"] = json!("inProgress");
+    assert!(Conversation::split_settled_turn_at_steered_users(&running).is_none());
+    let mut pending = legacy_turn.clone();
+    pending["items"][2]["pendingSteering"] = json!(true);
+    assert!(Conversation::split_settled_turn_at_steered_users(&pending).is_none());
+
+    // 服务级幂等拆分并落盘：两条拆分轮次都应投影为 editable=true，二次调用返回 Ok(false)。
+    {
+        let mut saved = ag.saved.lock().await;
+        let c = saved.conversations.get_mut(tid).unwrap();
+        c.turns = vec![legacy_turn].into();
+        c.history_loaded = true;
+    }
+    assert!(ag.split_legacy_steered_turns_if_needed(tid).await.unwrap());
+    assert!(!ag.split_legacy_steered_turns_if_needed(tid).await.unwrap());
+    let conv = ag.conversation(tid).await.unwrap();
+    assert_eq!(conv.turns.len(), 2);
+    assert_eq!(
+        conv.displayed_turn(&conv.turns[0])["items"][0]["messageMetadata"]["editable"],
+        true
+    );
+    assert_eq!(
+        conv.displayed_turn(&conv.turns[1])["items"][0]["messageMetadata"]["editable"],
+        true
+    );
 }
 
 /// 用户要求（AGY-003，2026-12-06）：点击“停止”后原生确认取消的最后一条消息仍可编辑。
