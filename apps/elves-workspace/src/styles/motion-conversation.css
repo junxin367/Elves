@@ -110,8 +110,50 @@
 
   /*
    * 用户确认方案 A（折叠过程行渐缓与柔和过渡，6072e9be6 conversation.css:620-630,666-669）：
-   * 摘要行图标变化时旧图标 130ms 缩小淡出、新图标 170ms 放大淡入，叠放在同一 16px 槽位；标题交叉淡入淡出由 ActivityGroup 的 opacity 过渡承担。
+   * 1. 摘要行图标变化时旧图标 130ms 缩小淡出、新图标 170ms 放大淡入，叠放在同一 16px 槽位；
+   * 2. 用户要求修复切换内容重叠（2026-12-23）：摘要行标题改由纯 CSS @keyframes 驱动（140ms 退场 / 180ms 入场纯 opacity），
+   *    旧标题在前段（55%，约 77ms）快速清零，新标题在 28%（约 50ms）起平滑淡入，彻底消除旧版复用节点 transition-opacity 与双层高不透明度叠加造成的文字重叠；
+   *    运行态流光（.working-label.is-entering）同步组合 working-shimmer 与 command-group-fade-in 防止流光被覆盖。
    */
+  .command-group-title.is-exiting {
+    color: var(--muted);
+    -webkit-text-fill-color: currentColor;
+    background: none;
+    animation: command-group-fade-out 140ms ease-out forwards;
+  }
+
+  .command-group-title.is-entering {
+    animation: command-group-fade-in 180ms ease-out both;
+  }
+
+  .command-group-title.working-label.is-entering {
+    animation:
+      working-shimmer 2.5s linear infinite,
+      command-group-fade-in 180ms ease-out both;
+  }
+
+  @keyframes command-group-fade-out {
+    0% {
+      opacity: var(--command-group-exit-from, 0.85);
+    }
+    55% {
+      opacity: 0;
+    }
+    100% {
+      opacity: 0;
+    }
+  }
+
+  @keyframes command-group-fade-in {
+    0%,
+    28% {
+      opacity: 0;
+    }
+    100% {
+      opacity: 1;
+    }
+  }
+
   .command-group-state > svg.is-entering {
     animation: command-group-icon-in 170ms ease-out both;
   }
@@ -122,22 +164,27 @@
   }
 
   @keyframes command-group-icon-in {
-    from {
+    0%,
+    22% {
       opacity: 0;
       transform: scale(0.92);
     }
-    to {
+    100% {
       opacity: 1;
       transform: scale(1);
     }
   }
 
   @keyframes command-group-icon-out {
-    from {
+    0% {
       opacity: 0.85;
       transform: scale(1);
     }
-    to {
+    60% {
+      opacity: 0;
+      transform: scale(0.92);
+    }
+    100% {
       opacity: 0;
       transform: scale(0.92);
     }
@@ -589,6 +636,8 @@
       color: inherit;
     }
 
+    .command-group-title.is-entering,
+    .command-group-title.is-exiting,
     .command-group-state > svg.is-entering,
     .command-group-state > svg.is-exiting,
     :is(.command-group, .tool-item)[data-running="true"] :is(.thinking-bulb-core, .thinking-bulb-spark, .terminal-cursor, .globe-meridian, .search-lens-glint, .tool-mod-a, .tool-mod-b),
@@ -631,6 +680,7 @@
       transition: none;
     }
 
+    .command-group-title.is-exiting,
     .command-group-state > svg.is-exiting {
       display: none;
     }

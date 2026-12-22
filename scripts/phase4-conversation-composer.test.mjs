@@ -70,6 +70,7 @@ const {
   genericToolPresentation,
   getDesktopLocalInputsBridge,
   groupUserMessageNavEntries,
+  hasActivityDisplayStateChanged,
   isApprovalDockComposerCompact,
   isBuiltinToolStep,
   isGenericToolFailed,
@@ -85,7 +86,9 @@ const {
   readSlashQuery,
   rebindConversationPane,
   resolveActiveDockLayer,
+  resolveActivityCrossfadeFallbackMs,
   resolveActivityCrossfadeMs,
+  resolveActivityExitStartOpacity,
   resolveActivityExitingTitleWidthPx,
   resolveApprovalDockCollapsedHeightPx,
   resolveCompactionBannerState,
@@ -93,6 +96,7 @@ const {
   resolveIntegrationToolName,
   resolvePaneCapabilities,
   sanitizeQuestionIntro,
+  shouldCrossfadeActivityTitle,
   shouldResetActivityDwellTimer,
   shouldShowOptimisticMessageInTranscript,
   shouldShowUserMessageNavRail,
@@ -335,6 +339,49 @@ test("过程摘要流式平滑：420ms dwell 尾帧合并、320ms 空窗思考�
   assert.equal(resolveActivityExitingTitleWidthPx(120, 300), 120);
   assert.equal(resolveActivityExitingTitleWidthPx(240, 200), 160);
   assert.equal(resolveActivityExitingTitleWidthPx(120, 48), 120);
+
+  // 标题交叉淡换判定：仅文案变化或 reasoning 星号解析态变化时才触发标题淡换，纯图标变化不叠印同文残影
+  assert.equal(shouldCrossfadeActivityTitle(null, step1), false);
+  assert.equal(shouldCrossfadeActivityTitle(step1, null), false);
+  assert.equal(shouldCrossfadeActivityTitle(step1, step2), true);
+  assert.equal(
+    shouldCrossfadeActivityTitle({ ...step1, icon: "terminal" }, { ...step1, icon: "settings" }),
+    false,
+    "仅图标变化且文案一致时不得触发标题叠影淡换",
+  );
+  assert.equal(
+    shouldCrossfadeActivityTitle({ ...reasonA, text: "思考", kind: "reasoning" }, { ...summaryDone, text: "思考", kind: "summary" }),
+    false,
+    "无星号强调且文案完全一致时不得原地闪烁淡换",
+  );
+  assert.equal(
+    shouldCrossfadeActivityTitle({ ...reasonA, text: "**思考**", kind: "reasoning" }, { ...summaryDone, text: "**思考**", kind: "summary" }),
+    true,
+    "带星号强调且 reasoning/summary 渲染态变化时应触发标题淡换",
+  );
+
+  // 过渡打断起始不透明度与兜底超时（DESIGN.md 第 99.1 / 99.6 条）
+  assert.equal(resolveActivityExitStartOpacity(null), 0.85);
+  assert.equal(resolveActivityExitStartOpacity(1), 0.85);
+  assert.equal(resolveActivityExitStartOpacity(0.42), 0.42);
+  assert.equal(resolveActivityExitStartOpacity(0.05), 0, "隐身段（<=0.05）被打断应跳过残影避免闪现未见步骤");
+  assert.equal(resolveActivityExitStartOpacity(0), 0);
+  assert.equal(resolveActivityExitStartOpacity(-0.3), 0);
+  assert.equal(resolveActivityCrossfadeFallbackMs(180), 300);
+  assert.equal(resolveActivityCrossfadeFallbackMs(0), 260);
+
+  // 高频流式 noop 状态差异判定：仅可见字段或 pending 真正变化时才触发 React 状态更新
+  const noopSame = computeActivityDisplayTransition({ current: t0.nextState, target: { ...step1 }, nowMs: 1050 });
+  assert.equal(noopSame.action, "noop");
+  assert.equal(hasActivityDisplayStateChanged(t0.nextState, noopSame.nextState), false);
+  const noopDescChanged = computeActivityDisplayTransition({
+    current: t0.nextState,
+    target: { ...step1, description: "2 条命令" },
+    nowMs: 1060,
+  });
+  assert.equal(noopDescChanged.action, "noop");
+  assert.equal(hasActivityDisplayStateChanged(t0.nextState, noopDescChanged.nextState), true);
+  assert.equal(hasActivityDisplayStateChanged(t0.nextState, t1.nextState), true);
 });
 
 /* ---------- 6. 审批 / 提问三态停靠与叠层零增高 ---------- */

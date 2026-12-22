@@ -1,5 +1,5 @@
 import { Icon, cn } from "@elves/ui";
-import { Fragment, type UIEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, type CSSProperties, type UIEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { formatDurationMs } from "../../../../../assets/harness/format.js";
 import { resolveHistoryLoadButtonState } from "../../engines/virtual/VirtualizedTranscript";
 import { useThemeStore } from "../../stores/themeStore";
@@ -15,26 +15,29 @@ import type { ActivityGroupProps, ActivityHistoryLoadMeta } from "./conversation
 import { ImageViewGroupBlock } from "./ConversationPaneHelpers";
 import { SkillReadRow } from "./ToolOutputViews";
 import {
-  ACTIVITY_EXIT_MS,
   type ActivityDisplayState,
+  type ActivityPresentation,
   type ActivityStepItem,
   computeActivityDisplayTransition,
   flushPendingActivityTransition,
-  resolveActivityCrossfadeMs,
   summarizeActivitySteps,
 } from "./conversationModel";
 import {
   type ActivitySmoothedDisplayOptions,
   type ActivityStepKind,
   type ExitingTitleGhost,
+  hasActivityDisplayStateChanged,
   nowTimestampMs,
+  resolveActivityCrossfadeFallbackMs,
+  resolveActivityExitStartOpacity,
   resolveActivityExitingTitleWidthPx,
   resolveCommandGroupBlockRunning,
   resolveCommandGroupHistoryPresentation,
+  shouldCrossfadeActivityTitle,
   shouldResetActivityDwellTimer,
 } from "./activityStreamModel";
 import { parseActivityTitleEmphasis } from "./activityTitleEmphasis";
-import { ActivityFoldChevron, CommandGroupStateIcon, TOOL_PRESENTATION_ICON_MAP } from "./MessageItemViews";
+import { ActivityFoldChevron, CommandGroupStateIcon, TOOL_PRESENTATION_ICON_MAP, isDocumentPageHidden } from "./MessageItemViews";
 
 export {
   clearActivityGroupUiStateForTest,
@@ -80,6 +83,20 @@ function renderActivityGroupTitle(text: string, kind: ActivityStepKind | undefin
   });
 }
 
+const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
+
+interface TitleCrossfadeState {
+  readonly seq: number;
+  readonly ghost: ExitingTitleGhost | null;
+  readonly entering: boolean;
+}
+
+const INITIAL_TITLE_CROSSFADE: TitleCrossfadeState = Object.freeze({
+  seq: 0,
+  ghost: null,
+  entering: false,
+});
+
 function useActivitySmoothedDisplay({
   groupId,
   blockId,
@@ -88,32 +105,42 @@ function useActivitySmoothedDisplay({
   preferActiveTool,
   pausedForApproval,
   reducedMotion,
+  isHistoryOnly = false,
   titleMeasureRef,
   groupRef,
 }: ActivitySmoothedDisplayOptions) {
-  const [pageHidden, setPageHidden] = useState(() => (typeof document !== "undefined" ? document.hidden === true : false));
+  const [pageHidden, setPageHidden] = useState(() => isDocumentPageHidden());
   const targetPresentation = useMemo(() => summarizeActivitySteps(steps, running, { preferActiveTool }), [steps, running, preferActiveTool]);
   const [displayState, setDisplayState] = useState<ActivityDisplayState>(() =>
     activityGroupCacheApi.initCommandState(groupId, blockId, targetPresentation, nowTimestampMs(), pausedForApproval),
   );
-  const [exitingGhost, setExitingGhost] = useState<ExitingTitleGhost | null>(null);
-  const [enteringActive, setEnteringActive] = useState(false);
+  const [titleCrossfade, setTitleCrossfade] = useState<TitleCrossfadeState>(INITIAL_TITLE_CROSSFADE);
 
+  const scopeKey = `${groupId}\0${blockId}`;
+  const mountedRef = useRef(true);
+  const prevScopeKeyRef = useRef(scopeKey);
+  const prevHistoryOnlyRef = useRef(isHistoryOnly);
   const displayStateRef = useRef(displayState);
   const dwellTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingDueAtRef = useRef(0);
   const crossfadeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const crossfadeRafRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    displayStateRef.current = displayState;
-  }, [displayState]);
+  const crossfadeSeqRef = useRef(0);
+  const latestRuntimeRef = useRef({ groupId, blockId, scopeKey, reducedMotion, pageHidden, isHistoryOnly });
 
   useEffect(() => {
     if (typeof document === "undefined") return;
-    const handleVisibilityChange = () => setPageHidden(document.hidden === true);
-    document.addEventListener("visibilitychange", handleVisibilityChange);
-    return () => document.removeEventListener("visibilitychange", handleVisibilityChange);
+    const syncHidden = () => setPageHidden(isDocumentPageHidden(document));
+    syncHidden();
+    document.addEventListener("visibilitychange", syncHidden);
+    let observer: MutationObserver | null = null;
+    if (typeof MutationObserver === "function" && document.documentElement) {
+      observer = new MutationObserver(syncHidden);
+      observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-page-hidden"] });
+    }
+    return () => {
+      document.removeEventListener("visibilitychange", syncHidden);
+      observer?.disconnect();
+    };
   }, []);
 
   const clearDwellTimer = () => {
@@ -124,61 +151,117 @@ function useActivitySmoothedDisplay({
     pendingDueAtRef.current = 0;
   };
 
-  const clearCrossfadeTimers = () => {
+  const clearCrossfadeTimer = () => {
     if (crossfadeTimerRef.current !== null) {
       clearTimeout(crossfadeTimerRef.current);
       crossfadeTimerRef.current = null;
     }
-    if (crossfadeRafRef.current !== null && typeof cancelAnimationFrame === "function") {
-      cancelAnimationFrame(crossfadeRafRef.current);
-      crossfadeRafRef.current = null;
-    }
   };
 
-  useEffect(
-    () => () => {
+  const clearCrossfadeVisual = () => {
+    clearCrossfadeTimer();
+    setTitleCrossfade(prev => (prev.ghost || prev.entering ? { seq: prev.seq, ghost: null, entering: false } : prev));
+  };
+
+  const completeCrossfadeSeq = (targetSeq: number) => {
+    if (crossfadeSeqRef.current !== targetSeq) return;
+    clearCrossfadeTimer();
+    setTitleCrossfade(prev => (prev.seq === targetSeq && (prev.ghost || prev.entering) ? { seq: prev.seq, ghost: null, entering: false } : prev));
+  };
+
+  const completeExitingGhostSeq = (targetSeq: number) => {
+    setTitleCrossfade(prev => (prev.seq === targetSeq && prev.ghost ? { ...prev, ghost: null } : prev));
+  };
+
+  // 与下方过渡 effect 同处 layout 阶段：保证 [blockId, groupId] 切换时先冲刷旧组并清理旧定时器，
+  // 绝不出现旧被动 useEffect 清理晚于新 layout effect 执行从而污染新组缓存或误杀新定时器的竞态。
+  useIsomorphicLayoutEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
       clearDwellTimer();
       displayStateRef.current = activityGroupCacheApi.flushOnUnmount(groupId, blockId, displayStateRef.current, nowTimestampMs());
-      clearCrossfadeTimers();
-    },
-    [blockId, groupId],
-  );
+      clearCrossfadeTimer();
+    };
+  }, [blockId, groupId]);
 
-  useEffect(() => {
-    const triggerCrossfade = (prevText: string | undefined, prevKind: ActivityStepKind | undefined, crossfadeMs: number) => {
-      clearCrossfadeTimers();
-      if (crossfadeMs <= 0 || !prevText) {
-        setExitingGhost(null);
-        setEnteringActive(false);
+  useIsomorphicLayoutEffect(() => {
+    latestRuntimeRef.current = { groupId, blockId, scopeKey, reducedMotion, pageHidden, isHistoryOnly };
+
+    const triggerCrossfade = (
+      prevCommitted: ActivityPresentation | null | undefined,
+      nextCommitted: ActivityPresentation | null | undefined,
+      crossfadeMs: number,
+    ) => {
+      clearCrossfadeTimer();
+      const latest = latestRuntimeRef.current;
+      const hiddenNow = latest.pageHidden || isDocumentPageHidden();
+      const groupEl = groupRef?.current;
+      // 切离设置页或隐藏侧边标签时 DOM 仍挂载但祖先 hidden（display: none），此时跳过淡换避免切回重播旧残影。
+      const containerHidden = Boolean(
+        groupEl && (groupEl.isConnected === false || (typeof groupEl.getClientRects === "function" && groupEl.getClientRects().length === 0)),
+      );
+      if (
+        crossfadeMs <= 0 ||
+        latest.reducedMotion ||
+        hiddenNow ||
+        containerHidden ||
+        latest.isHistoryOnly ||
+        !prevCommitted?.text ||
+        !shouldCrossfadeActivityTitle(prevCommitted, nextCommitted)
+      ) {
+        setTitleCrossfade(prev => (prev.ghost || prev.entering ? { seq: prev.seq, ghost: null, entering: false } : prev));
         return;
       }
       const rawWidth = titleMeasureRef.current ? titleMeasureRef.current.getBoundingClientRect().width : 0;
-      const groupWidth = groupRef?.current ? groupRef.current.getBoundingClientRect().width : 0;
+      const groupWidth = groupEl ? groupEl.getBoundingClientRect().width : 0;
       const widthPx = resolveActivityExitingTitleWidthPx(rawWidth, groupWidth);
-      // 首帧以 opacity-100（fading: false）挂载离场幽灵节点，下一动画帧切至 opacity-0，确保真实触发 ACTIVITY_EXIT_MS 交叉淡出
-      setExitingGhost({ text: prevText, kind: prevKind, widthPx, fading: false });
-      setEnteringActive(true);
-      const finishEnter = () => {
-        crossfadeRafRef.current = null;
-        setExitingGhost(prev => (prev ? { ...prev, fading: true } : null));
-        setEnteringActive(false);
-      };
-      if (typeof requestAnimationFrame === "function") crossfadeRafRef.current = requestAnimationFrame(finishEnter);
-      else finishEnter();
+      let measuredOpacity: number | null = null;
+      if (titleMeasureRef.current && typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+        const parsed = Number.parseFloat(window.getComputedStyle(titleMeasureRef.current).opacity);
+        if (Number.isFinite(parsed)) measuredOpacity = parsed;
+      }
+      const startOpacity = resolveActivityExitStartOpacity(measuredOpacity);
+      const nextSeq = crossfadeSeqRef.current + 1;
+      crossfadeSeqRef.current = nextSeq;
+      // 用户要求修复过程行切换内容重叠（2026-12-23）：为离场与入场标题分配单调递增 key，配合 motion-conversation.css
+      // 的 @keyframes command-group-fade-out（140ms）/ command-group-fade-in（180ms）纯 opacity 错峰淡换；
+      // 过渡中被二次打断时通过 startOpacity 承接当前实时透明度（未显现段 <=0.05 直接跳过残影，不向上跳亮）。
+      setTitleCrossfade({
+        seq: nextSeq,
+        ghost: startOpacity > 0 ? { id: nextSeq, text: prevCommitted.text, kind: prevCommitted.kind, widthPx, startOpacity } : null,
+        entering: true,
+      });
       crossfadeTimerRef.current = setTimeout(() => {
         crossfadeTimerRef.current = null;
-        setExitingGhost(null);
-        setEnteringActive(false);
-      }, Math.max(crossfadeMs, ACTIVITY_EXIT_MS) + 20);
+        if (!mountedRef.current) return;
+        setTitleCrossfade(prev => (prev.seq === nextSeq ? { seq: prev.seq, ghost: null, entering: false } : prev));
+      }, resolveActivityCrossfadeFallbackMs(crossfadeMs));
     };
 
-    const prevCommitted = displayStateRef.current.committed;
+    const historyModeChanged = prevHistoryOnlyRef.current !== isHistoryOnly;
+    prevHistoryOnlyRef.current = isHistoryOnly;
+
+    // 同一 CommandGroupBlock 复用但 groupId / blockId 切换时，同步重初始化并清零残影，防止遗留旧组状态。
+    if (prevScopeKeyRef.current !== scopeKey) {
+      prevScopeKeyRef.current = scopeKey;
+      clearDwellTimer();
+      clearCrossfadeVisual();
+      const reinit = activityGroupCacheApi.initCommandState(groupId, blockId, targetPresentation, nowTimestampMs(), pausedForApproval);
+      displayStateRef.current = reinit;
+      setDisplayState(reinit);
+      return;
+    }
+
+    const prevState = displayStateRef.current;
+    const prevCommitted = prevState.committed;
+    const effectiveHidden = pageHidden || isDocumentPageHidden();
     const transition = computeActivityDisplayTransition({
-      current: displayStateRef.current,
+      current: prevState,
       target: targetPresentation,
       nowMs: nowTimestampMs(),
       reducedMotion,
-      pageHidden,
+      pageHidden: effectiveHidden || isHistoryOnly || historyModeChanged,
       pausedForApproval,
       gapKey: targetPresentation.itemId,
     });
@@ -192,16 +275,22 @@ function useActivitySmoothedDisplay({
       if (shouldResetActivityDwellTimer(dwellTimerRef.current !== null, pendingDueAtRef.current, desiredDueAt)) {
         clearDwellTimer();
         pendingDueAtRef.current = desiredDueAt;
+        const scheduledScopeKey = scopeKey;
         dwellTimerRef.current = setTimeout(() => {
           dwellTimerRef.current = null;
           pendingDueAtRef.current = 0;
+          const latest = latestRuntimeRef.current;
+          if (!mountedRef.current || latest.scopeKey !== scheduledScopeKey) return;
           const beforeFlush = displayStateRef.current.committed;
-          const flushed = flushPendingActivityTransition(displayStateRef.current, nowTimestampMs(), reducedMotion);
+          const suppressFade = latest.reducedMotion || latest.pageHidden || isDocumentPageHidden() || latest.isHistoryOnly;
+          const flushed = flushPendingActivityTransition(displayStateRef.current, nowTimestampMs(), suppressFade);
           displayStateRef.current = flushed.nextState;
-          activityGroupCacheApi.persistCommandState(groupId, blockId, flushed.nextState);
+          activityGroupCacheApi.persistCommandState(latest.groupId, latest.blockId, flushed.nextState);
           setDisplayState(flushed.nextState);
-          if (flushed.action === "commit-crossfade") {
-            triggerCrossfade(beforeFlush?.text, beforeFlush?.kind, flushed.crossfadeMs);
+          if (flushed.action === "commit-crossfade" && !suppressFade) {
+            triggerCrossfade(beforeFlush, flushed.nextState.committed, flushed.crossfadeMs);
+          } else if (flushed.action === "commit-immediate" || flushed.action === "commit-inline" || suppressFade) {
+            clearCrossfadeVisual();
           }
         }, transition.waitMs);
       }
@@ -209,20 +298,27 @@ function useActivitySmoothedDisplay({
     }
 
     clearDwellTimer();
-    setDisplayState(transition.nextState);
+    if (transition.action !== "noop" || hasActivityDisplayStateChanged(prevState, transition.nextState)) {
+      setDisplayState(transition.nextState);
+    }
 
     if (transition.action === "commit-crossfade") {
-      triggerCrossfade(prevCommitted?.text, prevCommitted?.kind, transition.crossfadeMs);
+      triggerCrossfade(prevCommitted, transition.nextState.committed, transition.crossfadeMs);
       return;
     }
     if (transition.action === "commit-immediate" || transition.action === "commit-inline") {
-      clearCrossfadeTimers();
-      setExitingGhost(null);
-      setEnteringActive(false);
+      clearCrossfadeVisual();
     }
-  }, [blockId, groupId, targetPresentation, reducedMotion, pageHidden, pausedForApproval, titleMeasureRef, groupRef]);
+  }, [blockId, groupId, scopeKey, targetPresentation, reducedMotion, pageHidden, pausedForApproval, isHistoryOnly, titleMeasureRef, groupRef]);
 
-  return { committed: displayState.committed ?? targetPresentation, exitingGhost, enteringActive };
+  return {
+    committed: displayState.committed ?? targetPresentation,
+    exitingGhost: titleCrossfade.ghost,
+    titleSeq: titleCrossfade.seq,
+    enteringActive: titleCrossfade.entering,
+    completeCrossfadeSeq,
+    completeExitingGhostSeq,
+  };
 }
 
 interface CommandGroupBlockProps {
@@ -274,7 +370,8 @@ function CommandGroupBlock({
       restoreTrackedToolScrollers(panelRef.current, groupId);
     }
   }, [groupId, open]);
-  const { committed, exitingGhost, enteringActive } = useActivitySmoothedDisplay({
+  const isHistoryPlaceholder = steps.length === 0 && Boolean(historyLoad);
+  const { committed, exitingGhost, titleSeq, enteringActive, completeCrossfadeSeq, completeExitingGhostSeq } = useActivitySmoothedDisplay({
     groupId,
     blockId,
     steps,
@@ -282,6 +379,7 @@ function CommandGroupBlock({
     preferActiveTool,
     pausedForApproval,
     reducedMotion,
+    isHistoryOnly: isHistoryPlaceholder,
     titleMeasureRef,
     groupRef,
   });
@@ -290,8 +388,6 @@ function CommandGroupBlock({
     presentation: displayPresentation,
     ariaLabel: summaryAriaLabel,
   } = resolveCommandGroupHistoryPresentation(committed, steps.length, Boolean(historyLoad));
-  const crossfadeDurationMs = resolveActivityCrossfadeMs(reducedMotion);
-  const exitDurationMs = reducedMotion ? 0 : ACTIVITY_EXIT_MS;
   const historyLoadBtnState = historyLoad
     ? resolveHistoryLoadButtonState(
         { label: "加载更早的过程记录", historyPage: "older", turnId: historyLoad.turnId },
@@ -355,38 +451,47 @@ function CommandGroupBlock({
           className="command-group-state relative grid h-4 w-4 shrink-0 place-items-center text-muted [&>*]:col-start-1 [&>*]:row-start-1"
           aria-hidden="true"
         >
-          <CommandGroupStateIcon name={TOOL_PRESENTATION_ICON_MAP[displayPresentation.icon]} reducedMotion={reducedMotion} />
+          <CommandGroupStateIcon key={`${groupId}:${blockId}`} name={TOOL_PRESENTATION_ICON_MAP[displayPresentation.icon]} reducedMotion={reducedMotion} />
         </span>
 
-        <span className="command-group-title-stage relative flex min-w-0 items-center overflow-hidden">
+        <span className="command-group-title-stage relative grid min-w-0 items-center overflow-hidden">
           {exitingGhost && !isHistoryOnly ? (
             <span
+              key={`exit-${exitingGhost.id}`}
               aria-hidden="true"
-              data-exiting-fading={exitingGhost.fading ? "true" : "false"}
-              style={{
-                width: exitingGhost.widthPx ? `${exitingGhost.widthPx}px` : undefined,
-                transitionDuration: `${exitDurationMs}ms`,
+              data-exiting-seq={exitingGhost.id}
+              data-exiting-from={exitingGhost.startOpacity}
+              style={
+                {
+                  width: exitingGhost.widthPx ? `${exitingGhost.widthPx}px` : undefined,
+                  "--command-group-exit-from": String(exitingGhost.startOpacity),
+                } as CSSProperties
+              }
+              className="command-group-title is-exiting pointer-events-none absolute top-0 left-0 max-w-full truncate font-normal"
+              onAnimationEnd={event => {
+                if (event.target !== event.currentTarget || event.animationName !== "command-group-fade-out") return;
+                completeExitingGhostSeq(exitingGhost.id);
               }}
-              className={cn(
-                "command-group-title is-exiting pointer-events-none absolute top-0 left-0 truncate transition-opacity ease-in motion-reduce:transition-none",
-                exitingGhost.fading ? "opacity-0" : "opacity-100",
-              )}
             >
               {renderActivityGroupTitle(exitingGhost.text, exitingGhost.kind)}
             </span>
           ) : null}
 
           <span
+            key={`title-${titleSeq}`}
             ref={titleMeasureRef}
             role="status"
             aria-live="polite"
-            style={{ transitionDuration: `${crossfadeDurationMs}ms` }}
             className={cn(
-              "command-group-title block min-w-0 truncate font-normal transition-opacity ease-out motion-reduce:transition-none",
-              enteringActive && !isHistoryOnly ? "opacity-0" : "opacity-100",
+              "command-group-title col-start-1 row-start-1 block min-w-0 truncate font-normal",
+              enteringActive && !isHistoryOnly && "is-entering",
               // 运行中标题使用 working-label 文字流光（6072e9be6 activity.js:143），底色 var(--muted)，减少动态效果时由样式回退为继承色。
               displayPresentation.active ? "working-label" : "text-inherit",
             )}
+            onAnimationEnd={event => {
+              if (!enteringActive || event.target !== event.currentTarget || event.animationName !== "command-group-fade-in") return;
+              completeCrossfadeSeq(titleSeq);
+            }}
           >
             {renderActivityGroupTitle(displayPresentation.text, displayPresentation.kind)}
           </span>
@@ -535,7 +640,7 @@ export function ActivityGroup({
     preferActiveTool = false,
   ) => (
     <CommandGroupBlock
-      key={blockId}
+      key={`${groupId}:${blockId}`}
       groupId={groupId}
       blockId={blockId}
       steps={blockSteps}

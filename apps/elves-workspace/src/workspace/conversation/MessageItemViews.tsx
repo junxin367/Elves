@@ -510,28 +510,55 @@ export function SubagentCard({ subagent, canOpenInSidePanel = true, onOpenSubage
   );
 }
 
-// 用户确认方案 A（折叠过程行渐缓与柔和过渡，6072e9be6 activity.js COMMAND_GROUP_ICON_CLEANUP_MS=160）：
+/** 统一判定活动摘要动效所属文档是否处于后台或桌面托盘隐藏态（同时覆盖 document.hidden 与 data-page-hidden="true"）。 */
+export function isDocumentPageHidden(doc: Document | null | undefined = typeof document === "undefined" ? null : document): boolean {
+  return Boolean(doc && (doc.hidden === true || doc.documentElement?.getAttribute?.("data-page-hidden") === "true"));
+}
+
+// 用户确认方案 A（折叠过程行渐缓与柔和过渡，6072e9be6 activity.js）：
 // 摘要行图标变化时，旧图标以 command-group-icon-out（130ms 缩小淡出）退场，新图标以 command-group-icon-in（170ms 放大淡入）入场，
-// 两者叠放在同一 16px 槽位；160ms 后清理旧图标。减少动态效果或页面在后台时直接替换，不播放过渡（与标题交叉淡入的降级条件一致）。
-const COMMAND_GROUP_ICON_CLEANUP_MS = 160;
+// 两者叠放在同一 16px 槽位；优先由 onAnimationEnd 收口，并按 DESIGN.md 第 99.1 条提供 170+60=230ms 兜底超时（修复旧 160ms 早于 170ms 截断）。
+// 减少动态效果或页面处于后台/托盘隐藏态时直接替换并立即清零在途残影，不播放过渡。
+const COMMAND_GROUP_ICON_FALLBACK_MS = 230;
 
 export function CommandGroupStateIcon({ name, reducedMotion }: { readonly name: IconName; readonly reducedMotion: boolean }) {
-  const [state, setState] = useState<{ readonly current: IconName; readonly ghost: IconName | null }>({ current: name, ghost: null });
+  const [state, setState] = useState<{ readonly current: IconName; readonly ghost: IconName | null; readonly seq: number }>({
+    current: name,
+    ghost: null,
+    seq: 0,
+  });
   if (state.current !== name) {
     // 渲染期同步派生：新旧图标在同一帧并存，避免先出现新图标、再补播放动画造成闪一下。
-    const animate = !reducedMotion && !(typeof document !== "undefined" && document.hidden);
-    setState({ current: name, ghost: animate ? state.current : null });
+    const animate = !reducedMotion && !isDocumentPageHidden();
+    setState({ current: name, ghost: animate ? state.current : null, seq: animate ? state.seq + 1 : state.seq });
   }
-  const ghost = state.current === name ? state.ghost : null;
+  const ghost = state.current === name && !reducedMotion ? state.ghost : null;
+  const activeSeq = state.seq;
   useEffect(() => {
     if (!ghost) return undefined;
-    const timer = setTimeout(() => setState(prev => (prev.ghost ? { current: prev.current, ghost: null } : prev)), COMMAND_GROUP_ICON_CLEANUP_MS);
+    if (reducedMotion || isDocumentPageHidden()) {
+      setState(prev => (prev.ghost ? { current: prev.current, ghost: null, seq: prev.seq } : prev));
+      return undefined;
+    }
+    const timer = setTimeout(
+      () => setState(prev => (prev.seq === activeSeq && prev.ghost ? { current: prev.current, ghost: null, seq: prev.seq } : prev)),
+      COMMAND_GROUP_ICON_FALLBACK_MS,
+    );
     return () => clearTimeout(timer);
-  }, [ghost]);
+  }, [activeSeq, ghost, reducedMotion]);
   return (
     <>
-      {ghost ? <Icon key={`ghost:${ghost}`} name={ghost} size={16} className="is-exiting pointer-events-none" /> : null}
-      <Icon key={`current:${name}`} name={name} size={16} className={ghost ? "is-entering" : undefined} />
+      {ghost ? <Icon key={`ghost:${activeSeq}`} name={ghost} size={16} className="is-exiting pointer-events-none" /> : null}
+      <Icon
+        key={`current:${name}`}
+        name={name}
+        size={16}
+        className={ghost ? "is-entering" : undefined}
+        onAnimationEnd={event => {
+          if (event.target !== event.currentTarget || event.animationName !== "command-group-icon-in") return;
+          setState(prev => (prev.seq === activeSeq && prev.ghost ? { current: prev.current, ghost: null, seq: prev.seq } : prev));
+        }}
+      />
     </>
   );
 }

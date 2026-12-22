@@ -1160,10 +1160,50 @@ function SceneLpkTranscript02() {
     historyLoadCallsRef.current.push({ turnId, cursor });
   }, []);
 
+  // 活动分组摘要行切换过渡回归夹具（验证无重叠、二次打断、groupId 切换、隐藏容器、历史占位与 reducedMotion 收敛）
+  const [crossfadeState, setCrossfadeState] = useState<{
+    groupId: string;
+    running: boolean;
+    steps: any[];
+    historyLoad?: { turnId: string; cursor: string } | null;
+    hostHidden?: boolean;
+  }>({
+    groupId: "act-crossfade-1",
+    running: true,
+    steps: [
+      {
+        id: "cf-s1",
+        kind: "dynamicToolCall",
+        tool: "read_file",
+        arguments: { path: "apps/elves-workspace/src/workspace/conversation/ActivityGroup.tsx" },
+        title: "读取文件 · ActivityGroup.tsx",
+        status: "running",
+        source: "antigravity",
+      },
+    ],
+    historyLoad: null,
+    hostHidden: false,
+  });
+
   React.useEffect(() => {
     (window as any).__sceneLpk02 = {
       setSteerState: (next: any) => setSteerState(next),
       setHydrateMode,
+      setCrossfadeScenario: (next: {
+        groupId?: string;
+        running: boolean;
+        steps: any[];
+        historyLoad?: { turnId: string; cursor: string } | null;
+        hostHidden?: boolean;
+      }) =>
+        setCrossfadeState(prev => ({
+          groupId: next.groupId ?? prev.groupId,
+          running: next.running,
+          steps: next.steps,
+          historyLoad: next.historyLoad !== undefined ? next.historyLoad : prev.historyLoad,
+          hostHidden: next.hostHidden !== undefined ? next.hostHidden : prev.hostHidden,
+        })),
+      syncThemeFromDom: () => workspaceStores.theme.getState().syncFromDom(),
       getHydrateCalls: () => hydrateCallsRef.current,
       resetHydrateCalls: () => {
         hydrateCallsRef.current = 0;
@@ -1227,6 +1267,17 @@ function SceneLpkTranscript02() {
             defaultOpen={false}
             historyLoad={{ turnId: "turn-hist-1", cursor: "cursor-older-1" }}
             onLoadTurnHistory={handleLoadTurnHistory}
+          />
+        </div>
+        <div id="lp0617-crossfade" hidden={crossfadeState.hostHidden === true} style={{ maxWidth: 358 }}>
+          <ActivityGroup
+            groupId={crossfadeState.groupId}
+            steps={crossfadeState.steps}
+            running={crossfadeState.running}
+            historyLoad={crossfadeState.historyLoad ?? null}
+            collapsible={true}
+            showSummary={true}
+            defaultOpen={true}
           />
         </div>
       </div>
@@ -4892,6 +4943,386 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
       }))()`);
       assert.deepEqual(histState.calls[0], { turnId: "turn-hist-1", cursor: "cursor-older-1" });
       assert.equal(histState.summaryText, "较早的过程记录");
+    });
+
+    await t.test("9e. ActivityGroup 摘要行切换纯 @keyframes 错峰淡换零重叠、二次打断零反向淡入与 groupId 切换零残影（手机深色 & PC 浅色）", async () => {
+      await switchScene("lpk-transcript-02", "#lp0617-crossfade");
+
+      const sampleCrossfade = async (triggerJs, durationMs = 260) =>
+        cdp.eval(`(async () => {
+          const samples = [];
+          const t0 = performance.now();
+          ${triggerJs};
+          return await new Promise(resolve => {
+            function tick() {
+              const dt = Math.round((performance.now() - t0) * 10) / 10;
+              const host = document.querySelector('#lp0617-crossfade');
+              const stage = host?.querySelector('.command-group-title-stage');
+              const exiting = host?.querySelector('.command-group-title.is-exiting');
+              const active = host?.querySelector('.command-group-title[role="status"]');
+              const chevron = host?.querySelector('.command-group-chevron');
+              const exCs = exiting ? getComputedStyle(exiting) : null;
+              const acCs = active ? getComputedStyle(active) : null;
+              samples.push({
+                dt,
+                stageRight: stage ? Math.round(stage.getBoundingClientRect().right) : null,
+                chevronLeft: chevron ? Math.round(chevron.getBoundingClientRect().left) : null,
+                exiting: exiting
+                  ? {
+                      seq: Number(exiting.getAttribute('data-exiting-seq') || 0),
+                      from: Number(exiting.getAttribute('data-exiting-from') || 0.85),
+                      text: exiting.textContent || '',
+                      opacity: Number(exCs.opacity),
+                      right: Math.round(exiting.getBoundingClientRect().right),
+                    }
+                  : null,
+                exitingIconCount: host?.querySelectorAll('.command-group-state > svg.is-exiting').length || 0,
+                active: active
+                  ? {
+                      text: active.textContent || '',
+                      entering: active.classList.contains('is-entering'),
+                      opacity: Number(acCs.opacity),
+                      anim: acCs.animationName,
+                    }
+                  : null,
+              });
+              if (dt < ${durationMs}) requestAnimationFrame(tick);
+              else resolve(samples);
+            }
+            requestAnimationFrame(tick);
+          });
+        })()`);
+
+      const assertNoOverlap = (samples, label) => {
+        let overlapFrames = 0;
+        let maxMinOpacity = 0;
+        let sawExiting = false;
+        for (const f of samples) {
+          if (!f.exiting || !f.active) continue;
+          sawExiting = true;
+          const minOp = Math.min(f.exiting.opacity, f.active.opacity);
+          if (minOp > maxMinOpacity) maxMinOpacity = minOp;
+          if (f.exiting.opacity > 0.35 && f.active.opacity > 0.35) overlapFrames += 1;
+          if (f.chevronLeft !== null) {
+            assert.ok(f.exiting.right <= f.chevronLeft + 1, `${label}: 离场标题右缘不得压住右侧箭头 (${f.exiting.right} > ${f.chevronLeft})`);
+          }
+        }
+        assert.equal(sawExiting, true, `${label}: 常规切换应触发离场淡出层`);
+        assert.equal(overlapFrames, 0, `${label}: 任意帧不得出现新旧标题双双 >0.35 重叠 (实测 ${overlapFrames} 帧)`);
+        assert.ok(maxMinOpacity <= 0.2, `${label}: 新旧标题同帧最小不透明度应 <=0.2，实测 ${maxMinOpacity.toFixed(3)}`);
+        const tail = samples.at(-1);
+        assert.equal(tail?.exiting, null, `${label}: 过渡结束后 .is-exiting 必须彻底卸载`);
+        assert.equal(tail?.active?.entering, false, `${label}: 过渡结束后 .is-entering 应移除`);
+        assert.ok((tail?.active?.opacity ?? 0) >= 0.99, `${label}: 过渡结束后新标题应完全显现`);
+      };
+
+      try {
+        // 1) 手机 390×844 深色主题：长工具标题 -> 短命令标题 -> 终态汇总
+        await setViewport(390, 844, true);
+        await cdp.eval(`(() => {
+          document.documentElement.dataset.theme = 'dark';
+          document.documentElement.classList.add('dark');
+          window.__sceneLpk02.syncThemeFromDom();
+        })()`);
+        await new Promise(r => setTimeout(r, 460));
+
+        const s1 = await sampleCrossfade(
+          `window.__sceneLpk02.setCrossfadeScenario({
+            running: true,
+            steps: [
+              { id: 'cf-s1', kind: 'dynamicToolCall', tool: 'read_file', arguments: { path: 'apps/elves-workspace/src/workspace/conversation/ActivityGroup.tsx' }, title: '读取文件 · ActivityGroup.tsx', status: 'completed', source: 'antigravity' },
+              { id: 'cf-s2', kind: 'command', title: '运行命令', command: 'npm test', status: 'running' },
+            ],
+          })`,
+          280,
+        );
+        assertNoOverlap(s1, "手机深色-长工具切短命令");
+        assert.ok(
+          s1.some(f => f.active?.entering && String(f.active.anim).includes("working-shimmer") && String(f.active.anim).includes("command-group-fade-in")),
+          "运行态标题入场必须同步保留 working-shimmer 与 command-group-fade-in 组合动画",
+        );
+
+        await new Promise(r => setTimeout(r, 460));
+        const s2 = await sampleCrossfade(
+          `window.__sceneLpk02.setCrossfadeScenario({
+            running: false,
+            steps: [
+              { id: 'cf-s1', kind: 'dynamicToolCall', tool: 'read_file', arguments: { path: 'apps/elves-workspace/src/workspace/conversation/ActivityGroup.tsx' }, title: '读取文件 · ActivityGroup.tsx', status: 'completed', source: 'antigravity' },
+              { id: 'cf-s2', kind: 'command', title: '运行命令', command: 'npm test', status: 'completed' },
+            ],
+          })`,
+          280,
+        );
+        assertNoOverlap(s2, "手机深色-运行命令切终态汇总");
+        assert.equal(s2.at(-1)?.active?.text, "浏览了文件运行了命令");
+
+        // 2a) PC 1280×860 浅色主题：25ms 早打断（中间步骤尚在隐身段 <=0.05，不得闪现 0.85 虚假残影）
+        await setViewport(1280, 860, false);
+        await cdp.eval(`(() => {
+          document.documentElement.dataset.theme = 'light';
+          document.documentElement.classList.remove('dark');
+          window.__sceneLpk02.syncThemeFromDom();
+          window.__sceneLpk02.setCrossfadeScenario({
+            groupId: 'act-crossfade-pc-early',
+            running: true,
+            historyLoad: null,
+            hostHidden: false,
+            steps: [{ id: 'cf-r1', kind: 'reasoning', title: '正在分析第一阶段问题', status: 'running' }],
+          });
+        })()`);
+        await new Promise(r => setTimeout(r, 460));
+
+        const s3Early = await sampleCrossfade(
+          `window.__sceneLpk02.setCrossfadeScenario({
+            groupId: 'act-crossfade-pc-early',
+            running: true,
+            steps: [
+              { id: 'cf-r1', kind: 'reasoning', title: '正在分析第一阶段问题', status: 'completed' },
+              { id: 'cf-c1', kind: 'command', title: '执行测试', status: 'running' },
+            ],
+          });
+          setTimeout(() => {
+            window.__sceneLpk02.setCrossfadeScenario({
+              groupId: 'act-crossfade-pc-early',
+              running: false,
+              steps: [
+                { id: 'cf-r1', kind: 'reasoning', title: '正在分析第一阶段问题', status: 'completed' },
+                { id: 'cf-c1', kind: 'command', title: '执行测试', status: 'completed' },
+              ],
+            });
+          }, 25);`,
+          340,
+        );
+        assert.equal(
+          s3Early.some(f => f.exiting && f.exiting.text === "正在运行命令" && f.exiting.opacity > 0.1),
+          false,
+          "未曾显现的中间步骤被打断时不得以高不透明度闪现虚假残影",
+        );
+        assert.equal(s3Early.at(-1)?.exiting, null);
+        assert.equal(s3Early.at(-1)?.active?.text, "运行了命令");
+
+        // 2b) PC 1280×860 浅色主题：105ms 半淡入段打断（承接实时不透明度 <0.85 平滑退场、不向上跳亮、零重叠）
+        await cdp.eval(`window.__sceneLpk02.setCrossfadeScenario({
+          groupId: 'act-crossfade-pc-mid',
+          running: true,
+          steps: [{ id: 'cf-m1', kind: 'reasoning', title: '正在分析第二阶段边界', status: 'running' }],
+        })`);
+        await new Promise(r => setTimeout(r, 460));
+
+        const s3Mid = await sampleCrossfade(
+          `window.__sceneLpk02.setCrossfadeScenario({
+            groupId: 'act-crossfade-pc-mid',
+            running: true,
+            steps: [
+              { id: 'cf-m1', kind: 'reasoning', title: '正在分析第二阶段边界', status: 'completed' },
+              { id: 'cf-m2', kind: 'command', title: '执行测试', status: 'running' },
+            ],
+          });
+          setTimeout(() => {
+            window.__sceneLpk02.setCrossfadeScenario({
+              groupId: 'act-crossfade-pc-mid',
+              running: false,
+              steps: [
+                { id: 'cf-m1', kind: 'reasoning', title: '正在分析第二阶段边界', status: 'completed' },
+                { id: 'cf-m2', kind: 'command', title: '执行测试', status: 'completed' },
+              ],
+            });
+          }, 105);`,
+          380,
+        );
+        assertNoOverlap(s3Mid, "PC浅色-105ms半淡入中段打断");
+        const midInterruptedGhost = s3Mid.find(f => f.exiting && f.exiting.text === "正在运行命令");
+        assert.ok(midInterruptedGhost, "105ms 中段打断应为已半显现的中间步骤生成承接残影");
+        assert.ok(midInterruptedGhost.exiting.from < 0.85, `半淡入段被打断时残影起始不透明度必须承接实时值（<0.85），实测 ${midInterruptedGhost.exiting.from}`);
+        assert.equal(s3Mid.at(-1)?.exitingIconCount, 0, "过渡结束后左侧图标不得滞留 .is-exiting SVG");
+        assert.equal(s3Mid.at(-1)?.active?.text, "运行了命令");
+
+        // 3) 同条思考流式追加：保持 DOM 节点复用且零残影
+        await cdp.eval(`window.__sceneLpk02.setCrossfadeScenario({
+          groupId: 'act-crossfade-inline',
+          running: true,
+          steps: [{ id: 'cf-r-inline', kind: 'reasoning', title: '分析首段', status: 'running' }],
+        })`);
+        await waitForPageCondition(cdp, `document.querySelector('#lp0617-crossfade .command-group-title[role="status"]')?.textContent === '分析首段'`, {
+          timeoutMs: 2000,
+        });
+        const inlineReuse = await cdp.eval(`(async () => {
+          const beforeNode = document.querySelector('#lp0617-crossfade .command-group-title[role="status"]');
+          window.__sceneLpk02.setCrossfadeScenario({
+            groupId: 'act-crossfade-inline',
+            running: true,
+            steps: [{ id: 'cf-r-inline', kind: 'reasoning', title: '分析首段并继续追加', status: 'running' }],
+          });
+          await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const afterNode = document.querySelector('#lp0617-crossfade .command-group-title[role="status"]');
+          const ghost = document.querySelector('#lp0617-crossfade .command-group-title.is-exiting');
+          return { sameNode: beforeNode === afterNode, text: afterNode?.textContent || '', hasGhost: Boolean(ghost) };
+        })()`);
+        assert.equal(inlineReuse.sameNode, true, "同条思考流式追加必须复用同一 DOM 节点保护流光相位");
+        assert.equal(inlineReuse.text, "分析首段并继续追加");
+        assert.equal(inlineReuse.hasGhost, false, "同条思考流式追加不得创建离场残影");
+
+        // 4) groupId 在过渡中切换：立即清零残影，绝不滞留孤儿 .is-exiting
+        await cdp.eval(`window.__sceneLpk02.setCrossfadeScenario({
+          groupId: 'act-scope-a',
+          running: true,
+          steps: [{ id: 'cf-sa1', kind: 'reasoning', title: '分组A思考中', status: 'running' }],
+        })`);
+        await new Promise(r => setTimeout(r, 460));
+        const scopeSwitch = await sampleCrossfade(
+          `window.__sceneLpk02.setCrossfadeScenario({
+            groupId: 'act-scope-a',
+            running: true,
+            steps: [
+              { id: 'cf-sa1', kind: 'reasoning', title: '分组A思考中', status: 'completed' },
+              { id: 'cf-sa2', kind: 'command', title: '运行命令', status: 'running' },
+            ],
+          });
+          setTimeout(() => {
+            window.__sceneLpk02.setCrossfadeScenario({
+              groupId: 'act-scope-b',
+              running: true,
+              steps: [
+                { id: 'cf-sa1', kind: 'reasoning', title: '分组A思考中', status: 'completed' },
+                { id: 'cf-sa2', kind: 'command', title: '运行命令', status: 'running' },
+              ],
+            });
+          }, 5);`,
+          280,
+        );
+        assert.equal(scopeSwitch.at(-1)?.exiting, null, "groupId 切换后不得遗留孤儿 .is-exiting 节点");
+        assert.equal(scopeSwitch.at(-1)?.exitingIconCount, 0, "groupId 切换后不得触发跨组图标残影");
+        assert.equal(scopeSwitch.at(-1)?.active?.text, "正在运行命令");
+
+        // 5) 桌面托盘隐藏态 data-page-hidden="true"：切换零残影且在途残影立即清零
+        await cdp.eval(`(() => {
+          document.documentElement.setAttribute('data-page-hidden', 'true');
+          window.__sceneLpk02.setCrossfadeScenario({
+            groupId: 'act-tray-hidden',
+            running: true,
+            steps: [{ id: 'cf-th1', kind: 'reasoning', title: '托盘隐藏前思考', status: 'running' }],
+          });
+        })()`);
+        await new Promise(r => setTimeout(r, 460));
+        const trayHiddenSamples = await sampleCrossfade(
+          `window.__sceneLpk02.setCrossfadeScenario({
+            groupId: 'act-tray-hidden',
+            running: true,
+            steps: [
+              { id: 'cf-th1', kind: 'reasoning', title: '托盘隐藏前思考', status: 'completed' },
+              { id: 'cf-th2', kind: 'command', title: '运行命令', status: 'running' },
+            ],
+          })`,
+          120,
+        );
+        assert.equal(
+          trayHiddenSamples.some(f => f.exiting !== null || f.exitingIconCount > 0),
+          false,
+          "data-page-hidden=true 后台托盘隐藏期间不得挂载标题或图标残影",
+        );
+        assert.equal(trayHiddenSamples.at(-1)?.active?.text, "正在运行命令");
+        await cdp.eval(`document.documentElement.removeAttribute('data-page-hidden')`);
+
+        // 6) 祖先容器 hidden（如切离设置页/隐藏侧边标签）：隐藏期切换不挂载残影，恢复显示直接呈现稳态新标题
+        await cdp.eval(`window.__sceneLpk02.setCrossfadeScenario({
+          groupId: 'act-ancestor-hidden',
+          running: true,
+          hostHidden: true,
+          steps: [{ id: 'cf-ah1', kind: 'reasoning', title: '隐藏前思考', status: 'running' }],
+        })`);
+        await new Promise(r => setTimeout(r, 460));
+        const ancestorHiddenRes = await cdp.eval(`(async () => {
+          window.__sceneLpk02.setCrossfadeScenario({
+            groupId: 'act-ancestor-hidden',
+            running: false,
+            hostHidden: true,
+            steps: [
+              { id: 'cf-ah1', kind: 'reasoning', title: '隐藏前思考', status: 'completed' },
+              { id: 'cf-ah2', kind: 'command', title: '运行命令', status: 'completed' },
+            ],
+          });
+          await new Promise(r => requestAnimationFrame(r));
+          window.__sceneLpk02.setCrossfadeScenario({
+            groupId: 'act-ancestor-hidden',
+            running: false,
+            hostHidden: false,
+            steps: [
+              { id: 'cf-ah1', kind: 'reasoning', title: '隐藏前思考', status: 'completed' },
+              { id: 'cf-ah2', kind: 'command', title: '运行命令', status: 'completed' },
+            ],
+          });
+          await new Promise(r => requestAnimationFrame(r));
+          const host = document.querySelector('#lp0617-crossfade');
+          return {
+            hasGhost: Boolean(host?.querySelector('.command-group-title.is-exiting')),
+            text: host?.querySelector('.command-group-title[role="status"]')?.textContent || '',
+          };
+        })()`);
+        assert.equal(ancestorHiddenRes.hasGhost, false, "祖先 hidden 期间完成的切换切回显示后不得重播旧残影");
+        assert.equal(ancestorHiddenRes.text, "运行了命令");
+
+        // 7) isHistoryOnly（「较早的过程记录」）加载出真实步骤：不得闪现内部占位“已完成操作”残影
+        await cdp.eval(`window.__sceneLpk02.setCrossfadeScenario({
+          groupId: 'act-history-to-steps',
+          running: false,
+          hostHidden: false,
+          historyLoad: { turnId: 'turn-h2s', cursor: 'cur-1' },
+          steps: [],
+        })`);
+        await waitForPageCondition(cdp, `document.querySelector('#lp0617-crossfade .command-group-title[role="status"]')?.textContent === '较早的过程记录'`, {
+          timeoutMs: 2000,
+        });
+        const histToSteps = await sampleCrossfade(
+          `window.__sceneLpk02.setCrossfadeScenario({
+            groupId: 'act-history-to-steps',
+            running: false,
+            historyLoad: null,
+            steps: [{ id: 'cf-hs1', kind: 'command', title: 'git status', status: 'completed' }],
+          })`,
+          120,
+        );
+        assert.equal(
+          histToSteps.some(f => f.exiting !== null),
+          false,
+          "从「较早的过程记录」切到真实步骤不得闪现“已完成操作”虚假残影",
+        );
+        assert.equal(histToSteps.at(-1)?.active?.text, "运行了命令");
+
+        // 8) prefers-reduced-motion: reduce 下零延迟直接切换、无残影
+        await cdp.send("Emulation.setEmulatedMedia", {
+          features: [{ name: "prefers-reduced-motion", value: "reduce" }],
+        });
+        await cdp.eval(`window.__sceneLpk02.syncThemeFromDom()`);
+        await new Promise(r => setTimeout(r, 460));
+        const reducedSamples = await sampleCrossfade(
+          `window.__sceneLpk02.setCrossfadeScenario({
+            groupId: 'act-history-to-steps',
+            running: true,
+            steps: [
+              { id: 'cf-hs1', kind: 'command', title: 'git status', status: 'completed' },
+              { id: 'cf-hs2', kind: 'fileChange', title: '编辑文件', paths: ['a.ts'], status: 'running' },
+            ],
+          })`,
+          120,
+        );
+        assert.equal(
+          reducedSamples.some(f => f.exiting !== null || f.exitingIconCount > 0),
+          false,
+          "prefers-reduced-motion: reduce 下不得挂载标题或图标残影",
+        );
+        assert.equal(reducedSamples.at(-1)?.active?.text, "正在修改文件");
+      } finally {
+        await cdp.send("Emulation.setEmulatedMedia", { features: [] }).catch(() => {});
+        await cdp
+          .eval(`(() => {
+          document.documentElement.removeAttribute('data-page-hidden');
+          document.documentElement.dataset.theme = 'light';
+          document.documentElement.classList.remove('dark');
+          window.__sceneLpk02?.syncThemeFromDom?.();
+        })()`)
+          .catch(() => {});
+        await setViewport(1280, 860, false).catch(() => {});
+      }
     });
 
     // 全局零未捕获运行时异常校验

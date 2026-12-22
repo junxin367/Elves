@@ -20,6 +20,9 @@ export const ACTIVITY_DWELL_TIMER_JITTER_MS = 10;
 export const THINKING_FALLBACK_DELAY_MS = 320;
 export const ACTIVITY_CROSSFADE_MS = 180;
 export const ACTIVITY_EXIT_MS = 140;
+export const ACTIVITY_EXIT_START_OPACITY = 0.85;
+export const ACTIVITY_EXIT_MIN_VISIBLE_OPACITY = 0.05;
+export const ACTIVITY_CROSSFADE_FALLBACK_EXTRA_MS = 120;
 
 export type ActivityStepKind =
   "reasoning" | "idle-gap-thinking" | "command" | "fileChange" | "webSearch" | "tool" | "dynamicToolCall" | "imageView" | "skill" | "summary";
@@ -135,6 +138,58 @@ export function resolveActivityExitingTitleWidthPx(prevWidth: number, groupWidth
 /** 根据系统减少动态效果偏好解析活动摘要交叉淡换时长（180ms 或 0ms）。 */
 export function resolveActivityCrossfadeMs(reducedMotion = false): number {
   return reducedMotion ? 0 : ACTIVITY_CROSSFADE_MS;
+}
+
+/** 计算标题淡换动画兜底清理超时（优先由 onAnimationEnd 收口，超时兜底覆写主线程卡顿与事件缺失场景）。 */
+export function resolveActivityCrossfadeFallbackMs(crossfadeMs: number): number {
+  return Math.max(crossfadeMs, ACTIVITY_EXIT_MS) + ACTIVITY_CROSSFADE_FALLBACK_EXTRA_MS;
+}
+
+/**
+ * 计算离场标题起始不透明度（对齐 DESIGN.md 第 99.6 条反向打断无缝衔接）：
+ * - 常规满不透明度切走返回 0.85；
+ * - 过渡中被二次打断且上一新标题尚在半淡入态时，承接其实时不透明度（<=0.85）避免向上跳亮；
+ * - 若上一新标题仍处于 0~50ms 隐身段（<=0.05，用户从未看到），返回 0 跳过虚假残影。
+ */
+export function resolveActivityExitStartOpacity(currentOpacity: number | null | undefined): number {
+  if (typeof currentOpacity !== "number" || !Number.isFinite(currentOpacity)) return ACTIVITY_EXIT_START_OPACITY;
+  const clamped = Math.max(0, Math.min(1, currentOpacity));
+  if (clamped <= ACTIVITY_EXIT_MIN_VISIBLE_OPACITY) return 0;
+  return Math.min(ACTIVITY_EXIT_START_OPACITY, Math.round(clamped * 1000) / 1000);
+}
+
+/** 判断活动展示状态是否发生需要同步给 React 视图层的变化，避免高频流式 noop 触发多余同步 layout 重渲染。 */
+export function hasActivityDisplayStateChanged(prev: ActivityDisplayState, next: ActivityDisplayState): boolean {
+  if (prev === next) return false;
+  const prevCommitted = prev.committed;
+  const nextCommitted = next.committed;
+  if (prevCommitted === null || nextCommitted === null) {
+    if (prevCommitted !== nextCommitted) return true;
+  } else if (
+    prevCommitted.text !== nextCommitted.text ||
+    prevCommitted.kind !== nextCommitted.kind ||
+    prevCommitted.icon !== nextCommitted.icon ||
+    prevCommitted.active !== nextCommitted.active ||
+    prevCommitted.thinking !== nextCommitted.thinking ||
+    prevCommitted.description !== nextCommitted.description ||
+    prevCommitted.itemId !== nextCommitted.itemId
+  ) {
+    return true;
+  }
+  return prev.pending !== next.pending;
+}
+
+/**
+ * 判断摘要标题本身是否需要播放交叉淡换（对齐 6072e9be6 activity.js:66 并排除纯图标切换的同文叠影）：
+ * 仅当展示文案变化，或思考态星号轻量强调解析开关变化时才触发标题退场/入场动画；
+ * 仅图标变化由左侧 CommandGroupStateIcon 独立淡换，避免相同文字原地叠印。
+ */
+export function shouldCrossfadeActivityTitle(prev: ActivityPresentation | null | undefined, next: ActivityPresentation | null | undefined): boolean {
+  if (!prev || !next) return false;
+  if (prev.text !== next.text) return true;
+  const prevReasoning = prev.kind === "reasoning";
+  const nextReasoning = next.kind === "reasoning";
+  return prevReasoning !== nextReasoning && prev.text.includes("*");
 }
 
 function isStepInProgress(status: ActivityStepStatus): boolean {
@@ -709,10 +764,11 @@ export function resolveActivityStepDisplayMeta(step: ActivityStepItem, backgroun
 }
 
 export interface ExitingTitleGhost {
+  readonly id: number;
   readonly text: string;
   readonly kind?: ActivityStepKind;
   readonly widthPx: number | null;
-  readonly fading: boolean;
+  readonly startOpacity: number;
 }
 
 export const nowTimestampMs = () => (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now());
@@ -725,6 +781,7 @@ export interface ActivitySmoothedDisplayOptions {
   readonly preferActiveTool: boolean;
   readonly pausedForApproval: boolean;
   readonly reducedMotion: boolean;
+  readonly isHistoryOnly?: boolean;
   readonly titleMeasureRef: { readonly current: HTMLSpanElement | null };
   readonly groupRef?: { readonly current: HTMLElement | null };
 }
