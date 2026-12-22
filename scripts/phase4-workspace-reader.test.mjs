@@ -2196,6 +2196,20 @@ test("PKG-S2-TABS-01：标签栏新标签图标/配色、新建与关闭按钮�
     "UIP-0046 / UIP-0314：新建标签「+」按钮 aria-label 与 title 须均为「新建标签页」",
   );
   assert.doesNotMatch(tabBarSrc, /workspace-reader-new-tab[^"]*mb-\[3px\]/, "UIP-0041 / UIP-0313：新建标签「+」按钮须移除 mb-[3px] 使垂直坐标与显隐开关齐平");
+  // 用户要求（2026-12-22）：方案 A 贴底无缝融合，仅调整形状与贴底对齐，不改动颜色/透明度/hover/selected 逻辑
+  assert.match(
+    tabBarSrc,
+    /workspace-reader-toolbar flex min-h-\[52px\] min-w-0 shrink-0 items-end gap-\[3px\] border-b border-line bg-\[color-mix\(in_srgb,var\(--bg\)_72%,transparent\)\] pt-\[10px\] pr-\[24px\] pb-0 pl-\[6px\]/,
+    "方案 A：标签栏须维持 52px 高与 72% 背景透明度，改为 items-end + pt-[10px] pb-0 贴底",
+  );
+  assert.match(tabBarSrc, /workspace-reader-tabs relative z-\[1\] mb-\[-1px\][^"]*items-stretch/, "方案 A：tablist 须以 mb-[-1px] 压住顶栏 1px 底线");
+  assert.match(
+    tabBarSrc,
+    /workspace-reader-tab group relative flex[^"]*rounded-t-\[10px\] rounded-b-none border border-b-0 pb-\[1px\]/,
+    "方案 A：标签须为顶部 10px 圆角、底边平直去底框（border-b-0）",
+  );
+  assert.match(tabBarSrc, /workspace-reader-new-tab[^"]*mb-\[9\.5px\]/, "方案 A：+ 按钮须保持 top=9.5px 与显隐开关齐平");
+  assert.match(tabBarSrc, /workspace-reader-toggle[^"]*ms-auto mb-\[9\.5px\]/, "方案 A：显隐开关须保持 top=9.5px 贴右 24px");
 
   // UIP-0042 / UIP-0043 / UIP-0044 / UIP-0045 / UIP-0047：关闭按钮边距、容器与 tablist 无障碍名称；标签及关闭按钮的提示行为由 workspace-tabs DOM 用例覆盖。
   assert.match(tabBarSrc, /workspace-reader-tab-close[^"]*mr-\[3px\]/, "UIP-0042：标签关闭按钮须保持 mr-[3px]");
