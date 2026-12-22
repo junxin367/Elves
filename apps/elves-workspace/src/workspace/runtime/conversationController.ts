@@ -4617,7 +4617,8 @@ class ConversationControllerRuntime {
     const existingInFlight = this.inFlightCompactionStops.get(id);
     if (existingInFlight) return { submitted: false, ok: true, reason: "already_stopping" };
     const ownerKey = this.getOwnerKey(id);
-    if (this.deps.receiptStore.getState().owners[ownerKey]?.activities.stopping === true) {
+    const stopTargetKey = buildReceiptTargetKey({ threadId: id });
+    if (this.deps.receiptStore.getState().getActivityForTarget(ownerKey, stopTargetKey).stopping === true) {
       return { submitted: false, ok: true, reason: "already_stopping" };
     }
     const slice = this.deps.liveStore.getState().byThreadId[id];
@@ -4627,7 +4628,7 @@ class ConversationControllerRuntime {
       return { submitted: false, ok: false, reason: "not_stoppable" };
     }
     const authEpoch = this.deps.receiptStore.getState().authEpoch;
-    this.deps.receiptStore.getState().setActivity(ownerKey, { stopping: true }, authEpoch);
+    this.deps.receiptStore.getState().setActivity(ownerKey, { stopping: true }, authEpoch, stopTargetKey);
     let task!: Promise<{ readonly submitted: boolean; readonly ok: boolean; readonly reason?: string }>;
     task = (async () => {
       try {
@@ -4640,7 +4641,7 @@ class ConversationControllerRuntime {
       } finally {
         if (this.inFlightCompactionStops.get(id) === task) this.inFlightCompactionStops.delete(id);
         if (this.deps.receiptStore.getState().authEpoch === authEpoch) {
-          this.deps.receiptStore.getState().setActivity(ownerKey, { stopping: false }, authEpoch);
+          this.deps.receiptStore.getState().setActivity(ownerKey, { stopping: false }, authEpoch, stopTargetKey);
         }
       }
     })();

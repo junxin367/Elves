@@ -12,8 +12,9 @@ import { clearRemoteChannels } from "../../../../../assets/harness/channels.js";
 import { createScheduledMessageController } from "./scheduledMessageController";
 import { sharedEventsAvailable } from "../../../../../assets/harness/events-client.js";
 import { appearance as legacyAppearance } from "../../../../../assets/harness/features/appearance/theme.js";
-import { registerActions } from "../../protocol/core/actions";
+import { creationBackend, creationInstanceId, creationProject } from "../../protocol/composer/creation-state";
 import { createWorkspaceConversationEventsHostHooks, registerConversationEventsHostHooks } from "../../protocol/conversation/events";
+import { registerActions } from "../../protocol/core/actions";
 import { createWorkspaceHistoryHostHooks, registerHistoryHostHooks } from "../../protocol/conversation/history";
 import { clearThreadInlineError } from "../../protocol/conversation/history-state";
 import {
@@ -158,6 +159,7 @@ import {
 import { createWorkspaceProtocolUiHostHooks, registerProtocolUiHooks } from "../../protocol/ui/host-hooks";
 import { type SettingsRuntimeBridge, createNoopSettingsRuntimeBridge } from "../../pages/settings/runtimeBridge";
 import {
+  IDLE_RECEIPT_ACTIVITY,
   MAIN_RECEIPT_OWNER_KEY,
   type ReceiptStoreHook,
   type SidebarStoreHook,
@@ -165,6 +167,7 @@ import {
   type ThreadLiveStoreHook,
   type ThreadRecordLike,
   type WorkspaceInstanceSummary,
+  buildReceiptTargetKey,
   isThreadSliceActive,
   sideReceiptOwnerKey,
   workspaceStores,
@@ -582,11 +585,17 @@ export function hasWorkspaceThreadDeletionConflict(threadId: string, deps: Works
   const liveSlice = (deps.threadLiveStore ?? workspaceStores.threadLive).getState().byThreadId[id];
   const receiptState = (deps.receiptStore ?? workspaceStores.receipt).getState();
   const receiptOwners = Object.values(receiptState.owners);
-  const mainOwner = receiptState.owners[MAIN_RECEIPT_OWNER_KEY];
   const sideOwner = receiptState.owners[sideReceiptOwnerKey(id)];
   const selectedIsTarget = sessionState.selectedThreadId === id;
+  // UI-026：按目标键隔离读取主面板忙态/停止态，避免其他会话在途令牌或跨会话遗留活动态误阻空闲会话删除。
+  const threadTargetKey = buildReceiptTargetKey({ threadId: id });
+  const hasTargetTokens = (receiptState.targetActivities[`${MAIN_RECEIPT_OWNER_KEY}::${threadTargetKey}`]?.length ?? 0) > 0;
+  const mainTargetActivity =
+    selectedIsTarget || hasTargetTokens ? receiptState.getActivityForTarget(MAIN_RECEIPT_OWNER_KEY, threadTargetKey) : IDLE_RECEIPT_ACTIVITY;
   const storeBusyOrStopping =
-    (selectedIsTarget && (isThreadSliceActive(liveSlice) || mainOwner?.activities.busy === true || mainOwner?.activities.stopping === true)) ||
+    (selectedIsTarget && isThreadSliceActive(liveSlice)) ||
+    mainTargetActivity.busy === true ||
+    mainTargetActivity.stopping === true ||
     sideOwner?.activities.busy === true ||
     sideOwner?.activities.stopping === true;
   const storeSidebarBusy = Boolean(sbState.priorityClearingScope) || Boolean(sidebarBusy);
@@ -1288,7 +1297,22 @@ function registerProtocolConversationHostHooks(params: {
     getScope: () => getRecoveryScope(),
     getSelectedThreadId: () => getSession().selectedThreadId || readMainSessionState().selectedId || null,
     isCreating: () => readMainSessionState().creating === true,
-    isBusy: () => workspaceStores.receipt.getState().owners.main?.activities.busy === true,
+    // UI-026：按当前主面板会话或新建目标键读取忙态，避免其他会话后台写令牌或遗留活动态误阻当前目标人工核对解锁。
+    isBusy: () => {
+      const mainState = readMainSessionState();
+      const selectedId = getSession().selectedThreadId || mainState.selectedId || "";
+      const targetKey = buildReceiptTargetKey(
+        selectedId
+          ? { threadId: selectedId }
+          : mainState.creating === true
+            ? { creating: true, backend: creationBackend, instanceId: creationInstanceId, projectId: creationProject }
+            : null,
+      );
+      const receiptState = workspaceStores.receipt.getState();
+      return targetKey
+        ? receiptState.getActivityForTarget(MAIN_RECEIPT_OWNER_KEY, targetKey).busy === true
+        : receiptState.owners.main?.activities.busy === true;
+    },
     isConnected: () => isTransportConnected(),
     goalComposerRecoveries,
     persistGoalComposerRecoveries: persistGoalRecoveries,

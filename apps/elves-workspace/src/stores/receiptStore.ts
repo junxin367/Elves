@@ -300,6 +300,8 @@ export interface ReceiptOwnerSlice {
   readonly ownerKey: string;
   readonly pending: PendingReceiptEntry | null;
   readonly activities: ReceiptActivityState;
+  /** UI-026：直接通过 setActivity 写入面板活动态时绑定的目标键（如会话键或新建草稿键），防止跨会话/新建页回退泄漏。 */
+  readonly activityTargetKey?: string | null;
   readonly deferredErrors: readonly DeferredErrorEntry[];
   readonly approvals: readonly ReceiptApprovalEntry[];
   readonly questions: readonly ReceiptQuestionEntry[];
@@ -335,7 +337,7 @@ export interface ReceiptStoreState {
     authEpoch?: number,
   ) => boolean;
   readonly clearPending: (ownerKey: ReceiptOwnerKey, clientMessageId?: string) => boolean;
-  readonly setActivity: (ownerKey: ReceiptOwnerKey, patch: Partial<ReceiptActivityState>, authEpoch?: number) => boolean;
+  readonly setActivity: (ownerKey: ReceiptOwnerKey, patch: Partial<ReceiptActivityState>, authEpoch?: number, targetKey?: string | null) => boolean;
   readonly clearActivity: (ownerKey: ReceiptOwnerKey) => boolean;
   readonly beginTargetActivity: (ownerKey: ReceiptOwnerKey, targetKey: string, kind?: "send" | "write" | "stop", authEpoch?: number) => () => void;
   readonly getActivityForTarget: (ownerKey: ReceiptOwnerKey, targetKey: string) => ReceiptActivityState;
@@ -467,9 +469,21 @@ const STABLE_ACTIVITY_STATE_CACHE: Readonly<Record<string, ReceiptActivityState>
   "111": Object.freeze({ busy: true, stopping: true, sending: true, activeTurnId: null }),
 });
 
-function stableActivityState(busy: boolean, stopping: boolean, sending: boolean): ReceiptActivityState {
+const ACTIVE_TURN_ACTIVITY_CACHE = new Map<string, ReceiptActivityState>();
+
+function stableActivityState(busy: boolean, stopping: boolean, sending: boolean, activeTurnId: string | null = null): ReceiptActivityState {
   const key = `${busy ? "1" : "0"}${stopping ? "1" : "0"}${sending ? "1" : "0"}`;
-  return STABLE_ACTIVITY_STATE_CACHE[key] ?? IDLE_RECEIPT_ACTIVITY;
+  if (!activeTurnId) return STABLE_ACTIVITY_STATE_CACHE[key] ?? IDLE_RECEIPT_ACTIVITY;
+  const fullKey = `${key}:${activeTurnId}`;
+  const cached = ACTIVE_TURN_ACTIVITY_CACHE.get(fullKey);
+  if (cached) return cached;
+  if (ACTIVE_TURN_ACTIVITY_CACHE.size >= 32) {
+    const oldestKey = ACTIVE_TURN_ACTIVITY_CACHE.keys().next().value;
+    if (oldestKey !== undefined) ACTIVE_TURN_ACTIVITY_CACHE.delete(oldestKey);
+  }
+  const next = Object.freeze({ busy, stopping, sending, activeTurnId });
+  ACTIVE_TURN_ACTIVITY_CACHE.set(fullKey, next);
+  return next;
 }
 
 /**
@@ -930,6 +944,7 @@ function createInitialOwnerSlice(ownerKey: string): ReceiptOwnerSlice {
     ownerKey,
     pending: null,
     activities: IDLE_RECEIPT_ACTIVITY,
+    activityTargetKey: null,
     deferredErrors: EMPTY_DEFERRED_ERRORS,
     approvals: EMPTY_APPROVALS,
     questions: EMPTY_QUESTIONS,
@@ -1455,8 +1470,7 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
           if (token.kind === "send") sending = true;
         }
       }
-      if (!prevActiveTurnId) return stableActivityState(busy, stopping, sending);
-      return Object.freeze({ busy, stopping, sending, activeTurnId: prevActiveTurnId });
+      return stableActivityState(busy, stopping, sending, prevActiveTurnId);
     };
 
     const pickRemainingPendingForOwner = (ownerKey: string, pendingMap: Readonly<Record<string, PendingReceiptEntry>>): PendingReceiptEntry | null => {
@@ -1737,30 +1751,43 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
         return true;
       },
 
-      setActivity: (rawOwnerKey, patch, authEpoch) => {
+      setActivity: (rawOwnerKey, patch, authEpoch, rawTargetKey) => {
         const ownerKey = normalizeReceiptOwnerKey(rawOwnerKey);
         if (!ownerKey || !patch || isStaleAuthEpoch(authEpoch)) return false;
 
+        const explicitTarget = typeof rawTargetKey === "string" ? rawTargetKey.trim() || null : rawTargetKey === null ? null : undefined;
         const existing = get().owners[ownerKey];
         const base = existing ?? createInitialOwnerSlice(ownerKey);
+        const prevTargetKey = base.activityTargetKey ?? null;
+        // UI-026：若旧会话延迟收尾（如后台 stop finally 或迟到 idle 事件）显式携带旧 targetKey，且面板已切到新目标，禁止跨目标误改当前目标活动态。
+        if (explicitTarget && prevTargetKey && explicitTarget !== prevTargetKey) {
+          const isOnlyClearing =
+            patch.busy !== true &&
+            patch.stopping !== true &&
+            patch.sending !== true &&
+            (patch.activeTurnId === undefined || !patch.activeTurnId || !patch.activeTurnId.trim());
+          if (isOnlyClearing) return false;
+        }
         const cur = base.activities;
-        const nextActivity: ReceiptActivityState = Object.freeze({
-          busy: typeof patch.busy === "boolean" ? patch.busy : cur.busy,
-          stopping: typeof patch.stopping === "boolean" ? patch.stopping : cur.stopping,
-          sending: typeof patch.sending === "boolean" ? patch.sending : cur.sending,
-          activeTurnId: patch.activeTurnId !== undefined ? (patch.activeTurnId ? patch.activeTurnId.trim() || null : null) : cur.activeTurnId,
-        });
+        const nextBusy = typeof patch.busy === "boolean" ? patch.busy : cur.busy;
+        const nextStopping = typeof patch.stopping === "boolean" ? patch.stopping : cur.stopping;
+        const nextSending = typeof patch.sending === "boolean" ? patch.sending : cur.sending;
+        const nextActiveTurnId = patch.activeTurnId !== undefined ? (patch.activeTurnId ? patch.activeTurnId.trim() || null : null) : cur.activeTurnId;
+        const nextActivity: ReceiptActivityState = stableActivityState(nextBusy, nextStopping, nextSending, nextActiveTurnId);
+        const hasAnyActiveFlag = nextBusy || nextStopping || nextSending || Boolean(nextActiveTurnId);
+        const nextTargetKey = !hasAnyActiveFlag ? null : explicitTarget !== undefined ? explicitTarget : prevTargetKey;
 
         if (
           existing &&
           cur.busy === nextActivity.busy &&
           cur.stopping === nextActivity.stopping &&
           cur.sending === nextActivity.sending &&
-          cur.activeTurnId === nextActivity.activeTurnId
+          cur.activeTurnId === nextActivity.activeTurnId &&
+          prevTargetKey === nextTargetKey
         ) {
           return false;
         }
-        commitOwner(ownerKey, { ...base, activities: nextActivity });
+        commitOwner(ownerKey, { ...base, activities: nextActivity, activityTargetKey: nextTargetKey });
         return true;
       },
 
@@ -1778,9 +1805,9 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
             clearedTargets = true;
           }
         }
-        if ((!existing || existing.activities === IDLE_RECEIPT_ACTIVITY) && !clearedTargets) return false;
+        if ((!existing || (existing.activities === IDLE_RECEIPT_ACTIVITY && !existing.activityTargetKey)) && !clearedTargets) return false;
         set({
-          ...(existing ? { owners: { ...get().owners, [ownerKey]: { ...existing, activities: IDLE_RECEIPT_ACTIVITY } } } : {}),
+          ...(existing ? { owners: { ...get().owners, [ownerKey]: { ...existing, activities: IDLE_RECEIPT_ACTIVITY, activityTargetKey: null } } } : {}),
           ...(clearedTargets ? { targetActivities: nextTargets } : {}),
         });
         return true;
@@ -1825,12 +1852,16 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
           if (remaining.length > 0) updatedTargets[bucketKey] = remaining;
           else delete updatedTargets[bucketKey];
           const curOwner = st.owners[ownerKey];
+          const nextAggregated = curOwner
+            ? aggregateOwnerActivityFromTargets(ownerKey, updatedTargets, curOwner.activities.activeTurnId)
+            : IDLE_RECEIPT_ACTIVITY;
           const nextOwners = curOwner
             ? {
                 ...st.owners,
                 [ownerKey]: {
                   ...curOwner,
-                  activities: aggregateOwnerActivityFromTargets(ownerKey, updatedTargets, curOwner.activities.activeTurnId),
+                  activities: nextAggregated,
+                  activityTargetKey: nextAggregated === IDLE_RECEIPT_ACTIVITY ? null : (curOwner.activityTargetKey ?? null),
                 },
               }
             : st.owners;
@@ -1846,29 +1877,36 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
         if (!ownerKey) return IDLE_RECEIPT_ACTIVITY;
         const targetKey = typeof rawTargetKey === "string" ? rawTargetKey.trim() : "";
         const st = get();
-        const prefix = `${ownerKey}::`;
-        let hasAnyOwnerToken = false;
-        for (const [bucketKey, tokens] of Object.entries(st.targetActivities)) {
-          if (bucketKey.startsWith(prefix) && tokens.length > 0) {
-            hasAnyOwnerToken = true;
-            break;
+        const owner = st.owners[ownerKey];
+        if (targetKey) {
+          const matched = st.targetActivities[makeTargetBucketKey(ownerKey, targetKey)];
+          if (matched && matched.length > 0) {
+            let busy = false;
+            let stopping = false;
+            let sending = false;
+            for (const token of matched) {
+              if (token.kind === "stop") stopping = true;
+              else busy = true;
+              if (token.kind === "send") sending = true;
+            }
+            const ownerMatchesTarget = Boolean(owner && (!owner.activityTargetKey || owner.activityTargetKey === targetKey));
+            if (ownerMatchesTarget && owner?.activities.stopping === true) stopping = true;
+            const activeTurnId = ownerMatchesTarget ? (owner?.activities.activeTurnId ?? null) : null;
+            return stableActivityState(busy, stopping, sending, activeTurnId);
           }
         }
-        if (!hasAnyOwnerToken) {
-          return st.owners[ownerKey]?.activities ?? IDLE_RECEIPT_ACTIVITY;
+        const prefix = `${ownerKey}::`;
+        for (const [bucketKey, tokens] of Object.entries(st.targetActivities)) {
+          if (bucketKey.startsWith(prefix) && tokens.length > 0) {
+            return IDLE_RECEIPT_ACTIVITY;
+          }
         }
-        if (!targetKey) return IDLE_RECEIPT_ACTIVITY;
-        const matched = st.targetActivities[makeTargetBucketKey(ownerKey, targetKey)];
-        if (!matched || matched.length === 0) return IDLE_RECEIPT_ACTIVITY;
-        let busy = false;
-        let stopping = false;
-        let sending = false;
-        for (const token of matched) {
-          if (token.kind === "stop") stopping = true;
-          else busy = true;
-          if (token.kind === "send") sending = true;
+        if (!owner || owner.activities === IDLE_RECEIPT_ACTIVITY) return IDLE_RECEIPT_ACTIVITY;
+        // UI-026：若面板级活动态已绑定明确目标键（如上一会话），查询新建会话或其他会话目标时严禁跨目标回退泄漏。
+        if (owner.activityTargetKey && targetKey && owner.activityTargetKey !== targetKey) {
+          return IDLE_RECEIPT_ACTIVITY;
         }
-        return stableActivityState(busy, stopping, sending);
+        return owner.activities;
       },
 
       getPendingForTarget: (rawOwnerKey, rawTargetKey) => {
@@ -2229,19 +2267,25 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
         const ownerKey = normalizeReceiptOwnerKey(rawOwnerKey);
         if (!ownerKey) return false;
         const existing = get().owners[ownerKey];
-        if (
-          !existing ||
-          (existing.approvals.length === 0 &&
-            existing.questions.length === 0 &&
-            existing.blockingRequestsVersion === null &&
-            existing.retiredRequestEpochs.length === 0)
-        ) {
+        if (!existing) return false;
+        // UI-026：主面板切换会话或进入新建会话时，同步清除未绑定在途目标令牌的遗留面板级活动态（busy / stopping / sending / activeTurnId），
+        // 仅保留真实仍在途的 targetActivities 聚合结果，彻底杜绝上一会话遗留忙态污染新建会话发送与另一旧会话「压缩」菜单。
+        const reconciledActivities = aggregateOwnerActivityFromTargets(ownerKey, get().targetActivities, null);
+        const requestsClean =
+          existing.approvals.length === 0 &&
+          existing.questions.length === 0 &&
+          existing.blockingRequestsVersion === null &&
+          existing.retiredRequestEpochs.length === 0;
+        const activityClean = existing.activities === reconciledActivities && (existing.activityTargetKey ?? null) === null;
+        if (requestsClean && activityClean) {
           return false;
         }
         // 主会话面板跨会话/跨后端切换时必须重置请求快照与 epoch 门控，
         // 避免前序后端的实例级 requestsEpoch 被写入 retiredRequestEpochs 后永久丢弃切回原后端的审批/问答请求。
         commitOwner(ownerKey, {
           ...existing,
+          activities: reconciledActivities,
+          activityTargetKey: null,
           approvals: EMPTY_APPROVALS,
           questions: EMPTY_QUESTIONS,
           blockingRequestsVersion: null,

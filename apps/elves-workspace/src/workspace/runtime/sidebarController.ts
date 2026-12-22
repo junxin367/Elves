@@ -17,7 +17,14 @@ import {
 } from "../../protocol/sidebar/list-state";
 import { sidebarBusy } from "../../protocol/sidebar/actions";
 import { getQueuedEditPersistErrorSeq, threadDeletionConflict } from "../../protocol/sidebar/thread-deletion";
-import { MAIN_RECEIPT_OWNER_KEY, type ReceiptStoreHook, sideReceiptOwnerKey, useReceiptStore } from "../../stores/receiptStore";
+import {
+  IDLE_RECEIPT_ACTIVITY,
+  MAIN_RECEIPT_OWNER_KEY,
+  type ReceiptStoreHook,
+  buildReceiptTargetKey,
+  sideReceiptOwnerKey,
+  useReceiptStore,
+} from "../../stores/receiptStore";
 import { type SidebarProjectGroup, type SidebarState, type SidebarThreadSummary, useSessionStore } from "../../stores/sessionStore";
 import {
   type DeletionOutcomeInput,
@@ -1472,12 +1479,17 @@ class SidebarRuntimeController {
     const sessionState = this.session;
     const liveSlice = this.threadLive.byThreadId[id];
     const receiptOwners = Object.values(this.receipt.owners);
-    const mainOwner = this.receipt.owners[MAIN_RECEIPT_OWNER_KEY];
     const sideOwner = this.receipt.owners[sideReceiptOwnerKey(id)];
     const activeState = this.options.getActiveThreadState?.();
     const selectedIsTarget = sessionState.selectedThreadId === id;
+    const threadTargetKey = buildReceiptTargetKey({ threadId: id });
+    const hasTargetTokens = (this.receipt.targetActivities[`${MAIN_RECEIPT_OWNER_KEY}::${threadTargetKey}`]?.length ?? 0) > 0;
+    const mainTargetActivity =
+      selectedIsTarget || hasTargetTokens ? this.receipt.getActivityForTarget(MAIN_RECEIPT_OWNER_KEY, threadTargetKey) : IDLE_RECEIPT_ACTIVITY;
     const storeBusyOrStopping =
-      (selectedIsTarget && (isThreadSliceActive(liveSlice) || mainOwner?.activities.busy === true || mainOwner?.activities.stopping === true)) ||
+      (selectedIsTarget && isThreadSliceActive(liveSlice)) ||
+      mainTargetActivity.busy === true ||
+      mainTargetActivity.stopping === true ||
       (activeState?.selectedId === id && (activeState.active === true || activeState.busy === true)) ||
       sideOwner?.activities.busy === true ||
       sideOwner?.activities.stopping === true;

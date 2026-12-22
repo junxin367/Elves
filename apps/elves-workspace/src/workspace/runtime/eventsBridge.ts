@@ -41,6 +41,7 @@ import {
   type RawProtocolRequest,
   type ReceiptOwnerKey,
   type ReceiptStoreHook,
+  buildReceiptTargetKey,
   sideReceiptOwnerKey,
   useReceiptStore,
 } from "../../stores/receiptStore";
@@ -1158,9 +1159,9 @@ class WorkspaceEventsBridgeImpl {
         const hasInProgressTurn = turns.some(t => t?.status === "inProgress");
         if (threadObj.status !== undefined && !ACTIVE_STATUS_SET.has(statusType) && !hasInProgressTurn) {
           const authEpoch = this.options.transport?.getAuthEpoch?.();
+          const threadTargetKey = buildReceiptTargetKey({ threadId });
           for (const ownerKey of this.resolveOwners(threadId)) {
-            // 对齐基线 receipt-context.js：轮次终态只清理 activeTurnId 与 stopping，不得覆盖正在途的前端写操作忙锁 busy。
-            this.receiptStore.getState().setActivity(ownerKey, { stopping: false, activeTurnId: null }, authEpoch);
+            this.receiptStore.getState().setActivity(ownerKey, { stopping: false, activeTurnId: null }, authEpoch, threadTargetKey);
           }
           touched.add("receipt");
         }
@@ -1522,9 +1523,10 @@ class WorkspaceEventsBridgeImpl {
       }
       if (IDLE_SETTLED_STATUS_SET.has(ctx.statusType)) {
         const authEpoch = this.options.transport?.getAuthEpoch?.();
+        const threadTargetKey = buildReceiptTargetKey({ threadId: targetThreadId });
         for (const ownerKey of this.resolveOwners(targetThreadId)) {
           // 对齐基线 receipt-context.js：空闲状态通知只清理 activeTurnId 与 stopping，不得误清仍在途的前端写操作忙锁 busy。
-          this.receiptStore.getState().setActivity(ownerKey, { stopping: false, activeTurnId: null }, authEpoch);
+          this.receiptStore.getState().setActivity(ownerKey, { stopping: false, activeTurnId: null }, authEpoch, threadTargetKey);
         }
         touched.add("receipt");
         if (params.passiveSettled === true) {
@@ -1666,11 +1668,12 @@ class WorkspaceEventsBridgeImpl {
     const authEpoch = this.options.transport?.getAuthEpoch?.();
     const nowMs = this.now();
     this.threadLiveStore.getState().ingestStatus(threadId, { status, updatedAt: nowMs });
+    const threadTargetKey = buildReceiptTargetKey({ threadId });
     for (const ownerKey of this.resolveOwners(threadId)) {
       // 对齐基线 receipt-context.js：receiptStore.activities.busy 仅表示前端写操作在途锁；
       // 轮次运行态单一真源在 threadLiveStore（slice.status / turns），严禁在 turn/started 写入 busy，
-      // 否则无写令牌时 getActivityForTarget 会回退 busy: true，误置灰队列「引导 / ...」与运行中「压缩」。
-      this.receiptStore.getState().setActivity(ownerKey, { stopping: false, activeTurnId }, authEpoch);
+      // 且显式绑定 threadTargetKey 防止跨会话泄漏。
+      this.receiptStore.getState().setActivity(ownerKey, { stopping: false, activeTurnId }, authEpoch, threadTargetKey);
       if (deferredError) this.receiptStore.getState().pushDeferredError(ownerKey, { ...deferredError, threadId, createdAt: nowMs, authEpoch });
     }
     if (!options?.skipSidebarPatch) {

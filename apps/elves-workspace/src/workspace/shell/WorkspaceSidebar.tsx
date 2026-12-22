@@ -46,7 +46,7 @@ import {
 import { type PressFreezeGate, createPressFreezeGate } from "../../engines/virtual/sidebarTree";
 import { type WorkspaceInstanceSummary, useSessionStore } from "../../stores/sessionStore";
 import { validRelatedThreadId } from "../../protocol/session/capabilities";
-import { MAIN_RECEIPT_OWNER_KEY, type ReceiptStoreHook, sideReceiptOwnerKey, useReceiptStore } from "../../stores/receiptStore";
+import { MAIN_RECEIPT_OWNER_KEY, type ReceiptStoreHook, buildReceiptTargetKey, sideReceiptOwnerKey, useReceiptStore } from "../../stores/receiptStore";
 import { useThreadLiveStore } from "../../stores/threadLiveStore";
 import {
   DEFAULT_RECENT_LIMIT,
@@ -343,12 +343,14 @@ export interface LiveThreadDeletionConflictSnapshot {
       | {
           readonly pending?: { readonly threadId?: string | null } | null;
           readonly activities?: { readonly busy?: boolean | null; readonly stopping?: boolean | null } | null;
+          readonly activityTargetKey?: string | null;
           readonly approvals?: readonly { readonly threadId?: string | null; readonly status?: string | null }[];
           readonly questions?: readonly { readonly threadId?: string | null; readonly status?: string | null }[];
         }
       | undefined
     >
   >;
+  readonly receiptTargetActivities?: Readonly<Record<string, readonly { readonly kind?: string | null }[] | undefined>>;
 }
 
 // 按 6072e9be6 恢复（LP-0735 / LP-0838）：旧位置 assets/harness/features/sidebar/list.js:194 & thread-deletion.js:167-183；
@@ -372,11 +374,20 @@ export function hasLiveThreadDeletionConflict(threadId: string, snapshot: LiveTh
         return ts === "inProgress";
       }),
     );
-  if (
-    (selectedIsTarget && (liveStatusActive || mainOwner?.activities?.busy === true || mainOwner?.activities?.stopping === true)) ||
-    sideOwner?.activities?.busy === true ||
-    sideOwner?.activities?.stopping === true
-  ) {
+  // UI-026：按目标键隔离主面板在途活动令牌与 activityTargetKey，避免其他会话写活动或遗留忙态误禁当前空闲会话删除。
+  const threadTargetKey = buildReceiptTargetKey({ threadId: id });
+  const targetTokens = snapshot.receiptTargetActivities?.[`${MAIN_RECEIPT_OWNER_KEY}::${threadTargetKey}`];
+  const hasAnyMainTokens =
+    snapshot.receiptTargetActivities != null &&
+    Object.entries(snapshot.receiptTargetActivities).some(([key, list]) => key.startsWith(`${MAIN_RECEIPT_OWNER_KEY}::`) && (list?.length ?? 0) > 0);
+  const mainTargetBusyOrStopping =
+    targetTokens && targetTokens.length > 0
+      ? true
+      : !hasAnyMainTokens &&
+        selectedIsTarget &&
+        (!mainOwner?.activityTargetKey || mainOwner.activityTargetKey === threadTargetKey) &&
+        (mainOwner?.activities?.busy === true || mainOwner?.activities?.stopping === true);
+  if ((selectedIsTarget && liveStatusActive) || mainTargetBusyOrStopping || sideOwner?.activities?.busy === true || sideOwner?.activities?.stopping === true) {
     return true;
   }
   if ((liveSlice?.compaction?.state && liveSlice.compaction.state !== "idle") || liveSlice?.compaction?.active === true) {
@@ -2330,12 +2341,16 @@ export function WorkspaceSidebar({
       deletionCheckPending: Boolean(checkingDeletionSet?.has(thread.id) || sidebarStore.getState().isThreadDeletionChecking(thread.id, storeScope)),
       deletionConflict: deletionConflictSet
         ? deletionConflictSet.has(thread.id)
-        : hasLiveThreadDeletionConflict(thread.id, {
-            sidebarBusy,
-            selectedThreadId,
-            threadLiveById: useThreadLiveStore.getState().byThreadId,
-            receiptOwners: receiptStore.getState().owners,
-          }),
+        : (() => {
+            const liveReceipt = receiptStore.getState();
+            return hasLiveThreadDeletionConflict(thread.id, {
+              sidebarBusy,
+              selectedThreadId,
+              threadLiveById: useThreadLiveStore.getState().byThreadId,
+              receiptOwners: liveReceipt.owners,
+              receiptTargetActivities: liveReceipt.targetActivities,
+            });
+          })(),
     }).map<ContextMenuItem>(desc => {
       if (desc.id === "open-in-local") {
         // S6 BUG ③：恢复「打开方式 >」二级子菜单，结合 openInModel.ts 30s 缓存与按实例过滤。

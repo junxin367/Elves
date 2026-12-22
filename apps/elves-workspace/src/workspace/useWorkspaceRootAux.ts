@@ -28,7 +28,7 @@ import { catalogFallbackMs, catalogWithinMaxAge } from "../protocol/composer/ski
 import { getMainConversationPane, isWorkspaceVisible } from "../protocol/core/pane-registry";
 import { getNativeConnectionVersion as getProtocolNativeConnectionVersion } from "../protocol/core/state";
 import { recoveryStore } from "../protocol/core/stores";
-import { useReceiptStore } from "../stores/receiptStore";
+import { buildReceiptTargetKey, useReceiptStore } from "../stores/receiptStore";
 import { selectThreadTokenUsageVersion, useThreadLiveStore } from "../stores/threadLiveStore";
 import type { ComposerMetricsSnapshot } from "./conversation/ComposerFooterBar";
 import {
@@ -4310,9 +4310,18 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
     threadMissingChecking,
   ]);
 
-  const receiptOwnerSlice = useReceiptStore(state => state.owners[ownerKey]);
-  const fastBusySending = Boolean(receiptOwnerSlice?.activities?.sending || receiptOwnerSlice?.activities?.busy);
-  const fastHasPendingReceipt = Boolean(receiptOwnerSlice?.pending && receiptOwnerSlice.pending.state !== "failed");
+  // UI-026：按当前会话或新建目标键隔离读取活动态与待确认回执，防止后台其他会话在途写令牌串锁当前视图 Fast 开关。
+  const auxTargetKey = useMemo(
+    () =>
+      buildReceiptTargetKey(
+        creating ? { creating: true, backend: activeBackend, instanceId: activeInstanceId, projectId: selectedProjectId } : { threadId: selectedThreadId },
+      ),
+    [activeBackend, activeInstanceId, creating, selectedProjectId, selectedThreadId],
+  );
+  const auxTargetActivity = useReceiptStore(state => state.getActivityForTarget(ownerKey, auxTargetKey));
+  const auxTargetPending = useReceiptStore(state => state.getPendingForTarget(ownerKey, auxTargetKey));
+  const fastBusySending = Boolean(auxTargetActivity.sending || auxTargetActivity.busy);
+  const fastHasPendingReceipt = Boolean(auxTargetPending && auxTargetPending.state !== "failed");
 
   const fastContextRef = useRef({
     authScope,

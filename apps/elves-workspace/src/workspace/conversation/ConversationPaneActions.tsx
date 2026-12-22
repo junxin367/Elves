@@ -6,7 +6,7 @@ import { BLOCKED_EXPAND_EXTRA_TOLERANCE_PX, BLOCKED_EXPAND_HOLD_MS } from "../..
 import { getMainConversationPane } from "../../protocol/core/pane-registry";
 import { scheduleReadingPosition } from "../../protocol/session/thread-cache";
 import { messageActionState } from "../../protocol/messages/message-actions";
-import { useReceiptStore } from "../../stores/receiptStore";
+import { buildReceiptTargetKey, useReceiptStore } from "../../stores/receiptStore";
 import { useThreadLiveStore } from "../../stores/threadLiveStore";
 import { focusPromptEditorWithGuard, resizePromptEditorInput } from "./ConversationDockStage";
 import {
@@ -470,9 +470,11 @@ export function useTranscriptStageHistoryActions({
   const [localLoadingOlder, setLocalLoadingOlder] = useState<boolean>(false);
 
   const liveSlice = useThreadLiveStore(state => (pane.threadId ? (state.byThreadId[pane.threadId] ?? null) : null));
+  // UI-026：按当前面板 threadId 目标键隔离读取 activeTurnId，避免跨会话残留轮次 ID 污染虚拟列表保活集合。
   const receiptActiveTurnId = useReceiptStore(state => {
-    const ownerKey = pane.paneKind === "side" && pane.threadId ? `side:${pane.threadId}` : "main";
-    return state.owners[ownerKey]?.activities.activeTurnId ?? null;
+    if (!pane.threadId) return null;
+    const ownerKey = pane.paneKind === "side" ? `side:${pane.threadId}` : "main";
+    return state.getActivityForTarget(ownerKey, buildReceiptTargetKey({ threadId: pane.threadId })).activeTurnId ?? null;
   });
   const turnsWithHistoryGap = useMemo(() => collectTurnsWithHistoryGap(liveSlice?.turns), [liveSlice?.turns]);
   const firstGapItemIdByTurn = useMemo(() => buildFirstGapItemIdByTurn(turnsWithHistoryGap, visibleItems), [turnsWithHistoryGap, visibleItems]);

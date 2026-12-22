@@ -2569,6 +2569,22 @@ class ComposerControllerRuntime {
       if (!connectedNow) return "post_preload_offline";
       return "";
     };
+    // UI-026：用户仍停留在当前新建页时若预读后二次复核命中真实阻塞，必须保留输入并给出明确原因，严禁无提示静默吞没点击。
+    const resolvePostPreReadBlockNotice = (reasonCode: string): string | undefined => {
+      switch (reasonCode) {
+        case "post_preload_offline":
+          return "连接已断开，重连后可继续发送";
+        case "post_preload_pending_receipt":
+        case "post_preload_has_pending_receipt":
+          return "请先核对当前待确认回执后再发送";
+        case "post_preload_activity_stopping":
+          return "正在停止当前操作，请稍候再试";
+        case "post_preload_activity_busy":
+          return "当前会话有操作正在处理，请稍候再试";
+        default:
+          return undefined;
+      }
+    };
     const nativeCodexDefaults =
       input.creating && input.backend === "codex" && effectiveCaps?.codexSessionDefaults === true && typeof input.loadCodexCreationDefaults === "function";
     let codexDefaults: unknown = null;
@@ -2592,7 +2608,7 @@ class ComposerControllerRuntime {
         return cancelPreSend(undefined, true, "preload_error_stale_target");
       }
       const postBlock = resolvePostPreReadBlockReason();
-      if (postBlock) return cancelPreSend(undefined, true, postBlock);
+      if (postBlock) return cancelPreSend(resolvePostPreReadBlockNotice(postBlock), true, postBlock);
     } else if (input.creating && input.backend === "codex" && input.instanceId) {
       // 按 6072e9be6 恢复（LP-0207 / C2-0654）：无显式 loadCodexCreationDefaults 时若当前实例模型目录仍在途，同样等待目录返回后再解析记住的模型与深度。
       const inFlightModels = this.catalog.getInFlightModelsPromise(input.instanceId);
@@ -2603,7 +2619,7 @@ class ComposerControllerRuntime {
           // 在途目录失败时保留当前草稿与缓存继续后续校验
         }
         const postBlock = resolvePostPreReadBlockReason();
-        if (postBlock) return cancelPreSend(undefined, true, postBlock);
+        if (postBlock) return cancelPreSend(resolvePostPreReadBlockNotice(postBlock), true, postBlock);
       }
     }
     const cachedCodexCatalog =
@@ -2647,7 +2663,7 @@ class ComposerControllerRuntime {
         return cancelPreSend(undefined, true, "preload_error_stale_target");
       }
       const postBlock = resolvePostPreReadBlockReason();
-      if (postBlock) return cancelPreSend(undefined, true, postBlock);
+      if (postBlock) return cancelPreSend(resolvePostPreReadBlockNotice(postBlock), true, postBlock);
       if (needsModels) {
         const modelsObj =
           !Array.isArray(loadedModelsResult) && loadedModelsResult && typeof loadedModelsResult === "object"
@@ -4318,18 +4334,19 @@ class ComposerControllerRuntime {
         creating: false,
         hasThread: Boolean(id),
         running: true,
-        busyStopping: this.deps.receiptStore.getState().owners[ownerKey]?.activities.stopping === true,
+        busyStopping: this.deps.receiptStore.getState().getActivityForTarget(ownerKey, buildReceiptTargetKey({ threadId: id })).stopping === true,
       }),
     );
     if (!stopGuard.allowed || options.compacting === true || options.editingMessage === true || options.editingQueued === true) {
       return false;
     }
     options.onFlushStreamPacer?.();
+    const stopTargetKey = buildReceiptTargetKey({ threadId: id });
     const authEpoch = this.deps.receiptStore.getState().authEpoch;
     const startEpoch = options.bindingEpoch ?? options.getBindingEpoch?.() ?? null;
     const stopToken = ++this.stopTokenSeq;
     this.activeStopTokens.set(ownerKey, stopToken);
-    this.deps.receiptStore.getState().setActivity(ownerKey, { stopping: true }, authEpoch);
+    this.deps.receiptStore.getState().setActivity(ownerKey, { stopping: true }, authEpoch, stopTargetKey);
     const isScopeValid = () => this.deps.receiptStore.getState().authEpoch === authEpoch;
     const isSameBinding = () => this.activeStopTokens.get(ownerKey) === stopToken && (startEpoch === null || options.getBindingEpoch?.() === startEpoch);
     try {
@@ -4382,10 +4399,11 @@ class ComposerControllerRuntime {
       throw rawError;
     } finally {
       const sameBinding = isSameBinding();
-      if (sameBinding) {
+      // UI-026：无论停止在途期间用户是否切走进入新建会话（bindingEpoch 变化），均必须按 stopTargetKey 释放本次停止令牌与活动态，严禁遗留永久 stopping: true。
+      if (this.activeStopTokens.get(ownerKey) === stopToken) {
         this.activeStopTokens.delete(ownerKey);
-        this.deps.receiptStore.getState().setActivity(ownerKey, { stopping: false }, authEpoch);
       }
+      this.deps.receiptStore.getState().setActivity(ownerKey, { stopping: false }, authEpoch, stopTargetKey);
       // 用户要求（AGY-003）：点击停止后的最后一条消息必须仍可编辑。
       // `await reloadThread()` 期间全局 `stopping` 为 true，会暂禁编辑按钮；
       // 停止收尾解除 `stopping` 门禁后补调 `onAfterStop`（等价旧版 `scheduleMessages`），避免正文停留在无编辑按钮的旧状态。（LP-0288 按 6072e9be6 恢复）
@@ -4404,9 +4422,11 @@ class ComposerControllerRuntime {
     const sessionState = this.deps.sessionStore.getState();
     const online = options.online !== undefined ? options.online : sessionState.connected !== false;
     const readOnly = options.readOnly === true || sessionState.readOnly === true || this.deps.transport.isReadOnly?.(id) === true;
-    const ownerState = this.deps.receiptStore.getState().owners[ownerKey];
-    const activity = ownerState?.activities;
-    const hasPending = Boolean(ownerState?.pending && ownerState.pending.state !== "failed");
+    const retryTargetKey = buildReceiptTargetKey({ threadId: id });
+    const receiptState = this.deps.receiptStore.getState();
+    const activity = receiptState.getActivityForTarget(ownerKey, retryTargetKey);
+    const targetPending = receiptState.getPendingForTarget(ownerKey, retryTargetKey);
+    const hasPending = Boolean(targetPending && targetPending.state !== "failed");
     const slice = this.deps.liveStore.getState().byThreadId[id];
     const activeThread = options.activeThread !== undefined ? options.activeThread : Boolean(slice && isThreadSliceActive(slice));
     const compacting = options.compactionLocked === true || Boolean(slice?.compaction?.active && !slice?.compaction?.completed);

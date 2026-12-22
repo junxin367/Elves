@@ -741,8 +741,9 @@ class ApprovalControllerRuntime {
     return queueCapability("queueEditRecovery", threadId, slice?.thread);
   }
 
-  private isOwnerBusy(ownerKey: ReceiptOwnerKey): boolean {
-    const activity = this.deps.receiptStore.getState().owners[ownerKey]?.activities;
+  private isOwnerBusy(ownerKey: ReceiptOwnerKey, threadId?: string): boolean {
+    const state = this.deps.receiptStore.getState();
+    const activity = threadId ? state.getActivityForTarget(ownerKey, buildReceiptTargetKey({ threadId })) : state.owners[ownerKey]?.activities;
     return Boolean(activity?.busy || activity?.sending);
   }
 
@@ -2385,7 +2386,7 @@ class ApprovalControllerRuntime {
     if (!id || !editId) return false;
     const beforeCheck = queuedEditChecks.get(editId);
     if (!beforeCheck || !beforeCheck.error || beforeCheck.result || beforeCheck.loading) return false;
-    if (this.isOwnerBusy(ownerKey) || this.isReadOnlyForThread(id)) return false;
+    if (this.isOwnerBusy(ownerKey, id) || this.isReadOnlyForThread(id)) return false;
     const deviceId = this.resolveDeviceId();
     const scope = this.resolveRecoveryScope();
     const generation = this.resolveRecoveryGeneration();
@@ -2403,7 +2404,7 @@ class ApprovalControllerRuntime {
       this.resolveDeviceId() !== deviceId ||
       afterScope !== scope ||
       afterGeneration !== generation ||
-      this.isOwnerBusy(ownerKey) ||
+      this.isOwnerBusy(ownerKey, id) ||
       this.isReadOnlyForThread(id) ||
       queuedEditChecks.get(editId) !== beforeCheck
     ) {
@@ -2439,7 +2440,7 @@ class ApprovalControllerRuntime {
       current.payload?.editId !== editId ||
       activeEdit()?.editId !== editId ||
       (ownerKey === "main" && this.resolveSelectedThreadId() !== id) ||
-      this.isOwnerBusy(ownerKey) ||
+      this.isOwnerBusy(ownerKey, id) ||
       this.isReadOnlyForThread(id)
     ) {
       return false;
@@ -2463,7 +2464,7 @@ class ApprovalControllerRuntime {
       !result?.canResume ||
       !this.isOnlineForThread(id) ||
       this.isReadOnlyForThread(id) ||
-      this.isOwnerBusy(ownerKey)
+      this.isOwnerBusy(ownerKey, id)
     ) {
       return false;
     }
@@ -2487,7 +2488,7 @@ class ApprovalControllerRuntime {
       !check?.result?.canDismiss ||
       !this.isOnlineForThread(id) ||
       this.isReadOnlyForThread(id) ||
-      this.isOwnerBusy(ownerKey) ||
+      this.isOwnerBusy(ownerKey, id) ||
       (ownerKey === "main" && this.resolveSelectedThreadId() !== id)
     ) {
       return false;
@@ -2512,7 +2513,7 @@ class ApprovalControllerRuntime {
       (ownerKey === "main" && this.resolveSelectedThreadId() !== id) ||
       !this.isOnlineForThread(id) ||
       this.isReadOnlyForThread(id) ||
-      this.isOwnerBusy(ownerKey)
+      this.isOwnerBusy(ownerKey, id)
     ) {
       return false;
     }

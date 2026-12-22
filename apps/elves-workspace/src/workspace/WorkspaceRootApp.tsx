@@ -6988,7 +6988,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           await controllers.manuallyResolveGoalComposer(record).finally(() => bumpGoalUiRevision());
         },
         onRestoreDraft: record => {
-          const busyNow = workspaceStores.receipt.getState().owners[OWNER]?.activities.busy === true;
+          const busyNow = workspaceStores.receipt.getState().getActivityForTarget(OWNER, mainTargetKey).busy === true;
           if (busyNow || inlineOp.editId || aux.editingQueued || mainThreadReadOnly || selectedThreadDeleting) return;
           const cur = draftRef.current;
           const rawDraft = (record.draft ?? {}) as Record<string, unknown>;

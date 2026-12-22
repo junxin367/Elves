@@ -17122,3 +17122,180 @@ test("侧边会话显示文档流 Token 统计栏时收敛 .composer-area 20px �
   assert.match(mainFooterHtml, /\babsolute inset-x-0 top-full h-\[20px\]/, "主会话底栏须保持 absolute inset-x-0 top-full h-[20px]");
   assert.match(mainFooterHtml, /data-role="claude-usage-trigger"/, "主会话传入有效额度时仍须正常展示底栏额度按钮");
 });
+
+test("[UI-026] 令牌表为空且上一会话遗留面板忙态/停止在途切走时，不误拦新建会话发送、不置灰另一旧会话压缩，且同目标真实并发阻塞显式提示", async () => {
+  const server = await getComposerSsrServer();
+  const [rootMod, sidebarMod, receiptMod] = await Promise.all([
+    server.ssrLoadModule("/src/workspace/WorkspaceRootApp.tsx"),
+    server.ssrLoadModule("/src/workspace/shell/WorkspaceSidebar.tsx"),
+    importWorkspaceModule("apps/elves-workspace/src/stores/receiptStore.ts"),
+  ]);
+
+  let stopGate = createDeferredBox();
+  const createCalls = [];
+  const fx = await createSendAuxTestFixture({
+    callImpl: async (reqPath, payload) => {
+      if (reqPath === "/api/action/stop" || reqPath === "/api/action/interrupt") {
+        return await stopGate.promise;
+      }
+      if (reqPath === "/api/action/create") {
+        createCalls.push(payload);
+        return { state: "completed", result: { ok: true, threadId: "antigravity-created-ui026" } };
+      }
+      return { state: "completed", result: { ok: true } };
+    },
+  });
+
+  const prevThreadId = "01a29874-d10a-74e1-9978-52c57230f89e";
+  const otherOldThreadId = "antigravity-878faa73-1300-4c0f-840e-6df8d4cec3c0";
+  const prevTargetKey = receiptMod.buildReceiptTargetKey({ threadId: prevThreadId });
+  const otherOldTargetKey = receiptMod.buildReceiptTargetKey({ threadId: otherOldThreadId });
+  const agyNewTargetKey = receiptMod.buildReceiptTargetKey({
+    creating: true,
+    backend: "antigravity",
+    instanceId: "antigravity:local",
+    projectId: "proj-ui026",
+  });
+
+  // 1) 上一会话 A 通过事件桥/直接 setActivity 绑定 prevTargetKey 写入 busy=true，且 targetActivities 为空
+  fx.receiptStore.getState().setActivity("main", { busy: true }, fx.receiptStore.getState().authEpoch, prevTargetKey);
+  assert.equal(Object.keys(fx.receiptStore.getState().targetActivities).length, 0, "此时无在途写令牌");
+  assert.equal(fx.receiptStore.getState().getActivityForTarget("main", prevTargetKey).busy, true, "原会话 A 自身仍能读取到 busy=true");
+  assert.equal(
+    fx.receiptStore.getState().getActivityForTarget("main", otherOldTargetKey).busy,
+    false,
+    "另一旧会话 B 不得因 targetActivities 为空而回退串读会话 A 的面板级 busy",
+  );
+  assert.equal(
+    fx.receiptStore.getState().getActivityForTarget("main", agyNewTargetKey).busy,
+    false,
+    "新建会话目标不得因 targetActivities 为空而回退串读会话 A 的面板级 busy",
+  );
+
+  // 2) 切换到另一已有空闲会话 B：/ 菜单「压缩」控制态不得被误置灰（compactionDisabled === false）
+  const oldThreadB = {
+    id: otherOldThreadId,
+    backend: "antigravity",
+    instanceId: "antigravity:local",
+    capabilities: { compact: true },
+    status: { type: "idle" },
+  };
+  const bActivity = fx.receiptStore.getState().getActivityForTarget("main", otherOldTargetKey);
+  const bCompactionCtrl = rootMod.resolveThreadCompactionControlState({
+    capabilities: { compact: true },
+    thread: oldThreadB,
+    compaction: null,
+    activeBackend: "antigravity",
+    instanceId: "antigravity:local",
+    creating: false,
+    selectedThreadId: otherOldThreadId,
+    readOnly: false,
+    activeConnected: true,
+    isRunning: false,
+    sendingOrBusy: Boolean(bActivity.sending || bActivity.busy),
+    hasPendingReceipts: false,
+    editingMessage: false,
+    editingQueued: false,
+  });
+  assert.equal(bCompactionCtrl.canCompact, true);
+  assert.equal(bCompactionCtrl.compactionDisabled, false, "UI-026：上一会话遗留忙态不得将另一空闲旧会话的 / 菜单「压缩」误置灰");
+
+  // 3) 会话 A 点击停止后，在 /api/action/stop 返回前立即切走（isSameBinding 变 false）：finally 必须无条件释放 stopping=false 且保留原生 busy
+  let sameBinding = true;
+  const stoppingPromise = fx.composer.stopGeneration("main", prevThreadId, {
+    backend: "codex",
+    isSameBinding: () => sameBinding,
+  });
+  assert.equal(fx.receiptStore.getState().getActivityForTarget("main", prevTargetKey).stopping, true);
+  assert.equal(fx.receiptStore.getState().getActivityForTarget("main", agyNewTargetKey).stopping, false, "切走目标不得串读 A 的 stopping");
+  sameBinding = false;
+  stopGate.resolve({ state: "completed", result: { ok: true } });
+  await stoppingPromise;
+  assert.equal(
+    fx.receiptStore.getState().getActivityForTarget("main", prevTargetKey).stopping,
+    false,
+    "UI-026：停止请求在途切会话后 finally 仍须无条件释放 stopping=false",
+  );
+  assert.equal(fx.receiptStore.getState().getActivityForTarget("main", prevTargetKey).busy, true, "发送停止请求本身不提前改写原会话原生 busy");
+
+  // 4) 会话切换/进入新建页触发 resetOwnerRequests('main')：自动剥离无在途令牌支撑的陈旧面板级 busy，新建 AGY 预读后顺利发送
+  fx.receiptStore.getState().resetOwnerRequests("main");
+  assert.equal(fx.receiptStore.getState().owners.main?.activities.busy, false, "切会话 resetOwnerRequests 须清理无令牌支撑的遗留面板级 busy");
+  assert.equal(fx.receiptStore.getState().owners.main?.activityTargetKey ?? null, null);
+
+  const createOut = await fx.composer.submitMessage({
+    ownerKey: "main",
+    creating: true,
+    threadId: null,
+    projectId: "proj-ui026",
+    backend: "antigravity",
+    instanceId: "antigravity:local",
+    connected: true,
+    capabilities: { sessionPermissions: true },
+    rememberedNewChat: { model: "gemini-4-neon-high", reasoningEffort: "high", permissionMode: "autoEdit" },
+    loadModelsForCreate: async () => ({ models: [{ id: "gemini-4-neon-high" }], loadedAt: 1000 }),
+    loadPermissionsForCreate: async () => ({ supportedModes: ["default", "autoEdit"], settings: { permissionMode: "default" } }),
+    draft: { text: "新建 AGY 首条发送不再被 post_preload_activity_busy 静默拦截" },
+  });
+  assert.equal(createOut.status, "completed", "新建 AGY 会话预读后二次复核必须放行并成功创建");
+  assert.equal(createCalls.length, 1);
+  assert.equal(fx.notices.length, 0);
+
+  // 5) 侧栏删除冲突隔离：会话 A 存在后台在途写令牌时，选中空闲会话 B 的右键删除不得被误禁，而会话 A 自身仍受保护
+  const releaseSendA = fx.receiptStore.getState().beginTargetActivity("main", prevTargetKey, "send");
+  assert.equal(
+    sidebarMod.hasLiveThreadDeletionConflict(otherOldThreadId, {
+      sidebarBusy: false,
+      selectedThreadId: otherOldThreadId,
+      threadLiveById: {},
+      receiptOwners: fx.receiptStore.getState().owners,
+      receiptTargetActivities: fx.receiptStore.getState().targetActivities,
+    }),
+    false,
+    "另一会话后台在途令牌不得误禁当前选中的空闲会话删除项",
+  );
+  assert.equal(
+    sidebarMod.hasLiveThreadDeletionConflict(prevThreadId, {
+      sidebarBusy: false,
+      selectedThreadId: otherOldThreadId,
+      threadLiveById: {},
+      receiptOwners: fx.receiptStore.getState().owners,
+      receiptTargetActivities: fx.receiptStore.getState().targetActivities,
+    }),
+    true,
+    "持有后台在途发送令牌的原会话 A 即使未选中也必须禁止删除",
+  );
+  releaseSendA();
+
+  // 6) 同目标在新建预读期间真实发生并发写活动阻塞时，必须显式弹出中文提示（silent=false），绝不无反馈吞没点击
+  const preloadGate = createDeferredBox();
+  let releaseSameNewWrite = null;
+  const blockedPromise = fx.composer.submitMessage({
+    ownerKey: "main",
+    creating: true,
+    threadId: null,
+    projectId: "proj-ui026",
+    backend: "antigravity",
+    instanceId: "antigravity:local",
+    connected: true,
+    capabilities: { sessionPermissions: true },
+    rememberedNewChat: { model: "gemini-4-neon-high", reasoningEffort: "high", permissionMode: "autoEdit" },
+    loadModelsForCreate: async () => {
+      await preloadGate.promise;
+      return { models: [{ id: "gemini-4-neon-high" }], loadedAt: 2000 };
+    },
+    loadPermissionsForCreate: async () => ({ supportedModes: ["default", "autoEdit"], settings: { permissionMode: "default" } }),
+    draft: { text: "同目标并发阻塞须显式提示" },
+  });
+  releaseSameNewWrite = fx.receiptStore.getState().beginTargetActivity("main", agyNewTargetKey, "write");
+  preloadGate.resolve();
+  const blockedOut = await blockedPromise;
+  releaseSameNewWrite();
+
+  assert.equal(blockedOut.status, "cancelled");
+  assert.equal(createCalls.length, 1, "真实同目标忙态阻塞不得发出重复 create 请求");
+  assert.equal(fx.notices.length, 1, "用户仍停留在当前新建页时命中 post_preload_activity_busy 必须弹出明确提示");
+  assert.equal(fx.notices[0].isError, true);
+  assert.equal(fx.notices[0].message, "当前会话有操作正在处理，请稍候再试");
+  fx.composer.dispose();
+});
