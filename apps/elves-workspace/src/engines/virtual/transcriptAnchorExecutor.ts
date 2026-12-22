@@ -91,8 +91,8 @@ export interface TranscriptAnchorExecutor extends TranscriptLayoutMotionHandle {
   readonly onUserScrollIntent: () => void;
   /** 编程式跳转写入新 scrollTop 前清除陈旧阅读锚点，避免 ResizeObserver 把视口拉回跳转前位置 */
   readonly clearReadingAnchor: () => void;
-  /** 外部 nonAbsorbingResizeToken 递增时标记：立即清零缓冲并让下一次排版按 A5 禁止吸收 */
-  readonly markNonAbsorbingChange: () => void;
+  /** 外部 nonAbsorbingResizeToken 递增时标记：立即清零缓冲并让下一次排版按 A5 禁止吸收；preserveScroll=true 时同步跳过该次贴底对齐（对齐基线 6072e9be6 第 2/3 层折叠展开） */
+  readonly markNonAbsorbingChange: (options?: { readonly preserveScroll?: boolean }) => void;
   /** 会话重置或显式恢复完成后同步基线高度与阅读锚点（可指定优先锚定行 ID，避免上方未测量行变高顶跑刚居中的跳转目标） */
   readonly syncBaseline: (preferredAnchorRowId?: string | null) => void;
   /** 获取当前活跃阅读锚点（供虚拟化 rangeExtractor 在前插历史时保活锚点行） */
@@ -543,6 +543,7 @@ export function createTranscriptAnchorExecutor(options: TranscriptAnchorExecutor
 
   let pendingPostMotionNonAbsorb = false;
   let pendingNonAbsorbingLayout = false;
+  let pendingSkipFollowAlign = false;
   let readingAnchor: ReadingRowAnchor | null = null;
   let readingAnchorScrollTop: number | null = null;
   let readingAnchorIsNavTarget = false;
@@ -666,6 +667,8 @@ export function createTranscriptAnchorExecutor(options: TranscriptAnchorExecutor
     });
     pendingPostMotionNonAbsorb = false;
     pendingNonAbsorbingLayout = false;
+    const skipFollowAlign = pendingSkipFollowAlign;
+    pendingSkipFollowAlign = false;
 
     settleShrinkBufferByPolicy(scrollEl, controller, policy, beforeHeight, afterHeight, applyShrinkBuffer);
 
@@ -675,6 +678,12 @@ export function createTranscriptAnchorExecutor(options: TranscriptAnchorExecutor
     // - 若目标已居中到位并通过 syncBaseline(targetRowId) 锁定（readingAnchorIsNavTarget === true），必须保留并继续走
     //   reconcileReadingAnchor，确保目标上方刚挂载的 overscan 行测量变高时目标仍纹丝不动居中在视口内。
     const mode = getMode();
+    if (mode === "follow" && skipFollowAlign) {
+      // 对齐基线 6072e9be6（activity.js:324-328 & conversation-pane.js:1980）：
+      // 用户展开/收起第 2 层命令组或第 3 层工具明细时不强制滚到最底部，保留当前阅读位置与既有 autoFollow 状态。
+      lastKnownScrollTop = Math.max(0, scrollEl.scrollTop);
+      return;
+    }
     if (mode === "reading" && controller.isProgrammaticNavigationActive()) {
       if (!readingAnchorIsNavTarget) {
         readingAnchor = null;
@@ -769,8 +778,9 @@ export function createTranscriptAnchorExecutor(options: TranscriptAnchorExecutor
     refreshReadingAnchor();
   };
 
-  const markNonAbsorbingChange = () => {
+  const markNonAbsorbingChange = (options?: { readonly preserveScroll?: boolean }) => {
     pendingNonAbsorbingLayout = true;
+    pendingSkipFollowAlign = options?.preserveScroll === true;
     const scrollEl = getScrollEl();
     if (scrollEl) {
       clearShrinkBufferImmediate(scrollEl);

@@ -620,6 +620,7 @@ export function usePaneReadAndDockLifecycle({
     scrollAnchorRef,
   } = props;
   const [nonAbsorbingResizeToken, setNonAbsorbingResizeToken] = useState(0);
+  const [preserveScrollResizeToken, setPreserveScrollResizeToken] = useState(0);
   const [userSendSignal, setUserSendSignal] = useState(0);
   const autoFollowRef = useRef<boolean>(true);
   const isActiveThread = props.confirmedRunning === true || props.isStreaming === true;
@@ -688,6 +689,11 @@ export function usePaneReadAndDockLifecycle({
   const { visibleItems, retryChainSummary } = useMemo(() => filterVisibleTranscriptItems(items, pane.backend), [items, pane.backend]);
 
   const handleToggleActivity = useCallback(() => setNonAbsorbingResizeToken(prev => prev + 1), []);
+  // 对齐基线 6072e9be6（activity.js:324-328 & conversation-pane.js:1980）：第 2/3 层过程明细展开/收起时清零收缩缓冲并跳过该次贴底滚动。
+  const handleToggleActivityDetail = useCallback(() => {
+    setNonAbsorbingResizeToken(prev => prev + 1);
+    setPreserveScrollResizeToken(prev => prev + 1);
+  }, []);
   const handleTranscriptAreaClick = useCallback(
     (event: React.MouseEvent<HTMLDivElement>) => {
       if (dock.currentDockMode !== "composer-focus") return;
@@ -710,6 +716,7 @@ export function usePaneReadAndDockLifecycle({
   return {
     dock,
     nonAbsorbingResizeToken,
+    preserveScrollResizeToken,
     userSendSignal,
     visibleItems,
     retryChainSummary,
@@ -717,6 +724,7 @@ export function usePaneReadAndDockLifecycle({
     handlePaneAutoFollowChange,
     handleReachedBottomRead,
     handleToggleActivity,
+    handleToggleActivityDetail,
     handleTranscriptAreaClick,
     handlePromptSubmit,
   };

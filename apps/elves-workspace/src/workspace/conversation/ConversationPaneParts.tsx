@@ -78,6 +78,7 @@ export interface ConversationTranscriptStageProps {
     readonly retryChainSummary: ReturnType<typeof collapseTranscriptRetryErrorItems>;
     readonly sessionKey: string;
     readonly nonAbsorbingResizeToken: number;
+    readonly preserveScrollResizeToken: number;
     readonly userSendSignal: number;
     readonly hasActiveDock: boolean;
     readonly dispatchDockEvent: (event: Parameters<typeof transitionApprovalDockMode>[1]) => void;
@@ -87,6 +88,7 @@ export interface ConversationTranscriptStageProps {
     readonly onJumpToMessageWithLock: (messageId: string, entry?: UserMessageNavEntry) => boolean;
     readonly onJumpToQuoteSource: (quote: TopQuoteCard) => void;
     readonly onToggleActivity: () => void;
+    readonly onToggleActivityDetail: () => void;
     readonly onTranscriptAreaClick: (event: React.MouseEvent<HTMLDivElement>) => void;
     readonly onUserScrollDelta: (
       deltaY: number,

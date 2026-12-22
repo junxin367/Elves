@@ -162,6 +162,10 @@ export interface VirtualizedTranscriptProps<T extends TranscriptRowItem = Transc
    * 如活动分组自动折叠、手动切换 Mermaid 源码/图表时递增此令牌，立即清零 `--messages-shrink-buffer`。
    */
   readonly nonAbsorbingResizeToken?: number | string;
+  /**
+   * 展开/收起第 2 层命令组或第 3 层工具明细时递增：对齐基线 6072e9be6，清零收缩缓冲并跳过该次贴底滚动，避免跳转到页面最底部。
+   */
+  readonly preserveScrollResizeToken?: number | string;
   /** 外部递增信号，表示用户刚发送或编辑提交了消息（立即恢复贴底跟随并清零缓冲） */
   readonly userSendSignal?: number;
   /** 按 6072e9be6 恢复（LP-0824）：是否因输入区折叠或 DETACHED 阻止重附着 */
@@ -1210,6 +1214,7 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
   scrollAnchorRef,
   onAutoFollowChange,
   nonAbsorbingResizeToken,
+  preserveScrollResizeToken,
   userSendSignal,
   isBlockedFromReengage,
   onBottomScrollWhileBlocked,
@@ -1275,6 +1280,7 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
   const prevAutoFollowRef = useRef<boolean>(anchorState.autoFollow);
   const prevSessionKeyRef = useRef<string | null>(sessionKey);
   const prevNonAbsorbingTokenRef = useRef<number | string | undefined>(nonAbsorbingResizeToken);
+  const prevPreserveScrollTokenRef = useRef<number | string | undefined>(preserveScrollResizeToken);
   const prevUserSendSignalRef = useRef<number | undefined>(userSendSignal);
   const olderLoadInFlightRef = useRef<boolean>(false);
   const touchPointRef = useRef<{ x: number; y: number } | null>(null);
@@ -1488,12 +1494,14 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
     totalSize,
     userSendSignal,
     nonAbsorbingResizeToken,
+    preserveScrollResizeToken,
     controller,
     anchorExecutor,
     virtualizer,
     prevSessionKeyRef,
     prevUserSendSignalRef,
     prevNonAbsorbingTokenRef,
+    prevPreserveScrollTokenRef,
     olderLoadInFlightRef,
     didInitialPositionRef,
     pendingRestoreRef,
@@ -1768,12 +1776,14 @@ function useTranscriptSessionEffects({
   totalSize,
   userSendSignal,
   nonAbsorbingResizeToken,
+  preserveScrollResizeToken,
   controller,
   anchorExecutor,
   virtualizer,
   prevSessionKeyRef,
   prevUserSendSignalRef,
   prevNonAbsorbingTokenRef,
+  prevPreserveScrollTokenRef,
   olderLoadInFlightRef,
   didInitialPositionRef,
   pendingRestoreRef,
@@ -1791,12 +1801,14 @@ function useTranscriptSessionEffects({
   readonly totalSize: number;
   readonly userSendSignal: number | undefined;
   readonly nonAbsorbingResizeToken: number | string | undefined;
+  readonly preserveScrollResizeToken: number | string | undefined;
   readonly controller: ScrollAnchorController;
   readonly anchorExecutor: TranscriptAnchorExecutor;
   readonly virtualizer: { readonly measure: () => void };
   readonly prevSessionKeyRef: { current: string | null };
   readonly prevUserSendSignalRef: { current: number | undefined };
   readonly prevNonAbsorbingTokenRef: { current: number | string | undefined };
+  readonly prevPreserveScrollTokenRef: { current: number | string | undefined };
   readonly olderLoadInFlightRef: { current: boolean };
   readonly didInitialPositionRef: { current: boolean };
   readonly pendingRestoreRef: { current: TranscriptScrollSnapshot | null };
@@ -1897,12 +1909,16 @@ function useTranscriptSessionEffects({
     userSendSignal,
   ]);
 
-  // 通知锚定执行器处理非吸收交互令牌（活动分组、任务清单、已编辑文件、Mermaid 源码/图表切换）
+  // 通知锚定执行器处理非吸收交互令牌（活动分组、任务清单、已编辑文件、Mermaid 源码/图表切换）；
+  // 第 2/3 层过程明细展开/收起同步传入 preserveScroll，对齐基线 6072e9be6 不强制滚到底部。
   useLayoutEffect(() => {
-    if (prevNonAbsorbingTokenRef.current === nonAbsorbingResizeToken) return;
+    const tokenChanged = prevNonAbsorbingTokenRef.current !== nonAbsorbingResizeToken;
+    const preserveChanged = prevPreserveScrollTokenRef.current !== preserveScrollResizeToken;
+    if (!tokenChanged && !preserveChanged) return;
     prevNonAbsorbingTokenRef.current = nonAbsorbingResizeToken;
-    anchorExecutor.markNonAbsorbingChange();
-  }, [anchorExecutor, nonAbsorbingResizeToken, prevNonAbsorbingTokenRef]);
+    prevPreserveScrollTokenRef.current = preserveScrollResizeToken;
+    anchorExecutor.markNonAbsorbingChange(preserveChanged ? { preserveScroll: true } : undefined);
+  }, [anchorExecutor, nonAbsorbingResizeToken, preserveScrollResizeToken, prevNonAbsorbingTokenRef, prevPreserveScrollTokenRef]);
 }
 
 /**

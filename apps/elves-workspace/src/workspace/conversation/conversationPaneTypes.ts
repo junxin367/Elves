@@ -327,6 +327,8 @@ export interface ActivityGroupProps {
   readonly loadingTurnId?: string;
   readonly onLoadTurnHistory?: (turnId: string, cursor: string) => void | Promise<void>;
   readonly onToggleOpen?: (open: boolean) => void;
+  /** 第 2 层命令组 / 第 3 层工具明细展开收起回调：对齐基线 6072e9be6，清零收缩缓冲并跳过该次贴底滚动。 */
+  readonly onToggleDetailOpen?: (open: boolean) => void;
   readonly renderExtraEntry?: (entry: ActivityExtraBodyEntry) => ReactNode;
   readonly onOpenFileLink?: (path: string, line?: number | null) => void;
   readonly onCopyCode?: (code: string, language: string) => void;

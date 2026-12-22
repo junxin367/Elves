@@ -153,6 +153,7 @@ function renderRowActivityGroup(props: MessageRowProps, fallbackGroupId: string)
         loadingTurnId={props.loadingTurnId ?? ""}
         onLoadTurnHistory={props.onLoadOlderTurnItems}
         onToggleOpen={props.onToggleActivity}
+        onToggleDetailOpen={props.onToggleActivityDetail}
         renderExtraEntry={entry => renderActivityExtraEntry(entry, props)}
         onOpenFileLink={props.onOpenFileLink}
         onCopyCode={props.onCopyCode}

@@ -61,6 +61,7 @@ export interface MessageRowProps {
   readonly retryingTurnError: boolean;
   readonly collapsedRetryCount: number;
   readonly onToggleActivity: () => void;
+  readonly onToggleActivityDetail?: () => void;
   readonly onCopyMessageText?: (text: string, item: TranscriptItem) => void;
   readonly onQuoteMessage?: (payload: MessageQuoteSelectionPayload) => void;
   readonly onJumpToQuoteSource?: (quote: TopQuoteCard) => void;
@@ -351,6 +352,7 @@ export function buildMessageRowProps({
   collapsedRetryCount,
   interactions,
   onToggleActivity,
+  onToggleActivityDetail,
   onLoadOlderTurnItems,
 }: {
   readonly props: ConversationPaneProps;
@@ -363,6 +365,7 @@ export function buildMessageRowProps({
   readonly collapsedRetryCount: number;
   readonly interactions: ReturnType<typeof useConversationPaneInteractions>;
   readonly onToggleActivity: () => void;
+  readonly onToggleActivityDetail?: () => void;
   readonly onLoadOlderTurnItems?: (turnId: string, cursor: string) => void | Promise<void>;
 }): MessageRowProps {
   return {
@@ -403,6 +406,7 @@ export function buildMessageRowProps({
     retryingTurnError: props.retryingTurnErrorId === item.id,
     collapsedRetryCount,
     onToggleActivity,
+    onToggleActivityDetail,
     onCopyMessageText: props.onCopyMessageText,
     onQuoteMessage: props.onQuoteMessage,
     onJumpToQuoteSource: interactions.handleJumpToQuoteSource,

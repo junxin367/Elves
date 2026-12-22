@@ -9,7 +9,9 @@ import { ActivityFoldChevron, ActivityStepStateGlyph } from "./MessageItemViews"
 import { CommandShellBlock, GenericToolOutputBody, PaginatedMarkdownOutputBody, ReasoningOutputBody } from "./ToolOutputViews";
 import { resolveBackendTruncatedNote, TOOL_OUTPUT_PAGE_CHARS } from "./toolPresentationModel";
 
-export type ActivityStepHandlers = Pick<ActivityGroupProps, "onOpenFileLink" | "onCopyCode" | "onHydrateToolOutput" | "onOpenMediaImage">;
+export type ActivityStepHandlers = Pick<ActivityGroupProps, "onOpenFileLink" | "onCopyCode" | "onHydrateToolOutput" | "onOpenMediaImage"> & {
+  readonly onToggleStep?: (open: boolean) => void;
+};
 
 /** 第 3 层单步工具/思考折叠项（<details class="tool-item" data-command-group-item>，对齐基线 v0.1.3 items.js & tool-output.js）。 */
 export function ActivityStepItemDetails({
@@ -60,17 +62,16 @@ export function ActivityStepItemDetails({
         aria-label={meta.summaryAriaLabel}
         onClick={event => {
           event.preventDefault();
-          setOpen(prev => {
-            const next = !prev;
-            if (!next) {
-              // 按 6072e9be6 恢复（LP-0617）：第 3 层明细收起卸载前立即采集当前 .tool-output 滚动位。
-              captureTrackedToolScrollers(detailsRef.current, groupId, true);
-            }
-            const cache = readActivityGroupUiCache(groupId, true)!;
-            if (next) cache.openSteps.add(step.id);
-            else cache.openSteps.delete(step.id);
-            return next;
-          });
+          const next = !open;
+          if (!next) {
+            // 按 6072e9be6 恢复（LP-0617）：第 3 层明细收起卸载前立即采集当前 .tool-output 滚动位。
+            captureTrackedToolScrollers(detailsRef.current, groupId, true);
+          }
+          const cache = readActivityGroupUiCache(groupId, true)!;
+          if (next) cache.openSteps.add(step.id);
+          else cache.openSteps.delete(step.id);
+          setOpen(next);
+          handlers.onToggleStep?.(next);
         }}
         className={cn(
           "flex cursor-pointer list-none items-center gap-[6px] min-h-[28px] py-[3px] px-0 text-[1rem] leading-[1.45] text-inherit select-none [-webkit-user-select:none] [&::-webkit-details-marker]:hidden",

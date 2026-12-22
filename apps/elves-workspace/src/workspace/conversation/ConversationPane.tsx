@@ -363,6 +363,7 @@ function ConversationTranscriptStage({ props, refs, state, handlers }: Conversat
         settledItemIds={history.settledItemIds}
         onAtTopLoadOlder={props.onAtTopLoadOlder ? history.handleAtTopLoadOlder : undefined}
         nonAbsorbingResizeToken={state.nonAbsorbingResizeToken}
+        preserveScrollResizeToken={state.preserveScrollResizeToken}
         userSendSignal={state.userSendSignal}
         isBlockedFromReengage={isBlockedFromReengage}
         onBottomScrollWhileBlocked={handleBottomScrollWhileBlocked}
@@ -436,6 +437,7 @@ function ConversationTranscriptStage({ props, refs, state, handlers }: Conversat
                   collapsedRetryCount: state.retryChainSummary.latestErrorItemId === item.id ? state.retryChainSummary.collapsedCount : 0,
                   interactions: effectiveInteractions,
                   onToggleActivity: handlers.onToggleActivity,
+                  onToggleActivityDetail: handlers.onToggleActivityDetail,
                   onLoadOlderTurnItems: handleLoadTurnOlderItems,
                 })}
                 anyHistoryLoading={history.anyHistoryLoading}
@@ -640,6 +642,7 @@ export function ConversationPane(props: ConversationPaneProps & { readonly media
           retryChainSummary: lifecycle.retryChainSummary,
           sessionKey,
           nonAbsorbingResizeToken: lifecycle.nonAbsorbingResizeToken,
+          preserveScrollResizeToken: lifecycle.preserveScrollResizeToken,
           userSendSignal: lifecycle.userSendSignal,
           hasActiveDock: dock.hasActiveDock,
           dispatchDockEvent: dock.dispatchDockEvent,
@@ -649,6 +652,7 @@ export function ConversationPane(props: ConversationPaneProps & { readonly media
           onJumpToMessageWithLock: handleJumpToMessageWithLock,
           onJumpToQuoteSource: handleJumpToQuoteSource,
           onToggleActivity: lifecycle.handleToggleActivity,
+          onToggleActivityDetail: lifecycle.handleToggleActivityDetail,
           onTranscriptAreaClick: lifecycle.handleTranscriptAreaClick,
           onUserScrollDelta: scrollCtrl.handleUserScrollDelta,
           onUserScroll: scrollCtrl.handleUserScroll,

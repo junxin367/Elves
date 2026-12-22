@@ -431,6 +431,7 @@ export function ActivityGroup({
   loadingTurnId = "",
   onLoadTurnHistory,
   onToggleOpen,
+  onToggleDetailOpen,
   renderExtraEntry,
   onOpenFileLink,
   onCopyCode,
@@ -492,7 +493,8 @@ export function ActivityGroup({
     }
   };
 
-  const stepHandlers: ActivityStepHandlers = { onOpenFileLink, onCopyCode, onHydrateToolOutput, onOpenMediaImage };
+  const detailToggleHandler = onToggleDetailOpen ?? onToggleOpen;
+  const stepHandlers: ActivityStepHandlers = { onOpenFileLink, onCopyCode, onHydrateToolOutput, onOpenMediaImage, onToggleStep: detailToggleHandler };
   let pendingHistoryLoad: ActivityHistoryLoadMeta | null = historyLoad;
   const renderCommandGroup = (
     blockId: string,
@@ -516,7 +518,7 @@ export function ActivityGroup({
       defaultOpen={defaultOpen}
       pausedForApproval={locked}
       reducedMotion={reducedMotion}
-      onToggle={onToggleOpen}
+      onToggle={detailToggleHandler}
       handlers={stepHandlers}
     />
   );

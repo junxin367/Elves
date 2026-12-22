@@ -651,6 +651,102 @@ test("2026-12-18 回归（UI-021）：卡片折叠与 Mermaid 源码/图表切�
     /<MarkdownView[\s\S]*?onMermaidModeToggle=\{props\.onToggleActivity\}/,
     "ConversationMessageRow 活动内说明 MarkdownView 须将 Mermaid 切换接入 onToggleActivity",
   );
+  // 长期回归：对齐基线 6072e9be6，第 2 层命令组 / 第 3 层工具明细展开收起须走 onToggleActivityDetail + preserveScrollResizeToken
+  const activityGroupSource = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/workspace/conversation/ActivityGroup.tsx"), "utf8");
+  const stepDetailsSource = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/workspace/conversation/ActivityStepItemDetails.tsx"), "utf8");
+  assert.match(
+    messageRowSource,
+    /<ActivityGroup[\s\S]*?onToggleOpen=\{props\.onToggleActivity\}[\s\S]*?onToggleDetailOpen=\{props\.onToggleActivityDetail\}/,
+    "ConversationMessageRow 须保持第 1 层走 onToggleActivity、第 2/3 层走 onToggleActivityDetail",
+  );
+  assert.match(activityGroupSource, /onToggleStep:\s*detailToggleHandler/, "ActivityGroup 须将 detailToggleHandler 传入第 3 层步骤");
+  assert.match(activityGroupSource, /onToggle=\{detailToggleHandler\}/, "ActivityGroup 须将 detailToggleHandler 传入第 2 层 CommandGroupBlock");
+  assert.match(stepDetailsSource, /handlers\.onToggleStep\?\.\(next\);/, "ActivityStepItemDetails 展开/收起须在 updater 外回调 onToggleStep");
+  assert.match(
+    paneSource,
+    /preserveScrollResizeToken=\{state\.preserveScrollResizeToken\}/,
+    "ConversationPane 须向 VirtualizedTranscript 透传 preserveScrollResizeToken",
+  );
+});
+
+test("长期回归（对齐基线 6072e9be6）：markNonAbsorbingChange({ preserveScroll: true }) 清零收缩缓冲且跳过该次贴底滚动", () => {
+  const prevHtmlElement = globalThis.HTMLElement;
+  const prevResizeObserver = globalThis.ResizeObserver;
+  let roCallback = null;
+  globalThis.HTMLElement = Object;
+  globalThis.ResizeObserver = class MockResizeObserver {
+    constructor(cb) {
+      roCallback = cb;
+    }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  };
+
+  try {
+    let scrollHeight = 2000;
+    const scrollEl = {
+      isConnected: true,
+      scrollTop: 1400,
+      get scrollHeight() {
+        return scrollHeight;
+      },
+      clientHeight: 600,
+      clientWidth: 900,
+      style: { setProperty() {}, removeProperty() {} },
+      getBoundingClientRect: () => ({ top: 0, bottom: 600, left: 0, right: 900, width: 900, height: 600 }),
+    };
+    const row1 = {
+      isConnected: true,
+      hasAttribute: name => name === "data-index",
+      getAttribute: name => (name === "data-index" ? "1" : name === "data-row-id" ? "row-1" : null),
+      getBoundingClientRect: () => ({ top: 100, bottom: 300, left: 0, right: 900, width: 900, height: 200 }),
+    };
+    const listEl = { isConnected: true, clientWidth: 900, children: [row1], querySelector: () => null };
+    const controller = createScrollAnchorController({ initialAutoFollow: true });
+    const executor = createTranscriptAnchorExecutor({
+      controller,
+      getScrollEl: () => scrollEl,
+      getListEl: () => listEl,
+      getRuntimeContext: () => ({ itemCount: 1, isStreamingOrRunning: true }),
+    });
+
+    executor.attach();
+    executor.observeRow(row1);
+    // 先形成 50px 收缩缓冲
+    scrollHeight = 1950;
+    roCallback([{ target: row1 }]);
+    scrollHeight = 1900;
+    roCallback([{ target: row1 }]);
+    assert.equal(controller.getState().shrinkBufferPx, 50);
+    const beforeExpandTop = scrollEl.scrollTop;
+
+    // 1) 第 2/3 层展开：清零缓冲 + 保持 autoFollow=true + 跳过本次贴底滚动
+    executor.markNonAbsorbingChange({ preserveScroll: true });
+    scrollHeight = 2600;
+    roCallback([{ target: row1 }]);
+    assert.equal(controller.getState().shrinkBufferPx, 0, "展开第 2/3 层须立即清零收缩缓冲");
+    assert.equal(controller.getState().autoFollow, true, "对齐基线：展开第 2/3 层不得改写 autoFollow");
+    assert.equal(scrollEl.scrollTop, beforeExpandTop, "展开第 2/3 层不得跳转到页面最底部");
+
+    // 2) 后续流式新内容到达（未传 preserveScroll）：仍按 autoFollow 贴底
+    scrollHeight = 2720;
+    roCallback([{ target: row1 }]);
+    assert.equal(scrollEl.scrollTop, 2120, "后续流式内容到达仍须正常跟随贴底");
+
+    // 3) 第 1 层 activity-group 普通 markNonAbsorbingChange()：清缓冲且照常贴底
+    executor.markNonAbsorbingChange();
+    scrollHeight = 2900;
+    roCallback([{ target: row1 }]);
+    assert.equal(scrollEl.scrollTop, 2300, "未传 preserveScroll 的第 1 层展开仍对齐基线贴底");
+
+    executor.dispose();
+  } finally {
+    if (prevHtmlElement === undefined) delete globalThis.HTMLElement;
+    else globalThis.HTMLElement = prevHtmlElement;
+    if (prevResizeObserver === undefined) delete globalThis.ResizeObserver;
+    else globalThis.ResizeObserver = prevResizeObserver;
+  }
 });
 
 const A5_BASE_INPUT = {
