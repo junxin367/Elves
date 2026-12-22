@@ -71,7 +71,7 @@ export interface PromptEditorMountOptions {
   readonly getCurrentProjectId?: () => string;
   readonly onFocus?: () => void;
   readonly onBlur?: () => void;
-  readonly onSubmit?: () => void;
+  readonly onSubmit?: (options?: { readonly sendModeOverride?: "steer" }) => void;
 }
 
 export interface PromptEditorBridge {
@@ -91,6 +91,8 @@ export interface PromptSubmitPayload {
   readonly attachments: readonly ComposerAttachmentRef[];
   readonly goalMode: boolean;
   readonly scheduledAtMs: number | null;
+  /** 单次提交的发送方式覆盖（仅 Ctrl/⌘ + Shift + Enter 引导快捷键产生），不改动全局共享设置。 */
+  readonly sendModeOverride?: "steer";
 }
 
 export interface PromptComposerFastModeState {

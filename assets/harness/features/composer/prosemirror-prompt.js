@@ -1725,7 +1725,7 @@ export function mountProseMirrorPrompt(prompt, hooks = {}) {
               splitBlock(activeView.state, tr => activeView.dispatch(closeHistory(tr).scrollIntoView()));
               return true;
             }
-            if (enterAction === "send" || enterAction === "ignore") {
+            if (enterAction === "send" || enterAction === "steer" || enterAction === "ignore") {
               event.preventDefault();
               return true;
             }

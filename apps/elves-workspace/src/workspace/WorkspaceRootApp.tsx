@@ -459,6 +459,7 @@ export function buildMainSubmitDraftPayload(params: {
   readonly explicitPermissionMode?: string | null;
   readonly queueInsertBeforeIds?: readonly string[] | null;
   readonly preferredSendMode?: "queue" | "steer";
+  readonly editingQueued?: boolean;
   readonly fastModeEnabled: boolean;
   readonly compacting: boolean;
 }): SubmitMessageInput["draft"] {
@@ -466,7 +467,9 @@ export function buildMainSubmitDraftPayload(params: {
   const isScheduled = Boolean(params.payload.scheduledAtMs);
   const queueOnly = !params.creating && !isGoal && !isScheduled && params.activeBackend === "codex" && params.compacting;
   const canSpecifySendMode = !params.creating && !isGoal && !isScheduled && !queueOnly && params.capabilities.sessionSendMode === true;
-  const requestedSendMode = canSpecifySendMode ? (params.preferredSendMode === "steer" ? "steer" : "queue") : undefined;
+  // 用户要求（2026-12-22）：Ctrl/⌘ + Shift + Enter 单次触发强制引导（受限态仍由服务端静默降级入队），不改写全局共享设置且不用于排队编辑。
+  const steerByShortcut = !params.editingQueued && params.payload.sendModeOverride === "steer";
+  const requestedSendMode = canSpecifySendMode ? (steerByShortcut || params.preferredSendMode === "steer" ? "steer" : "queue") : undefined;
   const anchors = Array.isArray(params.queueInsertBeforeIds)
     ? params.queueInsertBeforeIds.filter((id): id is string => typeof id === "string" && id.length > 0)
     : [];
@@ -4000,6 +4003,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         explicitPermissionMode: aux.explicitDraftPermissionMode,
         queueInsertBeforeIds: activeQueueAnchors,
         preferredSendMode: submitPreferredSendMode,
+        editingQueued: aux.editingQueued,
         fastModeEnabled: Boolean(aux.fastMode?.enabled && !aux.fastMode?.disabled),
         compacting: compactionInProgressRef.current,
       });

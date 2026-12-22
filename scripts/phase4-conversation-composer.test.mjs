@@ -3164,6 +3164,99 @@ test("[LP-0629] messageEditor 标签文案、Escape 锁定、IME/Android/触屏�
   assert.equal(resolveMessageEditKeyAction({ key: "Enter" }, { sendShortcut: "ctrl_enter", touchOnly: false, resolveSendShortcut }), "newline-native");
   assert.equal(resolveMessageEditKeyAction({ key: "Enter", ctrlKey: true }, { sendShortcut: "ctrl_enter", touchOnly: false, resolveSendShortcut }), "send");
   assert.equal(resolveMessageEditKeyAction({ key: "Enter", metaKey: true }, { sendShortcut: "ctrl_enter", touchOnly: false, resolveSendShortcut }), "send");
+  // 7) 历史消息行内编辑禁用 Ctrl/⌘ + Shift + Enter 引导快捷键，避免误触发回退重发
+  assert.equal(
+    resolveMessageEditKeyAction({ key: "Enter", ctrlKey: true, shiftKey: true }, { sendShortcut: "ctrl_enter", touchOnly: false, resolveSendShortcut }),
+    "none",
+  );
+  assert.equal(
+    resolveMessageEditKeyAction({ key: "Enter", metaKey: true, shiftKey: true }, { sendShortcut: "enter", touchOnly: false, resolveSendShortcut }),
+    "none",
+  );
+});
+
+test("Ctrl/⌘ + Shift + Enter 引导快捷键：双发送模式均透传 sendModeOverride，受防重/IME/空稿/停止/锁定态门禁保护", async () => {
+  const server = await getComposerSsrServer();
+  const handlersMod = await server.ssrLoadModule("/src/workspace/conversation/usePromptComposerKeyHandlers.ts");
+  for (const source of ["prosemirror", "textarea"]) {
+    for (const sendShortcut of ["ctrl_enter", "enter"]) {
+      const submits = [];
+      let prevented = false;
+      const handled = handlersMod.handleNonMenuComposerKeyDown(
+        {
+          key: "Enter",
+          ctrlKey: true,
+          metaKey: false,
+          shiftKey: true,
+          altKey: false,
+          repeat: false,
+          preventDefault: () => {
+            prevented = true;
+          },
+        },
+        source,
+        {
+          text: "立刻换方向",
+          editingQueued: false,
+          queuedEditBaseline: null,
+          sendShortcut,
+          touchOnly: false,
+          isAppleTouch: false,
+          hasActivePopup: false,
+          onSubmit: opts => submits.push(opts),
+        },
+      );
+      assert.equal(handled, true, `${source}/${sendShortcut} 应拦截 Ctrl+Shift+Enter`);
+      assert.equal(prevented, true);
+      assert.deepEqual(submits, [{ sendModeOverride: "steer" }]);
+    }
+  }
+
+  // repeat、IME 组合态、空草稿、停止态与纯锁定态均不得触发引导提交
+  let blockedSubmits = 0;
+  let repeatPrevented = false;
+  assert.equal(
+    handlersMod.handleNonMenuComposerKeyDown(
+      {
+        key: "Enter",
+        ctrlKey: true,
+        shiftKey: true,
+        repeat: true,
+        preventDefault: () => {
+          repeatPrevented = true;
+        },
+      },
+      "prosemirror",
+      { text: "内容", editingQueued: false, queuedEditBaseline: null, sendShortcut: "ctrl_enter", hasActivePopup: false, onSubmit: () => blockedSubmits++ },
+    ),
+    true,
+  );
+  assert.equal(repeatPrevented, true);
+
+  assert.equal(
+    handlersMod.handleNonMenuComposerKeyDown(
+      { key: "Enter", ctrlKey: true, shiftKey: true, isComposing: true, keyCode: 229, preventDefault: () => {} },
+      "prosemirror",
+      { text: "内容", editingQueued: false, queuedEditBaseline: null, sendShortcut: "enter", hasActivePopup: false, onSubmit: () => blockedSubmits++ },
+    ),
+    false,
+  );
+
+  for (const extra of [
+    { text: "", isComposerEmpty: true },
+    { text: "内容", primaryButtonAction: "stop" },
+    { text: "内容", blockedBy: "offline", sendDisabled: true },
+  ]) {
+    handlersMod.handleNonMenuComposerKeyDown({ key: "Enter", metaKey: true, shiftKey: true, preventDefault: () => {} }, "prosemirror", {
+      editingQueued: false,
+      queuedEditBaseline: null,
+      sendShortcut: "ctrl_enter",
+      hasActivePopup: false,
+      onSubmit: () => blockedSubmits++,
+      ...extra,
+    });
+  }
+  assert.equal(blockedSubmits, 0);
 });
 
 /* ---------- 18. LPK-edit-02（LP-0424 / LP-0001 / LP-0286 / LP-0288 / LP-0289 / LP-0626 / LP-0628 / LP-0847） ---------- */

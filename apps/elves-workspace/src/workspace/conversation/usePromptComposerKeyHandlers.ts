@@ -230,7 +230,7 @@ export function handleNonMenuComposerKeyDown(
     readonly onCloseAutocompleteMenus?: () => void;
     readonly onRecallLastQueuedMessage?: () => void;
     readonly onUndoQueuedEdit?: () => void;
-    readonly onSubmit: () => void;
+    readonly onSubmit: (options?: { readonly sendModeOverride?: "steer" }) => void;
   },
 ): boolean {
   // 用户要求参考 Codex App：空输入框且无弹出菜单打开时，按上方向键快捷取回最后一条可编辑的排队消息；
@@ -264,10 +264,11 @@ export function handleNonMenuComposerKeyDown(
       mode: params.sendShortcut,
       isComposing: Boolean(event.isComposing || event.nativeEvent?.isComposing),
       allowShiftEnterNewline: true,
+      allowSteerShortcut: true,
       touchOnly,
       isAppleTouch,
     });
-    if (enterAction === "send") {
+    if (enterAction === "send" || enterAction === "steer") {
       event.preventDefault();
       params.onCloseAutocompleteMenus?.();
       const hasInput = params.hasInput !== undefined ? params.hasInput : !composerEmptyNow || params.editingQueued;
@@ -292,7 +293,7 @@ export function handleNonMenuComposerKeyDown(
             return true;
           }
         }
-        params.onSubmit();
+        params.onSubmit(enterAction === "steer" ? { sendModeOverride: "steer" } : undefined);
       }
       return true;
     }
@@ -520,7 +521,7 @@ export function useComposerKeyboardHandlers(params: {
   readonly onNotice?: (message: string, isError?: boolean) => void;
   readonly onRecallLastQueuedMessage?: () => void;
   readonly onUndoQueuedEdit?: () => void;
-  readonly onSubmit: () => void;
+  readonly onSubmit: (options?: { readonly sendModeOverride?: "steer" }) => void;
 }) {
   const {
     ac,

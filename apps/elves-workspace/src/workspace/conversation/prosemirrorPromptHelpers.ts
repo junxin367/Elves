@@ -119,7 +119,7 @@ export interface ProseMirrorPromptHooks {
   }) => void;
   readonly onSelectionChanged?: (info: { readonly state: unknown; readonly composing: boolean }) => void;
   readonly onKeydown?: (view: ProseMirrorEditorViewLike, event: KeyboardEvent) => boolean | undefined;
-  readonly resolveEnterAction?: (event: KeyboardEvent) => "send" | "newline" | "ignore" | "none";
+  readonly resolveEnterAction?: (event: KeyboardEvent) => "send" | "steer" | "newline" | "ignore" | "none";
   readonly onPaste?: (view: ProseMirrorEditorViewLike, event: ClipboardEvent) => boolean | undefined;
   readonly onDrop?: (view: ProseMirrorEditorViewLike, event: DragEvent) => boolean | undefined;
   readonly onUndoAtEmptyHistory?: () => void;
@@ -296,14 +296,21 @@ export function normalizeExtractedSnapshot(extracted: ProseMirrorExtractedState)
 
 export function resolveEnterBehavior(event: KeyboardEvent, shortcut: "enter" | "ctrl_enter"): "send" | "newline" | "ignore" {
   if (event.key !== "Enter") return "ignore";
+  if (event.altKey) return "ignore";
   if (shortcut === "enter") {
-    if (!event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey) {
+    if (!event.shiftKey && !event.ctrlKey && !event.metaKey) {
       return "send";
+    }
+    if ((event.ctrlKey || event.metaKey) && event.shiftKey) {
+      return "ignore";
     }
     return "newline";
   }
-  if ((event.ctrlKey || event.metaKey) && !event.altKey) {
+  if ((event.ctrlKey || event.metaKey) && !event.shiftKey) {
     return "send";
+  }
+  if (event.ctrlKey || event.metaKey) {
+    return "ignore";
   }
   return "newline";
 }

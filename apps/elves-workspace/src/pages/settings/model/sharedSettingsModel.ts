@@ -396,6 +396,30 @@ export function formatSendShortcutLabels(mode: unknown, options: { isMac?: boole
   };
 }
 
+export interface SessionSendModeLabels {
+  readonly mode: SessionSendMode;
+  readonly modifier: "⌘" | "Ctrl";
+  readonly steerKey: string;
+  readonly settingSummary: string;
+}
+
+/**
+ * 格式化「常规 → 会话发送 → 发送当前」动态副标题（随当前方式与平台 ⌘/Ctrl 切换）。
+ * 用户要求（2026-12-22）：调整原“执行中发消息时的处理方式”描述，并提示新增的 Ctrl + Shift + Enter（macOS 为 ⌘ + Shift + Enter）立即引导快捷键。
+ */
+export function formatSessionSendModeLabels(mode: unknown, options: { isMac?: boolean } = {}): SessionSendModeLabels {
+  const normalized = normalizeSessionSendMode(mode);
+  const isMac = options.isMac ?? isMacShortcutPlatform();
+  const modifier = isMac ? "⌘" : "Ctrl";
+  const steerKey = `${modifier} + Shift + Enter`;
+  return {
+    mode: normalized,
+    modifier,
+    steerKey,
+    settingSummary: normalized === "steer" ? "执行中默认引导，不可用时自动排队" : `执行中默认排队，${steerKey} 立即引导`,
+  };
+}
+
 export interface ShortcutEntryItem {
   readonly id: string;
   readonly label: string;
@@ -404,8 +428,8 @@ export interface ShortcutEntryItem {
 }
 
 /**
- * 生成「个人 → 快捷键」只读页的 7 条编辑与菜单快捷键条目（严格对齐 instance-settings.js mountShortcuts）：
- * 前两项随常规页「发送快捷键」实时动态联动，不增加未实现的全局快捷键。
+ * 生成「个人 → 快捷键」只读页的 8 条编辑与菜单快捷键条目（严格对应已实现的按键处理，不增加未实现的全局快捷键）：
+ * 前两项随常规页「发送快捷键」实时动态联动，第三项为执行中强制引导快捷键。
  */
 export function buildEditorShortcutEntries(sendShortcut: unknown, options: { isMac?: boolean } = {}): ShortcutEntryItem[] {
   const isMac = options.isMac ?? isMacShortcutPlatform();
@@ -415,6 +439,7 @@ export function buildEditorShortcutEntries(sendShortcut: unknown, options: { isM
   return [
     { id: "send", label: "发送消息", keys: labels.sendKey, dynamicKind: "send" },
     { id: "newline", label: "换行", keys: newlineKeys, dynamicKind: "newline" },
+    { id: "steer", label: "引导当前任务", keys: `${mod} + Shift + Enter` },
     { id: "undo", label: "撤销", keys: `${mod} + Z` },
     { id: "redo", label: "重做", keys: `${mod} + Y / ${mod} + Shift + Z` },
     { id: "select-command", label: "选择命令或 Skill", keys: "↑ / ↓" },

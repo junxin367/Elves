@@ -3086,6 +3086,52 @@ test("LPK-root-sweep-p0-02 [LP-0082]：WorkspaceRootApp 消费共享 sendShortcu
     compacting: false,
   });
   assert.equal(creatingDraft.sendMode, undefined, "新建会话不得透传 sendMode");
+
+  const shortcutSteerDraft = rootMod.buildMainSubmitDraftPayload({
+    payload: { ...basePayload, sendModeOverride: "steer" },
+    creating: false,
+    activeBackend: "codex",
+    capabilities: { sessionSendMode: true },
+    preferredSendMode: "queue",
+    queueInsertBeforeIds: [],
+    fastModeEnabled: false,
+    compacting: false,
+  });
+  assert.equal(shortcutSteerDraft.sendMode, "steer", "排队方式下 Ctrl/⌘+Shift+Enter 单次覆盖须透传 sendMode='steer'");
+  const shortcutDuringCompact = rootMod.buildMainSubmitDraftPayload({
+    payload: { ...basePayload, sendModeOverride: "steer" },
+    creating: false,
+    activeBackend: "codex",
+    capabilities: { sessionSendMode: true },
+    preferredSendMode: "queue",
+    queueInsertBeforeIds: [],
+    fastModeEnabled: false,
+    compacting: true,
+  });
+  assert.equal(shortcutDuringCompact.sendMode, undefined, "Codex 压缩排队期不得被引导快捷键穿透");
+  const shortcutDuringQueuedEdit = rootMod.buildMainSubmitDraftPayload({
+    payload: { ...basePayload, sendModeOverride: "steer" },
+    creating: false,
+    activeBackend: "codex",
+    capabilities: { sessionSendMode: true },
+    preferredSendMode: "queue",
+    editingQueued: true,
+    queueInsertBeforeIds: [],
+    fastModeEnabled: false,
+    compacting: false,
+  });
+  assert.equal(shortcutDuringQueuedEdit.sendMode, "queue", "排队编辑态不得被引导快捷键改写为 steer");
+  const shortcutOnLegacyServer = rootMod.buildMainSubmitDraftPayload({
+    payload: { ...basePayload, sendModeOverride: "steer" },
+    creating: false,
+    activeBackend: "codex",
+    capabilities: {},
+    preferredSendMode: "queue",
+    queueInsertBeforeIds: [],
+    fastModeEnabled: false,
+    compacting: false,
+  });
+  assert.equal(shortcutOnLegacyServer.sendMode, undefined, "旧版服务端未宣告 sessionSendMode 时不得透传 sendMode");
 });
 
 test("LPK-root-sweep-p0-02 [LP-0339]：conversationController 历史合流接入 AGY 冷却期补全、防截断与 passiveStreaming 保护（含子代理隔离）", async () => {

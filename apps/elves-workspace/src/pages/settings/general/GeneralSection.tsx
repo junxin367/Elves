@@ -7,6 +7,7 @@ import {
   type SendShortcutMode,
   type SessionSendMode,
   formatSendShortcutLabels,
+  formatSessionSendModeLabels,
   isMacShortcutPlatform,
   normalizeGeneralDisplaySettings,
   normalizeGeneralSendSettings,
@@ -282,7 +283,7 @@ function GeneralSendCard({ bridge, sendValues, connected, sharedWritable, isMac,
           />
           <SettingRow
             title="发送当前"
-            description={modeUnsupported ? "当前服务版本暂不支持切换，请更新服务。" : "执行中发消息时的处理方式"}
+            description={modeUnsupported ? "当前服务版本暂不支持切换，请更新服务。" : formatSessionSendModeLabels(activeMode, { isMac }).settingSummary}
             disabled={!sharedWritable || modeUnsupported}
             stackOnNarrow
             control={

@@ -151,7 +151,7 @@ export function useProseMirrorLifecycle({
   readonly getRecentFormPointerAt?: () => number;
   readonly onComposerFocusIntent?: () => void;
   readonly onComposerBlur?: () => void;
-  readonly onSubmit: () => void;
+  readonly onSubmit: (options?: { readonly sendModeOverride?: "steer" }) => void;
 }) {
   const pmHandleRef = useRef<PromptEditorHandle | null>(null);
   const latestDocSignatureFromPmRef = useRef<string | null>(null);
@@ -244,7 +244,7 @@ export function useProseMirrorLifecycle({
         });
       },
       onBlur: () => callbacksRef.current.onComposerBlur?.(),
-      onSubmit: () => callbacksRef.current.onSubmit(),
+      onSubmit: submitOptions => callbacksRef.current.onSubmit(submitOptions),
     });
     pmHandleRef.current = handle;
     if (externalHandleRef) externalHandleRef.current = handle;
@@ -510,105 +510,111 @@ export function usePromptComposerSubmission(props: PromptComposerProps) {
   const isComposerEmpty = !hasSubmittableContent && !goalMode && !scheduledAtMs;
   const lineCount = useMemo(() => (text ? text.split(/\r\n|\r|\n/u).length : 0), [text]);
 
-  const submitCurrentPrompt = useCallback(() => {
-    if (isDisabled || sending || submittingSyncRef.current || !hasSubmittableContent) {
-      const reasonCode = isDisabled
-        ? !connected
-          ? "offline"
-          : "is_disabled"
-        : sending
-          ? "sending_prop_true"
-          : submittingSyncRef.current
-            ? "submitting_sync_locked"
-            : "empty_draft";
-      reportSendSubmitBlocked({
-        action: props.creating ? "create" : "send",
-        backend,
-        stage: "composer_submit",
-        reasonCode,
-        creating: Boolean(props.creating),
-        instanceId: props.selectedInstanceId || undefined,
-        threadId: props.creating ? null : (props.threadId ?? null),
-        hasProjectId: Boolean(props.selectedProjectId?.trim()),
-        hasSubmittableContent,
-        connected,
-        sending,
-        submittingSync: submittingSyncRef.current,
-        disabled: isDisabled,
-        isPromptDisabled,
-        readOnly: Boolean(capabilities.readOnly),
-        promptChars: text.length,
-        quoteCount: quotes.length + inlineQuotes.length,
-        silent: true,
-      });
-      return;
-    }
-    const blockNotice = validatePromptComposerSubmission(props);
-    if (blockNotice) {
-      reportSendSubmitBlocked({
-        action: props.creating ? "create" : "send",
-        backend,
-        stage: "composer_submit",
-        reasonCode: "submission_validation",
-        creating: Boolean(props.creating),
-        instanceId: props.selectedInstanceId || undefined,
-        threadId: props.creating ? null : (props.threadId ?? null),
-        hasProjectId: Boolean(props.selectedProjectId?.trim()),
-        hasSubmittableContent,
-        connected,
-        promptChars: text.length,
-        silent: false,
-        reason: blockNotice.message,
-      });
-      showToast(blockNotice.message, blockNotice.variant ? { variant: blockNotice.variant } : undefined);
-      return;
-    }
-    submittingSyncRef.current = true;
-    const result = props.onSubmit?.({
-      text,
-      disposition: sendDisposition,
-      modelId: selectedModelId,
-      reasoningEffort,
-      permissionMode,
-      fileMentions,
-      skills: skills.filter(s => !s.unresolved && Boolean(s.path)),
-      inlineQuotes,
-      quotes,
+  const submitCurrentPrompt = useCallback(
+    (submitOptions?: { readonly sendModeOverride?: "steer" }) => {
+      if (isDisabled || sending || submittingSyncRef.current || !hasSubmittableContent) {
+        const reasonCode = isDisabled
+          ? !connected
+            ? "offline"
+            : "is_disabled"
+          : sending
+            ? "sending_prop_true"
+            : submittingSyncRef.current
+              ? "submitting_sync_locked"
+              : "empty_draft";
+        reportSendSubmitBlocked({
+          action: props.creating ? "create" : "send",
+          backend,
+          stage: "composer_submit",
+          reasonCode,
+          creating: Boolean(props.creating),
+          instanceId: props.selectedInstanceId || undefined,
+          threadId: props.creating ? null : (props.threadId ?? null),
+          hasProjectId: Boolean(props.selectedProjectId?.trim()),
+          hasSubmittableContent,
+          connected,
+          sending,
+          submittingSync: submittingSyncRef.current,
+          disabled: isDisabled,
+          isPromptDisabled,
+          readOnly: Boolean(capabilities.readOnly),
+          promptChars: text.length,
+          quoteCount: quotes.length + inlineQuotes.length,
+          silent: true,
+        });
+        return;
+      }
+      const blockNotice = validatePromptComposerSubmission(props);
+      if (blockNotice) {
+        reportSendSubmitBlocked({
+          action: props.creating ? "create" : "send",
+          backend,
+          stage: "composer_submit",
+          reasonCode: "submission_validation",
+          creating: Boolean(props.creating),
+          instanceId: props.selectedInstanceId || undefined,
+          threadId: props.creating ? null : (props.threadId ?? null),
+          hasProjectId: Boolean(props.selectedProjectId?.trim()),
+          hasSubmittableContent,
+          connected,
+          promptChars: text.length,
+          silent: false,
+          reason: blockNotice.message,
+        });
+        showToast(blockNotice.message, blockNotice.variant ? { variant: blockNotice.variant } : undefined);
+        return;
+      }
+      submittingSyncRef.current = true;
+      // 用户要求（2026-12-22）：Ctrl/⌘ + Shift + Enter 仅对普通已有会话发送生效；新建、目标、定时与排队编辑不透传引导覆盖。
+      const shouldOverrideSteer = submitOptions?.sendModeOverride === "steer" && !props.editingQueued && !props.creating && !goalMode && !scheduledAtMs;
+      const result = props.onSubmit?.({
+        text,
+        disposition: sendDisposition,
+        modelId: selectedModelId,
+        reasoningEffort,
+        permissionMode,
+        fileMentions,
+        skills: skills.filter(s => !s.unresolved && Boolean(s.path)),
+        inlineQuotes,
+        quotes,
+        attachments,
+        goalMode,
+        scheduledAtMs,
+        ...(shouldOverrideSteer ? { sendModeOverride: "steer" as const } : {}),
+      }) as unknown;
+      if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+        void Promise.resolve(result).finally(() => {
+          submittingSyncRef.current = false;
+        });
+      } else {
+        queueMicrotask(() => {
+          if (!sendingRef.current) submittingSyncRef.current = false;
+        });
+      }
+    },
+    [
       attachments,
+      backend,
+      capabilities.readOnly,
+      connected,
+      fileMentions,
       goalMode,
+      hasSubmittableContent,
+      inlineQuotes,
+      isDisabled,
+      isPromptDisabled,
+      permissionMode,
+      props,
+      quotes,
+      reasoningEffort,
       scheduledAtMs,
-    }) as unknown;
-    if (result && typeof (result as PromiseLike<unknown>).then === "function") {
-      void Promise.resolve(result).finally(() => {
-        submittingSyncRef.current = false;
-      });
-    } else {
-      queueMicrotask(() => {
-        if (!sendingRef.current) submittingSyncRef.current = false;
-      });
-    }
-  }, [
-    attachments,
-    backend,
-    capabilities.readOnly,
-    connected,
-    fileMentions,
-    goalMode,
-    hasSubmittableContent,
-    inlineQuotes,
-    isDisabled,
-    isPromptDisabled,
-    permissionMode,
-    props,
-    quotes,
-    reasoningEffort,
-    scheduledAtMs,
-    selectedModelId,
-    sendDisposition,
-    sending,
-    skills,
-    text,
-  ]);
+      selectedModelId,
+      sendDisposition,
+      sending,
+      skills,
+      text,
+    ],
+  );
 
   return {
     isPromptDisabled,

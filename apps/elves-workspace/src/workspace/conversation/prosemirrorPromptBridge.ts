@@ -242,12 +242,13 @@ function mountLoadedProseMirrorController(
         mode: shortcut,
         isComposing: false,
         allowShiftEnterNewline: true,
+        allowSteerShortcut: true,
         touchOnly: isAndroid || isTouchOnlyShortcutEnvironment(),
         isAppleTouch: isAppleTouchShortcutPlatform(),
-      }) as "send" | "newline" | "ignore" | "none";
+      }) as "send" | "steer" | "newline" | "ignore" | "none";
       const action = rawAction === "none" ? resolveEnterBehavior(event, shortcut) : rawAction;
-      if (action === "send" && !mountOptions.onKeydown) {
-        mountOptions.onSubmit?.();
+      if ((action === "send" || action === "steer") && !mountOptions.onKeydown) {
+        mountOptions.onSubmit?.(action === "steer" ? { sendModeOverride: "steer" } : undefined);
       }
       return action;
     },

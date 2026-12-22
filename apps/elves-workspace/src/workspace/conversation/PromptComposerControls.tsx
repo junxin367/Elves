@@ -54,7 +54,7 @@ export interface ComposerToolbarRowProps {
   readonly mobileScrollCollapsed: boolean;
   readonly onTriggerAttach: () => void;
   readonly onOpenScheduleDialog: () => void;
-  readonly onSubmitCurrent: () => void;
+  readonly onSubmitCurrent: (options?: { readonly sendModeOverride?: "steer" }) => void;
   readonly onSendButtonPointerDown?: (event: React.PointerEvent<HTMLButtonElement>) => void;
   readonly onRestoreEditorFocus: () => void;
   readonly onCloseAutocompleteMenus?: () => void;
@@ -87,7 +87,7 @@ export function buildComposerToolbarRowProps(input: {
   readonly mobileScrollCollapsed: boolean;
   readonly handlers: ReturnType<typeof usePromptComposerHandlers>;
   readonly onOpenScheduleDialog: () => void;
-  readonly onSubmitCurrent: () => void;
+  readonly onSubmitCurrent: (options?: { readonly sendModeOverride?: "steer" }) => void;
   readonly onSendButtonPointerDown?: (event: React.PointerEvent<HTMLButtonElement>) => void;
   readonly onRestoreEditorFocus: () => void;
   readonly onCloseAutocompleteMenus?: () => void;

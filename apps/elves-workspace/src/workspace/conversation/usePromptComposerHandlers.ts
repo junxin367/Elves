@@ -113,7 +113,7 @@ export interface UsePromptComposerHandlersOptions {
   readonly hasInput?: boolean;
   readonly pmHostRef?: RefObject<HTMLDivElement | null>;
   readonly onNotice?: (message: string, isError?: boolean) => void;
-  readonly onSubmit: () => void;
+  readonly onSubmit: (options?: { readonly sendModeOverride?: "steer" }) => void;
   readonly onRecallLastQueuedMessage?: () => void;
   readonly editingQueued?: boolean;
   readonly onUndoQueuedEdit?: () => void;

@@ -23,7 +23,9 @@ const {
   shouldResetComposerModelChoice,
 } = await importWorkspaceModule("apps/elves-workspace/src/protocol/composer/composer-rules.ts");
 const { defaultSharedSettings } = await importWorkspaceModule("apps/elves-workspace/src/protocol/settings/shared-state.ts");
-const { buildEditorShortcutEntries } = await importWorkspaceModule("apps/elves-workspace/src/pages/settings/model/sharedSettingsModel.ts");
+const { buildEditorShortcutEntries, formatSessionSendModeLabels } = await importWorkspaceModule(
+  "apps/elves-workspace/src/pages/settings/model/sharedSettingsModel.ts",
+);
 
 let sharedBrowser = null;
 let workspaceSsrServer = null;
@@ -89,12 +91,35 @@ test("OPT-010 + OPT-003 纯规则矩阵：默认值、按键仲裁、macOS/Windo
   assert.equal(macCtrl.settingSummary, "⌘ + Enter 发送，Enter 换行");
   assert.match(macCtrl.sidePlaceholder, /⌘ \+ Enter 发送/);
 
+  assert.equal(formatSessionSendModeLabels("queue", { isMac: false }).settingSummary, "执行中默认排队，Ctrl + Shift + Enter 立即引导");
+  assert.equal(formatSessionSendModeLabels("queue", { isMac: true }).settingSummary, "执行中默认排队，⌘ + Shift + Enter 立即引导");
+  assert.equal(formatSessionSendModeLabels("steer", { isMac: false }).settingSummary, "执行中默认引导，不可用时自动排队");
+  assert.equal(formatSessionSendModeLabels("steer", { isMac: true }).settingSummary, "执行中默认引导，不可用时自动排队");
+
   // 3) ctrl_enter 模式按键仲裁
   assert.equal(resolveSendShortcutAction({ key: "Enter", ctrlKey: true }, { mode: "ctrl_enter" }), "send");
   assert.equal(resolveSendShortcutAction({ key: "Enter", metaKey: true }, { mode: "ctrl_enter" }), "send");
   assert.equal(resolveSendShortcutAction({ key: "Enter" }, { mode: "ctrl_enter" }), "newline");
   assert.equal(resolveSendShortcutAction({ key: "Enter", shiftKey: true }, { mode: "ctrl_enter" }), "newline");
   assert.equal(resolveSendShortcutAction({ key: "Enter", ctrlKey: true, shiftKey: true }, { mode: "ctrl_enter" }), "none");
+  assert.equal(resolveSendShortcutAction({ key: "Enter", ctrlKey: true, shiftKey: true }, { mode: "ctrl_enter", allowSteerShortcut: true }), "steer");
+  assert.equal(resolveSendShortcutAction({ key: "Enter", metaKey: true, shiftKey: true }, { mode: "ctrl_enter", allowSteerShortcut: true }), "steer");
+  assert.equal(
+    resolveSendShortcutAction({ key: "Enter", ctrlKey: true, shiftKey: true, repeat: true }, { mode: "ctrl_enter", allowSteerShortcut: true }),
+    "ignore",
+  );
+  assert.equal(
+    resolveSendShortcutAction({ key: "Enter", ctrlKey: true, shiftKey: true, isComposing: true }, { mode: "ctrl_enter", allowSteerShortcut: true }),
+    "ignore",
+  );
+  assert.equal(
+    resolveSendShortcutAction({ key: "Enter", ctrlKey: true, shiftKey: true, keyCode: 229 }, { mode: "ctrl_enter", allowSteerShortcut: true }),
+    "ignore",
+  );
+  assert.equal(
+    resolveSendShortcutAction({ key: "Enter", ctrlKey: true, shiftKey: true, altKey: true }, { mode: "ctrl_enter", allowSteerShortcut: true }),
+    "none",
+  );
   assert.equal(resolveSendShortcutAction({ key: "Enter", ctrlKey: true, altKey: true }, { mode: "ctrl_enter" }), "none");
   assert.equal(resolveSendShortcutAction({ key: "Enter", ctrlKey: true, repeat: true }, { mode: "ctrl_enter" }), "ignore");
   assert.equal(resolveSendShortcutAction({ key: "Enter", ctrlKey: true, isComposing: true }, { mode: "ctrl_enter" }), "ignore");
@@ -112,6 +137,15 @@ test("OPT-010 + OPT-003 纯规则矩阵：默认值、按键仲裁、macOS/Windo
   assert.equal(resolveSendShortcutAction({ key: "Enter", shiftKey: true }, { mode: "enter", allowShiftEnterNewline: false }), "none");
   assert.equal(resolveSendShortcutAction({ key: "Enter", altKey: true }, { mode: "enter" }), "none");
   assert.equal(resolveSendShortcutAction({ key: "Enter", ctrlKey: true, shiftKey: true }, { mode: "enter" }), "none");
+  assert.equal(resolveSendShortcutAction({ key: "Enter", ctrlKey: true, shiftKey: true }, { mode: "enter", allowSteerShortcut: true }), "steer");
+  assert.equal(resolveSendShortcutAction({ key: "Enter", metaKey: true, shiftKey: true }, { mode: "enter", allowSteerShortcut: true }), "steer");
+  assert.equal(
+    resolveSendShortcutAction(
+      { key: "Enter", ctrlKey: true, shiftKey: true },
+      { mode: "enter", allowSteerShortcut: true, touchOnly: true, isAppleTouch: true },
+    ),
+    "steer",
+  );
   // 4b) 手机/PWA/Android 触屏软键盘在 enter 模式下保底换行，Android 外接物理键盘（code="Enter"）遵循设置
   assert.equal(resolveSendShortcutAction({ key: "Enter", code: "" }, { mode: "enter", touchOnly: true, isAppleTouch: false }), "newline");
   assert.equal(resolveSendShortcutAction({ key: "Enter", code: "Unidentified" }, { mode: "enter", touchOnly: true, isAppleTouch: false }), "newline");
@@ -209,13 +243,16 @@ test("OPT-010 + OPT-003 纯规则矩阵：默认值、按键仲裁、macOS/Windo
 
 test("OPT-010 + OPT-003 扩展快捷键条目与 action-guards 引导能力矩阵", () => {
   const winEnterEntries = buildEditorShortcutEntries("enter", { isMac: false });
-  assert.equal(winEnterEntries.length, 7);
+  assert.equal(winEnterEntries.length, 8);
   assert.equal(winEnterEntries[0].keys, "Enter");
   assert.equal(winEnterEntries[1].keys, "Ctrl + Enter / Shift + Enter");
+  assert.deepEqual(winEnterEntries[2], { id: "steer", label: "引导当前任务", keys: "Ctrl + Shift + Enter" });
 
   const macCtrlEntries = buildEditorShortcutEntries("ctrl_enter", { isMac: true });
+  assert.equal(macCtrlEntries.length, 8);
   assert.equal(macCtrlEntries[0].keys, "⌘ + Enter");
   assert.equal(macCtrlEntries[1].keys, "Enter");
+  assert.deepEqual(macCtrlEntries[2], { id: "steer", label: "引导当前任务", keys: "⌘ + Shift + Enter" });
 
   const baseRunning = {
     connected: true,
@@ -282,7 +319,7 @@ test("真实无头 Chromium 端到端验收（OPT-003 + OPT-010）：设置页 3
   assert.equal(settingsMetrics.title, "会话发送");
   assert.deepEqual(settingsMetrics.fieldTags, ["DIV", "DIV"], "行容器必须是非交互 div");
   assert.ok(settingsMetrics.modeRowText.includes("发送当前"), "第二行标题应为「发送当前」");
-  assert.ok(settingsMetrics.modeRowText.includes("执行中发消息时的处理方式"), "第二行应显示说明文案");
+  assert.match(settingsMetrics.modeRowText, /执行中默认排队，(?:Ctrl|⌘) \+ Shift \+ Enter 立即引导/, "排队方式下应显示默认排队与引导快捷键说明");
   assert.match(settingsMetrics.shortcutRowText, /发送，Enter 换行/);
   assert.equal(settingsMetrics.hasExtraSummaryAfterCard, false, "审定稿要求卡片下方不得放置冗余键位摘要条或保存说明");
   for (const h of settingsMetrics.segHeights) {
@@ -327,18 +364,27 @@ test("真实无头 Chromium 端到端验收（OPT-003 + OPT-010）：设置页 3
   })()`);
   await sharedBrowser.waitFor(`(() => {
     const steerTab = [...document.querySelectorAll('#appearance-send-section [role="tablist"][aria-label="发送当前"] button[role="tab"]')].find(b => b.textContent.includes("引导"));
-    return steerTab?.getAttribute("aria-selected") === "true" && steerTab?.disabled === false;
+    const sectionText = document.getElementById("appearance-send-section")?.textContent || "";
+    return steerTab?.getAttribute("aria-selected") === "true" && steerTab?.disabled === false && sectionText.includes("执行中默认引导，不可用时自动排队");
   })()`);
 
-  // 切到快捷键页，校验发送/换行两行键帽已同步更新
+  // 切到快捷键页，校验发送/换行两行键帽已同步更新，且已展示「引导当前任务」快捷键条目
   await sharedBrowser.cdp.eval(`document.querySelector('[data-testid="settings-nav-shortcuts"]')?.click()`);
   await sharedBrowser.waitFor(`Boolean(document.querySelector('[data-testid="settings-section-shortcuts"]'))`);
-  const shortcutRows = await sharedBrowser.cdp.eval(`({
-    send: document.querySelector('[data-shortcut-row="send"] kbd')?.textContent?.trim(),
-    newline: document.querySelector('[data-shortcut-row="newline"] kbd')?.textContent?.trim(),
-  })`);
+  const shortcutRows = await sharedBrowser.cdp.eval(`(() => {
+    const rows = [...document.querySelectorAll('[data-testid="settings-section-shortcuts"] [data-workspace-surface="card"] > div')];
+    const steerRow = rows.find(r => r.textContent?.includes("引导当前任务"));
+    return {
+      count: rows.length,
+      send: document.querySelector('[data-shortcut-row="send"] kbd')?.textContent?.trim(),
+      newline: document.querySelector('[data-shortcut-row="newline"] kbd')?.textContent?.trim(),
+      steer: steerRow?.querySelector("kbd")?.textContent?.trim() || "",
+    };
+  })()`);
+  assert.equal(shortcutRows.count, 8);
   assert.equal(shortcutRows.send, "Enter");
   assert.match(shortcutRows.newline, /Enter \/ Shift \+ Enter$/);
+  assert.match(shortcutRows.steer, /^(?:Ctrl|⌘) \+ Shift \+ Enter$/);
 
   // 点击「修改发送快捷键」跳回常规页
   await sharedBrowser.cdp.eval(`document.getElementById("appearance-shortcuts-edit-send")?.click()`);

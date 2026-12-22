@@ -181,7 +181,7 @@ export function usePromptComposerSubmitAction(params: {
   readonly isPromptDisabled: boolean;
   readonly hasSubmittableContent: boolean;
   readonly sendDisposition: SendDisposition;
-  readonly submitCurrentPrompt: () => void;
+  readonly submitCurrentPrompt: (options?: { readonly sendModeOverride?: "steer" }) => void;
 }) {
   const { props, viewState, isDisabled, isPromptDisabled, hasSubmittableContent, sendDisposition, submitCurrentPrompt } = params;
   const { backend, capabilities, text, skills = [], fileMentions = [], inlineQuotes = [], sending = false } = props;
@@ -241,87 +241,90 @@ export function usePromptComposerSubmitAction(params: {
     pendingReceipt: hasRealPendingReceipt,
   });
 
-  const handleSubmitCurrentPrompt = useCallback(() => {
-    // 按 6072e9be6 恢复（LP-0479 / LP-0081 / LP-0536 / LP-0061 / LP-0087 / LP-0405）：统一拦截集中门禁（编辑态/fast/permissions/quota/图片/文件/目标/引用/AGY控制命令）。
-    const guard = evaluatePromptComposerPreSubmitGuard({
-      backend,
-      text,
-      skills,
-      fileMentions,
-      inlineQuotes,
-      goalMode: viewState.viewModel.goalMode,
-      goalAllowed: effectiveGoalAllowed,
-      goalReason: props.goalDisabledReason ?? "",
-      quoteConflictReason,
-      fastSaving: effectiveFastSaving,
-      permissionsSaving: effectivePermissionsSaving,
-      quotaLimited: effectiveQuotaLimited,
-      quotaLimitedReason: effectiveQuotaLimitedReason,
-      editingMessage: props.editingMessage === true,
-      editingQueued: props.editingQueued === true,
-      hasSubmittableContent,
-      unsupportedImages: viewState.viewModel.unsupportedImages,
-      unsupportedFiles: viewState.viewModel.unsupportedFiles,
-      unsupportedProjectless: viewState.viewModel.blockedBy === "project-required",
-      readOnly: Boolean(capabilities.readOnly || props.readOnly === true),
-      connected: props.connected ?? true,
-      deleting: props.deleting === true,
-      pendingReceipt: hasRealPendingReceipt,
-    });
-    if (!guard.allowed) {
-      reportSendSubmitBlocked({
-        action: props.creating ? "create" : "send",
+  const handleSubmitCurrentPrompt = useCallback(
+    (submitOptions?: { readonly sendModeOverride?: "steer" }) => {
+      // 按 6072e9be6 恢复（LP-0479 / LP-0081 / LP-0536 / LP-0061 / LP-0087 / LP-0405）：统一拦截集中门禁（编辑态/fast/permissions/quota/图片/文件/目标/引用/AGY控制命令）。
+      const guard = evaluatePromptComposerPreSubmitGuard({
         backend,
-        stage: "composer_submit",
-        reasonCode: guard.code || "guard_blocked",
-        blockedBy: sendControls.blockedBy || undefined,
-        creating: Boolean(props.creating),
-        instanceId: props.selectedInstanceId || undefined,
-        threadId: props.creating ? null : viewState.selectedThreadId,
-        hasProjectId: Boolean(props.selectedProjectId?.trim()),
+        text,
+        skills,
+        fileMentions,
+        inlineQuotes,
+        goalMode: viewState.viewModel.goalMode,
+        goalAllowed: effectiveGoalAllowed,
+        goalReason: props.goalDisabledReason ?? "",
+        quoteConflictReason,
+        fastSaving: effectiveFastSaving,
+        permissionsSaving: effectivePermissionsSaving,
+        quotaLimited: effectiveQuotaLimited,
+        quotaLimitedReason: effectiveQuotaLimitedReason,
+        editingMessage: props.editingMessage === true,
+        editingQueued: props.editingQueued === true,
         hasSubmittableContent,
-        connected: props.connected ?? true,
-        sending,
-        disabled: isDisabled,
-        isPromptDisabled,
+        unsupportedImages: viewState.viewModel.unsupportedImages,
+        unsupportedFiles: viewState.viewModel.unsupportedFiles,
+        unsupportedProjectless: viewState.viewModel.blockedBy === "project-required",
         readOnly: Boolean(capabilities.readOnly || props.readOnly === true),
-        hasPendingReceipt: hasRealPendingReceipt,
-        promptChars: text.length,
-        quoteCount: (props.quotes?.length ?? 0) + inlineQuotes.length,
-        silent: false,
-        reason: guard.reason,
+        connected: props.connected ?? true,
+        deleting: props.deleting === true,
+        pendingReceipt: hasRealPendingReceipt,
       });
-      showToast(guard.reason, { variant: guard.isError ? "error" : "info" });
-      return;
-    }
-    submitCurrentPrompt();
-  }, [
-    backend,
-    capabilities.readOnly,
-    effectiveFastSaving,
-    effectiveGoalAllowed,
-    effectivePermissionsSaving,
-    effectiveQuotaLimited,
-    effectiveQuotaLimitedReason,
-    fileMentions,
-    hasRealPendingReceipt,
-    hasSubmittableContent,
-    inlineQuotes,
-    props.connected,
-    props.deleting,
-    props.editingMessage,
-    props.editingQueued,
-    props.goalDisabledReason,
-    props.readOnly,
-    quoteConflictReason,
-    skills,
-    submitCurrentPrompt,
-    text,
-    viewState.viewModel.blockedBy,
-    viewState.viewModel.goalMode,
-    viewState.viewModel.unsupportedFiles,
-    viewState.viewModel.unsupportedImages,
-  ]);
+      if (!guard.allowed) {
+        reportSendSubmitBlocked({
+          action: props.creating ? "create" : "send",
+          backend,
+          stage: "composer_submit",
+          reasonCode: guard.code || "guard_blocked",
+          blockedBy: sendControls.blockedBy || undefined,
+          creating: Boolean(props.creating),
+          instanceId: props.selectedInstanceId || undefined,
+          threadId: props.creating ? null : viewState.selectedThreadId,
+          hasProjectId: Boolean(props.selectedProjectId?.trim()),
+          hasSubmittableContent,
+          connected: props.connected ?? true,
+          sending,
+          disabled: isDisabled,
+          isPromptDisabled,
+          readOnly: Boolean(capabilities.readOnly || props.readOnly === true),
+          hasPendingReceipt: hasRealPendingReceipt,
+          promptChars: text.length,
+          quoteCount: (props.quotes?.length ?? 0) + inlineQuotes.length,
+          silent: false,
+          reason: guard.reason,
+        });
+        showToast(guard.reason, { variant: guard.isError ? "error" : "info" });
+        return;
+      }
+      submitCurrentPrompt(submitOptions);
+    },
+    [
+      backend,
+      capabilities.readOnly,
+      effectiveFastSaving,
+      effectiveGoalAllowed,
+      effectivePermissionsSaving,
+      effectiveQuotaLimited,
+      effectiveQuotaLimitedReason,
+      fileMentions,
+      hasRealPendingReceipt,
+      hasSubmittableContent,
+      inlineQuotes,
+      props.connected,
+      props.deleting,
+      props.editingMessage,
+      props.editingQueued,
+      props.goalDisabledReason,
+      props.readOnly,
+      quoteConflictReason,
+      skills,
+      submitCurrentPrompt,
+      text,
+      viewState.viewModel.blockedBy,
+      viewState.viewModel.goalMode,
+      viewState.viewModel.unsupportedFiles,
+      viewState.viewModel.unsupportedImages,
+    ],
+  );
 
   return {
     effectiveFastSaving,
@@ -540,7 +543,7 @@ export function usePromptComposerEditorRuntime(params: {
   readonly sendControls: PromptComposerSendControls;
   readonly handlers: ReturnType<typeof usePromptComposerHandlers>;
   readonly effectiveOnNotice?: (message: string, isError?: boolean) => void;
-  readonly handleSubmitCurrentPrompt: () => void;
+  readonly handleSubmitCurrentPrompt: (options?: { readonly sendModeOverride?: "steer" }) => void;
   readonly pmHostRef: React.RefObject<HTMLDivElement | null>;
   readonly composerContainerRef: React.RefObject<HTMLFormElement | null>;
   readonly isDisposedRef: React.RefObject<boolean>;

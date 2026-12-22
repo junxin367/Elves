@@ -390,6 +390,16 @@ function useSideComposerActions(params: {
         runtime.clearDraft();
         if (accepted.status === "completed" && accepted.action !== "createScheduledMessage") returnDetachedSideTail();
       };
+      const isGoal = Boolean(payload.goalMode);
+      const isScheduled = Boolean(payload.scheduledAtMs);
+      const sideCompacting = projectSideCompactionState(
+        workspaceStores.threadLive.getState().byThreadId[threadId]?.compaction ?? null,
+        authState.deviceId,
+      ).compacting;
+      const queueOnly = !isGoal && !isScheduled && backend === "codex" && sideCompacting;
+      // 用户要求（2026-12-22）：侧边会话同样响应 Ctrl/⌘ + Shift + Enter 单次引导覆盖，遇压缩或不支持引导的旧服务不附加 sendMode。
+      const canSteerOverride =
+        !editingQueued && !isGoal && !isScheduled && !queueOnly && payload.sendModeOverride === "steer" && authState.capabilities.sessionSendMode === true;
       const outcome = await composer.submitMessage({
         ownerKey,
         creating: false,
@@ -400,6 +410,7 @@ function useSideComposerActions(params: {
         draft: {
           ...payload,
           model: payload.modelId,
+          ...(canSteerOverride ? { sendMode: "steer" as const } : {}),
           ...(queueInsertBeforeIdsRef.current.length > 0 ? { queueInsertBeforeIds: queueInsertBeforeIdsRef.current } : {}),
         },
         onAccepted: applyAcceptedSubmit,
@@ -408,7 +419,21 @@ function useSideComposerActions(params: {
         if (!acceptedHandled) applyAcceptedSubmit({ status: outcome.status, action: outcome.action });
       } else if (outcome.error && !outcome.suppressNotice) onNotice?.(outcome.error, outcome.status === "failed");
     },
-    [backend, composer, instanceId, isReadOnly, onNotice, ownerKey, paneOnline, rawThread?.quotaLimited, runtime, threadId],
+    [
+      authState.capabilities.sessionSendMode,
+      authState.deviceId,
+      backend,
+      composer,
+      editingQueued,
+      instanceId,
+      isReadOnly,
+      onNotice,
+      ownerKey,
+      paneOnline,
+      rawThread?.quotaLimited,
+      runtime,
+      threadId,
+    ],
   );
 
   // 按 6072e9be6 恢复（LP-0516 / LP-0074）：侧边会话排队取回复用统一 executeQueuedMessageWithdrawToDraft，

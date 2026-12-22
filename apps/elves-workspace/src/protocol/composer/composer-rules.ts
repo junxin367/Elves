@@ -1675,7 +1675,9 @@ export function buildComposerAddMenuOptions({
 // 1. 发送快捷键（sendShortcut）：合法值 "ctrl_enter"（默认）| "enter"。
 //    - "enter"：纯 Enter 发送，主换行键固定为 Ctrl + Enter（macOS 兼容 ⌘ + Enter），并保留 Shift + Enter 兼容换行；
 //    - "ctrl_enter"：Ctrl + Enter（macOS 兼容 ⌘ + Enter）发送，Enter / Shift + Enter 换行；
-//    - 发送分支必须排除 Alt / Shift / event.repeat 与输入法组合态（isComposing / keyCode === 229）；
+//    - 引导快捷键（Ctrl + Shift + Enter，macOS 兼容 ⌘ + Shift + Enter）：用户要求（2026-12-22）在两种发送快捷键模式下均生效，
+//      仅在调用方显式传 allowSteerShortcut: true（主/侧会话输入区）时返回 "steer"；历史消息行内编辑等非引导场景返回 "none"；
+//    - 发送与引导分支必须排除 Alt / event.repeat 与输入法组合态（isComposing / keyCode === 229），发送分支另须排除 Shift；
 //    - 历史消息行内编辑框同步跟随，目标编辑弹窗保持独立；手机触屏软键盘经 beforeinput 保持换行、外接实体键盘跟随。
 //    同步核对：prosemirror-prompt.js、session-composer.js、session-menu-controller.js、message-edit.js、dialog.js、instance-settings.js。
 // 2. 执行中「发送当前」（sessionSendMode）：合法值 "queue"（默认）| "steer"。
@@ -1742,17 +1744,23 @@ export function formatSendShortcutLabels(mode?: any, { isMac = isMacShortcutPlat
 
 /**
  * 统一仲裁会话编辑区（ProseMirror 主/侧输入框）与历史消息行内编辑框（<textarea>）的 Enter 按键意图：
- * 返回值："send" | "newline" | "ignore" | "none"。
+ * 返回值："send" | "steer" | "newline" | "ignore" | "none"。
  */
 export function resolveSendShortcutAction(
   event?: any,
-  { mode = "ctrl_enter", isComposing = false, allowShiftEnterNewline = true, touchOnly = false, isAppleTouch = false }: any = {},
+  { mode = "ctrl_enter", isComposing = false, allowShiftEnterNewline = true, allowSteerShortcut = false, touchOnly = false, isAppleTouch = false }: any = {},
 ): any {
   if (!event || event.key !== "Enter") return "none";
   if (isComposing || event.isComposing || event.keyCode === 229) return "ignore";
   if (event.altKey) return "none";
   const normalized: any = normalizeSendShortcut(mode);
   const hasPrimaryMod: any = Boolean(event.ctrlKey || event.metaKey);
+  // 用户要求（2026-12-22）：Ctrl + Shift + Enter（macOS 兼容 ⌘ + Shift + Enter）作为执行中立即引导快捷键，
+  // 在 ctrl_enter 与 enter 两种发送快捷键模式下均生效；仅会话输入区传 allowSteerShortcut: true，历史消息编辑返回 "none"。
+  if (hasPrimaryMod && event.shiftKey) {
+    if (!allowSteerShortcut) return "none";
+    return event.repeat ? "ignore" : "steer";
+  }
   if (normalized === "enter") {
     if (!hasPrimaryMod && !event.shiftKey) {
       if (touchOnly) {

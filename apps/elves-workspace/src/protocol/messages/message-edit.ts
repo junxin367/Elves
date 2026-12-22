@@ -314,10 +314,11 @@ export type SendShortcutResolverFn = (
     readonly mode: "enter" | "ctrl_enter";
     readonly isComposing: boolean;
     readonly allowShiftEnterNewline: boolean;
+    readonly allowSteerShortcut?: boolean;
     readonly touchOnly: boolean;
     readonly isAppleTouch: boolean;
   },
-) => "send" | "newline" | "ignore" | "none";
+) => "send" | "steer" | "newline" | "ignore" | "none";
 
 // 用户拍板（OPT-010，2026-12-08）：历史消息行内编辑框同步跟随发送快捷键设置，
 // 避免切换为 Enter 发送后按 Ctrl + Enter 换行却误触发历史提交/文件回退；Enter 模式下同步保留 Shift + Enter 兼容换行。（LP-0629 按 6072e9be6 恢复）
@@ -351,6 +352,8 @@ export function resolveMessageEditKeyAction(
     mode: shortcutMode,
     isComposing: false,
     allowShiftEnterNewline: true,
+    // 历史消息行内编辑属于回退重发而非运行中引导，显式禁用 Ctrl/⌘ + Shift + Enter 引导快捷键。
+    allowSteerShortcut: false,
     touchOnly: Boolean(options.isAndroidContainer || options.touchOnly),
     isAppleTouch: Boolean(options.isAppleTouch),
   });
