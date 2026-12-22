@@ -1987,6 +1987,24 @@ fn stream_truncation_pause_turn_premature_eof_chat_split_tool_dialects_and_usage
             "HIGH",
         ),
         (
+            "gemini-helium 保留 XHIGH",
+            "gemini-helium",
+            "xhigh",
+            "XHIGH",
+        ),
+        (
+            "gemini-helium 保留 MINIMAL",
+            "gemini-helium",
+            "minimal",
+            "MINIMAL",
+        ),
+        (
+            "非 Helium Gemini 3 minimal 兼容降级 LOW",
+            "gemini-3.7-flash",
+            "minimal",
+            "LOW",
+        ),
+        (
             "gemini-3.1-pro 保留 medium",
             "gemini-3.1-pro",
             "medium",

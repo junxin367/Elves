@@ -197,25 +197,8 @@ pub fn supported_reasoning_efforts_for_model(
     if model.contains("grok") || model.contains("xai") {
         return levels(&["low", "medium", "high"]);
     }
-    if let Some(version) =
-        model_family_version(&model, "gemini").filter(|version| *version >= (3, 0))
-    {
-        // 用户要求 Gemini 4 的 Neon/Hydrogen 开放 xhigh；Carbon/Argon 等不能跟随开放，且 4 代不再提供 minimal。
-        if version >= (4, 0) {
-            return if model.contains("neon") || model.contains("hydrogen") {
-                levels(&["low", "medium", "high", "xhigh"])
-            } else {
-                levels(&["low", "medium", "high"])
-            };
-        }
-        if model.contains("pro") {
-            return if version >= (3, 1) {
-                levels(&["low", "medium", "high"])
-            } else {
-                levels(&["low", "high"])
-            };
-        }
-        return levels(&["minimal", "low", "medium", "high"]);
+    if let Some(efforts) = crate::model_capabilities::gemini_reasoning_efforts(&model) {
+        return levels(efforts);
     }
     if is_stepfun_model(&model) {
         return levels(&["low", "high"]);

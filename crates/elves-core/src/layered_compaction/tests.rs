@@ -2499,9 +2499,11 @@ fn apply_confirmed_model_override_respects_reasoning_capability_and_cleans_stale
     assert!(gpt5.get("thinking").is_none());
     assert!(gpt5.get("output_config").is_none());
 
-    // 切到 Gemini 3.1 Pro：钳位到 high（不强塞 xhigh）。
+    // 切到 Gemini 3.1 Pro：钳位到 high（不强塞 xhigh）；切到 Gemini Helium：支持并保留 xhigh。
     let gem3 = apply_confirmed_compaction_model_override(&base, "gemini-3.1-pro");
     assert_eq!(gem3["reasoning"]["effort"], "high");
+    let helium = apply_confirmed_compaction_model_override(&base, "gemini-helium");
+    assert_eq!(helium["reasoning"]["effort"], "xhigh");
 
     // 切到 DeepSeek：映射到 max。
     let ds = apply_confirmed_compaction_model_override(&base, "deepseek-reasoner");

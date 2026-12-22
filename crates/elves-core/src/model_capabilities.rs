@@ -38,6 +38,7 @@ pub fn known_model_context_window(model: &str) -> Option<u64> {
     let slug = normalized.as_str();
     let exact = match slug {
         "codex-auto-review" => 272_000,
+        "gemini-helium" | "gemini-4-helium" => 1_048_576,
         "gpt-4.1" | "gpt-4.1-mini" | "gpt-4.1-nano" => 1_047_576,
         "gpt-4o" | "gpt-4o-mini" => 128_000,
         "gpt-5" | "gpt-5-mini" | "gpt-5-nano" | "gpt-5.2" | "gpt-5.3-codex" | "gpt-5.4-mini"
@@ -70,6 +71,9 @@ pub fn known_model_context_window(model: &str) -> Option<u64> {
         return Some(exact);
     }
 
+    if is_gemini_helium_model(slug) {
+        return Some(1_048_576);
+    }
     if slug.starts_with("gpt-4.1") {
         return Some(1_047_576);
     }
@@ -161,6 +165,75 @@ pub fn required_model_context_window(model: &str) -> Option<u64> {
     None
 }
 
+/// 官方采用无数字主版本号 `gemini-<元素代号>` 命名的已确认 Gemini 型号代号单一真源（如 `gemini-helium`）。
+pub const UNVERSIONED_GEMINI_CODENAMES: &[&str] = &["helium"];
+
+pub fn is_unversioned_gemini_codename(segment: &str) -> bool {
+    let lower = segment.trim().to_ascii_lowercase();
+    UNVERSIONED_GEMINI_CODENAMES.contains(&lower.as_str())
+}
+
+/// 判定是否为 Gemini Helium 家族模型（兼容 `gemini-helium`、`google/gemini-helium`、带思考深度/服务标签或 `gemini-4-helium` 别名）。
+pub fn is_gemini_helium_model(model: &str) -> bool {
+    let slug = normalized_model_slug(model).replace([' ', '_'], "-");
+    let head = slug.split(['(', '[', ':']).next().unwrap_or(slug.as_str());
+    head == "gemini-helium"
+        || head.starts_with("gemini-helium-")
+        || head == "gemini-4-helium"
+        || head.starts_with("gemini-4-helium-")
+}
+
+/// Gemini 家族思考深度能力单一真源：
+/// - `gemini-helium`：官方开放 `minimal` / `low` / `medium` / `high` / `xhigh` 五档；
+/// - `gemini-4-*`：Neon / Hydrogen 开放 `low`..`xhigh`，Carbon / Argon 等开放 `low`..`high`（4 代无 `minimal`）；
+/// - `gemini-3-*`：3.1+ Pro 为 `low`..`high`，3.0 Pro 为 `low`/`high`，其余（如 Flash）为 `minimal`..`high`。
+pub fn gemini_reasoning_efforts(model: &str) -> Option<&'static [&'static str]> {
+    if is_gemini_helium_model(model) {
+        return Some(&["minimal", "low", "medium", "high", "xhigh"]);
+    }
+    let lower = model.trim().to_ascii_lowercase();
+    let version = gemini_family_version(&lower).filter(|v| *v >= (3, 0))?;
+    if version >= (4, 0) {
+        return if lower.contains("neon") || lower.contains("hydrogen") {
+            Some(&["low", "medium", "high", "xhigh"])
+        } else {
+            Some(&["low", "medium", "high"])
+        };
+    }
+    if lower.contains("pro") {
+        return if version >= (3, 1) {
+            Some(&["low", "medium", "high"])
+        } else {
+            Some(&["low", "high"])
+        };
+    }
+    Some(&["minimal", "low", "medium", "high"])
+}
+
+/// Antigravity 实例下 Gemini 模型隐式上下文缓存的默认存活窗口（ms）：
+/// `gemini-helium` 实测为高吞吐短缓存窗口（约 3~5 分钟内失效），采用保守 5 分钟；其余 AGY Gemini 模型沿用 15 分钟稳态窗口。
+pub fn antigravity_gemini_cache_ttl_ms(model: &str) -> u64 {
+    const MINUTE_MS: u64 = 60_000;
+    if is_gemini_helium_model(model) {
+        5 * MINUTE_MS
+    } else {
+        15 * MINUTE_MS
+    }
+}
+
+fn gemini_family_version(lower_model: &str) -> Option<(u32, u32)> {
+    let (_, rest) = lower_model.split_once("gemini")?;
+    let rest = rest.trim_start_matches(['-', '.', '_']);
+    let mut parts = rest.split(['-', '.', '_']).filter(|part| !part.is_empty());
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts
+        .next()
+        .filter(|part| part.len() <= 2)
+        .and_then(|part| part.parse::<u32>().ok())
+        .unwrap_or(0);
+    Some((major, minor))
+}
+
 fn normalized_model_slug(model: &str) -> String {
     let normalized = model.trim().to_ascii_lowercase();
     normalized
@@ -212,6 +285,22 @@ mod tests {
         assert_eq!(known_model_context_window("gpt-5.7"), None);
         assert_eq!(known_model_context_window("claude-opus-5"), None);
         assert_eq!(known_model_context_window("deepseek-v5"), None);
+        assert_eq!(
+            known_model_context_window("google/gemini-helium-xhigh"),
+            Some(1_048_576)
+        );
+        assert_eq!(
+            gemini_reasoning_efforts("gemini-helium"),
+            Some(&["minimal", "low", "medium", "high", "xhigh"][..])
+        );
+        assert_eq!(
+            antigravity_gemini_cache_ttl_ms("gemini-helium-xhigh"),
+            5 * 60_000
+        );
+        assert_eq!(
+            antigravity_gemini_cache_ttl_ms("gemini-4-neon-xhigh"),
+            15 * 60_000
+        );
         assert_eq!(
             required_model_context_window("anthropic/claude-fable-5"),
             Some(1_000_000)

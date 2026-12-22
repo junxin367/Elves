@@ -568,8 +568,9 @@ fn build_gemini_thinking_config(
     let effort = effort.map(str::trim).filter(|s| !s.is_empty());
     let slug = normalized_model_slug(model);
     let supports_xhigh = is_gemini_4_xhigh_model(model);
+    let is_helium = crate::model_capabilities::is_gemini_helium_model(model);
     let uses_thinking_level =
-        slug.starts_with("gemini-3") || slug.starts_with("gemini-4") || supports_xhigh;
+        slug.starts_with("gemini-3") || slug.starts_with("gemini-4") || supports_xhigh || is_helium;
 
     if effort.is_some_and(|e| e.eq_ignore_ascii_case("none")) {
         // Gemini 2.5 Flash 默认开启思考，显式 `none` 时必须传 `thinkingBudget: 0` 关闭思考。
@@ -584,7 +585,14 @@ fn build_gemini_thinking_config(
         // 仅 Gemini 3.0 Pro 不支持 MEDIUM（Gemini 3.1 Pro 已支持 MEDIUM，不得误升为 HIGH）。
         let no_medium = is_gemini_3_pro_without_medium(model);
         let level = match effort.to_ascii_lowercase().as_str() {
-            "minimal" | "low" => "LOW",
+            "minimal" => {
+                if is_helium {
+                    "MINIMAL"
+                } else {
+                    "LOW"
+                }
+            }
+            "low" => "LOW",
             "medium" => {
                 if no_medium {
                     "HIGH"
@@ -593,7 +601,7 @@ fn build_gemini_thinking_config(
                 }
             }
             "high" => "HIGH",
-            // 仅 Gemini 4 Neon/Hydrogen 开放 XHIGH；Carbon/Argon 与 Gemini 3 均钳位到 HIGH。
+            // 仅 Gemini 4 Neon/Hydrogen 与 Gemini Helium 开放 XHIGH；Carbon/Argon 与 Gemini 3 均钳位到 HIGH。
             "xhigh" | "max" | "ultra" => {
                 if supports_xhigh {
                     "XHIGH"

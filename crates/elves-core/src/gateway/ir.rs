@@ -2766,7 +2766,7 @@ pub fn is_gemini_model(model: &str) -> bool {
         || lower.contains("google/gemini")
 }
 
-/// 严格按项目能力表判断是否为支持 `xhigh` 的 Gemini 4 Neon / Hydrogen（Carbon/Argon 等不得误发 XHIGH）。
+/// 严格按项目能力表判断是否为支持 `xhigh` 的 Gemini 模型（如 Gemini 4 Neon / Hydrogen 与 Gemini Helium；Carbon/Argon 等不得误发 XHIGH）。
 pub fn is_gemini_4_xhigh_model(model: &str) -> bool {
     is_gemini_model(model)
         && supported_reasoning_efforts_for_model(model, RelayProtocol::Gemini).contains(&"xhigh")
@@ -3061,9 +3061,19 @@ mod tests {
         assert_eq!(anthropic_model_max_tokens_cap("claude-opus-4-5"), 64_000);
         assert_eq!(anthropic_model_max_tokens_cap("deepseek-v4"), 384_000);
 
-        // Gemini 4 Neon/Hydrogen 支持 xhigh，Carbon/Argon 禁止 xhigh；Gemini 3.1 Pro 支持 medium
+        // Gemini 4 Neon/Hydrogen 与无版本号 Gemini Helium 支持 xhigh，Carbon/Argon 禁止 xhigh；Gemini 3.1 Pro 支持 medium
         assert!(is_gemini_4_xhigh_model("gemini-4-neon"));
         assert!(is_gemini_4_xhigh_model("gemini-4-hydrogen"));
+        assert!(is_gemini_4_xhigh_model("gemini-helium"));
+        assert!(is_gemini_4_xhigh_model("google/gemini-helium"));
+        assert_eq!(
+            clamp_reasoning_effort_for_model("gemini-helium", "xhigh", RelayProtocol::Gemini),
+            "xhigh"
+        );
+        assert_eq!(
+            clamp_reasoning_effort_for_model("gemini-helium", "minimal", RelayProtocol::Gemini),
+            "minimal"
+        );
         assert!(!is_gemini_4_xhigh_model("gemini-4-carbon"));
         assert!(!is_gemini_4_xhigh_model("gemini-4-argon"));
         assert!(is_gemini_3_pro_without_medium("gemini-3-pro"));

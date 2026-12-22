@@ -139,12 +139,14 @@ fn model_default(protocol: &str, model: &str) -> Option<u64> {
         return Some(5 * MINUTE);
     }
     if model.starts_with("gemini-") || model.starts_with("orchestrator") {
-        // 用户明确要求：仅 Antigravity 实例（protocol == "antigravity"）的 Gemini 模型（含 Gemini 驱动的 orchestrator）
-        // 按实测稳态命中窗口将默认缓存倒计时从 5 分钟调整为 15 分钟；
+        // Antigravity 实例（protocol == "antigravity"）的 Gemini 模型按 model_capabilities 单一真源区分：
+        // `gemini-helium` 实测为高吞吐短缓存窗口（约 3~5 分钟内失效），采用保守 5 分钟；其余 AGY Gemini 沿用 15 分钟稳态窗口。
         // 非 Antigravity 路径的 Gemini 保持保守 5 分钟，且 Claude / GPT 模型不做调整。
         // 同步联动位置：`crates/elves-harness/src/antigravity/projection.rs`（compute_session_metrics）。
         if protocol.eq_ignore_ascii_case("antigravity") {
-            return Some(15 * MINUTE);
+            return Some(crate::model_capabilities::antigravity_gemini_cache_ttl_ms(
+                &model,
+            ));
         }
         // 非 Antigravity 路径的 Gemini 隐式上下文缓存无显式 TTL 返回时仍采用保守的 5m 默认窗口。
         return Some(5 * MINUTE);
@@ -511,6 +513,19 @@ mod tests {
             );
             assert_eq!(expiry.expires_at_ms, 1000 + 15 * MINUTE);
             assert_eq!(expiry.source, CacheExpirySource::ModelDefault);
+        }
+        for model in [
+            "gemini-helium",
+            "gemini-helium-xhigh",
+            "gemini-helium-tiered-high",
+        ] {
+            let expiry =
+                infer_cache_expiry("antigravity", model, &Value::Null, &usage, 1000, None).unwrap();
+            assert_eq!(
+                expiry.ttl_ms,
+                5 * MINUTE,
+                "AGY Helium {model} 应采用 5m 短缓存窗口"
+            );
         }
         // 非 Antigravity 路径调用 Gemini 保持原有保守 5m 窗口。
         for protocol in ["gemini", "responses", "chatCompletions"] {

@@ -1260,23 +1260,32 @@ fn strip_antigravity_serving_tag(name: &str) -> Option<&str> {
         return None;
     }
     let segments: Vec<&str> = name.split('-').collect();
-    // 型号身份规则只按 AGY 提供的这三个系列核对过（gemini-4-neon、claude-sonnet-5-5、gpt-oss-120b 等）。
+    // 型号身份规则只按 AGY 提供的这三个系列核对过（gemini-helium、gemini-4-neon、claude-sonnet-5-5、gpt-oss-120b 等）。
     if !matches!(segments[0], "gemini" | "claude" | "gpt") {
         return None;
     }
-    let version = segments.iter().position(|s| starts_with_digit(s))?;
-    let mut identity_end = version;
-    while segments
-        .get(identity_end + 1)
-        .is_some_and(|s| starts_with_digit(s))
+    let identity_end = if let Some(version) = segments.iter().position(|s| starts_with_digit(s)) {
+        let mut end = version;
+        while segments.get(end + 1).is_some_and(|s| starts_with_digit(s)) {
+            end += 1;
+        }
+        if version == 1 {
+            // 版本号紧跟系列名（gemini-4-neon、gemini-3.5-flash、gpt-5.5-codex、claude-3-5-sonnet）时，
+            // 其后第一个名称段是型号代号，属于型号身份：不能把未收录的 `gemini-4-xenon` 退化成 `gemini-4`。
+            end += 1;
+        }
+        end
+    } else if segments[0] == "gemini"
+        && segments.get(1).is_some_and(|code| {
+            elves_core::model_capabilities::is_unversioned_gemini_codename(code)
+        })
     {
-        identity_end += 1;
-    }
-    if version == 1 {
-        // 版本号紧跟系列名（gemini-4-neon、gemini-3.5-flash、gpt-5.5-codex、claude-3-5-sonnet）时，
-        // 其后第一个名称段是型号代号，属于型号身份：不能把未收录的 `gemini-4-xenon` 退化成 `gemini-4`。
-        identity_end += 1;
-    }
+        // 无数字主版本号的官方元素代号型号（如 `gemini-helium`）：第 1 段即型号身份边界，
+        // 既保护 `gemini-helium` 本体不退化为 `gemini`，又允许剥离其后的 `-tiered` 等服务标签。
+        1
+    } else {
+        return None;
+    };
     (segments.len() - 1 > identity_end).then_some(head)
 }
 
@@ -1568,6 +1577,8 @@ mod tests {
     #[test]
     fn lookup_antigravity_strips_serving_tags_without_guessing_new_models() {
         let models = json!({
+            "google/gemini-helium": { "input_cost_per_token": 1.5e-6, "output_cost_per_token": 7.5e-6 },
+            "gemini": { "input_cost_per_token": 9e-6, "output_cost_per_token": 9e-5 },
             "gemini-4-hydrogen": { "input_cost_per_token": 1.5e-6, "output_cost_per_token": 7.5e-6 },
             "google/gemini-4-neon": { "input_cost_per_token": 3e-6, "output_cost_per_token": 1.5e-5 },
             "gemini-4-neon-tiered": { "input_cost_per_token": 4e-6, "output_cost_per_token": 2e-5 },
@@ -1581,8 +1592,13 @@ mod tests {
             lookup_antigravity(&models, model)
                 .map(|row| row["input_cost_per_token"].as_f64().unwrap())
         };
-        // 2026-12-03 实测的子代理调用名：统一规则仍不命中，AGY 规则按基础型号计价。
+        // 2026-12-03 实测的子代理调用名及无数字主版本号的 `gemini-helium` 服务标签变体：按基础型号计价。
         assert!(lookup(&models, "gemini-4-hydrogen-tiered").is_none());
+        assert!(lookup(&models, "gemini-helium-tiered").is_none());
+        assert_eq!(input("gemini-helium"), Some(1.5e-6));
+        assert_eq!(input("gemini-helium-xhigh"), Some(1.5e-6));
+        assert_eq!(input("gemini-helium-tiered"), Some(1.5e-6));
+        assert_eq!(input("gemini-helium-tiered-high"), Some(1.5e-6));
         assert_eq!(input("gemini-4-hydrogen-tiered"), Some(1.5e-6));
         assert_eq!(input("gemini-4-hydrogen-tiered-high"), Some(1.5e-6));
         assert_eq!(input("gemini-4-hydrogen-tiered-agent"), Some(1.5e-6));
@@ -1591,11 +1607,16 @@ mod tests {
         assert_eq!(input("gpt-oss-120b-tiered"), Some(1e-7));
         // 价格表收录了带标签的完整名称时优先使用它。
         assert_eq!(input("gemini-4-neon-tiered"), Some(4e-6));
-        // 型号代号与版本号属于型号身份：未收录的新代号不退化成 `gemini-4`。
+        // 型号代号与版本号属于型号身份：未收录的新代号不退化成 `gemini-4` 或 `gemini`。
         assert_eq!(input("gemini-4-xenon"), None);
+        assert_eq!(input("gemini-xenon"), None);
+        assert_eq!(input("gemini-xenon-tiered"), None);
         assert_eq!(input("gemini-4.5-hydrogen-tiered"), None);
         // 代表其他型号或价格档的词不剥离；超过 2 级、非 AGY 系列或带路由前缀的名称不处理。
         for model in [
+            "gemini-helium-lite",
+            "gemini-helium-fast",
+            "gemini-helium-preview",
             "gemini-4-hydrogen-lite",
             "gemini-4-hydrogen-fast",
             "gemini-4-hydrogen-preview",

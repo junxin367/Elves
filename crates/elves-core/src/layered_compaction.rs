@@ -372,9 +372,8 @@ fn compaction_model_supports_reasoning(model: &str) -> bool {
     }
     if ir::is_gemini_model(model) {
         let slug = ir::normalized_model_slug(model);
-        return slug.starts_with("gemini-2.5")
-            || slug.starts_with("gemini-3")
-            || slug.starts_with("gemini-4")
+        return crate::model_capabilities::gemini_reasoning_efforts(model).is_some()
+            || slug.starts_with("gemini-2.5")
             || slug.contains("thinking");
     }
     let lower = model.trim().to_ascii_lowercase();
