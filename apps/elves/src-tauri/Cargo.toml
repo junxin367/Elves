@@ -18,7 +18,9 @@ path = "src/main.rs"
 
 [[bin]]
 name = "elves-debug"
-path = "src/bin/elves-debug.rs"
+# 不能放在 `src/bin/` 下：tauri-cli 2.11.1 的 `get_binaries` 会因 `required-features` 跳过该项后，
+# 又通过 `read_dir("src/bin")` 无条件把 `elves-debug` 重新塞进待打包列表，导致 macOS 打包 `Elves.app` 报缺文件。
+path = "src/elves_debug_main.rs"
 required-features = ["debug-edition"]
 
 [dependencies]
