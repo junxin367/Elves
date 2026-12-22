@@ -4008,17 +4008,22 @@ fn workspace_symlinks_and_directory_preview_follow_allowed_targets_and_block_uns
         );
 
         // 6. 指向 .git 的符号链接仍严格 403，断链返回 404。
-        assert_eq!(open_local(&root, "link-git-config").unwrap_err().code, 403);
+        assert_eq!(
+            open_local(&root, "link-git-config")
+                .unwrap_err()
+                .status_code(),
+            403
+        );
         assert_eq!(
             preview::inspect_default_for_test(&root, "link-git-config", true)
                 .unwrap_err()
-                .code,
+                .status_code(),
             403
         );
         assert_eq!(
             preview::inspect_default_for_test(&root, "link-broken.txt", true)
                 .unwrap_err()
-                .code,
+                .status_code(),
             404
         );
 
@@ -4029,11 +4034,14 @@ fn workspace_symlinks_and_directory_preview_follow_allowed_targets_and_block_uns
             .status()
             .is_ok_and(|status| status.success())
         {
-            assert_eq!(open_local(&root, "test.fifo").unwrap_err().code, 422);
+            assert_eq!(
+                open_local(&root, "test.fifo").unwrap_err().status_code(),
+                422
+            );
             assert_eq!(
                 preview::inspect_default_for_test(&root, "test.fifo", true)
                     .unwrap_err()
-                    .code,
+                    .status_code(),
                 422
             );
         }
