@@ -438,10 +438,11 @@ function CommandGroupBlock({
           onToggle?.(next);
         }}
         className={cn(
-          // 对齐 6072e9be6 conversation.css:615-616 & 按 v0.1.3 基线还原（UIP-0150 手机连带、UIP-0164 手机连带）：width:fit-content 三列网格，触屏 hover:none 与 <=760px 均保证 32px 最小点击高度并启用 touch-action: manipulation，悬停文字提亮无灰底。
+          // 对齐 6072e9be6 conversation.css:615-616 & 按 v0.1.3 基线还原（UIP-0150 手机连带、UIP-0164 手机连带）：桌面保持 width:fit-content 三列网格，触屏 hover:none 与 <=760px 均保证 32px 最小点击高度并启用 touch-action: manipulation，悬停文字提亮限定精确指针无灰底。
+          // 用户要求（2026-12-23）：仅手机端由 workspace-app.css 扩展为 width:100%（16px minmax(0, max-content) 12px），使同行空白区域均可点击展开/收起工具；PC 与桌面窄窗（[data-mobile-nav="false"]）保持 w-fit。
           "command-group-summary elves-focus-ring grid w-fit max-w-full min-w-0 min-h-[26px] max-[760px]:min-h-[32px] [@media(hover:none)]:min-h-[32px] grid-cols-[16px_minmax(0,1fr)_12px] cursor-pointer list-none items-center gap-1.5 rounded-[6px] px-0 py-[3px] touch-manipulation",
           "text-left text-[1rem] leading-[1.4] text-inherit",
-          "select-none [-webkit-user-select:none] hover:text-fg [&::-webkit-details-marker]:hidden",
+          "select-none [-webkit-user-select:none] [@media(hover:hover)_and_(pointer:fine)]:hover:text-fg active:opacity-75 [&::-webkit-details-marker]:hidden",
         )}
       >
         {/* 用户确认正文过程图标运行态微动效（6072e9be6 activity.js:105-135）：摘要行始终显示当前步骤的语义图标，运行中由

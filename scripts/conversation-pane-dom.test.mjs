@@ -1185,10 +1185,37 @@ function SceneLpkTranscript02() {
     hostHidden: false,
   });
 
+  const [mobileHitState, setMobileHitState] = useState<{
+    shellMode: "none" | "mobile" | "desktop";
+    longTitle: boolean;
+  }>({ shellMode: "none", longTitle: false });
+  const mobileHitSteps = useMemo(
+    () =>
+      mobileHitState.longTitle
+        ? [
+            {
+              id: "mh-long",
+              kind: "dynamicToolCall" as const,
+              tool: "read_file",
+              arguments: { path: "apps/elves-workspace/src/workspace/conversation/very-long-directory/sub-module/ActivityGroupSummaryOverflowCheck.tsx" },
+              title: "读取文件 · apps/elves-workspace/src/workspace/conversation/very-long-directory/sub-module/ActivityGroupSummaryOverflowCheck.tsx",
+              status: "running" as const,
+              source: "antigravity",
+            },
+          ]
+        : [{ id: "mh-short", kind: "command" as const, title: "git status", command: "git status", status: "completed" as const }],
+    [mobileHitState.longTitle],
+  );
+
   React.useEffect(() => {
     (window as any).__sceneLpk02 = {
       setSteerState: (next: any) => setSteerState(next),
       setHydrateMode,
+      setMobileHitState: (next: { shellMode?: "none" | "mobile" | "desktop"; longTitle?: boolean }) =>
+        setMobileHitState(prev => ({
+          shellMode: next.shellMode ?? prev.shellMode,
+          longTitle: next.longTitle ?? prev.longTitle,
+        })),
       setCrossfadeScenario: (next: {
         groupId?: string;
         running: boolean;
@@ -1278,6 +1305,21 @@ function SceneLpkTranscript02() {
             collapsible={true}
             showSummary={true}
             defaultOpen={true}
+          />
+        </div>
+        <div
+          id="lp0617-mobile-row-hit"
+          data-slot={mobileHitState.shellMode === "none" ? undefined : "elves-workspace-app"}
+          data-mobile-nav={mobileHitState.shellMode === "mobile" ? "true" : mobileHitState.shellMode === "desktop" ? "false" : undefined}
+          style={{ width: 358, maxWidth: "100%" }}
+        >
+          <ActivityGroup
+            groupId={"act-mobile-hit-" + mobileHitState.shellMode + "-" + (mobileHitState.longTitle ? "long" : "short")}
+            steps={mobileHitSteps}
+            running={mobileHitState.longTitle}
+            collapsible={false}
+            showSummary={false}
+            defaultOpen={false}
           />
         </div>
       </div>
@@ -5319,6 +5361,146 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
           document.documentElement.dataset.theme = 'light';
           document.documentElement.classList.remove('dark');
           window.__sceneLpk02?.syncThemeFromDom?.();
+        })()`)
+          .catch(() => {});
+        await setViewport(1280, 860, false).catch(() => {});
+      }
+    });
+
+    await t.test("9f. 手机端过程分组同行整行空白区域可点击展开/收起，PC 与桌面窄窗保持 fit-content（浅/深色 & 横竖屏）", async () => {
+      await switchScene("lpk-transcript-02", "#lp0617-mobile-row-hit");
+
+      const clickAt = async (x, y) => {
+        await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, button: "none" });
+        await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
+        await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
+      };
+
+      const measureRow = async () =>
+        cdp.eval(`(() => {
+          const host = document.querySelector('#lp0617-mobile-row-hit');
+          host?.scrollIntoView({ block: 'center', inline: 'nearest' });
+          const details = host?.querySelector('details.command-group');
+          const summary = host?.querySelector('summary.command-group-summary');
+          const title = host?.querySelector('.command-group-title[role="status"]');
+          const chevron = host?.querySelector('.command-group-chevron');
+          if (!details || !summary || !title || !chevron) return null;
+          const gr = details.getBoundingClientRect();
+          const sr = summary.getBoundingClientRect();
+          const tr = title.getBoundingClientRect();
+          const cr = chevron.getBoundingClientRect();
+          const blankX = Math.round(gr.right - 12);
+          const centerY = Math.round(sr.top + sr.height / 2);
+          const textX = Math.round(tr.left + Math.min(24, tr.width / 2));
+          const blankHit = document.elementFromPoint(blankX, centerY);
+          return {
+            open: details.open,
+            groupW: Math.round(gr.width),
+            groupRight: Math.round(gr.right),
+            summaryW: Math.round(sr.width),
+            summaryH: Math.round(sr.height),
+            summaryRight: Math.round(sr.right),
+            titleRight: Math.round(tr.right),
+            chevronLeft: Math.round(cr.left),
+            chevronRight: Math.round(cr.right),
+            blankX,
+            textX,
+            centerY,
+            blankHitsSummary: Boolean(blankHit && summary.contains(blankHit)),
+          };
+        })()`);
+
+      try {
+        // 1) 手机竖屏 390×844 深色主题：短标题整行铺满、箭头紧随文字、点击最右侧空白可展开与收起
+        await setViewport(390, 844, true);
+        await cdp.eval(`(() => {
+          document.documentElement.dataset.theme = 'dark';
+          document.documentElement.classList.add('dark');
+          window.__sceneLpk02.setMobileHitState({ shellMode: 'mobile', longTitle: false });
+        })()`);
+        await waitForPageCondition(cdp, `document.querySelector('#lp0617-mobile-row-hit')?.getAttribute('data-mobile-nav') === 'true'`, {
+          timeoutMs: 2000,
+        });
+        const mShort = await measureRow();
+        assert.ok(mShort, "手机竖屏过程分组节点必须存在");
+        assert.ok(Math.abs(mShort.summaryW - mShort.groupW) <= 1, `手机端 summary 应铺满整行：summaryW=${mShort.summaryW}, groupW=${mShort.groupW}`);
+        assert.ok(mShort.chevronLeft - mShort.titleRight <= 10, `手机端短标题箭头应紧随文字右侧：gap=${mShort.chevronLeft - mShort.titleRight}`);
+        assert.ok(mShort.chevronRight < mShort.summaryRight - 80, "短标题右侧应存在充足的整行空白热区");
+        assert.equal(mShort.blankHitsSummary, true, "手机端点击同行最右侧空白应命中 command-group-summary");
+        assert.equal(mShort.open, false);
+
+        await clickAt(mShort.blankX, mShort.centerY);
+        await waitForPageCondition(cdp, `document.querySelector('#lp0617-mobile-row-hit details.command-group')?.open === true`, { timeoutMs: 2000 });
+        await clickAt(mShort.blankX, mShort.centerY);
+        await waitForPageCondition(cdp, `document.querySelector('#lp0617-mobile-row-hit details.command-group')?.open === false`, { timeoutMs: 2000 });
+
+        // 2) 手机竖屏超长标题：自动省略不溢出整行宽度
+        await cdp.eval(`window.__sceneLpk02.setMobileHitState({ shellMode: 'mobile', longTitle: true })`);
+        await waitForPageCondition(
+          cdp,
+          `document.querySelector('#lp0617-mobile-row-hit .command-group-title[role="status"]')?.textContent?.includes('ActivityGroupSummaryOverflowCheck')`,
+          { timeoutMs: 2000 },
+        );
+        const mLong = await measureRow();
+        assert.ok(mLong && mLong.chevronRight <= mLong.summaryRight + 1, `手机端超长标题箭头不得溢出：${JSON.stringify(mLong)}`);
+        assert.ok(mLong.summaryW <= mLong.groupW + 1, `手机端超长标题 summary 不得撑破容器：${JSON.stringify(mLong)}`);
+
+        // 3) Android 横屏 844×390（>760px 且 data-mobile-nav="true"）浅色主题：仍整行可点击
+        await setViewport(844, 390, true);
+        await cdp.eval(`(() => {
+          document.documentElement.dataset.theme = 'light';
+          document.documentElement.classList.remove('dark');
+          window.__sceneLpk02.setMobileHitState({ shellMode: 'mobile', longTitle: false });
+        })()`);
+        await waitForPageCondition(cdp, `document.querySelector('#lp0617-mobile-row-hit .command-group-title[role="status"]')?.textContent === '运行了命令'`, {
+          timeoutMs: 2000,
+        });
+        const mLandscape = await measureRow();
+        assert.ok(Math.abs(mLandscape.summaryW - mLandscape.groupW) <= 1, `Android 横屏（>760px）仍应整行铺满：${JSON.stringify(mLandscape)}`);
+        assert.ok(mLandscape.summaryH >= 32, `Android 横屏（>760px）应保证至少 32px 触控行高：${JSON.stringify(mLandscape)}`);
+        assert.equal(mLandscape.blankHitsSummary, true, "Android 横屏点击同行最右侧空白应命中 summary");
+        await clickAt(mLandscape.blankX, mLandscape.centerY);
+        await waitForPageCondition(cdp, `document.querySelector('#lp0617-mobile-row-hit details.command-group')?.open === true`, { timeoutMs: 2000 });
+
+        // 3b) 独立挂载移动视口 390×844（无壳层属性兜底）：同样整行可点击
+        await setViewport(390, 844, true);
+        await cdp.eval(`window.__sceneLpk02.setMobileHitState({ shellMode: 'none', longTitle: false })`);
+        await waitForPageCondition(cdp, `document.querySelector('#lp0617-mobile-row-hit')?.getAttribute('data-mobile-nav') === null`, {
+          timeoutMs: 2000,
+        });
+        const mStandalone = await measureRow();
+        assert.ok(Math.abs(mStandalone.summaryW - mStandalone.groupW) <= 1, `独立移动视口应整行铺满：${JSON.stringify(mStandalone)}`);
+        assert.equal(mStandalone.blankHitsSummary, true, "独立移动视口点击同行最右侧空白应命中 summary");
+
+        // 4) PC 宽屏 1280×860 与 Windows 桌面窄窗 600×800（data-mobile-nav="false"）：严格保持 fit-content，右侧空白不触发
+        for (const [label, width, height] of [
+          ["PC宽屏", 1280, 860],
+          ["桌面窄窗", 600, 800],
+        ]) {
+          await setViewport(width, height, false);
+          await cdp.eval(`window.__sceneLpk02.setMobileHitState({ shellMode: 'desktop', longTitle: false })`);
+          await waitForPageCondition(cdp, `document.querySelector('#lp0617-mobile-row-hit')?.getAttribute('data-mobile-nav') === 'false'`, { timeoutMs: 2000 });
+          const pcRow = await measureRow();
+          assert.ok(pcRow.summaryW < pcRow.groupW - 80, `${label} summary 必须保持紧凑 fit-content：${JSON.stringify(pcRow)}`);
+          assert.equal(pcRow.blankHitsSummary, false, `${label} 点击同行右侧空白不得命中 command-group-summary`);
+          assert.equal(pcRow.open, false);
+
+          await clickAt(pcRow.blankX, pcRow.centerY);
+          await new Promise(r => setTimeout(r, 80));
+          const openAfterBlank = await cdp.eval(`document.querySelector('#lp0617-mobile-row-hit details.command-group')?.open`);
+          assert.equal(openAfterBlank, false, `${label} 点击同行右侧空白不得触发展开`);
+
+          await clickAt(pcRow.textX, pcRow.centerY);
+          await waitForPageCondition(cdp, `document.querySelector('#lp0617-mobile-row-hit details.command-group')?.open === true`, { timeoutMs: 2000 });
+          await clickAt(pcRow.textX, pcRow.centerY);
+          await waitForPageCondition(cdp, `document.querySelector('#lp0617-mobile-row-hit details.command-group')?.open === false`, { timeoutMs: 2000 });
+        }
+      } finally {
+        await cdp
+          .eval(`(() => {
+          document.documentElement.dataset.theme = 'light';
+          document.documentElement.classList.remove('dark');
+          window.__sceneLpk02?.setMobileHitState?.({ shellMode: 'none', longTitle: false });
         })()`)
           .catch(() => {});
         await setViewport(1280, 860, false).catch(() => {});
