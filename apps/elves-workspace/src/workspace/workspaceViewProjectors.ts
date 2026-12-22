@@ -3474,31 +3474,6 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
       });
     }
 
-    // 用户要求（OPT-034 & product-behavior.md 会话任务清单恢复）：
-    // Codex 与 Antigravity 按轮次渲染各自 turn.plan；Claude 仅在最新真实轮次尾部展示会话级最新清单（优先 sessionPlan，明确空数组表示清空）。
-    const rawPlan = isClaudeSession
-      ? turnIndex === lastRealTurnIndex
-        ? Array.isArray(options?.sessionPlan)
-          ? options.sessionPlan
-          : turn.plan
-        : null
-      : turn.plan;
-    const planSteps = normalizeTurnPlanSteps(rawPlan);
-    if (planSteps.length > 0) {
-      items.push({
-        id: `${turn.id}-turn-plan`,
-        role: "turn_plan",
-        turnId: turn.id,
-        text: "",
-        turnPlan: planSteps,
-        turnPlanKey: isClaudeSession ? "claude-session" : turn.id,
-      });
-    }
-
-    for (const trailing of afterTurnEvents) {
-      const trailingEvent = projectTranscriptEventItem(trailing, turn.id, options?.backend, options?.threadId, options);
-      if (trailingEvent) items.push(trailingEvent);
-    }
     if (pendingSteerings.length > 0) {
       for (const pendingItem of pendingSteerings) {
         items.push(projectUserMessageItem(pendingItem, turn.id, true, options?.cwd));
@@ -3526,6 +3501,34 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
           activityDeferWorkingBelow: false,
         });
       }
+    }
+
+    // 用户要求（OPT-034 & product-behavior.md 会话任务清单恢复）：
+    // Codex 与 Antigravity 按轮次渲染各自 turn.plan；Claude 仅在最新真实轮次尾部展示会话级最新清单（优先 sessionPlan，明确空数组表示清空）。
+    // 用户要求（2026-12-22）：运行中存在待生效引导消息（pendingSteering，仅 Antigravity 产生）时，
+    // 任务清单固定置于引导消息与承接的 pending-thinking 指示器下方（本轮最底部），避免引导转正后跨过任务清单从下方跳到上方。
+    const rawPlan = isClaudeSession
+      ? turnIndex === lastRealTurnIndex
+        ? Array.isArray(options?.sessionPlan)
+          ? options.sessionPlan
+          : turn.plan
+        : null
+      : turn.plan;
+    const planSteps = normalizeTurnPlanSteps(rawPlan);
+    if (planSteps.length > 0) {
+      items.push({
+        id: `${turn.id}-turn-plan`,
+        role: "turn_plan",
+        turnId: turn.id,
+        text: "",
+        turnPlan: planSteps,
+        turnPlanKey: isClaudeSession ? "claude-session" : turn.id,
+      });
+    }
+
+    for (const trailing of afterTurnEvents) {
+      const trailingEvent = projectTranscriptEventItem(trailing, turn.id, options?.backend, options?.threadId, options);
+      if (trailingEvent) items.push(trailingEvent);
     }
   }
   return items;

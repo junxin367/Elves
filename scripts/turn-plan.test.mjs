@@ -107,6 +107,62 @@ test("projectTurnsToTranscript 按实例规则投影任务清单（Codex/AGY 按
   assert.equal(claudeCleared.filter(item => item.role === "turn_plan").length, 0);
 });
 
+test("Antigravity 运行中引导消息（pendingSteering）接单、慢步骤增长与转正三帧均固定位于任务清单上方", () => {
+  const initialPlan = [
+    { step: "检索现有代码", status: "inProgress" },
+    { step: "修改渲染顺序", status: "pending" },
+  ];
+  const updatedPlan = [
+    { step: "检索现有代码", status: "completed" },
+    { step: "修改渲染顺序", status: "inProgress" },
+  ];
+  const projectSummary = turn =>
+    projectors
+      .projectTurnsToTranscript([turn], { backend: "antigravity", threadRunning: true })
+      .map(item => (item.role === "activity" ? `activity:${item.activityKey}` : `${item.role}:${item.id}`));
+
+  // 帧 1：慢步骤执行中 + 引导消息刚接单（pendingSteering: true）
+  const frame1 = projectSummary({
+    id: "turn-1",
+    status: "inProgress",
+    plan: initialPlan,
+    items: [
+      { id: "u-init", type: "userMessage", content: [{ type: "text", text: "主需求" }] },
+      { id: "tool-1", type: "dynamicToolCall", tool: "read_file", status: "inProgress", arguments: {} },
+      { id: "steer-1", type: "userMessage", pendingSteering: true, content: [{ type: "text", text: "快捷键里增加引导快捷信息显示" }] },
+    ],
+  });
+  assert.deepEqual(frame1, ["user:u-init", "activity:turn-1:tool-1", "user:steer-1", "activity:turn-1:pending-thinking", "turn_plan:turn-1-turn-plan"]);
+
+  // 帧 2：旧慢步骤在引导转正前继续产出新工具调用（仍位于引导消息上方、任务清单之前）
+  const frame2 = projectSummary({
+    id: "turn-1",
+    status: "inProgress",
+    plan: initialPlan,
+    items: [
+      { id: "u-init", type: "userMessage", content: [{ type: "text", text: "主需求" }] },
+      { id: "tool-1", type: "dynamicToolCall", tool: "read_file", status: "completed", arguments: {} },
+      { id: "tool-2", type: "dynamicToolCall", tool: "edit_file", status: "inProgress", arguments: {} },
+      { id: "steer-1", type: "userMessage", pendingSteering: true, content: [{ type: "text", text: "快捷键里增加引导快捷信息显示" }] },
+    ],
+  });
+  assert.deepEqual(frame2, ["user:u-init", "activity:turn-1:tool-1", "user:steer-1", "activity:turn-1:pending-thinking", "turn_plan:turn-1-turn-plan"]);
+
+  // 帧 3：引导消息转正（去除 pendingSteering）且任务清单更新，相对顺序保持完全一致
+  const frame3 = projectSummary({
+    id: "turn-1",
+    status: "inProgress",
+    plan: updatedPlan,
+    items: [
+      { id: "u-init", type: "userMessage", content: [{ type: "text", text: "主需求" }] },
+      { id: "tool-1", type: "dynamicToolCall", tool: "read_file", status: "completed", arguments: {} },
+      { id: "tool-2", type: "dynamicToolCall", tool: "edit_file", status: "completed", arguments: {} },
+      { id: "steer-1", type: "userMessage", content: [{ type: "text", text: "快捷键里增加引导快捷信息显示" }] },
+    ],
+  });
+  assert.deepEqual(frame3, ["user:u-init", "activity:turn-1:tool-1", "user:steer-1", "activity:turn-1:pending-thinking", "turn_plan:turn-1-turn-plan"]);
+});
+
 test("EventsBridge 与 ConversationController 同步 turn/plan/updated、Claude sessionPlan 与缺省 plan 保护", async () => {
   const liveStore = storesMod.createThreadLiveStore();
   const sidebarStore = storesMod.createSidebarStore();
