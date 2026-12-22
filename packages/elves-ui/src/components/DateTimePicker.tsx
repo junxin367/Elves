@@ -408,7 +408,7 @@ const presetItemClass = cn(
   "elves-focus-ring flex min-h-8 w-full items-center rounded-[var(--radius-control,8px)] border-0 bg-transparent px-2 py-[5px]",
   "text-left text-[length:var(--control-font-size-md,13px)] leading-[1.3] text-fg whitespace-nowrap select-none cursor-pointer",
   "disabled:opacity-35 disabled:cursor-not-allowed",
-  "max-[760px]:min-h-[26px] max-[760px]:w-auto max-[760px]:border max-[760px]:border-line max-[760px]:bg-bg max-[760px]:py-0 max-[760px]:text-[length:var(--control-font-size-sm,12px)]",
+  "max-[760px]:min-h-[26px] max-[760px]:w-auto max-[760px]:border max-[760px]:border-line max-[760px]:bg-control max-[760px]:py-0 max-[760px]:text-[length:var(--control-font-size-sm,12px)]",
 );
 
 /** 用户要求（方案 C）：快捷按钮放在日历左侧（宽 118px），不显示“快捷选择”标题；无预设时自动隐藏左侧栏。 */
@@ -436,8 +436,10 @@ function DateTimePresetRail({
     <div
       data-datetime-presets="true"
       className={cn(
-        "flex w-[118px] shrink-0 flex-col gap-[3px] border-r border-line px-2 py-3",
-        "bg-[color-mix(in_srgb,var(--side)_60%,var(--bg))]",
+        // 用户要求（2026-12-22 方案 B 柔和微抬层）：基于浮层表面 --control-bg 叠加 3.2% 前景色与 9% 细分隔线，
+        // 修复深色模式下混用 --side 与 --bg 掉成黑槽（#1c1c1c vs #2a2a2a）的割裂问题，并兼容全部自定义主题色。
+        "flex w-[118px] shrink-0 flex-col gap-[3px] border-r border-[color-mix(in_srgb,var(--text)_9%,transparent)] px-2 py-3",
+        "bg-[color-mix(in_srgb,var(--text)_3.2%,var(--control-bg))]",
         "max-[760px]:w-full max-[760px]:flex-row max-[760px]:flex-wrap max-[760px]:items-center max-[760px]:gap-[6px] max-[760px]:border-r-0 max-[760px]:border-b max-[760px]:px-3 max-[760px]:py-2",
       )}
     >
@@ -682,7 +684,7 @@ function DateTimePopoverFooter({
 }) {
   if (mode === "datetime") {
     return (
-      <div className="flex items-center justify-between gap-2 border-t border-line bg-[color-mix(in_srgb,var(--side)_45%,var(--bg))] px-3 py-[10px]">
+      <div className="flex items-center justify-between gap-2 border-t border-[color-mix(in_srgb,var(--text)_9%,transparent)] bg-[color-mix(in_srgb,var(--text)_3.2%,var(--control-bg))] px-3 py-[10px]">
         <div className="inline-flex min-w-0 items-center gap-[6px]">
           <span className="inline-flex shrink-0 items-center gap-1 text-[length:var(--control-font-size-sm,12px)] font-medium text-muted whitespace-nowrap select-none">
             <ClockIcon />
@@ -726,7 +728,7 @@ function DateTimePopoverFooter({
   if (mode === "date-range") {
     const summary = formatRangeDisplay(currentStartMs, currentEndMs, placeholder);
     return (
-      <div className="flex items-center justify-between gap-[10px] border-t border-line bg-[color-mix(in_srgb,var(--side)_45%,var(--bg))] px-3 py-[10px]">
+      <div className="flex items-center justify-between gap-[10px] border-t border-[color-mix(in_srgb,var(--text)_9%,transparent)] bg-[color-mix(in_srgb,var(--text)_3.2%,var(--control-bg))] px-3 py-[10px]">
         <span title={summary} className="min-w-0 flex-1 truncate text-[length:var(--control-font-size-sm,12px)] text-muted">
           {summary}
         </span>

@@ -409,6 +409,8 @@ test("组件真源约束守卫：DateTimePicker（方案 C）与 ContextMenu（�
   assert.match(dtSource, /useOverlayZIndex/);
   assert.match(dtSource, /overlayZ\.nestedSelect/);
   assert.match(dtSource, /collisionAvoidance=\{\{\s*fallbackAxisSide:\s*"none"\s*\}\}/);
+  assert.match(dtSource, /bg-\[color-mix\(in_srgb,var\(--text\)_3\.2%,var\(--control-bg\)\)\]/);
+  assert.doesNotMatch(dtSource, /var\(--side\)_(60|45)%,var\(--bg\)/);
   assert.match(dtSource, /prevOpenRef/);
   assert.equal(/<select[\s>]/.test(dtCodeOnly), false, "时间选择禁止使用浏览器原生 <select>");
 
