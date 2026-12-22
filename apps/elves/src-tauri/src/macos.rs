@@ -1046,6 +1046,35 @@ fn target_independent_slot_state(settings: &Settings, kind: IndependentWindowKin
     }
 }
 
+fn sample_independent_slot(
+    settings: &mut Settings,
+    kind: IndependentWindowKind,
+    window: &tauri::WebviewWindow,
+) {
+    // 先读取 main window 尺寸（Copy 值）再可变借用 session_window / preview_window，消除 E0502 同时借用冲突。
+    let width = settings
+        .window
+        .width
+        .max(WindowBoundsConstraints::ELVES_CLIENT.min_width);
+    let height = settings
+        .window
+        .height
+        .max(WindowBoundsConstraints::ELVES_CLIENT.min_height);
+    let slot = match kind {
+        IndependentWindowKind::Session => settings
+            .session_window
+            .get_or_insert_with(|| WindowState::with_default_size(width, height)),
+        IndependentWindowKind::Preview => settings
+            .preview_window
+            .get_or_insert_with(|| WindowState::with_default_size(width, height)),
+    };
+    sample_native_window(
+        &MacWindowAdapter(window),
+        slot,
+        WindowBoundsConstraints::ELVES_CLIENT,
+    );
+}
+
 fn remember_window_geometry_for_label(app: &tauri::AppHandle, label: &str, persist: bool) {
     let Some(window) = app.get_webview_window(label) else {
         return;
@@ -1072,26 +1101,7 @@ fn remember_window_geometry_for_label(app: &tauri::AppHandle, label: &str, persi
                     WindowBoundsConstraints::ELVES_CLIENT,
                 );
             }
-            Some(IndependentWindowKind::Session) => {
-                let slot = settings_guard.session_window.get_or_insert_with(|| {
-                    target_independent_slot_state(&settings_guard, IndependentWindowKind::Session)
-                });
-                sample_native_window(
-                    &MacWindowAdapter(&window),
-                    slot,
-                    WindowBoundsConstraints::ELVES_CLIENT,
-                );
-            }
-            Some(IndependentWindowKind::Preview) => {
-                let slot = settings_guard.preview_window.get_or_insert_with(|| {
-                    target_independent_slot_state(&settings_guard, IndependentWindowKind::Preview)
-                });
-                sample_native_window(
-                    &MacWindowAdapter(&window),
-                    slot,
-                    WindowBoundsConstraints::ELVES_CLIENT,
-                );
-            }
+            Some(window_kind) => sample_independent_slot(&mut settings_guard, window_kind, &window),
         }
         persist.then(|| settings_guard.clone())
     };
@@ -1127,26 +1137,12 @@ fn persist_all_window_states(app: &tauri::AppHandle) {
         if let Some(label) = latest_session
             && let Some(window) = app.get_webview_window(&label)
         {
-            let slot = settings_guard.session_window.get_or_insert_with(|| {
-                target_independent_slot_state(&settings_guard, IndependentWindowKind::Session)
-            });
-            sample_native_window(
-                &MacWindowAdapter(&window),
-                slot,
-                WindowBoundsConstraints::ELVES_CLIENT,
-            );
+            sample_independent_slot(&mut settings_guard, IndependentWindowKind::Session, &window);
         }
         if let Some(label) = latest_preview
             && let Some(window) = app.get_webview_window(&label)
         {
-            let slot = settings_guard.preview_window.get_or_insert_with(|| {
-                target_independent_slot_state(&settings_guard, IndependentWindowKind::Preview)
-            });
-            sample_native_window(
-                &MacWindowAdapter(&window),
-                slot,
-                WindowBoundsConstraints::ELVES_CLIENT,
-            );
+            sample_independent_slot(&mut settings_guard, IndependentWindowKind::Preview, &window);
         }
         settings_guard.clone()
     };
