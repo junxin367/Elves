@@ -232,7 +232,8 @@ export function UserInlineSkillsStrip({
             }}
             className={cn(
               "inline-skill border-0 bg-transparent p-0 text-[length:var(--font-size,14px)] font-medium text-accent-text",
-              skill.path && onOpenFileLink ? "cursor-pointer hover:underline decoration-dashed" : "cursor-default",
+              // 用户要求（2026-12-22）：已发送消息中的 Skill 芯片去除 hover 下划线高亮，仅保留手型光标。
+              skill.path && onOpenFileLink ? "cursor-pointer" : "cursor-default",
             )}
           >
             {label}

@@ -2447,6 +2447,30 @@ test("2026-12-22 回归：编辑区与会话内容全部引用、行内芯片及
   assert.match(appSrc, /installQuoteOverflowObserver\(root\)/, "WorkspaceApp 必须挂载统一引用溢出检测器");
 });
 
+test("2026-12-22 回归：已发送会话消息中的文件、图片、引用、Skill、Mermaid 图表与文件引用链接去除 hover 高亮", () => {
+  const userLayerSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/UserMessageLayerParts.tsx"), "utf8");
+  const toolbarSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/QuoteSelectionToolbar.tsx"), "utf8");
+  const mediaSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/MediaLightbox.tsx"), "utf8");
+  const helpersSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationPaneHelpers.tsx"), "utf8");
+  const rowPartsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationMessageRowParts.tsx"), "utf8");
+  const markdownCss = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/engines/markdown/markdown.css"), "utf8");
+
+  assert.doesNotMatch(userLayerSrc, /cn\(pillClass,\s*"[^"]*hover:/, "已发送文件胶囊不得保留 hover 高亮");
+  assert.doesNotMatch(toolbarSrc, /message-quote-pill[^"]*hover:/, "已发送静态引用胶囊不得保留 hover 边框/底色高亮");
+  assert.doesNotMatch(mediaSrc, /message-image[^"]*hover:/, "已发送图片缩略图不得保留 hover 透明度变化");
+  assert.doesNotMatch(mediaSrc, /image-load-retry[^"]*hover:/, "已发送失败图片重试占位不得保留 hover 高亮");
+  assert.doesNotMatch(mediaSrc, /message-video-preview[^"]*hover:/, "已发送视频卡片不得保留 hover 高亮");
+  assert.doesNotMatch(helpersSrc, /image-view-entry[^"]*hover:/, "消息看图缩略图不得保留 hover 透明度变化");
+  assert.doesNotMatch(rowPartsSrc, /skill\.path && onOpenFileLink \? "cursor-pointer hover:/, "已发送 Skill 芯片不得保留 hover 下划线");
+  assert.doesNotMatch(markdownCss, /\.mermaid-diagram-trigger:hover/, "正文 Mermaid 图表卡片不得保留 hover 灰底");
+  assert.doesNotMatch(markdownCss, /\.message-video-preview:hover/, "正文视频卡片不得保留 hover 高亮");
+  assert.match(
+    markdownCss,
+    /\.markdown a:not\(\.message-file-reference\):not\(\.local-file-reference\):not\(\.message-file-mention\):hover/,
+    "正文文件引用链接不得继承普通外链 hover 变色",
+  );
+});
+
 test("2026-12-18 回归：上下文已压缩详情气泡与触发按钮字号样式对回 v0.1.3 基线", () => {
   const eventLineSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/TranscriptEventLine.tsx"), "utf8");
   assert.match(

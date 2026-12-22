@@ -615,7 +615,8 @@ export function MessageQuotesBar({
         // 窄屏 <=760px 使用 Tailwind v4 尾置 `!`（max-[760px]:max-w-[140px]!）覆盖未分层 workspace-app.css 的 min(100%, 140px)，保持 140px 上限并输出确定像素 maxWidth。
         const buttonClass = cn(
           isSingle ? "message-quote-line" : "message-quote-chip",
-          "message-quote-pill elves-focus-ring inline-flex min-h-[28px] max-w-[min(100%,200px)] max-[760px]:max-w-[140px]! cursor-pointer items-center gap-1.5 rounded-[8px] border border-line bg-[color-mix(in_srgb,var(--text)_4%,var(--composer-bg,var(--side)))] px-2 py-1 text-left text-[length:var(--control-font-size-sm,12px)] leading-[1.35] text-fg select-none [-webkit-user-select:none] hover:border-[color-mix(in_srgb,var(--text)_24%,var(--line))] hover:bg-[color-mix(in_srgb,var(--text)_7%,var(--composer-bg,var(--side)))]",
+          // 用户要求（2026-12-22）：已发送消息的引用胶囊去除 hover 边框与底色高亮，仅保留手型光标与键盘焦点环。
+          "message-quote-pill elves-focus-ring inline-flex min-h-[28px] max-w-[min(100%,200px)] max-[760px]:max-w-[140px]! cursor-pointer items-center gap-1.5 rounded-[8px] border border-line bg-[color-mix(in_srgb,var(--text)_4%,var(--composer-bg,var(--side)))] px-2 py-1 text-left text-[length:var(--control-font-size-sm,12px)] leading-[1.35] text-fg select-none [-webkit-user-select:none]",
         );
 
         return (

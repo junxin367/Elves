@@ -322,7 +322,8 @@ export function ImageViewGroupBlock({
                     if (!imgEl) return;
                     imageContextMenu.openForImage(event, () => buttonEl.querySelector("img") ?? imgEl, buttonEl);
                   }}
-                  className="message-image image-view-entry elves-focus-ring block h-20 w-20 flex-none cursor-pointer overflow-hidden rounded-[8px] border border-line bg-side p-0 transition-opacity hover:opacity-90 max-[760px]:h-[50px] max-[760px]:w-[50px]"
+                  // 用户要求（2026-12-22）：已发送消息中的看图缩略图去除 hover 透明度变化，仅保留手型光标与键盘焦点环。
+                  className="message-image image-view-entry elves-focus-ring block h-20 w-20 flex-none cursor-pointer overflow-hidden rounded-[8px] border border-line bg-side p-0 max-[760px]:h-[50px] max-[760px]:w-[50px]"
                 >
                   <img src={entry.url} alt={entry.alt || "已检查的图片"} loading="lazy" decoding="async" className="h-full w-full object-cover" />
                 </button>

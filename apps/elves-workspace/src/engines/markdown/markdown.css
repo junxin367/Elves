@@ -106,7 +106,7 @@
   text-underline-offset: 3px;
 }
 
-.markdown a:hover {
+.markdown a:not(.message-file-reference):not(.local-file-reference):not(.message-file-mention):hover {
   color: var(--accent-text-hover);
 }
 
@@ -334,11 +334,7 @@
   display: none;
 }
 
-@media (hover: hover) and (pointer: fine) {
-  .mermaid-diagram-trigger:hover:not(:disabled) {
-    background: var(--hover);
-  }
-}
+/* 用户要求（2026-12-22）：已发送消息中的 Mermaid 图表等媒体卡片去除 hover 灰底高亮，仅保留 zoom-in 光标与键盘焦点环。 */
 
 @media (prefers-reduced-motion: reduce) {
   .mermaid-diagram-trigger {

@@ -399,7 +399,8 @@ export function UserFileAttachmentsStrip({
               data-file-path={entry.path}
               aria-label={accessibleLabel}
               onClick={() => onOpenFileLink(entry.path)}
-              className={cn(pillClass, "cursor-pointer hover:bg-hover")}
+              // 用户要求（2026-12-22）：已发送消息的文件胶囊等去除 hover 高亮效果，仅保留手型光标与键盘焦点环。
+              className={cn(pillClass, "cursor-pointer")}
             >
               {content}
             </button>

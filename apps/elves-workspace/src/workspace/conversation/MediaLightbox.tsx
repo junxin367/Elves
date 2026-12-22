@@ -417,7 +417,8 @@ function MessageImageThumb({
         onClick={() => {
           onRetry();
         }}
-        className="attachment-placeholder image-load-retry elves-focus-ring inline-flex h-20 w-20 flex-none flex-col items-center justify-center gap-1 rounded-[8px] border border-dashed border-line bg-side px-1.5 text-[0.78571rem] text-muted cursor-pointer hover:bg-hover hover:text-fg disabled:cursor-wait disabled:opacity-60 max-[760px]:h-[50px] max-[760px]:w-[50px]"
+        // 用户要求（2026-12-22）：已发送消息的失败图片占位按钮去除 hover 高亮，仅保留手型光标与键盘焦点环。
+        className="attachment-placeholder image-load-retry elves-focus-ring inline-flex h-20 w-20 flex-none flex-col items-center justify-center gap-1 rounded-[8px] border border-dashed border-line bg-side px-1.5 text-[0.78571rem] text-muted cursor-pointer disabled:cursor-wait disabled:opacity-60 max-[760px]:h-[50px] max-[760px]:w-[50px]"
       >
         <Icon name="refresh" size={13} />
         <span className="leading-tight">重试图片</span>
@@ -436,7 +437,8 @@ function MessageImageThumb({
         onContextMenu(event, imgEl);
       }}
       className={cn(
-        "message-image elves-focus-ring relative block h-20 w-20 flex-none cursor-pointer overflow-hidden rounded-[8px] border border-line bg-side p-0 transition-opacity hover:opacity-90 max-[760px]:h-[50px] max-[760px]:w-[50px]",
+        // 用户要求（2026-12-22）：已发送消息的图片缩略图去除 hover 透明度变化，仅保留手型光标与键盘焦点环。
+        "message-image elves-focus-ring relative block h-20 w-20 flex-none cursor-pointer overflow-hidden rounded-[8px] border border-line bg-side p-0 max-[760px]:h-[50px] max-[760px]:w-[50px]",
         !loaded && "message-image-loading",
       )}
     >
