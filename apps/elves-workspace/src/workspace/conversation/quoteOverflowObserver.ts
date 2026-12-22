@@ -1,13 +1,16 @@
 /**
- * 统一引用标签水平溢出检测器（quoteOverflowObserver.ts）：
- * - 用户要求（2026-12-18 15:30）：全部 4 类引用标签（编辑器行内引用、消息正文行内引用、输入框顶部引用胶囊、
- *   已发送消息气泡顶部引用条）不再使用 "..." 省略号，改为方案 A 20px 紧凑线性右侧透明度渐隐（CSS mask-image）；
+ * 统一引用与芯片标签水平溢出检测器（quoteOverflowObserver.ts）：
+ * - 用户要求（2026-12-22）：编辑区与会话内容中的全部引用、行内芯片及附件标签（编辑器/正文行内短引用、
+ *   输入框顶部引用胶囊、已发送气泡顶部引用条、@文件/目录、Skill/目标/定时、引用预览浮层标题与路径、
+ *   纯文本降级外部芯片、已发送文件胶囊及待发送附件文件名）统一取消 "..." 省略号，
+ *   改为 12px → 35%（alpha 0.35）右侧线性透明度渐隐（CSS mask-image）；
  * - 仅当标签文本实际发生水平溢出（scrollWidth > clientWidth + 1）时写入 data-quote-overflow="true"，
  *   未溢出的短文案保持 100% 实色清晰，不发生误淡出；
- * - 挂在工作区根容器，零重复逻辑覆盖 React 组件、ProseMirror 原子节点与 Markdown HTML 渲染节点。
+ * - 挂在工作区根容器与 Portal 引用预览浮层头部，零重复逻辑覆盖 React 组件、ProseMirror 原子节点与 Markdown HTML 渲染节点。
  */
 
-export const QUOTE_FADE_LABEL_SELECTOR = ".inline-quote-label, .quote-pill-label, .message-quote-label";
+export const QUOTE_FADE_LABEL_SELECTOR =
+  ".inline-skill-name, .inline-file-name, .inline-quote-label, .quote-pill-label, .message-quote-label, .quote-preview-title, .quote-preview-path, .user-file-attachment-label, .composer-attachment-caption";
 export const QUOTE_OVERFLOW_ATTR = "data-quote-overflow";
 const OVERFLOW_TOLERANCE_PX = 1;
 

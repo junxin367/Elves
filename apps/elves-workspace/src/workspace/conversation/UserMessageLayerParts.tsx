@@ -383,9 +383,9 @@ export function UserFileAttachmentsStrip({
         const accessibleLabel = `${entry.isDir ? "文件夹" : "文件"}：${entry.name}`;
         const content = (
           <>
-            {/* 对齐 6072e9be6 conversation.css:853：已发送文件胶囊图标固定 16px。 */}
+            {/* 对齐 6072e9be6 conversation.css:853：已发送文件胶囊图标固定 16px；用户要求（2026-12-22）：取消 "..." 改为 12px → 35% 尾部渐隐。 */}
             <FileIcon path={entry.path} folder={entry.isDir} size={16} />
-            <span className="min-w-0 truncate">{entry.name}</span>
+            <span className="user-file-attachment-label min-w-0 overflow-hidden whitespace-nowrap">{entry.name}</span>
           </>
         );
         const pillClass =

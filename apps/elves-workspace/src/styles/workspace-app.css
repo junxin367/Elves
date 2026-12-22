@@ -767,31 +767,37 @@
   height: 100%;
 }
 
+/* 用户要求（2026-12-22）：编辑区与会话内容中的全部引用、行内芯片及附件标签（编辑器/正文行内短引用、
+ * 输入框顶部引用胶囊、已发送气泡引用条、@文件/目录、Skill/目标/定时、引用预览浮层标题与路径、
+ * 纯文本降级外部芯片、已发送用户气泡文件胶囊及待发送附件文件名）统一取消 "..." 省略号，
+ * 改为 12px → 35%（alpha 0.35）右侧线性透明度渐隐（CSS mask-image 兼容深浅色、悬停底色与内置背景图零接缝）；
+ * 仅在文本实际发生水平溢出（由 quoteOverflowObserver 写入 data-quote-overflow="true"）时生效，短文案保持 100% 实色清晰。 */
 .inline-skill-name,
-.inline-file-name {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-/* 用户要求（2026-12-18 15:30）：全部 4 类引用标签（编辑器行内引用、正文行内引用、输入框顶部引用胶囊、已发送气泡引用条）
- * 取消 "..." 省略号，统一采用方案 A 20px 紧凑线性右侧透明度渐隐（CSS mask-image 兼容深浅色、悬停底色与内置背景图零接缝）；
- * 仅在文本实际发生水平溢出（由 quoteOverflowObserver 写入 data-quote-overflow="true"）时应用渐隐，短文案保持 100% 实色清晰。 */
+.inline-file-name,
 .inline-quote-label,
 .quote-pill-label,
-.message-quote-label {
+.message-quote-label,
+.quote-preview-title,
+.quote-preview-path,
+.user-file-attachment-label,
+.composer-attachment-caption {
   min-width: 0;
   overflow: hidden;
   text-overflow: clip;
   white-space: nowrap;
 }
 
+.inline-skill-name[data-quote-overflow="true"],
+.inline-file-name[data-quote-overflow="true"],
 .inline-quote-label[data-quote-overflow="true"],
 .quote-pill-label[data-quote-overflow="true"],
-.message-quote-label[data-quote-overflow="true"] {
-  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 20px), transparent 100%);
-  mask-image: linear-gradient(to right, #000 calc(100% - 20px), transparent 100%);
+.message-quote-label[data-quote-overflow="true"],
+.quote-preview-title[data-quote-overflow="true"],
+.quote-preview-path[data-quote-overflow="true"],
+.user-file-attachment-label[data-quote-overflow="true"],
+.composer-attachment-caption[data-quote-overflow="true"] {
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 12px), rgba(0, 0, 0, 0.35) 100%);
+  mask-image: linear-gradient(to right, #000 calc(100% - 12px), rgba(0, 0, 0, 0.35) 100%);
 }
 
 .inline-file {

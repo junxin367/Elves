@@ -633,7 +633,7 @@ export function MessageQuotesBar({
           >
             {/* 对齐 6072e9be6 conversation.css:1686：已发送静态引用胶囊图标固定 14px。 */}
             <Icon name={iconMeta.name} size={14} className={cn("message-quote-icon shrink-0", iconMeta.colorClass)} />
-            {/* 用户要求（2026-12-18 15:30）：已发送静态引用胶囊取消 "..." 省略号，统一复用 .message-quote-label 20px 右侧透明度渐隐（短文案实色）。 */}
+            {/* 用户要求（2026-12-22）：已发送静态引用胶囊取消 "..." 省略号，统一复用 .message-quote-label 12px → 35% 右侧透明度渐隐（短文案实色）。 */}
             <span className={cn("message-quote-label min-w-0 overflow-hidden whitespace-nowrap font-medium text-fg", isMono && "is-mono font-mono")}>
               {displayText}
             </span>

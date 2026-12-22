@@ -2362,9 +2362,9 @@ test("WSL 实例项目路径显示发行版前缀与 Claude 历史终态同步�
   assert.equal(reqReceiptStore.getState().owners[MAIN_RECEIPT_OWNER_KEY]?.questions.length, 1);
 });
 
-test("2026-12-18 回归：全部 4 类引用标签取消 ... 省略改为 20px 右侧透明度渐隐，短文案保持实色不渐隐", async () => {
+test("2026-12-22 回归：编辑区与会话内容全部引用、行内芯片及附件标签取消 ... 省略改为 12px → 35% 右侧透明度渐隐，短文案保持实色不渐隐", async () => {
   const quoteOverflowMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/quoteOverflowObserver.ts");
-  const { syncQuoteLabelOverflow, syncQuoteOverflowInRoot, QUOTE_OVERFLOW_ATTR } = quoteOverflowMod;
+  const { syncQuoteLabelOverflow, syncQuoteOverflowInRoot, QUOTE_OVERFLOW_ATTR, QUOTE_FADE_LABEL_SELECTOR } = quoteOverflowMod;
 
   // 1) 行为验证：仅当 scrollWidth > clientWidth + 1 时置 data-quote-overflow="true"，短文案移除属性保持实色
   const makeLabel = (clientWidth, scrollWidth) => {
@@ -2376,7 +2376,6 @@ test("2026-12-18 回归：全部 4 类引用标签取消 ... 省略改为 20px �
       hasAttribute: k => attrs.has(k),
       setAttribute: (k, v) => {
         attrs.set(k, String(v));
-        if (k === "class") el.className = String(v);
       },
       removeAttribute: k => attrs.delete(k),
     };
@@ -2398,9 +2397,21 @@ test("2026-12-18 回归：全部 4 类引用标签取消 ... 省略改为 20px �
   assert.equal(syncQuoteLabelOverflow(longEl), false);
   assert.equal(longEl.hasAttribute(QUOTE_OVERFLOW_ATTR), false, "恢复未溢出状态时必须移除 data-quote-overflow");
 
-  // 2) PostCSS 样式核对：4 类引用标签均用 text-overflow: clip + 仅溢出时 20px 紧凑线性渐隐（无 ellipsis）
+  // 2) PostCSS 样式核对：全部 9 类引用/芯片/附件标签均用 text-overflow: clip + 仅溢出时 12px → 35% 右侧线性渐隐（无 ellipsis）
+  const fadeSelectors = [
+    ".inline-skill-name",
+    ".inline-file-name",
+    ".inline-quote-label",
+    ".quote-pill-label",
+    ".message-quote-label",
+    ".quote-preview-title",
+    ".quote-preview-path",
+    ".user-file-attachment-label",
+    ".composer-attachment-caption",
+  ];
   const appSheet = loadUiStylesheet("app-workspace");
-  for (const sel of [".inline-quote-label", ".quote-pill-label", ".message-quote-label"]) {
+  for (const sel of fadeSelectors) {
+    assert.ok(QUOTE_FADE_LABEL_SELECTOR.includes(sel), `quoteOverflowObserver 选择器须包含 ${sel}`);
     const baseDecls = appSheet.getDeclarationEntries(sel);
     assert.ok(
       baseDecls.some(d => d.prop === "text-overflow" && d.value === "clip"),
@@ -2413,19 +2424,26 @@ test("2026-12-18 回归：全部 4 类引用标签取消 ... 省略改为 20px �
     );
     const fadeDecls = appSheet.getDeclarationEntries(`${sel}[data-quote-overflow="true"]`);
     assert.ok(
-      fadeDecls.some(d => d.prop === "mask-image" && d.value.includes("calc(100% - 20px)") && d.value.includes("transparent 100%")),
-      `${sel}[data-quote-overflow="true"] 必须应用方案 A 20px 右侧线性透明度渐隐`,
+      fadeDecls.some(d => d.prop === "mask-image" && d.value.includes("calc(100% - 12px)") && d.value.includes("rgba(0, 0, 0, 0.35) 100%")),
+      `${sel}[data-quote-overflow="true"] 必须应用 12px → 35% 右侧线性透明度渐隐`,
     );
   }
 
-  // 3) 组件接入核对：ComposerChipsBar / ConversationPane / QuoteSelectionToolbar 移除 truncate 且 WorkspaceApp 挂载 observer
+  // 3) 组件接入核对：全部涉及组件移除 truncate 且 WorkspaceApp / Portal 预览浮层头部均挂载 observer
   const chipsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ComposerChipsBar.tsx"), "utf8");
   const staticQuotesBarSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/StaticUserQuotesBar.tsx"), "utf8");
   const toolbarSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/QuoteSelectionToolbar.tsx"), "utf8");
+  const userLayerSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/UserMessageLayerParts.tsx"), "utf8");
+  const attachmentsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ComposerAttachmentsBar.tsx"), "utf8");
   const appSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceApp.tsx"), "utf8");
   assert.doesNotMatch(chipsSrc, /quote-pill-label[^"]*truncate/, "顶部引用胶囊 .quote-pill-label 严禁继续挂 truncate");
+  assert.doesNotMatch(chipsSrc, /quote-preview-(?:title|path)[^"]*truncate/, "引用预览浮层标题与路径严禁继续挂 truncate");
+  assert.doesNotMatch(chipsSrc, /truncate/, "ComposerChipsBar 所有引用与降级芯片严禁继续挂 truncate");
   assert.doesNotMatch(staticQuotesBarSrc, /message-quote-label[^"]*truncate/, "已发送气泡引用条 .message-quote-label 严禁继续挂 truncate");
   assert.match(toolbarSrc, /message-quote-label min-w-0 overflow-hidden whitespace-nowrap/, "MessageQuotesBar 须统一使用 .message-quote-label 透明度渐隐");
+  assert.match(userLayerSrc, /user-file-attachment-label min-w-0 overflow-hidden whitespace-nowrap/, "已发送文件胶囊须统一使用尾部渐隐");
+  assert.match(attachmentsSrc, /composer-attachment-caption block w-full overflow-hidden whitespace-nowrap/, "待发送附件标题须统一使用尾部渐隐");
+  assert.match(chipsSrc, /installQuoteOverflowObserver\(previewHeaderEl\)/, "Portal 引用预览浮层头部须独立挂载 quoteOverflowObserver");
   assert.match(appSrc, /installQuoteOverflowObserver\(root\)/, "WorkspaceApp 必须挂载统一引用溢出检测器");
 });
 

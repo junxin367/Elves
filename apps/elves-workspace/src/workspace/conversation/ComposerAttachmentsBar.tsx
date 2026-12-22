@@ -498,9 +498,10 @@ export function ComposerAttachmentsBar({
 
                 {isLocal ? (
                   <ComposerHoverTooltip content={att.path || att.name} className="mt-1 block w-20 max-[760px]:w-10">
+                    {/* 用户要求（2026-12-22）：待发送附件标题取消 "..." 省略号，改为 12px → 35% 尾部渐隐。 */}
                     <figcaption
                       title={att.path || att.name}
-                      className="block w-full truncate text-center text-[0.71429rem] leading-[16px] text-muted select-none"
+                      className="composer-attachment-caption block w-full overflow-hidden whitespace-nowrap text-center text-[0.71429rem] leading-[16px] text-muted select-none"
                     >
                       {att.name}
                     </figcaption>

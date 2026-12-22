@@ -5,6 +5,7 @@ import { ComposerHoverTooltip } from "./ComposerToolbarMenus";
 import { resolveQuoteIconMeta } from "./UserMessageLayerParts";
 import { quoteDisplayLabel } from "./composerFileMentions";
 import type { FileMentionChip, InlineQuoteChip, SkillChip, TopQuoteCard } from "./conversationCoreModel";
+import { installQuoteOverflowObserver } from "./quoteOverflowObserver";
 
 /**
  * 按 6072e9be6 恢复（LP-0655）：旧位置 assets/harness/features/quotes/render.js:513-524。
@@ -111,6 +112,7 @@ function TopQuotePill({
   readonly onRemoveQuote?: (quoteId: string) => void;
 }) {
   const [open, setOpen] = useState(false);
+  const [previewHeaderEl, setPreviewHeaderEl] = useState<HTMLDivElement | null>(null);
 
   // 按 6072e9be6 恢复（LP-0655）：旧位置 assets/harness/features/quotes/render.js:486-489；
   // 进入禁用态或触发清空引用时立即关闭当前容器内已打开的引用预览浮层，不误关另一容器预览。
@@ -123,6 +125,13 @@ function TopQuotePill({
   }, [closePreviewSignal]);
 
   const effectiveOpen = !disabled && open;
+
+  // PopoverContent 经 Base UI Portal 挂在 document.body，不在 WorkspaceApp 根观测器子树内；
+  // 展开时独立挂载同一 quoteOverflowObserver，确保标题与路径超宽时同步应用 12px → 35% 右侧渐隐。
+  useEffect(() => {
+    if (!effectiveOpen || !previewHeaderEl) return undefined;
+    return installQuoteOverflowObserver(previewHeaderEl);
+  }, [effectiveOpen, previewHeaderEl]);
   const label = quoteDisplayLabel(quote);
   const isMono = Boolean(quote.sourcePath || quote.kind === "code");
   const { name: iconName, colorClass: iconTone } = resolveQuoteIconMeta(quote);
@@ -173,7 +182,7 @@ function TopQuotePill({
                 className="min-w-0 max-w-full flex-[0_1_auto] items-center gap-1.5"
               >
                 <Icon name={iconName} size={14} className={cn("quote-pill-icon shrink-0", iconTone)} />
-                {/* 用户要求（2026-12-18 15:30）：引用标签取消 "..." 省略号，改为 .quote-pill-label 20px 右侧透明度渐隐（溢出时生效，不淡化右侧 × 按钮）。 */}
+                {/* 用户要求（2026-12-22）：引用标签取消 "..." 省略号，统一改为 12px → 35% 右侧透明度渐隐（溢出时生效，不淡化右侧 × 按钮）。 */}
                 <span className={cn("quote-pill-label min-w-0 flex-[0_1_auto] overflow-hidden whitespace-nowrap font-medium", isMono && "is-mono font-mono")}>
                   {label}
                 </span>
@@ -217,13 +226,21 @@ function TopQuotePill({
         data-role="quote-preview-popover"
         className="quote-preview-popover w-[min(420px,calc(100vw-16px))] overflow-hidden rounded-[12px] border border-line bg-control p-0 text-fg shadow-[0_12px_32px_rgba(0,0,0,0.18)]"
       >
-        <div className="quote-preview-header flex items-center justify-between gap-2 border-b border-menu-divider bg-[color-mix(in_srgb,var(--text)_3%,var(--control-bg,var(--side)))] px-3 py-2.5">
+        <div
+          ref={setPreviewHeaderEl}
+          className="quote-preview-header flex items-center justify-between gap-2 border-b border-menu-divider bg-[color-mix(in_srgb,var(--text)_3%,var(--control-bg,var(--side)))] px-3 py-2.5"
+        >
           <div className="quote-preview-title-wrap flex min-w-0 flex-1 items-center gap-1.5">
             <Icon name={iconName} size={14} className={cn("quote-preview-icon shrink-0", iconTone)} />
             <div className="flex min-w-0 flex-1 flex-col">
-              <span className="quote-preview-title truncate text-[length:var(--control-font-size-sm,12px)] font-semibold text-fg">{quote.title || label}</span>
+              {/* 用户要求（2026-12-22）：取消 "..." 省略号，改为 12px → 35% 右侧透明度渐隐。 */}
+              <span className="quote-preview-title overflow-hidden whitespace-nowrap text-[length:var(--control-font-size-sm,12px)] font-semibold text-fg">
+                {quote.title || label}
+              </span>
               {subPathText ? (
-                <span className="quote-preview-path truncate font-mono text-[length:var(--menu-description-font-size,11px)] text-muted">{subPathText}</span>
+                <span className="quote-preview-path overflow-hidden whitespace-nowrap font-mono text-[length:var(--menu-description-font-size,11px)] text-muted">
+                  {subPathText}
+                </span>
               ) : null}
             </div>
           </div>
@@ -414,7 +431,7 @@ function InlineQuotePreviewChip({
       >
         <PopoverTrigger className="elves-focus-ring flex min-w-0 cursor-pointer items-center gap-1 border-0 bg-transparent p-0 text-left text-inherit">
           <Icon name={quote.kind === "code" ? "terminal" : "quote"} size={11} className="shrink-0 text-muted" />
-          <span className={cn("truncate", quote.kind === "code" && "font-mono")}>{quote.text}</span>
+          <span className={cn("inline-quote-label min-w-0 overflow-hidden whitespace-nowrap", quote.kind === "code" && "font-mono")}>{quote.text}</span>
         </PopoverTrigger>
         {onRemoveInlineQuote ? (
           <button
@@ -564,7 +581,7 @@ export function ComposerChipsBar({
                   )}
                 >
                   <Icon name={item.isDir ? "folderClosed" : "file"} size={12} className="text-info" />
-                  <span className="truncate">{item.isDir ? `${baseName}/` : baseName}</span>
+                  <span className="inline-file-name min-w-0 overflow-hidden whitespace-nowrap">{item.isDir ? `${baseName}/` : baseName}</span>
                   {onRemoveFileMention ? (
                     <button
                       type="button"
@@ -597,7 +614,7 @@ export function ComposerChipsBar({
                   )}
                 >
                   <Icon name="sparkles" size={12} className="text-accent-text" />
-                  <span className="truncate">{label}</span>
+                  <span className="inline-skill-name min-w-0 overflow-hidden whitespace-nowrap">{label}</span>
                   {onRemoveSkill ? (
                     <button
                       type="button"
