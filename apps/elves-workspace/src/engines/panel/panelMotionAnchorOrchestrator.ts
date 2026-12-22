@@ -11,7 +11,12 @@
  */
 
 import type { ScrollAnchorController } from "../virtual/scrollAnchor";
-import { createOffscreenFreezeController, resolveMainTranscriptElements } from "./offscreenFreeze";
+import {
+  createOffscreenFreezeController,
+  getTranscriptScrollAnchorController,
+  resolveActiveReaderTranscriptElements,
+  resolveMainTranscriptElements,
+} from "./offscreenFreeze";
 
 export interface PanelMotionAnchorOrchestratorRefs {
   readonly workspaceStageRef: { readonly current: HTMLDivElement | null };
@@ -26,10 +31,11 @@ export interface PanelMotionAnchorOrchestrator {
   readonly dispose: () => void;
 }
 
-export function createPanelMotionAnchorOrchestrator(refs: PanelMotionAnchorOrchestratorRefs): PanelMotionAnchorOrchestrator {
+function createPaneMotionSlot() {
   const offscreenFreeze = createOffscreenFreezeController();
   let removeUserScrollListeners: (() => void) | null = null;
   let activeMotionHandle: ScrollAnchorController["layoutMotion"] = null;
+  let activeController: ScrollAnchorController | null = null;
 
   const detachUserScrollListeners = () => {
     if (removeUserScrollListeners) {
@@ -39,11 +45,10 @@ export function createPanelMotionAnchorOrchestrator(refs: PanelMotionAnchorOrche
   };
 
   return {
-    onLockAnchor: (token: number) => {
+    lock(anchorController: ScrollAnchorController | null, scrollEl: HTMLElement | null, listEl: HTMLElement | null) {
       detachUserScrollListeners();
-      const anchorController = refs.conversationScrollAnchorRef.current;
+      activeController = anchorController;
       const layoutMotion = anchorController?.layoutMotion ?? null;
-      const { scrollEl, listEl } = resolveMainTranscriptElements(refs.workspaceStageRef.current);
       activeMotionHandle = layoutMotion;
 
       if (scrollEl) {
@@ -55,33 +60,58 @@ export function createPanelMotionAnchorOrchestrator(refs: PanelMotionAnchorOrche
           activeMotionHandle?.cancelLayoutMotion();
           detachUserScrollListeners();
         };
-        scrollEl.addEventListener("wheel", invalidateByUser, { passive: true });
-        scrollEl.addEventListener("pointerdown", invalidateByUser, { passive: true });
-        removeUserScrollListeners = () => {
-          scrollEl.removeEventListener("wheel", invalidateByUser);
-          scrollEl.removeEventListener("pointerdown", invalidateByUser);
-        };
+        if (typeof scrollEl.addEventListener === "function") {
+          scrollEl.addEventListener("wheel", invalidateByUser, { passive: true });
+          scrollEl.addEventListener("pointerdown", invalidateByUser, { passive: true });
+          removeUserScrollListeners = () => {
+            scrollEl.removeEventListener("wheel", invalidateByUser);
+            scrollEl.removeEventListener("pointerdown", invalidateByUser);
+          };
+        }
       } else {
         offscreenFreeze.unfreeze();
       }
 
       anchorController?.markProgrammaticScroll();
+    },
+    unlock(fallbackController?: ScrollAnchorController | null) {
+      detachUserScrollListeners();
+      offscreenFreeze.unfreeze();
+      const layoutMotion = (fallbackController ?? activeController)?.layoutMotion ?? activeMotionHandle;
+      layoutMotion?.endLayoutMotion();
+      activeMotionHandle = null;
+      activeController = null;
+    },
+  };
+}
+
+export function createPanelMotionAnchorOrchestrator(refs: PanelMotionAnchorOrchestratorRefs): PanelMotionAnchorOrchestrator {
+  const mainSlot = createPaneMotionSlot();
+  const readerSlot = createPaneMotionSlot();
+
+  return {
+    onLockAnchor: (token: number) => {
+      const stageRoot = refs.workspaceStageRef.current;
+      const mainEls = resolveMainTranscriptElements(stageRoot);
+      mainSlot.lock(refs.conversationScrollAnchorRef.current, mainEls.scrollEl, mainEls.listEl);
+
+      const readerEls = resolveActiveReaderTranscriptElements(stageRoot);
+      if (readerEls.scrollEl && readerEls.scrollEl !== mainEls.scrollEl && readerEls.scrollEl.clientHeight > 0) {
+        readerSlot.lock(getTranscriptScrollAnchorController(readerEls.scrollEl), readerEls.scrollEl, readerEls.listEl);
+      } else {
+        readerSlot.unlock();
+      }
+
       refs.readerLockAnchorRef?.current?.(token);
     },
     onUnlockAnchor: (lastToken: number) => {
-      detachUserScrollListeners();
-      offscreenFreeze.unfreeze();
-      const layoutMotion = refs.conversationScrollAnchorRef.current?.layoutMotion ?? activeMotionHandle;
-      layoutMotion?.endLayoutMotion();
-      activeMotionHandle = null;
+      mainSlot.unlock(refs.conversationScrollAnchorRef.current);
+      readerSlot.unlock();
       refs.readerUnlockAnchorRef?.current?.(lastToken);
     },
     dispose: () => {
-      detachUserScrollListeners();
-      offscreenFreeze.unfreeze();
-      const layoutMotion = refs.conversationScrollAnchorRef.current?.layoutMotion ?? activeMotionHandle;
-      layoutMotion?.endLayoutMotion();
-      activeMotionHandle = null;
+      mainSlot.unlock(refs.conversationScrollAnchorRef.current);
+      readerSlot.unlock();
     },
   };
 }

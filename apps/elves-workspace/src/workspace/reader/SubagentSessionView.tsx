@@ -178,6 +178,13 @@ export function SubagentSessionView({
     setErrorCode(null);
   }, [threadId]);
 
+  const rawThread = threadSlice?.thread as Record<string, unknown> | undefined;
+  const backend = useMemo<ConversationBackend>(() => {
+    const rawKind = readNonEmptyString(rawThread?.backend) ?? readNonEmptyString(rawThread?.sessionType);
+    return rawKind ? inferConversationBackend(rawKind) : fallbackBackend;
+  }, [fallbackBackend, rawThread?.backend, rawThread?.sessionType]);
+  const instanceId = readNonEmptyString(rawThread?.instanceId) ?? fallbackInstanceId;
+
   // 为当前只读子智能体标签实例化独立 paneKind="subagent" 的 ConversationController：
   // 独立维护 bindingEpoch / activeReads，绝不与主会话抢占读槽位、不触发主会话 stale 丢弃，也不改动主会话选中态。
   const subagentController = useMemo(
@@ -196,9 +203,16 @@ export function SubagentSessionView({
         paneKind: "subagent",
         paneId: `subagent-pane-${threadId || tab.id}`,
         initialThreadId: threadId || null,
+        backend,
+        instanceId,
       }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- backend/instanceId 变更经 syncPaneBackend 原地同步
     [tab.id, threadId, transport],
   );
+
+  useEffect(() => {
+    subagentController.syncPaneBackend(backend, instanceId);
+  }, [backend, instanceId, subagentController]);
 
   useEffect(() => {
     return () => {
@@ -299,13 +313,6 @@ export function SubagentSessionView({
     });
   }, [threadId, transportConnected, visible]);
 
-  const rawThread = threadSlice?.thread as Record<string, unknown> | undefined;
-  const backend = useMemo<ConversationBackend>(() => {
-    const rawKind = readNonEmptyString(rawThread?.backend) ?? readNonEmptyString(rawThread?.sessionType);
-    return rawKind ? inferConversationBackend(rawKind) : fallbackBackend;
-  }, [fallbackBackend, rawThread?.backend, rawThread?.sessionType]);
-
-  const instanceId = readNonEmptyString(rawThread?.instanceId) ?? fallbackInstanceId;
   const instanceDisplayName = readNonEmptyString(rawThread?.instanceName) ?? fallbackInstanceLabel;
   const selectedModelId = readNonEmptyString(rawThread?.model) ?? fallbackModelId;
   const reasoningEffort = readNonEmptyString(rawThread?.reasoningEffort) ?? fallbackReasoningEffort;
@@ -335,6 +342,11 @@ export function SubagentSessionView({
     <ConversationPane
       pane={pane}
       items={items}
+      windowMode={threadSlice?.windowMode ?? "live_tail"}
+      onReturnToLatest={() => void subagentController.returnToLiveTail(threadId)}
+      hasOlderItems={threadSlice?.hasOlder === true}
+      onAtTopLoadOlder={() => (threadId ? subagentController.loadOlderHistory(threadId).then(() => undefined) : undefined)}
+      onLoadOlderTurnItems={(turnId, cursor) => (threadId ? subagentController.loadOlderTurnItems(threadId, turnId, cursor).then(() => undefined) : undefined)}
       confirmedRunning={isRunning}
       isStreaming={isRunning}
       historyLoading={loading && items.length === 0}

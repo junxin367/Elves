@@ -1,5 +1,5 @@
 import { Button, ConfirmDialog, ContainerDialog, Input, MobileScreen, Spinner, copyText as copyTextToClipboard } from "@elves/ui";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { remoteChannelRoutes } from "../../../../assets/harness/channels.js";
 import { buildComposerGuardSnapshot, evaluateComposerGuards, resolveInstanceEnabledFlag } from "../../../../assets/harness/core/action-guards.js";
 import { openAndroidBrowser } from "../../../../assets/harness/platform.js";
@@ -3405,7 +3405,11 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     draftRebindSeq,
   });
 
-  useEffect(() => useReaderStore.getState().setActiveSessionScope(activeScopeKey), [activeScopeKey]);
+  useLayoutEffect(() => {
+    if (useReaderStore.getState().activeScopeKey !== activeScopeKey) {
+      useReaderStore.getState().setActiveSessionScope(activeScopeKey);
+    }
+  }, [activeScopeKey]);
 
   // 按 6072e9be6 恢复（LP-0733）：旧位置 assets/harness/features/sidebar/filters.js:12-32,47-82；
   // 从当前授权 scope 的共享设置派生侧栏实例筛选，并支持旧版单选类型字符串迁移。

@@ -462,6 +462,8 @@ export interface ConversationControllerOptions extends BaseRuntimeControllerOpti
   readonly paneId?: string;
   readonly paneKind?: ConversationPaneKind;
   readonly initialThreadId?: string | null;
+  readonly backend?: ConversationBackend;
+  readonly instanceId?: string;
   readonly capabilityOverrides?: Partial<ConversationPaneIdentity["capabilities"]>;
   readonly storage?: SimpleStorageLike | null;
   readonly draftBacking?: DraftPersistenceBacking | null;
@@ -1493,6 +1495,8 @@ class ConversationControllerRuntime {
       paneId,
       paneKind: this.paneKind,
       threadId: options.initialThreadId ?? null,
+      backend: options.backend,
+      instanceId: options.instanceId,
       capabilityOverrides: options.capabilityOverrides,
     });
     this.lifecycleState = createSessionLifecycleState({
@@ -2135,9 +2139,19 @@ class ConversationControllerRuntime {
     return this.paneKind === "main" ? (this.deps.sessionStore.getState().selectedThreadId ?? this.paneIdentity.threadId) : this.paneIdentity.threadId;
   }
 
+  syncPaneBackend = (backend?: ConversationBackend, instanceId?: string): void => {
+    const nextBackend = backend ?? this.paneIdentity.backend;
+    const nextInstanceId = instanceId !== undefined ? instanceId.trim() : this.paneIdentity.instanceId;
+    if (this.paneIdentity.backend === nextBackend && this.paneIdentity.instanceId === nextInstanceId) return;
+    this.paneIdentity = rebindConversationPane(this.paneIdentity, this.paneIdentity.threadId, {
+      backend: nextBackend,
+      instanceId: nextInstanceId,
+    });
+  };
+
   private latestHistoryBody(threadId: string): Record<string, unknown> {
     const b = this.paneIdentity.backend;
-    const isLight = b === "claude" || b === "antigravity" || /^(?:claude|antigravity|agy):/.test(threadId);
+    const isLight = b === "claude" || b === "antigravity" || /^(?:claude|antigravity|agy)[:_-]/i.test(threadId);
     return { threadId, cursor: null, ...(isLight ? { limit: 4 } : {}) };
   }
 

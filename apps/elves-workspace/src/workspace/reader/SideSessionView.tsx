@@ -142,6 +142,8 @@ function useSideSessionRuntime(params: {
         paneKind: "side",
         paneId,
         initialThreadId: threadId || null,
+        backend: meta.backend,
+        instanceId: meta.instanceId,
         // 按 6072e9be6 恢复（LP-0552）：向侧边控制器透传真实 ephemeral 标记，持久侧边 410 进入 missing_error 占位态而非 SIDE_EXPIRED。
         ephemeral: isEphemeral,
         capabilityOverrides: { readOnly: isReadOnly },
@@ -150,8 +152,13 @@ function useSideSessionRuntime(params: {
         isBackendOnline: () => paneOnlineRef.current,
         onThreadRead: tid => onSyncSideStateRef.current?.(tid, { unread: false, hasUnreadTurn: false }, "pane", scopeKeyRef.current),
       }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- backend/instanceId 异步更新由下方 syncPaneBackend 无损同步，避免重建控制器中断在途请求
     [authState.readOnly, isReadOnly, paneId, threadId, transport],
   );
+
+  useEffect(() => {
+    sideController.syncPaneBackend(meta.backend, meta.instanceId);
+  }, [meta.backend, meta.instanceId, sideController]);
 
   useEffect(() => () => sideController.dispose(), [sideController]);
 

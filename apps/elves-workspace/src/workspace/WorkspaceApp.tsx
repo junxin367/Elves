@@ -1051,15 +1051,22 @@ export function WorkspaceApp({
 
   const leftPushSnap = pushState.left;
   const rightPushSnap = pushState.right;
+  const syncedReaderScopeRef = useRef<string | null>(activeScopeKey);
+  useLayoutEffect(() => {
+    syncedReaderScopeRef.current = activeScopeKey;
+  }, [activeScopeKey]);
+  const isReaderScopeSwitching = syncedReaderScopeRef.current !== activeScopeKey;
+
   const isLeftVisuallyCollapsed =
     navigation.isSessionWindow === true ? true : isDesktopGrid ? (leftPushSnap.isPreparing ? leftPushSnap.open : !leftPushSnap.open) : false;
   const isLeftEntering = isDesktopGrid && !navigation.isSessionWindow && leftPushSnap.phase === "entering";
   const isLeftClosing = isDesktopGrid && !navigation.isSessionWindow && leftPushSnap.phase === "closing";
 
-  const isRightEntering = isDesktopReaderMode && rightPushSnap.phase === "entering";
-  const isRightClosingActive = isDesktopReaderMode && rightPushSnap.phase === "closing" && !rightPushSnap.isPreparing;
-  const isRightVisuallyOpen = isDesktopReaderMode && (rightPushSnap.isPreparing ? !rightPushSnap.open : rightPushSnap.open);
-  const isDesktopReaderTransitioning = isDesktopReaderMode && rightPushSnap.isTransitioning;
+  const isRightEntering = isDesktopReaderMode && !isReaderScopeSwitching && rightPushSnap.phase === "entering";
+  const isRightClosingActive = isDesktopReaderMode && !isReaderScopeSwitching && rightPushSnap.phase === "closing" && !rightPushSnap.isPreparing;
+  const isRightVisuallyOpen =
+    isDesktopReaderMode && (isReaderScopeSwitching ? readerOpen : rightPushSnap.isPreparing ? !rightPushSnap.open : rightPushSnap.open);
+  const isDesktopReaderTransitioning = isDesktopReaderMode && !isReaderScopeSwitching && rightPushSnap.isTransitioning;
 
   // T-08 + OPT-025 + 按 v0.1.3 基线还原（UIP-0038 / UIP-0105 / session-tools.js:521）：界面上永远只留唯一一个阅读器显隐开关；
   // 静态打开归属右侧阅读器工具栏、静态关闭归属主会话顶栏（含无项目新建会话页 `new:`）、推栏过渡期间由工作区右上角固定钉住零漂移；移动端保持隐藏。

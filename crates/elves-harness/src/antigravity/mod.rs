@@ -1396,7 +1396,11 @@ impl Antigravity {
                         &conversation.superseded_native_ids,
                     );
                 if !blocked_by_deletion {
-                    side.closed = true;
+                    // 用户要求（2026-12-22）：Debug 并存版用于读取正式版快照验收临时侧边会话，
+                    // 冷启时不将其标为 closed 隐藏，仅置 expired 只读态并清空队列，避免误触发写盘或续租。
+                    if !crate::paths::is_debug_edition() {
+                        side.closed = true;
+                    }
                     side.expired = true;
                     conversation.unread = false;
                     conversation.remote_queue = queue::AntigravityQueue::default();
@@ -1635,6 +1639,10 @@ impl Antigravity {
     /// 就稍后本地复查；可以更新的，先关闭该实例的额度监控（它会一直挡着更新）再执行 `agy update`。
     #[cfg(not(test))]
     async fn run_update_pass(self: &Arc<Self>) -> Duration {
+        // Debug 并存版跳过后台 agy 自动更新，避免升级共享 CLI 并清空从正式版同步的 supports_native_side 能力标记。
+        if crate::paths::is_debug_edition() {
+            return agy_update::clamp_wait(None);
+        }
         let Some(controller) = self.controller.get().and_then(Weak::upgrade) else {
             return agy_update::clamp_wait(None);
         };

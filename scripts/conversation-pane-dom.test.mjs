@@ -29,7 +29,7 @@ const UI_SRC_ROOT = path.join(REPO_ROOT, "packages", "elves-ui", "src");
 const VIRTUAL_ENTRY_ID = "\0virtual:conversation-pane-dom-entry.tsx";
 const VIRTUAL_ENTRY_CODE = `
 import "@/styles/workspace-app.css";
-import React, { useCallback, useMemo, useRef, useState } from "react";
+import React, { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Button, DateTimePicker, TooltipProvider } from "@elves/ui";
 import { createComposerCatalogController } from "@/workspace/runtime/composerCatalogController";
@@ -84,6 +84,8 @@ import { MarkdownView } from "@/engines/markdown";
 import * as GoalStatusMod from "@/protocol/goal/status";
 import * as GoalStateMod from "@/protocol/goal/state";
 import { SESSION_STORE_SYNCING_ERROR_CODE } from "@/protocol/core/store";
+import { VirtualizedTranscript, createTranscriptScrollSnapshotStore } from "@/engines/virtual/VirtualizedTranscript";
+import { createPanelPushController } from "@/engines/panel/panelPushController";
 
 const TINY_PNG =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=";
@@ -3193,6 +3195,198 @@ function SceneLpkP0DomCatalog01() {
   );
 }
 
+function SceneAbaCrossWidthRace() {
+  const [threadId, setThreadId] = useState<"A" | "B">("A");
+  const [streamSeqA, setStreamSeqA] = useState(0);
+  const [olderCountA, setOlderCountA] = useState(0);
+  const [isRunningA, setIsRunningA] = useState(true);
+  const snapshotStore = useMemo(() => createTranscriptScrollSnapshotStore(), []);
+  const readerStore = useMemo(() => createReaderStore(), []);
+  const pushController = useMemo(() => createPanelPushController({ open: true, width: 520 }), []);
+  const committedScopeRef = useRef<string>("A");
+  useLayoutEffect(() => {
+    committedScopeRef.current = threadId;
+    if (readerStore.getState().activeScopeKey !== threadId) {
+      readerStore.getState().setActiveSessionScope(threadId);
+    }
+  }, [readerStore, threadId]);
+
+  useLayoutEffect(() => {
+    readerStore.getState().openTab({ kind: "side", threadId: "side-a", title: "侧边A" }, "A");
+    readerStore.getState().setPanelOpen(true, "A");
+    readerStore.getState().setPanelOpen(false, "B");
+  }, [readerStore]);
+
+  const itemsA = useMemo(() => {
+    const older = Array.from({ length: olderCountA }, (_, i) => ({
+      id: \`older-\${olderCountA - i}\`,
+      turnId: \`turn-older-\${olderCountA - i}\`,
+      height: 110,
+      text: \`历史旧轮次 \${olderCountA - i}：顶部 prepend 稳定性核验段落\`,
+    }));
+    const base = Array.from({ length: 18 }, (_, i) => ({
+      id: \`msg-\${i % 4}\`,
+      turnId: \`turn-a-\${i}\`,
+      height: i % 3 === 0 ? 180 : 120,
+      text: \`会话A 轮次 \${i}：跨列宽与同名 rowId 稳定性核验正文 \${"甲乙丙丁戊".repeat(8)}\`,
+    }));
+    const tail = {
+      id: "stream-tail",
+      turnId: "turn-a-live",
+      streaming: isRunningA,
+      height: 120 + streamSeqA * 22,
+      text: Array.from({ length: 2 + streamSeqA }, (_, idx) => \`流式增量第 \${idx + 1} 行：验证切离瞬间零丢贴底\`).join("\\n"),
+    };
+    return [...older, ...base, tail];
+  }, [isRunningA, olderCountA, streamSeqA]);
+
+  const itemsB = useMemo(
+    () =>
+      Array.from({ length: 14 }, (_, i) => ({
+        id: \`b-msg-\${i}\`,
+        turnId: \`turn-b-\${i}\`,
+        height: 130,
+        text: \`宽屏无右栏会话B 第 \${i} 行\`,
+      })),
+    [],
+  );
+
+  React.useEffect(() => {
+    (window as any).__abaRace = {
+      switchTo: (next: "A" | "B") => setThreadId(next),
+      pushStream: (delta = 1) => setStreamSeqA(prev => prev + delta),
+      prependOlder: (count = 8) => setOlderCountA(prev => prev + count),
+      setRunning: (active: boolean) => setIsRunningA(active),
+      getReaderOpen: () => readerStore.getState().sessions[threadId]?.open === true,
+      getActiveThread: () => threadId,
+    };
+    return () => {
+      delete (window as any).__abaRace;
+    };
+  }, [readerStore, threadId]);
+
+  const isSwitchingScope = committedScopeRef.current !== threadId;
+  const openTarget = threadId === "A";
+  const rightOpenVisual = isSwitchingScope ? openTarget : openTarget;
+  const activeItems = threadId === "A" ? itemsA : itemsB;
+  const readerTrack = rightOpenVisual ? "520px" : "0px";
+
+  return (
+    <div
+      id="aba-grid-host"
+      style={{
+        display: "grid",
+        gridTemplateColumns: \`minmax(320px, 1fr) \${readerTrack}\`,
+        width: 1120,
+        height: 640,
+        overflow: "hidden",
+      }}
+    >
+      <div id="aba-main-col" style={{ minWidth: 0, height: 640, display: "flex", flexDirection: "column" }}>
+        <VirtualizedTranscript
+          key={threadId}
+          sessionKey={threadId}
+          items={activeItems}
+          isRunning={threadId === "A" && isRunningA}
+          scrollSnapshotStore={snapshotStore}
+          onAtTopLoadOlder={threadId === "A" ? () => setOlderCountA(prev => prev + 6) : undefined}
+          renderItem={item => (
+            <div style={{ minHeight: item.height, padding: "10px 12px", borderBottom: "1px solid #333", whiteSpace: "pre-wrap" }}>
+              {item.text}
+            </div>
+          )}
+        />
+      </div>
+      <div style={{ minWidth: 0, height: 640, overflow: "hidden" }}>
+        <WorkspaceReader
+          store={readerStore}
+          sessionScopeKey={threadId}
+          panelPushController={pushController}
+          isMobile={false}
+          maxAvailableWidth={520}
+          renderSideSession={() => <div style={{ padding: 12 }}>侧边 A 占位</div>}
+        />
+      </div>
+    </div>
+  );
+}
+
+function SceneC1C2CrossChecks() {
+  const [items, setItems] = useState(() =>
+    Array.from({ length: 40 }, (_, i) => ({
+      id: \`row-\${i}\`,
+      turnId: \`turn-\${i}\`,
+      height: 140,
+      text: \`交叉验证轮次 \${i}：用于检验编辑 Pin、截断骤缩与 DETACHED 回归贴底 \${"甲乙丙丁".repeat(6)}\`,
+    })),
+  );
+  const [pinnedIds, setPinnedIds] = useState<string[]>([]);
+  const [isDetached, setIsDetached] = useState(false);
+  const [isRunning, setIsRunning] = useState(true);
+  const [returnCalls, setReturnCalls] = useState(0);
+  const [userSendSignal, setUserSendSignal] = useState(0);
+  const snapshotStore = useMemo(() => createTranscriptScrollSnapshotStore(), []);
+  const anchorRef = useRef<any>(null);
+
+  React.useEffect(() => {
+    (window as any).__c1c2 = {
+      setPinnedIds,
+      truncateTo: (count: number) => setItems(prev => prev.slice(0, count)),
+      appendRows: (count: number) =>
+        setItems(prev => [
+          ...prev,
+          ...Array.from({ length: count }, (_, idx) => ({
+            id: \`tail-\${prev.length + idx}\`,
+            turnId: \`turn-tail-\${prev.length + idx}\`,
+            height: 160,
+            text: \`后台追加最新轮次 \${prev.length + idx}\`,
+          })),
+        ]),
+      setIsDetached,
+      setIsRunning,
+      triggerSend: () => setUserSendSignal(s => s + 1),
+      returnToLiveTailWithTail: (tailCount: number) => {
+        setReturnCalls(c => c + 1);
+        setItems(prev => [
+          ...prev,
+          ...Array.from({ length: tailCount }, (_, idx) => ({
+            id: \`live-tail-\${prev.length + idx}\`,
+            turnId: \`turn-live-\${prev.length + idx}\`,
+            height: 160,
+            text: \`最新尾页轮次 \${prev.length + idx}\`,
+          })),
+        ]);
+        setIsDetached(false);
+      },
+      getReturnCalls: () => returnCalls,
+      getAutoFollow: () => anchorRef.current?.getState?.().autoFollow ?? null,
+      getShowJump: () => anchorRef.current?.getState?.().showJumpToBottom ?? null,
+    };
+    return () => {
+      delete (window as any).__c1c2;
+    };
+  }, [returnCalls]);
+
+  return (
+    <div id="c1c2-host" style={{ width: 720, height: 600, display: "flex", flexDirection: "column" }}>
+      <VirtualizedTranscript
+        sessionKey="c1c2-session"
+        items={items}
+        pinnedItemIds={pinnedIds}
+        isDetached={isDetached}
+        isRunning={isRunning}
+        userSendSignal={userSendSignal}
+        scrollSnapshotStore={snapshotStore}
+        scrollAnchorRef={anchorRef}
+        onReturnToLatest={() => (window as any).__c1c2?.returnToLiveTailWithTail(3)}
+        renderItem={item => (
+          <div style={{ minHeight: item.height, padding: "10px 12px", borderBottom: "1px solid #333" }}>{item.text}</div>
+        )}
+      />
+    </div>
+  );
+}
+
 function ConversationDomFixtureApp() {
   const [scene, setScene] = useState<string>("main-layers");
   const runtimeErrorsRef = useRef<string[]>([]);
@@ -3231,6 +3425,8 @@ function ConversationDomFixtureApp() {
         {scene === "lpk-question-reply-p0-01" ? <SceneLpkQuestionReplyP001 /> : null}
         {scene === "lpk-conv-tool-p1-01" ? <SceneLpkConvToolP101 /> : null}
         {scene === "lpk-p0-dom-catalog-01" ? <SceneLpkP0DomCatalog01 /> : null}
+        {scene === "aba-cross-width-race" ? <SceneAbaCrossWidthRace /> : null}
+        {scene === "c1-c2-cross-checks" ? <SceneC1C2CrossChecks /> : null}
       </div>
     </TooltipProvider>
   );
@@ -7002,5 +7198,247 @@ describe("LPK-p0-dom-catalog-01", () => {
     assert.equal(dockGoalGuards.ephemeralIsTemp, true, "临时侧边必须标记为 isTemporarySideThread");
     assert.equal(dockGoalGuards.ephemeralSupportsGoal, false, "临时侧边必须屏蔽目标模式");
     assert.deepEqual(await session.cdp.eval(`window.__convDom.getRuntimeErrors()`), [], "LP-0085 C2-0006 全程不得产生未捕获运行时异常");
+  });
+});
+
+describe("ABA-cross-width-stream-race: 流式跨列宽切回贴底/离底与划词 prepend 回归", () => {
+  let session = null;
+
+  before(async () => {
+    session = await launchDomSuiteSession("elves-aba-cross-width-");
+  });
+
+  after(async () => {
+    await session?.close();
+  });
+
+  test("A(开右栏窄列) 流式执行中往返 B(关右栏宽屏) 贴底不丢、离底不误吸底且划词顶部 prepend 保活选区行", async () => {
+    await session.setViewport(1280, 860, false);
+    await session.cdp.eval(`window.__convDom.setScene("aba-cross-width-race")`);
+    await waitForPageCondition(session.cdp, `Boolean(window.__abaRace && document.querySelector("#aba-main-col [data-role=virtual-transcript-list]"))`, {
+      timeoutMs: 6000,
+    });
+    const waitMs = ms => new Promise(r => setTimeout(r, ms));
+    await waitMs(250);
+
+    // 1) 贴底流式态：确认 A 为窄列 600px 且紧贴底部；注入增量后同 tick 切 B，后台继续增高再切回 A（连跑 5 轮）
+    const baseWidthA = await session.cdp.eval(`document.querySelector("#aba-main-col [data-role=virtual-transcript-list]").parentElement.clientWidth`);
+    assert.ok(baseWidthA >= 580 && baseWidthA <= 600, `A 开右栏 520px 时主列应为 ~590px（扣除滚动条），实际 ${baseWidthA}`);
+    for (let round = 1; round <= 5; round++) {
+      const roundSnap = await session.cdp.eval(`(async () => {
+        window.__abaRace.pushStream(2);
+        window.__abaRace.switchTo("B");
+        await new Promise(r => setTimeout(r, 80));
+        window.__abaRace.pushStream(2);
+        await new Promise(r => setTimeout(r, 80));
+        window.__abaRace.switchTo("A");
+        const firstW = await new Promise(resolve => requestAnimationFrame(() => {
+          const el = document.querySelector("#aba-main-col [data-role=virtual-transcript-list]")?.parentElement;
+          resolve(el ? el.clientWidth : -1);
+        }));
+        await new Promise(r => setTimeout(r, 220));
+        const el = document.querySelector("#aba-main-col [data-role=virtual-transcript-list]")?.parentElement;
+        const dist = el ? Math.max(0, el.scrollHeight - el.clientHeight - el.scrollTop) : -1;
+        const jumpBtn = document.querySelector("#aba-main-col .scroll-to-bottom");
+        const jumpVisible = Boolean(jumpBtn && jumpBtn.getBoundingClientRect().width > 0);
+        return { firstW, cw: el?.clientWidth ?? -1, dist, jumpVisible };
+      })()`);
+      assert.equal(roundSnap.firstW, baseWidthA, `第 ${round} 轮切回 A 首帧列宽必须保持窄列 600px，不得闪现宽屏`);
+      assert.ok(roundSnap.dist <= 2, `第 ${round} 轮切回 A 稳态距底应 <=2px，实际 ${roundSnap.dist}`);
+      assert.equal(roundSnap.jumpVisible, false, `第 ${round} 轮贴底切回 A 不得误弹回到底部按钮`);
+    }
+
+    // 2) 离底阅读态跨列宽保护：上滑离底 -> 切 B（后台 A 继续增高）-> 切回 A 不误吸底、原锚点行稳留视口且回到底部按钮显现
+    const detachedSnap = await session.cdp.eval(`(async () => {
+      const el = document.querySelector("#aba-main-col [data-role=virtual-transcript-list]").parentElement;
+      el.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true, cancelable: true }));
+      el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight - 520);
+      await new Promise(r => setTimeout(r, 250));
+      const er = el.getBoundingClientRect();
+      const rows = Array.from(el.querySelectorAll("[data-index]")).map(node => ({
+        key: node.getAttribute("data-row-key"),
+        top: node.getBoundingClientRect().top - er.top,
+        bot: node.getBoundingClientRect().bottom - er.top,
+      })).sort((a, b) => a.top - b.top);
+      const anchor = rows.find(r => r.bot > 20 && r.top < er.height) || rows[0];
+      window.__abaRace.switchTo("B");
+      await new Promise(r => setTimeout(r, 120));
+      window.__abaRace.pushStream(4);
+      await new Promise(r => setTimeout(r, 120));
+      window.__abaRace.switchTo("A");
+      await new Promise(r => setTimeout(r, 280));
+      const el2 = document.querySelector("#aba-main-col [data-role=virtual-transcript-list]").parentElement;
+      const er2 = el2.getBoundingClientRect();
+      const anchorAfter = Array.from(el2.querySelectorAll("[data-index]")).find(node => node.getAttribute("data-row-key") === anchor.key);
+      const jumpBtn = document.querySelector("#aba-main-col .scroll-to-bottom");
+      return {
+        distAfter: Math.max(0, el2.scrollHeight - el2.clientHeight - el2.scrollTop),
+        driftPx: anchorAfter ? Math.abs(anchorAfter.getBoundingClientRect().top - er2.top - anchor.top) : 999,
+        jumpVisible: Boolean(jumpBtn && jumpBtn.getBoundingClientRect().width > 0),
+      };
+    })()`);
+    assert.ok(detachedSnap.distAfter > 100, `离底态切回 A 不得误吸底，实际 dist=${detachedSnap.distAfter}`);
+    assert.ok(detachedSnap.driftPx <= 2, `离底态切回 A 锚点位移应 <=2px，实际 ${detachedSnap.driftPx}`);
+    assert.equal(detachedSnap.jumpVisible, true, "离底态切回 A 必须显现回到底部按钮");
+
+    // 3) 跨行划词选区 + 顶部 prepend 加载更早历史仍保活选区行键不丢失
+    const pinAfterPrepend = await session.cdp.eval(`(async () => {
+      const el = document.querySelector("#aba-main-col [data-role=virtual-transcript-list]").parentElement;
+      el.scrollTop = Math.round((el.scrollHeight - el.clientHeight) * 0.65);
+      await new Promise(r => setTimeout(r, 220));
+      const rows = Array.from(el.querySelectorAll("[data-index]")).filter(node => node.getBoundingClientRect().height > 60 && node.getBoundingClientRect().top > el.getBoundingClientRect().top);
+      const r0 = rows[0];
+      const r1 = rows[1];
+      const key0 = r0?.getAttribute("data-row-key");
+      const key1 = r1?.getAttribute("data-row-key");
+      const range = document.createRange();
+      range.setStart(r0.firstChild, 0);
+      range.setEnd(r1.firstChild, 1);
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+      await new Promise(r => setTimeout(r, 120));
+      const selBefore = (sel.toString() || "").length;
+      window.__abaRace.prependOlder(10);
+      await new Promise(r => setTimeout(r, 180));
+      el.scrollTop = 0;
+      await new Promise(r => setTimeout(r, 260));
+      const mountedKeys = Array.from(el.querySelectorAll("[data-index]")).map(node => node.getAttribute("data-row-key"));
+      const selAfter = (window.getSelection()?.toString() || "").length;
+      window.getSelection()?.removeAllRanges();
+      return { selBefore, selAfter, hasKey0: mountedKeys.includes(key0), hasKey1: mountedKeys.includes(key1) };
+    })()`);
+    assert.ok(pinAfterPrepend.selBefore > 0, "划词前置选区必须非空");
+    assert.equal(pinAfterPrepend.hasKey0, true, "顶部 prepend 后滚离视口仍须保留选区首行 DOM");
+    assert.equal(pinAfterPrepend.hasKey1, true, "顶部 prepend 后滚离视口仍须保留选区末行 DOM");
+    assert.equal(pinAfterPrepend.selAfter, pinAfterPrepend.selBefore, "顶部 prepend 后滚离视口选区文本长度不得归零丢失");
+
+    // 4) S8 回归：离底态因内容缩矮（如 Mermaid 图表切源码）被浏览器物理钳制触底（dist=0, 按钮隐藏, autoFollow 仍为 false）后，
+    //    再由非 scroll 引发内容撑高（切回图表）必须立刻重新显现回底按钮且不强拉底部
+    const s8JumpSync = await session.cdp.eval(`(async () => {
+      const el = document.querySelector("#aba-main-col [data-role=virtual-transcript-list]").parentElement;
+      el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
+      await new Promise(r => setTimeout(r, 120));
+      el.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true, cancelable: true }));
+      el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight - 400);
+      await new Promise(r => setTimeout(r, 180));
+      const rows = Array.from(el.querySelectorAll("[data-index]"));
+      const lastRow = rows[rows.length - 1];
+      const box = document.createElement("div");
+      box.style.cssText = "display:block;width:100%;flex-shrink:0;height:800px;";
+      lastRow.appendChild(box);
+      await new Promise(r => setTimeout(r, 200));
+      el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight - 400);
+      await new Promise(r => setTimeout(r, 200));
+      // 模拟 Mermaid 图表切源码：高度骤降 800px 触发浏览器物理钳制 scrollTop 到新底部（非主动下滑）
+      box.style.height = "0px";
+      await new Promise(r => setTimeout(r, 220));
+      const jumpBefore = Boolean(document.querySelector("#aba-main-col .scroll-to-bottom")?.getBoundingClientRect().width > 0);
+      const stBefore = el.scrollTop;
+      const shBefore = el.scrollHeight;
+      // 模拟 Mermaid 源码切回图表：非 scroll 撑高 +800px
+      box.style.height = "800px";
+      await new Promise(r => setTimeout(r, 240));
+      const jumpAfter = Boolean(document.querySelector("#aba-main-col .scroll-to-bottom")?.getBoundingClientRect().width > 0);
+      const res = {
+        jumpBefore,
+        jumpAfter,
+        stDelta: Math.abs(el.scrollTop - stBefore),
+        shDelta: el.scrollHeight - shBefore,
+        distAfter: Math.max(0, el.scrollHeight - el.clientHeight - el.scrollTop),
+      };
+      box.remove();
+      return res;
+    })()`);
+    assert.equal(s8JumpSync.jumpBefore, false, "离底物理触底时回底按钮应隐藏");
+    assert.ok(s8JumpSync.shDelta > 100, `流式撑高增量应 >100px，实际 ${s8JumpSync.shDelta}`);
+    assert.ok(s8JumpSync.distAfter > 100, `离底态撑高后不应强拉到底，实际 dist=${s8JumpSync.distAfter}`);
+    assert.equal(s8JumpSync.jumpAfter, true, "离底态无 scroll 撑高超 100px 后回底按钮必须立刻显现");
+    assert.deepEqual(await session.cdp.eval(`window.__convDom.getRuntimeErrors()`), [], "ABA 跨列宽回归全程零运行时异常");
+  });
+
+  test("C1 行内编辑 Pin 保活/释放不跳变与分支截断骤缩收敛 + C2 DETACHED 回归 LIVE_TAIL 自动贴底收起按钮", async () => {
+    await session.setViewport(1280, 860, false);
+    await session.cdp.eval(`window.__convDom.setScene("c1-c2-cross-checks")`);
+    await waitForPageCondition(session.cdp, `Boolean(window.__c1c2 && document.querySelector("#c1c2-host [data-role=virtual-transcript-list]"))`, {
+      timeoutMs: 6000,
+    });
+    await new Promise(r => setTimeout(r, 200));
+
+    // C1a: Pin 第 5 轮（row-5）模拟进入行内编辑 -> 滚至底部离屏 -> 编辑行 DOM 仍保活 -> 取消释放 Pin -> 视口不跳变且编辑行被回收
+    const c1a = await session.cdp.eval(`(async () => {
+      const el = document.querySelector("#c1c2-host [data-role=virtual-transcript-list]").parentElement;
+      el.scrollTop = 0;
+      await new Promise(r => setTimeout(r, 150));
+      window.__c1c2.setPinnedIds(["row-5"]);
+      await new Promise(r => setTimeout(r, 120));
+      el.dispatchEvent(new WheelEvent("wheel", { deltaY: 120, bubbles: true, cancelable: true }));
+      el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
+      await new Promise(r => setTimeout(r, 220));
+      const pinnedWhileOffscreen = Boolean(el.querySelector('[data-row-id="row-5"]'));
+      const stBeforeRelease = el.scrollTop;
+      const anchorBefore = Array.from(el.querySelectorAll("[data-index]")).find(n => n.getBoundingClientRect().bottom > el.getBoundingClientRect().top + 20);
+      const anchorId = anchorBefore?.getAttribute("data-row-key");
+      const anchorTopBefore = anchorBefore?.getBoundingClientRect().top ?? 0;
+      window.__c1c2.setPinnedIds([]);
+      await new Promise(r => setTimeout(r, 220));
+      const mountedAfterRelease = Boolean(el.querySelector('[data-row-id="row-5"]'));
+      const anchorAfter = anchorId ? Array.from(el.querySelectorAll("[data-index]")).find(n => n.getAttribute("data-row-key") === anchorId) : null;
+      const driftPx = anchorAfter ? Math.abs(anchorAfter.getBoundingClientRect().top - anchorTopBefore) : -1;
+      return { pinnedWhileOffscreen, mountedAfterRelease, stDelta: Math.abs(el.scrollTop - stBeforeRelease), driftPx };
+    })()`);
+    assert.equal(c1a.pinnedWhileOffscreen, true, `C1a: 编辑行离屏期间必须 Pin 保活: ${JSON.stringify(c1a)}`);
+    assert.equal(c1a.mountedAfterRelease, false, `C1a: 取消编辑释放 Pin 后离屏行应被虚拟回收: ${JSON.stringify(c1a)}`);
+    assert.ok(c1a.stDelta <= 2 && c1a.driftPx <= 2, `C1a: 释放 Pin 后视口不得跳变: ${JSON.stringify(c1a)}`);
+
+    // C1b: 模拟编辑提交回退截断后续多轮（40 -> 8），校验 scrollTop 收敛、无白屏空洞且可正常贴底
+    const c1b = await session.cdp.eval(`(async () => {
+      const el = document.querySelector("#c1c2-host [data-role=virtual-transcript-list]").parentElement;
+      // 先离开底部模拟离底状态下回退截断
+      el.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true, cancelable: true }));
+      el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight - 400);
+      await new Promise(r => setTimeout(r, 150));
+      const shBefore = el.scrollHeight;
+      window.__c1c2.truncateTo(8);
+      window.__c1c2.triggerSend();
+      await new Promise(r => setTimeout(r, 260));
+      const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+      const mountedCount = el.querySelectorAll("[data-index]").length;
+      const lastRow = Array.from(el.querySelectorAll("[data-index]")).at(-1);
+      const lastRowBottomGap = lastRow ? Math.abs(lastRow.getBoundingClientRect().bottom - el.getBoundingClientRect().bottom) : 999;
+      return { shBefore, shAfter: el.scrollHeight, st: el.scrollTop, maxTop, dist: Math.max(0, maxTop - el.scrollTop), mountedCount, lastRowBottomGap, autoFollow: window.__c1c2.getAutoFollow(), showJump: window.__c1c2.getShowJump() };
+    })()`);
+    assert.ok(c1b.shAfter < c1b.shBefore / 2, `C1b: 截断后 scrollHeight 应大幅骤缩: ${JSON.stringify(c1b)}`);
+    assert.ok(c1b.dist <= 2, `C1b: 截断提交后应贴底收敛: ${JSON.stringify(c1b)}`);
+    assert.ok(c1b.mountedCount >= 4, `C1b: 截断后不得出现白屏空洞: ${JSON.stringify(c1b)}`);
+    assert.equal(c1b.autoFollow, true, `C1b: 截断提交后 autoFollow 应恢复 true: ${JSON.stringify(c1b)}`);
+    assert.equal(c1b.showJump, false, `C1b: 截断提交后回底按钮应隐藏: ${JSON.stringify(c1b)}`);
+
+    // C2: DETACHED 历史分离窗口（上滑至顶部 scrollTop=0, autoFollow=false）+ 后台持续增长 -> 点击悬浮 .scroll-to-bottom 触发 returnToLiveTail
+    const c2 = await session.cdp.eval(`(async () => {
+      const el = document.querySelector("#c1c2-host [data-role=virtual-transcript-list]").parentElement;
+      window.__c1c2.appendRows(25);
+      await new Promise(r => setTimeout(r, 180));
+      window.__c1c2.setIsDetached(true);
+      await new Promise(r => setTimeout(r, 120));
+      el.dispatchEvent(new WheelEvent("wheel", { deltaY: -200, bubbles: true, cancelable: true }));
+      el.scrollTop = 0;
+      await new Promise(r => setTimeout(r, 200));
+      const before = { st: el.scrollTop, sh: el.scrollHeight, dist: Math.max(0, el.scrollHeight - el.clientHeight - el.scrollTop), autoFollow: window.__c1c2.getAutoFollow(), showJump: window.__c1c2.getShowJump() };
+      const jumpBtn = document.querySelector('#c1c2-host [data-role="scroll-to-bottom"]');
+      jumpBtn?.click();
+      await new Promise(r => setTimeout(r, 280));
+      const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+      const jumpBtnAfter = Boolean(document.querySelector('#c1c2-host [data-role="scroll-to-bottom"]')?.getBoundingClientRect().width > 0);
+      return {
+        before,
+        after: { st: el.scrollTop, sh: el.scrollHeight, dist: Math.max(0, maxTop - el.scrollTop), autoFollow: window.__c1c2.getAutoFollow(), showJump: window.__c1c2.getShowJump(), jumpBtnAfter, returnCalls: window.__c1c2.getReturnCalls() }
+      };
+    })()`);
+    assert.equal(c2.after.returnCalls, 1, `C2: 必须触发 returnToLiveTail: ${JSON.stringify(c2)}`);
+    assert.ok(c2.after.dist <= 2, `C2: DETACHED 切回 LIVE_TAIL 后必须贴底 <=2px: ${JSON.stringify(c2)}`);
+    assert.equal(c2.after.autoFollow, true, `C2: 切回 LIVE_TAIL 后 autoFollow 必须恢复 true: ${JSON.stringify(c2)}`);
+    assert.equal(c2.after.jumpBtnAfter, false, `C2: 切回 LIVE_TAIL 贴底后悬浮回底按钮必须收起: ${JSON.stringify(c2)}`);
+    assert.deepEqual(await session.cdp.eval(`window.__convDom.getRuntimeErrors()`), [], "C1/C2 交叉验证全程零运行时异常");
   });
 });

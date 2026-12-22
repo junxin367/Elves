@@ -31,6 +31,8 @@ const BASELINE_LOCK_FILE: &str = ".debug-baseline.lock";
 const SETTINGS_FILE: &str = "settings.json";
 const HARNESS_DB_FILE: &str = "harness.db";
 const HARNESS_DB_SEED_TMP: &str = "harness.db.seed.tmp";
+const SESSION_STORE_DB_FILE: &str = "session-store.db";
+const SESSION_STORE_DB_SEED_TMP: &str = "session-store.db.seed.tmp";
 const HARNESS_SERVICE_LOCK: &str = "harness-service.lock";
 const HARNESS_STORAGE_LOCK: &str = "harness-storage.lock";
 const HARNESS_STORAGE_FORMAT_MARKER: &str = "harness-storage-format.json";
@@ -123,9 +125,10 @@ const RESET_TARGET_FILES: &[&str] = &[
     "harness-desktop-device.json",
     "harness-service.json",
     "devtools-endpoint.json",
-    "session-store.db",
+    SESSION_STORE_DB_FILE,
     "session-store.db-wal",
     "session-store.db-shm",
+    SESSION_STORE_DB_SEED_TMP,
     "migrations/harness-storage-v1.done.json",
     CLAUDE_PUBLIC_MODEL_PRICES_FILE,
     WSL_ENVIRONMENTS_CACHE_FILE,
@@ -503,8 +506,8 @@ pub fn seed_debug_baseline(
             }
         }
 
-        let src_db = source_dir.join(HARNESS_DB_FILE);
         let upgrade_pending = source_dir.join("migrations/harness-storage-upgrade.pending.json");
+        let src_db = source_dir.join(HARNESS_DB_FILE);
         if is_regular_non_link_file(&src_db) {
             if upgrade_pending.exists() {
                 report.warnings.push(
@@ -515,6 +518,28 @@ pub fn seed_debug_baseline(
                     Ok(()) => report.copied_harness_db = true,
                     Err(error) => report.warnings.push(format!(
                         "同步 harness.db 快照失败，已改用空白数据库：{error:#}"
+                    )),
+                }
+            }
+        }
+
+        // 自 ARCH-R02 阶段 C 起，新会话及侧边会话轮次正文已停写旧 JSON 目录并全部落盘于 session-store.db；
+        // 在非存储升级期间复用 SQLite 只读 VACUUM INTO 导出一致性快照，绝不写入或锁住正式库。
+        let src_session_store = source_dir.join(SESSION_STORE_DB_FILE);
+        if is_regular_non_link_file(&src_session_store) {
+            if upgrade_pending.exists() {
+                report
+                    .warnings
+                    .push("检测到正式版正在执行存储升级，已跳过 session-store.db 快照".into());
+            } else {
+                match snapshot_readonly_sqlite(
+                    &src_session_store,
+                    target_dir,
+                    SESSION_STORE_DB_FILE,
+                ) {
+                    Ok(()) => report.synced_entries.push(SESSION_STORE_DB_FILE.to_owned()),
+                    Err(error) => report.warnings.push(format!(
+                        "同步 {SESSION_STORE_DB_FILE} 快照失败，已跳过：{error:#}"
                     )),
                 }
             }
@@ -940,12 +965,17 @@ fn snapshot_and_sanitize_harness_db(source_db: &Path, target_dir: &Path) -> anyh
 mod tests {
     use super::*;
 
-    #[test]
-    fn seed_debug_baseline_sanitizes_settings_and_copies_db_snapshot_without_mutating_source() {
+    fn setup_test_dirs() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let temp = tempfile::tempdir().unwrap();
         let prod = temp.path().join(".elves");
         let debug = temp.path().join(".elves-debug");
         fs::create_dir_all(&prod).unwrap();
+        (temp, prod, debug)
+    }
+
+    #[test]
+    fn seed_debug_baseline_sanitizes_settings_and_copies_db_snapshot_without_mutating_source() {
+        let (_temp, prod, debug) = setup_test_dirs();
 
         let prod_settings = serde_json::json!({
             "settingsVersion": 2,
@@ -1043,10 +1073,7 @@ mod tests {
 
     #[test]
     fn reset_debug_baseline_blocks_while_gui_lock_is_held_and_preserves_window_layout() {
-        let temp = tempfile::tempdir().unwrap();
-        let prod = temp.path().join(".elves");
-        let debug = temp.path().join(".elves-debug");
-        fs::create_dir_all(&prod).unwrap();
+        let (_temp, prod, debug) = setup_test_dirs();
         fs::create_dir_all(debug.join("desktop")).unwrap();
         let layout_path = debug.join("desktop").join("settings.json");
         fs::write(&layout_path, r#"{"window":{"x":960,"y":0}}"#).unwrap();
@@ -1150,10 +1177,15 @@ mod tests {
         let valid_scope = "3d8dd176a5ab9abd46ccdc9d0a5e9204e5626c04ad0a7886c8bd4329abd5ff36";
         let valid_timing_db = format!("codex-request-timings-v3-{valid_scope}.sqlite");
 
-        for allowed in [SETTINGS_FILE, HARNESS_DB_FILE, valid_timing_db.as_str()]
-            .into_iter()
-            .chain(SYNC_PLAIN_FILES.iter().copied())
-            .chain(SYNC_PLAIN_DIRS.iter().copied())
+        for allowed in [
+            SETTINGS_FILE,
+            HARNESS_DB_FILE,
+            SESSION_STORE_DB_FILE,
+            valid_timing_db.as_str(),
+        ]
+        .into_iter()
+        .chain(SYNC_PLAIN_FILES.iter().copied())
+        .chain(SYNC_PLAIN_DIRS.iter().copied())
         {
             assert!(
                 !is_never_copy_entry(allowed),
@@ -1230,10 +1262,7 @@ mod tests {
 
     #[test]
     fn seed_debug_baseline_copies_whitelist_skips_blacklist_and_preserves_source_hashes() {
-        let temp = tempfile::tempdir().unwrap();
-        let prod = temp.path().join(".elves");
-        let debug = temp.path().join(".elves-debug");
-        fs::create_dir_all(&prod).unwrap();
+        let (_temp, prod, debug) = setup_test_dirs();
 
         // 1. 白名单内容：配置、主库、普通文件、动态计时 SQLite、多层目录
         fs::write(
@@ -1544,10 +1573,7 @@ mod tests {
 
     #[test]
     fn reset_debug_baseline_cleans_all_synced_entries_and_resyncs_fresh_state() {
-        let temp = tempfile::tempdir().unwrap();
-        let prod = temp.path().join(".elves");
-        let debug = temp.path().join(".elves-debug");
-        fs::create_dir_all(&prod).unwrap();
+        let (_temp, prod, debug) = setup_test_dirs();
 
         let scope_old = "1111111111111111111111111111111111111111111111111111111111111111";
         let scope_new = "2222222222222222222222222222222222222222222222222222222222222222";
@@ -1574,6 +1600,7 @@ mod tests {
         let layout_path = debug.join("desktop/settings.json");
         fs::write(&layout_path, r#"{"window":{"x":120,"y":40}}"#).unwrap();
         fs::write(debug.join("session-store.db"), b"stale-session-store").unwrap();
+        fs::write(debug.join(SESSION_STORE_DB_SEED_TMP), b"stale-session-tmp").unwrap();
         fs::write(debug.join(format!("{timing_old}-wal")), b"stale-wal").unwrap();
         fs::write(debug.join(format!("{timing_old}-shm")), b"stale-shm").unwrap();
         fs::write(debug.join(format!("{timing_old}.seed.tmp")), b"stale-tmp").unwrap();
@@ -1604,6 +1631,7 @@ mod tests {
         assert!(!debug.join(format!("{timing_old}-shm")).exists());
         assert!(!debug.join(format!("{timing_old}.seed.tmp")).exists());
         assert!(!debug.join("session-store.db").exists());
+        assert!(!debug.join(SESSION_STORE_DB_SEED_TMP).exists());
 
         // 新状态已就位，旧目录内残留文件消失
         assert_eq!(
@@ -1653,6 +1681,92 @@ mod tests {
                 "重置后应彻底清理已删除源目录：{dir}"
             );
         }
+    }
+
+    #[test]
+    fn seed_debug_baseline_snapshots_session_store_readonly_and_skips_during_upgrade() {
+        let (_temp, prod, debug) = setup_test_dirs();
+
+        let src_session_store = prod.join(SESSION_STORE_DB_FILE);
+        {
+            let conn = Connection::open(&src_session_store).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE turns(session_id TEXT NOT NULL, seq INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY(session_id, seq));
+                 INSERT INTO turns VALUES ('antigravity-main', 1, 'hello main');
+                 INSERT INTO turns VALUES ('antigravity-side', 1, 'hello side');",
+            )
+            .unwrap();
+
+            let prod_db_hash_before = crate::sha256_hex(fs::read(&src_session_store).unwrap());
+            let prod_wal_hash_before = crate::sha256_hex(
+                fs::read(sqlite_sidecar_path(&src_session_store, "-wal")).unwrap(),
+            );
+            let report = seed_debug_baseline(&prod, &debug, false).unwrap();
+            assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+            assert!(
+                report
+                    .synced_entries
+                    .contains(&SESSION_STORE_DB_FILE.to_owned()),
+                "{:?}",
+                report.synced_entries
+            );
+            // WAL 运行期 SQLite 只读连接会更新 -shm 共享内存读槽位，但绝不能改写主库与 WAL 日志字节。
+            assert_eq!(
+                crate::sha256_hex(fs::read(&src_session_store).unwrap()),
+                prod_db_hash_before,
+                "只读快照 session-store.db 时绝不能改写正式主库"
+            );
+            assert_eq!(
+                crate::sha256_hex(
+                    fs::read(sqlite_sidecar_path(&src_session_store, "-wal")).unwrap()
+                ),
+                prod_wal_hash_before,
+                "只读快照 session-store.db 时绝不能改写正式 WAL"
+            );
+            assert_eq!(
+                collect_tree_hashes(&prod)
+                    .keys()
+                    .filter(|name| !name.ends_with("-shm"))
+                    .collect::<Vec<_>>(),
+                vec![
+                    &"session-store.db".to_owned(),
+                    &"session-store.db-wal".to_owned()
+                ]
+            );
+        }
+
+        let dst_conn = Connection::open_with_flags(
+            debug.join(SESSION_STORE_DB_FILE),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let count: i64 = dst_conn
+            .query_row("SELECT COUNT(*) FROM turns", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
+        drop(dst_conn);
+
+        // 存储升级期间重置时应跳过 session-store.db 快照并清理旧库与残留临时文件
+        fs::create_dir_all(prod.join("migrations")).unwrap();
+        fs::write(
+            prod.join("migrations/harness-storage-upgrade.pending.json"),
+            b"{}",
+        )
+        .unwrap();
+        fs::write(debug.join(SESSION_STORE_DB_SEED_TMP), b"stale-tmp").unwrap();
+
+        let report_during_upgrade = reset_debug_baseline(&prod, &debug).unwrap();
+        assert!(!debug.join(SESSION_STORE_DB_FILE).exists());
+        assert!(!debug.join(SESSION_STORE_DB_SEED_TMP).exists());
+        assert!(
+            report_during_upgrade
+                .warnings
+                .iter()
+                .any(|w| w.contains(SESSION_STORE_DB_FILE)),
+            "{:?}",
+            report_during_upgrade.warnings
+        );
     }
 
     #[test]

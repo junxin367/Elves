@@ -519,6 +519,23 @@ export function alignCenterReadingAnchor(
   return lastDelta;
 }
 
+const transcriptScrollAnchorByElement = new WeakMap<HTMLElement, ScrollAnchorController>();
+
+/** 将虚拟列表滚动容器与其 ScrollAnchorController 绑定于 WeakMap，供推栏/拖拽调宽协调器按当前可见容器零属性钻取定位。 */
+export function registerTranscriptScrollAnchorController(scrollEl: HTMLElement | null, controller: ScrollAnchorController | null): () => void {
+  if (!scrollEl || !controller) return () => {};
+  transcriptScrollAnchorByElement.set(scrollEl, controller);
+  return () => {
+    if (transcriptScrollAnchorByElement.get(scrollEl) === controller) {
+      transcriptScrollAnchorByElement.delete(scrollEl);
+    }
+  };
+}
+
+export function getTranscriptScrollAnchorController(scrollEl: HTMLElement | null): ScrollAnchorController | null {
+  return scrollEl ? (transcriptScrollAnchorByElement.get(scrollEl) ?? null) : null;
+}
+
 /**
  * 在主工作区容器内精确定位主会话真实滚动容器与虚拟消息列表容器：
  * 优先命中 `#messages [role="log"]` / `.conversation-messages-scroller--main`，避免误命中外层非滚动外壳 `#messages`。
@@ -537,5 +554,18 @@ export function resolveMainTranscriptElements(root: HTMLElement | null): {
     root.querySelector<HTMLElement>('[data-role="virtual-transcript-list"]') ??
     scrollEl?.querySelector<HTMLElement>(".messages-inner") ??
     null;
+  return { scrollEl, listEl };
+}
+
+/** 在主工作区容器内定位右侧多标签阅读器当前可见的侧边会话或子智能体会话滚动容器与虚拟列表。 */
+export function resolveActiveReaderTranscriptElements(root: HTMLElement | null): {
+  readonly scrollEl: HTMLElement | null;
+  readonly listEl: HTMLElement | null;
+} {
+  if (!root || typeof root.querySelector !== "function") return { scrollEl: null, listEl: null };
+  const slotEl = root.querySelector<HTMLElement>('[data-session-keepalive-tab][data-keepalive-visible="true"]');
+  if (!slotEl || typeof slotEl.querySelector !== "function") return { scrollEl: null, listEl: null };
+  const scrollEl = slotEl.querySelector<HTMLElement>('[role="log"]');
+  const listEl = scrollEl?.querySelector<HTMLElement>('[data-role="virtual-transcript-list"]') ?? null;
   return { scrollEl, listEl };
 }

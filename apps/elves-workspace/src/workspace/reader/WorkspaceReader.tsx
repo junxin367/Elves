@@ -181,7 +181,8 @@ export function WorkspaceReader({
   className,
 }: WorkspaceReaderProps) {
   const effectiveIsMobile = useEffectiveMobile(isMobileProp, isAndroidContainer);
-  const activeScopeKey = store(state => state.activeScopeKey);
+  const storeActiveScopeKey = store(state => state.activeScopeKey);
+  const activeScopeKey = sessionScopeKey !== undefined ? sessionScopeKey : storeActiveScopeKey;
   const preferredWidth = store(state => state.preferredWidth);
   const sessions = store(state => state.sessions);
 
@@ -218,8 +219,10 @@ export function WorkspaceReader({
     return () => store.getState().setRevokeHtmlPreviewLeaseHandler(null);
   }, [onRevokeHtmlPreviewLease, store]);
 
-  useEffect(() => {
-    if (sessionScopeKey !== undefined) store.getState().setActiveSessionScope(sessionScopeKey);
+  useLayoutEffect(() => {
+    if (sessionScopeKey !== undefined && store.getState().activeScopeKey !== sessionScopeKey) {
+      store.getState().setActiveSessionScope(sessionScopeKey);
+    }
   }, [sessionScopeKey, store]);
 
   // 切会话、切标签或隐藏右侧面板时自动关闭右键菜单；切会话/切授权同步关停全局在途图片与视频灯箱（I-03 / V-06）
@@ -571,9 +574,14 @@ export function WorkspaceReader({
     });
   };
 
+  const committedScopeRef = useRef<string | null>(activeScopeKey);
+  useLayoutEffect(() => {
+    committedScopeRef.current = activeScopeKey;
+  }, [activeScopeKey]);
+  const isScopeSwitching = committedScopeRef.current !== activeScopeKey;
   const effectiveMaxWidth = maxAvailableWidth ? Math.max(READER_MIN_WIDTH, Math.floor(maxAvailableWidth)) : Math.max(READER_MAX_WIDTH, sessionWidth);
-  // 收起首帧在 useLayoutEffect 写入过渡前 panelSnapshot.open 仍为 true，保持可见避免 1 帧归零跳变
-  const isDesktopVisible = !effectiveIsMobile && (sessionOpen || panelSnapshot.open || panelSnapshot.isTransitioning);
+  // 同会话收起首帧在 useLayoutEffect 写入过渡前 panelSnapshot.open 仍为 true，保持可见避免 1 帧归零跳变；切会话首帧直接按目标会话显隐瞬收
+  const isDesktopVisible = !effectiveIsMobile && (isScopeSwitching ? sessionOpen : sessionOpen || panelSnapshot.open || panelSnapshot.isTransitioning);
   const lockedInnerWidth = panelSnapshot.lockedInnerWidthPx ?? sessionWidth;
   // OPT-025（2026-12-16）：桌面三列 Grid 模式下右侧阅读器全程留在第 3 列文档流中，
   // 由外层 @property --workspace-reader-track 驱动真实列宽过渡（220ms 弹入 / 165ms 弹出，拖拽 0ms 跟手），

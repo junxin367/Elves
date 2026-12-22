@@ -118,19 +118,42 @@ export function readRealContentHeight(el: HTMLElement, shrinkBufferPx: number, i
   return Math.max(0, el.scrollHeight - shrinkBufferPx);
 }
 
-function capturePreferredRowAnchor(scrollEl: HTMLElement | null, listEl: HTMLElement | null, preferredRowId?: string | null): ReadingRowAnchor | null {
-  if (!scrollEl || !listEl) return null;
+function readRowAnchorKey(child: Element): string | null {
+  return child.getAttribute("data-row-key") || child.getAttribute("data-row-id");
+}
+
+function findMountedRowByRawId(listEl: HTMLElement, rowId: string): HTMLElement | null {
+  const children = listEl.children;
+  for (let i = 0; i < children.length; i += 1) {
+    const child = children[i];
+    if (!(child instanceof HTMLElement)) continue;
+    if (!child.hasAttribute("data-index")) continue;
+    if (child.getAttribute("data-row-id") === rowId) return child;
+  }
+  return null;
+}
+
+function capturePreferredRowAnchor(
+  scrollEl: HTMLElement | null,
+  listEl: HTMLElement | null,
+  preferredRowId?: string | null,
+): { readonly anchor: ReadingRowAnchor | null; readonly matchedPreferred: boolean } {
+  if (!scrollEl || !listEl) return { anchor: null, matchedPreferred: false };
   if (preferredRowId) {
-    const preferredEl = findMountedRowById(listEl, preferredRowId);
+    // 优先按会话内唯一的 data-row-key 精准匹配；兼容外部传入原始 item.id 时回退 data-row-id 并归一化为该行的唯一键。
+    const preferredEl = findMountedRowById(listEl, preferredRowId) ?? findMountedRowByRawId(listEl, preferredRowId);
     if (preferredEl) {
       const scrollRect = scrollEl.getBoundingClientRect();
       return {
-        rowId: preferredRowId,
-        topOffsetPx: preferredEl.getBoundingClientRect().top - scrollRect.top,
+        anchor: {
+          rowId: readRowAnchorKey(preferredEl) || preferredRowId,
+          topOffsetPx: preferredEl.getBoundingClientRect().top - scrollRect.top,
+        },
+        matchedPreferred: true,
       };
     }
   }
-  return captureFirstVisibleRowAnchor(scrollEl, listEl);
+  return { anchor: captureFirstVisibleRowAnchor(scrollEl, listEl), matchedPreferred: false };
 }
 
 /** 捕获底边位于视口顶边以下的第一条已挂载行及其顶边相对视口顶边的距离 */
@@ -142,7 +165,7 @@ export function captureFirstVisibleRowAnchor(scrollEl: HTMLElement | null, listE
     const child = children[i];
     if (!(child instanceof HTMLElement)) continue;
     if (!child.hasAttribute("data-index")) continue;
-    const rowId = child.getAttribute("data-row-id");
+    const rowId = readRowAnchorKey(child);
     if (!rowId) continue;
     const rect = child.getBoundingClientRect();
     if (rect.bottom > scrollRect.top + 0.5) {
@@ -161,7 +184,7 @@ function findMountedRowById(listEl: HTMLElement, rowId: string): HTMLElement | n
     const child = children[i];
     if (!(child instanceof HTMLElement)) continue;
     if (!child.hasAttribute("data-index")) continue;
-    if (child.getAttribute("data-row-id") === rowId) return child;
+    if (readRowAnchorKey(child) === rowId) return child;
   }
   return null;
 }
@@ -331,6 +354,15 @@ function applyPostResizeAnchorAlignment(params: {
     const targetTop = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
     if (writeControlledScrollTop(scrollEl, controller, targetTop)) {
       return { nextReadingAnchor: readingAnchor, nextReadingAnchorScrollTop: readingAnchorScrollTop, writtenScrollTop: scrollEl.scrollTop };
+    }
+    // 容器变宽或局部收起触发浏览器底层同步向下钳位 scrollTop 时，虽无需再写 DOM，仍须同步状态机基准与虚拟器偏移，
+    // 防止紧随其后的流式增高叠加上一拍钳位异步 scroll 事件被误判为 scrollingUp 而脱附 autoFollow。
+    const settledTop = Math.max(0, scrollEl.scrollTop);
+    const prevTop = controller.getLastScrollTop?.() ?? null;
+    if (prevTop !== null && Math.abs(settledTop - prevTop) >= 0.5) {
+      controller.markProgrammaticScroll();
+      controller.syncScrollTop(settledTop);
+      return { nextReadingAnchor: readingAnchor, nextReadingAnchorScrollTop: readingAnchorScrollTop, writtenScrollTop: settledTop };
     }
     return { nextReadingAnchor: readingAnchor, nextReadingAnchorScrollTop: readingAnchorScrollTop, writtenScrollTop: null };
   }
@@ -547,6 +579,15 @@ interface AnchorResizeRuntimeState {
   collapsedHeightSnapshot: CollapsedHeightSnapshot | null;
 }
 
+function syncJumpButtonAfterResize(scrollEl: HTMLElement, controller: TranscriptAnchorExecutorOptions["controller"]): void {
+  if (scrollEl.clientHeight <= 0) return;
+  controller.syncJumpToBottomVisibility?.({
+    scrollTop: scrollEl.scrollTop,
+    scrollHeight: scrollEl.scrollHeight,
+    clientHeight: scrollEl.clientHeight,
+  });
+}
+
 function processTranscriptResizeEntries(params: {
   readonly entries: readonly ResizeObserverEntry[];
   readonly state: AnchorResizeRuntimeState;
@@ -645,6 +686,7 @@ function processTranscriptResizeEntries(params: {
   // - 若目标已居中到位并通过 syncBaseline(targetRowId) 锁定，保留并继续走 reconcileReadingAnchor 确保目标纹丝不动。
   const mode = params.getMode();
   if (mode === "follow" && skipFollowAlign) {
+    syncJumpButtonAfterResize(scrollEl, controller);
     state.lastKnownScrollTop = Math.max(0, scrollEl.scrollTop);
     return;
   }
@@ -653,6 +695,7 @@ function processTranscriptResizeEntries(params: {
     state.readingAnchorScrollTop = null;
     state.lastProgrammaticScrollTop = null;
     onProgrammaticNavResize?.(scrollEl);
+    syncJumpButtonAfterResize(scrollEl, controller);
     state.lastKnownScrollTop = Math.max(0, scrollEl.scrollTop);
     return;
   }
@@ -673,6 +716,7 @@ function processTranscriptResizeEntries(params: {
     state.lastProgrammaticScrollTop = aligned.writtenScrollTop;
     onScrollTopWritten?.(aligned.writtenScrollTop);
   }
+  syncJumpButtonAfterResize(scrollEl, controller);
   state.lastKnownScrollTop = Math.max(0, scrollEl.scrollTop);
 }
 
@@ -726,9 +770,10 @@ export function createTranscriptAnchorExecutor(options: TranscriptAnchorExecutor
     const scrollEl = getScrollEl();
     const listEl = getListEl();
     if (!controller.getState().autoFollow && !motion.isActive()) {
-      state.readingAnchor = capturePreferredRowAnchor(scrollEl, listEl, preferredAnchorRowId);
+      const captured = capturePreferredRowAnchor(scrollEl, listEl, preferredAnchorRowId);
+      state.readingAnchor = captured.anchor;
       state.readingAnchorScrollTop = state.readingAnchor && scrollEl ? Math.max(0, scrollEl.scrollTop) : null;
-      state.readingAnchorIsNavTarget = Boolean(preferredAnchorRowId && state.readingAnchor?.rowId === preferredAnchorRowId);
+      state.readingAnchorIsNavTarget = captured.matchedPreferred;
     } else {
       state.readingAnchor = null;
       state.readingAnchorScrollTop = null;

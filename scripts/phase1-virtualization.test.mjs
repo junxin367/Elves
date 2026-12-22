@@ -511,7 +511,7 @@ test("UIP-0124 / UIP-0125 / UIP-0273：切会话隔离虚拟列表防重影与�
   assert.match(vtlSrc, /virtualizer\.measure\(\)/, "就地切换 sessionKey 时须清空虚拟列表测量缓存（UIP-0125）");
   assert.match(
     vtlSrc,
-    /initialOffset:\s*hasInitialDetachedRestore\s*\?\s*Math\.max\(0,\s*resolvedInitialSnapshot\?\.scrollTop \?\? 0\)\s*:\s*0/,
+    /const initialFollowOffset = useMemo\(\(\) => \{\s*if \(hasInitialDetachedRestore\) return Math\.max\(0,\s*resolvedInitialSnapshot\?\.scrollTop \?\? 0\);[\s\S]*?initialOffset:\s*initialFollowOffset/,
     "切回离底会话须以保存的 scrollTop 初始化虚拟列表偏移（UIP-0273）",
   );
   const subIdx = vtlSrc.indexOf("controller.subscribe(syncState)");
@@ -1281,8 +1281,8 @@ test("2026-12-21 回归（安卓远程会话上滑跳变）：程序滚动抑制
     /!mobileScrollCollapsed && "max-\[760px\]:transition-\[grid-template-rows,opacity\]/,
     "仅展开回 1fr 时启用 180ms 过渡，渐进折叠零滞后",
   );
-  const promptSrc = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/workspace/conversation/PromptComposer.tsx"), "utf8");
-  assert.match(promptSrc, /var\(--composer-toolbar-gap,0px\)/, "PromptComposer 工具栏间距必须消费 --composer-toolbar-gap 避免 -2px 瞬跳");
+  const promptControlsSrc = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/workspace/conversation/PromptComposerControls.tsx"), "utf8");
+  assert.match(promptControlsSrc, /var\(--composer-toolbar-gap,0px\)/, "PromptComposerControls 工具栏间距必须消费 --composer-toolbar-gap 避免 -2px 瞬跳");
 });
 
 test("2026-12-21 边界加固回归：同帧未结算用户滚动与 ResizeObserver 排版位移正交分离、滚出视口锚点即刻晋升、无锚点时不误跳慢帧回声与移动端折叠非有限数值防护", async () => {
@@ -1431,4 +1431,289 @@ test("2026-12-21 边界加固回归：同帧未结算用户滚动与 ResizeObser
   });
   compCtrl.scrollConversation(Number.NaN, { scrollTop: 500, scrollHeight: 2000, clientHeight: 700 });
   assert.equal(compCtrl.getReveal(), 1, "NaN 滚动增量不得污染 reveal 状态");
+});
+
+function withMockAnchorEnv({ width, height, initialTop, initialHeight }, fn) {
+  const prevHtml = globalThis.HTMLElement;
+  const prevRo = globalThis.ResizeObserver;
+  let triggerRo = null;
+  let topPx = initialTop;
+  let totalH = initialHeight;
+  globalThis.HTMLElement = Object;
+  globalThis.ResizeObserver = class {
+    constructor(cb) {
+      triggerRo = cb;
+    }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  };
+  const scroller = {
+    isConnected: true,
+    clientWidth: width,
+    clientHeight: height,
+    get scrollHeight() {
+      return totalH;
+    },
+    get scrollTop() {
+      return topPx;
+    },
+    set scrollTop(next) {
+      topPx = Math.max(0, Math.min(Math.max(0, totalH - height), next));
+    },
+    style: { setProperty() {}, removeProperty() {} },
+    getBoundingClientRect: () => ({ top: 0, bottom: height, left: 0, right: width, width, height }),
+  };
+  const buildNode = (idx, rawId, docTopFn, h, rowKey = null) => ({
+    isConnected: true,
+    hasAttribute: attr => attr === "data-index",
+    getAttribute: attr => (attr === "data-index" ? String(idx) : attr === "data-row-id" ? rawId : attr === "data-row-key" ? rowKey : null),
+    getBoundingClientRect: () => {
+      const y = docTopFn() - topPx;
+      return { top: y, bottom: y + h, left: 0, right: width, width, height: h };
+    },
+  });
+  try {
+    fn({
+      scroller,
+      buildNode,
+      getTop: () => topPx,
+      setTop: next => {
+        topPx = next;
+      },
+      setTotalHeight: next => {
+        totalH = next;
+      },
+      triggerResize: entries => triggerRo(entries),
+    });
+  } finally {
+    if (prevHtml === undefined) delete globalThis.HTMLElement;
+    else globalThis.HTMLElement = prevHtml;
+    if (prevRo === undefined) delete globalThis.ResizeObserver;
+    else globalThis.ResizeObserver = prevRo;
+  }
+}
+
+test("2026-12-22 侧边会话单格上滑与划词跳变回归：flushSync 未测高新行防覆写锚点、scrollOffset 同帧桥接、跨断层选区不补齐中间行与侧边保活/分页契约", async () => {
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1")), "..");
+  const vtSrc = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"), "utf8");
+  const readerKeepAliveSrc = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/workspace/reader/WorkspaceReaderFileMenu.tsx"), "utf8");
+  const sideViewSrc = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/workspace/reader/SideSessionView.tsx"), "utf8");
+  const subagentViewSrc = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/workspace/reader/SubagentSessionView.tsx"), "utf8");
+  const convCtrlSrc = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/workspace/runtime/conversationController.ts"), "utf8");
+  const orchestratorSrc = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/engines/panel/panelMotionAnchorOrchestrator.ts"), "utf8");
+
+  // 1) 侧边/子智能体保活槽位禁止回退为 display:none，控制器绑定 backend 且轻量分页支持连字符线程 ID
+  assert.match(readerKeepAliveSrc, /pointer-events-none invisible absolute inset-0 -z-10 flex/);
+  assert.match(sideViewSrc, /sideController\.syncPaneBackend\(/);
+  assert.match(subagentViewSrc, /subagentController\.syncPaneBackend\(/);
+  assert.match(convCtrlSrc, /\/\^\(\?:claude\|antigravity\|agy\)\[:_-\]\/i\.test\(threadId\)/);
+  assert.match(orchestratorSrc, /resolveActiveReaderTranscriptElements/);
+  assert.match(vtSrc, /export function syncVirtualizerScrollOffset\b/);
+
+  // 2) W1 回归：scroll 监听内 TanStack flushSync 先挂载未测高长回复 row16(+2080px) 时，onUserScrollSettled 不得用未补偿 DOM 覆写旧锚点 row23
+  withMockAnchorEnv({ width: 500, height: 780, initialTop: 3120, initialHeight: 3900 }, env => {
+    let row23DocTop = 3140;
+    const writtenOffsets = [];
+    const row16 = env.buildNode(16, "msg-16", () => 1920, 2200);
+    const row23 = env.buildNode(23, "msg-23", () => row23DocTop, 420);
+    const list = { isConnected: true, clientWidth: 500, children: [row23], querySelector: () => null };
+
+    const anchorCtrl = createScrollAnchorController({ initialAutoFollow: true });
+    const exec = createTranscriptAnchorExecutor({
+      controller: anchorCtrl,
+      getScrollEl: () => env.scroller,
+      getListEl: () => list,
+      getRuntimeContext: () => ({ itemCount: 25, isStreamingOrRunning: false }),
+      onScrollTopWritten: val => writtenOffsets.push(val),
+    });
+    exec.attach();
+    exec.observeRow(row23);
+    env.triggerResize([{ target: row23 }]);
+
+    // 模拟滚轮上滑 1 格（-100px）：wheel 阶段先捕获 msg-23(topOffsetPx=20, baseline=3120)
+    exec.onUserScrollIntent();
+    anchorCtrl.onUserScrollIntent("up");
+    exec.onUserScrollSettled();
+    assert.deepEqual(exec.getReadingAnchor(), { rowId: "msg-23", topOffsetPx: 20 });
+
+    // 模拟 scroll 事件到达（topPx=3020），TanStack flushSync 挂载未测高长消息 row16（120->2200，把 row23 顶到 5220）
+    env.setTop(3020);
+    env.setTotalHeight(5980);
+    row23DocTop = 5220;
+    list.children = [row16, row23];
+    exec.observeRow(row16);
+    anchorCtrl.onScroll({ scrollTop: 3020, scrollHeight: 5980, clientHeight: 780, nowMs: 3000 });
+    exec.onUserScrollSettled();
+    assert.equal(exec.getReadingAnchor()?.rowId, "msg-23", "存在待首测新挂载行时 onUserScrollSettled 严禁误把上方未补偿长消息记为锚点");
+
+    // 同帧 W1 ResizeObserver 到达：必须精确补偿 +2080px（3020 -> 5100），使 msg-23 仅下移用户期望的 +100px（topOffsetPx=120），并同步回调 virtualizer
+    env.triggerResize([{ target: row16 }]);
+    assert.equal(env.getTop(), 5100, "单格上滑跨越 2200px 未测高长回复后 scrollTop 必须精确补偿至 5100");
+    assert.equal(writtenOffsets.at(-1), 5100, "W1 写入 scrollTop 后必须同帧回调同步虚拟器 scrollOffset");
+    assert.deepEqual(exec.getReadingAnchor(), { rowId: "msg-23", topOffsetPx: 120 });
+    exec.dispose();
+  });
+});
+
+test("2026-12-22 回归：多轮复用同名 data-row-id（如 agy-msg-5）时锚定执行器按唯一 data-row-key 精确匹配，杜绝万像素跳变", () => {
+  withMockAnchorEnv({ width: 489, height: 788, initialTop: 15600, initialHeight: 18000 }, env => {
+    // 两轮均使用 Antigravity 轮内步号生成的同名 data-row-id="agy-msg-5"，但 data-row-key 携带不同 turnId 作用域
+    const olderDup = env.buildNode(67, "agy-msg-5", () => 5600, 289, "s1\u0000t-old\u0000agy-msg-5");
+    const currentAnchor = env.buildNode(75, "agy-msg-5", () => 15720, 357, "s1\u0000t-new\u0000agy-msg-5");
+    const list = { isConnected: true, clientWidth: 489, children: [olderDup, currentAnchor], querySelector: () => null };
+
+    const anchorCtrl = createScrollAnchorController({ initialAutoFollow: false });
+    const exec = createTranscriptAnchorExecutor({
+      controller: anchorCtrl,
+      getScrollEl: () => env.scroller,
+      getListEl: () => list,
+      getRuntimeContext: () => ({ itemCount: 80, isStreamingOrRunning: false }),
+    });
+    exec.attach();
+    exec.observeRow(olderDup);
+    exec.observeRow(currentAnchor);
+    env.triggerResize([{ target: olderDup }, { target: currentAnchor }]);
+    exec.syncBaseline();
+    assert.deepEqual(exec.getReadingAnchor(), { rowId: "s1\u0000t-new\u0000agy-msg-5", topOffsetPx: 120 });
+
+    // 即使前序同名 agy-msg-5 在 list.children 中排在最前面，ResizeObserver 补偿仍必须严格命中 t-new 对应行（scrollTop 严禁暴跌到 5600 附近）
+    env.triggerResize([{ target: olderDup }]);
+    assert.equal(env.getTop(), 15600, "同名 data-row-id 场景下 ResizeObserver 不得误命中前序旧轮次引发万像素跳变");
+    exec.dispose();
+  });
+
+  const vtSrc = readFileSync(path.resolve(import.meta.dirname, "../apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"), "utf8");
+  assert.match(vtSrc, /data-row-key=\{String\(virtualRow\.key\)\}/, "虚拟行 DOM 必须输出唯一稳定的 data-row-key 供锚定执行器查询");
+  assert.match(vtSrc, /const rawKey = turnId \? `\$\{turnId\}\\u0000\$\{rawIdOrKey\}` : rawIdOrKey;/, "buildScopedTranscriptItemKeys 必须并入 turnId 作用域");
+  assert.match(
+    vtSrc,
+    /findRowIndexByAnchorKey\(currentItems, scopedItemKeysRef\.current, anchor\.rowId\)/,
+    "rangeExtractor 保活锚点须优先匹配唯一 scopedItemKeys",
+  );
+});
+
+test("2026-12-22 A->B->A 跨列宽会话切换贴底保持回归：首帧右侧轨零滞后同步、程序化多目标回声防误脱附、布局钳位同步基准与切离未补偿增高快照保护", () => {
+  // 1) 同一程序滚动窗口内连续两次程序贴底（S_wide=3800 -> S_narrow=4450）：滞后的 3800 回声仍须识别为程序滚动且绝不误脱附 autoFollow；
+  //    但偏离全部程序目标 >1.5px 的真实触屏惯性（3710）仍须立即放行。
+  const multiEchoCtrl = createScrollAnchorController({ initialAutoFollow: true });
+  multiEchoCtrl.markProgrammaticScroll(1000, 120);
+  multiEchoCtrl.syncScrollTop(3800);
+  multiEchoCtrl.markProgrammaticScroll(1004, 120);
+  multiEchoCtrl.syncScrollTop(4450);
+
+  const staleWideEcho = multiEchoCtrl.onScroll({ scrollTop: 3800, scrollHeight: 5150, clientHeight: 700, nowMs: 1012 });
+  assert.equal(staleWideEcho.isProgrammatic, true, "同窗口内前一次程序写入 3800 的异步回声必须被吸收，不得误判为 scrollingUp");
+  assert.equal(staleWideEcho.state.autoFollow, true, "滞后程序回声绝不能将 autoFollow 误置为 false");
+  assert.equal(multiEchoCtrl.getLastScrollTop(), 4450, "贴底态吸收旧回声时基准坐标须保持最新目标 4450");
+
+  const settledNarrowEcho = multiEchoCtrl.onScroll({ scrollTop: 4450, scrollHeight: 5150, clientHeight: 700, nowMs: 1020 });
+  assert.equal(settledNarrowEcho.isProgrammatic, true);
+  assert.equal(settledNarrowEcho.state.autoFollow, true);
+  assert.equal(settledNarrowEcho.state.showJumpToBottom, false);
+
+  const realUserMomentum = multiEchoCtrl.onScroll({ scrollTop: 3710, scrollHeight: 5150, clientHeight: 700, nowMs: 1035 });
+  assert.equal(realUserMomentum.isProgrammatic, false, "偏离全部程序目标 >1.5px 的真实上滑惯性必须立即放行");
+  assert.equal(realUserMomentum.scrollingUp, true);
+  assert.equal(realUserMomentum.state.autoFollow, false);
+
+  // 2) 容器变宽导致浏览器底层同步向下钳位 scrollTop（4450 -> 3800，writeControlledScrollTop 无需重写 DOM 返回 false），
+  //    紧接着流式吐字增高 +36px（4500 -> 4536）后上一拍钳位 scroll 事件才到达：follow 模式必须同步基准并维持 autoFollow=true。
+  withMockAnchorEnv({ width: 580, height: 700, initialTop: 4450, initialHeight: 5150 }, env => {
+    const syncedOffsets = [];
+    const list = { isConnected: true, clientWidth: 580, children: [], querySelector: () => null };
+    const clampCtrl = createScrollAnchorController({ initialAutoFollow: true });
+    clampCtrl.onScroll({ scrollTop: 4450, scrollHeight: 5150, clientHeight: 700, nowMs: 500 });
+    assert.equal(clampCtrl.getLastScrollTop(), 4450);
+
+    const exec = createTranscriptAnchorExecutor({
+      controller: clampCtrl,
+      getScrollEl: () => env.scroller,
+      getListEl: () => list,
+      getRuntimeContext: () => ({ itemCount: 20, isStreamingOrRunning: true }),
+      onScrollTopWritten: top => syncedOffsets.push(top),
+    });
+    exec.attach();
+
+    // 模拟列宽变宽：scrollHeight 从 5150 缩至 4500，浏览器布局引擎同步把 scrollTop 从 4450 钳位至 3800
+    env.scroller.clientWidth = 950;
+    list.clientWidth = 950;
+    env.setTotalHeight(4500);
+    env.setTop(3800);
+    env.triggerResize([{ target: env.scroller }]);
+    assert.equal(clampCtrl.getLastScrollTop(), 3800, "浏览器向下钳位后 W1 follow 分支必须同步更新 controller 基准坐标为 3800");
+    assert.equal(syncedOffsets.at(-1), 3800, "浏览器向下钳位后必须同步通知虚拟器更新 scrollOffset");
+
+    // 钳位 scroll 事件派发前后台流式追加 +36px（scrollHeight=4536, maxScrollTop=3836）：到达的 scrollTop=3800 不得误判为上滑脱附
+    env.setTotalHeight(4536);
+    const afterClampAndStream = clampCtrl.onScroll({ scrollTop: 3800, scrollHeight: 4536, clientHeight: 700, nowMs: 520 });
+    assert.equal(afterClampAndStream.state.autoFollow, true, "列宽钳位叠加流式增高不得误触发 autoFollow=false");
+    exec.dispose();
+  });
+
+  // 3) 跨组件源码契约：切会话首帧右侧轨零滞后同步、anchorExecutor.attach 位于 useLayoutEffect、未补偿流式增高不污染贴底快照
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1")), "..");
+  const appSrc = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/workspace/WorkspaceApp.tsx"), "utf8");
+  const rootAppSrc = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  const readerSrc = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/workspace/reader/WorkspaceReader.tsx"), "utf8");
+  const readerHooksSrc = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/workspace/reader/useReaderHooks.ts"), "utf8");
+  const vtSrc = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"), "utf8");
+
+  assert.match(appSrc, /const isReaderScopeSwitching = syncedReaderScopeRef\.current !== activeScopeKey;/);
+  assert.match(appSrc, /isReaderScopeSwitching \? readerOpen : rightPushSnap\.isPreparing \? !rightPushSnap\.open : rightPushSnap\.open/);
+  assert.match(readerSrc, /const activeScopeKey = sessionScopeKey !== undefined \? sessionScopeKey : storeActiveScopeKey;/);
+  assert.match(readerSrc, /isScopeSwitching \? sessionOpen : sessionOpen \|\| panelSnapshot\.open \|\| panelSnapshot\.isTransitioning/);
+  assert.match(readerHooksSrc, /sessionWidthRef\.current = sessionWidth;/);
+  assert.match(rootAppSrc, /useLayoutEffect\(\(\) => \{\s*if \(useReaderStore\.getState\(\)\.activeScopeKey !== activeScopeKey\)/);
+  assert.match(vtSrc, /useLayoutEffect\(\(\) => \{\s*anchorExecutor\.attach\(\);\s*\}, \[anchorExecutor, itemsLength\]\);/);
+  assert.match(vtSrc, /const autoFollow = state\.autoFollow && \(distanceFromBottom <= BOTTOM_SNAP_THRESHOLD_PX \|\| uncompensatedGrowthOnly\);/);
+  assert.match(vtSrc, /if \(!transientProgrammaticFollowGap\) \{\s*onAfterScroll\(el\);\s*\}/);
+});
+
+test("2026-12-22 S5 回归：跨行划词选区按稳定行键（startKey/endKey）追踪，顶部 prepend 加载更早历史后仍保活原选区行不丢失", () => {
+  const vtSrc = readFileSync(path.resolve(import.meta.dirname, "../apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"), "utf8");
+  assert.match(vtSrc, /export function resolveSelectionPinnedIndexRange\(/);
+  assert.match(vtSrc, /resolveSelectionPinnedIndexRange\(selectionPinnedRangeRef\.current, scopedItemKeysRef\.current\)/);
+  assert.match(vtSrc, /\(\) => scopedItemKeysRef\.current,\s*\);\s*\},/);
+  assert.match(vtSrc, /readonly startKey\?: string;\s*readonly endKey\?: string;/);
+});
+
+test("2026-12-22 S8 回归：非 scroll 高度变化（如 Mermaid 源码切回图表或离底后台流式增长）同步更新回底按钮显隐且不改 autoFollow", () => {
+  // 1) 纯状态机：折叠态 clientHeight=0 不改状态，离底态变高超 100px 立刻显按钮、缩矮回 <=100px 立刻隐按钮，且不误改 autoFollow / lastScrollTop
+  const ctrl = createScrollAnchorController({ initialAutoFollow: false });
+  ctrl.onScroll({ scrollTop: 3490, scrollHeight: 4280, clientHeight: 790, nowMs: 100 });
+  assert.equal(ctrl.getState().showJumpToBottom, false);
+  assert.equal(ctrl.getState().autoFollow, false);
+
+  ctrl.syncJumpToBottomVisibility({ scrollTop: 3490, scrollHeight: 5022, clientHeight: 0 });
+  assert.equal(ctrl.getState().showJumpToBottom, false);
+
+  const grown = ctrl.syncJumpToBottomVisibility({ scrollTop: 3490, scrollHeight: 5022, clientHeight: 790 });
+  assert.equal(grown.showJumpToBottom, true);
+  assert.equal(grown.autoFollow, false);
+  assert.equal(ctrl.getLastScrollTop(), 3490);
+
+  const shrunk = ctrl.syncJumpToBottomVisibility({ scrollTop: 3490, scrollHeight: 4280, clientHeight: 790 });
+  assert.equal(shrunk.showJumpToBottom, false);
+  assert.equal(shrunk.autoFollow, false);
+
+  // 2) W1 ResizeObserver 集成：无 scroll 事件触发下 Mermaid 撑高 +742px 后回底按钮同步显现
+  withMockAnchorEnv({ width: 950, height: 790, initialTop: 3490, initialHeight: 4280 }, env => {
+    const c = createScrollAnchorController({ initialAutoFollow: false });
+    c.onScroll({ scrollTop: 3490, scrollHeight: 4280, clientHeight: 790, nowMs: 200 });
+    assert.equal(c.getState().showJumpToBottom, false);
+    const exec = createTranscriptAnchorExecutor({
+      controller: c,
+      getScrollEl: () => env.scroller,
+      getListEl: () => ({ isConnected: true, clientWidth: 950, children: [], querySelector: () => null }),
+      getRuntimeContext: () => ({ itemCount: 10, isStreamingOrRunning: false }),
+    });
+    exec.attach();
+    env.setTotalHeight(5022);
+    env.triggerResize([{ target: env.scroller }]);
+    assert.equal(c.getState().showJumpToBottom, true);
+    assert.equal(c.getState().autoFollow, false);
+    assert.equal(env.scroller.scrollTop, 3490);
+    exec.dispose();
+  });
 });

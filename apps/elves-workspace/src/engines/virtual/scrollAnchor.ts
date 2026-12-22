@@ -112,6 +112,12 @@ export interface ScrollAnchorScrollInput {
   readonly nowMs?: number;
 }
 
+export interface ScrollAnchorViewportMetricsInput {
+  readonly scrollTop: number;
+  readonly scrollHeight: number;
+  readonly clientHeight: number;
+}
+
 export interface ScrollAnchorScrollResult {
   readonly distanceFromBottom: number;
   readonly isProgrammatic: boolean;
@@ -175,6 +181,8 @@ export interface ScrollAnchorController {
   onUserScrollIntent: (direction: UserScrollDirection) => ScrollAnchorState;
   onScroll: (input: ScrollAnchorScrollInput) => ScrollAnchorScrollResult;
   onContentResize: (input: ScrollAnchorContentResizeInput) => ScrollAnchorContentResizeResult;
+  /** 同步非 scroll 事件引起的视口距底变化（如 Mermaid 切换、离底后台流式增长、过程明细展开/折叠）对回底按钮显隐的影响，不修改 autoFollow 或 lastScrollTop */
+  syncJumpToBottomVisibility: (input: ScrollAnchorViewportMetricsInput) => ScrollAnchorState;
   jumpToBottom: () => ScrollAnchorState;
   onUserSendMessage: () => ScrollAnchorState;
   markProgrammaticScroll: (nowMs?: number, durationMs?: number) => ScrollAnchorState;
@@ -187,6 +195,7 @@ export interface ScrollAnchorController {
   armExtraTolerance: (tolerancePx: number, durationMs?: number, nowMs?: number) => void;
   shouldWriteScrollTop: (currentScrollTop: number, targetScrollTop: number) => boolean;
   syncScrollTop: (scrollTop: number) => void;
+  getLastScrollTop: () => number | null;
   reset: (options?: { readonly autoFollow?: boolean }) => ScrollAnchorState;
   /** 可选推栏运动执行器桥接（由 VirtualizedTranscript 绑定，供推栏协调器经 scrollAnchorRef 直接调用） */
   layoutMotion?: ScrollAnchorLayoutMotionBridge | null;
@@ -226,6 +235,7 @@ interface ScrollAnchorRuntime {
   shrinkBufferPx: number;
   programmaticScrollUntilMs: number;
   programmaticScrollTargetTop: number | null;
+  readonly programmaticScrollTargets: number[];
   programmaticNavUntilMs: number;
   programmaticNavTargetTop: number | null;
   extraTolerancePx: number;
@@ -244,9 +254,29 @@ function clearRuntimeToleranceHold(rt: ScrollAnchorRuntime): void {
   rt.holdFollowUntilMs = 0;
 }
 
+const MAX_PROGRAMMATIC_SCROLL_TARGETS = 8;
+
 function clearRuntimeProgrammaticScroll(rt: ScrollAnchorRuntime): void {
   rt.programmaticScrollUntilMs = 0;
   rt.programmaticScrollTargetTop = null;
+  rt.programmaticScrollTargets.length = 0;
+}
+
+function matchesAnyProgrammaticScrollTarget(rt: ScrollAnchorRuntime, clampedScrollTop: number, maxScrollTop: number): boolean {
+  if (rt.programmaticScrollTargetTop === null && rt.programmaticScrollTargets.length === 0) {
+    return true;
+  }
+  for (let i = rt.programmaticScrollTargets.length - 1; i >= 0; i -= 1) {
+    const candidate = Math.min(maxScrollTop, rt.programmaticScrollTargets[i]!);
+    if (Math.abs(clampedScrollTop - candidate) <= PROGRAMMATIC_SCROLL_ECHO_EPSILON_PX) {
+      return true;
+    }
+  }
+  if (rt.programmaticScrollTargetTop !== null) {
+    const effectiveTargetTop = Math.min(maxScrollTop, rt.programmaticScrollTargetTop);
+    return Math.abs(clampedScrollTop - effectiveTargetTop) <= PROGRAMMATIC_SCROLL_ECHO_EPSILON_PX;
+  }
+  return false;
 }
 
 function clearRuntimeProgrammaticNavigation(rt: ScrollAnchorRuntime): void {
@@ -346,10 +376,9 @@ function processScrollAnchorScroll(rt: ScrollAnchorRuntime, input: ScrollAnchorS
 
   const inProgrammaticWindow = rt.programmaticScrollUntilMs > 0 && now < rt.programmaticScrollUntilMs;
   if (inProgrammaticWindow) {
-    const effectiveTargetTop = rt.programmaticScrollTargetTop === null ? null : Math.min(maxScrollTop, rt.programmaticScrollTargetTop);
-    const matchesProgrammaticTarget = effectiveTargetTop === null || Math.abs(clampedScrollTop - effectiveTargetTop) <= PROGRAMMATIC_SCROLL_ECHO_EPSILON_PX;
-    if (matchesProgrammaticTarget) {
-      rt.lastScrollTop = clampedScrollTop;
+    if (matchesAnyProgrammaticScrollTarget(rt, clampedScrollTop, maxScrollTop)) {
+      const latestTarget = rt.programmaticScrollTargetTop === null ? clampedScrollTop : Math.min(maxScrollTop, rt.programmaticScrollTargetTop);
+      rt.lastScrollTop = rt.autoFollow ? Math.max(clampedScrollTop, latestTarget) : clampedScrollTop;
       rt.showJumpToBottom = distanceFromBottom > SCROLL_BUTTON_SHOW_THRESHOLD_PX;
       const state = emitRuntimeIfChanged(rt);
       return { distanceFromBottom, isProgrammatic: true, scrollingUp: false, scrollingDown: false, trimmedBufferPx: 0, state };
@@ -474,6 +503,7 @@ export function createScrollAnchorController(options: ScrollAnchorControllerOpti
     shrinkBufferPx: 0,
     programmaticScrollUntilMs: 0,
     programmaticScrollTargetTop: null,
+    programmaticScrollTargets: [],
     programmaticNavUntilMs: 0,
     programmaticNavTargetTop: null,
     extraTolerancePx: 0,
@@ -536,6 +566,9 @@ export function createScrollAnchorController(options: ScrollAnchorControllerOpti
 
   function markProgrammaticScroll(nowMs?: number, durationMs?: number): ScrollAnchorState {
     const now = rt.resolveNow(nowMs);
+    if (rt.programmaticScrollUntilMs <= 0 || now >= rt.programmaticScrollUntilMs) {
+      rt.programmaticScrollTargets.length = 0;
+    }
     const duration = typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs > 0 ? durationMs : defaultSuppressMs;
     rt.programmaticScrollUntilMs = Math.max(rt.programmaticScrollUntilMs, now + duration);
     rt.programmaticScrollTargetTop = null;
@@ -554,8 +587,26 @@ export function createScrollAnchorController(options: ScrollAnchorControllerOpti
       rt.lastScrollTop = clamped;
       if (rt.programmaticScrollUntilMs > 0) {
         rt.programmaticScrollTargetTop = clamped;
+        const lastRecorded = rt.programmaticScrollTargets[rt.programmaticScrollTargets.length - 1];
+        if (lastRecorded === undefined || Math.abs(lastRecorded - clamped) > SCROLL_DIRECTION_EPSILON_PX) {
+          if (rt.programmaticScrollTargets.length >= MAX_PROGRAMMATIC_SCROLL_TARGETS) {
+            rt.programmaticScrollTargets.shift();
+          }
+          rt.programmaticScrollTargets.push(clamped);
+        }
       }
     }
+  }
+
+  function syncJumpToBottomVisibility(input: ScrollAnchorViewportMetricsInput): ScrollAnchorState {
+    const safeScrollHeight = toNonNegativeFinite(input.scrollHeight);
+    const safeClientHeight = toNonNegativeFinite(input.clientHeight);
+    if (safeClientHeight <= 0) return rt.cachedState;
+    const maxScrollTop = Math.max(0, safeScrollHeight - safeClientHeight);
+    const clampedScrollTop = Math.max(0, Math.min(maxScrollTop, toNonNegativeFinite(input.scrollTop)));
+    const distanceFromBottom = Math.max(0, safeScrollHeight - rt.shrinkBufferPx - safeClientHeight - clampedScrollTop);
+    rt.showJumpToBottom = distanceFromBottom > SCROLL_BUTTON_SHOW_THRESHOLD_PX;
+    return emitRuntimeIfChanged(rt);
   }
 
   function reset(resetOptions?: { readonly autoFollow?: boolean }): ScrollAnchorState {
@@ -582,6 +633,7 @@ export function createScrollAnchorController(options: ScrollAnchorControllerOpti
     onUserScrollIntent,
     onScroll: input => processScrollAnchorScroll(rt, input),
     onContentResize: input => processScrollAnchorContentResize(rt, input),
+    syncJumpToBottomVisibility,
     jumpToBottom: pinToBottomNow,
     onUserSendMessage: pinToBottomNow,
     markProgrammaticScroll,
@@ -592,6 +644,7 @@ export function createScrollAnchorController(options: ScrollAnchorControllerOpti
     armExtraTolerance: (tolerancePx, durationMs, nowMs) => armRuntimeExtraTolerance(rt, tolerancePx, durationMs, nowMs),
     shouldWriteScrollTop,
     syncScrollTop,
+    getLastScrollTop: () => rt.lastScrollTop,
     reset,
   };
 }

@@ -1784,6 +1784,10 @@ impl Antigravity {
 
     /// 在调用方已持有 `discover:<inst_id>` 锁的前提下，执行单会话原生磁盘清理并核验。
     async fn cleanup_native_disk_unlocked(&self, c: &Conversation) -> bool {
+        // Debug 并存版与正式版共享原生 ~/.gemini/antigravity-cli/ 目录，禁止清理临时侧边原生磁盘文件。
+        if crate::paths::is_debug_edition() {
+            return false;
+        }
         let inst_id = c.config.instance_id();
         if c.native_id.is_empty()
             || crate::session_store_bridge::is_blocked_by_deletion_barrier(
@@ -2136,6 +2140,10 @@ impl Antigravity {
     /// 由 `sweep_deferred_native_cleanups`（宿主退出事件、30 秒定时巡检与启动恢复）单一入口调度，
     /// 待原 `Draining` 宿主自然退出释放 `.db` 句柄后及时补完盘面与 `turns` 清理，避免重复竞态或泄漏至进程重启。
     pub(super) async fn sweep_pending_ephemeral_sides(&self) -> usize {
+        // Debug 并存版禁止后台巡检清理共享的正式版临时侧边原生目录。
+        if crate::paths::is_debug_edition() {
+            return 0;
+        }
         let Ok(_lifecycle) = self.lifecycle_gate.try_read() else {
             return 0;
         };

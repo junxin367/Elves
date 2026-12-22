@@ -503,7 +503,9 @@ export function useReaderPanelPush({
   const onResizingChangeRef = useRef(onResizingChange);
   const onWidthChangeRef = useRef(onWidthChange);
   const activeScopeKeyRef = useRef(activeScopeKey);
+  activeScopeKeyRef.current = activeScopeKey;
   const maxAvailableWidthRef = useRef(maxAvailableWidth);
+  maxAvailableWidthRef.current = maxAvailableWidth;
 
   useEffect(() => {
     onLockRef.current = onLockScrollAnchor;
@@ -511,9 +513,7 @@ export function useReaderPanelPush({
     onOpenChangeRef.current = onOpenChange;
     onResizingChangeRef.current = onResizingChange;
     onWidthChangeRef.current = onWidthChange;
-    activeScopeKeyRef.current = activeScopeKey;
-    maxAvailableWidthRef.current = maxAvailableWidth;
-  }, [onLockScrollAnchor, onUnlockScrollAnchor, onOpenChange, onResizingChange, onWidthChange, activeScopeKey, maxAvailableWidth]);
+  }, [onLockScrollAnchor, onUnlockScrollAnchor, onOpenChange, onResizingChange, onWidthChange]);
 
   const [internalController] = useState<PanelPushController | null>(() =>
     externalController
@@ -536,12 +536,9 @@ export function useReaderPanelPush({
   const commitRaf2Ref = useRef<number | null>(null);
   const activeTransitionTokenRef = useRef<number | null>(null);
   const sessionWidthRef = useRef<number>(sessionWidth);
+  sessionWidthRef.current = sessionWidth;
   const prevScopeRef = useRef<string | null>(activeScopeKey);
   const prevMobileRef = useRef<boolean>(effectiveIsMobile);
-
-  useEffect(() => {
-    sessionWidthRef.current = sessionWidth;
-  }, [sessionWidth]);
 
   const settleActivePanelTransition = useCallback(() => {
     const settled = cancelAndCompleteReaderTransition({ commitRafRef, commitRaf2Ref, fallbackTimerRef, activeTransitionTokenRef }, controller);

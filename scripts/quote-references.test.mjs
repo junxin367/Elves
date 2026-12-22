@@ -1734,6 +1734,21 @@ test("[LP-0160] VirtualizedTranscript 跨多轮划词选区经 selectionchange �
   const reclaimed = vtMod.mergeSelectionPinnedRange([26, 27, 28, 29, 30, 31], pinnedRange, items.length);
   assert.equal(reclaimed.includes(1), false, "释放选区后离屏轮次必须被虚拟列表回收");
 
+  // 2026-12-22 S5 回归：携带 startKey/endKey 的选区在顶部 prepend 后动态解析为平移后下标，避免误卸载丢失选区
+  const scopedKeys = items.map((it, idx) => `s1\u0000t-${idx}\u0000${it.id}`);
+  const keyedPin = vtMod.collectSelectionPinnedIndexRange({ isCollapsed: false, anchorNode: anchorText, focusNode: focusText }, scrollEl, items, scopedKeys);
+  assert.deepEqual(keyedPin, { start: 1, end: 3, startKey: "s1\u0000t-1\u0000t-1", endKey: "s1\u0000t-3\u0000t-3" });
+  const prependedKeys = ["s1\u0000old-0\u0000o-0", "s1\u0000old-1\u0000o-1", "s1\u0000old-2\u0000o-2", ...scopedKeys];
+  assert.deepEqual(vtMod.resolveSelectionPinnedIndexRange(keyedPin, prependedKeys), { start: 4, end: 6 });
+  assert.deepEqual(
+    vtMod.resolveSelectionPinnedIndexRange(
+      keyedPin,
+      prependedKeys.filter(k => k !== "s1\u0000t-3\u0000t-3"),
+    ),
+    { start: 4, end: 4 },
+  );
+  assert.equal(vtMod.resolveSelectionPinnedIndexRange(keyedPin, ["s1\u0000other"]), null);
+
   // dispose 彻底清理 document selectionchange 监听
   dispose();
   assert.equal(listeners.get("selectionchange")?.size, 0, "dispose() 必须彻底移除 document selectionchange 监听");
