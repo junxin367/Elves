@@ -14,6 +14,14 @@ on:
         options:
           - aarch64-apple-darwin
           - x86_64-apple-darwin
+      runner:
+        description: "GitHub Actions macOS runner（arm64 排队拥堵时可选 macos-15-intel 交叉构建）"
+        required: false
+        default: "macos-latest"
+        type: choice
+        options:
+          - macos-latest
+          - macos-15-intel
   push:
     tags:
       - "macos-*"
@@ -28,7 +36,7 @@ concurrency:
 jobs:
   macos-client:
     name: Build Elves macOS (${{ inputs.target || 'aarch64-apple-darwin' }})
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner || 'macos-latest' }}
     timeout-minutes: 60
     env:
       MACOS_TARGET: ${{ inputs.target || 'aarch64-apple-darwin' }}
