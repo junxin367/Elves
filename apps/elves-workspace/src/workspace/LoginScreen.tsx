@@ -3,6 +3,7 @@ import { type ClipboardEvent, type FormEvent, type ReactNode, type RefObject, us
 import type { PwaCacheState, SettingsRuntimeBridge } from "../pages/settings/runtimeBridge";
 import { DeferredPageHost } from "./lazyModuleLoader";
 import { ACCESS_KEY_PATTERN, type AuthControllerState } from "./runtime/authController";
+import { RemoteBackgroundMirrorLayer } from "./shell/RemoteBackgroundMirrorLayer";
 import { SettingsStage, useSettingsStageTransition } from "./shell/SettingsStage";
 
 const LOGIN_LOCKED_POLL_MS = 5_000;
@@ -433,10 +434,13 @@ export function ColdStartBootOverlay({
       data-slot="elves-boot-overlay"
       aria-hidden={leaving ? "true" : undefined}
       className={cn(
-        "fixed inset-0 z-[500] bg-[var(--bg)] text-[var(--text)] transition-opacity duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none",
+        "fixed inset-0 z-[500] isolate bg-[var(--bg)] text-[var(--text)] transition-opacity duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none",
         leaving ? "pointer-events-none opacity-0" : "opacity-100",
       )}
     >
+      {/* 用户要求冷启动遮罩在首帧之后持续保留设置的背景图与透明度：
+          不可改为透明底（否则会透出底层正在加载的工作区/欢迎页），须保留不透明 var(--bg) + isolate 并在内部镜像顶层 #remote-background。 */}
+      <RemoteBackgroundMirrorLayer dataSlot="boot-overlay-background" />
       <BootSplashLayout
         caption={displayedCaption}
         showSpinner={Boolean(displayedCaption)}

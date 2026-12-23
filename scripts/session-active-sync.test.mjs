@@ -1402,6 +1402,47 @@ test("冷启动描述防闪跳帧策略、中性文案与遮罩退出门控（�
   const rootSrcForBoot = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
   assert.match(rootSrcForBoot, /bootRestoreState\.status === "opening-thread"\s*\?\s*"正在加载最新消息…"\s*:\s*"正在加载工作区…"/);
   assert.match(rootSrcForBoot, /bootOverlayLeaving \? frozenBootCaptionRef\.current : rawBootOverlayCaption/);
+  // 长期回归：已登录冷启动遮罩保留不透明 var(--bg) + isolate 阻隔底层欢迎页，同时镜像顶层 #remote-background 延续背景透明度
+  const [React, { renderToStaticMarkup }] = await Promise.all([import("react"), import("react-dom/server")]);
+  const prevDocDesc = Object.getOwnPropertyDescriptor(globalThis, "document");
+  const mockBgImage = {
+    hidden: false,
+    style: { opacity: "0.3", objectFit: "cover" },
+    getAttribute: name => (name === "src" ? "/backgrounds/misty-peaks.svg" : null),
+  };
+  Object.defineProperty(globalThis, "document", {
+    configurable: true,
+    value: { getElementById: id => (id === "remote-background" ? mockBgImage : null) },
+  });
+  try {
+    const withBgHtml = renderToStaticMarkup(
+      React.createElement(loginMod.ColdStartBootOverlay, {
+        caption: "正在加载最新消息…",
+        leaving: false,
+        slow: false,
+        onSkip: () => {},
+      }),
+    );
+    assert.match(withBgHtml, /data-slot="elves-boot-overlay"[^>]*class="[^"]*\bisolate\b[^"]*\bbg-\[var\(--bg\)\]/);
+    assert.match(withBgHtml, /data-remote-background-mirror="true"/);
+    assert.match(withBgHtml, /data-slot="boot-overlay-background"/);
+    assert.match(withBgHtml, /src="\/backgrounds\/misty-peaks\.svg"/);
+    assert.match(withBgHtml, /style="opacity:0\.3;object-fit:cover"/);
+
+    mockBgImage.hidden = true;
+    const withoutBgHtml = renderToStaticMarkup(
+      React.createElement(loginMod.ColdStartBootOverlay, {
+        caption: "正在加载工作区…",
+        leaving: false,
+        slow: false,
+        onSkip: () => {},
+      }),
+    );
+    assert.doesNotMatch(withoutBgHtml, /data-remote-background-mirror="true"/, "未启用背景图时冷启动遮罩不得渲染镜像背景图片");
+  } finally {
+    if (prevDocDesc) Object.defineProperty(globalThis, "document", prevDocDesc);
+    else delete globalThis.document;
+  }
   const motionSheet = loadUiStylesheet("app-workspace");
   const disabledNewChatRule = motionSheet.allRules.find(rule =>
     rule.selectorText?.includes('[data-sidebar-new-session="true"][data-entering="true"]:disabled'),
