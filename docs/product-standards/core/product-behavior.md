@@ -344,6 +344,8 @@ Harness 工作区与独立代理管理器（通过 `@harness-ui/*` 与 `@harness
 
 ### Elves 安装、启动与 Harness
 
+- **冷启动统一常驻视图（2026-12-23）**：PC 原生启动页（`apps/elves/web/`）、Android 本地资源校验页（`MainActivity.startSessionPage`）、Harness 首帧 HTML/CSS（`assets/harness/index.html`、`styles/boot.css`）以及 React `InitialLoadingView` / `NativeInitRecoveryView` / `RemoteReconnectPanel` / `ColdStartBootOverlay` 统一使用单一常驻无底板蝶翼折光琉璃 SVG Logo（PC `72×72` / 手机 `60×60`，非圆形，浅深配对）、`Elves` 标题（`24px` / `21px`）、`4:6` 偏上重心、固定 `24px` 描述槽与固定 `92px` 预留辅助槽，切换描述或出现错误按钮时 Logo `0px` 位移。首帧 `150ms` 内仅展示 Logo 与标题，已显示描述后停留不足 `180ms` 的中间步骤直接跳过；超过 `4s` 或异常时在预留 `92px` 槽位淡入恢复说明/重试按钮；已登录冷启动期间常驻遮罩等待 `restoreWorkspaceLastSession()` 与目标会话首屏历史/错误落地后再以 `220ms` 淡出（确认无上次会话则直接淡出显示欢迎页），消除欢迎页闪现；Android 容器、桌面无缓存端与子 frame 的 `pwa.js` 在环境判定完成前不得写入 `"正在加载远程会话…"`。
+
 安装包部署 `elves.exe`、`elves-manager.exe` 及卸载程序；桌面和完成页提供“Elves”，开始菜单同时提供“Elves 代理管理器”。代理管理器也可从 Elves 托盘菜单“打开代理管理器”启动，同一时间只运行一个，再次打开唤回原窗口，规则见 [Windows 客户端“原生窗口与生命周期”](../clients/windows-workspace.md#原生窗口与生命周期)。Harness 执行后端通过 `elves.exe --harness-service` 运行，管理器不再嵌入 Harness；旧 launcher、任务看板和 Codex App 注入代码继续删除。安装程序默认按当前用户权限运行并安装到 `$LOCALAPPDATA\Programs\Elves`；若检测到已有安装目录（如历史安装的 `Program Files` 目录）当前无写权限，保持原安装路径不变并自动按需请求管理员提权完成覆盖安装与卸载，同时向提权进程透传实际使用者的 `ELVES_STATE_DIR` 与快捷方式目录，避免 UAC 换账号读错数据目录，完成页在提权状态下回归普通桌面用户权限启动 Elves。
 
 安装包仅在用户明确要求时构建。普通修改、检查、提交推送或单独编译程序，不自动附带安装包构建。

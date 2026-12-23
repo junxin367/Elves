@@ -53,30 +53,34 @@ test("UnavailableFileCard 保留 48x56 独立格式图标盒，主会话历史�
   }
 });
 
-test("启动首屏 index.html 与 boot.css 回归基线 6072e9be6（4:6 偏上纯静态文案、无 Spinner、零内联样式与零 !important）", () => {
+test("启动首屏 index.html 与 boot.css 统一为常驻无底板 Logo（非圆形）、4:6 重心、24px/92px 预留槽位与零内联样式", () => {
   const html = readRepoFile("assets/harness/index.html");
-  assert.match(
-    html,
-    /<main class="initial-loading" role="status" aria-live="polite">\s*(?:<!--[\s\S]*?-->\s*)?<p id="initial-loading-status">正在加载工作区…<\/p>/,
-  );
-  assert.equal(html.includes("initial-loading-head"), false, "index.html 不得再渲染 .initial-loading-head");
-  assert.equal(html.includes("initial-loading-spinner"), false, "index.html 不得再渲染首屏星轨彗星 Spinner，保持与 React InitialLoadingView 一致无跳变");
+  assert.match(html, /<main class="initial-loading boot-splash" role="status" aria-live="polite" data-html-boot="true">/);
+  assert.match(html, /class="boot-logo boot-logo--light" src="\/icons\/elves-logo-light\.svg"/);
+  assert.match(html, /class="boot-logo boot-logo--dark" src="\/icons\/elves-logo\.svg"/);
+  assert.match(html, /<h1 class="boot-splash-title">Elves<\/h1>/);
+  assert.match(html, /<p id="initial-loading-status" class="boot-splash-status">正在加载工作区…<\/p>/);
+  assert.match(html, /<div class="boot-splash-aux">[\s\S]*?<details id="initial-loading-recovery"/);
+  assert.equal(html.includes("initial-loading-head"), false, "index.html 不得再渲染旧 .initial-loading-head");
+  assert.equal(html.includes("initial-loading-spinner"), false, "index.html 首帧不得渲染额外静态 Spinner");
   assert.doesNotMatch(html, /\bstyle=/, "index.html 须遵守严苛 CSP（style-src 'self'），禁止内联 style 属性");
+  assert.doesNotMatch(html, /正在加载远程会话/, "首屏 HTML 不得出现“正在加载远程会话…”");
 
   const sheet = loadHarnessCss();
   const rootEntries = sheet.getDeclarationEntries(".initial-loading");
   assert.ok(rootEntries.length > 0, "boot.css 必须包含 .initial-loading 规则");
-  for (const entry of rootEntries) {
-    assert.equal(entry.important, false, `boot.css .initial-loading 禁止 !important: ${entry.prop}`);
+  for (const selector of [
+    ".initial-loading",
+    ".initial-loading.boot-splash",
+    ".boot-splash-logo",
+    ".boot-splash-desc",
+    ".boot-splash-status",
+    ".boot-splash-aux",
+  ]) {
+    for (const entry of sheet.getDeclarationEntries(selector)) {
+      assert.equal(entry.important, false, `boot.css ${selector} 禁止 !important: ${entry.prop}`);
+    }
   }
-  assert.ok(
-    rootEntries.some(e => e.prop === "max-width" && e.value === "480px"),
-    "boot.css .initial-loading 须限定 max-width: 480px",
-  );
-  assert.ok(
-    rootEntries.some(e => e.prop === "color" && e.value === "var(--muted)"),
-    "boot.css .initial-loading 文字须使用 var(--muted)",
-  );
   const beforeEntries = sheet.getDeclarationEntries(".initial-loading::before");
   const afterEntries = sheet.getDeclarationEntries(".initial-loading::after");
   assert.ok(
@@ -87,12 +91,27 @@ test("启动首屏 index.html 与 boot.css 回归基线 6072e9be6（4:6 偏上�
     afterEntries.some(e => e.prop === "flex" && e.value === "6 0 0"),
     "boot.css .initial-loading::after 须为 4:6 弹簧下半段（flex: 6 0 0）",
   );
-  assert.equal(sheet.getDeclarationEntries(".initial-loading-head").length, 0, "boot.css 不得保留已移除的 .initial-loading-head");
-  assert.equal(sheet.getDeclarationEntries(".initial-loading-spinner").length, 0, "boot.css 不得保留已移除的 .initial-loading-spinner");
-  const recoveryEntries = sheet.getDeclarationEntries("#initial-loading-recovery");
+  assert.ok(
+    sheet.getDeclarationEntries(".boot-splash-desc").some(e => e.prop === "min-height" && e.value === "24px"),
+    "boot.css .boot-splash-desc 须锁定 min-height: 24px 防止描述切换抖动",
+  );
+  assert.ok(
+    sheet.getDeclarationEntries(".boot-splash-aux").some(e => e.prop === "min-height" && e.value === "92px"),
+    "boot.css .boot-splash-aux 须预留 min-height: 92px 防止慢启动/错误按钮推挤 Logo",
+  );
+  assert.ok(
+    sheet.getDeclarationEntries(".boot-splash-logo").some(e => e.prop === "width" && e.value === "72px"),
+    "boot.css .boot-splash-logo PC 端须固定 72px",
+  );
   assert.equal(
-    recoveryEntries.some(e => e.prop === "border"),
+    sheet.getDeclarationEntries(".boot-splash-logo").some(e => e.prop === "border-radius"),
     false,
-    "boot.css #initial-loading-recovery 须保持基线无边框",
+    "启动页无底板蝶翼 Logo 不得套用圆形裁切 border-radius",
+  );
+  const bootCss = readRepoFile("assets/harness/styles/boot.css");
+  assert.match(
+    bootCss,
+    /@media \(prefers-reduced-motion: reduce\)[\s\S]*?\.boot-splash-aux\s*\{[\s\S]*?opacity:\s*0;[\s\S]*?pointer-events:\s*none;/,
+    "减弱动态效果下未超时的恢复槽位须保持隐藏，不得在首帧露出",
   );
 });

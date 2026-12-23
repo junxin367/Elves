@@ -14,6 +14,7 @@ import {
   collectIconExtensionClasses,
   EXPECTED_STYLE_LAYERS,
   validateLayeredCssRules,
+  validateNoDuplicatedHostRuntimeModules,
   validateSingleSourceMainSessionBoundary,
   validateStaticArchitectureContracts,
   validateStyleEntryLayerPrelude,
@@ -2048,6 +2049,20 @@ test("check-harness-assets（ARCH-R18 AST 门禁）：Biome 多行折行、尾�
   assert.ok(contractFindings.some(msg => msg.includes("bad-contracts.js") && msg.includes("裸调编辑器 .focus()")));
   assert.equal(
     contractFindings.some(msg => msg.includes("safe-contracts.js")),
+    false,
+  );
+});
+
+test("check-harness-assets 宿主共享运行时单例门禁：拦截 app/ 产物内联双份 channels/diagnostics 并放行外部相对引用", () => {
+  const findings = validateNoDuplicatedHostRuntimeModules({
+    "app/chunks/bad-inline.js": `const err = new Error("第二通道发现暂不可用"); const req = "diagnostics-snapshot";`,
+    "app/chunks/safe-external.js": `import { requestRemote } from "../../channels.js"; import { recordDiagnostic } from "../../diagnostics.js"; export { requestRemote, recordDiagnostic };`,
+    "channels.js": `export const msg = "第二通道发现暂不可用";`,
+  });
+  assert.ok(findings.some(msg => msg.includes("app/chunks/bad-inline.js") && msg.includes("channels.js")));
+  assert.ok(findings.some(msg => msg.includes("app/chunks/bad-inline.js") && msg.includes("diagnostics.js")));
+  assert.equal(
+    findings.some(msg => msg.includes("safe-external.js") || msg.includes("assets/harness/channels.js")),
     false,
   );
 });

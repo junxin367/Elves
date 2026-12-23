@@ -30,16 +30,27 @@
 <body>
   <img id="remote-background" alt="" aria-hidden="true" hidden>
   <div id="app">
-    <main class="initial-loading" role="status" aria-live="polite">
-      <!-- 按 6072e9be6 基线还原：首帧 HTML 与 React 认证检查期 InitialLoadingView 保持完全一致（4:6 偏上纯静态文案，无 Spinner，无衔接闪跳）。 -->
-      <p id="initial-loading-status">正在加载工作区…</p>
-      <details id="initial-loading-recovery">
-        <summary>加载一直未完成？查看恢复说明</summary>
-        <p>请先确认网络可用，再检查并准备完整的网页更新。</p>
-        <button id="initial-cache-retry" class="ui-button ui-button--secondary ui-button--md" type="button" hidden>检查并准备更新</button>
-        <p>新版准备完成后，请关闭此网站的所有页面，再从原地址重新打开；普通刷新可能仍使用原有页面缓存。</p>
-        <p>如果检查按钮未出现或重试仍失败，请<a href="/cache-recovery.html">打开独立恢复页</a>。恢复页保留本浏览器的授权和草稿，不会强制刷新其他页面。</p>
-      </details>
+    <main class="initial-loading boot-splash" role="status" aria-live="polite" data-html-boot="true">
+      <!-- 用户要求冷启动全程常驻无底板蝶翼 SVG Logo（非圆形）与 Elves 标题，固定 24px 描述槽与 92px 辅助槽确保切换零位移；首帧 150ms 后再淡入描述避免快启闪烁。 -->
+      <div class="boot-splash-anchor">
+        <div class="boot-splash-logo" aria-hidden="true">
+          <img class="boot-logo boot-logo--light" src="/icons/elves-logo-light.svg" alt="" width="72" height="72">
+          <img class="boot-logo boot-logo--dark" src="/icons/elves-logo.svg" alt="" width="72" height="72">
+        </div>
+        <h1 class="boot-splash-title">Elves</h1>
+        <div class="boot-splash-desc">
+          <p id="initial-loading-status" class="boot-splash-status">正在加载工作区…</p>
+        </div>
+        <div class="boot-splash-aux">
+          <details id="initial-loading-recovery" class="boot-splash-recovery">
+            <summary>加载耗时较长？查看恢复说明</summary>
+            <p>请先确认网络可用，再检查并准备完整的网页更新。</p>
+            <button id="initial-cache-retry" class="ui-button ui-button--secondary ui-button--md" type="button" hidden>检查并准备更新</button>
+            <p>新版准备完成后，请关闭此网站的所有页面，再从原地址重新打开；普通刷新可能仍使用原有页面缓存。</p>
+            <p>如果检查按钮未出现或重试仍失败，请<a href="/cache-recovery.html">打开独立恢复页</a>。恢复页保留本浏览器的授权和草稿，不会强制刷新其他页面。</p>
+          </details>
+        </div>
+      </div>
     </main>
   </div>
   <div id="notice" role="status" aria-live="polite"></div>

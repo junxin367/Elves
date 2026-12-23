@@ -438,6 +438,34 @@ export function validateIconSpacingRules(sources, sheetOrCss, tsOverride = null)
   return findings;
 }
 
+// 静态架构门禁：禁止 Vite/Rolldown 构建把顶层宿主共享运行时单例（由 app.js / workspace-preview.js / events-client.js 加载）
+// 再次打包内联进 assets/harness/app/**/*.js，否则双份 channels.js / diagnostics.js 会在远程冷启动时造成状态分裂并误杀在途请求。
+export const HOST_RUNTIME_SINGLETON_SIGNATURES = Object.freeze([
+  Object.freeze({ module: "channels.js", marker: "第二通道发现暂不可用" }),
+  Object.freeze({ module: "diagnostics.js", marker: "diagnostics-snapshot" }),
+  Object.freeze({ module: "events-client.js", marker: "elves-events-v4" }),
+  Object.freeze({ module: "platform.js", marker: "ambient-light-subscribe" }),
+  Object.freeze({ module: "pwa.js", marker: "elves-pwa-state" }),
+  Object.freeze({ module: "recovery-store.js", marker: "elves-input-recovery-v1" }),
+]);
+
+export function validateNoDuplicatedHostRuntimeModules(sources) {
+  const findings = [];
+  const entries = sources instanceof Map ? sources.entries() : Object.entries(sources || {});
+  for (const [rawFile, text] of entries) {
+    const file = String(rawFile).replaceAll("\\", "/");
+    if (!isBuiltWorkspaceAppFile(file) || !file.endsWith(".js") || typeof text !== "string") continue;
+    for (const { module, marker } of HOST_RUNTIME_SINGLETON_SIGNATURES) {
+      if (text.includes(marker)) {
+        findings.push(
+          `assets/harness/${file}: 禁止将宿主共享运行时单例 ${module} 重新打包内联进 app/ 产物（命中标记 "${marker}"），请在 apps/elves-workspace/vite.config.ts 保持外部相对引用`,
+        );
+      }
+    }
+  }
+  return findings;
+}
+
 // 静态架构规则（侧边会话原生化架构不变量）：
 // 全端 assets/harness 下（JS/MJS/CSS/HTML，排除 vendor/*.esm.js）禁止回流旧 iframe / postMessage / /side-thread 遗留逻辑。
 export function validateNoLegacyIframeSideThread(textByFile) {
@@ -1324,6 +1352,9 @@ async function runCheckHarnessAssets() {
       }
     }
     for (const msg of validateNoLegacyIframeSideThread(staticScanFiles)) {
+      errors.push(msg);
+    }
+    for (const msg of validateNoDuplicatedHostRuntimeModules(sources)) {
       errors.push(msg);
     }
     if (loadedTs) {

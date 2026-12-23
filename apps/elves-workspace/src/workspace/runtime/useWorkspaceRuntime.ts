@@ -133,7 +133,6 @@ import {
 } from "../../protocol/session/session-lifecycle-hooks";
 import { setProtocolShellHooks } from "../../protocol/session/shell-hooks";
 import {
-  type FastLastViewStorageLike,
   RESTORABLE_THREAD_ID_RE,
   bindReadCache,
   discardPersistentThreadDisplay,
@@ -143,6 +142,7 @@ import {
   readFastLastView,
   setReadScope,
   writeFastLastView,
+  type FastLastViewStorageLike,
 } from "../../protocol/session/thread-cache";
 import {
   createWorkspaceSidebarListPriorityHostHooks,
@@ -216,7 +216,7 @@ import type {
   RuntimeServerEvent,
   RuntimeTransport,
 } from "./runtimeTransport";
-import { createFetchRuntimeTransport, createHostBridgedTransport, generateIdempotencyKey } from "./runtimeTransport";
+import { createFetchRuntimeTransport, createHostBridgedTransport, generateIdempotencyKey, isAbortError } from "./runtimeTransport";
 import { type SharedSettingsController, createSharedSettingsController } from "./sharedSettingsBridge";
 import {
   type RetireNativeSideThreadsOptions,
@@ -427,6 +427,12 @@ export async function restoreWorkspaceCachedSidebar(
 // 对齐基线 6072e9be6（lifecycle.js:614,644-652 & thread-display.js:169-259）：
 // 正常重开程序时地址栏不含 #thread 参数；从独立 IndexedDB readCache 读取 ("view", "last") 恢复退出前的会话、关联视图与展示缓存。
 // 仅在同授权域、未发生用户切会话且实时地址栏仍无 #thread 时提交恢复；侧边与临时子智能体继续按 persistentThreadDisplayAllowed 拦截并清理。
+export type ColdStartBootRestoreState =
+  | { readonly status: "pending"; readonly threadId: null; readonly loading: false }
+  | { readonly status: "checking-last"; readonly threadId: null; readonly loading: true }
+  | { readonly status: "opening-thread"; readonly threadId: string; readonly loading: boolean }
+  | { readonly status: "no-last-session"; readonly threadId: null; readonly loading: false };
+
 export interface RestoreWorkspaceLastSessionParams {
   readonly scope: string | null | undefined;
   readonly hostReadCache?:
@@ -438,6 +444,8 @@ export interface RestoreWorkspaceLastSessionParams {
     | null;
   readonly isCurrent: () => boolean;
   readonly selectThread: (threadId: string, opts: { readonly replaceHistory: true }) => Promise<unknown> | unknown;
+  /** 从 IndexedDB 命中上次会话 ID 后、历史拉取完成前立即回调，供冷启动遮罩原地更新文案为“正在加载最新消息…”。 */
+  readonly onThreadResolved?: (threadId: string) => void;
   /** 可选覆盖读盘兜底超时（毫秒），默认 RESTORE_LAST_SESSION_CACHE_TIMEOUT_MS（1500ms）。 */
   readonly cacheTimeoutMs?: number;
   /** 可选诊断上报钩子（默认直连 diagnostics.js recordDiagnostic）。 */
@@ -547,6 +555,7 @@ export async function restoreWorkspaceLastSession(params: RestoreWorkspaceLastSe
   // 标记本次会话由持久化 ("view", "last") 恢复，避免 React 初渲染尚未还原滚动位置时被 useThreadHashHistorySync 用 scrollTop=0 抢先覆写。
   markRestoredReadingPositionThread(id);
   emitRestoreDiag({ phase: "complete", decision: "applied", reason: "success", threadId: id });
+  params.onThreadResolved?.(id);
   try {
     await params.selectThread(id, { replaceHistory: true });
   } catch (error) {
@@ -1144,47 +1153,132 @@ export function projectCatalogInstances(
   }));
 }
 
-function createInstanceCatalog(transport: RuntimeTransport, settings: SharedSettingsController, sidebar: SidebarController) {
+const INSTANCE_CATALOG_RETRY_DELAYS_MS = [1_500, 3_500] as const;
+
+export function createInstanceCatalog(
+  transport: RuntimeTransport,
+  settings: SharedSettingsController,
+  sidebar: SidebarController,
+  options: {
+    readonly setTimer?: (callback: () => void, ms: number) => unknown;
+    readonly clearTimer?: (timerId: unknown) => void;
+    readonly retryDelaysMs?: readonly number[];
+    readonly onInstancesSynced?: (instances: readonly WorkspaceInstanceSummary[], loaded: boolean) => void;
+  } = {},
+) {
   let generation = 0;
   let loaded = false;
+  let retryAttempt = 0;
+  let retryTimer: unknown = null;
+  let inFlight: { readonly epoch: number | undefined; readonly promise: Promise<readonly WorkspaceInstanceSummary[]> } | null = null;
   let catalog: ReturnType<typeof normalizeEnvironmentInstances> = [];
+  const retryDelays = options.retryDelaysMs ?? INSTANCE_CATALOG_RETRY_DELAYS_MS;
+  const setTimer = options.setTimer ?? ((callback: () => void, ms: number) => setTimeout(callback, ms));
+  const clearTimer = options.clearTimer ?? ((timerId: unknown) => clearTimeout(timerId as ReturnType<typeof setTimeout>));
+  const clearRetryTimer = () => {
+    if (retryTimer != null) {
+      clearTimer(retryTimer);
+      retryTimer = null;
+    }
+  };
+  const syncInstances = (instances: readonly WorkspaceInstanceSummary[], nextLoaded: boolean) => {
+    if (options.onInstancesSynced) options.onInstancesSynced(instances, nextLoaded);
+    else workspaceStores.syncFromCoreState({ instances, instancesLoaded: nextLoaded });
+  };
   // 目录只描述检测结果；主会话和侧栏按设置页的同一份显示偏好选实例，不能自动开启检测到的 AGY。
   const project = () => projectCatalogInstances(catalog, settings.getSnapshot());
-  const refresh = async (force = false): Promise<readonly WorkspaceInstanceSummary[]> => {
-    const request = ++generation;
+  const refresh = (force = false): Promise<readonly WorkspaceInstanceSummary[]> => {
     const epoch = transport.getAuthEpoch?.();
-    const result = await transport.request<{ instances: unknown[]; environments?: unknown[] }>("/api/settings/environments", {
-      method: "POST",
-      body: { force },
-      resourcePriority: "background",
-    });
-    if (request !== generation || epoch !== transport.getAuthEpoch?.()) return getSession().instances;
-    if (!Array.isArray(result?.instances)) throw new Error("服务未返回会话实例目录。");
-    catalog = normalizeEnvironmentInstances(result.instances, result.environments).filter(item => item.installed);
-    loaded = true;
-    const instances = project();
-    workspaceStores.syncFromCoreState({ instances });
-    return instances;
+    // 合并冷启动/恢复期并发的非强制实例目录读取，避免在途期间因共享设置同步或重连恢复重复发出 /api/settings/environments。
+    if (!force && inFlight && inFlight.epoch === epoch) {
+      return inFlight.promise;
+    }
+    clearRetryTimer();
+    const request = ++generation;
+    const tracked: { readonly epoch: number | undefined; promise?: Promise<readonly WorkspaceInstanceSummary[]> } = { epoch };
+    const promise = (async () => {
+      try {
+        const result = await transport.request<{ instances: unknown[]; environments?: unknown[] }>("/api/settings/environments", {
+          method: "POST",
+          body: { force },
+          resourcePriority: "background",
+        });
+        if (request !== generation || epoch !== transport.getAuthEpoch?.()) return getSession().instances;
+        if (!Array.isArray(result?.instances)) throw new Error("服务未返回会话实例目录。");
+        catalog = normalizeEnvironmentInstances(result.instances, result.environments).filter(item => item.installed);
+        loaded = true;
+        retryAttempt = 0;
+        const instances = project();
+        syncInstances(instances, true);
+        return instances;
+      } finally {
+        if (inFlight === tracked) inFlight = null;
+      }
+    })();
+    tracked.promise = promise;
+    inFlight = tracked as { readonly epoch: number | undefined; readonly promise: Promise<readonly WorkspaceInstanceSummary[]> };
+    return promise;
+  };
+  const refreshOnConnect = (params: {
+    readonly sameIdentity: boolean;
+    readonly initialEnabledKey: string;
+    readonly onErrorNotice?: (message: string) => void;
+  }): Promise<void> => {
+    const expectedEpoch = transport.getAuthEpoch?.();
+    const attemptGeneration = generation;
+    return refresh(false)
+      .then(() => {
+        if (expectedEpoch !== transport.getAuthEpoch?.() || params.sameIdentity) return;
+        if (serializeEnabledInstanceKey(transport.getEnabledInstanceIds?.()) !== params.initialEnabledKey) {
+          swallow(sidebar.loadSidebar({ fresh: true }));
+        }
+      })
+      .catch(error => {
+        if (expectedEpoch !== transport.getAuthEpoch?.() || loaded || generation > attemptGeneration + 1) return;
+        const delayMs = retryDelays[retryAttempt];
+        if (delayMs !== undefined) {
+          retryAttempt += 1;
+          clearRetryTimer();
+          retryTimer = setTimer(() => {
+            retryTimer = null;
+            if (expectedEpoch !== transport.getAuthEpoch?.() || loaded) return;
+            void refreshOnConnect(params);
+          }, delayMs);
+          return;
+        }
+        // 中止型错误（如页面切后台、授权变更或传输重试）不向用户误报异常提示，交由后续重连恢复补读。
+        if (!isAbortError(error)) {
+          params.onErrorNotice?.(error instanceof Error ? error.message : "读取会话实例失败。");
+        }
+      });
   };
   const subscribe = () =>
     settings.subscribe(change => {
-      if (change.instance && (!change.instanceId || change.instanceId.startsWith("claude:"))) {
+      if (change.instance && (!loaded || !change.instanceId || change.instanceId.startsWith("claude:"))) {
         swallow(refresh(false));
+      }
+      if (change.preferences && !loaded) {
+        swallow(refresh(false));
+        return;
       }
       if (!change.preferences || !catalog.length) return;
       const instances = project();
       const previous = getSession().instances;
       if (instances.length === previous.length && !instances.some((item, index) => item.enabled !== previous[index]?.enabled)) return;
-      workspaceStores.syncFromCoreState({ instances });
+      syncInstances(instances, true);
       swallow(sidebar.loadSidebar({ fresh: true }));
     });
   return {
     refresh,
+    refreshOnConnect,
     subscribe,
     hasLoaded: () => loaded,
     reset: () => {
+      clearRetryTimer();
+      inFlight = null;
       generation++;
       loaded = false;
+      retryAttempt = 0;
       catalog = [];
     },
   };
@@ -1547,7 +1641,9 @@ function createRuntimeAssembly(
   hostDepsRef: { current: WorkspaceHostDeps },
   showNotice: (message: string, isError?: boolean) => void,
   onNativeProjectReady: (projectId: string) => Promise<void> | void,
+  onBootRestoreStateChange?: (state: ColdStartBootRestoreState) => void,
 ) {
+  let coldStartResolved = false;
   const late: {
     bundle?: ReturnType<typeof createConversationRuntimeBundle>;
     sidebar?: SidebarController;
@@ -1947,41 +2043,69 @@ function createRuntimeAssembly(
         if (!sameIdentity) swallow(late.sidebar?.loadSidebar({ fresh: true }));
         else recovery.invalidate();
         const initThread = hostDepsRef.current.initialThreadId?.trim();
+        const trackColdStart = !coldStartResolved;
+        if (trackColdStart) coldStartResolved = true;
         if (initThread && !sameIdentity) {
-          swallow(bundle.conversation.selectAndLoadThread(initThread));
+          if (trackColdStart) onBootRestoreStateChange?.({ status: "opening-thread", threadId: initThread, loading: true });
+          const initTask = Promise.resolve(bundle.conversation.selectAndLoadThread(initThread));
+          if (trackColdStart) {
+            void initTask.then(
+              () => onBootRestoreStateChange?.({ status: "opening-thread", threadId: initThread, loading: false }),
+              () => onBootRestoreStateChange?.({ status: "opening-thread", threadId: initThread, loading: false }),
+            );
+          } else {
+            swallow(initTask);
+          }
         } else if (!sameIdentity && hostDepsRef.current.isSessionWindow !== true) {
+          if (trackColdStart) onBootRestoreStateChange?.({ status: "checking-last", threadId: null, loading: true });
+          let resolvedThreadId: string | null = null;
           const initialSelectionVersion =
             typeof uiBridgeHandlers.getSelectionVersion === "function"
               ? uiBridgeHandlers.getSelectionVersion()
               : Number(readMainSessionState().selectionVersion ?? 0);
           const initialBindingEpoch = bundle.conversation.getPaneIdentity().bindingEpoch;
           // 对齐基线 6072e9be6：正常重启无 URL thread 参数时，自动恢复上次持久化的会话选择与展示缓存。
-          swallow(
-            restoreWorkspaceLastSession({
-              scope: cacheScope,
-              hostReadCache: activeReadCache,
-              isCurrent: () =>
-                state.authEpoch === ctx.getAuthEpoch() &&
-                bundle.conversation.getPaneIdentity().bindingEpoch === initialBindingEpoch &&
-                !getSession().selectedThreadId &&
-                (typeof uiBridgeHandlers.getSelectionVersion === "function"
-                  ? uiBridgeHandlers.getSelectionVersion()
-                  : Number(readMainSessionState().selectionVersion ?? 0)) === initialSelectionVersion,
-              selectThread: (threadId, opts) => bundle.conversation.selectAndLoadThread(threadId, opts),
-            }),
-          );
-        }
-        void instanceCatalog
-          .refresh()
-          .then(() => {
-            if (state.authEpoch !== ctx.getAuthEpoch() || sameIdentity) return;
-            if (serializeEnabledInstanceKey(ctx.getEnabledInstanceIds?.()) !== initialEnabledKey) {
-              swallow(late.sidebar?.loadSidebar({ fresh: true }));
-            }
-          })
-          .catch(error => {
-            if (state.authEpoch === ctx.getAuthEpoch()) showNotice(error instanceof Error ? error.message : "读取会话实例失败。", true);
+          const restoreTask = restoreWorkspaceLastSession({
+            scope: cacheScope,
+            hostReadCache: activeReadCache,
+            isCurrent: () =>
+              state.authEpoch === ctx.getAuthEpoch() &&
+              bundle.conversation.getPaneIdentity().bindingEpoch === initialBindingEpoch &&
+              !getSession().selectedThreadId &&
+              (typeof uiBridgeHandlers.getSelectionVersion === "function"
+                ? uiBridgeHandlers.getSelectionVersion()
+                : Number(readMainSessionState().selectionVersion ?? 0)) === initialSelectionVersion,
+            selectThread: (threadId, opts) => bundle.conversation.selectAndLoadThread(threadId, opts),
+            onThreadResolved: threadId => {
+              if (trackColdStart) {
+                resolvedThreadId = threadId;
+                onBootRestoreStateChange?.({ status: "opening-thread", threadId, loading: true });
+              }
+            },
           });
+          if (trackColdStart) {
+            void restoreTask.then(
+              restoredId => {
+                const targetId = restoredId || resolvedThreadId;
+                if (targetId) onBootRestoreStateChange?.({ status: "opening-thread", threadId: targetId, loading: false });
+                else onBootRestoreStateChange?.({ status: "no-last-session", threadId: null, loading: false });
+              },
+              () => {
+                if (resolvedThreadId) onBootRestoreStateChange?.({ status: "opening-thread", threadId: resolvedThreadId, loading: false });
+                else onBootRestoreStateChange?.({ status: "no-last-session", threadId: null, loading: false });
+              },
+            );
+          } else {
+            swallow(restoreTask);
+          }
+        } else if (trackColdStart) {
+          onBootRestoreStateChange?.({ status: "no-last-session", threadId: null, loading: false });
+        }
+        void instanceCatalog.refreshOnConnect({
+          sameIdentity,
+          initialEnabledKey,
+          onErrorNotice: message => showNotice(message, true),
+        });
         if (late.sidebar) {
           // 按 6072e9be6 恢复（LP-0675 / LP-0042）：授权就绪入口经 runWorkspaceNativeProjectBridge 统一报告校验错误，
           // 读取 UI 侧实时 selectionVersion，并等待 UI 真正切页保留草稿打开目标项目后再确认消费原生请求。
@@ -2008,6 +2132,10 @@ function createRuntimeAssembly(
         currentRecoveryScope = null;
         setReadScope(null);
         markRestoredReadingPositionThread(null);
+        if (!resetCtx.preserveDrafts) {
+          coldStartResolved = false;
+          onBootRestoreStateChange?.({ status: "pending", threadId: null, loading: false });
+        }
         // 按 6072e9be6 恢复（LP-0002）：连接重置或登出时清除旧授权留下的待跳转通知。
         late.notificationOpen?.setPending(null);
         httpRecoveryAllowed = false;
@@ -2204,6 +2332,10 @@ function createRuntimeAssembly(
     refreshWorkspace: async () => {
       invalidateWorkspacePathsExist();
       reader.handleWorkspaceChanged();
+      // 若冷启动阶段实例目录读取曾失败或被中止，重连/恢复刷新时一并自愈补读。
+      if (!instanceCatalog.hasLoaded()) {
+        swallow(instanceCatalog.refresh(false));
+      }
       return Boolean(await sidebar.loadSidebar({ fresh: true, resourcePriority: "background" }));
     },
   });
@@ -3413,8 +3545,12 @@ export function useWorkspaceRuntime(hostDeps: WorkspaceHostDeps = {}) {
     else showToast(message, { variant: isError ? "error" : "info" });
   }, []);
 
+  const [bootRestoreState, setBootRestoreState] = useState<ColdStartBootRestoreState>(() => {
+    const t = hostDeps.initialThreadId?.trim();
+    return t ? { status: "opening-thread", threadId: t, loading: true } : { status: "pending", threadId: null, loading: false };
+  });
   const controllersRef = useRef<WorkspaceRuntimeControllers | null>(null);
-  if (!controllersRef.current) controllersRef.current = createRuntimeAssembly(hostDepsRef, showNotice, enqueuePendingNativeProject);
+  if (!controllersRef.current) controllersRef.current = createRuntimeAssembly(hostDepsRef, showNotice, enqueuePendingNativeProject, setBootRestoreState);
   const controllers = controllersRef.current;
   const [authState, setAuthState] = useState<AuthControllerState>(() => controllers.auth.getState());
   const [indicatorSnapshot, setIndicatorSnapshot] = useState<ConnectionIndicatorSnapshot>(() => readConnectionIndicatorSnapshot());
@@ -3491,6 +3627,7 @@ export function useWorkspaceRuntime(hostDeps: WorkspaceHostDeps = {}) {
   return {
     ...env,
     authState,
+    bootRestoreState,
     desktopUpdate,
     connectionIndicator,
     refreshConnection,

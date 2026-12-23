@@ -245,3 +245,77 @@ test("Elves 桌面端与子 frame 绝不注册 Service Worker，且桌面端主�
     );
   }
 });
+
+test("Android 容器冷启动不会残留「正在加载远程会话…」，且 SW 浏览器默认使用中性文案", async () => {
+  for (const scenario of [
+    { label: "Android 容器", android: true, expectedText: "正在加载工作区…", expectedRetryHidden: true, expectedAux: undefined },
+    { label: "支持 SW 的浏览器", android: false, expectedText: "正在加载工作区…", expectedRetryHidden: false, expectedAux: undefined },
+    {
+      label: "支持 SW 但离线",
+      android: false,
+      online: false,
+      expectedText: "网络暂不可用，请联网后检查网页更新。",
+      expectedRetryHidden: false,
+      expectedAux: "true",
+    },
+  ]) {
+    const status = { textContent: "" };
+    const recovery = { open: false };
+    const retry = { hidden: false, disabled: false, textContent: "", addEventListener() {} };
+    const loading = {
+      dataset: {},
+      querySelector: selector => {
+        if (selector === "#initial-loading-status") return status;
+        if (selector === "#initial-loading-recovery") return recovery;
+        if (selector === "#initial-cache-retry") return retry;
+        return null;
+      },
+    };
+    const host = { addEventListener() {}, dispatchEvent() {} };
+    await withHarnessMocks(
+      { "platform.js": { isAndroidContainer: () => scenario.android } },
+      async loader => {
+        await loader.importModule("pwa.js");
+        assert.doesNotMatch(status.textContent, /正在加载远程会话/, `${scenario.label}不得显示“正在加载远程会话…”`);
+        assert.equal(status.textContent, scenario.expectedText, scenario.label);
+        assert.equal(retry.hidden, scenario.expectedRetryHidden, `${scenario.label}重试按钮显隐不符`);
+        assert.equal(loading.dataset.auxVisible, scenario.expectedAux, `${scenario.label}辅助槽显隐标记不符`);
+      },
+      {
+        globals: {
+          window: host,
+          top: host,
+          document: {
+            visibilityState: "visible",
+            readyState: "complete",
+            querySelector: selector => (selector === "#app > .initial-loading" ? loading : null),
+            getElementById: () => null,
+            addEventListener() {},
+          },
+          navigator: {
+            onLine: scenario.online ?? true,
+            ...(scenario.android
+              ? {}
+              : {
+                  serviceWorker: {
+                    register: () => Promise.resolve({}),
+                    getRegistrations: () => Promise.resolve([]),
+                    addEventListener() {},
+                  },
+                }),
+          },
+          isSecureContext: true,
+          location: { protocol: "https:", origin: "https://elves.example", hostname: "elves.example" },
+          CustomEvent: class {
+            constructor(type, options) {
+              this.type = type;
+              this.detail = options?.detail;
+            }
+          },
+          setTimeout: () => 1,
+          clearTimeout() {},
+        },
+      },
+    );
+  }
+});

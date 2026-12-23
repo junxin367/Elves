@@ -65,6 +65,7 @@ export interface CoreStateSnapshot {
   selectedThreadId?: string | null;
   sidebar?: SidebarState | null;
   instances?: ReadonlyArray<WorkspaceInstanceSummary>;
+  instancesLoaded?: boolean;
   serverVersion?: string;
   appVersion?: string;
 }
@@ -81,6 +82,7 @@ export interface SessionStoreState {
   selectedThreadId: string | null;
   sidebar: SidebarState | null;
   instances: ReadonlyArray<WorkspaceInstanceSummary>;
+  instancesLoaded: boolean;
   serverVersion: string;
   appVersion: string;
   revision: number;
@@ -100,6 +102,7 @@ const initialSessionData = {
   selectedThreadId: null as string | null,
   sidebar: null as SidebarState | null,
   instances: [] as ReadonlyArray<WorkspaceInstanceSummary>,
+  instancesLoaded: false,
   serverVersion: "",
   appVersion: "",
 };
@@ -145,6 +148,9 @@ export const useSessionStore = create<SessionStoreState>()((set, get) => ({
     }
     if (Array.isArray(snapshot.instances)) {
       assign("instances", snapshot.instances);
+    }
+    if (typeof snapshot.instancesLoaded === "boolean") {
+      assign("instancesLoaded", snapshot.instancesLoaded);
     }
     if (typeof snapshot.serverVersion === "string") assign("serverVersion", snapshot.serverVersion);
     if (typeof snapshot.appVersion === "string") assign("appVersion", snapshot.appVersion);

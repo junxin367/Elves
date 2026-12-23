@@ -1299,6 +1299,149 @@ test("[LP-0674] useWorkspaceRuntime showConnectionRecovery 切入连接恢复视
   );
 });
 
+test("冷启动描述防闪跳帧策略、中性文案与遮罩退出门控（避免欢迎页闪现）", async () => {
+  const server = await getRootWiringSsrServer();
+  const loginMod = await server.ssrLoadModule("/src/workspace/LoginScreen.tsx");
+  const rootMod = await server.ssrLoadModule("/src/workspace/WorkspaceRootApp.tsx");
+
+  assert.equal(loginMod.resolveInitialLoadingStatus({ status: "unsupported", message: "", retryable: false }, false), "正在加载工作区…");
+  assert.equal(loginMod.resolveInitialLoadingStatus({ status: "deferred", message: "", retryable: false }, false), "正在加载工作区…");
+  assert.equal(loginMod.resolveInitialLoadingStatus({ status: "ready", message: "网页资源由 Windows 客户端缓存", retryable: false }, false), "正在加载工作区…");
+  assert.equal(
+    loginMod.resolveInitialLoadingStatus({ status: "ready", message: "网页资源由 Windows 客户端缓存", retryable: false }, false, {
+      slow: true,
+      isDesktopClient: true,
+    }),
+    "正在加载工作区…",
+    "桌面客户端 ready 态慢启动不得提示关闭网站标签页",
+  );
+  assert.equal(
+    loginMod.resolveInitialLoadingStatus({ status: "ready", message: "", retryable: false }, false, { slow: true, isDesktopClient: false }),
+    "页面资源已准备好。若仍停留在此处，请关闭此网站所有页面后重新打开。",
+    "非桌面 SW 浏览器停留超过 4s 时恢复提示关闭所有页面重开",
+  );
+  assert.equal(loginMod.resolveInitialLoadingStatus({ status: "deferred", message: "", retryable: false }, true), "网络暂不可用，请联网后检查网页更新。");
+
+  assert.deepEqual(
+    loginMod.computeBootCaptionDecision({ currentDisplayed: "", targetText: "正在加载工作区…", shownAtMs: null, nowMs: 40, originMs: 0, immediate: false }),
+    { displayed: "", delayMs: 110 },
+    "150ms 内不展示描述文字，防止快启闪烁",
+  );
+  assert.deepEqual(
+    loginMod.computeBootCaptionDecision({ currentDisplayed: "", targetText: "正在加载工作区…", shownAtMs: null, nowMs: 160, originMs: 0, immediate: false }),
+    { displayed: "正在加载工作区…", delayMs: null },
+  );
+  assert.deepEqual(
+    loginMod.computeBootCaptionDecision({
+      currentDisplayed: "正在加载工作区…",
+      targetText: "正在打开上次会话…",
+      shownAtMs: 160,
+      nowMs: 250,
+      originMs: 0,
+      immediate: false,
+    }),
+    { displayed: "正在加载工作区…", delayMs: 90 },
+    "已显示文案不满 180ms 时延迟切到最新步骤，跳过短中间步骤",
+  );
+  assert.deepEqual(
+    loginMod.computeBootCaptionDecision({
+      currentDisplayed: "正在加载工作区…",
+      targetText: "无法连接服务",
+      shownAtMs: 160,
+      nowMs: 180,
+      originMs: 0,
+      immediate: true,
+    }),
+    { displayed: "无法连接服务", delayMs: null },
+    "错误/离线文案立即显示",
+  );
+
+  const baseOverlay = {
+    creating: true,
+    selectedThreadId: null,
+    transcriptLength: 0,
+    threadSliceId: null,
+    threadSliceSyncState: null,
+    threadSliceTranscriptChecking: false,
+    loadingThreadId: null,
+    threadLoadErrorThreadId: null,
+    missingThreadId: null,
+    historyError: null,
+    isOffline: false,
+  };
+  assert.equal(rootMod.shouldSettleColdStartOverlay({ ...baseOverlay, bootRestoreState: { status: "checking-last", threadId: null, loading: true } }), false);
+  assert.equal(rootMod.shouldSettleColdStartOverlay({ ...baseOverlay, bootRestoreState: { status: "no-last-session", threadId: null, loading: false } }), true);
+  assert.equal(
+    rootMod.shouldSettleColdStartOverlay({
+      ...baseOverlay,
+      bootRestoreState: { status: "opening-thread", threadId: "t1", loading: true },
+      creating: false,
+      selectedThreadId: "t1",
+      transcriptLength: 3,
+    }),
+    false,
+    "selectAndLoadThread 尚未结束（loading: true）时不得提前淡出遮罩",
+  );
+  assert.equal(
+    rootMod.shouldSettleColdStartOverlay({
+      ...baseOverlay,
+      bootRestoreState: { status: "opening-thread", threadId: "t1", loading: false },
+      selectedThreadId: "t1",
+      transcriptLength: 3,
+    }),
+    false,
+    "creating 尚未切回 false 时不得提前淡出以免闪现欢迎页",
+  );
+  assert.equal(
+    rootMod.shouldSettleColdStartOverlay({
+      ...baseOverlay,
+      bootRestoreState: { status: "opening-thread", threadId: "t1", loading: false },
+      creating: false,
+      selectedThreadId: "t1",
+      transcriptLength: 3,
+    }),
+    true,
+  );
+  assert.equal(
+    rootMod.shouldSettleColdStartOverlay({
+      ...baseOverlay,
+      bootRestoreState: { status: "opening-thread", threadId: "t1", loading: false },
+      creating: false,
+      selectedThreadId: "t1",
+      transcriptLength: 0,
+    }),
+    true,
+    "加载完成但为空会话（0 条消息）时同样正常淡出",
+  );
+  assert.equal(
+    rootMod.shouldSettleColdStartOverlay({
+      ...baseOverlay,
+      bootRestoreState: { status: "opening-thread", threadId: "t1", loading: true },
+      threadLoadErrorThreadId: "t1",
+    }),
+    true,
+  );
+  assert.equal(
+    rootMod.shouldSettleColdStartOverlay({
+      ...baseOverlay,
+      bootRestoreState: { status: "opening-thread", threadId: "t1", loading: false },
+      creating: true,
+      selectedThreadId: null,
+      transcriptLength: 0,
+    }),
+    true,
+    "恢复 Promise 结束后当前选中已不再是目标会话（如 404 退回欢迎页或显式切新建）必须淡出防止遮罩卡死",
+  );
+  assert.equal(
+    rootMod.shouldSettleColdStartOverlay({
+      ...baseOverlay,
+      bootRestoreState: { status: "opening-thread", threadId: "t1", loading: true },
+      isOffline: true,
+    }),
+    true,
+  );
+});
+
 // 对应旧实现：assets/harness/features/quotes/render.js:236-284
 test("[LP-0653] WorkspaceRootApp 透传 onOpenChangeLink 与 onQuoteNotice，支持变更定位及变更消失降级打开文件", async () => {
   const rootSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
@@ -2356,7 +2499,11 @@ test("阅读位置采集与全路径滚动持久化：readingPosition 读取 [ro
   const runtimeSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts"), "utf8");
   assert.match(runtimeSrc, /restoreWorkspaceLastSession\s*\(/, "onSessionConnected 必须调用 restoreWorkspaceLastSession");
   assert.match(runtimeSrc, /!sameIdentity && hostDepsRef\.current\.isSessionWindow !== true/, "独立会话窗口不得反抢主窗口的 restoreWorkspaceLastSession");
-  assert.match(runtimeSrc, /onAfterAuthReset[\s\S]{0,260}markRestoredReadingPositionThread\(null\)/, "登出/换授权重置后须复位恢复跳过标记");
+  assert.match(
+    runtimeSrc,
+    /onAfterAuthReset[\s\S]{0,260}markRestoredReadingPositionThread\(null\)[\s\S]{0,160}coldStartResolved\s*=\s*false/,
+    "完整登出/换授权重置后须复位 coldStartResolved 与恢复跳过标记",
+  );
   const rootSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
   assert.match(
     rootSrc,

@@ -16324,6 +16324,91 @@ test("[LP-0488] 主会话输入区 deleting 与 instanceEnabled 同源门禁，�
     assert.equal(fallbackResolved.creationInstanceReady, true);
   }
 
+  // 回归（手机冷启动误报“此会话实例尚未启用”）：实例目录尚未加载（instancesLoaded=false 且 instances=[]）时，
+  // 必须回退 /api/session 已带回的 sharedSettings 判定启用态，绝不将已启用 Antigravity 历史会话误判为实例禁用；
+  // 一旦实例目录加载完成（instancesLoaded=true），仍严格以权威目录为准。
+  const coldEnabledFromShared = rootMod.resolveMainComposerInstanceState({
+    creating: false,
+    selectedThreadId: "antigravity-42517bc4",
+    thread: { id: "antigravity-42517bc4", backend: "antigravity", instanceId: "antigravity:local" },
+    selectedInstanceId: "",
+    instances: [],
+    instancesLoaded: false,
+    currentScope: "device-1",
+    sharedSettings: {
+      ready: true,
+      scope: "device-1",
+      settings: { sessionInstances: { "codex:local": true, "antigravity:local": true } },
+    },
+  });
+  assert.equal(coldEnabledFromShared.instanceId, "antigravity:local");
+  assert.equal(coldEnabledFromShared.instanceEnabled, true, "目录未加载且共享设置已启用时不得误报实例未启用");
+  assert.equal(coldEnabledFromShared.instanceDisabled, false);
+
+  const coldDisabledFromShared = rootMod.resolveMainComposerInstanceState({
+    creating: false,
+    selectedThreadId: "antigravity-42517bc4",
+    thread: { id: "antigravity-42517bc4", backend: "antigravity", instanceId: "antigravity:local" },
+    selectedInstanceId: "",
+    instances: [],
+    instancesLoaded: false,
+    currentScope: "device-1",
+    sharedSettings: {
+      ready: true,
+      scope: "device-1",
+      settings: { sessionInstances: { "codex:local": true, "antigravity:local": false } },
+    },
+  });
+  assert.equal(coldDisabledFromShared.instanceEnabled, false, "目录未加载且共享设置明确禁用时应保持禁用态");
+  assert.equal(coldDisabledFromShared.instanceDisabled, true);
+
+  const coldLegacyTypesEnabled = rootMod.resolveMainComposerInstanceState({
+    creating: false,
+    selectedThreadId: "antigravity-42517bc4",
+    thread: { id: "antigravity-42517bc4", backend: "antigravity", instanceId: "antigravity:local" },
+    selectedInstanceId: "",
+    instances: [],
+    instancesLoaded: false,
+    currentScope: "device-1",
+    sharedSettings: {
+      ready: true,
+      scope: "device-1",
+      settings: { sessionInstances: null, sessionTypes: { codex: true, antigravity: true } },
+    },
+  });
+  assert.equal(coldLegacyTypesEnabled.instanceEnabled, true, "旧版 sessionTypes 启用 antigravity 且目录未加载时不得误报停用");
+  assert.equal(coldLegacyTypesEnabled.instanceDisabled, false);
+
+  const coldSharedPending = rootMod.resolveMainComposerInstanceState({
+    creating: false,
+    selectedThreadId: "antigravity-42517bc4",
+    thread: { id: "antigravity-42517bc4", backend: "antigravity", instanceId: "antigravity:local" },
+    selectedInstanceId: "",
+    instances: [],
+    instancesLoaded: false,
+    currentScope: "device-1",
+    sharedSettings: { ready: false, scope: "device-1", settings: {} },
+  });
+  assert.equal(coldSharedPending.instanceEnabled, true, "目录与共享设置均未就绪前不得提前弹出实例未启用误报");
+  assert.equal(coldSharedPending.instanceDisabled, false);
+
+  const loadedEmptyCatalog = rootMod.resolveMainComposerInstanceState({
+    creating: false,
+    selectedThreadId: "antigravity-42517bc4",
+    thread: { id: "antigravity-42517bc4", backend: "antigravity", instanceId: "antigravity:local" },
+    selectedInstanceId: "",
+    instances: [],
+    instancesLoaded: true,
+    currentScope: "device-1",
+    sharedSettings: {
+      ready: true,
+      scope: "device-1",
+      settings: { sessionInstances: { "antigravity:local": true } },
+    },
+  });
+  assert.equal(loadedEmptyCatalog.instanceEnabled, false, "目录已加载完成且目标实例不在目录内时必须按目录权威判为停用");
+  assert.equal(loadedEmptyCatalog.instanceDisabled, true);
+
   const disabledGuards = rootMod.evaluateMainComposerGuards({
     creating: false,
     hasThread: true,
@@ -17274,6 +17359,26 @@ test("[UI-023] 会话渲染已编辑文件时机、引用图标统一、暂停�
     }),
   );
   assert.equal(fallbackSelectHtml.includes("Antigravity"), true, "冷启动兜底选项应格式化为可读品牌名 Antigravity");
+
+  // 8) 同轮两条同名无本地路径外部多模态附件须保留为双只读胶囊，不得因空 path 去重吞掉第二张
+  const dupExternalCapsules = userLayerPartsMod.collectUserFileCapsules({
+    id: "u-dup-ext-media",
+    role: "user",
+    attachments: [
+      { kind: "file", name: "image-1.png", path: "" },
+      { kind: "file", name: "image-1.png", path: "" },
+    ],
+  });
+  assert.equal(dupExternalCapsules.length, 2, "两条同名无路径附件必须全部保留");
+  assert.notEqual(dupExternalCapsules[0].key, dupExternalCapsules[1].key, "无路径外部附件 key 必须带下标唯一区分");
+  const dupStripHtml = renderToStaticMarkup(
+    React.createElement(userLayerPartsMod.UserFileAttachmentsStrip, {
+      files: dupExternalCapsules,
+      onOpenFileLink: () => {},
+    }),
+  );
+  assert.equal((dupStripHtml.match(/<span[^>]*data-role="user-file-capsule"/g) ?? []).length, 2, "同名无路径附件应渲染两个只读 span 胶囊");
+  assert.equal(dupStripHtml.includes("<button"), false, "无路径附件胶囊即使传入 onOpenFileLink 也绝不能渲染为按钮");
 });
 
 test("侧边会话显示文档流 Token 统计栏时收敛 .composer-area 20px 底边距并移除多余 pt-0.5", async () => {

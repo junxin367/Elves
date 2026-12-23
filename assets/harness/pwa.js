@@ -89,21 +89,30 @@ function renderLoadingRecovery() {
   const retry = loading.querySelector("#initial-cache-retry");
   if (!status || !recovery || !retry) return;
   if (cacheState.status === "unsupported") {
+    // Android 容器、桌面无缓存模式与子 frame 不支持 SW；隐藏重试按钮并将文案保持为中性描述，防止残留“正在加载远程会话…”。
     retry.hidden = true;
+    status.textContent = "正在加载工作区…";
+    if (loading.dataset) delete loading.dataset.auxVisible;
     return;
   }
   const offline = navigator.onLine === false;
+  const urgent = offline || ["failed", "recovery-required", "waiting"].includes(cacheState.status);
   if (offline) {
     status.textContent = "网络暂不可用，请联网后检查网页更新。";
   } else if (cacheState.status === "ready") {
-    status.textContent = "页面资源已准备好。若仍停留在此处，请关闭此网站所有页面后重新打开。";
-  } else if (cacheState.status !== "deferred" && cacheState.status !== "unsupported") {
-    status.textContent = cacheState.message;
+    // Windows 原生缓存启动首帧即处于 ready，保持中性加载描述，避免覆盖冷启动首屏；网页 SW 长期停留时由 CSS 慢启动槽位展示恢复提示。
+    status.textContent = nativeResourceCache ? "正在加载工作区…" : "页面资源已准备好。若仍停留在此处，请关闭此网站所有页面后重新打开。";
+  } else if (cacheState.status !== "deferred") {
+    status.textContent = cacheState.message || "正在加载工作区…";
   } else {
-    status.textContent = "正在加载远程会话…";
+    status.textContent = "正在加载工作区…";
+  }
+  if (loading.dataset) {
+    if (urgent) loading.dataset.auxVisible = "true";
+    else delete loading.dataset.auxVisible;
   }
   if (["failed", "recovery-required", "waiting"].includes(cacheState.status)) recovery.open = true;
-  retry.hidden = false;
+  retry.hidden = nativeResourceCache && !urgent;
   retry.disabled = offline || ["checking", "installing", "waiting"].includes(cacheState.status);
   retry.textContent =
     cacheState.status === "waiting"
@@ -395,7 +404,6 @@ function scheduleBackgroundCheck() {
 }
 
 prepareManifestLink();
-renderLoadingRecovery();
 if (nativeResourceCache) {
   unregisterStaleDesktopServiceWorkers();
   setCacheState("ready", "网页资源由 Windows 客户端缓存");
@@ -413,6 +421,8 @@ if (nativeResourceCache) {
 } else if (isSubframe || isAndroidContainer() || !globalThis.isSecureContext || !("serviceWorker" in navigator)) {
   setCacheState("unsupported", "");
 } else {
+  // 须先完成环境判定再首次渲染首屏加载状态，避免 Android / 桌面无缓存端先用默认 "deferred" 改写文案。
+  renderLoadingRecovery();
   window.addEventListener(
     "elves-app-ready",
     () => {

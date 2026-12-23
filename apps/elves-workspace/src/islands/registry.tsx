@@ -1,5 +1,5 @@
 import { SkeletonLine, ToastProvider, ToastViewport, TooltipProvider } from "@elves/ui";
-import { type ComponentType, Suspense, lazy } from "react";
+import { type ComponentType, type ReactNode, Suspense, lazy } from "react";
 import { type Root, createRoot } from "react-dom/client";
 import { VirtualizedDiffView } from "../engines/diff/index";
 import { MarkdownView } from "../engines/markdown/index";
@@ -107,10 +107,38 @@ export function getRegisteredIslandIds(): string[] {
 }
 
 /**
+ * 生产工作区根应用 lazy chunk 下载期的极简 Suspense 占位：
+ * 复用 boot.css 的常驻无底板蝶翼 SVG Logo（非圆形）、Elves 标题与 24px/92px 预留槽位，
+ * 避免切掉 index.html 首帧 Logo 闪现左上角骨架屏；不静态引入 LoginScreen 以保持入口 chunk 轻量。
+ */
+function WorkspaceBootFallback() {
+  return (
+    <main className="initial-loading boot-splash" role="status" aria-live="polite" data-slot="elves-boot-suspense">
+      <div className="boot-splash-anchor">
+        <div className="boot-splash-logo" aria-hidden="true">
+          <img className="boot-logo boot-logo--light" src="/icons/elves-logo-light.svg" alt="" width={72} height={72} />
+          <img className="boot-logo boot-logo--dark" src="/icons/elves-logo.svg" alt="" width={72} height={72} />
+        </div>
+        <h1 className="boot-splash-title">Elves</h1>
+        <div className="boot-splash-desc">
+          <p className="boot-splash-status" />
+        </div>
+        <div className="boot-splash-aux" />
+      </div>
+    </main>
+  );
+}
+
+/**
  * 将已注册的 React Island 挂载到指定 DOM 容器中，使用 React 19 createRoot + TooltipProvider。
  * 若同一容器上已有未卸载的 Island，自动先卸载旧 Root 防止重复挂载警告与内存泄漏。
  */
-export function mountIsland<P extends object = Record<string, unknown>>(container: Element, id: string, props?: P): MountedIslandHandle<P> {
+export function mountIsland<P extends object = Record<string, unknown>>(
+  container: Element,
+  id: string,
+  props?: P,
+  options?: { readonly fallback?: ReactNode },
+): MountedIslandHandle<P> {
   if (!container) {
     throw new Error(`mountIsland("${id}") 缺少有效的挂载容器节点。`);
   }
@@ -130,13 +158,14 @@ export function mountIsland<P extends object = Record<string, unknown>>(containe
 
   const root = createRoot(container);
   let disposed = false;
+  const fallback = options?.fallback ?? <PageIslandFallback />;
 
   const renderWithProps = (currentProps: P | undefined) => {
     if (disposed) return;
     root.render(
       <ToastProvider renderViewport={false}>
         <TooltipProvider delay={300}>
-          <Suspense fallback={<PageIslandFallback />}>
+          <Suspense fallback={fallback}>
             <Component {...((currentProps ?? {}) as Record<string, unknown>)} />
           </Suspense>
         </TooltipProvider>
@@ -170,7 +199,7 @@ export function mountIsland<P extends object = Record<string, unknown>>(containe
  * 同步返回 { update, unmount }，复用全局唯一 #elves-workspace-toast-root 与 TooltipProvider(delay=300)。
  */
 export function mountWorkspaceRoot(container: Element, hostDeps?: WorkspaceHostDeps): MountedIslandHandle<WorkspaceHostDeps> {
-  const handle = mountIsland<WorkspaceRootAppProps>(container, "workspace-root", { hostDeps });
+  const handle = mountIsland<WorkspaceRootAppProps>(container, "workspace-root", { hostDeps }, { fallback: <WorkspaceBootFallback /> });
   return {
     update: nextHostDeps => handle.update({ hostDeps: nextHostDeps }),
     unmount: () => handle.unmount(),

@@ -1,13 +1,53 @@
 import babel from "@rolldown/plugin-babel";
 import tailwindcss from "@tailwindcss/vite";
 import react, { reactCompilerPreset } from "@vitejs/plugin-react";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig, type Plugin } from "vite";
 
 const WORKSPACE_ROOT = import.meta.dirname;
 const UI_PACKAGE_SRC = resolve(WORKSPACE_ROOT, "../../packages/elves-ui/src");
+const HARNESS_ASSET_ROOT = resolve(WORKSPACE_ROOT, "../../assets/harness");
 const PIERRE_DIFF_WORKER_ENTRY = fileURLToPath(import.meta.resolve("@pierre/diffs/worker/worker.js"));
+
+const HOST_RUNTIME_EXTERNAL_PREFIX = "@elves-host-runtime/";
+// 宿主顶层共享运行时单例（由 /app.js、/workspace-preview.js、/events-client.js 直接加载）：
+// 生产构建必须保留指向 assets/harness/<file> 的外部相对引用，严禁打包出第二份副本，
+// 避免双份 channels.js / diagnostics.js 在远程冷启动二次 /api/session 时触发 clearRemoteChannels 中止在途请求。
+const HOST_RUNTIME_SHARED_MODULES = new Map(
+  ["channels.js", "diagnostics.js", "events-client.js", "platform.js", "pwa.js", "recovery-store.js"].map(file => {
+    const absPath = resolve(HARNESS_ASSET_ROOT, file).replaceAll("\\", "/");
+    return [process.platform === "win32" ? absPath.toLowerCase() : absPath, file];
+  }),
+);
+
+function externalizeHostRuntimeModules(): Plugin {
+  return {
+    name: "elves-externalize-host-runtime-modules",
+    apply: "build",
+    enforce: "pre",
+    resolveId(source, importer) {
+      if (!source || !importer || (!source.startsWith("./") && !source.startsWith("../"))) return null;
+      const cleanImporter = importer.split(/[?#]/)[0] ?? "";
+      const cleanSource = source.split(/[?#]/)[0] ?? "";
+      if (!cleanImporter || !cleanSource) return null;
+      const normalized = resolve(dirname(cleanImporter), cleanSource).replaceAll("\\", "/");
+      const key = process.platform === "win32" ? normalized.toLowerCase() : normalized;
+      const relFile = HOST_RUNTIME_SHARED_MODULES.get(key);
+      if (!relFile) return null;
+      return { id: `${HOST_RUNTIME_EXTERNAL_PREFIX}${relFile}`, external: true };
+    },
+    renderChunk(code, chunk) {
+      if (!code.includes(HOST_RUNTIME_EXTERNAL_PREFIX)) return null;
+      // outDir 固定在 assets/harness/app/：根级入口（depth=1）向上 1 层（../），chunks/ 子目录（depth=2）向上 2 层（../../）。
+      const relativePrefix = "../".repeat(chunk.fileName.split("/").length);
+      return {
+        code: code.replaceAll(HOST_RUNTIME_EXTERNAL_PREFIX, relativePrefix),
+        map: null,
+      };
+    },
+  };
+}
 
 // 构建期按需裁剪 Shiki / @pierre/diffs 中永不触发的 WASM 引擎、闲置主题与 170+ 冷门语言包（零修改 node_modules）：
 // 1. 生产 CSP（script-src 'self'）禁用了 wasm-eval，且已锁死 preferredHighlighter: "shiki-js" 与 createJavaScriptRegexEngine；
@@ -209,6 +249,7 @@ function pruneUnusedShikiAndWasmAssets({ workerBundle = false }: { readonly work
 export default defineConfig({
   base: "/app/",
   plugins: [
+    externalizeHostRuntimeModules(),
     pruneUnusedShikiAndWasmAssets(),
     react(),
     babel({

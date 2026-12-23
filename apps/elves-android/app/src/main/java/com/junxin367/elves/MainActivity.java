@@ -12,6 +12,7 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Insets;
+import android.graphics.Typeface;
 import android.net.ConnectivityManager;
 import android.net.NetworkCapabilities;
 import android.net.Uri;
@@ -45,7 +46,9 @@ import android.webkit.WebViewClient;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.Space;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -726,14 +729,79 @@ public final class MainActivity extends Activity {
     }
 
     private void startSessionPage(String origin, long generation) {
-        TextView loading = text("正在校验本地页面资源…", 15, 0xFF6B7280);
-        loading.setGravity(Gravity.CENTER);
-        root.addView(loading, matchParent());
         ResourceStore.Cancellation cancellation = resourceCancellation;
+        // 用户要求冷启动全程常驻无底板 Logo（非圆形，60dp）+ Elves 标题，与 WebView 首帧同构 4:6 重心与 24dp/92dp 预留槽位；
+        // 描述延迟 150ms 后淡入，快启时不闪烁文案。
+        LinearLayout splash = new LinearLayout(this);
+        splash.setOrientation(LinearLayout.VERTICAL);
+        splash.setGravity(Gravity.CENTER_HORIZONTAL);
+        splash.setBackgroundColor(getColor(R.color.login_background));
+        splash.setPadding(dp(24), 0, dp(24), 0);
+
+        Space topSpacer = new Space(this);
+        splash.addView(topSpacer, new LinearLayout.LayoutParams(0, 0, 4f));
+
+        LinearLayout anchor = new LinearLayout(this);
+        anchor.setOrientation(LinearLayout.VERTICAL);
+        anchor.setGravity(Gravity.CENTER_HORIZONTAL);
+
+        ImageView logo = new ImageView(this);
+        logo.setImageResource(R.drawable.elves_login_logo);
+        logo.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        logo.setContentDescription(null);
+        logo.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        anchor.addView(logo, new LinearLayout.LayoutParams(dp(60), dp(60)));
+
+        TextView title = text(getString(R.string.app_name), 21, getColor(R.color.login_text));
+        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        title.setIncludeFontPadding(false);
+        LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        titleParams.topMargin = dp(12);
+        anchor.addView(title, titleParams);
+
+        TextView caption = text("", 13, 0xFF717171);
+        caption.setGravity(Gravity.CENTER);
+        caption.setMinHeight(dp(24));
+        caption.setAlpha(0f);
+        LinearLayout.LayoutParams captionParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        captionParams.topMargin = dp(12);
+        anchor.addView(caption, captionParams);
+
+        Space auxSpacer = new Space(this);
+        LinearLayout.LayoutParams auxParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            dp(92)
+        );
+        auxParams.topMargin = dp(18);
+        anchor.addView(auxSpacer, auxParams);
+
+        splash.addView(anchor, fullWidthWrap());
+
+        Space bottomSpacer = new Space(this);
+        splash.addView(bottomSpacer, new LinearLayout.LayoutParams(0, 0, 6f));
+        root.addView(splash, matchParent());
+
+        Runnable showCaption = () -> {
+            if (generation != connectionGeneration.get() || cancellation.isCancelled()
+                || isFinishing() || isDestroyed() || !caption.isAttachedToWindow()) {
+                return;
+            }
+            caption.setText("正在准备本地页面…");
+            caption.animate().alpha(1f).setDuration(180).start();
+        };
+        mainHandler.postDelayed(showCaption, 150);
+
         resources.execute(() -> {
             try {
                 ResourceStore.Snapshot selected = resourceStore.selectForPage(origin, cancellation);
                 runOnUiThread(() -> {
+                    mainHandler.removeCallbacks(showCaption);
                     if (generation != connectionGeneration.get() || cancellation.isCancelled()
                         || isFinishing()) {
                         return;
@@ -747,6 +815,7 @@ public final class MainActivity extends Activity {
                 });
             } catch (IOException error) {
                 runOnUiThread(() -> {
+                    mainHandler.removeCallbacks(showCaption);
                     if (generation == connectionGeneration.get() && !cancellation.isCancelled()
                         && !isFinishing()) {
                         diagnostic("native.resources", DiagnosticsPolicy.fields(

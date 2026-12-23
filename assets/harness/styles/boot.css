@@ -67,8 +67,16 @@
 }
 
 @layer layout {
-  /* 按 6072e9be6 基线还原（features.css:331-336）：首帧 HTML 加载页采用 480px 左对齐、4:6 偏上重心、纯静态灰字与无框折叠说明，
-   * 与 React InitialLoadingView（LoginScreen.tsx）像素一致，消除 2a→2b 挂载跳变。 */
+  @keyframes boot-reveal {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+
+  /* 通用加载/错误兜底壳（供 app.js renderBootError 与 lazyModuleLoader.tsx 使用）。 */
   .initial-loading {
     display: flex;
     flex-direction: column;
@@ -98,6 +106,186 @@
 
   .initial-loading p {
     margin: 0;
+  }
+
+  /* 用户要求冷启动统一为单一常驻视图：无底板蝶翼 SVG Logo（PC 72px / 手机 60px，非圆形）+ Elves 标题 +
+   * 固定 24px 原地描述槽（150ms 防闪延迟淡入）+ 固定 92px 预留辅助槽（慢启 >4s 或异常时淡入），与 PC/Android 原生及 React 端 0px 衔接。 */
+  .initial-loading.boot-splash {
+    width: 100%;
+    max-width: none;
+    align-items: center;
+    padding: 0 24px;
+    color: var(--text);
+    text-align: center;
+  }
+
+  .boot-splash-anchor {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    width: 100%;
+    max-width: 340px;
+    flex-shrink: 0;
+  }
+
+  .boot-splash-logo {
+    width: 72px;
+    height: 72px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+  }
+
+  .boot-logo {
+    width: 72px;
+    height: 72px;
+    object-fit: contain;
+    user-select: none;
+  }
+
+  .boot-logo--light {
+    display: block;
+  }
+
+  .boot-logo--dark {
+    display: none;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) .boot-logo--light {
+      display: none;
+    }
+
+    :root:not([data-theme="light"]) .boot-logo--dark {
+      display: block;
+    }
+  }
+
+  :root[data-theme="dark"] .boot-logo--light {
+    display: none;
+  }
+
+  :root[data-theme="dark"] .boot-logo--dark {
+    display: block;
+  }
+
+  .boot-splash-title {
+    margin: 14px 0 0;
+    font-size: 24px;
+    font-weight: 600;
+    line-height: 1.2;
+    letter-spacing: -0.01em;
+    color: var(--text);
+  }
+
+  .boot-splash-desc {
+    margin-top: 12px;
+    min-height: 24px;
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+  }
+
+  .boot-splash-status {
+    margin: 0;
+    font-size: 13.5px;
+    line-height: 1.5;
+    color: var(--muted);
+    opacity: 0;
+    animation: boot-reveal 180ms ease 150ms forwards;
+  }
+
+  .initial-loading.boot-splash[data-aux-visible="true"] .boot-splash-status {
+    opacity: 1;
+    animation: none;
+  }
+
+  .boot-splash-aux {
+    margin-top: 18px;
+    min-height: 92px;
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  /* 仅纯 HTML 首帧（尚未由 React 接管）在 4s 后通过 CSS 兜底显现恢复槽位，避免与 React auxVisible 及减弱动画规则冲突。 */
+  .initial-loading.boot-splash[data-html-boot="true"]:not([data-aux-visible="true"]) .boot-splash-aux {
+    animation: boot-reveal 200ms ease 4000ms forwards;
+  }
+
+  .initial-loading.boot-splash[data-aux-visible="true"] .boot-splash-aux {
+    opacity: 1;
+    pointer-events: auto;
+    animation: none;
+  }
+
+  .boot-splash-recovery {
+    width: 100%;
+    max-width: 300px;
+    font-size: 12px;
+    line-height: 1.55;
+    color: var(--muted);
+    text-align: center;
+  }
+
+  .boot-splash-recovery > summary {
+    cursor: pointer;
+    color: var(--muted);
+    list-style: none;
+  }
+
+  .boot-splash-recovery > summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .boot-splash-recovery > p {
+    margin: 6px 0 0;
+  }
+
+  .boot-splash-recovery > .ui-button {
+    margin-top: 8px;
+  }
+
+  .boot-splash-recovery a {
+    color: var(--accent-text, var(--accent));
+  }
+
+  @media (max-width: 760px), (pointer: coarse) {
+    .boot-splash-logo,
+    .boot-logo {
+      width: 60px;
+      height: 60px;
+    }
+
+    .boot-splash-title {
+      margin-top: 12px;
+      font-size: 21px;
+    }
+
+    .boot-splash-status {
+      font-size: 12.5px;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .boot-splash-status {
+      animation: none;
+      opacity: 1;
+    }
+
+    /* 减弱动态效果下只跳过动画，绝不能把尚未超时的恢复槽位在首帧提前露出。 */
+    .initial-loading.boot-splash[data-html-boot="true"]:not([data-aux-visible="true"]) .boot-splash-aux {
+      animation: none;
+      opacity: 0;
+      pointer-events: none;
+    }
   }
 
   .initial-loading > #initial-loading-recovery {

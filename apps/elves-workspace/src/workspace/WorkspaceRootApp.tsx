@@ -12,6 +12,7 @@ import {
   buildLocalRemoteAccessEndpoint,
   createRemoteAccessApiAdapterFromCommand,
 } from "../pages/remote-access/index";
+import { extractInstanceDisplayPreferences } from "../pages/settings/adapter/instanceAdapter";
 import { normalizeSendShortcut, normalizeSessionSendMode, resolveEffectiveSessionSendMode, resolveTypedGoalPrefix } from "../protocol/composer/composer-rules";
 import { pendingFeedbackReady } from "../protocol/composer/send-state";
 import { reportSendSubmitBlocked } from "../protocol/composer/send-timing";
@@ -132,7 +133,7 @@ import {
   syncProtocolCreationTarget,
 } from "./conversation/composerModel";
 import { subscribeStandalonePreviewOpenTab } from "./FilePreviewStandaloneApp";
-import { LoginScreen } from "./LoginScreen";
+import { BOOT_OVERLAY_EXIT_MS, BOOT_SLOW_RECOVERY_DELAY_MS, ColdStartBootOverlay, LoginScreen } from "./LoginScreen";
 import { independentWindowAvailable, openLocalFileInBrowser, useLocalFileContextMenu } from "./localFileMenuController";
 import {
   type ReaderBackgroundTaskItem,
@@ -190,7 +191,7 @@ import {
   runRelatedEnterAnimationLifecycle,
   runRelatedExitAnimationLifecycle,
 } from "./runtime/sidePresenceManager";
-import { type WorkspaceHostDeps, useWorkspaceRuntime } from "./runtime/useWorkspaceRuntime";
+import { type ColdStartBootRestoreState, type WorkspaceHostDeps, useWorkspaceRuntime } from "./runtime/useWorkspaceRuntime";
 import {
   OPEN_IN_INSTANCE_CLI_IDS,
   type MainNavRouteId,
@@ -1898,11 +1899,31 @@ export function resolveMainComposerInstanceState(input: {
   readonly selectedInstanceId?: string;
   readonly pendingCreatedThread?: Pick<PendingCreatedThreadHandover, "threadId" | "backend" | "instanceId"> | null;
   readonly instances: readonly MainComposerInstanceCatalogEntry[];
+  readonly instancesLoaded?: boolean;
+  readonly sharedSettings?: Readonly<{ readonly ready?: boolean; readonly scope?: string | null; readonly settings?: unknown }> | null;
+  readonly currentScope?: string | null;
   readonly checkInstanceEnabled?: (instanceId: string) => unknown;
 }): ResolvedMainComposerInstanceState {
   const allInstances = Array.isArray(input.instances) ? input.instances : [];
   const enabledList = allInstances.filter(item => item.enabled !== false);
   const selectedId = typeof input.selectedInstanceId === "string" ? input.selectedInstanceId.trim() : "";
+  const catalogPending = input.instancesLoaded === false && allInstances.length === 0;
+
+  const isEnabledFromSharedSettings = (targetId: string): boolean => {
+    const snap = input.sharedSettings;
+    const scopeMatched = !snap?.scope || !input.currentScope || snap.scope === input.currentScope;
+    if (!snap?.ready || !scopeMatched) return true;
+    const prefs = extractInstanceDisplayPreferences(snap.settings);
+    if (prefs.sessionInstances && typeof prefs.sessionInstances === "object") {
+      return prefs.sessionInstances[targetId] === true;
+    }
+    if (prefs.sessionTypes && typeof prefs.sessionTypes === "object") {
+      const targetBackend = inferConversationBackend(undefined, targetId);
+      if (targetBackend === "codex") return prefs.sessionTypes.codex !== false;
+      return prefs.sessionTypes[targetBackend] === true;
+    }
+    return true;
+  };
 
   const isKnownEnabled = (targetId: string): boolean => {
     if (!targetId) return allInstances.length === 0 || enabledList.length > 0;
@@ -1916,6 +1937,11 @@ export function resolveMainComposerInstanceState(input: {
     }
     if (typeof input.checkInstanceEnabled === "function") {
       return resolveInstanceEnabledFlag(targetId, input.checkInstanceEnabled);
+    }
+    // 冷启动 /api/settings/environments 尚未返回（或中止后等待恢复）且实例目录仍为空时，
+    // 按 /api/session 带回的共享设置裁决，避免将已启用的历史会话实例误判为“此会话实例尚未启用”。
+    if (catalogPending) {
+      return isEnabledFromSharedSettings(targetId);
     }
     return enabledList.some(item => item.id === targetId);
   };
@@ -2747,13 +2773,52 @@ export function resolveForkSourceInfo(
 }
 
 /**
+ * 纯函数：判断登录后冷启动常驻遮罩是否可以淡出显现会话正文。
+ * - 确认无上次会话时直接退出显现欢迎页；
+ * - 命中上次会话或初始 URL thread 时，等到正文或明确错误/离线落地后才退出，防止先闪现“继续本机的工作”。
+ */
+export function shouldSettleColdStartOverlay(params: {
+  readonly bootRestoreState: ColdStartBootRestoreState;
+  readonly creating: boolean;
+  readonly selectedThreadId: string | null;
+  readonly transcriptLength: number;
+  readonly threadSliceId: string | null;
+  readonly threadSliceSyncState: string | null;
+  readonly threadSliceTranscriptChecking: boolean;
+  readonly loadingThreadId: string | null;
+  readonly threadLoadErrorThreadId: string | null;
+  readonly missingThreadId: string | null;
+  readonly historyError: string | null;
+  readonly isOffline: boolean;
+}): boolean {
+  const { bootRestoreState } = params;
+  if (bootRestoreState.status === "no-last-session") return true;
+  if (bootRestoreState.status === "pending" || bootRestoreState.status === "checking-last") return false;
+  const target = bootRestoreState.threadId;
+  if (params.selectedThreadId && params.selectedThreadId !== target) return true;
+  if (params.threadLoadErrorThreadId === target || params.missingThreadId === target || params.isOffline) return true;
+  // restoreWorkspaceLastSession 直接调用 selectAndLoadThread，未写入 UI 侧 loadingThreadId；在 Promise 结束前保持遮罩，防止提前淡出。
+  if (bootRestoreState.loading) return false;
+  // 恢复 Promise 已结束但当前选中的已不再是目标会话（例如 404 clearMissingThreadSelection 退回欢迎页或用户显式切回新建页），立即淡出防止遮罩卡死。
+  if (params.selectedThreadId !== target) return true;
+  if (!params.creating && params.selectedThreadId === target) {
+    if (params.historyError) return true;
+    if (params.transcriptLength > 0) return true;
+    if (!params.threadSliceTranscriptChecking && params.loadingThreadId !== target) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Elves 全功能生产根应用：
  * - 统一装配 useWorkspaceRuntime（10 大运行时控制器 + 宿主传输/事件注入 + 桌面原生桥）与全量 React 视图；
  * - 桌面本机端永不展示远程登录页，仅初始化失败展示原因与重试；网页/PWA/Android 未授权展示 LoginScreen（含离线设置）。
  */
 export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppProps) {
   const runtime = useWorkspaceRuntime(hostDeps);
-  const { controllers, authState, isDesktopClient, isAndroidContainer, platform, osPlatform, isSessionWindow, showNotice } = runtime;
+  const { controllers, authState, bootRestoreState, isDesktopClient, isAndroidContainer, platform, osPlatform, isSessionWindow, showNotice } = runtime;
   const { auth, sidebar, scheduledMessages: scheduledMsgCtrl, conversation, composer, approval, reader, transport } = controllers;
   const [scheduledMsgState, setScheduledMsgState] = useState(() => scheduledMsgCtrl.getSnapshot());
   useEffect(() => {
@@ -3034,6 +3099,8 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     }
   }, [authState.authEpoch, creating, pendingCreatedThread, selectedThreadId, threadSlice?.thread]);
 
+  const authScopeKey = authState.authScope || "local";
+  const sharedSettingsScopeKey = authState.authenticated ? authState.authScope || authState.deviceId || "local" : "";
   // 按 6072e9be6 恢复（LP-0488）：旧位置 assets/harness/features/composer/composer.js:97-105
   // 统一经 resolveMainComposerInstanceState 解析新建态/已有会话态的 backend、instanceId 与启用态，防止 codex:local 停用误伤新建 Claude/AGY。
   const mainInstanceState = useMemo(
@@ -3045,8 +3112,21 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         selectedInstanceId,
         pendingCreatedThread: activeCreatedHandover,
         instances: sessionState.instances,
+        instancesLoaded: sessionState.instancesLoaded,
+        sharedSettings: sharedSettingsSnap,
+        currentScope: sharedSettingsScopeKey,
       }),
-    [activeCreatedHandover, creating, selectedInstanceId, selectedThreadId, sessionState.instances, threadSlice?.thread],
+    [
+      activeCreatedHandover,
+      creating,
+      selectedInstanceId,
+      selectedThreadId,
+      sessionState.instances,
+      sessionState.instancesLoaded,
+      sharedSettingsScopeKey,
+      sharedSettingsSnap,
+      threadSlice?.thread,
+    ],
   );
   const activeBackend: ConversationBackend = mainInstanceState.backend;
   const activeInstanceId = mainInstanceState.instanceId;
@@ -3082,8 +3162,6 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           : undefined,
     [mainTargetActivity, mainTargetPending, rawReceiptOwner],
   );
-  const authScopeKey = authState.authScope || "local";
-  const sharedSettingsScopeKey = authState.authenticated ? authState.authScope || authState.deviceId || "local" : "";
   const transportConnected = sessionState.transportConnected === true;
   // 按 6072e9be6 恢复（UI-023 / composer.js:128 & product-behavior.md 远程项目视图）：
   // 输入区连接态仅反映前后端服务通道与目标后端在线态，不得将新建态「暂无已启用/已探测就绪实例」混同为网络连接中断；
@@ -6880,6 +6958,57 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     [activeBackend, authScopeKey, creating, selectedThreadId, threadRec?.goalNotice],
   );
 
+  // 用户要求冷启动常驻无底板 Logo 页：仅在页面生命周期首次 connected 后等待恢复上次会话及首屏历史落地，
+  // 避免先闪现“继续本机的工作”欢迎页；一旦退出遮罩即永久关闭，不影响会话内正常切换占位。
+  const [bootOverlayDismissed, setBootOverlayDismissed] = useState(false);
+  const [bootOverlayLeaving, setBootOverlayLeaving] = useState(false);
+  const [bootOverlaySlow, setBootOverlaySlow] = useState(false);
+  const bootConnected = authState.authenticated && authState.phase === "connected";
+  const isOfflineNow = typeof navigator !== "undefined" && navigator.onLine === false;
+  const bootOverlayShouldSettle =
+    bootConnected &&
+    shouldSettleColdStartOverlay({
+      bootRestoreState,
+      creating,
+      selectedThreadId,
+      transcriptLength: transcriptItems.length,
+      threadSliceId: threadSlice?.thread?.id ?? null,
+      threadSliceSyncState: threadSlice?.syncState ?? null,
+      threadSliceTranscriptChecking: threadSlice?.transcriptChecking === true,
+      loadingThreadId,
+      threadLoadErrorThreadId: threadLoadError?.threadId ?? null,
+      missingThreadId,
+      historyError: activeMainHistoryError || null,
+      isOffline: isOfflineNow,
+    });
+
+  useEffect(() => {
+    if (!bootConnected || bootOverlayDismissed || bootOverlayLeaving) return;
+    if (bootOverlayShouldSettle) {
+      const reducedMotion = typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches === true;
+      if (reducedMotion) {
+        setBootOverlayDismissed(true);
+      } else {
+        setBootOverlayLeaving(true);
+      }
+    }
+  }, [bootConnected, bootOverlayDismissed, bootOverlayLeaving, bootOverlayShouldSettle]);
+
+  useEffect(() => {
+    if (!bootOverlayLeaving || bootOverlayDismissed) return;
+    const timer = setTimeout(() => setBootOverlayDismissed(true), BOOT_OVERLAY_EXIT_MS);
+    return () => clearTimeout(timer);
+  }, [bootOverlayDismissed, bootOverlayLeaving]);
+
+  useEffect(() => {
+    if (!bootConnected || bootOverlayDismissed || bootOverlayLeaving) return;
+    const timer = setTimeout(() => setBootOverlaySlow(true), BOOT_SLOW_RECOVERY_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [bootConnected, bootOverlayDismissed, bootOverlayLeaving]);
+
+  const bootOverlayCaption = bootRestoreState.status === "opening-thread" ? "正在加载最新消息…" : "正在打开上次会话…";
+  const showBootOverlay = bootConnected && !bootOverlayDismissed;
+
   if (!authState.authenticated || authState.phase !== "connected") {
     return (
       <LoginScreen
@@ -8856,6 +8985,9 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
             );
           })()
         : null}
+      {showBootOverlay ? (
+        <ColdStartBootOverlay caption={bootOverlayCaption} leaving={bootOverlayLeaving} slow={bootOverlaySlow} onSkip={() => setBootOverlayLeaving(true)} />
+      ) : null}
     </ComposerFileMentionStateContext.Provider>
   );
 }

@@ -657,3 +657,162 @@ test("[回归] useWorkspaceRuntime 冷启动 sharedSettings.ready === false 时�
     ],
   );
 });
+
+test("[回归] createInstanceCatalog 冷启动遭遇 AbortError 时静默自动重试恢复，且 reset 清理挂起定时器", async () => {
+  const server = await getDesktopUpdateSsrServer();
+  const runtimeMod = await server.ssrLoadModule("/src/workspace/runtime/useWorkspaceRuntime.ts");
+  assert.equal(typeof runtimeMod.createInstanceCatalog, "function", "useWorkspaceRuntime 须导出 createInstanceCatalog");
+
+  let callCount = 0;
+  let authEpoch = 1;
+  const timers = [];
+  const cleared = [];
+  const syncedHistory = [];
+  const notices = [];
+  let sidebarReloads = 0;
+  let currentEnabledIds = ["codex:local"];
+
+  const transport = {
+    getAuthEpoch: () => authEpoch,
+    getEnabledInstanceIds: () => currentEnabledIds,
+    request: async () => {
+      callCount += 1;
+      if (callCount === 1) {
+        throw new DOMException("授权已更新", "AbortError");
+      }
+      currentEnabledIds = ["antigravity:local", "codex:local"];
+      return {
+        instances: [
+          { id: "codex:local", backend: "codex", label: "Codex", installed: true, ready: true, legacyDefault: true },
+          { id: "antigravity:local", backend: "antigravity", label: "Antigravity", installed: true, ready: true, legacyDefault: false },
+        ],
+        environments: [],
+      };
+    },
+  };
+  const settings = {
+    getSnapshot: () => ({
+      ready: true,
+      settings: { sessionInstances: { "codex:local": true, "antigravity:local": true } },
+    }),
+    subscribe: () => () => {},
+  };
+  const sidebar = {
+    loadSidebar: async () => {
+      sidebarReloads += 1;
+      return null;
+    },
+  };
+
+  const catalog = runtimeMod.createInstanceCatalog(transport, settings, sidebar, {
+    retryDelaysMs: [100, 200],
+    setTimer: (fn, ms) => {
+      const id = timers.length + 1;
+      timers.push({ id, fn, ms, cancelled: false });
+      return id;
+    },
+    clearTimer: id => {
+      cleared.push(id);
+      const entry = timers.find(item => item.id === id);
+      if (entry) entry.cancelled = true;
+    },
+    onInstancesSynced: (instances, loaded) => {
+      syncedHistory.push({ instances, loaded });
+    },
+  });
+
+  await catalog.refreshOnConnect({
+    sameIdentity: false,
+    initialEnabledKey: JSON.stringify(["codex:local"]),
+    onErrorNotice: msg => notices.push(msg),
+  });
+  assert.equal(callCount, 1);
+  assert.equal(catalog.hasLoaded(), false);
+  assert.equal(notices.length, 0, "首次遭遇 AbortError 进入自动重试时不得误弹错误提示");
+  assert.equal(timers.length, 1);
+  assert.equal(timers[0].ms, 100);
+
+  // 触发首次自动重试：应成功拉回完整目录、同步 instancesLoaded=true 并按启用集合变化刷新侧栏
+  timers[0].fn();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(callCount, 2);
+  assert.equal(catalog.hasLoaded(), true);
+  assert.equal(syncedHistory.length, 1);
+  assert.equal(syncedHistory[0].loaded, true);
+  assert.deepEqual(
+    syncedHistory[0].instances.map(item => [item.id, item.enabled]),
+    [
+      ["codex:local", true],
+      ["antigravity:local", true],
+    ],
+  );
+  assert.equal(sidebarReloads, 1);
+  assert.equal(notices.length, 0);
+
+  // 1.5) 在途非强制刷新去重：并发两次 refresh(false) 只发出 1 次 /api/settings/environments
+  let concurrentCalls = 0;
+  let releaseConcurrent;
+  const concurrentCatalog = runtimeMod.createInstanceCatalog(
+    {
+      getAuthEpoch: () => authEpoch,
+      request: async () => {
+        concurrentCalls += 1;
+        await new Promise(resolve => {
+          releaseConcurrent = resolve;
+        });
+        return {
+          instances: [{ id: "antigravity:local", backend: "antigravity", label: "Antigravity", installed: true, ready: true, legacyDefault: false }],
+          environments: [],
+        };
+      },
+    },
+    settings,
+    sidebar,
+    { onInstancesSynced: () => {} },
+  );
+  const p1 = concurrentCatalog.refresh(false);
+  const p2 = concurrentCatalog.refresh(false);
+  assert.equal(p1, p2, "同 authEpoch 并发非强制 refresh(false) 须复用同一在途 Promise");
+  releaseConcurrent();
+  await p1;
+  assert.equal(concurrentCalls, 1);
+
+  // 2) 重置场景：失败后挂起重试定时器，在触发前执行 reset() 须立即清理定时器且切换 authEpoch 后不误刷
+  let secondAttemptCalls = 0;
+  const failingCatalog = runtimeMod.createInstanceCatalog(
+    {
+      getAuthEpoch: () => authEpoch,
+      request: async () => {
+        secondAttemptCalls += 1;
+        throw new DOMException("授权已更新", "AbortError");
+      },
+    },
+    settings,
+    sidebar,
+    {
+      retryDelaysMs: [100],
+      setTimer: (fn, ms) => {
+        const id = timers.length + 1;
+        timers.push({ id, fn, ms, cancelled: false });
+        return id;
+      },
+      clearTimer: id => {
+        cleared.push(id);
+        const entry = timers.find(item => item.id === id);
+        if (entry) entry.cancelled = true;
+      },
+      onInstancesSynced: () => {},
+    },
+  );
+  await failingCatalog.refreshOnConnect({
+    sameIdentity: false,
+    initialEnabledKey: "__unset__",
+    onErrorNotice: msg => notices.push(msg),
+  });
+  const pendingTimerId = timers[timers.length - 1].id;
+  authEpoch += 1;
+  failingCatalog.reset();
+  assert.ok(cleared.includes(pendingTimerId), "reset() 必须取消挂起的实例目录重试定时器");
+  assert.equal(secondAttemptCalls, 1);
+  assert.equal(notices.length, 0);
+});

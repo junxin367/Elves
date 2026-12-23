@@ -1,4 +1,4 @@
-import { ActionInput, ActionInputButton, Button, ConfirmDialog, Icon, StateBlock, StateStage, cn, showToast } from "@elves/ui";
+import { ActionInput, ActionInputButton, Button, ConfirmDialog, Icon, Spinner, StateBlock, StateStage, cn, showToast } from "@elves/ui";
 import { type ClipboardEvent, type FormEvent, type ReactNode, type RefObject, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { PwaCacheState, SettingsRuntimeBridge } from "../pages/settings/runtimeBridge";
 import { DeferredPageHost } from "./lazyModuleLoader";
@@ -10,6 +10,21 @@ const LOCKED_MESSAGE = "访问密钥连续输错超过3次，登录已锁定。�
 const DEFAULT_PWA_CACHE_STATE: PwaCacheState = { status: "unsupported", message: "", retryable: false };
 const PWA_RECOVERY_AUTO_OPEN_STATES = new Set(["failed", "recovery-required", "waiting"]);
 const PWA_RETRY_BUSY_STATES = new Set(["checking", "installing", "waiting"]);
+
+// 用户要求冷启动优化防闪与跳帧阈值：首帧仅显示无底板 Logo + Elves，150ms 后才显示当前描述；
+// 已显示描述后每个中间步骤至少停留 180ms（更短步骤直接跳到最新文案）；超过 4s 才在预留 92px 槽位淡入恢复入口，避免快启闪烁与 Logo 位移。
+export const BOOT_CAPTION_INITIAL_DELAY_MS = 150;
+export const BOOT_CAPTION_MIN_DWELL_MS = 180;
+export const BOOT_SLOW_RECOVERY_DELAY_MS = 4_000;
+export const BOOT_OVERLAY_EXIT_MS = 220;
+
+const MODULE_BOOT_ORIGIN_MS = typeof performance !== "undefined" ? performance.now() : Date.now();
+const readBootClockMs = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
+const sharedBootCaptionState: { shownAtMs: number | null; displayed: string } = {
+  shownAtMs: null,
+  displayed: "",
+};
+const BOOT_CAPTION_SWAP_DELAY_MS = 90;
 
 // 按 v0.1.3 基线还原（UIP-0029/0030/0062）：.pair-page 采用 3:7 视觉偏上重心、全透明背景与安全区留白，
 // 并同步还原 @media (max-width: 760px), (pointer: coarse) 与 (max-width: 520px), (max-height: 620px) 手机/窄矮屏断点（baseline style.css:941-943, 979-987）。
@@ -43,13 +58,20 @@ function resolveSubmitLabel(isLocked: boolean, isAuthenticating: boolean, isChec
   return authenticated ? "重新加载会话" : "连接";
 }
 
-// 按 v0.1.3 基线还原（UIP-0027/0035）：启动加载页状态文案与缓存重试按钮文案与 baseline pwa.js:91-111 逐分支一致。
-function resolveInitialLoadingStatus(cacheState: PwaCacheState, isOffline: boolean): string {
+// 启动加载页与 PWA 缓存状态文案：Android / 桌面无缓存与初始 deferred 均使用中性文案，避免残留“正在加载远程会话…”；
+// 非桌面 SW 浏览器在超过 4s 慢启动仍停留在 ready 态时恢复提示文案，指导用户关闭所有标签页后重开。
+export function resolveInitialLoadingStatus(
+  cacheState: PwaCacheState,
+  isOffline: boolean,
+  options?: { readonly slow?: boolean; readonly isDesktopClient?: boolean },
+): string {
   if (cacheState.status === "unsupported") return "正在加载工作区…";
   if (isOffline) return "网络暂不可用，请联网后检查网页更新。";
-  if (cacheState.status === "ready") return "页面资源已准备好。若仍停留在此处，请关闭此网站所有页面后重新打开。";
+  if (cacheState.status === "ready") {
+    return !options?.isDesktopClient && options?.slow ? "页面资源已准备好。若仍停留在此处，请关闭此网站所有页面后重新打开。" : "正在加载工作区…";
+  }
   if (cacheState.status !== "deferred") return cacheState.message || "正在加载工作区…";
-  return "正在加载远程会话…";
+  return "正在加载工作区…";
 }
 
 function resolvePwaRetryLabel(status: string): string {
@@ -57,6 +79,123 @@ function resolvePwaRetryLabel(status: string): string {
   if (status === "checking") return "正在检查更新…";
   if (status === "installing") return "正在准备更新…";
   return "检查并准备更新";
+}
+
+export interface BootCaptionDecision {
+  readonly displayed: string;
+  readonly delayMs: number | null;
+}
+
+/**
+ * 纯函数：计算冷启动描述文案的防闪与跳帧策略（供 Hook 与单测复用）。
+ * - immediate（错误 / 离线 / 待恢复）立即显示；
+ * - 首次显示等待距离启动原点满 initialDelayMs；
+ * - 已显示文案切换时距上次切换须满 minDwellMs，期间短步骤会被最新 target 覆盖跳过。
+ */
+export function computeBootCaptionDecision(params: {
+  readonly currentDisplayed: string;
+  readonly targetText: string;
+  readonly shownAtMs: number | null;
+  readonly nowMs: number;
+  readonly originMs: number;
+  readonly immediate: boolean;
+  readonly initialDelayMs?: number;
+  readonly minDwellMs?: number;
+}): BootCaptionDecision {
+  const initialDelayMs = params.initialDelayMs ?? BOOT_CAPTION_INITIAL_DELAY_MS;
+  const minDwellMs = params.minDwellMs ?? BOOT_CAPTION_MIN_DWELL_MS;
+  if (params.immediate) {
+    return { displayed: params.targetText, delayMs: null };
+  }
+  if (!params.targetText) {
+    return { displayed: "", delayMs: null };
+  }
+  if (params.shownAtMs === null) {
+    const remaining = params.originMs + initialDelayMs - params.nowMs;
+    if (remaining <= 0) return { displayed: params.targetText, delayMs: null };
+    return { displayed: "", delayMs: remaining };
+  }
+  if (params.currentDisplayed === params.targetText) {
+    return { displayed: params.currentDisplayed, delayMs: null };
+  }
+  const remaining = params.shownAtMs + minDwellMs - params.nowMs;
+  if (remaining <= 0) return { displayed: params.targetText, delayMs: null };
+  return { displayed: params.currentDisplayed, delayMs: remaining };
+}
+
+function useDelayedBootCaption(targetText: string, immediate: boolean, originMs = MODULE_BOOT_ORIGIN_MS): string {
+  const latestTargetRef = useRef(targetText);
+  latestTargetRef.current = targetText;
+
+  const [displayed, setDisplayed] = useState<string>(() => {
+    const now = readBootClockMs();
+    const initial = computeBootCaptionDecision({
+      currentDisplayed: sharedBootCaptionState.displayed,
+      targetText,
+      shownAtMs: sharedBootCaptionState.shownAtMs,
+      nowMs: now,
+      originMs,
+      immediate,
+    });
+    // 仅当展示文案真实变化时更新共享 shownAtMs，防止 InitialLoadingView → ColdStartBootOverlay 交接时清零停留计时。
+    if (initial.displayed && initial.displayed !== sharedBootCaptionState.displayed) {
+      sharedBootCaptionState.displayed = initial.displayed;
+      sharedBootCaptionState.shownAtMs = now;
+    }
+    return initial.displayed;
+  });
+
+  useEffect(() => {
+    const now = readBootClockMs();
+    const decision = computeBootCaptionDecision({
+      currentDisplayed: displayed,
+      targetText,
+      shownAtMs: sharedBootCaptionState.shownAtMs,
+      nowMs: now,
+      originMs,
+      immediate,
+    });
+    if (decision.delayMs === null) {
+      if (decision.displayed !== displayed) {
+        setDisplayed(decision.displayed);
+      }
+      if (decision.displayed !== sharedBootCaptionState.displayed) {
+        sharedBootCaptionState.displayed = decision.displayed;
+        sharedBootCaptionState.shownAtMs = decision.displayed ? now : null;
+      }
+      return;
+    }
+    const timer = setTimeout(() => {
+      const next = latestTargetRef.current;
+      const committedAt = readBootClockMs();
+      if (next !== sharedBootCaptionState.displayed) {
+        sharedBootCaptionState.displayed = next;
+        sharedBootCaptionState.shownAtMs = next ? committedAt : null;
+      }
+      setDisplayed(next);
+    }, decision.delayMs);
+    return () => clearTimeout(timer);
+  }, [displayed, immediate, originMs, targetText]);
+
+  return immediate ? targetText : displayed;
+}
+
+function useBootSlowFlag(immediate: boolean, originMs = MODULE_BOOT_ORIGIN_MS): boolean {
+  const [slow, setSlow] = useState(() => immediate || readBootClockMs() - originMs >= BOOT_SLOW_RECOVERY_DELAY_MS);
+  useEffect(() => {
+    if (immediate) {
+      setSlow(true);
+      return;
+    }
+    const remaining = originMs + BOOT_SLOW_RECOVERY_DELAY_MS - readBootClockMs();
+    if (remaining <= 0) {
+      setSlow(true);
+      return;
+    }
+    const timer = setTimeout(() => setSlow(true), remaining);
+    return () => clearTimeout(timer);
+  }, [immediate, originMs]);
+  return slow;
 }
 
 function useBootPwaState(settingsRuntimeBridge?: SettingsRuntimeBridge) {
@@ -95,64 +234,219 @@ function useBootPwaState(settingsRuntimeBridge?: SettingsRuntimeBridge) {
 }
 
 /**
- * 按 v0.1.3 基线还原（UIP-0027/0028/0029/0035/0061/0062）：
- * 启动加载页采用 480px 全透明无框无圆角容器、4:6 视觉重心（::before 4 / ::after 6）与静态文案，
- * 提供「加载一直未完成？查看恢复说明」折叠恢复入口并移除循环 Spinner 动画；桌面与手机端共用同一弹性留白（窄矮视口自动归零不裁切）。
+ * 统一冷启动常驻布局（PC 72px / 手机 60px 无底板蝶翼折光琉璃 SVG Logo，非圆形 + Elves 标题 +
+ * 固定 24px 原地描述槽 + 固定 92px 预留辅助槽 + 4:6 光学偏上重心），确保首帧 HTML → 鉴权检查 →
+ * 恢复上次会话 → 错误重试全程 Logo 0px 位移，并与 PC/Android 原生启动页像素对齐。
+ */
+function BootSplashLayout({
+  slotName,
+  caption,
+  captionId,
+  captionRole = "status",
+  isError = false,
+  showSpinner = false,
+  auxVisible = false,
+  auxContent,
+  className,
+}: {
+  readonly slotName?: "elves-native-init-screen" | "elves-login-root" | "elves-boot-overlay";
+  readonly caption: string;
+  readonly captionId?: string;
+  readonly captionRole?: "status" | "alert";
+  readonly isError?: boolean;
+  readonly showSpinner?: boolean;
+  readonly auxVisible?: boolean;
+  readonly auxContent?: ReactNode;
+  readonly className?: string;
+}) {
+  const [renderedCaption, setRenderedCaption] = useState(caption);
+  const [captionSwapping, setCaptionSwapping] = useState(false);
+
+  useEffect(() => {
+    if (caption === renderedCaption) {
+      setCaptionSwapping(false);
+      return;
+    }
+    const reducedMotion = typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches === true;
+    // 首显、清空、错误态或减弱动画时直接更新，仅常规非空文案切换播放 150ms 轻淡出/上移过渡。
+    if (!renderedCaption || !caption || isError || reducedMotion) {
+      setRenderedCaption(caption);
+      setCaptionSwapping(false);
+      return;
+    }
+    setCaptionSwapping(true);
+    const timer = setTimeout(() => {
+      setRenderedCaption(caption);
+      setCaptionSwapping(false);
+    }, BOOT_CAPTION_SWAP_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [caption, isError, renderedCaption]);
+
+  return (
+    <main
+      data-slot={slotName}
+      data-aux-visible={auxVisible ? "true" : undefined}
+      role={captionRole === "alert" ? undefined : "status"}
+      aria-live={captionRole === "alert" ? undefined : "polite"}
+      className={cn(
+        "initial-loading boot-splash mx-auto flex min-h-dvh w-full max-w-none flex-col items-center rounded-none border-0 px-6 py-0 text-center text-[var(--text)] shadow-none",
+        "before:block before:shrink-0 before:grow-4 before:basis-0 before:content-[''] after:block after:shrink-0 after:grow-6 after:basis-0 after:content-['']",
+        className,
+      )}
+    >
+      <div className="boot-splash-anchor flex w-full max-w-[340px] shrink-0 flex-col items-center">
+        {/* 产品规范：应用内启动与常驻遮罩使用浅/深配对无底板 SVG（非圆形），由 boot.css 同时兼容系统偏好与 data-theme。 */}
+        <div className="boot-splash-logo flex h-[72px] w-[72px] flex-none items-center justify-center [@media(max-width:760px),(pointer:coarse)]:h-[60px] [@media(max-width:760px),(pointer:coarse)]:w-[60px]">
+          <img
+            src="/icons/elves-logo-light.svg"
+            alt=""
+            width={72}
+            height={72}
+            aria-hidden="true"
+            className="boot-logo boot-logo--light h-[72px] w-[72px] flex-none object-contain select-none [@media(max-width:760px),(pointer:coarse)]:h-[60px] [@media(max-width:760px),(pointer:coarse)]:w-[60px]"
+          />
+          <img
+            src="/icons/elves-logo.svg"
+            alt=""
+            width={72}
+            height={72}
+            aria-hidden="true"
+            className="boot-logo boot-logo--dark h-[72px] w-[72px] flex-none object-contain select-none [@media(max-width:760px),(pointer:coarse)]:h-[60px] [@media(max-width:760px),(pointer:coarse)]:w-[60px]"
+          />
+        </div>
+        <h1 className="boot-splash-title mt-[14px] mb-0 text-[24px] leading-[1.2] font-semibold tracking-[-0.01em] text-fg [@media(max-width:760px),(pointer:coarse)]:mt-3 [@media(max-width:760px),(pointer:coarse)]:text-[21px]">
+          Elves
+        </h1>
+        <div className="boot-splash-desc mt-3 flex min-h-[24px] w-full items-center justify-center gap-[7px]">
+          {showSpinner && renderedCaption ? <Spinner size={13} className="shrink-0 text-muted" /> : null}
+          <p
+            id={captionId}
+            role={captionRole === "alert" ? "alert" : undefined}
+            className={cn(
+              "m-0 text-[13.5px] leading-[1.5] transition-[opacity,transform] duration-[150ms] ease-out [overflow-wrap:anywhere] motion-reduce:transition-none [@media(max-width:760px),(pointer:coarse)]:text-[12.5px]",
+              captionSwapping ? "translate-y-[2px] opacity-0" : "translate-y-0 opacity-100",
+              isError ? "whitespace-pre-wrap text-danger" : "text-muted",
+            )}
+          >
+            {renderedCaption}
+          </p>
+        </div>
+        <div
+          className={cn(
+            "boot-splash-aux mt-[18px] flex min-h-[92px] w-full flex-col items-center gap-2 transition-opacity duration-200 motion-reduce:transition-none",
+            auxVisible ? "pointer-events-auto opacity-100" : "pointer-events-none opacity-0",
+          )}
+        >
+          {auxContent}
+        </div>
+      </div>
+    </main>
+  );
+}
+
+/**
+ * 鉴权检查期统一冷启动视图：快启时只呈现无底板 Logo + Elves，150ms 后原地淡入描述；
+ * 仅在离线、PWA 异常/待更新或超过 4s 慢启动时于预留 92px 槽位淡入恢复说明与按钮。
  */
 function InitialLoadingView({
   slotName,
+  isDesktopClient = false,
   settingsRuntimeBridge,
   className,
 }: {
   readonly slotName: "elves-native-init-screen" | "elves-login-root";
+  readonly isDesktopClient?: boolean;
   readonly settingsRuntimeBridge?: SettingsRuntimeBridge;
   readonly className?: string;
 }) {
   const { pwaState, isOffline, retryCache } = useBootPwaState(settingsRuntimeBridge);
+  const urgent = isOffline || PWA_RECOVERY_AUTO_OPEN_STATES.has(pwaState.status);
   const [recoveryOpen, setRecoveryOpen] = useState(() => PWA_RECOVERY_AUTO_OPEN_STATES.has(pwaState.status));
+  const slow = useBootSlowFlag(urgent);
 
   useEffect(() => {
     if (PWA_RECOVERY_AUTO_OPEN_STATES.has(pwaState.status)) setRecoveryOpen(true);
   }, [pwaState.status]);
 
-  const statusText = resolveInitialLoadingStatus(pwaState, isOffline);
+  const rawStatusText = resolveInitialLoadingStatus(pwaState, isOffline, { slow, isDesktopClient });
+  const displayedCaption = useDelayedBootCaption(rawStatusText, urgent);
   const retryDisabled = isOffline || PWA_RETRY_BUSY_STATES.has(pwaState.status);
+  const showSpinner = !urgent && Boolean(displayedCaption);
 
   return (
     <div className={cn("min-h-dvh w-full bg-transparent text-[var(--text)]", className)}>
-      <main
-        data-slot={slotName}
-        role="status"
-        aria-live="polite"
-        className="initial-loading mx-auto flex min-h-dvh w-full max-w-[480px] flex-col [align-items:normal] [justify-content:normal] [gap:normal] rounded-none border-0 bg-transparent p-6 text-start text-[1rem] leading-[1.6] text-muted shadow-none before:block before:shrink-0 before:grow-4 before:basis-0 before:content-[''] after:block after:shrink-0 after:grow-6 after:basis-0 after:content-['']"
-      >
-        <p id="initial-loading-status" className="m-0 shrink-0 text-[1rem] leading-[1.6] text-muted">
-          {statusText}
-        </p>
-        <details
-          id="initial-loading-recovery"
-          open={recoveryOpen}
-          onToggle={e => setRecoveryOpen(e.currentTarget.open)}
-          className="mt-3 max-w-none shrink-0 rounded-none border-0 bg-transparent p-0 text-start text-[1rem] leading-[1.6] text-muted"
-        >
-          <summary className="cursor-pointer text-muted">加载一直未完成？查看恢复说明</summary>
-          <p className="m-0">请先确认网络可用，再检查并准备完整的网页更新。</p>
-          <button
-            id="initial-cache-retry"
-            className="ui-button ui-button--secondary ui-button--md"
-            type="button"
-            hidden={pwaState.status === "unsupported"}
-            disabled={retryDisabled}
-            onClick={() => void retryCache()}
+      <BootSplashLayout
+        slotName={slotName}
+        caption={displayedCaption}
+        captionId="initial-loading-status"
+        showSpinner={showSpinner}
+        auxVisible={slow}
+        auxContent={
+          <details
+            id="initial-loading-recovery"
+            open={recoveryOpen}
+            onToggle={e => setRecoveryOpen(e.currentTarget.open)}
+            className="boot-splash-recovery w-full max-w-[300px] text-center text-[12px] leading-[1.55] text-muted"
           >
-            {resolvePwaRetryLabel(pwaState.status)}
-          </button>
-          <p className="m-0">新版准备完成后，请关闭此网站的所有页面，再从原地址重新打开；普通刷新可能仍使用原有页面缓存。</p>
-          <p className="m-0">
-            如果检查按钮未出现或重试仍失败，请<a href="/cache-recovery.html">打开独立恢复页</a>。恢复页保留本浏览器的授权和草稿，不会强制刷新其他页面。
-          </p>
-        </details>
-      </main>
+            <summary className="cursor-pointer list-none text-muted [&::-webkit-details-marker]:hidden">加载耗时较长？查看恢复说明</summary>
+            <p className="mt-1.5 mb-0">请先确认网络可用，再检查并准备完整的网页更新。</p>
+            <button
+              id="initial-cache-retry"
+              className="ui-button ui-button--secondary ui-button--md mt-2"
+              type="button"
+              hidden={pwaState.status === "unsupported"}
+              disabled={retryDisabled}
+              onClick={() => void retryCache()}
+            >
+              {resolvePwaRetryLabel(pwaState.status)}
+            </button>
+            <p className="mt-1.5 mb-0">新版准备完成后，请关闭此网站的所有页面，再从原地址重新打开；普通刷新可能仍使用原有页面缓存。</p>
+            <p className="mt-1.5 mb-0">
+              如果检查按钮未出现或重试仍失败，请<a href="/cache-recovery.html">打开独立恢复页</a>。恢复页保留本浏览器的授权和草稿，不会强制刷新其他页面。
+            </p>
+          </details>
+        }
+      />
+    </div>
+  );
+}
+
+/**
+ * 登录后冷启动常驻遮罩（与 InitialLoadingView 共享同一无底板 Logo 视图与时间原点）：
+ * 仅在首次打开并恢复上次会话期间覆盖工作区壳，消除“继续本机的工作”欢迎页闪现；
+ * 就绪后通过 220ms opacity 淡出一次性显现会话正文，超时 >4s 时在预留槽位提供「直接进入工作区」。
+ */
+export function ColdStartBootOverlay({
+  caption,
+  leaving,
+  slow,
+  onSkip,
+}: {
+  readonly caption: string;
+  readonly leaving: boolean;
+  readonly slow: boolean;
+  readonly onSkip: () => void;
+}) {
+  const displayedCaption = useDelayedBootCaption(slow ? "加载耗时较长，请稍候…" : caption, false);
+  return (
+    <div
+      data-slot="elves-boot-overlay"
+      aria-hidden={leaving ? "true" : undefined}
+      className={cn(
+        "fixed inset-0 z-[500] bg-[var(--bg)] text-[var(--text)] transition-opacity duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none",
+        leaving ? "pointer-events-none opacity-0" : "opacity-100",
+      )}
+    >
+      <BootSplashLayout
+        caption={displayedCaption}
+        showSpinner={Boolean(displayedCaption)}
+        auxVisible={slow}
+        auxContent={
+          <Button variant="secondary" size="sm" onClick={onSkip} className="h-[34px] w-full max-w-[240px]">
+            直接进入工作区
+          </Button>
+        }
+      />
     </div>
   );
 }
@@ -226,40 +520,38 @@ interface NativeInitRecoveryViewProps {
 }
 
 /**
- * 本机客户端初始化失败 / 授权恢复视图（对齐基线 login.js:426-449 与 style.css:941-965）：
- * 严禁展示远程访问密钥或远程地址表单；仅展示 420px 透明无框面板、居中错误说明与 46px 满宽「重试本机连接」按钮。
+ * 本机客户端初始化失败 / 授权恢复视图：
+ * 严禁展示远程访问密钥或远程地址表单；复用 BootSplashLayout 保持 Logo 与标题 0px 位移，原地切换错误说明与「重试本机连接」。
  */
 function NativeInitRecoveryView({ recovering, errText, retryLoading, onRetry, className }: NativeInitRecoveryViewProps) {
   return (
-    <div data-slot="elves-native-init-screen" className={cn(PAIR_PAGE_CLASS, className)}>
-      <LoginPanel>
-        {recovering ? (
-          // 按 v0.1.3 基线还原（UIP-0031/0063）：本机恢复中状态文案 0.78571rem / 1.6 居中展示，无额外 Spinner。
-          <p role="status" className="mt-2 mb-0 min-h-[1.6em] text-center text-[0.78571rem] leading-[1.6] text-muted">
-            正在恢复本机会话…
-          </p>
-        ) : (
-          // 按 v0.1.3 基线还原（UIP-0031/0063）：错误说明文案 0.78571rem（11px）/ line-height 1.6（17.6px）/ text-align center。
-          <p role="alert" className="mt-2 mb-0 min-h-[1.6em] whitespace-pre-wrap text-center text-[0.78571rem] leading-[1.6] text-danger">
-            {errText || "本机工作区初始化未完成，请重试。"}
-          </p>
-        )}
-        {!recovering ? (
-          // 按 v0.1.3 基线还原（UIP-0032/0033/0064）及按 6072e9be6 恢复（LP-0671，旧位置 assets/harness/features/session/login.js:569-576）：
-          // 重试按钮满宽 420px、min-height 46px、margin-top 18px、font-weight 600、文案「重试本机连接」，不设冗余 title；文字色沿用主题 var(--button-text)（保留 UIP-0034）。
-          <Button
-            variant="primary"
-            size="lg"
-            aria-label="重试本机连接"
-            loading={retryLoading}
-            onClick={onRetry}
-            className="mt-[18px] flex h-auto min-h-[46px] w-full gap-2 font-semibold"
-          >
-            重试本机连接
-          </Button>
-        ) : null}
-        <p className="my-[1em] text-[1rem] text-muted">Elves 独立客户端无需输入访问密钥。</p>
-      </LoginPanel>
+    <div className={cn("min-h-dvh w-full bg-transparent text-[var(--text)]", className)}>
+      <BootSplashLayout
+        slotName="elves-native-init-screen"
+        caption={recovering ? "正在恢复本机会话…" : errText || "本机工作区初始化未完成，请重试。"}
+        captionRole={recovering ? "status" : "alert"}
+        isError={!recovering}
+        showSpinner={recovering}
+        auxVisible={true}
+        auxContent={
+          <>
+            {!recovering ? (
+              // 保留既有无障碍与测试契约（LP-0671）：「重试本机连接」保留 aria-label，不设冗余 title。
+              <Button
+                variant="primary"
+                size="md"
+                aria-label="重试本机连接"
+                loading={retryLoading}
+                onClick={onRetry}
+                className="h-[38px] w-full max-w-[240px] gap-2 font-semibold"
+              >
+                重试本机连接
+              </Button>
+            ) : null}
+            <p className="m-0 text-[11.5px] leading-[1.4] text-muted">Elves 独立客户端无需输入访问密钥。</p>
+          </>
+        }
+      />
     </div>
   );
 }
@@ -272,38 +564,42 @@ interface RemoteReconnectPanelProps {
 }
 
 function RemoteReconnectPanel({ errorMessage, busyAction, onRetry, onRequestLogout }: RemoteReconnectPanelProps) {
+  const isRetrying = busyAction === "retry";
   return (
-    <LoginPanel description="当前无法连接远程服务。">
-      <p role="alert" className="mt-2 mb-0 min-h-[1.6em] whitespace-pre-wrap text-center text-[0.78571rem] leading-[1.6] text-danger">
-        {errorMessage || "无法连接服务，请检查网络和远程访问地址后重试。"}
-      </p>
-      <Button
-        variant="primary"
-        size="lg"
-        loading={busyAction === "retry"}
-        disabled={busyAction !== null}
-        onClick={onRetry}
-        className="mt-[18px] flex h-auto min-h-[46px] w-full gap-2 font-semibold"
-      >
-        {busyAction === "retry" ? "正在重试…" : "重新连接"}
-      </Button>
-      {onRequestLogout ? (
-        <Button
-          variant="secondary"
-          size="lg"
-          loading={busyAction === "logout"}
-          disabled={busyAction !== null}
-          onClick={onRequestLogout}
-          className="mt-2.5 h-auto min-h-[46px] w-full"
-        >
-          {busyAction === "logout" ? "正在退出…" : "退出"}
-        </Button>
-      ) : null}
-      {/* 按 6072e9be6 恢复（LP-0674）：旧位置 assets/harness/features/session/login.js:688,699,709 */}
-      <p role="status" className="mt-2 mb-0 min-h-[1.6em] text-center text-[0.78571rem] leading-[1.6] text-muted">
-        {busyAction === "retry" ? "正在连接远程服务…" : "设备授权仍保留，恢复连接后会继续打开会话。"}
-      </p>
-    </LoginPanel>
+    <BootSplashLayout
+      caption={isRetrying ? "正在连接远程服务…" : errorMessage || "无法连接服务，请检查网络和远程访问地址后重试。"}
+      captionRole={isRetrying ? "status" : "alert"}
+      isError={!isRetrying}
+      showSpinner={isRetrying}
+      auxVisible={true}
+      auxContent={
+        <>
+          <Button
+            variant="primary"
+            size="md"
+            loading={isRetrying}
+            disabled={busyAction !== null}
+            onClick={onRetry}
+            className="h-[38px] w-full max-w-[240px] gap-2 font-semibold"
+          >
+            {isRetrying ? "正在重试…" : "重新连接"}
+          </Button>
+          {onRequestLogout ? (
+            <Button
+              variant="secondary"
+              size="sm"
+              loading={busyAction === "logout"}
+              disabled={busyAction !== null}
+              onClick={onRequestLogout}
+              className="h-[34px] w-full max-w-[240px]"
+            >
+              {busyAction === "logout" ? "正在退出…" : "退出"}
+            </Button>
+          ) : null}
+          <p className="m-0 text-[11.5px] leading-[1.4] text-muted">设备授权仍保留，恢复连接后会继续打开会话。</p>
+        </>
+      }
+    />
   );
 }
 
@@ -770,7 +1066,9 @@ export function LoginScreen({
     const errText = authState.errorMessage || (authState.phase === "connection_error" ? "无法连接本机工作区服务，请重试。" : "");
     const isInitialBootLoading = (authState.phase === "idle" || authState.phase === "checking") && !errText && busyAction !== "retry";
     if (isInitialBootLoading) {
-      return <InitialLoadingView slotName="elves-native-init-screen" settingsRuntimeBridge={settingsRuntimeBridge} className={className} />;
+      return (
+        <InitialLoadingView slotName="elves-native-init-screen" isDesktopClient={true} settingsRuntimeBridge={settingsRuntimeBridge} className={className} />
+      );
     }
     const recovering = (authState.phase === "recovering" || busyAction === "retry") && !errText;
     return (
@@ -795,6 +1093,43 @@ export function LoginScreen({
   const statusMessage = isLocked || statusClearedByInput ? "" : authState.statusMessage || "";
   const submitLabel = resolveSubmitLabel(isLocked, isAuthenticating, isChecking, authState.authenticated);
 
+  if (isRemoteReconnect) {
+    return (
+      <div data-slot="elves-login-root" className={cn("relative min-h-dvh w-full bg-transparent text-[var(--text)]", className)}>
+        <RemoteReconnectPanel
+          errorMessage={authState.errorMessage}
+          busyAction={busyAction}
+          onRetry={() => void runBusy("retry", onRetryConnection)}
+          onRequestLogout={
+            onLogout
+              ? () => {
+                  setLogoutExpectedDeviceId(authState.deviceId);
+                  setLogoutConfirmOpen(true);
+                }
+              : undefined
+          }
+        />
+        <LoginLogoutConfirmDialog
+          open={logoutConfirmOpen}
+          isRemoteReconnect={true}
+          isAndroidContainer={isAndroidContainer}
+          confirmLoading={busyAction === "logout"}
+          logoutExpectedDeviceId={logoutExpectedDeviceId}
+          onLogout={onLogout}
+          onOpenChange={open => {
+            setLogoutConfirmOpen(open);
+            if (!open) setLogoutExpectedDeviceId(undefined);
+          }}
+          onClearLogoutState={() => {
+            setLogoutConfirmOpen(false);
+            setLogoutExpectedDeviceId(undefined);
+          }}
+          onRunBusyLogout={fn => void runBusy("logout", fn)}
+        />
+      </div>
+    );
+  }
+
   return (
     <div data-slot="elves-login-root" className={cn("relative flex h-full min-h-dvh w-full bg-transparent text-[var(--text)]", className)}>
       <div
@@ -803,59 +1138,43 @@ export function LoginScreen({
         aria-hidden={settingsOpen ? "true" : undefined}
         className={cn(PAIR_PAGE_CLASS, offlineSettings.loginHidden ? "hidden" : "flex")}
       >
-        {isRemoteReconnect ? (
-          <RemoteReconnectPanel
-            errorMessage={authState.errorMessage}
-            busyAction={busyAction}
-            onRetry={() => void runBusy("retry", onRetryConnection)}
-            onRequestLogout={
-              onLogout
-                ? () => {
-                    setLogoutExpectedDeviceId(authState.deviceId);
-                    setLogoutConfirmOpen(true);
-                  }
-                : undefined
-            }
-          />
-        ) : (
-          <RemoteAccessKeyPanel
-            authState={authState}
-            accessKey={accessKey}
-            keyVisible={keyVisible}
-            fieldError={fieldError}
-            effectiveError={effectiveError}
-            statusMessage={statusMessage}
-            submitLabel={submitLabel}
-            isLocked={isLocked}
-            isAuthenticating={isAuthenticating}
-            isChecking={isChecking}
-            keyInputRef={keyInputRef}
-            settingsBtnRef={settingsBtnRef}
-            onChangeKey={value => {
-              setAccessKey(value);
-              setFieldError("");
-              setStatusClearedByInput(true);
-            }}
-            onTrimKey={() => setAccessKey(prev => prev.trim())}
-            onToggleKeyVisible={() => {
-              const input = keyInputRef.current;
-              const start = input?.selectionStart ?? accessKey.length;
-              const end = input?.selectionEnd ?? accessKey.length;
-              pendingSelectionRef.current = { start, end };
-              setKeyVisible(prev => !prev);
-            }}
-            onPasteKey={handleKeyPaste}
-            onSubmit={e => void handleSubmit(e)}
-            onOpenSettings={offlineSettings.openSettings}
-          />
-        )}
+        <RemoteAccessKeyPanel
+          authState={authState}
+          accessKey={accessKey}
+          keyVisible={keyVisible}
+          fieldError={fieldError}
+          effectiveError={effectiveError}
+          statusMessage={statusMessage}
+          submitLabel={submitLabel}
+          isLocked={isLocked}
+          isAuthenticating={isAuthenticating}
+          isChecking={isChecking}
+          keyInputRef={keyInputRef}
+          settingsBtnRef={settingsBtnRef}
+          onChangeKey={value => {
+            setAccessKey(value);
+            setFieldError("");
+            setStatusClearedByInput(true);
+          }}
+          onTrimKey={() => setAccessKey(prev => prev.trim())}
+          onToggleKeyVisible={() => {
+            const input = keyInputRef.current;
+            const start = input?.selectionStart ?? accessKey.length;
+            const end = input?.selectionEnd ?? accessKey.length;
+            pendingSelectionRef.current = { start, end };
+            setKeyVisible(prev => !prev);
+          }}
+          onPasteKey={handleKeyPaste}
+          onSubmit={e => void handleSubmit(e)}
+          onOpenSettings={offlineSettings.openSettings}
+        />
       </div>
 
       {settingsOpen ? <LoginOfflineSettingsOverlay offlineSettings={offlineSettings} settingsRuntimeBridge={settingsRuntimeBridge} /> : null}
 
       <LoginLogoutConfirmDialog
         open={logoutConfirmOpen}
-        isRemoteReconnect={isRemoteReconnect}
+        isRemoteReconnect={false}
         isAndroidContainer={isAndroidContainer}
         confirmLoading={busyAction === "logout"}
         logoutExpectedDeviceId={logoutExpectedDeviceId}
