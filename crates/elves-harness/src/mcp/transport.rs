@@ -152,7 +152,7 @@ fn read_local_file_checked(
     max_bytes: u64,
     label: &str,
 ) -> Result<(String, String), McpError> {
-    let (bytes, exists) = match fs::symlink_metadata(path) {
+    let (bytes, exists) = match elves_core::retry_on_file_locked(|| fs::symlink_metadata(path)) {
         Ok(meta) => {
             if crate::claude::local::is_reparse_or_symlink(path) || !meta.is_file() {
                 return Err(McpError::new(
@@ -164,7 +164,8 @@ fn read_local_file_checked(
                 return Err(McpError::new(413, format!("{label} 超出大小上限")));
             }
             (
-                fs::read(path).map_err(|_| McpError::new(403, format!("无法读取 {label}")))?,
+                elves_core::read_bytes_with_lock_retry(path)
+                    .map_err(|_| McpError::new(403, format!("无法读取 {label}")))?,
                 true,
             )
         }
@@ -514,18 +515,8 @@ async fn save_local_claude_json_async(
                 "Claude 配置文件（.claude.json）在保存期间被修改，请重新读取核对",
             )));
         }
-        match fs::rename(&temp_owned, &path_owned) {
+        match elves_core::replace_file_with_lock_retry(&temp_owned, &path_owned) {
             Ok(()) => Ok(Ok(())),
-            #[cfg(windows)]
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                match crate::settings::atomic_write(&path_owned, &updated_bytes) {
-                    Ok(()) => {
-                        let _ = fs::remove_file(&temp_owned);
-                        Ok(Ok(()))
-                    }
-                    Err(_) => Ok(Err(McpError::new(503, "保存 Claude .claude.json 失败"))),
-                }
-            }
             Err(_) => Ok(Err(McpError::new(503, "保存 Claude .claude.json 失败"))),
         }
     });

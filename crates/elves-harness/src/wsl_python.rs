@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use elves_core::fast_exec::{FastExecError, FastExecOptions, run_tokio_child_fast};
 
 const DEFAULT_SCRIPT_LABEL: &str = "script.py";
 const MAX_DIAGNOSTIC_CHARS: usize = 600;
@@ -64,6 +64,7 @@ pub(crate) struct CachedScript {
     label: &'static str,
     source: &'static str,
     encoded_header: OnceLock<Vec<u8>>,
+    code_sha256: OnceLock<String>,
 }
 
 impl CachedScript {
@@ -72,11 +73,22 @@ impl CachedScript {
             label,
             source,
             encoded_header: OnceLock::new(),
+            code_sha256: OnceLock::new(),
         }
     }
 
     pub(crate) const fn label(&self) -> &'static str {
         self.label
+    }
+
+    pub(crate) const fn source(&self) -> &'static str {
+        self.source
+    }
+
+    pub(crate) fn code_sha256(&self) -> &str {
+        self.code_sha256
+            .get_or_init(|| elves_core::sha256_hex(self.source))
+            .as_str()
     }
 
     pub(crate) fn bootstrap(&self) -> String {
@@ -175,83 +187,25 @@ pub(crate) enum GuardedRunError {
 /// - `stderr` 读取前 `max_stderr_bytes` 诊断字节后继续排空至 EOF，避免子进程写满 OS 管道阻塞退出；
 /// - 超时或任一 I/O 失败时主动 `start_kill()` 并短等回收子进程，不依赖异步 `drop` 延迟清理。
 pub(crate) async fn run_child_with_stdin(
-    mut child: tokio::process::Child,
+    child: tokio::process::Child,
     stdin_payload: Vec<u8>,
     timeout: Duration,
     max_stdout_bytes: usize,
     max_stderr_bytes: usize,
 ) -> Result<RunOutput, RunError> {
-    let stdin = child.stdin.take();
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let run_result = tokio::time::timeout(timeout, async {
-        let write_fut = async move {
-            if let Some(mut stream) = stdin {
-                match stream.write_all(&stdin_payload).await {
-                    Ok(()) => {
-                        let _ = stream.shutdown().await;
-                    }
-                    Err(err)
-                        if err.kind() == std::io::ErrorKind::BrokenPipe
-                            || err.raw_os_error() == Some(232) => {}
-                    Err(err) => return Err(RunError::Io(err)),
-                }
-                drop(stream);
-            }
-            Ok::<(), RunError>(())
-        };
-        let read_stdout_fut = async move {
-            let mut bytes = Vec::new();
-            if let Some(reader) = stdout {
-                let cap = (max_stdout_bytes as u64).saturating_add(1);
-                reader
-                    .take(cap)
-                    .read_to_end(&mut bytes)
-                    .await
-                    .map_err(RunError::Io)?;
-                if bytes.len() > max_stdout_bytes {
-                    return Err(RunError::StdoutLimitExceeded {
-                        limit: max_stdout_bytes,
-                    });
-                }
-            }
-            Ok::<Vec<u8>, RunError>(bytes)
-        };
-        let read_stderr_fut = async move {
-            let mut bytes = Vec::new();
-            if let Some(mut reader) = stderr {
-                if max_stderr_bytes > 0 {
-                    let _ = (&mut reader)
-                        .take(max_stderr_bytes as u64)
-                        .read_to_end(&mut bytes)
-                        .await;
-                }
-                let _ = tokio::io::copy(&mut reader, &mut tokio::io::sink()).await;
-            }
-            Ok::<Vec<u8>, RunError>(bytes)
-        };
-        let ((), stdout_bytes, stderr_bytes) =
-            tokio::try_join!(write_fut, read_stdout_fut, read_stderr_fut)?;
-        let status = child.wait().await.map_err(RunError::Io)?;
-        Ok::<RunOutput, RunError>(RunOutput {
-            status,
-            stdout: stdout_bytes,
-            stderr: stderr_bytes,
-        })
-    })
-    .await;
-    match run_result {
-        Ok(Ok(output)) => Ok(output),
-        Ok(Err(err)) => {
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
-            Err(err)
+    let opts = FastExecOptions::new(timeout, max_stdout_bytes, max_stderr_bytes)
+        .with_diagnostic_context("wsl_python", "wsl.exe");
+    match run_tokio_child_fast(child, Some(stdin_payload), opts).await {
+        Ok(out) => Ok(RunOutput {
+            status: out.status,
+            stdout: out.stdout,
+            stderr: out.stderr,
+        }),
+        Err(FastExecError::Timeout(d)) => Err(RunError::Timeout(d)),
+        Err(FastExecError::StdoutLimitExceeded { limit }) => {
+            Err(RunError::StdoutLimitExceeded { limit })
         }
-        Err(_) => {
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
-            Err(RunError::Timeout(timeout))
-        }
+        Err(FastExecError::Io(err)) => Err(RunError::Io(err)),
     }
 }
 

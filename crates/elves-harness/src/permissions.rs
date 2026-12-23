@@ -414,7 +414,8 @@ pub(super) async fn configured_claude_mode(
 }
 
 pub(super) fn read_file(path: &Path) -> Result<(String, String), ApiError> {
-    let (bytes, exists) = match std::fs::symlink_metadata(path) {
+    let (bytes, exists) = match elves_core::retry_on_file_locked(|| std::fs::symlink_metadata(path))
+    {
         Ok(metadata) => {
             if metadata.file_type().is_symlink()
                 || !metadata.is_file()
@@ -423,7 +424,8 @@ pub(super) fn read_file(path: &Path) -> Result<(String, String), ApiError> {
                 return Err(ApiError::new(403, "配置文件必须为不超过 2 MiB 的普通文件"));
             }
             (
-                std::fs::read(path).map_err(|_| ApiError::new(403, "无法读取实例配置文件"))?,
+                elves_core::read_bytes_with_lock_retry(path)
+                    .map_err(|_| ApiError::new(403, "无法读取实例配置文件"))?,
                 true,
             )
         }
@@ -479,7 +481,7 @@ pub(super) fn save_file(path: &Path, text: &str, expected: &str) -> anyhow::Resu
         if read_file(path)?.1 != expected {
             return Err(ApiError::new(409, "实例配置已变化，请重新读取").into());
         }
-        std::fs::rename(&temporary, path)?;
+        elves_core::replace_file_with_lock_retry(&temporary, path)?;
         Ok(())
     })();
     if result.is_err() {
@@ -518,19 +520,6 @@ pub(super) async fn save_settings_file(
     };
     // 用户要求保存原生配置时保留 Linux 权限；不能用 Windows Permissions 经 UNC 重建文件。
     // 只向所属发行版/用户发送一个允许的设置值，文件内容和凭据留在原实例内。
-    let mut command =
-        crate::wsl_python::build_wsl_python_command(&crate::wsl_python::WslPythonCommandOptions {
-            distribution: &config.distribution,
-            user: &config.user,
-            cd: None,
-            login_shell: false,
-            python_args: &["-u"],
-            script_label: CLAUDE_CONFIG_FILE_SCRIPT.label(),
-            capture_stderr: true,
-        });
-    let child = command
-        .spawn()
-        .map_err(|_| ApiError::new(503, "无法启动所选 WSL 实例的配置写入程序"))?;
     let timeout = Duration::from_secs(15);
     let mut req_bytes = serde_json::to_vec(&json!({
         "path": target.display,
@@ -539,7 +528,6 @@ pub(super) async fn save_settings_file(
     }))
     .map_err(|_| ApiError::new(500, "序列化 Claude 配置写入请求失败"))?;
     req_bytes.push(b'\n');
-    let stdin_payload = CLAUDE_CONFIG_FILE_SCRIPT.encode_payload(&req_bytes);
     let unknown = |detail: Option<String>| {
         let message = match detail.filter(|d| !d.is_empty()) {
             Some(d) => format!("无法确认 Claude 配置保存结果，请重新读取核对（{d}）"),
@@ -549,13 +537,21 @@ pub(super) async fn save_settings_file(
         failure.outcome_unknown = true;
         failure
     };
-    let output = match crate::wsl_python::run_child_with_guarded_stdin(
-        child,
-        stdin_payload,
+    let output = match crate::wsl_worker::run_pooled_script_guarded(
+        &crate::wsl_worker::PooledScriptRequest {
+            distribution: &config.distribution,
+            user: &config.user,
+            cd: None,
+            login_shell: false,
+            script: &CLAUDE_CONFIG_FILE_SCRIPT,
+            script_args: &[],
+            stdin_bytes: &req_bytes,
+            timeout,
+            max_stdout_bytes: 4096,
+            max_stderr_bytes: 4096,
+            logger: None,
+        },
         authorization,
-        timeout,
-        4096,
-        4096,
     )
     .await
     {

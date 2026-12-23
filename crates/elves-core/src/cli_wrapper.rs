@@ -237,29 +237,24 @@ fn probe_codex_cli_version_with_timeout(
         .stderr(Stdio::piped())
         .spawn()
         .ok()?;
-    let mut stdout = match child.stdout.take() {
-        Some(stdout) => stdout,
-        None => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
+    #[cfg(windows)]
+    let _job = {
+        use std::os::windows::io::AsRawHandle;
+        crate::windows_integration::ProcessJob::attach(child.as_raw_handle(), true).ok()
     };
-    let mut stderr = match child.stderr.take() {
-        Some(stderr) => stderr,
-        None => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
-    };
-    let stdout_reader = std::thread::spawn(move || {
+    let mut stdout = child.stdout.take()?;
+    let mut stderr = child.stderr.take()?;
+    let (out_tx, out_rx) = std::sync::mpsc::channel();
+    let (err_tx, err_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         let mut bytes = Vec::new();
-        stdout.read_to_end(&mut bytes).map(|_| bytes)
+        let res = stdout.read_to_end(&mut bytes).map(|_| bytes);
+        let _ = out_tx.send(res);
     });
-    let stderr_reader = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let mut bytes = Vec::new();
-        stderr.read_to_end(&mut bytes).map(|_| bytes)
+        let res = stderr.read_to_end(&mut bytes).map(|_| bytes);
+        let _ = err_tx.send(res);
     });
     let outcome = crate::process::wait_child_with_timeout(
         &mut child,
@@ -271,27 +266,32 @@ fn probe_codex_cli_version_with_timeout(
     let status = match outcome {
         crate::process::ChildWaitOutcome::Exited(status) => status,
         crate::process::ChildWaitOutcome::TimedOut => {
-            let _ = stdout_reader.join();
-            let _ = stderr_reader.join();
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "cli_wrapper.probe_timeout",
+                serde_json::json!({
+                    "verb": crate::fast_exec::sanitize_command_verb(&executable.to_string_lossy()),
+                    "timeoutMs": timeout.as_millis() as u64,
+                }),
+            );
             return None;
         }
         crate::process::ChildWaitOutcome::WaitError => return None,
     };
-    let stdout = stdout_reader.join().ok()?.ok()?;
-    let stderr = stderr_reader.join().ok()?.ok()?;
-    let output = std::process::Output {
-        status,
-        stdout,
-        stderr,
+    // 主进程退出后最多等待 150ms 排空管道，防止版本探测被后台继承句柄卡死。
+    let stdout = match out_rx.recv_timeout(crate::fast_exec::POST_EXIT_PIPE_DRAIN_GRACE) {
+        Ok(Ok(bytes)) => bytes,
+        _ => Vec::new(),
     };
-    if !output.status.success()
-        || output.stdout.len().saturating_add(output.stderr.len()) > MAX_VERSION_BYTES
-    {
+    let stderr = match err_rx.recv_timeout(crate::fast_exec::POST_EXIT_PIPE_DRAIN_GRACE) {
+        Ok(Ok(bytes)) => bytes,
+        _ => Vec::new(),
+    };
+    if !status.success() || stdout.len().saturating_add(stderr.len()) > MAX_VERSION_BYTES {
         return None;
     }
-    let mut version_text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let mut version_text = String::from_utf8_lossy(&stdout).trim().to_string();
     if version_text.is_empty() {
-        version_text = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        version_text = String::from_utf8_lossy(&stderr).trim().to_string();
     }
     parse_codex_cli_version(&version_text)
 }

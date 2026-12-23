@@ -791,25 +791,19 @@ async fn read_wsl_paired(
     }))
     .ok()?;
 
-    let mut command =
-        crate::wsl_python::build_wsl_python_command(&crate::wsl_python::WslPythonCommandOptions {
-            distribution: &config.distribution,
-            user: &config.user,
-            cd: Some("~"),
-            login_shell: false,
-            python_args: &[],
-            script_label: WSL_REQUEST_TIMING_SCRIPT.label(),
-            capture_stderr: true,
-        });
-    let child = command.spawn().ok()?;
-    let stdin_payload = WSL_REQUEST_TIMING_SCRIPT.encode_payload(&payload);
-    let output = crate::wsl_python::run_child_with_stdin(
-        child,
-        stdin_payload,
-        Duration::from_secs(4),
-        512 * 1024,
-        4 * 1024,
-    )
+    let output = crate::wsl_worker::run_pooled_script(&crate::wsl_worker::PooledScriptRequest {
+        distribution: &config.distribution,
+        user: &config.user,
+        cd: Some("~"),
+        login_shell: false,
+        script: &WSL_REQUEST_TIMING_SCRIPT,
+        script_args: &[],
+        stdin_bytes: &payload,
+        timeout: Duration::from_secs(4),
+        max_stdout_bytes: 512 * 1024,
+        max_stderr_bytes: 4 * 1024,
+        logger: None,
+    })
     .await
     .ok()?;
     if !output.status.success() {

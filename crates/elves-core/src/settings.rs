@@ -1596,37 +1596,7 @@ impl Drop for BlockedAtomicWrite {
 }
 
 fn replace_file(temp_path: &Path, path: &Path) -> std::io::Result<()> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows::Win32::Storage::FileSystem::{
-            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-        };
-        use windows::core::PCWSTR;
-
-        let source = temp_path
-            .as_os_str()
-            .encode_wide()
-            .chain([0])
-            .collect::<Vec<_>>();
-        let target = path
-            .as_os_str()
-            .encode_wide()
-            .chain([0])
-            .collect::<Vec<_>>();
-        unsafe {
-            MoveFileExW(
-                PCWSTR(source.as_ptr()),
-                PCWSTR(target.as_ptr()),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-            .map_err(std::io::Error::other)
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        fs::rename(temp_path, path)
-    }
+    crate::replace_file_with_lock_retry(temp_path, path)
 }
 
 fn temp_path_for(path: &Path) -> PathBuf {

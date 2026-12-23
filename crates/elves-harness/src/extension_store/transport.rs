@@ -315,24 +315,23 @@ pub(crate) async fn run_wsl_batch_read(
     spec: &WslBatchReadSpec<'_>,
 ) -> Result<serde_json::Map<String, Value>, ExtensionError> {
     let distribution = spec.distribution;
-    let child =
-        spawn_wsl_python_script(distribution, spec.user, spec.script).map_err(|err| match err {
-            WslSpawnError::InvalidEnv => ExtensionError::new(400, "WSL 实例环境信息无效"),
-            WslSpawnError::SpawnFailed => ExtensionError::new(
-                503,
-                format!("WSL 发行版 {distribution} 不可访问或未安装 python3"),
-            ),
-        })?;
-    let stdin_payload = spec
-        .script
-        .encode_payload(&serde_json::to_vec(spec.req).unwrap_or_default());
-    let output = wsl_python::run_child_with_stdin(
-        child,
-        stdin_payload,
-        spec.timeout,
-        spec.max_stdout_bytes,
-        WSL_MAX_STDERR_BYTES,
-    )
+    if !validate_wsl_env(distribution, spec.user) {
+        return Err(ExtensionError::new(400, "WSL 实例环境信息无效"));
+    }
+    let req_bytes = serde_json::to_vec(spec.req).unwrap_or_default();
+    let output = crate::wsl_worker::run_pooled_script(&crate::wsl_worker::PooledScriptRequest {
+        distribution,
+        user: spec.user,
+        cd: None,
+        login_shell: false,
+        script: spec.script,
+        script_args: &[],
+        stdin_bytes: &req_bytes,
+        timeout: spec.timeout,
+        max_stdout_bytes: spec.max_stdout_bytes,
+        max_stderr_bytes: WSL_MAX_STDERR_BYTES,
+        logger: None,
+    })
     .await
     .map_err(|err| match err {
         wsl_python::RunError::Timeout(_) => ExtensionError::new(
@@ -491,11 +490,10 @@ pub(crate) async fn run_wsl_guarded_json_write(
     timeout: Duration,
     max_stdout_bytes: usize,
 ) -> Result<Value, WslWriteError> {
-    let child = spawn_wsl_python_script(distribution, user, script).map_err(|err| match err {
-        WslSpawnError::InvalidEnv => WslWriteError::InvalidEnv,
-        WslSpawnError::SpawnFailed => WslWriteError::SpawnFailed,
-    })?;
-    let stdin_payload = script.encode_payload(&serde_json::to_vec(req).unwrap_or_default());
+    if !validate_wsl_env(distribution, user) {
+        return Err(WslWriteError::InvalidEnv);
+    }
+    let req_bytes = serde_json::to_vec(req).unwrap_or_default();
     let unknown = |detail: Option<String>| {
         let msg = match detail.filter(|d| !d.is_empty()) {
             Some(d) => format!("无法确认 {label} 的{unknown_subject}，请重新读取核对（{d}）"),
@@ -503,13 +501,21 @@ pub(crate) async fn run_wsl_guarded_json_write(
         };
         WslWriteError::OutcomeUnknown(msg)
     };
-    let output = match wsl_python::run_child_with_guarded_stdin(
-        child,
-        stdin_payload,
+    let output = match crate::wsl_worker::run_pooled_script_guarded(
+        &crate::wsl_worker::PooledScriptRequest {
+            distribution,
+            user,
+            cd: None,
+            login_shell: false,
+            script,
+            script_args: &[],
+            stdin_bytes: &req_bytes,
+            timeout,
+            max_stdout_bytes,
+            max_stderr_bytes: WSL_MAX_STDERR_BYTES,
+            logger: None,
+        },
         authorization,
-        timeout,
-        max_stdout_bytes,
-        WSL_MAX_STDERR_BYTES,
     )
     .await
     {

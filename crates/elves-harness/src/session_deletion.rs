@@ -523,38 +523,34 @@ pub(crate) async fn wsl(distribution: &str, user: &str, payload: Value) -> anyho
             && !user.contains('\0'),
         "删除目标 WSL 身份无效"
     );
-    let mut command =
-        crate::wsl_python::build_wsl_python_command(&crate::wsl_python::WslPythonCommandOptions {
+    let req_bytes = serde_json::to_vec(&payload)?;
+    let output =
+        match crate::wsl_worker::run_pooled_script(&crate::wsl_worker::PooledScriptRequest {
             distribution,
             user,
             cd: Some("~"),
             login_shell: true,
-            python_args: &["-B"],
-            script_label: NATIVE_DELETE_SCRIPT.label(),
-            capture_stderr: true,
-        });
-    let child = command.spawn().context("无法启动目标 WSL 会话清理")?;
-    let stdin_payload = NATIVE_DELETE_SCRIPT.encode_payload(&serde_json::to_vec(&payload)?);
-    let output = match crate::wsl_python::run_child_with_stdin(
-        child,
-        stdin_payload,
-        WSL_DELETE_TIMEOUT,
-        WSL_DELETE_MAX_STDOUT_BYTES,
-        WSL_DELETE_MAX_STDERR_BYTES,
-    )
-    .await
-    {
-        Ok(output) => output,
-        Err(crate::wsl_python::RunError::Timeout(_)) => {
-            anyhow::bail!("WSL 会话清理等待超时，请核对原删除回执");
-        }
-        Err(crate::wsl_python::RunError::StdoutLimitExceeded { .. }) => {
-            anyhow::bail!("会话清理结果超出大小限制");
-        }
-        Err(crate::wsl_python::RunError::Io(err)) => {
-            return Err(err).context("WSL 会话清理通道通信失败");
-        }
-    };
+            script: &NATIVE_DELETE_SCRIPT,
+            script_args: &[],
+            stdin_bytes: &req_bytes,
+            timeout: WSL_DELETE_TIMEOUT,
+            max_stdout_bytes: WSL_DELETE_MAX_STDOUT_BYTES,
+            max_stderr_bytes: WSL_DELETE_MAX_STDERR_BYTES,
+            logger: None,
+        })
+        .await
+        {
+            Ok(output) => output,
+            Err(crate::wsl_python::RunError::Timeout(_)) => {
+                anyhow::bail!("WSL 会话清理等待超时，请核对原删除回执");
+            }
+            Err(crate::wsl_python::RunError::StdoutLimitExceeded { .. }) => {
+                anyhow::bail!("会话清理结果超出大小限制");
+            }
+            Err(crate::wsl_python::RunError::Io(err)) => {
+                return Err(err).context("WSL 会话清理通道通信失败");
+            }
+        };
     if !output.status.success() {
         let detail = crate::wsl_python::summarize_wsl_diagnostic(&output.stderr, &output.stdout);
         if detail.is_empty() {

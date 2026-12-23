@@ -236,13 +236,16 @@ fn collect_excludes_from_manifest(
     case_insensitive: bool,
     out: &mut std::collections::HashSet<String>,
 ) {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
+    let Ok(meta) = elves_core::retry_on_file_locked(|| std::fs::symlink_metadata(path)) else {
         return;
     };
     if elves_core::is_link_metadata(&meta) || !meta.is_file() || meta.len() > 2 * 1024 * 1024 {
         return;
     }
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Ok(bytes) = elves_core::read_bytes_with_lock_retry(path) else {
+        return;
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
         return;
     };
     let clean = text.trim_start_matches('\u{feff}');

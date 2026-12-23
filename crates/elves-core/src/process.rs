@@ -28,6 +28,65 @@ pub fn hidden_tokio_command(program: impl AsRef<OsStr>) -> tokio::process::Comma
     tokio::process::Command::from(hidden_command(program))
 }
 
+/// 构造原样附加原始命令行尾部（不经 MSVCRT 二次引号转义）的无窗口命令。
+///
+/// 用户要求（2026-12-23）：为受控子进程前置无窗口 `cmd.exe` 垫片防 `agy` 等外部 CLI 调用 `cmd /s /c "..."` 弹窗时，
+/// 必须通过 `CommandExt::raw_arg` 原样透传 `GetCommandLineW` 剥离 `argv[0]` 后的原始尾部，避免破坏 `cmd /s /c` 引号语义。
+#[allow(clippy::disallowed_methods)]
+pub fn hidden_command_raw_tail(
+    program: impl AsRef<OsStr>,
+    raw_tail: impl AsRef<OsStr>,
+) -> std::process::Command {
+    let mut command = hidden_command(program);
+    let tail = raw_tail.as_ref();
+    #[cfg(windows)]
+    if !tail.is_empty() {
+        use std::os::windows::process::CommandExt;
+        command.raw_arg(tail);
+    }
+    #[cfg(not(windows))]
+    if !tail.is_empty() {
+        command.arg(tail);
+    }
+    command
+}
+
+/// 构造无窗口异步原生 Shell 命令（Windows 下直连 `%SystemRoot%\System32\cmd.exe /d /s /c "<command>"` 并经 `raw_arg`
+/// 原样保留内部带空格路径、括号、中文与嵌套双引号；Unix 下走 `/bin/sh -c`），规避 PowerShell 150~200ms 冷启动开销。
+#[allow(clippy::disallowed_methods)]
+pub fn hidden_tokio_cmd_shell(shell_command: &str) -> tokio::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let real_cmd = crate::tool_runtime::system_real_cmd_exe();
+        let mut command = hidden_command(real_cmd);
+        command.raw_arg(format!("/d /s /c \"{shell_command}\""));
+        tokio::process::Command::from(command)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut command = hidden_tokio_command("/bin/sh");
+        command.args(["-c", shell_command]);
+        command
+    }
+}
+
+/// 将整数退出码包装为标准库 [`std::process::ExitStatus`]，供常驻守护 Worker（如 `WslPythonWorker`）
+/// 与进程内内置命令无损复用现有的 `ExitStatus` 调用契约。
+pub fn exit_status_from_code(code: i32) -> std::process::ExitStatus {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::ExitStatusExt;
+        std::process::ExitStatus::from_raw(code as u32)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        let clamped = (code & 0xff) << 8;
+        std::process::ExitStatus::from_raw(clamped)
+    }
+}
+
 /// 为已有 Tokio 命令显式补齐/重设 Windows 无窗口启动标志，
 /// 供接收通用 `tokio::process::Command` 参数的执行辅助函数做纵深防御。
 #[allow(clippy::disallowed_methods)]

@@ -1311,31 +1311,28 @@ pub(super) async fn wsl_find_summary_children(
     if super::wsl_lifecycle::check_wsl_backoff(distribution).is_some() {
         return None;
     }
-    let mut command =
-        crate::wsl_python::build_wsl_python_command(&crate::wsl_python::WslPythonCommandOptions {
+    const MAX_ERR_BYTES: usize = 16 * 1024;
+    let max_count_arg = max_count.to_string();
+    let max_depth_arg = max_depth.to_string();
+    let script_args = [
+        root_parent_native_id,
+        max_count_arg.as_str(),
+        max_depth_arg.as_str(),
+    ];
+    let output = match crate::wsl_worker::run_pooled_script(
+        &crate::wsl_worker::PooledScriptRequest {
             distribution,
             user,
             cd: Some("~"),
             login_shell: false,
-            python_args: &[],
-            script_label: WSL_SUMMARY_CHILDREN_SCRIPT.label(),
-            capture_stderr: true,
-        });
-    // 位置参数追加在 `-c <bootstrap>` 之后，保留 `sys.argv[1..=3] == (root_parent, max_count, max_depth)`。
-    command.args([
-        root_parent_native_id,
-        &max_count.to_string(),
-        &max_depth.to_string(),
-    ]);
-    let child = command.spawn().ok()?;
-    const MAX_ERR_BYTES: usize = 16 * 1024;
-    let stdin_payload = WSL_SUMMARY_CHILDREN_SCRIPT.encode_payload(b"");
-    let output = match crate::wsl_python::run_child_with_stdin(
-        child,
-        stdin_payload,
-        std::time::Duration::from_secs(6),
-        WSL_SUMMARY_CHILDREN_MAX_BYTES,
-        MAX_ERR_BYTES,
+            script: &WSL_SUMMARY_CHILDREN_SCRIPT,
+            script_args: &script_args,
+            stdin_bytes: b"",
+            timeout: std::time::Duration::from_secs(6),
+            max_stdout_bytes: WSL_SUMMARY_CHILDREN_MAX_BYTES,
+            max_stderr_bytes: MAX_ERR_BYTES,
+            logger: None,
+        },
     )
     .await
     {
@@ -1411,38 +1408,33 @@ pub(crate) async fn discover_wsl_sessions(
             super::wsl_lifecycle::format_wsl_backoff_error(distribution, remaining, &last_err)
         );
     }
-    let mut command =
-        crate::wsl_python::build_wsl_python_command(&crate::wsl_python::WslPythonCommandOptions {
+    let output =
+        match crate::wsl_worker::run_pooled_script(&crate::wsl_worker::PooledScriptRequest {
             distribution,
             user,
             cd: Some("~"),
             login_shell: false,
-            python_args: &[],
-            script_label: WSL_DISCOVER_SCRIPT.label(),
-            capture_stderr: true,
-        });
-    let child = command.spawn()?;
-    let stdin_payload = WSL_DISCOVER_SCRIPT.encode_payload(b"");
-    let output = match crate::wsl_python::run_child_with_stdin(
-        child,
-        stdin_payload,
-        std::time::Duration::from_secs(8),
-        MAX_DISCOVERY_STDOUT_BYTES,
-        MAX_DISCOVERY_STDERR_BYTES,
-    )
-    .await
-    {
-        Ok(out) => out,
-        Err(crate::wsl_python::RunError::Timeout(_)) => {
-            anyhow::bail!("WSL Antigravity 只读会话发现超时");
-        }
-        Err(crate::wsl_python::RunError::StdoutLimitExceeded { .. }) => {
-            anyhow::bail!("WSL Antigravity 只读会话发现输出超过 4 MiB 上限");
-        }
-        Err(crate::wsl_python::RunError::Io(err)) => {
-            return Err(err.into());
-        }
-    };
+            script: &WSL_DISCOVER_SCRIPT,
+            script_args: &[],
+            stdin_bytes: b"",
+            timeout: std::time::Duration::from_secs(8),
+            max_stdout_bytes: MAX_DISCOVERY_STDOUT_BYTES,
+            max_stderr_bytes: MAX_DISCOVERY_STDERR_BYTES,
+            logger: None,
+        })
+        .await
+        {
+            Ok(out) => out,
+            Err(crate::wsl_python::RunError::Timeout(_)) => {
+                anyhow::bail!("WSL Antigravity 只读会话发现超时");
+            }
+            Err(crate::wsl_python::RunError::StdoutLimitExceeded { .. }) => {
+                anyhow::bail!("WSL Antigravity 只读会话发现输出超过 4 MiB 上限");
+            }
+            Err(crate::wsl_python::RunError::Io(err)) => {
+                return Err(err.into());
+            }
+        };
     let status = output.status;
     let out_buf = output.stdout;
     let err_buf = output.stderr;
