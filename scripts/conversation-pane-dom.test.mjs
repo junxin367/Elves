@@ -1188,6 +1188,7 @@ function SceneLpkTranscript02() {
   const [mobileHitState, setMobileHitState] = useState<{
     shellMode: "none" | "mobile" | "desktop";
     longTitle: boolean;
+    running?: boolean;
   }>({ shellMode: "none", longTitle: false });
   const mobileHitSteps = useMemo(
     () =>
@@ -1203,18 +1204,27 @@ function SceneLpkTranscript02() {
               source: "antigravity",
             },
           ]
-        : [{ id: "mh-short", kind: "command" as const, title: "git status", command: "git status", status: "completed" as const }],
-    [mobileHitState.longTitle],
+        : [
+            {
+              id: mobileHitState.running ? "mh-short-running" : "mh-short",
+              kind: "command" as const,
+              title: "git status",
+              command: "git status",
+              status: mobileHitState.running ? ("running" as const) : ("completed" as const),
+            },
+          ],
+    [mobileHitState.longTitle, mobileHitState.running],
   );
 
   React.useEffect(() => {
     (window as any).__sceneLpk02 = {
       setSteerState: (next: any) => setSteerState(next),
       setHydrateMode,
-      setMobileHitState: (next: { shellMode?: "none" | "mobile" | "desktop"; longTitle?: boolean }) =>
+      setMobileHitState: (next: { shellMode?: "none" | "mobile" | "desktop"; longTitle?: boolean; running?: boolean }) =>
         setMobileHitState(prev => ({
           shellMode: next.shellMode ?? prev.shellMode,
           longTitle: next.longTitle ?? prev.longTitle,
+          running: next.running,
         })),
       setCrossfadeScenario: (next: {
         groupId?: string;
@@ -1314,9 +1324,9 @@ function SceneLpkTranscript02() {
           style={{ width: 358, maxWidth: "100%" }}
         >
           <ActivityGroup
-            groupId={"act-mobile-hit-" + mobileHitState.shellMode + "-" + (mobileHitState.longTitle ? "long" : "short")}
+            groupId={"act-mobile-hit-" + mobileHitState.shellMode + "-" + (mobileHitState.longTitle ? "long" : mobileHitState.running ? "running" : "short")}
             steps={mobileHitSteps}
-            running={mobileHitState.longTitle}
+            running={mobileHitState.running ?? mobileHitState.longTitle}
             collapsible={false}
             showSummary={false}
             defaultOpen={false}
@@ -5507,6 +5517,143 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
           document.documentElement.dataset.theme = 'light';
           document.documentElement.classList.remove('dark');
           window.__sceneLpk02?.setMobileHitState?.({ shellMode: 'none', longTitle: false });
+        })()`)
+          .catch(() => {});
+        await setViewport(1280, 860, false).catch(() => {});
+      }
+    });
+
+    await t.test("9g. 过程分组摘要行悬停与按压不叠加高亮、降透或指针焦点框，避免点击闪烁（浅/深色、桌面/手机、运行/完成态）", async () => {
+      await switchScene("lpk-transcript-02", "#lp0617-mobile-row-hit");
+
+      const readSummaryVisual = async () =>
+        cdp.eval(`(() => {
+          const host = document.querySelector('#lp0617-mobile-row-hit');
+          host?.scrollIntoView({ block: 'center', inline: 'nearest' });
+          const details = host?.querySelector('details.command-group');
+          const summary = host?.querySelector('summary.command-group-summary');
+          const title = host?.querySelector('.command-group-title[role="status"]');
+          const stateIcon = host?.querySelector('.command-group-state');
+          const chevron = host?.querySelector('.command-group-chevron');
+          if (!details || !summary || !title || !stateIcon || !chevron) return null;
+          const cs = getComputedStyle(summary);
+          const ts = getComputedStyle(title);
+          const is = getComputedStyle(stateIcon);
+          const chs = getComputedStyle(chevron);
+          const tr = title.getBoundingClientRect();
+          return {
+            open: details.open,
+            titleText: title.textContent?.trim() || '',
+            opacity: cs.opacity,
+            color: cs.color,
+            backgroundColor: cs.backgroundColor,
+            outlineStyle: cs.outlineStyle,
+            outlineWidth: cs.outlineWidth,
+            boxShadow: cs.boxShadow,
+            filter: cs.filter,
+            transform: cs.transform,
+            cursor: cs.cursor,
+            tapHighlight: cs.webkitTapHighlightColor,
+            iconColor: is.color,
+            chevronColor: chs.color,
+            titleOpacity: ts.opacity,
+            x: Math.round(tr.left + Math.min(24, tr.width / 2)),
+            y: Math.round(tr.top + tr.height / 2),
+          };
+        })()`);
+
+      const assertNoFlashDiff = (base, next, phaseLabel) => {
+        assert.equal(next.opacity, base.opacity, `${phaseLabel} opacity 不得变化：base=${base.opacity}, next=${next.opacity}`);
+        assert.equal(next.color, base.color, `${phaseLabel} color 不得高亮变化：base=${base.color}, next=${next.color}`);
+        assert.equal(next.backgroundColor, base.backgroundColor, `${phaseLabel} backgroundColor 不得变化`);
+        assert.equal(next.outlineStyle, "none", `${phaseLabel} 指针模式下不得显示焦点框：outlineStyle=${next.outlineStyle}`);
+        assert.equal(next.boxShadow, base.boxShadow, `${phaseLabel} boxShadow 不得变化`);
+        assert.equal(next.filter, base.filter, `${phaseLabel} filter 不得变化`);
+        assert.equal(next.transform, base.transform, `${phaseLabel} transform 不得变化`);
+        assert.equal(next.iconColor, base.iconColor, `${phaseLabel} 图标颜色不得高亮变化`);
+        assert.equal(next.chevronColor, base.chevronColor, `${phaseLabel} 折叠箭头颜色不得高亮变化`);
+        assert.equal(next.tapHighlight, "rgba(0, 0, 0, 0)", `${phaseLabel} 触控点击高亮色必须透明`);
+      };
+
+      const prevModality = await cdp.eval(`document.documentElement.dataset.inputModality || ''`);
+      try {
+        await cdp.eval(`document.documentElement.dataset.inputModality = 'pointer'`);
+        const cases = [
+          { label: "PC深色-运行中", width: 1280, height: 860, mobile: false, theme: "dark", shellMode: "desktop", running: true, title: "正在运行命令" },
+          { label: "PC深色-已完成", width: 1280, height: 860, mobile: false, theme: "dark", shellMode: "desktop", running: false, title: "运行了命令" },
+          { label: "PC浅色-运行中", width: 1280, height: 860, mobile: false, theme: "light", shellMode: "desktop", running: true, title: "正在运行命令" },
+          { label: "手机深色-运行中", width: 390, height: 844, mobile: true, theme: "dark", shellMode: "mobile", running: true, title: "正在运行命令" },
+        ];
+        for (const c of cases) {
+          await setViewport(c.width, c.height, c.mobile);
+          await cdp.eval(`(() => {
+            document.documentElement.dataset.theme = ${JSON.stringify(c.theme)};
+            document.documentElement.classList.toggle('dark', ${c.theme === "dark"});
+            window.__sceneLpk02.setMobileHitState({ shellMode: ${JSON.stringify(c.shellMode)}, longTitle: false, running: ${c.running} });
+          })()`);
+          await waitForPageCondition(
+            cdp,
+            `document.querySelector('#lp0617-mobile-row-hit .command-group-title[role="status"]')?.textContent?.trim() === ${JSON.stringify(c.title)}`,
+            { timeoutMs: 2000 },
+          );
+          await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 10, y: 10, button: "none" });
+          await cdp.eval(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+          const base = await readSummaryVisual();
+          assert.ok(base, `${c.label} summary 必须存在`);
+          assert.equal(base.cursor, "pointer", `${c.label} 必须保留手型光标`);
+          assert.equal(base.opacity, "1", `${c.label} 静止 opacity 应为 1`);
+
+          await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: base.x, y: base.y, button: "none" });
+          await cdp.eval(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+          const hovered = await readSummaryVisual();
+          assertNoFlashDiff(base, hovered, `${c.label}-hover`);
+
+          await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x: base.x, y: base.y, button: "left", clickCount: 1 });
+          await cdp.eval(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+          const pressed = await readSummaryVisual();
+          assertNoFlashDiff(base, pressed, `${c.label}-active`);
+
+          await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: base.x, y: base.y, button: "left", clickCount: 1 });
+          await waitForPageCondition(cdp, `document.querySelector('#lp0617-mobile-row-hit details.command-group')?.open === ${!base.open}`, {
+            timeoutMs: 2000,
+          });
+          await cdp.eval(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+          const released = await readSummaryVisual();
+          assertNoFlashDiff(base, released, `${c.label}-released`);
+        }
+
+        // 键盘模式仍保留 1px 内描边（elves-focus-ring）
+        await setViewport(1280, 860, false);
+        await cdp.eval(`(() => {
+          document.documentElement.dataset.inputModality = 'keyboard';
+          const summary = document.querySelector('#lp0617-mobile-row-hit summary.command-group-summary');
+          summary?.focus();
+        })()`);
+        await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+        await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+        await cdp.eval(`(() => {
+          const summary = document.querySelector('#lp0617-mobile-row-hit summary.command-group-summary');
+          summary?.focus();
+        })()`);
+        const kbFocus = await cdp.eval(`(() => {
+          const summary = document.querySelector('#lp0617-mobile-row-hit summary.command-group-summary');
+          if (!summary) return null;
+          const cs = getComputedStyle(summary);
+          return { focused: document.activeElement === summary, focusVisible: summary.matches(':focus-visible'), outlineStyle: cs.outlineStyle, outlineWidth: cs.outlineWidth, outlineOffset: cs.outlineOffset };
+        })()`);
+        assert.equal(kbFocus?.focused, true, "键盘聚焦必须落到 summary");
+        assert.equal(kbFocus?.focusVisible, true, "键盘 Tab 后聚焦 summary 应命中 :focus-visible");
+        assert.equal(kbFocus?.outlineStyle, "solid", `键盘焦点应保留 solid 内描边：${JSON.stringify(kbFocus)}`);
+        assert.equal(kbFocus?.outlineWidth, "1px", `键盘焦点描边宽度应为 1px：${JSON.stringify(kbFocus)}`);
+        assert.equal(kbFocus?.outlineOffset, "-1px", `键盘焦点应为内描边 -1px：${JSON.stringify(kbFocus)}`);
+      } finally {
+        await cdp
+          .eval(`(() => {
+          if (${JSON.stringify(prevModality)}) document.documentElement.dataset.inputModality = ${JSON.stringify(prevModality)};
+          else delete document.documentElement.dataset.inputModality;
+          document.documentElement.dataset.theme = 'light';
+          document.documentElement.classList.remove('dark');
+          window.__sceneLpk02?.setMobileHitState?.({ shellMode: 'none', longTitle: false, running: false });
         })()`)
           .catch(() => {});
         await setViewport(1280, 860, false).catch(() => {});
