@@ -1,32 +1,45 @@
 //! Elves 桌面端（`elves.exe` 与 `elves-debug.exe`）共用进程入口分发。
 
-pub fn run() {
-    // 只为所属 Codex 提供可复用的无窗口 stdio 计时入口；不初始化桌面、Tokio 或代理。
-    let mut hook_args = std::env::args_os().skip(1);
-    if hook_args.next().as_deref()
-        == Some(std::ffi::OsStr::new(elves_harness::CODEX_TIMING_HOOK_ARG))
+/// 在 Tokio、WebView 及登录 Shell PATH 水合之前极速同步处理高频无窗口 stdio 钩子子命令（~5–15ms），兼容正式版与 Debug 版。
+fn try_dispatch_fast_stdio_hook() -> bool {
+    // 1. 只为所属 Codex 提供可复用的无窗口 stdio 计时入口；不初始化桌面、Tokio 或代理。
+    let mut os_args = std::env::args_os().skip(1);
+    if os_args.next().as_deref() == Some(std::ffi::OsStr::new(elves_harness::CODEX_TIMING_HOOK_ARG))
     {
-        if let Some(scope) = hook_args.next().and_then(|s| s.into_string().ok()) {
+        if let Some(scope) = os_args.next().and_then(|s| s.into_string().ok()) {
             elves_harness::run_codex_timing_hook(&scope);
         }
-        return;
+        return true;
     }
-    // 用户要求（2026-12-03）优化 Antigravity 历史编辑与额度查询响应速度：
-    // 用原生无窗口 `elves.exe --agy-statusline-sink rewind|quota` 替代每次冷启 powershell.exe（单次 300–800ms），
-    // 在入口最前方纯同步落盘后立即退出（~5–15ms），不初始化 Tokio、WebView 或后台服务。
-    {
-        let mut args_iter = std::env::args();
-        let _ = args_iter.next();
-        if args_iter.next().as_deref() == Some(elves_harness::AGY_STATUSLINE_SINK_ARG) {
+    let mut args_iter = std::env::args();
+    let _ = args_iter.next();
+    match args_iter.next().as_deref() {
+        // 2. 用户要求（2026-12-03）优化 Antigravity 历史编辑与额度查询响应速度：
+        // 用原生无窗口 `elves.exe --agy-statusline-sink rewind|quota` 替代每次冷启 powershell.exe（单次 300–800ms）。
+        Some(arg) if arg == elves_harness::AGY_STATUSLINE_SINK_ARG => {
             let mode = args_iter.next().unwrap_or_default();
             if elves_harness::run_agy_statusline_sink(&mode).is_err() {
                 std::process::exit(1);
             }
-            return;
+            true
         }
+        // 3. 用户要求（2026-12-22）：Windows 本机受管钩子复用无窗口 `elves.exe --managed-hook <hook-name>` 极速同步评估 stdin JSON，
+        // 零 Python 外部依赖、零黑屏闪窗，纯同步输出 JSON 后立即退出。
+        Some(arg) if arg == elves_harness::MANAGED_HOOK_EXEC_ARG => {
+            let hook_name = args_iter.next().unwrap_or_default();
+            elves_harness::run_managed_hook_stdio(&hook_name);
+            true
+        }
+        _ => false,
+    }
+}
+
+pub fn run() {
+    if try_dispatch_fast_stdio_hook() {
+        return;
     }
     // macOS 从 Finder / Dock 启动时 launchd 仅提供极简 PATH（不含 Homebrew / nvm / fnm / Antigravity 等目录）；
-    // 在高频毫秒级钩子（timing-hook / statusline-sink）退出之后、任何子服务与多线程运行时初始化之前一次性补齐用户登录 Shell PATH。
+    // 在高频毫秒级钩子（timing-hook / statusline-sink / managed-hook）退出之后、任何子服务与多线程运行时初始化之前一次性补齐用户登录 Shell PATH。
     elves_core::macos_env::hydrate_gui_path_once();
 
     // 本机 Windows Claude 常驻宿主模式：`elves.exe --claude-host --session <uuid>`。

@@ -663,13 +663,8 @@ fn build_antigravity_section_view(
             )
         }
         "hooks" => {
-            let is_local = target
-                .antigravity_config
-                .as_ref()
-                .is_none_or(|c| c.is_local());
             let (inv, rev) = crate::antigravity::local_store::read_hooks_inventory_with_managed(
                 gemini_root,
-                is_local,
                 read_only,
             )?;
             (

@@ -6848,9 +6848,9 @@ test("SettingsNavSidebar 手机端分组间距 12px 且导航按钮右侧内边�
   assert.match(navSrc, /max-\[760px\]:py-2 max-\[760px\]:pr-0 max-\[760px\]:pl-1\.5\b/, "手机端导航按钮须保留左 6px 与上下 8px，右侧内边距为 0px");
 });
 
-test("OPT-036：HooksSection 受管钩子支持已安装启停/卸载、未安装占位重装及 Windows 本机豁免态展示", async () => {
+test("OPT-036：HooksSection 受管钩子（elves-antigravity-cmd-timeout）在 WSL 与 Windows 本机统一支持已安装启停/卸载及未安装占位重装", async () => {
   const savedPayloads = [];
-  const hookId = "elves_antigravity_command_timeout";
+  const hookId = "elves-antigravity-cmd-timeout";
   const wslInst = { id: "antigravity:wsl:Ubuntu:dev", backend: "antigravity", installed: true, ready: true, distribution: "Ubuntu", user: "dev" };
   let currentRecord = {
     instanceId: wslInst.id,
@@ -6925,7 +6925,7 @@ test("OPT-036：HooksSection 受管钩子支持已安装启停/卸载、未安�
   };
   const props = { bridge, adapter, instances: [wslInst], selectedInstanceId: wslInst.id, active: true };
   const localInst = { id: "antigravity:local", backend: "antigravity", installed: true, ready: true };
-  const exemptProps = { bridge, adapter, instances: [wslInst, localInst], selectedInstanceId: localInst.id, active: true };
+  const localProps = { bridge, adapter, instances: [wslInst, localInst], selectedInstanceId: localInst.id, active: true };
   try {
     let tree = expandTree(harness.render(harness.mod.HooksSection, props));
     await new Promise(resolve => setTimeout(resolve, 10));
@@ -6961,23 +6961,24 @@ test("OPT-036：HooksSection 受管钩子支持已安装启停/卸载、未安�
           {
             id: hookId,
             name: hookId,
-            enabled: null,
-            canToggle: false,
+            enabled: true,
+            canToggle: true,
             managed: true,
-            installed: false,
+            installed: true,
             canInstall: false,
-            canUninstall: false,
-            readOnlyReason: "Windows 本机默认豁免",
+            canUninstall: true,
           },
         ],
       },
     };
-    tree = expandTree(harness.render(harness.mod.HooksSection, exemptProps));
+    tree = expandTree(harness.render(harness.mod.HooksSection, localProps));
     await new Promise(resolve => setTimeout(resolve, 10));
-    tree = expandTree(harness.render(harness.mod.HooksSection, exemptProps));
+    tree = expandTree(harness.render(harness.mod.HooksSection, localProps));
     const row3 = findTreeNodes(tree, n => n.type === rowSym && n.props?.title === hookId)[0];
-    assert.equal(findTreeNodes(row3.props.control, n => n.type === btnSym).length, 0, "Windows 本机豁免态不得渲染安装或卸载按钮");
-    assert.equal(findTreeNodes(row3.props.control, n => n.type === roSym).length, 1, "Windows 本机豁免态须展示只读说明");
+    assert.ok(row3?.props?.badge, "Windows 本机实例同样展示 Elves 受管钩子徽标");
+    const localUninst = findTreeNodes(row3.props.control, n => n.type === btnSym && n.props?.["aria-label"] === `卸载受管钩子 ${hookId}`);
+    assert.equal(localUninst.length, 1, "Windows 本机已安装受管钩子须提供卸载按钮");
+    assert.equal(findTreeNodes(row3.props.control, n => n.type === roSym).length, 0, "Windows 本机可写实例不再锁定为只读豁免态");
   } finally {
     harness.unmount();
   }

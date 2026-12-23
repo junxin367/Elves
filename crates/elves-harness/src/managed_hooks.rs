@@ -1,15 +1,22 @@
-//! Elves 统一受管钩子（`elves_*`）命名规范、生命周期台账、自动对账与双通道卸载闭环（OPT-036 方案 B）。
+//! Elves 统一受管钩子（`elves-*`）命名规范、生命周期台账、跨平台自动对账与双通道卸载闭环（OPT-036 方案 B）。
 //!
-//! 核心规范：
-//! 1. 钩子键名统一使用全小写 `snake_case`，以 `elves_` 开头，严禁包含 `harness` 词段或 `agy` 等缩写：
-//!    - 实例专属钩子：`elves_<codex|claude|antigravity>_<功能描述>`（首期：`elves_antigravity_command_timeout`）；
-//!    - 跨实例通用钩子：`elves_<功能描述>`（形如 `elves_xxx_xxx`，第二段避开保留实例全称）；
-//! 2. 目标环境脚本落盘于 `<实例 Home>/.elves/hooks/<backend>/<hook_name>.<ext>`，纯标准输入/输出处理 JSON，
-//!    不依赖 Elves 服务在线或回环端口，`hooks.json` 命令内置文件存在性短路包装（脚本缺失时输出 `{}` 并以 `0` 退出）；
+//! 核心规范（用户要求 2026-12-22 修订）：
+//! 1. 内置受管钩子键名统一采用全小写连字符 `kebab-case`（`[a-z0-9-]`），以 `elves-` 开头，优先使用简短钩子名：
+//!    - 严禁包含下划线 `_`、大写字母、`harness` 词段或 `agy` 等缩写；
+//!    - 整条钩子名最多只允许 **4 个 `-` 连接符**（`1..=4` 个 `-`，禁止空段）；
+//!    - 除 `elves-<codex|claude|antigravity>-`（实例专属）或 `elves-`（跨实例通用）前缀外，功能后缀长度 **不得超过 20 个字符**（`1..=20`）；
+//!    - 实例专属钩子：`elves-<codex|claude|antigravity>-<简短功能名>`（首期：`elves-antigravity-cmd-timeout`，3 个 `-`，后缀 11 字符）；
+//!    - 跨实例通用钩子：`elves-<简短功能名>`（第二段避开保留实例全称 `codex` / `claude` / `antigravity`）；
+//!    - 跨实例兼容性：Antigravity `hooks.json` 顶层对象键、Codex `config.toml` `[hooks.state.<key>]` 裸键及 `hooks/list` `key`、
+//!      Claude `settings.json` 事件规则下的受管脚本文件名均 100% 原生兼容 `kebab-case`；
+//! 2. 目标环境脚本按 `<实例 Home>/.elves/hooks/<backend>/<hook-name>.<ext>` 1:1 落盘，纯标准输入/输出处理 JSON，
+//!    不依赖 Elves 后台服务在线或回环端口，命令内置存在性短路包装（脚本或二进制缺失时立即输出 `{}` 并以 `0` 退出）：
+//!    - WSL / POSIX 实例落盘 `.py` 并由 `test -f ... && python3 ... || printf '{}'` 驱动；
+//!    - Windows 本机实例（在 Elves 外层以 `CREATE_NO_WINDOW` 启动 `agy.exe` 隐藏控制台下实测零黑屏闪窗）落盘无引号 `pushd` 包装的 `.cmd`，
+//!      内部调用 `windows_subsystem = "windows"` 的 `elves.exe --managed-hook elves-antigravity-cmd-timeout`（~5ms 纯同步评估，零 Python 外部依赖）；
+//!      经 `agy.exe 1.6.2` 二进制复核：`hookexec.newShellCommand`（`0x141e9e820`）仅设置 `SysProcAttr.CmdLine = "cmd /s /c \"...\""`，未设置 `HideWindow` 或 `CREATE_NO_WINDOW`（`0x08000000`），`hookexec.(*LocalCommandRunner).Run` 亦未修改 `SysProcAttr`。
 //! 3. 坏文件保护：若原 `hooks.json` 存在 JSON 语法损坏或非对象根结构，严禁覆盖或清空原文件，仅记诊断日志并在设置页报错；
-//! 4. Windows 本机无闪窗硬门禁：上游 Windows 版 `agy.exe 1.6.1` 执行钩子调用 `cmd.exe /d /s /c` 未设置 `CREATE_NO_WINDOW`，
-//!    Windows 本机 `antigravity:local` 默认豁免自动注入并在设置页明确提示，WSL 实例默认自动启用；
-//! 5. 双通道卸载：支持「设置 → 扩展 → 钩子」手动卸载（记 `userRemoved: true`，保留未安装占位供随时重装）
+//! 4. 双通道卸载：支持「设置 → 扩展 → 钩子」手动卸载（记 `userRemoved: true`，保留未安装占位供随时重装）
 //!    与 NSIS `uninstall.exe` 调用 `elves.exe --uninstall-managed-hooks` 全量自动清理。
 
 use std::collections::BTreeMap;
@@ -26,20 +33,32 @@ use serde_json::{Value, json};
 
 use crate::{ApiError, HarnessAuthorization, permissions};
 
-/// NSIS 卸载程序专用子命令参数：仅在真正卸载 Elves 主程序时清理已登记的 `elves_*` 受管钩子。
+/// NSIS 卸载程序专用子命令参数：仅在真正卸载 Elves 主程序时清理已登记的 `elves-*` 受管钩子。
 pub const UNINSTALL_MANAGED_HOOKS_ARG: &str = "--uninstall-managed-hooks";
+/// Windows 本机受管钩子无窗口极速 stdio 子命令参数（`elves.exe --managed-hook <hook-name>`）。
+pub const MANAGED_HOOK_EXEC_ARG: &str = "--managed-hook";
 /// 受管钩子台账文件名（正式版位于 `~/.elves/managed-hooks.json`，Debug 版物理隔离于 `~/.elves-debug/`）。
 pub const MANAGED_HOOKS_LEDGER_FILE: &str = "managed-hooks.json";
-/// 首期 Antigravity 非守护后台命令默认超时唤醒钩子名。
-pub const HOOK_ANTIGRAVITY_COMMAND_TIMEOUT: &str = "elves_antigravity_command_timeout";
+/// 首期 Antigravity 非守护后台命令默认超时唤醒钩子名（3 个 `-`，除 `elves-antigravity-` 外后缀 `cmd-timeout` 共 11 字符 ≤ 20）。
+pub const HOOK_ANTIGRAVITY_COMMAND_TIMEOUT: &str = "elves-antigravity-cmd-timeout";
 pub const HOOK_ANTIGRAVITY_COMMAND_TIMEOUT_VERSION: u32 = 1;
 pub const ANTIGRAVITY_DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 90;
+/// 内置受管钩子允许的最大 `-` 连接符数量（用户要求：不允许超出 4 个 `-` 连接）。
+pub const MANAGED_HOOK_MAX_HYPHENS: usize = 4;
+/// 内置受管钩子除 `elves-<实例名称>-`（或通用钩子 `elves-`）前缀外的最大字符数（用户要求：不允许超出 20 个字符）。
+pub const MANAGED_HOOK_MAX_SUFFIX_CHARS: usize = 20;
 
 const LEDGER_VERSION: u32 = 1;
 const MAX_LEDGER_BYTES: u64 = 2 * 1024 * 1024;
+const HOOK_ALLOW_EMPTY_JSON: &str = "{}";
+const ANTIGRAVITY_TIMEOUT_INJECT_JSON: &str =
+    r#"{"decision":"allow","overwrite":{"NotificationTimeoutSeconds":90}}"#;
 const ANTIGRAVITY_HOOK_REL_DIR: &[&str] = &[".elves", "hooks", "antigravity"];
-const ANTIGRAVITY_TIMEOUT_SCRIPT_NAME: &str = "elves_antigravity_command_timeout.py";
-const ANTIGRAVITY_TIMEOUT_POSIX_WRAPPER: &str = "test -f ~/.elves/hooks/antigravity/elves_antigravity_command_timeout.py && python3 ~/.elves/hooks/antigravity/elves_antigravity_command_timeout.py || printf '{}'";
+const ANTIGRAVITY_TIMEOUT_POSIX_SCRIPT_NAME: &str = "elves-antigravity-cmd-timeout.py";
+const ANTIGRAVITY_TIMEOUT_WINDOWS_SCRIPT_NAME: &str = "elves-antigravity-cmd-timeout.cmd";
+const ANTIGRAVITY_TIMEOUT_POSIX_WRAPPER: &str = "test -f ~/.elves/hooks/antigravity/elves-antigravity-cmd-timeout.py && python3 ~/.elves/hooks/antigravity/elves-antigravity-cmd-timeout.py || printf '{}'";
+/// Windows 本机 `cmd.exe /d /s /c` 无双引号短路包装：兼容含空格/中文 `%USERPROFILE%` 及两种 `CreateProcess` 引号转义模式，目录或脚本缺失时安全输出 `{}`。
+const ANTIGRAVITY_TIMEOUT_WINDOWS_WRAPPER: &str = r"pushd %USERPROFILE%\.elves\hooks\antigravity 2>nul && (if exist elves-antigravity-cmd-timeout.cmd (call elves-antigravity-cmd-timeout.cmd & popd) else (popd & echo {})) || echo {}";
 
 const ANTIGRAVITY_HOOK_EVENTS: &[&str] = &[
     "SessionStart",
@@ -50,9 +69,9 @@ const ANTIGRAVITY_HOOK_EVENTS: &[&str] = &[
     "Stop",
 ];
 
-/// 自包含 Python 钩子脚本（v1）：仅对 `PreToolUse` 的非守护 `run_command` 在未显式传正数 `NotificationTimeoutSeconds` 时注入 90 秒。
+/// 自包含 Python 钩子脚本（v1，供 WSL / POSIX 实例使用）：仅对 `PreToolUse` 的非守护 `run_command` 在未显式传正数 `NotificationTimeoutSeconds` 时注入 90 秒。
 pub const ANTIGRAVITY_COMMAND_TIMEOUT_SCRIPT_CONTENT: &str = r#"#!/usr/bin/env python3
-# Elves managed hook: elves_antigravity_command_timeout (v1)
+# Elves managed hook: elves-antigravity-cmd-timeout (v1)
 import json
 import sys
 
@@ -532,14 +551,155 @@ pub(crate) async fn write_wsl_hook_json_guarded(
     run_wsl_hooks_script_guarded(distribution, user, &instance_id, &req, authorization).await
 }
 
+const fn target_uses_windows_cmd_wrapper(is_local: bool) -> bool {
+    cfg!(windows) && is_local
+}
+
+const fn managed_timeout_script_name(is_local: bool) -> &'static str {
+    if target_uses_windows_cmd_wrapper(is_local) {
+        ANTIGRAVITY_TIMEOUT_WINDOWS_SCRIPT_NAME
+    } else {
+        ANTIGRAVITY_TIMEOUT_POSIX_SCRIPT_NAME
+    }
+}
+
+fn resolve_windows_hook_exe_expr(user_home_fs: &Path) -> Option<String> {
+    let raw_exe = crate::service::service_executable().or_else(|| std::env::current_exe().ok())?;
+    if !raw_exe.is_absolute() {
+        return None;
+    }
+    let (stripped, wsl_unc) =
+        elves_core::strip_extended_and_parse_wsl_unc(&raw_exe.to_string_lossy());
+    if wsl_unc.is_some() {
+        return None;
+    }
+    let clean_exe = stripped.replace('/', "\\");
+    if clean_exe.is_empty()
+        || clean_exe
+            .chars()
+            .any(|c| matches!(c, '"' | '%' | '\r' | '\n' | '\0'))
+    {
+        return None;
+    }
+    let (stripped_home, _) =
+        elves_core::strip_extended_and_parse_wsl_unc(&user_home_fs.to_string_lossy());
+    let clean_home = stripped_home.replace('/', "\\");
+    let home_prefix = format!("{}\\", clean_home.trim_end_matches('\\'));
+    if !clean_home.is_empty()
+        && clean_exe.len() > home_prefix.len()
+        && clean_exe.is_char_boundary(home_prefix.len())
+        && clean_exe[..home_prefix.len()].eq_ignore_ascii_case(&home_prefix)
+    {
+        return Some(format!(
+            "%USERPROFILE%\\{}",
+            &clean_exe[home_prefix.len()..]
+        ));
+    }
+    Some(clean_exe)
+}
+
+fn build_windows_cmd_timeout_script(user_home_fs: &Path) -> String {
+    let Some(exe_expr) = resolve_windows_hook_exe_expr(user_home_fs) else {
+        return format!(
+            "@echo off\r\nREM Elves managed hook: {HOOK_ANTIGRAVITY_COMMAND_TIMEOUT} (v{HOOK_ANTIGRAVITY_COMMAND_TIMEOUT_VERSION})\r\necho {{}}\r\nexit /b 0\r\n"
+        );
+    };
+    let chcp_line = if exe_expr.is_ascii() {
+        ""
+    } else {
+        "chcp 65001 >nul\r\n"
+    };
+    format!(
+        "@echo off\r\nREM Elves managed hook: {HOOK_ANTIGRAVITY_COMMAND_TIMEOUT} (v{HOOK_ANTIGRAVITY_COMMAND_TIMEOUT_VERSION})\r\n{chcp_line}set \"ELVES_HOOK_EXE={exe_expr}\"\r\nif not exist \"%ELVES_HOOK_EXE%\" (echo {{}}& exit /b 0)\r\n\"%ELVES_HOOK_EXE%\" {MANAGED_HOOK_EXEC_ARG} {HOOK_ANTIGRAVITY_COMMAND_TIMEOUT}\r\nif errorlevel 1 echo {{}}\r\nexit /b 0\r\n"
+    )
+}
+
+fn desired_timeout_script_bytes(user_home_fs: &Path, is_local: bool) -> Vec<u8> {
+    if target_uses_windows_cmd_wrapper(is_local) {
+        build_windows_cmd_timeout_script(user_home_fs).into_bytes()
+    } else {
+        ANTIGRAVITY_COMMAND_TIMEOUT_SCRIPT_CONTENT
+            .as_bytes()
+            .to_vec()
+    }
+}
+
+/// 纯内存同步评估受管钩子标准输入 JSON，任何非法输入、未知钩子或已显式传参场景均安全退回 `"{}"`。
+pub fn evaluate_managed_hook_payload(hook_name: &str, raw_stdin: &str) -> &'static str {
+    if hook_name != HOOK_ANTIGRAVITY_COMMAND_TIMEOUT {
+        return HOOK_ALLOW_EMPTY_JSON;
+    }
+    let trimmed = raw_stdin.trim();
+    if trimmed.is_empty() {
+        return HOOK_ALLOW_EMPTY_JSON;
+    }
+    let Ok(data) = serde_json::from_str::<Value>(trimmed.trim_start_matches('\u{feff}')) else {
+        return HOOK_ALLOW_EMPTY_JSON;
+    };
+    let Some(obj) = data.as_object() else {
+        return HOOK_ALLOW_EMPTY_JSON;
+    };
+    let event = obj
+        .get("hookEventName")
+        .or_else(|| obj.get("hook_event_name"))
+        .and_then(Value::as_str);
+    if event != Some("PreToolUse") {
+        return HOOK_ALLOW_EMPTY_JSON;
+    }
+    let Some(tool_call) = obj.get("toolCall").and_then(Value::as_object) else {
+        return HOOK_ALLOW_EMPTY_JSON;
+    };
+    if tool_call.get("name").and_then(Value::as_str) != Some("run_command") {
+        return HOOK_ALLOW_EMPTY_JSON;
+    }
+    let Some(args) = tool_call.get("args").and_then(Value::as_object) else {
+        return HOOK_ALLOW_EMPTY_JSON;
+    };
+    if args.get("IsDaemon").and_then(Value::as_bool) == Some(true) {
+        return HOOK_ALLOW_EMPTY_JSON;
+    }
+    let has_positive_timeout = match args.get("NotificationTimeoutSeconds") {
+        Some(Value::Number(num)) => num.as_f64().is_some_and(|v| v > 0.0),
+        _ => false,
+    };
+    if has_positive_timeout {
+        return HOOK_ALLOW_EMPTY_JSON;
+    }
+    ANTIGRAVITY_TIMEOUT_INJECT_JSON
+}
+
+/// Windows 本机受管钩子无窗口极速 stdio 入口（`elves.exe --managed-hook <hook-name>`）：
+/// 不初始化 Tokio、WebView 或后台服务，有界读取 stdin（上限 2 MiB）输出 JSON 后立即以退出码 0 结束。
+pub fn run_managed_hook_stdio(hook_name: &str) {
+    let mut buf = Vec::new();
+    let stdin = std::io::stdin();
+    let read_ok = stdin
+        .lock()
+        .take(MAX_LEDGER_BYTES + 1)
+        .read_to_end(&mut buf)
+        .is_ok();
+    let output = if read_ok && (buf.len() as u64) <= MAX_LEDGER_BYTES {
+        std::str::from_utf8(&buf)
+            .map(|raw| evaluate_managed_hook_payload(hook_name, raw))
+            .unwrap_or(HOOK_ALLOW_EMPTY_JSON)
+    } else {
+        HOOK_ALLOW_EMPTY_JSON
+    };
+    let mut stdout = std::io::stdout().lock();
+    let _ = stdout.write_all(output.as_bytes());
+    let _ = stdout.flush();
+}
+
 /// 统一核对（及可选创建/原子写入）受管钩子脚本文件：`create_missing == false` 时纯只读，避免经 UNC 建出 root 属主目录。
 fn inspect_or_prepare_script_file(
     user_home_fs: &Path,
+    is_local: bool,
     create_missing: bool,
 ) -> anyhow::Result<(PathBuf, bool)> {
     if !user_home_fs.is_absolute() {
         anyhow::bail!("实例用户主目录不是绝对路径");
     }
+    let script_name = managed_timeout_script_name(is_local);
     let mut cur = user_home_fs.to_path_buf();
     for seg in ANTIGRAVITY_HOOK_REL_DIR {
         cur.push(seg);
@@ -562,15 +722,15 @@ fn inspect_or_prepare_script_file(
                     {
                         missing.push(rest);
                     }
-                    return Ok((missing.join(ANTIGRAVITY_TIMEOUT_SCRIPT_NAME), true));
+                    return Ok((missing.join(script_name), true));
                 }
                 fs::create_dir_all(&cur)?;
             }
             Err(err) => return Err(err.into()),
         }
     }
-    let script_path = cur.join(ANTIGRAVITY_TIMEOUT_SCRIPT_NAME);
-    let desired = ANTIGRAVITY_COMMAND_TIMEOUT_SCRIPT_CONTENT.as_bytes();
+    let script_path = cur.join(script_name);
+    let desired = desired_timeout_script_bytes(user_home_fs, is_local);
     match fs::symlink_metadata(&script_path) {
         Ok(meta) => {
             if elves_core::is_link_metadata(&meta) || !meta.is_file() {
@@ -592,16 +752,13 @@ fn inspect_or_prepare_script_file(
         }
         Err(err) => return Err(err.into()),
     }
-    let tmp = cur.join(format!(
-        ".{ANTIGRAVITY_TIMEOUT_SCRIPT_NAME}.{}.tmp",
-        uuid::Uuid::new_v4()
-    ));
+    let tmp = cur.join(format!(".{script_name}.{}.tmp", uuid::Uuid::new_v4()));
     let write_res = (|| -> anyhow::Result<()> {
         let mut f = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&tmp)?;
-        f.write_all(desired)?;
+        f.write_all(&desired)?;
         f.sync_all()?;
         drop(f);
         fs::rename(&tmp, &script_path)?;
@@ -662,31 +819,49 @@ pub enum ManagedHookKind {
     Generic,
 }
 
-/// 校验并分类受管钩子命名（严格遵循 `elves_<codex|claude|antigravity>_<xxx>` 或 `elves_<xxx_xxx>`，禁止 `harness` 与 `agy`）。
+/// 校验并分类内置受管钩子命名（用户要求 2026-12-22）：
+/// - 统一使用 `-` 连接的小写 `kebab-case`（`[a-z0-9-]`），以 `elves-` 开头，禁止 `_`、`harness` 词段与 `agy` 缩写；
+/// - 整条名称最多允许 4 个 `-` 连接符（`1..=4` 个 `-`，禁止空段）；
+/// - 除 `elves-<codex|claude|antigravity>-`（实例专属）或 `elves-`（跨实例通用）前缀外，功能后缀长度不得超出 20 个字符（`1..=20`），优先使用简短名称。
 pub fn classify_managed_hook_name(name: &str) -> Option<ManagedHookKind> {
     if name.is_empty()
-        || name.len() > 128
-        || !name.starts_with("elves_")
+        || !name.starts_with("elves-")
         || !name
             .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     {
         return None;
     }
-    let parts: Vec<&str> = name.split('_').collect();
-    if parts.len() < 3
+    let hyphen_count = name.bytes().filter(|&b| b == b'-').count();
+    if !(1..=MANAGED_HOOK_MAX_HYPHENS).contains(&hyphen_count) {
+        return None;
+    }
+    let parts: Vec<&str> = name.split('-').collect();
+    if parts.len() < 2
         || parts[0] != "elves"
-        || parts.iter().any(|p| p.is_empty() || *p == "harness")
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || matches!(*p, "harness" | "agy"))
     {
         return None;
     }
-    match parts[1] {
-        "codex" => Some(ManagedHookKind::Backend("codex")),
-        "claude" => Some(ManagedHookKind::Backend("claude")),
-        "antigravity" => Some(ManagedHookKind::Backend("antigravity")),
-        "agy" => None,
-        _ => Some(ManagedHookKind::Generic),
+    let (kind, prefix_len) = match parts[1] {
+        "codex" => (ManagedHookKind::Backend("codex"), "elves-codex-".len()),
+        "claude" => (ManagedHookKind::Backend("claude"), "elves-claude-".len()),
+        "antigravity" => (
+            ManagedHookKind::Backend("antigravity"),
+            "elves-antigravity-".len(),
+        ),
+        _ => (ManagedHookKind::Generic, "elves-".len()),
+    };
+    if matches!(kind, ManagedHookKind::Backend(_)) && parts.len() < 3 {
+        return None;
     }
+    let suffix = name.get(prefix_len..)?;
+    if suffix.is_empty() || suffix.len() > MANAGED_HOOK_MAX_SUFFIX_CHARS {
+        return None;
+    }
+    Some(kind)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -783,13 +958,6 @@ fn upsert_ledger_entry(state_dir: &Path, entry: ManagedHookLedgerEntry) -> anyho
     save_ledger(state_dir, &ledger)
 }
 
-/// Windows 本机 `antigravity:local` 默认豁免门禁：
-/// 因上游 Windows 版 `agy.exe 1.6.1` 执行钩子调用 `cmd.exe /d /s /c` 未设置 `CREATE_NO_WINDOW`，
-/// 为严格遵守 `AGENTS.md` 无控制台闪窗红线，Windows 本机实例默认不注入该钩子（WSL 实例走 Linux `sh -c` 天然无窗口）。
-pub const fn is_windows_local_antigravity_exempt(is_local: bool) -> bool {
-    cfg!(windows) && is_local
-}
-
 /// 校验 `hooks.json` 中某具名钩子条目是否确实指向 Elves 受管 `.elves/hooks/` 脚本目录（防卸载误删用户同名钩子）。
 pub fn hook_value_points_to_managed_script(val: &Value, hook_name: &str) -> bool {
     let Some(obj) = val.as_object() else {
@@ -821,7 +989,12 @@ pub fn hook_value_points_to_managed_script(val: &Value, hook_name: &str) -> bool
     false
 }
 
-pub fn build_antigravity_command_timeout_hook_entry(enabled: bool) -> Value {
+pub fn build_antigravity_command_timeout_hook_entry(enabled: bool, is_local: bool) -> Value {
+    let command = if target_uses_windows_cmd_wrapper(is_local) {
+        ANTIGRAVITY_TIMEOUT_WINDOWS_WRAPPER
+    } else {
+        ANTIGRAVITY_TIMEOUT_POSIX_WRAPPER
+    };
     json!({
         "enabled": enabled,
         "PreToolUse": [
@@ -830,7 +1003,7 @@ pub fn build_antigravity_command_timeout_hook_entry(enabled: bool) -> Value {
                 "hooks": [
                     {
                         "type": "command",
-                        "command": ANTIGRAVITY_TIMEOUT_POSIX_WRAPPER,
+                        "command": command,
                     }
                 ]
             }
@@ -882,7 +1055,7 @@ impl<'a> AntigravityHookTarget<'a> {
                 });
             let cfg = format!("{base}/.gemini/config/hooks.json");
             let script =
-                format!("{base}/.elves/hooks/antigravity/{ANTIGRAVITY_TIMEOUT_SCRIPT_NAME}");
+                format!("{base}/.elves/hooks/antigravity/{ANTIGRAVITY_TIMEOUT_POSIX_SCRIPT_NAME}");
             (cfg, script)
         } else {
             (
@@ -907,14 +1080,19 @@ fn remove_managed_script_and_empty_dirs(user_home_fs: &Path) -> bool {
             return false;
         }
     }
-    let script_path = cur.join(ANTIGRAVITY_TIMEOUT_SCRIPT_NAME);
     let mut removed = false;
-    if let Ok(meta) = fs::symlink_metadata(&script_path)
-        && !elves_core::is_link_metadata(&meta)
-        && meta.is_file()
-        && fs::remove_file(&script_path).is_ok()
-    {
-        removed = true;
+    for name in [
+        ANTIGRAVITY_TIMEOUT_POSIX_SCRIPT_NAME,
+        ANTIGRAVITY_TIMEOUT_WINDOWS_SCRIPT_NAME,
+    ] {
+        let script_path = cur.join(name);
+        if let Ok(meta) = fs::symlink_metadata(&script_path)
+            && !elves_core::is_link_metadata(&meta)
+            && meta.is_file()
+            && fs::remove_file(&script_path).is_ok()
+        {
+            removed = true;
+        }
     }
     // 仅尝试移除空的 `.elves/hooks/antigravity` 与 `.elves/hooks`，绝不触碰 `.elves` 根目录或其他文件。
     let _ = fs::remove_dir(&cur);
@@ -928,19 +1106,15 @@ fn remove_managed_script_and_empty_dirs(user_home_fs: &Path) -> bool {
 pub enum ReconcileHooksOutcome {
     InstalledOrUpdated,
     AlreadyUpToDate,
-    SkippedExemptWindowsLocal,
     SkippedUserRemoved,
     CorruptHooksJson(String),
 }
 
-/// 对已启用 Antigravity 实例执行幂等受管钩子自动安装/平滑升级（坏 JSON 零覆盖保护 + 尊重 `enabled: false` 与 `userRemoved: true`）。
+/// 对已启用 Antigravity 实例（含 Windows 本机与 WSL）执行幂等受管钩子自动安装/平滑升级（坏 JSON 零覆盖保护 + 尊重 `enabled: false` 与 `userRemoved: true`）。
 pub fn reconcile_antigravity_managed_hooks(
     state_dir: &Path,
     target: &AntigravityHookTarget<'_>,
 ) -> anyhow::Result<ReconcileHooksOutcome> {
-    if is_windows_local_antigravity_exempt(target.is_local) {
-        return Ok(ReconcileHooksOutcome::SkippedExemptWindowsLocal);
-    }
     let key = ledger_key(target.instance_id, HOOK_ANTIGRAVITY_COMMAND_TIMEOUT);
     if let Ok(ledger) = load_ledger(state_dir)
         && ledger
@@ -978,7 +1152,7 @@ pub fn reconcile_antigravity_managed_hooks(
 
     let use_wsl_write = should_use_wsl_user_write(target.is_local, &hooks_path);
     let (script_fs_path, script_changed) =
-        inspect_or_prepare_script_file(&user_home_fs, !use_wsl_write)?;
+        inspect_or_prepare_script_file(&user_home_fs, target.is_local, !use_wsl_write)?;
     let existing_hook = doc.get(HOOK_ANTIGRAVITY_COMMAND_TIMEOUT);
     // 若用户已在 hooks.json 中创建了非 `.elves/hooks/` 归属的同名自定义钩子，尊重用户配置不覆盖。
     if let Some(existing) = existing_hook
@@ -991,7 +1165,8 @@ pub fn reconcile_antigravity_managed_hooks(
         .and_then(|v| v.get("enabled"))
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let desired_entry = build_antigravity_command_timeout_hook_entry(desired_enabled);
+    let desired_entry =
+        build_antigravity_command_timeout_hook_entry(desired_enabled, target.is_local);
     let config_needs_write = existing_hook != Some(&desired_entry);
     let formatted_config = if config_needs_write {
         if let Some(map) = doc.as_object_mut() {
@@ -1049,10 +1224,9 @@ pub fn reconcile_antigravity_managed_hooks(
     }
 }
 
-/// 生成「设置 → 扩展 → 钩子」中 `elves_antigravity_command_timeout` 的展示条目（覆盖已安装、未安装可重装、Windows 本机豁免三态）。
+/// 生成「设置 → 扩展 → 钩子」中 `elves-antigravity-cmd-timeout` 的展示条目（覆盖已安装与未安装可重装二态，Windows 本机与 WSL 统一支持）。
 pub fn build_antigravity_managed_hook_row(
     existing_entry: Option<&Value>,
-    is_local: bool,
     read_only: bool,
 ) -> Value {
     if let Some(val) = existing_entry.filter(|v| v.is_object()) {
@@ -1072,21 +1246,6 @@ pub fn build_antigravity_managed_hook_row(
             "installed": true,
             "canInstall": false,
             "canUninstall": is_ours && !read_only,
-        });
-    }
-
-    if is_windows_local_antigravity_exempt(is_local) {
-        return json!({
-            "id": HOOK_ANTIGRAVITY_COMMAND_TIMEOUT,
-            "name": HOOK_ANTIGRAVITY_COMMAND_TIMEOUT,
-            "description": "Elves 受管钩子 · 为非守护 run_command 默认补充 90 秒超时唤醒；因上游 Windows 版 agy.exe 执行钩子调用 cmd.exe 未隐藏控制台窗口，为避免桌面闪窗，Windows 本机实例默认不注入（WSL 实例默认自动启用）。",
-            "enabled": Value::Null,
-            "canToggle": false,
-            "managed": true,
-            "installed": false,
-            "canInstall": false,
-            "canUninstall": false,
-            "readOnlyReason": "Windows 本机默认豁免",
         });
     }
 
@@ -1145,14 +1304,9 @@ pub(crate) async fn apply_antigravity_managed_hook_action(
         ));
     }
 
+    let script_name = managed_timeout_script_name(target.is_local);
     match action {
         "install" => {
-            if is_windows_local_antigravity_exempt(target.is_local) {
-                return Err(ApiError::new(
-                    409,
-                    "上游 Windows 版 agy.exe 执行钩子调用 cmd.exe 未隐藏控制台窗口，为避免桌面闪窗，Windows 本机实例暂不启用该钩子",
-                ));
-            }
             if let Some(existing) = doc.get(hook_id)
                 && !hook_value_points_to_managed_script(existing, hook_id)
             {
@@ -1164,7 +1318,7 @@ pub(crate) async fn apply_antigravity_managed_hook_action(
             if let Some(map) = doc.as_object_mut() {
                 map.insert(
                     hook_id.to_owned(),
-                    build_antigravity_command_timeout_hook_entry(true),
+                    build_antigravity_command_timeout_hook_entry(true, target.is_local),
                 );
             }
             let output = format_hooks_doc(&raw_text, &doc)
@@ -1174,7 +1328,7 @@ pub(crate) async fn apply_antigravity_managed_hook_action(
                     .join(".elves")
                     .join("hooks")
                     .join("antigravity")
-                    .join(ANTIGRAVITY_TIMEOUT_SCRIPT_NAME);
+                    .join(script_name);
                 let expected_sha = expected_sha256_for_read(&raw_text, &revision);
                 let script_item = build_wsl_write_file_item(
                     &script_path,
@@ -1203,13 +1357,15 @@ pub(crate) async fn apply_antigravity_managed_hook_action(
                 .await?;
                 script_path
             } else {
+                let is_local = target.is_local;
                 let permit = authorization
                     .prepare_dispatch()
                     .await
                     .map_err(crate::authorization_error)?;
                 permit
                     .commit(|| -> anyhow::Result<PathBuf> {
-                        let (script_path, _) = inspect_or_prepare_script_file(&user_home_fs, true)?;
+                        let (script_path, _) =
+                            inspect_or_prepare_script_file(&user_home_fs, is_local, true)?;
                         permissions::save_file(&hooks_path, &output, &revision)?;
                         Ok(script_path)
                     })
@@ -1250,7 +1406,7 @@ pub(crate) async fn apply_antigravity_managed_hook_action(
                 .join(".elves")
                 .join("hooks")
                 .join("antigravity")
-                .join(ANTIGRAVITY_TIMEOUT_SCRIPT_NAME);
+                .join(script_name);
             if should_use_wsl_user_write(target.is_local, &hooks_path) {
                 let mut files = Vec::new();
                 if let Some(output) = output_opt.as_deref() {
@@ -1477,34 +1633,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn classify_managed_hook_name_enforces_elves_snake_case_without_harness_or_agy() {
+    fn classify_managed_hook_name_enforces_kebab_case_hyphen_and_20char_suffix_limits() {
         assert_eq!(
-            classify_managed_hook_name("elves_antigravity_command_timeout"),
+            classify_managed_hook_name("elves-antigravity-cmd-timeout"),
             Some(ManagedHookKind::Backend("antigravity"))
         );
         assert_eq!(
-            classify_managed_hook_name("elves_codex_request_guard"),
+            classify_managed_hook_name("elves-codex-guard"),
             Some(ManagedHookKind::Backend("codex"))
         );
         assert_eq!(
-            classify_managed_hook_name("elves_claude_pre_bash"),
+            classify_managed_hook_name("elves-claude-pre-bash"),
             Some(ManagedHookKind::Backend("claude"))
         );
+        // 边界：恰好 4 个 `-` 且后缀恰好 20 字符。
         assert_eq!(
-            classify_managed_hook_name("elves_audit_trace"),
+            classify_managed_hook_name("elves-codex-abcd-efgh-1234567890"),
+            Some(ManagedHookKind::Backend("codex"))
+        );
+        assert_eq!(
+            classify_managed_hook_name("elves-trace"),
+            Some(ManagedHookKind::Generic)
+        );
+        assert_eq!(
+            classify_managed_hook_name("elves-audit-trace"),
             Some(ManagedHookKind::Generic)
         );
 
-        // 严禁含 harness 词段、agy 缩写、大写字母、连字符或过短名称。
+        // 严禁下划线、超 4 个 `-`、后缀超 20 字符、含 harness/agy、无后缀或空段。
         for invalid in [
             "",
-            "elves_",
-            "elves_only",
-            "elves_agy_command_timeout",
-            "elves_harness_command_timeout",
-            "elves_antigravity_harness_timeout",
-            "elves-antigravity-timeout",
-            "Elves_antigravity_timeout",
+            "elves-",
+            "elves--guard",
+            "elves-codex",
+            "elves-codex-",
+            "elves_antigravity_command_timeout",
+            "elves_antigravity_cmd_timeout",
+            "elves-agy-cmd-timeout",
+            "elves-harness-timeout",
+            "elves-antigravity-harness-timeout",
+            "elves-codex-a-b-c-d",
+            "elves-a-b-c-d-e",
+            "elves-codex-123456789012345678901",
+            "elves-123456789012345678901",
+            "Elves-antigravity-cmd-timeout",
             "fastsh-enforce",
         ] {
             assert_eq!(
@@ -1516,7 +1688,46 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_preserves_user_hooks_corrupt_files_and_supports_full_uninstall_cycle() {
+    fn evaluate_managed_hook_payload_injects_90s_only_for_non_daemon_unbounded_run_command() {
+        assert_eq!(
+            evaluate_managed_hook_payload(
+                HOOK_ANTIGRAVITY_COMMAND_TIMEOUT,
+                r#"{"hookEventName":"PreToolUse","toolCall":{"name":"run_command","args":{"CommandLine":"git diff"}}}"#
+            ),
+            ANTIGRAVITY_TIMEOUT_INJECT_JSON
+        );
+        assert_eq!(
+            evaluate_managed_hook_payload(
+                HOOK_ANTIGRAVITY_COMMAND_TIMEOUT,
+                r#"{"hookEventName":"PreToolUse","toolCall":{"name":"run_command","args":{"CommandLine":"git diff","NotificationTimeoutSeconds":0}}}"#
+            ),
+            ANTIGRAVITY_TIMEOUT_INJECT_JSON
+        );
+        // 守护命令、已显式设正数超时、其他工具或其他事件均原样输出 `{}`。
+        for passthrough in [
+            "",
+            "not-json",
+            r#"{"hookEventName":"PostToolUse","toolCall":{"name":"run_command","args":{}}}"#,
+            r#"{"hookEventName":"PreToolUse","toolCall":{"name":"view_file","args":{}}}"#,
+            r#"{"hookEventName":"PreToolUse","toolCall":{"name":"run_command","args":{"IsDaemon":true}}}"#,
+            r#"{"hookEventName":"PreToolUse","toolCall":{"name":"run_command","args":{"NotificationTimeoutSeconds":30}}}"#,
+        ] {
+            assert_eq!(
+                evaluate_managed_hook_payload(HOOK_ANTIGRAVITY_COMMAND_TIMEOUT, passthrough),
+                "{}"
+            );
+        }
+        assert_eq!(
+            evaluate_managed_hook_payload(
+                "elves-codex-guard",
+                r#"{"hookEventName":"PreToolUse","toolCall":{"name":"run_command","args":{}}}"#
+            ),
+            "{}"
+        );
+    }
+
+    #[test]
+    fn reconcile_supports_windows_local_and_wsl_preserves_user_hooks_and_uninstalls_cleanly() {
         let temp = tempfile::tempdir().unwrap();
         let state_dir = temp.path().join("state");
         let home_dir = temp.path().join("wsl-home");
@@ -1559,7 +1770,7 @@ mod tests {
             .join(".elves")
             .join("hooks")
             .join("antigravity")
-            .join(ANTIGRAVITY_TIMEOUT_SCRIPT_NAME);
+            .join(ANTIGRAVITY_TIMEOUT_POSIX_SCRIPT_NAME);
         assert!(script_file.is_file());
 
         let installed_doc: Value =
@@ -1589,22 +1800,52 @@ mod tests {
             false
         );
 
-        // 4. 模拟本地卸载台账清理：移除受管键与脚本目录，完好保留 fastsh-enforce。
-        let local_cleanup_target = ManagedHookLedgerEntry {
-            instance_id: "antigravity:local-test".into(),
-            hook_name: HOOK_ANTIGRAVITY_COMMAND_TIMEOUT.into(),
-            backend: "antigravity".into(),
-            env_kind: "local".into(),
-            distribution: String::new(),
-            user: String::new(),
-            hooks_config_path: config_dir.join("hooks.json").to_string_lossy().into_owned(),
-            script_path: script_file.to_string_lossy().into_owned(),
-            script_version: 1,
-            user_removed: false,
-            updated_at_ms: 100,
+        // 4. Windows 本机实例（is_local = true）同样自动安装无引号 pushd 包装与本机脚本，并支持完整卸载闭环。
+        let local_home = temp.path().join("local-home");
+        let local_gemini = local_home.join(".gemini");
+        let local_cfg_dir = local_gemini.join("config");
+        fs::create_dir_all(&local_cfg_dir).unwrap();
+        fs::write(
+            local_cfg_dir.join("hooks.json"),
+            r#"{"orca-status":{"enabled":true,"Stop":[{"hooks":[{"command":"orca"}]}]}}"#,
+        )
+        .unwrap();
+        let local_target = AntigravityHookTarget {
+            instance_id: "antigravity:local",
+            is_local: true,
+            distribution: "",
+            user: "",
+            gemini_root: &local_gemini,
+            user_home_root: Some(&local_home),
+            instance_home_display: None,
         };
-        upsert_ledger_entry(&state_dir, local_cleanup_target).unwrap();
-        // 移除早先注册的 WSL 虚拟路径条目以测试本机清理闭环
+        let local_first = reconcile_antigravity_managed_hooks(&state_dir, &local_target).unwrap();
+        assert_eq!(local_first, ReconcileHooksOutcome::InstalledOrUpdated);
+        let local_script = local_home
+            .join(".elves")
+            .join("hooks")
+            .join("antigravity")
+            .join(managed_timeout_script_name(true));
+        assert!(local_script.is_file());
+        let local_doc: Value =
+            serde_json::from_str(&fs::read_to_string(local_cfg_dir.join("hooks.json")).unwrap())
+                .unwrap();
+        assert!(hook_value_points_to_managed_script(
+            &local_doc[HOOK_ANTIGRAVITY_COMMAND_TIMEOUT],
+            HOOK_ANTIGRAVITY_COMMAND_TIMEOUT
+        ));
+        if cfg!(windows) {
+            let hook_obj = &local_doc[HOOK_ANTIGRAVITY_COMMAND_TIMEOUT];
+            let cmd_text = hook_obj["PreToolUse"][0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap();
+            assert!(
+                !cmd_text.contains('"'),
+                "Windows hooks.json 命令包装不得包含易受转义干扰的双引号"
+            );
+        }
+
+        // 移除早先注册的虚拟 WSL 台账条目以独立验证本机卸载清理闭环
         {
             let mut l = load_ledger(&state_dir).unwrap();
             l.entries.remove(&ledger_key(
@@ -1615,12 +1856,12 @@ mod tests {
         }
         let report = uninstall_all_managed_hooks_at(&state_dir);
         assert_eq!(report.cleaned_entries, 1);
-        assert!(!script_file.exists());
+        assert!(!local_script.exists());
         let after_uninst: Value =
-            serde_json::from_str(&fs::read_to_string(config_dir.join("hooks.json")).unwrap())
+            serde_json::from_str(&fs::read_to_string(local_cfg_dir.join("hooks.json")).unwrap())
                 .unwrap();
         assert!(after_uninst.get(HOOK_ANTIGRAVITY_COMMAND_TIMEOUT).is_none());
-        assert!(after_uninst["fastsh-enforce"].is_object());
+        assert!(after_uninst["orca-status"].is_object());
     }
 
     #[test]
@@ -1633,11 +1874,10 @@ mod tests {
         );
         assert_eq!(
             wsl_linux_path_from_unc(Path::new(
-                r"\\wsl$\wsl-cc-us\home\junes\.elves\hooks\antigravity\elves_antigravity_command_timeout.py"
+                r"\\wsl$\wsl-cc-us\home\junes\.elves\hooks\antigravity\elves-antigravity-cmd-timeout.py"
             )),
             Some(
-                "/home/junes/.elves/hooks/antigravity/elves_antigravity_command_timeout.py"
-                    .to_owned()
+                "/home/junes/.elves/hooks/antigravity/elves-antigravity-cmd-timeout.py".to_owned()
             )
         );
         assert_eq!(

@@ -699,6 +699,7 @@ const NON_CLIENT_ELVES_FLAGS: &[&str] = &[
     crate::CLAUDE_HOST_ARG,
     crate::AGY_STATUSLINE_SINK_ARG,
     crate::CODEX_TIMING_HOOK_ARG,
+    crate::MANAGED_HOOK_EXEC_ARG,
     "--prepare-shutdown",
     "--install-harness-upgrade",
     "--migrate-legacy-data",

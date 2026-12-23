@@ -293,8 +293,8 @@ impl Antigravity {
             .await;
     }
 
-    /// OPT-036：在宿主准备与指纹计算前对目标 Antigravity 实例执行幂等受管钩子自动安装/升级：
-    /// - 严格遵循 Windows 本机零闪窗豁免门禁、`userRemoved: true` 卸载记忆及坏 `hooks.json` 零覆盖保护；
+    /// OPT-036：在宿主准备与指纹计算前对目标 Antigravity 实例（含 Windows 本机与 WSL）执行幂等受管钩子自动安装/升级：
+    /// - 严格遵循 `userRemoved: true` 卸载记忆及坏 `hooks.json` 零覆盖保护；
     /// - 无差异零写盘，对账异常仅记日志不阻塞会话启动；单测仅在显式配置隔离 `test_gemini_root` 时触发。
     async fn reconcile_managed_hooks_before_host_prepare(
         &self,
