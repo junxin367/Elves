@@ -1,10 +1,12 @@
-// 过程摘要 / 活动分组流式平滑模型（420ms dwell / 320ms idle-gap / 180ms crossfade）。
+// 过程摘要 / 活动分组流式平滑模型（N1-D @ 0.5×：1680ms dwell / 640ms idle-gap / 1120ms exit / 240ms delay + 1360ms enter）。
 // 零 DOM、零 React 依赖，可由 Node 单测直接导入并与 React 视图层共用同一真源。
 
-// 用户确认方案 A（docs/product-standards/core/product-behavior.md 第 80 行）：
-// 折叠过程分组摘要行跨步骤切换至少停留 420ms（停留期内尾帧合并，不排队重播旧步骤；<=12ms 容差直接提交，定时器偏差 <=10ms 不重建）；
-// 非思考项完成后的空窗兜底「正在思考」延迟 320ms 显现以吸收短间隙闪烁；
-// 切换时使用 180ms 纯 opacity 交叉淡入淡出（退场 140ms 锁宽并按容器宽 - 40px 封顶避免压住箭头），prefers-reduced-motion 下归零。
+// 用户确认 N1-D @ 0.5× 方案（2026-12-23，docs/product-standards/core/product-behavior.md 第 80 行）：
+// 折叠过程分组摘要行跨步骤切换至少停留 1680ms（原 420ms 加倍再匹配 0.5× D3 实际锁定周期，避免在 1600ms 过渡完成前打断；
+// 停留期内仅覆盖保留最新一次状态，不排队不积压；<=12ms 容差直接提交，定时器偏差 <=10ms 不重建）；
+// 非思考项完成后的空窗兜底「正在思考」延迟 640ms 显现以吸收短间隙闪烁；
+// 切换时将标题与折叠箭头合并为同一单元，采用 48% 宽柔边渐变遮罩从左向右微错峰扫换（退场 1120ms / 入场延迟 240ms 后 1360ms），
+// 箭头零滑动随所属内容一体出现或消失；prefers-reduced-motion 下归零。
 import { stripActivityTitleEmphasis } from "./activityTitleEmphasis";
 import {
   type ToolPresentationIcon,
@@ -14,13 +16,14 @@ import {
   resolveIntegrationToolName,
 } from "./toolPresentationModel";
 
-export const ACTIVITY_DWELL_MS = 420;
+export const ACTIVITY_DWELL_MS = 1680;
 export const ACTIVITY_DWELL_EPSILON_MS = 12;
 export const ACTIVITY_DWELL_TIMER_JITTER_MS = 10;
-export const THINKING_FALLBACK_DELAY_MS = 320;
-export const ACTIVITY_CROSSFADE_MS = 180;
-export const ACTIVITY_EXIT_MS = 140;
-export const ACTIVITY_EXIT_START_OPACITY = 0.85;
+export const THINKING_FALLBACK_DELAY_MS = 640;
+export const ACTIVITY_ENTER_DELAY_MS = 240;
+export const ACTIVITY_CROSSFADE_MS = 1360;
+export const ACTIVITY_EXIT_MS = 1120;
+export const ACTIVITY_EXIT_START_OPACITY = 1;
 export const ACTIVITY_EXIT_MIN_VISIBLE_OPACITY = 0.05;
 export const ACTIVITY_CROSSFADE_FALLBACK_EXTRA_MS = 120;
 
@@ -135,14 +138,14 @@ export function resolveActivityExitingTitleWidthPx(prevWidth: number, groupWidth
   return Math.min(normalizedPrev, maxWidth);
 }
 
-/** 根据系统减少动态效果偏好解析活动摘要交叉淡换时长（180ms 或 0ms）。 */
+/** 根据系统减少动态效果偏好解析活动摘要扫换入场时长（1360ms 或 0ms）。 */
 export function resolveActivityCrossfadeMs(reducedMotion = false): number {
   return reducedMotion ? 0 : ACTIVITY_CROSSFADE_MS;
 }
 
-/** 计算标题淡换动画兜底清理超时（优先由 onAnimationEnd 收口，超时兜底覆写主线程卡顿与事件缺失场景）。 */
+/** 计算标题扫换动画兜底清理超时（覆盖入场延迟 + 入场时长与退场时长最大值，避免提前截断）。 */
 export function resolveActivityCrossfadeFallbackMs(crossfadeMs: number): number {
-  return Math.max(crossfadeMs, ACTIVITY_EXIT_MS) + ACTIVITY_CROSSFADE_FALLBACK_EXTRA_MS;
+  return Math.max(crossfadeMs + ACTIVITY_ENTER_DELAY_MS, ACTIVITY_EXIT_MS) + ACTIVITY_CROSSFADE_FALLBACK_EXTRA_MS;
 }
 
 /**
@@ -519,7 +522,7 @@ function sameVisualPresentation(left: ActivityPresentation, right: ActivityPrese
   return left.text === right.text && left.icon === right.icon && left.thinking === right.thinking && left.active === right.active;
 }
 
-/** 纯函数过程摘要状态转换器（420ms dwell / 320ms idle-gap / 180ms crossfade）。 */
+/** 纯函数过程摘要状态转换器（1680ms dwell / 640ms idle-gap / N1-D @ 0.5× 柔边扫换）。 */
 export function computeActivityDisplayTransition(input: ActivityTransitionInput): ActivityTransitionResult {
   const { current, target, nowMs, reducedMotion = false, pageHidden = false, pausedForApproval = false, gapKey = target.itemId } = input;
   const bypass = reducedMotion || pageHidden || pausedForApproval;
@@ -767,6 +770,7 @@ export interface ExitingTitleGhost {
   readonly id: number;
   readonly text: string;
   readonly kind?: ActivityStepKind;
+  readonly active?: boolean;
   readonly widthPx: number | null;
   readonly startOpacity: number;
 }

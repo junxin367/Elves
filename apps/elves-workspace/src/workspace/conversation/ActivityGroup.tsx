@@ -216,20 +216,30 @@ function useActivitySmoothedDisplay({
       const rawWidth = titleMeasureRef.current ? titleMeasureRef.current.getBoundingClientRect().width : 0;
       const groupWidth = groupEl ? groupEl.getBoundingClientRect().width : 0;
       const widthPx = resolveActivityExitingTitleWidthPx(rawWidth, groupWidth);
+      const unitEl = titleMeasureRef.current?.parentElement ?? null;
       let measuredOpacity: number | null = null;
       if (titleMeasureRef.current && typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
-        const parsed = Number.parseFloat(window.getComputedStyle(titleMeasureRef.current).opacity);
-        if (Number.isFinite(parsed)) measuredOpacity = parsed;
+        const unitStyle = unitEl ? window.getComputedStyle(unitEl) : null;
+        const wipeRaw = unitStyle?.getPropertyValue("--command-group-wipe-p").trim() ?? "";
+        const wipeProgress = wipeRaw ? Number.parseFloat(wipeRaw) : Number.NaN;
+        if (unitEl?.classList.contains("is-entering") && Number.isFinite(wipeProgress) && wipeProgress <= -44) {
+          // 入场延迟 240ms 内柔边遮罩仍在 -48%～-44% 隐身段，此时被打断直接跳过虚假残影避免闪现未见文案。
+          measuredOpacity = 0;
+        } else {
+          const parsed = Number.parseFloat(window.getComputedStyle(titleMeasureRef.current).opacity);
+          if (Number.isFinite(parsed)) measuredOpacity = parsed;
+        }
       }
       const startOpacity = resolveActivityExitStartOpacity(measuredOpacity);
       const nextSeq = crossfadeSeqRef.current + 1;
       crossfadeSeqRef.current = nextSeq;
-      // 用户要求修复过程行切换内容重叠（2026-12-23）：为离场与入场标题分配单调递增 key，配合 motion-conversation.css
-      // 的 @keyframes command-group-fade-out（140ms）/ command-group-fade-in（180ms）纯 opacity 错峰淡换；
-      // 过渡中被二次打断时通过 startOpacity 承接当前实时透明度（未显现段 <=0.05 直接跳过残影，不向上跳亮）。
+      // 用户确认 N1-D @ 0.5×（2026-12-23）：为离场与入场「标题+箭头」单元分配单调递增 key，配合 motion-conversation.css
+      // 的 @keyframes command-group-wipe-out（1120ms）/ command-group-wipe-in（延迟 240ms 后 1360ms）48% 宽柔边扫换；
+      // 保留 prevCommitted.active 以防运行态旧标题退场瞬间熄灰闪烁。
       setTitleCrossfade({
         seq: nextSeq,
-        ghost: startOpacity > 0 ? { id: nextSeq, text: prevCommitted.text, kind: prevCommitted.kind, widthPx, startOpacity } : null,
+        ghost:
+          startOpacity > 0 ? { id: nextSeq, text: prevCommitted.text, kind: prevCommitted.kind, active: prevCommitted.active, widthPx, startOpacity } : null,
         entering: true,
       });
       crossfadeTimerRef.current = setTimeout(() => {
@@ -339,7 +349,7 @@ interface CommandGroupBlockProps {
   readonly handlers: ActivityStepHandlers;
 }
 
-/** 第 2 层过程步级分组折叠容器（<details class="command-group">，保留 420ms/320ms/180ms 节流与 T-D6 选区边界）。 */
+/** 第 2 层过程步级分组折叠容器（<details class="command-group">，1680ms 锁定跳过中间态与 N1-D @ 0.5× 柔边扫换）。 */
 function CommandGroupBlock({
   groupId,
   blockId,
@@ -441,7 +451,7 @@ function CommandGroupBlock({
           // 对齐 6072e9be6 conversation.css:615-616 & 按 v0.1.3 基线还原（UIP-0150 手机连带、UIP-0164 手机连带）：桌面保持 width:fit-content 三列网格，触屏 hover:none 与 <=760px 均保证 32px 最小点击高度并启用 touch-action: manipulation。
           // 用户要求（2026-12-23）：仅手机端由 workspace-app.css 扩展为 width:100%（16px minmax(0, max-content) 12px），使同行空白区域均可点击展开/收起工具；PC 与桌面窄窗（[data-mobile-nav="false"]）保持 w-fit。
           // 用户要求（2026-12-23）：移除悬停提亮（hover:text-fg）与按压降透（active:opacity-75），避免点击过程分组时出现高亮或闪烁（与第 3 层 ActivityStepItemDetails 保持一致）；保留手型光标、展开/收起箭头状态切换与键盘焦点 1px 内描边（elves-focus-ring）。
-          "command-group-summary elves-focus-ring grid w-fit max-w-full min-w-0 min-h-[26px] max-[760px]:min-h-[32px] [@media(hover:none)]:min-h-[32px] grid-cols-[16px_minmax(0,1fr)_12px] cursor-pointer list-none items-center gap-1.5 rounded-[6px] px-0 py-[3px] touch-manipulation",
+          "command-group-summary elves-focus-ring grid w-fit max-w-full min-w-0 min-h-[26px] max-[760px]:min-h-[32px] [@media(hover:none)]:min-h-[32px] grid-cols-[16px_minmax(0,1fr)] cursor-pointer list-none items-center gap-1.5 rounded-[6px] px-0 py-[3px] touch-manipulation",
           "text-left text-[1rem] leading-[1.4] text-inherit",
           "select-none [-webkit-user-select:none] [&::-webkit-details-marker]:hidden",
         )}
@@ -456,51 +466,56 @@ function CommandGroupBlock({
           <CommandGroupStateIcon key={`${groupId}:${blockId}`} name={TOOL_PRESENTATION_ICON_MAP[displayPresentation.icon]} reducedMotion={reducedMotion} />
         </span>
 
-        <span className="command-group-title-stage relative grid min-w-0 items-center overflow-hidden">
+        <span className="command-group-title-stage relative grid min-w-0 flex-1 items-center overflow-hidden">
           {exitingGhost && !isHistoryOnly ? (
             <span
               key={`exit-${exitingGhost.id}`}
               aria-hidden="true"
               data-exiting-seq={exitingGhost.id}
               data-exiting-from={exitingGhost.startOpacity}
-              style={
-                {
-                  width: exitingGhost.widthPx ? `${exitingGhost.widthPx}px` : undefined,
-                  "--command-group-exit-from": String(exitingGhost.startOpacity),
-                } as CSSProperties
-              }
-              className="command-group-title is-exiting pointer-events-none absolute top-0 left-0 max-w-full truncate font-normal"
+              style={{ "--command-group-exit-from": String(exitingGhost.startOpacity) } as CSSProperties}
+              className="command-group-title-unit is-exiting pointer-events-none absolute top-0 left-0 inline-flex w-fit max-w-full min-w-0 items-center gap-1.5"
               onAnimationEnd={event => {
-                if (event.target !== event.currentTarget || event.animationName !== "command-group-fade-out") return;
+                if (event.target !== event.currentTarget || event.animationName !== "command-group-wipe-out") return;
                 completeExitingGhostSeq(exitingGhost.id);
               }}
             >
-              {renderActivityGroupTitle(exitingGhost.text, exitingGhost.kind)}
+              <span
+                className={cn("command-group-title block min-w-0 flex-[0_1_auto] truncate font-normal", exitingGhost.active ? "working-label" : "text-inherit")}
+              >
+                {renderActivityGroupTitle(exitingGhost.text, exitingGhost.kind)}
+              </span>
+              <ActivityFoldChevron open={open} withOpacity className="command-group-chevron shrink-0 opacity-70" />
             </span>
           ) : null}
 
           <span
-            key={`title-${titleSeq}`}
-            ref={titleMeasureRef}
-            role="status"
-            aria-live="polite"
+            key={`unit-${titleSeq}`}
             className={cn(
-              "command-group-title col-start-1 row-start-1 block min-w-0 truncate font-normal",
+              "command-group-title-unit col-start-1 row-start-1 inline-flex w-fit max-w-full min-w-0 items-center gap-1.5",
               enteringActive && !isHistoryOnly && "is-entering",
-              // 运行中标题使用 working-label 文字流光（6072e9be6 activity.js:143），底色 var(--muted)，减少动态效果时由样式回退为继承色。
-              displayPresentation.active ? "working-label" : "text-inherit",
             )}
             onAnimationEnd={event => {
-              if (!enteringActive || event.target !== event.currentTarget || event.animationName !== "command-group-fade-in") return;
+              if (!enteringActive || event.target !== event.currentTarget || event.animationName !== "command-group-wipe-in") return;
               completeCrossfadeSeq(titleSeq);
             }}
           >
-            {renderActivityGroupTitle(displayPresentation.text, displayPresentation.kind)}
+            <span
+              ref={titleMeasureRef}
+              role="status"
+              aria-live="polite"
+              className={cn(
+                "command-group-title block min-w-0 flex-[0_1_auto] truncate font-normal",
+                // 运行中标题使用 working-label 文字流光（6072e9be6 activity.js:143），底色 var(--muted)，减少动态效果时由样式回退为继承色。
+                displayPresentation.active ? "working-label" : "text-inherit",
+              )}
+            >
+              {renderActivityGroupTitle(displayPresentation.text, displayPresentation.kind)}
+            </span>
+            {/* 用户要求（2026-12-23 N1-D @ 0.5×）：折叠箭头不水平滑动，绑定在所属标题单元内随内容一体柔边出现或消失。 */}
+            <ActivityFoldChevron open={open} withOpacity className="command-group-chevron shrink-0 opacity-70" />
           </span>
         </span>
-
-        {/* 对齐 6072e9be6 conversation.css:664：命令组折叠箭头固定 12px，紧随标题右侧 6px。 */}
-        <ActivityFoldChevron open={open} withOpacity className="command-group-chevron opacity-70" />
       </summary>
 
       {open ? (

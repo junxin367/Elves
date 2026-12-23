@@ -12,6 +12,12 @@
  */
 
 /* 流光所需的 @property --working-shimmer-progress 已由 assets/harness/styles/tokens.css:36 顶层注册（随 /style.css 加载），此处不重复注册。 */
+/* 用户确认 N1-D @ 0.5×（2026-12-23）：顶层注册柔边渐变遮罩进度自定义属性，供过程分组「标题+箭头」单元无闪烁扫换插值。 */
+@property --command-group-wipe-p {
+  syntax: "<percentage>";
+  inherits: false;
+  initial-value: -48%;
+}
 
 @layer features {
   /*
@@ -109,84 +115,71 @@
   }
 
   /*
-   * 用户确认方案 A（折叠过程行渐缓与柔和过渡，6072e9be6 conversation.css:620-630,666-669）：
-   * 1. 摘要行图标变化时旧图标 130ms 缩小淡出、新图标 170ms 放大淡入，叠放在同一 16px 槽位；
-   * 2. 用户要求修复切换内容重叠（2026-12-23）：摘要行标题改由纯 CSS @keyframes 驱动（140ms 退场 / 180ms 入场纯 opacity），
-   *    旧标题在前段（55%，约 77ms）快速清零，新标题在 28%（约 50ms）起平滑淡入，彻底消除旧版复用节点 transition-opacity 与双层高不透明度叠加造成的文字重叠；
-   *    运行态流光（.working-label.is-entering）同步组合 working-shimmer 与 command-group-fade-in 防止流光被覆盖。
+   * 用户确认 N1-D @ 0.5×（2026-12-23，折叠过程行慢速防闪烁切换）：
+   * 1. 「标题 + 折叠箭头」合并为 .command-group-title-unit，使用 48% 宽柔边渐变遮罩从左向右微错峰扫换
+   *    （退场 1120ms cubic-bezier(0.34, 0, 0.26, 1) / 入场延迟 240ms 后 1360ms cubic-bezier(0.22, 0.82, 0.28, 1)）；
+   *    箭头零水平滑动随所属内容一体出现或消失；
+   * 2. 内层 .command-group-title.working-label 独立维持流光动画，与外层遮罩动画解耦，退场不强制熄灰闪烁；
+   * 3. 摘要行图标与文字同节奏使用 1240ms 纯 opacity 柔和淡换（无缩放抢跑）。
    */
-  .command-group-title.is-exiting {
-    color: var(--muted);
-    -webkit-text-fill-color: currentColor;
-    background: none;
-    animation: command-group-fade-out 140ms ease-out forwards;
+  .command-group-title-unit.is-exiting {
+    -webkit-mask-image: linear-gradient(90deg, transparent var(--command-group-wipe-p), #000 calc(var(--command-group-wipe-p) + 48%));
+    mask-image: linear-gradient(90deg, transparent var(--command-group-wipe-p), #000 calc(var(--command-group-wipe-p) + 48%));
+    animation: command-group-wipe-out 1120ms cubic-bezier(0.34, 0, 0.26, 1) forwards;
   }
 
-  .command-group-title.is-entering {
-    animation: command-group-fade-in 180ms ease-out both;
+  .command-group-title-unit.is-entering {
+    -webkit-mask-image: linear-gradient(90deg, #000 var(--command-group-wipe-p), transparent calc(var(--command-group-wipe-p) + 48%));
+    mask-image: linear-gradient(90deg, #000 var(--command-group-wipe-p), transparent calc(var(--command-group-wipe-p) + 48%));
+    animation: command-group-wipe-in 1360ms cubic-bezier(0.22, 0.82, 0.28, 1) 240ms both;
   }
 
-  .command-group-title.working-label.is-entering {
-    animation:
-      working-shimmer 2.5s linear infinite,
-      command-group-fade-in 180ms ease-out both;
-  }
-
-  @keyframes command-group-fade-out {
-    0% {
-      opacity: var(--command-group-exit-from, 0.85);
+  @keyframes command-group-wipe-out {
+    from {
+      --command-group-wipe-p: -48%;
+      opacity: var(--command-group-exit-from, 1);
     }
-    55% {
-      opacity: 0;
-    }
-    100% {
-      opacity: 0;
+    to {
+      --command-group-wipe-p: 100%;
+      opacity: var(--command-group-exit-from, 1);
     }
   }
 
-  @keyframes command-group-fade-in {
-    0%,
-    28% {
-      opacity: 0;
+  @keyframes command-group-wipe-in {
+    from {
+      --command-group-wipe-p: -48%;
+      opacity: 1;
     }
-    100% {
+    to {
+      --command-group-wipe-p: 100%;
       opacity: 1;
     }
   }
 
   .command-group-state > svg.is-entering {
-    animation: command-group-icon-in 170ms ease-out both;
+    animation: command-group-icon-in 1240ms cubic-bezier(0.35, 0, 0.25, 1) both;
   }
 
   .command-group-state > svg.is-exiting {
     pointer-events: none;
-    animation: command-group-icon-out 130ms ease-out forwards;
+    animation: command-group-icon-out 1240ms cubic-bezier(0.35, 0, 0.25, 1) forwards;
   }
 
   @keyframes command-group-icon-in {
-    0%,
-    22% {
+    from {
       opacity: 0;
-      transform: scale(0.92);
     }
-    100% {
+    to {
       opacity: 1;
-      transform: scale(1);
     }
   }
 
   @keyframes command-group-icon-out {
-    0% {
-      opacity: 0.85;
-      transform: scale(1);
+    from {
+      opacity: 1;
     }
-    60% {
+    to {
       opacity: 0;
-      transform: scale(0.92);
-    }
-    100% {
-      opacity: 0;
-      transform: scale(0.92);
     }
   }
 
@@ -641,8 +634,13 @@
       color: inherit;
     }
 
-    .command-group-title.is-entering,
-    .command-group-title.is-exiting,
+    .command-group-title-unit.is-entering,
+    .command-group-title-unit.is-exiting {
+      animation: none;
+      -webkit-mask-image: none;
+      mask-image: none;
+    }
+
     .command-group-state > svg.is-entering,
     .command-group-state > svg.is-exiting,
     :is(.command-group, .tool-item)[data-running="true"] :is(.thinking-bulb-core, .thinking-bulb-spark, .terminal-cursor, .globe-meridian, .search-lens-glint, .tool-mod-a, .tool-mod-b),
@@ -685,7 +683,7 @@
       transition: none;
     }
 
-    .command-group-title.is-exiting,
+    .command-group-title-unit.is-exiting,
     .command-group-state > svg.is-exiting {
       display: none;
     }

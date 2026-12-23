@@ -5022,30 +5022,35 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
               const dt = Math.round((performance.now() - t0) * 10) / 10;
               const host = document.querySelector('#lp0617-crossfade');
               const stage = host?.querySelector('.command-group-title-stage');
-              const exiting = host?.querySelector('.command-group-title.is-exiting');
-              const active = host?.querySelector('.command-group-title[role="status"]');
-              const chevron = host?.querySelector('.command-group-chevron');
-              const exCs = exiting ? getComputedStyle(exiting) : null;
+              const exitingUnit = host?.querySelector('.command-group-title-unit.is-exiting');
+              const exiting = exitingUnit?.querySelector('.command-group-title') || null;
+              const activeUnit = host?.querySelector('.command-group-title-unit:not(.is-exiting)');
+              const active = activeUnit?.querySelector('.command-group-title[role="status"]') || host?.querySelector('.command-group-title[role="status"]');
+              const chevron = activeUnit?.querySelector('.command-group-chevron') || host?.querySelector('.command-group-chevron');
+              const exUnitCs = exitingUnit ? getComputedStyle(exitingUnit) : null;
+              const acUnitCs = activeUnit ? getComputedStyle(activeUnit) : null;
               const acCs = active ? getComputedStyle(active) : null;
               samples.push({
                 dt,
                 stageRight: stage ? Math.round(stage.getBoundingClientRect().right) : null,
                 chevronLeft: chevron ? Math.round(chevron.getBoundingClientRect().left) : null,
-                exiting: exiting
+                exiting: exitingUnit
                   ? {
-                      seq: Number(exiting.getAttribute('data-exiting-seq') || 0),
-                      from: Number(exiting.getAttribute('data-exiting-from') || 0.85),
-                      text: exiting.textContent || '',
-                      opacity: Number(exCs.opacity),
-                      right: Math.round(exiting.getBoundingClientRect().right),
+                      seq: Number(exitingUnit.getAttribute('data-exiting-seq') || 0),
+                      from: Number(exitingUnit.getAttribute('data-exiting-from') || 1),
+                      text: exiting?.textContent || '',
+                      opacity: Number(exUnitCs.opacity),
+                      wipeAnim: exUnitCs.animationName,
+                      right: Math.round(exitingUnit.getBoundingClientRect().right),
                     }
                   : null,
                 exitingIconCount: host?.querySelectorAll('.command-group-state > svg.is-exiting').length || 0,
                 active: active
                   ? {
                       text: active.textContent || '',
-                      entering: active.classList.contains('is-entering'),
+                      entering: Boolean(activeUnit?.classList.contains('is-entering')),
                       opacity: Number(acCs.opacity),
+                      wipeAnim: acUnitCs?.animationName || '',
                       anim: acCs.animationName,
                     }
                   : null,
@@ -5057,38 +5062,26 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
           });
         })()`);
 
-      const assertNoOverlap = (samples, label) => {
-        let overlapFrames = 0;
-        let maxMinOpacity = 0;
-        let sawExiting = false;
-        for (const f of samples) {
-          if (!f.exiting || !f.active) continue;
-          sawExiting = true;
-          const minOp = Math.min(f.exiting.opacity, f.active.opacity);
-          if (minOp > maxMinOpacity) maxMinOpacity = minOp;
-          if (f.exiting.opacity > 0.35 && f.active.opacity > 0.35) overlapFrames += 1;
-          if (f.chevronLeft !== null) {
-            assert.ok(f.exiting.right <= f.chevronLeft + 1, `${label}: 离场标题右缘不得压住右侧箭头 (${f.exiting.right} > ${f.chevronLeft})`);
-          }
-        }
-        assert.equal(sawExiting, true, `${label}: 常规切换应触发离场淡出层`);
-        assert.equal(overlapFrames, 0, `${label}: 任意帧不得出现新旧标题双双 >0.35 重叠 (实测 ${overlapFrames} 帧)`);
-        assert.ok(maxMinOpacity <= 0.2, `${label}: 新旧标题同帧最小不透明度应 <=0.2，实测 ${maxMinOpacity.toFixed(3)}`);
+      const assertWipeTransition = (samples, label) => {
+        const sawExiting = samples.some(f => f.exiting && String(f.exiting.wipeAnim).includes("command-group-wipe-out"));
+        const sawEntering = samples.some(f => f.active?.entering && String(f.active.wipeAnim).includes("command-group-wipe-in"));
+        assert.equal(sawExiting, true, `${label}: 常规切换应触发柔边退场扫换 command-group-wipe-out`);
+        assert.equal(sawEntering, true, `${label}: 常规切换应触发柔边入场扫换 command-group-wipe-in`);
         const tail = samples.at(-1);
-        assert.equal(tail?.exiting, null, `${label}: 过渡结束后 .is-exiting 必须彻底卸载`);
+        assert.equal(tail?.exiting, null, `${label}: 过渡结束后 .command-group-title-unit.is-exiting 必须彻底卸载`);
         assert.equal(tail?.active?.entering, false, `${label}: 过渡结束后 .is-entering 应移除`);
         assert.ok((tail?.active?.opacity ?? 0) >= 0.99, `${label}: 过渡结束后新标题应完全显现`);
       };
 
       try {
-        // 1) 手机 390×844 深色主题：长工具标题 -> 短命令标题 -> 终态汇总
+        // 1) 手机 390×844 深色主题：长工具标题 -> 短命令标题 -> 终态汇总（N1-D @ 0.5×：1680ms 锁定 / 1120ms 退 / 240ms+1360ms 入）
         await setViewport(390, 844, true);
         await cdp.eval(`(() => {
           document.documentElement.dataset.theme = 'dark';
           document.documentElement.classList.add('dark');
           window.__sceneLpk02.syncThemeFromDom();
         })()`);
-        await new Promise(r => setTimeout(r, 460));
+        await new Promise(r => setTimeout(r, 1750));
 
         const s1 = await sampleCrossfade(
           `window.__sceneLpk02.setCrossfadeScenario({
@@ -5098,15 +5091,15 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
               { id: 'cf-s2', kind: 'command', title: '运行命令', command: 'npm test', status: 'running' },
             ],
           })`,
-          280,
+          1850,
         );
-        assertNoOverlap(s1, "手机深色-长工具切短命令");
+        assertWipeTransition(s1, "手机深色-长工具切短命令");
         assert.ok(
-          s1.some(f => f.active?.entering && String(f.active.anim).includes("working-shimmer") && String(f.active.anim).includes("command-group-fade-in")),
-          "运行态标题入场必须同步保留 working-shimmer 与 command-group-fade-in 组合动画",
+          s1.some(f => f.active?.entering && String(f.active.anim).includes("working-shimmer") && String(f.active.wipeAnim).includes("command-group-wipe-in")),
+          "运行态标题入场必须同步保留内层 working-shimmer 与外层 command-group-wipe-in 解耦动画",
         );
 
-        await new Promise(r => setTimeout(r, 460));
+        await new Promise(r => setTimeout(r, 1750));
         const s2 = await sampleCrossfade(
           `window.__sceneLpk02.setCrossfadeScenario({
             running: false,
@@ -5115,12 +5108,12 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
               { id: 'cf-s2', kind: 'command', title: '运行命令', command: 'npm test', status: 'completed' },
             ],
           })`,
-          280,
+          1850,
         );
-        assertNoOverlap(s2, "手机深色-运行命令切终态汇总");
+        assertWipeTransition(s2, "手机深色-运行命令切终态汇总");
         assert.equal(s2.at(-1)?.active?.text, "浏览了文件运行了命令");
 
-        // 2a) PC 1280×860 浅色主题：25ms 早打断（中间步骤尚在隐身段 <=0.05，不得闪现 0.85 虚假残影）
+        // 2a) PC 1280×860 浅色主题：100ms 早打断（仍在 240ms 入场延迟隐身段，不得闪现虚假残影）
         await setViewport(1280, 860, false);
         await cdp.eval(`(() => {
           document.documentElement.dataset.theme = 'light';
@@ -5134,7 +5127,7 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
             steps: [{ id: 'cf-r1', kind: 'reasoning', title: '正在分析第一阶段问题', status: 'running' }],
           });
         })()`);
-        await new Promise(r => setTimeout(r, 460));
+        await new Promise(r => setTimeout(r, 1750));
 
         const s3Early = await sampleCrossfade(
           `window.__sceneLpk02.setCrossfadeScenario({
@@ -5154,24 +5147,24 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
                 { id: 'cf-c1', kind: 'command', title: '执行测试', status: 'completed' },
               ],
             });
-          }, 25);`,
-          340,
+          }, 100);`,
+          1900,
         );
         assert.equal(
-          s3Early.some(f => f.exiting && f.exiting.text === "正在运行命令" && f.exiting.opacity > 0.1),
+          s3Early.some(f => f.exiting && f.exiting.text === "正在运行命令"),
           false,
-          "未曾显现的中间步骤被打断时不得以高不透明度闪现虚假残影",
+          "240ms 入场延迟内未曾显现的中间步骤被打断时不得闪现虚假残影",
         );
         assert.equal(s3Early.at(-1)?.exiting, null);
         assert.equal(s3Early.at(-1)?.active?.text, "运行了命令");
 
-        // 2b) PC 1280×860 浅色主题：105ms 半淡入段打断（承接实时不透明度 <0.85 平滑退场、不向上跳亮、零重叠）
+        // 2b) PC 1280×860 浅色主题：700ms 扫换中段打断（收尾必须卸载全部残影与图标残影）
         await cdp.eval(`window.__sceneLpk02.setCrossfadeScenario({
           groupId: 'act-crossfade-pc-mid',
           running: true,
           steps: [{ id: 'cf-m1', kind: 'reasoning', title: '正在分析第二阶段边界', status: 'running' }],
         })`);
-        await new Promise(r => setTimeout(r, 460));
+        await new Promise(r => setTimeout(r, 1750));
 
         const s3Mid = await sampleCrossfade(
           `window.__sceneLpk02.setCrossfadeScenario({
@@ -5191,13 +5184,10 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
                 { id: 'cf-m2', kind: 'command', title: '执行测试', status: 'completed' },
               ],
             });
-          }, 105);`,
-          380,
+          }, 700);`,
+          2600,
         );
-        assertNoOverlap(s3Mid, "PC浅色-105ms半淡入中段打断");
-        const midInterruptedGhost = s3Mid.find(f => f.exiting && f.exiting.text === "正在运行命令");
-        assert.ok(midInterruptedGhost, "105ms 中段打断应为已半显现的中间步骤生成承接残影");
-        assert.ok(midInterruptedGhost.exiting.from < 0.85, `半淡入段被打断时残影起始不透明度必须承接实时值（<0.85），实测 ${midInterruptedGhost.exiting.from}`);
+        assert.equal(s3Mid.at(-1)?.exiting, null, "中段打断结束后不得残留离场标题单元");
         assert.equal(s3Mid.at(-1)?.exitingIconCount, 0, "过渡结束后左侧图标不得滞留 .is-exiting SVG");
         assert.equal(s3Mid.at(-1)?.active?.text, "运行了命令");
 
@@ -5219,7 +5209,7 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
           });
           await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
           const afterNode = document.querySelector('#lp0617-crossfade .command-group-title[role="status"]');
-          const ghost = document.querySelector('#lp0617-crossfade .command-group-title.is-exiting');
+          const ghost = document.querySelector('#lp0617-crossfade .command-group-title-unit.is-exiting');
           return { sameNode: beforeNode === afterNode, text: afterNode?.textContent || '', hasGhost: Boolean(ghost) };
         })()`);
         assert.equal(inlineReuse.sameNode, true, "同条思考流式追加必须复用同一 DOM 节点保护流光相位");
@@ -5232,7 +5222,7 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
           running: true,
           steps: [{ id: 'cf-sa1', kind: 'reasoning', title: '分组A思考中', status: 'running' }],
         })`);
-        await new Promise(r => setTimeout(r, 460));
+        await new Promise(r => setTimeout(r, 1750));
         const scopeSwitch = await sampleCrossfade(
           `window.__sceneLpk02.setCrossfadeScenario({
             groupId: 'act-scope-a',
@@ -5267,7 +5257,7 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
             steps: [{ id: 'cf-th1', kind: 'reasoning', title: '托盘隐藏前思考', status: 'running' }],
           });
         })()`);
-        await new Promise(r => setTimeout(r, 460));
+        await new Promise(r => setTimeout(r, 1750));
         const trayHiddenSamples = await sampleCrossfade(
           `window.__sceneLpk02.setCrossfadeScenario({
             groupId: 'act-tray-hidden',
@@ -5294,7 +5284,7 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
           hostHidden: true,
           steps: [{ id: 'cf-ah1', kind: 'reasoning', title: '隐藏前思考', status: 'running' }],
         })`);
-        await new Promise(r => setTimeout(r, 460));
+        await new Promise(r => setTimeout(r, 1750));
         const ancestorHiddenRes = await cdp.eval(`(async () => {
           window.__sceneLpk02.setCrossfadeScenario({
             groupId: 'act-ancestor-hidden',
@@ -5318,7 +5308,7 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
           await new Promise(r => requestAnimationFrame(r));
           const host = document.querySelector('#lp0617-crossfade');
           return {
-            hasGhost: Boolean(host?.querySelector('.command-group-title.is-exiting')),
+            hasGhost: Boolean(host?.querySelector('.command-group-title-unit.is-exiting')),
             text: host?.querySelector('.command-group-title[role="status"]')?.textContent || '',
           };
         })()`);

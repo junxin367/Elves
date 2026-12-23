@@ -1784,24 +1784,24 @@ html[data-page-hidden="true"] .session-active-halo {
  * 无需精准点击分组文字；仅针对手机端生效（[data-mobile-nav="true"] 覆盖 Android 横竖屏与手机网页/PWA，
  * 独立渲染场景按 <=760px 或无悬停粗指针兜底），PC 与桌面客户端（含 Windows 窄窗 [data-mobile-nav="false"]）保持 fit-content。
  * 本规则按 workspace-app.css 既有约定置于未分层区域（高于 Tailwind @layer utilities，零 !important）；
- * 网格列改用 16px minmax(0, max-content) 12px：短标题时箭头仍紧随文字右侧 6px（与上方 .activity-summary 一致），
- * 超长标题时自动省略不溢出，同时整行宽度承接点击。需同步核对 ActivityGroup.tsx 与 product-behavior.md。
+ * 折叠箭头已并入第 2 列 .command-group-title-unit 与文字一体扫换（零滑动），统一使用两列 16px minmax(0, 1fr)。
+ * 需同步核对 ActivityGroup.tsx 与 product-behavior.md。
  */
 [data-slot="elves-workspace-app"][data-mobile-nav="true"] .command-group-summary {
   width: 100%;
   min-height: 32px;
-  grid-template-columns: 16px minmax(0, max-content) 12px;
+  grid-template-columns: 16px minmax(0, 1fr);
 }
 
 @media (max-width: 760px), (hover: none) and (pointer: coarse) {
   .command-group-summary {
     width: 100%;
-    grid-template-columns: 16px minmax(0, max-content) 12px;
+    grid-template-columns: 16px minmax(0, 1fr);
   }
 
   [data-slot="elves-workspace-app"][data-mobile-nav="false"] .command-group-summary {
     width: fit-content;
-    grid-template-columns: 16px minmax(0, 1fr) 12px;
+    grid-template-columns: 16px minmax(0, 1fr);
   }
 }
 
