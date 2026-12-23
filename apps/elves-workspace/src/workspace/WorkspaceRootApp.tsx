@@ -84,6 +84,7 @@ import {
   withdrawQueuedMessageToOrdinaryDraft,
 } from "./conversation/queuedWithdrawModel";
 import { createPromptEndFocusController, focusPromptEditorAtEnd, registerPromptEndFocusSyncListener } from "./conversation/prosemirrorPromptBridge";
+import { useSyncAcceptedQueueMessages } from "./conversation/useSyncAcceptedQueueMessages";
 import { mapTurnIndexResponseToNavEntries, mapTurnJumpOutcomeToNavResult, useUserMessageNavRemote } from "./conversation/useUserMessageNavRemote";
 import { scheduleNavIdleTask } from "./conversation/UserMessageNavRail";
 import {
@@ -4608,15 +4609,18 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     () => projectDockEntries(receiptOwner?.approvals ?? [], receiptOwner?.questions ?? []),
     [receiptOwner?.approvals, receiptOwner?.questions],
   );
-  // 按 6072e9be6 恢复（LP-0062 / LP-0643 / LP-0068 / LP-0258）：向 projectQueuedMessages 透传当前目标隔离的 receiptOwner?.pending（activeReceipt）与 queuedActionBusy。
+  useSyncAcceptedQueueMessages(OWNER, creating ? null : selectedThreadId, threadSlice?.queue.messages, authState.authEpoch);
+  // 按 6072e9be6 恢复（LP-0062 / LP-0643 / LP-0068 / LP-0258）：向 projectQueuedMessages 透传当前目标隔离的 receiptOwner?.pending（activeReceipt）与 queuedActionBusy；
+  // 用户要求（2026-12-23）：透传 confirmedMessages，使已受理并进入正文的 Claude 引导立即从排队区移除。
   const queuedMessages = useMemo(
     () =>
       projectQueuedMessages(displayFallback.queuedMessages, {
         threadId: selectedThreadId,
         activeReceipt: receiptOwner?.pending ?? null,
         queuedActionBusyKeys: queuedActionBusy,
+        confirmedMessages: receiptOwner?.confirmedMessages,
       }),
-    [displayFallback.queuedMessages, receiptOwner?.pending, selectedThreadId],
+    [displayFallback.queuedMessages, receiptOwner?.confirmedMessages, receiptOwner?.pending, selectedThreadId],
   );
   // 按 6072e9be6 恢复（LP-0518 / LP-0519 / LP-0258）：按当前目标隔离的 receiptOwner?.pending 投影待确认横幅，透传 currentDeviceId、backend 与 instanceDisabled。
   const pendingReceipts = useMemo(() => {

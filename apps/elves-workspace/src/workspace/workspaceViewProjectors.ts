@@ -23,6 +23,7 @@ import {
 } from "../protocol/composer/skill-catalog";
 import { resolveSkillTargetContext as protocolResolveSkillTargetContext } from "../protocol/composer/skill-context";
 import { compactionQueueSendReason } from "../protocol/conversation/compaction";
+import { isVirtualSentTurn } from "../protocol/conversation/live-store";
 import { readMainSessionState } from "../protocol/core/pane-registry";
 import { transcriptEventTypes as PROTOCOL_TRANSCRIPT_EVENT_TYPES } from "../protocol/conversation/history-state";
 import {
@@ -62,6 +63,7 @@ import {
   type ThreadQueueMessage,
   type ThreadTurnItem,
   type ThreadTurnRecord,
+  isQueueMessageInTranscript,
   reconcileConfirmedMessages,
 } from "../stores";
 import { claudeRewindDialogText } from "./conversation/approvalDialogHelpers";
@@ -3142,10 +3144,12 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
   const isClaudeSession = options?.backend === "claude";
   const nowMs = options?.nowMs ?? Date.now();
   // 仅 Claude 维护会话级最新清单，挂在最后一个真实轮次尾部；旧轮次 plan 保留在数据中不重复渲染。
+  // 用户要求（2026-12-23）：引导受理后追加的虚拟确认轮次（remote-confirmed-turn:*）不顶替真实轮次，
+  // 保持正在执行的上一轮仍为最后一个真实轮次（running 不被误判为 false）。
   let lastRealTurnIndex = turnList.length - 1;
   for (let i = turnList.length - 1; i >= 0; i -= 1) {
     const candidate = turnList[i];
-    if (candidate && candidate.pendingUserMessageAdmission !== true) {
+    if (candidate && candidate.pendingUserMessageAdmission !== true && !isVirtualSentTurn(candidate)) {
       lastRealTurnIndex = i;
       break;
     }
@@ -3914,6 +3918,7 @@ export interface ProjectQueuedMessagesOptions {
   readonly threadId?: string | null;
   readonly activeReceipt?: QueueReceiptProjectionInput | null;
   readonly queuedActionBusyKeys?: ReadonlySet<string> | readonly string[] | null;
+  readonly confirmedMessages?: readonly ConfirmedMessageRecord[];
 }
 
 // 用户要求排队消息中的引用与编辑框、已发送消息保持一致的标签显示效果：
@@ -4005,8 +4010,13 @@ export function projectQueuedMessages(list: readonly ThreadQueueMessage[] | unde
   const receiptMessageId = readNonEmptyString(activeReceipt?.messageId) ?? readNonEmptyString(activeReceipt?.payload?.messageId);
   const receiptStateRaw = readNonEmptyString(activeReceipt?.receiptState) ?? readNonEmptyString(activeReceipt?.state) ?? "";
   const isQueueWriteAction = receiptAction === "steerQueued" || receiptAction === "pauseQueued" || receiptAction === "resumeQueued";
+  const confirmedMessages = options.confirmedMessages;
+  // 用户要求（2026-12-23）：对齐旧界面 queue.js（6072e9be6）与 product-behavior.md，
+  // Claude 引导取得受理证据（accepted）且已进入已确认展示池后立即移除排队行，不再等到 CLI 真正读到；
+  // 仅隐藏已确认展示的 accepted 行，未受理（queued/paused/待确认）或无已确认记录时保持展示。
+  const visibleList = confirmedMessages?.length ? (list ?? []).filter(msg => !isQueueMessageInTranscript(confirmedMessages, threadId, msg)) : (list ?? []);
 
-  return (list ?? []).map((msg, idx) => {
+  return visibleList.map((msg, idx) => {
     const rec = msg as Record<string, unknown>;
     const itemId = msg.id || `queued-${idx}`;
     const rawAttachments: ComposerAttachmentRef[] = [];

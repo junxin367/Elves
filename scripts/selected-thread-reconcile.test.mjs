@@ -735,6 +735,8 @@ test("LP-0645：拖拽期间队列变更取消拖拽并提示、nativeForm 表�
       true,
       "confirmQueuedSteerDisplay 须经 confirmSendDisplay 确认展示缓存",
     );
+    const confirmedInPool = receiptStore.getState().owners.main?.confirmedMessages?.find(r => r.clientMessageId === "cid-sd");
+    assert.ok(confirmedInPool?.item, "confirmQueuedSteerDisplay 须在已确认展示池保留完整 item");
   } finally {
     sentDisplay.clearSentMessageDisplays("t-sd");
     coreState.setSession(prevSession);
@@ -3745,5 +3747,272 @@ test("[LP-0057][b7] 跨刷新旧待确认 editQueued 回执恢复：启动恢复
     queueStateMod.queuedEditChecks.delete(editId);
     sessionStoreMod.useSessionStore.setState(prevSessState);
     coreStateMod.setSession(prevSession);
+  }
+});
+
+test("Claude 引导受理回归：排队行立即隐藏、快照恢复（含纯图/禁空行/禁压缩）、虚拟轮次保活、去重、重排排除 accepted、编辑复ID 与主/侧/AGY/Codex 隔离", async () => {
+  const vp = await importWorkspaceModule("apps/elves-workspace/src/workspace/workspaceViewProjectors.ts");
+  const sentDisplay = await importWorkspaceModule("apps/elves-workspace/src/protocol/queue/sent-display.ts");
+  const coreState = await importWorkspaceModule("apps/elves-workspace/src/protocol/core/state.ts");
+  const { createReceiptStore, sideReceiptOwnerKey } = await importWorkspaceModule("apps/elves-workspace/src/stores/index.ts");
+  const prevSession = coreState.session;
+  coreState.setSession({ device: { id: "dev-claude-guide" } });
+
+  try {
+    const receiptStore = createReceiptStore();
+    const threadId = "claude-guide-t1";
+    const sideOwner = sideReceiptOwnerKey(threadId);
+    const runningTurn = {
+      id: "claude-turn-1",
+      status: "inProgress",
+      _nativeUserId: "u1",
+      items: [
+        { id: "u1", type: "userMessage", clientId: "web-first", content: [{ type: "text", text: "检查编译状态" }] },
+        { id: "r1", type: "reasoning", summary: [], content: [], status: "inProgress" },
+        { id: "c1", type: "commandExecution", command: "sleep 50", status: "inProgress" },
+      ],
+    };
+    const acceptedTextRow = {
+      id: "m-acc-1",
+      clientUserMessageId: "cid-acc-1",
+      text: "补充说明",
+      content: [{ type: "text", text: "补充说明" }],
+      remoteQueueSource: "native",
+      remoteDeliveryState: "accepted",
+      canSendNow: false,
+      submission: { status: "accepted" },
+    };
+    const acceptedPureImageRow = {
+      id: "m-acc-img",
+      clientUserMessageId: "cid-acc-img",
+      text: "",
+      content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: "iVBORw0KGgo=" } }],
+      remoteQueueSource: "native",
+      remoteDeliveryState: "accepted",
+      canSendNow: false,
+      submission: { status: "accepted" },
+    };
+    const acceptedEmptyRow = {
+      id: "m-acc-empty",
+      clientUserMessageId: "cid-acc-empty",
+      text: "",
+      content: [],
+      remoteDeliveryState: "accepted",
+      canSendNow: false,
+    };
+    const acceptedCompactRow = {
+      id: "m-acc-compact",
+      clientUserMessageId: "cid-acc-compact",
+      action: "compact",
+      text: "压缩上下文",
+      remoteDeliveryState: "accepted",
+      canSendNow: false,
+    };
+    const queuedRow = { id: "m-q-1", clientUserMessageId: "cid-q-1", text: "普通排队消息", remoteDeliveryState: "queued" };
+    const pausedRow = { id: "m-q-2", clientUserMessageId: "cid-q-2", text: "暂停消息", manualPaused: true };
+    const unknownRow = { id: "m-q-3", clientUserMessageId: "cid-q-3", text: "待确认消息", submission: { status: "outcome-unknown" } };
+    const allRows = [acceptedTextRow, acceptedPureImageRow, acceptedEmptyRow, acceptedCompactRow, queuedRow, pausedRow, unknownRow];
+
+    // 1) 无已确认记录时，projectQueuedMessages 保持原契约不隐藏 accepted 行
+    assert.deepEqual(
+      vp.projectQueuedMessages([acceptedTextRow, queuedRow], { threadId }).map(r => r.id),
+      ["m-acc-1", "m-q-1"],
+      "无已确认记录时不得隐藏 accepted 行",
+    );
+
+    // 2) 刷新或另一端打开：recordAcceptedQueueMessages 幂等登记有内容的非 compact accepted 行（含纯图片），忽略其余状态
+    const changedFirst = receiptStore.getState().recordAcceptedQueueMessages("main", threadId, allRows, 1);
+    assert.equal(changedFirst, true, "首次登记快照中的 accepted 行应返回 true");
+    const changedSecond = receiptStore.getState().recordAcceptedQueueMessages("main", threadId, allRows, 1);
+    assert.equal(changedSecond, false, "重复登记相同快照必须幂等返回 false");
+    const mainConfirmed = receiptStore.getState().owners.main?.confirmedMessages ?? [];
+    assert.deepEqual(
+      mainConfirmed.map(r => r.clientMessageId),
+      ["cid-acc-1", "cid-acc-img"],
+      "只登记有可展示内容的非 compact accepted 行，跳过空行、compact、queued、paused、unknown",
+    );
+    assert.equal(mainConfirmed[1].item?.remoteImages?.[0]?.url, "data:image/png;base64,iVBORw0KGgo=", "纯 base64 图片 accepted 行须生成可预览图地址");
+
+    // 3) 主/侧按 ownerKey 隔离：只登记 main 时 side 不受影响，side 独立登记后各自生效
+    assert.equal(
+      vp.projectQueuedMessages([acceptedTextRow], { threadId, confirmedMessages: receiptStore.getState().owners[sideOwner]?.confirmedMessages }).length,
+      1,
+      "主会话登记不得串改侧边会话已确认池",
+    );
+    assert.equal(receiptStore.getState().recordAcceptedQueueMessages(sideOwner, threadId, [acceptedTextRow, queuedRow], 1), true);
+    assert.deepEqual(
+      vp
+        .projectQueuedMessages([acceptedTextRow, queuedRow], {
+          threadId,
+          confirmedMessages: receiptStore.getState().owners[sideOwner]?.confirmedMessages,
+        })
+        .map(r => r.id),
+      ["m-q-1"],
+      "侧边会话登记后应立即隐藏 accepted 行并保留 queued 行",
+    );
+
+    // 4) 主会话排队区隐藏已确认的 accepted 行；空 accepted、compact、queued、paused、unknown 均保留
+    assert.deepEqual(
+      vp.projectQueuedMessages(allRows, { threadId, confirmedMessages: mainConfirmed }).map(r => r.id),
+      ["m-acc-empty", "m-acc-compact", "m-q-1", "m-q-2", "m-q-3"],
+      "已登记正文的 accepted 行立即隐藏，空行/compact 与未受理行保持可见",
+    );
+
+    // 5) 正文投影：虚拟轮次追加在底部展示两条引导消息（含纯图缩略图），且上一轮运行态不被误判为已结束
+    const projectedBeforeAbsorb = vp.projectTurnsToTranscript([runningTurn], {
+      backend: "claude",
+      threadId,
+      threadRunning: true,
+      nowMs: 1000,
+      confirmedMessages: mainConfirmed,
+    });
+    const activityBefore = projectedBeforeAbsorb.find(i => i.role === "activity");
+    assert.equal(activityBefore?.activityRunning, true, "虚拟确认轮次不得把正在执行的上一轮误判为 running=false");
+    const textGuideBubblesBefore = projectedBeforeAbsorb.filter(i => i.role === "user" && i.text === "补充说明");
+    assert.equal(textGuideBubblesBefore.length, 1, "吸收前正文应展示 1 条引导文本消息");
+    const imgGuideBubble = projectedBeforeAbsorb.find(i => i.role === "user" && i.clientId === "cid-acc-img");
+    assert.equal(imgGuideBubble?.media?.[0]?.url, "data:image/png;base64,iVBORw0KGgo=", "纯图片引导在正文应渲染缩略图而非空气泡");
+
+    // 6) CLI 吸收后原生 userMessage 到达：正文接替去重，始终只有 1 条
+    const absorbedTurn = {
+      ...runningTurn,
+      items: [...runningTurn.items, { id: "native-guide-1", type: "userMessage", clientId: "cid-acc-1", content: [{ type: "text", text: "补充说明" }] }],
+    };
+    const projectedAfterAbsorb = vp.projectTurnsToTranscript([absorbedTurn], {
+      backend: "claude",
+      threadId,
+      threadRunning: true,
+      nowMs: 2000,
+      confirmedMessages: mainConfirmed,
+    });
+    assert.equal(projectedAfterAbsorb.filter(i => i.role === "user" && i.text === "补充说明").length, 1, "原生引导消息到达后正文应精确去重为 1 条");
+
+    // 7) 排队消息带图片/文件/引用/技能，且编辑沿用原 ID 后点击引导：保留当前编辑后的完整内容 + 隐藏 accepted 后剩余排队可正常重排
+    const reorderBodies = [];
+    const richEditMsg = {
+      id: "m-edit-1",
+      clientUserMessageId: "cid-edit-1",
+      prompt: "改后的新引导",
+      context: {
+        imageAttachments: [{ name: "shot.png", dataUrl: "data:image/png;base64,AAAA" }],
+        fileAttachments: [{ kind: "file", name: "a.ts", path: "src/a.ts" }],
+        skills: [{ name: "fai-ops", path: "/skills/fai-ops/SKILL.md" }],
+        quotes: [{ id: "q1", kind: "message", text: "引用片段", placement: "top" }],
+      },
+    };
+    const fx = await createQueueApprovalFixture({
+      queuedMessages: [
+        {
+          id: "m-acc-1",
+          clientUserMessageId: "cid-acc-1",
+          text: "已受理旧行",
+          remoteDeliveryState: "accepted",
+          canSendNow: false,
+        },
+        richEditMsg,
+        { id: "m-stay-2", clientUserMessageId: "cid-stay-2", prompt: "排在后面的消息" },
+      ],
+      requestJson: async (reqPath, body) => {
+        if (reqPath === "/api/action/reorderQueued") {
+          reorderBodies.push(body);
+          return {
+            state: "completed",
+            result: {
+              ok: true,
+              queueEpoch: "ep-1",
+              queueRevision: 2,
+              queuedMessages: [
+                { id: "m-acc-1", clientUserMessageId: "cid-acc-1", text: "已受理旧行", remoteDeliveryState: "accepted" },
+                { id: "m-stay-2", clientUserMessageId: "cid-stay-2", prompt: "排在后面的消息" },
+                richEditMsg,
+              ],
+            },
+          };
+        }
+        if (reqPath === "/api/action/steerQueued") {
+          return {
+            state: "completed",
+            result: {
+              ok: true,
+              threadId: "t-q",
+              messageId: body.messageId,
+              clientUserMessageId: body.messageId === "m-agy-1" ? "cid-agy-1" : "cid-edit-1",
+              deliveryState: "accepted",
+              queueEpoch: "ep-1",
+              queueRevision: body.messageId === "m-agy-1" ? 5 : 3,
+              pendingSteering: body.messageId === "m-agy-1" ? true : undefined,
+              queuedMessages: [
+                {
+                  id: "m-edit-1",
+                  clientUserMessageId: "cid-edit-1",
+                  text: "改后的新引导",
+                  remoteDeliveryState: "accepted",
+                  canSendNow: false,
+                },
+                { id: "m-stay-2", clientUserMessageId: "cid-stay-2", prompt: "排在后面的消息" },
+              ],
+            },
+          };
+        }
+        return { state: "completed", result: { ok: true } };
+      },
+    });
+    try {
+      // 存在隐藏的 accepted 行时，只传其余待发项 ID 进行拖动排序必须成功，不被本地基线误拒
+      const reorderOutcome = await fx.approval.reorderQueuedMessages("main", "t-q", ["m-edit-1", "m-stay-2"], ["m-stay-2", "m-edit-1"]);
+      assert.equal(reorderOutcome.status, "completed", "存在已隐藏 accepted 行时重排剩余待发项必须成功");
+      assert.deepEqual(reorderBodies[0], {
+        threadId: "t-q",
+        expectedMessageIds: ["m-edit-1", "m-stay-2"],
+        messageIds: ["m-stay-2", "m-edit-1"],
+      });
+
+      // 模拟编辑前曾缓存旧内容但沿用同一 clientUserMessageId
+      sentDisplay.clearSentMessageDisplays("t-q");
+      sentDisplay.rememberSendDisplay({ threadId: "t-q", clientUserMessageId: "cid-edit-1", prompt: "改之前的旧文字" });
+      const steerOutcome = await fx.approval.steerQueuedMessage("main", "t-q", "m-edit-1");
+      assert.equal(steerOutcome.status, "completed");
+      const confirmed = fx.receiptStore.getState().owners.main?.confirmedMessages?.find(r => r.clientMessageId === "cid-edit-1");
+      assert.equal(confirmed?.text, "改后的新引导", "编辑后沿用原 ID 的引导必须展示改后的文字");
+      assert.equal(confirmed?.item?.remoteImages?.[0]?.url, "data:image/png;base64,AAAA", "本端引导须在正文保留图片附件");
+      assert.equal(
+        confirmed?.item?.content?.some(p => p.type === "mention" && p.path === "src/a.ts"),
+        true,
+        "本端引导须保留文件附件节点",
+      );
+      assert.equal(
+        confirmed?.item?.content?.some(p => p.type === "skill" && p.name === "fai-ops"),
+        true,
+        "本端引导须保留技能节点",
+      );
+      assert.equal(confirmed?.item?.quotedReferences?.length, 1, "本端引导须保留引用片段");
+
+      // 受理后的排队行在 projectQueuedMessages 中被立即隐藏，仅剩 m-stay-2
+      const liveAfterSteer = fx.liveStore.getState().byThreadId["t-q"]?.queue.messages ?? [];
+      assert.deepEqual(
+        vp
+          .projectQueuedMessages(liveAfterSteer, { threadId: "t-q", confirmedMessages: fx.receiptStore.getState().owners.main?.confirmedMessages })
+          .map(r => r.id),
+        ["m-stay-2"],
+        "引导受理后队列快照里的 accepted 行应立即隐藏，其余排队项不受影响",
+      );
+
+      // 8) Antigravity pendingSteering 透传不变 & Codex 普通队列行为不变
+      fx.liveStore.getState().ingestQueueSnapshot("t-q", {
+        queuedMessages: [{ id: "m-agy-1", clientUserMessageId: "cid-agy-1", prompt: "AGY 运行中引导" }],
+        queueEpoch: "ep-1",
+        queueRevision: 4,
+        authoritative: true,
+      });
+      const agySteer = await fx.approval.steerQueuedMessage("main", "t-q", "m-agy-1");
+      assert.equal(agySteer.status, "completed");
+      const agyConfirmed = fx.receiptStore.getState().owners.main?.confirmedMessages?.find(r => r.clientMessageId === "cid-agy-1");
+      assert.equal(agyConfirmed?.item?.pendingSteering, true, "Antigravity pendingSteering 标记必须透传不变");
+    } finally {
+      sentDisplay.clearSentMessageDisplays("t-q");
+      fx.cleanup();
+    }
+  } finally {
+    coreState.setSession(prevSession);
   }
 });

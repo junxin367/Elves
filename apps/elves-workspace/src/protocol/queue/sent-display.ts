@@ -72,6 +72,77 @@ export function sentMessageDisplayFor(item?: any, id: any = readMainSessionState
     ) || null
   );
 }
+// 发送载荷转已确认的正文条目：直发、引导、编辑回执与队列受理证据共用；是否送达由调用方判断。
+export function confirmedInputItem(payload?: any): any {
+  // 用户要求历史消息编辑确认后原位展示已发送内容：若原消息带图片/文件/视频等非文本内容，
+  // 在原生 userMessage 到达前随成功投影一并保留，避免确认瞬间附件闪烁消失。
+  const preservedContent: any = Array.isArray(payload.preservedContent) ? payload.preservedContent : [];
+  const fileAttachments: any = Array.isArray(payload.fileAttachments) && payload.fileAttachments.length ? payload.fileAttachments : null;
+  const remoteImages: any = Array.isArray(payload.remoteImages) && payload.remoteImages.length ? payload.remoteImages : null;
+  const remoteVideos: any = Array.isArray(payload.remoteVideos) && payload.remoteVideos.length ? payload.remoteVideos : null;
+  const quotedReferences: any =
+    Array.isArray(payload.quotes) && payload.quotes.length ? payload.quotes.map((entry: any) => normalizeQuoteInput(entry)).filter(Boolean) : null;
+  return {
+    id: `remote-confirmed-input:${payload.clientUserMessageId}`,
+    type: "userMessage",
+    clientId: payload.clientUserMessageId,
+    // 成功回执可展示正文，但该投影仍不能作为原生回执核对或已发送消息编辑的依据。
+    remotePendingInput: true,
+    remoteConfirmedInput: true,
+    remoteDirectSend: true,
+    ...(quotedReferences?.length ? { quotedReferences, quotePromptText: payload.prompt || "" } : {}),
+    content: [
+      ...(payload.prompt ? [{ type: "text", text: payload.prompt }] : []),
+      ...preservedContent,
+      // 用户要求可只发送本机文件/文件夹；成功回执到原生正文补齐前也应保留独立附件节点。
+      ...(payload.files || []).map((file: any) => ({
+        type: "mention",
+        kind: file.kind,
+        name: file.name,
+        path: file.path || file.name,
+      })),
+      ...(payload.images || []).map((image: any) => ({
+        type: "image",
+        url: image.staged ? stagedImageUrl(image) : (image.dataUrl ?? image.url ?? image.src),
+      })),
+      ...(payload.skills || []).map((skill: any) => ({ type: "skill", name: skill.name, path: skill.path })),
+    ],
+    ...(fileAttachments ? { fileAttachments } : {}),
+    ...(remoteImages ? { remoteImages } : {}),
+    ...(remoteVideos ? { remoteVideos } : {}),
+  };
+}
+// 排队消息转发送载荷：点击引导、引导回执恢复与队列快照接替共用同一份取值规则。
+export function queuedMessageSendPayload(message?: any, threadId?: any): any {
+  // Claude 已受理行没有 context，只带交给 CLI 的原生 content；把其中的内联图片换成可预览地址，避免只发图片的引导显示成空气泡。
+  const inlineImages: any = (Array.isArray(message?.content) ? message.content : [])
+    .filter((part: any) => part?.type === "image" && part.source?.type === "base64" && part.source.data)
+    .map((part: any) => ({ url: `data:${part.source.media_type || "image/png"};base64,${part.source.data}` }));
+  const images: any = message?.context?.imageAttachments?.length ? message.context.imageAttachments : message?.images?.length ? message.images : inlineImages;
+  const remoteImages: any = message?.remoteImages?.length
+    ? message.remoteImages
+    : images
+        .map((image: any) => {
+          const url: any = image?.staged ? stagedImageUrl(image) : (image?.dataUrl ?? image?.url ?? image?.src);
+          return url ? { ...image, url } : null;
+        })
+        .filter(Boolean);
+  return {
+    threadId,
+    clientUserMessageId: visibleQueueMessageKey(message) || message?.id,
+    prompt: queueMessageDisplayPrompt(message),
+    images,
+    remoteImages,
+    files: message?.context?.fileAttachments?.length ? message.context.fileAttachments : message?.files || [],
+    skills: message?.context?.skills?.length ? message.context.skills : message?.skills || [],
+    quotes: queueMessageQuotes(message),
+  };
+}
+// 排队消息的已确认正文条目；没有任何可展示内容时返回 null，调用方不得据此隐藏排队行。
+export function queuedMessageConfirmedItem(message?: any, threadId?: any): any {
+  const item: any = confirmedInputItem(queuedMessageSendPayload(message, threadId));
+  return item.content.length || item.quotedReferences?.length ? item : null;
+}
 export function confirmSendDisplay(payload?: any, result?: any, { steering = false, paneTurns = null, appendTail = false }: any = {}): any {
   const resultThreadId: any = result?.threadId ?? result?.conversationId;
   if (
@@ -117,48 +188,12 @@ export function confirmSendDisplay(payload?: any, result?: any, { steering = fal
   }
   record.turnId ||= result?.turnId || result?.result?.turnId || null;
   record.messageId ||= result?.messageId || null;
-  if (!record.item) {
-    // 用户要求历史消息编辑确认后原位展示已发送内容：若原消息带图片/文件/视频等非文本内容，
-    // 在原生 userMessage 到达前随成功投影一并保留，避免确认瞬间附件闪烁消失。
-    const preservedContent: any = Array.isArray(payload.preservedContent) ? payload.preservedContent : [];
-    const fileAttachments: any = Array.isArray(payload.fileAttachments) && payload.fileAttachments.length ? payload.fileAttachments : null;
-    const remoteImages: any = Array.isArray(payload.remoteImages) && payload.remoteImages.length ? payload.remoteImages : null;
-    const remoteVideos: any = Array.isArray(payload.remoteVideos) && payload.remoteVideos.length ? payload.remoteVideos : null;
-    const quotedReferences: any =
-      Array.isArray(payload.quotes) && payload.quotes.length ? payload.quotes.map((entry: any) => normalizeQuoteInput(entry)).filter(Boolean) : null;
-    record.item = {
-      id: `remote-confirmed-input:${record.clientId}`,
-      type: "userMessage",
-      clientId: record.clientId,
-      // 成功回执可展示正文，但该投影仍不能作为原生回执核对或已发送消息编辑的依据。
-      remotePendingInput: true,
-      remoteConfirmedInput: true,
-      remoteDirectSend: true,
-      // 若后端按双层引导模型返回待生效态（pendingSteering），临时投影同步带上该标记，
-      // 避免 HTTP 回执早于 SSE item/updated 到达时气泡先插在上方再跳到底部。
-      ...(result?.pendingSteering === true ? { pendingSteering: true } : {}),
-      ...(quotedReferences?.length ? { quotedReferences, quotePromptText: payload.prompt || "" } : {}),
-      content: [
-        ...(payload.prompt ? [{ type: "text", text: payload.prompt }] : []),
-        ...preservedContent,
-        // 用户要求可只发送本机文件/文件夹；成功回执到原生正文补齐前也应保留独立附件节点。
-        ...(payload.files || []).map((file: any) => ({
-          type: "mention",
-          kind: file.kind,
-          name: file.name,
-          path: file.path || file.name,
-        })),
-        ...(payload.images || []).map((image: any) => ({
-          type: "image",
-          url: image.staged ? stagedImageUrl(image) : (image.dataUrl ?? image.url ?? image.src),
-        })),
-        ...(payload.skills || []).map((skill: any) => ({ type: "skill", name: skill.name, path: skill.path })),
-      ],
-      ...(fileAttachments ? { fileAttachments } : {}),
-      ...(remoteImages ? { remoteImages } : {}),
-      ...(remoteVideos ? { remoteVideos } : {}),
-    };
-  }
+  record.item ||= {
+    ...confirmedInputItem(payload),
+    // 若后端按双层引导模型返回待生效态（pendingSteering），临时投影同步带上该标记，
+    // 避免 HTTP 回执早于 SSE item/updated 到达时气泡先插在上方再跳到底部。
+    ...(result?.pendingSteering === true ? { pendingSteering: true } : {}),
+  };
   return changed;
 }
 export function confirmedSendDisplayFor(message?: any, id: any = readMainSessionState().selectedId): any {
@@ -169,19 +204,7 @@ export function reconcileSentMessageDisplays(id?: any, messages?: any): any {
   if (!Array.isArray(messages)) return false;
   let changed: any = false;
   for (const message of messages) {
-    const quotes: any = queueMessageQuotes(message);
-    const prompt: any = queueMessageDisplayPrompt(message);
-    const record: any =
-      sentMessageDisplayFor(message, id) ||
-      rememberSendDisplay({
-        threadId: id,
-        clientUserMessageId: visibleQueueMessageKey(message) || message.id,
-        prompt,
-        images: message.context?.imageAttachments || message.images || [],
-        files: message.context?.fileAttachments || message.files || [],
-        skills: message.context?.skills || message.skills || [],
-        quotes,
-      });
+    const record: any = sentMessageDisplayFor(message, id) || rememberSendDisplay(queuedMessageSendPayload(message, id));
     if (record && message.remoteDeliveryState === "accepted")
       changed =
         confirmSendDisplay(record.payload, {

@@ -76,6 +76,11 @@ async function startMockHarnessServer() {
     revokedLeases: [],
     activeLeases: new Map(),
     pendingRequests: [],
+    queuedByThread: {},
+    queueRevision: 1,
+    sideThreadsByParent: {},
+    serviceSideThreads: false,
+    steerCalls: [],
     threads: {
       "th-e2e-1": {
         id: "th-e2e-1",
@@ -211,7 +216,9 @@ async function startMockHarnessServer() {
             requests: state.pendingRequests.filter(r => r.threadId === tid),
             requestsEpoch: "e2e-req-1",
             requestsRevision: state.pendingRequests.length,
-            queuedMessages: [],
+            queuedMessages: state.queuedByThread[tid] || [],
+            queueEpoch: "q-1",
+            queueRevision: state.queueRevision,
           },
         },
       };
@@ -222,10 +229,25 @@ async function startMockHarnessServer() {
       return { status: 200, data: { threadId: tid, data: turns, nextCursor: null, totalTurns: turns.length } };
     }
     if (pathname === "/api/read/queue") {
-      return { status: 200, data: { queuedMessages: [], queuedEdits: [], queueEpoch: "q-1", queueRevision: 0 } };
+      const tid = String(body.threadId || "th-e2e-1");
+      const queuedMessages = state.queuedByThread[tid] || [];
+      return { status: 200, data: { threadId: tid, queuedMessages, queuedEdits: [], queueEpoch: "q-1", queueRevision: state.queueRevision } };
     }
     if (pathname === "/api/read/relatedThreads") {
-      return { status: 200, data: { subagents: [], completedSubagents: [], sideThreads: [], subagentsComplete: true, sideThreadsComplete: true } };
+      const tid = String(body.threadId || "th-e2e-1");
+      return {
+        status: 200,
+        data: {
+          ok: true,
+          threadId: tid,
+          subagents: [],
+          completedSubagents: [],
+          completedSubagentCount: 0,
+          sideThreads: state.sideThreadsByParent[tid] || [],
+          subagentsComplete: true,
+          sideThreadsComplete: true,
+        },
+      };
     }
     if (pathname === "/api/read/backgroundTasks" || pathname === "/api/read/backgroundTaskRecords") {
       return { status: 200, data: { tasks: [], records: [] } };
@@ -442,6 +464,7 @@ async function startMockHarnessServer() {
             workspaceHtmlPreview: isDesktop,
             workspaceChangesLive: true,
             workspaceOpenIn: isDesktop,
+            ...(state.serviceSideThreads ? { serviceSideThreads: true, queueSendNow: true } : {}),
           },
         });
         return;
@@ -612,6 +635,42 @@ async function startMockHarnessServer() {
         state.pendingRequests = state.pendingRequests.filter(r => r.id !== body.requestId);
         sendJson(200, { requestId: receiptId, state: "completed", result: { ok: true } });
         pushEvent({ method: "serverRequest/resolved", params: { threadId: body.threadId || "th-e2e-1", requestId: body.requestId } });
+        return;
+      }
+
+      if (pathname === "/api/action/steerQueued" && method === "POST") {
+        const receiptId = String(req.headers["idempotency-key"] || `steer-${Date.now()}`);
+        const tid = String(body.threadId || "th-e2e-2");
+        const messageId = String(body.messageId || "");
+        state.steerCalls.push({ receiptId, threadId: tid, messageId });
+        const list = (state.queuedByThread[tid] || []).map(item =>
+          item.id === messageId
+            ? {
+                ...item,
+                remoteQueueSource: "native",
+                remoteDeliveryState: "accepted",
+                canSendNow: false,
+                submission: { status: "accepted" },
+              }
+            : item,
+        );
+        state.queuedByThread[tid] = list;
+        state.queueRevision += 1;
+        const target = list.find(item => item.id === messageId);
+        sendJson(200, {
+          requestId: receiptId,
+          state: "completed",
+          result: {
+            ok: true,
+            threadId: tid,
+            messageId,
+            clientUserMessageId: target?.clientUserMessageId || messageId,
+            deliveryState: "accepted",
+            queueEpoch: "q-1",
+            queueRevision: state.queueRevision,
+            queuedMessages: list,
+          },
+        });
         return;
       }
 
@@ -2180,6 +2239,270 @@ test("Wave 4B 真实 Chromium 整壳 E2E：桌面直连、远程登录隔离、�
         await previewCtx.close();
       }
     });
+  } finally {
+    await browser.close();
+    await mock.close();
+  }
+});
+
+// -----------------------------------------------------------------------------
+// 独立真实 Chromium 验收：Claude 引导受理后主/侧会话立即移除排队行、正文保活不重复与刷新恢复（2026-12-23）
+// -----------------------------------------------------------------------------
+test("Claude 引导受理：主会话点击引导与吸收去重、刷新快照恢复、侧边会话独立同步（真实 Chromium 渲染）", async t => {
+  const executable = await findHeadlessBrowserExecutable();
+  if (!executable) {
+    t.skip("本机未检测到可用无头 Chromium/Edge，跳过整壳 E2E 验证");
+    return;
+  }
+
+  const mock = await startMockHarnessServer();
+  const browser = await launchHeadlessBrowserProcess({
+    executablePath: executable,
+    prefix: "elves-claude-steer-e2e-",
+  });
+
+  try {
+    mock.state.mode = "desktop";
+    mock.state.authenticated = true;
+    mock.state.serviceSideThreads = true;
+
+    const mainTid = "th-e2e-2";
+    const parentForSideTid = "th-e2e-1";
+    const sideTid = "th-e2e-claude-side";
+
+    const makeRunningClaudeTurn = (turnId, promptText) => ({
+      id: turnId,
+      status: "inProgress",
+      _nativeUserId: `${turnId}-u1`,
+      items: [
+        { id: `${turnId}-u1`, type: "userMessage", clientId: `${turnId}-cid-0`, content: [{ type: "text", text: promptText }] },
+        { id: `${turnId}-r1`, type: "reasoning", summary: [], content: [], status: "inProgress" },
+        { id: `${turnId}-c1`, type: "commandExecution", command: "sleep 50", status: "inProgress" },
+      ],
+    });
+
+    mock.state.threads[mainTid] = {
+      ...mock.state.threads[mainTid],
+      status: { type: "active" },
+      capabilities: { remoteQueue: true, queueSendNow: true, queue: true, sideThreads: true },
+    };
+    mock.state.historyByThread[mainTid] = [makeRunningClaudeTurn("claude-main-turn-1", "请检查主会话构建")];
+    mock.state.queuedByThread[mainTid] = [
+      { id: "mq-guide-1", clientUserMessageId: "cid-main-guide-1", text: "主会话立即引导", content: [{ type: "text", text: "主会话立即引导" }] },
+      { id: "mq-stay-2", clientUserMessageId: "cid-main-stay-2", text: "主会话后续排队", content: [{ type: "text", text: "主会话后续排队" }] },
+    ];
+    mock.state.threads[sideTid] = {
+      id: sideTid,
+      nativeId: "claude-side-native",
+      title: "侧边排查会话",
+      backend: "claude",
+      instanceId: "claude:local",
+      projectId: "elves-project-e2e-beta",
+      cwd: "E:/code/elves-beta",
+      updatedAt: Math.floor(Date.now() / 1000) - 5,
+      status: { type: "active" },
+      capabilities: { remoteQueue: true, queueSendNow: true, queue: true },
+    };
+    mock.state.historyByThread[sideTid] = [makeRunningClaudeTurn("claude-side-turn-1", "请检查侧边日志")];
+    mock.state.queuedByThread[sideTid] = [
+      {
+        id: "sq-acc-1",
+        clientUserMessageId: "cid-side-acc-1",
+        text: "侧边已受理引导",
+        content: [{ type: "text", text: "侧边已受理引导" }],
+        remoteQueueSource: "native",
+        remoteDeliveryState: "accepted",
+        canSendNow: false,
+        submission: { status: "accepted" },
+      },
+      { id: "sq-guide-2", clientUserMessageId: "cid-side-guide-2", text: "侧边再次引导", content: [{ type: "text", text: "侧边再次引导" }] },
+      { id: "sq-stay-3", clientUserMessageId: "cid-side-stay-3", text: "侧边普通排队", content: [{ type: "text", text: "侧边普通排队" }] },
+    ];
+    mock.state.sideThreadsByParent[parentForSideTid] = [
+      { id: sideTid, threadId: sideTid, title: "侧边排查会话", backend: "claude", status: { type: "active" }, ephemeral: false },
+    ];
+
+    // 1) 主会话点击「引导」→ 排队行立即移除、正文显示 1 条、运行中活动组保活、吸收后仍为 1 条；
+    //    并在同一页面打开侧边会话验证：快照 accepted 行自动隐藏 + 点击引导立即隐藏 + 吸收去重 + 运行态保活
+    const ctx1 = await openTrackedPage(browser, { injectDesktop: true, viewport: { width: 1366, height: 820 } });
+    try {
+      await ctx1.cdp.navigateAndWaitLoad(`${mock.baseUrl}/#thread=${encodeURIComponent(mainTid)}`);
+      await waitFor(ctx1.cdp, `document.querySelectorAll('[data-pane-kind="main"] [data-role="queued-message-row"]').length === 2`, {
+        label: "主会话初始两条排队消息渲染完成",
+      });
+      await ctx1.cdp.clickSelector('[data-pane-kind="main"] [data-role="queued-message-row"] [data-role="queued-steer-btn"]');
+      const afterSteer = await waitFor(
+        ctx1.cdp,
+        `(() => {
+          const main = document.querySelector('[data-pane-kind="main"]');
+          if (!main) return null;
+          const rows = [...main.querySelectorAll('[data-role="queued-message-row"]')].map(el => (el.textContent || "").trim());
+          const bubbles = [...main.querySelectorAll('.user-bubble')].filter(el => (el.textContent || "").includes("主会话立即引导"));
+          const runningGroups = main.querySelectorAll('details.activity-group[data-running="true"]').length;
+          if (rows.length !== 1 || bubbles.length !== 1) return null;
+          return { rows, bubbleCount: bubbles.length, runningGroups, hasSentBtn: rows.some(t => t.includes("已发送")) };
+        })()`,
+        { label: "主会话点击引导后排队行立即隐藏且正文出现" },
+      );
+      assert.equal(afterSteer.rows.length, 1);
+      assert.match(afterSteer.rows[0], /主会话后续排队/);
+      assert.equal(afterSteer.hasSentBtn, false, "已受理的引导行不得继续以「已发送」留在排队区");
+      assert.ok(afterSteer.runningGroups >= 1, "引导受理后主会话正在执行的轮次必须保持 data-running=true");
+
+      // 模拟 CLI 吸收后原生消息到达 + 队列移除 accepted 行 → 正文严格只有 1 条
+      mock.state.queuedByThread[mainTid] = [mock.state.queuedByThread[mainTid][1]];
+      mock.state.historyByThread[mainTid] = [
+        {
+          ...mock.state.historyByThread[mainTid][0],
+          items: [
+            ...mock.state.historyByThread[mainTid][0].items,
+            { id: "native-main-guide-1", type: "userMessage", clientId: "cid-main-guide-1", content: [{ type: "text", text: "主会话立即引导" }] },
+          ],
+        },
+      ];
+      mock.pushEvent({
+        method: "item/completed",
+        params: {
+          threadId: mainTid,
+          turnId: "claude-main-turn-1",
+          item: { id: "native-main-guide-1", type: "userMessage", clientId: "cid-main-guide-1", content: [{ type: "text", text: "主会话立即引导" }] },
+        },
+      });
+      mock.state.queueRevision += 1;
+      mock.pushEvent({
+        method: "remote/queueUpdated",
+        params: { threadId: mainTid, queuedMessages: mock.state.queuedByThread[mainTid], queueEpoch: "q-1", queueRevision: mock.state.queueRevision },
+      });
+      await ctx1.cdp.eval(`new Promise(r => setTimeout(r, 200))`);
+      const afterAbsorbCount = await ctx1.cdp.eval(`(() => {
+        const main = document.querySelector('[data-pane-kind="main"]');
+        return [...(main?.querySelectorAll('.user-bubble') || [])].filter(el => (el.textContent || "").includes("主会话立即引导")).length;
+      })()`);
+      assert.equal(afterAbsorbCount, 1, "CLI 吸收前后主会话正文中的引导消息必须始终只有 1 条");
+
+      // 切到 Codex 主会话后打开 Claude 侧边会话 → 快照中的 accepted 行不进排队区、正文渲染 1 条、点击侧边引导后也立即移除排队行
+      await ctx1.cdp.navigateAndWaitLoad(`${mock.baseUrl}/#thread=${encodeURIComponent(parentForSideTid)}`);
+      await waitFor(
+        ctx1.cdp,
+        `Boolean(document.querySelector('#open-session-tools')) && (document.querySelector('[data-pane-kind="main"]')?.textContent || "").includes("请简要总结本次生产切流")`,
+        { label: "切至支持侧边会话的主会话" },
+      );
+      await ctx1.cdp.clickSelector("#open-session-tools");
+      await waitFor(ctx1.cdp, `Boolean(document.querySelector('[data-side-session-menu="true"] [data-menu-key="side:${sideTid}"]'))`, {
+        label: "侧边会话菜单项出现",
+      });
+      await ctx1.cdp.clickSelector(`[data-side-session-menu="true"] [data-menu-key="side:${sideTid}"]`);
+      const sideInitial = await waitFor(
+        ctx1.cdp,
+        `(() => {
+          const side = document.querySelector('[data-pane-kind="side"]');
+          if (!side) return null;
+          const rows = [...side.querySelectorAll('[data-role="queued-message-row"]')].map(el => (el.textContent || "").trim());
+          const bubbles = [...side.querySelectorAll('.user-bubble')].filter(el => (el.textContent || "").includes("侧边已受理引导"));
+          const runningGroups = side.querySelectorAll('details.activity-group[data-running="true"]').length;
+          if (rows.length !== 2 || bubbles.length !== 1) return null;
+          return { rows, bubbleCount: bubbles.length, runningGroups, hasSentBtn: rows.some(t => t.includes("已发送")) };
+        })()`,
+        { label: "侧边会话隐藏快照 accepted 行并展示正文" },
+      );
+      assert.equal(sideInitial.hasSentBtn, false, "侧边会话不得把快照里的 accepted 行以「已发送」留在排队区");
+      assert.match(sideInitial.rows[0], /侧边再次引导/);
+      assert.match(sideInitial.rows[1], /侧边普通排队/);
+      assert.ok(sideInitial.runningGroups >= 1, "侧边会话正在执行的轮次必须保持 data-running=true");
+
+      // 关闭桌面常驻会话菜单后再点击侧边会话「引导」→ 排队行立即减少为 1 条，正文出现第 2 条引导且吸收后去重为 1 条
+      await new Promise(r => setTimeout(r, 260));
+      await ctx1.cdp.clickSelector("#open-session-tools");
+      await waitFor(ctx1.cdp, `!document.querySelector('[data-side-session-menu-panel="true"]')`, {
+        label: "收起桌面会话菜单面板以露出侧边会话",
+      });
+      await ctx1.cdp.clickSelector('[data-pane-kind="side"] [data-role="queued-message-row"] [data-role="queued-steer-btn"]');
+      const sideAfterSteer = await waitFor(
+        ctx1.cdp,
+        `(() => {
+          const side = document.querySelector('[data-pane-kind="side"]');
+          if (!side) return null;
+          const rows = [...side.querySelectorAll('[data-role="queued-message-row"]')].map(el => (el.textContent || "").trim());
+          const bubbles = [...side.querySelectorAll('.user-bubble')].filter(el => (el.textContent || "").includes("侧边再次引导"));
+          const runningGroups = side.querySelectorAll('details.activity-group[data-running="true"]').length;
+          if (rows.length !== 1 || bubbles.length !== 1) return null;
+          return { rows, bubbleCount: bubbles.length, runningGroups };
+        })()`,
+        { label: "侧边会话点击引导后排队行立即隐藏且正文出现" },
+      );
+      assert.match(sideAfterSteer.rows[0], /侧边普通排队/);
+      assert.ok(sideAfterSteer.runningGroups >= 1, "侧边会话引导受理后运行态必须保持 data-running=true");
+
+      mock.state.queuedByThread[sideTid] = [mock.state.queuedByThread[sideTid][2]];
+      mock.state.historyByThread[sideTid] = [
+        {
+          ...mock.state.historyByThread[sideTid][0],
+          items: [
+            ...mock.state.historyByThread[sideTid][0].items,
+            { id: "native-side-guide-2", type: "userMessage", clientId: "cid-side-guide-2", content: [{ type: "text", text: "侧边再次引导" }] },
+          ],
+        },
+      ];
+      mock.pushEvent({
+        method: "item/completed",
+        params: {
+          threadId: sideTid,
+          turnId: "claude-side-turn-1",
+          item: { id: "native-side-guide-2", type: "userMessage", clientId: "cid-side-guide-2", content: [{ type: "text", text: "侧边再次引导" }] },
+        },
+      });
+      await ctx1.cdp.eval(`new Promise(r => setTimeout(r, 200))`);
+      const sideAfterAbsorb = await ctx1.cdp.eval(`(() => {
+        const side = document.querySelector('[data-pane-kind="side"]');
+        return [...(side?.querySelectorAll('.user-bubble') || [])].filter(el => (el.textContent || "").includes("侧边再次引导")).length;
+      })()`);
+      assert.equal(sideAfterAbsorb, 1, "CLI 吸收前后侧边会话正文中的引导消息必须始终只有 1 条");
+
+      ctx1.errors.assertZeroErrors("Claude 引导受理主/侧真实渲染");
+    } finally {
+      await ctx1.close();
+    }
+
+    // 2) 刷新页面 / 另一端新开会话：快照含未吸收 accepted 行 → 排队区不显示，正文直接可见且保活
+    mock.state.historyByThread[mainTid] = [makeRunningClaudeTurn("claude-main-turn-1", "请检查主会话构建")];
+    mock.state.queuedByThread[mainTid] = [
+      {
+        id: "mq-refresh-acc",
+        clientUserMessageId: "cid-refresh-acc",
+        text: "刷新恢复已受理引导",
+        content: [{ type: "text", text: "刷新恢复已受理引导" }],
+        remoteQueueSource: "native",
+        remoteDeliveryState: "accepted",
+        canSendNow: false,
+        submission: { status: "accepted" },
+      },
+      { id: "mq-refresh-q", clientUserMessageId: "cid-refresh-q", text: "刷新保留普通排队", content: [{ type: "text", text: "刷新保留普通排队" }] },
+    ];
+    mock.state.queueRevision += 1;
+    const ctx2 = await openTrackedPage(browser, { injectDesktop: true, viewport: { width: 1366, height: 820 } });
+    try {
+      await ctx2.cdp.navigateAndWaitLoad(`${mock.baseUrl}/#thread=${encodeURIComponent(mainTid)}`);
+      const refreshState = await waitFor(
+        ctx2.cdp,
+        `(() => {
+          const main = document.querySelector('[data-pane-kind="main"]');
+          if (!main) return null;
+          const rows = [...main.querySelectorAll('[data-role="queued-message-row"]')].map(el => (el.textContent || "").trim());
+          const bubbles = [...main.querySelectorAll('.user-bubble')].filter(el => (el.textContent || "").includes("刷新恢复已受理引导"));
+          const runningGroups = main.querySelectorAll('details.activity-group[data-running="true"]').length;
+          if (rows.length !== 1 || bubbles.length !== 1) return null;
+          return { rows, bubbleCount: bubbles.length, runningGroups, hasSentBtn: rows.some(t => t.includes("已发送")) };
+        })()`,
+        { label: "刷新或另一端打开主会话后同步隐藏 accepted 行并展示正文" },
+      );
+      assert.match(refreshState.rows[0], /刷新保留普通排队/);
+      assert.equal(refreshState.hasSentBtn, false);
+      assert.equal(refreshState.bubbleCount, 1);
+      assert.ok(refreshState.runningGroups >= 1, "刷新恢复后正在执行的轮次必须保持 data-running=true");
+      ctx2.errors.assertZeroErrors("Claude 引导受理刷新/跨端真实渲染");
+    } finally {
+      await ctx2.close();
+    }
   } finally {
     await browser.close();
     await mock.close();

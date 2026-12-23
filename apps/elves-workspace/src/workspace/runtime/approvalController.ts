@@ -11,11 +11,17 @@ import { getPendingHostHooks } from "../../protocol/conversation/pending";
 import { savePending } from "../../protocol/conversation/pending-store";
 import { receiptById, receiptForPayload } from "../../protocol/conversation/receipt-registry";
 import { goalEditBaseline, sameGoalEditBaseline, validGoalEditPayload } from "../../protocol/goal/state";
-import { confirmSendDisplay, finishSendDisplay, rememberSendDisplay } from "../../protocol/queue/sent-display";
+import {
+  confirmSendDisplay,
+  confirmedInputItem,
+  finishSendDisplay,
+  queuedMessageConfirmedItem,
+  queuedMessageSendPayload,
+  rememberSendDisplay,
+} from "../../protocol/queue/sent-display";
 import {
   editingQueuedMessage,
   queueMessageDisplayPrompt,
-  queueMessageQuotes,
   queuedEditActions,
   queuedEditById,
   queuedEditCheckVersion,
@@ -172,6 +178,7 @@ interface QueueSnapshotLike extends QueueSnapshotFields {
   readonly messageId?: string;
   readonly queueSyncPending?: boolean;
   readonly turnId?: string;
+  readonly pendingSteering?: boolean;
   readonly draft?: Readonly<Record<string, unknown>>;
   readonly queueInsertBeforeIds?: readonly string[] | null;
 }
@@ -1885,7 +1892,12 @@ class ApprovalControllerRuntime {
     if (sameStringOrder(expectedMessageIds, messageIds)) {
       return { status: "completed", receiptId: createIdempotencyKey(this.deps.transport), queuedMessages: currentMessages };
     }
-    const currentIds = currentMessages.map(m => m.id).filter((v): v is string => typeof v === "string" && v.length > 0);
+    // 用户要求（2026-12-23）：已受理（accepted）行已从排队区隐藏，且后端 reorder_visible_items 仅校验待发项；
+    // 本地顺序基线同步排除 accepted 行，避免隐藏已受理行后拖动其余排队消息被误拒。
+    const currentIds = currentMessages
+      .filter(m => m.remoteDeliveryState !== "accepted")
+      .map(m => m.id)
+      .filter((v): v is string => typeof v === "string" && v.length > 0);
     if (!sameStringOrder(currentIds, expectedMessageIds)) {
       return { status: "failed", receiptId: createIdempotencyKey(this.deps.transport), error: "队列已变化，请重新调整顺序" };
     }
@@ -2000,13 +2012,44 @@ class ApprovalControllerRuntime {
     snapshot?: QueueSnapshotLike | null,
     text?: string,
     compact = false,
+    item?: ThreadTurnItem | null,
   ) {
     const store = this.deps.receiptStore.getState();
     const { messageId, clientMessageId } = ids;
     // 按 6072e9be6 恢复（LP-0065 C2-0590）：旧位置 assets/harness/features/queue/queue.js:503
     // 排队压缩（action==="compact"）成功回执绝不伪造用户正文记录。
     if (!compact) {
-      store.recordConfirmedMessage(ownerKey, { clientMessageId, threadId, turnId: snapshot?.turnId ?? null, messageId, status: "confirmed", text }, authEpoch);
+      let resolvedText = text;
+      let resolvedItem = item ?? null;
+      if (!resolvedItem) {
+        const liveList = this.deps.liveStore.getState().byThreadId[threadId]?.queue.messages ?? [];
+        const snapshotList = Array.isArray(snapshot?.queuedMessages) ? snapshot.queuedMessages : [];
+        const matchedMsg =
+          liveList.find(m => m.id === messageId || m.clientUserMessageId === clientMessageId) ??
+          snapshotList.find(m => m.id === messageId || m.clientUserMessageId === clientMessageId);
+        if (matchedMsg) {
+          const derived = queuedMessageConfirmedItem(matchedMsg, threadId) as ThreadTurnItem | null;
+          if (derived) {
+            resolvedItem = snapshot?.pendingSteering === true ? ({ ...derived, pendingSteering: true } as ThreadTurnItem) : derived;
+          }
+          if (resolvedText === undefined) {
+            resolvedText = queueMessageDisplayPrompt(matchedMsg) || undefined;
+          }
+        }
+      }
+      store.recordConfirmedMessage(
+        ownerKey,
+        {
+          clientMessageId,
+          threadId,
+          turnId: snapshot?.turnId ?? null,
+          messageId,
+          status: "confirmed",
+          text: resolvedText,
+          ...(resolvedItem ? { item: resolvedItem } : {}),
+        },
+        authEpoch,
+      );
     }
     store.clearPending(ownerKey, clientMessageId);
     const fallback = (this.deps.liveStore.getState().byThreadId[threadId]?.queue.messages ?? []).filter(item => item.id !== messageId);
@@ -2063,12 +2106,12 @@ class ApprovalControllerRuntime {
     const deviceId = this.resolveDeviceId();
     const operationScope = this.resolveRecoveryScope();
     const isCurrent = () => !this.disposed && this.deps.receiptStore.getState().authEpoch === authEpoch;
-    const displayPrompt = targetMsg ? queueMessageDisplayPrompt(targetMsg) : "";
-    const msgRecord = targetMsg as Record<string, any> | undefined;
-    const images = msgRecord?.context?.imageAttachments || msgRecord?.images || [];
-    const files = msgRecord?.context?.fileAttachments || msgRecord?.files || [];
-    const skills = msgRecord?.context?.skills || msgRecord?.skills || [];
-    const quotes = targetMsg ? queueMessageQuotes(targetMsg) : [];
+    const steerPayload = targetMsg
+      ? queuedMessageSendPayload(targetMsg, id)
+      : { threadId: id, clientUserMessageId: clientMessageId, prompt: "", images: [], files: [], skills: [], quotes: [] };
+    const displayPrompt = typeof steerPayload.prompt === "string" ? steerPayload.prompt : "";
+    const images = Array.isArray(steerPayload.images) ? steerPayload.images : [];
+    const files = Array.isArray(steerPayload.files) ? steerPayload.files : [];
     // 用户要求桌面、网页、Android 引导均记录点击到正文/队列渲染，不再依赖仅 Android 保存的 remote.steer。（LP-0645 / LP-0052 / LP-0515 按 6072e9be6 恢复）
     const beginTiming = this.queueHooks.beginSendTiming ?? defaultBeginSendTiming;
     const resolvedViewRoot = this.queueHooks.getViewRoot?.(ownerKey, id) ?? resolvePaneViewRootFromDom(ownerKey, id);
@@ -2087,21 +2130,17 @@ class ApprovalControllerRuntime {
       messageId,
       clientUserMessageId: clientMessageId,
       promptChars: displayPrompt.length,
-      imageCount: Array.isArray(images) ? images.length : 0,
-      fileCount: Array.isArray(files) ? files.length : 0,
+      imageCount: images.length,
+      fileCount: files.length,
     });
-    const sendDisplay = !compact
-      ? rememberSendDisplay({
-          threadId: id,
-          clientUserMessageId: clientMessageId,
-          prompt: displayPrompt,
-          images,
-          files,
-          skills,
-          quotes,
-        })
-      : null;
-    if (sendDisplay) sendDisplay.messageId = messageId;
+    const sendDisplay = !compact ? rememberSendDisplay(steerPayload) : null;
+    if (sendDisplay) {
+      if (!sendDisplay.confirmed) {
+        sendDisplay.payload = steerPayload;
+        sendDisplay.item = null;
+      }
+      sendDisplay.messageId = messageId;
+    }
     this.inFlightQueueActions.add(lockKey);
     this.inFlightQueueReceiptIds.add(receiptId);
     this.steerMessageIds.set(receiptId, messageId);
@@ -2144,7 +2183,15 @@ class ApprovalControllerRuntime {
         }
         const text =
           displayPrompt || (typeof targetMsg?.text === "string" ? targetMsg.text : typeof targetMsg?.prompt === "string" ? targetMsg.prompt : undefined);
-        const queuedMessages = this.confirmSteerDelivery(ownerKey, id, { messageId, clientMessageId }, authEpoch, env.result, text, compact);
+        const rawConfirmedItem = !compact ? confirmedInputItem(steerPayload) : null;
+        const confirmedItem =
+          rawConfirmedItem && (rawConfirmedItem.content.length || rawConfirmedItem.quotedReferences?.length)
+            ? ({
+                ...rawConfirmedItem,
+                ...(env.result?.pendingSteering === true ? { pendingSteering: true } : {}),
+              } as ThreadTurnItem)
+            : null;
+        const queuedMessages = this.confirmSteerDelivery(ownerKey, id, { messageId, clientMessageId }, authEpoch, env.result, text, compact, confirmedItem);
         if (typeof this.queueHooks.onReloadThread === "function") {
           const reloadStartedAt = typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : this.deps.now();
           void Promise.resolve(this.queueHooks.onReloadThread(id))

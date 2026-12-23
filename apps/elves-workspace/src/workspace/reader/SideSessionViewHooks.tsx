@@ -495,3 +495,34 @@ export function useSideCompactionControls(params: {
   );
   return { sideCompaction, sideCompactionControl, sideCompactionHandlers };
 }
+
+/** 合并侧边会话待确认回执与失败发送恢复项，供 SideSessionView 统一交给停靠区渲染。 */
+export function useSideCombinedPendingReceipts(params: {
+  readonly composer: SideSessionViewProps["composer"];
+  readonly threadId: string;
+  readonly authScope: string;
+  readonly readOnly: boolean;
+  readonly sending: boolean;
+  readonly busy: boolean;
+  readonly pendingReceipts: readonly PendingReceiptItem[];
+  readonly currentDraft: ComposerDraftPayload;
+  readonly onApplyDraft: (nextDraft: ComposerDraftPayload) => void;
+  readonly onNotice?: (message: string, isError?: boolean) => void;
+}): readonly PendingReceiptItem[] {
+  const sideFailedRecoveryItems = useSideFailedRecoveries({
+    composer: params.composer,
+    threadId: params.threadId,
+    authScope: params.authScope,
+    readOnly: params.readOnly,
+    sending: params.sending,
+    busy: params.busy,
+    hasPending: params.pendingReceipts.length > 0,
+    currentDraft: params.currentDraft,
+    onApplyDraft: params.onApplyDraft,
+    onNotice: params.onNotice,
+  });
+  return useMemo(
+    () => (sideFailedRecoveryItems.length > 0 ? [...params.pendingReceipts, ...sideFailedRecoveryItems] : params.pendingReceipts),
+    [params.pendingReceipts, sideFailedRecoveryItems],
+  );
+}

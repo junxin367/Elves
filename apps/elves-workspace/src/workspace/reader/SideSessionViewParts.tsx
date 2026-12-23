@@ -915,6 +915,7 @@ export function notifySideQueueOutcome(
 export {
   buildSidePromptOptContext,
   useSideAuxiliaryControllers,
+  useSideCombinedPendingReceipts,
   useSideCompactionControls,
   useSideFailedRecoveries,
   useSidePromptOptimization,

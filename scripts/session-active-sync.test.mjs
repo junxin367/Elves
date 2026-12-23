@@ -1949,13 +1949,30 @@ test("[LP-0252] 目标控制 503(notSubmitted)/409 解除回执锁并通知原�
   assert.match(rootSrc, /onCancelGoal\s*:[\s\S]{0,360}changeGoalState\("delete"/);
 });
 
-// LP-0062 & LP-0067 尾项核对：WorkspaceRootApp 单行透传 activeReceipt 与 confirmedMessages
+// LP-0062 & LP-0067 尾项核对：WorkspaceRootApp 与 SideSessionView 透传 activeReceipt、confirmedMessages 与已受理队列同步
 test("[LP-0062 / LP-0067] WorkspaceRootApp 向 projectQueuedMessages 透传 activeReceipt，并向 projectTurnsToTranscript 统一透传 confirmedMessages 与 cwd", () => {
   const rootSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
   assert.match(
     rootSrc,
     /projectQueuedMessages\([\s\S]{0,240}activeReceipt\s*:\s*receiptOwner\?\.pending\s*\?\?\s*null/,
     "WorkspaceRootApp 必须向 projectQueuedMessages 透传 activeReceipt",
+  );
+  assert.match(
+    rootSrc,
+    /projectQueuedMessages\([\s\S]{0,300}confirmedMessages\s*:\s*receiptOwner\?\.confirmedMessages/,
+    "WorkspaceRootApp 必须向 projectQueuedMessages 透传 confirmedMessages 以隐藏已受理排队行",
+  );
+  assert.match(rootSrc, /useSyncAcceptedQueueMessages\(\s*OWNER\s*,/, "WorkspaceRootApp 必须调用 useSyncAcceptedQueueMessages 同步 live 队列中的已受理行");
+  const sideSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionView.tsx"), "utf8");
+  assert.match(
+    sideSrc,
+    /projectQueuedMessages\([\s\S]{0,260}confirmedMessages\s*:\s*receiptOwner\?\.confirmedMessages/,
+    "SideSessionView 必须向 projectQueuedMessages 透传 confirmedMessages 以隐藏侧边已受理排队行",
+  );
+  assert.match(
+    sideSrc,
+    /useSyncAcceptedQueueMessages\(\s*ownerKey\s*,/,
+    "SideSessionView 必须调用 useSyncAcceptedQueueMessages 同步侧边 live 队列中的已受理行",
   );
   const cacheSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/transcriptProjectionCache.ts"), "utf8");
   assert.match(

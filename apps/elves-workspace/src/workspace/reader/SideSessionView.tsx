@@ -4,6 +4,7 @@ import { isThreadSliceActive, sideReceiptOwnerKey, workspaceStores } from "../..
 import { selectThreadTokenUsageVersion } from "../../stores/threadLiveStore";
 import type { ContextWindowUsageInput } from "../conversation/composerFooterHelpers";
 import type { ConversationDockStageOptionalExtras } from "../conversation/ConversationDockStage";
+import { useSyncAcceptedQueueMessages } from "../conversation/useSyncAcceptedQueueMessages";
 import {
   type ApprovalDockMode,
   ConversationPane,
@@ -44,8 +45,8 @@ import {
   selectSideRecallableQueuedMessage,
   shouldAutoMarkSidePaneRead,
   useSideAuxiliaryControllers,
+  useSideCombinedPendingReceipts,
   useSideCompactionControls,
-  useSideFailedRecoveries,
   useSidePanePresenceAndFocus,
   useSidePromptOptimization,
   useSideSendingState,
@@ -509,7 +510,17 @@ function useSideSessionProjections(params: {
     () => projectSideTranscriptItems(threadSlice, sideConfirmed, { backend, threadId, cwd: threadCwd, threadRunning: isRunning }),
     [backend, isRunning, sideConfirmed, threadCwd, threadId, threadSlice],
   );
-  const queuedMessages = useMemo(() => projectQueuedMessages(threadSlice?.queue.messages), [threadSlice?.queue.messages]);
+  // 用户要求（2026-12-23）：侧边会话与主会话一致，透传 threadId、activeReceipt 与 confirmedMessages，
+  // 使已受理并进入侧边正文的 Claude 引导立即从排队区移除。
+  const queuedMessages = useMemo(
+    () =>
+      projectQueuedMessages(threadSlice?.queue.messages, {
+        threadId,
+        activeReceipt: receiptOwner?.pending ?? null,
+        confirmedMessages: receiptOwner?.confirmedMessages,
+      }),
+    [receiptOwner?.confirmedMessages, receiptOwner?.pending, threadId, threadSlice?.queue.messages],
+  );
   const { approvals, questions, elicitations, dockRequestOrder } = useMemo(
     () => projectDockEntries(receiptOwner?.approvals ?? [], receiptOwner?.questions ?? []),
     [receiptOwner?.approvals, receiptOwner?.questions],
@@ -567,36 +578,6 @@ function useSideSessionProjections(params: {
   };
 }
 
-function useSideCombinedPendingReceipts(params: {
-  readonly composer: SideSessionViewProps["composer"];
-  readonly threadId: string;
-  readonly authScope: string;
-  readonly readOnly: boolean;
-  readonly sending: boolean;
-  readonly busy: boolean;
-  readonly pendingReceipts: ReturnType<typeof useSideSessionProjections>["pendingReceipts"];
-  readonly currentDraft: ComposerDraftPayload;
-  readonly onApplyDraft: (nextDraft: ComposerDraftPayload) => void;
-  readonly onNotice?: (message: string, isError?: boolean) => void;
-}) {
-  const sideFailedRecoveryItems = useSideFailedRecoveries({
-    composer: params.composer,
-    threadId: params.threadId,
-    authScope: params.authScope,
-    readOnly: params.readOnly,
-    sending: params.sending,
-    busy: params.busy,
-    hasPending: params.pendingReceipts.length > 0,
-    currentDraft: params.currentDraft,
-    onApplyDraft: params.onApplyDraft,
-    onNotice: params.onNotice,
-  });
-  return useMemo(
-    () => (sideFailedRecoveryItems.length > 0 ? [...params.pendingReceipts, ...sideFailedRecoveryItems] : params.pendingReceipts),
-    [params.pendingReceipts, sideFailedRecoveryItems],
-  );
-}
-
 const SideConversationPane = ConversationPane as ComponentType<ConversationPaneProps & Partial<ConversationDockStageOptionalExtras>>;
 
 /**
@@ -612,6 +593,7 @@ export function SideSessionView(props: SideSessionViewProps) {
   const threadSlice = workspaceStores.threadLive(state => (threadId ? state.byThreadId[threadId] : undefined));
   const tokenUsageVersion = workspaceStores.threadLive(selectThreadTokenUsageVersion(threadId || null));
   const receiptOwner = workspaceStores.receipt(state => state.owners[ownerKey]);
+  useSyncAcceptedQueueMessages(ownerKey, threadId, threadSlice?.queue.messages, authState.authEpoch);
 
   const [dockMode, setDockMode] = useState<ApprovalDockMode>("card");
   const scrollAnchorRef = useRef<ScrollAnchorController | null>(null);

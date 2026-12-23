@@ -15,7 +15,14 @@ import { acceptedSendItem } from "../protocol/conversation/pending-state";
 import { resetMessageEditProtocolState } from "../protocol/messages/message-edit";
 import { receiptById, removeReceipt } from "../protocol/conversation/receipt-registry";
 import { session as protocolSession, setSession as setProtocolSession } from "../protocol/core/state";
-import { confirmSendDisplay, sentMessageDisplays, sentMessageIdentities, withSentMessageDisplays } from "../protocol/queue/sent-display";
+import {
+  confirmSendDisplay,
+  queuedMessageConfirmedItem,
+  sentMessageDisplays,
+  sentMessageIdentities,
+  withSentMessageDisplays,
+} from "../protocol/queue/sent-display";
+import { queueMessageDisplayPrompt } from "../protocol/queue/state";
 import { privateInputScope } from "../protocol/session/capabilities";
 import {
   type MessageSendStatus,
@@ -23,7 +30,7 @@ import {
   type SendDispositionInput,
   shouldShowOptimisticMessageInTranscript,
 } from "../workspace/conversation/conversationModel";
-import type { ThreadTurnItem, ThreadTurnRecord } from "./threadLiveStore";
+import type { ThreadQueueMessage, ThreadTurnItem, ThreadTurnRecord } from "./threadLiveStore";
 
 export const MAIN_RECEIPT_OWNER_KEY = "main" as const;
 /** Claude / AGY 明确送达未知后开放「放弃等待」的默认时长（直接引用 `protocol/composer/send-state.ts::claudeGiveUpDelayMs`） */
@@ -364,6 +371,8 @@ export interface ReceiptStoreState {
   readonly recordResolvedRequest: (threadId: string, requestId: string | number, authEpoch?: number) => boolean;
   readonly resolveRequest: (ownerKey: ReceiptOwnerKey, requestId: string | number, options?: ResolveRequestOptions) => boolean;
   readonly recordConfirmedMessage: (ownerKey: ReceiptOwnerKey, record: ConfirmedMessageRecord, authEpoch?: number) => boolean;
+  /** 把队列快照中已受理的消息登记进已确认展示池；已登记且有内容的不重复提交，返回是否新增或补齐 */
+  readonly recordAcceptedQueueMessages: (ownerKey: ReceiptOwnerKey, threadId: string, messages: readonly ThreadQueueMessage[], authEpoch?: number) => boolean;
   readonly removeConfirmedMessages: (ownerKey: ReceiptOwnerKey, ids: ReadonlyArray<string>) => number;
   readonly removeConfirmedMessagesForBranch: (
     ownerKey: ReceiptOwnerKey,
@@ -721,6 +730,26 @@ function collectConfirmedRecordIdentities(record: ConfirmedMessageRecord): strin
     for (const id of collectTurnItemIdentities(record.item)) push(id);
   }
   return identities;
+}
+
+/**
+ * 用户要求（2026-12-23）：Claude 引导取得受理证据（accepted）后立即从排队区移除并由正文展示，不等 CLI 真正读到。
+ * 只按会话与稳定身份匹配，不比较文字；没有可展示内容的记录不算，避免排队区和正文两边都看不到。
+ */
+export function isQueueMessageInTranscript(
+  records: readonly ConfirmedMessageRecord[] | null | undefined,
+  threadId: string | null | undefined,
+  message: ThreadQueueMessage,
+): boolean {
+  if (!message || message.remoteDeliveryState !== "accepted" || !records?.length) return false;
+  const identities: readonly string[] = sentMessageIdentities(message);
+  if (identities.length === 0) return false;
+  return records.some(
+    record =>
+      (!threadId || !record.threadId || record.threadId === threadId) &&
+      Boolean(record.item || record.content?.length || record.text || record.nativeMatched) &&
+      collectConfirmedRecordIdentities(record).some(id => identities.includes(id)),
+  );
 }
 
 function isConfirmedRecordAllowedInTranscript(record: ConfirmedMessageRecord): boolean {
@@ -2464,6 +2493,29 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
           commitOwner(ownerKey, { ...base, confirmedMessages: [...base.confirmedMessages, normalized] });
         }
         return true;
+      },
+
+      recordAcceptedQueueMessages: (rawOwnerKey, threadId, messages, authEpoch) => {
+        const ownerKey = normalizeReceiptOwnerKey(rawOwnerKey);
+        if (!ownerKey || !threadId || !Array.isArray(messages) || messages.length === 0) return false;
+        let recorded = false;
+        for (const message of messages) {
+          // 用户要求（2026-12-23）：只认原生受理证据（accepted），排队、暂停、待确认的行仍留在排队区；压缩操作不是用户消息，不进正文。
+          if (!message || message.remoteDeliveryState !== "accepted" || message.action === "compact") continue;
+          if (isQueueMessageInTranscript(get().owners[ownerKey]?.confirmedMessages, threadId, message)) continue;
+          const item = queuedMessageConfirmedItem(message, threadId) as ThreadTurnItem | null;
+          if (!item?.clientId) continue;
+          const record: ConfirmedMessageRecord = {
+            clientMessageId: item.clientId,
+            threadId,
+            messageId: message.id ?? null,
+            status: "confirmed",
+            text: queueMessageDisplayPrompt(message),
+            item,
+          };
+          recorded = get().recordConfirmedMessage(ownerKey, record, authEpoch) || recorded;
+        }
+        return recorded;
       },
 
       removeConfirmedMessages: (rawOwnerKey, ids) => {

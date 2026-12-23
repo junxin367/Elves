@@ -30,12 +30,18 @@ import {
   unfinishedGoal,
 } from "../goal/state";
 import { editingMessage, noteLocalMessageEditFailed, setEditingMessage } from "../messages/message-edit";
-import { clearSentMessageDisplays, confirmSendDisplay, rememberSendDisplay, sentMessageDisplayFor } from "../queue/sent-display";
+import {
+  clearSentMessageDisplays,
+  confirmSendDisplay,
+  queuedMessageConfirmedItem,
+  queuedMessageSendPayload,
+  rememberSendDisplay,
+  sentMessageDisplayFor,
+} from "../queue/sent-display";
 import {
   editingQueuedMessage,
   pendingSteer,
   queueMessageDisplayPrompt,
-  queueMessageQuotes,
   queuedEditActions,
   queuedEditById,
   queuedEditChecks,
@@ -964,21 +970,19 @@ function createQueueReceiptHostHooks(deps: WorkspacePendingHostDeps, getScope: (
     if (message?.action === "compact") return;
     const clientMessageId = (message && visibleQueueMessageKey(message)) || message?.clientUserMessageId || messageId;
     const prompt = message ? queueMessageDisplayPrompt(message) : "";
-    if (!record && message) {
-      record = rememberSendDisplay({
-        threadId: id,
-        clientUserMessageId: clientMessageId,
-        prompt,
-        images: message.context?.imageAttachments || message.images || [],
-        files: message.context?.fileAttachments || message.files || [],
-        skills: message.context?.skills || message.skills || [],
-        quotes: queueMessageQuotes(message),
-      });
+    const payload = message ? queuedMessageSendPayload(message, id) : null;
+    if (!record && payload) {
+      record = rememberSendDisplay(payload);
       if (record) record.messageId = messageId;
+    } else if (record && !record.confirmed && payload) {
+      record.payload = payload;
+      record.item = null;
     }
     if (record) {
       confirmSendDisplay(record.payload, result, { steering: true });
     }
+    const rawConfirmedItem = (message ? queuedMessageConfirmedItem(message, id) : null) || record?.item || null;
+    const confirmedItem = rawConfirmedItem ? { ...rawConfirmedItem, ...(result?.pendingSteering === true ? { pendingSteering: true } : {}) } : null;
     const receiptState = deps.stores.receipt.getState();
     const ownerKey =
       typeof explicitOwnerKey === "string" && explicitOwnerKey.trim() ? explicitOwnerKey.trim() : deps.getSelectedThreadId() === id ? "main" : `side:${id}`;
@@ -992,6 +996,7 @@ function createQueueReceiptHostHooks(deps: WorkspacePendingHostDeps, getScope: (
         messageId,
         status: "confirmed",
         text: prompt,
+        ...(confirmedItem ? { item: confirmedItem } : {}),
       },
       authEpoch,
     );
