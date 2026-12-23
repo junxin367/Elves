@@ -2250,13 +2250,20 @@ fn render_windows_login_batch_script(
             lines.push(":elves_ok_move".to_owned());
         }
         lines.push(format!("move /y \"{tmp}\" \"{sig}\" >nul 2>nul"));
+        // 用户要求：登录成功后自动关闭命令窗口，不再停留在按回车键提示；
+        // 失败分支（ELVES_EXIT NEQ 0）仍保留 pause，便于查看错误输出。
         lines.push("echo.".to_owned());
-        lines.push("echo 登录流程已结束，可按回车键关闭窗口。".to_owned());
-        lines.push("pause".to_owned());
+        lines.push("echo 登录已完成，正在关闭窗口…".to_owned());
         lines.push("exit /b 0".to_owned());
     } else {
+        // 无信号文件回退路径同样遵循“成功自动关闭、失败保留查看”。
+        lines.push("if %ELVES_EXIT% EQU 0 exit /b 0".to_owned());
         lines.push("echo.".to_owned());
+        lines.push(
+            "echo 登录未完成（退出码 %ELVES_EXIT%），请查看上方输出后按回车键关闭窗口。".to_owned(),
+        );
         lines.push("pause".to_owned());
+        lines.push("exit /b %ELVES_EXIT%".to_owned());
     }
     Ok(lines.join("\r\n") + "\r\n")
 }
@@ -2445,7 +2452,8 @@ fn render_wsl_login_shell_script(spec: &LoginCliSpec, signal_file: Option<&Path>
             ));
         }
     }
-    lines.push("  echo \"登录流程已结束，可按回车键关闭窗口。\"".to_owned());
+    // 用户要求：登录成功后自动关闭 WSL 命令窗口，失败时保留 read 等待以便查看错误输出。
+    lines.push("  echo \"登录已完成，正在关闭窗口…\"".to_owned());
     lines.push("else".to_owned());
     if let Some(ref mnt) = signal_mnt {
         lines.push("  signaled=1".to_owned());
@@ -2456,8 +2464,8 @@ fn render_wsl_login_shell_script(spec: &LoginCliSpec, signal_file: Option<&Path>
     lines.push(
         "  echo \"登录未完成（退出码 $code），请查看上方输出后按回车键关闭窗口。\"".to_owned(),
     );
+    lines.push("  read -r _".to_owned());
     lines.push("fi".to_owned());
-    lines.push("read -r _".to_owned());
     lines.join("\n") + "\n"
 }
 
@@ -2515,8 +2523,9 @@ fn build_windows_login_launch_request(
                         "{prefix}{BASH_RUN_ARGS_ZERO_DQ}; {ok_signal_stmt}echo ''; echo 'Antigravity CLI 已退出，可按回车键关闭窗口。'; read -r _"
                     )
                 } else {
+                    // 用户要求：WSL 内联回退路径同样在登录成功后自动关闭窗口，仅失败时等待回车查看错误。
                     format!(
-                        "{prefix}{BASH_RUN_ARGS_ZERO_DQ}; code=$?; echo ''; if [ $code -eq 0 ]; then {ok_signal_stmt}echo '登录流程已结束，可按回车键关闭窗口。'; else {fail_signal_stmt}echo '登录未完成（退出码 '$code'），请查看上方输出后按回车键关闭窗口。'; fi; read -r _"
+                        "{prefix}{BASH_RUN_ARGS_ZERO_DQ}; code=$?; echo ''; if [ $code -eq 0 ]; then {ok_signal_stmt}echo '登录已完成，正在关闭窗口…'; else {fail_signal_stmt}echo '登录未完成（退出码 '$code'），请查看上方输出后按回车键关闭窗口。'; read -r _; fi"
                     )
                 }
             },
@@ -3285,6 +3294,9 @@ mod login_launch_tests {
         assert!(wsl_shell.contains("email=%s"));
         assert!(wsl_shell.contains("/mnt/c/Users/dev/.elves/login-signals/agy-1.done"));
         assert!(wsl_shell.contains("fail"));
+        assert!(wsl_shell.contains("登录已完成，正在关闭窗口…"));
+        assert!(wsl_shell.contains("  read -r _\nfi"));
+        assert!(!wsl_shell.trim_end().ends_with("read -r _"));
 
         // 路径规范化与非法字符边界校验（含 \\?\ Verbatim 前缀与 UNC 拦截）
         assert_eq!(
@@ -3420,6 +3432,8 @@ mod login_launch_tests {
         assert!(fallback_joined.contains("AGY_CLI_DISABLE_AUTO_UPDATE=true"));
         assert!(fallback_joined.contains(r"eval $'\x22$@\x22'"));
         assert!(fallback_joined.contains("/home/elves-test/.local/bin/agy acp --login"));
+        assert!(fallback_joined.contains("read -r _; fi"));
+        assert!(!fallback_joined.trim_end().contains("fi; read -r _"));
 
         // WSL 非法引号/分号输入应被拒绝
         let bad_exec = login_cli_spec(
@@ -3477,6 +3491,8 @@ mod login_launch_tests {
         assert!(batch_script.contains("setlocal DisableDelayedExpansion"));
         assert!(batch_script.contains(r#"call "C:\Users\dev\codex.cmd" login"#));
         assert!(!batch_script.contains("AGY_CLI_DISABLE_AUTO_UPDATE"));
+        assert!(batch_script.contains("if %ELVES_EXIT% EQU 0 exit /b 0"));
+        assert!(batch_script.contains("pause"));
         let agy_local = login_cli_spec(
             "antigravity",
             r"C:\Users\dev\agy.exe",
@@ -3510,6 +3526,14 @@ mod login_launch_tests {
         assert!(agy_batch.contains("if %ELVES_EXIT% EQU 0 goto :elves_ok"));
         assert!(agy_batch.contains("if not exist \"C:\\Users\\dev\\.elves\\login-signals\\agy-2.done.email\" goto :elves_ok_move"));
         assert!(agy_batch.contains("echo fail"));
+        let (agy_fail_branch, agy_ok_branch) = agy_batch
+            .split_once("\r\n:elves_ok\r\n")
+            .expect("missing :elves_ok label");
+        assert!(agy_fail_branch.contains("pause"));
+        assert!(agy_fail_branch.contains("登录未完成"));
+        assert!(agy_ok_branch.contains("登录已完成，正在关闭窗口…"));
+        assert!(!agy_ok_branch.contains("pause"));
+        assert!(agy_ok_branch.contains("exit /b 0"));
         // 本机 Antigravity 缺少批处理脚本时必须拒绝裸启，防止遗漏 AGY_CLI_DISABLE_AUTO_UPDATE=true
         assert!(
             build_windows_login_launch_request(
