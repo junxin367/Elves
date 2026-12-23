@@ -4,16 +4,16 @@ mod controller_dispatch;
 mod http_api;
 pub use elves_core::settings;
 pub(crate) use http_api::{
-    StaticWebAsset, authorized, canonical_item_image_sources, canonical_path_is_local,
-    canonical_queue_image_sources, cookie_value, decode_data_image, eligible_image_path,
-    if_none_match_matches, image_format_mime, input_path_has_local_prefix,
-    is_static_web_asset_path, load_devices, markdown_attachment_sources, native_result,
-    notification_thread_id, origin_matches_host, parse_enabled_instance_ids, read_json_or_default,
-    register_remote_image, replace_item_inline_image_sources, replace_queue_inline_image_sources,
-    request_host, scoped_router, strong_etag, validate_delete_thread_payload,
-    validate_input_images, validate_merged_input_images, validate_queue_insert_anchor_payload,
-    validate_send_mode_payload, workspace_context, workspace_file_context, workspace_identity,
-    zrok_target,
+    StaticWebAsset, authorized, canonical_item_image_sources, canonical_media_path_is_allowed,
+    canonical_path_is_local, canonical_queue_image_sources, cookie_value, decode_data_image,
+    eligible_image_path, if_none_match_matches, image_format_mime, is_static_web_asset_path,
+    load_devices, markdown_attachment_sources, native_result, notification_thread_id,
+    origin_matches_host, parse_enabled_instance_ids, read_json_or_default,
+    register_remote_image_for_wsl, replace_item_inline_image_sources,
+    replace_queue_inline_image_sources, request_host, resolve_eligible_media_path, scoped_router,
+    strong_etag, validate_delete_thread_payload, validate_input_images,
+    validate_merged_input_images, validate_queue_insert_anchor_payload, validate_send_mode_payload,
+    workspace_context, workspace_file_context, workspace_identity, zrok_target,
 };
 pub use http_api::{access_addresses, web_router};
 #[cfg(test)]
@@ -599,13 +599,26 @@ impl HarnessController {
         self.tunnel.public_origin()
     }
 
+    fn thread_wsl_distribution(&self, thread_id: Option<&str>) -> Option<String> {
+        let tid = thread_id?.trim();
+        if tid.starts_with("claude-") {
+            self.engines.claude().session_wsl_distribution(tid)
+        } else if tid.starts_with("antigravity-") {
+            self.engines.antigravity().session_wsl_distribution(tid)
+        } else {
+            None
+        }
+    }
+
     fn attach_item_images_for_thread(&self, item: &mut Value, thread_id: Option<&str>) {
-        video::attach_item(self, item);
+        let wsl_distro = self.thread_wsl_distribution(thread_id);
+        video::attach_item(self, item, wsl_distro.as_deref());
         self.attach_item_files(item);
         // OPT-011：在内存 LRU 缓存中按 (threadId, 规范化正文 sha256) 投影轻量引用元数据，
         // 绝不阻塞热路径查 SQLite，且严禁覆写旧前端消费的 `displayText`。
         self.engines.quote_refs().attach_item(thread_id, item);
-        self.workspace.attach_item_images(item);
+        self.workspace
+            .attach_item_images_for_wsl(item, wsl_distro.as_deref());
     }
 
     fn attach_item_files(&self, item: &mut Value) {
@@ -613,6 +626,7 @@ impl HarnessController {
             return;
         }
         let bridged = input_files::project_file_message(&self.state_dir, item);
+        let mut has_fresh_base = bridged;
         if !bridged {
             let historical = item["content"]
                 .as_array()
@@ -626,6 +640,7 @@ impl HarnessController {
                 // Codex App 历史消息把附件写在用户正文的兼容块中；保留原正文供模型和编辑使用，
                 // 另提供独立附件列表供各端按文件芯片显示，不能再把路径当普通正文渲染。
                 item["fileAttachments"] = Value::Array(historical);
+                has_fresh_base = true;
             }
         }
         let external_media_chips: Vec<Value> = item["content"]
@@ -654,7 +669,7 @@ impl HarnessController {
             })
             .collect();
         if !external_media_chips.is_empty() {
-            if let Some(existing) = item["fileAttachments"].as_array_mut() {
+            if has_fresh_base && let Some(existing) = item["fileAttachments"].as_array_mut() {
                 existing.extend(external_media_chips);
             } else {
                 item["fileAttachments"] = Value::Array(external_media_chips);

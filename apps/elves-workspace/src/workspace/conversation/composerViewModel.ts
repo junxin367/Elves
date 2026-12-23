@@ -222,8 +222,11 @@ export function deriveComposerSnapshot(input: DeriveComposerSnapshotInput): Deri
   // effectivePrompt 精确命中 `/goal`（isGoalSlashPrompt）时拦截，与后端 quote_refs::is_goal_slash_prompt 及队列/消息编辑 100% 一致。（LP-0479 按 6072e9be6 恢复）
   // 同步核对：message-edit.ts、quotes/model.js 与 crates/elves-harness/src/quote_refs.rs。
   const hasGoalSlashConflict = resolvedGoalMode || isGoalSlashPrompt(effectivePrompt);
+  const hasAnyDraftAttachments = (input.localInputsCount ?? 0) > 0 || (input.inputImages?.length ?? 0) > 0;
+  const derivedClaudeGoalAttachmentReason =
+    backend === "claude" && hasGoalSlashConflict && hasAnyDraftAttachments ? "Claude 原生目标暂不支持附件，请先移除附件或取消目标模式。" : "";
   const derivedQuoteConflictReason = hasQuotes && hasGoalSlashConflict ? "目标模式暂不支持附带引用，请先清空引用或取消目标模式。" : "";
-  const quoteConflictReason = (input.activeQuoteConflict ?? "") || derivedQuoteConflictReason;
+  const quoteConflictReason = (input.activeQuoteConflict ?? "") || derivedQuoteConflictReason || derivedClaudeGoalAttachmentReason;
 
   const activeSubmissionPhase = input.activeSubmissionPhase ?? "";
   const sendingActiveNow = Boolean(input.busySending || action === "sending" || activeSubmissionPhase);
@@ -478,9 +481,10 @@ export function buildPromptComposerRuntimeView(
   // 按 6072e9be6 恢复（LP-0126）：旧位置 scripts/harness-ui-state/06-sidebar-prompt-queue-receipts.case.mjs:3529-3555 & assets/harness/attachments.js:1340
   // 区分当前宿主是否支持本地文件输入（不支持时隐藏「文件和文件夹」）与旧服务 localFileInput===false（保留入口但禁用，避免静默丢弃附件）。
   const localFilesSupported = typeof runtime.localInputsSupported === "boolean" ? runtime.localInputsSupported : Boolean(localInputBridge());
-  const localFilesDisabled = sessionCaps ? sessionCaps.localFileInput === false : false;
+  const claudeGoalBlocksAttachments = backend === "claude" && goalMode === true;
+  const localFilesDisabled = claudeGoalBlocksAttachments || (sessionCaps ? sessionCaps.localFileInput === false : false);
   const serverLocalFileInputSupported = sessionCaps ? sessionCaps.localFileInput === true : true;
-  const imagesDisabled = sessionCaps ? sessionCaps.imageInput === false : false;
+  const imagesDisabled = claudeGoalBlocksAttachments || (sessionCaps ? sessionCaps.imageInput === false : false);
   // 用户明确要求：临时侧边会话不包含目标模式，仅能力显式开启的持久侧边支持。（LP-0085 按 6072e9be6 恢复）
   const goalSupported =
     capabilities.canUseGoalAndSchedule &&

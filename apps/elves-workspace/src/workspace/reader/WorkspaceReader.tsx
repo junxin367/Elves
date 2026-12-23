@@ -80,7 +80,11 @@ export interface WorkspaceReaderProps extends ReaderTabLoaders {
   collectedQuoteCount?: number;
   onQuoteSelection?: (payload: FloatingSelectionQuotePayload) => void;
   onReturnToConversation?: () => void;
-  onOpenExternalHtml?: (path: string, previewUrl?: string) => void;
+  onOpenExternalHtml?: (
+    path: string,
+    previewUrl?: string,
+    source?: { readonly sourceThreadId?: string | null; readonly sourceProjectId?: string | null },
+  ) => void;
   onOpenBrowser?: (target: ReaderFileContextTarget) => void;
   onOpenInDefaultApp?: (path: string) => void;
   onDownloadFile?: (path: string) => void;

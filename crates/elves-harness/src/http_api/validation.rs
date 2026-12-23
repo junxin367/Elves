@@ -461,6 +461,8 @@ pub(crate) fn validate_goal_composer_payload(
         ![
             target_field,
             "prompt",
+            "objective",
+            "composerDraft",
             "goalMode",
             "skills",
             "images",
@@ -478,6 +480,9 @@ pub(crate) fn validate_goal_composer_payload(
                 && matches!(key.as_str(), "trustProject" | "expectedProjectPath"))
     }) {
         return Err(ApiError::new(400, "目标提交包含不支持的字段"));
+    }
+    if object.contains_key("composerDraft") {
+        queue_input::validate_draft(payload)?;
     }
     if action == "setGoal" {
         if object
@@ -504,9 +509,11 @@ pub(crate) fn validate_goal_composer_payload(
             .get("files")
             .and_then(Value::as_array)
             .is_some_and(|files| !files.is_empty());
-    if object
+    let goal_text = object
         .get("prompt")
-        .and_then(Value::as_str)
+        .or_else(|| object.get("objective"))
+        .and_then(Value::as_str);
+    if goal_text
         .is_none_or(|prompt| prompt.len() > 128 * 1024 || prompt.trim().is_empty() && !has_images)
     {
         return Err(ApiError::new(400, "目标不能为空或超过 128 KiB"));

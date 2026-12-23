@@ -5,7 +5,6 @@ import { selectThreadTokenUsageVersion } from "../../stores/threadLiveStore";
 import type { ContextWindowUsageInput } from "../conversation/composerFooterHelpers";
 import type { ConversationDockStageOptionalExtras } from "../conversation/ConversationDockStage";
 import {
-  type ActiveGoalSnapshot,
   type ApprovalDockMode,
   ConversationPane,
   type ConversationPaneProps,
@@ -13,7 +12,6 @@ import {
   type PromptSubmitPayload,
   type QueueDisplayItem,
   createConversationPaneIdentity,
-  resolveComposerHasBackgroundTasks,
 } from "../conversation/index";
 import type { ApprovalController } from "../runtime/approvalController";
 import type { AuthControllerState } from "../runtime/authController";
@@ -37,7 +35,6 @@ import {
   createSideCompactionHandlers,
   createSideDockActionHandlers,
   createSideDraftAndFileHandlers,
-  createSideQuoteMessageHandler,
   findSideHydrateToolTarget,
   maybeReturnSideDetachedToLiveTail,
   notifySideQueueOutcome,
@@ -57,7 +54,7 @@ import {
   useSideSubmittedDraftClear,
   useSideThreadLoader,
 } from "./SideSessionViewParts";
-import { resolveSideActiveGoalSnapshot, useSideLocalFileMenu } from "./useSideLocalFileMenu";
+import { useSideQuoteMessageHandler, useSideScheduledAndFileBindings, useSideSessionOverlayState } from "./useSideSessionBindings";
 
 export {
   type SideSessionViewProps,
@@ -319,6 +316,9 @@ function useSideComposerActions(params: {
         setEditingQueued(false);
         setQueueInsertBeforeIds([]);
         runtime.clearDraft();
+        if (accepted.action === "createScheduledMessage" && threadId) {
+          void props.scheduledMessages?.reloadScheduledMessages(threadId, { allowNonSelectedThread: true }).catch(() => {});
+        }
         if (accepted.status === "completed" && accepted.action !== "createScheduledMessage") returnDetachedSideTail();
       };
       const isGoal = Boolean(payload.goalMode);
@@ -564,34 +564,34 @@ function useSideSessionProjections(params: {
   };
 }
 
-function useSideSessionOverlayState(params: {
-  readonly missing: boolean;
-  readonly checking: boolean;
-  readonly sideExpiredMode: string | null;
-  readonly paneOnline: boolean;
+function useSideCombinedPendingReceipts(params: {
+  readonly composer: SideSessionViewProps["composer"];
   readonly threadId: string;
-  readonly rawThread: Record<string, unknown> | null | undefined;
-  readonly sessionCapabilities: AuthControllerState["capabilities"];
+  readonly authScope: string;
+  readonly readOnly: boolean;
+  readonly sending: boolean;
+  readonly busy: boolean;
+  readonly pendingReceipts: ReturnType<typeof useSideSessionProjections>["pendingReceipts"];
+  readonly currentDraft: ComposerDraftPayload;
+  readonly onApplyDraft: (nextDraft: ComposerDraftPayload) => void;
+  readonly onNotice?: (message: string, isError?: boolean) => void;
 }) {
-  // 按 6072e9be6 恢复（LP-0122 / LP-0605）：解析侧边会话目标与线程级能力，供顶部紧凑目标条展示 AGY 只读卡与 Codex/Claude 停止按钮。
-  const sideActiveGoal = useMemo<ActiveGoalSnapshot | null>(() => resolveSideActiveGoalSnapshot(params.rawThread?.goal), [params.rawThread?.goal]);
-  const sideThreadCapabilities = useMemo<Readonly<Record<string, boolean | undefined>> | null>(() => {
-    const caps = params.rawThread?.capabilities;
-    if (!caps || typeof caps !== "object" || Array.isArray(caps)) return null;
-    return caps as Readonly<Record<string, boolean | undefined>>;
-  }, [params.rawThread?.capabilities]);
-  const sideHasBackgroundTasks =
-    !params.missing &&
-    !params.checking &&
-    !params.sideExpiredMode &&
-    resolveComposerHasBackgroundTasks({
-      creating: false,
-      connected: params.paneOnline,
-      selectedThreadId: params.threadId || null,
-      thread: params.rawThread ?? null,
-      sessionCapabilities: params.sessionCapabilities,
-    });
-  return { sideActiveGoal, sideThreadCapabilities, sideHasBackgroundTasks };
+  const sideFailedRecoveryItems = useSideFailedRecoveries({
+    composer: params.composer,
+    threadId: params.threadId,
+    authScope: params.authScope,
+    readOnly: params.readOnly,
+    sending: params.sending,
+    busy: params.busy,
+    hasPending: params.pendingReceipts.length > 0,
+    currentDraft: params.currentDraft,
+    onApplyDraft: params.onApplyDraft,
+    onNotice: params.onNotice,
+  });
+  return useMemo(
+    () => (sideFailedRecoveryItems.length > 0 ? [...params.pendingReceipts, ...sideFailedRecoveryItems] : params.pendingReceipts),
+    [params.pendingReceipts, sideFailedRecoveryItems],
+  );
 }
 
 const SideConversationPane = ConversationPane as ComponentType<ConversationPaneProps & Partial<ConversationDockStageOptionalExtras>>;
@@ -701,22 +701,16 @@ export function SideSessionView(props: SideSessionViewProps) {
   });
 
   // 用户要求（2026-12-22）：将侧边会话划词浮动条与右键引用接入侧边自身草稿与编辑器，避免缺少 onQuoteMessage 导致无引用菜单。
-  const handleSideQuoteMessage = useMemo(
-    () =>
-      canSideQuote
-        ? createSideQuoteMessageHandler({
-            threadId,
-            readOnly: meta.isReadOnly,
-            canAdd: canSideQuote,
-            getDraft: () => sideDraftRef.current,
-            getEditorHandle: () => editorHandleRef.current,
-            updateDraft: runtime.updateDraft,
-            expandComposer: () => expandComposerForQuoteRef.current?.({ expandApproval: true }),
-            onNotice,
-          })
-        : undefined,
-    [canSideQuote, meta.isReadOnly, onNotice, runtime.updateDraft, threadId],
-  );
+  const handleSideQuoteMessage = useSideQuoteMessageHandler({
+    threadId,
+    isReadOnly: meta.isReadOnly,
+    canSideQuote,
+    sideDraftRef,
+    editorHandleRef,
+    expandComposerForQuoteRef,
+    updateDraft: runtime.updateDraft,
+    onNotice,
+  });
 
   const { handleSubmitPrompt, handleStopRun, queueActionHandlers } = useSideComposerActions({
     props,
@@ -740,17 +734,24 @@ export function SideSessionView(props: SideSessionViewProps) {
     onReloadSide: () => runtime.loadSideThread(true),
   });
   const draftAndFileHandlers = createSideDraftAndFileHandlers({
+    backend: meta.backend,
     updateDraft: runtime.updateDraft,
     onNotice,
     onOpenFile,
   });
-  const sideLocalFileMenu = useSideLocalFileMenu({
-    props,
-    threadId,
-    rawThread,
-    isReadOnly: meta.isReadOnly,
-    onOpenFile,
-  });
+  const { sideLocalFileMenu, sideSupportsScheduled, sideScheduledItems, handleToggleGoalMode, handleCancelScheduledMessage, handleEditScheduledMessage } =
+    useSideScheduledAndFileBindings({
+      props,
+      threadId,
+      rawThread,
+      meta,
+      missing: runtime.missingState.missing,
+      sideDraftRef,
+      editorHandleRef,
+      updateDraft: runtime.updateDraft,
+      onOpenFile,
+      onNotice,
+    });
 
   const { sideSending, sideSendStatusText } = useSideSendingState({
     composer,
@@ -761,22 +762,18 @@ export function SideSessionView(props: SideSessionViewProps) {
     threadSlice,
   });
 
-  const sideFailedRecoveryItems = useSideFailedRecoveries({
+  const combinedSidePendingReceipts = useSideCombinedPendingReceipts({
     composer,
     threadId,
     authScope: authState.authScope,
     readOnly: meta.isReadOnly,
     sending: sideSending,
     busy: receiptOwner?.activities.busy === true,
-    hasPending: pendingReceipts.length > 0,
+    pendingReceipts,
     currentDraft: runtime.draft,
     onApplyDraft: nextDraft => runtime.updateDraft(() => nextDraft),
     onNotice,
   });
-  const combinedSidePendingReceipts = useMemo(
-    () => (sideFailedRecoveryItems.length > 0 ? [...pendingReceipts, ...sideFailedRecoveryItems] : pendingReceipts),
-    [pendingReceipts, sideFailedRecoveryItems],
-  );
   const resolvedHistoryError = runtime.errorMessage || (threadSlice?.historyError ? threadSlice.historyError : null);
   const resolvedHistoryErrorCode = runtime.errorCode || (threadSlice?.historyErrorCode ? threadSlice.historyErrorCode : null);
 
@@ -831,8 +828,12 @@ export function SideSessionView(props: SideSessionViewProps) {
       dockMode={dockMode}
       onDockModeChange={setDockMode}
       onCheckBlockingStatus={() => runtime.loadSideThread(true)}
-      onToggleGoalMode={() => runtime.updateDraft(p => ({ ...p, goalMode: !p.goalMode }))}
+      onToggleGoalMode={handleToggleGoalMode}
       onClearGoalMode={() => runtime.updateDraft(p => ({ ...p, goalMode: false }))}
+      supportsScheduled={sideSupportsScheduled}
+      scheduledMessages={sideScheduledItems}
+      onCancelScheduledMessage={handleCancelScheduledMessage}
+      onEditScheduledMessage={handleEditScheduledMessage}
       {...dockActionHandlers}
       {...runtime.draft}
       {...draftAndFileHandlers}

@@ -416,15 +416,30 @@ export async function openLocalFileInBrowser(params: {
       await request("/api/workspace/open-browser", { method: "POST", body });
       return;
     }
-    // Android 内置浏览器优先传递服务端已确认的工作区相对路径，使地址栏简洁且相对资源对齐工作区根目录。
-    const browserTarget =
-      capabilities?.outsideWorkspace !== true && typeof capabilities?.workspaceRelativePath === "string" && capabilities.workspaceRelativePath.trim()
+    const androidThreadId =
+      resolvedThreadId ||
+      resolveEffectiveFileBrowserThreadId({
+        creating,
+        selectedThreadId,
+        viewKind,
+        parentThreadId,
+        relatedView,
+      });
+    // Android 内置浏览器：同会话目标优先传工作区相对路径；跨项目（cleanProjectId 非空回退到当前会话路由）传绝对路径以便后端跨项目安全匹配。
+    const crossProjectFallback = !resolvedThreadId && Boolean(cleanProjectId);
+    const rawCapAbs =
+      typeof (capabilities as { readonly absolutePath?: unknown } | null)?.absolutePath === "string"
+        ? (capabilities as { readonly absolutePath: string }).absolutePath.trim()
+        : "";
+    const browserTarget = crossProjectFallback
+      ? rawCapAbs || path
+      : capabilities?.outsideWorkspace !== true && typeof capabilities?.workspaceRelativePath === "string" && capabilities.workspaceRelativePath.trim()
         ? capabilities.workspaceRelativePath.trim()
         : path;
-    const url = buildLocalFileBrowserUrl(browserTarget, resolvedThreadId, baseHref);
+    const url = buildLocalFileBrowserUrl(browserTarget, androidThreadId, baseHref);
     // 按 6072e9be6 恢复（LP-0608 / LP-0250 / LP-0757）：旧位置 assets/harness/features/local-files.js:54-57；
     // Android 同步携带当前会话 threadId，空 message 错误按旧口径回落固定中文提示。
-    await openAndroidBrowserImpl(url, resolvedThreadId ? { threadId: resolvedThreadId } : undefined).catch((error: unknown) => {
+    await openAndroidBrowserImpl(url, androidThreadId ? { threadId: androidThreadId } : undefined).catch((error: unknown) => {
       const message = error instanceof Error && error.message ? error.message : "无法打开浏览器";
       onNotice?.(message, true);
     });

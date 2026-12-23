@@ -142,7 +142,7 @@ import type { ComposerController, ComposerDraftPayload } from "./runtime/compose
 import { type ReceiptEnvelope, createIdempotencyKey, normalizeReceiptEnvelopeState } from "./runtime/authController";
 import type { RuntimeTransport } from "./runtime/runtimeTransport";
 import { cleanupLegacyQueuedEditStorage } from "./runtime/workspaceRecovery";
-import { createQuoteCardFromMessage, readNonEmptyString } from "./workspaceViewProjectors";
+import { EMPTY_COMPOSER_DRAFT, createQuoteCardFromMessage, readNonEmptyString } from "./workspaceViewProjectors";
 
 export interface ExternalQuotaWindowExtra extends QuotaWindowMetric {
   readonly usedCostUsd?: number | null;
@@ -5884,6 +5884,92 @@ export async function executeQueuedMessageWithdrawToDraft(params: ExecuteQueuedW
   } finally {
     params.onStateChange?.("");
   }
+}
+
+export const CLAUDE_GOAL_ATTACHMENTS_UNSUPPORTED_NOTICE = "Claude 原生目标暂不支持附件，请先移除附件后再开启目标模式。";
+export const CLAUDE_GOAL_ADD_ATTACHMENTS_UNSUPPORTED_NOTICE = "Claude 原生目标暂不支持图片或文件附件。";
+
+export function shouldBlockClaudeGoalToggleWithAttachments(
+  backend: ConversationBackend,
+  currentGoalMode: boolean,
+  attachments: readonly unknown[] | null | undefined,
+  notify?: (message: string, isError?: boolean) => void,
+): boolean {
+  if (backend === "claude" && !currentGoalMode && Array.isArray(attachments) && attachments.length > 0) {
+    notify?.(CLAUDE_GOAL_ATTACHMENTS_UNSUPPORTED_NOTICE, true);
+    return true;
+  }
+  return false;
+}
+
+export function shouldBlockClaudeGoalAddingAttachments(
+  backend: ConversationBackend,
+  currentGoalMode: boolean,
+  incoming: readonly unknown[] | null | undefined,
+  notify?: (message: string, isError?: boolean) => void,
+): boolean {
+  if (backend === "claude" && currentGoalMode && Array.isArray(incoming) && incoming.length > 0) {
+    notify?.(CLAUDE_GOAL_ADD_ATTACHMENTS_UNSUPPORTED_NOTICE, true);
+    return true;
+  }
+  return false;
+}
+
+export async function executeScheduledMessageWithdrawToDraft(params: {
+  readonly item: Parameters<import("./runtime/scheduledMessageController").ScheduledMessageController["withdrawScheduledMessageForEdit"]>[0];
+  readonly scheduledMsgCtrl: Pick<import("./runtime/scheduledMessageController").ScheduledMessageController, "withdrawScheduledMessageForEdit">;
+  readonly getCurrentDraft: () => ComposerDraftPayload;
+  readonly isDraftEmpty: (draft: ComposerDraftPayload) => boolean;
+  readonly allowNonSelectedThread?: boolean;
+  readonly onApplyDraft: (nextDraft: ComposerDraftPayload) => void;
+}): Promise<{ readonly ok: boolean }> {
+  const res = await params.scheduledMsgCtrl.withdrawScheduledMessageForEdit(params.item, {
+    currentDraftEmpty: params.isDraftEmpty(params.getCurrentDraft()),
+    allowNonSelectedThread: params.allowNonSelectedThread,
+    validateBeforeWithdraw: preview => {
+      const cur = params.getCurrentDraft();
+      if (params.isDraftEmpty(cur)) return "";
+      if (cur.goalMode) {
+        return "目标模式暂不支持合并定时消息，请先关闭目标模式或清空当前草稿。";
+      }
+      const imageCount = preview.attachments.filter(entry => entry.kind === "image" || entry.kind === "staged-image").length;
+      const fileCount = Math.max(0, preview.attachments.length - imageCount);
+      return validateMergeBeforeWithdraw(cur, {
+        imageCount,
+        fileCount,
+        quotes: preview.quotes,
+        inlineQuoteCount: preview.inlineQuotes.length,
+        fileMentionCount: preview.fileMentions.length,
+        skillCount: preview.skills.length,
+      });
+    },
+  });
+  if (!res.ok || !res.draft) return { ok: false };
+  const incomingDraft: ComposerDraftPayload = {
+    ...EMPTY_COMPOSER_DRAFT,
+    text: res.draft.text,
+    skills: res.draft.skills as unknown as ComposerDraftPayload["skills"],
+    fileMentions: res.draft.fileMentions as unknown as ComposerDraftPayload["fileMentions"],
+    inlineQuotes: res.draft.inlineQuotes as unknown as ComposerDraftPayload["inlineQuotes"],
+    attachments: res.draft.attachments as unknown as ComposerDraftPayload["attachments"],
+    quotes: res.draft.quotes as unknown as ComposerDraftPayload["quotes"],
+    goalMode: false,
+    scheduledAtMs: res.draft.scheduledAtMs,
+  };
+  const liveCurrent = params.getCurrentDraft();
+  if (params.isDraftEmpty(liveCurrent)) {
+    params.onApplyDraft(incomingDraft);
+    return { ok: true };
+  }
+  const merged = mergeOrdinaryDrafts(liveCurrent, incomingDraft);
+  const finalDraft: ComposerDraftPayload = {
+    ...liveCurrent,
+    ...merged,
+    goalMode: false,
+    scheduledAtMs: res.draft.scheduledAtMs ?? liveCurrent.scheduledAtMs ?? null,
+  };
+  params.onApplyDraft(finalDraft);
+  return { ok: true };
 }
 
 export interface PermissionModeControllerDeps {

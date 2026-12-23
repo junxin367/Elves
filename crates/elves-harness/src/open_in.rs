@@ -290,6 +290,10 @@ pub(crate) fn ensure_terminal_release_allowed(
     Ok(())
 }
 
+fn single_file_root<'a>(session_root: &'a Path, file_target: Option<&'a FileTarget>) -> &'a Path {
+    file_target.map_or(session_root, |f| f.root.as_path())
+}
+
 fn identity(payload: &Value, opening: bool) -> Result<Value, ApiError> {
     let object = payload
         .as_object()
@@ -711,7 +715,7 @@ pub(super) async fn targets_value(
             // Default app 跟随本次已通过 resolve_file 校验的原文件；不同文件的关联图标不能互用。
             let path = file_target.root.join(&file_target.relative);
             build_file_target_entries(
-                applications(&root, None, None),
+                applications(single_file_root(&root, Some(file_target)), None, None),
                 is_text_like,
                 (cfg!(windows) || cfg!(target_os = "macos")).then_some(path.as_path()),
             )
@@ -1040,11 +1044,17 @@ pub(super) async fn dispatch(
             .map_err(|error| ApiError::new(409, &format!("无法关闭会话占用：{error}")))?;
         }
         let target = target.to_owned();
+        let file_probe_root = file.as_ref().map(|f| f.root.clone());
         tokio::task::spawn_blocking(move || {
-            // 直接按选定 target 定位可执行文件，避免打开资源管理器时额外扫描全部 IDE 与终端安装目录。
-            let application =
-                application_for(&root, &target, wsl_shell.as_ref(), cli_session.as_ref())
-                    .ok_or_else(|| ApiError::new(409, "该应用已不可用，请重新选择打开方式"))?;
+            // 直接按选定 target 定位可执行文件，跨项目单文件优先按目标文件真实根目录探测。
+            let probe_root = file_probe_root.as_deref().unwrap_or(&root);
+            let application = application_for(
+                probe_root,
+                &target,
+                wsl_shell.as_ref(),
+                cli_session.as_ref(),
+            )
+            .ok_or_else(|| ApiError::new(409, "该应用已不可用，请重新选择打开方式"))?;
             Ok::<_, ApiError>((root, Some(application)))
         })
         .await
@@ -1060,11 +1070,13 @@ pub(super) async fn dispatch(
         let pending = permit.commit(|| {
             match application {
                 Some(mut application) => {
+                    let launch_root = single_file_root(&root, file.as_ref()).to_path_buf();
                     application.file = file;
-                    start_launch(&application, &root)
+                    start_launch(&application, &launch_root)
                 }
                 None => {
-                    start_default_file(&root, file.as_ref().ok_or_else(default_app_requires_file)?)
+                    let file_target = file.as_ref().ok_or_else(default_app_requires_file)?;
+                    start_default_file(&file_target.root, file_target)
                 }
             }
             .map_err(anyhow::Error::from)
@@ -1385,5 +1397,20 @@ mod tests {
                 assert!(data_url.starts_with("data:image/png;base64,"));
             }
         }
+    }
+
+    #[test]
+    fn ui027_13_single_file_root_prefers_file_target_root() {
+        let session_root = Path::new("/proj-main");
+        let file_target = FileTarget {
+            root: PathBuf::from(r"\\wsl.localhost\Ubuntu\home\u\proj-wsl"),
+            relative: "src/app.rs".into(),
+            requested: "src/app.rs".into(),
+        };
+        assert_eq!(
+            single_file_root(session_root, Some(&file_target)),
+            file_target.root.as_path()
+        );
+        assert_eq!(single_file_root(session_root, None), session_root);
     }
 }

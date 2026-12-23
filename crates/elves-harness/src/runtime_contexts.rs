@@ -54,9 +54,9 @@ use crate::{
     ZrokTunnelService, antigravity, browser, canonical_item_image_sources,
     canonical_queue_image_sources, channels, claude, codex, conversation_naming, diagnostics,
     image_preview, ngrok_tunnel, permissions, primary_route, prompt_optimization, quote_refs,
-    register_remote_image, replace_item_inline_image_sources, replace_queue_inline_image_sources,
-    scheduled_messages, send_timing, session_store_bridge, shared_settings, storage, video,
-    workspace,
+    register_remote_image_for_wsl, replace_item_inline_image_sources,
+    replace_queue_inline_image_sources, scheduled_messages, send_timing, session_store_bridge,
+    shared_settings, storage, video, workspace,
 };
 
 // ============================================================================
@@ -288,6 +288,7 @@ impl WorkspaceRuntime {
         &self,
         target: &mut Value,
         sources: Vec<String>,
+        wsl_distro: Option<&str>,
         replace_inline_sources: impl FnOnce(&mut Value, &HashMap<String, String>),
     ) {
         if let Some(object) = target.as_object_mut() {
@@ -304,7 +305,7 @@ impl WorkspaceRuntime {
         let images = sources
             .into_iter()
             .filter_map(|source| {
-                let image = register_remote_image(&mut registry, &source)?;
+                let image = register_remote_image_for_wsl(&mut registry, &source, wsl_distro)?;
                 replacements.insert(source, image.source.clone());
                 Some(json!({
                     "source": image.source,
@@ -321,14 +322,18 @@ impl WorkspaceRuntime {
 
     /// 扫描会话项中的图片引用，统一登记到 `ImageRegistry` 并改写内联路径与 `remoteImages`。
     pub(crate) fn attach_item_images(&self, item: &mut Value) {
+        self.attach_item_images_for_wsl(item, None);
+    }
+
+    pub(crate) fn attach_item_images_for_wsl(&self, item: &mut Value, wsl_distro: Option<&str>) {
         let sources = canonical_item_image_sources(item);
-        self.attach_images_with(item, sources, replace_item_inline_image_sources);
+        self.attach_images_with(item, sources, wsl_distro, replace_item_inline_image_sources);
     }
 
     /// 登记队列消息中的图片并改写 `remoteImages`。
     pub(crate) fn attach_queue_message_images(&self, message: &mut Value) {
         let sources = canonical_queue_image_sources(message);
-        self.attach_images_with(message, sources, replace_queue_inline_image_sources);
+        self.attach_images_with(message, sources, None, replace_queue_inline_image_sources);
     }
 
     pub(crate) fn registered_image(&self, id: &str) -> Option<RegisteredImage> {

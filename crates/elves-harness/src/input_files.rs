@@ -1232,6 +1232,8 @@ pub(super) fn append_paths(payload: &mut Value, paths: Vec<String>) {
     // 用户要求取回时可完整编辑附件；原始正文与已核对路径分开保存，不能把旧路径留在新正文中。
     let prompt = super::queue_input::prompt(payload)
         .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| payload["objective"].as_str())
         .unwrap_or("")
         .to_owned();
     payload["inputPrompt"] = json!(&prompt);

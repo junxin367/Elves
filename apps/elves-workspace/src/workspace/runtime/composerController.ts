@@ -1698,8 +1698,10 @@ function buildSubmitPayload(
   // 仅非目标模式且服务端声明 capabilities.queuedDraftEditing === true 时携带 composerDraft；
   // 上层未显式构造 draft.composerDraft 时按单一真源自动组装，修复排队编辑与定时撤回丢失 @file / 引用 / Skill。
   const queuedDraftEditing = effectiveCaps?.queuedDraftEditing === true;
+  const hasCrossProjectGoalMentions =
+    isGoalSubmission && serializedMentions.some(entry => typeof entry.projectId === "string" && entry.projectId.trim().length > 0);
   const resolvedComposerDraft =
-    !isGoalSubmission && queuedDraftEditing
+    (!isGoalSubmission || hasCrossProjectGoalMentions) && queuedDraftEditing
       ? (draft.composerDraft ??
         buildAutoComposerDraft({
           draft,
@@ -2936,6 +2938,9 @@ class ComposerControllerRuntime {
       };
     }
     const hasImages = draftImages.length > 0 || (effectiveInput.draft.attachments ?? []).some(entry => entry.kind === "image" || entry.kind === "staged-image");
+    if (input.backend === "claude" && resolvedGoalMode && (hasImages || hasLocalFiles)) {
+      return cancelPreSend("Claude 原生目标暂不支持图片或文件附件，请先移除附件或关闭目标模式。", true, "claude_goal_attachments_unsupported");
+    }
     if (hasImages && effectiveCaps && !hasBackendSubmitCapability("imageInput", input.backend, effectiveCaps)) {
       return cancelPreSend("当前服务版本尚不支持图片发送，附件已保留，请先更新程序。", true, "images_unsupported");
     }

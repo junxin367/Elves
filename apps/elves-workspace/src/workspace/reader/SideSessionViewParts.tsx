@@ -43,12 +43,17 @@ import {
 } from "../runtime/composerController";
 import type { ReaderController } from "../runtime/readerController";
 import type { RuntimeTransport } from "../runtime/runtimeTransport";
+import type { ScheduledMessageController } from "../runtime/scheduledMessageController";
 import { type SidePresenceManager, buildSideSessionMetricsInput } from "../runtime/sidePresenceManager";
 import {
+  CLAUDE_GOAL_ADD_ATTACHMENTS_UNSUPPORTED_NOTICE,
+  CLAUDE_GOAL_ATTACHMENTS_UNSUPPORTED_NOTICE,
   applyComposerQuoteAction,
   createSessionMetricsController,
   formatPromptOptimizationAppliedNotice,
   formatPromptOptimizationFailureNotice,
+  shouldBlockClaudeGoalAddingAttachments,
+  shouldBlockClaudeGoalToggleWithAttachments,
   useExternalOwnershipActions,
 } from "../useWorkspaceRootAux";
 import {
@@ -87,9 +92,11 @@ export interface SideSessionViewProps {
   readonly fallbackModelId: string;
   readonly fallbackReasoningEffort: string;
   readonly models: ReadonlyArray<ComposerModelCapability>;
+  readonly scheduledMessages?: ScheduledMessageController;
   readonly isDesktopClient?: boolean;
   readonly isAndroidContainer?: boolean;
   readonly createPromptEditor?: PromptEditorBridge["createPromptEditor"];
+  readonly onOpenIndependentWindow?: (path: string, line?: number | null) => void;
   readonly onCopyText?: (value: string) => void;
   readonly onNotice?: (message: string, isError?: boolean) => void;
   readonly onSyncSideState?: (threadId: string, patch: Partial<ReaderSideSessionData>, source?: "pane" | "related" | "event", scopeKey?: string) => void;
@@ -780,8 +787,9 @@ export function findSideHydrateToolTarget(items: ConversationPaneProps["items"],
   return null;
 }
 
-/** 构造侧边会话草稿编辑与文件打开回调集合。 */
+/** 构造侧边会话草稿编辑与文件打开回调集合（含 2A 持久侧边定时时间设置与 4A Claude 目标模式附件前置拦截）。 */
 export function createSideDraftAndFileHandlers(params: {
+  readonly backend?: ConversationBackend;
   readonly updateDraft: (updater: (prev: ComposerDraftPayload) => ComposerDraftPayload) => void;
   readonly onNotice?: (message: string, isError?: boolean) => void;
   readonly onOpenFile?: ReaderSessionSlotContext["onOpenFile"];
@@ -795,32 +803,53 @@ export function createSideDraftAndFileHandlers(params: {
   | "onRemoveQuote"
   | "onRemoveAttachment"
   | "onAddAttachments"
+  | "onSetScheduledAt"
+  | "onClearScheduledAt"
   | "onOpenSkillFile"
   | "onOpenFileMention"
   | "onOpenFileLink"
 > {
-  const { updateDraft, onNotice, onOpenFile } = params;
+  const { backend = "codex", updateDraft, onNotice, onOpenFile } = params;
   return {
     onComposerTextChange: text => updateDraft(p => ({ ...p, text })),
-    onEditorSnapshotSync: snapshot =>
-      updateDraft(p => ({
-        ...p,
-        text: snapshot.text,
-        skills: snapshot.skills,
-        fileMentions: snapshot.fileMentions,
-        inlineQuotes: snapshot.inlineQuotes,
-        goalMode: snapshot.hasGoal,
-        scheduledAtMs: snapshot.scheduledAtMs,
-      })),
+    onEditorSnapshotSync: snapshot => {
+      let blockedGoal = false;
+      updateDraft(p => {
+        blockedGoal = snapshot.hasGoal && shouldBlockClaudeGoalToggleWithAttachments(backend, p.goalMode === true, p.attachments);
+        return {
+          ...p,
+          text: snapshot.text,
+          skills: snapshot.skills,
+          fileMentions: snapshot.fileMentions,
+          inlineQuotes: snapshot.inlineQuotes,
+          goalMode: blockedGoal ? false : snapshot.hasGoal,
+          scheduledAtMs: snapshot.scheduledAtMs,
+        };
+      });
+      if (blockedGoal) onNotice?.(CLAUDE_GOAL_ATTACHMENTS_UNSUPPORTED_NOTICE, true);
+    },
     onRemoveFileMention: filePath => updateDraft(p => ({ ...p, fileMentions: p.fileMentions.filter(i => i.path !== filePath) })),
     onRemoveSkill: skill => updateDraft(p => ({ ...p, skills: p.skills.filter(i => i.name !== skill.name || i.path !== skill.path) })),
     onRemoveInlineQuote: id => updateDraft(p => ({ ...p, inlineQuotes: p.inlineQuotes.filter(i => i.id !== id) })),
     onRemoveQuote: id => updateDraft(p => ({ ...p, quotes: p.quotes.filter(i => i.id !== id) })),
     onRemoveAttachment: id => updateDraft(p => ({ ...p, attachments: p.attachments.filter(i => i.id !== id) })),
     onAddAttachments: (next, noticeMsg) => {
-      updateDraft(p => ({ ...p, attachments: [...p.attachments, ...next] }));
-      if (noticeMsg) onNotice?.(noticeMsg);
+      let blocked = false;
+      updateDraft(p => {
+        if (shouldBlockClaudeGoalAddingAttachments(backend, p.goalMode === true, next)) {
+          blocked = true;
+          return p;
+        }
+        return { ...p, attachments: [...p.attachments, ...next] };
+      });
+      if (blocked) {
+        onNotice?.(CLAUDE_GOAL_ADD_ATTACHMENTS_UNSUPPORTED_NOTICE, true);
+      } else if (noticeMsg) {
+        onNotice?.(noticeMsg);
+      }
     },
+    onSetScheduledAt: scheduledAtMs => updateDraft(p => ({ ...p, scheduledAtMs })),
+    onClearScheduledAt: () => updateDraft(p => ({ ...p, scheduledAtMs: null })),
     onOpenSkillFile: onOpenFile ? path => onOpenFile(path) : undefined,
     onOpenFileMention: onOpenFile
       ? (filePath, opts) => {

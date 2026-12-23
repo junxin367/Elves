@@ -900,6 +900,37 @@ impl Claude {
         }
     }
 
+    /// 纯内存提取所有未删除 Claude 会话的宿主机工作目录（含 WSL UNC 映射，零外部进程开销），
+    /// 供无 Codex 环境下的跨项目只读文件边界核验使用。
+    pub(crate) fn registered_conversation_roots(&self) -> Vec<std::path::PathBuf> {
+        let conversations = self.saved.read_snapshot();
+        crate::preferences::collect_visible_conversation_roots(
+            &self.deletions,
+            conversations.values().map(|c| {
+                crate::preferences::ConversationRootEntry::new(
+                    (c.deleted, false, c.config.is_local()),
+                    c.config.instance_id(),
+                    &c.native_id,
+                    &c.config.distribution,
+                    &c.linux_cwd,
+                    &c.cwd,
+                )
+            }),
+        )
+    }
+
+    pub(crate) fn session_wsl_distribution(&self, id: &str) -> Option<String> {
+        let lookup = Self::subagent_parent_id(id);
+        let key = lookup.as_deref().unwrap_or(id);
+        let conversations = self.saved.read_snapshot();
+        let c = conversations.get(key)?;
+        crate::preferences::wsl_distribution_for_conversation(
+            c.deleted,
+            c.config.is_local(),
+            &c.config.distribution,
+        )
+    }
+
     pub async fn naming_context(
         self: &Arc<Self>,
         id: &str,

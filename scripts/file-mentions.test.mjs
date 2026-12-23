@@ -4767,7 +4767,7 @@ test("LP-0263：[全站右键菜单提速 & @mention 能力降级] 打开方式�
   assert.match(rootSrc, /onPeekOpenInApps/, "WorkspaceRootApp 必须向 WorkspaceReader 透传 onPeekOpenInApps 以共享文本编辑器缓存");
   assert.match(
     rootSrc,
-    /reader\.loadOpenInTargets\(readerIdentity,\s*target\.path,\s*\{[^}]*reuseInFlight:\s*true/,
+    /reader\.loadOpenInTargets\((?:targetIdentity|readerIdentity),\s*target\.path,\s*\{[^}]*reuseInFlight:\s*true/,
     "WorkspaceRootApp.handleLoadOpenInApps 必须透传 signal 与 reuseInFlight: true",
   );
 });

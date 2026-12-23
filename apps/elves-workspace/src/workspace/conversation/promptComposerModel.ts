@@ -77,7 +77,9 @@ export function buildPromptComposerAddMenuGuardSnapshot(
   const running = props.isStreaming === true || props.confirmedRunning === true;
   const creating = props.creating === true;
   const isSidePane = props.isSidePane === true;
-  const scheduledSupported = Boolean(props.capabilities.canUseGoalAndSchedule && !isSidePane && props.onSetScheduledAt);
+  const scheduledSupported = Boolean(
+    props.capabilities.canUseGoalAndSchedule && (props.supportsScheduled !== undefined ? props.supportsScheduled === true : true) && props.onSetScheduledAt,
+  );
   // 用户明确要求：临时侧边会话不包含目标模式，仅能力显式开启的持久侧边支持。（LP-0085 按 6072e9be6 恢复）
   const goalVisible = Boolean(ctx.goalSupported && (!isSidePane || props.capabilities.canUseGoalAndSchedule));
   const instanceEnabled = props.instanceDisabled === true ? false : (props.sessionTypeEnabled ?? true);

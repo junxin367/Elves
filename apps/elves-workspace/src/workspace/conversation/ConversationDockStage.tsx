@@ -145,8 +145,7 @@ export function resolveDockStageActionGuards(input: {
   const validScheduledAt =
     typeof input.scheduledAtMs === "number" && Number.isFinite(input.scheduledAtMs) && input.scheduledAtMs > 0 ? input.scheduledAtMs : null;
   const effectiveSupportsScheduled =
-    !isTemporarySideThread &&
-    (input.supportsScheduled !== undefined ? input.supportsScheduled === true : input.pane.capabilities.canUseGoalAndSchedule && !isSidePane);
+    !isTemporarySideThread && (input.supportsScheduled !== undefined ? input.supportsScheduled === true : input.pane.capabilities.canUseGoalAndSchedule);
   const snapshot = buildComposerGuardSnapshot({
     threadId: input.creating ? null : input.pane.threadId,
     connected: input.connected !== false,

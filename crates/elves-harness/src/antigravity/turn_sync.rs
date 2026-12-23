@@ -146,6 +146,8 @@ pub(super) fn normalize_leading_goal_prompt_payload(payload: &Value) -> Value {
 pub(super) fn extract_antigravity_goal_input(payload: &Value) -> anyhow::Result<(String, String)> {
     let raw_input = crate::queue_input::prompt(payload)
         .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| payload["objective"].as_str())
         .unwrap_or("")
         .trim();
     let objective = strip_leading_goal_command(raw_input).unwrap_or(raw_input);
@@ -155,7 +157,11 @@ pub(super) fn extract_antigravity_goal_input(payload: &Value) -> anyhow::Result<
     if is_unsupported_goal_control_word(objective) {
         return Err(error(400, AGY_GOAL_UNSUPPORTED_CONTROL_MSG));
     }
-    let raw_dispatch = payload["prompt"].as_str().unwrap_or(raw_input).trim();
+    let raw_dispatch = payload["prompt"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(raw_input)
+        .trim();
     let dispatch_body = strip_leading_goal_command(raw_dispatch).unwrap_or(raw_dispatch);
     let dispatch_prompt = if dispatch_body.is_empty() {
         format_native_goal_prompt(objective)
@@ -687,6 +693,7 @@ pub(super) fn latest_external_turns_ms(turns: &[Value]) -> u64 {
     turns.iter().map(external_turn_latest_ms).max().unwrap_or(0)
 }
 
+#[cfg(test)]
 pub(super) fn user_message_text(item: &Value) -> String {
     item["content"]
         .as_array()
@@ -694,6 +701,7 @@ pub(super) fn user_message_text(item: &Value) -> String {
         .unwrap_or_default()
 }
 
+#[cfg(test)]
 pub(super) fn parsed_turn_user_text(turn: &Value) -> Option<String> {
     turn["items"]
         .as_array()?

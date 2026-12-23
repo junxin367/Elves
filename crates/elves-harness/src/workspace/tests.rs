@@ -6625,3 +6625,48 @@ async fn workspace_index_service_unifies_gitignore_layers_ranking_and_live_inval
         "mark_dirty 后旧快照必须立即失效"
     );
 }
+
+#[test]
+fn ui027_06_local_browser_file_url_strips_windows_verbatim_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let file_path = dir.path().join("hello.txt");
+    std::fs::write(&file_path, "hi").unwrap();
+    let canonical_root = std::fs::canonicalize(dir.path()).unwrap();
+    let url = local_browser_file_url(&canonical_root, "hello.txt").unwrap();
+    let text = url.as_str();
+    assert!(
+        text.starts_with("file:///"),
+        "应产出标准 file:/// URL，实际 {text}"
+    );
+    assert!(
+        !text.contains("\\\\?\\") && !text.to_ascii_lowercase().contains("%5c%5c%3f"),
+        "URL 不得残留 Windows 扩展前缀：{text}"
+    );
+    assert!(text.ends_with("/hello.txt"), "实际 {text}");
+}
+
+#[tokio::test]
+async fn ui027_03_match_registered_project_absolute_target_skips_incompatible_wsl_root() {
+    let (_dir, auth) = crate::tests::harness_fixture().await;
+    let desktop_auth = crate::tests::desktop_authorization(auth).await;
+    // 使用仓库外部独立临时目录，避免 git rev-parse --show-toplevel 命中外层仓库根。
+    let proj_wrap = tempfile::tempdir().unwrap();
+    let proj_b = proj_wrap.path().join("proj-b");
+    std::fs::create_dir_all(&proj_b).unwrap();
+    let target = proj_b.join("notes.md");
+    std::fs::write(&target, "# ok\n").unwrap();
+    let target_str = target.to_string_lossy().replace('\\', "/");
+    let registered = vec![
+        PathBuf::from(r"\\wsl.localhost\Ubuntu-22.04\home\u\proj-wsl"),
+        proj_b.clone(),
+    ];
+    let hit =
+        match_registered_project_absolute_target(&registered, &target_str, None, &desktop_auth)
+            .await;
+    let (matched_root, rel, _) = hit.expect("遇不兼容 WSL 候选根时应 continue 并命中后序项目根");
+    assert_eq!(rel, "notes.md");
+    assert_eq!(
+        elves_core::normalize_path_key(&matched_root.to_string_lossy()),
+        elves_core::normalize_path_key(&proj_b.to_string_lossy())
+    );
+}

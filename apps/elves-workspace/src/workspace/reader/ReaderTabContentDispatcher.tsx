@@ -129,7 +129,11 @@ export interface ReaderTabContentDispatcherProps {
   readonly onItemImmediatePrefetch?: (target: ReaderFileContextTarget) => void;
   readonly onItemHoverCancel: () => void;
   readonly onOpenInDefaultApp?: (path: string) => void;
-  readonly onOpenExternalHtml?: (path: string, previewUrl?: string) => void;
+  readonly onOpenExternalHtml?: (
+    path: string,
+    previewUrl?: string,
+    source?: { readonly sourceThreadId?: string | null; readonly sourceProjectId?: string | null },
+  ) => void;
   readonly onDownloadFile?: (path: string) => void;
   readonly onCopyText?: (value: string) => void;
   readonly onQuoteFileCode?: (quote: ReaderCodeQuotePayload) => void;
@@ -265,7 +269,7 @@ export function ReaderTabContentDispatcher({
           onOpenHtmlPreview={
             allowHtmlPreview ? filePath => onOpenHtmlPreview(scopeKey, filePath, { ...inheritedSource, mobileParentTabId: tab.id }) : undefined
           }
-          onOpenExternalHtml={onOpenExternalHtml ? filePath => onOpenExternalHtml(filePath) : undefined}
+          onOpenExternalHtml={onOpenExternalHtml ? filePath => onOpenExternalHtml(filePath, undefined, inheritedSource) : undefined}
           onOpenInDefaultApp={onOpenInDefaultApp}
           onDownloadFile={onDownloadFile}
           onCopyText={onCopyText}
@@ -392,7 +396,11 @@ export function HtmlPreviewKeepAliveLayer({
   readonly activeScopeKey: string | null;
   readonly activeTabId: string | null;
   readonly onSwitchToSource: (scopeKey: string, tab: ReaderTab) => void;
-  readonly onOpenExternalHtml?: (path: string, previewUrl?: string) => void;
+  readonly onOpenExternalHtml?: (
+    path: string,
+    previewUrl?: string,
+    source?: { readonly sourceThreadId?: string | null; readonly sourceProjectId?: string | null },
+  ) => void;
   readonly onReloadTab?: (scopeKey: string, tab: ReaderTab) => void;
   readonly onCloseTab: (scopeKey: string, tabId: string) => void;
 }) {
@@ -417,7 +425,12 @@ export function HtmlPreviewKeepAliveLayer({
               <HtmlPreviewView
                 tab={tab}
                 onOpenSource={() => onSwitchToSource(ownerScopeKey, tab)}
-                onOpenExternal={onOpenExternalHtml}
+                onOpenExternal={
+                  onOpenExternalHtml
+                    ? (filePath, previewUrl) =>
+                        onOpenExternalHtml(filePath, previewUrl, { sourceThreadId: tab.sourceThreadId, sourceProjectId: tab.sourceProjectId })
+                    : undefined
+                }
                 onReload={onReloadTab ? () => onReloadTab(ownerScopeKey, tab) : undefined}
                 onClose={() => onCloseTab(ownerScopeKey, tab.id)}
               />

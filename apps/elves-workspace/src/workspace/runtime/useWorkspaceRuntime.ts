@@ -3024,11 +3024,14 @@ function createRuntimeAssembly(
     // 按 6072e9be6 恢复（LP-0866 C5-0030）：前端同步读取服务端声明的 scheduledMessageEditing 能力位。
     isEditingSupported: () => caps().scheduledMessageEditing === true,
     isReadOnly: tid => bundle.auth.getState().readOnly === true || getSession().readOnly === true || (tid ? threadReadOnly(tid) : false),
-    isBusyOrLocked: () => {
-      const mainOwner = workspaceStores.receipt.getState().owners.main;
-      return Boolean(mainOwner?.pending && mainOwner.pending.state !== "failed");
+    isBusyOrLocked: tid => {
+      const owners = workspaceStores.receipt.getState().owners;
+      const owner = tid && tid !== getSession().selectedThreadId ? owners.side : owners.main;
+      return Boolean(owner?.pending && owner.pending.state !== "failed");
     },
     getSelectedThreadId: () => getSession().selectedThreadId,
+    getAuthConnectionKey: () => JSON.stringify([bundle.auth.getState().authScope || bundle.auth.getState().deviceId || "", getNativeConnectionVersion()]),
+    isSideThreadActive: tid => Boolean(resolveActiveSideView(tid)),
     getScopeKey: () =>
       JSON.stringify([
         bundle.auth.getState().authScope || bundle.auth.getState().deviceId || "",

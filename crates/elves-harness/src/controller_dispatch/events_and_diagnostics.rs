@@ -241,10 +241,19 @@ impl HarnessController {
         }))
     }
 
-    /// 返回已登记的全部本地受信任项目根目录（纯本地存储 + .codex-global-state.json + 已缓存内存投影，零 RPC、绝不触发 Codex 冷启动），
-    /// 供只读单文件访问与 Codex `editMessage` 保留跨项目绝对路径 mention 时做严格工作区边界校验。
+    /// 返回已登记的全部本地受信任项目根目录（纯本地存储 + 自动发现项目缓存 + .codex-global-state.json + 三端内存会话快照，零 RPC/冷启动），
+    /// 供只读单文件访问与历史消息编辑保留跨项目绝对路径 mention 时做严格工作区边界校验。
     pub(crate) async fn registered_local_project_roots(&self) -> Vec<PathBuf> {
-        self.engines.codex().registered_local_project_roots().await
+        let extra = self
+            .engines
+            .claude()
+            .registered_conversation_roots()
+            .into_iter()
+            .chain(self.engines.antigravity().registered_conversation_roots());
+        self.engines
+            .codex()
+            .registered_local_project_roots_with_sessions(extra)
+            .await
     }
 
     pub(crate) async fn hydrate_priority_unread_state(

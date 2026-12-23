@@ -4263,16 +4263,52 @@ export function createQuoteCardFromMessage(
 }
 
 export function buildPreviewWindowTarget(
-  target: { readonly kind: string; readonly path: string; readonly section?: string | null; readonly repository?: string | null },
+  target: {
+    readonly kind: string;
+    readonly path: string;
+    readonly line?: number | null;
+    readonly section?: string | null;
+    readonly repository?: string | null;
+    readonly sourceThreadId?: string | null;
+    readonly sourceProjectId?: string | null;
+  },
   scope: { readonly creating: boolean; readonly selectedThreadId: string | null; readonly selectedProjectId: string | null },
 ): DesktopPreviewTarget {
-  const scopeField =
-    scope.selectedThreadId && !scope.creating ? { threadId: scope.selectedThreadId } : scope.selectedProjectId ? { projectId: scope.selectedProjectId } : {};
+  const explicitThreadId = typeof target.sourceThreadId === "string" && target.sourceThreadId.trim() ? target.sourceThreadId.trim() : null;
+  const explicitProjectId =
+    !explicitThreadId && typeof target.sourceProjectId === "string" && target.sourceProjectId.trim() ? target.sourceProjectId.trim() : null;
+  const scopeField = explicitThreadId
+    ? { threadId: explicitThreadId }
+    : explicitProjectId
+      ? { projectId: explicitProjectId }
+      : scope.selectedThreadId && !scope.creating
+        ? { threadId: scope.selectedThreadId }
+        : scope.selectedProjectId
+          ? { projectId: scope.selectedProjectId }
+          : {};
+  const validLine = typeof target.line === "number" && Number.isSafeInteger(target.line) && target.line > 0 ? target.line : undefined;
   return {
     kind: target.kind === "change" ? "change" : "file",
     path: target.path,
     ...scopeField,
+    ...(validLine !== undefined ? { line: validLine } : {}),
     ...(target.section ? { section: target.section as "staged" | "unstaged" | "untracked", repository: target.repository ?? "" } : {}),
+  };
+}
+
+export function resolveReaderTargetIdentity(
+  base: { readonly scopeKey?: string; readonly threadId?: string | null; readonly projectId?: string | null },
+  target?: { readonly sourceThreadId?: string | null; readonly sourceProjectId?: string | null } | null,
+) {
+  const srcThread = typeof target?.sourceThreadId === "string" && target.sourceThreadId.trim() ? target.sourceThreadId.trim() : undefined;
+  const srcProject = !srcThread && typeof target?.sourceProjectId === "string" && target.sourceProjectId.trim() ? target.sourceProjectId.trim() : undefined;
+  if (!srcThread && !srcProject) return base;
+  return {
+    scopeKey: base.scopeKey,
+    threadId: srcThread ?? null,
+    projectId: srcProject ?? null,
+    sourceThreadId: srcThread,
+    sourceProjectId: srcProject,
   };
 }
 

@@ -818,6 +818,41 @@ impl Antigravity {
         }
     }
 
+    /// 纯内存提取所有未删除且未关闭的 Antigravity 会话宿主机工作目录（含 WSL UNC 映射，零外部进程开销），
+    /// 供无 Codex 环境下的跨项目只读文件边界核验使用。
+    pub(crate) fn registered_conversation_roots(&self) -> Vec<std::path::PathBuf> {
+        let saved = self.saved.read_snapshot();
+        crate::preferences::collect_visible_conversation_roots(
+            &self.deletions,
+            saved.conversations.values().map(|c| {
+                crate::preferences::ConversationRootEntry::new(
+                    (
+                        c.deleted,
+                        c.side.as_ref().is_some_and(|side| side.closed),
+                        c.config.is_local(),
+                    ),
+                    c.config.instance_id(),
+                    &c.native_id,
+                    &c.config.distribution,
+                    &c.linux_cwd,
+                    &c.cwd,
+                )
+            }),
+        )
+    }
+
+    pub(crate) fn session_wsl_distribution(&self, id: &str) -> Option<String> {
+        let lookup = super::subagents::parse_id(id).map(|(p, _)| p);
+        let key = lookup.as_deref().unwrap_or(id);
+        let saved = self.saved.read_snapshot();
+        let c = saved.conversations.get(key)?;
+        crate::preferences::wsl_distribution_for_conversation(
+            c.deleted,
+            c.config.is_local(),
+            &c.config.distribution,
+        )
+    }
+
     async fn sidebar_local_occupancy_for_instance(
         &self,
         instance: &str,

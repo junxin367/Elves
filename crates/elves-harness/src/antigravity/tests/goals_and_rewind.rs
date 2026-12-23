@@ -1939,3 +1939,14 @@ async fn editable_last_message_allows_native_cancelled_last_turn() {
         "未确认消息拦截时不得触发 /rewind"
     );
 }
+
+#[test]
+fn ui027_14_antigravity_goal_input_falls_back_to_objective() {
+    let (objective, dispatch_prompt) =
+        turn_sync::extract_antigravity_goal_input(&json!({"objective": "整理回归测试"})).unwrap();
+    assert_eq!(objective, "整理回归测试");
+    assert!(
+        dispatch_prompt.contains("整理回归测试"),
+        "dispatch_prompt 应保留 objective 内容，实际：{dispatch_prompt}"
+    );
+}

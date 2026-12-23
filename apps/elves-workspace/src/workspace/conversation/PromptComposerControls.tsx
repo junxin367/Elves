@@ -122,7 +122,7 @@ export function buildComposerToolbarRowProps(input: {
 export function buildComposerAddMenuBaseProps(toolbar: ComposerToolbarRowProps, addMenuGuardSnapshot: unknown) {
   const { props, isDisabled, selectedThreadId, threadMeta, goalSupported, localFilesSupported, imagesDisabled, onTriggerAttach } = toolbar;
   const { backend, capabilities, contextWindowInfo = null, creating = false, isSidePane = false, goalMode = false, scheduledAtMs = null } = props;
-  const scheduledSupported = props.supportsScheduled !== undefined ? props.supportsScheduled === true : capabilities.canUseGoalAndSchedule && !isSidePane;
+  const scheduledSupported = capabilities.canUseGoalAndSchedule && (props.supportsScheduled !== undefined ? props.supportsScheduled === true : true);
   const scheduledLabel = typeof scheduledAtMs === "number" && Number.isFinite(scheduledAtMs) && scheduledAtMs > 0 ? formatScheduledTime(scheduledAtMs) : "";
   return {
     backend,

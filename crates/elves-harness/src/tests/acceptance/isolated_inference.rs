@@ -161,35 +161,36 @@ command = "nonexistent-evil-mcp-binary"
         assert_eq!(outcome.text, "优化后的干净Codex提示词");
         assert_eq!(outcome.total_tokens, Some(20));
 
-        let requests = captured_codex.lock().unwrap();
-        assert_eq!(requests.len(), 1, "应只发出 1 次 HTTP /v1/responses 请求");
-        let wire = &requests[0];
-        let tools_len = wire
-            .get("tools")
-            .and_then(Value::as_array)
-            .map_or(0, Vec::len);
-        assert_eq!(
-            tools_len,
-            0,
-            "真实 Codex CLI 隔离抓包必须 0 工具，实际 tools={:?}",
-            wire.get("tools")
-        );
-        let wire_str = wire.to_string();
-        assert!(
-            !wire_str.contains("LEAK_MARKER_AGENTS_MD"),
-            "不得泄漏 AGENTS.md"
-        );
-        assert!(
-            !wire_str.contains("<skills_instructions>"),
-            "不得泄漏用户全局 Skills"
-        );
-        assert!(
-            !wire_str.contains("Prompt optimization instructions"),
-            "不得再发送旧魔术前缀"
-        );
-        assert!(wire_str.contains("你是提示词编辑器，只重写不执行。"));
-        assert!(wire_str.contains("请帮我优化这段需求描述"));
-        drop(requests);
+        {
+            let requests = captured_codex.lock().unwrap();
+            assert_eq!(requests.len(), 1, "应只发出 1 次 HTTP /v1/responses 请求");
+            let wire = &requests[0];
+            let tools_len = wire
+                .get("tools")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            assert_eq!(
+                tools_len,
+                0,
+                "真实 Codex CLI 隔离抓包必须 0 工具，实际 tools={:?}",
+                wire.get("tools")
+            );
+            let wire_str = wire.to_string();
+            assert!(
+                !wire_str.contains("LEAK_MARKER_AGENTS_MD"),
+                "不得泄漏 AGENTS.md"
+            );
+            assert!(
+                !wire_str.contains("<skills_instructions>"),
+                "不得泄漏用户全局 Skills"
+            );
+            assert!(
+                !wire_str.contains("Prompt optimization instructions"),
+                "不得再发送旧魔术前缀"
+            );
+            assert!(wire_str.contains("你是提示词编辑器，只重写不执行。"));
+            assert!(wire_str.contains("请帮我优化这段需求描述"));
+        }
 
         // 1b) Codex 会话命名：默认传 medium 推理等级且同样 0 工具、0 泄漏
         let mut naming_run_dir = IsolatedRunDir::new(state_root.path(), "codex").unwrap();

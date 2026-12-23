@@ -1889,3 +1889,28 @@ async fn antigravity_junction_write_instance_skill_local_integration() {
     assert!(!load_manifest(&state_dir).skills.contains_key("my-ego"));
     assert!(load_manifest(&state_dir).skills.contains_key("ego-extra"));
 }
+
+#[test]
+fn ui027_11_link_points_to_resolves_relative_symlink_against_link_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("source").join("skill-a");
+    let links_parent = dir.path().join("links");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::create_dir_all(&links_parent).unwrap();
+    let link_path = links_parent.join("skill-a");
+
+    #[cfg(unix)]
+    let created = std::os::unix::fs::symlink("../source/skill-a", &link_path);
+    #[cfg(windows)]
+    let created = std::os::windows::fs::symlink_dir(r"..\source\skill-a", &link_path);
+    if let Err(err) = created {
+        // Windows 未开启开发者模式/无 SeCreateSymbolicLinkPrivilege (1314) 时如实跳过符号链接创建。
+        #[cfg(windows)]
+        if err.raw_os_error() == Some(1314) {
+            eprintln!("跳过相对符号链接测试：Windows 当前权限不允许创建 symlink（OS 1314）");
+            return;
+        }
+        panic!("创建相对符号链接失败：{err}");
+    }
+    assert!(link_points_to(&link_path, &target));
+}

@@ -258,6 +258,7 @@ pub(super) fn goal_argument(payload: &Value) -> anyhow::Result<&str> {
         || ["clear", "stop", "off", "reset", "none", "cancel"]
             .contains(&text.to_ascii_lowercase().as_str())
         || payload["images"].as_array().is_some_and(|v| !v.is_empty())
+        || payload["files"].as_array().is_some_and(|v| !v.is_empty())
         || payload["skills"].as_array().is_some_and(|v| !v.is_empty())
     {
         return Err(error(
@@ -909,6 +910,23 @@ mod tests {
         assert_eq!(
             setting_switch_state("same", &change("same", "confirmation")),
             SettingSwitch::NeedsConfirmation
+        );
+    }
+
+    #[test]
+    fn ui027_10_goal_argument_rejects_files_and_images() {
+        for bad in [
+            json!({"prompt": "整理计划", "files": [{"name": "a.txt", "data": "AA=="}]}),
+            json!({"prompt": "整理计划", "images": [{"name": "a.png", "dataUrl": "data:image/png;base64,AA=="}]}),
+        ] {
+            assert!(
+                goal_argument(&bad).is_err(),
+                "goal_argument 必须拒绝附件：{bad}"
+            );
+        }
+        assert_eq!(
+            goal_argument(&json!({"objective": "无附件目标"})).unwrap(),
+            "无附件目标"
         );
     }
 }

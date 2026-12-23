@@ -477,7 +477,11 @@ pub fn current_theme(window: &tauri::Window) -> Option<TitlebarTheme> {
 }
 
 /// 在自绘「文件 / 帮助」弹出菜单展开期间保持对应顶栏按钮处于按下态底色，收起后自动复原。
-pub fn set_open_menu_by_parent(parent: HWND, button_id: Option<i32>) {
+///
+/// # Safety
+///
+/// 调用方必须保证 `parent` 为空指针或有效的 Win32 顶层窗口句柄。
+pub unsafe fn set_open_menu_by_parent(parent: HWND, button_id: Option<i32>) {
     if parent.is_null() {
         return;
     }

@@ -64,7 +64,11 @@ export function renderWorkspaceReaderMobileHtmlPreview(params: {
   readonly scopeKey: string;
   readonly tab: ReaderTab;
   readonly onSwitchToSource: (scopeKey: string, tab: ReaderTab) => void;
-  readonly onOpenExternalHtml?: (path: string, previewUrl?: string) => void;
+  readonly onOpenExternalHtml?: (
+    path: string,
+    previewUrl?: string,
+    source?: { readonly sourceThreadId?: string | null; readonly sourceProjectId?: string | null },
+  ) => void;
   readonly onReload?: (scopeKey: string, tab: ReaderTab) => void;
   readonly onClose: (scopeKey: string, tabId: string) => void;
 }) {
@@ -76,7 +80,15 @@ export function renderWorkspaceReaderMobileHtmlPreview(params: {
       onOpenSource={() => {
         params.onSwitchToSource(params.scopeKey, params.tab);
       }}
-      onOpenExternal={params.onOpenExternalHtml}
+      onOpenExternal={
+        params.onOpenExternalHtml
+          ? (filePath, previewUrl) =>
+              params.onOpenExternalHtml?.(filePath, previewUrl, {
+                sourceThreadId: params.tab.sourceThreadId,
+                sourceProjectId: params.tab.sourceProjectId,
+              })
+          : undefined
+      }
       onReload={params.onReload ? () => params.onReload?.(params.scopeKey, params.tab) : undefined}
       onClose={() => params.onClose(params.scopeKey, params.tab.id)}
     />

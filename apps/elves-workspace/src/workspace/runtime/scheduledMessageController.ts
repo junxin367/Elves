@@ -53,10 +53,12 @@ export interface ScheduledMessageControllerDeps {
   readonly isWithdrawalSupported: () => boolean;
   readonly isEditingSupported?: () => boolean;
   readonly isReadOnly: (threadId?: string | null) => boolean;
-  readonly isBusyOrLocked?: () => boolean;
-  readonly isEditingMessageOrQueue?: () => boolean;
+  readonly isBusyOrLocked?: (threadId?: string | null) => boolean;
+  readonly isEditingMessageOrQueue?: (threadId?: string | null) => boolean;
   readonly getSelectedThreadId: () => string | null;
   readonly getScopeKey: () => string;
+  readonly getAuthConnectionKey?: () => string;
+  readonly isSideThreadActive?: (threadId: string) => boolean;
   readonly getThreadRevision?: (threadId: string) => number;
   readonly onNotice?: (message: string, isError?: boolean) => void;
   readonly onSummaryUpdated?: (threadId: string, summary: ScheduledMessageSummary | null, revision: number) => void;
@@ -215,6 +217,217 @@ interface InFlightRead {
   promise: Promise<readonly ScheduledMessageItem[]>;
 }
 
+interface SideScheduledEntry {
+  readonly authKey: string;
+  readonly items: readonly ScheduledMessageItem[];
+  readonly readDone: boolean;
+}
+
+interface ScheduledWithdrawalOptions {
+  readonly currentDraftEmpty?: boolean;
+  readonly withdrawalId?: string;
+  readonly allowNonSelectedThread?: boolean;
+  readonly validateBeforeWithdraw?: (previewDraft: ScheduledWithdrawalDraftResult) => string;
+}
+
+interface ScheduledWithdrawalOutcome {
+  readonly ok: boolean;
+  readonly draft?: ScheduledWithdrawalDraftResult;
+  readonly reason?: string;
+  readonly replacedCurrent?: boolean;
+}
+
+async function fetchScheduledMessagesForThread(
+  deps: ScheduledMessageControllerDeps,
+  threadId: string,
+  signal: AbortSignal,
+): Promise<readonly ScheduledMessageItem[]> {
+  const res = await deps.callJson<{
+    readonly messages?: readonly unknown[];
+    readonly revision?: number;
+    readonly summary?: unknown;
+  }>("/api/read/scheduledMessages", { threadId }, { signal, resourcePriority: "foreground" });
+  const nextItems = (Array.isArray(res?.messages) ? res.messages : []).map(normalizeScheduledMessageRow).filter((x): x is ScheduledMessageItem => x !== null);
+  const revision = typeof res?.revision === "number" && Number.isSafeInteger(res.revision) ? res.revision : null;
+  const prevRev = deps.getThreadRevision?.(threadId) ?? -1;
+  if (revision !== null && revision >= prevRev) {
+    deps.onSummaryUpdated?.(threadId, normalizeScheduledSummary(res?.summary), revision);
+  }
+  return nextItems;
+}
+
+function createSideScheduledStore(params: {
+  readonly deps: ScheduledMessageControllerDeps;
+  readonly readAuthKey: () => string;
+  readonly isDisposed: () => boolean;
+  readonly emit: () => void;
+}) {
+  const { deps, readAuthKey, isDisposed, emit } = params;
+  const itemsByThread = new Map<string, SideScheduledEntry>();
+  const inFlightReads = new Map<string, InFlightRead>();
+
+  const retire = (targetThreadId?: string): void => {
+    if (targetThreadId) {
+      const prev = inFlightReads.get(targetThreadId);
+      inFlightReads.delete(targetThreadId);
+      const entry = itemsByThread.get(targetThreadId);
+      if (entry) itemsByThread.set(targetThreadId, { ...entry, readDone: false });
+      prev?.controller.abort();
+      return;
+    }
+    for (const [, req] of inFlightReads) req.controller.abort();
+    inFlightReads.clear();
+    for (const [tid, entry] of itemsByThread) itemsByThread.set(tid, { ...entry, readDone: false });
+  };
+
+  const reload = async (threadId: string, options: { readonly onlyIfNeeded?: boolean } = {}): Promise<readonly ScheduledMessageItem[]> => {
+    const authKey = readAuthKey();
+    const scopeKey = `side:${authKey}:${threadId}`;
+    const existingEntry = itemsByThread.get(threadId);
+    if (deps.isHidden() || deps.isPageLeaving() || !deps.isConnected() || !deps.isSupported()) {
+      return existingEntry && (!authKey || existingEntry.authKey === authKey) ? existingEntry.items : [];
+    }
+    const existingReq = inFlightReads.get(threadId);
+    if (existingReq && existingReq.scopeKey === scopeKey) {
+      if (!options.onlyIfNeeded) existingReq.again = true;
+      return existingReq.promise;
+    }
+    if (options.onlyIfNeeded && existingEntry && existingEntry.readDone && existingEntry.authKey === authKey) {
+      return existingEntry.items;
+    }
+    retire(threadId);
+    const controller = new AbortController();
+    const request: InFlightRead = { scopeKey, controller, again: false, promise: Promise.resolve([]) };
+    inFlightReads.set(threadId, request);
+    const isCurrent = () => !isDisposed() && inFlightReads.get(threadId) === request && !deps.isHidden() && !deps.isPageLeaving() && authKey === readAuthKey();
+    request.promise = (async () => {
+      try {
+        do {
+          request.again = false;
+          try {
+            const nextItems = await fetchScheduledMessagesForThread(deps, threadId, controller.signal);
+            if (!isCurrent()) return itemsByThread.get(threadId)?.items ?? [];
+            if (request.again) continue;
+            itemsByThread.set(threadId, { authKey, items: nextItems, readDone: true });
+            emit();
+          } catch (rawError) {
+            if (!isCurrent()) return itemsByThread.get(threadId)?.items ?? [];
+            if (!request.again) {
+              deps.onNotice?.(`定时消息读取失败：${toApiError(rawError, "读取失败").message}`, true);
+            }
+          }
+        } while (request.again);
+      } finally {
+        if (inFlightReads.get(threadId) === request) inFlightReads.delete(threadId);
+      }
+      const latest = itemsByThread.get(threadId);
+      return latest && latest.authKey === authKey ? latest.items : [];
+    })();
+    return request.promise;
+  };
+
+  return {
+    has: (threadId: string) => itemsByThread.has(threadId),
+    get: (threadId: string) => {
+      const entry = itemsByThread.get(threadId);
+      if (!entry) return null;
+      const authKey = readAuthKey();
+      return entry.authKey && authKey && entry.authKey !== authKey ? [] : entry.items;
+    },
+    retire,
+    reload,
+    removeItem: (threadId: string, messageId: string) => {
+      const sideEntry = itemsByThread.get(threadId);
+      if (!sideEntry) return;
+      retire(threadId);
+      itemsByThread.set(threadId, { ...sideEntry, items: sideEntry.items.filter(entry => entry.id !== messageId) });
+      emit();
+    },
+    clear: () => itemsByThread.clear(),
+  };
+}
+
+async function runScheduledWithdrawal(params: {
+  readonly deps: ScheduledMessageControllerDeps;
+  readonly message: ScheduledMessageItem;
+  readonly options: ScheduledWithdrawalOptions;
+  readonly threadId: string;
+  readonly isSideTarget: boolean;
+  readonly isTargetScopeUnchanged: () => boolean;
+  readonly onConfirmedRemoved: () => void;
+  readonly onFinish: () => void;
+  readonly onReload: () => void;
+}): Promise<ScheduledWithdrawalOutcome> {
+  const { deps, message, options, threadId, isTargetScopeUnchanged, onConfirmedRemoved, onFinish, onReload } = params;
+  const payload = {
+    threadId,
+    messageId: message.id,
+    ...(typeof message.updatedAtMs === "number" ? { expectedUpdatedAtMs: message.updatedAtMs } : {}),
+  };
+  try {
+    // 用户要求撤回到统一编辑框：先读取并校验完整数据，再原子撤回；不再打开独立内容编辑弹窗。（LP-0145 / LP-0850）
+    const original = await deps.callJson<{
+      readonly ok?: boolean;
+      readonly threadId?: string;
+      readonly messageId?: string;
+      readonly sendAtMs?: number;
+      readonly draft?: Record<string, unknown>;
+    }>("/api/read/scheduledMessage", payload);
+    if (!isTargetScopeUnchanged() || !deps.isConnected() || deps.isReadOnly(threadId)) {
+      return { ok: false, reason: "会话状态已变化，已放弃撤回" };
+    }
+    if (!isValidScheduledWithdrawalResult(payload, original)) {
+      throw new Error("定时消息原数据不完整，尚未撤回");
+    }
+    const withdrawalId = options.withdrawalId || createIdempotencyKey(deps.randomId ? { randomId: deps.randomId } : undefined);
+    if (typeof options.validateBeforeWithdraw === "function") {
+      const previewDraft = buildScheduledWithdrawalDraft(
+        { sendAtMs: original.sendAtMs as number, draft: original.draft as Readonly<Record<string, unknown>> },
+        withdrawalId,
+      );
+      const mergeBlocked = options.validateBeforeWithdraw(previewDraft);
+      if (mergeBlocked) {
+        deps.onNotice?.(mergeBlocked, true);
+        return { ok: false, reason: mergeBlocked };
+      }
+    }
+    const receipt = await deps.callJson<
+      ReceiptEnvelope<{
+        readonly ok?: boolean;
+        readonly threadId?: string;
+        readonly messageId?: string;
+        readonly sendAtMs?: number;
+        readonly draft?: Record<string, unknown>;
+        readonly message?: string;
+      }>
+    >("/api/action/withdrawScheduledMessage", payload, { idempotencyKey: withdrawalId });
+    const state = normalizeReceiptEnvelopeState(receipt);
+    if (state !== "completed" || !receipt.result || !isValidScheduledWithdrawalResult(payload, receipt.result)) {
+      const msg =
+        typeof receipt?.result?.message === "string" && receipt.result.message.trim()
+          ? receipt.result.message.trim()
+          : state === "failed"
+            ? "定时消息撤回失败"
+            : "定时消息撤回结果待确认，请核对回执";
+      deps.onNotice?.(msg, true);
+      return { ok: false, reason: msg };
+    }
+    onConfirmedRemoved();
+    const nextDraft = buildScheduledWithdrawalDraft(
+      { sendAtMs: receipt.result.sendAtMs as number, draft: receipt.result.draft as Readonly<Record<string, unknown>> },
+      withdrawalId,
+    );
+    return { ok: true, draft: nextDraft, replacedCurrent: options.currentDraftEmpty !== false };
+  } catch (rawError) {
+    const err = toApiError(rawError, "定时消息撤回失败");
+    deps.onNotice?.(err.message, true);
+    return { ok: false, reason: err.message };
+  } finally {
+    onFinish();
+    if (isTargetScopeUnchanged()) onReload();
+  }
+}
+
 export function createScheduledMessageController(deps: ScheduledMessageControllerDeps) {
   let loadedThreadId: string | null = null;
   let loadedScopeKey = "";
@@ -234,6 +447,7 @@ export function createScheduledMessageController(deps: ScheduledMessageControlle
     withdrawingId: null,
   });
 
+  const readAuthKey = (): string => deps.getAuthConnectionKey?.() ?? "";
   const emit = () => {
     cachedSnapshot = Object.freeze({
       threadId: loadedThreadId,
@@ -248,28 +462,43 @@ export function createScheduledMessageController(deps: ScheduledMessageControlle
       } catch {}
     }
   };
+  const sideStore = createSideScheduledStore({ deps, readAuthKey, isDisposed: () => disposed, emit });
 
-  const getEditBlockReason = (message: ScheduledMessageItem | null | undefined): string => {
+  const isAllowedTargetThread = (threadId: string | null | undefined, allowNonSelected = false): boolean => {
+    if (!threadId) return false;
+    if (threadId === deps.getSelectedThreadId()) return true;
+    return allowNonSelected || sideStore.has(threadId) || deps.isSideThreadActive?.(threadId) === true;
+  };
+
+  const getEditBlockReason = (message: ScheduledMessageItem | null | undefined, options?: { readonly allowNonSelectedThread?: boolean }): string => {
     const canWithdraw = deps.isWithdrawalSupported() || deps.isEditingSupported?.() === true;
     if (!canWithdraw) return "当前服务版本不支持编辑定时消息";
-    if (!deps.isConnected() || deps.isReadOnly(message?.threadId ?? deps.getSelectedThreadId())) return "当前会话不可编辑";
-    if (!message || (message.threadId && message.threadId !== deps.getSelectedThreadId())) return "定时消息已被删除或已发送";
+    const targetThreadId = message?.threadId ?? deps.getSelectedThreadId();
+    if (!deps.isConnected() || deps.isReadOnly(targetThreadId)) return "当前会话不可编辑";
+    if (!message || (message.threadId && !isAllowedTargetThread(message.threadId, options?.allowNonSelectedThread === true))) {
+      return "定时消息已被删除或已发送";
+    }
     if (message.canEdit !== true) return message.editDisabledReason || "定时消息已进入发送流程，无法编辑";
-    if (deps.isBusyOrLocked?.() === true) return "请等待当前操作完成后再取回";
-    if (deps.isEditingMessageOrQueue?.() === true) return "请先完成当前消息编辑";
+    if (deps.isBusyOrLocked?.(targetThreadId) === true) return "请等待当前操作完成后再取回";
+    if (deps.isEditingMessageOrQueue?.(targetThreadId) === true) return "请先完成当前消息编辑";
     return "";
   };
 
-  const retireScheduledMessageRead = (): void => {
-    // 按 6072e9be6 恢复（LP-0353）：退后台或断线仅取消在途列表读取，保留已显示列表与所有写回执。
+  const abortMainRead = (): void => {
     const prev = inFlightRead;
     inFlightRead = null;
     readScopeKey = null;
     prev?.controller.abort();
   };
 
+  const retireScheduledMessageRead = (): void => {
+    // 按 6072e9be6 恢复（LP-0353）：退后台或断线仅取消在途列表读取，保留已显示列表与所有写回执。
+    abortMainRead();
+    sideStore.retire();
+  };
+
   const clearForEmptyThread = (): void => {
-    retireScheduledMessageRead();
+    abortMainRead();
     if (items.length > 0 || loadedThreadId !== null) {
       items = [];
       loadedThreadId = null;
@@ -280,14 +509,21 @@ export function createScheduledMessageController(deps: ScheduledMessageControlle
 
   const reloadScheduledMessages = async (
     threadId: string | null = deps.getSelectedThreadId(),
-    options: { readonly onlyIfNeeded?: boolean } = {},
+    options: { readonly onlyIfNeeded?: boolean; readonly allowNonSelectedThread?: boolean } = {},
   ): Promise<readonly ScheduledMessageItem[]> => {
     if (disposed) return items;
     if (!threadId) {
       clearForEmptyThread();
       return [];
     }
-    if (deps.isHidden() || deps.isPageLeaving() || !deps.isConnected() || threadId !== deps.getSelectedThreadId() || !deps.isSupported()) {
+    if (threadId !== deps.getSelectedThreadId()) {
+      return isAllowedTargetThread(threadId, options.allowNonSelectedThread === true)
+        ? sideStore.reload(threadId, options)
+        : loadedThreadId === threadId
+          ? items
+          : [];
+    }
+    if (deps.isHidden() || deps.isPageLeaving() || !deps.isConnected() || !deps.isSupported()) {
       return loadedThreadId === threadId ? items : [];
     }
     const scopeKey = deps.getScopeKey();
@@ -298,44 +534,28 @@ export function createScheduledMessageController(deps: ScheduledMessageControlle
     if (options.onlyIfNeeded && readScopeKey === scopeKey) {
       return loadedThreadId === threadId && loadedScopeKey === scopeKey ? items : [];
     }
-    retireScheduledMessageRead();
+    abortMainRead();
     const controller = new AbortController();
-    const request: InFlightRead = {
-      scopeKey,
-      controller,
-      again: false,
-      promise: Promise.resolve([]),
-    };
+    const request: InFlightRead = { scopeKey, controller, again: false, promise: Promise.resolve([]) };
     readScopeKey = scopeKey;
     inFlightRead = request;
     const isCurrent = () => !disposed && inFlightRead === request && !deps.isHidden() && !deps.isPageLeaving() && scopeKey === deps.getScopeKey();
-
     request.promise = (async () => {
       try {
         do {
           request.again = false;
           try {
-            const res = await deps.callJson<{
-              readonly messages?: readonly unknown[];
-              readonly revision?: number;
-              readonly summary?: unknown;
-            }>("/api/read/scheduledMessages", { threadId }, { signal: controller.signal, resourcePriority: "foreground" });
+            const nextItems = await fetchScheduledMessagesForThread(deps, threadId, controller.signal);
             if (!isCurrent()) return items;
             if (request.again) continue;
-            items = (Array.isArray(res?.messages) ? res.messages : []).map(normalizeScheduledMessageRow).filter((x): x is ScheduledMessageItem => x !== null);
+            items = nextItems;
             loadedThreadId = threadId;
             loadedScopeKey = scopeKey;
             emit();
-            const revision = typeof res?.revision === "number" && Number.isSafeInteger(res.revision) ? res.revision : null;
-            const prevRev = deps.getThreadRevision?.(threadId) ?? -1;
-            if (revision !== null && revision >= prevRev) {
-              deps.onSummaryUpdated?.(threadId, normalizeScheduledSummary(res?.summary), revision);
-            }
           } catch (rawError) {
             if (!isCurrent()) return items;
             if (!request.again) {
-              const err = toApiError(rawError, "读取失败");
-              deps.onNotice?.(`定时消息读取失败：${err.message}`, true);
+              deps.onNotice?.(`定时消息读取失败：${toApiError(rawError, "读取失败").message}`, true);
             }
           }
         } while (request.again);
@@ -351,12 +571,12 @@ export function createScheduledMessageController(deps: ScheduledMessageControlle
     message: Pick<ScheduledMessageItem, "id" | "threadId">,
   ): Promise<{ readonly ok: boolean; readonly message?: string }> => {
     const threadId = (message.threadId || deps.getSelectedThreadId() || "").trim();
-    if (!message?.id || !threadId || !deps.isConnected() || deps.isReadOnly(threadId)) {
+    if (!message?.id || !threadId || !deps.isConnected() || deps.isReadOnly(threadId) || cancellingIds.has(message.id)) {
       return { ok: false };
     }
-    if (cancellingIds.has(message.id)) return { ok: false };
     cancellingIds.add(message.id);
     emit();
+    const isSideTarget = threadId !== deps.getSelectedThreadId();
     try {
       const key = createIdempotencyKey(deps.randomId ? { randomId: deps.randomId } : undefined);
       const receipt = await deps.callJson<ReceiptEnvelope<{ readonly ok?: boolean; readonly message?: string }>>(
@@ -369,10 +589,10 @@ export function createScheduledMessageController(deps: ScheduledMessageControlle
       if (state === "failed") {
         const reason = typeof receipt?.result?.message === "string" && receipt.result.message.trim() ? receipt.result.message.trim() : "定时消息取消失败";
         deps.onNotice?.(reason, true);
-        await reloadScheduledMessages(threadId);
+        await reloadScheduledMessages(threadId, { allowNonSelectedThread: isSideTarget });
         return { ok: false, message: reason };
       }
-      await reloadScheduledMessages(threadId);
+      await reloadScheduledMessages(threadId, { allowNonSelectedThread: isSideTarget });
       return { ok: true };
     } catch (rawError) {
       const err = toApiError(rawError, "定时消息取消失败");
@@ -386,97 +606,47 @@ export function createScheduledMessageController(deps: ScheduledMessageControlle
 
   const withdrawScheduledMessageForEdit = async (
     message: ScheduledMessageItem,
-    options: { readonly currentDraftEmpty?: boolean; readonly withdrawalId?: string } = {},
-  ): Promise<{
-    readonly ok: boolean;
-    readonly draft?: ScheduledWithdrawalDraftResult;
-    readonly reason?: string;
-    readonly replacedCurrent?: boolean;
-  }> => {
-    const blocked = getEditBlockReason(message);
+    options: ScheduledWithdrawalOptions = {},
+  ): Promise<ScheduledWithdrawalOutcome> => {
+    const blocked = getEditBlockReason(message, { allowNonSelectedThread: options.allowNonSelectedThread });
     if (blocked) {
       deps.onNotice?.(blocked, true);
       return { ok: false, reason: blocked };
     }
     const threadId = (message.threadId || deps.getSelectedThreadId() || "").trim();
+    const isSideTarget = threadId !== deps.getSelectedThreadId();
     const scopeAtStart = deps.getScopeKey();
-    const payload = {
-      threadId,
-      messageId: message.id,
-      ...(typeof message.updatedAtMs === "number" ? { expectedUpdatedAtMs: message.updatedAtMs } : {}),
-    };
+    const authAtStart = readAuthKey();
     withdrawingId = message.id;
     emit();
-    try {
-      // 用户要求撤回到统一编辑框：先读取并校验完整数据，再原子撤回；不再打开独立内容编辑弹窗。（LP-0145 / LP-0850）
-      const original = await deps.callJson<{
-        readonly ok?: boolean;
-        readonly threadId?: string;
-        readonly messageId?: string;
-        readonly sendAtMs?: number;
-        readonly draft?: Record<string, unknown>;
-      }>("/api/read/scheduledMessage", payload);
-      if (scopeAtStart !== deps.getScopeKey() || !deps.isConnected() || deps.isReadOnly(threadId)) {
-        return { ok: false, reason: "会话状态已变化，已放弃撤回" };
-      }
-      if (!isValidScheduledWithdrawalResult(payload, original)) {
-        throw new Error("定时消息原数据不完整，尚未撤回");
-      }
-      const withdrawalId = options.withdrawalId || createIdempotencyKey(deps.randomId ? { randomId: deps.randomId } : undefined);
-      const receipt = await deps.callJson<
-        ReceiptEnvelope<{
-          readonly ok?: boolean;
-          readonly threadId?: string;
-          readonly messageId?: string;
-          readonly sendAtMs?: number;
-          readonly draft?: Record<string, unknown>;
-          readonly message?: string;
-        }>
-      >("/api/action/withdrawScheduledMessage", payload, { idempotencyKey: withdrawalId });
-      const state = normalizeReceiptEnvelopeState(receipt);
-      if (state !== "completed" || !receipt.result || !isValidScheduledWithdrawalResult(payload, receipt.result)) {
-        const msg =
-          typeof receipt?.result?.message === "string" && receipt.result.message.trim()
-            ? receipt.result.message.trim()
-            : state === "failed"
-              ? "定时消息撤回失败"
-              : "定时消息撤回结果待确认，请核对回执";
-        deps.onNotice?.(msg, true);
-        return { ok: false, reason: msg };
-      }
-      // 成功回执已确认原任务撤回，立即从当前列表移除等待项，防止迟到列表重现。
-      if (loadedThreadId === threadId) {
-        retireScheduledMessageRead();
-        items = items.filter(entry => entry.id !== message.id);
+    return runScheduledWithdrawal({
+      deps,
+      message,
+      options,
+      threadId,
+      isSideTarget,
+      isTargetScopeUnchanged: () => (isSideTarget ? authAtStart === readAuthKey() : scopeAtStart === deps.getScopeKey()),
+      onConfirmedRemoved: () => {
+        if (loadedThreadId === threadId) {
+          abortMainRead();
+          items = items.filter(entry => entry.id !== message.id);
+          emit();
+        }
+        sideStore.removeItem(threadId, message.id);
+      },
+      onFinish: () => {
+        withdrawingId = null;
         emit();
-      }
-      const nextDraft = buildScheduledWithdrawalDraft(
-        {
-          sendAtMs: receipt.result.sendAtMs as number,
-          draft: receipt.result.draft as Readonly<Record<string, unknown>>,
-        },
-        withdrawalId,
-      );
-      return {
-        ok: true,
-        draft: nextDraft,
-        replacedCurrent: options.currentDraftEmpty !== false,
-      };
-    } catch (rawError) {
-      const err = toApiError(rawError, "定时消息撤回失败");
-      deps.onNotice?.(err.message, true);
-      return { ok: false, reason: err.message };
-    } finally {
-      withdrawingId = null;
-      emit();
-      if (scopeAtStart === deps.getScopeKey()) {
-        void reloadScheduledMessages(threadId);
-      }
-    }
+      },
+      onReload: () => {
+        void reloadScheduledMessages(threadId, { allowNonSelectedThread: isSideTarget });
+      },
+    });
   };
 
   const resetForAuthChange = (): void => {
     retireScheduledMessageRead();
+    sideStore.clear();
     items = [];
     loadedThreadId = null;
     loadedScopeKey = "";
@@ -486,10 +656,12 @@ export function createScheduledMessageController(deps: ScheduledMessageControlle
   };
 
   const getItemsForThread = (threadId: string | null): readonly ScheduledMessageItem[] => {
-    if (!threadId || loadedThreadId !== threadId) return [];
-    const currentScope = deps.getScopeKey();
-    if (loadedScopeKey && currentScope && loadedScopeKey !== currentScope) return [];
-    return items;
+    if (!threadId) return [];
+    if (loadedThreadId === threadId) {
+      const currentScope = deps.getScopeKey();
+      return loadedScopeKey && currentScope && loadedScopeKey !== currentScope ? [] : items;
+    }
+    return sideStore.get(threadId) ?? [];
   };
 
   return {
@@ -510,6 +682,7 @@ export function createScheduledMessageController(deps: ScheduledMessageControlle
     dispose: (): void => {
       disposed = true;
       retireScheduledMessageRead();
+      sideStore.clear();
       listeners.clear();
     },
   };

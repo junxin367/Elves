@@ -7343,8 +7343,9 @@ test("[LP-0021/0024/0027/0029/0135/0339/0340/0682/0683/0794/0800] Wave4 G4-C 侧
   assert.equal(openedPayload?.threadId, "s-29", "隐藏面板等待创建完成须静默替换标签");
   assert.equal(openedPayload?.revealSidePanel, false, "隐藏面板等待创建完成不得自动强弹面板");
 
-  // 5) LP-0135: SideSessionView 接入按父会话身份绑定的本地文件右键菜单
-  assert.match(sideViewSrc, /useSideLocalFileMenu/, "SideSessionView 须接入父会话身份本地文件右键菜单");
+  // 5) LP-0135: SideSessionView 接入按父会话身份绑定的本地文件右键菜单（已拆入 useSideSessionBindings.ts）
+  const sideBindingsSrc = readFileSync(path.join(READER_DIR, "useSideSessionBindings.ts"), "utf8");
+  assert.match(`${sideViewSrc}\n${sideBindingsSrc}`, /useSideLocalFileMenu/, "SideSessionView 须接入父会话身份本地文件右键菜单");
 
   // 6) LP-0339: 冷却期 inProgress 短快照合并不得截断本地更长的流式内容
   const merged339 = convMod.mergeHistoryItemsWithLive(

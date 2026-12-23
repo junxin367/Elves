@@ -131,8 +131,9 @@ import {
   stripPersistedDraftMeta,
   syncProtocolCreationTarget,
 } from "./conversation/composerModel";
+import { subscribeStandalonePreviewOpenTab } from "./FilePreviewStandaloneApp";
 import { LoginScreen } from "./LoginScreen";
-import { independentWindowAvailable, useLocalFileContextMenu } from "./localFileMenuController";
+import { independentWindowAvailable, openLocalFileInBrowser, useLocalFileContextMenu } from "./localFileMenuController";
 import {
   type ReaderBackgroundTaskItem,
   type ReaderSideSessionData,
@@ -206,9 +207,12 @@ import {
   type RememberedNewChatChoice,
   canSelectRelatedView,
   createSideThreadCreationWaitQueue,
+  executeScheduledMessageWithdrawToDraft,
   insertWorkspaceFileMentionFromMenu,
   parseCodexCreationDefaults,
   resolveMainThreadSentMessageEditAllowed,
+  shouldBlockClaudeGoalAddingAttachments,
+  shouldBlockClaudeGoalToggleWithAttachments,
   useExternalOwnershipActions,
   useWorkspaceRootAux,
 } from "./useWorkspaceRootAux";
@@ -232,6 +236,7 @@ import {
   resolveAnyBackendConnected,
   resolveApprovalsAllowed,
   resolveBackendConnected,
+  resolveReaderTargetIdentity,
   installSessionWindowTitleObserver,
   resolveSessionWindowDocumentTitle,
 } from "./workspaceViewProjectors";
@@ -3170,18 +3175,32 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   // 稳定透传给 WorkspaceReader / useOpenInAppsPrefetch 的打开方式查询回调，避免每次根组件渲染重建下游预热句柄（UIP-0003 / UIP-0237 / UIP-0299 / UIP-0305）。
   // 按 6072e9be6 恢复（LP-0263）：透传 signal 与 reuseInFlight: true 实现悬停预热与右键展开去重，并提供 onPeekOpenInApps 共享同工作区通用编辑器缓存。
   const handleLoadOpenInApps = useCallback(
-    async (target: { readonly path: string }, signal?: AbortSignal, opts?: { readonly force?: boolean }) => {
+    async (
+      target: { readonly path: string; readonly sourceThreadId?: string; readonly sourceProjectId?: string },
+      signal?: AbortSignal,
+      opts?: { readonly force?: boolean },
+    ) => {
+      const targetIdentity = resolveReaderTargetIdentity(readerIdentity, target);
       if (opts?.force) {
-        return (await reader.loadOpenInTargets(readerIdentity, target.path, { force: true, signal, reuseInFlight: false })).targets;
+        return (await reader.loadOpenInTargets(targetIdentity, target.path, { force: true, signal, reuseInFlight: false })).targets;
       }
-      return (await reader.loadOpenInTargets(readerIdentity, target.path, { signal, reuseInFlight: true })).targets;
+      return (await reader.loadOpenInTargets(targetIdentity, target.path, { signal, reuseInFlight: true })).targets;
     },
     [reader, readerIdentity],
   );
   const handlePeekOpenInApps = useCallback(
-    (target: { readonly path: string }) => reader.peekOpenInTargets(readerIdentity, target.path)?.targets ?? null,
+    (target: { readonly path: string; readonly sourceThreadId?: string; readonly sourceProjectId?: string }) =>
+      reader.peekOpenInTargets(resolveReaderTargetIdentity(readerIdentity, target), target.path)?.targets ?? null,
     [reader, readerIdentity],
   );
+  useEffect(() => {
+    return subscribeStandalonePreviewOpenTab(msg => {
+      const fallbackScopeKey = activeScopeKey ?? (msg.sourceThreadId ? `thread:${msg.sourceThreadId}` : `new:${msg.sourceProjectId ?? ""}`);
+      if (!fallbackScopeKey) return;
+      const targetIdentity = resolveReaderTargetIdentity({ ...readerIdentity, scopeKey: fallbackScopeKey }, msg);
+      void reader.openFileTab(targetIdentity, msg.path, { line: msg.line ?? undefined, mobileParentTabId: null });
+    });
+  }, [activeScopeKey, reader, readerIdentity]);
 
   const saveSharedSettings = useCallback(
     (patch: Record<string, unknown>) => runtime.settingsRuntimeBridge.sharedSettings.saveSharedSettings(patch),
@@ -7516,13 +7535,16 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           // 同步 ProseMirror 完整文档快照（含 text/skills/fileMentions/inlineQuotes/hasGoal/scheduledAtMs 及 _offset/_order），
           // 修复退格删除行内引用/芯片后 React 草稿残留导致后续引用或输入时旧胶囊复活（2026-12-18 补充 Bug 2）。
           onEditorSnapshotSync: snapshot => {
+            const blockedGoal =
+              snapshot.hasGoal &&
+              shouldBlockClaudeGoalToggleWithAttachments(activeBackend, Boolean(draftRef.current.goalMode), draftRef.current.attachments, showNotice);
             updateDraft(p => ({
               ...p,
               text: snapshot.text,
               skills: snapshot.skills,
               fileMentions: snapshot.fileMentions,
               inlineQuotes: snapshot.inlineQuotes,
-              goalMode: snapshot.hasGoal,
+              goalMode: blockedGoal ? false : snapshot.hasGoal,
               scheduledAtMs: snapshot.scheduledAtMs,
             }));
             composer.warmSessionOnInput({
@@ -7543,37 +7565,35 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           onClearAllQuotes: () => updateDraft(clearTopQuotesOnlyFromDraft),
           onRemoveAttachment: id => updateDraft(p => ({ ...p, attachments: p.attachments.filter(i => i.id !== id) })),
           onAddAttachments: (next, notice) => {
+            if (shouldBlockClaudeGoalAddingAttachments(activeBackend, Boolean(draftRef.current.goalMode), next, showNotice)) return;
             updateDraft(p => ({ ...p, attachments: [...p.attachments, ...next] }));
             if (notice) showNotice(notice);
           },
           onQuoteMessage: aux.handleQuoteMessage,
           onClearGoalMode: () => updateDraft(p => ({ ...p, goalMode: false })),
-          onToggleGoalMode: () => updateDraft(p => ({ ...p, goalMode: !p.goalMode })),
+          onToggleGoalMode: () => {
+            if (shouldBlockClaudeGoalToggleWithAttachments(activeBackend, Boolean(draftRef.current.goalMode), draftRef.current.attachments, showNotice)) {
+              return;
+            }
+            updateDraft(p => ({ ...p, goalMode: !p.goalMode }));
+          },
           onClearScheduledAt: () => updateDraft(p => ({ ...p, scheduledAtMs: null })),
           onSetScheduledAt: scheduledAtMs => updateDraft(p => ({ ...p, scheduledAtMs })),
           supportsScheduled: supportsScheduledMessages,
           scheduledMessages: creating ? [] : scheduledMsgCtrl.getItemsForThread(selectedThreadId),
           onEditScheduledMessage: supportsScheduledWithdrawal
             ? item => {
-                void scheduledMsgCtrl.withdrawScheduledMessageForEdit(item, { currentDraftEmpty: isComposerDraftEmpty(draftRef.current) }).then(res => {
-                  if (!res.ok || !res.draft) return;
-                  if (res.replacedCurrent) {
+                void executeScheduledMessageWithdrawToDraft({
+                  item,
+                  scheduledMsgCtrl,
+                  getCurrentDraft: () => draftRef.current,
+                  isDraftEmpty: isComposerDraftEmpty,
+                  onApplyDraft: nextDraft => {
                     draftDirtyRef.current = true;
-                    const nextDraft: ComposerDraftPayload = {
-                      ...EMPTY_COMPOSER_DRAFT,
-                      text: res.draft.text,
-                      skills: res.draft.skills as unknown as ComposerDraftPayload["skills"],
-                      fileMentions: res.draft.fileMentions as unknown as ComposerDraftPayload["fileMentions"],
-                      inlineQuotes: res.draft.inlineQuotes as unknown as ComposerDraftPayload["inlineQuotes"],
-                      attachments: res.draft.attachments as unknown as ComposerDraftPayload["attachments"],
-                      quotes: res.draft.quotes as unknown as ComposerDraftPayload["quotes"],
-                      goalMode: false,
-                      scheduledAtMs: res.draft.scheduledAtMs,
-                    };
                     setDraft(nextDraft);
                     if (selectedThreadId) void composer.saveDraft(selectedThreadId, nextDraft).catch(() => {});
                     composerEditorHandleRef.current?.focus?.();
-                  }
+                  },
                 });
               }
             : undefined,
@@ -8356,21 +8376,59 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
             : undefined,
           onReturnToConversation: handleReturnFromMobileSubagent,
           // 按 6072e9be6 恢复（LP-0191 / LP-0187）：previewUrl 为空时回落 localFileMenu.openBrowser(path) 满足「浏览器打开」要求。
-          onOpenExternalHtml: (path, previewUrl) => {
+          onOpenExternalHtml: (path, previewUrl, source) => {
             if (previewUrl && typeof window !== "undefined") {
               window.open(previewUrl, "_blank", "noopener,noreferrer");
               return;
             }
-            if (path) localFileMenu.openBrowser(path);
+            if (!path) return;
+            if (source?.sourceThreadId || source?.sourceProjectId) {
+              const srcProjRoot = source.sourceProjectId ? (sidebarData.projects.find(p => p.id === source.sourceProjectId)?.path ?? "") : "";
+              const resolvedPath =
+                isAndroidContainer && srcProjRoot && !/^(?:\/|[a-z]:[\\/]|\\\\)/iu.test(path)
+                  ? `${srcProjRoot.replace(/[\\/]+$/, "")}/${path.replaceAll("\\", "/").replace(/^\/+/, "")}`
+                  : path;
+              void openLocalFileInBrowser({
+                path: resolvedPath,
+                isAndroidContainer,
+                threadId: source.sourceThreadId ?? null,
+                projectId: source.sourceProjectId ?? null,
+                creating,
+                selectedThreadId,
+                request: (endpoint, init) => transport.request(endpoint, init),
+                onNotice: showNotice,
+              });
+              return;
+            }
+            localFileMenu.openBrowser(path);
           },
           // 按 6072e9be6 恢复（LP-0186 / LP-0304 / LP-0767）：向文件树/变更列表右键菜单补传浏览器打开、资源管理器定位与工作区绝对路径解析。
           onOpenBrowser: target => {
             const rel = target.repository ? `${target.repository}/${target.path}` : target.path;
+            if (target.sourceThreadId || target.sourceProjectId) {
+              const srcProjRoot = target.sourceProjectId ? (sidebarData.projects.find(p => p.id === target.sourceProjectId)?.path ?? "") : "";
+              const browserPath =
+                target.absolutePath ||
+                (isAndroidContainer && srcProjRoot && !/^(?:\/|[a-z]:[\\/]|\\\\)/iu.test(rel)
+                  ? `${srcProjRoot.replace(/[\\/]+$/, "")}/${rel.replaceAll("\\", "/").replace(/^\/+/, "")}`
+                  : rel);
+              void openLocalFileInBrowser({
+                path: browserPath,
+                isAndroidContainer,
+                threadId: target.sourceThreadId ?? null,
+                projectId: target.sourceProjectId ?? null,
+                creating,
+                selectedThreadId,
+                request: (endpoint, init) => transport.request(endpoint, init),
+                onNotice: showNotice,
+              });
+              return;
+            }
             localFileMenu.openBrowser(target.absolutePath || rel);
           },
           onRevealInFolder: target => {
             const rel = target.repository ? `${target.repository}/${target.path}` : target.path;
-            void reader.openInApplication(readerIdentity, "fileManager", { path: rel }).catch(err => {
+            void reader.openInApplication(resolveReaderTargetIdentity(readerIdentity, target), "fileManager", { path: rel }).catch(err => {
               const managerLabel = typeof document !== "undefined" && document.documentElement.dataset.platform === "macos" ? "Finder" : "File Explorer";
               showNotice(err instanceof Error ? err.message : `无法在 ${managerLabel} 中打开`, true);
             });
@@ -8380,10 +8438,20 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
             if (!rawPath) return null;
             if (/^(?:\/|[a-z]:[\\/]|\\\\)/iu.test(rawPath)) return rawPath;
             const rel = (target.repository ? `${target.repository}/${rawPath}` : rawPath).replaceAll("\\", "/").replace(/^\/+/, "");
-            const activeSession = activeScopeKey ? useReaderStore.getState().sessions[activeScopeKey] : undefined;
-            const tabRoot = activeSession?.tabs.find(t => t.filesMeta?.root || t.changesMeta?.root);
-            const fallbackCwd = readNonEmptyString(activeThreadMeta?.cwd) ?? sidebarData.projects.find(p => p.id === selectedProjectId)?.path ?? "";
-            const root = (tabRoot?.filesMeta?.root || tabRoot?.changesMeta?.root || fallbackCwd).trim().replace(/[\\/]+$/, "");
+            let root = "";
+            if (target.sourceProjectId && target.sourceProjectId !== selectedProjectId) {
+              root = (sidebarData.projects.find(p => p.id === target.sourceProjectId)?.path ?? "").trim().replace(/[\\/]+$/, "");
+            } else if (target.sourceThreadId && target.sourceThreadId !== selectedThreadId) {
+              const matchedThread =
+                sidebarData.groups.flatMap(g => g.threads ?? []).find(t => t.id === target.sourceThreadId) ??
+                sidebarData.recent.find(t => t.id === target.sourceThreadId);
+              root = (readNonEmptyString((matchedThread as Record<string, unknown> | undefined)?.cwd) ?? "").trim().replace(/[\\/]+$/, "");
+            } else {
+              const activeSession = activeScopeKey ? useReaderStore.getState().sessions[activeScopeKey] : undefined;
+              const tabRoot = activeSession?.tabs.find(t => t.filesMeta?.root || t.changesMeta?.root);
+              const fallbackCwd = readNonEmptyString(activeThreadMeta?.cwd) ?? sidebarData.projects.find(p => p.id === selectedProjectId)?.path ?? "";
+              root = (tabRoot?.filesMeta?.root || tabRoot?.changesMeta?.root || fallbackCwd).trim().replace(/[\\/]+$/, "");
+            }
             if (!root) return null;
             const useBackslash = root.includes("\\");
             return `${root}${useBackslash ? "\\" : "/"}${useBackslash ? rel.replaceAll("/", "\\") : rel}`;
@@ -8393,7 +8461,8 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           onLoadOpenInApps: handleLoadOpenInApps,
           onPeekOpenInApps: handlePeekOpenInApps,
           onOpenInApp: (target, app) => {
-            void reader.openInApplication(readerIdentity, app.target, { path: target.path }).catch(err => {
+            const rel = target.repository ? `${target.repository}/${target.path}` : target.path;
+            void reader.openInApplication(resolveReaderTargetIdentity(readerIdentity, target), app.target, { path: rel }).catch(err => {
               showNotice(err instanceof Error ? err.message : "无法打开应用", true);
             });
           },
@@ -8437,9 +8506,18 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
               fallbackModelId={modelState.selectedId}
               fallbackReasoningEffort={modelState.effort}
               models={modelState.list}
+              scheduledMessages={scheduledMsgCtrl}
               isDesktopClient={isDesktopClient}
               isAndroidContainer={isAndroidContainer}
               createPromptEditor={hostDeps.createPromptEditor}
+              onOpenIndependentWindow={
+                independentWindowAvailable({ isDesktopClient })
+                  ? (path, line) =>
+                      void runtime.openPreviewInWindow(
+                        buildPreviewWindowTarget({ kind: "file", path, line, sourceThreadId: ctx.threadId }, { creating, selectedThreadId, selectedProjectId }),
+                      )
+                  : undefined
+              }
               onCopyText={copyText}
               onNotice={showNotice}
               onSyncSideState={handleSyncSideState}
@@ -8450,6 +8528,16 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
             <SubagentSessionView
               context={ctx}
               transport={transport}
+              reader={reader}
+              authEpoch={readerAuthEpoch}
+              workspaceOpenInSupported={workspaceOpenInSupported}
+              workspaceFileCapabilities={authState.capabilities.workspaceFileCapabilities === true}
+              workspacePathsExistSupported={authState.capabilities.workspacePathsExist === true}
+              explorerIconFallback={explorerIconFallback}
+              parentThreadId={selectedThreadId}
+              workspaceCwd={readNonEmptyString(activeThreadMeta?.cwd) ?? sidebarData.projects.find(p => p.id === selectedProjectId)?.path ?? ""}
+              workspaceLinuxCwd={readNonEmptyString(activeThreadRecord?.linuxCwd) ?? null}
+              wslDistribution={readNonEmptyString(activeThreadRecord?.wslDistribution) ?? fallbackThreadMeta?.wslDistribution ?? null}
               fallbackBackend={activeBackend}
               fallbackInstanceId={activeInstanceId}
               fallbackInstanceLabel={enabledInstances.find(item => item.id === activeInstanceId)?.label || activeBackend}
@@ -8459,7 +8547,19 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
               isDesktopClient={isDesktopClient}
               isAndroidContainer={isAndroidContainer}
               transportConnected={transportConnected}
+              onOpenIndependentWindow={
+                independentWindowAvailable({ isDesktopClient })
+                  ? (path, line) =>
+                      void runtime.openPreviewInWindow(
+                        buildPreviewWindowTarget(
+                          { kind: "file", path, line, sourceThreadId: ctx.threadId || selectedThreadId },
+                          { creating, selectedThreadId, selectedProjectId },
+                        ),
+                      )
+                  : undefined
+              }
               onCopyText={copyText}
+              onNotice={showNotice}
               onQuoteMessage={!authState.readOnly ? aux.handleQuoteMessage : undefined}
               inMobileFullScreen={effectiveIsMobile}
               collectedQuoteCount={draft.quotes.length + draft.inlineQuotes.length}

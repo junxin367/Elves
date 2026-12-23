@@ -10,7 +10,9 @@ import {
   type ConversationPaneProps,
   createConversationPaneIdentity,
 } from "../conversation/index";
+import { useLocalFileContextMenu } from "../localFileMenuController";
 import { createConversationController } from "../runtime/conversationController";
+import type { ReaderController } from "../runtime/readerController";
 import type { RuntimeTransport } from "../runtime/runtimeTransport";
 import { inferConversationBackend, projectTurnsToTranscript, readNonEmptyString } from "../workspaceViewProjectors";
 import type { ReaderSessionSlotContext } from "./ReaderExtensionViews";
@@ -18,6 +20,16 @@ import type { ReaderSessionSlotContext } from "./ReaderExtensionViews";
 export interface SubagentSessionViewProps {
   readonly context: ReaderSessionSlotContext;
   readonly transport: RuntimeTransport;
+  readonly reader?: ReaderController;
+  readonly authEpoch?: number;
+  readonly workspaceOpenInSupported?: boolean;
+  readonly workspaceFileCapabilities?: boolean;
+  readonly workspacePathsExistSupported?: boolean;
+  readonly explorerIconFallback?: string | null;
+  readonly parentThreadId?: string | null;
+  readonly workspaceCwd?: string;
+  readonly workspaceLinuxCwd?: string | null;
+  readonly wslDistribution?: string | null;
   readonly fallbackBackend: ConversationBackend;
   readonly fallbackInstanceId: string;
   readonly fallbackInstanceLabel: string;
@@ -27,7 +39,9 @@ export interface SubagentSessionViewProps {
   readonly isDesktopClient?: boolean;
   readonly isAndroidContainer?: boolean;
   readonly transportConnected?: boolean;
+  readonly onOpenIndependentWindow?: (path: string, line?: number | null) => void;
   readonly onCopyText?: (value: string) => void;
+  readonly onNotice?: (message: string, isError?: boolean) => void;
   /** 按 6072e9be6 恢复（LP-0191）：旧位置 scripts/quote-references.test.mjs:2441；只读子智能体跨面板划词引用至主会话编辑区。 */
   readonly onQuoteMessage?: ConversationPaneProps["onQuoteMessage"];
   readonly inMobileFullScreen?: boolean;
@@ -144,24 +158,25 @@ export function createSubagentReadPollController(options: SubagentReadPollContro
  * - 强制以 paneKind="subagent" + readOnly=true 实例化 ConversationPane，自动展示 36px SubagentMetaHeader 与只读正文，隐藏输入框、编辑与 Fork；
  * - 兼容 PC 右侧标签页与手机独立整页，点击文件引用交由所属子智能体上下文打开。
  */
-export function SubagentSessionView({
-  context,
-  transport,
-  fallbackBackend,
-  fallbackInstanceId,
-  fallbackInstanceLabel,
-  fallbackModelId,
-  fallbackReasoningEffort,
-  models,
-  isDesktopClient = false,
-  isAndroidContainer = false,
-  transportConnected = true,
-  onCopyText,
-  onQuoteMessage,
-  inMobileFullScreen,
-  collectedQuoteCount,
-  onReturnToConversationFromMobileScreen,
-}: SubagentSessionViewProps) {
+export function SubagentSessionView(props: SubagentSessionViewProps) {
+  const {
+    context,
+    transport,
+    fallbackBackend,
+    fallbackInstanceId,
+    fallbackInstanceLabel,
+    fallbackModelId,
+    fallbackReasoningEffort,
+    models,
+    isDesktopClient = false,
+    isAndroidContainer = false,
+    transportConnected = true,
+    onCopyText,
+    onQuoteMessage,
+    inMobileFullScreen,
+    collectedQuoteCount,
+    onReturnToConversationFromMobileScreen,
+  } = props;
   const { threadId, visible, tab, onOpenFile } = context;
   const threadSlice = workspaceStores.threadLive(state => (threadId ? state.byThreadId[threadId] : undefined));
   const [loading, setLoading] = useState(false);
@@ -332,6 +347,66 @@ export function SubagentSessionView({
 
   // 按 6072e9be6 恢复（LP-0004）：旧位置 assets/harness/features/messages/edited-files.js:16-30,427；透传子智能体线程工作目录以相对路径渲染已编辑文件卡。
   const threadCwd = readNonEmptyString(rawThread?.cwd);
+  const subagentCwd = threadCwd || props.workspaceCwd || "";
+  const subagentLinuxCwd = threadCwd
+    ? typeof rawThread?.linuxCwd === "string"
+      ? rawThread.linuxCwd
+      : null
+    : typeof rawThread?.linuxCwd === "string"
+      ? rawThread.linuxCwd
+      : (props.workspaceLinuxCwd ?? null);
+  const subagentWslDistro = threadCwd
+    ? typeof rawThread?.wslDistribution === "string"
+      ? rawThread.wslDistribution
+      : null
+    : typeof rawThread?.wslDistribution === "string"
+      ? rawThread.wslDistribution
+      : (props.wslDistribution ?? null);
+  const parentFromScope = context.scopeKey.startsWith("thread:") ? context.scopeKey.slice(7) : null;
+  const effectiveParentId = parentFromScope || props.parentThreadId || null;
+  const readerIdentity = useMemo(
+    () => ({ scopeKey: context.scopeKey, threadId: effectiveParentId || threadId }),
+    [context.scopeKey, effectiveParentId, threadId],
+  );
+  const noopReader = useMemo(
+    () =>
+      ({
+        loadOpenInTargets: async () => ({ targets: [], root: "" }),
+        openInApplication: async () => {},
+      }) as unknown as ReaderController,
+    [],
+  );
+  const workspacePathsExistSupported = props.workspacePathsExistSupported === true;
+  const subagentFileMenu = useLocalFileContextMenu({
+    scopeKey: context.scopeKey,
+    authEpoch: props.authEpoch ?? 0,
+    readerIdentity,
+    workspaceCwd: subagentCwd,
+    workspaceLinuxCwd: subagentLinuxCwd,
+    wslDistribution: subagentWslDistro,
+    isDesktopClient: isDesktopClient === true,
+    isAndroidContainer: isAndroidContainer === true,
+    workspaceOpenIn: props.workspaceOpenInSupported === true,
+    workspaceFileCapabilities: props.workspaceFileCapabilities !== false,
+    workspacePathsExist: workspacePathsExistSupported,
+    explorerIconFallback: props.explorerIconFallback ?? null,
+    readOnly: true,
+    creating: false,
+    selectedThreadId: threadId,
+    selectedProjectId: null,
+    parentThreadId: effectiveParentId,
+    viewKind: "subagent",
+    skipGlobalOpenListener: true,
+    transport,
+    reader: props.reader ?? noopReader,
+    onOpenFile: (filePath, line) => onOpenFile?.(filePath, line ?? null),
+    onOpenIndependentWindow: props.onOpenIndependentWindow,
+    onQuoteFileMention: () => {},
+    onCopyText: text => onCopyText?.(text),
+    onShowNotice: (msg, isError) => props.onNotice?.(msg, isError),
+  });
+  const subagentScopeKey = threadId ? `${context.scopeKey}:subagent:${threadId}` : null;
+  const verifyImplicitFileRefs = Boolean(workspacePathsExistSupported && subagentFileMenu.canVerifyPaths() && threadId && subagentScopeKey);
   const items = useMemo(
     () => projectTurnsToTranscript(threadSlice?.turns, { backend, sessionPlan: threadSlice?.sessionPlan, cwd: threadCwd }),
     [backend, threadCwd, threadSlice?.sessionPlan, threadSlice?.turns],
@@ -368,6 +443,14 @@ export function SubagentSessionView({
       onCopyMessageText={text => onCopyText?.(text)}
       onCopyCode={code => onCopyText?.(code)}
       onOpenFileLink={onOpenFile ? (path, line, opts) => onOpenFile(path, line, opts?.projectId ?? undefined) : undefined}
+      onOpenBrowser={path => subagentFileMenu.openBrowser(path)}
+      getFileMenuOptions={subagentFileMenu.getFileMenuOptions}
+      prefetchFileContextMenu={subagentFileMenu.prefetchFileContextMenu}
+      verifyImplicitFileRefs={verifyImplicitFileRefs}
+      resolveImplicitFileRef={subagentFileMenu.peekPathExists}
+      probeImplicitFileRefs={subagentFileMenu.probePaths}
+      implicitFileRefOwnerKey={subagentScopeKey ? `${props.authEpoch ?? 0}:${subagentScopeKey}:${subagentCwd}` : undefined}
+      implicitFileRefCacheKey={subagentFileMenu.pathsOwnerKey}
       isDesktopClient={isDesktopClient}
       isAndroidContainer={isAndroidContainer}
       className="min-h-0 min-w-0 flex-1"

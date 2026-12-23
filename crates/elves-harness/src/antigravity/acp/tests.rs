@@ -687,22 +687,23 @@ async fn request_after_large_burst_is_handled_after_all_updates_without_starvati
     let started = std::time::Instant::now();
     emit(&client, frames).await;
     wait_log_len(&log, 3001).await;
-    let log = log.lock().unwrap();
-    assert_eq!(
-        log.last().map(String::as_str),
-        Some("req:tail"),
-        "请求必须排在 3000 帧通知之后"
-    );
-    assert_eq!(
-        log.iter().filter(|entry| entry.starts_with("u:")).count(),
-        3000
-    );
-    assert!(
-        started.elapsed() < Duration::from_secs(4),
-        "突发后请求不应被拖慢，实际 {:?}",
-        started.elapsed()
-    );
-    drop(log);
+    {
+        let log = log.lock().unwrap();
+        assert_eq!(
+            log.last().map(String::as_str),
+            Some("req:tail"),
+            "请求必须排在 3000 帧通知之后"
+        );
+        assert_eq!(
+            log.iter().filter(|entry| entry.starts_with("u:")).count(),
+            3000
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "突发后请求不应被拖慢，实际 {:?}",
+            started.elapsed()
+        );
+    }
     client.close().await;
 }
 

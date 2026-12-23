@@ -24,8 +24,9 @@ export function useSideLocalFileMenu(params: {
   readonly rawThread: Readonly<Record<string, unknown>> | undefined;
   readonly isReadOnly: boolean;
   readonly onOpenFile?: (path: string, line?: number | null) => void;
+  readonly onQuoteFileMention?: (path: string, isDir: boolean, sourceProjectId?: string) => void;
 }) {
-  const { props, threadId, rawThread, isReadOnly, onOpenFile } = params;
+  const { props, threadId, rawThread, isReadOnly, onOpenFile, onQuoteFileMention } = params;
   const parentFromScope = props.context.scopeKey.startsWith("thread:") ? props.context.scopeKey.slice(7) : null;
   const effectiveParentId = parentFromScope || props.parentThreadId || null;
   const rawThreadCwd = typeof rawThread?.cwd === "string" ? rawThread.cwd.trim() : "";
@@ -45,6 +46,7 @@ export function useSideLocalFileMenu(params: {
     : typeof rawThread?.wslDistribution === "string"
       ? rawThread.wslDistribution
       : (props.wslDistribution ?? null);
+  const rawProjectId = typeof rawThread?.projectId === "string" && rawThread.projectId.trim() ? rawThread.projectId.trim() : undefined;
   const readerIdentity = useMemo(
     () => ({ scopeKey: props.context.scopeKey, threadId: effectiveParentId || threadId }),
     [effectiveParentId, props.context.scopeKey, threadId],
@@ -76,13 +78,15 @@ export function useSideLocalFileMenu(params: {
     creating: false,
     selectedThreadId: threadId,
     selectedProjectId: null,
+    sourceProjectId: rawProjectId,
     parentThreadId: effectiveParentId,
     viewKind: "side",
     skipGlobalOpenListener: true,
     transport: props.transport,
     reader: props.reader ?? noopReader,
     onOpenFile: (path, line) => onOpenFile?.(path, line ?? null),
-    onQuoteFileMention: () => {},
+    onOpenIndependentWindow: props.onOpenIndependentWindow,
+    onQuoteFileMention: onQuoteFileMention ?? (() => {}),
     onCopyText: text => props.onCopyText?.(text),
     onShowNotice: (msg, isError) => props.onNotice?.(msg, isError),
   });

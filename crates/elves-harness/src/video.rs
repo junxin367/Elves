@@ -63,32 +63,17 @@ pub(super) fn video_mime_for_path(path: &FsPath) -> Option<&'static str> {
     }
 }
 
-fn eligible_video(source: &str) -> Option<Video> {
-    let source = source.trim();
-    if source.is_empty()
-        || source.len() > 32_767
-        || source.contains('\0')
-        || source.contains("://")
-        || source.to_ascii_lowercase().starts_with("file:")
-        || source.starts_with(r"\\")
-        || source.starts_with("//")
-    {
-        return None;
-    }
-    #[cfg(windows)]
-    let source = match source.as_bytes() {
-        [b'/', drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => &source[1..],
-        _ => source,
-    };
-    let path = PathBuf::from(source);
-    if !path.is_absolute() || !super::input_path_has_local_prefix(&path) {
-        return None;
-    }
+fn eligible_video(source: &str, wsl_distro: Option<&str>) -> Option<Video> {
+    let path = super::resolve_eligible_media_path(source, wsl_distro)?;
     let mime = video_mime_for_path(&path)?;
     Some(Video { path, mime })
 }
 
-pub(super) fn attach_item(controller: &HarnessController, item: &mut Value) {
+pub(super) fn attach_item(
+    controller: &HarnessController,
+    item: &mut Value,
+    wsl_distro: Option<&str>,
+) {
     if let Some(object) = item.as_object_mut() {
         object.remove("remoteVideos");
     }
@@ -127,7 +112,7 @@ pub(super) fn attach_item(controller: &HarnessController, item: &mut Value) {
         sources
             .into_iter()
             .filter_map(|source| {
-                let video = eligible_video(&source)?;
+                let video = eligible_video(&source, wsl_distro)?;
                 let name = video.path.file_name()?.to_string_lossy().into_owned();
                 let mime = video.mime;
                 let id = registry.register(video);
@@ -158,7 +143,7 @@ async fn local_file(video: &Video) -> Result<(PathBuf, std::fs::Metadata), ApiEr
     let path = tokio::fs::canonicalize(&video.path)
         .await
         .map_err(|_| ApiError::new(404, "视频文件不存在或无法读取"))?;
-    if !super::canonical_path_is_local(&path) {
+    if !super::canonical_media_path_is_allowed(&path) {
         return Err(ApiError::new(403, "视频不在本机固定磁盘"));
     }
     let metadata = tokio::fs::metadata(&path)

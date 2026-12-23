@@ -100,10 +100,6 @@ impl HarnessController {
         authorization: &HarnessAuthorization,
     ) -> Result<CrossProjectResolvedPaths, ApiError> {
         let mut out = CrossProjectResolvedPaths::default();
-        if payload["goalMode"] == true {
-            return Ok(out);
-        }
-
         // 先快速扫描是否存在任何携带项目来源标记的 quotes 或 fileMentions；无则免做额外上下文查询。
         let has_any_project_tagged = parsed_quotes.iter().any(|q| {
             q.source_project_id
@@ -395,7 +391,7 @@ impl HarnessController {
         write_codex_mentions: bool,
         authorization: &HarnessAuthorization,
     ) {
-        if payload["goalMode"] == true {
+        if payload["goalMode"] == true && cross_resolved.is_none_or(|c| c.raw_by_key.is_empty()) {
             if write_codex_mentions {
                 quote_refs::set_codex_workspace_mentions(payload, Vec::new());
             }

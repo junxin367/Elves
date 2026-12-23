@@ -14,6 +14,7 @@ mod r26_shared_primitives;
 mod remote_api_and_media;
 mod service_side_lifecycle;
 mod service_side_queue;
+mod ui027_boundaries;
 
 // 供 crate 内其他模块单元测试复用的既有夹具入口，保持原 `crate::tests::*` 路径与 `pub(crate)` 可见性不变。
 pub(crate) use helpers::{

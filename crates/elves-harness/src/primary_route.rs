@@ -1138,7 +1138,7 @@ mod tests {
         std::fs::write(&video_path, &video_bytes).unwrap();
         let mut video_item =
             json!({"type":"userMessage","content":[{"type":"localVideo","path":video_path}]});
-        super::super::video::attach_item(&controller, &mut video_item);
+        super::super::video::attach_item(&controller, &mut video_item, None);
         let video_path = video_item["remoteVideos"][0]["url"].as_str().unwrap();
         let video_url = format!("{url}{video_path}");
         let video = client

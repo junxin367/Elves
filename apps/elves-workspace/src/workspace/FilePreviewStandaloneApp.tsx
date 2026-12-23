@@ -2,7 +2,7 @@ import { Button, GlobalTextContextMenu, StateBlock, StateStage, cn, copyText as 
 import { type Dispatch, type MutableRefObject, type SetStateAction, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { safeInlineImageSource } from "../engines/markdown";
 import { installThemeObserver } from "../stores";
-import { openLocalFileInBrowser } from "./localFileMenuController";
+import { installLocalFileOpenListener, openLocalFileInBrowser } from "./localFileMenuController";
 import {
   DiffDetailView,
   FileDetailView,
@@ -48,6 +48,91 @@ export const PREVIEW_SIZE_TOKENS = new Set([
 export const PREVIEW_FONT_TOKENS = new Set(["ui-font-family", "code-font-family", "ui-font-weight", "code-font-weight"]);
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/u;
 const THREAD_ID_RE = /^[A-Za-z0-9_-]{1,120}$/;
+
+export const STANDALONE_PREVIEW_OPEN_TAB_CHANNEL = "elves-standalone-preview-open-tab";
+export const STANDALONE_PREVIEW_OPEN_TAB_STORAGE_KEY = "elves:standalone-preview-open-tab";
+
+export interface StandalonePreviewOpenTabMessage {
+  readonly nonce: string;
+  readonly path: string;
+  readonly line?: number | null;
+  readonly sourceThreadId?: string;
+  readonly sourceProjectId?: string;
+}
+
+export function dispatchStandalonePreviewOpenTab(payload: Omit<StandalonePreviewOpenTabMessage, "nonce">): boolean {
+  const path = typeof payload.path === "string" ? payload.path.trim() : "";
+  if (!path) return false;
+  const message: StandalonePreviewOpenTabMessage = {
+    nonce: `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+    path,
+    ...(typeof payload.line === "number" && Number.isSafeInteger(payload.line) && payload.line > 0 ? { line: payload.line } : {}),
+    ...(payload.sourceThreadId ? { sourceThreadId: payload.sourceThreadId } : {}),
+    ...(payload.sourceProjectId ? { sourceProjectId: payload.sourceProjectId } : {}),
+  };
+  let dispatched = false;
+  if (typeof BroadcastChannel === "function") {
+    try {
+      const bc = new BroadcastChannel(STANDALONE_PREVIEW_OPEN_TAB_CHANNEL);
+      bc.postMessage(message);
+      bc.close();
+      dispatched = true;
+    } catch {}
+  }
+  if (typeof window !== "undefined") {
+    try {
+      window.localStorage?.setItem(STANDALONE_PREVIEW_OPEN_TAB_STORAGE_KEY, JSON.stringify(message));
+      dispatched = true;
+    } catch {}
+  }
+  return dispatched;
+}
+
+export function subscribeStandalonePreviewOpenTab(handler: (msg: StandalonePreviewOpenTabMessage) => void): () => void {
+  if (typeof window === "undefined") return () => {};
+  const seenNonces = new Set<string>();
+  const accept = (raw: unknown) => {
+    if (!raw || typeof raw !== "object") return;
+    const rec = raw as Record<string, unknown>;
+    const nonce = typeof rec.nonce === "string" ? rec.nonce : "";
+    const path = typeof rec.path === "string" ? rec.path.trim() : "";
+    if (!nonce || !path || seenNonces.has(nonce)) return;
+    seenNonces.add(nonce);
+    if (seenNonces.size > 64) {
+      const oldest = seenNonces.values().next().value;
+      if (oldest) seenNonces.delete(oldest);
+    }
+    handler({
+      nonce,
+      path,
+      line: typeof rec.line === "number" && Number.isSafeInteger(rec.line) && rec.line > 0 ? rec.line : null,
+      sourceThreadId: typeof rec.sourceThreadId === "string" && rec.sourceThreadId.trim() ? rec.sourceThreadId.trim() : undefined,
+      sourceProjectId: typeof rec.sourceProjectId === "string" && rec.sourceProjectId.trim() ? rec.sourceProjectId.trim() : undefined,
+    });
+  };
+  let bc: BroadcastChannel | null = null;
+  if (typeof BroadcastChannel === "function") {
+    try {
+      bc = new BroadcastChannel(STANDALONE_PREVIEW_OPEN_TAB_CHANNEL);
+      bc.onmessage = ev => accept(ev?.data);
+    } catch {
+      bc = null;
+    }
+  }
+  const onStorage = (ev: StorageEvent) => {
+    if (ev.key !== STANDALONE_PREVIEW_OPEN_TAB_STORAGE_KEY || !ev.newValue) return;
+    try {
+      accept(JSON.parse(ev.newValue));
+    } catch {}
+  };
+  window.addEventListener("storage", onStorage);
+  return () => {
+    window.removeEventListener("storage", onStorage);
+    try {
+      bc?.close();
+    } catch {}
+  };
+}
 
 // 按 6072e9be6 恢复（LP-0837）：旧位置 assets/harness/workspace-preview.js:392-458
 export const STANDALONE_PREVIEW_LOADING_TEXT = "正在读取文件预览…";
@@ -516,6 +601,24 @@ function StandalonePreviewContent({
             }
           : undefined
       }
+      onOpenExternalHtml={filePath => {
+        void openLocalFileInBrowser({
+          path: filePath,
+          isAndroidContainer: false,
+          threadId: identity.threadId ?? null,
+          projectId: identity.projectId ?? null,
+          request: (endpoint, init) => transport.request(endpoint, init),
+          onNotice: (msg, isError) => showToast(msg, { variant: isError ? "error" : "info" }),
+        });
+      }}
+      onOpenFileLink={(filePath, line) => {
+        dispatchStandalonePreviewOpenTab({
+          path: filePath,
+          line: line ?? null,
+          sourceThreadId: identity.threadId ?? undefined,
+          sourceProjectId: identity.projectId ?? undefined,
+        });
+      }}
       onCopyText={onCopyText}
       onRefresh={() => void controller.loadFile(identity, activeTab.id, activeTab.path)}
       onScrollTopChange={scrollTop => store.getState().setTabScrollTop(activeTab.id, scrollTop, identity.scopeKey)}
@@ -666,6 +769,17 @@ export function FilePreviewStandaloneApp({ hostDeps = {}, initialTarget, classNa
     setBootState,
     setBootError,
   });
+
+  useEffect(() => {
+    return installLocalFileOpenListener({
+      isAndroidContainer: () => false,
+      getSelectedThreadId: () => targetRef.current?.threadId ?? null,
+      getSelectedProjectId: () => targetRef.current?.projectId ?? null,
+      isCreating: () => !targetRef.current?.threadId && Boolean(targetRef.current?.projectId),
+      request: (endpoint, init) => transport.request(endpoint, init),
+      onNotice: (msg, isError) => showToast(msg, { variant: isError ? "error" : "info" }),
+    });
+  }, [transport]);
 
   const handleCopyText = useCallback(async (text: string) => {
     await copyClipboardText(text, {

@@ -243,6 +243,23 @@ impl HarnessController {
                     | CommandAction::Queue(QueueAction::Edit)
             )
         );
+        let is_claude_target =
+            target.claude_thread || target.requested.as_deref() == Some("claude");
+        let is_claude_goal_action = is_claude_target
+            && (matches!(
+                action_kind,
+                HarnessAction::Command(CommandAction::SetGoal | CommandAction::UpdateGoal)
+            ) || payload["goalMode"] == true);
+        if is_claude_goal_action
+            && (payload["images"].as_array().is_some_and(|v| !v.is_empty())
+                || payload["files"].as_array().is_some_and(|v| !v.is_empty()))
+        {
+            return Err(ApiError::new(
+                400,
+                "Claude 原生目标需要 1–4000 个字符，暂不支持附件、Skill 路径或保留控制词",
+            )
+            .into());
+        }
         if desktop_images::has_refs(payload) {
             let _stage = send_timing::stage("attachmentsStageMs");
             // 用户要求全实例与全端统一暂存架构：桌面与远程设备均可提交归属自身的暂存原图引用，

@@ -1361,6 +1361,96 @@ pub(super) fn wsl_path(distribution: &str, path: &str) -> Result<PathBuf, ApiErr
     )))
 }
 
+/// 将单条会话记录的 `cwd` / `linux_cwd` 归一化为宿主机根目录（WSL 会话优先映射 UNC 路径）。
+pub(crate) struct ConversationRootEntry<'a> {
+    pub(crate) state: (bool, bool, bool), // (deleted, closed, is_local)
+    pub(crate) instance_id: String,
+    pub(crate) native_id: &'a str,
+    pub(crate) distribution: &'a str,
+    pub(crate) linux_cwd: &'a str,
+    pub(crate) cwd: &'a str,
+}
+
+impl<'a> ConversationRootEntry<'a> {
+    pub(crate) fn new(
+        state: (bool, bool, bool),
+        instance_id: String,
+        native_id: &'a str,
+        distribution: &'a str,
+        linux_cwd: &'a str,
+        cwd: &'a str,
+    ) -> Self {
+        Self {
+            state,
+            instance_id,
+            native_id,
+            distribution,
+            linux_cwd,
+            cwd,
+        }
+    }
+}
+
+pub(crate) fn wsl_distribution_for_conversation(
+    deleted: bool,
+    is_local: bool,
+    distribution: &str,
+) -> Option<String> {
+    (!deleted && !is_local && !distribution.is_empty()).then(|| distribution.to_owned())
+}
+
+pub(crate) fn collect_visible_conversation_roots<'a>(
+    deletions: &crate::session_deletion::Store,
+    entries: impl IntoIterator<Item = ConversationRootEntry<'a>>,
+) -> Vec<PathBuf> {
+    entries
+        .into_iter()
+        .filter(|entry| {
+            let (deleted, closed, _) = entry.state;
+            !closed
+                && crate::session_deletion::is_visible_conversation(
+                    deletions,
+                    deleted,
+                    &entry.instance_id,
+                    entry.native_id,
+                    None,
+                )
+        })
+        .filter_map(|entry| {
+            conversation_host_root(
+                entry.state.2,
+                entry.distribution,
+                entry.linux_cwd,
+                entry.cwd,
+            )
+        })
+        .collect()
+}
+
+pub(crate) fn conversation_host_root(
+    is_local: bool,
+    distribution: &str,
+    linux_cwd: &str,
+    cwd: &str,
+) -> Option<PathBuf> {
+    if cfg!(windows) && !is_local && !distribution.is_empty() {
+        let linux = if !linux_cwd.is_empty() {
+            linux_cwd
+        } else {
+            cwd
+        };
+        if linux.is_empty() {
+            None
+        } else {
+            wsl_path(distribution, linux).ok()
+        }
+    } else if !cwd.is_empty() {
+        Some(PathBuf::from(cwd))
+    } else {
+        None
+    }
+}
+
 pub(super) fn wsl_distribution(path: &Path) -> Option<String> {
     let text = path.to_string_lossy().replace('\\', "/");
     let text = text

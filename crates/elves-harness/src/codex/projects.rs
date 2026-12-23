@@ -563,11 +563,36 @@ impl CodexHarness {
 
     /// 返回当前已登记的全部本地项目工作目录根路径，供跨项目文件气泡在严格边界内只读校验。
     pub(crate) async fn registered_local_project_roots(&self) -> Vec<std::path::PathBuf> {
+        self.registered_local_project_roots_with_sessions(std::iter::empty())
+            .await
+    }
+
+    pub(crate) async fn registered_local_project_roots_with_sessions(
+        &self,
+        extra_session_roots: impl IntoIterator<Item = std::path::PathBuf>,
+    ) -> Vec<std::path::PathBuf> {
         let mut roots = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        {
+        let (removed_ids, removed_root_keys): (
+            std::collections::HashSet<String>,
+            std::collections::HashSet<String>,
+        ) = {
             let store = self.store_read();
-            for project in store.0.local_projects.values() {
+            let ids = store.0.removed_projects.keys().cloned().collect();
+            let keys = store
+                .0
+                .removed_projects
+                .values()
+                .filter(|key| !key.is_empty())
+                .cloned()
+                .collect();
+            for (id, project) in &store.0.local_projects {
+                let rkey = project_roots_key(project);
+                if store.0.removed_projects.contains_key(id)
+                    || (!rkey.is_empty() && store.0.removed_projects.values().any(|k| k == &rkey))
+                {
+                    continue;
+                }
                 if let Some(cwd) = project["cwd"].as_str() {
                     push_unique_absolute_root(&mut roots, &mut seen, cwd);
                 }
@@ -577,19 +602,57 @@ impl CodexHarness {
                     }
                 }
             }
-        }
-        if let Ok(prefs) = self.project_preferences().await {
-            for project in prefs.saved.values() {
-                for entry in &project.roots {
-                    push_unique_absolute_root(&mut roots, &mut seen, entry);
+            (ids, keys)
+        };
+        let is_single_root_removed = |raw: &str| -> bool {
+            if removed_ids.is_empty() && removed_root_keys.is_empty() {
+                return false;
+            }
+            let norm = elves_core::normalize_path_key(raw);
+            if norm.is_empty() {
+                return false;
+            }
+            let key = local_project_id(&[norm]);
+            removed_ids.contains(&key) || removed_root_keys.contains(&key)
+        };
+        for (id, project) in self.discover_local_projects().await {
+            let rkey = project_roots_key(&project);
+            if removed_ids.contains(&id) || (!rkey.is_empty() && removed_root_keys.contains(&rkey))
+            {
+                continue;
+            }
+            if let Some(cwd) = project["cwd"].as_str()
+                && !is_single_root_removed(cwd)
+            {
+                push_unique_absolute_root(&mut roots, &mut seen, cwd);
+            }
+            if let Some(list) = project["roots"].as_array() {
+                for entry in list.iter().filter_map(Value::as_str) {
+                    if !is_single_root_removed(entry) {
+                        push_unique_absolute_root(&mut roots, &mut seen, entry);
+                    }
                 }
             }
         }
-        // 顺带纳入内存 projection 中已缓存的原生 project/list 根目录与未删除/未隐藏/未关闭的活跃线程目录（零 RPC、绝不触发 Codex 冷启动）。
+        if let Ok(prefs) = self.project_preferences().await {
+            for (id, project) in &prefs.saved {
+                if removed_ids.contains(id) {
+                    continue;
+                }
+                for entry in &project.roots {
+                    if !is_single_root_removed(entry) {
+                        push_unique_absolute_root(&mut roots, &mut seen, entry);
+                    }
+                }
+            }
+        }
+        // 顺带纳入内存 projection 中已缓存的原生 project/list 根目录与三端未删除/未关闭活跃会话目录（零 RPC、绝不触发外部进程冷启动）。
         {
             let projection = self.projection.read().await;
             for root in &projection.native_project_roots {
-                if let Some(raw) = root.to_str() {
+                if let Some(raw) = root.to_str()
+                    && !is_single_root_removed(raw)
+                {
                     push_unique_absolute_root(&mut roots, &mut seen, raw);
                 }
             }
@@ -597,7 +660,9 @@ impl CodexHarness {
                 if projection.is_deleted(id) || projection.is_hidden(id) {
                     continue;
                 }
-                if let Some(cwd) = thread["cwd"].as_str() {
+                if let Some(cwd) = thread["cwd"].as_str()
+                    && !is_single_root_removed(cwd)
+                {
                     push_unique_absolute_root(&mut roots, &mut seen, cwd);
                 }
             }
@@ -605,9 +670,18 @@ impl CodexHarness {
                 if side.closed || side.expired || projection.is_deleted(id) {
                     continue;
                 }
-                if let Some(cwd) = side.metadata["cwd"].as_str() {
+                if let Some(cwd) = side.metadata["cwd"].as_str()
+                    && !is_single_root_removed(cwd)
+                {
                     push_unique_absolute_root(&mut roots, &mut seen, cwd);
                 }
+            }
+        }
+        for path in extra_session_roots {
+            if let Some(raw) = path.to_str()
+                && !is_single_root_removed(raw)
+            {
+                push_unique_absolute_root(&mut roots, &mut seen, raw);
             }
         }
         roots

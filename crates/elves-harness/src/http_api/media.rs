@@ -6,11 +6,12 @@ pub(crate) struct RegisteredRemoteImage {
     pub(crate) mime: &'static str,
 }
 
-pub(crate) fn register_remote_image(
+pub(crate) fn register_remote_image_for_wsl(
     registry: &mut ImageRegistry,
     source: &str,
+    wsl_distro: Option<&str>,
 ) -> Option<RegisteredRemoteImage> {
-    if let Some((path, mime)) = eligible_image_path(source) {
+    if let Some((path, mime)) = eligible_image_path_for_wsl(source, wsl_distro) {
         let id = registry.register(path);
         return Some(RegisteredRemoteImage {
             id,
@@ -369,8 +370,9 @@ pub(crate) fn strip_markdown_title(value: &str) -> &str {
 }
 
 pub(crate) fn unescape_markdown_destination(value: &str) -> String {
-    let windows_backslash_path =
-        value.as_bytes().get(1) == Some(&b':') && value.as_bytes().get(2) == Some(&b'\\');
+    let windows_backslash_path = (value.as_bytes().get(1) == Some(&b':')
+        && value.as_bytes().get(2) == Some(&b'\\'))
+        || value.starts_with(r"\\");
     let mut result = String::with_capacity(value.len());
     let mut characters = value.chars().peekable();
     while let Some(character) = characters.next() {
@@ -391,27 +393,136 @@ pub(crate) fn unescape_markdown_destination(value: &str) -> String {
     result
 }
 
-pub(crate) fn eligible_image_path(source: &str) -> Option<(PathBuf, &'static str)> {
+fn decode_percent_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%' && idx + 2 < bytes.len() {
+            let hi = (bytes[idx + 1] as char).to_digit(16)?;
+            let lo = (bytes[idx + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            idx += 3;
+        } else {
+            out.push(bytes[idx]);
+            idx += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// 将本机路径、`file://` 本地 URI、`/mnt/<drive>/...`、受信任 `wsl.localhost` / `wsl$` UNC
+/// 及（提供 `wsl_distro` 时的）当前会话 WSL Linux 路径解析为安全宿主机 `PathBuf`，严禁放行外部 SMB UNC。
+pub(crate) fn resolve_eligible_media_path(
+    source: &str,
+    wsl_distro: Option<&str>,
+) -> Option<PathBuf> {
     let source = source.trim();
-    if source.is_empty()
-        || source.len() > 32_767
-        || source.contains('\0')
-        || source.contains("://")
-        || source.to_ascii_lowercase().starts_with("file:")
-        || source.starts_with(r"\\")
-        || source.starts_with("//")
-    {
+    if source.is_empty() || source.len() > 32_767 || source.contains('\0') {
         return None;
     }
-    #[cfg(windows)]
-    let source = match source.as_bytes() {
-        [b'/', drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => &source[1..],
-        _ => source,
+    let owned_posix_fallback: String;
+    let raw = if source.len() >= 5 && source[..5].eq_ignore_ascii_case("file:") {
+        let url = reqwest::Url::parse(source).ok()?;
+        if url.scheme() != "file" {
+            return None;
+        }
+        match url.host_str() {
+            None | Some("") => {}
+            Some(host) if host.eq_ignore_ascii_case("localhost") => {}
+            #[cfg(windows)]
+            Some(host)
+                if host.eq_ignore_ascii_case("wsl.localhost")
+                    || host.eq_ignore_ascii_case("wsl$") => {}
+            _ => return None,
+        }
+        if let Ok(file_path) = url.to_file_path() {
+            if file_path.to_string_lossy().contains('\0') {
+                return None;
+            }
+            if input_path_has_local_or_wsl_prefix(&file_path) {
+                return Some(file_path);
+            }
+            return None;
+        }
+        #[cfg(windows)]
+        {
+            if matches!(url.host_str(), None | Some(""))
+                || url
+                    .host_str()
+                    .is_some_and(|h| h.eq_ignore_ascii_case("localhost"))
+            {
+                let decoded = decode_percent_utf8(url.path())?;
+                if decoded.is_empty() || decoded.contains('\0') {
+                    return None;
+                }
+                owned_posix_fallback = decoded;
+            } else {
+                return None;
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            return None;
+        }
+        owned_posix_fallback.as_str()
+    } else {
+        if source.contains("://") {
+            return None;
+        }
+        source
     };
-    let path = PathBuf::from(source);
-    if !path.is_absolute() || !input_path_has_local_prefix(&path) {
-        return None;
+
+    #[cfg(windows)]
+    {
+        let raw = match raw.as_bytes() {
+            [b'/', drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => &raw[1..],
+            _ => raw,
+        };
+        let bytes = raw.as_bytes();
+        if bytes.len() >= 7
+            && bytes[..5].eq_ignore_ascii_case(b"/mnt/")
+            && bytes[5].is_ascii_alphabetic()
+            && bytes[6] == b'/'
+        {
+            let mapped = PathBuf::from(format!("{}:/{}", bytes[5] as char, &raw[7..]));
+            return (mapped.is_absolute() && input_path_has_local_prefix(&mapped))
+                .then_some(mapped);
+        }
+        if raw.starts_with(r"\\") || raw.starts_with("//") {
+            let candidate = PathBuf::from(raw.replace('/', r"\"));
+            return crate::preferences::wsl_distribution(&candidate)
+                .is_some()
+                .then_some(candidate);
+        }
+        if raw.starts_with('/') {
+            let distro = wsl_distro.filter(|d| !d.is_empty())?;
+            return crate::preferences::wsl_path(distro, raw).ok();
+        }
+        let path = PathBuf::from(raw);
+        (path.is_absolute() && input_path_has_local_prefix(&path)).then_some(path)
     }
+
+    #[cfg(not(windows))]
+    {
+        let _ = wsl_distro;
+        if raw.starts_with(r"\\") || raw.starts_with("//") {
+            return None;
+        }
+        let path = PathBuf::from(raw);
+        (path.is_absolute() && input_path_has_local_prefix(&path)).then_some(path)
+    }
+}
+
+pub(crate) fn eligible_image_path(source: &str) -> Option<(PathBuf, &'static str)> {
+    eligible_image_path_for_wsl(source, None)
+}
+
+pub(crate) fn eligible_image_path_for_wsl(
+    source: &str,
+    wsl_distro: Option<&str>,
+) -> Option<(PathBuf, &'static str)> {
+    let path = resolve_eligible_media_path(source, wsl_distro)?;
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
     let mime = match extension.as_str() {
         "png" => "image/png",
@@ -424,16 +535,37 @@ pub(crate) fn eligible_image_path(source: &str) -> Option<(PathBuf, &'static str
 }
 
 #[cfg(windows)]
+pub(crate) fn input_path_has_local_or_wsl_prefix(path: &FsPath) -> bool {
+    input_path_has_local_prefix(path) || crate::preferences::wsl_distribution(path).is_some()
+}
+
+#[cfg(not(windows))]
+pub(crate) fn input_path_has_local_or_wsl_prefix(path: &FsPath) -> bool {
+    input_path_has_local_prefix(path)
+}
+
+#[cfg(windows)]
 pub(crate) fn input_path_has_local_prefix(path: &FsPath) -> bool {
     matches!(
         path.components().next(),
-        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_))
+        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
     )
 }
 
 #[cfg(not(windows))]
 pub(crate) fn input_path_has_local_prefix(path: &FsPath) -> bool {
     matches!(path.components().next(), Some(Component::RootDir))
+}
+
+pub(crate) fn canonical_media_path_is_allowed(path: &FsPath) -> bool {
+    #[cfg(windows)]
+    {
+        canonical_path_is_local(path) || crate::preferences::wsl_distribution(path).is_some()
+    }
+    #[cfg(not(windows))]
+    {
+        canonical_path_is_local(path)
+    }
 }
 
 pub(crate) fn read_registered_image(image: &RegisteredImage) -> Result<LoadedImage, ApiError> {
@@ -448,7 +580,7 @@ pub(crate) fn read_registered_image(image: &RegisteredImage) -> Result<LoadedIma
     };
     let path =
         std::fs::canonicalize(path).map_err(|_| ApiError::new(404, "图片文件不存在或无法读取"))?;
-    if !canonical_path_is_local(&path) {
+    if !canonical_media_path_is_allowed(&path) {
         return Err(ApiError::new(403, "图片不在本机固定磁盘"));
     }
     let metadata =

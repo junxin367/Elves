@@ -903,12 +903,13 @@ async fn conversation_naming_keeps_messages_arriving_during_generation() {
         3,
         "在途新增换题轮次独立触发下一次检查"
     );
-    let state = service.runtime.lock().unwrap();
-    assert_eq!(
-        state.saved.records[&id].messages,
-        state.saved.records[&id].checked_messages
-    );
-    drop(state);
+    {
+        let state = service.runtime.lock().unwrap();
+        assert_eq!(
+            state.saved.records[&id].messages,
+            state.saved.records[&id].checked_messages
+        );
+    }
     release_engine(&auth).await;
 }
 
@@ -1059,13 +1060,14 @@ async fn conversation_naming_rechecks_after_each_threshold_without_compaction() 
     wait_idle(service).await;
     assert_eq!(generation.inputs.lock().unwrap().len(), 3);
     assert_eq!(native_title(&auth, &id).await, "处理 OPT-011 引用效果稿");
-    let state = service.runtime.lock().unwrap();
-    assert_eq!(
-        state.saved.records[&id].messages,
-        state.saved.records[&id].checked_messages
-    );
-    assert!(state.saved.records[&id].anchor_tickets.contains("OPT-011"));
-    drop(state);
+    {
+        let state = service.runtime.lock().unwrap();
+        assert_eq!(
+            state.saved.records[&id].messages,
+            state.saved.records[&id].checked_messages
+        );
+        assert!(state.saved.records[&id].anchor_tickets.contains("OPT-011"));
+    }
     release_engine(&auth).await;
 }
 
@@ -1106,10 +1108,11 @@ async fn conversation_naming_confirmed_failure_keeps_progress_and_retries() {
     notify_preferences_and_wait(service).await;
     assert_eq!(native_title(&auth, &id).await, "新的任务标题");
     assert_eq!(generation.inputs.lock().unwrap().len(), 3);
-    let state = service.runtime.lock().unwrap();
-    assert_eq!(state.saved.records[&id].phase, "idle");
-    assert!(state.saved.records[&id].checked_messages > before);
-    drop(state);
+    {
+        let state = service.runtime.lock().unwrap();
+        assert_eq!(state.saved.records[&id].phase, "idle");
+        assert!(state.saved.records[&id].checked_messages > before);
+    }
     release_engine(&auth).await;
 }
 

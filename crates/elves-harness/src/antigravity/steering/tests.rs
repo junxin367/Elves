@@ -513,7 +513,11 @@ async fn steering_ack_returns_immediately_on_superseded_prompt_and_promotes_when
     push_text_chunk(&service, "agent_thought_chunk", "慢步骤推理中...").await;
 
     let timing = new_steering_timing("req-steering-superseded", log_path.clone());
-    let sending = crate::send_timing::scope(timing.clone(), async { send(&service, &auth) }).await;
+    let sending = crate::send_timing::scope(
+        timing.clone(),
+        std::future::poll_fn(|_| std::task::Poll::Ready(send(&service, &auth))),
+    )
+    .await;
     pending(&runtime).await;
 
     // 模拟官方 agy acp 的 FinishSteer：收到引导 prompt 后，前序 prompt 立即以干净 end_turn 返回，

@@ -781,7 +781,8 @@ fn local_browser_file_url(root: &Path, requested: &str) -> Result<reqwest::Url, 
             ));
         }
     }
-    reqwest::Url::from_file_path(root.join(relative))
+    let clean_target = strip_verbatim_prefix(&root.join(relative), false);
+    reqwest::Url::from_file_path(clean_target)
         .map_err(|_| ApiError::new(422, "无法转换本地文件地址"))
 }
 
@@ -1937,8 +1938,11 @@ pub(super) async fn match_registered_project_absolute_target(
     // 同时单独项目根 `E:/projA/` 剥尾后因 `rel.is_empty()` 仍按 `allow_root == false` 安全拒绝。
     let trimmed_req = strip_non_root_trailing_slashes(unified_requested);
     for candidate_cwd in registered_roots {
-        let mapped =
-            map_cross_project_requested_for_root(trimmed_req, candidate_cwd, session_wsl_distro)?;
+        let Some(mapped) =
+            map_cross_project_requested_for_root(trimmed_req, candidate_cwd, session_wsl_distro)
+        else {
+            continue;
+        };
         // 词法预筛选：仅当目标路径与候选项目位于同一盘符或同一 WSL 发行版（或存在祖先/包含可能）时才触发 resolve_workspace_root。
         if !lexically_compatible_root(candidate_cwd, &mapped) {
             continue;

@@ -269,7 +269,7 @@ pub(crate) fn resolve_windows_ntfs_junction_parent(
     }
 }
 
-/// 读取符号链接或 NTFS Junction 的目标路径（已去除 `\\?\` / `\??\` 前缀）。
+/// 读取符号链接或 NTFS Junction 的目标路径（已去除 `\\?\` / `\??\` 前缀；相对软链按 `link_path` 父目录解析）。
 pub(crate) fn read_link_target(link_path: &Path) -> Option<PathBuf> {
     if !is_link_or_reparse(link_path) {
         return None;
@@ -279,7 +279,17 @@ pub(crate) fn read_link_target(link_path: &Path) -> Option<PathBuf> {
     if cleaned.is_empty() {
         return None;
     }
-    Some(PathBuf::from(cleaned))
+    let parsed = PathBuf::from(cleaned);
+    if parsed.is_relative() {
+        Some(
+            link_path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map_or_else(|| parsed.clone(), |parent| parent.join(&parsed)),
+        )
+    } else {
+        Some(parsed)
+    }
 }
 
 /// 判断 `link_path` 是否为指向 `expected_target` 的链接。
@@ -292,7 +302,8 @@ pub(crate) fn link_points_to(link_path: &Path, expected_target: &Path) -> bool {
     if actual_key == expected_key {
         return true;
     }
-    match (fs::canonicalize(&actual), fs::canonicalize(expected_target)) {
+    let actual_canon = fs::canonicalize(&actual).or_else(|_| fs::canonicalize(link_path));
+    match (actual_canon, fs::canonicalize(expected_target)) {
         (Ok(a), Ok(b)) => {
             normalized_path_key(&a.to_string_lossy()) == normalized_path_key(&b.to_string_lossy())
         }

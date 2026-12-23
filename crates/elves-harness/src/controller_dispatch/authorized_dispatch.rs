@@ -456,12 +456,14 @@ impl HarnessController {
         let pending_quote_commit =
             Box::pin(self.prepare_quote_submission(action, payload, codex_request, authorization))
                 .await?;
-        // 用户选择方案 A + 对齐 Codex App 跨项目单草稿：覆盖全部写入动作（create / send / editMessage / editQueued，排除 goalMode），
+        // 用户选择方案 A + 5A：覆盖全部写入动作（create / send / setGoal / editMessage / editQueued，含目标模式跨项目 @file），
         // 即使未携带 quotes 也要处理跨项目 `@path` 解析为受信任原项目真实绝对路径（三端通用），
-        // 并为 Codex 提取本机与跨项目行内 `@path` 写入 `_workspaceMentions`。
+        // 并为 Codex 提取本机与跨项目行内 `@path` 写入 `_workspaceMentions`（目标模式无跨项目提及时跳过额外 workspaceContext 查询）。
         if pending_quote_commit.is_none()
-            && matches!(action, "create" | "send" | "editMessage" | "editQueued")
-            && payload["goalMode"] != true
+            && matches!(
+                action,
+                "create" | "send" | "setGoal" | "editMessage" | "editQueued"
+            )
         {
             let cross =
                 Box::pin(self.resolve_cross_project_paths(payload, &[], authorization)).await?;
@@ -476,9 +478,20 @@ impl HarnessController {
                     if rewritten != raw_prompt {
                         payload["prompt"] = json!(rewritten);
                     }
+                } else if let Some(raw_objective) = payload["objective"].as_str() {
+                    let rewritten = rewrite_cross_project_mentions_in_prompt(
+                        raw_objective,
+                        payload,
+                        &cross,
+                        &mut [],
+                    )?;
+                    if rewritten != raw_objective {
+                        payload["objective"] = json!(rewritten);
+                    }
                 }
             }
-            if codex_request {
+            let is_goal = action == "setGoal" || payload["goalMode"] == true;
+            if codex_request && (!is_goal || cross.has_display_paths()) {
                 Box::pin(self.resolve_codex_workspace_mentions(
                     payload,
                     None,
