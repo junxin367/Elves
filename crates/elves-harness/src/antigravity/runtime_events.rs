@@ -556,39 +556,49 @@ impl Antigravity {
                     wake_steering_turn_id = Some(tid.to_owned());
                 }
                 if c.compacting() {
-                    // 原生 used 可能先于 /compact 成功到达，先留在本轮观察记录中；失败时仍显示原占用。
+                    // 手动 `/compact` 期间 `agy acp` 发出的 `usage_update` 属于摘要生成调用或压缩前占用：
+                    // 仅合并非独立压缩模型的窗口容量，不写入 `_acpUsageObservations`，且仅在窗口容量展示变化时广播，
+                    // 失败时仍完整保留压缩前原占用。
+                    let before_usage = c.token_usage.clone();
                     projection::merge_compaction_window(
                         &mut c.token_usage,
                         update,
                         &c.model,
                         c.compaction_model_restore.is_some(),
                     );
+                    if projection::context_usage_display_changed(&before_usage, &c.token_usage) {
+                        usage_context = Some((
+                            c.model.clone(),
+                            c.config.instance_id(),
+                            c.token_usage.clone(),
+                        ));
+                    }
                 } else {
                     c.token_usage = projection::merge_token_usage(&c.token_usage, &usage, &c.model);
                     if update["used"].is_u64() {
                         c.context_updated_at_ms = now;
                     }
-                }
-                if let Some(used) = update["used"].as_u64() {
-                    let turn = &mut c.turns[idx];
-                    let mut turn_mut = TurnMut::new(turn);
-                    if let Some(observations) = turn_mut.ensure_acp_usage_observations_mut()
-                        && observations
-                            .last()
-                            .is_none_or(|previous| previous["tokens"] != used)
-                    {
-                        // 每轮只保留最近 64 次原生上下文通知，用于匹配末次模型调用的实测完成时间。
-                        if observations.len() == 64 {
-                            observations.remove(0);
+                    if let Some(used) = update["used"].as_u64() {
+                        let turn = &mut c.turns[idx];
+                        let mut turn_mut = TurnMut::new(turn);
+                        if let Some(observations) = turn_mut.ensure_acp_usage_observations_mut()
+                            && observations
+                                .last()
+                                .is_none_or(|previous| previous["tokens"] != used)
+                        {
+                            // 每轮只保留最近 64 次原生上下文通知，用于匹配末次模型调用的实测完成时间。
+                            if observations.len() == 64 {
+                                observations.remove(0);
+                            }
+                            observations.push(json!({"tokens":used,"atMs":now}));
                         }
-                        observations.push(json!({"tokens":used,"atMs":now}));
                     }
+                    usage_context = Some((
+                        c.model.clone(),
+                        c.config.instance_id(),
+                        c.token_usage.clone(),
+                    ));
                 }
-                usage_context = Some((
-                    c.model.clone(),
-                    c.config.instance_id(),
-                    c.token_usage.clone(),
-                ));
             }
             let should_persist_idle_turn = c.active_turn_id.is_none()
                 && !c.passive_wakeup.is_active()

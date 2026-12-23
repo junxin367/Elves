@@ -8,18 +8,11 @@ fn apply_finished_compaction_usage(
     turn_id: &str,
     prompt_usage: Option<&Value>,
     standalone: bool,
-    now: u64,
     owns_turn: bool,
 ) -> Option<(Value, Value, String, String)> {
-    let (turn_started, observed_used) = {
+    let turn_started = {
         let turn = c.turns.iter().find(|t| t["id"] == turn_id)?;
-        let started = turn["turnStartedAtMs"].as_u64().unwrap_or(0);
-        let obs = elves_protocol_types::TurnRef::new(turn)
-            .acp_usage_observations()
-            .and_then(Value::as_array)
-            .and_then(|arr| arr.last())
-            .and_then(|entry| entry["tokens"].as_u64());
-        (started, obs)
+        turn["turnStartedAtMs"].as_u64().unwrap_or(0)
     };
     let can_apply = owns_turn
         || (c.active_turn_id.is_none()
@@ -28,22 +21,18 @@ fn apply_finished_compaction_usage(
         return None;
     }
     let before = c.token_usage.clone();
-    // 手动压缩只接受本次回执或同一压缩轮 ACP 通知里的 used。摘要的累计
-    // Token 不是剩余上下文；若用独立压缩模型，继续使用会话模型的窗口。
-    let used = prompt_usage
-        .and_then(|u| u["used"].as_u64())
-        .or(observed_used);
+    // 官方 `agy acp` 裸 `/compact` 执行「生成检查点摘要即停」（不发起压缩后新一轮模型请求），
+    // 其 `usage_update.used` 与 `PromptResponse.usage` 均对应摘要调用本身或压缩前旧步骤占用，绝非压缩后剩余上下文；
+    // 压缩成功必须立即将 `last` 置空失效（圆环更新为 `—`），仅合并非独立压缩模型的窗口容量，待下次真实请求或转录接替。
     projection::merge_compaction_window(
         &mut c.token_usage,
         prompt_usage.unwrap_or(&Value::Null),
         &c.model,
         standalone,
     );
-    crate::compaction_facts::update_context(&mut c.token_usage, used);
-    // 已知 used 推进到当前完成时间；未知（null）仅锚定到压缩开始时刻，既不复活压缩前旧请求，也不拦截压缩后新转录回填。
-    if used.is_some() {
-        c.context_updated_at_ms = now;
-    } else if turn_started > c.context_updated_at_ms {
+    crate::compaction_facts::update_context(&mut c.token_usage, None);
+    // 仅锚定到压缩开始时刻：既阻断压缩前已落盘旧步骤回填，也不因 WSL/宿主机小幅跨时钟偏差拦截压缩后新轮转录。
+    if turn_started > c.context_updated_at_ms {
         c.context_updated_at_ms = turn_started;
     }
     Some((
@@ -667,7 +656,6 @@ impl Antigravity {
                     turn_id,
                     prompt_usage.as_ref(),
                     restore.is_some(),
-                    now,
                     owns_turn,
                 ) {
                     let _ = self.persist_locked(&mut saved, Some(thread_id)).await;
@@ -715,7 +703,6 @@ impl Antigravity {
                     turn_id,
                     prompt_usage.as_ref(),
                     restore.is_some(),
-                    now,
                     owns_turn,
                 );
             }

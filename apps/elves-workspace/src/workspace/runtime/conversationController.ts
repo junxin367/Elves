@@ -3048,6 +3048,7 @@ class ConversationControllerRuntime {
         let historyReadSliceAtStart = before;
         let editCutRevAtStart = getEditCutRevision();
         const usageAtStart = before?.thread?.tokenUsage;
+        const usageVerAtStart = before?.tokenUsageVersion ?? 0;
         const statusRevAtStart = before?.statusRev ?? 0;
         // 按 6072e9be6 恢复（LP-0354）：旧位置 assets/harness/features/conversation/session-reader.js:2139-2155
         // 请求前锁定尾端基准轮次 ID 与已知轮次数，以便区分上翻前置旧轮次与真正尾端新增轮次，防止指纹假失配。
@@ -3138,6 +3139,7 @@ class ConversationControllerRuntime {
         // 压缩完成或新的用量通知可能先于旧快照返回；仅保留期间变化的用量，其余元数据正常合并。
         const currentSliceNow = this.deps.liveStore.getState().byThreadId[threadId];
         const usageNow = currentSliceNow?.thread?.tokenUsage;
+        const usageChanged = usageNow !== usageAtStart || (currentSliceNow !== undefined && currentSliceNow.tokenUsageVersion !== usageVerAtStart);
         // 按 6072e9be6 恢复（LP-0292）：旧位置 assets/harness/features/conversation/session-reader.js:2041-2056
         // 若读取在途期间发生实时状态/被动唤醒事件（statusRev 推进），向 reconcileThreadReadSnapshot 传入 runtimeChanged 防止旧空闲快照复活编辑入口。
         const runtimeChanged = currentSliceNow !== undefined && currentSliceNow.statusRev !== statusRevAtStart;
@@ -3157,11 +3159,11 @@ class ConversationControllerRuntime {
           latest.hasUnreadTurn === false &&
           currentSliceNow.turns.some(t => t?.id && !serverTurnIds.has(t.id) && (t.status === "completed" || t.status === "failed"));
         const effectiveLatest =
-          usageNow === usageAtStart && !preserveLiveUnread
+          !usageChanged && !preserveLiveUnread
             ? latest
             : {
                 ...latest,
-                ...(usageNow !== usageAtStart ? { tokenUsage: usageNow } : {}),
+                ...(usageChanged ? { tokenUsage: usageNow } : {}),
                 ...(preserveLiveUnread ? { hasUnreadTurn: true } : {}),
               };
         this.applyThreadMetadata(threadId, effectiveLatest, {

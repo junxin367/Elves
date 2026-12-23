@@ -18,8 +18,8 @@ use crate::session_metrics_cost as billing;
 
 const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
 const CACHE_CAPACITY: usize = 64;
-// v5：统一 TurnInputIdentity 输入分类与多模态指纹，忽略无文本无媒体空帧与 /compact 控制帧，自动重建旧空串碰撞账本。
-const LEDGER_VERSION: u32 = 5;
+// v6：与 transcript_parser 对齐无条件登记全部 DONE CHECKPOINT 水位，防止非标准/带参 /compact 检查点漏记回填旧上下文。
+const LEDGER_VERSION: u32 = 6;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Ledger {
@@ -440,6 +440,19 @@ impl Ledger {
             Some(super::checkpoints::Boundary::Update(update)) => {
                 if let Some(cp) = self.checkpoints.get_mut(&update.step) {
                     cp.apply_update(&update);
+                }
+            }
+            None if kind == "CHECKPOINT" && entry["status"].as_str() == Some("DONE") => {
+                // 与 transcript_parser.rs 对齐：任何已确认 DONE 的原生 CHECKPOINT（含带参 /compact 或 source=MODEL 检查点）
+                // 均推进上下文失效步骤水位，杜绝随后 sessionMetrics 把检查点之前的旧 PLANNER_RESPONSE 写回圆环。
+                if let Some(step) = entry["step_index"].as_u64()
+                    && !self.checkpoints.contains_key(&step)
+                {
+                    self.manual_checkpoints
+                        .entry(step)
+                        .or_insert_with(|| timestamp(&entry["created_at"]));
+                    self.latest_checkpoint_step =
+                        Some(self.latest_checkpoint_step.unwrap_or(0).max(step));
                 }
             }
             _ => {}
@@ -1466,5 +1479,55 @@ mod tests {
             "step 0 手动 /compact 被回退后不得残留旧 manual_checkpoints 基线"
         );
         assert_eq!(total(&rewound_snap.usage), Some(125));
+    }
+
+    #[test]
+    fn model_sourced_done_checkpoint_without_bare_compact_input_still_invalidates_prior_context() {
+        let rows = [
+            json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-12-22T09:00:00Z",
+                "content": "<USER_REQUEST>\n探索仓库\n</USER_REQUEST>"
+            }),
+            json!({
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-22T09:00:05Z",
+                "model": "gemini-4-carbon-high",
+                "input_tokens": 790_000,
+                "cache_read_tokens": 0,
+                "output_tokens": 7_000,
+                "content": "完成"
+            }),
+            json!({
+                "step_index": 2,
+                "source": "MODEL",
+                "type": "CHECKPOINT",
+                "status": "DONE",
+                "created_at": "2026-12-22T09:01:00Z",
+                "model": "gemini-4-carbon-high",
+                "input_tokens": 797_000,
+                "cache_read_tokens": 0,
+                "output_tokens": 3_200
+            }),
+        ];
+        let mut ledger = Ledger {
+            complete: true,
+            ..Default::default()
+        };
+        for row in rows {
+            consume(&mut ledger, row);
+        }
+        let snap = ledger.snapshot();
+        assert_eq!(snap.context_checkpoint.map(|(step, _)| step), Some(2));
+        assert!(
+            snap.last_context_usage.is_none(),
+            "source=MODEL 的完成 CHECKPOINT 同样必须推进水位，禁止回显压缩前 797k 上下文占用"
+        );
     }
 }

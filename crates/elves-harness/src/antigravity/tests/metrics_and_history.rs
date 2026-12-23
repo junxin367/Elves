@@ -1325,15 +1325,21 @@ async fn agy_compaction_failure_preserves_native_error_and_history() {
 #[tokio::test]
 async fn agy_compaction_invalidates_only_previous_context_when_usage_is_missing() {
     let (_dir, ag, _auth, rt) = audit_fixture("", false, true).await;
-    for (index, (usage, expected)) in [
+    // 真实 `agy acp`（1.5.25 ~ 1.6.x）执行裸 `/compact` 时仅运行摘要生成调用并在 `end_turn` 前发送一次 `usage_update`：
+    // 其 `used` / `totalTokens` 均为压缩前上下文或摘要调用本身的占用（例如 797,000 ≈ 76%），绝非压缩后剩余上下文。
+    // 压缩成功结束时必须统一将 `token_usage.last` 置空失效（圆环更新为 `—`），并保留会话模型窗口。
+    for (index, (live_update, usage)) in [
+        (None, json!({"totalTokens":450_000,"outputTokens":350})),
+        (None, json!({"size":1_048_576})),
         (
-            json!({"totalTokens":450_000,"outputTokens":350}),
-            Value::Null,
+            Some(json!({"sessionUpdate":"usage_update","used":797_000,"size":1_048_576})),
+            json!({}),
         ),
-        (json!({"size":1_048_576}), Value::Null),
-        (json!({"used":4_000}), json!(4_000)),
-        (json!({"used":0}), json!(0)),
-        (json!({}), json!(3_700)),
+        (
+            Some(json!({"sessionUpdate":"usage_update","used":797_000,"size":1_048_576})),
+            json!({"used":797_000,"totalTokens":800_500,"outputTokens":3_500}),
+        ),
+        (None, json!({"used":0})),
     ]
     .into_iter()
     .enumerate()
@@ -1342,19 +1348,26 @@ async fn agy_compaction_invalidates_only_previous_context_when_usage_is_missing(
         {
             let mut saved = ag.saved.lock().await;
             let c = saved.conversations.get_mut(AUDIT_THREAD_ID).unwrap();
-            c.token_usage = native_1m_token_usage(18_420, None);
+            c.token_usage = native_1m_token_usage(797_000, None);
             c.active_turn_id = Some(turn_id.clone());
             c.compaction = json!({"state":"running","turnId":turn_id});
-            c.turns.push(json!({"id":turn_id,"status":"inProgress","items":[
+            c.turns.push(json!({"id":turn_id,"status":"inProgress","turnStartedAtMs":1000,"items":[
                 {"id":"compact-item","type":"contextCompaction","status":"inProgress","completed":false}
             ]}));
         }
-        if usage == json!({}) {
-            ag.handle_session_update(
-                AUDIT_THREAD_ID,
-                &json!({"sessionUpdate":"usage_update","used":3_700}),
-            )
-            .await;
+        if let Some(update) = live_update {
+            ag.handle_session_update(AUDIT_THREAD_ID, &update).await;
+            let during = ag.conversation(AUDIT_THREAD_ID).await.unwrap();
+            assert_eq!(
+                during.token_usage["last"]["totalTokens"], 797_000,
+                "压缩尚未确认完成前保留原占用（若随后压缩失败不丢失旧值）"
+            );
+            assert!(
+                elves_protocol_types::TurnRef::new(during.turns.last().unwrap())
+                    .acp_usage_observations()
+                    .is_none(),
+                "手动 /compact 期间的摘要 usage_update 不得记入 ACP 用量观测列表"
+            );
         }
         ag.finish_compaction(
             AUDIT_THREAD_ID,
@@ -1368,7 +1381,10 @@ async fn agy_compaction_invalidates_only_previous_context_when_usage_is_missing(
         )
         .await;
         let c = ag.conversation(AUDIT_THREAD_ID).await.unwrap();
-        assert_eq!(c.token_usage["last"]["totalTokens"], expected);
+        assert!(
+            c.token_usage["last"]["totalTokens"].is_null(),
+            "case {index}: 裸 /compact 完成后必须失效压缩前/摘要占用，不得滞留 76%"
+        );
         assert_eq!(c.token_usage["modelContextWindow"], 1_048_576);
     }
 

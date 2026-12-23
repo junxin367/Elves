@@ -988,6 +988,15 @@ test("UI-011：详情读取期间抵达的压缩失效和新占用优先于迟�
     assert.deepEqual(thread.tokenUsage, tokenUsage);
     assert.equal(thread.model, "read-model");
   }
+  // 回归：起始已是 null 时若读取在途再次收到压缩失效通知（bumpTokenUsageVersion: true, tokenUsage: null），
+  // 迟到返回的旧快照同样不得借 null === null 复活压缩前占用。
+  live.getState().ingestThreadMeta(id, { tokenUsage: null });
+  const abaRead = ctrl.reloadThread(id, { skipHistory: true });
+  live.getState().ingestThreadMeta(id, { tokenUsage: null, bumpTokenUsageVersion: true });
+  reply({ thread: { id, tokenUsage: old, model: "aba-model" } });
+  assert.equal((await abaRead).ok, true);
+  assert.equal(live.getState().byThreadId[id].thread.tokenUsage, null);
+  assert.equal(live.getState().byThreadId[id].thread.model, "aba-model");
 });
 
 test("生产接入联动 2：describeToolOutputPipeline 与 workspaceViewProjectors + conversationController 联动处理 deferOutput 存根与常规命令输出", async () => {

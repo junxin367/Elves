@@ -1305,21 +1305,9 @@ impl Projection {
                 }
             }
             "thread/tokenUsage/updated" => {
-                // 原生用量和压缩完成通知可能以任一顺序到达，不能在完成时再次抹掉新值；
-                // 但仅匹配当前压缩轮次 turnId 的用量才算压缩后新值，避免切换模型或滞后无 turnId 通知提前锁死完成失效。
-                if self.compactions.contains_key(&id)
-                    && frame["params"]["tokenUsage"]["last"]["totalTokens"].is_u64()
-                    && let Some(record) = self.compaction_records.iter_mut().rev().find(|r| {
-                        r.thread_id == id
-                            && r.item["completed"] != true
-                            && !r.turn_id.is_empty()
-                            && frame["params"]["turnId"].as_str() == Some(r.turn_id.as_str())
-                    })
-                {
-                    record.usage_received = true;
+                if self.ingest_token_usage_updated(&id, &frame) == IngestFlow::Stop {
+                    return;
                 }
-                self.threads.entry(id.clone()).or_insert_with(|| json!({}))["tokenUsage"] =
-                    frame["params"]["tokenUsage"].clone();
             }
             "serverRequest/resolved" => {
                 let key = request_key(&generation, &frame["params"]["requestId"]);
@@ -1333,6 +1321,57 @@ impl Projection {
         }
         crate::public_sanitize::sanitize_public_frame(&mut frame);
         self.push(frame);
+    }
+
+    fn ingest_token_usage_updated(&mut self, id: &str, frame: &Value) -> IngestFlow {
+        // 原生用量和压缩完成通知可能以任一顺序到达，不能在完成时再次抹掉新值；
+        // 但仅匹配当前压缩轮次 turnId 且非摘要模型输出（outputTokens / reasoningOutputTokens 为 0 或缺失，
+        // 如 Codex `recompute_token_usage` 重算的压缩后上下文）才算压缩后新值。
+        // 压缩进行中收到的摘要 LLM 调用（outputTokens > 0）仅更新累计 total 与窗口容量，不覆盖压缩前 last 也不锁死完成失效。
+        let incoming_usage = &frame["params"]["tokenUsage"];
+        let is_summary_generation_usage = incoming_usage["last"]["outputTokens"]
+            .as_u64()
+            .is_some_and(|n| n > 0)
+            || incoming_usage["last"]["reasoningOutputTokens"]
+                .as_u64()
+                .is_some_and(|n| n > 0);
+        let mut suppress_summary_last = false;
+        if self.compactions.contains_key(id)
+            && incoming_usage["last"]["totalTokens"].is_u64()
+            && let Some(record) = self.compaction_records.iter_mut().rev().find(|r| {
+                r.thread_id == id
+                    && r.item["completed"] != true
+                    && !r.turn_id.is_empty()
+                    && frame["params"]["turnId"].as_str() == Some(r.turn_id.as_str())
+            })
+        {
+            if is_summary_generation_usage {
+                suppress_summary_last = true;
+            } else {
+                record.usage_received = true;
+            }
+        }
+        if suppress_summary_last {
+            let prev_last = self
+                .threads
+                .get(id)
+                .and_then(|t| t.get("tokenUsage"))
+                .and_then(|u| u.get("last"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let mut sanitized = incoming_usage.clone();
+            if sanitized.is_object() {
+                sanitized["last"] = prev_last;
+            }
+            self.threads
+                .entry(id.to_owned())
+                .or_insert_with(|| json!({}))["tokenUsage"] = sanitized;
+            return IngestFlow::Stop;
+        }
+        self.threads
+            .entry(id.to_owned())
+            .or_insert_with(|| json!({}))["tokenUsage"] = incoming_usage.clone();
+        IngestFlow::Continue
     }
 
     fn ingest_connected(&mut self, frame: &Value, generation: &str) {
@@ -2827,6 +2866,45 @@ mod tests {
         assert!(
             p.threads["main"]["tokenUsage"]["last"]["totalTokens"].is_null(),
             "活跃压缩中缺少 turnId 的完成项仍须失效旧占用"
+        );
+
+        // 真实 Codex 本地压缩期间，摘要 LLM 调用先上报带 outputTokens > 0 的 tokenUsage（含压缩前完整输入），
+        // 若未再发出 recompute_token_usage（outputTokens == 0），完成项仍必须失效 last 而非滞留摘要调用占用；
+        // 若随后发出 recompute_token_usage（outputTokens == 0），则正常显示重算后的压缩后上下文。
+        p.ingest(usage(150_000));
+        p.ingest(compact("item/started", "seven", "inProgress"));
+        p.ingest(json!({"method":"thread/tokenUsage/updated","params":{
+            "threadId":"main","turnId":"t","tokenUsage":{
+                "last":{"inputTokens":150_000,"cachedInputTokens":120_000,"outputTokens":2_400,"totalTokens":152_400},
+                "modelContextWindow":200_000,"total":{"totalTokens":652_400}}}}));
+        assert_eq!(
+            p.threads["main"]["tokenUsage"]["last"]["totalTokens"], 150_000,
+            "压缩进行中的摘要生成调用不得提前把圆环抬高为摘要输入+输出"
+        );
+        assert_eq!(
+            p.threads["main"]["tokenUsage"]["total"]["totalTokens"],
+            652_400
+        );
+        p.ingest(compact("item/completed", "seven", "completed"));
+        assert!(
+            p.threads["main"]["tokenUsage"]["last"]["totalTokens"].is_null(),
+            "仅有摘要生成调用 tokenUsage 时，压缩完成后必须将 last 置空失效"
+        );
+
+        p.ingest(usage(150_000));
+        p.ingest(compact("item/started", "eight", "inProgress"));
+        p.ingest(json!({"method":"thread/tokenUsage/updated","params":{
+            "threadId":"main","turnId":"t","tokenUsage":{
+                "last":{"inputTokens":150_000,"cachedInputTokens":0,"outputTokens":1_800,"totalTokens":151_800},
+                "modelContextWindow":200_000,"total":{"totalTokens":804_200}}}}));
+        p.ingest(json!({"method":"thread/tokenUsage/updated","params":{
+            "threadId":"main","turnId":"t","tokenUsage":{
+                "last":{"inputTokens":0,"cachedInputTokens":0,"outputTokens":0,"totalTokens":14_200},
+                "modelContextWindow":200_000,"total":{"totalTokens":804_200}}}}));
+        p.ingest(compact("item/completed", "eight", "completed"));
+        assert_eq!(
+            p.threads["main"]["tokenUsage"]["last"]["totalTokens"], 14_200,
+            "recompute_token_usage（outputTokens == 0）必须在压缩完成后保留"
         );
     }
 

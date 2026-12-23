@@ -1186,7 +1186,23 @@ class WorkspaceEventsBridgeImpl {
     if (!params.preview && threadObj.id === threadId) {
       const { queuedMessages, queuedEdits, queueEpoch, queueRevision, ...meta } = threadObj;
       const nowMs = this.now();
-      if (this.threadLiveStore.getState().ingestThreadMeta(threadId, { ...(meta as Partial<ThreadRecordLike>), updatedAt: nowMs })) touched.add("threadLive");
+      const prevUsage = this.threadLiveStore.getState().byThreadId[threadId]?.thread?.tokenUsage;
+      const hasValidUsage =
+        Object.hasOwn(threadObj, "tokenUsage") &&
+        (threadObj.tokenUsage === null || (typeof threadObj.tokenUsage === "object" && !Array.isArray(threadObj.tokenUsage)));
+      const usageUpdated = hasValidUsage && !Object.is(prevUsage, threadObj.tokenUsage);
+      if (
+        this.threadLiveStore.getState().ingestThreadMeta(threadId, {
+          ...(meta as Partial<ThreadRecordLike>),
+          ...(usageUpdated ? { bumpTokenUsageVersion: true } : {}),
+          updatedAt: nowMs,
+        })
+      ) {
+        touched.add("threadLive");
+      }
+      if (usageUpdated) {
+        this.syncTokenUsageDisplay(threadId, this.getSelectedId(), threadObj.tokenUsage);
+      }
       if (threadObj.status !== undefined || typeof threadObj.externalWriter === "boolean") {
         if (
           this.threadLiveStore.getState().ingestStatus(threadId, {
@@ -1389,6 +1405,21 @@ class WorkspaceEventsBridgeImpl {
     return this.result("claude/history/updated", threadId, touched, refresh);
   }
 
+  private syncTokenUsageDisplay(targetThreadId: string, selectedId: string | null, rawUsage: unknown): void {
+    if (targetThreadId === selectedId) {
+      const display = currentThreadDisplay();
+      const curThread = this.threadLiveStore.getState().byThreadId[targetThreadId]?.thread;
+      rememberThreadDisplay(
+        { ...(display && display.id === targetThreadId ? display : {}), id: targetThreadId, tokenUsage: rawUsage },
+        { persist: Boolean(curThread || display?.model) },
+      );
+      this.options.onContextUsageUpdated?.(targetThreadId, rawUsage);
+      this.options.onTokenUsageComposerUpdated?.(targetThreadId);
+    } else {
+      rememberBackgroundThreadDisplay({ method: "thread/tokenUsage/updated" }, { threadId: targetThreadId, tokenUsage: rawUsage });
+    }
+  }
+
   private applySidebarAndMeta(
     method: string,
     targetThreadId: string,
@@ -1454,18 +1485,7 @@ class WorkspaceEventsBridgeImpl {
       ) {
         touched.add("threadLive");
       }
-      if (targetThreadId === ctx.selectedId) {
-        const display = currentThreadDisplay();
-        const curThread = this.threadLiveStore.getState().byThreadId[targetThreadId]?.thread;
-        rememberThreadDisplay(
-          { ...(display && display.id === targetThreadId ? display : {}), id: targetThreadId, tokenUsage: rawUsage },
-          { persist: Boolean(curThread || display?.model) },
-        );
-        this.options.onContextUsageUpdated?.(targetThreadId, rawUsage);
-        this.options.onTokenUsageComposerUpdated?.(targetThreadId);
-      } else {
-        rememberBackgroundThreadDisplay({ method: "thread/tokenUsage/updated" }, { threadId: targetThreadId, tokenUsage: rawUsage });
-      }
+      this.syncTokenUsageDisplay(targetThreadId, ctx.selectedId, rawUsage);
     } else if (method === "thread/name/updated" && (typeof params.name === "string" || typeof params.title === "string")) {
       const nextTitle = typeof params.name === "string" ? params.name : (params.title as string);
       patchMeta({ title: nextTitle });

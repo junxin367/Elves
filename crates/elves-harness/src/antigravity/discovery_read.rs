@@ -2005,36 +2005,51 @@ impl Antigravity {
             // 空闲、外部进程运行中，或当前尚未建立上下文基线（如原位 `/rewind` 截断老格式轮次后新轮尚无实时 `usage_update`）时，
             // 若增量尾读发现更新的末步 PLANNER_RESPONSE（且其后无更新的自动压缩），同步更新单步上下文占用并在显示口径变化时立即广播；
             // Elves 托管执行/压缩期间且已有有效 `token_usage` 时不回写，防止迟落盘的旧步骤覆盖实时 ACP usage_update。
-            if let Some(snapshot) = &snapshot
-                && !current.compacting()
-            {
-                let before = current.token_usage.clone();
-                // 同一批转录可同时包含检查点和后续请求，按步骤顺序处理后只发布一次最终值。
-                if let Some((step, at_ms)) = snapshot.context_checkpoint {
-                    current.apply_context_checkpoint(step, at_ms);
-                }
-                let at = snapshot.usage["lastObservedAtMs"]
-                    .as_u64()
-                    .unwrap_or_default();
-                if (!current.active() || current.token_usage["last"]["totalTokens"].is_null())
-                    && let Some((step, lu)) = &snapshot.last_context_usage
-                    && at >= current.context_updated_at_ms
-                    && (current.observed_usage_step.is_none_or(|prev| *step > prev)
-                        || current.token_usage.is_null())
-                {
-                    current.token_usage =
-                        projection::merge_token_usage(&current.token_usage, lu, &current.model);
-                    current.observed_usage_step = Some(*step);
-                    current.context_updated_at_ms = at;
-                }
-                c.token_usage = current.token_usage.clone();
-                if c.token_usage != before {
-                    usage_broadcast = Some((
-                        before,
-                        c.token_usage.clone(),
-                        current.model.clone(),
-                        current.config.instance_id(),
-                    ));
+            if let Some(snapshot) = &snapshot {
+                if current.compacting() {
+                    // 手动 `/compact` 期间已有磁盘上的 PLANNER_RESPONSE 必然属于压缩前旧步骤：
+                    // 提前锚定 observed_usage_step 水位，防止压缩刚结束但 CHECKPOINT 尚未刷盘且存在 WSL 跨时钟超前时把旧步骤回填回圆环。
+                    if let Some((step, _)) = &snapshot.last_context_usage {
+                        current.observed_usage_step =
+                            Some(current.observed_usage_step.unwrap_or(0).max(*step));
+                    }
+                } else {
+                    let before = current.token_usage.clone();
+                    // 同一批转录可同时包含检查点和后续请求，按步骤顺序处理后只发布一次最终值。
+                    if let Some((step, at_ms)) = snapshot.context_checkpoint {
+                        current.apply_context_checkpoint(step, at_ms);
+                    }
+                    let at = snapshot.usage["lastObservedAtMs"]
+                        .as_u64()
+                        .unwrap_or_default();
+                    if (!current.active() || current.token_usage["last"]["totalTokens"].is_null())
+                        && let Some((step, lu)) = &snapshot.last_context_usage
+                        && at >= current.context_updated_at_ms
+                        && (current.observed_usage_step.is_none_or(|prev| *step > prev)
+                            || current.token_usage.is_null())
+                    {
+                        current.token_usage =
+                            projection::merge_token_usage(&current.token_usage, lu, &current.model);
+                        current.observed_usage_step = Some(*step);
+                        current.context_updated_at_ms = at;
+                    } else if !current.active()
+                        && !current.token_usage["last"]["totalTokens"].is_null()
+                        && let Some((step, _)) = &snapshot.last_context_usage
+                    {
+                        // 仅在非活跃态（已由更晚的实时 ACP usage_update 占先）时推进已观测步骤号，
+                        // 避免托管执行中提前锁死水位导致转空闲后无法同步真实末步占用，也避免手动压缩前水位悬空。
+                        current.observed_usage_step =
+                            Some(current.observed_usage_step.unwrap_or(0).max(*step));
+                    }
+                    c.token_usage = current.token_usage.clone();
+                    if c.token_usage != before {
+                        usage_broadcast = Some((
+                            before,
+                            c.token_usage.clone(),
+                            current.model.clone(),
+                            current.config.instance_id(),
+                        ));
+                    }
                 }
             }
             // 仅在当前托管轮已经确认所属输入时添加只读展示标记，不碰流式 items、压缩锁或发送队列。

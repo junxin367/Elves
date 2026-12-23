@@ -11,6 +11,35 @@ pub(super) fn normalize_wsl_occupancy_kind(kind: &str) -> &'static str {
     }
 }
 
+fn apply_parsed_transcript_token_usage(
+    conv: &mut Conversation,
+    context_checkpoint: Option<(u64, u64)>,
+    token_usage: &Value,
+    context_request_at_ms: Option<u64>,
+) -> Option<(Value, Value, String, String)> {
+    let before = conv.token_usage.clone();
+    if let Some((step, at_ms)) = context_checkpoint {
+        conv.apply_context_checkpoint(step, at_ms);
+    }
+    if !token_usage.is_null()
+        && (context_checkpoint.is_some()
+            || token_usage["last"]["totalTokens"].is_null()
+            || conv.context_updated_at_ms == 0
+            || context_request_at_ms.is_some_and(|at| at >= conv.context_updated_at_ms))
+    {
+        conv.token_usage =
+            projection::merge_token_usage(&conv.token_usage, token_usage, &conv.model);
+    }
+    (conv.token_usage != before).then(|| {
+        (
+            before,
+            conv.token_usage.clone(),
+            conv.model.clone(),
+            conv.config.instance_id(),
+        )
+    })
+}
+
 impl Antigravity {
     pub(super) async fn probe_transcript_file_len(&self, c: &Conversation) -> Option<u64> {
         if c.native_id.is_empty() {
@@ -661,24 +690,12 @@ impl Antigravity {
                     if conv.effort.is_empty() && !parsed.effort.is_empty() {
                         conv.effort = parsed.effort;
                     }
-                    let mut usage_ev = None;
-                    let before = conv.token_usage.clone();
-                    if let Some((step, at_ms)) = parsed.context_checkpoint {
-                        conv.apply_context_checkpoint(step, at_ms);
-                    }
-                    if !parsed.token_usage.is_null()
-                        && (parsed.context_checkpoint.is_some()
-                            || parsed.context_request_at_ms.is_none_or(|at| at >= conv.context_updated_at_ms))
-                    {
-                        conv.token_usage = projection::merge_token_usage(
-                            &conv.token_usage,
-                            &parsed.token_usage,
-                            &conv.model,
-                        );
-                    }
-                    if conv.token_usage != before {
-                        usage_ev = Some((before, conv.token_usage.clone(), conv.model.clone(), conv.config.instance_id()));
-                    }
+                    let usage_ev = apply_parsed_transcript_token_usage(
+                        conv,
+                        parsed.context_checkpoint,
+                        &parsed.token_usage,
+                        parsed.context_request_at_ms,
+                    );
                     let release_idle = outcome.tail_changed && !conv.active() && !conv.compacting()
                         && !conv.has_pending_native_wait();
                     let inst_id = conv.config.instance_id();
