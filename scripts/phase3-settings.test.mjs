@@ -3245,6 +3245,48 @@ test("LP-0165：实例额外设置原生默认、只读诊断、严检、autoCom
   );
 });
 
+test("会话实例：持久侧边会话开关描述对齐开启后创建持久化侧边逻辑（Codex / Antigravity）", async () => {
+  const expectedDesc = "开启后创建的侧边会话为持久化侧边，关闭标签或重启后保留历史。";
+  const harness = await createNodeTsxHarness("apps/elves-workspace/src/pages/settings/instances/ExtraSettingsCards.tsx", {
+    __exports: ["ExtraSettingsCards"],
+  });
+  const renderSection = (backend, settings, capabilities) =>
+    expandTree(
+      harness.render(harness.mod.ExtraSettingsCards, {
+        instanceId: `${backend}:local`,
+        record: {
+          instanceId: `${backend}:local`,
+          backend,
+          readOnly: false,
+          revision: "r1",
+          preferenceRevision: "p1",
+          capabilities,
+          settings,
+          extraSettings: [],
+        },
+        recordIdentity: `id-${backend}`,
+        canWrite: true,
+        canReadPrompt: true,
+        onSaveSetting: async () => "",
+        onRequestResetMemories: () => {},
+      }),
+    );
+
+  const codexTree = renderSection("codex", { todo: true, memories: false, multiAgent: true, goals: true, persistentSideThreads: false });
+  const codexSideRow = findTreeNodes(codexTree, n => n.type === harness.env.SettingRow && n.props.title === "持久侧边会话")[0];
+  assert.ok(codexSideRow, "Codex 高级选项应包含持久侧边会话");
+  assert.equal(codexSideRow.props.description, expectedDesc);
+
+  const agySupportedTree = renderSection("antigravity", { persistentSideThreads: false }, { sideThreads: true });
+  const agySideRow = findTreeNodes(agySupportedTree, n => n.type === harness.env.SettingRow && n.props.title === "持久侧边会话")[0];
+  assert.ok(agySideRow, "Antigravity 高级选项应包含持久侧边会话");
+  assert.equal(agySideRow.props.description, expectedDesc);
+
+  const agyUnsupportedTree = renderSection("antigravity", { persistentSideThreads: false }, { sideThreads: false });
+  const agyUnsupportedRow = findTreeNodes(agyUnsupportedTree, n => n.type === harness.env.SettingRow && n.props.title === "持久侧边会话")[0];
+  assert.equal(agyUnsupportedRow.props.description, "当前 Antigravity CLI 版本不支持侧边会话，升级 agy CLI 后可开启。");
+});
+
 async function createPermissionsTestDriver(initialInstances, readHandler, saveHandler) {
   let envInstances = initialInstances;
   const permHarness = await createNodeTsxHarness("apps/elves-workspace/src/pages/settings/agents/PermissionsSection.tsx", {

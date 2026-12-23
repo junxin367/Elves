@@ -317,6 +317,8 @@ export interface ReaderSideSessionData {
   parentThreadId?: string | null;
   title?: string;
   ephemeral?: boolean;
+  /** 后端声明该临时侧边会话支持原地升级为持久侧边（能力位驱动，不硬编码后端）。 */
+  canPersist?: boolean;
   running?: boolean;
   unread?: boolean;
   /** 侧边会话 9 态展示状态（与 session-status.js 优先级对齐） */

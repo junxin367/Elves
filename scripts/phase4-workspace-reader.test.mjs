@@ -7936,3 +7936,164 @@ test("后台任务详情静默刷新：已有 taskDetailData 刷新时不切 loa
     hooksH.unmount?.();
   }
 });
+
+test("侧边会话“转为持久侧边”：会话菜单右键与右侧标签栏右键均按 canPersist 能力位动态显隐并同步状态", async () => {
+  const ContextMenu = props => ({ type: "ContextMenu", props });
+  const FileIcon = props => ({ type: "FileIcon", props });
+  const menuPartsH = await createTsxHarness("SideSessionMenuParts.tsx", ["SideSessionMenuSideContext"], {
+    ContextMenu,
+  });
+  const persistedCalls = [];
+  const renderMenuItems = item => {
+    const tree = menuPartsH.render("SideSessionMenuSideContext", {
+      item,
+      point: { x: 20, y: 30 },
+      isDesktopClient: true,
+      isAndroidContainer: false,
+      onRenameSideThread: () => {},
+      onPersistSideThread: side => persistedCalls.push(side.threadId),
+      onCloseSideThread: () => {},
+      onClose: () => {},
+    });
+    return tree.props.items;
+  };
+
+  // 1) AGY 未失效临时侧边（canPersist: true）：在「重命名」后、「关闭会话」前展示「转为持久侧边」
+  const agyItems = renderMenuItems({ threadId: "antigravity-side-1", parentThreadId: "antigravity-main", ephemeral: true, canPersist: true });
+  assert.deepEqual(
+    agyItems.map(i => i.label),
+    ["重命名", "转为持久侧边", "关闭会话"],
+  );
+  agyItems[1].onSelect();
+  assert.deepEqual(persistedCalls, ["antigravity-side-1"]);
+
+  // 2) Codex 临时侧边（canPersist: false）与已持久侧边（ephemeral: false）：均隐藏「转为持久侧边」
+  assert.deepEqual(
+    renderMenuItems({ threadId: "codex-side-1", ephemeral: true, canPersist: false }).map(i => i.label),
+    ["重命名", "关闭会话"],
+  );
+  assert.deepEqual(
+    renderMenuItems({ threadId: "antigravity-side-2", ephemeral: false, canPersist: false }).map(i => i.label),
+    ["重命名", "关闭会话"],
+  );
+
+  // 3) 右侧标签栏 ReaderTabBar：仅对 canPersist === true 的临时侧边标签前置「转为持久侧边」+ 分隔线，其余保持 4 项
+  const tabBarH = await createTsxHarness("ReaderTabBar.tsx", ["ReaderTabBar"], {
+    document: { documentElement: { dataset: {} }, addEventListener() {}, removeEventListener() {} },
+    ContextMenu,
+    FileIcon,
+    useLayoutEffect: () => {},
+    pulseEnteringAttribute: () => {},
+    resolveReaderTabKeyAction: readerStoreMod.resolveReaderTabKeyAction,
+    resolveSideThreadStatusBadge,
+  });
+  const tabPersistCalls = [];
+  const tabs = [
+    {
+      id: "tab-agy-temp",
+      kind: "side",
+      threadId: "antigravity-side-1",
+      title: "AGY 临时侧边",
+      sideSessionData: { threadId: "antigravity-side-1", parentThreadId: "antigravity-main", ephemeral: true, canPersist: true },
+    },
+    {
+      id: "tab-codex-temp",
+      kind: "side",
+      threadId: "codex-side-1",
+      title: "Codex 临时侧边",
+      sideSessionData: { threadId: "codex-side-1", parentThreadId: "codex-main", ephemeral: true, canPersist: false },
+    },
+    { id: "tab-files", kind: "files", title: "文件" },
+  ];
+  const renderTabBar = () =>
+    tabBarH.render("ReaderTabBar", {
+      scopeKey: "thread:antigravity-main",
+      tabs,
+      activeTabId: "tab-agy-temp",
+      tabBarScrollLeft: 0,
+      panelOpen: true,
+      onSelectTab: () => {},
+      onCloseTab: () => {},
+      onCloseOtherTabs: () => {},
+      onCloseTabsToLeft: () => {},
+      onCloseTabsToRight: () => {},
+      onCloseAllTabs: () => {},
+      onHidePanel: () => {},
+      onScrollLeftChange: () => {},
+      onPersistSideThread: side => tabPersistCalls.push(side.threadId),
+    });
+
+  let barTree = renderTabBar();
+  const tabContainers = tabBarH.findAll(barTree, n => typeof n.props?.onContextMenu === "function");
+  tabContainers[0].props.onContextMenu(
+    {
+      clientX: 40,
+      clientY: 20,
+      currentTarget: { getBoundingClientRect: () => ({ left: 0, bottom: 30 }) },
+      preventDefault() {},
+      stopPropagation() {},
+    },
+    "tab-agy-temp",
+    0,
+  );
+  barTree = renderTabBar();
+  const agyTabMenu = tabBarH.find(barTree, n => n.type === "ContextMenu");
+  assert.deepEqual(
+    agyTabMenu.props.items.map(i => i.label),
+    ["转为持久侧边", "关闭其他标签页", "关闭左侧标签页", "关闭右侧标签页", "关闭全部标签页"],
+  );
+  assert.equal(agyTabMenu.props.items[1].separatorBefore, true);
+  agyTabMenu.props.items[0].onSelect();
+  assert.deepEqual(tabPersistCalls, ["antigravity-side-1"]);
+
+  tabContainers[1].props.onContextMenu(
+    {
+      clientX: 80,
+      clientY: 20,
+      currentTarget: { getBoundingClientRect: () => ({ left: 40, bottom: 30 }) },
+      preventDefault() {},
+      stopPropagation() {},
+    },
+    "tab-codex-temp",
+    1,
+  );
+  barTree = renderTabBar();
+  const codexTabMenu = tabBarH.find(barTree, n => n.type === "ContextMenu");
+  assert.deepEqual(
+    codexTabMenu.props.items.map(i => i.label),
+    ["关闭其他标签页", "关闭左侧标签页", "关闭右侧标签页", "关闭全部标签页"],
+  );
+
+  // 4) readerController.persistSideThreadRaw 调用 /api/action/persistSideThread 并同步更新标签 sideSessionData
+  const store = createReaderStore({ storage: null });
+  store.getState().setActiveSessionScope("thread:antigravity-main");
+  store.getState().openTab({
+    kind: "side",
+    threadId: "antigravity-side-1",
+    title: "AGY 临时侧边",
+    sideSessionData: { threadId: "antigravity-side-1", parentThreadId: "antigravity-main", ephemeral: true, canPersist: true },
+  });
+  const actionCalls = [];
+  const controller = createReaderController({
+    readerStore: store,
+    transport: {
+      request: async () => ({}),
+      action: async (name, payload) => {
+        actionCalls.push({ name, payload });
+        return { ok: true, threadId: payload.threadId, parentThreadId: payload.parentThreadId, persisted: true, ephemeral: false, canPersist: false };
+      },
+    },
+  });
+  try {
+    const res = await controller.persistSideThreadRaw("antigravity-side-1", "antigravity-main");
+    assert.equal(res.ephemeral, false);
+    assert.deepEqual(actionCalls, [{ name: "persistSideThread", payload: { threadId: "antigravity-side-1", parentThreadId: "antigravity-main" } }]);
+    const sideTab = store.getState().sessions["thread:antigravity-main"].tabs[0];
+    assert.equal(sideTab.sideSessionData.ephemeral, false);
+    assert.equal(sideTab.sideSessionData.canPersist, false);
+  } finally {
+    controller.dispose();
+    menuPartsH.unmount?.();
+    tabBarH.unmount?.();
+  }
+});

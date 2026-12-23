@@ -141,6 +141,9 @@ impl Antigravity {
         if action == Some(CommandAction::CloseSideThread) {
             return self.close_side_thread(id, payload).await;
         }
+        if action == Some(CommandAction::PersistSideThread) {
+            return self.persist_side_thread(id, payload).await;
+        }
         let mut c = self.conversation(id).await?;
         if let Some(reason) = c.side.as_ref().and_then(|s| s.readonly_reason())
             && !matches!(
@@ -226,6 +229,7 @@ impl Antigravity {
             | CommandAction::Create
             | CommandAction::CreateSideThread
             | CommandAction::CloseSideThread
+            | CommandAction::PersistSideThread
             | CommandAction::MarkRead
             | CommandAction::MarkUnread
             | CommandAction::PinThread

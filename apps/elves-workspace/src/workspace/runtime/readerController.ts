@@ -844,6 +844,7 @@ function normalizeRelatedSnapshot(
       parentThreadId: asOptionalString(rec.parentThreadId) ?? threadId,
       title: asString(rec.title),
       ephemeral: asBoolean(rec.ephemeral),
+      canPersist: rec.canPersist === true,
       running: rec.running === true,
       unread: hasUnread,
       hasUnreadTurn: suppressed ? false : typeof rec.hasUnreadTurn === "boolean" ? rec.hasUnreadTurn : hasUnread,
@@ -4107,6 +4108,45 @@ class ReaderRuntimeController {
     return true;
   };
 
+  /**
+   * 乐观同步新建或更新的侧边会话至父会话 relatedSnapshots 缓存（LP-0029 / UI-007）：
+   * 保证手机端新建侧边后立即切入整页再返回父会话时，缓存中已包含新侧边行而不发生消失再跳出。
+   */
+  upsertCachedSideThread = (parentThreadId: string, item: ReaderSideSessionData): void => {
+    const safeParent = parentThreadId.trim();
+    const safeSide = item.threadId.trim();
+    if (!safeParent || !safeSide || this.disposed) return;
+    const existing = this.relatedSnapshots.get(safeParent);
+    if (!existing) return;
+    const exists = existing.sideThreads.some(entry => entry.threadId === safeSide);
+    const nextSideThreads = exists
+      ? existing.sideThreads.map(entry => (entry.threadId === safeSide ? { ...entry, ...item } : entry))
+      : [item, ...existing.sideThreads];
+    this.relatedSnapshots.set(safeParent, { ...existing, sideThreads: nextSideThreads });
+  };
+
+  /** 标记已缓存的父会话快照中指定侧边会话为已读，避免手机整页返回后未读蓝点延迟闪烁熄灭。 */
+  markCachedSideThreadRead = (sideThreadId: string): void => {
+    const safeSide = sideThreadId.trim();
+    if (!safeSide || this.disposed) return;
+    for (const [parentId, snapshot] of this.relatedSnapshots.entries()) {
+      const hasUnread = snapshot.sideThreads.some(
+        entry => entry.threadId === safeSide && (entry.hasUnreadTurn === true || entry.unread === true || entry.displayStatus?.state === "unread"),
+      );
+      if (!hasUnread) continue;
+      const nextSideThreads = snapshot.sideThreads.map(entry => {
+        if (entry.threadId !== safeSide) return entry;
+        return {
+          ...entry,
+          unread: false,
+          hasUnreadTurn: false,
+          ...(entry.displayStatus?.state === "unread" ? { displayStatus: null } : {}),
+        };
+      });
+      this.relatedSnapshots.set(parentId, { ...snapshot, sideThreads: nextSideThreads });
+    }
+  };
+
   // 按 6072e9be6 恢复（LP-0331）：旧位置 assets/harness/background-tasks.js:195-210，保留完整 ok/threadId/supported/reason/items 响应供 watchTaskList 判定不支持停轮询。
   readBackgroundTaskList = async (threadId: string, opts: { readonly signal?: AbortSignal } = {}): Promise<ReaderBackgroundTaskListResponse> => {
     const safeId = threadId.trim();
@@ -4527,6 +4567,24 @@ class ReaderRuntimeController {
     );
   };
 
+  persistSideThreadRaw = async (sideThreadId: string, parentThreadId: string): Promise<Record<string, unknown>> => {
+    const safeSide = sideThreadId.trim();
+    const safeParent = parentThreadId.trim();
+    if (!safeSide || !safeParent || this.disposed) return {};
+    const raw =
+      (await this.options.transport.action<Record<string, unknown>>("persistSideThread", {
+        threadId: safeSide,
+        parentThreadId: safeParent,
+      })) ?? {};
+    const result = asRecord(raw.result ?? raw);
+    if (raw.ok === false || result.ok === false || result.threadId !== safeSide || result.ephemeral !== false) {
+      const msg = asOptionalString(result.message) ?? asOptionalString(raw.message) ?? "转为持久侧边失败";
+      throw new Error(msg);
+    }
+    this.syncSideThreadState(safeSide, { ephemeral: false, canPersist: false }, { scopeKey: `thread:${safeParent}`, source: "event" });
+    return result;
+  };
+
   createSideThread = async (
     parentThreadId: string,
     opts: { readonly receiptId?: string; readonly scopeKey?: string; readonly model?: string; readonly reasoningEffort?: string | null } = {},
@@ -4551,6 +4609,7 @@ class ReaderRuntimeController {
         title: asOptionalString(threadObj.title) ?? "新建侧边会话",
         status: asOptionalString(threadObj.status) ?? "idle",
         ephemeral: asBoolean(threadObj.ephemeral),
+        canPersist: threadObj.canPersist === true,
       };
     }
     return snapshot?.sideThreads[0] ?? null;
@@ -4840,7 +4899,7 @@ export function openDesktopSideThreadTab(params: {
       kind: "side",
       threadId: targetId,
       title: params.item?.title || "侧边会话",
-      sideSessionData: { ...params.item, threadId: targetId },
+      sideSessionData: { ...params.item, threadId: targetId, parentThreadId: params.item?.parentThreadId ?? parentId },
     },
     scopeKey,
   );

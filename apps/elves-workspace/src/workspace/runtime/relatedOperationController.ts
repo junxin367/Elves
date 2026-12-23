@@ -79,6 +79,7 @@ export interface RelatedOperationReceiptResult {
     readonly id?: string;
     readonly title?: string;
     readonly ephemeral?: boolean;
+    readonly canPersist?: boolean;
   } | null;
   readonly synchronization?: {
     readonly status?: string;
@@ -128,6 +129,7 @@ export interface RelatedOperationControllerDeps {
     readonly threadId: string;
     readonly title: string;
     readonly ephemeral?: boolean;
+    readonly canPersist?: boolean;
     readonly parentThreadId: string;
     readonly initialThread: RelatedOperationReceiptResult["thread"];
     readonly revealSidePanel: boolean;
@@ -138,6 +140,7 @@ export interface RelatedOperationControllerDeps {
     readonly threadId: string;
     readonly title?: string;
     readonly ephemeral?: boolean;
+    readonly canPersist?: boolean;
     readonly remove?: boolean;
   }) => void;
   readonly onCloseSideTab?: (payload: { readonly threadId: string; readonly parentThreadId: string }) => void;
@@ -250,11 +253,13 @@ export function createRelatedOperationController(deps: RelatedOperationControlle
     persistRelatedOperations();
     if (record.action === "createSideThread") {
       const title = confirmed.thread?.title || "新建侧边会话";
+      const canPersist = confirmed.thread?.canPersist === true;
       deps.onUpdateSideThreadList?.({
         parentThreadId: record.parentThreadId,
         threadId: confirmed.threadId,
         title,
         ephemeral: confirmed.thread?.ephemeral,
+        canPersist,
       });
       const main = deps.getMainSession();
       if (
@@ -271,6 +276,7 @@ export function createRelatedOperationController(deps: RelatedOperationControlle
           threadId: confirmed.threadId,
           title,
           ephemeral: confirmed.thread?.ephemeral,
+          canPersist,
           parentThreadId: record.parentThreadId,
           initialThread: record.state === "submitting" && confirmed.synchronization?.status !== "failed" ? (confirmed.thread ?? null) : null,
           revealSidePanel,

@@ -10,6 +10,8 @@ import type { ReaderBackgroundTaskItem, ReaderSessionDisplayState, ReaderSideSes
  */
 
 export interface SideSessionMenuProps {
+  /** 会话菜单归属的主会话 ID（手机整页查看侧边/子智能体期间固定为原父主会话，拦截子会话快照串入，UI-007） */
+  readonly ownerThreadId?: string | null;
   readonly snapshot?: SideSessionMenuSnapshot | null;
   readonly previousSnapshot?: SideSessionMenuSnapshot | null;
   readonly coveredBackgroundTasks?: ReadonlyArray<ReaderBackgroundTaskItem> | null;
@@ -35,6 +37,8 @@ export interface SideSessionMenuProps {
   readonly hasVisibleFullscreenTool?: boolean;
   /** 跨后端冷加载期间保活挂起态，禁止将旧子智能体列表清空覆写 */
   readonly keepPendingSubagents?: boolean;
+  /** 同会话返回等待详情确认侧边能力期间保活已有侧边列表，防止短暂回落禁用导致列表卸载闪跳 */
+  readonly keepPendingSideThreads?: boolean;
   /** 授权纪元：变化时立即清理跨会话阅读位置缓存 */
   readonly authEpoch?: number;
   readonly isDesktopClient?: boolean;
@@ -57,6 +61,7 @@ export interface SideSessionMenuProps {
   readonly onOpenSideThread?: (side: ReaderSideSessionData) => void;
   readonly onCreateSideThread?: () => void;
   readonly onRenameSideThread?: (side: ReaderSideSessionData) => void;
+  readonly onPersistSideThread?: (side: ReaderSideSessionData) => void;
   readonly onCloseSideThread?: (side: ReaderSideSessionData) => void;
   readonly onBackgroundTasksSync?: (runningTasks: ReadonlyArray<ReaderBackgroundTaskItem>) => void;
   /** 按 6072e9be6 恢复（LP-0768）：无缓存时关联会话刷新失败在菜单内展示的降级提示文案。 */
@@ -210,17 +215,19 @@ export interface SideSessionMenuSideContextProps {
   readonly isDesktopClient: boolean;
   readonly isAndroidContainer: boolean;
   readonly onRenameSideThread?: (side: ReaderSideSessionData) => void;
+  readonly onPersistSideThread?: (side: ReaderSideSessionData) => void;
   readonly onCloseSideThread?: (side: ReaderSideSessionData) => void;
   readonly onClose: () => void;
 }
 
-/** 侧边会话右键/长按/键盘操作菜单（重命名 / 关闭会话） */
+/** 侧边会话右键/长按/键盘操作菜单（重命名 / 按能力位展示转为持久侧边 / 关闭会话） */
 export function SideSessionMenuSideContext({
   item,
   point,
   isDesktopClient,
   isAndroidContainer,
   onRenameSideThread,
+  onPersistSideThread,
   onCloseSideThread,
   onClose,
 }: SideSessionMenuSideContextProps) {
@@ -234,6 +241,14 @@ export function SideSessionMenuSideContext({
         onSelect: () => onRenameSideThread(item),
       });
     }
+    if (onPersistSideThread && item.canPersist === true && item.ephemeral !== false && !item.closed) {
+      list.push({
+        id: "persist-side",
+        label: "转为持久侧边",
+        icon: <Icon name="pin" size={14} />,
+        onSelect: () => onPersistSideThread(item),
+      });
+    }
     if (onCloseSideThread) {
       list.push({
         id: "close-side",
@@ -245,7 +260,7 @@ export function SideSessionMenuSideContext({
       });
     }
     return list;
-  }, [item, onCloseSideThread, onRenameSideThread]);
+  }, [item, onCloseSideThread, onPersistSideThread, onRenameSideThread]);
 
   if (items.length === 0) return null;
   return (

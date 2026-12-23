@@ -2977,6 +2977,83 @@ test("[LP-0168] 手机端关联整页覆盖原会话菜单：保持挂载并透�
   );
 });
 
+test("[UI-007] 手机端进入侧边会话再返回父会话：会话菜单全程绑定父会话归属、拒收子会话空快照且零帧闪烁保留侧边列表", async () => {
+  const fs = await import("node:fs");
+  const server = await getPaneScrollSsrServer();
+  const rootMod = await server.ssrLoadModule("/src/workspace/WorkspaceRootApp.tsx");
+  const changesMod = await server.ssrLoadModule("/src/workspace/reader/changesModels.ts");
+
+  assert.equal(typeof rootMod.resolveSideSessionMenuOwnerThreadId, "function");
+  assert.equal(typeof changesMod.resolveOwnerScopedMenuSnapshots, "function");
+
+  // 1) 进入手机整页侧边会话或异步草稿加载过渡态时，会话菜单归属 ID 始终固定为父主会话
+  assert.equal(
+    rootMod.resolveSideSessionMenuOwnerThreadId({
+      creating: false,
+      selectedThreadId: "side-1",
+      thread: { id: "side-1", viewKind: "side", parentThreadId: "main-parent" },
+      relatedView: { kind: "side", threadId: "side-1", openedFromThreadId: "main-parent", parentThreadId: "main-parent" },
+    }),
+    "main-parent",
+  );
+  assert.equal(
+    rootMod.resolveSideSessionMenuOwnerThreadId({
+      creating: false,
+      selectedThreadId: "side-1",
+      thread: { id: "side-1", viewKind: "side", parentThreadId: "main-parent" },
+      relatedView: null,
+    }),
+    "main-parent",
+    "即使 relatedView 提前置空但仍停在侧边 threadRec 时，菜单归属仍须锁定父主会话",
+  );
+  assert.equal(
+    rootMod.resolveSideSessionMenuOwnerThreadId({
+      creating: false,
+      selectedThreadId: "main-parent",
+      thread: { id: "main-parent" },
+      relatedView: null,
+    }),
+    "main-parent",
+  );
+
+  // 2) 子会话空快照不得污染父会话菜单，返回解冻或同会话重连重验瞬态保持原侧边会话列表不消失
+  const parentSnap = {
+    threadId: "main-parent",
+    subagents: [],
+    completedSubagents: [],
+    completedSubagentCount: 0,
+    sideThreads: [{ threadId: "side-1", title: "侧边 1" }],
+    loadedAtMs: 1000,
+  };
+  const childEmptySnap = {
+    threadId: "side-1",
+    subagents: [],
+    completedSubagents: [],
+    completedSubagentCount: 0,
+    sideThreads: [],
+    loadedAtMs: 2000,
+  };
+  const rejectedChild = changesMod.resolveOwnerScopedMenuSnapshots({
+    ownerThreadId: "main-parent",
+    snapshot: childEmptySnap,
+    previousSnapshot: childEmptySnap,
+    frozenSnapshot: parentSnap,
+  });
+  assert.equal(rejectedChild.snapshot, null, "必须拒收属于子会话的空快照");
+  assert.equal(rejectedChild.previousSnapshot, parentSnap, "返回首帧或重连重验期间须以同归属 frozenSnapshot 无缝保活原侧边列表");
+
+  const switchedOtherMain = changesMod.resolveOwnerScopedMenuSnapshots({
+    ownerThreadId: "main-other",
+    snapshot: null,
+    previousSnapshot: null,
+    frozenSnapshot: parentSnap,
+  });
+  assert.equal(switchedOtherMain.previousSnapshot, null, "切换到不同主会话时严禁串显旧主会话的冻结侧边列表");
+
+  const rootSource = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.ok(rootSource.includes("ownerThreadId: sideMenuOwnerThreadId"), "WorkspaceRootApp 必须向 sideSessionMenu 透传 ownerThreadId");
+});
+
 // LP-0530：对应旧源码 ref/assets/harness/features/composer/session-menu-controller.js:1415-1763
 test("[LP-0530] @ 工作区文件补全：变更 aria-label/无 hover title、离线与能力降级错误态、本地空查询兜底、80/100ms 防抖与 AbortController 竞态保护", async () => {
   const server = await getPaneScrollSsrServer();

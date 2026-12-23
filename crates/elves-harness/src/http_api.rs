@@ -2243,6 +2243,7 @@ async fn action_inner(
             | "createSideThread"
             | "forkThread"
             | "closeSideThread"
+            | "persistSideThread"
             | "pinProject"
             | "removeProject"
             | "pinThread"
@@ -2300,7 +2301,10 @@ async fn action_inner(
     if matches!(action.as_str(), "approve" | "answer") && !state.settings.allow_approvals {
         return Err(ApiError::new(403, "远程审批与询问回答已关闭，请在桌面处理"));
     }
-    if matches!(action.as_str(), "createSideThread" | "closeSideThread") {
+    if matches!(
+        action.as_str(),
+        "createSideThread" | "closeSideThread" | "persistSideThread"
+    ) {
         validate_related_threads_payload(&action, &payload)?;
     }
     validate_compaction_queue_send_payload(&action, &payload)?;

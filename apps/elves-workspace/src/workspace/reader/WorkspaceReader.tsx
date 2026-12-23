@@ -47,6 +47,7 @@ import {
   useReaderStore,
 } from "./readerStore";
 import { markTabManualViewModePreference } from "./readerStoreHelpers";
+import { bindTabSearchPruningToReaderStore, useTabSearchStore } from "./tabSearchStore";
 import { type ReaderTabLoaders, useEffectiveMobile, useReaderPanelPush, useScopedTabLoader, useWorkspaceMobileReaderStackBridge } from "./useReaderHooks";
 
 export { DEFAULT_DISPOSE_ON_PAGE_HIDE, handleWorkspaceReaderPageHide };
@@ -106,6 +107,7 @@ export interface WorkspaceReaderProps extends ReaderTabLoaders {
   onConfirmClearSideCreation?: (requestId: string) => void;
   onSideCreationTabClose?: (scopeKey: string, requestId: string, tabId: string) => void;
   onRenameSideThread?: (side: ReaderSideSessionData) => void;
+  onPersistSideThread?: (side: ReaderSideSessionData) => void;
   onCloseSideThread?: (side: ReaderSideSessionData) => void;
   onSideThreadState?: (threadId: string, state: ReaderSideSessionData) => void;
   onStopBackgroundTask?: (task: ReaderBackgroundTaskItem) => void;
@@ -174,6 +176,7 @@ export function WorkspaceReader({
   onCreateSideThread,
   onConfirmClearSideCreation,
   onSideCreationTabClose,
+  onPersistSideThread,
   onStopBackgroundTask,
   renderSideSession,
   renderSubagent,
@@ -216,6 +219,8 @@ export function WorkspaceReader({
     onPeekOpenInApps,
     authEpoch,
   });
+
+  useEffect(() => bindTabSearchPruningToReaderStore(store), [store]);
 
   useEffect(() => {
     if (!onRevokeHtmlPreviewLease) return;
@@ -563,8 +568,12 @@ export function WorkspaceReader({
       activeTabKind: activeTab?.kind ?? null,
       preferredOwnerPaneId: activeTab?.threadId ?? null,
       fileContextMenuOpen: fileContextMenu.open,
+      activeTabSearchOpen: Boolean(activeScopeKey && activeTab && useTabSearchStore.getState().getEntry(activeScopeKey, activeTab.id).open),
       doc: typeof document !== "undefined" ? document : null,
       closeFileContextMenu: () => setFileContextMenu({ open: false, point: null, target: null }),
+      closeActiveTabSearch: () => {
+        if (activeScopeKey && activeTab) useTabSearchStore.getState().closeSearch(activeScopeKey, activeTab.id);
+      },
       handleOverlayEscape: (ev, opts) => Boolean(handleOverlayEscape(ev, opts)),
       hidePanel: () => {
         if (activeScopeKey) store.getState().setPanelOpen(false, activeScopeKey);
@@ -772,6 +781,7 @@ export function WorkspaceReader({
                 onCloseAllTabs={() => runTabBarClose(activeScopeKey, () => store.getState().closeAllTabs(activeScopeKey))}
                 onHidePanel={() => store.getState().setPanelOpen(false, activeScopeKey)}
                 onScrollLeftChange={scrollLeft => store.getState().setTabBarScrollLeft(scrollLeft, activeScopeKey)}
+                onPersistSideThread={sideMenuConnected && !sideMenuReadOnly ? onPersistSideThread : undefined}
                 // 用户要求加号只新开工具选择页；与最右侧的显隐开关分开，不直接创建会话或终端。（LP-0772 按 6072e9be6 恢复）
                 onOpenLauncher={
                   showLauncherButton

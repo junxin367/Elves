@@ -42,7 +42,7 @@ pub enum ReadAction {
     Events,
 }
 
-/// 三后端 `command()` 的穷尽写动作集（26 个独立写动作 + 8 个队列编辑动作 = 34 个）。
+/// 三后端 `command()` 的穷尽写动作集（27 个独立写动作 + 8 个队列编辑动作 = 35 个）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandAction {
     Send,
@@ -62,6 +62,7 @@ pub enum CommandAction {
     WarmSession,
     CreateSideThread,
     CloseSideThread,
+    PersistSideThread,
     MarkRead,
     MarkUnread,
     PinThread,
@@ -182,6 +183,7 @@ impl CommandAction {
             Self::WarmSession => "warmSession",
             Self::CreateSideThread => "createSideThread",
             Self::CloseSideThread => "closeSideThread",
+            Self::PersistSideThread => "persistSideThread",
             Self::MarkRead => "markRead",
             Self::MarkUnread => "markUnread",
             Self::PinThread => "pinThread",
@@ -230,7 +232,7 @@ impl HarnessAction {
             "notifications" => Self::Read(ReadAction::Notifications),
             "sidePresence" => Self::Read(ReadAction::SidePresence),
             "events" => Self::Read(ReadAction::Events),
-            // CommandAction (34)
+            // CommandAction (35)
             "send" => Self::Command(CommandAction::Send),
             "retryTurn" => Self::Command(CommandAction::RetryTurn),
             "stop" => Self::Command(CommandAction::Stop),
@@ -255,6 +257,7 @@ impl HarnessAction {
             "warmSession" => Self::Command(CommandAction::WarmSession),
             "createSideThread" => Self::Command(CommandAction::CreateSideThread),
             "closeSideThread" => Self::Command(CommandAction::CloseSideThread),
+            "persistSideThread" => Self::Command(CommandAction::PersistSideThread),
             "markRead" => Self::Command(CommandAction::MarkRead),
             "markUnread" => Self::Command(CommandAction::MarkUnread),
             "pinThread" => Self::Command(CommandAction::PinThread),
@@ -290,7 +293,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_56_known_actions_round_trip_identically() {
+    fn all_57_known_actions_round_trip_identically() {
         let all = [
             // 22 ReadAction
             HarnessAction::Read(ReadAction::Sidebar),
@@ -315,7 +318,7 @@ mod tests {
             HarnessAction::Read(ReadAction::Notifications),
             HarnessAction::Read(ReadAction::SidePresence),
             HarnessAction::Read(ReadAction::Events),
-            // 34 CommandAction
+            // 35 CommandAction
             HarnessAction::Command(CommandAction::Send),
             HarnessAction::Command(CommandAction::RetryTurn),
             HarnessAction::Command(CommandAction::Stop),
@@ -340,6 +343,7 @@ mod tests {
             HarnessAction::Command(CommandAction::WarmSession),
             HarnessAction::Command(CommandAction::CreateSideThread),
             HarnessAction::Command(CommandAction::CloseSideThread),
+            HarnessAction::Command(CommandAction::PersistSideThread),
             HarnessAction::Command(CommandAction::MarkRead),
             HarnessAction::Command(CommandAction::MarkUnread),
             HarnessAction::Command(CommandAction::PinThread),
@@ -351,7 +355,7 @@ mod tests {
             HarnessAction::Command(CommandAction::StopBackgroundTask),
             HarnessAction::Command(CommandAction::ReleaseExternalHolders),
         ];
-        assert_eq!(all.len(), 56);
+        assert_eq!(all.len(), 57);
         assert!(CommandAction::MarkUnread.is_metadata());
         let mut seen = std::collections::HashSet::new();
         for variant in &all {

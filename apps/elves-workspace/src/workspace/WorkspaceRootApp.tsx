@@ -93,6 +93,7 @@ import {
   resolveDockModeOnSessionChange,
   resolveMainSideThreadsEnabled,
   resolveMainSubagentsEnabled,
+  resolveSideSessionMenuOwnerThreadId,
 } from "./conversation/conversationCoreModel";
 import type { ForkSourceInfo } from "./conversation/conversationPaneTypes";
 import { resolveThreadCompactionControlState } from "./conversation/compactionControl";
@@ -2565,7 +2566,7 @@ function useComposerModels(params: {
     readManualChoiceSnapshot,
   };
 }
-export { resolveThreadCompactionControlState };
+export { resolveSideSessionMenuOwnerThreadId, resolveThreadCompactionControlState };
 
 // 按 v0.1.3 基线还原（UIP-0037 / selection-state.js:31-60, page-lifecycle.js:577-595）：
 // 同步地址栏 #thread=<id> 并在浏览器前进/后退时切换对应会话或新建页；手机端阅读器返回栈保留当前 #thread=<id> 不误触发切换。
@@ -2575,6 +2576,8 @@ function useThreadHashHistorySync(params: {
   readonly creating: boolean;
   readonly selectedThreadId: string | null;
   readonly selectedProjectId: string | null;
+  readonly activeTargetRef?: { readonly current: { readonly creating: boolean; readonly threadId: string | null } };
+  readonly getLiveSelectedThreadId?: () => string | null;
   readonly sidebar: Readonly<{
     readonly threads?: readonly SidebarThreadEntry[];
     readonly pinned?: readonly SidebarThreadEntry[];
@@ -2586,7 +2589,7 @@ function useThreadHashHistorySync(params: {
     readonly replaceHistory?: boolean;
   }) => Promise<void>;
 }) {
-  const { active, authScope, creating, selectedThreadId, selectedProjectId, sidebar, onSwitchSessionView } = params;
+  const { active, authScope, creating, selectedThreadId, selectedProjectId, activeTargetRef, getLiveSelectedThreadId, sidebar, onSwitchSessionView } = params;
   const prevSelectedThreadIdRef = useRef<string | null>(selectedThreadId);
   const prevAuthScopeRef = useRef<string>(authScope);
 
@@ -2616,7 +2619,16 @@ function useThreadHashHistorySync(params: {
     const handlePopState = () => {
       const hashThread = new URLSearchParams(window.location.hash.slice(1)).get("thread")?.trim() || null;
       if (hashThread) {
-        if (!creating && hashThread === selectedThreadId) return;
+        const liveSelectedId = getLiveSelectedThreadId?.() ?? selectedThreadId;
+        const inFlightTarget = activeTargetRef?.current;
+        if (
+          !creating &&
+          (hashThread === selectedThreadId ||
+            hashThread === liveSelectedId ||
+            Boolean(inFlightTarget && !inFlightTarget.creating && inFlightTarget.threadId === hashThread))
+        ) {
+          return;
+        }
         const known =
           sidebar?.threads?.find(item => item.id === hashThread) ??
           sidebar?.pinned?.find(item => item.id === hashThread) ??
@@ -2636,7 +2648,7 @@ function useThreadHashHistorySync(params: {
     };
     window.addEventListener("popstate", handlePopState);
     return () => window.removeEventListener("popstate", handlePopState);
-  }, [active, creating, onSwitchSessionView, selectedProjectId, selectedThreadId, sidebar]);
+  }, [active, activeTargetRef, creating, getLiveSelectedThreadId, onSwitchSessionView, selectedProjectId, selectedThreadId, sidebar]);
 }
 
 type InlineOpState = {
@@ -3688,15 +3700,35 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   const handleDeferredSidebarReload = useCallback(() => {
     void sidebar.loadSidebar({ cursor: null, fresh: true, resourcePriority: "background" }).catch(() => {});
   }, [sidebar]);
-  const clearSideMenuThreadUnread = useCallback((readId: string) => {
-    setSideMenuSnapshot(prev => {
-      if (!prev || !prev.sideThreads.some(item => item.threadId === readId && item.hasUnreadTurn === true)) return prev;
-      return {
-        ...prev,
-        sideThreads: prev.sideThreads.map(item => (item.threadId === readId ? { ...item, hasUnreadTurn: false } : item)),
-      };
-    });
-  }, []);
+  const clearSideMenuThreadUnread = useCallback(
+    (readId: string) => {
+      reader.markCachedSideThreadRead(readId);
+      setSideMenuSnapshot(prev => {
+        if (
+          !prev ||
+          !prev.sideThreads.some(
+            item => item.threadId === readId && (item.hasUnreadTurn === true || item.unread === true || item.displayStatus?.state === "unread"),
+          )
+        ) {
+          return prev;
+        }
+        return {
+          ...prev,
+          sideThreads: prev.sideThreads.map(item =>
+            item.threadId === readId
+              ? {
+                  ...item,
+                  unread: false,
+                  hasUnreadTurn: false,
+                  ...(item.displayStatus?.state === "unread" ? { displayStatus: null } : {}),
+                }
+              : item,
+          ),
+        };
+      });
+    },
+    [reader],
+  );
 
   const switchSessionView = useCallback(
     async (opts: {
@@ -3718,10 +3750,12 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         sideCreationTxRef.current.dismissForNavigation(threadId);
       }
       const sameRelatedView = !relatedSessionView || relatedSessionView.threadId === threadId;
-      if (relatedSessionView && relatedSessionView.threadId !== threadId) {
+      const isReclickingActiveThread = Boolean(threadId && !creating && threadId === selectedThreadId);
+      // 切往其他已有会话（如手机侧边返回父会话）时延至 selectAndLoadThread 与 selectedThreadId 同步提交时再清除 relatedSessionView，
+      // 避免异步 loadDraft 期间提前清空 relatedSessionView 造成菜单短暂解除覆盖露出空子会话快照。
+      if (relatedSessionView && relatedSessionView.threadId !== threadId && (!threadId || isReclickingActiveThread)) {
         setRelatedSessionView(null);
       }
-      const isReclickingActiveThread = Boolean(threadId && !creating && threadId === selectedThreadId);
       const activeSliceAtClick = threadId ? workspaceStores.threadLive.getState().byThreadId[threadId] : null;
       if (
         !opts.force &&
@@ -3944,12 +3978,15 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     ],
   );
 
+  const readLiveSelectedThreadId = useCallback(() => workspaceStores.session.getState().selectedThreadId, []);
   useThreadHashHistorySync({
     active: authState.authenticated && authState.phase === "connected",
     authScope: authState.authScope,
     creating,
     selectedThreadId,
     selectedProjectId,
+    activeTargetRef: activeComposerTargetRef,
+    getLiveSelectedThreadId: readLiveSelectedThreadId,
     sidebar: sessionState.sidebar,
     onSwitchSessionView: switchSessionView,
   });
@@ -5786,8 +5823,31 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     prevTransportConnectedRef.current = transportConnected;
   }, [transportConnected]);
 
+  // 对齐 6072e9be6 shell.js:929-933（UI-007）：手机/Android 整页关联会话覆盖期间，底层会话菜单始终绑定原父主会话身份，绝不改绑到子会话。
+  const sideMenuOwnerThreadId = resolveSideSessionMenuOwnerThreadId({
+    creating,
+    selectedThreadId,
+    thread: (threadRec as Readonly<Record<string, unknown>> | null) ?? null,
+    relatedView: relatedSessionView,
+  });
+  const sideMenuOwnerScopeKey = sideMenuOwnerThreadId ? `thread:${sideMenuOwnerThreadId}` : null;
+  const sideMenuOwnerThreadIdRef = useRef<string | null>(sideMenuOwnerThreadId);
+  sideMenuOwnerThreadIdRef.current = sideMenuOwnerThreadId;
+  const sideMenuOwnerIdentityRef = useRef<{ authKey: string; threadId: string | null }>({ authKey: "", threadId: null });
+  const readerOpen = useReaderStore(s => (activeScopeKey ? s.sessions[activeScopeKey]?.open === true : false));
+  const isRelatedFullPageCoveringMenu = Boolean(
+    !creating &&
+      selectedThreadId &&
+      ((sideMenuOwnerThreadId && sideMenuOwnerThreadId !== selectedThreadId) ||
+        (relatedSessionView && (!relatedSessionView.threadId || relatedSessionView.threadId === selectedThreadId)) ||
+        threadRec?.viewKind === "side" ||
+        threadRec?.viewKind === "subagent"),
+  );
+  const isMenuCoveredForRefresh =
+    isRelatedFullPageCoveringMenu || Boolean((effectiveIsMobile || isAndroidContainer) && (readerOpen || Boolean(mobileSideCreation)));
+
   const relatedScopeKey = `${authScopeKey || "local"}:${connectionGeneration}:${authState.capabilities.subagents === false ? 0 : 1}:${authState.capabilities.sideThreads === false ? 0 : 1}`;
-  const backgroundScopeKey = !creating && selectedThreadId ? JSON.stringify([authScopeKey || "local", selectedThreadId, connectionGeneration]) : "";
+  const backgroundScopeKey = sideMenuOwnerThreadId ? JSON.stringify([authScopeKey || "local", sideMenuOwnerThreadId, connectionGeneration]) : "";
 
   const refreshSideMenuData = useCallback(
     async (threadId: string, scopeKey: string | null, opts: { readonly force?: boolean; readonly quiet?: boolean } = {}) => {
@@ -5796,7 +5856,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       let tasksLoaded = false;
       const [related, tasks] = await Promise.all([
         reader.refreshRelatedSnapshot(safeId, {
-          scopeKey: scopeKey ?? undefined,
+          scopeKey: scopeKey ?? `thread:${safeId}`,
           relatedScope: relatedScopeKey,
           force: opts.force,
           quiet: opts.quiet ?? true,
@@ -5809,13 +5869,15 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           })
           .catch(() => [] as readonly ReaderBackgroundTaskItem[]),
       ]);
-      if (workspaceStores.session.getState().selectedThreadId !== safeId) return;
+      const currentSelected = workspaceStores.session.getState().selectedThreadId;
+      if (sideMenuOwnerThreadIdRef.current !== safeId && currentSelected !== safeId) return;
       // 按 6072e9be6 恢复（LP-0338 / LP-0331）：旧位置 assets/harness/features/shell.js:772-783 & background-tasks.js:26-53；
       // 仅在后台任务拉取成功时实时同步至侧栏各列表及 threadLiveStore；明确空列表 [] 必须覆盖旧摘要，单次网络失败保留最后确认态。
       if (tasksLoaded) {
         sidebar.applyThreadBackgroundTasks(safeId, tasks);
         workspaceStores.threadLive.getState().ingestThreadMeta(safeId, { backgroundTaskItems: tasks, backgroundTasks: null });
       }
+      if (sideMenuOwnerThreadIdRef.current !== safeId) return;
       setSideMenuSnapshot(prev => {
         if (prev && prev.threadId === safeId) setSideMenuPrevSnapshot(prev);
         if (!related) {
@@ -5923,7 +5985,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       if (!tid) return;
       if (event.method === "thread/status/changed" && Array.isArray(params.backgroundTaskItems)) {
         const nextTasks = params.backgroundTaskItems as readonly ReaderBackgroundTaskItem[];
-        if (!bgTaskWatcherDepsRef.current.creating && tid === bgTaskWatcherDepsRef.current.selectedThreadId) {
+        if (!bgTaskWatcherDepsRef.current.creating && tid === sideMenuOwnerThreadIdRef.current) {
           setSyncedMenuBackgroundTasks(nextTasks.filter(entry => entry?.status === "running"));
           // 首读 refreshSideMenuData 尚未返回（prev 为空或不属于当前会话）时保持返回 prev，
           // 仅靠 syncedMenuBackgroundTasks 即时点亮菜单呼吸图标，避免空列表遮蔽 sideMenuPrevSnapshot。
@@ -5954,33 +6016,45 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     workspaceStores.threadLive.getState().ingestThreadMeta(selectedThreadId, { backgroundTaskItems: [] });
   }, [creating, selectedThreadId, sidebar, transportConnected]);
 
-  const deferSecondaryForMainSwitch = useMainFirstGateDeferred(creating ? null : selectedThreadId);
+  const deferSecondaryForMainSwitch = useMainFirstGateDeferred(sideMenuOwnerThreadId);
+  const currentMenuAuthKey = authState.authenticated && authState.phase === "connected" ? `${authScopeKey || "local"}:${readerAuthEpoch}` : "";
   useEffect(() => {
-    if (creating || !selectedThreadId || !authState.authenticated || authState.phase !== "connected") {
+    if (!currentMenuAuthKey || !sideMenuOwnerThreadId) {
+      sideMenuOwnerIdentityRef.current = { authKey: "", threadId: null };
       setSideMenuSnapshot(null);
       setSideMenuPrevSnapshot(null);
       setSyncedMenuBackgroundTasks(null);
       setBackgroundListError("");
       return;
     }
-    setSyncedMenuBackgroundTasks(null);
-    const cached = reader.getCachedRelatedSnapshot(selectedThreadId, { relatedScope: relatedScopeKey });
-    setSideMenuPrevSnapshot(cached);
-    setSideMenuSnapshot(cached);
-  }, [authState.authenticated, authState.phase, creating, reader, relatedScopeKey, selectedThreadId]);
+    const prevIdentity = sideMenuOwnerIdentityRef.current;
+    const sameOwner = prevIdentity.authKey === currentMenuAuthKey && prevIdentity.threadId === sideMenuOwnerThreadId;
+    sideMenuOwnerIdentityRef.current = { authKey: currentMenuAuthKey, threadId: sideMenuOwnerThreadId };
+    if (!sameOwner) setSyncedMenuBackgroundTasks(null);
+    const cached = reader.getCachedRelatedSnapshot(sideMenuOwnerThreadId, { relatedScope: relatedScopeKey });
+    if (cached) {
+      setSideMenuPrevSnapshot(cached);
+      setSideMenuSnapshot(cached);
+    } else if (!sameOwner) {
+      setSideMenuPrevSnapshot(null);
+      setSideMenuSnapshot(null);
+      setBackgroundListError("");
+    }
+    // 同一 (authScope, ownerThreadId) 仅因网络重连推进 connectionGeneration 时保留原快照做 stale-while-revalidate，
+    // 待下方 refreshSideMenuData 返回新代次真值后原地替换，杜绝手机端返回或短重连时侧边会话列表先消失再弹回。
+  }, [currentMenuAuthKey, reader, relatedScopeKey, sideMenuOwnerThreadId]);
 
   useEffect(() => {
-    if (creating || !selectedThreadId || !authState.authenticated || authState.phase !== "connected") return;
-    if (!transportConnected || deferSecondaryForMainSwitch) return;
-    void refreshSideMenuData(selectedThreadId, activeScopeKey, { quiet: true });
+    if (!currentMenuAuthKey || !sideMenuOwnerThreadId) return;
+    if (!transportConnected || deferSecondaryForMainSwitch || isMenuCoveredForRefresh) return;
+    void refreshSideMenuData(sideMenuOwnerThreadId, sideMenuOwnerScopeKey, { quiet: true });
   }, [
-    activeScopeKey,
-    authState.authenticated,
-    authState.phase,
-    creating,
+    currentMenuAuthKey,
     deferSecondaryForMainSwitch,
+    isMenuCoveredForRefresh,
     refreshSideMenuData,
-    selectedThreadId,
+    sideMenuOwnerScopeKey,
+    sideMenuOwnerThreadId,
     transportConnected,
   ]);
 
@@ -6005,14 +6079,14 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     transportConnected,
   ]);
 
-  // 按 6072e9be6 恢复（LP-0023）：收到原生 relatedThreadsChanged 事件时立即刷新当前主会话关联菜单。
+  // 按 6072e9be6 恢复（LP-0023）：收到原生 relatedThreadsChanged 事件时立即刷新当前菜单归属主会话（含手机查看侧边期间静默更新父会话快照）。
   useEffect(() => {
     controllers.runtimeUiBridge.setHandlers({
       onRelatedThreadsInvalidated: parentThreadId => {
-        const currentMain = workspaceStores.session.getState().selectedThreadId;
-        if (!currentMain) return;
-        if (parentThreadId && parentThreadId !== currentMain) return;
-        void refreshSideMenuData(currentMain, `thread:${currentMain}`, { force: true, quiet: true });
+        const currentOwner = sideMenuOwnerThreadIdRef.current ?? workspaceStores.session.getState().selectedThreadId;
+        if (!currentOwner) return;
+        if (parentThreadId && parentThreadId !== currentOwner) return;
+        void refreshSideMenuData(currentOwner, `thread:${currentOwner}`, { force: true, quiet: true });
       },
     });
     return () => {
@@ -6214,7 +6288,12 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
             composerEditorHandleRef.current?.focus?.();
           }
         },
-        markRead: tid => conversation.reportThreadRead(tid),
+        markRead: tid =>
+          conversation.reportThreadRead(tid, {
+            opened: true,
+            onDeferredSidebarReload: handleDeferredSidebarReload,
+            onMarkedRead: clearSideMenuThreadUnread,
+          }),
         onViewReady: opts?.onViewReady,
       });
     },
@@ -6223,8 +6302,10 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       authState.authScope,
       authState.capabilities,
       authState.deviceId,
+      clearSideMenuThreadUnread,
       conversation,
       effectiveIsMobile,
+      handleDeferredSidebarReload,
       isAndroidContainer,
       selectedThreadId,
       switchSessionView,
@@ -6492,8 +6573,10 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         const cur = sideCreateGuardStateRef.current;
         const created: ReaderSideSessionData = {
           threadId: payload.threadId,
+          parentThreadId: payload.parentThreadId,
           title: payload.title,
           ephemeral: payload.ephemeral,
+          canPersist: payload.canPersist,
         };
         const pcEntry = [...sideCreationHandlesRef.current.entries()].find(([, entry]) => !entry.canceled);
         if (!cur.effectiveIsMobile && !isAndroidContainer && cur.activeScopeKey) {
@@ -6528,22 +6611,36 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       onUpdateSideThreadList: payload => {
         const cur = sideCreateGuardStateRef.current;
         if (payload.remove) {
-          if (cur.activeScopeKey) {
-            void cur.refreshSideMenuData(payload.parentThreadId, cur.activeScopeKey, { force: true, quiet: true });
-          }
+          void cur.refreshSideMenuData(payload.parentThreadId, `thread:${payload.parentThreadId}`, { force: true, quiet: true });
           return;
         }
-        // 按 6072e9be6 恢复（LP-0029）：新建侧边完成时先原位合入本地快照，避免立刻强制重拉 /api/read/relatedThreads
-        // 时因列表尚未含新会话而误触发 closeThreadTab 删掉刚刚静默替换好的侧边标签。
+        // 按 6072e9be6 恢复（LP-0029）：新建侧边完成时先原位合入本地快照与 reader 缓存，避免立刻重拉 /api/read/relatedThreads
+        // 或手机端立刻跳进新侧边再返回时缺失新侧边行导致列表跳动。
         const nextTitle = payload.title?.trim() || "新建侧边会话";
+        const nextItem: ReaderSideSessionData = {
+          threadId: payload.threadId,
+          parentThreadId: payload.parentThreadId,
+          title: nextTitle,
+          ephemeral: payload.ephemeral,
+          canPersist: payload.canPersist,
+        };
+        reader.upsertCachedSideThread(payload.parentThreadId, nextItem);
         setSideMenuSnapshot(prev => {
-          if (!prev || prev.threadId !== payload.parentThreadId) return prev;
+          if (!prev) {
+            if (sideMenuOwnerThreadIdRef.current !== payload.parentThreadId) return prev;
+            return {
+              threadId: payload.parentThreadId,
+              subagents: [],
+              completedSubagents: [],
+              completedSubagentCount: 0,
+              sideThreads: [nextItem],
+              sideThreadsComplete: true,
+              canCreateSideThread: true,
+              loadedAtMs: Date.now(),
+            };
+          }
+          if (prev.threadId !== payload.parentThreadId) return prev;
           const exists = prev.sideThreads.some(item => item.threadId === payload.threadId);
-          const nextItem: ReaderSideSessionData = {
-            threadId: payload.threadId,
-            title: nextTitle,
-            ephemeral: payload.ephemeral,
-          };
           return {
             ...prev,
             sideThreads: exists
@@ -6554,16 +6651,16 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       },
       onCloseSideTab: payload => {
         const cur = sideCreateGuardStateRef.current;
-        const scopeKey = cur.activeScopeKey || `thread:${payload.parentThreadId}`;
+        const scopeKey = `thread:${payload.parentThreadId}`;
         useReaderStore.getState().closeThreadTab(payload.threadId, scopeKey, "side", cur.readerAuthEpoch);
         void cur.refreshSideMenuData(payload.parentThreadId, scopeKey, { force: true, quiet: true });
       },
       onRetireSideThreads: async (threadIds, opts) => {
         await controllers.retireClosedSideThreads(threadIds, opts);
         const cur = sideCreateGuardStateRef.current;
-        const curMain = workspaceStores.session.getState().selectedThreadId;
-        if (curMain && cur.activeScopeKey) {
-          void cur.refreshSideMenuData(curMain, cur.activeScopeKey, { force: true, quiet: true });
+        const curOwner = sideMenuOwnerThreadIdRef.current ?? workspaceStores.session.getState().selectedThreadId;
+        if (curOwner) {
+          void cur.refreshSideMenuData(curOwner, `thread:${curOwner}`, { force: true, quiet: true });
         }
       },
       onNotice: (msg, isErr) => sideCreateGuardStateRef.current.showNotice(msg, isErr),
@@ -6638,6 +6735,50 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       }
     },
     [activeScopeKey, creating, selectedThreadId, showNotice],
+  );
+
+  const persistingSideIdsRef = useRef<Set<string>>(new Set());
+  const handlePersistSideThread = useCallback(
+    async (side: ReaderSideSessionData) => {
+      const sideId = typeof side?.threadId === "string" ? side.threadId.trim() : "";
+      const fallbackParent =
+        relatedSessionView?.kind === "side" && relatedSessionView.threadId === sideId
+          ? relatedSessionView.parentThreadId
+          : (sideMenuOwnerThreadIdRef.current ?? selectedThreadId);
+      const parentId = (side?.parentThreadId || fallbackParent || "").trim();
+      if (creating || !sideId || !parentId || sideId === parentId || persistingSideIdsRef.current.has(sideId)) return;
+      persistingSideIdsRef.current.add(sideId);
+      try {
+        const result = await reader.persistSideThreadRaw(sideId, parentId);
+        const serverThread = result.thread && typeof result.thread === "object" ? (result.thread as Record<string, unknown>) : null;
+        workspaceStores.threadLive.getState().ingestThreadMeta(sideId, {
+          ...(serverThread ?? {}),
+          ephemeral: false,
+          canPersist: false,
+          attachedToThreadId: parentId,
+        });
+        const ownerScopeKey = `thread:${parentId}`;
+        reader.syncSideThreadState(sideId, { ephemeral: false, canPersist: false }, { scopeKey: ownerScopeKey, source: "event" });
+        if (relatedSessionView && relatedSessionView.threadId === sideId) {
+          setRelatedSessionView({ ...relatedSessionView, ephemeral: false });
+        }
+        setSideMenuSnapshot(prev => {
+          if (!prev || prev.threadId !== parentId) return prev;
+          return {
+            ...prev,
+            sideThreads: prev.sideThreads.map(item => (item.threadId === sideId ? { ...item, ephemeral: false, canPersist: false } : item)),
+          };
+        });
+        void refreshSideMenuData(parentId, ownerScopeKey, { force: true, quiet: true });
+        showNotice("已转为持久侧边会话");
+      } catch (error) {
+        if ((error as { readonly name?: unknown } | null)?.name === "AbortError") return;
+        showNotice(error instanceof Error ? error.message : "转为持久侧边失败", true);
+      } finally {
+        persistingSideIdsRef.current.delete(sideId);
+      }
+    },
+    [creating, reader, refreshSideMenuData, relatedSessionView, selectedThreadId, showNotice],
   );
 
   const handleCheckRelatedOperation = useCallback((record: RelatedOperationRecord) => {
@@ -6791,14 +6932,14 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
 
   useEffect(() => () => relatedEnterCleanupRef.current?.(), []);
 
-  // 按 6072e9be6 恢复（LP-0181）：同授权域缓存已确认的 Claude/Antigravity 子智能体与侧边能力，避免切回会话等待详情期间菜单先灰再亮。
+  // 按 6072e9be6 恢复（LP-0181 / UI-007）：同授权域同步缓存已确认的 Claude/Antigravity 子智能体与侧边能力，
+  // 并将会话菜单能力与快照严格绑定至归属父主会话（sideMenuOwnerThreadId），避免手机端从侧边返回父会话首帧清空或先灰再亮。
   const relatedCapCacheRef = useRef<Map<string, { subagents?: boolean; sideThreads?: boolean }>>(new Map());
   const mainRelatedCapCacheKey = !creating && selectedThreadId ? JSON.stringify([authScopeKey, selectedThreadId]) : "";
-  useEffect(() => {
-    if (!mainRelatedCapCacheKey || !threadRec || threadRec.id !== selectedThreadId) return;
+  if (mainRelatedCapCacheKey && threadRec && threadRec.id === selectedThreadId) {
     const caps = threadRec.capabilities as Record<string, unknown> | undefined;
     const prev = relatedCapCacheRef.current.get(mainRelatedCapCacheKey) ?? {};
-    const next = {
+    relatedCapCacheRef.current.set(mainRelatedCapCacheKey, {
       subagents: caps?.subagents === true ? true : caps?.subagents === false ? false : prev.subagents,
       sideThreads:
         threadRec.viewKind === "side" || threadRec.serviceSide === true || caps?.sideThreads === true
@@ -6806,9 +6947,28 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           : caps?.sideThreads === false
             ? false
             : prev.sideThreads,
-    };
-    relatedCapCacheRef.current.set(mainRelatedCapCacheKey, next);
-  }, [mainRelatedCapCacheKey, selectedThreadId, threadRec]);
+    });
+  }
+  const renderCachedMenuSnapshot =
+    currentMenuAuthKey && sideMenuOwnerThreadId ? reader.getCachedRelatedSnapshot(sideMenuOwnerThreadId, { relatedScope: relatedScopeKey }) : null;
+  const effectiveSideMenuSnapshot =
+    !currentMenuAuthKey || !sideMenuOwnerThreadId ? null : sideMenuSnapshot?.threadId === sideMenuOwnerThreadId ? sideMenuSnapshot : renderCachedMenuSnapshot;
+  const effectiveSideMenuPrevSnapshot =
+    !currentMenuAuthKey || !sideMenuOwnerThreadId
+      ? null
+      : sideMenuPrevSnapshot?.threadId === sideMenuOwnerThreadId
+        ? sideMenuPrevSnapshot
+        : (effectiveSideMenuSnapshot ?? renderCachedMenuSnapshot);
+  const ownerRelatedCapCacheKey = sideMenuOwnerThreadId ? JSON.stringify([authScopeKey, sideMenuOwnerThreadId]) : "";
+  if (
+    ownerRelatedCapCacheKey &&
+    ((isViewingSideThread && sideMenuOwnerThreadId !== selectedThreadId) || (effectiveSideMenuSnapshot?.sideThreads.length ?? 0) > 0)
+  ) {
+    const prevOwnerCaps = relatedCapCacheRef.current.get(ownerRelatedCapCacheKey) ?? {};
+    if (prevOwnerCaps.sideThreads !== true) {
+      relatedCapCacheRef.current.set(ownerRelatedCapCacheKey, { ...prevOwnerCaps, sideThreads: true });
+    }
+  }
 
   const cachedRelatedCaps = mainRelatedCapCacheKey ? relatedCapCacheRef.current.get(mainRelatedCapCacheKey) : undefined;
   const mainSubagentsEnabled = resolveMainSubagentsEnabled({
@@ -6827,6 +6987,46 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     sessionCapabilities: authState.capabilities,
     cachedEnabled: cachedRelatedCaps?.sideThreads === true,
   });
+  const sideMenuOwnerThreadRec = !sideMenuOwnerThreadId
+    ? null
+    : sideMenuOwnerThreadId === selectedThreadId
+      ? ((threadRec as Readonly<Record<string, unknown>> | null) ?? null)
+      : ((workspaceStores.threadLive.getState().byThreadId[sideMenuOwnerThreadId]?.thread as Readonly<Record<string, unknown>> | undefined) ?? null);
+  const sideMenuOwnerBackend: ConversationBackend =
+    !sideMenuOwnerThreadId || sideMenuOwnerThreadId === selectedThreadId
+      ? activeBackend
+      : inferConversationBackend(
+          readNonEmptyString(sideMenuOwnerThreadRec?.backend) ??
+            sidebarData?.recent?.find(item => item.id === sideMenuOwnerThreadId)?.backend ??
+            sidebarData?.pinned?.find(item => item.id === sideMenuOwnerThreadId)?.backend ??
+            sidebarData?.groups?.flatMap(g => g.threads ?? []).find(item => item.id === sideMenuOwnerThreadId)?.backend,
+          sideMenuOwnerThreadId,
+        );
+  const cachedOwnerRelatedCaps = ownerRelatedCapCacheKey ? relatedCapCacheRef.current.get(ownerRelatedCapCacheKey) : undefined;
+  const sideMenuSubagentsEnabled = resolveMainSubagentsEnabled({
+    creating,
+    selectedThreadId: sideMenuOwnerThreadId,
+    backend: sideMenuOwnerBackend,
+    thread: sideMenuOwnerThreadRec,
+    sessionCapabilities: authState.capabilities,
+    cachedEnabled: cachedOwnerRelatedCaps?.subagents === true,
+  });
+  const sideMenuSideThreadsEnabled = resolveMainSideThreadsEnabled({
+    creating,
+    selectedThreadId: sideMenuOwnerThreadId,
+    backend: sideMenuOwnerBackend,
+    thread: sideMenuOwnerThreadRec,
+    sessionCapabilities: authState.capabilities,
+    cachedEnabled: cachedOwnerRelatedCaps?.sideThreads === true,
+  });
+  const sideMenuAwaitingOwnerThread = Boolean(
+    !creating &&
+      sideMenuOwnerThreadId &&
+      transportConnected &&
+      threadLoadError?.threadId !== sideMenuOwnerThreadId &&
+      (!sideMenuOwnerThreadRec || sideMenuOwnerThreadRec.id !== sideMenuOwnerThreadId) &&
+      (sideMenuOwnerBackend === "claude" || sideMenuOwnerBackend === "antigravity"),
+  );
   sideCreateGuardStateRef.current.sideThreadsEnabled = mainSideThreadsEnabled;
 
   // 按 6072e9be6 恢复（LP-0845 / LP-0022）：向 WorkspaceApp 完整透传全局键盘/返回键仲裁钩子及侧边能力门禁。
@@ -6925,10 +7125,9 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       selectedThreadId,
       thread: (threadRec as Readonly<Record<string, unknown>> | null) ?? null,
       sessionCapabilities: authState.capabilities,
-      sideMenuBackgroundTasks: syncedMenuBackgroundTasks ?? sideMenuSnapshot?.backgroundTasks ?? null,
-      sideMenuThreadId: sideMenuSnapshot?.threadId ?? (syncedMenuBackgroundTasks !== null ? selectedThreadId : null),
+      sideMenuBackgroundTasks: syncedMenuBackgroundTasks ?? effectiveSideMenuSnapshot?.backgroundTasks ?? null,
+      sideMenuThreadId: effectiveSideMenuSnapshot?.threadId ?? (syncedMenuBackgroundTasks !== null ? sideMenuOwnerThreadId : null),
     });
-  const readerOpen = useReaderStore(s => (activeScopeKey ? s.sessions[activeScopeKey]?.open === true : false));
   const fileMentionDepsRef = useRef({
     activeConnected,
     supportsMentionSearch: authState.capabilities.workspaceMentionSearch === true,
@@ -7349,8 +7548,9 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           canCreateSideThread: mainSideThreadsEnabled && !authState.readOnly,
         }}
         sideSessionMenu={{
-          snapshot: sideMenuSnapshot,
-          previousSnapshot: sideMenuPrevSnapshot,
+          ownerThreadId: sideMenuOwnerThreadId,
+          snapshot: effectiveSideMenuSnapshot,
+          previousSnapshot: effectiveSideMenuPrevSnapshot,
           backgroundScope: backgroundScopeKey,
           backgroundListError,
           connected: transportConnected,
@@ -7360,18 +7560,20 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           canRead: sideMenuAccess.canRead,
           sideThreadView: sideMenuAccess.sideThreadView,
           readOnly: authState.readOnly,
-          hasSelectedThread: !creating && Boolean(selectedThreadId),
+          hasSelectedThread: !creating && Boolean(sideMenuOwnerThreadId),
+          keepPendingSubagents: sideMenuAwaitingOwnerThread,
+          keepPendingSideThreads: sideMenuAwaitingOwnerThread && sideMenuOwnerBackend === "antigravity",
           authEpoch: readerAuthEpoch,
           isDesktopClient,
           isAndroidContainer,
-          subagentsEnabled: mainSubagentsEnabled,
-          sideThreadsEnabled: mainSideThreadsEnabled,
+          subagentsEnabled: sideMenuSubagentsEnabled,
+          sideThreadsEnabled: sideMenuSideThreadsEnabled,
           createSidePending,
           onBackgroundTasksSync: handleSideMenuBackgroundTasksSync,
           onOpenChange: nextOpen => {
-            if (nextOpen && !sideMenuCovered && !creating && selectedThreadId && transportConnected) {
+            if (nextOpen && !sideMenuCovered && !creating && sideMenuOwnerThreadId && transportConnected) {
               // 按 6072e9be6 恢复（LP-0729）：旧位置 assets/harness/features/shell.js:982，用户主动展开会话菜单刷新失败时不得静默吞错。
-              void refreshSideMenuData(selectedThreadId, activeScopeKey, { force: true, quiet: false });
+              void refreshSideMenuData(sideMenuOwnerThreadId, sideMenuOwnerScopeKey, { force: true, quiet: false });
             }
           },
           onOpenChanges: () => openReaderTab("changes"),
@@ -7394,6 +7596,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           onOpenSideThread: openSideTab,
           onCreateSideThread: () => void handleCreateSideThread(),
           onRenameSideThread: side => setRenameSideTarget({ item: side, draft: side.title || "", busy: false }),
+          onPersistSideThread: side => void handlePersistSideThread(side),
           onCloseSideThread: side => void handleCloseSideThread(side),
         }}
         openIn={
@@ -8569,6 +8772,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           // 按 6072e9be6 恢复（LP-0475 / LP-0194）：向右侧阅读器与文件上下文菜单透传当前会话连接态与只读状态，断线时隐藏停止按钮并切「最近输出」、只读时隐藏写操作。
           sideMenuConnected: transportConnected,
           sideMenuReadOnly: mainThreadReadOnly,
+          onPersistSideThread: side => void handlePersistSideThread(side),
           // 按 6072e9be6 恢复（LP-0347）：旧位置 assets/harness/session-files.js:1191，仅服务端显式声明 workspaceHtmlPreview === true 时启用 HTML 隔离预览。
           allowHtmlPreview: authState.capabilities.workspaceHtmlPreview === true,
           // 按 6072e9be6 恢复（LP-0799）：旧位置 assets/harness/features/shell.js:818-852 & task-views.js:395-428；

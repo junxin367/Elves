@@ -105,6 +105,15 @@ impl SideConversationState {
         self.closed || self.expired || self.idle_released || self.idle_release_unknown
     }
 
+    /// 判断当前侧边会话是否允许原地升级为持久侧边（仅未失效、未清盘的临时侧边为 `true`）。
+    pub(super) fn can_persist(&self, conv_deleted: bool, native_id: &str) -> bool {
+        !conv_deleted
+            && !native_id.is_empty()
+            && self.ephemeral
+            && !self.is_readonly()
+            && !self.native_cleaned
+    }
+
     pub(super) fn readonly_reason(&self) -> Option<&'static str> {
         if self.closed {
             Some("此临时侧边会话已关闭，仅可查看已保留内容。")
@@ -608,6 +617,7 @@ pub(super) fn decorate_side_view(view: &mut Value, side: &SideConversationState)
     view["viewKind"] = json!("side");
     view["serviceSide"] = json!(true);
     view["ephemeral"] = json!(side.ephemeral);
+    view["canPersist"] = json!(side.ephemeral && !side.is_readonly() && !side.native_cleaned);
     view["parentThreadId"] = json!(side.parent_id);
     if !side.ephemeral {
         view["attachedToThreadId"] = json!(side.parent_id);
@@ -1016,6 +1026,7 @@ impl Antigravity {
                     "title": if c.title.trim().is_empty() { SIDE_DEFAULT_TITLE } else { c.title.as_str() },
                     "createdAtMs": created_ms,
                     "ephemeral": side.ephemeral,
+                    "canPersist": side.can_persist(c.deleted, &c.native_id),
                     "parentThreadId": side.parent_id,
                     "running": active,
                     "hasUnreadTurn": c.unread && !active,
@@ -1719,6 +1730,167 @@ impl Antigravity {
             "threadId": id,
             "parentThreadId": parent_id,
             "closed": true,
+        }))
+    }
+
+    /// 将未失效的 Antigravity 临时侧边会话原地升级为持久侧边（`POST /api/action/persistSideThread`）。
+    pub(super) async fn persist_side_thread(
+        self: &Arc<Self>,
+        id: &str,
+        payload: &Value,
+    ) -> anyhow::Result<Value> {
+        let parent_id = payload["parentThreadId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| error(400, "缺少所属主会话 ID"))?;
+        let (c, parent) = {
+            let snap = self.saved.read_snapshot();
+            let c = snap
+                .conversations
+                .get(id)
+                .cloned()
+                .ok_or_else(|| error(404, "Antigravity 会话不存在或已删除"))?;
+            let parent = snap.conversations.get(parent_id).cloned();
+            (c, parent)
+        };
+        let Some(side) = c.side.as_ref() else {
+            return Err(error(409, "不能将普通主会话转为持久侧边"));
+        };
+        if side.parent_id != parent_id {
+            return Err(error(409, "侧边会话与所属主会话不匹配"));
+        }
+        if c.deleted {
+            return Err(error(410, "Antigravity 会话已永久删除"));
+        }
+        let Some(parent) = parent.filter(|p| !p.deleted) else {
+            return Err(error(409, "所属主会话不存在或已删除，无法转为持久侧边"));
+        };
+        let inst_id = c.config.instance_id();
+        if !c.native_id.is_empty() {
+            self.deletions.barrier(&inst_id, &c.native_id)?;
+        }
+        for old_id in &c.superseded_native_ids {
+            self.deletions.barrier(&inst_id, old_id)?;
+        }
+        if !parent.native_id.is_empty() {
+            self.deletions
+                .barrier(&parent.config.instance_id(), &parent.native_id)?;
+        }
+
+        if side.ephemeral {
+            if side.is_readonly() || side.native_cleaned || c.native_id.is_empty() {
+                return Err(error(
+                    409,
+                    side.readonly_reason()
+                        .unwrap_or("此临时侧边会话已失效，无法转为持久侧边"),
+                ));
+            }
+            let has_live_runtime = self
+                .runtimes
+                .lock()
+                .await
+                .get(id)
+                .is_some_and(|rt| rt.client.is_live() && rt.native_session_id == c.native_id);
+            let has_native_disk = if has_live_runtime {
+                true
+            } else if let Some(root) = self.resolve_gemini_root(&c.config).await {
+                local_store::detect_session_app_data_dir(&root, &c.native_id).is_some()
+            } else {
+                self.deletion_plan_for_single(&c, false).await.is_ok()
+            };
+            if !has_native_disk {
+                return Err(error(409, "原生侧边会话本地数据已缺失，无法转为持久侧边"));
+            }
+        }
+
+        let updated_conv = {
+            let mut saved = self.saved.lock().await;
+            let parent_ok = saved
+                .conversations
+                .get(parent_id)
+                .is_some_and(|p| !p.deleted);
+            if !parent_ok {
+                return Err(error(409, "所属主会话不存在或已删除，无法转为持久侧边"));
+            }
+            let conv = saved
+                .conversations
+                .get_mut(id)
+                .filter(|conv| !conv.deleted)
+                .ok_or_else(|| error(404, "Antigravity 会话不存在或已删除"))?;
+            let side = conv
+                .side
+                .as_mut()
+                .ok_or_else(|| error(409, "不能将普通主会话转为持久侧边"))?;
+            if side.parent_id != parent_id {
+                return Err(error(409, "侧边会话与所属主会话不匹配"));
+            }
+            if side.ephemeral {
+                if side.is_readonly() || side.native_cleaned || conv.native_id.is_empty() {
+                    return Err(error(
+                        409,
+                        side.readonly_reason()
+                            .unwrap_or("此临时侧边会话已失效，无法转为持久侧边"),
+                    ));
+                }
+                side.ephemeral = false;
+                let cloned = conv.clone();
+                self.persist_locked(&mut saved, Some(id)).await?;
+                cloned
+            } else {
+                conv.clone()
+            }
+        };
+
+        let req_list: Vec<Value> = {
+            let guard = self.requests.lock().await;
+            guard
+                .get(id)
+                .map(|m| m.values().map(|p| p.view().clone()).collect())
+                .unwrap_or_default()
+        };
+        let has_waiting = !req_list.is_empty();
+        let catalog_goal_support = self
+            .cached_goal_support(&updated_conv.config, &updated_conv.cwd)
+            .await;
+        let mut thread_view = updated_conv.view_with_capabilities(
+            has_waiting,
+            &self.epoch,
+            self.configured_context_window(&inst_id),
+            catalog_goal_support,
+            Some(true),
+            Some(false),
+            Some(true),
+        );
+        if let Some(rt) = self
+            .runtimes
+            .lock()
+            .await
+            .get(id)
+            .filter(|rt| rt.client.is_live())
+            .cloned()
+        {
+            thread_view["capabilities"]["supportsSteering"] = json!(rt.supports_steering);
+        }
+        crate::service_history::apply_waiting_requests(&mut thread_view, req_list);
+        thread_view["requestsKnown"] = json!(true);
+
+        self.publish(json!({
+            "method": "remote/relatedThreadsChanged",
+            "params": { "threadId": parent_id },
+        }));
+        self.publish(json!({
+            "method": "remote/sidebarChanged",
+            "params": { "threadId": parent_id, "reason": "sidePersisted" },
+        }));
+
+        Ok(json!({
+            "ok": true,
+            "threadId": id,
+            "parentThreadId": parent_id,
+            "persisted": true,
+            "ephemeral": false,
+            "canPersist": false,
+            "thread": thread_view,
         }))
     }
 

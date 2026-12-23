@@ -709,6 +709,32 @@ export function mergeSideSessionMenuSnapshot(previous: SideSessionMenuSnapshot |
   };
 }
 
+/**
+ * 按菜单归属主会话（ownerThreadId）过滤并保活快照，拦截子会话空快照串入或解除覆盖/同会话重连瞬态下的单帧清空（UI-007）：
+ * - 未传 ownerThreadId（独立组件单测）时零干预原样透传；
+ * - 传入 ownerThreadId 时自动拒收其他 threadId 的快照，并在同归属会话重连重验或退场露出首帧以 frozenSnapshot 无缝兜底。
+ */
+export function resolveOwnerScopedMenuSnapshots(params: {
+  readonly ownerThreadId?: string | null;
+  readonly snapshot?: SideSessionMenuSnapshot | null;
+  readonly previousSnapshot?: SideSessionMenuSnapshot | null;
+  readonly frozenSnapshot?: SideSessionMenuSnapshot | null;
+}): {
+  readonly snapshot: SideSessionMenuSnapshot | null;
+  readonly previousSnapshot: SideSessionMenuSnapshot | null;
+} {
+  const owner = typeof params.ownerThreadId === "string" ? params.ownerThreadId.trim() : "";
+  const matches = (snap: SideSessionMenuSnapshot | null | undefined): snap is SideSessionMenuSnapshot =>
+    Boolean(snap && (!owner || !snap.threadId || snap.threadId === owner));
+  const scopedSnapshot = matches(params.snapshot) ? params.snapshot : null;
+  const scopedPrev = matches(params.previousSnapshot) ? params.previousSnapshot : null;
+  const scopedFrozen = owner && matches(params.frozenSnapshot) ? params.frozenSnapshot : null;
+  return {
+    snapshot: scopedSnapshot,
+    previousSnapshot: scopedPrev ?? scopedFrozen,
+  };
+}
+
 const SUBAGENT_UNIX_SECONDS_LIMIT = 100_000_000_000;
 
 function normalizeSubagentTimestampMs(value: unknown): number | null {

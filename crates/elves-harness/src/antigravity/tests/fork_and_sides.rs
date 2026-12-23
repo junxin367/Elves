@@ -2153,3 +2153,182 @@ async fn side_slash_first_turn_concurrent_steering_and_rewound_parent_boundary_r
 
     close_all_runtimes(&ag).await;
 }
+
+#[tokio::test]
+async fn persist_ephemeral_side_thread_in_place_and_reject_invalid_targets() {
+    let (dir, ag, auth, _rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
+    let tid = "antigravity-audit";
+    let fake_gemini = tempfile::tempdir().unwrap();
+    *ag.test_gemini_root.lock().unwrap() = Some(fake_gemini.path().to_path_buf());
+    let conv_dir = fake_gemini
+        .path()
+        .join("antigravity-cli")
+        .join("conversations");
+    std::fs::create_dir_all(&conv_dir).unwrap();
+    let calls_log = fake_gemini.path().join("persist-side-acp.jsonl");
+    let side_js = build_fake_acp_server_js(
+        &calls_log,
+        &fake_gemini.path().join("persist-side-counter.txt"),
+        None,
+        "",
+        "{ sessionCapabilities: { resume: {}, close: {}, load: {}, list: {}, fork: {} }, _meta: { antigravity: { systemPrompt: { append: true } } } }",
+        r#"
+  if (q.method === 'session/fork') {
+    const n = nextCounter();
+    const sid = '00000000-0000-4000-8000-' + String(n).padStart(12, '0');
+    reply(q.id, {
+      sessionId: sid,
+      models: DEFAULT_MODELS,
+      modes: DEFAULT_MODES,
+      configOptions: BASE_CONFIG_OPTIONS
+    });
+    return;
+  }
+  if (q.method === 'session/prompt') {
+    console.log(JSON.stringify({
+      jsonrpc: '2.0', method: 'session/update',
+      params: { sessionId: q.params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '临时聊出的关键结论' } } }
+    }));
+    reply(q.id, { stopReason: 'end_turn' });
+    return;
+  }
+"#,
+    );
+    let fake_exe = write_fake_node_wrapper(fake_gemini.path(), "fake-persist-side-agy", &side_js);
+    let parent_inst_id = {
+        let mut saved = ag.saved.lock().await;
+        let c = saved.conversations.get_mut(tid).unwrap();
+        c.native_id = "00000000-0000-4000-8000-000000000777".into();
+        configure_fork_source(c, &fake_exe);
+        c.supports_native_side = Some(true);
+        c.supports_native_goal = Some(true);
+        let inst = c.config.instance_id();
+        ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+        inst
+    };
+    set_persistent_side_threads(dir.path(), &parent_inst_id, false);
+
+    // 1) 创建临时侧边并发言：创建回执、详情与关联列表均声明 canPersist=true。
+    let created = ag
+        .command("createSideThread", &json!({ "threadId": tid }), &auth)
+        .await
+        .unwrap();
+    let side_id = created["threadId"].as_str().unwrap().to_owned();
+    assert_eq!(created["thread"]["ephemeral"], true);
+    assert_eq!(created["thread"]["canPersist"], true);
+    assert_eq!(created["thread"]["capabilities"]["goalComposer"], false);
+    let side_native = ag.conversation(&side_id).await.unwrap().native_id;
+    std::fs::write(conv_dir.join(format!("{side_native}.db")), b"sqlite-stub").unwrap();
+
+    ag.command(
+        "send",
+        &json!({ "threadId": side_id, "prompt": "记录持久方案" }),
+        &auth,
+    )
+    .await
+    .unwrap();
+    let rel_before = ag.related_threads(tid).await.unwrap();
+    assert_eq!(rel_before["sideThreads"][0]["ephemeral"], true);
+    assert_eq!(rel_before["sideThreads"][0]["canPersist"], true);
+
+    // 2) 错误父 ID 与普通主会话必须拒绝。
+    assert_eq!(
+        ag.command(
+            "persistSideThread",
+            &json!({ "threadId": side_id, "parentThreadId": "antigravity-other" }),
+            &auth,
+        )
+        .await
+        .unwrap_err()
+        .downcast_ref::<ApiError>()
+        .map(|e| e.status_code()),
+        Some(409)
+    );
+    assert_eq!(
+        ag.command(
+            "persistSideThread",
+            &json!({ "threadId": tid, "parentThreadId": "antigravity-other" }),
+            &auth,
+        )
+        .await
+        .unwrap_err()
+        .downcast_ref::<ApiError>()
+        .map(|e| e.status_code()),
+        Some(409)
+    );
+
+    // 3) 原地升级为持久侧边（含重复调用幂等）：解锁目标能力、关闭标签保留历史、重启不失效。
+    close_all_runtimes(&ag).await;
+    let persisted = ag
+        .command(
+            "persistSideThread",
+            &json!({ "threadId": side_id, "parentThreadId": tid }),
+            &auth,
+        )
+        .await
+        .unwrap();
+    assert_eq!(persisted["ok"], true);
+    assert_eq!(persisted["persisted"], true);
+    assert_eq!(persisted["ephemeral"], false);
+    assert_eq!(persisted["canPersist"], false);
+    assert_eq!(persisted["thread"]["ephemeral"], false);
+    assert_eq!(persisted["thread"]["canPersist"], false);
+    assert_eq!(persisted["thread"]["attachedToThreadId"], tid);
+    assert_eq!(persisted["thread"]["capabilities"]["goalComposer"], true);
+
+    let persisted_again = ag
+        .command(
+            "persistSideThread",
+            &json!({ "threadId": side_id, "parentThreadId": tid }),
+            &auth,
+        )
+        .await
+        .unwrap();
+    assert_eq!(persisted_again["ephemeral"], false);
+
+    let rel_after = ag.related_threads(tid).await.unwrap();
+    assert_eq!(rel_after["sideThreads"][0]["ephemeral"], false);
+    assert_eq!(rel_after["sideThreads"][0]["canPersist"], false);
+
+    let close_res = ag
+        .command(
+            "closeSideThread",
+            &json!({ "threadId": side_id, "parentThreadId": tid }),
+            &auth,
+        )
+        .await
+        .unwrap();
+    assert_eq!(close_res["historyRetained"], true);
+
+    let ag_restarted = Antigravity::open_for_test(dir.path()).unwrap();
+    *ag_restarted.test_gemini_root.lock().unwrap() = Some(fake_gemini.path().to_path_buf());
+    let hist = ag_restarted
+        .history_authorized(&json!({ "threadId": side_id }), Some(&auth))
+        .await
+        .unwrap();
+    assert_eq!(hist["ephemeral"], false);
+    assert_eq!(hist["data"].as_array().unwrap().len(), 1);
+
+    // 4) 原生磁盘数据已缺失且无存活运行时的临时侧边拒绝转为持久侧边。
+    let orphan_side = ag_restarted
+        .command("createSideThread", &json!({ "threadId": tid }), &auth)
+        .await
+        .unwrap()["threadId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    close_all_runtimes(&ag_restarted).await;
+    assert_eq!(
+        ag_restarted
+            .command(
+                "persistSideThread",
+                &json!({ "threadId": orphan_side, "parentThreadId": tid }),
+                &auth,
+            )
+            .await
+            .unwrap_err()
+            .downcast_ref::<ApiError>()
+            .map(|e| e.status_code()),
+        Some(409)
+    );
+}

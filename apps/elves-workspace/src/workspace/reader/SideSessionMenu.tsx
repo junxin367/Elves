@@ -7,6 +7,7 @@ import {
   formatSubagentStatusText,
   mergeSideSessionMenuSnapshot,
   normalizeSideMenuBackgroundTasks,
+  resolveOwnerScopedMenuSnapshots,
   resolveSideThreadStatusBadge,
   sortSubagentsByRecent,
 } from "./changesModels";
@@ -72,6 +73,7 @@ const SIDE_MENU_GROUP_HEADER_CLASS =
   "flex items-center justify-between gap-[var(--menu-item-gap,8px)] px-[var(--menu-item-padding-inline,10px)] py-[var(--menu-item-padding-block,5px)]";
 
 export function SideSessionMenu({
+  ownerThreadId,
   snapshot,
   previousSnapshot,
   coveredBackgroundTasks,
@@ -87,6 +89,7 @@ export function SideSessionMenu({
   workspaceVisible = true,
   hasVisibleFullscreenTool = false,
   keepPendingSubagents = false,
+  keepPendingSideThreads = false,
   authEpoch = 1,
   isDesktopClient = false,
   isAndroidContainer = false,
@@ -107,6 +110,7 @@ export function SideSessionMenu({
   onOpenSideThread,
   onCreateSideThread,
   onRenameSideThread,
+  onPersistSideThread,
   onCloseSideThread,
   onBackgroundTasksSync,
   loadErrorMessage,
@@ -133,17 +137,9 @@ export function SideSessionMenu({
   const clockRef = useRef(readClock);
   clockRef.current = readClock;
   const [nowMs, setNowMs] = useState(() => readClock());
-  const bgSyncRef = useRef<{
-    retiredSources: WeakSet<object>;
-    source: unknown;
-    scope: string;
-    summary: string;
-    runningSig: string;
-    connected: boolean;
-    sampledAtMs: number;
-  }>({
+  const bgSyncRef = useRef({
     retiredSources: new WeakSet<object>(),
-    source: null,
+    source: null as unknown,
     scope: "",
     summary: "",
     runningSig: "",
@@ -179,6 +175,7 @@ export function SideSessionMenu({
     frozenSnapshotRef.current = null;
     preservedSubagentsRef.current = null;
   }
+  if (!hasSelectedThread) frozenSnapshotRef.current = null;
 
   // 更换授权时强制关闭常驻会话菜单，防止旧授权菜单跨身份残留。
   const prevAuthEpochEffectRef = useRef(authEpoch);
@@ -209,20 +206,34 @@ export function SideSessionMenu({
     }
   }, [covered]);
 
+  const normalizedOwnerId = typeof ownerThreadId === "string" ? ownerThreadId.trim() : "";
   const resolvedMenu = useMemo(() => {
-    if (covered && frozenSnapshotRef.current)
-      return { snapshot: frozenSnapshotRef.current, effectiveSubagentsEnabled: subagentsEnabled, nextPreserved: preservedSubagentsRef.current };
-    const base = !snapshot ? (previousSnapshot ?? null) : mergeSideSessionMenuSnapshot(previousSnapshot, snapshot);
+    const frozen = frozenSnapshotRef.current;
+    if (covered && frozen && (!normalizedOwnerId || !frozen.threadId || frozen.threadId === normalizedOwnerId)) {
+      return { snapshot: frozen, effectiveSubagentsEnabled: subagentsEnabled, nextPreserved: preservedSubagentsRef.current };
+    }
+    const { snapshot: scopedSnap, previousSnapshot: scopedPrev } = resolveOwnerScopedMenuSnapshots({
+      ownerThreadId: normalizedOwnerId,
+      snapshot,
+      previousSnapshot,
+      frozenSnapshot: frozen,
+    });
+    const base = !scopedSnap ? scopedPrev : mergeSideSessionMenuSnapshot(scopedPrev, scopedSnap);
     return resolveSideMenuPendingSubagents({
       base,
-      previousSnapshot,
+      previousSnapshot: scopedPrev,
       preservedSnapshot: preservedSubagentsRef.current,
       subagentsEnabled,
       keepPendingSubagents,
     });
-  }, [covered, keepPendingSubagents, previousSnapshot, snapshot, subagentsEnabled]);
+  }, [covered, keepPendingSubagents, normalizedOwnerId, previousSnapshot, snapshot, subagentsEnabled]);
   const { snapshot: effectiveSnapshot, effectiveSubagentsEnabled } = resolvedMenu;
-  if (!covered) frozenSnapshotRef.current = effectiveSnapshot;
+  if (
+    !covered &&
+    (effectiveSnapshot || !normalizedOwnerId || (frozenSnapshotRef.current?.threadId && frozenSnapshotRef.current.threadId !== normalizedOwnerId))
+  ) {
+    frozenSnapshotRef.current = effectiveSnapshot;
+  }
   preservedSubagentsRef.current = resolvedMenu.nextPreserved;
 
   const mobileDismissMode = detectMobileMenuDismissMode(isDesktopClient, isAndroidContainer, isMobileLayout);
@@ -296,7 +307,8 @@ export function SideSessionMenu({
     [effectiveSnapshot?.completedSubagents, effectiveSubagentsEnabled],
   );
   const completedSubagentCount = effectiveSubagentsEnabled ? (effectiveSnapshot?.completedSubagentCount ?? 0) : 0;
-  const sideThreads = sideThreadsEnabled ? (effectiveSnapshot?.sideThreads ?? []) : [];
+  const effectiveSideThreadsEnabled = sideThreadsEnabled || Boolean(keepPendingSideThreads && (effectiveSnapshot?.sideThreads.length ?? 0) > 0);
+  const sideThreads = effectiveSideThreadsEnabled ? (effectiveSnapshot?.sideThreads ?? []) : [];
   const hasUnreadSideThread = useMemo(() => sideThreads.some(item => resolveSideThreadStatusBadge(item).state === "unread"), [sideThreads]);
   const hasLiveTimers = effectiveOpen && !covered && connected && (activeSubagents.length > 0 || runningTasks.length > 0);
 
@@ -311,7 +323,7 @@ export function SideSessionMenu({
   }, [hasLiveTimers]);
 
   // 恢复所属会话的菜单阅读滚动位置
-  const snapshotThreadId = effectiveSnapshot?.threadId || "__default__";
+  const snapshotThreadId = normalizedOwnerId || effectiveSnapshot?.threadId || "__default__";
   const snapshotThreadIdRef = useRef(snapshotThreadId);
   snapshotThreadIdRef.current = snapshotThreadId;
   const subagentsExpanded = subagentsExpandedByThread[snapshotThreadId] !== false;
@@ -383,7 +395,7 @@ export function SideSessionMenu({
     sideThreadsEnabled && connected && !readOnly && !createSidePending && effectiveSnapshot?.canCreateSideThread !== false && onCreateSideThread,
   );
 
-  const canMutateSideThreads = Boolean(!readOnly && connected && (onRenameSideThread || onCloseSideThread));
+  const canMutateSideThreads = Boolean(!readOnly && connected && (onRenameSideThread || onPersistSideThread || onCloseSideThread));
   const canMutateSideThreadsRef = useRef(canMutateSideThreads);
   canMutateSideThreadsRef.current = canMutateSideThreads;
   const effectiveOpenRef = useRef(effectiveOpen);
@@ -496,7 +508,7 @@ export function SideSessionMenu({
             : null;
 
   const sideDegradedMessage =
-    sideThreadsEnabled && effectiveSnapshot?.sideThreadsComplete === false
+    effectiveSideThreadsEnabled && effectiveSnapshot?.sideThreadsComplete === false
       ? effectiveSnapshot.sideThreadsError
         ? `持久侧边读取不完整，保留已知记录：${effectiveSnapshot.sideThreadsError}`
         : "持久侧边列表尚未完整，请重新读取。"
@@ -509,12 +521,7 @@ export function SideSessionMenu({
   // 按 6072e9be6 恢复（LP-0768）：旧位置 assets/harness/session-menu.js:958-966,1245，
   // 授权正常且在线时，无缓存关联会话刷新失败在菜单底部展示「相关会话读取失败，请重新打开菜单」。
   const hasRealSnapshot = Boolean(effectiveSnapshot && !effectiveSnapshot.loadErrorMessage);
-  const baseFooterStatusMessage = resolveSideMenuFooterStatus({
-    canRead,
-    connected,
-    hasSelectedThread,
-    hasSnapshot: hasRealSnapshot,
-  });
+  const baseFooterStatusMessage = resolveSideMenuFooterStatus({ canRead, connected, hasSelectedThread, hasSnapshot: hasRealSnapshot });
   const footerStatusMessage = baseFooterStatusMessage || loadErrorMessage || effectiveSnapshot?.loadErrorMessage || "";
   const isMacPlatform =
     typeof navigator !== "undefined" &&
@@ -755,10 +762,10 @@ export function SideSessionMenu({
             <section
               role="group"
               aria-label="侧边会话"
-              aria-disabled={!sideThreadsEnabled ? "true" : undefined}
+              aria-disabled={!effectiveSideThreadsEnabled ? "true" : undefined}
               className={cn(
                 "mt-[var(--menu-padding,4px)] flex flex-col border-t border-line pt-[var(--menu-padding,4px)]",
-                !sideThreadsEnabled && "opacity-45",
+                !effectiveSideThreadsEnabled && "opacity-45",
               )}
             >
               <div className={SIDE_MENU_GROUP_HEADER_CLASS}>
@@ -782,7 +789,7 @@ export function SideSessionMenu({
                 </button>
               </div>
 
-              {sideThreadsEnabled ? (
+              {effectiveSideThreadsEnabled ? (
                 <>
                   {sideThreads.map(item => {
                     const badge = resolveSideThreadStatusBadge(item);
@@ -843,6 +850,7 @@ export function SideSessionMenu({
           isDesktopClient={isDesktopClient}
           isAndroidContainer={isAndroidContainer}
           onRenameSideThread={onRenameSideThread}
+          onPersistSideThread={onPersistSideThread}
           onCloseSideThread={onCloseSideThread}
           onClose={() => setSideCtxMenu({ open: false, item: null, point: null })}
         />

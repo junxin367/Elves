@@ -1846,6 +1846,9 @@ impl CodexHarness {
         if action == CommandAction::MarkUnread {
             return Err(error(409, "侧边会话不支持标记为未读"));
         }
+        if action == CommandAction::PersistSideThread {
+            return Err(error(409, "Codex 原生临时侧边会话不支持转为持久侧边"));
+        }
         if matches!(
             action,
             CommandAction::MarkRead | CommandAction::CloseSideThread
@@ -2033,6 +2036,7 @@ impl CodexHarness {
             | CommandAction::DeleteThread
             | CommandAction::WarmSession
             | CommandAction::CreateSideThread
+            | CommandAction::PersistSideThread
             | CommandAction::MarkRead
             | CommandAction::MarkUnread
             | CommandAction::PinThread

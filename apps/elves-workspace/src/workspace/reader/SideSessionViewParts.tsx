@@ -225,22 +225,23 @@ export function buildSideTabStateSyncPayload(params: {
           scheduledMessageRevision: scheduledRev,
         }
       : {};
-  // 用户要求命名和确认关闭同步外层标签；这些变化即使没有伴随运行/未读变化，也不能被去重丢弃。（LP-0552 按 6072e9be6 恢复）
-  const signature = JSON.stringify([threadId, running, unread, displayStatus, scheduled, composerReady, title, closed, externalWriter]);
-  return {
-    signature,
-    patch: {
-      threadId,
-      title,
-      running,
-      unread,
-      hasUnreadTurn: unread,
-      displayStatus,
-      externalWriter,
-      ...scheduled,
-      ...(closed ? { closed: true } : {}),
-    },
+  const rawEph = typeof rawThread?.ephemeral === "boolean" ? rawThread.ephemeral : undefined;
+  const rawPersist = rawEph === false ? false : typeof rawThread?.canPersist === "boolean" ? !closed && !missing && rawThread.canPersist : undefined;
+  const patch: Partial<ReaderSideSessionData> = {
+    threadId,
+    title,
+    running,
+    unread,
+    hasUnreadTurn: unread,
+    displayStatus,
+    externalWriter,
+    ...scheduled,
+    ...(typeof rawEph === "boolean" ? { ephemeral: rawEph } : {}),
+    ...(typeof rawPersist === "boolean" ? { canPersist: rawPersist } : {}),
+    ...(closed ? { closed: true } : {}),
   };
+  // 用户要求命名和确认关闭同步外层标签；这些变化即使没有伴随运行/未读变化，也不能被去重丢弃。（LP-0552 按 6072e9be6 恢复）
+  return { signature: JSON.stringify([patch, composerReady]), patch };
 }
 
 export function buildSideApprovalOptions(decision: ApprovalDecision, extra?: ApprovalDecisionExtra) {

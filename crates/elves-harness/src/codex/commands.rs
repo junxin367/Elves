@@ -812,7 +812,10 @@ impl CodexHarness {
             if action_kind != Some(CommandAction::MarkRead) {
                 self.persistent_snapshot(&identity["thread"]).await?;
             }
-        } else if action_kind == Some(CommandAction::CloseSideThread) {
+        } else if matches!(
+            action_kind,
+            Some(CommandAction::CloseSideThread | CommandAction::PersistSideThread)
+        ) {
             return Err(error(409, "此会话不是侧边会话"));
         }
         if action_kind == Some(CommandAction::Answer)
@@ -871,6 +874,7 @@ impl CodexHarness {
             | CommandAction::WarmSession
             | CommandAction::CreateSideThread
             | CommandAction::CloseSideThread
+            | CommandAction::PersistSideThread
             | CommandAction::PinThread
             | CommandAction::PinProject
             | CommandAction::Sort

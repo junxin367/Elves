@@ -871,6 +871,8 @@ function SubagentsAndGeneralCards({
   );
 }
 
+const PERSISTENT_SIDE_THREADS_DESCRIPTION = "开启后创建的侧边会话为持久化侧边，关闭标签或重启后保留历史。";
+
 function AdvancedOptionCards({
   record,
   advancedExtras,
@@ -898,7 +900,7 @@ function AdvancedOptionCards({
             <ExtraSwitchRow
               idKey="persistentSideThreads"
               label="持久侧边会话"
-              description="仅影响新建侧边，关闭标签或重启后保留历史。"
+              description={PERSISTENT_SIDE_THREADS_DESCRIPTION}
               value={values.persistentSideThreads === true}
               disabled={!actions.canWrite || typeof values.persistentSideThreads !== "boolean"}
               onToggle={c => actions.onSave({ persistentSideThreads: c })}
@@ -924,7 +926,7 @@ function AdvancedOptionCards({
                 description={
                   record.capabilities?.sideThreads === false
                     ? "当前 Antigravity CLI 版本不支持侧边会话，升级 agy CLI 后可开启。"
-                    : "仅影响新建侧边，关闭标签或重启后保留历史。"
+                    : PERSISTENT_SIDE_THREADS_DESCRIPTION
                 }
                 value={values.persistentSideThreads === true}
                 disabled={!actions.canWrite || typeof values.persistentSideThreads !== "boolean" || record.capabilities?.sideThreads === false}

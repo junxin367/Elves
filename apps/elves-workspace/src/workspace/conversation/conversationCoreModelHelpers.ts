@@ -93,6 +93,46 @@ export function resolveMainSideThreadsEnabled(input: MainRelatedCapabilityInput)
   return true;
 }
 
+export interface SideSessionMenuOwnerInput {
+  readonly creating: boolean;
+  readonly selectedThreadId: string | null | undefined;
+  readonly thread: Readonly<Record<string, unknown>> | null | undefined;
+  readonly relatedView?: {
+    readonly threadId?: string | null;
+    readonly openedFromThreadId?: string | null;
+    readonly parentThreadId?: string | null;
+    readonly kind?: string | null;
+  } | null;
+}
+
+/**
+ * 推导会话菜单（SideSessionMenu）归属的主会话 ID（对齐 6072e9be6 shell.js:929-933 / UI-007）：
+ * 手机/Android 整页查看侧边会话或只读子智能体期间，底层常驻会话菜单始终绑定原父主会话身份，
+ * 绝不因切入子会话而改绑到子会话 ID 导致列表清空、误中止父会话在途拉取或返回时消失重现。
+ */
+export function resolveSideSessionMenuOwnerThreadId(input: SideSessionMenuOwnerInput): string | null {
+  if (input.creating) return null;
+  const currentId = typeof input.selectedThreadId === "string" ? input.selectedThreadId.trim() : "";
+  if (!currentId) return null;
+  const relatedMatches = Boolean(input.relatedView && (!input.relatedView.threadId || input.relatedView.threadId === currentId));
+  if (relatedMatches) {
+    const fromRelated =
+      (typeof input.relatedView?.openedFromThreadId === "string" && input.relatedView.openedFromThreadId.trim()) ||
+      (typeof input.relatedView?.parentThreadId === "string" && input.relatedView.parentThreadId.trim()) ||
+      "";
+    if (fromRelated && fromRelated !== currentId) return fromRelated;
+  }
+  const matchedThread = input.thread && input.thread.id === currentId ? input.thread : null;
+  if (matchedThread && (matchedThread.viewKind === "side" || matchedThread.viewKind === "subagent" || matchedThread.serviceSide === true)) {
+    const fromThread =
+      (typeof matchedThread.openedFromThreadId === "string" && matchedThread.openedFromThreadId.trim()) ||
+      (typeof matchedThread.parentThreadId === "string" && matchedThread.parentThreadId.trim()) ||
+      "";
+    if (fromThread && fromThread !== currentId) return fromThread;
+  }
+  return currentId;
+}
+
 export interface EvaluateComposerBusinessReadOnlyInput {
   readonly isCreating: () => boolean;
   readonly getSession: () => { readonly readOnly?: boolean } | null | undefined;

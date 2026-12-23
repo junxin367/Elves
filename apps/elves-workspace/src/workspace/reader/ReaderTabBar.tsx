@@ -1,7 +1,7 @@
 import { ContextMenu, type ContextMenuItem, type ContextMenuPoint, FileIcon, Icon, type IconName, Spinner, cn, pulseEnteringAttribute } from "@elves/ui";
 import { type KeyboardEvent, type MouseEvent, type ReactNode, type WheelEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { resolveReaderTabKeyAction, resolveSideThreadStatusBadge } from "./changesModels";
-import type { ReaderSessionDisplayState, ReaderTab, ReaderTabKind } from "./readerStore";
+import type { ReaderSessionDisplayState, ReaderSideSessionData, ReaderTab, ReaderTabKind } from "./readerStore";
 
 /** 新增标签入场兜底超时（6072e9be6 reader-tabs.js:291：160ms 入场动画 + 40ms）。 */
 const READER_TAB_ENTER_FALLBACK_MS = 200;
@@ -25,6 +25,8 @@ export interface ReaderTabBarProps {
   onCloseAllTabs: () => void;
   onHidePanel: () => void;
   onScrollLeftChange: (scrollLeft: number) => void;
+  /** 可选将支持 canPersist 的临时侧边会话原地升级为持久侧边 */
+  onPersistSideThread?: (side: ReaderSideSessionData) => void;
   /** @deprecated T-01：右侧标签栏不再额外渲染文件/变更快捷钮，保留可选类型兼容 */
   onOpenListTab?: (kind: "files" | "changes") => void;
   /** 可选打开新标签启动器（+ 按钮，紧跟 tablist 之后） */
@@ -352,6 +354,7 @@ export function ReaderTabBar({
   onCloseAllTabs,
   onHidePanel,
   onScrollLeftChange,
+  onPersistSideThread,
   onOpenLauncher,
 }: ReaderTabBarProps) {
   const tablistRef = useRef<HTMLDivElement | null>(null);
@@ -408,11 +411,13 @@ export function ReaderTabBar({
     });
   }, [scopeKey, activeTabId, panelOpen]);
 
-  // 用户要求标签右键菜单严格 4 项（无“关闭当前”），全部关闭使用正常文本色+顶分隔线（T-05）
+  // 普通标签右键菜单保持 4 项（无“关闭当前”），全部关闭使用正常文本色+顶分隔线（T-05）；
+  // 支持 canPersist 的临时侧边会话标签在顶部动态前置「转为持久侧边」+ 分隔线。
   const contextMenuItems = useMemo<ReadonlyArray<ContextMenuItem>>(() => {
     if (!contextMenu.tabId) return [];
     const targetIdx = tabs.findIndex(tab => tab.id === contextMenu.tabId);
     if (targetIdx < 0) return [];
+    const targetTab = tabs[targetIdx];
     const targetId = contextMenu.tabId;
     const capturedScopeKey = scopeKey;
     const guardMenuAction = (fn: () => void) => () => {
@@ -422,13 +427,25 @@ export function ReaderTabBar({
     const hasOthers = tabs.length > 1;
     const hasLeft = targetIdx > 0;
     const hasRight = targetIdx < tabs.length - 1;
+    const targetSide = targetTab?.kind === "side" ? targetTab.sideSessionData : null;
+    const canPersistSide = Boolean(onPersistSideThread && targetSide && targetSide.canPersist === true && targetSide.ephemeral !== false && !targetSide.closed);
 
-    return [
+    const list: ContextMenuItem[] = [];
+    if (canPersistSide && targetSide && onPersistSideThread) {
+      list.push({
+        id: "persist-side",
+        label: "转为持久侧边",
+        icon: <Icon name="pin" size={14} />,
+        onSelect: guardMenuAction(() => onPersistSideThread(targetSide)),
+      });
+    }
+    list.push(
       {
         id: "close-others",
         label: "关闭其他标签页",
         icon: <Icon name="closeOthers" size={14} />,
         disabled: !hasOthers,
+        separatorBefore: canPersistSide,
         onSelect: guardMenuAction(() => onCloseOtherTabs(targetId)),
       },
       {
@@ -452,8 +469,9 @@ export function ReaderTabBar({
         separatorBefore: true,
         onSelect: guardMenuAction(() => onCloseAllTabs()),
       },
-    ];
-  }, [contextMenu.tabId, scopeKey, tabs, onCloseOtherTabs, onCloseTabsToLeft, onCloseTabsToRight, onCloseAllTabs]);
+    );
+    return list;
+  }, [contextMenu.tabId, scopeKey, tabs, onCloseOtherTabs, onCloseTabsToLeft, onCloseTabsToRight, onCloseAllTabs, onPersistSideThread]);
 
   const handleTablistWheel = (event: WheelEvent<HTMLDivElement>) => {
     // 用户要求标签栏滚轮横向浏览：保留触控板主滚动方向，普通竖向滚轮映射到横向。

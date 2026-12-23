@@ -70,16 +70,16 @@ pub(crate) fn validate_related_threads_payload(
     let object = payload
         .as_object()
         .ok_or_else(|| ApiError::new(400, "关联会话参数无效"))?;
-    let close = action == "closeSideThread";
+    let side_target = matches!(action, "closeSideThread" | "persistSideThread");
     let create = action == "createSideThread";
-    if close && object.len() != 2
+    if side_target && object.len() != 2
         || object.keys().any(|key| {
             key != "threadId"
-                && !(close && key == "parentThreadId"
+                && !(side_target && key == "parentThreadId"
                     || create && matches!(key.as_str(), "model" | "reasoningEffort"))
         })
         || notification_thread_id(&payload["threadId"]).is_none()
-        || close
+        || side_target
             && (notification_thread_id(&payload["parentThreadId"]).is_none()
                 || payload["threadId"] == payload["parentThreadId"])
     {

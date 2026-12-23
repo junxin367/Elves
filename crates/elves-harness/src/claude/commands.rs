@@ -601,6 +601,7 @@ impl Claude {
             | CommandAction::ForkThread
             | CommandAction::CreateSideThread
             | CommandAction::CloseSideThread
+            | CommandAction::PersistSideThread
             | CommandAction::PinProject
             | CommandAction::Sort
             | CommandAction::SetPermissions

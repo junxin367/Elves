@@ -154,8 +154,8 @@ function useSideSessionRuntime(params: {
   );
 
   useEffect(() => {
-    sideController.syncPaneBackend(meta.backend, meta.instanceId);
-  }, [meta.backend, meta.instanceId, sideController]);
+    sideController.syncPaneBackend(meta.backend, meta.instanceId, isEphemeral);
+  }, [isEphemeral, meta.backend, meta.instanceId, sideController]);
 
   useEffect(() => () => sideController.dispose(), [sideController]);
 

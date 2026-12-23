@@ -34,12 +34,14 @@ export {
   resolveDockModeOnSessionChange,
   resolveMainSideThreadsEnabled,
   resolveMainSubagentsEnabled,
+  resolveSideSessionMenuOwnerThreadId,
   shouldShowOptimisticMessageInTranscript,
   type ComposerBackgroundTasksInput,
   type DockPanelMode,
   type EvaluateComposerBusinessReadOnlyInput,
   type MainRelatedCapabilityInput,
   type MessageSendStatus,
+  type SideSessionMenuOwnerInput,
 } from "./conversationCoreModelHelpers";
 
 /* ---------- 1. 多实例会话面板内核模型（main / side / subagent + bindingEpoch） ---------- */

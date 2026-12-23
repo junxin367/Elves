@@ -203,6 +203,7 @@ fn path(value: &str) -> Option<String> {
                 | "create"
                 | "createSideThread"
                 | "closeSideThread"
+                | "persistSideThread"
                 | "deleteThread"
                 | "stop"
                 | "approve"
