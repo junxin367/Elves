@@ -2,7 +2,7 @@
 // 图片预览弹窗缩放与平移手势引擎：以弹窗视口可用宽高完整适配，小图不自动放大；
 // 支持无修饰键指针中心滚轮缩放、拖拽平移与边界钳制、双击 2x/复位、触屏双指捏合+单指拖动、键盘 +/-/0 与 ResizeObserver 重适配。
 
-import { type RefObject, useEffect } from "react";
+import { type RefObject, useLayoutEffect } from "react";
 import { mediaPreviewContainsPoint } from "./mediaPreviewDismiss";
 
 export type ImagePointHitPredicate = (image: HTMLImageElement, viewport: HTMLElement, clientX: number, clientY: number) => boolean;
@@ -177,9 +177,9 @@ export interface UseImagePreviewZoomOptions {
   readonly resetKey?: string | number;
 }
 
-/** React Hook 封装：在图片就绪后自动启用完整缩放与平移手势引擎，卸载或换图时清理全部监听与 ResizeObserver。 */
+/** React Hook 封装：在图片就绪后自动启用完整缩放与平移手势引擎，卸载或换图时在绘制前完成重适配，避免切回已缓存图片时出现旧缩放瞬闪。 */
 export function useImagePreviewZoom({ viewportRef, imageRef, enabled, resetKey }: UseImagePreviewZoomOptions): void {
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!enabled) return;
     const viewport = viewportRef.current;
     const image = imageRef.current;

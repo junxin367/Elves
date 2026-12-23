@@ -171,8 +171,8 @@ const DISMISS_DRAG_TOLERANCE_PX = 6;
  */
 export function bindMediaPreviewDismiss(
   dialog: HTMLDialogElement,
-  media: Element | null,
-  viewport: Element | null = media,
+  media: Element | null | (() => Element | null),
+  viewport: Element | null = typeof media === "function" ? null : media,
   onDismiss?: () => void,
 ): () => void {
   const pointers = new Set<number>();
@@ -181,7 +181,9 @@ export function bindMediaPreviewDismiss(
   const isBackgroundEvent = (event: MouseEvent | PointerEvent): boolean => {
     const target = event.target instanceof Element ? event.target : null;
     if (target?.closest?.(INTERACTIVE_DISMISS_EXCLUSION_SELECTOR)) return false;
-    return !mediaPreviewContainsPoint(media, viewport, event.clientX, event.clientY);
+    // 支持传入动态 getter，确保灯箱原地切换图片后仍按当前激活图片的实际像素区域判定点空白关闭。
+    const activeMedia = typeof media === "function" ? media() : media;
+    return !mediaPreviewContainsPoint(activeMedia, viewport, event.clientX, event.clientY);
   };
 
   const isPopupOpen = (): boolean => {

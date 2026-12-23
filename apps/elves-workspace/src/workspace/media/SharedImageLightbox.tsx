@@ -86,15 +86,38 @@ function readLockedSurfaceBg(isDiagram: boolean): string | undefined {
   return value || undefined;
 }
 
+const MAX_LOADED_IMAGES_CACHE = 16;
+
+interface ImageLoadState {
+  readonly src: string | null;
+  readonly phase: LightboxPhase;
+  readonly errorMessage: string;
+  readonly captionPrefix: string;
+}
+
+const INITIAL_LOAD_STATE: ImageLoadState = {
+  src: null,
+  phase: "loading",
+  errorMessage: "",
+  captionPrefix: "",
+};
+
+function touchLoadedImageCache(prev: readonly string[], nextSrc: string): readonly string[] {
+  const existingIdx = prev.indexOf(nextSrc);
+  if (existingIdx !== -1 && existingIdx === prev.length - 1) return prev;
+  const next = existingIdx === -1 ? [...prev, nextSrc] : [...prev.slice(0, existingIdx), ...prev.slice(existingIdx + 1), nextSrc];
+  return next.length > MAX_LOADED_IMAGES_CACHE ? next.slice(next.length - MAX_LOADED_IMAGES_CACHE) : next;
+}
+
 function ImageLightboxFigure({
   panelRef,
   viewportRef,
-  imageRef,
   closeBtnRef,
-  safeSrc,
+  renderedSrcs,
+  activeSrc,
   displayAlt,
   captionText,
-  phase,
+  isUnavailable,
   errorMessage,
   isDiagram,
   diagramSurfaceBg,
@@ -103,18 +126,19 @@ function ImageLightboxFigure({
   onPrev,
   onNext,
   onClose,
+  onRegisterImageNode,
   onImageLoad,
   onImageError,
   onImageContextMenu,
 }: {
   readonly panelRef: React.RefObject<HTMLElement | null>;
   readonly viewportRef: React.RefObject<HTMLDivElement | null>;
-  readonly imageRef: React.RefObject<HTMLImageElement | null>;
   readonly closeBtnRef: React.RefObject<HTMLButtonElement | null>;
-  readonly safeSrc: string;
+  readonly renderedSrcs: readonly string[];
+  readonly activeSrc: string | null;
   readonly displayAlt: string;
   readonly captionText: string;
-  readonly phase: LightboxPhase;
+  readonly isUnavailable: boolean;
   readonly errorMessage: string;
   readonly isDiagram: boolean;
   readonly diagramSurfaceBg?: string;
@@ -123,11 +147,11 @@ function ImageLightboxFigure({
   readonly onPrev?: () => void;
   readonly onNext?: () => void;
   readonly onClose: () => void;
-  readonly onImageLoad: () => void;
-  readonly onImageError: () => void;
-  readonly onImageContextMenu: (event: MouseEvent<HTMLImageElement>) => void;
+  readonly onRegisterImageNode: (imgSrc: string, node: HTMLImageElement | null) => void;
+  readonly onImageLoad: (imgSrc: string, node: HTMLImageElement) => void;
+  readonly onImageError: (imgSrc: string) => void;
+  readonly onImageContextMenu: (event: MouseEvent<HTMLImageElement>, imgSrc: string, node: HTMLImageElement) => void;
 }) {
-  const isUnavailable = phase === "error" || phase === "timeout";
   return (
     <figure ref={panelRef} className="image-preview-panel">
       <button
@@ -177,26 +201,47 @@ function ImageLightboxFigure({
         aria-label="图片预览，可双指或滚轮缩放、拖动查看，按 0 恢复完整显示"
         className={cn("image-preview-viewport", isUnavailable && "image-preview-unavailable")}
       >
+        {/* 用户要求（2026-12-23）：同一打开会话内保活已解码 <img> 节点（最多 16 张），切回已加载图片直接显示且不重发请求；
+         * 切换到未加载图片时保留当前画面并在后台加载新 <img>，避免白屏/黑屏闪烁与重复淡入。 */}
+        {renderedSrcs.map(imgSrc => {
+          const isVisible = !isUnavailable && activeSrc === imgSrc;
+          return (
+            <img
+              key={imgSrc}
+              ref={node => {
+                onRegisterImageNode(imgSrc, node);
+              }}
+              src={imgSrc}
+              data-original-src={imgSrc}
+              data-active-preview={isVisible ? "true" : undefined}
+              alt={isVisible ? displayAlt : ""}
+              aria-hidden={isVisible ? undefined : true}
+              draggable={false}
+              decoding="async"
+              onLoad={event => {
+                onImageLoad(imgSrc, event.currentTarget);
+              }}
+              onError={() => {
+                onImageError(imgSrc);
+              }}
+              onContextMenu={event => {
+                onImageContextMenu(event, imgSrc, event.currentTarget);
+              }}
+              style={isDiagram && diagramSurfaceBg ? { backgroundColor: diagramSurfaceBg } : undefined}
+              className={cn(
+                "image-preview-image",
+                isDiagram && "image-preview-diagram",
+                isVisible ? "image-preview-ready visible" : "invisible pointer-events-none",
+              )}
+            />
+          );
+        })}
+
         {isUnavailable ? (
-          <span role="alert" data-image-preview-error="true" className="px-4 text-center text-[#ddd]">
+          <span role="alert" data-image-preview-error="true" className="relative z-[1] px-4 text-center text-[#ddd]">
             {errorMessage}
           </span>
-        ) : (
-          <img
-            ref={imageRef}
-            key={safeSrc}
-            src={safeSrc}
-            data-original-src={safeSrc}
-            alt={displayAlt}
-            draggable={false}
-            decoding="async"
-            onLoad={onImageLoad}
-            onError={onImageError}
-            onContextMenu={onImageContextMenu}
-            style={isDiagram && diagramSurfaceBg ? { backgroundColor: diagramSurfaceBg } : undefined}
-            className={cn("image-preview-image", isDiagram && "image-preview-diagram", phase === "ready" ? "image-preview-ready visible" : "invisible")}
-          />
-        )}
+        ) : null}
       </div>
 
       <figcaption className="image-preview-caption">{captionText}</figcaption>
@@ -205,8 +250,7 @@ function ImageLightboxFigure({
 }
 
 interface ImageLightboxDialogLifecycleArgs {
-  readonly open: boolean;
-  readonly safeSrc: string | null;
+  readonly openSessionActive: boolean;
   readonly dialogRef: RefObject<HTMLDialogElement | null>;
   readonly panelRef: RefObject<HTMLElement | null>;
   readonly viewportRef: RefObject<HTMLDivElement | null>;
@@ -215,11 +259,11 @@ interface ImageLightboxDialogLifecycleArgs {
   readonly onOpenChangeRef: RefObject<(open: boolean) => void>;
   readonly returnFocusTo: FocusableElementLike | null | undefined;
   readonly requestClose: () => void;
+  readonly onSessionEnd: () => void;
 }
 
 function useImageLightboxDialogLifecycle({
-  open,
-  safeSrc,
+  openSessionActive,
   dialogRef,
   panelRef,
   viewportRef,
@@ -228,19 +272,26 @@ function useImageLightboxDialogLifecycle({
   onOpenChangeRef,
   returnFocusTo,
   requestClose,
+  onSessionEnd,
 }: ImageLightboxDialogLifecycleArgs): void {
   const returnFocusToRef = useRef<FocusableElementLike | null | undefined>(returnFocusTo);
   returnFocusToRef.current = returnFocusTo;
   const sessionFocusTriggerRef = useRef<FocusableElementLike | null>(null);
-  const openRef = useRef(open);
-  openRef.current = open;
+  const openSessionActiveRef = useRef(openSessionActive);
+  openSessionActiveRef.current = openSessionActive;
+  const onSessionEndRef = useRef(onSessionEnd);
+  onSessionEndRef.current = onSessionEnd;
 
   useLayoutEffect(() => {
-    if (!open || !safeSrc) return;
+    if (!openSessionActive) return;
     const dialog = dialogRef.current;
     const panel = panelRef.current;
     const viewport = viewportRef.current;
     if (!dialog || !panel || !viewport) return;
+
+    // 互斥登记与模态壳仅跟随打开会话生命周期（不随 safeSrc 变化销毁重建），
+    // 防止左右切图触发 dialog.close()/showModal() 造成黑屏闪烁及 ::backdrop 淡入重播。
+    const unregister = registerActiveMediaCloser(() => onOpenChangeRef.current(false), dialog);
 
     // 按 6072e9be6 恢复（LP-0345 / LP-0753）：旧位置 assets/harness/workspace-preview.js:299-301
     // 打开前捕获显式触发器（优先 returnFocusTo，支持点击 .mermaid-diagram-trigger 时焦点未提前落入按钮的场景）或当前活跃元素，
@@ -257,13 +308,12 @@ function useImageLightboxDialogLifecycle({
       restoreDialogFocusOnClose(dialog, trigger);
     };
     const handleNativeClose = () => {
-      // 切图或替换图片源时，旧 useLayoutEffect cleanup 调用 dialog.close() 异步派发的 close 事件可能在新图 showModal() 之后到达；
-      // 此时 dialog.open 已为 true，必须忽略过期 close 事件防止误关灯箱。
+      // 若快速重开时上一次关闭异步派发了 close 事件且 dialog.open 已为 true，必须忽略过期事件防止误关灯箱。
       if (dialog.open) return;
       // 按 6072e9be6 恢复（LP-0836）：旧位置 assets/harness/workspace-preview.js:292-302
       const otherOpen = Array.from(document.querySelectorAll("dialog[open]")).some(el => el !== dialog);
       handleSharedImageLightboxNativeClose({
-        isOpen: openRef.current,
+        isOpen: openSessionActiveRef.current,
         hasOtherOpenDialog: otherOpen,
         removeBodyModalClass: () => document.body?.classList?.remove("modal-open"),
         restoreFocusOnce,
@@ -277,19 +327,21 @@ function useImageLightboxDialogLifecycle({
     const layout = fitMediaPreview(dialog, panel, viewport, null, { fillAvailable: true });
     layoutHandleRef.current = layout;
     layout.resize();
-    const disposeDismiss = bindMediaPreviewDismiss(dialog, imageRef.current, viewport, requestClose);
+    const disposeDismiss = bindMediaPreviewDismiss(dialog, () => imageRef.current, viewport, requestClose);
 
     return () => {
       dialog.removeEventListener("close", handleNativeClose);
       disposeDismiss();
       layout.dispose();
       layoutHandleRef.current = null;
+      unregister();
       closeNativeModalDialog(dialog);
-      if (!openRef.current) {
+      onSessionEndRef.current();
+      if (!openSessionActiveRef.current) {
         restoreFocusOnce();
       }
     };
-  }, [dialogRef, imageRef, layoutHandleRef, onOpenChangeRef, open, panelRef, requestClose, safeSrc, viewportRef]);
+  }, [dialogRef, imageRef, layoutHandleRef, onOpenChangeRef, openSessionActive, panelRef, requestClose, viewportRef]);
 
   useEffect(
     () => () => {
@@ -351,6 +403,7 @@ export function SharedImageLightbox({
   const effectiveAllowSvg = allowSvg || isDiagram;
   const rawCandidate = (originalSrc || src || "").trim();
   const safeSrc = rawCandidate && isSafeImageSourceUrl(rawCandidate, undefined, { allowSvg: effectiveAllowSvg }) ? rawCandidate : null;
+  const openSessionActive = Boolean(open && safeSrc);
 
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const panelRef = useRef<HTMLElement | null>(null);
@@ -361,13 +414,19 @@ export function SharedImageLightbox({
   const onOpenChangeRef = useRef(onOpenChange);
   onOpenChangeRef.current = onOpenChange;
 
-  const [phase, setPhase] = useState<LightboxPhase>("loading");
-  const [showLoadingIndicator, setShowLoadingIndicator] = useState(false);
-  const [errorMessage, setErrorMessage] = useState("");
-  const [captionPrefix, setCaptionPrefix] = useState("");
-  const [diagramSurfaceBg, setDiagramSurfaceBg] = useState<string | undefined>(undefined);
+  const imgNodeMapRef = useRef<Map<string, HTMLImageElement>>(new Map());
+  const loadedSetRef = useRef<Set<string>>(new Set());
+  const loadSeqRef = useRef(0);
+  const activeSrcRef = useRef<string | null>(null);
+  const initialFocusDoneRef = useRef(false);
   const phaseRef = useRef<LightboxPhase>("loading");
-  phaseRef.current = phase;
+
+  const [loadState, setLoadState] = useState<ImageLoadState>(INITIAL_LOAD_STATE);
+  const [cachedSrcs, setCachedSrcs] = useState<readonly string[]>([]);
+  const [displayedSrc, setDisplayedSrc] = useState<string | null>(null);
+  const [hasPresented, setHasPresented] = useState(false);
+  const [showLoadingIndicator, setShowLoadingIndicator] = useState(false);
+  const [diagramSurfaceBg, setDiagramSurfaceBg] = useState<string | undefined>(undefined);
 
   const requestClose = useCallback(() => {
     onOpenChangeRef.current(false);
@@ -381,48 +440,67 @@ export function SharedImageLightbox({
     hostDialogRef: dialogRef,
   });
 
-  // 互斥登记与生命周期重置：打开时关停全部其它在途图片/视频灯箱，固化 Mermaid 背景色并启动 150ms 延迟指示与 15s 超时守卫。
+  const resetSessionCache = useCallback(() => {
+    loadSeqRef.current += 1;
+    activeSrcRef.current = null;
+    initialFocusDoneRef.current = false;
+    phaseRef.current = "loading";
+    loadedSetRef.current.clear();
+    imgNodeMapRef.current.clear();
+    imageRef.current = null;
+    setCachedSrcs([]);
+    setDisplayedSrc(null);
+    setHasPresented(false);
+    setShowLoadingIndicator(false);
+    setLoadState(INITIAL_LOAD_STATE);
+  }, []);
+
+  const commitImageReady = useCallback((readySrc: string, node: HTMLImageElement | null) => {
+    if (node) {
+      imgNodeMapRef.current.set(readySrc, node);
+      imageRef.current = node;
+    }
+    phaseRef.current = "ready";
+    setCachedSrcs(prev => {
+      const next = touchLoadedImageCache(prev, readySrc);
+      loadedSetRef.current = new Set(next);
+      return next;
+    });
+    setDisplayedSrc(readySrc);
+    setHasPresented(true);
+    setShowLoadingIndicator(false);
+    setLoadState(prev => (prev.src === readySrc && prev.phase === "ready" ? prev : { src: readySrc, phase: "ready", errorMessage: "", captionPrefix: "" }));
+    layoutHandleRef.current?.resize();
+  }, []);
+
+  const commitImageUnavailable = useCallback((failedSrc: string, nextPhase: "error" | "timeout", message: string, prefix: string) => {
+    phaseRef.current = nextPhase;
+    setDisplayedSrc(null);
+    setHasPresented(true);
+    setShowLoadingIndicator(false);
+    setLoadState({
+      src: failedSrc,
+      phase: nextPhase,
+      errorMessage: message,
+      captionPrefix: prefix,
+    });
+  }, []);
+
+  const handleRegisterImageNode = useCallback((imgSrc: string, node: HTMLImageElement | null) => {
+    if (node) imgNodeMapRef.current.set(imgSrc, node);
+    else imgNodeMapRef.current.delete(imgSrc);
+  }, []);
+
   useEffect(() => {
-    if (!open || !safeSrc) {
+    if (!openSessionActive) {
       imageContextMenu.close();
       return;
     }
-    const unregister = registerActiveMediaCloser(() => onOpenChangeRef.current(false), dialogRef.current);
     setDiagramSurfaceBg(readLockedSurfaceBg(isDiagram));
-    setPhase("loading");
-    setShowLoadingIndicator(false);
-    setErrorMessage("");
-    setCaptionPrefix("");
-
-    const delayTimer =
-      loadDelayMs > 0
-        ? setTimeout(() => {
-            if (phaseRef.current === "loading") setShowLoadingIndicator(true);
-          }, loadDelayMs)
-        : null;
-    if (loadDelayMs <= 0) setShowLoadingIndicator(true);
-
-    const timeoutTimer = setTimeout(() => {
-      if (phaseRef.current !== "loading") return;
-      try {
-        imageRef.current?.removeAttribute("src");
-      } catch {}
-      setPhase("timeout");
-      setShowLoadingIndicator(false);
-      setErrorMessage("图片加载超时，请检查网络或关闭后重试");
-      setCaptionPrefix("图片加载超时");
-    }, loadTimeoutMs);
-
-    return () => {
-      if (delayTimer !== null) clearTimeout(delayTimer);
-      clearTimeout(timeoutTimer);
-      unregister();
-    };
-  }, [imageContextMenu.close, isDiagram, loadDelayMs, loadTimeoutMs, open, safeSrc]);
+  }, [imageContextMenu.close, isDiagram, openSessionActive]);
 
   useImageLightboxDialogLifecycle({
-    open,
-    safeSrc,
+    openSessionActive,
     dialogRef,
     panelRef,
     viewportRef,
@@ -431,72 +509,120 @@ export function SharedImageLightbox({
     onOpenChangeRef,
     returnFocusTo,
     requestClose,
+    onSessionEnd: resetSessionCache,
   });
+
+  // 按目标 src 判定加载态：已在会话保活或同步命中浏览器缓存时零延迟直接显示，未加载图片才启动 150ms 延迟指示与 15s 超时守卫。
+  useLayoutEffect(() => {
+    if (!openSessionActive || !safeSrc) return;
+    const seq = ++loadSeqRef.current;
+    activeSrcRef.current = safeSrc;
+    const node = imgNodeMapRef.current.get(safeSrc) ?? null;
+    const isDecodedCached = Boolean(node && node.complete && node.naturalWidth > 0 && node.naturalHeight > 0);
+    if (loadedSetRef.current.has(safeSrc) && isDecodedCached && node) {
+      commitImageReady(safeSrc, node);
+      return;
+    }
+    if (isDecodedCached && node) {
+      commitImageReady(safeSrc, node);
+      return;
+    }
+
+    phaseRef.current = "loading";
+    setShowLoadingIndicator(false);
+    setLoadState(prev => (prev.src === safeSrc && prev.phase === "loading" ? prev : { src: safeSrc, phase: "loading", errorMessage: "", captionPrefix: "" }));
+
+    const delayTimer =
+      loadDelayMs > 0
+        ? setTimeout(() => {
+            if (loadSeqRef.current === seq && phaseRef.current === "loading") setShowLoadingIndicator(true);
+          }, loadDelayMs)
+        : null;
+    if (loadDelayMs <= 0) setShowLoadingIndicator(true);
+
+    const timeoutTimer = setTimeout(() => {
+      if (loadSeqRef.current !== seq || phaseRef.current !== "loading") return;
+      try {
+        imgNodeMapRef.current.get(safeSrc)?.removeAttribute("src");
+      } catch {}
+      commitImageUnavailable(safeSrc, "timeout", "图片加载超时，请检查网络或关闭后重试", "图片加载超时");
+    }, loadTimeoutMs);
+
+    return () => {
+      if (delayTimer !== null) clearTimeout(delayTimer);
+      clearTimeout(timeoutTimer);
+    };
+  }, [commitImageReady, commitImageUnavailable, loadDelayMs, loadTimeoutMs, openSessionActive, safeSrc]);
+
+  const isKnownLoaded = Boolean(openSessionActive && safeSrc && cachedSrcs.includes(safeSrc));
+  const matchesTargetState = Boolean(safeSrc && loadState.src === safeSrc);
+  const effectivePhase: LightboxPhase = isKnownLoaded ? "ready" : matchesTargetState ? loadState.phase : "loading";
+  const effectiveErrorMessage = matchesTargetState && !isKnownLoaded ? loadState.errorMessage : "";
+  const captionPrefix = matchesTargetState && !isKnownLoaded ? loadState.captionPrefix : "";
+  const isUnavailable = effectivePhase === "error" || effectivePhase === "timeout";
+  const isLoading = effectivePhase === "loading";
+  const effectiveDisplayedSrc = isUnavailable ? null : isKnownLoaded ? safeSrc : displayedSrc;
+  const renderedSrcs = safeSrc && !isUnavailable && !cachedSrcs.includes(safeSrc) ? [...cachedSrcs, safeSrc] : cachedSrcs;
+
+  // 在 useImagePreviewZoom 执行前同步 imageRef 指向当前激活 <img>，保证缩放与点空白关闭始终命中最新画面。
+  useLayoutEffect(() => {
+    imageRef.current = effectiveDisplayedSrc ? (imgNodeMapRef.current.get(effectiveDisplayedSrc) ?? null) : null;
+  }, [effectiveDisplayedSrc, renderedSrcs]);
 
   useImagePreviewZoom({
     viewportRef,
     imageRef,
-    enabled: Boolean(open && safeSrc && phase === "ready"),
-    resetKey: `${safeSrc ?? ""}::${phase}`,
+    enabled: Boolean(openSessionActive && effectiveDisplayedSrc && effectivePhase === "ready"),
+    resetKey: `${effectiveDisplayedSrc ?? ""}::${effectivePhase}`,
   });
 
   useImageLightboxKeyboardNav(open, safeSrc, canPrev, canNext, onPrev, onNext);
 
-  useEffect(() => {
-    if (!open || !safeSrc || phase !== "loading") return;
-    const img = imageRef.current;
-    if (!img || !img.complete || !img.naturalWidth || !img.naturalHeight) return;
-    setPhase("ready");
-    setShowLoadingIndicator(false);
-    layoutHandleRef.current?.resize();
-  }, [open, phase, safeSrc]);
-
   // 按 v0.1.3 基线还原（UIP-0295 / UIP-0450 / media-state.js:109-122,138）：
-  // 必须等 phase 退出 loading（React 已从 <dialog> 移除 visibility:hidden 的 .media-preview-loading）后再聚焦关闭按钮，
-  // 否则浏览器会忽略不可见按钮的 .focus()，导致焦点滞留 body、指针打开态无法命中 :focus:not(:focus-visible) 清除 box-shadow（桌面与手机共用）。
+  // 仅在首次打开退出 loading（React 已从 <dialog> 移除 visibility:hidden 的 .media-preview-loading）后聚焦关闭按钮一次，
+  // 避免左右切图时把焦点从切换按钮抢回关闭按钮（桌面与手机共用）。
   useEffect(() => {
-    if (!open || !safeSrc || phase === "loading") return;
+    if (!openSessionActive || !hasPresented || initialFocusDoneRef.current) return;
     const dialog = dialogRef.current;
     const closeBtn = closeBtnRef.current;
     if (!dialog || !closeBtn) return;
+    initialFocusDoneRef.current = true;
     const focusedDialog = document.activeElement?.closest("dialog");
     if (!focusedDialog || focusedDialog === dialog) {
       closeBtn.focus({ preventScroll: true });
     }
-  }, [open, phase, safeSrc]);
+  }, [hasPresented, openSessionActive]);
 
-  const handleImageLoad = useCallback(() => {
-    const img = imageRef.current;
-    if (!img || phaseRef.current === "timeout") return;
-    const finalize = () => {
-      if (phaseRef.current === "timeout") return;
-      if (!img.naturalWidth || !img.naturalHeight) {
-        setPhase("error");
-        setShowLoadingIndicator(false);
-        setErrorMessage("图片不可用，请关闭后重试");
-        setCaptionPrefix("图片不可用");
-        return;
-      }
-      setPhase("ready");
-      setShowLoadingIndicator(false);
-      layoutHandleRef.current?.resize();
-    };
-    if (typeof img.decode === "function") void img.decode().then(finalize, finalize);
-    else finalize();
-  }, []);
+  const handleImageLoad = useCallback(
+    (imgSrc: string, img: HTMLImageElement) => {
+      if (imgSrc !== activeSrcRef.current || phaseRef.current === "timeout") return;
+      const seq = loadSeqRef.current;
+      const finalize = () => {
+        if (loadSeqRef.current !== seq || imgSrc !== activeSrcRef.current || phaseRef.current === "timeout") return;
+        if (!img.naturalWidth || !img.naturalHeight) {
+          commitImageUnavailable(imgSrc, "error", "图片不可用，请关闭后重试", "图片不可用");
+          return;
+        }
+        commitImageReady(imgSrc, img);
+      };
+      if (typeof img.decode === "function") void img.decode().then(finalize, finalize);
+      else finalize();
+    },
+    [commitImageReady, commitImageUnavailable],
+  );
 
-  const handleImageError = useCallback(() => {
-    if (phaseRef.current === "timeout") return;
-    setPhase("error");
-    setShowLoadingIndicator(false);
-    setErrorMessage("图片不可用，请关闭后重试");
-    setCaptionPrefix("图片不可用");
-  }, []);
+  const handleImageError = useCallback(
+    (imgSrc: string) => {
+      if (imgSrc !== activeSrcRef.current || phaseRef.current === "timeout") return;
+      commitImageUnavailable(imgSrc, "error", "图片不可用，请关闭后重试", "图片不可用");
+    },
+    [commitImageUnavailable],
+  );
 
   if (!open || !safeSrc || typeof document === "undefined") return null;
 
-  const isLoading = phase === "loading";
-  const isUnavailable = phase === "error" || phase === "timeout";
+  const isInitialLoading = !hasPresented && isLoading;
+  const isSwitchLoading = hasPresented && isLoading;
   // 按 v0.1.3 基线还原（UIP-0156、UIP-0294 / media-state.js:49,75,137）：保留传入文件名，无 alt 时三处分别兜底「图片预览」「图片」「附件」（桌面与手机共用）
   const normalizedAlt = alt?.trim() || "";
   const displayAlt = normalizedAlt || "图片";
@@ -518,18 +644,18 @@ export function SharedImageLightbox({
         if (imageContextMenu.isOpen) imageContextMenu.close();
         else requestClose();
       }}
-      className={cn("image-preview-dialog", isLoading ? "media-preview-loading" : "image-preview-presented")}
+      className={cn("image-preview-dialog", isInitialLoading ? "media-preview-loading" : "image-preview-presented")}
     >
       <ImageLightboxFigure
         panelRef={panelRef}
         viewportRef={viewportRef}
-        imageRef={imageRef}
         closeBtnRef={closeBtnRef}
-        safeSrc={safeSrc}
+        renderedSrcs={renderedSrcs}
+        activeSrc={effectiveDisplayedSrc}
         displayAlt={displayAlt}
         captionText={captionText}
-        phase={phase}
-        errorMessage={errorMessage}
+        isUnavailable={isUnavailable}
+        errorMessage={effectiveErrorMessage}
         isDiagram={isDiagram}
         diagramSurfaceBg={diagramSurfaceBg}
         canPrev={canPrev}
@@ -537,24 +663,28 @@ export function SharedImageLightbox({
         onPrev={onPrev}
         onNext={onNext}
         onClose={requestClose}
+        onRegisterImageNode={handleRegisterImageNode}
         onImageLoad={handleImageLoad}
         onImageError={handleImageError}
-        onImageContextMenu={event => {
+        onImageContextMenu={(event, imgSrc, node) => {
           imageContextMenu.openForImage(event, () => {
-            const node = imageRef.current;
-            if (node) {
-              (node as HTMLImageElement & { originalImageSource?: string }).originalImageSource = safeSrc;
-              return node;
-            }
-            return { originalImageSource: safeSrc, src: safeSrc };
+            (node as HTMLImageElement & { originalImageSource?: string }).originalImageSource = imgSrc;
+            return node;
           });
         }}
       />
 
-      {/* 用户要求图片预览加载态不再渲染「取消」按钮（已有点击遮罩/Esc 关闭能力）；150ms 后淡入居中白色星轨 */}
+      {/* 用户要求图片预览加载态不再渲染「取消」按钮（已有点击遮罩/Esc 关闭能力）；150ms 后淡入居中白色星轨。
+       * 切图加载期间上一张画面仍保持可见，因此改用 z-[4] 深色毛玻璃胶囊保证在浅色截图上同样清晰可读。 */}
       {isLoading && showLoadingIndicator ? (
-        <div className="media-preview-loading-indicator" data-image-preview-loading="true">
-          <span role="status" className="media-preview-loading-label flex items-center gap-2.5 text-[0.92857rem] text-white">
+        <div className={cn("media-preview-loading-indicator", isSwitchLoading && "z-[4]")} data-image-preview-loading="true">
+          <span
+            role="status"
+            className={cn(
+              "media-preview-loading-label flex items-center gap-2.5 text-[0.92857rem] text-white",
+              isSwitchLoading && "rounded-full border border-white/15 bg-black/60 px-4 py-2 shadow-[0_8px_24px_rgba(0,0,0,0.4)] backdrop-blur-[6px]",
+            )}
+          >
             <Spinner size={18} className="text-white" />
             <span>正在加载图片…</span>
           </span>
