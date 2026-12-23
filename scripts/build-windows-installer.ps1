@@ -192,21 +192,24 @@ Invoke-Checked -FilePath $CargoPath -Arguments @(
     "build", "--locked", "--profile", $Profile,
     "-p", "elves", "--bin", "elves",
     "-p", "elves-manager", "--bin", "elves-manager",
+    "-p", "elves-cmd", "--bin", "elves-cmd",
     "-p", "elves-unpack", "--bin", "elves-unpack"
 ) -WorkingDirectory $RepoRoot
-Write-Output "[TIME] Cargo ($Profile, elves + elves-manager + elves-unpack): $([math]::Round($cargoClock.Elapsed.TotalSeconds, 2)) s"
+Write-Output "[TIME] Cargo ($Profile, elves + elves-manager + elves-cmd + elves-unpack): $([math]::Round($cargoClock.Elapsed.TotalSeconds, 2)) s"
 
 New-Item -ItemType Directory -Path $DistAppDir -Force | Out-Null
 New-Item -ItemType Directory -Path $ReleaseMirrorDir -Force | Out-Null
 $ClientExe = Join-Path $ReleaseDir "elves.exe"
 $ManagerExe = Join-Path $ReleaseDir "elves-manager.exe"
+$CmdExe = Join-Path $ReleaseDir "elves-cmd.exe"
 $UnpackExe = Join-Path $ReleaseDir "elves-unpack.exe"
-foreach ($artifact in @($ClientExe, $ManagerExe, $UnpackExe)) {
+foreach ($artifact in @($ClientExe, $ManagerExe, $CmdExe, $UnpackExe)) {
     if (!(Test-Path -LiteralPath $artifact)) {
         throw "Expected release artifact not found: $artifact"
     }
 }
 Assert-WindowsGuiPe -ExecutablePath $ClientExe
+Assert-WindowsGuiPe -ExecutablePath $CmdExe
 
 # 用户要求去除 Windows 便携版（本地与 GitHub 均不再提供便携副本）；清理历史遗留的便携版文件。
 $DistWindowsDir = Join-Path $RepoRoot "dist\windows"
@@ -235,7 +238,7 @@ $verifyClock = [Diagnostics.Stopwatch]::StartNew()
 Invoke-Checked -FilePath $NodePath -Arguments @($BuildInputVerifier, $RepoRoot, $ReleaseDir) -WorkingDirectory $RepoRoot
 # Elves 客户端自带本机后台工具；独立管理器只负责管理代理和会话，不重复嵌入工具。
 Invoke-Checked -FilePath $NodePath -Arguments @($ToolRuntimeVerifier, $RepoRoot, "--embedded", $ClientExe) -WorkingDirectory $RepoRoot
-foreach ($artifact in @($ClientExe, $ManagerExe, $UnpackExe)) {
+foreach ($artifact in @($ClientExe, $ManagerExe, $CmdExe, $UnpackExe)) {
     $sourceHash = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash
     $leafName = Split-Path -Leaf $artifact
     # target/release 中的 exe 与 deps 产物是硬链接，需先删除再复制，避免改写 cargo 缓存

@@ -355,7 +355,7 @@ impl Pending {
         let allowed = if operation.root == "install" {
             matches!(
                 operation.relative.as_str(),
-                "elves.exe" | "elves-manager.exe"
+                "elves.exe" | "elves-manager.exe" | "elves-cmd.exe"
             )
         } else {
             let first = relative
@@ -1241,6 +1241,13 @@ fn run(state: &Path, package: Option<(&Path, &Path)>) -> anyhow::Result<Report> 
         for name in ["elves.exe", "elves-manager.exe"] {
             ensure!(regular(&staged.join(name))?, "安装包缺少 {name}");
             pending.add("install", name, Some(&staged.join(name)))?;
+        }
+        if regular(&staged.join("elves-cmd.exe"))? {
+            pending.add(
+                "install",
+                "elves-cmd.exe",
+                Some(&staged.join("elves-cmd.exe")),
+            )?;
         }
     }
     report.changed_files = pending

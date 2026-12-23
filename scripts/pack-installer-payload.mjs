@@ -10,7 +10,7 @@ import { performance } from "node:perf_hooks";
 import zlib from "node:zlib";
 
 const MAGIC = Buffer.from("ELVPAY01", "ascii");
-const REQUIRED_FILES = ["elves.exe", "elves-manager.exe"];
+const REQUIRED_FILES = ["elves.exe", "elves-manager.exe", "elves-cmd.exe"];
 
 if (typeof zlib.zstdCompressSync !== "function") {
   throw new Error(`当前 Node 版本（${process.version}）不支持内置 zstdCompressSync，请使用 Node 22.15+。`);

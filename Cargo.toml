@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
   "crates/elves-assets",
+  "crates/elves-cmd",
   "crates/elves-core",
   "crates/elves-harness",
   "crates/elves-protocol-types",
@@ -90,6 +91,9 @@ strip = "symbols"
 [profile.release.package.elves-assets]
 opt-level = 2
 
+[profile.release.package.elves-cmd]
+opt-level = 2
+
 [profile.release.package.elves-core]
 opt-level = 2
 
@@ -117,6 +121,9 @@ incremental = true
 codegen-units = 256
 
 [profile.release-fast.package.elves-assets]
+opt-level = 0
+
+[profile.release-fast.package.elves-cmd]
 opt-level = 0
 
 [profile.release-fast.package.elves-core]

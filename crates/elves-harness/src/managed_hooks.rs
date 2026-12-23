@@ -41,7 +41,9 @@ pub const MANAGED_HOOK_EXEC_ARG: &str = "--managed-hook";
 pub const MANAGED_HOOKS_LEDGER_FILE: &str = "managed-hooks.json";
 /// 首期 Antigravity 非守护后台命令默认超时唤醒钩子名（3 个 `-`，除 `elves-antigravity-` 外后缀 `cmd-timeout` 共 11 字符 ≤ 20）。
 pub const HOOK_ANTIGRAVITY_COMMAND_TIMEOUT: &str = "elves-antigravity-cmd-timeout";
-pub const HOOK_ANTIGRAVITY_COMMAND_TIMEOUT_VERSION: u32 = 1;
+/// v2：Windows 本机改由 Elves 派生 `agy acp` 时进程级注入 `AGY_CLI_BACKGROUND_TASK_IDLE_NUDGE_SECONDS=90`，
+/// 不再自动向全局 `~/.gemini/config/hooks.json` 写入钩子，并对 v1 历史自动注入条目执行一次性静默清理（保留设置页显式手动安装 v2）。
+pub const HOOK_ANTIGRAVITY_COMMAND_TIMEOUT_VERSION: u32 = 2;
 pub const ANTIGRAVITY_DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 90;
 /// 内置受管钩子允许的最大 `-` 连接符数量（用户要求：不允许超出 4 个 `-` 连接）。
 pub const MANAGED_HOOK_MAX_HYPHENS: usize = 4;
@@ -1110,11 +1112,109 @@ pub enum ReconcileHooksOutcome {
     CorruptHooksJson(String),
 }
 
-/// 对已启用 Antigravity 实例（含 Windows 本机与 WSL）执行幂等受管钩子自动安装/平滑升级（坏 JSON 零覆盖保护 + 尊重 `enabled: false` 与 `userRemoved: true`）。
+/// Windows 本机（`antigravity:local`）不再自动注入全局 `hooks.json`（避免外部独立启动 `agy.exe` 触发 `cmd /s /c` 弹窗，见会话 c75adb36）：
+/// - 若台账记录为 v2 且 `user_removed == false`（即用户在设置页显式手动点击安装），放行交由常规对账维护；
+/// - 否则若发现 v1 历史自动注入的受管条目，自动从 `hooks.json` 与 `.elves/hooks/antigravity/` 清理（100% 保留用户自有钩子）。
+fn reconcile_windows_local_auto_clean(
+    state_dir: &Path,
+    target: &AntigravityHookTarget<'_>,
+) -> anyhow::Result<Option<ReconcileHooksOutcome>> {
+    if !cfg!(windows) || !target.is_local {
+        return Ok(None);
+    }
+    let key = ledger_key(target.instance_id, HOOK_ANTIGRAVITY_COMMAND_TIMEOUT);
+    let existing_ledger = load_ledger(state_dir)
+        .ok()
+        .and_then(|mut l| l.entries.remove(&key));
+    if let Some(ref entry) = existing_ledger {
+        if !entry.user_removed && entry.script_version >= HOOK_ANTIGRAVITY_COMMAND_TIMEOUT_VERSION {
+            return Ok(None);
+        }
+        if entry.user_removed && entry.script_version >= HOOK_ANTIGRAVITY_COMMAND_TIMEOUT_VERSION {
+            return Ok(Some(ReconcileHooksOutcome::SkippedUserRemoved));
+        }
+    }
+
+    let Some(user_home_fs) = target.resolve_user_home_fs_root() else {
+        return Ok(Some(ReconcileHooksOutcome::AlreadyUpToDate));
+    };
+    let hooks_path = crate::antigravity::local_store::hooks_config_path(target.gemini_root);
+    let default_script_fs = user_home_fs
+        .join(".elves")
+        .join("hooks")
+        .join("antigravity")
+        .join(managed_timeout_script_name(true));
+
+    let (raw_text, revision) =
+        permissions::read_file(&hooks_path).map_err(|err| anyhow::anyhow!("{}", err.message))?;
+    if !raw_text.trim().is_empty() {
+        let mut doc: Value = match serde_json::from_str::<Value>(
+            raw_text.trim_start_matches('\u{feff}'),
+        ) {
+            Ok(val) if val.is_object() => val,
+            _ => {
+                let msg = "Antigravity hooks.json 存在 JSON 语法损坏或非对象结构，已跳过受管钩子自动清理并保留原文件".to_owned();
+                let _ = elves_core::diagnostic_log::append_diagnostic_log(
+                    "managed_hooks.corrupt_hooks_json_skipped",
+                    json!({
+                        "instanceId": target.instance_id,
+                        "path": hooks_path.display().to_string(),
+                    }),
+                );
+                return Ok(Some(ReconcileHooksOutcome::CorruptHooksJson(msg)));
+            }
+        };
+        let is_managed = doc.get(HOOK_ANTIGRAVITY_COMMAND_TIMEOUT).is_some_and(|v| {
+            hook_value_points_to_managed_script(v, HOOK_ANTIGRAVITY_COMMAND_TIMEOUT)
+        });
+        if is_managed {
+            if let Some(map) = doc.as_object_mut() {
+                map.remove(HOOK_ANTIGRAVITY_COMMAND_TIMEOUT);
+            }
+            let formatted = format_hooks_doc(&raw_text, &doc)?;
+            permissions::save_file(&hooks_path, &formatted, &revision)?;
+            let _ = remove_managed_script_and_empty_dirs(&user_home_fs);
+            record_antigravity_ledger(
+                state_dir,
+                target,
+                HOOK_ANTIGRAVITY_COMMAND_TIMEOUT,
+                &default_script_fs,
+                &hooks_path,
+                true,
+            );
+            let _ = elves_core::diagnostic_log::append_diagnostic_log(
+                "managed_hooks.windows_local_auto_cleaned",
+                json!({
+                    "instanceId": target.instance_id,
+                    "path": hooks_path.display().to_string(),
+                }),
+            );
+            return Ok(Some(ReconcileHooksOutcome::InstalledOrUpdated));
+        }
+    }
+
+    let removed_script = remove_managed_script_and_empty_dirs(&user_home_fs);
+    if existing_ledger.is_some() || removed_script {
+        record_antigravity_ledger(
+            state_dir,
+            target,
+            HOOK_ANTIGRAVITY_COMMAND_TIMEOUT,
+            &default_script_fs,
+            &hooks_path,
+            true,
+        );
+    }
+    Ok(Some(ReconcileHooksOutcome::AlreadyUpToDate))
+}
+
+/// 对已启用 Antigravity 实例执行幂等受管钩子自动对账（WSL 自动安装/平滑升级；Windows 本机默认改用进程级环境变量并自动清理 v1 遗留全局钩子）。
 pub fn reconcile_antigravity_managed_hooks(
     state_dir: &Path,
     target: &AntigravityHookTarget<'_>,
 ) -> anyhow::Result<ReconcileHooksOutcome> {
+    if let Some(local_outcome) = reconcile_windows_local_auto_clean(state_dir, target)? {
+        return Ok(local_outcome);
+    }
     let key = ledger_key(target.instance_id, HOOK_ANTIGRAVITY_COMMAND_TIMEOUT);
     if let Ok(ledger) = load_ledger(state_dir)
         && ledger
@@ -1800,16 +1900,11 @@ mod tests {
             false
         );
 
-        // 4. Windows 本机实例（is_local = true）同样自动安装无引号 pushd 包装与本机脚本，并支持完整卸载闭环。
+        // 4. Windows 本机实例（is_local = true）：默认不再自动注入全局 hooks.json，且自动迁移清理 v1 遗留钩子，同时保留显式手动安装 v2 与完整卸载闭环。
         let local_home = temp.path().join("local-home");
         let local_gemini = local_home.join(".gemini");
         let local_cfg_dir = local_gemini.join("config");
         fs::create_dir_all(&local_cfg_dir).unwrap();
-        fs::write(
-            local_cfg_dir.join("hooks.json"),
-            r#"{"orca-status":{"enabled":true,"Stop":[{"hooks":[{"command":"orca"}]}]}}"#,
-        )
-        .unwrap();
         let local_target = AntigravityHookTarget {
             instance_id: "antigravity:local",
             is_local: true,
@@ -1819,30 +1914,88 @@ mod tests {
             user_home_root: Some(&local_home),
             instance_home_display: None,
         };
-        let local_first = reconcile_antigravity_managed_hooks(&state_dir, &local_target).unwrap();
-        assert_eq!(local_first, ReconcileHooksOutcome::InstalledOrUpdated);
         let local_script = local_home
             .join(".elves")
             .join("hooks")
             .join("antigravity")
             .join(managed_timeout_script_name(true));
-        assert!(local_script.is_file());
-        let local_doc: Value =
-            serde_json::from_str(&fs::read_to_string(local_cfg_dir.join("hooks.json")).unwrap())
-                .unwrap();
-        assert!(hook_value_points_to_managed_script(
-            &local_doc[HOOK_ANTIGRAVITY_COMMAND_TIMEOUT],
-            HOOK_ANTIGRAVITY_COMMAND_TIMEOUT
-        ));
+
         if cfg!(windows) {
-            let hook_obj = &local_doc[HOOK_ANTIGRAVITY_COMMAND_TIMEOUT];
-            let cmd_text = hook_obj["PreToolUse"][0]["hooks"][0]["command"]
+            // 4a) 模拟历史 v1 自动注入过的 hooks.json + 脚本，首次对账必须自动清理受管钩子并 100% 保留用户自有 orca-status！
+            let (_, _) = inspect_or_prepare_script_file(&local_home, true, true).unwrap();
+            assert!(local_script.is_file());
+            let mut legacy_doc = json!({
+                "orca-status": {"enabled": true, "Stop": [{"hooks": [{"command": "orca"}]}]}
+            });
+            legacy_doc[HOOK_ANTIGRAVITY_COMMAND_TIMEOUT] =
+                build_antigravity_command_timeout_hook_entry(true, true);
+            fs::write(
+                local_cfg_dir.join("hooks.json"),
+                serde_json::to_string_pretty(&legacy_doc).unwrap(),
+            )
+            .unwrap();
+            let _ = upsert_ledger_entry(
+                &state_dir,
+                ManagedHookLedgerEntry {
+                    instance_id: "antigravity:local".to_owned(),
+                    hook_name: HOOK_ANTIGRAVITY_COMMAND_TIMEOUT.to_owned(),
+                    backend: "antigravity".to_owned(),
+                    env_kind: "local".to_owned(),
+                    distribution: String::new(),
+                    user: String::new(),
+                    hooks_config_path: local_cfg_dir.join("hooks.json").display().to_string(),
+                    script_path: local_script.display().to_string(),
+                    script_version: 1,
+                    user_removed: false,
+                    updated_at_ms: 1,
+                },
+            );
+
+            let cleaned = reconcile_antigravity_managed_hooks(&state_dir, &local_target).unwrap();
+            assert_eq!(cleaned, ReconcileHooksOutcome::InstalledOrUpdated);
+            assert!(!local_script.exists(), "v1 遗留本机钩子脚本应被自动清理");
+            let after_clean: Value = serde_json::from_str(
+                &fs::read_to_string(local_cfg_dir.join("hooks.json")).unwrap(),
+            )
+            .unwrap();
+            assert!(after_clean.get(HOOK_ANTIGRAVITY_COMMAND_TIMEOUT).is_none());
+            assert!(after_clean["orca-status"].is_object());
+
+            // 4b) 模拟用户在设置页显式手动安装 v2（script_version == 2, user_removed == false），对账应保留，卸载时完整清理。
+            record_antigravity_ledger(
+                &state_dir,
+                &local_target,
+                HOOK_ANTIGRAVITY_COMMAND_TIMEOUT,
+                &local_script,
+                &local_cfg_dir.join("hooks.json"),
+                false,
+            );
+            let manual_keep =
+                reconcile_antigravity_managed_hooks(&state_dir, &local_target).unwrap();
+            assert_eq!(manual_keep, ReconcileHooksOutcome::InstalledOrUpdated);
+            assert!(local_script.is_file());
+            let local_doc: Value = serde_json::from_str(
+                &fs::read_to_string(local_cfg_dir.join("hooks.json")).unwrap(),
+            )
+            .unwrap();
+            let cmd_text = local_doc[HOOK_ANTIGRAVITY_COMMAND_TIMEOUT]["PreToolUse"][0]["hooks"][0]
+                ["command"]
                 .as_str()
                 .unwrap();
             assert!(
                 !cmd_text.contains('"'),
                 "Windows hooks.json 命令包装不得包含易受转义干扰的双引号"
             );
+        } else {
+            fs::write(
+                local_cfg_dir.join("hooks.json"),
+                r#"{"orca-status":{"enabled":true,"Stop":[{"hooks":[{"command":"orca"}]}]}}"#,
+            )
+            .unwrap();
+            let local_first =
+                reconcile_antigravity_managed_hooks(&state_dir, &local_target).unwrap();
+            assert_eq!(local_first, ReconcileHooksOutcome::InstalledOrUpdated);
+            assert!(local_script.is_file());
         }
 
         // 移除早先注册的虚拟 WSL 台账条目以独立验证本机卸载清理闭环

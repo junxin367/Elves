@@ -38,6 +38,12 @@ const ANTIGRAVITY_AUTH_STDOUT_PREFIX: &str =
     "Open the following link to authenticate the ACP server: ";
 /// 注入 WSL `agy acp` 子进程的纯标识环境变量：用于 `/proc/<pid>/environ` 精准区分自家共享宿主与外部进程，不干扰协议与凭据。
 pub(crate) const ELVES_ACP_CONN_ID_ENV: &str = "ELVES_ACP_CONN_ID";
+/// `agy.exe` 原生进程级后台任务静默唤醒阈值环境变量（`backend.applyBackgroundTaskIdleNudgeOverride`）：
+/// 仅在 Elves 托管派生的 `agy acp` 进程内注入 90 秒保护，替代 Windows 本机全局 `hooks.json` 自动注入，
+/// 彻底根治外部无控制台宿主启动 `agy.exe` 时触发 `cmd /s /c` 钩子弹窗（c75adb36），并省去每次 `run_command` 约 112ms 钩子开销。
+pub(crate) const AGY_BACKGROUND_TASK_IDLE_NUDGE_ENV: &str =
+    "AGY_CLI_BACKGROUND_TASK_IDLE_NUDGE_SECONDS";
+pub(crate) const AGY_BACKGROUND_TASK_IDLE_NUDGE_SECS: &str = "90";
 /// 多路复用模式下，对 `session/new` / `session/fork` 返回前提前到达的早到帧设置安全上界，避免未认领会话造成内存泄漏。
 const EARLY_SESSION_MAX_GROUPS: usize = 64;
 const EARLY_SESSION_MAX_FRAMES: usize = 256;
@@ -485,6 +491,7 @@ pub(crate) struct AcpClient {
     // 最近一次收到或发出任何帧的时间（毫秒），空闲回收据此判断进程整体是否还有动静。
     activity_ms: Arc<AtomicU64>,
     tree: Arc<ProcessTree>,
+    default_mcp_servers: std::sync::OnceLock<Vec<Value>>,
 }
 
 impl Drop for AcpClient {
@@ -1236,6 +1243,12 @@ impl AcpClient {
         });
         let (client, _) =
             Self::spawn_command_inner(command, Some(lease), host_id, wsl_identity, false).await?;
+        if config.is_local() {
+            let servers = crate::elves_cmd_projection::antigravity_auto_acp_mcp_servers(None);
+            if !servers.is_empty() {
+                let _ = client.default_mcp_servers.set(servers);
+            }
+        }
         Ok(client)
     }
 
@@ -1323,6 +1336,12 @@ impl AcpClient {
         });
         let (client, channels) =
             Self::spawn_command_inner(command, Some(lease), host_id, wsl_identity, true).await?;
+        if config.is_local() && matches!(kind, super::agy_update::LeaseKind::Session) {
+            let servers = crate::elves_cmd_projection::antigravity_auto_acp_mcp_servers(None);
+            if !servers.is_empty() {
+                let _ = client.default_mcp_servers.set(servers);
+            }
+        }
         Ok((
             client,
             channels.expect("legacy spawn always returns channels"),
@@ -1363,9 +1382,18 @@ impl AcpClient {
             app_data_dir.filter(|dir| super::local_store::valid_app_data_dir(dir));
         let command = if config.is_local() {
             let mut cmd = crate::process::hidden_tokio_command(&config.executable);
+            let _ = crate::tool_runtime::apply_to_command(&mut cmd);
+            let _ = crate::tool_runtime::apply_hidden_cmd_shim(
+                &mut cmd,
+                &elves_core::paths::default_app_state_dir(),
+            );
             cmd.env(
                 super::quota_tui::AGY_DISABLE_AUTO_UPDATE_ENV,
                 super::quota_tui::AGY_DISABLE_AUTO_UPDATE_VALUE,
+            );
+            cmd.env(
+                AGY_BACKGROUND_TASK_IDLE_NUDGE_ENV,
+                AGY_BACKGROUND_TASK_IDLE_NUDGE_SECS,
             );
             cmd.arg("acp");
             if dangerously_skip_permissions {
@@ -1401,6 +1429,9 @@ impl AcpClient {
                     "{}={}",
                     super::quota_tui::AGY_DISABLE_AUTO_UPDATE_ENV,
                     super::quota_tui::AGY_DISABLE_AUTO_UPDATE_VALUE
+                ),
+                &format!(
+                    "{AGY_BACKGROUND_TASK_IDLE_NUDGE_ENV}={AGY_BACKGROUND_TASK_IDLE_NUDGE_SECS}"
                 ),
             ]);
             if let Some(conn_id) = wsl_conn_id.filter(|id| !id.is_empty()) {
@@ -1531,6 +1562,7 @@ impl AcpClient {
                 router,
                 activity_ms,
                 tree,
+                default_mcp_servers: std::sync::OnceLock::new(),
             }),
             legacy_channels,
         ))
@@ -1737,6 +1769,7 @@ impl AcpClient {
             router: Arc::new(std::sync::Mutex::new(SessionRouter::default())),
             activity_ms: Arc::new(AtomicU64::new(elves_core::now_ms())),
             tree: Arc::new(ProcessTree::default()),
+            default_mcp_servers: std::sync::OnceLock::new(),
         })
     }
 
@@ -2119,12 +2152,19 @@ impl AcpClient {
         Ok(result["sessions"].as_array().cloned().unwrap_or_default())
     }
 
+    fn effective_mcp_servers(&self) -> &[Value] {
+        self.default_mcp_servers
+            .get()
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
     pub(crate) async fn session_new(&self, cwd: &str) -> anyhow::Result<Value> {
         self.request_with_timeout(
             "session/new",
             json!({
                 "cwd": cwd,
-                "mcpServers": [],
+                "mcpServers": self.effective_mcp_servers(),
             }),
             Some(RPC_TIMEOUT),
         )
@@ -2181,7 +2221,7 @@ impl AcpClient {
         let mut params = json!({
             "sessionId": session_id,
             "cwd": cwd,
-            "mcpServers": [],
+            "mcpServers": self.effective_mcp_servers(),
         });
         Self::attach_system_prompt_append(&mut params, system_prompt_append);
         self.request_with_timeout(method.rpc_method(), params, Some(RPC_TIMEOUT))
@@ -2201,7 +2241,7 @@ impl AcpClient {
         let mut params = json!({
             "sessionId": session_id,
             "cwd": cwd,
-            "mcpServers": [],
+            "mcpServers": self.effective_mcp_servers(),
         });
         Self::attach_system_prompt_append(&mut params, system_prompt_append);
         Self::attach_fork_point(&mut params, fork_message_id);

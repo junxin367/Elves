@@ -1280,6 +1280,21 @@ name = "elves-assets"
 version = "0.2.0"
 
 [[package]]
+name = "elves-cmd"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "elves-core",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+ "windows 0.58.0",
+]
+
+[[package]]
 name = "elves-core"
 version = "0.2.0"
 dependencies = [

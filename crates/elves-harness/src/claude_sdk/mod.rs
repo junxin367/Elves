@@ -130,7 +130,15 @@ pub(super) struct LocalBackend {
 #[async_trait]
 impl Backend for LocalBackend {
     async fn spawn_cli(&self, spec: &CliSpec) -> anyhow::Result<Io> {
-        let argv = build_cli_arguments(&self.config, spec).await?;
+        let mut argv = build_cli_arguments(&self.config, spec).await?;
+        if self.config.is_local()
+            && let Some(mcp_json) = crate::elves_cmd_projection::claude_auto_mcp_config_json(
+                &self.config.executable,
+                None,
+            )
+        {
+            argv.extend(["--mcp-config".to_owned(), mcp_json]);
+        }
         let mut env = BTreeMap::new();
         env.insert(
             "CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS".to_owned(),

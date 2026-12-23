@@ -100,6 +100,7 @@ mod desktop_images;
 mod desktop_remote_access;
 mod diagnostics;
 mod document_preview;
+mod elves_cmd_projection;
 pub(crate) mod execution;
 mod extension_store;
 mod frp_recovery;

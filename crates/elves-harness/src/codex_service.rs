@@ -224,6 +224,13 @@ fn apply_service_environment(command: &mut Command, candidate: &Candidate, codex
     // 用户要求服务模式独立于 Codex App；为 app-server 及其命令子进程注入 Elves 自带工具，
     // 只修改子进程环境，不写入用户或系统 PATH。私有服务与 stdio 兜底必须使用同一套环境。
     let tool_runtime = crate::tool_runtime::apply_to_command(command);
+    let _ = crate::tool_runtime::apply_hidden_cmd_shim(
+        command,
+        &elves_core::paths::default_app_state_dir(),
+    );
+    if let Some(mcp_override) = crate::elves_cmd_projection::codex_auto_mcp_override(codex_home) {
+        command.arg("-c").arg(mcp_override);
+    }
     let _ = crate::diagnostic_log::append_diagnostic_log(
         "remote_access.codex_service.tool_runtime",
         json!({"runtime":tool_runtime.diagnostic_value()}),
@@ -795,7 +802,11 @@ fn service_history_items_page(page: &Value) -> (Vec<Value>, Option<String>) {
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .map(|entry| entry.get("item").cloned().unwrap_or_else(|| entry.clone()))
+        .map(|entry| {
+            let mut item = entry.get("item").cloned().unwrap_or_else(|| entry.clone());
+            crate::elves_cmd_projection::upgrade_mcp_item_if_elves_cmd(&mut item);
+            item
+        })
         .collect::<Vec<_>>();
     items.reverse();
     let next_cursor = page

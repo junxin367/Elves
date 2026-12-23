@@ -1985,6 +1985,7 @@ fn project_tool_call(
         if let Some(at) = completed_at {
             item["completedAtMs"] = json!(at);
         }
+        crate::elves_cmd_projection::upgrade_mcp_item_if_elves_cmd(&mut item);
         return item;
     }
 
