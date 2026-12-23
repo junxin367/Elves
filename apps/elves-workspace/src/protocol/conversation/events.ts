@@ -563,7 +563,9 @@ export function receive(event?: any): any {
   }
   if (event.method === "remote/relatedThreadsChanged") {
     const closedIds: any = Array.isArray(params.closedThreadIds) ? params.closedThreadIds : [];
-    void retireNativeSideThreads(closedIds).catch((error: any) => notice(error.message, true));
+    void retireNativeSideThreads(closedIds).catch((error: any) => {
+      if (error?.name !== "AbortError") notice(error.message, true);
+    });
     dispatchBusEvent(
       null,
       {

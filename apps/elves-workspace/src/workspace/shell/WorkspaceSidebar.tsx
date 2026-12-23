@@ -1451,7 +1451,6 @@ export function WorkspaceSidebar({
   const storeDemotionTick = sidebarStore(state => state.priorityDemotionState.demotionTick);
   const storePressingSidebar = sidebarStore(state => state.priorityDemotionState.pressingSidebar);
   const storePriorityStatusOrder = sidebarStore(state => state.priorityStatusOrder);
-  const storePriorityDemotionEntries = sidebarStore(state => state.priorityDemotionState.entries);
   const mainReceiptOwner = receiptStore(state => state.owners[MAIN_RECEIPT_OWNER_KEY]);
 
   const effectiveViewMode: SidebarViewMode = controlledViewMode ?? storeViewMode;
@@ -2110,21 +2109,12 @@ export function WorkspaceSidebar({
     storeSidebarStatusAuthoritative,
   ]);
 
-  const { orderedPriorityIds, protectedPriorityIds } = useMemo(() => {
+  const orderedPriorityIds = useMemo(() => {
     if (effectiveViewMode !== "recent" || effectivePrioritySort !== "status") {
-      return { orderedPriorityIds: effectivePriorityIdsList, protectedPriorityIds: new Set<string>() };
+      return effectivePriorityIdsList;
     }
-    const ordered = projectRecentPriorityReadOnly(storePriorityStatusOrder?.order, recentPriorityInputs.baseIds);
-    const protectedSet = new Set<string>(Object.keys(storePriorityDemotionEntries));
-    return { orderedPriorityIds: ordered, protectedPriorityIds: protectedSet };
-  }, [
-    effectivePriorityIdsList,
-    effectivePrioritySort,
-    effectiveViewMode,
-    recentPriorityInputs.baseIds,
-    storePriorityDemotionEntries,
-    storePriorityStatusOrder,
-  ]);
+    return projectRecentPriorityReadOnly(storePriorityStatusOrder?.order, recentPriorityInputs.baseIds);
+  }, [effectivePriorityIdsList, effectivePrioritySort, effectiveViewMode, recentPriorityInputs.baseIds, storePriorityStatusOrder]);
 
   const recentView = useMemo(
     () =>
@@ -2138,7 +2128,6 @@ export function WorkspaceSidebar({
         recentPriorityIds: effectivePriorityIdsList,
         recentPriorityClearableIds: effectiveClearableIdsList,
         orderedPriorityIds,
-        protectedPriorityIds,
         showPinned: effectiveShowPinned,
         pinnedSort: effectivePinnedSort,
         recentLimit: storeRecentLimit || DEFAULT_RECENT_LIMIT,
@@ -2163,7 +2152,6 @@ export function WorkspaceSidebar({
       livePinnedThreads,
       liveRecentThreads,
       orderedPriorityIds,
-      protectedPriorityIds,
       storeRecentLimit,
     ],
   );
@@ -2340,9 +2328,8 @@ export function WorkspaceSidebar({
     const thread = isPinned !== Boolean(rawThread.pinned) ? { ...rawThread, pinned: isPinned } : rawThread;
     const status = resolveSessionStatus(thread);
     const deletion = getThreadDeletion(thread.id);
-    const isProtected = protectedPriorityIds.has(thread.id);
-    // 按 6072e9be6 恢复（LP-0741）：旧位置 assets/harness/features/sidebar/list.js:1998-2016（priorityRemoveFor）；
-    // 未传 canRemoveThreadFromPriority 时自动按服务端核验的 recentView.clearablePriorityIds 裁决，并补齐离线/无 scope/保护期/非空闲禁用原因。
+    // 用户要求（2026-12-23）：已读且空闲无待处理即可移出分组，不再受排序保护期拦截；
+    // 未传 canRemoveThreadFromPriority 时自动按 recentView.clearablePriorityIds 裁决，保留离线/无 scope/非空闲禁用原因。
     const clearableByCallback = canRemoveThreadFromPriority
       ? canRemoveThreadFromPriority(thread)
       : Boolean(onRemoveThreadFromPriority) && recentView.clearablePriorityIds.includes(thread.id);
@@ -2351,7 +2338,6 @@ export function WorkspaceSidebar({
       online: anyBackendConnected !== false,
       readOnly,
       clearing: priorityClearing,
-      protectedPending: isProtected,
       clearable: clearableByCallback,
     });
     const canRemoveFromPriority = !priorityRemove.disabled;
@@ -2460,7 +2446,6 @@ export function WorkspaceSidebar({
     pinnedThreadIdSet,
     platform,
     priorityClearing,
-    protectedPriorityIds,
     readOnly,
     receiptStore,
     recentView.clearablePriorityIds,

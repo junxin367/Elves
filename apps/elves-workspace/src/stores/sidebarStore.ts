@@ -494,7 +494,6 @@ export interface PrepareRecentSidebarViewParams {
   readonly recentPriorityIds?: readonly string[];
   readonly recentPriorityClearableIds?: readonly string[];
   readonly orderedPriorityIds?: readonly string[];
-  readonly protectedPriorityIds?: ReadonlySet<string>;
   readonly showPinned?: boolean;
   readonly pinnedSort?: SidebarSortOrder;
   readonly recentLimit?: number;
@@ -530,7 +529,7 @@ function matchesSearchInRecent(normalizedQuery: string, item: SidebarThreadEntry
 
 /**
  * 投影最近视图（`viewMode === "recent"`）全部区块：
- * 1. 「优先事项」（按加入顺序或状态优先序排列，计算可清除已读 ID 并扣除状态优先保护期条目）；
+ * 1. 「优先事项」（按加入顺序或状态优先序排列，计算可清除已读 ID；只要已读且空闲无待处理即可移出，不受排序保护期限制）；
  * 2. 可选「置顶」（`showPinned === true` 时显示于优先事项下方、日期分组上方，并从日期分组去重）；
  * 3. 日期分组（按原生 `recencyAt` 降序，支持 `recentLimit` 本地分页 +40 与 `nextCursor` 服务端分页）。
  */
@@ -545,7 +544,6 @@ export function prepareRecentSidebarView(params: PrepareRecentSidebarViewParams)
     recentPriorityIds,
     recentPriorityClearableIds = [],
     orderedPriorityIds,
-    protectedPriorityIds,
     showPinned = false,
     pinnedSort = "manual",
     recentLimit = DEFAULT_RECENT_LIMIT,
@@ -631,8 +629,9 @@ export function prepareRecentSidebarView(params: PrepareRecentSidebarViewParams)
   }
 
   const knownClearable = new Set(recentPriorityClearableIds);
+  // 用户要求（2026-12-23）：只要会话已读且空闲无待处理即可移出分组，不再扣减排序保护期条目。
   const clearablePriorityIds = mergedRecent
-    .filter(item => priorityIdSet.has(item.id) && knownClearable.has(item.id) && !isRecentPriorityPendingState(item) && !protectedPriorityIds?.has(item.id))
+    .filter(item => priorityIdSet.has(item.id) && knownClearable.has(item.id) && !isRecentPriorityPendingState(item))
     .map(item => item.id);
 
   // 对齐旧基线 list.js:2028：以服务端 pinnedThreads 原序为主序（再补齐仅在 groups/recent 中标记 pinned: true 的兜底项），
@@ -737,6 +736,7 @@ export interface SidebarStoreState {
   // 暴露冷启动展示缓存状态（statusAuthoritative）与目录完整性（complete），供 WorkspaceSidebar 透传只读投影与隐藏展示缓存清除按钮。
   sidebarStatusAuthoritative: boolean;
   sidebarComplete: boolean;
+  sideThreadsComplete: boolean;
   // 按 6072e9be6 恢复（LP-0080）：旧位置 assets/harness/features/sidebar/list-state.js:591-612；
   // 维护侧边会话到父会话的映射以实时聚合 sideThreadAttention.activeQueue。
   sideThreadParents: Readonly<Record<string, string>>;
@@ -822,6 +822,7 @@ export interface SidebarStoreState {
     submittedCount?: number,
   ) => { readonly applied: boolean; readonly needsBackgroundRefresh: boolean };
   removeFromPriorityLocally: (threadIds: readonly string[]) => void;
+  markPriorityThreadClearable: (threadId: string) => void;
   registerPriorityRefreshSuppression: (key: string, ttlMs?: number) => void;
   clearPriorityRefreshSuppression: (key: string) => void;
   isPriorityRefreshSuppressed: (key: string) => boolean;
@@ -1099,6 +1100,7 @@ export function createSidebarStore(options: SidebarStoreClockOptions = {}): Side
     recentPriorityClearableComplete: true,
     sidebarStatusAuthoritative: true,
     sidebarComplete: true,
+    sideThreadsComplete: true,
     sideThreadParents: {} as Readonly<Record<string, string>>,
     priorityEpoch: null as string | null,
     priorityRevision: null as number | null,
@@ -1641,6 +1643,7 @@ export function createSidebarStore(options: SidebarStoreClockOptions = {}): Side
           recentPriorityClearableComplete: nextClearableComplete,
           sidebarStatusAuthoritative: !isDisplayCacheSnapshot,
           sidebarComplete: snapshot.complete !== false,
+          sideThreadsComplete: snapshot.sideThreadsComplete !== false,
           sideThreadParents: nextSideThreadParents,
           priorityEpoch: nextEpoch,
           priorityRevision: nextRev,
@@ -1711,6 +1714,20 @@ export function createSidebarStore(options: SidebarStoreClockOptions = {}): Side
           recentPriorityIds: state.recentPriorityIds.filter(id => !removeSet.has(id)),
           recentPriorityClearableIds: state.recentPriorityClearableIds.filter(id => !removeSet.has(id)),
           revision: state.revision + 1,
+        }));
+      },
+
+      markPriorityThreadClearable: threadId => {
+        if (!threadId) return;
+        const state = get();
+        if (!state.sidebarStatusAuthoritative || !state.recentPriorityIds.includes(threadId)) return;
+        const alreadyClearable = state.recentPriorityClearableIds.includes(threadId);
+        const hadDeferred = state.deferredReadRefreshIds.includes(threadId);
+        if (alreadyClearable && !hadDeferred) return;
+        set(s => ({
+          recentPriorityClearableIds: alreadyClearable ? s.recentPriorityClearableIds : [...s.recentPriorityClearableIds, threadId],
+          deferredReadRefreshIds: hadDeferred ? s.deferredReadRefreshIds.filter(id => id !== threadId) : s.deferredReadRefreshIds,
+          revision: s.revision + 1,
         }));
       },
 

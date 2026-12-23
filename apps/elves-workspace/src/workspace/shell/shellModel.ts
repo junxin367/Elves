@@ -1993,7 +1993,6 @@ export interface PriorityRemoveStateInput {
   readonly online: boolean;
   readonly readOnly: boolean;
   readonly clearing: boolean;
-  readonly protectedPending: boolean;
   readonly clearable: boolean;
 }
 
@@ -2003,21 +2002,19 @@ export interface PriorityRemoveState {
 }
 
 /**
- * 按 6072e9be6 恢复（LP-0741）：旧位置 assets/harness/features/sidebar/list.js:1998-2016（priorityRemoveFor）。
- * 统一计算优先事项分组内会话右键「移出分组」的禁用态与原因文案。
+ * 统一计算优先事项分组内会话右键「移出分组」的禁用态与原因文案；
+ * 用户要求（2026-12-23）：只要会话已读且满足空闲/无异常/无待处理条件即可立即移出分组，不再受排序保护期限制。
  */
 export function resolvePriorityRemoveState(input: PriorityRemoveStateInput): PriorityRemoveState {
   const hasScope = Boolean(input.scope && input.scope.trim());
-  const disabled = input.clearing || !hasScope || !input.online || input.readOnly || input.protectedPending || !input.clearable;
+  const disabled = input.clearing || !hasScope || !input.online || input.readOnly || !input.clearable;
   const disabledReason = input.clearing
     ? "正在移出优先事项"
     : !hasScope || !input.online
       ? "当前离线，暂不可移出分组"
-      : input.protectedPending
-        ? "保护期内暂不可移出分组，下沉后可移出"
-        : !input.clearable
-          ? "仅空闲且已读的会话可移出分组"
-          : "";
+      : !input.clearable
+        ? "仅空闲且已读的会话可移出分组"
+        : "";
   return { disabled, disabledReason };
 }
 

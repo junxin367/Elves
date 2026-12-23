@@ -78,7 +78,12 @@ import {
   threadDisplays,
 } from "../../protocol/session/thread-cache";
 import { rememberThreadDisplay } from "../../protocol/session/thread-display";
-import { cancelSidebarReadSuppression, markSidebarPriorityDeferredReadRefresh, runWithSidebarReadSuppression } from "../../protocol/sidebar/list-state";
+import {
+  cancelSidebarReadSuppression,
+  isLocalPriorityClearableInSidebar,
+  markSidebarPriorityDeferredReadRefresh,
+  runWithSidebarReadSuppression,
+} from "../../protocol/sidebar/list-state";
 import type {
   RawProtocolRequest,
   ReceiptOwnerKey,
@@ -2634,6 +2639,22 @@ class ConversationControllerRuntime {
       } as SidebarState;
       this.deps.sessionStore.getState().syncFromCoreState({ sidebar: nextSidebar });
     }
+    // 用户要求（2026-12-23）：主会话已读回执成功后立即核对本地空闲/无异常/无待处理条件并解锁“移出分组”，
+    // 不必等待排序保护期或 5 秒已读抑制到期补拉。
+    const sbState = this.sidebarStore.getState();
+    if (
+      sbState.sidebarStatusAuthoritative &&
+      sbState.recentPriorityIds.includes(threadId) &&
+      isLocalPriorityClearableInSidebar(threadId, {
+        statusAuthoritative: sbState.sidebarStatusAuthoritative,
+        sideThreadsComplete: sbState.sideThreadsComplete,
+        recent: threads,
+        pinnedThreads: pinned,
+        projects,
+      })
+    ) {
+      sbState.markPriorityThreadClearable(threadId);
+    }
     return changed;
   }
 
@@ -4723,6 +4744,7 @@ class ConversationControllerRuntime {
     } catch (reloadError) {
       if (
         this.disposed ||
+        (reloadError as { readonly name?: unknown } | null)?.name === "AbortError" ||
         this.deps.receiptStore.getState().authEpoch !== captured.authEpoch ||
         this.scope() !== captured.scope ||
         (captured.deviceId && this.resolveCompactionDeviceId() !== captured.deviceId)

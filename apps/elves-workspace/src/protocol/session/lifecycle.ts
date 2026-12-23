@@ -305,7 +305,7 @@ function openStream({ suppressErrors = false }: any = {}): any {
       };
       await (suppressErrors || wasSoftReconnecting ? withRecoveryErrorSilence(refresh) : refresh());
     } catch (error: any) {
-      if (isCurrent() && !suppressErrors && !wasSoftReconnecting) notice(error.message, true);
+      if (isCurrent() && !suppressErrors && !wasSoftReconnecting && error?.name !== "AbortError") notice(error.message, true);
     }
   };
   current.onfluctuation = (event: any) => {
@@ -656,7 +656,7 @@ async function connectPage(signal?: any): Promise<any> {
     await refreshAll();
   } catch (error: any) {
     if (bootstrapRef) bootstrapRef.refreshFailed = true;
-    if (session?.device.id === deviceId) notice(error.message, true);
+    if (session?.device.id === deviceId && error?.name !== "AbortError") notice(error.message, true);
   } finally {
     if (bootstrapRef) bootstrapRef.refreshPending = false;
   }
@@ -834,6 +834,7 @@ export async function refreshConnectionFromIndicator(): Promise<any> {
     const applied: any = await probeConnectionRecovery({ reason: "manual", replacePending: true });
     if (applied && !getPageLeaving() && !document.hidden && scope === privateInputScope(session)) await Promise.all([loadModels(true), refreshSkillCatalog()]);
   } catch (error: any) {
-    if (!getPageLeaving() && !document.hidden && scope === privateInputScope(session)) notice(connectionErrorMessage(error), true);
+    if (!getPageLeaving() && !document.hidden && scope === privateInputScope(session) && error?.name !== "AbortError")
+      notice(connectionErrorMessage(error), true);
   }
 }

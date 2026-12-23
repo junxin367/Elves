@@ -187,7 +187,7 @@ async function applyCompactionReceipt(id?: any, receiptId?: any, receipt?: any):
         await reloadThread();
       } catch (error: any) {
         // 压缩受理与后续读取分开处理；读取失败不能把已确认回执倒退成送达未知。
-        if (readMainSessionState().selectedId === id && privateInputScope(session) === scope)
+        if (readMainSessionState().selectedId === id && privateInputScope(session) === scope && error?.name !== "AbortError")
           notice(`压缩回执已确认，但会话状态读取失败：${error.message}`, true);
       }
     }

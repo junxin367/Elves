@@ -46,7 +46,7 @@ export async function toggleSidebarThreadUnread(item?: any, { markUnread = true 
       renderSidebar();
     } catch (error: any) {
       if (selectedAtStart && currentScope() === scope) clearManualUnreadHold(id, scope);
-      notice(error.message || "标记为未读失败，请重试。", true);
+      if (error?.name !== "AbortError") notice(error.message || "标记为未读失败，请重试。", true);
     } finally {
       threadUnreadPending.delete(id);
       if (currentScope() === scope) renderSidebar();
@@ -68,7 +68,7 @@ export async function toggleSidebarThreadUnread(item?: any, { markUnread = true 
         renderSidebar();
       },
       onError: (error: any) => {
-        notice(error.message || "标记为已读失败，请重试。", true);
+        if (error?.name !== "AbortError") notice(error.message || "标记为已读失败，请重试。", true);
       },
     });
   } finally {
@@ -151,7 +151,7 @@ function saveSidebarPreferences(patch?: any): any {
   if (!scope || !getSidebar()) return;
   restoreSidebarPreferences();
   return saveSharedSettings({ sidebar: patch }).catch((error: any) => {
-    if (scope === privateInputScope(session)) notice(error.message, true);
+    if (scope === privateInputScope(session) && error?.name !== "AbortError") notice(error.message, true);
   });
 }
 function changeSidebarView(mode?: any): any {

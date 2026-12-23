@@ -707,6 +707,77 @@ export function sidebarRecentDateGroups(items?: any, now: any = Date.now()): any
   // 空日期分组由 appendSection 跳过，但固定返回顺序，避免跨周、跨月时改变位置。
   return [...groups, history];
 }
+// 用户要求（2026-12-23）：优先事项分组内会话只要已读且满足空闲/无异常/无待处理条件即可立即移出分组，
+// 不再受排序保护期或 5 秒已读抑制补拉延迟限制；以下纯函数对齐 crates/elves-harness/src/recent_priority.rs::clearable。
+export function appendClearablePriorityId(clearableIds: any, threadId: any): any {
+  const list = Array.isArray(clearableIds) ? clearableIds : [];
+  if (typeof threadId !== "string" || !threadId || list.includes(threadId)) return list;
+  return [...list, threadId];
+}
+
+export function isLocalPriorityThreadClearable(item: any, sidebar: any = null): boolean {
+  if (!item || typeof item.id !== "string" || !item.id) return false;
+  if (sidebar?.statusAuthoritative === false) return false;
+  if (item.statusUnverified === true || item.archived === true || item.ephemeral === true || item.serviceSide === true) return false;
+  if (typeof item.parentThreadId === "string" && item.parentThreadId && item.parentThreadId !== item.id) return false;
+  if (item.attachedToThreadId != null || item.threadSource === "subagent" || item.source?.subAgent != null || item.source?.subagent != null) return false;
+  if (item.priority?.eligible === false) return false;
+  const statusType = typeof item.status === "string" ? item.status : item.status?.type;
+  if (statusType !== "idle" && statusType !== "notLoaded") return false;
+  const unread = typeof item.hasUnreadTurn === "boolean" ? item.hasUnreadTurn : typeof item.unread === "boolean" ? item.unread : null;
+  if (unread !== false) return false;
+  if (item.requestsKnown === false) return false;
+  const hasError =
+    item.priority?.attentionState === "error" ||
+    item.priority?.error === true ||
+    item.lastTurnOutcome?.kind === "failed" ||
+    item.lastTurnOutcome?.kind === "rateLimit" ||
+    item.lastTurnOutcome?.status === "failed" ||
+    item.sideThreadAttention?.error === true;
+  if (hasError) return false;
+  const side = item.sideThreadAttention;
+  const own = item.priority?.attentionState;
+  const statusObj = item.status && typeof item.status === "object" ? item.status : null;
+  const waiting =
+    own === "waiting" ||
+    side?.waiting === true ||
+    (Array.isArray(item.requests) && item.requests.length > 0) ||
+    statusObj?.waitingForApproval === true ||
+    statusObj?.waitingForInput === true ||
+    (Array.isArray(statusObj?.activeFlags) && statusObj.activeFlags.some((flag: any) => flag === "waitingOnApproval" || flag === "waitingOnUserInput"));
+  const active = own === "active" || item.priority?.active === true || side?.active === true;
+  const sideUnread = own === "unread" || side?.unread === true;
+  if (waiting || active || sideUnread) return false;
+  if (item.hasActiveQueue === true || side?.activeQueue === true) return false;
+  const isClaudeOrAgy = item.backend === "claude" || item.backend === "antigravity" || claudeThreadId(item.id) || antigravityThreadId(item.id);
+  if (!isClaudeOrAgy && sidebar?.sideThreadsComplete === false) return false;
+  return true;
+}
+
+export function isLocalPriorityClearableInSidebar(id: any, value: any): boolean {
+  if (!value || typeof id !== "string" || !id || value.statusAuthoritative === false) return false;
+  const lists = [value.recent ?? value.threads, value.pinnedThreads ?? value.pinned];
+  let matched = false;
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const item of list) {
+      if (!item || item.id !== id) continue;
+      matched = true;
+      if (!isLocalPriorityThreadClearable(item, value)) return false;
+    }
+  }
+  if (!matched) {
+    for (const project of value.projects || []) {
+      for (const item of project?.threads || []) {
+        if (!item || item.id !== id) continue;
+        matched = true;
+        if (!isLocalPriorityThreadClearable(item, value)) return false;
+      }
+    }
+  }
+  return matched;
+}
+
 export function markSidebarThreadReadLocally(id?: any, value: any = getSidebar()): any {
   if (!value || typeof id !== "string" || !id) return false;
   let changed: any = false;
@@ -734,6 +805,13 @@ export function markSidebarThreadReadLocally(id?: any, value: any = getSidebar()
   value.recent.forEach(update);
   value.pinnedThreads.forEach(update);
   value.projects.forEach((project: any) => project.threads.forEach(update));
+  if (Array.isArray(value.recentPriorityIds) && value.recentPriorityIds.includes(id) && isLocalPriorityClearableInSidebar(id, value)) {
+    const nextClearable = appendClearablePriorityId(value.recentPriorityClearableIds, id);
+    if (nextClearable !== value.recentPriorityClearableIds) {
+      value.recentPriorityClearableIds = nextClearable;
+      changed = true;
+    }
+  }
   return changed;
 }
 // 用户要求（OPT-017）：主会话“标记为未读”成功后即时在本地侧栏生效：

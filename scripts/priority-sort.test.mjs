@@ -1479,7 +1479,7 @@ test("[LP-0049] 优先事项菜单门控、冷启动保护、焦点保位(侧边
     };
     assert.deepEqual(runEval().order, ["t2", "t3", "t4", "t6", "t1", "t5"]);
 
-    // 点进 t2 并标已读 -> 120s 不掉位，且保护期内锁定“移出分组”
+    // 点进 t2 并标已读 -> 120s 排序仍原地保位，但已读空闲后“移出分组”立即可点（不受排序保护期限制）
     focusInput = { activeRoute: "sessions", creating: false, selectedThreadId: "t2", relatedSessionView: null };
     threads[1].hasUnreadTurn = false;
     threads[1].priority = { attentionState: "idle", active: false };
@@ -1487,16 +1487,16 @@ test("[LP-0049] 优先事项菜单门控、冷启动保护、焦点保位(侧边
     clock.advance(120_000);
     evalRes = runEval();
     assert.deepEqual(evalRes.order, ["t2", "t3", "t4", "t6", "t1", "t5"], "停留当前会话期间须持续原地保位");
+    assert.equal(evalRes.protectedIds.has("t2"), true, "排序保护集合仍保留聚焦保位条目");
     const t2Remove = shellModel.resolvePriorityRemoveState({
       scope: "dev-focus",
       online: true,
       readOnly: false,
       clearing: false,
-      protectedPending: evalRes.protectedIds.has("t2"),
-      clearable: false,
+      clearable: true,
     });
-    assert.equal(t2Remove.disabled, true);
-    assert.equal(t2Remove.disabledReason, "保护期内暂不可移出分组，下沉后可移出");
+    assert.equal(t2Remove.disabled, false);
+    assert.equal(t2Remove.disabledReason, "");
 
     // 切入 t2 所属侧边整页 -> 15s 不触发切离下沉
     focusInput = {
@@ -1936,4 +1936,186 @@ test("[LP-0338] 侧栏后台任务实时同步与三实例持久化异常/等待
   assert.match(rootSrc, /applyThreadBackgroundTasks\(/, "WorkspaceRootApp 必须接入 sidebar.applyThreadBackgroundTasks");
   ctrl.dispose();
   sidebarStore.getState().dispose();
+});
+
+test("优先事项会话标已读后立即解锁移出分组（不等 5s 抑制补拉或排序保护期）", async () => {
+  const { createSidebarStore, prepareRecentSidebarView } = await importWorkspaceModule("apps/elves-workspace/src/stores/sidebarStore.ts");
+  const { useSessionStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/sessionStore.ts");
+  const { createSidebarController } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/sidebarController.ts");
+  const { resolvePriorityRemoveState } = await importWorkspaceModule("apps/elves-workspace/src/workspace/shell/shellModel.ts");
+  const { isLocalPriorityClearableInSidebar, markSidebarThreadReadLocally } = await importWorkspaceModule(
+    "apps/elves-workspace/src/protocol/sidebar/list-state.ts",
+  );
+
+  // 1) markSidebarThreadReadLocally 在满足空闲/已读/无异常/无待处理条件时立即写入 recentPriorityClearableIds
+  const idleSidebar = {
+    statusAuthoritative: true,
+    sideThreadsComplete: true,
+    recentPriorityIds: ["idle-1", "active-1", "error-1", "waiting-1", "queue-1"],
+    recentPriorityClearableIds: [],
+    recent: [
+      { id: "idle-1", status: { type: "idle" }, hasUnreadTurn: true, requestsKnown: true, priority: { attentionState: "unread", active: false } },
+      { id: "active-1", status: { type: "active" }, hasUnreadTurn: true, requestsKnown: true, priority: { attentionState: "active", active: true } },
+      {
+        id: "error-1",
+        status: { type: "idle" },
+        hasUnreadTurn: true,
+        requestsKnown: true,
+        priority: { attentionState: "error", active: false },
+        lastTurnOutcome: { kind: "failed", status: "failed" },
+      },
+      {
+        id: "waiting-1",
+        status: { type: "idle", activeFlags: ["waitingOnApproval"] },
+        hasUnreadTurn: true,
+        requestsKnown: true,
+        priority: { attentionState: "waiting", active: false },
+      },
+      { id: "queue-1", status: { type: "idle" }, hasUnreadTurn: true, requestsKnown: true, hasActiveQueue: true, priority: { attentionState: "unread" } },
+    ],
+    pinnedThreads: [],
+    projects: [],
+    unreadSideThreads: [],
+  };
+  assert.equal(markSidebarThreadReadLocally("idle-1", idleSidebar), true);
+  assert.deepEqual(idleSidebar.recentPriorityClearableIds, ["idle-1"], "已读空闲优先事项会话须立即加入可清除名单");
+  for (const blockedId of ["active-1", "error-1", "waiting-1", "queue-1"]) {
+    markSidebarThreadReadLocally(blockedId, idleSidebar);
+    assert.equal(idleSidebar.recentPriorityClearableIds.includes(blockedId), false, `${blockedId} 非空闲/异常/等待/有队列时不得加入可清除名单`);
+  }
+
+  // 非权威展示缓存及 Codex 侧边不完整时均不得本地提前授予清除资格
+  assert.equal(
+    isLocalPriorityClearableInSidebar("idle-1", { ...idleSidebar, statusAuthoritative: false }),
+    false,
+    "展示缓存（statusAuthoritative=false）不得解锁移出分组",
+  );
+  assert.equal(isLocalPriorityClearableInSidebar("idle-1", { ...idleSidebar, sideThreadsComplete: false }), false, "Codex 侧边关系不完整时不得解锁移出分组");
+  assert.equal(
+    isLocalPriorityClearableInSidebar("claude:c1", {
+      statusAuthoritative: true,
+      sideThreadsComplete: false,
+      recent: [{ id: "claude:c1", backend: "claude", status: "idle", hasUnreadTurn: false, requestsKnown: true, priority: { attentionState: "idle" } }],
+      pinnedThreads: [],
+      projects: [],
+    }),
+    true,
+    "Claude 已读空闲会话不受 Codex sideThreadsComplete=false 阻断",
+  );
+
+  // 2) sidebarController.toggleThreadUnread(id, false) 成功后不等 5s 抑制到期即可在 recentView 与右键菜单中移出
+  const clock = createFakeClock();
+  const prevSessionSidebar = useSessionStore.getState().sidebar;
+  const sidebarStore = createSidebarStore({ now: () => clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer, storage: memoryStorage() });
+  sidebarStore.getState().setScope("dev-immediate-clear");
+  const ctrl = createSidebarController({
+    sidebarStore,
+    sessionStore: useSessionStore,
+    isDocumentHidden: () => false,
+    transport: {
+      getDeviceId: () => "dev-immediate-clear",
+      getScope: () => "dev-immediate-clear",
+      getConnected: () => true,
+      getReadOnly: () => false,
+      request: async url => {
+        if (url === "/api/read/sidebar") {
+          return {
+            recent: [{ id: "p1", title: "优先一", status: { type: "idle" }, hasUnreadTurn: true, requestsKnown: true, priority: { attentionState: "unread" } }],
+            pinnedThreads: [],
+            projects: [],
+            recentPriorityIds: ["p1"],
+            recentPriorityClearableIds: [],
+            sideThreadsComplete: true,
+            statusAuthoritative: true,
+            complete: true,
+          };
+        }
+        return { ok: true };
+      },
+      action: async () => ({ ok: true }),
+      readReceipt: async () => ({ state: "completed", result: { ok: true } }),
+    },
+  });
+  try {
+    await ctrl.loadSidebar({ cursor: null, fresh: true });
+    assert.deepEqual(sidebarStore.getState().recentPriorityClearableIds, []);
+    const ok = await ctrl.toggleThreadUnread("p1", false);
+    assert.equal(ok, true);
+    assert.deepEqual(sidebarStore.getState().recentPriorityClearableIds, ["p1"], "markRead 成功后无需等 5s 抑制到期即加入可清除名单");
+    const view = prepareRecentSidebarView({
+      groups: [],
+      recentThreads: useSessionStore.getState().sidebar?.threads ?? [],
+      recentPriorityIds: sidebarStore.getState().recentPriorityIds,
+      recentPriorityClearableIds: sidebarStore.getState().recentPriorityClearableIds,
+    });
+    assert.deepEqual(view.clearablePriorityIds, ["p1"]);
+    assert.deepEqual(resolvePriorityRemoveState({ scope: "dev-immediate-clear", online: true, readOnly: false, clearing: false, clearable: true }), {
+      disabled: false,
+      disabledReason: "",
+    });
+  } finally {
+    ctrl.dispose();
+    sidebarStore.getState().dispose();
+    useSessionStore.getState().syncFromCoreState({ sidebar: prevSessionSidebar });
+  }
+});
+
+test("授权更新中止错误（AbortError）不触发错误提示，普通失败仍正常提示", async () => {
+  const { createSidebarStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/sidebarStore.ts");
+  const { useSessionStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/sessionStore.ts");
+  const { createSidebarController } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/sidebarController.ts");
+
+  const notices = [];
+  let failMode = "ok";
+  const prevSessionSidebar = useSessionStore.getState().sidebar;
+  const sidebarStore = createSidebarStore({ storage: memoryStorage() });
+  sidebarStore.getState().setScope("dev-abort");
+  const ctrl = createSidebarController({
+    sidebarStore,
+    sessionStore: useSessionStore,
+    onNotice: (message, isError) => notices.push({ message, isError }),
+    transport: {
+      getDeviceId: () => "dev-abort",
+      getScope: () => "dev-abort",
+      getConnected: () => true,
+      getReadOnly: () => false,
+      request: async () => {
+        if (failMode === "abort") throw new DOMException("授权已更新", "AbortError");
+        if (failMode === "error") throw new Error("网络异常");
+        return { recent: [], pinnedThreads: [], projects: [{ id: "proj-1", name: "P1", threads: [] }] };
+      },
+      action: async actionName => {
+        if (actionName === "rename") return { ok: true };
+        if (failMode === "abort") throw new DOMException("授权已更新", "AbortError");
+        throw new Error("业务失败");
+      },
+      readReceipt: async () => ({ state: "completed", result: { ok: true } }),
+    },
+  });
+
+  try {
+    await ctrl.loadSidebar({ cursor: null, fresh: true });
+    failMode = "abort";
+    await ctrl.removeProject("proj-1");
+    await ctrl.clearRecentPriority(["t1"]);
+    await ctrl.toggleThreadUnread("t1", false);
+    await ctrl.renameThread("t1", "新名称", { reloadSelectedThread: () => Promise.reject(new DOMException("授权已更新", "AbortError")) });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(notices.length, 0, `AbortError（授权已更新）不应弹任何提示，实际：${JSON.stringify(notices)}`);
+
+    failMode = "error";
+    await ctrl.removeProject("proj-1");
+    await ctrl.clearRecentPriority(["t1"]);
+    await ctrl.toggleThreadUnread("t1", false);
+    await ctrl.renameThread("t1", "新名称2");
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(notices.length, 4, `普通业务/网络失败仍须正常触发错误提示，实际：${JSON.stringify(notices)}`);
+    assert.ok(notices.slice(0, 3).every(entry => entry.isError === true && entry.message === "业务失败"));
+    assert.equal(notices[3].isError, true);
+    assert.match(notices[3].message, /名称已保存，列表刷新失败：网络异常/);
+  } finally {
+    ctrl.dispose();
+    sidebarStore.getState().dispose();
+    useSessionStore.getState().syncFromCoreState({ sidebar: prevSessionSidebar });
+  }
 });

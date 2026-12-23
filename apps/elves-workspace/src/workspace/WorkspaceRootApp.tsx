@@ -3187,6 +3187,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       lastSavedNewChatRef.current = sig;
       void runtime.settingsRuntimeBridge.sharedSettings.saveSharedSettings({ newChat: { [activeInstanceId]: patch } }).catch(error => {
         if (lastSavedNewChatRef.current === sig) lastSavedNewChatRef.current = "";
+        if ((error as { readonly name?: unknown } | null)?.name === "AbortError") return;
         showNotice(`新会话偏好未能共享：${error instanceof Error ? error.message : String(error)}`, true);
       });
     },
@@ -6487,6 +6488,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         try {
           await relatedOpCtrlRef.current?.runRelatedOperation("createSideThread");
         } catch (error) {
+          if ((error as { readonly name?: unknown } | null)?.name === "AbortError") return;
           showNotice(error instanceof Error ? error.message : "新建侧边会话失败", true);
         }
       },
@@ -6502,6 +6504,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           ephemeral: side.ephemeral,
         });
       } catch (error) {
+        if ((error as { readonly name?: unknown } | null)?.name === "AbortError") return;
         showNotice(error instanceof Error ? error.message : "关闭侧边会话失败", true);
       }
     },
@@ -6528,7 +6531,9 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       }
       setRenameSideTarget(null);
     } catch (error) {
-      showNotice(error instanceof Error ? error.message : "重命名侧边会话失败", true);
+      if ((error as { readonly name?: unknown } | null)?.name !== "AbortError") {
+        showNotice(error instanceof Error ? error.message : "重命名侧边会话失败", true);
+      }
       setRenameSideTarget(prev => (prev ? { ...prev, busy: false } : null));
     }
   }, [activeScopeKey, refreshSideMenuData, renameSideTarget, selectedThreadId, showNotice, sidebar]);
@@ -7312,6 +7317,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
             isDesktopClient && workspaceOpenInSupported
               ? project => {
                   void reader.openInApplication({ scopeKey: `project:${project.id}`, projectId: project.id }, "fileManager").catch(err => {
+                    if ((err as { readonly name?: unknown } | null)?.name === "AbortError") return;
                     showNotice(err instanceof Error ? err.message : "无法打开工作区应用。", true);
                   });
                 }
@@ -8483,6 +8489,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           onRevealInFolder: target => {
             const rel = target.repository ? `${target.repository}/${target.path}` : target.path;
             void reader.openInApplication(resolveReaderTargetIdentity(readerIdentity, target), "fileManager", { path: rel }).catch(err => {
+              if ((err as { readonly name?: unknown } | null)?.name === "AbortError") return;
               const managerLabel = typeof document !== "undefined" && document.documentElement.dataset.platform === "macos" ? "Finder" : "File Explorer";
               showNotice(err instanceof Error ? err.message : `无法在 ${managerLabel} 中打开`, true);
             });
@@ -8517,6 +8524,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           onOpenInApp: (target, app) => {
             const rel = target.repository ? `${target.repository}/${target.path}` : target.path;
             void reader.openInApplication(resolveReaderTargetIdentity(readerIdentity, target), app.target, { path: rel }).catch(err => {
+              if ((err as { readonly name?: unknown } | null)?.name === "AbortError") return;
               showNotice(err instanceof Error ? err.message : "无法打开应用", true);
             });
           },
@@ -8751,6 +8759,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
               .then(() => setConfirmState(null))
               .catch(error => {
                 setConfirmState(null);
+                if ((error as { readonly name?: unknown } | null)?.name === "AbortError") return;
                 showNotice(error instanceof Error && error.message ? error.message : "退出失败，请重试。", true);
               })
               .finally(() => setConfirmBusy(false));

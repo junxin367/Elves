@@ -399,7 +399,8 @@ test("当前打开会话标未读后登记防反冲保护，失败自动回滚�
     assert.deepEqual(mutations, [{ action: "markRead", payload: { threadId: "thread-other" } }]);
     assert.equal(otherRow.hasUnreadTurn, false);
     assert.equal(listState.sidebarReadRefreshSuppressions.has("thread-other"), true);
-    assert.equal(listState.sidebarDeferredReadRefreshIds.has("thread-other"), true);
+    assert.equal(sidebar.recentPriorityClearableIds.includes("thread-other"), true, "已读空闲优先事项会话须立即解锁可移出分组");
+    assert.equal(listState.sidebarDeferredReadRefreshIds.has("thread-other"), false, "已本地解锁可移出分组时不再登记 5 秒延迟补拉");
 
     // 4) 切换授权 / 登出清理全部手动未读保护。
     listState.holdManualUnread("thread-active-view", scope);

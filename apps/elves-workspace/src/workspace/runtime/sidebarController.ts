@@ -11,7 +11,9 @@ import { queuedActionBusy, queuedEdits } from "../../protocol/queue/state";
 import { recordRuntimeDiagnostic } from "../../protocol/session/connection-state";
 import { cacheDisplayData, sidebarSnapshot } from "../../protocol/session/thread-cache";
 import {
+  appendClearablePriorityId,
   computeBackgroundTasksSignature,
+  isLocalPriorityClearableInSidebar,
   mergeIncompleteSidebar as protocolMergeIncompleteSidebar,
   visibleProjectThreads,
 } from "../../protocol/sidebar/list-state";
@@ -910,7 +912,8 @@ class SidebarRuntimeController {
       this.scheduleRefresh();
       return true;
     } catch (error) {
-      if (!this.disposed && scope === this.currentScope()) this.options.onNotice?.(toRuntimeApiError(error, "移除项目失败。").message, true);
+      if (!this.disposed && !isAbortError(error) && scope === this.currentScope())
+        this.options.onNotice?.(toRuntimeApiError(error, "移除项目失败。").message, true);
       return false;
     }
   };
@@ -982,7 +985,7 @@ class SidebarRuntimeController {
       return outcome.applied;
     } catch (error) {
       this.sb.clearPriorityRefreshSuppression(suppressionKey);
-      if (scope === this.currentScope()) this.options.onNotice?.(toRuntimeApiError(error, "清除已读失败。").message, true);
+      if (!isAbortError(error) && scope === this.currentScope()) this.options.onNotice?.(toRuntimeApiError(error, "清除已读失败。").message, true);
       return false;
     } finally {
       if (this.sb.priorityClearingScope === scope) this.sb.setPriorityClearingScope(null);
@@ -1057,6 +1060,17 @@ class SidebarRuntimeController {
           nextSnapshot = { ...nextSnapshot, recentPriorityIds: [threadId, ...nextSnapshot.recentPriorityIds] };
           sidebarChanged = true;
         }
+      } else if (
+        Array.isArray(nextSnapshot.recentPriorityIds) &&
+        nextSnapshot.recentPriorityIds.includes(threadId) &&
+        isLocalPriorityClearableInSidebar(threadId, nextSnapshot)
+      ) {
+        // 用户要求（2026-12-23）：标已读后符合空闲/无异常/无待处理条件立即解锁“移出分组”，不等 5 秒抑制到期补拉。
+        const nextClearable = appendClearablePriorityId(nextSnapshot.recentPriorityClearableIds, threadId);
+        if (nextClearable !== nextSnapshot.recentPriorityClearableIds) {
+          nextSnapshot = { ...nextSnapshot, recentPriorityClearableIds: nextClearable };
+          sidebarChanged = true;
+        }
       }
       if (sidebarChanged) {
         this.latestSnapshot = nextSnapshot;
@@ -1073,6 +1087,20 @@ class SidebarRuntimeController {
           ...project,
           threads: (project.threads ?? []).map(patchEntry),
         }));
+        if (
+          !markUnread &&
+          this.sb.sidebarStatusAuthoritative &&
+          this.sb.recentPriorityIds.includes(threadId) &&
+          isLocalPriorityClearableInSidebar(threadId, {
+            statusAuthoritative: this.sb.sidebarStatusAuthoritative,
+            sideThreadsComplete: this.sb.sideThreadsComplete,
+            recent: nextThreads,
+            pinnedThreads: nextPinned,
+            projects: nextProjects,
+          })
+        ) {
+          this.sb.markPriorityThreadClearable(threadId);
+        }
         if (sidebarChanged) {
           this.session.syncFromCoreState({
             sidebar: { ...sessionSidebar, threads: nextThreads, pinned: nextPinned, projects: nextProjects },
@@ -1153,7 +1181,9 @@ class SidebarRuntimeController {
       return true;
     } catch (error) {
       if (markUnread && selectedAtStart && scope === this.currentScope()) this.sb.clearManualUnreadHold(threadId, scope);
-      this.options.onNotice?.(toRuntimeApiError(error, markUnread ? "标记为未读失败，请重试。" : "标记为已读失败，请重试。").message, true);
+      if (!isAbortError(error)) {
+        this.options.onNotice?.(toRuntimeApiError(error, markUnread ? "标记为未读失败，请重试。" : "标记为已读失败，请重试。").message, true);
+      }
       return false;
     } finally {
       this.sb.setThreadUnreadPending(threadId, false);
@@ -1237,14 +1267,14 @@ class SidebarRuntimeController {
       return false;
     }
     void this.loadSidebar({ cursor: null, fresh: true }).catch(failure => {
-      if (isCurrentAuth()) {
+      if (isCurrentAuth() && !isAbortError(failure)) {
         this.emitNotice(`名称已保存，列表刷新失败：${toRuntimeApiError(failure, "请稍后重试").message}`, true);
       }
     });
     if (this.getSelectedThreadId() === threadId) {
       const reloadPromise = typeof opts?.reloadSelectedThread === "function" ? opts.reloadSelectedThread() : this.options.onReloadSelectedThread?.("rename");
       void Promise.resolve(reloadPromise).catch(failure => {
-        if (isCurrentAuth()) {
+        if (isCurrentAuth() && !isAbortError(failure)) {
           this.emitNotice(`名称已保存，顶部标题刷新失败：${toRuntimeApiError(failure, "请稍后重试").message}`, true);
         }
       });

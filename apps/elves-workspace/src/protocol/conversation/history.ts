@@ -1158,13 +1158,17 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
       if (passiveReadPending) {
         if (mainPane?.state) mainPane.state.passiveReadPending = false;
         setPendingPassiveReadThreadId(null);
-        void markVisibleThreadRead(threadId).catch((error: any) => notice(error.message, true));
+        void markVisibleThreadRead(threadId).catch((error: any) => {
+          if (error?.name !== "AbortError") notice(error.message, true);
+        });
       } else if (
         latestPage &&
         sideThreadExpired(threadId) &&
         (currentThread?.hasUnreadTurn === true || getSidebar()?.unreadSideThreads?.some((item: any) => item.id === threadId))
       ) {
-        void markVisibleThreadRead(threadId).catch((error: any) => notice(error.message, true));
+        void markVisibleThreadRead(threadId).catch((error: any) => {
+          if (error?.name !== "AbortError") notice(error.message, true);
+        });
       }
     },
     async onMissingThread(threadId: any, error: any, extra: any = null) {
@@ -1173,13 +1177,15 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
         await extra.awaitHistory();
         if (!extra.isStillCurrent() || !isMissingThreadError(error, threadId)) return true;
       }
-      await clearMissingThreadSelection(threadId).catch((expiredError: any) => notice(expiredError.message, true));
+      await clearMissingThreadSelection(threadId).catch((expiredError: any) => {
+        if (expiredError?.name !== "AbortError") notice(expiredError.message, true);
+      });
       return true;
     },
     isRecoverySilent: () => Boolean(recoveryErrorSilenceDepth),
     onHistoryReadFailed(threadId: any, error: any, { itemsTurnId, initialized }: any) {
       if (!itemsTurnId && error?.code === 404) retireMissingEphemeralTranscript(threadId, error);
-      if (initialized) notice(error.message, true);
+      if (initialized && error?.name !== "AbortError") notice(error.message, true);
     },
     onReconcileThread(latest: any, prevThread: any, snap: any) {
       if (snap.runtimeChanged) preserveBackgroundTaskSnapshot(latest, prevThread);
@@ -1231,7 +1237,9 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
         if (!isActiveThread()) {
           if (mainPane?.state) mainPane.state.passiveReadPending = false;
           if (pendingPassiveReadThreadId === threadId) setPendingPassiveReadThreadId(null);
-          void markVisibleThreadRead(threadId, { opened: true }).catch((error: any) => notice(error.message, true));
+          void markVisibleThreadRead(threadId, { opened: true }).catch((error: any) => {
+            if (error?.name !== "AbortError") notice(error.message, true);
+          });
         }
       }
     },
@@ -1242,7 +1250,7 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
       sessionMenu?.updateContext?.();
       if (error?.code === 404) retireMissingEphemeralTranscript(threadId, error);
       if (initialSelection) {
-        if (!recoveryErrorSilenceDepth && (error?.code === 404 || !currentThreadDisplay())) {
+        if (!recoveryErrorSilenceDepth && error?.name !== "AbortError" && (error?.code === 404 || !currentThreadDisplay())) {
           notice(`会话设置读取失败，可点击刷新重试：${error.message}`, true);
         }
         return true;
@@ -1266,7 +1274,9 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
       ) {
         st.passiveReadPending = false;
         setPendingPassiveReadThreadId(null);
-        void markVisibleThreadRead(threadId).catch((error: any) => notice(error.message, true));
+        void markVisibleThreadRead(threadId).catch((error: any) => {
+          if (error?.name !== "AbortError") notice(error.message, true);
+        });
       }
     },
     onEventApplied(event: any, params: any, { nativeError, ingestResult, editHandoff }: any, pane: any) {
@@ -1360,7 +1370,9 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
               setPendingPassiveReadThreadId(id);
               if (pane.state) pane.state.passiveReadPending = true;
             }
-            void markVisibleThreadRead().catch((error: any) => notice(error.message, true));
+            void markVisibleThreadRead().catch((error: any) => {
+              if (error?.name !== "AbortError") notice(error.message, true);
+            });
           }
         }
       }
@@ -1415,7 +1427,9 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
           },
         });
         if (handoff?.needsFullSelect) {
-          void selectThread(id, { closeSidebar: false, force: true }).catch((error: any) => notice(error.message, true));
+          void selectThread(id, { closeSidebar: false, force: true }).catch((error: any) => {
+            if (error?.name !== "AbortError") notice(error.message, true);
+          });
           return { renderedSync: true };
         }
         if (handoff?.rendered) return { renderedSync: true };
@@ -1436,7 +1450,7 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
       scheduleReload();
     },
     onQueueReloadError: (error: any, prefix: any) => {
-      notice(prefix ? `${prefix}：${error.message}` : error.message, true);
+      if (error?.name !== "AbortError") notice(prefix ? `${prefix}：${error.message}` : error.message, true);
     },
     onReceiptSettled(receiptEvent: any, pane: any) {
       if (receiptEvent?.kind === "queue_completed" && pendingSteer?.threadId === pane.threadId && pendingSteer.messageId === receiptEvent.payload?.messageId) {
@@ -1496,7 +1510,9 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
         notice("其他端已回退该会话，你未提交的编辑内容已保留。", true);
       }
       if (eventThreadId) {
-        void selectThread(eventThreadId, { closeSidebar: false, force: true }).catch((error: any) => notice(error.message, true));
+        void selectThread(eventThreadId, { closeSidebar: false, force: true }).catch((error: any) => {
+          if (error?.name !== "AbortError") notice(error.message, true);
+        });
       }
       return true;
     },

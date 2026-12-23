@@ -46,6 +46,7 @@ export function setPendingSendRequest(value?: any): any {
   return (pendingSendRequest = value);
 }
 export function reportMutationError(error?: any, owner: any = null): any {
+  if (error?.name === "AbortError") return;
   if (error.pendingFeedback) {
     updateComposer();
     return;

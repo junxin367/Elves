@@ -1744,7 +1744,13 @@ async function checkOriginalReceipt(current?: any): Promise<any> {
   }
   const queueReadVersion: any = readMainSessionState().queueVersion;
   const onRefreshError = (error: any) => {
-    if (deviceId === session?.device.id && generation === getRecoveryGeneration() && operationScope === privateInputScope(session)) notice(error.message, true);
+    if (
+      deviceId === session?.device.id &&
+      generation === getRecoveryGeneration() &&
+      operationScope === privateInputScope(session) &&
+      error?.name !== "AbortError"
+    )
+      notice(error.message, true);
   };
   if (current.invalid || (current.deviceId && current.deviceId !== deviceId)) {
     notice("回执记录损坏或属于旧设备授权。请先检查原生会话，再人工解除锁定；不会自动重发。", true);
@@ -1934,9 +1940,14 @@ async function checkOriginalReceipt(current?: any): Promise<any> {
       } else {
         const subscribed: any = getSubscribedConversationPanes(current.payload.threadId, { includeMain: true });
         if (subscribed.length) {
-          for (const targetPane of subscribed) void reloadQueue(targetPane).catch((error: any) => notice(error.message, true));
+          for (const targetPane of subscribed)
+            void reloadQueue(targetPane).catch((error: any) => {
+              if (error?.name !== "AbortError") notice(error.message, true);
+            });
         } else if (readMainSessionState().selectedId === current.payload.threadId) {
-          void reloadQueue().catch((error: any) => notice(error.message, true));
+          void reloadQueue().catch((error: any) => {
+            if (error?.name !== "AbortError") notice(error.message, true);
+          });
         }
         notice(receipt.result?.message || "队列排序未完成，请重新核对顺序", true);
       }

@@ -424,7 +424,7 @@ export async function loadSidebar(cursor: any = null, { fresh = false, resourceP
           resourcePriority: request.resourcePriority,
         });
       } catch (error: any) {
-        if (generation !== foregroundReadGeneration || request.controller.signal.aborted) return;
+        if (generation !== foregroundReadGeneration || request.controller.signal.aborted || error?.name === "AbortError") return;
         if (request.again && deviceId === session?.device.id) continue;
         throw error;
       }
@@ -476,7 +476,10 @@ export async function loadSidebar(cursor: any = null, { fresh = false, resourceP
         ...(getSidebar().projects || []).flatMap((project: any) => project.threads || []),
       ].find((item: any) => item.id === readMainSessionState().selectedId);
       reconcileSelectedThread(selected);
-      if (selected?.hasUnreadTurn && !isActiveThread()) void markVisibleThreadRead().catch((error: any) => notice(error.message, true));
+      if (selected?.hasUnreadTurn && !isActiveThread())
+        void markVisibleThreadRead().catch((error: any) => {
+          if (error?.name !== "AbortError") notice(error.message, true);
+        });
       // 若本次侧栏读取期间服务端优先事项代次并发变化导致 recentPriorityClearableIds 被保守置空，
       // 先立即补拉一次；若高频并发执行会话导致立即重试仍不完整，按 [600, 1500, 3000]ms 有界退避重试，
       // 避免清除按钮消失或其余空闲会话的“移出分组”永久置灰。

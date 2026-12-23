@@ -2450,7 +2450,7 @@ test("priority-sort 12 项侧栏视图回归：方案 B 菜单结构、九态分
     ["t1", "t2", "t3"],
   );
 
-  // 4) 焦点保位与切离缓冲（无草稿 4s、有草稿 10s）+ 悬停/按压延后沉降 + 保护期锁定「移出分组」并在下沉后解锁
+  // 4) 焦点保位与切离缓冲（无草稿 4s、有草稿 10s）+ 悬停/按压延后沉降；排序保位期间已读空闲会话仍可直接「移出分组」
   store.getState().evaluatePriorityStatusOrder({
     baseIds: ["t1", "t2", "t3"],
     pendingById: new Map([
@@ -2461,19 +2461,30 @@ test("priority-sort 12 项侧栏视图回归：方案 B 菜单结构、九态分
     focusedThreadId: "t2",
   });
   clock.advance(60_000);
-  // 聚焦 t2 期间持续原地保位，且保护期集合含 t2，导致其从可清除名单中被拦截
+  // 聚焦 t2 期间排序持续原地保位，但已读空闲并加入 clearable 后可立即移出分组
   assert.deepEqual(store.getState().priorityStatusOrder?.order, ["t1", "t2", "t3"]);
   assert.ok("t2" in store.getState().priorityDemotionState.entries);
+  const protectedView = prepareRecentSidebarView({
+    groups: [],
+    recentThreads: allThreads.map(t =>
+      t.id === "t2" ? { ...t, status: "idle", unread: false, hasUnreadTurn: false, priority: { attentionState: "idle", active: false } } : t,
+    ),
+    recentPriorityIds: ["t1", "t2", "t3"],
+    orderedPriorityIds: store.getState().priorityStatusOrder?.order,
+    recentPriorityClearableIds: ["t2", "t3"],
+    showPinned: true,
+  });
+  assert.equal(protectedView.clearablePriorityIds.includes("t2"), true, "排序保护期内的已读空闲会话仍须进入可清除名单");
   const protectedMenu = buildThreadContextMenuItems({
     thread: allThreads[1],
     status: resolveSessionStatus({ id: "t2", status: "idle" }),
     platform: "desktop",
     inPrioritySection: true,
-    canRemoveFromPriority: false,
-    removeFromPriorityDisabledReason: "保护期内暂不可移出分组，下沉后可移出",
+    canRemoveFromPriority: true,
+    removeFromPriorityDisabledReason: "",
   });
   const removeItem = protectedMenu.find(item => item.id === "remove-from-priority");
-  assert.equal(removeItem?.disabled, true);
+  assert.equal(removeItem?.disabled, false);
   assert.equal(removeItem?.separatorBefore, true);
 
   // 鼠标悬停优先事项区期间切离 t2（有草稿享 10s 宽限），满 10s 仍受 hover 保护不跳行；移出指针后立即结算下沉
@@ -2495,7 +2506,7 @@ test("priority-sort 12 项侧栏视图回归：方案 B 菜单结构、九态分
   assert.ok("t2" in store.getState().priorityDemotionState.entries, "鼠标悬停优先事项区期间延后到期沉降");
   store.getState().setPriorityHovering(false, "mouse");
   evalAfterLeave();
-  assert.equal("t2" in store.getState().priorityDemotionState.entries, false, "鼠标移出优先事项区后立即结算下沉并解锁移出分组");
+  assert.equal("t2" in store.getState().priorityDemotionState.entries, false, "鼠标移出优先事项区后立即结算下沉");
 
   // 5) 隐私模式 localStorage 抛错（SecurityError）与配额满（QuotaExceededError）均不崩溃且保持内存演进
   const throwingStore = createSidebarStore({
@@ -4470,28 +4481,24 @@ test("LP-0741：优先事项按钮方向键展开、离线/未就绪菜单禁用
   unsupportedCtrl.dispose();
   store.getState().dispose();
 
-  // 3) 优先事项右键「移出分组」禁用口径与原因顺序（旧 list.js:1998-2016 & 06-sidebar:2136-2263）
+  // 3) 优先事项右键「移出分组」禁用口径与原因顺序（不再受排序保护期拦截）
   assert.equal(typeof shellModel.resolvePriorityRemoveState, "function", "须导出 resolvePriorityRemoveState");
-  assert.deepEqual(
-    shellModel.resolvePriorityRemoveState({ scope: "dev-1", online: false, readOnly: false, clearing: false, protectedPending: false, clearable: true }),
-    { disabled: true, disabledReason: "当前离线，暂不可移出分组" },
-  );
-  assert.deepEqual(
-    shellModel.resolvePriorityRemoveState({ scope: "dev-1", online: true, readOnly: false, clearing: true, protectedPending: false, clearable: true }),
-    { disabled: true, disabledReason: "正在移出优先事项" },
-  );
-  assert.deepEqual(
-    shellModel.resolvePriorityRemoveState({ scope: "dev-1", online: true, readOnly: false, clearing: false, protectedPending: true, clearable: false }),
-    { disabled: true, disabledReason: "保护期内暂不可移出分组，下沉后可移出" },
-  );
-  assert.deepEqual(
-    shellModel.resolvePriorityRemoveState({ scope: "dev-1", online: true, readOnly: false, clearing: false, protectedPending: false, clearable: false }),
-    { disabled: true, disabledReason: "仅空闲且已读的会话可移出分组" },
-  );
-  assert.deepEqual(
-    shellModel.resolvePriorityRemoveState({ scope: "dev-1", online: true, readOnly: false, clearing: false, protectedPending: false, clearable: true }),
-    { disabled: false, disabledReason: "" },
-  );
+  assert.deepEqual(shellModel.resolvePriorityRemoveState({ scope: "dev-1", online: false, readOnly: false, clearing: false, clearable: true }), {
+    disabled: true,
+    disabledReason: "当前离线，暂不可移出分组",
+  });
+  assert.deepEqual(shellModel.resolvePriorityRemoveState({ scope: "dev-1", online: true, readOnly: false, clearing: true, clearable: true }), {
+    disabled: true,
+    disabledReason: "正在移出优先事项",
+  });
+  assert.deepEqual(shellModel.resolvePriorityRemoveState({ scope: "dev-1", online: true, readOnly: false, clearing: false, clearable: false }), {
+    disabled: true,
+    disabledReason: "仅空闲且已读的会话可移出分组",
+  });
+  assert.deepEqual(shellModel.resolvePriorityRemoveState({ scope: "dev-1", online: true, readOnly: false, clearing: false, clearable: true }), {
+    disabled: false,
+    disabledReason: "",
+  });
 
   // 4) 校验 SidebarRecentView 绑定 ArrowDown/ArrowUp 展开菜单，且 WorkspaceSidebar 透传 ariaLabel 与 clearablePriorityIds 默认裁决
   const recentSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/SidebarRecentView.tsx"), "utf8");

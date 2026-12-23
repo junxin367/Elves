@@ -51,7 +51,8 @@ export function scheduleReload(emptyTurn: any = null): any {
           version === readMainSessionState().selectionVersion &&
           generation === foregroundReadGeneration &&
           scope === privateInputScope(session) &&
-          !threadDeleted(id)
+          !threadDeleted(id) &&
+          error?.name !== "AbortError"
         )
           notice(error.message, true);
       });
