@@ -234,18 +234,21 @@ function useSideSessionRuntime(params: {
     void reportSideRead({ opened: true });
   }, [hasUnread, isRunning, missingState.missing, paneOnline, reportSideRead, scrollAnchorRef, threadId, visible]);
 
+  const liveStatus = threadSlice?.status;
   const sideStateSync = useMemo(
     () =>
       buildSideTabStateSyncPayload({
         threadId,
         rawThread,
+        liveStatus,
+        isRunning,
         tabTitle: tab.title,
         paneOnline,
         missing: missingState.missing || missingState.checking,
         externalWriter,
         composerReady: !isReadOnly,
       }),
-    [externalWriter, isReadOnly, missingState.checking, missingState.missing, paneOnline, rawThread, tab.title, threadId],
+    [externalWriter, isReadOnly, isRunning, liveStatus, missingState.checking, missingState.missing, paneOnline, rawThread, tab.title, threadId],
   );
 
   useEffect(() => {
@@ -503,8 +506,8 @@ function useSideSessionProjections(params: {
   );
   const sideConfirmed = threadSlice?.windowMode === "detached" ? undefined : receiptOwner?.confirmedMessages;
   const items = useMemo(
-    () => projectSideTranscriptItems(threadSlice, sideConfirmed, { backend, threadId, cwd: threadCwd }),
-    [backend, sideConfirmed, threadCwd, threadId, threadSlice],
+    () => projectSideTranscriptItems(threadSlice, sideConfirmed, { backend, threadId, cwd: threadCwd, threadRunning: isRunning }),
+    [backend, isRunning, sideConfirmed, threadCwd, threadId, threadSlice],
   );
   const queuedMessages = useMemo(() => projectQueuedMessages(threadSlice?.queue.messages), [threadSlice?.queue.messages]);
   const { approvals, questions, elicitations, dockRequestOrder } = useMemo(

@@ -166,28 +166,57 @@ function stripMissingSideLiveFields(raw: Readonly<Record<string, unknown>> | und
 export function buildSideTabStateSyncPayload(params: {
   readonly threadId: string;
   readonly rawThread: Readonly<Record<string, unknown>> | undefined;
+  readonly liveStatus?: unknown;
+  readonly isRunning?: boolean;
   readonly tabTitle: string;
   readonly paneOnline: boolean;
   readonly missing: boolean;
   readonly externalWriter: boolean;
   readonly composerReady?: boolean;
 }): { readonly signature: string; readonly patch: Partial<ReaderSideSessionData> } {
-  const { threadId, rawThread, tabTitle, paneOnline, missing, externalWriter, composerReady = false } = params;
+  const { threadId, rawThread, liveStatus, isRunning, tabTitle, paneOnline, missing, externalWriter, composerReady = false } = params;
+  const closed = rawThread?.sideThreadClosed === true;
   const effectiveThread: Record<string, unknown> = missing ? stripMissingSideLiveFields(rawThread) : { ...(rawThread ?? {}), externalWriter };
+  if (!missing) {
+    if (liveStatus !== null && liveStatus !== undefined) {
+      effectiveThread.status = liveStatus;
+    } else if (isRunning === true && !closed && paneOnline) {
+      effectiveThread.status = { type: "active" };
+    }
+  }
   if (!missing && effectiveThread.hasUnreadTurn === true && (effectiveThread.displayStatus as { readonly state?: unknown } | null)?.state === "idle") {
     delete effectiveThread.displayStatus;
   }
   const rawStatus = effectiveThread.status as string | { readonly status?: string | { readonly type?: string }; readonly type?: string } | undefined;
   const nestedStatus = typeof rawStatus === "object" && rawStatus !== null ? (rawStatus.status ?? rawStatus) : rawStatus;
   const statusType = typeof nestedStatus === "string" ? nestedStatus : typeof nestedStatus === "object" && nestedStatus !== null ? nestedStatus.type : "";
+  const statusIndicatesActive = ["active", "inProgress", "running"].includes(String(statusType ?? ""));
+  const effectiveActive = paneOnline && !closed && !missing && (isRunning === true || (isRunning === undefined && statusIndicatesActive));
+  if (!missing && effectiveThread.priority && typeof effectiveThread.priority === "object") {
+    const prevPriority = effectiveThread.priority as Readonly<Record<string, unknown>>;
+    if (prevPriority.active !== effectiveActive || (effectiveActive && prevPriority.attentionState !== "active")) {
+      const { attentionState: _staleAttention, ...restPriority } = prevPriority;
+      effectiveThread.priority = {
+        ...restPriority,
+        status: effectiveThread.status,
+        active: effectiveActive,
+      };
+    }
+  } else if (!missing && effectiveActive) {
+    effectiveThread.running = true;
+  }
+  if (!missing && effectiveActive) {
+    delete effectiveThread.displayStatus;
+  }
   const attention = sessionAttentionState(effectiveThread);
   // 用户确认侧边完整同步审批、回复、后台任务等展示状态，不借正文未读表达待处理请求。（LP-0552 按 6072e9be6 恢复）
   const displayStatus = sessionStatusPresentation(effectiveThread);
-  const unread = !missing && (typeof effectiveThread.hasUnreadTurn === "boolean" ? effectiveThread.hasUnreadTurn : attention === "unread");
-  const title = readNonEmptyString(rawThread?.title) ?? tabTitle;
-  const closed = rawThread?.sideThreadClosed === true;
   // 用户要求侧边标签显示真实执行状态：沿用原生状态及等待判断，不把发送中、排队或待确认占位当成执行中。（LP-0552 按 6072e9be6 恢复）
-  const running = paneOnline && !closed && !missing && ["active", "inProgress", "running"].includes(String(statusType ?? "")) && attention !== "waiting";
+  const running = effectiveActive && attention !== "waiting";
+  const rawUnread = !missing && (typeof effectiveThread.hasUnreadTurn === "boolean" ? effectiveThread.hasUnreadTurn : attention === "unread");
+  // 执行中与未读蓝点严格互斥：活跃执行期间绝不把旧快照残留未读同步为侧边标签/相关会话蓝点。
+  const unread = !running && rawUnread;
+  const title = readNonEmptyString(rawThread?.title) ?? tabTitle;
   const scheduledRev = rawThread?.scheduledMessageRevision;
   const scheduled =
     !missing && typeof scheduledRev === "number" && Number.isSafeInteger(scheduledRev)

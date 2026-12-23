@@ -5452,6 +5452,28 @@ describe("LPK-side-runtime-01: 侧边运行时稳定性、排队隔离、审批�
     assert.equal(closedState.patch.closed, true);
     assert.notEqual(closedState.signature, renamedState.signature, "确认关闭变化必须使去重签名变化");
 
+    const passiveWakeupSideState = sideMod.buildSideTabStateSyncPayload({
+      threadId: "s-passive",
+      rawThread: {
+        id: "s-passive",
+        title: "侧边被动唤醒",
+        status: { type: "idle" },
+        hasUnreadTurn: true,
+        priority: { status: { type: "idle" }, active: false, attentionState: "unread" },
+        displayStatus: { state: "unread", label: "未读" },
+      },
+      liveStatus: { type: "active" },
+      isRunning: true,
+      tabTitle: "侧边被动唤醒",
+      paneOnline: true,
+      missing: false,
+      externalWriter: false,
+    });
+    assert.equal(passiveWakeupSideState.patch.running, true, "实时 liveStatus=active 时侧边标签必须同步为 running=true");
+    assert.equal(passiveWakeupSideState.patch.unread, false, "执行中侧边标签不得同时残留未读蓝点");
+    assert.equal(passiveWakeupSideState.patch.hasUnreadTurn, false);
+    assert.equal(passiveWakeupSideState.patch.displayStatus?.state, "active", "执行中侧边展示态必须切换为 active 而非 unread");
+
     // 3) missing_error 占位 + “重新检查”（含离线保护与失败保护）
     const subPane = createConversationPaneIdentity({ paneId: "sub-m", paneKind: "subagent", threadId: "sa-missing" });
     const sidePane = createConversationPaneIdentity({ paneId: "side-m", paneKind: "side", threadId: "side-missing" });

@@ -1018,7 +1018,7 @@ impl Antigravity {
                     "ephemeral": side.ephemeral,
                     "parentThreadId": side.parent_id,
                     "running": active,
-                    "hasUnreadTurn": c.unread,
+                    "hasUnreadTurn": c.unread && !active,
                     "externalWriter": external_writer,
                     "backgroundTaskItems": bg_items,
                     "status": status,
@@ -1069,9 +1069,11 @@ impl Antigravity {
             if c.deleted || side.closed {
                 continue;
             }
+            let active = c.active();
+            let effective_unread = c.unread && !active;
             side_ids.push(json!(c.id));
             side_parents.insert(c.id.clone(), json!(side.parent_id));
-            if c.unread {
+            if effective_unread {
                 unread_sides.push(json!({
                     "id": c.id,
                     "parentThreadId": side.parent_id,
@@ -1084,7 +1086,6 @@ impl Antigravity {
             let waiting_approval = flags.iter().any(|f| *f == "waitingOnApproval");
             let waiting_reply = flags.iter().any(|f| *f == "waitingOnUserInput");
             let waiting_unknown = has_waiting && !waiting_approval && !waiting_reply;
-            let active = c.active();
             // 冷侧边会话正文未加载时优先复用已建索引的持久化摘要；旧存档未建索引（None）时按需计算防止丢红三角。
             let outcome = if let Some(turns) = c.turns.loaded_arc() {
                 crate::service_history::latest_turn_outcome(&turns, active)
@@ -1131,7 +1132,7 @@ impl Antigravity {
             if error {
                 entry["error"] = json!(true);
             }
-            if c.unread {
+            if effective_unread {
                 entry["unread"] = json!(true);
             }
             if active_queue {
@@ -1407,7 +1408,7 @@ impl Antigravity {
             }),
             remote_queue: AntigravityQueue::default(),
             active_turn_id: None,
-            passive_wakeup: PassiveWakeupState::new_without_transcript(),
+            passive_wakeup: PassiveWakeupState::from_forked_parent(&parent),
             compaction: json!({ "state": "idle" }),
             compaction_model_restore: None,
             superseded_native_ids: Vec::new(),

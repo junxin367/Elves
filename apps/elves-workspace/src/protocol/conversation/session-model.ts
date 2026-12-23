@@ -1277,14 +1277,29 @@ export function reconcileThreadReadSnapshot(
     latest.status = notifiedStatus;
     const rawNotified: any = typeof notifiedStatus === "object" && notifiedStatus.status ? notifiedStatus.status : notifiedStatus;
     const notifiedType: any = typeof rawNotified === "string" ? rawNotified : rawNotified?.type;
+    const isNotifiedActive =
+      (typeof notifiedPassiveTurnId === "string" && Boolean(notifiedPassiveTurnId)) ||
+      (typeof notifiedType === "string" && ["active", "inProgress", "running"].includes(notifiedType));
     if (notifiedPassiveTurnId !== undefined) {
       latest.passiveActiveTurnId = notifiedPassiveTurnId;
       latest.passiveStartedAtMs = notifiedPassiveStartedAtMs;
+    } else if (typeof notifiedType === "string" && ["idle", "completed", "failed", "interrupted"].includes(notifiedType)) {
+      latest.passiveActiveTurnId = null;
+      latest.passiveStartedAtMs = null;
     }
     if (
-      (typeof notifiedPassiveTurnId === "string" && notifiedPassiveTurnId) ||
-      (typeof notifiedType === "string" && ["active", "inProgress", "running"].includes(notifiedType))
+      typeof notifiedType === "string" &&
+      ["active", "inProgress", "running", "idle", "completed", "failed", "interrupted", "waiting", "pending"].includes(notifiedType)
     ) {
+      const prevPriority = latest.priority && typeof latest.priority === "object" ? latest.priority : {};
+      const { attentionState: _staleAttention, ...restPriority } = prevPriority;
+      latest.priority = {
+        ...restPriority,
+        status: notifiedStatus,
+        active: isNotifiedActive,
+      };
+    }
+    if (isNotifiedActive) {
       // 在途 /api/read/thread 返回的空闲旧快照不得复活被动唤醒或新轮次已撤下的编辑入口。
       latest.messageEditReady = false;
       latest.editableMessage = null;
@@ -1347,6 +1362,13 @@ export function reconcileThreadReadSnapshot(
     }
     if (readMarkChanged && prevThread.hasUnreadTurn === false) {
       latest.hasUnreadTurn = false;
+      if (latest.unread === true) {
+        latest.unread = false;
+      }
+      if (latest.priority && typeof latest.priority === "object" && latest.priority.attentionState === "unread") {
+        const { attentionState: _staleUnread, ...restPriority } = latest.priority;
+        latest.priority = restPriority;
+      }
     }
   }
   return latest;

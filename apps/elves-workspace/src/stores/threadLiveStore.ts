@@ -206,6 +206,7 @@ export interface ThreadLiveSlice {
   readonly detachedTouchRevision: number;
   // 按 6072e9be6 恢复（LP-0199）：旧位置 assets/harness/features/conversation/session-reader.js:2367
   readonly tokenUsageVersion: number;
+  readonly readMarkVersion: number;
   readonly revisions: ThreadLiveRevisions;
 }
 
@@ -281,6 +282,7 @@ export interface IngestThreadMetaInput extends Partial<ThreadRecordLike> {
   readonly syncState?: ThreadSyncState;
   readonly updatedAt?: number;
   readonly bumpTokenUsageVersion?: boolean;
+  readonly bumpReadMarkVersion?: boolean;
   /** 按 6072e9be6 恢复（LP-0292）：透传给 reconcileThreadReadSnapshot 第 3 参数（runtimeChanged / notifiedStatus / notifiedPassiveTurnId 等） */
   readonly reconcileOptions?: Readonly<Record<string, unknown>>;
 }
@@ -576,6 +578,7 @@ function createInitialThreadSlice(threadId: string, nowMs: number): ThreadLiveSl
     detachedTouchEpoch: null,
     detachedTouchRevision: 0,
     tokenUsageVersion: 0,
+    readMarkVersion: 0,
     revisions,
   };
 }
@@ -941,6 +944,7 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
         syncState: incomingSyncState,
         updatedAt: incomingUpdatedAt,
         bumpTokenUsageVersion,
+        bumpReadMarkVersion,
         reconcileOptions,
         ...rawThreadPatch
       } = patch;
@@ -980,13 +984,15 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
       const nextCompaction = incomingCompaction !== undefined ? incomingCompaction : base.compaction;
       const nextSyncState = incomingSyncState ?? base.syncState;
       const nextTokenUsageVersion = bumpTokenUsageVersion === true ? base.tokenUsageVersion + 1 : base.tokenUsageVersion;
+      const nextReadMarkVersion = bumpReadMarkVersion === true ? base.readMarkVersion + 1 : base.readMarkVersion;
 
       const sliceFieldChanged =
         threadChanged ||
         nextExternalWriter !== base.externalWriter ||
         !compactionEqual(base.compaction, nextCompaction) ||
         nextSyncState !== base.syncState ||
-        nextTokenUsageVersion !== base.tokenUsageVersion;
+        nextTokenUsageVersion !== base.tokenUsageVersion ||
+        nextReadMarkVersion !== base.readMarkVersion;
 
       if (existing && !sliceFieldChanged) {
         markLru(threadId);
@@ -1004,6 +1010,7 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
         // 严格只递增 metaRev，保持 turns / queue / status 引用与 turnsRev / queueRev / statusRev 不变
         metaRev: nextMetaRev,
         tokenUsageVersion: nextTokenUsageVersion,
+        readMarkVersion: nextReadMarkVersion,
         revisions: buildRevisions(base.turnsRev, nextMetaRev, base.queueRev, base.statusRev),
       };
       markLru(threadId);

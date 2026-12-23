@@ -51,6 +51,7 @@ import { type SidebarStoreHook, type UnreadBadgeSnapshotInput, useSidebarStore }
 import { type StreamPacerExternalStore, bindHostStreamPacer, clearProtocolStreamPacerForThread, streamPacerExternalStore } from "../../stores/streamPacerStore";
 import {
   type AnchoredCompactionEntry,
+  type IngestThreadMetaInput,
   type ThreadLiveStoreHook,
   type ThreadQueueEdit,
   type ThreadQueueMessage,
@@ -136,7 +137,12 @@ export interface WorkspaceEventsBridgeOptions {
   readonly isFollowingMessages?: (threadId: string) => boolean;
   readonly isDocumentHidden?: () => boolean;
   readonly onMarkVisibleThreadRead?: (threadId: string) => void;
-  readonly onSideThreadUnreadChanged?: (threadId: string, unread: boolean, reason: "turn-completed" | "read-state" | "status") => void;
+  readonly onSideThreadUnreadChanged?: (
+    threadId: string,
+    unread: boolean,
+    reason: "turn-completed" | "read-state" | "status",
+    extra?: { readonly running?: boolean },
+  ) => void;
   // 按 6072e9be6 恢复（LP-0315）：旧位置 assets/harness/features/conversation/history.js:1047-1050 & session-reader.js:2366；
   // 收到 thread/tokenUsage/updated 后先即时刷新上下文环再执行后续 composer 更新，确保下游异常不阻断用量环刷新。
   readonly onContextUsageUpdated?: (threadId: string, tokenUsage: unknown) => void;
@@ -1436,7 +1442,7 @@ class WorkspaceEventsBridgeImpl {
     const patchSummary = (updater: (item: SidebarThreadSummary) => SidebarThreadSummary | null) => {
       if (patchSidebarSummary(this.sessionStore, this.sidebarStore, targetThreadId, updater)) addTouched(touched, "session", "sidebar");
     };
-    const patchMeta = (patch: Partial<ThreadRecordLike>) => {
+    const patchMeta = (patch: IngestThreadMetaInput) => {
       if (this.threadLiveStore.getState().ingestThreadMeta(targetThreadId, { ...patch, updatedAt: this.now() })) touched.add("threadLive");
     };
     if (method === "remote/sidebarChanged" && params.reason === "unread") {
@@ -1457,7 +1463,16 @@ class WorkspaceEventsBridgeImpl {
       if (Object.hasOwn(readState, "firstUnread")) {
         const unread = readState.firstUnread != null;
         // 按 6072e9be6 恢复（LP-0024 / LP-0035）：其他端已读事件同步更新 liveStore 与外层侧边标签，并同步收敛旧 priority.attentionState。
-        patchMeta({ hasUnreadTurn: unread });
+        const livePriority = asRecord(this.threadLiveStore.getState().byThreadId[targetThreadId]?.thread?.priority);
+        const nextLivePriority =
+          !unread && livePriority.attentionState === "unread"
+            ? { ...livePriority, attentionState: livePriority.active === true ? "active" : "idle" }
+            : undefined;
+        patchMeta({
+          hasUnreadTurn: unread,
+          bumpReadMarkVersion: true,
+          ...(nextLivePriority ? { priority: nextLivePriority } : {}),
+        });
         patchSummary(item => {
           const extended = item as SidebarThreadSummary & { readonly priority?: Readonly<Record<string, unknown>> | null };
           const prevPriority = extended.priority && typeof extended.priority === "object" ? extended.priority : null;
@@ -1556,42 +1571,67 @@ class WorkspaceEventsBridgeImpl {
     } else if (method === "thread/status/changed") {
       const currentSlice = this.threadLiveStore.getState().byThreadId[targetThreadId];
       const isDetached = currentSlice?.windowMode === "detached";
-      const unread =
-        IDLE_SETTLED_STATUS_SET.has(ctx.statusType) &&
-        params.passiveSettled === true &&
-        (isDetached ||
-          !this.isVisibleThread(targetThreadId, ctx.selectedId) ||
-          !(this.options.isFollowingMessages?.(targetThreadId) ?? true) ||
-          this.isHidden());
-      if (this.threadLiveStore.getState().ingestStatus(targetThreadId, { status: (params.status ?? null) as ThreadStatusValue, updatedAt: this.now() }))
-        touched.add("threadLive");
-      // 按 6072e9be6 恢复（LP-0292）：旧位置 assets/harness/features/conversation/session-reader.js:2327-2333
-      // 同步被动唤醒 passiveActiveTurnId / passiveStartedAtMs 到 liveStore，并在进入活跃/被动唤醒期撤下历史编辑入口。
+      const isVisible = this.isVisibleThread(targetThreadId, ctx.selectedId);
+      const becomingIdle = IDLE_SETTLED_STATUS_SET.has(ctx.statusType);
+      const passiveSettled = becomingIdle && params.passiveSettled === true;
+      const unread = passiveSettled && (isDetached || !isVisible || !(this.options.isFollowingMessages?.(targetThreadId) ?? true) || this.isHidden());
+      const nextStatus = (params.status ?? null) as ThreadStatusValue;
+      if (this.threadLiveStore.getState().ingestStatus(targetThreadId, { status: nextStatus, updatedAt: this.now() })) touched.add("threadLive");
+      // 对齐基线 live-ingest.ts:547-576：统一将 status / priority / passiveActiveTurnId / backgroundTaskItems 同步到 slice.thread，
+      // 消除 slice.status 与 slice.thread 状态分裂导致侧边标签/菜单与输入区停止按钮出现互斥冲突。
       const hasPassiveField = Object.hasOwn(params, "passiveActiveTurnId");
       const passiveActiveTurnId = hasPassiveField
         ? typeof params.passiveActiveTurnId === "string" && params.passiveActiveTurnId
           ? params.passiveActiveTurnId
           : null
-        : undefined;
+        : becomingIdle
+          ? null
+          : undefined;
       const passiveStartedAtMs = hasPassiveField
         ? typeof params.passiveStartedAtMs === "number" && Number.isFinite(params.passiveStartedAtMs)
           ? params.passiveStartedAtMs
           : null
-        : undefined;
-      const enteringActive = ACTIVE_STATUS_SET.has(ctx.statusType) || Boolean(passiveActiveTurnId);
-      if (hasPassiveField || enteringActive) {
+        : becomingIdle
+          ? null
+          : undefined;
+      const isActiveStatus = ACTIVE_STATUS_SET.has(ctx.statusType);
+      const enteringActive = isActiveStatus || Boolean(passiveActiveTurnId);
+      const validSidebarStatus = VALID_SIDEBAR_STATUS_TYPES.has(ctx.statusType);
+      if (currentSlice?.thread || hasPassiveField || enteringActive || Array.isArray(params.backgroundTaskItems) || passiveSettled) {
+        const prevThreadPriority = asRecord(currentSlice?.thread?.priority);
+        const { attentionState: _staleThreadAttention, ...restThreadPriority } = prevThreadPriority;
         patchMeta({
-          ...(hasPassiveField ? { passiveActiveTurnId, passiveStartedAtMs } : {}),
+          status: nextStatus,
+          ...(passiveActiveTurnId !== undefined ? { passiveActiveTurnId, passiveStartedAtMs } : {}),
           ...(enteringActive ? { messageEditReady: false, editableMessage: null } : {}),
+          ...(Array.isArray(params.backgroundTaskItems)
+            ? {
+                backgroundTaskItems: params.backgroundTaskItems,
+                ...(params.backgroundTaskItems.length === 0 ? { backgroundTasks: null } : {}),
+              }
+            : {}),
+          ...(validSidebarStatus
+            ? {
+                priority: {
+                  ...restThreadPriority,
+                  status: params.status,
+                  active: isActiveStatus,
+                },
+              }
+            : {}),
+          ...(passiveSettled
+            ? {
+                hasUnreadTurn: unread,
+                bumpReadMarkVersion: true,
+                ...(!isVisible ? { syncState: "stale" as const } : {}),
+              }
+            : {}),
         });
       }
-      if (Array.isArray(params.backgroundTaskItems)) {
-        patchMeta({
-          backgroundTaskItems: params.backgroundTaskItems,
-          ...(params.backgroundTaskItems.length === 0 ? { backgroundTasks: null } : {}),
-        });
+      if (enteringActive) {
+        this.options.onSideThreadUnreadChanged?.(targetThreadId, false, "status", { running: true });
       }
-      if (IDLE_SETTLED_STATUS_SET.has(ctx.statusType)) {
+      if (becomingIdle) {
         const authEpoch = this.options.transport?.getAuthEpoch?.();
         const threadTargetKey = buildReceiptTargetKey({ threadId: targetThreadId });
         for (const ownerKey of this.resolveOwners(targetThreadId)) {
@@ -1599,19 +1639,19 @@ class WorkspaceEventsBridgeImpl {
           this.receiptStore.getState().setActivity(ownerKey, { stopping: false, activeTurnId: null }, authEpoch, threadTargetKey);
         }
         touched.add("receipt");
-        if (params.passiveSettled === true) {
-          patchMeta({ hasUnreadTurn: unread });
+        if (passiveSettled) {
           // 按 6072e9be6 恢复（LP-0292）：未初始化历史时收到 passiveSettled，登记 pendingPassiveReadThreadId 待历史就绪后补交已读。
           if (!currentSlice || currentSlice.turns.length === 0) {
             setPendingPassiveReadThreadId(targetThreadId);
           }
-          this.options.onSideThreadUnreadChanged?.(targetThreadId, unread, "status");
+          if (!unread && !isDetached) this.options.onMarkVisibleThreadRead?.(targetThreadId);
+          this.options.onSideThreadUnreadChanged?.(targetThreadId, unread, "status", { running: false });
         }
       }
       // 按 6072e9be6 恢复（LP-0239）：旧位置 assets/harness/features/sidebar/list-state.js:508-538（applySidebarThreadStatus）
       // 去掉旧 priority.attentionState，由 shellModel::resolveSessionStatus 结合 status.activeFlags、requests、active、lastTurnOutcome 重新投影，
       // 保护 Codex waitingOnApproval/waitingOnUserInput 不被硬写成 active，并允许 AGY 被动唤醒隐藏红三角、回 idle 按 lastTurnOutcome 恢复错误态。
-      if (VALID_SIDEBAR_STATUS_TYPES.has(ctx.statusType)) {
+      if (validSidebarStatus) {
         const isActive = ACTIVE_STATUS_SET.has(ctx.statusType);
         patchSummary(item => {
           const extended = item as SidebarThreadSummary & { readonly priority?: Readonly<Record<string, unknown>> | null };
@@ -1893,21 +1933,51 @@ class WorkspaceEventsBridgeImpl {
     }
     // 按 6072e9be6 恢复（LP-0024 / LP-0112 & UI-023 / live-ingest.js:647-662）：
     // turn/started 与 turn/completed 同步清空残留 passiveActiveTurnId，防止 AGY 被动唤醒标记在轮次结束后悬留。
+    const currentSlice = this.threadLiveStore.getState().byThreadId[targetThreadId];
     const isVisible = this.isVisibleThread(targetThreadId, ctx.selectedId);
-    const isDetached = this.threadLiveStore.getState().byThreadId[targetThreadId]?.windowMode === "detached";
+    const isDetached = currentSlice?.windowMode === "detached";
     const unread = !started && (isDetached || !isVisible || !(this.options.isFollowingMessages?.(targetThreadId) ?? true) || this.isHidden());
+    const prevThreadPriority = asRecord(currentSlice?.thread?.priority);
     if (started) {
+      const activeStatus: ThreadStatusValue = { type: "active" };
       this.threadLiveStore.getState().ingestThreadMeta(targetThreadId, {
+        status: activeStatus,
+        hasUnreadTurn: false,
+        bumpReadMarkVersion: true,
         passiveActiveTurnId: null,
         passiveStartedAtMs: null,
+        messageEditReady: false,
+        editableMessage: null,
+        priority: {
+          ...prevThreadPriority,
+          status: activeStatus,
+          active: true,
+          attentionState: "active",
+        },
         updatedAt: this.now(),
       });
       touched.add("threadLive");
     } else {
+      const outcome = normalizeTurnOutcome({
+        ...turnObj,
+        id: turnId,
+        status: nextStatus,
+        ...(typeof params.completedAtMs === "number" ? { completedAtMs: params.completedAtMs } : {}),
+      }) as { readonly status?: string; readonly kind?: string };
+      const failed = outcome?.status === "failed" || (typeof outcome?.kind === "string" && ["failed", "rateLimit"].includes(outcome.kind));
       this.threadLiveStore.getState().ingestThreadMeta(targetThreadId, {
+        status: nextStatus,
         hasUnreadTurn: unread,
+        bumpReadMarkVersion: true,
         passiveActiveTurnId: null,
         passiveStartedAtMs: null,
+        lastTurnOutcome: outcome,
+        priority: {
+          ...prevThreadPriority,
+          status: nextStatus,
+          active: false,
+          attentionState: failed ? "error" : unread ? "unread" : "idle",
+        },
         updatedAt: this.now(),
       });
       touched.add("threadLive");
@@ -1918,6 +1988,7 @@ class WorkspaceEventsBridgeImpl {
     this.options.onLiveTurnActivity?.(targetThreadId);
     if (started) {
       this.applySidebarStartedProjection(targetThreadId, { ...turnObj, id: turnId, status: turnObj.status ?? { type: "active" } }, touched);
+      this.options.onSideThreadUnreadChanged?.(targetThreadId, false, "status", { running: true });
     } else {
       this.applySidebarOutcomeProjection(
         targetThreadId,
@@ -1930,10 +2001,8 @@ class WorkspaceEventsBridgeImpl {
         unread,
         touched,
       );
-    }
-    if (!started) {
       if (!unread && !isDetached) this.options.onMarkVisibleThreadRead?.(targetThreadId);
-      this.options.onSideThreadUnreadChanged?.(targetThreadId, unread, "turn-completed");
+      this.options.onSideThreadUnreadChanged?.(targetThreadId, unread, "turn-completed", { running: false });
     }
     return;
   }

@@ -3137,7 +3137,7 @@ impl Antigravity {
             side: None,
             remote_queue: AntigravityQueue::default(),
             active_turn_id: None,
-            passive_wakeup: PassiveWakeupState::new_without_transcript(),
+            passive_wakeup: PassiveWakeupState::from_forked_parent(c),
             compaction: json!({ "state": "idle" }),
             compaction_model_restore: None,
             superseded_native_ids: Vec::new(),

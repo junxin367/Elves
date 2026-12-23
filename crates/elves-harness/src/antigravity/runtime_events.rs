@@ -106,6 +106,9 @@ pub(super) fn enter_passive_active_wave(
     if let Some(turn) = turn_idx.and_then(|idx| c.turns.get_mut(idx)) {
         crate::generation_metrics::update_turn(turn, |timing| timing.invalidate());
     }
+    // 进入被动续跑活跃态时与 start_turn 对齐清除旧未读位（收敛回 idle 时由 settle_passive_active 重新置位），
+    // 确保后端详情与侧边列表绝不在活跃执行期间同时暴露未读蓝点。
+    c.unread = false;
     c.passive_wakeup.on_enter_passive_wave();
     c.passive_wakeup.turn_id = Some(tid_str.to_owned());
     c.passive_wakeup.started_at_ms = Some(now);
@@ -814,14 +817,21 @@ impl Antigravity {
             else {
                 return;
             };
+            // WSL2 跨 9P（\\wsl.localhost）在高负载并发执行时 JSONL 异步刷盘与元数据可见常滞后数百毫秒至 2 秒；
+            // 采用有界递增退避捕获本轮落盘的新 IdleYielded，避免过早放弃导致后续被动唤醒丢失基线退化为 60 秒看门狗。
             #[cfg(not(test))]
-            const RETRY_DELAY: Duration = Duration::from_millis(180);
+            const RETRY_DELAYS: &[Duration] = &[
+                Duration::from_millis(180),
+                Duration::from_millis(360),
+                Duration::from_millis(720),
+                Duration::from_millis(1400),
+            ];
             #[cfg(test)]
-            const RETRY_DELAY: Duration = Duration::from_millis(20);
+            const RETRY_DELAYS: &[Duration] = &[Duration::from_millis(20)];
             let mut captured = None;
-            for attempt in 0..2 {
-                if attempt > 0 {
-                    tokio::time::sleep(RETRY_DELAY).await;
+            for attempt in 0..=RETRY_DELAYS.len() {
+                if let Some(delay) = attempt.checked_sub(1).and_then(|idx| RETRY_DELAYS.get(idx)) {
+                    tokio::time::sleep(*delay).await;
                 }
                 if service.current_passive_settle_gen(&tid) != expected_settle_gen {
                     return;
@@ -837,13 +847,14 @@ impl Antigravity {
                         captured = Some(snap);
                         break;
                     }
-                    // 磁盘尚未将刚结束轮次的新 DONE 刷盘（仍停留在旧轮 DONE），短等一次重试；仍未推进则保持 dirty_since_sync。
+                    // 磁盘尚未将刚结束轮次的新 DONE 刷盘（仍停留在旧轮 DONE），在退避预算内继续重试；仍未推进则保持 dirty_since_sync。
                     continue;
                 }
-                if snap.state != local_store::TranscriptTailState::ActiveOrPending
-                    && !(allow_initial_capture
-                        && snap.state == local_store::TranscriptTailState::Unknown)
-                {
+                if !matches!(
+                    snap.state,
+                    local_store::TranscriptTailState::ActiveOrPending
+                        | local_store::TranscriptTailState::Unknown
+                ) {
                     break;
                 }
             }
@@ -886,6 +897,33 @@ impl Antigravity {
         PASSIVE_WATCHDOG_IDLE_TIMEOUT
     }
 
+    async fn try_settle_passive_on_advanced_tail(&self, tid: &str, settle_gen: u64) -> bool {
+        if self
+            .requests
+            .lock()
+            .await
+            .get(tid)
+            .is_some_and(|m| !m.is_empty())
+        {
+            return false;
+        }
+        let has_running_tool = self
+            .saved
+            .read_snapshot()
+            .conversations
+            .get(tid)
+            .is_some_and(Conversation::has_active_passive_tool);
+        if has_running_tool {
+            return false;
+        }
+        let Some(cursor) = self.probe_advanced_idle_tail(tid).await else {
+            return false;
+        };
+        self.settle_passive_active(tid, Some(settle_gen), false, Some(cursor), false)
+            .await;
+        true
+    }
+
     pub(super) fn spawn_passive_settle(
         &self,
         thread_id: &str,
@@ -906,33 +944,9 @@ impl Antigravity {
                             return;
                         }
                         if service
-                            .requests
-                            .lock()
+                            .try_settle_passive_on_advanced_tail(&tid, settle_gen)
                             .await
-                            .get(&tid)
-                            .is_some_and(|m| !m.is_empty())
                         {
-                            continue;
-                        }
-                        let has_running_tool = service
-                            .saved
-                            .read_snapshot()
-                            .conversations
-                            .get(&tid)
-                            .is_some_and(Conversation::has_active_passive_tool);
-                        if has_running_tool {
-                            continue;
-                        }
-                        if let Some(cursor) = service.probe_advanced_idle_tail(&tid).await {
-                            service
-                                .settle_passive_active(
-                                    &tid,
-                                    Some(settle_gen),
-                                    false,
-                                    Some(cursor),
-                                    false,
-                                )
-                                .await;
                             return;
                         }
                     }
@@ -952,11 +966,31 @@ impl Antigravity {
                         .await;
                 }
                 PassiveSettleMode::ActivityWatchdog => {
+                    // 当迟到尾帧在 usage_update 之后到达（或共享宿主高负载下屏障超时后尾帧补达）且后续无新 usage_update 时，
+                    // 若静默满一轮防抖窗且原生转录尾行已严格推进至新的 PLANNER_RESPONSE(DONE, tool_calls=[])，
+                    // 立即按 Fail-Closed 推进证据提前收敛，避免已完成的回复白等 60 秒看门狗；未满足推进证据则补足剩余看门狗时长。
+                    let early_probe_delay =
+                        PASSIVE_USAGE_SETTLE_DELAY + PASSIVE_USAGE_RECHECK_DELAY;
+                    let remaining_wait = if watchdog_timeout > early_probe_delay {
+                        tokio::time::sleep(early_probe_delay).await;
+                        if !service.passive_settle_gen_matches(&tid, settle_gen) {
+                            return;
+                        }
+                        if service
+                            .try_settle_passive_on_advanced_tail(&tid, settle_gen)
+                            .await
+                        {
+                            return;
+                        }
+                        watchdog_timeout.saturating_sub(early_probe_delay)
+                    } else {
+                        watchdog_timeout
+                    };
                     service
                         .run_passive_watchdog_loop(
                             &tid,
                             settle_gen,
-                            watchdog_timeout,
+                            remaining_wait,
                             watchdog_timeout,
                         )
                         .await;

@@ -1313,3 +1313,107 @@ async fn passive_wakeup_round6_regressions_stale_tail_capture_old_error_disconne
         "存在挂起审批/表单时切换 bypassPermissions 绝不得关闭承载该请求的存活 ACP 连接"
     );
 }
+
+#[tokio::test]
+async fn passive_wakeup_fork_baseline_unread_exclusivity_and_early_settled_watchdog() {
+    let (dir, ag, _auth, _rt) = audit_fixture("", false, true).await;
+    let tid = AUDIT_THREAD_ID;
+    let logs_dir = bind_gemini_logs_dir(&ag, dir.path().join("gemini-early-settle"), "audit");
+    let transcript_path = logs_dir.join("transcript.jsonl");
+
+    // 1) session/fork 派生基线：非空父会话分叉出的侧边/分支会话不得误置 confirmed_no_transcript_on_disk=true，
+    //    仅完全空白且已确认无磁盘转录的父会话才继承无转录标记。
+    {
+        let empty_parent = Conversation {
+            passive_wakeup: PassiveWakeupState::new_without_transcript(),
+            ..Conversation::default()
+        };
+        assert!(
+            PassiveWakeupState::from_forked_parent(&empty_parent).confirmed_no_transcript_on_disk
+        );
+        let non_empty_parent = Conversation {
+            turns: vec![completed_turn_with_items("t-parent", json!([]))].into(),
+            passive_wakeup: PassiveWakeupState::new_without_transcript(),
+            ..Conversation::default()
+        };
+        assert!(
+            !PassiveWakeupState::from_forked_parent(&non_empty_parent)
+                .confirmed_no_transcript_on_disk,
+            "从已有轮次的父会话分叉时不得误置 confirmed_no_transcript_on_disk=true"
+        );
+    }
+
+    // 2) 建立旧轮已同步基线（step_index=2 DONE）并置 unread=true（模拟上一轮刚结束）。
+    std::fs::write(
+        &transcript_path,
+        r#"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"上一轮完成"}"#,
+    )
+    .unwrap();
+    let base_snap = local_store::read_local_transcript_tail_snapshot(
+        &dir.path().join("gemini-early-settle"),
+        "audit",
+    );
+    seed_completed_passive_turn(
+        &ag,
+        tid,
+        completed_turn_with_items(
+            "agy-turn-settled",
+            json!([
+                { "id": "u1", "type": "userMessage", "content": [{ "type": "text", "text": "测试" }] },
+                { "id": "agy-msg-1", "type": "agentMessage", "status": "completed", "text": "已完成正文" }
+            ]),
+        ),
+    )
+    .await;
+    {
+        let mut saved = ag.saved.lock().await;
+        let c = saved.conversations.get_mut(tid).unwrap();
+        c.unread = true;
+        c.passive_wakeup.settle_tail_cursor(base_snap.cursor());
+    }
+
+    // 3) 磁盘已刷出严格推进的新终态 PLANNER_RESPONSE(DONE, step_index=4)，随后收到迟到尾帧（无后续 usage_update）：
+    //    进入被动活跃态时 unread 必须立即清零（严禁 active 与 hasUnreadTurn 同时为 true），
+    //    且 ActivityWatchdog 应在首个短防抖窗核实转录已推进完成后提前收敛，绝不白等 60s 看门狗。
+    std::fs::write(
+        &transcript_path,
+        concat!(
+            r#"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"上一轮完成"}"#,
+            "\n",
+            r#"{"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","content":"本轮已落盘完成"}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    ag.handle_session_update(
+        tid,
+        &json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "迟到尾帧" }
+        }),
+    )
+    .await;
+
+    let during_wave = ag.conversation(tid).await.unwrap();
+    assert!(during_wave.active());
+    assert!(
+        !during_wave.unread,
+        "进入被动活跃态时必须清除 unread，防止活跃态与未读态并存"
+    );
+    let active_view = during_wave.view(false, "ep", None, Some(false));
+    assert_eq!(active_view["status"]["type"], "active");
+    assert_eq!(active_view["hasUnreadTurn"], false);
+
+    // 不发 usage_update，验证 ActivityWatchdog 经早期尾行核对在 1 秒内提前收敛（而非卡满 60 秒）。
+    wait_until_inactive(&ag, tid, Duration::from_secs(1)).await;
+    let after_settle = ag.conversation(tid).await.unwrap();
+    assert!(!after_settle.active());
+    assert!(after_settle.unread, "收敛回 idle 后正常恢复未读提醒");
+    assert_eq!(
+        after_settle
+            .passive_wakeup
+            .last_known_tail
+            .and_then(|cur| cur.step_index),
+        Some(4)
+    );
+}

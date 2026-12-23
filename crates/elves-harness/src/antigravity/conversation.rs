@@ -374,6 +374,20 @@ impl PassiveWakeupState {
         }
     }
 
+    /// `session/fork` 创建分支或侧边会话时，原生 CLI 会在磁盘复制父会话转录；
+    /// 仅当父会话本身确无任何轮次与磁盘转录时才继承 `confirmed_no_transcript_on_disk = true`，
+    /// 防止首轮结束异步尾读误把继承自父会话的旧 `IdleYielded` 当作新轮次落盘基线。
+    pub(super) fn from_forked_parent(parent: &Conversation) -> Self {
+        if parent.turns.is_empty()
+            && parent.local_transcript_len == 0
+            && parent.passive_wakeup.confirmed_no_transcript_on_disk
+        {
+            Self::new_without_transcript()
+        } else {
+            Self::default()
+        }
+    }
+
     pub(super) fn is_active(&self) -> bool {
         self.turn_id.is_some()
     }
@@ -1553,7 +1567,7 @@ impl Conversation {
             "updatedAt": self.updated_at,
             "recencyAt": self.updated_at,
             "pinned": self.pinned,
-            "hasUnreadTurn": self.unread,
+            "hasUnreadTurn": self.unread && !active,
             "hostId": "local",
             "ephemeral": false,
             "status": status,

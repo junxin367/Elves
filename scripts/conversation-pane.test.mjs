@@ -8991,3 +8991,189 @@ test("折叠思考摘要轻量星号强调解析：渲染成对 */**/***，aria-
     activityGroupMod.clearActivityGroupUiStateForTest();
   }
 });
+
+test("侧边会话状态单一真源与 turn/completed 并发已读单调保护：不出现执行中与未读蓝点并存，旧详情快照不回退已读", async () => {
+  const { createConversationController } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/conversationController.ts");
+  const threadId = "antigravity:side-race-1";
+  const sessionStore = createTestSessionStore({
+    selectedThreadId: "antigravity:main-1",
+    sidebar: { threads: [], pinned: [], projects: [] },
+  });
+  const liveStore = liveMod.createThreadLiveStore();
+  const receiptStore = receiptMod.createReceiptStore();
+  const sidebarStore = sidebarMod.createSidebarStore();
+
+  liveStore.getState().putLiveSnapshot(threadId, {
+    thread: {
+      id: threadId,
+      backend: "antigravity",
+      viewKind: "side",
+      serviceSide: true,
+      ephemeral: false,
+      title: "生成引用文件消息UI效果预览",
+      status: { type: "active" },
+      hasUnreadTurn: false,
+      priority: { status: { type: "active" }, active: true, attentionState: "active" },
+    },
+    turns: [
+      {
+        id: "agy-turn-1",
+        status: "inProgress",
+        items: [
+          { id: "u-1", type: "userMessage", text: "问题" },
+          { id: "a-1", type: "agentMessage", status: "inProgress", text: "回答" },
+        ],
+      },
+    ],
+    status: { type: "active" },
+    updatedAt: 10,
+  });
+
+  let releaseThreadRead;
+  let releaseMarkRead;
+  const sideEvents = [];
+  const ctrl = createConversationController({
+    paneId: "side-pane-race-1",
+    paneKind: "side",
+    backend: "antigravity",
+    initialThreadId: threadId,
+    threadLiveStore: liveStore,
+    sessionStore,
+    receiptStore,
+    sidebarStore,
+    isPaneVisible: () => true,
+    transport: {
+      getAuthScope: () => "scope-side-race",
+      isReadOnly: () => false,
+      requestJson: async endpoint => {
+        if (endpoint === "/api/action/markRead") {
+          await new Promise(resolve => {
+            releaseMarkRead = resolve;
+          });
+          return { ok: true };
+        }
+        if (endpoint === "/api/read/thread") {
+          await new Promise(resolve => {
+            releaseThreadRead = resolve;
+          });
+          // 模拟后端免锁快照在 markRead 获取写锁前被读出（hasUnreadTurn: true + priority.attentionState: "unread"）
+          return {
+            ok: true,
+            thread: {
+              id: threadId,
+              backend: "antigravity",
+              viewKind: "side",
+              serviceSide: true,
+              ephemeral: false,
+              title: "生成引用文件消息UI效果预览",
+              status: { type: "idle" },
+              hasUnreadTurn: true,
+              priority: { status: { type: "idle" }, active: false, attentionState: "unread" },
+              historyFingerprint: null,
+            },
+          };
+        }
+        if (endpoint === "/api/read/history") {
+          return {
+            threadId,
+            data: [
+              {
+                id: "agy-turn-1",
+                status: "completed",
+                items: [
+                  { id: "u-1", type: "userMessage", text: "问题" },
+                  { id: "a-1", type: "agentMessage", status: "completed", text: "回答" },
+                ],
+              },
+            ],
+            nextCursor: null,
+            totalTurns: 1,
+          };
+        }
+        return { ok: true };
+      },
+    },
+  });
+
+  const bridge = eventsBridgeMod.createWorkspaceEventsBridge({
+    sessionStore,
+    threadLiveStore: liveStore,
+    receiptStore,
+    sidebarStore,
+    streamPacerStore: pacerMod.createStreamPacerExternalStore(),
+    isVisiblePaneThread: tid => tid === threadId,
+    isFollowingMessages: () => true,
+    onMarkVisibleThreadRead: tid => {
+      if (tid === threadId) void ctrl.reportThreadRead(tid, { force: true });
+    },
+    onSidePaneEvent: (tid, ev) => {
+      if (tid === threadId) void ctrl.handlePaneEvent(ev);
+    },
+    onSideThreadUnreadChanged: (tid, unread, reason, extra) => {
+      sideEvents.push({ tid, unread, reason, running: extra?.running });
+    },
+  });
+
+  try {
+    // 1) 可见贴底侧边会话收到 turn/completed：并发触发 markRead 与 reloadThread
+    bridge.receive({
+      method: "turn/completed",
+      params: {
+        threadId,
+        turnId: "agy-turn-1",
+        completedAtMs: 25,
+        turn: {
+          id: "agy-turn-1",
+          status: "completed",
+          items: [
+            { id: "u-1", type: "userMessage", text: "问题" },
+            { id: "a-1", type: "agentMessage", status: "completed", text: "回答" },
+          ],
+        },
+      },
+    });
+
+    for (let i = 0; i < 10 && (!releaseMarkRead || !releaseThreadRead); i += 1) {
+      await new Promise(resolve => setTimeout(resolve, 0));
+    }
+    assert.equal(typeof releaseMarkRead, "function", "可见贴底 turn/completed 必须派发 /api/action/markRead");
+    assert.equal(typeof releaseThreadRead, "function", "turn/completed 必须触发终态轻量 reloadThread");
+
+    // markRead 先返回成功（推进 readMarkVersion），随后迟到的 /api/read/thread 返回旧未读快照
+    releaseMarkRead();
+    await new Promise(resolve => setTimeout(resolve, 10));
+    releaseThreadRead();
+    await new Promise(resolve => setTimeout(resolve, 20));
+
+    const afterCompletedSlice = liveStore.getState().byThreadId[threadId];
+    assert.equal(afterCompletedSlice?.thread?.hasUnreadTurn, false, "已读提交后迟到的旧 /api/read/thread 快照绝不能将 hasUnreadTurn 回退为 true");
+    assert.notEqual(afterCompletedSlice?.thread?.priority?.attentionState, "unread", "旧详情快照的 unread 优先级标记必须被同步清除");
+
+    // 2) 进入 Antigravity 被动唤醒 thread/status/changed(active)：slice.status、slice.thread 与侧边正文投影必须同源进入活跃态
+    bridge.receive({
+      method: "thread/status/changed",
+      params: {
+        threadId,
+        status: { type: "active" },
+        passiveActiveTurnId: "agy-turn-1",
+        passiveStartedAtMs: 40,
+      },
+    });
+    const passiveSlice = liveStore.getState().byThreadId[threadId];
+    assert.equal(passiveSlice?.thread?.status?.type, "active", "thread/status/changed 必须同步更新 slice.thread.status");
+    assert.equal(passiveSlice?.thread?.priority?.active, true, "thread/status/changed 必须同步更新 slice.thread.priority.active");
+    assert.equal(sideEvents.at(-1)?.running, true, "进入被动活跃态必须通知侧边标签 running=true");
+    assert.equal(sideEvents.at(-1)?.unread, false);
+
+    const sideProjected = viewProjectors.projectSideTranscriptItems(passiveSlice, undefined, {
+      backend: "antigravity",
+      threadId,
+      threadRunning: true,
+      nowMs: 100,
+    });
+    const passiveReply = sideProjected.find(it => it.id === "a-1");
+    assert.equal(passiveReply?.streaming, true, "侧边会话被动唤醒期间末轮正文投影必须同步启用被动续跑运行态");
+  } finally {
+    ctrl.dispose();
+  }
+});

@@ -2445,9 +2445,14 @@ function createRuntimeAssembly(
       const pending = sideHandle.handleEvent(event);
       if (pending) swallow(pending);
     },
-    onSideThreadUnreadChanged: (threadId, unread) => {
-      reader.syncSideThreadState(threadId, { unread, hasUnreadTurn: unread }, { source: "event" });
-      useReaderStore.getState().updateSideTabState(threadId, { unread, hasUnreadTurn: unread }, undefined, "event");
+    onSideThreadUnreadChanged: (threadId, unread, _reason, extra) => {
+      const sidePatch = {
+        unread,
+        hasUnreadTurn: unread,
+        ...(typeof extra?.running === "boolean" ? { running: extra.running } : {}),
+      };
+      reader.syncSideThreadState(threadId, sidePatch, { source: "event" });
+      useReaderStore.getState().updateSideTabState(threadId, sidePatch, undefined, "event");
       workspaceStores.sidebar.setState(s => ({ revision: s.revision + 1 }));
     },
     onThreadNameUpdated: (threadId, title) => {

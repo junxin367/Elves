@@ -3087,6 +3087,10 @@ type TurnContentPart =
 export function projectSideTranscriptItems(
   threadSlice:
     | {
+        readonly thread?: {
+          readonly passiveActiveTurnId?: string | null;
+          readonly passiveStartedAtMs?: number | null;
+        } | null;
         readonly turns?: readonly ThreadTurnRecord[];
         readonly sessionPlan?: readonly unknown[] | null;
         readonly order?: readonly string[] | null;
@@ -3096,10 +3100,20 @@ export function projectSideTranscriptItems(
     | null
     | undefined,
   confirmedMessages: readonly ConfirmedMessageRecord[] | undefined,
-  opts: { readonly backend?: ConversationBackend; readonly threadId?: string | null; readonly cwd?: string },
+  opts: {
+    readonly backend?: ConversationBackend;
+    readonly threadId?: string | null;
+    readonly cwd?: string;
+    readonly threadRunning?: boolean;
+    readonly nowMs?: number;
+  },
 ): ExtendedTranscriptItem[] {
   return projectTurnsToTranscript(threadSlice?.turns, {
     ...opts,
+    viewKind: "side",
+    paneMode: "side",
+    passiveActiveTurnId: threadSlice?.thread?.passiveActiveTurnId ?? null,
+    passiveStartedAtMs: threadSlice?.thread?.passiveStartedAtMs ?? null,
     sessionPlan: threadSlice?.sessionPlan,
     confirmedMessages: threadSlice?.windowMode === "detached" ? undefined : confirmedMessages,
     knownTurnIds: threadSlice?.order ?? undefined,
@@ -4063,6 +4077,7 @@ export interface ProjectPendingReceiptsOptions {
   readonly backend?: ConversationBackend | string | null;
   readonly sendingPayload?: unknown;
   readonly instanceDisabled?: boolean;
+  readonly noInstalledInstances?: boolean;
 }
 
 const PENDING_QUEUE_ITEM_ACTIONS = new Set(["steerQueued", "removeQueued", "pauseQueued", "resumeQueued"]);
@@ -4074,11 +4089,16 @@ const PENDING_QUEUE_ITEM_ACTIONS = new Set(["steerQueued", "removeQueued", "paus
 export function projectPendingReceipts(pending: PendingReceiptEntry | null | undefined, options: ProjectPendingReceiptsOptions = {}): PendingReceiptItem[] {
   const items: PendingReceiptItem[] = [];
   if (options.instanceDisabled === true) {
+    const noInstalled = options.noInstalledInstances === true;
+    const copy = noInstalled
+      ? "尚未检测到已安装的会话实例。可在「设置 → 会话实例」中一键安装或配置运行环境。"
+      : "此会话实例尚未启用。可在「设置 → 会话实例」中启用对应运行环境。";
     items.push({
       id: "instance-disabled",
       kind: "instance_disabled",
-      text: "此会话实例尚未启用。可在「设置 → 会话实例」中启用对应运行环境。",
-      bannerText: "此会话实例尚未启用。可在「设置 → 会话实例」中启用对应运行环境。",
+      text: copy,
+      bannerText: copy,
+      ...(noInstalled ? { guardReason: "尚未安装可用的会话实例，请前往「设置 → 会话实例」安装" } : {}),
       status: "unknown",
     });
   }

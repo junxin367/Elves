@@ -3050,6 +3050,7 @@ class ConversationControllerRuntime {
         const usageAtStart = before?.thread?.tokenUsage;
         const usageVerAtStart = before?.tokenUsageVersion ?? 0;
         const statusRevAtStart = before?.statusRev ?? 0;
+        const readMarkVerAtStart = before?.readMarkVersion ?? 0;
         // 按 6072e9be6 恢复（LP-0354）：旧位置 assets/harness/features/conversation/session-reader.js:2139-2155
         // 请求前锁定尾端基准轮次 ID 与已知轮次数，以便区分上翻前置旧轮次与真正尾端新增轮次，防止指纹假失配。
         const liveBaselineIds = before
@@ -3141,16 +3142,25 @@ class ConversationControllerRuntime {
         const usageNow = currentSliceNow?.thread?.tokenUsage;
         const usageChanged = usageNow !== usageAtStart || (currentSliceNow !== undefined && currentSliceNow.tokenUsageVersion !== usageVerAtStart);
         // 按 6072e9be6 恢复（LP-0292）：旧位置 assets/harness/features/conversation/session-reader.js:2041-2056
-        // 若读取在途期间发生实时状态/被动唤醒事件（statusRev 推进），向 reconcileThreadReadSnapshot 传入 runtimeChanged 防止旧空闲快照复活编辑入口。
+        // 若读取在途期间发生实时状态/被动唤醒事件（statusRev 推进）或本地已读提交（readMarkVersion 推进 / markRead 在途），
+        // 向 reconcileThreadReadSnapshot 传入 runtimeChanged 与 readMarkChanged，防止旧快照复活编辑入口或把已读会话回退为未读蓝点。
         const runtimeChanged = currentSliceNow !== undefined && currentSliceNow.statusRev !== statusRevAtStart;
-        const reconcileOptions = runtimeChanged
-          ? {
-              runtimeChanged: true,
-              notifiedStatus: currentSliceNow.status,
-              notifiedPassiveTurnId: currentSliceNow.thread?.passiveActiveTurnId,
-              notifiedPassiveStartedAtMs: currentSliceNow.thread?.passiveStartedAtMs ?? null,
-            }
-          : undefined;
+        const readMarkChanged =
+          (currentSliceNow !== undefined && currentSliceNow.readMarkVersion !== readMarkVerAtStart) || this.inFlightMarkReads.has(threadId);
+        const reconcileOptions =
+          runtimeChanged || readMarkChanged
+            ? {
+                ...(runtimeChanged
+                  ? {
+                      runtimeChanged: true,
+                      notifiedStatus: currentSliceNow.status,
+                      notifiedPassiveTurnId: currentSliceNow.thread?.passiveActiveTurnId,
+                      notifiedPassiveStartedAtMs: currentSliceNow.thread?.passiveStartedAtMs ?? null,
+                    }
+                  : {}),
+                ...(readMarkChanged ? { readMarkChanged: true } : {}),
+              }
+            : undefined;
         const serverTurnIds = new Set(
           Array.isArray(latest.turns) ? latest.turns.map(t => (t && typeof t === "object" ? (t as { readonly id?: unknown }).id : null)).filter(Boolean) : [],
         );
@@ -3918,13 +3928,12 @@ class ConversationControllerRuntime {
                 ? (currentThreadMeta.priority as Readonly<Record<string, unknown>>)
                 : null;
             const needClearMetaPriority = currentPriority?.attentionState === "unread";
-            if (currentThreadMeta?.hasUnreadTurn !== false || needClearMetaPriority) {
-              this.deps.liveStore.getState().ingestThreadMeta(id, {
-                hasUnreadTurn: false,
-                ...(needClearMetaPriority ? { priority: { ...currentPriority, attentionState: currentPriority?.active === true ? "active" : "idle" } } : {}),
-                updatedAt: this.deps.now(),
-              });
-            }
+            this.deps.liveStore.getState().ingestThreadMeta(id, {
+              hasUnreadTurn: false,
+              bumpReadMarkVersion: true,
+              ...(needClearMetaPriority ? { priority: { ...currentPriority, attentionState: currentPriority?.active === true ? "active" : "idle" } } : {}),
+              updatedAt: this.deps.now(),
+            });
             // 按 6072e9be6 恢复（LP-0035 / LP-0028 / LP-0638）：已读回执成功后立即清除侧栏全部重复行的蓝点与侧边标签未读态，
             // 并在优先事项主会话本地实际清除未读时登记 5 秒到期延迟补拉以同步服务端 recentPriorityClearableIds。
             const sidebarUnreadChanged = this.syncSidebarThreadReadLocally(id);
@@ -3956,7 +3965,7 @@ class ConversationControllerRuntime {
   markThreadUnread = async (threadId: string): Promise<boolean> => {
     const id = assertThreadWritable(this.deps, threadId, "当前会话不可标为未读");
     await this.deps.callJson("/api/action/markUnread", { threadId: id }, { idempotencyKey: createIdempotencyKey(this.deps.transport) });
-    this.deps.liveStore.getState().ingestThreadMeta(id, { hasUnreadTurn: true, updatedAt: this.deps.now() });
+    this.deps.liveStore.getState().ingestThreadMeta(id, { hasUnreadTurn: true, bumpReadMarkVersion: true, updatedAt: this.deps.now() });
     return true;
   };
 

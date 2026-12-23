@@ -4059,10 +4059,31 @@ class ReaderRuntimeController {
 
     const updated = this.store.updateSideTabState(safeId, patch, opts.scopeKey, source);
     const latestData = findSideTabData();
+    let existingRelatedItem: ReaderSideSessionData | null = null;
+    if (!latestData) {
+      for (const snapshot of this.relatedSnapshots.values()) {
+        const found = snapshot.sideThreads.find(item => item.threadId === safeId);
+        if (found) {
+          existingRelatedItem = found;
+          break;
+        }
+      }
+    }
     const isReadAck = source === "pane" && (patch.hasUnreadTurn === false || patch.unread === false);
-    if (!updated && !(isReadAck && latestData)) return false;
+    if (!updated && !(isReadAck && latestData) && !existingRelatedItem) return false;
 
-    const effectiveState: ReaderSideSessionData = latestData ?? { threadId: safeId, ...patch };
+    const mergedRelatedBase: ReaderSideSessionData | null = existingRelatedItem
+      ? {
+          ...existingRelatedItem,
+          ...patch,
+          ...(patch.running === true ? { unread: false, hasUnreadTurn: false } : {}),
+          ...(patch.displayStatus === undefined &&
+          (typeof patch.running === "boolean" || typeof patch.unread === "boolean" || typeof patch.hasUnreadTurn === "boolean")
+            ? { displayStatus: null }
+            : {}),
+        }
+      : null;
+    const effectiveState: ReaderSideSessionData = latestData ?? mergedRelatedBase ?? { threadId: safeId, ...patch };
     const badge = resolveSideThreadStatusBadge(effectiveState);
     const normalizedPayload: ReaderSideSessionData = {
       ...effectiveState,
