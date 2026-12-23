@@ -2,11 +2,9 @@ use super::*;
 
 fn background_rows(commands: &[&str]) -> Vec<Value> {
     let mut calls = vec![json!({"name":"read_file","args":{"Path":"sample.txt"}})];
-    calls.extend(
-        commands
-            .iter()
-            .map(|command| json!({"name":"run_command","args":{"CommandLine":command}})),
-    );
+    calls.extend(commands.iter().map(
+        |command| json!({"name":"run_command","args":{"CommandLine":command,"IsDaemon":true}}),
+    ));
     let mut rows = vec![
         json!({"type":"USER_INPUT","step_index":0,"content":"测试"}),
         json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","model":"m","step_index":1,"tool_calls":calls}),
@@ -603,6 +601,67 @@ fn background_task_receipts_accept_native_duration_line_and_reject_invalid_durat
             "{result}"
         );
     }
+}
+
+#[test]
+fn non_daemon_slow_foreground_command_without_yield_is_excluded_from_records_but_preserves_output_and_wait()
+ {
+    // 1. 非守护普通慢命令跨过 WaitMsBeforeAsync 产生 task-2，模型在同轮调用 manage_task 等待直至结束再回复：
+    //    不得混入后台任务记录列表，但必须保留未结算期间的宿主保活（has_pending_wait）与终态输出/退出码回填。
+    let mut rows = vec![
+        json!({"type":"USER_INPUT","step_index":0,"content":"跑单测"}),
+        json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","model":"m","step_index":1,
+            "tool_calls":[{"name":"run_command","args":{"CommandLine":"cargo test","WaitMsBeforeAsync":5000}}]}),
+        json!({"type":"GENERIC","source":"MODEL","status":"RUNNING","step_index":2,
+            "created_at":"2026-12-22T10:00:05Z",
+            "content":"Created At: 2026-12-22T10:00:05Z\nTool is running as a background task with task id: local/task-2\nTask Description: cargo test\nTask logs are available at: file:///native/task-2.log"}),
+        json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","model":"m","step_index":3,
+            "content":"检查状态",
+            "tool_calls":[{"name":"manage_task","args":{"Action":"status","TaskId":"local/task-2"}}]}),
+        json!({"type":"GENERIC","source":"MODEL","status":"DONE","step_index":4,"content":"RUNNING"}),
+    ];
+    let in_flight = parse_background_rows(&rows);
+    assert!(
+        in_flight.background_tasks.is_empty(),
+        "未交回控制权的普通非守护慢命令不得进入后台任务列表"
+    );
+    assert!(
+        super::super::task_notices::has_pending_wait(&in_flight.turns[0], "local", 0),
+        "未结算前仍须维持 _agyNativeWaits 宿主连接保活"
+    );
+
+    rows.push(bg_exit(5, 2, 0));
+    rows.push(json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","model":"m","step_index":6,"content":"单测通过"}));
+    let finished = parse_background_rows(&rows);
+    assert!(
+        finished.background_tasks.is_empty(),
+        "同轮前台跟进等完的普通非守护命令结束后也不得污染历史后台任务记录"
+    );
+    assert!(
+        !super::super::task_notices::has_pending_wait(&finished.turns[0], "local", 0),
+        "收到终态回执后解除宿主等待保护"
+    );
+    let cmd_card = &finished.turns[0]["items"][1];
+    assert_eq!(cmd_card["status"], "completed");
+    assert_eq!(cmd_card["exitCode"], 0);
+    assert_eq!(cmd_card["aggregatedOutput"], "  原始输出\n第二行  ");
+
+    // 2. 若模型在命令未结算期间已输出无 tool_calls 的回复交回控制权（含紧凑转录长文本截断），则晋升为真实后台任务记录。
+    let yielded_rows = vec![
+        rows[0].clone(),
+        rows[1].clone(),
+        rows[2].clone(),
+        json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","model":"m","step_index":3,
+            "truncated_fields":["content"],"content":"已在后台启动构建，稍后继续..."}),
+        bg_exit(4, 2, 0),
+    ];
+    let yielded = parse_background_rows(&yielded_rows);
+    assert_eq!(yielded.background_tasks.len(), 1);
+    assert_eq!(
+        yielded.background_tasks[0]["backgroundTaskId"],
+        "local/task-2"
+    );
+    assert_eq!(yielded.background_tasks[0]["backgroundStatus"], "completed");
 }
 
 #[test]
@@ -3949,5 +4008,85 @@ fn extract_native_external_media_decodes_file_uri_and_blocks_traversal() {
     assert_eq!(
         names,
         vec!["截图 1.png", "", "", "", "", "", "100%done.png"]
+    );
+}
+
+#[test]
+fn planner_response_places_reply_before_tool_calls_and_preserves_batch_slot_backfill() {
+    let parsed = parse_rows(
+        &[
+            json!({
+                "type": "USER_INPUT",
+                "step_index": 0,
+                "created_at": "2026-12-22T20:00:00Z",
+                "content": "/goal 核查版本变更",
+            }),
+            json!({
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "status": "DONE",
+                "step_index": 1,
+                "created_at": "2026-12-22T20:00:02Z",
+                "thinking": "先说明检查范围再读取并发问",
+                "content": "我先读取配置并确认细节。\n<!-- GOAL_COMPLETE -->",
+                "tool_calls": [
+                    { "name": "read_file", "args": { "Path": "/E:/code/repo/CHANGELOG.md" } },
+                    {
+                        "name": "ask_question",
+                        "args": {
+                            "questions": [
+                                {
+                                    "question": "是否同步修复？",
+                                    "options": ["是", "否"]
+                                }
+                            ]
+                        }
+                    }
+                ],
+            }),
+            json!({
+                "type": "GENERIC",
+                "source": "MODEL",
+                "status": "DONE",
+                "step_index": 2,
+                "content": "文件内容",
+            }),
+            json!({
+                "type": "GENERIC",
+                "source": "MODEL",
+                "status": "DONE",
+                "step_index": 3,
+                "content": "User answered questions:\n- 是否同步修复？: 是",
+            }),
+        ],
+        "sess-reply-tool-order",
+    );
+    let items = parsed.turns[0]["items"].as_array().unwrap();
+    let summary: Vec<(&str, &str)> = items
+        .iter()
+        .map(|it| {
+            (
+                it["type"].as_str().unwrap_or(""),
+                it["id"].as_str().unwrap_or(""),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("userMessage", "agy-local-user-0"),
+            ("reasoning", "agy-local-thought-1"),
+            ("agentMessage", "agy-local-msg-1"),
+            ("dynamicToolCall", "agy-local-tool-1-0"),
+            ("dynamicToolCall", "agy-local-tool-1-1"),
+            ("goalCompleted", "agy-local-goal-1"),
+        ],
+        "单步同时携带思考、文本回复与工具调用时，必须按 reasoning -> agentMessage -> tool_calls -> goalCompleted 顺序落位"
+    );
+    assert_eq!(items[2]["text"], "我先读取配置并确认细节。");
+    assert_eq!(
+        items[4]["questionAnswers"][0]["answers"],
+        json!(["是"]),
+        "agentMessage 前置后，后续 GENERIC 槽位游标仍须精确回填 ask_question 答案"
     );
 }

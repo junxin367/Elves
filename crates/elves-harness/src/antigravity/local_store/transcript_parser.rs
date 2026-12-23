@@ -628,56 +628,63 @@ impl<'a> TranscriptRowParser<'a> {
             "completed"
         };
         let mut latest_plan: Option<Vec<Value>> = None;
-        if let Some(items) = turn["items"].as_array_mut() {
-            if let Some(thought) = thinking {
-                items.push(json!({
-                    "id": format!("agy-local-thought-{step_index}"),
-                    "type": "reasoning",
-                    "summary": [],
-                    "content": [thought],
-                    "status": item_status,
-                }));
+        if let Some(thought) = thinking
+            && let Some(items) = turn["items"].as_array_mut()
+        {
+            items.push(json!({
+                "id": format!("agy-local-thought-{step_index}"),
+                "type": "reasoning",
+                "summary": [],
+                "content": [thought],
+                "status": item_status,
+            }));
+        }
+        // 对齐实时 ACP 流（projection.rs）：模型在同一生成步中先输出思考与过渡文本，再发起工具调用；
+        // 先落位 agentMessage、再落位工具批次、最后落位终态 goalCompleted 事件，防止末步工具前的过渡语被误判为整轮最终主回复。
+        let pending_goal_outcome = content.and_then(|reply| {
+            append_planner_reply_message(turn, step_index, ts_ms, item_status, reply)
+        });
+        if let Some(calls) = tool_calls
+            && let Some(items) = turn["items"].as_array_mut()
+        {
+            let tool_calls_truncated = entry["truncated_fields"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|field| field == "tool_calls"));
+            // 单个 PLANNER_RESPONSE 可能同批发起多个工具调用（如 [update_steps, ask_question]），
+            // 按原始顺序记录全部槽位，供后续 GENERIC 回填问答或标记被取消的工具。
+            let mut batch_slots: Vec<Option<(usize, usize, bool)>> =
+                Vec::with_capacity(calls.len());
+            for (idx, call) in calls.iter().enumerate() {
+                if !tool_calls_truncated
+                    && call["name"].as_str().map(str::trim) == Some("update_steps")
+                    && let Some(steps) = call["args"]["steps"].as_array()
+                {
+                    latest_plan = Some(crate::antigravity::projection::normalize_plan_entries(
+                        steps,
+                    ));
+                }
+                let mut slot = None;
+                if let Some(item) = project_local_tool_call(
+                    step_index,
+                    idx,
+                    call,
+                    tool_calls_truncated,
+                    item_status,
+                ) {
+                    let is_untruncated_ask = !tool_calls_truncated
+                        && item["type"] == "dynamicToolCall"
+                        && item["tool"] == "ask_question";
+                    items.push(item);
+                    slot = Some((turn_idx, items.len() - 1, is_untruncated_ask));
+                }
+                batch_slots.push(slot);
             }
-            if let Some(calls) = tool_calls {
-                let tool_calls_truncated = entry["truncated_fields"]
-                    .as_array()
-                    .is_some_and(|arr| arr.iter().any(|field| field == "tool_calls"));
-                // 单个 PLANNER_RESPONSE 可能同批发起多个工具调用（如 [update_steps, ask_question]），
-                // 按原始顺序记录全部槽位，供后续 GENERIC 回填问答或标记被取消的工具。
-                let mut batch_slots: Vec<Option<(usize, usize, bool)>> =
-                    Vec::with_capacity(calls.len());
-                for (idx, call) in calls.iter().enumerate() {
-                    if !tool_calls_truncated
-                        && call["name"].as_str().map(str::trim) == Some("update_steps")
-                        && let Some(steps) = call["args"]["steps"].as_array()
-                    {
-                        latest_plan = Some(crate::antigravity::projection::normalize_plan_entries(
-                            steps,
-                        ));
-                    }
-                    let mut slot = None;
-                    if let Some(item) = project_local_tool_call(
-                        step_index,
-                        idx,
-                        call,
-                        tool_calls_truncated,
-                        item_status,
-                    ) {
-                        let is_untruncated_ask = !tool_calls_truncated
-                            && item["type"] == "dynamicToolCall"
-                            && item["tool"] == "ask_question";
-                        items.push(item);
-                        slot = Some((turn_idx, items.len() - 1, is_untruncated_ask));
-                    }
-                    batch_slots.push(slot);
-                }
-                if batch_slots.iter().any(Option::is_some) {
-                    self.pending_tool_batch = TranscriptToolBatch::new(step_index, batch_slots);
-                }
+            if batch_slots.iter().any(Option::is_some) {
+                self.pending_tool_batch = TranscriptToolBatch::new(step_index, batch_slots);
             }
         }
-        if let Some(reply) = content {
-            append_planner_reply(turn, step_index, ts_ms, item_status, reply);
+        if let Some(outcome) = pending_goal_outcome {
+            append_planner_goal_completed(turn, step_index, ts_ms, outcome);
         }
         if let Some(plan) = latest_plan {
             turn["plan"] = json!(plan);
@@ -854,7 +861,7 @@ impl<'a> TranscriptRowParser<'a> {
         self.notices.project_waits(&mut self.turns);
         LocalTranscript {
             turns: self.turns,
-            background_tasks: self.notices.tasks,
+            background_tasks: self.notices.into_promoted_tasks(),
             checkpoints: self.checkpoints,
             context_checkpoint,
             context_request_at_ms: self
@@ -873,18 +880,18 @@ impl<'a> TranscriptRowParser<'a> {
     }
 }
 
-/// 追加 PLANNER_RESPONSE 文本回复，并剥离原生 `/goal` 哨兵生成 `goalCompleted` 事件项。
-fn append_planner_reply(
+/// 追加 PLANNER_RESPONSE 文本回复（`agentMessage`），并返回剥离出的原生 `/goal` 终态哨兵供工具批次之后落位。
+fn append_planner_reply_message(
     turn: &mut Value,
     step_index: u64,
     ts_ms: u64,
     item_status: &str,
     reply: &str,
-) {
+) -> Option<&'static str> {
     // 用户要求 Antigravity 助手回复与 Codex/Claude 一致展示真实时间：
     // 仅将原生 PLANNER_RESPONSE.created_at 写入 sentAtMs，绝不写入 startedAtMs/completedAtMs，
     // 以免 compute_session_metrics 把历史请求开始时间误算作首 Token 延迟或生成耗时。
-    // 同时剥离原生 `/goal` 的 `<!-- GOAL_COMPLETE -->` / `<!-- GOAL_CANCELLED -->` 哨兵并生成 `goalCompleted` 事件项。
+    // 同时剥离原生 `/goal` 的 `<!-- GOAL_COMPLETE -->` / `<!-- GOAL_CANCELLED -->` 哨兵。
     let (cleaned_reply, goal_outcome) =
         crate::antigravity::turn_sync::strip_goal_sentinel_markers(reply);
     if !cleaned_reply.trim().is_empty()
@@ -901,28 +908,37 @@ fn append_planner_reply(
         }
         items.push(msg);
     }
-    if let Some(outcome) = goal_outcome
-        && !turn["items"]
-            .as_array()
-            .is_some_and(|list| list.iter().any(|item| item["type"] == "goalCompleted"))
+    goal_outcome
+}
+
+fn append_planner_goal_completed(
+    turn: &mut Value,
+    step_index: u64,
+    ts_ms: u64,
+    outcome: &'static str,
+) {
+    if turn["items"]
+        .as_array()
+        .is_some_and(|list| list.iter().any(|item| item["type"] == "goalCompleted"))
     {
-        let started_at_ms = turn["turnStartedAtMs"].as_u64().filter(|&v| v > 0);
-        let duration_ms = started_at_ms
-            .filter(|_| ts_ms > 0)
-            .map(|start| ts_ms.saturating_sub(start))
-            .filter(|&ms| ms > 0);
-        let objective = crate::antigravity::turn_sync::extract_goal_objective_from_turn(turn);
-        let event = crate::antigravity::turn_sync::build_goal_completed_item(
-            format!("agy-local-goal-{step_index}"),
-            outcome,
-            objective.as_deref(),
-            (ts_ms > 0).then_some(ts_ms),
-            duration_ms,
-            "calculated",
-        );
-        if let Some(items) = turn["items"].as_array_mut() {
-            items.push(event);
-        }
+        return;
+    }
+    let started_at_ms = turn["turnStartedAtMs"].as_u64().filter(|&v| v > 0);
+    let duration_ms = started_at_ms
+        .filter(|_| ts_ms > 0)
+        .map(|start| ts_ms.saturating_sub(start))
+        .filter(|&ms| ms > 0);
+    let objective = crate::antigravity::turn_sync::extract_goal_objective_from_turn(turn);
+    let event = crate::antigravity::turn_sync::build_goal_completed_item(
+        format!("agy-local-goal-{step_index}"),
+        outcome,
+        objective.as_deref(),
+        (ts_ms > 0).then_some(ts_ms),
+        duration_ms,
+        "calculated",
+    );
+    if let Some(items) = turn["items"].as_array_mut() {
+        items.push(event);
     }
 }
 
@@ -1065,7 +1081,7 @@ pub(super) fn project_local_tool_call(
                 .split_once("__")
                 .or_else(|| stripped.split_once('_'))
                 .unwrap_or(("mcp", stripped));
-            Some(json!({
+            let mut item = json!({
                 "id": id,
                 "type": "mcpToolCall",
                 "source": "antigravity",
@@ -1073,7 +1089,9 @@ pub(super) fn project_local_tool_call(
                 "tool": tool,
                 "arguments": args,
                 "status": initial_status,
-            }))
+            });
+            crate::elves_cmd_projection::upgrade_mcp_item_if_elves_cmd(&mut item);
+            Some(item)
         }
         "invoke_subagent" => {
             let display_name = crate::antigravity::subagents::display_name_from_args(&args);

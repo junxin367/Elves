@@ -70,7 +70,8 @@ const TURNS_DIR: &str = "antigravity-session-turns";
 // v15 为本地/托管历史轮次回填 `_agyForkMessageId`（`step-<N>`）供 `agy 1.5.28+` 按轮分叉。
 // v16 按完成的压缩检查点重新核对上下文占用，不能继续展示压缩前的历史值。
 // v17 统一无文本/纯媒体 USER_INPUT 身份真源并投影外部多模态附件展示胶囊。
-const TRANSCRIPT_PROJECTION_VERSION: u8 = 17;
+// v18 对齐实时 ACP 流时序：单步 PLANNER_RESPONSE 同时携带回复正文与工具调用时先落位 agentMessage 再落位工具调用项（goalCompleted 哨兵事件仍置于工具项之后）。
+const TRANSCRIPT_PROJECTION_VERSION: u8 = 18;
 const MAX_MAINTENANCE_BACKUPS: usize = 50;
 const MAX_MAINTENANCE_REASON_CHARS: usize = 256;
 const CATALOG_TTL: Duration = Duration::from_secs(300);

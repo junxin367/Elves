@@ -678,11 +678,15 @@ impl Antigravity {
         if needs_live_subagent_bind {
             self.spawn_live_subagent_bind(thread_id);
         }
-        if matches!(
-            update["sessionUpdate"].as_str(),
-            Some("tool_call" | "tool_call_update" | "usage_update")
-        ) {
-            let _ = self.sync_live_background_tasks(thread_id, true).await;
+        match update["sessionUpdate"].as_str() {
+            Some("usage_update") => {
+                self.sync_live_background_tasks_on_usage_boundary(thread_id)
+                    .await;
+            }
+            Some("tool_call" | "tool_call_update") => {
+                let _ = self.sync_live_background_tasks(thread_id, true).await;
+            }
+            _ => {}
         }
     }
 

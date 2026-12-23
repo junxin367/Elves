@@ -1,12 +1,14 @@
-//! Antigravity 运行中后台 Shell 命令双证据实时识别与 `task-<step>.log` 安全有界尾读（OPT-036 方案 A）。
+//! Antigravity 运行中后台 Shell 命令双证据实时识别与 `task-<step>.log` 安全有界尾读（OPT-036 方案 A，2026-12-23 收紧边界）。
 //!
-//! 识别与安全边界（100% 对齐 Claude `local_bash`）：
-//! 1. 严格排除普通同步执行窗口（`WaitMsBeforeAsync` 内无后台任务回执）、`schedule` 定时器与 `invoke_subagent`；
-//! 2. 双证据交叉核验：
-//!    - 原生后台身份证据：本地 `transcript[_full].jsonl` 已落盘 `run_command` 的 `GENERIC(RUNNING)` 启动回执
-//!      `Tool is running as a background task with task id: <native_id>/task-<step>`，且未落盘对应终态 `<SYSTEM_MESSAGE>` 或全局停止通知；
-//!    - 实时连接存活证据：会话挂载存活 `ActiveRuntime`（`active_turn_id` 非空），且当前活跃轮次内存中关联的 ACP `commandExecution`
-//!      工具条目仍处于 `status == "inProgress"`；
+//! 识别与安全边界（严格对齐 Claude `local_bash` 显式后台语义）：
+//! 1. 严格排除普通同步执行窗口（`WaitMsBeforeAsync` 内无后台任务回执）、`schedule` 定时器、`invoke_subagent`，
+//!    以及仅因耗时跨过 `WaitMsBeforeAsync`（0.5s～10s）但模型仍在同轮前台跟进等待（继续调用 `manage_task`/其他工具或空文本静默等待）的普通慢命令；
+//! 2. 真实后台晋升 + 双证据交叉核验：
+//!    - 原生后台身份与真实后台晋升证据：本地 `transcript[_full].jsonl` 已落盘 `run_command` 的 `GENERIC(RUNNING)` 启动回执
+//!      `Tool is running as a background task with task id: <native_id>/task-<step>`，未落盘对应终态 `<SYSTEM_MESSAGE>` 或全局停止通知，
+//!      且满足**显式守护意图（`IsDaemon: true`）**或**模型在任务未结算期间已输出无 `tool_calls` 的非空回复交回控制权**；
+//!    - 实时连接存活与时序归属证据：会话挂载存活 `ActiveRuntime`（`active_turn_id` 非空），按当前活跃轮次全部 `commandExecution`
+//!      时间序先核销已进入终态的同名旧调用，确认该后台命令对应的 ACP 条目仍处于 `status == "inProgress"`（杜绝同名重跑假阳性）；
 //! 3. 毫秒级清零：进程退出触发 `tool_call_update(completed/failed)`、轮次收尾或连接断开即刻归零为 `[]`，不持久化运行态缓存；
 //! 4. 详情实时日志：固定 `canStop: false`，经 `safe_descendant_path_checked` 逐级拦截符号链接与 NTFS Junction 后，
 //!    按 UTF-8 字符边界只读 `brain/<native_id>/.system_generated/tasks/task-<step>.log` 末尾最多 `64 KiB`。
@@ -14,6 +16,7 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -23,6 +26,8 @@ use super::*;
 pub(super) const LIVE_TASK_LOG_TAIL_BYTES: usize = 64 * 1024;
 /// 冷扫描超大本地转录文件的有界读取窗口上限（32 MiB）。
 const MAX_COLD_TRANSCRIPT_SCAN_BYTES: u64 = 32 * 1024 * 1024;
+/// 宿主机 ACP 事件时钟与本机/WSL 原生转录 `Created At:` 的最大容忍时钟偏差（2 秒）。
+const CLOCK_SKEW_TOLERANCE_MS: u64 = 2_000;
 const PRODUCT_SCAN_ORDER: [&str; 3] = ["antigravity-cli", "antigravity", "antigravity-ide"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,6 +37,7 @@ pub(super) struct OpenShellLaunch {
     pub command: String,
     pub original_command: String,
     pub started_at_ms: Option<u64>,
+    pub promoted: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -42,12 +48,15 @@ struct PendingBatch {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ActiveTurnCommand {
+struct TurnCommandSnapshot {
     command: String,
     explicit_task_id: Option<String>,
+    in_progress: bool,
+    started_at_ms: Option<u64>,
+    completed_at_ms: Option<u64>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct LiveShellScanner {
     native_id: String,
     file_path: PathBuf,
@@ -61,6 +70,7 @@ pub(super) struct LiveShellScanner {
 pub(super) struct ThreadLiveTaskEntry {
     scanner: LiveShellScanner,
     active_shells: Vec<OpenShellLaunch>,
+    recheck_gen: u64,
 }
 
 impl LiveShellScanner {
@@ -96,7 +106,9 @@ impl LiveShellScanner {
         let tool_calls_truncated = row["truncated_fields"]
             .as_array()
             .is_some_and(|fields| fields.iter().any(|v| v == "tool_calls"));
-        if tool_calls_truncated || (content_truncated && kind != Some("GENERIC")) {
+        if tool_calls_truncated
+            || (content_truncated && !matches!(kind, Some("GENERIC" | "PLANNER_RESPONSE")))
+        {
             return;
         }
 
@@ -110,6 +122,12 @@ impl LiveShellScanner {
                 .as_array()
                 .map(Vec::as_slice)
                 .unwrap_or_default();
+            // 模型在仍有未结算后台句柄时输出无 tool_calls 的非空回复交回控制权，将该句柄晋升为真实后台任务。
+            if task_notices::is_planner_yield_without_tools(calls, content, content_truncated) {
+                for shell in self.open_shells.values_mut() {
+                    shell.promoted = true;
+                }
+            }
             self.batch = Some(PendingBatch {
                 step,
                 single_step: (calls.len() == 1).then(|| step.checked_add(1)).flatten(),
@@ -153,21 +171,26 @@ impl LiveShellScanner {
                 |call| call,
             )
             .and_then(|(owner_idx, launch)| match launch {
-                task_notices::Launch::Command(effective_cmd) => {
+                task_notices::Launch::Command {
+                    command: effective_cmd,
+                    is_daemon,
+                } => {
                     let orig_cmd = owner_idx
                         .and_then(|idx| batch.calls.get(idx))
                         .and_then(|item| match item {
-                            task_notices::Launch::Command(orig) => Some(orig.clone()),
+                            task_notices::Launch::Command { command: orig, .. } => {
+                                Some(orig.clone())
+                            }
                             task_notices::Launch::Timer { .. } => None,
                         })
                         .unwrap_or_else(|| effective_cmd.clone());
-                    Some((effective_cmd, orig_cmd))
+                    Some((effective_cmd, orig_cmd, is_daemon))
                 }
                 task_notices::Launch::Timer { .. } => None,
             });
             self.batch = Some(batch);
-            // 仅收录 run_command Shell 命令，显式排除 schedule 定时器等非同类机制。
-            let Some((command, original_command)) = chosen_command else {
+            // 仅收录 run_command Shell 命令，显式排除 schedule 定时器等非同类机制；非守护命令初始保持 promoted=false。
+            let Some((command, original_command, is_daemon)) = chosen_command else {
                 return;
             };
             let started_at_ms =
@@ -180,6 +203,7 @@ impl LiveShellScanner {
                     command,
                     original_command,
                     started_at_ms,
+                    promoted: is_daemon,
                 },
             );
         } else if kind == Some("SYSTEM_MESSAGE")
@@ -277,7 +301,7 @@ fn trim_ascii_bytes(bytes: &[u8]) -> &[u8] {
     &bytes[first..=last]
 }
 
-fn collect_active_turn_in_progress_commands(c: &Conversation) -> Vec<ActiveTurnCommand> {
+fn collect_active_turn_commands(c: &Conversation) -> Vec<TurnCommandSnapshot> {
     if !c.can_accept_runtime_write() {
         return Vec::new();
     }
@@ -299,71 +323,102 @@ fn collect_active_turn_in_progress_commands(c: &Conversation) -> Vec<ActiveTurnC
     };
     items
         .iter()
-        .filter(|item| item["type"] == "commandExecution" && item["status"] == "inProgress")
-        .map(|item| ActiveTurnCommand {
+        .filter(|item| item["type"] == "commandExecution")
+        .map(|item| TurnCommandSnapshot {
             command: item["command"].as_str().unwrap_or("").to_owned(),
             explicit_task_id: task_notices::item_task_id(item).map(str::to_owned),
+            in_progress: item["status"] == "inProgress",
+            started_at_ms: item["startedAtMs"].as_u64().filter(|&t| t > 0),
+            completed_at_ms: item["completedAtMs"].as_u64().filter(|&t| t > 0),
         })
         .collect()
 }
 
+fn is_causally_compatible(shell: &OpenShellLaunch, cmd: &TurnCommandSnapshot) -> bool {
+    let Some(shell_bg) = shell.started_at_ms.filter(|&t| t > 0) else {
+        // 无时间戳的旧转录/测试行不在无显式 ID 时借终态条目核销，避免误吞前序同名同步快命令后的真后台命令。
+        return cmd.in_progress;
+    };
+    if let Some(cmd_start) = cmd.started_at_ms
+        && cmd_start > shell_bg.saturating_add(CLOCK_SKEW_TOLERANCE_MS)
+    {
+        return false;
+    }
+    if !cmd.in_progress {
+        let Some(cmd_done) = cmd.completed_at_ms else {
+            return false;
+        };
+        if cmd_done.saturating_add(CLOCK_SKEW_TOLERANCE_MS) < shell_bg {
+            return false;
+        }
+    }
+    true
+}
+
 fn match_shells_pass(
     open_shells: &BTreeMap<u64, OpenShellLaunch>,
-    in_progress: &[ActiveTurnCommand],
+    turn_commands: &[TurnCommandSnapshot],
     used: &mut [bool],
-    matched_by_step: &mut BTreeMap<u64, OpenShellLaunch>,
-    predicate: impl Fn(&OpenShellLaunch, &ActiveTurnCommand) -> bool,
+    matched_by_step: &mut BTreeMap<u64, Option<OpenShellLaunch>>,
+    predicate: impl Fn(&OpenShellLaunch, &TurnCommandSnapshot) -> bool,
 ) {
     for (step, shell) in open_shells {
-        if matched_by_step.contains_key(step) {
+        if !shell.promoted || matched_by_step.contains_key(step) {
             continue;
         }
-        if let Some(pos) = in_progress
+        if let Some(pos) = turn_commands
             .iter()
             .enumerate()
             .position(|(idx, cmd)| !used[idx] && predicate(shell, cmd))
         {
             used[pos] = true;
-            let mut resolved = shell.clone();
-            if !in_progress[pos].command.is_empty() {
-                resolved.command.clone_from(&in_progress[pos].command);
-            }
-            matched_by_step.insert(*step, resolved);
+            let entry = if turn_commands[pos].in_progress {
+                let mut resolved = shell.clone();
+                if !turn_commands[pos].command.is_empty() {
+                    resolved.command.clone_from(&turn_commands[pos].command);
+                }
+                Some(resolved)
+            } else {
+                // 该后台句柄所属的 ACP 条目已进入终态（但 SYSTEM_MESSAGE 尚未刷盘），原地核销不外溢匹配后续同名新命令。
+                None
+            };
+            matched_by_step.insert(*step, entry);
         }
     }
 }
 
 fn cross_verify_running_shells(
     open_shells: &BTreeMap<u64, OpenShellLaunch>,
-    in_progress: &[ActiveTurnCommand],
+    turn_commands: &[TurnCommandSnapshot],
 ) -> Vec<OpenShellLaunch> {
-    if open_shells.is_empty() || in_progress.is_empty() {
+    if !open_shells.values().any(|s| s.promoted) || !turn_commands.iter().any(|c| c.in_progress) {
         return Vec::new();
     }
-    let mut used = vec![false; in_progress.len()];
+    let mut used = vec![false; turn_commands.len()];
     let mut matched_by_step = BTreeMap::new();
 
-    // 第一轮：优先精确配对已携带原生 taskId 的 ACP commandExecution 条目。
+    // 第一轮：优先精确配对已携带原生 taskId 的 ACP commandExecution 条目（含已结束条目核销）。
     match_shells_pass(
         open_shells,
-        in_progress,
+        turn_commands,
         &mut used,
         &mut matched_by_step,
         |shell, cmd| cmd.explicit_task_id.as_deref() == Some(shell.task_id.as_str()),
     );
-    // 第二轮：按实际执行命令或改写前原始命令 1:1 配对当前轮仍处于 inProgress 的条目（兼容 agy 1.6.2 PreToolUse 改写）。
+    // 第二轮：按时间序与因果时间戳配对实际执行命令或改写前原始命令（兼容 agy 1.6.2 PreToolUse 改写，阻断同名重跑假阳性）。
     match_shells_pass(
         open_shells,
-        in_progress,
+        turn_commands,
         &mut used,
         &mut matched_by_step,
         |shell, cmd| {
             cmd.explicit_task_id.is_none()
                 && (cmd.command == shell.command || cmd.command == shell.original_command)
+                && is_causally_compatible(shell, cmd)
         },
     );
 
-    matched_by_step.into_values().collect()
+    matched_by_step.into_values().flatten().collect()
 }
 
 pub(super) fn build_live_shell_item(shell: &OpenShellLaunch, now: u64) -> Value {
@@ -500,8 +555,8 @@ impl Antigravity {
         has_live_runtime: bool,
         now: u64,
     ) -> Vec<Value> {
-        let in_progress = if has_live_runtime {
-            collect_active_turn_in_progress_commands(c)
+        let turn_commands = if has_live_runtime {
+            collect_active_turn_commands(c)
         } else {
             Vec::new()
         };
@@ -512,7 +567,7 @@ impl Antigravity {
         let Some(entry) = trackers.get_mut(&c.id) else {
             return Vec::new();
         };
-        if in_progress.is_empty() {
+        if !turn_commands.iter().any(|cmd| cmd.in_progress) {
             entry.active_shells.clear();
             return Vec::new();
         }
@@ -521,7 +576,7 @@ impl Antigravity {
             .iter()
             .map(|s| (s.step, s.clone()))
             .collect();
-        let verified = cross_verify_running_shells(&open_map, &in_progress);
+        let verified = cross_verify_running_shells(&open_map, &turn_commands);
         entry.active_shells = verified.clone();
         verified
             .iter()
@@ -537,6 +592,7 @@ impl Antigravity {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = trackers.get_mut(thread_id) {
+                entry.recheck_gen = entry.recheck_gen.wrapping_add(1).max(1);
                 let non_empty = !entry.active_shells.is_empty();
                 entry.active_shells.clear();
                 non_empty
@@ -600,16 +656,77 @@ impl Antigravity {
         thread_id: &str,
         notify_on_change: bool,
     ) -> Vec<OpenShellLaunch> {
+        self.sync_live_background_tasks_inner(thread_id, notify_on_change)
+            .await
+            .0
+    }
+
+    /// 在 `usage_update` 模型步骤边界同步运行中后台任务：若当前轮仍有 `inProgress` 命令尚未完成晋升
+    /// （如 WSL2 9P 异步落盘 `GENERIC(RUNNING)` 或末步无工具 `PLANNER_RESPONSE(DONE)` 存在数百毫秒刷盘延迟），
+    /// 启动有界去重短退避复核，确保模型交回回复后挂起的后台任务零轮询、零漏报点亮。
+    pub(super) async fn sync_live_background_tasks_on_usage_boundary(&self, thread_id: &str) {
+        let (_, needs_flush_recheck) = self.sync_live_background_tasks_inner(thread_id, true).await;
+        if !needs_flush_recheck {
+            return;
+        }
+        let Some(service) = self.weak.upgrade() else {
+            return;
+        };
+        let expected_gen = {
+            let mut trackers = self
+                .live_task_trackers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let entry = trackers.entry(thread_id.to_owned()).or_default();
+            entry.recheck_gen = entry.recheck_gen.wrapping_add(1).max(1);
+            entry.recheck_gen
+        };
+        let tid = thread_id.to_owned();
+        tokio::spawn(async move {
+            #[cfg(not(test))]
+            const RECHECK_DELAYS: &[Duration] =
+                &[Duration::from_millis(220), Duration::from_millis(650)];
+            #[cfg(test)]
+            const RECHECK_DELAYS: &[Duration] = &[Duration::from_millis(25)];
+
+            for delay in RECHECK_DELAYS {
+                tokio::time::sleep(*delay).await;
+                if !service.is_accepting() {
+                    return;
+                }
+                let still_current = service
+                    .live_task_trackers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&tid)
+                    .is_some_and(|entry| entry.recheck_gen == expected_gen);
+                if !still_current {
+                    return;
+                }
+                let (_, keep_rechecking) =
+                    service.sync_live_background_tasks_inner(&tid, true).await;
+                if !keep_rechecking {
+                    return;
+                }
+            }
+        });
+    }
+
+    async fn sync_live_background_tasks_inner(
+        &self,
+        thread_id: &str,
+        notify_on_change: bool,
+    ) -> (Vec<OpenShellLaunch>, bool) {
         if self.deletions.confirmed_thread(thread_id) {
             self.remove_live_task_tracker(thread_id);
-            return Vec::new();
+            return (Vec::new(), false);
         }
         let snapshot = {
             let snap = self.saved.read_snapshot();
             snap.conversations.get(thread_id).cloned()
         };
         let Some(c) = snapshot else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
         let live_rt = self
             .runtimes
@@ -617,12 +734,12 @@ impl Antigravity {
             .await
             .get(thread_id)
             .is_some_and(|rt| rt.client.is_live() && rt.native_session_id == c.native_id);
-        let in_progress = if live_rt && local_store::valid_native_id(&c.native_id) {
-            collect_active_turn_in_progress_commands(&c)
+        let turn_commands = if live_rt && local_store::valid_native_id(&c.native_id) {
+            collect_active_turn_commands(&c)
         } else {
             Vec::new()
         };
-        if in_progress.is_empty() {
+        if !turn_commands.iter().any(|cmd| cmd.in_progress) {
             if notify_on_change {
                 self.clear_live_background_tasks_and_notify(thread_id).await;
             } else {
@@ -631,21 +748,26 @@ impl Antigravity {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 if let Some(entry) = trackers.get_mut(thread_id) {
+                    entry.recheck_gen = entry.recheck_gen.wrapping_add(1).max(1);
                     entry.active_shells.clear();
                 }
             }
-            return Vec::new();
+            return (Vec::new(), false);
         }
 
         let Some(root) = self.resolve_gemini_root(&c.config).await else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
         let mut scanner = {
             let mut trackers = self
                 .live_task_trackers
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut trackers.entry(thread_id.to_owned()).or_default().scanner)
+            trackers
+                .entry(thread_id.to_owned())
+                .or_default()
+                .scanner
+                .clone()
         };
         let native_id = c.native_id.clone();
         let rewound_len = c.rewound_transcript_len;
@@ -660,7 +782,7 @@ impl Antigravity {
         })
         .await;
         let Ok(scanner) = scanned else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
 
         // 异步扫盘返回后再次核对最新内存连接与活跃轮次 `inProgress` 状态，杜绝扫盘期间刚退出导致的滞后假阳性。
@@ -670,15 +792,22 @@ impl Antigravity {
             .await
             .get(thread_id)
             .is_some_and(|rt| rt.client.is_live());
-        let latest_in_progress = {
+        let latest_turn_commands = {
             let snap = self.saved.read_snapshot();
             snap.conversations
                 .get(thread_id)
                 .filter(|cur| current_live_rt && cur.native_id == c.native_id)
-                .map(collect_active_turn_in_progress_commands)
+                .map(collect_active_turn_commands)
                 .unwrap_or_default()
         };
-        let verified = cross_verify_running_shells(&scanner.open_shells, &latest_in_progress);
+        let in_progress_count = latest_turn_commands
+            .iter()
+            .filter(|c| c.in_progress)
+            .count();
+        let verified = cross_verify_running_shells(&scanner.open_shells, &latest_turn_commands);
+        let needs_flush_recheck = in_progress_count > 0
+            && (scanner.open_shells.values().any(|s| !s.promoted)
+                || verified.len() < in_progress_count);
         let changed = {
             let mut trackers = self
                 .live_task_trackers
@@ -703,7 +832,7 @@ impl Antigravity {
             self.publish_live_background_tasks_status(thread_id, items)
                 .await;
         }
-        verified
+        (verified, needs_flush_recheck)
     }
 
     /// `/api/read/backgroundTasks`：返回指定 Antigravity 会话当前双证据确认的只读运行中后台 Shell 命令列表。
@@ -768,12 +897,22 @@ impl Antigravity {
 mod tests {
     use super::*;
 
+    fn in_prog_cmd(command: &str, started_at_ms: Option<u64>) -> TurnCommandSnapshot {
+        TurnCommandSnapshot {
+            command: command.to_owned(),
+            explicit_task_id: None,
+            in_progress: true,
+            started_at_ms,
+            completed_at_ms: None,
+        }
+    }
+
     #[test]
-    fn live_scanner_excludes_timers_foreground_and_clears_on_system_exit_or_rewind() {
+    fn live_scanner_excludes_timers_foreground_unyielded_slow_commands_and_clears_on_exit() {
         let mut scanner = LiveShellScanner::default();
         scanner.reset("sess-1", PathBuf::from("/tmp/transcript_full.jsonl"));
 
-        // 1. 普通前台命令（DONE）与 schedule 定时器（RUNNING）均不得进入实时后台 Shell 列表。
+        // 1. 普通前台快命令（DONE）、schedule 定时器（RUNNING）及尚未交回回复的非守护慢命令均不得点亮实时后台列表。
         scanner.observe_row(&json!({
             "type": "USER_INPUT",
             "step_index": 0,
@@ -808,7 +947,7 @@ mod tests {
         }));
         assert!(scanner.open_shells.is_empty());
 
-        // 2. 超时转入后台的 run_command 命中原生启动回执。
+        // 2. 非守护 run_command 超出 WaitMsBeforeAsync 产生 task-4，但在模型继续调 manage_task 或空文本等待期间保持 promoted=false。
         scanner.observe_row(&json!({
             "type": "GENERIC",
             "source": "MODEL",
@@ -817,16 +956,47 @@ mod tests {
             "content": "Created At: 2026-12-21T10:00:10Z\nTool is running as a background task with task id: sess-1/task-4\nTask Description: git diff src/app.rs\nTask logs are available at: file:///tmp/task-4.log"
         }));
         assert_eq!(scanner.open_shells.len(), 1);
-        let shell = scanner.open_shells.get(&4).unwrap();
-        assert_eq!(shell.task_id, "sess-1/task-4");
-        assert_eq!(shell.command, "git diff src/app.rs");
-        assert!(shell.started_at_ms.is_some());
+        assert!(!scanner.open_shells[&4].promoted);
+        let in_prog = vec![in_prog_cmd("git diff src/app.rs", None)];
+        assert!(
+            cross_verify_running_shells(&scanner.open_shells, &in_prog).is_empty(),
+            "模型仍在同轮前台执行/等待期间，超过 10s 的普通非守护命令不得误报为后台任务"
+        );
 
-        // 3. 双证据交叉核验：ACP 条目仍 inProgress 时产出 running/shell/canStop=false；一旦 completed 立即清零。
-        let in_prog = vec![ActiveTurnCommand {
-            command: "git diff src/app.rs".into(),
-            explicit_task_id: None,
-        }];
+        scanner.observe_row(&json!({
+            "type": "PLANNER_RESPONSE",
+            "source": "MODEL",
+            "status": "DONE",
+            "model": "gemini",
+            "step_index": 5,
+            "content": "先检查任务状态",
+            "tool_calls": [
+                { "name": "manage_task", "args": { "Action": "status", "TaskId": "sess-1/task-4" } }
+            ]
+        }));
+        scanner.observe_row(&json!({
+            "type": "GENERIC",
+            "source": "MODEL",
+            "status": "DONE",
+            "step_index": 6,
+            "content": "RUNNING"
+        }));
+        assert!(
+            cross_verify_running_shells(&scanner.open_shells, &in_prog).is_empty(),
+            "继续调用 manage_task 轮询期间仍属前台执行链，不得晋升为后台任务"
+        );
+
+        // 3. 模型输出无 tool_calls 的非空回复交回控制权而 task-4 仍未退出（含 OPT-036 分页器挂起场景），立即晋升点亮。
+        scanner.observe_row(&json!({
+            "type": "PLANNER_RESPONSE",
+            "source": "MODEL",
+            "status": "DONE",
+            "model": "gemini",
+            "step_index": 7,
+            "content": "审阅完成，后台命令仍在运行。"
+        }));
+        let shell = scanner.open_shells.get(&4).unwrap();
+        assert!(shell.promoted);
         let verified = cross_verify_running_shells(&scanner.open_shells, &in_prog);
         assert_eq!(verified.len(), 1);
         let item = build_live_shell_item(&verified[0], shell.started_at_ms.unwrap() + 5_000);
@@ -843,10 +1013,83 @@ mod tests {
             "type": "SYSTEM_MESSAGE",
             "source": "SYSTEM",
             "status": "DONE",
-            "step_index": 5,
+            "step_index": 8,
             "content": "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-21T10:01:40Z sender=sess-1/task-4 priority=MESSAGE_PRIORITY_HIGH content=Task id \"sess-1/task-4\" finished with result:\nDuration: 1m30s\nCommand exited with code 0.\n</SYSTEM_MESSAGE>"
         }));
         assert!(scanner.open_shells.is_empty());
+    }
+
+    #[test]
+    fn live_scanner_promotes_daemon_immediately_and_blocks_same_command_rerun_false_positive() {
+        let mut scanner = LiveShellScanner::default();
+        scanner.reset("sess-daemon", PathBuf::from("/tmp/transcript_full.jsonl"));
+        scanner.observe_row(&json!({
+            "type": "PLANNER_RESPONSE",
+            "source": "MODEL",
+            "status": "DONE",
+            "model": "gemini",
+            "step_index": 1,
+            "tool_calls": [
+                { "name": "run_command", "args": { "CommandLine": "npm run dev", "IsDaemon": true } }
+            ]
+        }));
+        scanner.observe_row(&json!({
+            "type": "GENERIC",
+            "source": "MODEL",
+            "status": "RUNNING",
+            "step_index": 2,
+            "content": "Created At: 2026-12-21T10:00:10Z\nTool is running as a background task with task id: sess-daemon/task-2\nTask Description: npm run dev\nTask logs are available at: file:///tmp/task-2.log"
+        }));
+        let bg_ms = scanner.open_shells[&2].started_at_ms.unwrap();
+        assert!(
+            scanner.open_shells[&2].promoted,
+            "IsDaemon: true 必须在启动回执落盘瞬间立即识别为后台任务"
+        );
+
+        // 场景 A：第一次 npm run dev 已在 ACP 退出（completed），SYSTEM_MESSAGE 尚未刷盘，模型立即重跑第二次 npm run dev（刚进 0~10s 同步窗）。
+        let rerun_after_exit = vec![
+            TurnCommandSnapshot {
+                command: "npm run dev".into(),
+                explicit_task_id: None,
+                in_progress: false,
+                started_at_ms: Some(bg_ms - 1_000),
+                completed_at_ms: Some(bg_ms + 500),
+            },
+            TurnCommandSnapshot {
+                command: "npm run dev".into(),
+                explicit_task_id: None,
+                in_progress: true,
+                started_at_ms: Some(bg_ms + 600),
+                completed_at_ms: None,
+            },
+        ];
+        assert!(
+            cross_verify_running_shells(&scanner.open_shells, &rerun_after_exit).is_empty(),
+            "已退出的前序同名命令必须原地核销旧句柄，不得在重跑同步窗口期造成假阳性"
+        );
+
+        // 场景 B：前序同名命令是早已同步跑完的快命令（completed_at << bg_ms），随后第二次同名命令真正作为守护后台运行。
+        let fast_then_daemon = vec![
+            TurnCommandSnapshot {
+                command: "npm run dev".into(),
+                explicit_task_id: None,
+                in_progress: false,
+                started_at_ms: Some(bg_ms - 20_000),
+                completed_at_ms: Some(bg_ms - 19_500),
+            },
+            TurnCommandSnapshot {
+                command: "npm run dev".into(),
+                explicit_task_id: None,
+                in_progress: true,
+                started_at_ms: Some(bg_ms - 1_000),
+                completed_at_ms: None,
+            },
+        ];
+        assert_eq!(
+            cross_verify_running_shells(&scanner.open_shells, &fast_then_daemon).len(),
+            1,
+            "前序早已结束的同名快命令不得误吞后续真正在运行的后台守护命令"
+        );
     }
 
     #[test]
@@ -898,7 +1141,7 @@ mod tests {
             "step_index": 10,
             "tool_calls": [
                 { "name": "view_file", "args": { "AbsolutePath": "/repo/huge.rs" } },
-                { "name": "run_command", "args": { "CommandLine": "cargo test --workspace" } }
+                { "name": "run_command", "args": { "CommandLine": "cargo test --workspace", "IsDaemon": true } }
             ]
         }));
         // 前序并发只读工具在紧凑转录中发生 content 截断，不得打断同批后续后台命令识别。
@@ -910,7 +1153,7 @@ mod tests {
             "truncated_fields": ["content"],
             "content": "truncated..."
         }));
-        // PreToolUse 钩子将 CommandLine 改写为带环境变量的实际执行命令，agy 1.6.2 ACP 与回执同步展示改写后命令。
+        // PreToolUse 钩子将 CommandLine 改写为带环境变量的实际执行命令，agy 1.6.2 ACP 与回执同步展示改写后命令并继承 IsDaemon。
         scanner.observe_row(&json!({
             "type": "GENERIC",
             "source": "MODEL",
@@ -922,15 +1165,13 @@ mod tests {
             .open_shells
             .get(&12)
             .expect("rewritten shell tracked");
+        assert!(shell.promoted);
         assert_eq!(shell.command, "RUST_BACKTRACE=1 cargo test --workspace");
         assert_eq!(shell.original_command, "cargo test --workspace");
 
         let verified = cross_verify_running_shells(
             &scanner.open_shells,
-            &[ActiveTurnCommand {
-                command: "RUST_BACKTRACE=1 cargo test --workspace".into(),
-                explicit_task_id: None,
-            }],
+            &[in_prog_cmd("RUST_BACKTRACE=1 cargo test --workspace", None)],
         );
         assert_eq!(verified.len(), 1);
         assert_eq!(

@@ -320,7 +320,7 @@ async fn background_task_records_read_native_identity_without_replacing_managed_
     let rows = [
         json!({"type":"USER_INPUT","step_index":0,"content":"测试"}),
         json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","model":"m","step_index":1,
-            "tool_calls":[{"name":"run_command","args":{"CommandLine":"test"}}]}),
+            "tool_calls":[{"name":"run_command","args":{"CommandLine":"test","IsDaemon":true}}]}),
         json!({"type":"GENERIC","source":"MODEL","status":"RUNNING","step_index":2,
             "content":"Tool is running as a background task with task id: audit/task-2"}),
         json!({"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE","step_index":3,
