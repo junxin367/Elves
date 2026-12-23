@@ -1,4 +1,4 @@
-import { type ContextMenuItem, Icon, cn, copyText } from "@elves/ui";
+import { type ContextMenuItem, Icon, cn, copyRichContent, copyText } from "@elves/ui";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { canForkOrRewind } from "../../../../../assets/harness/core/action-guards.js";
 import { MarkdownView } from "../../engines/markdown";
@@ -27,6 +27,7 @@ import {
   bindConversationPaneFocusTracking,
   detachAutoFollowBeforeScrollNavigate,
   executeCopyTranscriptItem,
+  handleConversationPaneNativeCopy,
   isPaneAllowForkEnabled,
   resolvePaneCollectedQuoteCount,
 } from "./conversationPaneModel";
@@ -333,8 +334,8 @@ function ConversationTranscriptStage({ props, refs, state, handlers }: Conversat
           collectedQuoteCount={resolvePaneCollectedQuoteCount(props)}
           onReturnToConversationFromMobileScreen={props.onReturnToConversationFromMobileScreen}
           // 按 6072e9be6 恢复（LP-0657 / LP-0848）：旧位置 assets/harness/features/quotes/toolbar.js:187,239-246；
-          // 手机全屏留页收集不抢先展开底层输入区；桌面划词复制走统一 copyText（带降级与 Toast 反馈）。
-          onCopySelection={props.onCopySelection ?? (text => void copyText(text))}
+          // 手机全屏留页收集不抢先展开底层输入区；桌面划词复制在含完整行内引用/@文件/Skill 标签时写入富文本剪贴板，否则走 copyText。
+          onCopySelection={props.onCopySelection ?? ((text, richHtml) => void (richHtml ? copyRichContent({ plain: text, html: richHtml }) : copyText(text)))}
           onQuoteSelection={payload => {
             if (!payload.inMobileFullScreen) onExpandComposerForQuote();
             dispatchQuoteSelectionInPane({
@@ -529,6 +530,9 @@ export function ConversationPane(props: ConversationPaneProps & { readonly media
       data-binding-epoch={pane.bindingEpoch}
       data-window-mode={windowMode}
       data-readonly={pane.capabilities.readOnly ? "true" : "false"}
+      onCopy={event => {
+        handleConversationPaneNativeCopy(event.nativeEvent, paneRootRef.current);
+      }}
       className={cn("conversation-pane flex h-full min-h-0 w-full min-w-0 flex-1 flex-col bg-bg text-fg", className)}
     >
       {/* 按 v0.1.3 基线还原（UIP-0362）：向只读子智能体 36px 元信息条传递真实实例 backend 与模型/思考深度，无模型时不填充伪文案。 */}

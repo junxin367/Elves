@@ -857,6 +857,12 @@
   transition: border-color 120ms ease, background-color 120ms ease;
 }
 
+/* 排队消息行（34px / 移动端 36px 固定单行）内的行内短引用与文件提及胶囊垂直居中对齐，不撑高行盒。 */
+.queued-message-text.is-rich > .queued-inline-quote {
+  vertical-align: middle;
+  max-width: min(65%, 200px);
+}
+
 .inline-quote-icon {
   color: var(--muted);
 }

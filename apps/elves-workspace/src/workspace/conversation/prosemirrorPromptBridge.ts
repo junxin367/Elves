@@ -84,6 +84,7 @@ export {
   consumePromptInputMeta,
   createPromptEndFocusController,
   focusPromptEditorAtEnd,
+  formatFileMentionLimitError,
   getMountedProseMirrorRuntime,
   notifyPromptEndFocusSync,
   registerPromptEndFocusSyncListener,
@@ -138,6 +139,65 @@ export function insertProseMirrorSkillAtSlash(
     appendedSpace: Boolean(res.appendedSpace),
     caretPos: res.caretPos,
     plainCaretOffset,
+  };
+}
+
+export interface InsertProseMirrorFileMentionResult {
+  readonly inserted: boolean;
+  readonly limitReached?: boolean;
+  readonly appendedSpace?: boolean;
+  readonly caretPos?: number;
+  readonly plainCaretOffset?: number;
+  readonly path?: string;
+  readonly isDir?: boolean;
+}
+
+/**
+ * 用户要求会话编辑区 `@` 搜索并选择工作区文件/目录后立即变成 `.inline-file` 行内原子标签（对齐 `/` 选择 Skill 的单事务链路）：
+ * - 单条 ProseMirror 事务完成删除 `@query` + 插入 `fileMention` 原子节点 + 右侧非水平空白自动补 1 个真实空格，支持 Ctrl+Z 一步完整撤销；
+ * - 新建会话（`$new`）模式下自动从宿主上下文补齐当前 `projectId`，确保切换项目后保留来源项目标识。
+ */
+export function insertProseMirrorFileMentionAtRange(
+  pmHost: HTMLElement | null | undefined,
+  range: { readonly pmFrom?: number; readonly pmTo?: number; readonly queryStart?: number; readonly queryEnd?: number },
+  fileMention: { readonly path: string; readonly isDir?: boolean; readonly projectId?: string; readonly unresolved?: boolean },
+): InsertProseMirrorFileMentionResult {
+  const runtime = getMountedProseMirrorRuntime(pmHost ?? null);
+  if (!runtime || runtime.isDestroyed()) return { inserted: false };
+  const pmModule = runtime.getModule();
+  const controller = runtime.getController();
+  if (!pmModule || !controller || controller.view.isDestroyed || typeof pmModule.insertPmFileMentionAtRange !== "function") {
+    return { inserted: false };
+  }
+  const hostCtx = fileMentionHostByElement.get(runtime.element);
+  const prepared = prepareFileMentionInsertPayload(fileMention, {
+    destroyed: false,
+    readOnly: false,
+    disabled: controller.getDisabled(),
+    hasTarget: hostCtx?.hasTarget ? hostCtx.hasTarget() : true,
+    isCreating: hostCtx?.isCreating ? hostCtx.isCreating() : false,
+    currentProjectId: hostCtx?.getCurrentProjectId ? hostCtx.getCurrentProjectId() : "",
+  });
+  if (!prepared.ok) return { inserted: false };
+  const res = pmModule.insertPmFileMentionAtRange(runtime.element, range, {
+    ...prepared.payload,
+    ...(fileMention.unresolved ? { unresolved: true } : {}),
+  });
+  if (!res) return { inserted: false };
+  if (res.limitReached) {
+    return { inserted: false, limitReached: true };
+  }
+  if (!controller.view.isDestroyed && typeof controller.view.focus === "function") {
+    controller.view.focus();
+  }
+  const plainCaretOffset = computePlainCaretOffsetFromPmState(controller.view.state, 0).caretOffset;
+  return {
+    inserted: true,
+    appendedSpace: Boolean(res.appendedSpace),
+    caretPos: res.caretPos,
+    plainCaretOffset,
+    path: res.path ?? prepared.payload.path,
+    isDir: res.isDir ?? prepared.payload.isDir,
   };
 }
 

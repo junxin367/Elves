@@ -36,9 +36,8 @@ import {
   resolveNextEnabledAutocompleteIndex,
   setPendingSlashPromptOptimizationText,
 } from "./composerAutocompleteModel";
-import { formatFileMentionToken } from "./composerFileMentions";
 import type { ConversationBackend, FileMentionChip, InlineQuoteChip, SkillChip } from "./conversationCoreModel";
-import { selectSlashSkillItem } from "./usePromptComposerInputHelpers";
+import { selectAtFileMentionItem, selectSlashSkillItem } from "./usePromptComposerInputHelpers";
 
 /**
  * 按 6072e9be6 恢复（LP-0529）：旧位置 assets/harness/features/composer/session-menu-controller.js:213-236,1065-1067。
@@ -476,13 +475,17 @@ export function useComposerAutocomplete(params: {
 
   const handleSelectFileMention = useCallback(
     (file: WorkspaceFileCandidate, query: ActiveTriggerQuery) => {
-      const token = `${formatFileMentionToken(file.path, Boolean(file.isDir))} `;
-      const { nextText, nextCaret } = applyInlineTriggerReplacement(params.text, query, token);
-      params.onTextChange(nextText);
-      setCaretPos(nextCaret);
-      params.onSelectFileMentionItem?.({ path: file.path, isDir: file.isDir, projectId: file.projectId, projectName: file.projectName });
+      selectAtFileMentionItem(file, query, {
+        text: params.text,
+        pmHost: params.pmHostRef?.current ?? null,
+        existingFileMentions: params.fileMentions,
+        onTextChange: params.onTextChange,
+        onCaretChange: setCaretPos,
+        onSelectFileMentionItem: params.onSelectFileMentionItem,
+        onNotice: params.onNotice,
+      });
     },
-    [params.onSelectFileMentionItem, params.onTextChange, params.text],
+    [params.fileMentions, params.onNotice, params.onSelectFileMentionItem, params.onTextChange, params.pmHostRef, params.text],
   );
 
   return {

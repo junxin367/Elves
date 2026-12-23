@@ -12,11 +12,16 @@ import {
   hasTransferFiles,
   readImageFilesBatch,
 } from "./composerAttachments";
-import { type ActiveTriggerQuery, type SlashAutocompleteItem, applyInlineTriggerReplacement } from "./composerAutocompleteModel";
-import { MAX_FILE_MENTIONS, MAX_INLINE_QUOTES } from "./composerFileMentions";
+import { type ActiveTriggerQuery, type SlashAutocompleteItem, type WorkspaceFileCandidate, applyInlineTriggerReplacement } from "./composerAutocompleteModel";
+import { MAX_FILE_MENTIONS, MAX_INLINE_QUOTES, formatFileMentionToken } from "./composerFileMentions";
 import type { ComposerAttachmentRef, ConversationBackend, FileMentionChip, InlineQuoteChip, SkillChip } from "./conversationCoreModel";
 import { type DesktopLocalInputsBridge, type ExtendedComposerAttachmentRef, getDesktopLocalInputsBridge, pickDesktopLocalInputs } from "./localInputsBridge";
-import { getMountedProseMirrorRuntime, insertProseMirrorSkillAtSlash } from "./prosemirrorPromptBridge";
+import {
+  formatFileMentionLimitError,
+  getMountedProseMirrorRuntime,
+  insertProseMirrorFileMentionAtRange,
+  insertProseMirrorSkillAtSlash,
+} from "./prosemirrorPromptBridge";
 
 export const MAX_CODEX_SKILLS = 16;
 
@@ -521,6 +526,73 @@ export function selectSlashSkillItem(item: SlashAutocompleteItem, query: ActiveT
   options.onTextChange(nextText);
   options.onCaretChange(nextCaret);
   if (skillPayload.path || skillPayload.name) options.onSelectSkillItem?.({ ...skillPayload, _offset: query.start });
+  return { blocked: false, insertedViaProseMirror: false };
+}
+
+export interface SelectAtFileMentionItemOptions {
+  readonly text: string;
+  readonly pmHost?: HTMLElement | null;
+  readonly existingFileMentions?: readonly FileMentionChip[];
+  readonly onTextChange: (nextText: string) => void;
+  readonly onCaretChange: (nextCaret: number) => void;
+  readonly onSelectFileMentionItem?: (mention: FileMentionChip) => void;
+  readonly onNotice?: (message: string, isError?: boolean) => void;
+}
+
+export interface SelectAtFileMentionItemResult {
+  readonly blocked: boolean;
+  readonly insertedViaProseMirror: boolean;
+}
+
+/**
+ * 用户要求会话编辑区输入 `@` 选择工作区文件/目录后，立即替换为 `.inline-file` 行内原子标签（与 `/` 选择 Skill 标签一致）：
+ * - 优先走 ProseMirror `insertProseMirrorFileMentionAtRange` 单事务删除 `@query` 并插入 `fileMention` 节点（右侧非水平空白自动补 1 个空格，Ctrl+Z 一步完整撤销）；
+ * - 达到 32 个上限时拦截并提示，绝不退化为纯文本 `@path`；仅在无 ProseMirror 视图的纯 textarea / 无头单测回退路径走纯文本替换。
+ */
+export function selectAtFileMentionItem(
+  file: WorkspaceFileCandidate,
+  query: ActiveTriggerQuery,
+  options: SelectAtFileMentionItemOptions,
+): SelectAtFileMentionItemResult {
+  const emitLimitNotice = () => {
+    const msg = formatFileMentionLimitError(MAX_FILE_MENTIONS);
+    if (options.onNotice) options.onNotice(msg, true);
+    else showToast(msg, { variant: "error" });
+  };
+  if ((options.existingFileMentions?.length ?? 0) >= MAX_FILE_MENTIONS) {
+    emitLimitNotice();
+    return { blocked: true, insertedViaProseMirror: false };
+  }
+
+  const pmResult = insertProseMirrorFileMentionAtRange(
+    options.pmHost ?? null,
+    { queryStart: query.start, queryEnd: query.end },
+    {
+      path: file.path,
+      isDir: Boolean(file.isDir),
+      ...(file.projectId ? { projectId: file.projectId } : {}),
+    },
+  );
+  if (pmResult.limitReached) {
+    emitLimitNotice();
+    return { blocked: true, insertedViaProseMirror: false };
+  }
+  if (pmResult.inserted) {
+    if (typeof pmResult.plainCaretOffset === "number") options.onCaretChange(pmResult.plainCaretOffset);
+    return { blocked: false, insertedViaProseMirror: true };
+  }
+
+  const token = `${formatFileMentionToken(file.path, Boolean(file.isDir))} `;
+  const { nextText, nextCaret } = applyInlineTriggerReplacement(options.text, query, token);
+  options.onTextChange(nextText);
+  options.onCaretChange(nextCaret);
+  options.onSelectFileMentionItem?.({
+    path: file.path,
+    isDir: file.isDir,
+    ...(file.projectId ? { projectId: file.projectId } : {}),
+    ...(file.projectName ? { projectName: file.projectName } : {}),
+    _offset: query.start,
+  });
   return { blocked: false, insertedViaProseMirror: false };
 }
 

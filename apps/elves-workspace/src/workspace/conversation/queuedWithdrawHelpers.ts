@@ -208,6 +208,7 @@ export function extractQueuedInputParts(message: Readonly<Record<string, unknown
     });
   }
 
+  const hasDraftInlineQuotes = Array.isArray(composerDraft?.inlineQuotes) && inlineQuotes.length > 0;
   const rawQuotes = Array.isArray(composerDraft?.quotes)
     ? composerDraft.quotes
     : Array.isArray(ctx?.quotes)
@@ -218,8 +219,11 @@ export function extractQueuedInputParts(message: Readonly<Record<string, unknown
   rawQuotes.forEach((raw, index) => {
     const normalized = normalizeQuoteRecord(raw, index);
     if (!normalized) return;
-    if (normalized.inline) inlineQuotes.push(normalized.inline);
-    else if (normalized.top) quotes.push(normalized.top);
+    if (normalized.inline) {
+      if (!hasDraftInlineQuotes) inlineQuotes.push(normalized.inline);
+    } else if (normalized.top) {
+      quotes.push(normalized.top);
+    }
   });
 
   return { text: fallbackText, skills, fileMentions, inlineQuotes, quotes };

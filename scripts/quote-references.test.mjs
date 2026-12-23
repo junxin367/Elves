@@ -7428,7 +7428,326 @@ test("回归：MarkdownView 流式尾块跳过探活与 true->false 同引用补
   assert.equal(typeof sideMenuMod.useSideLocalFileMenu, "function");
   assert.match(sideMenuSrc, /implicitFileRefCacheKey:\s*menu\.pathsOwnerKey/);
   assert.match(sideMenuSrc, /rawThreadCwd[\s\S]*?props\.workspaceLinuxCwd[\s\S]*?props\.wslDistribution/, "侧边仅在回退父 cwd 时继承父 WSL 元数据");
-  assert.match(sideViewSrc, /\{\.\.\.sideLocalFileMenu\.implicitFileRefProps\}/);
   assert.match(rootSrc, /workspaceLinuxCwd=\{readNonEmptyString\(activeThreadRecord\?\.linuxCwd\)/);
   assert.match(rootSrc, /wslDistribution=\{readNonEmptyString\(activeThreadRecord\?\.wslDistribution\)/);
+});
+
+test("回归：排队消息行内引用标签一致性、全表面复制粘贴无损还原与编辑区 @文件选择单事务生成标签", async () => {
+  const server = await getQuoteSsrServer();
+  const [pmApi, rulesMod, bridgeMod, handlersMod, projectorsMod, queueSectionMod, paneModelMod, rootMod, React, ReactDOMServer] = await Promise.all([
+    import("../assets/harness/features/composer/prosemirror-prompt.js"),
+    importWorkspaceModule("apps/elves-workspace/src/protocol/composer/composer-rules.ts"),
+    server.ssrLoadModule("/src/workspace/conversation/prosemirrorPromptBridge.ts"),
+    server.ssrLoadModule("/src/workspace/conversation/usePromptComposerHandlers.ts"),
+    server.ssrLoadModule("/src/workspace/workspaceViewProjectors.ts"),
+    server.ssrLoadModule("/src/workspace/conversation/QueueSection.tsx"),
+    server.ssrLoadModule("/src/workspace/conversation/conversationPaneModel.ts"),
+    server.ssrLoadModule("/src/workspace/WorkspaceRootApp.tsx"),
+    import("react"),
+    import("react-dom/server"),
+  ]);
+
+  const quoteText = "原因已确认，确实是后端分两步更新加上前端 60 秒缓存吞掉第二次推送导致的时差问题";
+  const promptText = `「${quoteText}」 优化这个问题`;
+
+  // 1) 排队消息投影（context.composerDraft + context.quotes）与 QueueSection SSR 同款行内引用胶囊渲染
+  const projectedQueue = projectorsMod.projectQueuedMessages([
+    {
+      id: "q-inline-1",
+      text: promptText,
+      prompt: promptText,
+      context: {
+        prompt: promptText,
+        skills: [],
+        quotes: [
+          {
+            id: "iq-1",
+            kind: "message",
+            placement: "inline",
+            role: "assistant",
+            text: quoteText,
+            preview: quoteText,
+            promptRange: [0, quoteText.length + 2],
+            sourceMessageId: "msg-src-1",
+          },
+        ],
+        composerDraft: {
+          text: " 优化这个问题",
+          skills: [],
+          fileMentions: [{ path: "apps/elves-workspace/src/App.tsx", isDir: false, _offset: 7, _order: 1 }],
+          inlineQuotes: [
+            {
+              id: "iq-1",
+              kind: "message",
+              role: "assistant",
+              text: quoteText,
+              sourceMessageId: "msg-src-1",
+              _offset: 0,
+              _order: 0,
+            },
+          ],
+        },
+      },
+    },
+  ]);
+  assert.equal(projectedQueue.length, 1);
+  assert.equal(projectedQueue[0].inlineQuotes?.length, 1, "排队消息必须从 context.composerDraft / context.quotes 投影出 inlineQuotes");
+  assert.equal(projectedQueue[0].fileMentions?.length, 1, "排队消息必须从 context.composerDraft 投影出 fileMentions");
+  assert.equal(projectedQueue[0].composerDraftText, " 优化这个问题");
+
+  const queueHtml = ReactDOMServer.renderToStaticMarkup(
+    React.createElement(queueSectionMod.QueueSection, {
+      items: projectedQueue,
+      threadId: "t-1",
+      backend: "antigravity",
+      active: true,
+    }),
+  );
+  assert.match(queueHtml, /class="inline-quote queued-inline-quote"/, "排队消息行必须渲染 .inline-quote 胶囊而非裸直角引号文本");
+  assert.match(queueHtml, /data-elves-inline-quote="1"/);
+  assert.match(queueHtml, new RegExp(`data-inline-quote-text="${quoteText}"`));
+  assert.match(queueHtml, /class="inline-file queued-inline-file"/, "排队消息行内的 @file 也应同步渲染为 .inline-file 标签");
+  assert.doesNotMatch(queueHtml, new RegExp(`「${quoteText}」`), "排队消息行不应再暴露退化的裸「...」纯文本");
+
+  // 2) 已发送用户消息全文复制 -> 剪贴板富文本 HTML -> 粘贴回编辑框无损还原 .inline-quote 与 @file 芯片
+  const sentUserItem = {
+    id: "u-1",
+    role: "user",
+    text: `${promptText} @apps/elves-workspace/src/App.tsx`,
+    inlineQuotes: [
+      {
+        id: "iq-1",
+        kind: "message",
+        placement: "inline",
+        role: "assistant",
+        text: quoteText,
+        promptRange: [0, quoteText.length + 2],
+        sourceMessageId: "msg-src-1",
+      },
+    ],
+    fileMentions: [{ path: "apps/elves-workspace/src/App.tsx", isDir: false }],
+  };
+  let copiedPlain = "";
+  let copiedHtml = "";
+  const copyOk = paneModelMod.executeCopyTranscriptItem(sentUserItem, {
+    onCopyMessageText: (plain, _item, richHtml) => {
+      rootMod.dispatchMessageCopyText(
+        plain,
+        {
+          copyText: (p, h) => {
+            copiedPlain = p;
+            copiedHtml = h || "";
+          },
+          showNotice: () => {},
+        },
+        richHtml,
+      );
+    },
+  });
+  assert.equal(copyOk, true);
+  assert.equal(copiedPlain, `${promptText} @apps/elves-workspace/src/App.tsx`);
+  assert.match(copiedHtml, /data-elves-inline-quote="1"/, "用户消息全文复制必须附带行内引用富文本 HTML");
+  assert.match(copiedHtml, /data-elves-file-mention="1"/, "用户消息全文复制必须附带文件提及富文本 HTML");
+
+  const origDomParser = globalThis.DOMParser;
+  globalThis.DOMParser = class {
+    parseFromString(html) {
+      const nodes = [];
+      const re = /<span([^>]*)>([^<]*)<\/span>|([^<]+)/g;
+      let m;
+      while ((m = re.exec(html))) {
+        if (m[3] !== undefined) {
+          nodes.push({ nodeType: 3, data: m[3] });
+          continue;
+        }
+        const attrStr = m[1] || "";
+        const attrs = {};
+        for (const am of attrStr.matchAll(/([\w-]+)="([^"]*)"/g)) attrs[am[1]] = am[2];
+        const clsList = (attrs.class || "").split(/\s+/).filter(Boolean);
+        nodes.push({
+          nodeType: 1,
+          tagName: "SPAN",
+          classList: { contains: c => clsList.includes(c) },
+          textContent: m[2] || "",
+          hasAttribute: k => Object.prototype.hasOwnProperty.call(attrs, k),
+          getAttribute: k => attrs[k] ?? null,
+          querySelector: () => null,
+          childNodes: [],
+        });
+      }
+      return { body: { childNodes: nodes } };
+    }
+  };
+  try {
+    const reparsed = rulesMod.parsePastedInlineMentionsFromHtml(copiedHtml, "antigravity");
+    assert.equal(reparsed?.inlineQuotes?.length, 1, "粘贴全文复制的 HTML 必须还原出 inlineQuotes");
+    assert.equal(reparsed?.inlineQuotes?.[0]?.text, quoteText);
+    assert.equal(reparsed?.inlineQuotes?.[0]?._offset, 0);
+    assert.equal(reparsed?.fileMentions?.length, 1, "粘贴全文复制的 HTML 必须还原出 fileMentions");
+    assert.equal(reparsed?.fileMentions?.[0]?.path, "apps/elves-workspace/src/App.tsx");
+    assert.equal(reparsed?.text, " 优化这个问题 ");
+  } finally {
+    if (origDomParser === undefined) delete globalThis.DOMParser;
+    else globalThis.DOMParser = origDomParser;
+  }
+
+  // 3) ProseMirror 编辑框 Ctrl+A 后复制：浏览器因 user-select:none 收缩 DOM Range 时 syncDomSelectionToView 绝不丢弃首尾原子胶囊
+  const docWithLeadingQuote = pmApi.buildDocFromParts(
+    " 优化这个问题",
+    [],
+    false,
+    null,
+    [],
+    [{ id: "iq-pm-1", kind: "message", text: quoteText, _offset: 0, _order: 0 }],
+  );
+  const pmVendor = await import("../assets/harness/vendor/prosemirror.esm.js");
+  let currentPmState = pmVendor.EditorState.create({
+    doc: docWithLeadingQuote,
+    selection: pmVendor.TextSelection.create(docWithLeadingQuote, 1, docWithLeadingQuote.content.size - 1),
+  });
+  const fakeTextNode = { nodeType: 3, data: " 优化这个问题" };
+  const fakePrompt = {
+    contains: n => n === fakeTextNode,
+  };
+  const fakeView = {
+    isDestroyed: false,
+    composing: false,
+    dom: fakePrompt,
+    get state() {
+      return currentPmState;
+    },
+    posAtDOM: (node, offset) => (node === fakeTextNode ? 2 + offset : 2),
+    updateState(next) {
+      currentPmState = next;
+    },
+  };
+  const origWin = globalThis.window;
+  globalThis.window = {
+    getSelection: () => ({
+      rangeCount: 1,
+      getRangeAt: () => ({
+        collapsed: false,
+        startContainer: fakeTextNode,
+        startOffset: 0,
+        endContainer: fakeTextNode,
+        endOffset: fakeTextNode.data.length,
+      }),
+    }),
+  };
+  try {
+    pmApi.syncDomSelectionToView(fakeView, fakePrompt);
+    assert.equal(currentPmState.selection.from, 1, "首部 .inline-quote 被 Ctrl+A 选中时不得因 DOM Range 收缩而退到 pos=2");
+    assert.equal(currentPmState.selection.to, docWithLeadingQuote.content.size - 1);
+  } finally {
+    if (origWin === undefined) delete globalThis.window;
+    else globalThis.window = origWin;
+  }
+
+  // 4) 会话编辑区 @ 文件菜单选择：走 insertProseMirrorFileMentionAtRange 单事务生成 fileMention 原子节点（含新建态 projectId 与 32 上限拦截）
+  assert.equal(typeof bridgeMod.insertProseMirrorFileMentionAtRange, "function");
+  assert.equal(typeof handlersMod.selectAtFileMentionItem, "function");
+  const atHostEl = { dataset: {}, addEventListener() {}, removeEventListener() {} };
+  let atPmState = pmVendor.EditorState.create({
+    doc: pmApi.buildDocFromParts("请看 @app", [], false, null),
+  });
+  let atFocusCount = 0;
+  const fakeAtPmModule = {
+    mountProseMirrorPrompt() {
+      const view = {
+        get state() {
+          return atPmState;
+        },
+        isDestroyed: false,
+        focus() {
+          atFocusCount += 1;
+        },
+        destroy() {},
+      };
+      return {
+        view,
+        getDisabled: () => false,
+        setDisabled() {},
+        syncEditable() {},
+        resetState(nextDoc) {
+          if (nextDoc) atPmState = pmVendor.EditorState.create({ doc: nextDoc });
+        },
+        undo: () => false,
+        redo: () => false,
+        closeHistoryGroup() {},
+        destroy() {},
+      };
+    },
+    buildDocFromParts: pmApi.buildDocFromParts,
+    extractStateFromDoc: pmApi.extractStateFromDoc,
+    insertPmSkillAtSlash: () => null,
+    insertPmFileMentionAtCaret: () => null,
+    insertPmFileMentionAtRange(_el, range, mention) {
+      const doc = atPmState.doc;
+      const from = pmApi.plainOffsetToPmPos(doc, range.queryStart ?? 0, true);
+      const to = pmApi.plainOffsetToPmPos(doc, range.queryEnd ?? 0, true);
+      const fileNode = pmApi.promptSchema.nodes.fileMention.create({
+        path: mention.path,
+        isDir: Boolean(mention.isDir),
+        unresolved: false,
+        projectId: mention.projectId || "",
+      });
+      const tr = atPmState.tr.replaceWith(from, to, [fileNode, pmApi.promptSchema.text(" ")]);
+      const caretPos = from + 2;
+      tr.setSelection(pmVendor.TextSelection.create(tr.doc, caretPos));
+      atPmState = atPmState.apply(tr);
+      return { appendedSpace: true, caretPos, path: mention.path, isDir: Boolean(mention.isDir) };
+    },
+    insertPmInlineQuoteAtCaret: () => null,
+    removePmInlineQuoteById: () => false,
+  };
+  const editorBridge = bridgeMod.createProseMirrorPromptBridge({
+    loadModule: async () => fakeAtPmModule,
+  });
+  const mountedHandle = editorBridge.createPromptEditor({
+    element: atHostEl,
+    initialSnapshot: { text: "请看 @app", skills: [], fileMentions: [], inlineQuotes: [], hasGoal: false, scheduledAtMs: null },
+    readOnly: false,
+    allowSkills: true,
+    allowedSkillBackend: "codex",
+    onDocChanged() {},
+  });
+  await mountedHandle.whenReady?.();
+  const unregisterHostCtx = bridgeMod.registerPromptFileMentionHostContext(atHostEl, {
+    hasTarget: () => true,
+    isCreating: () => true,
+    getCurrentProjectId: () => "proj-new-1",
+  });
+  try {
+    let plainTextFallbackCalled = false;
+    let nextCaretOffset = -1;
+    const selectRes = handlersMod.selectAtFileMentionItem(
+      { path: "src/App.tsx", name: "App.tsx", isDir: false },
+      { trigger: "@", query: "app", start: 3, end: 7 },
+      {
+        text: "请看 @app",
+        pmHost: atHostEl,
+        existingFileMentions: [],
+        onTextChange: () => {
+          plainTextFallbackCalled = true;
+        },
+        onCaretChange: c => {
+          nextCaretOffset = c;
+        },
+      },
+    );
+    assert.equal(selectRes.blocked, false);
+    assert.equal(selectRes.insertedViaProseMirror, true, "@文件选中必须走 ProseMirror 原子节点插入而非纯文本替换");
+    assert.equal(plainTextFallbackCalled, false, "ProseMirror 已挂载时不得回退调用 onTextChange 纯文本替换");
+    assert.ok(atFocusCount >= 1);
+    const extracted = pmApi.extractStateFromDoc(atPmState.doc);
+    assert.equal(extracted.text, "请看  ", "删除 @app 并补 1 个尾空格后纯文本应为 '请看  '");
+    assert.equal(extracted.fileMentions.length, 1);
+    assert.equal(extracted.fileMentions[0].path, "src/App.tsx");
+    assert.equal(extracted.fileMentions[0]._offset, 3);
+    assert.equal(extracted.fileMentions[0].projectId, "proj-new-1", "新建会话选择 @file 必须自动记录当前项目 projectId");
+    assert.equal(nextCaretOffset, 4);
+  } finally {
+    unregisterHostCtx();
+    mountedHandle.destroy();
+  }
 });

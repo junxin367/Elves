@@ -539,21 +539,30 @@ export function readBrowserClipboardPayload(): Promise<{ readonly handled?: bool
   return (async () => {
     if (typeof navigator !== "undefined" && navigator.clipboard) {
       if (typeof navigator.clipboard.read === "function") {
-        const items = await navigator.clipboard.read();
-        let text = "";
-        let html = "";
-        for (const item of items) {
-          if (!html && item.types.includes("text/html")) {
-            html = await (await item.getType("text/html")).text();
+        try {
+          const items = await navigator.clipboard.read();
+          let text = "";
+          let html = "";
+          for (const item of items) {
+            if (!html && item.types.includes("text/html")) {
+              html = await (await item.getType("text/html")).text();
+            }
+            if (!text && item.types.includes("text/plain")) {
+              text = await (await item.getType("text/plain")).text();
+            }
           }
-          if (!text && item.types.includes("text/plain")) {
-            text = await (await item.getType("text/plain")).text();
-          }
+          if (text || html) return { handled: true, text, html };
+        } catch {
+          // WebView2 / 远端非安全上下文读取富剪贴板受限时平滑降级至 readText()，避免未捕获拒绝吞掉右键粘贴。
         }
-        if (text || html) return { handled: true, text, html };
-      } else if (typeof navigator.clipboard.readText === "function") {
-        const text = await navigator.clipboard.readText();
-        if (text) return { handled: true, text };
+      }
+      if (typeof navigator.clipboard.readText === "function") {
+        try {
+          const text = await navigator.clipboard.readText();
+          if (text) return { handled: true, text };
+        } catch {
+          return { handled: false };
+        }
       }
     }
     return { handled: false };

@@ -3916,6 +3916,81 @@ export interface ProjectQueuedMessagesOptions {
   readonly queuedActionBusyKeys?: ReadonlySet<string> | readonly string[] | null;
 }
 
+// 用户要求排队消息中的引用与编辑框、已发送消息保持一致的标签显示效果：
+// 后端队列快照（crates/elves-harness/src/queue_input.rs:348-356）将 quotes / skills / composerDraft 置于 context 下，
+// 此处统一合并顶层与 context / composerDraft 元数据，保留行内短引用的 _offset/_order 与 promptRange 供队列行芯片渲染与取回复用。
+function projectQueuedMessageRichMetadata(rec: Record<string, unknown>, ctxObj: Record<string, unknown> | null, itemId: string) {
+  const composerDraftObj =
+    ctxObj?.composerDraft && typeof ctxObj.composerDraft === "object"
+      ? (ctxObj.composerDraft as Record<string, unknown>)
+      : rec.composerDraft && typeof rec.composerDraft === "object"
+        ? (rec.composerDraft as Record<string, unknown>)
+        : null;
+  const rawQuotesList = Array.isArray(rec.quotedReferences)
+    ? rec.quotedReferences
+    : Array.isArray(rec.quotes)
+      ? rec.quotes
+      : Array.isArray(ctxObj?.quotes)
+        ? ctxObj.quotes
+        : Array.isArray(composerDraftObj?.quotes)
+          ? composerDraftObj.quotes
+          : [];
+  const projectedQuotes = projectUserQuotes({ id: itemId, quotes: rawQuotesList } as unknown as ThreadTurnItem);
+  let quotes = projectedQuotes.quotes;
+  if (quotes.length === 0 && Array.isArray(composerDraftObj?.quotes) && rawQuotesList !== composerDraftObj.quotes) {
+    quotes = projectUserQuotes({ id: itemId, quotes: composerDraftObj.quotes } as unknown as ThreadTurnItem).quotes;
+  }
+  const rawDraftInlineQuotes = Array.isArray(rec.inlineQuotes)
+    ? rec.inlineQuotes
+    : Array.isArray(composerDraftObj?.inlineQuotes)
+      ? composerDraftObj.inlineQuotes
+      : null;
+  let inlineQuotes = projectedQuotes.inlineQuotes;
+  if (rawDraftInlineQuotes && rawDraftInlineQuotes.length > 0) {
+    const mapped: InlineQuoteChip[] = [];
+    for (let i = 0; i < rawDraftInlineQuotes.length; i++) {
+      const q = rawDraftInlineQuotes[i] as Record<string, unknown> | null;
+      if (!q || typeof q !== "object") continue;
+      const id = readNonEmptyString(q.id) ?? `${itemId}-iq-${i}`;
+      const text = readNonEmptyString(q.text) ?? readNonEmptyString(q.preview) ?? "";
+      if (!text) continue;
+      const matchedByRange = projectedQuotes.inlineQuotes.find(item => item.id === id) ?? projectedQuotes.inlineQuotes[i];
+      mapped.push({
+        id,
+        kind: q.kind === "code" ? "code" : "message",
+        placement: "inline",
+        text,
+        preview: readNonEmptyString(q.preview) ?? matchedByRange?.preview,
+        ...(matchedByRange?.promptRange ? { promptRange: matchedByRange.promptRange } : {}),
+        role: readNonEmptyString(q.role) ?? matchedByRange?.role,
+        sourceMessageId: readNonEmptyString(q.sourceMessageId) ?? matchedByRange?.sourceMessageId,
+        sourceThreadId: readNonEmptyString(q.sourceThreadId) ?? matchedByRange?.sourceThreadId,
+        language: readNonEmptyString(q.language) ?? matchedByRange?.language,
+        ...(typeof q._offset === "number" && Number.isFinite(q._offset) ? { _offset: q._offset } : {}),
+        ...(typeof q._order === "number" && Number.isSafeInteger(q._order) && q._order >= 0 ? { _order: q._order } : {}),
+      });
+    }
+    if (mapped.length > 0) inlineQuotes = mapped;
+  }
+  const rawFileMentions = Array.isArray(rec.fileMentions)
+    ? rec.fileMentions
+    : Array.isArray(composerDraftObj?.fileMentions)
+      ? composerDraftObj.fileMentions
+      : undefined;
+  const fileMentions = rawFileMentions ? (rawFileMentions.filter(item => item && typeof item === "object") as FileMentionChip[]) : undefined;
+  const rawSkills = Array.isArray(rec.skills)
+    ? rec.skills
+    : Array.isArray(composerDraftObj?.skills)
+      ? composerDraftObj.skills
+      : Array.isArray(ctxObj?.skills)
+        ? ctxObj.skills
+        : undefined;
+  const skills = rawSkills ? (rawSkills.filter(item => item && typeof item === "object") as SkillChip[]) : undefined;
+  const composerDraftText =
+    typeof rec.composerDraftText === "string" ? rec.composerDraftText : typeof composerDraftObj?.text === "string" ? composerDraftObj.text : undefined;
+  return { quotes, inlineQuotes, fileMentions, skills, composerDraftText };
+}
+
 export function projectQueuedMessages(list: readonly ThreadQueueMessage[] | undefined, options: ProjectQueuedMessagesOptions = {}): QueueDisplayItem[] {
   const threadId = readNonEmptyString(options.threadId);
   const activeReceipt = options.activeReceipt ?? null;
@@ -4016,9 +4091,7 @@ export function projectQueuedMessages(list: readonly ThreadQueueMessage[] | unde
         mime: readNonEmptyString(f.mime),
       });
     }
-    const { quotes, inlineQuotes } = projectUserQuotes(rec as ThreadTurnItem);
-    const fileMentions = Array.isArray(rec.fileMentions) ? (rec.fileMentions as FileMentionChip[]) : undefined;
-    const skills = Array.isArray(rec.skills) ? (rec.skills as SkillChip[]) : undefined;
+    const { quotes, inlineQuotes, fileMentions, skills, composerDraftText } = projectQueuedMessageRichMetadata(rec, ctxObj, itemId);
     const rawDelivery = readNonEmptyString(rec.remoteDeliveryState);
     const remoteDeliveryState = rawDelivery === "accepted" || rawDelivery === "queued" ? rawDelivery : undefined;
     const submissionRec = rec.submission && typeof rec.submission === "object" ? (rec.submission as Record<string, unknown>) : null;
@@ -4063,6 +4136,7 @@ export function projectQueuedMessages(list: readonly ThreadQueueMessage[] | unde
       // 按 6072e9be6 恢复（LP-0062 / LP-0643）：旧位置 assets/harness/features/queue/queue.js:722,758，仅显式 false 时禁用，缺省默认可发送。
       canSendNow: rec.canSendNow !== false,
       createdAtMs: typeof rec.createdAtMs === "number" ? rec.createdAtMs : undefined,
+      ...(composerDraftText !== undefined ? { composerDraftText } : {}),
       ...(rawAttachments.length > 0 ? { attachments: rawAttachments } : {}),
       ...(fileMentions && fileMentions.length > 0 ? { fileMentions } : {}),
       ...(skills && skills.length > 0 ? { skills } : {}),

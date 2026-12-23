@@ -50,6 +50,7 @@ export interface QueuedMessageItem {
   readonly canDelete?: boolean;
   readonly createdAtMs?: number;
   readonly attachments?: readonly ComposerAttachmentRef[];
+  readonly composerDraftText?: string;
   readonly fileMentions?: readonly FileMentionChip[];
   readonly skills?: readonly SkillChip[];
   readonly inlineQuotes?: readonly InlineQuoteChip[];

@@ -1,4 +1,4 @@
-import { Button, ConfirmDialog, ContainerDialog, Input, MobileScreen, Spinner, copyText as copyTextToClipboard } from "@elves/ui";
+import { Button, ConfirmDialog, ContainerDialog, Input, MobileScreen, Spinner, copyRichContent, copyText as copyTextToClipboard } from "@elves/ui";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { remoteChannelRoutes } from "../../../../assets/harness/channels.js";
 import { buildComposerGuardSnapshot, evaluateComposerGuards, resolveInstanceEnabledFlag } from "../../../../assets/harness/core/action-guards.js";
@@ -971,15 +971,16 @@ export function canSubmitMainPaneApproval(params: {
 export function dispatchMessageCopyText(
   value: string,
   handlers: {
-    readonly copyText: (text: string) => void;
+    readonly copyText: (text: string, richHtml?: string) => void;
     readonly showNotice: (message: string, isError?: boolean) => void;
   },
+  richHtml?: string,
 ): boolean {
   if (!value || !value.trim()) {
     handlers.showNotice("这条消息没有可复制的文字");
     return false;
   }
-  handlers.copyText(value);
+  handlers.copyText(value, richHtml);
   return true;
 }
 
@@ -4438,19 +4439,20 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   );
 
   const copyText = useCallback(
-    (value: string) => {
+    (value: string, richHtml?: string) => {
       if (!value) return;
-      void copyTextToClipboard(value).then(
+      const op = richHtml ? copyRichContent({ plain: value, html: richHtml }, { silent: true }) : copyTextToClipboard(value, { silent: true });
+      void op.then(
         ok => showNotice(ok ? "已复制" : "无法复制，请手动选择内容。", !ok),
         () => showNotice("无法复制，请手动选择内容。", true),
       );
     },
     [showNotice],
   );
-  // 按 6072e9be6 恢复（LP-0562）：空文本消息点击复制触发明确中文提示「这条消息没有可复制的文字」。
+  // 按 6072e9be6 恢复（LP-0562）并保留行内引用/文件/技能富标签剪贴板 HTML：空文本消息点击复制触发明确中文提示「这条消息没有可复制的文字」。
   const handleCopyMessageText = useCallback(
-    (value: string) => {
-      dispatchMessageCopyText(value, { copyText, showNotice });
+    (value: string, _item?: unknown, richHtml?: string) => {
+      dispatchMessageCopyText(value, { copyText, showNotice }, richHtml);
     },
     [copyText, showNotice],
   );

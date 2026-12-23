@@ -22,6 +22,8 @@ import {
   type PasteNoticeRecord,
   type PastedCodexSkillsPayload,
   type PastedInlineMentionsPayload,
+  type SelectAtFileMentionItemOptions,
+  type SelectAtFileMentionItemResult,
   type SelectSlashSkillItemOptions,
   type SelectSlashSkillItemResult,
   applyPastedCodexSkills,
@@ -29,6 +31,7 @@ import {
   handlePastedTextAndMentions,
   indexKnownSkillsByPath,
   runVersionedDesktopAttach,
+  selectAtFileMentionItem,
   selectSlashSkillItem,
   useComposerAttachmentCallbacks,
 } from "./usePromptComposerInputHelpers";
@@ -60,6 +63,7 @@ export {
   recordCommittedSlashSuppression,
   resolveUnsuppressedSlashQuery,
   runVersionedDesktopAttach,
+  selectAtFileMentionItem,
   selectSlashSkillItem,
 };
 
@@ -70,6 +74,8 @@ export type {
   PasteNoticeRecord,
   PastedCodexSkillsPayload,
   PastedInlineMentionsPayload,
+  SelectAtFileMentionItemOptions,
+  SelectAtFileMentionItemResult,
   SelectSlashSkillItemOptions,
   SelectSlashSkillItemResult,
 };

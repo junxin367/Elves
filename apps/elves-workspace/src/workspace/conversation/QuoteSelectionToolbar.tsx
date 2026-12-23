@@ -47,7 +47,7 @@ export interface QuoteSelectionToolbarProps {
   readonly collectedQuoteCount?: number;
   readonly onReturnToConversationFromMobileScreen?: () => void;
   readonly onQuoteSelection: (payload: FloatingSelectionQuotePayload) => boolean | { readonly ok?: boolean; readonly count?: number } | void;
-  readonly onCopySelection?: (text: string) => void;
+  readonly onCopySelection?: (text: string, richHtml?: string) => void;
 }
 
 const MOBILE_DEBOUNCE_MS = 220;

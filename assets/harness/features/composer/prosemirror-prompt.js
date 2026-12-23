@@ -1011,6 +1011,22 @@ export function clampInlinePos(doc, pos, bias = 1) {
   return TextSelection.near($pos, bias).from;
 }
 
+function isPureAtomSpan(doc, start, end) {
+  if (!doc || !(end > start)) return false;
+  if (doc.textBetween(start, end, "\n", "") !== "") return false;
+  let atomCount = 0;
+  let hasNonAtomInline = false;
+  doc.nodesBetween(start, end, (node, pos) => {
+    if (node.isBlock) return;
+    if (pos >= start && pos + node.nodeSize <= end && isAtomNode(node)) {
+      atomCount++;
+      return false;
+    }
+    hasNonAtomInline = true;
+  });
+  return atomCount > 0 && !hasNonAtomInline;
+}
+
 export function syncDomSelectionToView(view, prompt) {
   if (!view || view.isDestroyed || view.composing || typeof window === "undefined") return;
   const ctrl = getPromptPmView(prompt);
@@ -1021,13 +1037,23 @@ export function syncDomSelectionToView(view, prompt) {
   if (!prompt.contains(range.startContainer) || !prompt.contains(range.endContainer)) return;
   try {
     const doc = view.state.doc;
+    const cur = view.state.selection;
+    // 用户要求复制粘贴时保留行内引用/文件/技能标签效果：
+    // 行内原子节点设置了 user-select: none，Chromium/WebView2 在 Ctrl+A 或跨边缘选区时会将 DOM Range 端点向内收缩到相邻纯文本节点
+    // （甚至在整段仅含单枚胶囊时保持 DOM Selection 折叠）；此时不得用被浏览器收缩后的 DOM 选区反向抹除 ProseMirror 已选中的边缘原子节点。
+    if (!cur.empty && range.collapsed && isPureAtomSpan(doc, cur.from, cur.to)) {
+      return;
+    }
     const rawA = resolveDomPointToPmPos(view, range.startContainer, range.startOffset, range.collapsed ? "collapsed" : "start");
     const rawB = range.collapsed ? rawA : resolveDomPointToPmPos(view, range.endContainer, range.endOffset, "end");
     const lo = Math.min(rawA, rawB);
     const hi = Math.max(rawA, rawB);
-    const from = clampInlinePos(doc, lo, 1);
-    const to = lo === hi ? from : Math.max(from, clampInlinePos(doc, hi, -1));
-    const cur = view.state.selection;
+    let from = clampInlinePos(doc, lo, 1);
+    let to = lo === hi ? from : Math.max(from, clampInlinePos(doc, hi, -1));
+    if (!cur.empty && !range.collapsed) {
+      if (cur.from < from && isPureAtomSpan(doc, cur.from, from)) from = cur.from;
+      if (cur.to > to && isPureAtomSpan(doc, to, cur.to)) to = cur.to;
+    }
     const nextSel = TextSelection.create(doc, from, to);
     if (cur.from !== nextSel.from || cur.to !== nextSel.to) {
       view.updateState(view.state.apply(view.state.tr.setSelection(nextSel).setMeta("addToHistory", false).setMeta(META_SYNC_SOURCE, "silent")));

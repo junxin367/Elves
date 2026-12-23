@@ -7,6 +7,7 @@ import {
   type QueueDisplayItem,
   type QueueExtendedFields,
   type QueueSectionProps,
+  QueuedRichPreviewText,
   QueuedRowControls,
   focusReorderedQueueHandle,
   isKeyboardContextMenuTrigger,
@@ -322,7 +323,7 @@ function QueuedMessageRow({
         </span>
       ) : null}
 
-      <p className="queued-message-text m-0 min-w-0 flex-1 truncate text-[1rem] leading-[1.4] text-muted">{previewText}</p>
+      <QueuedRichPreviewText item={item} previewText={previewText} compact={compact} />
 
       <QueuedRowControls
         item={item}

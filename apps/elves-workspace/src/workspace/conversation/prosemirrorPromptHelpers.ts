@@ -146,6 +146,17 @@ export interface ProseMirrorPromptModule {
     skill: unknown,
   ) => { appendedSpace: boolean; caretPos: number } | null;
   readonly insertPmFileMentionAtCaret: (prompt: HTMLElement, fileMention: unknown) => unknown;
+  readonly insertPmFileMentionAtRange?: (
+    prompt: HTMLElement,
+    range: { readonly pmFrom?: number; readonly pmTo?: number; readonly queryStart?: number; readonly queryEnd?: number },
+    fileMention: unknown,
+  ) => {
+    readonly appendedSpace?: boolean;
+    readonly caretPos?: number;
+    readonly limitReached?: boolean;
+    readonly path?: string;
+    readonly isDir?: boolean;
+  } | null;
   readonly insertPmInlineQuoteAtCaret: (prompt: HTMLElement, rawQuote: unknown) => unknown;
   readonly removePmInlineQuoteById: (prompt: HTMLElement, quoteId: string) => boolean;
   readonly plainOffsetToPmPos?: (doc: unknown, targetOffset: number, afterTokens?: boolean) => number;

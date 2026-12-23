@@ -1,3 +1,4 @@
+import { copyRichContent, serializeRichSkillSelection } from "@elves/ui";
 import type { canForkOrRewind } from "../../../../../assets/harness/core/action-guards.js";
 import type { describeMessageObject } from "../../../../../assets/harness/core/object-capabilities.js";
 import type { ScrollAnchorController } from "../../engines/virtual";
@@ -17,6 +18,7 @@ import {
   collapseTranscriptRetryErrorItems,
   shouldShowOptimisticMessageInTranscript,
 } from "./conversationModel";
+import { buildInlineSegmentsFromPrompt, buildRichClipboardHtmlFromSegments } from "./inlineRichSegments";
 import type { ExtendedTranscriptItem } from "./UserMessageLayers";
 
 // 按 6072e9be6 恢复（LP-0848）：旧位置 assets/harness/features/quotes/toolbar.js:136-138；
@@ -339,15 +341,61 @@ export function resolveTranscriptItemCopyText(item: ExtendedTranscriptItem): str
 }
 
 /**
+ * 用户要求复制粘贴时保留行内引用标签效果：对含行内短引用 / @文件提及 / Skill 的用户消息，同步生成携带 data-elves-* 元数据的 text/html，
+ * 使点击消息操作栏「复制」或右键「复制全文」后粘贴回编辑框无损还原原子芯片，粘贴到外部纯文本软件仍保持干净 Markdown。
+ */
+export function resolveTranscriptItemRichCopyHtml(item: ExtendedTranscriptItem): string | null {
+  if (item.role !== "user" || (item.questionReplies && item.questionReplies.length > 0)) return null;
+  const hasChips = Boolean((item.inlineQuotes?.length ?? 0) > 0 || (item.fileMentions?.length ?? 0) > 0 || (item.skills?.length ?? 0) > 0);
+  if (!hasChips) return null;
+  const segments = buildInlineSegmentsFromPrompt(item.text ?? "", {
+    inlineQuotes: item.inlineQuotes,
+    fileMentions: item.fileMentions,
+    skills: item.skills,
+  });
+  return buildRichClipboardHtmlFromSegments(segments, { topQuotes: item.quotes });
+}
+
+/**
+ * 拦截会话面板（已发送气泡与排队消息行）上的原生 Ctrl+C / Cmd+C 复制事件：
+ * 当选区包含完整的行内短引用 / @文件提及 / Skill 标签时，复用 serializeRichSkillSelection 写入可读纯文本与 data-elves-* 富文本 HTML；
+ * 编辑框（contenteditable / textarea / input）自身已具备专属复制逻辑，此处直接放行。
+ */
+export function handleConversationPaneNativeCopy(
+  event: {
+    readonly defaultPrevented?: boolean;
+    readonly target?: EventTarget | null;
+    readonly clipboardData?: DataTransfer | null;
+    readonly preventDefault?: () => void;
+  },
+  container?: HTMLElement | null,
+): boolean {
+  if (!event || event.defaultPrevented || !event.clipboardData) return false;
+  const targetEl = event.target && (event.target as Node).nodeType === 1 ? (event.target as Element) : (event.target as Node | null)?.parentElement;
+  if (targetEl?.closest?.('[contenteditable="true"], textarea, input')) return false;
+  const sel = typeof window !== "undefined" ? window.getSelection?.() : null;
+  if (!sel || sel.rangeCount === 0) return false;
+  const range = sel.getRangeAt(0);
+  if (!range || range.collapsed) return false;
+  if (container && typeof container.contains === "function" && !container.contains(range.commonAncestorContainer)) return false;
+  const rich = serializeRichSkillSelection(range);
+  if (!rich) return false;
+  event.preventDefault?.();
+  event.clipboardData.setData("text/plain", rich.plain);
+  event.clipboardData.setData("text/html", rich.html);
+  return true;
+}
+
+/**
  * 按 6072e9be6 恢复（LP-0562）：旧位置 assets/harness/features/conversation/history-view.js:736-740
  * 空文本消息点击复制不再静默吞掉，而是明确提示「这条消息没有可复制的文字」。
  */
 export function executeCopyTranscriptItem(
   item: ExtendedTranscriptItem,
   handlers: {
-    readonly onCopyMessageText?: (text: string, item: TranscriptItem) => void;
+    readonly onCopyMessageText?: (text: string, item: TranscriptItem, richHtml?: string) => void;
     readonly onNotice?: (message: string, isError?: boolean) => void;
-    readonly writeClipboard?: (text: string) => void;
+    readonly writeClipboard?: (text: string, richHtml?: string) => void;
   },
 ): boolean {
   const content = resolveTranscriptItemCopyText(item);
@@ -359,10 +407,13 @@ export function executeCopyTranscriptItem(
     }
     return false;
   }
+  const richHtml = resolveTranscriptItemRichCopyHtml(item) ?? undefined;
   if (handlers.onCopyMessageText) {
-    handlers.onCopyMessageText(content, item);
+    handlers.onCopyMessageText(content, item, richHtml);
   } else if (handlers.writeClipboard) {
-    handlers.writeClipboard(content);
+    handlers.writeClipboard(content, richHtml);
+  } else if (richHtml) {
+    void copyRichContent({ plain: content, html: richHtml }, { silent: true });
   } else if (typeof globalThis.navigator?.clipboard?.writeText === "function") {
     void globalThis.navigator.clipboard.writeText(content);
   }

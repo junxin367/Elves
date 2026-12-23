@@ -1,4 +1,4 @@
-import { Icon, cn, copyText, showToast } from "@elves/ui";
+import { Icon, cn, copyRichContent, copyText, serializeRichSkillSelection, showToast } from "@elves/ui";
 import { type RefObject, type TransitionEvent, useCallback, useEffect, useRef, useState } from "react";
 import { prefersReducedMotion } from "../../../../../packages/elves-ui/src/lib/motion";
 import type { ExtractedSelectionQuoteCandidate } from "./composerFileMentions";
@@ -44,15 +44,24 @@ export function notifyQuoteAdded(options: {
 }
 
 // 按 6072e9be6 恢复（LP-0657 / LP-0848）：旧位置 assets/harness/features/quotes/toolbar.js:239-246；
-// 桌面划词浮动条点击「复制」优先委托宿主回调，否则走统一 @elves/ui copyText（含 execCommand 降级与 Toast 反馈）。
+// 桌面划词浮动条点击「复制」时若当前选区包含完整行内引用/@文件/Skill 芯片，优先写入富文本剪贴板以保证粘贴回编辑框保留标签效果。
 export async function executeQuoteToolbarCopy(
   rawText: string,
-  options: { readonly onCopySelection?: (text: string) => void | Promise<unknown> } = {},
+  options: { readonly onCopySelection?: (text: string, richHtml?: string) => void | Promise<unknown> } = {},
 ): Promise<boolean> {
   if (!rawText) return false;
+  const sel = typeof window !== "undefined" ? window.getSelection?.() : null;
+  const range = sel && sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
+  const rich = range && !range.collapsed ? serializeRichSkillSelection(range) : null;
   if (typeof options.onCopySelection === "function") {
-    await options.onCopySelection(rawText);
+    if (rich && options.onCopySelection.length < 2) {
+      return copyRichContent(rich);
+    }
+    await options.onCopySelection(rich?.plain || rawText, rich?.html);
     return true;
+  }
+  if (rich) {
+    return copyRichContent(rich);
   }
   return copyText(rawText);
 }

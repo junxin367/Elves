@@ -108,7 +108,7 @@ declare module "*assets/harness/features/composer/prosemirror-prompt.js" {
     prompt: HTMLElement,
     range: { pmFrom?: number; pmTo?: number; queryStart?: number; queryEnd?: number },
     fileMention: unknown,
-  ): unknown;
+  ): { appendedSpace?: boolean; caretPos?: number; limitReached?: boolean; path?: string; isDir?: boolean } | null;
   export function insertPmInlineQuoteAtCaret(prompt: HTMLElement, rawQuote: unknown): unknown;
   export function insertPmInlineQuoteAtRange(
     prompt: HTMLElement,

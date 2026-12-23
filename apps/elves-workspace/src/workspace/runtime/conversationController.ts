@@ -2144,7 +2144,10 @@ class ConversationControllerRuntime {
     return this.paneKind === "main" ? (this.deps.sessionStore.getState().selectedThreadId ?? this.paneIdentity.threadId) : this.paneIdentity.threadId;
   }
 
-  syncPaneBackend = (backend?: ConversationBackend, instanceId?: string): void => {
+  syncPaneBackend = (backend?: ConversationBackend, instanceId?: string, ephemeral?: boolean | null): void => {
+    if (typeof ephemeral === "boolean" && this.lifecycleState.ephemeral !== ephemeral) {
+      this.lifecycleState = { ...this.lifecycleState, ephemeral };
+    }
     const nextBackend = backend ?? this.paneIdentity.backend;
     const nextInstanceId = instanceId !== undefined ? instanceId.trim() : this.paneIdentity.instanceId;
     if (this.paneIdentity.backend === nextBackend && this.paneIdentity.instanceId === nextInstanceId) return;

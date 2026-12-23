@@ -1,7 +1,9 @@
 import { ContextMenu, type ContextMenuItem, type ContextMenuPoint, Icon, PopoverMenu, type PopoverMenuItem, Spinner, cn, showToast } from "@elves/ui";
 import { observeSendTimingQueue } from "../../protocol/composer/send-timing";
 import type { ExtendedQueuedEditRecoveryState } from "./QueueRowParts";
+import { parseFileMentionPath, quoteIconName } from "./composerFileMentions";
 import type { ConversationBackend } from "./conversationCoreModel";
+import { type InlineRichSegment, buildInlineSegmentsFromDraft, buildInlineSegmentsFromPrompt, hasRichChipSegment } from "./inlineRichSegments";
 import { type QueuedMessageItem, canReorderQueuedMessages } from "./transcriptFeaturesModel";
 
 /** 队列展示项兼容扩展字段（向后兼容基础 QueuedMessageItem）。 */
@@ -274,6 +276,110 @@ export function resolveQueuedRowStates(params: QueuedRowStateInput) {
     topQuotesCount,
     previewText,
   };
+}
+
+export function resolveQueuedPreviewSegments(item: QueueDisplayItem, previewText: string, compact: boolean): readonly InlineRichSegment[] | null {
+  if (compact) return null;
+  const hasMeta = Boolean((item.inlineQuotes?.length ?? 0) > 0 || (item.fileMentions?.length ?? 0) > 0 || (item.skills?.length ?? 0) > 0);
+  if (!hasMeta) return null;
+  const opts = {
+    inlineQuotes: item.inlineQuotes,
+    fileMentions: item.fileMentions,
+    skills: item.skills,
+    singleLine: true,
+    trimOuterWhitespace: true,
+  } as const;
+  if (typeof item.composerDraftText === "string") {
+    const draftSegments = buildInlineSegmentsFromDraft(item.composerDraftText, opts);
+    if (hasRichChipSegment(draftSegments)) return draftSegments;
+  }
+  const promptSegments = buildInlineSegmentsFromPrompt(item.displayPrompt || item.prompt || previewText, opts);
+  return hasRichChipSegment(promptSegments) ? promptSegments : null;
+}
+
+// 用户要求排队消息中的引用标签与编辑框、已发送气泡保持一致视觉（含语义图标、胶囊边底、12px 右侧溢出渐隐与富文本复制属性），
+// 同时维持单行 34px（窄屏 36px）紧凑高度不换行、不撑高队列条。
+export function QueuedRichPreviewText({
+  item,
+  previewText,
+  compact,
+}: {
+  readonly item: QueueDisplayItem;
+  readonly previewText: string;
+  readonly compact: boolean;
+}) {
+  const segments = resolveQueuedPreviewSegments(item, previewText, compact);
+  if (!segments) {
+    return <p className="queued-message-text m-0 min-w-0 flex-1 truncate text-[1rem] leading-[1.4] text-muted">{previewText}</p>;
+  }
+  return (
+    <p className="queued-message-text is-rich m-0 min-w-0 flex-1 truncate text-[1rem] leading-[1.4] text-muted">
+      {segments.map((seg, idx) => {
+        if (seg.kind === "text") {
+          return <span key={`t-${idx}`}>{seg.text}</span>;
+        }
+        if (seg.kind === "inlineQuote") {
+          const kind = seg.quote.kind === "code" ? "code" : "message";
+          const role = seg.quote.role || "";
+          const rawQuoteText = (seg.quote.text || seg.quote.preview || seg.label).trim();
+          const iconName = quoteIconName({ kind, role }) === "code" ? "code" : "quote";
+          return (
+            <span
+              key={`iq-${idx}-${seg.quote.id}`}
+              className="inline-quote queued-inline-quote"
+              data-elves-inline-quote="1"
+              data-kind={kind}
+              data-role={role || undefined}
+              data-inline-quote-source-message-id={seg.quote.sourceMessageId || undefined}
+              data-inline-quote-source-thread-id={seg.quote.sourceThreadId || undefined}
+              data-inline-quote-language={seg.quote.language || undefined}
+              data-inline-quote-text={rawQuoteText}
+              title={rawQuoteText}
+            >
+              <span className="inline-quote-icon" aria-hidden="true">
+                <Icon name={iconName} size={14} />
+              </span>
+              <span className={cn("inline-quote-label", kind === "code" && "is-mono")}>{seg.label}</span>
+            </span>
+          );
+        }
+        if (seg.kind === "fileMention") {
+          const parsed = parseFileMentionPath(seg.mention.path || "");
+          const cleanPath = parsed.path || seg.mention.path;
+          const isDir = Boolean(seg.mention.isDir || parsed.isDirHint);
+          const displayPath = isDir ? `${cleanPath}/` : cleanPath;
+          return (
+            <span
+              key={`fm-${idx}-${cleanPath}`}
+              className="inline-file queued-inline-file"
+              data-elves-file-mention="1"
+              data-file-mention-path={cleanPath}
+              data-file-mention-dir={isDir ? "true" : "false"}
+              data-file-mention-project-id={seg.mention.projectId || undefined}
+              data-file-mention-unresolved={seg.mention.unresolved ? "true" : undefined}
+              title={displayPath}
+            >
+              <span className="inline-file-name">{seg.label}</span>
+            </span>
+          );
+        }
+        return (
+          <span
+            key={`sk-${idx}-${seg.skill.name}`}
+            className="inline-skill queued-inline-skill"
+            data-elves-skill="1"
+            data-skill-name={seg.skill.name}
+            data-skill-path={seg.skill.path || undefined}
+            data-skill-display-name={seg.label}
+            data-skill-backend={seg.skill.backend || undefined}
+            title={seg.skill.path || seg.label}
+          >
+            <span className="inline-skill-name">{seg.label}</span>
+          </span>
+        );
+      })}
+    </p>
+  );
 }
 
 export interface QueuedRowControlsProps {
