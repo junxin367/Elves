@@ -1081,7 +1081,7 @@ pub(super) fn project_local_tool_call(
                 .split_once("__")
                 .or_else(|| stripped.split_once('_'))
                 .unwrap_or(("mcp", stripped));
-            let mut item = json!({
+            let item = json!({
                 "id": id,
                 "type": "mcpToolCall",
                 "source": "antigravity",
@@ -1090,7 +1090,6 @@ pub(super) fn project_local_tool_call(
                 "arguments": args,
                 "status": initial_status,
             });
-            crate::elves_cmd_projection::upgrade_mcp_item_if_elves_cmd(&mut item);
             Some(item)
         }
         "invoke_subagent" => {

@@ -1475,41 +1475,34 @@ async fn local_metrics(
         )
         .await??;
     }
-    let mut command = Claude::wsl(config)?;
-    // 独立只读 Python 采集器在目标 WSL 运行；不执行 Claude、不操作原生日志或配置。
-    // 扫描预算 12 秒，外层 16 秒覆盖 WSL 启动；连同原生查询与价格下载不超过网页 60 秒读取上限。
-    command.args(["--cd", "~"]);
-    Claude::wsl_login_exec(&mut command, "python3");
-    let bootstrap = CLAUDE_USAGE_STATS_SCRIPT.bootstrap();
-    command.args(["-I", "-c", &bootstrap]);
-    let child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
     let request_bytes = serde_json::to_vec(&json!({
         "nowMs": now_ms(),
         "windows": windows,
         "prices": prices,
     }))?;
-    let stdin_payload = CLAUDE_USAGE_STATS_SCRIPT.encode_payload(&request_bytes);
-    // 并发驱动 stdin 写入、64 KiB 有界 stdout 读取与 4 KiB 采样 + 排空 stderr，防止登录横幅与数 MB prices 管道死锁。
-    let output = match crate::wsl_python::run_child_with_stdin(
-        child,
-        stdin_payload,
-        Duration::from_secs(16),
-        64 * 1024,
-        4 * 1024,
-    )
-    .await
-    {
-        Ok(output) => output,
-        Err(crate::wsl_python::RunError::StdoutLimitExceeded { .. }) => {
-            anyhow::bail!("本地额度采集响应过大");
-        }
-        Err(err) => return Err(err.into()),
-    };
+    // 复用常驻 `WslPythonWorker` 守护池（自动缓存 ~30 KiB 脚本字节码并免疫登录横幅，异常时自动回退单次执行）。
+    let output =
+        match crate::wsl_worker::run_pooled_script(&crate::wsl_worker::PooledScriptRequest {
+            distribution: &config.distribution,
+            user: &config.user,
+            cd: Some("~"),
+            login_shell: true,
+            script: &CLAUDE_USAGE_STATS_SCRIPT,
+            script_args: &[],
+            stdin_bytes: &request_bytes,
+            timeout: Duration::from_secs(16),
+            max_stdout_bytes: 64 * 1024,
+            max_stderr_bytes: 4 * 1024,
+            logger: None,
+        })
+        .await
+        {
+            Ok(output) => output,
+            Err(crate::wsl_python::RunError::StdoutLimitExceeded { .. }) => {
+                anyhow::bail!("本地额度采集响应过大");
+            }
+            Err(err) => return Err(err.into()),
+        };
     let status = output.status;
     anyhow::ensure!(
         status.success(),

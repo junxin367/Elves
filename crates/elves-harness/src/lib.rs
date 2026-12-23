@@ -100,7 +100,6 @@ mod desktop_images;
 mod desktop_remote_access;
 mod diagnostics;
 mod document_preview;
-mod elves_cmd_projection;
 pub(crate) mod execution;
 mod extension_store;
 mod frp_recovery;
@@ -156,17 +155,16 @@ mod workspace;
 mod wsl_python;
 mod wsl_worker;
 mod zrok_tunnel;
-pub use antigravity::{AGY_STATUSLINE_SINK_ARG, run_agy_statusline_sink};
 pub use claude::{CLAUDE_HOST_ARG, run_claude_host_process};
 #[cfg(test)]
 use credentials::lock_access_key_store;
 use credentials::{AccessKey, AccessKeyStore};
 pub use credentials::{access_credentials_status, configure_access_key};
-pub use frp_tunnel::program_directory as frp_program_directory;
-pub use managed_hooks::{
-    MANAGED_HOOK_EXEC_ARG, UNINSTALL_MANAGED_HOOKS_ARG, run_managed_hook_stdio,
-    run_uninstall_managed_hooks_for_installer,
+pub use elves_core::harness_callbacks::{
+    AGY_STATUSLINE_SINK_ARG, MANAGED_HOOK_EXEC_ARG, run_agy_statusline_sink, run_managed_hook_stdio,
 };
+pub use frp_tunnel::program_directory as frp_program_directory;
+pub use managed_hooks::{UNINSTALL_MANAGED_HOOKS_ARG, run_uninstall_managed_hooks_for_installer};
 #[cfg(not(windows))]
 pub use service::stop_owned_unix_service_fallback;
 pub use service::{

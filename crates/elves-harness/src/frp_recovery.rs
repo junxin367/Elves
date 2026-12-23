@@ -55,6 +55,18 @@ pub(super) async fn release_local_mapping(
         image: String,
         command_line: String,
     }
+    // 用户要求减少 Harness 内部无必要的 PowerShell 冷启动（`Get-CimInstance Win32_Process` 耗时约 600~900ms）：
+    // 先复用 `elves_core::windows_integration::enumerate_processes`（Win32 内核快照 < 1ms）检查是否存在 `frpc.exe`，
+    // 无残留进程时直接短路返回，仅在确实存在 `frpc.exe` 时才采集完整命令行做归属校验。
+    let existing = elves_core::windows_integration::enumerate_processes();
+    if !existing.is_empty()
+        && !existing
+            .iter()
+            .any(|p| p.exe_file.eq_ignore_ascii_case("frpc.exe"))
+    {
+        return Ok(0);
+    }
+
     // Enumerate only. The pinned native process handle below checks creation time
     // again before termination, so a recycled PID cannot select a new process.
     let script = r#"

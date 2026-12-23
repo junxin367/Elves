@@ -1596,55 +1596,46 @@ pub(super) async fn git_process_with_config_sources(
             if cfg!(windows) { "NUL" } else { "/dev/null" },
         );
     }
-    let mut child = command
-        .spawn()
-        .map_err(|_| ApiError::new(503, "无法启动 Git，请在电脑端安装 Git 并确认 PATH 可用"))?;
-    let stdout = child.stdout.take().expect("piped stdout");
-    let stderr = child.stderr.take().expect("piped stderr");
-    let read = async {
-        let (output, error, status) = tokio::join!(
-            bounded_read(stdout, limit),
-            bounded_read(stderr, MAX_STDERR_BYTES),
-            child.wait(),
-        );
-        let (bytes, truncated) = output.map_err(|_| ApiError::new(503, "无法读取 Git 命令结果"))?;
-        let (stderr, stderr_truncated) =
-            error.map_err(|_| ApiError::new(503, "无法读取 Git 错误结果"))?;
-        let status = status.map_err(|_| ApiError::new(503, "无法等待 Git 命令完成"))?;
-        if stderr_truncated && !truncated {
+    let git_verb = args.first().copied().unwrap_or("git");
+    let child = match command.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "workspace.git.spawn_error",
+                json!({
+                    "verb": elves_core::fast_exec::sanitize_command_verb(git_verb),
+                    "error": err.to_string(),
+                }),
+            );
             return Err(ApiError::new(
                 503,
-                "Git 错误输出超过上限，请在电脑端检查仓库",
+                "无法启动 Git，请在电脑端安装 Git 并确认 PATH 可用",
             ));
         }
-        Ok(GitOutput {
-            bytes,
-            stderr,
-            success: status.success(),
-            exit_code: status.code(),
-            truncated,
-        })
     };
-    match tokio::time::timeout(GIT_TIMEOUT, read).await {
-        Ok(result) => result,
-        Err(_) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+    let fast_opts =
+        elves_core::fast_exec::FastExecOptions::new(GIT_TIMEOUT, limit, MAX_STDERR_BYTES)
+            .with_truncate_stdout_on_limit(true)
+            .with_diagnostic_context("workspace.git", git_verb);
+    match elves_core::fast_exec::run_tokio_child_fast(child, None, fast_opts).await {
+        Ok(out) => {
+            if out.stderr_truncated && !out.stdout_truncated {
+                return Err(ApiError::new(
+                    503,
+                    "Git 错误输出超过上限，请在电脑端检查仓库",
+                ));
+            }
+            Ok(GitOutput {
+                bytes: out.stdout,
+                stderr: out.stderr,
+                success: out.status.success(),
+                exit_code: out.status.code(),
+                truncated: out.stdout_truncated,
+            })
+        }
+        Err(elves_core::fast_exec::FastExecError::Timeout(_)) => {
             Err(ApiError::new(504, "Git 读取超时，请在电脑端检查仓库后重试"))
         }
+        Err(_) => Err(ApiError::new(503, "无法读取 Git 命令结果")),
     }
-}
-
-pub(super) async fn bounded_read(
-    reader: impl AsyncRead + Unpin,
-    limit: usize,
-) -> std::io::Result<(Vec<u8>, bool)> {
-    let mut bytes = Vec::with_capacity(limit.min(64 * 1024));
-    reader
-        .take(limit as u64 + 1)
-        .read_to_end(&mut bytes)
-        .await?;
-    let truncated = bytes.len() > limit;
-    bytes.truncate(limit);
-    Ok((bytes, truncated))
 }

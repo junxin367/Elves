@@ -4425,6 +4425,20 @@ fn build_native_wsl_time_zone_command(config: &EnvConfig) -> tokio::process::Com
     command
 }
 
+static WSL_TIMEZONE_PROBE_SCRIPT: crate::wsl_python::CachedScript =
+    crate::wsl_python::CachedScript::new(
+        "wsl_timezone_probe.py",
+        r#"import os, sys, time
+tz = os.environ.get("TZ", "")
+dt = time.strftime("%Y-%m-%d %H:%M:%S %Z %z")
+try:
+    lt = os.path.realpath("/etc/localtime") if os.path.exists("/etc/localtime") else ""
+except Exception:
+    lt = ""
+sys.stdout.write(f"__ELVES_TZ__{tz}\n__ELVES_DATE__{dt}\n__ELVES_LOCALTIME__{lt}")
+"#,
+    );
+
 async fn native_wsl_time_zone(config: &EnvConfig) -> Option<String> {
     if config.is_local() || !cfg!(windows) {
         return None;
@@ -4432,18 +4446,38 @@ async fn native_wsl_time_zone(config: &EnvConfig) -> Option<String> {
     if super::wsl_lifecycle::check_wsl_backoff(&config.distribution).is_some() {
         return None;
     }
-    let mut command = build_native_wsl_time_zone_command(config);
-    let child = command.spawn().ok()?;
-    // 复用有界并发读取与超时强杀回收，避免超时/取消后遗留 `wsl.exe` 子进程泄漏 VMBus 通道。
-    let output = crate::wsl_python::run_child_with_stdin(
-        child,
-        Vec::new(),
-        TIMEZONE_PROBE_TIMEOUT,
-        MAX_TIMEZONE_PROBE_BYTES,
-        4 * 1024,
-    )
-    .await
-    .ok()?;
+    // 优先通过常驻 `WslPythonWorker` 守护池（登录 Shell 环境）秒级读取时区，缺失 python3 时平滑回退 sh/date 单次探测。
+    let output =
+        match crate::wsl_worker::run_pooled_script(&crate::wsl_worker::PooledScriptRequest {
+            distribution: &config.distribution,
+            user: &config.user,
+            cd: Some("~"),
+            login_shell: true,
+            script: &WSL_TIMEZONE_PROBE_SCRIPT,
+            script_args: &[],
+            stdin_bytes: &[],
+            timeout: TIMEZONE_PROBE_TIMEOUT,
+            max_stdout_bytes: MAX_TIMEZONE_PROBE_BYTES,
+            max_stderr_bytes: 4 * 1024,
+            logger: None,
+        })
+        .await
+        {
+            Ok(out) if out.status.success() => out,
+            _ => {
+                let mut command = build_native_wsl_time_zone_command(config);
+                let child = command.spawn().ok()?;
+                crate::wsl_python::run_child_with_stdin(
+                    child,
+                    Vec::new(),
+                    TIMEZONE_PROBE_TIMEOUT,
+                    MAX_TIMEZONE_PROBE_BYTES,
+                    4 * 1024,
+                )
+                .await
+                .ok()?
+            }
+        };
     let stdout_text = super::wsl_lifecycle::decode_wsl_output(&output.stdout);
     let stderr_text = super::wsl_lifecycle::decode_wsl_output(&output.stderr);
     let wsl_err = super::wsl_lifecycle::extract_wsl_system_error(&output.stdout, &output.stderr);

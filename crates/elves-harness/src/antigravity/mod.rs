@@ -25,7 +25,6 @@ mod runtime_host;
 mod runtime_reclaim;
 mod turn_dispatch;
 pub(crate) use projection::AGY_1_5_28_MIN_VERSION;
-pub use rewind_tui::{AGY_STATUSLINE_SINK_ARG, run_agy_statusline_sink};
 pub(crate) use rewind_tui::{instance_display_label, onboarding_display_command};
 mod sides;
 pub(crate) use sides::strip_side_boundary_prefix;

@@ -2,6 +2,9 @@
 use super::acp::EnvConfig;
 use anyhow::{Context, bail, ensure};
 use base64::Engine;
+use elves_core::harness_callbacks::{
+    AGY_QUOTA_STATUS_ENV as SINK_ENV, AGY_STATUSLINE_MAX_OUTPUT as MAX_OUTPUT,
+};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -31,8 +34,6 @@ const WSL_CLEANUP_TIMEOUT: Duration = Duration::from_secs(4);
 // Monitor::close 等待工作线程退出的总上限（10s）：
 // 取值依据 = 读线程收尾上限（T1 2s + T2 1s = 3s）+ WSL 进程收尾与目录清理超时（4s）+ 进程退出与调度余量（3s）。
 const MONITOR_CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_OUTPUT: usize = 256 * 1024;
-const SINK_ENV: &str = "ELVES_AGY_QUOTA_STATUS";
 /// 用户要求后台非交互命令全程无弹窗：官方 `agy` TUI 启动时默认按 15 分钟冷却以 `DETACHED_PROCESS`
 /// 拉起 `--bg-updater`，后者再无 `CREATE_NO_WINDOW` 地执行 `agy.exe --version`，会在 Windows 11 下触发
 /// Windows Terminal 弹窗及 `0x800700e8` 报错。实机反汇编确认仅当 `AGY_CLI_DISABLE_AUTO_UPDATE=true`

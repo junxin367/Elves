@@ -1,8 +1,6 @@
-//! `elves-cmd` 结构化脱敏诊断日志封装。
+//! `elves-cmd` 结构化脱敏诊断日志封装，供 TUI `statusLine` 回调与受管钩子报错追溯。
 //!
-//! 用户要求（2026-12-23）：命令工具在遇到报错、超时、孤儿管道提前截断、内建命令回退系统 Shell
-//! 或 `cmd.exe` 垫片防递归拦截时记录结构化日志，方便后续追溯与持续扩展优化。
-//! 安全约束：只记录命令首词（`sanitize_command_verb`）、阶段、耗时、退出码与截断摘要，绝不落盘原始敏感参数或环境变量。
+//! 安全约束：只记录模式标签、脱敏钩子/命令首词、阶段与截断错误摘要，绝不落盘原始敏感参数、环境变量或 TUI 正文。
 
 use std::path::PathBuf;
 
@@ -13,7 +11,7 @@ use serde_json::{Value, json};
 const MAX_MSG_CHARS: usize = 300;
 
 /// 支持通过环境变量 `ELVES_CMD_LOG_PATH` 定向到独立日志文件（便于端到端测试断言与独立排查），
-/// 未指定时复用宿主统一的 `default_log_path()`（`~/.elves/logs/elves.log` 或 `~/.elves-debug/logs/elves.log`）。
+/// 未指定时写入宿主的诊断日志（正式版 `~/.elves/elves.log`，Debug 版 `~/.elves-debug/elves.log`）。
 pub fn resolve_logger() -> DiagnosticLogger {
     if let Ok(raw) = std::env::var("ELVES_CMD_LOG_PATH") {
         let trimmed = raw.trim();
@@ -36,35 +34,22 @@ pub fn emit_diag(event: &str, detail: Value) {
     let _ = logger.append_sync(event, detail);
 }
 
-pub fn log_cmd_error(stage: &str, raw_command: &str, error: &str, duration_ms: u64) {
+pub fn log_statusline_sink_error(mode: &str, error: &str) {
     emit_diag(
-        "elves_cmd.error",
+        "elves_cmd.statusline_sink_error",
         json!({
-            "stage": stage,
-            "verb": sanitize_command_verb(raw_command),
+            "mode": sanitize_command_verb(mode),
             "error": sanitize_reason(error),
-            "durationMs": duration_ms,
         }),
     );
 }
 
-pub fn log_builtin_fallback(builtin: &str, reason: &str, raw_command: &str) {
+pub fn log_invalid_invocation(raw_arg: &str, reason: &str) {
     emit_diag(
-        "elves_cmd.builtin_fallback",
+        "elves_cmd.invalid_invocation",
         json!({
-            "builtin": builtin,
+            "verb": sanitize_command_verb(raw_arg),
             "reason": sanitize_reason(reason),
-            "verb": sanitize_command_verb(raw_command),
-        }),
-    );
-}
-
-pub fn log_shim_error(reason: &str, detail: &str) {
-    emit_diag(
-        "elves_cmd.shim_error",
-        json!({
-            "reason": sanitize_reason(reason),
-            "detail": sanitize_reason(detail),
         }),
     );
 }

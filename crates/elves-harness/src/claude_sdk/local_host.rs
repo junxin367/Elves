@@ -1112,13 +1112,8 @@ impl LocalHost {
         }
 
         let mut command = crate::process::hidden_tokio_command(&self.spec.argv[0]);
-        // 先剥离父 Claude 会话继承环境变量，再前置本机自带工具与无窗口 cmd/elves-cmd 目录，最后叠加显式配置。
+        // 先剥离父 Claude 会话继承环境变量，再叠加本次启动的 default_env / env（保留 CLAUDE_EFFORT 与显式配置）。
         crate::claude::strip_claude_parent_session_env(&mut command);
-        let _ = crate::tool_runtime::apply_to_command(&mut command);
-        let _ = crate::tool_runtime::apply_hidden_cmd_shim(
-            &mut command,
-            &elves_core::paths::default_app_state_dir(),
-        );
         command
             .args(&self.spec.argv[1..])
             .current_dir(cwd_path)
@@ -1777,6 +1772,13 @@ mod tests {
         assert!(envs.iter().any(|(k, v)| {
             k == "CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS" && v.as_deref() == Some("1")
         }));
+        // 用户要求（2026-12-23）：命令加速只供 Harness 内部使用，agent 进程不得带上 Elves 工具变量或被改写 PATH。
+        let injected: Vec<_> = envs
+            .iter()
+            .map(|(k, _)| k.to_ascii_uppercase())
+            .filter(|k| k.starts_with("ELVES_") || k == "PATH")
+            .collect();
+        assert!(injected.is_empty(), "Claude 进程环境被注入：{injected:?}");
     }
 
     #[test]

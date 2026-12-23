@@ -1414,11 +1414,6 @@ impl Projection {
     }
 
     fn stamp_item_hover_times(method: &str, frame: &mut Value) {
-        if frame.get("id").is_none() && matches!(method, "item/started" | "item/completed") {
-            crate::elves_cmd_projection::upgrade_mcp_item_if_elves_cmd(
-                &mut frame["params"]["item"],
-            );
-        }
         if frame.get("id").is_none()
             && matches!(method, "item/started" | "item/completed")
             && matches!(

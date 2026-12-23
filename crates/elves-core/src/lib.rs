@@ -13,6 +13,7 @@ pub mod diagnostic_log;
 pub mod env_conflicts;
 pub mod fast_exec;
 pub mod gateway;
+pub mod harness_callbacks;
 pub mod http_client;
 pub mod lan_proxy;
 pub mod layered_compaction;

@@ -28,6 +28,8 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+pub use elves_core::harness_callbacks::HOOK_ANTIGRAVITY_COMMAND_TIMEOUT;
+use elves_core::harness_callbacks::{MANAGED_HOOK_EXEC_ARG, helper_executable};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -35,12 +37,8 @@ use crate::{ApiError, HarnessAuthorization, permissions};
 
 /// NSIS 卸载程序专用子命令参数：仅在真正卸载 Elves 主程序时清理已登记的 `elves-*` 受管钩子。
 pub const UNINSTALL_MANAGED_HOOKS_ARG: &str = "--uninstall-managed-hooks";
-/// Windows 本机受管钩子无窗口极速 stdio 子命令参数（`elves.exe --managed-hook <hook-name>`）。
-pub const MANAGED_HOOK_EXEC_ARG: &str = "--managed-hook";
 /// 受管钩子台账文件名（正式版位于 `~/.elves/managed-hooks.json`，Debug 版物理隔离于 `~/.elves-debug/`）。
 pub const MANAGED_HOOKS_LEDGER_FILE: &str = "managed-hooks.json";
-/// 首期 Antigravity 非守护后台命令默认超时唤醒钩子名（3 个 `-`，除 `elves-antigravity-` 外后缀 `cmd-timeout` 共 11 字符 ≤ 20）。
-pub const HOOK_ANTIGRAVITY_COMMAND_TIMEOUT: &str = "elves-antigravity-cmd-timeout";
 /// v2：Windows 本机改由 Elves 派生 `agy acp` 时进程级注入 `AGY_CLI_BACKGROUND_TASK_IDLE_NUDGE_SECONDS=90`，
 /// 不再自动向全局 `~/.gemini/config/hooks.json` 写入钩子，并对 v1 历史自动注入条目执行一次性静默清理（保留设置页显式手动安装 v2）。
 pub const HOOK_ANTIGRAVITY_COMMAND_TIMEOUT_VERSION: u32 = 2;
@@ -52,9 +50,6 @@ pub const MANAGED_HOOK_MAX_SUFFIX_CHARS: usize = 20;
 
 const LEDGER_VERSION: u32 = 1;
 const MAX_LEDGER_BYTES: u64 = 2 * 1024 * 1024;
-const HOOK_ALLOW_EMPTY_JSON: &str = "{}";
-const ANTIGRAVITY_TIMEOUT_INJECT_JSON: &str =
-    r#"{"decision":"allow","overwrite":{"NotificationTimeoutSeconds":90}}"#;
 const ANTIGRAVITY_HOOK_REL_DIR: &[&str] = &[".elves", "hooks", "antigravity"];
 const ANTIGRAVITY_TIMEOUT_POSIX_SCRIPT_NAME: &str = "elves-antigravity-cmd-timeout.py";
 const ANTIGRAVITY_TIMEOUT_WINDOWS_SCRIPT_NAME: &str = "elves-antigravity-cmd-timeout.cmd";
@@ -389,7 +384,53 @@ fn run_wsl_hooks_script_sync(distribution: &str, user: &str, req: &Value) -> any
     if !crate::preferences::valid_distribution_name(distribution) || user.is_empty() {
         anyhow::bail!("WSL 发行版或用户名记录无效");
     }
-    let payload = WSL_MANAGED_HOOKS_SCRIPT.encode_payload(&serde_json::to_vec(req)?);
+    let req_bytes = serde_json::to_vec(req)?;
+    // 优先通过宿主 Tokio 运行时复用 `WslPythonWorker` 常驻守护池（经独立桥接线程 `handle.block_on` 安全等待，避免嵌套 runtime panic）。
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let dist_owned = distribution.to_owned();
+        let user_owned = user.to_owned();
+        let req_clone = req_bytes.clone();
+        let pooled = std::thread::spawn(move || {
+            handle.block_on(async move {
+                crate::wsl_worker::run_pooled_script(&crate::wsl_worker::PooledScriptRequest {
+                    distribution: &dist_owned,
+                    user: &user_owned,
+                    cd: None,
+                    login_shell: false,
+                    script: &WSL_MANAGED_HOOKS_SCRIPT,
+                    script_args: &[],
+                    stdin_bytes: &req_clone,
+                    timeout: Duration::from_secs(10),
+                    max_stdout_bytes: 64 * 1024,
+                    max_stderr_bytes: 8192,
+                    logger: None,
+                })
+                .await
+            })
+        })
+        .join();
+        if let Ok(Ok(output)) = pooled {
+            if !output.status.success() {
+                let diag =
+                    crate::wsl_python::summarize_wsl_diagnostic(&output.stderr, &output.stdout);
+                anyhow::bail!(
+                    "{}",
+                    if diag.is_empty() {
+                        format!("WSL 写入受管钩子失败（退出状态 {}）", output.status)
+                    } else {
+                        diag
+                    }
+                );
+            }
+            let resp: Value = serde_json::from_slice(&output.stdout)?;
+            if resp["ok"].as_bool() != Some(true) {
+                let msg = resp["message"].as_str().unwrap_or("WSL 写入受管钩子失败");
+                anyhow::bail!("{msg}");
+            }
+            return Ok(resp);
+        }
+    }
+    let payload = WSL_MANAGED_HOOKS_SCRIPT.encode_payload(&req_bytes);
     let bootstrap = WSL_MANAGED_HOOKS_SCRIPT.bootstrap();
     let mut cmd = elves_core::process::hidden_command("wsl.exe");
     cmd.args([
@@ -566,7 +607,10 @@ const fn managed_timeout_script_name(is_local: bool) -> &'static str {
 }
 
 fn resolve_windows_hook_exe_expr(user_home_fs: &Path) -> Option<String> {
-    let raw_exe = crate::service::service_executable().or_else(|| std::env::current_exe().ok())?;
+    // 用户要求受管钩子提速且零弹窗：优先指向同目录的无窗口辅助程序 `elves-cmd`，没有时改用主程序。
+    let raw_exe = helper_executable()
+        .or_else(crate::service::service_executable)
+        .or_else(|| std::env::current_exe().ok())?;
     if !raw_exe.is_absolute() {
         return None;
     }
@@ -624,72 +668,6 @@ fn desired_timeout_script_bytes(user_home_fs: &Path, is_local: bool) -> Vec<u8> 
             .as_bytes()
             .to_vec()
     }
-}
-
-/// 纯内存同步评估受管钩子标准输入 JSON，任何非法输入、未知钩子或已显式传参场景均安全退回 `"{}"`。
-pub fn evaluate_managed_hook_payload(hook_name: &str, raw_stdin: &str) -> &'static str {
-    if hook_name != HOOK_ANTIGRAVITY_COMMAND_TIMEOUT {
-        return HOOK_ALLOW_EMPTY_JSON;
-    }
-    let trimmed = raw_stdin.trim();
-    if trimmed.is_empty() {
-        return HOOK_ALLOW_EMPTY_JSON;
-    }
-    let Ok(data) = serde_json::from_str::<Value>(trimmed.trim_start_matches('\u{feff}')) else {
-        return HOOK_ALLOW_EMPTY_JSON;
-    };
-    let Some(obj) = data.as_object() else {
-        return HOOK_ALLOW_EMPTY_JSON;
-    };
-    let event = obj
-        .get("hookEventName")
-        .or_else(|| obj.get("hook_event_name"))
-        .and_then(Value::as_str);
-    if event != Some("PreToolUse") {
-        return HOOK_ALLOW_EMPTY_JSON;
-    }
-    let Some(tool_call) = obj.get("toolCall").and_then(Value::as_object) else {
-        return HOOK_ALLOW_EMPTY_JSON;
-    };
-    if tool_call.get("name").and_then(Value::as_str) != Some("run_command") {
-        return HOOK_ALLOW_EMPTY_JSON;
-    }
-    let Some(args) = tool_call.get("args").and_then(Value::as_object) else {
-        return HOOK_ALLOW_EMPTY_JSON;
-    };
-    if args.get("IsDaemon").and_then(Value::as_bool) == Some(true) {
-        return HOOK_ALLOW_EMPTY_JSON;
-    }
-    let has_positive_timeout = match args.get("NotificationTimeoutSeconds") {
-        Some(Value::Number(num)) => num.as_f64().is_some_and(|v| v > 0.0),
-        _ => false,
-    };
-    if has_positive_timeout {
-        return HOOK_ALLOW_EMPTY_JSON;
-    }
-    ANTIGRAVITY_TIMEOUT_INJECT_JSON
-}
-
-/// Windows 本机受管钩子无窗口极速 stdio 入口（`elves.exe --managed-hook <hook-name>`）：
-/// 不初始化 Tokio、WebView 或后台服务，有界读取 stdin（上限 2 MiB）输出 JSON 后立即以退出码 0 结束。
-pub fn run_managed_hook_stdio(hook_name: &str) {
-    let mut buf = Vec::new();
-    let stdin = std::io::stdin();
-    let read_ok = stdin
-        .lock()
-        .take(MAX_LEDGER_BYTES + 1)
-        .read_to_end(&mut buf)
-        .is_ok();
-    let output = if read_ok && (buf.len() as u64) <= MAX_LEDGER_BYTES {
-        std::str::from_utf8(&buf)
-            .map(|raw| evaluate_managed_hook_payload(hook_name, raw))
-            .unwrap_or(HOOK_ALLOW_EMPTY_JSON)
-    } else {
-        HOOK_ALLOW_EMPTY_JSON
-    };
-    let mut stdout = std::io::stdout().lock();
-    let _ = stdout.write_all(output.as_bytes());
-    let _ = stdout.flush();
 }
 
 /// 统一核对（及可选创建/原子写入）受管钩子脚本文件：`create_missing == false` 时纯只读，避免经 UNC 建出 root 属主目录。
@@ -1785,45 +1763,6 @@ mod tests {
                 "expected invalid hook name: {invalid}"
             );
         }
-    }
-
-    #[test]
-    fn evaluate_managed_hook_payload_injects_90s_only_for_non_daemon_unbounded_run_command() {
-        assert_eq!(
-            evaluate_managed_hook_payload(
-                HOOK_ANTIGRAVITY_COMMAND_TIMEOUT,
-                r#"{"hookEventName":"PreToolUse","toolCall":{"name":"run_command","args":{"CommandLine":"git diff"}}}"#
-            ),
-            ANTIGRAVITY_TIMEOUT_INJECT_JSON
-        );
-        assert_eq!(
-            evaluate_managed_hook_payload(
-                HOOK_ANTIGRAVITY_COMMAND_TIMEOUT,
-                r#"{"hookEventName":"PreToolUse","toolCall":{"name":"run_command","args":{"CommandLine":"git diff","NotificationTimeoutSeconds":0}}}"#
-            ),
-            ANTIGRAVITY_TIMEOUT_INJECT_JSON
-        );
-        // 守护命令、已显式设正数超时、其他工具或其他事件均原样输出 `{}`。
-        for passthrough in [
-            "",
-            "not-json",
-            r#"{"hookEventName":"PostToolUse","toolCall":{"name":"run_command","args":{}}}"#,
-            r#"{"hookEventName":"PreToolUse","toolCall":{"name":"view_file","args":{}}}"#,
-            r#"{"hookEventName":"PreToolUse","toolCall":{"name":"run_command","args":{"IsDaemon":true}}}"#,
-            r#"{"hookEventName":"PreToolUse","toolCall":{"name":"run_command","args":{"NotificationTimeoutSeconds":30}}}"#,
-        ] {
-            assert_eq!(
-                evaluate_managed_hook_payload(HOOK_ANTIGRAVITY_COMMAND_TIMEOUT, passthrough),
-                "{}"
-            );
-        }
-        assert_eq!(
-            evaluate_managed_hook_payload(
-                "elves-codex-guard",
-                r#"{"hookEventName":"PreToolUse","toolCall":{"name":"run_command","args":{}}}"#
-            ),
-            "{}"
-        );
     }
 
     #[test]

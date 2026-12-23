@@ -175,6 +175,22 @@ fn acp_command_disables_auto_update_but_keeps_the_other_launch_options() {
     );
     assert_eq!(command_env(&plain, "AGY_CLI_AUTO_COMPACT_OVERRIDE"), None);
     assert_eq!(command_args(&plain), vec!["acp"]);
+    // 90 秒唤醒：Windows 本机经环境变量设置；WSL 由受管钩子负责，下方 WSL 参数断言确认没有重复设置。
+    assert_eq!(
+        command_env(&plain, AGY_BACKGROUND_TASK_IDLE_NUDGE_ENV),
+        Some(Some(AGY_BACKGROUND_TASK_IDLE_NUDGE_SECS.into()))
+    );
+    // 用户要求（2026-12-23）：命令加速只供 Harness 内部使用，agent 进程不得带上 Elves 工具变量或被改写 PATH。
+    let injected: Vec<_> = plain
+        .as_std()
+        .get_envs()
+        .map(|(key, _)| key.to_string_lossy().to_ascii_uppercase())
+        .filter(|key| key.starts_with("ELVES_") || key == "PATH")
+        .collect();
+    assert!(
+        injected.is_empty(),
+        "Antigravity 进程环境被注入：{injected:?}"
+    );
 
     let full = AcpClient::acp_command(
         &local,

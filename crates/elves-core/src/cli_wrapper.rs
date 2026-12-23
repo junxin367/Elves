@@ -242,20 +242,46 @@ fn probe_codex_cli_version_with_timeout(
         use std::os::windows::io::AsRawHandle;
         crate::windows_integration::ProcessJob::attach(child.as_raw_handle(), true).ok()
     };
-    let mut stdout = child.stdout.take()?;
-    let mut stderr = child.stderr.take()?;
+    let stdout = child.stdout.take()?;
+    let stderr = child.stderr.take()?;
+    let out_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let err_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let (out_tx, out_rx) = std::sync::mpsc::channel();
     let (err_tx, err_rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let res = stdout.read_to_end(&mut bytes).map(|_| bytes);
-        let _ = out_tx.send(res);
-    });
-    std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let res = stderr.read_to_end(&mut bytes).map(|_| bytes);
-        let _ = err_tx.send(res);
-    });
+    {
+        let out_clone = std::sync::Arc::clone(&out_buf);
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 1024];
+            let mut limited = stdout.take((MAX_VERSION_BYTES + 1) as u64);
+            while let Ok(n) = limited.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                out_clone
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend_from_slice(&chunk[..n]);
+            }
+            let _ = out_tx.send(());
+        });
+    }
+    {
+        let err_clone = std::sync::Arc::clone(&err_buf);
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 1024];
+            let mut limited = stderr.take((MAX_VERSION_BYTES + 1) as u64);
+            while let Ok(n) = limited.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                err_clone
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend_from_slice(&chunk[..n]);
+            }
+            let _ = err_tx.send(());
+        });
+    }
     let outcome = crate::process::wait_child_with_timeout(
         &mut child,
         timeout,
@@ -277,16 +303,16 @@ fn probe_codex_cli_version_with_timeout(
         }
         crate::process::ChildWaitOutcome::WaitError => return None,
     };
-    // 主进程退出后最多等待 150ms 排空管道，防止版本探测被后台继承句柄卡死。
-    let stdout = match out_rx.recv_timeout(crate::fast_exec::POST_EXIT_PIPE_DRAIN_GRACE) {
-        Ok(Ok(bytes)) => bytes,
-        _ => Vec::new(),
-    };
-    let stderr = match err_rx.recv_timeout(crate::fast_exec::POST_EXIT_PIPE_DRAIN_GRACE) {
-        Ok(Ok(bytes)) => bytes,
-        _ => Vec::new(),
-    };
-    if !status.success() || stdout.len().saturating_add(stderr.len()) > MAX_VERSION_BYTES {
+    // 主进程退出后最多等待 150ms 排空管道；即便后台孤儿孙进程持握句柄未关，也完整保留主进程退出前已写入的版本文本，同时受 MAX_VERSION_BYTES 保护不越界。
+    let _ = out_rx.recv_timeout(crate::fast_exec::POST_EXIT_PIPE_DRAIN_GRACE);
+    let _ = err_rx.recv_timeout(crate::fast_exec::POST_EXIT_PIPE_DRAIN_GRACE);
+    let stdout = std::mem::take(&mut *out_buf.lock().unwrap_or_else(|e| e.into_inner()));
+    let stderr = std::mem::take(&mut *err_buf.lock().unwrap_or_else(|e| e.into_inner()));
+    if !status.success()
+        || stdout.len() > MAX_VERSION_BYTES
+        || stderr.len() > MAX_VERSION_BYTES
+        || stdout.len().saturating_add(stderr.len()) > MAX_VERSION_BYTES
+    {
         return None;
     }
     let mut version_text = String::from_utf8_lossy(&stdout).trim().to_string();

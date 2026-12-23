@@ -14,6 +14,10 @@ use super::quota_tui::{
 };
 use anyhow::{Context, bail, ensure};
 use base64::Engine;
+use elves_core::harness_callbacks::{
+    AGY_REWIND_DIR_ENV as SINK_DIR_ENV, AGY_STATUSLINE_MAX_OUTPUT as MAX_OUTPUT,
+    AGY_STATUSLINE_SINK_ARG, helper_executable,
+};
 #[cfg(windows)]
 use elves_core::windows_integration::ProcessJob;
 pub(super) use picker::TargetSpec;
@@ -72,10 +76,6 @@ const QUIET_BEFORE_CONFIRM: Duration = Duration::from_millis(350);
 const MAX_DRAIN_BEFORE_CONFIRM: Duration = Duration::from_millis(1500);
 const IN_PLACE_SETTLE_WINDOW: Duration = Duration::from_millis(900);
 const GRACEFUL_EXIT_TIMEOUT: Duration = Duration::from_millis(2500);
-const MAX_OUTPUT: usize = 256 * 1024;
-const SINK_DIR_ENV: &str = "ELVES_AGY_REWIND_DIR";
-const QUOTA_STATUS_ENV: &str = "ELVES_AGY_QUOTA_STATUS";
-pub const AGY_STATUSLINE_SINK_ARG: &str = "--agy-statusline-sink";
 pub(crate) const ONBOARDING_REQUIRED_ERROR_CODE: &str = "agyOnboardingRequired";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -534,7 +534,8 @@ pub(super) fn native_windows_sink_command(
     if !cfg!(windows) {
         return None;
     }
-    let exe = crate::service::service_executable()?;
+    // 用户要求后台 TUI 回调提速且零弹窗：优先用同目录的无窗口辅助程序 `elves-cmd`，没有时改用主程序 `elves.exe`。
+    let exe = helper_executable().or_else(crate::service::service_executable)?;
     if !exe.is_file() {
         return None;
     }
@@ -601,92 +602,6 @@ fn native_windows_sink_command_for_with_short(
 pub(super) fn is_statusline_error_output(output: &str) -> bool {
     elves_protocol_types::classify_antigravity_tui_output(output)
         == elves_protocol_types::ElvesErrorKind::CliStatuslineError
-}
-
-/// 原生无窗口 Antigravity `statusLine` 回调入口（`elves.exe --agy-statusline-sink rewind|quota`）：
-/// 替代每次冷启 `powershell.exe -EncodedCommand`（单次 ~300–800ms），纯同步读写 stdin/文件系统后立即退出（~5–15ms）。
-pub fn run_agy_statusline_sink(mode: &str) -> anyhow::Result<()> {
-    let mut stdin = std::io::stdin().lock();
-    let mut stdout = std::io::stdout().lock();
-    run_agy_statusline_sink_with_io(mode, &mut stdin, &mut stdout, |key| std::env::var_os(key))
-}
-
-fn run_agy_statusline_sink_with_io<R, W, E>(
-    mode: &str,
-    stdin: &mut R,
-    stdout: &mut W,
-    env_var: E,
-) -> anyhow::Result<()>
-where
-    R: Read,
-    W: Write,
-    E: Fn(&str) -> Option<std::ffi::OsString>,
-{
-    let mut body = Vec::new();
-    stdin
-        .take((MAX_OUTPUT + 1) as u64)
-        .read_to_end(&mut body)
-        .context("读取 AGY statusLine 标准输入失败")?;
-    ensure!(body.len() <= MAX_OUTPUT, "AGY statusLine 负载超过大小上限");
-
-    match mode {
-        "rewind" => {
-            let dir = std::path::PathBuf::from(
-                env_var(SINK_DIR_ENV).context("缺少 ELVES_AGY_REWIND_DIR 环境变量")?,
-            );
-            let ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis();
-            let pid = std::process::id();
-            let rnd = &uuid::Uuid::new_v4().simple().to_string()[..8];
-            let id = format!("{ts:016}-{pid}-{rnd}");
-            let tmp = dir.join(format!(".tmp-{id}"));
-            let dst = dir.join(format!("status-{id}.json"));
-            std::fs::write(&tmp, &body).context("写入 AGY /rewind 状态临时文件失败")?;
-            if let Err(err) = std::fs::rename(&tmp, &dst) {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(err).context("发布 AGY /rewind 状态文件失败");
-            }
-            stdout.write_all(b"elves-rewind")?;
-            stdout.flush()?;
-            Ok(())
-        }
-        "quota" => {
-            let path = std::path::PathBuf::from(
-                env_var(QUOTA_STATUS_ENV).context("缺少 ELVES_AGY_QUOTA_STATUS 环境变量")?,
-            );
-            let pid = std::process::id();
-            let rnd = &uuid::Uuid::new_v4().simple().to_string()[..8];
-            let mut tmp_name = path.as_os_str().to_os_string();
-            tmp_name.push(format!(".{pid}.{rnd}"));
-            let tmp = std::path::PathBuf::from(tmp_name);
-            std::fs::write(&tmp, &body).context("写入 AGY 额度状态临时文件失败")?;
-            let mut last_err = None;
-            for attempt in 0..4 {
-                match std::fs::rename(&tmp, &path) {
-                    Ok(()) => {
-                        last_err = None;
-                        break;
-                    }
-                    Err(err) => {
-                        last_err = Some(err);
-                        if attempt < 3 {
-                            std::thread::sleep(Duration::from_millis(10));
-                        }
-                    }
-                }
-            }
-            if let Some(err) = last_err {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(err).context("原子替换 AGY 额度状态文件失败");
-            }
-            stdout.write_all(b"elves-quota")?;
-            stdout.flush()?;
-            Ok(())
-        }
-        other => bail!("不支持的 AGY statusLine 回调模式：{other}"),
-    }
 }
 
 // 每次 statusLine 回调写入全新且仅写一次的 `status-<ts>-<pid>-<rand>.json`，避免覆盖轮询中正打开的旧文件导致 Windows 共享锁冲突。
@@ -3253,43 +3168,6 @@ if ($k.Key -eq 'Enter') {
                     .contains("export AGY_CLI_DISABLE_AUTO_UPDATE=true;")
             }));
         }
-    }
-
-    #[test]
-    fn native_sink_writes_rewind_and_replaces_quota_atomically() {
-        let temp = tempfile::tempdir().unwrap();
-        let mut out = Vec::new();
-        let mut body = &b"{\"agent_state\":\"idle\",\"conversation_id\":\"abc\"}"[..];
-        run_agy_statusline_sink_with_io("rewind", &mut body, &mut out, |k| {
-            (k == SINK_DIR_ENV).then(|| temp.path().as_os_str().to_os_string())
-        })
-        .unwrap();
-        assert_eq!(out, b"elves-rewind");
-        let files: Vec<_> = std::fs::read_dir(temp.path())
-            .unwrap()
-            .filter_map(Result::ok)
-            .collect();
-        assert_eq!(files.len(), 1);
-        let name = files[0].file_name().to_string_lossy().into_owned();
-        assert!(name.starts_with("status-") && name.ends_with(".json"));
-        assert_eq!(
-            std::fs::read_to_string(files[0].path()).unwrap(),
-            r#"{"agent_state":"idle","conversation_id":"abc"}"#
-        );
-
-        let quota_file = temp.path().join("quota-status.json");
-        std::fs::write(&quota_file, r#"{"old":true}"#).unwrap();
-        let mut out_q = Vec::new();
-        let mut body_q = &b"{\"quota\":100}"[..];
-        run_agy_statusline_sink_with_io("quota", &mut body_q, &mut out_q, |k| {
-            (k == QUOTA_STATUS_ENV).then(|| quota_file.as_os_str().to_os_string())
-        })
-        .unwrap();
-        assert_eq!(out_q, b"elves-quota");
-        assert_eq!(
-            std::fs::read_to_string(&quota_file).unwrap(),
-            r#"{"quota":100}"#
-        );
     }
 
     #[test]

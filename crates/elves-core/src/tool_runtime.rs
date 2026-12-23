@@ -1,5 +1,5 @@
 use std::env;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -29,10 +29,6 @@ pub struct ToolRuntimeInfo {
 
 impl ToolRuntimeInfo {
     pub fn diagnostic_value(&self) -> Value {
-        let elves_cmd = resolve_elves_cmd_path();
-        let elves_cmd_str = elves_cmd
-            .as_ref()
-            .map(|path| path.to_string_lossy().to_string());
         serde_json::json!({
             "source": self.source,
             "verification": self.verification,
@@ -40,16 +36,13 @@ impl ToolRuntimeInfo {
                 "toolsDir": self.tools_dir.as_ref().map(|path| path.to_string_lossy().to_string()),
                 "rgPath": self.rg_path.as_ref().map(|path| path.to_string_lossy().to_string()),
                 "nodeReplPath": self.node_repl_path.as_ref().map(|path| path.to_string_lossy().to_string()),
-                "elvesCmdPath": elves_cmd_str,
             },
             "toolsDir": self.tools_dir.as_ref().map(|path| path.to_string_lossy().to_string()),
             "rgPath": self.rg_path.as_ref().map(|path| path.to_string_lossy().to_string()),
             "nodeReplPath": self.node_repl_path.as_ref().map(|path| path.to_string_lossy().to_string()),
-            "elvesCmdPath": elves_cmd_str,
             "available": {
                 "rg": self.rg_path.is_some(),
                 "nodeRepl": self.node_repl_path.is_some(),
-                "elvesCmd": elves_cmd.is_some(),
             },
         })
     }
@@ -59,6 +52,8 @@ impl ToolRuntimeInfo {
 ///
 /// 用户要求服务模式不依赖 Codex App 或用户 PATH；只修改新建子进程的环境，
 /// 不写入系统/用户 PATH。自带文件缺失或校验失败时保留外部 PATH，允许降级运行。
+/// 用户要求（2026-12-23）：命令加速只供 Harness 内部使用，不得经此把 `elves-cmd` 暴露给 agent；
+/// Claude、Antigravity 不走这里，保持用户自己的环境。
 pub fn apply_to_command(command: &mut Command) -> ToolRuntimeInfo {
     let original_path = env::var_os("PATH");
     apply_to_command_with(command, tool_root_candidates(), original_path)
@@ -96,9 +91,6 @@ fn apply_to_command_with(
     }
     if let Some(path) = info.node_repl_path.as_ref() {
         command.env("ELVES_NODE_REPL_PATH", path);
-    }
-    if let Some(cmd_path) = resolve_elves_cmd_path() {
-        command.env("ELVES_CMD_PATH", cmd_path);
     }
     info
 }
@@ -282,180 +274,6 @@ fn find_on_path(name: &str, original_path: Option<&OsString>) -> Option<PathBuf>
         .find(|path| path.is_file())
 }
 
-/// 返回系统原生 `cmd.exe` 的受信任绝对路径（`%SystemRoot%\System32\cmd.exe`），
-/// 供无窗口 `cmd.exe` 垫片回源转发，严禁通过 `PATH` 查找以免递归调用垫片自身。
-pub fn system_real_cmd_exe() -> PathBuf {
-    let system_root = env::var_os("SystemRoot")
-        .or_else(|| env::var_os("WINDIR"))
-        .filter(|val| !val.is_empty())
-        .unwrap_or_else(|| OsString::from(r"C:\Windows"));
-    PathBuf::from(system_root).join("System32").join("cmd.exe")
-}
-
-/// 定位 Elves 自研无窗口极速命令程序 `elves-cmd(.exe)`：
-/// 优先读取 `ELVES_CMD_PATH`，其次查找当前可执行文件同目录（覆盖正式安装目录 `$INSTDIR` 与 `target/<profile>/`）
-/// 及开发期 `target/{release-fast,release,debug}` 目录。
-pub fn resolve_elves_cmd_path() -> Option<PathBuf> {
-    let bin_name = if cfg!(windows) {
-        "elves-cmd.exe"
-    } else {
-        "elves-cmd"
-    };
-    if let Some(override_path) = env::var_os("ELVES_CMD_PATH") {
-        let candidate = PathBuf::from(override_path);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    if let Ok(exe) = env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let sibling = dir.join(bin_name);
-        if sibling.is_file() {
-            return Some(sibling);
-        }
-        // 单元测试可执行文件位于 `target/<profile>/deps/`，向上一级即为 `target/<profile>/`。
-        if let Some(parent) = dir.parent() {
-            let parent_sibling = parent.join(bin_name);
-            if parent_sibling.is_file() {
-                return Some(parent_sibling);
-            }
-        }
-    }
-    if let Some(bundled) = BUNDLED_ROOT.get() {
-        let candidate = bundled.join("windows-x64").join(bin_name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    let workspace_target = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join("target");
-    for profile in ["release-fast", "release", "debug"] {
-        let candidate = workspace_target.join(profile).join(bin_name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
-fn ensure_non_link_dir(path: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if crate::is_link_metadata(&meta) || !meta.is_dir() {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("拒绝使用符号链接或非目录路径：{}", path.display()),
-                ));
-            }
-            Ok(())
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir_all(path)?;
-            let meta = fs::symlink_metadata(path)?;
-            if crate::is_link_metadata(&meta) || !meta.is_dir() {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("创建后的目录校验失败：{}", path.display()),
-                ));
-            }
-            Ok(())
-        }
-        Err(err) => Err(err),
-    }
-}
-
-/// 在 `<state_dir>/bin/win-hidden-cmd/` 下按需原子同步 GUI 子系统的无窗口 `cmd.exe` 垫片（源为 `elves-cmd.exe`）。
-///
-/// 用户要求（2026-12-23）：仅向 Elves 自己拉起的后台子进程（如 `agy.exe acp`）前置此进程级 `PATH` 目录，
-/// 绝不写入系统或用户注册表 `PATH`。当 `agy.exe` 内部通过 `exec.CommandContext(ctx, "cmd")` 拉起钩子或命令时，
-/// 优先命中该 GUI 子系统垫片并以 `CREATE_NO_WINDOW` 原样转发至 `%SystemRoot%\System32\cmd.exe`，彻底封死弹窗。
-pub fn ensure_hidden_cmd_shim_dir(state_dir: &Path) -> Option<PathBuf> {
-    if !cfg!(windows) || !state_dir.is_absolute() {
-        return None;
-    }
-    let source_exe = resolve_elves_cmd_path()?;
-    ensure_hidden_cmd_shim_dir_from(state_dir, &source_exe)
-}
-
-pub fn ensure_hidden_cmd_shim_dir_from(state_dir: &Path, source_exe: &Path) -> Option<PathBuf> {
-    if !state_dir.is_absolute() || !source_exe.is_file() {
-        return None;
-    }
-    let source_meta = fs::symlink_metadata(source_exe).ok()?;
-    if crate::is_link_metadata(&source_meta) {
-        return None;
-    }
-    ensure_non_link_dir(state_dir).ok()?;
-    let bin_root = state_dir.join("bin");
-    ensure_non_link_dir(&bin_root).ok()?;
-    let shim_dir = bin_root.join("win-hidden-cmd");
-    ensure_non_link_dir(&shim_dir).ok()?;
-
-    // 同时同步 `cmd.exe`（无窗口 GUI 垫片）与 `elves-cmd.exe`（供新用户开箱即用在进程级 PATH 内直接调用 CLI）
-    for leaf in ["cmd.exe", "elves-cmd.exe"] {
-        if !sync_shim_binary(&shim_dir, leaf, source_exe, &source_meta) && leaf == "cmd.exe" {
-            return None;
-        }
-    }
-    Some(shim_dir)
-}
-
-fn sync_shim_binary(
-    shim_dir: &Path,
-    leaf: &str,
-    source_exe: &Path,
-    source_meta: &fs::Metadata,
-) -> bool {
-    let target = shim_dir.join(leaf);
-    if let Ok(existing_meta) = fs::symlink_metadata(&target) {
-        if crate::is_link_metadata(&existing_meta) {
-            return false;
-        }
-        if existing_meta.is_file()
-            && existing_meta.len() == source_meta.len()
-            && existing_meta.modified().ok() >= source_meta.modified().ok()
-        {
-            return true;
-        }
-    }
-    let tmp_path = shim_dir.join(format!(".{leaf}-{}.tmp", uuid::Uuid::new_v4()));
-    if fs::copy(source_exe, &tmp_path).is_err() {
-        let _ = fs::remove_file(&tmp_path);
-        return false;
-    }
-    if crate::replace_file_with_lock_retry(&tmp_path, &target).is_err() {
-        let _ = fs::remove_file(&tmp_path);
-        return fs::symlink_metadata(&target).ok().is_some_and(|m| {
-            !crate::is_link_metadata(&m) && m.is_file() && m.len() == source_meta.len()
-        });
-    }
-    true
-}
-
-/// 为 Elves 托管启动的后台异步子进程前置无窗口 `cmd.exe` 垫片目录（进程级 `PATH` 隔离，不污染外部环境）。
-pub fn apply_hidden_cmd_shim(command: &mut Command, state_dir: &Path) -> Option<PathBuf> {
-    let shim_dir = ensure_hidden_cmd_shim_dir(state_dir)?;
-    let configured_path = command
-        .as_std()
-        .get_envs()
-        .find_map(|(k, v)| {
-            k.eq_ignore_ascii_case("PATH")
-                .then(|| v.map(OsStr::to_os_string))
-        })
-        .flatten()
-        .or_else(|| env::var_os("PATH"));
-    if let Some(merged_path) = prepend_path(&shim_dir, configured_path) {
-        command.env("PATH", merged_path);
-    }
-    command.env("ELVES_REAL_COMSPEC", system_real_cmd_exe());
-    if let Some(elves_cmd) = resolve_elves_cmd_path() {
-        command.env("ELVES_CMD_PATH", elves_cmd);
-    }
-    Some(shim_dir)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -527,6 +345,18 @@ mod tests {
 
         assert_eq!(info.source, "bundled");
         assert_eq!(info.verification, "sha256");
+        // 用户要求（2026-12-23）：agent 只能拿到这三个自带工具变量，Harness 内部辅助程序不得经此暴露。
+        let mut injected: Vec<_> = command
+            .as_std()
+            .get_envs()
+            .map(|(key, _)| key.to_string_lossy().into_owned())
+            .filter(|key| key.starts_with("ELVES_"))
+            .collect();
+        injected.sort();
+        assert_eq!(
+            injected,
+            ["ELVES_NODE_REPL_PATH", "ELVES_RG_PATH", "ELVES_TOOL_DIR"]
+        );
         for (name, expected_path) in [
             ("rg.exe", info.rg_path.clone().unwrap()),
             ("node_repl.exe", info.node_repl_path.clone().unwrap()),

@@ -47,8 +47,49 @@ pub fn find_latest_codex_app_dir_default() -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
+fn has_codex_appx_package_family_dir(local_app_data: Option<&Path>) -> bool {
+    let Some(local) = local_app_data else {
+        return true;
+    };
+    let packages_dir = local.join("Packages");
+    let Ok(entries) = std::fs::read_dir(&packages_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let lower = name.to_string_lossy().to_ascii_lowercase();
+        if lower.starts_with("openai.codex_") || lower.starts_with("openai.codexbeta_") {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
 fn find_latest_codex_app_dir_from_appx_package() -> Option<PathBuf> {
-    let output = crate::process::hidden_command("powershell")
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    // 用户要求减少 Harness 内部无必要的 PowerShell 冷启动（`Get-AppxPackage` 单次耗时约 600~1200ms）：
+    // 先用纯 Rust 检查 `%LOCALAPPDATA%\Packages\OpenAI.Codex*` 包族目录是否存在（< 0.1ms），未安装时直接短路，
+    // 并对探测结果做 60 秒内存缓存，避免重复拉起 PowerShell。
+    const APPX_CACHE_TTL: Duration = Duration::from_secs(60);
+    static CACHE: OnceLock<Mutex<Option<(Instant, Option<PathBuf>)>>> = OnceLock::new();
+
+    let mutex = CACHE.get_or_init(|| Mutex::new(None));
+    if let Some((checked_at, cached)) = mutex.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        && checked_at.elapsed() < APPX_CACHE_TTL
+    {
+        return cached.clone();
+    }
+
+    let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    if !has_codex_appx_package_family_dir(local_app_data.as_deref()) {
+        *mutex.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), None));
+        return None;
+    }
+
+    let resolved = crate::process::hidden_command("powershell")
         .args([
             "-NoProfile",
             "-ExecutionPolicy",
@@ -57,12 +98,13 @@ fn find_latest_codex_app_dir_from_appx_package() -> Option<PathBuf> {
             "Get-AppxPackage -Name OpenAI.Codex* | Where-Object { @('OpenAI.Codex','OpenAI.CodexBeta') -contains $_.Name } | Sort-Object Version -Descending | Select-Object -First 1 -ExpandProperty InstallLocation",
         ])
         .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    latest_appx_install_location_from_output(&String::from_utf8_lossy(&output.stdout))
-        .and_then(|location| normalize_codex_app_path(Path::new(&location)))
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| latest_appx_install_location_from_output(&String::from_utf8_lossy(&out.stdout)))
+        .and_then(|location| normalize_codex_app_path(Path::new(&location)));
+
+    *mutex.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), resolved.clone()));
+    resolved
 }
 
 pub fn latest_appx_install_location_from_output(output: &str) -> Option<String> {

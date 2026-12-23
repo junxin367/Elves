@@ -43,7 +43,11 @@ try {
             $env:TAURI_CONFIG = $previousTauriConfig
         }
     }
-    Write-Output "[TIME] Cargo ($Profile, debug-edition): $([math]::Round($compileClock.Elapsed.TotalSeconds, 2)) s"
+    # Debug 版用独立的 elves-cmd-debug.exe：正式版默认也编到 target/release-fast，共用文件名会互相覆盖，
+    # 并让 Debug 版的回调日志写进正式版 ~/.elves。
+    & $cargo.Path build --locked --profile $Profile -p elves-cmd --bin elves-cmd-debug --features debug-edition
+    if ($LASTEXITCODE -ne 0) { throw "elves-cmd-debug build failed: $LASTEXITCODE" }
+    Write-Output "[TIME] Cargo ($Profile, debug-edition + elves-cmd-debug): $([math]::Round($compileClock.Elapsed.TotalSeconds, 2)) s"
 }
 finally {
     Pop-Location
@@ -56,26 +60,28 @@ $targetRoot = if ($env:CARGO_TARGET_DIR) {
 } else { Join-Path $RepoRoot "target" }
 if ($env:CARGO_BUILD_TARGET) { $targetRoot = Join-Path $targetRoot $env:CARGO_BUILD_TARGET }
 $Executable = Join-Path (Join-Path $targetRoot $Profile) "elves-debug.exe"
-if (!(Test-Path -LiteralPath $Executable -PathType Leaf)) {
-    throw "Elves Debug client executable was not created: $Executable"
-}
-
-# 仅读取 PE 头前 4 KiB 校验 Windows x64 GUI 子系统。
-$header = New-Object byte[] 4096
-$stream = [IO.File]::OpenRead($Executable)
-try {
-    $bytesRead = $stream.Read($header, 0, $header.Length)
-}
-finally {
-    $stream.Dispose()
-}
-if ($bytesRead -lt 256 -or $header[0] -ne 0x4d -or $header[1] -ne 0x5a) { throw "Invalid PE executable." }
-$peOffset = [BitConverter]::ToInt32($header, 0x3c)
-if ($peOffset -lt 0 -or $peOffset + 96 -ge $bytesRead) { throw "Invalid PE header offset." }
-if ([BitConverter]::ToUInt32($header, $peOffset) -ne 0x4550 -or
-    [BitConverter]::ToUInt16($header, $peOffset + 4) -ne 0x8664 -or
-    [BitConverter]::ToUInt16($header, $peOffset + 24 + 68) -ne 2) {
-    throw "Elves Debug client must be a Windows x64 GUI executable."
+$CmdExecutable = Join-Path (Join-Path $targetRoot $Profile) "elves-cmd-debug.exe"
+foreach ($binPath in @($Executable, $CmdExecutable)) {
+    if (!(Test-Path -LiteralPath $binPath -PathType Leaf)) {
+        throw "Elves Debug executable was not created: $binPath"
+    }
+    # 仅读取 PE 头前 4 KiB 校验 Windows x64 GUI 子系统。
+    $header = New-Object byte[] 4096
+    $stream = [IO.File]::OpenRead($binPath)
+    try {
+        $bytesRead = $stream.Read($header, 0, $header.Length)
+    }
+    finally {
+        $stream.Dispose()
+    }
+    if ($bytesRead -lt 256 -or $header[0] -ne 0x4d -or $header[1] -ne 0x5a) { throw "Invalid PE executable: $binPath" }
+    $peOffset = [BitConverter]::ToInt32($header, 0x3c)
+    if ($peOffset -lt 0 -or $peOffset + 96 -ge $bytesRead) { throw "Invalid PE header offset: $binPath" }
+    if ([BitConverter]::ToUInt32($header, $peOffset) -ne 0x4550 -or
+        [BitConverter]::ToUInt16($header, $peOffset + 4) -ne 0x8664 -or
+        [BitConverter]::ToUInt16($header, $peOffset + 24 + 68) -ne 2) {
+        throw "Executable must be a Windows x64 GUI executable: $binPath"
+    }
 }
 
 $digest = (Get-FileHash -LiteralPath $Executable -Algorithm SHA256).Hash.ToLowerInvariant()

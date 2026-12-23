@@ -53,18 +53,6 @@ impl Claude {
         {
             command.args(cli_permission_args(&c.config, mode).await?);
         }
-        if c.config.is_local() {
-            let _ = crate::tool_runtime::apply_to_command(&mut command);
-            let _ = crate::tool_runtime::apply_hidden_cmd_shim(
-                &mut command,
-                &elves_core::paths::default_app_state_dir(),
-            );
-            if let Some(mcp_json) =
-                crate::elves_cmd_projection::claude_auto_mcp_config_json(&c.config.executable, None)
-            {
-                command.args(["--mcp-config", &mcp_json]);
-            }
-        }
         self.launch(c, command, None).await
     }
 

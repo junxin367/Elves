@@ -3599,10 +3599,14 @@ fn workspace_added_diff_is_bounded() {
 }
 
 #[tokio::test]
-async fn workspace_reader_stops_at_limit() {
-    let (bytes, truncated) = bounded_read(&b"abcdef"[..], 3).await.unwrap();
-    assert_eq!(bytes, b"abc");
-    assert!(truncated);
+async fn git_output_is_truncated_at_limit() {
+    let fixture = fixture_dir();
+    let output = git_process(fixture.path(), &["--version"], 3, &[])
+        .await
+        .unwrap();
+    assert_eq!(output.bytes, b"git");
+    assert!(output.truncated);
+    assert!(output.success);
 }
 
 #[test]

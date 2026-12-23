@@ -60,10 +60,8 @@ pub(super) fn tool_item(block: &Value) -> Option<Value> {
             .and_then(|rest| rest.split_once("__"))
         {
             Some((server, tool)) if !server.is_empty() && !tool.is_empty() => {
-                let mut mcp_item = json!({"id":id,"type":"mcpToolCall","source":"claude","server":server,"tool":tool,
-                    "arguments":input,"status":"inProgress","result":null});
-                crate::elves_cmd_projection::upgrade_mcp_item_if_elves_cmd(&mut mcp_item);
-                mcp_item
+                json!({"id":id,"type":"mcpToolCall","source":"claude","server":server,"tool":tool,
+                    "arguments":input,"status":"inProgress","result":null})
             }
             _ => json!({"id":id,"type":"dynamicToolCall","source":"claude","tool":name,
                 "arguments":input,"status":"inProgress","contentItems":[]}),
@@ -90,20 +88,6 @@ pub(super) fn apply_result(item: &mut Value, block: &Value, frame: &Value) {
     match item["type"].as_str() {
         Some("commandExecution") => {
             let text = elves_core::join_json_text_parts(&parts);
-            if item.get("elvesCmdTool").is_some_and(Value::is_string) {
-                let (clean_body, parsed_code) =
-                    crate::elves_cmd_projection::parse_elves_cmd_result_text(&text, failed);
-                item["aggregatedOutput"] = json!(clean_body);
-                item["exitCode"] = match parsed_code {
-                    Some(c) => json!(c),
-                    None if !failed && !interrupted => json!(0),
-                    None => Value::Null,
-                };
-                if parsed_code.is_some_and(|c| c != 0) && !interrupted {
-                    item["status"] = json!("failed");
-                }
-                return;
-            }
             // 原生失败命令的结果以“Exit code N”开头；拆出退出码，正文只保留实际输出。
             let (code, output) = if failed {
                 split_exit_code(&text)

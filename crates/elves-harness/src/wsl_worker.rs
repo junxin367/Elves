@@ -11,7 +11,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -25,7 +24,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout};
 
 use crate::wsl_python::{
     CachedScript, GuardedRunError, RunError, RunOutput, WslPythonCommandOptions,
-    build_stdin_bootstrap, encode_script_header, run_child_with_stdin,
+    build_wsl_python_command, encode_script_header, run_child_with_stdin,
 };
 
 /// 常驻 WSL Python Worker 空闲存活时长（60 秒）：超时无人使用即自动退出，允许 WSL 发行版正常进入空闲挂起。
@@ -34,6 +33,9 @@ const MAX_IDLE_WORKERS_PER_KEY: usize = 2;
 const MAX_PROTOCOL_LINE_BYTES: usize = 32 * 1024 * 1024;
 const WORKER_FRAME_SENTINEL: &[u8] = b"__ELVES_WSL_WORKER_FRAME__";
 const MAX_SKIPPED_BANNER_LINES: usize = 32;
+/// 常驻 Worker 与一次性回退共用的 Python 参数。`-I` 是隔离模式：脚本会切到用户主目录执行，
+/// 不隔离时主目录里的 `hashlib.py` 等同名文件会顶替标准库，让额度统计等脚本直接报错。
+const ISOLATED_PYTHON_ARGS: [&str; 2] = ["-I", "-u"];
 
 const WSL_PERSISTENT_WORKER_PY: &str = r#"import base64, io, json, os, sys, traceback
 
@@ -108,6 +110,7 @@ def _handle_one(req):
     err_text, err_buf = _make_text_output(max_err, False)
 
     saved = (sys.stdin, sys.stdout, sys.stderr, sys.argv[:])
+    saved_env = os.environ.copy()
     exit_code = 0
     overflow = False
     try:
@@ -153,6 +156,11 @@ def _handle_one(req):
         except Exception:
             pass
         sys.stdin, sys.stdout, sys.stderr, sys.argv = saved
+        try:
+            os.environ.clear()
+            os.environ.update(saved_env)
+        except Exception:
+            pass
         try:
             os.chdir(INIT_CWD)
         except Exception:
@@ -338,27 +346,15 @@ fn checkin_worker_to_pool(
 }
 
 async fn spawn_wsl_worker(key: &WslWorkerKey) -> io::Result<LiveWorker> {
-    let mut cmd = elves_core::process::hidden_tokio_command("wsl.exe");
-    cmd.args(["--distribution", &key.distribution, "--user", &key.user]);
-    if key.login_shell {
-        cmd.args([
-            "--exec",
-            "/bin/bash",
-            "-lc",
-            "exec \"$@\"",
-            "--",
-            "python3",
-            "-u",
-        ]);
-    } else {
-        cmd.args(["--exec", "python3", "-u"]);
-    }
-    let bootstrap = build_stdin_bootstrap("wsl_persistent_worker.py");
-    cmd.args(["-c", &bootstrap])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
+    let mut cmd = build_wsl_python_command(&WslPythonCommandOptions {
+        distribution: &key.distribution,
+        user: &key.user,
+        cd: None,
+        login_shell: key.login_shell,
+        python_args: &ISOLATED_PYTHON_ARGS,
+        script_label: "wsl_persistent_worker.py",
+        capture_stderr: false,
+    });
     init_spawned_worker(cmd.spawn()?).await
 }
 
@@ -521,12 +517,12 @@ async fn kill_broken_worker(mut worker: LiveWorker) {
 }
 
 async fn run_oneshot_fallback(req: &PooledScriptRequest<'_>) -> Result<RunOutput, RunError> {
-    let mut cmd = crate::wsl_python::build_wsl_python_command(&WslPythonCommandOptions {
+    let mut cmd = build_wsl_python_command(&WslPythonCommandOptions {
         distribution: req.distribution,
         user: req.user,
         cd: req.cd,
         login_shell: req.login_shell,
-        python_args: &["-u"],
+        python_args: &ISOLATED_PYTHON_ARGS,
         script_label: req.script.label(),
         capture_stderr: true,
     });
@@ -677,7 +673,10 @@ pub(crate) async fn run_pooled_script_guarded(
 
 #[cfg(test)]
 mod tests {
+    use std::process::Stdio;
+
     use super::*;
+    use crate::wsl_python::build_stdin_bootstrap;
 
     async fn spawn_local_python_worker() -> Option<LiveWorker> {
         for candidate in ["python3", "python"] {
@@ -695,7 +694,8 @@ mod tests {
             }
             let bootstrap = build_stdin_bootstrap("wsl_persistent_worker.py");
             let mut cmd = elves_core::process::hidden_tokio_command(candidate);
-            cmd.args(["-u", "-c", &bootstrap])
+            cmd.args(ISOLATED_PYTHON_ARGS)
+                .args(["-c", &bootstrap])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
@@ -835,7 +835,33 @@ sys.stdout.write("clean-payload")
         };
         assert_eq!(String::from_utf8_lossy(&out_banner.stdout), "clean-payload");
 
-        // 6. 断管淘汰与诊断日志记录边界：主动杀死热 Worker 后入池，触发 run_pooled_script 自动记录 evicted_stale + fallback 日志。
+        // 6. 标准库隔离边界：脚本会切到用户主目录执行，那里的 `.py` 文件不得被当成模块导入。
+        static HOME_MODULE_SCRIPT: CachedScript = CachedScript::new(
+            "home_module.py",
+            r#"import sys
+try:
+    import elves_home_module
+    sys.stdout.write("imported")
+except ModuleNotFoundError:
+    sys.stdout.write("isolated")
+"#,
+        );
+        let home = tempfile::tempdir().expect("tempdir");
+        std::fs::write(home.path().join("elves_home_module.py"), "").expect("写入主目录模块");
+        let home_path = home.path().to_string_lossy().into_owned();
+        let req_home = PooledScriptRequest {
+            cd: Some(&home_path),
+            script: &HOME_MODULE_SCRIPT,
+            stdin_bytes: b"",
+            ..req1
+        };
+        let out_home = match execute_on_worker(&mut worker, &req_home).await {
+            WorkerAttempt::Done(o) => o,
+            _ => panic!("主目录隔离检查应正常回包"),
+        };
+        assert_eq!(String::from_utf8_lossy(&out_home.stdout), "isolated");
+
+        // 7. 断管淘汰与诊断日志记录边界：主动杀死热 Worker 后入池，触发 run_pooled_script 自动记录 evicted_stale + fallback 日志。
         let temp_dir = tempfile::tempdir().expect("tempdir");
         let log_path = temp_dir.path().join("worker-diag.log");
         let logger = DiagnosticLogger::with_path(log_path.clone());

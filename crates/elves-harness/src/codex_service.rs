@@ -224,13 +224,6 @@ fn apply_service_environment(command: &mut Command, candidate: &Candidate, codex
     // 用户要求服务模式独立于 Codex App；为 app-server 及其命令子进程注入 Elves 自带工具，
     // 只修改子进程环境，不写入用户或系统 PATH。私有服务与 stdio 兜底必须使用同一套环境。
     let tool_runtime = crate::tool_runtime::apply_to_command(command);
-    let _ = crate::tool_runtime::apply_hidden_cmd_shim(
-        command,
-        &elves_core::paths::default_app_state_dir(),
-    );
-    if let Some(mcp_override) = crate::elves_cmd_projection::codex_auto_mcp_override(codex_home) {
-        command.arg("-c").arg(mcp_override);
-    }
     let _ = crate::diagnostic_log::append_diagnostic_log(
         "remote_access.codex_service.tool_runtime",
         json!({"runtime":tool_runtime.diagnostic_value()}),
@@ -640,38 +633,41 @@ async fn discover_candidates() -> Vec<Candidate> {
             add(path, false);
         }
     }
-    let mut discovery_command = if cfg!(windows) {
-        let mut cmd = crate::process::hidden_tokio_command("where.exe");
-        cmd.arg("codex");
-        cmd
+    let discovered_paths: Vec<PathBuf> = if cfg!(windows) {
+        // 用户要求减少 Harness 内部外部子进程派生：纯 Rust 遍历 PATH + PATHEXT 定位 codex（< 0.05ms），替代 ~30ms 的 where.exe 子进程。
+        elves_core::fast_exec::which_all_on_path("codex")
     } else {
         // macOS 默认登录 Shell 为 zsh，用户 PATH 常配置在 ~/.zprofile / ~/.zshrc；避免硬编码 sh 漏掉用户级目录。
         let shell =
             elves_core::macos_env::resolve_unix_login_shell(std::env::var_os("SHELL").as_deref());
         let mut cmd = crate::process::hidden_tokio_command(shell);
         cmd.args(["-lc", "command -v codex"]);
-        cmd
+        cmd.output()
+            .await
+            .ok()
+            .map(|out| {
+                String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .map(|l| PathBuf::from(l.trim()))
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
     };
-    if let Ok(output) = discovery_command.output().await {
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
-            let path = PathBuf::from(line.trim());
-            if path.as_os_str().is_empty() {
-                continue;
-            }
-            if cfg!(windows) && path.extension().is_none() {
-                continue;
-            }
-            let shell = path.extension().is_none()
-                || path.extension().is_some_and(|extension| {
-                    extension.eq_ignore_ascii_case("cmd")
-                        || extension.eq_ignore_ascii_case("bat")
-                        || extension.eq_ignore_ascii_case("sh")
-                });
-            if shell && let Some(native_exe) = resolve_windows_npm_codex_binary(&path) {
-                add(native_exe, false);
-            }
-            add(path, shell);
+    for path in discovered_paths {
+        if cfg!(windows) && path.extension().is_none() {
+            continue;
         }
+        let shell = path.extension().is_none()
+            || path.extension().is_some_and(|extension| {
+                extension.eq_ignore_ascii_case("cmd")
+                    || extension.eq_ignore_ascii_case("bat")
+                    || extension.eq_ignore_ascii_case("sh")
+            });
+        if shell && let Some(native_exe) = resolve_windows_npm_codex_binary(&path) {
+            add(native_exe, false);
+        }
+        add(path, shell);
     }
     add(PathBuf::from("codex"), true);
     // 保留主线的 CLI 选择约束：按实际版本优先使用较新运行时，不能误启桌面可执行文件；
@@ -802,11 +798,7 @@ fn service_history_items_page(page: &Value) -> (Vec<Value>, Option<String>) {
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .map(|entry| {
-            let mut item = entry.get("item").cloned().unwrap_or_else(|| entry.clone());
-            crate::elves_cmd_projection::upgrade_mcp_item_if_elves_cmd(&mut item);
-            item
-        })
+        .map(|entry| entry.get("item").cloned().unwrap_or_else(|| entry.clone()))
         .collect::<Vec<_>>();
     items.reverse();
     let next_cursor = page
