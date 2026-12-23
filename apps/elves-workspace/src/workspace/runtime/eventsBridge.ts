@@ -587,9 +587,12 @@ class WorkspaceEventsBridgeImpl {
     for (const ownerKey of this.resolveOwners(threadId)) {
       const pending = this.receiptStore.getState().owners[ownerKey]?.pending;
       if (!pending || pending.threadId !== threadId) continue;
+      const action = pending.action ?? "send";
+      // 仅主/侧边输入提交（send / editMessage）允许由实时流按 clientMessageId 核销；
+      // steerQueued 等队列操作共用原队列消息标识且无主输入草稿，误命中会提前结案并误清编辑区草稿与磁盘草稿。
+      if (action !== "send" && action !== "editMessage") continue;
       const matchedItem = items.find(item => itemMatchesClientId(item, pending.clientMessageId));
-      const matchedQueue =
-        !matchedItem && pending.action !== "editMessage" ? queued?.find(msg => queueMessageClientId(msg) === pending.clientMessageId) : undefined;
+      const matchedQueue = !matchedItem && action === "send" ? queued?.find(msg => queueMessageClientId(msg) === pending.clientMessageId) : undefined;
       if (matchedItem || matchedQueue) {
         if (typeof this.options.onPendingMatchedByStream === "function") {
           const messageId =

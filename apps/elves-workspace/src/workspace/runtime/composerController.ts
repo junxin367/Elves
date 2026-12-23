@@ -2417,6 +2417,12 @@ class ComposerControllerRuntime {
     readonly messageId: string | null;
   }): boolean => {
     const { ownerKey, threadId, pending, isQueued, messageId } = info;
+    const action = pending.action ?? "send";
+    // 实时流匹配结案仅限主/侧边输入提交（send / editMessage）；
+    // steerQueued 等队列写操作必须由自身回执或 verifySteerQueuedReceipt 结案，避免误清编辑区草稿与磁盘草稿。
+    if (action !== "send" && action !== "editMessage") {
+      return false;
+    }
     const targetKey = buildReceiptTargetKey({ threadId });
     const lockKey = buildComposerSubmitLockKey(ownerKey, targetKey);
     if (this.inFlightSubmitOwners.has(lockKey)) {
@@ -2426,7 +2432,6 @@ class ComposerControllerRuntime {
     const authEpoch = store.authEpoch;
     const currentScope = this.scope();
     const receiptId = pending.receiptId ?? "";
-    const action = pending.action ?? "send";
     const claimedSync = this.sendSyncTracker.claimPendingEntry(ownerKey, receiptId);
     try {
       this.cancelPendingRetry(ownerKey);
@@ -3926,6 +3931,8 @@ class ComposerControllerRuntime {
     creating: boolean,
     pending: PendingReceiptEntry | null | undefined,
   ): void {
+    // 仅主/侧边输入区的 send / create 提交允许清理编辑区草稿，防止无草稿快照的队列/其他动作误触发清稿。
+    if (action !== "send" && action !== "create") return;
     this.sendSyncTracker.notifySubmittedDraftClear(
       {
         ownerKey,

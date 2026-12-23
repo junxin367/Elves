@@ -14142,3 +14142,179 @@ test("OPT-036：thread/status/changed 实时同步 backgroundTaskItems 至 threa
     useSessionStore.getState().syncFromCoreState({ selectedThreadId: prevSnap.selectedThreadId, sidebar: prevSnap.sidebar });
   }
 });
+
+test("回归：主/侧边编辑区有草稿时点击消息队列引导或暂停，实时流推送排队/原生消息不得误结案、清空草稿或删除磁盘草稿", async () => {
+  const { createApprovalController } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/approvalController.ts");
+  const { createWorkspaceEventsBridge } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/eventsBridge.ts");
+  const { sideReceiptOwnerKey } = await importWorkspaceModule("apps/elves-workspace/src/stores/receiptStore.ts");
+
+  for (const mode of ["main", "side"]) {
+    const tid = mode === "main" ? "codex-steer-draft-main" : "codex-steer-draft-side";
+    const ownerKey = mode === "main" ? "main" : sideReceiptOwnerKey(tid);
+    let resolveSteer;
+    let resolvePause;
+    const fx = createPendingSend02Fixture(async (path, body) => {
+      if (path === "/api/action/steerQueued") {
+        return new Promise(resolve => {
+          resolveSteer = () =>
+            resolve({
+              state: "completed",
+              result: { ok: true, threadId: tid, messageId: body.messageId, queuedMessages: [], turnId: "t-steer-1" },
+            });
+        });
+      }
+      if (path === "/api/action/pauseQueued") {
+        return new Promise(resolve => {
+          resolvePause = () =>
+            resolve({
+              state: "completed",
+              result: {
+                ok: true,
+                threadId: tid,
+                messageId: body.messageId,
+                queuedMessages: [{ id: "q-pause-1", clientUserMessageId: "cm-pause-1", text: "待暂停", status: "paused", paused: true, manualPaused: true }],
+              },
+            });
+        });
+      }
+      return { ok: true };
+    });
+
+    const cleared = [];
+    const unsub = fx.composer.subscribeSubmittedDraftClear(params => cleared.push(params));
+    const approval = createApprovalController({
+      transport: {
+        requestJson: async (path, opts) => fx.transport.requestJson(path, opts?.body ?? {}),
+        getAuthScope: () => "scope-ps02",
+        getAuthEpoch: () => fx.receipt.getState().authEpoch,
+        randomId: () => `ap-steer-${Math.random().toString(16).slice(2)}`,
+        isReadOnly: () => false,
+      },
+      receiptStore: fx.receipt,
+      threadLiveStore: fx.live,
+      sessionStore: fx.sessionStore,
+      queueHooks: {
+        getDeviceId: () => "dev-steer",
+        getRecoveryScope: () => "scope-ps02",
+        getSelectedThreadId: () => tid,
+        onReloadThread: async () => {},
+      },
+    });
+    const bridge = createWorkspaceEventsBridge({
+      sessionStore: fx.sessionStore,
+      sidebarStore: fx.sb,
+      threadLiveStore: fx.live,
+      receiptStore: fx.receipt,
+      getSelectedThreadId: () => (mode === "main" ? tid : "other-main-thread"),
+      onPendingMatchedByStream: info => fx.composer.handleStreamMatchedPending(info),
+    });
+
+    try {
+      fx.sessionStore.getState().syncFromCoreState({
+        selectedThreadId: mode === "main" ? tid : "other-main-thread",
+        connected: true,
+        deviceId: "dev-steer",
+      });
+      fx.live.getState().putLiveSnapshot(tid, {
+        thread: { id: tid, backend: "codex", status: { type: "active" }, capabilities: { remoteQueue: true, queueSendNow: true } },
+        turns: [{ id: "t-steer-1", status: "inProgress", items: [] }],
+      });
+      fx.live.getState().ingestQueueSnapshot(tid, {
+        queuedMessages: [{ id: "q-steer-1", clientUserMessageId: "cm-steer-1", text: "队列待引导", status: "queued" }],
+        authoritative: true,
+      });
+      await fx.composer.saveDraft(tid, { text: "编辑区未发送草稿", fileMentions: [], skills: [], inlineQuotes: [], quotes: [], attachments: [] });
+
+      // 1) 发起 steerQueued 后，在途收到包含同 clientUserMessageId 的队列事件与原生 userMessage 事件
+      const steerPromise = approval.steerQueuedMessage(ownerKey, tid, "q-steer-1");
+      await Promise.resolve();
+      const steerPending = fx.receipt.getState().owners[ownerKey]?.pending;
+      assert.equal(steerPending?.action, "steerQueued");
+      assert.equal(steerPending?.clientMessageId, "cm-steer-1");
+
+      bridge.receive({
+        method: "thread/queue/changed",
+        params: {
+          threadId: tid,
+          queuedMessages: [{ id: "q-steer-1", clientUserMessageId: "cm-steer-1", text: "队列待引导", status: "steering" }],
+        },
+      });
+      assert.equal(cleared.length, 0, `${mode}：steerQueued 收到 thread/queue/changed 不得触发清草稿`);
+      assert.equal(fx.receipt.getState().owners[ownerKey]?.pending?.action, "steerQueued", `${mode}：thread/queue/changed 不得误清 steerQueued pending`);
+
+      bridge.receive({
+        method: "item/started",
+        params: {
+          threadId: tid,
+          turnId: "t-steer-1",
+          item: { id: "u-steered-1", type: "userMessage", clientId: "cm-steer-1", text: "队列待引导" },
+        },
+      });
+      assert.equal(cleared.length, 0, `${mode}：steerQueued 收到 item/started 不得触发清草稿`);
+      assert.equal(fx.receipt.getState().owners[ownerKey]?.pending?.action, "steerQueued", `${mode}：item/started 不得误清 steerQueued pending`);
+
+      bridge.receive({
+        method: "turn/started",
+        params: {
+          threadId: tid,
+          turn: { id: "t-steer-1", status: "inProgress", items: [{ id: "u-steered-1", type: "userMessage", clientId: "cm-steer-1", text: "队列待引导" }] },
+        },
+      });
+      assert.equal(cleared.length, 0, `${mode}：steerQueued 收到 turn/started 不得触发清草稿`);
+
+      bridge.receive({
+        method: "claude/history/updated",
+        params: {
+          threadId: tid,
+          turns: [{ id: "t-steer-1", status: "inProgress", items: [{ id: "u-steered-1", type: "userMessage", clientId: "cm-steer-1", text: "队列待引导" }] }],
+        },
+      });
+      assert.equal(cleared.length, 0, `${mode}：steerQueued 收到 claude/history/updated 不得触发清草稿`);
+
+      // 直接调用 handleStreamMatchedPending 也必须拒绝非 send/editMessage 动作
+      const directMatched = fx.composer.handleStreamMatchedPending({
+        ownerKey,
+        threadId: tid,
+        pending: steerPending,
+        isQueued: false,
+        messageId: "u-steered-1",
+      });
+
+      assert.equal(directMatched, false, `${mode}：steerQueued 不得被 handleStreamMatchedPending 误结案`);
+      assert.equal(cleared.length, 0, `${mode}：steerQueued 在途收到实时流事件不得触发清草稿`);
+      assert.equal(fx.receipt.getState().owners[ownerKey]?.pending?.action, "steerQueued", `${mode}：steerQueued pending 须保留等待自身回执结案`);
+      assert.equal((await fx.composer.loadDraft(tid))?.text, "编辑区未发送草稿", `${mode}：磁盘草稿不得被 steerQueued 实时流误删`);
+
+      resolveSteer();
+      const steerOutcome = await steerPromise;
+      assert.equal(steerOutcome.status, "completed");
+      assert.equal(cleared.length, 0, `${mode}：steerQueued 回执 completed 后不得触发清草稿`);
+      assert.equal((await fx.composer.loadDraft(tid))?.text, "编辑区未发送草稿", `${mode}：steerQueued 回执 completed 后磁盘草稿仍须保留`);
+
+      // 2) pauseQueued 同理：队列事件命中 receiptId / clientMessageId 时不得误结案或清稿
+      fx.live.getState().ingestQueueSnapshot(tid, {
+        queuedMessages: [{ id: "q-pause-1", clientUserMessageId: "cm-pause-1", text: "待暂停", status: "queued" }],
+        authoritative: true,
+      });
+      const pausePromise = approval.pauseQueuedMessage(ownerKey, tid, "q-pause-1");
+      await Promise.resolve();
+      const pausePending = fx.receipt.getState().owners[ownerKey]?.pending;
+      assert.equal(pausePending?.action, "pauseQueued");
+      bridge.receive({
+        method: "thread/queue/changed",
+        params: {
+          threadId: tid,
+          queuedMessages: [{ id: "q-pause-1", clientUserMessageId: pausePending.clientMessageId, text: "待暂停", status: "queued" }],
+        },
+      });
+      assert.equal(cleared.length, 0, `${mode}：pauseQueued 在途不得误清草稿`);
+      assert.equal(fx.receipt.getState().owners[ownerKey]?.pending?.action, "pauseQueued");
+      resolvePause();
+      await pausePromise;
+      assert.equal((await fx.composer.loadDraft(tid))?.text, "编辑区未发送草稿", `${mode}：pauseQueued 完成后磁盘草稿仍须保留`);
+    } finally {
+      unsub();
+      fx.composer.dispose();
+    }
+  }
+});
