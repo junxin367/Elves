@@ -121,111 +121,116 @@ test("会话窗口页面标题同步顶部会话标题，重命名、切换和�
     "LP-0685：workspaceViewProjectors 必须导出 installSessionWindowTitleObserver",
   );
 
-  let mountedDeps = null;
-  const nativeSetTimeout = globalThis.setTimeout;
-  const nativeSetInterval = globalThis.setInterval;
-  const scheduledTimers = new Set();
-  const trackTimer = id => {
-    id?.unref?.();
-    scheduledTimers.add(id);
-    return id;
-  };
-  const docEl = { dataset: {}, style: { setProperty() {}, removeProperty() {} }, classList: { add() {}, remove() {}, toggle() {} } };
-  const fakeWindow = {
-    location: { search: "?sessionWindow=1&thread=thread-win-1", hash: "", pathname: "/", origin: "http://127.0.0.1:45223", protocol: "http:" },
-    addEventListener() {},
-    removeEventListener() {},
-    dispatchEvent() {},
-    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
-    __ELVES_CLIENT__: { open() {} },
-  };
-  fakeWindow.top = fakeWindow;
-  const appChildren = [];
-  const createFakeElement = tag => {
-    const attrs = new Map();
-    const children = [];
-    return {
-      tagName: String(tag).toUpperCase(),
-      className: "",
-      type: "",
-      textContent: "",
-      children,
-      setAttribute(name, value) {
-        attrs.set(name, String(value));
-      },
-      getAttribute(name) {
-        return attrs.has(name) ? attrs.get(name) : null;
-      },
+  for (const [search, hash, expectedThread] of [
+    ["?sessionWindow=1", "#thread=thread-win-hash-1", "thread-win-hash-1"],
+    ["?sessionWindow=1&thread=thread-win-1", "", "thread-win-1"],
+  ]) {
+    let mountedDeps = null;
+    const nativeSetTimeout = globalThis.setTimeout;
+    const nativeSetInterval = globalThis.setInterval;
+    const scheduledTimers = new Set();
+    const trackTimer = id => {
+      id?.unref?.();
+      scheduledTimers.add(id);
+      return id;
+    };
+    const docEl = { dataset: {}, style: { setProperty() {}, removeProperty() {} }, classList: { add() {}, remove() {}, toggle() {} } };
+    const fakeWindow = {
+      location: { search, hash, pathname: "/", origin: "http://127.0.0.1:45223", protocol: "http:" },
       addEventListener() {},
       removeEventListener() {},
-      append(...nodes) {
-        children.push(...nodes);
-      },
-      replaceChildren(...nodes) {
-        children.length = 0;
-        children.push(...nodes);
-      },
+      dispatchEvent() {},
+      matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+      __ELVES_CLIENT__: { open() {} },
     };
-  };
-  const fakeDocument = {
-    documentElement: docEl,
-    head: { appendChild() {}, querySelector: () => null },
-    body: { classList: { add() {}, remove() {}, toggle() {} } },
-    createElement: createFakeElement,
-    getElementById: id =>
-      id === "app"
-        ? {
-            replaceChildren(...nodes) {
-              appChildren.length = 0;
-              appChildren.push(...nodes);
+    fakeWindow.top = fakeWindow;
+    const appChildren = [];
+    const createFakeElement = tag => {
+      const attrs = new Map();
+      const children = [];
+      return {
+        tagName: String(tag).toUpperCase(),
+        className: "",
+        type: "",
+        textContent: "",
+        children,
+        setAttribute(name, value) {
+          attrs.set(name, String(value));
+        },
+        getAttribute(name) {
+          return attrs.has(name) ? attrs.get(name) : null;
+        },
+        addEventListener() {},
+        removeEventListener() {},
+        append(...nodes) {
+          children.push(...nodes);
+        },
+        replaceChildren(...nodes) {
+          children.length = 0;
+          children.push(...nodes);
+        },
+      };
+    };
+    const fakeDocument = {
+      documentElement: docEl,
+      head: { appendChild() {}, querySelector: () => null },
+      body: { classList: { add() {}, remove() {}, toggle() {} } },
+      createElement: createFakeElement,
+      getElementById: id =>
+        id === "app"
+          ? {
+              replaceChildren(...nodes) {
+                appChildren.length = 0;
+                appChildren.push(...nodes);
+              },
+            }
+          : null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    try {
+      await withHarnessMocks(
+        {
+          "app/workspace-islands.js": {
+            createProseMirrorPromptEditor: () => null,
+            mountWorkspaceRoot: (_root, deps) => {
+              mountedDeps = deps;
             },
-          }
-        : null,
-    querySelector: () => null,
-    querySelectorAll: () => [],
-    addEventListener() {},
-    removeEventListener() {},
-  };
-  try {
-    await withHarnessMocks(
-      {
-        "app/workspace-islands.js": {
-          createProseMirrorPromptEditor: () => null,
-          mountWorkspaceRoot: (_root, deps) => {
-            mountedDeps = deps;
           },
         },
-      },
-      async loader => {
-        await loader.importModule("app.js");
-        await nextTurn();
-      },
-      {
-        globals: {
-          window: fakeWindow,
-          document: fakeDocument,
-          location: fakeWindow.location,
-          addEventListener: () => {},
-          removeEventListener: () => {},
-          matchMedia: fakeWindow.matchMedia,
-          localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
-          sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
-          __ELVES_CLIENT__: fakeWindow.__ELVES_CLIENT__,
-          setTimeout: (fn, ms, ...args) => trackTimer(nativeSetTimeout(fn, ms, ...args)),
-          setInterval: (fn, ms, ...args) => trackTimer(nativeSetInterval(fn, ms, ...args)),
+        async loader => {
+          await loader.importModule("app.js");
+          await nextTurn();
         },
-      },
-    );
-  } finally {
-    for (const id of scheduledTimers) {
-      clearTimeout(id);
-      clearInterval(id);
+        {
+          globals: {
+            window: fakeWindow,
+            document: fakeDocument,
+            location: fakeWindow.location,
+            addEventListener: () => {},
+            removeEventListener: () => {},
+            matchMedia: fakeWindow.matchMedia,
+            localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+            sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+            __ELVES_CLIENT__: fakeWindow.__ELVES_CLIENT__,
+            setTimeout: (fn, ms, ...args) => trackTimer(nativeSetTimeout(fn, ms, ...args)),
+            setInterval: (fn, ms, ...args) => trackTimer(nativeSetInterval(fn, ms, ...args)),
+          },
+        },
+      );
+    } finally {
+      for (const id of scheduledTimers) {
+        clearTimeout(id);
+        clearInterval(id);
+      }
     }
+    assert.equal(appChildren.length, 0, `app.js 启动独立会话窗口 (${search}${hash}) 不应落入 renderBootError`);
+    assert.equal(docEl.dataset.sessionWindow, "true", `独立会话窗口 (${search}${hash}) 启动时必须设置 dataset.sessionWindow=true`);
+    assert.equal(mountedDeps?.isSessionWindow, true, `app.js (${search}${hash}) 必须向 WorkspaceRootApp 透传 isSessionWindow=true`);
+    assert.equal(mountedDeps?.initialThreadId, expectedThread, `app.js (${search}${hash}) 必须向 WorkspaceRootApp 透传 initialThreadId`);
   }
-  assert.equal(appChildren.length, 0, "app.js 启动独立会话窗口不应落入 renderBootError");
-  assert.equal(docEl.dataset.sessionWindow, "true", "独立会话窗口启动时必须设置 dataset.sessionWindow=true");
-  assert.equal(mountedDeps?.isSessionWindow, true, "app.js 必须向 WorkspaceRootApp 透传 isSessionWindow=true");
-  assert.equal(mountedDeps?.initialThreadId, "thread-win-1", "app.js 必须向 WorkspaceRootApp 透传 initialThreadId");
 });
 
 test("外观连续变化合并为最新颜色并串行同步，模式来自实际页面", async () => {

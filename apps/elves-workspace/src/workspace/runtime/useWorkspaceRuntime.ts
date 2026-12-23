@@ -721,6 +721,14 @@ export function createNativeProjectReadyHandler(params: {
   };
 }
 
+// 单源解析独立会话窗口状态（LP-0015）：远程会话强制退出独立窗口；桌面端以 dataset.sessionWindow（无 DOM 测试环境回退 host 标志）为准。
+export function resolveWorkspaceIsSessionWindow(sessionTransport: unknown, hostIsSessionWindow?: boolean): boolean {
+  if (sessionTransport === "remote") return false;
+  const hasDatasetFlag = typeof document !== "undefined" && document.documentElement?.dataset?.sessionWindow === "true";
+  if (sessionTransport === "desktop") return typeof document !== "undefined" ? hasDatasetFlag : hostIsSessionWindow === true;
+  return hostIsSessionWindow === true || hasDatasetFlag;
+}
+
 // 按 6072e9be6 恢复（LP-0675）：旧位置 assets/harness/features/session/native-projects.js:10-56
 // 统一封装授权就绪与 elves:project-added/focus 两条原生“添加文件夹”消费入口：
 // 透传 selectionVersion 与 showConversationPage，仅在当前授权未变更且非只读时通过 showNotice 报告校验或列表缺失错误。
@@ -739,7 +747,7 @@ export async function runWorkspaceNativeProjectBridge(params: RunWorkspaceNative
     });
   } catch (error) {
     if (isCurrentAuth()) {
-      params.showNotice(error instanceof Error && error.message ? error.message : "无法打开所选文件夹", true);
+      params.showNotice(formatWindowBridgeError(error, "无法打开所选文件夹"), true);
     }
   }
 }
@@ -2004,6 +2012,10 @@ function createRuntimeAssembly(
         // 按 6072e9be6 恢复（LP-0015 / LP-0016）：拿到会话快照后立即按 session.transport 同步独立会话窗口标记与任务栏标题监听。
         late.sessionLifecycleHooks?.applyWorkspaceWindowMode?.();
         late.sessionLifecycleHooks?.installSessionWindowTitleSync?.();
+        const activeIsSessionWindow = resolveWorkspaceIsSessionWindow(
+          (_session as { readonly transport?: unknown } | null | undefined)?.transport,
+          hostDepsRef.current.isSessionWindow,
+        );
         const cacheScope = privateInputScope(_session) || state.authScope || state.deviceId || null;
         const activeReadCache = hostDepsRef.current.readCache ?? protocolReadCache;
         activateWorkspaceReadCache(cacheScope, activeReadCache);
@@ -2067,7 +2079,7 @@ function createRuntimeAssembly(
           } else {
             swallow(initTask);
           }
-        } else if (!sameIdentity && hostDepsRef.current.isSessionWindow !== true) {
+        } else if (!sameIdentity && hostDepsRef.current.isSessionWindow !== true && !activeIsSessionWindow) {
           if (trackColdStart) onBootRestoreStateChange?.({ status: "checking-last", threadId: null, loading: true });
           let resolvedThreadId: string | null = null;
           const initialSelectionVersion =
@@ -2123,7 +2135,7 @@ function createRuntimeAssembly(
           void runWorkspaceNativeProjectBridge({
             auth: bundle.auth,
             sidebar: late.sidebar,
-            isSessionWindow: hostDepsRef.current.isSessionWindow === true,
+            isSessionWindow: activeIsSessionWindow,
             onReady: createNativeProjectReadyHandler({
               openNativeProject: typeof uiBridgeHandlers.openNativeProject === "function" ? pid => uiBridgeHandlers.openNativeProject?.(pid) : null,
               onFallbackQueue: onNativeProjectReady,
@@ -3569,14 +3581,11 @@ export function useWorkspaceRuntime(hostDeps: WorkspaceHostDeps = {}) {
   const controllers = controllersRef.current;
   const [authState, setAuthState] = useState<AuthControllerState>(() => controllers.auth.getState());
   const [indicatorSnapshot, setIndicatorSnapshot] = useState<ConnectionIndicatorSnapshot>(() => readConnectionIndicatorSnapshot());
-  // 按 6072e9be6 恢复（LP-0015）：远程会话（transport==="remote"）强制退出独立会话窗口布局；桌面端根据 dataset.sessionWindow 动态生效。
-  const sessionTransport = (authState.sessionSnapshot as { readonly transport?: unknown } | null | undefined)?.transport;
-  const isSessionWindow =
-    sessionTransport === "remote"
-      ? false
-      : sessionTransport === "desktop"
-        ? typeof document !== "undefined" && document.documentElement?.dataset?.sessionWindow === "true"
-        : hostDeps.isSessionWindow === true || (typeof document !== "undefined" && document.documentElement?.dataset?.sessionWindow === "true");
+  // 按 6072e9be6 恢复（LP-0015）：统一经 resolveWorkspaceIsSessionWindow 单源解析独立会话窗口状态。
+  const isSessionWindow = resolveWorkspaceIsSessionWindow(
+    (authState.sessionSnapshot as { readonly transport?: unknown } | null | undefined)?.transport,
+    hostDeps.isSessionWindow,
+  );
   const env = { platform, osPlatform, isDesktopClient, isAndroidContainer, isSessionWindow };
 
   useWorkspaceRuntimeSubscriptions(controllers, hostDepsRef, setAuthState, setIndicatorSnapshot);

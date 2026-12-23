@@ -78,7 +78,8 @@ function resolveSessionWindowOptions() {
   const hashParams = new URLSearchParams(location.hash.slice(1));
   const queryThread = searchParams.get("thread")?.trim() || null;
   const hashThread = hashParams.get("thread")?.trim() || null;
-  const isSessionWindow = hasDesktopBridge && searchParams.get("sessionWindow") === "1" && Boolean(queryThread);
+  // 对齐 Tauri session_window_url（/?sessionWindow=1#thread=<id>）与 session-lifecycle-hooks.ts:615：thread 位于 hash，不能要求 query 携带 thread。
+  const isSessionWindow = hasDesktopBridge && searchParams.get("sessionWindow") === "1";
   if (isSessionWindow) document.documentElement.dataset.sessionWindow = "true";
   return { isSessionWindow, initialThreadId: queryThread || hashThread };
 }

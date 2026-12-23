@@ -8630,13 +8630,33 @@ test("[LP-0042] 原生添加文件夹先刷新并选择项目保留草稿再确�
         assert.deepEqual(h.notices, []);
       }
 
-      // 3) 只读及独立会话窗口不消费主窗口菜单选择（原样对应 11-compaction:1165）
+      // 3) 只读及独立会话窗口（含 dataset.sessionWindow="true" 与单源解析器）不消费主窗口菜单选择，且 Tauri 字符串错误保留原样
       for (const disabled of ["readonly", "session-window"]) {
         const h = makeFixture();
         if (disabled === "readonly") h.setAuth({ readOnly: true });
         await h.run({ isSessionWindow: disabled === "session-window" });
         assert.deepEqual(h.calls, []);
         assert.ok(h.pending());
+      }
+      const prevDoc = globalThis.document;
+      try {
+        globalThis.document = { documentElement: { dataset: { sessionWindow: "true" } } };
+        assert.equal(runtimeMod.resolveWorkspaceIsSessionWindow("desktop", false), true, "桌面端 dataset.sessionWindow=true 须单源识别为独立会话窗口");
+        assert.equal(runtimeMod.resolveWorkspaceIsSessionWindow("remote", true), false, "远程端强制退出独立会话窗口模式");
+        const hDataset = makeFixture();
+        await hDataset.run({ isSessionWindow: false });
+        assert.deepEqual(hDataset.calls, [], "dataset.sessionWindow=true 时即使调用方传 false 也不得触发 projectNavigation");
+        assert.deepEqual(hDataset.notices, []);
+      } finally {
+        globalThis.document = prevDoc;
+      }
+      {
+        const hStrErr = makeFixture();
+        globalThis.__ELVES_CLIENT__ = {
+          projectNavigation: async () => Promise.reject("只有 Elves 本机主工作区可以接收菜单项目。"),
+        };
+        await hStrErr.run({ isSessionWindow: false });
+        assert.deepEqual(hStrErr.notices, [{ msg: "只有 Elves 本机主工作区可以接收菜单项目。", isErr: true }]);
       }
     } finally {
       globalThis.__ELVES_CLIENT__ = prevClient;

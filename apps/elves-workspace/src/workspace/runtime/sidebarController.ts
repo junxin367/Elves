@@ -1760,7 +1760,8 @@ export function consumeNativeProjectBridge(
     }
   ).__ELVES_CLIENT__;
   const initialState = auth.getState();
-  if (typeof bridge?.projectNavigation !== "function" || !initialState.authenticated || initialState.readOnly || isSessionWindow) {
+  const isIndependentWindow = isSessionWindow || (typeof document !== "undefined" && document.documentElement?.dataset?.sessionWindow === "true");
+  if (typeof bridge?.projectNavigation !== "function" || !initialState.authenticated || initialState.readOnly || isIndependentWindow) {
     return Promise.resolve();
   }
   if (inFlightNativeProjectNavigation) return inFlightNativeProjectNavigation;
