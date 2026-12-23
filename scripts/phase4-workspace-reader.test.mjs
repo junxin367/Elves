@@ -6342,6 +6342,21 @@ test("[LP-0340] 后台任务图标仅接受原生明细/摘要、能力失效清
     });
     assert.equal(detColdTree.props?.["data-task-detail-skeleton"], "true");
     assert.equal(extH.textOf(detColdTree).includes("正在读取"), false);
+
+    // 已有任务详情刷新时不得在标题右侧展示加载中旋转圆环，也不得退回骨架屏（保留原内容静默更新）
+    const detSilentTree = extH.render("TaskDetailView", {
+      tab: { ...detailTabRunning, loadState: "loading" },
+      connected: true,
+      onRefresh: () => {},
+    });
+    assert.equal(
+      extH.find(detSilentTree, n => n.type === "Spinner"),
+      null,
+      "已有任务详情刷新时不得渲染标题右侧加载中 Spinner",
+    );
+    assert.notEqual(detSilentTree.props?.["data-task-detail-skeleton"], "true", "已有任务详情刷新时不得退回骨架屏");
+    assert.ok(extH.textOf(detSilentTree).includes("npm run watch"), "已有任务详情刷新时须保留标题");
+    assert.ok(extH.textOf(detSilentTree).includes("listening on 45223"), "已有任务详情刷新时须保留输出内容");
   } finally {
     extH.unmount();
   }
@@ -7843,5 +7858,81 @@ test("回归：后台任务详情页运行耗时按采样锚点每秒平滑推�
     Date.now = origNow;
     globalThis.setTimeout = origSetTimeout;
     globalThis.clearTimeout = origClearTimeout;
+  }
+});
+
+test("后台任务详情静默刷新：已有 taskDetailData 刷新时不切 loading 态，首次无数据仍切 loading 显骨架屏，列表刷新不受影响", async () => {
+  const hooksH = await createTsxHarness("useReaderHooks.ts", ["useScopedTabLoader"], {
+    useLayoutEffect: () => {},
+    createPanelPushController: () => ({}),
+    createReaderResizeSessionController: () => ({}),
+    useMobileReaderHistoryBack: () => ({ backPending: false, requestBack() {} }),
+    isControllerHandledLoadResult: () => false,
+    ...readerStoreMod,
+  });
+  const scopeKey = "thread:task-silent-refresh";
+  const store = readerStoreMod.createReaderStore({ storage: null });
+  store.getState().setActiveSessionScope(scopeKey);
+  const coldTaskTab = store.getState().openTab({ kind: "task", taskId: "bg-1", title: "任务详情", taskDetailData: null, loadState: "idle" }, scopeKey).tab;
+  const recordsTab = store.getState().openTab({ kind: "records", title: "后台任务", taskRecordsData: null, loadState: "idle" }, scopeKey).tab;
+
+  const observedStates = [];
+  const origUpdateTab = store.getState().updateTab;
+  store.setState({
+    updateTab: (tabId, patch, targetScope, token) => {
+      observedStates.push({ tabId, loadState: patch.loadState, hasData: patch.taskDetailData !== undefined });
+      return origUpdateTab(tabId, patch, targetScope, token);
+    },
+  });
+
+  let resolveTask;
+  let resolveRecords;
+  const loaderRef = { current: null };
+  function LoaderProbe(props) {
+    loaderRef.current = hooksH.exports.useScopedTabLoader(props).loadTabData;
+    return null;
+  }
+  const probeH = {
+    store,
+    authEpoch: 1,
+    onLoadTaskDetail: () =>
+      new Promise(resolve => {
+        resolveTask = resolve;
+      }),
+    onLoadTaskRecords: () =>
+      new Promise(resolve => {
+        resolveRecords = resolve;
+      }),
+  };
+  hooksH.exports.__Probe = LoaderProbe;
+  hooksH.render("__Probe", probeH);
+  try {
+    // 1) 首次无数据打开任务详情：必须切 loading 以便展示骨架屏
+    const coldPromise = loaderRef.current(scopeKey, coldTaskTab);
+    assert.deepEqual(observedStates, [{ tabId: coldTaskTab.id, loadState: "loading", hasData: false }], "首次无数据加载任务详情须切 loading");
+    resolveTask({ id: "bg-1", name: "npm run dev", status: "running", output: "line-1" });
+    await coldPromise;
+    assert.equal(store.getState().sessions[scopeKey].tabs.find(t => t.id === coldTaskTab.id)?.loadState, "ready");
+
+    // 2) 已有 taskDetailData 后手动/轮询刷新：不得切为 loading 态，直接静默更新内容
+    observedStates.length = 0;
+    const readyTaskTab = store.getState().sessions[scopeKey].tabs.find(t => t.id === coldTaskTab.id);
+    const refreshPromise = loaderRef.current(scopeKey, readyTaskTab, { force: true });
+    assert.deepEqual(observedStates, [], "已有任务详情刷新期间不得调用 updateTab 切换为 loading");
+    assert.equal(store.getState().sessions[scopeKey].tabs.find(t => t.id === coldTaskTab.id)?.loadState, "ready");
+    resolveTask({ id: "bg-1", name: "npm run dev", status: "running", output: "line-2" });
+    await refreshPromise;
+    const updatedTab = store.getState().sessions[scopeKey].tabs.find(t => t.id === coldTaskTab.id);
+    assert.equal(updatedTab?.loadState, "ready");
+    assert.equal(updatedTab?.taskDetailData?.output, "line-2");
+
+    // 3) 后台任务列表刷新仍切 loading（不影响列表标题微旋转环）
+    observedStates.length = 0;
+    const recordsPromise = loaderRef.current(scopeKey, recordsTab, { force: true });
+    assert.deepEqual(observedStates, [{ tabId: recordsTab.id, loadState: "loading", hasData: false }], "任务列表仍须保留 loading 态");
+    resolveRecords({ threadId: "task-silent-refresh", supported: true, records: [], loadedAtMs: Date.now() });
+    await recordsPromise;
+  } finally {
+    hooksH.unmount?.();
   }
 });

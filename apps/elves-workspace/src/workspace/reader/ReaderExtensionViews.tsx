@@ -677,12 +677,10 @@ export function TaskDetailView({
   return (
     <div className="task-detail @container flex min-h-0 flex-1 flex-col" data-reader-view="task" data-task-id={task.id}>
       <div className="flex shrink-0 flex-col gap-2 border-b border-line bg-side/50 px-3 py-2.5">
-        <div className="flex items-start justify-between gap-2">
-          <h2 className="m-0 min-w-0 flex-1 line-clamp-2 text-[1rem] font-semibold leading-[1.4] text-fg" title={titleText}>
-            {titleText}
-          </h2>
-          {tab.loadState === "loading" ? <Spinner size={12} className="mt-1 shrink-0" /> : null}
-        </div>
+        {/* 用户要求（2026-12-23）：后台任务详情刷新采用静默更新，不在标题右侧展示加载中旋转圆环（首次无数据仍显示纯骨架屏）。 */}
+        <h2 className="m-0 min-w-0 line-clamp-2 text-[1rem] font-semibold leading-[1.4] text-fg" title={titleText}>
+          {titleText}
+        </h2>
         <div className="task-detail-meta flex items-center justify-between gap-2" aria-label="任务元信息">
           <div
             tabIndex={0}

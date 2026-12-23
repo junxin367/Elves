@@ -264,7 +264,10 @@ export function useScopedTabLoader({
         tab.kind === "file" &&
         !loadAsHtmlPreview &&
         Boolean(options?.window && (options.window.mode === "append" || options.window.mode === "prepend") && tab.fileData);
-      if (!isIncrementalWindowLoad) {
+      // 用户要求（2026-12-23）：后台任务详情已有内容时刷新（含手动点击与定时轮询）静默更新，
+      // 不切换为 loading 态以免触发加载中视觉或打断轮询定时器；首次无数据冷加载仍置 loading 显示骨架屏。
+      const isSilentTaskDetailRefresh = tab.kind === "task" && Boolean(tab.taskDetailData);
+      if (!isIncrementalWindowLoad && !isSilentTaskDetailRefresh) {
         api.updateTab(tab.id, { loadState: "loading", errorMessage: null }, token.scopeKey, token);
       }
 
