@@ -480,6 +480,32 @@ test("SharedImageLightbox 多图左右切换：保活不闪烁、已加载零请
     const mobileStats = await cdp.eval(`window.__mobileStats`);
     assert.equal(mobileStats.closes, 0, "手机端浅色主题切图不得关闭重开 dialog");
     assert.equal(mobileStats.anims, 0, "手机端浅色主题切图不得重播整窗淡入动画");
+
+    // 9. 手机端模拟 Android 沉浸式安全区后，居中弹窗关闭按钮不得叠加 --safe-area-top/--safe-area-right，始终贴预览可视区右上角内侧 4px
+    const mobileCloseCheck = await cdp.eval(`(() => {
+      document.documentElement.style.setProperty("--safe-area-top", "38px");
+      document.documentElement.style.setProperty("--safe-area-right", "12px");
+      const panel = document.querySelector("#image-preview-dialog .image-preview-panel");
+      const closeBtn = document.querySelector('#image-preview-dialog [data-role="media-lightbox-close"]');
+      const cs = getComputedStyle(closeBtn);
+      const pcs = getComputedStyle(panel);
+      const pr = panel.getBoundingClientRect();
+      const cr = closeBtn.getBoundingClientRect();
+      document.documentElement.style.removeProperty("--safe-area-top");
+      document.documentElement.style.removeProperty("--safe-area-right");
+      return {
+        top: cs.top,
+        right: cs.right,
+        offsetFromPanelTop: Math.round(cr.top - pr.top),
+        offsetFromPanelRight: Math.round(pr.right - cr.right),
+        panelPadTop: pcs.paddingTop,
+        panelPadRight: pcs.paddingRight,
+      };
+    })()`);
+    assert.equal(mobileCloseCheck.top, "10px", "手机端关闭按钮 top 应为 10px，不得叠加 --safe-area-top");
+    assert.equal(mobileCloseCheck.right, "12px", "手机端关闭按钮 right 应为 12px，不得叠加 --safe-area-right");
+    assert.equal(mobileCloseCheck.offsetFromPanelTop, 10, "手机端关闭按钮距 panel 顶边应为 10px（距可视区顶 4px）");
+    assert.equal(mobileCloseCheck.offsetFromPanelRight, 12, "手机端关闭按钮距 panel 右边应为 12px（距可视区右 4px）");
   } finally {
     if (cdp) cdp.close();
     if (browser) await browser.close();
