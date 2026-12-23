@@ -989,11 +989,12 @@ test("UIP-0156 / UIP-0294：projectTurnsToTranscript 与 deriveMediaFileName 从
 });
 
 test("UIP-0149 / UIP-0153~0156 / UIP-0294：菜单分支图标 13px、用户媒体条单行横向滚动与灯箱兜底对齐 v0.1.3 基线（含手机分支与 2026-12-22 去悬停高亮）", () => {
-  // UIP-0149：助手回复 ⋯ 更多菜单「分支到新聊天」图标 13px×13px
+  // UIP-0149：助手回复 ⋯ 更多菜单「分支到新聊天」图标 13px×13px；菜单宽度按用户要求调整为 180px（2026-12-23）
   const userLayersSrc = readSource(CONV_DIR, "UserMessageLayers.tsx");
   const forkEntryMatch = userLayersSrc.match(/id:\s*"fork-turn"[\s\S]*?onSelect:/);
   assert.ok(forkEntryMatch, "应能定位 UserMessageLayers.tsx 中的 fork-turn 菜单项");
   assert.match(forkEntryMatch[0], /<Icon\s+name="gitBranch"\s+size="13px"\s*\/>/, "分支图标须对齐基线 13px×13px（UIP-0149）");
+  assert.match(userLayersSrc, /<PopoverMenu[\s\S]{0,400}\bmenuWidth=\{180\}/, "助手回复 ⋯「分支到新聊天」菜单宽度须为 180px");
 
   // UIP-0153 / UIP-0154 / UIP-0155：.user-attachments 单行横向滚动、主轴 flow-start 与横向裁剪
   const mediaLightboxSrc = readSource(CONV_DIR, "MediaLightbox.tsx");

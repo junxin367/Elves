@@ -376,6 +376,8 @@ export function MessageActionBar({
             open={menuOpen}
             onOpenChange={setMenuOpen}
             side="bottom"
+            // 用户要求（2026-12-23）：将助手回复 ⋯「分支到新聊天」菜单宽度由默认 200px 调整为 180px（窄屏仍受 calc(100vw - 16px) 约束，桌面与手机共用）。
+            menuWidth={180}
             // 按 v0.1.3 基线还原（UIP-0148 / UIP-0162，baseline-src message-actions.js:87-94 & ui/popup.js:225-245）：
             // 助手回复 ⋯ 弹层菜单无障碍名称为「更多操作」并配合 PopoverMenu 仅暴露单层 role="menu"（1 条「分支到新聊天」菜单项，桌面与手机共用）
             menuLabel="更多操作"

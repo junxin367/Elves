@@ -3800,6 +3800,12 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
       await waitForPageCondition(cdp, `Array.from(document.querySelectorAll('[role="menuitem"]')).some(el => el.textContent.includes("分支到新聊天"))`, {
         timeoutMs: 3000,
       });
+      const forkMenuWidth = await cdp.eval(`(() => {
+        const item = Array.from(document.querySelectorAll('[role="menuitem"]')).find(el => el.textContent.includes("分支到新聊天"));
+        const popup = item?.closest('.elves-menu-popup');
+        return popup ? Math.round(popup.getBoundingClientRect().width) : 0;
+      })()`);
+      assert.equal(forkMenuWidth, 180, "「分支到新聊天」弹层菜单外框宽度应为 180px");
       await cdp.eval(`Array.from(document.querySelectorAll('[role="menuitem"]')).find(el => el.textContent.includes("分支到新聊天")).click()`);
       const forkLog = await cdp.eval(`window.__sceneMain.getForkLog()`);
       assert.deepEqual(forkLog, ["turn-1"], "点击「分支到新聊天」必须精准触发 onForkTurn");
