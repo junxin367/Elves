@@ -3717,6 +3717,19 @@ fn local_quota_retry_after_ms(cached: &CachedLocalQuotaMetrics) -> Option<u64> {
 
 fn quota_cache_cooldown(cached: &CachedQuotaUsage, manual_refresh: bool) -> Duration {
     if cached.failure.is_null() {
+        // 用户要求 5h/7d 窗口到期后立即强制更新数据；若上游短暂延迟仍返回旧周期快照，
+        // 将自动重试冷却由 60 秒缩短为 15 秒（手动展开 5 秒），避免进度条长时间滞后。
+        if cached
+            .retained
+            .as_ref()
+            .is_some_and(|usage| crate::quota_snapshot::usage_has_expired_window(usage, now_ms()))
+        {
+            return if manual_refresh {
+                MANUAL_FAILURE_RETRY
+            } else {
+                FAILURE_RETRY
+            };
+        }
         return USAGE_REFRESH;
     }
     if manual_refresh {
@@ -3736,11 +3749,23 @@ fn cached_quota_usage(
     manual_refresh: bool,
 ) -> (bool, Value) {
     let cached = cached.filter(|c| c.config == *config && c.scope == scope);
+    let now = now_ms();
     let recent = cached.is_some_and(|c| {
-        c.checked
-            .is_some_and(|at| at.elapsed() < quota_cache_cooldown(c, manual_refresh))
+        let Some(at) = c.checked else {
+            return false;
+        };
+        let elapsed = at.elapsed();
+        let unauthenticated = c.failure["kind"].as_str() == Some("unauthenticated");
+        if !unauthenticated
+            && c.retained.as_ref().is_some_and(|usage| {
+                crate::quota_snapshot::usage_requires_immediate_reset_refresh(usage, elapsed, now)
+            })
+        {
+            return false;
+        }
+        elapsed < quota_cache_cooldown(c, manual_refresh)
     });
-    // 完整额度观测长期保留，不因超过 72 小时自动丢弃；正常刷新按 60 秒、瞬时失败按短退避重试。
+    // 完整额度观测长期保留，不因超过 72 小时自动丢弃；正常刷新按 60 秒、到期或瞬时失败按短退避重试。
     let retained = cached.and_then(|c| c.retained.as_ref());
     (recent, retained.cloned().unwrap_or(Value::Null))
 }

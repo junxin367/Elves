@@ -1163,6 +1163,52 @@ fn quota_cooldown_distinguishes_normal_transient_failure_manual_retry_and_unauth
         !cached_quota_usage(Some(&unauth), &cfg, "s1", true).0,
         "未登录超过 5 秒后手动点击允许复核"
     );
+
+    let now = now_ms();
+    let expired_agy = json!({
+        "source": "antigravity-native-usage",
+        "observedAtMs": now - 60_000,
+        "groups": [{
+            "id": "gemini",
+            "fiveHour": {"usedPercentage": 0.0, "resetsAt": now + 3600_000},
+            "sevenDay": {"usedPercentage": 100.0, "resetsAt": now - 2_000}
+        }]
+    });
+    let crossed_entry = CachedQuotaUsage {
+        retained: Some(expired_agy.clone()),
+        ..entry(Duration::from_secs(20), Value::Null)
+    };
+    assert!(
+        !cached_quota_usage(Some(&crossed_entry), &cfg, "s1", false).0,
+        "AGY 窗口在上次查询（20s 前）后刚跨过重置时刻，须立即绕过 60s 冷却强制刷新"
+    );
+    let still_expired_entry = CachedQuotaUsage {
+        retained: Some(expired_agy.clone()),
+        ..entry(Duration::from_secs(1), Value::Null)
+    };
+    assert!(
+        cached_quota_usage(Some(&still_expired_entry), &cfg, "s1", false).0,
+        "上次查询时窗口已过期且距今仅 1s，应处于 15s 短重试冷却内避免高频轰炸 CLI"
+    );
+    let retry_ready_entry = CachedQuotaUsage {
+        retained: Some(expired_agy.clone()),
+        ..entry(Duration::from_secs(16), Value::Null)
+    };
+    assert!(
+        !cached_quota_usage(Some(&retry_ready_entry), &cfg, "s1", false).0,
+        "持续过期超过 15s 后须自动重拉而非干等 60s"
+    );
+    let unauth_expired_entry = CachedQuotaUsage {
+        retained: Some(expired_agy),
+        ..entry(
+            Duration::from_secs(20),
+            crate::cache::failure("unauthenticated", "401"),
+        )
+    };
+    assert!(
+        cached_quota_usage(Some(&unauth_expired_entry), &cfg, "s1", false).0,
+        "未登录态即使旧快照已过期，仍保持 60s 自动退避"
+    );
 }
 
 #[cfg(windows)]

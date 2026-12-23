@@ -2948,6 +2948,7 @@ function useCurrentSessionMetrics(params: WorkspaceRootAuxParams) {
 }
 
 const QUOTA_REFRESH_MS = 60_000;
+const QUOTA_RESET_RETRY_MS = 15_000;
 const QUOTA_FOLLOW_UP_MS = 5_000;
 const QUOTA_FAST_FOLLOW_UP_MS = 1_500;
 // 按 6072e9be6 恢复（LP-0102）：旧位置 assets/harness/features/composer/claude-usage.js:680,1016
@@ -3181,7 +3182,18 @@ function receiveQuotaStatus(state: QuotaActiveState, result: Record<string, unkn
   state.retryAfterMs = retryAfter !== null ? Math.max(1_000, Math.min(QUOTA_REFRESH_MS, Math.ceil(retryAfter))) : null;
 }
 
-function computeQuotaRefreshDelay(state: QuotaActiveState, summary: ExternalQuotaSummary | null): number {
+function hasExpiredQuotaWindow(summary: ExternalQuotaSummary | null, nowMs: number): boolean {
+  return collectSummaryWindows(summary).some(win => win.resetAtMs !== null && win.resetAtMs <= nowMs);
+}
+
+// 用户要求 5h/7d 窗口到期后保持右侧直接显示并立即强制更新数据：
+// 仅当存在窗口在上次检查之后刚刚跨过重置时刻（resetAtMs <= nowMs && resetAtMs > checkedAt）时跳过 60s 冷却与旧 retryAfterMs 立即发一次请求，
+// 若上游仍未翻新则回落至 15s 短重试，避免死循环请求。
+function justCrossedQuotaReset(summary: ExternalQuotaSummary | null, checkedAt: number, nowMs: number): boolean {
+  return collectSummaryWindows(summary).some(win => win.resetAtMs !== null && win.resetAtMs <= nowMs && win.resetAtMs > checkedAt);
+}
+
+function computeQuotaRefreshDelay(state: QuotaActiveState, summary: ExternalQuotaSummary | null, nowMs: number): number {
   if (state.refreshing) {
     const hasForecast = collectSummaryWindows(summary).some(
       win => isPositiveQuotaNumber(win.estimatedTotalCostUsd) || isPositiveQuotaNumber(win.estimatedTotalTokens),
@@ -3191,6 +3203,9 @@ function computeQuotaRefreshDelay(state: QuotaActiveState, summary: ExternalQuot
   if (typeof state.retryAfterMs === "number" && Number.isFinite(state.retryAfterMs) && state.retryAfterMs > 0) {
     return Math.max(1_000, Math.min(QUOTA_REFRESH_MS, state.retryAfterMs));
   }
+  if (hasExpiredQuotaWindow(summary, nowMs)) {
+    return QUOTA_RESET_RETRY_MS;
+  }
   return QUOTA_REFRESH_MS;
 }
 
@@ -3199,7 +3214,7 @@ function computeNextQuotaScheduleDelay(state: QuotaActiveState, canRead: boolean
   const windows = collectSummaryWindows(summary);
   const deadlines: number[] = [];
   if (canRead && !state.pending) {
-    deadlines.push(state.checkedAt + computeQuotaRefreshDelay(state, summary));
+    deadlines.push(state.checkedAt + computeQuotaRefreshDelay(state, summary, nowMs));
   }
   const observedAtMs = typeof state.usage?.observedAtMs === "number" ? state.usage.observedAtMs : null;
   if (observedAtMs && observedAtMs + QUOTA_MAX_AGE_MS > nowMs) {
@@ -3501,8 +3516,11 @@ export function createInstanceQuotaController(options: InstanceQuotaControllerOp
     const manual = opts?.manual === true;
     const antigravity = context.backend === "antigravity";
     const manualFailureRetry = manual && Boolean(state.failure);
-    const delay = computeQuotaRefreshDelay(state, parseActiveQuotaState(state, now()));
-    const mayRead = (antigravity && manual) || manualFailureRetry || now() - state.checkedAt >= delay;
+    const nowMs = now();
+    const activeSummary = parseActiveQuotaState(state, nowMs);
+    const crossedReset = justCrossedQuotaReset(activeSummary, state.checkedAt, nowMs);
+    const delay = computeQuotaRefreshDelay(state, activeSummary, nowMs);
+    const mayRead = (antigravity && manual) || manualFailureRetry || crossedReset || nowMs - state.checkedAt >= delay;
     if (antigravity && manual && state.pending && !state.pendingIncludedLocal) {
       state.pendingLocalRefresh = true;
     }

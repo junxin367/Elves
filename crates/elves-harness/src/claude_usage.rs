@@ -1368,6 +1368,19 @@ fn claude_cache_cooldown(cached: &CachedUsage, manual_refresh: bool) -> Duration
         .as_ref()
         .and_then(|r| r["queryError"]["kind"].as_str());
     let Some(kind) = error_kind else {
+        // 用户要求 5h/7d 窗口到期后立即强制更新数据；若上游短暂延迟仍返回旧周期快照，
+        // 与 AGY 对齐将冷却缩短为 15 秒（手动展开 5 秒），避免进度条长时间滞后。
+        if cached
+            .retained
+            .as_ref()
+            .is_some_and(|r| crate::quota_snapshot::usage_has_expired_window(&r["usage"], now_ms()))
+        {
+            return if manual_refresh {
+                MANUAL_FAILURE_RETRY
+            } else {
+                FAILURE_RETRY
+            };
+        }
         return USAGE_REFRESH;
     };
     if manual_refresh {
@@ -1390,8 +1403,26 @@ fn cached_usage(
     manual_refresh: bool,
 ) -> (Option<Value>, bool) {
     let cached = cached.filter(|cached| cached.config == *config);
+    let now = now_ms();
     let recent = cached.is_some_and(|cached| {
-        cached.checked.elapsed() < claude_cache_cooldown(cached, manual_refresh)
+        let elapsed = cached.checked.elapsed();
+        let error_kind = cached
+            .retained
+            .as_ref()
+            .and_then(|r| r["queryError"]["kind"].as_str());
+        let hard_backoff = matches!(error_kind, Some("unauthenticated" | "unsupported"));
+        if !hard_backoff
+            && cached.retained.as_ref().is_some_and(|r| {
+                crate::quota_snapshot::usage_requires_immediate_reset_refresh(
+                    &r["usage"],
+                    elapsed,
+                    now,
+                )
+            })
+        {
+            return false;
+        }
+        elapsed < claude_cache_cooldown(cached, manual_refresh)
     });
     let retained = cached
         .and_then(|cached| cached.retained.as_ref())

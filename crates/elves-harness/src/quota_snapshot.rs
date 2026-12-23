@@ -120,6 +120,51 @@ pub(crate) fn expired(record: &Value, now: u64) -> bool {
 pub(crate) fn historical(record: &Value, now: u64) -> bool {
     record["historical"] == true || expired(record, now)
 }
+fn for_each_usage_record<'a>(usage: &'a Value, mut f: impl FnMut(&'a Value)) {
+    match usage["source"].as_str() {
+        Some("claude-native-usage") => f(usage),
+        Some("antigravity-native-usage") => {
+            if let Some(groups) = usage["groups"].as_array() {
+                for group in groups {
+                    f(group);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+/// 判断完整额度快照（兼容 Claude 单层与 Antigravity 多分组）中是否存在任一已到达重置时间的窗口。
+pub(crate) fn usage_has_expired_window(usage: &Value, now: u64) -> bool {
+    let mut found = false;
+    for_each_usage_record(usage, |record| {
+        if !found && expired(record, now) {
+            found = true;
+        }
+    });
+    found
+}
+/// 判断完整额度快照中是否有任一 5h/7d 窗口在上次查询之后刚刚跨过重置时间，用于到期立即强制刷新。
+pub(crate) fn usage_requires_immediate_reset_refresh(
+    usage: &Value,
+    elapsed: std::time::Duration,
+    now: u64,
+) -> bool {
+    let elapsed_ms = elapsed.as_millis().min(u64::MAX as u128) as u64;
+    let checked_wall_ms = now.saturating_sub(elapsed_ms);
+    let mut crossed = false;
+    for_each_usage_record(usage, |record| {
+        if crossed {
+            return;
+        }
+        if WINDOWS.iter().any(|k| {
+            reset(&record[*k]["resetsAt"])
+                .is_some_and(|t| t > 0 && t as u64 <= now && t as u64 > checked_wall_ms)
+        }) {
+            crossed = true;
+        }
+    });
+    crossed
+}
 fn expected_metrics_source(backend: &str, host_local: bool) -> &'static str {
     if backend == "antigravity-native-usage" {
         "antigravity-local-journal"
@@ -953,5 +998,65 @@ mod tests {
         assert!(window_active(&usage["fiveHour"], elves_core::now_ms()));
         assert!(!window_active(&usage["sevenDay"], elves_core::now_ms()));
         assert!(has_active_window(&usage, elves_core::now_ms()));
+    }
+
+    #[test]
+    fn usage_reset_refresh_triggers_immediately_when_crossing_reset_for_five_hour_and_seven_day() {
+        let now = elves_core::now_ms();
+        let claude_crossed = json!({
+            "source": "claude-native-usage",
+            "fiveHour": {"usedPercentage": 100.0, "resetsAt": now - 1_000},
+            "sevenDay": {"usedPercentage": 20.0, "resetsAt": now + 86_400_000}
+        });
+        assert!(usage_has_expired_window(&claude_crossed, now));
+        assert!(
+            usage_requires_immediate_reset_refresh(
+                &claude_crossed,
+                std::time::Duration::from_secs(20),
+                now
+            ),
+            "5h 窗口在上次查询（20s 前）后刚跨过重置时间，应立即强制刷新"
+        );
+        assert!(
+            !usage_requires_immediate_reset_refresh(
+                &claude_crossed,
+                std::time::Duration::from_millis(500),
+                now
+            ),
+            "上次查询时 5h 已过期（0.5s 前）不应再触发零延迟强制刷新，应交由 15s 短重试"
+        );
+
+        let agy_crossed_7d = json!({
+            "source": "antigravity-native-usage",
+            "groups": [
+                {
+                    "id": "gemini",
+                    "fiveHour": {"usedPercentage": 0.0, "resetsAt": now + 3 * 3600_000},
+                    "sevenDay": {"usedPercentage": 100.0, "resetsAt": now - 2_000}
+                },
+                {
+                    "id": "thirdParty",
+                    "fiveHour": {"usedPercentage": 10.0, "resetsAt": now + 3600_000},
+                    "sevenDay": {"usedPercentage": 20.0, "resetsAt": now + 86_400_000}
+                }
+            ]
+        });
+        assert!(usage_has_expired_window(&agy_crossed_7d, now));
+        assert!(
+            usage_requires_immediate_reset_refresh(
+                &agy_crossed_7d,
+                std::time::Duration::from_secs(10),
+                now
+            ),
+            "AGY 任一分组的 7d 窗口刚跨过重置时间，应立即强制刷新"
+        );
+        assert!(
+            !usage_requires_immediate_reset_refresh(
+                &agy_crossed_7d,
+                std::time::Duration::from_secs(1),
+                now
+            ),
+            "上次查询时 7d 已过期，应回落短重试避免死循环"
+        );
     }
 }

@@ -452,6 +452,41 @@ fn usage_cache_refreshes_after_a_minute_and_keeps_retained_result_for_display() 
     let cached_no_scope = cached_no_scope.unwrap();
     assert_eq!(cached_no_scope["queryError"]["kind"], "query_failed");
     assert!(cached_no_scope.get("accountScope").is_none());
+
+    let now = now_ms();
+    let expired_resp = json!({
+        "ok": true,
+        "backend": "claude",
+        "instanceId": config.instance_id(),
+        "usage": {
+            "source": "claude-native-usage",
+            "observedAtMs": now - 60_000,
+            "fiveHour": {"usedPercentage": 100.0, "resetsAt": now - 2_000},
+            "sevenDay": {"usedPercentage": 20.0, "resetsAt": now + 86_400_000}
+        }
+    });
+    let crossed = entry(Duration::from_secs(20), Some(expired_resp.clone()));
+    assert!(
+        cached_usage(Some(&crossed), &config, true, false).1,
+        "Claude 5h 窗口在上次查询后刚跨过重置时间，须立即触发后台强制刷新"
+    );
+    let still_expired_short = entry(Duration::from_secs(1), Some(expired_resp.clone()));
+    assert!(
+        !cached_usage(Some(&still_expired_short), &config, true, false).1,
+        "上次查询时窗口已过期且距今仅 1s，应处于 15s 短重试冷却内"
+    );
+    let still_expired_ready = entry(Duration::from_secs(16), Some(expired_resp.clone()));
+    assert!(
+        cached_usage(Some(&still_expired_ready), &config, true, false).1,
+        "Claude 持续过期超过 15s 后须自动重拉而非干等 60s"
+    );
+    let mut unauth_expired = expired_resp;
+    unauth_expired["queryError"] = crate::cache::failure("unauthenticated", "401");
+    let unauth_expired_entry = entry(Duration::from_secs(20), Some(unauth_expired));
+    assert!(
+        !cached_usage(Some(&unauth_expired_entry), &config, true, false).1,
+        "未登录态即使旧快照已过期，仍保持 60s 自动退避"
+    );
 }
 
 // 价格表精简、磁盘缓存与失败退避的用例随实现移到 public_prices.rs。

@@ -9049,6 +9049,81 @@ test("[LP-0137] Claude 额度刷新在途跨重置时间与 72h 过期立即转�
   const histHeader = auxMod.buildExternalQuotaHeaderMeta(sHist, null, sHist.windows, "", false);
   assert.match(histHeader.compactButtonAria, /上次记录/, "历史态 aria-label 必须标明「上次记录」");
 
+  // 2.1) 5h/7d 到点后（非 pending）必须立即绕过 60s 冷却强制刷新；若上游仍返回过期快照则按 15s 短重试追刷
+  const makeResetUsage = (reset5DeltaMs, reset7DeltaMs, used5 = 100, used7 = 100) => ({
+    source: "claude-native-usage",
+    observedAtMs: nowMs,
+    subscriptionType: "max",
+    fiveHour: { usedPercentage: used5, resetsAt: new Date(nowMs + reset5DeltaMs).toISOString() },
+    sevenDay: { usedPercentage: used7, resetsAt: new Date(nowMs + reset7DeltaMs).toISOString() },
+  });
+  requests[1].resolve({
+    ok: true,
+    backend: "claude",
+    instanceId: "claude:wsl:a",
+    accountScope: "acc-1",
+    cacheStatus: { retryAfterMs: 55_000 },
+    usage: makeResetUsage(10_000, 3 * 86400_000, 100, 20),
+  });
+  await new Promise(r => setTimeout(r, 0));
+  const findTimer = predicate => {
+    for (const [id, entry] of timers.entries()) {
+      if (predicate(entry)) {
+        timers.delete(id);
+        return entry;
+      }
+    }
+    return null;
+  };
+  const fiveHourResetTimer = findTimer(t => t.at === nowMs + 10_005);
+  assert.ok(fiveHourResetTimer, "5h 窗口应排定精确重置时刻定时器");
+  nowMs = fiveHourResetTimer.at + 5;
+  fiveHourResetTimer.cb();
+  assert.equal(requests.length, 3, "5h 刚跨过重置时间必须绕过 60s 冷却与旧 retryAfterMs 立即强制刷新");
+  // 模拟上游短暂延迟仍返回已过期旧快照 -> 应进入 15s 短重试而非 60s
+  requests[2].resolve({
+    ok: true,
+    backend: "claude",
+    instanceId: "claude:wsl:a",
+    accountScope: "acc-1",
+    usage: {
+      source: "claude-native-usage",
+      observedAtMs: nowMs - 15_000,
+      historical: true,
+      subscriptionType: "max",
+      fiveHour: { usedPercentage: 100, resetsAt: new Date(nowMs - 5_000).toISOString() },
+      sevenDay: { usedPercentage: 20, resetsAt: new Date(nowMs + 3 * 86400_000).toISOString() },
+    },
+  });
+  await new Promise(r => setTimeout(r, 0));
+  const retry15Timer = findTimer(t => t.at > nowMs && t.at <= nowMs + 16_000);
+  assert.ok(retry15Timer, "上游仍返回已过期 5h 快照时必须按 15s 短重试排程");
+  nowMs = retry15Timer.at + 5;
+  retry15Timer.cb();
+  assert.equal(requests.length, 4, "持续过期 15s 后必须再次刷新");
+  // 模拟 7d 到期场景
+  requests[3].resolve({
+    ok: true,
+    backend: "claude",
+    instanceId: "claude:wsl:a",
+    accountScope: "acc-1",
+    usage: makeResetUsage(3 * 3600_000, 8_000, 0, 100),
+  });
+  await new Promise(r => setTimeout(r, 0));
+  const sevenDayResetTimer = findTimer(t => t.at === nowMs + 8_005);
+  assert.ok(sevenDayResetTimer, "7d 窗口应排定精确重置时刻定时器");
+  nowMs = sevenDayResetTimer.at + 5;
+  sevenDayResetTimer.cb();
+  assert.equal(requests.length, 5, "7d 刚跨过重置时间同样必须绕过 60s 冷却立即强制刷新");
+  requests[4].resolve({
+    ok: true,
+    backend: "claude",
+    instanceId: "claude:wsl:a",
+    accountScope: "acc-1",
+    usage: makeResetUsage(3 * 3600_000, 7 * 86400_000, 0, 0),
+  });
+  await new Promise(r => setTimeout(r, 0));
+
   // 3) C2-0264：滚动数字动效首次无动画、同单位递增向上滚、递减向下滚、dispose 只取消对应节点、reduced-motion 禁用动画
   const makeFakeEl = tag => {
     const el = {
