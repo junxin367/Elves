@@ -191,4 +191,55 @@ export {
   validWorkspaceMediaPosterPath,
 } from "./readerStore";
 export { type ReaderChangesLoaderResult, type ReaderScopedLoadContext, type ReaderTabLoaders, useEffectiveMobile, useScopedTabLoader } from "./useReaderHooks";
+export {
+  MatchTickRail,
+  TabSearchD1Layer,
+  type TabSearchD1LayerProps,
+  type TabSearchScopeAction,
+  useReaderTabSearchHotkeys,
+} from "./TabSearchMorphBar";
+export {
+  type CodeSearchSegment,
+  type CompiledTabSearch,
+  type LineSearchMatch,
+  type LineSearchResult,
+  type PierreDiffSearchMatch,
+  type PierreDiffSearchResult,
+  type RowLocalSearchHit,
+  type SpreadsheetSearchMatch,
+  type SpreadsheetSearchResult,
+  TAB_SEARCH_MAX_MATCHES,
+  TAB_SEARCH_MAX_TICKS,
+  type TabSearchTick,
+  buildSpreadsheetCellSearchKey,
+  clearDocumentReaderSearchHighlights,
+  compileTabSearchRegex,
+  escapeSearchRegexLiteral,
+  findMatchesInLineAccessor,
+  findMatchesInPierreDiff,
+  findMatchesInSpreadsheet,
+  setDocumentReaderSearchHighlights,
+  splitCodeTokensWithSearchHits,
+  useDomContainerSearch,
+} from "./tabSearchEngine";
+export {
+  type HtmlPreviewBridgeSearchState,
+  injectHtmlPreviewFinderIntoSrcDoc,
+  useHtmlPreviewFinderBridge,
+} from "./tabSearchHtmlBridge";
+export {
+  DEFAULT_TAB_SEARCH_ENTRY,
+  type TabSearchDiffScope,
+  type TabSearchEntry,
+  type TabSearchSheetScope,
+  type TabSearchStoreHook,
+  type TabSearchStoreState,
+  type TabSearchToggleOption,
+  bindTabSearchPruningToReaderStore,
+  buildTabSearchKey,
+  createTabSearchStore,
+  sanitizeInitialSearchSelection,
+  useScopedTabSearchEntry,
+  useTabSearchStore,
+} from "./tabSearchStore";
 export { WorkspaceReader, type WorkspaceReaderProps } from "./WorkspaceReader";

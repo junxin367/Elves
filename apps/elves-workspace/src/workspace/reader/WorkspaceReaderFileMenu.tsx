@@ -75,6 +75,7 @@ export function renderWorkspaceReaderMobileHtmlPreview(params: {
   return (
     <HtmlPreviewView
       tab={params.tab}
+      visible
       hideDetailHeader
       showCloseButton={false}
       onOpenSource={() => {

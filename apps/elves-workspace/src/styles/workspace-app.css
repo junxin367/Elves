@@ -1772,3 +1772,338 @@ html[data-page-hidden="true"] .session-active-halo {
     grid-template-columns: 16px minmax(0, 1fr) 12px;
   }
 }
+
+/* ============================================================================
+ * 用户要求（2026-12-23 方案 D1 · 无框融合标签页独立搜索）：
+ * - 原位替换第 2 层控制栏（.session-tools-detail-controls），0px 正文遮挡、0px 高度跳动；
+ * - 弹入 220ms cubic-bezier(0.22, 1, 0.36, 1) / 弹出 165ms cubic-bezier(0.4, 0, 1, 1) 非对称交叉过渡；
+ * - D1 无框极简融合：输入区零外框无缝铺满控制条，聚焦/零结果/正则错误通过底部 1.5px 语义细线表达；
+ * - 带自定义背景图时自动承接半透阅读纸（--reader-bar-bg），零 !important。
+ * ============================================================================ */
+:root {
+  --elves-find-hit-bg: rgba(250, 204, 21, 0.36);
+  --elves-find-hit-border: rgba(202, 138, 4, 0.36);
+  --elves-find-active-bg: #f59e0b;
+  --elves-find-active-text: #141414;
+  --elves-find-active-ring: rgba(180, 83, 9, 0.85);
+  --elves-find-tick: rgba(217, 119, 6, 0.56);
+  --elves-find-tick-active: #d97706;
+}
+
+:root[data-theme="dark"] {
+  --elves-find-hit-bg: rgba(245, 158, 11, 0.28);
+  --elves-find-hit-border: rgba(245, 158, 11, 0.44);
+  --elves-find-active-bg: #f59e0b;
+  --elves-find-active-text: #141414;
+  --elves-find-active-ring: #fde68a;
+  --elves-find-tick: rgba(245, 158, 11, 0.62);
+  --elves-find-tick-active: #fbbf24;
+}
+
+::highlight(elves-reader-find-hit) {
+  background-color: rgba(250, 204, 21, 0.38);
+  color: inherit;
+}
+
+::highlight(elves-reader-find-active) {
+  background-color: #f59e0b;
+  color: #141414;
+}
+
+:root[data-has-background="true"] [data-reader-view="html-preview"] .session-tools-heading {
+  background: var(--reader-header-bg);
+  backdrop-filter: none;
+}
+
+:root[data-has-background="true"] [data-reader-view="html-preview"] .session-tools-detail-controls {
+  background: var(--reader-bar-bg);
+}
+
+.elves-tab-search-morph-host {
+  position: relative;
+  overflow: hidden;
+}
+
+.elves-tab-search-normal-layer {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 8px;
+  opacity: 1;
+  transform: translateY(0);
+  transition:
+    opacity 165ms cubic-bezier(0.4, 0, 1, 1),
+    transform 165ms cubic-bezier(0.4, 0, 1, 1);
+}
+
+.elves-tab-search-morph-host[data-searching="true"] > .elves-tab-search-normal-layer {
+  opacity: 0;
+  transform: translateY(-4px);
+  pointer-events: none;
+}
+
+.elves-tab-search-d1 {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 8px 0 12px;
+  background: color-mix(in srgb, var(--bg) 92%, transparent);
+  opacity: 0;
+  transform: translateY(4px);
+  pointer-events: none;
+  transition:
+    opacity 165ms cubic-bezier(0.4, 0, 1, 1),
+    transform 165ms cubic-bezier(0.4, 0, 1, 1);
+}
+
+:root[data-has-background="true"] .elves-tab-search-d1 {
+  background: transparent;
+}
+
+.elves-tab-search-d1.is-open {
+  opacity: 1;
+  transform: translateY(0);
+  pointer-events: auto;
+  transition:
+    opacity 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.elves-tab-search-d1::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 1.5px;
+  background: transparent;
+  pointer-events: none;
+  transition: background-color 150ms ease;
+}
+
+.elves-tab-search-d1:focus-within::after {
+  background: var(--focus-ring);
+}
+
+.elves-tab-search-d1.is-zero::after {
+  background: color-mix(in srgb, var(--warning) 65%, transparent);
+}
+
+.elves-tab-search-d1.is-error::after,
+.elves-tab-search-d1.is-error:focus-within::after {
+  background: var(--danger);
+}
+
+.elves-tab-search-lead-icon {
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+  color: var(--muted);
+}
+
+.elves-tab-search-input {
+  flex: 1 1 72px;
+  min-width: 44px;
+  height: 100%;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  font-size: var(--control-font-size-sm, 12px);
+  color: var(--text);
+  outline: none;
+}
+
+.elves-tab-search-input::placeholder {
+  color: var(--muted);
+}
+
+/* 单独成块带描边的范围按钮（遵循 DESIGN.md 43.1：不设悬停背景高亮，仅手型光标与激活态语义着色） */
+.elves-tab-search-scope-btn {
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.elves-tab-search-scope-btn.is-active {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent-solid) 38%, transparent);
+  color: var(--accent-text);
+  font-weight: 500;
+}
+
+.elves-tab-search-opts,
+.elves-tab-search-navs {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  flex-shrink: 0;
+}
+
+.elves-tab-search-opt {
+  display: inline-grid;
+  place-items: center;
+  height: 22px;
+  min-width: 23px;
+  padding: 0 4px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  font-family: var(--code-font-family, Consolas, "JetBrains Mono", monospace);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.elves-tab-search-opt[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.elves-tab-search-count {
+  min-width: 38px;
+  padding-right: 2px;
+  text-align: right;
+  font-family: var(--code-font-family, Consolas, "JetBrains Mono", monospace);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.elves-tab-search-count.is-empty {
+  color: var(--muted);
+}
+
+.elves-tab-search-count.is-zero {
+  color: var(--danger-text);
+}
+
+.elves-tab-search-vsep {
+  width: 1px;
+  height: 15px;
+  background: var(--line);
+  margin: 0 1px;
+  flex-shrink: 0;
+}
+
+.elves-tab-search-nav-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.elves-tab-search-nav-btn:disabled {
+  opacity: 0.34;
+  cursor: not-allowed;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .elves-tab-search-opt:hover:not(:disabled):not([aria-pressed="true"]) {
+    background: color-mix(in srgb, var(--text) 6%, transparent);
+    color: var(--text);
+  }
+
+  .elves-tab-search-nav-btn:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--text) 7%, transparent);
+    color: var(--text);
+  }
+}
+
+mark.elves-find-hit {
+  background-color: var(--elves-find-hit-bg);
+  color: inherit;
+  border-radius: 2px;
+  box-shadow: inset 0 0 0 1px var(--elves-find-hit-border);
+}
+
+mark.elves-find-hit.is-active {
+  background-color: var(--elves-find-active-bg);
+  color: var(--elves-find-active-text);
+  box-shadow: 0 0 0 1.5px var(--elves-find-active-ring);
+}
+
+.elves-code-line-find-hit {
+  background-color: color-mix(in srgb, var(--elves-find-hit-bg) 26%, transparent);
+}
+
+.elves-code-line-find-active {
+  background-color: color-mix(in srgb, var(--elves-find-active-bg) 16%, transparent);
+}
+
+.elves-sheet-cell-find-hit {
+  background-color: color-mix(in srgb, var(--elves-find-hit-bg) 42%, transparent);
+}
+
+.elves-sheet-cell-find-active {
+  background-color: color-mix(in srgb, var(--elves-find-active-bg) 26%, transparent);
+  box-shadow: inset 0 0 0 1.5px var(--elves-find-active-ring);
+}
+
+.elves-match-tick-rail {
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  right: 2px;
+  width: 6px;
+  pointer-events: none;
+  z-index: 12;
+  opacity: 0;
+  transition: opacity 150ms ease;
+}
+
+.elves-match-tick-rail.is-visible {
+  opacity: 1;
+}
+
+.elves-match-tick {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 2px;
+  min-height: 2px;
+  border-radius: 1px;
+  background-color: var(--elves-find-tick);
+}
+
+.elves-match-tick.is-active {
+  height: 3px;
+  background-color: var(--elves-find-tick-active);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--bg) 70%, transparent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .elves-tab-search-normal-layer,
+  .elves-tab-search-d1,
+  .elves-tab-search-d1.is-open,
+  .elves-tab-search-d1::after,
+  .elves-match-tick-rail {
+    transition: none;
+  }
+}

@@ -376,7 +376,7 @@ export function resolveReaderTabKeyAction(
   return null;
 }
 
-export type DesktopReaderEscapeOutcome = "ignored" | "popup" | "overlay" | "passthrough" | "keep-session-tab" | "hide-panel";
+export type DesktopReaderEscapeOutcome = "ignored" | "popup" | "overlay" | "passthrough" | "close-tab-search" | "keep-session-tab" | "hide-panel";
 
 export interface DesktopReaderEscapeEventLike {
   readonly key: string;
@@ -392,9 +392,11 @@ export interface DesktopReaderEscapeOptions {
   readonly activeTabKind: string | null | undefined;
   readonly preferredOwnerPaneId?: string | null;
   readonly fileContextMenuOpen: boolean;
+  readonly activeTabSearchOpen?: boolean;
   readonly doc?: { querySelector?: (selector: string) => unknown } | null;
   readonly hasActiveDateTimePicker?: () => boolean;
   readonly closeFileContextMenu: () => void;
+  readonly closeActiveTabSearch?: () => void;
   readonly handleOverlayEscape?: (event: DesktopReaderEscapeEventLike, options?: { readonly preferredOwnerPaneId?: string | null }) => boolean;
   readonly hidePanel: () => void;
   readonly focusToggle: () => void;
@@ -427,6 +429,12 @@ export function handleDesktopReaderEscape(event: DesktopReaderEscapeEventLike, o
   }
   if (options.hasActiveDateTimePicker?.() || Boolean(options.doc?.querySelector?.(".context-usage-tooltip, .claude-usage-tooltip"))) {
     return "passthrough";
+  }
+  if (options.activeTabSearchOpen && options.closeActiveTabSearch) {
+    event.preventDefault();
+    event.stopPropagation();
+    options.closeActiveTabSearch();
+    return "close-tab-search";
   }
   if (options.activeTabKind === "side" || options.activeTabKind === "subagent" || options.activeTabKind === "side-creation") {
     event.stopPropagation();

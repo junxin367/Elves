@@ -24,6 +24,7 @@ import {
   shouldAutoPositionTextWindowTail,
   sortDirectoryPreviewEntries,
 } from "./readerStoreHelpers";
+import type { TabSearchStoreHook } from "./tabSearchStore";
 
 // 用户要求：超过 4 MiB 大文本（含超大 HTML 源码与大日志）改为滚动自动加载，去掉分窗按钮条与 4 MiB 提示条；
 // 距上下边界 240px 内自动请求相邻 256 KiB 分段，并与 2 MiB 滑动窗口配合执行顶部滚动位置补偿。
@@ -34,6 +35,7 @@ export interface FileDetailViewProps {
   tab: ReaderTab;
   authEpoch?: number;
   visible?: boolean;
+  searchStore?: TabSearchStoreHook;
   /** 移动端整页头栏已承载标题与刷新时隐藏桌面第 1 层详情页头 */
   hideDetailHeader?: boolean;
   isDesktopClient?: boolean;

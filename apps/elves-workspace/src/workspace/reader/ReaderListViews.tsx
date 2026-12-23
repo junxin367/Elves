@@ -1,6 +1,6 @@
 import { Button, FileIcon, Icon, SearchInput, Spinner, cn } from "@elves/ui";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { type MouseEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type KeyboardEvent, type MouseEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { type FlattenedFileTreeRow, type WorkspaceRowContextGestureController, flattenVisibleFileTree } from "../runtime/readerController";
 import {
   ChangesListEmptyOrErrorState,
@@ -45,6 +45,21 @@ export { type FlattenedFileTreeRow, flattenVisibleFileTree, useRestoredScrollTop
 
 // 按 v0.1.3 基线还原（UIP-0328 桌面与手机连带，对齐 style.css:3487,3604-3606）：文件树目录行与文件行统一 30px 固定行高。
 const FILE_TREE_ROW_HEIGHT_PX = 30;
+
+/** 在文件树与变更列表标签内按 Ctrl+F / ⌘+F 时直接聚焦并全选该标签自带的路径筛选框，不触发浏览器原生查找栏。 */
+function focusListTabFilterOnFindKeyDown(event: KeyboardEvent<HTMLElement>): void {
+  if (event.nativeEvent.isComposing || event.defaultPrevented) return;
+  if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "f") {
+    const filterInput = event.currentTarget.querySelector<HTMLInputElement>("input.session-tools-file-search");
+    if (!filterInput) return;
+    event.preventDefault();
+    event.stopPropagation();
+    filterInput.focus({ preventScroll: true });
+    try {
+      filterInput.select();
+    } catch {}
+  }
+}
 
 /**
  * 文件树与目录预览条目右侧元信息（用户要求补齐文件页内容右侧信息，对齐 6072e9be6 session-files.js:1721,2040 与 features.css:966-971）：
@@ -477,7 +492,7 @@ export function FilesTreeView({
   };
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col" data-reader-view="files">
+    <div onKeyDown={focusListTabFilterOnFindKeyDown} className="flex min-h-0 flex-1 flex-col" data-reader-view="files">
       {!hideDetailHeader ? <ReaderListHeader title="文件" path={filesHeaderPath} git={tab.filesMeta?.git} /> : null}
 
       <div className="session-tools-page session-tools-changes flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -693,7 +708,7 @@ export function ChangesListView({
   }, [onRefresh]);
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col" data-reader-view="changes">
+    <div onKeyDown={focusListTabFilterOnFindKeyDown} className="flex min-h-0 flex-1 flex-col" data-reader-view="changes">
       {!hideDetailHeader ? (
         <ReaderListHeader
           title="变更"

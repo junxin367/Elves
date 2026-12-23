@@ -1,5 +1,5 @@
 import { Badge, Button, FileIcon, Icon, StateBlock, StateStage, cn } from "@elves/ui";
-import { type CSSProperties, useEffect, useMemo, useState } from "react";
+import { type CSSProperties, type ReactNode, type RefObject, useEffect, useMemo, useRef, useState } from "react";
 import { formatByteSize } from "../../../../../assets/harness/format.js";
 import { type ArchiveTreeNode, buildArchiveTree, formatCompressionRatio, isSafeImageSourceUrl } from "./readerModels";
 import type { ReaderFileContent, ReaderFileFormatRequest, ReaderSpreadsheetRow, ReaderSpreadsheetSheet } from "./readerTypes";
@@ -13,6 +13,7 @@ import {
   resolveSafeCellStyle,
   spreadsheetColumnLabel,
 } from "./spreadsheetLayout";
+import { type RowLocalSearchHit, type SpreadsheetSearchResult, buildSpreadsheetCellSearchKey } from "./tabSearchEngine";
 
 /*
  * 结构化文档 / 多 Sheet 表格 / 压缩包树预览器，并统一 re-export 媒体、图片与大文件分窗预览器。
@@ -333,6 +334,13 @@ export interface SpreadsheetPreviewerProps {
   /** 表格布局模式（默认 compact 紧凑布局，支持切换 original 原始列宽固定网格） */
   readonly layout?: "compact" | "original";
   readonly onRequestFormat?: (request: ReaderFileFormatRequest) => void;
+  /** D1 标签页内搜索扩展属性（支持 当前表 / 全部表 跨工作表与跨分页定位高亮） */
+  readonly searchOpen?: boolean;
+  readonly searchResult?: SpreadsheetSearchResult | null;
+  readonly searchActiveIndex?: number;
+  readonly searchRevealSeq?: number;
+  readonly controlledSheetIdx?: number;
+  readonly onActiveSheetIdxChange?: (sheetIdx: number) => void;
 }
 
 // 按 v0.1.3 基线还原（UIP-0340 手机连带，baseline-src/assets/harness/style.css:3588-3596）：
@@ -350,7 +358,53 @@ const SPREADSHEET_CORNER_MOBILE_CELL =
 const SPREADSHEET_ROW_NUMBER_MOBILE_CELL =
   "max-[760px]:sticky max-[760px]:left-0 max-[760px]:z-[2] max-[760px]:bg-side max-[760px]:w-[var(--sheet-row-number-width)] max-[760px]:min-w-[var(--sheet-row-number-width)] max-[760px]:px-[3px] max-[760px]:py-0 max-[760px]:text-center max-[760px]:text-[length:var(--sheet-index-font-size)] max-[760px]:leading-[16px] max-[760px]:whitespace-nowrap max-[760px]:align-middle [@media(pointer:coarse)]:sticky [@media(pointer:coarse)]:left-0 [@media(pointer:coarse)]:z-[2] [@media(pointer:coarse)]:bg-side [@media(pointer:coarse)]:w-[var(--sheet-row-number-width)] [@media(pointer:coarse)]:min-w-[var(--sheet-row-number-width)] [@media(pointer:coarse)]:px-[3px] [@media(pointer:coarse)]:py-0 [@media(pointer:coarse)]:text-center [@media(pointer:coarse)]:text-[length:var(--sheet-index-font-size)] [@media(pointer:coarse)]:leading-[16px] [@media(pointer:coarse)]:whitespace-nowrap [@media(pointer:coarse)]:align-middle";
 
-function SpreadsheetGrid({ sheet, page, wrap, layout }: { sheet: ReaderSpreadsheetSheet; page: number; wrap: boolean; layout: "compact" | "original" }) {
+function renderSpreadsheetCellWithHits(text: string, cellHits: ReadonlyArray<RowLocalSearchHit> | undefined, activeHitIndex: number): ReactNode {
+  if (!cellHits || cellHits.length === 0 || !text) return text;
+  const nodes: ReactNode[] = [];
+  let cursor = 0;
+  for (let i = 0; i < cellHits.length; i += 1) {
+    const hit = cellHits[i];
+    if (!hit) continue;
+    if (hit.start > cursor) {
+      nodes.push(text.slice(cursor, hit.start));
+    }
+    if (hit.end > hit.start) {
+      const isActive = hit.index === activeHitIndex;
+      nodes.push(
+        <mark key={`hit-${hit.index}-${i}`} className={cn("elves-find-hit", isActive && "is-active")}>
+          {text.slice(hit.start, hit.end)}
+        </mark>,
+      );
+      cursor = hit.end;
+    }
+  }
+  if (cursor < text.length) {
+    nodes.push(text.slice(cursor));
+  }
+  return <span>{nodes}</span>;
+}
+
+function SpreadsheetGrid({
+  sheet,
+  sheetIdx,
+  page,
+  wrap,
+  layout,
+  scrollerRef,
+  searchOpen = false,
+  searchResult = null,
+  activeHitIndex = 0,
+}: {
+  readonly sheet: ReaderSpreadsheetSheet;
+  readonly sheetIdx: number;
+  readonly page: number;
+  readonly wrap: boolean;
+  readonly layout: "compact" | "original";
+  readonly scrollerRef?: RefObject<HTMLDivElement | null>;
+  readonly searchOpen?: boolean;
+  readonly searchResult?: SpreadsheetSearchResult | null;
+  readonly activeHitIndex?: number;
+}) {
   const start = page * SHEET_PAGE_SIZE;
   const visibleRows = sheet.rows.slice(start, start + SHEET_PAGE_SIZE);
   const styles = sheet.styles ?? [];
@@ -392,6 +446,7 @@ function SpreadsheetGrid({ sheet, page, wrap, layout }: { sheet: ReaderSpreadshe
 
   return (
     <div
+      ref={scrollerRef}
       role="region"
       tabIndex={0}
       aria-label={`${sheet.name} 表格内容，可横向滚动`}
@@ -461,18 +516,26 @@ function SpreadsheetGrid({ sheet, page, wrap, layout }: { sheet: ReaderSpreadshe
                     ...resolveOriginalCellHeightStyle(layout, wrap, merge ? merge.height : h),
                     justifyContent: vertical === "middle" ? "center" : vertical === "bottom" ? "flex-end" : "flex-start",
                   };
+                  const cellHits = searchOpen ? searchResult?.hitsByCellKey.get(buildSpreadsheetCellSearchKey(sheetIdx, row.number, colIdx)) : undefined;
+                  const hasActiveHit = Boolean(cellHits?.some(hit => hit.index === activeHitIndex));
                   return (
                     <td
                       key={colIdx}
                       rowSpan={merge?.rows}
                       colSpan={merge?.cols}
                       data-row={row.number}
+                      data-col-idx={colIdx}
                       data-column={spreadsheetColumnLabel(colIdx)}
+                      data-search-hit-cell={cellHits && cellHits.length > 0 ? "true" : undefined}
+                      data-search-active-cell={hasActiveHit ? "true" : undefined}
                       style={resolveSafeCellStyle(cellStyle, wrap)}
-                      className="border-r border-line/60 px-2 py-1 align-top max-w-[480px] last:border-r-0"
+                      className={cn(
+                        "border-r border-line/60 px-2 py-1 align-top max-w-[480px] last:border-r-0",
+                        hasActiveHit && "bg-[color-mix(in_srgb,var(--elves-find-active-bg)_22%,transparent)]",
+                      )}
                     >
                       <div className="session-files-cell-content flex flex-col" style={contentStyle}>
-                        {text}
+                        {renderSpreadsheetCellWithHits(text, cellHits, activeHitIndex)}
                       </div>
                     </td>
                   );
@@ -486,16 +549,76 @@ function SpreadsheetGrid({ sheet, page, wrap, layout }: { sheet: ReaderSpreadshe
   );
 }
 
-export function SpreadsheetPreviewer({ fileData, wrapLines = false, layout = "compact", onRequestFormat }: SpreadsheetPreviewerProps) {
+export function SpreadsheetPreviewer({
+  fileData,
+  wrapLines = false,
+  layout = "compact",
+  onRequestFormat,
+  searchOpen = false,
+  searchResult = null,
+  searchActiveIndex = 0,
+  searchRevealSeq = 0,
+  controlledSheetIdx,
+  onActiveSheetIdxChange,
+}: SpreadsheetPreviewerProps) {
   const spreadsheet = fileData.spreadsheet;
   const sheets = spreadsheet?.sheets ?? [];
-  const [activeSheetIdx, setActiveSheetIdx] = useState(() => spreadsheet?.activeSheetIndex ?? 0);
+  const [uncontrolledSheetIdx, setUncontrolledSheetIdx] = useState(() => spreadsheet?.activeSheetIndex ?? 0);
+  const activeSheetIdx = typeof controlledSheetIdx === "number" ? controlledSheetIdx : uncontrolledSheetIdx;
+  const updateActiveSheetIdx = (nextIdx: number) => {
+    setUncontrolledSheetIdx(nextIdx);
+    onActiveSheetIdxChange?.(nextIdx);
+  };
   // 按工作表索引分别记住当前页码，切回原工作表时保留原页码
   const [pageBySheet, setPageBySheet] = useState<Readonly<Record<number, number>>>({});
+  const gridScrollerRef = useRef<HTMLDivElement | null>(null);
+  const lastRevealSeqRef = useRef(searchRevealSeq);
 
   useEffect(() => {
-    setActiveSheetIdx(prev => Math.max(0, Math.min(Math.max(0, sheets.length - 1), spreadsheet?.activeSheetIndex ?? prev)));
+    const clamped = Math.max(0, Math.min(Math.max(0, sheets.length - 1), spreadsheet?.activeSheetIndex ?? activeSheetIdx));
+    setUncontrolledSheetIdx(clamped);
+    if (typeof spreadsheet?.activeSheetIndex === "number") {
+      onActiveSheetIdxChange?.(clamped);
+    }
   }, [sheets.length, spreadsheet?.activeSheetIndex]);
+
+  const clampedHitIndex = searchResult && searchResult.matches.length > 0 ? Math.max(0, Math.min(searchResult.matches.length - 1, searchActiveIndex)) : 0;
+
+  useEffect(() => {
+    if (!searchOpen || !searchResult || searchResult.matches.length === 0) {
+      lastRevealSeqRef.current = searchRevealSeq;
+      return;
+    }
+    if (lastRevealSeqRef.current === searchRevealSeq) return;
+    lastRevealSeqRef.current = searchRevealSeq;
+    const target = searchResult.matches[clampedHitIndex];
+    if (!target || target.sheetIdx < 0 || target.sheetIdx >= sheets.length) return;
+    const targetPage = Math.max(0, Math.floor(target.rowListIdx / SHEET_PAGE_SIZE));
+    if (target.sheetIdx !== activeSheetIdx) {
+      updateActiveSheetIdx(target.sheetIdx);
+    }
+    setPageBySheet(prev => (prev[target.sheetIdx] === targetPage ? prev : { ...prev, [target.sheetIdx]: targetPage }));
+    const revealCell = () => {
+      const scroller = gridScrollerRef.current;
+      const cell = scroller?.querySelector<HTMLElement>("td[data-search-active-cell='true']");
+      if (!scroller || !cell || typeof cell.getBoundingClientRect !== "function") return;
+      const sRect = scroller.getBoundingClientRect();
+      const cRect = cell.getBoundingClientRect();
+      const nextTop = Math.max(0, scroller.scrollTop + (cRect.top - sRect.top) - sRect.height * 0.36);
+      const nextLeft = Math.max(0, scroller.scrollLeft + (cRect.left - sRect.left) - sRect.width * 0.3);
+      if (typeof scroller.scrollTo === "function") {
+        scroller.scrollTo({ top: nextTop, left: nextLeft, behavior: "smooth" });
+      } else {
+        scroller.scrollTop = nextTop;
+        scroller.scrollLeft = nextLeft;
+      }
+    };
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => requestAnimationFrame(revealCell));
+    } else {
+      revealCell();
+    }
+  }, [activeSheetIdx, clampedHitIndex, searchOpen, searchResult, searchRevealSeq, sheets.length]);
 
   if (sheets.length === 0) {
     return (
@@ -505,7 +628,7 @@ export function SpreadsheetPreviewer({ fileData, wrapLines = false, layout = "co
     );
   }
 
-  const safeSheetIdx = Math.min(activeSheetIdx, sheets.length - 1);
+  const safeSheetIdx = Math.max(0, Math.min(activeSheetIdx, sheets.length - 1));
   const currentSheet = sheets[safeSheetIdx] as ReaderSpreadsheetSheet;
   const pageCount = Math.max(1, Math.ceil(currentSheet.rows.length / SHEET_PAGE_SIZE));
   const safePage = Math.max(0, Math.min(pageCount - 1, pageBySheet[safeSheetIdx] ?? 0));
@@ -538,7 +661,7 @@ export function SpreadsheetPreviewer({ fileData, wrapLines = false, layout = "co
                 role="tab"
                 aria-selected={active}
                 onClick={() => {
-                  setActiveSheetIdx(idx);
+                  updateActiveSheetIdx(idx);
                   const savedPage = pageBySheet[idx] ?? 0;
                   onRequestFormat?.({ sheet: idx, page: savedPage });
                 }}
@@ -603,7 +726,17 @@ export function SpreadsheetPreviewer({ fileData, wrapLines = false, layout = "co
             此工作表仅显示限额内的内容
           </p>
         ) : null}
-        <SpreadsheetGrid sheet={currentSheet} page={safePage} wrap={wrapLines} layout={layout} />
+        <SpreadsheetGrid
+          sheet={currentSheet}
+          sheetIdx={safeSheetIdx}
+          page={safePage}
+          wrap={wrapLines}
+          layout={layout}
+          scrollerRef={gridScrollerRef}
+          searchOpen={searchOpen}
+          searchResult={searchResult}
+          activeHitIndex={clampedHitIndex}
+        />
       </div>
     </div>
   );

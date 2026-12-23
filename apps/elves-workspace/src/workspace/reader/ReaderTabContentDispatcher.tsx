@@ -346,6 +346,7 @@ export function ReaderTabContentDispatcher({
       return (
         <TaskDetailView
           tab={tab}
+          visible={visible}
           connected={connected}
           readOnly={readOnly}
           onStopTask={onStopBackgroundTask}
@@ -424,6 +425,7 @@ export function HtmlPreviewKeepAliveLayer({
             {isKeptAlive ? (
               <HtmlPreviewView
                 tab={tab}
+                visible={isCurrentHtmlVisible}
                 onOpenSource={() => onSwitchToSource(ownerScopeKey, tab)}
                 onOpenExternal={
                   onOpenExternalHtml

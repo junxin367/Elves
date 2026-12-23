@@ -82,6 +82,14 @@ export const ELVES_PIERRE_DIFF_UNSAFE_CSS = `
 [data-gutter-buffer][data-line-type="change-deletion"] {
   --diffs-computed-diff-line-bg: var(--diffs-bg-deletion-override);
 }
+::highlight(elves-reader-find-hit) {
+  background-color: rgba(250, 204, 21, 0.38);
+  color: inherit;
+}
+::highlight(elves-reader-find-active) {
+  background-color: #f59e0b;
+  color: #141414;
+}
 `;
 
 export function createElvesPierreDiffOptions({ wrapLines, themeType }: CreateElvesPierreDiffOptionsInput): FileDiffOptions<undefined, undefined> {

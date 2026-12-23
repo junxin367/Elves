@@ -670,6 +670,50 @@ async fn desktop_html_preview_end_to_end_isolation_assets_and_revocation() {
         "撤销其中一个租约不得影响同文件另一打开实例"
     );
 
+    // 5a. 主 HTML 响应自动注入同隔离源只读查找桥接脚本与样式（保持 <!doctype html> 首位不变），虚拟桥接资源严格复用租约与 CSP 边界。
+    let html_body_text = html_resp.text().await.unwrap();
+    assert!(
+        html_body_text.starts_with("<!doctype html>"),
+        "注入查找桥接不得破坏 HTML 首部 DOCTYPE: {html_body_text}"
+    );
+    assert!(
+        html_body_text.contains(&format!(
+            "/preview/{lease_id}/__elves_internal_preview_finder__.js"
+        )),
+        "主 HTML 响应须自动挂载同源查找桥接脚本: {html_body_text}"
+    );
+    assert!(
+        html_body_text.contains(&format!(
+            "/preview/{lease_id}/__elves_internal_preview_finder__.css"
+        )),
+        "主 HTML 响应须自动挂载同源查找高亮样式: {html_body_text}"
+    );
+    for (finder_asset, finder_mime) in [
+        (
+            "__elves_internal_preview_finder__.js",
+            "application/javascript; charset=utf-8",
+        ),
+        (
+            "__elves_internal_preview_finder__.css",
+            "text/css; charset=utf-8",
+        ),
+    ] {
+        let f_resp = client
+            .get(format!(
+                "{local_base}/preview/{second_lease}/{finder_asset}"
+            ))
+            .header(header::HOST, &preview_host)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(f_resp.status(), StatusCode::OK, "finder={finder_asset}");
+        assert_eq!(
+            f_resp.headers()[header::CONTENT_TYPE],
+            finder_mime,
+            "finder={finder_asset}"
+        );
+    }
+
     // 10. 轮换桌面授权 Cookie 后，尚未显式撤销的旧租约立即可感知授权失效（401）。
     controller
         .auth
@@ -692,4 +736,30 @@ async fn desktop_html_preview_end_to_end_isolation_assets_and_revocation() {
 
     local_server.abort();
     remote_server.abort();
+}
+
+#[test]
+fn inject_finder_into_html_preserves_doctype_and_inserts_before_closing_body() {
+    let raw = b"<!DOCTYPE html><html><head><title>T</title></head><body><h1>Hi</h1></BODY></html>"
+        .to_vec();
+    let injected = String::from_utf8(html_preview_finder::inject_finder_into_html_bytes(
+        raw,
+        "lease-abc",
+    ))
+    .unwrap();
+    assert!(injected.starts_with("<!DOCTYPE html>"));
+    let marker_pos = injected
+        .find("__elves_internal_preview_finder__.js")
+        .unwrap();
+    let body_close_pos = injected.find("</BODY>").unwrap();
+    assert!(
+        marker_pos < body_close_pos,
+        "查找桥接脚本应插入在结束 </body> 之前: {injected}"
+    );
+    let twice = String::from_utf8(html_preview_finder::inject_finder_into_html_bytes(
+        injected.clone().into_bytes(),
+        "lease-abc",
+    ))
+    .unwrap();
+    assert_eq!(twice, injected, "重复注入须保持幂等");
 }

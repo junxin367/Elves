@@ -12,7 +12,7 @@ import {
   cn,
   copyText as copyClipboardText,
 } from "@elves/ui";
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { type ReactNode, type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { formatResponsiveDateTimeParts } from "../../../../../assets/harness/format.js";
 import { SubagentAvatarIcon } from "../conversation/SubagentAvatarIcon";
 import {
@@ -40,6 +40,9 @@ import {
 } from "./changesModels";
 import { formatDurationCompact } from "./readerModels";
 import type { ReaderBackgroundTaskItem, ReaderLauncherCapabilities, ReaderSubagentItem, ReaderTab } from "./readerTypes";
+import { MatchTickRail, TabSearchD1Layer, useReaderTabSearchHotkeys } from "./TabSearchMorphBar";
+import { compileTabSearchRegex, useDomContainerSearch } from "./tabSearchEngine";
+import { type TabSearchStoreHook, useScopedTabSearchEntry, useTabSearchStore } from "./tabSearchStore";
 
 export { formatSubagentsSummaryLabel, resolveInitialTaskDetailSubTab };
 
@@ -526,6 +529,8 @@ type TaskDetailSubTab = "output" | "command" | "summary";
 
 export interface TaskDetailViewProps {
   readonly tab: ReaderTab;
+  readonly visible?: boolean;
+  readonly searchStore?: TabSearchStoreHook;
   readonly connected?: boolean;
   readonly readOnly?: boolean;
   readonly onStopTask?: (task: ReaderBackgroundTaskItem) => void;
@@ -536,8 +541,92 @@ export interface TaskDetailViewProps {
   readonly buildTaskActions?: ReaderTaskCapabilityOverrides["buildTaskActions"];
 }
 
+function TaskDetailSkeletonView() {
+  // 遵循 DESIGN.md 第 28/101/102 条与用户要求：首次读取任务详情使用整行整块纯骨架，不显示重复的“正在读取…”文字；
+  // 骨架节点全部使用独立 task-detail-skeleton-* 类名，不复用正式详情语义类名以免影响查询与状态判定。
+  return (
+    <div className="flex min-h-0 flex-1 flex-col" data-reader-view="task" data-task-detail-skeleton="true" aria-hidden="true">
+      <div className="task-detail-skeleton-header flex shrink-0 flex-col gap-2.5 border-b border-line bg-side/50 px-3 py-3">
+        <SkeletonLine variant="h2" className="task-detail-skeleton-title" width="72%" />
+        <div className="task-detail-skeleton-meta flex items-center gap-2">
+          <SkeletonBox width={56} height={18} rounded="pill" />
+          <SkeletonLine variant="sm" width={48} />
+          <SkeletonLine variant="sm" width={110} />
+        </div>
+      </div>
+      <div className="task-detail-skeleton-toolbar flex shrink-0 items-center justify-between gap-2 border-b border-line px-3 py-2">
+        <SkeletonBox width={140} height={26} rounded="md" />
+        <div className="flex items-center gap-1.5">
+          <SkeletonBox width={46} height={26} rounded="md" />
+          <SkeletonBox width={46} height={26} rounded="md" />
+        </div>
+      </div>
+      <div className="task-detail-skeleton-body flex min-h-0 flex-1 flex-col gap-2.5 p-3">
+        <SkeletonLine variant="sub" width="88%" />
+        <SkeletonLine variant="sub" width="64%" />
+        <SkeletonLine variant="sub" width="92%" />
+        <SkeletonLine variant="sub" width="46%" />
+      </div>
+    </div>
+  );
+}
+
+function useTaskDetailTabSearch(params: {
+  readonly tab: ReaderTab;
+  readonly visible: boolean;
+  readonly canSearch: boolean;
+  readonly contentVersion: string;
+  readonly rootRef: RefObject<HTMLDivElement | null>;
+  readonly outputRef: RefObject<HTMLPreElement | null>;
+  readonly searchStore: TabSearchStoreHook;
+}) {
+  const { tab, visible, canSearch, contentVersion, rootRef, outputRef, searchStore } = params;
+  const entry = useScopedTabSearchEntry(tab.scopeKey, tab.id, searchStore);
+  const isSearching = entry.open && canSearch;
+  const compiled = useMemo(
+    () =>
+      compileTabSearchRegex({
+        query: isSearching ? entry.query : "",
+        caseSensitive: entry.caseSensitive,
+        wholeWord: entry.wholeWord,
+        regex: entry.regex,
+      }),
+    [entry.caseSensitive, entry.query, entry.regex, entry.wholeWord, isSearching],
+  );
+  const snapshot = useDomContainerSearch({
+    containerRef: outputRef,
+    scrollerRef: outputRef,
+    active: visible && canSearch,
+    open: isSearching,
+    compiled,
+    activeIndex: entry.activeIndex,
+    revealSeq: entry.revealSeq,
+    contentVersion,
+  });
+  const handleOpen = useCallback((sel?: string) => searchStore.getState().openSearch(tab.scopeKey, tab.id, sel), [searchStore, tab.id, tab.scopeKey]);
+  const handleClose = useCallback(() => {
+    searchStore.getState().closeSearch(tab.scopeKey, tab.id);
+    (outputRef.current ?? rootRef.current)?.focus?.({ preventScroll: true });
+  }, [outputRef, rootRef, searchStore, tab.id, tab.scopeKey]);
+
+  useReaderTabSearchHotkeys({
+    hostRef: rootRef,
+    returnFocusRef: outputRef,
+    enabled: visible && canSearch,
+    open: entry.open,
+    onOpen: handleOpen,
+    onStep: delta => searchStore.getState().stepMatch(tab.scopeKey, tab.id, delta, snapshot.total),
+    onToggleOption: opt => searchStore.getState().toggleOption(tab.scopeKey, tab.id, opt),
+    onClose: handleClose,
+  });
+
+  return { entry, isSearching, error: compiled.error, total: snapshot.total, ticks: snapshot.ticks, handleClose };
+}
+
 export function TaskDetailView({
   tab,
+  visible = true,
+  searchStore = useTabSearchStore,
   connected = true,
   readOnly = false,
   onStopTask,
@@ -555,6 +644,7 @@ export function TaskDetailView({
   const [userSubTab, setUserSubTab] = useState<{ readonly token: string | undefined; readonly value: TaskDetailSubTab } | null>(null);
   // 用户要求（2026-12-23）：后台任务详情默认关闭自动换行，只影响显示；切换时保留阅读位置。
   const [wrap, setWrap] = useState(false);
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const outputRef = useRef<HTMLPreElement | null>(null);
   const scrollMemRef = useRef(createTaskDetailScrollMemory());
   const prevTokenRef = useRef<string | undefined>(task?.token);
@@ -605,34 +695,19 @@ export function TaskDetailView({
     if (outputRef.current) scrollMemRef.current.remember(effectiveSubTab, outputRef.current);
   }, [effectiveSubTab, task?.command, task?.output, task?.summary, task?.token, wrap]);
 
+  const rawActiveText = effectiveSubTab === "command" ? (task?.command ?? "") : effectiveSubTab === "summary" ? (task?.summary ?? "") : (task?.output ?? "");
+  const taskSearch = useTaskDetailTabSearch({
+    tab,
+    visible,
+    canSearch: Boolean(task && !(tab.loadState === "loading" && !task && !isTaskUnsupported)),
+    contentVersion: `${tab.id}:${effectiveSubTab}:${rawActiveText.length}`,
+    rootRef,
+    outputRef,
+    searchStore,
+  });
+
   if (tab.loadState === "loading" && !task && !isTaskUnsupported) {
-    // 遵循 DESIGN.md 第 28/101/102 条与用户要求：首次读取任务详情使用整行整块纯骨架，不显示重复的“正在读取…”文字；
-    // 骨架节点全部使用独立 task-detail-skeleton-* 类名，不复用正式详情语义类名以免影响查询与状态判定。
-    return (
-      <div className="flex min-h-0 flex-1 flex-col" data-reader-view="task" data-task-detail-skeleton="true" aria-hidden="true">
-        <div className="task-detail-skeleton-header flex shrink-0 flex-col gap-2.5 border-b border-line bg-side/50 px-3 py-3">
-          <SkeletonLine variant="h2" className="task-detail-skeleton-title" width="72%" />
-          <div className="task-detail-skeleton-meta flex items-center gap-2">
-            <SkeletonBox width={56} height={18} rounded="pill" />
-            <SkeletonLine variant="sm" width={48} />
-            <SkeletonLine variant="sm" width={110} />
-          </div>
-        </div>
-        <div className="task-detail-skeleton-toolbar flex shrink-0 items-center justify-between gap-2 border-b border-line px-3 py-2">
-          <SkeletonBox width={140} height={26} rounded="md" />
-          <div className="flex items-center gap-1.5">
-            <SkeletonBox width={46} height={26} rounded="md" />
-            <SkeletonBox width={46} height={26} rounded="md" />
-          </div>
-        </div>
-        <div className="task-detail-skeleton-body flex min-h-0 flex-1 flex-col gap-2.5 p-3">
-          <SkeletonLine variant="sub" width="88%" />
-          <SkeletonLine variant="sub" width="64%" />
-          <SkeletonLine variant="sub" width="92%" />
-          <SkeletonLine variant="sub" width="46%" />
-        </div>
-      </div>
-    );
+    return <TaskDetailSkeletonView />;
   }
   if (!task) {
     return (
@@ -675,7 +750,13 @@ export function TaskDetailView({
   // 用户确认：原生名称最多两行，PC 不重复显示“任务详情”页头；状态、耗时、开始时间同排，
   // 停止按钮与退出码共用右侧固定槽位，不能被长名称挤压。（LP-0797 按 6072e9be6 恢复）
   return (
-    <div className="task-detail @container flex min-h-0 flex-1 flex-col" data-reader-view="task" data-task-id={task.id}>
+    <div
+      ref={rootRef}
+      tabIndex={-1}
+      className="task-detail @container flex min-h-0 flex-1 flex-col outline-none"
+      data-reader-view="task"
+      data-task-id={task.id}
+    >
       <div className="flex shrink-0 flex-col gap-2 border-b border-line bg-side/50 px-3 py-2.5">
         {/* 用户要求（2026-12-23）：后台任务详情刷新采用静默更新，不在标题右侧展示加载中旋转圆环（首次无数据仍显示纯骨架屏）。 */}
         <h2 className="m-0 min-w-0 line-clamp-2 text-[1rem] font-semibold leading-[1.4] text-fg" title={titleText}>
@@ -761,67 +842,87 @@ export function TaskDetailView({
         ) : null}
       </div>
 
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line px-3 py-1.5">
-        <div className="flex items-center gap-2">
-          <Segmented<TaskDetailSubTab>
-            size="sm"
-            ariaLabel="切换任务详情内容"
-            value={effectiveSubTab}
-            onValueChange={next => {
-              scrollMemRef.current.remember(effectiveSubTab, outputRef.current);
-              setUserSubTab({ token: task.token, value: next });
-            }}
-            options={tabOptions}
-          />
-          {effectiveSubTab === "output" && task.outputTruncated && activeText ? (
-            <Badge variant="warning" size="sm">
-              已截取
-            </Badge>
-          ) : null}
+      <div
+        data-searching={taskSearch.isSearching ? "true" : "false"}
+        className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line px-3 py-1.5 elves-tab-search-morph-host"
+      >
+        <div aria-hidden={taskSearch.isSearching ? "true" : undefined} inert={taskSearch.isSearching} className="elves-tab-search-normal-layer">
+          <div className="flex items-center gap-2">
+            <Segmented<TaskDetailSubTab>
+              size="sm"
+              ariaLabel="切换任务详情内容"
+              value={effectiveSubTab}
+              onValueChange={next => {
+                scrollMemRef.current.remember(effectiveSubTab, outputRef.current);
+                setUserSubTab({ token: task.token, value: next });
+              }}
+              options={tabOptions}
+            />
+            {effectiveSubTab === "output" && task.outputTruncated && activeText ? (
+              <Badge variant="warning" size="sm">
+                已截取
+              </Badge>
+            ) : null}
+          </div>
+          <div className="flex items-center gap-1.5">
+            <Button
+              variant={wrap ? "accent" : "secondary"}
+              size="sm"
+              compact
+              aria-label="自动换行"
+              title="自动换行"
+              aria-pressed={wrap}
+              leadingIcon={<Icon name="wrapText" size="1em" />}
+              onClick={() => {
+                scrollMemRef.current.remember(effectiveSubTab, outputRef.current);
+                setWrap(v => !v);
+              }}
+              className="task-detail-wrap h-7 min-h-7 min-w-0 px-2"
+            >
+              换行
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              compact
+              disabled={!activeText}
+              title={`复制${activeTabLabel}`}
+              aria-label={`复制${activeTabLabel}`}
+              leadingIcon={<Icon name="copy" size="1em" />}
+              onClick={handleCopy}
+              className="h-7 min-h-7 min-w-0 px-2"
+            >
+              复制
+            </Button>
+          </div>
         </div>
-        <div className="flex items-center gap-1.5">
-          <Button
-            variant={wrap ? "accent" : "secondary"}
-            size="sm"
-            compact
-            aria-label="自动换行"
-            title="自动换行"
-            aria-pressed={wrap}
-            leadingIcon={<Icon name="wrapText" size="1em" />}
-            onClick={() => {
-              scrollMemRef.current.remember(effectiveSubTab, outputRef.current);
-              setWrap(v => !v);
-            }}
-            className="task-detail-wrap h-7 min-h-7 min-w-0 px-2"
-          >
-            换行
-          </Button>
-          <Button
-            variant="secondary"
-            size="sm"
-            compact
-            disabled={!activeText}
-            title={`复制${activeTabLabel}`}
-            aria-label={`复制${activeTabLabel}`}
-            leadingIcon={<Icon name="copy" size="1em" />}
-            onClick={handleCopy}
-            className="h-7 min-h-7 min-w-0 px-2"
-          >
-            复制
-          </Button>
-        </div>
+
+        <TabSearchD1Layer
+          entry={taskSearch.entry}
+          total={taskSearch.total}
+          error={taskSearch.error}
+          placeholder={`搜索${activeTabLabel}…`}
+          onQueryChange={q => searchStore.getState().setQuery(tab.scopeKey, tab.id, q)}
+          onToggleOption={opt => searchStore.getState().toggleOption(tab.scopeKey, tab.id, opt)}
+          onStep={delta => searchStore.getState().stepMatch(tab.scopeKey, tab.id, delta, taskSearch.total)}
+          onClose={taskSearch.handleClose}
+        />
       </div>
 
-      <pre
-        ref={outputRef}
-        onScroll={() => scrollMemRef.current.remember(effectiveSubTab, outputRef.current)}
-        className={cn(
-          "m-0 min-h-0 flex-1 overflow-auto bg-bg p-3 font-mono text-[length:var(--control-font-size-sm,12px)] leading-[1.6] text-fg",
-          wrap ? "whitespace-pre-wrap break-all" : "whitespace-pre",
-        )}
-      >
-        {activeText || (task.outputPending ? "正在读取输出…" : "暂无输出")}
-      </pre>
+      <div className="relative flex min-h-0 flex-1 flex-col">
+        <pre
+          ref={outputRef}
+          tabIndex={0}
+          onScroll={() => scrollMemRef.current.remember(effectiveSubTab, outputRef.current)}
+          className={cn(
+            "m-0 min-h-0 flex-1 overflow-auto bg-bg p-3 font-mono text-[length:var(--control-font-size-sm,12px)] leading-[1.6] text-fg",
+            wrap ? "whitespace-pre-wrap break-all" : "whitespace-pre",
+          )}
+        >
+          {activeText || (task.outputPending ? "正在读取输出…" : "暂无输出")}
+        </pre>
+        <MatchTickRail visible={visible && taskSearch.isSearching} ticks={taskSearch.ticks} activeIndex={taskSearch.entry.activeIndex} />
+      </div>
     </div>
   );
 }

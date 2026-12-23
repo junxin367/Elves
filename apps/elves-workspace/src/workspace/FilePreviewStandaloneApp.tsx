@@ -13,6 +13,7 @@ import {
   type ReaderFileWindowRequest,
   type ReaderStoreHook,
   type ReaderTab,
+  bindTabSearchPruningToReaderStore,
   closeActiveMediaPreviews,
   createReaderStore,
   isHtmlPreviewTab,
@@ -769,6 +770,8 @@ export function FilePreviewStandaloneApp({ hostDeps = {}, initialTarget, classNa
     setBootState,
     setBootError,
   });
+
+  useEffect(() => bindTabSearchPruningToReaderStore(store), [store]);
 
   useEffect(() => {
     return installLocalFileOpenListener({

@@ -22,6 +22,9 @@ use super::{
     no_store, path_has_git_component, read_local, resolve_file_target_with_registered_projects,
 };
 
+#[path = "html_preview_finder.rs"]
+mod html_preview_finder;
+
 pub(crate) const PREVIEW_HOST_PREFIX: &str = "elves-preview-";
 const PREVIEW_PATH_PREFIX: &str = "/preview/";
 const ORIGIN_ID_HEX_LEN: usize = 40;
@@ -611,6 +614,33 @@ async fn serve_asset_inner(
         .await
         .map_err(crate::authorization_error)?;
 
+    // 用户要求（2026-12-23 D1 无框融合方案）：HTML 预览直接配合预览渲染效果支持标签页内查找，不能出现“HTML 受限”提示。
+    // 同隔离源（'self'）内置只读查找桥接脚本与样式复用同一租约与设备授权校验，不放宽任何 CSP 指令。
+    let finder_js_path = format!(
+        "{PREVIEW_PATH_PREFIX}{lease_id}/{}",
+        html_preview_finder::FINDER_SCRIPT_FILE
+    );
+    if uri.path() == finder_js_path {
+        return build_preview_asset_response(
+            &method,
+            "application/javascript; charset=utf-8",
+            html_preview_finder::FINDER_JS.as_bytes().to_vec(),
+            state.settings.port,
+        );
+    }
+    let finder_css_path = format!(
+        "{PREVIEW_PATH_PREFIX}{lease_id}/{}",
+        html_preview_finder::FINDER_STYLE_FILE
+    );
+    if uri.path() == finder_css_path {
+        return build_preview_asset_response(
+            &method,
+            "text/css; charset=utf-8",
+            html_preview_finder::FINDER_CSS.as_bytes().to_vec(),
+            state.settings.port,
+        );
+    }
+
     // 从原始 URI path 逐段解码并严格校验，拦截 %2F/%5C/%00/隐藏目录/非网页扩展名。
     let relative = decode_and_validate_asset_path(uri.path(), &lease_id)?;
     let root = lease.root.clone();
@@ -642,8 +672,22 @@ async fn serve_asset_inner(
         .map_err(crate::authorization_error)?;
 
     let content_type = preview_asset_mime(&relative, &bytes);
+    let final_bytes = if is_html_extension(&relative) {
+        html_preview_finder::inject_finder_into_html_bytes(bytes, &lease_id)
+    } else {
+        bytes
+    };
+    build_preview_asset_response(&method, content_type, final_bytes, state.settings.port)
+}
+
+fn build_preview_asset_response(
+    method: &Method,
+    content_type: &'static str,
+    bytes: Vec<u8>,
+    desktop_port: u16,
+) -> Result<Response, ApiError> {
     let content_length = bytes.len();
-    let body = if method == Method::HEAD {
+    let body = if *method == Method::HEAD {
         Body::empty()
     } else {
         Body::from(bytes)
@@ -652,11 +696,9 @@ async fn serve_asset_inner(
     *response.status_mut() = StatusCode::OK;
     let resp_headers = response.headers_mut();
     resp_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-    resp_headers.insert(
-        header::CONTENT_LENGTH,
-        HeaderValue::from_str(&content_length.to_string())
-            .expect("numeric content length should be valid"),
-    );
+    if let Ok(len_header) = HeaderValue::from_str(&content_length.to_string()) {
+        resp_headers.insert(header::CONTENT_LENGTH, len_header);
+    }
     resp_headers.insert(
         header::CONTENT_DISPOSITION,
         HeaderValue::from_static("inline"),
@@ -670,11 +712,9 @@ async fn serve_asset_inner(
         header::HeaderName::from_static("cross-origin-opener-policy"),
         HeaderValue::from_static("same-origin"),
     );
-    resp_headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_str(&html_preview_csp(state.settings.port))
-            .expect("html preview CSP should be valid header value"),
-    );
+    if let Ok(csp_header) = HeaderValue::from_str(&html_preview_csp(desktop_port)) {
+        resp_headers.insert(header::CONTENT_SECURITY_POLICY, csp_header);
+    }
     Ok(response)
 }
 

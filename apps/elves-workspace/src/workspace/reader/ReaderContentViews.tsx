@@ -51,6 +51,9 @@ import {
   markTabManualViewModePreference,
 } from "./readerStoreHelpers";
 import { createPreviewControlsScrollController } from "./sideSessionMenuHooks";
+import { MatchTickRail, TabSearchD1Layer } from "./TabSearchMorphBar";
+import { useTabSearchStore } from "./tabSearchStore";
+import { renderSourceLineWithSearchHits, useFileDetailTabSearch } from "./useFileDetailTabSearch";
 import { useFileLineHeight } from "./useReaderHooks";
 import { computeVirtualSourceHeightPx, computeVirtualSourceRowTranslateY, isVirtualSourceHeightCapped, mapDomScrollTopToVirtual } from "./virtualSourceLayout";
 
@@ -86,6 +89,7 @@ export function FileDetailView({
   tab,
   authEpoch = 0,
   visible = true,
+  searchStore = useTabSearchStore,
   hideDetailHeader = false,
   isDesktopClient = false,
   isAndroidContainer = false,
@@ -107,10 +111,12 @@ export function FileDetailView({
   onScrollTopChange,
 }: FileDetailViewProps) {
   const { ref: scrollRef, handleScroll } = useRestoredScrollTop(tab.id, tab.scrollTop, onScrollTopChange);
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const codeRootRef = useRef<HTMLDivElement | null>(null);
   const controlsShellRef = useRef<HTMLDivElement | null>(null);
   const controlsBarRef = useRef<HTMLDivElement | null>(null);
   const previewBodyRef = useRef<HTMLDivElement | null>(null);
+  const isSearchingRef = useRef(false);
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
   const controlsScrollRef = useRef<ReturnType<typeof createPreviewControlsScrollController> | null>(null);
@@ -124,6 +130,7 @@ export function FileDetailView({
   const [localWindowError, setLocalWindowError] = useState<FileWindowLocalError | null>(null);
   const [pendingQuote, setPendingQuote] = useState<ReaderCodeQuotePayload | null>(null);
   const [localSheetLayout, setLocalSheetLayout] = useState<"compact" | "original">("compact");
+  const [activeSheetIdx, setActiveSheetIdx] = useState(0);
   const [localDocumentPage, setLocalDocumentPage] = useState(0);
   const [localStatusNotice, setLocalStatusNotice] = useState<string | null>(null);
   const [markdownLightbox, setMarkdownLightbox] = useState(INITIAL_MARKDOWN_LIGHTBOX);
@@ -194,7 +201,7 @@ export function FileDetailView({
       shell,
       body,
       controls,
-      isActive: () => visibleRef.current && !isStaticMediaPreviewRef.current && !shell.closest("[inert]"),
+      isActive: () => visibleRef.current && !isStaticMediaPreviewRef.current && !isSearchingRef.current && !shell.closest("[inert]"),
     });
     controlsScrollRef.current = ctrl;
     return () => {
@@ -246,6 +253,7 @@ export function FileDetailView({
     setAutoLoadingDir(null);
     setFormatLoading(false);
     setLocalWindowError(null);
+    setActiveSheetIdx(tab.fileData?.spreadsheet?.activeSheetIndex ?? 0);
     setLocalDocumentPage(0);
     setLocalStatusNotice(null);
   }, [tab.id]);
@@ -354,6 +362,39 @@ export function FileDetailView({
       : {}),
   });
 
+  const fileSearch = useFileDetailTabSearch({
+    tab,
+    visible,
+    searchStore,
+    fileData,
+    previewKind,
+    isMarkdown,
+    isHtml,
+    isOversizedHtml,
+    isTextLike,
+    showMarkdownPreview,
+    linesPending: lines.pending,
+    lineCount: lines.length,
+    getLine: lines.get,
+    codeLineVirtualizer,
+    rootRef,
+    scrollRef,
+    codeRootRef,
+    previewBodyRef,
+    activeSheetIdx,
+    localDocumentPage,
+    hasOpenHtmlPreview: Boolean(onOpenHtmlPreview),
+    onSwitchMarkdownMode: handleManualViewModeChange,
+    onSwitchToHtmlPreview: onOpenHtmlPreview ? () => onOpenHtmlPreview(tab.path) : undefined,
+  });
+  isSearchingRef.current = fileSearch.isSearching;
+
+  useEffect(() => {
+    if (fileSearch.isSearching) {
+      controlsScrollRef.current?.reset();
+    }
+  }, [fileSearch.isSearching]);
+
   const virtualCodeRows = codeLineVirtualizer.getVirtualItems();
   const lastVisibleRowIndex = virtualCodeRows.length > 0 ? (virtualCodeRows[virtualCodeRows.length - 1]?.index ?? 0) : 0;
   // 按 v0.1.3 基线还原（UIP-0332）：接入共享 Shiki 增量高亮驱动器，覆盖桌面端、独立预览窗与手机端单文件代码预览。
@@ -454,7 +495,14 @@ export function FileDetailView({
   }, [onRefresh]);
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col" data-reader-view="file" data-file-path={tab.path} data-preview-kind={previewKind}>
+    <div
+      ref={rootRef}
+      tabIndex={-1}
+      className="flex min-h-0 flex-1 flex-col outline-none"
+      data-reader-view="file"
+      data-file-path={tab.path}
+      data-preview-kind={previewKind}
+    >
       {/* 第 1 层详情页头（D-Read ③）：粗体文件名 + 路径 + 刷新按钮，移动端由 48px 整页头栏承接 */}
       {!hideDetailHeader ? (
         <div className="session-tools-heading flex min-h-[52px] shrink-0 items-center justify-between gap-2 border-b border-line bg-bg/60 px-3 py-1.5">
@@ -495,110 +543,127 @@ export function FileDetailView({
         <div className="session-preview-controls-content min-h-0 overflow-hidden">
           <div
             ref={controlsBarRef}
-            className="session-tools-detail-controls flex min-h-[30px] shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 border-b border-line bg-side/40 px-3 py-[1px]"
+            data-searching={fileSearch.isSearching ? "true" : "false"}
+            className="session-tools-detail-controls flex min-h-[30px] shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 border-b border-line bg-side/40 px-3 py-[1px] elves-tab-search-morph-host"
           >
-            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1 text-[length:var(--control-font-size-sm,12px)] text-muted">
-              {fileSizeLabel ? (
-                <span className="font-mono text-[0.78571rem] tabular-nums" data-file-size="true">
-                  {fileSizeLabel}
-                </span>
-              ) : null}
-              {fileData?.mime && (previewKind === "image" || previewKind === "audio" || previewKind === "video") ? (
-                <span className="truncate font-mono text-[0.78571rem]">{fileData.mime}</span>
-              ) : null}
-              {docHeaderState ? <RichDocumentHeaderMeta state={docHeaderState} /> : null}
-              {archiveHeaderState ? <ArchiveHeaderMeta state={archiveHeaderState} /> : null}
-              {fileData?.truncated && !windowNav.enabled && !docHeaderState?.truncated ? (
-                <Badge variant="warning" size="sm">
-                  已截断
-                </Badge>
-              ) : null}
-            </div>
+            <div aria-hidden={fileSearch.isSearching ? "true" : undefined} inert={fileSearch.isSearching} className="elves-tab-search-normal-layer">
+              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1 text-[length:var(--control-font-size-sm,12px)] text-muted">
+                {fileSizeLabel ? (
+                  <span className="font-mono text-[0.78571rem] tabular-nums" data-file-size="true">
+                    {fileSizeLabel}
+                  </span>
+                ) : null}
+                {fileData?.mime && (previewKind === "image" || previewKind === "audio" || previewKind === "video") ? (
+                  <span className="truncate font-mono text-[0.78571rem]">{fileData.mime}</span>
+                ) : null}
+                {docHeaderState ? <RichDocumentHeaderMeta state={docHeaderState} /> : null}
+                {archiveHeaderState ? <ArchiveHeaderMeta state={archiveHeaderState} /> : null}
+                {fileData?.truncated && !windowNav.enabled && !docHeaderState?.truncated ? (
+                  <Badge variant="warning" size="sm">
+                    已截断
+                  </Badge>
+                ) : null}
+              </div>
 
-            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-              {docHeaderState ? (
-                <RichDocumentHeaderActions state={docHeaderState} onGoPage={handleDocumentGoPage} onRequestFormat={wrappedOnRequestFormat} />
-              ) : null}
-              {archiveHeaderState ? <ArchiveHeaderActions state={archiveHeaderState} onRequestFormat={wrappedOnRequestFormat} /> : null}
-              {pendingQuote && onQuoteCode ? (
-                <Button
-                  variant="accent"
-                  size="sm"
-                  compact
-                  onClick={() => {
-                    onQuoteCode(pendingQuote);
-                    setPendingQuote(null);
-                  }}
-                  className="h-7 min-h-7 px-2"
-                >
-                  引用 {pendingQuote.lineRangeLabel}
-                </Button>
-              ) : null}
+              <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                {docHeaderState ? (
+                  <RichDocumentHeaderActions state={docHeaderState} onGoPage={handleDocumentGoPage} onRequestFormat={wrappedOnRequestFormat} />
+                ) : null}
+                {archiveHeaderState ? <ArchiveHeaderActions state={archiveHeaderState} onRequestFormat={wrappedOnRequestFormat} /> : null}
+                {pendingQuote && onQuoteCode ? (
+                  <Button
+                    variant="accent"
+                    size="sm"
+                    compact
+                    onClick={() => {
+                      onQuoteCode(pendingQuote);
+                      setPendingQuote(null);
+                    }}
+                    className="h-7 min-h-7 px-2"
+                  >
+                    引用 {pendingQuote.lineRangeLabel}
+                  </Button>
+                ) : null}
 
-              {/* 用户要求：文件查看换行按钮名为「换行」且置于「预览 / 源码」分段切换左侧（切回预览时「预览 / 源码」稳居最右不位移）；
+                {/* 用户要求：文件查看换行按钮名为「换行」且置于「预览 / 源码」分段切换左侧（切回预览时「预览 / 源码」稳居最右不位移）；
                   Markdown 与 HTML 统一仅提供「预览 / 源码」分段切换，去除「沙盒预览」「浏览器打开」「行号」「复制」「复制路径」按钮。 */}
-              {(isTextLike && !showMarkdownPreview) || previewKind === "spreadsheet" ? (
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  compact
-                  aria-pressed={tab.wrapLines}
-                  onClick={onToggleWrapLines}
-                  className={cn("h-7 min-h-7 min-w-0 px-2", tab.wrapLines && "border-line-heavy bg-hover text-fg")}
-                >
-                  换行
-                </Button>
-              ) : null}
+                {(isTextLike && !showMarkdownPreview) || previewKind === "spreadsheet" ? (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    compact
+                    aria-pressed={tab.wrapLines}
+                    onClick={onToggleWrapLines}
+                    className={cn("h-7 min-h-7 min-w-0 px-2", tab.wrapLines && "border-line-heavy bg-hover text-fg")}
+                  >
+                    换行
+                  </Button>
+                ) : null}
 
-              {isMarkdown && isTextLike ? (
-                <Segmented<ReaderFileViewMode>
-                  size="sm"
-                  ariaLabel="切换 Markdown 预览与源码"
-                  value={tab.viewMode}
-                  onValueChange={handleManualViewModeChange}
-                  options={[
-                    // 按 6072e9be6 恢复（LP-0765）：旧位置 assets/harness/session-files.js:1951
-                    { value: "preview", label: "预览", title: "切换到预览" },
-                    { value: "source", label: "源码", title: "切换到源码" },
-                  ]}
-                />
-              ) : null}
+                {isMarkdown && isTextLike ? (
+                  <Segmented<ReaderFileViewMode>
+                    size="sm"
+                    ariaLabel="切换 Markdown 预览与源码"
+                    value={tab.viewMode}
+                    onValueChange={handleManualViewModeChange}
+                    options={[
+                      // 按 6072e9be6 恢复（LP-0765）：旧位置 assets/harness/session-files.js:1951
+                      { value: "preview", label: "预览", title: "切换到预览" },
+                      { value: "source", label: "源码", title: "切换到源码" },
+                    ]}
+                  />
+                ) : null}
 
-              {isHtml && !isOversizedHtml && onOpenHtmlPreview ? (
-                <Segmented<ReaderFileViewMode>
-                  size="sm"
-                  ariaLabel="切换 HTML 预览与源码"
-                  value="source"
-                  onValueChange={mode => {
-                    if (mode === "preview") onOpenHtmlPreview(tab.path);
-                  }}
-                  options={[
-                    // 按 6072e9be6 恢复（LP-0765）：旧位置 assets/harness/session-files.js:1951
-                    { value: "preview", label: "预览", title: "切换到预览" },
-                    { value: "source", label: "源码", title: "切换到源码" },
-                  ]}
-                />
-              ) : null}
+                {isHtml && !isOversizedHtml && onOpenHtmlPreview ? (
+                  <Segmented<ReaderFileViewMode>
+                    size="sm"
+                    ariaLabel="切换 HTML 预览与源码"
+                    value="source"
+                    onValueChange={mode => {
+                      if (mode === "preview") onOpenHtmlPreview(tab.path);
+                    }}
+                    options={[
+                      // 按 6072e9be6 恢复（LP-0765）：旧位置 assets/harness/session-files.js:1951
+                      { value: "preview", label: "预览", title: "切换到预览" },
+                      { value: "source", label: "源码", title: "切换到源码" },
+                    ]}
+                  />
+                ) : null}
 
-              {/* 用户要求信息栏右侧为“自动换行 → 原始/紧凑布局”（UIP-0335 保留「换行」）；参照 Markdown 源码/预览按钮，文字表示点击后的目标模式，不使用选中高亮。（LP-0762 按 6072e9be6 恢复）
+                {/* 用户要求信息栏右侧为“自动换行 → 原始/紧凑布局”（UIP-0335 保留「换行」）；参照 Markdown 源码/预览按钮，文字表示点击后的目标模式，不使用选中高亮。（LP-0762 按 6072e9be6 恢复）
                   用户要求表格默认紧凑布局且保留手动切换；缺省状态按紧凑处理，第一次点击切换原始布局。（LP-0765 旧位置 session-files.js:1949） */}
-              {previewKind === "spreadsheet" ? (
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  compact
-                  aria-label="切换原始布局和紧凑布局"
-                  title={sheetLayout === "compact" ? "切换到原始布局" : "切换到紧凑布局"}
-                  onClick={() => {
-                    if (onToggleSpreadsheetLayout) onToggleSpreadsheetLayout();
-                    else setLocalSheetLayout(prev => (prev === "compact" ? "original" : "compact"));
-                  }}
-                  className="h-7 min-h-7 min-w-0 px-2"
-                >
-                  {sheetLayout === "compact" ? "原始布局" : "紧凑布局"}
-                </Button>
-              ) : null}
+                {previewKind === "spreadsheet" ? (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    compact
+                    aria-label="切换原始布局和紧凑布局"
+                    title={sheetLayout === "compact" ? "切换到原始布局" : "切换到紧凑布局"}
+                    onClick={() => {
+                      if (onToggleSpreadsheetLayout) onToggleSpreadsheetLayout();
+                      else setLocalSheetLayout(prev => (prev === "compact" ? "original" : "compact"));
+                    }}
+                    className="h-7 min-h-7 min-w-0 px-2"
+                  >
+                    {sheetLayout === "compact" ? "原始布局" : "紧凑布局"}
+                  </Button>
+                ) : null}
+              </div>
             </div>
+
+            {fileSearch.canSearch ? (
+              <TabSearchD1Layer
+                entry={fileSearch.entry}
+                total={fileSearch.total}
+                error={fileSearch.error}
+                placeholder={fileSearch.placeholder}
+                scopeAction={fileSearch.scopeAction}
+                onQueryChange={q => searchStore.getState().setQuery(tab.scopeKey, tab.id, q)}
+                onToggleOption={opt => searchStore.getState().toggleOption(tab.scopeKey, tab.id, opt)}
+                onStep={delta => searchStore.getState().stepMatch(tab.scopeKey, tab.id, delta, fileSearch.total)}
+                onClose={fileSearch.onClose}
+              />
+            ) : null}
           </div>
         </div>
       </div>
@@ -667,7 +732,10 @@ export function FileDetailView({
           <StateBlock kind="empty" title="暂无可预览的文件内容" />
         </StateStage>
       ) : previewKind === "directory" ? (
-        <DirectoryPreviewBody fileData={fileData} tabPath={tab.path} onOpenFileLink={onOpenFileLink} />
+        <div ref={previewBodyRef} className="relative flex min-h-0 flex-1 flex-col">
+          <DirectoryPreviewBody fileData={fileData} tabPath={tab.path} onOpenFileLink={onOpenFileLink} />
+          <MatchTickRail visible={visible && fileSearch.isSearching} ticks={fileSearch.ticks} activeIndex={fileSearch.clampedActiveIndex} />
+        </div>
       ) : previewKind === "image" ? (
         <ImageFilePreviewer
           filePath={tab.path}
@@ -691,7 +759,7 @@ export function FileDetailView({
           onDownloadFile={onDownloadFile}
         />
       ) : previewKind === "pdf" || previewKind === "document" ? (
-        <div ref={previewBodyRef} className="flex min-h-0 flex-1 flex-col">
+        <div ref={previewBodyRef} className="relative flex min-h-0 flex-1 flex-col">
           <RichDocumentPreviewer
             filePath={tab.path}
             fileData={fileData}
@@ -700,14 +768,28 @@ export function FileDetailView({
             localPage={localDocumentPage}
             onLocalPageChange={setLocalDocumentPage}
           />
+          <MatchTickRail visible={visible && fileSearch.isSearching} ticks={fileSearch.ticks} activeIndex={fileSearch.clampedActiveIndex} />
         </div>
       ) : previewKind === "spreadsheet" ? (
-        <div ref={previewBodyRef} className="flex min-h-0 flex-1 flex-col">
-          <SpreadsheetPreviewer fileData={fileData} wrapLines={tab.wrapLines} layout={sheetLayout} onRequestFormat={wrappedOnRequestFormat} />
+        <div ref={previewBodyRef} className="relative flex min-h-0 flex-1 flex-col">
+          <SpreadsheetPreviewer
+            fileData={fileData}
+            wrapLines={tab.wrapLines}
+            layout={sheetLayout}
+            onRequestFormat={wrappedOnRequestFormat}
+            searchOpen={fileSearch.isSearching}
+            searchResult={fileSearch.spreadsheetSearchResult}
+            searchActiveIndex={fileSearch.clampedActiveIndex}
+            searchRevealSeq={fileSearch.entry.revealSeq}
+            controlledSheetIdx={activeSheetIdx}
+            onActiveSheetIdxChange={setActiveSheetIdx}
+          />
+          <MatchTickRail visible={visible && fileSearch.isSearching} ticks={fileSearch.ticks} activeIndex={fileSearch.clampedActiveIndex} />
         </div>
       ) : previewKind === "archive" ? (
-        <div ref={previewBodyRef} className="flex min-h-0 flex-1 flex-col">
+        <div ref={previewBodyRef} className="relative flex min-h-0 flex-1 flex-col">
           <ArchiveTreePreviewer fileData={fileData} onRequestFormat={wrappedOnRequestFormat} hideHeader />
+          <MatchTickRail visible={visible && fileSearch.isSearching} ticks={fileSearch.ticks} activeIndex={fileSearch.clampedActiveIndex} />
         </div>
       ) : previewKind === "unavailable" ? (
         <UnavailableFileCard
@@ -718,146 +800,144 @@ export function FileDetailView({
           onRequestFormat={wrappedOnRequestFormat}
         />
       ) : (
-        <div ref={scrollRef} onScroll={handleReaderScroll} className="min-h-0 flex-1 overflow-auto overscroll-contain">
-          {/* 按 v0.1.3 基线还原（UIP-0338）：移除多余外层 px-4 py-3 包装容器，由 .markdown.session-files-markdown 自身承载 padding: 16px、width: 658px 与 overflow-wrap: anywhere。 */}
-          {showMarkdownPreview ? (
-            <MarkdownView
-              text={fileData.text}
-              fileDocument
-              fileDocumentPath={effectivePath}
-              fileDocumentThreadId={tab.sourceThreadId || (tab.scopeKey.startsWith("thread:") ? tab.scopeKey.slice("thread:".length) : undefined)}
-              documentTarget={documentTarget}
-              documentVisible={visible}
-              onDocumentReady={restoreReadingPosition}
-              onOpenFileLink={(href, line) => handleOpenMarkdownLink("file", href, line)}
-              onOpenBrowser={href => handleOpenMarkdownLink("browser", href)}
-              onPreviewMedia={target =>
-                setMarkdownLightbox({
-                  open: true,
-                  src: target.src,
-                  alt: target.alt || tab.path,
-                  isDiagram: target.kind === "mermaid",
-                  trigger: (target as { readonly trigger?: HTMLElement | null }).trigger ?? null,
-                })
-              }
-              onCopyCode={code => (onCopyText ? onCopyText(code) : void copyClipboardText(code))}
-            />
-          ) : (
-            <div
-              ref={codeRootRef}
-              // 按 6072e9be6 恢复（LP-0765）：旧位置 assets/harness/session-files.js:2149-2150
-              tabIndex={0}
-              aria-label="文件源码，可横向滚动"
-              onMouseUp={inspectCodeSelection}
-              onKeyUp={inspectCodeSelection}
-              style={{
-                // 按 6072e9be6 恢复（LP-0744）：旧位置 assets/harness/file-preview.js:72，限制海量短行虚拟源码总高度 <= 8,000,000px。
-                height: `${computeVirtualSourceHeightPx(codeLineVirtualizer.getTotalSize(), 16)}px`,
-                minHeight: "100%",
-                minWidth: "100%",
-                width: !tab.wrapLines ? "max-content" : "100%",
-                position: "relative",
-              }}
-              className="py-2 font-mono text-[length:var(--file-reading-font-size,13px)] leading-[1.6] text-fg"
-            >
-              {/* 用户要求：行号列宽度自适应全文件保持一致，行号区域颜色与右边框对齐 v0.1.3 基线并全高贯通（短文件底部不截断）。 */}
-              {showLineNumbers ? (
-                <div
-                  aria-hidden="true"
-                  data-no-quote="true"
-                  data-file-line-gutter-track="true"
-                  style={{ width: gutterWidthCss }}
-                  className="session-tools-line-gutter-track pointer-events-none absolute inset-y-0 left-0 border-r border-line bg-[color-mix(in_srgb,var(--side)_70%,transparent)]"
-                />
-              ) : null}
-              {!tab.wrapLines && widestLineText ? (
-                <div
-                  aria-hidden="true"
-                  data-no-quote="true"
-                  className="pointer-events-none invisible flex h-0 select-none overflow-hidden font-mono text-[length:var(--file-reading-font-size,13px)] leading-[1.6]"
-                >
-                  {showLineNumbers ? <span style={{ width: gutterWidthCss, flex: `0 0 ${gutterWidthCss}` }} className="shrink-0 px-[1ch]" /> : null}
-                  <code className="whitespace-pre px-3">{widestLineText}</code>
-                </div>
-              ) : null}
-              {autoLoadingDir === "prev" ? (
-                <div
-                  data-text-window-autoloading="prev"
-                  className="pointer-events-none absolute inset-x-0 top-0 z-10 flex justify-center bg-bg/85 py-1 text-[length:var(--control-font-size-sm,12px)] text-muted backdrop-blur-[2px]"
-                >
-                  正在加载更早内容…
-                </div>
-              ) : null}
-              {virtualCodeRows.map(virtualRow => {
-                const lineNo = lines.lineNumber ? lines.lineNumber(virtualRow.index) : virtualRow.index + 1;
-                const prevLineNo = virtualRow.index > 0 ? (lines.lineNumber ? lines.lineNumber(virtualRow.index - 1) : virtualRow.index) : 0;
-                const isLineHead = virtualRow.index === 0 || prevLineNo !== lineNo;
-                const lineText = lines.get(virtualRow.index);
-                const renderTokens = getHighlightedLineTokens(highlightSnapshot, codeHighlightKey, virtualRow.index, lineText);
-                const isTargetLine = tab.line === lineNo && windowNav.isAtStart;
-                const linePrefix = isLineHead ? (windowNav.enabled && !windowNav.isAtStart ? `+${lineNo}` : String(lineNo)) : "";
-                const rowTranslateY = computeVirtualSourceRowTranslateY({
-                  rowStart: virtualRow.start,
-                  rawContentHeight: codeLineVirtualizer.getTotalSize(),
-                  domScrollTop: cappedDomScrollTop,
-                  viewportHeight: scrollRef.current?.clientHeight ?? 600,
-                });
-                return (
+        <div className="relative flex min-h-0 flex-1 flex-col">
+          <div ref={scrollRef} onScroll={handleReaderScroll} className="min-h-0 flex-1 overflow-auto overscroll-contain">
+            {/* 按 v0.1.3 基线还原（UIP-0338）：移除多余外层 px-4 py-3 包装容器，由 .markdown.session-files-markdown 自身承载 padding: 16px、width: 658px 与 overflow-wrap: anywhere。 */}
+            {showMarkdownPreview ? (
+              <MarkdownView
+                text={fileData.text}
+                fileDocument
+                fileDocumentPath={effectivePath}
+                fileDocumentThreadId={tab.sourceThreadId || (tab.scopeKey.startsWith("thread:") ? tab.scopeKey.slice("thread:".length) : undefined)}
+                documentTarget={documentTarget}
+                documentVisible={visible}
+                onDocumentReady={restoreReadingPosition}
+                onOpenFileLink={(href, line) => handleOpenMarkdownLink("file", href, line)}
+                onOpenBrowser={href => handleOpenMarkdownLink("browser", href)}
+                onPreviewMedia={target =>
+                  setMarkdownLightbox({
+                    open: true,
+                    src: target.src,
+                    alt: target.alt || tab.path,
+                    isDiagram: target.kind === "mermaid",
+                    trigger: (target as { readonly trigger?: HTMLElement | null }).trigger ?? null,
+                  })
+                }
+                onCopyCode={code => (onCopyText ? onCopyText(code) : void copyClipboardText(code))}
+              />
+            ) : (
+              <div
+                ref={codeRootRef}
+                // 按 6072e9be6 恢复（LP-0765）：旧位置 assets/harness/session-files.js:2149-2150
+                tabIndex={0}
+                aria-label="文件源码，可横向滚动"
+                onMouseUp={inspectCodeSelection}
+                onKeyUp={inspectCodeSelection}
+                style={{
+                  // 按 6072e9be6 恢复（LP-0744）：旧位置 assets/harness/file-preview.js:72，限制海量短行虚拟源码总高度 <= 8,000,000px。
+                  height: `${computeVirtualSourceHeightPx(codeLineVirtualizer.getTotalSize(), 16)}px`,
+                  minHeight: "100%",
+                  minWidth: "100%",
+                  width: !tab.wrapLines ? "max-content" : "100%",
+                  position: "relative",
+                }}
+                className="py-2 font-mono text-[length:var(--file-reading-font-size,13px)] leading-[1.6] text-fg"
+              >
+                {/* 用户要求：行号列宽度自适应全文件保持一致，行号区域颜色与右边框对齐 v0.1.3 基线并全高贯通（短文件底部不截断）。 */}
+                {showLineNumbers ? (
                   <div
-                    key={virtualRow.key}
-                    data-index={virtualRow.index}
-                    data-file-line={lineNo}
-                    ref={codeLineVirtualizer.measureElement}
-                    style={{
-                      position: "absolute",
-                      top: 8,
-                      left: 0,
-                      minWidth: "100%",
-                      width: !tab.wrapLines ? "max-content" : "100%",
-                      transform: `translateY(${rowTranslateY}px)`,
-                    }}
-                    className={cn("flex items-stretch", isTargetLine && "bg-[color-mix(in_srgb,var(--accent-solid,var(--primary-bg))_14%,transparent)]")}
+                    aria-hidden="true"
+                    data-no-quote="true"
+                    data-file-line-gutter-track="true"
+                    style={{ width: gutterWidthCss }}
+                    className="session-tools-line-gutter-track pointer-events-none absolute inset-y-0 left-0 border-r border-line bg-[color-mix(in_srgb,var(--side)_70%,transparent)]"
+                  />
+                ) : null}
+                {!tab.wrapLines && widestLineText ? (
+                  <div
+                    aria-hidden="true"
+                    data-no-quote="true"
+                    className="pointer-events-none invisible flex h-0 select-none overflow-hidden font-mono text-[length:var(--file-reading-font-size,13px)] leading-[1.6]"
                   >
-                    {showLineNumbers ? (
-                      <span
-                        aria-hidden="true"
-                        data-no-quote="true"
-                        data-file-line-number="true"
-                        style={{ width: gutterWidthCss, flex: `0 0 ${gutterWidthCss}` }}
-                        className={cn(
-                          "session-tools-line-number shrink-0 select-none px-[1ch] text-right tabular-nums",
-                          isTargetLine ? "text-fg-secondary" : "text-muted",
-                        )}
-                      >
-                        {linePrefix}
-                      </span>
-                    ) : null}
-                    <code className={cn("flex-1 select-text px-3", tab.wrapLines ? "whitespace-pre-wrap break-all" : "whitespace-pre")}>
-                      {renderTokens
-                        ? renderTokens.map((tok, tokIdx) =>
-                            tok.className ? (
-                              <span key={tokIdx} className={tok.className}>
-                                {tok.text}
-                              </span>
-                            ) : (
-                              tok.text
-                            ),
-                          )
-                        : lineText || " "}
-                    </code>
+                    {showLineNumbers ? <span style={{ width: gutterWidthCss, flex: `0 0 ${gutterWidthCss}` }} className="shrink-0 px-[1ch]" /> : null}
+                    <code className="whitespace-pre px-3">{widestLineText}</code>
                   </div>
-                );
-              })}
-              {autoLoadingDir === "next" ? (
-                <div
-                  data-text-window-autoloading="next"
-                  className="pointer-events-none absolute inset-x-0 bottom-0 z-10 flex justify-center bg-bg/85 py-1 text-[length:var(--control-font-size-sm,12px)] text-muted backdrop-blur-[2px]"
-                >
-                  正在加载后续内容…
-                </div>
-              ) : null}
-            </div>
-          )}
+                ) : null}
+                {autoLoadingDir === "prev" ? (
+                  <div
+                    data-text-window-autoloading="prev"
+                    className="pointer-events-none absolute inset-x-0 top-0 z-10 flex justify-center bg-bg/85 py-1 text-[length:var(--control-font-size-sm,12px)] text-muted backdrop-blur-[2px]"
+                  >
+                    正在加载更早内容…
+                  </div>
+                ) : null}
+                {virtualCodeRows.map(virtualRow => {
+                  const lineNo = lines.lineNumber ? lines.lineNumber(virtualRow.index) : virtualRow.index + 1;
+                  const prevLineNo = virtualRow.index > 0 ? (lines.lineNumber ? lines.lineNumber(virtualRow.index - 1) : virtualRow.index) : 0;
+                  const isLineHead = virtualRow.index === 0 || prevLineNo !== lineNo;
+                  const lineText = lines.get(virtualRow.index);
+                  const renderTokens = getHighlightedLineTokens(highlightSnapshot, codeHighlightKey, virtualRow.index, lineText);
+                  const isTargetLine = tab.line === lineNo && windowNav.isAtStart;
+                  const linePrefix = isLineHead ? (windowNav.enabled && !windowNav.isAtStart ? `+${lineNo}` : String(lineNo)) : "";
+                  const rowTranslateY = computeVirtualSourceRowTranslateY({
+                    rowStart: virtualRow.start,
+                    rawContentHeight: codeLineVirtualizer.getTotalSize(),
+                    domScrollTop: cappedDomScrollTop,
+                    viewportHeight: scrollRef.current?.clientHeight ?? 600,
+                  });
+                  return (
+                    <div
+                      key={virtualRow.key}
+                      data-index={virtualRow.index}
+                      data-file-line={lineNo}
+                      ref={codeLineVirtualizer.measureElement}
+                      style={{
+                        position: "absolute",
+                        top: 8,
+                        left: 0,
+                        minWidth: "100%",
+                        width: !tab.wrapLines ? "max-content" : "100%",
+                        transform: `translateY(${rowTranslateY}px)`,
+                      }}
+                      className={cn("flex items-stretch", isTargetLine && "bg-[color-mix(in_srgb,var(--accent-solid,var(--primary-bg))_14%,transparent)]")}
+                    >
+                      {showLineNumbers ? (
+                        <span
+                          aria-hidden="true"
+                          data-no-quote="true"
+                          data-file-line-number="true"
+                          style={{ width: gutterWidthCss, flex: `0 0 ${gutterWidthCss}` }}
+                          className={cn(
+                            "session-tools-line-number shrink-0 select-none px-[1ch] text-right tabular-nums",
+                            isTargetLine ? "text-fg-secondary" : "text-muted",
+                          )}
+                        >
+                          {linePrefix}
+                        </span>
+                      ) : null}
+                      <code className={cn("flex-1 select-text px-3", tab.wrapLines ? "whitespace-pre-wrap break-all" : "whitespace-pre")}>
+                        {renderSourceLineWithSearchHits({
+                          renderTokens,
+                          lineText,
+                          rowHits: fileSearch.isSearching ? fileSearch.lineSearchResult?.matchesByRow.get(virtualRow.index) : undefined,
+                          activeIndex: fileSearch.clampedActiveIndex,
+                        })}
+                      </code>
+                    </div>
+                  );
+                })}
+                {autoLoadingDir === "next" ? (
+                  <div
+                    data-text-window-autoloading="next"
+                    className="pointer-events-none absolute inset-x-0 bottom-0 z-10 flex justify-center bg-bg/85 py-1 text-[length:var(--control-font-size-sm,12px)] text-muted backdrop-blur-[2px]"
+                  >
+                    正在加载后续内容…
+                  </div>
+                ) : null}
+              </div>
+            )}
+          </div>
+          <MatchTickRail visible={visible && fileSearch.isSearching} ticks={fileSearch.ticks} activeIndex={fileSearch.clampedActiveIndex} />
         </div>
       )}
 

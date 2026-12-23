@@ -17,7 +17,9 @@ import {
   getComposedSelectionRange,
   resolveShadowSelectionAnchor,
 } from "./diffQuoteSelection";
+import type { PierreDiffSearchResult } from "../../workspace/reader/tabSearchEngine";
 import { ELVES_PIERRE_DIFF_METRICS, buildPierreUnifiedDiffView, createElvesPierreDiffOptions, parsePierreFileDiff } from "./pierreDiff";
+import { usePierreDiffSearchSync } from "./pierreDiffSearch";
 import { acquirePierrePool } from "./pierreWorkerPool";
 import "./pierreDiff.css";
 
@@ -46,6 +48,12 @@ export interface VirtualizedDiffViewProps {
   readonly onQuoteSelection?: (quote: DiffSelectionQuotePayload | null) => void;
   /** 可选导出实际内部滚动容器节点供 DiffDetailView 绑定滚动收起控制栏（LP-0774） */
   readonly onScrollerRef?: (element: HTMLDivElement | null) => void;
+  /** 方案 D1 标签页内 Diff 搜索高亮与跳转参数 */
+  readonly visible?: boolean;
+  readonly searchOpen?: boolean;
+  readonly searchResult?: PierreDiffSearchResult | null;
+  readonly searchActiveIndex?: number;
+  readonly searchRevealSeq?: number;
 }
 
 function readDocumentThemeType(): "light" | "dark" {
@@ -123,6 +131,11 @@ export function VirtualizedDiffView({
   className = "",
   onQuoteSelection,
   onScrollerRef,
+  visible = true,
+  searchOpen = false,
+  searchResult = null,
+  searchActiveIndex = 0,
+  searchRevealSeq = 0,
 }: VirtualizedDiffViewProps) {
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const assignScrollerRef = useCallback(
@@ -249,6 +262,18 @@ export function VirtualizedDiffView({
       // 滚动完成或被用户交互接管时无需额外动作
     });
   }, [resolvedFileDiff, targetLine, pool]);
+
+  usePierreDiffSearchSync({
+    hostRef: diffsHostRef,
+    scrollerRef,
+    instanceRef,
+    diffView,
+    visible,
+    open: searchOpen,
+    searchResult,
+    activeIndex: searchActiveIndex,
+    revealSeq: searchRevealSeq,
+  });
 
   const emitSelectionQuote = useCallback(() => {
     if (!onQuoteSelection || typeof window === "undefined") return;

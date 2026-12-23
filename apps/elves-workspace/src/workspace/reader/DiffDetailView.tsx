@@ -1,6 +1,14 @@
 import { Badge, Button, Icon, StateBlock, StateStage, cn } from "@elves/ui";
-import { type CSSProperties, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { type DiffSelectionQuotePayload, VirtualizedDiffView, countPierreDiffStats, parsePierrePatchFiles } from "../../engines/diff";
+import { type CSSProperties, type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type DiffSelectionQuotePayload,
+  type PierreUnifiedDiffView,
+  VirtualizedDiffView,
+  buildPierreUnifiedDiffView,
+  countPierreDiffStats,
+  parsePierrePatchFiles,
+} from "../../engines/diff";
+import type { FileDiffMetadata } from "@pierre/diffs";
 import { guardDiffTextLimit, isDiffContentMatchingTab } from "./changesModels";
 import { ImageDiffPreviewer } from "./RichFilePreviewers";
 import {
@@ -14,12 +22,16 @@ import {
   normalizeReaderPath,
 } from "./readerStore";
 import { createPreviewControlsScrollController } from "./sideSessionMenuHooks";
+import { MatchTickRail, TabSearchD1Layer, useReaderTabSearchHotkeys } from "./TabSearchMorphBar";
+import { compileTabSearchRegex, findMatchesInPierreDiff } from "./tabSearchEngine";
+import { type TabSearchStoreHook, useScopedTabSearchEntry, useTabSearchStore } from "./tabSearchStore";
 
 export { createPreviewControlsScrollController };
 
 export interface DiffDetailViewProps {
   tab: ReaderTab;
   visible?: boolean;
+  searchStore?: TabSearchStoreHook;
   /** 移动端整页头栏已承载标题与刷新时隐藏桌面第 1 层详情页头 */
   hideDetailHeader?: boolean;
   isDesktopClient?: boolean;
@@ -179,9 +191,64 @@ function renderDiffDetailHeader({ displayDiffBaseName, displayDiffPath, branchLa
   );
 }
 
+function useDiffTabSearchBinding(params: {
+  readonly tab: ReaderTab;
+  readonly visible: boolean;
+  readonly canSearchDiff: boolean;
+  readonly firstFile: FileDiffMetadata | null;
+  readonly rootRef: RefObject<HTMLDivElement | null>;
+  readonly diffScrollerEl: HTMLDivElement | null;
+  readonly searchStore: TabSearchStoreHook;
+}) {
+  const { tab, visible, canSearchDiff, firstFile, rootRef, diffScrollerEl, searchStore } = params;
+  const searchEntry = useScopedTabSearchEntry(tab.scopeKey, tab.id, searchStore);
+  const diffView: PierreUnifiedDiffView | null = useMemo(
+    () => (canSearchDiff && firstFile && firstFile.hunks.length > 0 ? buildPierreUnifiedDiffView(firstFile) : null),
+    [canSearchDiff, firstFile],
+  );
+  const compiled = useMemo(
+    () =>
+      compileTabSearchRegex({
+        query: searchEntry.open && canSearchDiff ? searchEntry.query : "",
+        caseSensitive: searchEntry.caseSensitive,
+        wholeWord: searchEntry.wholeWord,
+        regex: searchEntry.regex,
+      }),
+    [canSearchDiff, searchEntry.caseSensitive, searchEntry.open, searchEntry.query, searchEntry.regex, searchEntry.wholeWord],
+  );
+  const searchResult = useMemo(
+    () => (searchEntry.open && canSearchDiff ? findMatchesInPierreDiff(diffView, searchEntry.diffScope, compiled) : null),
+    [canSearchDiff, compiled, diffView, searchEntry.diffScope, searchEntry.open],
+  );
+  const total = searchResult?.total ?? 0;
+  const scrollerFocusRef = useRef<HTMLElement | null>(null);
+  scrollerFocusRef.current = diffScrollerEl;
+
+  const openSearch = useCallback((sel?: string) => searchStore.getState().openSearch(tab.scopeKey, tab.id, sel), [searchStore, tab.id, tab.scopeKey]);
+  const closeSearch = useCallback(() => {
+    searchStore.getState().closeSearch(tab.scopeKey, tab.id);
+    (diffScrollerEl ?? rootRef.current)?.focus?.({ preventScroll: true });
+  }, [diffScrollerEl, rootRef, searchStore, tab.id, tab.scopeKey]);
+
+  useReaderTabSearchHotkeys({
+    hostRef: rootRef,
+    returnFocusRef: scrollerFocusRef,
+    enabled: visible && canSearchDiff,
+    open: searchEntry.open,
+    onOpen: openSearch,
+    onStep: delta => searchStore.getState().stepMatch(tab.scopeKey, tab.id, delta, total),
+    onToggleOption: opt => searchStore.getState().toggleOption(tab.scopeKey, tab.id, opt),
+    onClose: closeSearch,
+  });
+
+  const scopeLabel = searchEntry.diffScope === "add" ? "+新增" : searchEntry.diffScope === "del" ? "−删除" : "全部";
+  return { searchEntry, compiled, searchResult, total, scopeLabel, closeSearch };
+}
+
 export function DiffDetailView({
   tab,
   visible = true,
+  searchStore = useTabSearchStore,
   hideDetailHeader = false,
   isDesktopClient = false,
   isAndroidContainer = false,
@@ -218,10 +285,24 @@ export function DiffDetailView({
     return countPierreDiffStats(files);
   }, [diffData, files, isBinaryOrUnsupported, isImageDiff]);
 
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const controlsShellRef = useRef<HTMLDivElement | null>(null);
   const controlsBarRef = useRef<HTMLDivElement | null>(null);
   const detailBodyRef = useRef<HTMLElement | null>(null);
   const [diffScrollerEl, setDiffScrollerEl] = useState<HTMLDivElement | null>(null);
+  const canSearchDiff = Boolean(diffData && !isInitialLoading && !isImageDiff && !isBinaryOrUnsupported);
+  const diffSearch = useDiffTabSearchBinding({
+    tab,
+    visible,
+    canSearchDiff,
+    firstFile: files[0] ?? null,
+    rootRef,
+    diffScrollerEl,
+    searchStore,
+  });
+  const isSearching = diffSearch.searchEntry.open && canSearchDiff;
+  const isSearchingRef = useRef(isSearching);
+  isSearchingRef.current = isSearching;
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
   const controlsScrollRef = useRef<ReturnType<typeof createPreviewControlsScrollController> | null>(null);
@@ -259,7 +340,7 @@ export function DiffDetailView({
       shell,
       body,
       controls,
-      isActive: () => visibleRef.current && !shell.closest("[inert]"),
+      isActive: () => visibleRef.current && !isSearchingRef.current && !shell.closest("[inert]"),
     });
     controlsScrollRef.current = ctrl;
     return () => {
@@ -270,14 +351,21 @@ export function DiffDetailView({
 
   useEffect(() => {
     controlsScrollRef.current?.reset();
-  }, [tab.id, visible]);
+  }, [isSearching, tab.id, visible]);
 
   const displayDiffPath = displayWorkspacePath(effectiveFilePath || tab.title);
   const displayDiffBaseName = displayWorkspaceName((effectiveFilePath || tab.title || "").split(/[\\/]/).filter(Boolean).at(-1) || tab.title || "变更");
   const branchLabel = formatGitBranchLabel(diffData?.git ?? tab.changesMeta?.git);
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col" data-reader-view="diff" data-file-path={effectiveFilePath} data-diff-section={section}>
+    <div
+      ref={rootRef}
+      tabIndex={-1}
+      className="flex min-h-0 flex-1 flex-col outline-none"
+      data-reader-view="diff"
+      data-file-path={effectiveFilePath}
+      data-diff-section={section}
+    >
       {/* 第 1 层详情页头（D-Read ③）：粗体文件名 + 路径 + 分支胶囊 + 刷新按钮 */}
       {!hideDetailHeader
         ? renderDiffDetailHeader({
@@ -307,43 +395,65 @@ export function DiffDetailView({
         <div className="session-preview-controls-content min-h-0 overflow-hidden">
           <div
             ref={controlsBarRef}
-            className="session-tools-detail-controls flex min-h-[37px] shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line bg-side/40 px-3 py-1"
+            data-searching={isSearching ? "true" : "false"}
+            className="session-tools-detail-controls flex min-h-[37px] shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line bg-side/40 px-3 py-1 elves-tab-search-morph-host"
           >
-            <div className="flex min-w-0 flex-1 items-center gap-1.5">
-              <Badge variant={section === "staged" ? "success" : section === "untracked" ? "info" : "warning"} size="sm">
-                {formatDiffSectionLabel(section)}
-              </Badge>
-              {tab.repository ? (
-                <Badge variant="neutral" size="sm">
-                  {tab.repository}
+            <div aria-hidden={isSearching ? "true" : undefined} inert={isSearching} className="elves-tab-search-normal-layer">
+              <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                <Badge variant={section === "staged" ? "success" : section === "untracked" ? "info" : "warning"} size="sm">
+                  {formatDiffSectionLabel(section)}
                 </Badge>
-              ) : null}
-              {!isInitialLoading && computedStats ? (
-                <span className="session-tools-diff-stats font-mono text-[0.78571rem] tabular-nums">
-                  <span className="session-tools-additions text-success-text">+{computedStats.additions}</span>
-                  <span className="session-tools-deletions text-danger-text">−{computedStats.deletions}</span>
-                </span>
-              ) : null}
+                {tab.repository ? (
+                  <Badge variant="neutral" size="sm">
+                    {tab.repository}
+                  </Badge>
+                ) : null}
+                {!isInitialLoading && computedStats ? (
+                  <span className="session-tools-diff-stats font-mono text-[0.78571rem] tabular-nums">
+                    <span className="session-tools-additions text-success-text">+{computedStats.additions}</span>
+                    <span className="session-tools-deletions text-danger-text">−{computedStats.deletions}</span>
+                  </span>
+                ) : null}
+              </div>
+
+              {/* 用户要求：标签页打开的文件与变更详情统一去除「复制路径」按钮，变更控制栏右侧仅保留换行按钮（与 v0.1.3 基线一致）。 */}
+              {/* 按 UIP-0335 保留新版可见文案「换行」，按 6072e9be6 恢复（LP-0774）补齐 aria-label / title="切换差异自动换行"。 */}
+              <div className="flex shrink-0 items-center gap-1.5">
+                {!isInitialLoading && !isImageDiff && !isBinaryOrUnsupported ? (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    compact
+                    aria-label="切换差异自动换行"
+                    title="切换差异自动换行"
+                    aria-pressed={tab.wrapLines}
+                    onClick={onToggleWrapLines}
+                    className={cn("h-7 min-h-7 min-w-0 px-2", tab.wrapLines && "border-line-heavy bg-hover text-fg")}
+                  >
+                    换行
+                  </Button>
+                ) : null}
+              </div>
             </div>
 
-            {/* 用户要求：标签页打开的文件与变更详情统一去除「复制路径」按钮，变更控制栏右侧仅保留换行按钮（与 v0.1.3 基线一致）。 */}
-            {/* 按 UIP-0335 保留新版可见文案「换行」，按 6072e9be6 恢复（LP-0774）补齐 aria-label / title="切换差异自动换行"。 */}
-            <div className="flex shrink-0 items-center gap-1.5">
-              {!isInitialLoading && !isImageDiff && !isBinaryOrUnsupported ? (
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  compact
-                  aria-label="切换差异自动换行"
-                  title="切换差异自动换行"
-                  aria-pressed={tab.wrapLines}
-                  onClick={onToggleWrapLines}
-                  className={cn("h-7 min-h-7 min-w-0 px-2", tab.wrapLines && "border-line-heavy bg-hover text-fg")}
-                >
-                  换行
-                </Button>
-              ) : null}
-            </div>
+            {canSearchDiff ? (
+              <TabSearchD1Layer
+                entry={diffSearch.searchEntry}
+                total={diffSearch.total}
+                error={diffSearch.compiled.error}
+                placeholder="搜索当前变更…"
+                scopeAction={{
+                  label: diffSearch.scopeLabel,
+                  title: "点击切换范围：全部 / +新增 / −删除",
+                  active: diffSearch.searchEntry.diffScope !== "all",
+                  onClick: () => searchStore.getState().cycleDiffScope(tab.scopeKey, tab.id),
+                }}
+                onQueryChange={q => searchStore.getState().setQuery(tab.scopeKey, tab.id, q)}
+                onToggleOption={opt => searchStore.getState().toggleOption(tab.scopeKey, tab.id, opt)}
+                onStep={delta => searchStore.getState().stepMatch(tab.scopeKey, tab.id, delta, diffSearch.total)}
+                onClose={diffSearch.closeSearch}
+              />
+            ) : null}
           </div>
         </div>
       </div>
@@ -372,8 +482,8 @@ export function DiffDetailView({
 
       {/* 用户要求：变更详情正文区不保留四周外边距，文本 Diff 平铺贴边；骨架屏、图片对比与空态/错误态各自维护自身内边距。 */}
       {/* 按 6072e9be6 恢复（LP-0774）：旧位置 assets/harness/session-tools/changes-pages.js:134-135，正文容器声明 aria-label="文件差异"。 */}
-      <section ref={detailBodyRef} aria-label="文件差异" className="session-tools-detail flex min-h-0 flex-1 flex-col">
-        <div className="flex min-h-0 flex-1 flex-col">
+      <section ref={detailBodyRef} aria-label="文件差异" className="session-tools-detail relative flex min-h-0 flex-1 flex-col">
+        <div className="relative flex min-h-0 flex-1 flex-col">
           {isInitialLoading ? (
             <DiffDetailSkeleton />
           ) : tab.loadState === "error" && !diffData ? (
@@ -418,19 +528,27 @@ export function DiffDetailView({
               {renderDiffNonTextMetadata(diffData)}
             </StateStage>
           ) : (
-            <VirtualizedDiffView
-              filePath={effectiveFilePath}
-              section={section}
-              repository={tab.repository}
-              sourceThreadId={tab.sourceThreadId}
-              diffText={guardedText?.diffText ?? diffData.diffText}
-              fileDiff={files[0] ?? null}
-              wrapLines={tab.wrapLines}
-              targetLine={tab.line}
-              onQuoteSelection={onQuoteSelection}
-              onScrollerRef={setDiffScrollerEl}
-              className="min-h-0 flex-1"
-            />
+            <>
+              <VirtualizedDiffView
+                filePath={effectiveFilePath}
+                section={section}
+                repository={tab.repository}
+                sourceThreadId={tab.sourceThreadId}
+                diffText={guardedText?.diffText ?? diffData.diffText}
+                fileDiff={files[0] ?? null}
+                wrapLines={tab.wrapLines}
+                targetLine={tab.line}
+                visible={visible}
+                searchOpen={isSearching}
+                searchResult={diffSearch.searchResult}
+                searchActiveIndex={diffSearch.searchEntry.activeIndex}
+                searchRevealSeq={diffSearch.searchEntry.revealSeq}
+                onQuoteSelection={onQuoteSelection}
+                onScrollerRef={setDiffScrollerEl}
+                className="min-h-0 flex-1"
+              />
+              <MatchTickRail visible={visible && isSearching} ticks={diffSearch.searchResult?.ticks ?? []} activeIndex={diffSearch.searchEntry.activeIndex} />
+            </>
           )}
         </div>
       </section>
