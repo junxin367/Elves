@@ -182,9 +182,9 @@ function HooksInventoryBody({
               }
               let control: ReactNode = primaryControl;
               if (row.canUninstall === true && row.id) {
+                // 用户要求（2026-12-23）：已安装受管钩子的「卸载」按钮置于左侧、启停开关置于右侧（仅互换二者顺序，不影响未安装占位的「安装」分支）。
                 control = (
                   <div className="flex items-center gap-2.5">
-                    {primaryControl}
                     <Button
                       variant="secondary"
                       size="sm"
@@ -195,6 +195,7 @@ function HooksInventoryBody({
                     >
                       卸载
                     </Button>
+                    {primaryControl}
                   </div>
                 );
               } else if (row.installed === false && row.canInstall === true && row.id) {

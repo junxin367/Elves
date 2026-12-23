@@ -6939,12 +6939,16 @@ test("OPT-036：HooksSection 受管钩子（elves-antigravity-cmd-timeout）在 
 
     const rowSym = Symbol.for("elves.test.SettingRow");
     const btnSym = Symbol.for("elves.test.Button");
+    const switchSym = Symbol.for("elves.test.Switch");
     const roSym = Symbol.for("elves.test.SettingReadonlyValue");
 
     const row1 = findTreeNodes(tree, n => n.type === rowSym && n.props?.title === hookId)[0];
     assert.ok(row1?.props?.badge, "已安装受管钩子须展示 Elves 受管钩子徽标");
-    const uninstBtn = findTreeNodes(row1.props.control, n => n.type === btnSym && n.props?.["aria-label"] === `卸载受管钩子 ${hookId}`)[0];
-    assert.ok(uninstBtn, "已安装受管钩子须提供卸载按钮");
+    const row1Children = Array.isArray(row1.props.control?.props?.children) ? row1.props.control.props.children.filter(Boolean) : [];
+    assert.equal(row1Children.length, 2, "已安装受管钩子控制区须包含卸载按钮与启停开关两项");
+    const uninstBtn = row1Children[0];
+    assert.ok(uninstBtn?.type === btnSym && uninstBtn.props?.["aria-label"] === `卸载受管钩子 ${hookId}`, "已安装受管钩子的卸载按钮须位于左侧");
+    assert.ok(row1Children[1]?.type === switchSym && row1Children[1].props?.["aria-label"] === hookId, "已安装受管钩子的启停开关须位于卸载按钮右侧");
     uninstBtn.props.onClick();
     await new Promise(resolve => setTimeout(resolve, 10));
     assert.deepEqual(savedPayloads[0], { hook: { id: hookId, action: "uninstall" } });
@@ -6982,8 +6986,16 @@ test("OPT-036：HooksSection 受管钩子（elves-antigravity-cmd-timeout）在 
     tree = expandTree(harness.render(harness.mod.HooksSection, localProps));
     const row3 = findTreeNodes(tree, n => n.type === rowSym && n.props?.title === hookId)[0];
     assert.ok(row3?.props?.badge, "Windows 本机实例同样展示 Elves 受管钩子徽标");
-    const localUninst = findTreeNodes(row3.props.control, n => n.type === btnSym && n.props?.["aria-label"] === `卸载受管钩子 ${hookId}`);
-    assert.equal(localUninst.length, 1, "Windows 本机已安装受管钩子须提供卸载按钮");
+    const row3Children = Array.isArray(row3.props.control?.props?.children) ? row3.props.control.props.children.filter(Boolean) : [];
+    assert.equal(row3Children.length, 2, "Windows 本机已安装受管钩子控制区须包含卸载按钮与启停开关两项");
+    assert.ok(
+      row3Children[0]?.type === btnSym && row3Children[0].props?.["aria-label"] === `卸载受管钩子 ${hookId}`,
+      "Windows 本机已安装受管钩子的卸载按钮须位于左侧",
+    );
+    assert.ok(
+      row3Children[1]?.type === switchSym && row3Children[1].props?.["aria-label"] === hookId,
+      "Windows 本机已安装受管钩子的启停开关须位于卸载按钮右侧",
+    );
     assert.equal(findTreeNodes(row3.props.control, n => n.type === roSym).length, 0, "Windows 本机可写实例不再锁定为只读豁免态");
   } finally {
     harness.unmount();
