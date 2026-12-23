@@ -84,6 +84,8 @@ export interface TooltipProps {
   side?: BaseTooltip.Positioner.Props["side"];
   align?: BaseTooltip.Positioner.Props["align"];
   sideOffset?: number;
+  /** 强制以触发元素自身为锚点定位（忽略侧边/关联会话的鼠标悬停点定位），避免气泡遮挡按钮本体 */
+  anchorToTrigger?: boolean;
   /** 是否允许指针移入浮层保持可见（默认 false，按 v0.1.3 基线 UIP-0288 保持 pointer-events: none，interactive/pinned 时自动允许交互） */
   hoverable?: boolean;
   /** 点击固定弹窗的无障碍名称（如 "Token 统计"） */
@@ -390,6 +392,7 @@ export function Tooltip({
   side = "top",
   align,
   sideOffset = 6,
+  anchorToTrigger = false,
   hoverable = false,
   ariaLabel,
   disabled = false,
@@ -462,7 +465,7 @@ export function Tooltip({
   }, [pinId, pinned]);
 
   const sideVirtualAnchor = useMemo(() => {
-    if (!sideHoverPoint || pinned) return undefined;
+    if (anchorToTrigger || !sideHoverPoint || pinned) return undefined;
     const { x, y } = sideHoverPoint;
     return {
       getBoundingClientRect: () => ({
@@ -477,7 +480,7 @@ export function Tooltip({
         toJSON: () => ({}),
       }),
     };
-  }, [pinned, sideHoverPoint]);
+  }, [anchorToTrigger, pinned, sideHoverPoint]);
 
   const assignTooltipTriggerRef = useCallback((node: HTMLElement | null) => {
     triggerRef.current = node;
@@ -538,7 +541,9 @@ export function Tooltip({
 
   const rawElement = isValidElement(children) ? (children as ReactElement<Record<string, unknown>>) : undefined;
   const handleTriggerPointerEnter = (event: ReactPointerEvent<HTMLElement>) => {
-    if (!pinnedRef.current) {
+    if (anchorToTrigger) {
+      setSideHoverPoint(null);
+    } else if (!pinnedRef.current) {
       setSideHoverPoint(resolveSideTooltipPoint(event, event.currentTarget));
     }
     const existing = rawElement?.props?.onPointerEnter as ((e: ReactPointerEvent<HTMLElement>) => void) | undefined;
@@ -546,7 +551,7 @@ export function Tooltip({
   };
   const handleTriggerPointerMove = (event: ReactPointerEvent<HTMLElement>) => {
     // 300ms 等待期间采用最后悬停点；弹出后保留原位置避免小幅移动引起气泡抖动。
-    if (!pinnedRef.current && !hoverOpenRef.current) {
+    if (!anchorToTrigger && !pinnedRef.current && !hoverOpenRef.current) {
       const pt = resolveSideTooltipPoint(event, event.currentTarget);
       if (pt) setSideHoverPoint(pt);
     }

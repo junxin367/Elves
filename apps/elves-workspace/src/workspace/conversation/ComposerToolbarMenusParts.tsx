@@ -82,10 +82,13 @@ export function ComposerHoverTooltip({
   const popupMergedClassName = cn(typeof content === "string" && content.includes("\n") && "whitespace-pre-line", popupClassName);
 
   return (
+    // 用户要求（2026-12-23）：hover 模型选择菜单按钮等输入区控件时，气泡必须固定在按钮上方 6px，
+    // 不得在侧边/关联会话中按鼠标悬停点定位而遮挡按钮本体。
     <Tooltip
       content={content}
       delay={HOVER_POPUP_DELAY_MS}
       side="top"
+      anchorToTrigger
       disabled={disabled || !content}
       className={popupMergedClassName || undefined}
       onOpenChange={nextOpen => {

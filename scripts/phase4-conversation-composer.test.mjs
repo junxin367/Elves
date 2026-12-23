@@ -9483,6 +9483,17 @@ test("[LP-0835] 编辑区与底栏提示统一接入主题化 300ms Tooltip 并�
     /content\.includes\("\\n"\)\s*&&\s*"whitespace-pre-line"/,
     "ComposerHoverTooltip 针对含换行符的多行文案必须自动透传 whitespace-pre-line",
   );
+  assert.match(
+    toolbarPartsSrc,
+    /<Tooltip[\s\S]*?side="top"[\s\S]*?anchorToTrigger\b/,
+    "ComposerHoverTooltip 必须启用 anchorToTrigger，确保模型选择按钮等输入区气泡在侧边/关联会话下仍固定在按钮上方",
+  );
+  const tooltipPrimSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/Tooltip.tsx"), "utf8");
+  assert.match(
+    tooltipPrimSrc,
+    /if\s*\(anchorToTrigger\s*\|\|\s*!sideHoverPoint\s*\|\|\s*pinned\)\s*return undefined;/,
+    "Tooltip 启用 anchorToTrigger 时不得回退使用侧边会话鼠标指针虚拟锚点",
+  );
   const rootAuxMod = await server.ssrLoadModule("/src/workspace/useWorkspaceRootAux.ts");
   const nowRefMs = Date.UTC(2026, 11, 21, 9, 58, 0);
   const resetRefMs = Date.UTC(2026, 11, 22, 1, 0, 0);
