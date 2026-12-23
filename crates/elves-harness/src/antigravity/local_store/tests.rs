@@ -3893,3 +3893,49 @@ fn agy_014_wsl_summary_children_script_and_parser_cover_over_64_and_guardrails()
 
     assert!(parse_wsl_summary_children_output(b"{not-json", 2048, 16).is_none());
 }
+
+#[test]
+fn extract_native_external_media_decodes_file_uri_and_blocks_traversal() {
+    let native_id = "11111111-2222-4333-8444-555555555555";
+    let entry = json!({
+        "media": [
+            {
+                "mime_type": "image/png",
+                "uri": format!("file:///C:/Users/demo/.gemini/antigravity-cli/brain/{native_id}/.user_uploaded/%E6%88%AA%E5%9B%BE%201.png")
+            },
+            {
+                "mime_type": "image/png",
+                "uri": format!("FILE:///tmp/brain/{native_id}/.user_uploaded/%2e%2e%2fsecret.png")
+            },
+            {
+                "mime_type": "image/png",
+                "uri": format!("file:///tmp/brain/{native_id}/.user_uploaded/%2e%2e")
+            },
+            {
+                "mime_type": "image/png",
+                "uri": format!("file:///tmp/brain/{native_id}/.user_uploaded/bad%00.png")
+            },
+            {
+                "mime_type": "image/png",
+                "uri": format!("file:///tmp/brain/{native_id}/.user_uploaded/bad%ZZ.png")
+            },
+            {
+                "mime_type": "image/png",
+                "uri": format!("file:///tmp/brain/{native_id}/.user_uploaded/%FF%FE.png")
+            },
+            {
+                "mime_type": "image/png",
+                "uri": format!("/tmp/brain/{native_id}/.user_uploaded/100%done.png")
+            }
+        ]
+    });
+    let extracted = extract_native_external_media(&entry, native_id);
+    let names: Vec<&str> = extracted
+        .iter()
+        .map(|item| item["fileName"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        names,
+        vec!["截图 1.png", "", "", "", "", "", "100%done.png"]
+    );
+}

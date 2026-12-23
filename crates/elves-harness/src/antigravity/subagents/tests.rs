@@ -1493,6 +1493,11 @@ fn active_turn_skips_unaccepted_sibling_and_parent_failure_preserves_accepted_sp
         requested_model: String::new(),
         prompt_raw: serde_json::to_string(prompt).unwrap(),
         turn_user_texts: vec!["检查并行子代理".to_owned()],
+        turn_user_fingerprints: vec![
+            local_store::TurnInputIdentity::new("检查并行子代理", 0)
+                .unwrap()
+                .fingerprint,
+        ],
         turn_started_at_ms: 1_796_182_000_000,
         completed_at_ms: Some(1_796_182_001_000),
         display_status: "active".to_owned(),
@@ -1667,6 +1672,11 @@ fn prompt_matching_handles_crlf_too_short_literal_marker_and_time_conflict() {
         requested_model: String::new(),
         prompt_raw: crlf_truncated,
         turn_user_texts: vec!["核对边界".to_owned()],
+        turn_user_fingerprints: vec![
+            local_store::TurnInputIdentity::new("核对边界", 0)
+                .unwrap()
+                .fingerprint,
+        ],
         turn_started_at_ms: 1_700_000_000_000,
         completed_at_ms: Some(1_700_000_001_000),
         display_status: "completed".to_owned(),
@@ -3041,4 +3051,150 @@ fn agy_014_dag_shared_descendant_relaxes_depth_parent_and_bfs_order() {
         .find(|e| e.rec.native_id == y)
         .expect("经松弛补展开后必须包含合法深度 2 的 Y");
     assert_eq!(y_entry.parent_thread_id, child_id(&parent_tid, &x).unwrap());
+}
+
+#[test]
+fn bind_managed_turn_subagents_matches_pure_media_and_side_first_turn_by_fingerprint_in_round_one()
+{
+    let parent_native = "11111111-1111-4111-8111-111111111120";
+    let wrong_media_child = "22222222-2222-4222-8222-222222222220";
+    let exact_media_child = "33333333-3333-4333-8333-333333333330";
+    let wrong_side_child = "44444444-4444-4444-8444-444444444440";
+    let exact_side_child = "55555555-5555-4555-8555-555555555550";
+    let prompt = "分析附件并汇总结论";
+    let base_ms = 1_796_200_000_000u64;
+
+    let media_fp_1 = local_store::TurnInputIdentity::new("", 1)
+        .unwrap()
+        .fingerprint;
+    let media_fp_2 = local_store::TurnInputIdentity::new("", 2)
+        .unwrap()
+        .fingerprint;
+    let side_blocks = crate::antigravity::sides::prepend_side_boundary_to_blocks(
+        &[json!({ "type": "text", "text": "先看侧边首轮" })],
+        Some(parent_native),
+    );
+    let side_raw = side_blocks[0]["text"].as_str().unwrap().to_owned();
+    let side_entry = json!({
+        "type": "USER_INPUT",
+        "source": "USER_EXPLICIT",
+        "content": side_raw,
+    });
+    let side_fp = match local_store::classify_native_user_entry(&side_entry) {
+        local_store::NativeUserClassification::TurnInput { identity, .. } => identity.fingerprint,
+        other => panic!("unexpected classification: {other:?}"),
+    };
+    let other_fp = local_store::TurnInputIdentity::new("别的文本轮次", 0)
+        .unwrap()
+        .fingerprint;
+
+    let make_cand = |nid: &str, name: &str, texts: Vec<String>, fps: Vec<String>, start: u64| {
+        SubagentSpawnCandidate {
+            native_id: nid.to_owned(),
+            display_name: name.to_owned(),
+            role: name.to_owned(),
+            type_name: "research".to_owned(),
+            requested_model: String::new(),
+            prompt_raw: serde_json::to_string(prompt).unwrap(),
+            turn_user_texts: texts,
+            turn_user_fingerprints: fps,
+            turn_started_at_ms: start,
+            completed_at_ms: Some(start + 500),
+            display_status: "completed".to_owned(),
+        }
+    };
+    let candidates = vec![
+        make_cand(
+            wrong_media_child,
+            "Media Helper",
+            Vec::new(),
+            vec![media_fp_2],
+            base_ms + 500,
+        ),
+        make_cand(
+            exact_media_child,
+            "Media Helper",
+            Vec::new(),
+            vec![media_fp_1],
+            base_ms + 5_000,
+        ),
+        make_cand(
+            wrong_side_child,
+            "Side Helper",
+            vec!["别的文本轮次".to_owned()],
+            vec![other_fp],
+            base_ms + 10_500,
+        ),
+        make_cand(
+            exact_side_child,
+            "Side Helper",
+            Vec::new(),
+            vec![side_fp],
+            base_ms + 15_000,
+        ),
+    ];
+
+    let mut media_card = collab_spawn_card(
+        "agy-tool-media",
+        "Media Helper",
+        "active",
+        Some("completed"),
+        None,
+        "Media Helper",
+        None,
+        prompt,
+    );
+    media_card["_agySpawnCompletedAtMs"] = json!(base_ms + 1_000);
+    let mut side_card = collab_spawn_card(
+        "agy-tool-side",
+        "Side Helper",
+        "active",
+        Some("completed"),
+        None,
+        "Side Helper",
+        None,
+        prompt,
+    );
+    side_card["_agySpawnCompletedAtMs"] = json!(base_ms + 11_000);
+
+    let mut turns = vec![
+        make_turn(
+            "agy-turn-media",
+            Some("completed"),
+            Some(base_ms),
+            vec![
+                json!({
+                    "id": "u-media",
+                    "type": "userMessage",
+                    "content": [{
+                        "type": "mention",
+                        "kind": "file",
+                        "name": "截图 1.png",
+                        "path": "",
+                        "externalAcpMedia": true
+                    }]
+                }),
+                media_card,
+            ],
+        ),
+        make_turn(
+            "agy-turn-side",
+            Some("completed"),
+            Some(base_ms + 10_000),
+            vec![user_msg_item("u-side", "先看侧边首轮", None), side_card],
+        ),
+    ];
+
+    let bound = bind_managed_turn_subagents(parent_native, &mut turns, &candidates, None);
+    assert_eq!(bound.len(), 2);
+    assert_eq!(
+        ItemRef::new(&turns[0]["items"][1]).agy_subagent_native_id(),
+        Some(exact_media_child),
+        "第一轮须按纯媒体复合指纹匹配 1 附件候选，而非时间更近的 2 附件候选"
+    );
+    assert_eq!(
+        ItemRef::new(&turns[1]["items"][1]).agy_subagent_native_id(),
+        Some(exact_side_child),
+        "第一轮须按剥离侧边边界后的指纹精准对齐侧边首轮候选"
+    );
 }

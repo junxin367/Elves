@@ -133,7 +133,12 @@ pub(crate) fn request_ttl(request: &Value) -> Option<Option<u64>> {
 }
 
 fn model_default(protocol: &str, model: &str) -> Option<u64> {
-    let model = model.trim().to_ascii_lowercase().replace([' ', '_'], "-");
+    let normalized = model.trim().to_ascii_lowercase().replace([' ', '_'], "-");
+    let model = normalized
+        .rsplit('/')
+        .next()
+        .filter(|slug| !slug.is_empty())
+        .unwrap_or(normalized.as_str());
     if model.starts_with("claude-") {
         // CLI 的订阅 1h 分支受配置、模型和超额用量影响；无原生明细时只采用 Claude 的默认 5m，不能凭登录方式推断 1h。
         return Some(5 * MINUTE);
@@ -516,6 +521,7 @@ mod tests {
         }
         for model in [
             "gemini-helium",
+            "google/gemini-helium",
             "gemini-helium-xhigh",
             "gemini-helium-tiered-high",
         ] {

@@ -146,7 +146,7 @@ fn encode_relative_uri_path(relative: &str) -> String {
         .join("/")
 }
 
-fn decode_percent_segment(raw: &str) -> Option<String> {
+pub(crate) fn decode_percent_segment(raw: &str) -> Option<String> {
     if raw.is_empty() {
         return None;
     }

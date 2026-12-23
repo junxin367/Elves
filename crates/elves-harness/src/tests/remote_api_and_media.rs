@@ -1485,3 +1485,44 @@ fn image_registry_evict_for_insert_respects_count_and_inline_byte_limits() {
     assert!(!reg.images.contains_key(&inline_id));
     assert_eq!(reg.inline_bytes, 0);
 }
+
+#[test]
+fn attach_item_files_is_idempotent_for_repeated_external_media_projection() {
+    let dir = tempfile::tempdir().unwrap();
+    let controller = HarnessController::new(dir.path().to_owned()).unwrap();
+    let mut item = json!({
+        "id": "u-ext-media-idempotent",
+        "type": "userMessage",
+        "content": [
+            {
+                "type": "mention",
+                "kind": "file",
+                "name": "截图 1.png",
+                "path": "",
+                "externalAcpMedia": true,
+                "mime": "image/png"
+            },
+            {
+                "type": "mention",
+                "kind": "file",
+                "name": "voice.wav",
+                "path": "",
+                "externalAcpMedia": true,
+                "mime": "audio/wav"
+            }
+        ]
+    });
+    controller.attach_item_files(&mut item);
+    controller.attach_item_files(&mut item);
+    let chips = item["fileAttachments"].as_array().unwrap();
+    assert_eq!(
+        chips.len(),
+        2,
+        "重复调用 attach_item_files 不得让外部媒体胶囊翻倍"
+    );
+    assert_eq!(chips[0]["name"], "截图 1.png");
+    assert_eq!(chips[0]["path"], "");
+    assert_eq!(chips[0]["mime"], "image/png");
+    assert_eq!(chips[1]["name"], "voice.wav");
+    assert_eq!(chips[1]["mime"], "audio/wav");
+}

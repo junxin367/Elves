@@ -2665,17 +2665,29 @@ test("[LP-0216] 正文悬停无障碍说明与原生 title 边界（搬自 16-ws
   assertNotMatches(editorHtml, /class="[^"]*message-editor-cancel[^"]*"[^>]*title="/, "行内编辑器取消按钮不得设置原生 title");
   assertNotMatches(editorHtml, /class="[^"]*message-editor-send[^"]*"[^>]*title="/, "行内编辑器发送按钮不得设置原生 title");
 
+  const extMediaCapsules = layersMod.collectUserFileCapsules({
+    id: "u-ext-media-1",
+    role: "user",
+    attachments: [{ kind: "file", name: "voice.wav", path: "" }],
+  });
+  assert.deepEqual(
+    extMediaCapsules,
+    [{ key: "external:0\u0000voice.wav", path: "", name: "voice.wav", isDir: false }],
+    "无本地路径外部媒体附件须保留空 path 与唯一索引键",
+  );
   const fileStripHtml = renderToStaticMarkup(
     React.createElement(layersMod.UserFileAttachmentsStrip, {
-      files: [
-        { key: "f1", path: "README.md", name: "README.md", isDir: false },
-        { key: "d1", path: "docs", name: "docs", isDir: true },
-      ],
+      files: [{ key: "f1", path: "README.md", name: "README.md", isDir: false }, { key: "d1", path: "docs", name: "docs", isDir: true }, ...extMediaCapsules],
+      onOpenFileLink: () => {},
     }),
   );
   assertNotMatches(fileStripHtml, /\stitle="/, "正文文件/文件夹胶囊不得设置重复原生 title");
-  assertMatches(fileStripHtml, /aria-label="文件：README\.md"/);
-  assertMatches(fileStripHtml, /aria-label="文件夹：docs"/);
+  assertMatches(fileStripHtml, /<button[^>]*data-file-path="README\.md"[^>]*aria-label="文件：README\.md"/);
+  assertMatches(fileStripHtml, /<span[^>]*data-role="user-file-capsule"[^>]*aria-label="文件夹：docs"/);
+  const extMediaMatch = fileStripHtml.match(/<span[^>]*data-role="user-file-capsule"[^>]*aria-label="文件：voice\.wav"[^>]*>[\s\S]*?<\/span>/);
+  assert.ok(extMediaMatch, "无路径外部媒体胶囊即使传入 onOpenFileLink 也必须渲染为只读 span 而非 button");
+  assertNotMatches(extMediaMatch[0], /data-file-path=/, "无路径外部媒体胶囊不得伪造 data-file-path");
+  assertMatches(extMediaMatch[0], /data-file-icon="audio"/, "无路径外部媒体胶囊须按文件名扩展名保留 audio 图标");
 });
 
 test("[LP-0412] 消息操作栏统一走 describeMessageObject / messageActionState（空文本/流式/系统角色禁复制 + AGY 分支禁用原因 + 消除手写双份实现）", async () => {

@@ -263,6 +263,7 @@ pub(crate) struct SubagentSpawnCandidate {
     pub requested_model: String,
     pub prompt_raw: String,
     pub turn_user_texts: Vec<String>,
+    pub turn_user_fingerprints: Vec<String>,
     pub turn_started_at_ms: u64,
     pub completed_at_ms: Option<u64>,
     pub display_status: String,
@@ -299,6 +300,7 @@ pub(crate) struct SubagentObserver {
     records: BTreeMap<String, DiscoveredSubagent>,
     item_to_child: Vec<(String, String)>,
     current_user_text: String,
+    current_user_fingerprint: String,
     current_turn_started_at_ms: u64,
     spawns: Vec<SubagentSpawnCandidate>,
 }
@@ -358,6 +360,7 @@ impl SubagentObserver {
                 local_store::classify_native_user_entry(row)
             {
                 self.current_user_text = identity.text;
+                self.current_user_fingerprint = identity.fingerprint;
                 self.current_turn_started_at_ms = ts_ms;
                 self.batch = None;
             }
@@ -524,6 +527,12 @@ impl SubagentObserver {
                                         } else {
                                             vec![self.current_user_text.clone()]
                                         };
+                                        let turn_user_fingerprints =
+                                            if self.current_user_fingerprint.is_empty() {
+                                                Vec::new()
+                                            } else {
+                                                vec![self.current_user_fingerprint.clone()]
+                                            };
                                         self.spawns.push(SubagentSpawnCandidate {
                                             native_id: child_native.clone(),
                                             display_name: name.clone(),
@@ -532,6 +541,7 @@ impl SubagentObserver {
                                             requested_model: requested_model.clone(),
                                             prompt_raw: prompt_raw.clone(),
                                             turn_user_texts,
+                                            turn_user_fingerprints,
                                             turn_started_at_ms: self.current_turn_started_at_ms,
                                             completed_at_ms,
                                             display_status: effective_display_status.to_owned(),
@@ -1059,6 +1069,24 @@ fn turn_user_texts(turn: &Value) -> Vec<String> {
     texts
 }
 
+fn turn_user_fingerprints(turn: &Value) -> Vec<String> {
+    let mut fps = Vec::new();
+    if let Some(fp) = local_store::parsed_turn_input_fingerprint(turn) {
+        fps.push(fp);
+    }
+    for item in turn["items"].as_array().into_iter().flatten() {
+        if item["type"] != "userMessage" {
+            continue;
+        }
+        for identity in local_store::candidate_identities_for_user_item(item) {
+            if !fps.contains(&identity.fingerprint) {
+                fps.push(identity.fingerprint);
+            }
+        }
+    }
+    fps
+}
+
 fn turn_started_ms(turn: &Value) -> u64 {
     turn["items"]
         .as_array()
@@ -1184,6 +1212,7 @@ pub(crate) fn candidates_from_parsed_turns(
     let mut out = Vec::new();
     for turn in parsed_turns {
         let texts = turn_user_texts(turn);
+        let fingerprints = turn_user_fingerprints(turn);
         let started_ms = turn_started_ms(turn);
         for item in turn["items"].as_array().into_iter().flatten() {
             if item["type"] != "collabAgentToolCall" || item["source"] != "antigravity" {
@@ -1230,6 +1259,7 @@ pub(crate) fn candidates_from_parsed_turns(
                 requested_model,
                 prompt_raw,
                 turn_user_texts: texts.clone(),
+                turn_user_fingerprints: fingerprints.clone(),
                 turn_started_at_ms: started_ms,
                 completed_at_ms: item["completedAtMs"].as_u64(),
                 display_status,
@@ -1248,6 +1278,7 @@ struct SubagentCardMeta {
     requested_model: String,
     prompt: String,
     user_texts: Vec<String>,
+    user_fingerprints: Vec<String>,
     turn_started_at_ms: u64,
     item_spawn_completed_at_ms: u64,
 }
@@ -1370,6 +1401,7 @@ pub(crate) fn bind_managed_turn_subagents<T: crate::turn_cache::TurnMut>(
         }
         let is_active_turn = active_turn_id.is_some_and(|aid| turn["id"].as_str() == Some(aid));
         let user_texts = turn_user_texts(turn);
+        let user_fingerprints = turn_user_fingerprints(turn);
         let turn_started_at_ms = turn_started_ms(turn);
         for (item_idx, item) in turn["items"].as_array().into_iter().flatten().enumerate() {
             if !is_unbound_managed_subagent_card(item) {
@@ -1416,6 +1448,7 @@ pub(crate) fn bind_managed_turn_subagents<T: crate::turn_cache::TurnMut>(
                 requested_model,
                 prompt,
                 user_texts: user_texts.clone(),
+                user_fingerprints: user_fingerprints.clone(),
                 turn_started_at_ms,
                 item_spawn_completed_at_ms,
             });
@@ -1426,12 +1459,19 @@ pub(crate) fn bind_managed_turn_subagents<T: crate::turn_cache::TurnMut>(
     }
 
     let turn_text_matches = |card: &SubagentCardMeta, cand: &SubagentSpawnCandidate| -> bool {
-        !card.user_texts.is_empty()
-            && !cand.turn_user_texts.is_empty()
+        let fp_matches = !card.user_fingerprints.is_empty()
+            && !cand.turn_user_fingerprints.is_empty()
             && card
-                .user_texts
+                .user_fingerprints
                 .iter()
-                .any(|u| cand.turn_user_texts.iter().any(|cu| cu == u))
+                .any(|fp| cand.turn_user_fingerprints.iter().any(|cfp| cfp == fp));
+        fp_matches
+            || (!card.user_texts.is_empty()
+                && !cand.turn_user_texts.is_empty()
+                && card
+                    .user_texts
+                    .iter()
+                    .any(|u| cand.turn_user_texts.iter().any(|cu| cu == u)))
     };
 
     let mut assigned: Vec<Option<usize>> = vec![None; unbound.len()];

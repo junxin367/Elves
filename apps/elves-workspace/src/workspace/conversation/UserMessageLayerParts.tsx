@@ -342,7 +342,7 @@ export function collectUserFileCapsules(item: ExtendedTranscriptItem, explicitTh
 
   const seen = new Set<string>();
   const result: UserFileCapsuleEntry[] = [];
-  for (const entry of rawCandidates) {
+  for (const [idx, entry] of rawCandidates.entries()) {
     if (!entry.isUploadAttachment) {
       // 用户拍板 OPT-011（items.js:54,112,116）：工作区原位整文件/目录引用与正文行内 `@path` 芯片不在文件胶囊层重复渲染（上传暂存附件不受影响）
       if (quotedRefs.length > 0 && quotesModelRuntime.isMentionOwnedByWorkspaceQuotes?.(entry.path, quotedRefs, threadCwd)) {
@@ -352,7 +352,7 @@ export function collectUserFileCapsules(item: ExtendedTranscriptItem, explicitTh
         continue;
       }
     }
-    const dedupKey = `${entry.path}\u0000${entry.name}`;
+    const dedupKey = entry.path ? `${entry.path}\u0000${entry.name}` : `external:${idx}\u0000${entry.name}`;
     if (seen.has(dedupKey)) continue;
     seen.add(dedupKey);
     result.push({ key: dedupKey, path: entry.path, name: entry.name, isDir: entry.isDir });

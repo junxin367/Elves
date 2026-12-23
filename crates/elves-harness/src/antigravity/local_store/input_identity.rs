@@ -153,17 +153,31 @@ pub(crate) fn extract_native_external_media(entry: &Value, native_id: &str) -> V
         .flatten()
         .map(|item| {
             let mime = item["mime_type"].as_str().unwrap_or("").trim();
-            let uri = item["uri"].as_str().unwrap_or("").replace('\\', "/");
+            let raw_uri = item["uri"].as_str().unwrap_or("").trim();
+            let is_file_uri = raw_uri
+                .get(..7)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"));
+            let uri = raw_uri.replace('\\', "/");
             let file_name = uri
                 .split_once(&marker)
-                .map(|(_, rest)| rest.trim())
+                .and_then(|(_, rest)| {
+                    let trimmed = rest.trim();
+                    if is_file_uri {
+                        // `file://` URI 中上传文件名可能是 UTF-8 百分号编码（如中文与 `%20` 空格），
+                        // 复用严格解码器还原后再校验路径边界，避免胶囊显示 `%E5...` 及 `/rewind` 查盘误报 409。
+                        crate::workspace::html_preview::decode_percent_segment(trimmed)
+                    } else {
+                        Some(trimmed.to_owned())
+                    }
+                })
                 .filter(|rest| {
                     !rest.is_empty()
                         && !rest.contains('/')
                         && !rest.contains('\\')
-                        && !matches!(*rest, "." | "..")
+                        && !rest.contains('\0')
+                        && !matches!(rest.as_str(), "." | "..")
                 })
-                .unwrap_or("");
+                .unwrap_or_default();
             json!({
                 "mimeType": mime,
                 "fileName": file_name,
