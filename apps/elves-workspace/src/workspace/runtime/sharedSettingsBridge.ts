@@ -312,12 +312,8 @@ export function createSharedSettingsController(options: CreateSharedSettingsCont
       stored: structuredClone(rawStored),
     };
     if (changed) {
-      void synchronizeNativeNotifications(scope).catch(error => {
-        if (state.scope === scope) {
-          const msg = error instanceof Error ? error.message : String(error);
-          options.onNotice?.(`共享通知设置未能应用到当前设备：${msg}`, true);
-        }
-      });
+      // 用户要求：后台自动同步共享通知设置失败时静默处理，不弹强提示。
+      void synchronizeNativeNotifications(scope).catch(() => {});
     }
     if (changed || nativeChanged || recovered) {
       emit({
@@ -454,12 +450,8 @@ export function createSharedSettingsController(options: CreateSharedSettingsCont
         notificationsReady = true;
         state = { ...state, notificationsReady: true };
         emit();
-        void synchronizeNativeNotifications(scope).catch(error => {
-          if (state.scope === scope) {
-            const msg = error instanceof Error ? error.message : String(error);
-            options.onNotice?.(`共享通知设置未能应用：${msg}`, true);
-          }
-        });
+        // 用户要求：冷启动后台同步共享通知设置失败时静默处理，不弹强提示。
+        void synchronizeNativeNotifications(scope).catch(() => {});
       }
       return;
     }
@@ -482,24 +474,18 @@ export function createSharedSettingsController(options: CreateSharedSettingsCont
       try {
         const legacy = await readAndroidNotifications();
         if (legacy?.supported && legacy.settings) patch.notifications = { ...legacy.settings };
-      } catch (error) {
+      } catch {
+        // 用户要求：后台读取旧设备通知设置迁移失败时静默保留 migrationOk=false 待下次启动重试，不弹强提示。
         migrationOk = false;
-        if (state.scope === scope) {
-          const msg = error instanceof Error ? error.message : String(error);
-          options.onNotice?.(`无法迁移当前设备的通知设置：${msg}`, true);
-        }
       }
     }
     if (state.scope !== scope) return;
     if (Object.keys(patch).length > 0 && !options.isReadOnly()) {
       try {
         await enqueueSave(patch, { initialize: true });
-      } catch (error) {
+      } catch {
+        // 用户要求：后台旧设置初始化迁移失败时静默保留 migrationOk=false 待下次启动重试，不弹强提示。
         migrationOk = false;
-        if (state.scope === scope) {
-          const msg = error instanceof Error ? error.message : String(error);
-          options.onNotice?.(`旧设置迁移未完成：${msg}`, true);
-        }
       }
     }
     // await saveSharedSettings 期间可能发生登出或切号，必须重检当前会话作用域后再写迁移完成标记。（LP-0003 按 6072e9be6 恢复）
@@ -514,12 +500,8 @@ export function createSharedSettingsController(options: CreateSharedSettingsCont
       notificationsReady = true;
       state = { ...state, notificationsReady: true };
       emit();
-      void synchronizeNativeNotifications(scope).catch(error => {
-        if (state.scope === scope) {
-          const msg = error instanceof Error ? error.message : String(error);
-          options.onNotice?.(`共享通知设置未能应用：${msg}`, true);
-        }
-      });
+      // 用户要求：旧设置迁移完成后后台同步共享通知设置失败时静默处理，不弹强提示。
+      void synchronizeNativeNotifications(scope).catch(() => {});
     }
   };
 

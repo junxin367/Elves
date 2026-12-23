@@ -9466,7 +9466,7 @@ test("[LP-0722] 共享设置快照严格校验、Android 通知迁移与原生�
   assert.equal(nativeApplied[0].enabled, false);
   assert.deepEqual(androidNotices, []);
 
-  // Android 读取通知迁移失败提示「无法迁移当前设备的通知设置：」且不写完成标记
+  // Android 读取通知迁移失败静默处理且不写完成标记，待下次启动重试
   const failDisk = makeRuntimeP1Storage();
   const failNotices = [];
   const failCtrl = sharedMod.createSharedSettingsController({
@@ -9486,10 +9486,7 @@ test("[LP-0722] 共享设置快照严格校验、Android 通知迁移与原生�
   });
   failCtrl.applySessionSnapshot({ scope: "s-and-fail", snapshot: makeValidSharedSnapshot(), supported: true });
   await new Promise(r => setTimeout(r, 20));
-  assert.ok(
-    failNotices.some(n => n.isError && n.message.includes("无法迁移当前设备的通知设置：桥超时")),
-    "迁移读取失败必须提示无法迁移当前设备的通知设置",
-  );
+  assert.deepEqual(failNotices, [], "后台迁移读取失败须静默处理，不弹强提示");
   assert.equal(failDisk.getItem("elves-legacy-settings-migrated:s-and-fail"), null, "迁移失败不得写入迁移完成标记");
 
   // 4) settings/changed instanceRevision 连续性：连续事件保留 modelCatalogChanged/skillCatalogChanged=false；跳号退回全量刷新

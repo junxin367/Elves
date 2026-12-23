@@ -1546,33 +1546,38 @@ test("LP-0682: refreshRelatedSnapshot 双能力关闭短路、主会话/授权/�
   assert.equal(notices.at(-1)?.msg, "请先选择主会话");
   assert.equal(reqCount, 0);
 
-  // 3) 响应 threadId 不匹配或数组类型非法 -> 拒绝并报「关联会话返回内容无效」
+  // 3) 响应 threadId 不匹配或数组类型非法 -> 拒绝并拒写缓存，仅返回 loadErrorMessage，不弹全局错误 Toast
+  const noticesBeforeValidation = notices.length;
   nextResponse = { threadId: "wrong-parent", subagents: [], sideThreads: [] };
-  await ctrl.refreshRelatedSnapshot("main-1", { quiet: false, force: true });
-  assert.equal(notices.at(-1)?.msg, "关联会话返回内容无效");
+  const wrongParentSnap = await ctrl.refreshRelatedSnapshot("main-1", { quiet: false, force: true });
+  assert.equal(wrongParentSnap?.loadErrorMessage, "相关会话读取失败，请重新打开菜单");
   assert.equal(ctrl.getCachedRelatedSnapshot("main-1"), null);
 
   nextResponse = { threadId: "main-1", subagents: null, sideThreads: [] };
-  await ctrl.refreshRelatedSnapshot("main-1", { quiet: false, force: true });
-  assert.equal(notices.at(-1)?.msg, "关联会话返回内容无效");
+  const badSubagentsSnap = await ctrl.refreshRelatedSnapshot("main-1", { quiet: false, force: true });
+  assert.equal(badSubagentsSnap?.loadErrorMessage, "相关会话读取失败，请重新打开菜单");
+  assert.equal(ctrl.getCachedRelatedSnapshot("main-1"), null);
 
-  // 4) 完整性字段类型非法 -> 拒绝并报「侧边会话完整性字段无效」
+  // 4) 完整性字段类型非法 -> 拒绝并拒写缓存，不弹全局错误 Toast
   nextResponse = { threadId: "main-1", subagents: [], sideThreads: [], sideThreadsComplete: "yes" };
-  await ctrl.refreshRelatedSnapshot("main-1", { quiet: false, force: true });
-  assert.equal(notices.at(-1)?.msg, "侧边会话完整性字段无效");
+  const badCompleteSnap = await ctrl.refreshRelatedSnapshot("main-1", { quiet: false, force: true });
+  assert.equal(badCompleteSnap?.loadErrorMessage, "相关会话读取失败，请重新打开菜单");
+  assert.equal(ctrl.getCachedRelatedSnapshot("main-1"), null);
 
   nextResponse = { threadId: "main-1", subagents: [], sideThreads: [], sideThreadsError: 123 };
-  await ctrl.refreshRelatedSnapshot("main-1", { quiet: false, force: true });
-  assert.equal(notices.at(-1)?.msg, "侧边会话完整性字段无效");
+  const badErrorSnap = await ctrl.refreshRelatedSnapshot("main-1", { quiet: false, force: true });
+  assert.equal(badErrorSnap?.loadErrorMessage, "相关会话读取失败，请重新打开菜单");
+  assert.equal(ctrl.getCachedRelatedSnapshot("main-1"), null);
 
-  // 5) 请求前后授权 scope 变化 -> 拒绝并报「当前授权已变化」
+  // 5) 请求前后授权 scope 变化 -> 拒绝并拒写缓存，不弹全局错误 Toast
   holdNext = true;
   const authRace = ctrl.refreshRelatedSnapshot("main-1", { quiet: false, force: true });
   authScope = "scope-2";
   pendingResolve({ threadId: "main-1", subagents: [], sideThreads: [] });
-  await authRace;
-  assert.equal(notices.at(-1)?.msg, "当前授权已变化");
+  const authRaceSnap = await authRace;
+  assert.equal(authRaceSnap?.loadErrorMessage, "相关会话读取失败，请重新打开菜单");
   assert.equal(ctrl.getCachedRelatedSnapshot("main-1"), null);
+  assert.equal(notices.length, noticesBeforeValidation, "会话菜单读取校验/授权失败不再弹全局错误 Toast");
   holdNext = false;
 
   // 6) sidebarReadRefreshSuppressions 抑制过滤未读态
@@ -2061,20 +2066,21 @@ test("LP-0768: /api/read/relatedThreads 协议严格校验与菜单刷新失败�
     },
   });
 
-  // 2a) 无缓存时畸形响应 -> 报「会话菜单数据格式无效，请重试。」，不写缓存，返回供菜单展示的失败占位「相关会话读取失败，请重新打开菜单」
+  // 2a) 无缓存时畸形响应 -> 不写缓存、不弹全局错误 Toast，仅返回供菜单展示的失败占位「相关会话读取失败，请重新打开菜单」
+  const noticesBeforeMalformed = notices.length;
   mode = "bad-ok";
   const failNoCache = await ctrl.refreshRelatedSnapshot("parent", { scopeKey: "thread:parent", quiet: false, force: true });
-  assert.equal(notices.at(-1)?.msg, "会话菜单数据格式无效，请重试。");
   assert.equal(ctrl.getCachedRelatedSnapshot("parent"), null, "无缓存失败后不得写入假缓存快照");
   assert.equal(failNoCache?.loadErrorMessage, "相关会话读取失败，请重新打开菜单");
 
   mode = "bad-subagent-id";
-  await ctrl.refreshRelatedSnapshot("parent", { scopeKey: "thread:parent", quiet: false, force: true });
-  assert.equal(notices.at(-1)?.msg, "会话菜单数据格式无效，请重试。");
+  const failBadId = await ctrl.refreshRelatedSnapshot("parent", { scopeKey: "thread:parent", quiet: false, force: true });
+  assert.equal(failBadId?.loadErrorMessage, "相关会话读取失败，请重新打开菜单");
 
   mode = "bad-completed-count";
-  await ctrl.refreshRelatedSnapshot("parent", { scopeKey: "thread:parent", quiet: false, force: true });
-  assert.equal(notices.at(-1)?.msg, "会话菜单数据格式无效，请重试。");
+  const failBadCount = await ctrl.refreshRelatedSnapshot("parent", { scopeKey: "thread:parent", quiet: false, force: true });
+  assert.equal(failBadCount?.loadErrorMessage, "相关会话读取失败，请重新打开菜单");
+  assert.equal(notices.length, noticesBeforeMalformed, "会话菜单无缓存畸形响应不再弹全局错误 Toast");
 
   // 2b) 首次成功建立缓存，随后刷新失败（带消息与空消息）-> 保留旧结果、标记 stale 与 subagentsError（空消息兜底「暂时无法读取，请稍后重试」），不重复弹 Toast
   mode = "ok";

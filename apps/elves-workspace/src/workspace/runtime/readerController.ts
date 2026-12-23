@@ -3958,8 +3958,7 @@ class ReaderRuntimeController {
             this.store.updateTab(subTabOnError.id, { loadState: "error", errorMessage: errMessage }, scopeKey, token);
           }
         }
-        // 按 6072e9be6 恢复（LP-0729）：旧位置 assets/harness/features/shell.js:982，会话菜单无缓存读取失败时错误无正文兜底「无法读取会话菜单」。
-        if (!opts.quiet) this.options.onNotice?.(toRuntimeApiError(error, "无法读取会话菜单").message, true);
+        // 用户要求：会话菜单无缓存读取失败改由菜单/面板内错误缺省态（loadErrorMessage / loadState: "error"）展示，不再弹全局错误 Toast。
         return {
           threadId: safeId,
           subagents: [],

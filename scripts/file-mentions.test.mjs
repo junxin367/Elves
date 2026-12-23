@@ -1960,19 +1960,22 @@ test("LP-0171：Claude 权限目录读取校验防循环与显式重读恢复、
     onChange: map => snapshots.push(map),
   });
 
-  // 1) 实例不匹配必须拒绝，清空候选与默认值，并提示「不匹配」
+  // 1) 实例不匹配必须拒绝，清空候选与默认值，记录错误缓存但后台自动同步静默不弹强提示
   await ctrl.load("claude:wsl:fixture", { explicit: false });
   assert.equal(reads, 1);
   const failedEntry = ctrl.get("claude:wsl:fixture");
   assert.equal(failedEntry?.defaultMode, "");
   assert.deepEqual(failedEntry?.modes, []);
   assert.match(String(failedEntry?.error || ""), /不匹配/);
-  assert.match(String(notices.at(-1)?.[0] || ""), /不匹配/);
-  assert.equal(notices.at(-1)?.[1], true);
+  assert.equal(notices.length, 0, "后台自动同步权限目录失败须静默处理，不弹强提示");
 
-  // 2) 失败后的页面自动刷新不得形成读取循环
+  // 2) 失败后的页面自动刷新不得形成读取循环；显式重读（explicit=true）若仍失败则提示原因
   await ctrl.load("claude:wsl:fixture", { explicit: false });
   assert.equal(reads, 1, "失败后的页面刷新不得形成读取循环");
+  await ctrl.load("claude:wsl:fixture", { explicit: true });
+  assert.equal(reads, 2);
+  assert.match(String(notices.at(-1)?.[0] || ""), /不匹配/);
+  assert.equal(notices.at(-1)?.[1], true);
 
   // 3) 显式重读（点击/键盘打开权限按钮）跳过错误缓存恢复 manual 选项
   apiImpl = async id => {
@@ -1985,7 +1988,7 @@ test("LP-0171：Claude 权限目录读取校验防循环与显式重读恢复、
     };
   };
   await ctrl.load("claude:wsl:fixture", { explicit: true });
-  assert.equal(reads, 2);
+  assert.equal(reads, 3);
   const okEntry = ctrl.get("claude:wsl:fixture");
   assert.equal(okEntry?.error, undefined);
   assert.equal(okEntry?.defaultMode, "manual");
@@ -1993,10 +1996,10 @@ test("LP-0171：Claude 权限目录读取校验防循环与显式重读恢复、
 
   // 4) 60s 内有效缓存不重复请求，授权切换后缓存失效重新读取
   await ctrl.load("claude:wsl:fixture", { explicit: false });
-  assert.equal(reads, 2);
+  assert.equal(reads, 3);
   scope = "device-b";
   await ctrl.load("claude:wsl:fixture", { explicit: false });
-  assert.equal(reads, 3);
+  assert.equal(reads, 4);
   ctrl.dispose();
 
   // 5) Claude 空候选/读取失败时按钮不能消失（保留重读入口）且显示失败提示 title；待生效时含原生 reason 与 data-permission-pending
@@ -5595,7 +5598,7 @@ test("[LP-0729] 手机/Android 会话菜单浏览器 FRP 校验、菜单失败�
   });
   assert.deepEqual(browserCalls.at(-1), { url: "", opts: { threadId: "" } });
 
-  // 2) C4-1075：无缓存且非静默刷新失败、错误无正文时兜底提示「无法读取会话菜单」
+  // 2) C4-1075：无缓存刷新失败时不再弹全局错误 Toast，仅返回 loadErrorMessage 供菜单内展示
   const menuNotices = [];
   const store = readerStoreMod.createReaderStore({ storage: null });
   const failCtrl = readerCtrlMod.createReaderController({
@@ -5608,8 +5611,9 @@ test("[LP-0729] 手机/Android 会话菜单浏览器 FRP 校验、菜单失败�
       action: async () => ({}),
     },
   });
-  await failCtrl.refreshRelatedSnapshot("t-1", { scopeKey: "thread:t-1", force: true, quiet: false });
-  assert.deepEqual(menuNotices.at(-1), { msg: "无法读取会话菜单", isError: true });
+  const failSnap = await failCtrl.refreshRelatedSnapshot("t-1", { scopeKey: "thread:t-1", force: true, quiet: false });
+  assert.deepEqual(menuNotices, [], "会话菜单无缓存读取失败不再弹全局错误 Toast");
+  assert.equal(failSnap?.loadErrorMessage, "相关会话读取失败，请重新打开菜单");
   failCtrl.dispose();
 
   // 3) C8-0057：createBackgroundTaskWatcher 监听 visibilitychange，页面隐藏中止在途请求、恢复可见立即重查

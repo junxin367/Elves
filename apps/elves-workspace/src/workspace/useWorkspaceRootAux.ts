@@ -414,7 +414,8 @@ export function createPermissionCatalogController(options: PermissionCatalogCont
           const entry: PermissionCatalogEntry = { scope, modes: [], defaultMode: "", loadedAt: now(), error: message };
           catalogs.set(instanceId, entry);
           emitSnapshot();
-          options.onNotice?.(message, true);
+          // 用户要求：权限目录后台自动同步失败时静默保留错误缓存防循环重读，仅用户显式打开权限菜单（explicit=true）失败时提示。
+          if (explicit) options.onNotice?.(message, true);
           return entry;
         }
         return null;

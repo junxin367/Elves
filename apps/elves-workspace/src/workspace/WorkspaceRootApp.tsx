@@ -1851,13 +1851,13 @@ function useCodexCreationDefaults(
       })
       .catch(error => {
         if (cancelled || controller?.signal.aborted || (error instanceof Error && error.name === "AbortError")) return;
-        showNotice(`无法读取 Codex 新会话默认设置：${error instanceof Error ? error.message : String(error)}`, true);
+        // 用户要求：后台自动读取 Codex 新会话默认设置失败时静默保留缓存或回落默认值，不弹强提示。
       });
     return () => {
       cancelled = true;
       controller?.abort();
     };
-  }, [activeKey, connected, instanceId, projectId, showNotice, transport]);
+  }, [activeKey, connected, instanceId, projectId, transport]);
 
   const defaults = !activeKey ? null : state?.key === activeKey ? state : (cacheRef.current.get(activeKey) ?? null);
   return { defaults, loadDefaults };
@@ -3294,10 +3294,10 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       void runtime.settingsRuntimeBridge.sharedSettings.saveSharedSettings({ newChat: { [activeInstanceId]: patch } }).catch(error => {
         if (lastSavedNewChatRef.current === sig) lastSavedNewChatRef.current = "";
         if ((error as { readonly name?: unknown } | null)?.name === "AbortError") return;
-        showNotice(`新会话偏好未能共享：${error instanceof Error ? error.message : String(error)}`, true);
+        // 用户要求：新建会话偏好跨端共享同步失败时静默保留本机草稿并允许下次重试，不弹强提示。
       });
     },
-    [activeBackend, activeInstanceId, authScopeKey, creating, runtime.settingsRuntimeBridge.sharedSettings, showNotice],
+    [activeBackend, activeInstanceId, authScopeKey, creating, runtime.settingsRuntimeBridge.sharedSettings],
   );
   // 按 v0.1.3 基线还原（UIP-0038 / UIP-0105 / session-tools.js:211-212,521）：无项目新建会话页保留独立阅读器作用域 `new:`，使桌面顶栏右上角 .workspace-reader-toggle 始终可见并可打开新标签页；真实目标存在性由 hasReaderTarget 独立判定。
   const activeScopeKey = creating ? `new:${selectedProjectId ?? ""}` : selectedThreadId ? `thread:${selectedThreadId}` : null;

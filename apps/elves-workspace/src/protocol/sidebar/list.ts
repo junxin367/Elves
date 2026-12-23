@@ -444,9 +444,7 @@ export async function loadSidebar(cursor: any = null, { fresh = false, resourceP
           : null;
       result = mergeIncompleteSidebar(getSidebar(), result);
       filterDeletedSidebar(result, deviceId);
-      if (result.projectPreferencesWarning && result.projectPreferencesWarning !== getSidebar()?.projectPreferencesWarning)
-        notice(result.projectPreferencesWarning, true);
-      if (result.scheduledMessagesError && result.scheduledMessagesError !== getSidebar()?.scheduledMessagesError) notice(result.scheduledMessagesError, true);
+      // 用户要求：侧栏响应附带的 projectPreferencesWarning / scheduledMessagesError 后台告警静默保留在快照字段中，不弹强提示。
       result.recentPriorityClearableIds = preserveClearablePriorityIds(getSidebar(), result, freshReturnedIds);
       if (result.recentPriorityClearableComplete !== false) {
         if (clearableRetry.timer != null) {

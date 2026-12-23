@@ -2126,10 +2126,10 @@ function createRuntimeAssembly(
         } else if (trackColdStart) {
           onBootRestoreStateChange?.({ status: "no-last-session", threadId: null, loading: false });
         }
+        // 用户要求：连接后后台自动拉取会话实例列表失败时静默处理（重连恢复会再次补拉），不弹强提示。
         void instanceCatalog.refreshOnConnect({
           sameIdentity,
           initialEnabledKey,
-          onErrorNotice: message => showNotice(message, true),
         });
         if (late.sidebar) {
           // 按 6072e9be6 恢复（LP-0675 / LP-0042）：授权就绪入口经 runWorkspaceNativeProjectBridge 统一报告校验错误，

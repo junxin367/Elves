@@ -478,9 +478,7 @@ class SidebarRuntimeController {
     );
     const freshIds = filtered.complete === false ? new Set<string>([...collectIds(filtered.recent), ...collectIds(filtered.pinnedThreads)]) : null;
     const merged = mergeIncompleteSidebar(this.latestSnapshot, filtered);
-    for (const key of ["projectPreferencesWarning", "scheduledMessagesError"] as const) {
-      if (merged[key] && merged[key] !== this.latestSnapshot?.[key]) this.options.onNotice?.(merged[key]!, true);
-    }
+    // 用户要求：侧栏响应附带的 projectPreferencesWarning / scheduledMessagesError 后台告警静默保留在快照字段中，不弹强提示。
     return { merged, freshIds };
   }
 
