@@ -2790,9 +2790,12 @@ export function shouldSettleColdStartOverlay(params: {
   readonly missingThreadId: string | null;
   readonly historyError: string | null;
   readonly isOffline: boolean;
+  readonly instancesSettled?: boolean;
 }): boolean {
   const { bootRestoreState } = params;
-  if (bootRestoreState.status === "no-last-session") return true;
+  // 冷启动确认无上次会话时仍须等待首次实例目录探测落地（离线/失败立即放行），
+  // 避免遮罩提前淡出后欢迎页主标题与顶栏创建说明从默认 Codex 跳变至 Claude/Antigravity 或 WSL。
+  if (bootRestoreState.status === "no-last-session") return params.isOffline || params.instancesSettled !== false;
   if (bootRestoreState.status === "pending" || bootRestoreState.status === "checking-last") return false;
   const target = bootRestoreState.threadId;
   if (params.selectedThreadId && params.selectedThreadId !== target) return true;
@@ -6980,6 +6983,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       missingThreadId,
       historyError: activeMainHistoryError || null,
       isOffline: isOfflineNow,
+      instancesSettled: sessionState.instancesLoaded || runtime.initialInstancesSettled,
     });
 
   useEffect(() => {
@@ -7006,7 +7010,14 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     return () => clearTimeout(timer);
   }, [bootConnected, bootOverlayDismissed, bootOverlayLeaving]);
 
-  const bootOverlayCaption = bootRestoreState.status === "opening-thread" ? "正在加载最新消息…" : "正在打开上次会话…";
+  // 无上次会话或尚在检查上次会话时保持与首帧一致的「正在加载工作区…」，仅命中具体会话时切到「正在加载最新消息…」，
+  // 并在遮罩淡出期间冻结当前文案，消除「加载工作区 -> 打开上次会话 -> 加载工作区」反复跳字。
+  const rawBootOverlayCaption = bootRestoreState.status === "opening-thread" ? "正在加载最新消息…" : "正在加载工作区…";
+  const frozenBootCaptionRef = useRef(rawBootOverlayCaption);
+  if (!bootOverlayLeaving) {
+    frozenBootCaptionRef.current = rawBootOverlayCaption;
+  }
+  const bootOverlayCaption = bootOverlayLeaving ? frozenBootCaptionRef.current : rawBootOverlayCaption;
   const showBootOverlay = bootConnected && !bootOverlayDismissed;
 
   if (!authState.authenticated || authState.phase !== "connected") {

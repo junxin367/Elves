@@ -1164,11 +1164,18 @@ export function createInstanceCatalog(
     readonly clearTimer?: (timerId: unknown) => void;
     readonly retryDelaysMs?: readonly number[];
     readonly onInstancesSynced?: (instances: readonly WorkspaceInstanceSummary[], loaded: boolean) => void;
+    readonly onInitialAttemptSettled?: () => void;
   } = {},
 ) {
   let generation = 0;
   let loaded = false;
+  let initialSettled = false;
   let retryAttempt = 0;
+  const markInitialSettled = () => {
+    if (initialSettled) return;
+    initialSettled = true;
+    options.onInitialAttemptSettled?.();
+  };
   let retryTimer: unknown = null;
   let inFlight: { readonly epoch: number | undefined; readonly promise: Promise<readonly WorkspaceInstanceSummary[]> } | null = null;
   let catalog: ReturnType<typeof normalizeEnvironmentInstances> = [];
@@ -1210,6 +1217,7 @@ export function createInstanceCatalog(
         retryAttempt = 0;
         const instances = project();
         syncInstances(instances, true);
+        markInitialSettled();
         return instances;
       } finally {
         if (inFlight === tracked) inFlight = null;
@@ -1237,6 +1245,7 @@ export function createInstanceCatalog(
         if (expectedEpoch !== transport.getAuthEpoch?.() || loaded || generation > attemptGeneration + 1) return;
         const delayMs = retryDelays[retryAttempt];
         if (delayMs !== undefined) {
+          if (!isAbortError(error)) markInitialSettled();
           retryAttempt += 1;
           clearRetryTimer();
           retryTimer = setTimer(() => {
@@ -1246,6 +1255,7 @@ export function createInstanceCatalog(
           }, delayMs);
           return;
         }
+        markInitialSettled();
         // 中止型错误（如页面切后台、授权变更或传输重试）不向用户误报异常提示，交由后续重连恢复补读。
         if (!isAbortError(error)) {
           params.onErrorNotice?.(error instanceof Error ? error.message : "读取会话实例失败。");
@@ -1642,6 +1652,7 @@ function createRuntimeAssembly(
   showNotice: (message: string, isError?: boolean) => void,
   onNativeProjectReady: (projectId: string) => Promise<void> | void,
   onBootRestoreStateChange?: (state: ColdStartBootRestoreState) => void,
+  onInitialInstancesSettled?: () => void,
 ) {
   let coldStartResolved = false;
   const late: {
@@ -2240,7 +2251,7 @@ function createRuntimeAssembly(
     onNotice: showNotice,
   });
   late.sharedSettings = sharedSettings;
-  const instanceCatalog = createInstanceCatalog(transport, sharedSettings, sidebar);
+  const instanceCatalog = createInstanceCatalog(transport, sharedSettings, sidebar, { onInitialAttemptSettled: onInitialInstancesSettled });
   late.instanceCatalog = instanceCatalog;
 
   const reader = createReaderController({
@@ -3549,8 +3560,12 @@ export function useWorkspaceRuntime(hostDeps: WorkspaceHostDeps = {}) {
     const t = hostDeps.initialThreadId?.trim();
     return t ? { status: "opening-thread", threadId: t, loading: true } : { status: "pending", threadId: null, loading: false };
   });
+  const [initialInstancesSettled, setInitialInstancesSettled] = useState(false);
   const controllersRef = useRef<WorkspaceRuntimeControllers | null>(null);
-  if (!controllersRef.current) controllersRef.current = createRuntimeAssembly(hostDepsRef, showNotice, enqueuePendingNativeProject, setBootRestoreState);
+  if (!controllersRef.current)
+    controllersRef.current = createRuntimeAssembly(hostDepsRef, showNotice, enqueuePendingNativeProject, setBootRestoreState, () =>
+      setInitialInstancesSettled(true),
+    );
   const controllers = controllersRef.current;
   const [authState, setAuthState] = useState<AuthControllerState>(() => controllers.auth.getState());
   const [indicatorSnapshot, setIndicatorSnapshot] = useState<ConnectionIndicatorSnapshot>(() => readConnectionIndicatorSnapshot());
@@ -3628,6 +3643,7 @@ export function useWorkspaceRuntime(hostDeps: WorkspaceHostDeps = {}) {
     ...env,
     authState,
     bootRestoreState,
+    initialInstancesSettled,
     desktopUpdate,
     connectionIndicator,
     refreshConnection,

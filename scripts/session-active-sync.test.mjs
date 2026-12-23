@@ -9,6 +9,7 @@ import path from "node:path";
 import test from "node:test";
 import { CdpClient } from "./harness-browser-cdp.mjs";
 import { findHeadlessBrowserExecutable, launchHeadlessBrowserProcess } from "./harness-browser-launcher.mjs";
+import { loadUiStylesheet } from "./harness-css-helper.mjs";
 import { importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 
 // 用户要求（2026-12-13）：处理 GitHub Actions 上 OPT-002 菜单淡出、Suite-13 子智能体列表过渡、星轨彗星光晕 3 个真实浏览器用例必败，让 CI 与本机一致。
@@ -1370,7 +1371,50 @@ test("冷启动描述防闪跳帧策略、中性文案与遮罩退出门控（�
     isOffline: false,
   };
   assert.equal(rootMod.shouldSettleColdStartOverlay({ ...baseOverlay, bootRestoreState: { status: "checking-last", threadId: null, loading: true } }), false);
+  assert.equal(
+    rootMod.shouldSettleColdStartOverlay({
+      ...baseOverlay,
+      bootRestoreState: { status: "no-last-session", threadId: null, loading: false },
+      instancesSettled: false,
+    }),
+    false,
+    "在线无上次会话且实例目录首次探测未结束时须保持遮罩，避免欢迎标题与创建位置跳变",
+  );
+  assert.equal(
+    rootMod.shouldSettleColdStartOverlay({
+      ...baseOverlay,
+      bootRestoreState: { status: "no-last-session", threadId: null, loading: false },
+      instancesSettled: true,
+    }),
+    true,
+  );
+  assert.equal(
+    rootMod.shouldSettleColdStartOverlay({
+      ...baseOverlay,
+      bootRestoreState: { status: "no-last-session", threadId: null, loading: false },
+      instancesSettled: false,
+      isOffline: true,
+    }),
+    true,
+    "离线状态不得因等待实例目录探测而卡住遮罩",
+  );
   assert.equal(rootMod.shouldSettleColdStartOverlay({ ...baseOverlay, bootRestoreState: { status: "no-last-session", threadId: null, loading: false } }), true);
+  const rootSrcForBoot = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(rootSrcForBoot, /bootRestoreState\.status === "opening-thread"\s*\?\s*"正在加载最新消息…"\s*:\s*"正在加载工作区…"/);
+  assert.match(rootSrcForBoot, /bootOverlayLeaving \? frozenBootCaptionRef\.current : rawBootOverlayCaption/);
+  const motionSheet = loadUiStylesheet("app-workspace");
+  const disabledNewChatRule = motionSheet.allRules.find(rule =>
+    rule.selectorText?.includes('[data-sidebar-new-session="true"][data-entering="true"]:disabled'),
+  );
+  assert.ok(disabledNewChatRule, "motion-shell.css 须为禁用态新会话按钮淡入动画定义专属终态透明度");
+  assert.equal((disabledNewChatRule.declarations ?? []).find(decl => decl.prop === "--new-chat-target-opacity")?.value, "0.45");
+  const newChatKeyframes = motionSheet.getKeyframes("sidebar-new-chat-in");
+  const kfEntry = Array.isArray(newChatKeyframes) ? newChatKeyframes[0] : newChatKeyframes;
+  assert.ok(kfEntry, "motion-shell.css 须定义 sidebar-new-chat-in keyframes");
+  assert.equal(
+    kfEntry.steps.find(step => step.keys?.includes("to"))?.declarations?.find(decl => decl.prop === "opacity")?.value,
+    "var(--new-chat-target-opacity, 1)",
+  );
   assert.equal(
     rootMod.shouldSettleColdStartOverlay({
       ...baseOverlay,

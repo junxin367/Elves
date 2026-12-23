@@ -27,8 +27,14 @@
   }
 
   .sidebar-action > [data-sidebar-new-session="true"][data-entering="true"] {
+    --new-chat-target-opacity: 1;
     transform-origin: left center;
     animation: sidebar-new-chat-in var(--motion-enter-ms, 220ms) var(--motion-ease-enter, cubic-bezier(0.22, 1, 0.36, 1)) both;
+  }
+
+  /* 禁用态按钮目标透明度维持 0.45，避免收起搜索淡入动画结束移除 data-entering 时从 1 骤降回 0.45 造成闪烁。 */
+  .sidebar-action > [data-sidebar-new-session="true"][data-entering="true"]:disabled {
+    --new-chat-target-opacity: 0.45;
   }
 
   @keyframes sidebar-search-in {
@@ -63,7 +69,7 @@
       scale: var(--motion-scale-from, 0.96);
     }
     to {
-      opacity: 1;
+      opacity: var(--new-chat-target-opacity, 1);
       scale: 1;
     }
   }
