@@ -1,0 +1,18 @@
+# 文件占用/锁定 IO 错误判定已随 2026-12-23 harness-exec 方案 A+ 从 crates/elves-core/src/lib.rs 物理拆离至 crates/elves-core/src/fs_lock.rs（elves_core 顶层 pub use 重导出）。
+id: rust-lock-elves-core-fs-lock
+language: Rust
+severity: error
+message: 这个函数已合并为唯一实现（crates/elves-core/src/fs_lock.rs），不得在此重新定义，请调用 elves_core::is_file_locked_error / elves_core::fs_lock::is_file_locked_error。
+note: |
+  唯一实现位置见 docs/agent-rules/duplicate-code.md「唯一实现归属表」。
+  确实需要不同行为时，给唯一实现加参数，不要另写一份同名副本。
+files:
+  - "crates/**/*.rs"
+  - "apps/**/*.rs"
+ignores:
+  - "crates/elves-core/src/fs_lock.rs"
+rule:
+  kind: function_item
+  has:
+    field: name
+    regex: ^(is_file_locked_error)$

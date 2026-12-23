@@ -1,5 +1,5 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 fn main() -> std::process::ExitCode {
-    elves_cmd::run()
+    elves_callback::run()
 }

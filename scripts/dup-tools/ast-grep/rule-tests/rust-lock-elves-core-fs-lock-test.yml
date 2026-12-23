@@ -1,0 +1,9 @@
+id: rust-lock-elves-core-fs-lock
+valid:
+  - 'fn check(err: &std::io::Error) -> bool { elves_core::is_file_locked_error(err) }'
+  - 'fn check(err: &std::io::Error) -> bool { elves_core::fs_lock::is_file_locked_error(err) }'
+  - 'use elves_core::is_file_locked_error;'
+  - 'fn is_file_locked_error_label() -> bool { false }'
+invalid:
+  - 'fn is_file_locked_error(error: &std::io::Error) -> bool { false }'
+  - 'pub fn is_file_locked_error(error: &std::io::Error) -> bool { false }'

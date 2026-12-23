@@ -16,10 +16,11 @@
 
 - `target/release/elves.exe`
 - `target/release/elves-manager.exe`
-- `dist/windows/app/elves.exe`、`dist/windows/app/elves-manager.exe` 及打包载荷
+- `target/release/elves-callback.exe`
+- `dist/windows/app/elves.exe`、`dist/windows/app/elves-manager.exe`、`dist/windows/app/elves-callback.exe` 及打包载荷 `elves-payload.zst`
 - `dist/windows/Elves-<version>-windows-x64-setup.exe`（`<version>` 取自根 `Cargo.toml` 的 `workspace.package.version`；不再生成或发布便携版客户端）
 
-安装包只安装 `elves.exe`（另含卸载程序），不打包 launcher、管理器或独立工具 EXE。后台与固定工具内嵌客户端，工具按需释放到用户状态目录。桌面和开始菜单只创建“Elves”程序快捷方式；完成页运行选项指向该客户端。升级清理旧程序及旧快捷方式，卸载保留设置、密钥、授权和登录缓存。
+安装包向安装目录释放 `elves.exe`、`elves-manager.exe`、Harness 内部无窗口轻量回调器 `elves-callback.exe` 及卸载程序（不打包 launcher 或面向 Agent 的独立工具 EXE；`elves-unpack.exe` 仅在安装临时目录解压载荷）。后台与固定检索工具内嵌于客户端并按需释放到用户状态目录。桌面只创建“Elves”快捷方式，开始菜单提供“Elves”“Elves 代理管理器”与卸载入口（`elves-callback.exe` 不创建快捷方式）；完成页运行选项指向客户端。升级自动清理旧程序（含历史过渡二进制）及旧快捷方式，卸载保留设置、密钥、授权和登录缓存。
 
 不要改回手工 NSIS 命令作为默认流程。根 `build.ps1` 当前会自动调用 Android 同步构建；普通 Windows 编译使用上述专用入口，不能默认调用根 `build.ps1` 或 `scripts/sync-android-build.ps1`，以免附带构建 Android。需要修改构建流程时，优先更新 `build.ps1` 和 `scripts/build-windows-installer.ps1`。
 

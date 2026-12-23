@@ -1,26 +1,26 @@
 [package]
-name = "elves-cmd"
+name = "elves-callback"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Elves Harness internal windowless helper (TUI statusLine sink and managed hooks)"
+description = "Elves Harness internal windowless callback helper (TUI statusLine sink and managed hooks)"
 
 [lints]
 workspace = true
 
 [features]
 default = []
-# 用户要求（2026-12-11）Debug 版与正式版物理隔离：Debug 版用独立的 elves-cmd-debug，日志写入 ~/.elves-debug。
+# 用户要求（2026-12-11）Debug 版与正式版物理隔离：Debug 版用独立的 elves-callback-debug，日志写入 ~/.elves-debug。
 debug-edition = ["elves-core/debug-edition"]
 
 [[bin]]
-name = "elves-cmd"
+name = "elves-callback"
 path = "src/main.rs"
 
 [[bin]]
-name = "elves-cmd-debug"
-path = "src/elves_cmd_debug_main.rs"
+name = "elves-callback-debug"
+path = "src/elves_callback_debug_main.rs"
 required-features = ["debug-edition"]
 
 [dependencies]

@@ -43,11 +43,11 @@ try {
             $env:TAURI_CONFIG = $previousTauriConfig
         }
     }
-    # Debug 版用独立的 elves-cmd-debug.exe：正式版默认也编到 target/release-fast，共用文件名会互相覆盖，
+    # Debug 版用独立的 elves-callback-debug.exe：正式版默认也编到 target/release-fast，共用文件名会互相覆盖，
     # 并让 Debug 版的回调日志写进正式版 ~/.elves。
-    & $cargo.Path build --locked --profile $Profile -p elves-cmd --bin elves-cmd-debug --features debug-edition
-    if ($LASTEXITCODE -ne 0) { throw "elves-cmd-debug build failed: $LASTEXITCODE" }
-    Write-Output "[TIME] Cargo ($Profile, debug-edition + elves-cmd-debug): $([math]::Round($compileClock.Elapsed.TotalSeconds, 2)) s"
+    & $cargo.Path build --locked --profile $Profile -p elves-callback --bin elves-callback-debug --features debug-edition
+    if ($LASTEXITCODE -ne 0) { throw "elves-callback-debug build failed: $LASTEXITCODE" }
+    Write-Output "[TIME] Cargo ($Profile, debug-edition + elves-callback-debug): $([math]::Round($compileClock.Elapsed.TotalSeconds, 2)) s"
 }
 finally {
     Pop-Location
@@ -60,8 +60,8 @@ $targetRoot = if ($env:CARGO_TARGET_DIR) {
 } else { Join-Path $RepoRoot "target" }
 if ($env:CARGO_BUILD_TARGET) { $targetRoot = Join-Path $targetRoot $env:CARGO_BUILD_TARGET }
 $Executable = Join-Path (Join-Path $targetRoot $Profile) "elves-debug.exe"
-$CmdExecutable = Join-Path (Join-Path $targetRoot $Profile) "elves-cmd-debug.exe"
-foreach ($binPath in @($Executable, $CmdExecutable)) {
+$CallbackExecutable = Join-Path (Join-Path $targetRoot $Profile) "elves-callback-debug.exe"
+foreach ($binPath in @($Executable, $CallbackExecutable)) {
     if (!(Test-Path -LiteralPath $binPath -PathType Leaf)) {
         throw "Elves Debug executable was not created: $binPath"
     }

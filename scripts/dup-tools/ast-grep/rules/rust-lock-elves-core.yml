@@ -17,4 +17,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(now_ms|now_ms_i64|unix_now_seconds|sha256_hex|is_file_locked_error|file_modified_time|metadata_mtime_nanos|is_canonical_uuid|command_line_tokens|valid_safe_int|strip_verbatim_prefix|normalized_fs_path_key|normalize_path_key|strip_extended_and_parse_wsl_unc|is_link_metadata|read_non_link_metadata|rfc3339_field_ms|is_hex_len|is_ascii_token|is_single_line_text|format_json_preserving_style|join_json_text_parts|drain_until_newline)$
+    regex: ^(now_ms|now_ms_i64|unix_now_seconds|sha256_hex|file_modified_time|metadata_mtime_nanos|is_canonical_uuid|command_line_tokens|valid_safe_int|strip_verbatim_prefix|normalized_fs_path_key|normalize_path_key|strip_extended_and_parse_wsl_unc|is_link_metadata|read_non_link_metadata|rfc3339_field_ms|is_hex_len|is_ascii_token|is_single_line_text|format_json_preserving_style|join_json_text_parts|drain_until_newline)$

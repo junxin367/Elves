@@ -1,8 +1,8 @@
-//! Harness 内部回调的唯一实现，供无窗口辅助程序 `elves-cmd` 与主程序 `elves.exe` 共用。
+//! `[harness-exec · 组件 3：无窗口轻量回调器核心实现]` Harness 内部反向回调的唯一实现，供无窗口轻量回调程序 `elves-callback` 与主程序 `elves.exe` 共用。
 //!
-//! 用户要求（2026-12-23）：命令加速只供 Harness 内部使用，不向 agent 提供 MCP、`cmd.exe` 垫片或环境变量。
-//! 1. 后台官方 TUI（`quota_tui` 额度刷新与 `rewind_tui` 消息回退）高频触发 `--agy-statusline-sink <quota|rewind>`；
-//!    由 `elves-cmd` 执行，避免每次加载主程序的 Tauri/WebView2 依赖（本机实测单次约 14ms，主程序约 529ms）；
+//! 架构边界（用户要求 2026-12-23）：`harness-exec` 仅供 Elves Harness 内部使用，不向 Agent 提供 MCP、`cmd.exe` 垫片或环境变量。
+//! 1. 后台官方 TUI（`quota_tui` 额度刷新与 `rewind_tui` 消息回退）触发 `--agy-statusline-sink <quota|rewind>`；
+//!    优先由同目录无窗口轻量回调器 `elves-callback`（Debug 版 `elves-callback-debug`）执行，避免每次加载主程序的 Tauri/WebView2 依赖（本机实测单次约 14ms，主程序兜底约 529ms）；
 //! 2. 受管钩子 `--managed-hook <hook-name>` 由 [`ManagedHookRegistry`] 按名称分发，默认内置 `elves-antigravity-cmd-timeout`，
 //!    异常、超限或未知钩子写入脱敏诊断日志并安全放行 `{}`。
 
@@ -34,22 +34,46 @@ pub const ANTIGRAVITY_TIMEOUT_INJECT_JSON: &str =
 /// 受管钩子 stdin 读取上限（2 MiB）。
 pub const MANAGED_HOOK_MAX_STDIN_BYTES: u64 = 2 * 1024 * 1024;
 
-/// 辅助程序文件名。Debug 版与正式版默认编到同一目录，共用文件名会互相覆盖并把日志写错目录，因此各用一个。
-const HELPER_STEM: &str = if crate::paths::is_debug_edition() {
-    "elves-cmd-debug"
+/// 无窗口轻量回调程序文件名。Debug 版与正式版默认编到同一目录，共用文件名会互相覆盖并把日志写错目录，因此物理隔离。
+const CALLBACK_HELPER_STEM: &str = if crate::paths::is_debug_edition() {
+    "elves-callback-debug"
 } else {
-    "elves-cmd"
+    "elves-callback"
 };
 
-/// 定位辅助程序，只认当前程序同目录的那一份；没有时由调用方改用主程序。
+/// 定位无窗口轻量回调程序，严格只认当前程序同目录的那一份；缺失时返回 `None`。
 ///
 /// 用户要求（2026-12-23）：避免被开发环境污染，因此不读环境变量、不查 PATH、不回退到源码的 `target/`。
-pub fn helper_executable() -> Option<PathBuf> {
-    helper_beside(&std::env::current_exe().ok()?)
+pub fn callback_helper_executable() -> Option<PathBuf> {
+    callback_helper_beside(&std::env::current_exe().ok()?)
 }
 
-fn helper_beside(program: &Path) -> Option<PathBuf> {
-    let helper = program.with_file_name(format!("{HELPER_STEM}{}", std::env::consts::EXE_SUFFIX));
+/// 回调可执行文件的唯一寻址入口（Single Source of Truth）：
+/// 依次优先同目录 `elves-callback(.exe)` → `service_fallback()` 主程序，确保仅返回真实存在的普通文件。
+///
+/// 不回退到任意 `current_exe()`：单元测试二进制或未注册主程序的宿主进程不支持回调参数，
+/// 返回 `None` 才能让 `rewind_tui` 安全退回 PowerShell 兜底、`managed_hooks` 生成安全放行脚本。
+pub fn resolve_callback_executable(
+    service_fallback: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    resolve_callback_executable_beside(std::env::current_exe().ok().as_deref(), service_fallback)
+}
+
+fn resolve_callback_executable_beside(
+    program: Option<&Path>,
+    service_fallback: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    program
+        .and_then(callback_helper_beside)
+        .or_else(service_fallback)
+        .filter(|path| path.is_file())
+}
+
+fn callback_helper_beside(program: &Path) -> Option<PathBuf> {
+    let helper = program.with_file_name(format!(
+        "{CALLBACK_HELPER_STEM}{}",
+        std::env::consts::EXE_SUFFIX
+    ));
     helper.is_file().then_some(helper)
 }
 
@@ -280,7 +304,7 @@ pub fn run_managed_hook_stdio_with_registry(
     let _ = stdout.flush();
 }
 
-/// 默认受管钩子 stdio 入口（兼容 `elves.exe --managed-hook <name>` 与 `elves-cmd.exe --managed-hook <name>`）。
+/// 默认受管钩子 stdio 入口（兼容 `elves.exe --managed-hook <name>` 与 `elves-callback.exe --managed-hook <name>`）。
 pub fn run_managed_hook_stdio(hook_name: &str) {
     let registry = ManagedHookRegistry::with_defaults();
     run_managed_hook_stdio_with_registry(&registry, hook_name, None);
@@ -291,21 +315,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn helper_is_resolved_only_beside_the_running_program() {
+    fn callback_helper_is_resolved_only_beside_the_running_program() {
         let install = tempfile::tempdir().unwrap();
         let program = install
             .path()
             .join(format!("elves{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&program, b"host").unwrap();
         assert_eq!(
-            helper_beside(&program),
+            callback_helper_beside(&program),
             None,
-            "同目录没有辅助程序时不得从别处找，须交由调用方改用主程序"
+            "同目录没有回调程序时不得从别处找，须交由调用方回退主程序"
         );
-        let helper = install
-            .path()
-            .join(format!("{HELPER_STEM}{}", std::env::consts::EXE_SUFFIX));
+        assert_eq!(
+            resolve_callback_executable_beside(Some(&program), || None),
+            None,
+            "缺失回调程序且未注册主程序时必须返回 None，不得回退到当前进程或测试可执行文件"
+        );
+        assert_eq!(
+            resolve_callback_executable_beside(Some(&program), || Some(program.clone())),
+            Some(program.clone())
+        );
+        let helper = install.path().join(format!(
+            "{CALLBACK_HELPER_STEM}{}",
+            std::env::consts::EXE_SUFFIX
+        ));
         std::fs::write(&helper, b"stub").unwrap();
-        assert_eq!(helper_beside(&program), Some(helper));
+        assert_eq!(callback_helper_beside(&program), Some(helper.clone()));
+        assert_eq!(
+            resolve_callback_executable_beside(Some(&program), || Some(program.clone())),
+            Some(helper)
+        );
     }
 
     #[test]

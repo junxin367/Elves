@@ -933,6 +933,7 @@ FunctionEnd
 !macro RemoveObsoleteElvesFiles DIRECTORY
   ; 仅清理 Elves 自身历史遗留文件和已内嵌的分散工具，不触碰其他无关程序。
   Delete "${DIRECTORY}\elves-management.exe"
+  Delete "${DIRECTORY}\elves-cmd.exe"
   Delete "${DIRECTORY}\tools\windows-x64\rg.exe"
   Delete "${DIRECTORY}\tools\windows-x64\node_repl.exe"
   Delete "${DIRECTORY}\tools\windows-x64\node.exe"
@@ -1124,7 +1125,7 @@ Section "Install"
   ${If} $0 != 0
   ${OrIfNot} ${FileExists} "$PLUGINSDIR\elves.exe"
   ${OrIfNot} ${FileExists} "$PLUGINSDIR\elves-manager.exe"
-  ${OrIfNot} ${FileExists} "$PLUGINSDIR\elves-cmd.exe"
+  ${OrIfNot} ${FileExists} "$PLUGINSDIR\elves-callback.exe"
     ${IfNot} ${Silent}
       MessageBox MB_ICONSTOP|MB_OK "安装文件解压或完整性校验失败（退出码 $0），请重新下载安装包后重试。"
     ${EndIf}
@@ -1256,7 +1257,7 @@ Section "Uninstall"
   ; 设置、密钥、原生会话及 WebView 缓存位于独立用户目录 `~/.elves`，卸载保留。
   Delete "$INSTDIR\elves.exe"
   Delete "$INSTDIR\elves-manager.exe"
-  Delete "$INSTDIR\elves-cmd.exe"
+  Delete "$INSTDIR\elves-callback.exe"
   ; 经 _?= 同步提权卸载时，原卸载父进程可能锁定 $INSTDIR\uninstall.exe 导致立即删除失败，
   ; 若文件或目录仍残留则追加 /REBOOTOK 在系统重启时兜底清理。
   Delete "$INSTDIR\uninstall.exe"

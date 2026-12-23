@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // 用户要求将 Windows 安装包编译速度提升一倍以上（消除 NSIS 单线程固实 LZMA 4～5 分钟瓶颈）：
-// 使用 Node 22 内置多线程 zstd 将 elves.exe 与 elves-manager.exe 打包为自校验二进制载荷 elves-payload.zst，
+// 使用 Node 22 内置多线程 zstd 将 elves.exe、elves-manager.exe 与无窗口轻量回调器 elves-callback.exe 打包为自校验二进制载荷 elves-payload.zst，
 // 供 NSIS 携带的轻量 Rust 解压器 crates/elves-unpack 在安装阶段流式解压并校验 SHA-256。
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -10,7 +10,7 @@ import { performance } from "node:perf_hooks";
 import zlib from "node:zlib";
 
 const MAGIC = Buffer.from("ELVPAY01", "ascii");
-const REQUIRED_FILES = ["elves.exe", "elves-manager.exe", "elves-cmd.exe"];
+const REQUIRED_FILES = ["elves.exe", "elves-manager.exe", "elves-callback.exe"];
 
 if (typeof zlib.zstdCompressSync !== "function") {
   throw new Error(`当前 Node 版本（${process.version}）不支持内置 zstdCompressSync，请使用 Node 22.15+。`);

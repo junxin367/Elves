@@ -16,7 +16,7 @@ use anyhow::{Context, bail, ensure};
 use base64::Engine;
 use elves_core::harness_callbacks::{
     AGY_REWIND_DIR_ENV as SINK_DIR_ENV, AGY_STATUSLINE_MAX_OUTPUT as MAX_OUTPUT,
-    AGY_STATUSLINE_SINK_ARG, helper_executable,
+    AGY_STATUSLINE_SINK_ARG, resolve_callback_executable,
 };
 #[cfg(windows)]
 use elves_core::windows_integration::ProcessJob;
@@ -534,11 +534,8 @@ pub(super) fn native_windows_sink_command(
     if !cfg!(windows) {
         return None;
     }
-    // 用户要求后台 TUI 回调提速且零弹窗：优先用同目录的无窗口辅助程序 `elves-cmd`，没有时改用主程序 `elves.exe`。
-    let exe = helper_executable().or_else(crate::service::service_executable)?;
-    if !exe.is_file() {
-        return None;
-    }
+    // 用户要求后台 TUI 回调提速且零弹窗：统一通过 `resolve_callback_executable` 优先定位同目录的无窗口轻量回调器 `elves-callback`，缺失时回退主程序 `elves.exe`。
+    let exe = resolve_callback_executable(crate::service::service_executable)?;
     let normalized = normalize_trusted_workspace_path(&exe);
     let short = windows_short_path(&normalized);
     native_windows_sink_command_for_with_short(&normalized, mode, short.as_deref(), workspace_cwd)

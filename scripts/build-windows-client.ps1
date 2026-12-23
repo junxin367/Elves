@@ -24,7 +24,7 @@ try {
     Write-Output "[TIME] Harness check: $([math]::Round($checkClock.Elapsed.TotalSeconds, 2)) s"
 
     $compileClock = [Diagnostics.Stopwatch]::StartNew()
-    & $cargo.Path build --locked --profile $Profile -p elves --bin elves -p elves-cmd --bin elves-cmd
+    & $cargo.Path build --locked --profile $Profile -p elves --bin elves -p elves-callback --bin elves-callback
     if ($LASTEXITCODE -ne 0) { throw "Elves client build failed: $LASTEXITCODE" }
     Write-Output "[TIME] Cargo ($Profile): $([math]::Round($compileClock.Elapsed.TotalSeconds, 2)) s"
 }
@@ -39,8 +39,8 @@ $targetRoot = if ($env:CARGO_TARGET_DIR) {
 } else { Join-Path $RepoRoot "target" }
 if ($env:CARGO_BUILD_TARGET) { $targetRoot = Join-Path $targetRoot $env:CARGO_BUILD_TARGET }
 $Executable = Join-Path (Join-Path $targetRoot $Profile) "elves.exe"
-$CmdExecutable = Join-Path (Join-Path $targetRoot $Profile) "elves-cmd.exe"
-foreach ($binPath in @($Executable, $CmdExecutable)) {
+$CallbackExecutable = Join-Path (Join-Path $targetRoot $Profile) "elves-callback.exe"
+foreach ($binPath in @($Executable, $CallbackExecutable)) {
     if (!(Test-Path -LiteralPath $binPath -PathType Leaf)) {
         throw "Elves executable was not created: $binPath"
     }

@@ -12,8 +12,9 @@
 //! 2. 目标环境脚本按 `<实例 Home>/.elves/hooks/<backend>/<hook-name>.<ext>` 1:1 落盘，纯标准输入/输出处理 JSON，
 //!    不依赖 Elves 后台服务在线或回环端口，命令内置存在性短路包装（脚本或二进制缺失时立即输出 `{}` 并以 `0` 退出）：
 //!    - WSL / POSIX 实例落盘 `.py` 并由 `test -f ... && python3 ... || printf '{}'` 驱动；
-//!    - Windows 本机实例（在 Elves 外层以 `CREATE_NO_WINDOW` 启动 `agy.exe` 隐藏控制台下实测零黑屏闪窗）落盘无引号 `pushd` 包装的 `.cmd`，
-//!      内部调用 `windows_subsystem = "windows"` 的 `elves.exe --managed-hook elves-antigravity-cmd-timeout`（~5ms 纯同步评估，零 Python 外部依赖）；
+//!    - Windows 本机实例（v2 默认停用全局自动注入并清理历史 v1 自动条目；仅在设置页手动安装时启用）落盘无引号 `pushd` 包装的 `.cmd`，
+//!      内部经 `resolve_callback_executable` 优先调用同目录无窗口轻量回调器 `elves-callback.exe --managed-hook elves-antigravity-cmd-timeout`
+//!      （`windows_subsystem = "windows"`，冷启约 14ms，零 Python 外部依赖，缺失时自动回退同目录 `elves.exe`）；
 //!      经 `agy.exe 1.6.2` 二进制复核：`hookexec.newShellCommand`（`0x141e9e820`）仅设置 `SysProcAttr.CmdLine = "cmd /s /c \"...\""`，未设置 `HideWindow` 或 `CREATE_NO_WINDOW`（`0x08000000`），`hookexec.(*LocalCommandRunner).Run` 亦未修改 `SysProcAttr`。
 //! 3. 坏文件保护：若原 `hooks.json` 存在 JSON 语法损坏或非对象根结构，严禁覆盖或清空原文件，仅记诊断日志并在设置页报错；
 //! 4. 双通道卸载：支持「设置 → 扩展 → 钩子」手动卸载（记 `userRemoved: true`，保留未安装占位供随时重装）
@@ -29,7 +30,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 pub use elves_core::harness_callbacks::HOOK_ANTIGRAVITY_COMMAND_TIMEOUT;
-use elves_core::harness_callbacks::{MANAGED_HOOK_EXEC_ARG, helper_executable};
+use elves_core::harness_callbacks::{MANAGED_HOOK_EXEC_ARG, resolve_callback_executable};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -607,10 +608,8 @@ const fn managed_timeout_script_name(is_local: bool) -> &'static str {
 }
 
 fn resolve_windows_hook_exe_expr(user_home_fs: &Path) -> Option<String> {
-    // 用户要求受管钩子提速且零弹窗：优先指向同目录的无窗口辅助程序 `elves-cmd`，没有时改用主程序。
-    let raw_exe = helper_executable()
-        .or_else(crate::service::service_executable)
-        .or_else(|| std::env::current_exe().ok())?;
+    // 用户要求受管钩子提速且零弹窗：统一通过 `resolve_callback_executable` 优先指向同目录的无窗口轻量回调器 `elves-callback`，缺失时回退主程序。
+    let raw_exe = resolve_callback_executable(crate::service::service_executable)?;
     if !raw_exe.is_absolute() {
         return None;
     }

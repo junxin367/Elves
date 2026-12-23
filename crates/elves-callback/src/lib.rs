@@ -1,11 +1,11 @@
-//! Elves Harness 内部无窗口辅助程序（正式版 `elves-cmd`，Debug 版 `elves-cmd-debug`）。
+//! `[harness-exec · 组件 3：无窗口轻量回调器]` Elves Harness 内部无窗口反向回调程序（正式版 `elves-callback`，Debug 版 `elves-callback-debug`）。
 //!
-//! 用户要求（2026-12-23）：命令加速只供 Harness 内部使用，不得接入 agent——不提供 MCP、不做 `cmd.exe` 垫片、
-//! 不进入 agent 的 PATH 或环境变量。因此只接受以下两种回调，其他参数一律拒绝并记日志：
+//! 架构边界（用户要求 2026-12-23）：`harness-exec` 加速执行器只供 Harness 内部使用，不得接入 Agent——不提供 MCP、不做 `cmd.exe` 垫片、
+//! 不进入 Agent 的 PATH 或环境变量。本程序仅接受以下两种反向回调，其他参数一律拒绝并记录脱敏日志：
 //! 1. `--agy-statusline-sink <quota|rewind>`：后台官方 TUI 的 `statusLine` 回调；
-//! 2. `--managed-hook <hook-name>`：受管钩子评估，非法、超限或未知输入记日志并放行 `{}`。
+//! 2. `--managed-hook <hook-name>`：受管钩子评估，非法、超限或未知输入记日志并安全放行 `{}`。
 //!
-//! 回调实现在 [`elves_core::harness_callbacks`]，主程序 `elves.exe` 也用同一份作为回退。
+//! 回调实现与唯一寻址逻辑位于 [`elves_core::harness_callbacks`]，主程序 `elves.exe` 复用同一份实现作为回退。
 
 mod diag;
 
@@ -46,7 +46,11 @@ pub fn run() -> ExitCode {
             ExitCode::SUCCESS
         }
         "--version" | "-V" => {
-            let _ = writeln!(std::io::stdout(), "elves-cmd {}", env!("CARGO_PKG_VERSION"));
+            let _ = writeln!(
+                std::io::stdout(),
+                "elves-callback {}",
+                env!("CARGO_PKG_VERSION")
+            );
             ExitCode::SUCCESS
         }
         other => {

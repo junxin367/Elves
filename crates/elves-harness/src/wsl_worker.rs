@@ -1,10 +1,12 @@
-//! 按 `(distribution, user, login_shell)` 复用的常驻 `WslPythonWorker` 守护进程池。
+//! `[harness-exec · 组件 2：WSL 常驻脚本池]` 按 `(distribution, user, login_shell)` 复用的常驻 `WslPythonWorker` 守护进程池。
 //!
-//! 设计依据（用户要求 2026-12-23，学习 `fastsh` 常驻复用原理消除 WSL 单次 245~322ms 冷启开销，并在异常/回退时记录诊断日志）：
+//! 架构边界（用户要求 2026-12-23，隶属 `harness-exec` 加速执行器，为整个加速体系中**唯一常驻**的组件，仅适用于跨 WSL 边界调用，与 `fastsh` 彻底脱钩）：
+//! - **适用端边界**：跨 `\\wsl.localhost\`（9P）读写会丢失 Linux 权限/属主且无法持有 Linux SQLite WAL 锁，必须在目标发行版内运行 Python 3；
+//!   而 Windows 本机 Harness 自身即是常驻原生 Rust 进程，同类逻辑内存直跑更快且不应依赖用户机器安装 Python，因此本池仅面向 WSL；
 //! 1. 同一 `(distribution, user, login_shell)` 最多保留 [`MAX_IDLE_WORKERS_PER_KEY`]（2 个）空闲常驻 Python 3 进程，
 //!    既支持 `tokio::join!` 双路并发（如 MCP + Skills 同时刷新）零排队，又限制内存占用；
 //! 2. Worker 进程在内存中按脚本 SHA-256 缓存编译后的 Python code 对象：首次调用传输脚本源码，
-//!    后续热调用仅经已建立的 VMBus 管道发送几百字节 JSON 参数帧（实测单次往返 `< 3ms`）；
+//!    后续热调用仅经已建立的 VMBus 管道发送几百字节 JSON 参数帧（实测单次往返 `< 3ms`，消除单次 `wsl.exe python3` `245~322ms` 冷启）；
 //! 3. 空闲超过 [`WORKER_IDLE_TTL`]（60 秒）自动关闭 `stdin` 并回收子进程，绝不长期霸占并阻止闲置 WSL 发行版自动休眠；
 //! 4. 完整兼容 `sys.stdin` / `sys.stdin.buffer`、`sys.stdout` / `sys.stdout.buffer`、`sys.argv`、`os.chdir` 与 `SystemExit`；
 //! 5. 管道断开、发行版重启或协议异常时，记录 `wsl_worker.fallback` 诊断日志并无缝降级为单次 `wsl_python` 调用。

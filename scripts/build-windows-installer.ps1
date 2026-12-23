@@ -192,24 +192,24 @@ Invoke-Checked -FilePath $CargoPath -Arguments @(
     "build", "--locked", "--profile", $Profile,
     "-p", "elves", "--bin", "elves",
     "-p", "elves-manager", "--bin", "elves-manager",
-    "-p", "elves-cmd", "--bin", "elves-cmd",
+    "-p", "elves-callback", "--bin", "elves-callback",
     "-p", "elves-unpack", "--bin", "elves-unpack"
 ) -WorkingDirectory $RepoRoot
-Write-Output "[TIME] Cargo ($Profile, elves + elves-manager + elves-cmd + elves-unpack): $([math]::Round($cargoClock.Elapsed.TotalSeconds, 2)) s"
+Write-Output "[TIME] Cargo ($Profile, elves + elves-manager + elves-callback + elves-unpack): $([math]::Round($cargoClock.Elapsed.TotalSeconds, 2)) s"
 
 New-Item -ItemType Directory -Path $DistAppDir -Force | Out-Null
 New-Item -ItemType Directory -Path $ReleaseMirrorDir -Force | Out-Null
 $ClientExe = Join-Path $ReleaseDir "elves.exe"
 $ManagerExe = Join-Path $ReleaseDir "elves-manager.exe"
-$CmdExe = Join-Path $ReleaseDir "elves-cmd.exe"
+$CallbackExe = Join-Path $ReleaseDir "elves-callback.exe"
 $UnpackExe = Join-Path $ReleaseDir "elves-unpack.exe"
-foreach ($artifact in @($ClientExe, $ManagerExe, $CmdExe, $UnpackExe)) {
+foreach ($artifact in @($ClientExe, $ManagerExe, $CallbackExe, $UnpackExe)) {
     if (!(Test-Path -LiteralPath $artifact)) {
         throw "Expected release artifact not found: $artifact"
     }
 }
 Assert-WindowsGuiPe -ExecutablePath $ClientExe
-Assert-WindowsGuiPe -ExecutablePath $CmdExe
+Assert-WindowsGuiPe -ExecutablePath $CallbackExe
 
 # 用户要求去除 Windows 便携版（本地与 GitHub 均不再提供便携副本）；清理历史遗留的便携版文件。
 $DistWindowsDir = Join-Path $RepoRoot "dist\windows"
@@ -219,8 +219,8 @@ foreach ($obsoletePortablePattern in @("Elves-*-windows-x64.exe", "Elves-*-windo
     }
 }
 
-# 清理历史旧管理器名；当前安装输入明确保留 Elves 客户端、独立代理管理器及打包用临时解压器。
-foreach ($obsoleteName in @("elves-management.exe")) {
+# 清理历史旧管理器与过渡期回调程序名；当前安装输入明确保留 Elves 客户端、独立代理管理器、无窗口轻量回调器及打包用临时解压器。
+foreach ($obsoleteName in @("elves-management.exe", "elves-cmd.exe")) {
     Remove-Item -LiteralPath (Join-Path $DistAppDir $obsoleteName) -Force -ErrorAction SilentlyContinue
 }
 # 旧版构建目录可能留下分散工具；它们已内嵌客户端，安装输入只保留单个程序。
@@ -238,7 +238,7 @@ $verifyClock = [Diagnostics.Stopwatch]::StartNew()
 Invoke-Checked -FilePath $NodePath -Arguments @($BuildInputVerifier, $RepoRoot, $ReleaseDir) -WorkingDirectory $RepoRoot
 # Elves 客户端自带本机后台工具；独立管理器只负责管理代理和会话，不重复嵌入工具。
 Invoke-Checked -FilePath $NodePath -Arguments @($ToolRuntimeVerifier, $RepoRoot, "--embedded", $ClientExe) -WorkingDirectory $RepoRoot
-foreach ($artifact in @($ClientExe, $ManagerExe, $CmdExe, $UnpackExe)) {
+foreach ($artifact in @($ClientExe, $ManagerExe, $CallbackExe, $UnpackExe)) {
     $sourceHash = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash
     $leafName = Split-Path -Leaf $artifact
     # target/release 中的 exe 与 deps 产物是硬链接，需先删除再复制，避免改写 cargo 缓存

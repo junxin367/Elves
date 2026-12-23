@@ -1280,7 +1280,7 @@ name = "elves-assets"
 version = "0.2.0"
 
 [[package]]
-name = "elves-cmd"
+name = "elves-callback"
 version = "0.2.0"
 dependencies = [
  "elves-core",

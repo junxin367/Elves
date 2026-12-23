@@ -76,15 +76,31 @@ flowchart TB
 | --- | --- |
 | `apps/elves/` | Elves Windows 客户端、原生窗口、启动、本机文件能力与安装迁移入口 |
 | `crates/elves-assets/` | 客户端与 Harness 共用的内嵌网页资源，不包含执行或授权逻辑 |
-| `crates/elves-harness/` | Harness 服务、原生执行引擎、业务 SQLite、共享查询缓存、安装迁移及远程授权 |
-| `crates/elves-core/` | 设置、模型能力、协议代理及原生供应商配置 |
+| `crates/elves-callback/` | Windows 本机无窗口轻量反向回调器（`elves-callback.exe` / `-debug.exe`），承载后台官方 TUI `statusLine` 落盘与受管钩子评估 |
+| `crates/elves-harness/` | Harness 服务、原生执行引擎、WSL 常驻脚本池（`wsl_worker`）、业务 SQLite、共享查询缓存、安装迁移及远程授权 |
+| `crates/elves-core/` | 设置、模型能力、协议代理、原生供应商配置、文件锁容错（`fs_lock`）及加速执行器原语（`fast_exec` / `harness_callbacks`） |
 | `crates/elves-session-store/` | Harness 规范化会话、轮次与大输出的 SQLite 存储，支持独立数据库或复用 Harness 连接 |
+| `crates/elves-unpack/` | Windows 安装阶段释放至临时目录的轻量 zstd 载荷流式解压与 SHA-256 校验器（不安装到目标目录） |
 | `apps/elves-management/` | 代理管理器的 React/Vite 前端，构建为独立 Tauri 管理器资源 |
 | `apps/elves-manager/` | 独立代理管理器的 Tauri 壳、管理命令桥和代理服务启动入口 |
 | `assets/harness/` | Elves 与 Harness 网页共用的工作区资源 |
 | `apps/elves-android/` | Android 远程接入容器，使用 `com.junxin367.elves` 并保留正式签名 |
 
-依赖方向为客户端调用 Harness，Harness 使用 core 与 data，data 使用 core；客户端与 Harness 共用 assets。core 不依赖 Harness 或桌面窗口。管理接口使用固定白名单；所有执行仍经过目标原生实例，禁止桥接 Codex App。
+依赖方向为客户端调用 Harness，Harness 使用 core 与 data，data 使用 core；客户端与 Harness 共用 assets，`elves-callback` 仅依赖 `elves-core`。core 不依赖 Harness 或桌面窗口。管理接口使用固定白名单；所有执行仍经过目标原生实例，禁止桥接 Codex App。
+
+## 加速执行器（`harness-exec`）与文件锁容错边界
+
+正式交互式架构图与新旧对比存档：[architecture/harness-exec-architecture.html](architecture/harness-exec-architecture.html)（索引见 [architecture/README.md](architecture/README.md)）。
+
+`harness-exec`（加速执行器）是**仅供 Elves Harness 内部使用**的无窗口进程执行、跨 WSL 常驻复用与轻量反向回调提速子系统，与外部 `fastsh` 概念彻底脱钩，**严禁向 Codex、Claude、Antigravity Agent 暴露 MCP 工具、`cmd.exe` 垫片或环境变量**。按「调用方向 × 适用端」正交划分为 3 块职责：
+
+| 正交组件 | 代码落点 | 调用方向与适用端 | 核心机制 |
+| --- | --- | --- | --- |
+| **1. 子进程快原语** | `crates/elves-core/src/fast_exec.rs`（联动 `process.rs`） | Harness **向外调**外部 CLI（通用，重点优化 Windows） | Win32 `ProcessJob` 整树托管、主进程退出后 `150ms` 孤儿管道快速排空截断、纯 Rust `which_all_on_path`（`< 0.05ms` 替代 `where.exe`）、`sanitize_command_verb` 日志脱敏 |
+| **2. WSL 常驻脚本池** | `crates/elves-harness/src/wsl_worker.rs`（回退 `wsl_python.rs`） | Harness **跨边界调** WSL 内置脚本（**仅 WSL**，唯一常驻组件） | 按 `(distribution, user, login_shell)` 最多保留 2 个 `python3 -I -u` 进程、60s 空闲回收（不阻塞 WSL 自动休眠）、64 项 SHA-256 编译字节码缓存（热往返 `< 3ms` vs 冷启 `245–322ms`）；Windows 本机由常驻原生 Rust 内存直跑，不设本地脚本池、不依赖本机安装 Python |
+| **3. 无窗口轻量回调器** | `crates/elves-callback/` + `crates/elves-core/src/harness_callbacks.rs` | 外部官方 TUI 或手动受管钩子**反向回调** Harness（**仅 Windows 本机**） | `windows_subsystem = "windows"` 极简原生二进制（冷启 `~14ms` 零弹窗，对比 PowerShell `300–800ms` 与主程序 `~529ms`）；仅受理 `--agy-statusline-sink <quota\|rewind>` 与 `--managed-hook <name>`，经 `resolve_callback_executable` 严格限定同目录寻址并在缺失时回退 `elves.exe` |
+
+**独立文件 I/O 锁容错边界（不属于 `harness-exec`）**：`crates/elves-core/src/fs_lock.rs`（`is_file_locked_error`、`retry_on_file_locked`、`read_bytes_with_lock_retry`、`replace_file_with_lock_retry`）采用 `[10, 25, 50, 100]ms` 短有界退避（上限 `185ms`）与 `MoveFileExW` 原子替换，专用于抵御 Windows Defender 扫描或外部 CLI 并发刷新引起的瞬态共享锁（Win32 `32/33`），归属存储与配置文件读写稳定性原语。
 
 ## 启动与代理
 

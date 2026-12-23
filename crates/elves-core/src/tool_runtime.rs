@@ -52,7 +52,7 @@ impl ToolRuntimeInfo {
 ///
 /// 用户要求服务模式不依赖 Codex App 或用户 PATH；只修改新建子进程的环境，
 /// 不写入系统/用户 PATH。自带文件缺失或校验失败时保留外部 PATH，允许降级运行。
-/// 用户要求（2026-12-23）：命令加速只供 Harness 内部使用，不得经此把 `elves-cmd` 暴露给 agent；
+/// 用户要求（2026-12-23）：`harness-exec` 加速执行器仅供 Harness 内部使用，不得经此把 `elves-callback` 暴露给 agent；
 /// Claude、Antigravity 不走这里，保持用户自己的环境。
 pub fn apply_to_command(command: &mut Command) -> ToolRuntimeInfo {
     let original_path = env::var_os("PATH");

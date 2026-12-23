@@ -22,3 +22,9 @@
 - 源文件：[elves-transport-concurrency.drawio](elves-transport-concurrency.drawio) · 矢量图：[elves-transport-concurrency.drawio.svg](elves-transport-concurrency.drawio.svg) · 高清图：[elves-transport-concurrency.drawio.png](elves-transport-concurrency.drawio.png)
 
 ![Elves 双平面传输与并发架构](elves-transport-concurrency.drawio.png)
+
+## 3. 加速执行器（`harness-exec`）定稿架构与新旧对比图
+
+2026-12-23 方案 A+ 定稿归档：展示 `harness-exec`（加速执行器）与外部 `fastsh` / Agent 的硬隔离边界、「调用方向 × 适用端」三块正交职责（`fast_exec.rs` 子进程快原语、`wsl_worker.rs` WSL 常驻脚本池、`crates/elves-callback` + `resolve_callback_executable` 无窗口轻量回调器）、独立拆出的 `crates/elves-core/src/fs_lock.rs` 文件 I/O 锁容错轨道，以及重构前后并排对比与冷启动实测剖析。
+
+- 交互式架构图存档：[harness-exec-architecture.html](harness-exec-architecture.html)（可直接用浏览器打开，支持深浅色切换与 4 视图页签）
