@@ -13,6 +13,7 @@ import {
   fileMentionHostByElement,
   focusPromptEditorAtEnd,
   getMountedProseMirrorRuntime,
+  isBlockedByCompactApproval,
   lastInputMetaByElement,
   mountedRuntimeByElement,
   mountedRuntimeByHandle,
@@ -86,6 +87,7 @@ export {
   focusPromptEditorAtEnd,
   formatFileMentionLimitError,
   getMountedProseMirrorRuntime,
+  isBlockedByCompactApproval,
   notifyPromptEndFocusSync,
   registerPromptEndFocusSyncListener,
   registerPromptFileMentionHostContext,
@@ -363,6 +365,11 @@ function buildPromptEditorHandle(mountOptions: PromptEditorMountOptions, state: 
       state.activeController?.syncEditable();
     },
     focus: () => {
+      // 用户要求（2026-12-23）：审批/问答紧凑态下拒绝未授权程序性聚焦（含异步挂载 pendingFocus），避免先拉起软键盘再被踢收导致闪烁。
+      if (isBlockedByCompactApproval(element)) {
+        state.pendingFocus = false;
+        return;
+      }
       const controller = state.activeController;
       if (controller) {
         if (!controller.view.isDestroyed) {
@@ -599,7 +606,9 @@ function createPromptEditorInstance(
     }
     if (state.pendingFocus && !state.destroyed && !controller.view.isDestroyed) {
       state.pendingFocus = false;
-      if (pendingFocusEndByHandle.has(handle)) {
+      if (isBlockedByCompactApproval(element)) {
+        pendingFocusEndByHandle.delete(handle);
+      } else if (pendingFocusEndByHandle.has(handle)) {
         pendingFocusEndByHandle.delete(handle);
         focusPromptEditorAtEnd(handle);
       } else {
@@ -666,8 +675,9 @@ let defaultPromptBridge: PromptEditorBridge | null = null;
  *
  * 编辑器焦点、选区与紧凑态联动规范（同步核对原 prompt-editor.js:63,353,376,555,826 与 composer-approval-focus.js:79,114）：
  * - 用户要求（UI-004）：统一称“思考深度”，文案真源位于根目录 display-labels.js 与 settingsModel.ts；
- * - 用户要求切换会话时即使编辑区无内容也将光标焦点放入编辑区；遵循跨端焦点规范：PC 端（Elves 客户端与 PC 网页含窄窗）自动聚焦，
- *   Android App 与纯触屏移动网页不因空输入框自动唤起软键盘；右侧同文档侧边会话面板拥有独立编辑器实例与焦点调度；
+ * - 用户要求切换会话时 PC 端（Elves 客户端与 PC 网页含窄窗）自动聚焦编辑区，
+ *   Android App 与纯触屏移动网页无论空编辑区、文本草稿或行内标签均不自动聚焦以免唤起软键盘造成闪烁；
+ *   右侧同文档侧边会话面板拥有独立编辑器实例与焦点调度，共用环境与审批紧凑态门禁；
  * - 用户要求切换会话后有内容从末尾续写、无内容在 PC 端也将光标放入编辑区；数值末尾还须越过尾部 Skill/目标/定时标签，不改写草稿；
  * - 用户要求定时标签与光标间自动留一个实际空格；只补缺失的首空格，正文、Skill、行内文件提及与行内短引用的原位置同步后移；
  * - 用户要求问答/审核弹窗展开时输入区收紧为两行紧凑态（编辑区固定单行 24px + 下方原有按钮行）；处于紧凑态时不写死内联高度，

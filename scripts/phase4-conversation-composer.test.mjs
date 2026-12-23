@@ -12776,12 +12776,33 @@ test("[LP-0575] 切会话光标定位末尾、空编辑区跨端焦点与延迟�
     "纯触屏移动网页空编辑区不自动聚焦",
   );
 
-  // 2) 有内容全端定位末尾；空编辑区仅 PC/Elves 聚焦
+  // 2) PC/Elves 有内容定位末尾且空编辑区按 allowEmpty 聚焦；Android / 纯触屏任何内容均不自动聚焦弹软键盘（2026-12-23）
   assert.equal(pmBridgeMod.canAutoFocusPrompt({ text: "", hasInlineTokens: false }, { allowEmpty: false }), false);
   assert.equal(
+    pmBridgeMod.canAutoFocusPrompt(
+      { text: "提交相关代码推送", hasInlineTokens: false },
+      { allowEmpty: true, isAndroidContainer: true, isDesktopClient: false },
+    ),
+    false,
+    "Android 有文本草稿时不自动聚焦弹软键盘",
+  );
+  assert.equal(
     pmBridgeMod.canAutoFocusPrompt({ text: "", hasInlineTokens: true }, { allowEmpty: true, isAndroidContainer: true, isDesktopClient: false }),
+    false,
+    "Android 仅含行内标签时不自动聚焦弹软键盘",
+  );
+  assert.equal(
+    pmBridgeMod.canAutoFocusPrompt(
+      { text: "已有草稿", hasInlineTokens: false },
+      { allowEmpty: true, isAndroidContainer: false, isDesktopClient: false, matchMedia: () => ({ matches: true }) },
+    ),
+    false,
+    "纯触屏移动网页有文本草稿时不自动聚焦弹软键盘",
+  );
+  assert.equal(
+    pmBridgeMod.canAutoFocusPrompt({ text: "保留草稿", hasInlineTokens: false }, { allowEmpty: false, isAndroidContainer: false, isDesktopClient: true }),
     true,
-    "Android/纯触屏仅含行内标签时仍自动聚焦末尾",
+    "Elves 客户端有草稿时仍自动聚焦末尾",
   );
 
   // 3) 延迟聚焦控制器：立即定位一次并释放监听、disabled 等待解禁后定位、14 种交互/归属/环境取消条件
@@ -12880,16 +12901,35 @@ test("[LP-0575] 切会话光标定位末尾、空编辑区跨端焦点与延迟�
     assert.equal(delayed.state.focusedOffsets[0], initText.length);
   }
 
-  // Android / 纯触屏空编辑区不聚焦，有行内芯片时聚焦末尾
+  // Android / 纯触屏空编辑区、文本草稿与行内标签均不自动聚焦弹软键盘（2026-12-23）
   for (const env of [{ android: true }, { coarseTouch: true }]) {
     const m = makeFocusHarness({ ...env, text: "" });
     m.ctrl.request();
     assert.equal(m.state.focusCalls, 0);
+    m.state.text = "提交相关代码推送";
+    m.ctrl.request();
+    assert.equal(m.state.focusCalls, 0);
+    m.state.text = "";
     m.state.hasInlineTokens = true;
     m.ctrl.request();
-    assert.equal(m.state.focusCalls, 1);
-    assert.equal(m.state.focusedOffsets[0], 0);
+    assert.equal(m.state.focusCalls, 0);
   }
+
+  // 紧凑态聚焦拦截：未授权程序性聚焦被拦，用户主动授权（250ms 内）或键盘导航放行
+  assert.equal(typeof pmBridgeMod.isBlockedByCompactApproval, "function", "prosemirrorPromptBridge 须导出 isBlockedByCompactApproval");
+  const makeCompactEl = ({ compact, hostAuthAt = 0, innerAuthAt = 0 }) => ({
+    _authorizedEditFocusAt: hostAuthAt,
+    closest: sel => (compact && sel === ".composer.is-compact-for-approval" ? {} : null),
+    querySelector: sel => (sel === '[contenteditable="true"]' ? { _authorizedEditFocusAt: innerAuthAt } : null),
+  });
+  const docPointer = { documentElement: { dataset: { inputModality: "pointer" } } };
+  const docKeyboard = { documentElement: { dataset: { inputModality: "keyboard" } } };
+  assert.equal(pmBridgeMod.isBlockedByCompactApproval(makeCompactEl({ compact: true }), { nowMs: 1000, doc: docPointer }), true);
+  assert.equal(pmBridgeMod.isBlockedByCompactApproval(makeCompactEl({ compact: true, hostAuthAt: 900 }), { nowMs: 1000, doc: docPointer }), false);
+  assert.equal(pmBridgeMod.isBlockedByCompactApproval(makeCompactEl({ compact: true, innerAuthAt: 900 }), { nowMs: 1000, doc: docPointer }), false);
+  assert.equal(pmBridgeMod.isBlockedByCompactApproval(makeCompactEl({ compact: true, hostAuthAt: 600 }), { nowMs: 1000, doc: docPointer }), true);
+  assert.equal(pmBridgeMod.isBlockedByCompactApproval(makeCompactEl({ compact: true }), { nowMs: 1000, doc: docKeyboard }), false);
+  assert.equal(pmBridgeMod.isBlockedByCompactApproval(makeCompactEl({ compact: false }), { nowMs: 1000, doc: docPointer }), false);
 
   // 14 种等待期取消条件
   const cancels = [
@@ -12935,11 +12975,69 @@ test("[LP-0575] 切会话光标定位末尾、空编辑区跨端焦点与延迟�
     );
   }
 
-  // 4) WorkspaceRootApp 切换会话草稿恢复后调用 requestPromptEndFocus（同会话刷新不重置选区）
+  // 4) WorkspaceRootApp、QuestionDeckCard 与 SideSessionViewParts 门禁核对
   const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
   assert.match(rootSrc, /createPromptEndFocusController\(/, "WorkspaceRootApp 须接入 createPromptEndFocusController");
   assert.match(rootSrc, /promptEndFocus\.request\(/, "WorkspaceRootApp 切会话草稿恢复后须触发 promptEndFocus.request()");
+  assert.match(rootSrc, /canTakeFocus:\s*!snap\.isAndroidContainer && !externalEditableFocused/, "promptEndFocusRef 须叠加 !snap.isAndroidContainer");
+  assert.match(
+    rootSrc,
+    /if \(params\.canTakeFocus \? params\.canTakeFocus\(\) : true\) \{\s*params\.requestPromptEndFocus\?\.\(\);/,
+    "orchestrateSessionSwitchPromptFocusSync 非新建分支须遵守 canTakeFocus",
+  );
   assert.ok(typeof rootMod.shouldAutoFocusComposerOnSessionSwitch === "function", "保留现有 shouldAutoFocusComposerOnSessionSwitch 导出");
+
+  const questionCardSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/QuestionDeckCard.tsx"), "utf8");
+  assert.match(
+    questionCardSrc,
+    /var\(--approval-available-height,60dvh\)/,
+    "QuestionDeckCard 手机端 max-h 须接入 var(--approval-available-height,60dvh) 响应软键盘 adjustResize",
+  );
+  assert.match(questionCardSrc, /var\(--approval-available-height,56dvh\)/, "QuestionDeckCard PC 端 max-h 须接入 var(--approval-available-height,56dvh)");
+
+  const sidePartsMod = await server.ssrLoadModule("/src/workspace/reader/SideSessionViewParts.tsx");
+  assert.equal(typeof sidePartsMod.shouldAutoFocusSidePane, "function", "SideSessionViewParts 须导出 shouldAutoFocusSidePane");
+  assert.equal(
+    sidePartsMod.shouldAutoFocusSidePane({ visible: true, isReadOnly: false, hasActiveDock: false, isAndroidContainer: false, isDesktopClient: true }),
+    true,
+  );
+  assert.equal(
+    sidePartsMod.shouldAutoFocusSidePane({
+      visible: true,
+      isReadOnly: false,
+      hasActiveDock: false,
+      isAndroidContainer: false,
+      isDesktopClient: false,
+      matchMedia: () => ({ matches: false }),
+    }),
+    true,
+  );
+  assert.equal(
+    sidePartsMod.shouldAutoFocusSidePane({ visible: true, isReadOnly: false, hasActiveDock: false, isAndroidContainer: true, isDesktopClient: false }),
+    false,
+    "Android 进入侧边会话不得自动聚焦编辑区",
+  );
+  assert.equal(
+    sidePartsMod.shouldAutoFocusSidePane({
+      visible: true,
+      isReadOnly: false,
+      hasActiveDock: false,
+      isAndroidContainer: false,
+      isDesktopClient: false,
+      matchMedia: () => ({ matches: true }),
+    }),
+    false,
+    "纯触屏移动网页进入侧边会话不得自动聚焦编辑区",
+  );
+  assert.equal(
+    sidePartsMod.shouldAutoFocusSidePane({ visible: true, isReadOnly: false, hasActiveDock: true, isAndroidContainer: false, isDesktopClient: true }),
+    false,
+    "侧边会话存在待处理审批/问答时 PC 端也不得抢焦",
+  );
+  assert.equal(
+    sidePartsMod.shouldAutoFocusSidePane({ visible: true, isReadOnly: true, hasActiveDock: false, isAndroidContainer: false, isDesktopClient: true }),
+    false,
+  );
 });
 
 /* ---------- LPK-pane-subagent-p1-01（LP-0565 / LP-0616 / LP-0634 / LP-0639 / LP-0623） ---------- */

@@ -597,8 +597,9 @@ export function QuestionDeckCard({
       aria-label={cardAriaLabel}
       className={cn(
         // 用户要求（6072e9be6:conversation.css & OPT-023）：三段式卡片采用 20px（手机 18px）圆角与 bg-side 语义表面色
+        // 同步接入 --approval-available-height（与 ElicitationFormCard / ApprovalDock 对齐），避免手机软键盘 adjustResize 时卡片被压扁或推出可视区
         "approval-card question-card flex w-full min-w-0 flex-col overflow-hidden rounded-[20px] max-[760px]:rounded-[18px] border border-line bg-side text-fg",
-        isMobile ? "max-h-[min(430px,60dvh)]" : "max-h-[min(460px,56dvh)]",
+        isMobile ? "max-h-[min(430px,60dvh,var(--approval-available-height,60dvh))]" : "max-h-[min(460px,56dvh,var(--approval-available-height,56dvh))]",
       )}
     >
       <QuestionDeckHeader

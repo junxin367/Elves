@@ -541,7 +541,10 @@ function orchestrateSessionSwitchPromptFocusSync(params: {
   }
   if (!params.switchedThread) return;
   params.restoreQueuedEdit?.();
-  params.requestPromptEndFocus?.();
+  // 用户要求（2026-12-23）：切入已有会话时同样遵守 canTakeFocus（含手机端禁自动聚焦），不跳过排队编辑恢复。
+  if (params.canTakeFocus ? params.canTakeFocus() : true) {
+    params.requestPromptEndFocus?.();
+  }
 }
 
 // 按 6072e9be6 恢复（LP-0113）：旧位置 assets/harness/features/composer/draft-restore.js:133-174 & scripts/conversation-pane-parity-lifecycle.test.mjs:401-480；
@@ -3389,7 +3392,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           pageLeaving: false,
           inCompactApproval: Boolean(promptEl?.closest?.(".composer.is-compact-for-approval")),
           inHiddenOrInert: Boolean(promptEl?.closest?.("[hidden],[inert]")),
-          canTakeFocus: !externalEditableFocused,
+          canTakeFocus: !snap.isAndroidContainer && !externalEditableFocused,
           text: snap.text,
           hasInlineTokens: snap.hasInlineTokens || hasDomInlineTokens,
         };

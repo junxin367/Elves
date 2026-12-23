@@ -47,6 +47,7 @@ import {
   useSideAuxiliaryControllers,
   useSideCombinedPendingReceipts,
   useSideCompactionControls,
+  useSidePaneInitialFocus,
   useSidePanePresenceAndFocus,
   useSidePromptOptimization,
   useSideSendingState,
@@ -179,6 +180,9 @@ function useSideSessionRuntime(params: {
     threadId,
     visible,
     isReadOnly,
+    isAndroidContainer: props.isAndroidContainer,
+    isDesktopClient: props.isDesktopClient,
+    skipInitialFocus: true,
     missing: missingState.missing,
     paneOnline,
     rawThread,
@@ -683,6 +687,16 @@ export function SideSessionView(props: SideSessionViewProps) {
     approval,
     runtime,
     onNotice,
+  });
+
+  // 在审批/问答投影完成后再执行侧边会话首次聚焦判定，确保手机端与存在待处理审批/问答时不抢焦弹软键盘。
+  useSidePaneInitialFocus({
+    visible: context.visible,
+    isReadOnly: meta.isReadOnly,
+    hasActiveDock: approvals.length > 0 || questions.length > 0 || elicitations.length > 0,
+    isAndroidContainer,
+    isDesktopClient,
+    editorHandleRef,
   });
 
   // 用户要求（2026-12-22）：将侧边会话划词浮动条与右键引用接入侧边自身草稿与编辑器，避免缺少 onQuoteMessage 导致无引用菜单。

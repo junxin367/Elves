@@ -14,8 +14,9 @@ import {
 import { type ClaudeGoalNoticeBannerModel, isClaudeGoalNoticeExpanded, setClaudeGoalNoticeExpanded } from "../workspaceViewProjectors";
 import { ComposerHoverTooltip } from "./ComposerToolbarMenus";
 import type { ConversationBackend, TranscriptItem } from "./conversationCoreModel";
+import { isUserInitiatedCompactFocus } from "./prosemirrorPromptBridgeHelpers";
 
-export { canRestoreFailedRecovery, describeFailedRecoveryBanner, shouldResetSlashSuppressionForOptimization };
+export { canRestoreFailedRecovery, describeFailedRecoveryBanner, isUserInitiatedCompactFocus, shouldResetSlashSuppressionForOptimization };
 
 export interface PromptEditorApprovalElement {
   isConnected?: boolean;
@@ -45,17 +46,6 @@ export function blurPromptForApproval(
     prompt._approvalBlurring = false;
   }
   return true;
-}
-
-// 按 6072e9be6 恢复（LP-0241）：旧位置 assets/harness/features/composer/composer-approval-focus.js:324-328
-export function isUserInitiatedCompactFocus(params: {
-  readonly nowMs?: number;
-  readonly recentFormPointerAt?: number;
-  readonly authorizedEditFocusAt?: number;
-  readonly inputModality?: string | null;
-}): boolean {
-  const now = params.nowMs ?? Date.now();
-  return now - (params.recentFormPointerAt ?? 0) <= 250 || now - (params.authorizedEditFocusAt ?? 0) <= 250 || params.inputModality === "keyboard";
 }
 
 /* ---------- 1. 新建会话项目与环境选择条（N-01 ~ N-05，与 .composer 顶部 1px 无缝阶梯叠合） ---------- */
