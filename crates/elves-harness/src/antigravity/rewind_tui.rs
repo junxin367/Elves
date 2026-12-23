@@ -474,6 +474,11 @@ fn is_unquoted_cmd_token_safe(raw: &str) -> bool {
                         | '>'
                         | '^'
                         | '%'
+                        | '$'
+                        | '*'
+                        | '?'
+                        | '['
+                        | ']'
                         | '!'
                         | '('
                         | ')'
@@ -522,19 +527,19 @@ pub(super) fn prepend_env_path(cmd: &mut CommandBuilder, dir: &Path) {
     }
 }
 
-/// 构造 Windows 本机原生 `elves.exe --agy-statusline-sink <mode>` 无引号回调命令。
+/// 构造本机（Windows / macOS）原生 `elves(-callback) --agy-statusline-sink <mode>` 无引号回调命令。
 /// 目标路径通过既有环境变量（`ELVES_AGY_REWIND_DIR` / `ELVES_AGY_QUOTA_STATUS`）传递；
 /// 命令串全程禁止出现双引号，依次优先：① 原路径本身无空格与 Shell 元字符；② Win32 8.3 短路径
 /// （如 `C:\PROGRA~2\Elves\elves.exe`）；③ 子进程前置 `PATH` + 裸文件名（并确认工作目录无同名遮蔽）；
-/// 均不满足时返回 `None` 自动退回无引号 `powershell.exe -EncodedCommand` 兜底。
-pub(super) fn native_windows_sink_command(
+/// 均不满足时返回 `None` 自动退回平台脚本兜底（Windows PowerShell / POSIX `UNIX_SINK`）。
+pub(super) fn native_local_sink_command(
     mode: &str,
     workspace_cwd: Option<&Path>,
 ) -> Option<NativeWindowsSinkCommand> {
-    if !cfg!(windows) {
+    if !(cfg!(windows) || cfg!(target_os = "macos")) {
         return None;
     }
-    // 用户要求后台 TUI 回调提速且零弹窗：统一通过 `resolve_callback_executable` 优先定位同目录的无窗口轻量回调器 `elves-callback`，缺失时回退主程序 `elves.exe`。
+    // 用户要求后台 TUI 回调提速且零弹窗：统一通过 `resolve_callback_executable` 优先定位同目录的无窗口轻量回调器 `elves-callback`，缺失时回退主程序。
     let exe = resolve_callback_executable(crate::service::service_executable)?;
     let normalized = normalize_trusted_workspace_path(&exe);
     let short = windows_short_path(&normalized);
@@ -581,10 +586,15 @@ fn native_windows_sink_command_for_with_short(
     }
     let parent = normalized.parent()?;
     let parent_raw = parent.to_str()?;
+    let path_list_sep = if parent_raw.starts_with('/') {
+        ':'
+    } else {
+        ';'
+    };
     if parent_raw.is_empty()
         || parent_raw
             .chars()
-            .any(|c| matches!(c, ';' | '\r' | '\n' | '\0'))
+            .any(|c| c == path_list_sep || matches!(c, '\r' | '\n' | '\0'))
     {
         return None;
     }
@@ -616,16 +626,17 @@ $dst=Join-Path $dir ('status-'+$id+'.json')
 [Console]::Write('elves-rewind')
 "#;
 
-const UNIX_SINK: &str = r#"umask 077; d="$ELVES_AGY_REWIND_DIR"; ts=$(date +%s%3N 2>/dev/null || echo "$(date +%s)000"); rnd=$(od -An -N4 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n'); id=$(printf '%016s-%s-%s' "$ts" "$$" "${rnd:-0}"); tmp="$d/.tmp-$id"; dst="$d/status-$id.json"; cat > "$tmp" && mv -f "$tmp" "$dst"; printf elves-rewind"#;
+// 兼容 GNU `date +%s%3N` 与 macOS BSD `/bin/date`（BSD `date +%s%3N` 退出码为 0 但输出字面量 `...3N`，通过纯 POSIX `case` 拦截非纯数字回落秒级 `000`）。
+const UNIX_SINK: &str = r#"umask 077; d="$ELVES_AGY_REWIND_DIR"; raw_ts=$(date +%s%3N 2>/dev/null || true); case "$raw_ts" in *[!0-9]*|"") ts="$(date +%s)000" ;; *) ts="$raw_ts" ;; esac; rnd=$(od -An -N4 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n'); id=$(printf '%016s-%s-%s' "$ts" "$$" "${rnd:-0}"); tmp="$d/.tmp-$id"; dst="$d/status-$id.json"; cat > "$tmp" && mv -f "$tmp" "$dst"; printf elves-rewind"#;
 
 fn rewind_settings_with_kind(
-    windows: bool,
+    is_local: bool,
     workspace_cwd: Option<&Path>,
 ) -> (String, bool, Option<std::path::PathBuf>) {
-    let (command, uses_native_sink, prepend_path_dir) = if windows {
-        if let Some(native) = native_windows_sink_command("rewind", workspace_cwd) {
+    let (command, uses_native_sink, prepend_path_dir) = if is_local {
+        if let Some(native) = native_local_sink_command("rewind", workspace_cwd) {
             (native.command, true, native.prepend_path_dir)
-        } else {
+        } else if cfg!(windows) {
             let bytes: Vec<_> = WINDOWS_SINK
                 .encode_utf16()
                 .flat_map(u16::to_le_bytes)
@@ -638,6 +649,8 @@ fn rewind_settings_with_kind(
                 false,
                 None,
             )
+        } else {
+            (UNIX_SINK.to_owned(), false, None)
         }
     } else {
         (UNIX_SINK.to_owned(), false, None)
@@ -681,7 +694,7 @@ fn build_command(
         None
     };
     let (settings, uses_native_sink, prepend_path_dir) =
-        rewind_settings_with_kind(cfg!(windows) && config.is_local(), local_cwd.as_deref());
+        rewind_settings_with_kind(config.is_local(), local_cwd.as_deref());
     let mut cmd;
     if config.is_local() {
         cmd = hidden_conpty_command(&config.executable);
@@ -3122,6 +3135,57 @@ if ($k.Key -eq 'Enter') {
             )
             .is_none()
         );
+
+        // 6. macOS POSIX 路径（标准 /Applications 与含空格目录）原生无引号回调与 `:` 分隔符防护。
+        let mac_direct = native_windows_sink_command_for_with_short(
+            Path::new("/Applications/Elves.app/Contents/MacOS/elves"),
+            "quota",
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            mac_direct.command,
+            "/Applications/Elves.app/Contents/MacOS/elves --agy-statusline-sink quota"
+        );
+        assert!(mac_direct.prepend_path_dir.is_none());
+
+        let mac_spaced = native_windows_sink_command_for_with_short(
+            Path::new("/Users/demo/My Apps/Elves.app/Contents/MacOS/elves"),
+            "rewind",
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(mac_spaced.command, "elves --agy-statusline-sink rewind");
+        assert_eq!(
+            mac_spaced.prepend_path_dir.as_deref(),
+            Some(Path::new("/Users/demo/My Apps/Elves.app/Contents/MacOS"))
+        );
+        // 无空格且含 `:` 的 POSIX 路径可直接走无引号命令执行（`:` 并非 POSIX shell 元字符）；
+        // 含空格等需回退 `PATH` 前置查找时，`:` 是 `PATH` 分隔符，必须拦截并退回平台脚本兜底。
+        let mac_colon_direct = native_windows_sink_command_for_with_short(
+            Path::new("/Users/demo/colon:dir/Elves.app/Contents/MacOS/elves"),
+            "rewind",
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            mac_colon_direct.command,
+            "/Users/demo/colon:dir/Elves.app/Contents/MacOS/elves --agy-statusline-sink rewind"
+        );
+        assert!(mac_colon_direct.prepend_path_dir.is_none());
+        assert!(
+            native_windows_sink_command_for_with_short(
+                Path::new("/Users/demo/bad dir:x/Elves.app/Contents/MacOS/elves"),
+                "rewind",
+                None,
+                None,
+            )
+            .is_none()
+        );
+        assert!(UNIX_SINK.contains("*[!0-9]*"));
     }
 
     #[test]

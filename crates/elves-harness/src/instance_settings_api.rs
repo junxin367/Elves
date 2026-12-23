@@ -2664,20 +2664,108 @@ pub(super) async fn launch_instance_login(
         agy_mode,
     )?;
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
-        let local_home = directories::BaseDirs::new()
-            .map(|dirs| dirs.home_dir().to_path_buf())
-            .filter(|path| path.is_dir())
-            .or_else(|| {
-                (!target.home.trim().is_empty())
-                    .then(|| std::path::PathBuf::from(target.home.trim()))
-                    .filter(|path| path.is_dir())
-            })
-            .unwrap_or_else(|| std::env::temp_dir());
+        return launch_instance_login_desktop(state, target, environment, instance, &spec).await;
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (state, target, environment, instance);
+        Err(ApiError::new(
+            422,
+            format!(
+                "当前平台暂不支持自动打开终端，请手动执行 {}",
+                spec.display_command
+            ),
+        ))
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn resolve_local_login_home(target: &ConfigFile) -> std::path::PathBuf {
+    directories::BaseDirs::new()
+        .map(|dirs| dirs.home_dir().to_path_buf())
+        .filter(|path| path.is_dir())
+        .or_else(|| {
+            (!target.home.trim().is_empty())
+                .then(|| std::path::PathBuf::from(target.home.trim()))
+                .filter(|path| path.is_dir())
+        })
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn spawn_agy_terminal_login_watcher(
+    antigravity: std::sync::Arc<crate::antigravity::Antigravity>,
+    agy_cfg: crate::antigravity::acp::EnvConfig,
+    instance_id: String,
+    watch_token: u64,
+    login_lease: Option<crate::antigravity::agy_update::AgyProcessLease>,
+    agy_signal_path: Option<std::path::PathBuf>,
+    wait_for_terminal_exit: bool,
+) {
+    tokio::spawn(async move {
+        let _login_lease = login_lease;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+        let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
+        loop {
+            interval.tick().await;
+            if !antigravity.is_accepting() || std::time::Instant::now() >= deadline {
+                break;
+            }
+            if let Some(ref signal_path) = agy_signal_path
+                && signal_path.is_file()
+            {
+                let content = std::fs::read_to_string(signal_path).unwrap_or_default();
+                for _ in 0..3 {
+                    if std::fs::remove_file(signal_path).is_ok() || !signal_path.exists() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                drop(_login_lease);
+                let outcome = parse_login_signal(&content);
+                if outcome.succeeded {
+                    antigravity
+                        .on_terminal_login_completed(&agy_cfg, watch_token, outcome.email)
+                        .await;
+                } else {
+                    antigravity.clear_login_watch_if_token(&instance_id, watch_token);
+                }
+                return;
+            }
+            // 交互式引导+登录期间，用户完成 OAuth 后可能仍在走配色引导步骤：
+            // 即使轮询已提前探测到登录并清除了 watch_token，也必须继续持有 helper 租约等待终端退出信号，
+            // 以便在引导彻底落盘后再次触发 `on_terminal_login_completed` 补齐邮箱。
+            if !wait_for_terminal_exit
+                && !antigravity.is_login_watch_token_active(&instance_id, watch_token)
+            {
+                break;
+            }
+        }
+        if let Some(ref signal_path) = agy_signal_path {
+            let _ = std::fs::remove_file(signal_path);
+            let _ = std::fs::remove_file(format!("{}.email", signal_path.display()));
+        }
+    });
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+async fn launch_instance_login_desktop(
+    state: &WebState,
+    target: &ConfigFile,
+    environment: &crate::preferences::Environment,
+    instance: &str,
+    spec: &LoginCliSpec,
+) -> Result<Value, ApiError> {
+    let local_home = resolve_local_login_home(target);
+    let agy_cfg = (target.backend == "antigravity")
+        .then(|| target.antigravity_config.clone())
+        .flatten();
+
+    #[cfg(windows)]
+    let (agy_signal_path, cleanup_paths, launch_task) = {
         let terminal = crate::terminal_launch::find_windows_terminal();
-        // 优先使用 state_dir/login-signals；同时校验盘符绝对路径（剥离 `\\?\`）与真实可写性，
-        // 若目录只读或路径含不兼容字符则自动回退到系统临时目录。
         let is_local = environment.distribution.trim().is_empty();
         let signal_dir = crate::terminal_launch::pick_windows_signal_dir(
             state.controller.state_dir.join("login-signals"),
@@ -2692,9 +2780,6 @@ pub(super) async fn launch_instance_login(
         if let Some(ref dir) = signal_dir {
             crate::open_in::windows::cleanup_stale_signal_files(dir);
         }
-        let agy_cfg = (target.backend == "antigravity")
-            .then(|| target.antigravity_config.clone())
-            .flatten();
         let agy_signal_path = agy_cfg.as_ref().and_then(|_| {
             signal_dir
                 .as_ref()
@@ -2702,7 +2787,7 @@ pub(super) async fn launch_instance_login(
         });
         let mut agy_capture_ps1: Option<std::path::PathBuf> = None;
         let login_script = if let Some(ref dir) = signal_dir {
-            if environment.distribution.trim().is_empty() {
+            if is_local {
                 if spec.disable_agy_auto_update
                     && !spec.interactive_agy_onboarding
                     && let Some(ref sig_path) = agy_signal_path
@@ -2710,7 +2795,7 @@ pub(super) async fn launch_instance_login(
                     let email_path =
                         std::path::PathBuf::from(format!("{}.email", sig_path.display()));
                     let ps1_path = dir.join(format!("login-capture-{}.ps1", uuid::Uuid::new_v4()));
-                    if let Ok(ps1_text) = render_windows_login_capture_ps1(&spec, &email_path)
+                    if let Ok(ps1_text) = render_windows_login_capture_ps1(spec, &email_path)
                         && std::fs::write(&ps1_path, ps1_text).is_ok()
                     {
                         agy_capture_ps1 = Some(ps1_path);
@@ -2718,7 +2803,7 @@ pub(super) async fn launch_instance_login(
                 }
                 let batch_path = dir.join(format!("login-{}.cmd", uuid::Uuid::new_v4()));
                 let script_text = render_windows_login_batch_script(
-                    &spec,
+                    spec,
                     agy_signal_path.as_deref(),
                     agy_capture_ps1.as_deref(),
                 )?;
@@ -2731,7 +2816,7 @@ pub(super) async fn launch_instance_login(
                 Some(batch_path)
             } else {
                 let shell_path = dir.join(format!("login-{}.sh", uuid::Uuid::new_v4()));
-                let script_text = render_wsl_login_shell_script(&spec, agy_signal_path.as_deref());
+                let script_text = render_wsl_login_shell_script(spec, agy_signal_path.as_deref());
                 std::fs::write(&shell_path, script_text).map_err(|error| {
                     ApiError::new(500, format!("无法准备登录终端脚本：{error}"))
                 })?;
@@ -2741,7 +2826,7 @@ pub(super) async fn launch_instance_login(
             None
         };
         let request = match build_windows_login_launch_request(
-            &spec,
+            spec,
             &environment.distribution,
             &environment.user,
             &local_home,
@@ -2760,146 +2845,136 @@ pub(super) async fn launch_instance_login(
                 return Err(error);
             }
         };
+        let mut cleanup = Vec::new();
+        if let Some(p) = login_script {
+            cleanup.push(p);
+        }
+        if let Some(p) = agy_capture_ps1 {
+            cleanup.push(p);
+        }
+        let fut = tokio::task::spawn_blocking(move || {
+            crate::desktop_launch::start_visible_app(&request)
+                .map_err(|error| ApiError::new(422, format!("无法打开登录终端：{error}")))
+        });
+        (agy_signal_path, cleanup, fut)
+    };
 
-        // 在脚本落盘与启动请求构建均成功后，再清理冷却、开启 Antigravity 5 分钟登录等待窗口并登记 `agy_update` 进程租约；
-        // 若后续 `start_visible_app` 失败立即释放租约、回滚 watch token 并清理临时脚本，避免悬空状态。
-        let mut agy_watch_token: Option<u64> = None;
-        match target.backend.as_str() {
-            "claude" => {
+    #[cfg(target_os = "macos")]
+    let (agy_signal_path, cleanup_paths, launch_task) = {
+        if !environment.distribution.trim().is_empty() {
+            return Err(ApiError::new(400, "macOS 不支持启动 WSL 实例登录终端"));
+        }
+        let signal_dir =
+            crate::open_in::macos::pick_macos_login_signal_dir(&state.controller.state_dir)
+                .ok_or_else(|| ApiError::new(500, "无法准备 macOS 登录终端临时脚本目录"))?;
+        let agy_signal_path = agy_cfg
+            .as_ref()
+            .map(|_| signal_dir.join(format!("agy-{}.done", uuid::Uuid::new_v4())));
+        let owned_exe = spec.executable.clone();
+        let owned_args: Vec<String> = spec.args.iter().map(|s| (*s).to_owned()).collect();
+        let owned_title = spec.window_title.clone();
+        let disable_update = spec.disable_agy_auto_update;
+        let onboarding = spec.interactive_agy_onboarding;
+        let sig_for_script = agy_signal_path.clone();
+        let fut = tokio::task::spawn_blocking(move || {
+            let borrowed_args: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+            let mac_spec = crate::open_in::macos::MacosLoginScriptSpec {
+                executable: &owned_exe,
+                args: &borrowed_args,
+                home_dir: &local_home,
+                window_title: &owned_title,
+                disable_agy_auto_update: disable_update,
+                interactive_agy_onboarding: onboarding,
+                signal_path: sig_for_script.as_deref(),
+            };
+            crate::open_in::macos::prepare_and_open_login_script(&signal_dir, &mac_spec)
+                .map(|(_, pending)| pending)
+        });
+        (agy_signal_path, Vec::<std::path::PathBuf>::new(), fut)
+    };
+
+    let mut agy_watch_token: Option<u64> = None;
+    match target.backend.as_str() {
+        "claude" => {
+            state
+                .controller
+                .engines
+                .claude()
+                .clear_account_profile_probe_cooldown(instance)
+                .await;
+        }
+        "antigravity" => {
+            agy_watch_token = Some(
                 state
                     .controller
                     .engines
-                    .claude()
-                    .clear_account_profile_probe_cooldown(instance)
-                    .await;
-            }
-            "antigravity" => {
-                agy_watch_token = Some(
-                    state
-                        .controller
-                        .engines
-                        .antigravity()
-                        .begin_login_watch(instance)
-                        .await,
-                );
-            }
-            _ => {}
+                    .antigravity()
+                    .begin_login_watch(instance)
+                    .await,
+            );
         }
-        // 遵守 Antigravity 约束：启动可见登录终端运行 `agy acp --login` 期间持有 helper 租约，
-        // 防止后台 `agy_update` 调度器并发升级与登录进程冲突。
-        let agy_login_lease = agy_cfg
-            .as_ref()
-            .map(crate::antigravity::agy_update::lease_helper);
+        _ => {}
+    }
+    let agy_login_lease = agy_cfg
+        .as_ref()
+        .map(crate::antigravity::agy_update::lease_helper);
 
-        let launch_result =
-            tokio::task::spawn_blocking(move || crate::desktop_launch::start_visible_app(&request))
-                .await
-                .map_err(|error| ApiError::new(503, format!("无法打开登录终端：{error}")))
-                .and_then(|res| {
-                    res.map_err(|error| ApiError::new(422, format!("无法打开登录终端：{error}")))
-                });
-        let pending = match launch_result {
-            Ok(pending) => pending,
-            Err(error) => {
-                drop(agy_login_lease);
-                if let Some(watch_token) = agy_watch_token {
-                    state
-                        .controller
-                        .engines
-                        .antigravity()
-                        .clear_login_watch_if_token(instance, watch_token);
-                }
-                if let Some(ref script_path) = login_script {
-                    let _ = std::fs::remove_file(script_path);
-                }
-                if let Some(ref ps1_path) = agy_capture_ps1 {
-                    let _ = std::fs::remove_file(ps1_path);
-                }
-                return Err(error);
-            }
-        };
-        if let (Some(agy_cfg), Some(watch_token)) = (agy_cfg, agy_watch_token) {
-            let antigravity = state.controller.engines.antigravity().clone();
-            let instance_id = instance.to_owned();
-            let wait_for_terminal_exit = spec.interactive_agy_onboarding;
-            tokio::spawn(async move {
-                let _login_lease = agy_login_lease;
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
-                let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
-                loop {
-                    interval.tick().await;
-                    if !antigravity.is_accepting() || std::time::Instant::now() >= deadline {
-                        break;
-                    }
-                    if let Some(ref signal_path) = agy_signal_path
-                        && signal_path.is_file()
-                    {
-                        let content = std::fs::read_to_string(signal_path).unwrap_or_default();
-                        for _ in 0..3 {
-                            if std::fs::remove_file(signal_path).is_ok() || !signal_path.exists() {
-                                break;
-                            }
-                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                        }
-                        drop(_login_lease);
-                        let outcome = parse_login_signal(&content);
-                        if outcome.succeeded {
-                            antigravity
-                                .on_terminal_login_completed(&agy_cfg, watch_token, outcome.email)
-                                .await;
-                        } else {
-                            antigravity.clear_login_watch_if_token(&instance_id, watch_token);
-                        }
-                        return;
-                    }
-                    // 交互式引导+登录期间，用户完成 OAuth 后可能仍在走配色引导步骤：
-                    // 即使轮询已提前探测到登录并清除了 watch_token，也必须继续持有 helper 租约等待终端退出信号，
-                    // 以便在引导彻底落盘后再次触发 `on_terminal_login_completed` 补齐邮箱。
-                    if !wait_for_terminal_exit
-                        && !antigravity.is_login_watch_token_active(&instance_id, watch_token)
-                    {
-                        break;
-                    }
-                }
-                if let Some(ref signal_path) = agy_signal_path {
-                    let _ = std::fs::remove_file(signal_path);
-                    let _ = std::fs::remove_file(format!("{}.email", signal_path.display()));
-                }
-            });
-        }
-        let outcome = tokio::task::spawn_blocking(move || pending.wait_foreground())
-            .await
-            .unwrap_or(crate::desktop_launch::LaunchOutcome { foreground: false });
-        let launch_message = if spec.interactive_agy_onboarding {
-            format!(
-                "已在终端启动 {}，请依次完成登录与首次引导并退出关闭窗口，页面将自动刷新。",
-                spec.display_command
-            )
-        } else {
-            format!(
-                "已在终端启动 {}，完成登录后页面将自动刷新。",
-                spec.display_command
-            )
-        };
-        Ok(json!({
-            "ok": true,
-            "launched": true,
-            "onboarding": spec.interactive_agy_onboarding,
-            "foreground": outcome.foreground,
-            "command": spec.display_command,
-            "message": launch_message
-        }))
-    }
-    #[cfg(not(windows))]
+    let pending = match launch_task
+        .await
+        .map_err(|error| ApiError::new(503, format!("无法打开登录终端：{error}")))
+        .and_then(|res| res)
     {
-        Err(ApiError::new(
-            422,
-            format!(
-                "当前平台暂不支持自动打开终端，请手动执行 {}",
-                spec.display_command
-            ),
-        ))
+        Ok(pending) => pending,
+        Err(error) => {
+            drop(agy_login_lease);
+            if let Some(watch_token) = agy_watch_token {
+                state
+                    .controller
+                    .engines
+                    .antigravity()
+                    .clear_login_watch_if_token(instance, watch_token);
+            }
+            for path in cleanup_paths {
+                let _ = std::fs::remove_file(path);
+            }
+            return Err(error);
+        }
+    };
+
+    if let (Some(agy_cfg), Some(watch_token)) = (agy_cfg, agy_watch_token) {
+        spawn_agy_terminal_login_watcher(
+            state.controller.engines.antigravity().clone(),
+            agy_cfg,
+            instance.to_owned(),
+            watch_token,
+            agy_login_lease,
+            agy_signal_path,
+            spec.interactive_agy_onboarding,
+        );
     }
+
+    let outcome = tokio::task::spawn_blocking(move || pending.wait_foreground())
+        .await
+        .unwrap_or(crate::desktop_launch::LaunchOutcome { foreground: false });
+    let launch_message = if spec.interactive_agy_onboarding {
+        format!(
+            "已在终端启动 {}，请依次完成登录与首次引导并退出关闭窗口，页面将自动刷新。",
+            spec.display_command
+        )
+    } else {
+        format!(
+            "已在终端启动 {}，完成登录后页面将自动刷新。",
+            spec.display_command
+        )
+    };
+    Ok(json!({
+        "ok": true,
+        "launched": true,
+        "onboarding": spec.interactive_agy_onboarding,
+        "foreground": outcome.foreground,
+        "command": spec.display_command,
+        "message": launch_message
+    }))
 }
 
 /// 解析 Codex CLI 可执行路径（优先本机探测结果，避免重复拼装）。

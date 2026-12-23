@@ -11,10 +11,10 @@
 //!      Claude `settings.json` 事件规则下的受管脚本文件名均 100% 原生兼容 `kebab-case`；
 //! 2. 目标环境脚本按 `<实例 Home>/.elves/hooks/<backend>/<hook-name>.<ext>` 1:1 落盘，纯标准输入/输出处理 JSON，
 //!    不依赖 Elves 后台服务在线或回环端口，命令内置存在性短路包装（脚本或二进制缺失时立即输出 `{}` 并以 `0` 退出）：
-//!    - WSL / POSIX 实例落盘 `.py` 并由 `test -f ... && python3 ... || printf '{}'` 驱动；
-//!    - Windows 本机实例（v2 默认停用全局自动注入并清理历史 v1 自动条目；仅在设置页手动安装时启用）落盘无引号 `pushd` 包装的 `.cmd`，
-//!      内部经 `resolve_callback_executable` 优先调用同目录无窗口轻量回调器 `elves-callback.exe --managed-hook elves-antigravity-cmd-timeout`
-//!      （`windows_subsystem = "windows"`，冷启约 14ms，零 Python 外部依赖，缺失时自动回退同目录 `elves.exe`）；
+//!    - WSL 发行版实例落盘 `.py` 并由 `test -f ... && python3 ... || printf '{}'` 驱动；
+//!    - Windows 与 macOS 本机实例（v2 默认改由 `agy acp` 进程级注入 `AGY_CLI_BACKGROUND_TASK_IDLE_NUDGE_SECONDS=90`，停用全局自动注入并自动清理历史 v1 条目；仅在设置页手动安装时启用）：
+//!      Windows 落盘无引号 `pushd` 包装的 `.cmd`，macOS 落盘 `/bin/sh` 包装的 `.sh`（避免未装 Xcode CLT 的 Mac 触发 `/usr/bin/python3` 系统安装弹窗），
+//!      内部统一经 `resolve_callback_executable` 调用原生回调入口（Windows 优先 `elves-callback.exe` 回退 `elves.exe`，macOS 调用 `Elves.app/Contents/MacOS/elves`，零 Python 依赖）；
 //!      经 `agy.exe 1.6.2` 二进制复核：`hookexec.newShellCommand`（`0x141e9e820`）仅设置 `SysProcAttr.CmdLine = "cmd /s /c \"...\""`，未设置 `HideWindow` 或 `CREATE_NO_WINDOW`（`0x08000000`），`hookexec.(*LocalCommandRunner).Run` 亦未修改 `SysProcAttr`。
 //! 3. 坏文件保护：若原 `hooks.json` 存在 JSON 语法损坏或非对象根结构，严禁覆盖或清空原文件，仅记诊断日志并在设置页报错；
 //! 4. 双通道卸载：支持「设置 → 扩展 → 钩子」手动卸载（记 `userRemoved: true`，保留未安装占位供随时重装）
@@ -40,7 +40,7 @@ use crate::{ApiError, HarnessAuthorization, permissions};
 pub const UNINSTALL_MANAGED_HOOKS_ARG: &str = "--uninstall-managed-hooks";
 /// 受管钩子台账文件名（正式版位于 `~/.elves/managed-hooks.json`，Debug 版物理隔离于 `~/.elves-debug/`）。
 pub const MANAGED_HOOKS_LEDGER_FILE: &str = "managed-hooks.json";
-/// v2：Windows 本机改由 Elves 派生 `agy acp` 时进程级注入 `AGY_CLI_BACKGROUND_TASK_IDLE_NUDGE_SECONDS=90`，
+/// v2：本机实例（Windows / macOS）改由 Elves 派生 `agy acp` 时进程级注入 `AGY_CLI_BACKGROUND_TASK_IDLE_NUDGE_SECONDS=90`，
 /// 不再自动向全局 `~/.gemini/config/hooks.json` 写入钩子，并对 v1 历史自动注入条目执行一次性静默清理（保留设置页显式手动安装 v2）。
 pub const HOOK_ANTIGRAVITY_COMMAND_TIMEOUT_VERSION: u32 = 2;
 pub const ANTIGRAVITY_DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 90;
@@ -53,8 +53,11 @@ const LEDGER_VERSION: u32 = 1;
 const MAX_LEDGER_BYTES: u64 = 2 * 1024 * 1024;
 const ANTIGRAVITY_HOOK_REL_DIR: &[&str] = &[".elves", "hooks", "antigravity"];
 const ANTIGRAVITY_TIMEOUT_POSIX_SCRIPT_NAME: &str = "elves-antigravity-cmd-timeout.py";
+const ANTIGRAVITY_TIMEOUT_MACOS_SCRIPT_NAME: &str = "elves-antigravity-cmd-timeout.sh";
 const ANTIGRAVITY_TIMEOUT_WINDOWS_SCRIPT_NAME: &str = "elves-antigravity-cmd-timeout.cmd";
 const ANTIGRAVITY_TIMEOUT_POSIX_WRAPPER: &str = "test -f ~/.elves/hooks/antigravity/elves-antigravity-cmd-timeout.py && python3 ~/.elves/hooks/antigravity/elves-antigravity-cmd-timeout.py || printf '{}'";
+/// macOS 本机 `/bin/sh` 短路包装：调用原生 `Elves.app/Contents/MacOS/elves --managed-hook`，零 Python 依赖、彻底避免未装 Xcode CLT 时 `/usr/bin/python3` 触发系统弹窗。
+const ANTIGRAVITY_TIMEOUT_MACOS_WRAPPER: &str = "test -f ~/.elves/hooks/antigravity/elves-antigravity-cmd-timeout.sh && /bin/sh ~/.elves/hooks/antigravity/elves-antigravity-cmd-timeout.sh || printf '{}'";
 /// Windows 本机 `cmd.exe /d /s /c` 无双引号短路包装：兼容含空格/中文 `%USERPROFILE%` 及两种 `CreateProcess` 引号转义模式，目录或脚本缺失时安全输出 `{}`。
 const ANTIGRAVITY_TIMEOUT_WINDOWS_WRAPPER: &str = r"pushd %USERPROFILE%\.elves\hooks\antigravity 2>nul && (if exist elves-antigravity-cmd-timeout.cmd (call elves-antigravity-cmd-timeout.cmd & popd) else (popd & echo {})) || echo {}";
 
@@ -599,9 +602,15 @@ const fn target_uses_windows_cmd_wrapper(is_local: bool) -> bool {
     cfg!(windows) && is_local
 }
 
+const fn target_uses_macos_sh_wrapper(is_local: bool) -> bool {
+    cfg!(target_os = "macos") && is_local
+}
+
 const fn managed_timeout_script_name(is_local: bool) -> &'static str {
     if target_uses_windows_cmd_wrapper(is_local) {
         ANTIGRAVITY_TIMEOUT_WINDOWS_SCRIPT_NAME
+    } else if target_uses_macos_sh_wrapper(is_local) {
+        ANTIGRAVITY_TIMEOUT_MACOS_SCRIPT_NAME
     } else {
         ANTIGRAVITY_TIMEOUT_POSIX_SCRIPT_NAME
     }
@@ -659,9 +668,29 @@ fn build_windows_cmd_timeout_script(user_home_fs: &Path) -> String {
     )
 }
 
+fn build_macos_sh_timeout_script_for_exe(exe_path: Option<&Path>) -> String {
+    // 显式按 POSIX `/` 绝对路径校验（而非平台相关的 `Path::is_absolute`），
+    // 确保跨平台单测在 Windows 宿主机上也能真实覆盖 macOS 脚本生成与单引号转义分支。
+    let Some(exe) = exe_path
+        .and_then(|p| p.to_str())
+        .filter(|s| s.starts_with('/') && !s.chars().any(|c| matches!(c, '\r' | '\n' | '\0')))
+    else {
+        return format!(
+            "#!/bin/sh\n# Elves managed hook: {HOOK_ANTIGRAVITY_COMMAND_TIMEOUT} (v{HOOK_ANTIGRAVITY_COMMAND_TIMEOUT_VERSION})\nprintf '{{}}'\nexit 0\n"
+        );
+    };
+    let quoted_exe = format!("'{}'", exe.replace('\'', "'\\''"));
+    format!(
+        "#!/bin/sh\n# Elves managed hook: {HOOK_ANTIGRAVITY_COMMAND_TIMEOUT} (v{HOOK_ANTIGRAVITY_COMMAND_TIMEOUT_VERSION})\nELVES_HOOK_EXE={quoted_exe}\nif [ ! -x \"$ELVES_HOOK_EXE\" ]; then\n  printf '{{}}'\n  exit 0\nfi\n\"$ELVES_HOOK_EXE\" {MANAGED_HOOK_EXEC_ARG} {HOOK_ANTIGRAVITY_COMMAND_TIMEOUT} || printf '{{}}'\nexit 0\n"
+    )
+}
+
 fn desired_timeout_script_bytes(user_home_fs: &Path, is_local: bool) -> Vec<u8> {
     if target_uses_windows_cmd_wrapper(is_local) {
         build_windows_cmd_timeout_script(user_home_fs).into_bytes()
+    } else if target_uses_macos_sh_wrapper(is_local) {
+        let exe = resolve_callback_executable(crate::service::service_executable);
+        build_macos_sh_timeout_script_for_exe(exe.as_deref()).into_bytes()
     } else {
         ANTIGRAVITY_COMMAND_TIMEOUT_SCRIPT_CONTENT
             .as_bytes()
@@ -971,6 +1000,8 @@ pub fn hook_value_points_to_managed_script(val: &Value, hook_name: &str) -> bool
 pub fn build_antigravity_command_timeout_hook_entry(enabled: bool, is_local: bool) -> Value {
     let command = if target_uses_windows_cmd_wrapper(is_local) {
         ANTIGRAVITY_TIMEOUT_WINDOWS_WRAPPER
+    } else if target_uses_macos_sh_wrapper(is_local) {
+        ANTIGRAVITY_TIMEOUT_MACOS_WRAPPER
     } else {
         ANTIGRAVITY_TIMEOUT_POSIX_WRAPPER
     };
@@ -1062,6 +1093,7 @@ fn remove_managed_script_and_empty_dirs(user_home_fs: &Path) -> bool {
     let mut removed = false;
     for name in [
         ANTIGRAVITY_TIMEOUT_POSIX_SCRIPT_NAME,
+        ANTIGRAVITY_TIMEOUT_MACOS_SCRIPT_NAME,
         ANTIGRAVITY_TIMEOUT_WINDOWS_SCRIPT_NAME,
     ] {
         let script_path = cur.join(name);
@@ -1089,14 +1121,15 @@ pub enum ReconcileHooksOutcome {
     CorruptHooksJson(String),
 }
 
-/// Windows 本机（`antigravity:local`）不再自动注入全局 `hooks.json`（避免外部独立启动 `agy.exe` 触发 `cmd /s /c` 弹窗，见会话 c75adb36）：
+/// 本机实例（`antigravity:local`，含 Windows 与 macOS）不再自动注入全局 `hooks.json`
+/// （避免 Windows 外部启动 `agy.exe` 触发 `cmd /s /c` 弹窗、避免 macOS 无 Xcode CLT 环境触发 `/usr/bin/python3` 弹窗，且消除与 `AGY_CLI_BACKGROUND_TASK_IDLE_NUDGE_SECONDS=90` 的双重叠加）：
 /// - 若台账记录为 v2 且 `user_removed == false`（即用户在设置页显式手动点击安装），放行交由常规对账维护；
 /// - 否则若发现 v1 历史自动注入的受管条目，自动从 `hooks.json` 与 `.elves/hooks/antigravity/` 清理（100% 保留用户自有钩子）。
-fn reconcile_windows_local_auto_clean(
+fn reconcile_local_auto_clean(
     state_dir: &Path,
     target: &AntigravityHookTarget<'_>,
 ) -> anyhow::Result<Option<ReconcileHooksOutcome>> {
-    if !cfg!(windows) || !target.is_local {
+    if !target.is_local {
         return Ok(None);
     }
     let key = ledger_key(target.instance_id, HOOK_ANTIGRAVITY_COMMAND_TIMEOUT);
@@ -1184,12 +1217,12 @@ fn reconcile_windows_local_auto_clean(
     Ok(Some(ReconcileHooksOutcome::AlreadyUpToDate))
 }
 
-/// 对已启用 Antigravity 实例执行幂等受管钩子自动对账（WSL 自动安装/平滑升级；Windows 本机默认改用进程级环境变量并自动清理 v1 遗留全局钩子）。
+/// 对已启用 Antigravity 实例执行幂等受管钩子自动对账（WSL 自动安装/平滑升级；Windows 与 macOS 本机默认改用进程级环境变量并自动清理 v1 遗留全局钩子）。
 pub fn reconcile_antigravity_managed_hooks(
     state_dir: &Path,
     target: &AntigravityHookTarget<'_>,
 ) -> anyhow::Result<ReconcileHooksOutcome> {
-    if let Some(local_outcome) = reconcile_windows_local_auto_clean(state_dir, target)? {
+    if let Some(local_outcome) = reconcile_local_auto_clean(state_dir, target)? {
         return Ok(local_outcome);
     }
     let key = ledger_key(target.instance_id, HOOK_ANTIGRAVITY_COMMAND_TIMEOUT);
@@ -1838,7 +1871,7 @@ mod tests {
             false
         );
 
-        // 4. Windows 本机实例（is_local = true）：默认不再自动注入全局 hooks.json，且自动迁移清理 v1 遗留钩子，同时保留显式手动安装 v2 与完整卸载闭环。
+        // 4. 本机实例（is_local = true，覆盖 Windows 与 macOS）：默认均不再自动注入全局 hooks.json，且自动迁移清理 v1 遗留钩子，同时保留显式手动安装 v2 与完整卸载闭环。
         let local_home = temp.path().join("local-home");
         let local_gemini = local_home.join(".gemini");
         let local_cfg_dir = local_gemini.join("config");
@@ -1858,83 +1891,86 @@ mod tests {
             .join("antigravity")
             .join(managed_timeout_script_name(true));
 
-        if cfg!(windows) {
-            // 4a) 模拟历史 v1 自动注入过的 hooks.json + 脚本，首次对账必须自动清理受管钩子并 100% 保留用户自有 orca-status！
-            let (_, _) = inspect_or_prepare_script_file(&local_home, true, true).unwrap();
-            assert!(local_script.is_file());
-            let mut legacy_doc = json!({
-                "orca-status": {"enabled": true, "Stop": [{"hooks": [{"command": "orca"}]}]}
-            });
-            legacy_doc[HOOK_ANTIGRAVITY_COMMAND_TIMEOUT] =
-                build_antigravity_command_timeout_hook_entry(true, true);
-            fs::write(
-                local_cfg_dir.join("hooks.json"),
-                serde_json::to_string_pretty(&legacy_doc).unwrap(),
-            )
-            .unwrap();
-            let _ = upsert_ledger_entry(
-                &state_dir,
-                ManagedHookLedgerEntry {
-                    instance_id: "antigravity:local".to_owned(),
-                    hook_name: HOOK_ANTIGRAVITY_COMMAND_TIMEOUT.to_owned(),
-                    backend: "antigravity".to_owned(),
-                    env_kind: "local".to_owned(),
-                    distribution: String::new(),
-                    user: String::new(),
-                    hooks_config_path: local_cfg_dir.join("hooks.json").display().to_string(),
-                    script_path: local_script.display().to_string(),
-                    script_version: 1,
-                    user_removed: false,
-                    updated_at_ms: 1,
-                },
-            );
+        // 4a) 模拟历史 v1 自动注入过的 hooks.json + 脚本，首次对账必须自动清理受管钩子并 100% 保留用户自有 orca-status！
+        let (_, _) = inspect_or_prepare_script_file(&local_home, true, true).unwrap();
+        assert!(local_script.is_file());
+        let mut legacy_doc = json!({
+            "orca-status": {"enabled": true, "Stop": [{"hooks": [{"command": "orca"}]}]}
+        });
+        legacy_doc[HOOK_ANTIGRAVITY_COMMAND_TIMEOUT] =
+            build_antigravity_command_timeout_hook_entry(true, true);
+        fs::write(
+            local_cfg_dir.join("hooks.json"),
+            serde_json::to_string_pretty(&legacy_doc).unwrap(),
+        )
+        .unwrap();
+        let _ = upsert_ledger_entry(
+            &state_dir,
+            ManagedHookLedgerEntry {
+                instance_id: "antigravity:local".to_owned(),
+                hook_name: HOOK_ANTIGRAVITY_COMMAND_TIMEOUT.to_owned(),
+                backend: "antigravity".to_owned(),
+                env_kind: "local".to_owned(),
+                distribution: String::new(),
+                user: String::new(),
+                hooks_config_path: local_cfg_dir.join("hooks.json").display().to_string(),
+                script_path: local_script.display().to_string(),
+                script_version: 1,
+                user_removed: false,
+                updated_at_ms: 1,
+            },
+        );
 
-            let cleaned = reconcile_antigravity_managed_hooks(&state_dir, &local_target).unwrap();
-            assert_eq!(cleaned, ReconcileHooksOutcome::InstalledOrUpdated);
-            assert!(!local_script.exists(), "v1 遗留本机钩子脚本应被自动清理");
-            let after_clean: Value = serde_json::from_str(
-                &fs::read_to_string(local_cfg_dir.join("hooks.json")).unwrap(),
-            )
-            .unwrap();
-            assert!(after_clean.get(HOOK_ANTIGRAVITY_COMMAND_TIMEOUT).is_none());
-            assert!(after_clean["orca-status"].is_object());
+        let cleaned = reconcile_antigravity_managed_hooks(&state_dir, &local_target).unwrap();
+        assert_eq!(cleaned, ReconcileHooksOutcome::InstalledOrUpdated);
+        assert!(!local_script.exists(), "v1 遗留本机钩子脚本应被自动清理");
+        let after_clean: Value =
+            serde_json::from_str(&fs::read_to_string(local_cfg_dir.join("hooks.json")).unwrap())
+                .unwrap();
+        assert!(after_clean.get(HOOK_ANTIGRAVITY_COMMAND_TIMEOUT).is_none());
+        assert!(after_clean["orca-status"].is_object());
 
-            // 4b) 模拟用户在设置页显式手动安装 v2（script_version == 2, user_removed == false），对账应保留，卸载时完整清理。
-            record_antigravity_ledger(
-                &state_dir,
-                &local_target,
-                HOOK_ANTIGRAVITY_COMMAND_TIMEOUT,
-                &local_script,
-                &local_cfg_dir.join("hooks.json"),
-                false,
-            );
-            let manual_keep =
-                reconcile_antigravity_managed_hooks(&state_dir, &local_target).unwrap();
-            assert_eq!(manual_keep, ReconcileHooksOutcome::InstalledOrUpdated);
-            assert!(local_script.is_file());
-            let local_doc: Value = serde_json::from_str(
-                &fs::read_to_string(local_cfg_dir.join("hooks.json")).unwrap(),
-            )
-            .unwrap();
-            let cmd_text = local_doc[HOOK_ANTIGRAVITY_COMMAND_TIMEOUT]["PreToolUse"][0]["hooks"][0]
-                ["command"]
+        // 4b) 模拟用户在设置页显式手动安装 v2（script_version == 2, user_removed == false），对账应保留，卸载时完整清理。
+        record_antigravity_ledger(
+            &state_dir,
+            &local_target,
+            HOOK_ANTIGRAVITY_COMMAND_TIMEOUT,
+            &local_script,
+            &local_cfg_dir.join("hooks.json"),
+            false,
+        );
+        let manual_keep = reconcile_antigravity_managed_hooks(&state_dir, &local_target).unwrap();
+        assert_eq!(manual_keep, ReconcileHooksOutcome::InstalledOrUpdated);
+        assert!(local_script.is_file());
+        let local_doc: Value =
+            serde_json::from_str(&fs::read_to_string(local_cfg_dir.join("hooks.json")).unwrap())
+                .unwrap();
+        let cmd_text =
+            local_doc[HOOK_ANTIGRAVITY_COMMAND_TIMEOUT]["PreToolUse"][0]["hooks"][0]["command"]
                 .as_str()
                 .unwrap();
+        if cfg!(windows) {
             assert!(
                 !cmd_text.contains('"'),
                 "Windows hooks.json 命令包装不得包含易受转义干扰的双引号"
             );
-        } else {
-            fs::write(
-                local_cfg_dir.join("hooks.json"),
-                r#"{"orca-status":{"enabled":true,"Stop":[{"hooks":[{"command":"orca"}]}]}}"#,
-            )
-            .unwrap();
-            let local_first =
-                reconcile_antigravity_managed_hooks(&state_dir, &local_target).unwrap();
-            assert_eq!(local_first, ReconcileHooksOutcome::InstalledOrUpdated);
-            assert!(local_script.is_file());
+        } else if cfg!(target_os = "macos") {
+            assert!(cmd_text.contains("/bin/sh"));
+            assert!(!cmd_text.contains("python3"));
         }
+
+        // 4c) 跨平台核验 macOS 原生 `/bin/sh` 钩子脚本构造（零 Python 依赖、安全单引号转义）。
+        let mac_sh = build_macos_sh_timeout_script_for_exe(Some(Path::new(
+            "/Applications/Elves's App.app/Contents/MacOS/elves",
+        )));
+        assert!(mac_sh.starts_with("#!/bin/sh\n"));
+        assert!(
+            mac_sh.contains(
+                "ELVES_HOOK_EXE='/Applications/Elves'\\''s App.app/Contents/MacOS/elves'"
+            )
+        );
+        assert!(mac_sh.contains("--managed-hook elves-antigravity-cmd-timeout"));
+        assert!(!mac_sh.contains("python3"));
 
         // 移除早先注册的虚拟 WSL 台账条目以独立验证本机卸载清理闭环
         {

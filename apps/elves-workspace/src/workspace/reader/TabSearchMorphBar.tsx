@@ -19,6 +19,35 @@ export interface TabSearchScopeAction {
   readonly onClick: () => void;
 }
 
+function isMacSearchPlatform(): boolean {
+  if (typeof document !== "undefined" && document.documentElement?.dataset?.platform === "macos") {
+    return true;
+  }
+  return (
+    typeof navigator !== "undefined" &&
+    /Mac/i.test((navigator as Navigator & { userAgentData?: { platform?: string } }).userAgentData?.platform || navigator.platform || "")
+  );
+}
+
+/**
+ * 识别标签页查找匹配选项快捷键（Windows/Linux `Alt+C/W/R`，macOS `⌥C/W/R` 或 `⌘⌥C/W/R`）：
+ * macOS 下按 `Option+C/W/R` 时 `event.key` 为 Dead-key 字符（`ç`/`∑`/`®`），必须优先读取物理键码 `event.code`，
+ * 并在输入框 `onKeyDown` 中同步 `preventDefault()` 防止把特殊字符误输入查找框。
+ */
+export function matchTabSearchOptionHotkey(
+  event: Pick<globalThis.KeyboardEvent, "key" | "code" | "altKey" | "ctrlKey" | "metaKey" | "shiftKey">,
+  allowMetaOnMac = isMacSearchPlatform(),
+): TabSearchToggleOption | null {
+  if (!event.altKey || event.ctrlKey || event.shiftKey) return null;
+  if (event.metaKey && !allowMetaOnMac) return null;
+  const code = typeof event.code === "string" ? event.code : "";
+  const keyLower = typeof event.key === "string" ? event.key.toLowerCase() : "";
+  if (code === "KeyC" || keyLower === "c") return "caseSensitive";
+  if (code === "KeyW" || keyLower === "w") return "wholeWord";
+  if (code === "KeyR" || keyLower === "r") return "regex";
+  return null;
+}
+
 export interface TabSearchD1LayerProps {
   readonly entry: TabSearchEntry;
   readonly total: number;
@@ -73,6 +102,8 @@ export function TabSearchD1Layer({
   const displayIndex = total <= 0 ? 0 : Math.min(total - 1, Math.max(0, entry.activeIndex)) + 1;
   const countText = isError ? error : !hasQuery ? "—" : total === 0 ? "0 / 0" : `${displayIndex} / ${total}`;
 
+  const isMac = isMacSearchPlatform();
+
   const handleInputKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
     if (event.nativeEvent.isComposing || composingRef.current) return;
     if (event.key === "Enter" && !event.ctrlKey && !event.metaKey && !event.altKey) {
@@ -87,21 +118,11 @@ export function TabSearchD1Layer({
       onClose();
       return;
     }
-    if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
-      const k = event.key.toLowerCase();
-      if (k === "c") {
-        event.preventDefault();
-        event.stopPropagation();
-        onToggleOption("caseSensitive");
-      } else if (k === "w") {
-        event.preventDefault();
-        event.stopPropagation();
-        onToggleOption("wholeWord");
-      } else if (k === "r") {
-        event.preventDefault();
-        event.stopPropagation();
-        onToggleOption("regex");
-      }
+    const matchedOption = matchTabSearchOptionHotkey(event.nativeEvent, isMac);
+    if (matchedOption) {
+      event.preventDefault();
+      event.stopPropagation();
+      onToggleOption(matchedOption);
     }
   };
 
@@ -167,7 +188,7 @@ export function TabSearchD1Layer({
           data-find-opt="caseSensitive"
           aria-label="区分大小写"
           aria-pressed={entry.caseSensitive}
-          title="区分大小写 (Alt+C)"
+          title={isMac ? "区分大小写 (⌥C)" : "区分大小写 (Alt+C)"}
           onClick={() => onToggleOption("caseSensitive")}
           className="elves-tab-search-opt elves-focus-ring"
         >
@@ -179,7 +200,7 @@ export function TabSearchD1Layer({
           data-find-opt="wholeWord"
           aria-label="全字匹配"
           aria-pressed={entry.wholeWord}
-          title="全字匹配 (Alt+W)"
+          title={isMac ? "全字匹配 (⌥W)" : "全字匹配 (Alt+W)"}
           onClick={() => onToggleOption("wholeWord")}
           className="elves-tab-search-opt elves-focus-ring"
         >
@@ -191,7 +212,7 @@ export function TabSearchD1Layer({
           data-find-opt="regex"
           aria-label="正则表达式"
           aria-pressed={entry.regex}
-          title="正则表达式 (Alt+R)"
+          title={isMac ? "正则表达式 (⌥R)" : "正则表达式 (Alt+R)"}
           onClick={() => onToggleOption("regex")}
           className="elves-tab-search-opt elves-focus-ring"
         >
@@ -330,25 +351,12 @@ export function useReaderTabSearchHotkeys(params: {
         return;
       }
 
-      if (event.altKey && !mod && !event.shiftKey) {
-        if (keyLower === "c") {
-          event.preventDefault();
-          event.stopPropagation();
-          cur.onToggleOption("caseSensitive");
-          return;
-        }
-        if (keyLower === "w") {
-          event.preventDefault();
-          event.stopPropagation();
-          cur.onToggleOption("wholeWord");
-          return;
-        }
-        if (keyLower === "r") {
-          event.preventDefault();
-          event.stopPropagation();
-          cur.onToggleOption("regex");
-          return;
-        }
+      const matchedOption = matchTabSearchOptionHotkey(event);
+      if (matchedOption) {
+        event.preventDefault();
+        event.stopPropagation();
+        cur.onToggleOption(matchedOption);
+        return;
       }
 
       if (event.key === "Escape" && !mod && !event.altKey && !event.shiftKey) {

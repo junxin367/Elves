@@ -132,7 +132,9 @@ pub(super) fn cleanup_stale_command_scripts(dir: &Path) {
         };
         let managed = name.starts_with("elves-cli-")
             || name.starts_with("elves-agy-onboarding-")
-            || name.starts_with("agy-onboarding-");
+            || name.starts_with("agy-onboarding-")
+            || name.starts_with("elves-login-")
+            || (name.starts_with("agy-") && (name.ends_with(".done") || name.ends_with(".tmp")));
         if !managed {
             continue;
         }
@@ -264,6 +266,161 @@ pub(super) fn render_agy_onboarding_command_script(
     script.push_str("echo ''\n");
     script.push_str("echo 'Antigravity CLI 已退出，可关闭此终端窗口并回到 Elves 重试。'\n");
     Ok(script)
+}
+
+pub(crate) struct MacosLoginScriptSpec<'a> {
+    pub executable: &'a str,
+    pub args: &'a [&'a str],
+    pub home_dir: &'a Path,
+    pub window_title: &'a str,
+    pub disable_agy_auto_update: bool,
+    pub interactive_agy_onboarding: bool,
+    pub signal_path: Option<&'a Path>,
+}
+
+/// 渲染受控 macOS 会话实例登录 `.command` 脚本（零 Python 依赖，避免未装 Xcode CLT 时触发 `/usr/bin/python3` 系统弹窗；
+/// 登录成功 `code == 0` 时写 `ok` 信号并立即自动退出关闭会话，失败时写 `fail` 并停留等待用户查看错误输出）。
+pub(crate) fn render_instance_login_command_script(
+    spec: &MacosLoginScriptSpec<'_>,
+) -> Result<String, ApiError> {
+    use crate::antigravity::agy_update::{
+        AGY_DISABLE_AUTO_UPDATE_ENV, AGY_DISABLE_AUTO_UPDATE_VALUE,
+    };
+    let exe = spec.executable.trim();
+    if exe.is_empty() || exe.chars().any(char::is_control) {
+        return Err(ApiError::new(
+            409,
+            "未检测到当前实例的可执行文件，请先确认安装状态",
+        ));
+    }
+    for arg in spec.args {
+        if arg.contains('\0') {
+            return Err(ApiError::new(400, "登录命令参数包含非法空字符"));
+        }
+    }
+    let home_text = spec
+        .home_dir
+        .to_str()
+        .ok_or_else(|| ApiError::new(400, "主目录包含无效 UTF-8 路径"))?;
+    ensure_valid_cli_text(home_text, "主目录")?;
+    let quoted_sig = match spec.signal_path {
+        Some(sig) => {
+            let sig_text = sig
+                .to_str()
+                .ok_or_else(|| ApiError::new(400, "登录信号路径包含无效 UTF-8"))?;
+            ensure_valid_cli_text(sig_text, "登录信号路径")?;
+            Some(shell_single_quote(sig_text))
+        }
+        None => None,
+    };
+
+    let title = sanitize_terminal_title(spec.window_title);
+    let mut script = String::from("#!/bin/zsh -l\nset -u\nself_script=\"$0\"\nsignaled=0\n");
+    if !title.is_empty() {
+        script.push_str(&format!(
+            "printf '\\033]0;%s\\007' {}\n",
+            shell_single_quote(&title)
+        ));
+    }
+    if spec.disable_agy_auto_update {
+        script.push_str(&format!(
+            "export {AGY_DISABLE_AUTO_UPDATE_ENV}={}\n",
+            shell_single_quote(AGY_DISABLE_AUTO_UPDATE_VALUE)
+        ));
+    }
+    let default_trap_state = if spec.interactive_agy_onboarding {
+        "ok"
+    } else {
+        "fail"
+    };
+    if let Some(ref sig_q) = quoted_sig {
+        script.push_str(&format!(
+            "cleanup_on_exit() {{\n  rm -f -- \"$self_script\" 2>/dev/null || true\n  if [ \"$signaled\" -eq 0 ]; then\n    sig={sig_q}\n    (printf '{default_trap_state}\\n' > \"${{sig}}.tmp\" && mv -f \"${{sig}}.tmp\" \"$sig\") 2>/dev/null || true\n  fi\n}}\ntrap cleanup_on_exit EXIT HUP INT TERM\n"
+        ));
+    } else {
+        script.push_str(
+            "cleanup_on_exit() { rm -f -- \"$self_script\" 2>/dev/null || true; }\ntrap cleanup_on_exit EXIT HUP INT TERM\n",
+        );
+    }
+    script.push_str(&format!(
+        "cd -- {} || true\n",
+        shell_single_quote(home_text)
+    ));
+    if spec.interactive_agy_onboarding {
+        script.push_str(
+            "echo '正在启动 Antigravity CLI，请按界面提示依次完成登录与首次引导；完成后输入 /exit 或按 Ctrl+C 退出并关闭窗口，回到 Elves 将自动刷新状态。'\necho ''\n",
+        );
+    }
+    script.push_str(&shell_single_quote(exe));
+    for arg in spec.args {
+        script.push(' ');
+        script.push_str(&shell_single_quote(arg));
+    }
+    script.push_str("\ncode=$?\necho ''\n");
+    if spec.interactive_agy_onboarding {
+        if let Some(ref sig_q) = quoted_sig {
+            script.push_str(&format!(
+                "signaled=1\nsig={sig_q}\n(printf 'ok\\n' > \"${{sig}}.tmp\" && mv -f \"${{sig}}.tmp\" \"$sig\") 2>/dev/null || true\n"
+            ));
+        }
+        script.push_str("echo 'Antigravity CLI 已退出，可按回车键关闭窗口。'\nread -r _\nexit 0\n");
+    } else {
+        script.push_str("if [ \"$code\" -eq 0 ]; then\n");
+        if let Some(ref sig_q) = quoted_sig {
+            script.push_str(&format!(
+                "  signaled=1\n  sig={sig_q}\n  (printf 'ok\\n' > \"${{sig}}.tmp\" && mv -f \"${{sig}}.tmp\" \"$sig\") 2>/dev/null || true\n"
+            ));
+        }
+        script.push_str("  echo '登录已完成，正在关闭窗口…'\n  exit 0\nelse\n");
+        if let Some(ref sig_q) = quoted_sig {
+            script.push_str(&format!(
+                "  signaled=1\n  sig={sig_q}\n  (printf 'fail\\n' > \"${{sig}}.tmp\" && mv -f \"${{sig}}.tmp\" \"$sig\") 2>/dev/null || true\n"
+            ));
+        }
+        script.push_str(
+            "  echo \"登录未完成（退出码 $code），请查看上方输出后按回车键关闭窗口。\"\n  read -r _\n  exit \"$code\"\nfi\n",
+        );
+    }
+    Ok(script)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn pick_macos_login_signal_dir(state_dir: &Path) -> Option<PathBuf> {
+    for candidate in [
+        state_dir.join("login-signals"),
+        std::env::temp_dir().join("elves-login-signals"),
+    ] {
+        if !candidate.is_absolute() {
+            continue;
+        }
+        if std::fs::create_dir_all(&candidate).is_ok() {
+            cleanup_stale_command_scripts(&candidate);
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn prepare_and_open_login_script(
+    signal_dir: &Path,
+    spec: &MacosLoginScriptSpec<'_>,
+) -> Result<(PathBuf, crate::desktop_launch::PendingForeground), ApiError> {
+    let terminal_app = find_terminal_app()
+        .ok_or_else(|| ApiError::new(422, "未检测到可用的 macOS 终端应用（iTerm / Terminal）"))?;
+    let content = render_instance_login_command_script(spec)?;
+    let script_path = write_executable_command_script(signal_dir, "elves-login", &content)?;
+    match run_open_command(&[
+        std::ffi::OsStr::new("-a"),
+        terminal_app.as_os_str(),
+        script_path.as_os_str(),
+    ]) {
+        Ok(pending) => Ok((script_path, pending)),
+        Err(err) => {
+            let _ = std::fs::remove_file(&script_path);
+            Err(err)
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -585,5 +742,22 @@ mod tests {
         .expect("应生成受控引导脚本");
         assert!(onboarding.contains("export AGY_CLI_DISABLE_AUTO_UPDATE='true'"));
         assert!(onboarding.contains("trap finish_onboarding EXIT INT TERM HUP"));
+
+        let login_ok = render_instance_login_command_script(&MacosLoginScriptSpec {
+            executable: "/opt/homebrew/bin/agy",
+            args: &["login"],
+            home_dir: Path::new("/Users/dev"),
+            window_title: "Antigravity 登录 · 本机",
+            disable_agy_auto_update: true,
+            interactive_agy_onboarding: false,
+            signal_path: Some(Path::new("/Users/dev/.elves/login-signals/agy-1.done")),
+        })
+        .expect("应生成受控 macOS 实例登录脚本");
+        assert!(login_ok.starts_with("#!/bin/zsh -l\n"));
+        assert!(login_ok.contains("export AGY_CLI_DISABLE_AUTO_UPDATE='true'"));
+        assert!(login_ok.contains("'/opt/homebrew/bin/agy' 'login'"));
+        assert!(login_ok.contains("echo '登录已完成，正在关闭窗口…'\n  exit 0"));
+        assert!(login_ok.contains("read -r _"));
+        assert!(!login_ok.contains("python3"));
     }
 }

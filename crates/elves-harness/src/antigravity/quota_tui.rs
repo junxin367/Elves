@@ -1005,11 +1005,11 @@ if([IO.File]::Exists($path)){[IO.File]::Replace($tmp,$path,[NullString]::Value)}
 "#;
 const UNIX_SINK: &str = r#"umask 077; p="${ELVES_AGY_QUOTA_STATUS}.$$"; cat > "$p" && mv -f "$p" "$ELVES_AGY_QUOTA_STATUS"; printf elves-quota"#;
 
-fn settings_with_sink(windows: bool, trusted_workspace: &str) -> (String, Option<PathBuf>) {
-    let (command, prepend_path_dir) = if windows {
-        if let Some(native) = super::rewind_tui::native_windows_sink_command("quota", None) {
+fn settings_with_sink(is_local: bool, trusted_workspace: &str) -> (String, Option<PathBuf>) {
+    let (command, prepend_path_dir) = if is_local {
+        if let Some(native) = super::rewind_tui::native_local_sink_command("quota", None) {
             (native.command, native.prepend_path_dir)
-        } else {
+        } else if cfg!(windows) {
             let bytes: Vec<_> = WINDOWS_SINK
                 .encode_utf16()
                 .flat_map(u16::to_le_bytes)
@@ -1021,6 +1021,8 @@ fn settings_with_sink(windows: bool, trusted_workspace: &str) -> (String, Option
                 ),
                 None,
             )
+        } else {
+            (UNIX_SINK.to_owned(), None)
         }
     } else {
         (UNIX_SINK.to_owned(), None)
@@ -1109,8 +1111,7 @@ fn command(config: &EnvConfig, directory: &Path) -> anyhow::Result<CommandBuilde
             &config.executable,
         ]);
     }
-    let (settings, prepend_path_dir) =
-        settings_with_sink(cfg!(windows) && config.is_local(), &trusted_workspace);
+    let (settings, prepend_path_dir) = settings_with_sink(config.is_local(), &trusted_workspace);
     if let Some(dir) = prepend_path_dir {
         super::rewind_tui::prepend_env_path(&mut cmd, &dir);
     }

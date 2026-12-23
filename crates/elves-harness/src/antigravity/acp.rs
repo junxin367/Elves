@@ -38,10 +38,10 @@ const ANTIGRAVITY_AUTH_STDOUT_PREFIX: &str =
     "Open the following link to authenticate the ACP server: ";
 /// 注入 WSL `agy acp` 子进程的纯标识环境变量：用于 `/proc/<pid>/environ` 精准区分自家共享宿主与外部进程，不干扰协议与凭据。
 pub(crate) const ELVES_ACP_CONN_ID_ENV: &str = "ELVES_ACP_CONN_ID";
-/// `agy.exe` 原生进程级后台任务静默唤醒阈值环境变量（`backend.applyBackgroundTaskIdleNudgeOverride`）：
-/// 仅在 Elves 托管派生的 `agy acp` 进程内注入 90 秒保护，替代 Windows 本机全局 `hooks.json` 自动注入，
-/// 彻底根治外部无控制台宿主启动 `agy.exe` 时触发 `cmd /s /c` 钩子弹窗（c75adb36），并省去每次 `run_command` 约 112ms 钩子开销。
-/// 只用于 Windows 本机：WSL 仍由自动安装的受管钩子负责，不重复设置，否则用户卸载钩子后仍会被强制唤醒。
+/// `agy` 原生进程级后台任务静默唤醒阈值环境变量（`backend.applyBackgroundTaskIdleNudgeOverride`）：
+/// 仅在 Elves 托管派生的本机 `agy acp` 进程内注入 90 秒保护，替代本机全局 `hooks.json` 自动注入，
+/// 彻底根治 Windows 外部无控制台宿主启动 `agy.exe` 触发 `cmd /s /c` 钩子弹窗（c75adb36）及 macOS 无 Xcode CLT 环境触发 `/usr/bin/python3` 桩弹窗，并省去每次 `run_command` 钩子子进程开销。
+/// 用于全部本机实例（Windows / macOS 宿主机直跑）：WSL 仍由自动安装的受管钩子负责，不重复设置，否则用户卸载钩子后仍会被强制唤醒。
 pub(crate) const AGY_BACKGROUND_TASK_IDLE_NUDGE_ENV: &str =
     "AGY_CLI_BACKGROUND_TASK_IDLE_NUDGE_SECONDS";
 pub(crate) const AGY_BACKGROUND_TASK_IDLE_NUDGE_SECS: &str = "90";
