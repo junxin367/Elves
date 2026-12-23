@@ -43,7 +43,7 @@ export {
 /*
  * 顶栏关联会话 / 子智能体 / 后台任务悬浮入口菜单（对齐 assets/harness/session-menu.js）：
  * - 基于 @elves/ui PopoverRoot + PopoverContent，菜单尺寸严格复用 --menu-* CSS 变量；
- * - 实时每秒递增运行中子智能体与后台任务耗时，离线或失败时自动冻结并显示快照降级提示；
+ * - 实时每秒递增运行中子智能体与后台任务耗时，离线时自动冻结；子智能体与侧边会话读取加载与失败保持静默；
  * - 一键在右侧工作区标签打开 side / subagent / subagents / task / files / changes / records；
  * - 侧边会话行支持右键「重命名」「关闭会话」。
  */
@@ -113,7 +113,6 @@ export function SideSessionMenu({
   onPersistSideThread,
   onCloseSideThread,
   onBackgroundTasksSync,
-  loadErrorMessage,
   triggerClassName,
 }: SideSessionMenuProps) {
   const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
@@ -495,34 +494,15 @@ export function SideSessionMenu({
   };
 
   const loadedAtMs = effectiveSnapshot?.loadedAtMs ?? currentNowMs;
-  const subagentDegradedMessage = !effectiveSubagentsEnabled
-    ? null
-    : effectiveSnapshot?.subagentsError
-      ? `子智能体读取失败${effectiveSnapshot.subagentsStale ? "，当前显示上次结果" : ""}：${effectiveSnapshot.subagentsError}`
-      : effectiveSnapshot?.subagentsStale
-        ? "当前显示上次子智能体记录，等待同步…"
-        : effectiveSnapshot?.subagentsLoading
-          ? "正在读取子智能体…"
-          : effectiveSnapshot?.subagentsComplete === false
-            ? "子智能体列表尚未完整，正在同步…"
-            : null;
-
-  const sideDegradedMessage =
-    effectiveSideThreadsEnabled && effectiveSnapshot?.sideThreadsComplete === false
-      ? effectiveSnapshot.sideThreadsError
-        ? `持久侧边读取不完整，保留已知记录：${effectiveSnapshot.sideThreadsError}`
-        : "持久侧边列表尚未完整，请重新读取。"
-      : null;
-
+  // 用户要求消除会话菜单中子智能体、侧边会话下方的加载/同步/未完整/读取失败提示，静默读取加载并保留已有缓存。
+  // 独立的“子智能体”列表页仍通过 ReaderExtensionViews 展示同步与失败状态。
   // 用户要求 PC 布局（宽于 760px）不显示浏览器；手机保留，跨断点缩放时由现有 resize 重渲染同步。（LP-0769 按 6072e9be6 恢复）
   // 手机窄屏（<=760px）与 Android 容器保留浏览器与后台任务入口（对齐 6072e9be6 session-menu.js:101-102,602-606,775-783）。
   const showMobileBrowserItem = Boolean(onOpenBrowser && !isDesktopClient && isMobileMenuMode);
   const showMobileTaskRecordsItem = Boolean(onOpenTaskRecords && isMobileMenuMode && hasSelectedThread);
-  // 按 6072e9be6 恢复（LP-0768）：旧位置 assets/harness/session-menu.js:958-966,1245，
-  // 授权正常且在线时，无缓存关联会话刷新失败在菜单底部展示「相关会话读取失败，请重新打开菜单」。
+  // 失败占位快照（带 loadErrorMessage）不视作真实缓存，仅用于离线状态文案判定；菜单底部不展示关联会话读取失败提示。
   const hasRealSnapshot = Boolean(effectiveSnapshot && !effectiveSnapshot.loadErrorMessage);
-  const baseFooterStatusMessage = resolveSideMenuFooterStatus({ canRead, connected, hasSelectedThread, hasSnapshot: hasRealSnapshot });
-  const footerStatusMessage = baseFooterStatusMessage || loadErrorMessage || effectiveSnapshot?.loadErrorMessage || "";
+  const footerStatusMessage = resolveSideMenuFooterStatus({ canRead, connected, hasSelectedThread, hasSnapshot: hasRealSnapshot });
   const isMacPlatform =
     typeof navigator !== "undefined" &&
     /Mac/i.test((navigator as Navigator & { userAgentData?: { platform?: string } }).userAgentData?.platform || navigator.platform || "");
@@ -744,15 +724,6 @@ export function SideSessionMenu({
                       <span className="min-w-0 truncate tabular-nums">{completedSubagentCount} 完成</span>
                     </button>
                   ) : null}
-
-                  {subagentDegradedMessage ? (
-                    <p
-                      role="status"
-                      className="m-0 px-[var(--menu-item-padding-inline,10px)] py-1 text-[length:var(--menu-description-font-size,11px)] text-warning-text"
-                    >
-                      {subagentDegradedMessage}
-                    </p>
-                  ) : null}
                 </div>
               ) : null}
             </section>
@@ -816,15 +787,6 @@ export function SideSessionMenu({
                       </button>
                     );
                   })}
-
-                  {sideDegradedMessage ? (
-                    <p
-                      role="status"
-                      className="m-0 px-[var(--menu-item-padding-inline,10px)] py-1 text-[length:var(--menu-description-font-size,11px)] text-warning-text"
-                    >
-                      {sideDegradedMessage}
-                    </p>
-                  ) : null}
                 </>
               ) : null}
             </section>

@@ -5661,14 +5661,18 @@ test("[LP-0729] 手机/Android 会话菜单浏览器 FRP 校验、菜单失败�
     globalThis.document = prevDoc;
   }
 
-  // 4) 源码接线校验：WorkspaceRootApp 传入 sideSessionMenu.onOpenBrowser 且打开菜单时非静默刷新（quiet: false）
+  // 4) 源码接线校验：WorkspaceRootApp 传入 sideSessionMenu.onOpenBrowser 且打开菜单时静默刷新（quiet: true）
   const rootSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
-  assert.match(rootSrc, /sideSessionMenu=\{\{[\s\S]{0,1600}onOpenBrowser:/, "WorkspaceRootApp 必须向 sideSessionMenu 传入 onOpenBrowser");
+  const sideMenuStart = rootSrc.indexOf("sideSessionMenu={{");
+  const sideMenuEnd = rootSrc.indexOf("openIn=", sideMenuStart);
+  assert.ok(sideMenuStart >= 0 && sideMenuEnd > sideMenuStart, "WorkspaceRootApp 必须声明 sideSessionMenu 属性块");
+  const sideMenuBlock = rootSrc.slice(sideMenuStart, sideMenuEnd);
+  assert.match(sideMenuBlock, /onOpenBrowser:/, "WorkspaceRootApp 必须向 sideSessionMenu 传入 onOpenBrowser");
   assert.match(rootSrc, /openSideMenuAndroidBrowser\(/, "WorkspaceRootApp 须经 openSideMenuAndroidBrowser 执行 FRP 校验与打开浏览器");
   assert.match(
-    rootSrc,
-    /onOpenChange:\s*nextOpen\s*=>\s*\{[\s\S]{0,240}refreshSideMenuData\([^)]*quiet:\s*false/,
-    "用户打开会话菜单刷新失败时不得以 quiet: true 静默吞掉错误提示",
+    sideMenuBlock,
+    /onOpenChange:\s*nextOpen\s*=>\s*\{[\s\S]{0,240}refreshSideMenuData\([^)]*quiet:\s*true/,
+    "用户打开会话菜单时须使用 quiet: true 静默读取加载，不弹错误提示",
   );
 });
 

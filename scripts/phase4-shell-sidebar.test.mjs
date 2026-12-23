@@ -2761,7 +2761,8 @@ test("UIP-0282~0289 / UIP-0318~0320 / UIP-0323 富文本 Tooltip 与会话菜单
   assert.doesNotMatch(popoverSlice, /\bbg-bg\b/, "SideSessionMenu 外层弹层不得写死 bg-bg（UIP-0318）");
   assert.match(popoverSlice, /max-h-\[var\(--side-menu-max-height,min\(480px,80dvh\)\)\]/, "SideSessionMenu 外层弹层须约束 max-height 480px（UIP-0319）");
   assert.match(popoverSlice, /overflow-y-auto/, "SideSessionMenu 外层弹层须声明 overflow-y-auto（UIP-0319）");
-  const completedSlice = sideMenuSource.slice(sideMenuSource.indexOf("查看子智能体列表"), sideMenuSource.indexOf("subagentDegradedMessage"));
+  const completedStart = sideMenuSource.indexOf("查看子智能体列表");
+  const completedSlice = sideMenuSource.slice(completedStart, sideMenuSource.indexOf("</section>", completedStart));
   assert.doesNotMatch(completedSlice, /justify-start/, "已完成子智能体汇总行不得使用 justify-start 覆盖 space-between（UIP-0320）");
   assert.doesNotMatch(completedSlice, /flex-1/, "已完成子智能体汇总行计数不得加 flex-1 挤向左侧（UIP-0320）");
   assert.doesNotMatch(sideMenuSource, /reason === "escape-key"/, "常驻会话主菜单按 Escape 不得自动关闭（UIP-0323 / UIP-0025）");

@@ -2104,7 +2104,7 @@ test("LP-0768: /api/read/relatedThreads 协议严格校验与菜单刷新失败�
   assert.equal(recoveredSnap?.subagentsError, null);
   assert.ok(loadCalls >= 6);
 
-  // 3) SideSessionMenu 渲染无缓存失败提示与有缓存降级提示
+  // 3) SideSessionMenu 静默读取加载：无缓存失败、有缓存降级、加载中/未完整与侧边读取不完整均不在菜单内展示提示，且保留既有条目
   const tag = name => Object.assign(props => ({ type: name, props }), { displayName: name });
   const menuHost = await mountTsxComponent("SideSessionMenu.tsx", "SideSessionMenu", {
     useId: () => "lp0768-id",
@@ -2127,7 +2127,8 @@ test("LP-0768: /api/read/relatedThreads 协议严格校验与菜单刷新失败�
     hasSelectedThread: true,
     snapshot: failNoCache,
   });
-  assert.equal(noCacheMenuView.text.includes("相关会话读取失败，请重新打开菜单"), true, "无缓存刷新失败时菜单内须展示「相关会话读取失败，请重新打开菜单」");
+  assert.equal(noCacheMenuView.text.includes("相关会话读取失败，请重新打开菜单"), false, "无缓存刷新失败时会话菜单内不得展示读取失败提示");
+  assert.equal(noCacheMenuView.text.includes("子智能体列表尚未完整，正在同步…"), false, "无缓存刷新失败时会话菜单内不得展示未完整同步提示");
 
   const staleMenuView = menuHost.render({
     open: true,
@@ -2137,10 +2138,48 @@ test("LP-0768: /api/read/relatedThreads 协议严格校验与菜单刷新失败�
     snapshot: staleSnap2,
   });
   assert.equal(
-    staleMenuView.text.includes("子智能体读取失败，当前显示上次结果：暂时无法读取，请稍后重试"),
+    staleMenuView.nodes.some(node => node?.props?.["data-menu-key"] === "subagent:child"),
     true,
-    "有缓存刷新失败时菜单内须保留旧项并展示「暂时无法读取，请稍后重试」",
+    "有缓存刷新失败时会话菜单仍须静默保留旧条目",
   );
+  assert.equal(staleMenuView.text.includes("子智能体读取失败"), false, "有缓存刷新失败时会话菜单内不得展示子智能体读取失败提示");
+  assert.equal(staleMenuView.text.includes("暂时无法读取，请稍后重试"), false, "有缓存刷新失败时会话菜单内不得展示失败兜底文案");
+
+  const syncingMenuView = menuHost.render({
+    open: true,
+    connected: true,
+    canRead: true,
+    hasSelectedThread: true,
+    snapshot: {
+      ...staleSnap2,
+      subagentsError: null,
+      subagentsStale: false,
+      subagentsLoading: true,
+      subagentsComplete: false,
+      sideThreadsComplete: false,
+      sideThreadsError: "引擎忙",
+    },
+  });
+  assert.equal(syncingMenuView.text.includes("正在读取子智能体"), false, "会话菜单内不得展示正在读取子智能体提示");
+  assert.equal(syncingMenuView.text.includes("子智能体列表尚未完整"), false, "会话菜单内不得展示子智能体未完整提示");
+  assert.equal(syncingMenuView.text.includes("持久侧边读取不完整"), false, "会话菜单内不得展示持久侧边读取不完整提示");
+
+  const sideIncompleteMenuView = menuHost.render({
+    open: true,
+    connected: true,
+    canRead: true,
+    hasSelectedThread: true,
+    snapshot: {
+      ...staleSnap2,
+      subagentsError: null,
+      subagentsStale: false,
+      subagentsLoading: false,
+      subagentsComplete: true,
+      sideThreadsComplete: false,
+      sideThreadsError: null,
+    },
+  });
+  assert.equal(sideIncompleteMenuView.text.includes("持久侧边列表尚未完整"), false, "会话菜单内不得展示持久侧边尚未完整提示");
   ctrl.dispose();
 });
 

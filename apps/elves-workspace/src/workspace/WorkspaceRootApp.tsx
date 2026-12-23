@@ -7574,8 +7574,8 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           onBackgroundTasksSync: handleSideMenuBackgroundTasksSync,
           onOpenChange: nextOpen => {
             if (nextOpen && !sideMenuCovered && !creating && sideMenuOwnerThreadId && transportConnected) {
-              // 按 6072e9be6 恢复（LP-0729）：旧位置 assets/harness/features/shell.js:982，用户主动展开会话菜单刷新失败时不得静默吞错。
-              void refreshSideMenuData(sideMenuOwnerThreadId, sideMenuOwnerScopeKey, { force: true, quiet: false });
+              // 用户要求会话菜单的子智能体与侧边会话静默读取加载，展开刷新失败时不弹错误提示也不在菜单内展示失败文案。
+              void refreshSideMenuData(sideMenuOwnerThreadId, sideMenuOwnerScopeKey, { force: true, quiet: true });
             }
           },
           onOpenChanges: () => openReaderTab("changes"),

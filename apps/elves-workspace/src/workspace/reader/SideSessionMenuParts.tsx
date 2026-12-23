@@ -64,8 +64,6 @@ export interface SideSessionMenuProps {
   readonly onPersistSideThread?: (side: ReaderSideSessionData) => void;
   readonly onCloseSideThread?: (side: ReaderSideSessionData) => void;
   readonly onBackgroundTasksSync?: (runningTasks: ReadonlyArray<ReaderBackgroundTaskItem>) => void;
-  /** 按 6072e9be6 恢复（LP-0768）：无缓存时关联会话刷新失败在菜单内展示的降级提示文案。 */
-  readonly loadErrorMessage?: string | null;
   readonly triggerClassName?: string;
 }
 
