@@ -4206,7 +4206,7 @@ class ReaderRuntimeController {
       this.clearTaskStopEntries(authEpoch, scopeKey, threadId, taskId);
     }
 
-    let merged: ReaderBackgroundTaskItem = { ...rawTask };
+    let merged: ReaderBackgroundTaskItem = { ...rawTask, loadedAtMs: this.now() };
     const hasOutput = typeof rawTask.output === "string";
     if (rawTask.outputKind === "live" && hasOutput) {
       this.taskLiveOutputs.set(idKey, {

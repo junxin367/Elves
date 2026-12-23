@@ -134,13 +134,53 @@ export interface SubagentsListViewProps {
   readonly onRefresh?: () => void;
 }
 
-function useLiveSecondsClock(active: boolean): number {
+function resolveTaskDetailClockTiming(
+  task: Pick<ReaderBackgroundTaskItem, "id" | "token" | "status" | "elapsedMs" | "startedAtMs" | "loadedAtMs"> | null | undefined,
+  sampledAtRef: { current: { readonly key: string; readonly at: number } },
+  fallbackNowMs: number,
+): { readonly sampledAtMs: number; readonly clockAnchorMs: number | null } {
+  if (!task) {
+    return { sampledAtMs: fallbackNowMs, clockAnchorMs: null };
+  }
+  const hasLoadedAt = typeof task.loadedAtMs === "number" && Number.isFinite(task.loadedAtMs);
+  const sampleKey = `${task.id}|${task.token ?? ""}|${task.status}|${task.elapsedMs ?? ""}|${hasLoadedAt ? task.loadedAtMs : ""}`;
+  if (sampledAtRef.current.key !== sampleKey) {
+    sampledAtRef.current = { key: sampleKey, at: hasLoadedAt ? task.loadedAtMs! : fallbackNowMs };
+  }
+  const sampledAtMs = sampledAtRef.current.at;
+  const clockAnchorMs =
+    typeof task.elapsedMs === "number" && Number.isFinite(task.elapsedMs)
+      ? sampledAtMs - task.elapsedMs
+      : typeof task.startedAtMs === "number" && Number.isFinite(task.startedAtMs)
+        ? task.startedAtMs
+        : null;
+  return { sampledAtMs, clockAnchorMs };
+}
+
+function useLiveSecondsClock(active: boolean, anchorMs?: number | null): number {
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const anchorRef = useRef(anchorMs);
+  anchorRef.current = anchorMs;
   useEffect(() => {
     if (!active) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let cancelled = false;
+    const scheduleNext = () => {
+      const now = Date.now();
+      const base = typeof anchorRef.current === "number" && Number.isFinite(anchorRef.current) ? anchorRef.current : 0;
+      const offset = (((now - base) % 1000) + 1000) % 1000;
+      timer = setTimeout(() => {
+        if (cancelled) return;
+        setNowMs(Date.now());
+        scheduleNext();
+      }, 1000 - offset);
+    };
     setNowMs(Date.now());
-    const timer = setInterval(() => setNowMs(Date.now()), 1000);
-    return () => clearInterval(timer);
+    scheduleNext();
+    return () => {
+      cancelled = true;
+      if (timer !== null) clearTimeout(timer);
+    };
   }, [active]);
   return nowMs;
 }
@@ -546,7 +586,10 @@ export function TaskDetailView({
       )
     : null;
   const isTerminalTask = resolvedTask?.descriptor.isTerminal ?? false;
-  const nowMs = useLiveSecondsClock(Boolean(task) && !isTerminalTask && connected);
+  // 用户要求（2026-12-23）：后台任务运行耗时按正常每秒 1s 推进，不再错误传 loadedAtMs=nowMs 导致等 2s 轮询才跳秒。
+  const sampledAtRef = useRef<{ readonly key: string; readonly at: number }>({ key: "", at: 0 });
+  const { sampledAtMs, clockAnchorMs } = resolveTaskDetailClockTiming(task, sampledAtRef, Date.now());
+  const nowMs = useLiveSecondsClock(Boolean(task) && !isTerminalTask && connected, clockAnchorMs);
   const pollDelayMs = isTaskUnsupported || tab.loadState === "loading" ? null : resolveTaskDetailPollDelayMs(task, { connected, loadState: tab.loadState });
   useEffect(() => scheduleTaskDetailPoll(pollDelayMs, onRefresh), [onRefresh, pollDelayMs]);
   // 按 6072e9be6 恢复（LP-0194 / LP-0798 / LP-0797）：断线/错误/不可靠态下最近输出不冒充实时输出，并按 output -> summary -> command 选初始子标签。
@@ -614,7 +657,7 @@ export function TaskDetailView({
   // 任务详情页状态标签、终态判断、停止任务（含 token 校验、stop 图标与回执锁宽 loading）及重试任务统一委托 describeTaskObject / buildTaskActionDescriptors。
   const { descriptor, stopAction, retryAction } = resolvedTask!;
   const ended = descriptor.isTerminal;
-  const elapsed = computeLiveElapsedMs(task, nowMs, nowMs);
+  const elapsed = computeLiveElapsedMs(task, isTerminalTask ? sampledAtMs : nowMs, sampledAtMs);
   const durationText = elapsed !== null ? formatDurationCompact(elapsed) : "";
   const startParts = typeof task.startedAtMs === "number" && Number.isFinite(task.startedAtMs) ? formatResponsiveDateTimeParts(task.startedAtMs) : null;
   const factsTitle = [descriptor.statusLabel, durationText, startParts ? `${startParts.full} 开始` : ""].filter(Boolean).join(" | ");

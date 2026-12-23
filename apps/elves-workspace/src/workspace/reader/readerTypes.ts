@@ -420,6 +420,8 @@ export interface ReaderBackgroundTaskItem {
   stopError?: string | null;
   token?: string;
   reason?: string | null;
+  /** 客户端接收该任务详情快照的本地毫秒时间戳，供运行中耗时按秒平滑推进而不受跨端时钟偏移影响。 */
+  loadedAtMs?: number;
 }
 
 export interface ReaderTaskRecordsSnapshot {

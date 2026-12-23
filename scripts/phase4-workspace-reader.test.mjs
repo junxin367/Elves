@@ -7747,3 +7747,101 @@ test("手机端阅读器返回路径严格记忆真实打开来源：会话直�
   assert.match(rootSrc, /singleInstance:\s*params\.isMobile,\s*mobileParentTabId:\s*null/, "会话引用 Diff 直达须显式传 null");
   assert.match(rootSrc, /store\.openTab\(\{\s*kind,\s*title:\s*titleMap\[kind\],\s*mobileParentTabId:\s*null\s*\}/, "主导航打开一级工具列表须显式传 null");
 });
+
+test("回归：后台任务详情页运行耗时按采样锚点每秒平滑推进，不再被 loadedAtMs=nowMs 锁死在 2s 轮询值", async () => {
+  const baseNow = 1_700_000_000_000;
+  let fakeNow = baseNow;
+  const origNow = Date.now;
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  let nextTimerId = 1;
+  const timers = new Map();
+  Date.now = () => fakeNow;
+  globalThis.setTimeout = (fn, delay = 0) => {
+    const id = nextTimerId++;
+    timers.set(id, { fn, delay });
+    return id;
+  };
+  globalThis.clearTimeout = id => {
+    timers.delete(id);
+  };
+  const h = await createReaderExtHarness();
+  try {
+    // 1) readTaskDetail 须记录当前客户端本地采样时间 loadedAtMs
+    const controller = createReaderController({
+      now: () => fakeNow,
+      transport: {
+        request: async reqPath => {
+          assert.equal(reqPath, "/api/read/backgroundTaskDetail");
+          return {
+            ok: true,
+            threadId: "t-live-timer",
+            taskId: "bg-timer-1",
+            task: {
+              id: "bg-timer-1",
+              name: "长耗时命令",
+              status: "running",
+              elapsedMs: 99_200,
+              startedAtMs: baseNow - 99_200,
+              output: "running...",
+              outputKind: "live",
+            },
+          };
+        },
+      },
+      store: createReaderStore({ storage: null }),
+    });
+    const fetched = await controller.readTaskDetail("t-live-timer", "bg-timer-1", new AbortController().signal, {
+      scopeKey: "thread:t-live-timer",
+    });
+    assert.equal(fetched.loadedAtMs, baseNow, "readTaskDetail 须记录本地采样时间 loadedAtMs");
+    controller.dispose();
+
+    // 2) TaskDetailView 渲染期间，在后端未返回新快照时按整秒边界推进 800ms -> 1m40s，再推进 1000ms -> 1m41s
+    const tab = {
+      id: "tab-timer-1",
+      kind: "task",
+      title: "长耗时命令",
+      taskId: "bg-timer-1",
+      loadState: "ready",
+      errorMessage: null,
+      taskDetailData: fetched,
+    };
+    const renderDuration = () => {
+      const tree = h.render("TaskDetailView", { tab, connected: true });
+      h.flushEffects();
+      const durationNode = h.find(tree, n => String(n.props?.className ?? "").includes("task-detail-duration"));
+      return durationNode ? h.textOf(durationNode) : "";
+    };
+    assert.equal(renderDuration(), "1m39s");
+    const firstTick = [...timers.entries()].find(([, entry]) => entry.delay === 800);
+    assert.ok(firstTick, "首帧应按 99.2s 对齐到 800ms 后翻整秒");
+    timers.delete(firstTick[0]);
+    fakeNow = baseNow + 800;
+    firstTick[1].fn();
+    assert.equal(renderDuration(), "1m40s", "推进 800ms 至整秒后耗时应实时变为 1m40s");
+
+    const secondTick = [...timers.entries()].find(([, entry]) => entry.delay === 1000);
+    assert.ok(secondTick, "后续应按整秒 1000ms 持续调度");
+    timers.delete(secondTick[0]);
+    fakeNow = baseNow + 1_800;
+    secondTick[1].fn();
+    assert.equal(renderDuration(), "1m41s", "再推进 1000ms 后耗时应实时变为 1m41s");
+
+    // 3) 终态任务耗时应冻结在快照值，不随时钟继续增长
+    const endedTab = {
+      ...tab,
+      taskDetailData: { ...fetched, status: "completed", elapsedMs: 101_000, loadedAtMs: baseNow + 2_000 },
+    };
+    fakeNow = baseNow + 12_000;
+    const endedTree = h.render("TaskDetailView", { tab: endedTab, connected: true });
+    h.flushEffects();
+    const endedDuration = h.find(endedTree, n => String(n.props?.className ?? "").includes("task-detail-duration"));
+    assert.equal(endedDuration ? h.textOf(endedDuration) : "", "1m41s", "终态任务耗时须冻结");
+  } finally {
+    h.unmount?.();
+    Date.now = origNow;
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+  }
+});
