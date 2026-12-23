@@ -4494,7 +4494,7 @@ test("LP-0741：优先事项按钮方向键展开、离线/未就绪菜单禁用
   });
   assert.deepEqual(shellModel.resolvePriorityRemoveState({ scope: "dev-1", online: true, readOnly: false, clearing: false, clearable: false }), {
     disabled: true,
-    disabledReason: "仅空闲且已读的会话可移出分组",
+    disabledReason: "仅空闲且已读或异常状态的会话可移出分组",
   });
   assert.deepEqual(shellModel.resolvePriorityRemoveState({ scope: "dev-1", online: true, readOnly: false, clearing: false, clearable: true }), {
     disabled: false,
@@ -4510,6 +4510,13 @@ test("LP-0741：优先事项按钮方向键展开、离线/未就绪菜单禁用
   );
   const sidebarSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/WorkspaceSidebar.tsx"), "utf8");
   assert.match(sidebarSrc, /ariaLabel:\s*desc\.accessibleLabel/, "优先事项菜单项须透传 accessibleLabel 至 PopoverMenuItem.ariaLabel");
+  assert.match(sidebarSrc, /allowError:\s*true,\s*requireError:\s*true/, "移出分组须复用 allowError+requireError 允许移出异常状态会话");
+  const rootAppSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(
+    rootAppSrc,
+    /onRemoveThreadFromPriority:\s*thread\s*=>\s*void sidebar\.clearRecentPriority\(\[thread\.id\],\s*\{\s*single:\s*true,\s*allowError:\s*true\s*\}\)/,
+    "WorkspaceRootApp 移出分组回调须透传 allowError: true",
+  );
 
   // 5) LP-0741：共享设置未就绪时 setViewMode 禁止发 POST /api/settings/shared，且权威同步的 mode 须落盘供同 scope 重载恢复
   let postCount741 = 0;
@@ -7580,7 +7587,7 @@ test("[LP-0197] 最近会话优先事项分组右键菜单在删除上方提供�
     backendConnected: true,
     inPrioritySection: true,
     canRemoveFromPriority: false,
-    removeFromPriorityDisabledReason: "仅空闲且已读的会话可移出分组",
+    removeFromPriorityDisabledReason: "仅空闲且已读或异常状态的会话可移出分组",
   });
   assert.deepEqual(
     remotePriority.map(o => o.label),
@@ -7590,7 +7597,7 @@ test("[LP-0197] 最近会话优先事项分组右键菜单在删除上方提供�
   assert.equal(remoteRemove.separatorBefore, true);
   assert.equal(remotePriority.find(o => o.id === "delete").separatorBefore, true);
   assert.equal(remoteRemove.disabled, true);
-  assert.equal(remoteRemove.accessibleLabel, "移出分组：仅空闲且已读的会话可移出分组");
+  assert.equal(remoteRemove.accessibleLabel, "移出分组：仅空闲且已读或异常状态的会话可移出分组");
   // LP-0197：ContextMenu 必须透传 item.ariaLabel 至 aria-label，WorkspaceSidebar 须向 ContextMenu 传 ariaLabel: desc.accessibleLabel
   const ctxMenuSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/components/ContextMenu.tsx"), "utf8");
   assert.match(ctxMenuSrc, /aria-label=\{item\.ariaLabel\}/, "LP-0197：ContextMenu 菜单项必须渲染 aria-label={item.ariaLabel}");

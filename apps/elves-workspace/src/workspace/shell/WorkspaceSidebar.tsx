@@ -46,6 +46,7 @@ import {
 import { type PressFreezeGate, createPressFreezeGate } from "../../engines/virtual/sidebarTree";
 import { type WorkspaceInstanceSummary, useSessionStore } from "../../stores/sessionStore";
 import { validRelatedThreadId } from "../../protocol/session/capabilities";
+import { isLocalPriorityThreadClearable } from "../../protocol/sidebar/list-state";
 import { MAIN_RECEIPT_OWNER_KEY, type ReceiptStoreHook, buildReceiptTargetKey, sideReceiptOwnerKey, useReceiptStore } from "../../stores/receiptStore";
 import { useThreadLiveStore } from "../../stores/threadLiveStore";
 import {
@@ -1443,6 +1444,7 @@ export function WorkspaceSidebar({
   const storeClearableIds = sidebarStore(state => state.recentPriorityClearableIds);
   const storeSidebarStatusAuthoritative = sidebarStore(state => state.sidebarStatusAuthoritative);
   const storeSidebarComplete = sidebarStore(state => state.sidebarComplete);
+  const storeSideThreadsComplete = sidebarStore(state => state.sideThreadsComplete);
   const storeDeletions = sidebarStore(state => state.deletions);
   const storeScope = sidebarStore(state => state.scope);
   const sessionDeviceId = useSessionStore(state => state.deviceId);
@@ -2328,11 +2330,22 @@ export function WorkspaceSidebar({
     const thread = isPinned !== Boolean(rawThread.pinned) ? { ...rawThread, pinned: isPinned } : rawThread;
     const status = resolveSessionStatus(thread);
     const deletion = getThreadDeletion(thread.id);
-    // 用户要求（2026-12-23）：已读且空闲无待处理即可移出分组，不再受排序保护期拦截；
-    // 未传 canRemoveThreadFromPriority 时自动按 recentView.clearablePriorityIds 裁决，保留离线/无 scope/非空闲禁用原因。
+    // 用户要求：优先事项分组内已读且空闲无待处理，或异常状态（无运行/等待/活跃队列）的会话均可立即移出分组，不再受排序保护期拦截；
+    // 非异常会话继续依赖服务端 recentPriorityClearableIds，异常会话复用 isLocalPriorityThreadClearable（allowError+requireError）本地判定并由服务端复核。
+    const isLiveErrorRemovable =
+      Boolean(onRemoveThreadFromPriority) &&
+      storeSidebarStatusAuthoritative &&
+      isLocalPriorityThreadClearable(
+        thread,
+        {
+          statusAuthoritative: storeSidebarStatusAuthoritative,
+          sideThreadsComplete: storeSideThreadsComplete,
+        },
+        { allowError: true, requireError: true },
+      );
     const clearableByCallback = canRemoveThreadFromPriority
       ? canRemoveThreadFromPriority(thread)
-      : Boolean(onRemoveThreadFromPriority) && recentView.clearablePriorityIds.includes(thread.id);
+      : Boolean(onRemoveThreadFromPriority) && (recentView.clearablePriorityIds.includes(thread.id) || isLiveErrorRemovable);
     const priorityRemove = resolvePriorityRemoveState({
       scope: effectiveScope,
       online: anyBackendConnected !== false,
@@ -2453,6 +2466,8 @@ export function WorkspaceSidebar({
     sidebarBusy,
     sidebarStore,
     storeScope,
+    storeSideThreadsComplete,
+    storeSidebarStatusAuthoritative,
     threadOpenInTargets,
     unreadPendingSet,
   ]);

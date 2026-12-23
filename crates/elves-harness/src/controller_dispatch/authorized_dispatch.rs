@@ -150,6 +150,7 @@ impl HarnessController {
             .map(|id| notification_thread_id(id).ok_or_else(invalid))
             .collect::<Result<std::collections::HashSet<_>, _>>()?;
         let enabled_instances = parse_enabled_instance_ids(payload)?;
+        let allow_error = payload["allowError"] == true;
         let priority = &self.engines.codex().recent_priority;
         let observed = priority.revision();
         // 各端传的是点击时看到的候选会话；服务仍以自身状态为准，不信任页面报告的已读、空闲或归属。
@@ -212,7 +213,7 @@ impl HarnessController {
         let clear_result = authorization
             .prepare_dispatch()
             .await?
-            .commit(|| priority.clear_with_snapshot(&sidebar, &ids, observed));
+            .commit(|| priority.clear_with_snapshot_options(&sidebar, &ids, observed, allow_error));
         let mut requested_sample = ids.iter().copied().take(32).collect::<Vec<_>>();
         requested_sample.sort_unstable();
         let duration_ms = clear_started.elapsed().as_millis() as u64;
@@ -225,6 +226,7 @@ impl HarnessController {
                         "deviceId":authorization.device.id,
                         "requestedCount":ids.len(),
                         "requestedIdsSample":requested_sample,
+                        "allowError":allow_error,
                         "removed":outcome.removed,
                         "observedRevision":observed,
                         "currentRevision":outcome.revision,
@@ -246,6 +248,7 @@ impl HarnessController {
                         "deviceId":authorization.device.id,
                         "requestedCount":ids.len(),
                         "requestedIdsSample":requested_sample,
+                        "allowError":allow_error,
                         "observedRevision":observed,
                         "currentRevision":priority.revision(),
                         "usedCodexSidebar":needs_codex,

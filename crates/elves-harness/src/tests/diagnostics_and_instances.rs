@@ -403,6 +403,113 @@ async fn clear_recent_priority_skips_codex_sidebar_for_non_codex_candidates() {
 }
 
 #[tokio::test]
+async fn clear_recent_priority_allow_error_removes_failed_without_clearing_plain_unread() {
+    struct ErrorCatalog(std::sync::Mutex<Value>);
+    #[async_trait]
+    impl TestRemoteBackend for ErrorCatalog {
+        async fn call(&self, action: &str, _payload: Value) -> anyhow::Result<Value> {
+            match action {
+                "sidebar" => Ok(self.0.lock().unwrap().clone()),
+                _ => anyhow::bail!("unexpected action: {action}"),
+            }
+        }
+    }
+
+    let (directory, remote) = harness_authorization_fixture(None).await;
+    let log_path = directory.path().join("priority-allow-error.jsonl");
+    let controller = &remote.controller;
+    controller
+        .diagnostic_logger()
+        .set_path(Some(log_path.clone()));
+    let failed_row = codex_sidebar_row(
+        "codex-failed",
+        "idle",
+        Some(json!({
+            "status": {"type": "idle"},
+            "active": false,
+            "eligible": true,
+            "attentionState": "error",
+            "error": true
+        })),
+        Some("user"),
+    );
+    let mut failed_row = failed_row;
+    failed_row["hasUnreadTurn"] = json!(true);
+    failed_row["lastTurnOutcome"] = json!({"status": "failed", "kind": "failed"});
+    let mut unread_row = codex_sidebar_row(
+        "codex-unread",
+        "idle",
+        Some(json!({
+            "status": {"type": "idle"},
+            "active": false,
+            "eligible": true,
+            "attentionState": "unread",
+            "error": false
+        })),
+        Some("user"),
+    );
+    unread_row["hasUnreadTurn"] = json!(true);
+    let catalog = Arc::new(ErrorCatalog(std::sync::Mutex::new(sidebar_base_snapshot(
+        vec![failed_row, unread_row],
+        true,
+    ))));
+    assert!(controller.engines.set_test_backend(catalog).is_ok());
+    controller
+        .engines
+        .codex()
+        .recent_priority
+        .promote("codex-unread");
+    controller
+        .engines
+        .codex()
+        .recent_priority
+        .promote("codex-failed");
+
+    let batch_receipt = controller
+        .execute(
+            remote.device.clone(),
+            "batch-clear-keeps-failed".into(),
+            "clearRecentPriority".into(),
+            json!({
+                "threadIds": ["codex-failed", "codex-unread"],
+                "enabledInstanceIds": ["codex:local"]
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch_receipt["result"]["removed"], 0);
+    assert_eq!(
+        batch_receipt["result"]["recentPriorityIds"],
+        json!(["codex-failed", "codex-unread"])
+    );
+
+    let single_receipt = controller
+        .execute(
+            remote.device.clone(),
+            "single-remove-failed".into(),
+            "clearRecentPriority".into(),
+            json!({
+                "threadIds": ["codex-failed", "codex-unread"],
+                "enabledInstanceIds": ["codex:local"],
+                "allowError": true
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(single_receipt["result"]["removed"], 1);
+    assert_eq!(
+        single_receipt["result"]["removedIds"],
+        json!(["codex-failed"])
+    );
+    assert_eq!(
+        single_receipt["result"]["recentPriorityIds"],
+        json!(["codex-unread"])
+    );
+    let log = std::fs::read_to_string(log_path).unwrap();
+    assert!(log.contains("\"allowError\":true"));
+}
+
+#[tokio::test]
 async fn harness_diagnostics_collects_local_runtime_priority_and_side_relationships() {
     struct DiagnosticsCatalog;
     #[async_trait]

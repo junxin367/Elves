@@ -921,7 +921,7 @@ class SidebarRuntimeController {
   // 按 6072e9be6 恢复（LP-0036）：旧位置 assets/harness/features/sidebar/list.js:536-635；
   // 服务端返回权威 recentPriorityIds 时跳过阻塞 loadSidebar，staleByRev 仅在 recentPriorityClearableComplete=false 时后台补拉，
   // 应用成功后中止旧在途侧栏请求、持久化剥离版本的展示快照并按需后台非阻塞补拉。
-  clearRecentPriority = async (threadIds: readonly string[], opts: { readonly single?: boolean } = {}): Promise<boolean> => {
+  clearRecentPriority = async (threadIds: readonly string[], opts: { readonly single?: boolean; readonly allowError?: boolean } = {}): Promise<boolean> => {
     const scope = this.currentScope();
     if (this.isReadOnly() || !this.canConnectBackend() || !scope || threadIds.length === 0 || this.sb.priorityClearingScope === scope) return false;
     const submittedIds = threadIds.slice(0, PRIORITY_MAX_CLEAR_IDS);
@@ -936,7 +936,11 @@ class SidebarRuntimeController {
     try {
       const result = await this.options.transport.action<PriorityClearReceiptResult>(
         "clearRecentPriority",
-        { threadIds: submittedIds, enabledInstanceIds: this.enabledInstances() },
+        {
+          threadIds: submittedIds,
+          enabledInstanceIds: this.enabledInstances(),
+          ...(opts.allowError ? { allowError: true } : {}),
+        },
         { receiptId },
       );
       if (scope !== this.currentScope()) {
@@ -945,7 +949,14 @@ class SidebarRuntimeController {
       }
       if (!result?.removed) {
         this.sb.clearPriorityRefreshSuppression(suppressionKey);
-        this.options.onNotice?.(opts.single ? "该会话当前非空闲或存在未读，未移出分组。" : "没有仍可清除的已读会话。", false);
+        this.options.onNotice?.(
+          opts.single
+            ? opts.allowError
+              ? "该会话当前非空闲或存在待处理请求，未移出分组。"
+              : "该会话当前非空闲或存在未读，未移出分组。"
+            : "没有仍可清除的已读会话。",
+          false,
+        );
         return false;
       }
       if (!Array.isArray(result.recentPriorityIds)) {

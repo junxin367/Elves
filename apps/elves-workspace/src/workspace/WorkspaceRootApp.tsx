@@ -7797,7 +7797,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
                 return Boolean(ok);
               },
             }),
-          onRemoveThreadFromPriority: thread => void sidebar.clearRecentPriority([thread.id], { single: true }),
+          onRemoveThreadFromPriority: thread => void sidebar.clearRecentPriority([thread.id], { single: true, allowError: true }),
           onDeleteThread: thread => {
             // 按 6072e9be6 恢复（LP-0198 / LP-0838 / LP-0743）：旧位置 assets/harness/features/sidebar/thread-deletion.js:194-216，
             // 打开删除确认弹窗前先核对登录、只读、在线、并发写冲突（hasDeletionConflict）与 nativePermanentDeletion 能力，再登记 confirming 锁防重入。

@@ -138,24 +138,52 @@ fn rows(sidebar: &Value) -> impl Iterator<Item = &Value> {
         .chain(sidebar["pinnedThreads"].as_array().into_iter().flatten())
 }
 
-fn clearable(sidebar: &Value) -> HashSet<&str> {
+fn is_error_item(item: &Value) -> bool {
+    item["priority"]["attentionState"] == "error"
+        || item["priority"]["error"] == true
+        || crate::service_history::turn_outcome_is_failed(&item["lastTurnOutcome"])
+        || item["sideThreadAttention"]["error"] == true
+}
+
+fn removable(sidebar: &Value, allow_error: bool) -> HashSet<&str> {
     let mut eligible = HashSet::new();
     let mut blocked = HashSet::new();
     for item in rows(sidebar) {
         let Some(id) = main_id(item) else { continue };
-        // 用户要求安卓打开时不清出优先事项。只有点击清除时才使用这组条件，
-        // 且必须有明确的空闲、已读且无异常证据；侧边关系未读完整时不能判为没有待处理事项。
-        let has_error = item["priority"]["attentionState"] == "error"
-            || item["priority"]["error"] == true
-            || crate::service_history::turn_outcome_is_failed(&item["lastTurnOutcome"])
-            || item["sideThreadAttention"]["error"] == true;
-        if matches!(status(item), Some("idle" | "notLoaded"))
-            && item["hasUnreadTurn"] == false
+        // 用户要求安卓打开时不清出优先事项。只有点击清除/移出时才使用这组条件，
+        // 且必须有明确的状态证据；侧边关系未读完整时不能判为没有待处理事项。
+        // 用户要求：优先事项分组“移出分组”按钮（allow_error=true）允许移出异常状态的会话，
+        // 即使该异常轮伴随未读（侧栏主图标优先级 error > unread，仅显示红三角）；
+        // 顶部“清除已读会话”保持 allow_error=false，继续排除异常与未读。
+        let side = &item["sideThreadAttention"];
+        let own = item["priority"]["attentionState"].as_str();
+        let item_status = status(item);
+        let has_error = is_error_item(item);
+        let is_waiting = own == Some("waiting")
+            || item_status == Some("waiting")
+            || side["waiting"] == true
+            || item["requests"].as_array().is_some_and(|r| !r.is_empty())
+            || crate::service_history::status_has_waiting_active_flags(&item["status"]);
+        let is_active = own == Some("active")
+            || item["priority"]["active"] == true
+            || side["active"] == true
+            || matches!(item_status, Some("active" | "inProgress" | "running"));
+        let is_unread =
+            own == Some("unread") || item["hasUnreadTurn"] == true || side["unread"] == true;
+        let error_allowed = allow_error && has_error;
+        let status_ok = matches!(item_status, Some("idle" | "notLoaded"))
+            || (error_allowed && item_status == Some("failed"));
+        let read_ok = (item["hasUnreadTurn"] == false && !is_unread) || error_allowed;
+        let error_ok = !has_error || allow_error;
+        let side_complete_ok = matches!(item["backend"].as_str(), Some("claude" | "antigravity"))
+            || sidebar["sideThreadsComplete"] != false;
+        if status_ok
+            && read_ok
+            && error_ok
             && item["requestsKnown"] != false
-            && !has_error
-            && attention(item).is_none()
-            && (matches!(item["backend"].as_str(), Some("claude" | "antigravity"))
-                || sidebar["sideThreadsComplete"] != false)
+            && !is_waiting
+            && !is_active
+            && side_complete_ok
         {
             eligible.insert(id);
         } else {
@@ -164,6 +192,10 @@ fn clearable(sidebar: &Value) -> HashSet<&str> {
     }
     eligible.retain(|id| !blocked.contains(id));
     eligible
+}
+
+fn clearable(sidebar: &Value) -> HashSet<&str> {
+    removable(sidebar, false)
 }
 
 #[derive(Debug)]
@@ -502,11 +534,23 @@ impl RecentPriority {
     }
 
     /// 核对候选会话并同步落盘后返回移出明细与最新权威名单，供发起端直接更新列表、免二次全量刷新。
+    #[cfg(test)]
     pub(crate) fn clear_with_snapshot(
         &self,
         sidebar: &Value,
         requested: &HashSet<&str>,
         observed: u64,
+    ) -> anyhow::Result<ClearOutcome> {
+        self.clear_with_snapshot_options(sidebar, requested, observed, false)
+    }
+
+    /// 核对候选会话并同步落盘；`allow_error` 仅由单条“移出分组”操作开启，允许移出异常状态会话。
+    pub(crate) fn clear_with_snapshot_options(
+        &self,
+        sidebar: &Value,
+        requested: &HashSet<&str>,
+        observed: u64,
+        allow_error: bool,
     ) -> anyhow::Result<ClearOutcome> {
         // 严格遵守锁序 `persist_lock -> state` / `persist_lock -> submit_lock`：
         // 同步写盘全程在 `persist_lock` 保护下执行，写盘期间绝不持有 `self.state` 锁。
@@ -527,7 +571,7 @@ impl RecentPriority {
             if state.revision != observed {
                 return Err(ApiError::new(409, "会话状态已变化，请刷新优先事项后重试").into());
             }
-            let eligible = clearable(sidebar);
+            let eligible = removable(sidebar, allow_error);
             let mut retained = Vec::with_capacity(state.ids.len());
             let mut removed_ids = Vec::new();
             for id in &state.ids {
@@ -737,6 +781,132 @@ mod tests {
             eligible.contains("agy-clean"),
             "空闲已读无异常的会话允许移出优先事项"
         );
+    }
+
+    #[test]
+    fn removable_with_allow_error_allows_error_states_and_keeps_active_waiting_and_plain_unread_blocked()
+     {
+        let sidebar = json!({
+            "sideThreadsComplete": true,
+            "pinnedThreads": [],
+            "recent": [
+                {
+                    "id": "claude-failed-read",
+                    "backend": "claude",
+                    "status": { "type": "idle" },
+                    "hasUnreadTurn": false,
+                    "lastTurnOutcome": { "status": "failed", "kind": "failed" },
+                    "priority": { "attentionState": "error", "error": true }
+                },
+                {
+                    "id": "codex-rate-limit-unread",
+                    "backend": "codex",
+                    "status": { "type": "notLoaded" },
+                    "hasUnreadTurn": true,
+                    "lastTurnOutcome": { "status": "failed", "kind": "rateLimit" },
+                    "priority": { "attentionState": "error", "error": true }
+                },
+                {
+                    "id": "agy-failed-status-unread",
+                    "backend": "antigravity",
+                    "status": "failed",
+                    "hasUnreadTurn": true,
+                    "lastTurnOutcome": { "status": "failed", "kind": "failed" },
+                    "priority": { "attentionState": "error", "error": true }
+                },
+                {
+                    "id": "codex-side-failed",
+                    "backend": "codex",
+                    "status": { "type": "idle" },
+                    "hasUnreadTurn": false,
+                    "sideThreadAttention": { "error": true }
+                },
+                {
+                    "id": "codex-plain-unread",
+                    "backend": "codex",
+                    "status": { "type": "idle" },
+                    "hasUnreadTurn": true,
+                    "priority": { "attentionState": "unread", "error": false }
+                },
+                {
+                    "id": "claude-failed-but-active",
+                    "backend": "claude",
+                    "status": { "type": "active" },
+                    "hasUnreadTurn": false,
+                    "lastTurnOutcome": { "status": "failed", "kind": "failed" },
+                    "priority": { "attentionState": "active", "active": true, "error": true }
+                },
+                {
+                    "id": "codex-failed-but-waiting",
+                    "backend": "codex",
+                    "status": { "type": "waiting", "activeFlags": ["waitingOnApproval"] },
+                    "hasUnreadTurn": false,
+                    "lastTurnOutcome": { "status": "failed", "kind": "failed" },
+                    "priority": { "attentionState": "waiting", "error": true }
+                },
+                {
+                    "id": "codex-failed-requests-unknown",
+                    "backend": "codex",
+                    "status": { "type": "idle" },
+                    "hasUnreadTurn": false,
+                    "requestsKnown": false,
+                    "lastTurnOutcome": { "status": "failed", "kind": "failed" },
+                    "priority": { "attentionState": "error", "error": true }
+                }
+            ]
+        });
+        let eligible = removable(&sidebar, true);
+        for allowed in [
+            "claude-failed-read",
+            "codex-rate-limit-unread",
+            "agy-failed-status-unread",
+            "codex-side-failed",
+        ] {
+            assert!(
+                eligible.contains(allowed),
+                "allow_error 须放行异常会话 {allowed}"
+            );
+        }
+        for blocked in [
+            "codex-plain-unread",
+            "claude-failed-but-active",
+            "codex-failed-but-waiting",
+            "codex-failed-requests-unknown",
+        ] {
+            assert!(
+                !eligible.contains(blocked),
+                "allow_error 仍须阻断 {blocked}"
+            );
+        }
+
+        let mut incomplete_sidebar = sidebar.clone();
+        incomplete_sidebar["sideThreadsComplete"] = json!(false);
+        let incomplete_eligible = removable(&incomplete_sidebar, true);
+        assert!(
+            !incomplete_eligible.contains("codex-rate-limit-unread"),
+            "Codex 侧边不完整时 allow_error 仍不得放行"
+        );
+        assert!(
+            incomplete_eligible.contains("claude-failed-read"),
+            "Claude 不受 Codex sideThreadsComplete=false 阻断"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let priority = RecentPriority::new(dir.path());
+        priority.promote("codex-plain-unread");
+        priority.promote("codex-rate-limit-unread");
+        let observed = priority.revision();
+        let outcome = priority
+            .clear_with_snapshot_options(
+                &sidebar,
+                &HashSet::from(["codex-rate-limit-unread", "codex-plain-unread"]),
+                observed,
+                true,
+            )
+            .unwrap();
+        assert_eq!(outcome.removed, 1);
+        assert_eq!(outcome.removed_ids, vec!["codex-rate-limit-unread"]);
+        assert_eq!(outcome.recent_priority_ids, vec!["codex-plain-unread"]);
     }
 
     #[test]

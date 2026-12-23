@@ -1414,7 +1414,7 @@ export interface BuildThreadMenuParams {
  * 构造侧栏会话行右键菜单项（对齐产品规范固定顺序与跨端边界）：
  * - 远程 Web / PWA / Android 严格不显示「独立窗口打开」与「在本地应用打开」，且不保留禁用占位；
  * - 用户要求（UI-005）：文件、变更与会话正文共用同款右键菜单，按真实文件能力与场景隐藏不适用项（不置灰占位）；本机桌面端含“独立窗口打开”和本机应用项；远程 PC、手机、PWA 与 Android 移除独立窗口、Explorer 与打开方式。
- * - 用户要求仅“优先事项”分组内的会话右键菜单在“删除会话”上方提供“移出分组”且带分割线，口径与顶部“清除已读会话”一致：仅空闲、已读且已结束“状态优先”保护期下沉后允许移出，否则置灰禁用。
+ * - 用户要求仅“优先事项”分组内的会话右键菜单在“删除会话”上方提供“移出分组”且带分割线；空闲且已读，或异常状态（无运行/等待/活跃队列）的会话允许移出，否则置灰禁用。顶部“清除已读会话”仍仅清除空闲已读且无异常会话。
  * - 用户要求（OPT-017）：穿透 externalWriter 检查真实运行/等待态，防止被其他客户端占用叠加执行中/等待态的主会话误显菜单项并点击报 409。
  * - 用户要求所有实例均永久删除原生历史；旧服务不能把仅移出列表的成功回执冒充永久删除；
  * - 用户要求简化删除说明，同时保留目标名称、永久删除原生会话历史、不可恢复与项目文件不受影响等核心边界；
@@ -2003,7 +2003,7 @@ export interface PriorityRemoveState {
 
 /**
  * 统一计算优先事项分组内会话右键「移出分组」的禁用态与原因文案；
- * 用户要求（2026-12-23）：只要会话已读且满足空闲/无异常/无待处理条件即可立即移出分组，不再受排序保护期限制。
+ * 用户要求：已读且空闲无待处理，或异常状态（无运行/等待/活跃队列）的会话均允许立即移出分组，不再受排序保护期限制。
  */
 export function resolvePriorityRemoveState(input: PriorityRemoveStateInput): PriorityRemoveState {
   const hasScope = Boolean(input.scope && input.scope.trim());
@@ -2013,7 +2013,7 @@ export function resolvePriorityRemoveState(input: PriorityRemoveStateInput): Pri
     : !hasScope || !input.online
       ? "当前离线，暂不可移出分组"
       : !input.clearable
-        ? "仅空闲且已读的会话可移出分组"
+        ? "仅空闲且已读或异常状态的会话可移出分组"
         : "";
   return { disabled, disabledReason };
 }

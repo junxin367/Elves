@@ -715,18 +715,19 @@ export function appendClearablePriorityId(clearableIds: any, threadId: any): any
   return [...list, threadId];
 }
 
-export function isLocalPriorityThreadClearable(item: any, sidebar: any = null): boolean {
+export function isLocalPriorityThreadClearable(
+  item: any,
+  sidebar: any = null,
+  options: { readonly allowError?: boolean; readonly requireError?: boolean } = {},
+): boolean {
+  const allowError = options.allowError === true;
+  const requireError = options.requireError === true;
   if (!item || typeof item.id !== "string" || !item.id) return false;
   if (sidebar?.statusAuthoritative === false) return false;
   if (item.statusUnverified === true || item.archived === true || item.ephemeral === true || item.serviceSide === true) return false;
   if (typeof item.parentThreadId === "string" && item.parentThreadId && item.parentThreadId !== item.id) return false;
   if (item.attachedToThreadId != null || item.threadSource === "subagent" || item.source?.subAgent != null || item.source?.subagent != null) return false;
   if (item.priority?.eligible === false) return false;
-  const statusType = typeof item.status === "string" ? item.status : item.status?.type;
-  if (statusType !== "idle" && statusType !== "notLoaded") return false;
-  const unread = typeof item.hasUnreadTurn === "boolean" ? item.hasUnreadTurn : typeof item.unread === "boolean" ? item.unread : null;
-  if (unread !== false) return false;
-  if (item.requestsKnown === false) return false;
   const hasError =
     item.priority?.attentionState === "error" ||
     item.priority?.error === true ||
@@ -734,7 +735,16 @@ export function isLocalPriorityThreadClearable(item: any, sidebar: any = null): 
     item.lastTurnOutcome?.kind === "rateLimit" ||
     item.lastTurnOutcome?.status === "failed" ||
     item.sideThreadAttention?.error === true;
-  if (hasError) return false;
+  if (requireError && !hasError) return false;
+  if (hasError && !allowError) return false;
+  // 用户要求：优先事项分组“移出分组”按钮（allowError=true）允许移出异常状态的会话，
+  // 即使异常轮伴随未读或前端实时失败状态（status="failed"）；顶部“清除已读会话”保持默认 allowError=false。
+  const errorAllowed = allowError && hasError;
+  const statusType = typeof item.status === "string" ? item.status : item.status?.type;
+  if (statusType !== "idle" && statusType !== "notLoaded" && !(errorAllowed && statusType === "failed")) return false;
+  const unread = typeof item.hasUnreadTurn === "boolean" ? item.hasUnreadTurn : typeof item.unread === "boolean" ? item.unread : null;
+  if (!errorAllowed && unread !== false) return false;
+  if (item.requestsKnown === false) return false;
   const side = item.sideThreadAttention;
   const own = item.priority?.attentionState;
   const statusObj = item.status && typeof item.status === "object" ? item.status : null;
@@ -747,14 +757,18 @@ export function isLocalPriorityThreadClearable(item: any, sidebar: any = null): 
     (Array.isArray(statusObj?.activeFlags) && statusObj.activeFlags.some((flag: any) => flag === "waitingOnApproval" || flag === "waitingOnUserInput"));
   const active = own === "active" || item.priority?.active === true || side?.active === true;
   const sideUnread = own === "unread" || side?.unread === true;
-  if (waiting || active || sideUnread) return false;
+  if (waiting || active || (!errorAllowed && sideUnread)) return false;
   if (item.hasActiveQueue === true || side?.activeQueue === true) return false;
   const isClaudeOrAgy = item.backend === "claude" || item.backend === "antigravity" || claudeThreadId(item.id) || antigravityThreadId(item.id);
   if (!isClaudeOrAgy && sidebar?.sideThreadsComplete === false) return false;
   return true;
 }
 
-export function isLocalPriorityClearableInSidebar(id: any, value: any): boolean {
+export function isLocalPriorityClearableInSidebar(
+  id: any,
+  value: any,
+  options: { readonly allowError?: boolean; readonly requireError?: boolean } = {},
+): boolean {
   if (!value || typeof id !== "string" || !id || value.statusAuthoritative === false) return false;
   const lists = [value.recent ?? value.threads, value.pinnedThreads ?? value.pinned];
   let matched = false;
@@ -763,7 +777,7 @@ export function isLocalPriorityClearableInSidebar(id: any, value: any): boolean 
     for (const item of list) {
       if (!item || item.id !== id) continue;
       matched = true;
-      if (!isLocalPriorityThreadClearable(item, value)) return false;
+      if (!isLocalPriorityThreadClearable(item, value, options)) return false;
     }
   }
   if (!matched) {
@@ -771,7 +785,7 @@ export function isLocalPriorityClearableInSidebar(id: any, value: any): boolean 
       for (const item of project?.threads || []) {
         if (!item || item.id !== id) continue;
         matched = true;
-        if (!isLocalPriorityThreadClearable(item, value)) return false;
+        if (!isLocalPriorityThreadClearable(item, value, options)) return false;
       }
     }
   }

@@ -2119,3 +2119,97 @@ test("授权更新中止错误（AbortError）不触发错误提示，普通失�
     useSessionStore.getState().syncFromCoreState({ sidebar: prevSessionSidebar });
   }
 });
+
+test("移出分组（allowError+requireError）允许移出异常状态会话，且顶部清除已读与运行/等待/普通未读保持阻断", async () => {
+  const { createSidebarStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/sidebarStore.ts");
+  const { createSidebarController } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/sidebarController.ts");
+  const { isLocalPriorityClearableInSidebar, isLocalPriorityThreadClearable } = await importWorkspaceModule(
+    "apps/elves-workspace/src/protocol/sidebar/list-state.ts",
+  );
+
+  const authSidebar = { statusAuthoritative: true, sideThreadsComplete: true };
+  const errOpts = { allowError: true, requireError: true };
+  const failedRead = {
+    id: "claude-err-read",
+    backend: "claude",
+    status: { type: "idle" },
+    hasUnreadTurn: false,
+    requestsKnown: true,
+    lastTurnOutcome: { status: "failed", kind: "failed" },
+    priority: { attentionState: "error", error: true },
+  };
+  const failedUnread = {
+    id: "codex-err-unread",
+    backend: "codex",
+    status: "failed",
+    hasUnreadTurn: true,
+    requestsKnown: true,
+    lastTurnOutcome: { status: "failed", kind: "rateLimit" },
+    priority: { attentionState: "error", error: true },
+  };
+  const sideFailed = {
+    id: "codex-side-err",
+    backend: "codex",
+    status: { type: "idle" },
+    hasUnreadTurn: false,
+    requestsKnown: true,
+    sideThreadAttention: { error: true },
+  };
+  const plainIdle = { id: "codex-idle", backend: "codex", status: { type: "idle" }, hasUnreadTurn: false, requestsKnown: true };
+  const plainUnread = { id: "codex-unread", backend: "codex", status: { type: "idle" }, hasUnreadTurn: true, requestsKnown: true };
+  const errActive = { ...failedRead, id: "err-active", status: { type: "active" }, priority: { attentionState: "active", active: true, error: true } };
+  const errWaiting = {
+    ...failedRead,
+    id: "err-waiting",
+    status: { type: "idle", activeFlags: ["waitingOnApproval"] },
+    priority: { attentionState: "waiting", error: true },
+  };
+  const errQueue = { ...failedRead, id: "err-queue", hasActiveQueue: true };
+
+  assert.equal(isLocalPriorityThreadClearable(failedRead, authSidebar), false, "默认批量清除口径仍须排除已读异常会话");
+  assert.equal(isLocalPriorityThreadClearable(failedRead, authSidebar, errOpts), true);
+  assert.equal(isLocalPriorityThreadClearable(failedUnread, authSidebar, errOpts), true, "伴随未读且 status=failed 的异常会话允许移出分组");
+  assert.equal(isLocalPriorityThreadClearable(sideFailed, authSidebar, errOpts), true);
+  assert.equal(isLocalPriorityThreadClearable(plainIdle, authSidebar, errOpts), false, "requireError 模式仅用于补充放行异常会话");
+  assert.equal(isLocalPriorityThreadClearable(plainUnread, authSidebar, errOpts), false);
+  assert.equal(isLocalPriorityThreadClearable(errActive, authSidebar, errOpts), false);
+  assert.equal(isLocalPriorityThreadClearable(errWaiting, authSidebar, errOpts), false);
+  assert.equal(isLocalPriorityThreadClearable(errQueue, authSidebar, errOpts), false);
+  assert.equal(isLocalPriorityThreadClearable(failedUnread, { statusAuthoritative: true, sideThreadsComplete: false }, errOpts), false);
+  assert.equal(isLocalPriorityThreadClearable(failedRead, { statusAuthoritative: false, sideThreadsComplete: true }, errOpts), false);
+  assert.equal(
+    isLocalPriorityClearableInSidebar("codex-err-unread", { ...authSidebar, recent: [failedUnread], pinnedThreads: [], projects: [] }, errOpts),
+    true,
+  );
+
+  const actionCalls = [];
+  const notices = [];
+  const sidebarStore = createSidebarStore({ storage: memoryStorage() });
+  sidebarStore.getState().setScope("dev-err-remove");
+  const ctrl = createSidebarController({
+    sidebarStore,
+    onNotice: (message, isError) => notices.push({ message, isError }),
+    transport: {
+      getDeviceId: () => "dev-err-remove",
+      getScope: () => "dev-err-remove",
+      getConnected: () => true,
+      getReadOnly: () => false,
+      request: async () => ({ recent: [], pinnedThreads: [], projects: [] }),
+      action: async (name, payload) => {
+        actionCalls.push({ name, payload });
+        return { ok: true, removed: 0 };
+      },
+      readReceipt: async () => ({ state: "completed", result: { ok: true } }),
+    },
+  });
+  try {
+    await ctrl.clearRecentPriority(["codex-err-unread"], { single: true, allowError: true });
+    assert.equal(actionCalls[0]?.payload?.allowError, true, "单条移出异常会话须透传 allowError: true");
+    assert.equal(notices[0]?.message, "该会话当前非空闲或存在待处理请求，未移出分组。");
+    await ctrl.clearRecentPriority(["codex-idle"]);
+    assert.equal("allowError" in (actionCalls[1]?.payload ?? {}), false, "顶部清除已读不得携带 allowError");
+  } finally {
+    ctrl.dispose();
+    sidebarStore.getState().dispose();
+  }
+});
