@@ -86,13 +86,10 @@ export function resolveComposerPlaceholder(props: PromptComposerProps): string {
     const shortcutLabels = formatSendShortcutLabels(props.sendShortcut);
     const isAndroid = typeof window !== "undefined" && Boolean((window as { ElvesAndroid?: { postMessage?: unknown } }).ElvesAndroid?.postMessage);
     base = isAndroid || isTouchShortcutDevice() ? shortcutLabels.touchSidePlaceholder : shortcutLabels.sidePlaceholder;
-  } else if (backend === "claude") {
-    // 按 v0.1.3 基线还原（UIP-0110）：在线新建会话与空闲态复用各实例基线占位文案（桌面与手机共用），不改写为“开始新会话…”
-    base = "给 Claude 发送消息…";
-  } else if (backend === "antigravity") {
-    base = "给 Antigravity 发送消息，输入 / 选择命令…";
   } else {
-    base = "给 Codex 发送消息，输入 / 选择命令或 Skill…";
+    // 用户要求（2026-12-23）：Codex、Claude、Antigravity 三个实例的默认输入占位文案统一模板，不再各写一套后缀。
+    const backendLabel = backend === "claude" ? "Claude" : backend === "antigravity" ? "Antigravity" : "Codex";
+    base = `给 ${backendLabel} 发送消息，输入 / 选择命令…`;
   }
 
   // 用户要求当前会话存在后台任务时，编辑区内所有提示文字（只读、压缩、目标及各实例运行/空闲提示）统一加上“后台任务执行中，”前缀。（LP-0181 按 6072e9be6 恢复：旧位置 assets/harness/features/composer/composer-view-model.js:79-84,616）

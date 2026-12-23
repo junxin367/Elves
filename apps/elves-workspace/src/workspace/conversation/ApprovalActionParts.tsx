@@ -698,7 +698,8 @@ export function renderSpecialApprovalFooter(params: SpecialApprovalActionContext
   if (approval.kind === "mcp" && approval.mcpToolApproval) {
     const mcpApproval = approval.mcpToolApproval;
     if (mcpApproval.unsupported) {
-      return <small className="muted mt-1 block text-[0.78571rem] text-muted select-text">此工具授权需要在 Codex 桌面核对并处理。</small>;
+      // 用户要求（2026-12-23）：移除写死的“Codex 桌面”，统一表述为对应原生客户端。
+      return <small className="muted mt-1 block text-[0.78571rem] text-muted select-text">此工具授权需要在对应原生客户端核对并处理。</small>;
     }
     const persistButtons = MCP_PERSIST_OPTIONS.filter(opt => mcpApproval.persist.includes(opt.optionId)).map(opt => (
       <Button

@@ -2103,10 +2103,10 @@ test("[LP-0181] 后台任务编辑框提示前缀全场景覆盖与 Antigravity/
   };
   // 1) 编辑区全场景占位文字（含只读、压缩、目标、三后端空闲/执行中）在有后台任务时统一加「后台任务执行中，」前缀
   const placeholderCases = [
-    ["Codex 空闲", { backend: "codex", capabilities: baseCaps }, "给 Codex 发送消息，输入 / 选择命令或 Skill…"],
+    ["Codex 空闲", { backend: "codex", capabilities: baseCaps }, "给 Codex 发送消息，输入 / 选择命令…"],
     ["Codex 执行中排队", { backend: "codex", capabilities: baseCaps, confirmedRunning: true, sendMode: "queue" }, "正在回复，输入消息将加入待发队列…"],
     ["Codex 执行中引导", { backend: "codex", capabilities: baseCaps, confirmedRunning: true, canSteerOnSend: true }, "正在回复，输入消息可立即引导…"],
-    ["Claude 空闲", { backend: "claude", capabilities: baseCaps }, "给 Claude 发送消息…"],
+    ["Claude 空闲", { backend: "claude", capabilities: baseCaps }, "给 Claude 发送消息，输入 / 选择命令…"],
     ["Antigravity 空闲", { backend: "antigravity", capabilities: baseCaps }, "给 Antigravity 发送消息，输入 / 选择命令…"],
     ["目标模式", { backend: "codex", capabilities: baseCaps, goalMode: true }, "输入要持续推进的目标…"],
     ["压缩中", { backend: "codex", capabilities: baseCaps, compacting: true }, "正在压缩上下文，输入新消息将加入待发队列…"],
@@ -2158,7 +2158,7 @@ test("[LP-0181] 后台任务编辑框提示前缀全场景覆盖与 Antigravity/
       creating: true,
       hasBackgroundTasks: true,
     }),
-    "给 Codex 发送消息，输入 / 选择命令或 Skill…",
+    "给 Codex 发送消息，输入 / 选择命令…",
     "新建会话不得加后台任务前缀",
   );
 

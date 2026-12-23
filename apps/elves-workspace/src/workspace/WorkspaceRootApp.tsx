@@ -2793,7 +2793,7 @@ export function resolveForkSourceInfo(
 /**
  * 纯函数：判断登录后冷启动常驻遮罩是否可以淡出显现会话正文。
  * - 确认无上次会话时直接退出显现欢迎页；
- * - 命中上次会话或初始 URL thread 时，等到正文或明确错误/离线落地后才退出，防止先闪现“继续本机的工作”。
+ * - 命中上次会话或初始 URL thread 时，等到正文或明确错误/离线落地后才退出，防止先闪现新建会话欢迎页。
  */
 export function shouldSettleColdStartOverlay(params: {
   readonly bootRestoreState: ColdStartBootRestoreState;
@@ -7215,7 +7215,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   );
 
   // 用户要求冷启动常驻无底板 Logo 页：仅在页面生命周期首次 connected 后等待恢复上次会话及首屏历史落地，
-  // 避免先闪现“继续本机的工作”欢迎页；一旦退出遮罩即永久关闭，不影响会话内正常切换占位。
+  // 避免先闪现新建会话欢迎页；一旦退出遮罩即永久关闭，不影响会话内正常切换占位。
   const [bootOverlayDismissed, setBootOverlayDismissed] = useState(false);
   const [bootOverlayLeaving, setBootOverlayLeaving] = useState(false);
   const [bootOverlaySlow, setBootOverlaySlow] = useState(false);

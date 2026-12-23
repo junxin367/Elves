@@ -5372,7 +5372,7 @@ test("LP-0504 [LPK-b6-reader-composer-01]: PromptComposer 透传权限按钮全�
     partsMod.deriveComposerPermissionView({ backend: "claude", permissionMode: "plan", queued: true }).triggerTitle,
     /已有待发消息按原选择执行，仅后续新轮次使用新选择/,
   );
-  assert.match(partsMod.deriveComposerPermissionView({ backend: "antigravity", permissionMode: "default", waiting: true }).triggerTitle, /通过 ACP 实时应用/);
+  assert.match(partsMod.deriveComposerPermissionView({ backend: "antigravity", permissionMode: "default", waiting: true }).triggerTitle, /实时应用/);
   assert.equal(
     partsMod.deriveComposerPermissionView({ backend: "codex", creating: true, permissionMode: "", nativeDefaultsLoading: true }).triggerTitle,
     "正在读取 Codex 服务默认权限",

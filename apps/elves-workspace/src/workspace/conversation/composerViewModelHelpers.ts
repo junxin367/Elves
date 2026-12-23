@@ -523,7 +523,7 @@ export function resolveComposerUiCopy(
                 ? (input.claudeNativeQueue ?? true)
                   ? runningPlaceholder || (input.remoteQueue ? "继续输入，消息会排队等待发送…" : "继续输入，消息会进入 Claude 原生队列…")
                   : "Claude 正在执行，可停止后发送新消息…"
-                : sideIdlePlaceholder || "给 Claude 发送消息…"
+                : sideIdlePlaceholder || "给 Claude 发送消息，输入 / 选择命令…"
               : input.backend === "antigravity"
                 ? input.active
                   ? runningPlaceholder || "继续输入，消息会排队等待发送…"
@@ -532,7 +532,7 @@ export function resolveComposerUiCopy(
                     : "给 Antigravity 发送消息，输入 / 选择命令…"
                 : input.active
                   ? runningPlaceholder || (input.serviceSide ? "继续输入，消息会排队等待当前任务完成…" : "补充要求，会使用原生消息队列…")
-                  : sideIdlePlaceholder || promptPlaceholderFallback || "给 Codex 发送消息，输入 / 选择命令或 Skill…";
+                  : sideIdlePlaceholder || promptPlaceholderFallback || "给 Codex 发送消息，输入 / 选择命令…";
 
   const promptPlaceholder = withBackgroundTaskPlaceholder(basePlaceholder, Boolean(input.hasBackgroundTasks) && !input.creating);
   return { sendLoading, sendIconKind, sendAriaLabel, sendTitle, promptPlaceholder };

@@ -82,11 +82,7 @@ export function deriveComposerPermissionView(props: ComposerPermissionSelectProp
     supportedCount: filteredDefinitions.length,
   });
   const defaultNote =
-    backend === "codex"
-      ? undefined
-      : backend === "antigravity"
-        ? "通过官方 ACP 协议切换权限；无限制模式采用官方免确认参数"
-        : "“绕过权限”仅在该实例 CLI 支持且已允许时显示";
+    backend === "codex" ? undefined : backend === "antigravity" ? "无限制模式采用官方免确认参数" : "“绕过权限”仅在该实例 CLI 支持且已允许时显示";
   const showPendingNote = controlState.showPendingNote;
   const noteText = showPendingNote ? controlState.pendingDescription : defaultNote;
   const triggerTitle = controlState.triggerTitle;

@@ -100,7 +100,7 @@ export function configurePermissionPopup(control, backend, { extraItems = 0, inc
   control.popupHelp = codex && includeCodexHeader ? { label: "了解更多", href: "https://developers.openai.com/codex/agent-approvals-security" } : null;
   control.popupHelpAfterTitle = codex && includeCodexHeader;
   control.popupNotePosition = codex ? "bottom" : "top";
-  const defaultNote = codex ? "" : antigravity ? "通过官方 ACP 协议切换权限；无限制模式采用官方免确认参数" : "“绕过权限”仅在该实例 CLI 支持且已允许时显示";
+  const defaultNote = codex ? "" : antigravity ? "无限制模式采用官方免确认参数" : "“绕过权限”仅在该实例 CLI 支持且已允许时显示";
   control.popupNote = noteOverride ?? defaultNote;
   return control;
 }

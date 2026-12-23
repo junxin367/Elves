@@ -270,6 +270,30 @@
   }
 }
 
+/* 用户要求（2026-12-23）：新建会话欢迎提示固定位置，不随底部编辑区高度或实例文案行数变化而位移（桌面与手机共用）。
+ * --new-chat-welcome-dock-reserve = 实测单行空编辑区基准高 + 滚动容器下内边距（桌面 190+26=216px，手机 196+22=218px）；
+ * --new-chat-welcome-top-offset = 1 行说明时的 .welcome 基准高度 × 0.4（桌面 107.75×0.4≈43px，手机 100.08×0.4≈40px），用于固定标题顶边。
+ * 调整默认新建会话编辑区高度或 .conversation-messages-scroller--main 底部留白时须同步核对。 */
+.new-chat-welcome-stage {
+  --new-chat-welcome-dock-reserve: 216px;
+  --new-chat-welcome-top-offset: 43px;
+}
+
+.new-chat-welcome-stage > .ui-state-stage {
+  height: var(--new-chat-welcome-stage-height, 100%);
+}
+
+.new-chat-welcome-stage-spacer {
+  height: max(0px, calc(40% - var(--new-chat-welcome-top-offset, 43px)));
+}
+
+@media (max-width: 760px) {
+  .new-chat-welcome-stage {
+    --new-chat-welcome-dock-reserve: 218px;
+    --new-chat-welcome-top-offset: 40px;
+  }
+}
+
 /* OPT-025 离屏严格冻结与 UI-021 正常流排版规则（未分层确保优先级，严格零 !important）：
  * 仅冻结屏外消息项，不冻结上下占位块 [data-role="transcript-spacer"]、哨兵与流式容器；
  * 行上严禁纵向外边距与绝对定位/translateY，行间间距统一由行内 padding 承载。 */

@@ -1,5 +1,5 @@
 import { Button, Icon, Spinner, StateStage, cn } from "@elves/ui";
-import { type MouseEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type MouseEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CopyImageResult } from "../../engines/markdown";
 import { useImageContextMenu } from "../media";
 import { type PromptEditorApprovalElement, blurPromptForApproval, isUserInitiatedCompactFocus } from "./ComposerBanners";
@@ -85,6 +85,59 @@ export function ConversationLoadingPlaceholder() {
         <span> 正在加载最新消息…</span>
       </div>
     </StateStage>
+  );
+}
+
+/**
+ * 新建会话欢迎舞台（独立于实时编辑区高度变化）：
+ * 用户要求（2026-12-23）：新建会话提示信息位置必须固定，不受下方编辑区高度变化（项目/实例栏换行、添加附件、多行输入、横幅显隐）
+ * 及切换实例说明文案换行（如手机窄屏下 Antigravity 2 行说明）影响。
+ * 实现约定：
+ * - 外层 `.new-chat-welcome-stage` 保持 `h-full overflow-hidden`，避免编辑区极高时触发虚假滚动条或透出在透明编辑区边距后方；
+ * - 内层高度取 `stageTop -> .conversation-pane bottom` 的跨度减去单行空编辑区基准预留高（CSS `--new-chat-welcome-dock-reserve`），
+ *   与 `workspace-app.css` 同步维护基准值（`--new-chat-welcome-top-offset` 固定标题顶边，避免 2 行说明顶偏标题）；
+ * - 工作区切页（`hidden + inert`）时矩形高度为 0，跳过写入以防切回闪跳。
+ */
+export function NewChatWelcomeStage({ title, lead, note }: { readonly title: string; readonly lead: string; readonly note: string }) {
+  const stageRef = useRef<HTMLDivElement | null>(null);
+
+  useLayoutEffect(() => {
+    const stageEl = stageRef.current;
+    const paneEl = stageEl?.closest?.(".conversation-pane");
+    if (!stageEl || !paneEl || typeof paneEl.getBoundingClientRect !== "function") return;
+
+    const syncStageHeight = () => {
+      const paneRect = paneEl.getBoundingClientRect();
+      const stageRect = stageEl.getBoundingClientRect();
+      if (paneRect.height <= 0 || stageRect.width <= 0) return;
+      const reserveRaw = typeof getComputedStyle === "function" ? getComputedStyle(stageEl).getPropertyValue("--new-chat-welcome-dock-reserve") : "";
+      const parsedReserve = Number.parseFloat(reserveRaw);
+      const reservePx = Number.isFinite(parsedReserve) ? parsedReserve : 0;
+      const availablePx = Math.max(0, Math.round(paneRect.bottom - stageRect.top - reservePx));
+      stageEl.style.setProperty("--new-chat-welcome-stage-height", `${availablePx}px`);
+    };
+
+    syncStageHeight();
+    if (typeof ResizeObserver !== "function") return;
+    const observer = new ResizeObserver(syncStageHeight);
+    observer.observe(paneEl);
+    return () => {
+      observer.disconnect();
+    };
+  }, []);
+
+  return (
+    <div ref={stageRef} data-role="new-chat-welcome-stage" className="new-chat-welcome-stage relative h-full min-h-0 w-full overflow-hidden">
+      <div data-role="ui-state-stage" className="ui-state-stage flex w-full shrink-0 flex-col items-center">
+        <div aria-hidden="true" className="new-chat-welcome-stage-spacer w-full shrink-0" />
+        {/* 对齐 6072e9be6 conversation.css:14,473-474：保留浏览器默认 h1/p 垂直间距与 normal 行高，并随外层 --content-padding-start/end 居中。 */}
+        <div className="welcome mx-auto w-full max-w-[520px] shrink-0 text-center text-muted">
+          <h1 className="mt-0 mb-[0.67em] text-[2rem] max-[760px]:text-[1.71429rem] [line-height:normal] font-medium text-fg">{title}</h1>
+          <p className="my-[1em] text-[length:var(--font-size,14px)] [line-height:normal] text-muted">{lead}</p>
+          <small className="inline text-[0.85714rem] [line-height:normal] text-muted">{note}</small>
+        </div>
+      </div>
+    </div>
   );
 }
 
@@ -193,34 +246,10 @@ export function ConversationDefaultEmptyState({
     );
   }
 
-  const copy =
-    pane.backend === "claude"
-      ? {
-          title: "开始 Claude 会话",
-          lead: "选择项目，输入消息开始工作。",
-          note: "消息、工具和上下文由所选 Claude 实例处理。",
-        }
-      : pane.backend === "antigravity"
-        ? {
-            title: "开始 Antigravity 会话",
-            lead: "选择项目，输入消息开始工作。",
-            note: "消息、工具和上下文经官方 ACP 协议由所选 Antigravity 实例处理。",
-          }
-        : {
-            title: "继续本机的工作",
-            lead: "选择左侧会话，发送会话。",
-            note: "消息、审批和执行状态与 Codex 桌面共享。",
-          };
-
+  const backendLabel = pane.backend === "claude" ? "Claude" : pane.backend === "antigravity" ? "Antigravity" : "Codex";
+  // 用户要求（2026-12-23）：Codex、Claude、Antigravity 三个实例的新建会话提示描述统一模板，不再为 Codex 设置独立文案或给 Antigravity 额外拼接协议说明。
   return (
-    <StateStage data-role="ui-state-stage" className="h-full min-h-[220px] items-center">
-      {/* 对齐 6072e9be6 conversation.css:14,473-474：保留浏览器默认 h1/p 垂直间距与 normal 行高，并随外层 --content-padding-start/end 居中。 */}
-      <div className="welcome mx-auto max-w-[520px] text-center text-muted">
-        <h1 className="mt-0 mb-[0.67em] text-[2rem] max-[760px]:text-[1.71429rem] [line-height:normal] font-medium text-fg">{copy.title}</h1>
-        <p className="my-[1em] text-[length:var(--font-size,14px)] [line-height:normal] text-muted">{copy.lead}</p>
-        <small className="inline text-[0.85714rem] [line-height:normal] text-muted">{copy.note}</small>
-      </div>
-    </StateStage>
+    <NewChatWelcomeStage title={`开始 ${backendLabel} 会话`} lead="选择项目，输入消息开始工作。" note={`消息、工具和上下文由所选 ${backendLabel} 实例处理。`} />
   );
 }
 

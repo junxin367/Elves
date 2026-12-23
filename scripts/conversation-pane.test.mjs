@@ -3252,7 +3252,7 @@ test("[LP-0621] 已发送用户消息四层结构 threadCwd 去重、缺失本�
     "collectUserFileCapsules 必须传入 threadCwd 兼容相对/绝对路径去重，仅保留未被引用或行内 @path 覆盖的文件",
   );
 
-  // 2) 分支 2：userMessage content 含 image/localImage 但 remoteImages 无匹配项 -> 渲染占位「图片附件 · 请在 Codex 桌面查看」
+  // 2) 分支 2：userMessage content 含 image/localImage 但 remoteImages 无匹配项 -> 渲染占位「图片附件 · 请在 Codex 查看」
   const projectedMedia = viewProjectors.projectTurnsToTranscript([
     {
       id: "t-img-1",
@@ -3274,7 +3274,7 @@ test("[LP-0621] 已发送用户消息四层结构 threadCwd 去重、缺失本�
   const userImgItem = projectedMedia.find(it => it.id === "u-img-1");
   assert.equal(userImgItem?.media?.length, 1);
   assert.equal(userImgItem?.missingImagePlaceholders?.length, 1, "缺失 remoteImages 的本地图片必须投影为占位条目");
-  assert.equal(userImgItem?.missingImagePlaceholders?.[0]?.label, "图片附件 · 请在 Codex 桌面查看");
+  assert.equal(userImgItem?.missingImagePlaceholders?.[0]?.label, "图片附件 · 请在 Codex 查看");
 
   const imgRowHtml = renderToStaticMarkup(
     React.createElement(rowMod.MessageRowContentLayers, {
@@ -3296,15 +3296,15 @@ test("[LP-0621] 已发送用户消息四层结构 threadCwd 去重、缺失本�
       onForkAction: () => {},
     }),
   );
-  assertMatches(imgRowHtml, /class="attachment-placeholder[^"]*"[^>]*>图片附件 · 请在 Codex 桌面查看<\/span>/);
+  assertMatches(imgRowHtml, /class="attachment-placeholder[^"]*"[^>]*>图片附件 · 请在 Codex 查看<\/span>/);
 
   // 场景 F：多后端缺失图片与工具结果占位文案须按后端准确输出（Claude / Antigravity / 默认 Codex）
   const toolPresMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/toolPresentationModel.ts");
   for (const [backend, expectedClause] of [
     ["claude", "请在 Claude 查看"],
     ["antigravity", "请在 Antigravity 查看"],
-    ["codex", "请在 Codex 桌面查看"],
-    [undefined, "请在 Codex 桌面查看"],
+    ["codex", "请在 Codex 查看"],
+    [undefined, "请在 Codex 查看"],
   ]) {
     const turnsProjected = viewProjectors.projectTurnsToTranscript(
       [
@@ -4528,7 +4528,7 @@ test("[LP-0459] 阻塞问答漏答跳题、权限请求仅本轮授予与 MCP �
   };
 
   const unsupTree = actionPartsMod.renderSpecialApprovalFooter({ ...baseFooterParams, approval: mcpUnsupItem });
-  assert.match(rt.renderToStaticMarkup(unsupTree), /此工具授权需要在 Codex 桌面核对并处理。/);
+  assert.match(rt.renderToStaticMarkup(unsupTree), /此工具授权需要在对应原生客户端核对并处理。/);
   assert.equal(collectButtons(unsupTree).length, 0, "unsupported MCP 工具审批不得展示任何操作按钮");
 
   const decisions = [];
@@ -7016,7 +7016,7 @@ test("[LP-0486] 后台任务编辑框发光描边面板能力门控、断线/新
       hasBackgroundTasks: true,
       connected: true,
     }),
-    "后台任务执行中，给 Codex 发送消息，输入 / 选择命令或 Skill…",
+    "后台任务执行中，给 Codex 发送消息，输入 / 选择命令…",
   );
   assert.equal(
     lifecycleMod.resolveComposerPlaceholder({

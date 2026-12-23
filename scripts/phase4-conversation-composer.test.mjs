@@ -1863,9 +1863,12 @@ test("UIP-0110 / UIP-0191：在线新建与空闲态统一基线占位文案，P
   const placeholderBlock = lifecycleSrc.match(/function resolveComposerPlaceholder\([\s\S]*?\n\}/)?.[0] ?? "";
   assert.ok(placeholderBlock.length > 0, "应能定位 resolveComposerPlaceholder");
   assert.doesNotMatch(placeholderBlock, /"[^"\n]*开始新会话[^"\n]*"/, "在线新建态不得使用非基线占位文案“开始新会话…”（UIP-0110）");
-  assert.match(placeholderBlock, /"给 Codex 发送消息，输入 \/ 选择命令或 Skill…"/, "Codex 默认占位须还原 v0.1.3 基线文案（含 Unicode 省略号 …）");
-  assert.match(placeholderBlock, /"给 Claude 发送消息…"/, "Claude 占位须还原 v0.1.3 基线文案");
-  assert.match(placeholderBlock, /"给 Antigravity 发送消息，输入 \/ 选择命令…"/, "Antigravity 占位须还原 v0.1.3 基线文案");
+  assert.match(
+    placeholderBlock,
+    /const backendLabel = backend === "claude" \? "Claude" : backend === "antigravity" \? "Antigravity" : "Codex";/,
+    "三实例默认占位须使用统一 backendLabel 模板",
+  );
+  assert.match(placeholderBlock, /`给 \$\{backendLabel\} 发送消息，输入 \/ 选择命令…`/, "三实例默认占位须统一为「给 <实例> 发送消息，输入 / 选择命令…」");
   assert.match(lifecycleSrc, /host\.setAttribute\("aria-placeholder",\s*mountMeta\.placeholder\)/, "ProseMirror 挂载时须同步 aria-placeholder");
 
   const bodyPartsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ComposerBodyParts.tsx"), "utf8");

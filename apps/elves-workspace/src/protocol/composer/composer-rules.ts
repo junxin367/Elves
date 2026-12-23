@@ -1963,7 +1963,7 @@ export function resolveComposerPermissionControlState(input: ComposerPermissionC
           ? codex
             ? `当前权限：${label}；仅后续新轮次生效`
             : antigravity
-              ? `当前权限：${label}；通过 ACP 实时应用`
+              ? `当前权限：${label}；实时应用`
               : `当前权限：${label}；原生允许时切换，无法安全切换时保存待生效，不中断当前任务`
           : nativeDefaultsLoading
             ? "正在读取 Codex 服务默认权限"
@@ -1972,7 +1972,7 @@ export function resolveComposerPermissionControlState(input: ComposerPermissionC
               : isClaude && supportedCount === 0
                 ? "暂无法确认该 Claude CLI 支持的权限模式，点击重新读取"
                 : antigravity
-                  ? `当前权限：${label}；通过官方 ACP 协议切换`
+                  ? `当前权限：${label}；实时生效`
                   : `当前权限：${label}；仅此会话的后续新轮次生效`;
 
   const disabled = Boolean(

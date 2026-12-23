@@ -5359,6 +5359,46 @@ describe("LPK-side-runtime-01: 侧边运行时稳定性、排队隔离、审批�
     assert.match(subagentSrc, /\bhistoryLoading=/, "SubagentSessionView 须透传 historyLoading 以渲染统一加载态");
   });
 
+  // 用户要求（2026-12-23）：新建会话欢迎提示使用独立 NewChatWelcomeStage 锚定，且三个实例统一提示模板，不再为 Codex 保留独立文案
+  test("新建会话欢迎提示仅在新建分支渲染 NewChatWelcomeStage 且三实例文案统一，其他空态与加载态维持原 StateStage", async () => {
+    const ssr = await getSsr();
+    const helpersMod = await ssr.ssrLoadModule("/src/workspace/conversation/ConversationPaneHelpers.tsx");
+    const { createConversationPaneIdentity } = await ssr.ssrLoadModule("/src/workspace/conversation/conversationCoreModel.ts");
+
+    assert.equal(typeof helpersMod.NewChatWelcomeStage, "function", "必须导出 NewChatWelcomeStage 组件");
+
+    for (const [backend, label] of [
+      ["codex", "Codex"],
+      ["claude", "Claude"],
+      ["antigravity", "Antigravity"],
+    ]) {
+      const pane = createConversationPaneIdentity({ paneId: `main-new-${backend}`, paneKind: "main", backend, threadId: null });
+      const html = renderToStaticMarkup(React.createElement(helpersMod.ConversationDefaultEmptyState, { pane, creating: true }));
+      assert.ok(html.includes('data-role="new-chat-welcome-stage"'), `${backend} 新建会话须渲染 new-chat-welcome-stage`);
+      assert.ok(html.includes('data-role="ui-state-stage"'), `${backend} 新建会话须保留 ui-state-stage 选择器兼容`);
+      assert.ok(html.includes("new-chat-welcome-stage-spacer"), `${backend} 新建会话须渲染固定顶边锚定占位槽`);
+      assert.ok(html.includes('class="welcome'), `${backend} 新建会话须保留 .welcome 选择器兼容`);
+      assert.ok(html.includes(`开始 ${label} 会话`), `${backend} 新建会话须渲染统一标题：开始 ${label} 会话`);
+      assert.ok(html.includes("选择项目，输入消息开始工作。"), `${backend} 新建会话须渲染统一引导语`);
+      assert.ok(html.includes(`消息、工具和上下文由所选 ${label} 实例处理。`), `${backend} 新建会话须渲染统一说明文案`);
+      assert.equal(html.includes("继续本机的工作"), false, `${backend} 不得保留旧 Codex 独立标题`);
+      assert.equal(html.includes("Codex 桌面共享"), false, `${backend} 不得保留旧 Codex 独立说明`);
+      assert.equal(html.includes("经官方 ACP 协议"), false, `${backend} 不得保留额外协议差异说明`);
+    }
+
+    const existingPane = createConversationPaneIdentity({ paneId: "main-existing", paneKind: "main", threadId: "t-existing" });
+    const existingHtml = renderToStaticMarkup(
+      React.createElement(helpersMod.ConversationDefaultEmptyState, { pane: existingPane, creating: false, historyInitialized: true }),
+    );
+    assert.equal(existingHtml.includes('data-role="new-chat-welcome-stage"'), false, "已有空会话不得使用 new-chat-welcome-stage");
+    assert.ok(existingHtml.includes("此会话暂无消息。"));
+
+    const loadingHtml = renderToStaticMarkup(
+      React.createElement(helpersMod.ConversationDefaultEmptyState, { pane: existingPane, creating: false, historyLoading: true }),
+    );
+    assert.equal(loadingHtml.includes('data-role="new-chat-welcome-stage"'), false, "加载态不得使用 new-chat-welcome-stage");
+  });
+
   // LP-0552（6072e9be6 assets/harness/features/conversation/conversation-pane.js:924-938,1138-1176,1325-1384）
   test("LP-0552: 虚拟轮次拖扫不触远端补载、syncTabState 真实运行态与命名/关闭签名、missing_error 重新检查与同步中标题", async () => {
     const ssr = await getSsr();

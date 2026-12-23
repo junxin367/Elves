@@ -3653,12 +3653,12 @@ test("[LP-0504] 权限按钮支持原生未知待生效说明、保存中 data-s
     ],
     [{ backend: "codex", buttonLabel: "自动", queued: true }, "当前权限：自动；已有待发消息按原选择执行，仅后续新轮次使用新选择"],
     [{ backend: "codex", buttonLabel: "自动", waiting: true }, "当前权限：自动；仅后续新轮次生效"],
-    [{ backend: "antigravity", buttonLabel: "默认", waiting: true }, "当前权限：默认；通过 ACP 实时应用"],
+    [{ backend: "antigravity", buttonLabel: "默认", waiting: true }, "当前权限：默认；实时应用"],
     [{ backend: "claude", buttonLabel: "默认", waiting: true }, "当前权限：默认；原生允许时切换，无法安全切换时保存待生效，不中断当前任务"],
     [{ backend: "codex", buttonLabel: "权限", nativeDefaultsLoading: true, permissionMode: "" }, "正在读取 Codex 服务默认权限"],
     [{ backend: "claude", buttonLabel: "权限", catalogError: "读取超时", supportedCount: 0 }, "实例权限读取失败：读取超时；点击重新读取"],
     [{ backend: "claude", buttonLabel: "权限", supportedCount: 0 }, "暂无法确认该 Claude CLI 支持的权限模式，点击重新读取"],
-    [{ backend: "antigravity", buttonLabel: "默认" }, "当前权限：默认；通过官方 ACP 协议切换"],
+    [{ backend: "antigravity", buttonLabel: "默认" }, "当前权限：默认；实时生效"],
     [{ backend: "codex", buttonLabel: "自动" }, "当前权限：自动；仅此会话的后续新轮次生效"],
   ];
   for (const [input, expected] of titleCases) {

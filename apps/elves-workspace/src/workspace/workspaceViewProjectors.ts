@@ -2712,7 +2712,7 @@ function projectClaudeQuestionReplyItem(raw: ThreadTurnItem, turnId: string, rep
 }
 
 // 按 6072e9be6 恢复（LP-0621）：旧位置 assets/harness/features/messages/items.js:65-81；
-// userMessage.content 含 image/localImage 但 remoteImages 中无对应缩略图且非可直显地址时，投影占位「图片附件 · 请在 Codex 桌面查看」。
+// userMessage.content 含 image/localImage 但 remoteImages 中无对应缩略图且非可直显地址时，投影占位「图片附件 · 请在 Codex 查看」（按实例输出对应名称）。
 function projectUserMissingImagePlaceholders(raw: ThreadTurnItem, backend?: ConversationBackend): UserMissingImagePlaceholder[] {
   if (!Array.isArray(raw.content) || raw.content.length === 0) return [];
   const rec = raw as Record<string, unknown>;

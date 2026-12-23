@@ -54,7 +54,7 @@ export type ToolResultPart =
 export function formatViewInNativeClientClause(backend?: string | null): string {
   if (backend === "claude") return "请在 Claude 查看";
   if (backend === "antigravity") return "请在 Antigravity 查看";
-  return "请在 Codex 桌面查看";
+  return "请在 Codex 查看";
 }
 
 export interface ToolPresentationInput {
