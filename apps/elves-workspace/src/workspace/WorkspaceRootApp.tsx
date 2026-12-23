@@ -3229,9 +3229,14 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     });
   }, [composer]);
   useEffect(() => {
-    // 按 6072e9be6 恢复（LP-0324 / LP-0503）：同步 React 新建项目/后端/实例至协议层 creation-state。
+    // 按 6072e9be6 恢复（LP-0324 / LP-0503）：同步 React 新建项目/后端/实例至协议层 creation-state，
+    // 并在切换新建实例或切换会话后端后立即重算协议层 activeBackend 连接态，防止无 Codex（serviceConnected=false）
+    // 冷启动或从离线 Codex 会话切至 Claude/Antigravity 后 coreStateStore.connected 永久滞留 false。
     syncProtocolCreationTarget({ projectId: selectedProjectId, backend: activeBackend, instanceId: activeInstanceId });
-  }, [activeBackend, activeInstanceId, selectedProjectId]);
+    if (authState.authenticated) {
+      controllers.connectionLifecycle.syncConnectionForActiveBackend();
+    }
+  }, [activeBackend, activeInstanceId, authState.authenticated, controllers.connectionLifecycle, creating, selectedProjectId, selectedThreadId]);
   const codexDefaultsKey =
     authState.authenticated && creating && activeBackend === "codex" && codexSessionDefaultsEnabled && activeInstanceId
       ? JSON.stringify([authScopeKey, activeInstanceId, selectedProjectId ?? "", defaultsCatalogVersion])

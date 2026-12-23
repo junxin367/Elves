@@ -3439,6 +3439,61 @@ test("[LP-0479] deriveComposerSnapshot 目标与引用互斥、localFileInput �
   });
   assert.equal(unsupportedImgSnap.attachmentNoteText, "当前运行的服务尚不支持图片发送，请更新程序后再发送。");
 
+  // 无 Codex / 连接旧服务（serviceConnected:false 下顶层 imageInput/projectlessCreation 为 false，但 antigravitySessions/claudeSessions 为 true）：
+  // Antigravity 与 Claude 无项目新建会话附带图片不得被顶层 Codex 字段误拦截，菜单与发送按钮保持可用。
+  const legacyNoCodexCaps = {
+    imageInput: false,
+    projectlessCreation: false,
+    unifiedStagedInputs: true,
+    antigravitySessions: true,
+    claudeSessions: true,
+  };
+  for (const backend of ["antigravity", "claude"]) {
+    const viewState = vmMod.derivePromptComposerViewState(
+      {
+        backend,
+        creating: true,
+        connected: true,
+        text: "带图无项目新建",
+        selectedProjectId: null,
+        attachments: [{ id: "img-1", kind: "staged-image", name: "shot.png", staged: { id: "b1", index: 0, entries: 1 } }],
+        capabilities: { readOnly: false, canManageAttachments: true, canUseGoalAndSchedule: true },
+      },
+      {
+        selectedThreadId: null,
+        threadMeta: null,
+        sessionCapabilities: legacyNoCodexCaps,
+        hasSubmittableContent: true,
+      },
+    );
+    assert.equal(viewState.imagesDisabled, false, `${backend} 不得被顶层 imageInput=false 禁用图片入口`);
+    assert.equal(viewState.viewModel.unsupportedImages, false, `${backend} 不得误判 unsupportedImages`);
+    assert.equal(viewState.viewModel.attachmentNoteHidden, true, `${backend} 不得显示图片不支持警告`);
+    assert.equal(viewState.viewModel.attachmentNoteText, "", `${backend} 附件提示应为空`);
+    assert.equal(viewState.viewModel.blockedBy, "", `${backend} 无项目新建会话不得被顶层 projectlessCreation=false 误拦`);
+    assert.equal(viewState.viewModel.sendDisabled, false, `${backend} 无项目带图新建发送按钮必须可点`);
+  }
+  const codexOfflineCapsState = vmMod.derivePromptComposerViewState(
+    {
+      backend: "codex",
+      creating: true,
+      connected: true,
+      text: "旧服务 Codex 带图",
+      selectedProjectId: "proj-1",
+      attachments: [{ id: "img-c1", kind: "image", name: "shot.png" }],
+      capabilities: { readOnly: false, canManageAttachments: true, canUseGoalAndSchedule: true },
+    },
+    {
+      selectedThreadId: null,
+      threadMeta: null,
+      sessionCapabilities: legacyNoCodexCaps,
+      hasSubmittableContent: true,
+    },
+  );
+  assert.equal(codexOfflineCapsState.imagesDisabled, true, "Codex 在 imageInput=false 时仍须禁用图片");
+  assert.equal(codexOfflineCapsState.viewModel.unsupportedImages, true);
+  assert.equal(codexOfflineCapsState.viewModel.attachmentNoteText, "当前运行的服务尚不支持图片发送，请更新程序后再发送。");
+
   const removalOnlySnap = vmMod.deriveComposerSnapshot({
     backend: "codex",
     editingQueued: true,

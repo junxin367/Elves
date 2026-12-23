@@ -26,7 +26,7 @@ export const FIXED_TUNNEL_NAME_MAX_LENGTH = 63;
 export const FAST_POLL_INTERVAL_MS = 500;
 export const NORMAL_POLL_INTERVAL_MS = 5000;
 
-export const SERVICE_WAITING_GUIDANCE = "Codex 会话服务正在准备；公网入口仍可测试和切换，远程网页会在服务连接后就绪。";
+export const SERVICE_WAITING_GUIDANCE = "会话服务正在准备；公网入口仍可测试和切换，远程网页会在服务就绪后可用。";
 
 // 用户要求：公网入口主链路固定按 frp / zrok 顺序展示（frp 在前、zrok 在后），查看表单不改变运行中主链路。
 export type PrimaryProvider = "frp" | "zrok";
@@ -486,7 +486,7 @@ export function getZrokBadgeMeta(zrok: ZrokStatus | null | undefined, serviceRea
     case "ready":
       return serviceReady
         ? { variant: "success", label: "可访问", title: "" }
-        : { variant: "warning", label: "等待服务就绪", title: "公网已连通，等待 Codex 会话服务连接后即可读取会话。" };
+        : { variant: "warning", label: "等待服务就绪", title: "公网已连通，等待会话服务就绪后即可读取会话。" };
     case "checking":
       return { variant: "warning", label: "正在检查", title: "" };
     case "downloading":

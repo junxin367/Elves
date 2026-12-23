@@ -8,9 +8,9 @@ import {
   maskAccountEmail,
 } from "../../../../../assets/harness/format.js";
 import { readMainComposerState, readMainSessionState } from "../core/pane-registry";
-import { getConnected, getPageLeaving, getSidebar, session } from "../core/state";
+import { getPageLeaving, getSidebar, session } from "../core/state";
 import { modelDefaults } from "./options-state";
-import { isAntigravity, isClaude, privateInputScope } from "../session/capabilities";
+import { backendConnected, isAntigravity, isClaude, privateInputScope } from "../session/capabilities";
 import { activeInstanceId, sessionInstanceEnabled } from "../session/instances";
 import { currentThreadDisplay } from "../session/thread-cache";
 
@@ -61,7 +61,7 @@ function claudeUsageContext(): any {
     owner,
     backend,
     instanceId,
-    canRead: getConnected() && (readMainSessionState().creating || !!current),
+    canRead: Boolean(backendConnected(backend)) && (readMainSessionState().creating || !!current),
     payload: { backend, instanceId, ...(!readMainSessionState().creating ? { threadId: readMainSessionState().selectedId } : {}) },
   };
 }

@@ -28,6 +28,7 @@ import {
   deriveComposerModelView,
   detectTouchShortcutEnvironment,
   hasActiveThreadBackgroundTasks,
+  resolveBackendSessionCapability,
   resolveComposerPrimaryAction,
   resolveComposerUiCopy,
   resolveModelButtonDisabled,
@@ -54,6 +55,7 @@ export {
   isElevatedPermissionMode,
   normalizeComposerModelEntries,
   normalizeDisplayPermissionMode,
+  resolveBackendSessionCapability,
   resolveComposerPrimaryAction,
   resolveModelButtonDisabled,
   resolveModelEntryId,
@@ -78,7 +80,8 @@ function resolveComposerAttachmentState(
   const resolvedUnsupportedFiles = Boolean(input.unsupportedFiles || (localInputsCount > 0 && localFileCap !== true));
   const unifiedStaged = input.unifiedStagedInputs !== undefined ? input.unifiedStagedInputs : sessionCaps?.unifiedStagedInputs === true;
   const desktopCodexImageCap = input.desktopCodexImageInput !== undefined ? input.desktopCodexImageInput : sessionCaps?.desktopCodexImageInput === true;
-  const imageInputCap = input.imageInputSupported !== undefined ? input.imageInputSupported : sessionCaps ? sessionCaps.imageInput !== false : true;
+  const imageInputCap =
+    input.imageInputSupported !== undefined ? input.imageInputSupported : resolveBackendSessionCapability("imageInput", input.backend, sessionCaps);
   // 按 6072e9be6 恢复（LP-0061）：Claude/AGY 队列图片编辑能力仅读取当前匹配会话 capabilities，不借用 Codex 全局能力。
   const queuedImageEditingCap =
     input.queuedImageEditingSupported !== undefined
@@ -484,7 +487,7 @@ export function buildPromptComposerRuntimeView(
   const claudeGoalBlocksAttachments = backend === "claude" && goalMode === true;
   const localFilesDisabled = claudeGoalBlocksAttachments || (sessionCaps ? sessionCaps.localFileInput === false : false);
   const serverLocalFileInputSupported = sessionCaps ? sessionCaps.localFileInput === true : true;
-  const imagesDisabled = claudeGoalBlocksAttachments || (sessionCaps ? sessionCaps.imageInput === false : false);
+  const imagesDisabled = claudeGoalBlocksAttachments || !resolveBackendSessionCapability("imageInput", backend, sessionCaps);
   // 用户明确要求：临时侧边会话不包含目标模式，仅能力显式开启的持久侧边支持。（LP-0085 按 6072e9be6 恢复）
   const goalSupported =
     capabilities.canUseGoalAndSchedule &&
@@ -683,7 +686,8 @@ export function buildPromptComposerRuntimeView(
     queuedImageEditingSupported: resolvedQueuedImageEditingSupported,
     convertingStagedImages: extendedProps.convertingStagedImages === true,
     stagedConversionNote: props.stagedImageDowngradeNote ?? "",
-    unsupportedProjectless: props.creating === true && !props.selectedProjectId && sessionCaps?.projectlessCreation === false,
+    unsupportedProjectless:
+      props.creating === true && !props.selectedProjectId && !resolveBackendSessionCapability("projectlessCreation", backend, sessionCaps),
     // 按 6072e9be6 恢复（LP-0536 / LP-0405）：旧位置 assets/harness/features/composer/session-send-controller.js:233-286 (commit 19f0b7025)
     // 真实透传 thread.quotaLimited 对应的额度受限提示，确保输入区发送按钮 title 明确展示受限原因。
     quotaLimitedReason: isQuotaLimited ? guards.send.reason || "当前额度受限，暂无法立即发送" : "",

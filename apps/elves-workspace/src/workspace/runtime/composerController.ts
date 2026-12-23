@@ -35,7 +35,7 @@ import { recoveryStore as defaultRecoveryStore } from "../../protocol/core/store
 import { antigravityUnsupportedGoalControl, goalComposerAction, goalRecordThreadId, unfinishedGoal } from "../../protocol/goal/state";
 import { noteLocalMessageEditFailed } from "../../protocol/messages/message-edit";
 import { queuedEditActions, queuedEditById } from "../../protocol/queue/state";
-import { antigravityThreadId, claudeThreadId } from "../../protocol/session/capabilities";
+import { antigravityThreadId, backendConnected, claudeThreadId } from "../../protocol/session/capabilities";
 import { sessionInstanceEnabled, sessionInstances } from "../../protocol/session/instances";
 import { threadDeleted, threadDeletionLocked } from "../../protocol/sidebar/deletion-state";
 import { clearThreadUnreadAfterSend } from "../../protocol/sidebar/list-state";
@@ -52,6 +52,7 @@ import {
 } from "../../stores";
 import { buildReceiptTargetKey, isOrdinaryInputPendingRecord } from "../../stores/receiptStore";
 import type { PendingReceiptItem } from "../conversation/ComposerBanners";
+import { resolveBackendSessionCapability } from "../conversation/composerViewModelHelpers";
 import {
   MAX_FILE_MENTIONS,
   MAX_INLINE_QUOTES,
@@ -987,23 +988,13 @@ function resolvePreSendBlockNotice(guard: { readonly code?: string; readonly rea
   return null;
 }
 
-// 对齐 protocol/session/capabilities.ts::backendCapability（LP-0541 / LP-0515）
-// Claude/Antigravity 以 claudeSessions/antigravitySessions 布尔声明为准；
-// 调用方仅传局部 capabilities 片段（未声明目标键）时按 !== false 放行，与 composerViewModel 保持同口径，避免误拦截合法提交。
+// 对齐 protocol/session/capabilities.ts::backendCapability 与 composerViewModelHelpers.ts 单一事实源（LP-0541 / LP-0515）。
 function hasBackendSubmitCapability(
   name: "imageInput" | "projectlessCreation",
   backend: ConversationBackend,
   caps: Readonly<Record<string, boolean | undefined>>,
 ): boolean {
-  if (backend === "claude") {
-    if (typeof caps.claudeSessions === "boolean") return caps.claudeSessions;
-    return caps[name] !== false;
-  }
-  if (backend === "antigravity") {
-    if (typeof caps.antigravitySessions === "boolean") return caps.antigravitySessions;
-    return caps[name] !== false;
-  }
-  return caps[name] !== false;
+  return resolveBackendSessionCapability(name, backend, caps);
 }
 
 // 按 6072e9be6 恢复（LP-0081）：旧位置 assets/harness/features/composer/session-send-controller.js:1693-1700
@@ -2339,7 +2330,8 @@ class ComposerControllerRuntime {
   warmSessionOnInput = (input: WarmSessionInput = {}): boolean => {
     const sessionState = this.deps.sessionStore.getState();
     const id = (input.threadId ?? sessionState.selectedThreadId ?? "").trim();
-    if (!id || input.creating === true || sessionState.connected === false || sessionState.readOnly === true) return false;
+    const claudeOnline = protocolSession ? sessionState.transportConnected !== false && Boolean(backendConnected("claude")) : sessionState.connected !== false;
+    if (!id || input.creating === true || !claudeOnline || sessionState.readOnly === true) return false;
     if (this.deps.transport.isReadOnly?.(id) === true) return false;
     // 按 6072e9be6 恢复（LP-0145 / LP-0258）：按当前会话目标读取发送/写活动态，其他会话发送在途不得误拦当前空闲 Claude 会话预热。
     const warmTargetKey = buildReceiptTargetKey({ threadId: id });

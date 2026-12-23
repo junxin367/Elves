@@ -1526,3 +1526,48 @@ fn attach_item_files_is_idempotent_for_repeated_external_media_projection() {
     assert_eq!(chips[1]["name"], "voice.wav");
     assert_eq!(chips[1]["mime"], "audio/wav");
 }
+
+#[tokio::test]
+async fn session_capabilities_remain_enabled_when_codex_service_is_disconnected() {
+    let fx = setup_recording_route_fixture(
+        "no-codex-session-caps-",
+        json!({"ok":true}),
+        "no-codex-device",
+        "无 Codex 仅 Claude/AGY 能力校验",
+        "no-codex-cookie",
+        false,
+        None,
+    )
+    .await;
+    let body = session(State(fx.state.clone()), fx.headers.clone())
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(body["serviceConnected"], false);
+    assert_eq!(body["allowApprovals"], false);
+    assert_eq!(body["claudeAllowApprovals"], true);
+    assert_eq!(body["antigravityAllowApprovals"], true);
+    let caps = &body["capabilities"];
+    for key in [
+        "imageInput",
+        "localFileInput",
+        "unifiedStagedInputs",
+        "stagedVideoPreview",
+        "projectlessCreation",
+        "goalComposer",
+        "sendText",
+        "queuedDraftEditing",
+        "queuedWithdrawDraft",
+        "queueInsertAnchor",
+        "queueSendRecovery",
+        "queueEditRecovery",
+        "messageEditModelSettings",
+        "claudeSessions",
+        "antigravitySessions",
+    ] {
+        assert_eq!(
+            caps[key], true,
+            "Codex 未连接时 /api/session 不得误关 Harness 协议能力 {key}"
+        );
+    }
+}

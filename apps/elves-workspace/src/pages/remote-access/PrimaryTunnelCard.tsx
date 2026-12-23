@@ -466,7 +466,7 @@ function ZrokTunnelPanel({
           {!settings.enabled
             ? "请先启用上方「远程会话网页」，等待会话服务就绪后启动公网。"
             : serviceReady
-              ? "Codex 会话服务已连接，可以启动公网。会话、侧边会话和审批均由服务处理。"
+              ? "会话服务已就绪，可以启动公网。会话、侧边会话和审批均由服务处理。"
               : SERVICE_WAITING_GUIDANCE}
         </p>
 
@@ -700,7 +700,7 @@ export function PrimaryTunnelCard({
   onCopyText,
   secondarySlot,
 }: PrimaryTunnelCardProps) {
-  const serviceReady = statusOk && serviceConnected;
+  const serviceReady = statusOk && (serviceRunning || serviceConnected);
   const tabsDisabled = busy || Boolean(primary?.switching);
   const activeProvider: PrimaryProvider = primary?.provider === "frp" ? "frp" : "zrok";
   const activeBadge = activeProvider === "frp" ? getFrpBadgeMeta(primary?.frp?.state) : getZrokBadgeMeta(zrok, serviceReady);

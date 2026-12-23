@@ -1451,7 +1451,9 @@ pub(super) async fn session(
         .pending_for(&device.id)
         .await;
     let service_connected = state.controller.engines.is_harness_connected();
-    let native_write_available = service_connected;
+    // `/api/session.capabilities` 用于前后端协议特性协商（区分旧版服务端），必须按当前 Harness 服务真实具备的原生写入能力声明，
+    // 不能耦合 Codex `app-server` 瞬时在线态（`service_connected` 已独立下发），否则在无 Codex（仅 Claude / Antigravity）
+    // 或 Codex 冷启动窗口期会把图片发送、流式原图暂存、目标模式、无项目新建与队列取回锚点误判为“旧版服务不支持”。
     let shared_settings = state
         .controller
         .engines
@@ -1465,26 +1467,26 @@ pub(super) async fn session(
         "serviceConnected":service_connected,
         // 用户要求服务模式自带 rg 并可诊断实际来源；状态仅向已授权会话返回，不修改用户 PATH。
         "toolRuntime":crate::tool_runtime::current().diagnostic_value(),
-        "readOnly":policy.read_only,"allowApprovals":policy.allow_approvals && native_write_available,
+        "readOnly":policy.read_only,"allowApprovals":policy.allow_approvals && service_connected,
         "claudeAllowApprovals":policy.allow_approvals,
         "claudeWslDistribution":claude_wsl_distribution,
         "claudeInstanceId":claude_instance_id,
         "diagnosticsRequest":diagnostics_request,
-        "capabilities":{"imageInput":native_write_available,"localFileInput":true,"queuedImageRemoval":native_write_available,
-        "queuedImageEditing":native_write_available,"queueEditRecovery":native_write_available,
-        "queueSendRecovery":native_write_available,"projectlessCreation":native_write_available,
-        "promptOptimization":true,"promptOptimizationSettings":true,"messageEditModelSettings":native_write_available,
-        "fastMode":native_write_available,
+        "capabilities":{"imageInput":true,"localFileInput":true,"queuedImageRemoval":true,
+        "queuedImageEditing":true,"queueEditRecovery":true,
+        "queueSendRecovery":true,"projectlessCreation":true,
+        "promptOptimization":true,"promptOptimizationSettings":true,"messageEditModelSettings":true,
+        "fastMode":true,
         "sessionPermissions":true,"instancePermissions":true,"codexSessionDefaults":true,"sharedSettings":true,"conversationNaming":true,
-        "serviceFastMode":native_write_available,
-        "goalComposer":native_write_available,"compactionQueueSend":native_write_available,
-        "sendText":native_write_available || service_connected,
+        "serviceFastMode":true,
+        "goalComposer":true,"compactionQueueSend":true,
+        "sendText":true,
         "sideThreads":true,"serviceSideThreads":true,"subagents":true,"serviceSubagents":true,
         // 用户要求仅本机开放宿主机应用启动；远程 PC、手机与 Android 不声明此能力。
         "sessionMetrics":true,"workspaceOpenIn":open_in::available(&state, &device),
         "claudeSessions":true,"claudeProjectTrust":true,"claudeSubscriptionUsage":true}});
     response["codexInstalled"] = json!(codex_installed);
-    response["capabilities"]["queuedDraftEditing"] = json!(native_write_available);
+    response["capabilities"]["queuedDraftEditing"] = json!(true);
     response["capabilities"]["conversationNamingMessages"] = json!(true);
     // 老页面的 Claude/AGY 删除确认只承诺移出列表，必须经新版永久删除确认才能改变原生历史。
     response["capabilities"]["nativePermanentDeletion"] = json!(true);
@@ -1503,14 +1505,14 @@ pub(super) async fn session(
     // 用户要求 Antigravity 右下角 5h/7d 自动监控，数据经所属实例后台官方 TUI 的 /usage 与 statusLine 获取。
     response["capabilities"]["antigravityUsage"] = json!(true);
     response["capabilities"]["desktopCodexImageInput"] =
-        json!(state.desktop && device.key_id == desktop::DEVICE_KEY_ID && native_write_available);
+        json!(state.desktop && device.key_id == desktop::DEVICE_KEY_ID);
     // 用户要求全端全实例统一暂存附件架构：显式声明统一暂存上传与编辑区视频预览能力，兼容连接旧后端的降级路径。
-    response["capabilities"]["unifiedStagedInputs"] = json!(native_write_available);
+    response["capabilities"]["unifiedStagedInputs"] = json!(true);
     response["capabilities"]["stagedVideoPreview"] = json!(true);
     // 用户要求（2026-12-09）：排队消息取回直接作为普通草稿，支持 removeQueued(returnDraft: true) 原子取出并重暂存附件。
-    response["capabilities"]["queuedWithdrawDraft"] = json!(native_write_available);
+    response["capabilities"]["queuedWithdrawDraft"] = json!(true);
     // 用户要求（2026-12-10）：排队消息取回为普通草稿时记录原队列位置锚点，重新发送若进入队列则插回对应锚点位置。
-    response["capabilities"]["queueInsertAnchor"] = json!(native_write_available);
+    response["capabilities"]["queueInsertAnchor"] = json!(true);
     response["capabilities"]["sideIdleRelease"] = json!(true);
     // 用户要求各端都提供“关闭其他占用”，不再区分设备；仍声明为能力，是为了让内置旧网页包（如 Android 先于服务端升级）
     // 连到不认识该动作的旧后台时不显示按钮。单独赋值：上面的 json! 已接近宏递归上限，再加一项无法编译。
@@ -1519,7 +1521,7 @@ pub(super) async fn session(
     // 声明 Antigravity 一键打开引导终端能力；远程 PC、手机网页、PWA、Linux 与 Android 保持屏蔽并改为展示引导命令与复制按钮。
     response["capabilities"]["agyOnboardingTerminal"] = json!(open_in::available(&state, &device));
     // 用户要求仅在支持原生空输入续跑的 Codex 实例显示重试按钮；显式声明能力供前端按实例判断。
-    response["capabilities"]["codexTurnRetry"] = json!(native_write_available);
+    response["capabilities"]["codexTurnRetry"] = json!(true);
     // 新网页只对支持独立压缩条目事件的服务短暂等待；连接旧服务仍立即读取权威历史。
     response["capabilities"]["compactionItemEvents"] = json!(true);
     // 用户要求缩短首条消息的等待：输入框开始输入时提前启动 Claude CLI。声明为能力，是为了让内置旧网页包

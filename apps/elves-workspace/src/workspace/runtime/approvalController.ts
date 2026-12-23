@@ -722,12 +722,11 @@ class ApprovalControllerRuntime {
 
   private isOnlineForThread(threadId: string): boolean {
     if (typeof this.queueHooks.isBackendOnline === "function") return this.queueHooks.isBackendOnline(threadId);
-    if (this.deps.sessionStore.getState().connected === false) return false;
-    // 按 6072e9be6 恢复（LP-0055）：旧位置 assets/harness/features/conversation/conversation-pane.js:2779-2781
-    // 独立 Store 运行时未初始化旧 coreSession 时以 sessionStore.connected 为准，避免误判离线跳过失败队列回执补读。
-    if (!coreSession) return true;
+    // 按 6072e9be6 恢复（LP-0055）：独立 Store 运行时未初始化旧 coreSession 时以 sessionStore.connected 为准；
+    // 已初始化 coreSession 时必须按目标线程所属后端独立走 backendConnected，避免主面板停在离线 Codex 时连坐拦截侧边 Claude/Antigravity。
+    if (!coreSession) return this.deps.sessionStore.getState().connected !== false;
     const slice = this.deps.liveStore.getState().byThreadId[threadId];
-    return backendConnected(slice?.thread || threadId);
+    return Boolean(backendConnected(slice?.thread || threadId));
   }
 
   private isReadOnlyForThread(threadId: string): boolean {

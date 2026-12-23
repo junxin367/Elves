@@ -198,6 +198,29 @@ export function resolveThreadQueueCapability(
   return params.sessionCapabilities?.[name] === true;
 }
 
+/**
+ * 对齐 `protocol/session/capabilities.ts::backendCapability` 单一事实源：
+ * 按目标 `backend` 解析 `imageInput` / `projectlessCreation` / `sendText` 会话能力（Claude/Antigravity 分别以
+ * `claudeSessions` / `antigravitySessions` 布尔声明为准，局部 capabilities 片段未声明时按 `!== false` 放行），
+ * 防止无 Codex 或连接旧后端（`serviceConnected: false` 导致顶层 `imageInput: false`）时误锁 Claude / Antigravity。
+ */
+export function resolveBackendSessionCapability(
+  name: "imageInput" | "projectlessCreation" | "sendText",
+  backend: ConversationBackend | undefined,
+  sessionCapabilities: Readonly<Record<string, unknown>> | null | undefined,
+): boolean {
+  if (!sessionCapabilities) return true;
+  if (backend === "claude") {
+    if (typeof sessionCapabilities.claudeSessions === "boolean") return sessionCapabilities.claudeSessions;
+    return sessionCapabilities[name] !== false;
+  }
+  if (backend === "antigravity") {
+    if (typeof sessionCapabilities.antigravitySessions === "boolean") return sessionCapabilities.antigravitySessions;
+    return sessionCapabilities[name] !== false;
+  }
+  return sessionCapabilities[name] !== false;
+}
+
 /** 按 6072e9be6 恢复（LP-0479）：旧位置 assets/harness/features/composer/composer-view-model.js:213-218。 */
 export function shiftOffsetItems<T extends ComposerOffsetItem>(items: readonly T[] | undefined, offset: number): T[] {
   return (items || []).map(item => ({

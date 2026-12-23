@@ -390,3 +390,26 @@ test("远程会话页各开关不渲染「已启用/已停用/已开启/已关�
   assert.equal(expirySwitch?.checked, "true");
   assert.equal(expirySwitch?.hasRedundantText, false, "开启设备授权有效期后开关旁同样不得显示「已开启」文字");
 });
+
+test("无 Codex 仅启用 Claude/Antigravity（running=true, serviceConnected=false）时，zrok 就绪态正常显示可访问", async () => {
+  await mountRemotePageWithStatus({
+    running: true,
+    serviceConnected: false,
+    primary: {
+      provider: "zrok",
+      switching: false,
+      frp: { state: "stopped" },
+    },
+  });
+
+  const zrokView = await browser.cdp.eval(`(() => {
+    const badge = document.querySelector('[data-testid="remote-primary-status-badge"]');
+    const guidance = document.getElementById("remote-service-guidance");
+    return {
+      badgeText: (badge?.textContent || "").trim(),
+      guidanceText: (guidance?.textContent || "").trim(),
+    };
+  })()`);
+  assert.equal(zrokView.badgeText, "可访问", "远程 HTTP 服务运行中时，无 Codex 不得将 zrok 锁在「等待服务就绪」");
+  assert.match(zrokView.guidanceText, /会话服务已就绪/, "远程指引文案不得要求等待 Codex 会话服务连接");
+});
