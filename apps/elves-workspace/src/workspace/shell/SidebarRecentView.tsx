@@ -105,7 +105,7 @@ function RecentSectionHeader({ sectionKey, label, expanded, actions, onToggle }:
  * - 用户要求独立客户端、网页和 Android 共用优先事项。冷启动/恢复只投影服务名单；旧服务没有名单时只显示当前待处理会话，不伪造可写的共享状态。
  * - 用户要求双滑杆图标固定在优先事项最右侧，清除已读紧邻其左侧；操作区不伸缩、不换行，标题可省略，清除按钮出现/消失时不能挪动最右侧入口；
  * - 用户要求设置图标固定在最右侧，清除已读在其左侧；空优先事项也保留标题和入口。内部分组键沿用 list:priority，改名不清除已有折叠及优先事项状态。
- * - 用户要求：优先事项分组内会话只要已读且空闲无待处理即可立即“移出分组”与“清除已读会话”，不再等待“状态优先”排序保护期或 5 秒已读抑制补拉延迟；单条“移出分组”额外允许移出异常状态（无运行/等待/活跃队列）的会话，顶部“清除已读会话”仍仅清除空闲已读且无异常会话；排序自身的聚焦保位与下沉防跳位保护保持不变。
+ * - 用户要求：优先事项分组内会话只要已读且空闲无待处理，或处于异常状态（无运行/等待/活跃队列）均可立即“移出分组”与通过分组统一清除按钮一并移出，不再等待“状态优先”排序保护期或 5 秒已读抑制补拉延迟；排序自身的聚焦保位与下沉防跳位保护保持不变。
  * - 用户要求移出分组与清除已读会话响应快捷：服务端已核对并返回最新权威名单时直接应用到本地侧栏，跳过关键路径上的二次串行全量 loadSidebar。
  * - 用户要求侧栏参考原版 Codex：悬停、当前选中和菜单展开共用文字基色的透明覆盖层，不重复叠加。
  * - 用户要求选中会话时标题不额外加粗：最近、项目和置顶列表共用选中底色，文字继续继承原程序字重。
@@ -249,7 +249,8 @@ export function SidebarRecentView({
 
   const priorityExpanded = isSectionExpanded("list:priority");
   const pinnedExpanded = isSectionExpanded("list:pinned");
-  const hasVisibleClearable = view.priorityThreads.some(thread => view.clearablePriorityIds.includes(thread.id));
+  const visibleClearableIds = view.priorityThreads.filter(thread => view.clearablePriorityIds.includes(thread.id)).map(thread => thread.id);
+  const hasVisibleClearable = visibleClearableIds.length > 0;
   const hasAnyRows = view.priorityThreads.length > 0 || view.pinnedThreads.length > 0 || view.dateGroups.length > 0;
 
   return (
@@ -274,13 +275,13 @@ export function SidebarRecentView({
           actions={
             <>
               {hasVisibleClearable ? (
-                <Tooltip content={priorityClearing ? "正在清除已读会话" : "清除已读会话"} side="bottom">
+                <Tooltip content={priorityClearing ? "正在清除已读和异常会话" : "清除已读和异常会话"} side="bottom">
                   <button
                     type="button"
                     data-priority-clear="true"
                     disabled={effectivePriorityClearDisabled}
-                    aria-label={priorityClearing ? "正在清除已读会话" : "清除已读会话"}
-                    onClick={() => onClearPriorityRead(view.clearablePriorityIds)}
+                    aria-label={priorityClearing ? "正在清除已读和异常会话" : "清除已读和异常会话"}
+                    onClick={() => onClearPriorityRead(visibleClearableIds)}
                     // 用户要求（2026-12-18，对齐 6072e9be6 tokens.css:142 & layout.css:273）：优先事项清除图标按钮悬停保持透明无灰底，仅提亮前景并按压降透。
                     className="priority-clear-button elves-focus-ring inline-flex h-[var(--control-inline-size,28px)] w-[var(--control-inline-size,28px)] cursor-pointer items-center justify-center rounded-[var(--radius-control,8px)] border-0 bg-transparent p-0 text-muted hover:text-fg active:enabled:opacity-65 disabled:cursor-not-allowed disabled:opacity-45"
                   >

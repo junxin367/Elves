@@ -4514,8 +4514,18 @@ test("LP-0741：优先事项按钮方向键展开、离线/未就绪菜单禁用
   const rootAppSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
   assert.match(
     rootAppSrc,
+    /onClearPriorityRead:\s*ids\s*=>\s*void sidebar\.clearRecentPriority\(ids,\s*\{\s*allowError:\s*true\s*\}\)/,
+    "WorkspaceRootApp 分组统一清除回调须透传 allowError: true",
+  );
+  assert.match(
+    rootAppSrc,
     /onRemoveThreadFromPriority:\s*thread\s*=>\s*void sidebar\.clearRecentPriority\(\[thread\.id\],\s*\{\s*single:\s*true,\s*allowError:\s*true\s*\}\)/,
     "WorkspaceRootApp 移出分组回调须透传 allowError: true",
+  );
+  assert.match(
+    recentSrc,
+    /const visibleClearableIds = view\.priorityThreads\.filter\(thread => view\.clearablePriorityIds\.includes\(thread\.id\)\)\.map\(thread => thread\.id\);/,
+    "SidebarRecentView 统一清除按钮须仅提交当前可见且可移出的会话 ID",
   );
 
   // 5) LP-0741：共享设置未就绪时 setViewMode 禁止发 POST /api/settings/shared，且权威同步的 mode 须落盘供同 scope 重载恢复

@@ -38,6 +38,7 @@ import {
   SIDEBAR_READ_SUPPRESSION_WINDOW_MS as PROTOCOL_SIDEBAR_READ_SUPPRESSION_WINDOW_MS,
   applySidebarReadSuppressionToItems as protocolApplySidebarReadSuppressionToItems,
   clientUnreadThreadCount as protocolClientUnreadThreadCount,
+  isLocalPriorityThreadClearable as protocolIsLocalPriorityThreadClearable,
   isMainSidebarThreadItem as protocolIsMainSidebarThreadItem,
   manualUnreadHoldKey as protocolManualUnreadHoldKey,
   sidebarActiveQueueFromSnapshot as protocolSidebarActiveQueueFromSnapshot,
@@ -501,6 +502,8 @@ export interface PrepareRecentSidebarViewParams {
   readonly hasMore?: boolean;
   readonly deletedThreadIds?: ReadonlySet<string>;
   readonly sideThreadIds?: ReadonlySet<string>;
+  readonly statusAuthoritative?: boolean;
+  readonly sideThreadsComplete?: boolean;
   readonly nowMs?: number;
   readonly dateGroupStrategy?: SidebarDateGroupStrategy;
 }
@@ -551,6 +554,8 @@ export function prepareRecentSidebarView(params: PrepareRecentSidebarViewParams)
     hasMore = false,
     deletedThreadIds,
     sideThreadIds,
+    statusAuthoritative = true,
+    sideThreadsComplete = true,
     nowMs = Date.now(),
     dateGroupStrategy = "calendar",
   } = params;
@@ -629,10 +634,21 @@ export function prepareRecentSidebarView(params: PrepareRecentSidebarViewParams)
   }
 
   const knownClearable = new Set(recentPriorityClearableIds);
-  // 用户要求（2026-12-23）：只要会话已读且空闲无待处理即可移出分组，不再扣减排序保护期条目。
-  const clearablePriorityIds = mergedRecent
-    .filter(item => priorityIdSet.has(item.id) && knownClearable.has(item.id) && !isRecentPriorityPendingState(item))
-    .map(item => item.id);
+  const clearableContext = { statusAuthoritative, sideThreadsComplete };
+  // 用户要求：优先事项分组统一清除按钮与右键“移出分组”共用同一识别口径——
+  // 1) 仅基于当前可见的 priorityList 计算，避免筛选/搜索态下误清除分组外不可见会话；
+  // 2) 非权威展示缓存（statusAuthoritative === false）不解锁清除；
+  // 3) 异常状态且无运行/等待/活跃队列的会话（含伴随未读或 status="failed"）直接允许移出，不再被 !isRecentPriorityPendingState 误杀；
+  // 4) 非异常会话保持依赖服务端 recentPriorityClearableIds 且非待处理/非未验证/无队列。
+  const clearablePriorityIds = !statusAuthoritative
+    ? []
+    : priorityList
+        .filter(item => {
+          if (protocolIsLocalPriorityThreadClearable(item, clearableContext, { allowError: true, requireError: true })) return true;
+          if (!knownClearable.has(item.id) || isRecentPriorityPendingState(item)) return false;
+          return item.statusUnverified !== true && item.requestsKnown !== false && item.running !== true;
+        })
+        .map(item => item.id);
 
   // 对齐旧基线 list.js:2028：以服务端 pinnedThreads 原序为主序（再补齐仅在 groups/recent 中标记 pinned: true 的兜底项），
   // 再按 pinnedSort（默认 manual 保序，updated_at 按最近活动时间降序）排序，避免被 recentThreads 时间序覆盖。

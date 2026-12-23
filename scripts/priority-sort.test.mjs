@@ -1979,9 +1979,11 @@ test("优先事项会话标已读后立即解锁移出分组（不等 5s 抑制�
   };
   assert.equal(markSidebarThreadReadLocally("idle-1", idleSidebar), true);
   assert.deepEqual(idleSidebar.recentPriorityClearableIds, ["idle-1"], "已读空闲优先事项会话须立即加入可清除名单");
-  for (const blockedId of ["active-1", "error-1", "waiting-1", "queue-1"]) {
+  markSidebarThreadReadLocally("error-1", idleSidebar);
+  assert.equal(idleSidebar.recentPriorityClearableIds.includes("error-1"), true, "标已读后无运行/等待/队列的异常会话应同步解锁可移出分组");
+  for (const blockedId of ["active-1", "waiting-1", "queue-1"]) {
     markSidebarThreadReadLocally(blockedId, idleSidebar);
-    assert.equal(idleSidebar.recentPriorityClearableIds.includes(blockedId), false, `${blockedId} 非空闲/异常/等待/有队列时不得加入可清除名单`);
+    assert.equal(idleSidebar.recentPriorityClearableIds.includes(blockedId), false, `${blockedId} 非空闲/等待/有队列时不得加入可清除名单`);
   }
 
   // 非权威展示缓存及 Codex 侧边不完整时均不得本地提前授予清除资格
@@ -2120,8 +2122,8 @@ test("授权更新中止错误（AbortError）不触发错误提示，普通失�
   }
 });
 
-test("移出分组（allowError+requireError）允许移出异常状态会话，且顶部清除已读与运行/等待/普通未读保持阻断", async () => {
-  const { createSidebarStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/sidebarStore.ts");
+test("统一清除与移出分组（allowError）均允许移出异常状态会话，且仅针对当前可见列表并阻断运行/等待/队列/普通未读", async () => {
+  const { createSidebarStore, prepareRecentSidebarView } = await importWorkspaceModule("apps/elves-workspace/src/stores/sidebarStore.ts");
   const { createSidebarController } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/sidebarController.ts");
   const { isLocalPriorityClearableInSidebar, isLocalPriorityThreadClearable } = await importWorkspaceModule(
     "apps/elves-workspace/src/protocol/sidebar/list-state.ts",
@@ -2175,12 +2177,66 @@ test("移出分组（allowError+requireError）允许移出异常状态会话，
   assert.equal(isLocalPriorityThreadClearable(errActive, authSidebar, errOpts), false);
   assert.equal(isLocalPriorityThreadClearable(errWaiting, authSidebar, errOpts), false);
   assert.equal(isLocalPriorityThreadClearable(errQueue, authSidebar, errOpts), false);
+  assert.equal(isLocalPriorityThreadClearable({ ...failedRead, running: true }, authSidebar, errOpts), false);
+  assert.equal(isLocalPriorityThreadClearable({ ...failedRead, sideThreadAttention: { approval: true } }, authSidebar, errOpts), false);
   assert.equal(isLocalPriorityThreadClearable(failedUnread, { statusAuthoritative: true, sideThreadsComplete: false }, errOpts), false);
   assert.equal(isLocalPriorityThreadClearable(failedRead, { statusAuthoritative: false, sideThreadsComplete: true }, errOpts), false);
   assert.equal(
     isLocalPriorityClearableInSidebar("codex-err-unread", { ...authSidebar, recent: [failedUnread], pinnedThreads: [], projects: [] }, errOpts),
     true,
   );
+
+  // prepareRecentSidebarView：异常会话不被 !isRecentPriorityPendingState 误杀，且受实例筛选与非权威缓存限制
+  const preparedAll = prepareRecentSidebarView({
+    groups: [],
+    instances: [
+      { id: "claude:wsl", enabled: true },
+      { id: "codex:local", enabled: true },
+    ],
+    recentThreads: [
+      { ...failedRead, instanceId: "claude:wsl" },
+      { ...failedUnread, instanceId: "codex:local" },
+      { ...plainIdle, instanceId: "codex:local" },
+      { ...plainUnread, instanceId: "codex:local" },
+      { ...errActive, instanceId: "claude:wsl" },
+      { ...errQueue, instanceId: "claude:wsl" },
+    ],
+    recentPriorityIds: ["claude-err-read", "codex-err-unread", "codex-idle", "codex-unread", "err-active", "err-queue"],
+    recentPriorityClearableIds: ["codex-idle", "err-queue"],
+    statusAuthoritative: true,
+    sideThreadsComplete: true,
+  });
+  assert.deepEqual(
+    preparedAll.clearablePriorityIds,
+    ["claude-err-read", "codex-err-unread", "codex-idle"],
+    "分组统一清除名单须包含无运行/等待/队列的异常会话并排除普通未读/运行/活跃队列（即使服务端旧名单漏含异常或错含队列）",
+  );
+  const preparedFiltered = prepareRecentSidebarView({
+    groups: [],
+    instances: [
+      { id: "claude:wsl", enabled: true },
+      { id: "codex:local", enabled: true },
+    ],
+    instanceFilter: ["claude:wsl"],
+    recentThreads: [
+      { ...failedRead, instanceId: "claude:wsl" },
+      { ...plainIdle, instanceId: "codex:local" },
+    ],
+    recentPriorityIds: ["claude-err-read", "codex-idle"],
+    recentPriorityClearableIds: ["codex-idle"],
+    statusAuthoritative: true,
+    sideThreadsComplete: true,
+  });
+  assert.deepEqual(preparedFiltered.clearablePriorityIds, ["claude-err-read"], "实例筛选态下统一清除名单仅包含当前可见的优先事项会话");
+  const preparedCold = prepareRecentSidebarView({
+    groups: [],
+    recentThreads: [failedRead, plainIdle],
+    recentPriorityIds: ["claude-err-read", "codex-idle"],
+    recentPriorityClearableIds: ["codex-idle"],
+    statusAuthoritative: false,
+    sideThreadsComplete: true,
+  });
+  assert.deepEqual(preparedCold.clearablePriorityIds, [], "非权威展示缓存不得解锁统一清除");
 
   const actionCalls = [];
   const notices = [];
@@ -2206,8 +2262,11 @@ test("移出分组（allowError+requireError）允许移出异常状态会话，
     await ctrl.clearRecentPriority(["codex-err-unread"], { single: true, allowError: true });
     assert.equal(actionCalls[0]?.payload?.allowError, true, "单条移出异常会话须透传 allowError: true");
     assert.equal(notices[0]?.message, "该会话当前非空闲或存在待处理请求，未移出分组。");
+    await ctrl.clearRecentPriority(["codex-idle", "codex-err-unread"], { allowError: true });
+    assert.equal(actionCalls[1]?.payload?.allowError, true, "分组统一清除按钮须透传 allowError: true");
+    assert.equal(notices[1]?.message, "没有仍可清除的已读或异常会话。");
     await ctrl.clearRecentPriority(["codex-idle"]);
-    assert.equal("allowError" in (actionCalls[1]?.payload ?? {}), false, "顶部清除已读不得携带 allowError");
+    assert.equal("allowError" in (actionCalls[2]?.payload ?? {}), false, "未显式传 allowError 时保持默认不含该字段");
   } finally {
     ctrl.dispose();
     sidebarStore.getState().dispose();

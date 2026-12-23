@@ -737,25 +737,31 @@ export function isLocalPriorityThreadClearable(
     item.sideThreadAttention?.error === true;
   if (requireError && !hasError) return false;
   if (hasError && !allowError) return false;
-  // 用户要求：优先事项分组“移出分组”按钮（allowError=true）允许移出异常状态的会话，
-  // 即使异常轮伴随未读或前端实时失败状态（status="failed"）；顶部“清除已读会话”保持默认 allowError=false。
+  // 用户要求：优先事项分组统一清除按钮与右键“移出分组”均允许移出异常状态的会话（allowError=true），
+  // 即使异常轮伴随未读或前端实时失败状态（status="failed"）；仅运行中、等待审批/回复/未知等待、活跃队列与非异常未读阻断。
   const errorAllowed = allowError && hasError;
-  const statusType = typeof item.status === "string" ? item.status : item.status?.type;
+  const rawStatus = item.status && typeof item.status === "object" && item.status.status ? item.status.status : item.status;
+  const statusType = typeof rawStatus === "string" ? rawStatus : rawStatus?.type;
   if (statusType !== "idle" && statusType !== "notLoaded" && !(errorAllowed && statusType === "failed")) return false;
   const unread = typeof item.hasUnreadTurn === "boolean" ? item.hasUnreadTurn : typeof item.unread === "boolean" ? item.unread : null;
   if (!errorAllowed && unread !== false) return false;
   if (item.requestsKnown === false) return false;
   const side = item.sideThreadAttention;
   const own = item.priority?.attentionState;
-  const statusObj = item.status && typeof item.status === "object" ? item.status : null;
+  const statusObj = rawStatus && typeof rawStatus === "object" ? rawStatus : null;
   const waiting =
     own === "waiting" ||
+    own === "approval" ||
+    own === "reply" ||
     side?.waiting === true ||
+    side?.approval === true ||
+    side?.reply === true ||
+    side?.waitingUnknown === true ||
     (Array.isArray(item.requests) && item.requests.length > 0) ||
     statusObj?.waitingForApproval === true ||
     statusObj?.waitingForInput === true ||
     (Array.isArray(statusObj?.activeFlags) && statusObj.activeFlags.some((flag: any) => flag === "waitingOnApproval" || flag === "waitingOnUserInput"));
-  const active = own === "active" || item.priority?.active === true || side?.active === true;
+  const active = own === "active" || item.priority?.active === true || item.running === true || side?.active === true;
   const sideUnread = own === "unread" || side?.unread === true;
   if (waiting || active || (!errorAllowed && sideUnread)) return false;
   if (item.hasActiveQueue === true || side?.activeQueue === true) return false;
@@ -819,7 +825,7 @@ export function markSidebarThreadReadLocally(id?: any, value: any = getSidebar()
   value.recent.forEach(update);
   value.pinnedThreads.forEach(update);
   value.projects.forEach((project: any) => project.threads.forEach(update));
-  if (Array.isArray(value.recentPriorityIds) && value.recentPriorityIds.includes(id) && isLocalPriorityClearableInSidebar(id, value)) {
+  if (Array.isArray(value.recentPriorityIds) && value.recentPriorityIds.includes(id) && isLocalPriorityClearableInSidebar(id, value, { allowError: true })) {
     const nextClearable = appendClearablePriorityId(value.recentPriorityClearableIds, id);
     if (nextClearable !== value.recentPriorityClearableIds) {
       value.recentPriorityClearableIds = nextClearable;

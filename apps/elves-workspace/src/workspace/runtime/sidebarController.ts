@@ -954,7 +954,9 @@ class SidebarRuntimeController {
             ? opts.allowError
               ? "该会话当前非空闲或存在待处理请求，未移出分组。"
               : "该会话当前非空闲或存在未读，未移出分组。"
-            : "没有仍可清除的已读会话。",
+            : opts.allowError
+              ? "没有仍可清除的已读或异常会话。"
+              : "没有仍可清除的已读会话。",
           false,
         );
         return false;

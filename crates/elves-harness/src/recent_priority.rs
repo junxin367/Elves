@@ -152,22 +152,27 @@ fn removable(sidebar: &Value, allow_error: bool) -> HashSet<&str> {
         let Some(id) = main_id(item) else { continue };
         // 用户要求安卓打开时不清出优先事项。只有点击清除/移出时才使用这组条件，
         // 且必须有明确的状态证据；侧边关系未读完整时不能判为没有待处理事项。
-        // 用户要求：优先事项分组“移出分组”按钮（allow_error=true）允许移出异常状态的会话，
-        // 即使该异常轮伴随未读（侧栏主图标优先级 error > unread，仅显示红三角）；
-        // 顶部“清除已读会话”保持 allow_error=false，继续排除异常与未读。
+        // 用户要求：优先事项分组“移出分组”与分组统一清除按钮（allow_error=true）均允许移出异常状态的会话，
+        // 即使该异常轮伴随未读（侧栏主图标优先级 error > unread，仅显示红三角）或 status="failed"；
+        // 仅仍处于运行中、等待审批/回复/未知等待、活跃队列、非异常未读或侧边关系不完整时阻断。
         let side = &item["sideThreadAttention"];
         let own = item["priority"]["attentionState"].as_str();
         let item_status = status(item);
         let has_error = is_error_item(item);
-        let is_waiting = own == Some("waiting")
+        let is_waiting = matches!(own, Some("waiting" | "approval" | "reply"))
             || item_status == Some("waiting")
             || side["waiting"] == true
+            || side["approval"] == true
+            || side["reply"] == true
+            || side["waitingUnknown"] == true
             || item["requests"].as_array().is_some_and(|r| !r.is_empty())
             || crate::service_history::status_has_waiting_active_flags(&item["status"]);
         let is_active = own == Some("active")
             || item["priority"]["active"] == true
+            || item["running"] == true
             || side["active"] == true
             || matches!(item_status, Some("active" | "inProgress" | "running"));
+        let has_active_queue = item["hasActiveQueue"] == true || side["activeQueue"] == true;
         let is_unread =
             own == Some("unread") || item["hasUnreadTurn"] == true || side["unread"] == true;
         let error_allowed = allow_error && has_error;
@@ -183,6 +188,7 @@ fn removable(sidebar: &Value, allow_error: bool) -> HashSet<&str> {
             && item["requestsKnown"] != false
             && !is_waiting
             && !is_active
+            && !has_active_queue
             && side_complete_ok
         {
             eligible.insert(id);
@@ -195,7 +201,8 @@ fn removable(sidebar: &Value, allow_error: bool) -> HashSet<&str> {
 }
 
 fn clearable(sidebar: &Value) -> HashSet<&str> {
-    removable(sidebar, false)
+    // 用户要求优先事项分组统一清除按钮与右键“移出分组”共用同一解除限制口径，允许识别并移出异常状态会话。
+    removable(sidebar, true)
 }
 
 #[derive(Debug)]
@@ -544,7 +551,7 @@ impl RecentPriority {
         self.clear_with_snapshot_options(sidebar, requested, observed, false)
     }
 
-    /// 核对候选会话并同步落盘；`allow_error` 仅由单条“移出分组”操作开启，允许移出异常状态会话。
+    /// 核对候选会话并同步落盘；`allow_error` 允许移出异常状态会话（右键单条移出与分组统一清除按钮均开启）。
     pub(crate) fn clear_with_snapshot_options(
         &self,
         sidebar: &Value,
@@ -770,16 +777,25 @@ mod tests {
         );
         let eligible = clearable(&sidebar);
         assert!(
-            !eligible.contains("claude-failed"),
-            "已读但失败的会话禁止一键清除/移出优先事项"
+            eligible.contains("claude-failed"),
+            "已读且无运行/等待/队列的失败会话应进入可统一清除/移出名单"
         );
         assert!(
-            !eligible.contains("codex-side-failed"),
-            "侧边异常的会话禁止一键清除/移出优先事项"
+            eligible.contains("codex-side-failed"),
+            "侧边异常且无运行/等待/队列的会话应进入可统一清除/移出名单"
         );
         assert!(
             eligible.contains("agy-clean"),
             "空闲已读无异常的会话允许移出优先事项"
+        );
+        let strict_eligible = removable(&sidebar, false);
+        assert!(
+            !strict_eligible.contains("claude-failed"),
+            "显式 allow_error=false 时仍排除已读失败会话"
+        );
+        assert!(
+            !strict_eligible.contains("codex-side-failed"),
+            "显式 allow_error=false 时仍排除侧边异常会话"
         );
     }
 
@@ -852,6 +868,24 @@ mod tests {
                     "requestsKnown": false,
                     "lastTurnOutcome": { "status": "failed", "kind": "failed" },
                     "priority": { "attentionState": "error", "error": true }
+                },
+                {
+                    "id": "claude-failed-active-queue",
+                    "backend": "claude",
+                    "status": { "type": "idle" },
+                    "hasUnreadTurn": false,
+                    "hasActiveQueue": true,
+                    "lastTurnOutcome": { "status": "failed", "kind": "failed" },
+                    "priority": { "attentionState": "error", "error": true }
+                },
+                {
+                    "id": "codex-failed-side-approval",
+                    "backend": "codex",
+                    "status": { "type": "idle" },
+                    "hasUnreadTurn": false,
+                    "sideThreadAttention": { "approval": true },
+                    "lastTurnOutcome": { "status": "failed", "kind": "failed" },
+                    "priority": { "attentionState": "error", "error": true }
                 }
             ]
         });
@@ -872,6 +906,8 @@ mod tests {
             "claude-failed-but-active",
             "codex-failed-but-waiting",
             "codex-failed-requests-unknown",
+            "claude-failed-active-queue",
+            "codex-failed-side-approval",
         ] {
             assert!(
                 !eligible.contains(blocked),

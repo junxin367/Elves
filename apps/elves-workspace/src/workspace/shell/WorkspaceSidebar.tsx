@@ -2136,6 +2136,8 @@ export function WorkspaceSidebar({
         nextCursor: effectiveNextCursor,
         hasMore: effectiveHasMore,
         deletedThreadIds: deletedThreadIdSet,
+        statusAuthoritative: storeSidebarStatusAuthoritative,
+        sideThreadsComplete: storeSideThreadsComplete,
         dateGroupStrategy,
       }),
     [
@@ -2155,6 +2157,8 @@ export function WorkspaceSidebar({
       liveRecentThreads,
       orderedPriorityIds,
       storeRecentLimit,
+      storeSideThreadsComplete,
+      storeSidebarStatusAuthoritative,
     ],
   );
 
