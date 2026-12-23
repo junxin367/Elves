@@ -26,6 +26,7 @@ import {
 } from "../protocol/composer/metrics";
 import { catalogFallbackMs, catalogWithinMaxAge } from "../protocol/composer/skill-catalog";
 import { getMainConversationPane, isWorkspaceVisible } from "../protocol/core/pane-registry";
+import { threadReadOnly as isProtocolThreadReadOnly } from "../protocol/session/capabilities";
 import { getNativeConnectionVersion as getProtocolNativeConnectionVersion } from "../protocol/core/state";
 import { recoveryStore } from "../protocol/core/stores";
 import { buildReceiptTargetKey, useReceiptStore } from "../stores/receiptStore";
@@ -206,6 +207,12 @@ export interface WorkspaceRootAuxParams {
   readonly authenticated: boolean;
   readonly connected?: boolean;
   readonly readOnly?: boolean;
+  readonly deviceReadOnly?: boolean;
+  readonly deviceId?: string | null;
+  readonly isThreadDeleted?: (threadId: string) => boolean;
+  readonly isThreadReadOnly?: (threadId: string) => boolean;
+  readonly hasPendingReceiptForThread?: (threadId: string) => boolean;
+  readonly getActiveTargetKey?: () => string | null;
   readonly metricsActive: boolean;
   readonly isRunning: boolean;
   readonly creating: boolean;
@@ -3753,6 +3760,20 @@ export function resolveDraftPermissionChoiceKey(params: {
   return `${params.scope || ""}::$new:${params.backend}:${params.instanceId || ""}`;
 }
 
+/** 后台提示词优化写回前的目标会话只读判定（主/侧边面板共用单一真源，避免切到其他只读会话误取消）。 */
+export function isPromptOptimizationThreadReadOnly(threadId: string, deviceReadOnly: boolean): boolean {
+  const slice = useThreadLiveStore.getState().byThreadId[threadId];
+  const threadRec = slice?.thread as { readonly readOnly?: boolean; readonly ownedElsewhere?: boolean; readonly sideThreadClosed?: boolean } | undefined;
+  return Boolean(
+    deviceReadOnly ||
+      isProtocolThreadReadOnly(threadId) === true ||
+      slice?.externalWriter === true ||
+      threadRec?.readOnly === true ||
+      threadRec?.ownedElsewhere === true ||
+      threadRec?.sideThreadClosed === true,
+  );
+}
+
 export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRootAuxState {
   const {
     ownerKey,
@@ -4484,6 +4505,12 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
     updateDraft,
     composer,
     readOnly,
+    deviceReadOnly: params.deviceReadOnly,
+    deviceId: params.deviceId,
+    isThreadDeleted: params.isThreadDeleted,
+    isThreadReadOnly: params.isThreadReadOnly,
+    hasPendingReceiptForThread: params.hasPendingReceiptForThread,
+    getActiveTargetKey: params.getActiveTargetKey,
     isAndroidContainer,
     supported: capabilities.promptOptimization === true,
     settingsSupported: capabilities.promptOptimizationSettings === true,
@@ -4501,6 +4528,12 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
     updateDraft,
     composer,
     readOnly,
+    deviceReadOnly: params.deviceReadOnly,
+    deviceId: params.deviceId,
+    isThreadDeleted: params.isThreadDeleted,
+    isThreadReadOnly: params.isThreadReadOnly,
+    hasPendingReceiptForThread: params.hasPendingReceiptForThread,
+    getActiveTargetKey: params.getActiveTargetKey,
     isAndroidContainer,
     supported: capabilities.promptOptimization === true,
     settingsSupported: capabilities.promptOptimizationSettings === true,
@@ -4534,10 +4567,23 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
         }
       },
       getOwnerScope: () => promptOptContextRef.current.authScope,
+      getDeviceId: () => promptOptContextRef.current.deviceId ?? null,
       getActiveDraftKey: () => (promptOptContextRef.current.creating ? NEW_CHAT_DRAFT_KEY : (promptOptContextRef.current.selectedThreadId ?? null)),
       getActiveQueuedEditId: () => promptOptContextRef.current.editingQueuedId,
-      isRebinding: () => promptOptContextRef.current.isDraftRebinding?.() === true,
+      isRebinding: () =>
+        promptOptContextRef.current.isDraftRebinding?.() === true ||
+        (typeof promptOptContextRef.current.getActiveTargetKey === "function" &&
+          (promptOptContextRef.current.creating ? NEW_CHAT_DRAFT_KEY : (promptOptContextRef.current.selectedThreadId ?? null)) !==
+            promptOptContextRef.current.getActiveTargetKey()),
       canOptimize: () => promptOptContextRef.current.supported && !promptOptContextRef.current.readOnly,
+      // 用户要求切到只读会话不中断原可写会话的在途优化：后台结案仅检查设备级能力与设备级只读，原会话状态由下方回调独立核对。
+      canOptimizeBackground: () => {
+        const cur = promptOptContextRef.current;
+        return cur.supported && (cur.deviceReadOnly !== undefined ? !cur.deviceReadOnly : !cur.readOnly);
+      },
+      isThreadDeleted: tid => Boolean(promptOptContextRef.current.isThreadDeleted?.(tid)),
+      isThreadReadOnly: tid => Boolean(promptOptContextRef.current.isThreadReadOnly?.(tid)),
+      hasPendingReceiptForThread: tid => Boolean(promptOptContextRef.current.hasPendingReceiptForThread?.(tid)),
       // 按 6072e9be6 恢复（LP-0246）：旧位置 assets/harness/features/composer/session-send-controller.js:906-921；
       // 发起优化时携带当前会话最近一轮完整问答作为 recentContext，新建会话传 null。
       getRecentContext: () => {
@@ -4547,21 +4593,37 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
         return extractRecentPromptOptimizationContext(turns);
       },
       getActiveDraft: () => {
-        // 按 6072e9be6 恢复（LP-0247）：优先消费斜杠菜单移除 `/query` 后的同步剩余正文，避免旧闭包拿到含 `/optimize` 的文本。
+        // 按 6072e9be6 恢复（LP-0247）：优先消费斜杠菜单移除 `/query` 后的同步剩余正文，避免旧闭包拿到含 `/optimize` 的文本；
+        // 消费时同步刷新 promptOptContextRef.current.draft，防止同帧 notifyPromptOptimizationHosts() 读回含命令旧稿误触发自取消。
         const slashTextOverride = consumePendingSlashPromptOptimizationText();
+        if (slashTextOverride !== null) {
+          promptOptContextRef.current = {
+            ...promptOptContextRef.current,
+            draft: {
+              ...promptOptContextRef.current.draft,
+              text: slashTextOverride,
+            },
+          };
+        }
         return {
           ...promptOptContextRef.current.draft,
-          text: slashTextOverride !== null ? slashTextOverride : promptOptContextRef.current.draft.text,
+          text: promptOptContextRef.current.draft.text,
           skills: promptOptContextRef.current.draft.skills,
           fileMentions: promptOptContextRef.current.draft.fileMentions,
           inlineQuotes: promptOptContextRef.current.draft.inlineQuotes,
         };
       },
-      persistActiveDraft: async () => {
+      persistActiveDraft: async activeDraft => {
         const cur = promptOptContextRef.current;
         const targetId = cur.creating ? null : (cur.selectedThreadId ?? null);
         if (!cur.creating && !targetId) return;
-        await cur.composer.saveDraft(targetId, cur.draft as unknown as ComposerDraftPayload);
+        await cur.composer.saveDraft(targetId, {
+          ...cur.draft,
+          text: activeDraft.text,
+          skills: activeDraft.skills,
+          fileMentions: activeDraft.fileMentions,
+          inlineQuotes: activeDraft.inlineQuotes,
+        } as unknown as ComposerDraftPayload);
       },
       applyActiveDraft: next => {
         // 按 6072e9be6 恢复（LP-0107 / LP-0507）：同步更新 promptOptContextRef.current.draft，

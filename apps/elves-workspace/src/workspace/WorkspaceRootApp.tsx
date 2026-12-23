@@ -216,6 +216,7 @@ import {
   resolveMainThreadSentMessageEditAllowed,
   shouldBlockClaudeGoalAddingAttachments,
   shouldBlockClaudeGoalToggleWithAttachments,
+  isPromptOptimizationThreadReadOnly,
   useExternalOwnershipActions,
   useWorkspaceRootAux,
 } from "./useWorkspaceRootAux";
@@ -3534,6 +3535,13 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     authenticated: authState.authenticated,
     connected: activeConnected,
     readOnly: auxBusinessReadOnly,
+    // 后台提示词优化完成须区分设备级只读与当前会话只读，并核对原会话删/只读/在途回执与真实目标键，避免切到只读会话或切换微任务误取消/串写。
+    deviceReadOnly: authState.readOnly,
+    deviceId: authState.deviceId || null,
+    isThreadDeleted: tid => workspaceStores.sidebar.getState().isThreadDeleted(tid, authState.deviceId || undefined),
+    isThreadReadOnly: tid => isPromptOptimizationThreadReadOnly(tid, authState.readOnly),
+    hasPendingReceiptForThread: tid => Boolean(workspaceStores.receipt.getState().getPendingForTarget(OWNER, buildReceiptTargetKey({ threadId: tid }))),
+    getActiveTargetKey: () => (activeComposerTargetRef.current.creating ? NEW_CHAT_DRAFT_KEY : activeComposerTargetRef.current.threadId),
     metricsActive: activeRoute === "sessions" && transportConnected,
     isRunning,
     creating,

@@ -1,6 +1,6 @@
 import { type MutableRefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { workspaceStores } from "../../stores";
-import { isReceiptSending } from "../../stores/receiptStore";
+import { buildReceiptTargetKey, isReceiptSending, sideReceiptOwnerKey } from "../../stores/receiptStore";
 import type { ComposerMetricsSnapshot } from "../conversation/composerFooterHelpers";
 import { resolveThreadCompactionControlState } from "../conversation/compactionControl";
 import type { ConversationBackend, PendingReceiptItem, PromptEditorHandle } from "../conversation/index";
@@ -25,6 +25,7 @@ import {
   createSessionMetricsController,
   formatPromptOptimizationAppliedNotice,
   formatPromptOptimizationFailureNotice,
+  isPromptOptimizationThreadReadOnly,
   useExternalOwnershipActions,
 } from "../useWorkspaceRootAux";
 import { EMPTY_COMPOSER_DRAFT } from "../workspaceViewProjectors";
@@ -337,6 +338,11 @@ export function buildSidePromptOptContext(params: {
     supported: authState.capabilities.promptOptimization === true,
     settingsSupported: authState.capabilities.promptOptimizationSettings === true,
     readOnly: meta.isReadOnly || missing,
+    deviceReadOnly: authState.readOnly,
+    isThreadDeleted: tid => workspaceStores.sidebar.getState().isThreadDeleted(tid, authState.deviceId || undefined),
+    isThreadReadOnly: tid => isPromptOptimizationThreadReadOnly(tid, authState.readOnly),
+    hasPendingReceiptForThread: tid =>
+      Boolean(workspaceStores.receipt.getState().getPendingForTarget(sideReceiptOwnerKey(tid), buildReceiptTargetKey({ threadId: tid }))),
     blocked: !meta.paneOnline || receiptOwner?.activities.sending === true || Boolean(receiptOwner?.pending),
     visible: context.visible,
     isAndroidContainer,

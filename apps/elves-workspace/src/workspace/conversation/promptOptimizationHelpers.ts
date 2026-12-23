@@ -101,6 +101,8 @@ export interface PromptOptimizationRunnerDeps {
   readonly getActiveQueuedEditId: () => string | null;
   readonly isRebinding?: () => boolean;
   readonly canOptimize?: () => boolean;
+  /** 后台完成时的全局设备级判定（仅受能力与设备只读约束，不受切走后目标会话局部只读连坐取消）。 */
+  readonly canOptimizeBackground?: () => boolean;
   readonly isBlocked?: () => boolean;
   readonly isThreadDeleted?: (threadId: string) => boolean;
   readonly isThreadReadOnly?: (threadId: string) => boolean;
@@ -113,7 +115,7 @@ export interface PromptOptimizationRunnerDeps {
   readonly getRecentContext?: () => PromptOptimizationRecentContext | null;
   readonly getActiveDraft: () => PromptOptimizationDraftSnapshot;
   readonly applyActiveDraft: (next: PromptOptimizationDraftSnapshot) => void;
-  readonly persistActiveDraft?: () => Promise<void> | void;
+  readonly persistActiveDraft?: (draft: PromptOptimizationDraftSnapshot) => Promise<void> | void;
   readonly loadBackgroundDraft: (draftKey: string) => Promise<PromptOptimizationDraftSnapshot | null>;
   readonly saveBackgroundDraft: (draftKey: string, next: PromptOptimizationDraftSnapshot) => Promise<void>;
   readonly loadQueuedEdit?: (

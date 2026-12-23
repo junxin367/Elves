@@ -374,9 +374,9 @@ export function createPromptOptimizationRunner(deps: PromptOptimizationRunnerDep
     const raw = activeDraft.text.trim();
     if (!raw) return;
 
-    // 发起优化前先落盘当前草稿，保证立刻切走会话时后台草稿已包含与本次优化签名一致的原文。（LP-0246 按 6072e9be6 恢复）
+    // 发起优化前先落盘当前草稿快照（含 `/` 触发后已去除命令文本的正文），保证立刻切走会话时后台草稿签名与 baseSignature 一致。（LP-0246 按 6072e9be6 恢复）
     if (typeof deps.persistActiveDraft === "function") {
-      await deps.persistActiveDraft();
+      await deps.persistActiveDraft(activeDraft);
     }
 
     const requestId = createIdempotencyKey();
@@ -432,7 +432,8 @@ export function createPromptOptimizationRunner(deps: PromptOptimizationRunnerDep
         notifyPromptOptimizationHosts();
         return;
       }
-      if (deps.canOptimize?.() === false || (targetThreadId && deps.isThreadDeleted?.(targetThreadId))) {
+      const globalAllowed = deps.canOptimizeBackground ? deps.canOptimizeBackground() !== false : deps.canOptimize?.() !== false;
+      if (!globalAllowed || (targetThreadId && deps.isThreadDeleted?.(targetThreadId))) {
         record.cancel?.({ notifyServer: true });
         notifyPromptOptimizationHosts();
         return;
@@ -551,6 +552,10 @@ export interface PanePromptOptimizationContext {
   readonly supported: boolean;
   readonly settingsSupported: boolean;
   readonly readOnly: boolean;
+  readonly deviceReadOnly?: boolean;
+  readonly isThreadDeleted?: (threadId: string) => boolean;
+  readonly isThreadReadOnly?: (threadId: string) => boolean;
+  readonly hasPendingReceiptForThread?: (threadId: string) => boolean;
   readonly blocked?: boolean;
   readonly visible: boolean;
   readonly isAndroidContainer?: boolean;
@@ -590,6 +595,13 @@ export function createPanePromptOptimizationRunner(getContext: () => PanePromptO
       const ctx = getContext();
       return ctx.supported && !ctx.readOnly;
     },
+    canOptimizeBackground: () => {
+      const ctx = getContext();
+      return ctx.supported && (ctx.deviceReadOnly !== undefined ? !ctx.deviceReadOnly : !ctx.readOnly);
+    },
+    isThreadDeleted: tid => Boolean(getContext().isThreadDeleted?.(tid)),
+    isThreadReadOnly: tid => Boolean(getContext().isThreadReadOnly?.(tid)),
+    hasPendingReceiptForThread: tid => Boolean(getContext().hasPendingReceiptForThread?.(tid)),
     isBlocked: () => Boolean(getContext().blocked),
     isPaneVisible: () => getContext().visible,
     isSurfaceVisible: () => getContext().visible && (typeof document === "undefined" || !document.hidden),
@@ -614,12 +626,11 @@ export function createPanePromptOptimizationRunner(getContext: () => PanePromptO
       return { ...d, text: d.text, skills: d.skills, fileMentions: d.fileMentions, inlineQuotes: d.inlineQuotes };
     },
     applyActiveDraft: next => getContext().applyDraft(next),
-    persistActiveDraft: async () => {
+    persistActiveDraft: async draft => {
       const ctx = getContext();
       const targetId = ctx.draftKey === NEW_CHAT_DRAFT_KEY ? null : ctx.draftKey;
       if (!ctx.draftKey) return;
-      const d = ctx.draft;
-      await ctx.saveDraft(targetId, { ...d, text: d.text, skills: d.skills, fileMentions: d.fileMentions, inlineQuotes: d.inlineQuotes });
+      await ctx.saveDraft(targetId, { ...draft, text: draft.text, skills: draft.skills, fileMentions: draft.fileMentions, inlineQuotes: draft.inlineQuotes });
     },
     loadBackgroundDraft: async draftKey => {
       const targetId = draftKey === NEW_CHAT_DRAFT_KEY ? null : draftKey;

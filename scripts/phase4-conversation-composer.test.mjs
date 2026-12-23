@@ -6994,6 +6994,149 @@ test("[LP-0507] 提示词优化跨会话运行态注册表：切走后台完成�
   }
 });
 
+test("提示词优化跨会话回归：切到只读会话不中断原优化、斜杠命令落盘去除命令文本、原会话只读/待确认回执/设备只读仍拦截", async () => {
+  const stateMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/promptOptimizationState.ts");
+  const createDeferred = () => {
+    let resolve;
+    const promise = new Promise(r => {
+      resolve = r;
+    });
+    return { promise, resolve };
+  };
+  const makeHarness = opts => {
+    const bgDrafts = new Map(Object.entries(opts.bgDrafts ?? {}));
+    const cancelled = [];
+    const notices = [];
+    const deferred = createDeferred();
+    let activeKey = opts.initialKey;
+    let activeDraft = { text: opts.initialText, skills: [], fileMentions: [], inlineQuotes: [] };
+    let paneReadOnly = false;
+    let deviceReadOnly = false;
+    let threadReadOnlyMap = new Set();
+    let pendingReceiptSet = new Set();
+    const runner = stateMod.createPromptOptimizationRunner({
+      getOwnerScope: () => "scope-opt-switch",
+      getDeviceId: () => "dev-opt-1",
+      getActiveDraftKey: () => activeKey,
+      getActiveQueuedEditId: () => null,
+      canOptimize: () => !paneReadOnly && !deviceReadOnly,
+      canOptimizeBackground: () => !deviceReadOnly,
+      isThreadReadOnly: tid => threadReadOnlyMap.has(tid),
+      hasPendingReceiptForThread: tid => pendingReceiptSet.has(tid),
+      getActiveDraft: () => (opts.getActiveDraftOverride ? opts.getActiveDraftOverride(activeDraft) : activeDraft),
+      applyActiveDraft: next => {
+        activeDraft = next;
+      },
+      persistActiveDraft: async snapshot => {
+        // 模拟 useWorkspaceRootAux：若实现未传 activeDraft 快照，则会把含 /optimize 的旧草稿落盘导致后台失配
+        bgDrafts.set(activeKey, { ...(snapshot ?? activeDraft) });
+      },
+      loadBackgroundDraft: async key => bgDrafts.get(key) ?? null,
+      saveBackgroundDraft: async (key, next) => {
+        bgDrafts.set(key, next);
+      },
+      optimizePrompt: () => deferred.promise,
+      cancelPromptOptimization: async reqId => {
+        cancelled.push(reqId);
+      },
+      onModelRequired: () => {},
+      showNotice: msg => notices.push(msg),
+    });
+    return {
+      runner,
+      bgDrafts,
+      cancelled,
+      notices,
+      deferred,
+      switchTo: (key, draft, readOnly = false) => {
+        activeKey = key;
+        activeDraft = draft;
+        paneReadOnly = readOnly;
+      },
+      setDeviceReadOnly: v => {
+        deviceReadOnly = v;
+      },
+      markThreadReadOnly: tid => threadReadOnlyMap.add(tid),
+      markPendingReceipt: tid => pendingReceiptSet.add(tid),
+    };
+  };
+
+  // 1) 可写会话 A 发起优化 -> 切到只读会话 B（子智能体/外部占用/缺失）-> A 仍完成并写回草稿、保留撤销态
+  {
+    const h = makeHarness({ initialKey: "t-write", initialText: "原始提示词" });
+    const p = h.runner.trigger();
+    await Promise.resolve();
+    h.switchTo("t-readonly", { text: "", skills: [], fileMentions: [], inlineQuotes: [] }, true);
+    h.deferred.resolve({ status: "completed", requestId: "req-ro-b", text: "优化后的提示词" });
+    await p;
+    assert.equal(h.bgDrafts.get("t-write")?.text, "优化后的提示词", "切到只读会话 B 不得取消可写会话 A 的在途优化");
+    assert.deepEqual(h.cancelled, []);
+    const keyA = stateMod.promptOptimizationScopeKey("scope-opt-switch", "t-write", null);
+    assert.equal(stateMod.promptOptimizations.get(keyA)?.state, "optimized");
+    stateMod.promptOptimizations.delete(keyA);
+    h.runner.dispose();
+  }
+
+  // 2) 设备整体只读时仍取消，原会话自身变只读或有待确认回执时不覆写原草稿
+  for (const mode of ["deviceReadOnly", "originReadOnly", "originPending"]) {
+    const h = makeHarness({ initialKey: "t-guard", initialText: "保护测试原文" });
+    const p = h.runner.trigger();
+    await Promise.resolve();
+    h.switchTo("t-other", { text: "", skills: [], fileMentions: [], inlineQuotes: [] }, false);
+    if (mode === "deviceReadOnly") h.setDeviceReadOnly(true);
+    if (mode === "originReadOnly") h.markThreadReadOnly("t-guard");
+    if (mode === "originPending") h.markPendingReceipt("t-guard");
+    h.deferred.resolve({ status: "completed", requestId: `req-${mode}`, text: "不应写入的结果" });
+    await p;
+    assert.equal(h.bgDrafts.get("t-guard")?.text, "保护测试原文", `${mode} 下不得覆写原会话草稿`);
+    assert.equal(h.cancelled.length, 1, `${mode} 下应取消在途优化`);
+    h.runner.dispose();
+  }
+
+  // 3) `/` 斜杠命令触发时 persistActiveDraft 须落盘移除命令后的快照，立即切走仍可匹配写回
+  {
+    let consumed = false;
+    let syncedSlashDraft = null;
+    const h = makeHarness({
+      initialKey: "t-slash",
+      initialText: "帮我重构这个函数 /optimize",
+      getActiveDraftOverride: fallback => {
+        if (!consumed) {
+          consumed = true;
+          syncedSlashDraft = { text: "帮我重构这个函数 ", skills: [], fileMentions: [], inlineQuotes: [] };
+          return syncedSlashDraft;
+        }
+        return syncedSlashDraft ?? fallback;
+      },
+    });
+    const p = h.runner.trigger();
+    await Promise.resolve();
+    assert.equal(h.bgDrafts.get("t-slash")?.text, "帮我重构这个函数 ", "触发前落盘草稿须已去除 /optimize 命令文本");
+    h.switchTo("t-next", { text: "", skills: [], fileMentions: [], inlineQuotes: [] }, false);
+    h.deferred.resolve({ status: "completed", requestId: "req-slash", text: "请重构这个函数并保留行为" });
+    await p;
+    assert.equal(h.bgDrafts.get("t-slash")?.text, "请重构这个函数并保留行为", "斜杠命令触发后立刻切走仍须成功替换原会话草稿");
+    const keySlash = stateMod.promptOptimizationScopeKey("scope-opt-switch", "t-slash", null);
+    stateMod.promptOptimizations.delete(keySlash);
+    h.runner.dispose();
+  }
+
+  // 4) 核对主/侧边接线：区分设备级只读、落盘移除 /query 同步更新 ref、原会话删/只读/待确认回执保护均已接入
+  {
+    const auxSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts"), "utf8");
+    assert.match(auxSrc, /canOptimizeBackground:\s*\(\)\s*=>/, "useWorkspaceRootAux 须接入 canOptimizeBackground");
+    assert.match(
+      auxSrc,
+      /slashTextOverride !== null[\s\S]{0,160}promptOptContextRef\.current\s*=/,
+      "消费 slashTextOverride 时须同步刷新 promptOptContextRef.current",
+    );
+    assert.match(auxSrc, /persistActiveDraft:\s*async\s+activeDraft\s*=>/, "persistActiveDraft 须使用 activeDraft 快照落盘");
+    const sideHooksSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionViewHooks.tsx"), "utf8");
+    assert.match(sideHooksSrc, /deviceReadOnly:\s*authState\.readOnly/, "侧边会话优化上下文须区分 deviceReadOnly");
+    assert.match(sideHooksSrc, /hasPendingReceiptForThread:/, "侧边会话优化上下文须接入 hasPendingReceiptForThread");
+  }
+});
+
 test("[LP-0508] 提示词优化运行期切换只读保持弹窗打开、禁用控件与保存/恢复默认并展示/清除只读状态文案", async () => {
   const auxMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts");
   const auxBarsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ComposerAuxBars.tsx"), "utf8");
