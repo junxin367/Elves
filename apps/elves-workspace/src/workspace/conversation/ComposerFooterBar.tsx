@@ -570,12 +570,7 @@ export function ExternalQuotaBar({
         {sortedGroups.length > 1 && tipGroup ? <QuotaGroupTabList groups={sortedGroups} activeGroupId={tipGroup.id} onSelect={setSelectedGroupId} /> : null}
 
         {tipWindows.map((win, index) => {
-          const { resetCompact, resetTitle, hasForecast, hasConsumed, consumedTitle, forecastTitle, remainingPct } = buildExternalQuotaWindowMeta(
-            quota,
-            win,
-            localLabel,
-            nowMs,
-          );
+          const { resetCompact, resetTitle, hasForecast, hasConsumed, remainingPct } = buildExternalQuotaWindowMeta(quota, win, localLabel, nowMs);
 
           return (
             <section key={win.key} className={cn("claude-usage-section block", index > 0 && "mt-4")}>
@@ -597,25 +592,20 @@ export function ExternalQuotaBar({
 
               <div className="claude-usage-metrics mt-2 flex items-center justify-between gap-x-3 text-[length:var(--menu-description-font-size,11px)] leading-[1.5] tabular-nums whitespace-nowrap text-[color-mix(in_srgb,var(--text)_75%,var(--muted))]">
                 {hasForecast && hasConsumed ? (
+                  /* 用户要求（2026-12-23）：额度弹窗内已消耗（蓝色）与预估总额度（紫色）悬停不显示气泡或原生 title 提示，仅保留无障碍 aria-label；右侧重置倒计时 hover 提示保持不变。 */
                   <div className="claude-usage-stats flex min-w-0 items-center gap-2.5">
-                    <ComposerHoverTooltip content={consumedTitle}>
-                      <QuotaMetricBadge
-                        kind="consumed"
-                        cost={win.usedCostUsd}
-                        tokens={win.usedTokens}
-                        title={consumedTitle}
-                        resetKey={`${quotaIdentityKey}:${tipGroup?.id ?? ""}:${win.key}:consumed`}
-                      />
-                    </ComposerHoverTooltip>
-                    <ComposerHoverTooltip content={forecastTitle}>
-                      <QuotaMetricBadge
-                        kind="forecast"
-                        cost={win.estimatedTotalCostUsd}
-                        tokens={win.estimatedTotalTokens}
-                        title={forecastTitle}
-                        resetKey={`${quotaIdentityKey}:${tipGroup?.id ?? ""}:${win.key}:forecast`}
-                      />
-                    </ComposerHoverTooltip>
+                    <QuotaMetricBadge
+                      kind="consumed"
+                      cost={win.usedCostUsd}
+                      tokens={win.usedTokens}
+                      resetKey={`${quotaIdentityKey}:${tipGroup?.id ?? ""}:${win.key}:consumed`}
+                    />
+                    <QuotaMetricBadge
+                      kind="forecast"
+                      cost={win.estimatedTotalCostUsd}
+                      tokens={win.estimatedTotalTokens}
+                      resetKey={`${quotaIdentityKey}:${tipGroup?.id ?? ""}:${win.key}:forecast`}
+                    />
                   </div>
                 ) : null}
                 {/* 按 6072e9be6 基线多行重置时间展示恢复：保留 \n 分行（首行倒计时、下方每条时区独占一行不折断），对齐 420px 视口上限与等宽数字。 */}

@@ -299,7 +299,7 @@ export function QuotaMetricBadge({
   readonly kind: "consumed" | "forecast";
   readonly cost: number | null | undefined;
   readonly tokens: number | null | undefined;
-  readonly title: string;
+  readonly title?: string;
   readonly resetKey?: string;
 }) {
   const hasCost = isValidNonNegativeNumber(cost);
@@ -313,7 +313,7 @@ export function QuotaMetricBadge({
   return (
     <span
       className={cn("claude-usage-metric inline-flex items-center gap-1", isForecast ? "claude-usage-forecast" : "claude-usage-consumed")}
-      title={title}
+      title={title || undefined}
       aria-label={`${isForecast ? "预估总额度" : "已消耗"} ${ariaParts.join(" / ")}${exactSuffix}`}
     >
       <span

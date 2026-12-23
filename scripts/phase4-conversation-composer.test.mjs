@@ -9456,16 +9456,21 @@ test("[LP-0835] 编辑区与底栏提示统一接入主题化 300ms Tooltip 并�
     "额度弹层邮箱显隐按钮必须包裹 ComposerHoverTooltip",
   );
   assert.match(sources["ComposerFooterBar.tsx"], /<ComposerHoverTooltip[\s\S]*?claude-usage-subscription/, "额度弹层订阅徽章必须包裹 ComposerHoverTooltip");
-  assert.match(
-    sources["ComposerFooterBar.tsx"],
-    /<ComposerHoverTooltip[\s\S]*?<QuotaMetricBadge[\s\S]*?kind="consumed"/,
-    "额度已消耗指标必须包裹 ComposerHoverTooltip",
-  );
-  assert.match(
-    sources["ComposerFooterBar.tsx"],
-    /<ComposerHoverTooltip[\s\S]*?<QuotaMetricBadge[\s\S]*?kind="forecast"/,
-    "额度预测指标必须包裹 ComposerHoverTooltip",
-  );
+  const quotaStatsBlock = sources["ComposerFooterBar.tsx"].match(/<div className="claude-usage-stats[\s\S]*?<\/div>/)?.[0] ?? "";
+  assert.ok(quotaStatsBlock.length > 0, "必须存在 .claude-usage-stats 额度统计容器");
+  assert.doesNotMatch(quotaStatsBlock, /ComposerHoverTooltip/, "额度弹窗已消耗与预估总额度不得包裹悬停气泡 Tooltip");
+  assert.doesNotMatch(quotaStatsBlock, /\btitle=/, "额度弹窗已消耗与预估总额度不得透传原生 title 提示");
+  assert.match(quotaStatsBlock, /<QuotaMetricBadge[\s\S]*?kind="consumed"/, "额度已消耗指标必须保留渲染");
+  assert.match(quotaStatsBlock, /<QuotaMetricBadge[\s\S]*?kind="forecast"/, "额度预测指标必须保留渲染");
+  const footerModForQuota = await server.ssrLoadModule("/src/workspace/conversation/ComposerFooterBar.tsx");
+  for (const [kind, expectedLabel] of [
+    ["consumed", "已消耗"],
+    ["forecast", "预估总额度"],
+  ]) {
+    const html = renderToStaticMarkup(React.createElement(footerModForQuota.QuotaMetricBadge, { kind, cost: 11.98, tokens: 77_222_289 }));
+    assert.doesNotMatch(html, /\btitle=/, `${expectedLabel} 未传 title 时不得渲染原生 title 属性`);
+    assert.match(html, new RegExp(`aria-label="${expectedLabel}`), `${expectedLabel} 必须保留无障碍 aria-label`);
+  }
   assert.match(sources["ComposerFooterBar.tsx"], /<ComposerHoverTooltip[\s\S]*?claude-usage-reset/, "额度重置时间必须包裹 ComposerHoverTooltip");
   assert.match(
     sources["ComposerFooterBar.tsx"],
