@@ -597,20 +597,25 @@ struct ToggleConfigLabels {
     missing_id_err: &'static str,
     invalid_enabled_err: &'static str,
     conflict_err: &'static str,
+    allow_jsonc: bool,
 }
 
-fn parse_json_config_document(text: &str, file_label: &str) -> Result<Value, ApiError> {
-    if text.trim().is_empty() {
-        Ok(json!({}))
-    } else {
-        serde_json::from_str(text.trim_start_matches('\u{feff}'))
-            .map_err(|_| ApiError::new(422, format!("{file_label} 格式无效，未覆盖原文件")))
-    }
+fn parse_json_config_document(
+    raw: &str,
+    file_label: &str,
+    allow_jsonc: bool,
+) -> Result<Value, ApiError> {
+    elves_core::parse_json_document_or_empty(raw, allow_jsonc)
+        .map_err(|_| ApiError::new(422, format!("{file_label} 格式无效，未覆盖原文件")))
 }
 
-fn read_json_config_object(path: &Path, file_label: &str) -> Result<(Value, String), ApiError> {
-    let (text, revision) = permissions::read_file(path)?;
-    let document = parse_json_config_document(&text, file_label)?;
+fn read_json_config_object(
+    path: &Path,
+    file_label: &str,
+    allow_jsonc: bool,
+) -> Result<(Value, String), ApiError> {
+    let (raw, revision) = permissions::read_file(path)?;
+    let document = parse_json_config_document(&raw, file_label, allow_jsonc)?;
     if !document.is_object() {
         return Err(ApiError::new(422, format!("{file_label} 必须为 JSON 对象")));
     }
@@ -638,7 +643,7 @@ async fn update_json_toggle_config(
     if revision != expected_revision {
         return Err(ApiError::new(409, labels.conflict_err));
     }
-    let mut document = parse_json_config_document(&text, labels.file_label)?;
+    let mut document = parse_json_config_document(&text, labels.file_label, labels.allow_jsonc)?;
     apply(&mut document, id, enabled)?;
     let output = elves_core::format_json_preserving_style(&text, &document);
     if let Some((distribution, user)) =
@@ -667,7 +672,7 @@ async fn update_json_toggle_config(
 /// 读取 Antigravity 用户级 `~/.gemini/config/mcp_config.json`（只返回名称、传输方式与启停状态，不暴露 env/headers/url 凭据）。
 pub(crate) fn read_mcp_inventory(gemini_root: &Path) -> Result<(Value, String), ApiError> {
     let path = mcp_config_path(gemini_root);
-    let (document, revision) = read_json_config_object(&path, "Antigravity mcp_config.json")?;
+    let (document, revision) = read_json_config_object(&path, "Antigravity mcp_config.json", true)?;
     let servers = match document.get("mcpServers") {
         None | Some(Value::Null) => None,
         Some(Value::Object(map)) => Some(map),
@@ -736,6 +741,7 @@ pub(crate) async fn update_mcp_server_enabled(
             missing_id_err: "请选择当前实例的 MCP 服务",
             invalid_enabled_err: "MCP 开关必须为布尔值",
             conflict_err: "Antigravity MCP 配置已变化，请重新读取后再保存",
+            allow_jsonc: true,
         },
         None,
         authorization,
@@ -791,7 +797,7 @@ fn build_raw_hook_inventory_row(name: &str, val: &Value, read_only: bool) -> Val
 /// 读取 Antigravity 用户级 `~/.gemini/config/hooks.json`（只返回具名钩子、监听事件和启停状态，不暴露 shell 命令原文）。
 pub(crate) fn read_hooks_inventory(gemini_root: &Path) -> Result<(Value, String), ApiError> {
     let path = hooks_config_path(gemini_root);
-    let (document, revision) = read_json_config_object(&path, "Antigravity hooks.json")?;
+    let (document, revision) = read_json_config_object(&path, "Antigravity hooks.json", false)?;
     let Some(map) = document.as_object() else {
         return Err(ApiError::new(
             422,
@@ -819,10 +825,9 @@ pub(crate) fn read_hooks_inventory(gemini_root: &Path) -> Result<(Value, String)
     ))
 }
 
-/// 读取 Antigravity `hooks.json` 并合并 Elves 内置 `elves_*` 受管钩子（含未安装占位与语法损坏零覆盖错误上报）。
+/// 读取 Antigravity `hooks.json` 并合并 Elves 内置 `elves-*` 受管钩子（含未安装占位与语法损坏零覆盖错误上报）。
 pub(crate) fn read_hooks_inventory_with_managed(
     gemini_root: &Path,
-    is_local: bool,
     read_only: bool,
 ) -> Result<(Value, String), ApiError> {
     let path = hooks_config_path(gemini_root);
@@ -868,11 +873,7 @@ pub(crate) fn read_hooks_inventory_with_managed(
         .collect();
     rows.push((
         managed_id.to_owned(),
-        crate::managed_hooks::build_antigravity_managed_hook_row(
-            map.get(managed_id),
-            is_local,
-            read_only,
-        ),
+        crate::managed_hooks::build_antigravity_managed_hook_row(map.get(managed_id), read_only),
     ));
     let data = sort_keyed_rows(rows);
     Ok((
@@ -903,6 +904,7 @@ pub(crate) async fn update_hook_enabled(
             missing_id_err: "请选择当前实例的钩子",
             invalid_enabled_err: "钩子开关必须为布尔值",
             conflict_err: "Antigravity 钩子配置已变化，请重新读取后再保存",
+            allow_jsonc: false,
         },
         wsl_write_target,
         authorization,

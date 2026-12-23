@@ -358,6 +358,134 @@ pub fn format_json_preserving_style(original: &str, value: &serde_json::Value) -
     output
 }
 
+/// 解析兼容 JSONC（UTF-8 BOM、`//` 行注释、`/* ... */` 块注释及对象/数组尾随逗号）的 JSON 值。
+/// 标准 JSON 走零拷贝快速路径；仅在直接解析失败时剥离字符串字面量外的注释与合法尾随逗号后重试。
+pub fn parse_jsonc_value(input: &str) -> Result<serde_json::Value, serde_json::Error> {
+    let raw = input.trim_start_matches('\u{feff}');
+    if let Ok(value) = serde_json::from_str(raw) {
+        return Ok(value);
+    }
+    let cleaned = strip_jsonc_for_parse(raw);
+    serde_json::from_str(&cleaned)
+}
+
+/// 解析可为空的 JSON/JSONC 配置文档：剥离 UTF-8 BOM 后若为空白返回 `{}`，否则按 `allow_jsonc` 决定是否允许注释与尾随逗号。
+pub fn parse_json_document_or_empty(
+    input: &str,
+    allow_jsonc: bool,
+) -> Result<serde_json::Value, serde_json::Error> {
+    let clean = input.trim_start_matches('\u{feff}');
+    if clean.trim().is_empty() {
+        return Ok(serde_json::json!({}));
+    }
+    if allow_jsonc {
+        parse_jsonc_value(clean)
+    } else {
+        serde_json::from_str(clean)
+    }
+}
+
+fn strip_jsonc_for_parse(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut no_comments = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut in_string = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            no_comments.push(b);
+            if b == b'\\' {
+                i += 1;
+                if i < bytes.len() {
+                    no_comments.push(bytes[i]);
+                }
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            no_comments.push(b);
+            i += 1;
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            let mut j = i + 2;
+            let mut closed_at = None;
+            while j + 1 < bytes.len() {
+                if bytes[j] == b'*' && bytes[j + 1] == b'/' {
+                    closed_at = Some(j + 2);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(next_i) = closed_at {
+                no_comments.push(b' ');
+                i = next_i;
+            } else {
+                no_comments.extend_from_slice(&bytes[i..]);
+                break;
+            }
+        } else {
+            no_comments.push(b);
+            i += 1;
+        }
+    }
+
+    let mut out = Vec::with_capacity(no_comments.len());
+    let mut k = 0;
+    let mut in_str = false;
+    let mut prev_non_ws: Option<u8> = None;
+    while k < no_comments.len() {
+        let b = no_comments[k];
+        if in_str {
+            out.push(b);
+            if b == b'\\' {
+                k += 1;
+                if k < no_comments.len() {
+                    out.push(no_comments[k]);
+                }
+            } else if b == b'"' {
+                in_str = false;
+                prev_non_ws = Some(b'"');
+            }
+            k += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            out.push(b);
+            prev_non_ws = Some(b'"');
+            k += 1;
+        } else if b == b',' {
+            let can_trail = !matches!(prev_non_ws, None | Some(b'{' | b'[' | b',' | b':'));
+            let next_non_ws = no_comments[k + 1..]
+                .iter()
+                .copied()
+                .find(|ch| !ch.is_ascii_whitespace());
+            if can_trail && matches!(next_non_ws, Some(b'}' | b']')) {
+                prev_non_ws = Some(b',');
+            } else {
+                out.push(b',');
+                prev_non_ws = Some(b',');
+            }
+            k += 1;
+        } else {
+            out.push(b);
+            if !b.is_ascii_whitespace() {
+                prev_non_ws = Some(b);
+            }
+            k += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_owned())
+}
+
 /// 提取 JSON 分片数组中各元素的字符串字段 `"text"` 并以 `"\n"` 拼接（不做 `trim()`，忽略缺失或非字符串的 `"text"`）。
 pub fn join_json_text_parts(parts: &[serde_json::Value]) -> String {
     parts
@@ -414,7 +542,7 @@ pub fn windows_activate_process_window(process_id: u32) -> bool {
 mod common_util_tests {
     use super::{
         NonLinkMetadataError, command_line_tokens, drain_until_newline, is_ascii_token, is_hex_len,
-        is_single_line_text, normalized_fs_path_key, read_non_link_metadata,
+        is_single_line_text, normalized_fs_path_key, parse_jsonc_value, read_non_link_metadata,
         strip_extended_and_parse_wsl_unc, strip_verbatim_prefix,
     };
     use std::io;
@@ -866,6 +994,34 @@ mod common_util_tests {
                     expected_wsl.map(|(distro, tail)| (distro.to_owned(), tail.to_owned()))
                 ),
                 "raw={raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_jsonc_value_supports_bom_comments_trailing_commas_and_rejects_invalid_syntax() {
+        let sample = "\u{feff}{\r\n  // line comment\r\n  \"mcpServers\": {\r\n    /* block comment */\r\n    \"demo\": {\r\n      \"serverUrl\": \"https://mcp.example/sse?x=1/*not-comment*/\",\r\n      \"args\": [\"--note\", \"a, // b, ] }\\\"still-str\",],\r\n    }, // trailing comment after comma\r\n  },\r\n}\r\n";
+        let parsed = parse_jsonc_value(sample).unwrap();
+        assert_eq!(
+            parsed["mcpServers"]["demo"]["serverUrl"],
+            "https://mcp.example/sse?x=1/*not-comment*/"
+        );
+        assert_eq!(
+            parsed["mcpServers"]["demo"]["args"][1],
+            "a, // b, ] }\"still-str"
+        );
+
+        for invalid in [
+            "{,}",
+            "[,]",
+            "{\"a\":,}",
+            "{\"a\": [1,,]}",
+            "{\"a\": 1 /* unclosed}",
+            "{\"a\": 1/*sep*/2}",
+        ] {
+            assert!(
+                parse_jsonc_value(invalid).is_err(),
+                "expected syntax error for {invalid:?}"
             );
         }
     }

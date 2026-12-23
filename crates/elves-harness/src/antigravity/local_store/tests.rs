@@ -1066,6 +1066,18 @@ fn scans_local_skills_and_reads_mcp_and_hooks_safely() {
     assert_eq!(hrows[0]["enabled"], false);
     assert_eq!(hrows[1]["name"], "lint-check");
     assert_eq!(hrows[1]["enabled"], true);
+
+    // agy 1.6.2：mcp_config.json 允许包含 UTF-8 BOM、注释与尾随逗号；hooks.json 仍保持严格 JSON 保护。
+    std::fs::write(
+        cfg.join("mcp_config.json"),
+        "\u{feff}{\n  // user comment\n  \"mcpServers\": {\n    \"jsonc-api\": {\n      \"serverUrl\": \"https://example.com/sse\",\n      /* inline block */\n    },\n  },\n}\n",
+    )
+    .unwrap();
+    let (jsonc_mcp, _) = read_mcp_inventory(&gemini).unwrap();
+    let jsonc_rows = jsonc_mcp["data"].as_array().unwrap();
+    assert_eq!(jsonc_rows.len(), 1);
+    assert_eq!(jsonc_rows[0]["name"], "jsonc-api");
+    assert_eq!(jsonc_rows[0]["enabled"], true);
 }
 
 #[test]

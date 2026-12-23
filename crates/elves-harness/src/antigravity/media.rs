@@ -14,9 +14,10 @@ use std::path::Path;
 use base64::Engine as _;
 use serde_json::{Value, json};
 
-/// `agy 1.5.27` 实测单媒体原始字节硬上限（20 MiB = `0x1400000`）。
+/// `agy 1.5.27` 实测、并在 `agy.exe 1.6.2`（`server.inlineMedia` `0x1455a07c0` 两处 `cmp ..., 0x1400000`）复核维持的单媒体原始字节硬上限（20 MiB = `0x1400000`）。
 pub(crate) const ANTIGRAVITY_MAX_MEDIA_BYTES: usize = 20 * 1024 * 1024;
-/// `agy 1.5.27` 实测单条 `session/prompt` 全部内联媒体总原始字节硬上限（30 MiB = `0x1e00000`，含图片+音频+视频+PDF）。
+/// `agy 1.5.27` 实测、并在 `agy.exe 1.6.2`（`server.promptToUserMessage` `0x14559d540` 三处 `cmp r12, 0x1e00000`）复核维持的单条 `session/prompt` 全部内联媒体总原始字节硬上限（30 MiB = `0x1e00000`，含图片+音频+视频+PDF）。
+/// 注：`1.6.2` 将个人账号 Gemini 历史累计编码媒体窗口提至 64 MiB（仅需在 `acp.rs` 放宽 `MAX_FRAME_BYTES` 至 96 MiB），单轮发送上限未变。
 pub(crate) const ANTIGRAVITY_MAX_TOTAL_MEDIA_BYTES: usize = 30 * 1024 * 1024;
 
 /// Antigravity `initialize` 返回的 `agentCapabilities.promptCapabilities` 能力快照。

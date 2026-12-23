@@ -22,16 +22,16 @@ use super::order_barrier::{OrderBarriers, OrderWait};
 use crate::service_transport::{WriteFrame, guarded_write, spawn_writer};
 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
-/// 多模态大帧（最高 30 MiB 原始媒体 → ~40 MiB Base64 JSON）经本机/WSL stdio 管道写入的动态超时封顶。
-const MAX_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+/// 多模态大帧（`agy 1.6.2` 个人 Google 账号 Gemini 会话最高 64 MiB 编码媒体）经本机/WSL stdio 管道写入的动态超时封顶。
+const MAX_WRITE_TIMEOUT: Duration = Duration::from_secs(90);
 const RPC_TIMEOUT: Duration = Duration::from_secs(60);
 /// 用户要求（2026-12-10）：冷启动握手阶段（`initialize` / `session/list` / `authenticate`）单独收紧超时，
 /// 避免 `agy acp` 首次请求 Google 上游 `loadCodeAssist` 单次网络或代理挂起时干等 60 秒才报错；
 /// 正常冷启动实测 3~5 秒（WSL 偶发 10~12 秒），18 秒留足正常余量，且配合 `runtime_host.rs` 的 1 次静默重建重试，
 /// 即使连续失败也可在 40 秒 `response_pending` 窗口内结束，恢复成功时约 22~25 秒内自动建会。
 pub(super) const HANDSHAKE_RPC_TIMEOUT: Duration = Duration::from_secs(18);
-/// 放宽单帧读取上限至 48 MiB，兼容 `session/load` 回放包含最大 30 MiB 原始媒体的单条 Base64 JSON 帧。
-const MAX_FRAME_BYTES: usize = 48 * 1024 * 1024;
+/// 放宽单帧读取上限至 96 MiB，兼容 `agy 1.6.2` 提升至 64 MiB 编码媒体的 `session/load` 回放与多模态 JSON-RPC 单帧。
+const MAX_FRAME_BYTES: usize = 96 * 1024 * 1024;
 const STDERR_TAIL_LIMIT: usize = 8192;
 const NON_JSON_STDOUT_LIMIT: usize = 4096;
 const ANTIGRAVITY_AUTH_STDOUT_PREFIX: &str =
@@ -770,7 +770,7 @@ impl AcpReadLoopContext {
                 Err(error) => break (format!("读取 Antigravity ACP 输出失败：{error}"), true),
             };
             if size > MAX_FRAME_BYTES {
-                break (String::from("Antigravity ACP 输出帧超过 48 MiB 上限"), true);
+                break (String::from("Antigravity ACP 输出帧超过 96 MiB 上限"), true);
             }
             let text = String::from_utf8_lossy(&line);
             let trimmed = text.trim();
@@ -1887,7 +1887,7 @@ impl AcpClient {
             .store(elves_core::now_ms(), Ordering::Relaxed);
         let mut bytes = serde_json::to_vec(frame)?;
         bytes.push(b'\n');
-        // 小帧维持 15s 写超时；多模态大帧每 MiB 额外给 1s（封顶 60s），避免 30 MiB 媒体经 WSL 管道写入被误判超时毒死共享宿主。
+        // 小帧维持 15s 写超时；多模态大帧每 MiB 额外给 1s（封顶 90s，见 MAX_WRITE_TIMEOUT），避免大媒体经 WSL 管道写入被误判超时毒死共享宿主。
         let extra_secs = (bytes.len() / (1024 * 1024)) as u64;
         let write_timeout = WRITE_TIMEOUT
             .saturating_add(Duration::from_secs(extra_secs))

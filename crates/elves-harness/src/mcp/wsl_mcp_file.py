@@ -78,14 +78,99 @@ def read_raw(path, max_bytes, label, check_owner):
     return raw, text, info
 
 
-def parse_document(text, label):
+def strip_jsonc(raw):
+    no_comments = []
+    i = 0
+    n = len(raw)
+    in_str = False
+    while i < n:
+        ch = raw[i]
+        if in_str:
+            no_comments.append(ch)
+            if ch == "\\":
+                i += 1
+                if i < n:
+                    no_comments.append(raw[i])
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            no_comments.append(ch)
+            i += 1
+        elif ch == "/" and i + 1 < n and raw[i + 1] == "/":
+            i += 2
+            while i < n and raw[i] not in ("\n", "\r"):
+                i += 1
+        elif ch == "/" and i + 1 < n and raw[i + 1] == "*":
+            end_idx = raw.find("*/", i + 2)
+            if end_idx != -1:
+                no_comments.append(" ")
+                i = end_idx + 2
+            else:
+                no_comments.append(raw[i:])
+                break
+        else:
+            no_comments.append(ch)
+            i += 1
+    stage1 = "".join(no_comments)
+    out = []
+    k = 0
+    m = len(stage1)
+    in_str = False
+    prev_non_ws = ""
+    while k < m:
+        ch = stage1[k]
+        if in_str:
+            out.append(ch)
+            if ch == "\\":
+                k += 1
+                if k < m:
+                    out.append(stage1[k])
+            elif ch == '"':
+                in_str = False
+                prev_non_ws = '"'
+            k += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            prev_non_ws = '"'
+            k += 1
+        elif ch == ",":
+            can_trail = prev_non_ws not in ("", "{", "[", ",", ":")
+            p = k + 1
+            while p < m and stage1[p] in (" ", "\t", "\r", "\n"):
+                p += 1
+            next_non_ws = stage1[p] if p < m else ""
+            if can_trail and next_non_ws in ("}", "]"):
+                prev_non_ws = ","
+            else:
+                out.append(",")
+                prev_non_ws = ","
+            k += 1
+        else:
+            out.append(ch)
+            if ch not in (" ", "\t", "\r", "\n"):
+                prev_non_ws = ch
+            k += 1
+    return "".join(out)
+
+
+def parse_document(text, label, allow_jsonc=False):
     clean = text.lstrip("\ufeff")
     if not clean.strip():
         return {}
     try:
         doc = json.loads(clean)
     except ValueError:
-        raise McpFileError(422, f"{label} 格式无效，未覆盖原文件") from None
+        if not allow_jsonc:
+            raise McpFileError(422, f"{label} 格式无效，未覆盖原文件") from None
+        try:
+            doc = json.loads(strip_jsonc(clean))
+        except ValueError:
+            raise McpFileError(422, f"{label} 格式无效，未覆盖原文件") from None
     if not isinstance(doc, dict):
         raise McpFileError(422, f"{label} 必须为 JSON 对象")
     servers = doc.get("mcpServers")
@@ -106,7 +191,7 @@ def preserve_style(original, rendered):
 def handle_read(target, claude_config_dir):
     path, max_bytes, _, label = resolve_target(target, claude_config_dir)
     raw, text, info = read_raw(path, max_bytes, label, check_owner=False)
-    doc = parse_document(text, label)
+    doc = parse_document(text, label, allow_jsonc=(target == "antigravity"))
     servers = doc.get("mcpServers")
     if servers is None:
         servers = {}
@@ -170,7 +255,7 @@ def handle_write(target, claude_config_dir, expected_revision, server_id, entry)
             )
         if info is not None and not (stat.S_IMODE(info.st_mode) & 0o222):
             raise McpFileError(403, f"{label} 为只读文件，未修改原文件")
-        doc = parse_document(text, label)
+        doc = parse_document(text, label, allow_jsonc=(target == "antigravity"))
         if entry is None:
             servers = doc.get("mcpServers")
             if isinstance(servers, dict):

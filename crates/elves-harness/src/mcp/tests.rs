@@ -1171,3 +1171,31 @@ async fn write_instance_entries_batch_respects_server_option_and_lock_policy() {
             .contains("https://mcp.example/mcp")
     );
 }
+
+#[test]
+fn antigravity_mcp_codec_accepts_jsonc_comments_and_trailing_commas_while_claude_stays_strict() {
+    use super::driver::{JsonMcpCodec, apply_json_mcp, parse_json_mcp_servers};
+
+    let jsonc = "\u{feff}{\r\n  // agy 1.6.2 JSONC mcp_config.json\r\n  \"mcpServers\": {\r\n    /* existing server */\r\n    \"existing\": {\r\n      \"serverUrl\": \"https://old.example/mcp\",\r\n    },\r\n  },\r\n}\r\n";
+    let entries = parse_json_mcp_servers(jsonc, JsonMcpCodec::Antigravity).unwrap();
+    assert!(entries.contains_key("existing"));
+    assert!(
+        parse_json_mcp_servers(jsonc, JsonMcpCodec::Claude).is_err(),
+        "Claude .claude.json 须保持标准 JSON 严格校验"
+    );
+
+    let added = sample_http("added", "https://new.example/mcp");
+    let rewritten = apply_json_mcp(
+        jsonc,
+        "added",
+        Some(&added),
+        false,
+        JsonMcpCodec::Antigravity,
+    )
+    .expect("Antigravity JSONC apply_json_mcp ok");
+    assert!(rewritten.starts_with('\u{feff}'));
+    assert!(rewritten.contains("\r\n"));
+    let reparsed = parse_json_mcp_servers(&rewritten, JsonMcpCodec::Antigravity).unwrap();
+    assert!(reparsed.contains_key("existing"));
+    assert!(reparsed.contains_key("added"));
+}

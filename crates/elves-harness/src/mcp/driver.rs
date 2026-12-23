@@ -463,19 +463,27 @@ impl JsonMcpCodec {
             Self::Antigravity => NativeBackendKind::Antigravity,
         }
     }
+
+    fn allow_jsonc(self) -> bool {
+        matches!(self, Self::Antigravity)
+    }
+}
+
+fn parse_mcp_json_document(raw: &str, codec: JsonMcpCodec) -> Result<Value, McpError> {
+    let file_label = codec.file_label();
+    elves_core::parse_json_document_or_empty(raw, codec.allow_jsonc())
+        .map_err(|_| McpError::new(422, format!("{file_label} 格式无效，未覆盖原文件")))
 }
 
 pub(crate) fn parse_json_mcp_servers(
-    text: &str,
+    raw: &str,
     codec: JsonMcpCodec,
 ) -> Result<BTreeMap<String, NativeServerEntry>, McpError> {
     let file_label = codec.file_label();
-    let clean = text.trim_start_matches('\u{feff}');
-    if clean.trim().is_empty() {
+    if raw.trim_start_matches('\u{feff}').trim().is_empty() {
         return Ok(BTreeMap::new());
     }
-    let document: Value = serde_json::from_str(clean)
-        .map_err(|_| McpError::new(422, format!("{file_label} 格式无效，未覆盖原文件")))?;
+    let document = parse_mcp_json_document(raw, codec)?;
     let Some(obj) = document.as_object() else {
         return Err(McpError::new(422, format!("{file_label} 必须为 JSON 对象")));
     };
@@ -725,7 +733,7 @@ pub(crate) fn apply_json_mcp(
         Some(srv) => Some(build_json_mcp_entry(srv, is_wsl, codec)?),
         None => None,
     };
-    apply_json_mcp_servers(text, id, entry, codec.file_label())
+    apply_json_mcp_servers(text, id, entry, codec)
 }
 
 /* ============================================================================
@@ -736,15 +744,10 @@ fn apply_json_mcp_servers(
     text: &str,
     id: &str,
     entry: Option<Value>,
-    label: &str,
+    codec: JsonMcpCodec,
 ) -> Result<String, McpError> {
-    let clean = text.trim_start_matches('\u{feff}');
-    let mut document: Value = if clean.trim().is_empty() {
-        json!({})
-    } else {
-        serde_json::from_str(clean)
-            .map_err(|_| McpError::new(422, format!("{label} 格式无效，未覆盖原文件")))?
-    };
+    let label = codec.file_label();
+    let mut document = parse_mcp_json_document(text, codec)?;
     let Some(root) = document.as_object_mut() else {
         return Err(McpError::new(422, format!("{label} 必须为 JSON 对象")));
     };

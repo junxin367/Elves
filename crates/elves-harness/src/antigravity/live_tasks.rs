@@ -30,6 +30,7 @@ pub(super) struct OpenShellLaunch {
     pub task_id: String,
     pub step: u64,
     pub command: String,
+    pub original_command: String,
     pub started_at_ms: Option<u64>,
 }
 
@@ -91,11 +92,11 @@ impl LiveShellScanner {
         }
 
         let prev_batch = self.batch.take();
-        if subagents::entry_content_truncated(row)
-            || row["truncated_fields"]
-                .as_array()
-                .is_some_and(|fields| fields.iter().any(|v| v == "tool_calls"))
-        {
+        let content_truncated = subagents::entry_content_truncated(row);
+        let tool_calls_truncated = row["truncated_fields"]
+            .as_array()
+            .is_some_and(|fields| fields.iter().any(|v| v == "tool_calls"));
+        if tool_calls_truncated || (content_truncated && kind != Some("GENERIC")) {
             return;
         }
 
@@ -126,7 +127,8 @@ impl LiveShellScanner {
             };
             batch.step = step;
             let single_step = batch.single_step;
-            if row["status"] != "RUNNING" {
+            // 兼容 agy 1.6.2 同轮 16 路并发工具：前序大输出只读工具若在紧凑转录中截断 content，须保持 batch 不断链。
+            if content_truncated || row["status"] != "RUNNING" {
                 self.batch = Some(batch);
                 return;
             }
@@ -142,24 +144,30 @@ impl LiveShellScanner {
                 return;
             }
             let description = task_notices::extract_launch_description(content);
-            let chosen_command = {
-                let matched: Vec<&task_notices::Launch> = batch
-                    .calls
-                    .iter()
-                    .filter(|call| call.matches(description, single_step == Some(step)))
-                    .collect();
-                match matched.first().copied() {
-                    Some(first @ task_notices::Launch::Command(command))
-                        if matched.iter().all(|&other| other == first) =>
-                    {
-                        Some(command.clone())
-                    }
-                    _ => None,
+            let chosen_command = task_notices::resolve_batch_launch(
+                &batch.calls,
+                description,
+                single_step == Some(step),
+                // 实时路径下游必经 cross_verify_running_shells 与内存 ACP commandExecution 二次核验，可安全兼容 PreToolUse 唯一命令改写。
+                true,
+                |call| call,
+            )
+            .and_then(|(owner_idx, launch)| match launch {
+                task_notices::Launch::Command(effective_cmd) => {
+                    let orig_cmd = owner_idx
+                        .and_then(|idx| batch.calls.get(idx))
+                        .and_then(|item| match item {
+                            task_notices::Launch::Command(orig) => Some(orig.clone()),
+                            task_notices::Launch::Timer { .. } => None,
+                        })
+                        .unwrap_or_else(|| effective_cmd.clone());
+                    Some((effective_cmd, orig_cmd))
                 }
-            };
+                task_notices::Launch::Timer { .. } => None,
+            });
             self.batch = Some(batch);
             // 仅收录 run_command Shell 命令，显式排除 schedule 定时器等非同类机制。
-            let Some(command) = chosen_command else {
+            let Some((command, original_command)) = chosen_command else {
                 return;
             };
             let started_at_ms =
@@ -170,6 +178,7 @@ impl LiveShellScanner {
                     task_id: expected_id,
                     step,
                     command,
+                    original_command,
                     started_at_ms,
                 },
             );
@@ -189,6 +198,13 @@ impl LiveShellScanner {
                 task_notices::parse_task_result_step(content, &self.native_id)
             {
                 self.open_shells.remove(&settled_step);
+                // 并发工具批次执行期间若夹入前序后台任务的结算回执，同步推进 batch.step 保持后续工具不断链。
+                self.batch = prev_batch
+                    .filter(|b| b.step.checked_add(1) == Some(step))
+                    .map(|mut b| {
+                        b.step = step;
+                        b
+                    });
             }
         }
     }
@@ -291,6 +307,32 @@ fn collect_active_turn_in_progress_commands(c: &Conversation) -> Vec<ActiveTurnC
         .collect()
 }
 
+fn match_shells_pass(
+    open_shells: &BTreeMap<u64, OpenShellLaunch>,
+    in_progress: &[ActiveTurnCommand],
+    used: &mut [bool],
+    matched_by_step: &mut BTreeMap<u64, OpenShellLaunch>,
+    predicate: impl Fn(&OpenShellLaunch, &ActiveTurnCommand) -> bool,
+) {
+    for (step, shell) in open_shells {
+        if matched_by_step.contains_key(step) {
+            continue;
+        }
+        if let Some(pos) = in_progress
+            .iter()
+            .enumerate()
+            .position(|(idx, cmd)| !used[idx] && predicate(shell, cmd))
+        {
+            used[pos] = true;
+            let mut resolved = shell.clone();
+            if !in_progress[pos].command.is_empty() {
+                resolved.command.clone_from(&in_progress[pos].command);
+            }
+            matched_by_step.insert(*step, resolved);
+        }
+    }
+}
+
 fn cross_verify_running_shells(
     open_shells: &BTreeMap<u64, OpenShellLaunch>,
     in_progress: &[ActiveTurnCommand],
@@ -302,27 +344,24 @@ fn cross_verify_running_shells(
     let mut matched_by_step = BTreeMap::new();
 
     // 第一轮：优先精确配对已携带原生 taskId 的 ACP commandExecution 条目。
-    for (step, shell) in open_shells {
-        if let Some(pos) = in_progress.iter().enumerate().position(|(idx, cmd)| {
-            !used[idx] && cmd.explicit_task_id.as_deref() == Some(shell.task_id.as_str())
-        }) {
-            used[pos] = true;
-            matched_by_step.insert(*step, shell.clone());
-        }
-    }
-
-    // 第二轮：按相同命令行 1:1 配对当前轮仍处于 inProgress 的 commandExecution 条目。
-    for (step, shell) in open_shells {
-        if matched_by_step.contains_key(step) {
-            continue;
-        }
-        if let Some(pos) = in_progress.iter().enumerate().position(|(idx, cmd)| {
-            !used[idx] && cmd.explicit_task_id.is_none() && cmd.command == shell.command
-        }) {
-            used[pos] = true;
-            matched_by_step.insert(*step, shell.clone());
-        }
-    }
+    match_shells_pass(
+        open_shells,
+        in_progress,
+        &mut used,
+        &mut matched_by_step,
+        |shell, cmd| cmd.explicit_task_id.as_deref() == Some(shell.task_id.as_str()),
+    );
+    // 第二轮：按实际执行命令或改写前原始命令 1:1 配对当前轮仍处于 inProgress 的条目（兼容 agy 1.6.2 PreToolUse 改写）。
+    match_shells_pass(
+        open_shells,
+        in_progress,
+        &mut used,
+        &mut matched_by_step,
+        |shell, cmd| {
+            cmd.explicit_task_id.is_none()
+                && (cmd.command == shell.command || cmd.command == shell.original_command)
+        },
+    );
 
     matched_by_step.into_values().collect()
 }
@@ -845,5 +884,58 @@ mod tests {
         assert!(tail.len() <= LIVE_TASK_LOG_TAIL_BYTES);
         assert!(!tail.contains('\u{fffd}'));
         assert!(tail.ends_with("正在编译模块并执行测试套件\n"));
+    }
+
+    #[test]
+    fn live_scanner_survives_16_way_parallel_truncated_siblings_and_pre_tool_use_command_rewrite() {
+        let mut scanner = LiveShellScanner::default();
+        scanner.reset("sess-162", PathBuf::from("/tmp/transcript.jsonl"));
+        scanner.observe_row(&json!({
+            "type": "PLANNER_RESPONSE",
+            "source": "MODEL",
+            "status": "DONE",
+            "model": "gemini-helium",
+            "step_index": 10,
+            "tool_calls": [
+                { "name": "view_file", "args": { "AbsolutePath": "/repo/huge.rs" } },
+                { "name": "run_command", "args": { "CommandLine": "cargo test --workspace" } }
+            ]
+        }));
+        // 前序并发只读工具在紧凑转录中发生 content 截断，不得打断同批后续后台命令识别。
+        scanner.observe_row(&json!({
+            "type": "GENERIC",
+            "source": "MODEL",
+            "status": "DONE",
+            "step_index": 11,
+            "truncated_fields": ["content"],
+            "content": "truncated..."
+        }));
+        // PreToolUse 钩子将 CommandLine 改写为带环境变量的实际执行命令，agy 1.6.2 ACP 与回执同步展示改写后命令。
+        scanner.observe_row(&json!({
+            "type": "GENERIC",
+            "source": "MODEL",
+            "status": "RUNNING",
+            "step_index": 12,
+            "content": "Created At: 2026-12-22T12:00:00Z\nTool is running as a background task with task id: sess-162/task-12\nTask Description: RUST_BACKTRACE=1 cargo test --workspace\nTask logs are available at: file:///tmp/task-12.log"
+        }));
+        let shell = scanner
+            .open_shells
+            .get(&12)
+            .expect("rewritten shell tracked");
+        assert_eq!(shell.command, "RUST_BACKTRACE=1 cargo test --workspace");
+        assert_eq!(shell.original_command, "cargo test --workspace");
+
+        let verified = cross_verify_running_shells(
+            &scanner.open_shells,
+            &[ActiveTurnCommand {
+                command: "RUST_BACKTRACE=1 cargo test --workspace".into(),
+                explicit_task_id: None,
+            }],
+        );
+        assert_eq!(verified.len(), 1);
+        assert_eq!(
+            verified[0].command,
+            "RUST_BACKTRACE=1 cargo test --workspace"
+        );
     }
 }

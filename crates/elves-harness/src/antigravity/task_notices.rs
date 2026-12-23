@@ -45,19 +45,72 @@ impl Launch {
 
     pub(super) fn matches(&self, description: Option<&str>, single: bool) -> bool {
         match self {
-            Self::Command(cmd) => !cmd.is_empty() && description.map_or(single, |text| text == cmd),
+            Self::Command(cmd) => !cmd.is_empty() && description.map_or(single, |raw| raw == cmd),
             Self::Timer {
                 prompt, seconds, ..
             } => description
                 .and_then(|s| s.strip_prefix("Timer: ")?.split_once(", Prompt: "))
-                .is_some_and(|(duration, text)| {
+                .is_some_and(|(duration, raw)| {
                     !prompt.is_empty()
-                        && text == prompt
+                        && raw == prompt
                         && *seconds > 0
                         && timer_seconds(duration) == Some(*seconds)
                 }),
         }
     }
+}
+
+pub(super) fn is_timer_launch_description(desc: &str) -> bool {
+    desc.strip_prefix("Timer: ")
+        .and_then(|rest| rest.split_once(", Prompt: "))
+        .is_some_and(|(dur, raw)| !raw.is_empty() && timer_seconds(dur).is_some())
+}
+
+/// 在同一 `PLANNER_RESPONSE` 批次中为后台启动回执定位归属调用：
+/// 1. 优先按同批原始参数与 `Task Description:` 精确匹配（多并行命令不猜顺序）；
+/// 2. 仅当 `allow_rewritten_sole_command` 为 `true`（如 `live_tasks.rs` 后续必经活跃轮次内存 ACP `commandExecution` 双证据交叉核验）、
+///    `Task Description:` 为非空非定时器文本且同批仅含唯一一条 `run_command` 时，才兼容 `agy 1.6.2` `PreToolUse` 钩子改写 `CommandLine`；
+///    静态历史转录（`task_notices.rs`）无实时 ACP 核验，须保持 `false` 以守住精确防伪契约。
+pub(super) fn resolve_batch_launch<T>(
+    calls: &[T],
+    description: Option<&str>,
+    is_single_step: bool,
+    allow_rewritten_sole_command: bool,
+    extract: impl Fn(&T) -> &Launch,
+) -> Option<(Option<usize>, Launch)> {
+    let mut exact_indices = Vec::new();
+    for (idx, entry) in calls.iter().enumerate() {
+        if extract(entry).matches(description, is_single_step) {
+            exact_indices.push(idx);
+        }
+    }
+    if let Some(&first_idx) = exact_indices.first() {
+        let first = extract(&calls[first_idx]);
+        if exact_indices
+            .iter()
+            .all(|&idx| extract(&calls[idx]) == first)
+        {
+            let owner_idx = (exact_indices.len() == 1).then_some(first_idx);
+            return Some((owner_idx, first.clone()));
+        }
+        return None;
+    }
+    if !allow_rewritten_sole_command {
+        return None;
+    }
+    let desc = description.map(str::trim).filter(|s| !s.is_empty())?;
+    if is_timer_launch_description(desc) {
+        return None;
+    }
+    let mut cmd_indices = calls
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, entry)| matches!(extract(entry), Launch::Command(_)).then_some(idx));
+    let sole_idx = cmd_indices.next()?;
+    if cmd_indices.next().is_some() {
+        return None;
+    }
+    Some((Some(sole_idx), Launch::Command(desc.to_owned())))
 }
 
 fn is_native_duration(text: &str) -> bool {
@@ -348,11 +401,11 @@ impl TaskNotices {
         let content = row["content"].as_str().unwrap_or("");
         let kind = row["type"].as_str();
         let batch = self.batch.take();
-        if super::subagents::entry_content_truncated(row)
-            || row["truncated_fields"]
-                .as_array()
-                .is_some_and(|f| f.iter().any(|v| v == "tool_calls"))
-        {
+        let content_truncated = super::subagents::entry_content_truncated(row);
+        let tool_calls_truncated = row["truncated_fields"]
+            .as_array()
+            .is_some_and(|f| f.iter().any(|v| v == "tool_calls"));
+        if tool_calls_truncated || (content_truncated && kind != Some("GENERIC")) {
             return;
         }
         if kind == Some("PLANNER_RESPONSE")
@@ -405,7 +458,8 @@ impl TaskNotices {
             };
             batch.step = step;
             self.batch = Some(batch);
-            if row["status"] != "RUNNING" {
+            // 16 路并发批次中前序只读大输出工具在紧凑转录中可能标记 content 截断；推进 batch.step 后再跳过本行。
+            if content_truncated || row["status"] != "RUNNING" {
                 return;
             }
             let id = format!("{session}/task-{step}");
@@ -419,21 +473,17 @@ impl TaskNotices {
                 return;
             };
             let description = extract_launch_description(content);
-            // 用户要求并行命令也能记录：按同批原生命令和完整描述核对，不用耗时或结果顺序猜归属。
-            let matches: Vec<_> = batch
-                .calls
-                .iter()
-                .filter(|(_, command)| {
-                    command.matches(description, batch.single_step == Some(step))
-                })
-                .collect();
-            let Some((_, launch)) = matches.first().copied() else {
+            // 用户要求并行命令也能记录：静态历史转录无实时 ACP 核验，须保持精确匹配防伪。
+            let Some((owner_idx, launch)) = resolve_batch_launch(
+                &batch.calls,
+                description,
+                batch.single_step == Some(step),
+                false,
+                |(_, cmd)| cmd,
+            ) else {
                 return;
             };
-            if matches.iter().any(|(_, other)| other != launch) {
-                return;
-            }
-            let mut task = match launch {
+            let mut task = match &launch {
                 Launch::Command(command) => json!({"type":"commandExecution","command":command}),
                 Launch::Timer {
                     prompt,
@@ -452,21 +502,20 @@ impl TaskNotices {
             {
                 task["backgroundStartedAtMs"] = json!(time.timestamp_millis());
             }
-            let owner = if matches.len() == 1 {
+            let owner = owner_idx.and_then(|call_idx| {
+                let expected_item_id = &batch.calls[call_idx].0;
                 turns
                     .last()
                     .and_then(|turn| turn["items"].as_array())
                     .and_then(|items| {
                         items.iter().position(|item| {
                             item["type"] == task["type"]
-                                && item["id"] == matches[0].0
+                                && item["id"] == *expected_item_id
                                 && item["backgroundTaskId"].is_null()
                         })
                     })
                     .map(|i| (turns.len() - 1, i))
-            } else {
-                None
-            };
+            });
             if let Some((t, i)) = owner {
                 for field in [
                     "backgroundTaskId",
