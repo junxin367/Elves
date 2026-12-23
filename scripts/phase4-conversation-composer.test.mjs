@@ -17665,3 +17665,139 @@ test("[UI-026] 令牌表为空且上一会话遗留面板忙态/停止在途切�
   assert.equal(fx.notices[0].message, "当前会话有操作正在处理，请稍候再试");
   fx.composer.dispose();
 });
+
+test("新用户首次新建会话发送后切权限、切实例、/goal 前缀与 202 慢创建结案均彻底清理 $new 草稿，新开会话绝不残留已发文案", async () => {
+  const [composerMod, helpersMod] = await Promise.all([
+    importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/composerController.ts"),
+    importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerModelHelpers.ts"),
+  ]);
+
+  // 1) 新用户在 $new 先输入文本落盘，再切换权限模式（如无限制 turbo）并发送：$new 持久化与 peekDraftSync 必须彻底清空
+  const fxPerm = await createSendAuxTestFixture({
+    callImpl: async reqPath => {
+      if (reqPath === "/api/action/create") {
+        return { state: "completed", result: { ok: true, threadId: "agy-new-user-1" } };
+      }
+      return { state: "completed", result: { ok: true } };
+    },
+  });
+  const baseDraft = {
+    text: "在会话实例里点击登录后，为什么没有显示对应的订阅标识？",
+    fileMentions: [],
+    skills: [],
+    inlineQuotes: [],
+    quotes: [],
+    attachments: [],
+    goalMode: false,
+    scheduledAtMs: null,
+  };
+  await fxPerm.composer.saveDraft(null, baseDraft);
+  const permUpdatedDraft = { ...baseDraft, permissionMode: "turbo", permissionBackend: "antigravity" };
+  assert.equal(helpersMod.areDraftContentsEqual(baseDraft, permUpdatedDraft), false, "切换草稿权限模式必须触发 areDraftContentsEqual 变更");
+  assert.notEqual(
+    helpersMod.buildDraftContentFingerprint(baseDraft),
+    helpersMod.buildDraftContentFingerprint(permUpdatedDraft),
+    "切换草稿权限模式必须更新持久化指纹并覆盖落盘",
+  );
+  await fxPerm.composer.saveDraft(null, permUpdatedDraft);
+  const permOut = await fxPerm.composer.submitMessage({
+    ownerKey: "main",
+    creating: true,
+    threadId: null,
+    projectId: "proj-1",
+    backend: "antigravity",
+    instanceId: "antigravity:local",
+    connected: true,
+    capabilities: { sessionPermissions: true },
+    draft: { ...permUpdatedDraft, explicitPermissionMode: "turbo" },
+  });
+  assert.equal(permOut.status, "completed");
+  assert.equal(await fxPerm.composer.loadDraft(null), null, "先打字再切无限制权限发送后 $new 必须被彻底删除");
+  assert.equal(fxPerm.composer.peekDraftSync(null).record, null, "新开会话同步快读 peekDraftSync(null) 不得残留上个会话已发文案");
+  fxPerm.composer.dispose();
+
+  // 2) 新用户在 $new 切换实例（如 codex -> antigravity）时清理原实例专属权限与 Fast 字段，发送后 $new 清空
+  const switchedPatch = helpersMod.buildNewChatInstanceSwitchDraftPatch(
+    { skills: [{ name: "s1", path: "/s1" }], goalMode: true, scheduledAtMs: 12345 },
+    { previousBackend: "codex", nextBackend: "antigravity" },
+  );
+  assert.equal(switchedPatch.permissionMode, undefined);
+  assert.equal(switchedPatch.permissionBackend, undefined);
+  assert.equal(switchedPatch.draftFastMode, undefined);
+  assert.deepEqual(switchedPatch.skills, []);
+
+  // 3) $new 手打 /goal 前缀或含未解析 Skill 芯片提交后，matchingDraft 与 purgeSubmittedDraftPersistence 必须正常清理 $new
+  const fxGoal = await createSendAuxTestFixture({
+    callImpl: async reqPath => {
+      if (reqPath === "/api/action/create") {
+        return { state: "completed", result: { ok: true, threadId: "codex-goal-1" } };
+      }
+      return { state: "completed", result: { ok: true } };
+    },
+  });
+  const rawGoalDraft = {
+    ...baseDraft,
+    text: "/goal 完成首次初始化排查",
+    skills: [{ name: "ghost", path: "", unresolved: true, _offset: 0 }],
+  };
+  await fxGoal.composer.saveDraft(null, rawGoalDraft);
+  const goalOut = await fxGoal.composer.submitMessage({
+    ownerKey: "main",
+    creating: true,
+    threadId: null,
+    projectId: "proj-1",
+    backend: "codex",
+    instanceId: "codex:local",
+    connected: true,
+    goalSupported: true,
+    capabilities: { goalComposer: true },
+    draft: { ...rawGoalDraft, skills: [] },
+  });
+  assert.equal(goalOut.status, "completed");
+  assert.equal(await fxGoal.composer.loadDraft(null), null, "/goal 前缀与未解析 Skill 过滤场景发送后必须清理 $new");
+  fxGoal.composer.dispose();
+
+  // 4) 新用户 CLI 冷启动触发 202 pending 慢创建回执：结案时先删已提交 $new 再走 onSelectCreatedThread，绝不把已发文案拷入新会话
+  const migratedToThread = [];
+  const slowCreateFx = await createSendAuxTestFixture({
+    callImpl: async reqPath => {
+      if (reqPath === "/api/action/create") {
+        return { state: "pending", result: { ok: true } };
+      }
+      if (reqPath.startsWith("/api/receipts/")) {
+        return { state: "completed", result: { ok: true, threadId: "cold-created-1" } };
+      }
+      return { state: "completed", result: { ok: true } };
+    },
+  });
+  slowCreateFx.composer.setRuntimeHooks({
+    isCreationTargetInView: () => true,
+    onSelectCreatedThread: async createdId => {
+      const leftoverNew = await slowCreateFx.composer.loadDraft("$new");
+      if (leftoverNew) {
+        migratedToThread.push({ createdId, text: leftoverNew.text });
+        await slowCreateFx.composer.saveDraft(createdId, leftoverNew);
+      }
+      await slowCreateFx.composer.deleteDraft("$new");
+    },
+  });
+  await slowCreateFx.composer.saveDraft(null, baseDraft);
+  const slowOut = await slowCreateFx.composer.submitMessage({
+    ownerKey: "main",
+    creating: true,
+    threadId: null,
+    projectId: "proj-1",
+    backend: "antigravity",
+    instanceId: "antigravity:local",
+    connected: true,
+    draft: baseDraft,
+  });
+  assert.equal(slowOut.status, "pending");
+  const settledSlow = await slowCreateFx.composer.pollPendingReceipt("main", slowOut.receiptId);
+  assert.equal(settledSlow.state, "completed");
+  assert.deepEqual(migratedToThread, [], "202 慢创建结案不得把已提交的 $new 草稿反向迁移到新建会话");
+  assert.equal(await slowCreateFx.composer.loadDraft("cold-created-1"), null, "新建转正会话自身草稿槽必须保持为空");
+  assert.equal(await slowCreateFx.composer.loadDraft(null), null, "202 慢创建结案后 $new 草稿槽必须为空");
+  assert.equal(typeof composerMod.matchingDraft, "function");
+  slowCreateFx.composer.dispose();
+});

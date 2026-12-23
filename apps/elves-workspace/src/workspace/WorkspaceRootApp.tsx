@@ -4200,6 +4200,17 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       const transitionToCreatedThread = (createdThreadId: string): Promise<unknown> => {
         const handoverBackend = sentTarget.backend ?? activeBackend;
         const handoverInstanceId = sentTarget.instanceId ?? activeInstanceId;
+        activeComposerTargetRef.current = {
+          creating: false,
+          threadId: createdThreadId,
+          authEpoch: sentTarget.authEpoch,
+          authScope: sentTarget.authScope,
+          projectId: null,
+          backend: handoverBackend,
+          instanceId: handoverInstanceId,
+        };
+        draftContextRef.current = { ...draftContextRef.current, creating: false, selectedThreadId: createdThreadId };
+        initialDraftRestoredKeyRef.current = `${authScopeKey}:${createdThreadId}`;
         setPendingCreatedThread({
           threadId: createdThreadId,
           authEpoch: sentTarget.authEpoch,
@@ -4269,6 +4280,12 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           return syncTask;
         }
       };
+      const hadPendingUnsavedDraft = draftDirtyRef.current || draftFlushTimerRef.current !== null;
+      if (draftFlushTimerRef.current !== null) {
+        clearTimeout(draftFlushTimerRef.current);
+        draftFlushTimerRef.current = null;
+      }
+      draftDirtyRef.current = false;
       const outcome = await composer.submitMessage(
         buildMainSubmitMessageInput({
           ownerKey: OWNER,
@@ -4317,6 +4334,15 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       } else {
         if (draftUpdate.action === "restore") {
           setDraft(draftUpdate.draft);
+        }
+        if (
+          hadPendingUnsavedDraft &&
+          outcome.status !== "pending" &&
+          sameAuth &&
+          isSameComposerSendTarget(sentTarget, currentTarget) &&
+          !isComposerDraftEmpty(draftRef.current)
+        ) {
+          void composer.saveDraft(sentTarget.creating ? null : sentTarget.threadId, draftRef.current).catch(() => {});
         }
         if (outcome.inlineError) setInlineErrorRevision(v => v + 1);
         if (autoSelectCreated && outcome.threadId && sameAuth) {
@@ -7969,8 +7995,12 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
             });
             if (!plan.shouldSwitch || !plan.target) return;
             const targetInstance = plan.target;
-            // 用户要求对齐 Codex App（方案 B）：新建会话共用单一草稿 `$new`，切换实例时保留正文、图片/外部文件附件、`@file` 文件提及与工作区引用，（LP-0503 按 6072e9be6 恢复）
-            if (authState.authenticated) void composer.saveDraft(null, draftRef.current).catch(() => {});
+            // 用户要求对齐 Codex App（方案 B）：新建会话共用单一草稿 `$new`，切换实例时保留正文、图片/外部文件附件、`@file` 文件提及与工作区引用，清理原实例专属权限与目标态后再落盘（LP-0503 按 6072e9be6 恢复）
+            const adaptedDraft: ComposerDraftPayload = {
+              ...draftRef.current,
+              ...buildNewChatInstanceSwitchDraftPatch(draftRef.current, { previousBackend: activeBackend, nextBackend: targetInstance.backend }),
+            };
+            draftRef.current = adaptedDraft;
             if (plan.closeOverlays) {
               workspaceStores.closeTopReactOverlay("instance-switch");
               if (typeof Event === "function") {
@@ -8007,6 +8037,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
               ...prev,
               ...buildNewChatInstanceSwitchDraftPatch(prev, { previousBackend: activeBackend, nextBackend: targetInstance.backend }),
             }));
+            if (authState.authenticated) void composer.saveDraft(null, adaptedDraft).catch(() => {});
           },
           externalWriter: threadSlice?.externalWriter === true,
           externalWriterDescription: externalOwnership.description,

@@ -19,6 +19,9 @@ export interface PersistedDraftRecord {
   readonly goalMode: boolean;
   readonly scheduledAtMs: number | null;
   readonly queueInsertBeforeIds?: readonly string[] | null;
+  readonly permissionMode?: string;
+  readonly permissionBackend?: ConversationBackend;
+  readonly draftFastMode?: boolean;
   readonly updatedAtMs: number;
 }
 
@@ -270,7 +273,18 @@ export function normalizeDraftGoalModeValue(value: unknown): DraftGoalModeValue 
 export function buildDraftContentFingerprint(
   draft: Pick<
     DraftPersistenceSaveInput,
-    "text" | "fileMentions" | "skills" | "inlineQuotes" | "quotes" | "attachments" | "goalMode" | "scheduledAtMs" | "queueInsertBeforeIds"
+    | "text"
+    | "fileMentions"
+    | "skills"
+    | "inlineQuotes"
+    | "quotes"
+    | "attachments"
+    | "goalMode"
+    | "scheduledAtMs"
+    | "queueInsertBeforeIds"
+    | "permissionMode"
+    | "permissionBackend"
+    | "draftFastMode"
   >,
 ): string {
   return JSON.stringify({
@@ -283,6 +297,9 @@ export function buildDraftContentFingerprint(
     goalMode: normalizeDraftGoalModeValue(draft.goalMode),
     scheduledAtMs: typeof draft.scheduledAtMs === "number" && draft.scheduledAtMs > 0 ? draft.scheduledAtMs : null,
     queueInsertBeforeIds: Array.isArray(draft.queueInsertBeforeIds) ? draft.queueInsertBeforeIds : null,
+    permissionMode: typeof draft.permissionMode === "string" && draft.permissionMode ? draft.permissionMode : null,
+    permissionBackend: draft.permissionBackend ?? null,
+    draftFastMode: typeof draft.draftFastMode === "boolean" ? draft.draftFastMode : null,
   });
 }
 
@@ -299,17 +316,50 @@ function stripQuoteTransientIds(quotes: readonly TopQuoteCard[] | undefined): re
 export function areDraftContentsEqual(
   a: Pick<
     DraftPersistenceSaveInput,
-    "text" | "fileMentions" | "skills" | "inlineQuotes" | "quotes" | "attachments" | "goalMode" | "scheduledAtMs" | "queueInsertBeforeIds"
+    | "text"
+    | "fileMentions"
+    | "skills"
+    | "inlineQuotes"
+    | "quotes"
+    | "attachments"
+    | "goalMode"
+    | "scheduledAtMs"
+    | "queueInsertBeforeIds"
+    | "permissionMode"
+    | "permissionBackend"
+    | "draftFastMode"
   >,
   b: Pick<
     DraftPersistenceSaveInput,
-    "text" | "fileMentions" | "skills" | "inlineQuotes" | "quotes" | "attachments" | "goalMode" | "scheduledAtMs" | "queueInsertBeforeIds"
+    | "text"
+    | "fileMentions"
+    | "skills"
+    | "inlineQuotes"
+    | "quotes"
+    | "attachments"
+    | "goalMode"
+    | "scheduledAtMs"
+    | "queueInsertBeforeIds"
+    | "permissionMode"
+    | "permissionBackend"
+    | "draftFastMode"
   >,
 ): boolean {
   const norm = (
     draft: Pick<
       DraftPersistenceSaveInput,
-      "text" | "fileMentions" | "skills" | "inlineQuotes" | "quotes" | "attachments" | "goalMode" | "scheduledAtMs" | "queueInsertBeforeIds"
+      | "text"
+      | "fileMentions"
+      | "skills"
+      | "inlineQuotes"
+      | "quotes"
+      | "attachments"
+      | "goalMode"
+      | "scheduledAtMs"
+      | "queueInsertBeforeIds"
+      | "permissionMode"
+      | "permissionBackend"
+      | "draftFastMode"
     >,
   ) =>
     JSON.stringify({
@@ -322,6 +372,9 @@ export function areDraftContentsEqual(
       goalMode: Boolean(normalizeDraftGoalModeValue(draft.goalMode)),
       scheduledAtMs: typeof draft.scheduledAtMs === "number" && draft.scheduledAtMs > 0 ? draft.scheduledAtMs : null,
       queueInsertBeforeIds: Array.isArray(draft.queueInsertBeforeIds) ? draft.queueInsertBeforeIds : null,
+      permissionMode: typeof draft.permissionMode === "string" && draft.permissionMode ? draft.permissionMode : null,
+      permissionBackend: draft.permissionBackend ?? null,
+      draftFastMode: typeof draft.draftFastMode === "boolean" ? draft.draftFastMode : null,
     });
   return norm(a) === norm(b);
 }
@@ -461,12 +514,22 @@ export function planNewChatProjectSwitch(input: {
 export function buildNewChatInstanceSwitchDraftPatch<TSkill>(
   draft: { readonly skills: readonly TSkill[]; readonly goalMode?: boolean; readonly scheduledAtMs?: number | null },
   options: { readonly previousBackend: ConversationBackend; readonly nextBackend: ConversationBackend },
-): { readonly skills: readonly TSkill[]; readonly goalMode: false; readonly scheduledAtMs: null } {
+): {
+  readonly skills: readonly TSkill[];
+  readonly goalMode: false;
+  readonly scheduledAtMs: null;
+  readonly permissionMode: undefined;
+  readonly permissionBackend: undefined;
+  readonly draftFastMode: undefined;
+} {
   const backendChanged = options.previousBackend !== options.nextBackend;
   return {
     skills: backendChanged ? [] : [...draft.skills],
     goalMode: false,
     scheduledAtMs: null,
+    permissionMode: undefined,
+    permissionBackend: undefined,
+    draftFastMode: undefined,
   };
 }
 

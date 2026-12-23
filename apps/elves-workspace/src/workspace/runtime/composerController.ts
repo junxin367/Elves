@@ -1207,19 +1207,50 @@ export function matchingDraft(
 ): boolean {
   if (!draft || !payload) return false;
   const submitted = submittedDrafts.get(payload) ?? submittedOverride ?? undefined;
-  const draftSkills = Array.isArray(draft.skills) ? draft.skills : [];
-  const validDraftSkills = draftSkills.filter(isCodexPayloadSkill);
+  const rawDraftSkills = Array.isArray(draft.skills) ? draft.skills : [];
+  const resolvedDraftSkills = rawDraftSkills.filter(s => {
+    const rec = s as { readonly unresolved?: boolean; readonly path?: unknown } | null | undefined;
+    return !rec?.unresolved && typeof rec?.path === "string" && rec.path.trim().length > 0;
+  });
   const draftFileMentions = Array.isArray(draft.fileMentions) ? draft.fileMentions : [];
   const draftInlineQuotes = Array.isArray(draft.inlineQuotes) ? draft.inlineQuotes : [];
   const draftQuotes = Array.isArray(draft.quotes) ? draft.quotes : [];
   const draftAttachments = Array.isArray(draft.attachments) ? (draft.attachments as readonly Record<string, unknown>[]) : [];
   const isGoal = payload.goalMode === true;
   const draftText = typeof draft.text === "string" ? draft.text : "";
-  const hasInlineParts = draftInlineQuotes.length > 0 || draftFileMentions.length > 0 || draftSkills.length > 0;
+  const payloadBackend: ConversationBackend =
+    payload.backend === "claude" || payload.backend === "antigravity" || payload.backend === "codex" ? payload.backend : "codex";
+  const typedGoal =
+    !draft.goalMode && isGoal
+      ? resolveTypedGoalPrefix(draftText, {
+          backend: payloadBackend,
+          backendGoalReady: true,
+          selectedSkills: [...resolvedDraftSkills, ...draftFileMentions, ...draftInlineQuotes] as readonly { readonly _offset?: number }[],
+        })
+      : null;
+  const effectiveDraftIsGoal = Boolean(draft.goalMode) || Boolean(typedGoal);
+  const effectiveDraftText = typedGoal ? draftText.slice(typedGoal.end) : draftText;
+  const effectiveDraftSkills = typedGoal
+    ? (shiftTypedGoalOffsets(resolvedDraftSkills as readonly { readonly _offset?: number }[], typedGoal.end) ?? [])
+    : resolvedDraftSkills;
+  const effectiveFileMentions = typedGoal
+    ? (shiftTypedGoalOffsets(draftFileMentions as readonly { readonly _offset?: number }[], typedGoal.end) ?? [])
+    : draftFileMentions;
+  const effectiveInlineQuotes = typedGoal
+    ? (shiftTypedGoalOffsets(draftInlineQuotes as readonly { readonly _offset?: number }[], typedGoal.end) ?? [])
+    : draftInlineQuotes;
+  const validDraftSkills = effectiveDraftSkills.filter(isCodexPayloadSkill);
+  const hasInlineParts = effectiveInlineQuotes.length > 0 || effectiveFileMentions.length > 0 || effectiveDraftSkills.length > 0;
   const serializedDraft = hasInlineParts
-    ? serializeComposerPromptParts(draftText, draftSkills, isGoal, draftFileMentions, isGoal ? [] : draftInlineQuotes)
-    : { prompt: draftText, inlineQuotesWithRanges: [] };
-  const expectedPayloadQuotes = isGoal
+    ? serializeComposerPromptParts(
+        effectiveDraftText,
+        effectiveDraftSkills,
+        effectiveDraftIsGoal,
+        effectiveFileMentions,
+        effectiveDraftIsGoal ? [] : effectiveInlineQuotes,
+      )
+    : { prompt: effectiveDraftText, inlineQuotesWithRanges: [] };
+  const expectedPayloadQuotes = effectiveDraftIsGoal
     ? []
     : [
         ...draftQuotes.filter(q => !q || typeof q !== "object" || (q as { readonly placement?: string }).placement !== "inline"),
@@ -1232,15 +1263,21 @@ export function matchingDraft(
 
   if (submitted) {
     const subSkills = Array.isArray(submitted.skills) ? submitted.skills : [];
+    const comparableSkills = subSkills.every(s => {
+      const rec = s as { readonly unresolved?: boolean; readonly path?: unknown } | null | undefined;
+      return !rec?.unresolved && typeof rec?.path === "string" && rec.path.trim().length > 0;
+    })
+      ? resolvedDraftSkills
+      : rawDraftSkills;
     const subText = typeof submitted.text === "string" ? submitted.text : "";
     const subScheduled = submitted.scheduledMessage as { readonly withdrawalId?: unknown } | undefined;
     const draftScheduled = draft.scheduledMessage as { readonly withdrawalId?: unknown } | undefined;
     const offsetsMatch =
-      JSON.stringify(draftSkills.map(s => (s as { readonly _offset?: number } | null)?._offset ?? 0)) ===
+      JSON.stringify(comparableSkills.map(s => (s as { readonly _offset?: number } | null)?._offset ?? 0)) ===
       JSON.stringify(subSkills.map(s => (s as { readonly _offset?: number } | null)?._offset ?? 0));
     if (
       draftText !== subText ||
-      !sameDraftSkills(draftSkills, subSkills) ||
+      !sameDraftSkills(comparableSkills, subSkills) ||
       !offsetsMatch ||
       !sameOrderedListJson(draftFileMentions, submitted.fileMentions) ||
       !sameOrderedListJson(draftInlineQuotes, submitted.inlineQuotes) ||
@@ -1264,7 +1301,7 @@ export function matchingDraft(
   const expectedFiles = serializeComposerFilesPayload(draftAttachments);
 
   return (
-    Boolean(draft.goalMode) === isGoal &&
+    effectiveDraftIsGoal === isGoal &&
     ((draft.scheduledAtMs as number | null | undefined) || null) === ((payload.scheduledAtMs as number | null | undefined) || null) &&
     serializedDraft.prompt === payload.prompt &&
     sameDraftSkills(validDraftSkills, Array.isArray(payload.skills) ? payload.skills : []) &&
@@ -4056,12 +4093,17 @@ class ComposerControllerRuntime {
       if (action === "create") {
         this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
         this.notifyClearSubmittedDraft(ownerKey, action, resolvedThreadId, true, pending);
+        this.cleanupRecoveryReceipt(currentScope, receiptId);
+        // 先核对并清理已提交的 $new 草稿，再执行 selectCreatedThread（仅当用户在等待期间将 $new 改写为新未发草稿时才迁移至新会话），
+        // 防止冷启动 202 慢创建结案时把刚发出的 $new 草稿反向拷入新会话或误删用户切去其他项目新写的未发草稿。
+        const storedNewDraft = pending?.draft ? await this.draftAdapter.loadDraft(currentScope, null).catch(() => null) : null;
+        if (!pending?.draft || !storedNewDraft || isMatchingSubmittedPendingDraft(storedNewDraft, pending.draft as Partial<ComposerDraftPayload>)) {
+          await this.cleanupSubmittedDraftAndSessionRecoveries(NEW_CHAT_DRAFT_KEY);
+        }
         // 按 6072e9be6 恢复（LP-0258）：慢创建回执完成时仅当当前视图仍停留或切回原新建目标才自动切入新会话；切到其他项目或会话时不误强切。
         const shouldSelect = Boolean(resolvedThreadId && this.shouldSelectCreatedThreadInView(pending));
         const selectTask = shouldSelect && resolvedThreadId ? this.runtimeHooks.onSelectCreatedThread?.(resolvedThreadId) : undefined;
         finishCreatedHandover();
-        this.cleanupRecoveryReceipt(currentScope, receiptId);
-        await this.cleanupSubmittedDraftAndSessionRecoveries(NEW_CHAT_DRAFT_KEY);
         if (shouldSelect && resolvedThreadId) {
           await this.sendSyncTracker.syncAfterAccepted({
             entry: claimedSync,
