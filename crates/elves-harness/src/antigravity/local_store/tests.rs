@@ -544,6 +544,68 @@ fn background_task_receipts_only_explain_a_verified_native_continuation() {
 }
 
 #[test]
+fn background_task_receipts_accept_native_duration_line_and_reject_invalid_duration() {
+    let cases = [
+        (
+            "Duration: 2m17s\nCommand exited with code 0.",
+            "completed",
+            Some(0),
+        ),
+        (
+            "The tool's output was truncated due to being too long. You can find the full output in a file at file:///C:/tmp/steps/3/output.txt.\n\nHere is a preview with the middle of the output truncated:\nDuration: 1h2m3.5s\nCommand exited with code 1.",
+            "failed",
+            Some(1),
+        ),
+        (
+            "Duration: 450ms\nCommand exited with code 0.",
+            "completed",
+            Some(0),
+        ),
+        (
+            "Duration: 0s\nCommand exited with code 2.",
+            "failed",
+            Some(2),
+        ),
+        (
+            "Duration: invalid\nCommand exited with code 0.",
+            "unknown",
+            None,
+        ),
+        ("Duration: 1m\nCommand exited with code 0.", "unknown", None),
+        ("Duration: \nCommand exited with code 0.", "unknown", None),
+    ];
+    for (result, expected_status, expected_code) in cases {
+        let mut rows = background_rows(&["npm run check"]);
+        rows.push(background_end(
+            4,
+            3,
+            "HIGH",
+            "finished with result:",
+            result,
+        ));
+        let parsed = parse_background_rows(&rows);
+        assert_eq!(
+            parsed.background_tasks[0]["backgroundStatus"], expected_status,
+            "{result}"
+        );
+        assert_eq!(
+            parsed.background_tasks[0]["exitCode"],
+            json!(expected_code),
+            "{result}"
+        );
+        let turns = [json!({"items": parsed.background_tasks})];
+        let records = crate::background_tasks::historical(&turns, None);
+        let view =
+            crate::background_tasks::result("local", records.into_values().collect(), None, None);
+        assert_eq!(
+            view["records"].as_array().unwrap().len(),
+            usize::from(expected_status != "unknown"),
+            "{result}"
+        );
+    }
+}
+
+#[test]
 fn history_error_records_preserve_native_fields_and_record_time() {
     let raw = " \tQuota  exceeded\r\n重置：2:40pm (America/Los_Angeles)  \n";
     let detail = "  <native-detail>\r\n保留原文\t";

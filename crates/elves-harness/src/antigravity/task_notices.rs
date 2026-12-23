@@ -60,6 +60,37 @@ impl Launch {
     }
 }
 
+fn is_native_duration(text: &str) -> bool {
+    let mut rest = text;
+    for unit in ['h', 'm'] {
+        if let Some((n, tail)) = rest.split_once(unit) {
+            // 避免把 `450ms` 误拆成分钟单位 `m`。
+            if unit == 'm' && tail.starts_with('s') {
+                continue;
+            }
+            if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            rest = tail;
+        }
+    }
+    if let Some(ms) = rest.strip_suffix("ms") {
+        return !ms.is_empty() && ms.bytes().all(|b| b.is_ascii_digit());
+    }
+    let Some(secs) = rest.strip_suffix('s') else {
+        return false;
+    };
+    match secs.split_once('.') {
+        Some((int, frac)) => {
+            !int.is_empty()
+                && !frac.is_empty()
+                && int.bytes().all(|b| b.is_ascii_digit())
+                && frac.bytes().all(|b| b.is_ascii_digit())
+        }
+        None => !secs.is_empty() && secs.bytes().all(|b| b.is_ascii_digit()),
+    }
+}
+
 fn timer_seconds(text: &str) -> Option<u64> {
     let mut rest = text;
     let mut seconds = 0u64;
@@ -240,9 +271,16 @@ fn result<'a>(
     match disposition {
         "\" was canceled with result:" => Some((step, "stopped", None, first)),
         "\" finished with result:" => {
-            // 只认原生结果开头（含官方截断预览头），不扫描 stdout 或打开日志 URL 来猜退出码。
+            // 只认原生结果开头（含官方截断预览头与可选 Duration 行），不扫描 stdout 或打开日志 URL 来猜退出码。
             if first.starts_with("The tool's output was truncated due to being too long. You can find the full output in a file at file:///") {
                 if lines.next()? != "" || lines.next()? != "Here is a preview with the middle of the output truncated:" {
+                    return None;
+                }
+                first = lines.next()?;
+            }
+            // agy 2026-12-04 起在退出码前输出 `Duration: <耗时>` 行（常规与截断回执均有）；无该行的旧转录仍保持兼容。
+            if let Some(duration) = first.strip_prefix("Duration: ") {
+                if !is_native_duration(duration) {
                     return None;
                 }
                 first = lines.next()?;

@@ -799,13 +799,13 @@ mod tests {
         let after_acp_done = cross_verify_running_shells(&scanner.open_shells, &[]);
         assert!(after_acp_done.is_empty());
 
-        // 4. SYSTEM_MESSAGE 终态回执到达后移除对应 open_shells。
+        // 4. SYSTEM_MESSAGE 终态回执（含 agy 2026-12-04+ 的 Duration 行）到达后移除对应 open_shells。
         scanner.observe_row(&json!({
             "type": "SYSTEM_MESSAGE",
             "source": "SYSTEM",
             "status": "DONE",
             "step_index": 5,
-            "content": "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-21T10:01:40Z sender=sess-1/task-4 priority=MESSAGE_PRIORITY_HIGH content=Task id \"sess-1/task-4\" finished with result:\nCommand exited with code 0.\n</SYSTEM_MESSAGE>"
+            "content": "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-21T10:01:40Z sender=sess-1/task-4 priority=MESSAGE_PRIORITY_HIGH content=Task id \"sess-1/task-4\" finished with result:\nDuration: 1m30s\nCommand exited with code 0.\n</SYSTEM_MESSAGE>"
         }));
         assert!(scanner.open_shells.is_empty());
     }
