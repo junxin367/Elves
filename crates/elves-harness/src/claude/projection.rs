@@ -1284,7 +1284,7 @@ impl<'a, 'g> AnchoredHistoryProjector<'a, 'g> {
         tools::settle_background(&mut self.turns, &self.frame["native_status"]);
         let latest = self.turns.len().checked_sub(1);
         for (index, turn) in self.turns.iter_mut().enumerate() {
-            TurnMut::new(turn).set_metrics_version(2);
+            TurnMut::new(turn).set_metrics_version(4);
             let is_latest = Some(index) == latest;
             if is_latest {
                 apply_sdk_turn_error_fallback(turn, self.frame);
@@ -2018,7 +2018,7 @@ pub(super) fn permission_request(thread: &str, id: &str, request: &Value) -> any
 }
 
 pub(super) fn project_frame(turn: &mut Value, frame: &Value) -> Vec<Value> {
-    TurnMut::new(turn).set_metrics_version(2);
+    TurnMut::new(turn).set_metrics_version(4);
     crate::session_metrics::observe_claude(turn, frame);
     if !turn["items"].is_array() {
         return vec![];

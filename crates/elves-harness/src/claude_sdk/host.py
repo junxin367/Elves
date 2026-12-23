@@ -142,26 +142,9 @@ class Host:
         self.last = {}
         self.started = {}
         self.task_started_at = {}
-        # duration_api_ms 在 Claude Code 2.1.337/2.1.341 实测为跨进程会话累计值（--resume 首轮会继承历史累计）。
-        # 临时修复方案（2026-12-21）：若启动规格传入上次 result 持久化的 initial_api_duration_ms，则用作首轮差分起点，
-        # 并标记 resumed_baseline=True；首轮消费时保留 0 <= delta <= wall 与无排队/无子代理校验，失败则发出拒绝诊断并重置基线。
-        # 若后续 CLI 变更累计口径或出现异常速度，可结合 claude.sdk.api_baseline_rejected / from_resumed_baseline 日志移除本初始基线透传。
-        argv = spec.get("argv") or []
-        initial_api = spec.get("initial_api_duration_ms")
-        valid_initial = type(initial_api) is int and 0 <= initial_api <= 9_007_199_254_740_991
-        if "--session-id" in argv and "--resume" not in argv:
-            self.api_baseline = (-1, 0)
-            self.resumed_baseline = False
-        elif valid_initial:
-            self.api_baseline = (-1, initial_api)
-            self.resumed_baseline = True
-        else:
-            self.api_baseline = None
-            self.resumed_baseline = False
-        # 生成耗时独立于 CLI 累计 API 时间；在持有原生输出的宿主记录，Harness 断线不会丢失首尾 Token。
-        self.generation_current = None
-        self.generation_open_messages = 0
-        self.generation_timings = {}
+        # 平均首字取 CLI 在每次主请求 message_start 上报告的 ttft_ms；由宿主留存，Harness 断线重连后仍能补发。
+        # 输出速度和模型耗时不经过宿主，由读取器按原生记录逐请求推算（见 claude_shared.py 的 RequestClock）。
+        self.first_tokens = {}
         self.requests = {}
         self.state = "idle"
         self.compacting = False
@@ -257,18 +240,8 @@ class Host:
 
     def observe(self, frame):
         kind, sub = frame.get("type"), frame.get("subtype")
-        self.observe_generation(frame)
-        if kind == "result":
-            baseline_receipt, timing_receipt, rejected_receipt = self.api_timing(frame)
-            if baseline_receipt:
-                self.last["api_baseline"] = baseline_receipt
-                self.forward_value(baseline_receipt)
-            if timing_receipt:
-                # 断开 Harness 不影响原生计时；重连仅补发有身份的数字，不重放 result 中的用户内容。
-                self.last["api_timing"] = timing_receipt
-                self.forward_value(timing_receipt)
-            if rejected_receipt:
-                self.forward_value(rejected_receipt)
+        if kind == "stream_event":
+            self.observe_first_token(frame)
         elif kind == "system":
             if sub == "init":
                 self.last["init"] = frame
@@ -328,116 +301,24 @@ class Host:
         elif kind == "control_cancel_request":
             self.requests.pop(frame.get("request_id"), None)
 
-    def observe_generation(self, frame):
-        if frame.get("parent_tool_use_id") is not None:
+    def observe_first_token(self, frame):
+        event, first = frame.get("event"), frame.get("ttft_ms")
+        message = event.get("message") if isinstance(event, dict) and event.get("type") == "message_start" else None
+        identity = message.get("id") if isinstance(message, dict) else None
+        # 子代理和其他会话的响应不属于主会话；旧版 CLI 不带 ttft_ms 时保持未知，不用通知到达时间估算。
+        if (frame.get("parent_tool_use_id") is not None or frame.get("session_id") not in (None, self.session)
+                or not isinstance(identity, str) or not 0 < len(identity) <= 256
+                or identity in self.first_tokens
+                or type(first) not in (int, float) or not 0 <= first <= 86_400_000):
             return
-        if frame.get("session_id") not in (None, self.session):
-            return
-        if frame.get("type") == "result":
-            self.generation_current = None
-            self.generation_open_messages = 0
-            return
-        if frame.get("type") != "stream_event":
-            return
-        event = frame.get("event") or {}
-        if not isinstance(event, dict):
-            return
-        kind = event.get("type")
-        if kind == "message_start":
-            self.generation_open_messages += 1
-            message = event.get("message")
-            identity = message.get("id") if isinstance(message, dict) else None
-            self.generation_current = {"message_id": identity, "first": None, "last": None} \
-                if self.generation_open_messages == 1 and isinstance(identity, str) \
-                    and 0 < len(identity) <= 256 and identity not in self.generation_timings else None
-            return
-        current = self.generation_current
-        if kind == "message_stop":
-            self.generation_open_messages = max(0, self.generation_open_messages - 1)
-            self.generation_current = None
-        if not current:
-            return
-        if kind == "content_block_delta":
-            delta = event.get("delta") or {}
-            if isinstance(delta, dict) and any(isinstance(delta.get(key), str) and delta[key]
-                                               for key in ("text", "thinking", "partial_json")):
-                now = time.monotonic_ns()
-                if current["first"] is None:
-                    current["first"] = now
-                current["last"] = now
-        elif kind == "message_stop":
-            if current["first"] is None or current["last"] < current["first"]:
-                return
-            # 用最后一个有效输出的时间，不能把 message_stop 到达延迟或随后执行工具的时间算入。
-            self.generation_timings[current["message_id"]] = (current["last"] - current["first"]) // 1_000_000
-            while len(self.generation_timings) > 2048:
-                self.generation_timings.pop(next(iter(self.generation_timings)))
-            receipt = {"type": "host_generation_timings", "session_id": self.session,
-                       "messages": [{"message_id": key, "duration_ms": value}
-                                    for key, value in self.generation_timings.items()]}
-            self.last["generation_timings"] = receipt
-            self.forward_value(receipt)
-
-    def api_timing(self, frame):
-        if frame.get("session_id") != self.session or frame.get("parent_tool_use_id") is not None:
-            return None, None, None
-        index, cumulative = frame.get("result_index"), frame.get("duration_api_ms")
-        def valid(value):
-            return type(value) is int and 0 <= value <= 9_007_199_254_740_991
-        if not valid(index) or not valid(cumulative):
-            self.api_baseline = None
-            self.resumed_baseline = False
-            return None, None, None
-        # 无论本轮是否允许计速，只要 duration_api_ms 合法都先更新并转发持久化基线，防止排队/报错轮导致后续重启断链。
-        baseline = {"type": "host_api_baseline", "session_id": self.session, "duration_api_ms": cumulative}
-        previous = self.api_baseline
-        if previous and index <= previous[0]:
-            return baseline, None, None
-        was_resumed = self.resumed_baseline
-        self.api_baseline = (index, cumulative)
-        self.resumed_baseline = False
-        def reject(reason):
-            if not was_resumed:
-                return baseline, None, None
-            return baseline, None, {
-                "type": "host_api_baseline_rejected",
-                "session_id": self.session,
-                "reason": reason,
-                "result_index": index,
-                "duration_api_ms": cumulative,
-                "prev_duration_api_ms": previous[1] if previous else None,
-                "duration_ms": frame.get("duration_ms") if valid(frame.get("duration_ms")) else None,
-            }
-        if frame.get("is_error") is True or frame.get("subtype", "success") != "success":
-            return reject("non_success")
-        # 进程累计值可能包含排队轮次或子代理工作；即使知道主消息 ID 也不能把这些用时全部归给主轮次。
-        agents = frame.get("subagent_stats")
-        if frame.get("queued_turn_count", 0) != 0:
-            return reject("queued_overlap")
-        if (agents is not None and (not isinstance(agents, dict)
-                or agents.get("spawned", 0) != 0 or agents.get("completed", 0) != 0)):
-            return reject("subagent")
-        if not previous or index != previous[0] + 1:
-            return reject("index_gap")
-        owner, messages = frame.get("user_message_uuid"), frame.get("begun_message_ids")
-        if (not isinstance(owner, str) or not SESSION_PATTERN.fullmatch(owner)
-                or frame.get("user_message_uuids") != [owner] or not isinstance(messages, list)
-                or not 0 < len(messages) <= 2048
-                or not all(isinstance(m, str) and 0 < len(m) <= 256 for m in messages)
-                or len(set(messages)) != len(messages)):
-            return reject("identity_mismatch")
-        delta, wall = cumulative - previous[1], frame.get("duration_ms")
-        if not valid(wall):
-            return reject("invalid_wall")
-        if delta < 0:
-            return reject("cumulative_regressed")
-        if delta > wall:
-            return reject("delta_exceeds_wall")
-        receipt = {"type": "host_api_timing", "session_id": self.session, "user_id": owner,
-                   "message_ids": messages, "duration_ms": delta}
-        if was_resumed:
-            receipt["from_resumed_baseline"] = True
-        return baseline, receipt, None
+        self.first_tokens[identity] = round(first)
+        while len(self.first_tokens) > 2048:
+            self.first_tokens.pop(next(iter(self.first_tokens)))
+        receipt = {"type": "host_first_tokens", "session_id": self.session,
+                   "messages": [{"message_id": key, "first_token_ms": value}
+                                for key, value in self.first_tokens.items()]}
+        self.last["first_tokens"] = receipt
+        self.forward_value(receipt)
 
     def has_work(self):
         tasks = {task.get("task_id") for task in (self.last.get("tasks") or {}).get("tasks") or []
@@ -496,7 +377,7 @@ class Host:
                 emit(connection, {"type": "host_hello", "pid": self.cli.pid, "state": self.state,
                                   "tasks": len(self.started), "requests": len(self.requests)})
                 # 补发仍然有效的状态；CLI 在断线期间发出的未决审批也一并重放。
-                for name in ("init", "state", "status", "tasks", "api_baseline", "api_timing", "generation_timings"):
+                for name in ("init", "state", "status", "tasks", "first_tokens"):
                     if name in self.last:
                         emit(connection, self.last[name])
                 for frame in list(self.started.values()):

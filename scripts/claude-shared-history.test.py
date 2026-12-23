@@ -2325,71 +2325,119 @@ class SdkHostConnectionTests(unittest.TestCase):
         host.observe({"type": "system", "subtype": "task_notification", "task_id": "a", "status": "completed"})
         self.assertNotIn("a", host.task_started_at)
 
-    def test_result_api_time_is_a_consecutive_process_delta_not_the_session_total(self):
+    def test_host_first_tokens_records_main_message_start_ttft_and_filters_invalid_or_foreign(self):
         host_type = self.load_host()["Host"]
-        session, user = "00000000-0000-4000-8000-000000000003", "00000000-0000-4000-8000-000000000004"
-        def result(index, cumulative, **fields):
-            return dict({"type": "result", "session_id": session, "user_message_uuid": user,
-                         "user_message_uuids": [user], "begun_message_ids": ["m"], "duration_ms": 1600,
-                         "result_index": index, "duration_api_ms": cumulative}, **fields)
+        session = "00000000-0000-4000-8000-000000000003"
         host = host_type(session, {"argv": ["claude", "--session-id", session]})
-        host.observe(result(0, 1525))
-        self.assertEqual(host.last["api_timing"]["duration_ms"], 1525)
-        host.observe(result(1, 1662, duration_ms=151))
-        self.assertEqual(host.last["api_timing"], {"type": "host_api_timing", "session_id": session,
-                         "user_id": user, "message_ids": ["m"], "duration_ms": 137})
-        self.assertIsNone(host.api_timing(result(1, 1662)))
-        self.assertIsNone(host.api_timing(result(3, 2000)))
-        self.assertIsNone(host.api_timing(result(4, 2100, user_message_uuids=[user, "queued"])))
-        self.assertIsNone(host.api_timing(result(5, 2200, user_message_uuid=42)))
-        self.assertIsNone(host.api_timing(result(6, 2190)))
-        self.assertIsNone(host.api_timing(result(7, 4000, duration_ms=5)))
-        self.assertIsNone(host.api_timing(result(8, 4100, begun_message_ids=["m","m"])))
-        self.assertIsNone(host.api_timing(result(9, 4200, subagent_stats={"spawned": 1})))
-        self.assertIsNone(host.api_timing(result(10, 4300, queued_turn_count=1)))
-        resumed = host_type(session, {"argv": ["claude", "--resume", session]})
-        self.assertIsNone(resumed.api_timing(result(0, 1500)))
-        self.assertIsNone(resumed.api_timing(result(1, 1510, session_id="other")))
-        self.assertEqual(resumed.api_timing(result(1, 1510))["duration_ms"], 10)
+        start = lambda mid, ttft, **extra: {
+            "type": "stream_event",
+            "session_id": session,
+            "ttft_ms": ttft,
+            "event": {"type": "message_start", "message": {"id": mid}},
+            **extra,
+        }
+        host.observe(start("msg-1", 405.4))
+        self.assertEqual(host.first_tokens, {"msg-1": 405})
+        self.assertEqual(
+            host.last["first_tokens"],
+            {"type": "host_first_tokens", "session_id": session,
+             "messages": [{"message_id": "msg-1", "first_token_ms": 405}]},
+        )
+        # 重复 message_id 保留首次值，不覆写。
+        host.observe(start("msg-1", 999))
+        self.assertEqual(host.first_tokens["msg-1"], 405)
+        # 第二笔请求按顺序追加。
+        host.observe(start("msg-2", 612.6))
+        self.assertEqual(
+            host.last["first_tokens"]["messages"],
+            [{"message_id": "msg-1", "first_token_ms": 405},
+             {"message_id": "msg-2", "first_token_ms": 613}],
+        )
+        # 子代理、他会话、旧版缺 ttft_ms、非法值和非 message_start 事件均忽略。
+        for bad in (
+            start("sub", 100, parent_tool_use_id="toolu_sub"),
+            start("other", 100, session_id="other"),
+            {"type": "stream_event", "session_id": session,
+             "event": {"type": "message_start", "message": {"id": "old-cli"}}},
+            start("neg", -1),
+            start("huge", 90_000_000),
+            start("bool", True),
+            {"type": "stream_event", "session_id": session, "ttft_ms": 100,
+             "event": {"type": "content_block_delta", "delta": {"text": "x"}}},
+        ):
+            host.observe(bad)
+        self.assertEqual(list(host.first_tokens.keys()), ["msg-1", "msg-2"])
 
-    def test_generation_timing_uses_response_tokens_and_excludes_stop_and_tool_delay(self):
-        host = self.load_host()["Host"]("00000000-0000-4000-8000-000000000003", {})
-        event = lambda kind, **fields: {"type": "stream_event", "event": {"type": kind, **fields}}
-        host.observe(event("message_start", message={"id": "response-one"}))
-        with patch("time.monotonic_ns", side_effect=[1_000_000_000, 1_137_000_000]):
-            host.observe(event("content_block_delta", delta={"text": "first"}))
-            host.observe(event("content_block_delta", delta={"thinking": ""}))
-            host.observe(event("content_block_delta", delta={"partial_json": "last"}))
-        with patch("time.monotonic_ns", return_value=900_000_000_000):
-            host.observe(event("message_stop"))
-        self.assertEqual(host.last["generation_timings"]["messages"],
-                         [{"message_id": "response-one", "duration_ms": 137}])
-        host.observe(event("message_start", message={"id": "response-two"}))
-        with patch("time.monotonic_ns", return_value=999_000_000_000):
-            host.observe(event("content_block_delta", delta={"text": "one chunk"}))
-        host.observe(event("message_stop"))
-        self.assertEqual(host.generation_timings, {"response-one": 137, "response-two": 0})
-        host.observe(event("message_start", message={"id": "response-one"}))
-        host.observe(event("content_block_delta", delta={"text": "replay"}))
-        host.observe(event("message_stop"))
-        self.assertEqual(host.generation_timings["response-one"], 137)
-
-    def test_generation_timing_rejects_missing_start_foreign_session_and_subagent_output(self):
-        host = self.load_host()["Host"]("00000000-0000-4000-8000-000000000003", {})
-        host.observe({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"text": "midstream"}}})
-        host.observe({"type": "stream_event", "event": {"type": "message_stop"}})
-        self.assertFalse(host.generation_timings)
-        for identity in ("overlap-a", "overlap-b"):
-            host.observe({"type": "stream_event", "event": {"type": "message_start", "message": {"id": identity}}})
-        host.observe({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"text": "ambiguous"}}})
-        for _ in range(2):
-            host.observe({"type": "stream_event", "event": {"type": "message_stop"}})
-        self.assertFalse(host.generation_timings, "交错响应没有逐片段身份时不能串算时间")
-        for fields in ({"parent_tool_use_id": "subagent"}, {"session_id": "other"}):
-            for ev in ({"type": "message_start", "message": {"id": "foreign"}},
-                       {"type": "content_block_delta", "delta": {"text": "ignored"}}, {"type": "message_stop"}):
-                host.observe({"type": "stream_event", "event": ev, **fields})
-        self.assertFalse(host.generation_timings)
+    def test_request_clock_records_start_time_across_blocks_hooks_retries_and_reset(self):
+        root = Path(__file__).resolve().parents[1]
+        shared_path = root / "crates/elves-harness/src/claude_shared.py"
+        scope = {"__name__": "claude_shared_clock_test"}
+        exec(compile(shared_path.read_text(encoding="utf-8"), str(shared_path), "exec"), scope)
+        iso = lambda ms: time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(ms // 1000)) + f".{ms % 1000:03d}Z"
+        base = 1_766_400_000_000
+        rows = [
+            {"type": "user", "uuid": "u1", "timestamp": iso(base + 1_000),
+             "message": {"role": "user", "content": "hi"}},
+            {"type": "attachment", "uuid": "a1", "timestamp": iso(base + 5_000),
+             "attachment": {"type": "environment"}},
+            {"type": "attachment", "uuid": "a2", "timestamp": iso(base + 2_000),
+             "attachment": {"type": "prompt_snapshot"}},
+            {"type": "attachment", "uuid": "a3", "timestamp": iso(base + 2_500),
+             "attachment": {"type": "hook_additional_context"}},
+            {"type": "attachment", "uuid": "a4", "timestamp": iso(base + 6_000),
+             "attachment": {"type": "deferred_tools_record"}},
+            {"type": "attachment", "uuid": "a5", "timestamp": iso(base + 500),
+             "attachment": {"type": "queued_command", "commandMode": "prompt", "content": "steer"}},
+            {"type": "assistant", "uuid": "m1a", "parentUuid": "u1", "timestamp": iso(base + 4_000),
+             "message": {"id": "msg_1", "role": "assistant", "model": "claude-opus-5-6",
+                         "content": [{"type": "thinking", "thinking": "..."}],
+                         "usage": {"input_tokens": 10, "output_tokens": 20}}},
+            {"type": "user", "uuid": "tr1", "parentUuid": "m1a", "timestamp": iso(base + 4_200),
+             "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}},
+            {"type": "assistant", "uuid": "m1b", "parentUuid": "tr1", "timestamp": iso(base + 4_500),
+             "message": {"id": "msg_1", "role": "assistant", "model": "claude-opus-5-6",
+                         "content": [{"type": "text", "text": "done"}],
+                         "usage": {"input_tokens": 10, "output_tokens": 50}}},
+            {"type": "system", "subtype": "api_error", "uuid": "e1", "timestamp": iso(base + 5_000), "retryInMs": 3_000},
+            {"type": "assistant", "uuid": "m2", "parentUuid": "m1b", "timestamp": iso(base + 10_000),
+             "message": {"id": "msg_2", "role": "assistant", "model": "claude-opus-5-6",
+                         "content": [{"type": "text", "text": "after retry"}],
+                         "usage": {"input_tokens": 10, "output_tokens": 30}}},
+            {"type": "assistant", "uuid": "syn1", "parentUuid": "m2", "timestamp": iso(base + 11_000),
+             "message": {"role": "assistant", "model": "<synthetic>", "content": [{"type": "text", "text": "err"}]}},
+            {"type": "assistant", "uuid": "noid1", "parentUuid": "syn1", "timestamp": iso(base + 13_000),
+             "message": {"role": "assistant", "model": "claude-opus-5-6",
+                         "content": [{"type": "text", "text": "no id"}],
+                         "usage": {"input_tokens": 5, "output_tokens": 10}}},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            project_dir = Path(tmp) / "projects" / "demo"
+            project_dir.mkdir(parents=True)
+            sid = "00000000-0000-4000-8000-000000000099"
+            log = project_dir / f"{sid}.jsonl"
+            log.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": tmp}, clear=False):
+                session = scope["NativeSession"]("/bin/false", sid)
+                session.read_messages()
+                by_uuid = {r["uuid"]: r for r in session.messages}
+                self.assertEqual(by_uuid["m1a"]["requestStartedAtMs"], base + 2_500)
+                self.assertEqual(by_uuid["m1b"]["requestStartedAtMs"], base + 2_500)
+                self.assertEqual(by_uuid["m2"]["requestStartedAtMs"], base + 8_000)
+                self.assertNotIn("requestStartedAtMs", by_uuid["syn1"])
+                self.assertEqual(by_uuid["noid1"]["requestStartedAtMs"], base + 11_000)
+                # 文件重写后 RequestClock 必须同步重置，不沿用旧文件更晚的 ready_at。
+                earlier = [
+                    {"type": "user", "uuid": "u-new", "timestamp": iso(base + 100),
+                     "message": {"role": "user", "content": "fresh"}},
+                    {"type": "assistant", "uuid": "m-new", "parentUuid": "u-new", "timestamp": iso(base + 900),
+                     "message": {"id": "msg_new", "role": "assistant", "model": "claude-opus-5-6",
+                                 "content": [{"type": "text", "text": "ok"}],
+                                 "usage": {"input_tokens": 1, "output_tokens": 2}}},
+                ]
+                log.write_text("\n".join(json.dumps(r) for r in earlier) + "\n", encoding="utf-8")
+                session.read_messages()
+                by_uuid2 = {r["uuid"]: r for r in session.messages}
+                self.assertEqual(by_uuid2["m-new"]["requestStartedAtMs"], base + 100)
 
     def attach_cli(self, host, command, *, ready=False):
         cli = host.cli = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)

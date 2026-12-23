@@ -8,6 +8,13 @@ fn request(id: &str, input: u64, output: u64) -> Value {
             "cache_creation_input_tokens":30}}})
 }
 
+fn request_timed(id: &str, input: u64, output: u64, started_at: u64, observed_at: u64) -> Value {
+    json!({"type":"assistant","timestampMs":observed_at,"requestStartedAtMs":started_at,
+        "message":{"id":id,"model":"native-model","usage":{
+            "input_tokens":input,"output_tokens":output,"cache_read_input_tokens":20,
+            "cache_creation_input_tokens":30}}})
+}
+
 fn turn(id: &str) -> Value {
     json!({"id":id,"turnStartedAtMs":1000,"turnCompletedAtMs":3000,
         "items":[{"type":"userMessage"}]})
@@ -64,7 +71,10 @@ fn session_fee_legacy_claude_v2_only_restores_same_native_request() {
         false,
         &Value::Null,
     );
-    let native = json!({"a":{"inputTokens":10,"outputTokens":2,"billingParts":[part]}});
+    let native = json!({"a":{
+        "inputTokens":10,"outputTokens":2,"billingParts":[part],
+        "requestStartedAtMs":1_000,"requestDurationMs":2_000
+    }});
     let mut legacy =
         json!({"_metricsVersion":2,"_metricsRequests":{"a":{"inputTokens":10,"outputTokens":2}}});
     assert!(!claude_billing_checked(&legacy));
@@ -72,12 +82,24 @@ fn session_fee_legacy_claude_v2_only_restores_same_native_request() {
     live["_metricsRequests"]["a"]["outputTokens"] = json!(3);
     restore_claude_billing(&mut live, &native);
     assert!(live["_metricsRequests"]["a"]["billingParts"].is_null());
+    assert!(live["_metricsRequests"]["a"]["requestDurationMs"].is_null());
     restore_claude_billing(&mut legacy, &native);
     assert!(claude_billing_checked(&legacy));
     assert_eq!(
         billing::parts_total(&legacy["_metricsRequests"]["a"]["billingParts"]),
         Some(12)
     );
+    assert_eq!(legacy["_metricsRequests"]["a"]["requestStartedAtMs"], 1_000);
+    assert_eq!(legacy["_metricsRequests"]["a"]["requestDurationMs"], 2_000);
+
+    // 旧 v3 已有 billingParts 但缺少 requestDurationMs，同样须触发一次补齐并在补齐后通过检查。
+    let mut v3 = json!({"_metricsVersion":3,"_metricsRequests":{"a":{
+        "inputTokens":10,"outputTokens":2,"billingParts":native["a"]["billingParts"]
+    }}});
+    assert!(!claude_billing_checked(&v3));
+    restore_claude_billing(&mut v3, &native);
+    assert!(claude_billing_checked(&v3));
+    assert_eq!(v3["_metricsRequests"]["a"]["requestDurationMs"], 2_000);
 }
 
 #[test]
@@ -176,79 +198,118 @@ fn request_speed_starts_at_first_settlement_and_weights_by_request_time() {
 }
 
 #[test]
-fn claude_speed_requires_native_result_even_after_all_visible_output_is_settled() {
+fn claude_speed_settles_per_request_during_in_progress_and_averages_first_token() {
     let mut live = json!({"id":"t1","status":"inProgress","turnStartedAtMs":1_000,
         "_nativeUserId":"u1","items":[{"type":"userMessage"}]});
-    observe_claude(&mut live, &request("req-1", 100, 400));
-    observe_claude(&mut live, &request("req-2", 100, 300));
-    observe_claude(&mut live, &request("req-3", 100, 600));
-    let mut turns = vec![live];
-    // 可见区间并不等于 API 请求耗时；未收到本轮原生结果时保持未知。
-    let partial = json!({"session_id":"s1","messages":[
-        {"message_id":"req-1","duration_ms":4_000},
-        {"message_id":"req-2","duration_ms":0}
-    ]});
-    observe_claude_generation_timings(&mut turns, &partial, "s1");
-    let mid = claude_at(&turns, Some(20_000));
-    assert!(mid["generationDurationMs"].is_null());
-    assert!(mid["tokensPerSecond"].is_null());
-
-    // 生成时间 10s 仍不能当分母；三条真实请求合计 1300 输出，整轮 API 时间 20s。
-    let done = json!({"session_id":"s1","messages":[
-        {"message_id":"req-1","duration_ms":4_000},
-        {"message_id":"req-2","duration_ms":0},
-        {"message_id":"req-3","duration_ms":6_000}
-    ]});
-    observe_claude_generation_timings(&mut turns, &done, "s1");
-    assert!(claude_at(&turns, Some(20_000))["tokensPerSecond"].is_null());
-    let receipt = json!({"session_id":"s1","user_id":"u1","message_ids":["req-1","req-2","req-3"],"duration_ms":20_000});
-    let (i, ms) = claude_api_timing_update(&turns, &receipt, "s1").unwrap();
-    turns[i]["_metricsLlmDurationMs"] = json!(ms);
-    let finished = claude_at(&turns, Some(20_000));
-    assert_eq!(finished["generationDurationMs"], 10_000);
-    assert_eq!(finished["tokensPerSecond"], 65.0);
+    // 第 1 笔请求有两个内容块：第 2 块时间戳更晚，单调拉长本笔请求耗时且不双算。
+    observe_claude(&mut live, &request_timed("req-1", 100, 200, 1_000, 3_000));
+    observe_claude(&mut live, &request_timed("req-1", 100, 400, 1_000, 5_000));
+    // 重放更早块不得缩回耗时。
+    observe_claude(&mut live, &request_timed("req-1", 100, 400, 1_000, 3_000));
+    let step1 = claude_at(&[live.clone()], Some(20_000));
+    assert_eq!(step1["requestDurationMs"], 4_000.0);
+    assert_eq!(step1["tokensPerSecond"], 100.0);
     assert_eq!(
-        finished["avgTokensPerSecond"], 65.0,
-        "单轮有效时同样输出平均速度"
+        step1["avgTokensPerSecond"], 100.0,
+        "单轮执行中首步即同时输出平均速度"
     );
-    assert_eq!(finished["avgSpeedTurns"], 1);
+    assert_eq!(step1["avgSpeedTurns"], 1);
+    assert!(step1["avgFirstTokenMs"].is_null());
+
+    // 第 2 笔请求仅耗时 1000ms 但原生 ttft_ms 略高 20ms 时，总耗时取较大值并保留首字样本。
+    observe_claude(&mut live, &request_timed("req-2", 100, 600, 10_000, 16_000));
+    let mut turns = vec![live];
+    // 他会话或仅覆盖局部请求的回执不得伪造多步平均首字。
+    let foreign = json!({"session_id":"other","messages":[
+        {"message_id":"req-1","first_token_ms":400},
+        {"message_id":"req-2","first_token_ms":600}
+    ]});
+    observe_claude_first_tokens(&mut turns, &foreign, "s1");
+    assert!(claude_at(&turns, Some(20_000))["avgFirstTokenMs"].is_null());
+    let partial = json!({"session_id":"s1","messages":[
+        {"message_id":"req-1","first_token_ms":400}
+    ]});
+    observe_claude_first_tokens(&mut turns, &partial, "s1");
+    assert!(claude_at(&turns, Some(20_000))["avgFirstTokenMs"].is_null());
+
+    let full = json!({"session_id":"s1","messages":[
+        {"message_id":"req-1","first_token_ms":400},
+        {"message_id":"req-2","first_token_ms":600},
+        {"message_id":"unrelated","first_token_ms":9999}
+    ]});
+    observe_claude_first_tokens(&mut turns, &full, "s1");
+    let settled = claude_at(&turns, Some(20_000));
+    assert_eq!(settled["requestDurationMs"], 10_000.0);
+    assert_eq!(settled["tokensPerSecond"], 100.0);
+    assert_eq!(settled["avgFirstTokenMs"], 500);
+    assert!(settled["llmDurationMs"].is_null());
+    assert!(settled["generationDurationMs"].is_null());
+
+    // 历史重读投影出新轮次时，通过 retain_claude_first_tokens 跨快照保留已记录的首字耗时。
+    let mut refreshed = vec![
+        json!({"id":"t1","status":"completed","turnStartedAtMs":1_000,
+        "_nativeUserId":"u1","items":[{"type":"userMessage"}]}),
+    ];
+    observe_claude(
+        &mut refreshed[0],
+        &request_timed("req-1", 100, 400, 1_000, 5_000),
+    );
+    observe_claude(
+        &mut refreshed[0],
+        &request_timed("req-2", 100, 600, 10_000, 16_000),
+    );
+    retain_claude_first_tokens(&mut refreshed, &turns);
+    assert_eq!(claude(&refreshed)["avgFirstTokenMs"], 500);
 }
 
 #[test]
 fn claude_session_average_speed_uses_arithmetic_mean_of_valid_active_turns() {
     let mut t1 = json!({"id":"t1","status":"completed","turnStartedAtMs":1_000,
         "_nativeUserId":"u1","items":[{"type":"userMessage"}]});
-    observe_claude(&mut t1, &request("req-1", 100, 1_000));
-    t1["_metricsLlmDurationMs"] = json!(10_000); // 100 tk/s
+    observe_claude(&mut t1, &request_timed("req-1", 100, 1_000, 1_000, 11_000)); // 100 tk/s
 
     let mut t2 = json!({"id":"t2","status":"completed","turnStartedAtMs":20_000,
         "_nativeUserId":"u2","items":[{"type":"userMessage"}]});
-    observe_claude(&mut t2, &request("req-2", 100, 50));
-    t2["_metricsLlmDurationMs"] = json!(2_500); // 20 tk/s
+    observe_claude(&mut t2, &request_timed("req-2", 100, 50, 20_000, 22_500)); // 20 tk/s
 
-    let mut zero_out = json!({"id":"t-zero","status":"completed","turnStartedAtMs":25_000,
+    // 自动续跑轮（无 userMessage）同样参与本轮展示与平均速度。
+    let mut auto_turn = json!({"id":"t-auto","status":"completed","turnStartedAtMs":23_000,
+        "_claudeAutoTurn":true,"items":[{"type":"claudeTaskNotification"}]});
+    observe_claude(
+        &mut auto_turn,
+        &request_timed("req-auto", 100, 600, 23_000, 29_000),
+    ); // 100 tk/s
+
+    let mut zero_out = json!({"id":"t-zero","status":"completed","turnStartedAtMs":29_500,
         "_nativeUserId":"uz","items":[{"type":"userMessage"}]});
-    observe_claude(&mut zero_out, &request("req-z", 100, 0));
-    zero_out["_metricsLlmDurationMs"] = json!(1_000);
+    observe_claude(
+        &mut zero_out,
+        &request_timed("req-z", 100, 0, 29_500, 30_500),
+    );
 
-    let mut failed = json!({"id":"t3","status":"failed","turnStartedAtMs":30_000,
+    let mut failed = json!({"id":"t3","status":"failed","turnStartedAtMs":31_000,
         "_nativeUserId":"u3","items":[{"type":"userMessage"}]});
-    observe_claude(&mut failed, &request("req-3", 100, 500));
-    failed["_metricsLlmDurationMs"] = json!(1_000);
+    observe_claude(
+        &mut failed,
+        &request_timed("req-3", 100, 500, 31_000, 32_000),
+    ); // 500 tk/s
 
     let mut retired = json!({"id":"t-old","status":"completed","_metricsRetired":true,
         "_nativeUserId":"u0","items":[{"type":"userMessage"}]});
-    observe_claude(&mut retired, &request("req-0", 100, 9_000));
-    retired["_metricsLlmDurationMs"] = json!(1_000);
-
-    // 算术平均 = (100 + 20) / 2 = 60 tk/s（若按加权则为 1050 / 12.5 = 84 tk/s），排除 0 输出、失败与已退役轮。
-    let metrics = claude_at(&[retired, t1, t2, zero_out, failed], None);
-    assert!(
-        metrics["tokensPerSecond"].is_null(),
-        "最新轮失败不输出本轮输出速度"
+    observe_claude(
+        &mut retired,
+        &request_timed("req-0", 100, 9_000, 100, 1_100),
     );
-    assert_eq!(metrics["avgTokensPerSecond"], 60.0);
-    assert_eq!(metrics["avgSpeedTurns"], 2);
+
+    // 算术平均 = (100 + 20 + 100) / 3；排除 0 输出、失败与已退役轮；但失败末轮仍展示已完成请求的本轮速度。
+    let metrics = claude_at(&[retired, t1, t2, auto_turn, zero_out, failed], None);
+    assert_eq!(
+        metrics["tokensPerSecond"], 500.0,
+        "停止或失败轮仍显示已完成请求的本轮速度"
+    );
+    assert_eq!(metrics["requestDurationMs"], 1_000.0);
+    assert!((metrics["avgTokensPerSecond"].as_f64().unwrap() - (220.0 / 3.0)).abs() < 1e-9);
+    assert_eq!(metrics["avgSpeedTurns"], 3);
 }
 
 #[test]
@@ -290,25 +351,17 @@ fn claude_visible_duration_and_live_wall_clock_never_supply_request_speed() {
     let mut live = json!({"id":"t1","status":"inProgress","turnStartedAtMs":1_000,
         "_nativeUserId":"u1","items":[{"type":"userMessage"}]});
     observe_claude(&mut live, &request("req-1", 100, 50));
-    // 运行中 durationMs 随墙钟推进。
+    // 运行中 durationMs 随墙钟推进；缺少 requestStartedAtMs 时绝不退回墙钟计速。
     let fallback = claude_at(&[live.clone()], Some(61_000));
     assert_eq!(fallback["durationMs"], 60_000);
     assert!(fallback["tokensPerSecond"].is_null());
 
     // R1-P1-3：已结束/中断但缺终态时间戳的旧轮次，即使传入 live_now_ms 也绝不能覆写为墙钟。
-    let mut stopped = live.clone();
+    let mut stopped = live;
     stopped["status"] = json!("interrupted");
     let stopped_metrics = claude_at(&[stopped], Some(999_000));
     assert_eq!(stopped_metrics["durationMs"], 1_000);
-
-    // 可显示 500ms 的生成耗时，但不能拿它算速度。
-    let receipt = json!({"session_id":"s1","messages":[{"message_id":"req-1","duration_ms":500}]});
-    let mut with_gen = vec![live];
-    observe_claude_generation_timings(&mut with_gen, &receipt, "s1");
-    let upgraded = claude_at(&with_gen, Some(61_000));
-    assert_eq!(upgraded["durationMs"], 60_000);
-    assert_eq!(upgraded["generationDurationMs"], 500);
-    assert!(upgraded["tokensPerSecond"].is_null());
+    assert!(stopped_metrics["tokensPerSecond"].is_null());
 }
 
 #[test]
@@ -335,36 +388,6 @@ fn codex_live_duration_requires_active_turn_and_never_invents_speed() {
     assert_eq!(side_idle["durationMs"], 2_000);
 }
 
-#[test]
-fn generation_timing_claude_requires_each_native_response_and_survives_history_refresh() {
-    let mut current = turn("web-turn");
-    current["_nativeUserId"] = json!("native-user");
-    observe_claude(&mut current, &request("request-a", 10, 1));
-    observe_claude(&mut current, &request("request-b", 20, 2));
-    let mut turns = vec![current];
-    let partial =
-        json!({"session_id":"session","messages":[{"message_id":"request-a","duration_ms":137}]});
-    observe_claude_generation_timings(&mut turns, &partial, "other");
-    assert!(claude(&turns)["generationDurationMs"].is_null());
-    observe_claude_generation_timings(&mut turns, &partial, "session");
-    assert!(claude(&turns)["generationDurationMs"].is_null());
-    let final_receipt = json!({"session_id":"session","messages":[{"message_id":"request-a","duration_ms":137},
-        {"message_id":"request-b","duration_ms":63},{"message_id":"unrelated","duration_ms":9999}]});
-    observe_claude_generation_timings(&mut turns, &final_receipt, "session");
-    assert_eq!(claude(&turns)["generationDurationMs"], 200);
-    observe_claude_generation_timings(&mut turns, &final_receipt, "session");
-    assert_eq!(claude(&turns)["generationDurationMs"], 200);
-    let mut refreshed = turns.clone();
-    refreshed[0]
-        .as_object_mut()
-        .unwrap()
-        .remove("_metricsGenerationRequests");
-    retain_claude_generation_timings(&mut refreshed, &turns);
-    assert_eq!(claude(&refreshed)["generationDurationMs"], 200);
-    observe_claude(&mut refreshed[0], &request("request-c", 1, 1));
-    assert!(claude(&refreshed)["generationDurationMs"].is_null());
-}
-
 fn event(kind: &str, at: &str, fields: Value) -> Value {
     let mut payload = fields;
     payload["type"] = json!(kind);
@@ -379,44 +402,6 @@ fn usage(total: u64, last: u64) -> Value {
             "last_token_usage":{"total_tokens":last,"input_tokens":last-20,"output_tokens":20,
                 "cached_input_tokens":(last-20)/2}}}),
     )
-}
-
-#[test]
-fn session_metrics_llm_duration_needs_the_same_session_user_and_complete_request_set() {
-    let mut turn = turn("web-id");
-    turn["_nativeUserId"] = json!("native-user");
-    observe_claude(&mut turn, &request("message-a", 10, 1));
-    observe_claude(&mut turn, &request("message-b", 20, 2));
-    let receipt = json!({"session_id":"session","user_id":"native-user","duration_ms":137,
-        "message_ids":["message-b","message-a"]});
-    let apply = |old: &[Value], receipt: &Value, session: &str, t: &Value| {
-        let mut current = vec![t.clone()];
-        retain_claude_api_timings(&mut current, old);
-        if let Some((index, ms)) = claude_api_timing_update(&current, receipt, session) {
-            current[index]["_metricsLlmDurationMs"] = json!(ms);
-        }
-        current
-    };
-    let ok = apply(&[], &receipt, "session", &turn);
-    assert_eq!(claude(&ok)["llmDurationMs"], 137);
-    assert_eq!(claude_api_timing_update(&ok, &receipt, "session"), None);
-    assert_eq!(
-        claude(&apply(&ok, &Value::Null, "session", &turn))["llmDurationMs"],
-        137
-    );
-    assert!(claude(&apply(&[], &receipt, "other", &turn))["llmDurationMs"].is_null());
-    for (key, value) in [
-        ("user_id", json!("other")),
-        ("message_ids", json!(["message-b"])),
-        ("message_ids", json!(["message-a", "message-a"])),
-        ("duration_ms", json!(-1)),
-    ] {
-        let mut bad = receipt.clone();
-        bad[key] = value;
-        assert!(claude(&apply(&[], &bad, "session", &turn))["llmDurationMs"].is_null());
-    }
-    observe_claude(&mut turn, &request("new-message", 30, 3));
-    assert!(claude(&apply(&ok, &receipt, "session", &turn))["llmDurationMs"].is_null());
 }
 
 #[test]
@@ -664,14 +649,29 @@ fn session_metrics_claude_iterations_replace_top_level_and_preserve_cache_tokens
 #[test]
 fn session_metrics_claude_new_turn_does_not_relabel_previous_turn_usage() {
     let mut previous = turn("previous");
-    observe_claude(&mut previous, &request("one", 100, 40));
-    let next = turn("next");
-    let value = claude(&[previous, next]);
+    previous["status"] = json!("completed");
+    observe_claude(&mut previous, &request_timed("one", 100, 40, 1_000, 2_000));
+    let mut next = turn("next");
+    next["status"] = json!("inProgress");
+    // 新轮尚无模型请求时回退返回上一有用量轮的完整快照（保持其原 turnId，绝不改标为 next，避免冷打开时只剩平均速度与底栏缺速）。
+    let value = claude_at(&[previous.clone(), next.clone()], Some(50_000));
     assert_eq!(value["totalTokens"], 190);
-    assert_eq!(value["turnId"], "next");
-    assert!(value["turnTokens"].is_null());
-    assert!(value["steps"].is_null());
-    assert!(value["tokensPerSecond"].is_null());
+    assert_eq!(value["turnId"], "previous");
+    assert_eq!(value["turnTokens"], 190);
+    assert_eq!(value["steps"], 1);
+    assert_eq!(value["tokensPerSecond"], 40.0);
+    assert_eq!(
+        value["durationMs"], 2_000,
+        "过渡期展示上一轮时保持其冻结终态耗时"
+    );
+
+    // 一旦新轮收到首笔请求（即便该测试请求缺计时），立刻切回 next 且绝不借用上一轮速度。
+    observe_claude(&mut next, &request("two", 50, 10));
+    let switched = claude_at(&[previous, next], Some(50_000));
+    assert_eq!(switched["turnId"], "next");
+    assert_eq!(switched["steps"], 1);
+    assert_eq!(switched["turnTokens"], 110);
+    assert!(switched["tokensPerSecond"].is_null());
 }
 
 #[test]

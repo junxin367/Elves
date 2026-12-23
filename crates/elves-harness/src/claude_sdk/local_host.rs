@@ -32,7 +32,7 @@ pub const CLAUDE_HOST_ARG: &str = "--claude-host";
 
 const MAX_LINE: usize = 64 * 1024 * 1024;
 const MAX_TASK_STARTED_ENTRIES: usize = 512;
-const MAX_GENERATION_TIMING_ENTRIES: usize = 2048;
+const MAX_FIRST_TOKEN_ENTRIES: usize = 2048;
 const MAX_STDERR_LINES: usize = 40;
 const MAX_STDERR_LINE_CHARS: usize = 2000;
 const MAX_STDERR_TAIL_BYTES: usize = 4000;
@@ -86,9 +86,6 @@ pub(crate) struct LocalHostSpec {
     /// 仅用于测试隔离锁目录；生产留空使用 Elves 本地状态目录。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lock_dir: Option<PathBuf>,
-    /// 临时修复方案（2026-12-21）：透传上次 result 持久化的 duration_api_ms 作为 --resume 首轮差分基线。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub initial_api_duration_ms: Option<u64>,
 }
 
 /// 校验会话标识格式（与 `host.py` `SESSION_PATTERN` 一致：标准小写 UUID）。
@@ -495,12 +492,6 @@ struct ClientSlot {
     cancel: Arc<Notify>,
 }
 
-struct GenerationCurrent {
-    message_id: String,
-    first: Option<Instant>,
-    last: Option<Instant>,
-}
-
 struct HostCore {
     client: Option<ClientSlot>,
     next_client_id: u64,
@@ -515,12 +506,10 @@ struct HostCore {
     started: BTreeMap<String, Value>,
     task_started_at: HashMap<String, u64>,
     task_started_order: VecDeque<String>,
-    api_baseline: Option<(i64, i64)>,
-    resumed_baseline: bool,
-    generation_current: Option<GenerationCurrent>,
-    generation_open_messages: usize,
-    generation_timings: HashMap<String, u64>,
-    generation_timings_order: VecDeque<String>,
+    // 平均首字取 CLI 在每次主请求 message_start 上报告的 ttft_ms；由宿主留存，Harness 断线重连后仍能补发。
+    // 输出速度和模型耗时不经过宿主，由读取器按原生记录逐请求推算（见 claude_local/session.rs 的 RequestClock）。
+    first_tokens: HashMap<String, u64>,
+    first_tokens_order: VecDeque<String>,
     requests: BTreeMap<String, Value>,
     state: String,
     compacting: bool,
@@ -531,22 +520,7 @@ struct HostCore {
 }
 
 impl HostCore {
-    fn new(argv: &[String], initial_api_duration_ms: Option<u64>) -> Self {
-        // duration_api_ms 在 Claude Code 2.1.337/2.1.341 实测为跨进程会话累计值（--resume 首轮会继承历史累计）。
-        // 临时修复方案（2026-12-21）：若传入上次 result 持久化的 initial_api_duration_ms，则作为首轮差分起点，
-        // 并保留 0 <= delta <= wall 与无排队/无子代理校验；失败时仅记录拒绝原因并重置基线。
-        // 若后续 CLI 更改累计口径或出现异常速度，可结合 claude.sdk.api_baseline_rejected / from_resumed_baseline 日志移除本透传。
-        let has_session_id = argv.iter().any(|item| item == "--session-id");
-        let has_resume = argv.iter().any(|item| item == "--resume");
-        let (api_baseline, resumed_baseline) = if has_session_id && !has_resume {
-            (Some((-1, 0)), false)
-        } else if let Some(initial) =
-            initial_api_duration_ms.filter(|&v| v <= 9_007_199_254_740_991)
-        {
-            (Some((-1, initial as i64)), true)
-        } else {
-            (None, false)
-        };
+    fn new() -> Self {
         Self {
             client: None,
             next_client_id: 1,
@@ -561,12 +535,8 @@ impl HostCore {
             started: BTreeMap::new(),
             task_started_at: HashMap::new(),
             task_started_order: VecDeque::new(),
-            api_baseline,
-            resumed_baseline,
-            generation_current: None,
-            generation_open_messages: 0,
-            generation_timings: HashMap::new(),
-            generation_timings_order: VecDeque::new(),
+            first_tokens: HashMap::new(),
+            first_tokens_order: VecDeque::new(),
             requests: BTreeMap::new(),
             state: "idle".to_owned(),
             compacting: false,
@@ -651,16 +621,11 @@ impl HostCore {
         }
     }
 
-    /// 观测一条 CLI 输出帧；返回需要额外发送的宿主合成帧（如 `host_api_timing` / `host_generation_timings`）
+    /// 观测一条 CLI 输出帧；返回需要额外发送的宿主合成帧（如 `host_first_tokens`）
     /// 以及本帧是否已被原地增强（`task_started` / `background_tasks_changed`）而需要重序列化转发。
     fn observe(&mut self, session: &str, frame: &mut Value) -> (Vec<Value>, bool) {
         let mut synthetic = Vec::new();
         let mut rewritten = false;
-
-        if let Some(gen_receipt) = self.observe_generation(session, frame) {
-            self.last.insert("generation_timings", gen_receipt.clone());
-            synthetic.push(gen_receipt);
-        }
 
         let kind = frame.get("type").and_then(Value::as_str).map(str::to_owned);
         let sub = frame
@@ -669,18 +634,10 @@ impl HostCore {
             .map(str::to_owned);
 
         match kind.as_deref() {
-            Some("result") => {
-                let (baseline, timing, rejected) = self.api_timing(session, frame);
-                if let Some(baseline) = baseline {
-                    self.last.insert("api_baseline", baseline.clone());
-                    synthetic.push(baseline);
-                }
-                if let Some(receipt) = timing {
-                    self.last.insert("api_timing", receipt.clone());
+            Some("stream_event") => {
+                if let Some(receipt) = self.observe_first_token(session, frame) {
+                    self.last.insert("first_tokens", receipt.clone());
                     synthetic.push(receipt);
-                }
-                if let Some(rejected) = rejected {
-                    synthetic.push(rejected);
                 }
             }
             Some("system") => match sub.as_deref() {
@@ -826,7 +783,8 @@ impl HostCore {
         (synthetic, rewritten)
     }
 
-    fn observe_generation(&mut self, session: &str, frame: &Value) -> Option<Value> {
+    fn observe_first_token(&mut self, session: &str, frame: &Value) -> Option<Value> {
+        // 子代理和其他会话的响应不属于主会话；旧版 CLI 不带 ttft_ms 时保持未知，不用通知到达时间估算。
         if frame
             .get("parent_tool_use_id")
             .is_some_and(|v| !v.is_null())
@@ -839,238 +797,49 @@ impl HostCore {
         {
             return None;
         }
-        if frame.get("type").and_then(Value::as_str) == Some("result") {
-            self.generation_current = None;
-            self.generation_open_messages = 0;
-            return None;
-        }
-        if frame.get("type").and_then(Value::as_str) != Some("stream_event") {
-            return None;
-        }
         let event = frame.get("event").and_then(Value::as_object)?;
-        let kind = event.get("type").and_then(Value::as_str)?;
-        if kind == "message_start" {
-            self.generation_open_messages += 1;
-            let identity = event
-                .get("message")
-                .and_then(|m| m.get("id"))
-                .and_then(Value::as_str);
-            self.generation_current = if self.generation_open_messages == 1 {
-                identity.and_then(|id| {
-                    let char_len = id.chars().count();
-                    if char_len > 0 && char_len <= 256 && !self.generation_timings.contains_key(id)
-                    {
-                        Some(GenerationCurrent {
-                            message_id: id.to_owned(),
-                            first: None,
-                            last: None,
-                        })
-                    } else {
-                        None
-                    }
-                })
+        if event.get("type").and_then(Value::as_str) != Some("message_start") {
+            return None;
+        }
+        let identity = event
+            .get("message")
+            .and_then(|m| m.get("id"))
+            .and_then(Value::as_str)?;
+        let char_len = identity.chars().count();
+        if char_len == 0 || char_len > 256 || self.first_tokens.contains_key(identity) {
+            return None;
+        }
+        let first = frame
+            .get("ttft_ms")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 86_400_000.0)?;
+        let rounded = first.round() as u64;
+        self.first_tokens.insert(identity.to_owned(), rounded);
+        self.first_tokens_order.push_back(identity.to_owned());
+        while self.first_tokens.len() > MAX_FIRST_TOKEN_ENTRIES {
+            if let Some(evicted) = self.first_tokens_order.pop_front() {
+                self.first_tokens.remove(&evicted);
             } else {
-                None
-            };
-            return None;
+                break;
+            }
         }
-
-        if kind == "content_block_delta" {
-            let current = self.generation_current.as_mut()?;
-            let delta = event.get("delta").and_then(Value::as_object)?;
-            let has_output = ["text", "thinking", "partial_json"].iter().any(|key| {
-                delta
-                    .get(*key)
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.is_empty())
-            });
-            if has_output {
-                let now = Instant::now();
-                if current.first.is_none() {
-                    current.first = Some(now);
-                }
-                current.last = Some(now);
-            }
-            return None;
-        }
-
-        if kind == "message_stop" {
-            self.generation_open_messages = self.generation_open_messages.saturating_sub(1);
-            let current = self.generation_current.take()?;
-            let (Some(first), Some(last)) = (current.first, current.last) else {
-                return None;
-            };
-            if last < first {
-                return None;
-            }
-            let duration_ms = last.duration_since(first).as_millis() as u64;
-            let message_id = current.message_id;
-            if self
-                .generation_timings
-                .insert(message_id.clone(), duration_ms)
-                .is_none()
-            {
-                self.generation_timings_order.push_back(message_id);
-            }
-            while self.generation_timings.len() > MAX_GENERATION_TIMING_ENTRIES {
-                if let Some(evicted) = self.generation_timings_order.pop_front() {
-                    self.generation_timings.remove(&evicted);
-                } else {
-                    break;
-                }
-            }
-            let messages: Vec<Value> = self
-                .generation_timings_order
-                .iter()
-                .filter_map(|key| {
-                    self.generation_timings.get(key).map(|&value| {
-                        json!({
-                            "message_id": key,
-                            "duration_ms": value,
-                        })
+        let messages: Vec<Value> = self
+            .first_tokens_order
+            .iter()
+            .filter_map(|key| {
+                self.first_tokens.get(key).map(|&value| {
+                    json!({
+                        "message_id": key,
+                        "first_token_ms": value,
                     })
                 })
-                .collect();
-            return Some(json!({
-                "type": "host_generation_timings",
-                "session_id": session,
-                "messages": messages,
-            }));
-        }
-
-        None
-    }
-
-    fn api_timing(
-        &mut self,
-        session: &str,
-        frame: &Value,
-    ) -> (Option<Value>, Option<Value>, Option<Value>) {
-        if frame.get("session_id").and_then(Value::as_str) != Some(session)
-            || frame
-                .get("parent_tool_use_id")
-                .is_some_and(|v| !v.is_null())
-        {
-            return (None, None, None);
-        }
-        let Some(index) = elves_core::valid_safe_int(frame.get("result_index")) else {
-            self.api_baseline = None;
-            self.resumed_baseline = false;
-            return (None, None, None);
-        };
-        let Some(cumulative) = elves_core::valid_safe_int(frame.get("duration_api_ms")) else {
-            self.api_baseline = None;
-            self.resumed_baseline = false;
-            return (None, None, None);
-        };
-        // 无论本轮是否允许计速，只要 duration_api_ms 合法都先更新并转发持久化基线，防止排队/报错轮导致后续重启断链。
-        let baseline = Some(json!({
-            "type": "host_api_baseline",
+            })
+            .collect();
+        Some(json!({
+            "type": "host_first_tokens",
             "session_id": session,
-            "duration_api_ms": cumulative,
-        }));
-        let previous = self.api_baseline;
-        if let Some((prev_index, _)) = previous
-            && index <= prev_index
-        {
-            return (baseline, None, None);
-        }
-        let was_resumed = self.resumed_baseline;
-        self.api_baseline = Some((index, cumulative));
-        self.resumed_baseline = false;
-        let reject = |reason: &str| -> (Option<Value>, Option<Value>, Option<Value>) {
-            if !was_resumed {
-                return (baseline.clone(), None, None);
-            }
-            let wall = elves_core::valid_safe_int(frame.get("duration_ms"));
-            (
-                baseline.clone(),
-                None,
-                Some(json!({
-                    "type": "host_api_baseline_rejected",
-                    "session_id": session,
-                    "reason": reason,
-                    "result_index": index,
-                    "duration_api_ms": cumulative,
-                    "prev_duration_api_ms": previous.map(|(_, prev)| prev),
-                    "duration_ms": wall,
-                })),
-            )
-        };
-        if frame["is_error"] == true || frame["subtype"].as_str().is_some_and(|s| s != "success") {
-            return reject("non_success");
-        }
-
-        let queued_nonzero = frame
-            .get("queued_turn_count")
-            .is_some_and(|v| v != &json!(0));
-        if queued_nonzero {
-            return reject("queued_overlap");
-        }
-        if let Some(agents) = frame.get("subagent_stats")
-            && !agents.is_null()
-        {
-            let Some(obj) = agents.as_object() else {
-                return reject("subagent");
-            };
-            if obj.get("spawned").is_some_and(|v| v != &json!(0))
-                || obj.get("completed").is_some_and(|v| v != &json!(0))
-            {
-                return reject("subagent");
-            }
-        }
-
-        let Some((prev_index, prev_cumulative)) = previous else {
-            return (baseline, None, None);
-        };
-        if index != prev_index + 1 {
-            return reject("index_gap");
-        }
-        let Some(owner) = frame.get("user_message_uuid").and_then(Value::as_str) else {
-            return reject("identity_mismatch");
-        };
-        if !is_valid_session_id(owner) || frame.get("user_message_uuids") != Some(&json!([owner])) {
-            return reject("identity_mismatch");
-        }
-        let Some(raw_messages) = frame.get("begun_message_ids").and_then(Value::as_array) else {
-            return reject("identity_mismatch");
-        };
-        if raw_messages.is_empty() || raw_messages.len() > 2048 {
-            return reject("identity_mismatch");
-        }
-        let mut seen = HashSet::with_capacity(raw_messages.len());
-        let mut messages = Vec::with_capacity(raw_messages.len());
-        for item in raw_messages {
-            let Some(text) = item.as_str() else {
-                return reject("identity_mismatch");
-            };
-            let char_len = text.chars().count();
-            if char_len == 0 || char_len > 256 || !seen.insert(text) {
-                return reject("identity_mismatch");
-            }
-            messages.push(text.to_owned());
-        }
-        let delta = cumulative - prev_cumulative;
-        let Some(wall) = elves_core::valid_safe_int(frame.get("duration_ms")) else {
-            return reject("invalid_wall");
-        };
-        if delta < 0 {
-            return reject("cumulative_regressed");
-        }
-        if delta > wall {
-            return reject("delta_exceeds_wall");
-        }
-        let mut receipt = json!({
-            "type": "host_api_timing",
-            "session_id": session,
-            "user_id": owner,
-            "message_ids": messages,
-            "duration_ms": delta,
-        });
-        if was_resumed {
-            receipt["from_resumed_baseline"] = json!(true);
-        }
-        (baseline, Some(receipt), None)
+            "messages": messages,
+        }))
     }
 }
 
@@ -1086,7 +855,7 @@ pub(crate) struct LocalHost {
 
 impl LocalHost {
     pub(crate) fn new(session: String, spec: LocalHostSpec, config: HostTimingConfig) -> Self {
-        let core = HostCore::new(&spec.argv, spec.initial_api_duration_ms);
+        let core = HostCore::new();
         Self {
             session,
             spec,
@@ -1319,15 +1088,7 @@ impl LocalHost {
                     "tasks": core.started.len(),
                     "requests": core.requests.len(),
                 }));
-                for name in [
-                    "init",
-                    "state",
-                    "status",
-                    "tasks",
-                    "api_baseline",
-                    "api_timing",
-                    "generation_timings",
-                ] {
+                for name in ["init", "state", "status", "tasks", "first_tokens"] {
                     if let Some(frame) = core.last.get(name) {
                         replay.push(frame.clone());
                     }
@@ -1741,7 +1502,6 @@ mod tests {
                 default_env: BTreeMap::new(),
                 pipe_name: None,
                 lock_dir: None,
-                initial_api_duration_ms: None,
             },
             HostTimingConfig::default(),
         );
@@ -1843,17 +1603,9 @@ mod tests {
     }
 
     #[test]
-    fn host_core_observes_api_timing_generation_and_task_timestamps() {
+    fn host_core_observes_first_tokens_and_task_timestamps() {
         let session = "12345678-9abc-def0-1234-56789abcdef0";
-        let owner = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
-        let mut core = HostCore::new(
-            &[
-                "claude.exe".to_owned(),
-                "--session-id".to_owned(),
-                session.to_owned(),
-            ],
-            None,
-        );
+        let mut core = HostCore::new();
 
         // task_started 注入 _elvesTaskStartedAtMs，并在 background_tasks_changed 中沿用。
         let mut started = json!({
@@ -1875,167 +1627,41 @@ mod tests {
         assert!(rewritten2);
         assert_eq!(tasks_frame["tasks"][0]["_elvesTaskStartedAtMs"], json!(ts));
 
-        // generation timing 统计顶层 stream_event。
+        // 顶层主请求 message_start 携带 ttft_ms 时发出 host_first_tokens 并缓存在 last 供重连补发。
         let mut msg_start = json!({
             "type": "stream_event",
             "session_id": session,
+            "ttft_ms": 405.6,
             "event": {"type": "message_start", "message": {"id": "msg_1"}}
         });
-        let _ = core.observe(session, &mut msg_start);
-        let mut delta = json!({
-            "type": "stream_event",
-            "session_id": session,
-            "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "hi"}}
-        });
-        let _ = core.observe(session, &mut delta);
-        let mut msg_stop = json!({
-            "type": "stream_event",
-            "session_id": session,
-            "event": {"type": "message_stop"}
-        });
-        let (gen_syn, _) = core.observe(session, &mut msg_stop);
-        assert_eq!(gen_syn.len(), 1);
-        assert_eq!(gen_syn[0]["type"], "host_generation_timings");
-        assert_eq!(gen_syn[0]["messages"][0]["message_id"], "msg_1");
+        let (syn, _) = core.observe(session, &mut msg_start);
+        assert_eq!(syn.len(), 1);
+        assert_eq!(syn[0]["type"], "host_first_tokens");
+        assert_eq!(syn[0]["session_id"], session);
+        assert_eq!(
+            syn[0]["messages"],
+            json!([{"message_id": "msg_1", "first_token_ms": 406}])
+        );
+        assert_eq!(core.last.get("first_tokens"), Some(&syn[0]));
 
-        // result 同时发出持久化基线 host_api_baseline 与差分计时 host_api_timing。
-        let mut result_frame = json!({
-            "type": "result",
-            "session_id": session,
-            "result_index": 0,
-            "duration_api_ms": 420,
-            "duration_ms": 500,
-            "queued_turn_count": 0,
-            "user_message_uuid": owner,
-            "user_message_uuids": [owner],
-            "begun_message_ids": ["msg_1"]
-        });
-        let (res_syn, _) = core.observe(session, &mut result_frame);
-        assert_eq!(res_syn.len(), 2);
-        assert_eq!(res_syn[0]["type"], "host_api_baseline");
-        assert_eq!(res_syn[0]["duration_api_ms"], 420);
-        assert_eq!(res_syn[1]["type"], "host_api_timing");
-        assert_eq!(res_syn[1]["duration_ms"], 420);
-        assert_eq!(res_syn[1]["user_id"], owner);
-        assert!(res_syn[1].get("from_resumed_baseline").is_none());
-    }
-
-    #[test]
-    fn host_core_resumed_baseline_diff_reject_and_continuity() {
-        let session = "12345678-9abc-def0-1234-56789abcdef0";
-        let owner = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
-        let resume_argv = [
-            "claude.exe".to_owned(),
-            "--resume".to_owned(),
-            session.to_owned(),
-        ];
-
-        // 1) --resume 首轮带持久化基线：2652 - 1975 = 677ms <= 1525ms，标记 from_resumed_baseline=true。
-        let mut resumed = HostCore::new(&resume_argv, Some(1975));
-        let mut r0 = json!({
-            "type": "result",
-            "session_id": session,
-            "result_index": 0,
-            "duration_api_ms": 2652,
-            "duration_ms": 1525,
-            "queued_turn_count": 0,
-            "user_message_uuid": owner,
-            "user_message_uuids": [owner],
-            "begun_message_ids": ["msg_r0"]
-        });
-        let (syn0, _) = resumed.observe(session, &mut r0);
-        assert_eq!(syn0.len(), 2);
-        assert_eq!(syn0[0]["type"], "host_api_baseline");
-        assert_eq!(syn0[0]["duration_api_ms"], 2652);
-        assert_eq!(syn0[1]["type"], "host_api_timing");
-        assert_eq!(syn0[1]["duration_ms"], 677);
-        assert_eq!(syn0[1]["from_resumed_baseline"], true);
-
-        // 2) 同进程第 2 轮不再带 from_resumed_baseline。
-        let mut r1 = json!({
-            "type": "result",
-            "session_id": session,
-            "result_index": 1,
-            "duration_api_ms": 3190,
-            "duration_ms": 550,
-            "queued_turn_count": 0,
-            "user_message_uuid": owner,
-            "user_message_uuids": [owner],
-            "begun_message_ids": ["msg_r1"]
-        });
-        let (syn1, _) = resumed.observe(session, &mut r1);
-        assert_eq!(syn1[1]["type"], "host_api_timing");
-        assert_eq!(syn1[1]["duration_ms"], 538);
-        assert!(syn1[1].get("from_resumed_baseline").is_none());
-
-        // 3) 遇到回退为从 0 累计的 CLI 版本：拒绝首轮并发出 cumulative_regressed，同时更新基线。
-        let mut regressed = HostCore::new(&resume_argv, Some(2000));
-        let mut reg_r0 = json!({
-            "type": "result",
-            "session_id": session,
-            "result_index": 0,
-            "duration_api_ms": 400,
-            "duration_ms": 500,
-            "queued_turn_count": 0,
-            "user_message_uuid": owner,
-            "user_message_uuids": [owner],
-            "begun_message_ids": ["msg_reg0"]
-        });
-        let (reg_syn, _) = regressed.observe(session, &mut reg_r0);
-        assert_eq!(reg_syn[0]["duration_api_ms"], 400);
-        assert_eq!(reg_syn[1]["type"], "host_api_baseline_rejected");
-        assert_eq!(reg_syn[1]["reason"], "cumulative_regressed");
-
-        // 4) 外部原生终端插聊导致 delta > wall：拒绝首轮并发出 delta_exceeds_wall。
-        let mut external = HostCore::new(&resume_argv, Some(1000));
-        let mut ext_r0 = json!({
-            "type": "result",
-            "session_id": session,
-            "result_index": 0,
-            "duration_api_ms": 5000,
-            "duration_ms": 600,
-            "queued_turn_count": 0,
-            "user_message_uuid": owner,
-            "user_message_uuids": [owner],
-            "begun_message_ids": ["msg_ext0"]
-        });
-        let (ext_syn, _) = external.observe(session, &mut ext_r0);
-        assert_eq!(ext_syn[0]["duration_api_ms"], 5000);
-        assert_eq!(ext_syn[1]["type"], "host_api_baseline_rejected");
-        assert_eq!(ext_syn[1]["reason"], "delta_exceeds_wall");
-
-        // 5) 首轮因排队被拒时仍推进基线不断链，下一轮正常差分。
-        let mut queued = HostCore::new(&resume_argv, Some(1000));
-        let mut q_r0 = json!({
-            "type": "result",
-            "session_id": session,
-            "result_index": 0,
-            "duration_api_ms": 1800,
-            "duration_ms": 900,
-            "queued_turn_count": 1,
-            "user_message_uuid": owner,
-            "user_message_uuids": [owner],
-            "begun_message_ids": ["msg_q0"]
-        });
-        let (q_syn0, _) = queued.observe(session, &mut q_r0);
-        assert_eq!(q_syn0[0]["duration_api_ms"], 1800);
-        assert_eq!(q_syn0[1]["type"], "host_api_baseline_rejected");
-        assert_eq!(q_syn0[1]["reason"], "queued_overlap");
-        let mut q_r1 = json!({
-            "type": "result",
-            "session_id": session,
-            "result_index": 1,
-            "duration_api_ms": 2200,
-            "duration_ms": 500,
-            "queued_turn_count": 0,
-            "user_message_uuid": owner,
-            "user_message_uuids": [owner],
-            "begun_message_ids": ["msg_q1"]
-        });
-        let (q_syn1, _) = queued.observe(session, &mut q_r1);
-        assert_eq!(q_syn1[0]["duration_api_ms"], 2200);
-        assert_eq!(q_syn1[1]["type"], "host_api_timing");
-        assert_eq!(q_syn1[1]["duration_ms"], 400);
+        // 重复 ID、子代理、其他会话、缺失/非法 ttft_ms 均忽略，不污染缓存。
+        for mut ignored in [
+            json!({"type": "stream_event", "session_id": session, "ttft_ms": 999,
+                   "event": {"type": "message_start", "message": {"id": "msg_1"}}}),
+            json!({"type": "stream_event", "session_id": session, "parent_tool_use_id": "sub", "ttft_ms": 100,
+                   "event": {"type": "message_start", "message": {"id": "msg_sub"}}}),
+            json!({"type": "stream_event", "session_id": "other", "ttft_ms": 100,
+                   "event": {"type": "message_start", "message": {"id": "msg_other"}}}),
+            json!({"type": "stream_event", "session_id": session,
+                   "event": {"type": "message_start", "message": {"id": "msg_old_cli"}}}),
+            json!({"type": "stream_event", "session_id": session, "ttft_ms": -1,
+                   "event": {"type": "message_start", "message": {"id": "msg_neg"}}}),
+        ] {
+            let (out, _) = core.observe(session, &mut ignored);
+            assert!(out.is_empty());
+        }
+        assert_eq!(core.first_tokens.len(), 1);
+        assert_eq!(core.first_tokens.get("msg_1"), Some(&406));
     }
 
     #[cfg(windows)]
@@ -2091,7 +1717,6 @@ rl.on("close", () => process.exit(0));
             default_env: BTreeMap::new(),
             pipe_name: Some(pipe_name.clone()),
             lock_dir: Some(dir.path().join("locks")),
-            initial_api_duration_ms: None,
         };
 
         // attach_only 宿主尚未启动时必须返回 host_exit(error:"none")。
@@ -2211,7 +1836,6 @@ rl.on("close", () => process.exit(0));
             default_env: BTreeMap::new(),
             pipe_name: Some(pipe_name),
             lock_dir: Some(dir.path().join("locks")),
-            initial_api_duration_ms: None,
         };
 
         let host_task = tokio::spawn(run_host_server_with_config(

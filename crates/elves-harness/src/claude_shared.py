@@ -1439,6 +1439,51 @@ def native_history_updated_at(rows):
     return latest
 
 
+class RequestClock:
+    # 用户要求（2026-12-23）Claude 在执行中、引导、自动续跑、重启、终端会话和历史会话里都有输出速度：
+    # 请求耗时与用量取自同一批原生记录，有用量就有耗时，不依赖轮末 result 汇总（引导后一份汇总对应多条输入，无法归属）。
+    # 开始时间取上一次回复、用户输入、工具结果、hook 输出、prompt_snapshot（CLI 发请求前写入）中最晚的一条；
+    # 请求失败时从重试等待结束算起。其余附件可能与回复同时写入（如 deferred_tools_record），不能当作开始时间。
+    # 已用 59 轮官方 duration_api_ms 核对，误差不超过 2%。
+    # 同步核对：crates/elves-harness/src/claude_local/session.rs（RequestClock）。
+    def __init__(self):
+        self.ready_at = 0
+        self.message_id = None
+        self.started_at = 0
+
+    def observe(self, row):
+        kind, at = row.get("type"), native_time(row.get("timestamp"))
+        if kind == "assistant":
+            message = row.get("message")
+            if row.get("isApiErrorMessage") is True or (isinstance(message, dict) and message.get("model") == "<synthetic>"):
+                self.message_id = None
+                self.ready_at = max(self.ready_at, at)
+                return 0
+            # 同一回复的多个内容块属于同一次请求；块之间插入的工具结果只影响下一次请求。
+            # 缺 message.id 时与 session_metrics::observe_claude 一致回退到 uuid，避免 None == None 漏记起点。
+            raw_id = message.get("id") if isinstance(message, dict) else None
+            identity = raw_id if isinstance(raw_id, str) and raw_id else row.get("uuid")
+            if identity != self.message_id:
+                self.message_id, self.started_at = identity, self.ready_at
+        elif kind == "attachment":
+            name = str((row.get("attachment") or {}).get("type") or "")
+            if name != "prompt_snapshot" and not name.startswith("hook_"):
+                return 0
+        elif kind == "system" and row.get("subtype") in ("api_error", "api_retry"):
+            if at <= 0:
+                return 0
+            delay = row.get("retryInMs")
+            if delay is None:
+                delay = row.get("retry_delay_ms")
+            if delay is None:
+                delay = row.get("retryDelayMs")
+            at += native_time(delay)
+        elif kind != "user":
+            return 0
+        self.ready_at = max(self.ready_at, at)
+        return self.started_at if kind == "assistant" else 0
+
+
 class NativeSession:
     def __init__(self, cli, native_id):
         self.cli = cli
@@ -1453,6 +1498,7 @@ class NativeSession:
         self.row_links = {}
         self.reply_owners = {}
         self.history = NativeHistory()
+        self.request_clock = RequestClock()
         self.retired_usage = []
         self.image_inputs = {}
         self.clients = {}
@@ -2147,6 +2193,7 @@ class NativeSession:
             self.reply_owners.clear()
             self._compact_history_model = None
             self.history = NativeHistory()
+            self.request_clock = RequestClock()
             self.scheduled_fires = {}
             self.retired_usage = []
             previous_offset = -1
@@ -2191,6 +2238,9 @@ class NativeSession:
                     continue
                 if row["uuid"] in self.seen:
                     continue
+                request_started = self.request_clock.observe(row)
+                if request_started:
+                    row["requestStartedAtMs"] = request_started
                 self.row_links[row["uuid"]] = row.get("parentUuid")
                 # 队列只认同一条输入的最终回复。沿真实父链传递归属（含不展示的附件），缺父节点不按行序猜。
                 parent = row.get("parentUuid")
@@ -2318,7 +2368,7 @@ class NativeSession:
                                        "isCompactSummary", "isVisibleInTranscriptOnly",
                                        "isApiErrorMessage", "error", "error_status", "errorStatus", "statusCode",
                                        "attempt", "max_retries", "maxRetries", "retry_delay_ms", "retryDelayMs",
-                                       "isUnmetered", "apiBlockIndex", "durationMs",
+                                       "isUnmetered", "apiBlockIndex", "durationMs", "requestStartedAtMs",
                                        "requestedModel", "effort", "filename", "remote_upload",
                                        "nativeSettingCommand", "nativeSettingOutput", "nativeControlCommand",
                                        "nativeControlOutput", "attachment", "compactMetadata", "nativeEditable", "nativeOffset",

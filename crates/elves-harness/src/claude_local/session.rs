@@ -197,6 +197,68 @@ pub(super) struct PreviewContext {
     pub basis: String,
 }
 
+/// 按原生记录的先后推算每次模型请求的开始时间。
+///
+/// 用户要求（2026-12-23）Claude 在执行中、引导、自动续跑、重启、终端会话和历史会话里都有输出速度：
+/// 请求耗时与用量取自同一批原生记录，有用量就有耗时，不依赖轮末 result 汇总（引导后一份汇总对应多条输入，无法归属）。
+/// 开始时间取上一次回复、用户输入、工具结果、hook 输出、prompt_snapshot（CLI 发请求前写入）中最晚的一条；
+/// 请求失败时从重试等待结束算起。其余附件可能与回复同时写入（如 deferred_tools_record），不能当作开始时间。
+/// 同步核对：crates/elves-harness/src/claude_shared.py（RequestClock）。
+#[derive(Default)]
+struct RequestClock {
+    ready_at: i64,
+    message_id: Option<String>,
+    started_at: i64,
+}
+
+impl RequestClock {
+    fn observe(&mut self, row: &Value) -> Option<i64> {
+        let mut at = native_time(row.get("timestamp"));
+        let kind = row["type"].as_str();
+        match kind {
+            Some("assistant") => {
+                if row["isApiErrorMessage"] == true || row["message"]["model"] == "<synthetic>" {
+                    self.message_id = None;
+                    self.ready_at = self.ready_at.max(at);
+                    return None;
+                }
+                // 同一回复的多个内容块属于同一次请求；块之间插入的工具结果只影响下一次请求。
+                // 缺 message.id 时与 session_metrics::observe_claude 一致回退到 uuid，避免 None == None 漏记起点。
+                let identity = row["message"]["id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| row["uuid"].as_str().filter(|s| !s.is_empty()));
+                if identity != self.message_id.as_deref() {
+                    self.message_id = identity.map(str::to_owned);
+                    self.started_at = self.ready_at;
+                }
+            }
+            Some("attachment") => {
+                let name = row["attachment"]["type"].as_str().unwrap_or("");
+                if name != "prompt_snapshot" && !name.starts_with("hook_") {
+                    return None;
+                }
+            }
+            Some("system")
+                if matches!(row["subtype"].as_str(), Some("api_error" | "api_retry")) =>
+            {
+                if at <= 0 {
+                    return None;
+                }
+                let delay = row
+                    .get("retryInMs")
+                    .or_else(|| row.get("retry_delay_ms"))
+                    .or_else(|| row.get("retryDelayMs"));
+                at = at.saturating_add(native_time(delay));
+            }
+            Some("user") => {}
+            _ => return None,
+        }
+        self.ready_at = self.ready_at.max(at);
+        (kind == Some("assistant") && self.started_at > 0).then_some(self.started_at)
+    }
+}
+
 pub(super) struct NativeSession {
     pub cli: String,
     pub root: PathBuf,
@@ -209,6 +271,7 @@ pub(super) struct NativeSession {
     row_links_order: VecDeque<String>,
     pub reply_owners: HashMap<String, String>,
     pub history: NativeHistory,
+    request_clock: RequestClock,
     pub retired_usage: Vec<Value>,
     pub image_inputs: HashMap<String, Vec<Value>>,
     pub clients: BTreeMap<String, String>,
@@ -287,6 +350,7 @@ impl NativeSession {
             row_links_order: VecDeque::new(),
             reply_owners: HashMap::new(),
             history: NativeHistory::default(),
+            request_clock: RequestClock::default(),
             retired_usage: Vec::new(),
             image_inputs: HashMap::new(),
             clients: BTreeMap::new(),
@@ -1911,6 +1975,7 @@ impl NativeSession {
         self.reply_owners.clear();
         self.compact_history_model = None;
         self.history = NativeHistory::default();
+        self.request_clock = RequestClock::default();
         self.scheduled_fires.clear();
         self.retired_usage.clear();
         self.native_context.clear();
@@ -2188,6 +2253,7 @@ impl NativeSession {
             "isUnmetered",
             "apiBlockIndex",
             "durationMs",
+            "requestStartedAtMs",
             "requestedModel",
             "effort",
             "filename",
@@ -2322,6 +2388,7 @@ impl NativeSession {
             .and_then(Value::as_str)
             .map(str::to_owned);
         let owner = self.track_row_link_and_owner(&uuid, parent_uuid.as_deref(), &row);
+        let request_started = self.request_clock.observe(&row);
 
         self.observe_control_record(&row);
         if row.get("type").and_then(Value::as_str) == Some("user")
@@ -2454,6 +2521,9 @@ impl NativeSession {
             Value::Bool(native_editable && !is_ctrl_cmd),
         );
         row_map.insert("nativeOffset".to_owned(), json!(position));
+        if let Some(at) = request_started {
+            row_map.insert("requestStartedAtMs".to_owned(), json!(at));
+        }
         let row = Value::Object(row_map);
         // 在 slim 裁剪丢弃顶层 content/entrypoint 前预计算完整命令输入键（覆盖新格式 system/local_command 与超长参数）。
         if let Some(cmd_key) = native_command_input_key(&row)
@@ -2690,5 +2760,85 @@ mod tests {
         assert_eq!(parse_claude_goal_notice("Goal completed"), None);
         assert_eq!(parse_claude_goal_notice("Normal system notice"), None);
         assert_eq!(parse_claude_goal_notice(""), None);
+    }
+
+    #[test]
+    fn request_clock_tracks_prompt_hooks_retries_interleaved_tools_and_fallback_uuid() {
+        let mut clock = RequestClock::default();
+        // 1) 首轮加载附件不污染起点，prompt_snapshot 与 hook_* 推进起点。
+        assert_eq!(
+            clock.observe(&json!({"type":"user","uuid":"u1","timestamp":10_000})),
+            None
+        );
+        assert_eq!(
+            clock.observe(&json!({"type":"attachment","uuid":"a1","timestamp":12_000,"attachment":{"type":"environment"}})),
+            None
+        );
+        assert_eq!(
+            clock.observe(&json!({"type":"attachment","uuid":"a2","timestamp":11_000,"attachment":{"type":"prompt_snapshot"}})),
+            None
+        );
+        assert_eq!(
+            clock.observe(&json!({"type":"attachment","uuid":"a3","timestamp":11_500,"attachment":{"type":"hook_additional_context"}})),
+            None
+        );
+        // 与回复同时写入的 deferred_tools_record 和早先入队的 queued_command 不应改写起点。
+        assert_eq!(
+            clock.observe(&json!({"type":"attachment","uuid":"a4","timestamp":14_000,"attachment":{"type":"deferred_tools_record"}})),
+            None
+        );
+        assert_eq!(
+            clock.observe(&json!({"type":"attachment","uuid":"a5","timestamp":9_000,"attachment":{"type":"queued_command"}})),
+            None
+        );
+        // 2) 同一回复的多个内容块共用起点，块间穿插的 tool_result 只影响下一次请求。
+        assert_eq!(
+            clock.observe(&json!({"type":"assistant","uuid":"m1a","timestamp":13_000,"message":{"id":"msg_1"}})),
+            Some(11_500)
+        );
+        assert_eq!(
+            clock.observe(&json!({"type":"user","uuid":"tr1","timestamp":13_200})),
+            None
+        );
+        assert_eq!(
+            clock.observe(&json!({"type":"assistant","uuid":"m1b","timestamp":13_500,"message":{"id":"msg_1"}})),
+            Some(11_500)
+        );
+        assert_eq!(
+            clock.observe(
+                &json!({"type":"assistant","uuid":"m2","timestamp":15_000,"message":{"id":"msg_2"}})
+            ),
+            Some(13_500)
+        );
+        // 3) api_error / api_retry 重试等待后，下一次请求从重试等待结束算起；缺时间戳的重试行被忽略。
+        assert_eq!(
+            clock.observe(
+                &json!({"type":"system","subtype":"api_error","uuid":"e0","retryInMs":5_000})
+            ),
+            None
+        );
+        assert_eq!(
+            clock.observe(&json!({"type":"system","subtype":"api_error","uuid":"e1","timestamp":16_000,"retryInMs":4_000})),
+            None
+        );
+        assert_eq!(
+            clock.observe(
+                &json!({"type":"assistant","uuid":"m3","timestamp":22_000,"message":{"id":"msg_3"}})
+            ),
+            Some(20_000)
+        );
+        // 4) 合成/报错助手行推进 ready_at 且不返回起点；缺 message.id 的真实助手行回退 uuid。
+        assert_eq!(
+            clock.observe(&json!({"type":"assistant","uuid":"syn1","timestamp":23_000,"message":{"model":"<synthetic>"}})),
+            None
+        );
+        assert_eq!(
+            clock.observe(&json!({"type":"assistant","uuid":"noid1","timestamp":25_000,"message":{"model":"claude-opus-5-6"}})),
+            Some(23_000)
+        );
+        assert_eq!(
+            clock.observe(&json!({"type":"assistant","uuid":"noid2","timestamp":27_000,"message":{"model":"claude-opus-5-6"}})),
+            Some(25_000)
+        );
     }
 }

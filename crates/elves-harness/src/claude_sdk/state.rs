@@ -115,10 +115,8 @@ pub(super) struct PeerState {
     message_id: String,
     preview_text: String,
     preview_user: String,
-    // 已核验请求集合的耗时回执独立于对话状态和后台任务；只经合成快照交给统计，不渲染正文。
-    api_baseline: Option<Value>,
-    api_timing: Option<Value>,
-    generation_timings: Option<Value>,
+    // 每次主请求的 CLI 原生首字耗时（ttft_ms）独立于对话状态和后台任务；只经合成快照交给统计，不渲染正文。
+    first_tokens: Option<Value>,
     /// 当前活跃轮次的瞬态 API 重试状态（来自 `system/api_retry`）；收到正文、结果或空闲时清空。
     api_retry: Option<Value>,
     /// 当前活跃轮次是否已在重试后恢复流式正文输出，防止 JSONL 旧 `api_retry` 在收到首个 token 后闪回前台。
@@ -150,9 +148,7 @@ impl PeerState {
             message_id: String::new(),
             preview_text: String::new(),
             preview_user: String::new(),
-            api_baseline: None,
-            api_timing: None,
-            generation_timings: None,
+            first_tokens: None,
             api_retry: None,
             streaming_recovered: false,
             sdk_turn_error: None,
@@ -254,21 +250,9 @@ impl PeerState {
     pub(super) fn observe_cli(&mut self, frame: &Value, now: u64) -> Observed {
         let mut seen = Observed::default();
         match frame["type"].as_str() {
-            Some("host_generation_timings") => {
-                if self.generation_timings.as_ref() != Some(frame) {
-                    self.generation_timings = Some(frame.clone());
-                    seen.dirty = true;
-                }
-            }
-            Some("host_api_baseline") => {
-                if self.api_baseline.as_ref() != Some(frame) {
-                    self.api_baseline = Some(frame.clone());
-                    seen.dirty = true;
-                }
-            }
-            Some("host_api_timing") => {
-                if self.api_timing.as_ref() != Some(frame) {
-                    self.api_timing = Some(frame.clone());
+            Some("host_first_tokens") => {
+                if self.first_tokens.as_ref() != Some(frame) {
+                    self.first_tokens = Some(frame.clone());
                     seen.dirty = true;
                 }
             }
@@ -813,14 +797,8 @@ impl PeerState {
     /// `changes` 是对端自己登记的设置变更（目前只有需要重启才生效的完全访问权限）。
     pub(super) fn compose(&self, reader: &Value, changes: &Value) -> Value {
         let mut frame = reader.clone();
-        if let Some(baseline) = &self.api_baseline {
-            frame["api_baseline"] = baseline.clone();
-        }
-        if let Some(receipt) = &self.api_timing {
-            frame["api_timing"] = receipt.clone();
-        }
-        if let Some(receipt) = &self.generation_timings {
-            frame["generation_timings"] = receipt.clone();
+        if let Some(receipt) = &self.first_tokens {
+            frame["first_tokens"] = receipt.clone();
         }
         if let Some(retry) = &self.api_retry {
             frame["sdk_api_retry"] = retry.clone();
@@ -904,16 +882,16 @@ mod tests {
     }
 
     #[test]
-    fn generation_timing_receipts_are_replayed_as_metrics_without_changing_execution() {
+    fn first_token_receipts_are_replayed_as_metrics_without_changing_execution() {
         let mut state = state();
-        let receipt = json!({"type":"host_generation_timings","session_id":"native",
-            "messages":[{"message_id":"model-response","duration_ms":137}]});
+        let receipt = json!({"type":"host_first_tokens","session_id":"native",
+            "messages":[{"message_id":"model-response","first_token_ms":405}]});
         let before = state.status();
         assert!(state.observe_cli(&receipt, 1000).dirty);
         assert!(!state.observe_cli(&receipt, 90000).dirty);
         assert_eq!(state.status(), before);
         let snapshot = state.compose(&json!({"messages":[],"native_id":"native"}), &json!({}));
-        assert_eq!(snapshot["generation_timings"], receipt);
+        assert_eq!(snapshot["first_tokens"], receipt);
         assert_eq!(snapshot["messages"], json!([]));
     }
 

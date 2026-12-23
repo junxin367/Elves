@@ -275,7 +275,6 @@ pub(super) fn observe_claude(turn: &mut Value, frame: &Value) {
         .metrics_request(id)
         .unwrap_or(&Value::Null);
     let unsuitable = unsuitable || current["apiTimingIneligible"] == true;
-    let changed_output = count(&current["outputTokens"]).is_none_or(|n| output > n);
     input = input.max(count(&current["inputTokens"]).unwrap_or(0));
     output = output.max(count(&current["outputTokens"]).unwrap_or(0));
     steps = steps.max(count(&current["steps"]).unwrap_or(0));
@@ -311,88 +310,46 @@ pub(super) fn observe_claude(turn: &mut Value, frame: &Value) {
             serde_json::from_value(current["cacheExpiry"].clone()).ok(),
         )
     });
-    ProtoTurnMut::new(turn).set_metrics_request(
-        id,
-        json!({"inputTokens":input,"outputTokens":output,
-            "cachedInputTokens":cached_input,"steps":steps,"observedAtMs":frame["timestampMs"],
-            "cacheObservedAtMs":cache_observed,"cacheModel":message["model"],"cacheExpiry":cache_expiry,
-            "billingParts":billing_parts, "apiTimingIneligible":unsuitable}),
-    );
-    if changed_output && TurnRef::new(turn).metrics_llm_duration_ms().is_some() {
-        ProtoTurnMut::new(turn).clear_metrics_llm_duration_ms();
+    // 同一回复可能拆成多个内容块：请求起点保留首次记录，结束时间单调取最晚块时间戳，
+    // 由此推出单次完整请求耗时（含首字等待、思考与流式输出，不含工具执行与重试等待）。
+    let request_started = timestamp(&current["requestStartedAtMs"])
+        .or_else(|| timestamp(&frame["requestStartedAtMs"]));
+    let observed_at = timestamp(&current["observedAtMs"])
+        .into_iter()
+        .chain(timestamp(&frame["timestampMs"]))
+        .max();
+    let request_duration_ms = request_started
+        .zip(observed_at)
+        .and_then(|(start, end)| end.checked_sub(start))
+        .filter(|&ms| ms > 0 && ms <= 86_400_000)
+        .or_else(|| count(&current["requestDurationMs"]));
+    let first_token_ms = count(&current["firstTokenMs"]).filter(|&ms| ms <= 86_400_000);
+    let mut entry = json!({
+        "inputTokens": input,
+        "outputTokens": output,
+        "cachedInputTokens": cached_input,
+        "steps": steps,
+        "observedAtMs": observed_at.map_or_else(|| frame["timestampMs"].clone(), |ms| json!(ms)),
+        "cacheObservedAtMs": cache_observed,
+        "cacheModel": message["model"],
+        "cacheExpiry": cache_expiry,
+        "billingParts": billing_parts,
+        "apiTimingIneligible": unsuitable,
+    });
+    if let Some(start) = request_started {
+        entry["requestStartedAtMs"] = json!(start);
     }
+    if let Some(duration) = request_duration_ms {
+        entry["requestDurationMs"] = json!(duration);
+    }
+    if let Some(ft) = first_token_ms {
+        entry["firstTokenMs"] = json!(ft);
+    }
+    ProtoTurnMut::new(turn).set_metrics_request(id, entry);
 }
 
-/// 只接受本会话、本条原生输入、完整助手请求集合一致的计时；重放相同回执不算更新。
-pub(super) fn claude_api_timing_update<T: std::borrow::Borrow<Value>>(
-    turns: &[T],
-    receipt: &Value,
-    native_id: &str,
-) -> Option<(usize, u64)> {
-    if receipt["session_id"].as_str()? != native_id {
-        return None;
-    }
-    let owner = receipt["user_id"].as_str()?;
-    let ms = count(&receipt["duration_ms"])?;
-    let ids = receipt["message_ids"].as_array()?;
-    if ids.is_empty() || ids.len() > billing::MAX_PARTS {
-        return None;
-    }
-    let (index, turn) = turns
-        .iter()
-        .enumerate()
-        .rev()
-        .find(|(_, t)| TurnRef::new(t.borrow()).native_user_id() == Some(owner))
-        .map(|(i, t)| (i, t.borrow()))?;
-    let turn_ref = TurnRef::new(turn);
-    let requests = turn_ref.metrics_requests().and_then(Value::as_object)?;
-    if requests.len() != ids.len() || turn_ref.metrics_llm_duration_ms() == Some(ms) {
-        return None;
-    }
-    let unique: HashSet<_> = ids.iter().filter_map(Value::as_str).collect();
-    (unique.len() == ids.len() && requests.keys().all(|id| unique.contains(id.as_str())))
-        .then_some((index, ms))
-}
-
-pub(super) fn retain_claude_api_timings<T: std::borrow::Borrow<Value>>(
-    turns: &mut [Value],
-    previous: &[T],
-) {
-    let mut saved = HashMap::new();
-    for old_item in previous {
-        let old = TurnRef::new(old_item.borrow());
-        if let (Some(ms), Some(user), Some(requests)) = (
-            old.metrics_llm_duration_ms(),
-            old.native_user_id(),
-            old.metrics_requests().and_then(Value::as_object),
-        ) {
-            saved.insert(user, (ms, requests));
-        }
-    }
-    if saved.is_empty() {
-        return;
-    }
-    for turn in turns {
-        let turn_ref = TurnRef::new(turn);
-        let (Some(user), Some(requests)) = (
-            turn_ref.native_user_id(),
-            turn_ref.metrics_requests().and_then(Value::as_object),
-        ) else {
-            continue;
-        };
-        if let Some((ms, old)) = saved.get(user)
-            && old.len() == requests.len()
-            && requests.iter().all(|(id, req)| {
-                old.get(id)
-                    .is_some_and(|prior| prior["outputTokens"] == req["outputTokens"])
-            })
-        {
-            ProtoTurnMut::new(turn).set_metrics_llm_duration_ms(*ms);
-        }
-    }
-}
-
-pub(super) fn observe_claude_generation_timings<T: crate::turn_cache::TurnMut>(
+/// 写入宿主收集的每笔主请求原生首字耗时（`ttft_ms`）；仅在存在缺失条目时触发可变借用，避免污染冷会话 rev。
+pub(super) fn observe_claude_first_tokens<T: crate::turn_cache::TurnMut>(
     turns: &mut [T],
     receipt: &Value,
     native_id: &str,
@@ -406,72 +363,78 @@ pub(super) fn observe_claude_generation_timings<T: crate::turn_cache::TurnMut>(
     else {
         return;
     };
-    let mut durations = HashMap::new();
+    let mut first_tokens = HashMap::new();
     for message in messages {
         let (Some(id), Some(ms)) = (
             message["message_id"].as_str().filter(|id| !id.is_empty()),
-            count(&message["duration_ms"]),
+            count(&message["first_token_ms"]).filter(|&ms| ms <= 86_400_000),
         ) else {
             return;
         };
-        if durations.insert(id, ms).is_some() {
+        if first_tokens.insert(id, ms).is_some() {
             return;
         }
     }
+    if first_tokens.is_empty() {
+        return;
+    }
     for turn_slot in turns {
         let slot_ref = TurnRef::new(turn_slot.as_value());
-        let missing_ids: Vec<(String, u64)> = slot_ref
-            .metrics_requests()
-            .and_then(Value::as_object)
+        let missing: Vec<(String, u64)> = slot_ref
+            .metrics_requests_map()
             .into_iter()
-            .flat_map(|requests| requests.keys())
-            .filter_map(|id| {
-                let ms = *durations.get(id.as_str())?;
-                slot_ref
-                    .metrics_generation_requests()
-                    .and_then(|m| m.get(id))
-                    .is_none_or(Value::is_null)
+            .flatten()
+            .filter_map(|(id, req)| {
+                let ms = *first_tokens.get(id.as_str())?;
+                count(&req["firstTokenMs"])
+                    .is_none()
                     .then(|| (id.clone(), ms))
             })
             .collect();
-        if missing_ids.is_empty() {
+        if missing.is_empty() {
             continue;
         }
-        let mut turn_mut = ProtoTurnMut::new(turn_slot.as_value_mut());
-        for (id, ms) in missing_ids {
-            turn_mut.insert_metrics_generation_request_if_absent(&id, ms);
+        if let Some(requests) = ProtoTurnMut::new(turn_slot.as_value_mut()).metrics_requests_mut() {
+            for (id, ms) in missing {
+                if let Some(req) = requests.get_mut(&id)
+                    && count(&req["firstTokenMs"]).is_none()
+                {
+                    req["firstTokenMs"] = json!(ms);
+                }
+            }
         }
     }
 }
 
-pub(super) fn retain_claude_generation_timings<T: std::borrow::Borrow<Value>>(
+/// 跨原生历史重读按请求 ID 保留已记录的逐请求首字耗时（同时覆盖普通轮、引导轮与自动续跑轮）。
+pub(super) fn retain_claude_first_tokens<T: std::borrow::Borrow<Value>>(
     turns: &mut [Value],
     previous: &[T],
 ) {
-    let saved: HashMap<_, _> = previous
-        .iter()
-        .filter_map(|turn_item| {
-            let turn = TurnRef::new(turn_item.borrow());
-            Some((turn.native_user_id()?, turn.metrics_generation_requests()?))
-        })
-        .collect();
+    let mut saved: HashMap<&str, u64> = HashMap::new();
+    for old_item in previous {
+        for (id, req) in TurnRef::new(old_item.borrow())
+            .metrics_requests_map()
+            .into_iter()
+            .flatten()
+        {
+            if let Some(ms) = count(&req["firstTokenMs"]).filter(|&ms| ms <= 86_400_000) {
+                saved.entry(id.as_str()).or_insert(ms);
+            }
+        }
+    }
+    if saved.is_empty() {
+        return;
+    }
     for turn in turns {
-        let turn_ref = TurnRef::new(turn);
-        let Some(old) = turn_ref.native_user_id().and_then(|user| saved.get(user)) else {
-            continue;
-        };
-        let request_ids: Vec<_> = turn_ref
-            .metrics_requests()
-            .and_then(Value::as_object)
-            .into_iter()
-            .flat_map(|requests| requests.keys().cloned())
-            .collect();
-        let timings: serde_json::Map<_, _> = request_ids
-            .into_iter()
-            .filter_map(|id| count(&old[&id]).map(|ms| (id, json!(ms))))
-            .collect();
-        if !timings.is_empty() {
-            ProtoTurnMut::new(turn).set_metrics_generation_requests(timings);
+        if let Some(requests) = ProtoTurnMut::new(turn).metrics_requests_mut() {
+            for (id, req) in requests {
+                if count(&req["firstTokenMs"]).is_none()
+                    && let Some(&ms) = saved.get(id.as_str())
+                {
+                    req["firstTokenMs"] = json!(ms);
+                }
+            }
         }
     }
 }
@@ -482,16 +445,17 @@ pub(super) fn claude(turns: &[Value]) -> Value {
 }
 
 pub(super) fn claude_billing_checked(turn: &Value) -> bool {
-    // 早期 v2 只保存 token，不能因版本号相同阻止从原生记录补齐费用。
+    // 早期 v2 只保存 token、v3 缺少逐请求原生耗时；升级到 v4 统一确保费用与请求耗时均已从原生转录补齐。
     let turn_ref = TurnRef::new(turn);
-    turn_ref.metrics_version() == Some(3)
-        || (turn_ref.metrics_version() == Some(2)
-            && turn_ref
-                .metrics_requests()
-                .and_then(Value::as_object)
-                .into_iter()
-                .flatten()
-                .all(|(_, r)| r["billingParts"].is_array()))
+    turn_ref.metrics_version() == Some(4)
+        || (matches!(turn_ref.metrics_version(), Some(2 | 3))
+            && turn_ref.metrics_requests_map().is_some_and(|requests| {
+                !requests.is_empty()
+                    && requests.values().all(|r| {
+                        r["billingParts"].is_array()
+                            && count(&r["requestDurationMs"]).is_some_and(|ms| ms > 0)
+                    })
+            }))
 }
 
 pub(super) fn restore_claude_billing(turn: &mut Value, native: &Value) {
@@ -500,10 +464,13 @@ pub(super) fn restore_claude_billing(turn: &mut Value, native: &Value) {
         return;
     };
     for (id, req) in requests {
-        if req["billingParts"].is_array() {
-            continue;
+        let orig = &native[id];
+        if !req["billingParts"].is_array() {
+            restore_claude_request_fee(req, orig);
         }
-        restore_claude_request_fee(req, &native[id]);
+        if count(&req["requestDurationMs"]).is_none() {
+            restore_claude_request_timing(req, orig);
+        }
     }
 }
 
@@ -520,49 +487,101 @@ pub(super) fn restore_claude_request_fee(req: &mut Value, orig: &Value) {
     }
 }
 
-fn claude_turn_request_totals(turn: &Value) -> Option<crate::request_metrics::RequestTotals> {
-    let turn_ref = TurnRef::new(turn);
-    if turn_ref.is_metrics_retired()
-        || matches!(
-            turn["status"].as_str(),
-            Some("failed" | "interrupted" | "cancelled")
-        )
+fn restore_claude_request_timing(req: &mut Value, orig: &Value) {
+    if req["inputTokens"] == orig["inputTokens"]
+        && req["outputTokens"] == orig["outputTokens"]
+        && let Some(duration) =
+            count(&orig["requestDurationMs"]).filter(|&ms| ms > 0 && ms <= 86_400_000)
     {
+        req["requestDurationMs"] = json!(duration);
+        if let Some(start) = timestamp(&orig["requestStartedAtMs"]) {
+            req["requestStartedAtMs"] = json!(start);
+        }
+    }
+}
+
+fn is_claude_active_turn(turn: &Value) -> bool {
+    let turn_ref = TurnRef::new(turn);
+    !turn_ref.is_metrics_retired()
+        && (turn_ref.is_claude_auto_turn()
+            || turn["items"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item["type"] == "userMessage")))
+}
+
+fn claude_turn_request_totals(
+    turn: &Value,
+) -> Option<(crate::request_metrics::RequestTotals, bool)> {
+    let turn_ref = TurnRef::new(turn);
+    if turn_ref.is_metrics_retired() {
         return None;
     }
-    let ms = turn_ref.metrics_llm_duration_ms()?;
-    let us = ms.checked_mul(1000)?;
-    let requests = turn_ref.metrics_requests().and_then(Value::as_object)?;
+    let requests = turn_ref.metrics_requests_map()?;
     if requests.is_empty() {
         return None;
     }
-    let mut output = 0_u64;
-    let mut steps = 0_u64;
+    let mut totals = crate::request_metrics::RequestTotals::default();
+    let mut has_unresolved = false;
     for r in requests.values() {
         if r["apiTimingIneligible"] == true {
+            continue;
+        }
+        let Some(req_out) = count(&r["outputTokens"]) else {
+            has_unresolved = true;
+            continue;
+        };
+        let Some(raw_ms) = count(&r["requestDurationMs"]).filter(|&ms| ms > 0 && ms <= 86_400_000)
+        else {
+            has_unresolved = true;
+            continue;
+        };
+        let req_steps = count(&r["steps"]).unwrap_or(1).max(1);
+        let first_ms = count(&r["firstTokenMs"]).filter(|&ft| ft <= 86_400_000);
+        // 单次请求的真实总耗时不可能短于其自身首字耗时；若 prompt_snapshot 落盘略晚几毫秒导致
+        // 原生时间戳差略短于 CLI 原生 ttft_ms，取较大值作为该请求完整耗时，避免丢失有效首字样本。
+        let effective_ms = first_ms.map_or(raw_ms, |ft| raw_ms.max(ft));
+        let Some(us) = effective_ms.checked_mul(1000) else {
+            has_unresolved = true;
+            continue;
+        };
+        // 仅普通单步请求支持一对一首字均值；多迭代合并请求只收到一次流式首字，不按步数折半。
+        let first_us = if req_steps == 1 {
+            first_ms.and_then(|ft| ft.checked_mul(1000))
+        } else {
+            None
+        };
+        if totals
+            .add_with_first_token(req_out, us, first_us, req_steps)
+            .is_none()
+        {
             return None;
         }
-        let req_out = count(&r["outputTokens"])?;
-        output = output.saturating_add(req_out);
-        steps = steps.saturating_add(count(&r["steps"]).unwrap_or(0));
     }
-    let mut totals = crate::request_metrics::RequestTotals::default();
-    totals.add(output, us, steps)?;
-    Some(totals)
+    (!totals.is_empty()).then_some((totals, has_unresolved))
 }
 
 pub(super) fn claude_at<T: std::borrow::Borrow<Value>>(
     turns: &[T],
     live_now_ms: Option<u64>,
 ) -> Value {
+    let has_requests = |turn: &Value| {
+        TurnRef::new(turn)
+            .metrics_requests_map()
+            .is_some_and(|requests| !requests.is_empty())
+    };
+    // 用户要求（2026-12-23）：不同场景都要有本轮速度，避免冷打开或新轮尚无首笔回复时只剩平均速度、底栏头部缺速度。
+    // 优先取最近一个已有模型请求的活跃轮次（保持其原 turnId，不改标为新轮）；全会话均无请求时才退回最新活跃轮。
     let latest = turns
         .iter()
         .rev()
         .map(std::borrow::Borrow::borrow)
-        .find(|turn| {
-            turn["items"]
-                .as_array()
-                .is_some_and(|items| items.iter().any(|item| item["type"] == "userMessage"))
+        .find(|turn| is_claude_active_turn(turn) && has_requests(turn))
+        .or_else(|| {
+            turns
+                .iter()
+                .rev()
+                .map(std::borrow::Borrow::borrow)
+                .find(|turn| is_claude_active_turn(turn))
         });
     let mut by_id: HashMap<&str, (u64, u64)> = HashMap::new();
     let mut by_id_parts: HashMap<&str, Value> = HashMap::new();
@@ -697,45 +716,34 @@ pub(super) fn claude_at<T: std::borrow::Borrow<Value>>(
     if let Some(ms) = live_duration {
         metrics["durationMs"] = json!(ms);
     }
+    // 按同一批原生记录逐请求结算输出速度、模型耗时与逐请求平均首字：
+    // 与 Codex / Antigravity 统一口径，停止或失败轮次仍展示已完成请求的本轮速度，但下方平均速度予以排除。
     if let Some(turn) = latest
-        && let Some(ms) = TurnRef::new(turn).metrics_llm_duration_ms()
+        && let Some((totals, _)) = claude_turn_request_totals(turn)
     {
-        metrics["llmDurationMs"] = json!(ms);
-        // 宿主已按同一 CLI 进程的连续结果差分，并核对本轮全部消息身份。不能拆成逐请求速度。
-        if let Some(totals) = claude_turn_request_totals(turn) {
-            totals.apply(&mut metrics);
-        }
+        totals.apply(&mut metrics);
     }
     // 用户要求（2026-12-10）：按有效分支内各轮输出速度的算术平均值汇总会话平均速度（单轮有效时同样输出）。
+    let latest_ptr = latest.map(std::ptr::from_ref);
     let mut session_speed = crate::request_metrics::SessionSpeedAverage::default();
     for turn in turns {
         let turn = turn.borrow();
-        if TurnRef::new(turn).is_metrics_retired()
-            || !turn["items"]
-                .as_array()
-                .is_some_and(|items| items.iter().any(|item| item["type"] == "userMessage"))
+        if !is_claude_active_turn(turn)
+            || matches!(
+                turn["status"].as_str(),
+                Some("failed" | "interrupted" | "cancelled")
+            )
         {
             continue;
         }
-        if let Some(totals) = claude_turn_request_totals(turn) {
+        let is_current = latest_ptr == Some(std::ptr::from_ref(turn));
+        if let Some((totals, has_unresolved)) = claude_turn_request_totals(turn)
+            && (is_current || !has_unresolved)
+        {
             session_speed.add_turn(totals);
         }
     }
     session_speed.apply(&mut metrics);
-    // 用户要求汇总本轮各次模型生成区间；缺任一次首尾输出证据就隐藏，不用旧 API 总耗时替代。
-    if let Some(turn) = latest
-        && let Some(requests) = TurnRef::new(turn)
-            .metrics_requests()
-            .and_then(Value::as_object)
-            .filter(|requests| !requests.is_empty())
-    {
-        if let Some(ms) = requests.keys().try_fold(0_u64, |sum, id| {
-            sum.checked_add(count(TurnRef::new(turn).metrics_generation_request(id)?)?)
-                .filter(|n| *n <= SAFE_INTEGER)
-        }) {
-            metrics["generationDurationMs"] = json!(ms);
-        }
-    }
     if let Some((at, expiry, model)) = latest_cache {
         add_native_cache_expiry(&mut metrics, Some(at), model, expiry);
     }

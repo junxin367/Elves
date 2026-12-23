@@ -104,8 +104,7 @@ impl Claude {
                 scripts,
             })
         };
-        let (writer, reader) =
-            sdk::connect_with_baseline(backend, &c.native_id, c.resumed, c.last_duration_api_ms);
+        let (writer, reader) = sdk::connect(backend, &c.native_id, c.resumed);
         // 重启前仍在执行（或有后台任务）的会话：接回 WSL 内继续运行的宿主；空闲会话不启动 CLI。
         let attach = c.resumed
             && (c.active()
@@ -754,7 +753,6 @@ impl Claude {
             native_history_head: String::new(),
             spent_requests: BTreeMap::new(),
             compaction_model_restore: None,
-            last_duration_api_ms: None,
             last_turn_outcome: Value::Null,
         };
         // 模型与 Skill 目录共用原生初始化方式；探测不恢复已有会话，不发送模型消息。
@@ -1405,44 +1403,22 @@ impl Claude {
                 c.queued_messages = accepted;
                 c.resumed = true;
                 restore_shared_images(&c.turns, &mut projected);
-                // 临时修复方案（2026-12-21）：无论本轮是否产出速度，只要 result 含合法 duration_api_ms 即持久化最新累计基线防断链。
-                if frame["api_baseline"]["session_id"].as_str() == Some(native_id)
-                    && let Some(ms) = frame["api_baseline"]["duration_api_ms"].as_u64()
-                    && c.last_duration_api_ms != Some(ms)
-                {
-                    c.last_duration_api_ms = Some(ms);
-                }
-                // 计时独立于正文：两份同源投影在比较前补同一数字，单独的耗时回执不刷新正文、侧栏和未读。
-                let receipt = &frame["api_timing"];
-                if let Some((index, ms)) =
-                    crate::session_metrics::claude_api_timing_update(&c.turns, receipt, native_id)
-                {
-                    ProtoTurnMut::new(&mut c.turns[index]).set_metrics_llm_duration_ms(ms);
-                    if receipt["from_resumed_baseline"] == true {
-                        super::diagnose_event(
-                            "claude.sdk.api_timing_resumed",
-                            json!({
-                                "native_id": native_id.chars().take(8).collect::<String>(),
-                                "durationMs": ms,
-                            }),
-                        );
-                    }
-                }
-                crate::session_metrics::retain_claude_api_timings(&mut projected, &c.turns);
-                if let Some((index, ms)) = crate::session_metrics::claude_api_timing_update(&projected, receipt, native_id) {
-                    ProtoTurnMut::new(&mut projected[index]).set_metrics_llm_duration_ms(ms);
-                }
-                let generation_receipt = &frame["generation_timings"];
-                // 仅当正文已成功加载且非空时才可变更新生成耗时，避免冷会话遇瞬时读锁错误时在无回滚的 change_lazy 中盲目触发写盘污染 rev。
+                // 首字耗时独立于正文：两份同源投影在比较前补同一数字，单独的首字回执不刷新正文、侧栏和未读。
+                let first_tokens_receipt = &frame["first_tokens"];
+                // 仅当正文已成功加载且非空时才可变更新首字耗时，避免冷会话遇瞬时读锁错误时在无回滚的 change_lazy 中盲目触发写盘污染 rev。
                 if c.turns.loaded_arc().is_some_and(|slice| !slice.is_empty()) {
-                    crate::session_metrics::observe_claude_generation_timings(
+                    crate::session_metrics::observe_claude_first_tokens(
                         c.turns.tracked_arcs_mut(),
-                        generation_receipt,
+                        first_tokens_receipt,
                         native_id,
                     );
                 }
-                crate::session_metrics::retain_claude_generation_timings(&mut projected, &c.turns);
-                crate::session_metrics::observe_claude_generation_timings(&mut projected, generation_receipt, native_id);
+                crate::session_metrics::retain_claude_first_tokens(&mut projected, &c.turns);
+                crate::session_metrics::observe_claude_first_tokens(
+                    &mut projected,
+                    first_tokens_receipt,
+                    native_id,
+                );
                 tools::retain_command_receipts(&c.turns, &mut projected);
                 let reverted = frame.get("history_head").is_some()
                     && c.turns.iter().any(|old| {

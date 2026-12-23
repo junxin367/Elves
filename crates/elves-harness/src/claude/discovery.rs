@@ -361,7 +361,6 @@ impl Claude {
                 native_history_head: String::new(),
                 spent_requests: BTreeMap::new(),
                 compaction_model_restore: None,
-                last_duration_api_ms: None,
                 last_turn_outcome: Value::Null,
             };
             saved.conversations.insert(c.id.clone(), c);
@@ -1182,24 +1181,29 @@ impl Claude {
         }
         let last_index = c.turns.len().saturating_sub(1);
         for (idx, turn_arc) in c.turns.untracked_arcs_mut().iter_mut().enumerate() {
-            // 已确认过费用来源的轮次直接跳过，避免滞后磁盘快照覆写实时统计或触发无谓单轮 COW。
+            // 已确认过费用来源与逐请求耗时的轮次直接跳过，避免滞后磁盘快照覆写实时统计或触发无谓单轮 COW。
             if crate::session_metrics::claude_billing_checked(turn_arc) {
                 continue;
             }
             let turn = Arc::make_mut(turn_arc);
             if let Some(requests) = turn["id"].as_str().and_then(|id| by_id.get(id)) {
-                if TurnRef::new(turn).metrics_version() == Some(2) {
-                    // 旧 v2 的原生用量仍有效；仅按同一请求身份和用量补费用，不覆盖并发实时数据。
+                if matches!(TurnRef::new(turn).metrics_version(), Some(2 | 3)) {
+                    // 旧 v2/v3 的原生用量仍有效；仅按同一请求身份和用量补齐费用与原生请求耗时，不覆盖并发实时数据。
                     crate::session_metrics::restore_claude_billing(turn, requests);
                 } else {
+                    let prev = turn.clone();
                     TurnMut::new(turn).set_metrics_requests(requests.clone());
+                    crate::session_metrics::retain_claude_first_tokens(
+                        std::slice::from_mut(turn),
+                        &[prev],
+                    );
                 }
                 if !matches!(
                     turn["status"].as_str(),
                     Some("inProgress" | "pending" | "unknown")
                 ) || crate::session_metrics::claude_billing_checked(turn)
                 {
-                    TurnMut::new(turn).set_metrics_version(3);
+                    TurnMut::new(turn).set_metrics_version(4);
                 }
             } else {
                 // 仅对执行中/待定轮次（或缺少状态的末轮）保持未封顶等待日志落盘；
@@ -1209,7 +1213,7 @@ impl Claude {
                     Some("inProgress" | "pending" | "unknown")
                 ) || (idx == last_index && turn["status"].is_null());
                 if !still_pending {
-                    TurnMut::new(turn).set_metrics_version(3);
+                    TurnMut::new(turn).set_metrics_version(4);
                 }
             }
         }
