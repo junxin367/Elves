@@ -5,6 +5,7 @@ import path from "node:path";
 import vm from "node:vm";
 import test from "node:test";
 import { REPO_ROOT, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
+import { loadUiStylesheet } from "./harness-css-helper.mjs";
 
 const READER_DIR = path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader");
 const { createReaderStore } = await importWorkspaceModule("apps/elves-workspace/src/workspace/reader/readerStore.ts");
@@ -382,11 +383,11 @@ test("TAB-SEARCH-06：D1 无框融合样式与焦点/Esc 隔离守卫（Esc 先�
   assert.doesNotMatch(morphBarSrc, /(?:window|document)\.addEventListener\("keydown"/);
   assert.match(morphBarSrc, /data-tab-search-variant="d1"/);
 
-  // 3. CSS 规范校验：包含 D1 语义细线、高亮伪元素与 prefers-reduced-motion，且零 !important
-  const cssSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/styles/workspace-app.css"), "utf8");
-  assert.match(cssSrc, /\.elves-tab-search-d1\b/);
-  assert.match(cssSrc, /\.elves-tab-search-morph-host\b/);
-  assert.match(cssSrc, /::highlight\(elves-reader-find-hit\)/);
-  assert.match(cssSrc, /::highlight\(elves-reader-find-active\)/);
-  assert.doesNotMatch(cssSrc, /!important/);
+  // 3. CSS 规范校验：通过 harness-css-helper 解析工作区样式表，确认包含 D1 语义细线与高亮伪元素且零 !important
+  const sheet = loadUiStylesheet("app-workspace");
+  assert.ok(sheet.findRules(/\.elves-tab-search-d1\b/).length > 0, "workspace-app.css 应定义 .elves-tab-search-d1 规则");
+  assert.ok(sheet.findRules(/\.elves-tab-search-morph-host\b/).length > 0, "workspace-app.css 应定义 .elves-tab-search-morph-host 规则");
+  assert.ok(sheet.findRules(/::highlight\(elves-reader-find-hit\)/).length > 0, "workspace-app.css 应定义 ::highlight(elves-reader-find-hit)");
+  assert.ok(sheet.findRules(/::highlight\(elves-reader-find-active\)/).length > 0, "workspace-app.css 应定义 ::highlight(elves-reader-find-active)");
+  assert.equal(sheet.allRules.flatMap(rule => rule.declarations).filter(decl => decl.important).length, 0, "workspace-app.css 不得使用 !important");
 });
