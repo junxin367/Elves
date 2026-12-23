@@ -850,7 +850,7 @@ impl Antigravity {
             controller
                 .engines
                 .shared_settings()
-                .instance_settings_changed(&controller, &instance, &json!({}));
+                .instance_auth_changed(&controller, &instance);
         }
         Ok(())
     }

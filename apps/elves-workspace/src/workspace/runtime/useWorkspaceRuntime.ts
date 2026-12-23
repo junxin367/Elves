@@ -1272,7 +1272,9 @@ export function createInstanceCatalog(
   };
   const subscribe = () =>
     settings.subscribe(change => {
-      if (change.instance && (!loaded || !change.instanceId || change.instanceId.startsWith("claude:"))) {
+      if (change.instance && change.runtimeChanged === true) {
+        swallow(refresh(true));
+      } else if (change.instance && (!loaded || !change.instanceId || change.instanceId.startsWith("claude:"))) {
         swallow(refresh(false));
       }
       if (change.preferences && !loaded) {

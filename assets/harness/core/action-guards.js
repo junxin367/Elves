@@ -108,6 +108,7 @@ export const ACTION_GUARD_CODES = Object.freeze({
  * @property {string | null} [threadId]
  * @property {boolean} [connected]
  * @property {boolean} [instanceEnabled]
+ * @property {string} [instanceDisabledReason]
  * @property {boolean} [readOnly]
  * @property {string} [readOnlyReason]
  * @property {boolean} [ownedElsewhere]
@@ -170,6 +171,7 @@ export const ACTION_GUARD_CODES = Object.freeze({
  * @typedef {Object} ActionGuardSnapshot
  * @property {boolean} connected
  * @property {boolean} instanceEnabled
+ * @property {string} instanceDisabledReason
  * @property {boolean} readOnly
  * @property {string} readOnlyReason
  * @property {boolean} ownedElsewhere
@@ -441,9 +443,12 @@ export function normalizeActionGuardSnapshot(input) {
       : Boolean(thread && (thread.editableMessage || thread.messageEditReady === true));
   const hasForkTarget = typeof raw.hasForkTarget === "boolean" ? raw.hasForkTarget : typeof raw.forkTurnId === "string" && raw.forkTurnId.trim().length > 0;
 
+  const instanceDisabledReason = typeof raw.instanceDisabledReason === "string" && raw.instanceDisabledReason.trim() ? raw.instanceDisabledReason.trim() : "";
+
   return Object.freeze({
     connected: raw.connected !== false,
     instanceEnabled: raw.instanceEnabled !== false,
+    instanceDisabledReason,
     readOnly,
     readOnlyReason,
     ownedElsewhere,
@@ -507,7 +512,7 @@ export function normalizeActionGuardSnapshot(input) {
 function checkWritableEnvironment(s, options = {}) {
   const checkInstanceEnabled = options.checkInstanceEnabled !== false;
   if (checkInstanceEnabled && !s.instanceEnabled) {
-    return deny(ACTION_GUARD_CODES.INSTANCE_DISABLED, "当前会话实例已在设置中停用");
+    return deny(ACTION_GUARD_CODES.INSTANCE_DISABLED, s.instanceDisabledReason || "当前会话实例已在设置中停用");
   }
   if (!s.connected) {
     return deny(ACTION_GUARD_CODES.OFFLINE, options.offlineReason || "连接中断，恢复连接后可继续操作");

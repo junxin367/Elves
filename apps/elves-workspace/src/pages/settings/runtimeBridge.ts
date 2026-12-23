@@ -114,6 +114,7 @@ export interface SettingsSharedChangeEvent {
   modelCatalogChanged?: boolean;
   skillCatalogChanged?: boolean;
   instructionsChanged?: boolean;
+  runtimeChanged?: boolean;
   mcpChanged?: boolean;
   skillsChanged?: boolean;
 }

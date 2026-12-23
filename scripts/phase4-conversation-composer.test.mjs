@@ -17801,3 +17801,143 @@ test("新用户首次新建会话发送后切权限、切实例、/goal 前缀�
   assert.equal(typeof composerMod.matchingDraft, "function");
   slowCreateFx.composer.dispose();
 });
+
+test("新用户零 CLI 冷启动引导门禁、首次安装 runtimeChanged 跨端刷新、首次登录失效模型目录与 sessionInstances 默认槽位不锁死", async () => {
+  const server = await getComposerSsrServer();
+  const [rootMod, projectorsMod, dockMod, runtimeMod, identityMod] = await Promise.all([
+    server.ssrLoadModule("/src/workspace/WorkspaceRootApp.tsx"),
+    server.ssrLoadModule("/src/workspace/workspaceViewProjectors.ts"),
+    server.ssrLoadModule("/src/workspace/conversation/ConversationDockStage.tsx"),
+    server.ssrLoadModule("/src/workspace/runtime/useWorkspaceRuntime.ts"),
+    server.ssrLoadModule("/src/pages/settings/instances/InstanceIdentityRow.tsx"),
+  ]);
+
+  // 1) 冷启动 environments 尚未返回（instancesLoaded: false, instances: []）：保持乐观启用不闪错误横幅
+  const pendingState = rootMod.resolveMainComposerInstanceState({
+    creating: true,
+    selectedThreadId: null,
+    selectedInstanceId: "",
+    instances: [],
+    instancesLoaded: false,
+  });
+  assert.equal(pendingState.instanceEnabled, true, "冷启动探测未完成前保持乐观启用，防首帧闪横幅");
+  assert.equal(pendingState.instanceDisabled, false);
+  assert.equal(pendingState.noInstalledInstances, undefined);
+
+  // 2) 全新机器 0 个已安装 CLI（instancesLoaded: true, instances: []）：精确判定未安装禁用态，展示安装引导横幅并锁死发送门禁
+  const emptyInstalledState = rootMod.resolveMainComposerInstanceState({
+    creating: true,
+    selectedThreadId: null,
+    selectedInstanceId: "",
+    instances: [],
+    instancesLoaded: true,
+  });
+  assert.equal(emptyInstalledState.instanceEnabled, false, "0 个已安装 CLI 加载完成后绝不得误判为已启用");
+  assert.equal(emptyInstalledState.instanceDisabled, true);
+  assert.equal(emptyInstalledState.noInstalledInstances, true);
+
+  const noInstalledReceipts = projectorsMod.projectPendingReceipts(null, {
+    backend: "codex",
+    instanceDisabled: emptyInstalledState.instanceDisabled,
+    noInstalledInstances: emptyInstalledState.noInstalledInstances,
+  });
+  assert.equal(noInstalledReceipts.length, 1);
+  assert.equal(noInstalledReceipts[0].kind, "instance_disabled");
+  assert.match(noInstalledReceipts[0].bannerText, /尚未检测到已安装的会话实例/, "0 个已安装 CLI 须展示一键安装引导横幅而非仅提示开启开关");
+
+  const mainPane = createConversationPaneIdentity({ paneId: "main-pane-empty-cli", paneKind: "main", threadId: null, backend: "codex" });
+  const emptyCliGuards = dockMod.resolveDockStageActionGuards({
+    pane: mainPane,
+    connected: true,
+    creating: true,
+    instanceDisabled: true,
+    pendingReceipts: noInstalledReceipts,
+    hasDraft: true,
+  });
+  assert.equal(emptyCliGuards.send.allowed, false, "0 个已安装 CLI 时发送按钮必须被门禁禁用，杜绝点击静默丢弃");
+  assert.equal(emptyCliGuards.send.reason, "尚未安装可用的会话实例，请前往「设置 → 会话实例」安装");
+
+  // 对比：已有已安装但未启用的实例（如仅安装了 Claude/AGY 默认关闭）继续展示「尚未启用」文案
+  const disabledInstalledReceipts = projectorsMod.projectPendingReceipts(null, {
+    backend: "antigravity",
+    instanceDisabled: true,
+    noInstalledInstances: false,
+  });
+  assert.equal(disabledInstalledReceipts[0].bannerText, "此会话实例尚未启用。可在「设置 → 会话实例」中启用对应运行环境。");
+  assert.equal(disabledInstalledReceipts[0].guardReason, undefined);
+
+  // 3) createInstanceCatalog 订阅 runtimeChanged=true（首次安装/升级 codex:local 或 antigravity:local）时强制重拉 environments
+  const envCalls = [];
+  let settingsListener = null;
+  let remoteInstalled = false;
+  const syncedSnapshots = [];
+  const fakeSettings = {
+    getSnapshot: () => ({ ready: true, scope: "local", revision: 1, epoch: "ep-1", instanceRevision: 1, settings: { sessionInstances: null }, stored: {} }),
+    subscribe: fn => {
+      settingsListener = fn;
+      return () => {
+        settingsListener = null;
+      };
+    },
+  };
+  const catalogCtrl = runtimeMod.createInstanceCatalog(
+    {
+      getAuthEpoch: () => 1,
+      request: async (_path, opts) => {
+        envCalls.push(Boolean(opts?.body?.force));
+        return {
+          instances: [
+            {
+              id: "codex:local",
+              backend: "codex",
+              label: "Codex",
+              installed: remoteInstalled,
+              ready: remoteInstalled,
+              legacyDefault: true,
+            },
+          ],
+          environments: [],
+        };
+      },
+    },
+    fakeSettings,
+    { loadSidebar: async () => {} },
+    {
+      onInstancesSynced: (list, isLoaded) => syncedSnapshots.push({ list, isLoaded }),
+    },
+  );
+  const unsubCat = catalogCtrl.subscribe();
+  await catalogCtrl.refresh(false);
+  assert.deepEqual(envCalls, [false]);
+  assert.equal(syncedSnapshots.at(-1)?.list.length, 0, "初始未安装 Codex 时实例目录为空");
+
+  remoteInstalled = true;
+  settingsListener?.({ instance: true, instanceId: "codex:local", runtimeChanged: true, modelCatalogChanged: true });
+  await new Promise(r => setTimeout(r, 10));
+  assert.deepEqual(envCalls, [false, true], "收到 codex:local runtimeChanged=true 事件后必须以 force=true 重新探测运行环境");
+  assert.equal(syncedSnapshots.at(-1)?.list.length, 1);
+  assert.equal(syncedSnapshots.at(-1)?.list[0]?.id, "codex:local");
+  assert.equal(syncedSnapshots.at(-1)?.list[0]?.enabled, true, "首次安装 codex:local 后应按 legacyDefault 自动启用");
+  unsubCat();
+
+  // 4) 源码契约：首次终端登录跃迁、首次 CLI 安装均调用硬失效 invalidateModelCatalog，且首次开启开关不把未安装槽位锁死为 false
+  assert.equal(typeof identityMod.computeReconciledLoginOp, "function");
+  const identitySrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/instances/InstanceIdentityRow.tsx"), "utf8");
+  const runtimeCardSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/instances/InstanceRuntimeCard.tsx"), "utf8");
+  const sectionSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/instances/InstancesSection.tsx"), "utf8");
+  assert.match(
+    identitySrc,
+    /if\s*\(wasWaitingOrUnconfigured\s*&&\s*nextConfigured\)\s*\{\s*void runtimeBridge\.hostActions\.invalidateModelCatalog\(scope,\s*\{\s*mode:\s*"hard"/,
+    "终端登录从未配置跃迁为已认证时必须硬失效该实例模型目录缓存",
+  );
+  assert.match(
+    runtimeCardSrc,
+    /handleInstallResult[\s\S]{0,1200}invalidateModelCatalog\(scope,\s*\{\s*mode:\s*"hard",\s*instanceId:\s*id/,
+    "首次一键安装 CLI 完成后必须硬失效该实例安装前残留的模型目录错误缓存",
+  );
+  assert.match(
+    sectionSrc,
+    /refs\.instancesRef\.current\.filter\(item\s*=>\s*item\.installed\s*\|\|\s*item\.id\s*===\s*id\)/,
+    "首次初始化 sessionInstances 映射时不得将尚未安装的默认槽位提前固化为 false",
+  );
+});

@@ -3033,7 +3033,7 @@ pub(super) async fn logout_instance_account(
                 .controller
                 .engines
                 .shared_settings()
-                .instance_settings_changed(&state.controller, instance, &json!({}));
+                .instance_auth_changed(&state.controller, instance);
             Ok(json!({
                 "ok": true,
                 "loggedOut": true,

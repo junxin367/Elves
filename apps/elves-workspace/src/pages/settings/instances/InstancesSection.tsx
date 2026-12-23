@@ -381,10 +381,10 @@ function useInstanceMutations(params: {
           await runtimeBridge.hostActions.setInstanceDisplay(id, checked);
         } else {
           const snap = runtimeBridge.sharedSettings.getSnapshot();
-          // 首次从类型默认值切换到逐实例开关时，保留其他已显示的实例，不能因启用 AGY 而关闭 Codex。
+          // 首次从类型默认值切换到逐实例开关时，仅固化已安装实例的当前显示态，不将尚未安装的默认槽位提前锁死为 false。
           const prevMap =
             extractInstanceDisplayPreferences(snap.settings).sessionInstances ??
-            Object.fromEntries(refs.instancesRef.current.map(item => [item.id, item.displayed]));
+            Object.fromEntries(refs.instancesRef.current.filter(item => item.installed || item.id === id).map(item => [item.id, item.displayed]));
           const nextMap = { ...prevMap, [id]: checked };
           const patch: Record<string, unknown> = { sessionInstances: nextMap };
           const nextFilter = reconcileSessionFilterOnDisplayChange(snap.settings.sessionFilter, nextMap, refs.instancesRef.current);

@@ -146,10 +146,14 @@ export function resolveDockStageActionGuards(input: {
     typeof input.scheduledAtMs === "number" && Number.isFinite(input.scheduledAtMs) && input.scheduledAtMs > 0 ? input.scheduledAtMs : null;
   const effectiveSupportsScheduled =
     !isTemporarySideThread && (input.supportsScheduled !== undefined ? input.supportsScheduled === true : input.pane.capabilities.canUseGoalAndSchedule);
+  const disabledReceipt = (input.pendingReceipts ?? []).find(
+    (item): item is { readonly kind?: string; readonly guardReason?: string } => item.kind === "instance_disabled",
+  );
   const snapshot = buildComposerGuardSnapshot({
     threadId: input.creating ? null : input.pane.threadId,
     connected: input.connected !== false,
     instanceEnabled: input.instanceDisabled !== true,
+    instanceDisabledReason: disabledReceipt?.guardReason,
     readOnly: input.pane.capabilities.readOnly || !input.pane.capabilities.canSend,
     ownedElsewhere: input.externalWriter === true,
     closed: Boolean(input.sideExpiredMode),

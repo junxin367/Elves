@@ -983,7 +983,7 @@ impl Antigravity {
             controller
                 .engines
                 .shared_settings()
-                .instance_settings_changed(&controller, &id, &serde_json::json!({}));
+                .instance_auth_changed(&controller, &id);
         }
         ObserveOutcome {
             account,

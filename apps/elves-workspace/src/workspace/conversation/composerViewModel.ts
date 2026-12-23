@@ -580,11 +580,13 @@ export function buildPromptComposerRuntimeView(
   const resolvedPropSupportsScheduled =
     !(props.isSidePane === true && !capabilities.canUseGoalAndSchedule) &&
     (props.supportsScheduled !== undefined ? props.supportsScheduled === true : sessionCaps?.scheduledMessages === true);
+  const disabledReceipt = (props.pendingReceipts ?? []).find(item => item.kind === "instance_disabled");
   const runtimeGuardSnapshot = buildComposerGuardSnapshot({
     thread: threadMetaRec,
     threadId: props.creating ? null : runtime.selectedThreadId,
     connected: props.connected ?? true,
     instanceEnabled: resolvedSessionTypeEnabled,
+    instanceDisabledReason: disabledReceipt?.guardReason,
     readOnly: capabilities.readOnly,
     closed: Boolean(props.sideExpiredMode),
     ownedElsewhere: props.externalWriter === true,

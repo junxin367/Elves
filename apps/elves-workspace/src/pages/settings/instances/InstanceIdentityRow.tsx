@@ -319,9 +319,17 @@ export function useInstanceAuthController(params: {
 
   const reconcileFor = useCallback(
     (id: string, rec: InstanceSettingsPayload | null, options?: { resetExhausted?: boolean }) => {
-      setLoginOpFor(id, computeReconciledLoginOp(loginOpsRef.current[id] ?? DEFAULT_LOGIN_OP, rec, options));
+      const prevOp = loginOpsRef.current[id] ?? DEFAULT_LOGIN_OP;
+      const prevRec = recordRef.current?.instanceId === id ? recordRef.current : null;
+      const wasWaitingOrUnconfigured =
+        prevOp.phase === "waiting" || prevOp.phase === "launching" || (prevRec !== null && !isConnectionConfigured(prevRec.connection));
+      const nextConfigured = isConnectionConfigured(rec?.connection);
+      setLoginOpFor(id, computeReconciledLoginOp(prevOp, rec, options));
+      if (wasWaitingOrUnconfigured && nextConfigured) {
+        void runtimeBridge.hostActions.invalidateModelCatalog(scope, { mode: "hard", instanceId: id, notifySidePanes: true }).catch(() => {});
+      }
     },
-    [setLoginOpFor],
+    [runtimeBridge, scope, setLoginOpFor],
   );
 
   const flushPendingFocusRefresh = useInstanceLoginWatchEffects({

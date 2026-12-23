@@ -1091,7 +1091,7 @@ pub(crate) async fn sync_api_mode(
         controller
             .engines
             .shared_settings()
-            .instance_settings_changed(controller, instance_id, &json!({}));
+            .instance_auth_changed(controller, instance_id);
     }
 }
 
@@ -1215,7 +1215,7 @@ pub(crate) async fn codex_profile_for_settings(
         controller
             .engines
             .shared_settings()
-            .instance_settings_changed(controller, instance_id, &json!({}));
+            .instance_auth_changed(controller, instance_id);
     }
     if allow_probe
         && instance_id == "codex:local"
@@ -1338,7 +1338,7 @@ pub(crate) async fn observe_codex_account_read(
         controller
             .engines
             .shared_settings()
-            .instance_settings_changed(controller, instance_id, &json!({}));
+            .instance_auth_changed(controller, instance_id);
     }
 }
 

@@ -363,7 +363,14 @@ impl SharedSettings {
     }
 
     pub fn instance_changed(&self, controller: &HarnessController, instance: &str) {
-        self.publish_instance_change(controller, instance, None);
+        self.publish_instance_change_inner(controller, instance, None, true);
+    }
+
+    /// 实例认证状态或账号身份（首次登录、退出登录、切换账号、订阅等级变更或账号/API 模式切换）发生实质变化时广播：
+    /// 递增 `instance_revision` 并显式置 `modelCatalogChanged: true` 与 `skillCatalogChanged: true`，
+    /// 驱逐登录前缓存的未认证模型快照、Fast 可用性、错误退避及账号关联的云端 Skills 目录。
+    pub fn instance_auth_changed(&self, controller: &HarnessController, instance: &str) {
+        self.publish_instance_change(controller, instance, Some((true, true, false)));
     }
 
     /// 跨实例统一 MCP 写入完成后定向广播，使用独立 mcp_revision，绝不递增 instance_revision，
@@ -434,10 +441,23 @@ impl SharedSettings {
         instance: &str,
         catalogs: Option<(bool, bool, bool)>,
     ) {
+        self.publish_instance_change_inner(controller, instance, catalogs, false);
+    }
+
+    fn publish_instance_change_inner(
+        &self,
+        controller: &HarnessController,
+        instance: &str,
+        catalogs: Option<(bool, bool, bool)>,
+        runtime_changed: bool,
+    ) {
         let revision = self.instance_revision.fetch_add(1, Ordering::AcqRel) + 1;
         let mut params = json!({
             "kind":"instance","instanceId":instance,"epoch":self.epoch,"instanceRevision":revision
         });
+        if runtime_changed {
+            params["runtimeChanged"] = json!(true);
+        }
         if let Some((models, skills, instructions)) = catalogs {
             params["modelCatalogChanged"] = json!(models);
             params["skillCatalogChanged"] = json!(skills);
@@ -1522,5 +1542,30 @@ mod shared_settings_development {
             .unwrap_err();
         assert_eq!(opt_err.status_code(), 400);
         assert!(opt_err.message.contains("Claude 账号登录"));
+    }
+
+    #[tokio::test]
+    async fn instance_auth_and_runtime_changes_emit_catalog_and_runtime_flags() {
+        let (_directory, auth) = fixture().await;
+        let mut events = auth.controller.tunnel.subscribe_events();
+        let settings = auth.controller.engines.shared_settings();
+
+        settings.instance_auth_changed(&auth.controller, "codex:local");
+        let auth_event = events.recv().await.unwrap();
+        assert_eq!(auth_event["method"], "remote/settingsChanged");
+        assert_eq!(auth_event["params"]["kind"], "instance");
+        assert_eq!(auth_event["params"]["instanceId"], "codex:local");
+        assert_eq!(auth_event["params"]["modelCatalogChanged"], true);
+        assert_eq!(auth_event["params"]["skillCatalogChanged"], true);
+        assert_eq!(auth_event["params"]["instructionsChanged"], false);
+        assert!(auth_event["params"].get("runtimeChanged").is_none());
+
+        settings.instance_changed(&auth.controller, "codex:local");
+        let runtime_event = events.recv().await.unwrap();
+        assert_eq!(runtime_event["method"], "remote/settingsChanged");
+        assert_eq!(runtime_event["params"]["kind"], "instance");
+        assert_eq!(runtime_event["params"]["instanceId"], "codex:local");
+        assert_eq!(runtime_event["params"]["runtimeChanged"], true);
+        assert!(runtime_event["params"].get("modelCatalogChanged").is_none());
     }
 }

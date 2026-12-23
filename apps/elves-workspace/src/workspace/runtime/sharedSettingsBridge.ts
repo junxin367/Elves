@@ -606,6 +606,7 @@ export function createSharedSettingsController(options: CreateSharedSettingsCont
               ...(typeof rec.modelCatalogChanged === "boolean" ? { modelCatalogChanged: rec.modelCatalogChanged } : {}),
               ...(typeof rec.skillCatalogChanged === "boolean" ? { skillCatalogChanged: rec.skillCatalogChanged } : {}),
               ...(typeof rec.instructionsChanged === "boolean" ? { instructionsChanged: rec.instructionsChanged } : {}),
+              ...(typeof rec.runtimeChanged === "boolean" ? { runtimeChanged: rec.runtimeChanged } : {}),
             }
           : { preferenceRevision: typeof rec.revision === "number" ? rec.revision : undefined };
       void refreshWithDetail(detail, false);

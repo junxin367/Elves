@@ -1879,6 +1879,7 @@ export interface ResolvedMainComposerInstanceState {
   readonly instanceId: string;
   readonly instanceEnabled: boolean;
   readonly instanceDisabled: boolean;
+  readonly noInstalledInstances?: boolean;
   readonly creationInstanceReady: boolean;
 }
 
@@ -1908,6 +1909,7 @@ export function resolveMainComposerInstanceState(input: {
   const enabledList = allInstances.filter(item => item.enabled !== false);
   const selectedId = typeof input.selectedInstanceId === "string" ? input.selectedInstanceId.trim() : "";
   const catalogPending = input.instancesLoaded === false && allInstances.length === 0;
+  const noInstalledCatalog = input.instancesLoaded === true && allInstances.length === 0;
 
   const isEnabledFromSharedSettings = (targetId: string): boolean => {
     const snap = input.sharedSettings;
@@ -1926,7 +1928,7 @@ export function resolveMainComposerInstanceState(input: {
   };
 
   const isKnownEnabled = (targetId: string): boolean => {
-    if (!targetId) return allInstances.length === 0 || enabledList.length > 0;
+    if (!targetId) return enabledList.length > 0 || catalogPending;
     const matched = allInstances.find(item => item.id === targetId);
     if (matched) {
       if (matched.enabled === false) return false;
@@ -1957,12 +1959,14 @@ export function resolveMainComposerInstanceState(input: {
         ? inferConversationBackend(undefined, selectedId)
         : "codex";
     const instanceId = targetEntry?.id ?? selectedId;
-    const instanceEnabled = instanceId ? isKnownEnabled(instanceId) : enabledList.length > 0 || allInstances.length === 0;
+    const instanceEnabled = instanceId ? isKnownEnabled(instanceId) : enabledList.length > 0 || catalogPending;
+    const noInstalled = noInstalledCatalog && !instanceEnabled;
     return {
       backend,
       instanceId,
       instanceEnabled,
       instanceDisabled: !instanceEnabled,
+      ...(noInstalled ? { noInstalledInstances: true } : {}),
       creationInstanceReady: Boolean(targetEntry && targetEntry.enabled !== false && targetEntry.connected !== false && targetEntry.ready !== false),
     };
   }
@@ -3135,6 +3139,8 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   const activeInstanceId = mainInstanceState.instanceId;
   const activeInstanceReady = mainInstanceState.instanceEnabled;
   const activeInstanceDisabled = mainInstanceState.instanceDisabled;
+  const activeNoInstalledInstances = mainInstanceState.noInstalledInstances === true;
+  const activeInstanceDisabledReason = activeNoInstalledInstances ? "尚未安装可用的会话实例，请前往「设置 → 会话实例」安装" : "当前会话实例已在设置中停用";
   // 按 6072e9be6 恢复（LP-0258）：旧位置 assets/harness/features/conversation/receipt-context.js:45-216
   // 主面板按当前会话/新建目标归属键隔离发送活动与待确认回执，防止切走后串显“发送中…”或互相覆盖。
   const mainTargetKey = useMemo(
@@ -4579,6 +4585,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       currentDeviceId: authState.deviceId || null,
       backend: activeBackend,
       instanceDisabled: activeInstanceDisabled,
+      noInstalledInstances: activeNoInstalledInstances,
     });
     const decorated = decoratePendingReceiptItems(projected, receiptOwner?.pending, {
       allowCreating: true,
@@ -4597,7 +4604,17 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           }
         : item,
     );
-  }, [activeBackend, activeConnected, activeInstanceDisabled, authState.deviceId, conversation, creating, receiptOwner?.pending, selectedThreadId]);
+  }, [
+    activeBackend,
+    activeConnected,
+    activeInstanceDisabled,
+    activeNoInstalledInstances,
+    authState.deviceId,
+    conversation,
+    creating,
+    receiptOwner?.pending,
+    selectedThreadId,
+  ]);
   const hasActivePendingReceipt = useMemo(
     () => pendingReceipts.some(item => item.kind !== "instance_disabled" && item.kind !== "failed_recovery"),
     [pendingReceipts],
@@ -7176,11 +7193,11 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       })),
   };
   goalComposerReasonContextRef.current = goalComposerReasonContext;
-  const goalDisabledReason = activeInstanceDisabled ? "当前会话实例已在设置中停用" : goalComposerReason({ ...goalComposerReasonContext, submitting: false });
+  const goalDisabledReason = activeInstanceDisabled ? activeInstanceDisabledReason : goalComposerReason({ ...goalComposerReasonContext, submitting: false });
   // 按 6072e9be6 恢复（LP-0600）：已进入 Codex 目标模式且上下文压缩锁定时，发送按钮提示改为提交态精确说明（「可继续编辑目标，压缩完成后再创建」），
   // 未进入目标模式时仍使用 + 菜单/斜杠菜单的启动态禁用原因（「请等待上下文压缩完成后再设置目标」）。
   const goalSubmitDisabledReason = activeInstanceDisabled
-    ? "当前会话实例已在设置中停用"
+    ? activeInstanceDisabledReason
     : goalComposerReason({ ...goalComposerReasonContext, submitting: true });
   const effectivePaneGoalDisabledReason =
     draft.goalMode && goalComposerReasonContext.compactionLocked && activeBackend === "codex" && goalSubmitDisabledReason

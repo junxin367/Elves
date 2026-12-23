@@ -243,11 +243,31 @@ export function useInstanceRuntimeController(params: {
         }
         return;
       }
+      void runtimeBridge.hostActions.invalidateModelCatalog(scope, { mode: "hard", instanceId: id, notifySidePanes: true }).catch(() => {});
       try {
-        const sorted = await fetchSortedEnvironments(runtimeBridge, instanceAdapter, true, { syncHostCatalog: true });
+        let sorted = await fetchSortedEnvironments(runtimeBridge, instanceAdapter, true, { syncHostCatalog: true });
+        let nextInst = sorted.find(item => item.id === id) ?? inst;
+        if (nextInst?.legacyDefault === true && runtimeBridge.sharedSettings.sharedSettingsWritable()) {
+          const snap = runtimeBridge.sharedSettings.getSnapshot();
+          const existingMap = extractInstanceDisplayPreferences(snap.settings).sessionInstances;
+          if (existingMap && !Object.prototype.hasOwnProperty.call(existingMap, id)) {
+            try {
+              await runtimeBridge.sharedSettings.saveSharedSettings(
+                { sessionInstances: { ...existingMap, [id]: true } },
+                { base: snap.settings, expectedRevision: snap.revision },
+              );
+              sorted = applySharedPreferencesToInstances(sorted, runtimeBridge.sharedSettings.getSnapshot().settings);
+              nextInst = sorted.find(item => item.id === id) ?? nextInst;
+              void runtimeBridge.hostActions.syncInstanceCatalog(false).catch(() => {});
+              runtimeBridge.hostActions.renderSidebar();
+              runtimeBridge.hostActions.updateComposer();
+            } catch {
+              // 共享设置补写失败不阻断本次 CLI 安装成功态渲染
+            }
+          }
+        }
         if (mountedRef.current) {
           onInstancesUpdated(sorted);
-          const nextInst = sorted.find(item => item.id === id) ?? inst;
           onRecordApplied(id, res, instanceAdapter.getInstanceSettingsIdentity(id, "general", nextInst), false, "");
         }
       } catch {
@@ -265,7 +285,7 @@ export function useInstanceRuntimeController(params: {
         if (selectedIdRef.current === id) showToast(okMsg, { variant: "success" });
       }
     },
-    [instanceAdapter, onInstancesUpdated, onRecordApplied, runtimeBridge, setRuntimeOpFor],
+    [instanceAdapter, onInstancesUpdated, onRecordApplied, runtimeBridge, scope, setRuntimeOpFor],
   );
 
   const runAction = useCallback(

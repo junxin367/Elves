@@ -535,6 +535,7 @@ export interface PendingReceiptItem {
   readonly kind?: "pending" | "failed_recovery" | "instance_disabled";
   readonly failedRecovery?: FailedRecoveryBannerItem;
   readonly bannerText?: string;
+  readonly guardReason?: string;
   readonly unavailable?: boolean;
   readonly autoSettledByHarness?: boolean;
   readonly showCheckButton?: boolean;
