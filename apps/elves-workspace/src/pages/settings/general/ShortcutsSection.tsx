@@ -1,6 +1,13 @@
 import { Button, cn } from "@elves/ui";
 import { useEffect, useMemo, useState } from "react";
-import { type SendShortcutMode, buildEditorShortcutEntries, isMacShortcutPlatform, normalizeSendShortcut } from "../model/sharedSettingsModel";
+import {
+  type SendShortcutMode,
+  type ShortcutEntryItem,
+  buildEditorShortcutEntries,
+  buildSideSessionShortcutEntries,
+  isMacShortcutPlatform,
+  normalizeSendShortcut,
+} from "../model/sharedSettingsModel";
 import type { SettingsRuntimeBridge } from "../runtimeBridge";
 import { SettingRow, SettingsCard, SettingsSection } from "../shared/SettingRow";
 
@@ -16,11 +23,32 @@ export interface ShortcutsSectionProps {
   className?: string;
 }
 
+function renderShortcutCard(entries: readonly ShortcutEntryItem[]) {
+  return (
+    <SettingsCard>
+      {entries.map(entry => (
+        <div key={entry.id} data-shortcut-row={entry.dynamicKind} className="border-b border-line last:border-b-0">
+          <SettingRow
+            title={entry.label}
+            stackOnNarrow={false}
+            className="border-b-0"
+            control={
+              <kbd className="inline-flex items-center rounded-[6px] border border-line bg-side px-2 py-[3px] font-sans text-[0.85714rem] leading-[1.4] whitespace-nowrap text-fg select-none">
+                {entry.keys}
+              </kbd>
+            }
+          />
+        </div>
+      ))}
+    </SettingsCard>
+  );
+}
+
 /**
  * 设置子页：个人 → 快捷键。
  * - 页头右上角提供「修改发送快捷键」直达按钮；
  * - 用户要求只显示快捷键，且发送/换行两行随「常规 → 会话发送 → 发送快捷键」共享设置实时联动；
- *   列表逐项对应输入区已有按键处理，不增加未实现的全局快捷键。
+ *   按作用域分为「会话编辑区」与「侧边会话」两组，逐项对应已有按键处理（含 PC 端 Ctrl + Alt + S / ⌘ + Option + S 新建侧边会话），不增加未实现的全局快捷键。
  */
 export function ShortcutsSection({ bridge, sendShortcut: controlledShortcut, onJumpToSendShortcut, isMacPlatform, className }: ShortcutsSectionProps) {
   const isMac = isMacPlatform ?? isMacShortcutPlatform();
@@ -39,7 +67,8 @@ export function ShortcutsSection({ bridge, sendShortcut: controlledShortcut, onJ
   }, [bridge, controlledShortcut]);
 
   const effectiveShortcut = controlledShortcut !== undefined ? normalizeSendShortcut(controlledShortcut) : bridgeShortcut;
-  const entries = useMemo(() => buildEditorShortcutEntries(effectiveShortcut, { isMac }), [effectiveShortcut, isMac]);
+  const editorEntries = useMemo(() => buildEditorShortcutEntries(effectiveShortcut, { isMac }), [effectiveShortcut, isMac]);
+  const sideSessionEntries = useMemo(() => buildSideSessionShortcutEntries({ isMac }), [isMac]);
 
   return (
     <div data-testid="settings-section-shortcuts" className={cn("flex flex-col", className)}>
@@ -50,27 +79,20 @@ export function ShortcutsSection({ bridge, sendShortcut: controlledShortcut, onJ
         </Button>
       </header>
 
-      <SettingsSection title="会话编辑区">
-        <SettingsCard>
-          {entries.map(entry => (
-            <div key={entry.id} data-shortcut-row={entry.dynamicKind} className="border-b border-line last:border-b-0">
-              <SettingRow
-                title={entry.label}
-                stackOnNarrow={false}
-                className="border-b-0"
-                control={
-                  <kbd className="inline-flex items-center rounded-[6px] border border-line bg-side px-2 py-[3px] font-sans text-[0.85714rem] leading-[1.4] whitespace-nowrap text-fg select-none">
-                    {entry.keys}
-                  </kbd>
-                }
-              />
-            </div>
-          ))}
-        </SettingsCard>
-      </SettingsSection>
+      <div className="flex flex-col gap-[30px] max-[760px]:gap-6">
+        <SettingsSection id="appearance-shortcuts-editor-section" title="会话编辑区">
+          {renderShortcutCard(editorEntries)}
+        </SettingsSection>
+
+        <SettingsSection id="appearance-shortcuts-side-section" title="侧边会话">
+          {renderShortcutCard(sideSessionEntries)}
+        </SettingsSection>
+      </div>
 
       {/* 对齐 6072e9be6 features.css:1094,1185：快捷键卡片下方说明提示与卡片保持 24px 间距、1.6 行高 */}
-      <p className="mt-6 mb-0 px-0.5 text-[0.85714rem] leading-[1.6] text-muted">编辑快捷键在输入框获得焦点时生效；命令菜单中的 Enter / Tab 用于选择当前项。</p>
+      <p className="mt-6 mb-0 px-0.5 text-[0.85714rem] leading-[1.6] text-muted">
+        编辑快捷键在输入框获得焦点时生效；命令菜单中的 Enter / Tab 用于选择当前项。新建侧边会话在 PC 端已选中有效主会话、在线可写且服务支持侧边会话时生效。
+      </p>
     </div>
   );
 }

@@ -448,6 +448,21 @@ export function buildEditorShortcutEntries(sendShortcut: unknown, options: { isM
   ];
 }
 
+/**
+ * 生成「个人 → 快捷键 → 侧边会话」只读分组条目（严格对应 shellGlobalInputModel.ts 的 isCreateSideThreadShortcut）。
+ * 用户要求补充打开侧边会话的快捷键展示：仓库现有 PC 快捷键用于新建并打开侧边会话（Windows/Linux Ctrl + Alt + S，macOS ⌘ + Option + S）。
+ */
+export function buildSideSessionShortcutEntries(options: { isMac?: boolean } = {}): ShortcutEntryItem[] {
+  const isMac = options.isMac ?? isMacShortcutPlatform();
+  return [
+    {
+      id: "create-side-session",
+      label: "新建侧边会话",
+      keys: isMac ? "⌘ + Option + S" : "Ctrl + Alt + S",
+    },
+  ];
+}
+
 export function validateConversationNamingDraft(draft: ConversationNamingSettings): { valid: boolean; maxTitleCharsError: string; promptError: string } {
   const maxTitleChars = draft.maxTitleChars;
   const maxTitleCharsError =

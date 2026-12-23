@@ -23,7 +23,7 @@ const {
   shouldResetComposerModelChoice,
 } = await importWorkspaceModule("apps/elves-workspace/src/protocol/composer/composer-rules.ts");
 const { defaultSharedSettings } = await importWorkspaceModule("apps/elves-workspace/src/protocol/settings/shared-state.ts");
-const { buildEditorShortcutEntries, formatSessionSendModeLabels } = await importWorkspaceModule(
+const { buildEditorShortcutEntries, buildSideSessionShortcutEntries, formatSessionSendModeLabels } = await importWorkspaceModule(
   "apps/elves-workspace/src/pages/settings/model/sharedSettingsModel.ts",
 );
 
@@ -253,6 +253,8 @@ test("OPT-010 + OPT-003 扩展快捷键条目与 action-guards 引导能力矩�
   assert.equal(macCtrlEntries[0].keys, "⌘ + Enter");
   assert.equal(macCtrlEntries[1].keys, "Enter");
   assert.deepEqual(macCtrlEntries[2], { id: "steer", label: "引导当前任务", keys: "⌘ + Shift + Enter" });
+  assert.deepEqual(buildSideSessionShortcutEntries({ isMac: false }), [{ id: "create-side-session", label: "新建侧边会话", keys: "Ctrl + Alt + S" }]);
+  assert.deepEqual(buildSideSessionShortcutEntries({ isMac: true }), [{ id: "create-side-session", label: "新建侧边会话", keys: "⌘ + Option + S" }]);
 
   const baseRunning = {
     connected: true,
@@ -368,23 +370,45 @@ test("真实无头 Chromium 端到端验收（OPT-003 + OPT-010）：设置页 3
     return steerTab?.getAttribute("aria-selected") === "true" && steerTab?.disabled === false && sectionText.includes("执行中默认引导，不可用时自动排队");
   })()`);
 
-  // 切到快捷键页，校验发送/换行两行键帽已同步更新，且已展示「引导当前任务」快捷键条目
+  // 切到快捷键页，校验编辑区 8 条（发送/换行已同步 + 引导当前任务）与侧边会话 1 条（新建侧边会话）
   await sharedBrowser.cdp.eval(`document.querySelector('[data-testid="settings-nav-shortcuts"]')?.click()`);
   await sharedBrowser.waitFor(`Boolean(document.querySelector('[data-testid="settings-section-shortcuts"]'))`);
   const shortcutRows = await sharedBrowser.cdp.eval(`(() => {
-    const rows = [...document.querySelectorAll('[data-testid="settings-section-shortcuts"] [data-workspace-surface="card"] > div')];
-    const steerRow = rows.find(r => r.textContent?.includes("引导当前任务"));
+    const editorRows = [...document.querySelectorAll('#appearance-shortcuts-editor-section [data-workspace-surface="card"] > div')];
+    const sideRows = [...document.querySelectorAll('#appearance-shortcuts-side-section [data-workspace-surface="card"] > div')];
+    const steerRow = editorRows.find(r => r.textContent?.includes("引导当前任务"));
+    const sideRow = sideRows.find(r => r.textContent?.includes("新建侧边会话"));
+    const noteText = document.querySelector('[data-testid="settings-section-shortcuts"] > p')?.textContent?.trim() || "";
+    const editorSection = document.getElementById("appearance-shortcuts-editor-section");
+    const sideSection = document.getElementById("appearance-shortcuts-side-section");
+    const sectionGap =
+      editorSection && sideSection
+        ? Math.round(sideSection.getBoundingClientRect().top - editorSection.getBoundingClientRect().bottom)
+        : -1;
+    const sideOverflow = sideRow ? sideRow.scrollWidth > sideRow.clientWidth + 1 : true;
     return {
-      count: rows.length,
+      editorCount: editorRows.length,
+      sideCount: sideRows.length,
       send: document.querySelector('[data-shortcut-row="send"] kbd')?.textContent?.trim(),
       newline: document.querySelector('[data-shortcut-row="newline"] kbd')?.textContent?.trim(),
       steer: steerRow?.querySelector("kbd")?.textContent?.trim() || "",
+      createSide: sideRow?.querySelector("kbd")?.textContent?.trim() || "",
+      sideHeading: sideSection?.querySelector("h3")?.textContent?.trim() || "",
+      noteText,
+      sectionGap,
+      sideOverflow,
     };
   })()`);
-  assert.equal(shortcutRows.count, 8);
+  assert.equal(shortcutRows.editorCount, 8);
+  assert.equal(shortcutRows.sideCount, 1);
+  assert.equal(shortcutRows.sideHeading, "侧边会话");
   assert.equal(shortcutRows.send, "Enter");
   assert.match(shortcutRows.newline, /Enter \/ Shift \+ Enter$/);
   assert.match(shortcutRows.steer, /^(?:Ctrl|⌘) \+ Shift \+ Enter$/);
+  assert.match(shortcutRows.createSide, /^(?:Ctrl \+ Alt \+ S|⌘ \+ Option \+ S)$/);
+  assert.match(shortcutRows.noteText, /新建侧边会话/);
+  assert.equal(shortcutRows.sectionGap, 30, `两个快捷键分组在桌面端应保持 30px 间距，实际 ${shortcutRows.sectionGap}px`);
+  assert.equal(shortcutRows.sideOverflow, false, "侧边会话快捷键行不应横向溢出");
 
   // 点击「修改发送快捷键」跳回常规页
   await sharedBrowser.cdp.eval(`document.getElementById("appearance-shortcuts-edit-send")?.click()`);

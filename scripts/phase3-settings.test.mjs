@@ -1520,7 +1520,7 @@ test("基线 01/04/11/12/14/20 补齐：实例 8 区块响应校验、额外数�
   assert.equal(appearanceModelMod.parseAppearanceNumberInput("14.5", { min: 10, max: 32, clampToMax: true }).valid, false);
   assert.equal(appearanceModelMod.parseAppearanceNumberInput("", { min: 10, max: 32, clampToMax: true }).valid, false);
 
-  // 3) 快捷键动态联动（OPT-010 + 引导快捷键）：8 条编辑快捷键随发送快捷键与平台实时联动
+  // 3) 快捷键动态联动（OPT-010 + 引导快捷键 + 侧边会话快捷键）：编辑区 8 条随发送快捷键与平台实时联动，侧边会话 1 条对应 Ctrl+Alt+S / ⌘+Option+S
   const winCtrlEnter = sharedModelMod.buildEditorShortcutEntries("ctrl_enter", { isMac: false });
   assert.equal(winCtrlEnter.length, 8);
   assert.equal(winCtrlEnter[0].keys, "Ctrl + Enter");
@@ -1531,6 +1531,12 @@ test("基线 01/04/11/12/14/20 补齐：实例 8 区块响应校验、额外数�
   assert.equal(macEnter[0].keys, "Enter");
   assert.equal(macEnter[1].keys, "⌘ + Enter / Shift + Enter");
   assert.deepEqual(macEnter[2], { id: "steer", label: "引导当前任务", keys: "⌘ + Shift + Enter" });
+  assert.deepEqual(sharedModelMod.buildSideSessionShortcutEntries({ isMac: false }), [
+    { id: "create-side-session", label: "新建侧边会话", keys: "Ctrl + Alt + S" },
+  ]);
+  assert.deepEqual(sharedModelMod.buildSideSessionShortcutEntries({ isMac: true }), [
+    { id: "create-side-session", label: "新建侧边会话", keys: "⌘ + Option + S" },
+  ]);
 
   // 4) 账号邮箱脱敏（真源 format.js）与程序路径保尾截断（11/12）
   assert.equal(maskAccountEmail("alice.smith@example.com"), "ali***@example.com");
