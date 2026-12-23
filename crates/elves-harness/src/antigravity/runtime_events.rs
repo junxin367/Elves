@@ -287,9 +287,9 @@ impl Antigravity {
                     supports_goal
                 };
                 let changed = !is_ephemeral_side && c.supports_native_goal != Some(effective_goal);
-                if !is_ephemeral_side {
-                    c.supports_native_goal = Some(effective_goal);
-                }
+                // 底层始终记录真实探测到的原生 /goal 能力（临时侧边对外视图由 decorate_side_view 统一压为 false 且不发开启广播），
+                // 确保临时侧边后续转为持久侧边并重启服务（内存 command_catalogs 清空）后，冷态首屏仍保留真实目标能力。
+                c.supports_native_goal = Some(supports_goal);
                 let cache_key = (
                     c.config.instance_id(),
                     Self::command_catalog_cwd_key(&c.config, &c.cwd),

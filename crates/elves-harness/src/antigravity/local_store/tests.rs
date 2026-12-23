@@ -1177,6 +1177,21 @@ fn detects_session_app_data_dir_across_cli_app_and_ide() {
     );
     assert_eq!(detect_session_app_data_dir(&gemini, "missing-1"), None);
     assert_eq!(detect_session_app_data_dir(&gemini, "../escape"), None);
+
+    assert_eq!(
+        parse_detected_app_data_dir(b"antigravity-cli\n"),
+        Some("antigravity-cli")
+    );
+    assert_eq!(
+        parse_detected_app_data_dir(b"  antigravity "),
+        Some("antigravity")
+    );
+    assert_eq!(
+        parse_detected_app_data_dir(b"antigravity-ide"),
+        Some("antigravity-ide")
+    );
+    assert_eq!(parse_detected_app_data_dir(b""), None);
+    assert_eq!(parse_detected_app_data_dir(b"../escape"), None);
 }
 
 fn init_occupancy_dirs(

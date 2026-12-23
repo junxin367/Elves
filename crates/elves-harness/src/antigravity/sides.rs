@@ -1698,13 +1698,24 @@ impl Antigravity {
         }
 
         // 2) 立即将临时侧边原子收尾为 closed（收敛进行中轮次与条目、清空运行态和队列并持久化 turns），
-        // 保证绝不因后续删盘暂缓而复活为主会话或永久卡死父会话删除与升级。
+        // 保证绝不因后续删盘暂缓而复活为主会话或永久卡死父会话删除与升级；
+        // 二次持锁复核 `side.ephemeral`，防止任何绕过外层命令锁的并发转持久调用被覆写或误删盘。
         let target_for_cleanup = {
             let mut saved = self.saved.lock().await;
             let conv = saved
                 .conversations
                 .get_mut(id)
                 .ok_or_else(|| error(404, "侧边会话不存在"))?;
+            if conv.side_ephemeral() != Some(true) {
+                return Ok(json!({
+                    "ok": true,
+                    "threadId": id,
+                    "parentThreadId": parent_id,
+                    "closed": true,
+                    "ephemeral": false,
+                    "historyRetained": true,
+                }));
+            }
             conv.finalize_closed_ephemeral_side(now_ms());
             let cloned = conv.clone();
             self.persist_locked(&mut saved, Some(id)).await?;
@@ -1791,18 +1802,21 @@ impl Antigravity {
                 .await
                 .get(id)
                 .is_some_and(|rt| rt.client.is_live() && rt.native_session_id == c.native_id);
-            let has_native_disk = if has_live_runtime {
-                true
-            } else if let Some(root) = self.resolve_gemini_root(&c.config).await {
-                local_store::detect_session_app_data_dir(&root, &c.native_id).is_some()
-            } else {
-                self.deletion_plan_for_single(&c, false).await.is_ok()
-            };
-            if !has_native_disk {
-                return Err(error(409, "原生侧边会话本地数据已缺失，无法转为持久侧边"));
+            if !has_live_runtime {
+                // 离线临时侧边转持久前经异步 spawn_blocking + WSL 目标用户回退核验原生会话文件仍在盘，
+                // 既避免同步阻塞 Tokio 工作线程，也防止 WSL 非默认用户目录因 UNC 权限误报 409。
+                let root = self.resolve_gemini_root(&c.config).await;
+                let detected = self
+                    .probe_session_app_data_dir(&c.config, root, &c.native_id)
+                    .await
+                    .map_err(|err| error(503, format!("无法核对原生侧边会话本地数据：{err:#}")))?;
+                if detected.is_none() {
+                    return Err(error(409, "原生侧边会话本地数据已缺失，无法转为持久侧边"));
+                }
             }
         }
 
+        let catalog_goal_support = self.cached_goal_support(&c.config, &c.cwd).await;
         let updated_conv = {
             let mut saved = self.saved.lock().await;
             let parent_ok = saved
@@ -1833,6 +1847,9 @@ impl Antigravity {
                     ));
                 }
                 side.ephemeral = false;
+                if conv.supports_native_goal.is_none() && catalog_goal_support.is_some() {
+                    conv.supports_native_goal = catalog_goal_support;
+                }
                 let cloned = conv.clone();
                 self.persist_locked(&mut saved, Some(id)).await?;
                 cloned
@@ -1849,9 +1866,9 @@ impl Antigravity {
                 .unwrap_or_default()
         };
         let has_waiting = !req_list.is_empty();
-        let catalog_goal_support = self
+        let catalog_goal_support = catalog_goal_support.or(self
             .cached_goal_support(&updated_conv.config, &updated_conv.cwd)
-            .await;
+            .await);
         let mut thread_view = updated_conv.view_with_capabilities(
             has_waiting,
             &self.epoch,
@@ -2033,7 +2050,11 @@ impl Antigravity {
     async fn finalize_cleaned_ephemeral_side(&self, thread_id: &str) {
         let mut published_deleted = false;
         let mut saved = self.saved.lock().await;
-        if let Some(conv) = saved.conversations.get_mut(thread_id) {
+        if let Some(conv) = saved
+            .conversations
+            .get_mut(thread_id)
+            .filter(|conv| conv.side_ephemeral() == Some(true))
+        {
             if let Some(side) = conv.side.as_mut() {
                 side.native_cleaned = true;
             }
@@ -2058,17 +2079,19 @@ impl Antigravity {
     }
 
     /// 清理临时侧边在原生数据目录生成的 `.db` / `brain/` / `annotations` 与摘要行。
-    /// - 若命中 pending 删除保护屏障则直接跳过，绝不对未知删除现场二次删盘；
+    /// - 若目标并非临时侧边（如已原地升级为持久侧边）或命中 pending 删除保护屏障则直接跳过，绝不误删持久侧边或未知删除现场；
     /// - 核验清盘后持久化 `side.native_cleaned = true`（即使闲置退订尚未关闭也落盘，避免后续共享摘要回写阻塞删父会话或关闭）；
     /// - 当已处于 `side.closed = true` 时进一步标 `deleted = true`、清除 `turns/{id}.json` 并广播 `thread/deleted`；
     /// - 墓碑记录保留在 `SavedStore` 中（配合 `merge_discovered_session` 防重导）；若临时被外部文件锁阻挡，待后续主会话删除或下次启动清盘。
     pub(super) async fn cleanup_ephemeral_side_native(&self, c: &Conversation) -> bool {
-        if crate::session_store_bridge::is_blocked_by_deletion_barrier(
-            &self.deletions,
-            &c.config.instance_id(),
-            &c.native_id,
-            &c.superseded_native_ids,
-        ) {
+        if c.side_ephemeral() != Some(true)
+            || crate::session_store_bridge::is_blocked_by_deletion_barrier(
+                &self.deletions,
+                &c.config.instance_id(),
+                &c.native_id,
+                &c.superseded_native_ids,
+            )
+        {
             return false;
         }
         let already_cleaned =
@@ -2080,7 +2103,13 @@ impl Antigravity {
         let inst_id = c.config.instance_id();
         let discovery_gate = self.lock(&format!("discover:{inst_id}")).await;
         let _discovery_guard = discovery_gate.lock().await;
-        if !self.cleanup_native_disk_unlocked(c).await {
+        let still_ephemeral = self
+            .saved
+            .read_snapshot()
+            .conversations
+            .get(&c.id)
+            .is_some_and(|latest| latest.side_ephemeral() == Some(true));
+        if !still_ephemeral || !self.cleanup_native_disk_unlocked(c).await {
             return false;
         }
         self.finalize_cleaned_ephemeral_side(&c.id).await;
@@ -2266,7 +2295,11 @@ impl Antigravity {
 
             let target_conv = {
                 let mut saved = self.saved.lock().await;
-                if let Some(conv) = saved.conversations.get_mut(&id) {
+                if let Some(conv) = saved
+                    .conversations
+                    .get_mut(&id)
+                    .filter(|conv| !conv.deleted && conv.side_ephemeral() == Some(true))
+                {
                     if let Some(side) = conv.side.as_mut() {
                         if close_ok {
                             // 对齐 Codex side_idle.rs：临时侧边 3 小时闲置退订同步置 idle_released 与 expired，
@@ -2279,17 +2312,18 @@ impl Antigravity {
                     }
                     let cloned = conv.clone();
                     let _ = self.persist_locked(&mut saved, None).await;
-                    Some(cloned)
+                    Some((cloned, true))
                 } else {
                     None
                 }
             };
 
+            let Some((conv, _)) = target_conv else {
+                continue;
+            };
             if close_ok {
-                if let Some(conv) = target_conv {
-                    // 临时侧边闲置退订后仅在盘面清理原生 `.db`，内存/turns 仍保留只读正文供用户查阅。
-                    let _ = self.cleanup_ephemeral_side_native(&conv).await;
-                }
+                // 临时侧边闲置退订后仅在盘面清理原生 `.db`，内存/turns 仍保留只读正文供用户查阅。
+                let _ = self.cleanup_ephemeral_side_native(&conv).await;
                 self.publish(json!({
                     "method": "remote/sideIdleReleased",
                     "params": { "threadId": id, "ephemeral": true },

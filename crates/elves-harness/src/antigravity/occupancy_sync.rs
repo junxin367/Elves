@@ -1614,22 +1614,50 @@ impl Antigravity {
     }
 
     /// 检测已有原生会话实际归属的 Antigravity 数据目录（`antigravity` / `antigravity-cli` / `antigravity-ide`），
-    /// 供 `agy acp --app-data-dir` 定位轨迹库，避免桌面 App 会话续聊时触发 `trajectory not found`。
+    /// 优先通过 `spawn_blocking` 读取本机或 WSL UNC 目录；WSL 非默认 Linux 用户（如 `0700` 目录）导致 UNC 无权穿透时，
+    /// 回退通过无窗口常驻 WSL Python Worker 以目标用户身份核实，并在环境故障时保留底层错误供写操作区分 503 与 409。
+    pub(super) async fn probe_session_app_data_dir(
+        &self,
+        config: &EnvConfig,
+        root: Option<PathBuf>,
+        native_id: &str,
+    ) -> anyhow::Result<Option<&'static str>> {
+        if !local_store::valid_native_id(native_id) {
+            return Ok(None);
+        }
+        #[cfg(test)]
+        let has_test_root = self.test_gemini_root.lock().unwrap().is_some();
+        #[cfg(not(test))]
+        let has_test_root = false;
+
+        if let Some(gemini_root) = root {
+            let nid = native_id.to_owned();
+            let local_hit = tokio::task::spawn_blocking(move || {
+                local_store::detect_session_app_data_dir(&gemini_root, &nid)
+            })
+            .await
+            .map_err(|err| anyhow::anyhow!("Antigravity 本地会话目录探测任务异常结束：{err}"))?;
+            if local_hit.is_some() || config.is_local() || has_test_root {
+                return Ok(local_hit);
+            }
+        } else if config.is_local() || has_test_root {
+            anyhow::bail!("无法确定本机 Antigravity 数据目录");
+        }
+        local_store::detect_wsl_session_app_data_dir(&config.distribution, &config.user, native_id)
+            .await
+    }
+
+    /// 供 `agy acp --app-data-dir` 与后台发现同步定位轨迹库（探测失败时回退默认目录）。
     pub(super) async fn resolve_session_app_data_dir(
+        &self,
+        config: &EnvConfig,
         root: Option<PathBuf>,
         native_id: &str,
     ) -> Option<&'static str> {
-        if !local_store::valid_native_id(native_id) {
-            return None;
-        }
-        let gemini_root = root?;
-        let native_id = native_id.to_owned();
-        tokio::task::spawn_blocking(move || {
-            local_store::detect_session_app_data_dir(&gemini_root, &native_id)
-        })
-        .await
-        .ok()
-        .flatten()
+        self.probe_session_app_data_dir(config, root, native_id)
+            .await
+            .ok()
+            .flatten()
     }
 
     /// 校验被动转录同步持 `saved` 锁后的 7 项基础防漂移守卫：

@@ -2929,11 +2929,13 @@ impl Antigravity {
             return Ok(false);
         };
         let effective_cwd = c.effective_cwd().to_owned();
-        let app_data_dir = Self::resolve_session_app_data_dir(
-            self.resolve_gemini_root(&c.config).await,
-            &c.native_id,
-        )
-        .await;
+        let app_data_dir = self
+            .resolve_session_app_data_dir(
+                &c.config,
+                self.resolve_gemini_root(&c.config).await,
+                &c.native_id,
+            )
+            .await;
         // 后台 ACP 同步会短暂以 `session/load` 打开目标原生会话；持有过渡租约直至 `client.close()` 退出释放锁句柄，
         // 避免并发侧栏或详情刷新把 Elves 自己的同步进程误判为外部占用。
         let _sync_lease = self.acquire_owned_session_lease(

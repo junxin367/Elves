@@ -148,6 +148,146 @@ pub(crate) fn detect_session_app_data_dir(
     None
 }
 
+pub(crate) fn parse_detected_app_data_dir(raw: &[u8]) -> Option<&'static str> {
+    let text = std::str::from_utf8(raw).ok()?.trim();
+    match text {
+        "antigravity-cli" => Some("antigravity-cli"),
+        "antigravity" => Some("antigravity"),
+        "antigravity-ide" => Some("antigravity-ide"),
+        _ => None,
+    }
+}
+
+const WSL_DETECT_APP_DATA_DIR_SCRIPT_SOURCE: &str = r#"import os, stat, sys
+
+PRODUCTS = ("antigravity-cli", "antigravity", "antigravity-ide")
+EXTS = ("db", "pb")
+
+def safe_inside(base, target):
+    return target == base or target.startswith(base.rstrip("/") + "/")
+
+def safe_descendant(root_real, parts):
+    cur = root_real
+    last_st = None
+    for i, part in enumerate(parts):
+        if not part or part in (".", "..") or "/" in part or "\\" in part or "\x00" in part:
+            return None
+        cur = os.path.join(cur, part)
+        try:
+            st = os.lstat(cur)
+        except OSError:
+            return None
+        if stat.S_ISLNK(st.st_mode):
+            return None
+        if i + 1 < len(parts) and not stat.S_ISDIR(st.st_mode):
+            return None
+        last_st = st
+    real = os.path.realpath(cur)
+    if not safe_inside(root_real, real):
+        return None
+    return last_st
+
+def main():
+    if len(sys.argv) < 2:
+        return
+    sid = sys.argv[1].strip()
+    if not sid or len(sid) > 128:
+        return
+    gemini = os.path.expanduser("~/.gemini")
+    try:
+        root_st = os.stat(gemini)
+    except OSError:
+        return
+    if not stat.S_ISDIR(root_st.st_mode):
+        return
+    root_real = os.path.realpath(gemini)
+    for prod in PRODUCTS:
+        for ext in EXTS:
+            st = safe_descendant(root_real, (prod, "conversations", f"{sid}.{ext}"))
+            if st is not None and stat.S_ISREG(st.st_mode):
+                sys.stdout.write(prod)
+                return
+    for prod in PRODUCTS:
+        st = safe_descendant(root_real, (prod, "brain", sid))
+        if st is not None and stat.S_ISDIR(st.st_mode):
+            sys.stdout.write(prod)
+            return
+
+main()
+"#;
+
+static WSL_DETECT_APP_DATA_DIR_SCRIPT: crate::wsl_python::CachedScript =
+    crate::wsl_python::CachedScript::new(
+        "wsl_detect_app_data_dir.py",
+        WSL_DETECT_APP_DATA_DIR_SCRIPT_SOURCE,
+    );
+
+/// 在目标 WSL 发行版与用户内只读检测指定原生会话归属的产品目录（归属优先级与 `detect_session_app_data_dir` 一致）。
+/// 供 Windows UNC 因非默认 Linux 用户目录权限（如 `0700`）无法直接读取时安全回退核验。
+pub(crate) async fn detect_wsl_session_app_data_dir(
+    distribution: &str,
+    user: &str,
+    native_id: &str,
+) -> anyhow::Result<Option<&'static str>> {
+    if !valid_native_id(native_id) {
+        return Ok(None);
+    }
+    anyhow::ensure!(cfg!(windows), "WSL Antigravity 实例需要 Windows WSL2");
+    anyhow::ensure!(
+        super::super::preferences::valid_distribution_name(distribution)
+            && valid_wsl_username(user),
+        "Antigravity WSL 配置无效"
+    );
+    if let Some((remaining, last_err)) = super::wsl_lifecycle::check_wsl_backoff(distribution) {
+        anyhow::bail!(
+            "{}",
+            super::wsl_lifecycle::format_wsl_backoff_error(distribution, remaining, &last_err)
+        );
+    }
+    let script_args = [native_id];
+    let output =
+        match crate::wsl_worker::run_pooled_script(&crate::wsl_worker::PooledScriptRequest {
+            distribution,
+            user,
+            cd: Some("~"),
+            login_shell: false,
+            script: &WSL_DETECT_APP_DATA_DIR_SCRIPT,
+            script_args: &script_args,
+            stdin_bytes: b"",
+            timeout: std::time::Duration::from_secs(6),
+            max_stdout_bytes: 256,
+            max_stderr_bytes: MAX_DISCOVERY_STDERR_BYTES,
+            logger: None,
+        })
+        .await
+        {
+            Ok(out) => out,
+            Err(crate::wsl_python::RunError::Timeout(_)) => {
+                anyhow::bail!("WSL Antigravity 会话数据目录探测超时");
+            }
+            Err(crate::wsl_python::RunError::StdoutLimitExceeded { .. }) => {
+                anyhow::bail!("WSL Antigravity 会话数据目录探测输出异常超限");
+            }
+            Err(crate::wsl_python::RunError::Io(err)) => {
+                return Err(err.into());
+            }
+        };
+    if !output.status.success() {
+        let detail = super::wsl_lifecycle::classify_and_record_wsl_output(
+            distribution,
+            output.status,
+            &output.stdout,
+            &output.stderr,
+            true,
+            |text| (!text.is_empty()).then(|| text.to_owned()),
+        )
+        .unwrap_or_else(|| format!("WSL 会话目录探测退出码 {:?}", output.status.code()));
+        anyhow::bail!("{detail}");
+    }
+    super::wsl_lifecycle::record_wsl_success(distribution);
+    Ok(parse_detected_app_data_dir(&output.stdout))
+}
+
 const MAX_DISCOVERY_TITLE_CHARS: usize = 512;
 const MAX_DISCOVERY_CWD_CHARS: usize = 4096;
 const MAX_DISCOVERY_STDOUT_BYTES: usize = 4 * 1024 * 1024;

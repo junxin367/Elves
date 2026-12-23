@@ -2158,6 +2158,7 @@ async fn side_slash_first_turn_concurrent_steering_and_rewound_parent_boundary_r
 async fn persist_ephemeral_side_thread_in_place_and_reject_invalid_targets() {
     let (dir, ag, auth, _rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
     let tid = "antigravity-audit";
+    let parent_native_uuid = "00000000-0000-4000-8000-000000000777";
     let fake_gemini = tempfile::tempdir().unwrap();
     *ag.test_gemini_root.lock().unwrap() = Some(fake_gemini.path().to_path_buf());
     let conv_dir = fake_gemini
@@ -2166,6 +2167,7 @@ async fn persist_ephemeral_side_thread_in_place_and_reject_invalid_targets() {
         .join("conversations");
     std::fs::create_dir_all(&conv_dir).unwrap();
     let calls_log = fake_gemini.path().join("persist-side-acp.jsonl");
+    std::fs::write(&calls_log, "").unwrap();
     let side_js = build_fake_acp_server_js(
         &calls_log,
         &fake_gemini.path().join("persist-side-counter.txt"),
@@ -2178,6 +2180,15 @@ async fn persist_ephemeral_side_thread_in_place_and_reject_invalid_targets() {
     const sid = '00000000-0000-4000-8000-' + String(n).padStart(12, '0');
     reply(q.id, {
       sessionId: sid,
+      models: DEFAULT_MODELS,
+      modes: DEFAULT_MODES,
+      configOptions: BASE_CONFIG_OPTIONS
+    });
+    return;
+  }
+  if (q.method === 'session/resume') {
+    reply(q.id, {
+      sessionId: q.params.sessionId,
       models: DEFAULT_MODELS,
       modes: DEFAULT_MODES,
       configOptions: BASE_CONFIG_OPTIONS
@@ -2198,17 +2209,18 @@ async fn persist_ephemeral_side_thread_in_place_and_reject_invalid_targets() {
     let parent_inst_id = {
         let mut saved = ag.saved.lock().await;
         let c = saved.conversations.get_mut(tid).unwrap();
-        c.native_id = "00000000-0000-4000-8000-000000000777".into();
+        c.native_id = parent_native_uuid.into();
         configure_fork_source(c, &fake_exe);
         c.supports_native_side = Some(true);
-        c.supports_native_goal = Some(true);
+        // 模拟父会话初始尚未落盘 supports_native_goal，验证临时侧边期间异步到达的 /goal 能力在转持久并重启后不丢失。
+        c.supports_native_goal = None;
         let inst = c.config.instance_id();
         ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
         inst
     };
     set_persistent_side_threads(dir.path(), &parent_inst_id, false);
 
-    // 1) 创建临时侧边并发言：创建回执、详情与关联列表均声明 canPersist=true。
+    // 1) 创建临时侧边并发言：异步收到 available_commands_update(/goal) 后临时态仍压制为 false，但底层已记录。
     let created = ag
         .command("createSideThread", &json!({ "threadId": tid }), &auth)
         .await
@@ -2220,6 +2232,18 @@ async fn persist_ephemeral_side_thread_in_place_and_reject_invalid_targets() {
     let side_native = ag.conversation(&side_id).await.unwrap().native_id;
     std::fs::write(conv_dir.join(format!("{side_native}.db")), b"sqlite-stub").unwrap();
 
+    ag.record_available_commands(&side_id, vec![json!({ "name": "goal" })], true)
+        .await;
+    let detail_while_temp = ag.detail_authorized(&side_id, Some(&auth)).await.unwrap();
+    assert_eq!(
+        detail_while_temp["thread"]["capabilities"]["goalComposer"],
+        false
+    );
+    assert_eq!(
+        detail_while_temp["thread"]["nativeCapabilities"]["goal"],
+        false
+    );
+
     ag.command(
         "send",
         &json!({ "threadId": side_id, "prompt": "记录持久方案" }),
@@ -2230,6 +2254,29 @@ async fn persist_ephemeral_side_thread_in_place_and_reject_invalid_targets() {
     let rel_before = ag.related_threads(tid).await.unwrap();
     assert_eq!(rel_before["sideThreads"][0]["ephemeral"], true);
     assert_eq!(rel_before["sideThreads"][0]["canPersist"], true);
+
+    // 同时创建一个 0 轮未发言的临时侧边（boundary_injected == false），稍后一并离线转持久并跨重启发言。
+    let unspoken_side_id = ag
+        .command("createSideThread", &json!({ "threadId": tid }), &auth)
+        .await
+        .unwrap()["threadId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let unspoken_native = ag.conversation(&unspoken_side_id).await.unwrap().native_id;
+    std::fs::write(
+        conv_dir.join(format!("{unspoken_native}.db")),
+        b"sqlite-stub",
+    )
+    .unwrap();
+    assert!(
+        !ag.conversation(&unspoken_side_id)
+            .await
+            .unwrap()
+            .side
+            .unwrap()
+            .boundary_injected
+    );
 
     // 2) 错误父 ID 与普通主会话必须拒绝。
     assert_eq!(
@@ -2257,7 +2304,9 @@ async fn persist_ephemeral_side_thread_in_place_and_reject_invalid_targets() {
         Some(409)
     );
 
-    // 3) 原地升级为持久侧边（含重复调用幂等）：解锁目标能力、关闭标签保留历史、重启不失效。
+    // 3) 关闭存活运行时后原地升级为持久侧边（走离线查盘 + 重复调用幂等）：解锁目标能力、关闭标签保留历史、拒绝按临时侧边误清盘。
+    let stale_ephemeral_snapshot = ag.conversation(&side_id).await.unwrap();
+    assert_eq!(stale_ephemeral_snapshot.side_ephemeral(), Some(true));
     close_all_runtimes(&ag).await;
     let persisted = ag
         .command(
@@ -2275,6 +2324,34 @@ async fn persist_ephemeral_side_thread_in_place_and_reject_invalid_targets() {
     assert_eq!(persisted["thread"]["canPersist"], false);
     assert_eq!(persisted["thread"]["attachedToThreadId"], tid);
     assert_eq!(persisted["thread"]["capabilities"]["goalComposer"], true);
+    // 即使在途任务持有转持久前的旧 ephemeral=true 快照进入 cleanup_ephemeral_side_native，二次守卫也必须拒绝删盘与置位 native_cleaned。
+    assert!(
+        !ag.cleanup_ephemeral_side_native(&stale_ephemeral_snapshot)
+            .await
+    );
+    assert!(conv_dir.join(format!("{side_native}.db")).is_file());
+    assert!(
+        !ag.conversation(&side_id)
+            .await
+            .unwrap()
+            .side
+            .unwrap()
+            .native_cleaned
+    );
+
+    let persisted_unspoken = ag
+        .command(
+            "persistSideThread",
+            &json!({ "threadId": unspoken_side_id, "parentThreadId": tid }),
+            &auth,
+        )
+        .await
+        .unwrap();
+    assert_eq!(persisted_unspoken["ephemeral"], false);
+    assert_eq!(
+        persisted_unspoken["thread"]["capabilities"]["goalComposer"],
+        true
+    );
 
     let persisted_again = ag
         .command(
@@ -2300,8 +2377,18 @@ async fn persist_ephemeral_side_thread_in_place_and_reject_invalid_targets() {
         .unwrap();
     assert_eq!(close_res["historyRetained"], true);
 
+    // 4) 模拟关闭并重启服务：
+    //    - 冷态（未拉起 ACP）首屏详情仍保留已持久化的 goalComposer=true；
+    //    - 已发言转持久侧边再次 send 时经 session/resume 重注入 systemPrompt.append 且不重复加物理分界；
+    //    - 0 轮未发言转持久侧边首次 send 时经 session/resume 重注入 systemPrompt.append 并补注入唯一物理分界。
     let ag_restarted = Antigravity::open_for_test(dir.path()).unwrap();
     *ag_restarted.test_gemini_root.lock().unwrap() = Some(fake_gemini.path().to_path_buf());
+    let cold_detail = ag_restarted
+        .detail_authorized(&side_id, Some(&auth))
+        .await
+        .unwrap();
+    assert_eq!(cold_detail["thread"]["capabilities"]["goalComposer"], true);
+    assert_eq!(cold_detail["thread"]["nativeCapabilities"]["goal"], true);
     let hist = ag_restarted
         .history_authorized(&json!({ "threadId": side_id }), Some(&auth))
         .await
@@ -2309,7 +2396,67 @@ async fn persist_ephemeral_side_thread_in_place_and_reject_invalid_targets() {
     assert_eq!(hist["ephemeral"], false);
     assert_eq!(hist["data"].as_array().unwrap().len(), 1);
 
-    // 4) 原生磁盘数据已缺失且无存活运行时的临时侧边拒绝转为持久侧边。
+    let before_restart_sends = std::fs::read_to_string(&calls_log).unwrap().lines().count();
+    ag_restarted
+        .command(
+            "send",
+            &json!({ "threadId": side_id, "prompt": "重启后继续完善方案" }),
+            &auth,
+        )
+        .await
+        .unwrap();
+    ag_restarted
+        .command(
+            "send",
+            &json!({ "threadId": unspoken_side_id, "prompt": "未发言转持久后的第一问" }),
+            &auth,
+        )
+        .await
+        .unwrap();
+    ag_restarted
+        .command(
+            "send",
+            &json!({ "threadId": unspoken_side_id, "prompt": "未发言转持久后的第二问" }),
+            &auth,
+        )
+        .await
+        .unwrap();
+
+    let restart_calls = read_acp_calls(&calls_log, before_restart_sends);
+    for expected_nid in [&side_native, &unspoken_native] {
+        let resume_call = restart_calls
+            .iter()
+            .find(|c| c["method"] == "session/resume" && c["params"]["sessionId"] == *expected_nid)
+            .unwrap_or_else(|| panic!("重启续聊侧边 {expected_nid} 必须走 session/resume"));
+        let append = resume_call["params"]["_meta"]["antigravity"]["systemPrompt"]["append"]
+            .as_str()
+            .expect("重启恢复转持久侧边必须重注入 _meta.antigravity.systemPrompt.append");
+        assert_side_system_prompt(append, parent_native_uuid);
+    }
+
+    let side_prompts = read_session_prompts(&calls_log, &side_native);
+    assert_eq!(side_prompts.len(), 2);
+    assert!(side_prompts[0].starts_with("<side_conversation_boundary>\n"));
+    assert_eq!(
+        side_prompts[1], "重启后继续完善方案",
+        "转持久前已注入过物理分界的侧边，重启后续聊绝不得重复注入"
+    );
+
+    let unspoken_prompts = read_session_prompts(&calls_log, &unspoken_native);
+    assert_eq!(unspoken_prompts.len(), 2);
+    assert!(
+        unspoken_prompts[0].starts_with("<side_conversation_boundary>\n")
+            && unspoken_prompts[0].contains(parent_native_uuid)
+            && unspoken_prompts[0].ends_with("未发言转持久后的第一问"),
+        "0 轮未发言转持久侧边重启后首条普通消息必须补注入物理分界"
+    );
+    assert_eq!(
+        unspoken_prompts[1], "未发言转持久后的第二问",
+        "0 轮未发言转持久侧边第二条消息绝不得重复注入物理分界"
+    );
+
+    // 5) 原生磁盘数据已缺失且无存活运行时的临时侧边拒绝转为持久侧边（409）；
+    //    WSL 实例在 UNC 未命中且 WSL 探测不可达时返回 503，绝不误报 409 本地数据已缺失。
     let orphan_side = ag_restarted
         .command("createSideThread", &json!({ "threadId": tid }), &auth)
         .await
@@ -2331,4 +2478,25 @@ async fn persist_ephemeral_side_thread_in_place_and_reject_invalid_targets() {
             .map(|e| e.status_code()),
         Some(409)
     );
+    *ag_restarted.test_gemini_root.lock().unwrap() = None;
+    {
+        let mut saved = ag_restarted.saved.lock().await;
+        let conv = saved.conversations.get_mut(&orphan_side).unwrap();
+        conv.config.distribution = "invalid/distro".into();
+        conv.config.user = "elves-test".into();
+    }
+    assert_eq!(
+        ag_restarted
+            .command(
+                "persistSideThread",
+                &json!({ "threadId": orphan_side, "parentThreadId": tid }),
+                &auth,
+            )
+            .await
+            .unwrap_err()
+            .downcast_ref::<ApiError>()
+            .map(|e| e.status_code()),
+        Some(503)
+    );
+    close_all_runtimes(&ag_restarted).await;
 }

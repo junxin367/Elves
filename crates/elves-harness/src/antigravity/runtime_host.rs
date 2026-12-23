@@ -137,7 +137,8 @@ impl Antigravity {
         let app_data_dir = if create_new || c.native_id.is_empty() {
             None
         } else {
-            Self::resolve_session_app_data_dir(gemini_root.clone(), &c.native_id).await
+            self.resolve_session_app_data_dir(&c.config, gemini_root.clone(), &c.native_id)
+                .await
         };
         // /usage 使用默认 CLI 数据目录；桌面或 IDE 专用目录的登录结果不能给 CLI 额度标注账号或等级。
         let account = if matches!(app_data_dir, None | Some("antigravity-cli")) {
