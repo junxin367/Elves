@@ -6989,3 +6989,129 @@ test("OPT-036：HooksSection 受管钩子（elves-antigravity-cmd-timeout）在 
     harness.unmount();
   }
 });
+
+test("会话实例设置缓存失效：remote/settingsChanged 更高版本须穿透 60s 热缓存并中止在途旧读取，同版本回显不误删缓存", async () => {
+  const fingerprints = {
+    "antigravity:local": { id: "antigravity:local", backend: "antigravity", environmentId: "local", executable: "agy.exe", installed: true },
+    "codex:local": { id: "codex:local", backend: "codex", environmentId: "local", executable: "codex.exe", installed: true },
+  };
+  let readCount = 0;
+  let blockRead = false;
+  let startedResolve = null;
+  let abortedInflight = false;
+  let nextAgyPayload = {
+    ok: true,
+    instanceId: "antigravity:local",
+    backend: "antigravity",
+    section: "general",
+    installed: true,
+    readOnly: false,
+    settingsEpoch: "ep-1",
+    instanceRevision: 10,
+    revision: "rev-1",
+    preferenceRevision: "pref-1",
+    connection: { mode: "account", authenticated: true, email: "junes@example.com", plan: null, canConfigureApi: false, canLogin: false, canLogout: true },
+    settings: {},
+  };
+
+  const adapter = instAdapterMod.createInstanceSettingsAdapter(
+    {
+      get: async () => {
+        throw new Error("unexpected GET");
+      },
+      post: async (apiPath, body, opts) => {
+        assert.equal(apiPath, "/api/settings/instance");
+        readCount += 1;
+        if (body.instanceId === "codex:local") {
+          return {
+            ok: true,
+            instanceId: "codex:local",
+            backend: "codex",
+            section: "general",
+            installed: true,
+            readOnly: false,
+            settingsEpoch: "ep-1",
+            instanceRevision: 10,
+            revision: "rev-codex-1",
+            preferenceRevision: "pref-codex-1",
+            connection: {
+              mode: "account",
+              authenticated: true,
+              email: "codex@example.com",
+              plan: "Plus",
+              canConfigureApi: false,
+              canLogin: false,
+              canLogout: true,
+            },
+            settings: { todo: true, memories: true, multiAgent: false, goals: false },
+          };
+        }
+        if (blockRead && opts?.signal) {
+          startedResolve?.();
+          startedResolve = null;
+          return await new Promise((_resolve, reject) => {
+            opts.signal.addEventListener("abort", () => {
+              abortedInflight = true;
+              reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+            });
+          });
+        }
+        return nextAgyPayload;
+      },
+    },
+    {
+      getScope: () => "scope-sub-badge",
+      getEpoch: () => "ep-1",
+      resolveInstance: id => fingerprints[id] ?? null,
+    },
+  );
+
+  // 1) 预热缓存：Antigravity 暂缺订阅等级，Codex 正常缓存
+  const initialAgy = await adapter.readInstanceSettings("antigravity:local", "general");
+  assert.equal(initialAgy.connection.plan, null);
+  await adapter.readInstanceSettings("codex:local", "general");
+  assert.equal(readCount, 2);
+
+  // 2) 同 epoch 且 instanceRevision <= 缓存版本（保存回显）不得误标脏
+  adapter.handleSharedSettingsChange({ instance: true, instanceId: "antigravity:local", epoch: "ep-1", instanceRevision: 10 });
+  assert.equal(adapter.peekInstanceSettings("antigravity:local", "general")?.fresh, true);
+  assert.equal(adapter.peekInstanceSettings("antigravity:local", "general")?.blocked, false);
+  await adapter.readInstanceSettings("antigravity:local", "general");
+  assert.equal(readCount, 2, "同版本事件回显不得触发冗余重读");
+
+  // 3) 其他实例的更高版本事件不影响 Antigravity 缓存
+  adapter.handleSharedSettingsChange({ instance: true, instanceId: "codex:local", epoch: "ep-1", instanceRevision: 11 });
+  assert.equal(adapter.peekInstanceSettings("antigravity:local", "general")?.fresh, true);
+  assert.equal(adapter.peekInstanceSettings("codex:local", "general")?.fresh, false);
+
+  // 4) Antigravity 在 60s 窗口内收到更高 instanceRevision 事件：立即标脏、中止在途旧读取，并拉到最新 Ultra
+  blockRead = true;
+  const inflightStarted = new Promise(resolve => {
+    startedResolve = resolve;
+  });
+  const staleInflight = adapter.readInstanceSettings("antigravity:local", "general", { bypassFresh: true }).catch(err => err);
+  await inflightStarted;
+  blockRead = false;
+  nextAgyPayload = {
+    ...nextAgyPayload,
+    instanceRevision: 12,
+    connection: { ...nextAgyPayload.connection, plan: "Ultra" },
+  };
+  adapter.handleSharedSettingsChange({ instance: true, instanceId: "antigravity:local", epoch: "ep-1", instanceRevision: 12 });
+  const staleErr = await staleInflight;
+  assert.equal(abortedInflight, true, "收到更高版本实例变更事件须中止在途旧请求");
+  assert.equal(staleErr?.name, "AbortError");
+  assert.equal(adapter.peekInstanceSettings("antigravity:local", "general")?.fresh, false);
+  assert.equal(adapter.peekInstanceSettings("antigravity:local", "general")?.blocked, true);
+
+  const refreshed = await adapter.readInstanceSettings("antigravity:local", "general");
+  assert.equal(refreshed.connection.plan, "Ultra", "失效后下次读取须绕过 60s 热缓存拿到补齐后的订阅等级");
+  assert.equal(refreshed.instanceRevision, 12);
+
+  // 5) 接线守卫：SettingsPage 与 InstanceRuntimeCard 均须转发变更并跳过已覆盖版本的冗余刷新
+  const settingsPageSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/SettingsPage.tsx"), "utf8");
+  const cardSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/instances/InstanceRuntimeCard.tsx"), "utf8");
+  assert.match(settingsPageSrc, /adapters\.instance\.handleSharedSettingsChange\?\.\(change\);/, "SettingsPage 须在共享设置订阅中转发实例变更以失效后台缓存");
+  assert.match(cardSrc, /instanceAdapter\.handleSharedSettingsChange\?\.\(change\);/, "InstanceRuntimeCard 须幂等调用 handleSharedSettingsChange");
+  assert.match(cardSrc, /if\s*\(cached\?\.fresh\s*&&\s*!cached\.blocked\)\s*return;/, "InstanceRuntimeCard 在缓存已覆盖当前版本时须跳过冗余重读");
+});

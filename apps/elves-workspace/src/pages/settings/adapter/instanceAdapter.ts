@@ -19,6 +19,7 @@ import {
   validateInstanceSettingsResponse,
 } from "../model/instanceSettingsModel";
 import type { SettingsReadCacheBridge } from "../runtimeBridge";
+import type { SharedSettingsCacheChangeEvent } from "./configAdapter";
 import type { SettingsHttpClient } from "./httpClient";
 
 const SETTINGS_FRESH_MS = 60_000;
@@ -130,6 +131,8 @@ export interface InstanceSettingsAdapter {
     instance?: InstanceFingerprint | null,
   ) => InstanceSettingsPayload;
   invalidateInstanceSettings: (instanceId?: string) => void;
+  /** 响应服务端 remote/settingsChanged(kind:"instance")，按 epoch/instanceRevision 失效过期缓存并中止在途旧读取。 */
+  handleSharedSettingsChange?: (change: SharedSettingsCacheChangeEvent) => void;
   purgeInstanceSettings: (instanceId?: string, section?: InstanceSettingsSection) => void;
   abortInstanceSettingsRead: (instanceId: string, section: InstanceSettingsSection, instance?: InstanceFingerprint | null) => void;
   clearAllCaches: () => void;
@@ -574,6 +577,34 @@ export function createInstanceSettingsAdapter(client: SettingsHttpClient, ctx: I
     }
   };
 
+  // 按 6072e9be6 恢复（assets/harness/features/settings/instance-settings-cache.js 末尾）：
+  // 服务端推送 remote/settingsChanged(kind:"instance") 时（如 Antigravity 登录后补齐订阅等级），
+  // 立即将匹配实例的热缓存标脏并中止在途旧请求，避免被 60s SETTINGS_FRESH_MS 吞掉；
+  // 仅当缓存已含同 epoch 且不低于事件 instanceRevision 的快照时跳过，避免自身保存回显引发冗余重读。
+  const handleSharedSettingsChange = (change: SharedSettingsCacheChangeEvent) => {
+    if (!change?.instance) return;
+    resetOnOwnerChange();
+    const epoch = change.epoch || ctx.getEpoch?.() || "";
+    const revision = change.instanceRevision;
+    const hasValidRevision = typeof revision === "number" && Number.isSafeInteger(revision) && revision >= 0;
+    for (const entry of entries.values()) {
+      if (change.instanceId && entry.id !== change.instanceId) continue;
+      if (
+        epoch &&
+        hasValidRevision &&
+        entry.value?.settingsEpoch === epoch &&
+        typeof entry.value.instanceRevision === "number" &&
+        entry.value.instanceRevision >= revision
+      ) {
+        continue;
+      }
+      entry.stale = true;
+      entry.blocked = true;
+      entry.request?.controller.abort();
+      entry.request = null;
+    }
+  };
+
   const purgeInstanceSettings = (instanceId?: string, section?: InstanceSettingsSection) => {
     if (instanceId) {
       removePersisted(instanceId, section);
@@ -888,6 +919,7 @@ export function createInstanceSettingsAdapter(client: SettingsHttpClient, ctx: I
 
     storeInstanceSettings,
     invalidateInstanceSettings,
+    handleSharedSettingsChange,
     purgeInstanceSettings,
     abortInstanceSettingsRead,
 

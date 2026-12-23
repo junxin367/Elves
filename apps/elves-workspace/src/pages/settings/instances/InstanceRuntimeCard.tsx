@@ -504,8 +504,14 @@ export function useInstanceCatalogSync(params: InstanceCatalogSyncParams) {
       setInstances(prev => applySharedPreferencesToInstances(prev, runtimeBridge.sharedSettings.getSnapshot().settings));
       setDisplayOverrides({});
       if (!change.instance || suspended || !active) return;
+      // 与 SettingsPage 保持幂等双保险（支持独立挂载 InstancesSection）：
+      // 先按 epoch/instanceRevision 失效过期缓存；若自身保存回执已覆盖该版本则跳过冗余重读，不打断当前滚动位置。
+      instanceAdapter.handleSharedSettingsChange?.(change);
       const curId = refs.selectedIdRef.current;
       if (change.instanceId && change.instanceId !== curId) return;
+      const curInst = curId ? (refs.instancesRef.current.find(item => item.id === curId) ?? null) : null;
+      const cached = curId ? instanceAdapter.peekInstanceSettings(curId, "general", curInst) : null;
+      if (cached?.fresh && !cached.blocked) return;
       const rtBusy = isRuntimeOpBusyPhase((runtimeOpsRef.current[curId] ?? DEFAULT_RUNTIME_OP).phase);
       const authBusy = isLoginOpBusyPhase((loginOpsRef.current[curId] ?? DEFAULT_LOGIN_OP).phase);
       if (busyFlags.saving || busyFlags.resettingMemories || busyFlags.detecting || busyFlags.loading || rtBusy || authBusy) {
@@ -514,7 +520,19 @@ export function useInstanceCatalogSync(params: InstanceCatalogSyncParams) {
         triggerRefresh(curId);
       }
     });
-  }, [active, busyFlags, loginOpsRef, refs, runtimeBridge.sharedSettings, runtimeOpsRef, setDisplayOverrides, setInstances, suspended, triggerRefresh]);
+  }, [
+    active,
+    busyFlags,
+    instanceAdapter,
+    loginOpsRef,
+    refs,
+    runtimeBridge.sharedSettings,
+    runtimeOpsRef,
+    setDisplayOverrides,
+    setInstances,
+    suspended,
+    triggerRefresh,
+  ]);
 
   return useCallback(async () => {
     if (busyFlags.saving || busyFlags.resettingMemories || busyFlags.detecting || busyFlags.loading || busyFlags.loginBusy || busyFlags.localRuntimeBusy)

@@ -3696,3 +3696,55 @@ async fn fresh_official_snapshot_with_force_tui_email_allows_immediate_local_sca
     assert!((forecast - 5_000_000.0).abs() < 1.0);
     service.release().await;
 }
+
+#[tokio::test]
+async fn remember_quota_login_with_email_atomically_persists_email_and_tier() {
+    let (_tmp, config, service) = open_local_agy_test("agy.exe");
+    let initial = service.quota_identity(&config).await;
+    let alice = confirm_identity(
+        &service,
+        &config,
+        &initial.scope,
+        Some("alice@example.test"),
+        Some("Google AI Pro"),
+        false,
+    )
+    .await;
+    let logged_out = confirm_identity(&service, &config, &alice.scope, None, None, true).await;
+    assert!(logged_out.signed_out);
+
+    let client = crate::antigravity::acp::AcpClient::test_closed_writer();
+    let tier = json!({ "name": "Google AI Ultra", "id": "g1-ultra-tier" });
+    service
+        .remember_quota_login_with_email(
+            &config,
+            &logged_out.scope,
+            &client,
+            Some(&tier),
+            Some("Alice@Example.Test"),
+        )
+        .await;
+
+    let merged = service.quota_identity(&config).await;
+    assert!(!merged.signed_out);
+    assert_eq!(merged.scope, alice.scope, "同邮箱重登应无缝恢复原 scope");
+    assert_eq!(merged.email.as_deref(), Some("alice@example.test"));
+    assert_eq!(merged.tier(), Some("Google AI Ultra"));
+    assert_eq!(
+        crate::antigravity::quota_identity::format_account_profile(&merged),
+        (
+            Some("alice@example.test".to_owned()),
+            Some("Ultra".to_owned())
+        )
+    );
+    assert!(
+        service
+            .pending_quota_probes
+            .lock()
+            .unwrap()
+            .get(&config.instance_id())
+            .is_none(),
+        "已提供 known_email 时不应误判缺邮箱而排队强探 TUI"
+    );
+    service.release().await;
+}

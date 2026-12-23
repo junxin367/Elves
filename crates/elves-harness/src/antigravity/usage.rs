@@ -759,7 +759,18 @@ impl Antigravity {
                 CliLoginStatus::Authenticated { email: None } | CliLoginStatus::Failed(_) => {}
             }
         }
-        if let Some(email) = resolved_email {
+        // 用户要求修复“登录后先显示邮箱、无订阅标识的时差”：
+        // 携带已确认邮箱一起执行 ACP 目录与订阅探测，成功时邮箱与 tier 在 remember_quota_login_with_email 中原子落盘并仅广播一次；
+        // 仅在非 401 探测失败时兜底补写已确认邮箱，防止账号信息丢失，同时避免 401 态覆盖未登录状态。
+        let probe_result = self
+            .probe_catalog_with_login_email(config, "", true, false, resolved_email.as_deref())
+            .await;
+        if matches!(&probe_result, Err(err) if super::acp::needs_login(err)) {
+            return;
+        }
+        if probe_result.is_err()
+            && let Some(email) = resolved_email
+        {
             for _ in 0..2 {
                 let current = self.quota_identity(config).await;
                 let (_, matched) = self
@@ -772,12 +783,6 @@ impl Antigravity {
                     break;
                 }
             }
-        }
-        let probe_result = self
-            .probe_catalog_with_options(config, "", true, false)
-            .await;
-        if matches!(&probe_result, Err(err) if super::acp::needs_login(err)) {
-            return;
         }
         let latest = self.quota_identity(config).await;
         if latest.email.is_none() {

@@ -1083,6 +1083,30 @@ impl Antigravity {
         force: bool,
         need_commands: bool,
     ) -> anyhow::Result<(CachedCatalog, CachedCommands)> {
+        self.probe_catalog_inner(config, cwd, force, need_commands, None)
+            .await
+    }
+
+    pub(super) async fn probe_catalog_with_login_email(
+        self: &Arc<Self>,
+        config: &EnvConfig,
+        cwd: &str,
+        force: bool,
+        need_commands: bool,
+        known_email: Option<&str>,
+    ) -> anyhow::Result<(CachedCatalog, CachedCommands)> {
+        self.probe_catalog_inner(config, cwd, force, need_commands, known_email)
+            .await
+    }
+
+    async fn probe_catalog_inner(
+        self: &Arc<Self>,
+        config: &EnvConfig,
+        cwd: &str,
+        force: bool,
+        need_commands: bool,
+        known_email: Option<&str>,
+    ) -> anyhow::Result<(CachedCatalog, CachedCommands)> {
         crate::instances::validate_instance_env_config(config)?;
         let inst_id = config.instance_id();
         let cwd_key = Self::command_catalog_cwd_key(config, cwd);
@@ -1171,6 +1195,7 @@ impl Antigravity {
         let catalog_epoch = self.catalog_store.epoch();
         let service = self.clone();
         let config_owned = config.clone();
+        let known_email_owned = known_email.map(str::to_owned);
         // Read-Over-WS 的 rpcCancel 可能在 session_new 创建临时磁盘会话后中止探测请求；
         // 将 ACP 临时会话创建、命令采集、优雅关闭、临时轨迹删除与缓存写入放入独立不可取消任务，
         // 彻底避免磁盘残留空白会话并复用本次探测缓存。
@@ -1312,11 +1337,12 @@ impl Antigravity {
                 }
             };
             service
-                .remember_quota_login(
+                .remember_quota_login_with_email(
                     &config_owned,
                     &account.scope,
                     &client,
                     catalog.tier.as_ref(),
+                    known_email_owned.as_deref(),
                 )
                 .await;
             spawn_cleanup(client, temp_session_id, service.clone(), config_owned);

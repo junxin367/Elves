@@ -575,11 +575,28 @@ impl Antigravity {
         client: &super::AcpClient,
         tier: Option<&serde_json::Value>,
     ) {
+        self.remember_quota_login_with_email(config, scope, client, tier, None)
+            .await;
+    }
+
+    /// 终端登录完成后传入已确认邮箱（`known_email`），与 ACP 返回的订阅等级（`tier`）一次性原子落盘并广播一次设置变更，
+    /// 避免先写空等级邮箱再写等级的两阶段闪断与重复后台探测。
+    pub(super) async fn remember_quota_login_with_email(
+        &self,
+        config: &EnvConfig,
+        scope: &str,
+        client: &super::AcpClient,
+        tier: Option<&serde_json::Value>,
+        known_email: Option<&str>,
+    ) {
         let id = config.instance_id();
         let tier = crate::account_profile::sanitize_subscription_type(
             tier.and_then(|t| t["name"].as_str()),
         );
-        let email = client.login_email().await;
+        let email = client
+            .login_email()
+            .await
+            .or_else(|| known_email.and_then(crate::account_profile::normalize_email));
         // 原子持锁观测：若 ACP 未提供邮箱且返回的订阅等级与已确认账号旧等级不同，
         // 暂不将新等级覆写到旧账号的 SQLite 档案中（防外部换号污染历史档案），转由后台 TUI 核对真实邮箱后再落盘。
         let outcome = self

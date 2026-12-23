@@ -372,10 +372,11 @@ export function SettingsPage({
     syncPlatformState();
     return bridge.sharedSettings.subscribe(change => {
       syncPlatformState();
-      // 按 6072e9be6 恢复（LP-0700）：未挂载权限/指令子页时外部实例变更同样须将缓存标为 blocked 并中止在途请求。
+      // 按 6072e9be6 恢复（LP-0700）：未挂载实例/权限/指令子页时外部实例变更同样须将缓存标脏并中止在途请求。
+      adapters.instance.handleSharedSettingsChange?.(change);
       adapters.config.handleSharedSettingsChange?.(change);
     });
-  }, [adapters.config, bridge, fromLogin]);
+  }, [adapters.config, adapters.instance, bridge, fromLogin]);
 
   // 用户要求可行时提前准备实例设置；只预读本次当前实例，点击实例页时复用缓存或同一请求，不扫描其他 CLI。（LP-0438 按 6072e9be6 恢复）
   useEffect(() => {
