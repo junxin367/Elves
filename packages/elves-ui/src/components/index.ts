@@ -45,6 +45,7 @@ export {
   CONTEXT_MENU_MIN_WIDTH,
   CONTEXT_MENU_VIEWPORT_MARGIN,
   CONTEXT_SUBMENU_OFFSET,
+  CONTEXT_SUBMENU_TOP_OFFSET,
   computeContextMenuPosition,
   computeSubmenuPosition,
   platformContextShortcuts,

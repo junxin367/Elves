@@ -368,7 +368,8 @@ test("contextMenuUtils：computeContextMenuPosition 视口四边防溢出与自�
   assert.equal(customLimit.maxHeight, 500);
 });
 
-test("contextMenuUtils：computeSubmenuPosition 优先右展、右侧不足向左翻转", () => {
+test("contextMenuUtils：computeSubmenuPosition 优先右展、右侧不足向左翻转（对齐基线 6072e9be6）", () => {
+  // 基线 assets/harness/ui/popup.js:1089-1113：水平外扩 gap = 3px（不重叠），垂直 source.top - 4px 对齐首项
   const expandRight = computeSubmenuPosition({
     parentRect: { left: 200, right: 380, top: 120, bottom: 152 },
     submenuWidth: 176,
@@ -377,19 +378,33 @@ test("contextMenuUtils：computeSubmenuPosition 优先右展、右侧不足向�
     viewportHeight: 800,
   });
   assert.equal(expandRight.direction, "right");
-  assert.ok(expandRight.left >= 370 && expandRight.left + 176 <= 1280 - 8);
+  assert.equal(expandRight.left, 383);
+  assert.equal(expandRight.top, 116);
   // 按 v0.1.3 基线（ui/popup.js:920 & S-desktop-SIDEBAR-012）：二级子菜单继续按 vh - 2*margin 计算，不被一级 360px 误伤
   assert.equal(expandRight.maxHeight, 784);
 
+  // 恰好能放下时（rightSpace = 1280 - 8 - 1093 - 3 = 176）仍向右展开
+  const exactRightEdge = computeSubmenuPosition({
+    parentRect: { left: 900, right: 1093, top: 120, bottom: 152 },
+    submenuWidth: 176,
+    submenuHeight: 120,
+    viewportWidth: 1280,
+    viewportHeight: 800,
+  });
+  assert.equal(exactRightEdge.direction, "right");
+  assert.equal(exactRightEdge.left, 1096);
+
+  // 右侧少 1px（rightSpace = 175 < 176）时向左翻转并外扩 3px 间隙
   const flipLeft = computeSubmenuPosition({
-    parentRect: { left: 1080, right: 1260, top: 120, bottom: 152 },
+    parentRect: { left: 1080, right: 1094, top: 120, bottom: 152 },
     submenuWidth: 176,
     submenuHeight: 120,
     viewportWidth: 1280,
     viewportHeight: 800,
   });
   assert.equal(flipLeft.direction, "left");
-  assert.ok(flipLeft.left >= 8 && flipLeft.left <= 1080);
+  assert.equal(flipLeft.left, 901);
+  assert.equal(flipLeft.top, 116);
 });
 
 test("组件真源约束守卫：DateTimePicker（方案 C）与 ContextMenu（方案 B）符合零偏差设计规范", () => {
@@ -648,7 +663,7 @@ test("lib/position.ts 与 contextMenuUtils：65%/35% 水平展开、visualViewpo
     viewportTop: 120,
   });
   assert.equal(shiftedSubmenu.direction, "left");
-  assert.equal(shiftedSubmenu.left, 64);
+  assert.equal(shiftedSubmenu.left, 57, "向左翻转须对齐基线 6072e9be6 外扩 3px 间隙（220 - 3 - 160 = 57）");
   assert.equal(shiftedSubmenu.top, 128, "子菜单顶边界须计入 viewportTop + 8px 安全边距");
 
   // 验证 ContextMenu 退场尺寸冻结、退场中途重开同步清 closing、先写限高再测量及 visualViewport/scroll 监听
@@ -678,6 +693,7 @@ test("lib/position.ts 与 contextMenuUtils：65%/35% 水平展开、visualViewpo
     viewportHeight: 640,
   });
   assert.equal(overlap.direction, "overlap");
+  assert.equal(overlap.left, 90);
   assert.ok(overlap.left >= 8 && overlap.left + 200 <= 360 - 8);
 });
 

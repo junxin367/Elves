@@ -9,7 +9,10 @@ export const CONTEXT_MENU_MIN_WIDTH = 176;
 // 用户选定右键/复制菜单方案 B：紧凑上下文菜单（图片复制、纯文本复制等）按内容自适应下限 112px，消除 4 字文案右侧空白。
 export const COMPACT_CONTEXT_MENU_MIN_WIDTH = 112;
 export const CONTEXT_MENU_VIEWPORT_MARGIN = 8;
-export const CONTEXT_SUBMENU_OFFSET = 4;
+// 按基线 6072e9be6 assets/harness/ui/popup.js:1089-1113 对齐：水平方向在父子菜单间留出 3px 外扩间隙（不重叠），
+// 垂直方向上移 4px（与菜单容器 padding: 4px 对应，使二级菜单首项与父项齐平）。
+export const CONTEXT_SUBMENU_OFFSET = 3;
+export const CONTEXT_SUBMENU_TOP_OFFSET = 4;
 // 按 v0.1.3 基线还原（UIP-0098 / UIP-0103，ui/popup.js:628）：一级右键操作菜单默认最大高度上限 360px（并与 80% 视口高取小，桌面与手机共用）。
 export const CONTEXT_MENU_MAX_HEIGHT = 360;
 
@@ -213,7 +216,10 @@ export interface SubmenuPositionParams {
   viewportLeft?: number;
   viewportTop?: number;
   margin?: number;
+  /** 父子菜单水平外扩间隙（默认 3px，对齐基线 6072e9be6 ui/popup.js:1090） */
   offset?: number;
+  /** 二级菜单垂直首项对齐偏移（默认 4px，对齐基线 6072e9be6 ui/popup.js:1113 的 source.top - 4） */
+  topOffset?: number;
 }
 
 export interface SubmenuPositionResult {
@@ -224,8 +230,9 @@ export interface SubmenuPositionResult {
 }
 
 /**
- * 用户要求会话右键使用两级菜单；子菜单贴父菜单优先向右，空间不足向左，窄屏无法并排时重叠展示且不额外显示返回按钮。
- * 四边沿用通用弹层的 8px 留白，父子间的间隔配合悬停延迟，便于移入子菜单；
+ * 用户要求会话右键使用两级菜单并对齐基线 6072e9be6（assets/harness/ui/popup.js:1089-1113）：
+ * 子菜单贴父菜单优先向右外扩 3px 间隙，空间不足向左外扩 3px 间隙，窄屏两侧都放不下时重叠展示且不额外显示返回按钮。
+ * 垂直方向按 row.top - 4px 对齐父项（与菜单容器 4px 内边距联动）；四边沿用通用弹层的 8px 留白，
  * 开启紧凑自适应宽度时按内容紧凑撑开（默认下限 112px，与 COMPACT_CONTEXT_MENU_MIN_WIDTH 一致）。
  */
 export function computeSubmenuPosition({
@@ -238,9 +245,11 @@ export function computeSubmenuPosition({
   viewportTop = 0,
   margin = CONTEXT_MENU_VIEWPORT_MARGIN,
   offset = CONTEXT_SUBMENU_OFFSET,
+  topOffset = CONTEXT_SUBMENU_TOP_OFFSET,
 }: SubmenuPositionParams): SubmenuPositionResult {
   const safeMargin = Math.max(0, Number.isFinite(margin) ? margin : CONTEXT_MENU_VIEWPORT_MARGIN);
-  const safeOffset = Number.isFinite(offset) ? offset : CONTEXT_SUBMENU_OFFSET;
+  const safeGap = Number.isFinite(offset) ? offset : CONTEXT_SUBMENU_OFFSET;
+  const safeTopOffset = Number.isFinite(topOffset) ? topOffset : CONTEXT_SUBMENU_TOP_OFFSET;
   const vw = Math.max(0, Number.isFinite(viewportWidth) ? viewportWidth : 0);
   const vh = Math.max(0, Number.isFinite(viewportHeight) ? viewportHeight : 0);
   const vx = Number.isFinite(viewportLeft) ? viewportLeft : 0;
@@ -250,10 +259,10 @@ export function computeSubmenuPosition({
   const minLeft = vx + safeMargin;
   const minTop = vy + safeMargin;
 
-  const rightCandidate = parentRect.right - safeOffset;
-  const leftCandidate = parentRect.left - sw + safeOffset;
-  const rightSpace = vx + vw - safeMargin - rightCandidate;
-  const leftSpace = parentRect.left + safeOffset - minLeft;
+  const rightCandidate = parentRect.right + safeGap;
+  const leftCandidate = parentRect.left - safeGap - sw;
+  const rightSpace = vx + vw - safeMargin - parentRect.right - safeGap;
+  const leftSpace = parentRect.left - safeGap - minLeft;
   const fitsRight = rightSpace >= sw;
   const fitsLeft = leftSpace >= sw;
 
@@ -270,7 +279,7 @@ export function computeSubmenuPosition({
   const maxLeft = Math.max(minLeft, vx + vw - safeMargin - sw);
   const maxTop = Math.max(minTop, vy + vh - safeMargin - sh);
   const left = clampAxis(rawLeft, minLeft, maxLeft);
-  const top = clampAxis(parentRect.top - safeOffset, minTop, maxTop);
+  const top = clampAxis(parentRect.top - safeTopOffset, minTop, maxTop);
 
   return {
     left: Math.round(left),
