@@ -627,6 +627,7 @@ test("2026-12-18 回归（UI-021）：卡片折叠与 Mermaid 源码/图表切�
   const messageViewsSource = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/workspace/conversation/MessageItemViews.tsx"), "utf8");
   const messageRowSource = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/workspace/conversation/ConversationMessageRow.tsx"), "utf8");
   const paneSource = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/workspace/conversation/ConversationPane.tsx"), "utf8");
+  const poolSource = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/workspace/conversation/MainTranscriptKeepAlivePool.tsx"), "utf8");
   const markdownViewSource = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/engines/markdown/MarkdownView.tsx"), "utf8");
 
   assert.match(messageViewsSource, /readonly onToggleOpen\?: \(\) => void;/, "EditedFilesSummaryCard 须透出 onToggleOpen 回调");
@@ -663,9 +664,9 @@ test("2026-12-18 回归（UI-021）：卡片折叠与 Mermaid 源码/图表切�
   assert.match(activityGroupSource, /onToggle=\{detailToggleHandler\}/, "ActivityGroup 须将 detailToggleHandler 传入第 2 层 CommandGroupBlock");
   assert.match(stepDetailsSource, /handlers\.onToggleStep\?\.\(next\);/, "ActivityStepItemDetails 展开/收起须在 updater 外回调 onToggleStep");
   assert.match(
-    paneSource,
+    poolSource,
     /preserveScrollResizeToken=\{state\.preserveScrollResizeToken\}/,
-    "ConversationPane 须向 VirtualizedTranscript 透传 preserveScrollResizeToken",
+    "MainTranscriptKeepAlivePool 须向 VirtualizedTranscript 透传 preserveScrollResizeToken",
   );
 });
 
@@ -1665,7 +1666,7 @@ test("2026-12-22 A->B->A 跨列宽会话切换贴底保持回归：首帧右侧�
   assert.match(readerSrc, /isScopeSwitching \? sessionOpen : sessionOpen \|\| panelSnapshot\.open \|\| panelSnapshot\.isTransitioning/);
   assert.match(readerHooksSrc, /sessionWidthRef\.current = sessionWidth;/);
   assert.match(rootAppSrc, /useLayoutEffect\(\(\) => \{\s*if \(useReaderStore\.getState\(\)\.activeScopeKey !== activeScopeKey\)/);
-  assert.match(vtSrc, /useLayoutEffect\(\(\) => \{\s*anchorExecutor\.attach\(\);\s*\}, \[anchorExecutor, itemsLength\]\);/);
+  assert.match(vtSrc, /useLayoutEffect\(\(\) => \{\s*if \(!active\) return;\s*anchorExecutor\.attach\(\);\s*\}, \[active, anchorExecutor, itemsLength\]\);/);
   assert.match(vtSrc, /const autoFollow = state\.autoFollow && \(distanceFromBottom <= BOTTOM_SNAP_THRESHOLD_PX \|\| uncompensatedGrowthOnly\);/);
   assert.match(vtSrc, /if \(!transientProgrammaticFollowGap\) \{\s*onAfterScroll\(el\);\s*\}/);
 });

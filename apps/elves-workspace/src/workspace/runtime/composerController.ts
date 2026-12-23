@@ -789,12 +789,14 @@ function createDefaultDraftBacking(): DefaultDraftBackingWithKeys {
       return fb();
     }
   };
+  const readSync = (k: string): string | null =>
+    safe(
+      () => (st ? st.getItem(k) : (mem.get(k) ?? null)),
+      () => mem.get(k) ?? null,
+    );
   return {
-    get: k =>
-      safe(
-        () => (st ? st.getItem(k) : (mem.get(k) ?? null)),
-        () => mem.get(k) ?? null,
-      ),
+    get: readSync,
+    peekSync: k => ({ hit: true, value: readSync(k) }),
     set: (k, v) => {
       // 保留真实存储异常（如磁盘满/隐私模式/失败恢复故障注入），使 saveFailedRecovery 能正常降级 sessionStorage
       // 并在两层持久化均失败时抛给调用方维持 failed 态，绝不静默吞错写入内存 Map。（fix4 G1-E：LP-0037）
@@ -4792,6 +4794,11 @@ class ComposerControllerRuntime {
     const scope = this.scope();
     this.trackDraftKey(scope, this.draftAdapter.resolveDraftKey(threadId));
     return this.draftAdapter.saveDraft(scope, threadId, draft, options);
+  };
+  peekDraftSync = (threadId: string | null | undefined) => {
+    const scope = this.scope();
+    this.trackDraftKey(scope, this.draftAdapter.resolveDraftKey(threadId));
+    return this.draftAdapter.peekDraftSync?.(scope, threadId) ?? { hit: false, record: null };
   };
   loadDraft = (threadId: string | null | undefined) => {
     const scope = this.scope();

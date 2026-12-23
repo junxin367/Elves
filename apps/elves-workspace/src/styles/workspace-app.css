@@ -250,8 +250,9 @@
     padding-right: 59px;
   }
 
-  /* 按 v0.1.3 基线还原（UIP-0137）：稳态正文滚动容器保持 overflow-x: auto；仅在 OPT-025 推栏/拖拽过渡帧抑制瞬时水平滚动条闪现 */
-  .conversation-messages-scroller--main {
+  /* 按 v0.1.3 基线还原（UIP-0137）：稳态正文滚动容器保持 overflow-x: auto；后台保活槽复用同款内边距与滚动条槽宽防止切后台触发列宽变更 */
+  .conversation-messages-scroller--main,
+  .conversation-messages-scroller--main-inactive {
     padding: 26px var(--content-padding-end, 24px) 26px var(--content-padding-start, 24px);
     scrollbar-gutter: stable both-edges;
   }
@@ -298,7 +299,8 @@
 }
 
 @media (max-width: 760px) {
-  .conversation-messages-scroller--main {
+  .conversation-messages-scroller--main,
+  .conversation-messages-scroller--main-inactive {
     padding: 22px 18px 22px 18px;
   }
 

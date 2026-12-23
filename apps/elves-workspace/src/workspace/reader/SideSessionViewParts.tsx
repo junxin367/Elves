@@ -45,6 +45,7 @@ import type { ReaderController } from "../runtime/readerController";
 import type { RuntimeTransport } from "../runtime/runtimeTransport";
 import type { ScheduledMessageController } from "../runtime/scheduledMessageController";
 import { type SidePresenceManager, buildSideSessionMetricsInput } from "../runtime/sidePresenceManager";
+import { useMainFirstGateDeferred } from "../sessionSwitchCoordinator";
 import {
   CLAUDE_GOAL_ADD_ATTACHMENTS_UNSUPPORTED_NOTICE,
   CLAUDE_GOAL_ATTACHMENTS_UNSUPPORTED_NOTICE,
@@ -640,10 +641,13 @@ export function useSideThreadLoader(params: {
     });
   }, [missingState.checking, missingState.reason, paneOnlineRef, sideController, threadId]);
 
+  const deferColdInitialLoad = useMainFirstGateDeferred(undefined);
+
   useEffect(() => {
     if (!visible || !threadId || loadedThreadRef.current === threadId) return;
+    if (!hasTurns && deferColdInitialLoad) return;
     void loadSideThread(false);
-  }, [loadSideThread, threadId, visible]);
+  }, [deferColdInitialLoad, hasTurns, loadSideThread, threadId, visible]);
 
   return { loading, errorMessage, errorCode, missingState, loadSideThread, handleRecheckMissing };
 }

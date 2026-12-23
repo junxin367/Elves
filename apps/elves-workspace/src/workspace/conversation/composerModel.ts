@@ -406,6 +406,33 @@ export function createDraftPersistenceAdapter(
 
   return {
     resolveDraftKey,
+    peekDraftSync(scope, threadId) {
+      const key = resolveDraftKey(threadId);
+      const storageKey = draftStorageKey(scope, key);
+      const cached = lastPersistedByStorageKey.get(storageKey);
+      if (cached !== undefined) {
+        return { hit: true, record: cached.record };
+      }
+      if (typeof backing.peekSync === "function") {
+        try {
+          const syncRes = backing.peekSync(storageKey);
+          if (syncRes.hit) {
+            if (!syncRes.value) {
+              lastPersistedByStorageKey.set(storageKey, { fingerprint: EMPTY_DRAFT_FINGERPRINT, record: null });
+              return { hit: true, record: null };
+            }
+            const parsed = JSON.parse(syncRes.value) as PersistedDraftRecord;
+            if (!parsed || typeof parsed.text !== "string") return { hit: true, record: null };
+            const fp = isDraftContentEmpty(parsed) ? EMPTY_DRAFT_FINGERPRINT : buildDraftContentFingerprint(parsed);
+            lastPersistedByStorageKey.set(storageKey, { fingerprint: fp, record: parsed });
+            return { hit: true, record: parsed };
+          }
+        } catch {
+          return { hit: false, record: null };
+        }
+      }
+      return { hit: false, record: null };
+    },
     async saveDraft(scope, threadId, draft, saveOptions) {
       if (!isOwnedScope(scope)) return null;
       const key = resolveDraftKey(threadId);

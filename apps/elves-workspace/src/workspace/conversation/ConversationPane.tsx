@@ -2,29 +2,20 @@ import { type ContextMenuItem, Icon, cn, copyText } from "@elves/ui";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { canForkOrRewind } from "../../../../../assets/harness/core/action-guards.js";
 import { MarkdownView } from "../../engines/markdown";
-import { type ScrollAnchorController, VirtualizedTranscript } from "../../engines/virtual";
+import type { ScrollAnchorController } from "../../engines/virtual";
 import { getProtocolSkillCatalogRevision, subscribeProtocolSkillCatalogRevision } from "../../protocol/composer/skill-catalog";
 import { useStreamPacedText } from "../../stores/streamPacerStore";
 import { resolveUserMessageSkillOptions } from "../workspaceViewProjectors";
 import { ConversationDockStage } from "./ConversationDockStage";
-import {
-  type MessageRowProps,
-  MessageVersionPager,
-  QuestionRepliesContent,
-  UserInlineSkillsStrip,
-  buildMessageRowProps,
-  renderSpecialRoleRow,
-} from "./ConversationMessageRow";
+import { type MessageRowProps, MessageVersionPager, QuestionRepliesContent, UserInlineSkillsStrip, renderSpecialRoleRow } from "./ConversationMessageRow";
 import { usePaneComposerScroll, usePaneMessageActionCaps, usePaneReadAndDockLifecycle, useTranscriptStageHistoryActions } from "./ConversationPaneActions";
-import { ConversationDefaultEmptyState, SubagentMetaHeader, notifyCopyImageStatus, useConversationPaneInteractions } from "./ConversationPaneHelpers";
+import { SubagentMetaHeader, notifyCopyImageStatus, useConversationPaneInteractions } from "./ConversationPaneHelpers";
 import {
   type ConversationPaneProps,
   type ConversationTranscriptStageProps,
   DetachedReturnLatestBar,
   MessageRowShell,
   type PaneMessageRowProps,
-  TranscriptStageHeader,
-  TranscriptTurnRowWrapper,
   buildRetryMarkdownMediaAsset,
   useMessageBubbleBindings,
   usePaneGoalController,
@@ -37,10 +28,10 @@ import {
   detachAutoFollowBeforeScrollNavigate,
   executeCopyTranscriptItem,
   isPaneAllowForkEnabled,
-  resolveLiveTurnEditFlags,
   resolvePaneCollectedQuoteCount,
 } from "./conversationPaneModel";
 import { GoalBannerCard } from "./GoalBannerCard";
+import { MainTranscriptKeepAlivePool } from "./MainTranscriptKeepAlivePool";
 import { MediaLightbox, VideoLightbox } from "./MediaLightbox";
 import { QuoteSelectionToolbar } from "./QuoteSelectionToolbar";
 import { StaticUserQuotesBar, dispatchQuoteSelectionInPane } from "./StaticUserQuotesBar";
@@ -271,9 +262,11 @@ export function MessageRow(props: PaneMessageRowProps) {
   );
 }
 
+const renderConversationMessageRow = (rowProps: PaneMessageRowProps) => <MessageRow {...rowProps} />;
+
 function ConversationTranscriptStage({ props, refs, state, handlers }: ConversationTranscriptStageProps) {
   const { pane, windowMode = "live_tail", isStreaming = false, confirmedRunning = false } = props;
-  const { isLoadingOlder = false, isAndroidContainer = false, isMobileViewport = false, creating = false } = props;
+  const { isAndroidContainer = false, isMobileViewport = false } = props;
   const isRunning = confirmedRunning === true || isStreaming;
   const isCompacting = props.compacting === true || ["pending", "running", "unknown"].includes(props.compactionState?.state ?? "");
   const history = useTranscriptStageHistoryActions({
@@ -285,7 +278,7 @@ function ConversationTranscriptStage({ props, refs, state, handlers }: Conversat
     localScrollAnchorRef: refs.localScrollAnchorRef,
   });
   const { onExpandComposerForQuote } = handlers;
-  const { handleLoadTurnOlderItems, handleScrollToVirtualTurn } = history;
+  const { handleScrollToVirtualTurn } = history;
 
   // 按 6072e9be6 恢复（LP-0556 / LP-0825）：旧位置 assets/harness/features/conversation/conversation-pane.js:3170-3173,883-921
   const handleBeforeScrollNavigate = useCallback(() => {
@@ -303,12 +296,7 @@ function ConversationTranscriptStage({ props, refs, state, handlers }: Conversat
   }, [props, windowMode]);
 
   return (
-    <div
-      id={pane.paneKind === "main" ? "messages" : undefined}
-      ref={refs.transcriptHostRef}
-      className="messages relative flex min-h-0 flex-1 flex-col"
-      onClick={handlers.onTranscriptAreaClick}
-    >
+    <div ref={refs.transcriptHostRef} className="messages relative flex min-h-0 flex-1 flex-col" onClick={handlers.onTranscriptAreaClick}>
       <UserMessageNavRail
         items={state.visibleItems}
         leftGutterPx={state.interactions.leftGutterPx}
@@ -352,107 +340,19 @@ function ConversationTranscriptStage({ props, refs, state, handlers }: Conversat
         />
       ) : null}
 
-      <VirtualizedTranscript
-        items={state.visibleItems}
-        sessionKey={state.sessionKey}
-        isStreaming={isStreaming}
-        isRunning={confirmedRunning === true}
-        hasOlderItems={props.hasOlderItems === true}
-        isLoadingOlder={history.effectiveLoadingOlder}
-        historyLoadingTurnId={history.loadingTurnId}
-        pinnedItemIds={history.pinnedItemIds}
-        settledItemIds={history.settledItemIds}
-        onAtTopLoadOlder={props.onAtTopLoadOlder ? history.handleAtTopLoadOlder : undefined}
-        nonAbsorbingResizeToken={state.nonAbsorbingResizeToken}
-        preserveScrollResizeToken={state.preserveScrollResizeToken}
-        userSendSignal={state.userSendSignal}
-        isBlockedFromReengage={isBlockedFromReengage}
-        onBottomScrollWhileBlocked={handleBottomScrollWhileBlocked}
-        onRegisterScrollToItem={refs.handleRegisterScrollToItem}
-        onVirtualScrollTargetMounted={state.interactions.handleVirtualScrollTargetMounted}
-        onUserScrollDelta={handlers.onUserScrollDelta}
-        onUserScroll={handlers.onUserScroll}
-        onBeforeJumpToBottom={handlers.onBeforeJumpToBottom}
-        isDetached={windowMode === "detached"}
-        onReturnToLatest={props.onReturnToLatest}
-        onReachedBottomRead={handlers.onReachedBottomRead}
-        scrollAnchorRef={refs.handleScrollAnchorRef}
-        onAutoFollowChange={props.onAutoFollowChange}
-        scrollContainerClassName={pane.paneKind === "main" ? "conversation-messages-scroller--main" : "px-3 py-5"}
-        header={
-          <TranscriptStageHeader
-            pane={pane}
-            forkedFrom={props.forkedFrom}
-            historyError={props.historyError}
-            historyErrorCode={props.historyErrorCode}
-            visibleItemsLength={state.visibleItems.length}
-            onRetryHistory={props.onRetryHistory}
-            onSelectForkSource={props.onSelectForkSource}
-            anyHistoryLoading={history.anyHistoryLoading}
-            isLoadingOlder={history.effectiveLoadingOlder}
-            loadingTurnId={history.loadingTurnId}
-            onRetryTopHistory={history.handleRetryTopHistory}
-          />
-        }
-        emptyState={
-          /* 用户要求（S5 & history-view.js:289 & conversation.css:471 & LP-0551 / LP-0552）：首读纯结构骨架屏、缺失态重新检查与历史同步中错误标题 */
-          props.emptyState ?? (
-            <ConversationDefaultEmptyState
-              pane={pane}
-              creating={creating}
-              historyLoading={props.historyLoading}
-              historyInitialized={props.historyInitialized}
-              historyError={props.historyError}
-              historyErrorCode={props.historyErrorCode}
-              onRetryHistory={props.onRetryHistory}
-              missingThreadError={props.missingThreadError}
-              missingThreadChecking={props.missingThreadChecking}
-              onRecheckMissingThread={props.onRecheckMissingThread}
-            />
-          )
-        }
-        renderItem={(item, idx) => {
-          const nextItem = state.visibleItems[idx + 1];
-          const isTurnBoundary = Boolean(item.turnId) && (!nextItem || nextItem.turnId !== item.turnId);
-          const showTurnGapButton = Boolean(item.turnId) && history.firstGapItemIdByTurn.get(item.turnId!) === item.id;
-          const liveFlags = resolveLiveTurnEditFlags(history.liveSlice, item);
-          return (
-            <TranscriptTurnRowWrapper
-              showTurnGapButton={showTurnGapButton}
-              turnId={item.turnId ?? undefined}
-              anyHistoryLoading={history.anyHistoryLoading}
-              isLoadingOlder={history.effectiveLoadingOlder}
-              loadingTurnId={history.loadingTurnId}
-              onLoadTurnOlderItems={handleLoadTurnOlderItems}
-              isTurnBoundary={isTurnBoundary}
-            >
-              <MessageRow
-                {...buildMessageRowProps({
-                  props,
-                  item,
-                  isLastItem: idx === state.visibleItems.length - 1,
-                  isLastUserMessage: item.role === "user" && item.id === history.lastUserMessageId,
-                  isLastVisibleTurn: Boolean(item.turnId && item.turnId === history.lastVisibleTurnId),
-                  isRunning,
-                  hasActiveDock: state.hasActiveDock,
-                  collapsedRetryCount: state.retryChainSummary.latestErrorItemId === item.id ? state.retryChainSummary.collapsedCount : 0,
-                  interactions: effectiveInteractions,
-                  onToggleActivity: handlers.onToggleActivity,
-                  onToggleActivityDetail: handlers.onToggleActivityDetail,
-                  onLoadOlderTurnItems: handleLoadTurnOlderItems,
-                })}
-                anyHistoryLoading={history.anyHistoryLoading}
-                isLoadingOlder={history.effectiveLoadingOlder}
-                loadingTurnId={history.loadingTurnId}
-                connected={props.connected !== false}
-                compacting={isCompacting}
-                messageEditReady={liveFlags.messageEditReady}
-                editableMessage={liveFlags.editableMessage}
-                itemEditable={liveFlags.itemEditable}
-                threadRequestsCount={liveFlags.threadRequestsCount}
-              />
-            </TranscriptTurnRowWrapper>
-          );
+      <MainTranscriptKeepAlivePool
+        activeSnapshot={{
+          props,
+          state,
+          refs,
+          handlers,
+          history,
+          effectiveInteractions,
+          isRunning,
+          isCompacting,
+          isBlockedFromReengage,
+          handleBottomScrollWhileBlocked,
+          renderMessageRow: renderConversationMessageRow,
         }}
       />
 

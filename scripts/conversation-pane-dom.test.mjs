@@ -7727,16 +7727,20 @@ describe("LPK-p0-dom-catalog-01", () => {
     assert.ok(mobileSideDom.epoch >= 2, "C2-0012: 手机端整页切入侧边必须递增 bindingEpoch");
 
     await session.cdp.eval(`window.__lpkP0Dom01.returnMobileParent()`);
-    await waitForPageCondition(session.cdp, `(document.getElementById("lp0085-main-mobile")?.textContent || "").includes("父主会话正文 A")`, {
-      timeoutMs: 3000,
-    });
+    await waitForPageCondition(
+      session.cdp,
+      `(document.querySelector('#lp0085-main-mobile [data-keepalive-active="true"] [role="log"]')?.textContent || "").includes("父主会话正文 A")`,
+      { timeoutMs: 3000 },
+    );
     const mobileBackDom = await session.cdp.eval(`(() => {
       const pane = document.querySelector("#lp0085-main-mobile [data-binding-epoch]");
-      const text = document.getElementById("lp0085-main-mobile")?.textContent || "";
-      return { epoch: Number(pane?.getAttribute("data-binding-epoch") || "0"), text };
+      const activeLogs = document.querySelectorAll('#lp0085-main-mobile [role="log"]');
+      const text = activeLogs[0]?.textContent || "";
+      return { epoch: Number(pane?.getAttribute("data-binding-epoch") || "0"), activeLogCount: activeLogs.length, text };
     })()`);
     assert.ok(mobileBackDom.epoch > mobileSideDom.epoch, "C2-0012: 手机端返回父主会话必须再次递增 bindingEpoch");
-    assert.ok(!mobileBackDom.text.includes("手机端实时更新"), "C2-0012: 返回父主会话后正文不得残留侧边实时消息");
+    assert.equal(mobileBackDom.activeLogCount, 1, "C2-0012: K=4 保活池下手机端容器必须保持唯一激活 role=log");
+    assert.ok(!mobileBackDom.text.includes("手机端实时更新"), "C2-0012: 返回父主会话后前台正文不得残留侧边实时消息");
     assert.deepEqual(await session.cdp.eval(`window.__convDom.getRuntimeErrors()`), [], "LP-0085 全程不得产生未捕获运行时异常");
   });
 

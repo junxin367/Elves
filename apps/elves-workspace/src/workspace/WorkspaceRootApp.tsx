@@ -216,6 +216,8 @@ import {
   useExternalOwnershipActions,
   useWorkspaceRootAux,
 } from "./useWorkspaceRootAux";
+import { mainSessionRevealGate, useMainFirstGateDeferred } from "./sessionSwitchCoordinator";
+import { type TranscriptProjectionCache, createTranscriptProjectionCache } from "./transcriptProjectionCache";
 import { WorkspaceApp } from "./WorkspaceApp";
 import {
   type BackendCapabilitySessionSnapshot,
@@ -231,7 +233,6 @@ import {
   projectPendingReceipts,
   projectQueuedMessages,
   projectSidebarData,
-  projectTurnsToTranscript,
   readNonEmptyString,
   resolveAnyBackendConnected,
   resolveApprovalsAllowed,
@@ -519,6 +520,26 @@ export async function orchestrateSessionSwitchPromptFocus(params: {
   params.requestPromptEndFocus?.();
 }
 
+function orchestrateSessionSwitchPromptFocusSync(params: {
+  readonly switchedThread: boolean;
+  readonly isCreating: boolean;
+  readonly focus?: boolean;
+  readonly canTakeFocus?: () => boolean;
+  readonly restoreQueuedEdit?: () => void;
+  readonly requestPromptEndFocus?: () => void;
+  readonly focusNewChatEnd?: (opts: { readonly allowEmpty: true }) => void;
+}): void {
+  if (params.isCreating) {
+    if (params.focus !== false && (params.canTakeFocus ? params.canTakeFocus() : true)) {
+      params.focusNewChatEnd?.({ allowEmpty: true });
+    }
+    return;
+  }
+  if (!params.switchedThread) return;
+  params.restoreQueuedEdit?.();
+  params.requestPromptEndFocus?.();
+}
+
 // 按 6072e9be6 恢复（LP-0113）：旧位置 assets/harness/features/composer/draft-restore.js:133-174 & scripts/conversation-pane-parity-lifecycle.test.mjs:401-480；
 // 授权失效（authenticated=false）或授权代次（authEpoch）变更时彻底清零主面板草稿（含 draft.attachments），防止重登后残留旧授权私有输入。
 export function shouldResetMainDraftForAuthChange(
@@ -619,7 +640,12 @@ export async function runGuardedSessionSwitch<TDraft>(params: {
     params.applyDraft?.(loaded);
   }
   if (!isCurrent()) return false;
-  await params.afterDraftFocus?.();
+  if (params.afterDraftFocus) {
+    const focusOutcome = params.afterDraftFocus();
+    if (focusOutcome && typeof (focusOutcome as PromiseLike<unknown>).then === "function") {
+      await focusOutcome;
+    }
+  }
   if (!isCurrent()) return false;
   if (!params.selectAndLoadThread) return true;
   try {
@@ -2912,6 +2938,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     const next = { authenticated: authState.authenticated, authEpoch: authState.authEpoch };
     prevAuthDraftGateRef.current = next;
     if (shouldResetMainDraftForAuthChange(prev, next)) {
+      mainSessionRevealGate.reset();
       resetMainDraftImmediate();
     }
   }, [authState.authenticated, authState.authEpoch, resetMainDraftImmediate]);
@@ -3668,36 +3695,43 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       const keepCurrentNewChatDraft = Boolean(opts.retainDraft && !threadId && creating);
       const shouldLoadDraft = !keepCurrentNewChatDraft && shouldReloadDraftOnSessionSwitch(isReclickingActiveThread);
       const switchedThread = !isReclickingActiveThread;
+      if (!isReclickingActiveThread) {
+        const warmTurnsAtClick = Boolean(!threadId || (activeSliceAtClick && activeSliceAtClick.turns.length > 0));
+        mainSessionRevealGate.beginSwitch(threadId, { alreadyWarm: warmTurnsAtClick });
+      }
       if (shouldLoadDraft) {
         draftRebindingRef.current = true;
+      }
+      const applyLoadedDraft = (loaded: unknown) => {
+        loadedDraftForFocus = loaded ? { ...EMPTY_COMPOSER_DRAFT, ...stripPersistedDraftMeta(loaded as Record<string, unknown>) } : EMPTY_COMPOSER_DRAFT;
+        draftRef.current = loadedDraftForFocus;
+        if (selectionMetaRef.current.epoch === switchEpoch) {
+          draftRebindingRef.current = false;
+        }
+        setDraft(loadedDraftForFocus);
+        setDraftRebindSeq(v => v + 1);
+      };
+      const syncDraftLookup = shouldLoadDraft && typeof composer.peekDraftSync === "function" ? composer.peekDraftSync(threadId) : { hit: false, record: null };
+      if (shouldLoadDraft && syncDraftLookup.hit) {
+        draftDirtyRef.current = false;
+        applyLoadedDraft(syncDraftLookup.record);
       }
       const stayedCurrent = await runGuardedSessionSwitch({
         getEpoch: () => selectionMetaRef.current.epoch,
         switchEpoch,
-        loadDraft: shouldLoadDraft
-          ? async () => {
-              draftDirtyRef.current = false;
-              return composer.loadDraft(threadId).catch(() => null);
-            }
-          : null,
-        applyDraft: loaded => {
-          loadedDraftForFocus = loaded
-            ? { ...EMPTY_COMPOSER_DRAFT, ...stripPersistedDraftMeta(loaded as unknown as Record<string, unknown>) }
-            : EMPTY_COMPOSER_DRAFT;
-          draftRef.current = loadedDraftForFocus;
-          if (selectionMetaRef.current.epoch === switchEpoch) {
-            draftRebindingRef.current = false;
-          }
-          setDraft(loadedDraftForFocus);
-          setDraftRebindSeq(v => v + 1);
-        },
+        loadDraft:
+          shouldLoadDraft && !syncDraftLookup.hit
+            ? async () => {
+                draftDirtyRef.current = false;
+                return composer.loadDraft(threadId).catch(() => null);
+              }
+            : null,
+        applyDraft: applyLoadedDraft,
         afterDraftFocus: () =>
-          orchestrateSessionSwitchPromptFocus({
+          orchestrateSessionSwitchPromptFocusSync({
             switchedThread: switchedThread && opts.replaceHistory !== true,
-            force: opts.force === true,
             isCreating: !threadId,
             focus: opts.focus,
-            restoreDraft: async () => {},
             restoreQueuedEdit: () => {
               if (!threadId || selectionMetaRef.current.epoch !== switchEpoch) return;
               const queuedDraft = approval.getQueuedEditRecoveryState(threadId) as { readonly text?: string } | null;
@@ -3793,6 +3827,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         },
         throwOnLoadError: opts.throwOnLoadError,
         onFinally: () => {
+          mainSessionRevealGate.markMainThreadSettled(opts.thread?.id);
           setLoadingThreadId(prev => (prev === opts.thread?.id ? null : prev));
         },
       });
@@ -4613,6 +4648,11 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   };
   const transcriptThreadCwd = readNonEmptyString(threadRec?.cwd) ?? readNonEmptyString(sidebarData.recent.find(t => t.id === selectedThreadId)?.cwd);
   const hasPendingDockRequests = approvals.length > 0 || questions.length > 0 || elicitations.length > 0;
+  const scopedEditingMessageId = !creating && inlineOp.editThreadId === selectedThreadId ? inlineOp.editId : null;
+  const transcriptProjectionCacheRef = useRef<TranscriptProjectionCache | null>(null);
+  if (!transcriptProjectionCacheRef.current) {
+    transcriptProjectionCacheRef.current = createTranscriptProjectionCache();
+  }
   // 按 v0.1.3 基线还原（UIP-0126、UIP-0127、UIP-0128、UIP-0129）：透传 threadId、运行态与 Antigravity 被动唤醒起点，驱动整轮耗时、活动组归并与子智能体目标校验（桌面与手机共用）。
   // 按 6072e9be6 恢复（LP-0004 / LP-0583 / LP-0230 / LP-0237 / LP-0065）：同步透传 cwd（相对路径）、codexTurnRetry 重试门控、canForkOrRewind/AGY 分支门控，并将已确认引导正文合并进投影防历史空档消失。
   const transcriptItems = useMemo(() => {
@@ -4650,7 +4690,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         busyStopping: isStoppingRun,
         pendingReceipt: hasActivePendingReceipt,
         deleting: selectedThreadDeleting,
-        editingMessage: Boolean(inlineOp.editId),
+        editingMessage: Boolean(scopedEditingMessageId),
         editingQueued: aux.editingQueued,
       },
     };
@@ -4671,50 +4711,51 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
             : authState.capabilities?.compactionQueueSend !== true
               ? "当前服务尚不支持压缩期间发送排队消息，可继续编辑草稿；请更新远程服务或等待压缩完成。"
               : "";
-    // 按 6072e9be6 恢复（LP-0067）：向 projectTurnsToTranscript 统一透传 confirmedMessages 与 cwd，确保历史同步空档期即时展示已确认消息且不丢失工作区路径解析。
-    const baseItems = projectTurnsToTranscript(threadSlice?.turns, {
-      ...projectOpts,
-      cwd: transcriptThreadCwd,
-      confirmedMessages: confirmed,
-      knownTurnIds: threadSlice?.order ?? undefined,
-      hasOlder: threadSlice?.hasOlder === true,
-      models: modelState.list,
-      compactionQueueSendReason: resolvedCompactionQueueReason,
-    });
-    // 场景 04b：已有会话发送遇到鉴权失效、未登录或 CLI 启动/退出失败时，在会话流末尾展示统一无边框错误提示。（LP-0545 按 6072e9be6 恢复）
     const inlineErr = inlineErrorRevision >= 0 && !creating && selectedThreadId && !isRunning ? threadInlineError(selectedThreadId) : null;
-    if (!inlineErr) return baseItems;
-    const inlineMsg = typeof inlineErr.message === "string" && inlineErr.message ? inlineErr.message : "发送失败";
-    const inlineItem: (typeof baseItems)[number] = {
-      id: "inline-error",
-      role: "error",
-      text: inlineMsg,
-      errorMessage: inlineMsg,
-      errorPayload: { ...inlineErr, message: inlineMsg, canRetry: false },
-    };
-    return [...baseItems, inlineItem];
+    return transcriptProjectionCacheRef.current!.project({
+      authEpoch: authState.authEpoch,
+      threadId: creating ? null : selectedThreadId,
+      creating,
+      turns: threadSlice?.turns,
+      projectOptions: {
+        ...projectOpts,
+        cwd: transcriptThreadCwd,
+        confirmedMessages: confirmed,
+        knownTurnIds: threadSlice?.order ?? undefined,
+        hasOlder: threadSlice?.hasOlder === true,
+        models: modelState.list,
+        compactionQueueSendReason: resolvedCompactionQueueReason,
+      },
+      inlineError: inlineErr,
+    });
   }, [
     activeBackend,
     activeConnected,
     activeInstanceReady,
+    authState.authEpoch,
     authState.capabilities.codexTurnRetry,
+    authState.capabilities?.compactionQueueSend,
     authState.readOnly,
     aux.editingQueued,
     aux.fastMode?.saving,
     compactionLocked,
+    compactionState?.acknowledged,
+    compactionState?.nativeConfirmed,
+    compactionState?.state,
     creating,
     hasActivePendingReceipt,
     hasPendingDockRequests,
     inlineErrorRevision,
-    inlineOp.editId,
     inlineOp.retryId,
     isRunning,
     isStoppingRun,
     mainTargetBusy,
     mainTargetSending,
+    modelState.list,
     passiveActiveTurnId,
     passiveStartedAtMs,
     receiptOwner?.confirmedMessages,
+    scopedEditingMessageId,
     selectedThreadDeleting,
     selectedThreadId,
     threadRec,
@@ -5783,6 +5824,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     workspaceStores.threadLive.getState().ingestThreadMeta(selectedThreadId, { backgroundTaskItems: [] });
   }, [creating, selectedThreadId, sidebar, transportConnected]);
 
+  const deferSecondaryForMainSwitch = useMainFirstGateDeferred(creating ? null : selectedThreadId);
   useEffect(() => {
     if (creating || !selectedThreadId || !authState.authenticated || authState.phase !== "connected") {
       setSideMenuSnapshot(null);
@@ -5795,10 +5837,22 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     const cached = reader.getCachedRelatedSnapshot(selectedThreadId, { relatedScope: relatedScopeKey });
     setSideMenuPrevSnapshot(cached);
     setSideMenuSnapshot(cached);
-    if (transportConnected) {
-      void refreshSideMenuData(selectedThreadId, activeScopeKey, { quiet: true });
-    }
-  }, [activeScopeKey, authState.authenticated, authState.phase, creating, reader, refreshSideMenuData, relatedScopeKey, selectedThreadId, transportConnected]);
+  }, [authState.authenticated, authState.phase, creating, reader, relatedScopeKey, selectedThreadId]);
+
+  useEffect(() => {
+    if (creating || !selectedThreadId || !authState.authenticated || authState.phase !== "connected") return;
+    if (!transportConnected || deferSecondaryForMainSwitch) return;
+    void refreshSideMenuData(selectedThreadId, activeScopeKey, { quiet: true });
+  }, [
+    activeScopeKey,
+    authState.authenticated,
+    authState.phase,
+    creating,
+    deferSecondaryForMainSwitch,
+    refreshSideMenuData,
+    selectedThreadId,
+    transportConnected,
+  ]);
 
   // 按 6072e9be6 恢复（LP-0684）：手机整页或主视图查看服务侧边会话时维持 30s sidePresence 续租，切换/登出时立即释放。
   useEffect(() => {
@@ -7901,7 +7955,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
               editOriginalQuotes: extracted.topQuotes,
             }));
           },
-          editingMessageId: inlineOp.editId,
+          editingMessageId: scopedEditingMessageId,
           editingSubmitting,
           threadModelId: threadSlice?.thread?.model ?? null,
           threadReasoningEffort: threadSlice?.thread?.reasoningEffort ?? null,
@@ -8710,6 +8764,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
             return;
           }
           retiredThreadIdsRef.current.add(confirmState.thread.id);
+          transcriptProjectionCacheRef.current?.evictThread(confirmState.thread.id);
           workspaceStores.receipt.getState().discardDeferredErrorsForThread(confirmState.thread.id);
           const task = sidebar.deleteThread({ id: confirmState.thread.id, title: confirmState.thread.title });
           void task.then(() => setConfirmState(null)).finally(() => setConfirmBusy(false));

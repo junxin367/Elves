@@ -38,6 +38,7 @@ import {
   createTranscriptAnchorExecutor,
   readRealContentHeight,
 } from "./transcriptAnchorExecutor";
+import { useKeepAliveSlotActivationEffects, useProgressiveOverscan } from "./useTranscriptKeepAliveSlot";
 
 export interface TranscriptRowItem {
   readonly id: string;
@@ -128,6 +129,10 @@ export interface VirtualizedTranscriptProps<T extends TranscriptRowItem = Transc
   readonly estimateSize?: (index: number, item: T) => number;
   /** 视口外预渲染行数，默认 6 */
   readonly overscan?: number;
+  /** 池外新会话首次挂载的首帧限流 overscan（待首帧定位与锚点基线锁定后下一帧自动恢复至 overscan） */
+  readonly initialOverscan?: number;
+  /** 保活池槽位是否处于前台激活态（默认 true；false 时冻结全局句柄注册、选区监听与 log 语义角色） */
+  readonly active?: boolean;
   /** 当前会话是否正在流式吐字 */
   readonly isStreaming?: boolean;
   /** 当前会话是否正在执行（驱动底部按钮切换为三个 3.5px 流体波浪圆点） */
@@ -1359,6 +1364,8 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
   renderItem,
   estimateSize,
   overscan = DEFAULT_OVERSCAN,
+  initialOverscan,
+  active = true,
   isStreaming = false,
   isRunning = false,
   sessionKey = null,
@@ -1486,7 +1493,11 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
   // 将推栏运动执行器桥接挂到 controller 上，供推栏协调器通过既有 scrollAnchorRef 或 DOM WeakMap 同步调用（无自定义事件、无 rAF 循环）
   controller.layoutMotion = anchorExecutor;
 
+  const activeRef = useRef(active);
+  activeRef.current = active;
+
   useTranscriptAnchorRefAndObserverEffects({
+    active,
     scrollContainerRef,
     scrollAnchorRef,
     controller,
@@ -1513,7 +1524,9 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
       );
       if (prevAutoFollowRef.current !== nextState.autoFollow) {
         prevAutoFollowRef.current = nextState.autoFollow;
-        onAutoFollowChangeRef.current?.(nextState.autoFollow);
+        if (activeRef.current) {
+          onAutoFollowChangeRef.current?.(nextState.autoFollow);
+        }
       }
     };
     const unsubscribe = controller.subscribe(syncState);
@@ -1521,11 +1534,22 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
     return unsubscribe;
   }, [controller]);
 
+  const effectiveOverscan = useProgressiveOverscan({
+    overscan,
+    initialOverscan,
+    active,
+    itemsCount: items.length,
+    sessionKey,
+    didInitialPositionRef,
+    pendingRestoreRef,
+    anchorExecutor,
+  });
+
   const { scopedItemKeys, virtualizer, handleMeasureVirtualRow, pruneOffscreenMeasuredSizes } = useTranscriptVirtualizer({
     items,
     sessionKey,
     estimateSize,
-    overscan,
+    overscan: effectiveOverscan,
     hasInitialDetachedRestore,
     resolvedInitialSnapshot,
     savedItemSizesRef,
@@ -1577,6 +1601,7 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
   cancelPendingJumpRef.current = handleUserCancelPendingJump;
 
   useTranscriptScrollTargetEffects({
+    active,
     scrollContainerRef,
     listContainerRef,
     items,
@@ -1610,6 +1635,13 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
     [controller],
   );
 
+  const clearShrinkBuffer = useCallback((el: HTMLElement | null) => applyShrinkBufferCssVar(el, 0), []);
+  const handleReactivatedAutoFollowSync = useCallback((nextFollow: boolean) => {
+    if (!nextFollow) {
+      onAutoFollowChangeRef.current?.(false);
+    }
+  }, []);
+
   useTranscriptSessionEffects({
     scrollContainerRef,
     sessionKey,
@@ -1639,8 +1671,23 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
     pinContainerToBottom,
   });
 
+  useKeepAliveSlotActivationEffects({
+    active,
+    sessionKey,
+    itemsCount: items.length,
+    totalSize,
+    scrollContainerRef,
+    controller,
+    anchorExecutor,
+    persistCurrentSnapshot,
+    pinContainerToBottom,
+    clearShrinkBuffer,
+    onReactivatedAutoFollowSync: handleReactivatedAutoFollowSync,
+  });
+
   const maybeTriggerTopLoadOlder = useCallback(
-    (scrollEl: HTMLElement, isProgrammatic: boolean, scrollingUp: boolean) =>
+    (scrollEl: HTMLElement, isProgrammatic: boolean, scrollingUp: boolean) => {
+      if (!activeRef.current) return;
       triggerTopLoadOlderIfEligible(scrollEl, isProgrammatic, scrollingUp, {
         onAtTopLoadOlder,
         hasOlderItems,
@@ -1649,7 +1696,8 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
         itemCount: items.length,
         topLoadThresholdPx,
         controller,
-      }),
+      });
+    },
     [controller, hasOlderItems, isLoadingOlder, items.length, onAtTopLoadOlder, topLoadThresholdPx],
   );
 
@@ -1708,7 +1756,7 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
     { loading: effectiveOlderLoading, loadingOlder: effectiveOlderLoading, loadingTurnId: "" },
   );
   const handleManualLoadOlderClick = useCallback(() => {
-    if (!onAtTopLoadOlder || effectiveOlderLoading || olderLoadInFlightRef.current) return;
+    if (!activeRef.current || !onAtTopLoadOlder || effectiveOlderLoading || olderLoadInFlightRef.current) return;
     olderLoadInFlightRef.current = true;
     setLocalLoadingOlder(true);
     Promise.resolve(onAtTopLoadOlder()).finally(() => {
@@ -1729,6 +1777,7 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
   return (
     <div
       data-engine="virtual-transcript"
+      data-keepalive-active={active ? "true" : "false"}
       data-auto-follow={anchorState.autoFollow ? "true" : "false"}
       data-streaming={isStreaming ? "true" : "false"}
       // 按 v0.1.3 基线还原（UIP-0136）：.messages-shell 恢复默认 flex-direction: row（桌面与手机共用）
@@ -1736,11 +1785,11 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
     >
       <div
         ref={scrollContainerRef}
-        role="log"
-        aria-label={ariaLabel}
+        role={active ? "log" : "presentation"}
+        aria-label={active ? ariaLabel : undefined}
         aria-live="off"
-        tabIndex={0}
-        onKeyDown={handleKeyDown}
+        tabIndex={active ? 0 : -1}
+        onKeyDown={active ? handleKeyDown : undefined}
         className={cn(
           // 按 v0.1.3 基线还原（UIP-0137）：[role="log"] 恢复 overflow: auto（overflow-x: auto）与默认 position: static（桌面与手机共用）
           "min-h-0 flex-1 overflow-auto [overflow-anchor:none] [scrollbar-width:thin] outline-none",
@@ -1759,6 +1808,7 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
             data-turn-id=""
             data-label="加载更早的消息"
             aria-label={olderButtonState.ariaLabel}
+            tabIndex={active ? 0 : -1}
             disabled={olderButtonState.disabled}
             onClick={handleManualLoadOlderClick}
             className="load-more history-load elves-focus-ring mx-auto my-2 flex min-w-[128px] cursor-pointer items-center justify-center rounded-full border border-line bg-surface px-3.5 py-1.5 text-[length:var(--control-font-size-sm,12px)] font-medium text-fg-secondary hover:bg-hover hover:text-fg disabled:cursor-not-allowed disabled:opacity-55"
@@ -2092,6 +2142,7 @@ function isSelectionRangeFullyMounted(range: SelectionPinnedIndexRange | null, m
 }
 
 function useTranscriptAnchorRefAndObserverEffects<T extends TranscriptRowItem>(params: {
+  readonly active: boolean;
   readonly scrollContainerRef: RefObject<HTMLDivElement | null>;
   readonly scrollAnchorRef?: RefObject<ScrollAnchorController | null> | ((controller: ScrollAnchorController | null) => void);
   readonly controller: ScrollAnchorController;
@@ -2104,6 +2155,7 @@ function useTranscriptAnchorRefAndObserverEffects<T extends TranscriptRowItem>(p
   readonly setSelectionPinTick: (updater: (tick: number) => number) => void;
 }): void {
   const {
+    active,
     scrollContainerRef,
     scrollAnchorRef,
     controller,
@@ -2118,28 +2170,31 @@ function useTranscriptAnchorRefAndObserverEffects<T extends TranscriptRowItem>(p
 
   useLayoutEffect(() => registerTranscriptScrollAnchorController(scrollContainerRef.current, controller), [controller, scrollContainerRef]);
 
-  useEffect(() => {
-    if (!scrollAnchorRef) return;
+  // 保活池槽位切换时必须在绘制前（useLayoutEffect）原子移交前台 scrollAnchorRef，确保推栏运动协调器与滚底锁当帧命中新激活槽位。
+  useLayoutEffect(() => {
+    if (!active || !scrollAnchorRef) return;
     if (typeof scrollAnchorRef === "function") {
       scrollAnchorRef(controller);
       return () => scrollAnchorRef(null);
     }
     scrollAnchorRef.current = controller;
     return () => {
-      scrollAnchorRef.current = null;
+      if (scrollAnchorRef.current === controller) {
+        scrollAnchorRef.current = null;
+      }
     };
-  }, [controller, scrollAnchorRef]);
+  }, [active, controller, scrollAnchorRef]);
 
   useLayoutEffect(() => {
+    if (!active) return;
     anchorExecutor.attach();
-  }, [anchorExecutor, itemsLength]);
+  }, [active, anchorExecutor, itemsLength]);
 
   useEffect(() => () => anchorExecutor.dispose(), [anchorExecutor]);
 
-  // 按 6072e9be6 恢复（LP-0160）：监听 document selectionchange 自动 Pin 跨轮划词选区；
-  // 屏内已挂载行首次划词仅更新 ref 不在拖拽中途触发重渲染，仅在释放/收缩选区回收离屏行或触及未挂载索引时递增 tick。
+  // 按 6072e9be6 恢复（LP-0160）：仅激活槽监听 document selectionchange 自动 Pin 跨轮划词选区，避免后台冻结槽重复挂载全局监听。
   useEffect(() => {
-    if (typeof document === "undefined") return;
+    if (!active || typeof document === "undefined") return;
     return installTranscriptSelectionPinListener(
       document,
       () => scrollContainerRef.current,
@@ -2154,10 +2209,11 @@ function useTranscriptAnchorRefAndObserverEffects<T extends TranscriptRowItem>(p
       },
       () => scopedItemKeysRef.current,
     );
-  }, [mountedRowIndicesRef, runtimeItemsRef, scopedItemKeysRef, scrollContainerRef, selectionPinnedRangeRef, setSelectionPinTick]);
+  }, [active, mountedRowIndicesRef, runtimeItemsRef, scopedItemKeysRef, scrollContainerRef, selectionPinnedRangeRef, setSelectionPinTick]);
 }
 
 function useTranscriptScrollTargetEffects<T extends TranscriptRowItem>(params: {
+  readonly active: boolean;
   readonly scrollContainerRef: RefObject<HTMLDivElement | null>;
   readonly listContainerRef: RefObject<HTMLDivElement | null>;
   readonly items: readonly T[];
@@ -2177,6 +2233,7 @@ function useTranscriptScrollTargetEffects<T extends TranscriptRowItem>(params: {
   readonly reconcilePendingJump: (scrollEl: HTMLElement | null) => boolean;
 }): void {
   const {
+    active,
     scrollContainerRef,
     listContainerRef,
     items,
@@ -2190,12 +2247,12 @@ function useTranscriptScrollTargetEffects<T extends TranscriptRowItem>(params: {
   } = params;
 
   useLayoutEffect(() => {
-    if (!pendingScrollTargetRef.current) return;
+    if (!active || !pendingScrollTargetRef.current) return;
     reconcilePendingJump(scrollContainerRef.current);
-  }, [items, pendingScrollTargetRef, reconcilePendingJump, scrollContainerRef, virtualItems]);
+  }, [active, items, pendingScrollTargetRef, reconcilePendingJump, scrollContainerRef, virtualItems]);
 
-  useEffect(() => {
-    if (!onRegisterScrollToItem) return;
+  useLayoutEffect(() => {
+    if (!active || !onRegisterScrollToItem) return;
     const scrollToItem = (targetId: string): boolean => {
       if (!targetId) {
         pendingScrollTargetRef.current = null;
@@ -2226,6 +2283,7 @@ function useTranscriptScrollTargetEffects<T extends TranscriptRowItem>(params: {
     onRegisterScrollToItem(scrollToItem);
     return () => onRegisterScrollToItem(null);
   }, [
+    active,
     anchorExecutor,
     controller,
     latestSnapshotCtxRef,

@@ -600,8 +600,9 @@ export function usePaneMediaAndJumpActions({
         propOnJumpToQuoteSource(quote);
         return;
       }
+      const activeHostEl = transcriptHostRef.current?.querySelector<HTMLElement>('[data-keepalive-active="true"]') ?? transcriptHostRef.current;
       void locateQuoteFromConversationPane(quote, {
-        hostEl: transcriptHostRef.current,
+        hostEl: activeHostEl,
         controller: localScrollAnchorRef.current,
         scrollToItem: itemId => scrollToItemRef.current?.(itemId) ?? false,
         openChange: propOnOpenChangeLink,
@@ -662,9 +663,10 @@ export function usePaneSendTimingEffects({
 
   // 按 6072e9be6 恢复（LP-0052）：用户消息 DOM 渲染与队列增删同步通知 send-timing，仅统计当前面板已挂载节点。
   useEffect(() => {
-    if (!threadId || !transcriptHostRef.current) return;
+    const activeHostEl = transcriptHostRef.current?.querySelector<HTMLElement>('[data-keepalive-active="true"]') ?? transcriptHostRef.current;
+    if (!threadId || !activeHostEl) return;
     const now = typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
-    observeConversationPaneSendTimingMessages(threadId, transcriptHostRef.current, visibleItems, Math.max(0, now - timingRenderStartedAt));
+    observeConversationPaneSendTimingMessages(threadId, activeHostEl, visibleItems, Math.max(0, now - timingRenderStartedAt));
   }, [threadId, visibleItems]);
 
   useEffect(() => {

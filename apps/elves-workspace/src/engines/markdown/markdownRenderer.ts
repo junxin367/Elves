@@ -1616,6 +1616,7 @@ export function createMarkdownRenderer(deps: CreateMarkdownRendererDeps = {}): M
 
   const diagramPurifier = resolvePurifier(createDOMPurify);
   const diagrams = new Map<string, Promise<{ src: string; width: number; height: number }>>();
+  const settledDiagrams = new Map<string, { src: string; width: number; height: number }>();
   let mermaidModule: Promise<MermaidModuleLike> | null = null,
     diagramSequence = 0,
     diagramQueue: Promise<unknown> = Promise.resolve();
@@ -1735,7 +1736,8 @@ export function createMarkdownRenderer(deps: CreateMarkdownRendererDeps = {}): M
       if (typeof onPreview === "function") block.mermaidPreview = onPreview;
       const key = JSON.stringify([diagramTheme(), block.querySelector("pre code")?.textContent || ""]);
       if (block.mermaidKey === key) continue;
-      if (observer) {
+      // 已解码完成的 Mermaid 图表命中同步快照时直接原位输出固定宽高终态 img，跳过 IntersectionObserver 与 <pre> 二次撑高重排。
+      if (observer && !settledDiagrams.has(key)) {
         pending.set(block, { onRender });
         observer.observe(block);
       } else renderMermaidBlock(block, onRender);
@@ -1832,6 +1834,24 @@ export function createMarkdownRenderer(deps: CreateMarkdownRendererDeps = {}): M
       } else if (trigger) {
         trigger.setAttribute("aria-label", `放大查看${label}`);
       }
+      const settledHit = settledDiagrams.get(key);
+      if (settledHit && image) {
+        image.alt = label;
+        image.width = Math.ceil(settledHit.width);
+        image.height = Math.ceil(settledHit.height);
+        image.originalImageSource = settledHit.src;
+        image.src = settledHit.src;
+        const toggle = block.querySelector(".mermaid-source-toggle") as HTMLButtonElement | null;
+        if (toggle) toggle.hidden = false;
+        pre.hidden = toggle?.textContent !== "图表";
+        const diagramHidden = !pre.hidden;
+        if (trigger) trigger.hidden = diagramHidden;
+        image.hidden = diagramHidden;
+        block.classList.add("mermaid-ready");
+        block.classList.remove("mermaid-loading");
+        block.querySelector(".mermaid-status")?.remove();
+        return;
+      }
       status = block.querySelector(".mermaid-status") as HTMLSpanElement | null;
       if (!status) {
         status = document.createElement("span");
@@ -1843,19 +1863,28 @@ export function createMarkdownRenderer(deps: CreateMarkdownRendererDeps = {}): M
       // 源码或上一次的图表保持可读，直到完整新图解码；不猜测图表高度。
       block.classList.add("mermaid-loading");
     });
+    const refreshedSettled = settledDiagrams.get(key);
+    if (refreshedSettled) {
+      settledDiagrams.delete(key);
+      settledDiagrams.set(key, refreshedSettled);
+      onRender?.();
+      return;
+    }
     if (!diagrams.has(key)) {
       const result = source.length > 50_000 ? Promise.reject(new Error("图表内容过长")) : diagramQueue.then(() => renderDiagram(source, theme));
       diagramQueue = result.catch(() => {});
       diagrams.set(key, result);
       if (diagrams.size > 32) {
         const oldest = diagrams.keys().next().value;
-        if (oldest !== undefined) diagrams.delete(oldest);
+        if (oldest !== undefined) {
+          diagrams.delete(oldest);
+          settledDiagrams.delete(oldest);
+        }
       }
     }
     diagrams
       .get(key)!
       .then(async result => {
-        if (!currentDiagramBlock(block, key)) return;
         const next = document.createElement("img") as MermaidImageElement;
         next.className = image?.className || "mermaid-diagram";
         next.alt = label;
@@ -1866,6 +1895,13 @@ export function createMarkdownRenderer(deps: CreateMarkdownRendererDeps = {}): M
         next.originalImageSource = result.src;
         next.src = result.src;
         await next.decode();
+        if (settledDiagrams.has(key)) settledDiagrams.delete(key);
+        settledDiagrams.set(key, { src: result.src, width: result.width, height: result.height });
+        while (settledDiagrams.size > 32) {
+          const oldestSettled = settledDiagrams.keys().next().value;
+          if (oldestSettled === undefined) break;
+          settledDiagrams.delete(oldestSettled);
+        }
         if (!currentDiagramBlock(block, key)) return;
         withLayout(() => {
           image?.replaceWith(next);
@@ -1883,6 +1919,7 @@ export function createMarkdownRenderer(deps: CreateMarkdownRendererDeps = {}): M
         onRender?.();
       })
       .catch(() => {
+        settledDiagrams.delete(key);
         if (!currentDiagramBlock(block, key)) return;
         diagrams.delete(key);
         withLayout(() => {

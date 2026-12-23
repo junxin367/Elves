@@ -5997,6 +5997,7 @@ test("[LP-0554] handleReverted 中止在途读请求清缓存延迟重载、流�
   const runtimeSrc = readSource(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/runtime"), "useWorkspaceRuntime.ts");
   const virtualSrc = readSource(VIRTUAL_DIR, "VirtualizedTranscript.tsx");
   const paneSrc = readSource(CONV_DIR, "ConversationPane.tsx");
+  const poolSrc = readSource(CONV_DIR, "MainTranscriptKeepAlivePool.tsx");
   const helpersSrc = readSource(CONV_DIR, "ConversationPaneHelpers.tsx");
 
   // 1) handleReverted 前台/后台分支：中止在途读("会话已回退")、重置窗口与清旧轮次/流式节拍器、标 stale 并前台 50ms 延迟重载、后台仅标 pendingRenderDirty
@@ -6235,8 +6236,8 @@ test("[LP-0554] handleReverted 中止在途读请求清缓存延迟重载、流�
       "VirtualizedTranscript 点击回底按钮在 DETACHED 模式下须直接调用 onReturnToLatest",
     );
     assert.match(virtualSrc, /onReachedBottomReadRef\.current\?\.\(\)/, "VirtualizedTranscript LIVE_TAIL 点击回底按钮后须触发 onReachedBottomRead");
-    assert.match(paneSrc, /onReachedBottomRead=\{/, "ConversationPane 须向 VirtualizedTranscript 透传 onReachedBottomRead");
-    assert.match(paneSrc, /isDetached=\{windowMode === "detached"\}/, "ConversationPane 须向 VirtualizedTranscript 透传 isDetached");
+    assert.match(poolSrc, /onReachedBottomRead=\{/, "MainTranscriptKeepAlivePool 须向 VirtualizedTranscript 透传 onReachedBottomRead");
+    assert.match(poolSrc, /isDetached=\{windowMode === "detached"\}/, "MainTranscriptKeepAlivePool 须向 VirtualizedTranscript 透传 isDetached");
     assert.match(helpersSrc, /canTriggerPaneReachedBottomRead/, "ConversationPaneHelpers 须使用 canTriggerPaneReachedBottomRead 守护已读上报");
   } finally {
     await server.close();

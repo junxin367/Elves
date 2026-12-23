@@ -1770,11 +1770,13 @@ test("[LP-0062 / LP-0067] WorkspaceRootApp 向 projectQueuedMessages 透传 acti
     /projectQueuedMessages\([\s\S]{0,240}activeReceipt\s*:\s*receiptOwner\?\.pending\s*\?\?\s*null/,
     "WorkspaceRootApp 必须向 projectQueuedMessages 透传 activeReceipt",
   );
+  const cacheSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/transcriptProjectionCache.ts"), "utf8");
   assert.match(
     rootSrc,
-    /projectTurnsToTranscript\(\s*threadSlice\?\.turns\s*,[\s\S]{0,260}confirmedMessages\s*:/,
-    "WorkspaceRootApp 必须向 projectTurnsToTranscript 统一透传 confirmedMessages 并保留 cwd",
+    /transcriptProjectionCacheRef\.current!\.project\(\{[\s\S]{0,600}projectOptions:\s*\{[\s\S]{0,260}confirmedMessages\s*:/,
+    "WorkspaceRootApp 必须经 transcriptProjectionCache 统一透传 confirmedMessages 并保留 cwd",
   );
+  assert.match(cacheSrc, /projectTurnsToTranscript\(/, "transcriptProjectionCache 必须复用 projectTurnsToTranscript");
 });
 
 // 长期回归：对齐基线 6072e9be6（lifecycle.js:614,644-652 & thread-display.js:169-259 & shell.js:205），
@@ -2380,8 +2382,8 @@ test("阅读位置采集与全路径滚动持久化：readingPosition 读取 [ro
     /handleUserScroll\s*=\s*useCallback\(\(\)\s*=>\s*\{[\s\S]{0,80}pane\.paneKind\s*===\s*"main"[\s\S]{0,40}scheduleReadingPosition\(\)/,
     "仅主面板真实用户滚动触发 scheduleReadingPosition",
   );
-  const paneSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationPane.tsx"), "utf8");
-  assert.match(paneSrc, /onUserScroll=\{handlers\.onUserScroll\}/, "ConversationPane 必须将 onUserScroll 透传给 VirtualizedTranscript");
+  const poolSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/MainTranscriptKeepAlivePool.tsx"), "utf8");
+  assert.match(poolSrc, /onUserScroll=\{handlers\.onUserScroll\}/, "MainTranscriptKeepAlivePool 必须将 onUserScroll 透传给 VirtualizedTranscript");
   const vtSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/engines/virtual/VirtualizedTranscript.tsx"), "utf8");
   assert.match(
     vtSrc,

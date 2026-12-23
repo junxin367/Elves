@@ -41,7 +41,11 @@ export function notifyCopyImageStatus(res: CopyImageResult) {
 export function findTranscriptMessageNode(host: HTMLElement | null, messageId: string, turnId?: string | null): HTMLElement | null {
   if (!host) return null;
   const escapeCss = (val: string) => (typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(val) : val.replace(/"/g, '\\"'));
-  const scope: ParentNode = host.querySelector('[role="log"]') ?? host;
+  const scope: ParentNode =
+    host.querySelector('[data-keepalive-active="true"] [role="log"]') ??
+    host.querySelector('[role="log"]') ??
+    host.querySelector('[data-keepalive-active="true"]') ??
+    host;
   const isNavRailDescendant = (el: Element) => Boolean(el.closest('[data-role="user-message-nav-rail"]'));
   if (messageId) {
     const matches = scope.querySelectorAll(`[data-message-id="${escapeCss(messageId)}"]`);

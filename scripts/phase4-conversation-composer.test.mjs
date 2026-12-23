@@ -593,12 +593,14 @@ test("源码合规守卫：核心对话目录满足全部规范与零违规边�
 
   // 5. 核对核心组件与规范结构契约
   const paneSource = readFileSync(path.join(convDir, "ConversationPane.tsx"), "utf8");
+  const poolSource = readFileSync(path.join(convDir, "MainTranscriptKeepAlivePool.tsx"), "utf8");
   const dockSource = readFileSync(path.join(convDir, "ApprovalDock.tsx"), "utf8");
   const composerSource =
     readFileSync(path.join(convDir, "PromptComposer.tsx"), "utf8") + "\n" + readFileSync(path.join(convDir, "PromptComposerControls.tsx"), "utf8");
   const activitySource = readFileSync(path.join(convDir, "ActivityGroup.tsx"), "utf8");
 
-  assert.match(paneSource, /VirtualizedTranscript/, "ConversationPane 必须集成 VirtualizedTranscript");
+  assert.match(paneSource, /MainTranscriptKeepAlivePool/, "ConversationPane 必须集成 MainTranscriptKeepAlivePool");
+  assert.match(poolSource, /VirtualizedTranscript/, "MainTranscriptKeepAlivePool 必须集成 VirtualizedTranscript");
   assert.match(paneSource, /MarkdownView/, "ConversationPane 必须集成 MarkdownView");
   assert.match(paneSource, /ContextMenu/, "ConversationPane 必须集成消息右键 ContextMenu");
   assert.match(paneSource, /composer-dock-stage/, "底部停靠区必须挂载在文档流 .composer-dock-stage 内");
@@ -4619,11 +4621,13 @@ test("[LP-0004] 已编辑文件卡点击文件行在卡片内展开修改记录�
   const subagentSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SubagentSessionView.tsx"), "utf8");
   const itemViewsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/MessageItemViews.tsx"), "utf8");
   assert.doesNotMatch(rootSrc, /onOpenDiff\s*:\s*path\s*=>[\s\S]*?openDiffTab/, "WorkspaceRootApp 不得再向已编辑文件卡传入打开未暂存 diff 的 onOpenDiff");
+  const cacheSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/transcriptProjectionCache.ts"), "utf8");
   assert.match(
     rootSrc,
-    /projectTurnsToTranscript\(\s*threadSlice\?\.turns\s*,\s*\{[\s\S]*?\bcwd\b/,
-    "WorkspaceRootApp 调用 projectTurnsToTranscript 必须传入 cwd",
+    /transcriptProjectionCacheRef\.current!\.project\(\{[\s\S]*?projectOptions:\s*\{[\s\S]*?\bcwd\b/,
+    "WorkspaceRootApp 经 transcriptProjectionCache 调用投影必须传入 cwd",
   );
+  assert.match(cacheSrc, /projectTurnsToTranscript\(/, "transcriptProjectionCache 必须复用 projectTurnsToTranscript");
   assert.match(
     subagentSrc,
     /projectTurnsToTranscript\(\s*threadSlice\?\.turns\s*,\s*\{[\s\S]*?\bcwd\b/,
@@ -12708,6 +12712,7 @@ test("[LP-0565] 单轮较早过程记录补载接线与 AGY 被动唤醒完整�
   const server = await getComposerSsrServer();
   const rowMod = await server.ssrLoadModule("/src/workspace/conversation/ConversationMessageRow.tsx");
   const paneSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationPane.tsx"), "utf8");
+  const poolSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/MainTranscriptKeepAlivePool.tsx"), "utf8");
 
   // 1) AGY 被动唤醒完整守卫（输入对齐旧用例 15-streaming-scheduler-worker.case.mjs:3092-3107）：
   // 仅末轮、antigravity、非 subagent 视图/面板、passiveActiveTurnId 命中、threadRunning=true、非 inProgress、非压缩锁定才启用
@@ -12809,7 +12814,11 @@ test("[LP-0565] 单轮较早过程记录补载接线与 AGY 被动唤醒完整�
   assert.equal(typeof rowProps.onLoadOlderTurnItems, "function", "buildMessageRowProps 须支持传入解析后的 onLoadOlderTurnItems 覆盖回退");
   rowProps.onLoadOlderTurnItems("turn-gap-1", "cursor-turn-gap-1");
   assert.deepEqual(loadedCalls, [["turn-gap-1", "cursor-turn-gap-1"]], "活动组加载更早过程记录回调须透传 turnId 与 cursor");
-  assert.match(paneSrc, /onLoadOlderTurnItems:\s*handleLoadTurnOlderItems/, "ConversationPane 须将 handleLoadTurnOlderItems 透传至 MessageRow/ActivityGroup");
+  assert.match(
+    poolSrc,
+    /onLoadOlderTurnItems:\s*history\.handleLoadTurnOlderItems/,
+    "MainTranscriptKeepAlivePool 须将 handleLoadTurnOlderItems 透传至 MessageRow/ActivityGroup",
+  );
   // LP-0565：WorkspaceRootApp 与 SideSessionView 须把 conversation.loadOlderTurnItems 接入 ConversationPane.onLoadOlderTurnItems，避免回退整会话分页丢 turnId/itemCursor
   const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
   const sideSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionView.tsx"), "utf8");

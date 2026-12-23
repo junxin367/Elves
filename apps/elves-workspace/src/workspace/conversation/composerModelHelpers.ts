@@ -230,6 +230,7 @@ export function removeSmallInputRecoveryFromStorage(storage: SmallInputSessionSt
 
 export interface DraftPersistenceBacking {
   readonly get: (storageKey: string) => Promise<string | null> | string | null;
+  readonly peekSync?: (storageKey: string) => { readonly hit: boolean; readonly value: string | null };
   readonly set: (storageKey: string, value: string) => Promise<void> | void;
   readonly remove: (storageKey: string) => Promise<void> | void;
 }
@@ -242,6 +243,7 @@ export type DraftPersistenceSaveInput = Omit<PersistedDraftRecord, "key" | "scop
 
 export interface DraftPersistenceAdapter {
   readonly resolveDraftKey: (threadId: string | null | undefined) => string;
+  readonly peekDraftSync?: (scope: string, threadId: string | null | undefined) => { readonly hit: boolean; readonly record: PersistedDraftRecord | null };
   readonly saveDraft: (
     scope: string,
     threadId: string | null | undefined,
