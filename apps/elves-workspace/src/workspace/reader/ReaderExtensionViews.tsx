@@ -513,7 +513,8 @@ export function TaskDetailView({
   const isTaskUnsupported = rawTask?.supported === false;
   const { task, missingDescription } = resolveTaskDetailViewState({ tab, connected, rawTask: isTaskUnsupported ? null : rawTask });
   const [userSubTab, setUserSubTab] = useState<{ readonly token: string | undefined; readonly value: TaskDetailSubTab } | null>(null);
-  const [wrap, setWrap] = useState(true);
+  // 用户要求（2026-12-23）：后台任务详情默认关闭自动换行，只影响显示；切换时保留阅读位置。
+  const [wrap, setWrap] = useState(false);
   const outputRef = useRef<HTMLPreElement | null>(null);
   const scrollMemRef = useRef(createTaskDetailScrollMemory());
   const prevTokenRef = useRef<string | undefined>(task?.token);
@@ -745,14 +746,14 @@ export function TaskDetailView({
             aria-label="自动换行"
             title="自动换行"
             aria-pressed={wrap}
+            leadingIcon={<Icon name="wrapText" size="1em" />}
             onClick={() => {
               scrollMemRef.current.remember(effectiveSubTab, outputRef.current);
               setWrap(v => !v);
             }}
-            className="task-detail-wrap h-7 min-h-7 min-w-0 gap-1 px-2"
+            className="task-detail-wrap h-7 min-h-7 min-w-0 px-2"
           >
-            <Icon name="wrapText" size={14} />
-            <span>换行</span>
+            换行
           </Button>
           <Button
             variant="secondary"

@@ -6795,11 +6795,39 @@ test("[LP-0797] TaskDetailView 执行信息栏、响应式开始时间、右侧�
     const wrapBtn = h.find(tree1, n => n.type === "Button" && n.props?.["aria-label"] === "自动换行");
     assert.ok(wrapBtn, '自动换行按钮须声明 aria-label="自动换行"');
     assert.equal(wrapBtn.props?.title, "自动换行");
-    assert.equal(wrapBtn.props?.["aria-pressed"], true);
-    assert.ok(
-      h.find(wrapBtn, n => n.type === "Icon" && n.props?.name === "wrapText"),
-      "自动换行按钮须包含 wrapText 图标",
+    assert.equal(wrapBtn.props?.["aria-pressed"], false, "后台任务详情默认关闭自动换行");
+    assert.equal(wrapBtn.props?.variant, "secondary", "自动换行关闭态须使用 secondary 样式");
+    assert.equal(wrapBtn.props?.leadingIcon?.props?.name, "wrapText", "自动换行图标须通过 leadingIcon 传入，避免 block SVG 与文字错位换行");
+    assert.equal(wrapBtn.props?.leadingIcon?.props?.size, "1em", "自动换行图标尺寸须为 1em 与按钮文字等大");
+    assert.equal(h.textOf(wrapBtn).trim(), "换行", "自动换行按钮可见文案须仅保留「换行」");
+    assert.equal(
+      h.find(wrapBtn, n => n.type === "Icon"),
+      null,
+      "自动换行图标不得放在 children 内，以免与文字错位换行",
     );
+    const preDefault = h.find(tree1, n => n.type === "pre");
+    assert.ok(
+      String(preDefault?.props?.className ?? "")
+        .split(/\s+/)
+        .includes("whitespace-pre"),
+      "默认不换行时输出区须使用 whitespace-pre",
+    );
+    assert.equal(String(preDefault?.props?.className ?? "").includes("whitespace-pre-wrap"), false, "默认不换行时输出区不得包含 whitespace-pre-wrap");
+    assert.equal(String(preDefault?.props?.className ?? "").includes("break-all"), false, "默认不换行时输出区不得包含 break-all");
+    // 点击切换自动换行：开启后变为 accent / aria-pressed=true / whitespace-pre-wrap break-all，再点恢复关闭
+    wrapBtn.props.onClick();
+    const tree1Wrapped = h.render("TaskDetailView", { tab: unknownStopTab, connected: true, onStopTask: () => {} });
+    const wrapBtnOn = h.find(tree1Wrapped, n => n.type === "Button" && n.props?.["aria-label"] === "自动换行");
+    assert.equal(wrapBtnOn?.props?.["aria-pressed"], true);
+    assert.equal(wrapBtnOn?.props?.variant, "accent");
+    const preWrapped = h.find(tree1Wrapped, n => n.type === "pre");
+    assert.match(String(preWrapped?.props?.className ?? ""), /\bwhitespace-pre-wrap\b/);
+    assert.match(String(preWrapped?.props?.className ?? ""), /\bbreak-all\b/);
+    wrapBtnOn.props.onClick();
+    const tree1Restored = h.render("TaskDetailView", { tab: unknownStopTab, connected: true, onStopTask: () => {} });
+    const wrapBtnOff = h.find(tree1Restored, n => n.type === "Button" && n.props?.["aria-label"] === "自动换行");
+    assert.equal(wrapBtnOff?.props?.["aria-pressed"], false);
+    assert.equal(wrapBtnOff?.props?.variant, "secondary");
     const copyBtn = h.find(tree1, n => n.type === "Button" && String(n.props?.["aria-label"] ?? "").startsWith("复制"));
     assert.equal(copyBtn?.props?.["aria-label"], "复制结果摘要", "复制按钮须随当前子标签动态更新无障碍名");
 
