@@ -4513,7 +4513,10 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
       })()`);
       await waitForPageCondition(
         cdp,
-        `Boolean(document.querySelector('#nav-virtual-pane-host [role="log"] [data-message-id="vmsg-0"]')?.closest('.user-msg-nav-flash') || document.querySelector('#nav-virtual-pane-host [role="log"] [data-message-id="vmsg-0"].user-msg-nav-flash'))`,
+        `(() => {
+          const row = document.querySelector('#nav-virtual-pane-host [role="log"] [data-message-id="vmsg-0"]');
+          return Boolean(row && !row.classList.contains('user-msg-nav-flash') && row.querySelector('.user-bubble.user-msg-nav-flash'));
+        })()`,
         { timeoutMs: 2000 },
       );
 
@@ -4531,7 +4534,10 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
       await cdp.eval(`document.querySelector('#nav-virtual-pane-host [data-role="user-msg-nav-preview"] button').click()`);
       await waitForPageCondition(
         cdp,
-        `Boolean(document.querySelector('#nav-virtual-pane-host [role="log"] [data-message-id="vmsg-4"]')?.closest('.user-msg-nav-flash') || document.querySelector('#nav-virtual-pane-host [role="log"] [data-message-id="vmsg-4"].user-msg-nav-flash'))`,
+        `(() => {
+          const row = document.querySelector('#nav-virtual-pane-host [role="log"] [data-message-id="vmsg-4"]');
+          return Boolean(row && !row.classList.contains('user-msg-nav-flash') && row.querySelector('.user-bubble.user-msg-nav-flash'));
+        })()`,
         { timeoutMs: 2000 },
       );
 

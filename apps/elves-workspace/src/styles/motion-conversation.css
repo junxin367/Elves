@@ -467,17 +467,22 @@
     }
   }
 
+  /* 用户要求（2026-12-22）：会话左侧消息导航定位的蓝色发光仅覆盖消息框大小而不超出，采用内嵌描边与内发光严格约束在气泡圆角边界内。 */
   @keyframes user-msg-nav-flash-pulse {
     0% {
-      box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent-indicator, var(--accent)) 0%, transparent);
+      box-shadow:
+        inset 0 0 0 0 color-mix(in srgb, var(--accent-indicator, var(--accent)) 0%, transparent),
+        inset 0 0 0 color-mix(in srgb, var(--accent-indicator, var(--accent)) 0%, transparent);
     }
     18% {
       box-shadow:
-        0 0 0 2px color-mix(in srgb, var(--accent-indicator, var(--accent)) 72%, transparent),
-        0 0 14px color-mix(in srgb, var(--accent-indicator, var(--accent)) 28%, transparent);
+        inset 0 0 0 1.5px color-mix(in srgb, var(--accent-indicator, var(--accent)) 78%, transparent),
+        inset 0 0 16px color-mix(in srgb, var(--accent-indicator, var(--accent)) 26%, transparent);
     }
     100% {
-      box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent-indicator, var(--accent)) 0%, transparent);
+      box-shadow:
+        inset 0 0 0 0 color-mix(in srgb, var(--accent-indicator, var(--accent)) 0%, transparent),
+        inset 0 0 0 color-mix(in srgb, var(--accent-indicator, var(--accent)) 0%, transparent);
     }
   }
 

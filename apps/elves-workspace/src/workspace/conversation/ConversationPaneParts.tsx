@@ -17,7 +17,7 @@ import {
 } from "../../protocol/goal/status";
 import { notice as protocolNotice } from "../../protocol/ui/host-hooks";
 import { useThreadLiveStore } from "../../stores/threadLiveStore";
-import { MessageRowContentLayers, type MessageRowProps } from "./ConversationMessageRow";
+import { MessageRowContentLayers, type MessageRowProps, hasVisibleUserMessageBody } from "./ConversationMessageRow";
 import type { useConversationPaneInteractions } from "./ConversationPaneHelpers";
 import { findTranscriptMessageNode } from "./ConversationPaneScrollHelpers";
 import type {
@@ -122,8 +122,7 @@ export function useMessageBubbleBindings(rowProps: MessageRowProps, isUser: bool
   const bubbleRef = useRef<HTMLDivElement | null>(null);
   const threadRecord = useThreadLiveStore(state => (rowProps.pane.threadId ? (state.byThreadId[rowProps.pane.threadId]?.thread ?? null) : null));
   const questionReplies = item.questionReplies ?? [];
-  const hasVisibleBody =
-    item.text.trim().length > 0 || questionReplies.length > 0 || (isUser && ((item.skills?.length ?? 0) > 0 || (item.inlineQuotes?.length ?? 0) > 0));
+  const hasVisibleBody = isUser ? hasVisibleUserMessageBody(item) : item.text.trim().length > 0 || questionReplies.length > 0;
   const remoteImages = item.remoteImages as readonly RemoteImageAssetLike[] | undefined;
   const remoteVideos = item.remoteVideos as readonly RemoteVideoAssetLike[] | undefined;
   const bubbleHandlers = useMessageBubbleInteractiveHandlers({
@@ -236,11 +235,11 @@ export function MessageRowShell({
         data-highlighted={isHighlighted ? "true" : "false"}
         aria-label={questionReplyAriaLabel}
         onContextMenu={handleArticleContextMenu}
+        // 用户要求（2026-12-22）：左侧会话消息导航跳转高亮的蓝色发光仅覆盖消息框本身尺寸，不在整行 <article> 上横跨左侧空白或下延覆盖底部操作栏。
         className={cn(
-          "message group/msg flex w-full min-w-0 flex-col rounded-[12px] transition-colors duration-300 motion-reduce:transition-none",
+          "message group/msg flex w-full min-w-0 flex-col",
           isUser ? "user-message items-end gap-2" : "agent-message items-start gap-0",
           questionReplyMarkerClass,
-          isHighlighted && "user-msg-nav-flash bg-accent-solid/10 ring-1 ring-accent-solid/45",
         )}
       >
         <MessageActionCapabilitiesContext.Provider value={actionCaps}>

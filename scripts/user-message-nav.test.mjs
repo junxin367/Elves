@@ -3896,3 +3896,79 @@ test("[Milestone-3] createTurnIndexRemoteController 按 revisionKey 失效 30s �
     editMod.resetMessageEditProtocolState();
   }
 });
+
+test("用户消息导航定位蓝光仅覆盖消息框本身尺寸（.user-bubble 内嵌描边与内发光），不超出到整行 <article> 或底部操作栏", async () => {
+  const server = await getPaneScrollSsrServer();
+  const React = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const coreModel = await server.ssrLoadModule("/src/workspace/conversation/conversationCoreModel.ts");
+  const paneMod = await server.ssrLoadModule("/src/workspace/conversation/ConversationPane.tsx");
+
+  const pane = coreModel.createConversationPaneIdentity({
+    paneId: "main-pane",
+    paneKind: "main",
+    threadId: "t-highlight-box",
+    backend: "codex",
+  });
+
+  // 1) 常规带正文用户消息：.user-msg-nav-flash 仅落在 [data-role="user-bubble"] 上，外层 <article> 不挂蓝框背景与外环
+  const textHtml = renderToStaticMarkup(
+    React.createElement(paneMod.MessageRow, {
+      item: { id: "u-text-1", turnId: "turn-1", role: "user", text: "只覆盖消息框大小，而不超出" },
+      isLastItem: false,
+      pane,
+      isRunning: false,
+      pausedForApproval: false,
+      isDesktopClient: true,
+      isAndroidContainer: false,
+      isHighlighted: true,
+      isEditing: false,
+      editingSubmitting: false,
+      onToggleActivity: () => {},
+    }),
+  );
+  const articleOpenTag = textHtml.match(/<article[^>]*>/)?.[0] ?? "";
+  assert.match(articleOpenTag, /data-highlighted="true"/, "外层 <article> 保留 data-highlighted 语义标记");
+  assert.doesNotMatch(articleOpenTag, /user-msg-nav-flash|ring-accent-solid|bg-accent-solid/, "外层 <article> 严禁挂载跨整行的蓝色发光或描边");
+  const bubbleOpenTag = textHtml.match(/<div[^>]*data-role="user-bubble"[^>]*>/)?.[0] ?? "";
+  assert.match(bubbleOpenTag, /\buser-bubble\b[\s\S]*\buser-msg-nav-flash\b/, "蓝色发光类 .user-msg-nav-flash 必须精确挂在 .user-bubble 消息框上");
+
+  // 2) 纯图片/纯文件无文本气泡的用户消息：回退包裹紧凑 w-fit 附件框，仍不撑满整行 <article>
+  const attachmentOnlyHtml = renderToStaticMarkup(
+    React.createElement(paneMod.MessageRow, {
+      item: {
+        id: "u-att-1",
+        turnId: "turn-2",
+        role: "user",
+        text: "",
+        attachments: [{ id: "att-1", kind: "file", name: "spec.md" }],
+      },
+      isLastItem: false,
+      pane,
+      isRunning: false,
+      pausedForApproval: false,
+      isDesktopClient: true,
+      isAndroidContainer: false,
+      isHighlighted: true,
+      isEditing: false,
+      editingSubmitting: false,
+      onToggleActivity: () => {},
+    }),
+  );
+  const attArticleOpenTag = attachmentOnlyHtml.match(/<article[^>]*>/)?.[0] ?? "";
+  assert.doesNotMatch(attArticleOpenTag, /user-msg-nav-flash/, "纯附件无气泡消息的外层 <article> 同样不得横跨整行发光");
+  assert.match(
+    attachmentOnlyHtml,
+    /data-role="user-attachment-highlight-box"[^>]*class="[^"]*\buser-msg-nav-flash\b[^"]*\bw-fit\b/,
+    "纯附件无气泡消息应由紧凑 w-fit 附件容器承接跳转发光",
+  );
+
+  // 3) CSS 关键帧守卫：经 harness-css-helper 解析编译产物，校验 user-msg-nav-flash-pulse 全程采用 inset 内嵌描边与内发光（0px 外扩）
+  const { loadUiStylesheet } = await import("./harness-css-helper.mjs");
+  const appSheet = loadUiStylesheet("app-workspace");
+  const pulseKeyframes = appSheet.getKeyframes("user-msg-nav-flash-pulse");
+  assert.ok(pulseKeyframes.length > 0, "编译后样式表须包含 user-msg-nav-flash-pulse 关键帧");
+  const peakStep = pulseKeyframes.at(-1).steps.find(step => step.keys.includes("18%"));
+  const peakShadow = peakStep?.declarations.find(decl => decl.prop === "box-shadow")?.value ?? "";
+  assert.match(peakShadow, /\binset\b[\s\S]*1\.5px/, `18% 峰值发光须使用 inset 内嵌描边防止超出气泡边界，实得：${peakShadow}`);
+});

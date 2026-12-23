@@ -1,4 +1,4 @@
-import { Spinner } from "@elves/ui";
+import { Spinner, cn } from "@elves/ui";
 import { type ReactNode, useContext } from "react";
 import { MarkdownView, type RemoteImageAssetLike, type RemoteVideoAssetLike } from "../../engines/markdown";
 import { session as protocolSession } from "../../protocol/core/state";
@@ -13,6 +13,7 @@ import {
   QuestionRepliesContent,
   UserInlineSkillsStrip,
   buildMessageRowProps,
+  hasVisibleUserMessageBody,
   parseQuestionReplyEntries,
   resolveRowSubagentCardState,
   resolveSubagentCardState,
@@ -31,7 +32,15 @@ import {
   resolveConversationMessageActions,
 } from "./UserMessageLayers";
 
-export { MessageVersionPager, QuestionRepliesContent, UserInlineSkillsStrip, buildMessageRowProps, parseQuestionReplyEntries, resolveSubagentCardState };
+export {
+  MessageVersionPager,
+  QuestionRepliesContent,
+  UserInlineSkillsStrip,
+  buildMessageRowProps,
+  hasVisibleUserMessageBody,
+  parseQuestionReplyEntries,
+  resolveSubagentCardState,
+};
 export type { MessageRowProps, ParsedQuestionReplyEntries };
 
 function CommentaryMarkdownEntry({
@@ -305,7 +314,7 @@ function InlineMessageEditorSlot({ props }: { readonly props: MessageRowProps })
 
   return (
     /* 用户要求已发送消息编辑交互 UI（除按钮外）与 6072e9be6 基线对齐：行内编辑框占满消息列 100% 宽度，不再限宽 85%。 */
-    <div className="w-full min-w-0">
+    <div className={cn("w-full min-w-0 rounded-[16px]", props.isHighlighted && "user-msg-nav-flash")}>
       <MessageEditInline
         item={item}
         backend={pane.backend}
@@ -388,13 +397,16 @@ export function MessageRowContentLayers({
   const missingImagePlaceholders = isUser ? (item.missingImagePlaceholders ?? []) : [];
   const hasMissingImagePlaceholders = missingImagePlaceholders.length > 0;
   const hasFileLayer = isUser && userFileCapsules.length > 0;
-
-  return (
+  const isInlineEditingUser = Boolean(isUser && isEditing && props.onSaveMessageEdit && props.onCancelMessageEdit);
+  // 用户要求（2026-12-22）：导航跳转蓝色发光仅覆盖消息框本身尺寸；仅当用户消息为纯附件/纯引用且无 .user-bubble 时，才将发光收束在紧凑附件容器上（仍不含左侧空白与底部操作栏）。
+  const highlightAttachmentFallback =
+    isUser &&
+    !isInlineEditingUser &&
+    props.isHighlighted &&
+    !hasVisibleUserMessageBody(item) &&
+    (hasMediaLayer || hasMissingImagePlaceholders || hasFileLayer || Boolean(quotesSlot));
+  const upperAttachmentLayers = (
     <>
-      {(item.activityEntries && item.activityEntries.length > 0) || (item.activitySteps && item.activitySteps.length > 0)
-        ? renderRowActivityGroup(props, `${item.id}:activity`)
-        : null}
-
       {/* 第 1 层：图片或视频缩略图（.user-attachments）及缺失本地图片占位；按 v0.1.3 基线还原（UIP-0154）：不传 justify-end 覆盖容器主轴 flow-start，靠右位置由外层 .user-message（items-end）承担 */}
       {hasMediaLayer ? (
         <MessageMediaStrip
@@ -430,9 +442,25 @@ export function MessageRowContentLayers({
 
       {/* 第 3 层：静态引用胶囊条（.message-quotes-bar，编辑态隐藏） */}
       {quotesSlot}
+    </>
+  );
+
+  return (
+    <>
+      {(item.activityEntries && item.activityEntries.length > 0) || (item.activitySteps && item.activitySteps.length > 0)
+        ? renderRowActivityGroup(props, `${item.id}:activity`)
+        : null}
+
+      {highlightAttachmentFallback ? (
+        <div data-role="user-attachment-highlight-box" className="user-msg-nav-flash flex w-fit max-w-full flex-col items-end gap-2 rounded-[12px]">
+          {upperAttachmentLayers}
+        </div>
+      ) : (
+        upperAttachmentLayers
+      )}
 
       {/* 第 4 层：正文气泡或原地行内编辑器 */}
-      {isUser && isEditing && props.onSaveMessageEdit && props.onCancelMessageEdit ? <InlineMessageEditorSlot props={props} /> : textBubbleSlot}
+      {isInlineEditingUser ? <InlineMessageEditorSlot props={props} /> : textBubbleSlot}
 
       {/* 用户要求（history-view.js:586,938-949）：Antigravity 运行中引导双层模型，待落盘引导气泡复用标准用户气泡（无徽章无脉冲），
           进行中指示器移至气泡下方承接，压缩锁定或审批/提问等待时抑制渲染。（LP-0051 按 6072e9be6 恢复） */}

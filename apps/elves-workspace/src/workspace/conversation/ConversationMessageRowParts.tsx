@@ -330,6 +330,12 @@ export function QuestionRepliesContent({ questionReplies }: { readonly questionR
   );
 }
 
+/** 判断用户消息是否会渲染可见正文气泡（`.user-bubble`），供气泡渲染与无气泡纯附件跳转高亮兜底共用单一真源。 */
+export function hasVisibleUserMessageBody(item: ExtendedTranscriptItem): boolean {
+  const questionReplies = item.questionReplies ?? [];
+  return item.text.trim().length > 0 || questionReplies.length > 0 || (item.skills?.length ?? 0) > 0 || (item.inlineQuotes?.length ?? 0) > 0;
+}
+
 /** 将会话面板与交互回调统一装配为单条 MessageRowProps，避免在主面板逐字段重复透传。 */
 export function buildMessageRowProps({
   props,
