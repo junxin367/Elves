@@ -310,11 +310,9 @@ function createSideScheduledStore(params: {
             if (request.again) continue;
             itemsByThread.set(threadId, { authKey, items: nextItems, readDone: true });
             emit();
-          } catch (rawError) {
+          } catch {
             if (!isCurrent()) return itemsByThread.get(threadId)?.items ?? [];
-            if (!request.again) {
-              deps.onNotice?.(`定时消息读取失败：${toApiError(rawError, "读取失败").message}`, true);
-            }
+            // 用户要求：侧边会话定时消息后台读取失败时静默保留已有列表，不弹强提示，待后续按需静默更新。
           }
         } while (request.again);
       } finally {
@@ -552,11 +550,9 @@ export function createScheduledMessageController(deps: ScheduledMessageControlle
             loadedThreadId = threadId;
             loadedScopeKey = scopeKey;
             emit();
-          } catch (rawError) {
+          } catch {
             if (!isCurrent()) return items;
-            if (!request.again) {
-              deps.onNotice?.(`定时消息读取失败：${toApiError(rawError, "读取失败").message}`, true);
-            }
+            // 用户要求：定时消息列表后台读取失败时静默保留已有列表，不弹强提示，待连接恢复或变更后静默更新。
           }
         } while (request.again);
       } finally {

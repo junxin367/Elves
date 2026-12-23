@@ -1860,15 +1860,20 @@ test("[Wave2] 聊天定时发送全链路：控制器前台合流/撤回/取消�
   supportsScheduled = true;
   assert.equal(readCalls, 0, "LP-0353：离线/隐藏/离页/无能力时严禁发起 /api/read/scheduledMessages");
 
-  // LP-0353：同 scope 并发 onlyIfNeeded 合并为 1 次，失败仅提示 1 次，再次 onlyIfNeeded 不重复读
+  // LP-0353：同 scope 并发 onlyIfNeeded 合并为 1 次，读取失败静默处理不弹强提示，再次 onlyIfNeeded 不重复读；侧边会话读取失败同样静默
   const p1 = ctrl.reloadScheduledMessages("t-sched-1", { onlyIfNeeded: true });
   const p2 = ctrl.reloadScheduledMessages("t-sched-1", { onlyIfNeeded: true });
   assert.equal(readCalls, 1, "LP-0353：并发 onlyIfNeeded 须合并为 1 次读取");
   pendingReads.shift().reject(new Error("网络波动"));
   await Promise.all([p1, p2]);
-  assert.equal(notices.filter(n => n.msg.includes("定时消息读取失败：网络波动")).length, 1, "LP-0353：前台真实读取失败须仅提示 1 次");
+  assert.equal(notices.filter(n => n.msg.includes("定时消息读取失败")).length, 0, "LP-0353：主会话读取失败须静默处理，不弹错误提示");
   await ctrl.reloadScheduledMessages("t-sched-1", { onlyIfNeeded: true });
   assert.equal(readCalls, 1, "LP-0353：同 scope 未变更时 onlyIfNeeded 不重复发起请求");
+  const sideRead = ctrl.reloadScheduledMessages("t-sched-side-1", { allowNonSelectedThread: true });
+  assert.equal(readCalls, 2);
+  pendingReads.shift().reject(new Error("当前没有可用的请求线路，请等待连接恢复后重试。"));
+  await sideRead;
+  assert.equal(notices.filter(n => n.msg.includes("定时消息读取失败")).length, 0, "侧边会话读取失败须静默处理，不弹错误提示");
 
   // LP-0102：取消定时消息被服务端拒绝时必须提示原因并刷新列表
   const cancelPromise = ctrl.cancelScheduledMessage({ id: "sm-1", threadId: "t-sched-1" });
