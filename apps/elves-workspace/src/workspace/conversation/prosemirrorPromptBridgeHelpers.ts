@@ -324,14 +324,92 @@ export function getMountedProseMirrorRuntime(element: HTMLElement | null): Mount
   return mountedRuntimeByElement.get(element) ?? null;
 }
 
+export interface ScheduledPromptSpacingInput {
+  readonly text: string;
+  readonly skills?: readonly { readonly _offset?: number }[];
+  readonly fileMentions?: readonly { readonly _offset?: number }[];
+  readonly inlineQuotes?: readonly { readonly _offset?: number }[];
+  readonly goalMode?: boolean;
+  readonly hasGoal?: boolean;
+}
+
+/**
+ * 判断定时发送标签确认后是否需要前置补 1 个实际空格（对齐 6072e9be6 prompt-editor.js:538-567）。
+ * 仅在非目标态下：若开头不是空格，或任意行内 Skill/文件提及/短引用位于 offset 0，则返回 1。
+ */
+export function computeScheduledPromptSpaceShift(draft: ScheduledPromptSpacingInput, scheduledAtMs: number | null | undefined): 0 | 1 {
+  const validScheduled = typeof scheduledAtMs === "number" && Number.isFinite(scheduledAtMs) && scheduledAtMs > 0;
+  if (!validScheduled || draft.goalMode || draft.hasGoal) return 0;
+  const text = draft.text || "";
+  const hasLeadingToken =
+    (draft.skills ?? []).some(item => (item._offset ?? 0) === 0) ||
+    (draft.fileMentions ?? []).some(item => (item._offset ?? 0) === 0) ||
+    (draft.inlineQuotes ?? []).some(item => (item._offset ?? 0) === 0);
+  if (text.startsWith(" ") && !hasLeadingToken) return 0;
+  return 1;
+}
+
+/**
+ * 确认设置定时发送时间时应用基线前置空格规则并同步后移芯片偏移，同时清空目标模式互斥标记（对齐 6072e9be6）。
+ */
+export function applyScheduledPromptSpacing<
+  T extends {
+    readonly text: string;
+    readonly skills: readonly { readonly _offset?: number }[];
+    readonly fileMentions: readonly { readonly _offset?: number }[];
+    readonly inlineQuotes: readonly { readonly _offset?: number }[];
+    readonly goalMode?: boolean;
+    readonly scheduledAtMs: number | null;
+  },
+>(draft: T, scheduledAtMs: number | null): { readonly draft: T; readonly shift: 0 | 1 } {
+  const validScheduled = typeof scheduledAtMs === "number" && Number.isFinite(scheduledAtMs) && scheduledAtMs > 0 ? scheduledAtMs : null;
+  if (validScheduled === null) {
+    return { draft: { ...draft, scheduledAtMs: null }, shift: 0 };
+  }
+  const shift = computeScheduledPromptSpaceShift({ ...draft, goalMode: false }, validScheduled);
+  if (shift === 0) {
+    return { draft: { ...draft, goalMode: false, scheduledAtMs: validScheduled }, shift: 0 };
+  }
+  return {
+    draft: {
+      ...draft,
+      goalMode: false,
+      scheduledAtMs: validScheduled,
+      text: ` ${draft.text}`,
+      skills: draft.skills.map(item => ({ ...item, _offset: (item._offset ?? 0) + 1 })),
+      fileMentions: draft.fileMentions.map(item => ({ ...item, _offset: (item._offset ?? 0) + 1 })),
+      inlineQuotes: draft.inlineQuotes.map(item => ({ ...item, _offset: (item._offset ?? 0) + 1 })),
+    },
+    shift: 1,
+  };
+}
+
+/**
+ * 决定定时发送弹窗关闭后的 Base UI finalFocus 目标（对齐 6072e9be6 scheduled-message.js:255-278 & session-aux-controller.js:210-219）。
+ * 确认保存返回 false（交由 user-edit 回焦门面展开审批紧凑态并还原选区）；取消关闭仅在非紧凑态且触发源仍连接且非编辑器时回焦触发源。
+ */
+export function resolveScheduledDialogFinalFocus<T extends { readonly isConnected?: boolean }>(params: {
+  readonly confirmed: boolean;
+  readonly trigger: T | null | undefined;
+  readonly editorEl: unknown;
+  readonly inCompactApproval: boolean;
+}): T | false {
+  if (params.confirmed) return false;
+  if (params.trigger?.isConnected && params.trigger !== params.editorEl && !params.inCompactApproval) {
+    return params.trigger;
+  }
+  return false;
+}
+
 /**
  * 用户要求（2026-12-09）：通过左下角「+」菜单点击「目标」后光标必须落在「目标」标签之后（与 `/` 路径一致）。（LP-0506 按 6072e9be6 恢复）
  * 旧位置：assets/harness/features/composer/prompt-editor.js:320-344。
- * 失焦期间改写文档插入 goalBadge 后重新投影选区到目标标签之后，并在非输入法组合期间按焦点/回焦意图显式调用 view.focus() 强制同步 DOM 选区。
+ * 失焦期间改写文档插入 goalBadge / scheduledBadge 后重新投影选区（支持折叠光标与选区范围），
+ * 并在非输入法组合期间按焦点/回焦意图显式调用 view.focus() 强制同步 DOM 选区。
  */
 export function syncPromptSelectionAfterGoalBadge(
   handle: PromptEditorHandle | null | undefined,
-  options: { readonly plainOffset?: number; readonly forceFocus?: boolean } = {},
+  options: { readonly plainOffset?: number; readonly endOffset?: number; readonly forceFocus?: boolean } = {},
 ): boolean {
   if (!handle) return false;
   const runtime = mountedRuntimeByHandle.get(handle);
@@ -342,13 +420,24 @@ export function syncPromptSelectionAfterGoalBadge(
 
   const view = controller.view;
   const pmDoc = view.state.doc;
-  const targetOffset = Math.max(0, Math.floor(options.plainOffset ?? 0));
-  const rawPos = typeof pmModule.plainOffsetToPmPos === "function" ? pmModule.plainOffsetToPmPos(pmDoc, targetOffset, true) : 1 + targetOffset;
-  const clampedPos = typeof pmModule.clampInlinePos === "function" ? pmModule.clampInlinePos(pmDoc, rawPos, 1) : rawPos;
+  const startOffset = Math.max(0, Math.floor(options.plainOffset ?? 0));
+  const endOffset = options.endOffset !== undefined ? Math.max(startOffset, Math.floor(options.endOffset)) : startOffset;
+  const rawFrom = typeof pmModule.plainOffsetToPmPos === "function" ? pmModule.plainOffsetToPmPos(pmDoc, startOffset, true) : 1 + startOffset;
+  const rawTo =
+    endOffset === startOffset
+      ? rawFrom
+      : typeof pmModule.plainOffsetToPmPos === "function"
+        ? pmModule.plainOffsetToPmPos(pmDoc, endOffset, true)
+        : 1 + endOffset;
+  const lo = Math.min(rawFrom, rawTo);
+  const hi = Math.max(rawFrom, rawTo);
+  const clampedFrom = typeof pmModule.clampInlinePos === "function" ? pmModule.clampInlinePos(pmDoc, lo, 1) : lo;
+  const clampedTo =
+    lo === hi ? clampedFrom : Math.max(clampedFrom, typeof pmModule.clampInlinePos === "function" ? pmModule.clampInlinePos(pmDoc, hi, -1) : hi);
 
   const selCtor = view.state.selection?.constructor;
   if (typeof selCtor?.create === "function" && view.state.tr && typeof view.dispatch === "function") {
-    const nextSel = selCtor.create(pmDoc, clampedPos, clampedPos);
+    const nextSel = selCtor.create(pmDoc, clampedFrom, clampedTo);
     const tr = view.state.tr.setSelection(nextSel).setMeta("addToHistory", false).setMeta("elvesSyncSource", "silent");
     view.dispatch(tr);
   }

@@ -1957,7 +1957,107 @@ test("LP-0506：+ 菜单开启目标后选区落目标标签之后并同步 DOM 
   pmComposing = false;
   bridgeMod.syncPromptSelectionAfterGoalBadge(handle, { plainOffset: 0, forceFocus: false });
   assert.equal(pmFocusSyncs, 3, "退出输入法组合后应恢复同步 DOM 选区");
+
+  // 定时发送确认后非折叠选区还原（plainOffset + endOffset）
+  bridgeMod.syncPromptSelectionAfterGoalBadge(handle, { plainOffset: 1, endOffset: 4, forceFocus: true });
+  assert.deepEqual(lastSelectionArg, { from: 3, to: 6 }, "非折叠选区须同步投影起止位置到标签之后");
+  assert.equal(pmFocusSyncs, 4, "forceFocus=true 须同步聚焦并写回非折叠选区");
   handle.destroy();
+
+  // 定时发送空格偏移、芯片偏移同步、goalMode 互斥清空与弹窗 finalFocus 策略（对齐基线 6072e9be6）
+  assert.equal(typeof bridgeMod.computeScheduledPromptSpaceShift, "function", "prosemirrorPromptBridge 必须导出 computeScheduledPromptSpaceShift");
+  assert.equal(typeof bridgeMod.applyScheduledPromptSpacing, "function", "prosemirrorPromptBridge 必须导出 applyScheduledPromptSpacing");
+  assert.equal(typeof bridgeMod.resolveScheduledDialogFinalFocus, "function", "prosemirrorPromptBridge 必须导出 resolveScheduledDialogFinalFocus");
+  assert.equal(typeof bridgeMod.computePlainSelectionRangeFromPmState, "function", "prosemirrorPromptBridge 必须导出 computePlainSelectionRangeFromPmState");
+
+  const nowFuture = Date.now() + 3600_000;
+  const spacedEmpty = bridgeMod.applyScheduledPromptSpacing(
+    { text: "", skills: [], fileMentions: [], inlineQuotes: [], goalMode: true, scheduledAtMs: null },
+    nowFuture,
+  );
+  assert.equal(spacedEmpty.shift, 1, "空编辑区设置定时发送须前补 1 个空格");
+  assert.equal(spacedEmpty.draft.text, " ");
+  assert.equal(spacedEmpty.draft.goalMode, false, "确认定时发送须同步清空 goalMode 互斥标记");
+  assert.equal(spacedEmpty.draft.scheduledAtMs, nowFuture);
+
+  const spacedWithTokens = bridgeMod.applyScheduledPromptSpacing(
+    {
+      text: "hello",
+      skills: [{ name: "s1", path: "/s1", _offset: 0 }],
+      fileMentions: [{ path: "a.ts", _offset: 2 }],
+      inlineQuotes: [{ id: "q1", kind: "message", text: "q", _offset: 5 }],
+      goalMode: false,
+      scheduledAtMs: null,
+    },
+    nowFuture,
+  );
+  assert.equal(spacedWithTokens.shift, 1);
+  assert.equal(spacedWithTokens.draft.text, " hello");
+  assert.equal(spacedWithTokens.draft.skills[0]._offset, 1);
+  assert.equal(spacedWithTokens.draft.fileMentions[0]._offset, 3);
+  assert.equal(spacedWithTokens.draft.inlineQuotes[0]._offset, 6);
+
+  const spacedLeadingChip = bridgeMod.applyScheduledPromptSpacing(
+    { text: " hello", skills: [{ name: "s1", path: "/s1", _offset: 0 }], fileMentions: [], inlineQuotes: [], goalMode: false, scheduledAtMs: null },
+    nowFuture,
+  );
+  assert.equal(spacedLeadingChip.shift, 1, "虽有前导空格但 offset=0 处存在行内芯片时仍须补空格并后移");
+  assert.equal(spacedLeadingChip.draft.text, "  hello");
+  assert.equal(spacedLeadingChip.draft.skills[0]._offset, 1);
+
+  const alreadySpaced = bridgeMod.applyScheduledPromptSpacing(
+    { text: " hello", skills: [{ name: "s1", path: "/s1", _offset: 1 }], fileMentions: [], inlineQuotes: [], goalMode: false, scheduledAtMs: null },
+    nowFuture + 60_000,
+  );
+  assert.equal(alreadySpaced.shift, 0, "已有前导空格且无 offset=0 芯片时不得重复补空格");
+  assert.equal(alreadySpaced.draft.text, " hello");
+  assert.equal(alreadySpaced.draft.skills[0]._offset, 1);
+
+  const clearedSched = bridgeMod.applyScheduledPromptSpacing(alreadySpaced.draft, null);
+  assert.equal(clearedSched.shift, 0);
+  assert.equal(clearedSched.draft.scheduledAtMs, null);
+
+  const editorObj = { isConnected: true };
+  const triggerBtn = { isConnected: true };
+  const detachedTrigger = { isConnected: false };
+  assert.equal(
+    bridgeMod.resolveScheduledDialogFinalFocus({ confirmed: true, trigger: triggerBtn, editorEl: editorObj, inCompactApproval: false }),
+    false,
+    "确认定时发送须返回 false，由 user-edit 回焦门面展开审批紧凑态并还原选区",
+  );
+  assert.equal(
+    bridgeMod.resolveScheduledDialogFinalFocus({ confirmed: false, trigger: triggerBtn, editorEl: editorObj, inCompactApproval: false }),
+    triggerBtn,
+    "取消弹窗且非审批紧凑态时回焦原触发源",
+  );
+  assert.equal(
+    bridgeMod.resolveScheduledDialogFinalFocus({ confirmed: false, trigger: triggerBtn, editorEl: editorObj, inCompactApproval: true }),
+    false,
+    "取消弹窗且处于审批紧凑态时不得抢焦",
+  );
+  assert.equal(
+    bridgeMod.resolveScheduledDialogFinalFocus({ confirmed: false, trigger: detachedTrigger, editorEl: editorObj, inCompactApproval: false }),
+    false,
+  );
+  assert.equal(bridgeMod.resolveScheduledDialogFinalFocus({ confirmed: false, trigger: editorObj, editorEl: editorObj, inCompactApproval: false }), false);
+
+  const rangeRes = bridgeMod.computePlainSelectionRangeFromPmState(
+    {
+      doc: { content: { size: 10 }, textBetween: (_f, t) => "abcdef".slice(0, Math.max(0, t - 1)) },
+      selection: { from: 2, to: 5, empty: false },
+    },
+    0,
+  );
+  assert.deepEqual(rangeRes, { start: 1, end: 4, empty: false });
+
+  const composerSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/PromptComposer.tsx"), "utf8");
+  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  const sidePartsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionViewParts.tsx"), "utf8");
+  assert.match(composerSrc, /computeScheduledPromptSpaceShift\(/, "PromptComposer 确认定时时间须同步计算前导空格偏移");
+  assert.match(composerSrc, /scheduledDialogFinalFocus=\{handleScheduledDialogFinalFocus\}/, "PromptComposer 须向弹窗透传 finalFocus 回焦门面");
+  assert.match(composerSrc, /onConfirmScheduledAt=\{handleConfirmScheduledAt\}/, "PromptComposer 须向弹窗透传带选区位移的 onConfirmScheduledAt");
+  assert.match(rootSrc, /applyScheduledPromptSpacing\(p, scheduledAtMs\)/, "WorkspaceRootApp onSetScheduledAt 须复用 applyScheduledPromptSpacing");
+  assert.match(sidePartsSrc, /applyScheduledPromptSpacing\(p, scheduledAtMs\)/, "SideSessionViewParts onSetScheduledAt 须复用 applyScheduledPromptSpacing");
 
   // 2) 长草稿超过 180px 手动上滚阅读时，普通刷新/光标不在末尾/未聚焦均保留原 scrollTop；仅聚焦且光标在末尾的主动输入才滚底
   const makeScrollEl = (scrollTop, selEnd, textLen) => ({

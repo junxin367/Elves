@@ -83,7 +83,12 @@ import {
   selectRecallableLastQueuedMessage,
   withdrawQueuedMessageToOrdinaryDraft,
 } from "./conversation/queuedWithdrawModel";
-import { createPromptEndFocusController, focusPromptEditorAtEnd, registerPromptEndFocusSyncListener } from "./conversation/prosemirrorPromptBridge";
+import {
+  applyScheduledPromptSpacing,
+  createPromptEndFocusController,
+  focusPromptEditorAtEnd,
+  registerPromptEndFocusSyncListener,
+} from "./conversation/prosemirrorPromptBridge";
 import { useSyncAcceptedQueueMessages } from "./conversation/useSyncAcceptedQueueMessages";
 import { mapTurnIndexResponseToNavEntries, mapTurnJumpOutcomeToNavResult, useUserMessageNavRemote } from "./conversation/useUserMessageNavRemote";
 import { scheduleNavIdleTask } from "./conversation/UserMessageNavRail";
@@ -8046,7 +8051,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
             updateDraft(p => ({ ...p, goalMode: !p.goalMode }));
           },
           onClearScheduledAt: () => updateDraft(p => ({ ...p, scheduledAtMs: null })),
-          onSetScheduledAt: scheduledAtMs => updateDraft(p => ({ ...p, scheduledAtMs })),
+          onSetScheduledAt: scheduledAtMs => updateDraft(p => applyScheduledPromptSpacing(p, scheduledAtMs).draft),
           supportsScheduled: supportsScheduledMessages,
           scheduledMessages: creating ? [] : scheduledMsgCtrl.getItemsForThread(selectedThreadId),
           onEditScheduledMessage: supportsScheduledWithdrawal

@@ -30,7 +30,7 @@ import {
 } from "../conversation/promptOptimizationState";
 import { selectRecallableLastQueuedMessage } from "../conversation/queuedWithdrawModel";
 import { resolveThreadCompactionControlState } from "../conversation/compactionControl";
-import { shouldAutoFocusEmptyPrompt } from "../conversation/prosemirrorPromptBridge";
+import { applyScheduledPromptSpacing, shouldAutoFocusEmptyPrompt } from "../conversation/prosemirrorPromptBridge";
 import type { CompactionStateSnapshot } from "../conversation/transcriptFeaturesModel";
 import type { ApprovalController } from "../runtime/approvalController";
 import type { AuthControllerState } from "../runtime/authController";
@@ -968,7 +968,7 @@ export function createSideDraftAndFileHandlers(params: {
         onNotice?.(noticeMsg);
       }
     },
-    onSetScheduledAt: scheduledAtMs => updateDraft(p => ({ ...p, scheduledAtMs })),
+    onSetScheduledAt: scheduledAtMs => updateDraft(p => applyScheduledPromptSpacing(p, scheduledAtMs).draft),
     onClearScheduledAt: () => updateDraft(p => ({ ...p, scheduledAtMs: null })),
     onOpenSkillFile: onOpenFile ? path => onOpenFile(path) : undefined,
     onOpenFileMention: onOpenFile

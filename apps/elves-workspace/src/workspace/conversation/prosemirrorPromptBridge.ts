@@ -4,10 +4,13 @@ import {
   type AutoFocusEnvOptions,
   type PromptEndFocusContextSnapshot,
   type PromptEndFocusController,
+  type ScheduledPromptSpacingInput,
+  applyScheduledPromptSpacing,
   authorizePromptElementFocus,
   canAutoFocusPrompt,
   canInsertFileMention,
   canInsertFileMentionByHandle,
+  computeScheduledPromptSpaceShift,
   consumePromptInputMeta,
   createPromptEndFocusController,
   fileMentionHostByElement,
@@ -23,6 +26,7 @@ import {
   registerPromptEndFocusSyncListener,
   registerPromptFileMentionHostContext,
   registerProseMirrorPasteHandler,
+  resolveScheduledDialogFinalFocus,
   shouldAutoFocusEmptyPrompt,
   syncPromptSelectionAfterGoalBadge,
 } from "./prosemirrorPromptBridgeHelpers";
@@ -46,6 +50,7 @@ import {
   type ProseMirrorPromptModuleLoader,
   attachProseMirrorContextMenuHooks,
   computePlainCaretOffsetFromPmState,
+  computePlainSelectionRangeFromPmState,
   detachProseMirrorContextMenuHooks,
   formatFileMentionLimitError,
   isFileMentionInsertAvailable,
@@ -77,11 +82,15 @@ export type {
   ProseMirrorPromptHooks,
   ProseMirrorPromptModule,
   ProseMirrorPromptModuleLoader,
+  ScheduledPromptSpacingInput,
 };
 
 export {
+  applyScheduledPromptSpacing,
   canAutoFocusPrompt,
   canInsertFileMention,
+  computePlainSelectionRangeFromPmState,
+  computeScheduledPromptSpaceShift,
   consumePromptInputMeta,
   createPromptEndFocusController,
   focusPromptEditorAtEnd,
@@ -92,6 +101,7 @@ export {
   registerPromptEndFocusSyncListener,
   registerPromptFileMentionHostContext,
   registerProseMirrorPasteHandler,
+  resolveScheduledDialogFinalFocus,
   shouldAutoFocusEmptyPrompt,
   syncPromptSelectionAfterGoalBadge,
 };

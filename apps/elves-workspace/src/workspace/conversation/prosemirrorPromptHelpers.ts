@@ -339,8 +339,11 @@ export function resolveBridgeOptions(
   return first ?? {};
 }
 
-/** 从 ProseMirror state 估算纯文本光标偏移量，供 `/` 与 `@` 实时补全查询与 textarea 保持一致行为。 */
-export function computePlainCaretOffsetFromPmState(state: unknown, fallbackLength: number): { readonly caretOffset: number; readonly empty: boolean } {
+/** 从 ProseMirror state 估算纯文本选区范围（from/to），供打开定时弹窗等场景失焦前快照原编辑位置。 */
+export function computePlainSelectionRangeFromPmState(
+  state: unknown,
+  fallbackLength: number,
+): { readonly start: number; readonly end: number; readonly empty: boolean } {
   const pmState = state as {
     readonly doc?: {
       readonly content?: { readonly size?: number };
@@ -351,14 +354,21 @@ export function computePlainCaretOffsetFromPmState(state: unknown, fallbackLengt
   const from = pmState?.selection?.from;
   const to = pmState?.selection?.to;
   const empty = pmState?.selection?.empty !== false && from === to;
-  if (typeof from === "number" && pmState?.doc && typeof pmState.doc.textBetween === "function") {
-    const docSize = typeof pmState.doc.content?.size === "number" ? pmState.doc.content.size : from;
+  if (typeof from === "number" && typeof to === "number" && pmState?.doc && typeof pmState.doc.textBetween === "function") {
+    const docSize = typeof pmState.doc.content?.size === "number" ? pmState.doc.content.size : Math.max(from, to);
     const clampedFrom = Math.max(0, Math.min(from, docSize));
-    // 原子芯片在 extractStateFromDoc 中不计入普通文本长度（通过 _offset 锚定），leafText 传空串保持纯文本偏移严格一致
-    const before = pmState.doc.textBetween(0, clampedFrom, "\n", "");
-    return { caretOffset: before.length, empty };
+    const clampedTo = Math.max(clampedFrom, Math.min(to, docSize));
+    const start = pmState.doc.textBetween(0, clampedFrom, "\n", "").length;
+    const end = clampedTo === clampedFrom ? start : pmState.doc.textBetween(0, clampedTo, "\n", "").length;
+    return { start, end, empty };
   }
-  return { caretOffset: fallbackLength, empty };
+  return { start: fallbackLength, end: fallbackLength, empty };
+}
+
+/** 从 ProseMirror state 估算纯文本光标偏移量，供 `/` 与 `@` 实时补全查询与 textarea 保持一致行为。 */
+export function computePlainCaretOffsetFromPmState(state: unknown, fallbackLength: number): { readonly caretOffset: number; readonly empty: boolean } {
+  const range = computePlainSelectionRangeFromPmState(state, fallbackLength);
+  return { caretOffset: range.start, empty: range.empty };
 }
 
 /**

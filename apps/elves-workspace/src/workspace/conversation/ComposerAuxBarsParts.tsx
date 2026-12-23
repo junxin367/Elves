@@ -13,7 +13,7 @@ import {
   Spinner,
   cn,
 } from "@elves/ui";
-import { useMemo, useState } from "react";
+import { type ComponentProps, useMemo, useState } from "react";
 import {
   buildGoalActionSpecs,
   buildScheduledMessageActionSpecs,
@@ -33,9 +33,10 @@ export interface ScheduledSendDialogProps {
   readonly onOpenChange: (open: boolean) => void;
   readonly initialAtMs?: number | null;
   readonly onConfirm: (scheduledAtMs: number) => void;
+  readonly finalFocus?: ComponentProps<typeof ContainerDialog>["finalFocus"];
 }
 
-export function ScheduledSendDialog({ open, onOpenChange, initialAtMs = null, onConfirm }: ScheduledSendDialogProps) {
+export function ScheduledSendDialog({ open, onOpenChange, initialAtMs = null, onConfirm, finalFocus }: ScheduledSendDialogProps) {
   const { selectedMs, errorMsg, presets, handleConfirm, handleOpenChange, handleSelectMs } = useScheduledSendDialogState({
     open,
     initialAtMs,
@@ -47,6 +48,7 @@ export function ScheduledSendDialog({ open, onOpenChange, initialAtMs = null, on
     <ContainerDialog
       open={open}
       onOpenChange={handleOpenChange}
+      finalFocus={finalFocus}
       title="定时发送"
       closeLabel="关闭定时发送设置"
       closeOnBackdropClick={false}

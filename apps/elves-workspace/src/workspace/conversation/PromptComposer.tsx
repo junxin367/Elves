@@ -32,7 +32,15 @@ import {
   resolvePromptComposerNoticeHandler,
 } from "./promptComposerModel";
 import type { PromptEditorHandle } from "./promptComposerTypes";
-import { registerProseMirrorPasteHandler, registerPromptFileMentionHostContext, syncComposerAutocompleteAria } from "./prosemirrorPromptBridge";
+import {
+  computePlainSelectionRangeFromPmState,
+  computeScheduledPromptSpaceShift,
+  registerProseMirrorPasteHandler,
+  registerPromptFileMentionHostContext,
+  resolveScheduledDialogFinalFocus,
+  syncComposerAutocompleteAria,
+  syncPromptSelectionAfterGoalBadge,
+} from "./prosemirrorPromptBridge";
 import { usePromptComposerHandlers } from "./usePromptComposerHandlers";
 import {
   resolveComposerPromptAriaLabel,
@@ -326,6 +334,8 @@ export function PromptComposer(props: PromptComposerExtendedProps) {
   const pointerExpandedCompactSummaryRef = useRef<boolean>(false);
   const isDisposedRef = useRef<boolean>(false);
   const [scheduleDialogOpen, setScheduleDialogOpen] = useState(false);
+  const scheduleDialogTriggerRef = useRef<HTMLElement | null>(null);
+  const scheduleDialogSelectionRef = useRef<{ readonly start: number; readonly end: number; readonly confirmed: boolean } | null>(null);
 
   useEffect(() => {
     isDisposedRef.current = false;
@@ -443,6 +453,106 @@ export function PromptComposer(props: PromptComposerExtendedProps) {
     pointerExpandedCompactSummaryRef,
   });
 
+  // 对齐基线 6072e9be6（scheduled-message.js:229-230,282-284 & session-aux-controller.js:180,222-223）：
+  // 打开定时发送弹窗前快照触发源与原编辑区选区（避免日期输入框接管焦点后丢失选区）。
+  const handleOpenScheduleDialog = useCallback(() => {
+    if (!props.onSetScheduledAt) return;
+    const doc = typeof document !== "undefined" ? document : null;
+    scheduleDialogTriggerRef.current = (doc?.activeElement as HTMLElement | null) ?? null;
+    const handle = runtime.pmHandleRef.current;
+    const fallbackLen = (props.text ?? "").length;
+    const editorEl = runtime.resolvePromptEditorEl();
+    const pmState = (handle?.view as { readonly state?: unknown } | undefined)?.state;
+    const range = pmState
+      ? computePlainSelectionRangeFromPmState(pmState, fallbackLen)
+      : editorEl && typeof (editorEl as unknown as HTMLTextAreaElement).selectionStart === "number"
+        ? {
+            start: (editorEl as unknown as HTMLTextAreaElement).selectionStart,
+            end: (editorEl as unknown as HTMLTextAreaElement).selectionEnd ?? (editorEl as unknown as HTMLTextAreaElement).selectionStart,
+            empty: (editorEl as unknown as HTMLTextAreaElement).selectionStart === (editorEl as unknown as HTMLTextAreaElement).selectionEnd,
+          }
+        : { start: fallbackLen, end: fallbackLen, empty: true };
+    scheduleDialogSelectionRef.current = { start: range.start, end: range.end, confirmed: false };
+    setScheduleDialogOpen(true);
+  }, [props.onSetScheduledAt, props.text, runtime]);
+
+  // 对齐基线 6072e9be6（scheduled-message.js:242-254 & session-aux-controller.js:194-209）：
+  // 确认定时时间时同步按前导空格规则后移保存的选区偏移，并标记关闭后走 user-edit 主动回焦。
+  const handleConfirmScheduledAt = useCallback(
+    (nextMs: number) => {
+      const liveSnap = runtime.pmHandleRef.current?.getSnapshot?.();
+      const shift = computeScheduledPromptSpaceShift(
+        {
+          text: liveSnap ? liveSnap.text : (props.text ?? ""),
+          skills: liveSnap ? liveSnap.skills : (props.skills ?? []),
+          fileMentions: liveSnap ? liveSnap.fileMentions : (props.fileMentions ?? []),
+          inlineQuotes: liveSnap ? liveSnap.inlineQuotes : (props.inlineQuotes ?? []),
+          goalMode: false,
+        },
+        nextMs,
+      );
+      const saved = scheduleDialogSelectionRef.current;
+      const fallbackLen = (liveSnap ? liveSnap.text : (props.text ?? "")).length;
+      const start = (saved ? saved.start : fallbackLen) + shift;
+      const end = (saved ? saved.end : fallbackLen) + shift;
+      scheduleDialogSelectionRef.current = { start, end, confirmed: true };
+      props.onSetScheduledAt?.(nextMs);
+    },
+    [props, runtime],
+  );
+
+  // 对齐基线 6072e9be6（scheduled-message.js:255-279 & session-aux-controller.js:210-219）：
+  // 确认保存返回 false 并按 user-edit 展开审批紧凑态、同步还原光标与 DOM 选区；取消关闭仅在非紧凑态回焦原触发源。
+  const handleScheduledDialogFinalFocus = useCallback((): boolean | HTMLElement | null => {
+    const saved = scheduleDialogSelectionRef.current;
+    const trigger = scheduleDialogTriggerRef.current;
+    scheduleDialogSelectionRef.current = null;
+    scheduleDialogTriggerRef.current = null;
+    const editorEl = runtime.resolvePromptEditorEl();
+    const inCompactApproval = Boolean(compactForDock || editorEl?.closest?.(".composer.is-compact-for-approval"));
+    if (saved?.confirmed) {
+      let restoredSelection = false;
+      const applyRestore = (isRetry: boolean) => {
+        if (isDisposedRef.current || isPromptDisabled) return;
+        const liveEditorEl = runtime.resolvePromptEditorEl();
+        if (isRetry && restoredSelection && typeof document !== "undefined") {
+          const active = document.activeElement;
+          const focusedInEditor = Boolean(liveEditorEl) && (active === liveEditorEl || Boolean(active && liveEditorEl?.contains?.(active)));
+          if (focusedInEditor) return;
+        }
+        if (liveEditorEl) liveEditorEl._authorizedEditFocusAt = Date.now();
+        const pmHost = pmHostRef.current as (HTMLDivElement & ComposerApprovalFocusPromptLike) | null;
+        if (pmHost && pmHost !== liveEditorEl) pmHost._authorizedEditFocusAt = Date.now();
+        if (compactForDock || liveEditorEl?.closest?.(".composer.is-compact-for-approval")) {
+          props.onComposerFocusIntent?.();
+        }
+        const handle = runtime.pmHandleRef.current;
+        if (handle && syncPromptSelectionAfterGoalBadge(handle, { plainOffset: saved.start, endOffset: saved.end, forceFocus: true })) {
+          restoredSelection = true;
+          return;
+        }
+        if (liveEditorEl) {
+          liveEditorEl.focus?.({ preventScroll: true });
+          if (typeof (liveEditorEl as unknown as HTMLTextAreaElement).setSelectionRange === "function") {
+            (liveEditorEl as unknown as HTMLTextAreaElement).setSelectionRange(saved.start, saved.end);
+          }
+          restoredSelection = true;
+        }
+      };
+      queueMicrotask(() => applyRestore(false));
+      if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => applyRestore(true));
+      }
+      return false;
+    }
+    return resolveScheduledDialogFinalFocus({
+      confirmed: false,
+      trigger,
+      editorEl,
+      inCompactApproval,
+    });
+  }, [compactForDock, isPromptDisabled, props, runtime]);
+
   const { inlineQuotePreview, closeInlineQuotePreview, handleWrappedProjectChange, handleSendButtonPointerDown } = usePromptComposerHostEffects({
     props,
     placeholder,
@@ -459,9 +569,7 @@ export function PromptComposer(props: PromptComposerExtendedProps) {
     handlers,
     sendControls,
     resolvePromptEditorEl: runtime.resolvePromptEditorEl,
-    onOpenScheduleDialog: () => {
-      if (props.onSetScheduledAt) setScheduleDialogOpen(true);
-    },
+    onOpenScheduleDialog: handleOpenScheduleDialog,
   });
 
   const topBannerProps = useMemo(
@@ -494,7 +602,7 @@ export function PromptComposer(props: PromptComposerExtendedProps) {
     compactForDock,
     mobileScrollCollapsed,
     handlers,
-    onOpenScheduleDialog: () => setScheduleDialogOpen(true),
+    onOpenScheduleDialog: handleOpenScheduleDialog,
     onSubmitCurrent: handleSubmitCurrentPrompt,
     onSendButtonPointerDown: handleSendButtonPointerDown,
     onRestoreEditorFocus: runtime.restoreEditorFocus,
@@ -592,6 +700,8 @@ export function PromptComposer(props: PromptComposerExtendedProps) {
         scheduledAtMs={scheduledAtMs}
         scheduleDialogOpen={scheduleDialogOpen}
         onScheduleDialogOpenChange={setScheduleDialogOpen}
+        onConfirmScheduledAt={handleConfirmScheduledAt}
+        scheduledDialogFinalFocus={handleScheduledDialogFinalFocus}
         inlineQuotePreview={inlineQuotePreview}
         closeInlineQuotePreview={closeInlineQuotePreview}
         pmHandleRef={runtime.pmHandleRef}

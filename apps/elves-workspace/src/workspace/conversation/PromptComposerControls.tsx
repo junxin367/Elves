@@ -463,6 +463,8 @@ export interface PromptComposerOverlaysProps {
   readonly scheduledAtMs: number | null;
   readonly scheduleDialogOpen: boolean;
   readonly onScheduleDialogOpenChange: (open: boolean) => void;
+  readonly onConfirmScheduledAt?: (scheduledAtMs: number) => void;
+  readonly scheduledDialogFinalFocus?: () => boolean | HTMLElement | null | void;
   readonly inlineQuotePreview: InlineQuotePreviewState | null;
   readonly closeInlineQuotePreview: () => void;
   readonly pmHandleRef: React.RefObject<PromptEditorHandle | null>;
@@ -475,6 +477,8 @@ export function PromptComposerOverlays({
   scheduledAtMs,
   scheduleDialogOpen,
   onScheduleDialogOpenChange,
+  onConfirmScheduledAt,
+  scheduledDialogFinalFocus,
   inlineQuotePreview,
   closeInlineQuotePreview,
   pmHandleRef,
@@ -513,7 +517,8 @@ export function PromptComposerOverlays({
           open={scheduleDialogOpen}
           onOpenChange={onScheduleDialogOpenChange}
           initialAtMs={scheduledAtMs}
-          onConfirm={props.onSetScheduledAt}
+          onConfirm={onConfirmScheduledAt ?? props.onSetScheduledAt}
+          finalFocus={scheduledDialogFinalFocus}
         />
       ) : null}
     </>
