@@ -9894,3 +9894,54 @@ test("侧栏右键菜单定位回归：最近视图统一接入长按手势控�
   assert.match(sidebarSrc, /onRowContextMenu=\{handleRowContextMenu\}/, "WorkspaceSidebar 须向 SidebarRecentView 注入 handleRowContextMenu");
   assert.match(sidebarSrc, /useSidebarContextMenuAnchorSync\(/, "WorkspaceSidebar 须挂载侧栏右键菜单锚点跟随与越界关闭同步器");
 });
+
+test("全局 Tooltip 原生 title 抑制回归：@elves/ui Tooltip 底座统一剥离/恢复子树 title，顶栏 #connection-state 不挂冗余 title", async () => {
+  await withShellBodySsrServer(async server => {
+    const uiMod = await server.ssrLoadModule("@elves/ui");
+    assert.equal(typeof uiMod.suppressNativeTitlesInSubtree, "function", "@elves/ui 须导出 suppressNativeTitlesInSubtree");
+    assert.equal(typeof uiMod.restoreSuppressedNativeTitles, "function", "@elves/ui 须导出 restoreSuppressedNativeTitles");
+
+    const makeFakeNode = initialTitle => {
+      const attrs = new Map(initialTitle !== undefined ? [["title", initialTitle]] : []);
+      const children = [];
+      return {
+        children,
+        hasAttribute: k => attrs.has(k),
+        getAttribute: k => attrs.get(k) ?? null,
+        setAttribute: (k, v) => attrs.set(k, String(v)),
+        removeAttribute: k => attrs.delete(k),
+        querySelectorAll: selector => (selector === "[title]" ? children.filter(c => c.hasAttribute("title")) : []),
+      };
+    };
+
+    const root = makeFakeNode("顶栏主按钮提示");
+    const innerBtn = makeFakeNode("内嵌操作按钮提示");
+    root.children.push(innerBtn);
+    const records = new Map();
+
+    // 1) 悬停进入：根节点与后代 [title] 节点同步剥离 title，防止浏览器/WebView2 弹出第二个系统级气泡
+    uiMod.suppressNativeTitlesInSubtree(root, records);
+    assert.equal(root.hasAttribute("title"), false);
+    assert.equal(innerBtn.hasAttribute("title"), false);
+
+    // 2) 悬停期间子组件重渲染更新了状态 title：再次抑制时同步捕获最新文案并继续保持 DOM 无 title
+    innerBtn.setAttribute("title", "内嵌操作按钮新状态");
+    uiMod.suppressNativeTitlesInSubtree(root, records);
+    assert.equal(innerBtn.hasAttribute("title"), false);
+
+    // 3) 离开/收起后恢复最新文案，不回退到旧状态
+    uiMod.restoreSuppressedNativeTitles(records);
+    assert.equal(root.getAttribute("title"), "顶栏主按钮提示");
+    assert.equal(innerBtn.getAttribute("title"), "内嵌操作按钮新状态");
+    assert.equal(records.size, 0);
+  });
+
+  const tooltipSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/primitives/Tooltip.tsx"), "utf8");
+  const headerSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/shell/WorkspaceHeaderControls.tsx"), "utf8");
+  assert.match(tooltipSrc, /useTooltipNativeTitleSuppression\(/, "Tooltip hover 分支须统一接入 useTooltipNativeTitleSuppression");
+  assert.doesNotMatch(
+    headerSrc,
+    /id="connection-state"[\s\S]{0,260}title=\{connectionRttDescription\}/,
+    "#connection-state 已包裹 Tooltip 与 aria-label，不得再挂载冗余静态 title",
+  );
+});

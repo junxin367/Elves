@@ -31,6 +31,65 @@ export const MIN_TOOLTIP_DELAY_MS = HOVER_POPUP_DELAY_MS;
  */
 export const TOOLTIP_HOVER_BRIDGE_DELAY_MS = 150;
 
+export interface NativeTitleElementLike {
+  hasAttribute: (name: string) => boolean;
+  getAttribute: (name: string) => string | null;
+  setAttribute: (name: string, value: string) => void;
+  removeAttribute: (name: string) => void;
+  querySelectorAll?: (selector: string) => Iterable<NativeTitleElementLike> | ArrayLike<NativeTitleElementLike>;
+}
+
+/**
+ * 按 6072e9be6 恢复（LP-0833）：旧位置 assets/harness/ui/tooltip.js:181-193,155-163。
+ * 悬停/聚焦期间临时移除触发元素及子节点的原生 title 属性，阻断浏览器/系统级默认提示气泡；
+ * 移开、失焦、关闭或卸载后恢复最新文案，兼顾 SSR 静态输出与自动化断言读取。
+ */
+export function suppressNativeTitleForTooltip(el: NativeTitleElementLike | null | undefined): string {
+  if (!el) return "";
+  const raw = el.getAttribute("title")?.trim() ?? "";
+  if (raw) {
+    el.removeAttribute("title");
+  }
+  return raw;
+}
+
+export function restoreNativeTitleForTooltip(el: NativeTitleElementLike | null | undefined, savedTitle: string): void {
+  if (!el || !savedTitle) return;
+  if (!el.hasAttribute("title")) {
+    el.setAttribute("title", savedTitle);
+  }
+}
+
+export function suppressNativeTitlesInSubtree(root: NativeTitleElementLike | null | undefined, records: Map<NativeTitleElementLike, string>): void {
+  if (!root) return;
+  const visit = (node: NativeTitleElementLike) => {
+    if (typeof node.getAttribute !== "function" || typeof node.removeAttribute !== "function") return;
+    const raw = node.getAttribute("title");
+    if (raw === null) return;
+    const trimmed = raw.trim();
+    if (trimmed) {
+      records.set(node, trimmed);
+    } else {
+      records.delete(node);
+    }
+    node.removeAttribute("title");
+  };
+  visit(root);
+  if (typeof root.querySelectorAll === "function") {
+    for (const child of Array.from(root.querySelectorAll("[title]"))) {
+      visit(child);
+    }
+  }
+}
+
+export function restoreSuppressedNativeTitles(records: Map<NativeTitleElementLike, string>): void {
+  if (records.size === 0) return;
+  for (const [el, savedTitle] of records.entries()) {
+    restoreNativeTitleForTooltip(el, savedTitle);
+  }
+  records.clear();
+}
+
 function normalizeTooltipDelay(delay?: number): number {
   if (typeof delay !== "number" || !Number.isFinite(delay)) {
     return HOVER_POPUP_DELAY_MS;
@@ -375,6 +434,159 @@ function usePinnedTooltipLifecycle(
   }, [dismissOnViewportChange, pinId, pinned, triggerRef]);
 }
 
+/**
+ * 统一管理 hover Tooltip 触发器（含内部后代节点）的原生 title 动态剥离与恢复：
+ * - 悬停/聚焦/展开期间同步剥离 DOM title，并挂载局部 MutationObserver 拦截子组件独立重渲染重新写入的 title，彻底阻断系统级原生灰底气泡；
+ * - 离开/失焦/收起/禁用/卸载后自动断开观察并恢复最新 title，100% 兼容 SSR 与静态 getAttribute("title") 断言。
+ */
+function useTooltipNativeTitleSuppression({
+  triggerRef,
+  active,
+  tooltipOpen,
+  directChildHasTitleProp,
+  directChildTitle,
+}: {
+  readonly triggerRef: { readonly current: HTMLElement | null };
+  readonly active: boolean;
+  readonly tooltipOpen: boolean;
+  readonly directChildHasTitleProp: boolean;
+  readonly directChildTitle: string;
+}) {
+  const suppressedRecordsRef = useRef<Map<NativeTitleElementLike, string>>(new Map());
+  const observerRef = useRef<MutationObserver | null>(null);
+  const observedRootRef = useRef<HTMLElement | null>(null);
+  const lastTargetRef = useRef<HTMLElement | null>(null);
+  const pointerInsideRef = useRef(false);
+  const focusedRef = useRef(false);
+
+  const disconnectObserver = useCallback(() => {
+    observerRef.current?.disconnect();
+    observerRef.current = null;
+    observedRootRef.current = null;
+  }, []);
+
+  const restoreAll = useCallback(() => {
+    disconnectObserver();
+    restoreSuppressedNativeTitles(suppressedRecordsRef.current);
+  }, [disconnectObserver]);
+
+  const suppressAndObserve = useCallback(
+    (fallbackRoot?: HTMLElement | null) => {
+      const root = triggerRef.current ?? fallbackRoot ?? lastTargetRef.current;
+      if (!root) return;
+      lastTargetRef.current = root;
+      suppressNativeTitlesInSubtree(root, suppressedRecordsRef.current);
+      observerRef.current?.takeRecords();
+
+      if (typeof MutationObserver === "function" && observedRootRef.current !== root) {
+        disconnectObserver();
+        const observer = new MutationObserver(() => {
+          suppressNativeTitlesInSubtree(root, suppressedRecordsRef.current);
+          observer.takeRecords();
+        });
+        observer.observe(root, { attributes: true, subtree: true, attributeFilter: ["title"] });
+        observerRef.current = observer;
+        observedRootRef.current = root;
+      }
+    },
+    [disconnectObserver, triggerRef],
+  );
+
+  useEffect(() => {
+    if (!active) {
+      pointerInsideRef.current = false;
+      focusedRef.current = false;
+      restoreAll();
+      return;
+    }
+    const trigger = triggerRef.current ?? lastTargetRef.current;
+    if (trigger && directChildHasTitleProp) {
+      if (directChildTitle) {
+        if (suppressedRecordsRef.current.has(trigger)) {
+          suppressedRecordsRef.current.set(trigger, directChildTitle);
+        }
+      } else {
+        suppressedRecordsRef.current.delete(trigger);
+      }
+    }
+    if (trigger?.hasAttribute?.("disabled") && !tooltipOpen) {
+      pointerInsideRef.current = false;
+      focusedRef.current = false;
+    }
+    if (pointerInsideRef.current || focusedRef.current || tooltipOpen) {
+      suppressAndObserve(trigger);
+    } else {
+      restoreAll();
+    }
+  });
+
+  useEffect(() => {
+    if (typeof window === "undefined") return () => restoreAll();
+    const handleWindowBlur = () => {
+      pointerInsideRef.current = false;
+      if (!focusedRef.current) {
+        restoreAll();
+      }
+    };
+    window.addEventListener("blur", handleWindowBlur);
+    return () => {
+      window.removeEventListener("blur", handleWindowBlur);
+      pointerInsideRef.current = false;
+      focusedRef.current = false;
+      restoreAll();
+    };
+  }, [restoreAll]);
+
+  const onTriggerPointerEnter = useCallback(
+    (target?: HTMLElement | null) => {
+      if (!active) return;
+      pointerInsideRef.current = true;
+      suppressAndObserve(target);
+    },
+    [active, suppressAndObserve],
+  );
+
+  const onTriggerPointerMove = useCallback(
+    (target?: HTMLElement | null) => {
+      if (!active || pointerInsideRef.current) return;
+      pointerInsideRef.current = true;
+      suppressAndObserve(target);
+    },
+    [active, suppressAndObserve],
+  );
+
+  const onTriggerPointerLeave = useCallback(() => {
+    pointerInsideRef.current = false;
+    if (!focusedRef.current && !tooltipOpen) {
+      restoreAll();
+    }
+  }, [restoreAll, tooltipOpen]);
+
+  const onTriggerFocus = useCallback(
+    (target?: HTMLElement | null) => {
+      if (!active) return;
+      focusedRef.current = true;
+      suppressAndObserve(target);
+    },
+    [active, suppressAndObserve],
+  );
+
+  const onTriggerBlur = useCallback(() => {
+    focusedRef.current = false;
+    if (!pointerInsideRef.current && !tooltipOpen) {
+      restoreAll();
+    }
+  }, [restoreAll, tooltipOpen]);
+
+  return {
+    onTriggerPointerEnter,
+    onTriggerPointerMove,
+    onTriggerPointerLeave,
+    onTriggerFocus,
+    onTriggerBlur,
+  };
+}
+
 /*
  * 用户要求 hover 信息跟随主题配色；浏览器原生 title 无法应用网页主题，编辑区及关联菜单改用可访问的普通提示层。
  * 全部会话事件行（压缩、目标已完成、切换模型等）统一复用同一提示层并支持点击固定（pinOnClick）；
@@ -487,6 +699,19 @@ export function Tooltip({
   }, []);
 
   const hasContent = content !== null && content !== undefined && content !== "";
+  const effectiveOpen = open !== undefined ? open : pinOnClick ? hoverOpen || pinned : hoverOpen;
+  const rawElement = isValidElement(children) ? (children as ReactElement<Record<string, unknown>>) : undefined;
+  const directChildHasTitleProp = Boolean(rawElement && "title" in rawElement.props);
+  const directChildTitle = typeof rawElement?.props?.title === "string" ? rawElement.props.title.trim() : "";
+
+  const nativeTitleHandlers = useTooltipNativeTitleSuppression({
+    triggerRef,
+    active: !disabled && hasContent && triggerMode === "hover",
+    tooltipOpen: Boolean(effectiveOpen),
+    directChildHasTitleProp,
+    directChildTitle,
+  });
+
   if (disabled || !hasContent) {
     return <>{children}</>;
   }
@@ -513,7 +738,6 @@ export function Tooltip({
   const allowPointerInteraction = Boolean(interactive || hoverable || pinned);
   const effectiveCloseDelay = closeDelay ?? (interactive && hoverable ? TOOLTIP_HOVER_BRIDGE_DELAY_MS : 0);
   const resolvedAlign = sideVirtualAnchor ? "center" : (align ?? "center");
-  const effectiveOpen = open !== undefined ? open : pinOnClick ? hoverOpen || pinned : hoverOpen;
 
   const handleOpenChange: BaseTooltip.Root.Props["onOpenChange"] = nextOpen => {
     if (pinOnClick && pinnedRef.current && !nextOpen) return;
@@ -539,8 +763,8 @@ export function Tooltip({
     }
   };
 
-  const rawElement = isValidElement(children) ? (children as ReactElement<Record<string, unknown>>) : undefined;
   const handleTriggerPointerEnter = (event: ReactPointerEvent<HTMLElement>) => {
+    nativeTitleHandlers.onTriggerPointerEnter(event.currentTarget);
     if (anchorToTrigger) {
       setSideHoverPoint(null);
     } else if (!pinnedRef.current) {
@@ -550,6 +774,7 @@ export function Tooltip({
     existing?.(event);
   };
   const handleTriggerPointerMove = (event: ReactPointerEvent<HTMLElement>) => {
+    nativeTitleHandlers.onTriggerPointerMove(event.currentTarget);
     // 300ms 等待期间采用最后悬停点；弹出后保留原位置避免小幅移动引起气泡抖动。
     if (!anchorToTrigger && !pinnedRef.current && !hoverOpenRef.current) {
       const pt = resolveSideTooltipPoint(event, event.currentTarget);
@@ -558,9 +783,20 @@ export function Tooltip({
     const existing = rawElement?.props?.onPointerMove as ((e: ReactPointerEvent<HTMLElement>) => void) | undefined;
     existing?.(event);
   };
+  const handleTriggerPointerLeave = (event: ReactPointerEvent<HTMLElement>) => {
+    nativeTitleHandlers.onTriggerPointerLeave();
+    const existing = rawElement?.props?.onPointerLeave as ((e: ReactPointerEvent<HTMLElement>) => void) | undefined;
+    existing?.(event);
+  };
   const handleTriggerFocus = (event: FocusEvent<HTMLElement>) => {
+    nativeTitleHandlers.onTriggerFocus(event.currentTarget);
     setSideHoverPoint(null);
     const existing = rawElement?.props?.onFocus as ((e: FocusEvent<HTMLElement>) => void) | undefined;
+    existing?.(event);
+  };
+  const handleTriggerBlur = (event: FocusEvent<HTMLElement>) => {
+    nativeTitleHandlers.onTriggerBlur();
+    const existing = rawElement?.props?.onBlur as ((e: FocusEvent<HTMLElement>) => void) | undefined;
     existing?.(event);
   };
 
@@ -568,7 +804,9 @@ export function Tooltip({
     ? cloneElement(rawElement, {
         onPointerEnter: handleTriggerPointerEnter,
         onPointerMove: handleTriggerPointerMove,
+        onPointerLeave: handleTriggerPointerLeave,
         onFocus: handleTriggerFocus,
+        onBlur: handleTriggerBlur,
         ...(pinOnClick
           ? {
               onClick: handleTriggerClick,
@@ -597,7 +835,9 @@ export function Tooltip({
               data-tooltip-pin-trigger={pinOnClick ? pinId : undefined}
               onPointerEnter={handleTriggerPointerEnter}
               onPointerMove={handleTriggerPointerMove}
+              onPointerLeave={handleTriggerPointerLeave}
               onFocus={handleTriggerFocus}
+              onBlur={handleTriggerBlur}
               onClick={pinOnClick ? handleTriggerClick : undefined}
             />
           }

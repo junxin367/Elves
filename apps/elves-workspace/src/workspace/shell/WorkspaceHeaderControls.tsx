@@ -191,7 +191,6 @@ export function ConnectionStateButton({ state, className }: { state: WorkspaceCo
           data-mode="multi-channel"
           data-probing={state.probing ? "true" : "false"}
           aria-label={dualAriaLabel}
-          title={connectionRttDescription}
           onClick={handleClick}
           className={cn(
             // 对齐旧基线 layout.css:330-344 与 v0.1.3 还原（UIP-0017 / UIP-0018 / UIP-0019，style.css:471,2754,2759 & connection-state.js:146）：
@@ -230,7 +229,6 @@ export function ConnectionStateButton({ state, className }: { state: WorkspaceCo
         data-tone={single.tone}
         data-probing={state.probing ? "true" : "false"}
         aria-label={`${single.text}。${connectionRttDescription}`}
-        title={connectionRttDescription}
         onClick={handleClick}
         className={cn(
           "connection-state elves-focus-ring inline-flex min-h-8 shrink-0 cursor-pointer items-center justify-end rounded-[8px] border-0 bg-transparent p-0 text-[0.71429rem] leading-[1.2] whitespace-nowrap tabular-nums transition-opacity hover:opacity-85 max-[760px]:min-h-10 max-[760px]:max-w-[80px] max-[760px]:text-right max-[760px]:text-[0.64286rem] max-[760px]:whitespace-normal",

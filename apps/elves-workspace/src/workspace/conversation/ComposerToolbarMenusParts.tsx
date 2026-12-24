@@ -1,5 +1,14 @@
-import { HOVER_POPUP_DELAY_MS, Icon, type PopoverMenuItem, Tooltip, cn } from "@elves/ui";
-import { type ReactNode, type RefObject, useEffect, useRef } from "react";
+import {
+  HOVER_POPUP_DELAY_MS,
+  Icon,
+  type NativeTitleElementLike,
+  type PopoverMenuItem,
+  Tooltip,
+  cn,
+  restoreNativeTitleForTooltip,
+  suppressNativeTitleForTooltip,
+} from "@elves/ui";
+import { type ReactNode, type RefObject, useEffect } from "react";
 import { resolveSkillTargetContext } from "../../protocol/composer/skill-context";
 import { ensureAntigravityCommandCatalog, syncPaneSkills } from "../../protocol/composer/skills";
 import { session as coreSession } from "../../protocol/core/state";
@@ -7,36 +16,11 @@ import type { ContextWindowUsageInput } from "./ComposerFooterBar";
 import type { NormalizedComposerModelEntry } from "./composerViewModel";
 import type { ComposerModelCapability, ConversationBackend, ConversationPaneCapabilities } from "./conversationModel";
 
-export interface NativeTitleElementLike {
-  hasAttribute: (name: string) => boolean;
-  getAttribute: (name: string) => string | null;
-  setAttribute: (name: string, value: string) => void;
-  removeAttribute: (name: string) => void;
-}
-
-/**
- * 按 6072e9be6 恢复（LP-0833）：旧位置 assets/harness/ui/tooltip.js:181-193,155-163。
- * 悬停/聚焦期间临时移除按钮原生 title 抑制浏览器灰底提示，移开或关闭后恢复，兼顾 SSR 与自动化断言读取。
- */
-export function suppressNativeTitleForTooltip(el: NativeTitleElementLike | null | undefined): string {
-  if (!el) return "";
-  const raw = el.getAttribute("title")?.trim() ?? "";
-  if (raw) {
-    el.removeAttribute("title");
-  }
-  return raw;
-}
-
-export function restoreNativeTitleForTooltip(el: NativeTitleElementLike | null | undefined, savedTitle: string): void {
-  if (!el || !savedTitle) return;
-  if (!el.hasAttribute("title")) {
-    el.setAttribute("title", savedTitle);
-  }
-}
+export { type NativeTitleElementLike, restoreNativeTitleForTooltip, suppressNativeTitleForTooltip };
 
 /**
  * 按 6072e9be6 恢复（LP-0833）：旧位置 assets/harness/ui/tooltip.js:265-300,418-425。
- * 输入区按钮统一接入主题化 300ms Tooltip（含侧边面板指针坐标定位与窗口失焦关闭），悬停时动态抑制原生 title，
+ * 输入区按钮统一接入主题化 300ms Tooltip（原生 title 动态抑制已统一下沉至 @elves/ui Tooltip 底座），
  * 外层 span 同步接管禁用按钮悬停/移出，避免 Chromium disabled button 抑制 pointerout 导致气泡残留。
  * 多行提示文案（含 \n）自动启用 whitespace-pre-line，并支持 popupClassName 定制弹层宽度与排版。
  */
@@ -53,32 +37,6 @@ export function ComposerHoverTooltip({
   readonly popupClassName?: string;
   readonly children: ReactNode;
 }) {
-  const wrapRef = useRef<HTMLSpanElement | null>(null);
-  const suppressedRef = useRef<{ target: HTMLElement; title: string } | null>(null);
-
-  const restoreSuppressed = () => {
-    const rec = suppressedRef.current;
-    if (!rec) return;
-    suppressedRef.current = null;
-    restoreNativeTitleForTooltip(rec.target, rec.title);
-  };
-
-  const suppressInside = () => {
-    const host = wrapRef.current;
-    if (!host || suppressedRef.current) return;
-    const target = host.querySelector<HTMLElement>("[title]");
-    if (!target) return;
-    const saved = suppressNativeTitleForTooltip(target);
-    if (saved) {
-      suppressedRef.current = { target, title: saved };
-    }
-  };
-
-  useEffect(() => {
-    if (disabled) restoreSuppressed();
-    return () => restoreSuppressed();
-  }, [disabled]);
-
   const popupMergedClassName = cn(typeof content === "string" && content.includes("\n") && "whitespace-pre-line", popupClassName);
 
   return (
@@ -91,20 +49,8 @@ export function ComposerHoverTooltip({
       anchorToTrigger
       disabled={disabled || !content}
       className={popupMergedClassName || undefined}
-      onOpenChange={nextOpen => {
-        if (!nextOpen) restoreSuppressed();
-      }}
     >
-      <span
-        ref={wrapRef}
-        className={cn("inline-flex", className)}
-        onPointerEnter={suppressInside}
-        onPointerLeave={restoreSuppressed}
-        onFocus={suppressInside}
-        onBlur={restoreSuppressed}
-      >
-        {children}
-      </span>
+      <span className={cn("inline-flex", className)}>{children}</span>
     </Tooltip>
   );
 }
