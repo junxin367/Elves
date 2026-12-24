@@ -161,8 +161,8 @@ jobs:
         run: npm --prefix apps/elves-management run build:manager
 
       - name: Build binaries
-        # Harness 与独立代理管理器分别构建，elves-unpack 仅用于安装阶段解压载荷；不恢复 Codex App 注入、launcher 或任务看板。
-        run: cargo build --locked --release -p elves --bin elves -p elves-manager --bin elves-manager -p elves-unpack --bin elves-unpack
+        # Harness 与独立代理管理器分别构建，elves-callback 为 Harness 无窗口轻量回调器，elves-unpack 仅用于安装阶段解压载荷；不恢复 Codex App 注入、launcher 或任务看板。
+        run: cargo build --locked --release -p elves --bin elves -p elves-manager --bin elves-manager -p elves-callback --bin elves-callback -p elves-unpack --bin elves-unpack
 
       - name: Stage Windows app files
         shell: pwsh
@@ -170,6 +170,7 @@ jobs:
           New-Item -ItemType Directory -Force dist/windows/app | Out-Null
           Copy-Item target/release/elves.exe dist/windows/app/
           Copy-Item target/release/elves-manager.exe dist/windows/app/
+          Copy-Item target/release/elves-callback.exe dist/windows/app/
           Copy-Item target/release/elves-unpack.exe dist/windows/app/
           node scripts/verify-tool-runtime.mjs . --embedded target/release/elves.exe
           node scripts/verify-windows-build-inputs.mjs . target/release
