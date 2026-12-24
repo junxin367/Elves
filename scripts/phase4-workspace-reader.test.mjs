@@ -8221,6 +8221,12 @@ test("侧边会话 hover 高亮零闪烁守卫：移除菜单条目与状态徽�
   const statusMarkBlock = sideMenuPartsSrc.slice(statusMarkStart, statusMarkEnd);
   assert.ok(statusMarkStart > 0 && statusMarkBlock.length > 0, "须定位到 SideSessionStatusMark");
   assert.doesNotMatch(statusMarkBlock, /\btitle=\{/, "SideSessionStatusMark 状态徽章严禁设置原生 title，保留 role=img 与 aria-label");
+  assert.match(
+    sideMenuPartsSrc,
+    /const SIDE_STATUS_SLOT_CLASS = "inline-flex h-\[14px\] w-\[14px\] shrink-0 items-center justify-center";/,
+    "侧边会话状态图标须统一使用 14×14px 居中槽位",
+  );
+  assert.equal((statusMarkBlock.match(/SIDE_STATUS_SLOT_CLASS/g) ?? []).length, 4, "unread、active、图标态与圆点兜底 4 条分支须全部复用 14×14px 居中槽位");
 
   // 运行中子智能体名称与后台任务名称同步移除原生 title（保留 LP-0769 时间节点 title="执行时间" / elapsedDisplay.title）
   const activeSubStart = sideMenuSrc.indexOf("activeSubagents.map");

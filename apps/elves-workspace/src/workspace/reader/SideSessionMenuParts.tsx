@@ -122,6 +122,8 @@ export interface SideSessionStatusBadgeInfo {
 }
 
 const VALID_SIDE_STATUS_ICONS = new Set<string>(["sessionLock", "textCheck", "chatMore", "terminal", "clock", "alertTriangle"]);
+// 与右侧标签栏 ReaderTabBar 保持一致：统一在 14×14px 槽位内居中渲染 6px 未读点、12px 状态图标与 14px 异常三角，避免未读蓝点在 justify-between 下偏右 3～4px。
+const SIDE_STATUS_SLOT_CLASS = "inline-flex h-[14px] w-[14px] shrink-0 items-center justify-center";
 
 /**
  * 用户确认侧边列表与主列表共用状态优先级；审批、回复及后台任务各用独立图形和主题配色。（LP-0022 按 6072e9be6 恢复）
@@ -131,11 +133,9 @@ export function SideSessionStatusMark({ badge }: { readonly badge: SideSessionSt
   if (badge.state === "idle") return null;
   if (badge.state === "unread") {
     return (
-      <span
-        role="img"
-        aria-label={badge.label}
-        className="session-related-menu-state unread session-related-menu-unread h-[6px] w-[6px] shrink-0 rounded-full bg-[#3076df]"
-      />
+      <span role="img" aria-label={badge.label} className={cn("session-related-menu-state unread session-related-menu-unread", SIDE_STATUS_SLOT_CLASS)}>
+        <span aria-hidden="true" className="block h-[6px] w-[6px] rounded-full bg-[#3076df]" />
+      </span>
     );
   }
   if (badge.state === "active") {
@@ -143,7 +143,7 @@ export function SideSessionStatusMark({ badge }: { readonly badge: SideSessionSt
       <span
         role="img"
         aria-label={badge.label}
-        className="session-related-menu-state active session-related-menu-running inline-flex h-[12px] w-[12px] shrink-0 items-center justify-center text-[color:var(--session-status-active)]"
+        className={cn("session-related-menu-state active session-related-menu-running text-[color:var(--session-status-active)]", SIDE_STATUS_SLOT_CLASS)}
       >
         <Spinner size={12} aria-hidden="true" className="shrink-0" />
       </span>
@@ -155,7 +155,6 @@ export function SideSessionStatusMark({ badge }: { readonly badge: SideSessionSt
   if (iconName) {
     const isError = badge.state === "error";
     const iconSize = isError ? 14 : 12;
-    const sizeClass = isError ? "h-[14px] w-[14px]" : "h-[12px] w-[12px]";
     const colorClass = isError
       ? "text-danger"
       : badge.state === "occupied"
@@ -172,32 +171,32 @@ export function SideSessionStatusMark({ badge }: { readonly badge: SideSessionSt
         role="img"
         aria-label={badge.label}
         data-status-icon={iconName}
-        className={cn("session-related-menu-state inline-flex shrink-0 items-center justify-center", sizeClass, badge.state, colorClass)}
+        className={cn("session-related-menu-state", SIDE_STATUS_SLOT_CLASS, badge.state, colorClass)}
       >
         <Icon name={iconName} size={iconSize} className="shrink-0" />
       </span>
     );
   }
   return (
-    <span
-      role="img"
-      aria-label={badge.label}
-      className={cn(
-        "session-related-menu-state h-[6px] w-[6px] shrink-0 rounded-full",
-        badge.state,
-        badge.state === "error"
-          ? "bg-danger"
-          : badge.state === "occupied"
-            ? "bg-[var(--session-status-occupied)]"
-            : badge.state === "approval"
-              ? "bg-warning"
-              : badge.state === "background"
-                ? "bg-[var(--session-status-background)]"
-                : badge.state === "scheduled"
-                  ? "bg-[var(--session-status-scheduled)]"
-                  : "bg-[var(--session-status-reply)]",
-      )}
-    />
+    <span role="img" aria-label={badge.label} className={cn("session-related-menu-state", SIDE_STATUS_SLOT_CLASS, badge.state)}>
+      <span
+        aria-hidden="true"
+        className={cn(
+          "block h-[6px] w-[6px] rounded-full",
+          badge.state === "error"
+            ? "bg-danger"
+            : badge.state === "occupied"
+              ? "bg-[var(--session-status-occupied)]"
+              : badge.state === "approval"
+                ? "bg-warning"
+                : badge.state === "background"
+                  ? "bg-[var(--session-status-background)]"
+                  : badge.state === "scheduled"
+                    ? "bg-[var(--session-status-scheduled)]"
+                    : "bg-[var(--session-status-reply)]",
+        )}
+      />
+    </span>
   );
 }
 
