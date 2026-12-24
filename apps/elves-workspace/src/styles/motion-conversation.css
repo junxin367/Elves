@@ -492,6 +492,52 @@
       max-height 240ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
+  /*
+   * 新建会话已受理切入与实时终态柔和过渡（2026-12-24）：
+   * 1. P1：.new-chat-project-collapse 在 creating true->false 时以 220ms 网格行折叠退场，消除底部 ~37px 瞬时塌陷；
+   * 2. P2：顶栏图标/标题/路径（260ms）与侧栏新增会话行（240ms）均采用纯原地透明度淡入（零位移/滑入）；
+   * 3. S2/S11/P7：虚拟列表行内的新受理用户消息与实时终态 .edited-files-card 严格遵守 UI-021（零 transform），仅做 220ms 纯 opacity 淡入。
+   */
+  .new-chat-project-collapse {
+    display: grid;
+    grid-template-rows: 1fr;
+    opacity: 1;
+    margin-bottom: -1px;
+    transition:
+      grid-template-rows 220ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 180ms ease,
+      margin-bottom 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .new-chat-project-collapse.is-exiting {
+    grid-template-rows: 0fr;
+    opacity: 0;
+    margin-bottom: 0;
+    pointer-events: none;
+  }
+
+  .thread-heading[data-handover-enter="true"] :is(#thread-backend-icon, #thread-title, #thread-path) {
+    animation: handover-opacity-in 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  .thread-row-handover-enter {
+    animation: handover-opacity-in 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  .user-message-fresh-enter,
+  .edited-files-card.is-live-entering {
+    animation: handover-opacity-in 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  @keyframes handover-opacity-in {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+
   .composer-dock-stage.is-qa-overlap > .composer-context > * {
     transition: opacity 150ms ease;
   }
@@ -652,7 +698,11 @@
     .subagent-item.running > .subagent-icon > svg,
     .subagent-icon[data-running="true"] > svg,
     .subagent-pulse-dot,
-    .subagent-list-row-status.is-active > .subagent-status-dot {
+    .subagent-list-row-status.is-active > .subagent-status-dot,
+    .thread-heading[data-handover-enter="true"] :is(#thread-backend-icon, #thread-title, #thread-path),
+    .thread-row-handover-enter,
+    .user-message-fresh-enter,
+    .edited-files-card.is-live-entering {
       animation: none;
     }
 
@@ -669,6 +719,7 @@
     .user-msg-nav-bar,
     .composer,
     .composer .prompt-editor,
+    .new-chat-project-collapse,
     .composer-dock-stage.is-qa-overlap > .composer-context > *,
     .approval-expanded-wrap,
     .approval-pill-wrap,
@@ -683,6 +734,7 @@
       transition: none;
     }
 
+    .new-chat-project-collapse.is-exiting,
     .command-group-title-unit.is-exiting,
     .command-group-state > svg.is-exiting {
       display: none;

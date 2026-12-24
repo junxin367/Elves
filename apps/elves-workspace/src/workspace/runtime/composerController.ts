@@ -42,6 +42,7 @@ import { clearThreadUnreadAfterSend } from "../../protocol/sidebar/list-state";
 import { confirmAction } from "../../protocol/ui/host-hooks";
 import type { PendingReceiptEntry, ReceiptOwnerKey, SidebarStoreHook, ThreadLiveStoreHook, useSessionStore } from "../../stores";
 import { serializeComposerFilesPayload, serializeComposerImagesPayload } from "../conversation/composerAttachmentsHelpers";
+import { bindSubmittedMediaPreviewThread, registerSubmittedMediaPreviews } from "../conversation/sentMediaPreviewCache";
 import {
   DEFAULT_ABANDONABLE_AFTER_MS,
   MAIN_RECEIPT_OWNER_KEY,
@@ -1136,7 +1137,7 @@ function normalizeDraft(d: ComposerSubmitDraft, backend?: ConversationBackend): 
 
 // 按 6072e9be6 恢复（LP-0207 / C2-0666）：旧位置 assets/harness/features/queue/sent-display.js:141-156；
 // 成功直发确认后完整保留正文、本机文件/文件夹、图片（dataUrl 或 stagedImageUrl）与技能项，原生身份先到正文后到时不闪空。
-function buildConfirmedUserContent(draft: unknown, fallbackText?: string): readonly Record<string, unknown>[] {
+export function buildConfirmedUserContent(draft: unknown, fallbackText?: string): readonly Record<string, unknown>[] {
   const parts: Record<string, unknown>[] = [];
   const draftRec = draft && typeof draft === "object" ? (draft as Record<string, unknown>) : null;
   const promptText = typeof draftRec?.prompt === "string" ? draftRec.prompt : typeof draftRec?.text === "string" ? draftRec.text : (fallbackText ?? "");
@@ -1158,18 +1159,9 @@ function buildConfirmedUserContent(draft: unknown, fallbackText?: string): reado
       : fallbackAttachments.filter(entry => entry && (entry.kind === "image" || entry.kind === "staged-image" || entry.kind === "inline"));
   for (const image of imageSources) {
     if (!image || typeof image !== "object") continue;
-    const url = image.staged
-      ? stagedImageUrl(image)
-      : typeof image.dataUrl === "string"
-        ? image.dataUrl
-        : typeof image.url === "string"
-          ? image.url
-          : typeof image.src === "string"
-            ? image.src
-            : typeof image.previewUrl === "string"
-              ? image.previewUrl
-              : "";
-    if (url) parts.push({ type: "image", url });
+    const url = resolveDraftImagePreviewUrl(image);
+    const name = typeof image.name === "string" && image.name.trim() ? image.name.trim() : undefined;
+    if (url) parts.push({ type: "image", url, ...(name ? { name } : {}) });
   }
   const rawSkills = Array.isArray(draftRec?.skills) ? (draftRec.skills as readonly Record<string, unknown>[]) : [];
   for (const skill of rawSkills) {
@@ -1179,6 +1171,32 @@ function buildConfirmedUserContent(draft: unknown, fallbackText?: string): reado
     }
   }
   return parts;
+}
+
+function resolveDraftImagePreviewUrl(image: Readonly<Record<string, unknown>>): string {
+  if (image.staged) return stagedImageUrl(image);
+  if (typeof image.dataUrl === "string" && image.dataUrl) return image.dataUrl;
+  if (typeof image.previewUrl === "string" && image.previewUrl) return image.previewUrl;
+  if (typeof image.url === "string" && image.url) return image.url;
+  if (typeof image.src === "string" && image.src) return image.src;
+  return "";
+}
+
+function extractDraftImagePreviewUrls(draft: unknown): readonly string[] {
+  const draftRec = draft && typeof draft === "object" ? (draft as Record<string, unknown>) : null;
+  if (!draftRec) return [];
+  const rawImages = Array.isArray(draftRec.images) ? (draftRec.images as readonly Record<string, unknown>[]) : [];
+  const fallbackAttachments = Array.isArray(draftRec.attachments) ? (draftRec.attachments as readonly Record<string, unknown>[]) : [];
+  const imageSources =
+    rawImages.length > 0
+      ? rawImages
+      : fallbackAttachments.filter(entry => entry && (entry.kind === "image" || entry.kind === "staged-image" || entry.kind === "inline"));
+  const urls: string[] = [];
+  for (const image of imageSources) {
+    if (!image || typeof image !== "object") continue;
+    urls.push(resolveDraftImagePreviewUrl(image));
+  }
+  return urls.some(Boolean) ? urls : [];
 }
 
 // 按 6072e9be6 恢复（LP-0177）：旧位置 assets/harness/features/composer/drafts.js:76,551-607；
@@ -1753,7 +1771,7 @@ function buildSubmitPayload(
       : undefined;
   const optional = compactFields({
     instanceId,
-    clientUserMessageId: !creating && !isGoalSubmission ? clientMessageId : undefined,
+    clientUserMessageId: !isGoalSubmission ? clientMessageId : undefined,
     goalMode: isGoalSubmission,
     sendAtMs,
     scheduledAtMs: sendAtMs,
@@ -2150,6 +2168,31 @@ class ComposerControllerRuntime {
     return opts.isQueued ? "queued" : "completed";
   }
 
+  private confirmAcceptedSubmission(
+    ownerKey: ReceiptOwnerKey,
+    authEpoch: number,
+    action: string,
+    isGoalSubmission: boolean,
+    threadId: string | null,
+    clientMessageId: string,
+    res: SendResultPayload | undefined,
+    opts: {
+      readonly isQueued: boolean;
+      readonly turnId?: string | null;
+      readonly messageId?: string | null;
+      readonly text?: string;
+      readonly content?: readonly Record<string, unknown>[];
+    },
+  ): "queued" | "completed" {
+    const canRecord = (action === "send" || (action === "create" && !isGoalSubmission)) && res?.ok !== false && res?.outcomeUnknown !== true;
+    const effectiveCid = typeof res?.clientUserMessageId === "string" && res.clientUserMessageId.trim() ? res.clientUserMessageId.trim() : clientMessageId;
+    const status = this.confirmDirectOrQueued(ownerKey, authEpoch, canRecord ? threadId : null, effectiveCid, opts);
+    if (effectiveCid !== clientMessageId) {
+      this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
+    }
+    return status;
+  }
+
   private resolveDispositionAfterPrepare(ctx: SendCtx): SendDisposition {
     // AGENTS.md 远程会话发送与显示约束：异步准备完成后再次核对真实执行态；
     // 已彻底移除旧新代码编造的 ownLaunchToken 占位令牌，直接委托原样迁移真源
@@ -2347,9 +2390,17 @@ class ComposerControllerRuntime {
           { allowSelection: ctx.input.creating === true },
         );
       }
+      const previewUrls = extractDraftImagePreviewUrls(ctx.input.draft);
+      if (previewUrls.length > 0) {
+        registerSubmittedMediaPreviews({ clientMessageId: ctx.clientMessageId, threadId: tid, previewUrls });
+        if (typeof res?.clientUserMessageId === "string" && res.clientUserMessageId.trim() && res.clientUserMessageId.trim() !== ctx.clientMessageId) {
+          registerSubmittedMediaPreviews({ clientMessageId: res.clientUserMessageId.trim(), threadId: tid, previewUrls });
+        }
+        if (tid) bindSubmittedMediaPreviewThread(ctx.clientMessageId, tid);
+      }
       const confirmedContent = buildConfirmedUserContent(ctx.input.draft);
       const opts = { isQueued, turnId: res?.turnId, messageId: res?.messageId, text: ctx.input.draft.text, content: confirmedContent };
-      const status = this.confirmDirectOrQueued(ctx.ownerKey, ctx.authEpoch, ctx.action === "send" ? tid : null, ctx.clientMessageId, opts);
+      const status = this.confirmAcceptedSubmission(ctx.ownerKey, ctx.authEpoch, ctx.action, isGoalSubmission, tid, ctx.clientMessageId, res, opts);
       // 对齐基线 6072e9be6 session-send-controller.js:2108-2160：在释放 sending 活动态之前先通知宿主清空已提交草稿，
       // 防止释放瞬间出现“sending=false、pending=null、草稿仍在”导致按钮先回闪成未发送上箭头再变执行中。
       const acceptedSyncTask = ctx.input.onAccepted?.({
@@ -4161,7 +4212,13 @@ class ComposerControllerRuntime {
         return { state: "completed", confirmed: true, messageId: r?.messageId ?? null };
       }
       if (action === "create") {
-        this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
+        this.confirmAcceptedSubmission(ownerKey, authEpoch, action, pending?.goalMode === true, resolvedThreadId, clientMessageId, r, {
+          isQueued: false,
+          turnId: r?.turnId,
+          messageId: r?.messageId,
+          text: fallbackText ?? pending?.draft?.text,
+          content: buildConfirmedUserContent(pending?.draft, fallbackText),
+        });
         this.notifyClearSubmittedDraft(ownerKey, action, resolvedThreadId, true, pending, claimedBaseline);
         this.cleanupRecoveryReceipt(currentScope, receiptId);
         // 先核对并清理已提交的 $new 草稿，再执行 selectCreatedThread（仅当用户在等待期间将 $new 改写为新未发草稿时才迁移至新会话），

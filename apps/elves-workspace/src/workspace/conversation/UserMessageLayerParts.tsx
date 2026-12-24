@@ -63,6 +63,10 @@ export interface ExtendedTranscriptItem extends TranscriptItem {
   readonly missingImagePlaceholders?: readonly UserMissingImagePlaceholder[];
   /** 按 6072e9be6 恢复（LP-0621）：旧位置 assets/harness/features/messages/items.js:170-217；Reconnecting X/Y 中文化重连状态条。 */
   readonly reconnectingStatus?: ReconnectingStatusInfo;
+  /** 新受理用户消息单次纯透明度淡入标记（严格遵守 UI-021 零 transform，历史打开与虚拟滚动复挂载不重播）。 */
+  readonly freshAcceptedEnter?: boolean;
+  /** 实时运行中轮次首次完成时已编辑文件汇总卡单次纯透明度淡入标记（P7，遵守 UI-021 零 transform）。 */
+  readonly editedFilesLiveEnter?: boolean;
 }
 
 export const NON_MESSAGE_MENU_TARGET_SELECTOR =

@@ -47,11 +47,43 @@ export {
 } from "../workspaceViewProjectors";
 export type { ActivityGroupProps, ActivityHistoryLoadMeta };
 
-// 用户要求会话活动耗时从 1 秒开始显示，并通过统一耗时工具显式使用中文格式（如“已处理 3分35秒”“用时 1秒”）；（LP-0615 按 6072e9be6 恢复）
+// 用户要求会话活动耗时统一从「已处理 1秒」开始显示（去掉「活动」过渡文案），并通过统一耗时工具显式使用中文格式（如“已处理 3分35秒”“用时 1秒”）。
 function formatActivityDuration(durationMs: number | null | undefined, running: boolean): string {
-  if (typeof durationMs !== "number" || !Number.isFinite(durationMs) || durationMs < 0) return "";
-  const formatted = formatDurationMs(durationMs, { precision: "seconds", minSeconds: 1, locale: "zh", fallback: "" });
-  return formatted ? `${running ? "已处理" : "用时"} ${formatted}` : "";
+  const safeMs = typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs >= 0 ? durationMs : 0;
+  const formatted = formatDurationMs(safeMs, { precision: "seconds", minSeconds: 1, locale: "zh", fallback: "1秒" });
+  return `${running ? "已处理" : "用时"} ${formatted || "1秒"}`;
+}
+
+/** 等待首条过程步骤到达期间的同构思考行（与 CommandGroupBlock 共享 16px 图标 + 6px 间距双列网格，实现 S2/S4 -> S5 零横纵位移）。 */
+function PendingThinkingCommandRow({ reducedMotion }: { readonly reducedMotion: boolean }) {
+  return (
+    <div
+      data-running="true"
+      data-thinking="true"
+      data-reduced-motion={reducedMotion ? "true" : "false"}
+      className="command-group running thinking-group min-w-0 mt-[2px] mb-2 text-muted [overflow-x:clip]"
+    >
+      <div className="command-group-summary grid w-fit max-w-full min-w-0 min-h-[26px] max-[760px]:min-h-[32px] [@media(hover:none)]:min-h-[32px] grid-cols-[16px_minmax(0,1fr)] items-center gap-1.5 rounded-[6px] px-0 py-[3px] text-left text-[1rem] leading-[1.4] text-inherit select-none [-webkit-user-select:none]">
+        <span
+          className="command-group-state relative grid h-4 w-4 shrink-0 place-items-center text-muted [&>*]:col-start-1 [&>*]:row-start-1"
+          aria-hidden="true"
+        >
+          <CommandGroupStateIcon name={TOOL_PRESENTATION_ICON_MAP.thinking} reducedMotion={reducedMotion} />
+        </span>
+        <span className="command-group-title-stage relative grid min-w-0 flex-1 items-center overflow-hidden">
+          <span className="command-group-title-unit col-start-1 row-start-1 inline-flex w-fit max-w-full min-w-0 items-center gap-1.5">
+            <span
+              role="status"
+              aria-live="polite"
+              className="thinking-status command-group-title working-label block min-w-0 flex-[0_1_auto] truncate font-normal"
+            >
+              正在思考
+            </span>
+          </span>
+        </span>
+      </div>
+    </div>
+  );
 }
 
 // 用户要求（2026-12-22）：思考摘要行避免引入完整 Markdown 引擎，仅在 reasoning 摘要上轻量渲染成对 `*` / `**` / `***` 强调。
@@ -600,7 +632,19 @@ export function ActivityGroup({
   const outerOpen = effectiveCollapsible ? manualOpen : true;
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const prevOuterOpenRef = useRef(outerOpen);
-  const shouldTick = showSummary && running && typeof startedAtMs === "number" && Number.isFinite(startedAtMs) && startedAtMs > 0;
+  const fallbackStartedAtRef = useRef<number | null>(null);
+  if (showSummary && running) {
+    if (typeof startedAtMs === "number" && Number.isFinite(startedAtMs) && startedAtMs > 0) {
+      fallbackStartedAtRef.current = startedAtMs;
+    } else if (fallbackStartedAtRef.current === null) {
+      fallbackStartedAtRef.current = Date.now();
+    }
+  } else if (!running) {
+    fallbackStartedAtRef.current = null;
+  }
+  const resolvedStartedAtMs =
+    typeof startedAtMs === "number" && Number.isFinite(startedAtMs) && startedAtMs > 0 ? startedAtMs : running ? fallbackStartedAtRef.current : null;
+  const shouldTick = showSummary && running && typeof resolvedStartedAtMs === "number" && Number.isFinite(resolvedStartedAtMs) && resolvedStartedAtMs > 0;
   const [liveNowMs, setLiveNowMs] = useState<number>(() => Date.now());
   useEffect(() => {
     if (!shouldTick) return undefined;
@@ -611,14 +655,14 @@ export function ActivityGroup({
       }
     }, 1000);
     return () => clearInterval(timer);
-  }, [shouldTick, startedAtMs]);
+  }, [resolvedStartedAtMs, shouldTick]);
 
-  const effectiveDurationMs = shouldTick ? Math.max(liveNowMs - startedAtMs, 0) : durationMs;
+  const effectiveDurationMs = shouldTick && resolvedStartedAtMs !== null ? Math.max(liveNowMs - resolvedStartedAtMs, 0) : durationMs;
   const renderBlocks = useMemo(() => splitMixedActivityBlocks(entries, steps), [entries, steps]);
   const locked = pausedForApproval || compacting;
   const durationLabel = formatActivityDuration(effectiveDurationMs, running);
-  // 按 v0.1.3 基线还原（UIP-0126 / activity-state.js:103-119）：有耗时时直接展示「用时 X分Y秒 / 已处理 X秒」，无耗时统一展示「活动」（桌面与手机共用）。
-  const outerTitle = summaryLabel || durationLabel || "活动";
+  // 用户要求正式去掉「活动」过渡字样，全链路统一从「已处理 1秒 / 用时 1秒」起步（仅保留显式 summaryLabel 如 Claude 等待弹窗覆盖）。
+  const outerTitle = summaryLabel || durationLabel;
   const effectiveWorkCount = workCount ?? (entries ? entries.length : steps.length);
   const summaryAriaLabel = `${outerTitle}${effectiveWorkCount > 0 ? `，${effectiveWorkCount} 条记录` : ""}${running ? "，仍在处理" : ""}`;
   const effectiveWorking = running && !locked;
@@ -725,16 +769,20 @@ export function ActivityGroup({
           });
         }}
         className={cn(
-          "activity-summary elves-focus-ring max-w-full min-h-[28px] list-none items-center gap-2 text-[1rem] leading-[1.5] text-muted select-none [-webkit-user-select:none] [&::-webkit-details-marker]:hidden",
+          "activity-summary elves-focus-ring w-full max-w-full min-h-[28px] list-none items-center gap-2 border-b pt-1 pb-2 text-[1rem] leading-[1.5] text-muted select-none [-webkit-user-select:none] [&::-webkit-details-marker]:hidden",
+          "transition-[border-bottom-color] duration-[220ms] ease-[ease] motion-reduce:transition-none",
           !showSummary ? "hidden" : "flex",
           effectiveCollapsible
-            ? "w-full cursor-pointer border-b border-line pt-1 pb-2 [@media(hover:hover)_and_(pointer:fine)]:hover:text-fg touch-manipulation"
-            : "uncollapsible w-fit cursor-default py-1",
+            ? "cursor-pointer border-line [@media(hover:hover)_and_(pointer:fine)]:hover:text-fg touch-manipulation"
+            : "uncollapsible is-placeholder cursor-default border-transparent",
         )}
       >
-        <span className="truncate font-normal">{outerTitle}</span>
-        {/* 对齐 6072e9be6 conversation.css:695,705：可折叠活动组显示 12px 箭头，不可折叠态隐藏箭头。 */}
-        {effectiveCollapsible ? <ActivityFoldChevron open={outerOpen} /> : null}
+        <span className="truncate font-normal tabular-nums">{outerTitle}</span>
+        <ActivityFoldChevron
+          open={outerOpen}
+          withOpacity
+          className={cn("activity-chevron duration-200", !effectiveCollapsible && "pointer-events-none opacity-0")}
+        />
       </summary>
 
       {/* 按 v0.1.3 基线还原（UIP-0164、UIP-0127 / activity.js:375,428 & style.css:2193-2195）：
@@ -745,12 +793,7 @@ export function ActivityGroup({
             historyLoad ? (
               renderCommandGroup("history", [], false, historyLoad)
             ) : effectiveWorking && ownsLiveTail && !deferWorkingBelow ? (
-              <div
-                role="status"
-                className="thinking-status working-label flex min-h-[26px] max-[760px]:min-h-[32px] [@media(hover:none)]:min-h-[32px] items-center text-muted"
-              >
-                正在思考
-              </div>
+              <PendingThinkingCommandRow reducedMotion={reducedMotion} />
             ) : deferWorkingBelow || !ownsLiveTail ? null : (
               renderCommandGroup("empty", [], false, null)
             )

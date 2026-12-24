@@ -669,8 +669,47 @@ function readHeaderText(value: unknown): string {
   return typeof value === "string" && value.trim() ? value.trim() : "";
 }
 
+const CREATED_THREAD_TRANSITION_TITLE_MAX_LEN = 80;
+
+export interface CreatedThreadHeaderHandover {
+  readonly threadId: string;
+  readonly title: string;
+  readonly cwd?: string | null;
+  readonly backend?: string | null;
+  readonly instanceId?: string | null;
+  readonly wslDistribution?: string | null;
+}
+
+/**
+ * 新建会话已受理切入过渡标题（P2 用户确认规则）：
+ * - 纯图片/文件附件无文本时统一暂显「新会话」；
+ * - 有提交文本时取首个非空行的首句（保留文件名/URL 中的英文句点，仅按中文句末标点或问叹号截句），待服务端真实命名回包后原地替换。
+ */
+export function deriveCreatedThreadTransitionTitle(rawText: string | null | undefined): string {
+  if (typeof rawText !== "string") return "新会话";
+  const firstNonEmptyLine = rawText
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map(line => line.trim())
+    .find(line => line.length > 0);
+  if (!firstNonEmptyLine) return "新会话";
+  const normalized = firstNonEmptyLine
+    .replace(/^#{1,6}\s+/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!normalized) return "新会话";
+  const sentenceBreakMatch = normalized.match(/[。！？；]|[!?;](?=\s|$)/);
+  const firstSentence =
+    sentenceBreakMatch && typeof sentenceBreakMatch.index === "number" && sentenceBreakMatch.index > 0
+      ? normalized.slice(0, sentenceBreakMatch.index).trim()
+      : normalized;
+  const candidate = firstSentence || normalized;
+  return candidate.length > CREATED_THREAD_TRANSITION_TITLE_MAX_LEN ? `${candidate.slice(0, CREATED_THREAD_TRANSITION_TITLE_MAX_LEN).trimEnd()}…` : candidate;
+}
+
 // 按 6072e9be6 恢复（LP-0577）：旧位置 assets/harness/features/conversation/selection.js:450-456 & history.js:943-946
-// 切换至无缓存与摘要的会话时立即展示「正在打开会话」与「正在读取会话设置…」，待详情返回后更新为真实标题与位置。
+// 切换至无缓存与摘要的已有会话时立即展示「正在打开会话」与「正在读取会话设置…」；
+// 新建会话发送已受理切入（createdHandover 命中当前会话）时首帧直显过渡标题与已知项目/WSL 路径，待真实标题返回后原地替换。
 export function resolveSelectionHeaderText(input: {
   readonly creating: boolean;
   readonly selectedThreadId: string | null;
@@ -679,6 +718,7 @@ export function resolveSelectionHeaderText(input: {
   readonly activeInstanceId: string;
   readonly instances: readonly unknown[];
   readonly resolvedLocation?: string;
+  readonly createdHandover?: CreatedThreadHeaderHandover | null;
 }): { readonly title: string; readonly subtitle: string } {
   if (input.creating) {
     return {
@@ -690,27 +730,36 @@ export function resolveSelectionHeaderText(input: {
   if (!input.selectedThreadId) {
     return { title: "会话", subtitle: "" };
   }
+  const matchedHandover = input.createdHandover && input.createdHandover.threadId === input.selectedThreadId ? input.createdHandover : null;
   const hasLoadedThread = Boolean(input.thread && input.thread.id === input.selectedThreadId);
   const loadedTitle =
     input.thread?.viewKind === "subagent"
       ? readHeaderText(input.thread.agentName) || readHeaderText(input.thread.title) || "子代理"
       : readHeaderText(input.thread?.title);
-  const title = loadedTitle || readHeaderText(input.summary?.title) || (hasLoadedThread ? "会话" : "正在打开会话");
+  const title = loadedTitle || readHeaderText(input.summary?.title) || readHeaderText(matchedHandover?.title) || (hasLoadedThread ? "会话" : "正在打开会话");
 
-  const mergedMeta = input.thread
-    ? {
-        ...(input.summary ?? {}),
-        ...input.thread,
-        wslDistribution: readHeaderText(input.thread.wslDistribution) || readHeaderText(input.summary?.wslDistribution) || undefined,
-        instanceId: readHeaderText(input.thread.instanceId) || readHeaderText(input.summary?.instanceId) || undefined,
-        cwd: readHeaderText(input.thread.cwd) || readHeaderText(input.summary?.cwd) || undefined,
-      }
-    : (input.summary ?? null);
+  const mergedMeta =
+    input.thread || input.summary || matchedHandover
+      ? {
+          ...(matchedHandover ?? {}),
+          ...(input.summary ?? {}),
+          ...(input.thread ?? {}),
+          wslDistribution:
+            readHeaderText(input.thread?.wslDistribution) ||
+            readHeaderText(input.summary?.wslDistribution) ||
+            readHeaderText(matchedHandover?.wslDistribution) ||
+            undefined,
+          instanceId:
+            readHeaderText(input.thread?.instanceId) || readHeaderText(input.summary?.instanceId) || readHeaderText(matchedHandover?.instanceId) || undefined,
+          cwd: readHeaderText(input.thread?.cwd) || readHeaderText(input.summary?.cwd) || readHeaderText(matchedHandover?.cwd) || undefined,
+        }
+      : null;
   const location =
     readHeaderText(input.resolvedLocation) ||
     threadLocation(mergedMeta, input.instances) ||
     readHeaderText(input.thread?.cwd) ||
-    readHeaderText(input.summary?.cwd);
-  const subtitle = location || (hasLoadedThread ? "" : "正在读取会话设置…");
+    readHeaderText(input.summary?.cwd) ||
+    readHeaderText(matchedHandover?.cwd);
+  const subtitle = location || (hasLoadedThread || matchedHandover ? "" : "正在读取会话设置…");
   return { title, subtitle };
 }

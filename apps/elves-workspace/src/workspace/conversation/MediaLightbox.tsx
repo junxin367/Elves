@@ -5,7 +5,7 @@
 //   按 v0.1.3 基线还原（UIP-0153、UIP-0154、UIP-0155）保持单行横向滚动（flex-nowrap / justify-start / overflow-x-auto / overflow-y-hidden）+ 加载占位态 + 图片右键「复制图片」。
 
 import { Icon, cn } from "@elves/ui";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   type FocusableElementLike,
   type ImageWithRecovery,
@@ -16,6 +16,10 @@ import {
 import { SharedImageLightbox, SharedVideoLightbox, useImageContextMenu } from "../media";
 import { deriveMediaFileName } from "../workspaceViewProjectors";
 import type { TranscriptMediaAsset } from "./conversationCoreModel";
+import { lookupSentMediaPreview, rememberDecodedAttachmentPreview } from "./sentMediaPreviewCache";
+
+const IMAGE_LOADING_LABEL_DELAY_MS = 160;
+const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 function resolveImageAssetAlt(asset: TranscriptMediaAsset | null | undefined): string | undefined {
   if (!asset) return undefined;
@@ -124,6 +128,8 @@ export type MediaRetryResult = TranscriptMediaAsset | { readonly url?: string; r
 
 export interface MessageMediaStripProps {
   readonly media: readonly TranscriptMediaAsset[];
+  readonly threadId?: string | null;
+  readonly clientMessageId?: string | null;
   readonly onOpenImage?: (asset: TranscriptMediaAsset, allMedia: readonly TranscriptMediaAsset[]) => void;
   readonly onOpenVideo?: (asset: TranscriptMediaAsset) => void;
   readonly onRetryMedia?: (asset: TranscriptMediaAsset) => void | MediaRetryResult | Promise<MediaRetryResult>;
@@ -369,6 +375,10 @@ function MessageVideoCard({ asset, onOpen }: { readonly asset: TranscriptMediaAs
 
 function MessageImageThumb({
   asset,
+  threadId,
+  clientMessageId,
+  imageIndex,
+  totalImages,
   failed,
   retrying,
   retryErrorTitle,
@@ -379,6 +389,10 @@ function MessageImageThumb({
   onContextMenu,
 }: {
   readonly asset: TranscriptMediaAsset;
+  readonly threadId?: string | null;
+  readonly clientMessageId?: string | null;
+  readonly imageIndex: number;
+  readonly totalImages: number;
   readonly failed: boolean;
   readonly retrying: boolean;
   readonly retryErrorTitle?: string;
@@ -388,8 +402,25 @@ function MessageImageThumb({
   readonly onMarkFailed: () => void;
   readonly onContextMenu: (event: React.MouseEvent<HTMLElement>, imgEl: HTMLImageElement | null) => void;
 }) {
-  const [loaded, setLoaded] = useState(false);
+  const bridgedPreviewSrc = useMemo(
+    () =>
+      retryNonce === 0
+        ? lookupSentMediaPreview({
+            threadId,
+            clientMessageId,
+            imageIndex,
+            totalImages,
+            url: asset.url,
+            source: asset.source,
+          })
+        : null,
+    [asset.source, asset.url, clientMessageId, imageIndex, retryNonce, threadId, totalImages],
+  );
+  const [loaded, setLoaded] = useState<boolean>(() => Boolean(bridgedPreviewSrc));
+  const [showLoadingHint, setShowLoadingHint] = useState(false);
   const [candidateIndex, setCandidateIndex] = useState(0);
+  const [verifiedRemoteSrc, setVerifiedRemoteSrc] = useState<string | null>(null);
+  const imgRef = useRef<HTMLImageElement | null>(null);
   const imageLabel = resolveImageAssetAlt(asset) || "图片附件";
 
   // 按 6072e9be6 恢复（LP-0389）：旧位置 assets/harness/attachments.js:861-919
@@ -398,13 +429,84 @@ function MessageImageThumb({
     const list = buildImageRecoveryCandidates(asset.url, asset.mime);
     return list.length > 0 ? list : asset.url ? [asset.url] : [];
   }, [asset.mime, asset.url]);
-  const activeSrc = candidates[candidateIndex] ?? asset.url;
-  const isRemoteMedia = isSupportedMessageImageSource(asset.url);
+
+  const usingBridgedPreview = Boolean(bridgedPreviewSrc) && !verifiedRemoteSrc;
+  const activeSrc = verifiedRemoteSrc ?? bridgedPreviewSrc ?? candidates[candidateIndex] ?? asset.url;
+  const isRemoteMedia = isSupportedMessageImageSource(activeSrc);
+  const effectiveLoaded = loaded || Boolean(bridgedPreviewSrc) || Boolean(verifiedRemoteSrc);
+
+  useIsomorphicLayoutEffect(() => {
+    setCandidateIndex(0);
+    setVerifiedRemoteSrc(null);
+    if (bridgedPreviewSrc) {
+      setLoaded(true);
+      setShowLoadingHint(false);
+      return;
+    }
+    const imgEl = imgRef.current;
+    if (imgEl && imgEl.complete && imgEl.naturalWidth > 0) {
+      setLoaded(true);
+      setShowLoadingHint(false);
+      return;
+    }
+    setLoaded(false);
+    setShowLoadingHint(false);
+    const timer = setTimeout(() => {
+      setShowLoadingHint(true);
+    }, IMAGE_LOADING_LABEL_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [asset.mime, asset.url, bridgedPreviewSrc, retryNonce]);
 
   useEffect(() => {
-    setCandidateIndex(0);
-    setLoaded(false);
-  }, [asset.url, asset.mime, retryNonce]);
+    if (effectiveLoaded) {
+      setShowLoadingHint(false);
+    }
+  }, [effectiveLoaded]);
+
+  // 命中发送前本地预览直显时，后台静默预解码正式媒体候选线路；解码就绪后同节点无缝切源，避免 /thumbnail 404 或 URL 切换造成闪白。
+  useEffect(() => {
+    if (!bridgedPreviewSrc || !asset.url || bridgedPreviewSrc === asset.url || candidates.length === 0) return;
+    if (typeof Image !== "function") return;
+    let cancelled = false;
+    let idx = 0;
+    let preloader: HTMLImageElement | null = null;
+
+    const tryNext = () => {
+      if (cancelled) return;
+      const target = candidates[idx++];
+      if (!target) {
+        const isInlinePreview = /^data:image\//iu.test(bridgedPreviewSrc) || /^blob:/iu.test(bridgedPreviewSrc);
+        if (!isInlinePreview) {
+          onMarkFailed();
+        }
+        return;
+      }
+      preloader = new Image();
+      if (isSupportedMessageImageSource(target)) {
+        preloader.crossOrigin = "anonymous";
+      }
+      preloader.onload = () => {
+        if (cancelled || !preloader || preloader.naturalWidth <= 0) return;
+        rememberDecodedAttachmentPreview(asset.url, target);
+        setVerifiedRemoteSrc(target);
+        setLoaded(true);
+      };
+      preloader.onerror = () => {
+        if (cancelled) return;
+        tryNext();
+      };
+      preloader.src = target;
+    };
+
+    tryNext();
+    return () => {
+      cancelled = true;
+      if (preloader) {
+        preloader.onload = null;
+        preloader.onerror = null;
+      }
+    };
+  }, [asset.url, bridgedPreviewSrc, candidates, onMarkFailed]);
 
   if (failed) {
     return (
@@ -439,10 +541,10 @@ function MessageImageThumb({
       className={cn(
         // 用户要求（2026-12-22）：已发送消息的图片缩略图去除 hover 透明度变化，仅保留手型光标与键盘焦点环。
         "message-image elves-focus-ring relative block h-20 w-20 flex-none cursor-pointer overflow-hidden rounded-[8px] border border-line bg-side p-0 max-[760px]:h-[50px] max-[760px]:w-[50px]",
-        !loaded && "message-image-loading",
+        !effectiveLoaded && "message-image-loading",
       )}
     >
-      {!loaded ? (
+      {!effectiveLoaded && showLoadingHint ? (
         <span
           aria-hidden="true"
           className="pointer-events-none absolute inset-0 flex items-center justify-center px-1 text-center text-[0.71429rem] leading-tight text-muted"
@@ -451,25 +553,35 @@ function MessageImageThumb({
         </span>
       ) : null}
       <img
-        key={`${asset.url}::${retryNonce}::${candidateIndex}`}
+        ref={imgRef}
+        key={retryNonce}
         src={activeSrc}
         crossOrigin={isRemoteMedia ? "anonymous" : undefined}
-        data-remote-media={isRemoteMedia ? asset.url : undefined}
+        data-remote-media={isSupportedMessageImageSource(asset.url) ? asset.url : undefined}
         data-original-src={asset.url}
         alt={imageLabel}
-        loading="lazy"
+        loading={bridgedPreviewSrc ? "eager" : "lazy"}
         decoding="async"
         onLoad={event => {
-          if (event.currentTarget.naturalWidth > 0) setLoaded(true);
+          if (event.currentTarget.naturalWidth > 0) {
+            if (!usingBridgedPreview) {
+              rememberDecodedAttachmentPreview(asset.url, activeSrc);
+            }
+            setLoaded(true);
+          }
         }}
         onError={() => {
+          if (usingBridgedPreview) {
+            setVerifiedRemoteSrc(candidates[0] ?? asset.url);
+            return;
+          }
           if (candidateIndex + 1 < candidates.length) {
             setCandidateIndex(prev => prev + 1);
             return;
           }
           onMarkFailed();
         }}
-        className={cn("h-full w-full object-cover", !loaded && "opacity-0")}
+        className={cn("h-full w-full object-cover", !effectiveLoaded && "opacity-0")}
       />
     </button>
   );
@@ -487,6 +599,8 @@ function MessageImageThumb({
  */
 export function MessageMediaStrip({
   media,
+  threadId,
+  clientMessageId,
   onOpenImage,
   onOpenVideo,
   onRetryMedia,
@@ -576,6 +690,8 @@ export function MessageMediaStrip({
   );
 
   if (media.length === 0) return null;
+  const totalImages = media.reduce((acc, entry) => (entry.kind === "image" ? acc + 1 : acc), 0);
+  let imageSlotCounter = 0;
 
   return (
     <>
@@ -592,13 +708,18 @@ export function MessageMediaStrip({
             return <MessageVideoCard key={asset.id} asset={asset} onOpen={handleOpenVideo} />;
           }
 
+          const currentImageIndex = imageSlotCounter++;
           const overriddenUrl = recoveredUrls[asset.id];
           const effectiveAsset = overriddenUrl ? { ...asset, url: overriddenUrl, unavailable: false } : asset;
           const failed = (effectiveAsset.unavailable && !overriddenUrl) || failedIds.has(asset.id);
           return (
             <MessageImageThumb
-              key={asset.id}
+              key={`img-slot-${currentImageIndex}`}
               asset={effectiveAsset}
+              threadId={threadId}
+              clientMessageId={clientMessageId}
+              imageIndex={currentImageIndex}
+              totalImages={totalImages}
               failed={failed}
               retrying={retryingIds.has(asset.id)}
               retryErrorTitle={retryErrorTitles[asset.id]}

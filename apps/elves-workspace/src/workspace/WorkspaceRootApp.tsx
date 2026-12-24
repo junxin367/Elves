@@ -129,6 +129,7 @@ import {
   type ComposerSendTarget,
   areDraftContentsEqual,
   buildNewChatInstanceSwitchDraftPatch,
+  deriveCreatedThreadTransitionTitle,
   isSameComposerSendTarget,
   planNewChatInstanceSwitch,
   planNewChatProjectSwitch,
@@ -160,6 +161,7 @@ import {
   type ExtendedFailedInputRecoveryRecord,
   type SubmitMessageInput,
   type SubmitMessageOutcome,
+  buildConfirmedUserContent,
   canEditMessagesForActivity,
   canRestoreFailedRecovery,
   clearLocalThreadUnreadAfterSend,
@@ -1904,6 +1906,121 @@ export interface PendingCreatedThreadHandover {
   readonly model?: string;
   readonly reasoningEffort?: string;
   readonly fastMode?: boolean;
+  readonly transitionTitle?: string;
+  readonly projectId?: string | null;
+  readonly projectName?: string | null;
+  readonly cwd?: string | null;
+  readonly wslDistribution?: string | null;
+  readonly acceptedAtMs?: number;
+  readonly seedTurn?: ThreadTurnRecord | null;
+}
+
+function buildPendingCreatedThreadHandover(input: {
+  readonly threadId: string;
+  readonly authEpoch?: number;
+  readonly backend: ConversationBackend;
+  readonly instanceId: string;
+  readonly projectId?: string | null;
+  readonly model?: string;
+  readonly reasoningEffort?: string;
+  readonly fastMode?: boolean;
+  readonly submittedDraft: ComposerDraftPayload;
+  readonly submittedText?: string;
+  readonly projects: readonly { readonly id: string; readonly name?: string; readonly cwd?: string; readonly path?: string }[];
+  readonly instances: readonly { readonly id: string; readonly wslDistribution?: string; readonly distribution?: string }[];
+  readonly acceptedAtMs?: number;
+}): PendingCreatedThreadHandover {
+  const now = input.acceptedAtMs ?? Date.now();
+  const promptText = input.submittedText ?? input.submittedDraft.text ?? "";
+  const transitionTitle = deriveCreatedThreadTransitionTitle(promptText);
+  const cleanProjectId = readNonEmptyString(input.projectId) ?? null;
+  const matchedProject = cleanProjectId ? input.projects.find(item => item.id === cleanProjectId) : null;
+  const projectCwd = readNonEmptyString(matchedProject?.cwd) ?? readNonEmptyString(matchedProject?.path) ?? null;
+  const projectName = readNonEmptyString(matchedProject?.name) ?? null;
+  const matchedInstance = input.instances.find(item => item.id === input.instanceId);
+  const wslDistribution = readNonEmptyString(matchedInstance?.wslDistribution) ?? readNonEmptyString(matchedInstance?.distribution) ?? null;
+  const content = buildConfirmedUserContent(input.submittedDraft, promptText);
+  const quotes = Array.isArray(input.submittedDraft.quotes) ? input.submittedDraft.quotes : [];
+  const seedTurn: ThreadTurnRecord | null =
+    content.length > 0 || quotes.length > 0
+      ? ({
+          id: `seed-created-turn:${input.threadId}`,
+          status: "inProgress",
+          turnStartedAtMs: now,
+          createdHandoverSeed: true,
+          items: [
+            {
+              id: `seed-created-user:${input.threadId}`,
+              type: "userMessage",
+              remoteConfirmedInput: true,
+              content,
+              ...(quotes.length > 0 ? { quotes } : {}),
+            },
+          ],
+        } as unknown as ThreadTurnRecord)
+      : null;
+  return {
+    threadId: input.threadId,
+    authEpoch: input.authEpoch,
+    backend: input.backend,
+    instanceId: input.instanceId,
+    model: input.model,
+    reasoningEffort: input.reasoningEffort,
+    fastMode: input.fastMode,
+    transitionTitle,
+    projectId: cleanProjectId,
+    projectName,
+    cwd: projectCwd,
+    wslDistribution,
+    acceptedAtMs: now,
+    seedTurn,
+  };
+}
+
+function mergePendingCreatedSidebarData(
+  base: ReturnType<typeof projectSidebarData>,
+  handover: PendingCreatedThreadHandover | null,
+  running: boolean,
+): ReturnType<typeof projectSidebarData> {
+  if (!handover) return base;
+  const tid = handover.threadId;
+  const fallbackTitle = handover.transitionTitle || "新会话";
+  const existsInRecent = base.recent.some(item => item.id === tid);
+  const existsInPinned = base.pinned.some(item => item.id === tid);
+  const existsInGroups = base.groups.some(group => group.threads?.some(item => item.id === tid));
+  if (existsInRecent || existsInPinned || existsInGroups) {
+    const patchTitle = <T extends { readonly id: string; readonly title?: string }>(entry: T): T =>
+      entry.id === tid && !readNonEmptyString(entry.title) ? { ...entry, title: fallbackTitle } : entry;
+    return {
+      ...base,
+      recent: base.recent.map(patchTitle),
+      pinned: base.pinned.map(patchTitle),
+      groups: base.groups.map(group => (group.threads?.some(item => item.id === tid) ? { ...group, threads: group.threads.map(patchTitle) } : group)),
+    };
+  }
+  const acceptedMs = handover.acceptedAtMs ?? Date.now();
+  const syntheticEntry: SidebarThreadEntry = {
+    id: tid,
+    title: fallbackTitle,
+    backend: handover.backend,
+    instanceId: handover.instanceId,
+    ...(handover.projectId ? { projectId: handover.projectId } : {}),
+    ...(handover.projectName ? { projectName: handover.projectName } : {}),
+    ...(handover.cwd ? { cwd: handover.cwd } : {}),
+    ...(handover.wslDistribution ? { wslDistribution: handover.wslDistribution } : {}),
+    status: running ? "inProgress" : "idle",
+    updatedAt: Math.floor(acceptedMs / 1000),
+    recencyAt: acceptedMs,
+  };
+  const nextGroups =
+    handover.projectId && base.groups.some(group => group.id === handover.projectId)
+      ? base.groups.map(group => (group.id === handover.projectId ? { ...group, threads: [syntheticEntry, ...(group.threads ?? [])] } : group))
+      : base.groups;
+  return {
+    ...base,
+    recent: [syntheticEntry, ...base.recent],
+    groups: nextGroups,
+  };
 }
 
 export function resolveMainComposerInstanceState(input: {
@@ -2842,6 +2959,105 @@ export function shouldSettleColdStartOverlay(params: {
   return false;
 }
 
+function evaluateMainPromptSubmitPreflight(input: {
+  readonly payload: PromptSubmitPayload;
+  readonly creating: boolean;
+  readonly selectedThreadId: string | null;
+  readonly selectedProjectId: string | null;
+  readonly activeBackend: ConversationBackend;
+  readonly activeInstanceId: string;
+  readonly activeConnected: boolean;
+  readonly backendConnectedNow: boolean;
+  readonly transportConnected: boolean;
+  readonly compactionLocked: boolean;
+  readonly editingQueued: boolean;
+  readonly goalCtxNow: GoalComposerReasonInput;
+  readonly goalComposerAllowedBySession: boolean;
+  readonly showNotice: (msg: string, isError?: boolean) => void;
+}): { readonly blocked: true } | { readonly blocked: false; readonly goalCapabilitySupported: boolean } {
+  const { payload, creating, selectedThreadId, selectedProjectId, activeBackend, activeInstanceId, activeConnected, backendConnectedNow } = input;
+  const threadId = creating ? null : selectedThreadId;
+  const hasProjectId = Boolean(selectedProjectId?.trim());
+  if (!activeConnected || !backendConnectedNow) {
+    reportSendSubmitBlocked({
+      action: creating ? "create" : "send",
+      backend: activeBackend,
+      stage: "root_submit",
+      reasonCode: !activeConnected ? "offline" : "backend_offline",
+      creating,
+      instanceId: activeInstanceId || undefined,
+      threadId,
+      hasProjectId,
+      activeConnected,
+      backendConnected: backendConnectedNow,
+      transportConnected: input.transportConnected,
+      promptChars: (payload.text ?? "").length,
+      silent: true,
+    });
+    return { blocked: true };
+  }
+  const compactionSubmitReason = resolveCompactionSubmitBlockReason({
+    creating,
+    threadId,
+    goalMode: Boolean(payload.goalMode),
+    scheduledAtMs: payload.scheduledAtMs ?? null,
+    compactionLocked: input.compactionLocked,
+  });
+  if (compactionSubmitReason) {
+    reportSendSubmitBlocked({
+      action: creating ? "create" : "send",
+      backend: activeBackend,
+      stage: "root_submit",
+      reasonCode: "compaction_blocked",
+      creating,
+      instanceId: activeInstanceId || undefined,
+      threadId,
+      hasProjectId,
+      silent: false,
+      reason: compactionSubmitReason,
+    });
+    input.showNotice(compactionSubmitReason, true);
+    return { blocked: true };
+  }
+  const threadGoalCaps = (input.goalCtxNow.thread?.capabilities ?? null) as Readonly<Record<string, unknown>> | null;
+  const goalBackendReady =
+    activeBackend === "claude"
+      ? input.goalCtxNow.claudeGoalSupported !== false
+      : activeBackend === "antigravity"
+        ? input.goalCtxNow.antigravityGoalSupported !== false
+        : true;
+  const goalCapabilitySupported =
+    goalBackendReady && input.goalComposerAllowedBySession && (creating || threadGoalCaps?.goalComposer !== false) && !input.goalCtxNow.temporarySide;
+  const typedGoalMatch =
+    !payload.goalMode && !input.editingQueued
+      ? resolveTypedGoalPrefix(payload.text ?? "", {
+          backend: activeBackend,
+          backendGoalReady: goalCapabilitySupported,
+          selectedSkills: [...(payload.skills ?? []), ...(payload.fileMentions ?? []), ...(payload.inlineQuotes ?? [])],
+        })
+      : null;
+  if (payload.goalMode || typedGoalMatch) {
+    const goalSubmitReason = goalComposerReason({ ...input.goalCtxNow, submitting: true });
+    if (goalSubmitReason) {
+      reportSendSubmitBlocked({
+        action: creating ? "create" : "setGoal",
+        backend: activeBackend,
+        stage: "root_submit",
+        reasonCode: "goal_blocked",
+        creating,
+        instanceId: activeInstanceId || undefined,
+        threadId,
+        hasProjectId,
+        silent: false,
+        reason: goalSubmitReason,
+      });
+      input.showNotice(goalSubmitReason, true);
+      return { blocked: true };
+    }
+  }
+  return { blocked: false, goalCapabilitySupported };
+}
+
 /**
  * Elves 全功能生产根应用：
  * - 统一装配 useWorkspaceRuntime（10 大运行时控制器 + 宿主传输/事件注入 + 桌面原生桥）与全量 React 视图；
@@ -2956,6 +3172,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   const [missingThreadId, setMissingThreadId] = useState<string | null>(null);
   const [loadingThreadId, setLoadingThreadId] = useState<string | null>(null);
   const [pendingCreatedThread, setPendingCreatedThread] = useState<PendingCreatedThreadHandover | null>(null);
+  const [acceptedSendStart, setAcceptedSendStart] = useState<{ readonly threadId: string; readonly acceptedAtMs: number } | null>(null);
   const closedSideAutoReturnRef = useRef<string | null>(null);
   const lastSavedNewChatRef = useRef("");
 
@@ -3107,28 +3324,33 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     };
   }, [flushDirtyDraftNow, runtime]);
 
-  // 用户要求（UI-012）：仅在新建切入对应正式会话且 thread 详情尚未回包的过渡窗口内复用原新建实例/模型/Fast 偏好，
-  // 一旦真实详情回包、切走会话、回到新建或切换授权，立即失效，绝不覆盖服务端真值或串用到其他会话。
-  const activeCreatedHandover =
+  // 新建会话已受理切入种子：在当前新会话停留期间保持稳定（支撑顶栏/侧栏单次原地淡入与空标题过渡兜底），
+  // UI-012 实例/模型/Fast 临时偏好仍严格通过 activeCreatedHandover 在 threadSlice.thread 回包瞬间让权服务端真值。
+  const currentCreatedHandover =
     !creating &&
     selectedThreadId &&
-    !threadSlice?.thread &&
     pendingCreatedThread?.threadId === selectedThreadId &&
     (pendingCreatedThread.authEpoch === undefined || pendingCreatedThread.authEpoch === authState.authEpoch)
       ? pendingCreatedThread
       : null;
+  const activeCreatedHandover = !threadSlice?.thread ? currentCreatedHandover : null;
   useEffect(() => {
     if (!pendingCreatedThread) return;
     if (
       creating ||
       !selectedThreadId ||
       pendingCreatedThread.threadId !== selectedThreadId ||
-      (pendingCreatedThread.authEpoch !== undefined && pendingCreatedThread.authEpoch !== authState.authEpoch) ||
-      Boolean(threadSlice?.thread)
+      (pendingCreatedThread.authEpoch !== undefined && pendingCreatedThread.authEpoch !== authState.authEpoch)
     ) {
       setPendingCreatedThread(null);
     }
-  }, [authState.authEpoch, creating, pendingCreatedThread, selectedThreadId, threadSlice?.thread]);
+  }, [authState.authEpoch, creating, pendingCreatedThread, selectedThreadId]);
+  useEffect(() => {
+    if (!acceptedSendStart) return;
+    if (creating || !selectedThreadId || acceptedSendStart.threadId !== selectedThreadId) {
+      setAcceptedSendStart(null);
+    }
+  }, [acceptedSendStart, creating, selectedThreadId]);
 
   const authScopeKey = authState.authScope || "local";
   const sharedSettingsScopeKey = authState.authenticated ? authState.authScope || authState.deviceId || "local" : "";
@@ -4134,91 +4356,24 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
 
   const handleSubmitPrompt = useCallback(
     async (payload: PromptSubmitPayload) => {
-      const backendConnectedNow = resolveBackendConnected(activeBackend);
-      if (!activeConnected || !backendConnectedNow) {
-        reportSendSubmitBlocked({
-          action: creating ? "create" : "send",
-          backend: activeBackend,
-          stage: "root_submit",
-          reasonCode: !activeConnected ? "offline" : "backend_offline",
-          creating,
-          instanceId: activeInstanceId || undefined,
-          threadId: creating ? null : selectedThreadId,
-          hasProjectId: Boolean(selectedProjectId?.trim()),
-          activeConnected,
-          backendConnected: backendConnectedNow,
-          transportConnected: sessionState.transportConnected === true,
-          promptChars: (payload.text ?? "").length,
-          silent: true,
-        });
-        return;
-      }
-      // 按 6072e9be6 恢复（LP-0062 C2-0460）：压缩锁定期间普通提交前经 compactionQueueSendReason 校验未知回执、旧设备授权与服务端能力。
-      const compactionSubmitReason = resolveCompactionSubmitBlockReason({
+      const preflight = evaluateMainPromptSubmitPreflight({
+        payload,
         creating,
-        threadId: creating ? null : selectedThreadId,
-        goalMode: Boolean(payload.goalMode),
-        scheduledAtMs: payload.scheduledAtMs ?? null,
+        selectedThreadId,
+        selectedProjectId,
+        activeBackend,
+        activeInstanceId,
+        activeConnected,
+        backendConnectedNow: resolveBackendConnected(activeBackend),
+        transportConnected: sessionState.transportConnected === true,
         compactionLocked: compactionLockedRef.current || Boolean(!creating && selectedThreadId && isProtocolCompactionLocked(selectedThreadId)),
+        editingQueued: aux.editingQueued,
+        goalCtxNow: goalComposerReasonContextRef.current,
+        goalComposerAllowedBySession: authState.capabilities.goalComposer !== false,
+        showNotice,
       });
-      if (compactionSubmitReason) {
-        reportSendSubmitBlocked({
-          action: creating ? "create" : "send",
-          backend: activeBackend,
-          stage: "root_submit",
-          reasonCode: "compaction_blocked",
-          creating,
-          instanceId: activeInstanceId || undefined,
-          threadId: creating ? null : selectedThreadId,
-          hasProjectId: Boolean(selectedProjectId?.trim()),
-          silent: false,
-          reason: compactionSubmitReason,
-        });
-        showNotice(compactionSubmitReason, true);
-        return;
-      }
-      // 按 6072e9be6 恢复（LP-0600 / LP-0128 / LP-0087 C2-0043/C2-0044）：旧位置 assets/harness/features/goal/composer.js:78-101 & session-send-controller.js:1701-1739；
-      // 同步识别显式 goalMode 与正文手打 `/goal` 前缀：不支持目标的线程按原文发送，支持目标但已有活跃目标等阻断时完整保留 `/goal` 原文且零写请求。
-      const goalCtxNow = goalComposerReasonContextRef.current;
-      const threadGoalCaps = (goalCtxNow.thread?.capabilities ?? null) as Readonly<Record<string, unknown>> | null;
-      const goalBackendReady =
-        activeBackend === "claude"
-          ? goalCtxNow.claudeGoalSupported !== false
-          : activeBackend === "antigravity"
-            ? goalCtxNow.antigravityGoalSupported !== false
-            : true;
-      const goalCapabilitySupported =
-        goalBackendReady && authState.capabilities.goalComposer !== false && (creating || threadGoalCaps?.goalComposer !== false) && !goalCtxNow.temporarySide;
-      const typedGoalMatch =
-        !payload.goalMode && !aux.editingQueued
-          ? resolveTypedGoalPrefix(payload.text ?? "", {
-              backend: activeBackend,
-              backendGoalReady: goalCapabilitySupported,
-              selectedSkills: [...(payload.skills ?? []), ...(payload.fileMentions ?? []), ...(payload.inlineQuotes ?? [])],
-            })
-          : null;
-      if (payload.goalMode || typedGoalMatch) {
-        const goalSubmitReason = goalComposerReason({
-          ...goalCtxNow,
-          submitting: true,
-        });
-        if (goalSubmitReason) {
-          reportSendSubmitBlocked({
-            action: creating ? "create" : "setGoal",
-            backend: activeBackend,
-            stage: "root_submit",
-            reasonCode: "goal_blocked",
-            creating,
-            instanceId: activeInstanceId || undefined,
-            threadId: creating ? null : selectedThreadId,
-            hasProjectId: Boolean(selectedProjectId?.trim()),
-            silent: false,
-            reason: goalSubmitReason,
-          });
-          showNotice(goalSubmitReason, true);
-          return;
-        }
-      }
+      if (preflight.blocked) return;
+      const { goalCapabilitySupported } = preflight;
       const sentTarget: ComposerSendTarget = {
         creating,
         threadId: creating ? null : selectedThreadId,
@@ -4278,20 +4433,29 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         };
         draftContextRef.current = { ...draftContextRef.current, creating: false, selectedThreadId: createdThreadId };
         initialDraftRestoredKeyRef.current = `${authScopeKey}:${createdThreadId}`;
-        setPendingCreatedThread({
-          threadId: createdThreadId,
-          authEpoch: sentTarget.authEpoch,
-          backend: handoverBackend,
-          instanceId: handoverInstanceId,
-          model: readNonEmptyString(submitDraft.model) ?? readNonEmptyString(payload.modelId),
-          reasoningEffort: readNonEmptyString(submitDraft.reasoningEffort),
-          fastMode:
-            typeof submitDraft.fastMode === "boolean"
-              ? submitDraft.fastMode
-              : aux.fastMode?.visible && !aux.fastMode.loading
-                ? aux.fastMode.enabled
-                : undefined,
-        });
+        const latestSession = workspaceStores.session.getState();
+        const latestSidebar = projectSidebarData(latestSession.sidebar);
+        setPendingCreatedThread(
+          buildPendingCreatedThreadHandover({
+            threadId: createdThreadId,
+            authEpoch: sentTarget.authEpoch,
+            backend: handoverBackend,
+            instanceId: handoverInstanceId,
+            projectId: sentTarget.projectId,
+            model: readNonEmptyString(submitDraft.model) ?? readNonEmptyString(payload.modelId),
+            reasoningEffort: readNonEmptyString(submitDraft.reasoningEffort),
+            fastMode:
+              typeof submitDraft.fastMode === "boolean"
+                ? submitDraft.fastMode
+                : aux.fastMode?.visible && !aux.fastMode.loading
+                  ? aux.fastMode.enabled
+                  : undefined,
+            submittedDraft: submittedDraftSnapshot,
+            submittedText: payload.text,
+            projects: latestSidebar.projects,
+            instances: latestSession.instances,
+          }),
+        );
         resetNewChatDraftAux();
         setCreationResetToken(v => v + 1);
         setCreating(false);
@@ -4321,6 +4485,9 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         }
         // 用户要求（OPT-017）：发送新消息确认受理/入队后解除手动未读保护并清除本地未读蓝点。（LP-0545 按 6072e9be6 恢复）
         if (!sentTarget.creating && sentTarget.threadId) {
+          if (accepted.status === "completed" && accepted.action === "send") {
+            setAcceptedSendStart({ threadId: sentTarget.threadId, acceptedAtMs: Date.now() });
+          }
           clearLocalThreadUnreadAfterSend(sentTarget.threadId, {
             scope: sentTarget.authScope || undefined,
             sidebarStore: workspaceStores.sidebar,
@@ -4480,7 +4647,11 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     [copyText, showNotice],
   );
 
-  const sidebarData = useMemo(() => projectSidebarData(sessionState.sidebar), [sessionState.sidebar]);
+  const rawSidebarData = useMemo(() => projectSidebarData(sessionState.sidebar), [sessionState.sidebar]);
+  const sidebarData = useMemo(
+    () => mergePendingCreatedSidebarData(rawSidebarData, currentCreatedHandover, !threadSlice?.thread || isRunning),
+    [currentCreatedHandover, isRunning, rawSidebarData, threadSlice?.thread],
+  );
   // 按 v0.1.3 基线还原（UIP-0106 / shell.js:561, selection.js:97, selection-state.js:21-30）：点击「＋ 新建会话」默认继承当前选中会话所属且仍存在的项目（桌面与手机抽屉共用）。
   const resolveSelectedThreadProjectId = useCallback((): string | null => {
     if (creating || !selectedThreadId) return null;
@@ -4850,7 +5021,16 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     isAndroidContainer,
     isDesktopClient,
   };
-  const transcriptThreadCwd = readNonEmptyString(threadRec?.cwd) ?? readNonEmptyString(sidebarData.recent.find(t => t.id === selectedThreadId)?.cwd);
+  const transcriptThreadCwd =
+    readNonEmptyString(threadRec?.cwd) ??
+    readNonEmptyString(sidebarData.recent.find(t => t.id === selectedThreadId)?.cwd) ??
+    readNonEmptyString(currentCreatedHandover?.cwd);
+  const isMainSendSyncing = !creating && Boolean(selectedThreadId) && mainTargetSending && mainTargetActivity.sendingPhase === "syncing";
+  const isCreatedHandoverAwaitingTurn = Boolean(currentCreatedHandover && !threadSlice?.thread && (threadSlice?.turns?.length ?? 0) === 0);
+  const awaitingAcceptedTurnStart =
+    !creating && Boolean(selectedThreadId) && !isRunning && !compactionLocked && (isCreatedHandoverAwaitingTurn || isMainSendSyncing);
+  const awaitingAcceptedTurnStartedAtMs =
+    currentCreatedHandover?.acceptedAtMs ?? (acceptedSendStart?.threadId === selectedThreadId ? acceptedSendStart.acceptedAtMs : null);
   const hasPendingDockRequests = approvals.length > 0 || questions.length > 0 || elicitations.length > 0;
   const scopedEditingMessageId = !creating && inlineOp.editThreadId === selectedThreadId ? inlineOp.editId : null;
   const transcriptProjectionCacheRef = useRef<TranscriptProjectionCache | null>(null);
@@ -4865,7 +5045,10 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       sessionPlan: threadSlice?.sessionPlan,
       cwd: transcriptThreadCwd,
       threadId: creating ? null : selectedThreadId,
-      threadRunning: isRunning,
+      threadRunning: isRunning || awaitingAcceptedTurnStart,
+      awaitingAcceptedTurnStart,
+      awaitingAcceptedTurnStartedAtMs,
+      createdHandoverTurn: currentCreatedHandover?.seedTurn ?? null,
       passiveActiveTurnId,
       passiveStartedAtMs,
       retryGate: {
@@ -4942,11 +5125,14 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     authState.readOnly,
     aux.editingQueued,
     aux.fastMode?.saving,
+    awaitingAcceptedTurnStart,
+    awaitingAcceptedTurnStartedAtMs,
     compactionLocked,
     compactionState?.acknowledged,
     compactionState?.nativeConfirmed,
     compactionState?.state,
     creating,
+    currentCreatedHandover?.seedTurn,
     hasActivePendingReceipt,
     hasPendingDockRequests,
     inlineErrorRevision,
@@ -5616,8 +5802,28 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       activeInstanceId,
       instances: sessionState.instances,
       resolvedLocation,
+      createdHandover: currentCreatedHandover
+        ? {
+            threadId: currentCreatedHandover.threadId,
+            title: currentCreatedHandover.transitionTitle || "新会话",
+            cwd: currentCreatedHandover.cwd,
+            backend: currentCreatedHandover.backend,
+            instanceId: currentCreatedHandover.instanceId,
+            wslDistribution: currentCreatedHandover.wslDistribution,
+          }
+        : null,
     });
-  }, [activeInstanceId, activeThreadMeta, creating, fallbackThreadMeta, selectedSidebarSummary, selectedThreadId, sessionState.instances, threadSlice?.thread]);
+  }, [
+    activeInstanceId,
+    activeThreadMeta,
+    creating,
+    currentCreatedHandover,
+    fallbackThreadMeta,
+    selectedSidebarSummary,
+    selectedThreadId,
+    sessionState.instances,
+    threadSlice?.thread,
+  ]);
   const activeConversationTitle = useMemo(() => {
     if (creating) return "新建会话";
     return selectionHeaderText.title;
@@ -7577,6 +7783,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         conversationBackend={creating ? null : activeBackend}
         conversationIsWsl={activeConversationIsWsl}
         creatingConversation={creating}
+        handoverEnteringThreadId={currentCreatedHandover?.threadId ?? null}
         connectionIndicator={{
           ...runtime.connectionIndicator,
           onProbe: () => void runtime.refreshConnection(),
@@ -7706,6 +7913,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           pinnedThreads: sidebarData.pinned,
           instances: sessionState.instances,
           selectedThreadId: creating ? null : selectedThreadId,
+          enteringThreadId: currentCreatedHandover?.threadId ?? null,
           // 按 6072e9be6 恢复（LP-0049）：旧位置 assets/harness/features/sidebar/list.js:673-688；
           // 透传所属主会话聚焦 ID，支持手机/整页进入侧边或子智能体时主会话原地保位，切往设置/远程会话或新建态时进入切离缓冲。
           focusedThreadId: resolvePriorityFocusedThreadId({

@@ -1,7 +1,15 @@
 import { cn } from "@elves/ui";
-import { type KeyboardEvent, type RefObject, useEffect, useLayoutEffect, useRef } from "react";
+import { type KeyboardEvent, type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useThemeStore } from "../../stores/themeStore";
 import { GoalStatusBar, ScheduledMessagesListBar } from "./ComposerAuxBars";
-import { ExternalOwnershipBanner, NewChatCreationBar, PendingReceiptsBanner, SideExpiredBanner } from "./ComposerBanners";
+import {
+  ExternalOwnershipBanner,
+  NewChatCreationBar,
+  type NewChatInstanceOption,
+  type NewChatProjectOption,
+  PendingReceiptsBanner,
+  SideExpiredBanner,
+} from "./ComposerBanners";
 import { buildAttachmentsFromBrowserFiles } from "./conversationModel";
 import type { PromptComposerProps, PromptEditorBridge } from "./promptComposerTypes";
 import { consumePromptInputMeta } from "./prosemirrorPromptBridge";
@@ -9,11 +17,101 @@ import { consumePromptInputMeta } from "./prosemirrorPromptBridge";
 const PROMPT_EDITOR_MIN_HEIGHT_PX = 80;
 const PROMPT_EDITOR_MAX_HEIGHT_PX = 180;
 const COMPACT_EXPAND_TIMEOUT_MS = 280;
+const NEW_CHAT_BAR_EXIT_FALLBACK_MS = 250;
 
 // 按 v0.1.3 基线还原（UIP-0191、UIP-0110）：ProseMirror 直接挂载在 div#prompt 上并运行时维护 ProseMirror / is-empty / goal-only 类名；
 // React 侧 className 必须保持静态常量，紧凑态与禁用态改由 data-compact / aria-disabled 属性驱动，防止状态变化时覆写 className 抹除占位文案与排版规则（桌面与手机共用）。
 const PROMPT_EDITOR_PM_HOST_CLASS =
   "prompt-editor w-full border-0 bg-transparent py-0 pr-0 pl-[4px] text-[length:var(--font-size,14px)] leading-[1.7] text-fg outline-none select-text whitespace-pre-wrap break-words transition-[height,min-height,max-height] duration-[240ms] ease-[cubic-bezier(.22,1,.36,1)] motion-reduce:transition-none data-[compact=true]:h-[max(24px,1.7em)] data-[compact=true]:min-h-[max(24px,1.7em)] data-[compact=true]:max-h-[max(24px,1.7em)] data-[compact=true]:overflow-hidden data-[compact=false]:h-[80px] data-[compact=false]:min-h-[80px] data-[compact=false]:max-h-[var(--prompt-editor-max-height,180px)] data-[compact=false]:overflow-y-hidden aria-disabled:cursor-not-allowed aria-disabled:opacity-45";
+
+interface FrozenNewChatBarSnapshot {
+  readonly projects: readonly NewChatProjectOption[];
+  readonly selectedProjectId: string | null;
+  readonly gitBranch?: string | null;
+  readonly instances: readonly NewChatInstanceOption[];
+  readonly selectedInstanceId: string;
+}
+
+/**
+ * 新建会话项目/实例条平滑退场壳层（P1）：
+ * - 初始非新建态零挂载，进入新建态（false -> true）首帧直出无延迟；
+ * - 仅在新建发送受理切入正式会话（true -> false）且未开启减少动态效果时，冻结切出瞬间快照并以 220ms 网格行折叠退场，消除 ~37px 瞬时塌陷。
+ */
+function AnimatedNewChatCreationBar({ props, isDisabled }: { readonly props: PromptComposerProps; readonly isDisabled: boolean }) {
+  const isCreating = Boolean(props.creating);
+  const reducedMotion = useThemeStore(state => state.reducedMotion);
+  const [wasCreating, setWasCreating] = useState(isCreating);
+  const [exiting, setExiting] = useState(false);
+  const frozenSnapshotRef = useRef<FrozenNewChatBarSnapshot>({
+    projects: props.projects ?? [],
+    selectedProjectId: props.selectedProjectId ?? null,
+    gitBranch: props.gitBranch,
+    instances: props.instances ?? [],
+    selectedInstanceId: props.selectedInstanceId ?? "",
+  });
+
+  if (wasCreating !== isCreating) {
+    setWasCreating(isCreating);
+    if (wasCreating && !isCreating && !reducedMotion) {
+      setExiting(true);
+    } else if (isCreating && exiting) {
+      setExiting(false);
+    }
+  }
+  if (exiting && reducedMotion) {
+    setExiting(false);
+  }
+
+  useLayoutEffect(() => {
+    if (!isCreating) return;
+    frozenSnapshotRef.current = {
+      projects: props.projects ?? [],
+      selectedProjectId: props.selectedProjectId ?? null,
+      gitBranch: props.gitBranch,
+      instances: props.instances ?? [],
+      selectedInstanceId: props.selectedInstanceId ?? "",
+    };
+  }, [isCreating, props.gitBranch, props.instances, props.projects, props.selectedInstanceId, props.selectedProjectId]);
+
+  useEffect(() => {
+    if (!exiting) return;
+    const timer = setTimeout(() => setExiting(false), NEW_CHAT_BAR_EXIT_FALLBACK_MS);
+    return () => clearTimeout(timer);
+  }, [exiting]);
+
+  if (!isCreating && !exiting) return null;
+
+  const isCollapsing = !isCreating && exiting;
+  const barSnapshot = isCollapsing ? frozenSnapshotRef.current : null;
+
+  return (
+    <div
+      data-role="new-chat-creation-collapse"
+      data-exiting={isCollapsing ? "true" : undefined}
+      inert={isCollapsing || undefined}
+      onTransitionEnd={event => {
+        if (isCollapsing && event.target === event.currentTarget && event.propertyName === "grid-template-rows") {
+          setExiting(false);
+        }
+      }}
+      className={cn("new-chat-project-collapse", isCollapsing && "is-exiting")}
+    >
+      <div className={cn("min-h-0", isCollapsing && "overflow-hidden")}>
+        <NewChatCreationBar
+          projects={barSnapshot ? barSnapshot.projects : (props.projects ?? [])}
+          selectedProjectId={barSnapshot ? barSnapshot.selectedProjectId : (props.selectedProjectId ?? null)}
+          onProjectChange={isCollapsing ? undefined : props.onProjectChange}
+          gitBranch={barSnapshot ? barSnapshot.gitBranch : props.gitBranch}
+          instances={barSnapshot ? barSnapshot.instances : (props.instances ?? [])}
+          selectedInstanceId={barSnapshot ? barSnapshot.selectedInstanceId : (props.selectedInstanceId ?? "")}
+          onInstanceChange={isCollapsing ? undefined : props.onInstanceChange}
+          disabled={isCollapsing || isDisabled}
+          className="!mb-0"
+        />
+      </div>
+    </div>
+  );
+}
 
 /** 输入区顶部外围堆叠条：待确认回执、（未由外部 dock 接管时的）定时消息与目标栏、以及与 .composer 1px 无缝叠合的新建会话栏。 */
 export function ComposerTopBanners({ props, isDisabled }: { readonly props: PromptComposerProps; readonly isDisabled: boolean }) {
@@ -54,18 +152,7 @@ export function ComposerTopBanners({ props, isDisabled }: { readonly props: Prom
         </div>
       ) : null}
 
-      {props.creating ? (
-        <NewChatCreationBar
-          projects={props.projects ?? []}
-          selectedProjectId={props.selectedProjectId ?? null}
-          onProjectChange={props.onProjectChange}
-          gitBranch={props.gitBranch}
-          instances={props.instances ?? []}
-          selectedInstanceId={props.selectedInstanceId ?? ""}
-          onInstanceChange={props.onInstanceChange}
-          disabled={isDisabled}
-        />
-      ) : null}
+      <AnimatedNewChatCreationBar props={props} isDisabled={isDisabled} />
     </>
   );
 }

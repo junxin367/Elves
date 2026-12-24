@@ -689,6 +689,59 @@ test("[LP-0577] 切换至无缓存与摘要的会话时顶栏立即展示「正�
   });
   assert.equal(creatingHeader.title, "新建会话");
   assert.equal(creatingHeader.subtitle, "在本机创建会话");
+
+  // 5) 新建会话已受理切入（P2）：纯附件无文本暂显「新会话」，有文本取首句并保留已知项目/WSL 路径，不闪「正在打开会话 / 正在读取会话设置…」
+  assert.equal(composerModelMod.deriveCreatedThreadTransitionTitle(""), "新会话");
+  assert.equal(composerModelMod.deriveCreatedThreadTransitionTitle("   \n\t  "), "新会话");
+  assert.equal(
+    composerModelMod.deriveCreatedThreadTransitionTitle("读取 src/app.ts 会话内容，了解问题。参考原型确定方向。"),
+    "读取 src/app.ts 会话内容，了解问题",
+  );
+
+  const handoverWslHeader = composerModelMod.resolveSelectionHeaderText({
+    creating: false,
+    selectedThreadId: "t-new-1",
+    thread: null,
+    summary: null,
+    activeInstanceId: "antigravity:wsl:wsl-elves-us",
+    instances: [
+      {
+        id: "antigravity:wsl:wsl-elves-us",
+        backend: "antigravity",
+        label: "Antigravity (WSL: wsl-elves-us)",
+        wslDistribution: "wsl-elves-us",
+        connected: true,
+        enabled: true,
+      },
+    ],
+    createdHandover: {
+      threadId: "t-new-1",
+      title: composerModelMod.deriveCreatedThreadTransitionTitle("排查新建会话发送后的跳变。核查代码。"),
+      cwd: "E:\\code\\junes\\github\\CodexPlusPlus",
+      backend: "antigravity",
+      instanceId: "antigravity:wsl:wsl-elves-us",
+      wslDistribution: "wsl-elves-us",
+    },
+  });
+  assert.equal(handoverWslHeader.title, "排查新建会话发送后的跳变");
+  assert.equal(handoverWslHeader.subtitle, "wsl-elves-us · E:\\code\\junes\\github\\CodexPlusPlus");
+
+  const handoverPureAttachmentNoProject = composerModelMod.resolveSelectionHeaderText({
+    creating: false,
+    selectedThreadId: "t-new-media",
+    thread: { id: "t-new-media", title: "" },
+    summary: null,
+    activeInstanceId: "codex:local",
+    instances: [{ id: "codex:local", backend: "codex", label: "本机 Codex", connected: true, enabled: true }],
+    createdHandover: {
+      threadId: "t-new-media",
+      title: composerModelMod.deriveCreatedThreadTransitionTitle(""),
+      backend: "codex",
+      instanceId: "codex:local",
+    },
+  });
+  assert.equal(handoverPureAttachmentNoProject.title, "新会话", "异步命名尚未返回空标题期间继续以过渡标题兜底，不闪「会话」");
+  assert.equal(handoverPureAttachmentNoProject.subtitle, "");
 });
 
 // 对应旧实现：assets/harness/features/conversation/stream-pacer.js:149-166

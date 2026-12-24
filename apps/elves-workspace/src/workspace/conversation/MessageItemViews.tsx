@@ -292,10 +292,30 @@ export interface EditedFilesSummaryCardProps {
   readonly files: readonly TranscriptEditedFileEntry[];
   readonly incomplete?: boolean;
   readonly cardKey?: string;
+  /** 仅实时运行中轮次首次收敛挂载时为 true，触发单次 220ms 纯 opacity 淡入（遵守 UI-021 零 transform，历史会话与虚拟滚动复挂载不重播） */
+  readonly liveEntering?: boolean;
   /** @deprecated LP-0004 已移除点击文件行打开未暂存 Git 差异的按钮分支，保留可选类型仅兼容尚未清理的透传方 */
   readonly onOpenDiff?: (path: string) => void;
   readonly onToggleOpen?: () => void;
   readonly className?: string;
+}
+
+const MAX_CONSUMED_LIVE_EDITED_FILES_KEYS = 256;
+const consumedLiveEditedFilesKeys = new Set<string>();
+
+function consumeLiveEditedFilesCardEntrance(cardKey: string, liveEntering: boolean): boolean {
+  if (!liveEntering || !cardKey) return false;
+  if (consumedLiveEditedFilesKeys.has(cardKey)) return false;
+  if (consumedLiveEditedFilesKeys.size >= MAX_CONSUMED_LIVE_EDITED_FILES_KEYS) {
+    const oldest = consumedLiveEditedFilesKeys.values().next().value;
+    if (oldest !== undefined) consumedLiveEditedFilesKeys.delete(oldest);
+  }
+  consumedLiveEditedFilesKeys.add(cardKey);
+  return true;
+}
+
+export function clearConsumedLiveEditedFilesForTest(): void {
+  consumedLiveEditedFilesKeys.clear();
 }
 
 // 用户要求（edited-files.js:458 & conversation.css:1061-1087，LP-0004 按 6072e9be6 恢复）：
@@ -304,9 +324,10 @@ export interface EditedFilesSummaryCardProps {
 // - 每个文件行统一为 <details class="edited-files-row">，点击在卡片内按操作顺序展开此轮修改记录（用户要求 2026-12-22 移除展开详情顶部「此轮文件修改记录（按操作顺序）」标题），跨虚拟列表卸载保留展开状态并触发 onToggleOpen 锚定；
 // - 超过 3 个文件时折叠，底部渲染全宽按钮“再显示 N 个文件 / 收起”（select-none 满足 T-D6）；
 // - 文件阅读字号覆盖差异正文（var(--file-reading-font-size, 13px)），文件名与汇总列表继续使用原界面字号。
-export function EditedFilesSummaryCard({ files, incomplete = false, cardKey, onToggleOpen, className }: EditedFilesSummaryCardProps) {
+export function EditedFilesSummaryCard({ files, incomplete = false, cardKey, liveEntering = false, onToggleOpen, className }: EditedFilesSummaryCardProps) {
   const [expanded, setExpanded] = useState(files.length <= 3);
   const effectiveCardKey = buildEditedFilesCardKey(files, cardKey);
+  const [shouldAnimateEnter] = useState(() => consumeLiveEditedFilesCardEntrance(effectiveCardKey, liveEntering));
   const [openState, setOpenState] = useState<{ readonly cardKey: string; readonly keys: ReadonlySet<string> }>(() => ({
     cardKey: effectiveCardKey,
     keys: readPersistedEditedFilesOpenKeys(effectiveCardKey),
@@ -336,10 +357,12 @@ export function EditedFilesSummaryCard({ files, incomplete = false, cardKey, onT
     <section
       data-role="edited-files-summary-card"
       data-expanded={String(isExpanded)}
+      data-live-entering={shouldAnimateEnter ? "true" : undefined}
       aria-label="已编辑文件汇总"
       // 按 v0.1.3 基线还原（UIP-0152 / style.css:2539-2564）：卡片与列表容器恢复 display: block 块级布局，标题行保留 font-semibold（600）与底边距 20px（手机 16px），行间无分隔线，行内边距 7px 14px（手机 12px）。
       className={cn(
         "edited-files-card mb-5 max-[760px]:mb-4 block w-full min-w-0 overflow-hidden rounded-[12px] border border-line bg-side text-[1rem] text-fg",
+        shouldAnimateEnter && "is-live-entering",
         className,
       )}
     >

@@ -423,6 +423,8 @@ export interface WorkspaceAppProps {
   readonly conversationIsWsl?: boolean;
   /** 是否处于新建会话态（新建态不渲染旧会话品牌图标，仅展示环境说明） */
   readonly creatingConversation?: boolean;
+  /** 新建会话发送已受理刚切入时的会话 ID（驱动顶栏图标、过渡标题与路径 260ms 纯原地透明度淡入） */
+  readonly handoverEnteringThreadId?: string | null;
   /** 顶栏网络延迟探测指示器状态（#connection-state） */
   readonly connectionIndicator?: WorkspaceConnectionIndicatorState;
   /** 顶栏 Open in 拆分按钮组状态（位于会话菜单左侧，仅本机桌面非只读且外部占用不隐藏） */
@@ -683,6 +685,7 @@ export function WorkspaceApp({
   conversationBackend,
   conversationIsWsl = false,
   creatingConversation = false,
+  handoverEnteringThreadId = null,
   connectionIndicator,
   openIn,
   sessionTools,
@@ -1457,7 +1460,11 @@ export function WorkspaceApp({
                     用户要求（UI-001）：去除会话标题区状态图标（原 #thread-state 圆圈感叹号）；
                     用户要求已选会话顶部显示对应品牌；图标独立于标题文字，新建/欢迎页不残留旧品牌；
                     用户要求新建会话顶部说明按所选实例的本机/WSL 环境动态切换。 */}
-                <div data-tauri-drag-region={macDragRegion} className="thread-heading flex min-w-0 flex-1 flex-col justify-center gap-[5px]">
+                <div
+                  data-handover-enter={!creatingConversation && handoverEnteringThreadId ? "true" : undefined}
+                  data-tauri-drag-region={macDragRegion}
+                  className="thread-heading flex min-w-0 flex-1 flex-col justify-center gap-[5px]"
+                >
                   <div data-tauri-drag-region={macDragRegion} className="flex min-w-0 items-center gap-[3px]">
                     {!creatingConversation && conversationBackend ? (
                       // 对齐 6072e9be6 conversation.css:421-422：标题栏品牌图标按 1em 与标题字号联动（PC 14px / Mobile 12px，随 --font-size 缩放）。

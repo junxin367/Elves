@@ -189,11 +189,14 @@ export function renderSpecialRoleRow(props: MessageRowProps): ReactNode | null {
     );
   }
   if ((item.role === "edited_files" || item.kind === "editedFilesSummary") && (item.editedFiles?.length ?? 0) > 0) {
+    const cardIdentity = pane.threadId ? `${pane.threadId}:${item.id}` : item.id;
     return (
       <div className="w-full">
         <EditedFilesSummaryCard
+          cardKey={cardIdentity}
           files={item.editedFiles!}
           incomplete={item.editedFilesIncomplete === true}
+          liveEntering={item.editedFilesLiveEnter === true}
           onOpenDiff={props.onOpenDiff}
           onToggleOpen={props.onToggleActivity}
         />
@@ -412,6 +415,8 @@ export function MessageRowContentLayers({
       {hasMediaLayer ? (
         <MessageMediaStrip
           media={item.media!}
+          threadId={props.pane.threadId}
+          clientMessageId={item.clientUserMessageId ?? item.clientId ?? null}
           onOpenImage={props.onOpenMediaImage}
           onOpenVideo={props.onOpenMediaVideo}
           retryOwnerKey={props.retryOwnerKey}
@@ -497,7 +502,13 @@ export function MessageRowContentLayers({
 
       {item.editedFiles && item.editedFiles.length > 0 ? (
         <div className="mt-1 w-full">
-          <EditedFilesSummaryCard files={item.editedFiles} incomplete={item.editedFilesIncomplete === true} onOpenDiff={props.onOpenDiff} />
+          <EditedFilesSummaryCard
+            cardKey={pane.threadId ? `${pane.threadId}:${item.id}:edited` : `${item.id}:edited`}
+            files={item.editedFiles}
+            incomplete={item.editedFilesIncomplete === true}
+            liveEntering={item.editedFilesLiveEnter === true}
+            onOpenDiff={props.onOpenDiff}
+          />
         </div>
       ) : null}
     </>

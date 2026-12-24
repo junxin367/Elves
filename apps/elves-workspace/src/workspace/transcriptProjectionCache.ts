@@ -18,6 +18,7 @@ export interface CachedTranscriptProjectionInput {
 interface ProjectionCacheEntry {
   readonly authEpoch: number;
   readonly turns: readonly ThreadTurnRecord[] | undefined;
+  readonly createdHandoverTurn: ProjectTurnsOptions["createdHandoverTurn"];
   readonly sessionPlan: ProjectTurnsOptions["sessionPlan"];
   readonly knownTurnIds: ProjectTurnsOptions["knownTurnIds"];
   readonly models: ProjectTurnsOptions["models"];
@@ -69,6 +70,8 @@ function buildProjectionScalarSignature(opts: ProjectTurnsOptions): string {
     opts.cwd ?? "",
     opts.threadId ?? "",
     opts.threadRunning === true ? "1" : "0",
+    opts.awaitingAcceptedTurnStart === true ? "1" : "0",
+    opts.awaitingAcceptedTurnStartedAtMs ?? "",
     opts.passiveActiveTurnId ?? "",
     opts.passiveStartedAtMs ?? "",
     opts.hasOlder === true ? "1" : "0",
@@ -141,6 +144,7 @@ function tryProjectIncrementalTail(
 ): ExtendedTranscriptItem[] | null {
   if (!turns || !prev.turns || turns.length < 2 || turns.length !== prev.turns.length) return null;
   if (scopedConfirmed.length > 0 || prev.scopedConfirmed.length > 0) return null;
+  if (scopedOptions.createdHandoverTurn || prev.createdHandoverTurn) return null;
   if (scopedOptions.backend === "claude" && (scopedOptions.sessionPlan || prev.sessionPlan)) return null;
   if (prev.scalarSignature !== scalarSignature) return null;
   if (!Object.is(prev.models, scopedOptions.models) || !Object.is(prev.forkThreadRef, scopedOptions.forkGate?.thread ?? null)) {
@@ -212,6 +216,7 @@ export function createTranscriptProjectionCache(capacity = DEFAULT_TRANSCRIPT_PR
       if (hit && hit.authEpoch === input.authEpoch) {
         const baseMatched =
           Object.is(hit.turns, input.turns) &&
+          Object.is(hit.createdHandoverTurn, scopedOptions.createdHandoverTurn) &&
           Object.is(hit.sessionPlan, scopedOptions.sessionPlan) &&
           Object.is(hit.knownTurnIds, scopedOptions.knownTurnIds) &&
           Object.is(hit.models, scopedOptions.models) &&
@@ -249,6 +254,7 @@ export function createTranscriptProjectionCache(capacity = DEFAULT_TRANSCRIPT_PR
       const nextEntry: ProjectionCacheEntry = {
         authEpoch: input.authEpoch,
         turns: input.turns,
+        createdHandoverTurn: scopedOptions.createdHandoverTurn,
         sessionPlan: scopedOptions.sessionPlan,
         knownTurnIds: scopedOptions.knownTurnIds,
         models: scopedOptions.models,

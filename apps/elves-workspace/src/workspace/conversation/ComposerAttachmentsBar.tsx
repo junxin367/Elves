@@ -13,6 +13,7 @@ import {
   resolveAttachmentThumbnailCandidates,
   resolveStagedVideoPosterCandidates,
 } from "./localInputsBridge";
+import { rememberDecodedAttachmentPreview } from "./sentMediaPreviewCache";
 
 export interface ComposerAttachmentsBarProps {
   readonly attachments: readonly ComposerAttachmentRef[];
@@ -306,6 +307,11 @@ function ImageAttachmentTile({
           alt={att.name}
           crossOrigin={thumbSpec.crossOrigin ? "anonymous" : undefined}
           data-remote-media={thumbSpec.crossOrigin ? thumbSpec.originalSource : undefined}
+          onLoad={event => {
+            if (event.currentTarget.naturalWidth > 0) {
+              rememberDecodedAttachmentPreview(originalSrc, activeSrc);
+            }
+          }}
           onError={() => {
             if (!thumbSpec.legacyDesktop && candidateIdx + 1 < thumbSpec.candidates.length) {
               setCandidateIdx(prev => prev + 1);

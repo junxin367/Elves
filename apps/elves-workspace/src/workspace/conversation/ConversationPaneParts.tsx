@@ -168,6 +168,20 @@ export function useMessageBubbleBindings(rowProps: MessageRowProps, isUser: bool
   };
 }
 
+const MAX_CONSUMED_FRESH_USER_MESSAGE_KEYS = 256;
+const consumedFreshUserMessageKeys = new Set<string>();
+
+function consumeFreshUserMessageEntrance(key: string, eligible: boolean): boolean {
+  if (!eligible || !key) return false;
+  if (consumedFreshUserMessageKeys.has(key)) return false;
+  if (consumedFreshUserMessageKeys.size >= MAX_CONSUMED_FRESH_USER_MESSAGE_KEYS) {
+    const oldest = consumedFreshUserMessageKeys.values().next().value;
+    if (oldest !== undefined) consumedFreshUserMessageKeys.delete(oldest);
+  }
+  consumedFreshUserMessageKeys.add(key);
+  return true;
+}
+
 // 按 6072e9be6 恢复（LP-0632）：旧位置 assets/harness/features/messages/question-reply.js:84-103 & items.js:162-167；
 // 补齐 Claude/Antigravity 已回答提问独立用户气泡类名、aria-label 无障碍名称与 data-item-id 锚点。
 export function MessageRowShell({
@@ -208,6 +222,8 @@ export function MessageRowShell({
     messageMenuItems,
   });
   const extItem = item as ExtendedTranscriptItem;
+  const freshMessageIdentity = isUser ? `${pane.threadId ?? ""}:${item.clientUserMessageId || item.clientId || item.id}` : "";
+  const [shouldAnimateFreshUser] = useState(() => consumeFreshUserMessageEntrance(freshMessageIdentity, isUser && extItem.freshAcceptedEnter === true));
   const questionReplyMarkerClass =
     isUser && extItem.questionReplySource === "antigravity"
       ? "antigravity-question-reply"
@@ -232,6 +248,7 @@ export function MessageRowShell({
         data-turn-id={item.turnId ?? undefined}
         data-message-role={item.role}
         data-pending-steering={isPendingSteering ? "true" : undefined}
+        data-fresh-enter={shouldAnimateFreshUser ? "true" : undefined}
         data-highlighted={isHighlighted ? "true" : "false"}
         aria-label={questionReplyAriaLabel}
         onContextMenu={handleArticleContextMenu}
@@ -239,6 +256,7 @@ export function MessageRowShell({
         className={cn(
           "message group/msg flex w-full min-w-0 flex-col",
           isUser ? "user-message items-end gap-2" : "agent-message items-start gap-0",
+          shouldAnimateFreshUser && "user-message-fresh-enter",
           questionReplyMarkerClass,
         )}
       >

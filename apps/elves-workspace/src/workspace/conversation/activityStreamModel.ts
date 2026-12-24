@@ -352,11 +352,11 @@ export function formatFileChangeBasenames(step: ActivityStepItem): string {
     .join("、");
 }
 
-/** 计算外层 `<details class="activity-group">` 的总览摘要文案（对齐 6072e9be6:activity-state.js:114，无计时统一显示“活动”）。 */
+/** 计算外层 `<details class="activity-group">` 的总览摘要文案（去掉「活动」过渡字样，无具体进行中步骤时统一按「已处理 1秒 / 用时 1秒」起步）。 */
 export function summarizeOuterActivityLabel(steps: readonly ActivityStepItem[], running: boolean): string {
   if (running) {
     const activeStep = [...steps].reverse().find(step => isStepInProgress(step.status));
-    if (!activeStep) return "活动";
+    if (!activeStep) return "已处理 1秒";
     const kind = normalizeActivityStepKind(activeStep.kind);
     if (kind === "reasoning") return "正在思考";
     if (kind === "command") return "正在运行命令";
@@ -366,7 +366,7 @@ export function summarizeOuterActivityLabel(steps: readonly ActivityStepItem[], 
     if (kind === "skill") return "正在使用技能";
     return "正在调用工具";
   }
-  return "活动";
+  return "用时 1秒";
 }
 
 /** 将过程步骤列表归约为折叠摘要行展示模型（含运行态当前步骤、空窗思考兜底与结束态汇总）。 */

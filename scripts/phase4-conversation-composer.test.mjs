@@ -4310,6 +4310,141 @@ test("[LP-0328] user-message-nav 书签跨授权隔离：WorkspaceRootApp 透传
   assert.match(rootSrc, /navOwnerScope\s*:\s*authState\.authScope/, "LP-0328：WorkspaceRootApp 必须透传 navOwnerScope={authState.authScope}");
 });
 
+test("新建非目标会话：携带 clientUserMessageId 并在确认后写入防消失池消除空窗，原生到达 1:1 去重且目标创建严禁混入", async () => {
+  const { createComposerController } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/composerController.ts");
+  const { createReceiptStore, createThreadLiveStore, reconcileConfirmedMessages, useSessionStore } = await importWorkspaceModule(
+    "apps/elves-workspace/src/stores/index.ts",
+  );
+  const liveStore = createThreadLiveStore();
+  const receiptStore = createReceiptStore();
+  useSessionStore.setState({ connected: true, readOnly: false, deviceId: "dev-create", selectedThreadId: null });
+
+  const calls = [];
+  let resolveDirectCreate = null;
+  let seq = 0;
+  const composer = createComposerController({
+    threadLiveStore: liveStore,
+    receiptStore,
+    onApplyGoalComposerReceipt: async () => {},
+    transport: {
+      getAuthScope: () => "scope-create",
+      getAuthEpoch: () => receiptStore.getState().authEpoch,
+      isReadOnly: () => false,
+      randomId: () => `cid-create-${++seq}`,
+      requestJson: (apiPath, body, opts) => {
+        calls.push({ apiPath, body, idempotencyKey: opts?.idempotencyKey });
+        if (apiPath === "/api/action/create" && body?.prompt === "新建首条消息") {
+          return new Promise(resolve => {
+            resolveDirectCreate = resolve;
+          });
+        }
+        if (apiPath === "/api/action/create" && body?.goalMode === true) {
+          return Promise.resolve({ requestId: opts?.idempotencyKey || "g-1", state: "completed", result: { ok: true, threadId: "goal-created-1" } });
+        }
+        if (apiPath === "/api/action/create" && body?.prompt === "慢创建首条消息") {
+          return Promise.resolve({ requestId: opts?.idempotencyKey || "slow-1", state: "pending", result: { message: "等待创建" } });
+        }
+        if (apiPath === "/api/read/receipt") {
+          return Promise.resolve({
+            requestId: body?.requestId,
+            state: "completed",
+            result: { ok: true, threadId: "codex-created-slow", turnId: "turn-slow-1" },
+          });
+        }
+        return Promise.resolve({ ok: true });
+      },
+    },
+  });
+
+  // 1) 普通新建：响应前不提前插正文，确认后录入 confirmedMessages 撑住 turn/started 空 items 窗口，原生到达 1:1 接替
+  const directPromise = composer.submitMessage({
+    ownerKey: "main",
+    creating: true,
+    projectId: "proj-1",
+    backend: "codex",
+    instanceId: "codex:local",
+    draft: { ...viewProjectors.EMPTY_COMPOSER_DRAFT, text: "新建首条消息" },
+  });
+  await Promise.resolve();
+  assert.equal(calls.length, 1);
+  const directCid = calls[0].body.clientUserMessageId;
+  assert.equal(typeof directCid, "string");
+  assert.ok(directCid.length > 0, "非目标 create 请求体必须携带 clientUserMessageId");
+  assert.equal(receiptStore.getState().owners.main?.confirmedMessages?.length ?? 0, 0, "服务端确认前严禁提前写入正文");
+
+  resolveDirectCreate({
+    requestId: calls[0].idempotencyKey,
+    state: "completed",
+    result: { ok: true, threadId: "codex-created-1", turnId: "turn-c1", clientUserMessageId: directCid },
+  });
+  const directOut = await directPromise;
+  assert.equal(directOut.status, "completed");
+
+  const confirmedAfterCreate = receiptStore.getState().owners.main?.confirmedMessages ?? [];
+  assert.equal(confirmedAfterCreate.length, 1);
+  assert.equal(confirmedAfterCreate[0].threadId, "codex-created-1");
+  assert.equal(confirmedAfterCreate[0].clientMessageId, directCid);
+
+  const beforeItemStarted = reconcileConfirmedMessages(confirmedAfterCreate, [{ id: "turn-c1", status: "inProgress", items: [] }], {
+    threadId: "codex-created-1",
+  });
+  const earlyUsers = beforeItemStarted.turns.flatMap(turn => (turn.items || []).filter(item => item.type === "userMessage"));
+  assert.equal(earlyUsers.length, 1, "turn/started 尚无 items 时由已确认首条消息兜底非空正文");
+
+  const afterItemStarted = reconcileConfirmedMessages(
+    confirmedAfterCreate,
+    [
+      {
+        id: "turn-c1",
+        status: "inProgress",
+        items: [{ id: "u-native-1", type: "userMessage", clientId: directCid, content: [{ type: "text", text: "新建首条消息" }] }],
+      },
+    ],
+    { threadId: "codex-created-1" },
+  );
+  const dedupedUsers = afterItemStarted.turns.flatMap(turn => (turn.items || []).filter(item => item.type === "userMessage"));
+  assert.equal(dedupedUsers.length, 1, "原生 userMessage 到达后按 clientId 1:1 接替不重复");
+  assert.equal(dedupedUsers[0].id, "u-native-1");
+
+  // 2) 目标模式新建：遵循服务端 goal 字段白名单，不得携带 clientUserMessageId 也不写入普通 confirmedMessages
+  const goalOut = await composer.submitMessage({
+    ownerKey: "main",
+    creating: true,
+    projectId: "proj-1",
+    backend: "codex",
+    instanceId: "codex:local",
+    goalSupported: true,
+    draft: { ...viewProjectors.EMPTY_COMPOSER_DRAFT, text: "目标任务", goalMode: true },
+  });
+  assert.equal(goalOut.status, "completed");
+  const goalCall = calls.find(entry => entry.body?.goalMode === true);
+  assert.equal(Object.hasOwn(goalCall.body, "clientUserMessageId"), false, "目标模式 create 不得携带 clientUserMessageId");
+  assert.equal(
+    (receiptStore.getState().owners.main?.confirmedMessages ?? []).some(rec => rec.threadId === "goal-created-1"),
+    false,
+    "目标模式 create 不得写入普通首条消息防消失池",
+  );
+
+  // 3) 202 pending 慢创建轮询结案后同样录入已确认首条消息
+  const slowOut = await composer.submitMessage({
+    ownerKey: "main",
+    creating: true,
+    projectId: "proj-1",
+    backend: "codex",
+    instanceId: "codex:local",
+    draft: { ...viewProjectors.EMPTY_COMPOSER_DRAFT, text: "慢创建首条消息" },
+  });
+  assert.equal(slowOut.status, "pending");
+  const polled = await composer.pollPendingReceipt("main", slowOut.receiptId);
+  assert.equal(polled.state, "completed");
+  assert.equal(
+    (receiptStore.getState().owners.main?.confirmedMessages ?? []).some(rec => rec.threadId === "codex-created-slow" && rec.text === "慢创建首条消息"),
+    true,
+    "202 慢创建轮询完成后须同样写入已确认首条消息",
+  );
+  composer.dispose();
+});
+
 test("[LP-0452] 异步问答宿主接线：ConversationDockStage 透传查回执/解锁/backendOnline，WorkspaceRootApp 绑定 controller", async () => {
   const React = (await import("react")).default;
   const { renderToStaticMarkup } = await import("react-dom/server");

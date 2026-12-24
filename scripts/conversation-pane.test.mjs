@@ -511,6 +511,113 @@ test("活动分组 840ms 最小停留、320ms 思考空窗防闪与 format.js �
   const flushed = activityModel.flushPendingActivityTransition(r2.nextState, 1840, false);
   assert.equal(flushed.action, "commit-crossfade");
   assert.equal(flushed.nextState.committed?.text, p2.text);
+
+  // 全链路去除外层「活动」兜底：运行态与完成态首帧统一从 1秒 起步
+  assert.equal(activityModel.summarizeOuterActivityLabel({ running: true, durationText: "" }), "已处理 1秒");
+  assert.equal(activityModel.summarizeOuterActivityLabel({ running: true }), "已处理 1秒");
+  assert.equal(activityModel.summarizeOuterActivityLabel({ running: false, durationText: "" }), "用时 1秒");
+});
+
+test("新建/跟进受理首帧直出两层恒高思考组、已发图片本地预览直显桥接与 P7 实时完成文件卡标记", async () => {
+  const mediaPreviewCache = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/sentMediaPreviewCache.ts");
+  mediaPreviewCache.clearSentMediaPreviewCacheForTest();
+  viewProjectors.clearObservedLiveTurnsForTest();
+
+  // 1) 已发图片本地预览桥接：按 (threadId, clientMessageId, index) 精确命中，绑定正式 threadId 后无缝续接
+  const samplePngDataUri = "data:image/png;base64,iVBORw0KGgo=";
+  const sampleJpegDataUri = "data:image/jpeg;base64,/9j/4AAQ";
+  mediaPreviewCache.registerSubmittedMediaPreviews({
+    clientMessageIds: ["cid-media-1"],
+    previewUrls: [samplePngDataUri, sampleJpegDataUri],
+  });
+  mediaPreviewCache.bindSubmittedMediaPreviewThread(["cid-media-1"], "thread-media-1");
+  assert.equal(mediaPreviewCache.lookupSentMediaPreview({ threadId: "thread-media-1", clientMessageId: "cid-media-1", imageIndex: 0 }), samplePngDataUri);
+  assert.equal(mediaPreviewCache.lookupSentMediaPreview({ threadId: "thread-media-1", clientMessageId: "cid-media-1", imageIndex: 1 }), sampleJpegDataUri);
+
+  // 2) S2 新建会话交接种子轮次：首帧同时产出用户气泡（含本地图片缩略图与 freshAcceptedEnter）和两层 running 思考活动组
+  const s2Projected = viewProjectors.projectTurnsToTranscript([], {
+    threadId: "thread-new-s2",
+    backend: "antigravity",
+    threadRunning: true,
+    awaitingAcceptedTurnStart: true,
+    awaitingAcceptedTurnStartedAtMs: 10_000,
+    nowMs: 10_400,
+    createdHandoverTurn: {
+      id: "seed-created-turn:thread-new-s2",
+      status: "inProgress",
+      turnStartedAtMs: 10_000,
+      createdHandoverSeed: true,
+      items: [
+        {
+          id: "seed-user:thread-new-s2",
+          type: "userMessage",
+          remoteConfirmedInput: true,
+          content: [
+            { type: "text", text: "检查这张截图" },
+            { type: "image", url: samplePngDataUri, name: "screen.png" },
+          ],
+        },
+      ],
+    },
+  });
+  assert.equal(s2Projected.length, 2, "S2 首帧必须直接投影用户消息与两层思考活动组，跳过空列表加载占位");
+  assert.equal(s2Projected[0].role, "user");
+  assert.equal(s2Projected[0].freshAcceptedEnter, true);
+  assert.equal(s2Projected[0].media?.length, 1, "S2 首帧虚拟用户消息必须保留可直显图片缩略图防 S3 撑高");
+  assert.equal(s2Projected[1].role, "activity");
+  assert.equal(s2Projected[1].activityRunning, true);
+  assert.equal(s2Projected[1].activityShowSummary, true);
+  assert.equal(s2Projected[1].activityStartedAtMs, 10_000);
+
+  // 3) P7 已编辑文件汇总卡：冷加载历史完成轮次不标记 editedFilesLiveEnter，仅曾观测到实时运行的轮次完成后标记单次淡入
+  const coldSettledTurn = {
+    id: "turn-cold-1",
+    status: "completed",
+    items: [
+      { id: "u-cold", type: "userMessage", content: [{ type: "text", text: "修改文件" }] },
+      { id: "fc-cold", type: "fileChange", status: "completed", changes: [{ path: "src/a.ts", kind: "update", diff: "@@ -1 +1 @@\n-a\n+b" }] },
+      { id: "a-cold", type: "agentMessage", status: "completed", text: "已修改。" },
+    ],
+  };
+  const coldItems = viewProjectors.projectTurnsToTranscript([coldSettledTurn], {
+    threadId: "thread-hist-1",
+    backend: "codex",
+    threadRunning: false,
+  });
+  const coldEditedCard = coldItems.find(it => it.role === "edited_files");
+  assert.ok(coldEditedCard);
+  assert.equal(coldEditedCard.editedFilesLiveEnter, undefined, "历史完成会话打开时不得触发实时终态文件卡淡入动画");
+
+  viewProjectors.projectTurnsToTranscript(
+    [
+      {
+        id: "turn-live-1",
+        status: "inProgress",
+        items: [
+          { id: "u-live", type: "userMessage", content: [{ type: "text", text: "修改文件" }] },
+          { id: "fc-live", type: "fileChange", status: "completed", changes: [{ path: "src/b.ts", kind: "update", diff: "@@ -1 +1 @@\n-x\n+y" }] },
+        ],
+      },
+    ],
+    { threadId: "thread-live-1", backend: "codex", threadRunning: true },
+  );
+  const liveSettledItems = viewProjectors.projectTurnsToTranscript(
+    [
+      {
+        id: "turn-live-1",
+        status: "completed",
+        items: [
+          { id: "u-live", type: "userMessage", content: [{ type: "text", text: "修改文件" }] },
+          { id: "fc-live", type: "fileChange", status: "completed", changes: [{ path: "src/b.ts", kind: "update", diff: "@@ -1 +1 @@\n-x\n+y" }] },
+          { id: "a-live", type: "agentMessage", status: "completed", text: "已完成修改。" },
+        ],
+      },
+    ],
+    { threadId: "thread-live-1", backend: "codex", threadRunning: false },
+  );
+  const liveEditedCard = liveSettledItems.find(it => it.role === "edited_files");
+  assert.ok(liveEditedCard);
+  assert.equal(liveEditedCard.editedFilesLiveEnter, true, "实时运行完成收敛时应标记单次纯透明度淡入");
 });
 
 /* ==================== 7. 双级语义错误、压缩恢复横幅与 UI-004 中文思考深度 ==================== */

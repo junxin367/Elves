@@ -16,6 +16,8 @@ import {
 export interface SidebarRecentViewProps {
   readonly view: PreparedRecentSidebarView;
   readonly selectedThreadId: string | null;
+  /** 新建会话发送已受理刚插入侧栏时的会话 ID（驱动行纯原地 240ms 透明度淡入，零位移） */
+  readonly enteringThreadId?: string | null;
   readonly collapsedSectionIds: ReadonlySet<string>;
   readonly searchActive: boolean;
   readonly showPinned: boolean;
@@ -117,6 +119,7 @@ function RecentSectionHeader({ sectionKey, label, expanded, actions, onToggle }:
 export function SidebarRecentView({
   view,
   selectedThreadId,
+  enteringThreadId = null,
   collapsedSectionIds,
   searchActive,
   showPinned,
@@ -219,6 +222,7 @@ export function SidebarRecentView({
           "thread-row thread-row-recent elves-focus-ring group/thread my-[1px] flex min-h-[48px] w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--radius-control,8px)] py-[6px] pl-2 pr-0 text-left text-[length:var(--control-font-size-md,13px)] leading-normal text-fg select-none [-webkit-user-select:none]",
           "[@media(hover:hover)_and_(pointer:fine)]:hover:bg-[var(--sidebar-row-highlight,var(--hover))]",
           (isSelected || isMenuOpen) && "bg-[var(--sidebar-row-highlight,var(--hover))]",
+          enteringThreadId === thread.id && "thread-row-handover-enter",
           badges.isDeletionLocked && "opacity-60",
         )}
       >

@@ -292,13 +292,16 @@ export function deriveMediaFileName(source: string | undefined): string | undefi
 function projectUserMedia(raw: ThreadTurnItem): TranscriptMediaAsset[] {
   const rec = raw as Record<string, unknown>;
   const media: TranscriptMediaAsset[] = [];
+  const coveredUrls = new Set<string>();
   const remoteImages = Array.isArray(rec.remoteImages) ? rec.remoteImages : Array.isArray(rec.images) ? rec.images : [];
   for (let i = 0; i < remoteImages.length; i++) {
     const img = remoteImages[i] as Record<string, unknown> | null;
     if (!img || typeof img !== "object") continue;
     const url = readNonEmptyString(img.url) ?? readNonEmptyString(img.dataUrl) ?? readNonEmptyString(img.src);
     if (!url) continue;
+    coveredUrls.add(url);
     const source = readNonEmptyString(img.source) ?? readNonEmptyString(img.localPath) ?? readNonEmptyString(img.path);
+    if (source) coveredUrls.add(source);
     const derivedName = deriveMediaFileName(source);
     const explicitName = readNonEmptyString(img.name);
     media.push({
@@ -310,6 +313,28 @@ function projectUserMedia(raw: ThreadTurnItem): TranscriptMediaAsset[] {
       source,
       name: explicitName ?? derivedName,
     });
+  }
+  if (Array.isArray(raw.content)) {
+    for (let i = 0; i < raw.content.length; i++) {
+      const part = raw.content[i];
+      if (!part || typeof part !== "object") continue;
+      const contentRec = part as Record<string, unknown>;
+      if (contentRec.type !== "image" && contentRec.type !== "localImage") continue;
+      const url = readNonEmptyString(contentRec.url) ?? readNonEmptyString(contentRec.path);
+      if (!url || coveredUrls.has(url) || !DIRECT_PREVIEWABLE_IMAGE_URL_RE.test(url)) continue;
+      coveredUrls.add(url);
+      const explicitName = readNonEmptyString(contentRec.name);
+      const derivedName = deriveMediaFileName(url);
+      media.push({
+        id: `${raw.id}-content-img-${i}`,
+        kind: "image",
+        url,
+        alt: explicitName ?? derivedName ?? "图片附件",
+        mime: readNonEmptyString(contentRec.mime),
+        source: url,
+        name: explicitName ?? derivedName,
+      });
+    }
   }
   const remoteVideos = Array.isArray(rec.remoteVideos) ? rec.remoteVideos : [];
   for (let i = 0; i < remoteVideos.length; i++) {
@@ -2195,6 +2220,39 @@ export interface ProjectTurnsOptions {
   readonly knownTurnIds?: readonly string[] | null;
   readonly hasOlder?: boolean;
   readonly explicitRemovalIds?: readonly string[];
+  /** 新建会话或跟进直发已受理、等待首个原生 inProgress 轮次回包期间启用尾部虚拟轮次两层恒高思考态（S2 / S11）。 */
+  readonly awaitingAcceptedTurnStart?: boolean;
+  readonly awaitingAcceptedTurnStartedAtMs?: number | null;
+  /** 新建会话交接种子轮次（兜底 goalMode 创建或 confirmedMessages 尚未落位前的首帧用户气泡+思考态）。 */
+  readonly createdHandoverTurn?: ThreadTurnRecord | null;
+}
+
+const MAX_OBSERVED_LIVE_TURN_KEYS = 256;
+const observedLiveTurnKeys = new Set<string>();
+
+function buildObservedLiveTurnKey(threadId: string | null | undefined, turnId: string | null | undefined): string {
+  const tid = typeof threadId === "string" ? threadId.trim() : "";
+  const uid = typeof turnId === "string" ? turnId.trim() : "";
+  return tid && uid ? `${tid}:${uid}` : "";
+}
+
+function markObservedLiveTurn(threadId: string | null | undefined, turnId: string | null | undefined): void {
+  const key = buildObservedLiveTurnKey(threadId, turnId);
+  if (!key || observedLiveTurnKeys.has(key)) return;
+  if (observedLiveTurnKeys.size >= MAX_OBSERVED_LIVE_TURN_KEYS) {
+    const oldest = observedLiveTurnKeys.values().next().value;
+    if (oldest !== undefined) observedLiveTurnKeys.delete(oldest);
+  }
+  observedLiveTurnKeys.add(key);
+}
+
+function wasTurnObservedLive(threadId: string | null | undefined, turnId: string | null | undefined): boolean {
+  const key = buildObservedLiveTurnKey(threadId, turnId);
+  return Boolean(key && observedLiveTurnKeys.has(key));
+}
+
+export function clearObservedLiveTurnsForTest(): void {
+  observedLiveTurnKeys.clear();
 }
 
 /** 归一化三端计划步骤：兼容 Codex / Claude / Antigravity 全部 5 种状态与字段别名。 */
@@ -2287,7 +2345,9 @@ function resolveTurnActivityTiming(
   timelineItems: readonly ThreadTurnItem[],
   turnRunning: boolean,
   options: {
+    readonly passiveRunning?: boolean;
     readonly passiveStartedAtMs: number | null;
+    readonly fallbackStartedAtMs?: number | null;
     readonly nowMs: number;
     readonly nativeDialog?: { readonly kind?: string; readonly state?: string } | null;
   },
@@ -2308,10 +2368,12 @@ function resolveTurnActivityTiming(
       break;
     }
   }
-  const passiveRunning = turnRunning && turnStatus !== "inProgress";
+  const passiveRunning = options.passiveRunning === true;
   const started = passiveRunning
     ? resolveActivityTimestampMs(options.passiveStartedAtMs, true)
-    : (resolveActivityTimestampMs(turn.turnStartedAtMs, true) ?? resolveActivityTimestampMs(turnRec.startedAt));
+    : (resolveActivityTimestampMs(turn.turnStartedAtMs, true) ??
+      resolveActivityTimestampMs(turnRec.startedAt) ??
+      (turnRunning ? resolveActivityTimestampMs(options.fallbackStartedAtMs, true) : null));
   const live = turnRunning && !finalAnswer;
   let durationMs: number | null = null;
   if (live || turnStatus !== "interrupted") {
@@ -3211,13 +3273,16 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
           hasOlder: options?.hasOlder,
           explicitRemovalIds: options?.explicitRemovalIds,
         }).turns
-      : rawTurnList;
+      : rawTurnList.length === 0 && options?.createdHandoverTurn
+        ? [options.createdHandoverTurn]
+        : rawTurnList;
   const isClaudeSession = options?.backend === "claude";
   const nowMs = options?.nowMs ?? Date.now();
   // 仅 Claude 维护会话级最新清单，挂在最后一个真实轮次尾部；旧轮次 plan 保留在数据中不重复渲染。
   // 用户要求（2026-12-23 / 2026-12-24）：引导受理后追加的虚拟确认轮次（remote-confirmed-turn:*）与纯上下文压缩独立合成轮次均不顶替真实轮次，
   // 保持上一真实轮次的 running / 重试门禁 / Claude sessionPlan 归属稳定。
-  let lastRealTurnIndex = turnList.length - 1;
+  let lastRealTurnIndex = -1;
+  let hasRealInProgressTurn = false;
   for (let i = turnList.length - 1; i >= 0; i -= 1) {
     const candidate = turnList[i];
     if (
@@ -3226,10 +3291,13 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
       !isVirtualSentTurn(candidate) &&
       !isStandaloneCompactionTurn(candidate, options?.transcriptEvents)
     ) {
-      lastRealTurnIndex = i;
-      break;
+      if (lastRealTurnIndex < 0) lastRealTurnIndex = i;
+      if (readTurnStatusString(candidate.status) === "inProgress") {
+        hasRealInProgressTurn = true;
+      }
     }
   }
+  if (lastRealTurnIndex < 0) lastRealTurnIndex = turnList.length - 1;
   const forkGateProvided = options?.forkGate !== undefined;
   const threadForkAllowedNow = forkGateProvided
     ? evaluateThreadForkGuard({
@@ -3273,7 +3341,17 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
     const isMainSubagentSurface =
       effectivePaneMode !== "subagent" && effectivePaneMode !== "side" && effectiveViewKind !== "subagent" && effectiveViewKind !== "side";
     const subagentsDisabled = isMainSubagentSurface && options?.subagentsEnabled === false;
-    const turnRunning = isLastRealTurn && (turnStatus === "inProgress" || passiveAgyRunning) && options?.threadRunning !== false;
+    const isTrailingAcceptedVirtualTurn =
+      options?.awaitingAcceptedTurnStart === true &&
+      !hasRealInProgressTurn &&
+      !isCompactionLocked &&
+      turnIndex === turnList.length - 1 &&
+      (isVirtualSentTurn(turn) || (turn as Record<string, unknown>).createdHandoverSeed === true);
+    const turnRunning =
+      ((isLastRealTurn && (turnStatus === "inProgress" || passiveAgyRunning)) || isTrailingAcceptedVirtualTurn) && options?.threadRunning !== false;
+    if (turnRunning && !isTrailingAcceptedVirtualTurn && options?.threadId && turn.id) {
+      markObservedLiveTurn(options.threadId, turn.id);
+    }
     // 用户要求（2026-12-07）：Antigravity 运行中引导采用双层状态模型、1:1 对齐 Antigravity App 外发版视觉：
     // 当前慢步骤未结束前，已接单的引导消息（pendingSteering: true）固定渲染在正文最底部，
     // 复用标准用户消息气泡（无文字徽章、无呼吸动画），并把进行中的“正在思考”指示器移至新气泡下方承接；
@@ -3287,7 +3365,9 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
     const turnCollapsible =
       timelineFinalIndex >= 0 && turnStatus !== "interrupted" && finalPhase !== "commentary" && (!turnRunning || finalPhase === "final_answer");
     const timing = resolveTurnActivityTiming(turn, timelineItems, turnRunning, {
+      passiveRunning: passiveAgyRunning,
       passiveStartedAtMs: passiveAgyRunning ? (options?.passiveStartedAtMs ?? null) : null,
+      fallbackStartedAtMs: isLastRealTurn || isTrailingAcceptedVirtualTurn ? (options?.awaitingAcceptedTurnStartedAtMs ?? null) : null,
       nowMs,
       nativeDialog: resolveOptionNativeDialog(options),
     });
@@ -3343,7 +3423,9 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
 
       if (raw.type === "userMessage") {
         flushActivity();
-        content.push({ kind: "item", item: projectUserMessageItem(raw, turn.id, false, options?.cwd, options?.backend) });
+        const projectedUser = projectUserMessageItem(raw, turn.id, false, options?.cwd, options?.backend);
+        const isFreshAccepted = isTrailingAcceptedVirtualTurn || raw.remoteConfirmedInput === true;
+        content.push({ kind: "item", item: isFreshAccepted ? { ...projectedUser, freshAcceptedEnter: true } : projectedUser });
         continue;
       }
       if (PROTOCOL_TRANSCRIPT_EVENT_TYPES.has(raw.type)) {
@@ -3522,6 +3604,7 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
           records: entry.records,
         };
       });
+      const editedFilesLiveEnter = Boolean(options?.threadId && wasTurnObservedLive(options.threadId, turn.id));
       items.push({
         id: `${turn.id}-edited-files`,
         role: "edited_files",
@@ -3530,6 +3613,7 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
         text: "",
         editedFiles,
         editedFilesIncomplete: turn.itemsComplete === false,
+        ...(editedFilesLiveEnter ? { editedFilesLiveEnter: true } : {}),
       });
     }
 

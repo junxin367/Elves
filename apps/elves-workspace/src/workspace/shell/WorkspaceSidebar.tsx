@@ -148,6 +148,8 @@ export interface WorkspaceSidebarProps {
   readonly instances?: readonly WorkspaceInstanceSummary[];
   /** 当前选中的会话 ID */
   readonly selectedThreadId?: string | null;
+  /** 新建会话发送已受理刚插入侧栏时的会话 ID（驱动最近与项目视图会话行纯原地 240ms 透明度淡入，零位移） */
+  readonly enteringThreadId?: string | null;
   /** 按 6072e9be6 恢复（LP-0049）：当前聚焦的主会话 ID（手机/整页进入侧边或子智能体时为所属主会话 ID；新建或离开会话页为 null） */
   readonly focusedThreadId?: string | null;
   /** 当前激活的项目 ID */
@@ -1326,6 +1328,7 @@ export function WorkspaceSidebar({
   pinnedThreads = [],
   instances = [],
   selectedThreadId = null,
+  enteringThreadId = null,
   focusedThreadId,
   activeProjectId = null,
   activeRoute = "sessions",
@@ -2658,7 +2661,11 @@ export function WorkspaceSidebar({
           data-sidebar-row-key={rowKey}
           data-deletion-locked={badges.isDeletionLocked ? "true" : undefined}
           {...buildRowContextMenuHandlers(rowKey, openMenuAt, () => prefetchThreadOpenInTargets(thread))}
-          className={cn("group/thread flex min-w-0 flex-1 items-center justify-between gap-2", badges.isDeletionLocked && "opacity-60")}
+          className={cn(
+            "group/thread flex min-w-0 flex-1 items-center justify-between gap-2",
+            enteringThreadId === thread.id && "thread-row-handover-enter",
+            badges.isDeletionLocked && "opacity-60",
+          )}
         >
           {/* 对齐旧基线 sidebar/list.js:1536,1620,1841 与 conversation.css:426：项目/置顶/最近会话行均为单行，始终显示品牌图标与状态/删除悬浮提示。 */}
           <div title={titleTooltip} className="flex min-w-0 flex-1 items-center gap-[3px]">
@@ -2691,6 +2698,7 @@ export function WorkspaceSidebar({
       buildRowContextMenuHandlers,
       contextMenuOpen,
       contextMenuTarget,
+      enteringThreadId,
       getThreadDeletion,
       openThreadContextMenu,
       prefetchThreadOpenInTargets,
@@ -2951,6 +2959,7 @@ export function WorkspaceSidebar({
                 <SidebarRecentView
                   view={displayedRecentView}
                   selectedThreadId={selectedThreadId}
+                  enteringThreadId={enteringThreadId}
                   collapsedSectionIds={collapsedSectionSet}
                   searchActive={isSearchActive}
                   showPinned={effectiveShowPinned}
