@@ -56,7 +56,8 @@ pub enum MenuIcon {
     AiDebug,
     Power,
     Update,
-    ExternalLink,
+    /// 用户要求（2026-12-24）：与「关于 Elves」弹窗底栏「项目地址」链接使用同款 GitHub 图标。
+    GitHub,
     Info,
 }
 
@@ -648,6 +649,85 @@ unsafe fn popup_state(hwnd: HWND) -> *mut PopupState {
     unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PopupState }
 }
 
+/// 共享 32bpp DIB 局部读写与回写辅助，避免 GDI 图标与圆角矩形重复管理临时 DC/位图，且不修改原 DC 的 brush/pen/bitmap。
+unsafe fn with_dib_region(
+    hdc: HDC,
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+    draw: impl FnOnce(&mut [u8]),
+) {
+    if width <= 0 || height <= 0 {
+        return;
+    }
+    unsafe {
+        let temp_dc = CreateCompatibleDC(hdc);
+        if temp_dc.is_null() {
+            return;
+        }
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = null_mut();
+        let bitmap = CreateDIBSection(temp_dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if !bitmap.is_null() && !bits.is_null() {
+            let old_bmp = SelectObject(temp_dc, bitmap);
+            BitBlt(temp_dc, 0, 0, width, height, hdc, left, top, SRCCOPY);
+            let byte_len = (width as usize) * (height as usize) * 4;
+            let pixels = std::slice::from_raw_parts_mut(bits as *mut u8, byte_len);
+            draw(pixels);
+            BitBlt(hdc, left, top, width, height, temp_dc, 0, 0, SRCCOPY);
+            SelectObject(temp_dc, old_bmp);
+        }
+        if !bitmap.is_null() {
+            DeleteObject(bitmap);
+        }
+        DeleteDC(temp_dc);
+    }
+}
+
+/// 按给定 BGRA 像素与前景色权重完成合成（调用方需保证权重和 <= 1.0）。
+fn composite_bgra(pixel: &mut [u8], layers: &[([u8; 3], f64)]) {
+    let mut fg_sum = [0.0_f64; 3];
+    let mut alpha_sum = 0.0_f64;
+    for &(rgb, weight) in layers {
+        if weight <= 0.0 {
+            continue;
+        }
+        fg_sum[0] += f64::from(rgb[2]) * weight;
+        fg_sum[1] += f64::from(rgb[1]) * weight;
+        fg_sum[2] += f64::from(rgb[0]) * weight;
+        alpha_sum += weight;
+    }
+    if alpha_sum <= 0.0 {
+        return;
+    }
+    let bg_weight = (1.0 - alpha_sum).max(0.0);
+    // DIB 32bpp 像素顺序为 BGRA。
+    pixel[0] = (f64::from(pixel[0]) * bg_weight + fg_sum[0])
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    pixel[1] = (f64::from(pixel[1]) * bg_weight + fg_sum[1])
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    pixel[2] = (f64::from(pixel[2]) * bg_weight + fg_sum[2])
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    pixel[3] = 255;
+}
+
+/// 使用 SDF 抗锯齿绘制圆角矩形（填充、1px 内描边或两者兼有）；
+/// 用户要求（2026-12-24）替换原 GDI `RoundRect` 消除圆角阶梯锯齿，且 1px 描边严格向内延伸不改变控件外框（DESIGN.md 第 42.2 条）。
 unsafe fn draw_round_rect(
     hdc: HDC,
     rect: &LayoutBox,
@@ -655,192 +735,465 @@ unsafe fn draw_round_rect(
     fill_rgb: Option<[u8; 3]>,
     border_rgb: Option<[u8; 3]>,
 ) {
+    if fill_rgb.is_none() && border_rgb.is_none() {
+        return;
+    }
+    let w = rect.right - rect.left;
+    let h = rect.bottom - rect.top;
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let hw = f64::from(w) / 2.0;
+    let hh = f64::from(h) / 2.0;
+    let cr = f64::from(radius).min(hw).min(hh).max(0.0);
+    let inner_hw = hw - cr;
+    let inner_hh = hh - cr;
     unsafe {
-        let owned_brush = fill_rgb.map(|rgb| CreateSolidBrush(color(rgb)));
-        let brush = owned_brush.unwrap_or_else(|| GetStockObject(HOLLOW_BRUSH));
-        let pen = match border_rgb {
-            Some(rgb) => CreatePen(PS_SOLID, 1, color(rgb)),
-            None => CreatePen(PS_NULL, 0, 0),
-        };
-        if !brush.is_null() && !pen.is_null() {
-            let old_brush = SelectObject(hdc, brush);
-            let old_pen = SelectObject(hdc, pen);
-            let d = (radius * 2).max(2);
-            RoundRect(hdc, rect.left, rect.top, rect.right, rect.bottom, d, d);
-            SelectObject(hdc, old_pen);
-            SelectObject(hdc, old_brush);
-        }
-        if !pen.is_null() {
-            DeleteObject(pen);
-        }
-        if let Some(brush) = owned_brush
-            && !brush.is_null()
-        {
-            DeleteObject(brush);
-        }
+        with_dib_region(hdc, rect.left, rect.top, w, h, |pixels| {
+            let width = w as usize;
+            for (idx, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+                let x = (idx % width) as f64 + 0.5;
+                let y = (idx / width) as f64 + 0.5;
+                let qx = (x - hw).abs() - inner_hw;
+                let qy = (y - hh).abs() - inner_hh;
+                let sd = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - cr;
+                let outer = (0.5 - sd).clamp(0.0, 1.0);
+                if outer <= 0.0 {
+                    continue;
+                }
+                match (fill_rgb, border_rgb) {
+                    (Some(fill), Some(border)) => {
+                        let inner = (-0.5 - sd).clamp(0.0, 1.0);
+                        let edge = (outer - inner).clamp(0.0, 1.0);
+                        composite_bgra(pixel, &[(fill, inner), (border, edge)]);
+                    }
+                    (Some(fill), None) => {
+                        composite_bgra(pixel, &[(fill, outer)]);
+                    }
+                    (None, Some(border)) => {
+                        let inner = (-0.5 - sd).clamp(0.0, 1.0);
+                        let edge = (outer - inner).clamp(0.0, 1.0);
+                        composite_bgra(pixel, &[(border, edge)]);
+                    }
+                    (None, None) => unreachable!(),
+                }
+            }
+        });
     }
 }
 
-/// 在 1em（13px × scale）图标盒内绘制简洁统一的线性图标，图标尺寸与布局间距解耦（DESIGN.md 第 12.1 条）。
-unsafe fn draw_icon(
+/// 将 SVG 零旋转椭圆弧按 W3C SVG 1.1 F.6.5 规范离散为折线段。
+fn append_svg_arc(
+    pts: &mut Vec<(f64, f64)>,
+    start: (f64, f64),
+    rx_in: f64,
+    ry_in: f64,
+    large_arc: bool,
+    sweep: bool,
+    end: (f64, f64),
+    steps: usize,
+) {
+    let dx = (start.0 - end.0) / 2.0;
+    let dy = (start.1 - end.1) / 2.0;
+    let mut rx = rx_in.abs();
+    let mut ry = ry_in.abs();
+    let lambda = (dx * dx) / (rx * rx) + (dy * dy) / (ry * ry);
+    if lambda > 1.0 {
+        let s = lambda.sqrt();
+        rx *= s;
+        ry *= s;
+    }
+    let rx2 = rx * rx;
+    let ry2 = ry * ry;
+    let dx2 = dx * dx;
+    let dy2 = dy * dy;
+    let denom = rx2 * dy2 + ry2 * dx2;
+    let num = (rx2 * ry2 - denom).max(0.0);
+    let mut coef = if denom > 0.0 {
+        (num / denom).sqrt()
+    } else {
+        0.0
+    };
+    if large_arc == sweep {
+        coef = -coef;
+    }
+    let cxp = coef * (rx * dy / ry);
+    let cyp = coef * (-ry * dx / rx);
+    let cx = cxp + (start.0 + end.0) / 2.0;
+    let cy = cyp + (start.1 + end.1) / 2.0;
+    let vec_angle = |ux: f64, uy: f64, vx: f64, vy: f64| -> f64 {
+        let mag = (ux * ux + uy * uy).sqrt() * (vx * vx + vy * vy).sqrt();
+        let cos_a = if mag > 0.0 {
+            ((ux * vx + uy * vy) / mag).clamp(-1.0, 1.0)
+        } else {
+            1.0
+        };
+        let a = cos_a.acos();
+        if ux * vy - uy * vx < 0.0 { -a } else { a }
+    };
+    let ux = (dx - cxp) / rx;
+    let uy = (dy - cyp) / ry;
+    let vx = (-dx - cxp) / rx;
+    let vy = (-dy - cyp) / ry;
+    let t1 = vec_angle(1.0, 0.0, ux, uy);
+    let mut dt = vec_angle(ux, uy, vx, vy);
+    if !sweep && dt > 0.0 {
+        dt -= std::f64::consts::TAU;
+    } else if sweep && dt < 0.0 {
+        dt += std::f64::consts::TAU;
+    }
+    for i in 1..=steps {
+        let t = t1 + dt * (i as f64 / steps as f64);
+        pts.push((cx + rx * t.cos(), cy + ry * t.sin()));
+    }
+}
+
+fn append_cubic(
+    pts: &mut Vec<(f64, f64)>,
+    p0: (f64, f64),
+    p1: (f64, f64),
+    p2: (f64, f64),
+    p3: (f64, f64),
+    steps: usize,
+) {
+    for i in 1..=steps {
+        let t = i as f64 / steps as f64;
+        let mt = 1.0 - t;
+        let x = mt * mt * mt * p0.0
+            + 3.0 * mt * mt * t * p1.0
+            + 3.0 * mt * t * t * p2.0
+            + t * t * t * p3.0;
+        let y = mt * mt * mt * p0.1
+            + 3.0 * mt * mt * t * p1.1
+            + 3.0 * mt * t * t * p2.1
+            + t * t * t * p3.1;
+        pts.push((x, y));
+    }
+}
+
+/// 用户要求（2026-12-24）：「文件」「帮助」两个菜单全部 7 个图标统一使用 4×4 超采样抗锯齿描边，
+/// 线宽在效果稿对比后选定为 viewBox 24×24 下的 2.2（圆帽圆角，消除原 GDI 锯齿与 125% DPI 线宽突变）。
+const MENU_ICON_VIEWBOX: f64 = 24.0;
+const MENU_ICON_STROKE_VB: f64 = 2.2;
+
+struct IconGeometry {
+    segs: Vec<[(f64, f64); 2]>,
+    circles: &'static [(f64, f64, f64)],
+    dots: &'static [(f64, f64, f64)],
+}
+
+fn push_polyline_segments(segs: &mut Vec<[(f64, f64); 2]>, pts: &[(f64, f64)]) {
+    for pair in pts.windows(2) {
+        segs.push([pair[0], pair[1]]);
+    }
+}
+
+/// 生成与 `apps/elves/web/about.html` 中 `#about-homepage` 首个 SVG 完全一致的 GitHub 图标折线段（viewBox 24×24）。
+/// 调整关于弹窗 GitHub 图标路径时，需同步更新此处。
+fn github_icon_segments() -> Vec<[(f64, f64); 2]> {
+    const CUBIC_STEPS: usize = 12;
+    const ARC_STEPS: usize = 16;
+
+    let mut body = vec![(15.0, 22.0), (15.0, 18.0)];
+    let mut cur = (15.0, 18.0);
+    let end1 = (14.0, 14.5);
+    append_svg_arc(&mut body, cur, 4.8, 4.8, false, false, end1, ARC_STEPS);
+    cur = end1;
+    let body_cubics_a = [
+        ((17.0, 14.5), (20.0, 12.5), (20.0, 9.0)),
+        ((20.08, 7.75), (19.73, 6.52), (19.0, 5.5)),
+        ((19.28, 4.35), (19.28, 3.15), (19.0, 2.0)),
+        ((19.0, 2.0), (18.0, 2.0), (16.0, 3.5)),
+        ((13.36, 3.0), (10.64, 3.0), (8.0, 3.5)),
+        ((6.0, 2.0), (5.0, 2.0), (5.0, 2.0)),
+        ((4.7, 3.15), (4.7, 4.35), (5.0, 5.5)),
+    ];
+    for (p1, p2, p3) in body_cubics_a {
+        append_cubic(&mut body, cur, p1, p2, p3, CUBIC_STEPS);
+        cur = p3;
+    }
+    let end2 = (4.0, 9.0);
+    append_svg_arc(&mut body, cur, 5.403, 5.403, false, false, end2, ARC_STEPS);
+    cur = end2;
+    let body_cubics_b = [
+        ((4.0, 12.5), (7.0, 14.5), (10.0, 14.5)),
+        ((9.61, 14.99), (9.32, 15.55), (9.15, 16.15)),
+        ((8.98, 16.75), (8.93, 17.38), (9.0, 18.0)),
+    ];
+    for (p1, p2, p3) in body_cubics_b {
+        append_cubic(&mut body, cur, p1, p2, p3, CUBIC_STEPS);
+        cur = p3;
+    }
+    body.push((9.0, 22.0));
+
+    let mut tail = vec![(9.0, 18.0)];
+    append_cubic(
+        &mut tail,
+        (9.0, 18.0),
+        (4.49, 20.0),
+        (4.0, 16.0),
+        (2.0, 16.0),
+        CUBIC_STEPS,
+    );
+
+    let mut segs = Vec::with_capacity(body.len() + tail.len());
+    push_polyline_segments(&mut segs, &body);
+    push_polyline_segments(&mut segs, &tail);
+    segs
+}
+
+fn icon_geometry(icon: MenuIcon) -> IconGeometry {
+    const CUBIC_STEPS: usize = 12;
+    const ARC_STEPS: usize = 20;
+    const AI_DEBUG_DOT: &[(f64, f64, f64)] = &[(12.0, 12.0, 2.0)];
+    // 与左侧主导航自动更新按钮（MainNavigation.tsx / desktopUpdateModel.ts UPDATE_RING_RADIUS）保持同源。
+    const UPDATE_CIRCLE: &[(f64, f64, f64)] = &[(12.0, 12.0, 10.2)];
+    const INFO_CIRCLE: &[(f64, f64, f64)] = &[(12.0, 12.0, 10.0)];
+    const INFO_DOT: &[(f64, f64, f64)] = &[(12.0, 8.0, MENU_ICON_STROKE_VB * 0.62)];
+
+    match icon {
+        MenuIcon::Folder => {
+            // M20 20H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2Z
+            let mut pts = vec![(20.0, 20.0), (4.0, 20.0)];
+            append_svg_arc(&mut pts, (4.0, 20.0), 2.0, 2.0, false, true, (2.0, 18.0), 8);
+            pts.push((2.0, 6.0));
+            append_svg_arc(&mut pts, (2.0, 6.0), 2.0, 2.0, false, true, (4.0, 4.0), 8);
+            pts.extend_from_slice(&[(9.0, 4.0), (11.0, 7.0), (20.0, 7.0)]);
+            append_svg_arc(&mut pts, (20.0, 7.0), 2.0, 2.0, false, true, (22.0, 9.0), 8);
+            pts.push((22.0, 18.0));
+            append_svg_arc(
+                &mut pts,
+                (22.0, 18.0),
+                2.0,
+                2.0,
+                false,
+                true,
+                (20.0, 20.0),
+                8,
+            );
+            let mut segs = Vec::with_capacity(pts.len());
+            push_polyline_segments(&mut segs, &pts);
+            IconGeometry {
+                segs,
+                circles: &[],
+                dots: &[],
+            }
+        }
+        MenuIcon::DevTools => IconGeometry {
+            // Lucide code-xml: </>
+            segs: vec![
+                [(18.0, 16.0), (22.0, 12.0)],
+                [(22.0, 12.0), (18.0, 8.0)],
+                [(6.0, 8.0), (2.0, 12.0)],
+                [(2.0, 12.0), (6.0, 16.0)],
+                [(14.5, 4.0), (9.5, 20.0)],
+            ],
+            circles: &[],
+            dots: &[],
+        },
+        MenuIcon::AiDebug => {
+            // Lucide radio: 中心圆点 + 对称双侧同心弧
+            let arcs = [
+                ((4.9, 19.1), (1.0, 15.2), (1.0, 8.8), (4.9, 4.9)),
+                ((7.8, 16.2), (5.5, 13.9), (5.5, 10.1), (7.8, 7.7)),
+                ((16.2, 7.8), (18.5, 10.1), (18.5, 13.9), (16.2, 16.3)),
+                ((19.1, 4.9), (23.0, 8.8), (23.0, 15.1), (19.1, 19.0)),
+            ];
+            let mut segs = Vec::with_capacity(arcs.len() * CUBIC_STEPS);
+            let mut buf = Vec::with_capacity(CUBIC_STEPS + 1);
+            for (p0, p1, p2, p3) in arcs {
+                buf.clear();
+                buf.push(p0);
+                append_cubic(&mut buf, p0, p1, p2, p3, CUBIC_STEPS);
+                push_polyline_segments(&mut segs, &buf);
+            }
+            IconGeometry {
+                segs,
+                circles: &[],
+                dots: AI_DEBUG_DOT,
+            }
+        }
+        MenuIcon::Power => {
+            // Lucide power: M12 2v10 + M18.4 6.6a9 9 0 1 1-12.77.04
+            let mut arc = vec![(18.4, 6.6)];
+            append_svg_arc(
+                &mut arc,
+                (18.4, 6.6),
+                9.0,
+                9.0,
+                true,
+                true,
+                (5.63, 6.64),
+                ARC_STEPS,
+            );
+            let mut segs = Vec::with_capacity(arc.len() + 1);
+            segs.push([(12.0, 2.0), (12.0, 12.0)]);
+            push_polyline_segments(&mut segs, &arc);
+            IconGeometry {
+                segs,
+                circles: &[],
+                dots: &[],
+            }
+        }
+        MenuIcon::Update => IconGeometry {
+            // 与左侧主导航更新按钮一致：外圆 r=10.2 + M12 7.6v8.8 + M8.4 12.8L12 16.4l3.6-3.6
+            segs: vec![
+                [(12.0, 7.6), (12.0, 16.4)],
+                [(8.4, 12.8), (12.0, 16.4)],
+                [(12.0, 16.4), (15.6, 12.8)],
+            ],
+            circles: UPDATE_CIRCLE,
+            dots: &[],
+        },
+        MenuIcon::GitHub => IconGeometry {
+            segs: github_icon_segments(),
+            circles: &[],
+            dots: &[],
+        },
+        MenuIcon::Info => IconGeometry {
+            // Lucide info: 外圆 r=10 + 竖干 + 严格居中圆点（修复旧版 dx+dr+1 右下偏移）
+            segs: vec![[(12.0, 16.0), (12.0, 12.0)]],
+            circles: INFO_CIRCLE,
+            dots: INFO_DOT,
+        },
+    }
+}
+
+fn dist_to_segment(px: f64, py: f64, a: (f64, f64), b: (f64, f64)) -> f64 {
+    let vx = b.0 - a.0;
+    let vy = b.1 - a.1;
+    let len_sq = vx * vx + vy * vy;
+    let t = if len_sq > 0.0 {
+        (((px - a.0) * vx + (py - a.1) * vy) / len_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let cx = a.0 + t * vx;
+    let cy = a.1 + t * vy;
+    (px - cx).hypot(py - cy)
+}
+
+fn box_circle_intersects(
+    px_min: f64,
+    px_max: f64,
+    py_min: f64,
+    py_max: f64,
+    cx: f64,
+    cy: f64,
+    r: f64,
+) -> bool {
+    let dx = (px_min - cx).max(0.0).max(cx - px_max);
+    let dy = (py_min - cy).max(0.0).max(cy - py_max);
+    dx * dx + dy * dy <= r * r
+}
+
+/// 4×4 超采样栅格化任意 `MenuIcon` 的圆帽/圆角透明度蒙版（统一 viewBox 24×24，线宽 2.2）。
+fn rasterize_icon(icon: MenuIcon, size: usize) -> Vec<u8> {
+    if size == 0 {
+        return Vec::new();
+    }
+    const SS: usize = 4;
+
+    let geom = icon_geometry(icon);
+    let half_r = MENU_ICON_STROKE_VB / 2.0;
+    let inv_size = MENU_ICON_VIEWBOX / size as f64;
+    let segs: Vec<((f64, f64), (f64, f64), f64, f64, f64, f64)> = geom
+        .segs
+        .into_iter()
+        .map(|[a, b]| {
+            (
+                a,
+                b,
+                a.0.min(b.0) - half_r,
+                a.0.max(b.0) + half_r,
+                a.1.min(b.1) - half_r,
+                a.1.max(b.1) + half_r,
+            )
+        })
+        .collect();
+
+    let mut alpha = vec![0_u8; size * size];
+    let mut nearby = Vec::with_capacity(16);
+    for y in 0..size {
+        let py_min = y as f64 * inv_size;
+        let py_max = (y + 1) as f64 * inv_size;
+        for x in 0..size {
+            let px_min = x as f64 * inv_size;
+            let px_max = (x + 1) as f64 * inv_size;
+            nearby.clear();
+            for seg in &segs {
+                if seg.3 >= px_min && seg.2 <= px_max && seg.5 >= py_min && seg.4 <= py_max {
+                    nearby.push((seg.0, seg.1));
+                }
+            }
+            let near_circle = geom.circles.iter().any(|&(cx, cy, r)| {
+                box_circle_intersects(px_min, px_max, py_min, py_max, cx, cy, r + half_r)
+            });
+            let near_dot = geom.dots.iter().any(|&(cx, cy, r)| {
+                box_circle_intersects(px_min, px_max, py_min, py_max, cx, cy, r)
+            });
+            if nearby.is_empty() && !near_circle && !near_dot {
+                continue;
+            }
+            let mut hits = 0_u32;
+            for sy in 0..SS {
+                let py = (y as f64 + (sy as f64 + 0.5) / SS as f64) * inv_size;
+                for sx in 0..SS {
+                    let px = (x as f64 + (sx as f64 + 0.5) / SS as f64) * inv_size;
+                    let inside = nearby
+                        .iter()
+                        .any(|&(a, b)| dist_to_segment(px, py, a, b) <= half_r)
+                        || geom
+                            .circles
+                            .iter()
+                            .any(|&(cx, cy, r)| ((px - cx).hypot(py - cy) - r).abs() <= half_r)
+                        || geom
+                            .dots
+                            .iter()
+                            .any(|&(cx, cy, r)| (px - cx).hypot(py - cy) <= r);
+                    if inside {
+                        hits += 1;
+                    }
+                }
+            }
+            alpha[y * size + x] = ((hits * 255 + (SS * SS / 2) as u32) / (SS * SS) as u32) as u8;
+        }
+    }
+    alpha
+}
+
+/// 将单色透明度蒙版按目标背景像素混合绘制到 GDI 设备上下文，避免小尺寸线性图标产生锯齿。
+unsafe fn draw_alpha_mask_icon(
     hdc: HDC,
-    icon: MenuIcon,
     left: i32,
     top: i32,
     size: i32,
     rgb: [u8; 3],
-    scale: f64,
+    alpha: &[u8],
 ) {
-    let pt = |fx: f64, fy: f64| -> (i32, i32) {
-        (
-            left + (fx * f64::from(size)).round() as i32,
-            top + (fy * f64::from(size)).round() as i32,
-        )
-    };
+    if size <= 0 || alpha.len() != (size as usize) * (size as usize) {
+        return;
+    }
     unsafe {
-        let stroke = (1.25 * scale).round().max(1.0) as i32;
-        let pen = CreatePen(PS_SOLID, stroke, color(rgb));
-        if pen.is_null() {
-            return;
-        }
-        let old_pen = SelectObject(hdc, pen);
-        let old_brush = SelectObject(hdc, GetStockObject(HOLLOW_BRUSH));
-        let line = |x1: f64, y1: f64, x2: f64, y2: f64| {
-            let (ax, ay) = pt(x1, y1);
-            let (bx, by) = pt(x2, y2);
-            MoveToEx(hdc, ax, ay, null_mut());
-            LineTo(hdc, bx, by);
-        };
-        match icon {
-            MenuIcon::Folder => {
-                // 简洁文件夹轮廓
-                let pts = [
-                    pt(0.08, 0.22),
-                    pt(0.42, 0.22),
-                    pt(0.52, 0.34),
-                    pt(0.92, 0.34),
-                    pt(0.92, 0.84),
-                    pt(0.08, 0.84),
-                    pt(0.08, 0.22),
-                ];
-                MoveToEx(hdc, pts[0].0, pts[0].1, null_mut());
-                for &(x, y) in &pts[1..] {
-                    LineTo(hdc, x, y);
+        with_dib_region(hdc, left, top, size, size, |pixels| {
+            for (pixel, &cov) in pixels.chunks_exact_mut(4).zip(alpha.iter()) {
+                if cov == 0 {
+                    continue;
                 }
+                composite_bgra(pixel, &[(rgb, f64::from(cov) / 255.0)]);
             }
-            MenuIcon::DevTools => {
-                // 简洁 </> 符号
-                line(0.32, 0.28, 0.10, 0.50);
-                line(0.10, 0.50, 0.32, 0.72);
-                line(0.68, 0.28, 0.90, 0.50);
-                line(0.90, 0.50, 0.68, 0.72);
-                line(0.57, 0.20, 0.43, 0.80);
-            }
-            MenuIcon::AiDebug => {
-                // 远程信号中心圆点 + 左右同心弧
-                let (cx, cy) = pt(0.50, 0.50);
-                let dot_r = px(1.5, scale).max(2);
-                let dot_brush = CreateSolidBrush(color(rgb));
-                if !dot_brush.is_null() {
-                    let prev_b = SelectObject(hdc, dot_brush);
-                    Ellipse(hdc, cx - dot_r, cy - dot_r, cx + dot_r, cy + dot_r);
-                    SelectObject(hdc, prev_b);
-                    DeleteObject(dot_brush);
-                }
-                for frac in [0.28, 0.46] {
-                    let r = (frac * f64::from(size)).round() as i32;
-                    // 左弧
-                    Arc(
-                        hdc,
-                        cx - r,
-                        cy - r,
-                        cx + r,
-                        cy + r,
-                        cx - (r * 7 / 10),
-                        cy - (r * 7 / 10),
-                        cx - (r * 7 / 10),
-                        cy + (r * 7 / 10),
-                    );
-                    // 右弧
-                    Arc(
-                        hdc,
-                        cx - r,
-                        cy - r,
-                        cx + r,
-                        cy + r,
-                        cx + (r * 7 / 10),
-                        cy + (r * 7 / 10),
-                        cx + (r * 7 / 10),
-                        cy - (r * 7 / 10),
-                    );
-                }
-            }
-            MenuIcon::Power => {
-                // 顶部竖线 + 开口电源圆弧
-                let (cx, cy) = pt(0.50, 0.54);
-                let r = (0.38 * f64::from(size)).round() as i32;
-                line(0.50, 0.12, 0.50, 0.48);
-                Arc(
-                    hdc,
-                    cx - r,
-                    cy - r,
-                    cx + r,
-                    cy + r,
-                    cx - (r * 6 / 10),
-                    cy - (r * 8 / 10),
-                    cx + (r * 6 / 10),
-                    cy - (r * 8 / 10),
-                );
-            }
-            MenuIcon::Update => {
-                // 外圆 + 居中向下箭头，与左侧主导航自动更新按钮图标语义保持统一（DESIGN.md 第 12 条）。
-                let (l, t) = pt(0.08, 0.08);
-                let (r, b) = pt(0.92, 0.92);
-                Ellipse(hdc, l, t, r, b);
-                line(0.50, 0.27, 0.50, 0.72);
-                line(0.30, 0.53, 0.50, 0.73);
-                line(0.70, 0.53, 0.50, 0.73);
-            }
-            MenuIcon::ExternalLink => {
-                // 缺口方框 + 右上外链箭头，表示通过默认浏览器打开外部项目地址。
-                let box_pts = [
-                    pt(0.44, 0.26),
-                    pt(0.12, 0.26),
-                    pt(0.12, 0.88),
-                    pt(0.74, 0.88),
-                    pt(0.74, 0.56),
-                ];
-                MoveToEx(hdc, box_pts[0].0, box_pts[0].1, null_mut());
-                for &(x, y) in &box_pts[1..] {
-                    LineTo(hdc, x, y);
-                }
-                line(0.42, 0.58, 0.88, 0.12);
-                let head_pts = [pt(0.58, 0.12), pt(0.88, 0.12), pt(0.88, 0.42)];
-                MoveToEx(hdc, head_pts[0].0, head_pts[0].1, null_mut());
-                for &(x, y) in &head_pts[1..] {
-                    LineTo(hdc, x, y);
-                }
-            }
-            MenuIcon::Info => {
-                // 外圆 + 顶部圆点 + 下方竖干
-                let (l, t) = pt(0.08, 0.08);
-                let (r, b) = pt(0.92, 0.92);
-                Ellipse(hdc, l, t, r, b);
-                let (dx, dy) = pt(0.50, 0.31);
-                let dr = px(1.0, scale).max(1);
-                let dot_brush = CreateSolidBrush(color(rgb));
-                if !dot_brush.is_null() {
-                    let prev_b = SelectObject(hdc, dot_brush);
-                    Ellipse(hdc, dx - dr, dy - dr, dx + dr + 1, dy + dr + 1);
-                    SelectObject(hdc, prev_b);
-                    DeleteObject(dot_brush);
-                }
-                line(0.50, 0.48, 0.50, 0.74);
-            }
-        }
-        SelectObject(hdc, old_brush);
-        SelectObject(hdc, old_pen);
-        DeleteObject(pen);
+        });
+    }
+}
+
+/// 在 1em（13px × scale）图标盒内绘制统一的抗锯齿线性图标，图标尺寸与布局间距解耦（DESIGN.md 第 12.1 条）。
+unsafe fn draw_icon(hdc: HDC, icon: MenuIcon, left: i32, top: i32, size: i32, rgb: [u8; 3]) {
+    if size <= 0 {
+        return;
+    }
+    let alpha = rasterize_icon(icon, size as usize);
+    unsafe {
+        draw_alpha_mask_icon(hdc, left, top, size, rgb, &alpha);
     }
 }
 
@@ -1054,9 +1407,7 @@ unsafe fn paint(hwnd: HWND) {
                         let icon_left = box_rect.left + pad_x;
                         let icon_top =
                             box_rect.top + (box_rect.bottom - box_rect.top - icon_px) / 2;
-                        draw_icon(
-                            memory, *icon, icon_left, icon_top, icon_px, icon_rgb, s.scale,
-                        );
+                        draw_icon(memory, *icon, icon_left, icon_top, icon_px, icon_rgb);
 
                         let mut label_right = box_rect.right - pad_x;
                         if let Some(tail_text) = tail.as_deref()
@@ -1637,7 +1988,119 @@ mod tests {
                 );
                 assert_eq!(pixel(8, 8), expected_center, "{name} center");
                 assert_eq!(pixel(8, 2), expected_edge, "{name} edge");
+                // 外圆角像素必须经 SDF 抗锯齿平滑混合，而非纯二值底色或目标色。
+                if let Some(target_rgb) = border.or(fill) {
+                    let corner = pixel(2, 2);
+                    assert_ne!(corner, base_rgb, "{name} corner anti-aliased from base");
+                    assert_ne!(corner, target_rgb, "{name} corner anti-aliased from target");
+                }
             }
+            DeleteObject(bg_brush);
+            SelectObject(memory, old_bmp);
+            DeleteObject(bitmap);
+            DeleteDC(memory);
+            ReleaseDC(null_mut(), screen);
+        }
+    }
+
+    #[test]
+    fn all_menu_icons_rasterize_cleanly_and_blend_without_leaking_handles() {
+        let all_icons = [
+            MenuIcon::Folder,
+            MenuIcon::DevTools,
+            MenuIcon::AiDebug,
+            MenuIcon::Power,
+            MenuIcon::Update,
+            MenuIcon::GitHub,
+            MenuIcon::Info,
+        ];
+        for icon in all_icons {
+            let mask_20 = rasterize_icon(icon, 20);
+            assert_eq!(mask_20.len(), 400, "{icon:?}");
+            // 全部 7 个图标都须包含非二值的抗锯齿过渡像素。
+            assert!(
+                mask_20.iter().any(|&a| a > 0 && a < 255),
+                "{icon:?} missing anti-aliased edge pixels"
+            );
+            assert!(
+                mask_20.iter().any(|&a| a >= 200),
+                "{icon:?} missing solid stroke pixels"
+            );
+        }
+
+        let gh = rasterize_icon(MenuIcon::GitHub, 20);
+        assert_eq!(gh[7 * 20 + 10], 0, "GitHub head interior must stay hollow");
+        assert!(gh[13 * 20 + 2] > 0 || gh[14 * 20 + 2] > 0, "GitHub tail");
+        assert!(gh[17 * 20 + 7] > 0 && gh[17 * 20 + 12] > 0, "GitHub legs");
+
+        // Info 顶部圆点与 AiDebug 左右弧保持水平对称。
+        let info = rasterize_icon(MenuIcon::Info, 20);
+        assert_eq!(info[6 * 20 + 9], info[6 * 20 + 10], "Info dot symmetry");
+        let radio = rasterize_icon(MenuIcon::AiDebug, 20);
+        assert_eq!(
+            radio[10 * 20 + 2],
+            radio[10 * 20 + 17],
+            "AiDebug arc symmetry"
+        );
+
+        let base_rgb = [32, 32, 32];
+        let fg_rgb = [220, 220, 220];
+        let size = 16_i32;
+        unsafe {
+            let screen = GetDC(null_mut());
+            assert!(!screen.is_null());
+            let memory = CreateCompatibleDC(screen);
+            assert!(!memory.is_null());
+            let mut bmi: BITMAPINFO = std::mem::zeroed();
+            bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = 24;
+            bmi.bmiHeader.biHeight = -24;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+            let mut bits = null_mut();
+            let bitmap = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            assert!(!bitmap.is_null() && !bits.is_null());
+            let old_bmp = SelectObject(memory, bitmap);
+            let bg_brush = CreateSolidBrush(color(base_rgb));
+            let full = RECT {
+                left: 0,
+                top: 0,
+                right: 24,
+                bottom: 24,
+            };
+            let pixel = |x: usize, y: usize| -> [u8; 3] {
+                let ptr = (bits as *const u8).add((y * 24 + x) * 4);
+                [*ptr.add(2), *ptr.add(1), *ptr]
+            };
+
+            for icon in all_icons {
+                FillRect(memory, &full, bg_brush);
+                let before_brush = GetCurrentObject(memory, OBJ_BRUSH as u32);
+                let before_pen = GetCurrentObject(memory, OBJ_PEN as u32);
+                let before_bmp = GetCurrentObject(memory, OBJ_BITMAP as u32);
+
+                draw_icon(memory, icon, 4, 4, size, fg_rgb);
+
+                assert_eq!(GetCurrentObject(memory, OBJ_BRUSH as u32), before_brush);
+                assert_eq!(GetCurrentObject(memory, OBJ_PEN as u32), before_pen);
+                assert_eq!(GetCurrentObject(memory, OBJ_BITMAP as u32), before_bmp);
+                assert_eq!(pixel(0, 0), base_rgb, "{icon:?} outside box untouched");
+
+                let mask_16 = rasterize_icon(icon, 16);
+                let max_idx = mask_16
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, a)| **a)
+                    .unwrap()
+                    .0;
+                let blended = pixel(4 + max_idx % 16, 4 + max_idx / 16);
+                assert!(
+                    blended[0] > base_rgb[0] && blended[0] <= fg_rgb[0],
+                    "{icon:?} blended pixel mismatch: {blended:?}"
+                );
+            }
+
             DeleteObject(bg_brush);
             SelectObject(memory, old_bmp);
             DeleteObject(bitmap);

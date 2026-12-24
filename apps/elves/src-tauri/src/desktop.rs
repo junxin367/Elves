@@ -1504,7 +1504,7 @@ fn build_help_menu_spec(
             },
             MenuEntry::Item {
                 id: "help_project".into(),
-                icon: MenuIcon::ExternalLink,
+                icon: MenuIcon::GitHub,
                 label: "项目地址".into(),
                 tail: None,
                 tail_monospace: false,
@@ -3857,7 +3857,7 @@ mod tests {
             &ready.entries[4],
             MenuEntry::Item {
                 id,
-                icon: MenuIcon::ExternalLink,
+                icon: MenuIcon::GitHub,
                 label,
                 tail: None,
                 enabled: true,

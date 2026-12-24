@@ -685,7 +685,7 @@ test("系统托盘移除最小化/最大化/刷新三项，顶栏帮助菜单补
 
   const helpFn = desktop.slice(desktop.indexOf("fn build_help_menu_spec("), desktop.indexOf("pub(crate) fn popup_app_menu("));
   assert.match(helpFn, /id: "help_check_update"\.into\(\)[\s\S]*?icon: MenuIcon::Update[\s\S]*?label: "检查更新"\.into\(\)/);
-  assert.match(helpFn, /id: "help_project"\.into\(\)[\s\S]*?icon: MenuIcon::ExternalLink[\s\S]*?label: "项目地址"\.into\(\)[\s\S]*?id: "help_about"\.into\(\)/);
+  assert.match(helpFn, /id: "help_project"\.into\(\)[\s\S]*?icon: MenuIcon::GitHub[\s\S]*?label: "项目地址"\.into\(\)[\s\S]*?id: "help_about"\.into\(\)/);
   const dispatchFn = desktop.slice(desktop.indexOf("pub(crate) fn dispatch_app_menu_action("), desktop.indexOf("fn manager_executable_beside("));
   assert.match(dispatchFn, /"help_check_update"\s*\|\s*"check_update"\s*=>/);
   assert.match(dispatchFn, /"help_project"\s*=>\s*open_external\(Url::parse\(crate::updates::PROJECT_URL\)\.unwrap\(\)\)/);
