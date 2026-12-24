@@ -1073,10 +1073,12 @@ export function ContextMenu({
 
     const subNode = submenuRef.current;
     const subRect = subNode?.getBoundingClientRect();
+    // 保留 getBoundingClientRect().width 的亚像素精度，避免 offsetWidth 向下取整导致手机叠盖子菜单右缘超出父菜单外框。
+    const measuredSubWidth = subNode ? Math.max(subNode.offsetWidth, subRect?.width ?? 0) : (subRect?.width ?? 0);
     const viewport = getVisualViewportRect();
     const next = computeSubmenuPosition({
       parentRect: { left: parentMenuRect.left, right: parentMenuRect.right, top: rowRect.top, bottom: rowRect.bottom },
-      submenuWidth: (subNode && subNode.offsetWidth > 0 ? subNode.offsetWidth : subRect?.width) || resolvedSubmenuWidth || resolvedSubmenuMinWidth,
+      submenuWidth: measuredSubWidth || resolvedSubmenuWidth || resolvedSubmenuMinWidth,
       submenuHeight: (subNode && subNode.offsetHeight > 0 ? subNode.offsetHeight : subRect?.height) || 160,
       viewportWidth: viewport.width,
       viewportHeight: viewport.height,

@@ -684,7 +684,7 @@ test("lib/position.ts 与 contextMenuUtils：65%/35% 水平展开、visualViewpo
     assert.match(src, /useAutoMenuHorizontalAlign/, `${rel} 必须接入统一的 65%/35% 自动水平展开方向 Hook`);
   }
 
-  // 窄屏两侧都放不下 200px 子菜单时返回 overlap 重叠方向并钳在 8px 留白内
+  // 窄屏两侧都放不下 200px 子菜单时返回 overlap 重叠方向，右外缘齐平父菜单右外框（0px 偏移）并钳在 8px 留白内
   const overlap = computeSubmenuPosition({
     parentRect: { left: 90, right: 270, top: 100, bottom: 260 },
     submenuWidth: 200,
@@ -693,8 +693,25 @@ test("lib/position.ts 与 contextMenuUtils：65%/35% 水平展开、visualViewpo
     viewportHeight: 640,
   });
   assert.equal(overlap.direction, "overlap");
-  assert.equal(overlap.left, 90);
+  assert.equal(overlap.left, 70);
+  assert.equal(overlap.left + 200, 270);
   assert.ok(overlap.left >= 8 && overlap.left + 200 <= 360 - 8);
+
+  // 手机典型宽度（360px）与亚像素宽度下，overlap 右外缘齐平且绝不超出父菜单右外框
+  const mobileOverlap = computeSubmenuPosition({
+    parentRect: { left: 12, right: 236.4, top: 265, bottom: 301 },
+    submenuWidth: 132.6,
+    submenuHeight: 80,
+    viewportWidth: 360,
+    viewportHeight: 640,
+  });
+  assert.equal(mobileOverlap.direction, "overlap");
+  assert.equal(mobileOverlap.left, 103);
+  assert.ok(mobileOverlap.left + 132.6 <= 236.4, "亚像素下子菜单右缘不得超出父菜单右外框");
+
+  assert.match(cmSrc, /Math\.max\(subNode\.offsetWidth,\s*subRect\?\.width \?\? 0\)/, "ContextMenu 须保留 getBoundingClientRect 亚像素宽度防止叠盖右缘溢出");
+  const wsCss = loadUiStylesheet("ui-workspace").strippedCss;
+  assert.match(wsCss, /\.elves-menu-popup\[data-direction="left"\],\s*\.elves-menu-popup\[data-direction="overlap"\]\s*\{\s*transform-origin:\s*right top;/);
 });
 
 test("W-26 统一剪贴板模块（lib/clipboard.ts）：完整导出、降级健壮且零业务依赖", async () => {

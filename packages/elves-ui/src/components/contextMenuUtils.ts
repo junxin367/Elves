@@ -232,6 +232,8 @@ export interface SubmenuPositionResult {
 /**
  * 用户要求会话右键使用两级菜单并对齐基线 6072e9be6（assets/harness/ui/popup.js:1089-1113）：
  * 子菜单贴父菜单优先向右外扩 3px 间隙，空间不足向左外扩 3px 间隙，窄屏两侧都放不下时重叠展示且不额外显示返回按钮。
+ * 用户要求（2026-12-24）：手机/窄屏叠盖（overlap）时改为右外缘齐平父菜单右外框（0px 偏移，向下取整防止亚像素溢出），
+ * 非手机宽屏右侧并排（right）与向左翻转（left）保持不变。
  * 垂直方向按 row.top - 4px 对齐父项（与菜单容器 4px 内边距联动）；四边沿用通用弹层的 8px 留白，
  * 开启紧凑自适应宽度时按内容紧凑撑开（默认下限 112px，与 COMPACT_CONTEXT_MENU_MIN_WIDTH 一致）。
  */
@@ -270,7 +272,7 @@ export function computeSubmenuPosition({
   let rawLeft = rightCandidate;
   if (!fitsRight && !fitsLeft && Math.max(rightSpace, leftSpace) < sw) {
     direction = "overlap";
-    rawLeft = parentRect.left;
+    rawLeft = parentRect.right - sw;
   } else if (!fitsRight && (fitsLeft || leftSpace > rightSpace)) {
     direction = "left";
     rawLeft = leftCandidate;
@@ -278,11 +280,12 @@ export function computeSubmenuPosition({
 
   const maxLeft = Math.max(minLeft, vx + vw - safeMargin - sw);
   const maxTop = Math.max(minTop, vy + vh - safeMargin - sh);
-  const left = clampAxis(rawLeft, minLeft, maxLeft);
+  const clampedLeft = clampAxis(rawLeft, minLeft, maxLeft);
+  const left = direction === "overlap" ? Math.floor(clampedLeft) : Math.round(clampedLeft);
   const top = clampAxis(parentRect.top - safeTopOffset, minTop, maxTop);
 
   return {
-    left: Math.round(left),
+    left,
     top: Math.round(top),
     direction,
     maxHeight: Math.max(0, Math.floor(vh - safeMargin * 2)),

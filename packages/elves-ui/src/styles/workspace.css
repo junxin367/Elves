@@ -231,7 +231,9 @@
     transform-origin: left top;
   }
 
-  .elves-menu-popup[data-direction="left"] {
+  /* 手机窄屏叠盖子菜单右外缘齐平父菜单右外框（2026-12-24），退场缩放锚点与左侧翻转一致收向右上方。 */
+  .elves-menu-popup[data-direction="left"],
+  .elves-menu-popup[data-direction="overlap"] {
     transform-origin: right top;
   }
 
