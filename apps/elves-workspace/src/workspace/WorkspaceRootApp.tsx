@@ -4266,6 +4266,43 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   useEffect(() => {
     runtime.controllers.runtimeUiBridge.setHandlers({
       showConversationPage: () => handleSelectRoute("sessions"),
+      // 按 6072e9be6 恢复（selection.js:557-612 & thread-deletion.js:89）：
+      // 可写模式删除当前主会话后进入新建会话态（projectId:null 重置为「不在项目中工作」、focus:false 不抢焦、不收起手机侧栏）；
+      // 只读或 startNew:false 时清理选中会话、creating、报错/缺失状态与关联视图，停留在纯欢迎空态。
+      showWelcome: opts => {
+        if (opts?.startNew) {
+          setThreadLoadError(null);
+          setMissingThreadId(null);
+          void switchSessionView({
+            projectId: null,
+            focus: false,
+            replaceHistory: opts.clearHash === true,
+          });
+          if (opts.clearHash === true) {
+            syncNewChatHash({ replace: true });
+          }
+          return;
+        }
+        activeComposerTargetRef.current = {
+          creating: false,
+          threadId: null,
+          authEpoch: authState.authEpoch,
+          authScope: authState.authScope,
+          projectId: null,
+          backend: activeBackend,
+          instanceId: activeInstanceId,
+        };
+        setRelatedSessionView(null);
+        setCreating(false);
+        setThreadLoadError(null);
+        setMissingThreadId(null);
+        workspaceStores.receipt.getState().resetOwnerRequests(OWNER);
+        workspaceStores.syncFromCoreState({ selectedThreadId: null });
+        syncNoticeOwner();
+        if (opts?.clearHash === true) {
+          syncNewChatHash({ replace: true });
+        }
+      },
       openNativeProject: async projectId => {
         await switchSessionView({ projectId, retainDraft: true });
       },
@@ -4319,6 +4356,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     return () => {
       runtime.controllers.runtimeUiBridge.setHandlers({
         showConversationPage: null,
+        showWelcome: null,
         openNativeProject: null,
         getSelectionVersion: null,
         onApplyWithdrawnDraft: null,
@@ -4332,6 +4370,10 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       });
     };
   }, [
+    activeBackend,
+    activeInstanceId,
+    authState.authEpoch,
+    authState.authScope,
     authState.authenticated,
     aux.editingQueued,
     checkThreadHasUnsentDraft,
@@ -4345,6 +4387,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     sessionState.sidebar,
     switchSessionView,
     updateDraft,
+    workspaceStores,
   ]);
 
   useEffect(() => {

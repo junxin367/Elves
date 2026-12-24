@@ -5982,6 +5982,18 @@ test("[LP-0013] 410 永久删除会话附带 readThreadId 触发 clearMissingThr
       /syncMainSidePresence/,
       "useWorkspaceRuntime.ts 须将 relatedHooks.syncSideThreadPresence 与 sidePresence.syncMainSidePresence 单源接通",
     );
+    // 回归：删除当前主会话后的 showWelcome() 必须经 runtimeUiBridge 区分可写/只读与 startNew，可写模式下切回完整新建会话态（不抢焦、不关手机侧栏）
+    assert.match(
+      runtimeSrc,
+      /showWelcome:\s*\(opts\?:[\s\S]*?const startNew = opts\?\.startNew !== false && !readOnly;[\s\S]*?setSuppressAutomaticNewChat\(false\);[\s\S]*?uiBridgeHandlers\.showWelcome\(\{ startNew, clearHash: opts\?\.clearHash === true \}\)/,
+      "useWorkspaceRuntime.ts 的 showWelcome 必须按 readOnly 与 opts.startNew 路由至 uiBridgeHandlers.showWelcome",
+    );
+    const rootAppSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+    assert.match(
+      rootAppSrc,
+      /showWelcome:\s*opts\s*=>\s*\{[\s\S]*?if\s*\(opts\?\.startNew\)[\s\S]*?switchSessionView\(\{\s*projectId:\s*null,\s*focus:\s*false,\s*replaceHistory:\s*opts\.clearHash === true,?\s*\}\)[\s\S]*?setCreating\(false\);/,
+      "WorkspaceRootApp.tsx 必须将 showWelcome(startNew=true) 接入新建会话态（projectId:null, focus:false），startNew=false 时重置 creating=false",
+    );
     controller.dispose();
   } finally {
     coreState.setSession(prevSession);

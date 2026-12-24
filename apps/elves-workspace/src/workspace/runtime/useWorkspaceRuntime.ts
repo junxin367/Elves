@@ -1686,6 +1686,7 @@ function createRuntimeAssembly(
   };
   const uiBridgeHandlers: {
     showConversationPage: (() => boolean | Promise<boolean> | void) | null;
+    showWelcome: ((opts?: { readonly startNew?: boolean; readonly clearHash?: boolean }) => void) | null;
     openNativeProject: ((projectId: string) => Promise<void> | void) | null;
     getSelectionVersion: (() => number) | null;
     selectNotificationThread: ((threadId: string) => Promise<unknown>) | null;
@@ -1705,6 +1706,7 @@ function createRuntimeAssembly(
       | null;
   } = {
     showConversationPage: null,
+    showWelcome: null,
     openNativeProject: null,
     getSelectionVersion: null,
     selectNotificationThread: null,
@@ -1720,6 +1722,7 @@ function createRuntimeAssembly(
   const runtimeUiBridge = {
     setHandlers: (next: {
       readonly showConversationPage?: (() => boolean | Promise<boolean> | void) | null;
+      readonly showWelcome?: ((opts?: { readonly startNew?: boolean; readonly clearHash?: boolean }) => void) | null;
       readonly openNativeProject?: ((projectId: string) => Promise<void> | void) | null;
       readonly getSelectionVersion?: (() => number) | null;
       readonly selectNotificationThread?: ((threadId: string) => Promise<unknown>) | null;
@@ -1739,6 +1742,7 @@ function createRuntimeAssembly(
         | null;
     }) => {
       if (next.showConversationPage !== undefined) uiBridgeHandlers.showConversationPage = next.showConversationPage;
+      if (next.showWelcome !== undefined) uiBridgeHandlers.showWelcome = next.showWelcome;
       if (next.openNativeProject !== undefined) uiBridgeHandlers.openNativeProject = next.openNativeProject;
       if (next.getSelectionVersion !== undefined) uiBridgeHandlers.getSelectionVersion = next.getSelectionVersion;
       if (next.selectNotificationThread !== undefined) uiBridgeHandlers.selectNotificationThread = next.selectNotificationThread;
@@ -2653,8 +2657,25 @@ function createRuntimeAssembly(
     shell: () => {
       workspaceStores.syncFromCoreState({ connected: isTransportConnected() });
     },
-    showWelcome: () => {
+    // 按 6072e9be6 恢复（selection.js:557-612 & thread-deletion.js:89）：
+    // 删除当前主会话或 showWelcome() 时，可写且 startNew !== false 须完整切回新建会话态（creating=true、显示项目/实例选择条、不抢焦、不关手机侧栏）；
+    // 只读或 startNew === false 时停留在无选择条的纯欢迎空态，并清理关联视图、creating 与可选 #thread。
+    showWelcome: (opts?: { readonly startNew?: boolean; readonly clearHash?: boolean }) => {
+      const readOnly = Boolean(bundle.auth.getState().readOnly || session?.readOnly);
+      const startNew = opts?.startNew !== false && !readOnly;
+      setRelatedBackPending(false);
+      setRelatedSessionView(null);
+      if (startNew) {
+        setSuppressAutomaticNewChat(false);
+      }
+      if (typeof uiBridgeHandlers.showWelcome === "function") {
+        uiBridgeHandlers.showWelcome({ startNew, clearHash: opts?.clearHash === true });
+        return;
+      }
       workspaceStores.syncFromCoreState({ selectedThreadId: null });
+      if (opts?.clearHash === true) {
+        syncNewChatHash({ replace: true });
+      }
     },
   });
   const notificationOpen = createNotificationOpenController({
@@ -2692,7 +2713,11 @@ function createRuntimeAssembly(
     showWelcome: opts => {
       setRelatedBackPending(false);
       setRelatedSessionView(null);
-      workspaceStores.syncFromCoreState({ selectedThreadId: null });
+      if (typeof uiBridgeHandlers.showWelcome === "function") {
+        uiBridgeHandlers.showWelcome({ startNew: false, clearHash: opts?.clearHash === true });
+      } else {
+        workspaceStores.syncFromCoreState({ selectedThreadId: null });
+      }
       if (opts?.clearHash === true) {
         syncNewChatHash({ replace: true });
       }
