@@ -6,11 +6,12 @@
  *   改为 12px → 35%（alpha 0.35）右侧线性透明度渐隐（CSS mask-image）；
  * - 仅当标签文本实际发生水平溢出（scrollWidth > clientWidth + 1）时写入 data-quote-overflow="true"，
  *   未溢出的短文案保持 100% 实色清晰，不发生误淡出；
+ * - 同时复用覆盖右侧标签页标题 .workspace-reader-tab-title（其在 workspace-app.css 单独使用 16px → transparent 渐隐）；
  * - 挂在工作区根容器与 Portal 引用预览浮层头部，零重复逻辑覆盖 React 组件、ProseMirror 原子节点与 Markdown HTML 渲染节点。
  */
 
 export const QUOTE_FADE_LABEL_SELECTOR =
-  ".inline-skill-name, .inline-file-name, .inline-quote-label, .quote-pill-label, .message-quote-label, .quote-preview-title, .quote-preview-path, .user-file-attachment-label, .composer-attachment-caption";
+  ".inline-skill-name, .inline-file-name, .inline-quote-label, .quote-pill-label, .message-quote-label, .quote-preview-title, .quote-preview-path, .user-file-attachment-label, .composer-attachment-caption, .workspace-reader-tab-title";
 export const QUOTE_OVERFLOW_ATTR = "data-quote-overflow";
 const OVERFLOW_TOLERANCE_PX = 1;
 

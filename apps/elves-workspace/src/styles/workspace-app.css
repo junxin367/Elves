@@ -460,6 +460,18 @@
   }
 }
 
+/* 用户要求（2026-12-24，方案 E 调整 pr 为 6px）：右侧标签标题取消 "..." 省略号，
+ * 仅在水平溢出（由 quoteOverflowObserver 写入 data-quote-overflow="true"）时右缘应用 16px → transparent 线性渐隐，
+ * 兼容深浅色、半透顶栏与自定义背景图且短标题保持实色；与 ReaderTabBar.tsx 的 .workspace-reader-tab-title 联动。 */
+.workspace-reader-tab-title {
+  text-overflow: clip;
+}
+
+.workspace-reader-tab-title[data-quote-overflow="true"] {
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 16px), transparent 100%);
+  mask-image: linear-gradient(to right, #000 calc(100% - 16px), transparent 100%);
+}
+
 /* 对齐 6072e9be6 features.css:2201：存在背景图片时设置子导航选中项改用文字色 8% 半透明底，透出底图，
    不沿用以不透明 --side 混色得到的 --appearance-nav-selection（否则选中块呈灰白实色、与底图色调脱节）。 */
 :root[data-has-background="true"] [data-testid="settings-page"] > aside [aria-current="page"] {

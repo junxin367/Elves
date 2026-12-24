@@ -2297,10 +2297,33 @@ test("PKG-S1-READER-01：React #185 同代次重置幂等、Cargo.lock Shiki 增
   );
   assert.match(
     tabBarSrc,
-    /workspace-reader-tab-select[^"]*rounded-\[7px\][^"]*py-\[5px\] pr-\[5px\] pl-\[9px\]/,
-    "UIP-0312：标签按钮须恢复 5px 5px 5px 9px 内边距与 7px 圆角",
+    /workspace-reader-tab-select[^"]*rounded-\[7px\][^"]*py-\[5px\] pr-\[6px\] pl-\[9px\]/,
+    "2026-12-24：标签按钮须使用 5px 6px 5px 9px 内边距（标题两侧均 6px）与 7px 圆角",
   );
-  assert.match(tabBarSrc, /workspace-reader-tab-close[^"]*mr-\[3px\]/, "UIP-0312：标签关闭按钮 mr-[3px] 使最小宽标签按钮宽 71px");
+  assert.doesNotMatch(tabBarSrc, /workspace-reader-tab-select[^"]*max-w-\[185px\]/, "2026-12-24：主按钮须移除 max-w-[185px] 使标签放满外框 220px");
+  assert.match(
+    tabBarSrc,
+    /workspace-reader-tab-title min-w-0 flex-1 overflow-hidden whitespace-nowrap/,
+    "2026-12-24：标签标题须取消 truncate 改为尾部 16px 线性渐隐",
+  );
+  assert.doesNotMatch(tabBarSrc, /workspace-reader-tab-title[^"]*truncate/, "2026-12-24：标签标题不得保留 ... truncate");
+  assert.match(tabBarSrc, /syncQuoteOverflowInRoot\(/, "2026-12-24：ReaderTabBar 须复用 syncQuoteOverflowInRoot 同步溢出渐隐标记");
+  assert.match(
+    tabBarSrc,
+    /workspace-reader-tab-close[^"]*mr-\[4px\]/,
+    "2026-12-24：标签关闭按钮 mr-[4px] 使上/下/右三边等距（内 4px / 外 5px），最小宽标签按钮宽 70px",
+  );
+  const appSheet = loadUiStylesheet("app-workspace");
+  const tabTitleBaseDecls = appSheet.getDeclarationEntries(".workspace-reader-tab-title");
+  assert.ok(
+    tabTitleBaseDecls.some(d => d.prop === "text-overflow" && d.value === "clip"),
+    ".workspace-reader-tab-title 须设置 text-overflow: clip",
+  );
+  const tabTitleFadeDecls = appSheet.getDeclarationEntries('.workspace-reader-tab-title[data-quote-overflow="true"]');
+  assert.ok(
+    tabTitleFadeDecls.some(d => d.prop === "mask-image" && d.value.includes("calc(100% - 16px)") && d.value.includes("transparent 100%")),
+    '.workspace-reader-tab-title[data-quote-overflow="true"] 须应用 16px → transparent 右侧线性渐隐',
+  );
   assert.match(tabBarSrc, /aria-label="隐藏标签页"\s+aria-expanded=\{panelOpen\}/, "UIP-0043 / UIP-0315：展开态显隐开关按钮须声明 aria-expanded={panelOpen}");
   assert.doesNotMatch(tabBarSrc, /workspace-reader-new-tab[^"]*transition-colors/, "UIP-0316：新建标签（+）按钮须沿用基线 0.15s ease 过渡");
   assert.doesNotMatch(tabBarSrc, /workspace-reader-toggle[^"]*transition-colors/, "UIP-0316：显隐开关按钮须沿用基线 0.15s ease 过渡");
@@ -2353,8 +2376,8 @@ test("PKG-S2-TABS-01：标签栏新标签图标/配色、新建与关闭按钮�
   assert.doesNotMatch(tabBarSrc, /workspace-reader-new-tab[^"]*mb-\[9\.5px\]/, "悬浮圆角标签：+ 按钮由顶栏 items-center 自动居中（top=9.5px）");
   assert.doesNotMatch(tabBarSrc, /workspace-reader-toggle[^"]*mb-\[9\.5px\]/, "悬浮圆角标签：显隐开关由顶栏 items-center 自动居中（top=9.5px）");
 
-  // UIP-0042 / UIP-0043 / UIP-0044 / UIP-0045 / UIP-0047：关闭按钮边距、容器与 tablist 无障碍名称；标签及关闭按钮的提示行为由 workspace-tabs DOM 用例覆盖。
-  assert.match(tabBarSrc, /workspace-reader-tab-close[^"]*mr-\[3px\]/, "UIP-0042：标签关闭按钮须保持 mr-[3px]");
+  // 2026-12-24（更新原 UIP-0042）：关闭按钮边距调整为 mr-[4px] 实现上/下/右三边等距（内 4px / 外 5px，同心圆角 5px）；容器与 tablist 无障碍名称保留。
+  assert.match(tabBarSrc, /workspace-reader-tab-close[^"]*mr-\[4px\]/, "2026-12-24：标签关闭按钮须保持 mr-[4px]");
   assert.match(tabBarSrc, /aria-label="隐藏标签页"\s+aria-expanded=\{panelOpen\}/, "UIP-0043：展开态显隐开关须声明 aria-expanded={panelOpen}");
   assert.match(readerSrc, /<aside[\s\S]{0,120}aria-label="工作区标签面板"/, "UIP-0044：右侧多标签面板容器 aria-label 须为「工作区标签面板」");
   assert.match(tabBarSrc, /role="tablist"\s+aria-label="工作区标签页"/, "UIP-0045：tablist 容器 aria-label 须为「工作区标签页」");

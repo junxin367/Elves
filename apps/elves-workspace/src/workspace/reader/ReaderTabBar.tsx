@@ -1,5 +1,6 @@
 import { ContextMenu, type ContextMenuItem, type ContextMenuPoint, FileIcon, Icon, type IconName, Spinner, cn, pulseEnteringAttribute } from "@elves/ui";
 import { type KeyboardEvent, type MouseEvent, type ReactNode, type WheelEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { syncQuoteOverflowInRoot } from "../conversation/quoteOverflowObserver";
 import { resolveReaderTabKeyAction, resolveSideThreadStatusBadge } from "./changesModels";
 import type { ReaderSessionDisplayState, ReaderSideSessionData, ReaderTab, ReaderTabKind } from "./readerStore";
 
@@ -292,7 +293,11 @@ function ReaderTabItem({
         isActive && "selected",
       )}
     >
-      {/* 按 v0.1.3 基线还原（UIP-0309 / UIP-0312）：标签按钮维持 font-size 12px、line-height normal、padding 5px 5px 5px 9px 与 7px 圆角，配合关闭按钮 mr-[3px] 使最小宽标签下按钮宽 71px。 */}
+      {/* 用户要求（2026-12-24，方案 E 调整 pr 为 6px）：
+          - 保留外框 34px 高、100px–220px 宽、10px 圆角与 1px 描边；移除主按钮 max-w-[185px] 使长标签放满 220px（按钮上限 190px、标题槽 155px）；
+          - 主按钮维持 font-size 12px、line-height normal、7px 圆角、pl-[9px] / gap-[6px]，pr 由 5px 改为 6px 使标题左右均保持 6px 间距；
+          - 标题取消 truncate（... 省略号）避免中文整字截断死区，改为复用 quoteOverflowObserver 在真实溢出时右缘 16px → transparent 线性渐隐；
+          - 配合关闭按钮 mr-[4px] 使最小宽 100px 标签下按钮宽 70px（100 - 2 - 24 - 4）。 */}
       {/* 用户要求（2026-12-20）：标签页禁止原生 hover 提示（移除 title，保留 aria-label 无障碍名称）。 */}
       <button
         ref={node => onRegisterButton(index, node)}
@@ -303,13 +308,14 @@ function ReaderTabItem({
         tabIndex={isActive ? 0 : -1}
         onClick={() => onSelect(tab.id)}
         onKeyDown={event => onKeyDown(event, index, tab.id)}
-        className="workspace-reader-tab-select elves-focus-ring flex h-full min-w-0 max-w-[185px] flex-1 cursor-pointer items-center gap-[6px] rounded-[7px] border-0 bg-transparent py-[5px] pr-[5px] pl-[9px] text-left text-[length:var(--control-font-size-sm,12px)] font-normal leading-[normal] text-inherit outline-none"
+        className="workspace-reader-tab-select elves-focus-ring flex h-full min-w-0 flex-1 cursor-pointer items-center gap-[6px] rounded-[7px] border-0 bg-transparent py-[5px] pr-[6px] pl-[9px] text-left text-[length:var(--control-font-size-sm,12px)] font-normal leading-[normal] text-inherit outline-none"
       >
         {renderTabLeadingIcon(tab, sideState)}
-        <span className="min-w-0 flex-1 truncate">{displayTitle}</span>
+        <span className="workspace-reader-tab-title min-w-0 flex-1 overflow-hidden whitespace-nowrap">{displayTitle}</span>
       </button>
       {/* 用户要求关闭按钮保留 24×24 占位防标题抖动；桌面态默认 invisible（含激活态不常显），仅 hover/聚焦或无悬停触屏显现（T-03） */}
-      {/* 用户要求（2026-12-20）：标签页内关闭按钮同步移除原生 title 提示，保留 aria-label 为「关闭<标题>」与 mr-[3px]。 */}
+      {/* 用户要求（2026-12-20）：标签页内关闭按钮同步移除原生 title 提示，保留 aria-label 为「关闭<标题>」；
+          用户要求（2026-12-24）：mr 由 3px 改为 4px，使 24×24 关闭按钮在 34px 高（内高 32px）外框内上/下/右内距全为 4px、含 1px 边框外距全为 5px，与外圆角 10px 满足同心圆角（10 - 5 = 5px）。 */}
       <button
         type="button"
         aria-label={`关闭${displayTitle}`}
@@ -319,7 +325,7 @@ function ReaderTabItem({
           onClose(tab.id);
         }}
         className={cn(
-          "workspace-reader-tab-close elves-focus-ring mr-[3px] inline-grid h-6 w-6 shrink-0 cursor-pointer place-items-center rounded-[5px] border-0 bg-transparent p-0 text-[16px] leading-none text-muted",
+          "workspace-reader-tab-close elves-focus-ring mr-[4px] inline-grid h-6 w-6 shrink-0 cursor-pointer place-items-center rounded-[5px] border-0 bg-transparent p-0 text-[16px] leading-none text-muted",
           "invisible hover:bg-[color-mix(in_srgb,var(--text)_10%,transparent)] hover:text-fg group-hover:visible focus-visible:visible [@media(hover:none)]:visible",
         )}
       >
@@ -380,6 +386,35 @@ export function ReaderTabBar({
       if (!known.ids.has(tab.id)) pulseEnteringAttribute(tabItemRefs.current.get(tab.id), READER_TAB_ENTER_FALLBACK_MS);
     }
   }, [scopeKey, tabs, panelOpen]);
+
+  // 用户要求（2026-12-24）：标签标题增删、改名或随右侧面板拖宽收缩时同步更新尾部 16px 渐隐标记，短标题保持实色不渐隐。
+  useLayoutEffect(() => {
+    syncQuoteOverflowInRoot(tablistRef.current);
+  }, [tabs, scopeKey, panelOpen]);
+
+  useEffect(() => {
+    const el = tablistRef.current;
+    if (!el || typeof ResizeObserver !== "function") return undefined;
+    let rafId: number | null = null;
+    const observer = new ResizeObserver(() => {
+      if (rafId !== null) return;
+      if (typeof requestAnimationFrame === "function") {
+        rafId = requestAnimationFrame(() => {
+          rafId = null;
+          syncQuoteOverflowInRoot(el);
+        });
+      } else {
+        syncQuoteOverflowInRoot(el);
+      }
+    });
+    observer.observe(el);
+    return () => {
+      if (rafId !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(rafId);
+      }
+      observer.disconnect();
+    };
+  }, []);
 
   // 切回会话时原地恢复该会话标签栏的横向滚动位置
   useEffect(() => {
