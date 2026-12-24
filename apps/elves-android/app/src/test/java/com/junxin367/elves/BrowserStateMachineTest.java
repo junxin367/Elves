@@ -36,6 +36,7 @@ public final class BrowserStateMachineTest {
         testAddressHelperPortSuffixCurlAndFirstGlyph();
         testWorkspacePreviewCrossDirectoryAssetsAndIsolation();
         testRoutePolicyRelativeLocalFileDetection();
+        testDisplayModePolicyTabletReplacementAndMigration();
         System.out.println("BrowserStateMachineTest: ALL " + passed + " tests passed.");
     }
 
@@ -765,6 +766,93 @@ public final class BrowserStateMachineTest {
             "外部域名伪造路径不得提取 threadId");
         checkEquals("", BrowserRoutePolicy.workspaceViewDisplay("https://harness.example", spoofWorkspaceUrl),
             "外部域名伪造路径不得显示为本地文件");
+        passed++;
+    }
+
+    private static void testDisplayModePolicyTabletReplacementAndMigration() {
+        checkEquals(3, BrowserDisplayModePolicy.ORDERED_MODES.length, "网站显示方式应固定为 3 档");
+        checkEquals(BrowserDisplayModePolicy.MODE_ANDROID, BrowserDisplayModePolicy.ORDERED_MODES[0], "第 1 档应为手机版");
+        checkEquals(BrowserDisplayModePolicy.MODE_TABLET, BrowserDisplayModePolicy.ORDERED_MODES[1], "第 2 档应为平板版");
+        checkEquals(BrowserDisplayModePolicy.MODE_DESKTOP, BrowserDisplayModePolicy.ORDERED_MODES[2], "第 3 档应为电脑版");
+        checkEquals("手机版", BrowserDisplayModePolicy.label(BrowserDisplayModePolicy.MODE_ANDROID), "android 文案");
+        checkEquals("平板版", BrowserDisplayModePolicy.label(BrowserDisplayModePolicy.MODE_TABLET), "tablet 文案");
+        checkEquals("电脑版", BrowserDisplayModePolicy.label(BrowserDisplayModePolicy.MODE_DESKTOP), "desktop 文案");
+
+        check(BrowserDisplayModePolicy.isValidMode("android"), "应接受 android");
+        check(BrowserDisplayModePolicy.isValidMode("tablet"), "应接受 tablet");
+        check(BrowserDisplayModePolicy.isValidMode("desktop"), "应接受 desktop");
+        check(!BrowserDisplayModePolicy.isValidMode("iphone"), "写入不再接受旧 iphone 模式");
+        check(!BrowserDisplayModePolicy.isValidMode(""), "空模式无效");
+        check(!BrowserDisplayModePolicy.isValidMode(null), "null 模式无效");
+
+        checkEquals(BrowserDisplayModePolicy.MODE_TABLET,
+            BrowserDisplayModePolicy.normalizeStoredMode("iphone"),
+            "历史持久化的 iphone 模式读取时应平滑迁移为 tablet");
+        checkEquals(BrowserDisplayModePolicy.MODE_TABLET,
+            BrowserDisplayModePolicy.normalizeStoredMode("tablet"), "tablet 保持不变");
+        checkEquals(BrowserDisplayModePolicy.MODE_DESKTOP,
+            BrowserDisplayModePolicy.normalizeStoredMode("desktop"), "desktop 保持不变");
+        checkEquals(BrowserDisplayModePolicy.MODE_ANDROID,
+            BrowserDisplayModePolicy.normalizeStoredMode("unknown"), "未知历史值应回落 android");
+        checkEquals(BrowserDisplayModePolicy.MODE_ANDROID,
+            BrowserDisplayModePolicy.normalizeStoredMode(null), "null 历史值应回落 android");
+
+        checkEquals(0, BrowserDisplayModePolicy.viewportWidth("android"), "手机版不覆盖视口宽度");
+        check(!BrowserDisplayModePolicy.usesWideViewportOverride("android"), "手机版不走宽视口覆盖");
+        checkEquals("", BrowserDisplayModePolicy.viewportOverrideScript(0), "宽度 <= 0 不生成覆盖脚本");
+
+        checkEquals(820, BrowserDisplayModePolicy.viewportWidth("tablet"), "平板版应使用 820px 视口");
+        check(BrowserDisplayModePolicy.usesWideViewportOverride("tablet"), "平板版应启用宽视口覆盖");
+        String tabletScript = BrowserDisplayModePolicy.viewportOverrideScript(820);
+        check(tabletScript.contains("width=820") && !tabletScript.contains("width=1280"),
+            "平板版视口脚本应注入 width=820");
+
+        checkEquals(1280, BrowserDisplayModePolicy.viewportWidth("desktop"), "电脑版应保持 1280px 视口");
+        check(BrowserDisplayModePolicy.usesWideViewportOverride("desktop"), "电脑版应启用宽视口覆盖");
+        String desktopScript = BrowserDisplayModePolicy.viewportOverrideScript(1280);
+        check(desktopScript.contains("width=1280") && !desktopScript.contains("width=820"),
+            "电脑版视口脚本应注入 width=1280");
+
+        String sourceUa = "Mozilla/5.0 (Linux; Android 14; Pixel 8 Build/AP1A) "
+            + "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/131.0.6778.135 Mobile Safari/537.36";
+        String androidUa = BrowserDisplayModePolicy.userAgent("android", sourceUa);
+        String tabletUa = BrowserDisplayModePolicy.userAgent("tablet", sourceUa);
+        String desktopUa = BrowserDisplayModePolicy.userAgent("desktop", sourceUa);
+        check(androidUa.contains("Android 14; K") && androidUa.contains("Chrome/131.0.6778.135")
+            && androidUa.contains(" Mobile Safari/537.36"), "手机版 UA 应保留 Mobile 词元");
+        check(tabletUa.contains("Android 14; K") && tabletUa.contains("Chrome/131.0.6778.135")
+            && tabletUa.endsWith(" Safari/537.36") && !tabletUa.contains("Mobile")
+            && !tabletUa.contains("iPhone") && !tabletUa.contains("iPad"),
+            "平板版 UA 应采用非 Mobile 的 Android Chromium 平板 UA");
+        check(desktopUa.contains("Windows NT 10.0; Win64; x64") && desktopUa.contains("Chrome/131.0.6778.135")
+            && !desktopUa.contains("Mobile"), "电脑版 UA 应保持桌面 Windows Chrome");
+
+        String fallbackTabletUa = BrowserDisplayModePolicy.userAgent("tablet", null);
+        check(fallbackTabletUa.contains("Android 13; K") && fallbackTabletUa.contains("Chrome/120.0.0.0"),
+            "缺少原始 UA 时应使用默认 Android 13 与 Chrome 120 兜底");
+
+        BrowserDisplayModePolicy.MetadataSpec androidMeta =
+            BrowserDisplayModePolicy.metadataSpec("android", sourceUa);
+        check(androidMeta.mobile() && "Android".equals(androidMeta.platform())
+            && "14".equals(androidMeta.platformVersion()) && !androidMeta.use64Bitness()
+            && androidMeta.formFactor() == BrowserDisplayModePolicy.FormFactor.MOBILE,
+            "手机版 Client Hints 规格不正确");
+
+        BrowserDisplayModePolicy.MetadataSpec tabletMeta =
+            BrowserDisplayModePolicy.metadataSpec("tablet", sourceUa);
+        check(!tabletMeta.mobile() && "Android".equals(tabletMeta.platform())
+            && "14".equals(tabletMeta.platformVersion()) && "arm".equals(tabletMeta.architecture())
+            && !tabletMeta.use64Bitness()
+            && tabletMeta.formFactor() == BrowserDisplayModePolicy.FormFactor.TABLET,
+            "平板版 Client Hints 应声明 mobile=false、Android 平台与 TABLET 形态");
+
+        BrowserDisplayModePolicy.MetadataSpec desktopMeta =
+            BrowserDisplayModePolicy.metadataSpec("desktop", sourceUa);
+        check(!desktopMeta.mobile() && "Windows".equals(desktopMeta.platform())
+            && "10.0.0".equals(desktopMeta.platformVersion()) && "x86".equals(desktopMeta.architecture())
+            && desktopMeta.use64Bitness()
+            && desktopMeta.formFactor() == BrowserDisplayModePolicy.FormFactor.DESKTOP,
+            "电脑版 Client Hints 规格不正确");
         passed++;
     }
 

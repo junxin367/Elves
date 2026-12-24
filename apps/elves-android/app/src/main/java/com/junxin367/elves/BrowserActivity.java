@@ -1596,11 +1596,12 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         LinearLayout seg = row();
         seg.setPadding(dp(3), dp(3), dp(3), dp(3));
         seg.setBackground(rounded(surface, line, 9));
-        String[] labels = {"手机版", "电脑版", "iPhone"};
-        String[] modes = {BrowserPreferences.UA_ANDROID, BrowserPreferences.UA_DESKTOP, BrowserPreferences.UA_IPHONE};
-        for (int i = 0; i < 3; i++) {
+        // 顺序统一由 BrowserDisplayModePolicy.ORDERED_MODES 维护（手机版 / 平板版 / 电脑版），
+        // 设置页与底部工具抽屉共用该顺序，确保三档宽度梯度与高亮同步一致。
+        String[] modes = BrowserDisplayModePolicy.ORDERED_MODES;
+        for (int i = 0; i < modes.length; i++) {
             final String mode = modes[i];
-            final String label = labels[i];
+            final String label = BrowserDisplayModePolicy.label(mode);
             Button btn = textButton(label, () -> {
                 if (!ready || session == null) return;
                 if (closeSheetOnPick && !sheetVisibleState) return;
@@ -1630,8 +1631,8 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
     }
 
     private void syncUaButtons(Button[] buttons, String current) {
-        String[] modes = {BrowserPreferences.UA_ANDROID, BrowserPreferences.UA_DESKTOP, BrowserPreferences.UA_IPHONE};
-        for (int i = 0; i < 3; i++) {
+        String[] modes = BrowserDisplayModePolicy.ORDERED_MODES;
+        for (int i = 0; i < modes.length && i < buttons.length; i++) {
             if (buttons[i] == null) continue;
             boolean selected = modes[i].equals(current);
             buttons[i].setTextColor(selected ? onAccent() : muted);
@@ -3887,9 +3888,7 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
     }
 
     private String userAgentLabel(String mode) {
-        if (BrowserPreferences.UA_DESKTOP.equals(mode)) return "电脑版";
-        if (BrowserPreferences.UA_IPHONE.equals(mode)) return "iPhone";
-        return "手机版";
+        return BrowserDisplayModePolicy.label(mode);
     }
 
     private String recordLabel(String title, String target) {

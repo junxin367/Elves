@@ -14,9 +14,9 @@ import java.util.List;
 final class BrowserPreferences {
     static final int HISTORY_LIMIT = 200;
     static final int BOOKMARK_LIMIT = 100;
-    static final String UA_ANDROID = "android";
-    static final String UA_DESKTOP = "desktop";
-    static final String UA_IPHONE = "iphone";
+    static final String UA_ANDROID = BrowserDisplayModePolicy.MODE_ANDROID;
+    static final String UA_TABLET = BrowserDisplayModePolicy.MODE_TABLET;
+    static final String UA_DESKTOP = BrowserDisplayModePolicy.MODE_DESKTOP;
     static final class HistoryEntry {
         final String url;
         final String title;
@@ -146,12 +146,12 @@ final class BrowserPreferences {
     }
 
     String loadUserAgentMode(String origin) {
-        String mode = store.getString(DISPLAY_MODE_PREFIX + origin, UA_ANDROID);
-        return UA_DESKTOP.equals(mode) || UA_IPHONE.equals(mode) ? mode : UA_ANDROID;
+        return BrowserDisplayModePolicy.normalizeStoredMode(
+            store.getString(DISPLAY_MODE_PREFIX + origin, UA_ANDROID));
     }
 
     void saveUserAgentMode(String origin, String mode) {
-        if (!UA_ANDROID.equals(mode) && !UA_DESKTOP.equals(mode) && !UA_IPHONE.equals(mode))
+        if (!BrowserDisplayModePolicy.isValidMode(mode))
             throw new IllegalArgumentException("网站显示方式无效");
         if (!store.edit().putString(DISPLAY_MODE_PREFIX + origin, mode).commit())
             throw new IllegalStateException("网站显示方式保存失败，请重试");

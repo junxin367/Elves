@@ -51,8 +51,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
@@ -123,17 +121,6 @@ final class BrowserSession {
     }
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final int DIAGNOSTIC_EVENT_LIMIT = 300;
-    // Desktop mode lays the page out at this width instead of the page's device-width viewport.
-    private static final int DESKTOP_VIEWPORT_WIDTH = 1280;
-    private static final String DESKTOP_VIEWPORT_SCRIPT = "(function(){if(window.top!==window)return;"
-        + "var content='width=" + DESKTOP_VIEWPORT_WIDTH + "';"
-        + "function apply(){var metas=document.querySelectorAll('meta[name=viewport]');"
-        + "if(metas.length===0){if(!document.head)return;var meta=document.createElement('meta');"
-        + "meta.name='viewport';document.head.appendChild(meta);metas=[meta];}"
-        + "for(var i=0;i<metas.length;i++){if(metas[i].getAttribute('content')!==content)"
-        + "metas[i].setAttribute('content',content);}}"
-        + "apply();new MutationObserver(apply).observe(document,{childList:true,subtree:true,"
-        + "attributes:true,attributeFilter:['name','content']});})();";
     private static final String CREDENTIAL_BRIDGE_NAME = "__elvesCredentialRecorder";
     private static final String NETWORK_BRIDGE_NAME = "__elvesNetworkRecorder";
     private static final String CREDENTIAL_COLLECTOR_SCRIPT = """
@@ -557,10 +544,11 @@ final class BrowserSession {
         String localFileOrigin = "";
         WorkspaceDocumentApproval approvedWorkspaceDocument;
         PreviewNavigation previewNavigation;
-        ScriptHandler desktopViewportScript;
+        ScriptHandler viewportScript;
+        int viewportScriptWidth;
         ScriptHandler networkCollectorScript;
         ScriptHandler credentialCollectorScript;
-        boolean desktopRootScrollLocked;
+        boolean wideViewportRootScrollLocked;
         boolean networkFallbackReloaded;
         Bitmap thumbnail;
         boolean closed;
@@ -617,11 +605,12 @@ final class BrowserSession {
     private boolean webEnteredFromHome;
     private String mobileUserAgent = "";
     private String androidUserAgent = "";
+    private String tabletUserAgent = "";
     private String desktopUserAgent = "";
-    private String iphoneUserAgent = "";
     private String userAgentMode;
-    private boolean desktopRootScrollLocked;
-    private ScriptHandler desktopViewportScript;
+    private boolean wideViewportRootScrollLocked;
+    private ScriptHandler viewportScript;
+    private int viewportScriptWidth;
     private ScriptHandler networkCollectorScript;
     private ScriptHandler credentialCollectorScript;
     private final ArrayDeque<DiagnosticEvent> diagnosticEvents = new ArrayDeque<>();
@@ -630,7 +619,7 @@ final class BrowserSession {
     private final Map<String, ArrayDeque<DiagnosticEvent>> pendingNetworkEvents = new HashMap<>();
     private final Set<String> performanceResourceKeys = new HashSet<>();
     private long nextDiagnosticId;
-    private final Runnable desktopRootScrollPolicyRefresh = this::updateDesktopRootScrollPolicy;
+    private final Runnable wideViewportRootScrollPolicyRefresh = this::updateWideViewportRootScrollPolicy;
     private final Runnable diagnosticRefresh = () -> {
         if (!closed && listener != null) listener.changed();
     };
@@ -833,7 +822,7 @@ final class BrowserSession {
         WebView wv = new WebView(context);
         Tab tab = new Tab(nextTabId++, wv);
         wv.setOnScrollChangeListener((webView, scrollX, scrollY, oldScrollX, oldScrollY) -> {
-            if (tab == activeTab && desktopRootScrollLocked && scrollY != 0) {
+            if (tab == activeTab && wideViewportRootScrollLocked && scrollY != 0) {
                 webView.scrollTo(scrollX, 0);
             }
         });
@@ -864,9 +853,9 @@ final class BrowserSession {
         try {
             if (mobileUserAgent.isEmpty()) {
                 mobileUserAgent = settings.getUserAgentString();
-                androidUserAgent = androidUserAgent(mobileUserAgent);
-                desktopUserAgent = desktopUserAgent(mobileUserAgent);
-                iphoneUserAgent = iphoneUserAgent();
+                androidUserAgent = BrowserDisplayModePolicy.androidUserAgent(mobileUserAgent);
+                tabletUserAgent = BrowserDisplayModePolicy.tabletUserAgent(mobileUserAgent);
+                desktopUserAgent = BrowserDisplayModePolicy.desktopUserAgent(mobileUserAgent);
                 userAgentMode = preferences.loadUserAgentMode(identity.origin());
             }
             applyDisplayModeForTab(tab, settings);
@@ -874,8 +863,8 @@ final class BrowserSession {
             if (userAgentMode == null || userAgentMode.isEmpty()) {
                 mobileUserAgent = "";
                 androidUserAgent = "";
+                tabletUserAgent = "";
                 desktopUserAgent = "";
-                iphoneUserAgent = "";
                 userAgentMode = BrowserPreferences.UA_ANDROID;
             }
             diagnostic("native.browser.ua", DiagnosticsPolicy.fields(
@@ -911,8 +900,8 @@ final class BrowserSession {
                 progress = value;
                 tab.progress = value;
                 changed();
-                if (value >= 100 && BrowserPreferences.UA_DESKTOP.equals(userAgentMode)) {
-                    MAIN.postDelayed(desktopRootScrollPolicyRefresh, 250L);
+                if (value >= 100 && BrowserDisplayModePolicy.usesWideViewportOverride(userAgentMode)) {
+                    MAIN.postDelayed(wideViewportRootScrollPolicyRefresh, 250L);
                 }
             }
             @Override public void onReceivedTitle(WebView webView, String title) {
@@ -1128,9 +1117,9 @@ final class BrowserSession {
                 if (!result.accepted()) return;
                 syncNavMirror();
                 if (result.shouldClearHistory()) webView.clearHistory();
-                if (BrowserPreferences.UA_DESKTOP.equals(userAgentMode)) {
+                if (BrowserDisplayModePolicy.usesWideViewportOverride(userAgentMode)) {
                     webView.scrollTo(0, webView.getScrollY());
-                    MAIN.postDelayed(desktopRootScrollPolicyRefresh, 120L);
+                    MAIN.postDelayed(wideViewportRootScrollPolicyRefresh, 120L);
                 }
                 webView.setVisibility(View.VISIBLE);
                 if (result.failed()) {
@@ -1192,9 +1181,9 @@ final class BrowserSession {
                 changed();
             }
             @Override public void onScaleChanged(WebView webView, float oldScale, float newScale) {
-                if (tab == activeTab && BrowserPreferences.UA_DESKTOP.equals(userAgentMode)) {
-                    MAIN.removeCallbacks(desktopRootScrollPolicyRefresh);
-                    MAIN.post(desktopRootScrollPolicyRefresh);
+                if (tab == activeTab && BrowserDisplayModePolicy.usesWideViewportOverride(userAgentMode)) {
+                    MAIN.removeCallbacks(wideViewportRootScrollPolicyRefresh);
+                    MAIN.post(wideViewportRootScrollPolicyRefresh);
                 }
             }
             @Override public void onReceivedError(WebView webView, WebResourceRequest request, WebResourceError failure) {
@@ -1321,10 +1310,11 @@ final class BrowserSession {
         activeTab.localFileOrigin = localFileOrigin;
         activeTab.approvedWorkspaceDocument = approvedWorkspaceDocument;
         activeTab.previewNavigation = previewNavigation;
-        activeTab.desktopViewportScript = desktopViewportScript;
+        activeTab.viewportScript = viewportScript;
+        activeTab.viewportScriptWidth = viewportScriptWidth;
         activeTab.networkCollectorScript = networkCollectorScript;
         activeTab.credentialCollectorScript = credentialCollectorScript;
-        activeTab.desktopRootScrollLocked = desktopRootScrollLocked;
+        activeTab.wideViewportRootScrollLocked = wideViewportRootScrollLocked;
         activeTab.networkFallbackReloaded = networkFallbackReloaded;
     }
 
@@ -1343,16 +1333,20 @@ final class BrowserSession {
         }
         approvedWorkspaceDocument = tab.approvedWorkspaceDocument;
         previewNavigation = tab.previewNavigation;
-        desktopViewportScript = tab.desktopViewportScript;
+        viewportScript = tab.viewportScript;
+        viewportScriptWidth = tab.viewportScriptWidth;
         networkCollectorScript = tab.networkCollectorScript;
         credentialCollectorScript = tab.credentialCollectorScript;
-        desktopRootScrollLocked = tab.desktopRootScrollLocked;
+        wideViewportRootScrollLocked = tab.wideViewportRootScrollLocked;
         networkFallbackReloaded = tab.networkFallbackReloaded;
     }
 
     private void destroyTab(Tab tab) {
         if (tab == null || tab.closed) return;
         tab.closed = true;
+        tab.viewportScript = null;
+        tab.viewportScriptWidth = 0;
+        tab.wideViewportRootScrollLocked = false;
         if (tab.thumbnail != null) {
             if (!tab.thumbnail.isRecycled()) tab.thumbnail.recycle();
             tab.thumbnail = null;
@@ -1913,6 +1907,7 @@ final class BrowserSession {
         return title == null ? "" : title.trim();
     }
     void clearDiagnosticEvents() {
+        MAIN.removeCallbacks(wideViewportRootScrollPolicyRefresh);
         MAIN.removeCallbacks(diagnosticRefresh);
         synchronized (diagnosticEvents) {
             diagnosticEvents.clear();
@@ -2014,9 +2009,7 @@ final class BrowserSession {
         changed();
     }
     void saveUserAgentMode(String mode, Runnable complete) {
-        if (!BrowserPreferences.UA_ANDROID.equals(mode)
-            && !BrowserPreferences.UA_DESKTOP.equals(mode)
-            && !BrowserPreferences.UA_IPHONE.equals(mode)) {
+        if (!BrowserDisplayModePolicy.isValidMode(mode)) {
             throw new IllegalArgumentException("网站显示方式无效");
         }
         if (closed || userAgentMode.equals(mode)) {
@@ -2025,6 +2018,7 @@ final class BrowserSession {
         }
         userAgentMode = mode;
         preferences.saveUserAgentMode(identity.origin(), mode);
+        MAIN.removeCallbacks(wideViewportRootScrollPolicyRefresh);
         for (Tab tab : tabs) {
             if (tab.webView != null) applyDisplayModeForTab(tab, tab.webView.getSettings());
         }
@@ -2499,6 +2493,7 @@ final class BrowserSession {
 
     private void scheduleDiagnosticRefresh() {
         diagnosticsVersion.incrementAndGet();
+        MAIN.removeCallbacks(wideViewportRootScrollPolicyRefresh);
         MAIN.removeCallbacks(diagnosticRefresh);
         MAIN.postDelayed(diagnosticRefresh, 120L);
     }
@@ -2576,22 +2571,25 @@ final class BrowserSession {
     }
     private void applyDisplayModeForTab(Tab tab, WebSettings settings) {
         if (tab == null || tab.webView == null || settings == null) return;
-        boolean desktop = BrowserPreferences.UA_DESKTOP.equals(userAgentMode);
-        tab.desktopRootScrollLocked = false;
-        if (tab == activeTab) desktopRootScrollLocked = false;
+        int viewportWidth = BrowserDisplayModePolicy.viewportWidth(userAgentMode);
+        boolean wideViewport = viewportWidth > 0;
+        tab.wideViewportRootScrollLocked = false;
+        if (tab == activeTab) wideViewportRootScrollLocked = false;
         String userAgent = BrowserPreferences.UA_DESKTOP.equals(userAgentMode)
             ? desktopUserAgent
-            : BrowserPreferences.UA_IPHONE.equals(userAgentMode)
-            ? iphoneUserAgent : androidUserAgent;
+            : BrowserPreferences.UA_TABLET.equals(userAgentMode)
+            ? tabletUserAgent : androidUserAgent;
         settings.setUserAgentString(userAgent);
         workspaceUserAgent = userAgent;
         settings.setUseWideViewPort(true);
         settings.setLoadWithOverviewMode(true);
-        settings.setLayoutAlgorithm(desktop
+        // 平板版（820px）与电脑版（1280px）都通过自定义宽视口 + overview 缩放到屏幕，
+        // 统一使用 NORMAL 布局算法，避免 TEXT_AUTOSIZING 破坏多栏与表格排版。
+        settings.setLayoutAlgorithm(wideViewport
             ? WebSettings.LayoutAlgorithm.NORMAL
             : WebSettings.LayoutAlgorithm.TEXT_AUTOSIZING);
-        // Desktop UA must retain pinch zoom as well. The UA changes layout and
-        // server-side content selection; it must not remove the browser's zoom
+        // Wide viewport modes (tablet/desktop) must retain pinch zoom as well. The display mode
+        // changes layout and server-side content selection; it must not remove the browser's zoom
         // gesture or prevent users from fitting more of a page on screen.
         settings.setSupportZoom(true);
         settings.setBuiltInZoomControls(true);
@@ -2600,27 +2598,48 @@ final class BrowserSession {
         tab.webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
         tab.webView.setNestedScrollingEnabled(false);
         applyUserAgentMetadata(settings);
-        applyDesktopViewportForTab(tab, desktop);
+        applyViewportOverrideForTab(tab, viewportWidth);
         if (tab == activeTab) {
             diagnostic("native.browser.display", DiagnosticsPolicy.fields(
                 "phase", "success", "reason", "success"));
         }
     }
-    private void applyDesktopViewportForTab(Tab tab, boolean desktop) {
+    private void applyViewportOverrideForTab(Tab tab, int viewportWidth) {
         if (tab == null || tab.webView == null) return;
-        if (!desktop) {
-            if (tab.desktopViewportScript != null) tab.desktopViewportScript.remove();
-            tab.desktopViewportScript = null;
-            if (tab == activeTab) desktopViewportScript = null;
+        if (viewportWidth <= 0) {
+            if (tab.viewportScript != null) tab.viewportScript.remove();
+            tab.viewportScript = null;
+            tab.viewportScriptWidth = 0;
+            if (tab == activeTab) {
+                viewportScript = null;
+                viewportScriptWidth = 0;
+            }
             return;
         }
-        if (tab.desktopViewportScript == null
-            && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+        // 平板版（820px）与电脑版（1280px）互切时，宽度不同必须先卸载旧脚本再注入新宽度脚本。
+        if (tab.viewportScript != null && tab.viewportScriptWidth == viewportWidth) {
+            return;
+        }
+        if (tab.viewportScript != null) {
+            tab.viewportScript.remove();
+            tab.viewportScript = null;
+            tab.viewportScriptWidth = 0;
+            if (tab == activeTab) {
+                viewportScript = null;
+                viewportScriptWidth = 0;
+            }
+        }
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             // The override is optional; a rejected script must not stop the browser from opening.
             try {
-                tab.desktopViewportScript = WebViewCompat.addDocumentStartJavaScript(
-                    tab.webView, DESKTOP_VIEWPORT_SCRIPT, Collections.singleton("*"));
-                if (tab == activeTab) desktopViewportScript = tab.desktopViewportScript;
+                String script = BrowserDisplayModePolicy.viewportOverrideScript(viewportWidth);
+                tab.viewportScript = WebViewCompat.addDocumentStartJavaScript(
+                    tab.webView, script, Collections.singleton("*"));
+                tab.viewportScriptWidth = viewportWidth;
+                if (tab == activeTab) {
+                    viewportScript = tab.viewportScript;
+                    viewportScriptWidth = viewportWidth;
+                }
             } catch (RuntimeException unavailable) {
                 diagnostic("native.browser.display", DiagnosticsPolicy.fields(
                     "phase", "failure", "errorType", DiagnosticsPolicy.errorType(unavailable),
@@ -2628,16 +2647,16 @@ final class BrowserSession {
             }
         }
     }
-    private void updateDesktopRootScrollPolicy() {
-        if (closed || home || !BrowserPreferences.UA_DESKTOP.equals(userAgentMode)
-            || view.getHeight() <= 0) {
-            desktopRootScrollLocked = false;
+    private void updateWideViewportRootScrollPolicy() {
+        if (closed || home || !BrowserDisplayModePolicy.usesWideViewportOverride(userAgentMode)
+            || view == null || view.getHeight() <= 0) {
+            wideViewportRootScrollLocked = false;
             return;
         }
         int contentHeight = Math.round(view.getContentHeight() * view.getScale());
-        desktopRootScrollLocked = contentHeight > 0 && contentHeight <= view.getHeight() + 8;
-        if (desktopRootScrollLocked) view.scrollTo(view.getScrollX(), 0);
-        String overflowY = desktopRootScrollLocked ? "hidden" : "";
+        wideViewportRootScrollLocked = contentHeight > 0 && contentHeight <= view.getHeight() + 8;
+        if (wideViewportRootScrollLocked) view.scrollTo(view.getScrollX(), 0);
+        String overflowY = wideViewportRootScrollLocked ? "hidden" : "";
         String overflowX = "auto";
         view.evaluateJavascript(
             "(function(){var d=document.documentElement,b=document.body,oy='" + overflowY
@@ -2648,49 +2667,25 @@ final class BrowserSession {
     }
     private void applyUserAgentMetadata(WebSettings settings) {
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.USER_AGENT_METADATA)) return;
-        boolean desktop = BrowserPreferences.UA_DESKTOP.equals(userAgentMode);
-        boolean iphone = BrowserPreferences.UA_IPHONE.equals(userAgentMode);
-        String chrome = chromeVersion(mobileUserAgent);
+        BrowserDisplayModePolicy.MetadataSpec spec =
+            BrowserDisplayModePolicy.metadataSpec(userAgentMode, mobileUserAgent);
         UserAgentMetadata.Builder metadata = new UserAgentMetadata.Builder()
-            .setMobile(!desktop)
-            .setFullVersion(chrome)
-            .setPlatform(desktop ? "Windows" : iphone ? "iOS" : "Android")
-            .setPlatformVersion(desktop ? "10.0.0"
-                : iphone ? "17.0.0" : matchGroup(mobileUserAgent, "Android\\s+([^;)]*)", "13"))
-            .setArchitecture(desktop ? "x86" : "arm")
-            .setBitness(desktop ? 64 : UserAgentMetadata.BITNESS_DEFAULT)
+            .setMobile(spec.mobile())
+            .setFullVersion(BrowserDisplayModePolicy.chromeVersion(mobileUserAgent))
+            .setPlatform(spec.platform())
+            .setPlatformVersion(spec.platformVersion())
+            .setArchitecture(spec.architecture())
+            .setBitness(spec.use64Bitness() ? 64 : UserAgentMetadata.BITNESS_DEFAULT)
             .setWow64(false);
         if (WebViewFeature.isFeatureSupported(WebViewFeature.USER_AGENT_METADATA_FORM_FACTORS)) {
-            metadata.setFormFactors(List.of(
-                desktop ? UserAgentMetadata.FORM_FACTOR_DESKTOP : UserAgentMetadata.FORM_FACTOR_MOBILE));
+            String formFactor = switch (spec.formFactor()) {
+                case DESKTOP -> UserAgentMetadata.FORM_FACTOR_DESKTOP;
+                case TABLET -> UserAgentMetadata.FORM_FACTOR_TABLET;
+                case MOBILE -> UserAgentMetadata.FORM_FACTOR_MOBILE;
+            };
+            metadata.setFormFactors(List.of(formFactor));
         }
         WebSettingsCompat.setUserAgentMetadata(settings, metadata.build());
-    }
-    private static String androidUserAgent(String source) {
-        String chrome = chromeVersion(source);
-        String android = matchGroup(source, "Android\\s+([^;)]*)", "13");
-        return "Mozilla/5.0 (Linux; Android " + android + "; K) "
-            + "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + chrome
-            + " Mobile Safari/537.36";
-    }
-    private static String desktopUserAgent(String source) {
-        String chrome = chromeVersion(source);
-        return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            + "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + chrome
-            + " Safari/537.36";
-    }
-    private static String iphoneUserAgent() {
-        return "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
-            + "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 "
-            + "Mobile/15E148 Safari/604.1";
-    }
-    private static String chromeVersion(String source) {
-        return matchGroup(source, "Chrome/([0-9.]+)", "120.0.0.0");
-    }
-    private static String matchGroup(String source, String expression, String fallback) {
-        if (source == null) return fallback;
-        Matcher matcher = Pattern.compile(expression).matcher(source);
-        return matcher.find() ? matcher.group(1) : fallback;
     }
     private void installCredentialCollectorForTab(Tab tab) {
         if (!credentialRecordingEnabled || tab == null || tab.webView == null) return;
@@ -2954,6 +2949,7 @@ final class BrowserSession {
         previewOrigins.clear();
         workspaceDocuments.close();
         flushCookies();
+        MAIN.removeCallbacks(wideViewportRootScrollPolicyRefresh);
         MAIN.removeCallbacks(diagnosticRefresh);
         proxy.close();
         try { observer.close(); } catch (Exception ignored) { }
