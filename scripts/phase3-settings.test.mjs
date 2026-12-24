@@ -2003,6 +2003,24 @@ test("内置背景图片预设与方案 A 融合卡片：浅色默认晴雾波�
     true,
     "开启背景图时，子智能体详情 36px 元信息条应应用 78% 高不透明轻透底色",
   );
+  assert.equal(
+    hasRule(
+      sel => sel.includes("data-has-background") && sel.includes("new-chat-creation-bar") && !sel.includes("new-chat-git-branch"),
+      "background",
+      val => val.includes("color-mix") && val.includes("var(--side)") && val.includes("78%"),
+    ),
+    true,
+    "开启背景图时，新建会话项目与实例选择条应应用 78% 高不透明轻透底色",
+  );
+  assert.equal(
+    hasRule(
+      sel => sel.includes("data-has-background") && sel.includes("new-chat-git-branch"),
+      "background",
+      val => val.includes("color-mix") && val.includes("var(--text)") && val.includes("5%"),
+    ),
+    true,
+    "开启背景图时，新建会话栏内嵌 Git 分支徽章应改用 5% 前景色薄雾底色避免露出实心块",
+  );
   const readerExtSource = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/ReaderExtensionViews.tsx"), "utf8");
   assert.match(readerExtSource, /data-workspace-surface="card"[\s\S]*?className="task-record-skeleton/);
   assert.match(readerExtSource, /data-workspace-surface="card"[\s\S]*?className="task-record /);

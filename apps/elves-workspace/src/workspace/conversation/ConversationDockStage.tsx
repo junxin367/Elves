@@ -276,6 +276,8 @@ function buildDockPromptComposerBaseProps(params: {
     backend: pane.backend,
     capabilities: pane.capabilities,
     suppressTopContextBars: true,
+    inlineNewChatTop:
+      Boolean(props.creating) && Boolean(props.goalComposerRecovery?.model || (props.relatedOperationBanners?.length ?? 0) > 0 || props.claudeGoalNotice),
     text: props.composerText ?? "",
     onTextChange: nextText => props.onComposerTextChange?.(nextText),
     fileMentions: props.fileMentions,

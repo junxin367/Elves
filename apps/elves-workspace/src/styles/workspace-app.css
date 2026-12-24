@@ -664,17 +664,24 @@
 }
 
 /*
- * 用户要求（2026-12-17）：会话正文中的「已编辑 N 个文件」汇总卡与右侧子智能体详情 36px 元信息条在开启背景图片时增加轻微透明度
- * （保留高不透明度 78% / 图标底框 72%），相比设置页 52% 半透明卡片更稳重、轻微透出底图色调且保持文字与状态徽章高可读性；
+ * 用户要求（2026-12-17 / 2026-12-24）：会话正文中的「已编辑 N 个文件」汇总卡、右侧子智能体详情 36px 元信息条
+ * 以及新建会话顶部项目与实例选择条（[data-role="new-chat-creation-bar"]）在开启背景图片时增加轻微透明度
+ * （保留高不透明度 78% / 图标底框 72% / 分支徽章 5% 前景色薄雾），相比设置页 52% 半透明卡片更稳重、
+ * 轻微透出底图色调并与下方不透明 .composer 自然衔接，同时保持文字、品牌图标与状态徽章高可读性；
  * 无背景图时保持原不透明 bg-side / bg-bg 不变。
  */
 :root[data-has-background="true"] [data-role="edited-files-summary-card"],
-:root[data-has-background="true"] [data-role="subagent-meta-bar"] {
+:root[data-has-background="true"] [data-role="subagent-meta-bar"],
+:root[data-has-background="true"] [data-role="new-chat-creation-bar"] {
   background: color-mix(in srgb, var(--side) 78%, transparent);
 }
 
 :root[data-has-background="true"] [data-role="edited-files-summary-card"] .edited-files-icon {
   background: color-mix(in srgb, var(--bg) 72%, transparent);
+}
+
+:root[data-has-background="true"] [data-role="new-chat-creation-bar"] [data-role="new-chat-git-branch"] {
+  background: color-mix(in srgb, var(--text) 5%, transparent);
 }
 
 /*

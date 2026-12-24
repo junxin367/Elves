@@ -32,16 +32,77 @@ interface FrozenNewChatBarSnapshot {
   readonly selectedInstanceId: string;
 }
 
+interface NewChatCreationBarExitState {
+  readonly isCreating: boolean;
+  readonly isCollapsing: boolean;
+  readonly setExiting: (next: boolean) => void;
+}
+
 /**
- * 新建会话项目/实例条平滑退场壳层（P1）：
+ * 新建会话项目/实例条退场状态机：
  * - 初始非新建态零挂载，进入新建态（false -> true）首帧直出无延迟；
- * - 仅在新建发送受理切入正式会话（true -> false）且未开启减少动态效果时，冻结切出瞬间快照并以 220ms 网格行折叠退场，消除 ~37px 瞬时塌陷。
+ * - 仅在新建发送受理交接至新会话（creating: true -> false 且刚在新建态发起发送、目标会话处于发送/运行态）时播放 220ms 折叠退场；
+ * - 用户从新建会话直接点击侧栏切换至其他已有会话时 0ms 同步卸载，杜绝退场残影叠盖目标会话底部消息。
  */
-function AnimatedNewChatCreationBar({ props, isDisabled }: { readonly props: PromptComposerProps; readonly isDisabled: boolean }) {
+export function useNewChatCreationBarExitState(props: PromptComposerProps): NewChatCreationBarExitState {
   const isCreating = Boolean(props.creating);
+  const isSending = Boolean(props.sending);
+  const isRunning = props.confirmedRunning === true;
   const reducedMotion = useThemeStore(state => state.reducedMotion);
   const [wasCreating, setWasCreating] = useState(isCreating);
+  const [sendingWhileCreating, setSendingWhileCreating] = useState(() => isCreating && isSending);
   const [exiting, setExiting] = useState(false);
+
+  if (wasCreating !== isCreating) {
+    setWasCreating(isCreating);
+    if (wasCreating && !isCreating) {
+      const isSendHandover = (sendingWhileCreating || isSending) && (isRunning || isSending);
+      setSendingWhileCreating(false);
+      if (isSendHandover && !reducedMotion) {
+        setExiting(true);
+      } else if (exiting) {
+        setExiting(false);
+      }
+    } else if (isCreating) {
+      setSendingWhileCreating(isSending);
+      if (exiting) {
+        setExiting(false);
+      }
+    }
+  } else if (isCreating && isSending !== sendingWhileCreating) {
+    setSendingWhileCreating(isSending);
+  }
+  if (exiting && reducedMotion) {
+    setExiting(false);
+  }
+
+  useEffect(() => {
+    if (!exiting) return;
+    const timer = setTimeout(() => setExiting(false), NEW_CHAT_BAR_EXIT_FALLBACK_MS);
+    return () => clearTimeout(timer);
+  }, [exiting]);
+
+  return {
+    isCreating,
+    isCollapsing: !isCreating && exiting,
+    setExiting,
+  };
+}
+
+/**
+ * 新建会话项目/实例条平滑退场壳层（P1）：
+ * 默认脱离底部输入坞纵向布局流悬浮于 .composer 顶边外侧（bottom-full），不顶高 .composer-area、不压缩 .messages 会话内容区高度。
+ */
+function AnimatedNewChatCreationBar({
+  props,
+  isDisabled,
+  exitState,
+}: {
+  readonly props: PromptComposerProps;
+  readonly isDisabled: boolean;
+  readonly exitState: NewChatCreationBarExitState;
+}) {
+  const { isCreating, isCollapsing, setExiting } = exitState;
   const frozenSnapshotRef = useRef<FrozenNewChatBarSnapshot>({
     projects: props.projects ?? [],
     selectedProjectId: props.selectedProjectId ?? null,
@@ -49,18 +110,6 @@ function AnimatedNewChatCreationBar({ props, isDisabled }: { readonly props: Pro
     instances: props.instances ?? [],
     selectedInstanceId: props.selectedInstanceId ?? "",
   });
-
-  if (wasCreating !== isCreating) {
-    setWasCreating(isCreating);
-    if (wasCreating && !isCreating && !reducedMotion) {
-      setExiting(true);
-    } else if (isCreating && exiting) {
-      setExiting(false);
-    }
-  }
-  if (exiting && reducedMotion) {
-    setExiting(false);
-  }
 
   useLayoutEffect(() => {
     if (!isCreating) return;
@@ -73,15 +122,8 @@ function AnimatedNewChatCreationBar({ props, isDisabled }: { readonly props: Pro
     };
   }, [isCreating, props.gitBranch, props.instances, props.projects, props.selectedInstanceId, props.selectedProjectId]);
 
-  useEffect(() => {
-    if (!exiting) return;
-    const timer = setTimeout(() => setExiting(false), NEW_CHAT_BAR_EXIT_FALLBACK_MS);
-    return () => clearTimeout(timer);
-  }, [exiting]);
+  if (!isCreating && !isCollapsing) return null;
 
-  if (!isCreating && !exiting) return null;
-
-  const isCollapsing = !isCreating && exiting;
   const barSnapshot = isCollapsing ? frozenSnapshotRef.current : null;
 
   return (
@@ -94,7 +136,7 @@ function AnimatedNewChatCreationBar({ props, isDisabled }: { readonly props: Pro
           setExiting(false);
         }
       }}
-      className={cn("new-chat-project-collapse", isCollapsing && "is-exiting")}
+      className={cn("new-chat-project-collapse", isCollapsing ? "is-exiting pointer-events-none" : "pointer-events-auto")}
     >
       <div className={cn("min-h-0", isCollapsing && "overflow-hidden")}>
         <NewChatCreationBar
@@ -113,9 +155,28 @@ function AnimatedNewChatCreationBar({ props, isDisabled }: { readonly props: Pro
   );
 }
 
-/** 输入区顶部外围堆叠条：待确认回执、（未由外部 dock 接管时的）定时消息与目标栏、以及与 .composer 1px 无缝叠合的新建会话栏。 */
+/** 输入区顶部外围堆叠条：待确认回执、（未由外部 dock 接管时的）定时消息与目标栏、以及悬浮在 .composer 顶部不顶高会话内容区的新建会话栏。 */
 export function ComposerTopBanners({ props, isDisabled }: { readonly props: PromptComposerProps; readonly isDisabled: boolean }) {
   const showInlineContext = !props.suppressTopContextBars && ((props.scheduledMessages?.length ?? 0) > 0 || Boolean(props.activeGoal));
+  const exitState = useNewChatCreationBarExitState(props);
+  const floatNewChatStack = (exitState.isCreating || exitState.isCollapsing) && !showInlineContext && !props.inlineNewChatTop;
+
+  if (floatNewChatStack) {
+    return (
+      <div data-role="composer-new-top-float" className="composer-new-top-float pointer-events-none absolute inset-x-0 bottom-full flex flex-col">
+        <PendingReceiptsBanner
+          receipts={props.pendingReceipts ?? []}
+          backend={props.backend}
+          connected={props.connected}
+          onCheckReceipt={props.onCheckPendingReceipt}
+          onManualConfirm={props.onManualConfirmPendingReceipt}
+          onGiveUpWaiting={props.onGiveUpPendingReceipt}
+          className="pointer-events-auto"
+        />
+        <AnimatedNewChatCreationBar props={props} isDisabled={isDisabled} exitState={exitState} />
+      </div>
+    );
+  }
 
   return (
     <>
@@ -152,7 +213,7 @@ export function ComposerTopBanners({ props, isDisabled }: { readonly props: Prom
         </div>
       ) : null}
 
-      <AnimatedNewChatCreationBar props={props} isDisabled={isDisabled} />
+      <AnimatedNewChatCreationBar props={props} isDisabled={isDisabled} exitState={exitState} />
     </>
   );
 }

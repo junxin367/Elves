@@ -494,7 +494,8 @@
 
   /*
    * 新建会话已受理切入与实时终态柔和过渡（2026-12-24）：
-   * 1. P1：.new-chat-project-collapse 在 creating true->false 时以 220ms 网格行折叠退场，消除底部 ~37px 瞬时塌陷；
+   * 1. P1：新建会话栏悬浮在 .composer 顶边外侧（bottom-full，不顶高 .composer-area 与 .messages 会话内容区）；
+   *    仅在新建发送受理交接（creating true->false）时以 220ms 网格行向 .composer 顶边折叠退场，直接点击侧栏切换其他已有会话时 0ms 同步卸载；
    * 2. P2：顶栏图标/标题/路径（260ms）与侧栏新增会话行（240ms）均采用纯原地透明度淡入（零位移/滑入）；
    * 3. S2/S11/P7：虚拟列表行内的新受理用户消息与实时终态 .edited-files-card 严格遵守 UI-021（零 transform），仅做 220ms 纯 opacity 淡入。
    */

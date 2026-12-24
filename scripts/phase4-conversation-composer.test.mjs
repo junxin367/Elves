@@ -18962,3 +18962,336 @@ test("OPT-020：双轨拆分菜单、无扩展隐藏箭头、无单次允许自�
   assert.equal(permPlan.primaryAllow?.title, undefined);
   assert.equal(permPlan.secondaryAllowPersist[0]?.title, "始终允许 npm --prefix apps/elves-management run build:manager -- --mode production");
 });
+
+test("2026-12-24 新建会话项目与实例选择栏：顶部悬浮脱离文档流、inlineNewChatTop 回退与仅发送交接折叠退场", async () => {
+  const React = (await import("react")).default;
+  const { flushSync } = await import("react-dom");
+  const { createRoot } = await import("react-dom/client");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const server = await getComposerSsrServer();
+  const [bodyPartsMod, dockStageMod, themeStoreMod] = await Promise.all([
+    server.ssrLoadModule("/src/workspace/conversation/ComposerBodyParts.tsx"),
+    server.ssrLoadModule("/src/workspace/conversation/ConversationDockStage.tsx"),
+    server.ssrLoadModule("/src/stores/themeStore.ts"),
+  ]);
+  const { ComposerTopBanners } = bodyPartsMod;
+  const { ConversationDockStage } = dockStageMod;
+  const { useThemeStore } = themeStoreMod;
+
+  const baseComposerProps = {
+    backend: "codex",
+    capabilities: {
+      canSend: true,
+      canApprove: true,
+      canEditMessages: true,
+      canSwitchModel: true,
+      canSwitchPermissionMode: false,
+      canUseGoalAndSchedule: true,
+      canUseSkills: true,
+      canManageAttachments: true,
+      canQuote: true,
+      readOnly: false,
+    },
+    text: "",
+    onTextChange: () => {},
+    projects: [{ id: "proj-1", name: "Elves", cwd: "E:/code/elves" }],
+    selectedProjectId: "proj-1",
+    gitBranch: "main",
+    instances: [{ id: "codex:local", backend: "codex", label: "Codex", ready: true }],
+    selectedInstanceId: "codex:local",
+    suppressTopContextBars: true,
+  };
+
+  // a) 默认悬浮包裹 composer-new-top-float（absolute + bottom-full），inlineNewChatTop: true 时回退文档流
+  const floatHtml = renderToStaticMarkup(React.createElement(ComposerTopBanners, { props: { ...baseComposerProps, creating: true }, isDisabled: false }));
+  assert.match(floatHtml, /data-role="composer-new-top-float"/, "新建态默认须包裹 composer-new-top-float 悬浮容器");
+  assert.match(floatHtml, /composer-new-top-float[^>]*\babsolute\b/, "悬浮容器须包含 absolute 类名");
+  assert.match(floatHtml, /composer-new-top-float[^>]*\bbottom-full\b/, "悬浮容器须包含 bottom-full 类名以锚定 .composer 顶边外侧");
+  assert.match(floatHtml, /data-role="new-chat-creation-collapse"/, "新建态须渲染 new-chat-creation-collapse 壳层");
+
+  const inlineHtml = renderToStaticMarkup(
+    React.createElement(ComposerTopBanners, { props: { ...baseComposerProps, creating: true, inlineNewChatTop: true }, isDisabled: false }),
+  );
+  assert.doesNotMatch(inlineHtml, /data-role="composer-new-top-float"/, "inlineNewChatTop: true 时不得包裹 composer-new-top-float");
+  assert.match(inlineHtml, /data-role="new-chat-creation-collapse"/, "inlineNewChatTop: true 时仍须在文档流渲染新建栏");
+
+  // 同步校验 ConversationDockStage 在新建态存在外置上方状态横幅时自动回退文档流
+  const mainPane = createConversationPaneIdentity({ paneId: "main-new-chat-float", paneKind: "main", threadId: null, backend: "codex" });
+  const renderDockCreating = extraProps =>
+    renderToStaticMarkup(
+      React.createElement(ConversationDockStage, {
+        props: {
+          pane: mainPane,
+          items: [],
+          connected: true,
+          creating: true,
+          projects: baseComposerProps.projects,
+          selectedProjectId: "proj-1",
+          gitBranch: "main",
+          instances: baseComposerProps.instances,
+          selectedInstanceId: "codex:local",
+          ...extraProps,
+        },
+        currentDockMode: "card",
+        updateDockMode: () => {},
+        dispatchDockEvent: () => {},
+        effectiveApprovals: [],
+        effectiveQuestions: [],
+        effectiveElicitations: [],
+        hasActiveDock: false,
+        compactComposerForDock: false,
+        onSubmitPrompt: () => {},
+        onPreviewAttachmentImage: () => {},
+      }),
+    );
+  assert.match(renderDockCreating({}), /data-role="composer-new-top-float"/, "ConversationDockStage 无外置上方横幅时默认悬浮");
+  assert.doesNotMatch(
+    renderDockCreating({ claudeGoalNotice: { key: "gn-1", summary: "目标已暂停", text: "说明" } }),
+    /data-role="composer-new-top-float"/,
+    "存在 claudeGoalNotice 时须透传 inlineNewChatTop: true 回退文档流",
+  );
+  assert.doesNotMatch(
+    renderDockCreating({
+      relatedOperationBanners: [
+        {
+          key: "rel-1",
+          text: "侧边操作待核对",
+          record: { id: "rel-1" },
+          checkButton: { label: "查回执", ariaLabel: "查回执", disabled: false },
+          clearButton: null,
+        },
+      ],
+    }),
+    /data-role="composer-new-top-float"/,
+    "存在 relatedOperationBanners 时须透传 inlineNewChatTop: true 回退文档流",
+  );
+
+  // b) & c) 状态机切换回归（轻量纯 JS DOM 桩驱动真 React 19 createRoot，零 jsdom 外部依赖）
+  class FakeNode {}
+  class FakeElement extends FakeNode {}
+  class FakeHTMLElement extends FakeElement {}
+  class FakeHTMLButtonElement extends FakeHTMLElement {}
+  class FakeHTMLIFrameElement extends FakeHTMLElement {}
+  class FakeSVGElement extends FakeElement {}
+  const makeNode = (doc, nodeType, nodeName) => {
+    const node =
+      nodeType === 1
+        ? nodeName === "BUTTON"
+          ? new FakeHTMLButtonElement()
+          : nodeName.includes(":")
+            ? new FakeSVGElement()
+            : new FakeHTMLElement()
+        : new FakeNode();
+    const attrs = new Map();
+    Object.assign(node, {
+      nodeType,
+      nodeName,
+      tagName: nodeName,
+      ownerDocument: doc,
+      parentNode: null,
+      childNodes: [],
+      style: { setProperty() {}, removeProperty() {} },
+      dataset: {},
+      className: "",
+      _value: "",
+      attributes: attrs,
+    });
+    Object.defineProperties(node, {
+      nodeValue: {
+        get: () => node._value,
+        set: v => {
+          node._value = String(v ?? "");
+        },
+      },
+      firstChild: { get: () => node.childNodes[0] ?? null },
+      nextSibling: {
+        get: () => {
+          if (!node.parentNode) return null;
+          const idx = node.parentNode.childNodes.indexOf(node);
+          return idx >= 0 ? (node.parentNode.childNodes[idx + 1] ?? null) : null;
+        },
+      },
+      textContent: {
+        get: () => (nodeType === 1 ? node.childNodes.map(c => c.textContent).join("") : node._value),
+        set: v => {
+          if (nodeType === 1) {
+            for (const c of node.childNodes) c.parentNode = null;
+            node.childNodes = v === "" || v == null ? [] : [doc.createTextNode(String(v))];
+            for (const c of node.childNodes) c.parentNode = node;
+          } else {
+            node._value = String(v ?? "");
+          }
+        },
+      },
+    });
+    const findByDataRole = (root, role) => {
+      for (const child of root.childNodes) {
+        if (child.nodeType !== 1) continue;
+        if (child.attributes.get("data-role") === role) return child;
+        const found = findByDataRole(child, role);
+        if (found) return found;
+      }
+      return null;
+    };
+    Object.assign(node, {
+      setAttribute: (k, v) => {
+        attrs.set(k, String(v));
+        if (k === "class") node.className = String(v);
+        if (k.startsWith("data-")) {
+          node.dataset[k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase())] = String(v);
+        }
+      },
+      getAttribute: k => attrs.get(k) ?? null,
+      removeAttribute: k => {
+        attrs.delete(k);
+        if (k === "class") node.className = "";
+        if (k.startsWith("data-")) {
+          delete node.dataset[k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase())];
+        }
+      },
+      hasAttribute: k => attrs.has(k),
+      addEventListener() {},
+      removeEventListener() {},
+      appendChild: child => {
+        if (child.parentNode) child.parentNode.removeChild(child);
+        child.parentNode = node;
+        node.childNodes.push(child);
+        return child;
+      },
+      insertBefore: (child, before) => {
+        if (!before) return node.appendChild(child);
+        if (child.parentNode) child.parentNode.removeChild(child);
+        child.parentNode = node;
+        const idx = node.childNodes.indexOf(before);
+        if (idx < 0) node.childNodes.push(child);
+        else node.childNodes.splice(idx, 0, child);
+        return child;
+      },
+      removeChild: child => {
+        const idx = node.childNodes.indexOf(child);
+        if (idx >= 0) node.childNodes.splice(idx, 1);
+        child.parentNode = null;
+        return child;
+      },
+      querySelector: sel => {
+        const m = /^\[data-role="([^"]+)"\]$/.exec(sel);
+        return m ? findByDataRole(node, m[1]) : null;
+      },
+      querySelectorAll: () => [],
+      contains: target => {
+        for (let cur = target; cur; cur = cur.parentNode) if (cur === node) return true;
+        return false;
+      },
+      getBoundingClientRect: () => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }),
+    });
+    return node;
+  };
+  const fakeDoc = {
+    nodeType: 9,
+    nodeName: "#document",
+    ownerDocument: null,
+    activeElement: null,
+    addEventListener() {},
+    removeEventListener() {},
+    createElement: tag => makeNode(fakeDoc, 1, String(tag).toUpperCase()),
+    createElementNS: (ns, tag) => Object.assign(makeNode(fakeDoc, 1, String(tag)), { namespaceURI: ns }),
+    createTextNode: text => Object.assign(makeNode(fakeDoc, 3, "#text"), { _value: String(text ?? "") }),
+    createComment: text => Object.assign(makeNode(fakeDoc, 8, "#comment"), { _value: String(text ?? "") }),
+  };
+  fakeDoc.documentElement = fakeDoc.createElement("html");
+  fakeDoc.body = fakeDoc.createElement("body");
+  fakeDoc.documentElement.appendChild(fakeDoc.body);
+  const fakeMatchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+  const fakeWin = {
+    document: fakeDoc,
+    matchMedia: fakeMatchMedia,
+    addEventListener() {},
+    removeEventListener() {},
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    navigator: { userAgent: "" },
+    HTMLElement: FakeHTMLElement,
+    HTMLButtonElement: FakeHTMLButtonElement,
+    HTMLIFrameElement: FakeHTMLIFrameElement,
+    Element: FakeElement,
+    Node: FakeNode,
+    SVGElement: FakeSVGElement,
+  };
+  fakeDoc.defaultView = fakeWin;
+  const savedGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    HTMLButtonElement: globalThis.HTMLButtonElement,
+    HTMLIFrameElement: globalThis.HTMLIFrameElement,
+    Element: globalThis.Element,
+    Node: globalThis.Node,
+    SVGElement: globalThis.SVGElement,
+    matchMedia: globalThis.matchMedia,
+  };
+  const prevReducedMotion = useThemeStore.getState().reducedMotion;
+
+  globalThis.window = fakeWin;
+  globalThis.document = fakeDoc;
+  globalThis.HTMLElement = FakeHTMLElement;
+  globalThis.HTMLButtonElement = FakeHTMLButtonElement;
+  globalThis.HTMLIFrameElement = FakeHTMLIFrameElement;
+  globalThis.Element = FakeElement;
+  globalThis.Node = FakeNode;
+  globalThis.SVGElement = FakeSVGElement;
+  globalThis.matchMedia = fakeMatchMedia;
+  useThemeStore.setState({ reducedMotion: false });
+
+  const container = fakeDoc.createElement("div");
+  fakeDoc.body.appendChild(container);
+  const root = createRoot(container);
+  const renderBanner = propsOverride => {
+    flushSync(() => {
+      root.render(React.createElement(ComposerTopBanners, { props: { ...baseComposerProps, ...propsOverride }, isDisabled: false }));
+    });
+  };
+
+  try {
+    // b) creating: true, sending: false -> creating: false, sending: false, confirmedRunning: false（切已有空闲会话）必须 0ms 卸载
+    renderBanner({ creating: true, sending: false, confirmedRunning: false });
+    assert.ok(container.querySelector('[data-role="new-chat-creation-collapse"]'), "进入新建态须挂载新建栏");
+    assert.equal(container.querySelector('[data-role="new-chat-creation-collapse"]')?.getAttribute("data-exiting"), null);
+
+    renderBanner({ creating: false, sending: false, confirmedRunning: false });
+    assert.equal(container.querySelector('[data-role="new-chat-creation-collapse"]'), null, "从新建态直接切换至已有空闲会话须 0ms 同步卸载，不得残留退场节点");
+    assert.equal(container.querySelector('[data-role="composer-new-top-float"]'), null, "卸载后不得残留 composer-new-top-float");
+
+    // 补充边界：从新建未发送态直接切到已有运行中会话同样不得触发折叠退场
+    renderBanner({ creating: true, sending: false, confirmedRunning: false });
+    renderBanner({ creating: false, sending: false, confirmedRunning: true });
+    assert.equal(container.querySelector('[data-role="new-chat-creation-collapse"]'), null, "未发起发送直接切往运行中已有会话也不得残留退场节点");
+
+    // c) creating: true, sending: true -> creating: false, confirmedRunning: true（新建发送受理交接）必须进入 data-exiting="true"
+    renderBanner({ creating: true, sending: true, confirmedRunning: false });
+    assert.ok(container.querySelector('[data-role="new-chat-creation-collapse"]'), "新建发送中须保持挂载");
+
+    renderBanner({ creating: false, sending: false, confirmedRunning: true });
+    const exitingEl = container.querySelector('[data-role="new-chat-creation-collapse"]');
+    assert.ok(exitingEl, "新建发送受理交接时须保留折叠退场壳层");
+    assert.equal(exitingEl.getAttribute("data-exiting"), "true", "新建发送受理交接时须标记 data-exiting=true");
+    assert.ok(container.querySelector('[data-role="composer-new-top-float"]'), "折叠退场期间仍须保持在 composer-new-top-float 内不挤压消息区");
+
+    // reducedMotion 开启时立即结束退场
+    flushSync(() => {
+      useThemeStore.setState({ reducedMotion: true });
+    });
+    assert.equal(container.querySelector('[data-role="new-chat-creation-collapse"]'), null, "开启减少动效时须立即结束退场卸载");
+  } finally {
+    flushSync(() => {
+      root.unmount();
+    });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    useThemeStore.setState({ reducedMotion: prevReducedMotion });
+    for (const [key, value] of Object.entries(savedGlobals)) {
+      if (value === undefined) {
+        delete globalThis[key];
+      } else {
+        globalThis[key] = value;
+      }
+    }
+  }
+});

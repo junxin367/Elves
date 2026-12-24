@@ -289,6 +289,8 @@ export interface PromptComposerProps {
   readonly onSavePromptOptimizationSettings?: (settings: PromptOptimizationSettings) => void | Promise<void>;
   /** 定时消息与目标栏已由外部 ConversationDockStage 统一包入 .composer-context 时抑制内部重复渲染 */
   readonly suppressTopContextBars?: boolean;
+  /** 新建会话态上方存在外置恢复/状态横幅时，将新建会话栏回退为文档流堆叠以避免与上方横幅重叠 */
+  readonly inlineNewChatTop?: boolean;
   /** 可选引导发送模式（影响运行中主按钮图标为 steer / arrowUp） */
   readonly canSteerOnSend?: boolean;
   readonly className?: string;
