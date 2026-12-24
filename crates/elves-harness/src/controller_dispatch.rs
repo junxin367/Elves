@@ -7,6 +7,10 @@ mod events_and_diagnostics;
 
 use super::*;
 use crate::item_ref::PayloadMut;
+#[cfg(test)]
+pub(crate) use command_receipts::{
+    DEFAULT_COMMAND_SYNC_WAIT, FAST_ACK_SYNC_WAIT, command_sync_wait_budget,
+};
 pub(super) use cross_project::rewrite_cross_project_mentions_in_prompt;
 
 /// 请求是否发往 AGY：新建看 `backend` 或 `instanceId`，已有会话看会话 ID。

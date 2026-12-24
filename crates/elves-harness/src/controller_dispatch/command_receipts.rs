@@ -12,8 +12,48 @@ struct ReservedCommandTask {
     payload: Value,
     operation_id: String,
     written: receipts::ReceiptWrite,
+    flush_sender: tokio::sync::oneshot::Sender<Result<(), ApiError>>,
     dispatch_authorization: HarnessAuthorization,
     task_timing: Option<Arc<send_timing::Collector>>,
+}
+
+/// 基于手机端 20,000 条诊断日志（405 次 `/api/action/*` p99=6.80s）与 1,334 条后端发送耗时分布标定的同步等待上限：
+/// - 由前端 `composerController` 完整承接异步 `pending` 无感轮询（保持发送中状态、不弹未知横幅）的输入与队列写动作设为 **8 秒**，
+///   使 99%+ 正常入队（36~213ms）、热会话直发（0.2~3.4s）与常规冷启动（3~6.5s）在单次 HTTP 往返内直返 `completed`，
+///   慢冷启动满 8 秒快速返回已落盘 `pending` 心跳；同步联动前端 `runtimeTransport.ts` / `protocol/api.ts` 的 20 秒小载荷传输超时；
+/// - 其余由 `unwrapActionReceipt` 同步等待终态的动作（如 `optimizePrompt`、`forkThread`、`deleteThread` 等）保持 **40 秒** 不变。
+pub(crate) const FAST_ACK_SYNC_WAIT: Duration = Duration::from_secs(8);
+pub(crate) const DEFAULT_COMMAND_SYNC_WAIT: Duration = Duration::from_secs(40);
+
+pub(crate) fn command_sync_wait_budget(action: &str) -> Duration {
+    if matches!(
+        action,
+        "send"
+            | "create"
+            | "editMessage"
+            | "setGoal"
+            | "steerQueued"
+            | "removeQueued"
+            | "pauseQueued"
+            | "resumeQueued"
+            | "reorderQueued"
+            | "beginQueuedEdit"
+            | "editQueued"
+            | "cancelQueuedEdit"
+            | "dismissQueuedEdit"
+    ) {
+        FAST_ACK_SYNC_WAIT
+    } else {
+        DEFAULT_COMMAND_SYNC_WAIT
+    }
+}
+
+fn is_valid_client_request_id(request_id: &str) -> bool {
+    !request_id.is_empty()
+        && request_id.len() <= 100
+        && request_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 impl HarnessController {
@@ -55,12 +95,7 @@ impl HarnessController {
         let mut authorization = self.authorization(device.clone(), Some(&action));
         authorization.request_id = Some(request_id.clone());
         authorization.check().await.map_err(authorization_error)?;
-        if request_id.is_empty()
-            || request_id.len() > 100
-            || !request_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        {
+        if !is_valid_client_request_id(&request_id) {
             return Err(ApiError::new(400, "需要稳定的客户端请求 ID"));
         }
         let key = format!("{}:{request_id}", device.id);
@@ -88,7 +123,10 @@ impl HarnessController {
         if let Some(t) = &timing {
             t.add_stage_duration("receiptReserveMs", reserve_started.elapsed());
         }
+        let wait_started = Instant::now();
+        let sync_budget = command_sync_wait_budget(&action);
         let controller = self.clone();
+        let (flush_sender, flush_receiver) = tokio::sync::oneshot::channel();
         let (sender, receiver) = tokio::sync::oneshot::channel();
         let task = ReservedCommandTask {
             key,
@@ -97,15 +135,22 @@ impl HarnessController {
             payload,
             operation_id: request_id.clone(),
             written,
+            flush_sender,
             dispatch_authorization: authorization,
             task_timing: timing.clone(),
         };
         // 用户要求受理和持久化一致：排队后由独立任务接管写盘确认及失败清理，
-        // 客户端取消等待不能留下永远 pending 的回执；只有受理回执刷盘成功才派发。
+        // 客户端取消等待不能留下永远 pending 的回执；只有受理回执刷盘成功才允许派发或向客户端返回 pending。
         tokio::spawn(async move {
             controller.run_reserved_command(task, sender).await;
         });
-        let value = match tokio::time::timeout(Duration::from_secs(40), receiver).await {
+        match flush_receiver.await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return Err(error),
+            Err(_) => return Err(ApiError::new(503, "无法保存回执，操作未发送")),
+        }
+        let remaining_budget = sync_budget.saturating_sub(wait_started.elapsed());
+        let value = match tokio::time::timeout(remaining_budget, receiver).await {
             Ok(Ok(Ok(value))) => value,
             Ok(Ok(Err(error))) => return Err(error),
             _ => {
@@ -121,6 +166,57 @@ impl HarnessController {
             .await
             .map_err(|error| authorization_error(error).after_admission())?;
         Ok(value)
+    }
+
+    /// 供客户端在主动中止未获响应的写请求且查回执 404 后，原子封口作废未受理的 `target_request_id`：
+    /// - 刷盘成功后才向客户端确认 `abandoned: true`，彻底阻断迟到幽灵请求后续抵达时重复执行；
+    /// - 若原请求实际已被服务端受理，则原样返回真实回执状态（`abandoned: false`）且不覆盖原记录。
+    pub(crate) async fn abandon_unadmitted_receipt(
+        self: &Arc<Self>,
+        device: Device,
+        request_id: String,
+        target_request_id: String,
+    ) -> Result<Value, ApiError> {
+        let mut authorization = self.authorization(device.clone(), Some("abandonReceipt"));
+        authorization.request_id = Some(request_id.clone());
+        authorization.check().await.map_err(authorization_error)?;
+        if !is_valid_client_request_id(&request_id) {
+            return Err(ApiError::new(400, "需要稳定的客户端请求 ID"));
+        }
+        if !is_valid_client_request_id(&target_request_id) || target_request_id == request_id {
+            return Err(ApiError::new(400, "待作废的目标回执 ID 无效"));
+        }
+        let protected_deletions = self.protected_delete_receipts().await;
+        let target_key = format!("{}:{target_request_id}", device.id);
+        let (written, abandoned, mut target_value) = self
+            .auth
+            .abandon_unadmitted_receipt(&device, &target_request_id, &protected_deletions)
+            .await?;
+        if let Some(written) = written {
+            if let Err(error) = written.finished().await {
+                self.auth.rollback_abandoned_receipt(&target_key).await;
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "remote_access.receipt_abandon_save_failed",
+                    json!({"error":format!("{error:#}")}),
+                );
+                return Err(ApiError::new(503, "无法保存作废回执，请稍后重试"));
+            }
+        } else if !abandoned && let Some(existing) = self.auth.lookup_receipt(&target_key).await {
+            target_value = self.recover_delete_receipt(&existing, target_value).await;
+        }
+        self.authorization(device, None)
+            .check()
+            .await
+            .map_err(|error| authorization_error(error).after_admission())?;
+        Ok(json!({
+            "requestId": request_id,
+            "state": "completed",
+            "result": {
+                "ok": true,
+                "abandoned": abandoned,
+                "targetReceipt": target_value,
+            }
+        }))
     }
 
     /// 持锁校验设备授权、执行回执淘汰留空，并处理同请求 ID 幂等重放或新占位写盘。
@@ -160,6 +256,7 @@ impl HarnessController {
             payload,
             operation_id,
             written,
+            flush_sender,
             dispatch_authorization,
             task_timing,
         } = task;
@@ -178,9 +275,11 @@ impl HarnessController {
                 t.absorb_response("failed", None, Some(503));
                 t.emit();
             }
+            let _ = flush_sender.send(Err(ApiError::new(503, "无法保存回执，操作未发送")));
             let _ = sender.send(Err(ApiError::new(503, "无法保存回执，操作未发送")));
             return;
         }
+        let _ = flush_sender.send(Ok(()));
         let result = match &task_timing {
             Some(t) => {
                 t.checkpoint("backend_dispatch", json!({}));

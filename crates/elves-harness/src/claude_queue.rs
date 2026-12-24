@@ -888,6 +888,11 @@ impl Conversation {
     }
 }
 
+/// 执行中共享会话普通消息入队前的 `shared_sync` 有界等待预算（1.5 秒）：
+/// 正常 WSL/本机读取器同步仅需 2~10ms（若刚变 idle 仍立即转直发）；当 WSL 被高并发压测拖慢超过 1.5s 未响应且连接仍存活时，
+/// 先按当前活跃态落盘 `remote_queue` 返回 `queued`，后台 `shared_sync` 继续跑完并在变为空闲时由 `pump_queue` 自动续发。
+const ACTIVE_QUEUE_SHARED_SYNC_BUDGET: Duration = Duration::from_millis(1500);
+
 impl Claude {
     pub(super) async fn enqueue_compaction(
         &self,
@@ -999,7 +1004,20 @@ impl Claude {
         payload: &Value,
         authorization: &HarnessAuthorization,
     ) -> anyhow::Result<Value> {
-        self.enqueue_shared_input(id, process, payload, None, authorization)
+        self.enqueue_shared_input(id, process, payload, None, authorization, None)
+            .await
+    }
+
+    pub(super) async fn enqueue_shared_with_holder_state(
+        self: &Arc<Self>,
+        id: &str,
+        process: &Process,
+        payload: &Value,
+        authorization: &HarnessAuthorization,
+        holder_checked: bool,
+    ) -> anyhow::Result<Value> {
+        let recheck = (!holder_checked).then_some(self);
+        self.enqueue_shared_input(id, process, payload, None, authorization, recheck)
             .await
     }
 
@@ -1011,7 +1029,7 @@ impl Claude {
         native_edit: Value,
         authorization: &HarnessAuthorization,
     ) -> anyhow::Result<Value> {
-        self.enqueue_shared_input(id, process, payload, Some(native_edit), authorization)
+        self.enqueue_shared_input(id, process, payload, Some(native_edit), authorization, None)
             .await
     }
 
@@ -1022,6 +1040,7 @@ impl Claude {
         payload: &Value,
         native_edit: Option<Value>,
         authorization: &HarnessAuthorization,
+        holder_recheck: Option<&Arc<Self>>,
     ) -> anyhow::Result<Value> {
         validate_input_content(payload)?;
         let c = self.conversation(id).await?;
@@ -1044,6 +1063,8 @@ impl Claude {
         payload["model"] = json!(model);
         payload["reasoningEffort"] = json!(effort);
         let payload_hash = fingerprint(&payload);
+        let want_steer =
+            native_edit.is_none() && payload["sendMode"] == "steer" && payload["queueOnly"] != true;
         // 用户要求以当前执行状态决定排队：发送前刷新同一连接的原生快照，不能沿用上轮 active 缓存。
         // 全新未恢复且尚无任何轮次/历史派发记录的新建空会话在磁盘尚无原生 JSONL，首条消息直发可安全跳过空历史 shared_sync。
         // 其余已有会话在此处仅查询；失败时本次消息尚未准入，必须保留草稿，不能转成送达未知或创建队列项。
@@ -1052,32 +1073,79 @@ impl Claude {
             && c.turns.is_empty()
             && c.remote_queue.messages.is_empty()
             && c.remote_queue.accepted.is_empty();
+        let map_shared_sync_err = |failure: anyhow::Error| {
+            if failure.downcast_ref::<ApiError>().is_some_and(|e| {
+                e.is_device_auth() || e.is_backend_auth_required() || e.status_code() == 403
+            }) {
+                failure
+            } else {
+                // 提示里带上 Claude 连接端给出的实际原因（例如历史读取器启动失败），不能只说“无法核对”。
+                let notice = "暂时无法核对 Claude 当前执行状态，本次消息尚未投递";
+                match failure.to_string().strip_prefix("Claude 控制请求失败：") {
+                    Some(reason) => error(503, format!("{notice}（{reason}）")),
+                    None => error(503, notice),
+                }
+            }
+        };
+        let mut degraded_active_queue = false;
         if !is_brand_new_empty {
             let _stage = crate::send_timing::stage("claudeSharedSyncMs");
-            process
-                .control(json!({"subtype":"shared_sync"}), Some(authorization))
-                .await
-                .map_err(|failure| {
-                    if failure.downcast_ref::<ApiError>().is_some_and(|e| {
-                        e.is_device_auth() || e.is_backend_auth_required() || e.status_code() == 403
-                    }) {
-                        failure
-                    } else {
-                        // 提示里带上 Claude 连接端给出的实际原因（例如历史读取器启动失败），不能只说“无法核对”。
-                        let notice = "暂时无法核对 Claude 当前执行状态，本次消息尚未投递";
-                        match failure.to_string().strip_prefix("Claude 控制请求失败：") {
-                            Some(reason) => error(503, format!("{notice}（{reason}）")),
-                            None => error(503, notice),
-                        }
+            let can_degrade_sync_to_queue = native_edit.is_none()
+                && !want_steer
+                && c.running_for_send()
+                && process.channel.live.load(Ordering::Acquire);
+            if can_degrade_sync_to_queue {
+                authorization.check().await?;
+                let sync_task = process.spawn_detached_control(json!({"subtype":"shared_sync"}));
+                match tokio::time::timeout(ACTIVE_QUEUE_SHARED_SYNC_BUDGET, sync_task).await {
+                    Ok(Ok(Ok(_))) => {}
+                    Ok(Ok(Err(failure))) => return Err(map_shared_sync_err(failure)),
+                    Ok(Err(join_err)) => {
+                        return Err(map_shared_sync_err(anyhow::Error::new(join_err)));
                     }
-                })?;
+                    Err(_) => {
+                        if !process.channel.live.load(Ordering::Acquire) {
+                            return Err(error(
+                                503,
+                                "暂时无法核对 Claude 当前执行状态，本次消息尚未投递（连接已断开）",
+                            ));
+                        }
+                        degraded_active_queue = true;
+                        diagnose_event(
+                            "claude.shared_sync.degraded_to_queue",
+                            json!({
+                                "threadId": id,
+                                "budgetMs": ACTIVE_QUEUE_SHARED_SYNC_BUDGET.as_millis() as u64,
+                            }),
+                        );
+                    }
+                }
+            } else {
+                process
+                    .control(json!({"subtype":"shared_sync"}), Some(authorization))
+                    .await
+                    .map_err(map_shared_sync_err)?;
+            }
         }
         authorization.check().await?;
+        // 入口因内存 running_for_send()==true 跳过了跨 WSL 外部占用扫描，但 `shared_sync` 返回后发现实际已变空闲（即将直发）
+        // 或用户显式要求立即引导直接写管道时，必须在向原生会话写入前补做外部占用核验，确保防护边界零降级。
+        if !degraded_active_queue && let Some(service_arc) = holder_recheck {
+            let refreshed = self.conversation(id).await?;
+            let will_write_native_now =
+                native_edit.is_some() || !refreshed.running_for_send() || want_steer;
+            if will_write_native_now {
+                let _ = crate::session_command_guard::probe_external_occupancy_and_reload(
+                    "claudeExternalHolderCheckMs",
+                    service_arc.ensure_not_held_elsewhere(&refreshed),
+                    self.conversation(id),
+                )
+                .await?;
+            }
+        }
         // 用户拍板（OPT-003，2026-12-08）：Claude 共享会话执行中选「引导方式」且非历史编辑/压缩排队时，
         // 以隐藏 direct=true, steer=true 直接派发原生 priority="next" 引导，不改动已有排队消息；
         // 命中压缩或待处理交互等受限态时静默自动降级为入队等待。
-        let want_steer =
-            native_edit.is_none() && payload["sendMode"] == "steer" && payload["queueOnly"] != true;
         let (direct, direct_steer, steering_fallback_reason) = {
             let _stage = crate::send_timing::stage("claudeQueuePersistMs");
             self.change(|saved| {
@@ -1109,7 +1177,7 @@ impl Claude {
                 {
                     return Err(error(409, "请等待 Claude 结束当前执行后再编辑历史消息"));
                 }
-                let running = c.running_for_send();
+                let running = degraded_active_queue || c.running_for_send();
                 let (direct, direct_steer, fallback_reason) = if native_edit.is_some() || !running {
                     (true, false, None)
                 } else if want_steer {

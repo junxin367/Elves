@@ -54,6 +54,7 @@ import {
 import { buildReceiptTargetKey, isOrdinaryInputPendingRecord } from "../../stores/receiptStore";
 import type { PendingReceiptItem } from "../conversation/ComposerBanners";
 import { resolveBackendSessionCapability } from "../conversation/composerViewModelHelpers";
+import { isReceiptAbandonmentCapabilityEnabled, requestAbandonUnadmittedReceipt, runSubmitActionWithReceiptProbe } from "./composerReceiptTombstone";
 import {
   MAX_FILE_MENTIONS,
   MAX_INLINE_QUOTES,
@@ -1856,6 +1857,8 @@ class ComposerControllerRuntime {
   // 按 6072e9be6 恢复（LP-0053 / LP-0258）：旧位置 assets/harness/features/composer/session-send-controller.js:2002-2013 & receipt-context.js:45-216
   // 主面板按目标归属键（已有会话 threadId / 新建目标 [backend, instanceId, projectId]）隔离同步防重入锁，阻断同目标连点双发同时放行跨会话并发发送。
   private readonly inFlightSubmitOwners = new Set<string>();
+  private readonly inFlightSubmitReceiptIds = new Set<string>();
+  private lastObservedCapabilities: Readonly<Record<string, boolean | undefined>> | null = null;
   private readonly preSendDraftBaselines = new Map<string, DraftPersistenceBaseline>();
   private readonly fastSavingCounts = new Map<string, number>();
   private readonly permissionSavingCounts = new Map<string, number>();
@@ -3477,6 +3480,9 @@ class ComposerControllerRuntime {
     this.inFlightSubmitOwners.add(submitLockKey);
     try {
       const authEpoch = store.authEpoch;
+      if (input.capabilities) {
+        this.lastObservedCapabilities = input.capabilities;
+      }
       const receiptId = createIdempotencyKey(this.deps.transport);
       const clientMessageId = input.clientUserMessageId?.trim() || createIdempotencyKey(this.deps.transport);
       const currentScope = this.scope();
@@ -3667,9 +3673,17 @@ class ComposerControllerRuntime {
         let env: ReceiptEnvelope<SendResultPayload>;
         try {
           const requestStartedAt = timingNow();
-          env = await this.deps.callJson<ReceiptEnvelope<SendResultPayload>>(`/api/action/${ctx.action}`, payload, {
-            idempotencyKey: ctx.receiptId,
+          env = await runSubmitActionWithReceiptProbe<SendResultPayload>({
+            action: ctx.action,
+            payload,
+            receiptId: ctx.receiptId,
             isSidePanel: input.isSidePanel,
+            abandonmentEnabled: this.isReceiptAbandonmentEnabled(input.capabilities),
+            inFlightReceiptIds: this.inFlightSubmitReceiptIds,
+            callJson: this.deps.callJson,
+            timingNow,
+            setTimer: this.setTimerFn,
+            clearTimer: this.clearTimerFn,
           });
           timing.markStage("requestMs", Math.max(0, timingNow() - requestStartedAt));
         } catch (firstError) {
@@ -3749,7 +3763,39 @@ class ComposerControllerRuntime {
           }
           return await this.settleIncompleteSend(ctx, "pending", msg, rawError, syncEntry);
         }
-        return await this.settleIncompleteSend(ctx, classifyOperationErrorState(err) === "failed" ? "failed" : "unknown", err.message, rawError, syncEntry);
+        const incomplete = await this.settleIncompleteSend(
+          ctx,
+          classifyOperationErrorState(err) === "failed" ? "failed" : "unknown",
+          err.message,
+          rawError,
+          syncEntry,
+        );
+        // 客户端传输超时（含 20s 分级超时或 5s 旁路双次 404 半开死连接快切）转入 unknown 后，
+        // 当场触发首轮回执核对与未受理墓碑封口，无需额外干等 5s 轮询定时器即可立即接续已受理结果或安全解锁输入框。
+        if (
+          incomplete.status === "unknown" &&
+          this.isReceiptAbandonmentEnabled(input.capabilities) &&
+          (rawError as { readonly actionTimedOut?: boolean } | null | undefined)?.actionTimedOut === true
+        ) {
+          const immediate = await this.pollPendingReceipt(ownerKey, ctx.receiptId, {
+            threadId: ctx.threadId,
+            clientUserMessageId: ctx.clientMessageId,
+            text: ctx.input.draft.text,
+          });
+          if (immediate.state === "completed" || immediate.state === "queued") {
+            timing.setContext({ outcome: immediate.state === "queued" ? "queued" : "completed" });
+            return { ...this.outcomeBase(ctx), status: immediate.state };
+          }
+          if (immediate.state === "pending") {
+            timing.setContext({ outcome: "pending" });
+            return { ...this.outcomeBase(ctx), status: "pending" };
+          }
+          if (immediate.state === "failed") {
+            timing.setContext({ outcome: "failed" });
+            return { ...this.outcomeBase(ctx), status: "failed", error: immediate.message ?? incomplete.error };
+          }
+        }
+        return incomplete;
       } finally {
         const pendingNow = this.deps.receiptStore.getState().owners[ownerKey]?.pending;
         if (!pendingNow || pendingNow.receiptId !== ctx.receiptId) {
@@ -4115,6 +4161,144 @@ class ComposerControllerRuntime {
 
   private isQueueSendRecoveryEnabled(): boolean {
     return (protocolSession?.capabilities as Record<string, boolean | undefined> | undefined)?.queueSendRecovery !== false;
+  }
+
+  private isReceiptAbandonmentEnabled(explicitCaps?: Readonly<Record<string, boolean | undefined>> | null): boolean {
+    if (isReceiptAbandonmentCapabilityEnabled(explicitCaps)) return true;
+    if (isReceiptAbandonmentCapabilityEnabled(this.lastObservedCapabilities)) return true;
+    return isReceiptAbandonmentCapabilityEnabled(protocolSession?.capabilities);
+  }
+
+  private async recoverAndClearNotDeliveredPending(params: {
+    readonly ownerKey: ReceiptOwnerKey;
+    readonly currentScope: ReturnType<ComposerControllerRuntime["scope"]>;
+    readonly pending: PendingReceiptEntry | null | undefined;
+    readonly receiptId: string;
+    readonly threadId: string | null;
+    readonly clientMessageId: string;
+    readonly message: string;
+    readonly fallbackErrorMessage?: string;
+    readonly stale: () => boolean;
+    readonly text?: string;
+    readonly clearPreSendBaseline?: boolean;
+    readonly afterCleared?: () => Promise<void>;
+  }): Promise<{ readonly state: "failed" | "unknown"; readonly confirmed?: boolean; readonly message?: string }> {
+    const {
+      ownerKey,
+      currentScope,
+      pending,
+      receiptId,
+      threadId,
+      clientMessageId,
+      message,
+      fallbackErrorMessage,
+      stale,
+      text,
+      clearPreSendBaseline,
+      afterCleared,
+    } = params;
+    try {
+      await this.recoverPendingDraftOrThrow(pending, receiptId, threadId, message);
+    } catch (failure) {
+      const errMsg = failure instanceof Error && failure.message ? failure.message : (fallbackErrorMessage ?? "输入恢复失败，原请求回执已保留，请勿重新发送。");
+      this.reportNotice(errMsg, true);
+      this.schedulePendingRetry(ownerKey, receiptId, 5000, { threadId, clientUserMessageId: clientMessageId, text });
+      return { state: "failed", confirmed: false, message: errMsg };
+    }
+    if (stale()) return { state: "unknown" };
+    if (clearPreSendBaseline) {
+      this.preSendDraftBaselines.delete(receiptId);
+    }
+    this.cancelPendingRetry(ownerKey);
+    this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
+    this.cleanupRecoveryReceipt(currentScope, receiptId);
+    this.reportNotice(message, true);
+    if (afterCleared) {
+      await afterCleared();
+    }
+    return { state: "failed", confirmed: false, message };
+  }
+
+  private async settleAbandonedOrAdmittedAfter404(params: {
+    readonly ownerKey: ReceiptOwnerKey;
+    readonly authEpoch: number;
+    readonly pending: PendingReceiptEntry | null | undefined;
+    readonly receiptId: string;
+    readonly threadId: string | null;
+    readonly clientMessageId: string;
+    readonly action: string;
+    readonly stale: () => boolean;
+    readonly text?: string;
+  }): Promise<{
+    readonly state: "completed" | "queued" | "pending" | "unknown" | "failed";
+    readonly confirmed?: boolean;
+    readonly messageId?: string | null;
+    readonly message?: string;
+  } | null> {
+    const { ownerKey, authEpoch, pending, receiptId, threadId, clientMessageId, action, stale, text } = params;
+    const outcome = await requestAbandonUnadmittedReceipt<SendResultPayload>({
+      receiptId,
+      action,
+      createdAtMs: pending?.createdAt,
+      nowMs: this.deps.now(),
+      abandonmentEnabled: this.isReceiptAbandonmentEnabled(),
+      inFlightReceiptIds: this.inFlightSubmitReceiptIds,
+      nextIdempotencyKey: () => createIdempotencyKey(this.deps.transport),
+      callJson: this.deps.callJson,
+      defaultNotDeliveredMessage: NOT_DELIVERED_RECOVERY_MESSAGE,
+    });
+    if (stale() || outcome.kind === "unavailable") return null;
+    const currentScope = this.scope();
+    if (outcome.kind === "abandoned") {
+      if (action === "editMessage" && threadId) {
+        noteLocalMessageEditFailed(threadId, clientMessageId);
+        this.runtimeHooks.onCancelMessageEdit?.();
+      }
+      return await this.recoverAndClearNotDeliveredPending({
+        ownerKey,
+        currentScope,
+        pending,
+        receiptId,
+        threadId,
+        clientMessageId,
+        message: outcome.message,
+        stale,
+        text,
+        clearPreSendBaseline: true,
+        afterCleared: threadId
+          ? async () => {
+              await this.emitReceiptEvent(threadId, {
+                kind: "send_settled",
+                action,
+                completed: false,
+                queued: false,
+                result: outcome.resultPayload,
+              });
+            }
+          : undefined,
+      });
+    }
+    const targetState = normalizeReceiptEnvelopeState(outcome.targetReceipt);
+    if (targetState === "completed") {
+      return await this.settlePolledCompletedReceipt({
+        ownerKey,
+        authEpoch,
+        currentScope,
+        receiptId,
+        clientMessageId,
+        threadId,
+        action,
+        pending,
+        resultPayload: outcome.targetReceipt.result,
+        fallbackText: text,
+      });
+    }
+    if (targetState === "pending") {
+      this.deps.receiptStore.getState().updatePendingState(ownerKey, clientMessageId, { state: "sending" }, authEpoch);
+      this.schedulePendingRetry(ownerKey, receiptId, 2000, { threadId, clientUserMessageId: clientMessageId, text });
+      return { state: "pending", message: outcome.targetReceipt.result?.message };
+    }
+    return null;
   }
 
   // 按 6072e9be6 恢复（LP-0290）：旧位置 assets/harness/features/conversation/pending-state.js:68-135
@@ -4681,6 +4865,21 @@ class ComposerControllerRuntime {
         if ((action === "send" || action === "editMessage") && threadId && clientMessageId) {
           return await this.verifySendStateAfter404(ownerKey, authEpoch, pending, receiptId, threadId, clientMessageId, stale, context.text);
         }
+        if (action === "create" && clientMessageId) {
+          const createSettled = await this.settleAbandonedOrAdmittedAfter404({
+            ownerKey,
+            authEpoch,
+            pending,
+            receiptId,
+            threadId,
+            clientMessageId,
+            action,
+            stale,
+            text: context.text,
+          });
+          if (createSettled) return createSettled;
+          if (stale()) return { state: "unknown" };
+        }
         this.reportNotice("未找到上一条消息的回执。不会自动重发；请先检查会话。", true);
         this.markPendingUnknown(ownerKey, clientMessageId, authEpoch, undefined, true);
         return { state: "unknown" };
@@ -4713,23 +4912,23 @@ class ComposerControllerRuntime {
         revertedBeforeFail = revertRecorded === true || /历史已回退/.test(confirmed.message);
         this.runtimeHooks.onCancelMessageEdit?.();
       }
-      try {
-        await this.recoverPendingDraftOrThrow(pending, receiptId, threadId, confirmed.message);
-      } catch (failure) {
-        const errMsg = failure instanceof Error && failure.message ? failure.message : MISSING_RECOVERY_DRAFT_MESSAGE;
-        this.reportNotice(errMsg, true);
-        this.schedulePendingRetry(ownerKey, receiptId, 5000, { threadId, clientUserMessageId: clientMessageId, text });
-        return { state: "failed" as const, confirmed: false, message: errMsg };
-      }
-      if (stale()) return { state: "unknown" as const };
-      this.cancelPendingRetry(ownerKey);
-      this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
-      this.cleanupRecoveryReceipt(currentScope, receiptId);
-      this.reportNotice(confirmed.message, true);
-      if (revertedBeforeFail) {
-        await this.runtimeHooks.onReloadThread?.(threadId, { force: true });
-      }
-      return { state: "failed" as const, confirmed: false, message: confirmed.message };
+      return await this.recoverAndClearNotDeliveredPending({
+        ownerKey,
+        currentScope,
+        pending,
+        receiptId,
+        threadId,
+        clientMessageId,
+        message: confirmed.message,
+        fallbackErrorMessage: MISSING_RECOVERY_DRAFT_MESSAGE,
+        stale,
+        text,
+        afterCleared: revertedBeforeFail
+          ? async () => {
+              await this.runtimeHooks.onReloadThread?.(threadId, { force: true });
+            }
+          : undefined,
+      });
     }
     if (confirmed) {
       const messageId = typeof confirmed.messageId === "string" ? confirmed.messageId : null;
@@ -4783,21 +4982,31 @@ class ComposerControllerRuntime {
         noteLocalMessageEditFailed(threadId, clientMessageId);
         this.runtimeHooks.onCancelMessageEdit?.();
       }
-      try {
-        await this.recoverPendingDraftOrThrow(pending, receiptId, threadId, NOT_DELIVERED_RECOVERY_MESSAGE);
-      } catch (failure) {
-        const errMsg = failure instanceof Error && failure.message ? failure.message : "输入恢复失败，原请求回执已保留，请勿重新发送。";
-        this.reportNotice(errMsg, true);
-        this.schedulePendingRetry(ownerKey, receiptId, 5000, { threadId, clientUserMessageId: clientMessageId, text });
-        return { state: "failed" as const, confirmed: false, message: errMsg };
-      }
-      if (stale()) return { state: "unknown" as const };
-      this.cancelPendingRetry(ownerKey);
-      this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
-      this.cleanupRecoveryReceipt(currentScope, receiptId);
-      this.reportNotice(NOT_DELIVERED_RECOVERY_MESSAGE, true);
-      return { state: "failed" as const, confirmed: false, message: NOT_DELIVERED_RECOVERY_MESSAGE };
+      return await this.recoverAndClearNotDeliveredPending({
+        ownerKey,
+        currentScope,
+        pending,
+        receiptId,
+        threadId,
+        clientMessageId,
+        message: NOT_DELIVERED_RECOVERY_MESSAGE,
+        stale,
+        text,
+      });
     }
+    // 4) 新版服务端支持未达请求作废墓碑（receiptAbandonment:true）时，原子封口服务端从未受理的 404 请求并安全解锁输入框（绝不自动重发）。
+    const tombstoneSettled = await this.settleAbandonedOrAdmittedAfter404({
+      ownerKey,
+      authEpoch,
+      pending,
+      receiptId,
+      threadId,
+      clientMessageId,
+      action: pending?.action ?? "send",
+      stale,
+      text,
+    });
+    if (tombstoneSettled) return tombstoneSettled;
     if (!stale()) {
       this.markPendingUnknown(ownerKey, clientMessageId, authEpoch, undefined, true);
       this.schedulePendingRetry(ownerKey, receiptId, 5000, { threadId, clientUserMessageId: clientMessageId, text });

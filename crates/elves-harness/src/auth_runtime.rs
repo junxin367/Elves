@@ -84,6 +84,14 @@ pub(crate) struct AuthRuntime {
     key_checks: Arc<Semaphore>,
 }
 
+fn is_abandoned_tombstone_receipt(receipt: &Receipt) -> bool {
+    receipt.state == "failed"
+        && receipt
+            .result
+            .as_ref()
+            .is_some_and(|result| result["abandonedBeforeAdmission"] == true)
+}
+
 impl AuthRuntime {
     /// 启动时从 `state_dir` 恢复远程设备、访问密钥、登录锁定状态、未完成回执与本机桌面身份。
     pub(crate) fn load(state_dir: &FsPath) -> anyhow::Result<Self> {
@@ -591,7 +599,9 @@ impl AuthRuntime {
             1,
         );
         if let Some(receipt) = auth.receipts.get(key) {
-            if receipt.payload_hash != digest {
+            // 未受理作废墓碑（abandonedBeforeAdmission）由发起设备在客户端超时中止后凭 request_id 原子封口写入（payload_hash 为空）；
+            // 此后任何携带同一 device_id:request_id 的迟到幽灵请求均须直接重放未送达回执，严禁派发执行。
+            if !is_abandoned_tombstone_receipt(receipt) && receipt.payload_hash != digest {
                 return Err(ApiError::new(409, "请求 ID 已用于不同操作"));
             }
             let receipt = receipt.clone();
@@ -628,6 +638,91 @@ impl AuthRuntime {
             .receipts
             .get(key)
             .is_some_and(|receipt| receipt.state == "pending" && receipt.payload_hash == digest)
+        {
+            auth.receipts.remove(key);
+            drop(self.receipt_log.append(key, None));
+        }
+    }
+
+    /// 原子作废服务端尚未受理的请求 ID（Receipt Tombstone / Cancel-Before-Admission）：
+    /// - 若 `device_id:target_request_id` 已存在且非作废墓碑（说明原请求已在竞态下被服务端受理），绝不覆盖原回执，原样返回 `(None, false, existing_value)`；
+    /// - 若已是作废墓碑，幂等返回 `(None, true, existing_value)`；
+    /// - 若尚不存在，原子写入 `failed (notSent: true, abandonedBeforeAdmission: true)` 墓碑并返回 `(Some(written), true, tombstone_value)` 供锁外等待刷盘。
+    pub(crate) async fn abandon_unadmitted_receipt(
+        &self,
+        device: &Device,
+        target_request_id: &str,
+        protected_deletions: &HashSet<String>,
+    ) -> Result<(Option<receipts::ReceiptWrite>, bool, Value), ApiError> {
+        let desktop = self.desktop_device.lock().await;
+        let mut auth = self.state.lock().await;
+        if !auth
+            .resolve_device(desktop.as_ref(), &device.id, Some(&device.key_id))
+            .is_some_and(|current| constant_time_eq(&current.token_hash, &device.token_hash))
+        {
+            return Err(ApiError::device_unauthorized("设备授权已撤销或过期"));
+        }
+        let mut active_devices = auth
+            .devices
+            .iter()
+            .filter(|device| device.expires_at_ms > now_ms())
+            .map(|device| device.id.clone())
+            .collect::<HashSet<_>>();
+        if let Some(desktop) = desktop.as_ref() {
+            active_devices.insert(desktop.id.clone());
+        }
+        drop(desktop);
+
+        let target_key = format!("{}:{target_request_id}", device.id);
+        if let Some(existing) = auth.receipts.get(&target_key) {
+            let abandoned = is_abandoned_tombstone_receipt(existing);
+            return Ok((None, abandoned, receipt_value(existing)));
+        }
+
+        receipts::apply_retention(
+            &mut auth.receipts,
+            now_ms(),
+            &active_devices,
+            protected_deletions,
+            1,
+        );
+        if auth.receipts.len() >= MAX_RECEIPTS {
+            return Err(ApiError::new(
+                429,
+                "结果未确认的操作过多，暂停新的写操作，请先在会话中核对这些操作",
+            ));
+        }
+        let tombstone = Receipt {
+            device_id: device.id.clone(),
+            request_id: target_request_id.to_owned(),
+            payload_hash: String::new(),
+            created_at_ms: now_ms(),
+            state: "failed".into(),
+            result: Some(json!({
+                "ok": false,
+                "notSent": true,
+                "code": "not-delivered",
+                "abandonedBeforeAdmission": true,
+                "message": "消息没有送达，内容已保留，可以恢复后重新发送。"
+            })),
+            compacted: false,
+        };
+        let value = receipt_value(&tombstone);
+        auth.receipts.insert(target_key.clone(), tombstone);
+        let written = self
+            .receipt_log
+            .append(&target_key, auth.receipts.get(&target_key));
+        self.receipt_log.compact_if_needed(&auth.receipts);
+        Ok((Some(written), true, value))
+    }
+
+    /// 作废墓碑刷盘失败时回滚未落盘的内存墓碑条目，防止未持久化就向客户端宣告已封口。
+    pub(crate) async fn rollback_abandoned_receipt(&self, key: &str) {
+        let mut auth = self.state.lock().await;
+        if auth
+            .receipts
+            .get(key)
+            .is_some_and(is_abandoned_tombstone_receipt)
         {
             auth.receipts.remove(key);
             drop(self.receipt_log.append(key, None));

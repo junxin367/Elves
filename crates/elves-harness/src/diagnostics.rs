@@ -235,6 +235,7 @@ fn path(value: &str) -> Option<String> {
                 | "updateScheduledMessage"
                 | "cancelScheduledMessage"
                 | "withdrawScheduledMessage"
+                | "abandonReceipt"
                 | "nameConversation"
                 | "openWorkspace"
                 | "harnessDiagnostics"

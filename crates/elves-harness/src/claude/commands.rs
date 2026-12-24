@@ -295,6 +295,18 @@ impl Claude {
                 .change_metadata(cmd.as_str(), id, payload, authorization)
                 .await;
         }
+        // 队列管理（暂停、恢复、移除、排序及排队编辑）由 `edit_remote_queue` 在单一 `saved` 存储锁内原子串行化，
+        // 不触碰原生 CLI 管道；免取单会话进程锁 `self.locks[id]`，避免被冷启动 `spawn` 或慢控制阻塞。
+        if let Some(CommandAction::Queue(q)) = action {
+            let c = self.conversation(id).await?;
+            crate::send_timing::set_instance_id(&c.config.instance_id());
+            if c.shared {
+                return self
+                    .edit_remote_queue(id, q.as_str(), payload, authorization)
+                    .await;
+            }
+            return Err(error(409, "此功能尚未适配 Claude 会话"));
+        }
         let lock = crate::keyed_locks::keyed_lock(&self.locks, id).await;
         let _guard = {
             let _stage = crate::send_timing::stage("claudeLockWaitMs");
@@ -306,18 +318,32 @@ impl Claude {
             .remove(id);
         let mut c = self.conversation(id).await?;
         crate::send_timing::set_instance_id(&c.config.instance_id());
+        // 当共享会话已持有存活 SDK 连接且实时状态明确处于执行中时，普通/引导发送入口先跳过跨 WSL 快通道的 `/proc` 外部占用扫描，
+        // 避免 WSL 高负载时入队被快通道读取器拖慢；若后续 `shared_sync` 刷新发现实际已变空闲需转直发，在 `enqueue_shared_input` 投递前补查。
+        let skip_entry_holder_check = action == Some(CommandAction::Send)
+            && c.shared
+            && c.running_for_send()
+            && self
+                .processes
+                .lock()
+                .await
+                .get(id)
+                .is_some_and(|p| p.channel.live.load(Ordering::Acquire));
+        let mut holder_checked = false;
         // 用户要求别的应用持有会话时不能继续写入；这些动作都会向同一份原生记录追加内容。
-        if matches!(
-            action,
-            Some(
-                CommandAction::Send
-                    | CommandAction::EditMessage
-                    | CommandAction::Compact
-                    | CommandAction::SetGoal
-                    | CommandAction::UpdateGoal
-                    | CommandAction::StopBackgroundTask
+        if !skip_entry_holder_check
+            && matches!(
+                action,
+                Some(
+                    CommandAction::Send
+                        | CommandAction::EditMessage
+                        | CommandAction::Compact
+                        | CommandAction::SetGoal
+                        | CommandAction::UpdateGoal
+                        | CommandAction::StopBackgroundTask
+                )
             )
-        ) {
+        {
             // 用户拍板（R26-Q3）：与 Antigravity 对齐，WSL 外部占用探测完成后立即重读最新内存快照。
             c = crate::session_command_guard::probe_external_occupancy_and_reload(
                 "claudeExternalHolderCheckMs",
@@ -325,6 +351,7 @@ impl Claude {
                 self.conversation(id),
             )
             .await?;
+            holder_checked = true;
         }
         let Some(cmd) = action else {
             return Err(error(409, "此功能尚未适配 Claude 会话"));
@@ -466,7 +493,13 @@ impl Claude {
                 };
                 if c.shared {
                     return self
-                        .enqueue_shared(id, &process, payload, authorization)
+                        .enqueue_shared_with_holder_state(
+                            id,
+                            &process,
+                            payload,
+                            authorization,
+                            holder_checked,
+                        )
                         .await;
                 }
                 let content = input_content_async(payload).await?;

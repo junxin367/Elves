@@ -1610,6 +1610,8 @@ pub(super) async fn session(
     // 新前端连接旧后台时可据此禁用「发送当前」并明示升级提示。
     response["capabilities"]["sessionSendMode"] = json!(true);
     response["capabilities"]["sendShortcut"] = json!(true);
+    // 显式声明服务端支持未达请求作废墓碑（POST /api/action/abandonReceipt），兼容连接旧后台时前端保持 5 秒只读轮询回退。
+    response["capabilities"]["receiptAbandonment"] = json!(true);
     response["transport"] = json!(if state.desktop { "desktop" } else { "remote" });
     // 用户要求项目/文件的“在资源管理器中打开”即使没先展开 Open in，也显示同一原生图标。
     // 仅本机授权返回已缓存的 PNG，不含安装路径，不为远程设备查询或增加新接口。
@@ -2330,6 +2332,7 @@ async fn action_inner(
             | "cancelScheduledMessage"
             | "updateScheduledMessage"
             | "withdrawScheduledMessage"
+            | "abandonReceipt"
     ) {
         return Err(ApiError::new(404, "不支持的会话操作"));
     }
@@ -2508,6 +2511,23 @@ async fn action_inner(
         )
     {
         return Err(ApiError::new(400, "当前操作不接受暂存图片附件"));
+    }
+    if action == "abandonReceipt" {
+        let target_request_id = payload
+            .as_object()
+            .filter(|object| object.len() == 1)
+            .and_then(|object| object.get("targetRequestId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty() && value.len() <= 100)
+            .ok_or_else(|| ApiError::new(400, "作废回执只接受有效的 targetRequestId"))?
+            .to_owned();
+        *entered_execution = true;
+        return state
+            .controller
+            .abandon_unadmitted_receipt(device, id, target_request_id)
+            .await
+            .map(Json);
     }
     if action == "optimizePrompt" {
         validate_prompt_optimization_payload(&payload)?;

@@ -12,7 +12,7 @@ import {
 } from "../../../../../assets/harness/channels.js";
 import { REQUEST_PRIORITY, bumpReadMutationEpoch, getReadMutationEpoch, promoteScheduledSignal } from "../../../../../assets/harness/core/request-scheduler.js";
 import { receiveDiagnosticRequest as defaultReceiveDiagnosticRequest } from "../../../../../assets/harness/diagnostics.js";
-import { operationErrorState, receiptResultState } from "../../protocol/api";
+import { operationErrorState, receiptResultState, resolveActionRequestTimeoutMs } from "../../protocol/api";
 import { currentChannelMeasurements, markMessageChannelUnavailable } from "../../protocol/session/connection-state";
 import type { BindHostStreamPacerOptions, HostStreamPacerRegisterFn, StreamPacerExternalStore } from "../../stores/streamPacerStore";
 
@@ -333,7 +333,7 @@ export function compactRecord(obj: Record<string, unknown>): Record<string, unkn
 export function resolveDefaultRequestTimeoutMs(path: string, body?: unknown, bodyBytes = 0): number {
   if (path === "/api/session" || path.startsWith("/api/receipts/")) return 15_000;
   if (path.startsWith("/api/read/")) return 60_000;
-  if (path.startsWith("/api/action/")) return Math.min(20 * 60_000, 90_000 + Math.ceil(bodyBytes / 16_384) * 1_000);
+  if (path.startsWith("/api/action/")) return resolveActionRequestTimeoutMs(path, bodyBytes);
   // 手动升级与官方一键安装后端上限 10 分钟，前端超时放宽至 11 分钟，避免长下载被 45 秒设置超时误断。（LP-0200 按 6072e9be6 恢复）
   if (path === "/api/settings/instance" && body && typeof body === "object") {
     const operation = (body as { readonly operation?: unknown }).operation;

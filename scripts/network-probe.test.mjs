@@ -6544,3 +6544,77 @@ test("[LP-0184] C2-1112/1120/1122/1123/1125：SettingRow 非 label 容器、调�
     { assetRoot: REPO_ROOT, globals: { window: fakeWin } },
   );
 });
+
+test("手机端单通道主线路非 429 免除本地冷却自锁，且高延迟在途 ping 恢复低延迟后立即收紧超时", async () => {
+  await withChannelsHarness(async h => {
+    // 1) 单通道（仅同源主线路，无次通道）下前一次写请求因连接超时失败标为 failures>0 后，
+    //    紧随其后的 abandonReceipt / 重发写请求必须真实发出，不得在 15s 冷却期内本地误报“当前没有可用的请求线路”。
+    let fetchCalls = 0;
+    h.setFetch(async (url, init) => {
+      fetchCalls++;
+      if (fetchCalls === 1) {
+        throw new TypeError("Failed to fetch");
+      }
+      const key = new Headers(init?.headers).get("Idempotency-Key") || "";
+      return new Response(
+        JSON.stringify({
+          requestId: key,
+          state: "completed",
+          result: { ok: true },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+
+    await assert.rejects(
+      () =>
+        h.channels.requestRemote(
+          "/api/action/send",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "Idempotency-Key": "elv-fail-1" },
+            body: JSON.stringify({ prompt: "first" }),
+          },
+          res => res.json(),
+        ),
+      TypeError,
+    );
+    assert.equal(fetchCalls, 1);
+
+    // 紧接着 100ms 后（远在 15s 退避窗内）发起第二次写动作（如 abandonReceipt），单通道必须放行尝试网络。
+    await h.clock.advance(100);
+    const second = await h.channels.requestRemote(
+      "/api/action/abandonReceipt",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Idempotency-Key": "elv-abandon-1" },
+        body: JSON.stringify({ targetRequestId: "elv-fail-1" }),
+      },
+      res => res.json(),
+    );
+    assert.equal(fetchCalls, 2, "单通道非 429 冷却期内不得在本地封锁唯一同源主线路");
+    assert.equal(second.state, "completed");
+
+    // 2) 高延迟（8000ms -> 12s pingTimer）在途期间切网测得新低延迟（120ms -> 2.5s），再次触发 probeSocketAlive 必须立即收紧剩余超时。
+    const { stream, ws } = await openReadyStream(h, {
+      channelEpoch: "epoch-tighten",
+      cursor: 1,
+      connectDelayMs: 100,
+    });
+    h.channels.setRemoteChannelMeasurements([{ origin: "https://mobile.shares.zrok.io", status: "ready", milliseconds: 8000 }]);
+    stream.noteNetworkChange({ reason: "manual", online: true, deferOpen: true });
+    assert.equal(ws.sent.filter(f => f.type === "ping").length, 1);
+
+    // 500ms 后新网卡测得 120ms 低延迟并触发 route-change：在途 12s 定时器应立即收紧至 2.5s，且不重复发包触发节流。
+    await h.clock.advance(500);
+    h.channels.setRemoteChannelMeasurements([{ origin: "https://mobile.shares.zrok.io", status: "ready", milliseconds: 120 }]);
+    stream.noteNetworkChange({ reason: "route-change", online: true, deferOpen: true });
+    assert.equal(ws.sent.filter(f => f.type === "ping").length, 1, "收紧在途定时器不应在 1s 内重复发 ping 帧");
+
+    await h.clock.advance(2499);
+    assert.equal(ws.closed, false);
+    await h.clock.advance(2);
+    assert.equal(ws.closed, true, "恢复低延迟后在途长定时器必须收紧在 2.5s 切断半开死链");
+    stream.close();
+  });
+});

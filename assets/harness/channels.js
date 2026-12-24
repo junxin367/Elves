@@ -339,6 +339,18 @@ export async function requestRemote(path, options, consume, measurements = chann
         ? fallbackEligible.filter(route => health(route).retryAfterUntil <= now)
         : orderedRoutes(fallbackEligible, measurements, { allowCooldownProbe: true });
   }
+  // 单通道模式（仅唯一同源主线路、无可用次通道可故障切换）下，前一次单连接超时或切网闪断把主线路标为 failures>0 后，
+  // 只要未处于服务端显式 429 / Retry-After 限流窗且未被调用方排除，允许新发起的读写请求直接尝试该同源主线路，
+  // 避免手机网络恢复后的 15~60s 冷却期内将重发消息、队列操作及 abandonReceipt 直接拦在本地误报“当前没有可用的请求线路”。
+  if (
+    !candidates.length &&
+    eligible.length === 1 &&
+    !eligible[0].token &&
+    !excludedByCaller.has(eligible[0].origin) &&
+    health(eligible[0]).retryAfterUntil <= Date.now()
+  ) {
+    candidates = [eligible[0]];
+  }
   if (!candidates.length) throw notSubmitted("当前没有可用的请求线路，请等待连接恢复后重试。");
   const observedGeneration = generation;
   const expectedServer = configuration?.serverId;
@@ -1473,6 +1485,7 @@ export function createChannelEventStream() {
       clearTimeout(entry.pingTimer);
       entry.pingTimer = null;
     }
+    if (entry) entry.pingDeadlineAt = 0;
     if (entry?.pingDeferTimer != null) {
       clearTimeout(entry.pingDeferTimer);
       entry.pingDeferTimer = null;
@@ -1506,8 +1519,32 @@ export function createChannelEventStream() {
     if (closed || !entry || !entry.socket || !entry.active || !entry.supportsPing) return false;
     const socket = entry.socket;
     if (typeof socket.send !== "function" || (socket.readyState !== undefined && socket.readyState !== 1)) return false;
-    if (entry.pingTimer != null || entry.pingDeferTimer != null) return true;
     const now = Date.now();
+    const armPingTimeout = deadlineMs => {
+      clearTimeout(entry.pingTimer);
+      entry.pingDeadlineAt = now + deadlineMs;
+      entry.pingTimer = setTimeout(() => {
+        entry.pingTimer = null;
+        entry.pingDeadlineAt = 0;
+        entry.pendingPingSentAt = 0;
+        if (closed || entry.socket !== socket || globalThis.document?.hidden) return;
+        diagnostic("socket.timeout", entry, {
+          reason: "socket-idle-timeout",
+          phase: "failure",
+          durationMs: Math.max(0, Date.now() - (entry.activity || Date.now())),
+        });
+        fail(entry, "socket-idle-timeout");
+      }, deadlineMs);
+    };
+    // 若已有慢心跳 ping 在途，但切网后新测速已恢复低延迟（新截止时刻显著早于旧长定时器），立即收紧超时而不重复发包触发节流。
+    if (entry.pingTimer != null) {
+      const tightenedMs = adaptivePingTimeoutMs(entry, timeoutMs);
+      if (entry.pingDeadlineAt > 0 && now + tightenedMs + 50 < entry.pingDeadlineAt) {
+        armPingTimeout(tightenedMs);
+      }
+      return true;
+    }
+    if (entry.pingDeferTimer != null) return true;
     const sinceLastPing = entry.lastPingAt ? now - entry.lastPingAt : Infinity;
     if (sinceLastPing >= 0 && sinceLastPing < WS_PING_MIN_INTERVAL_MS) {
       entry.pingDeferTimer = setTimeout(() => {
@@ -1527,18 +1564,7 @@ export function createChannelEventStream() {
       fail(entry, "network-error");
       return false;
     }
-    const effectiveTimeoutMs = adaptivePingTimeoutMs(entry, timeoutMs);
-    entry.pingTimer = setTimeout(() => {
-      entry.pingTimer = null;
-      entry.pendingPingSentAt = 0;
-      if (closed || entry.socket !== socket || globalThis.document?.hidden) return;
-      diagnostic("socket.timeout", entry, {
-        reason: "socket-idle-timeout",
-        phase: "failure",
-        durationMs: Math.max(0, Date.now() - (entry.activity || Date.now())),
-      });
-      fail(entry, "socket-idle-timeout");
-    }, effectiveTimeoutMs);
+    armPingTimeout(adaptivePingTimeoutMs(entry, timeoutMs));
     return true;
   };
   const merger = new ChannelEventMerger(

@@ -17,6 +17,7 @@ enum Reply {
     SyncIdle,
     SyncActive,
     SyncRejected,
+    SyncStalledMs(u64),
     // 对端因 CLI 一直不响应停止请求而强制结束了它的进程（interrupt 的答复带 forced）。
     Forced,
     PermissionPending,
@@ -72,13 +73,26 @@ async fn fixture() -> (
                     let mut plan = plan.lock().await;
                     if matches!(
                         plan.front(),
-                        Some(Reply::SyncIdle | Reply::SyncActive | Reply::SyncRejected)
+                        Some(
+                            Reply::SyncIdle
+                                | Reply::SyncActive
+                                | Reply::SyncRejected
+                                | Reply::SyncStalledMs(_)
+                        )
                     ) {
                         plan.pop_front()
                     } else {
                         None
                     }
                 };
+                if let Some(Reply::SyncStalledMs(delay_ms)) = next {
+                    let ch = Arc::clone(&channel);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        super::super::tests::reply_pending(&ch, &frame, Ok(json!({}))).await;
+                    });
+                    continue;
+                }
                 if let Some(state @ (Reply::SyncIdle | Reply::SyncActive)) = next
                     && let Some(service) = weak.upgrade()
                 {
@@ -170,7 +184,10 @@ async fn fixture() -> (
                     "nativeSettings":{"permissionMode":"acceptEdits","changes":{
                         "permissionMode":{"id":"pending-permission","requested":"configured",
                         "state":"pending","reason":"原生正在等待审批"}}}})),
-                Reply::SyncIdle | Reply::SyncActive | Reply::SyncRejected => unreachable!(),
+                Reply::SyncIdle
+                | Reply::SyncActive
+                | Reply::SyncRejected
+                | Reply::SyncStalledMs(_) => unreachable!(),
             };
             super::super::tests::reply_pending(&channel, &frame, response).await;
         }
@@ -2700,4 +2717,67 @@ async fn remove_queued_return_draft_preflight_unified_r33_q32() {
         },
     )
     .await;
+}
+
+#[tokio::test]
+async fn active_shared_enqueue_degrades_stalled_sync_and_queue_edit_bypasses_session_lock() {
+    let (_directory, _auth_directory, service, c, auth, _calls, replies) = fixture().await;
+    mutate_conversation(&service, &c.id, |conv| {
+        conv.resumed = true;
+    })
+    .await;
+    // 模拟 WSL 高负载下 `shared_sync` 挂起 2.4 秒才回包（超过 1.5s 入队预算）。
+    replies.lock().await.push_back(Reply::SyncStalledMs(2400));
+
+    // 1) 执行中普通发送：无需等待 2.4s 的慢 shared_sync，应在 ~1.5s 预算内安全降级落盘入队返回 `queued`。
+    let started = Instant::now();
+    let queued = service
+        .command(
+            "send",
+            &json!({
+                "threadId": c.id,
+                "prompt": "WSL 压测期间追加排队消息",
+                "clientUserMessageId": "cid-stalled-sync-1"
+            }),
+            &auth,
+        )
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(queued["deliveryState"], "queued");
+    assert_eq!(queued["confirmed"], true);
+    assert!(
+        elapsed < Duration::from_millis(2200),
+        "shared_sync 挂起时活跃会话入队应在 1.5s 预算附近快速返回，实际耗时 {elapsed:?}"
+    );
+
+    // 2) 单会话进程锁 `self.locks[id]` 被其他慢操作持有时，`CommandAction::Queue`（暂停/恢复）不阻塞立即完成。
+    let session_lock = crate::keyed_locks::keyed_lock(&service.locks, &c.id).await;
+    let held_guard = session_lock.lock().await;
+    let pause_started = Instant::now();
+    let paused = tokio::time::timeout(
+        Duration::from_millis(500),
+        service.command(
+            "pauseQueued",
+            &json!({
+                "threadId": c.id,
+                "messageId": "cid-stalled-sync-1"
+            }),
+            &auth,
+        ),
+    )
+    .await
+    .expect("pauseQueued 不得被单会话进程锁阻塞")
+    .unwrap();
+    assert!(pause_started.elapsed() < Duration::from_millis(400));
+    assert_eq!(paused["queuedMessages"][0]["manualPaused"], true);
+    drop(held_guard);
+
+    // 等待后台迟到 shared_sync 回包消费完毕，确认 `channel.pending` 无泄漏残留。
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let process = service.processes.lock().await.get(&c.id).cloned().unwrap();
+    assert!(
+        process.channel.pending.lock().await.is_empty(),
+        "后台脱离运行的 shared_sync 收尾后必须清空 channel.pending"
+    );
 }

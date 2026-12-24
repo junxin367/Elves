@@ -14816,3 +14816,161 @@ test("草稿自动保存防抖支持 maxWait、IME 组词挂起、失焦/发送�
     assert.equal((await runReloadScenario({ editAfterReload: true }))?.text, "刷新后新编辑内容", "202 pending 期间刷新页面并编辑新草稿，结案后须保留新草稿");
   }
 });
+
+test("在途 5s 旁路快探（下行黑洞早结案 / 双次快速 404 半开死连接快切）与 abandonReceipt 墓碑封口自动解锁", async () => {
+  const prevSession = coreStateMod.session;
+  try {
+    coreStateMod.setSession({
+      device: { id: "dev-tombstone" },
+      capabilities: { receiptAbandonment: true, queueSendRecovery: true },
+    });
+
+    // 场景 A：原 POST /api/action/send 掉入半开死连接黑洞不返回，5s 与 6.5s 两次旁路 GET /api/receipts/:id 均低延迟返回 404
+    // -> 自动快切中止死连接 -> POST /api/action/abandonReceipt 原子写入墓碑 -> 自动解锁 pending 并保留原输入框草稿（零重发）。
+    const apiLog = [];
+    const claudeTid = "claude-e1854781-2042-4b0a-bb1f-748b2b01344d";
+    const fxA = createPendingSend02Fixture(
+      async (reqPath, body, opts) => {
+        apiLog.push({ reqPath, body });
+        if (reqPath === "/api/action/send") {
+          return await new Promise((_resolve, reject) => {
+            opts?.signal?.addEventListener("abort", () => reject(opts.signal.reason || new DOMException("Aborted", "AbortError")), { once: true });
+          });
+        }
+        if (reqPath.startsWith("/api/receipts/")) {
+          throw Object.assign(new Error("未找到此请求回执"), { code: 404 });
+        }
+        if (reqPath === "/api/read/sendState") {
+          return { threadId: claudeTid, clientUserMessageId: body?.clientUserMessageId, deliveryState: "unknown", confirmed: false };
+        }
+        if (reqPath === "/api/action/abandonReceipt") {
+          return {
+            requestId: opts?.idempotencyKey || "ab-1",
+            state: "completed",
+            result: {
+              ok: true,
+              abandoned: true,
+              targetReceipt: {
+                requestId: body?.targetRequestId,
+                state: "failed",
+                result: {
+                  ok: false,
+                  notSent: true,
+                  code: "not-delivered",
+                  abandonedBeforeAdmission: true,
+                  message: "消息没有送达，内容已保留，可以恢复后重新发送。",
+                },
+              },
+            },
+          };
+        }
+        return {};
+      },
+      { now: () => 1_700_001_000_000 },
+    );
+    fxA.sessionStore.setState({ selectedThreadId: claudeTid, connected: true, readOnly: false, deviceId: "dev-tombstone" });
+    fxA.composer.setRuntimeHooks({ onAutoRestoreDraft: async () => true });
+
+    const submitTask = fxA.composer.submitMessage({
+      ownerKey: "main",
+      creating: false,
+      threadId: claudeTid,
+      projectId: "proj-1",
+      backend: "claude",
+      instanceId: "claude:wsl:test",
+      capabilities: { receiptAbandonment: true, queueSendRecovery: true },
+      draft: {
+        text: "提交相关代码推送",
+        fileMentions: [],
+        skills: [],
+        inlineQuotes: [],
+        quotes: [],
+        attachments: [],
+        goalMode: false,
+        scheduledAtMs: null,
+      },
+    });
+
+    await new Promise(r => setTimeout(r, 15));
+    const firstProbe = fxA.timers.find(t => !t.cleared && t.ms === 5_000);
+    assert.ok(firstProbe, "小载荷发送须挂载 5 秒旁路回执快探");
+    firstProbe.cb();
+    await new Promise(r => setTimeout(r, 15));
+
+    const secondProbe = fxA.timers.find(t => t !== firstProbe && !t.cleared && t.ms >= 1_500 && t.ms <= 3_000);
+    assert.ok(secondProbe, "首次快速 404 后须挂载二次确认探测");
+    secondProbe.cb();
+
+    const outcomeA = await submitTask;
+    assert.equal(
+      outcomeA.status,
+      "failed",
+      `双次快速 404 经墓碑封口后应自动结案为未送达 failed (apiLog=${JSON.stringify(apiLog)}, notices=${JSON.stringify(fxA.notices)})`,
+    );
+    assert.equal(fxA.receipt.getState().owners.main?.pending ?? null, null, "必须自动清除 pending 锁定，不滞留未知黄条");
+    assert.equal((await fxA.composer.loadDraft(claudeTid))?.text, "提交相关代码推送", "原输入草稿必须无损保留");
+    assert.equal(apiLog.filter(entry => entry.reqPath === "/api/action/send").length, 1, "严禁自动重发第二次 /api/action/send");
+    assert.equal(apiLog.filter(entry => entry.reqPath === "/api/action/abandonReceipt").length, 1, "必须调用一次 /api/action/abandonReceipt 原子封口");
+    assert.ok(fxA.notices.some(n => n.isErr && /消息没有送达/.test(n.msg)));
+    fxA.composer.dispose();
+
+    // 场景 B：原 POST 回包丢入黑洞，但 5 秒旁路快探发现服务端早已 completed -> 立即采用权威回执提前结案并中止旧连接。
+    let capturedReceiptId = "";
+    let capturedClientMsgId = "";
+    const fxB = createPendingSend02Fixture(async (reqPath, body, opts) => {
+      if (reqPath === "/api/action/send") {
+        capturedReceiptId = opts?.idempotencyKey || "";
+        capturedClientMsgId = body?.clientUserMessageId || "";
+        return await new Promise((_resolve, reject) => {
+          opts?.signal?.addEventListener("abort", () => reject(opts.signal.reason || new DOMException("Aborted", "AbortError")), { once: true });
+        });
+      }
+      if (reqPath === `/api/receipts/${encodeURIComponent(capturedReceiptId)}`) {
+        return {
+          requestId: capturedReceiptId,
+          state: "completed",
+          result: {
+            ok: true,
+            confirmed: true,
+            threadId: claudeTid,
+            clientUserMessageId: capturedClientMsgId,
+            messageId: capturedClientMsgId,
+            deliveryState: "queued",
+            queuedMessages: [{ id: capturedClientMsgId, clientUserMessageId: capturedClientMsgId, text: "下行丢包早结案" }],
+          },
+        };
+      }
+      return {};
+    });
+    fxB.sessionStore.setState({ selectedThreadId: claudeTid, connected: true, readOnly: false, deviceId: "dev-tombstone" });
+    const submitTaskB = fxB.composer.submitMessage({
+      ownerKey: "main",
+      creating: false,
+      threadId: claudeTid,
+      projectId: "proj-1",
+      backend: "claude",
+      instanceId: "claude:wsl:test",
+      capabilities: { receiptAbandonment: true, queueSendRecovery: true },
+      draft: {
+        text: "下行丢包早结案",
+        fileMentions: [],
+        skills: [],
+        inlineQuotes: [],
+        quotes: [],
+        attachments: [],
+        goalMode: false,
+        scheduledAtMs: null,
+      },
+    });
+    await new Promise(r => setTimeout(r, 15));
+    const probeB = fxB.timers.find(t => !t.cleared && t.ms === 5_000);
+    assert.ok(probeB);
+    probeB.cb();
+    const outcomeB = await submitTaskB;
+    assert.equal(outcomeB.status, "queued", "旁路查到服务端已完成入队时应提前无感结案为 queued");
+    assert.equal(fxB.receipt.getState().owners.main?.pending ?? null, null);
+    fxB.composer.dispose();
+  } finally {
+    coreStateMod.setSession(prevSession);
+  }
+});

@@ -2107,3 +2107,164 @@ fn publish_backend_event_attaches_queue_and_history_images_for_claude_and_antigr
         img_str
     );
 }
+
+#[tokio::test]
+async fn abandon_receipt_tombstone_blocks_late_duplicate_and_preserves_admitted_receipt() {
+    use crate::controller_dispatch::{
+        DEFAULT_COMMAND_SYNC_WAIT, FAST_ACK_SYNC_WAIT, command_sync_wait_budget,
+    };
+
+    // 1) 分级同步等待预算校验：输入与队列动作 8 秒 Fast-Ack，同步等待终态动作保持 40 秒。
+    for fast_action in [
+        "send",
+        "create",
+        "editMessage",
+        "setGoal",
+        "steerQueued",
+        "pauseQueued",
+        "removeQueued",
+    ] {
+        assert_eq!(command_sync_wait_budget(fast_action), FAST_ACK_SYNC_WAIT);
+    }
+    for sync_action in [
+        "optimizePrompt",
+        "forkThread",
+        "deleteThread",
+        "releaseExternalHolders",
+    ] {
+        assert_eq!(
+            command_sync_wait_budget(sync_action),
+            DEFAULT_COMMAND_SYNC_WAIT
+        );
+    }
+
+    let temp_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../temp");
+    std::fs::create_dir_all(&temp_root).unwrap();
+    let directory = tempfile::Builder::new()
+        .prefix("abandon-receipt-tombstone-")
+        .tempdir_in(temp_root)
+        .unwrap();
+    install_test_access_key(directory.path());
+    let backend = Arc::new(CountingSendTestBackend::default());
+    let controller =
+        HarnessController::with_test_backend(backend.clone(), directory.path().to_path_buf())
+            .unwrap();
+    controller.tunnel.set_running(true);
+    controller.engines.set_harness_connected(true);
+    controller.publish_access_policy(&RemoteAccessSettings {
+        enabled: true,
+        read_only: false,
+        ..Default::default()
+    });
+    let device_a = register_test_device(&controller, "dev-a", "Phone A", "tok-a", 3_600_000).await;
+    let device_b = register_test_device(&controller, "dev-b", "Phone B", "tok-b", 3_600_000).await;
+
+    // 2) 未受理的目标请求 ID 经 abandon_unadmitted_receipt 原子落盘未送达墓碑。
+    let abandon_resp = controller
+        .abandon_unadmitted_receipt(
+            device_a.clone(),
+            "elv-abandon-op-1".into(),
+            "elv-ghost-send-1".into(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(abandon_resp["state"], "completed");
+    assert_eq!(abandon_resp["result"]["abandoned"], true);
+    assert_eq!(abandon_resp["result"]["targetReceipt"]["state"], "failed");
+    assert_eq!(
+        abandon_resp["result"]["targetReceipt"]["result"]["notSent"],
+        true
+    );
+
+    // 幂等重调 abandon_unadmitted_receipt 仍返回 abandoned: true。
+    let abandon_replay = controller
+        .abandon_unadmitted_receipt(
+            device_a.clone(),
+            "elv-abandon-op-2".into(),
+            "elv-ghost-send-1".into(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(abandon_replay["result"]["abandoned"], true);
+
+    // 3) 迟到的原幽灵请求携带同一 requestId 抵达时，必须被墓碑重放拦截，后端执行次数保持为 0。
+    let late_ghost = controller
+        .execute(
+            device_a.clone(),
+            "elv-ghost-send-1".into(),
+            "markRead".into(),
+            json!({"threadId": "01234567-89ab-4cde-8123-456789abcdef"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(late_ghost["state"], "failed");
+    assert_eq!(late_ghost["result"]["notSent"], true);
+    assert_eq!(
+        backend.calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "已被墓碑封口的迟到请求严禁派发到后端执行"
+    );
+
+    // 4) 跨设备严格隔离：device_a 的墓碑不影响 device_b 的同名 requestId，device_b 也不能篡改 device_a 已受理的回执。
+    let other_device_ok = controller
+        .execute(
+            device_b.clone(),
+            "elv-ghost-send-1".into(),
+            "markRead".into(),
+            json!({"threadId": "01234567-89ab-4cde-8123-456789abcdef"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(other_device_ok["state"], "completed");
+    assert_eq!(backend.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let ok_admitted = controller
+        .execute(
+            device_a.clone(),
+            "elv-real-admitted-1".into(),
+            "markRead".into(),
+            json!({"threadId": "01234567-89ab-4cde-8123-456789abcdef"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_admitted["state"], "completed");
+    assert_eq!(backend.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    let cross_device_abandon = controller
+        .abandon_unadmitted_receipt(
+            device_b.clone(),
+            "elv-abandon-op-b1".into(),
+            "elv-real-admitted-1".into(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cross_device_abandon["result"]["abandoned"], true);
+
+    // 5) 对本设备已被服务端受理完成的回执请求 abandon，必须返回 abandoned: false 并原样带回真实 completed 回执，绝不覆盖。
+    let not_abandoned = controller
+        .abandon_unadmitted_receipt(
+            device_a.clone(),
+            "elv-abandon-op-3".into(),
+            "elv-real-admitted-1".into(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(not_abandoned["result"]["abandoned"], false);
+    assert_eq!(
+        not_abandoned["result"]["targetReceipt"]["state"],
+        "completed"
+    );
+}
+
+#[derive(Default)]
+struct CountingSendTestBackend {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl TestRemoteBackend for CountingSendTestBackend {
+    async fn call(&self, _action: &str, _payload: Value) -> anyhow::Result<Value> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(json!({"ok": true, "status": "ok"}))
+    }
+}

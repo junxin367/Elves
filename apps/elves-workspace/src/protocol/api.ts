@@ -55,6 +55,43 @@ export function receiptResultState(receipt?: any): any {
   if (receipt?.result?.outcomeUnknown === true || (receipt?.state === "failed" && receipt.result?.ok === true)) return "unknown";
   return ["pending", "unknown", "failed", "completed"].includes(receipt?.state) ? receipt.state : "unknown";
 }
+
+// 与后端 `crates/elves-harness/src/controller_dispatch/command_receipts.rs::command_sync_wait_budget`（8 秒 Fast-Ack）联动：
+// 基于 20,000 条手机端上报日志标定（GET /api/session 纯网络 RTT p99=5.39s、尖峰 14.12s；405 次成功 /api/action/* p99=6.80s、最大 13.68s）：
+// - 支持异步 `pending` 无感轮询及作废墓碑的输入与队列写动作，在常规纯 JSON 小载荷（<= 64 KiB）下采用 **20 秒**（8s 服务端同步窗口 + 12s 蜂窝弱网双程尾延迟裕量），
+//   保证历史正常慢网请求 0 误杀，同时将半开死连接黑洞等待从 91 秒大幅收敛；> 64 KiB 内联附件回退按 16 KiB/s 追加上传预算；
+// - 其余同步等待终态的动作（如 `optimizePrompt`、`forkThread`、`deleteThread` 等）保持 90 秒基线不变。
+export const FAST_ACK_SMALL_BODY_LIMIT_BYTES = 64 * 1024;
+export const FAST_ACK_SMALL_ACTION_TIMEOUT_MS = 20_000;
+const FAST_ACK_ACTION_NAMES = new Set<string>([
+  "send",
+  "create",
+  "editMessage",
+  "setGoal",
+  "steerQueued",
+  "removeQueued",
+  "pauseQueued",
+  "resumeQueued",
+  "reorderQueued",
+  "beginQueuedEdit",
+  "editQueued",
+  "cancelQueuedEdit",
+  "dismissQueuedEdit",
+  "abandonReceipt",
+]);
+
+export function resolveActionRequestTimeoutMs(path: string, bodyBytes = 0): number {
+  const safeBytes = Number.isFinite(bodyBytes) && bodyBytes > 0 ? bodyBytes : 0;
+  const actionName = path.startsWith("/api/action/") ? path.slice("/api/action/".length) : "";
+  if (FAST_ACK_ACTION_NAMES.has(actionName)) {
+    if (safeBytes <= FAST_ACK_SMALL_BODY_LIMIT_BYTES) {
+      return FAST_ACK_SMALL_ACTION_TIMEOUT_MS;
+    }
+    const extraUploadMs = Math.ceil((safeBytes - FAST_ACK_SMALL_BODY_LIMIT_BYTES) / 16_384) * 1_000;
+    return Math.min(20 * 60_000, FAST_ACK_SMALL_ACTION_TIMEOUT_MS + extraUploadMs);
+  }
+  return Math.min(20 * 60_000, 90_000 + Math.ceil(safeBytes / 16_384) * 1_000);
+}
 export async function api(
   path?: any,
   body?: any,
@@ -74,10 +111,9 @@ export async function api(
   const deviceId: any = session?.device.id,
     deviceCreatedAtMs: any = session?.device.createdAtMs ?? null;
   const encodedBody: any = body === undefined ? undefined : JSON.stringify(body);
-  // 16 KiB/s 包含 base64 上传；12 MiB 图片可等待约 18 分钟，仍有有限上限。
-  const actionTimeout: any = path.startsWith("/api/action/")
-    ? Math.min(20 * 60000, 90000 + Math.ceil(new TextEncoder().encode(encodedBody || "").length / 16384) * 1000)
-    : 0;
+  const encodedBodyBytes: any = encodedBody ? new TextEncoder().encode(encodedBody).length : 0;
+  // 常规 Fast-Ack 小载荷动作 20s 超时；>64 KiB 或其他动作按 16 KiB/s 包含 base64 上传，12 MiB 图片可等待约 18 分钟。
+  const actionTimeout: any = path.startsWith("/api/action/") ? resolveActionRequestTimeoutMs(path, encodedBodyBytes) : 0;
   const workspaceReadEndpoint: any = WORKSPACE_READ_ENDPOINT_BY_PATH.get(path) || null;
   // 手动升级与官方一键安装后端上限 10 分钟，前端超时放宽至 11 分钟，避免长下载被 45 秒设置超时误断。
   const isInstanceInstall: any = path === "/api/settings/instance" && body?.operation === "install";

@@ -725,43 +725,93 @@ impl Process {
         request: Value,
         authorization: Option<&HarnessAuthorization>,
     ) -> anyhow::Result<Value> {
-        let id = uuid::Uuid::new_v4().to_string();
-        let (sender, receiver) = oneshot::channel();
-        self.channel.pending.lock().await.insert(id.clone(), sender);
-        // 用户要求继续优化发送和冷启动等待：控制请求超过 1 秒才记一行（含请求类型和耗时），
-        // 用真实日志定位发送路径上还有哪一步慢；快的请求不产生任何日志。
-        let started = Instant::now();
-        let subtype = request["subtype"].as_str().unwrap_or("").to_owned();
-        let response = async {
-            self.write(
-                json!({"type":"control_request","request_id":id,"request":request}),
-                authorization,
-            )
-            .await?;
-            tokio::time::timeout(INITIALIZE_TIMEOUT, receiver)
-                .await
-                .map_err(|_| {
-                    // 仅对无状态只读读取器标记失活以自愈替换，严禁误伤仍在运行的活跃会话宿主进程。
-                    if self.stateless_reader {
-                        self.channel.live.store(false, Ordering::Release);
-                    }
-                    dispatched_unknown(ApiError::new(503, "Claude 控制请求已派发，回执等待超时"))
-                })?
-                .map_err(|_| {
-                    dispatched_unknown(ApiError::new(503, "Claude 控制请求已派发，连接已关闭"))
-                })?
-        }
-        .await;
-        self.channel.pending.lock().await.remove(&id);
-        let elapsed = started.elapsed();
-        if elapsed >= SLOW_CONTROL {
-            diagnose_event(
-                "claude.control.slow",
-                json!({"subtype":subtype,"ms":elapsed.as_millis() as u64,"ok":response.is_ok()}),
-            );
-        }
-        response
+        run_process_control(
+            &self.writer,
+            &self.channel,
+            self.shared,
+            self.stateless_reader,
+            request,
+            authorization,
+        )
+        .await
     }
+
+    /// 派生独立后台控制请求（不要求 `&Process` 为 `'static` 或 `Arc<Process>`）：
+    /// 即使调用方因有界超时提前返回，后台任务仍会完整消费回包、清理 `channel.pending` 并按需记录 `claude.control.slow`。
+    fn spawn_detached_control(
+        &self,
+        request: Value,
+    ) -> tokio::task::JoinHandle<anyhow::Result<Value>> {
+        let writer = self.writer.clone();
+        let channel = Arc::clone(&self.channel);
+        let shared = self.shared;
+        let stateless_reader = self.stateless_reader;
+        tokio::spawn(async move {
+            run_process_control(&writer, &channel, shared, stateless_reader, request, None).await
+        })
+    }
+}
+
+async fn run_process_control(
+    writer: &mpsc::Sender<WriteFrame>,
+    channel: &Arc<Channel>,
+    shared: bool,
+    stateless_reader: bool,
+    request: Value,
+    authorization: Option<&HarnessAuthorization>,
+) -> anyhow::Result<Value> {
+    if !channel.live.load(Ordering::Acquire) {
+        return Err(error(503, "Claude 进程已退出，消息尚未派发"));
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let (sender, receiver) = oneshot::channel();
+    channel.pending.lock().await.insert(id.clone(), sender);
+    // 用户要求继续优化发送和冷启动等待：控制请求超过 1 秒才记一行（含请求类型和耗时），
+    // 用真实日志定位发送路径上还有哪一步慢；快的请求不产生任何日志。
+    let started = Instant::now();
+    let subtype = request["subtype"].as_str().unwrap_or("").to_owned();
+    let frame = json!({"type":"control_request","request_id":id,"request":request});
+    let response = async {
+        let mut bytes = serde_json::to_vec(&frame)?;
+        let limit = if shared {
+            MAX_SHARED_FRAME_BYTES
+        } else {
+            super::MAX_ACTION_BODY_BYTES
+        };
+        if bytes.len() > limit {
+            return Err(error(413, "Claude 输入超过大小限制，消息尚未派发"));
+        }
+        bytes.push(b'\n');
+        guarded_write(
+            writer,
+            bytes,
+            authorization.map(|a| a as &dyn crate::codex_service::ServiceDispatchGuard),
+            WRITE_TIMEOUT,
+        )
+        .await?;
+        tokio::time::timeout(INITIALIZE_TIMEOUT, receiver)
+            .await
+            .map_err(|_| {
+                // 仅对无状态只读读取器标记失活以自愈替换，严禁误伤仍在运行的活跃会话宿主进程。
+                if stateless_reader {
+                    channel.live.store(false, Ordering::Release);
+                }
+                dispatched_unknown(ApiError::new(503, "Claude 控制请求已派发，回执等待超时"))
+            })?
+            .map_err(|_| {
+                dispatched_unknown(ApiError::new(503, "Claude 控制请求已派发，连接已关闭"))
+            })?
+    }
+    .await;
+    channel.pending.lock().await.remove(&id);
+    let elapsed = started.elapsed();
+    if elapsed >= SLOW_CONTROL {
+        diagnose_event(
+            "claude.control.slow",
+            json!({"subtype":subtype,"ms":elapsed.as_millis() as u64,"ok":response.is_ok()}),
+        );
+    }
+    response
 }
 
 /// 控制请求耗时达到这个值才写诊断日志。

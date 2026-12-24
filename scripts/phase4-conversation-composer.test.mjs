@@ -5208,6 +5208,27 @@ test("[LP-0200] runtimeTransport 对 /api/settings/instance 的 upgrade 与 inst
     45_000,
     "普通 /api/settings/instance 操作保持 45 秒超时",
   );
+  // Fast-Ack 分级超时标定断言：输入与队列小载荷（<=64 KiB）20s，大载荷按 16 KiB/s 追加，非 Fast-Ack 动作保持 90s 基线
+  assert.equal(
+    rtMod.resolveDefaultRequestTimeoutMs("/api/action/send", { prompt: "提交相关代码推送" }, 128),
+    20_000,
+    "小载荷 /api/action/send 必须收敛为 20 秒（20000ms）传输超时",
+  );
+  assert.equal(
+    rtMod.resolveDefaultRequestTimeoutMs("/api/action/create", { prompt: "新建会话" }, 64 * 1024),
+    20_000,
+    "64 KiB 边界内 /api/action/create 保持 20 秒传输超时",
+  );
+  assert.equal(
+    rtMod.resolveDefaultRequestTimeoutMs("/api/action/send", {}, 64 * 1024 + 16_384 * 2),
+    22_000,
+    "超过 64 KiB 的内联载荷按每 16 KiB 追加 1 秒上传预算",
+  );
+  assert.equal(
+    rtMod.resolveDefaultRequestTimeoutMs("/api/action/optimizePrompt", { prompt: "优化提示词" }, 128),
+    91_000,
+    "同步等待终态的 /api/action/optimizePrompt 保持 90s+ 基线不变",
+  );
 
   // 端到端验证 createFetchRuntimeTransport 实际调度的 setTimeout 时长
   const scheduledTimeouts = [];
