@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import { loadUiStylesheet } from "./harness-css-helper.mjs";
 import { REPO_ROOT } from "./workspace-ts-test-loader.mjs";
 
 // Node 22 原生 strip-types 不支持直接加载 .tsx；复用与 session-active-sync.test.mjs 一致的 Vite SSR 按需转译。
@@ -23,6 +24,7 @@ const viewProjectorsMod = await workspaceSsrServer.ssrLoadModule("/src/workspace
 const composerModelMod = await workspaceSsrServer.ssrLoadModule("/src/workspace/conversation/composerModel.ts");
 const scrollHelpersMod = await workspaceSsrServer.ssrLoadModule("/src/workspace/conversation/ConversationPaneScrollHelpers.ts");
 const keepAlivePoolMod = await workspaceSsrServer.ssrLoadModule("/src/workspace/conversation/MainTranscriptKeepAlivePool.tsx");
+const panePartsMod = await workspaceSsrServer.ssrLoadModule("/src/workspace/conversation/ConversationPaneParts.tsx");
 const rootAppMod = await workspaceSsrServer.ssrLoadModule("/src/workspace/WorkspaceRootApp.tsx");
 
 test("Main-First Reveal Gate: 热会话与新建页 0ms 放行，冷会话挂起并在主会话就绪或 200ms 超时后自动解锁", () => {
@@ -388,4 +390,166 @@ test("DOM 契约隔离: findTranscriptMessageNode 在多槽并存 agy-local-msg-
 
   const mdSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/engines/markdown/markdownRenderer.ts"), "utf8");
   assert.match(mdSrc, /settledDiagrams/, "Mermaid 渲染器必须维护已解码尺寸快照缓存，消除池外重挂载二次异步排版抖动");
+});
+
+test("resolveCompactionRowSpacing: 方案二全场景压缩行留白统一且不影响非压缩轮次与内容", () => {
+  const resolve = keepAlivePoolMod.resolveCompactionRowSpacing;
+  assert.equal(typeof resolve, "function", "MainTranscriptKeepAlivePool 必须导出 resolveCompactionRowSpacing");
+
+  // 1) Antigravity 独立压缩轮（上接助手回复，位于会话末尾）：跳过双倍 pb-6，上侧走 action-bar 抵消底栏留白，下侧 none 交由滚动区 pb 承接
+  const asst = { id: "a1", role: "assistant", turnId: "t1", text: "回复完成" };
+  const compact = { id: "c1", role: "compaction", turnId: "agy-compact-turn-1", text: "" };
+  assert.deepEqual(resolve({ prevItem: undefined, item: asst, nextItem: compact }), {
+    isTurnBoundary: false,
+    compactionAdjacentEdge: "below",
+    compactionPadTop: null,
+    compactionPadBottom: null,
+  });
+  assert.deepEqual(resolve({ prevItem: asst, item: compact, nextItem: undefined }), {
+    isTurnBoundary: false,
+    compactionAdjacentEdge: null,
+    compactionPadTop: "action-bar",
+    compactionPadBottom: "none",
+  });
+
+  // 2) 同轮压缩后接新用户消息：与独立压缩轮上侧一致，下侧 regular 且用户行仅归零顶边
+  const userNext = { id: "u2", role: "user", turnId: "t2", text: "继续" };
+  assert.deepEqual(resolve({ prevItem: asst, item: compact, nextItem: userNext }), {
+    isTurnBoundary: false,
+    compactionAdjacentEdge: null,
+    compactionPadTop: "action-bar",
+    compactionPadBottom: "regular",
+  });
+  assert.deepEqual(resolve({ prevItem: compact, item: userNext, nextItem: undefined }), {
+    isTurnBoundary: true,
+    compactionAdjacentEdge: "above",
+    compactionPadTop: null,
+    compactionPadBottom: null,
+  });
+
+  // 3) 报错提示 TurnErrorNotice（上下放宽至 error 档）vs ReconnectingStatusNotice（regular 档）vs 已停止 turnEndNote（regular 档）
+  const turnError = { id: "e1", role: "error", turnId: "t1", errorMessage: "HTTP 500 上游错误", text: "HTTP 500 上游错误" };
+  const reconnect = { id: "r1", role: "error", turnId: "t1", text: "Reconnecting 1/5" };
+  const turnEnd = { id: "s-end", role: "system", turnId: "t1", text: "已停止", turnEndNote: { text: "已停止" } };
+  assert.equal(resolve({ prevItem: turnError, item: compact, nextItem: turnError }).compactionPadTop, "error");
+  assert.equal(resolve({ prevItem: turnError, item: compact, nextItem: turnError }).compactionPadBottom, "error");
+  assert.equal(resolve({ prevItem: reconnect, item: compact, nextItem: userNext }).compactionPadTop, "regular");
+  assert.equal(resolve({ prevItem: turnEnd, item: compact, nextItem: userNext }).compactionPadTop, "regular");
+
+  // 4) ActivityGroup 收起与展开均统一走 regular(16px)，展开态末项由 CSS 归零；行内编辑态、内联 editedFiles 及无底栏消息走 regular
+  const actWithSummary = { id: "g1", role: "activity", turnId: "t1", text: "", activityShowSummary: true };
+  const actCont = { id: "g2", role: "activity", turnId: "t1", text: "", activityShowSummary: false };
+  const qReply = { id: "u-q", role: "user", turnId: "t1", text: "回答", questionReplySource: "claude" };
+  const commentary = { id: "a-c", role: "assistant", turnId: "t1", text: "过程说明", isCommentary: true };
+  const userWithEdited = { id: "a-ed", role: "assistant", turnId: "t1", text: "完成", editedFiles: [{ path: "a.ts", displayPath: "a.ts", kind: "update" }] };
+  assert.equal(resolve({ prevItem: actWithSummary, item: compact, nextItem: userNext }).compactionPadTop, "regular");
+  assert.equal(resolve({ prevItem: actCont, item: compact, nextItem: userNext }).compactionPadTop, "regular");
+  assert.equal(resolve({ prevItem: qReply, item: compact, nextItem: userNext }).compactionPadTop, "regular");
+  assert.equal(resolve({ prevItem: commentary, item: compact, nextItem: userNext }).compactionPadTop, "regular");
+  assert.equal(resolve({ prevItem: userWithEdited, item: compact, nextItem: userNext }).compactionPadTop, "regular");
+  assert.equal(resolve({ prevItem: userNext, item: compact, nextItem: undefined, prevIsEditing: true }).compactionPadTop, "regular");
+
+  // 5) 连续事件行（modelChanged / 另一条 compaction）与无顶部按钮的首项：归零为 none；有顶部加载按钮时补 load-button(8px)
+  const modelChanged = { id: "m1", role: "system", turnId: "t1", text: "模型切换" };
+  const compact2 = { id: "c2", role: "compaction", turnId: "t1", text: "" };
+  assert.deepEqual(resolve({ prevItem: modelChanged, item: compact, nextItem: compact2 }), {
+    isTurnBoundary: false,
+    compactionAdjacentEdge: null,
+    compactionPadTop: "none",
+    compactionPadBottom: "none",
+  });
+  assert.equal(resolve({ prevItem: undefined, item: compact, nextItem: userNext }).compactionPadTop, "none");
+  assert.equal(resolve({ prevItem: undefined, item: compact, nextItem: userNext, hasTopLoadButton: true }).compactionPadTop, "load-button");
+
+  // 6) 双侧夹心（both）与断层加载按钮保护（showTurnGapButton / nextShowTurnGapButton）
+  assert.equal(resolve({ prevItem: compact, item: turnError, nextItem: compact2 }).compactionAdjacentEdge, "both");
+  assert.equal(resolve({ prevItem: compact, item: userNext, nextItem: undefined, showTurnGapButton: true }).compactionAdjacentEdge, null);
+  assert.deepEqual(resolve({ prevItem: undefined, item: asst, nextItem: compact, nextShowTurnGapButton: true }), {
+    isTurnBoundary: true,
+    compactionAdjacentEdge: null,
+    compactionPadTop: null,
+    compactionPadBottom: null,
+  });
+  assert.equal(resolve({ prevItem: asst, item: compact, nextItem: userNext, showTurnGapButton: true }).compactionPadTop, "load-button");
+  assert.equal(resolve({ prevItem: asst, item: compact, nextItem: userNext, nextShowTurnGapButton: true }).compactionPadBottom, "load-button");
+
+  // 7) 非压缩普通跨轮边界：零副作用，保持 pb-6
+  assert.deepEqual(resolve({ prevItem: undefined, item: asst, nextItem: userNext }), {
+    isTurnBoundary: true,
+    compactionAdjacentEdge: null,
+    compactionPadTop: null,
+    compactionPadBottom: null,
+  });
+
+  // 8) 样式约束核对（经 PostCSS helper 解析真实声明）：零 !important、无 :has()、兼容旧版 Android WebView、同步 32px 触摸断点
+  const sheet = loadUiStylesheet("app-workspace");
+  const compactionRules = sheet.findRules(sel => sel.includes("compaction-row") || sel.includes("data-compaction-edge"));
+  assert.ok(compactionRules.length >= 12, "workspace-app.css 须包含完整的 compaction-row 与 data-compaction-edge 规则");
+  for (const rule of compactionRules) {
+    assert.doesNotMatch(rule.selectorText, /:has\(/, "压缩行邻接留白规则不得依赖 :has() 以兼容旧版 Android WebView");
+    assert.ok(
+      rule.declarations.every(decl => !decl.important),
+      "压缩行邻接留白规则严禁使用 !important",
+    );
+  }
+  assert.equal(sheet.getDeclarationValue('[data-role="compaction-row"]', "padding-top"), "16px");
+  assert.equal(sheet.getDeclarationValue('[data-role="compaction-row"]', "padding-bottom"), "16px");
+  assert.equal(sheet.getDeclarationValue('[data-role="compaction-row"] > .transcript-event', "margin-block"), "0");
+  assert.equal(sheet.getDeclarationValue('[data-role="compaction-row"][data-compaction-pad-top="none"]', "padding-top"), "0");
+  assert.equal(sheet.getDeclarationValue('[data-role="compaction-row"][data-compaction-pad-top="action-bar"]', "padding-top", { media: null }), "12px");
+  assert.equal(
+    sheet.getDeclarationValue('[data-role="compaction-row"][data-compaction-pad-top="action-bar"]', "padding-top", {
+      media: "(hover: none), (pointer: coarse), (max-width: 760px)",
+    }),
+    "8px",
+  );
+  assert.equal(sheet.getDeclarationValue('[data-role="compaction-row"][data-compaction-pad-top="load-button"]', "padding-top"), "8px");
+  assert.equal(sheet.getDeclarationValue('[data-role="compaction-row"][data-compaction-pad-bottom="load-button"]', "padding-bottom"), "8px");
+  assert.equal(sheet.getDeclarationValue('[data-role="compaction-row"][data-compaction-pad-top="error"]', "padding-top"), "20px");
+  assert.equal(sheet.getDeclarationValue('[data-role="compaction-row"][data-compaction-pad-bottom="none"]', "padding-bottom"), "0");
+  assert.equal(sheet.getDeclarationValue('[data-role="compaction-row"][data-compaction-pad-bottom="error"]', "padding-bottom"), "20px");
+  assert.ok(
+    sheet.findRules(sel => sel.includes("details.activity-group[open] > .activity-body:empty")).length >= 1,
+    "展开态空 .activity-body 紧邻压缩行时须归零 pt-2",
+  );
+  assert.ok(
+    sheet.findRules(sel => sel.includes("details.turn-plan-block:not([open]) > .turn-plan-title")).length >= 1,
+    "任务清单仅收起态归零标题底边距，展开态须保留标题与列表间距",
+  );
+  assert.ok(
+    sheet.findRules(sel => sel.includes("article > div:last-child > .edited-files-card")).length >= 1,
+    "紧邻压缩行的内联 editedFiles 卡片须同步归零底边距",
+  );
+  assert.ok(
+    sheet.findRules(sel => sel.includes(".command-group-panel > .history-load:last-child")).length >= 1 &&
+      sheet.findRules(sel => sel.includes(".command-group-panel > div:last-child")).length >= 1,
+    "展开态命令组面板末尾的断层按钮与空态文本紧邻压缩行时须归零 4px 底留白",
+  );
+
+  // 9) 防闪烁契约：TranscriptTurnRowWrapper 在 isTurnBoundary 与 compactionAdjacentEdge 任意切换下均须返回稳定 div 外壳，禁止 Fragment <-> div 重挂
+  const wrapperFn = panePartsMod.TranscriptTurnRowWrapper;
+  const wrapperStates = [
+    { isTurnBoundary: false, compactionAdjacentEdge: null },
+    { isTurnBoundary: false, compactionAdjacentEdge: "below" },
+    { isTurnBoundary: false, compactionAdjacentEdge: "above" },
+    { isTurnBoundary: false, compactionAdjacentEdge: "both" },
+    { isTurnBoundary: true, compactionAdjacentEdge: null },
+    { isTurnBoundary: true, compactionAdjacentEdge: "above" },
+  ];
+  for (const st of wrapperStates) {
+    const el = wrapperFn({
+      showTurnGapButton: false,
+      turnId: "t1",
+      anyHistoryLoading: false,
+      isLoadingOlder: false,
+      loadingTurnId: "",
+      onLoadTurnOlderItems: () => {},
+      isTurnBoundary: st.isTurnBoundary,
+      compactionAdjacentEdge: st.compactionAdjacentEdge,
+      children: "row-body",
+    });
+    assert.equal(el?.type, "div", `TranscriptTurnRowWrapper 在 ${JSON.stringify(st)} 下必须返回稳定 div 根元素`);
+    assert.equal(el?.props?.["data-compaction-edge"], st.compactionAdjacentEdge ?? undefined);
+    assert.equal(Boolean(el?.props?.className?.includes("pb-6")), st.isTurnBoundary);
+  }
 });

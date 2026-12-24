@@ -414,6 +414,7 @@ export function TranscriptTurnRowWrapper({
   loadingTurnId,
   onLoadTurnOlderItems,
   isTurnBoundary,
+  compactionAdjacentEdge = null,
   children,
 }: {
   readonly showTurnGapButton: boolean;
@@ -423,6 +424,7 @@ export function TranscriptTurnRowWrapper({
   readonly loadingTurnId: string;
   readonly onLoadTurnOlderItems: (turnId: string) => void;
   readonly isTurnBoundary: boolean;
+  readonly compactionAdjacentEdge?: "above" | "below" | "both" | null;
   readonly children: ReactNode;
 }) {
   const row = (
@@ -442,7 +444,14 @@ export function TranscriptTurnRowWrapper({
     </>
   );
   // 对齐 6072e9be6 conversation.css:14：每轮（.turn）底部保留 24px 间隔，避免贴底滚动与轮次边界出现约 24px 垂直错位。
-  return isTurnBoundary ? <div className="w-full pb-6">{row}</div> : row;
+  // 用户要求（2026-12-24 · 方案二 + 防闪烁）：始终返回稳定 div 外壳，禁止在 Fragment 与 div 之间切换；
+  // 否则 isTurnBoundary 或 compactionAdjacentEdge 变化时会整棵卸载重挂消息子树（造成闪烁、重置折叠态与丢失选区）。
+  // 无 pb-6 且无 data-compaction-edge 时该 div 为零内/外边距，不改变普通轮次布局。
+  return (
+    <div className={cn("w-full", isTurnBoundary && "pb-6")} data-compaction-edge={compactionAdjacentEdge ?? undefined}>
+      {row}
+    </div>
+  );
 }
 
 // 按 6072e9be6 恢复（LP-0605 / LP-0606）：旧位置 assets/harness/features/goal/status.js:609-684,716-813,883-962

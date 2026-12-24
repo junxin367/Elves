@@ -2,6 +2,10 @@ import { cn } from "@elves/ui";
 import { type CSSProperties, type ReactNode, memo, useLayoutEffect, useRef } from "react";
 import { VirtualizedTranscript } from "../../engines/virtual";
 import { buildMessageRowProps } from "./ConversationMessageRow";
+import type { CompactionEdgePadKind } from "./ConversationMessageRowParts";
+import type { TranscriptItem } from "./conversationModel";
+import type { ExtendedTranscriptItem } from "./UserMessageLayers";
+import { parseReconnectingStatusItem } from "../workspaceViewProjectors";
 import type { useTranscriptStageHistoryActions } from "./ConversationPaneActions";
 import { ConversationDefaultEmptyState } from "./ConversationPaneHelpers";
 import {
@@ -51,6 +55,94 @@ export function createInitialMainKeepAlivePoolState(): MainKeepAlivePoolState {
     newlyMountedSlotKey: null,
     evictedSlotKeys: [],
     slots: [],
+  };
+}
+
+export interface CompactionRowSpacingMeta {
+  readonly isTurnBoundary: boolean;
+  readonly compactionAdjacentEdge: "above" | "below" | "both" | null;
+  readonly compactionPadTop: CompactionEdgePadKind | null;
+  readonly compactionPadBottom: CompactionEdgePadKind | null;
+}
+
+function isTranscriptEventSibling(item: TranscriptItem | undefined): boolean {
+  if (!item) return false;
+  if (item.role === "compaction") return true;
+  return item.role === "system" && !(item as ExtendedTranscriptItem).turnEndNote;
+}
+
+function isTurnErrorNoticeItem(item: TranscriptItem | undefined): boolean {
+  if (!item || item.role !== "error") return false;
+  const ext = item as ExtendedTranscriptItem;
+  return !(ext.reconnectingStatus ?? parseReconnectingStatusItem(ext.errorMessage ?? ext.text, ext.errorPayload?.additionalDetails));
+}
+
+function hasBottomActionBar(item: TranscriptItem | undefined, isEditing = false): boolean {
+  if (!item || isEditing || (item.role !== "user" && item.role !== "assistant")) return false;
+  const ext = item as ExtendedTranscriptItem;
+  if (item.role === "assistant" && ext.isCommentary === true) return false;
+  if (item.role === "user" && (ext.questionReplySource === "claude" || ext.questionReplySource === "antigravity")) return false;
+  if (ext.editedFiles && ext.editedFiles.length > 0) return false;
+  return true;
+}
+
+function resolveCompactionSidePad(
+  neighbor: TranscriptItem | undefined,
+  side: "top" | "bottom",
+  opts: { readonly prevIsEditing?: boolean } = {},
+): CompactionEdgePadKind {
+  if (!neighbor) return "none";
+  if (isTranscriptEventSibling(neighbor)) return "none";
+  if (isTurnErrorNoticeItem(neighbor)) return "error";
+  if (side === "top" && hasBottomActionBar(neighbor, opts.prevIsEditing === true)) return "action-bar";
+  return "regular";
+}
+
+/**
+ * 用户要求（2026-12-24 · 方案二）：统一上下文压缩行在不同场景下的外围留白，且不改动会话内容、turnId 与非压缩轮次间距：
+ * - 跳过紧邻压缩行处（上一行末尾与压缩行自身末尾）的双倍 pb-6；存在断层加载按钮（showTurnGapButton / nextShowTurnGapButton）时保留上一行间距并改用 load-button(8px) 配合按钮 my-2(8px) 得 16px；
+ * - 对非压缩邻居仅在面向压缩行的一侧输出 data-compaction-edge（不依赖 :has() 以兼容旧版 Android WebView）；
+ * - 压缩行自身按对手类型单源分配 padding-block（普通/卡片/已停止/活动组/行内编辑/内联 editedFiles 均为 16px，有底栏抵消为桌面 12px/手机 8px，加载按钮旁 8px，报错略放宽 20px，连续事件或无按钮首尾行 0px）。
+ */
+export function resolveCompactionRowSpacing(params: {
+  readonly prevItem?: TranscriptItem;
+  readonly item: TranscriptItem;
+  readonly nextItem?: TranscriptItem;
+  readonly showTurnGapButton?: boolean;
+  readonly nextShowTurnGapButton?: boolean;
+  readonly prevIsEditing?: boolean;
+  readonly hasTopLoadButton?: boolean;
+}): CompactionRowSpacingMeta {
+  const { prevItem, item, nextItem, showTurnGapButton = false, nextShowTurnGapButton = false, prevIsEditing = false, hasTopLoadButton = false } = params;
+  const rawTurnBoundary = Boolean(item.turnId) && (!nextItem || nextItem.turnId !== item.turnId);
+  if (item.role === "compaction") {
+    const compactionPadTop: CompactionEdgePadKind = showTurnGapButton
+      ? "load-button"
+      : !prevItem
+        ? hasTopLoadButton
+          ? "load-button"
+          : "none"
+        : resolveCompactionSidePad(prevItem, "top", { prevIsEditing });
+    const compactionPadBottom: CompactionEdgePadKind = !nextItem
+      ? "none"
+      : nextShowTurnGapButton
+        ? "load-button"
+        : resolveCompactionSidePad(nextItem, "bottom");
+    return {
+      isTurnBoundary: false,
+      compactionAdjacentEdge: null,
+      compactionPadTop,
+      compactionPadBottom,
+    };
+  }
+  const hasCompactionAbove = prevItem?.role === "compaction" && !showTurnGapButton;
+  const hasCompactionBelow = nextItem?.role === "compaction" && !nextShowTurnGapButton;
+  const compactionAdjacentEdge = hasCompactionAbove && hasCompactionBelow ? "both" : hasCompactionAbove ? "above" : hasCompactionBelow ? "below" : null;
+  return {
+    isTurnBoundary: rawTurnBoundary && !hasCompactionBelow,
+    compactionAdjacentEdge,
+    compactionPadTop: null,
+    compactionPadBottom: null,
   };
 }
 
@@ -293,9 +385,21 @@ function TranscriptSlotStage({ slotKey, sessionKey, isMainPane, isActive, initia
           )
         }
         renderItem={(item, idx) => {
+          const prevItem = idx > 0 ? state.visibleItems[idx - 1] : undefined;
           const nextItem = state.visibleItems[idx + 1];
-          const isTurnBoundary = Boolean(item.turnId) && (!nextItem || nextItem.turnId !== item.turnId);
           const showTurnGapButton = Boolean(item.turnId) && history.firstGapItemIdByTurn.get(item.turnId!) === item.id;
+          const nextShowTurnGapButton = Boolean(nextItem?.turnId) && history.firstGapItemIdByTurn.get(nextItem!.turnId!) === nextItem!.id;
+          const hasTopLoadButton = Boolean(effectiveProps.hasOlderItems && state.visibleItems.length > 0 && effectiveProps.onAtTopLoadOlder);
+          const prevIsEditing = Boolean(prevItem && effectiveProps.editingMessageId === prevItem.id);
+          const spacingMeta = resolveCompactionRowSpacing({
+            prevItem,
+            item,
+            nextItem,
+            showTurnGapButton,
+            nextShowTurnGapButton,
+            prevIsEditing,
+            hasTopLoadButton,
+          });
           const liveFlags = resolveLiveTurnEditFlags(history.liveSlice, item);
           return (
             <TranscriptTurnRowWrapper
@@ -305,7 +409,8 @@ function TranscriptSlotStage({ slotKey, sessionKey, isMainPane, isActive, initia
               isLoadingOlder={isActive ? history.effectiveLoadingOlder : false}
               loadingTurnId={isActive ? history.loadingTurnId : ""}
               onLoadTurnOlderItems={history.handleLoadTurnOlderItems}
-              isTurnBoundary={isTurnBoundary}
+              isTurnBoundary={spacingMeta.isTurnBoundary}
+              compactionAdjacentEdge={spacingMeta.compactionAdjacentEdge}
             >
               {snapshot.renderMessageRow({
                 ...buildMessageRowProps({
@@ -327,6 +432,8 @@ function TranscriptSlotStage({ slotKey, sessionKey, isMainPane, isActive, initia
                 loadingTurnId: isActive ? history.loadingTurnId : "",
                 connected: effectiveProps.connected !== false,
                 compacting: isActive && snapshot.isCompacting,
+                compactionPadTop: spacingMeta.compactionPadTop,
+                compactionPadBottom: spacingMeta.compactionPadBottom,
                 messageEditReady: liveFlags.messageEditReady,
                 editableMessage: liveFlags.editableMessage,
                 itemEditable: liveFlags.itemEditable,

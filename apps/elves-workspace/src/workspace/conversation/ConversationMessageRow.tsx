@@ -225,15 +225,19 @@ export function renderSpecialRoleRow(props: MessageRowProps): ReactNode | null {
   }
   if (item.role === "compaction") {
     // 按 v0.1.3 基线还原（UIP-0131、UIP-0132、UIP-0133）：压缩事件行统一经 TranscriptEventLine 渲染无外框文字、14px 压缩图标、两侧渐隐横线与右侧 ⓘ 详情气泡；缺省 eventPayload 时回退默认文案“上下文已压缩”。
+    // 用户要求（2026-12-24 · 方案二）：外围垂直间距统一由 compaction-row 的 data-compaction-pad-top / bottom 在 workspace-app.css 单源控制，
+    // 不修改 TranscriptEventLine 本体（保持非压缩事件行与详情气泡零变化），默认缺省回退 regular(16px)。
+    const padTop = props.compactionPadTop ?? "regular";
+    const padBottom = props.compactionPadBottom ?? "regular";
     if (item.eventPayload) {
       return (
-        <div className="w-full py-1">
+        <div data-role="compaction-row" data-compaction-pad-top={padTop} data-compaction-pad-bottom={padBottom} className="w-full">
           <TranscriptEventLine id={item.id} event={item.eventPayload} />
         </div>
       );
     }
     return (
-      <div className="w-full py-1">
+      <div data-role="compaction-row" data-compaction-pad-top={padTop} data-compaction-pad-bottom={padBottom} className="w-full">
         <CompactionDivider label={item.compactionLabel || "上下文已压缩"} detail={item.compactionDetail || item.text || undefined} />
       </div>
     );

@@ -313,6 +313,127 @@
   margin-block: 0;
 }
 
+/* 用户要求（2026-12-24 · 方案二）：统一上下文压缩行在不同场景下的外围间距，且不影响会话内容、非压缩事件行与普通轮次留白。
+ * - 放在未分层区域以压过 Tailwind utilities 且严格零 !important、零负外边距、零 :has()（兼容旧版 Android WebView）；
+ * - 紧邻压缩行的一侧由 data-compaction-edge 归零邻居外围留白，最终间距由 [data-role="compaction-row"] 单源承载：
+ *   regular=16px（视觉净距约 22~24px），action-bar=桌面 12px / 手机或触屏 8px（同步 --control-inline-size 28↔32px，抵消底栏 6/8px 透明留白得 23.75px），
+ *   load-button=8px（配合顶部/断层加载按钮 my-2 8px 得 16px），error=20px（无框报错文字多留 4px 喘息），none=0px（连续事件或无按钮的会话首尾）；
+ *   ActivityGroup 收起态 .activity-body 不渲染，展开态由下方规则清零末项底边距，确保收起/展开均为 16px。
+ * - 同步核对：MainTranscriptKeepAlivePool.tsx（resolveCompactionRowSpacing）、ConversationMessageRow.tsx、ConversationPaneParts.tsx、tokens.css。 */
+[data-role="compaction-row"] {
+  padding-top: 16px;
+  padding-bottom: 16px;
+}
+
+[data-role="compaction-row"] > .transcript-event {
+  margin-block: 0;
+}
+
+[data-role="compaction-row"][data-compaction-pad-top="none"] {
+  padding-top: 0;
+}
+
+[data-role="compaction-row"][data-compaction-pad-top="action-bar"] {
+  padding-top: 12px;
+}
+
+[data-role="compaction-row"][data-compaction-pad-top="load-button"] {
+  padding-top: 8px;
+}
+
+[data-role="compaction-row"][data-compaction-pad-top="error"] {
+  padding-top: 20px;
+}
+
+[data-role="compaction-row"][data-compaction-pad-bottom="none"] {
+  padding-bottom: 0;
+}
+
+[data-role="compaction-row"][data-compaction-pad-bottom="load-button"] {
+  padding-bottom: 8px;
+}
+
+[data-role="compaction-row"][data-compaction-pad-bottom="error"] {
+  padding-bottom: 20px;
+}
+
+@media (hover: none), (pointer: coarse), (max-width: 760px) {
+  [data-role="compaction-row"][data-compaction-pad-top="action-bar"] {
+    padding-top: 8px;
+  }
+}
+
+/* 压缩行位于当前行下方：仅归零当前行底侧外围留白（收起/展开活动组与内联 editedFiles 一并对齐，不影响操作栏高度与内容） */
+[data-compaction-edge="below"] > div:last-child,
+[data-compaction-edge="both"] > div:last-child {
+  padding-bottom: 0;
+  margin-bottom: 0;
+}
+
+[data-compaction-edge="below"] > div:last-child > :is(.edited-files-card, .activity-group, .transcript-event),
+[data-compaction-edge="both"] > div:last-child > :is(.edited-files-card, .activity-group, .transcript-event),
+[data-compaction-edge="below"] > div:last-child > article > div:last-child > .edited-files-card,
+[data-compaction-edge="both"] > div:last-child > article > div:last-child > .edited-files-card {
+  margin-bottom: 0;
+}
+
+[data-compaction-edge="below"] > div:last-child > details.activity-group[open] > .activity-body:empty,
+[data-compaction-edge="both"] > div:last-child > details.activity-group[open] > .activity-body:empty {
+  padding-top: 0;
+}
+
+[data-compaction-edge="below"] > div:last-child > details.activity-group[open] > .activity-body > :is(.command-group, .subagent-item):last-child,
+[data-compaction-edge="both"] > div:last-child > details.activity-group[open] > .activity-body > :is(.command-group, .subagent-item):last-child,
+[data-compaction-edge="below"] > div:last-child > details.activity-group[open] > .activity-body > details.command-group[open]:last-child > .command-group-panel,
+[data-compaction-edge="both"] > div:last-child > details.activity-group[open] > .activity-body > details.command-group[open]:last-child > .command-group-panel,
+[data-compaction-edge="below"] > div:last-child > details.activity-group[open] > .activity-body > details.command-group[open]:last-child > .command-group-panel > .history-load:last-child,
+[data-compaction-edge="both"] > div:last-child > details.activity-group[open] > .activity-body > details.command-group[open]:last-child > .command-group-panel > .history-load:last-child {
+  margin-bottom: 0;
+}
+
+[data-compaction-edge="below"] > div:last-child > details.activity-group[open] > .activity-body > :is(.commentary, .subagent-item, .activity-error-row, .activity-error-details, .reconnecting-status):last-child,
+[data-compaction-edge="both"] > div:last-child > details.activity-group[open] > .activity-body > :is(.commentary, .subagent-item, .activity-error-row, .activity-error-details, .reconnecting-status):last-child,
+[data-compaction-edge="below"] > div:last-child > details.activity-group[open] > .activity-body > details.image-view-item[open]:last-child > .image-view-body,
+[data-compaction-edge="both"] > div:last-child > details.activity-group[open] > .activity-body > details.image-view-item[open]:last-child > .image-view-body,
+[data-compaction-edge="below"] > div:last-child > details.activity-group[open] > .activity-body > details.command-group[open]:last-child > .command-group-panel > div:last-child,
+[data-compaction-edge="both"] > div:last-child > details.activity-group[open] > .activity-body > details.command-group[open]:last-child > .command-group-panel > div:last-child {
+  padding-bottom: 0;
+}
+
+[data-compaction-edge="below"] > div:last-child > :is(.turn-error-notice, .reconnecting-status, .activity-error-row, .activity-error-details, .subagent-item),
+[data-compaction-edge="both"] > div:last-child > :is(.turn-error-notice, .reconnecting-status, .activity-error-row, .activity-error-details, .subagent-item) {
+  padding-bottom: 0;
+}
+
+[data-compaction-edge="below"] > div:last-child > details.turn-plan-block:not([open]) > .turn-plan-title,
+[data-compaction-edge="both"] > div:last-child > details.turn-plan-block:not([open]) > .turn-plan-title,
+[data-compaction-edge="below"] > div:last-child > details.turn-plan-block[open] > .turn-plan,
+[data-compaction-edge="both"] > div:last-child > details.turn-plan-block[open] > .turn-plan {
+  margin-bottom: 0;
+}
+
+/* 压缩行位于当前行上方：仅归零当前行顶侧外围留白 */
+[data-compaction-edge="above"] > div:first-child,
+[data-compaction-edge="both"] > div:first-child {
+  padding-top: 0;
+  margin-top: 0;
+}
+
+[data-compaction-edge="above"] > div:first-child > :is(.activity-group, .transcript-event),
+[data-compaction-edge="both"] > div:first-child > :is(.activity-group, .transcript-event) {
+  margin-top: 0;
+}
+
+[data-compaction-edge="above"] > div:first-child > :is(.turn-error-notice, .reconnecting-status, .activity-error-row, .activity-error-details, .subagent-item),
+[data-compaction-edge="both"] > div:first-child > :is(.turn-error-notice, .reconnecting-status, .activity-error-row, .activity-error-details, .subagent-item) {
+  padding-top: 0;
+}
+
+[data-compaction-edge="above"] > div:first-child > details.turn-plan-block > .turn-plan-title,
+[data-compaction-edge="both"] > div:first-child > details.turn-plan-block > .turn-plan-title {
+  margin-top: 0;
+}
+
 .layout-motion-freeze-offscreen > [data-index]:not(.layout-motion-visible),
 .layout-motion-freeze-offscreen > .message-turn-item:not(.layout-motion-visible) {
   content-visibility: hidden;

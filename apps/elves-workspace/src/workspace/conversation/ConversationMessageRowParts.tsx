@@ -20,6 +20,8 @@ import type { MediaRetryResult } from "./MediaLightbox";
 import type { MessageEditSavePayload } from "./MessageEditInline";
 import type { ExtendedTranscriptItem, QuestionReplyEntry } from "./UserMessageLayers";
 
+export type CompactionEdgePadKind = "none" | "action-bar" | "load-button" | "regular" | "error";
+
 export interface MessageRowProps {
   readonly item: ExtendedTranscriptItem;
   readonly isLastItem: boolean;
@@ -30,6 +32,8 @@ export interface MessageRowProps {
   readonly pending?: boolean;
   readonly pausedForApproval: boolean;
   readonly compacting?: boolean;
+  readonly compactionPadTop?: CompactionEdgePadKind | null;
+  readonly compactionPadBottom?: CompactionEdgePadKind | null;
   readonly hasAnyEditingMessage?: boolean;
   readonly editingQueuedMessage?: boolean;
   readonly isLastUserMessage?: boolean;
