@@ -131,6 +131,23 @@ pub(super) fn enter_passive_active_wave(
     })
 }
 
+fn seal_prior_completed_wave_before_passive_update(
+    c: &mut Conversation,
+    idx: usize,
+    in_cooldown: bool,
+) -> Option<Value> {
+    if c.active_turn_id.is_some() || c.compacting() || c.passive_wakeup.is_active() || in_cooldown {
+        return None;
+    }
+    let turn = c.turns.get_mut(idx)?;
+    if turn["status"] != "completed" || !turn["error"].is_null() {
+        return None;
+    }
+    let started = turn["turnStartedAtMs"].as_u64();
+    let completed = turn["turnCompletedAtMs"].as_u64();
+    projection::mark_settled_wave_terminal_reply(turn, started, completed)
+}
+
 impl Antigravity {
     #[cfg(test)]
     pub(super) fn spawn_runtime_pumps(
@@ -414,11 +431,16 @@ impl Antigravity {
                     "textChars": projection::extract_content_text(&update["content"]).chars().count(),
                 }));
             }
+            let sealed_prior_wave =
+                seal_prior_completed_wave_before_passive_update(c, idx, in_cooldown);
             let mut effect = if in_cooldown {
                 projection::apply_session_update_in_cooldown(&mut c.turns[idx], update, now)
             } else {
                 projection::apply_session_update(&mut c.turns[idx], update, now)
             };
+            if let Some(sealed_item) = sealed_prior_wave {
+                effect.closed_items.insert(0, sealed_item);
+            }
             c.updated_at = now;
             let mut passive_generation_invalidated = false;
             if c.active_turn_id.is_none() && !c.compacting() {
@@ -1161,6 +1183,7 @@ impl Antigravity {
                 c.passive_wakeup.confirmed_no_transcript_on_disk = false;
                 c.passive_wakeup.last_canonical_watermark = canonical;
             }
+            let passive_started_at_ms = c.passive_wakeup.started_at_ms;
             c.passive_wakeup.clear_active();
             if was_stop_requested {
                 c.passive_wakeup.recent_stopped_at_ms = Some(now);
@@ -1194,18 +1217,33 @@ impl Antigravity {
                     Some(now),
                     "observed",
                 );
-                let mut emitted_ids = std::collections::HashSet::new();
-                for item in finalized_items.drain(..) {
+                for item in &finalized_items {
                     if item["status"] == "interrupted" && interrupted_item_id.is_none() {
                         interrupted_item_id = item["id"]
                             .as_str()
                             .filter(|s| !s.is_empty())
                             .map(str::to_owned);
                     }
+                }
+                let acp_error_key = turn_ended_with_acp_error_key(turn, idx);
+                let sealed_passive_wave = (!was_stop_requested
+                    && interrupted_item_id.is_none()
+                    && !abnormal_disconnect
+                    && acp_error_key.is_none())
+                .then(|| {
+                    projection::mark_settled_wave_terminal_reply(
+                        turn,
+                        passive_started_at_ms,
+                        Some(now),
+                    )
+                })
+                .flatten();
+                let mut emitted_ids = std::collections::HashSet::new();
+                for item in finalized_items.drain(..) {
                     let item_id = item["id"].as_str().unwrap_or_default().to_owned();
-                    let replacement = goal_proj
-                        .updated_items
+                    let replacement = sealed_passive_wave
                         .iter()
+                        .chain(goal_proj.updated_items.iter())
                         .chain(goal_proj.removed_items.iter())
                         .find(|cand| cand["id"].as_str() == Some(item_id.as_str()))
                         .cloned()
@@ -1219,14 +1257,15 @@ impl Antigravity {
                         "params": { "threadId": thread_id, "turnId": actual_turn_id, "item": clean }
                     }));
                 }
-                // 补发已定稿但本次被剥离/清空哨兵的助手消息，防止前端残留原始注释或空白气泡。
+                // 补发已定稿但本次被剥离/清空哨兵或补标波次终态的助手消息，防止前端残留原始注释或丢失波次边界。
                 for item in goal_proj
                     .updated_items
                     .into_iter()
                     .chain(goal_proj.removed_items.into_iter())
+                    .chain(sealed_passive_wave.into_iter())
                 {
-                    let item_id = item["id"].as_str().unwrap_or_default();
-                    if !item_id.is_empty() && emitted_ids.contains(item_id) {
+                    let item_id = item["id"].as_str().unwrap_or_default().to_owned();
+                    if !item_id.is_empty() && !emitted_ids.insert(item_id) {
                         continue;
                     }
                     let clean = decorate_emitted_item(thread_id, &c.native_id, item);
@@ -1243,7 +1282,7 @@ impl Antigravity {
                 }
                 // 被动唤醒以实时 ACP 错误项、被强行中断的运行中工具或意外断连异常收尾时，
                 // 暂停后续排队消息并等待人工核对；若旧错误键已去重返回 false，不得吞掉本波新发生的断连或工具中断。
-                if let Some(error_key) = turn_ended_with_acp_error_key(turn, idx) {
+                if let Some(error_key) = acp_error_key {
                     paused_for_error = c.remote_queue.pause_for_error(
                         &error_key,
                         "上一轮执行出错或未正常完成，队列已暂停；请核对后手动重试",

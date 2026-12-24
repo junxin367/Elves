@@ -1405,9 +1405,9 @@ impl Antigravity {
                 turn_id,
                 "上一轮执行出错或未正常完成，队列已暂停；请核对后手动重试",
             );
-        } else if let Some(error_key) = acp_error_key {
+        } else if let Some(error_key) = acp_error_key.as_deref() {
             c.remote_queue.pause_for_error(
-                &error_key,
+                error_key,
                 "上一轮执行出错或未正常完成，队列已暂停；请核对后手动重试",
             );
         }
@@ -1421,6 +1421,10 @@ impl Antigravity {
             Some(now),
             "observed",
         );
+        if !failed && !interrupted && turn["error"].is_null() && acp_error_key.is_none() {
+            let started = turn["turnStartedAtMs"].as_u64();
+            let _ = projection::mark_settled_wave_terminal_reply(turn, started, Some(now));
+        }
         let goal_cleared = !c.goal.is_null();
         if goal_cleared {
             c.goal = Value::Null;

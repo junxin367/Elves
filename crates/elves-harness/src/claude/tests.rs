@@ -1629,6 +1629,52 @@ fn claude_frames_measure_tool_call_and_first_native_result_by_id() {
 }
 
 #[test]
+fn claude_project_frame_marks_commentary_and_wave_completed_final_answer() {
+    let mut turn = json!({"items": []});
+    project_frame(
+        &mut turn,
+        &json!({
+            "type": "assistant",
+            "timestampMs": 1_000,
+            "message": {
+                "id": "msg-tool",
+                "stop_reason": "tool_use",
+                "content": [
+                    { "type": "text", "text": "先运行校验脚本" },
+                    { "id": "tu-1", "type": "tool_use", "name": "Bash", "input": { "command": "echo hi" } }
+                ]
+            }
+        }),
+    );
+    project_frame(
+        &mut turn,
+        &json!({
+            "type": "assistant",
+            "timestampMs": 3_000,
+            "message": {
+                "id": "msg-wave-1",
+                "stop_reason": "end_turn",
+                "content": [
+                    { "type": "text", "text": "首波辅助说明" },
+                    { "type": "text", "text": "首波最终结论" }
+                ]
+            }
+        }),
+    );
+    let items = turn["items"].as_array().unwrap();
+    assert_eq!(items[0]["type"], "agentMessage");
+    assert_eq!(items[0]["phase"], "commentary");
+    assert!(items[0]["waveCompleted"].is_null());
+    assert_eq!(items[1]["type"], "commandExecution");
+    assert_eq!(items[2]["text"], "首波辅助说明");
+    assert!(items[2]["phase"].is_null());
+    assert!(items[2]["waveCompleted"].is_null());
+    assert_eq!(items[3]["text"], "首波最终结论");
+    assert_eq!(items[3]["phase"], "final_answer");
+    assert_eq!(items[3]["waveCompleted"], true);
+}
+
+#[test]
 fn claude_message_timestamps_project_for_user_and_assistant() {
     let turns = project_shared_history(
         &json!({"native_status":{"tempo":"idle"},"messages":[

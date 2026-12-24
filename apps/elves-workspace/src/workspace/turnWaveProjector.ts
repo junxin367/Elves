@@ -1,0 +1,598 @@
+// 轮内多响应波次分段投影器（零 React 组件依赖）：
+// 统一处理三端（Antigravity 被动唤醒续跑、Codex turn/steer 同轮引导与多段 final_answer/async 通知、Claude 同轮 Stop Hook 续跑）
+// 在单个 Turn 内产生多波次回复时的分段折叠与独立主回复投影，防止前序已完结主回复被后续波次降级吞入「用时」ActivityGroup。
+
+import { transcriptEventTypes as PROTOCOL_TRANSCRIPT_EVENT_TYPES } from "../protocol/conversation/history-state";
+import { compactionAfterTurn as protocolCompactionAfterTurn } from "../protocol/conversation/transcript-events";
+import type { ThreadTurnItem, ThreadTurnRecord } from "../stores";
+import type { ExtendedTranscriptItem, QuestionReplyEntry } from "./conversation/UserMessageLayers";
+import type { ActivityStepItem, TranscriptSubagentInfo } from "./conversation/index";
+import type { ActivityBodyEntry, ActivityExtraBodyEntry } from "./workspaceViewProjectors";
+
+export interface WaveTimingSnapshot {
+  readonly live: boolean;
+  readonly durationMs: number | null;
+  readonly startedAtMs: number | null;
+  readonly summaryLabel: string | null;
+}
+
+type WaveContentPart =
+  | { readonly kind: "item"; readonly item: ExtendedTranscriptItem }
+  | {
+      readonly kind: "activity";
+      readonly steps: readonly ActivityStepItem[];
+      readonly entries: readonly ActivityBodyEntry[];
+      readonly collapsible: boolean;
+      historyLoad?: { readonly turnId: string; readonly cursor: string };
+    }
+  | { readonly kind: "historyGap" };
+
+interface IndexedTurnItem {
+  readonly raw: ThreadTurnItem;
+  readonly timelineIndex: number;
+}
+
+export interface TurnWaveProjectorDeps {
+  readonly isDuplicateAgyErrorMessage: (item: ThreadTurnItem) => boolean;
+  readonly shouldPlaceGoalAfterTurn: (raw: ThreadTurnItem, items: readonly ThreadTurnItem[], index: number) => boolean;
+  readonly isWaitSubagentItem: (raw: ThreadTurnItem) => boolean;
+  readonly hasReasoningContent: (raw: ThreadTurnItem) => boolean;
+  readonly visibleAgentText: (raw: ThreadTurnItem, running: boolean) => string;
+  readonly stripDisplayText: (raw: ThreadTurnItem, streaming: boolean) => string;
+  readonly extractClaudeQuestionReplies: (raw: ThreadTurnItem) => readonly QuestionReplyEntry[] | null;
+  readonly projectClaudeQuestionReplyItem: (raw: ThreadTurnItem, turnId: string, replies: readonly QuestionReplyEntry[]) => ExtendedTranscriptItem;
+  readonly projectUserMessageItem: (raw: ThreadTurnItem, isFreshAccepted: boolean) => ExtendedTranscriptItem;
+  readonly projectTranscriptEventItem: (raw: ThreadTurnItem) => ExtendedTranscriptItem | null;
+  readonly projectActivityErrorEntry: (raw: ThreadTurnItem) => Extract<ActivityExtraBodyEntry, { readonly kind: "error" }>;
+  readonly isReconnectingActivityEntry: (entry: ActivityBodyEntry) => boolean;
+  readonly isPureReconnectingBeforeReply: (
+    activityParts: readonly { readonly entries: readonly ActivityBodyEntry[] }[],
+    finalIndex: number,
+    hasHistoryLoad: boolean,
+    awaitingClaude: boolean,
+  ) => boolean;
+  readonly projectActivityStep: (raw: ThreadTurnItem, stepIndex: number) => ActivityStepItem | null;
+  readonly projectSubagentInfo: (raw: ThreadTurnItem, subagentRunning: boolean) => TranscriptSubagentInfo | null;
+  readonly projectAssistantMessageItem: (raw: ThreadTurnItem, running: boolean, canForkTurn?: boolean) => ExtendedTranscriptItem;
+  readonly projectInlineErrorItem: (raw: ThreadTurnItem) => ExtendedTranscriptItem;
+  readonly collectTurnFileChanges: (raw: ThreadTurnItem) => void;
+  readonly resolveFinalMessageIndex: (turnView: ThreadTurnRecord, items: readonly ThreadTurnItem[], running: boolean) => number;
+  readonly resolveSingleWaveTiming: () => WaveTimingSnapshot;
+  readonly computeCanForkForFinalItem: (finalRaw: ThreadTurnItem) => boolean | undefined;
+}
+
+export interface ProjectTurnWavesParams {
+  readonly turn: ThreadTurnRecord;
+  readonly turnStatus: string;
+  readonly timelineItems: readonly ThreadTurnItem[];
+  readonly turnRunning: boolean;
+  readonly passiveAgyRunning: boolean;
+  readonly passiveStartedAtMs: number | null;
+  readonly fallbackStartedAtMs: number | null;
+  readonly nowMs: number;
+  readonly awaitingClaude: boolean;
+  readonly isTrailingAcceptedVirtualTurn: boolean;
+  readonly hasHistoryLoad: boolean;
+  readonly itemsNextCursor: string | undefined;
+  readonly historyGap: number;
+  readonly pendingSteeringsCount: number;
+  readonly effectiveSuppressWorkingPlaceholder: boolean;
+  readonly deps: TurnWaveProjectorDeps;
+}
+
+export interface ProjectTurnWavesResult {
+  readonly projectedItems: readonly ExtendedTranscriptItem[];
+  readonly afterTurnEvents: readonly ThreadTurnItem[];
+  readonly hasAnyFinalReply: boolean;
+  readonly lastWaveFinalPhase: string | undefined;
+}
+
+function isAgentMsgType(type: string): boolean {
+  return type === "agentMessage" || type === "assistantMessage";
+}
+
+function readOptStr(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function readNonNegMs(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function normalizeTsMs(value: unknown, milliseconds = false): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return null;
+  return milliseconds || value >= 100_000_000_000 ? value : value * 1000;
+}
+
+function readRecordFieldArray(value: unknown): readonly Record<string, unknown>[] {
+  return Array.isArray(value) ? value.filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === "object")) : [];
+}
+
+function isExplicitWaveStartItem(raw: ThreadTurnItem): boolean {
+  if (raw.type === "userMessage") return true;
+  if (raw.type === "backgroundTaskContinuation" || raw.type === "claudeTaskNotification") return true;
+  if (raw.type === "claudeNotice") {
+    const rec = raw as Record<string, unknown>;
+    return rec.kind === "stopHook" && rec.prevented === true;
+  }
+  return false;
+}
+
+function hasInterveningToolOrSubagent(tail: readonly IndexedTurnItem[], deps: TurnWaveProjectorDeps, turnRunning: boolean): boolean {
+  for (const entry of tail) {
+    const candidate = entry.raw;
+    const rec = candidate as Record<string, unknown>;
+    if (
+      (isAgentMsgType(candidate.type) || candidate.type === "plan") &&
+      rec.phase !== "commentary" &&
+      !deps.isDuplicateAgyErrorMessage(candidate) &&
+      Boolean(deps.visibleAgentText(candidate, turnRunning))
+    ) {
+      return false;
+    }
+    if (PROTOCOL_TRANSCRIPT_EVENT_TYPES.has(candidate.type) || candidate.type === "error" || candidate.type === "reasoning") {
+      continue;
+    }
+    if (deps.isWaitSubagentItem(candidate)) continue;
+    if (deps.projectActivityStep(candidate, 0) !== null || deps.projectSubagentInfo(candidate, false) !== null) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function splitCoarseSegmentByClosedReplies(segment: readonly IndexedTurnItem[], isLastCoarse: boolean, params: ProjectTurnWavesParams): IndexedTurnItem[][] {
+  const { turnRunning, passiveAgyRunning, turnStatus, deps } = params;
+  const result: IndexedTurnItem[][] = [];
+  let subStart = 0;
+  for (let i = 0; i < segment.length; i += 1) {
+    const raw = segment[i]!.raw;
+    if (!isAgentMsgType(raw.type) || deps.isDuplicateAgyErrorMessage(raw)) continue;
+    const rec = raw as Record<string, unknown>;
+    if (rec.phase === "commentary" || rec.delivery === "async" || rec.requestUserInputAsync != null) continue;
+    if (!deps.visibleAgentText(raw, turnRunning)) continue;
+
+    const tail = segment.slice(i + 1);
+    const hasSubsequentExecution = tail.some(
+      t => !PROTOCOL_TRANSCRIPT_EVENT_TYPES.has(t.raw.type) && t.raw.type !== "error" && !deps.isWaitSubagentItem(t.raw),
+    );
+    const hasSubsequentVisibleReply = tail.some(
+      t =>
+        (isAgentMsgType(t.raw.type) || t.raw.type === "plan") && !deps.isDuplicateAgyErrorMessage(t.raw) && Boolean(deps.visibleAgentText(t.raw, turnRunning)),
+    );
+    const passiveWakingAfterWave = passiveAgyRunning && isLastCoarse && tail.length === 0 && turnStatus !== "interrupted";
+    if (!hasSubsequentExecution && !passiveWakingAfterWave) continue;
+
+    const closedByBackend = rec.waveCompleted === true && (turnStatus !== "interrupted" || hasSubsequentVisibleReply);
+    const closedByFinalPhase = rec.phase === "final_answer" && hasSubsequentVisibleReply;
+    const closedByDirectReply =
+      (raw.status === "completed" || !turnRunning) && hasSubsequentVisibleReply && !hasInterveningToolOrSubagent(tail, deps, turnRunning);
+
+    if (closedByBackend || closedByFinalPhase || closedByDirectReply) {
+      result.push(segment.slice(subStart, i + 1));
+      subStart = i + 1;
+    }
+  }
+  if (subStart < segment.length || result.length === 0) {
+    result.push(segment.slice(subStart));
+  }
+  return result;
+}
+
+function splitEntriesIntoWaves(entries: readonly IndexedTurnItem[], params: ProjectTurnWavesParams): IndexedTurnItem[][] {
+  if (entries.length === 0) return [[]];
+  const coarseSegments: IndexedTurnItem[][] = [];
+  let start = 0;
+  let seenSubstance = false;
+  for (let i = 0; i < entries.length; i += 1) {
+    const raw = entries[i]!.raw;
+    if (isExplicitWaveStartItem(raw) && seenSubstance) {
+      coarseSegments.push(entries.slice(start, i));
+      start = i;
+      seenSubstance = raw.type === "userMessage";
+      continue;
+    }
+    if (raw.type === "userMessage" || !PROTOCOL_TRANSCRIPT_EVENT_TYPES.has(raw.type)) {
+      seenSubstance = true;
+    }
+  }
+  coarseSegments.push(entries.slice(start));
+
+  const waves: IndexedTurnItem[][] = [];
+  for (let cIdx = 0; cIdx < coarseSegments.length; cIdx += 1) {
+    const subWaves = splitCoarseSegmentByClosedReplies(coarseSegments[cIdx]!, cIdx === coarseSegments.length - 1, params);
+    for (const sw of subWaves) waves.push(sw);
+  }
+  return waves.length > 0 ? waves : [[]];
+}
+
+function resolveWaveStartMs(waveEntries: readonly IndexedTurnItem[], isFirstWave: boolean, turn: ThreadTurnRecord): number | null {
+  if (isFirstWave) {
+    const turnRec = turn as Record<string, unknown>;
+    const turnStart = normalizeTsMs(turn.turnStartedAtMs, true) ?? normalizeTsMs(turnRec.startedAt);
+    if (turnStart != null) return turnStart;
+  }
+  for (const { raw } of waveEntries) {
+    const rec = raw as Record<string, unknown>;
+    const ts = normalizeTsMs(rec.startedAtMs ?? rec.toolCallAtMs ?? rec.sentAtMs ?? rec.completedAtMs, true);
+    if (ts != null) return ts;
+  }
+  return null;
+}
+
+function resolveWaveEndMs(finalItem: ThreadTurnItem | null, isLastWave: boolean, turn: ThreadTurnRecord): number | null {
+  const finalRec = finalItem as Record<string, unknown> | null;
+  const finalMeta = finalRec?.messageMetadata && typeof finalRec.messageMetadata === "object" ? (finalRec.messageMetadata as Record<string, unknown>) : null;
+  const itemTs = normalizeTsMs(finalRec?.completedAtMs ?? finalRec?.startedAtMs ?? finalRec?.sentAtMs ?? finalMeta?.sentAtMs, true);
+  if (itemTs != null) return itemTs;
+  if (isLastWave) {
+    const turnRec = turn as Record<string, unknown>;
+    return normalizeTsMs(turn.turnCompletedAtMs, true) ?? normalizeTsMs(turnRec.completedAt);
+  }
+  return null;
+}
+
+function resolveMultiWaveTiming(
+  waveEntries: readonly IndexedTurnItem[],
+  waveIndex: number,
+  isLastWave: boolean,
+  waveRunning: boolean,
+  waveStatus: string,
+  waveFinalItem: ThreadTurnItem | null,
+  params: ProjectTurnWavesParams,
+): WaveTimingSnapshot {
+  const { turn, passiveAgyRunning, passiveStartedAtMs, fallbackStartedAtMs, nowMs, deps } = params;
+  const finalRec = waveFinalItem as Record<string, unknown> | null;
+  const explicitWaveDur = readNonNegMs(finalRec?.waveDurationMs);
+
+  if (!isLastWave) {
+    if (explicitWaveDur != null) {
+      return { live: false, durationMs: explicitWaveDur, startedAtMs: null, summaryLabel: null };
+    }
+    const turnDur = readNonNegMs((turn as Record<string, unknown>).durationMs);
+    if (waveIndex === 0 && passiveAgyRunning && turnDur != null) {
+      return { live: false, durationMs: turnDur, startedAtMs: null, summaryLabel: null };
+    }
+    const startMs = resolveWaveStartMs(waveEntries, waveIndex === 0, turn);
+    const endMs = resolveWaveEndMs(waveFinalItem, false, turn);
+    const durationMs = startMs != null && endMs != null && endMs >= startMs ? endMs - startMs : null;
+    return { live: false, durationMs, startedAtMs: null, summaryLabel: null };
+  }
+
+  let hasWaveFinalAnswer = false;
+  for (let i = waveEntries.length - 1; i >= 0; i -= 1) {
+    const cand = waveEntries[i]!.raw;
+    const rec = cand as Record<string, unknown>;
+    if (!isAgentMsgType(cand.type) || rec.phase !== "final_answer" || rec.delivery === "async" || rec.requestUserInputAsync != null) continue;
+    if (deps.visibleAgentText(cand, waveRunning)) {
+      hasWaveFinalAnswer = true;
+      break;
+    }
+  }
+  const started = passiveAgyRunning
+    ? normalizeTsMs(passiveStartedAtMs, true)
+    : (resolveWaveStartMs(waveEntries, waveIndex === 0, turn) ??
+      normalizeTsMs(turn.turnStartedAtMs, true) ??
+      (waveRunning ? normalizeTsMs(fallbackStartedAtMs, true) : null));
+  const live = waveRunning && !hasWaveFinalAnswer;
+  let durationMs: number | null = null;
+  if (live || waveStatus !== "interrupted") {
+    if (live && started != null) {
+      durationMs = Math.max(nowMs - started, 0);
+    } else if (!live && explicitWaveDur != null) {
+      durationMs = explicitWaveDur;
+    } else if (!live && started != null) {
+      const endMs = resolveWaveEndMs(waveFinalItem, true, turn);
+      if (endMs != null && endMs >= started) durationMs = endMs - started;
+    }
+  }
+  return { live, durationMs, startedAtMs: live ? started : null, summaryLabel: null };
+}
+
+function isPureAsyncDeliveryWave(waveEntries: readonly IndexedTurnItem[], deps: TurnWaveProjectorDeps, waveRunning: boolean): boolean {
+  let hasAsyncAgent = false;
+  for (const { raw } of waveEntries) {
+    if (PROTOCOL_TRANSCRIPT_EVENT_TYPES.has(raw.type) || raw.type === "userMessage") continue;
+    const rec = raw as Record<string, unknown>;
+    if (isAgentMsgType(raw.type) && rec.delivery === "async") {
+      if (deps.visibleAgentText(raw, waveRunning)) hasAsyncAgent = true;
+      continue;
+    }
+    return false;
+  }
+  return hasAsyncAgent;
+}
+
+interface SingleWaveRenderContext {
+  readonly waveEntries: readonly IndexedTurnItem[];
+  readonly waveIndex: number;
+  readonly isMultiWave: boolean;
+  readonly isLastWave: boolean;
+  readonly historyGapTarget: number;
+  readonly params: ProjectTurnWavesParams;
+  activitySeq: number;
+  usedPendingThinkingKey: boolean;
+}
+
+function projectSingleWaveSegment(
+  ctx: SingleWaveRenderContext,
+  outItems: ExtendedTranscriptItem[],
+): {
+  readonly hasFinalReply: boolean;
+  readonly finalPhase: string | undefined;
+} {
+  const { waveEntries, waveIndex, isMultiWave, isLastWave, historyGapTarget, params } = ctx;
+  const {
+    turn,
+    turnStatus,
+    timelineItems,
+    turnRunning,
+    awaitingClaude,
+    isTrailingAcceptedVirtualTurn,
+    hasHistoryLoad,
+    itemsNextCursor,
+    pendingSteeringsCount,
+    effectiveSuppressWorkingPlaceholder,
+    deps,
+  } = params;
+
+  const waveRunning = isLastWave && turnRunning;
+  const waveStatus = isLastWave ? turnStatus : "completed";
+  if (isMultiWave && waveIndex > 0 && isPureAsyncDeliveryWave(waveEntries, deps, waveRunning)) {
+    for (const { raw } of waveEntries) {
+      if (raw.type === "userMessage") {
+        const isFresh = isTrailingAcceptedVirtualTurn || raw.remoteConfirmedInput === true;
+        outItems.push(deps.projectUserMessageItem(raw, isFresh));
+      } else if (PROTOCOL_TRANSCRIPT_EVENT_TYPES.has(raw.type)) {
+        const ev = deps.projectTranscriptEventItem(raw);
+        if (ev) outItems.push(ev);
+      } else if (isAgentMsgType(raw.type) && deps.visibleAgentText(raw, waveRunning)) {
+        outItems.push(deps.projectAssistantMessageItem(raw, waveRunning, undefined));
+      }
+    }
+    return { hasFinalReply: false, finalPhase: undefined };
+  }
+
+  const waveItems = waveEntries.map(e => e.raw);
+  const waveTurnView: ThreadTurnRecord = isLastWave ? turn : { ...turn, status: waveStatus };
+  const waveFinalIndex = deps.resolveFinalMessageIndex(waveTurnView, waveItems, waveRunning);
+  const finalItem = waveFinalIndex >= 0 ? waveItems[waveFinalIndex]! : null;
+  const finalPhase = readOptStr((finalItem as Record<string, unknown> | null)?.phase);
+  const waveCollapsible = waveFinalIndex >= 0 && waveStatus !== "interrupted" && finalPhase !== "commentary" && (!waveRunning || finalPhase === "final_answer");
+  const timing = isMultiWave
+    ? resolveMultiWaveTiming(waveEntries, waveIndex, isLastWave, waveRunning, waveStatus, finalItem, params)
+    : deps.resolveSingleWaveTiming();
+
+  const content: WaveContentPart[] = [];
+  const afterFinalEvents: ThreadTurnItem[] = [];
+  let workSteps: ActivityStepItem[] = [];
+  let workEntries: ActivityBodyEntry[] = [];
+  let gapInserted = false;
+  const flushActivity = () => {
+    if (workEntries.length === 0) return;
+    content.push({ kind: "activity", steps: workSteps, entries: workEntries, collapsible: waveCollapsible });
+    workSteps = [];
+    workEntries = [];
+  };
+
+  for (let localIdx = 0; localIdx < waveEntries.length; localIdx += 1) {
+    const { raw, timelineIndex } = waveEntries[localIdx]!;
+    if (!gapInserted && historyGapTarget >= 0 && timelineIndex >= historyGapTarget) {
+      flushActivity();
+      content.push({ kind: "historyGap" });
+      gapInserted = true;
+    }
+    if (localIdx === waveFinalIndex) continue;
+    if (deps.isDuplicateAgyErrorMessage(raw)) continue;
+    if (waveFinalIndex >= 0 && localIdx > waveFinalIndex && (PROTOCOL_TRANSCRIPT_EVENT_TYPES.has(raw.type) || raw.type === "error")) {
+      afterFinalEvents.push(raw);
+      continue;
+    }
+    if (deps.isWaitSubagentItem(raw)) continue;
+    const isOverallTailItem = isLastWave && timelineIndex === timelineItems.length - 1;
+    if (raw.type === "reasoning" && !deps.hasReasoningContent(raw) && !(waveRunning && isOverallTailItem)) continue;
+    if ((isAgentMsgType(raw.type) || raw.type === "plan") && !deps.visibleAgentText(raw, waveRunning)) continue;
+
+    if (raw.type === "userMessage") {
+      flushActivity();
+      const isFreshAccepted = isTrailingAcceptedVirtualTurn || raw.remoteConfirmedInput === true;
+      content.push({ kind: "item", item: deps.projectUserMessageItem(raw, isFreshAccepted) });
+      continue;
+    }
+    if (PROTOCOL_TRANSCRIPT_EVENT_TYPES.has(raw.type)) {
+      flushActivity();
+      const eventItem = deps.projectTranscriptEventItem(raw);
+      if (eventItem) content.push({ kind: "item", item: eventItem });
+      continue;
+    }
+    if (raw.type === "error") {
+      workEntries.push(deps.projectActivityErrorEntry(raw));
+      continue;
+    }
+    const claudeReplies = deps.extractClaudeQuestionReplies(raw);
+    if (claudeReplies) {
+      flushActivity();
+      content.push({ kind: "item", item: deps.projectClaudeQuestionReplyItem(raw, turn.id, claudeReplies) });
+      continue;
+    }
+    const step = deps.projectActivityStep(raw, workSteps.length);
+    if (step) {
+      workSteps.push(step);
+      workEntries.push({ kind: "step", step });
+      continue;
+    }
+    if (isAgentMsgType(raw.type) || raw.type === "plan") {
+      const streaming = waveRunning && raw.status === "inProgress" && raw.remoteItemCompleted !== true;
+      const rec = raw as Record<string, unknown>;
+      const remoteImages = readRecordFieldArray(rec.remoteImages);
+      const remoteVideos = readRecordFieldArray(rec.remoteVideos);
+      const displayText = deps.stripDisplayText(raw, streaming);
+      if (!displayText.trim() && remoteImages.length === 0 && remoteVideos.length === 0) continue;
+      workEntries.push({
+        kind: "commentary",
+        id: raw.id,
+        text: displayText,
+        streaming,
+        ...(remoteImages.length > 0 ? { remoteImages } : {}),
+        ...(remoteVideos.length > 0 ? { remoteVideos } : {}),
+      });
+      continue;
+    }
+    const subagentRunning = waveRunning && (raw.status === "inProgress" || raw.status === "running");
+    const subagent = deps.projectSubagentInfo(raw, subagentRunning);
+    if (subagent) {
+      workEntries.push({ kind: "subagent", id: raw.id, subagent });
+    }
+  }
+  flushActivity();
+  if (!gapInserted && historyGapTarget >= 0) {
+    content.push({ kind: "historyGap" });
+  }
+
+  const waveAwaitingClaude = isLastWave && awaitingClaude;
+  const lastPart = content.at(-1);
+  if (
+    isLastWave &&
+    (waveRunning || waveAwaitingClaude) &&
+    pendingSteeringsCount === 0 &&
+    waveFinalIndex < 0 &&
+    lastPart?.kind !== "activity" &&
+    timelineItems.some(item => item.type === "userMessage") &&
+    !effectiveSuppressWorkingPlaceholder
+  ) {
+    content.push({ kind: "activity", steps: [], entries: [], collapsible: false });
+  }
+
+  if (hasHistoryLoad && itemsNextCursor && historyGapTarget >= 0) {
+    const gapIdx = content.findIndex(part => part.kind === "historyGap");
+    if (gapIdx >= 0) {
+      const nextActivity = content.slice(gapIdx + 1).find((part): part is Extract<WaveContentPart, { readonly kind: "activity" }> => part.kind === "activity");
+      const historyLoadMeta = { turnId: turn.id, cursor: itemsNextCursor };
+      if (nextActivity) {
+        nextActivity.historyLoad = historyLoadMeta;
+        content.splice(gapIdx, 1);
+      } else {
+        content.splice(gapIdx, 1, { kind: "activity", steps: [], entries: [], collapsible: false, historyLoad: historyLoadMeta });
+      }
+    }
+  }
+
+  const activityParts = content.filter((part): part is Extract<WaveContentPart, { readonly kind: "activity" }> => part.kind === "activity");
+  const pureReconnecting = deps.isPureReconnectingBeforeReply(activityParts, waveFinalIndex, hasHistoryLoad && historyGapTarget >= 0, waveAwaitingClaude);
+  const headerPart = pureReconnecting ? undefined : timing.live ? activityParts[0] : activityParts.at(-1);
+  const lastActivityPart = activityParts.at(-1);
+  const deferWorkingBelow = isLastWave && pendingSteeringsCount > 0;
+
+  for (const part of content) {
+    if (part.kind === "item") {
+      outItems.push(part.item);
+      continue;
+    }
+    if (part.kind !== "activity") continue;
+    ctx.activitySeq += 1;
+    const showSummary = part === headerPart;
+    const collapsible = part.collapsible && showSummary;
+    const ownsLiveTail = isLastWave && part === content.at(-1);
+    const endsWithReconnecting = Boolean(part.entries.length > 0 && deps.isReconnectingActivityEntry(part.entries[part.entries.length - 1]!));
+    const reserveTrailingWorkSlot =
+      timing.live && waveFinalIndex < 0 && !deferWorkingBelow && !endsWithReconnecting && ownsLiveTail && part === lastActivityPart;
+    const firstEntry = part.entries[0];
+    const firstEntryId = firstEntry ? (firstEntry.kind === "step" ? firstEntry.step.id : firstEntry.id) : "";
+    let fallbackSuffix = part.historyLoad ? "history-load-pending" : "pending-thinking";
+    if (!firstEntryId && fallbackSuffix === "pending-thinking") {
+      if (ctx.usedPendingThinkingKey) fallbackSuffix = `wave-${waveIndex + 1}-pending-thinking`;
+      else ctx.usedPendingThinkingKey = true;
+    }
+    const activityKey = `${turn.id}:${firstEntryId || fallbackSuffix}`;
+    const groupId = firstEntryId ? `${turn.id}-activity-${ctx.activitySeq}` : activityKey;
+    outItems.push({
+      id: groupId,
+      role: "activity",
+      text: "",
+      turnId: turn.id,
+      activityKey,
+      activityGroupId: groupId,
+      activitySteps: part.steps,
+      activityEntries: part.entries,
+      activityRunning: timing.live,
+      activityDurationMs: showSummary ? timing.durationMs : null,
+      activityStartedAtMs: showSummary ? timing.startedAtMs : null,
+      activityCollapsible: collapsible,
+      activityShowSummary: showSummary,
+      activitySummaryLabel: showSummary ? timing.summaryLabel : null,
+      activityWorkCount: part.entries.length,
+      activityOwnsLiveTail: ownsLiveTail,
+      ...(deferWorkingBelow ? { activityDeferWorkingBelow: true } : {}),
+      ...(reserveTrailingWorkSlot ? { activityReserveTrailingWorkSlot: true } : {}),
+      ...(part.historyLoad ? { activityHistoryLoad: part.historyLoad } : {}),
+    });
+  }
+
+  if (finalItem) {
+    const canForkTurn = isLastWave ? deps.computeCanForkForFinalItem(finalItem) : undefined;
+    outItems.push(deps.projectAssistantMessageItem(finalItem, waveRunning, canForkTurn));
+    for (const trailing of afterFinalEvents) {
+      if (trailing.type === "error") outItems.push(deps.projectInlineErrorItem(trailing));
+      else {
+        const trailingEvent = deps.projectTranscriptEventItem(trailing);
+        if (trailingEvent) outItems.push(trailingEvent);
+      }
+    }
+  }
+
+  return { hasFinalReply: finalItem !== null, finalPhase };
+}
+
+export function projectTurnTimelineWaves(params: ProjectTurnWavesParams): ProjectTurnWavesResult {
+  const { timelineItems, hasHistoryLoad, historyGap, deps } = params;
+  const afterTurnEvents: ThreadTurnItem[] = [];
+  const waveEntries: IndexedTurnItem[] = [];
+
+  for (let index = 0; index < timelineItems.length; index += 1) {
+    const raw = timelineItems[index]!;
+    if (raw.type === "fileChange") deps.collectTurnFileChanges(raw);
+    const hasPostTurnCompaction = afterTurnEvents.some(event => event.type === "contextCompaction");
+    if (
+      protocolCompactionAfterTurn(raw, timelineItems, index) ||
+      deps.shouldPlaceGoalAfterTurn(raw, timelineItems, index) ||
+      (hasPostTurnCompaction && PROTOCOL_TRANSCRIPT_EVENT_TYPES.has(raw.type))
+    ) {
+      afterTurnEvents.push(raw);
+      continue;
+    }
+    waveEntries.push({ raw, timelineIndex: index });
+  }
+
+  const waves = splitEntriesIntoWaves(waveEntries, params);
+  const isMultiWave = waves.length > 1;
+  let gapWaveOwner = -1;
+  if (hasHistoryLoad && historyGap >= 0) {
+    gapWaveOwner = waves.findIndex(wave => wave.some(entry => entry.timelineIndex >= historyGap));
+    if (gapWaveOwner < 0) gapWaveOwner = waves.length - 1;
+  }
+
+  const projectedItems: ExtendedTranscriptItem[] = [];
+  let hasAnyFinalReply = false;
+  let lastWaveFinalPhase: string | undefined;
+  const sharedCtx = { activitySeq: 0, usedPendingThinkingKey: false };
+
+  for (let w = 0; w < waves.length; w += 1) {
+    const ctx: SingleWaveRenderContext = {
+      waveEntries: waves[w]!,
+      waveIndex: w,
+      isMultiWave,
+      isLastWave: w === waves.length - 1,
+      historyGapTarget: w === gapWaveOwner ? historyGap : -1,
+      params,
+      activitySeq: sharedCtx.activitySeq,
+      usedPendingThinkingKey: sharedCtx.usedPendingThinkingKey,
+    };
+    const outcome = projectSingleWaveSegment(ctx, projectedItems);
+    sharedCtx.activitySeq = ctx.activitySeq;
+    sharedCtx.usedPendingThinkingKey = ctx.usedPendingThinkingKey;
+    if (outcome.hasFinalReply) hasAnyFinalReply = true;
+    if (w === waves.length - 1) lastWaveFinalPhase = outcome.finalPhase;
+  }
+
+  return { projectedItems, afterTurnEvents, hasAnyFinalReply, lastWaveFinalPhase };
+}

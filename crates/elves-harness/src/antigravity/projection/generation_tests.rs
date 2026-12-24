@@ -166,3 +166,77 @@ fn generation_timing_agy_does_not_time_imported_full_messages_or_incomplete_rest
             .is_null()
     );
 }
+
+#[test]
+fn wave_terminal_reply_seals_both_main_and_passive_wakeup_waves_and_marks_commentary() {
+    let mut turn = json!({
+        "id": "agy-wave-turn",
+        "status": "inProgress",
+        "turnStartedAtMs": 1_000,
+        "items": [],
+    });
+    let chunk =
+        |text| json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}});
+
+    // 首波：工具前文本 -> 工具调用 -> 无工具终态主回复
+    apply_session_update(&mut turn, &chunk("先查日志"), 1_500);
+    apply_session_update(
+        &mut turn,
+        &json!({"sessionUpdate":"tool_call","toolCallId":"t1","status":"in_progress","name":"run_command"}),
+        2_000,
+    );
+    apply_session_update(
+        &mut turn,
+        &json!({"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed"}),
+        3_000,
+    );
+    apply_session_update(&mut turn, &chunk("首波主回复"), 4_000);
+    finalize_turn_items(&mut turn, false, false, 5_000);
+    turn["status"] = json!("completed");
+    turn["durationMs"] = json!(4_000);
+    let sealed_w1 = mark_settled_wave_terminal_reply(&mut turn, Some(1_000), Some(5_000))
+        .expect("首波终态回复必须被封口");
+    assert_eq!(sealed_w1["phase"], "final_answer");
+    assert_eq!(sealed_w1["waveCompleted"], true);
+    assert_eq!(sealed_w1["waveDurationMs"], 4_000);
+    let wave1_items = turn["items"].as_array().unwrap();
+    let pre_tool = wave1_items
+        .iter()
+        .find(|it| it["text"] == "先查日志")
+        .expect("应保留工具前过渡说明");
+    assert_eq!(pre_tool["phase"], "commentary");
+    assert!(pre_tool["waveCompleted"].is_null());
+
+    // 次波（被动唤醒续跑）：工具前过渡说明 -> 工具调用 -> 次波终态主回复
+    apply_session_update(&mut turn, &chunk("收到后台回执，继续核验"), 10_500);
+    apply_session_update(
+        &mut turn,
+        &json!({"sessionUpdate":"tool_call","toolCallId":"t2","status":"in_progress","name":"run_command"}),
+        11_000,
+    );
+    apply_session_update(
+        &mut turn,
+        &json!({"sessionUpdate":"tool_call_update","toolCallId":"t2","status":"completed"}),
+        12_000,
+    );
+    apply_session_update(&mut turn, &chunk("次波主回复"), 13_000);
+    finalize_turn_items(&mut turn, false, false, 15_000);
+    let sealed_w2 = mark_settled_wave_terminal_reply(&mut turn, Some(10_000), Some(15_000))
+        .expect("次波被动唤醒终态回复也必须被封口");
+    assert_eq!(sealed_w2["phase"], "final_answer");
+    assert_eq!(sealed_w2["waveCompleted"], true);
+    assert_eq!(sealed_w2["waveDurationMs"], 5_000);
+
+    let items = turn["items"].as_array().unwrap();
+    let msgs: Vec<&Value> = items
+        .iter()
+        .filter(|it| it["type"] == "agentMessage")
+        .collect();
+    assert_eq!(msgs.len(), 4);
+    assert_eq!(msgs[0]["phase"], "commentary");
+    assert_eq!(msgs[1]["phase"], "final_answer");
+    assert_eq!(msgs[1]["waveCompleted"], true);
+    assert_eq!(msgs[2]["phase"], "commentary");
+    assert_eq!(msgs[3]["phase"], "final_answer");
+    assert_eq!(msgs[3]["waveCompleted"], true);
+}

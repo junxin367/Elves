@@ -9501,3 +9501,141 @@ test("侧边会话状态单一真源与 turn/completed 并发已读单调保护�
     ctrl.dispose();
   }
 });
+
+test("轮内多响应波次分段投影：Antigravity 被动唤醒双波次、Codex turn/steer/async、Claude stopHook 续跑", () => {
+  // 1) Antigravity 被动唤醒双波次（次波运行中与已收尾）
+  const agyBaseItems = [
+    { id: "agy-u1", type: "userMessage", content: [{ type: "text", text: "跑全量校验" }] },
+    { id: "agy-c1", type: "commandExecution", command: "cargo test", status: "completed", startedAtMs: 1000, completedAtMs: 330000 },
+    { id: "agy-f1", type: "fileChange", changes: [{ path: "/repo/a.rs", kind: "update", diff: "@@ -1 +1 @@\n-a\n+b" }] },
+    {
+      id: "agy-m1",
+      type: "agentMessage",
+      status: "completed",
+      phase: "final_answer",
+      waveCompleted: true,
+      waveDurationMs: 337000,
+      text: "首波阶段报告",
+    },
+    { id: "agy-bg", type: "backgroundTaskContinuation", status: "completed" },
+  ];
+  const agyStreamingTurn = {
+    id: "agy-t1",
+    status: "completed",
+    items: [...agyBaseItems, { id: "agy-c2", type: "commandExecution", command: "node --test", status: "inProgress", startedAtMs: 400000 }],
+  };
+  const agyMid = viewProjectors.projectTurnsToTranscript([agyStreamingTurn], {
+    backend: "antigravity",
+    threadId: "agy-thread",
+    threadRunning: true,
+    passiveActiveTurnId: "agy-t1",
+    passiveStartedAtMs: 400000,
+    nowMs: 412000,
+    cwd: "/repo",
+  });
+  const agyMidW1Act = agyMid.find(it => it.role === "activity" && it.activitySteps.some(s => s.id === "agy-c1"));
+  assert.equal(agyMidW1Act?.activityCollapsible, true, "次波执行期间首波活动组必须保持折叠");
+  assert.equal(agyMidW1Act?.activityDurationMs, 337000, "首波折叠组应保留后端 waveDurationMs");
+  assert.equal(agyMidW1Act?.activityRunning, false);
+  assert.ok(
+    agyMid.some(it => it.id === "agy-m1" && it.role === "assistant"),
+    "首波主回复在次波流式执行期间必须独立于折叠组外",
+  );
+  assert.equal(
+    agyMid.some(it => it.role === "edited_files"),
+    false,
+    "UI-023：次波仍在执行且尚无终态回复时不得提前显示已编辑文件汇总卡",
+  );
+
+  const agyDoneTurn = {
+    id: "agy-t1",
+    status: "completed",
+    items: [
+      ...agyBaseItems,
+      { id: "agy-c2", type: "commandExecution", command: "node --test", status: "completed", startedAtMs: 400000, completedAtMs: 415000 },
+      { id: "agy-f2", type: "fileChange", changes: [{ path: "/repo/b.rs", kind: "update", diff: "@@ -1 +1 @@\n-x\n+y" }] },
+      { id: "agy-m2", type: "agentMessage", status: "completed", phase: "final_answer", waveCompleted: true, waveDurationMs: 18000, text: "次波总结报告" },
+    ],
+  };
+  const agyDone = viewProjectors.projectTurnsToTranscript([agyDoneTurn], {
+    backend: "antigravity",
+    threadId: "agy-thread",
+    threadRunning: false,
+    cwd: "/repo",
+    forkGate: {
+      thread: { id: "agy-thread", backend: "antigravity", capabilities: { forkThread: true, forkHistory: true } },
+      creating: false,
+      compacting: false,
+    },
+  });
+  const agyReplies = agyDone.filter(it => it.role === "assistant");
+  assert.deepEqual(
+    agyReplies.map(it => it.id),
+    ["agy-m1", "agy-m2"],
+  );
+  assert.equal(agyReplies[0].canForkTurn, undefined, "仅末波主回复允许携带 canForkTurn");
+  assert.equal(agyReplies[1].canForkTurn, true);
+  assert.equal(agyDone.filter(it => it.role === "edited_files").length, 1, "整轮底部应仅渲染一张 EditedFilesSummaryCard");
+
+  // 2) Codex 同轮 turn/steer 引导（验证 UI-020 运行态计时恢复跳秒）与尾随 delivery: "async"
+  const steerTurn = {
+    id: "cdx-t1",
+    status: "inProgress",
+    turnStartedAtMs: 1000,
+    items: [
+      { id: "cdx-u1", type: "userMessage", content: [{ type: "text", text: "先改后端" }] },
+      { id: "cdx-c1", type: "commandExecution", command: "cargo check", status: "completed", startedAtMs: 1200, completedAtMs: 4000 },
+      { id: "cdx-m1", type: "agentMessage", status: "completed", phase: "final_answer", sentAtMs: 5000, text: "后端已就绪" },
+      { id: "cdx-u2", type: "userMessage", sentAtMs: 8000, content: [{ type: "text", text: "顺便跑前端单测" }] },
+      { id: "cdx-c2", type: "commandExecution", command: "node --test", status: "inProgress", startedAtMs: 8200 },
+    ],
+  };
+  const steerProjected = viewProjectors.projectTurnsToTranscript([steerTurn], {
+    backend: "codex",
+    threadId: "cdx-thread",
+    threadRunning: true,
+    nowMs: 14000,
+  });
+  const steerW1Act = steerProjected.find(it => it.role === "activity" && it.activitySteps.some(s => s.id === "cdx-c1"));
+  const steerW2Act = steerProjected.find(it => it.role === "activity" && it.activitySteps.some(s => s.id === "cdx-c2"));
+  assert.equal(steerW1Act?.activityCollapsible, true);
+  assert.ok(steerProjected.indexOf(steerProjected.find(it => it.id === "cdx-m1")) < steerProjected.indexOf(steerProjected.find(it => it.id === "cdx-u2")));
+  assert.equal(steerW2Act?.activityRunning, true, "UI-020：引导后次波仍在执行时活动组必须保持实时计时");
+  assert.equal(steerW2Act?.activityDurationMs, 6000);
+  assert.equal(steerW2Act?.activityStartedAtMs, 8000);
+
+  const asyncTurn = {
+    id: "cdx-t2",
+    status: "completed",
+    items: [
+      { id: "as-u1", type: "userMessage", content: [{ type: "text", text: "检查状态" }] },
+      { id: "as-c1", type: "commandExecution", command: "git status", status: "completed" },
+      { id: "as-m1", type: "agentMessage", status: "completed", phase: "final_answer", text: "主答复" },
+      { id: "as-a1", type: "agentMessage", status: "completed", delivery: "async", text: "后台任务已完成通知" },
+    ],
+  };
+  const asyncProjected = viewProjectors.projectTurnsToTranscript([asyncTurn], { backend: "codex", threadId: "cdx-thread", threadRunning: false });
+  const asyncOrder = asyncProjected.map(it => (it.role === "activity" ? "activity" : it.id));
+  assert.deepEqual(asyncOrder, ["as-u1", "activity", "as-m1", "as-a1"]);
+
+  // 3) Claude 同轮 end_turn + Stop Hook 续跑
+  const claudeTurn = {
+    id: "cl-t1",
+    status: "completed",
+    items: [
+      { id: "cl-u1", type: "userMessage", content: [{ type: "text", text: "修完并提交" }] },
+      { id: "cl-c1", type: "commandExecution", command: "npm test", status: "completed" },
+      { id: "cl-m1", type: "agentMessage", status: "completed", phase: "final_answer", waveCompleted: true, text: "首波修复完成" },
+      { id: "cl-hook", type: "claudeNotice", kind: "stopHook", prevented: true, reason: "门禁未通过" },
+      { id: "cl-c2", type: "commandExecution", command: "npm run lint", status: "completed" },
+      { id: "cl-m2", type: "agentMessage", status: "completed", phase: "final_answer", waveCompleted: true, text: "次波补齐完成" },
+    ],
+  };
+  const claudeProjected = viewProjectors.projectTurnsToTranscript([claudeTurn], { backend: "claude", threadId: "cl-thread", threadRunning: false });
+  assert.deepEqual(
+    claudeProjected.map(it => (it.role === "activity" ? `act:${it.activitySteps[0]?.id}` : it.id)),
+    ["cl-u1", "act:cl-c1", "cl-m1", "cl-hook", "act:cl-c2", "cl-m2"],
+  );
+  const clHookAct = claudeProjected.find(it => it.role === "activity" && it.activitySteps[0]?.id === "cl-c1");
+  assert.equal(clHookAct?.activityCollapsible, true);
+});

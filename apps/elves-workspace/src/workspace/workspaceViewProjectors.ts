@@ -26,10 +26,7 @@ import { compactionQueueSendReason } from "../protocol/conversation/compaction";
 import { isVirtualSentTurn } from "../protocol/conversation/live-store";
 import { readMainSessionState } from "../protocol/core/pane-registry";
 import { transcriptEventTypes as PROTOCOL_TRANSCRIPT_EVENT_TYPES } from "../protocol/conversation/history-state";
-import {
-  compactionAfterTurn as protocolCompactionAfterTurn,
-  enrichTurnTranscriptEvents as protocolEnrichTurnTranscriptEvents,
-} from "../protocol/conversation/transcript-events";
+import { enrichTurnTranscriptEvents as protocolEnrichTurnTranscriptEvents } from "../protocol/conversation/transcript-events";
 import { nativeTurnErrorTexts as protocolNativeTurnErrorTexts } from "../protocol/conversation/turn-error";
 import { goalComposerAction } from "../protocol/goal/state";
 import { claudeTurnAwaitingStart, finalMessageIndex as protocolFinalMessageIndex } from "../protocol/messages/activity-state";
@@ -121,6 +118,7 @@ import type { ComposerDraftPayload } from "./runtime/composerController";
 import type { ReaderController } from "./runtime/readerController";
 import type { DesktopPreviewTarget } from "./runtime/useWorkspaceRuntime";
 import type { SidebarProjectEntry, SidebarThreadEntry } from "./shell/index";
+import { projectTurnTimelineWaves } from "./turnWaveProjector";
 
 export type ActivityExtraBodyEntry =
   | {
@@ -3179,17 +3177,6 @@ function resolveSuppressWorkingPlaceholder(options?: ProjectTurnsOptions): boole
   return flags.some(flag => flag === "waitingOnApproval" || flag === "waitingOnUserInput");
 }
 
-type TurnContentPart =
-  | { readonly kind: "item"; readonly item: ExtendedTranscriptItem }
-  | {
-      readonly kind: "activity";
-      readonly steps: readonly ActivityStepItem[];
-      readonly entries: readonly ActivityBodyEntry[];
-      readonly collapsible: boolean;
-      historyLoad?: { readonly turnId: string; readonly cursor: string };
-    }
-  | { readonly kind: "historyGap" };
-
 // 按 v0.1.3 基线还原（UIP-0126、UIP-0127、UIP-0128、UIP-0129 / history-view.js:426-694）：
 // 将整轮中间过程说明（commentary）、工具步骤与子智能体归并至统一活动组（含 activity-continuation 续接组与整轮耗时），仅最终回复独立挂载操作栏（桌面与手机共用）。
 export function projectSideTranscriptItems(
@@ -3359,131 +3346,10 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
     const isDuplicateAgyErrorMessage = buildDuplicateAgyErrorMatcher(turn);
     const pendingSteerings = turnRunning ? rawItems.filter(item => item.type === "userMessage" && item.pendingSteering === true) : [];
     const timelineItems = pendingSteerings.length > 0 ? rawItems.filter(item => !(item.type === "userMessage" && item.pendingSteering === true)) : rawItems;
-    const timelineFinalIndex = resolveFinalMessageIndex(turn, timelineItems, turnRunning, isDuplicateAgyErrorMessage);
-    const finalItem = timelineFinalIndex >= 0 ? timelineItems[timelineFinalIndex] : null;
-    const finalPhase = readNonEmptyString((finalItem as Record<string, unknown> | null)?.phase);
-    const turnCollapsible =
-      timelineFinalIndex >= 0 && turnStatus !== "interrupted" && finalPhase !== "commentary" && (!turnRunning || finalPhase === "final_answer");
-    const timing = resolveTurnActivityTiming(turn, timelineItems, turnRunning, {
-      passiveRunning: passiveAgyRunning,
-      passiveStartedAtMs: passiveAgyRunning ? (options?.passiveStartedAtMs ?? null) : null,
-      fallbackStartedAtMs: isLastRealTurn || isTrailingAcceptedVirtualTurn ? (options?.awaitingAcceptedTurnStartedAtMs ?? null) : null,
-      nowMs,
-      nativeDialog: resolveOptionNativeDialog(options),
-    });
+    const fallbackStartedAtMs = isLastRealTurn || isTrailingAcceptedVirtualTurn ? (options?.awaitingAcceptedTurnStartedAtMs ?? null) : null;
     const itemsNextCursor = readNonEmptyString((turn as Record<string, unknown>).itemsNextCursor);
     const hasHistoryLoad = Boolean(itemsNextCursor);
     const historyGap = hasHistoryLoad ? computeHistoryGapIndex(turn, timelineItems) : -1;
-
-    const turnEditedFiles = new Map<string, TurnEditedFileAccumulator>();
-    const content: TurnContentPart[] = [];
-    // 用户要求恢复后单独压缩仍位于旧回复之后；最后回复独立展示时，只暂存其后的时间线事件，保留此前事件和活动折叠位置。（LP-0563 按 6072e9be6 恢复）
-    const afterFinalEvents: ThreadTurnItem[] = [];
-    const afterTurnEvents: ThreadTurnItem[] = [];
-    let workSteps: ActivityStepItem[] = [];
-    let workEntries: ActivityBodyEntry[] = [];
-    const flushActivity = () => {
-      if (workEntries.length === 0) return;
-      content.push({ kind: "activity", steps: workSteps, entries: workEntries, collapsible: turnCollapsible });
-      workSteps = [];
-      workEntries = [];
-    };
-
-    for (let index = 0; index < timelineItems.length; index += 1) {
-      if (hasHistoryLoad && index === historyGap) {
-        flushActivity();
-        content.push({ kind: "historyGap" });
-      }
-      const raw = timelineItems[index]!;
-      if (raw.type === "fileChange") collectTurnFileChanges(raw, turnEditedFiles, options?.cwd);
-      if (index === timelineFinalIndex) continue;
-      if (isDuplicateAgyErrorMessage(raw)) continue;
-      // 用户要求（2026-12-24 统一压缩位置规则）：
-      // 1) 压缩启动即按轮次闭合锚点一次落位，压缩中、待确认与终态全程同位（零跳动）；
-      // 2) 废除 timelineFinalIndex >= 0 门禁：无最终回复的报错轮（turn.error）与停止轮（已停止）在结束后触发压缩时，三端统一落入尾部 afterTurnEvents（报错/已停止与任务清单下方）；
-      // 3) 执行中触发的轮内自动压缩（protocolCompactionAfterTurn === false）留在槽位 1 content[]（位于进行中任务清单 Tasks 与待生效引导上方）；
-      // 4) 轮末压缩之后紧跟的空闲期时间线事件（如 modelChanged / claudeNotice）三端统一顺延保留在 afterTurnEvents，不倒挂回用户消息前。
-      const hasPostTurnCompaction = afterTurnEvents.some(event => event.type === "contextCompaction");
-      if (
-        protocolCompactionAfterTurn(raw, timelineItems, index) ||
-        shouldPlaceGoalAfterTurn(raw, timelineItems, index, turnRunning, isDuplicateAgyErrorMessage) ||
-        (hasPostTurnCompaction && PROTOCOL_TRANSCRIPT_EVENT_TYPES.has(raw.type))
-      ) {
-        afterTurnEvents.push(raw);
-        continue;
-      }
-      // 用户要求报错独立成行展示：位于最终回复之后的 error 项随尾部时间线留在回复正下方独占一行，不并入前置折叠活动。（LP-0563 按 6072e9be6 恢复）
-      if (timelineFinalIndex >= 0 && index > timelineFinalIndex && (PROTOCOL_TRANSCRIPT_EVENT_TYPES.has(raw.type) || raw.type === "error")) {
-        afterFinalEvents.push(raw);
-        continue;
-      }
-      if (isWaitSubagentItem(raw)) continue;
-      if (raw.type === "reasoning" && !hasReasoningContent(raw) && !(turnRunning && index === timelineItems.length - 1)) continue;
-      if ((isAgentMessageType(raw.type) || raw.type === "plan") && !visibleAgentText(raw, turnRunning)) continue;
-
-      if (raw.type === "userMessage") {
-        flushActivity();
-        const projectedUser = projectUserMessageItem(raw, turn.id, false, options?.cwd, options?.backend);
-        const isFreshAccepted = isTrailingAcceptedVirtualTurn || raw.remoteConfirmedInput === true;
-        content.push({ kind: "item", item: isFreshAccepted ? { ...projectedUser, freshAcceptedEnter: true } : projectedUser });
-        continue;
-      }
-      if (PROTOCOL_TRANSCRIPT_EVENT_TYPES.has(raw.type)) {
-        flushActivity();
-        const eventItem = projectTranscriptEventItem(raw, turn.id, options?.backend, options?.threadId, options);
-        if (eventItem) content.push({ kind: "item", item: eventItem });
-        continue;
-      }
-      if (raw.type === "error") {
-        workEntries.push(projectActivityErrorEntry(raw));
-        continue;
-      }
-      const claudeReplies = extractClaudeQuestionReplies(raw);
-      if (claudeReplies) {
-        flushActivity();
-        content.push({ kind: "item", item: projectClaudeQuestionReplyItem(raw, turn.id, claudeReplies) });
-        continue;
-      }
-      const step = projectActivityStep(raw, workSteps.length, options?.backend);
-      if (step) {
-        workSteps.push(step);
-        workEntries.push({ kind: "step", step });
-        continue;
-      }
-      if (isAgentMessageType(raw.type) || raw.type === "plan") {
-        const streaming = turnRunning && raw.status === "inProgress" && raw.remoteItemCompleted !== true;
-        const rec = raw as Record<string, unknown>;
-        const remoteImages = readRecordArray(rec.remoteImages);
-        const remoteVideos = readRecordArray(rec.remoteVideos);
-        const displayText = stripGoalSentinelForDisplay(readItemText(raw), { streaming });
-        // 按 6072e9be6 恢复（LP-0122）：旧位置 scripts/goal-completed-event.test.mjs:661-786；
-        // 纯目标完成/取消哨兵剥离后若无正文且无远程媒体，不写入空 commentary 条目。
-        if (!displayText.trim() && remoteImages.length === 0 && remoteVideos.length === 0) {
-          continue;
-        }
-        workEntries.push({
-          kind: "commentary",
-          id: raw.id,
-          text: displayText,
-          streaming,
-          ...(remoteImages.length > 0 ? { remoteImages } : {}),
-          ...(remoteVideos.length > 0 ? { remoteVideos } : {}),
-        });
-        continue;
-      }
-      const subagentRunning = turnRunning && (raw.status === "inProgress" || raw.status === "running");
-      const subagent = projectSubagentInfo(raw, options?.threadId, subagentRunning, subagentsDisabled);
-      if (subagent) {
-        workEntries.push({ kind: "subagent", id: raw.id, subagent });
-      }
-    }
-    flushActivity();
-    if (hasHistoryLoad && historyGap === timelineItems.length) {
-      content.push({ kind: "historyGap" });
-    }
-    // 按 6072e9be6 恢复（LP-0615 / LP-0051）：旧位置 assets/harness/features/conversation/history-view.js:814-837；
-    // 当底部已挂载待生效引导气泡（pendingSteerings）时，不在此处追加空思考占位，统一移至新引导气泡正下方承接；
-    // 引导转正后或普通运行中/Claude 待启动轮次在此挂载 `${turn.id}:pending-thinking` 节点，实现原地无缝衔接。
     const hasActiveCompactionInTurn = rawItems.some(raw => {
       if (raw.type !== "contextCompaction") return false;
       const rec = raw as Record<string, unknown>;
@@ -3492,105 +3358,75 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
     });
     const effectiveSuppressWorkingPlaceholder = suppressWorkingPlaceholder || hasActiveCompactionInTurn;
     const awaitingClaude = isLastRealTurn && claudeTurnAwaitingStart(turn);
-    const lastPart = content.at(-1);
-    if (
-      (turnRunning || awaitingClaude) &&
-      !pendingSteerings.length &&
-      timelineFinalIndex < 0 &&
-      lastPart?.kind !== "activity" &&
-      timelineItems.some(item => item.type === "userMessage") &&
-      !effectiveSuppressWorkingPlaceholder
-    ) {
-      content.push({ kind: "activity", steps: [], entries: [], collapsible: false });
-    }
-    if (hasHistoryLoad && itemsNextCursor) {
-      const gapIdx = content.findIndex(part => part.kind === "historyGap");
-      if (gapIdx >= 0) {
-        const nextActivity = content
-          .slice(gapIdx + 1)
-          .find((part): part is Extract<TurnContentPart, { readonly kind: "activity" }> => part.kind === "activity");
-        const historyLoadMeta = { turnId: turn.id, cursor: itemsNextCursor };
-        if (nextActivity) {
-          nextActivity.historyLoad = historyLoadMeta;
-          content.splice(gapIdx, 1);
-        } else {
-          content.splice(gapIdx, 1, { kind: "activity", steps: [], entries: [], collapsible: false, historyLoad: historyLoadMeta });
-        }
-      }
-    }
+    const turnEditedFiles = new Map<string, TurnEditedFileAccumulator>();
 
-    const activityParts = content.filter((part): part is Extract<TurnContentPart, { readonly kind: "activity" }> => part.kind === "activity");
-    const pureReconnecting = isPureReconnectingBeforeReply(activityParts, timelineFinalIndex, hasHistoryLoad, awaitingClaude);
-    const headerPart = pureReconnecting ? undefined : timing.live ? activityParts[0] : activityParts.at(-1);
-    const lastActivityPart = activityParts.at(-1);
-    const deferWorkingBelow = pendingSteerings.length > 0;
-    let activitySeq = 0;
-    for (const part of content) {
-      if (part.kind === "item") {
-        items.push(part.item);
-        continue;
-      }
-      if (part.kind !== "activity") continue;
-      activitySeq += 1;
-      const showSummary = part === headerPart;
-      const collapsible = part.collapsible && showSummary;
-      const ownsLiveTail = part === content.at(-1);
-      const endsWithReconnecting = Boolean(part.entries.length > 0 && isReconnectingActivityEntry(part.entries[part.entries.length - 1]!));
-      const reserveTrailingWorkSlot =
-        timing.live && timelineFinalIndex < 0 && !deferWorkingBelow && !endsWithReconnecting && ownsLiveTail && part === lastActivityPart;
-      const firstEntry = part.entries[0];
-      const firstEntryId = firstEntry ? (firstEntry.kind === "step" ? firstEntry.step.id : firstEntry.id) : "";
-      // 区分“带较早过程记录按钮的空占位”与“纯等待思考占位”，防止同轮存在 pendingSteering 时与底部 pending-thinking 键冲突覆盖。（LP-0051 按 6072e9be6 恢复）
-      const activityKey = `${turn.id}:${firstEntryId || (part.historyLoad ? "history-load-pending" : "pending-thinking")}`;
-      const groupId = firstEntryId ? `${turn.id}-activity-${activitySeq}` : activityKey;
-      items.push({
-        id: groupId,
-        role: "activity",
-        text: "",
-        turnId: turn.id,
-        activityKey,
-        activityGroupId: groupId,
-        activitySteps: part.steps,
-        activityEntries: part.entries,
-        activityRunning: timing.live,
-        activityDurationMs: showSummary ? timing.durationMs : null,
-        activityStartedAtMs: showSummary ? timing.startedAtMs : null,
-        activityCollapsible: collapsible,
-        activityShowSummary: showSummary,
-        activitySummaryLabel: showSummary ? timing.summaryLabel : null,
-        activityWorkCount: part.entries.length,
-        activityOwnsLiveTail: ownsLiveTail,
-        ...(deferWorkingBelow ? { activityDeferWorkingBelow: true } : {}),
-        ...(reserveTrailingWorkSlot ? { activityReserveTrailingWorkSlot: true } : {}),
-        ...(part.historyLoad ? { activityHistoryLoad: part.historyLoad } : {}),
-      });
+    // 统一按轮内响应波次分段投影（覆盖 Antigravity 被动唤醒、Codex turn/steer 同轮引导与多段 final_answer/async、Claude 同轮 Stop Hook 续跑）：
+    // 已封口的前序波次独立保留各自的折叠「用时」分组与外部主回复（零回缩、保留复制栏），最末活跃波次独立计算运行态计时（同步修复 UI-020）。
+    const waveResult = projectTurnTimelineWaves({
+      turn,
+      turnStatus,
+      timelineItems,
+      turnRunning,
+      passiveAgyRunning,
+      passiveStartedAtMs: passiveAgyRunning ? (options?.passiveStartedAtMs ?? null) : null,
+      fallbackStartedAtMs,
+      nowMs,
+      awaitingClaude,
+      isTrailingAcceptedVirtualTurn,
+      hasHistoryLoad,
+      itemsNextCursor,
+      historyGap,
+      pendingSteeringsCount: pendingSteerings.length,
+      effectiveSuppressWorkingPlaceholder,
+      deps: {
+        isDuplicateAgyErrorMessage,
+        shouldPlaceGoalAfterTurn: (raw, list, idx) => shouldPlaceGoalAfterTurn(raw, list, idx, turnRunning, isDuplicateAgyErrorMessage),
+        isWaitSubagentItem,
+        hasReasoningContent,
+        visibleAgentText,
+        stripDisplayText: (raw, streaming) => stripGoalSentinelForDisplay(readItemText(raw), { streaming }),
+        extractClaudeQuestionReplies,
+        projectClaudeQuestionReplyItem,
+        projectUserMessageItem: (raw, isFreshAccepted) => {
+          const projectedUser = projectUserMessageItem(raw, turn.id, false, options?.cwd, options?.backend);
+          return isFreshAccepted ? { ...projectedUser, freshAcceptedEnter: true } : projectedUser;
+        },
+        projectTranscriptEventItem: raw => projectTranscriptEventItem(raw, turn.id, options?.backend, options?.threadId, options),
+        projectActivityErrorEntry,
+        isReconnectingActivityEntry,
+        isPureReconnectingBeforeReply,
+        projectActivityStep: (raw, stepIndex) => projectActivityStep(raw, stepIndex, options?.backend),
+        projectSubagentInfo: (raw, subagentRunning) => projectSubagentInfo(raw, options?.threadId, subagentRunning, subagentsDisabled),
+        projectAssistantMessageItem: (raw, running, canForkTurn) => projectAssistantMessageItem(raw, turn.id, running, canForkTurn),
+        projectInlineErrorItem: raw => projectInlineErrorItem(raw, turn.id),
+        collectTurnFileChanges: raw => collectTurnFileChanges(raw, turnEditedFiles, options?.cwd),
+        resolveFinalMessageIndex: (turnView, list, running) => resolveFinalMessageIndex(turnView, list, running, isDuplicateAgyErrorMessage),
+        resolveSingleWaveTiming: () =>
+          resolveTurnActivityTiming(turn, timelineItems, turnRunning, {
+            passiveRunning: passiveAgyRunning,
+            passiveStartedAtMs: passiveAgyRunning ? (options?.passiveStartedAtMs ?? null) : null,
+            fallbackStartedAtMs,
+            nowMs,
+            nativeDialog: resolveOptionNativeDialog(options),
+          }),
+        computeCanForkForFinalItem: finalRaw => {
+          if (!forkGateProvided) return undefined;
+          const finalStreaming = (turnRunning || finalRaw.status === "inProgress") && finalRaw.status === "inProgress" && finalRaw.remoteItemCompleted !== true;
+          const turnTerminal = !finalStreaming && ["completed", "failed", "interrupted"].includes(turnStatus);
+          const agyHistoryBlocked = Boolean(threadForkCaps?.isAntigravity && !threadForkCaps.forkHistory && (!isLastRealTurn || turnRunning));
+          return Boolean((threadForkCaps?.allowed || threadForkAllowedNow) && turnTerminal && !agyHistoryBlocked);
+        },
+      },
+    });
+    for (const projected of waveResult.projectedItems) {
+      items.push(projected);
     }
-
-    if (timelineFinalIndex >= 0) {
-      const finalRaw = timelineItems[timelineFinalIndex]!;
-      let canForkTurn: boolean | undefined;
-      if (forkGateProvided) {
-        const finalStreaming = (turnRunning || finalRaw.status === "inProgress") && finalRaw.status === "inProgress" && finalRaw.remoteItemCompleted !== true;
-        const turnTerminal = !finalStreaming && ["completed", "failed", "interrupted"].includes(turnStatus);
-        const agyHistoryBlocked = Boolean(threadForkCaps?.isAntigravity && !threadForkCaps.forkHistory && (!isLastRealTurn || turnRunning));
-        // 按 6072e9be6 恢复（LP-0412 / LP-0625）：canForkTurn 仅表达该轮次的结构化可分支能力，
-        // 运行态/压缩态/待审批等临时门禁由操作栏 resolvePaneMessageActions 裁决为 forkVisible=true && forkDisabled=true 并展示中文原因，严禁提前隐藏 ⋯ 按钮。
-        canForkTurn = Boolean((threadForkCaps?.allowed || threadForkAllowedNow) && turnTerminal && !agyHistoryBlocked);
-      }
-      items.push(projectAssistantMessageItem(finalRaw, turn.id, turnRunning, canForkTurn));
-      for (const trailing of afterFinalEvents) {
-        if (trailing.type === "error") items.push(projectInlineErrorItem(trailing, turn.id));
-        else {
-          const trailingEvent = projectTranscriptEventItem(trailing, turn.id, options?.backend, options?.threadId, options);
-          if (trailingEvent) items.push(trailingEvent);
-        }
-      }
-    }
+    const afterTurnEvents = waveResult.afterTurnEvents;
 
     // 按 6072e9be6 基线还原（UI-023 / history-view.js:869-872 & edited-files.js:274-368）：
     // 用户要求会话渲染时已编辑文件汇总卡显示时机与重构前基线一致——仅当本轮已有最终回复锚点，且轮次已结束或已进入 final_answer 最终回复阶段时才渲染，
     // 禁止在思考或工具调用仍在流式执行期间提前把「已编辑 N 个文件」挂在活跃过程行下方。
-    if (turnEditedFiles.size > 0 && timelineFinalIndex >= 0 && (!turnRunning || timelineItems[timelineFinalIndex]?.phase === "final_answer")) {
+    if (turnEditedFiles.size > 0 && waveResult.hasAnyFinalReply && (!turnRunning || waveResult.lastWaveFinalPhase === "final_answer")) {
       const { statistics, fromTurnDiff } = computeTurnEditedFileStatistics(turn);
       const editedFiles: TranscriptEditedFileEntry[] = [...turnEditedFiles.values()].map(entry => {
         const stats = lookupEditedFileStats(statistics, entry.key, entry.displayPath, fromTurnDiff);

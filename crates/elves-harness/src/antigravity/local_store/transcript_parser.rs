@@ -248,6 +248,7 @@ struct TranscriptRowParser<'a> {
     // 复用共享 TranscriptToolBatch 游标推进器，既回填未截断 ask_question 答案，
     // 也精准处理 agy 1.5.22+ GENERIC(CANCELED) 中断与后台 run_command 的 GENERIC(RUNNING) 占位。
     pending_tool_batch: Option<TranscriptToolBatch<Option<(usize, usize, bool)>>>,
+    current_wave_started_at_ms: Option<u64>,
 }
 
 impl<'a> TranscriptRowParser<'a> {
@@ -267,6 +268,7 @@ impl<'a> TranscriptRowParser<'a> {
             checkpoints: Vec::new(),
             latest_checkpoint: None,
             pending_tool_batch: None,
+            current_wave_started_at_ms: None,
         }
     }
 
@@ -446,6 +448,7 @@ impl<'a> TranscriptRowParser<'a> {
         if let Some(real_step) = entry["step_index"].as_u64() {
             turn_mut.set_agy_fork_message_id(format!("step-{real_step}"));
         }
+        self.current_wave_started_at_ms = (ts_ms > 0).then_some(ts_ms);
         self.turns.push(turn);
         true
     }
@@ -589,7 +592,10 @@ impl<'a> TranscriptRowParser<'a> {
                 "items": [],
             });
             TurnMut::new(&mut turn).set_native_request_timestamps(true);
+            self.current_wave_started_at_ms = (ts_ms > 0).then_some(ts_ms);
             self.turns.push(turn);
+        } else if self.current_wave_started_at_ms.is_none() && ts_ms > 0 {
+            self.current_wave_started_at_ms = Some(ts_ms);
         }
         let turn_idx = self.turns.len() - 1;
         if let Some(step) = entry["step_index"].as_u64() {
@@ -641,9 +647,40 @@ impl<'a> TranscriptRowParser<'a> {
         }
         // 对齐实时 ACP 流（projection.rs）：模型在同一生成步中先输出思考与过渡文本，再发起工具调用；
         // 先落位 agentMessage、再落位工具批次、最后落位终态 goalCompleted 事件，防止末步工具前的过渡语被误判为整轮最终主回复。
+        // 同时按本步是否携带工具调用区分中间过程语（commentary）与无工具自然收尾的波次终态回复（final_answer + waveCompleted），
+        // 防止后台任务/子代理唤醒同轮续跑时前序波次已完结的主回复被折入用时分组。
+        let wave_completed = tool_calls.is_none()
+            && !planner_canceled
+            && (entry_status.is_empty() || entry_status == "DONE");
+        let reply_phase = if tool_calls.is_some() {
+            Some("commentary")
+        } else if wave_completed {
+            Some("final_answer")
+        } else {
+            None
+        };
+        let wave_duration_ms = if wave_completed {
+            self.current_wave_started_at_ms
+                .filter(|&start| start > 0 && ts_ms >= start)
+                .map(|start| ts_ms - start)
+        } else {
+            None
+        };
         let pending_goal_outcome = content.and_then(|reply| {
-            append_planner_reply_message(turn, step_index, ts_ms, item_status, reply)
+            append_planner_reply_message(
+                turn,
+                step_index,
+                ts_ms,
+                item_status,
+                reply,
+                reply_phase,
+                wave_completed,
+                wave_duration_ms,
+            )
         });
+        if wave_completed {
+            self.current_wave_started_at_ms = None;
+        }
         if let Some(calls) = tool_calls
             && let Some(items) = turn["items"].as_array_mut()
         {
@@ -881,12 +918,16 @@ impl<'a> TranscriptRowParser<'a> {
 }
 
 /// 追加 PLANNER_RESPONSE 文本回复（`agentMessage`），并返回剥离出的原生 `/goal` 终态哨兵供工具批次之后落位。
+#[allow(clippy::too_many_arguments)]
 fn append_planner_reply_message(
     turn: &mut Value,
     step_index: u64,
     ts_ms: u64,
     item_status: &str,
     reply: &str,
+    phase: Option<&'static str>,
+    wave_completed: bool,
+    wave_duration_ms: Option<u64>,
 ) -> Option<&'static str> {
     // 用户要求 Antigravity 助手回复与 Codex/Claude 一致展示真实时间：
     // 仅将原生 PLANNER_RESPONSE.created_at 写入 sentAtMs，绝不写入 startedAtMs/completedAtMs，
@@ -905,6 +946,15 @@ fn append_planner_reply_message(
         });
         if ts_ms > 0 {
             msg["sentAtMs"] = json!(ts_ms);
+        }
+        if let Some(phase_val) = phase {
+            msg["phase"] = json!(phase_val);
+        }
+        if wave_completed {
+            msg["waveCompleted"] = json!(true);
+        }
+        if let Some(dur) = wave_duration_ms {
+            msg["waveDurationMs"] = json!(dur);
         }
         items.push(msg);
     }

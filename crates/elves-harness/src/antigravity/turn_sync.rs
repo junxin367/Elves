@@ -1143,6 +1143,74 @@ pub(super) fn sync_turn_fork_message_ids_from_transcript<
     }
 }
 
+/// 为托管受保护前缀中的历史轮次从本地转录回填响应波次边界（`phase` / `waveCompleted` / `waveDurationMs`）：
+/// 确保升级前已保存在 `harness.db` 中的多波次后台唤醒轮次在读取时自动恢复波次分段，不把前序已完结主回复折入用时分组。
+pub(super) fn sync_turn_wave_boundaries_from_transcript<
+    T: std::borrow::Borrow<Value> + crate::turn_cache::TurnMut,
+>(
+    saved_turns: &mut [T],
+    parsed_turns: &[Value],
+) -> bool {
+    let mut changed = false;
+    for saved_slot in saved_turns.iter_mut() {
+        let native_idx = {
+            let saved = saved_slot.as_value();
+            if is_inherited_turn(saved) {
+                None
+            } else {
+                match_saved_turn_by_content(saved, parsed_turns)
+            }
+        };
+        let Some(native_idx) = native_idx else {
+            continue;
+        };
+        let Some(parsed_items) = parsed_turns[native_idx]["items"].as_array() else {
+            continue;
+        };
+        let parsed_msgs: Vec<&Value> = parsed_items
+            .iter()
+            .filter(|it| it["type"] == "agentMessage")
+            .collect();
+        if parsed_msgs.is_empty() {
+            continue;
+        }
+        let Some(saved_items) = saved_slot.as_value_mut()["items"].as_array_mut() else {
+            continue;
+        };
+        let mut cursor = 0usize;
+        for saved_item in saved_items.iter_mut() {
+            if saved_item["type"] != "agentMessage" {
+                continue;
+            }
+            let Some(saved_text) = saved_item["text"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let found = parsed_msgs[cursor..].iter().position(|cand| {
+                cand["text"]
+                    .as_str()
+                    .map(str::trim)
+                    .is_some_and(|t| t == saved_text)
+            });
+            let Some(rel_idx) = found else {
+                continue;
+            };
+            let src = parsed_msgs[cursor + rel_idx];
+            cursor += rel_idx + 1;
+            for field in ["phase", "waveCompleted", "waveDurationMs"] {
+                if saved_item[field].is_null() && !src[field].is_null() {
+                    saved_item[field] = src[field].clone();
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
 /// 多轮会话原位 `/rewind` 截断末轮后，从剩余有效前缀恢复末步上下文占用与步号水位：
 /// - 保留既有同模型原生 `modelContextWindow` 与来源；
 /// - 若剩余前缀最后一步之后存在自动/手动压缩项（`contextCompaction`），保守返回空值避免展示压缩前旧上下文。
@@ -1544,5 +1612,135 @@ mod tests {
             match_saved_turn_by_content(&managed[1], &parsed.turns),
             Some(1)
         );
+    }
+
+    #[test]
+    fn transcript_parser_and_wave_sync_backfill_multi_wave_boundaries() {
+        let raw = [
+            json!({
+                "step_index": 0,
+                "source": "USER",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-12-24T01:00:00Z",
+                "content": "<USER_REQUEST>\n启动后台验证\n</USER_REQUEST>"
+            }),
+            json!({
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-24T01:00:05Z",
+                "content": "我先触发后台命令。",
+                "tool_calls": [{ "name": "run_command", "args": { "CommandLine": "sleep 10" } }]
+            }),
+            json!({
+                "step_index": 2,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "created_at": "2026-12-24T01:00:06Z",
+                "content": "Tool is running as a background task with task id: local/task-2\nTask Description: sleep 10"
+            }),
+            json!({
+                "step_index": 3,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-24T01:00:30Z",
+                "content": "首波阶段结论已整理。"
+            }),
+            json!({
+                "step_index": 4,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "created_at": "2026-12-24T01:00:40Z",
+                "content": "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-24T01:00:40Z sender=local/task-2 priority=MESSAGE_PRIORITY_HIGH content=Task id \"local/task-2\" finished with result:\nCommand exited with code 0.\n</SYSTEM_MESSAGE>"
+            }),
+            json!({
+                "step_index": 5,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-24T01:00:45Z",
+                "content": "后台已完成，继续汇总。",
+                "tool_calls": [{ "name": "read_file", "args": { "Path": "result.log" } }]
+            }),
+            json!({
+                "step_index": 6,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "2026-12-24T01:00:46Z",
+                "content": "ok"
+            }),
+            json!({
+                "step_index": 7,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-24T01:01:05Z",
+                "content": "次波最终报告。"
+            }),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+
+        let parsed = local_store::parse_transcript_jsonl(&raw, "wave-sess");
+        assert_eq!(parsed.turns.len(), 1);
+        let parsed_msgs: Vec<&Value> = parsed.turns[0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|it| it["type"] == "agentMessage")
+            .collect();
+        assert_eq!(parsed_msgs.len(), 4);
+        assert_eq!(parsed_msgs[0]["phase"], "commentary");
+        assert!(parsed_msgs[0]["waveCompleted"].is_null());
+        assert_eq!(parsed_msgs[1]["phase"], "final_answer");
+        assert_eq!(parsed_msgs[1]["waveCompleted"], true);
+        assert_eq!(parsed_msgs[1]["waveDurationMs"], 30_000);
+        assert_eq!(parsed_msgs[2]["phase"], "commentary");
+        assert_eq!(parsed_msgs[3]["phase"], "final_answer");
+        assert_eq!(parsed_msgs[3]["waveCompleted"], true);
+        assert_eq!(parsed_msgs[3]["waveDurationMs"], 20_000);
+
+        // 模拟升级前已落盘的托管轮次（无 phase / waveCompleted / waveDurationMs）：应回填自愈且二次执行幂等。
+        let t0_ms = chrono::DateTime::parse_from_rfc3339("2026-12-24T01:00:00Z")
+            .unwrap()
+            .timestamp_millis() as u64;
+        let mut legacy_managed = vec![json!({
+            "id": "agy-legacy-turn",
+            "status": "completed",
+            "turnStartedAtMs": t0_ms,
+            "turnCompletedAtMs": t0_ms + 65_000,
+            "items": [
+                { "id": "u1", "type": "userMessage", "sentAtMs": t0_ms, "content": [{ "type": "text", "text": "启动后台验证" }] },
+                { "id": "m1", "type": "agentMessage", "status": "completed", "text": "我先触发后台命令。" },
+                { "id": "m2", "type": "agentMessage", "status": "completed", "text": "首波阶段结论已整理。" },
+                { "id": "m3", "type": "agentMessage", "status": "completed", "text": "后台已完成，继续汇总。" },
+                { "id": "m4", "type": "agentMessage", "status": "completed", "text": "次波最终报告。" }
+            ]
+        })];
+        assert!(sync_turn_wave_boundaries_from_transcript(
+            &mut legacy_managed,
+            &parsed.turns
+        ));
+        let healed = legacy_managed[0]["items"].as_array().unwrap();
+        assert_eq!(healed[1]["phase"], "commentary");
+        assert_eq!(healed[2]["phase"], "final_answer");
+        assert_eq!(healed[2]["waveCompleted"], true);
+        assert_eq!(healed[2]["waveDurationMs"], 30_000);
+        assert_eq!(healed[3]["phase"], "commentary");
+        assert_eq!(healed[4]["phase"], "final_answer");
+        assert_eq!(healed[4]["waveCompleted"], true);
+        assert_eq!(healed[4]["waveDurationMs"], 20_000);
+        assert!(!sync_turn_wave_boundaries_from_transcript(
+            &mut legacy_managed,
+            &parsed.turns
+        ));
     }
 }

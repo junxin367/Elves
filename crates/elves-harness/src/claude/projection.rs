@@ -2038,6 +2038,27 @@ pub(super) fn permission_request(thread: &str, id: &str, request: &Value) -> any
     Ok(req)
 }
 
+/// 区分 Claude 单次 `assistant` 帧中的工具前过渡说明（`commentary`）与无工具自然收尾的波次终态回复（`final_answer` + `waveCompleted`），
+/// 防止 Stop Hook 续跑或同轮事件接续产出第二波回复时将前序已完结主回复折入用时分组。
+fn classify_claude_assistant_text_phase(frame: &Value) -> (Option<&'static str>, Option<usize>) {
+    let blocks = frame["message"]["content"].as_array();
+    let stop_reason = frame["message"]["stop_reason"].as_str();
+    let has_tool_use = stop_reason == Some("tool_use")
+        || blocks.is_some_and(|arr| arr.iter().any(|b| b["type"] == "tool_use"));
+    if has_tool_use {
+        return (Some("commentary"), None);
+    }
+    if matches!(stop_reason, Some("end_turn" | "stop_sequence")) {
+        let last_text_idx = blocks.and_then(|arr| {
+            arr.iter().rposition(|b| {
+                b["type"] == "text" && b["text"].as_str().is_some_and(|s| !s.trim().is_empty())
+            })
+        });
+        return (Some("final_answer"), last_text_idx);
+    }
+    (None, None)
+}
+
 pub(super) fn project_frame(turn: &mut Value, frame: &Value) -> Vec<Value> {
     TurnMut::new(turn).set_metrics_version(4);
     crate::session_metrics::observe_claude(turn, frame);
@@ -2046,6 +2067,7 @@ pub(super) fn project_frame(turn: &mut Value, frame: &Value) -> Vec<Value> {
     }
     let mut changes: Vec<Value> = Vec::new();
     if frame["type"] == "assistant" {
+        let (text_phase, wave_final_idx) = classify_claude_assistant_text_phase(frame);
         let mut plan_calls = Vec::new();
         let Some(items) = turn["items"].as_array_mut() else {
             return changes;
@@ -2113,8 +2135,16 @@ pub(super) fn project_frame(turn: &mut Value, frame: &Value) -> Vec<Value> {
                 },
                 _ => continue,
             };
-            if item["type"] == "agentMessage" && frame["timestampMs"].is_number() {
-                item["sentAtMs"] = frame["timestampMs"].clone();
+            if item["type"] == "agentMessage" {
+                if frame["timestampMs"].is_number() {
+                    item["sentAtMs"] = frame["timestampMs"].clone();
+                }
+                if text_phase == Some("commentary") {
+                    item["phase"] = json!("commentary");
+                } else if text_phase == Some("final_answer") && wave_final_idx == Some(index) {
+                    item["phase"] = json!("final_answer");
+                    item["waveCompleted"] = json!(true);
+                }
             }
             // Claude 只提供同一工具调用和结果的原生记录时间，不当作纯执行时间。
             if block["type"] == "tool_use"

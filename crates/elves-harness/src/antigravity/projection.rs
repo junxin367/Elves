@@ -1110,11 +1110,14 @@ pub(crate) fn apply_session_update(turn: &mut Value, update: &Value, now_ms: u64
                 return effect;
             };
             let end = timeline_end(items);
-            effect
-                .closed_items
-                .extend(close_in_progress_text_items(&mut items[..end]));
             let item_id = format!("agy-tool-{tool_call_id}");
             let existing_idx = items.iter().position(|item| item["id"] == item_id);
+            effect
+                .closed_items
+                .extend(close_in_progress_text_items_with_phase(
+                    &mut items[..end],
+                    existing_idx.is_none().then_some("commentary"),
+                ));
             let existing = existing_idx.and_then(|idx| items.get(idx)).cloned();
             let prev_subagent_id = existing
                 .as_ref()
@@ -1490,13 +1493,91 @@ pub(super) fn try_close_in_progress_text_item(item: &mut Value) -> bool {
 }
 
 pub(crate) fn close_in_progress_text_items(items: &mut [Value]) -> Vec<Value> {
+    close_in_progress_text_items_with_phase(items, None)
+}
+
+fn close_in_progress_text_items_with_phase(
+    items: &mut [Value],
+    agent_phase: Option<&str>,
+) -> Vec<Value> {
     let mut closed = Vec::new();
     for item in items.iter_mut() {
         if try_close_in_progress_text_item(item) {
+            if let Some(phase) = agent_phase
+                && item["type"] == "agentMessage"
+                && item["phase"].is_null()
+            {
+                item["phase"] = json!(phase);
+            }
             closed.push(item.clone());
         }
     }
     closed
+}
+
+/// 用户要求前序波次已完结的主回复不得在后续后台异步唤醒续跑时被降级收进「用时」折叠组：
+/// 当主 `session/prompt` 或被动唤醒波次无错、非中断地自然收尾，且该波次最后一个实质步骤为非空终态 `agentMessage`
+///（其后无未结算工具调用）时，将其封口为 `phase = "final_answer"` 与 `waveCompleted = true`，并记录本波次耗时。
+pub(crate) fn mark_settled_wave_terminal_reply(
+    turn: &mut Value,
+    wave_started_at_ms: Option<u64>,
+    completed_at_ms: Option<u64>,
+) -> Option<Value> {
+    let turn_duration_ms = turn["durationMs"].as_u64();
+    let items = turn["items"].as_array_mut()?;
+    let end = timeline_end(items);
+    let target_idx = (0..end).rev().find(|&idx| {
+        !matches!(
+            items[idx]["type"].as_str(),
+            Some(
+                "goalCompleted"
+                    | "contextCompaction"
+                    | "modelChanged"
+                    | "modelRerouted"
+                    | "backgroundTaskContinuation"
+            )
+        )
+    })?;
+    let has_prior_wave = items[..target_idx]
+        .iter()
+        .any(|it| it["waveCompleted"] == true);
+    let item = &mut items[target_idx];
+    if item["type"] != "agentMessage"
+        || item["status"] != "completed"
+        || item["delivery"] == "async"
+        || item["phase"] == "commentary"
+    {
+        return None;
+    }
+    let text = item["text"].as_str().unwrap_or("");
+    let (cleaned, _) = super::turn_sync::strip_goal_sentinel_markers(text);
+    if cleaned.trim().is_empty() {
+        return None;
+    }
+    let mut changed = false;
+    if item["phase"] != "final_answer" {
+        item["phase"] = json!("final_answer");
+        changed = true;
+    }
+    if item["waveCompleted"] != true {
+        item["waveCompleted"] = json!(true);
+        changed = true;
+    }
+    if item["waveDurationMs"].is_null() {
+        let observed_dur = (!has_prior_wave)
+            .then_some(turn_duration_ms)
+            .flatten()
+            .or_else(|| {
+                let end_ms = completed_at_ms.or_else(|| item["completedAtMs"].as_u64())?;
+                let start_ms = wave_started_at_ms?;
+                (start_ms > 0 && end_ms >= start_ms).then_some(end_ms - start_ms)
+            });
+        if let Some(dur) = observed_dur {
+            item["waveDurationMs"] = json!(dur);
+            changed = true;
+        }
+    }
+    changed.then(|| item.clone())
 }
 
 #[derive(Debug, Clone, PartialEq)]

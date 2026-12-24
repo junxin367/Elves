@@ -256,6 +256,9 @@ impl<'a> ItemRef<'a> {
                         | KEY_SDK_TASK_RESULT
                         | "startedAtMs"
                         | "backgroundEndedAtMs"
+                        | "phase"
+                        | "waveCompleted"
+                        | "waveDurationMs"
                 )
             })
             .map(|(field, value)| (field.as_str(), value))
@@ -1949,6 +1952,9 @@ mod tests {
             "status": "completed",
             KEY_SDK_TASK_RESULT: true,
             "startedAtMs": 100,
+            "phase": "final_answer",
+            "waveCompleted": true,
+            "waveDurationMs": 337_000,
             "text": "hello",
             "output": "ok"
         });

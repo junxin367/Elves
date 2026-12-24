@@ -1366,6 +1366,9 @@ impl Conversation {
                     .or(self.passive_wakeup.turn_id()),
             );
             task_view_changed = task_notices::merge_managed(own_prefix, &turns);
+            if sync_turn_wave_boundaries_from_transcript(own_prefix, &turns) {
+                task_view_changed = true;
+            }
             checkpoints::merge(own_prefix, checkpoints);
         }
 
