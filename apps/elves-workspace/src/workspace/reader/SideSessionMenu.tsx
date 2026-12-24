@@ -695,7 +695,8 @@ export function SideSessionMenu({
               {effectiveSubagentsEnabled ? (
                 <div ref={subagentsContentRef} id={subagentsContentId} hidden={!subagentsExpanded} className="flex flex-col">
                   {activeSubagents.map(agent => {
-                    const st = formatSubagentStatusText(agent, false, currentNowMs, loadedAtMs);
+                    // 用户要求对齐基线（6072e9be6:assets/harness/session-menu.js:491）：会话菜单运行中子智能体仅显示耗时，不加“执行中 · ”前缀；waiting 与 unknown 文案保持不变。
+                    const st = formatSubagentStatusText(agent, false, currentNowMs, loadedAtMs, { includeActivePrefix: false });
                     return (
                       <button
                         key={agent.id}

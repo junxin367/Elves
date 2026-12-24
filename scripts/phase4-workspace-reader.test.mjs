@@ -1155,7 +1155,11 @@ test("测试 13：关联会话菜单快照降级保护、实时耗时与状态�
   // 实时耗时与状态格式化（复用 assets/harness/format.js::formatDurationMs 单一真源，紧凑英文无空格）
   assert.equal(computeLiveElapsedMs({ elapsedMs: 5000 }, 8000, 5000), 8000);
   assert.equal(formatDurationCompact(65000), "1m5s");
+  assert.equal(formatSubagentStatusText({ id: "a", status: "active", elapsedMs: 3000 }, false, 5000, 5000).label, "执行中 · 3s");
+  assert.equal(formatSubagentStatusText({ id: "a", status: "active", elapsedMs: 209000 }, false, 5000, 5000, { includeActivePrefix: false }).label, "3m29s");
   assert.equal(formatSubagentStatusText({ id: "a", status: "waiting", elapsedMs: 3000 }, false, 5000, 5000).label, "等待 · 3s");
+  assert.equal(formatSubagentStatusText({ id: "a", status: "waiting", elapsedMs: 3000 }, false, 5000, 5000, { includeActivePrefix: false }).label, "等待 · 3s");
+  assert.equal(formatSubagentStatusText({ id: "a", status: "unknown" }, false, 5000, 5000, { includeActivePrefix: false }).label, "状态暂不可用");
   assert.equal(formatSubagentStatusText({ id: "b", outcome: "failed" }, true, 5000, 5000).label, "执行失败");
   assert.equal(resolveSideThreadStatusBadge({ threadId: "s1", running: true }).state, "active");
   assert.equal(resolveSideThreadStatusBadge({ threadId: "s2", displayState: "approval" }).label, "待审批");

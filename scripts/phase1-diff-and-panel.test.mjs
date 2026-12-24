@@ -2186,6 +2186,33 @@ test("LP-0768: /api/read/relatedThreads 协议严格校验与菜单刷新失败�
     },
   });
   assert.equal(sideIncompleteMenuView.text.includes("持久侧边列表尚未完整"), false, "会话菜单内不得展示持久侧边尚未完整提示");
+
+  // 4) 对齐基线 6072e9be6 session-menu.js:491：运行中子智能体行仅显示纯耗时，不含“执行中 · ”前缀；等待与状态暂不可用保持原样
+  const subagentTimingView = menuHost.render({
+    open: true,
+    connected: true,
+    canRead: true,
+    hasSelectedThread: true,
+    clock: () => 10_000,
+    snapshot: {
+      threadId: "t-timing",
+      subagents: [
+        { id: "sa-active", name: "Receipt Isolator", status: "active", elapsedMs: 209_000 },
+        { id: "sa-waiting", name: "Waiter", status: "waiting", elapsedMs: 12_000 },
+        { id: "sa-unknown", name: "Unknown Agent", status: "unknown" },
+      ],
+      completedSubagents: [],
+      completedSubagentCount: 0,
+      sideThreads: [],
+      loadedAtMs: 10_000,
+    },
+  });
+  const timeLabels = subagentTimingView.nodes
+    .filter(node => node?.props?.title === "执行时间")
+    .map(node => (Array.isArray(node.props.children) ? node.props.children.join("") : node.props.children));
+  // 无时间戳时 sortSubagentsByRecent 按 id 升序排列：sa-active -> sa-unknown -> sa-waiting
+  assert.deepEqual(timeLabels, ["3m29s", "状态暂不可用", "等待 · 12s"], "会话菜单运行中子智能体须仅显示纯耗时，等待与未知状态保持基线文案");
+  assert.equal(subagentTimingView.text.includes("执行中 · "), false, "会话菜单运行中子智能体不得显示“执行中 · ”前缀");
   ctrl.dispose();
 });
 

@@ -807,6 +807,7 @@ export function formatSubagentStatusText(
   isCompleted: boolean,
   nowMs: number,
   loadedAtMs: number,
+  options?: { readonly includeActivePrefix?: boolean },
 ): { tone: "info" | "success" | "warning" | "danger" | "neutral"; label: string; pulsing: boolean } {
   if (isCompleted) {
     if (item.outcome === "failed") return { tone: "danger", label: "执行失败", pulsing: false };
@@ -819,7 +820,8 @@ export function formatSubagentStatusText(
   const elapsed = computeLiveElapsedMs(item, nowMs, loadedAtMs);
   const dur = formatDurationCompact(elapsed ?? 0);
   if (item.status === "waiting") return { tone: "warning", label: `等待 · ${dur}`, pulsing: true };
-  return { tone: "info", label: `执行中 · ${dur}`, pulsing: true };
+  // 会话菜单基线（6072e9be6:assets/harness/session-menu.js:491）运行中子智能体仅显示纯耗时，子智能体列表页默认保留“执行中 · ”前缀。
+  return { tone: "info", label: options?.includeActivePrefix === false ? dur : `执行中 · ${dur}`, pulsing: true };
 }
 
 const SESSION_STATE_TONE_MAP: Record<
