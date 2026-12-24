@@ -1296,7 +1296,7 @@ function toOptionalIdSet(source: ReadonlySet<string> | readonly string[] | undef
 
 /**
  * 全量基线工作区会话侧栏：
- * - 双视图（项目视图 ↔ 最近视图）：支持优先事项分组头（显示置顶、加入顺序/状态优先、一键清除已读）与悬停/按压延迟下沉保护、日期分组、本地 +40 与服务端分页及项目内单组展开；
+ * - 双视图（项目视图 ↔ 最近视图）：支持优先事项分组头（显示置顶、状态优先/加入顺序、一键清除已读）与悬停/按压延迟下沉保护、日期分组、本地 +40 与服务端分页及项目内单组展开；
  * - 行状态指示：复用 SidebarThreadActionSlot（按 6072e9be6 基线，右侧固定槽位仅显示单一 9 态主状态图标并与「…」互斥，删除锁定态保持行级灰显，低优先级及删除说明经 title 提示）；
  * - 完整交互：桌面右键 + 键盘 + 移动端 550ms 长按菜单、SidebarRenameDialog 重命名与自动命名、OPT-017 对称已读/未读、4000ms 空搜索自动收起。
  */
@@ -1834,7 +1834,7 @@ export function WorkspaceSidebar({
     }
   }, [effectivePrioritySort, effectiveSharedPreferencesReady, sidebarStore]);
 
-  // 优先事项分组头「更多功能」菜单项（置顶开关 + 加入顺序/状态优先互斥单选）
+  // 优先事项分组头「更多功能」菜单项（置顶开关 + 状态优先/加入顺序互斥单选）
   // 按 6072e9be6 恢复（LP-0736 / LP-0741）：旧位置 assets/harness/features/sidebar/list.js:1090-1148,1969-1992；
   // 透传 accessibleLabel 至 PopoverMenuItem.ariaLabel，点击前二次校验在线与共享设置就绪态，
   // 且当外部提供 onPrioritySortChange / onToggleShowPinnedInRecent 时不再提前改写 store 导致 beginPendingPrioritySort 短路丢弃服务端写入。

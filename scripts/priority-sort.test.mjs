@@ -100,9 +100,18 @@ const listMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/s
 const listStateMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/sidebar/list-state.ts");
 const threadCacheMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/session/thread-cache.ts");
 
-test("方案 B 优先事项更多功能菜单结构与互斥单选动作（recentPriorityMenuOptions / createPrioritySortSwitchAction）", () => {
+test("方案 B 优先事项更多功能菜单结构与互斥单选动作（recentPriorityMenuOptions / createPrioritySortSwitchAction）", async () => {
+  const sharedStateMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/settings/shared-state.ts");
+  const sidebarActionsMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/sidebar/actions.ts");
+  const { createSidebarStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/sidebarStore.ts");
+  assert.equal(sharedStateMod.defaultSharedSettings().sidebar.prioritySort, "status", "共享设置默认应为状态优先");
+  assert.equal(sidebarActionsMod.sidebarFilters.prioritySort, "status", "协议侧栏筛选默认应为状态优先");
+  const initialStore = createSidebarStore();
+  assert.equal(initialStore.getState().prioritySort, "status", "sidebarStore 初始排序默认应为状态优先");
+  initialStore.getState().dispose();
+
   let showPinned = false;
-  let sortMode = "default";
+  let sortMode = undefined;
   const sortChanges = [];
   const build = () =>
     listMod.recentPriorityMenuOptions(
@@ -122,29 +131,29 @@ test("方案 B 优先事项更多功能菜单结构与互斥单选动作（recen
     opts.map(o => [o.groupLabel || null, o.value, o.label, o.selected, o.separatorBefore || false]),
     [
       ["分组显示", "pinned", "置顶", false, false],
-      ["排序规则", "prioritySort:default", "加入顺序", true, true],
-      [null, "prioritySort:status", "状态优先", false, false],
+      ["排序规则", "prioritySort:status", "状态优先", true, true],
+      [null, "prioritySort:default", "加入顺序", false, false],
     ],
   );
-  // 重复点击当前已选的「加入顺序」不触发回调
+  // 重复点击当前已选的「状态优先」不触发回调
   opts[1].action();
   assert.deepEqual(sortChanges, []);
-  // 切换到「状态优先」
+  // 切换到「加入顺序」
   opts[2].action();
-  assert.deepEqual(sortChanges, ["status"]);
-  assert.equal(sortMode, "status");
+  assert.deepEqual(sortChanges, ["default"]);
+  assert.equal(sortMode, "default");
   // allowPendingSortSwitch=true 时允许反向切回同值
   const allowPendingAction = listMod.createPrioritySortSwitchAction(
-    "status",
-    "status",
+    "default",
+    "default",
     () => true,
     next => sortChanges.push(`pending:${next}`),
   );
   allowPendingAction();
-  assert.deepEqual(sortChanges, ["status", "pending:status"]);
+  assert.deepEqual(sortChanges, ["default", "pending:default"]);
 
   // 只读/离线禁用带说明
-  const roOpts = listMod.recentPriorityMenuOptions(false, noop, "default", noop, {
+  const roOpts = listMod.recentPriorityMenuOptions(false, noop, "status", noop, {
     disabled: true,
     disabledReason: "只读模式下不可修改",
   });
@@ -152,6 +161,7 @@ test("方案 B 优先事项更多功能菜单结构与互斥单选动作（recen
     roOpts.every(o => o.disabled === true),
     true,
   );
+  assert.match(roOpts[1].accessibleLabel, /只读模式下不可修改/);
   assert.match(roOpts[2].accessibleLabel, /只读模式下不可修改/);
 });
 
@@ -1295,21 +1305,21 @@ test("[LP-0049] 优先事项菜单门控、冷启动保护、焦点保位(侧边
   // 1) 方案 B 优先事项更多功能菜单结构、互斥单选与离线/只读/未就绪禁用原因（搬运 priority-sort.test.mjs:806）
   const activeMenu = shellModel.buildPriorityHeaderMenuItems({
     showPinned: false,
-    prioritySort: "default",
+    prioritySort: "status",
     disabled: false,
   });
   assert.deepEqual(
     activeMenu.map(item => [item.group, item.label, item.role, item.selected]),
     [
       ["分组显示", "置顶", "menuitemcheckbox", false],
-      ["排序规则", "加入顺序", "menuitemradio", true],
-      ["排序规则", "状态优先", "menuitemradio", false],
+      ["排序规则", "状态优先", "menuitemradio", true],
+      ["排序规则", "加入顺序", "menuitemradio", false],
     ],
   );
   assert.equal(shellModel.shouldTriggerPrioritySortSwitch("default", "default", false), false, "重复点击已选排序不得触发回调");
   assert.equal(shellModel.shouldTriggerPrioritySortSwitch("status", "default", false), true);
-  assert.equal(activeMenu[1].icon, "sortOrder");
-  assert.equal(activeMenu[2].icon, "sortStatus");
+  assert.equal(activeMenu[1].icon, "sortStatus");
+  assert.equal(activeMenu[2].icon, "sortOrder");
 
   const roControls = shellModel.resolvePriorityControlsState({
     scope: "dev-1",

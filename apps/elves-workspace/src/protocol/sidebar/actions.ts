@@ -81,7 +81,8 @@ export let sidebarBusy: any = false;
 export function setSidebarBusy(value?: any): any {
   return (sidebarBusy = value);
 }
-export let sidebarFilters: any = { mode: null, chats: null, projects: null, pinned: null, showPinned: false, prioritySort: "default" };
+// 用户要求最近会话“优先事项”默认使用状态优先（status），缺失或非法值均回退为 status。
+export let sidebarFilters: any = { mode: null, chats: null, projects: null, pinned: null, showPinned: false, prioritySort: "status" };
 export let sidebarPreferenceScope: any = null;
 export function setSidebarPreferenceScope(value?: any): any {
   return (sidebarPreferenceScope = value);
@@ -116,11 +117,11 @@ export function restoreSidebarPreferences(): any {
   const scope: any = privateInputScope(session);
   if (scope === sidebarPreferenceScope) return;
   sidebarPreferenceScope = scope;
-  sidebarFilters = { mode: null, chats: null, projects: null, pinned: null, showPinned: false, prioritySort: "default" };
+  sidebarFilters = { mode: null, chats: null, projects: null, pinned: null, showPinned: false, prioritySort: "status" };
   if (!scope) return;
   if (sharedSettingsState.scope === scope && sharedSettingsState.ready) {
     Object.assign(sidebarFilters, sharedSettingsState.settings.sidebar);
-    sidebarFilters.prioritySort = sidebarFilters.prioritySort === "status" ? "status" : "default";
+    sidebarFilters.prioritySort = sidebarFilters.prioritySort === "default" ? "default" : "status";
   }
 }
 const pendingSidebarTargets: any = {
@@ -190,11 +191,11 @@ export function setRecentPrioritySort(value?: any): any {
   if (!["default", "status"].includes(value)) return;
   const scope: any = privateInputScope(session);
   if (!scope || !getSidebar()) return;
-  // 用户要求优先事项“更多功能”菜单中“加入顺序”与“状态优先”互斥且跨端共享；
+  // 用户要求优先事项“更多功能”菜单中“状态优先”（默认）与“加入顺序”互斥且跨端共享；
   // 结合在途目标去重：连点同项不发重复写入，在途反向切回则保留用户最后一次操作并排入串行写队列。
   restoreSidebarPreferences();
   syncPendingSidebarTargets(scope);
-  const effectiveCurrent: any = pendingSidebarTargets.prioritySort ?? (sidebarFilters.prioritySort === "status" ? "status" : "default");
+  const effectiveCurrent: any = pendingSidebarTargets.prioritySort ?? (sidebarFilters.prioritySort === "default" ? "default" : "status");
   if (effectiveCurrent === value) return;
   const epoch: any = pendingSidebarTargets.epoch;
   const token: any = ++pendingSidebarTargets.prioritySortToken;

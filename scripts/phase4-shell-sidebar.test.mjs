@@ -1280,8 +1280,8 @@ test("优先事项并发防闪灰锁（priorityEpoch / priorityRevision）与状
     menuItems.map(m => [m.id, m.selected, m.role]),
     [
       ["show-pinned", true, "menuitemcheckbox"],
-      ["priority-sort-default", false, "menuitemradio"],
       ["priority-sort-status", true, "menuitemradio"],
+      ["priority-sort-default", false, "menuitemradio"],
     ],
   );
   store.getState().dispose();
@@ -2376,14 +2376,14 @@ test("sidebar-search-auto-close Test 8 接线、manual-unread 视图回归与 se
  * ========================================================================== */
 
 test("priority-sort 12 项侧栏视图回归：方案 B 菜单结构、九态分层、搜索保序、冷启动只读与错误容错、悬停/按压防误触与保护期锁定解锁", () => {
-  // 1) 方案 B 优先事项更多功能菜单结构（分组显示置顶 checkbox + 排序规则 加入顺序/状态优先 radio + 无描述文案 + 只读禁用说明）
+  // 1) 方案 B 优先事项更多功能菜单结构（分组显示置顶 checkbox + 排序规则 状态优先/加入顺序 radio + 无描述文案 + 只读禁用说明）
   const writableMenu = buildPriorityHeaderMenuItems({ showPinned: true, prioritySort: "status", disabled: false });
   assert.deepEqual(
     writableMenu.map(item => ({ id: item.id, group: item.group, role: item.role, selected: item.selected, keepOpen: item.keepOpen })),
     [
       { id: "show-pinned", group: "分组显示", role: "menuitemcheckbox", selected: true, keepOpen: true },
-      { id: "priority-sort-default", group: "排序规则", role: "menuitemradio", selected: false, keepOpen: true },
       { id: "priority-sort-status", group: "排序规则", role: "menuitemradio", selected: true, keepOpen: true },
+      { id: "priority-sort-default", group: "排序规则", role: "menuitemradio", selected: false, keepOpen: true },
     ],
   );
   const readonlyMenu = buildPriorityHeaderMenuItems({ showPinned: false, prioritySort: "default", disabled: true, disabledReason: "只读模式下不可修改" });

@@ -1093,7 +1093,8 @@ export function createSidebarStore(options: SidebarStoreClockOptions = {}): Side
     // 对齐后端默认 preferences.pinned = "manual" 与旧基线 list.js:1471，默认保持服务端置顶原序
     pinnedSort: "manual" as SidebarSortOrder,
     showPinned: false,
-    prioritySort: "default" as PrioritySortMode,
+    // 用户要求最近会话“优先事项”默认使用状态优先（status），与服务端 shared_settings.rs 同源。
+    prioritySort: "status" as PrioritySortMode,
     sharedPreferencesReady: false,
     sharedPreferencesEpoch: "",
     sharedPreferencesError: null as string | null,
@@ -1312,7 +1313,7 @@ export function createSidebarStore(options: SidebarStoreClockOptions = {}): Side
         const nextViewMode = sidebar?.mode !== undefined && sidebar.mode !== null ? fromSharedSidebarMode(sidebar.mode, current.viewMode) : current.viewMode;
         const nextShowPinned = typeof sidebar?.showPinned === "boolean" ? sidebar.showPinned : scopeChanged ? false : current.showPinned;
         const nextPrioritySort: PrioritySortMode =
-          sidebar?.prioritySort === "status" ? "status" : sidebar?.prioritySort === "default" ? "default" : scopeChanged ? "default" : current.prioritySort;
+          sidebar?.prioritySort === "status" ? "status" : sidebar?.prioritySort === "default" ? "default" : scopeChanged ? "status" : current.prioritySort;
         const nextInstanceFilter: InstanceFilterValue =
           sessionFilter !== undefined ? normalizeInstanceFilter(sessionFilter, instances) : scopeChanged ? "all" : current.instanceFilter;
 
@@ -1384,7 +1385,7 @@ export function createSidebarStore(options: SidebarStoreClockOptions = {}): Side
       },
 
       setPrioritySort: (sort, opts = {}) => {
-        const normalized: PrioritySortMode = sort === "status" ? "status" : "default";
+        const normalized: PrioritySortMode = sort === "default" ? "default" : "status";
         const current = get();
         if (normalized !== "status" && opts.authoritative !== false) {
           clearDemotionTimers();

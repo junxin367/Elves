@@ -1556,7 +1556,7 @@ export interface PriorityHeaderMenuItemDescriptor {
 /**
  * 构造最近视图「优先事项」分组头右侧「更多功能」菜单项（对齐产品规范方案 B）：
  * - 分组显示：「置顶」独立开关（控制最近视图置顶分区显隐，不改会话真实置顶态）；
- * - 排序规则：「加入顺序」与「状态优先」互斥单选。
+ * - 排序规则：「状态优先」（默认，排首位）与「加入顺序」互斥单选。
  */
 export function buildPriorityHeaderMenuItems(params: {
   readonly showPinned: boolean;
@@ -1566,7 +1566,8 @@ export function buildPriorityHeaderMenuItems(params: {
 }): readonly PriorityHeaderMenuItemDescriptor[] {
   const disabled = params.disabled === true;
   const reason = params.disabledReason?.trim() || "";
-  const currentSort: PrioritySortMode = params.prioritySort === "status" ? "status" : "default";
+  // 用户要求默认使用“状态优先”且在“排序规则”分组排在第一位，缺失或非“default”值均回退为“status”。
+  const currentSort: PrioritySortMode = params.prioritySort === "default" ? "default" : "status";
   const withReason = (label: string) => (disabled && reason ? `${label}：${reason}` : label);
 
   return [
@@ -1582,17 +1583,6 @@ export function buildPriorityHeaderMenuItems(params: {
       disabled,
     },
     {
-      id: "priority-sort-default",
-      group: "排序规则",
-      label: "加入顺序",
-      accessibleLabel: withReason("加入顺序"),
-      icon: "sortOrder",
-      role: "menuitemradio",
-      selected: currentSort === "default",
-      keepOpen: true,
-      disabled,
-    },
-    {
       id: "priority-sort-status",
       group: "排序规则",
       label: "状态优先",
@@ -1600,6 +1590,17 @@ export function buildPriorityHeaderMenuItems(params: {
       icon: "sortStatus",
       role: "menuitemradio",
       selected: currentSort === "status",
+      keepOpen: true,
+      disabled,
+    },
+    {
+      id: "priority-sort-default",
+      group: "排序规则",
+      label: "加入顺序",
+      accessibleLabel: withReason("加入顺序"),
+      icon: "sortOrder",
+      role: "menuitemradio",
+      selected: currentSort === "default",
       keepOpen: true,
       disabled,
     },

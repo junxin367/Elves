@@ -10,7 +10,8 @@ export function defaultSharedSettings() {
     sessionTypes: { codex: true, claude: false, antigravity: false },
     sessionInstances: null as any,
     sessionFilter: "all",
-    sidebar: { mode: null as any, chats: null as any, projects: null as any, pinned: null as any, showPinned: false, prioritySort: "default" },
+    // 用户要求最近会话“优先事项”默认使用状态优先（status），保留加入顺序（default）兼容枚举。
+    sidebar: { mode: null as any, chats: null as any, projects: null as any, pinned: null as any, showPinned: false, prioritySort: "status" },
     newChat: {} as Record<string, any>,
     notifications: { enabled: false, approval: true, question: true, completed: true, failed: false },
     // 用户确认方案 A：命名更新由后台事件边界自动托管，移除消息数/字数双阈值，与服务端 conversation_naming.rs 同步。

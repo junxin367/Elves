@@ -56,8 +56,8 @@ pub(super) fn defaults() -> Value {
         // - sessionSendMode：执行中「发送当前」方式，合法枚举 "queue" | "steer"，默认 "queue"（排队方式；选 steer 时执行中直发原生引导，遇受限态静默自动降级入队）。
         "sendShortcut":"ctrl_enter","sessionSendMode":"queue",
         "sessionTypes":{"codex":true,"claude":false,"antigravity":false},"sessionInstances":null,"sessionFilter":"all",
-        // 用户要求最近会话“优先事项”分组支持跨端共享的排序规则（default=加入顺序，status=状态优先），默认按加入顺序。
-        "sidebar":{"mode":null,"chats":null,"projects":null,"pinned":null,"showPinned":false,"prioritySort":"default"},
+        // 用户要求最近会话“优先事项”分组支持跨端共享的排序规则（status=状态优先，default=加入顺序），默认按状态优先。
+        "sidebar":{"mode":null,"chats":null,"projects":null,"pinned":null,"showPinned":false,"prioritySort":"status"},
         "newChat":{},
         "notifications":{"enabled":false,"approval":true,"question":true,"completed":true,"failed":false},
         "conversationNaming":super::conversation_naming::Settings::default(),
@@ -1316,9 +1316,9 @@ mod shared_settings_development {
         let (directory, auth) = fixture().await;
         let settings = &auth.controller.engines.shared_settings();
 
-        // 1) 默认值为加入顺序（default），且兼容无 prioritySort 的历史存档
+        // 1) 默认值为状态优先（status），且兼容无 prioritySort 的历史存档
         let initial = settings.snapshot().await.unwrap();
-        assert_eq!(initial["settings"]["sidebar"]["prioritySort"], "default");
+        assert_eq!(initial["settings"]["sidebar"]["prioritySort"], "status");
         let legacy_doc = json!({
             "revision": 1,
             "values": {
@@ -1327,40 +1327,40 @@ mod shared_settings_development {
         });
         assert!(validate_storage(&legacy_doc).is_ok());
 
-        // 2) 保存为状态优先（status）并重开校验持久化
+        // 2) 保存为加入顺序（default）并重开校验持久化
         let updated = settings
             .update(
                 &json!({
                     "operation": "save",
                     "expectedRevision": initial["revision"],
                     "base": initial["settings"],
-                    "patch": { "sidebar": { "prioritySort": "status" } }
-                }),
-                &auth,
-            )
-            .await
-            .unwrap();
-        assert_eq!(updated["settings"]["sidebar"]["prioritySort"], "status");
-        let reopened = SharedSettings::new(directory.path())
-            .snapshot()
-            .await
-            .unwrap();
-        assert_eq!(reopened["settings"]["sidebar"]["prioritySort"], "status");
-
-        // 3) 切回加入顺序（default）
-        let back = settings
-            .update(
-                &json!({
-                    "operation": "save",
-                    "expectedRevision": updated["revision"],
-                    "base": updated["settings"],
                     "patch": { "sidebar": { "prioritySort": "default" } }
                 }),
                 &auth,
             )
             .await
             .unwrap();
-        assert_eq!(back["settings"]["sidebar"]["prioritySort"], "default");
+        assert_eq!(updated["settings"]["sidebar"]["prioritySort"], "default");
+        let reopened = SharedSettings::new(directory.path())
+            .snapshot()
+            .await
+            .unwrap();
+        assert_eq!(reopened["settings"]["sidebar"]["prioritySort"], "default");
+
+        // 3) 切回状态优先（status）
+        let back = settings
+            .update(
+                &json!({
+                    "operation": "save",
+                    "expectedRevision": updated["revision"],
+                    "base": updated["settings"],
+                    "patch": { "sidebar": { "prioritySort": "status" } }
+                }),
+                &auth,
+            )
+            .await
+            .unwrap();
+        assert_eq!(back["settings"]["sidebar"]["prioritySort"], "status");
 
         // 4) 非法取值必须被拒绝且不推进 revision
         for bad in [
