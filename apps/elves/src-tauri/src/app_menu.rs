@@ -4,7 +4,7 @@
 //! - 对齐根目录 `DESIGN.md`（第 1、13、14、42.2、54.1、58、61 条）与 `product-behavior.md#统一菜单组件`；
 //! - 颜色实时跟随 `app_bar` 的 `TitlebarTheme`（浅色/深色/自定义主题无缝融合，消除深色模式下系统白菜单割裂）；
 //! - 菜单容器 4px 内边距、Win11 原生 DWM 圆角与边框阴影；所有普通菜单项统一 32px 等高、8px 圆角悬停、1em 线性图标；
-//! - 支持可选顶部非歧义只读状态条；「帮助」菜单开启 AI 远程调试时不再插入状态条（由 36px 顶栏右侧状态区直接展示并支持点击复制/查看原因），主列表恒定为 4 项（含「检查更新」）；
+//! - 支持可选顶部非歧义只读状态条；「帮助」菜单开启 AI 远程调试时不再插入状态条（由 36px 顶栏右侧状态区直接展示并支持点击复制/查看原因），主列表恒定为 5 项（含「检查更新」「项目地址」）；
 //! - 「文件」与「帮助」共用同一套弹出菜单，不嵌套阻塞消息循环，支持键盘方向键 / Home / End / Enter / Esc 导航。
 
 use std::cell::Cell;
@@ -56,6 +56,7 @@ pub enum MenuIcon {
     AiDebug,
     Power,
     Update,
+    ExternalLink,
     Info,
 }
 
@@ -799,6 +800,26 @@ unsafe fn draw_icon(
                 line(0.50, 0.27, 0.50, 0.72);
                 line(0.30, 0.53, 0.50, 0.73);
                 line(0.70, 0.53, 0.50, 0.73);
+            }
+            MenuIcon::ExternalLink => {
+                // 缺口方框 + 右上外链箭头，表示通过默认浏览器打开外部项目地址。
+                let box_pts = [
+                    pt(0.44, 0.26),
+                    pt(0.12, 0.26),
+                    pt(0.12, 0.88),
+                    pt(0.74, 0.88),
+                    pt(0.74, 0.56),
+                ];
+                MoveToEx(hdc, box_pts[0].0, box_pts[0].1, null_mut());
+                for &(x, y) in &box_pts[1..] {
+                    LineTo(hdc, x, y);
+                }
+                line(0.42, 0.58, 0.88, 0.12);
+                let head_pts = [pt(0.58, 0.12), pt(0.88, 0.12), pt(0.88, 0.42)];
+                MoveToEx(hdc, head_pts[0].0, head_pts[0].1, null_mut());
+                for &(x, y) in &head_pts[1..] {
+                    LineTo(hdc, x, y);
+                }
             }
             MenuIcon::Info => {
                 // 外圆 + 顶部圆点 + 下方竖干

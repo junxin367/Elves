@@ -1,7 +1,7 @@
 /* 用户选定方案 C（双栏工作台极简风，对应 desktop.rs 512×288 逻辑尺寸）：
  * - 复刻 Elves 工作区「左 152px --side 品牌栏 + 1px 分隔线 + 右 --bg 无嵌套扁平区」空间语言；
  * - 跟随主窗口深浅主题（data-theme=dark|light，缺省回退 prefers-color-scheme）；
- * - 底部「项目主页」与「确认」严格 36px 等高、8px 圆角、13px 字号、8%/12% 状态层与 1px 内描边焦点（遵循 DESIGN.md）；
+ * - 底部「项目地址」与「确认」严格 36px 等高、8px 圆角、13px 字号、8%/12% 状态层与 1px 内描边焦点（遵循 DESIGN.md）；
  * - 不提供版本复制功能，仅展示程序版本与资源版本。 */
 :root {
   color-scheme: light dark;

@@ -558,6 +558,8 @@ test("关于弹窗方案 C：512×288 双栏布局、深浅主题热同步、无
   assert.match(html, /class="about-rail"/);
   assert.match(html, /class="about-metrics"/);
   assert.match(html, /id="about-homepage"/);
+  assert.match(html, /<span>项目地址<\/span>/);
+  assert.doesNotMatch(html, /项目主页/);
   assert.match(html, /id="about-confirm"/);
   const htmlBody = html.replace(/<!--[\s\S]*?-->/g, "");
   assert.doesNotMatch(htmlBody, /复制|copy/i, "用户明确要求关于弹窗不提供复制功能");
@@ -662,7 +664,9 @@ test("系统托盘移除最小化/最大化/刷新三项，顶栏帮助菜单补
 
   const helpFn = desktop.slice(desktop.indexOf("fn build_help_menu_spec("), desktop.indexOf("pub(crate) fn popup_app_menu("));
   assert.match(helpFn, /id: "help_check_update"\.into\(\)[\s\S]*?icon: MenuIcon::Update[\s\S]*?label: "检查更新"\.into\(\)/);
+  assert.match(helpFn, /id: "help_project"\.into\(\)[\s\S]*?icon: MenuIcon::ExternalLink[\s\S]*?label: "项目地址"\.into\(\)[\s\S]*?id: "help_about"\.into\(\)/);
   const dispatchFn = desktop.slice(desktop.indexOf("pub(crate) fn dispatch_app_menu_action("), desktop.indexOf("fn manager_executable_beside("));
   assert.match(dispatchFn, /"help_check_update"\s*\|\s*"check_update"\s*=>/);
+  assert.match(dispatchFn, /"help_project"\s*=>\s*open_external\(Url::parse\(crate::updates::PROJECT_URL\)\.unwrap\(\)\)/);
   assert.doesNotMatch(dispatchFn, /"hide"\s*=>|"maximize"\s*=>|"refresh"\s*=>/);
 });

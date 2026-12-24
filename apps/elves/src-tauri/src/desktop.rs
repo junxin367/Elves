@@ -1441,9 +1441,10 @@ fn build_file_menu_spec(ready: bool) -> crate::app_menu::PopupMenuSpec {
 }
 
 /// 构造用户确认的「帮助」菜单结构：
-/// - 去除与 DevTools / 关于页重复的「Harness 诊断快照」「打开项目地址」（保留控制台诊断桥接与关于页项目主页链接）；
+/// - 去除与 DevTools 重复的「Harness 诊断快照」（保留控制台诊断桥接）；
 /// - 用户要求（2026-12-08）在「帮助」菜单补充手动「检查更新」入口，与系统托盘入口共用同一检查逻辑；
-/// - 主列表恒定为 4 项等高 32px 条目（打开 DevTools、开启/关闭 AI 远程调试、分隔线、检查更新、关于 Elves）；
+/// - 用户要求（2026-12-24）在「关于 Elves」上方增加「项目地址」入口，调用默认浏览器打开项目仓库；
+/// - 主列表恒定为 5 项等高 32px 条目（打开 DevTools、开启/关闭 AI 远程调试、分隔线、检查更新、项目地址、关于 Elves）；
 /// - 用户要求（2026-12-02）：开启 AI 远程调试后不在帮助菜单中追加顶部状态条或额外菜单项，
 ///   由 36px 顶栏「帮助」右侧状态区直接展示并支持点击即复制（失败态点击查看原因），同时开启就绪后自动复制。
 fn build_help_menu_spec(
@@ -1498,6 +1499,14 @@ fn build_help_menu_spec(
                 tail: elves_core::paths::is_debug_edition().then(|| "Debug 禁用".into()),
                 tail_monospace: false,
                 enabled: !exiting && !elves_core::paths::is_debug_edition(),
+            },
+            MenuEntry::Item {
+                id: "help_project".into(),
+                icon: MenuIcon::ExternalLink,
+                label: "项目地址".into(),
+                tail: None,
+                tail_monospace: false,
+                enabled: true,
             },
             MenuEntry::Item {
                 id: "help_about".into(),
@@ -2591,6 +2600,7 @@ pub(crate) fn dispatch_app_menu_action(app: &tauri::AppHandle, action_id: &str) 
                 report_native_error(&window, &detail);
             }
         }
+        "help_project" => open_external(Url::parse(crate::updates::PROJECT_URL).unwrap()),
         "help_about" => {
             if let Err(error) = open_about(app)
                 && let Some(window) = app.get_window(WINDOW_LABEL)
@@ -3686,8 +3696,8 @@ mod tests {
     }
 
     #[test]
-    fn help_menu_spec_keeps_four_items_without_status_strip_in_all_states() {
-        use crate::app_menu::MenuEntry;
+    fn help_menu_spec_keeps_five_items_without_status_strip_in_all_states() {
+        use crate::app_menu::{MenuEntry, MenuIcon};
 
         let item_ids = |spec: &crate::app_menu::PopupMenuSpec| -> Vec<String> {
             spec.entries
@@ -3707,6 +3717,7 @@ mod tests {
                 "help_devtools",
                 "help_enable_ai_devtools",
                 "help_check_update",
+                "help_project",
                 "help_about",
             ]
         );
@@ -3719,6 +3730,7 @@ mod tests {
                 "help_devtools",
                 "help_disable_ai_devtools",
                 "help_check_update",
+                "help_project",
                 "help_about",
             ]
         );
@@ -3737,6 +3749,7 @@ mod tests {
                 "help_devtools",
                 "help_disable_ai_devtools",
                 "help_check_update",
+                "help_project",
                 "help_about",
             ]
         );
@@ -3760,6 +3773,17 @@ mod tests {
                 && label == "检查更新"
                 && *enabled == !elves_core::paths::is_debug_edition()
         ));
+        assert!(matches!(
+            &ready.entries[4],
+            MenuEntry::Item {
+                id,
+                icon: MenuIcon::ExternalLink,
+                label,
+                tail: None,
+                enabled: true,
+                ..
+            } if id == "help_project" && label == "项目地址"
+        ));
 
         let failed = build_help_menu_spec(
             &DevtoolsDebugState::Failed {
@@ -3775,11 +3799,12 @@ mod tests {
                 "help_devtools",
                 "help_disable_ai_devtools",
                 "help_check_update",
+                "help_project",
                 "help_about",
             ]
         );
 
-        // 退出中禁用检查更新与 AI 调试切换，防止退出过程中触发新任务。
+        // 退出中禁用检查更新与 AI 调试切换，防止退出过程中触发新任务；项目地址仍可打开。
         let exiting = build_help_menu_spec(&DevtoolsDebugState::Disabled, true);
         assert!(matches!(
             &exiting.entries[3],
@@ -3788,6 +3813,14 @@ mod tests {
                 enabled: false,
                 ..
             } if id == "help_check_update"
+        ));
+        assert!(matches!(
+            &exiting.entries[4],
+            MenuEntry::Item {
+                id,
+                enabled: true,
+                ..
+            } if id == "help_project"
         ));
     }
 
