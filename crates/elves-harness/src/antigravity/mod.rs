@@ -232,6 +232,11 @@ impl ActiveRuntime {
         }
     }
 
+    /// 刷新本会话级最近活动时间（供 `warmSession` 续期保活，避免用户持续打字期间刚满空闲阈值被分离）。
+    pub(super) fn touch_activity(&self) {
+        self.last_activity_ms.store(now_ms(), Ordering::Relaxed);
+    }
+
     pub(super) async fn has_in_flight_requests(&self) -> bool {
         self.client
             .session_has_in_flight(&self.native_session_id)

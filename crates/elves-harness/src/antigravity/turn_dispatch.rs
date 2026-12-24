@@ -77,25 +77,11 @@ impl Antigravity {
         };
         let now = now_ms();
         let inst_id = config.instance_id();
-        let mut effective_payload = payload.clone();
-        if effective_payload["permissionMode"]
-            .as_str()
-            .is_none_or(|s| s.trim().is_empty())
-            && let Ok(default_mode) = crate::instance_settings::antigravity_default_permission_mode(
-                &self.directory,
-                &inst_id,
-            )
-            && !default_mode.is_empty()
-            && default_mode != "default"
-        {
-            effective_payload["permissionMode"] = json!(default_mode);
-        }
-        let temp_conv = Self::build_pending_create_conversation(
+        let (effective_payload, temp_conv) = self.prepare_pending_create_conversation(
             &config,
             &resolved_cwd,
             &linux_cwd,
             payload,
-            &effective_payload,
             now,
         );
 
@@ -231,7 +217,50 @@ impl Antigravity {
         Ok(started)
     }
 
-    fn build_pending_create_conversation(
+    /// 解析新建 Antigravity 会话的有效权限模式（供 `create_in` 与 `warm_target_in` 共用，确保 `HostKey` 字节级一致）。
+    pub(super) fn resolve_create_permission_mode(
+        &self,
+        inst_id: &str,
+        payload: &Value,
+    ) -> Option<String> {
+        if let Some(mode) = payload["permissionMode"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(mode.to_owned());
+        }
+        crate::instance_settings::antigravity_default_permission_mode(&self.directory, inst_id)
+            .ok()
+            .filter(|mode| !mode.is_empty() && mode != "default")
+    }
+
+    /// 合并权限模式解析与待创建占位会话构造（供 `create_in` 与 `warm_target_in` 共用）。
+    pub(super) fn prepare_pending_create_conversation(
+        &self,
+        config: &EnvConfig,
+        resolved_cwd: &str,
+        linux_cwd: &str,
+        payload: &Value,
+        now: u64,
+    ) -> (Value, Conversation) {
+        let inst_id = config.instance_id();
+        let mut effective_payload = payload.clone();
+        if let Some(mode) = self.resolve_create_permission_mode(&inst_id, payload) {
+            effective_payload["permissionMode"] = json!(mode);
+        }
+        let temp_conv = Self::build_pending_create_conversation(
+            config,
+            resolved_cwd,
+            linux_cwd,
+            payload,
+            &effective_payload,
+            now,
+        );
+        (effective_payload, temp_conv)
+    }
+
+    pub(super) fn build_pending_create_conversation(
         config: &EnvConfig,
         resolved_cwd: &str,
         linux_cwd: &str,

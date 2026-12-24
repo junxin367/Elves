@@ -809,6 +809,9 @@ impl CodexHarness {
             }
             return self.preference(raw_action, &payload, authorization).await;
         }
+        if action_kind == Some(CommandAction::WarmSession) {
+            return self.warm_session_connection(&payload, authorization).await;
+        }
         if action_kind == Some(CommandAction::Create) {
             return self.create(&payload, authorization).await;
         }
@@ -929,10 +932,12 @@ impl CodexHarness {
                 self.steer_queued_command(&id, &identity["thread"], &payload, authorization)
                     .await
             }
+            CommandAction::WarmSession => {
+                self.warm_session_connection(&payload, authorization).await
+            }
             // 前置已短路或 Codex 主会话不支持的动作显式列明。
             CommandAction::Create
             | CommandAction::DeleteThread
-            | CommandAction::WarmSession
             | CommandAction::CreateSideThread
             | CommandAction::CloseSideThread
             | CommandAction::PersistSideThread

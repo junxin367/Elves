@@ -116,21 +116,24 @@ where
     unreachable!("max_attempts.max(1) guarantees at least one iteration")
 }
 
+/// 共享 `agy acp` 宿主启动分组规格及附带运行环境物料。
+pub(super) struct HostLaunchSpec {
+    pub(super) key: acp_pool::HostKey,
+    pub(super) gemini_root: Option<PathBuf>,
+    pub(super) app_data_dir: Option<&'static str>,
+    pub(super) account: Option<quota_identity::Identity>,
+    pub(super) dangerously_skip_permissions: bool,
+    pub(super) auto_compact_override: Option<String>,
+    pub(super) effective_cwd: String,
+}
+
 impl Antigravity {
     /// 解析共享宿主分组键及附带运行环境物料（`HostKey`、本地 `.gemini` 根与额度账号身份）。
     pub(super) async fn resolve_host_launch_spec(
         &self,
         c: &Conversation,
         create_new: bool,
-    ) -> anyhow::Result<(
-        acp_pool::HostKey,
-        Option<PathBuf>,
-        Option<&'static str>,
-        Option<quota_identity::Identity>,
-        bool,
-        Option<String>,
-        String,
-    )> {
+    ) -> anyhow::Result<HostLaunchSpec> {
         let effective_cwd = c.effective_cwd().to_owned();
         let _stage = crate::send_timing::stage("agyResolveEnvMs");
         let gemini_root = self.resolve_gemini_root(&c.config).await;
@@ -159,7 +162,7 @@ impl Antigravity {
             app_data_dir,
             auto_compact_override.clone(),
         );
-        Ok((
+        Ok(HostLaunchSpec {
             key,
             gemini_root,
             app_data_dir,
@@ -167,7 +170,7 @@ impl Antigravity {
             dangerously_skip_permissions,
             auto_compact_override,
             effective_cwd,
-        ))
+        })
     }
 
     /// 启动并完成 `initialize + authenticate` 的多路复用共享 `agy acp` 宿主物料（未绑定具体会话、未触碰 `.db` 锁）。
@@ -346,64 +349,51 @@ impl Antigravity {
         c: &Conversation,
         create_new: bool,
     ) -> anyhow::Result<PrewarmedAcpClient> {
-        let (
-            key,
-            gemini_root,
-            app_data_dir,
-            account,
-            dangerously_skip_permissions,
-            auto_compact_override,
-            effective_cwd,
-        ) = self.resolve_host_launch_spec(c, create_new).await?;
-        self.reconcile_local_junction_skills_before_host_prepare(&c.config, gemini_root.as_deref())
-            .await;
-        self.reconcile_managed_hooks_before_host_prepare(&c.config, gemini_root.as_deref())
+        let spec = self.resolve_host_launch_spec(c, create_new).await?;
+        self.reconcile_local_junction_skills_before_host_prepare(
+            &c.config,
+            spec.gemini_root.as_deref(),
+        )
+        .await;
+        self.reconcile_managed_hooks_before_host_prepare(&c.config, spec.gemini_root.as_deref())
             .await;
         let bundle = self
             .spawn_ready_host_bundle(
                 c,
-                key,
-                gemini_root,
-                app_data_dir,
-                account,
-                dangerously_skip_permissions,
-                auto_compact_override,
+                spec.key,
+                spec.gemini_root,
+                spec.app_data_dir,
+                spec.account,
+                spec.dangerously_skip_permissions,
+                spec.auto_compact_override,
             )
             .await?;
         Ok(PrewarmedAcpClient {
             bundle,
-            effective_cwd,
+            effective_cwd: spec.effective_cwd,
         })
     }
 
-    /// 从共享 `AcpPool` 获取或冷启动匹配的宿主并预占槽位，返回 `(reservation, effective_cwd, cold_start)`。
-    /// 通过强类型 `HostAcquireIntent` 在编译期约束 `create_new`、`exclude_native_dirty` 与 `avoid_attached_native` 的唯一合法组合。
-    pub(super) async fn acquire_shared_host(
-        self: &Arc<Self>,
+    /// 统一准备共享宿主分组键、前置幂等对账（本机 NTFS Junction 与受管 Hooks）与 Skills/MCP 指纹，
+    /// 若池中旧 `Active` 宿主指纹已过旧则温和标为 `Draining`。供 `acquire_shared_host` 与 `warm_host_for_conversation` 共用。
+    async fn prepare_host_key_and_fingerprint(
+        &self,
         c: &Conversation,
-        intent: HostAcquireIntent<'_>,
-        prewarmed: Option<PrewarmedAcpClient>,
-    ) -> anyhow::Result<(acp_pool::HostSlotReservation, String, bool)> {
-        let (
-            key,
-            gemini_root,
-            app_data_dir,
-            account,
-            dangerously_skip_permissions,
-            auto_compact_override,
-            effective_cwd,
-        ) = self
-            .resolve_host_launch_spec(c, intent.create_new())
-            .await?;
+        create_new: bool,
+    ) -> anyhow::Result<(HostLaunchSpec, String)> {
+        let spec = self.resolve_host_launch_spec(c, create_new).await?;
         // OPT-015：在指纹计算与复用/冷启动前先完成本机外部 NTFS Junction 幂等对账，
         // 若 `skills.json` 发生增量更新，紧随的指纹比对会自然感知并温和 Draining 旧宿主换代。
-        self.reconcile_local_junction_skills_before_host_prepare(&c.config, gemini_root.as_deref())
-            .await;
-        self.reconcile_managed_hooks_before_host_prepare(&c.config, gemini_root.as_deref())
+        self.reconcile_local_junction_skills_before_host_prepare(
+            &c.config,
+            spec.gemini_root.as_deref(),
+        )
+        .await;
+        self.reconcile_managed_hooks_before_host_prepare(&c.config, spec.gemini_root.as_deref())
             .await;
         // 用户要求（2026-12-08，方案 A）：每次获取宿主前做毫秒级只读元数据指纹比对，
         // 若磁盘上 Skills 或 MCP 配置已变动，先温和 Draining 旧宿主（不打断运行中父会话）再按需拉起最新宿主。
-        let skills_mcp_fingerprint = if let Some(root) = gemini_root.clone() {
+        let skills_mcp_fingerprint = if let Some(root) = spec.gemini_root.clone() {
             let trimmed_cwd = c.cwd.trim();
             let ws = (!trimmed_cwd.is_empty()).then(|| PathBuf::from(trimmed_cwd));
             tokio::task::spawn_blocking(move || {
@@ -416,40 +406,199 @@ impl Antigravity {
         };
         if !skills_mcp_fingerprint.is_empty() {
             self.acp_pool.drain_stale_fingerprint_hosts(
-                &key,
+                &spec.key,
                 &skills_mcp_fingerprint,
                 "skills_or_mcp_changed",
             );
         }
+        Ok((spec, skills_mcp_fingerprint))
+    }
+
+    /// 构造与给定分组物料绑定的共享宿主冷启动任务（供 `acquire_shared_host` 与 `warm_host_for_conversation` 共用）。
+    fn spawn_host_bundle_task(
+        self: &Arc<Self>,
+        c: &Conversation,
+        spec: &HostLaunchSpec,
+        check_accepting: bool,
+    ) -> impl std::future::Future<Output = anyhow::Result<acp_pool::ReadyHostBundle>> + use<> {
+        let service = self.clone();
+        let conv = c.clone();
+        let k = spec.key.clone();
+        let gr = spec.gemini_root.clone();
+        let app_data_dir = spec.app_data_dir;
+        let acc = spec.account.clone();
+        let dangerously_skip_permissions = spec.dangerously_skip_permissions;
+        let ov = spec.auto_compact_override.clone();
+        async move {
+            if check_accepting {
+                anyhow::ensure!(service.is_accepting(), "服务正在关闭，跳过宿主预热");
+            }
+            let bundle = service
+                .spawn_ready_host_bundle(
+                    &conv,
+                    k,
+                    gr,
+                    app_data_dir,
+                    acc,
+                    dangerously_skip_permissions,
+                    ov,
+                )
+                .await?;
+            if check_accepting && !service.is_accepting() {
+                bundle.client.close().await;
+                anyhow::bail!("服务正在关闭，回收刚预热的宿主");
+            }
+            Ok(bundle)
+        }
+    }
+
+    /// 按会话/目标规格在共享 `AcpPool` 中预热匹配的 `agy acp` 宿主（不绑定会话、不触碰 `.db` 锁）。
+    /// 任一启动或握手失败均返回 `WarmOutcome::skipped(Unavailable)`，绝不向前端抛错或阻断后续正式发送。
+    async fn warm_host_for_conversation(
+        self: &Arc<Self>,
+        c: &Conversation,
+        create_new: bool,
+    ) -> crate::session_warm::WarmOutcome {
+        use crate::session_warm::{WarmOutcome, WarmSkipReason};
+
+        let Ok((spec, skills_mcp_fingerprint)) =
+            self.prepare_host_key_and_fingerprint(c, create_new).await
+        else {
+            return WarmOutcome::skipped(WarmSkipReason::Unavailable);
+        };
+        if spec.effective_cwd.trim().is_empty()
+            || (c.config.is_local() && !Path::new(c.cwd.trim()).is_dir())
+        {
+            return WarmOutcome::skipped(WarmSkipReason::MissingProject);
+        }
+        let warm_result = self
+            .acp_pool
+            .warm_host_if_absent(spec.key.clone(), &skills_mcp_fingerprint, || {
+                self.spawn_host_bundle_task(c, &spec, true)
+            })
+            .await;
+        match warm_result {
+            Ok(acp_pool::WarmHostResult::Warmed) => WarmOutcome::warmed(),
+            Ok(acp_pool::WarmHostResult::AlreadyWarm) => WarmOutcome::already_warm(),
+            Err(_) => WarmOutcome::skipped(WarmSkipReason::Unavailable),
+        }
+    }
+
+    /// 跨后端统一预热（已有 Antigravity 会话）：不持有 `thread_lock`，不绑定具体会话也不触碰 `.db` 锁，
+    /// 复用与 Claude 一致的空闲、非只读、外部占用静默跳过契约，并按 `HostKey` 预热共享 `AcpHost`。
+    pub(super) async fn warm_session_for_thread(
+        self: &Arc<Self>,
+        id: &str,
+        authorization: &HarnessAuthorization,
+    ) -> anyhow::Result<Value> {
+        use crate::session_warm::{WarmOutcome, WarmSkipReason};
+
+        authorization.check().await?;
+        let c = self.conversation(id).await?;
+        let inst_id = c.config.instance_id();
+        let respond = |outcome: WarmOutcome| outcome.into_json(Some(id), Some(&inst_id));
+        if c.deleted
+            || c.active()
+            || c.compacting()
+            || self.deletions.barrier(&inst_id, &c.native_id).is_err()
+            || c.side.as_ref().and_then(|s| s.readonly_reason()).is_some()
+        {
+            return Ok(respond(WarmOutcome::skipped(WarmSkipReason::NotIdle)));
+        }
+        let want_skip = c.permission_mode.as_deref() == Some("bypassPermissions");
+        if let Some(existing) = self.runtimes.lock().await.get(id).cloned()
+            && existing.client.is_live()
+            && existing.client.is_healthy_for_pool()
+            && existing.dangerously_skip_permissions == want_skip
+            && existing
+                .host
+                .as_ref()
+                .is_none_or(|h| h.state() == acp_pool::HostState::Active)
+        {
+            existing.touch_activity();
+            return Ok(respond(WarmOutcome::already_warm()));
+        }
+        if !c.native_id.is_empty()
+            && let Err(err) = self.ensure_not_externally_occupied(&c).await
+        {
+            let is_conflict = err
+                .downcast_ref::<ApiError>()
+                .is_some_and(|api| api.status_code() == 409);
+            let reason = if is_conflict {
+                WarmSkipReason::HeldElsewhere
+            } else {
+                WarmSkipReason::Unavailable
+            };
+            return Ok(respond(WarmOutcome::skipped(reason)));
+        }
+        let outcome = self
+            .warm_host_for_conversation(&c, c.native_id.is_empty())
+            .await;
+        Ok(respond(outcome))
+    }
+
+    /// 跨后端统一预热（新建 / 待切换目标 Antigravity 宿主）：要求已选定本机项目目录（无项目新建会在创建时
+    /// 分配随机临时目录无法对齐 `HostKey`，静默跳过），与 `create_in` 共用权限解析与共享宿主池。
+    pub(crate) async fn warm_target_in(
+        self: &Arc<Self>,
+        config: EnvConfig,
+        cwd: &str,
+        payload: &Value,
+        authorization: &HarnessAuthorization,
+    ) -> anyhow::Result<Value> {
+        use crate::session_warm::{WarmOutcome, WarmSkipReason};
+
+        let _lifecycle = self.lifecycle_gate.read().await;
+        anyhow::ensure!(
+            self.is_accepting(),
+            "远程服务正在关闭，Antigravity 操作尚未派发"
+        );
+        if self.storage_failed.load(Ordering::Acquire) {
+            return Err(error(
+                503,
+                "Antigravity 业务数据保存失败，已暂停新操作；请检查磁盘后退出并重新启动 Elves",
+            ));
+        }
+        authorization.check().await?;
+        let inst_id = config.instance_id();
+        let respond = |outcome: WarmOutcome| outcome.into_json(None, Some(&inst_id));
+        if cwd.trim().is_empty() || (config.is_local() && !Path::new(cwd).is_dir()) {
+            return Ok(respond(WarmOutcome::skipped(
+                WarmSkipReason::MissingProject,
+            )));
+        }
+        if crate::instances::validate_instance_env_config(&config).is_err() {
+            return Ok(respond(WarmOutcome::skipped(WarmSkipReason::Unavailable)));
+        }
+        let Ok(linux_cwd) = Self::linux_cwd(&config, cwd).await else {
+            return Ok(respond(WarmOutcome::skipped(WarmSkipReason::Unavailable)));
+        };
+        let (_, temp_conv) =
+            self.prepare_pending_create_conversation(&config, cwd, &linux_cwd, payload, now_ms());
+        let outcome = self.warm_host_for_conversation(&temp_conv, true).await;
+        Ok(respond(outcome))
+    }
+
+    /// 从共享 `AcpPool` 获取或冷启动匹配的宿主并预占槽位，返回 `(reservation, effective_cwd, cold_start)`。
+    /// 通过强类型 `HostAcquireIntent` 在编译期约束 `create_new`、`exclude_native_dirty` 与 `avoid_attached_native` 的唯一合法组合。
+    pub(super) async fn acquire_shared_host(
+        self: &Arc<Self>,
+        c: &Conversation,
+        intent: HostAcquireIntent<'_>,
+        prewarmed: Option<PrewarmedAcpClient>,
+    ) -> anyhow::Result<(acp_pool::HostSlotReservation, String, bool)> {
+        let (spec, skills_mcp_fingerprint) = self
+            .prepare_host_key_and_fingerprint(c, intent.create_new())
+            .await?;
         let prewarmed_bundle = prewarmed.map(|p| p.bundle);
         let (reservation, cold_start) = self
             .acp_pool
             .acquire_or_spawn_for_session(
-                key.clone(),
+                spec.key.clone(),
                 intent.exclude_native_dirty(),
                 intent.avoid_attached_native(),
                 prewarmed_bundle,
-                || {
-                    let service = self.clone();
-                    let conv = c.clone();
-                    let k = key.clone();
-                    let gr = gemini_root.clone();
-                    let acc = account.clone();
-                    let ov = auto_compact_override.clone();
-                    async move {
-                        service
-                            .spawn_ready_host_bundle(
-                                &conv,
-                                k,
-                                gr,
-                                app_data_dir,
-                                acc,
-                                dangerously_skip_permissions,
-                                ov,
-                            )
-                            .await
-                    }
-                },
+                || self.spawn_host_bundle_task(c, &spec, false),
             )
             .await?;
         if !skills_mcp_fingerprint.is_empty() {
@@ -457,7 +606,7 @@ impl Antigravity {
                 .host()
                 .init_skills_mcp_fingerprint_if_unset(skills_mcp_fingerprint);
         }
-        Ok((reservation, effective_cwd, cold_start))
+        Ok((reservation, spec.effective_cwd, cold_start))
     }
 
     /// 在已预占槽位的共享 `AcpHost` 上绑定会话（`session/new` / `session/resume` / `session/load`），

@@ -132,6 +132,11 @@ impl Antigravity {
         if action == Some(CommandAction::CreateSideThread) {
             return self.create_side_thread(id, payload, authorization).await;
         }
+        // 跨后端统一会话预热：在获取会话写锁之前执行，只预热共享 `AcpHost`（经 `AcpPool::starting` singleflight 去重），
+        // 绝不阻塞同会话的发送/改名/删会话等写操作，且外部占用探测异常时静默跳过不抛错。
+        if action == Some(CommandAction::WarmSession) {
+            return self.warm_session_for_thread(id, authorization).await;
+        }
 
         let lock = self.lock(id).await;
         let thread_guard = {
@@ -221,7 +226,8 @@ impl Antigravity {
                     .await
             }
             CommandAction::WarmSession => {
-                Ok(json!({ "ok": true, "threadId": ctx.id, "warm": false }))
+                self.warm_session_for_thread(ctx.id, ctx.authorization)
+                    .await
             }
             CommandAction::Compact => self.cmd_compact(&ctx).await,
             // 前置已短路或 Antigravity 不支持的动作显式列明。

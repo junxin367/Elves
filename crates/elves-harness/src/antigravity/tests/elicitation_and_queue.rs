@@ -1218,12 +1218,41 @@ async fn command_metadata_guards_warm_and_unknown_characterization() {
             .any(|e| e["method"] == "thread/name/updated")
     );
 
-    // warmSession 与未知动作。
+    // warmSession 与未知动作（audit_fixture 已持有存活 runtime，遵循统一契约返回 already-warm；活跃态返回 not-idle）。
     let warm = ag
         .command("warmSession", &json!({"threadId": tid}), &auth)
         .await
         .unwrap();
-    assert_eq!(warm, json!({"ok": true, "threadId": tid, "warm": false}));
+    assert_eq!(
+        warm,
+        json!({
+            "ok": true,
+            "threadId": tid,
+            "instanceId": "antigravity:local",
+            "warm": false,
+            "reason": "already-warm"
+        })
+    );
+    ag.saved
+        .lock()
+        .await
+        .conversations
+        .get_mut(tid)
+        .unwrap()
+        .active_turn_id = Some("turn-running".into());
+    let warm_busy = ag
+        .command("warmSession", &json!({"threadId": tid}), &auth)
+        .await
+        .unwrap();
+    assert_eq!(warm_busy["warm"], false);
+    assert_eq!(warm_busy["reason"], "not-idle");
+    ag.saved
+        .lock()
+        .await
+        .conversations
+        .get_mut(tid)
+        .unwrap()
+        .active_turn_id = None;
     let unknown_err = ag
         .command("nonExistentAction", &json!({"threadId": tid}), &auth)
         .await
@@ -1290,5 +1319,108 @@ async fn command_delete_thread_guards_and_idle_compact_characterization() {
         assert!(events.iter().any(|e| e["method"] == "item/started"));
     }
 
+    rt.client.close().await;
+}
+
+#[tokio::test]
+async fn warm_target_in_skips_missing_project_and_reuses_live_pool_host() {
+    let (_dir, ag, auth, rt) = audit_fixture(AUDIT_ACCEPT, false, false).await;
+    let config = EnvConfig {
+        distribution: String::new(),
+        user: String::new(),
+        executable: if cfg!(windows) {
+            r"C:\tools\agy.exe".into()
+        } else {
+            "/usr/local/bin/agy".into()
+        },
+    };
+    let inst_id = config.instance_id();
+
+    // 1) 无项目目录或本机目录不存在：静默返回 missing-project，不启动进程。
+    let missing = ag
+        .warm_target_in(config.clone(), "", &json!({}), &auth)
+        .await
+        .unwrap();
+    assert_eq!(
+        missing,
+        json!({
+            "ok": true,
+            "instanceId": inst_id,
+            "warm": false,
+            "reason": "missing-project"
+        })
+    );
+    let nonexistent = _dir
+        .path()
+        .join("missing-warm-dir")
+        .to_string_lossy()
+        .into_owned();
+    let missing_dir = ag
+        .warm_target_in(config.clone(), &nonexistent, &json!({}), &auth)
+        .await
+        .unwrap();
+    assert_eq!(missing_dir["warm"], false);
+    assert_eq!(missing_dir["reason"], "missing-project");
+
+    // 2) 同项目目录 + 权限组在 AcpPool 已有健康宿主时：新建目标预热直接命中返回 already-warm。
+    let project_dir = _dir.path().join("warm-proj");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let project_cwd = project_dir.to_string_lossy().into_owned();
+    let host_key = crate::antigravity::acp_pool::HostKey::new(
+        &config,
+        &project_cwd,
+        true,
+        None,
+        crate::instance_settings::antigravity_auto_compact_override(&ag.directory, &inst_id)
+            .unwrap(),
+    );
+    let dummy_client = crate::antigravity::acp::AcpClient::test_closed_writer();
+    let pre = ag
+        .acp_pool
+        .warm_host_if_absent(host_key.clone(), "", || async {
+            Ok(crate::antigravity::acp_pool::ReadyHostBundle {
+                key: host_key.clone(),
+                client: dummy_client,
+                init: json!(null),
+                auth: json!(null),
+                gemini_root: None,
+                account: None,
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(pre, crate::antigravity::acp_pool::WarmHostResult::Warmed);
+
+    let reused = ag
+        .warm_target_in(
+            config.clone(),
+            &project_cwd,
+            &json!({ "permissionMode": "bypassPermissions" }),
+            &auth,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        reused,
+        json!({
+            "ok": true,
+            "instanceId": inst_id,
+            "warm": false,
+            "reason": "already-warm"
+        })
+    );
+
+    // 3) storage_failed 时与其他入口一致返回 503。
+    ag.storage_failed.store(true, Ordering::Release);
+    let blocked = ag
+        .warm_target_in(config, &project_cwd, &json!({}), &auth)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        blocked.downcast_ref::<ApiError>().unwrap().status_code(),
+        503
+    );
+
+    ag.acp_pool.shutdown_all(Duration::from_secs(2)).await;
     rt.client.close().await;
 }

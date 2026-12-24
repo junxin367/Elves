@@ -664,24 +664,47 @@ impl Claude {
         }
     }
 
+    /// 跨后端统一会话预热：新建 Claude 会话受目录信任确认与独立目录约束，静默跳过。
+    pub(crate) async fn warm_target_in(
+        &self,
+        config: &WslConfig,
+        authorization: &HarnessAuthorization,
+    ) -> anyhow::Result<Value> {
+        let _lifecycle = self.lifecycle_gate.read().await;
+        anyhow::ensure!(self.accepting(), "远程服务正在关闭，Claude 操作尚未派发");
+        if self.is_storage_failed() {
+            return Err(Self::storage_failed_error());
+        }
+        authorization.check().await?;
+        let inst_id = config.instance_id();
+        Ok(crate::session_warm::WarmOutcome::skipped(
+            crate::session_warm::WarmSkipReason::Unsupported,
+        )
+        .into_json(None, Some(&inst_id)))
+    }
+
     /// 用户要求缩短首条消息的等待（CLI 冷启动实测 6–29 秒）：网页输入框开始输入时提前启动 CLI。
-    /// 只对已有原生会话、当前空闲、没有被别的应用持有的共享会话生效；任何一项不满足、或启动失败都静默跳过，
-    /// 不报错也不影响之后的发送（发送时会照常启动并再次核对占用）。预热的 CLI 没有被使用时 2 分钟收回。
+    /// 遵循 `session_warm` 跨后端统一契约：只对已有原生会话、当前空闲、没有被别的应用持有的共享会话生效；
+    /// 任何一项不满足、或启动失败都静默跳过，不报错也不影响之后的发送（发送时会照常启动并再次核对占用）。
+    /// 预热的 CLI 没有被使用时按 `session_warm::WARM_IDLE_RECLAIM`（2 分钟）收回。
     pub(super) async fn warm_session(
         self: &Arc<Self>,
         id: &str,
         c: &Conversation,
         authorization: &HarnessAuthorization,
     ) -> anyhow::Result<Value> {
-        let skipped = |reason: &str| json!({"ok":true,"threadId":id,"warm":false,"reason":reason});
+        use crate::session_warm::{WarmOutcome, WarmSkipReason};
+
+        let inst_id = c.config.instance_id();
+        let respond = |outcome: WarmOutcome| outcome.into_json(Some(id), Some(&inst_id));
         if !c.shared || !c.resumed || c.deleted || c.active() {
-            return Ok(skipped("not-idle"));
+            return Ok(respond(WarmOutcome::skipped(WarmSkipReason::NotIdle)));
         }
         // 核对不了占用（WSL 暂时不可用）和确实被占用一样跳过，不去抢别的应用正在使用的会话。
         match self.external_holders(c).await {
             Ok(holders) if holders.is_empty() => {}
-            Ok(_) => return Ok(skipped("held-elsewhere")),
-            Err(_) => return Ok(skipped("unavailable")),
+            Ok(_) => return Ok(respond(WarmOutcome::skipped(WarmSkipReason::HeldElsewhere))),
+            Err(_) => return Ok(respond(WarmOutcome::skipped(WarmSkipReason::Unavailable))),
         }
         let existing = self
             .processes
@@ -694,7 +717,7 @@ impl Claude {
             Some(process) => process,
             None => {
                 let Ok(process) = self.spawn(c).await else {
-                    return Ok(skipped("unavailable"));
+                    return Ok(respond(WarmOutcome::skipped(WarmSkipReason::Unavailable)));
                 };
                 self.processes
                     .lock()
@@ -707,8 +730,9 @@ impl Claude {
             .control(json!({"subtype":"shared_warm"}), Some(authorization))
             .await
         {
-            Ok(reply) => Ok(json!({"ok":true,"threadId":id,"warm":reply["warm"] == true})),
-            Err(_) => Ok(skipped("unavailable")),
+            Ok(reply) if reply["warm"] == true => Ok(respond(WarmOutcome::warmed())),
+            Ok(_) => Ok(respond(WarmOutcome::already_warm())),
+            Err(_) => Ok(respond(WarmOutcome::skipped(WarmSkipReason::Unavailable))),
         }
     }
 

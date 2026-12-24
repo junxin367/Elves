@@ -1593,9 +1593,10 @@ pub(super) async fn session(
     response["capabilities"]["codexTurnRetry"] = json!(true);
     // 新网页只对支持独立压缩条目事件的服务短暂等待；连接旧服务仍立即读取权威历史。
     response["capabilities"]["compactionItemEvents"] = json!(true);
-    // 用户要求缩短首条消息的等待：输入框开始输入时提前启动 Claude CLI。声明为能力，是为了让内置旧网页包
-    // 连到不认识该动作的旧后台时不发起请求；同样单独赋值，避开上面 json! 的宏递归上限。
+    // 用户要求缩短首条消息的等待：输入框开始输入时提前预热对应运行宿主/CLI（跨后端统一架构）。
+    // 保留 `warmSession` 兼容旧前端/旧后台，新增 `warmSessionUnified` 声明已支持三后端已有会话与新建目标统一预热。
     response["capabilities"]["warmSession"] = json!(true);
+    response["capabilities"]["warmSessionUnified"] = json!(true);
     // OPT-011：显式声明多源内容引用与工作区原位路径引用能力（零标签纯净 Markdown + 旁路索引），便于前后端版本协商。
     response["capabilities"]["quotedReferences"] = json!(true);
     // 用户选择方案 A：显式声明行内 `@` 工作区文件/目录模糊检索能力，兼容连接旧后端时前端不触发补全请求。
@@ -2338,6 +2339,9 @@ async fn action_inner(
     }
     if action == "stopBackgroundTask" {
         validate_background_task(&action, &payload)?;
+    }
+    if action == "warmSession" {
+        crate::session_warm::validate_warm_session_payload(&payload)?;
     }
     if action == "releaseExternalHolders" {
         // 用户要求“关闭其他占用”在 Elves 本机客户端、网页、PWA、手机和 Android 上一样可用，不做设备特殊处理；

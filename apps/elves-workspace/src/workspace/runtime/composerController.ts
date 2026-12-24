@@ -766,6 +766,9 @@ const MAX_WARM_SESSION_CACHE = 32;
 export interface WarmSessionInput {
   readonly threadId?: string | null;
   readonly backend?: ConversationBackend;
+  readonly instanceId?: string | null;
+  readonly projectId?: string | null;
+  readonly permissionMode?: string | null;
   readonly text?: string;
   readonly creating?: boolean;
   readonly capabilities?: Readonly<Record<string, boolean | undefined>> | null;
@@ -2705,62 +2708,122 @@ class ComposerControllerRuntime {
     }
   }
 
-  // 输入时提前启动 Claude CLI：用户要求缩短首条消息的等待（CLI 冷启动实测 6–29 秒，带 MCP 服务时更久）。（LP-0101 / LP-0547 / LP-0548 按 6072e9be6 恢复：旧位置 assets/harness/features/composer/warm.js:1-36）
+  // 跨后端统一会话预热：输入框开始输入时按目标提前启动/保活对应运行宿主或 CLI（用户要求架构层统一、缩短首条消息等待）。
+  // - 新服务端宣告 `warmSessionUnified: true` 时覆盖全部后端已有会话（主/侧边）及已选项目的新建会话，前端不按后端各自维护一套；
+  // - 连接仅宣告 `warmSession: true` 的旧服务端时自动向后降级为仅已有 Claude 会话，避免对旧后台发送不支持的请求；
+  // - 按目标键每 90 秒最多提交一次（匹配服务端 120 秒未使用短回收周期），请求失败静默不弹窗。
   warmSessionOnInput = (input: WarmSessionInput = {}): boolean => {
     const sessionState = this.deps.sessionStore.getState();
-    const id = (input.threadId ?? sessionState.selectedThreadId ?? "").trim();
-    const claudeOnline = protocolSession ? sessionState.transportConnected !== false && Boolean(backendConnected("claude")) : sessionState.connected !== false;
-    if (!id || input.creating === true || !claudeOnline || sessionState.readOnly === true) return false;
-    if (this.deps.transport.isReadOnly?.(id) === true) return false;
-    // 按 6072e9be6 恢复（LP-0145 / LP-0258）：按当前会话目标读取发送/写活动态，其他会话发送在途不得误拦当前空闲 Claude 会话预热。
-    const warmTargetKey = buildReceiptTargetKey({ threadId: id });
-    const receiptState = this.deps.receiptStore.getState();
-    const mainActivity = receiptState.getActivityForTarget(MAIN_RECEIPT_OWNER_KEY, warmTargetKey);
-    const sideActivity = receiptState.getActivityForTarget(sideReceiptOwnerKey(id), warmTargetKey);
-    if (mainActivity.busy || mainActivity.sending || sideActivity.busy || sideActivity.sending) return false;
-    const slice = this.deps.liveStore.getState().byThreadId[id];
-    const threadRec = slice?.thread as
-      | {
-          readonly externalWriter?: boolean;
-          readonly ownedElsewhere?: boolean;
-          readonly readOnly?: boolean;
-          readonly sideThreadClosed?: boolean;
-          readonly sideThreadExpired?: boolean;
-        }
-      | undefined;
-    if (
-      slice?.externalWriter === true ||
-      threadRec?.externalWriter === true ||
-      threadRec?.ownedElsewhere === true ||
-      threadRec?.readOnly === true ||
-      threadRec?.sideThreadClosed === true ||
-      threadRec?.sideThreadExpired === true
-    ) {
-      return false;
-    }
-    const explicitBackend = input.backend ?? slice?.thread?.backend;
-    const isClaude = explicitBackend ? explicitBackend === "claude" : Boolean(claudeThreadId(id));
-    if (!isClaude || !slice?.thread || slice.thread.id !== id) return false;
     const caps = input.capabilities ?? (protocolSession?.capabilities as Record<string, boolean | undefined> | undefined);
     if (caps?.warmSession !== true) return false;
-    if (isThreadSliceActive(slice)) return false;
+    if (sessionState.readOnly === true) return false;
     if (!(input.text ?? "").trim()) return false;
+
+    const unified = caps?.warmSessionUnified === true;
+    const receiptState = this.deps.receiptStore.getState();
+    const currentAuthEpoch = receiptState.authEpoch;
+    if (this.warmedAuthEpoch !== null && this.warmedAuthEpoch !== currentAuthEpoch) {
+      this.warmedAt.clear();
+    }
+    this.warmedAuthEpoch = currentAuthEpoch;
+    const isBackendOnline = (targetBackend: ConversationBackend): boolean =>
+      protocolSession ? sessionState.transportConnected !== false && Boolean(backendConnected(targetBackend)) : sessionState.connected !== false;
+
+    let throttleKey = "";
+    let payload: Record<string, unknown> | null = null;
+
+    if (input.creating === true) {
+      if (!unified) return false;
+      const projectId = (input.projectId ?? "").trim();
+      const rawInstanceId = (input.instanceId ?? "").trim();
+      const inferredFromInstance: ConversationBackend | undefined = rawInstanceId.startsWith("antigravity:")
+        ? "antigravity"
+        : rawInstanceId.startsWith("claude:")
+          ? "claude"
+          : rawInstanceId.startsWith("codex:")
+            ? "codex"
+            : undefined;
+      if (input.backend && inferredFromInstance && input.backend !== inferredFromInstance) return false;
+      const resolvedBackend = input.backend ?? inferredFromInstance;
+      const instanceId = rawInstanceId || (resolvedBackend === "codex" ? "codex:local" : "");
+      if (!projectId || !instanceId || !resolvedBackend) return false;
+      if (!isBackendOnline(resolvedBackend)) return false;
+      if (this.deps.transport.isReadOnly?.(null) === true) return false;
+
+      const warmTargetKey = buildReceiptTargetKey({ creating: true, backend: resolvedBackend, instanceId, projectId });
+      const mainActivity = receiptState.getActivityForTarget(MAIN_RECEIPT_OWNER_KEY, warmTargetKey);
+      const pendingCreate = receiptState.getPendingForTarget(MAIN_RECEIPT_OWNER_KEY, warmTargetKey);
+      const submitLockKey = buildComposerSubmitLockKey(MAIN_RECEIPT_OWNER_KEY, warmTargetKey);
+      if (mainActivity.busy || mainActivity.sending || (pendingCreate && pendingCreate.state !== "failed") || this.inFlightSubmitOwners.has(submitLockKey)) {
+        return false;
+      }
+
+      const rawPermissionMode = (input.permissionMode ?? "").trim();
+      const permissionMode = rawPermissionMode && permissionModeKnown(resolvedBackend, rawPermissionMode) ? rawPermissionMode : "";
+      throttleKey = `create:${instanceId}:${projectId}:${permissionMode}`;
+      payload = {
+        backend: resolvedBackend,
+        instanceId,
+        projectId,
+        ...(permissionMode ? { permissionMode } : {}),
+      };
+    } else {
+      const id = (input.threadId ?? sessionState.selectedThreadId ?? "").trim();
+      if (!id) return false;
+      if (this.deps.transport.isReadOnly?.(id) === true) return false;
+
+      const slice = this.deps.liveStore.getState().byThreadId[id];
+      const threadRec = slice?.thread as
+        | {
+            readonly externalWriter?: boolean;
+            readonly ownedElsewhere?: boolean;
+            readonly readOnly?: boolean;
+            readonly sideThreadClosed?: boolean;
+            readonly sideThreadExpired?: boolean;
+          }
+        | undefined;
+      if (!slice?.thread || slice.thread.id !== id) return false;
+      if (
+        slice.externalWriter === true ||
+        threadRec?.externalWriter === true ||
+        threadRec?.ownedElsewhere === true ||
+        threadRec?.readOnly === true ||
+        threadRec?.sideThreadClosed === true ||
+        threadRec?.sideThreadExpired === true
+      ) {
+        return false;
+      }
+      if (isThreadSliceActive(slice)) return false;
+
+      const rawThreadBackend = slice.thread.backend;
+      const threadBackend: ConversationBackend | undefined =
+        rawThreadBackend === "claude" || rawThreadBackend === "antigravity" || rawThreadBackend === "codex" ? rawThreadBackend : undefined;
+      const resolvedBackend: ConversationBackend =
+        input.backend ?? threadBackend ?? (claudeThreadId(id) ? "claude" : antigravityThreadId(id) ? "antigravity" : "codex");
+      if (!unified && resolvedBackend !== "claude") return false;
+      if (!isBackendOnline(resolvedBackend)) return false;
+
+      // 按当前会话目标读取发送/写活动态，其他会话发送在途不得误拦当前空闲会话预热。
+      const warmTargetKey = buildReceiptTargetKey({ threadId: id });
+      const mainActivity = receiptState.getActivityForTarget(MAIN_RECEIPT_OWNER_KEY, warmTargetKey);
+      const sideActivity = receiptState.getActivityForTarget(sideReceiptOwnerKey(id), warmTargetKey);
+      if (mainActivity.busy || mainActivity.sending || sideActivity.busy || sideActivity.sending) return false;
+
+      throttleKey = `thread:${id}`;
+      payload = { threadId: id };
+    }
+
     const nowMs = this.deps.now();
-    const prevWarmedAt = this.warmedAt.get(id);
+    const prevWarmedAt = this.warmedAt.get(throttleKey);
     if (prevWarmedAt !== undefined && nowMs - prevWarmedAt < WARM_SESSION_INTERVAL_MS) return false;
-    this.warmedAt.set(id, nowMs);
+    this.warmedAt.set(throttleKey, nowMs);
     if (this.warmedAt.size > MAX_WARM_SESSION_CACHE) {
       const oldest = this.warmedAt.keys().next().value;
       if (oldest !== undefined) this.warmedAt.delete(oldest);
     }
-    // 按 6072e9be6 恢复（LP-0547 / LP-0180）：旧位置 assets/harness/features/composer/warm.js:34 经 mutate 提交；
     // 真实通道 requestRemote（channels.js:301）要求所有 /api/action/* 携带合法 Idempotency-Key 头，缺省会在发送前被拒绝且被静默吞错。
     void Promise.resolve(
-      this.deps.callJson(
-        "/api/action/warmSession",
-        { threadId: id },
-        { idempotencyKey: createIdempotencyKey(this.deps.transport), resourcePriority: "background" },
-      ),
+      this.deps.callJson("/api/action/warmSession", payload, { idempotencyKey: createIdempotencyKey(this.deps.transport), resourcePriority: "background" }),
     ).catch(() => {});
     return true;
   };

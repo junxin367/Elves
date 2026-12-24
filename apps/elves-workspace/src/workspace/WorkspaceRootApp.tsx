@@ -8242,10 +8242,13 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           composerText: draft.text,
           onComposerTextChange: text => {
             updateDraft(p => ({ ...p, text }));
-            // 输入时提前启动 Claude CLI：用户要求缩短首条消息的等待（CLI 冷启动实测 6–29 秒，带 MCP 服务时更久）。（LP-0547 按 6072e9be6 恢复）
+            // 跨后端统一预热（用户要求 2026-12-24）：主会话已有与已选项目的新建会话共用同一 warmSessionOnInput 入口。
             composer.warmSessionOnInput({
               threadId: creating ? null : selectedThreadId,
               backend: activeBackend,
+              instanceId: activeInstanceId,
+              projectId: creating ? selectedProjectId : null,
+              permissionMode: creating ? aux.permissionMode : undefined,
               text,
               creating,
               capabilities: authState.capabilities,
@@ -8270,6 +8273,9 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
             composer.warmSessionOnInput({
               threadId: creating ? null : selectedThreadId,
               backend: activeBackend,
+              instanceId: activeInstanceId,
+              projectId: creating ? selectedProjectId : null,
+              permissionMode: creating ? aux.permissionMode : undefined,
               text: snapshot.text,
               creating,
               capabilities: authState.capabilities,

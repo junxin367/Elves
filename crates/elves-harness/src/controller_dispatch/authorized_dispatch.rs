@@ -407,7 +407,7 @@ impl HarnessController {
                 obj.remove("permissionConfig");
             }
             if backend == "codex"
-                && !matches!(action, "create" | "createSideThread")
+                && !matches!(action, "create" | "createSideThread" | "warmSession")
                 && payload["permissionMode"] == "configured"
             {
                 payload["permissionConfig"] = self.engines.codex().configured_permissions().await?;

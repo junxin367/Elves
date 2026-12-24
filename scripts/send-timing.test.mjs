@@ -4613,6 +4613,60 @@ test("[LP-0548] 输入时提前启动 Claude CLI：90 秒节流续期、12 项�
   }
   assert.equal(h4.warm({ threadId: "claude-lru-0" }), true, "第 1 条被 32 上限淘汰后应允许重新预热");
   h4.ctrl.dispose();
+
+  // 5) 统一预热能力（warmSessionUnified: true）：已有 AGY/Codex、带项目新建目标及非法权限过滤、新建发送在途拦截
+  const h5 = makeHarness({
+    capabilities: { warmSession: true, warmSessionUnified: true },
+  });
+  h5.threadLiveStore.getState().putLiveSnapshot("antigravity-u1", {
+    thread: { id: "antigravity-u1", backend: "antigravity", status: { type: "idle" } },
+    turns: [],
+  });
+  assert.equal(h5.warm({ threadId: "antigravity-u1", backend: "antigravity" }), true, "warmSessionUnified 开启后 AGY 已有会话应触发预热");
+  assert.equal(
+    h5.warm({
+      threadId: null,
+      creating: true,
+      backend: "antigravity",
+      instanceId: "antigravity:local",
+      projectId: "proj-a",
+      permissionMode: "not-a-valid-mode",
+    }),
+    true,
+    "新建目标传入未识别 permissionMode 时自动剔除该字段并照常预热",
+  );
+  assert.deepEqual(h5.calls[1], {
+    url: "/api/action/warmSession",
+    body: {
+      backend: "antigravity",
+      instanceId: "antigravity:local",
+      projectId: "proj-a",
+    },
+  });
+  // backend 与 instanceId 归属不一致时拦截，避免触发 409。
+  assert.equal(
+    h5.warm({
+      threadId: null,
+      creating: true,
+      backend: "claude",
+      instanceId: "antigravity:local",
+      projectId: "proj-a",
+    }),
+    false,
+    "backend 与 instanceId 前缀冲突时不得发送预热请求",
+  );
+  // 切换授权代次（authEpoch 递增）后，旧 90s 节流缓存自动清空，允许对新授权立即预热。
+  h5.ctrl.dispose();
+  const h6 = makeHarness({
+    capabilities: { warmSession: true, warmSessionUnified: true },
+  });
+  assert.equal(h6.warm(), true);
+  assert.equal(h6.warm(), false, "同 authEpoch 90 秒内被节流");
+  const prevEpoch = h6.receiptStore.getState().authEpoch;
+  h6.receiptStore.setState({ authEpoch: prevEpoch + 1 });
+  assert.equal(h6.warm(), true, "authEpoch 变化后旧节流记录必须清空，允许立即对新授权预热");
+  assert.equal(h6.calls.length, 2);
+  h6.ctrl.dispose();
 });
 
 test("前端 reportSendSubmitBlocked 仅上报白名单元数据并执行 1 秒同键节流", async () => {

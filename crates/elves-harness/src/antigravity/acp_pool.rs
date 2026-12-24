@@ -97,6 +97,9 @@ struct AcpHostInner {
     loaded_history: HashSet<String>,
     /// 活跃会话与预占位同时归零的时刻；有任一活跃会话或预占位时为 `None`。
     empty_since: Option<Instant>,
+    /// 本宿主仅由 `warmSession` 预热拉起且尚未挂载/加载过任何会话：
+    /// 空置回收采用 `session_warm::WARM_IDLE_RECLAIM`（120 秒），一旦挂载会话即转 `false` 恢复正常 5 分钟待机。
+    warm_only: bool,
     /// 本宿主冷启动时刻捕获的 Skills + MCP 目录轻量指纹（`None` 表示未登记或测试夹具未启用指纹校验）。
     skills_mcp_fingerprint: Option<String>,
 }
@@ -140,6 +143,13 @@ impl AcpHost {
         } else {
             None
         }
+    }
+
+    pub(super) fn is_warm_only(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .warm_only
     }
 
     pub(super) fn loaded_history_count(&self) -> usize {
@@ -225,6 +235,7 @@ impl AcpHost {
         );
         g.loaded_history.insert(native_session_id.to_owned());
         g.empty_since = None;
+        g.warm_only = false;
         if g.state == HostState::Active && g.loaded_history.len() >= MAX_LOADED_HISTORY_PER_HOST {
             g.state = HostState::Draining;
         }
@@ -247,6 +258,7 @@ impl AcpHost {
         }
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.loaded_history.insert(native_id.to_owned());
+        g.warm_only = false;
         if g.state == HostState::Active && g.loaded_history.len() >= MAX_LOADED_HISTORY_PER_HOST {
             g.state = HostState::Draining;
         }
@@ -288,6 +300,7 @@ impl HostSlotReservation {
                 );
                 g.loaded_history.insert(native_session_id.to_owned());
             }
+            g.warm_only = false;
             g.empty_since = if g.attached.is_empty() && g.pending_slots == 0 {
                 Some(Instant::now())
             } else {
@@ -418,6 +431,33 @@ struct StartingEntry {
     done_rx: watch::Receiver<bool>,
 }
 
+/// 同 `HostKey` 冷启动 singleflight 的 RAII leader 守卫，供会话挂载与宿主预热共用。
+struct StartingGuard {
+    pool: Arc<AcpPool>,
+    key: HostKey,
+    done_tx: watch::Sender<bool>,
+}
+
+impl Drop for StartingGuard {
+    fn drop(&mut self) {
+        self.pool
+            .starting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+        let _ = self.done_tx.send(true);
+    }
+}
+
+/// `AcpPool::warm_host_if_absent` 返回的宿主预热结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WarmHostResult {
+    /// 本次预热新冷启并注册了一个 `warm_only` 共享宿主。
+    Warmed,
+    /// 同分组已存在健康可复用宿主（空置时已刷新 `empty_since` 续期）。
+    AlreadyWarm,
+}
+
 /// 全局 Antigravity 共享 `agy acp` 进程池。
 pub(super) struct AcpPool {
     next_host_id: AtomicU64,
@@ -444,13 +484,15 @@ impl AcpPool {
         hosts.retain(|h| !h.client.has_exited());
     }
 
-    fn register_host(
+    fn build_host_entry(
         self: &Arc<Self>,
         bundle: ReadyHostBundle,
         reserve_slot: bool,
-    ) -> (Arc<AcpHost>, Option<HostSlotReservation>) {
+        warm_only: bool,
+        skills_mcp_fingerprint: Option<String>,
+    ) -> Arc<AcpHost> {
         let host_id = self.next_host_id.fetch_add(1, Ordering::Relaxed) + 1;
-        let host = Arc::new(AcpHost {
+        Arc::new(AcpHost {
             id: host_id,
             key: bundle.key.clone(),
             client: bundle.client.clone(),
@@ -469,9 +511,51 @@ impl AcpPool {
                 } else {
                     Some(Instant::now())
                 },
-                skills_mcp_fingerprint: None,
+                warm_only: warm_only && !reserve_slot,
+                skills_mcp_fingerprint: skills_mcp_fingerprint.filter(|fp| !fp.is_empty()),
             }),
+        })
+    }
+
+    fn spawn_host_exit_watcher(self: &Arc<Self>, host: &Arc<AcpHost>) {
+        // 监听宿主底层进程退出：退出后自动从池表摘除并立即唤醒延迟删盘补删任务。
+        let mut exited = host.client.exited_watch();
+        let weak_pool = Arc::downgrade(self);
+        let watched_id = host.id;
+        tokio::spawn(async move {
+            let _ = exited.wait_for(|done| *done).await;
+            if let Some(pool) = weak_pool.upgrade() {
+                {
+                    let mut hosts = pool.hosts.lock().unwrap_or_else(|e| e.into_inner());
+                    hosts.retain(|h| h.id != watched_id);
+                }
+                pool.on_host_exited.notify_one();
+            }
         });
+    }
+
+    fn enter_starting_singleflight(
+        &self,
+        key: &HostKey,
+    ) -> Result<watch::Sender<bool>, watch::Receiver<bool>> {
+        let mut starting = self.starting.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = starting.get(key) {
+            Err(entry.done_rx.clone())
+        } else {
+            let (done_tx, done_rx) = watch::channel(false);
+            starting.insert(key.clone(), StartingEntry { done_rx });
+            Ok(done_tx)
+        }
+    }
+
+    fn register_host(
+        self: &Arc<Self>,
+        bundle: ReadyHostBundle,
+        reserve_slot: bool,
+        warm_only: bool,
+        skills_mcp_fingerprint: Option<String>,
+    ) -> (Arc<AcpHost>, Option<HostSlotReservation>) {
+        let host = self.build_host_entry(bundle, reserve_slot, warm_only, skills_mcp_fingerprint);
         let mut drained_empty: Vec<Arc<AcpHost>> = Vec::new();
         let mut drained_logged: Vec<(u64, String, usize, usize)> = Vec::new();
         {
@@ -516,20 +600,7 @@ impl AcpPool {
         for old in drained_empty {
             self.spawn_close_host_if_empty(old, HOST_GRACEFUL_CLOSE_WAIT, "superseded_by_new_host");
         }
-        // 监听宿主底层进程退出：退出后自动从池表摘除并立即唤醒延迟删盘补删任务。
-        let mut exited = host.client.exited_watch();
-        let weak_pool = Arc::downgrade(self);
-        let watched_id = host.id;
-        tokio::spawn(async move {
-            let _ = exited.wait_for(|done| *done).await;
-            if let Some(pool) = weak_pool.upgrade() {
-                {
-                    let mut hosts = pool.hosts.lock().unwrap_or_else(|e| e.into_inner());
-                    hosts.retain(|h| h.id != watched_id);
-                }
-                pool.on_host_exited.notify_one();
-            }
-        });
+        self.spawn_host_exit_watcher(&host);
         let reservation = reserve_slot.then(|| HostSlotReservation {
             host: host.clone(),
             committed: false,
@@ -537,19 +608,21 @@ impl AcpPool {
         (host, reservation)
     }
 
-    /// 尝试从池中原子复用同 `HostKey` 的可用 `Active` 宿主并直接预占 1 个槽位。
-    /// 若目标会话 `target_native` 当前仍在某宿主 `attached` 集合中（例如上一次异步 `session/close` 仍在途），
-    /// 跳过该宿主避免在同一 `agy acp` 进程上与在途关闭产生同会话碰撞。
-    fn try_reserve_existing(
-        self: &Arc<Self>,
+    /// 持 `self.hosts` 锁查找匹配 `key` 的健康可用 `Active` 宿主：
+    /// - `reserve_slot == true` 时原子预占 1 个槽位并返回 `Some(HostSlotReservation)`；
+    /// - `reserve_slot == false` 时仅刷新空置宿主的 `empty_since` 续期并返回 `hit = true`；
+    /// - 途中发现不健康或超累计历史上限的旧 `Active` 宿主一并降级 `Draining`，空置者返回待后台关闭。
+    fn scan_matching_active_host_locked(
+        hosts: &mut Vec<Arc<AcpHost>>,
         key: &HostKey,
         exclude_native_dirty: Option<&str>,
         target_native: Option<&str>,
-    ) -> Option<HostSlotReservation> {
-        let mut hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
-        Self::cleanup_dead_hosts_locked(&mut hosts);
+        reserve_slot: bool,
+    ) -> (Option<HostSlotReservation>, bool, Vec<Arc<AcpHost>>) {
+        Self::cleanup_dead_hosts_locked(hosts);
         let mut to_close: Vec<Arc<AcpHost>> = Vec::new();
         let mut chosen: Option<HostSlotReservation> = None;
+        let mut hit = false;
 
         for host in hosts.iter() {
             if host.key != *key {
@@ -602,15 +675,41 @@ impl AcpPool {
             if g.attached.len() + g.pending_slots >= MAX_SESSIONS_PER_HOST {
                 continue;
             }
-            g.pending_slots += 1;
-            g.empty_since = None;
-            chosen = Some(HostSlotReservation {
-                host: host.clone(),
-                committed: false,
-            });
+            if reserve_slot {
+                g.pending_slots += 1;
+                g.empty_since = None;
+                chosen = Some(HostSlotReservation {
+                    host: host.clone(),
+                    committed: false,
+                });
+            } else if g.attached.is_empty() && g.pending_slots == 0 {
+                g.empty_since = Some(Instant::now());
+            }
+            hit = true;
             break;
         }
-        drop(hosts);
+        (chosen, hit, to_close)
+    }
+
+    /// 尝试从池中原子复用同 `HostKey` 的可用 `Active` 宿主并直接预占 1 个槽位。
+    /// 若目标会话 `target_native` 当前仍在某宿主 `attached` 集合中（例如上一次异步 `session/close` 仍在途），
+    /// 跳过该宿主避免在同一 `agy acp` 进程上与在途关闭产生同会话碰撞。
+    fn try_reserve_existing(
+        self: &Arc<Self>,
+        key: &HostKey,
+        exclude_native_dirty: Option<&str>,
+        target_native: Option<&str>,
+    ) -> Option<HostSlotReservation> {
+        let (chosen, _, to_close) = {
+            let mut hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+            Self::scan_matching_active_host_locked(
+                &mut hosts,
+                key,
+                exclude_native_dirty,
+                target_native,
+                true,
+            )
+        };
         for host in to_close {
             self.spawn_close_host_if_empty(host, HOST_GRACEFUL_CLOSE_WAIT, "dirty_or_rotated");
         }
@@ -650,7 +749,7 @@ impl AcpPool {
         // 如果调用方自带兼容的预热宿主（例如 `/rewind` 刚并行预热完成的新进程），直接接棒成为新一代 Active 宿主。
         if let Some(bundle) = prewarmed.take() {
             if bundle.key == key && bundle.client.is_live() {
-                let (_, reservation) = self.register_host(bundle, true);
+                let (_, reservation) = self.register_host(bundle, true, false, None);
                 return Ok((reservation.expect("reserve_slot=true"), true));
             }
             bundle.client.close().await;
@@ -664,18 +763,7 @@ impl AcpPool {
             }
 
             // Singleflight：同 HostKey 若已有其他协程正在冷启动，则通过 watch::Receiver 等待完成，永不丢失唤醒。
-            let leader_or_waiter = {
-                let mut starting = self.starting.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(entry) = starting.get(&key) {
-                    Err(entry.done_rx.clone())
-                } else {
-                    let (done_tx, done_rx) = watch::channel(false);
-                    starting.insert(key.clone(), StartingEntry { done_rx });
-                    Ok(done_tx)
-                }
-            };
-
-            let done_tx = match leader_or_waiter {
+            let done_tx = match self.enter_starting_singleflight(&key) {
                 Err(mut done_rx) => {
                     let _ = done_rx.wait_for(|done| *done).await;
                     continue;
@@ -684,21 +772,6 @@ impl AcpPool {
             };
 
             // 本协程作为 leader 负责拉起新一代宿主；用 RAII 守卫确保成功、失败或取消均移除条目并广播完成。
-            struct StartingGuard {
-                pool: Arc<AcpPool>,
-                key: HostKey,
-                done_tx: watch::Sender<bool>,
-            }
-            impl Drop for StartingGuard {
-                fn drop(&mut self) {
-                    self.pool
-                        .starting
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&self.key);
-                    let _ = self.done_tx.send(true);
-                }
-            }
             let _guard = StartingGuard {
                 pool: self.clone(),
                 key: key.clone(),
@@ -713,8 +786,102 @@ impl AcpPool {
             }
 
             let bundle = spawner().await?;
-            let (_, reservation) = self.register_host(bundle, true);
+            let (_, reservation) = self.register_host(bundle, true, false, None);
             return Ok((reservation.expect("reserve_slot=true"), true));
+        }
+    }
+
+    fn try_touch_existing_warm_host(self: &Arc<Self>, key: &HostKey) -> bool {
+        let (_, hit, to_close) = {
+            let mut hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+            Self::scan_matching_active_host_locked(&mut hosts, key, None, None, false)
+        };
+        for host in to_close {
+            self.spawn_close_host_if_empty(host, HOST_GRACEFUL_CLOSE_WAIT, "unhealthy_or_rotated");
+        }
+        hit
+    }
+
+    /// 在同一把 `self.hosts` 锁内原子核查是否已有健康可复用同 Key `Active` 宿主：
+    /// - 若期间已有其他路径（如 `/rewind` 并行预热）接棒注册了健康 `Active` 宿主，绝不降级它，
+    ///   归还多余 `bundle` 交由调用方优雅关闭；
+    /// - 否则将其以 `warm_only = true` 登记入池并监听退出事件。
+    fn try_register_warm_host_if_absent(
+        self: &Arc<Self>,
+        bundle: ReadyHostBundle,
+        skills_mcp_fingerprint: Option<String>,
+    ) -> Result<Arc<AcpHost>, ReadyHostBundle> {
+        let (outcome, to_close) = {
+            let mut hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+            let (_, hit, to_close) =
+                Self::scan_matching_active_host_locked(&mut hosts, &bundle.key, None, None, false);
+            if hit {
+                (Err(bundle), to_close)
+            } else {
+                let host = self.build_host_entry(bundle, false, true, skills_mcp_fingerprint);
+                hosts.push(host.clone());
+                (Ok(host), to_close)
+            }
+        };
+        for old in to_close {
+            self.spawn_close_host_if_empty(old, HOST_GRACEFUL_CLOSE_WAIT, "unhealthy_or_rotated");
+        }
+        if let Ok(ref host) = outcome {
+            self.spawn_host_exit_watcher(host);
+        }
+        outcome
+    }
+
+    /// 跨后端统一会话预热：若同 `HostKey` 尚无健康可复用 `Active` 宿主，则经 singleflight 冷启并登记一个
+    /// `warm_only = true` 的空闲共享宿主（不绑定会话、不触碰 `.db` 锁，120 秒未用自动回收）；
+    /// 若已有健康宿主则不另起进程并在空置时刷新 `empty_since` 续期。
+    pub(super) async fn warm_host_if_absent<F, Fut>(
+        self: &Arc<Self>,
+        key: HostKey,
+        skills_mcp_fingerprint: &str,
+        spawner: F,
+    ) -> anyhow::Result<WarmHostResult>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = anyhow::Result<ReadyHostBundle>>,
+    {
+        if self.try_touch_existing_warm_host(&key) {
+            return Ok(WarmHostResult::AlreadyWarm);
+        }
+
+        let done_tx = match self.enter_starting_singleflight(&key) {
+            Err(mut done_rx) => {
+                let _ = done_rx.wait_for(|done| *done).await;
+                return if self.try_touch_existing_warm_host(&key) {
+                    Ok(WarmHostResult::AlreadyWarm)
+                } else {
+                    anyhow::bail!("同分组并发冷启动未产出可用宿主")
+                };
+            }
+            Ok(tx) => tx,
+        };
+
+        let _guard = StartingGuard {
+            pool: self.clone(),
+            key: key.clone(),
+            done_tx,
+        };
+
+        if self.try_touch_existing_warm_host(&key) {
+            return Ok(WarmHostResult::AlreadyWarm);
+        }
+
+        let bundle = spawner().await?;
+        let fp = (!skills_mcp_fingerprint.is_empty()).then(|| skills_mcp_fingerprint.to_owned());
+        match self.try_register_warm_host_if_absent(bundle, fp) {
+            Ok(_) => Ok(WarmHostResult::Warmed),
+            Err(redundant) => {
+                redundant
+                    .client
+                    .close_gracefully(HOST_GRACEFUL_CLOSE_WAIT)
+                    .await;
+                Ok(WarmHostResult::AlreadyWarm)
+            }
         }
     }
 
@@ -1212,6 +1379,69 @@ impl AcpPool {
         hosts.clone()
     }
 
+    async fn try_close_host_matching<R, F>(
+        self: &Arc<Self>,
+        host: Arc<AcpHost>,
+        wait: Duration,
+        decide: F,
+    ) -> Option<R>
+    where
+        F: FnOnce(&AcpHostInner) -> Option<R>,
+    {
+        // 若写通道已彻底损坏（`is_writer_broken()`），任何在途/表单均不可能再收到响应，允许空宿主立即退场回收。
+        if !host.client.is_writer_broken()
+            && (host.client.has_in_flight_requests().await
+                || host.client.has_pending_elicitation().await)
+        {
+            return None;
+        }
+        let decided = {
+            let mut g = host.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.state == HostState::Closing || !g.attached.is_empty() || g.pending_slots > 0 {
+                None
+            } else {
+                let out = decide(&g)?;
+                g.state = HostState::Closing;
+                Some(out)
+            }
+        }?;
+        let _ = self
+            .spawn_close_marked_host(host, move |client| async move {
+                client.close_gracefully(wait).await;
+            })
+            .await;
+        Some(decided)
+    }
+
+    /// 原子检查空置的 `Active` 宿主是否达到空闲回收上限（在锁内按 `g.warm_only` 动态选取 `warm_idle` 或 `normal_idle`，
+    /// 彻底消除锁外读 `is_warm_only()` 与锁内关停之间的 TOCTOU 竞态），关闭成功时返回对应诊断原因标签。
+    pub(super) async fn try_close_idle_active_host(
+        self: &Arc<Self>,
+        host: Arc<AcpHost>,
+        wait: Duration,
+        normal_idle: Duration,
+        warm_idle: Duration,
+    ) -> Option<&'static str> {
+        self.try_close_host_matching(host, wait, |g| {
+            if g.state != HostState::Active {
+                return None;
+            }
+            let limit = if g.warm_only {
+                warm_idle.min(normal_idle)
+            } else {
+                normal_idle
+            };
+            g.empty_since
+                .is_some_and(|at| at.elapsed() >= limit)
+                .then_some(if g.warm_only {
+                    "hostWarmIdle"
+                } else {
+                    "hostIdle"
+                })
+        })
+        .await
+    }
+
     /// 原子检查宿主是否仍为空且不在途，若是则标为 `Closing` 并同步优雅关闭整棵进程树；返回是否实际执行了关闭。
     pub(super) async fn try_close_host_if_empty(
         self: &Arc<Self>,
@@ -1220,37 +1450,14 @@ impl AcpPool {
         require_draining: bool,
         min_empty: Duration,
     ) -> bool {
-        // 若写通道已彻底损坏（`is_writer_broken()`），任何在途/表单均不可能再收到响应，允许空宿主立即退场回收。
-        if !host.client.is_writer_broken()
-            && (host.client.has_in_flight_requests().await
-                || host.client.has_pending_elicitation().await)
-        {
-            return false;
-        }
-        let marked = {
-            let mut g = host.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if g.state == HostState::Closing
-                || !g.attached.is_empty()
-                || g.pending_slots > 0
-                || (require_draining && g.state != HostState::Draining)
+        self.try_close_host_matching(host, wait, |g| {
+            let blocked = (require_draining && g.state != HostState::Draining)
                 || (g.state == HostState::Active
-                    && g.empty_since.is_none_or(|at| at.elapsed() < min_empty))
-            {
-                false
-            } else {
-                g.state = HostState::Closing;
-                true
-            }
-        };
-        if !marked {
-            return false;
-        }
-        let _ = self
-            .spawn_close_marked_host(host, move |client| async move {
-                client.close_gracefully(wait).await;
-            })
-            .await;
-        true
+                    && g.empty_since.is_none_or(|at| at.elapsed() < min_empty));
+            (!blocked).then_some(())
+        })
+        .await
+        .is_some()
     }
 
     fn spawn_close_host_if_empty(
@@ -1816,5 +2023,142 @@ mod tests {
         assert_eq!(drained_all.len(), 1);
         assert_eq!(drained_all[0].id, h2.id);
         assert_eq!(h2.state(), HostState::Draining);
+    }
+
+    async fn warm_mock_host(
+        pool: &Arc<AcpPool>,
+        k: &HostKey,
+        fp: &str,
+        spawns: &Arc<AtomicUsize>,
+    ) -> WarmHostResult {
+        let s = spawns.clone();
+        let k_inner = k.clone();
+        pool.warm_host_if_absent(k.clone(), fp, move || async move {
+            s.fetch_add(1, Ordering::Relaxed);
+            Ok(mock_bundle(k_inner, mock_host_client()))
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn warm_host_if_absent_registers_warm_only_renews_existing_and_clears_on_session_commit()
+    {
+        let pool = new_pool();
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let k = key("antigravity:local", "e:\\warm-proj", false);
+
+        // 1) 首次预热：拉起 1 个 warm_only=true 的空闲 Active 宿主并记录指纹。
+        let res1 = warm_mock_host(&pool, &k, "fp-warm-1", &spawns).await;
+        assert_eq!(res1, WarmHostResult::Warmed);
+        assert_eq!(spawns.load(Ordering::Relaxed), 1);
+
+        let live = pool.snapshot_live_hosts();
+        assert_eq!(live.len(), 1);
+        let warmed_host = live[0].clone();
+        assert!(warmed_host.is_warm_only());
+        assert!(warmed_host.is_empty());
+        assert_eq!(
+            warmed_host.skills_mcp_fingerprint().as_deref(),
+            Some("fp-warm-1")
+        );
+
+        // 2) 再次预热同分组：命中同一宿主、不另起进程、刷新 empty_since 续期并返回 AlreadyWarm。
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let before_empty = warmed_host.empty_for().unwrap();
+        let res2 = warm_mock_host(&pool, &k, "fp-warm-1", &spawns).await;
+        assert_eq!(res2, WarmHostResult::AlreadyWarm);
+        assert_eq!(spawns.load(Ordering::Relaxed), 1);
+        assert!(
+            warmed_host.empty_for().unwrap() < before_empty,
+            "重复预热必须刷新空置宿主的 empty_since 续期计时"
+        );
+
+        // 3) 真正发送消息挂载会话时直接复用该预热宿主，且 warm_only 自动清零恢复正常待机策略。
+        let (reservation, cold_start) = acquire_mock(&pool, &k, None, Some(&spawns)).await;
+        assert!(!cold_start, "正式会话必须复用预热宿主而非二次冷启动");
+        assert_eq!(reservation.host().id, warmed_host.id);
+        let host = reservation.commit_with_token("nid-after-warm", "t-after-warm", 1);
+        assert!(!host.is_warm_only(), "挂载过会话后 warm_only 必须清零");
+        assert_eq!(spawns.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn warm_host_singleflight_merges_concurrent_warm_and_acquire() {
+        let pool = new_pool();
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let k = key("antigravity:local", "e:\\warm-race", false);
+
+        let p_warm = pool.clone();
+        let k_warm = k.clone();
+        let s_warm = spawns.clone();
+        let warm_task = tokio::spawn(async move {
+            p_warm
+                .warm_host_if_absent(k_warm.clone(), "fp-race", || async move {
+                    s_warm.fetch_add(1, Ordering::Relaxed);
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    Ok(mock_bundle(k_warm, mock_host_client()))
+                })
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let acquire_task = spawn_concurrent_acquire(&pool, &k, Some(&spawns), None);
+        let (warm_res, acquire_res) = tokio::join!(warm_task, acquire_task);
+        assert_eq!(warm_res.unwrap().unwrap(), WarmHostResult::Warmed);
+        let (reservation, cold_start) = acquire_res.unwrap().unwrap();
+        assert!(
+            !cold_start,
+            "并发发送应直接复用同 singleflight 预热好的宿主"
+        );
+        assert_eq!(
+            spawns.load(Ordering::Relaxed),
+            1,
+            "并发 warm 与 send 只能拉起 1 个进程"
+        );
+        drop(reservation);
+    }
+
+    #[tokio::test]
+    async fn warm_host_if_absent_does_not_drain_concurrently_registered_active_host() {
+        let pool = new_pool();
+        let k = key("antigravity:local", "e:\\warm-rewind-race", false);
+
+        // 模拟 warm_host_if_absent 正在冷启期间，并发 /rewind 经 prewarmed 直接接棒注册了 Active 宿主并挂载了会话。
+        let p_mid = pool.clone();
+        let k_mid = k.clone();
+        let active_holder: Arc<Mutex<Option<Arc<AcpHost>>>> = Arc::new(Mutex::new(None));
+        let holder_inner = active_holder.clone();
+
+        let res = pool
+            .warm_host_if_absent(k.clone(), "fp-1", move || async move {
+                let rewind_bundle = mock_bundle(k_mid.clone(), mock_host_client());
+                let (rewind_res, _) = p_mid
+                    .acquire_or_spawn_for_session(
+                        k_mid.clone(),
+                        None,
+                        None,
+                        Some(rewind_bundle),
+                        || async { unreachable!("prewarmed 应直接接棒") },
+                    )
+                    .await
+                    .unwrap();
+                let h = rewind_res.commit_with_token("nid-rewind", "t-rewind", 1);
+                *holder_inner.lock().unwrap() = Some(h);
+                Ok(mock_bundle(k_mid, mock_host_client()))
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            res,
+            WarmHostResult::AlreadyWarm,
+            "并发已有健康 Active 宿主时预热必须丢弃冗余进程而非降级已有 Active 宿主"
+        );
+        let active = active_holder.lock().unwrap().clone().unwrap();
+        assert_eq!(active.state(), HostState::Active);
+        assert!(!active.is_warm_only());
+        assert_eq!(pool.snapshot_live_hosts().len(), 1);
+        assert_eq!(pool.snapshot_live_hosts()[0].id, active.id);
     }
 }

@@ -760,6 +760,74 @@ impl CodexHarness {
         self.prewarm().await
     }
 
+    /// 跨后端统一会话预热：Codex 使用共享独立 `app-server` 引擎，已有存活连接时仅刷新空闲计时，
+    /// 未连接时静默拉起引擎连接（不加载具体会话、不改写会话归属），失败静默跳过。
+    pub(super) async fn warm_session(
+        self: &Arc<Self>,
+        payload: &Value,
+        authorization: &HarnessAuthorization,
+    ) -> anyhow::Result<Value> {
+        let this = self.clone();
+        self.warm_session_with(
+            payload,
+            authorization,
+            move || async move { this.start().await },
+        )
+        .await
+    }
+
+    /// 供 `&self` 命令入口（如单测直调 `command`）复用的轻量预热连接检查。
+    pub(super) async fn warm_session_connection(
+        &self,
+        payload: &Value,
+        authorization: &HarnessAuthorization,
+    ) -> anyhow::Result<Value> {
+        let runtime = self.runtime.clone();
+        self.warm_session_with(payload, authorization, move || async move {
+            runtime.connection().await.map(|_| ())
+        })
+        .await
+    }
+
+    async fn warm_session_with<F, Fut>(
+        &self,
+        payload: &Value,
+        authorization: &HarnessAuthorization,
+        connect: F,
+    ) -> anyhow::Result<Value>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<()>>,
+    {
+        use crate::session_warm::{WarmOutcome, WarmSkipReason};
+
+        authorization.check().await?;
+        let thread_id = payload["threadId"].as_str().filter(|s| !s.is_empty());
+        let instance_id = Some("codex:local");
+        if let Some(id) = thread_id
+            && (self.projection.read().await.is_deleted(id)
+                || self.store_read().0.deletions.contains_key(id))
+        {
+            return Ok(
+                WarmOutcome::skipped(WarmSkipReason::NotIdle).into_json(thread_id, instance_id)
+            );
+        }
+        if self.runtime.has_live_connection().await {
+            self.idle_reclaim.lock().await.reset_server_idle();
+            return Ok(WarmOutcome::already_warm().into_json(thread_id, instance_id));
+        }
+        match connect().await {
+            Ok(()) => {
+                self.idle_reclaim.lock().await.reset_server_idle();
+                Ok(WarmOutcome::warmed().into_json(thread_id, instance_id))
+            }
+            Err(_) => {
+                Ok(WarmOutcome::skipped(WarmSkipReason::Unavailable)
+                    .into_json(thread_id, instance_id))
+            }
+        }
+    }
+
     pub async fn stop_preparation(&self) {
         // 停止远程服务时取消目录预热，释放仅用于预热的引擎；
         // 已启用的服务任务保持原生命周期，不能因预热清理中断已有工作。
@@ -1722,6 +1790,7 @@ impl CodexHarness {
             && !matches!(
                 action,
                 "sort"
+                    | "warmSession"
                     | "sidePresence"
                     | "backgroundTasks"
                     | "backgroundTaskDetail"
@@ -1740,6 +1809,10 @@ impl CodexHarness {
             }
         }
         let result = match action {
+            "warmSession" => {
+                let authorization = authorization.context("会话预热缺少设备授权")?;
+                self.warm_session(&payload, authorization).await
+            }
             "sidePresence" => {
                 self.side_presence(&payload, authorization.context("侧边页面状态缺少设备授权")?)
                     .await
@@ -3141,5 +3214,93 @@ input.on('line', line => {
             !subagents::missing_thread_read(&api_503),
             "missing_thread_read 仅对 409 状态码生效"
         );
+    }
+
+    #[tokio::test]
+    async fn warm_session_starts_engine_reuses_live_connection_and_skips_deleted_thread() {
+        let (_dir, authorization) = crate::tests::harness_fixture().await;
+        let controller = &authorization.controller;
+
+        // 1) 新建目标与已有会话首次预热（harness_fixture 的假引擎尚在连接或已连接，结果满足统一契约）。
+        let first = controller
+            .call_authorized(
+                "warmSession",
+                json!({
+                    "backend": "codex",
+                    "instanceId": "codex:local",
+                    "projectId": "project-a"
+                }),
+                &authorization,
+            )
+            .await
+            .unwrap();
+        assert_eq!(first["ok"], true);
+        assert_eq!(first["instanceId"], "codex:local");
+        assert!(first["warm"].is_boolean());
+
+        // 2) 引擎已处于存活连接后再次预热：直接返回 already-warm。
+        let second = controller
+            .call_authorized(
+                "warmSession",
+                json!({ "threadId": "codex-thread-warm-check" }),
+                &authorization,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            second,
+            json!({
+                "ok": true,
+                "threadId": "codex-thread-warm-check",
+                "instanceId": "codex:local",
+                "warm": false,
+                "reason": "already-warm"
+            })
+        );
+
+        // 3) 已永久删除的会话直接跳过（通过 warm_session 内部检查）。
+        controller
+            .engines
+            .codex()
+            .projection
+            .write()
+            .await
+            .forget_deleted_thread("codex-deleted-warm");
+        let deleted_reply = controller
+            .engines
+            .codex()
+            .warm_session(&json!({ "threadId": "codex-deleted-warm" }), &authorization)
+            .await
+            .unwrap();
+        assert_eq!(deleted_reply["warm"], false);
+        assert_eq!(deleted_reply["reason"], "not-idle");
+
+        // 4) 经控制器外层 execute 调用 warmSession 必须跳过持久回执写盘，避免 90s 刷盘污染回执存储。
+        let req_id = "warm-no-receipt-001";
+        let envelope = controller
+            .execute(
+                authorization.device.clone(),
+                req_id.into(),
+                "warmSession".into(),
+                json!({ "threadId": "codex-thread-warm-check" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(envelope["requestId"], req_id);
+        assert_eq!(envelope["state"], "completed");
+        assert_eq!(envelope["result"]["ok"], true);
+        assert_eq!(envelope["result"]["reason"], "already-warm");
+        let receipt_key = format!("{}:{req_id}", authorization.device.id);
+        assert!(
+            controller.auth.lookup_receipt(&receipt_key).await.is_none(),
+            "warmSession 不应写入持久回执表"
+        );
+
+        controller
+            .engines
+            .codex()
+            .enabled
+            .store(false, Ordering::Release);
+        controller.engines.codex().release().await;
     }
 }

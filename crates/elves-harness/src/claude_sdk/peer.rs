@@ -37,7 +37,8 @@ const PREVIEW_INTERVAL: Duration = Duration::from_millis(120);
 const SNAPSHOT_COALESCE: Duration = Duration::from_millis(25);
 /// 用户要求缩短首条消息的等待：网页输入框开始输入时提前启动 CLI（`shared_warm`）。预热的 CLI 只占用资源、
 /// 还没有真实使用，所以空闲 2 分钟没有发送消息就收回；一旦写入过用户消息，恢复正常的空闲回收时间。
-const WARM_IDLE_STOP: Duration = Duration::from_secs(120);
+/// 与 Antigravity 预热宿主共用 `crate::session_warm::WARM_IDLE_RECLAIM` 单一真源常量。
+const WARM_IDLE_STOP: Duration = crate::session_warm::WARM_IDLE_RECLAIM;
 /// 用户要求缩短操作等待：下游（解析、投影、合并）处理一份共享快照的耗时与体量近似成正比
 /// （实测含 19 MB 历史的会话约 1 秒，并持有会话状态锁的一部分时间）。大会话的相邻两份快照至少隔开
 /// `体量 × 每字节纳秒数`，期间的变化合并为一份最新的；小会话的间隔小于合并等待，不受影响。

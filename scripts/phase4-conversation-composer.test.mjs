@@ -12353,9 +12353,126 @@ test("[LP-0547] warmSessionOnInput：90 秒节流续期、10 项前置门控（�
   assert.equal(attempts, 2);
   h3.fx.composer.dispose();
 
-  // 4) WorkspaceRootApp 输入事件必须调用 composer.warmSessionOnInput
+  // 4) WorkspaceRootApp 与 SideSessionViewParts 输入事件均必须调用同一 composer.warmSessionOnInput
   const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
   assert.match(rootSrc, /composer\.warmSessionOnInput\(/, "WorkspaceRootApp 输入事件必须调用 composer.warmSessionOnInput");
+  const sidePartsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/reader/SideSessionViewParts.tsx"), "utf8");
+  assert.match(sidePartsSrc, /composer\.warmSessionOnInput\(/, "SideSessionViewParts 侧边会话输入事件也必须复用 composer.warmSessionOnInput");
+
+  // 5) 跨后端统一预热（warmSessionUnified: true）：覆盖 AGY/Codex 已有会话与已选项目的新建会话，且按目标键独立 90s 节流
+  let nowUnified = 2_000_000;
+  const fxUnified = await createSendAuxTestFixture({
+    now: () => nowUnified,
+    callImpl: async () => ({ ok: true }),
+  });
+  fxUnified.sessionStore.getState().syncFromCoreState({
+    selectedThreadId: "antigravity-t1",
+    connected: true,
+    readOnly: false,
+  });
+  fxUnified.liveStore.getState().putLiveSnapshot("antigravity-t1", {
+    thread: { id: "antigravity-t1", backend: "antigravity", status: { type: "idle" } },
+    turns: [],
+  });
+  fxUnified.liveStore.getState().putLiveSnapshot("codex-t1", {
+    thread: { id: "codex-t1", backend: "codex", status: { type: "idle" } },
+    turns: [],
+  });
+  const unifiedCaps = { warmSession: true, warmSessionUnified: true };
+  assert.equal(
+    fxUnified.composer.warmSessionOnInput({
+      threadId: "antigravity-t1",
+      backend: "antigravity",
+      text: "hello agy",
+      capabilities: unifiedCaps,
+    }),
+    true,
+    "统一架构下 AGY 空闲已有会话输入必须触发预热",
+  );
+  assert.equal(
+    fxUnified.composer.warmSessionOnInput({
+      threadId: "codex-t1",
+      backend: "codex",
+      text: "hello codex",
+      capabilities: unifiedCaps,
+    }),
+    true,
+    "统一架构下 Codex 空闲已有会话输入必须触发预热",
+  );
+  // 新建会话：缺少 projectId 不预热；带 projectId + instanceId + 合法 permissionMode 触发新建目标预热，且按权限组合独立节流。
+  assert.equal(
+    fxUnified.composer.warmSessionOnInput({
+      threadId: null,
+      creating: true,
+      backend: "antigravity",
+      instanceId: "antigravity:local",
+      projectId: null,
+      text: "no project",
+      capabilities: unifiedCaps,
+    }),
+    false,
+    "新建会话未选项目目录时不得预热",
+  );
+  assert.equal(
+    fxUnified.composer.warmSessionOnInput({
+      threadId: null,
+      creating: true,
+      backend: "antigravity",
+      instanceId: "antigravity:local",
+      projectId: "proj-1",
+      permissionMode: "bypassPermissions",
+      text: "new agy chat",
+      capabilities: unifiedCaps,
+    }),
+    true,
+    "统一架构下已选项目的新建 AGY 会话必须触发目标预热",
+  );
+  assert.equal(
+    fxUnified.composer.warmSessionOnInput({
+      threadId: null,
+      creating: true,
+      backend: "antigravity",
+      instanceId: "antigravity:local",
+      projectId: "proj-1",
+      permissionMode: "bypassPermissions",
+      text: "new agy chat 2",
+      capabilities: unifiedCaps,
+    }),
+    false,
+    "90 秒内同新建目标不得重复预热",
+  );
+  assert.deepEqual(
+    fxUnified.calls.map(c => ({ reqPath: c.reqPath, payload: c.payload })),
+    [
+      { reqPath: "/api/action/warmSession", payload: { threadId: "antigravity-t1" } },
+      { reqPath: "/api/action/warmSession", payload: { threadId: "codex-t1" } },
+      {
+        reqPath: "/api/action/warmSession",
+        payload: {
+          backend: "antigravity",
+          instanceId: "antigravity:local",
+          projectId: "proj-1",
+          permissionMode: "bypassPermissions",
+        },
+      },
+    ],
+  );
+  nowUnified += 91_000;
+  assert.equal(
+    fxUnified.composer.warmSessionOnInput({
+      threadId: null,
+      creating: true,
+      backend: "antigravity",
+      instanceId: "antigravity:local",
+      projectId: "proj-1",
+      permissionMode: "bypassPermissions",
+      text: "renew after 91s",
+      capabilities: unifiedCaps,
+    }),
+    true,
+    "新建目标超过 90 秒后应允许续期预热",
+  );
+  fxUnified.composer.dispose();
 });
 
 // 尾项接线核对（LP-0198 删除确认弹窗文案/按钮/confirming 锁 + LP-0518 projectPendingReceipts 透传）

@@ -2088,13 +2088,15 @@ impl CodexHarness {
                     .await
             }
             CommandAction::Compact => self.compact(id, authorization).await,
+            CommandAction::WarmSession => {
+                self.warm_session_connection(payload, authorization).await
+            }
             CommandAction::EditMessage
             | CommandAction::SetGoal
             | CommandAction::UpdateGoal
             | CommandAction::Create
             | CommandAction::ForkThread
             | CommandAction::DeleteThread
-            | CommandAction::WarmSession
             | CommandAction::CreateSideThread
             | CommandAction::PersistSideThread
             | CommandAction::MarkRead

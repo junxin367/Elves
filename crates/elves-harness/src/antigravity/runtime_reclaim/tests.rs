@@ -7,12 +7,7 @@ use super::super::tests::audit_fixture;
 use super::super::{PendingRequest, PendingRequestKind, input_receipt, projection};
 use super::*;
 
-/// 在已有服务上追加一个空闲会话（独立的假 agy 进程），默认与审计会话属于同一实例。
-async fn add_session(
-    service: &Arc<Antigravity>,
-    id: &str,
-    distribution: Option<&str>,
-) -> Arc<ActiveRuntime> {
+async fn spawn_quiet_node_client() -> Arc<AcpClient> {
     let mut command = crate::process::hidden_tokio_command("node");
     command
         .args(["-e", "process.stdin.resume();"])
@@ -21,6 +16,16 @@ async fn add_session(
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     let (client, _channels) = AcpClient::spawn_command(command).await.unwrap();
+    client
+}
+
+/// 在已有服务上追加一个空闲会话（独立的假 agy 进程），默认与审计会话属于同一实例。
+async fn add_session(
+    service: &Arc<Antigravity>,
+    id: &str,
+    distribution: Option<&str>,
+) -> Arc<ActiveRuntime> {
+    let client = spawn_quiet_node_client().await;
     let runtime = Arc::new(ActiveRuntime::standalone(
         client,
         id.into(),
@@ -1144,4 +1149,77 @@ async fn stopped_wsl_skips_antigravity_discovery_and_sidebar_occupancy_without_w
         Some(&None),
         "已停止 WSL 外部占用查询必须直接短路返回未占用，绝不拉起 wsl.exe python3"
     );
+}
+
+#[tokio::test]
+async fn reclaim_closes_warm_only_host_after_short_warm_idle_and_keeps_used_host_for_normal_idle() {
+    let (_dir, service, _auth, rt) = audit_fixture(QUIET_FIXTURE, false, false).await;
+    // 移除 fixture 独立的非池化 runtime，聚焦测试阶段 2 的共享宿主回收差异。
+    service.runtimes.lock().await.clear();
+    rt.client.close().await;
+
+    let make_bundle = |k: super::super::acp_pool::HostKey| async move {
+        Ok(super::super::acp_pool::ReadyHostBundle {
+            key: k,
+            client: spawn_quiet_node_client().await,
+            init: json!(null),
+            auth: json!(null),
+            gemini_root: None,
+            account: None,
+        })
+    };
+
+    let warm_key = super::super::acp_pool::HostKey {
+        instance_id: "antigravity:local".into(),
+        executable: "agy".into(),
+        cwd_key: "e:\\warm-only".into(),
+        dangerously_skip_permissions: false,
+        app_data_dir: None,
+        auto_compact_override: None,
+    };
+    let used_key = super::super::acp_pool::HostKey {
+        cwd_key: "e:\\used-normal".into(),
+        ..warm_key.clone()
+    };
+
+    // 1) 仅预热、未挂载过会话的宿主（warm_only=true）。
+    let warm_res = service
+        .acp_pool
+        .warm_host_if_absent(warm_key.clone(), "", || make_bundle(warm_key.clone()))
+        .await
+        .unwrap();
+    assert_eq!(warm_res, super::super::acp_pool::WarmHostResult::Warmed);
+
+    // 2) 曾挂载过会话随后解绑空置的普通宿主（warm_only=false）。
+    let (res, _) = service
+        .acp_pool
+        .acquire_or_spawn_for_session(used_key.clone(), None, None, None, || {
+            make_bundle(used_key.clone())
+        })
+        .await
+        .unwrap();
+    let used_host = res.commit_with_token("nid-used", "t-used", 1);
+    service
+        .acp_pool
+        .detach_session_with_token(&used_host, "nid-used", Some(1), true);
+    assert!(!used_host.is_warm_only());
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let short_warm_policy = ReclaimPolicy {
+        idle_after: Duration::from_secs(300),
+        warm_idle_after: Duration::from_millis(15),
+        ..ReclaimPolicy::default()
+    };
+    let reclaimed = service.reclaim_runtimes(&short_warm_policy).await;
+    assert_eq!(
+        reclaimed, 1,
+        "只应回收超时的 warm_only 宿主，保留普通热待机宿主"
+    );
+
+    let remaining = service.acp_pool.snapshot_live_hosts();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, used_host.id);
+    assert!(used_host.client.is_live());
+
+    service.acp_pool.shutdown_all(Duration::from_secs(2)).await;
 }

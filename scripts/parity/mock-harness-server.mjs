@@ -778,6 +778,7 @@ export async function startMockHarnessServer({ assetRoot } = {}) {
             agyOnboardingTerminal: isDesktop,
             codexTurnRetry: true,
             warmSession: true,
+            warmSessionUnified: true,
             quotedReferences: true,
             workspaceMentionSearch: true,
             scheduledMessages: true,

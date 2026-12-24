@@ -12,6 +12,23 @@ struct BackendTarget {
     requested: Option<String>,
 }
 
+/// 实例级路由的后端静态描述，供 Antigravity 与 Claude 共用。
+struct RequestedBackendSpec<C> {
+    backend: &'static str,
+    backend_label: &'static str,
+    transport_name: &'static str,
+    instance_id_of: fn(&C) -> String,
+    map_err: fn(anyhow::Error) -> anyhow::Error,
+}
+
+/// 实例级路由的请求上下文。
+struct RequestedActionContext<'a> {
+    action_kind: &'a HarnessAction,
+    instance_id: Option<&'a str>,
+    payload: &'a Value,
+    authorization: &'a HarnessAuthorization,
+}
+
 impl HarnessController {
     pub(crate) async fn call_backend(
         &self,
@@ -712,7 +729,7 @@ impl HarnessController {
         .map_err(antigravity::api_error)
     }
 
-    /// 新建或实例级 Antigravity 动作路由（models / skills / create）。
+    /// 新建或实例级 Antigravity 动作路由（models / skills / create / warmSession）。
     async fn dispatch_antigravity_requested(
         &self,
         action_kind: &HarnessAction,
@@ -720,56 +737,59 @@ impl HarnessController {
         payload: &Value,
         authorization: &HarnessAuthorization,
     ) -> anyhow::Result<Value> {
-        send_timing::set_backend("antigravity");
-        let selected_config = {
-            let _stage = send_timing::stage("resolveProjectMs");
-            if let Some(id) = instance_id {
-                self.antigravity_instance_config(id).await?
-            } else {
-                self.antigravity_default_config().await?
-            }
+        let spec = RequestedBackendSpec {
+            backend: "antigravity",
+            backend_label: "Antigravity",
+            transport_name: "antigravity-acp-stdio",
+            instance_id_of: antigravity::acp::EnvConfig::instance_id,
+            map_err: antigravity::api_error,
         };
-        send_timing::set_instance_id(&selected_config.instance_id());
-        let cwd = self
-            .resolve_local_project_cwd(payload, "Antigravity", authorization)
-            .await?;
-        let _backend_stage = send_timing::stage("backendTotalMs");
-        execution::Scope::new(
-            self.engines.codex().audit.clone(),
-            action_kind.as_str(),
+        let req = RequestedActionContext {
+            action_kind,
+            instance_id,
             payload,
-            Some(authorization),
+            authorization,
+        };
+        self.run_requested_backend_action(
+            spec,
+            req,
+            async {
+                match instance_id {
+                    Some(id) => self.antigravity_instance_config(id).await,
+                    None => self.antigravity_default_config().await,
+                }
+            },
+            |selected_config, cwd| async move {
+                match action_kind {
+                    HarnessAction::Read(ReadAction::Models) => {
+                        self.engines
+                            .antigravity()
+                            .models_in(selected_config, &cwd, payload["forceReload"] == true)
+                            .await
+                    }
+                    HarnessAction::Read(ReadAction::Skills) => {
+                        self.engines
+                            .antigravity()
+                            .skills_in(selected_config, &cwd, payload["forceReload"] == true)
+                            .await
+                    }
+                    HarnessAction::Command(CommandAction::Create) => {
+                        self.engines
+                            .antigravity()
+                            .create_in(selected_config, payload, &cwd, authorization)
+                            .await
+                    }
+                    HarnessAction::Command(CommandAction::WarmSession) => {
+                        self.engines
+                            .antigravity()
+                            .warm_target_in(selected_config, &cwd, payload, authorization)
+                            .await
+                    }
+                    _ => Err(ApiError::new(400, "此操作需要已创建的 Antigravity 会话").into()),
+                }
+            },
         )
-        .recorded(async {
-            execution::transport(
-                "antigravity-acp-stdio",
-                action_kind.as_str(),
-                *action_kind == HarnessAction::Command(CommandAction::Send),
-            );
-            match action_kind {
-                HarnessAction::Read(ReadAction::Models) => {
-                    self.engines
-                        .antigravity()
-                        .models_in(selected_config, &cwd, payload["forceReload"] == true)
-                        .await
-                }
-                HarnessAction::Read(ReadAction::Skills) => {
-                    self.engines
-                        .antigravity()
-                        .skills_in(selected_config, &cwd, payload["forceReload"] == true)
-                        .await
-                }
-                HarnessAction::Command(CommandAction::Create) => {
-                    self.engines
-                        .antigravity()
-                        .create_in(selected_config, payload, &cwd, authorization)
-                        .await
-                }
-                _ => Err(ApiError::new(400, "此操作需要已创建的 Antigravity 会话").into()),
-            }
-        })
         .await
-        .map_err(antigravity::api_error)
     }
 
     /// 已有 Claude 会话的读写路由。
@@ -899,7 +919,7 @@ impl HarnessController {
         .map_err(claude::api_error)
     }
 
-    /// 新建或实例级 Claude 动作路由（projectTrust / models / skills / create）。
+    /// 新建或实例级 Claude 动作路由（projectTrust / models / skills / create / warmSession）。
     async fn dispatch_claude_requested(
         &self,
         action_kind: &HarnessAction,
@@ -907,62 +927,154 @@ impl HarnessController {
         payload: &Value,
         authorization: &HarnessAuthorization,
     ) -> anyhow::Result<Value> {
-        send_timing::set_backend("claude");
-        let selected_config = {
-            let _stage = send_timing::stage("resolveProjectMs");
-            if let Some(id) = instance_id {
-                self.claude_instance_config(id).await?
-            } else {
-                self.claude_default_config().await?
-            }
+        let spec = RequestedBackendSpec {
+            backend: "claude",
+            backend_label: "Claude",
+            transport_name: "claude-wsl-stdio",
+            instance_id_of: claude::WslConfig::instance_id,
+            map_err: claude::api_error,
         };
-        send_timing::set_instance_id(&selected_config.instance_id());
+        let req = RequestedActionContext {
+            action_kind,
+            instance_id,
+            payload,
+            authorization,
+        };
+        self.run_requested_backend_action(
+            spec,
+            req,
+            async {
+                match instance_id {
+                    Some(id) => self.claude_instance_config(id).await,
+                    None => self.claude_default_config().await,
+                }
+            },
+            |selected_config, cwd| async move {
+                match action_kind {
+                    HarnessAction::Read(ReadAction::ProjectTrust) => {
+                        self.engines
+                            .claude()
+                            .project_trust(selected_config, &cwd, None, None)
+                            .await
+                    }
+                    HarnessAction::Read(ReadAction::Models) => {
+                        self.engines
+                            .claude()
+                            .models_in(selected_config, &cwd, payload["forceReload"] == true)
+                            .await
+                    }
+                    HarnessAction::Read(ReadAction::Skills) => {
+                        self.engines
+                            .claude()
+                            .skills_in(selected_config, &cwd, payload["forceReload"] == true)
+                            .await
+                    }
+                    HarnessAction::Command(CommandAction::Create) => {
+                        self.engines
+                            .claude()
+                            .create_in(selected_config, payload, &cwd, authorization)
+                            .await
+                    }
+                    HarnessAction::Command(CommandAction::WarmSession) => {
+                        self.engines
+                            .claude()
+                            .warm_target_in(&selected_config, authorization)
+                            .await
+                    }
+                    _ => Err(ApiError::new(400, "此操作需要已创建的 Claude 会话").into()),
+                }
+            },
+        )
+        .await
+    }
+
+    async fn run_requested_backend_action<C, FConfig, FBody, FutBody>(
+        &self,
+        spec: RequestedBackendSpec<C>,
+        req: RequestedActionContext<'_>,
+        load_config: FConfig,
+        dispatch: FBody,
+    ) -> anyhow::Result<Value>
+    where
+        FConfig: std::future::Future<Output = anyhow::Result<C>>,
+        FBody: FnOnce(C, String) -> FutBody,
+        FutBody: std::future::Future<Output = anyhow::Result<Value>>,
+    {
+        send_timing::set_backend(spec.backend);
+        let is_warm = *req.action_kind == HarnessAction::Command(CommandAction::WarmSession);
+        let Some(selected_config) = self
+            .resolve_requested_instance_config(is_warm, req.authorization, load_config)
+            .await?
+        else {
+            return Ok(crate::session_warm::WarmOutcome::skipped(
+                crate::session_warm::WarmSkipReason::Unavailable,
+            )
+            .into_json(None, req.instance_id));
+        };
+        send_timing::set_instance_id(&(spec.instance_id_of)(&selected_config));
         let cwd = self
-            .resolve_local_project_cwd(payload, "Claude", authorization)
+            .resolve_requested_project_cwd(
+                req.payload,
+                spec.backend_label,
+                is_warm,
+                req.authorization,
+            )
             .await?;
         let _backend_stage = send_timing::stage("backendTotalMs");
         execution::Scope::new(
             self.engines.codex().audit.clone(),
-            action_kind.as_str(),
-            payload,
-            Some(authorization),
+            req.action_kind.as_str(),
+            req.payload,
+            Some(req.authorization),
         )
         .recorded(async {
             execution::transport(
-                "claude-wsl-stdio",
-                action_kind.as_str(),
-                *action_kind == HarnessAction::Command(CommandAction::Send),
+                spec.transport_name,
+                req.action_kind.as_str(),
+                *req.action_kind == HarnessAction::Command(CommandAction::Send),
             );
-            match action_kind {
-                HarnessAction::Read(ReadAction::ProjectTrust) => {
-                    self.engines
-                        .claude()
-                        .project_trust(selected_config, &cwd, None, None)
-                        .await
-                }
-                HarnessAction::Read(ReadAction::Models) => {
-                    self.engines
-                        .claude()
-                        .models_in(selected_config, &cwd, payload["forceReload"] == true)
-                        .await
-                }
-                HarnessAction::Read(ReadAction::Skills) => {
-                    self.engines
-                        .claude()
-                        .skills_in(selected_config, &cwd, payload["forceReload"] == true)
-                        .await
-                }
-                HarnessAction::Command(CommandAction::Create) => {
-                    self.engines
-                        .claude()
-                        .create_in(selected_config, payload, &cwd, authorization)
-                        .await
-                }
-                _ => Err(ApiError::new(400, "此操作需要已创建的 Claude 会话").into()),
-            }
+            dispatch(selected_config, cwd).await
         })
         .await
-        .map_err(claude::api_error)
+        .map_err(spec.map_err)
+    }
+
+    async fn resolve_requested_instance_config<T, Fut>(
+        &self,
+        is_warm: bool,
+        authorization: &HarnessAuthorization,
+        loader: Fut,
+    ) -> anyhow::Result<Option<T>>
+    where
+        Fut: std::future::Future<Output = anyhow::Result<T>>,
+    {
+        let _stage = send_timing::stage("resolveProjectMs");
+        match loader.await {
+            Ok(cfg) => Ok(Some(cfg)),
+            Err(_) if is_warm => {
+                authorization.check().await?;
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn resolve_requested_project_cwd(
+        &self,
+        payload: &Value,
+        backend_label: &str,
+        is_warm: bool,
+        authorization: &HarnessAuthorization,
+    ) -> anyhow::Result<String> {
+        if is_warm {
+            Ok(self
+                .resolve_local_project_cwd(payload, backend_label, authorization)
+                .await
+                .unwrap_or_default())
+        } else {
+            self.resolve_local_project_cwd(payload, backend_label, authorization)
+                .await
+        }
     }
 
     async fn resolve_local_project_cwd(

@@ -5029,6 +5029,22 @@ async fn warming_does_not_take_over_a_session_held_by_another_application() {
 }
 
 #[tokio::test]
+async fn warm_target_in_skips_new_claude_session_as_unsupported() {
+    let (_directory, service, c) = fixture();
+    let (_auth_directory, auth) = crate::tests::service_dispatch_fixture().await;
+    let reply = service.warm_target_in(&c.config, &auth).await.unwrap();
+    assert_eq!(
+        reply,
+        json!({
+            "ok": true,
+            "instanceId": c.config.instance_id(),
+            "warm": false,
+            "reason": "unsupported"
+        })
+    );
+}
+
+#[tokio::test]
 async fn history_turn_items_scope_returns_single_turn_and_validates_cursor() {
     let (_directory, service, mut c) = fixture();
     c.discovered = false;

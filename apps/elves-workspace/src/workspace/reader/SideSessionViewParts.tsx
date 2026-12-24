@@ -948,10 +948,16 @@ export function findSideHydrateToolTarget(items: ConversationPaneProps["items"],
   return null;
 }
 
-/** 构造侧边会话草稿编辑与文件打开回调集合（含 2A 持久侧边定时时间设置与 4A Claude 目标模式附件前置拦截）。 */
+/** 构造侧边会话草稿编辑、跨后端统一预热与文件打开回调集合（含 2A 持久侧边定时时间设置与 4A Claude 目标模式附件前置拦截）。 */
 export function createSideDraftAndFileHandlers(params: {
   readonly backend?: ConversationBackend;
   readonly updateDraft: (updater: (prev: ComposerDraftPayload) => ComposerDraftPayload) => void;
+  readonly warm?: {
+    readonly composer: ComposerController;
+    readonly threadId: string;
+    readonly instanceId?: string;
+    readonly capabilities?: AuthControllerState["capabilities"];
+  };
   readonly onNotice?: (message: string, isError?: boolean) => void;
   readonly onOpenFile?: ReaderSessionSlotContext["onOpenFile"];
 }): Pick<
@@ -971,9 +977,23 @@ export function createSideDraftAndFileHandlers(params: {
   | "onOpenFileMention"
   | "onOpenFileLink"
 > {
-  const { backend = "codex", updateDraft, onNotice, onOpenFile } = params;
+  const { backend = "codex", updateDraft, warm, onNotice, onOpenFile } = params;
+  // 跨后端统一预热（用户要求 2026-12-24）：侧边会话与主会话共用同一 composer.warmSessionOnInput 入口。
+  const triggerSideWarm = (text: string) => {
+    warm?.composer.warmSessionOnInput({
+      threadId: warm.threadId,
+      backend,
+      instanceId: warm.instanceId,
+      text,
+      creating: false,
+      capabilities: warm.capabilities,
+    });
+  };
   return {
-    onComposerTextChange: text => updateDraft(p => ({ ...p, text })),
+    onComposerTextChange: text => {
+      updateDraft(p => ({ ...p, text }));
+      triggerSideWarm(text);
+    },
     onEditorSnapshotSync: snapshot => {
       let blockedGoal = false;
       updateDraft(p => {
@@ -990,6 +1010,7 @@ export function createSideDraftAndFileHandlers(params: {
         };
       });
       if (blockedGoal) onNotice?.(CLAUDE_GOAL_ATTACHMENTS_UNSUPPORTED_NOTICE, true);
+      triggerSideWarm(snapshot.text);
     },
     onRemoveFileMention: filePath => updateDraft(p => ({ ...p, fileMentions: p.fileMentions.filter(i => i.path !== filePath) })),
     onRemoveSkill: skill => updateDraft(p => ({ ...p, skills: p.skills.filter(i => i.name !== skill.name || i.path !== skill.path) })),

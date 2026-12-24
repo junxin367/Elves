@@ -92,11 +92,31 @@ impl HarnessController {
             collector
         });
         let auth_check_started = Instant::now();
-        let mut authorization = self.authorization(device.clone(), Some(&action));
-        authorization.request_id = Some(request_id.clone());
-        authorization.check().await.map_err(authorization_error)?;
-        if !is_valid_client_request_id(&request_id) {
-            return Err(ApiError::new(400, "需要稳定的客户端请求 ID"));
+        let authorization = self
+            .authorize_client_request(device.clone(), &action, &request_id)
+            .await?;
+        // `warmSession` 为无业务状态变更的旁路预热动作（失败静默、无需跨重启回放）：
+        // 跳过持久回执写盘，避免每 90 秒刷盘污染回执存储或挤占发送/删除回执槽位；仍执行进出双重授权校验。
+        if action == "warmSession" {
+            let outcome = self.call_authorized(&action, payload, &authorization).await;
+            self.authorization(device, None)
+                .check()
+                .await
+                .map_err(|error| authorization_error(error).after_admission())?;
+            return match outcome {
+                Ok(result) => Ok(json!({
+                    "requestId": request_id,
+                    "state": "completed",
+                    "result": result,
+                })),
+                Err(error) => {
+                    if let Some(api) = error.downcast_ref::<ApiError>() {
+                        Err(api.clone())
+                    } else {
+                        Err(ApiError::new(503, error.to_string()))
+                    }
+                }
+            };
         }
         let key = format!("{}:{request_id}", device.id);
         let digest =
@@ -168,6 +188,21 @@ impl HarnessController {
         Ok(value)
     }
 
+    async fn authorize_client_request(
+        self: &Arc<Self>,
+        device: Device,
+        action: &str,
+        request_id: &str,
+    ) -> Result<HarnessAuthorization, ApiError> {
+        let mut authorization = self.authorization(device, Some(action));
+        authorization.request_id = Some(request_id.to_owned());
+        authorization.check().await.map_err(authorization_error)?;
+        if !is_valid_client_request_id(request_id) {
+            return Err(ApiError::new(400, "需要稳定的客户端请求 ID"));
+        }
+        Ok(authorization)
+    }
+
     /// 供客户端在主动中止未获响应的写请求且查回执 404 后，原子封口作废未受理的 `target_request_id`：
     /// - 刷盘成功后才向客户端确认 `abandoned: true`，彻底阻断迟到幽灵请求后续抵达时重复执行；
     /// - 若原请求实际已被服务端受理，则原样返回真实回执状态（`abandoned: false`）且不覆盖原记录。
@@ -177,12 +212,9 @@ impl HarnessController {
         request_id: String,
         target_request_id: String,
     ) -> Result<Value, ApiError> {
-        let mut authorization = self.authorization(device.clone(), Some("abandonReceipt"));
-        authorization.request_id = Some(request_id.clone());
-        authorization.check().await.map_err(authorization_error)?;
-        if !is_valid_client_request_id(&request_id) {
-            return Err(ApiError::new(400, "需要稳定的客户端请求 ID"));
-        }
+        let _authorization = self
+            .authorize_client_request(device.clone(), "abandonReceipt", &request_id)
+            .await?;
         if !is_valid_client_request_id(&target_request_id) || target_request_id == request_id {
             return Err(ApiError::new(400, "待作废的目标回执 ID 无效"));
         }

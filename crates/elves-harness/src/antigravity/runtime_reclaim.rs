@@ -36,6 +36,8 @@ use super::{ActiveRuntime, Antigravity};
 pub(super) struct ReclaimPolicy {
     /// 距最近一次收发帧超过多久视为空闲（用户确认的默认值 5 分钟）。
     pub idle_after: Duration,
+    /// 仅由 `warmSession` 预热拉起且尚未挂载过任何会话的空宿主回收上限（跨后端统一 120 秒，见 `session_warm::WARM_IDLE_RECLAIM`）。
+    pub warm_idle_after: Duration,
     /// 同一实例最多保留的会话进程数（用户确认的默认值 8）。
     pub max_per_instance: usize,
     /// 因数量超限被关闭的进程至少要安静多久，避免刚收尾的会话被立刻关掉。
@@ -50,6 +52,7 @@ impl Default for ReclaimPolicy {
     fn default() -> Self {
         Self {
             idle_after: Duration::from_secs(5 * 60),
+            warm_idle_after: crate::session_warm::WARM_IDLE_RECLAIM,
             max_per_instance: 8,
             cap_min_idle: Duration::from_secs(30),
             background_pin_max: Duration::from_secs(4 * 60 * 60),
@@ -342,29 +345,36 @@ impl Antigravity {
                 }
             } else if state == HostState::Active
                 && let Some(empty_for) = host.empty_for()
-                && empty_for >= policy.idle_after
-                && self
-                    .acp_pool
-                    .try_close_host_if_empty(
-                        host.clone(),
-                        policy.graceful_wait,
-                        false,
-                        policy.idle_after,
-                    )
-                    .await
             {
-                reclaimed += 1;
-                let _ = self.diagnostic_logger.append(
-                    "harness.antigravity_runtime_reclaim",
-                    json!({
-                        "scope": "host",
-                        "hostId": host.id,
-                        "instanceId": host.key.instance_id,
-                        "reason": "hostIdle",
-                        "idleMs": empty_for.as_millis() as u64,
-                    }),
-                );
-                continue;
+                let precheck_limit = if host.is_warm_only() {
+                    policy.warm_idle_after.min(policy.idle_after)
+                } else {
+                    policy.idle_after
+                };
+                if empty_for >= precheck_limit
+                    && let Some(reason) = self
+                        .acp_pool
+                        .try_close_idle_active_host(
+                            host.clone(),
+                            policy.graceful_wait,
+                            policy.idle_after,
+                            policy.warm_idle_after,
+                        )
+                        .await
+                {
+                    reclaimed += 1;
+                    let _ = self.diagnostic_logger.append(
+                        "harness.antigravity_runtime_reclaim",
+                        json!({
+                            "scope": "host",
+                            "hostId": host.id,
+                            "instanceId": host.key.instance_id,
+                            "reason": reason,
+                            "idleMs": empty_for.as_millis() as u64,
+                        }),
+                    );
+                    continue;
+                }
             }
             remaining_by_instance
                 .entry(host.key.instance_id.clone())
