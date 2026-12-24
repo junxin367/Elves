@@ -102,6 +102,15 @@ impl Primary {
             .clone()
     }
 
+    #[cfg(test)]
+    pub(super) fn set_frp_for_test(&self, origin: &str, ingress: &str) {
+        *self.selection.write().unwrap_or_else(|e| e.into_inner()) = Selection {
+            provider: Provider::Frp,
+            origin: Some(origin.into()),
+            ingress: Some(ingress.into()),
+        };
+    }
+
     pub fn permits_frp(&self, id: Option<&str>) -> bool {
         let selection = self.selection.read().unwrap_or_else(|e| e.into_inner());
         selection.provider == Provider::Frp

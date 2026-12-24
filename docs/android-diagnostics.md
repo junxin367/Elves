@@ -72,7 +72,7 @@ Android 网页的 GET `/api/session` 和 `/api/channels` 请求会附加单独�
 %USERPROFILE%\.elves\elves.log
 ```
 
-用手机报告中的 `requestId` 对照该文件里的 `remote_access.connection_request` 记录。HTTP 阶段包括 `received`、`response_headers_ready` 和必要时的 `request_cancelled`；WebSocket 记录包括 `websocket_opened`、`websocket_handler_ended` 及 `closeCode`。HTTP 请求到达服务端但握手被拒绝时，仍有入站和响应状态记录，只是没有 `websocket_opened`。响应头就绪不证明手机已收全；找不到服务端记录时也要先排除日志范围、轮转或丢弃，不能直接断定网络故障。服务端日志不保存其他查询参数值。
+用手机报告中的 `requestId` 对照该文件里的 `remote_access.connection_request` 记录。HTTP 阶段包括 `received`、`response_headers_ready` 和必要时的 `request_cancelled`；WebSocket 记录包括 `websocket_opened`、`websocket_handler_ended`、`closeCode` 以及 `receive_failed` 时的脱敏底层错误 `closeDetail`。拒绝响应（`status >= 400`）额外附带 `httpVersion`、`host`、`uriAuthority`（若有）、`peerAddr` 与脱敏 `headers`（凭证、Cookie、Token、密钥、WS 子协议等替换为 `[REDACTED]`，`Referer` 仅保留 `origin + path`，查询串参数值永不落盘）；命中 FRP 入口校验 `403` 时还会记录 `frpCheck`（`activeFrp`/`activeHost`/`hasFrpIngress`/`acceptedFrpIngress`），未带 `diag` 的 FRP `403` 则以 `phase=frp_rejected` 按 10 秒窗口限流记录。成功响应（`200`/`101`）不附带请求头与对端地址，响应头就绪也不证明手机已收全；找不到服务端记录时也要先排除日志范围、轮转或丢弃，不能直接断定网络故障。
 
 ## 排查时的使用方式
 

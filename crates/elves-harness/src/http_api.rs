@@ -571,6 +571,11 @@ pub(super) async fn access_boundary(
         request.uri(),
         state.controller.diagnostic_logger(),
     );
+    // 用户要求（2026-12-23）：拒绝响应（如 403 FRP 入口校验）补记脱敏请求头与连接上下文；
+    // 须在 access_boundary_response 改写头之前采集快照，且仅在 status >= 400 时落盘。
+    let request_snapshot = diagnostic
+        .as_ref()
+        .map(|_| request_diag::RequestDiagnosticSnapshot::capture(&request));
     if let Some(diagnostic) = &diagnostic {
         request.extensions_mut().insert(diagnostic.context.clone());
     }
@@ -578,8 +583,20 @@ pub(super) async fn access_boundary(
     if let Some(diagnostic) = &mut diagnostic {
         // 响应头已生成不代表手机已经收全；诊断不得把这一步写成客户端成功。
         let reason = response.extensions().get::<RejectReason>();
-        diagnostic
-            .response_headers_ready(response.status(), reason.map(|reason| reason.0.as_str()));
+        let is_rejected = response.status().as_u16() >= 400;
+        let frp_check = is_rejected
+            .then(|| {
+                response
+                    .extensions()
+                    .get::<request_diag::FrpBoundaryDiagnostic>()
+            })
+            .flatten();
+        diagnostic.response_headers_ready(
+            response.status(),
+            reason.map(|reason| reason.0.as_str()),
+            is_rejected.then_some(request_snapshot.as_ref()).flatten(),
+            frp_check,
+        );
     }
     response
 }
@@ -627,8 +644,10 @@ impl ConnectionDiagnosticContext {
         phase: &'static str,
         started: Instant,
         status: Option<u16>,
-        close: Option<(&'static str, Option<u16>)>,
+        close: Option<(&'static str, Option<u16>, Option<&str>)>,
         reason: Option<&str>,
+        request_snapshot: Option<&request_diag::RequestDiagnosticSnapshot>,
+        frp_check: Option<&request_diag::FrpBoundaryDiagnostic>,
     ) {
         let mut detail = json!({
             "requestId": self.request_id,
@@ -638,13 +657,19 @@ impl ConnectionDiagnosticContext {
             "status": status,
             "durationMs": started.elapsed().as_millis() as u64
         });
-        if let Some((reason, code)) = close {
+        if let Some((reason, code, close_detail)) = close {
             detail["closeReason"] = json!(reason);
             detail["closeCode"] = json!(code);
+            if let Some(close_detail) = close_detail {
+                detail["closeDetail"] = json!(close_detail);
+            }
         }
-        // 只记录服务端自己的拒绝说明（固定文案），不含请求的地址、查询串或凭证。
+        // 记录服务端固定拒绝说明；拒绝响应（status >= 400）额外附带脱敏请求头与连接上下文，不含查询串参数值或凭证。
         if let Some(reason) = reason {
             detail["reason"] = json!(reason);
+        }
+        if let Some(snapshot) = request_snapshot {
+            snapshot.apply_to_detail(&mut detail, frp_check);
         }
         let _ = self
             .logger
@@ -672,11 +697,17 @@ impl ConnectionRequestDiagnostic {
         };
         diagnostic
             .context
-            .record("received", diagnostic.started, None, None, None);
+            .record("received", diagnostic.started, None, None, None, None, None);
         Some(diagnostic)
     }
 
-    pub(super) fn response_headers_ready(&mut self, status: StatusCode, reason: Option<&str>) {
+    pub(super) fn response_headers_ready(
+        &mut self,
+        status: StatusCode,
+        reason: Option<&str>,
+        request_snapshot: Option<&request_diag::RequestDiagnosticSnapshot>,
+        frp_check: Option<&request_diag::FrpBoundaryDiagnostic>,
+    ) {
         self.response_ready = true;
         self.context.record(
             "response_headers_ready",
@@ -684,6 +715,8 @@ impl ConnectionRequestDiagnostic {
             Some(status.as_u16()),
             None,
             reason,
+            request_snapshot,
+            frp_check,
         );
     }
 }
@@ -691,8 +724,15 @@ impl ConnectionRequestDiagnostic {
 impl Drop for ConnectionRequestDiagnostic {
     fn drop(&mut self) {
         if !self.response_ready {
-            self.context
-                .record("request_cancelled", self.started, None, None, None);
+            self.context.record(
+                "request_cancelled",
+                self.started,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
         }
     }
 }
@@ -702,6 +742,7 @@ pub(super) struct WebSocketConnectionDiagnostic {
     pub(super) started: Instant,
     pub(super) close_reason: &'static str,
     pub(super) close_code: Option<u16>,
+    pub(super) close_detail: Option<String>,
 }
 
 impl WebSocketConnectionDiagnostic {
@@ -711,11 +752,14 @@ impl WebSocketConnectionDiagnostic {
             started: Instant::now(),
             close_reason: "task_cancelled",
             close_code: None,
+            close_detail: None,
         };
         diagnostic.context.record(
             "websocket_opened",
             diagnostic.started,
             Some(101),
+            None,
+            None,
             None,
             None,
         );
@@ -729,7 +773,13 @@ impl Drop for WebSocketConnectionDiagnostic {
             "websocket_handler_ended",
             self.started,
             Some(101),
-            Some((self.close_reason, self.close_code)),
+            Some((
+                self.close_reason,
+                self.close_code,
+                self.close_detail.as_deref(),
+            )),
+            None,
+            None,
             None,
         );
     }
@@ -903,7 +953,26 @@ pub(super) async fn access_boundary_response(
     if (frp_ingress.is_some() && !(active_host && accepted_frp_ingress))
         || (active_frp && active_host && !accepted_frp_ingress)
     {
-        return ApiError::new(403, "FRP 入口尚未生效或请求未经过已验证的入口").into_response();
+        let frp_diag = request_diag::FrpBoundaryDiagnostic {
+            active_frp,
+            active_host,
+            has_frp_ingress: frp_ingress.is_some(),
+            accepted_frp_ingress,
+        };
+        let reason = "FRP 入口尚未生效或请求未经过已验证的入口";
+        // 用户要求（2026-12-23）：无 diag 参数但命中 FRP 403 的请求同样限流落盘脱敏快照，避免后续排查盲区。
+        if request
+            .extensions()
+            .get::<ConnectionDiagnosticContext>()
+            .is_none()
+        {
+            let snapshot = request_diag::RequestDiagnosticSnapshot::capture(&request);
+            let logger = state.controller.diagnostic_logger();
+            request_diag::record_untracked_frp_rejection(&logger, &snapshot, &frp_diag, reason);
+        }
+        let mut response = ApiError::new(403, reason).into_response();
+        response.extensions_mut().insert(frp_diag);
+        return response;
     }
     let secondary_origins = if state.desktop {
         Vec::new()
@@ -2721,6 +2790,7 @@ pub(super) fn load_devices(path: &std::path::Path) -> Vec<Device> {
 
 mod events_stream;
 mod media;
+mod request_diag;
 mod validation;
 pub(crate) use events_stream::*;
 pub(crate) use media::*;

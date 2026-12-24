@@ -558,8 +558,14 @@ pub(crate) async fn stream_websocket_events(
                         }
                     }
                     Some(Ok(_)) => {}
-                    Some(Err(_)) => {
+                    Some(Err(error)) => {
                         close("receive_failed", None);
+                        if let Some(diagnostic) = &mut diagnostic {
+                            diagnostic.close_detail = Some(super::request_diag::sanitize_diag_text(
+                                &error.to_string(),
+                                super::request_diag::MAX_DIAG_CLOSE_DETAIL_CHARS,
+                            ));
+                        }
                         break;
                     }
                     None => {

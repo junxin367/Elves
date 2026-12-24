@@ -838,7 +838,7 @@ async fn connection_diagnostics_cover_http_boundaries_websocket_and_cancellation
             enabled: true,
             ..RemoteAccessSettings::default()
         },
-        false,
+        true,
     )
     .await;
     let address = server.address;
@@ -869,6 +869,11 @@ async fn connection_diagnostics_cover_http_boundaries_websocket_and_cancellation
         }
         if let Some(host) = host {
             request = request.header("Host", host);
+            request = request.header("Authorization", "Bearer private-auth-token");
+            request = request.header(
+                "Referer",
+                "http://entry.example:39399/chat?token=private-referer-token#private-frag",
+            );
         }
         assert_eq!(request.send().await.unwrap().status().as_u16(), expected);
     }
@@ -920,10 +925,11 @@ async fn connection_diagnostics_cover_http_boundaries_websocket_and_cancellation
     let text = std::fs::read_to_string(&log_path).unwrap();
     for secret in [
         "private-fixture-cookie",
+        "private-auth-token",
+        "private-referer-token",
+        "private-frag",
         "private-query-value",
-        "private-rejected-host",
         "private-client-close-reason",
-        "127.0.0.1",
     ] {
         assert!(!text.contains(secret), "diagnostics leaked {secret}");
     }
@@ -953,7 +959,7 @@ async fn connection_diagnostics_cover_http_boundaries_websocket_and_cancellation
         assert_eq!(response["status"], status);
         assert_eq!(response["method"], "GET");
         assert!(response["durationMs"].as_u64().is_some());
-        // 拒绝时记下服务端自己的说明，便于区分地址、来源和凭证问题；成功响应不带原因。
+        // 拒绝时记下服务端说明及脱敏请求头/连接上下文；成功响应不附带请求头，避免日志膨胀。
         // 400 的握手失败由框架直接拒绝，不经过 ApiError，不要求原因。
         if status != 400 {
             assert_eq!(
@@ -962,7 +968,40 @@ async fn connection_diagnostics_cover_http_boundaries_websocket_and_cancellation
                 "{response}"
             );
         }
+        if status >= 400 {
+            assert!(response["httpVersion"].as_str().is_some(), "{response}");
+            assert!(response["host"].as_str().is_some(), "{response}");
+            assert!(
+                response["peerAddr"]
+                    .as_str()
+                    .is_some_and(|peer| peer.starts_with("127.0.0.1:")),
+                "{response}"
+            );
+            assert!(response["headers"].is_object(), "{response}");
+        } else {
+            assert!(response.get("headers").is_none(), "{response}");
+            assert!(response.get("peerAddr").is_none(), "{response}");
+            assert!(response.get("frpCheck").is_none(), "{response}");
+        }
     }
+    let host_rejected = records
+        .iter()
+        .find(|record| {
+            record["requestId"] == "http-host-rejected"
+                && record["phase"] == "response_headers_ready"
+        })
+        .unwrap();
+    assert_eq!(host_rejected["host"], "private-rejected-host.example");
+    assert_eq!(
+        host_rejected["headers"]["host"],
+        "private-rejected-host.example"
+    );
+    assert_eq!(host_rejected["headers"]["cookie"], "[REDACTED]");
+    assert_eq!(host_rejected["headers"]["authorization"], "[REDACTED]");
+    assert_eq!(
+        host_rejected["headers"]["referer"],
+        "http://entry.example:39399/chat"
+    );
     let closed = records
         .iter()
         .find(|record| record["phase"] == "websocket_handler_ended")
@@ -970,6 +1009,7 @@ async fn connection_diagnostics_cover_http_boundaries_websocket_and_cancellation
     assert_eq!(closed["requestId"], "ws-ready");
     assert_eq!(closed["closeReason"], "peer_close");
     assert_eq!(closed["closeCode"], 1000);
+    assert!(closed.get("closeDetail").is_none(), "{closed}");
     let cancelled = records
         .iter()
         .find(|record| record["phase"] == "request_cancelled")
@@ -991,6 +1031,228 @@ async fn connection_diagnostics_cover_http_boundaries_websocket_and_cancellation
         200
     );
     server.shutdown().await;
+}
+
+#[tokio::test]
+async fn connection_diagnostics_capture_frp_check_untracked_rejections_and_ws_receive_error() {
+    use axum::Extension;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let (directory, state) = login_lock_test_state();
+    let log_path = directory.path().join("frp-ws-diagnostics.jsonl");
+    let logger = state.controller.diagnostic_logger();
+    logger.set_path(Some(log_path.clone()));
+    register_test_device(
+        &state.controller,
+        "frp-diag-fixture",
+        "frp-diag-fixture",
+        "private-frp-cookie",
+        120_000,
+    )
+    .await;
+    state
+        .controller
+        .tunnel
+        .primary()
+        .set_frp_for_test("http://frp.example:39399", "verified-frp-ingress");
+
+    let settings = RemoteAccessSettings {
+        enabled: true,
+        ..RemoteAccessSettings::default()
+    };
+    let frp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let frp_addr = frp_listener.local_addr().unwrap();
+    let frp_router = web_router(state.controller.clone(), settings.clone()).layer(Extension(
+        frp_tunnel::Ingress("verified-frp-ingress".into()),
+    ));
+    let frp_task = tokio::spawn(async move {
+        axum::serve(
+            frp_listener,
+            frp_router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let direct_server = spawn_test_web_server(state.controller.clone(), settings, true).await;
+    let client = local_no_proxy_client();
+    let cookie = format!("{COOKIE_NAME}=private-frp-cookie");
+
+    // 1. 经过已验证 FRP 端口但 Host 不匹配（如改写为 IP / 丢失端口）。
+    assert_eq!(
+        client
+            .get(format!(
+                "http://{frp_addr}/api/session?diag=http-frp-bad-host&secret=private-frp-query"
+            ))
+            .header("Host", "203.0.113.9:39399")
+            .header("Cookie", &cookie)
+            .header("X-Forwarded-For", "198.51.100.7")
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        403
+    );
+    // 2. 带公网 Host 但未经过已验证 FRP 监听端口（直连 45222 类场景）。
+    assert_eq!(
+        client
+            .get(format!(
+                "http://{}/api/session?diag=http-frp-no-ingress",
+                direct_server.address
+            ))
+            .header("Host", "frp.example:39399")
+            .header("Cookie", &cookie)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        403
+    );
+    // 3. 未带 diag 的 FRP 403 请求也记录脱敏快照，并在 10s 去重窗口内抑制重复记录。
+    for _ in 0..2 {
+        assert_eq!(
+            client
+                .get(format!(
+                    "http://{frp_addr}/api/session?token=private-untracked-token"
+                ))
+                .header("Host", "203.0.113.10:39399")
+                .header("Cookie", &cookie)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16(),
+            403
+        );
+    }
+
+    // 4. WebSocket 超限消息触发 receive_failed，日志保留脱敏 closeDetail。
+    let mut ws_req = format!("ws://{frp_addr}/api/events/ws?diag=ws-receive-fail")
+        .into_client_request()
+        .unwrap();
+    ws_req
+        .headers_mut()
+        .insert("host", "frp.example:39399".parse().unwrap());
+    ws_req
+        .headers_mut()
+        .insert("cookie", cookie.parse().unwrap());
+    let (mut socket, response) = tokio_tungstenite::connect_async(ws_req).await.unwrap();
+    assert_eq!(response.status().as_u16(), 101);
+    let _ = socket.next().await.unwrap().unwrap();
+    let _ = socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            "x".repeat(300 * 1024).into(),
+        ))
+        .await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let text = std::fs::read_to_string(&log_path).unwrap();
+            if text.contains("\"ws-receive-fail\"")
+                && text.contains("\"phase\":\"websocket_handler_ended\"")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let text = std::fs::read_to_string(&log_path).unwrap();
+    for secret in [
+        "private-frp-cookie",
+        "private-frp-query",
+        "private-untracked-token",
+    ] {
+        assert!(!text.contains(secret), "diagnostics leaked {secret}");
+    }
+    let records: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|record| record["event"] == "remote_access.connection_request")
+        .map(|record| record["detail"].clone())
+        .collect();
+
+    let bad_host = records
+        .iter()
+        .find(|r| r["requestId"] == "http-frp-bad-host" && r["phase"] == "response_headers_ready")
+        .unwrap();
+    assert_eq!(bad_host["host"], "203.0.113.9:39399");
+    assert!(
+        bad_host["peerAddr"]
+            .as_str()
+            .is_some_and(|peer| peer.starts_with("127.0.0.1:")),
+        "{bad_host}"
+    );
+    assert_eq!(bad_host["headers"]["cookie"], "[REDACTED]");
+    assert_eq!(bad_host["headers"]["x-forwarded-for"], "198.51.100.7");
+    assert_eq!(
+        bad_host["frpCheck"],
+        json!({
+            "activeFrp": true,
+            "activeHost": false,
+            "hasFrpIngress": true,
+            "acceptedFrpIngress": true
+        })
+    );
+
+    let no_ingress = records
+        .iter()
+        .find(|r| r["requestId"] == "http-frp-no-ingress" && r["phase"] == "response_headers_ready")
+        .unwrap();
+    assert_eq!(no_ingress["host"], "frp.example:39399");
+    assert!(
+        no_ingress["peerAddr"]
+            .as_str()
+            .is_some_and(|peer| peer.starts_with("127.0.0.1:")),
+        "{no_ingress}"
+    );
+    assert_eq!(
+        no_ingress["frpCheck"],
+        json!({
+            "activeFrp": true,
+            "activeHost": true,
+            "hasFrpIngress": false,
+            "acceptedFrpIngress": false
+        })
+    );
+
+    let untracked: Vec<_> = records
+        .iter()
+        .filter(|r| r["phase"] == "frp_rejected")
+        .collect();
+    assert_eq!(untracked.len(), 1);
+    assert!(untracked[0]["requestId"].is_null());
+    assert_eq!(untracked[0]["path"], "/api/session");
+    assert_eq!(untracked[0]["host"], "203.0.113.10:39399");
+    assert!(
+        untracked[0]["peerAddr"]
+            .as_str()
+            .is_some_and(|peer| peer.starts_with("127.0.0.1:")),
+        "{}",
+        untracked[0]
+    );
+    assert_eq!(untracked[0]["headers"]["cookie"], "[REDACTED]");
+    assert_eq!(untracked[0]["suppressedPrevious"], 0);
+    assert_eq!(untracked[0]["frpCheck"]["activeHost"], false);
+
+    let ws_ended = records
+        .iter()
+        .find(|r| r["requestId"] == "ws-receive-fail" && r["phase"] == "websocket_handler_ended")
+        .unwrap();
+    assert_eq!(ws_ended["closeReason"], "receive_failed");
+    assert!(
+        ws_ended["closeDetail"]
+            .as_str()
+            .is_some_and(|detail| !detail.is_empty()),
+        "{ws_ended}"
+    );
+
+    frp_task.abort();
+    direct_server.shutdown().await;
 }
 
 #[tokio::test]

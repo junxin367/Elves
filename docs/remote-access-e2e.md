@@ -342,7 +342,7 @@ PR 工作流的“远程会话回归证据校验测试”运行上述四组 Node
 - `connection.state`、`stream.*`：连接状态变化、事件流建立/错误和实际重试等待。
 - `socket.*`、`worker.*`：握手、关闭码 `closeCode`、是否正常关闭 `wasClean`、重试与超时。只记录连接转换；不采集消息帧或逐个心跳。worker 转交的诊断消息不刷新业务心跳时间。
 - `http.*`：每次请求的独立诊断 `requestId`。Android 的 `/api/session`、`/api/channels` 探测与 WS 握手在 `diag` 参数携带该标识；业务写入的幂等 ID、请求正文和请求次数保持原样。
-- 服务端 `remote_access.connection_request`：同一 `requestId` 的 `received`、`response_headers_ready`、`request_cancelled`，以及 `websocket_opened`、`websocket_handler_ended`。只保留固定路径、状态、耗时和固定关闭原因，不记录原始查询、headers、IP 或关闭文案。
+- 服务端 `remote_access.connection_request`：同一 `requestId` 的 `received`、`response_headers_ready`、`request_cancelled`，以及 `websocket_opened`、`websocket_handler_ended`。成功响应只保留固定路径、状态、耗时；拒绝响应（`status >= 400`）及未带 `diag` 的 FRP 入口校验 `403`（`phase=frp_rejected`，10 秒限流）额外记录 `httpVersion`、`host`、`uriAuthority`（若有）、`peerAddr`、脱敏 `headers` 与 `frpCheck`（命中 FRP 校验时）；WebSocket `receive_failed` 附带脱敏底层错误 `closeDetail`。查询串参数值、敏感请求头凭证（替换为 `[REDACTED]`）和客户端主动关闭文案始终不落盘。
 
 | 手机与电脑的对应记录 | 可支持的判断 |
 | --- | --- |
