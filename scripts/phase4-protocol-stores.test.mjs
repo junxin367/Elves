@@ -14571,3 +14571,248 @@ test("发送前防抖旧草稿在切走会话后仍须清理，且不得误删�
     assert.equal(adapter.peekDraftSync("s1", "t-async").record, null, "旧异步 saveDraft 晚到不得覆盖 deleteDraft 后的空缓存");
   }
 });
+
+test("草稿自动保存防抖支持 maxWait、IME 组词挂起、失焦/发送强冲刷及跨刷新基线与外部同步采样", async () => {
+  const server = await getSweepSsrServer();
+  const composerCtrlMod = await server.ssrLoadModule("/src/workspace/runtime/composerController.ts");
+  const composerModelMod = await server.ssrLoadModule("/src/workspace/conversation/composerModel.ts");
+  const emptyDraft = {
+    fileMentions: [],
+    skills: [],
+    inlineQuotes: [],
+    quotes: [],
+    attachments: [],
+    goalMode: false,
+    scheduledAtMs: null,
+  };
+
+  // 1) createDebouncedDraftSaver：300ms 防抖、1000ms maxWait、IME 组词挂起与强制 flush
+  {
+    let nowMs = 0;
+    let nextTimerId = 1;
+    const timers = new Map();
+    const advanceTo = targetMs => {
+      while (true) {
+        let earliest = null;
+        for (const [id, entry] of timers.entries()) {
+          if (entry.due <= targetMs && (!earliest || entry.due < earliest.due)) {
+            earliest = { id, ...entry };
+          }
+        }
+        if (!earliest) break;
+        nowMs = earliest.due;
+        timers.delete(earliest.id);
+        earliest.cb();
+      }
+      nowMs = targetMs;
+    };
+    let dirty = false;
+    let flushes = 0;
+    const saver = composerModelMod.createDebouncedDraftSaver({
+      isDirty: () => dirty,
+      onFlush: () => {
+        if (!dirty) return;
+        dirty = false;
+        flushes += 1;
+      },
+      setTimer: (cb, ms) => {
+        const id = nextTimerId++;
+        timers.set(id, { due: nowMs + ms, cb });
+        return id;
+      },
+      clearTimer: id => {
+        timers.delete(id);
+      },
+    });
+
+    // 连续高速输入（每 200ms 一次），300ms 防抖不断重置，但 1000ms maxWait 仍须强制落盘
+    dirty = true;
+    saver.schedule();
+    advanceTo(200);
+    saver.schedule();
+    advanceTo(400);
+    saver.schedule();
+    advanceTo(600);
+    saver.schedule();
+    advanceTo(800);
+    saver.schedule();
+    assert.equal(flushes, 0, "1000ms 内连续敲字尚未触发 maxWait");
+    advanceTo(1000);
+    assert.equal(flushes, 1, "持续高速输入达到 1000ms maxWait 时须强制落盘");
+
+    // IME 组词期间即使停顿超过 300ms / 1000ms 也不得自动落盘中间态拼音
+    dirty = true;
+    saver.setComposing(true);
+    saver.schedule();
+    advanceTo(2500);
+    assert.equal(flushes, 1, "IME 组词中不得把半截拼音写入草稿存储");
+    saver.setComposing(false);
+    advanceTo(2799);
+    assert.equal(flushes, 1, "上屏后未满 300ms 仍等待防抖");
+    advanceTo(2800);
+    assert.equal(flushes, 2, "上屏后 300ms 须正常保存终稿");
+
+    // 失焦/发送强冲刷：即使仍处于组词标记下也能立刻落盘并重置组词态
+    dirty = true;
+    saver.setComposing(true);
+    saver.schedule();
+    saver.flush({ resetComposing: true });
+    assert.equal(flushes, 3, "flush 须立刻保存脏草稿");
+    assert.equal(saver.isComposing(), false, "resetComposing 须复位组词态");
+  }
+
+  // 2) captureDraftBaseline 在缓存未命中时通过 peekSync 同步采样外部/他页旧草稿，且不破坏 LP-0141 空稿保护
+  {
+    const disk = new Map();
+    const storageKey = "elves:drafts:ext-test:draft:s1:t-ext";
+    disk.set(
+      storageKey,
+      JSON.stringify({
+        ...emptyDraft,
+        key: "t-ext",
+        scope: "s1",
+        text: "他页旧拼音 wo",
+        updatedAtMs: 123456,
+      }),
+    );
+    const adapter = composerModelMod.createDraftPersistenceAdapter(
+      {
+        get: k => disk.get(k) ?? null,
+        peekSync: k => ({ hit: true, value: disk.get(k) ?? null }),
+        set: (k, v) => {
+          disk.set(k, v);
+        },
+        remove: k => {
+          disk.delete(k);
+        },
+      },
+      "elves:drafts:ext-test",
+    );
+    const baseline = adapter.captureDraftBaseline("s1", "t-ext");
+    assert.equal(baseline.hasSnapshot, true, "未在本页加载过的外部旧草稿须经 peekSync 纳入发送前基线");
+    assert.equal(baseline.storedUpdatedAtMs, 123456);
+    assert.equal(baseline.storedRecord?.text, "他页旧拼音 wo");
+    const stored = await adapter.loadDraft("s1", "t-ext");
+    assert.equal(adapter.matchesUntouchedDraftBaseline("s1", "t-ext", stored, baseline), true);
+    assert.equal(
+      adapter.matchesUntouchedDraftBaseline("s1", "t-ext", { ...stored, updatedAtMs: 123457 }, baseline),
+      false,
+      "外部更新 updatedAtMs 后不得误判为未改动旧快照",
+    );
+
+    const disk2 = new Map();
+    disk2.set(storageKey, JSON.stringify({ ...emptyDraft, key: "t-ext", scope: "s1", text: "他页新稿", updatedAtMs: 222222 }));
+    const adapter2 = composerModelMod.createDraftPersistenceAdapter(
+      {
+        get: k => disk2.get(k) ?? null,
+        peekSync: k => ({ hit: true, value: disk2.get(k) ?? null }),
+        set: (k, v) => {
+          disk2.set(k, v);
+        },
+        remove: k => {
+          disk2.delete(k);
+        },
+      },
+      "elves:drafts:ext-test",
+    );
+    assert.equal(adapter2.captureDraftBaseline("s1", "t-ext").hasSnapshot, true);
+    await adapter2.saveDraft("s1", "t-ext", { ...emptyDraft, text: "" });
+    assert.ok(disk2.has(storageKey), "captureDraftBaseline 不得污染缓存从而绕过 LP-0141 空稿不删他页新稿保护");
+  }
+
+  // 3) 202 pending 期间刷新页面：紧凑 preSendDraftBaseline 随 receiptStore 持久化并在重载后结案清理旧快照、保留新编辑
+  {
+    const runReloadScenario = async ({ editAfterReload }) => {
+      const disk = new Map();
+      const lsMap = new Map();
+      const mockStorage = {
+        getItem: k => lsMap.get(k) ?? null,
+        setItem: (k, v) => {
+          lsMap.set(k, String(v));
+        },
+        removeItem: k => {
+          lsMap.delete(k);
+        },
+        key: i => [...lsMap.keys()][i] ?? null,
+        get length() {
+          return lsMap.size;
+        },
+      };
+      const backing = {
+        get: k => disk.get(k) ?? null,
+        peekSync: k => ({ hit: true, value: disk.get(k) ?? null }),
+        set: (k, v) => {
+          disk.set(k, v);
+        },
+        remove: k => {
+          disk.delete(k);
+        },
+      };
+      const makeCtrl = (receipt, sessionStore, live) =>
+        composerCtrlMod.createComposerController({
+          transport: {
+            requestJson: async reqPath => {
+              if (reqPath === "/api/action/create") return { state: "pending", result: { ok: true } };
+              if (reqPath.startsWith("/api/receipts/")) {
+                return { state: "completed", result: { ok: true, threadId: "t-reload-new", turnId: "turn-r1", deliveryState: "accepted" } };
+              }
+              return { state: "completed", result: { ok: true } };
+            },
+            getAuthScope: () => "scope-reload",
+            getAuthEpoch: () => receipt.getState().authEpoch,
+            randomId: (() => {
+              let seq = 0;
+              return () => `rl-${++seq}`;
+            })(),
+            isReadOnly: () => false,
+          },
+          sessionStore,
+          threadLiveStore: live,
+          receiptStore: receipt,
+          draftBacking: backing,
+        });
+
+      const session1 = resetSweepSessionStore();
+      session1.setState({ selectedThreadId: null, connected: true, readOnly: false, deviceId: "dev-reload" });
+      const live1 = createThreadLiveStore();
+      const receipt1 = createReceiptStore({ storage: mockStorage, scope: "scope-reload" });
+      const ctrl1 = makeCtrl(receipt1, session1, live1);
+      await ctrl1.saveDraft(null, { ...emptyDraft, text: "跨刷新旧拼音 wo" });
+      const pending = await ctrl1.submitMessage({
+        ownerKey: "main",
+        creating: true,
+        threadId: null,
+        projectId: "proj-r",
+        backend: "antigravity",
+        instanceId: "antigravity:local",
+        draft: { ...emptyDraft, text: "跨刷新旧拼音 我需要去处理" },
+      });
+      assert.equal(pending.status, "pending");
+      const rawPending = lsMap.get("elves:pending-receipts:v1:scope-reload");
+      assert.ok(rawPending, "pending 回执须已持久化");
+      const parsedPending = JSON.parse(rawPending);
+      const savedMeta = parsedPending.main?.preSendDraftBaseline;
+      assert.equal(savedMeta?.hasSnapshot, true, "pending 回执须携带紧凑 preSendDraftBaseline 元数据");
+      assert.equal("storedRecord" in savedMeta, false, "持久化基线不得夹带 storedRecord 大对象");
+      ctrl1.dispose();
+
+      // 模拟整页刷新：全新 Store + 全新 Controller（内存 Map 为空）
+      const session2 = resetSweepSessionStore();
+      session2.setState({ selectedThreadId: null, connected: true, readOnly: false, deviceId: "dev-reload" });
+      const live2 = createThreadLiveStore();
+      const receipt2 = createReceiptStore({ storage: mockStorage, scope: "scope-reload" });
+      assert.equal(receipt2.getState().hydratePersistedPending("scope-reload"), 1);
+      const ctrl2 = makeCtrl(receipt2, session2, live2);
+      if (editAfterReload) {
+        await ctrl2.saveDraft(null, { ...emptyDraft, text: "刷新后新编辑内容" });
+      }
+      await ctrl2.pollPendingReceipt("main", pending.receiptId, {});
+      const afterDraft = await ctrl2.loadDraft(null);
+      ctrl2.dispose();
+      return afterDraft;
+    };
+
+    assert.equal(await runReloadScenario({ editAfterReload: false }), null, "202 pending 期间刷新页面且未改动草稿，结案后须清理旧快照");
+    assert.equal((await runReloadScenario({ editAfterReload: true }))?.text, "刷新后新编辑内容", "202 pending 期间刷新页面并编辑新草稿，结案后须保留新草稿");
+  }
+});

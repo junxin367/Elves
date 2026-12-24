@@ -304,6 +304,8 @@ function buildDockPromptComposerBaseProps(params: {
     onClearCompactMode: props.onClearCompactMode,
     onSetScheduledAt: props.onSetScheduledAt,
     onEditorSnapshotSync: props.onEditorSnapshotSync,
+    onComposerBlur: props.onComposerBlur,
+    onComposerCompositionChange: props.onComposerCompositionChange,
     editorHandleRef: props.composerEditorHandleRef,
     models: props.models,
     selectedModelId: props.selectedModelId,

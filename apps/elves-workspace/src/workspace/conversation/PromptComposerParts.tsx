@@ -622,8 +622,14 @@ export function usePromptComposerEditorRuntime(params: {
     onEditorSnapshotSync: props.onEditorSnapshotSync,
     onSelectionChanged: handlers.handleSelectionChanged,
     onKeydown: handlers.handleProseMirrorKeyDown,
-    onCompositionStart: handlers.handleCompositionStart,
-    onCompositionEnd: handlers.handleCompositionEnd,
+    onCompositionStart: () => {
+      handlers.handleCompositionStart();
+      props.onComposerCompositionChange?.(true);
+    },
+    onCompositionEnd: () => {
+      handlers.handleCompositionEnd();
+      props.onComposerCompositionChange?.(false);
+    },
     onUndoAtEmptyHistory: handlers.handleUndoAtEmptyHistory,
     compactForDock,
     getRecentFormPointerAt: () => recentFormPointerAtRef.current,

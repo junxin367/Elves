@@ -76,7 +76,14 @@ import type {
   SendDisposition,
   TopQuoteCard,
 } from "../conversation/conversationModel";
-import { NEW_CHAT_DRAFT_KEY, adaptDraftForInstanceSwitch, adaptDraftForProjectSwitch, createDraftPersistenceAdapter } from "../conversation/conversationModel";
+import {
+  NEW_CHAT_DRAFT_KEY,
+  adaptDraftForInstanceSwitch,
+  adaptDraftForProjectSwitch,
+  createDraftPersistenceAdapter,
+  hydrateDraftBaselineMeta,
+  toPersistedDraftBaselineMeta,
+} from "../conversation/conversationModel";
 import type { QueueSnapshotFields, ReceiptEnvelope, ResolvedRuntimeDeps, SimpleStorageLike } from "./authController";
 import {
   classifyOperationErrorState,
@@ -2081,12 +2088,14 @@ class ComposerControllerRuntime {
     return { draftDeleted, removedRecoveryIds, smallChanged };
   };
 
-  private takePreSendDraftBaseline(receiptId: string | null | undefined): DraftPersistenceBaseline | null {
+  private takePreSendDraftBaseline(receiptId: string | null | undefined, pendingFallback?: PendingReceiptEntry | null): DraftPersistenceBaseline | null {
     const id = (receiptId ?? "").trim();
-    if (!id) return null;
-    const baseline = this.preSendDraftBaselines.get(id) ?? null;
-    this.preSendDraftBaselines.delete(id);
-    return baseline;
+    if (id) {
+      const baseline = this.preSendDraftBaselines.get(id) ?? null;
+      this.preSendDraftBaselines.delete(id);
+      if (baseline) return baseline;
+    }
+    return hydrateDraftBaselineMeta(pendingFallback?.preSendDraftBaseline);
   }
 
   private async cleanupSubmittedDraftAndSessionRecoveries(
@@ -2756,7 +2765,7 @@ class ComposerControllerRuntime {
     const authEpoch = store.authEpoch;
     const currentScope = this.scope();
     const receiptId = pending.receiptId ?? "";
-    const claimedBaseline = this.takePreSendDraftBaseline(receiptId);
+    const claimedBaseline = this.takePreSendDraftBaseline(receiptId, pending);
     const claimedSync = this.sendSyncTracker.claimPendingEntry(ownerKey, receiptId);
     try {
       this.cancelPendingRetry(ownerKey);
@@ -3528,6 +3537,7 @@ class ComposerControllerRuntime {
         instanceId: input.instanceId ?? null,
         backend: input.backend,
         goalMode: input.draft.goalMode === true ? true : undefined,
+        preSendDraftBaseline: toPersistedDraftBaselineMeta(preSendDraftBaseline),
         scope: currentScope,
         authEpoch,
       });
@@ -4261,7 +4271,7 @@ class ComposerControllerRuntime {
     readonly messageId: string | null;
   }> {
     const { ownerKey, authEpoch, currentScope, receiptId, clientMessageId, threadId, action, pending, nativeMessageId, fallbackText } = params;
-    const claimedBaseline = this.takePreSendDraftBaseline(receiptId);
+    const claimedBaseline = this.takePreSendDraftBaseline(receiptId, pending);
     const claimedSync = this.sendSyncTracker.claimPendingEntry(ownerKey, receiptId);
     try {
       this.cancelPendingRetry(ownerKey);
@@ -4333,7 +4343,7 @@ class ComposerControllerRuntime {
     }
     const resolvedThreadId = resultThreadId ?? threadId;
     const isQueued = action === "send" && isQueuedSendResult(r);
-    const claimedBaseline = this.takePreSendDraftBaseline(receiptId);
+    const claimedBaseline = this.takePreSendDraftBaseline(receiptId, pending);
     const claimedSync = this.sendSyncTracker.claimPendingEntry(ownerKey, receiptId);
     const finishCreatedHandover = action === "create" ? this.sendSyncTracker.beginCreatedTargetHandover(claimedSync, resolvedThreadId) : () => {};
     try {

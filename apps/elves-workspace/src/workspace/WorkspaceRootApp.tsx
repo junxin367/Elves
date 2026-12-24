@@ -129,6 +129,7 @@ import {
   type ComposerSendTarget,
   areDraftContentsEqual,
   buildNewChatInstanceSwitchDraftPatch,
+  createDebouncedDraftSaver,
   deriveCreatedThreadTransitionTitle,
   isSameComposerSendTarget,
   planNewChatInstanceSwitch,
@@ -3184,9 +3185,9 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   // 按 6072e9be6 恢复（LP-0507）：切会话异步 loadDraft 期间标记重绑态，防止旧会话草稿签名误取消/误清目标会话的并发提示词优化记录。
   const draftRebindingRef = useRef(false);
   const [draftRebindSeq, setDraftRebindSeq] = useState(0);
-  const draftFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const draftRef = useRef(draft);
   draftRef.current = draft;
+  const draftSaverRef = useRef<ReturnType<typeof createDebouncedDraftSaver> | null>(null);
   const pendingSideFocusRef = useRef(createPendingSideFocusController());
   const selectionMetaRef = useRef({ epoch: 0, token: "sel-0" });
   const activeComposerTargetRef = useRef<ComposerSendTarget>({
@@ -3204,24 +3205,34 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   });
   draftContextRef.current = { authenticated: authState.authenticated, creating, selectedThreadId, composer };
 
-  const flushDirtyDraftNow = useCallback(() => {
-    if (draftFlushTimerRef.current !== null) {
-      clearTimeout(draftFlushTimerRef.current);
-      draftFlushTimerRef.current = null;
-    }
-    if (!draftDirtyRef.current || !draftContextRef.current.authenticated) return;
-    draftDirtyRef.current = false;
-    const tid = draftContextRef.current.creating ? null : draftContextRef.current.selectedThreadId;
-    const synced = syncScheduledMessageDraft(tid, draftRef.current as unknown as Record<string, unknown>) as unknown as ComposerDraftPayload;
-    draftRef.current = synced;
-    void draftContextRef.current.composer.saveDraft(tid, synced).catch(() => {});
+  if (!draftSaverRef.current) {
+    draftSaverRef.current = createDebouncedDraftSaver({
+      isDirty: () => draftDirtyRef.current,
+      onFlush: () => {
+        if (!draftDirtyRef.current || !draftContextRef.current.authenticated) return;
+        draftDirtyRef.current = false;
+        const tid = draftContextRef.current.creating ? null : draftContextRef.current.selectedThreadId;
+        const synced = syncScheduledMessageDraft(tid, draftRef.current as unknown as Record<string, unknown>) as unknown as ComposerDraftPayload;
+        draftRef.current = synced;
+        void draftContextRef.current.composer.saveDraft(tid, synced).catch(() => {});
+      },
+    });
+  }
+
+  const flushDirtyDraftNow = useCallback((options?: { readonly resetComposing?: boolean }) => {
+    draftSaverRef.current?.flush(options);
   }, []);
 
+  const setDraftComposing = useCallback((composing: boolean) => {
+    draftSaverRef.current?.setComposing(composing);
+  }, []);
+
+  const handleComposerBlur = useCallback(() => {
+    flushDirtyDraftNow({ resetComposing: true });
+  }, [flushDirtyDraftNow]);
+
   const resetMainDraftImmediate = useCallback(() => {
-    if (draftFlushTimerRef.current !== null) {
-      clearTimeout(draftFlushTimerRef.current);
-      draftFlushTimerRef.current = null;
-    }
+    draftSaverRef.current?.cancel({ resetComposing: true });
     draftDirtyRef.current = false;
     const emptyDraft: ComposerDraftPayload = {
       ...EMPTY_COMPOSER_DRAFT,
@@ -3236,10 +3247,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   }, []);
 
   const clearMainDraftAttachments = useCallback(() => {
-    if (draftFlushTimerRef.current !== null) {
-      clearTimeout(draftFlushTimerRef.current);
-      draftFlushTimerRef.current = null;
-    }
+    draftSaverRef.current?.cancel({ resetComposing: true });
     draftDirtyRef.current = false;
     draftRef.current = { ...draftRef.current, attachments: [] };
     setDraft(prev => (prev.attachments.length === 0 ? prev : { ...prev, attachments: [] }));
@@ -3845,20 +3853,15 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   }, [runtime.settingsRuntimeBridge]);
 
   useEffect(() => {
-    if (!authState.authenticated || !draftDirtyRef.current) return;
-    const tid = creating ? null : selectedThreadId;
-    const timer = setTimeout(() => {
-      draftFlushTimerRef.current = null;
-      if (!draftDirtyRef.current) return;
-      draftDirtyRef.current = false;
-      void composer.saveDraft(tid, draftRef.current).catch(() => {});
-    }, 300);
-    draftFlushTimerRef.current = timer;
     return () => {
-      clearTimeout(timer);
-      if (draftFlushTimerRef.current === timer) draftFlushTimerRef.current = null;
+      draftSaverRef.current?.cancel({ resetComposing: true });
     };
-  }, [authState.authenticated, composer, creating, draft, selectedThreadId]);
+  }, [authState.authenticated, creating, selectedThreadId]);
+
+  useEffect(() => {
+    if (!authState.authenticated || !draftDirtyRef.current) return;
+    draftSaverRef.current?.schedule();
+  }, [authState.authenticated, creating, draft, selectedThreadId]);
 
   const initialDraftRestoredKeyRef = useRef<string | null>(null);
   // 按 6072e9be6 恢复（LP-0679 / LP-0572）：冷加载或刷新回到 #thread=<id> 时主动恢复已落盘草稿，避免 beforeunload 写盘后刷新输入框仍为空。
@@ -4514,12 +4517,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           return syncTask;
         }
       };
-      const hadPendingUnsavedDraft = draftDirtyRef.current || draftFlushTimerRef.current !== null;
-      if (draftFlushTimerRef.current !== null) {
-        clearTimeout(draftFlushTimerRef.current);
-        draftFlushTimerRef.current = null;
-      }
-      draftDirtyRef.current = false;
+      flushDirtyDraftNow({ resetComposing: true });
       const outcome = await composer.submitMessage(
         buildMainSubmitMessageInput({
           ownerKey: OWNER,
@@ -4569,15 +4567,6 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         if (draftUpdate.action === "restore") {
           setDraft(draftUpdate.draft);
         }
-        if (
-          hadPendingUnsavedDraft &&
-          outcome.status !== "pending" &&
-          sameAuth &&
-          isSameComposerSendTarget(sentTarget, currentTarget) &&
-          !isComposerDraftEmpty(draftRef.current)
-        ) {
-          void composer.saveDraft(sentTarget.creating ? null : sentTarget.threadId, draftRef.current).catch(() => {});
-        }
         if (outcome.inlineError) setInlineErrorRevision(v => v + 1);
         if (autoSelectCreated && outcome.threadId && sameAuth) {
           void transitionToCreatedThread(outcome.threadId);
@@ -4610,6 +4599,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       composer,
       conversation,
       creating,
+      flushDirtyDraftNow,
       loadCodexCreationDefaults,
       mainTargetKey,
       rememberedNewChat,
@@ -8273,6 +8263,8 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
               capabilities: authState.capabilities,
             });
           },
+          onComposerBlur: handleComposerBlur,
+          onComposerCompositionChange: setDraftComposing,
           composerEditorHandleRef,
           onRegisterExpandComposerForQuote: handleRegisterExpandComposerForQuote,
           onRemoveFileMention: path => updateDraft(p => ({ ...p, fileMentions: p.fileMentions.filter(i => i.path !== path) })),

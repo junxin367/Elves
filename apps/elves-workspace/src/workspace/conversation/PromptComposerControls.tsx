@@ -298,6 +298,14 @@ export function buildComposerFormSurfaceProps(params: {
       lineCount,
       onTextChange,
       onBlur: props.onComposerBlur,
+      onCompositionStart: () => {
+        handlers.handleCompositionStart();
+        props.onComposerCompositionChange?.(true);
+      },
+      onCompositionEnd: () => {
+        handlers.handleCompositionEnd();
+        props.onComposerCompositionChange?.(false);
+      },
       onCaretPosChange: handlers.setCaretPos,
       onTextareaKeyDown: handlers.handleTextareaKeyDown,
     },

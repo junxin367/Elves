@@ -257,6 +257,176 @@ export interface DraftPersistenceBaseline {
   readonly storedRecord: PersistedDraftRecord | null;
 }
 
+/** 可随 pending 回执跨页面刷新持久化的轻量基线元数据（不含附件正文等大字段）。 */
+export interface PersistedDraftBaselineMeta {
+  readonly scope: string;
+  readonly key: string;
+  readonly hasSnapshot: true;
+  readonly storedFingerprint: string;
+  readonly storedUpdatedAtMs: number;
+}
+
+export function toPersistedDraftBaselineMeta(baseline: DraftPersistenceBaseline | null | undefined): PersistedDraftBaselineMeta | null {
+  if (!baseline || !baseline.hasSnapshot || !baseline.storedFingerprint || baseline.storedUpdatedAtMs === null) {
+    return null;
+  }
+  if (!baseline.scope || !baseline.key || !Number.isFinite(baseline.storedUpdatedAtMs)) {
+    return null;
+  }
+  return Object.freeze({
+    scope: baseline.scope,
+    key: baseline.key,
+    hasSnapshot: true,
+    storedFingerprint: baseline.storedFingerprint,
+    storedUpdatedAtMs: baseline.storedUpdatedAtMs,
+  });
+}
+
+export function normalizePersistedDraftBaselineMeta(raw: unknown): PersistedDraftBaselineMeta | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  if (rec.hasSnapshot !== true) return null;
+  if (typeof rec.scope !== "string" || !rec.scope.trim()) return null;
+  if (typeof rec.key !== "string" || !rec.key.trim()) return null;
+  if (typeof rec.storedFingerprint !== "string" || !rec.storedFingerprint) return null;
+  if (typeof rec.storedUpdatedAtMs !== "number" || !Number.isFinite(rec.storedUpdatedAtMs)) return null;
+  return Object.freeze({
+    scope: rec.scope,
+    key: rec.key,
+    hasSnapshot: true,
+    storedFingerprint: rec.storedFingerprint,
+    storedUpdatedAtMs: rec.storedUpdatedAtMs,
+  });
+}
+
+export function persistedDraftBaselineMetaEqual(
+  left: PersistedDraftBaselineMeta | null | undefined,
+  right: PersistedDraftBaselineMeta | null | undefined,
+): boolean {
+  if (!left && !right) return true;
+  if (!left || !right) return false;
+  return (
+    left.scope === right.scope &&
+    left.key === right.key &&
+    left.hasSnapshot === right.hasSnapshot &&
+    left.storedFingerprint === right.storedFingerprint &&
+    left.storedUpdatedAtMs === right.storedUpdatedAtMs
+  );
+}
+
+/** 刷新后恢复的基线以 writeSeq=0 为起点；重载后任何新保存都会递增 writeSeq 与 updatedAtMs，避免误删新草稿。 */
+export function hydrateDraftBaselineMeta(raw: unknown): DraftPersistenceBaseline | null {
+  const meta = normalizePersistedDraftBaselineMeta(raw);
+  if (!meta) return null;
+  return {
+    scope: meta.scope,
+    key: meta.key,
+    writeSeq: 0,
+    hasSnapshot: true,
+    storedFingerprint: meta.storedFingerprint,
+    storedUpdatedAtMs: meta.storedUpdatedAtMs,
+    storedRecord: null,
+  };
+}
+
+// 用户要求：草稿自动保存须避开输入法组词中间态，并在持续高速输入时按 maxWait 兜底落盘，避免仅靠 300ms 纯防抖全程不保存。
+// 同步核对 WorkspaceRootApp.tsx 主面板自动保存与 SideSessionViewParts.tsx useSideSessionDraft。
+export const DRAFT_AUTOSAVE_DEBOUNCE_MS = 300;
+export const DRAFT_AUTOSAVE_MAX_WAIT_MS = 1000;
+
+export interface DebouncedDraftSaverOptions {
+  readonly debounceMs?: number;
+  readonly maxWaitMs?: number;
+  readonly isDirty: () => boolean;
+  readonly onFlush: () => void;
+  readonly setTimer?: (callback: () => void, ms: number) => unknown;
+  readonly clearTimer?: (timerId: unknown) => void;
+}
+
+export interface DebouncedDraftSaver {
+  readonly schedule: () => void;
+  readonly setComposing: (composing: boolean) => void;
+  readonly flush: (options?: { readonly resetComposing?: boolean }) => void;
+  readonly cancel: (options?: { readonly resetComposing?: boolean }) => void;
+  readonly hasPending: () => boolean;
+  readonly isComposing: () => boolean;
+}
+
+export function createDebouncedDraftSaver(options: DebouncedDraftSaverOptions): DebouncedDraftSaver {
+  const debounceMs = options.debounceMs ?? DRAFT_AUTOSAVE_DEBOUNCE_MS;
+  const maxWaitMs = options.maxWaitMs ?? DRAFT_AUTOSAVE_MAX_WAIT_MS;
+  const setTimerFn = options.setTimer ?? ((cb, ms) => setTimeout(cb, ms));
+  const clearTimerFn = options.clearTimer ?? (id => clearTimeout(id as ReturnType<typeof setTimeout>));
+  let debounceTimer: unknown = null;
+  let maxWaitTimer: unknown = null;
+  let composing = false;
+
+  const clearTimers = () => {
+    if (debounceTimer !== null) {
+      clearTimerFn(debounceTimer);
+      debounceTimer = null;
+    }
+    if (maxWaitTimer !== null) {
+      clearTimerFn(maxWaitTimer);
+      maxWaitTimer = null;
+    }
+  };
+
+  const runFlush = () => {
+    clearTimers();
+    options.onFlush();
+  };
+
+  const schedule = () => {
+    if (composing) {
+      clearTimers();
+      return;
+    }
+    if (debounceTimer !== null) {
+      clearTimerFn(debounceTimer);
+      debounceTimer = null;
+    }
+    debounceTimer = setTimerFn(() => {
+      runFlush();
+    }, debounceMs);
+    if (maxWaitTimer === null) {
+      maxWaitTimer = setTimerFn(() => {
+        runFlush();
+      }, maxWaitMs);
+    }
+  };
+
+  return {
+    schedule,
+    setComposing(next) {
+      if (composing === next) return;
+      composing = next;
+      if (next) {
+        clearTimers();
+        return;
+      }
+      if (options.isDirty()) {
+        schedule();
+      }
+    },
+    flush(flushOptions) {
+      clearTimers();
+      if (flushOptions?.resetComposing) {
+        composing = false;
+      }
+      options.onFlush();
+    },
+    cancel(cancelOptions) {
+      clearTimers();
+      if (cancelOptions?.resetComposing) {
+        composing = false;
+      }
+    },
+    hasPending: () => debounceTimer !== null || maxWaitTimer !== null,
+    isComposing: () => composing,
+  };
+}
+
 export interface DraftPersistenceAdapter {
   readonly resolveDraftKey: (threadId: string | null | undefined) => string;
   readonly peekDraftSync?: (scope: string, threadId: string | null | undefined) => { readonly hit: boolean; readonly record: PersistedDraftRecord | null };

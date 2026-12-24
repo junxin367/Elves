@@ -178,6 +178,7 @@ export interface PromptComposerProps {
   readonly onStop?: () => void;
   readonly onComposerFocusIntent?: () => void;
   readonly onComposerBlur?: () => void;
+  readonly onComposerCompositionChange?: (composing: boolean) => void;
   readonly createPromptEditor?: PromptEditorBridge["createPromptEditor"];
   readonly extraLeadingActions?: ReactNode;
   readonly creating?: boolean;

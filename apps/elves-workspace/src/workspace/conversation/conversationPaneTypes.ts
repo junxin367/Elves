@@ -157,6 +157,8 @@ export interface ConversationPaneProps extends Partial<ConversationDockStageOpti
   readonly onClearCompactMode?: () => void;
   readonly onSetScheduledAt?: (ms: number | null) => void;
   readonly onEditorSnapshotSync?: (snapshot: PromptEditorDocSnapshot) => void;
+  readonly onComposerBlur?: () => void;
+  readonly onComposerCompositionChange?: (composing: boolean) => void;
   readonly composerEditorHandleRef?: MutableRefObject<PromptEditorHandle | null>;
   readonly models?: readonly ComposerModelCapability[];
   readonly selectedModelId?: string;

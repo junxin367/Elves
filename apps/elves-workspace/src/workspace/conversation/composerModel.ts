@@ -481,6 +481,29 @@ export function createDraftPersistenceAdapter(
           storedRecord: cached.record,
         };
       }
+      // 缓存未命中时同步采样底层存储，覆盖未在本页加载或写过的外部/他页旧草稿，且不写回内存缓存以保留跨标签空稿保护。
+      if (cached === undefined && typeof backing.peekSync === "function") {
+        try {
+          const syncRes = backing.peekSync(storageKey);
+          if (syncRes.hit && syncRes.value) {
+            const parsed = JSON.parse(syncRes.value) as PersistedDraftRecord;
+            if (parsed && typeof parsed.text === "string" && typeof parsed.updatedAtMs === "number" && Number.isFinite(parsed.updatedAtMs)) {
+              const fp = isDraftContentEmpty(parsed) ? EMPTY_DRAFT_FINGERPRINT : buildDraftContentFingerprint(parsed);
+              if (fp !== EMPTY_DRAFT_FINGERPRINT) {
+                return {
+                  scope: normalizedScope,
+                  key,
+                  writeSeq,
+                  hasSnapshot: true,
+                  storedFingerprint: fp,
+                  storedUpdatedAtMs: parsed.updatedAtMs,
+                  storedRecord: parsed,
+                };
+              }
+            }
+          }
+        } catch {}
+      }
       return {
         scope: normalizedScope,
         key,

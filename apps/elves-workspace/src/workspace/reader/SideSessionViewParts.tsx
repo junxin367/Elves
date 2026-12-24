@@ -28,6 +28,7 @@ import {
   buildPanePromptOptimizationViewProps,
   createPanePromptOptimizationRunner,
 } from "../conversation/promptOptimizationState";
+import { createDebouncedDraftSaver } from "../conversation/composerModelHelpers";
 import { selectRecallableLastQueuedMessage } from "../conversation/queuedWithdrawModel";
 import { resolveThreadCompactionControlState } from "../conversation/compactionControl";
 import { applyScheduledPromptSpacing, shouldAutoFocusEmptyPrompt } from "../conversation/prosemirrorPromptBridge";
@@ -538,14 +539,39 @@ export function shouldAutoMarkSidePaneRead(params: {
 /** 独立读取与保存当前侧边草稿，绝不改写主会话草稿（LP-0023 / LP-0029）。 */
 export function useSideSessionDraft(composer: ComposerController, threadId: string) {
   const [draft, setDraft] = useState<ComposerDraftPayload>(EMPTY_COMPOSER_DRAFT);
+  const draftRef = useRef<ComposerDraftPayload>(EMPTY_COMPOSER_DRAFT);
+  draftRef.current = draft;
+  const threadIdRef = useRef(threadId);
+  threadIdRef.current = threadId;
+  const composerRef = useRef(composer);
+  composerRef.current = composer;
   const draftDirtyRef = useRef(false);
-  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const flushDraftCore = useCallback(() => {
+    const activeThreadId = threadIdRef.current;
+    if (!activeThreadId || !draftDirtyRef.current) return;
+    draftDirtyRef.current = false;
+    void composerRef.current.saveDraft(activeThreadId, draftRef.current).catch(() => {});
+  }, []);
+
+  const draftSaverRef = useRef<ReturnType<typeof createDebouncedDraftSaver> | null>(null);
+  if (!draftSaverRef.current) {
+    draftSaverRef.current = createDebouncedDraftSaver({
+      isDirty: () => draftDirtyRef.current,
+      onFlush: flushDraftCore,
+    });
+  }
 
   const cancelPendingSave = useCallback(() => {
-    if (saveTimerRef.current !== null) {
-      clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = null;
-    }
+    draftSaverRef.current?.cancel({ resetComposing: true });
+  }, []);
+
+  const flushDraftNow = useCallback((options?: { readonly resetComposing?: boolean }) => {
+    draftSaverRef.current?.flush(options);
+  }, []);
+
+  const setDraftComposing = useCallback((composing: boolean) => {
+    draftSaverRef.current?.setComposing(composing);
   }, []);
 
   useEffect(() => {
@@ -556,41 +582,40 @@ export function useSideSessionDraft(composer: ComposerController, threadId: stri
     void composer
       .loadDraft(threadId)
       .then(loaded => {
-        if (active) setDraft(loaded ? { ...EMPTY_COMPOSER_DRAFT, ...loaded } : EMPTY_COMPOSER_DRAFT);
+        if (!active) return;
+        const next = loaded ? { ...EMPTY_COMPOSER_DRAFT, ...loaded } : EMPTY_COMPOSER_DRAFT;
+        draftRef.current = next;
+        setDraft(next);
       })
       .catch(() => {});
     return () => {
       active = false;
+      cancelPendingSave();
     };
   }, [cancelPendingSave, composer, threadId]);
 
   useEffect(() => {
     if (!threadId || !draftDirtyRef.current) return;
-    const timer = setTimeout(() => {
-      saveTimerRef.current = null;
-      if (!draftDirtyRef.current) return;
-      draftDirtyRef.current = false;
-      void composer.saveDraft(threadId, draft).catch(() => {});
-    }, 300);
-    saveTimerRef.current = timer;
-    return () => {
-      clearTimeout(timer);
-      if (saveTimerRef.current === timer) saveTimerRef.current = null;
-    };
-  }, [composer, draft, threadId]);
+    draftSaverRef.current?.schedule();
+  }, [draft, threadId]);
 
   const updateDraft = useCallback((updater: (prev: ComposerDraftPayload) => ComposerDraftPayload) => {
     draftDirtyRef.current = true;
-    setDraft(prev => updater(prev));
+    setDraft(prev => {
+      const next = updater(prev);
+      draftRef.current = next;
+      return next;
+    });
   }, []);
 
   const clearDraft = useCallback(() => {
     cancelPendingSave();
     draftDirtyRef.current = false;
+    draftRef.current = EMPTY_COMPOSER_DRAFT;
     setDraft(EMPTY_COMPOSER_DRAFT);
   }, [cancelPendingSave]);
 
-  return { draft, draftDirtyRef, updateDraft, clearDraft };
+  return { draft, draftDirtyRef, updateDraft, clearDraft, flushDraftNow, setDraftComposing };
 }
 
 /** 侧边会话历史加载、缺失态与重新检查 Hook。 */

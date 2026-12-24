@@ -382,6 +382,8 @@ export function ComposerEditorSurface({
   onTextChange,
   onFocusIntent,
   onBlur,
+  onCompositionStart,
+  onCompositionEnd,
   onCaretPosChange,
   onTextareaKeyDown,
 }: {
@@ -397,6 +399,8 @@ export function ComposerEditorSurface({
   readonly onTextChange: (nextText: string) => void;
   readonly onFocusIntent?: () => void;
   readonly onBlur?: () => void;
+  readonly onCompositionStart?: () => void;
+  readonly onCompositionEnd?: () => void;
   readonly onCaretPosChange: (pos: number) => void;
   readonly onTextareaKeyDown: (event: KeyboardEvent<HTMLTextAreaElement>) => void;
 }) {
@@ -508,6 +512,8 @@ export function ComposerEditorSurface({
               });
             }}
             onBlur={() => onBlur?.()}
+            onCompositionStart={() => onCompositionStart?.()}
+            onCompositionEnd={() => onCompositionEnd?.()}
             onSelect={event => onCaretPosChange(event.currentTarget.selectionStart ?? text.length)}
             onChange={event => {
               const nextVal = event.target.value;

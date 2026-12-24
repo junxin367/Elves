@@ -161,7 +161,7 @@ function useSideSessionRuntime(params: {
 
   useEffect(() => () => sideController.dispose(), [sideController]);
 
-  const { draft, draftDirtyRef, updateDraft, clearDraft } = useSideSessionDraft(composer, threadId);
+  const { draft, draftDirtyRef, updateDraft, clearDraft, flushDraftNow, setDraftComposing } = useSideSessionDraft(composer, threadId);
   const { loading, errorMessage, errorCode, missingState, loadSideThread, handleRecheckMissing } = useSideThreadLoader({
     threadId,
     visible,
@@ -273,6 +273,8 @@ function useSideSessionRuntime(params: {
     draftDirtyRef,
     updateDraft,
     clearDraft,
+    flushDraftNow,
+    setDraftComposing,
     loadSideThread,
     handleRecheckMissing,
     reportSideRead,
@@ -341,6 +343,7 @@ function useSideComposerActions(params: {
       // 用户要求（2026-12-22）：侧边会话同样响应 Ctrl/⌘ + Shift + Enter 单次引导覆盖，遇压缩或不支持引导的旧服务不附加 sendMode。
       const canSteerOverride =
         !editingQueued && !isGoal && !isScheduled && !queueOnly && payload.sendModeOverride === "steer" && authState.capabilities.sessionSendMode === true;
+      runtime.flushDraftNow({ resetComposing: true });
       const outcome = await composer.submitMessage({
         ownerKey,
         creating: false,
@@ -843,6 +846,8 @@ export function SideSessionView(props: SideSessionViewProps) {
       prefetchFileContextMenu={sideLocalFileMenu.prefetchFileContextMenu}
       {...sideLocalFileMenu.implicitFileRefProps}
       composerText={runtime.draft.text}
+      onComposerBlur={() => runtime.flushDraftNow({ resetComposing: true })}
+      onComposerCompositionChange={runtime.setDraftComposing}
       composerEditorHandleRef={editorHandleRef}
       onQuoteMessage={handleSideQuoteMessage}
       onRegisterExpandComposerForQuote={handleRegisterExpandComposerForQuote}

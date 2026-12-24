@@ -26,8 +26,11 @@ import { queueMessageDisplayPrompt } from "../protocol/queue/state";
 import { privateInputScope } from "../protocol/session/capabilities";
 import {
   type MessageSendStatus,
+  type PersistedDraftBaselineMeta,
   type SendDisposition,
   type SendDispositionInput,
+  normalizePersistedDraftBaselineMeta,
+  persistedDraftBaselineMetaEqual,
   shouldShowOptimisticMessageInTranscript,
 } from "../workspace/conversation/conversationModel";
 import type { ThreadQueueMessage, ThreadTurnItem, ThreadTurnRecord } from "./threadLiveStore";
@@ -105,6 +108,7 @@ export interface PendingReceiptEntry {
   readonly returnDraft?: boolean;
   readonly goalMode?: boolean;
   readonly backend?: string | null;
+  readonly preSendDraftBaseline?: PersistedDraftBaselineMeta | null;
 }
 
 export interface PendingReceiptInput {
@@ -136,6 +140,7 @@ export interface PendingReceiptInput {
   readonly returnDraft?: boolean;
   readonly goalMode?: boolean;
   readonly backend?: string | null;
+  readonly preSendDraftBaseline?: PersistedDraftBaselineMeta | null;
   readonly authEpoch?: number;
 }
 
@@ -1053,7 +1058,8 @@ function pendingEntriesEqual(left: PendingReceiptEntry | null, right: PendingRec
     left.editId === right.editId &&
     left.returnDraft === right.returnDraft &&
     left.goalMode === right.goalMode &&
-    left.backend === right.backend
+    left.backend === right.backend &&
+    persistedDraftBaselineMetaEqual(left.preSendDraftBaseline, right.preSendDraftBaseline)
   );
 }
 
@@ -1416,6 +1422,7 @@ function readPersistedPendingMap(storage: PendingReceiptStorageLike | null, scop
       returnDraft: rec.returnDraft === true ? true : undefined,
       goalMode: rec.goalMode === true ? true : undefined,
       backend: typeof rec.backend === "string" ? rec.backend : null,
+      preSendDraftBaseline: normalizePersistedDraftBaselineMeta(rec.preSendDraftBaseline),
       scope: typeof rec.scope === "string" ? rec.scope : scope,
     });
   }
@@ -1695,6 +1702,7 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
           returnDraft: input.returnDraft === true ? true : undefined,
           goalMode: input.goalMode === true ? true : undefined,
           backend: input.backend ?? null,
+          preSendDraftBaseline: normalizePersistedDraftBaselineMeta(input.preSendDraftBaseline),
           scope: entryScope,
         });
 
