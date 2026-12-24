@@ -447,7 +447,7 @@ export function ReaderTabBar({
   }, [scopeKey, activeTabId, panelOpen]);
 
   // 普通标签右键菜单保持 4 项（无“关闭当前”），全部关闭使用正常文本色+顶分隔线（T-05）；
-  // 支持 canPersist 的临时侧边会话标签在顶部动态前置「转为持久侧边」+ 分隔线。
+  // 用户要求：支持 canPersist 的临时侧边会话标签将「转为持久侧边」放在「关闭全部标签页」下方，并保留上方分隔线。
   const contextMenuItems = useMemo<ReadonlyArray<ContextMenuItem>>(() => {
     if (!contextMenu.tabId) return [];
     const targetIdx = tabs.findIndex(tab => tab.id === contextMenu.tabId);
@@ -465,22 +465,12 @@ export function ReaderTabBar({
     const targetSide = targetTab?.kind === "side" ? targetTab.sideSessionData : null;
     const canPersistSide = Boolean(onPersistSideThread && targetSide && targetSide.canPersist === true && targetSide.ephemeral !== false && !targetSide.closed);
 
-    const list: ContextMenuItem[] = [];
-    if (canPersistSide && targetSide && onPersistSideThread) {
-      list.push({
-        id: "persist-side",
-        label: "转为持久侧边",
-        icon: <Icon name="pin" size={14} />,
-        onSelect: guardMenuAction(() => onPersistSideThread(targetSide)),
-      });
-    }
-    list.push(
+    const list: ContextMenuItem[] = [
       {
         id: "close-others",
         label: "关闭其他标签页",
         icon: <Icon name="closeOthers" size={14} />,
         disabled: !hasOthers,
-        separatorBefore: canPersistSide,
         onSelect: guardMenuAction(() => onCloseOtherTabs(targetId)),
       },
       {
@@ -504,7 +494,16 @@ export function ReaderTabBar({
         separatorBefore: true,
         onSelect: guardMenuAction(() => onCloseAllTabs()),
       },
-    );
+    ];
+    if (canPersistSide && targetSide && onPersistSideThread) {
+      list.push({
+        id: "persist-side",
+        label: "转为持久侧边",
+        icon: <Icon name="pin" size={14} />,
+        separatorBefore: true,
+        onSelect: guardMenuAction(() => onPersistSideThread(targetSide)),
+      });
+    }
     return list;
   }, [contextMenu.tabId, scopeKey, tabs, onCloseOtherTabs, onCloseTabsToLeft, onCloseTabsToRight, onCloseAllTabs, onPersistSideThread]);
 

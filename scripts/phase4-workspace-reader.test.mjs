@@ -8000,7 +8000,7 @@ test("侧边会话“转为持久侧边”：会话菜单右键与右侧标签�
     ["重命名", "关闭会话"],
   );
 
-  // 3) 右侧标签栏 ReaderTabBar：仅对 canPersist === true 的临时侧边标签前置「转为持久侧边」+ 分隔线，其余保持 4 项
+  // 3) 右侧标签栏 ReaderTabBar：仅对 canPersist === true 的临时侧边标签在「关闭全部标签页」下方追加分隔线与「转为持久侧边」，其余保持 4 项
   const tabBarH = await createTsxHarness("ReaderTabBar.tsx", ["ReaderTabBar"], {
     document: { documentElement: { dataset: {} }, addEventListener() {}, removeEventListener() {} },
     ContextMenu,
@@ -8063,10 +8063,12 @@ test("侧边会话“转为持久侧边”：会话菜单右键与右侧标签�
   const agyTabMenu = tabBarH.find(barTree, n => n.type === "ContextMenu");
   assert.deepEqual(
     agyTabMenu.props.items.map(i => i.label),
-    ["转为持久侧边", "关闭其他标签页", "关闭左侧标签页", "关闭右侧标签页", "关闭全部标签页"],
+    ["关闭其他标签页", "关闭左侧标签页", "关闭右侧标签页", "关闭全部标签页", "转为持久侧边"],
   );
-  assert.equal(agyTabMenu.props.items[1].separatorBefore, true);
-  agyTabMenu.props.items[0].onSelect();
+  assert.equal(Boolean(agyTabMenu.props.items[0].separatorBefore), false);
+  assert.equal(agyTabMenu.props.items[3].separatorBefore, true);
+  assert.equal(agyTabMenu.props.items[4].separatorBefore, true);
+  agyTabMenu.props.items[4].onSelect();
   assert.deepEqual(tabPersistCalls, ["antigravity-side-1"]);
 
   tabContainers[1].props.onContextMenu(
@@ -8086,6 +8088,8 @@ test("侧边会话“转为持久侧边”：会话菜单右键与右侧标签�
     codexTabMenu.props.items.map(i => i.label),
     ["关闭其他标签页", "关闭左侧标签页", "关闭右侧标签页", "关闭全部标签页"],
   );
+  assert.equal(Boolean(codexTabMenu.props.items[0].separatorBefore), false);
+  assert.equal(codexTabMenu.props.items[3].separatorBefore, true);
 
   // 4) readerController.persistSideThreadRaw 调用 /api/action/persistSideThread 并同步更新标签 sideSessionData
   const store = createReaderStore({ storage: null });
