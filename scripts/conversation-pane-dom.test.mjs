@@ -815,6 +815,8 @@ function SceneNavRail() {
   const [count, setCount] = useState(6);
   const [jumpMode, setJumpMode] = useState<"ok" | "not_found" | "503" | "hang">("ok");
   const [activeId, setActiveId] = useState<string>("u-3");
+  const [virtualComposerMode, setVirtualComposerMode] = useState<"empty" | "multiline" | "queue" | "approval">("empty");
+  const [virtualPaneHeight, setVirtualPaneHeight] = useState<number>(340);
   const [logs, setLogs] = useState<{
     beforeScroll: number;
     localJumps: string[];
@@ -890,6 +892,8 @@ function SceneNavRail() {
       setCount,
       setJumpMode,
       setActiveId,
+      setVirtualComposerMode,
+      setVirtualPaneHeight,
       getLogs: () => logs,
       getAbortStates: () => abortTrackersRef.current.map(item => ({ id: item.id, aborted: item.signal.aborted })),
       resolveNavScrollBehavior,
@@ -952,7 +956,7 @@ function SceneNavRail() {
         </div>
       </div>
 
-      <div id="nav-virtual-pane-host" style={{ width: 1120, height: 340, display: "flex", border: "1px solid var(--line)" }}>
+      <div id="nav-virtual-pane-host" style={{ width: 1120, height: virtualPaneHeight, display: "flex", border: "1px solid var(--line)" }}>
         <ConversationPane
           pane={virtualPane}
           items={virtualItems}
@@ -961,6 +965,32 @@ function SceneNavRail() {
           isMobileViewport={false}
           isAndroidContainer={false}
           showUserMessageNavRail
+          composerText={
+            virtualComposerMode === "empty"
+              ? ""
+              : Array.from({ length: 10 }, (_, idx) => \`多行输入测试内容第 \${idx + 1} 行，用于验证会话导航位置固定\`).join("\\n")
+          }
+          queuedMessages={
+            virtualComposerMode === "queue" || virtualComposerMode === "approval"
+              ? [
+                  { id: "q-nav-1", text: "排队消息 1：验证排队栏出现后导航不上移", status: "queued" },
+                  { id: "q-nav-2", text: "排队消息 2：验证排队栏增高后导航不上移", status: "queued" },
+                ]
+              : undefined
+          }
+          approvals={
+            virtualComposerMode === "approval"
+              ? [
+                  {
+                    id: "appr-nav-1",
+                    kind: "command",
+                    title: "运行检查命令",
+                    command: "node --version",
+                    cwd: "/tmp/demo",
+                  },
+                ]
+              : undefined
+          }
         />
       </div>
     </div>
@@ -4591,6 +4621,128 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
       await waitForPageCondition(cdp, `!document.querySelector('#nav-rail-host [data-role="user-msg-nav-preview"]')`, { timeoutMs: 2000 });
       const returnedToTick = await cdp.eval(`document.activeElement === document.querySelectorAll('#nav-rail-host [data-role="user-msg-nav-tick"]')[3]`);
       assert.equal(returnedToTick, true, "按 Escape 关闭预览卡应将焦点退回原刻度按钮");
+
+      // 用户要求（2026-12-24）：验证桌面主会话导航挂载在 .conversation-pane 下且不随编辑区高度变化（多行输入、排队栏）而上移
+      const standaloneCheck = await cdp.eval(`(() => {
+        const host = document.getElementById('nav-rail-host');
+        const rail = host.querySelector('[data-role="user-message-nav-rail"]');
+        const hr = host.getBoundingClientRect();
+        const rr = rail.getBoundingClientRect();
+        return { bottomGap: Math.round(hr.bottom - rr.bottom), topGap: Math.round(rr.top - hr.top) };
+      })()`);
+      assert.equal(standaloneCheck.topGap, 16, "独立挂载 UserMessageNavRail 应保持 top-4 (16px)");
+      assert.equal(standaloneCheck.bottomGap, 16, "独立挂载 UserMessageNavRail 应保持 bottom-4 (16px)");
+
+      await cdp.eval(`window.__sceneNav.setVirtualPaneHeight(760); window.__sceneNav.setVirtualComposerMode('empty')`);
+      await waitForPageCondition(cdp, `Math.round(document.getElementById('nav-virtual-pane-host').getBoundingClientRect().height) === 760`, {
+        timeoutMs: 2000,
+      });
+      const readNavGeom = () =>
+        cdp.eval(`(() => {
+          const pane = document.querySelector('#nav-virtual-pane-host [data-role="conversation-pane"]');
+          const rail = pane.querySelector('[data-role="user-message-nav-rail"]');
+          const track = rail.querySelector('[data-role="user-msg-nav-track"]');
+          const tick0 = track.querySelector('[data-role="user-msg-nav-tick"]');
+          const dock = pane.querySelector('[data-role="composer-dock-stage"]');
+          const composerArea = pane.querySelector('[data-role="composer-area"]');
+          const messages = pane.querySelector('.messages');
+          const rr = rail.getBoundingClientRect();
+          const tr = track.getBoundingClientRect();
+          const t0 = tick0.getBoundingClientRect();
+          const dr = dock.getBoundingClientRect();
+          const ar = composerArea.getBoundingClientRect();
+          const mr = messages.getBoundingClientRect();
+          const pr = pane.getBoundingClientRect();
+          const reserveRaw = getComputedStyle(rail).getPropertyValue('--user-msg-nav-dock-reserve').trim();
+          return {
+            parentIsPane: rail.parentElement === pane,
+            insideMessages: Boolean(rail.closest('.messages')),
+            reserveRaw,
+            paneHeight: Math.round(pr.height),
+            dockHeight: Math.round(dr.height),
+            composerAreaHeight: Math.round(ar.height),
+            messagesHeight: Math.round(mr.height),
+            railTop: Math.round(rr.top - pr.top),
+            railBottom: Math.round(rr.bottom - pr.top),
+            railCenter: Math.round((rr.top + rr.bottom) / 2 - pr.top),
+            trackTop: Math.round(tr.top - pr.top),
+            trackCenter: Math.round((tr.top + tr.bottom) / 2 - pr.top),
+            tick0Top: Math.round(t0.top - pr.top),
+          };
+        })()`);
+      const waitFrames = () => cdp.eval(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+      await waitFrames();
+      const geomEmpty = await readNavGeom();
+      assert.equal(geomEmpty.parentIsPane, true, "会话导航必须直接挂载在 .conversation-pane 下");
+      assert.equal(geomEmpty.insideMessages, false, "会话导航不得再挂载在随编辑区伸缩的 .messages 内");
+      assert.equal(
+        geomEmpty.dockHeight,
+        Number.parseFloat(geomEmpty.reserveRaw),
+        `--user-msg-nav-dock-reserve (${geomEmpty.reserveRaw}) 应与桌面单行空编辑区实测高 (${geomEmpty.dockHeight}px) 一致`,
+      );
+
+      await cdp.eval(`window.__sceneNav.setVirtualComposerMode('multiline')`);
+      await waitForPageCondition(
+        cdp,
+        `(() => {
+          const dock = document.querySelector('#nav-virtual-pane-host [data-role="composer-dock-stage"]');
+          return dock && Math.round(dock.getBoundingClientRect().height) > ${geomEmpty.dockHeight + 60};
+        })()`,
+        { timeoutMs: 2000 },
+      );
+      await waitFrames();
+      const geomMultiline = await readNavGeom();
+      assert.ok(geomMultiline.messagesHeight < geomEmpty.messagesHeight - 60, "多行输入后 .messages 高度应显著减小");
+      assert.equal(geomMultiline.railTop, geomEmpty.railTop, "多行输入后导航 railTop 必须保持 0px 位移");
+      assert.equal(geomMultiline.railBottom, geomEmpty.railBottom, "多行输入后导航 railBottom 必须保持 0px 位移");
+      assert.equal(geomMultiline.railCenter, geomEmpty.railCenter, "多行输入后导航 railCenter 必须保持 0px 位移");
+      assert.equal(geomMultiline.trackTop, geomEmpty.trackTop, "多行输入后刻度轨道 trackTop 必须保持 0px 位移");
+      assert.equal(geomMultiline.trackCenter, geomEmpty.trackCenter, "多行输入后刻度轨道 trackCenter 必须保持 0px 位移");
+      assert.equal(geomMultiline.tick0Top, geomEmpty.tick0Top, "多行输入后首条刻度 tick0Top 必须保持 0px 位移");
+
+      await cdp.eval(`window.__sceneNav.setVirtualComposerMode('queue')`);
+      await waitForPageCondition(
+        cdp,
+        `(() => {
+          const dock = document.querySelector('#nav-virtual-pane-host [data-role="composer-dock-stage"]');
+          return dock && Math.round(dock.getBoundingClientRect().height) > ${geomMultiline.dockHeight + 30};
+        })()`,
+        { timeoutMs: 2000 },
+      );
+      await waitFrames();
+      const geomQueue = await readNavGeom();
+      assert.equal(geomQueue.railTop, geomEmpty.railTop, "叠加排队消息后导航 railTop 必须保持 0px 位移");
+      assert.equal(geomQueue.railBottom, geomEmpty.railBottom, "叠加排队消息后导航 railBottom 必须保持 0px 位移");
+      assert.equal(geomQueue.trackCenter, geomEmpty.trackCenter, "叠加排队消息后刻度轨道 trackCenter 必须保持 0px 位移");
+      assert.equal(geomQueue.tick0Top, geomEmpty.tick0Top, "叠加排队消息后首条刻度 tick0Top 必须保持 0px 位移");
+
+      await cdp.eval(`window.__sceneNav.setVirtualComposerMode('approval')`);
+      await waitForPageCondition(
+        cdp,
+        `(() => {
+          const dock = document.querySelector('#nav-virtual-pane-host [data-role="composer-dock-stage"]');
+          return dock && Math.round(dock.getBoundingClientRect().height) > ${geomQueue.dockHeight + 20};
+        })()`,
+        { timeoutMs: 2000 },
+      );
+      await waitFrames();
+      const geomApproval = await readNavGeom();
+      assert.equal(geomApproval.railTop, geomEmpty.railTop, "叠加审批弹窗后导航 railTop 必须保持 0px 位移");
+      assert.equal(geomApproval.railBottom, geomEmpty.railBottom, "叠加审批弹窗后导航 railBottom 必须保持 0px 位移");
+      assert.equal(geomApproval.trackCenter, geomEmpty.trackCenter, "叠加审批弹窗后刻度轨道 trackCenter 必须保持 0px 位移");
+      assert.equal(geomApproval.tick0Top, geomEmpty.tick0Top, "叠加审批弹窗后首条刻度 tick0Top 必须保持 0px 位移");
+
+      const prevTheme = await cdp.eval(`document.documentElement.getAttribute('data-theme')`);
+      await cdp.eval(`document.documentElement.setAttribute('data-theme', 'light')`);
+      await waitFrames();
+      const geomLight = await readNavGeom();
+      assert.equal(geomLight.railCenter, geomEmpty.railCenter, "浅色主题下导航位置必须保持 0px 位移");
+      await cdp.eval(`document.documentElement.setAttribute('data-theme', 'dark')`);
+      await waitFrames();
+      const geomDark = await readNavGeom();
+      assert.equal(geomDark.railCenter, geomEmpty.railCenter, "深色主题下导航位置必须保持 0px 位移");
+      if (prevTheme === null) await cdp.eval(`document.documentElement.removeAttribute('data-theme')`);
+      else await cdp.eval(`document.documentElement.setAttribute('data-theme', ${JSON.stringify(prevTheme)})`);
     });
 
     /* ==================== 8. VirtualizedTranscript + 空态 4:6 + DETACHED + 压缩横幅 + 多面板隔离 ==================== */

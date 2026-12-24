@@ -294,6 +294,17 @@
   }
 }
 
+/* 用户要求（2026-12-24）：桌面主会话左侧用户消息导航位置固定，不随底部编辑区（多行输入、附件、队列、目标卡、审批/问答等）高度变化而上移。
+ * --user-msg-nav-dock-reserve = Chromium 实测桌面已有会话单行空编辑区基准总高（4px 上边距 + 132px 空编辑框 + 20px 底边距 = 156px）；
+ * 其中 132px = 80px 输入区 + 12px 内边距 + 2px 边框 + 6px 工具栏间距 + 32px 工具栏（与 ComposerBanners.tsx 基线一致）。
+ * bottom 额外加 16px 与 top-4（16px）对称，使默认单行空编辑区下居中位置保持不变，编辑区变高时 0px 位移。
+ * 独立挂载（非 .conversation-pane 直接子元素）的 UserMessageNavRail 仍沿用自身 top-4 bottom-4。
+ * 调整默认已有会话编辑区高度（.composer、.prompt-editor、.composer-toolbar）或 .composer-area 上下留白时须同步核对。 */
+.conversation-pane > .user-msg-nav {
+  --user-msg-nav-dock-reserve: 156px;
+  bottom: calc(var(--user-msg-nav-dock-reserve, 156px) + 16px);
+}
+
 /* OPT-025 离屏严格冻结与 UI-021 正常流排版规则（未分层确保优先级，严格零 !important）：
  * 仅冻结屏外消息项，不冻结上下占位块 [data-role="transcript-spacer"]、哨兵与流式容器；
  * 行上严禁纵向外边距与绝对定位/translateY，行间间距统一由行内 padding 承载。 */

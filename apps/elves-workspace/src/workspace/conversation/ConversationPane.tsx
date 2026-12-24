@@ -274,27 +274,22 @@ export function MessageRow(props: PaneMessageRowProps) {
 
 const renderConversationMessageRow = (rowProps: PaneMessageRowProps) => <MessageRow {...rowProps} />;
 
-function ConversationTranscriptStage({ props, refs, state, handlers }: ConversationTranscriptStageProps) {
-  const { pane, windowMode = "live_tail", isStreaming = false, confirmedRunning = false } = props;
-  const { isAndroidContainer = false, isMobileViewport = false } = props;
-  const isRunning = confirmedRunning === true || isStreaming;
-  const isCompacting = props.compacting === true || ["pending", "running", "unknown"].includes(props.compactionState?.state ?? "");
-  const history = useTranscriptStageHistoryActions({
-    props,
-    visibleItems: state.visibleItems,
-    isRunning,
-    highlightedMessageId: state.interactions.highlightedMessageId,
-    transcriptHostRef: refs.transcriptHostRef,
-    localScrollAnchorRef: refs.localScrollAnchorRef,
-  });
+function ConversationTranscriptStage({
+  props,
+  refs,
+  state,
+  handlers,
+  history,
+  isRunning,
+  isCompacting,
+}: ConversationTranscriptStageProps & {
+  readonly history: ReturnType<typeof useTranscriptStageHistoryActions>;
+  readonly isRunning: boolean;
+  readonly isCompacting: boolean;
+}) {
+  const { pane, windowMode = "live_tail" } = props;
+  const { isAndroidContainer = false } = props;
   const { onExpandComposerForQuote } = handlers;
-  const { handleScrollToVirtualTurn } = history;
-
-  // 按 6072e9be6 恢复（LP-0556 / LP-0825）：旧位置 assets/harness/features/conversation/conversation-pane.js:3170-3173,883-921
-  const handleBeforeScrollNavigate = useCallback(() => {
-    detachAutoFollowBeforeScrollNavigate(refs.localScrollAnchorRef.current, props.onAutoFollowChange);
-    refs.localScrollAnchorRef.current?.beginProgrammaticNavigation({ smooth: false, durationMs: 160 });
-  }, [props.onAutoFollowChange, refs.localScrollAnchorRef]);
 
   const effectiveInteractions = useMemo(
     () => ({ ...state.interactions, handleJumpToMessage: handlers.onJumpToMessageWithLock, handleJumpToQuoteSource: handlers.onJumpToQuoteSource }),
@@ -307,23 +302,6 @@ function ConversationTranscriptStage({ props, refs, state, handlers }: Conversat
 
   return (
     <div ref={refs.transcriptHostRef} className="messages relative flex min-h-0 flex-1 flex-col" onClick={handlers.onTranscriptAreaClick}>
-      <UserMessageNavRail
-        items={state.visibleItems}
-        leftGutterPx={state.interactions.leftGutterPx}
-        isDesktopMain={pane.paneKind === "main" && !isMobileViewport && !isAndroidContainer}
-        enabled={props.showUserMessageNavRail !== false}
-        ownerScope={props.navOwnerScope || pane.paneId}
-        threadId={pane.threadId}
-        activeMessageId={state.interactions.highlightedMessageId}
-        remoteEntries={props.navRemoteEntries}
-        readTurnIndex={props.onReadTurnIndex}
-        onNavGutterEligibleChange={props.onNavGutterEligibleChange}
-        onBeforeScrollNavigate={handleBeforeScrollNavigate}
-        onJumpToMessage={handlers.onJumpToMessageWithLock}
-        onJumpToRemoteTurn={props.onJumpToRemoteTurn}
-        onScrollToVirtualTurn={handleScrollToVirtualTurn}
-      />
-
       {pane.capabilities.canQuote && props.onQuoteMessage ? (
         <QuoteSelectionToolbar
           containerRef={refs.transcriptHostRef}
@@ -458,6 +436,22 @@ export function ConversationPane(props: ConversationPaneProps & { readonly media
     }),
     [lifecycle.handlePaneAutoFollowChange, props, scrollCtrl.handleExpandComposerAtBottom, scrollCtrl.internalMobileScrollCollapsed],
   );
+  const stageIsRunning = effectiveStageProps.confirmedRunning === true || effectiveStageProps.isStreaming === true;
+  const stageIsCompacting =
+    effectiveStageProps.compacting === true || ["pending", "running", "unknown"].includes(effectiveStageProps.compactionState?.state ?? "");
+  const stageHistory = useTranscriptStageHistoryActions({
+    props: effectiveStageProps,
+    visibleItems: lifecycle.visibleItems,
+    isRunning: stageIsRunning,
+    highlightedMessageId: paneInteractions.highlightedMessageId,
+    transcriptHostRef,
+    localScrollAnchorRef,
+  });
+  // 按 6072e9be6 恢复（LP-0556 / LP-0825）：旧位置 assets/harness/features/conversation/conversation-pane.js:3170-3173,883-921
+  const handleBeforeScrollNavigate = useCallback(() => {
+    detachAutoFollowBeforeScrollNavigate(localScrollAnchorRef.current, effectiveStageProps.onAutoFollowChange);
+    localScrollAnchorRef.current?.beginProgrammaticNavigation({ smooth: false, durationMs: 160 });
+  }, [effectiveStageProps.onAutoFollowChange]);
 
   usePaneSendTimingEffects({
     threadId: pane.threadId,
@@ -533,7 +527,7 @@ export function ConversationPane(props: ConversationPaneProps & { readonly media
       onCopy={event => {
         handleConversationPaneNativeCopy(event.nativeEvent, paneRootRef.current);
       }}
-      className={cn("conversation-pane flex h-full min-h-0 w-full min-w-0 flex-1 flex-col bg-bg text-fg", className)}
+      className={cn("conversation-pane relative flex h-full min-h-0 w-full min-w-0 flex-1 flex-col bg-bg text-fg", className)}
     >
       {/* 按 v0.1.3 基线还原（UIP-0362）：向只读子智能体 36px 元信息条传递真实实例 backend 与模型/思考深度，无模型时不填充伪文案。 */}
       {pane.paneKind === "subagent" ? (
@@ -548,8 +542,30 @@ export function ConversationPane(props: ConversationPaneProps & { readonly media
       {/* 按 6072e9be6 恢复（LP-0122 / LP-0605 / LP-0606）：侧边紧凑目标条渲染于面板顶部；主面板完整目标卡改由 ConversationDockStage 渲染于队列下方、输入框上方。 */}
       {goalBannerNode && goalCtrl.isCompactGoalPane ? <div className="w-full shrink-0 px-3 pt-2">{goalBannerNode}</div> : null}
 
+      {/* 用户要求（2026-12-24）：会话导航挂载在 .conversation-pane 而非随编辑区缩放的 .messages 内，
+          配合 workspace-app.css 的 --user-msg-nav-dock-reserve 固定垂直定位，避免编辑框增高时导航上移。 */}
+      <UserMessageNavRail
+        items={lifecycle.visibleItems}
+        leftGutterPx={paneInteractions.leftGutterPx}
+        isDesktopMain={pane.paneKind === "main" && !effectiveStageProps.isMobileViewport && !isAndroidContainer}
+        enabled={effectiveStageProps.showUserMessageNavRail !== false}
+        ownerScope={effectiveStageProps.navOwnerScope || pane.paneId}
+        threadId={pane.threadId}
+        activeMessageId={paneInteractions.highlightedMessageId}
+        remoteEntries={effectiveStageProps.navRemoteEntries}
+        readTurnIndex={effectiveStageProps.onReadTurnIndex}
+        onNavGutterEligibleChange={effectiveStageProps.onNavGutterEligibleChange}
+        onBeforeScrollNavigate={handleBeforeScrollNavigate}
+        onJumpToMessage={handleJumpToMessageWithLock}
+        onJumpToRemoteTurn={effectiveStageProps.onJumpToRemoteTurn}
+        onScrollToVirtualTurn={stageHistory.handleScrollToVirtualTurn}
+      />
+
       <ConversationTranscriptStage
         props={effectiveStageProps}
+        history={stageHistory}
+        isRunning={stageIsRunning}
+        isCompacting={stageIsCompacting}
         refs={{ transcriptHostRef, localScrollAnchorRef, handleScrollAnchorRef: lifecycle.handleScrollAnchorRef, handleRegisterScrollToItem }}
         state={{
           visibleItems: lifecycle.visibleItems,
