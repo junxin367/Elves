@@ -762,8 +762,10 @@
   outline: none;
 }
 
+/* 用户要求已选定时发送时触发压缩在会话编辑区渲染行内「压缩」标签（.inline-compact），视觉对齐目标与定时标签。 */
 .inline-skill,
 .inline-goal,
+.inline-compact,
 .inline-scheduled {
   display: inline-flex;
   align-items: baseline;
@@ -919,6 +921,7 @@
 .prompt-editor.ProseMirror .inline-file,
 .prompt-editor.ProseMirror .inline-quote,
 .prompt-editor.ProseMirror .inline-goal,
+.prompt-editor.ProseMirror .inline-compact,
 .prompt-editor.ProseMirror .inline-scheduled {
   user-select: none;
   -webkit-user-select: none;

@@ -27,6 +27,7 @@ export interface ThreadCompactionControlState {
   readonly compactionState: CompactionStateSnapshot | null;
   readonly canCompact: boolean;
   readonly compactionDisabled: boolean;
+  readonly scheduledCompactionDisabled: boolean;
 }
 
 /**
@@ -72,7 +73,7 @@ export function resolveThreadCompactionControlState(params: ThreadCompactionCont
       : params.activeBackend === "antigravity"
         ? threadCaps?.compact !== false
         : false;
-  const compactionDisabled =
+  const baseDisabled =
     params.creating ||
     !params.selectedThreadId ||
     params.thread?.id !== params.selectedThreadId ||
@@ -80,10 +81,12 @@ export function resolveThreadCompactionControlState(params: ThreadCompactionCont
     !params.activeConnected ||
     params.sendingOrBusy ||
     params.hasPendingReceipts ||
-    (params.isRunning && !runningCompactAllowed) ||
     params.editingMessage ||
     params.editingQueued ||
-    compactionLocked ||
     (params.activeBackend === "antigravity" && threadCaps?.compact === false);
-  return { compacting, compactionLocked, compactionState, canCompact, compactionDisabled };
+  const compactionDisabled = baseDisabled || (params.isRunning && !runningCompactAllowed) || compactionLocked;
+  // 用户要求已选定时发送时允许结合压缩（在编辑区渲染压缩标签、到期进入定时逻辑触发），
+  // 当前正在执行或正在压缩时不阻断设置未来的定时压缩，但旧服务端显式不支持 scheduledCompaction 或当前会话不支持压缩时禁用。
+  const scheduledCompactionDisabled = baseDisabled || !canCompact || params.capabilities.scheduledCompaction === false;
+  return { compacting, compactionLocked, compactionState, canCompact, compactionDisabled, scheduledCompactionDisabled };
 }

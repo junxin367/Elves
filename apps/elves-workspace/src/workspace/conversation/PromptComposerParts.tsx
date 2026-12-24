@@ -85,9 +85,11 @@ export function usePromptContextMenuPasteBinding(params: {
   readonly inlineQuotes: NonNullable<PromptComposerProps["inlineQuotes"]>;
   readonly allowGoalBadge?: boolean;
   readonly allowScheduledBadge?: boolean;
+  readonly allowCompactBadge?: boolean;
   readonly hasTopQuotes?: boolean;
   readonly onSetGoalMode?: (next: boolean) => void;
   readonly onSetScheduledAt?: (ms: number | null) => void;
+  readonly onSetCompactMode?: (next: boolean) => void;
   readonly slashItems: NonNullable<PromptComposerProps["slashItems"]>;
   readonly onSelectSkillItem?: PromptComposerProps["onSelectSkillItem"];
   readonly onSelectFileMentionItem?: PromptComposerProps["onSelectFileMentionItem"];
@@ -139,11 +141,13 @@ export function usePromptContextMenuPasteBinding(params: {
           existingInlineQuotes: cur.inlineQuotes,
           allowGoalBadge: cur.allowGoalBadge !== false,
           allowScheduledBadge: cur.allowScheduledBadge !== false,
+          allowCompactBadge: cur.allowCompactBadge !== false,
           hasTopQuotes: cur.hasTopQuotes === true,
           onSelectSkillItem: cur.onSelectSkillItem,
           onSelectFileMentionItem: cur.onSelectFileMentionItem,
           onSetGoalMode: cur.onSetGoalMode,
           onSetScheduledAt: cur.onSetScheduledAt,
+          onSetCompactMode: cur.onSetCompactMode,
           onNotice: cur.onNotice,
         });
       },
@@ -199,9 +203,11 @@ export function usePromptComposerSubmitAction(params: {
   // 已有目标等运行态阻断经 goalReason 单独拦截，避免手打 `/goal ...` 漏检而直接发往 /api/action/send。
   const effectiveGoalAllowed = viewState.goalSupported;
   const quoteConflictReason = viewState.viewModel.quoteConflictReason;
+  const hasValidScheduled = typeof props.scheduledAtMs === "number" && Number.isFinite(props.scheduledAtMs) && props.scheduledAtMs > 0;
   const effectiveQuotaLimited =
     !props.creating &&
     !props.editingQueued &&
+    !hasValidScheduled &&
     (props.quotaLimited === true || viewState.threadMeta?.quotaLimited === true || viewState.viewModel.blockedBy === "quota-limited");
   const effectiveQuotaLimitedReason = effectiveQuotaLimited ? viewState.viewModel.sendTitle || "当前额度受限，暂无法立即发送" : "";
   const hasRealPendingReceipt = (props.pendingReceipts ?? []).some(item => item.kind !== "failed_recovery" && item.kind !== "instance_disabled");
@@ -221,6 +227,8 @@ export function usePromptComposerSubmitAction(params: {
     goalMode: viewState.viewModel.goalMode,
     goalAllowed: effectiveGoalAllowed,
     goalReason: props.goalDisabledReason ?? "",
+    scheduledAtMs: props.scheduledAtMs,
+    supportsScheduled: props.supportsScheduled,
     fastSaving: effectiveFastSaving,
     permissionsSaving: effectivePermissionsSaving,
     blockedBy: viewState.viewModel.blockedBy,
@@ -253,6 +261,8 @@ export function usePromptComposerSubmitAction(params: {
         goalMode: viewState.viewModel.goalMode,
         goalAllowed: effectiveGoalAllowed,
         goalReason: props.goalDisabledReason ?? "",
+        scheduledAtMs: props.scheduledAtMs,
+        supportsScheduled: props.supportsScheduled,
         quoteConflictReason,
         fastSaving: effectiveFastSaving,
         permissionsSaving: effectivePermissionsSaving,
@@ -315,6 +325,8 @@ export function usePromptComposerSubmitAction(params: {
       props.editingQueued,
       props.goalDisabledReason,
       props.readOnly,
+      props.scheduledAtMs,
+      props.supportsScheduled,
       quoteConflictReason,
       skills,
       submitCurrentPrompt,
@@ -539,6 +551,7 @@ export function usePromptComposerEditorRuntime(params: {
   readonly compactForDock: boolean;
   readonly allowGoalBadge?: boolean;
   readonly allowScheduledBadge?: boolean;
+  readonly allowCompactBadge?: boolean;
   readonly hasTopQuotes?: boolean;
   readonly sendControls: PromptComposerSendControls;
   readonly handlers: ReturnType<typeof usePromptComposerHandlers>;
@@ -560,6 +573,7 @@ export function usePromptComposerEditorRuntime(params: {
     compactForDock,
     allowGoalBadge,
     allowScheduledBadge,
+    allowCompactBadge,
     hasTopQuotes,
     sendControls,
     handlers,
@@ -668,12 +682,17 @@ export function usePromptComposerEditorRuntime(params: {
     inlineQuotes,
     allowGoalBadge,
     allowScheduledBadge,
+    allowCompactBadge,
     hasTopQuotes,
     onSetGoalMode: next => {
       if (!next) props.onClearGoalMode?.();
       else if (!props.goalMode) props.onToggleGoalMode?.();
     },
     onSetScheduledAt: props.onSetScheduledAt,
+    onSetCompactMode: next => {
+      if (!next) props.onClearCompactMode?.();
+      else if (!props.compactMode) props.onToggleCompactMode?.();
+    },
     slashItems: props.slashItems ?? [],
     onSelectSkillItem: props.onSelectSkillItem,
     onSelectFileMentionItem: props.onSelectFileMentionItem,

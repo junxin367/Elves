@@ -1103,7 +1103,7 @@ export function resolveComposerBlockedState(input, options = {}) {
     blockedBy = "permissions-saving";
   } else if (!isStopAction && s.fastSaving) {
     blockedBy = "fast-saving";
-  } else if (!isStopAction && compactionBlockedState) {
+  } else if (!isStopAction && !s.scheduling && compactionBlockedState) {
     blockedBy = compactionBlockedState;
   } else if (!s.connected) {
     blockedBy = "offline";

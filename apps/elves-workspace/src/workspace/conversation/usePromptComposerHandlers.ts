@@ -103,9 +103,13 @@ export interface UsePromptComposerHandlersOptions {
   readonly inlineQuotes?: readonly InlineQuoteChip[];
   readonly allowGoalBadge?: boolean;
   readonly allowScheduledBadge?: boolean;
+  readonly allowCompactBadge?: boolean;
+  readonly canScheduledCompact?: boolean;
+  readonly scheduledAtMs?: number | null;
   readonly hasTopQuotes?: boolean;
   readonly onSetGoalMode?: (next: boolean) => void;
   readonly onSetScheduledAt?: (ms: number | null) => void;
+  readonly onSetCompactMode?: (next: boolean) => void;
   readonly attachments: readonly ComposerAttachmentRef[];
   readonly onAddAttachments?: (next: readonly ComposerAttachmentRef[], notice?: string) => void;
   readonly onRemoveAttachment?: (attachmentId: string) => void;
@@ -485,12 +489,14 @@ export function usePromptComposerHandlers(options: UsePromptComposerHandlersOpti
     inlineQuotes: options.inlineQuotes,
     allowGoalBadge: options.allowGoalBadge !== false,
     allowScheduledBadge: options.allowScheduledBadge !== false,
+    allowCompactBadge: options.allowCompactBadge !== false,
     hasTopQuotes: options.hasTopQuotes === true,
     onTextChange: options.onTextChange,
     onSelectSkillItem: options.onSelectSkillItem,
     onSelectFileMentionItem: options.onSelectFileMentionItem,
     onSetGoalMode: options.onSetGoalMode,
     onSetScheduledAt: options.onSetScheduledAt,
+    onSetCompactMode: options.onSetCompactMode,
     onAddAttachments,
     onNotice,
   };
@@ -555,11 +561,13 @@ export function usePromptComposerHandlers(options: UsePromptComposerHandlersOpti
         getKnownSkillsById: () => indexKnownSkillsByPath(latestRef.current.slashItems),
         canPasteGoalBadge: () => latestRef.current.allowGoalBadge,
         canPasteScheduledBadge: () => latestRef.current.allowScheduledBadge,
+        canPasteCompactBadge: () => latestRef.current.allowCompactBadge,
         hasTopQuotes: () => latestRef.current.hasTopQuotes,
         onSelectSkillItem: skill => latestRef.current.onSelectSkillItem?.(skill),
         onSelectFileMentionItem: mention => latestRef.current.onSelectFileMentionItem?.(mention),
         onSetGoalMode: next => latestRef.current.onSetGoalMode?.(next),
         onSetScheduledAt: ms => latestRef.current.onSetScheduledAt?.(ms),
+        onSetCompactMode: next => latestRef.current.onSetCompactMode?.(next),
         // 按 6072e9be6 恢复（LP-0474）：旧位置 assets/harness/features/composer/composer-editor-bindings.js:142-172，透传粘贴 Skill 上限与去重提示。
         onNotice: (message, isError) => latestRef.current.onNotice?.(message, isError),
         onFallbackInsertText: (inserted, range) => {

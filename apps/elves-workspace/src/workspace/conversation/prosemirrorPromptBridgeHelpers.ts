@@ -360,11 +360,19 @@ export function applyScheduledPromptSpacing<
     readonly inlineQuotes: readonly { readonly _offset?: number }[];
     readonly goalMode?: boolean;
     readonly scheduledAtMs: number | null;
+    readonly compactMode?: boolean;
   },
 >(draft: T, scheduledAtMs: number | null): { readonly draft: T; readonly shift: 0 | 1 } {
   const validScheduled = typeof scheduledAtMs === "number" && Number.isFinite(scheduledAtMs) && scheduledAtMs > 0 ? scheduledAtMs : null;
   if (validScheduled === null) {
-    return { draft: { ...draft, scheduledAtMs: null }, shift: 0 };
+    return {
+      draft: {
+        ...draft,
+        scheduledAtMs: null,
+        ...("compactMode" in draft ? { compactMode: false } : {}),
+      },
+      shift: 0,
+    };
   }
   const shift = computeScheduledPromptSpaceShift({ ...draft, goalMode: false }, validScheduled);
   if (shift === 0) {

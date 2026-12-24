@@ -72,8 +72,9 @@ export interface ComposerChipsBarProps {
   readonly quotes: readonly TopQuoteCard[];
   readonly goalMode: boolean;
   readonly scheduledAtMs: number | null;
+  readonly compactMode?: boolean;
   readonly disabled: boolean;
-  /** 是否已由 ProseMirror 编辑器承载 5 类行内原子芯片；为 true 时严禁在编辑器外重复渲染行内芯片（C-06） */
+  /** 是否已由 ProseMirror 编辑器承载 6 类行内原子芯片；为 true 时严禁在编辑器外重复渲染行内芯片（C-06） */
   readonly hasProseMirror?: boolean;
   /** 审批/问答展开导致的输入区紧凑态：顶部引用条折叠为单枚汇总胶囊（C-05） */
   readonly compactForDock?: boolean;
@@ -87,6 +88,7 @@ export interface ComposerChipsBarProps {
   readonly onExpandCompactQuotes?: () => void;
   readonly onClearGoalMode?: () => void;
   readonly onClearScheduledAt?: () => void;
+  readonly onClearCompactMode?: () => void;
 }
 
 function formatScheduledTimeLabel(ms: number): string {
@@ -490,6 +492,7 @@ export function ComposerChipsBar({
   quotes,
   goalMode,
   scheduledAtMs,
+  compactMode = false,
   disabled,
   hasProseMirror = false,
   compactForDock = false,
@@ -503,9 +506,10 @@ export function ComposerChipsBar({
   onExpandCompactQuotes,
   onClearGoalMode,
   onClearScheduledAt,
+  onClearCompactMode,
 }: ComposerChipsBarProps) {
-  const showFallbackInlineChips =
-    !hasProseMirror && (goalMode || (scheduledAtMs !== null && scheduledAtMs > 0) || fileMentions.length > 0 || skills.length > 0 || inlineQuotes.length > 0);
+  const hasScheduled = scheduledAtMs !== null && scheduledAtMs > 0;
+  const showFallbackInlineChips = !hasProseMirror && (goalMode || hasScheduled || fileMentions.length > 0 || skills.length > 0 || inlineQuotes.length > 0);
 
   if (quotes.length === 0 && !showFallbackInlineChips) return null;
 
@@ -559,6 +563,27 @@ export function ComposerChipsBar({
                   aria-label="取消定时发送"
                   onClick={onClearScheduledAt}
                   className="elves-focus-ring ml-0.5 inline-grid h-4 w-4 cursor-pointer place-items-center rounded-full border-0 bg-transparent text-muted hover:bg-hover hover:text-fg"
+                >
+                  <Icon name="close" size={10} />
+                </button>
+              ) : null}
+            </span>
+          ) : null}
+
+          {hasScheduled && compactMode ? (
+            <span
+              data-role="composer-compact-chip"
+              className="inline-flex h-6 items-center gap-1 rounded-[6px] border border-accent-solid/35 bg-accent-solid/12 px-2 text-[length:var(--menu-description-font-size,11px)] font-medium text-accent-text select-none"
+            >
+              <Icon name="compactContext" size={12} />
+              <span>压缩</span>
+              {onClearCompactMode ? (
+                <button
+                  type="button"
+                  disabled={disabled}
+                  aria-label="取消定时压缩"
+                  onClick={onClearCompactMode}
+                  className="elves-focus-ring ml-0.5 inline-grid h-4 w-4 cursor-pointer place-items-center rounded-full border-0 bg-transparent text-current hover:bg-hover"
                 >
                   <Icon name="close" size={10} />
                 </button>

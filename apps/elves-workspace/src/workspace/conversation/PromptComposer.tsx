@@ -376,10 +376,12 @@ export function PromptComposer(props: PromptComposerExtendedProps) {
   const allowGoalBadge = Boolean(viewState.goalSupported && (!props.isSidePane || capabilities.canUseGoalAndSchedule) && !props.goalDisabledReason);
   const allowScheduledBadge = Boolean(
     !props.creating &&
-      !props.isSidePane &&
+      (!props.isSidePane || capabilities.canUseGoalAndSchedule) &&
       props.onSetScheduledAt &&
       (props.supportsScheduled !== undefined ? props.supportsScheduled === true : capabilities.canUseGoalAndSchedule),
   );
+  const allowCompactBadge = Boolean(allowScheduledBadge && props.canCompact !== false && props.onToggleCompactMode);
+  const canScheduledCompact = Boolean(props.canCompact !== false && !props.scheduledCompactionDisabled && props.onToggleCompactMode);
   const hasTopQuotes = Boolean((props.quotes?.length ?? 0) > 0);
   const handlers = usePromptComposerHandlers({
     paneId,
@@ -400,12 +402,19 @@ export function PromptComposer(props: PromptComposerExtendedProps) {
     inlineQuotes,
     allowGoalBadge,
     allowScheduledBadge,
+    allowCompactBadge,
+    canScheduledCompact,
+    scheduledAtMs,
     hasTopQuotes,
     onSetGoalMode: next => {
       if (!next) props.onClearGoalMode?.();
       else if (!props.goalMode) props.onToggleGoalMode?.();
     },
     onSetScheduledAt: props.onSetScheduledAt,
+    onSetCompactMode: next => {
+      if (!next) props.onClearCompactMode?.();
+      else if (!props.compactMode) props.onToggleCompactMode?.();
+    },
     attachments,
     onAddAttachments: props.onAddAttachments,
     onRemoveAttachment: props.onRemoveAttachment,
@@ -441,6 +450,7 @@ export function PromptComposer(props: PromptComposerExtendedProps) {
     compactForDock,
     allowGoalBadge,
     allowScheduledBadge,
+    allowCompactBadge,
     hasTopQuotes,
     sendControls,
     handlers,

@@ -1604,6 +1604,8 @@ pub(super) async fn session(
     response["capabilities"]["scheduledMessages"] = json!(true);
     response["capabilities"]["scheduledMessageEditing"] = json!(true);
     response["capabilities"]["scheduledMessageWithdrawal"] = json!(true);
+    // 用户要求定时发送可与上下文压缩结合（编辑区渲染「压缩」标签，到期进入定时逻辑触发压缩）。
+    response["capabilities"]["scheduledCompaction"] = json!(true);
     // 用户拍板（OPT-003 + OPT-010）：向前端宣告服务端支持会话发送方式（sendMode）与发送快捷键共享设置，
     // 新前端连接旧后台时可据此禁用「发送当前」并明示升级提示。
     response["capabilities"]["sessionSendMode"] = json!(true);
@@ -2457,12 +2459,17 @@ async fn action_inner(
         action.as_str(),
         "send" | "create" | "editMessage" | "createScheduledMessage"
     ) && quote_refs::has_quotes(&payload);
+    // 用户要求定时发送结合压缩时支持纯定时压缩（无附加提问文本），到期直接触发会话压缩。
+    let has_scheduled_compact = action == "createScheduledMessage" && payload["compact"] == true;
     if matches!(
         action.as_str(),
         "send" | "create" | "editMessage" | "createScheduledMessage"
     ) && payload["prompt"].as_str().is_none_or(|text| {
         text.len() > 128 * 1024
-            || (text.trim().is_empty() && !has_input_images && !has_input_quotes)
+            || (text.trim().is_empty()
+                && !has_input_images
+                && !has_input_quotes
+                && !has_scheduled_compact)
     }) {
         return Err(ApiError::new(400, "消息不能为空或超过 128 KiB"));
     }

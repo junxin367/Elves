@@ -61,9 +61,10 @@ import {
 
 export const GOAL_TOKEN_KEY = "composer-goal";
 export const SCHEDULED_TOKEN_KEY = "composer-scheduled";
+export const COMPACT_TOKEN_KEY = "composer-compact";
 export const MAX_CODEX_SKILLS = 16;
 const SKILL_NAME_RE = /^[\p{L}_][\p{L}\p{N}_.:/-]*$/u;
-const ATOM_NODE_NAMES = new Set(["skillMention", "fileMention", "inlineQuote", "goalBadge", "scheduledBadge"]);
+const ATOM_NODE_NAMES = new Set(["skillMention", "fileMention", "inlineQuote", "goalBadge", "scheduledBadge", "compactBadge"]);
 const META_SYNC_SOURCE = "elvesSyncSource";
 const META_IS_UNDO_REDO = "history$";
 
@@ -81,6 +82,8 @@ const ATOM_ICON_PATHS = Object.freeze({
   // OPT-011：多源内容引用图标；用户选定方案 F（对话气泡引号）。
   quote: '<path d="M5 5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-6l-4 3v-3H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z"/><path d="M10.2 9.2 8.8 13M15.2 9.2 13.8 13"/>',
   recent: '<path d="M8 3a5 5 0 1 1-4.4 2.6"/><path d="M1.5 3.5v3h3"/><path d="M8 5v3l2 1.5"/>',
+  // 用户要求定时发送态触发压缩时不直接发送，而是在编辑区渲染行内「压缩」标签（对齐 compactContext 图标）。
+  compactContext: '<path d="m4 4 5 5m-4 0h4V5m11-1-5 5m4 0h-4V5M4 20l5-5m-4 0h4v4m11 1-5-5m4 0h-4v4"/>',
 });
 
 function createPromptEl(tag, className, text, doc = document) {
@@ -317,6 +320,18 @@ export function createScheduledChipElement(sendAtMs) {
   };
   glyph.className = "inline-skill-icon";
   node.append(glyph, createPromptEl("span", "inline-skill-name", label));
+  return node;
+}
+
+// 用户要求已选择定时发送的情况下触发压缩不直接发送，而是在会话编辑区渲染「压缩」标签，删除标签即可取消定时压缩。
+export function createCompactChipElement() {
+  const node = createPromptEl("span", "inline-compact");
+  const glyph = createAtomIcon("compactContext");
+  node.contentEditable = "false";
+  node.setAttribute("aria-label", "压缩上下文");
+  node.title = "定时压缩上下文：删除此标签可取消";
+  glyph.className = "inline-skill-icon";
+  node.append(glyph, createPromptEl("span", "inline-skill-name", "压缩"));
   return node;
 }
 
@@ -577,6 +592,29 @@ export const promptSchema = new Schema({
         ];
       },
     },
+    compactBadge: {
+      inline: true,
+      group: "inline",
+      atom: true,
+      selectable: false,
+      draggable: false,
+      attrs: {},
+      leafText() {
+        return "";
+      },
+      parseDOM: [
+        {
+          tag: 'span[data-elves-compact="1"]',
+          getAttrs(dom) {
+            const visibleText = cleanAtomDisplayName(dom.textContent || "");
+            return visibleText ? {} : false;
+          },
+        },
+      ],
+      toDOM() {
+        return ["span", { class: "inline-compact", "data-elves-compact": "1", contenteditable: "false", "aria-label": "压缩上下文" }, "压缩"];
+      },
+    },
   },
   marks: {},
 });
@@ -598,6 +636,7 @@ function atomNodeKey(node) {
   if (!node) return null;
   if (node.type.name === "goalBadge") return GOAL_TOKEN_KEY;
   if (node.type.name === "scheduledBadge") return SCHEDULED_TOKEN_KEY;
+  if (node.type.name === "compactBadge") return COMPACT_TOKEN_KEY;
   if (node.type.name === "skillMention") return pmSkillNodeKey(node.attrs);
   if (node.type.name === "fileMention") return pmFileMentionNodeKey(node.attrs);
   if (node.type.name === "inlineQuote") return pmInlineQuoteNodeKey(node.attrs);
@@ -625,6 +664,7 @@ export function extractStateFromDoc(doc) {
   const inlineQuotes = [];
   let hasGoal = false;
   let scheduledAtMs = null;
+  let rawCompact = false;
   let offset = 0;
   let inlineOrder = 0;
   for (let pIdx = 0; pIdx < doc.childCount; pIdx++) {
@@ -681,10 +721,20 @@ export function extractStateFromDoc(doc) {
       } else if (child.type.name === "scheduledBadge") {
         const ms = Number(child.attrs.sendAtMs);
         if (Number.isFinite(ms) && ms > 0) scheduledAtMs = ms;
+      } else if (child.type.name === "compactBadge") {
+        rawCompact = true;
       }
     });
   }
-  return { text: docToPlainText(doc), skills, fileMentions, inlineQuotes, hasGoal, scheduledAtMs };
+  return {
+    text: docToPlainText(doc),
+    skills,
+    fileMentions,
+    inlineQuotes,
+    hasGoal,
+    scheduledAtMs,
+    hasCompact: Boolean(scheduledAtMs != null && rawCompact),
+  };
 }
 
 export function docTokenPlacements(doc, view = null) {
@@ -763,7 +813,7 @@ export function plainOffsetToPmPos(doc, targetOffset, afterTokens = true) {
   const totalPlain = docToPlainText(doc).length;
   const clamped = Math.min(totalPlain, Math.max(0, Number.isFinite(targetOffset) ? targetOffset : 0));
   const wantAfterToken = key => {
-    if (key === GOAL_TOKEN_KEY || key === SCHEDULED_TOKEN_KEY) return true;
+    if (key === GOAL_TOKEN_KEY || key === SCHEDULED_TOKEN_KEY || key === COMPACT_TOKEN_KEY) return true;
     if (typeof afterTokens?.has === "function") return afterTokens.has(key);
     return Boolean(afterTokens);
   };
@@ -817,7 +867,7 @@ export function plainOffsetToPmPos(doc, targetOffset, afterTokens = true) {
   return Math.max(1, doc.content.size - 1);
 }
 
-export function buildDocFromParts(text = "", skills = [], goalMode = false, scheduledAt = null, fileMentions = [], inlineQuotes = []) {
+export function buildDocFromParts(text = "", skills = [], goalMode = false, scheduledAt = null, fileMentions = [], inlineQuotes = [], compactMode = false) {
   const source = String(text ?? "").replace(/\r\n?/g, "\n");
   const seenSkillIds = new Set();
   const inlineAtoms = [];
@@ -885,6 +935,9 @@ export function buildDocFromParts(text = "", skills = [], goalMode = false, sche
       const ms = Number(scheduledAt);
       if (Number.isFinite(ms) && ms > 0) {
         inlineNodes.push(promptSchema.nodes.scheduledBadge.create({ sendAtMs: ms }));
+        if (compactMode) {
+          inlineNodes.push(promptSchema.nodes.compactBadge.create());
+        }
       } else if (goalMode) {
         inlineNodes.push(promptSchema.nodes.goalBadge.create());
       }
@@ -974,7 +1027,7 @@ export function serializePmRangeForClipboard(doc, from, to, { includePlainOnly =
 
 function resolveDomPointToPmPos(view, container, offset, side = "collapsed") {
   const atomEl = (container?.nodeType === 1 ? container : container?.parentElement)?.closest?.(
-    ".inline-skill, .inline-file, .inline-quote, .inline-goal, .inline-scheduled",
+    ".inline-skill, .inline-file, .inline-quote, .inline-goal, .inline-scheduled, .inline-compact",
   );
   if (atomEl && view.dom.contains(atomEl)) {
     const parent = atomEl.parentNode;
@@ -1150,11 +1203,17 @@ function createInvariantsPlugin(options = {}) {
       let fileCount = 0;
       let quoteCount = 0;
       let leadBadgeSeen = false;
+      let leadBadgeType = "";
+      let compactBadgeSeen = false;
 
       doc.descendants((node, pos) => {
         if (node.type.name === "goalBadge" || node.type.name === "scheduledBadge") {
           if (pos !== 1 || leadBadgeSeen) needsFix = true;
+          if (!leadBadgeSeen) leadBadgeType = node.type.name;
           leadBadgeSeen = true;
+        } else if (node.type.name === "compactBadge") {
+          if (pos !== 2 || compactBadgeSeen || leadBadgeType !== "scheduledBadge") needsFix = true;
+          compactBadgeSeen = true;
         } else if (node.type.name === "skillMention") {
           if (!skillNodeAllowed(node, skillsAllowed, backend)) {
             needsFix = true;
@@ -1182,17 +1241,33 @@ function createInvariantsPlugin(options = {}) {
       if (!needsFix) return null;
 
       const tr = newState.tr.setMeta("addToHistory", false);
-      // 1) 从后往前处理跨后端/禁用后端降级为纯文本、重复/超限 Skill、无效/超限文件提及、超限行内短引用与错位的 Goal/Scheduled，并保留首枚有效 Goal/Scheduled 节点。
+      // 1) 从后往前处理跨后端/禁用后端降级为纯文本、重复/超限 Skill、无效/超限文件提及、超限行内短引用与错位的 Goal/Scheduled/Compact，
+      //    并强制 compactBadge 仅在首枚有效置顶节点为 scheduledBadge 时紧跟在 pos=2，删除定时发送标签时自动一并移除压缩标签。
       let preservedLead = null;
+      let preservedCompact = null;
+      doc.descendants(node => {
+        if ((node.type.name === "goalBadge" || node.type.name === "scheduledBadge") && !preservedLead) {
+          preservedLead = node;
+        } else if (node.type.name === "compactBadge" && !preservedCompact) {
+          preservedCompact = node;
+        }
+      });
+      if (preservedLead?.type.name !== "scheduledBadge") {
+        preservedCompact = null;
+      }
       const edits = [];
       const keptSkills = new Set();
       let keptCount = 0;
       let keptFiles = 0;
       let keptQuotes = 0;
+      const firstParaFirstChild = doc.child(0)?.firstChild;
       doc.descendants((node, pos) => {
         if (node.type.name === "goalBadge" || node.type.name === "scheduledBadge") {
-          if (!preservedLead) preservedLead = node;
           if (pos !== 1 || node !== preservedLead) edits.push({ from: pos, to: pos + node.nodeSize, text: "" });
+        } else if (node.type.name === "compactBadge") {
+          if (!preservedCompact || pos !== 2 || node !== preservedCompact || firstParaFirstChild !== preservedLead) {
+            edits.push({ from: pos, to: pos + node.nodeSize, text: "" });
+          }
         } else if (node.type.name === "skillMention") {
           if (!skillNodeAllowed(node, skillsAllowed, backend)) {
             edits.push({ from: pos, to: pos + node.nodeSize, text: degradedSkillText(node.attrs) });
@@ -1247,6 +1322,12 @@ function createInvariantsPlugin(options = {}) {
           tr.insert(1, preservedLead);
         }
       }
+      if (preservedCompact && tr.doc.child(0)?.firstChild?.type.name === "scheduledBadge") {
+        const secondChild = tr.doc.child(0).childCount > 1 ? tr.doc.child(0).child(1) : null;
+        if (!secondChild || secondChild.type.name !== "compactBadge") {
+          tr.insert(2, preservedCompact);
+        }
+      }
       return tr.docChanged ? tr : null;
     },
   });
@@ -1254,9 +1335,10 @@ function createInvariantsPlugin(options = {}) {
 
 // 粘贴/拖拽 Slice 净化（用户要求 2026-12-22 支持目标与定时复制粘贴还原）：
 // 仅保留首个有效且符合能力/时间窗约束的 goalBadge / scheduledBadge；跨后端或禁用 Skill 时将 skillMention 降级为纯文本。
-function sanitizePastedFragment(fragment, skillsAllowed, backend = "", opts = {}, state = { seenLead: false }) {
+function sanitizePastedFragment(fragment, skillsAllowed, backend = "", opts = {}, state = { seenLead: false, seenLeadType: "", seenCompact: false }) {
   const allowGoal = opts.allowGoal !== false;
   const allowScheduled = opts.allowScheduled !== false;
+  const allowCompact = opts.allowCompact !== false;
   const out = [];
   let changed = false;
   fragment.forEach(node => {
@@ -1266,6 +1348,7 @@ function sanitizePastedFragment(fragment, skillsAllowed, backend = "", opts = {}
         return;
       }
       state.seenLead = true;
+      state.seenLeadType = "goalBadge";
       out.push(node);
       return;
     }
@@ -1275,6 +1358,17 @@ function sanitizePastedFragment(fragment, skillsAllowed, backend = "", opts = {}
         return;
       }
       state.seenLead = true;
+      state.seenLeadType = "scheduledBadge";
+      out.push(node);
+      return;
+    }
+    if (node.type.name === "compactBadge") {
+      const scheduledAvailable = state.seenLeadType === "scheduledBadge" || (!state.seenLead && opts.hasExistingScheduled === true);
+      if (!allowCompact || state.seenCompact || !scheduledAvailable) {
+        changed = true;
+        return;
+      }
+      state.seenCompact = true;
       out.push(node);
       return;
     }
@@ -1376,7 +1470,8 @@ function createDecorationPlugin(getPlaceholder) {
               extracted.inlineQuotes.length === 0 &&
               (extracted.text === "" || (extracted.scheduledAtMs != null && extracted.text === " "));
             if (onlyLeadEmpty) {
-              const widgetPos = Math.min(firstPara.nodeSize - 1, 2 + (extracted.scheduledAtMs != null && extracted.text === " " ? 1 : 0));
+              const leadNodes = 1 + (extracted.hasCompact ? 1 : 0);
+              const widgetPos = Math.min(firstPara.nodeSize - 1, 1 + leadNodes + (extracted.scheduledAtMs != null && extracted.text === " " ? 1 : 0));
               decos.push(
                 Decoration.widget(
                   widgetPos,
@@ -1432,6 +1527,10 @@ function moveLineBoundary(toEnd, extend) {
     let targetPos = toEnd ? paraEnd : paraStart;
     if (!toEnd && firstChild && (firstChild.type.name === "goalBadge" || firstChild.type.name === "scheduledBadge")) {
       targetPos = paraStart + firstChild.nodeSize;
+      const secondChild = $head.parent.childCount > 1 ? $head.parent.child(1) : null;
+      if (firstChild.type.name === "scheduledBadge" && secondChild?.type.name === "compactBadge") {
+        targetPos += secondChild.nodeSize;
+      }
     }
     if (dispatch) {
       const anchor = extend ? selection.anchor : targetPos;
@@ -1579,6 +1678,18 @@ function createNodeViews() {
         },
       };
     },
+    compactBadge() {
+      const dom = createCompactChipElement();
+      return {
+        dom,
+        stopEvent() {
+          return false;
+        },
+        ignoreMutation() {
+          return true;
+        },
+      };
+    },
   };
 }
 
@@ -1705,6 +1816,7 @@ export function mountProseMirrorPrompt(prompt, hooks = {}) {
         sanitizePastedSlice(slice, resolvedHooks.allowSkills(), resolvedHooks.allowedSkillBackend(), {
           allowGoal: resolvedHooks.allowGoal(),
           allowScheduled: resolvedHooks.allowScheduled(),
+          hasExistingScheduled: view.state.doc.child(0)?.firstChild?.type.name === "scheduledBadge",
         }),
       handleDrop(activeView, event, _slice, moved) {
         if (disabled || resolvedHooks.isReadOnly()) {
@@ -2007,6 +2119,49 @@ export function insertPmGoalAtSlash(prompt, { pmFrom, pmTo, queryStart, queryEnd
   return true;
 }
 
+// 单事务在定时发送态的 Slash 区间切换定时压缩标签：一步删去 /compact 并在 scheduledBadge 后（pos=2）插入或移除 compactBadge，支持 Ctrl+Z 一步完整撤回。
+export function insertPmCompactAtSlash(prompt, { pmFrom, pmTo, queryStart, queryEnd }) {
+  const ctrl = getPromptPmView(prompt);
+  if (!ctrl || ctrl.view.isDestroyed) return null;
+  const view = ctrl.view;
+  const { doc } = view.state;
+  const firstChild = doc.child(0)?.firstChild;
+  if (firstChild?.type.name !== "scheduledBadge") return null;
+  const from = Number.isInteger(pmFrom) ? clampInlinePos(doc, pmFrom, 1) : plainOffsetToPmPos(doc, queryStart, true);
+  const to = Number.isInteger(pmTo) ? clampInlinePos(doc, pmTo, -1) : plainOffsetToPmPos(doc, queryEnd, true);
+  if (from > to || from < 1 || to > doc.content.size) return null;
+  let tr = closeHistory(view.state.tr);
+  if (to > from) tr = tr.delete(from, to);
+  const secondChild = tr.doc.child(0).childCount > 1 ? tr.doc.child(0).child(1) : null;
+  let active = false;
+  if (secondChild?.type.name === "compactBadge") {
+    tr = tr.delete(2, 2 + secondChild.nodeSize);
+    active = false;
+  } else {
+    tr = tr.insert(2, promptSchema.nodes.compactBadge.create());
+    active = true;
+    // 若用户此前退格删掉了定时标签后的前导空格，激活定时压缩标签时自动在 pos=3 补齐 1 个分隔空格，防止后续输入紧贴标签。
+    const firstPara = tr.doc.child(0);
+    const afterCompact = firstPara.childCount > 2 ? firstPara.child(2) : null;
+    if (!afterCompact || !afterCompact.isText || !String(afterCompact.text || "").startsWith(" ")) {
+      tr = tr.insertText(" ", 3);
+    }
+  }
+  const hasLeadingSpaceAfterBadges = (() => {
+    const firstPara = tr.doc.child(0);
+    const textIdx = active ? 2 : 1;
+    const node = firstPara.childCount > textIdx ? firstPara.child(textIdx) : null;
+    return Boolean(node?.isText && String(node.text || "").startsWith(" "));
+  })();
+  const minCaretPos = (active ? 3 : 2) + (hasLeadingSpaceAfterBadges ? 1 : 0);
+  const mappedCaret = Math.max(minCaretPos, tr.mapping.map(from, 1));
+  const caretPos = clampInlinePos(tr.doc, mappedCaret, 1);
+  tr = tr.setSelection(TextSelection.create(tr.doc, caretPos)).setMeta("inputType", "toggleCompact").scrollIntoView();
+  view.dispatch(tr);
+  ctrl.closeHistoryGroup();
+  return { active, caretPos };
+}
+
 function writePmSelectionToClipboard(activeView, prompt, event) {
   syncDomSelectionToView(activeView, prompt);
   const { from, to } = activeView.state.selection;
@@ -2234,9 +2389,9 @@ function appendPastedSkillPart({ item, knownById, remainingSkillIds, remainingSk
   return "inserted";
 }
 
-function commitPastedPartsTransaction(ctrl, from, to, parts, leadBadge = null) {
+function commitPastedPartsTransaction(ctrl, from, to, parts, leadBadge = null, insertCompact = false) {
   const view = ctrl.view;
-  // 构造多段落 ProseMirror Slice，一步替换 [from, to] 并可选在同一事务内写入置顶 goalBadge / scheduledBadge（Ctrl+Z 一步完整撤回）。
+  // 构造多段落 ProseMirror Slice，一步替换 [from, to] 并可选在同一事务内写入置顶 goalBadge / scheduledBadge / compactBadge（Ctrl+Z 一步完整撤回）。
   const paraRows = [[]];
   const pushText = str => {
     const segments = String(str).split("\n");
@@ -2288,6 +2443,12 @@ function commitPastedPartsTransaction(ctrl, from, to, parts, leadBadge = null) {
       tr = tr.insert(1, promptSchema.nodes.goalBadge.create());
     }
   }
+  if (insertCompact && tr.doc.child(0)?.firstChild?.type.name === "scheduledBadge") {
+    const secondChild = tr.doc.child(0).childCount > 1 ? tr.doc.child(0).child(1) : null;
+    if (!secondChild || secondChild.type.name !== "compactBadge") {
+      tr = tr.insert(2, promptSchema.nodes.compactBadge.create());
+    }
+  }
   tr = tr.setMeta("inputType", "insertFromPaste").scrollIntoView();
   // 粘贴完成后显式将选区折叠到插入内容末尾，避免替换非折叠选区/全选后继续输入覆写刚粘贴的 Skill。
   const caretPos = clampInlinePos(tr.doc, tr.mapping.map(to, 1), -1);
@@ -2302,15 +2463,16 @@ export function pastePmInlineMentions(
   prompt,
   parsedInline,
   knownById,
-  { rangeOverride = null, backend = "", allowGoal = true, allowScheduled = true, hasTopQuotes = false } = {},
+  { rangeOverride = null, backend = "", allowGoal = true, allowScheduled = true, allowCompact = true, hasTopQuotes = false } = {},
 ) {
   const hasSkills = Boolean(parsedInline?.skills?.length);
   const hasFiles = Boolean(parsedInline?.fileMentions?.length);
   const hasInlineQuotes = Boolean(parsedInline?.inlineQuotes?.length);
   const wantsGoal = parsedInline?.hasGoal === true;
+  const wantsCompact = parsedInline?.hasCompact === true;
   const rawScheduledMs = Number(parsedInline?.scheduledAtMs);
   const wantsScheduled = Number.isSafeInteger(rawScheduledMs) && rawScheduledMs > 0;
-  if (!hasSkills && !hasFiles && !hasInlineQuotes && !wantsGoal && !wantsScheduled) return { handled: false };
+  if (!hasSkills && !hasFiles && !hasInlineQuotes && !wantsGoal && !wantsScheduled && !wantsCompact) return { handled: false };
   const target = preparePmPasteTarget(prompt, rangeOverride);
   if (!target) return { handled: false };
   const { ctrl, from, to, doc } = target;
@@ -2322,6 +2484,7 @@ export function pastePmInlineMentions(
   let remainingQuoteCount = 0;
   let existingLeadType = "";
   let existingScheduledMs = 0;
+  let existingHasCompact = false;
   doc.descendants((node, pos) => {
     const insideReplaced = pos >= from && pos + node.nodeSize <= to;
     if (insideReplaced) return;
@@ -2336,6 +2499,8 @@ export function pastePmInlineMentions(
     } else if (node.type.name === "goalBadge" || node.type.name === "scheduledBadge") {
       existingLeadType = node.type.name;
       if (node.type.name === "scheduledBadge") existingScheduledMs = Number(node.attrs?.sendAtMs) || 0;
+    } else if (node.type.name === "compactBadge") {
+      existingHasCompact = true;
     }
   });
 
@@ -2461,7 +2626,10 @@ export function pastePmInlineMentions(
     }
   }
 
-  if (!insertedSkillCount && !insertedFileCount && !insertedQuoteCount && !hasDegradedText && !sourceText && !leadBadge) {
+  const effectiveScheduledActive = leadBadge?.type === "scheduledBadge" || (!leadBadge && existingLeadType === "scheduledBadge");
+  const insertCompact = Boolean(wantsCompact && allowCompact && effectiveScheduledActive && !existingHasCompact);
+
+  if (!insertedSkillCount && !insertedFileCount && !insertedQuoteCount && !hasDegradedText && !sourceText && !leadBadge && !insertCompact) {
     return {
       handled: true,
       inserted: 0,
@@ -2470,6 +2638,7 @@ export function pastePmInlineMentions(
       insertedQuotes: 0,
       insertedGoal: false,
       insertedScheduled: false,
+      insertedCompact: false,
       goalRejectedReason,
       scheduledRejectedReason,
       duplicateCount,
@@ -2481,15 +2650,16 @@ export function pastePmInlineMentions(
     };
   }
 
-  commitPastedPartsTransaction(ctrl, from, to, parts, leadBadge);
+  commitPastedPartsTransaction(ctrl, from, to, parts, leadBadge, insertCompact);
   return {
     handled: true,
-    inserted: insertedSkillCount + insertedFileCount + insertedQuoteCount + (leadBadge ? 1 : 0),
+    inserted: insertedSkillCount + insertedFileCount + insertedQuoteCount + (leadBadge ? 1 : 0) + (insertCompact ? 1 : 0),
     insertedSkills: insertedSkillCount,
     insertedFiles: insertedFileCount,
     insertedQuotes: insertedQuoteCount,
     insertedGoal,
     insertedScheduled,
+    insertedCompact: insertCompact,
     goalRejectedReason,
     scheduledRejectedReason,
     duplicateCount,

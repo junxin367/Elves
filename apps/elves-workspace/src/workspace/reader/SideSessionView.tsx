@@ -857,6 +857,13 @@ export function SideSessionView(props: SideSessionViewProps) {
       compactionState={sideCompaction.compactionState}
       canCompact={sideCompactionControl.canCompact}
       compactionDisabled={sideCompactionControl.compactionDisabled}
+      scheduledCompactionDisabled={sideCompactionControl.scheduledCompactionDisabled}
+      onToggleCompactMode={() =>
+        runtime.updateDraft(p => {
+          if (!p.scheduledAtMs) return p;
+          return p.compactMode ? { ...p, compactMode: false } : applyScheduledPromptSpacing({ ...p, compactMode: true }, p.scheduledAtMs).draft;
+        })
+      }
       compactionOnline={meta.paneOnline}
       compactionCanReload={meta.paneOnline}
       compactionIsClaude={meta.backend === "claude"}

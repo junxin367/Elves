@@ -3388,7 +3388,9 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
               activeTag === "SELECT"),
         );
         const snap = promptEndFocusLatestRef.current;
-        const hasDomInlineTokens = Boolean(promptEl?.querySelector?.(".inline-skill,.inline-file,.inline-quote,.inline-goal,.inline-scheduled"));
+        const hasDomInlineTokens = Boolean(
+          promptEl?.querySelector?.(".inline-skill,.inline-file,.inline-quote,.inline-goal,.inline-scheduled,.inline-compact"),
+        );
         return {
           isConnected: Boolean(promptEl?.isConnected ?? composerEditorHandleRef.current),
           disabled: Boolean(promptEl?.disabled),
@@ -4828,14 +4830,23 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       threadSlice?.thread,
     ],
   );
-  const { compacting: compactionInProgress, compactionLocked, compactionState, canCompact, compactionDisabled } = compactionControl;
+  const {
+    compacting: compactionInProgress,
+    compactionLocked,
+    compactionState,
+    canCompact,
+    compactionDisabled,
+    scheduledCompactionDisabled,
+  } = compactionControl;
   compactionLockedRef.current = compactionLocked;
   compactionInProgressRef.current = compactionInProgress;
   promptEndFocusLatestRef.current = {
     threadId: creating ? null : selectedThreadId,
     scope: authState.authScope || "",
     text: draft.text || "",
-    hasInlineTokens: Boolean(draft.skills.length || draft.fileMentions.length || draft.inlineQuotes.length || draft.goalMode || draft.scheduledAtMs),
+    hasInlineTokens: Boolean(
+      draft.skills.length || draft.fileMentions.length || draft.inlineQuotes.length || draft.goalMode || draft.scheduledAtMs || draft.compactMode,
+    ),
     isAndroidContainer,
     isDesktopClient,
   };
@@ -8002,6 +8013,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           quotes: draft.quotes,
           attachments: draft.attachments,
           scheduledAtMs: draft.scheduledAtMs,
+          compactMode: Boolean(draft.scheduledAtMs && draft.compactMode),
           goalMode: Boolean(draft.goalMode),
           goalDisabledReason: effectivePaneGoalDisabledReason,
           composerText: draft.text,
@@ -8030,6 +8042,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
               inlineQuotes: snapshot.inlineQuotes,
               goalMode: blockedGoal ? false : snapshot.hasGoal,
               scheduledAtMs: snapshot.scheduledAtMs,
+              compactMode: Boolean(snapshot.scheduledAtMs && snapshot.hasCompact),
             }));
             composer.warmSessionOnInput({
               threadId: creating ? null : selectedThreadId,
@@ -8061,7 +8074,13 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
             }
             updateDraft(p => ({ ...p, goalMode: !p.goalMode }));
           },
-          onClearScheduledAt: () => updateDraft(p => ({ ...p, scheduledAtMs: null })),
+          onClearScheduledAt: () => updateDraft(p => ({ ...p, scheduledAtMs: null, compactMode: false })),
+          onClearCompactMode: () => updateDraft(p => ({ ...p, compactMode: false })),
+          onToggleCompactMode: () =>
+            updateDraft(p => {
+              if (!p.scheduledAtMs) return p;
+              return p.compactMode ? { ...p, compactMode: false } : applyScheduledPromptSpacing({ ...p, compactMode: true }, p.scheduledAtMs).draft;
+            }),
           onSetScheduledAt: scheduledAtMs => updateDraft(p => applyScheduledPromptSpacing(p, scheduledAtMs).draft),
           supportsScheduled: supportsScheduledMessages,
           scheduledMessages: creating ? [] : scheduledMsgCtrl.getItemsForThread(selectedThreadId),
@@ -8774,6 +8793,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
             : null,
           canCompact,
           compactionDisabled,
+          scheduledCompactionDisabled,
           onTriggerCompaction: handleTriggerCompaction,
           onCheckCompactionReceipt: withThread(tid => conversation.checkCompactionReceipt(tid)),
           // 按 6072e9be6 恢复（LP-0070 / C2-0912）：真实未知点击“重新读取”走 conversation.recoverCompaction 完整核对与状态提示，不吞错。

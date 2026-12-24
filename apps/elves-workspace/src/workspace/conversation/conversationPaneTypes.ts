@@ -145,6 +145,7 @@ export interface ConversationPaneProps extends Partial<ConversationDockStageOpti
   readonly stagedImageDowngradeNote?: string;
   readonly goalMode?: boolean;
   readonly scheduledAtMs?: number | null;
+  readonly compactMode?: boolean;
   readonly onRemoveFileMention?: (path: string) => void;
   readonly onRemoveSkill?: (skill: SkillChip) => void;
   readonly onRemoveInlineQuote?: (quoteId: string) => void;
@@ -153,6 +154,7 @@ export interface ConversationPaneProps extends Partial<ConversationDockStageOpti
   readonly onAddAttachments?: (next: readonly ComposerAttachmentRef[], notice?: string) => void;
   readonly onClearGoalMode?: () => void;
   readonly onClearScheduledAt?: () => void;
+  readonly onClearCompactMode?: () => void;
   readonly onSetScheduledAt?: (ms: number | null) => void;
   readonly onEditorSnapshotSync?: (snapshot: PromptEditorDocSnapshot) => void;
   readonly composerEditorHandleRef?: MutableRefObject<PromptEditorHandle | null>;

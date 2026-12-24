@@ -337,6 +337,7 @@ pub(crate) fn validate_scheduled_message_payload(payload: &Value) -> Result<(), 
             "instanceId",
             "permissionMode",
             "goalMode",
+            "compact",
         ]
         .contains(&key.as_str())
     }) {
@@ -344,6 +345,11 @@ pub(crate) fn validate_scheduled_message_payload(payload: &Value) -> Result<(), 
     }
     if payload["goalMode"] == true {
         return Err(ApiError::new(400, "目标模式不支持定时发送"));
+    }
+    if let Some(compact) = payload.get("compact")
+        && !compact.is_boolean()
+    {
+        return Err(ApiError::new(400, "定时压缩参数无效"));
     }
     queue_input::validate_draft(payload)?;
     if payload["sendAtMs"].as_u64().is_none()

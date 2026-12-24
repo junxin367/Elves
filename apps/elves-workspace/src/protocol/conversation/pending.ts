@@ -332,6 +332,7 @@ function draftHasVisibleContent(draft: Record<string, unknown> | null | undefine
   if (Array.isArray(draft.attachments) && draft.attachments.length > 0) return true;
   if (Array.isArray(draft.quotes) && draft.quotes.length > 0) return true;
   if (draft.goalMode) return true;
+  if (draft.compactMode) return true;
   if (typeof draft.scheduledAtMs === "number" && Number.isSafeInteger(draft.scheduledAtMs) && draft.scheduledAtMs > 0) return true;
   return false;
 }

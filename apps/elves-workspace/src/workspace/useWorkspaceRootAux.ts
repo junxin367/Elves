@@ -6036,6 +6036,7 @@ export async function executeScheduledMessageWithdrawToDraft(params: {
     quotes: res.draft.quotes as unknown as ComposerDraftPayload["quotes"],
     goalMode: false,
     scheduledAtMs: res.draft.scheduledAtMs,
+    ...(res.draft.compactMode === true ? { compactMode: true } : {}),
   };
   const liveCurrent = params.getCurrentDraft();
   if (params.isDraftEmpty(liveCurrent)) {
@@ -6043,11 +6044,14 @@ export async function executeScheduledMessageWithdrawToDraft(params: {
     return { ok: true };
   }
   const merged = mergeOrdinaryDrafts(liveCurrent, incomingDraft);
+  const nextScheduledAtMs = res.draft.scheduledAtMs ?? liveCurrent.scheduledAtMs ?? null;
+  const nextCompactMode = Boolean(nextScheduledAtMs && (res.draft.compactMode === true || liveCurrent.compactMode === true));
   const finalDraft: ComposerDraftPayload = {
     ...liveCurrent,
     ...merged,
     goalMode: false,
-    scheduledAtMs: res.draft.scheduledAtMs ?? liveCurrent.scheduledAtMs ?? null,
+    scheduledAtMs: nextScheduledAtMs,
+    ...(nextCompactMode ? { compactMode: true } : { compactMode: false }),
   };
   params.onApplyDraft(finalDraft);
   return { ok: true };

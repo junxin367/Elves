@@ -166,8 +166,16 @@ export function ScheduledMessagesListBar({
                   {item.quoteCount} 条引用
                 </span>
               ) : null}
-              {/* 按 6072e9be6 恢复（LP-0517）：仅附件定时消息无正文时展示「（仅附件）」占位 */}
-              <span className="min-w-0 flex-1 truncate text-muted">{item.prompt && item.prompt.trim() ? item.prompt : "（仅附件）"}</span>
+              {/* 按 6072e9be6 恢复（LP-0517）并支持定时压缩（2026-12-23）：定时压缩无正文展示「压缩上下文」，带后续正文展示「压缩上下文 · ...」，纯附件无正文展示「（仅附件）」。 */}
+              <span className="min-w-0 flex-1 truncate text-muted">
+                {item.compact === true
+                  ? item.prompt && item.prompt.trim()
+                    ? `压缩上下文 · ${item.prompt.trim()}`
+                    : "压缩上下文"
+                  : item.prompt && item.prompt.trim()
+                    ? item.prompt
+                    : "（仅附件）"}
+              </span>
               {statusLabel ? (
                 <span
                   className={cn(

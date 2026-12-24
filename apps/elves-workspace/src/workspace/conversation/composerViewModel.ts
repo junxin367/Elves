@@ -273,11 +273,14 @@ export function deriveComposerSnapshot(input: DeriveComposerSnapshotInput): Deri
   const isEditingQueuedLoading = Boolean(input.editingQueuedLoading || editingQueuedRecord?.state === "starting" || editingQueuedRecord?.hydrating);
   const effectiveQuotaLimited =
     typeof input.quotaLimited === "boolean" ? input.quotaLimited : Boolean(thread?.quotaLimited === true) || blockedBy === "quota-limited";
+  const validScheduledAt =
+    typeof input.scheduledAtMs === "number" && Number.isFinite(input.scheduledAtMs) && input.scheduledAtMs > 0 ? input.scheduledAtMs : null;
+  const hasScheduledCompact = validScheduledAt !== null && input.compactMode === true;
   const resolvedHasDraft =
     typeof input.hasDraft === "boolean"
       ? input.hasDraft
       : typeof text === "string"
-        ? Boolean(effectivePrompt || (input.localInputsCount ?? 0) > 0 || (input.inputImages?.length ?? 0) > 0 || hasQuotes)
+        ? Boolean(effectivePrompt || hasScheduledCompact || (input.localInputsCount ?? 0) > 0 || (input.inputImages?.length ?? 0) > 0 || hasQuotes)
         : true;
   const resolvedSupportsQueue =
     backend === "claude"
@@ -287,8 +290,6 @@ export function deriveComposerSnapshot(input: DeriveComposerSnapshotInput): Deri
         : true;
   const resolvedCompactionBlockedState = (input.compactionBlockedState ?? "") || (input.compactionSendReason ? "compaction-unsupported" : "");
   const hasThread = input.hasThread ?? true;
-  const validScheduledAt =
-    typeof input.scheduledAtMs === "number" && Number.isFinite(input.scheduledAtMs) && input.scheduledAtMs > 0 ? input.scheduledAtMs : null;
   const resolvedSupportsScheduled =
     input.supportsScheduled !== undefined ? input.supportsScheduled === true : input.sessionCapabilities?.scheduledMessages === true;
   // ARCH-003 / LP-0405 / LP-0061 / LP-0087 / Wave 2：发送禁用态（blockedBy）统一交由 core/action-guards.js::resolveComposerBlockedState 单源裁决，
@@ -665,6 +666,7 @@ export function buildPromptComposerRuntimeView(
     hasPendingReceipt,
     hasPendingRequests: props.hasPendingRequests === true,
     scheduledAtMs: validPropScheduledAt,
+    compactMode: validPropScheduledAt !== null && props.compactMode === true,
     supportsScheduled: resolvedPropSupportsScheduled,
     sendMode: props.canSteerOnSend ? "steer" : (props.sendMode ?? "queue"),
     sessionSendModeSupported: props.canSteerOnSend === true || props.hasPendingRequests === true || sessionCaps?.sessionSendMode === true,

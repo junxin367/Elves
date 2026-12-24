@@ -496,8 +496,16 @@ pub(crate) fn validate_draft(payload: &Value) -> Result<(), ApiError> {
     if let Some(draft) = payload.get("composerDraft") {
         if draft.as_object().is_none_or(|o| {
             o.keys().any(|k| {
-                !["text", "skills", "quotes", "fileMentions", "inlineQuotes"].contains(&k.as_str())
-            })
+                ![
+                    "text",
+                    "skills",
+                    "quotes",
+                    "fileMentions",
+                    "inlineQuotes",
+                    "compact",
+                ]
+                .contains(&k.as_str())
+            }) || o.get("compact").is_some_and(|v| !v.is_boolean())
         }) || draft["text"].as_str().is_none_or(|s| s.len() > 128 * 1024)
             || draft["skills"].as_array().is_none_or(|skills| {
                 skills.len() > 16

@@ -37,6 +37,7 @@ declare module "*assets/harness/features/composer/prosemirror-prompt.js" {
     inlineQuotes: ProseMirrorExtractedInlineQuote[];
     hasGoal: boolean;
     scheduledAtMs: number | null;
+    hasCompact?: boolean;
   }
 
   export interface ProseMirrorEditorViewLike {
@@ -96,6 +97,7 @@ declare module "*assets/harness/features/composer/prosemirror-prompt.js" {
     scheduledAt?: number | null,
     fileMentions?: ReadonlyArray<unknown>,
     inlineQuotes?: ReadonlyArray<unknown>,
+    compactMode?: boolean,
   ): unknown;
   export function extractStateFromDoc(doc: unknown): ProseMirrorExtractedState;
   export interface ProseMirrorSlashSnapshot {
@@ -115,6 +117,10 @@ declare module "*assets/harness/features/composer/prosemirror-prompt.js" {
     range: { pmFrom?: number; pmTo?: number; queryStart?: number; queryEnd?: number },
     skill: unknown,
   ): { appendedSpace: boolean; caretPos: number } | null;
+  export function insertPmCompactAtSlash(
+    prompt: HTMLElement,
+    range: { pmFrom?: number; pmTo?: number; queryStart?: number; queryEnd?: number },
+  ): { active: boolean; caretPos: number } | null;
   export function insertPmFileMentionAtCaret(prompt: HTMLElement, fileMention: unknown): unknown;
   export function insertPmFileMentionAtRange(
     prompt: HTMLElement,

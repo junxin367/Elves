@@ -38,6 +38,8 @@ struct ScheduledMessage {
     dispatch_started: bool,
     #[serde(default)]
     dispatch_id: Option<String>,
+    #[serde(default)]
+    compact_dispatched: bool,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -333,6 +335,49 @@ impl ScheduledMessages {
         }
     }
 
+    async fn execute_until_settled(
+        controller: &Arc<HarnessController>,
+        device: super::Device,
+        request_id: String,
+        action: &str,
+        payload: Value,
+    ) -> Option<Result<Value, ApiError>> {
+        loop {
+            let result = controller
+                .execute(
+                    device.clone(),
+                    request_id.clone(),
+                    action.into(),
+                    payload.clone(),
+                )
+                .await;
+            // execute 最多等 40 秒，超时只表示发送或压缩仍在进行（例如 CLI 冷启动较慢）；同一请求 ID 只读回
+            // 原回执、不会重复派发，等到有结果再决定删除还是标记。服务关闭时保留“发送中”，重启后按原回执核对。
+            if !matches!(&result, Ok(value) if value["state"] == "pending") {
+                return Some(result);
+            }
+            if controller.tunnel.is_closing() {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }
+
+    async fn mark_compact_dispatched(&self, id: &str) {
+        let mut state = self.state.lock().await;
+        if state.load_failed || !state.stored.messages.iter().any(|m| m.id == id) {
+            return;
+        }
+        if let Err(error) = save_locked(&self.path, &mut state, |stored| {
+            if let Some(entry) = stored.messages.iter_mut().find(|m| m.id == id) {
+                entry.compact_dispatched = true;
+            }
+            Ok(())
+        }) {
+            Self::log_failure(error);
+        }
+    }
+
     async fn dispatch(
         self: &Arc<Self>,
         controller: &Arc<HarnessController>,
@@ -351,24 +396,56 @@ impl ScheduledMessages {
             .dispatch_id
             .clone()
             .unwrap_or_else(|| format!("scheduled-{}", message.id));
-        let result = loop {
-            let result = controller
-                .execute(
+        // 用户要求定时发送可与上下文压缩结合：纯定时压缩到期直接执行 compact；若同时附带后续提问/附件/引用，
+        // 则先触发 compact，确认受理后再串行触发普通 send，并通过 compact_dispatched 持久化保证异常恢复不重发压缩。
+        let is_compact = message.payload["compact"] == true;
+        let has_followup = payload_has_followup_content(&message.payload);
+        if is_compact {
+            let compact_request_id = if has_followup {
+                format!("{request_id}-compact")
+            } else {
+                request_id.clone()
+            };
+            if !message.compact_dispatched {
+                let compact_payload = build_compact_dispatch_payload(&message.payload);
+                let Some(compact_res) = Self::execute_until_settled(
+                    controller,
                     device.clone(),
-                    request_id.clone(),
-                    "send".into(),
-                    message.payload.clone(),
+                    compact_request_id,
+                    "compact",
+                    compact_payload,
                 )
-                .await;
-            // execute 最多等 40 秒，超时只表示发送仍在进行（例如 CLI 冷启动较慢）；同一请求 ID 只读回
-            // 原回执、不会再次发送，等到有结果再决定删除还是标记。服务关闭时保留“发送中”，重启后按原回执核对。
-            if !matches!(&result, Ok(value) if value["state"] == "pending") {
-                break result;
-            }
-            if controller.tunnel.is_closing() {
+                .await
+                else {
+                    return;
+                };
+                match compact_outcome(compact_res) {
+                    Ok(()) => {
+                        if !has_followup {
+                            self.remove_by_id(&message.id).await;
+                            self.publish_changed(controller, &message, "triggered");
+                            return;
+                        }
+                        self.mark_compact_dispatched(&message.id).await;
+                    }
+                    Err((status, reason)) => {
+                        self.finish_error(&message.id, status, &reason).await;
+                        self.publish_changed(controller, &message, "failed");
+                        return;
+                    }
+                }
+            } else if !has_followup {
+                self.remove_by_id(&message.id).await;
+                self.publish_changed(controller, &message, "triggered");
                 return;
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+
+        let send_payload = strip_compact_flag_for_send(&message.payload);
+        let Some(result) =
+            Self::execute_until_settled(controller, device, request_id, "send", send_payload).await
+        else {
+            return;
         };
         match send_outcome(result) {
             Ok(()) => {
@@ -423,6 +500,7 @@ impl ScheduledMessages {
         let prompt = payload["prompt"]
             .as_str()
             .ok_or_else(|| ApiError::new(400, "消息内容无效"))?;
+        let is_compact = payload["compact"] == true;
         let has_attachments = payload["images"]
             .as_array()
             .is_some_and(|images| !images.is_empty())
@@ -430,7 +508,9 @@ impl ScheduledMessages {
                 .as_array()
                 .is_some_and(|files| !files.is_empty())
             || super::quote_refs::has_quotes(payload);
-        if prompt.trim().is_empty() && !has_attachments || prompt.len() > MAX_PROMPT_BYTES {
+        if (prompt.trim().is_empty() && !has_attachments && !is_compact)
+            || prompt.len() > MAX_PROMPT_BYTES
+        {
             return Err(ApiError::new(400, "消息不能为空或超过 128 KiB").into());
         }
         let mut parsed_quotes = if let Some(quotes) = payload.get("quotes") {
@@ -533,6 +613,9 @@ impl ScheduledMessages {
                 .unwrap_or("此侧边会话已结束或仅支持只读查看，无法创建定时消息");
             return Err(ApiError::new(409, reason).into());
         }
+        if detail && is_compact && response["thread"]["capabilities"]["compact"] == false {
+            return Err(ApiError::new(409, "当前会话不支持上下文压缩，无法创建定时压缩").into());
+        }
 
         let mut message_payload = payload.clone();
         {
@@ -561,6 +644,7 @@ impl ScheduledMessages {
             updated_at_ms: now,
             dispatch_started: false,
             dispatch_id: None,
+            compact_dispatched: false,
         };
         let mut state = self.state.lock().await;
         if state.load_failed {
@@ -648,7 +732,14 @@ impl ScheduledMessages {
                 .as_array()
                 .is_some_and(|items| !items.is_empty())
         });
-        if payload["prompt"].as_str().unwrap().trim().is_empty() && !has_attachments {
+        if payload["prompt"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .is_empty()
+            && !has_attachments
+            && next.payload["compact"] != true
+        {
             return Err(ApiError::new(400, "消息不能为空"));
         }
         // 用户确认方案 A（2026-12-01）：Antigravity 定时消息原位更新同样必须拦截非法 /goal 控制子命令，
@@ -676,6 +767,9 @@ impl ScheduledMessages {
             // 仅确定失败才允许重新安排；新派发身份避开旧失败回执，结果未知时禁止借编辑重发。
             next.dispatch_id = Some(format!("scheduled-{}", Uuid::new_v4()));
             next.payload["clientUserMessageId"] = json!(Uuid::new_v4().to_string());
+            if !message.compact_dispatched {
+                next.compact_dispatched = false;
+            }
         }
         next.dispatch_started = false;
         next.status = "scheduled".into();
@@ -894,17 +988,56 @@ fn group_by_thread(mut due: Vec<ScheduledMessage>) -> Vec<Vec<ScheduledMessage>>
     groups
 }
 
-/// 只有普通发送流程明确完成（含进入队列）才算已触发；失败或结果未知都保留定时消息并写明原因，
-/// 不能把“发送结果待确认”当成已发送而悄悄删掉记录，也不能把可能已发出的显示成“发送失败”诱导重发。
-fn send_outcome(result: Result<Value, ApiError>) -> Result<(), (&'static str, String)> {
-    let unknown = "定时消息发送结果待确认，请在会话中核对后再决定是否重发";
+fn payload_has_followup_content(payload: &Value) -> bool {
+    payload["prompt"]
+        .as_str()
+        .is_some_and(|text| !text.trim().is_empty())
+        || payload["images"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+        || payload["files"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+        || super::quote_refs::has_quotes(payload)
+}
+
+fn build_compact_dispatch_payload(payload: &Value) -> Value {
+    let mut compact_payload = json!({
+        "threadId": payload["threadId"],
+    });
+    if let Some(obj) = compact_payload.as_object_mut() {
+        for key in ["model", "reasoningEffort", "permissionMode", "instanceId"] {
+            if let Some(val) = payload.get(key).filter(|v| !v.is_null()) {
+                obj.insert((*key).to_owned(), val.clone());
+            }
+        }
+    }
+    compact_payload
+}
+
+fn strip_compact_flag_for_send(payload: &Value) -> Value {
+    let mut next = payload.clone();
+    if let Some(obj) = next.as_object_mut() {
+        obj.remove("compact");
+        if let Some(draft_obj) = obj.get_mut("composerDraft").and_then(Value::as_object_mut) {
+            draft_obj.remove("compact");
+        }
+    }
+    next
+}
+
+fn outcome_with_labels(
+    result: Result<Value, ApiError>,
+    failed_fallback: &'static str,
+    unknown_fallback: &'static str,
+) -> Result<(), (&'static str, String)> {
     match result {
         Ok(value) if value["state"] == "completed" => Ok(()),
         Ok(value) => {
             let (status, fallback) = if value["state"] == "failed" {
-                ("error", "定时消息发送失败")
+                ("error", failed_fallback)
             } else {
-                ("unknown", unknown)
+                ("unknown", unknown_fallback)
             };
             let reason = value["result"]["message"].as_str().unwrap_or(fallback);
             Err((status, reason.to_owned()))
@@ -912,6 +1045,24 @@ fn send_outcome(result: Result<Value, ApiError>) -> Result<(), (&'static str, St
         Err(error) if error.outcome_unknown => Err(("unknown", error.to_string())),
         Err(error) => Err(("error", error.to_string())),
     }
+}
+
+/// 只有普通发送流程明确完成（含进入队列）才算已触发；失败或结果未知都保留定时消息并写明原因，
+/// 不能把“发送结果待确认”当成已发送而悄悄删掉记录，也不能把可能已发出的显示成“发送失败”诱导重发。
+fn send_outcome(result: Result<Value, ApiError>) -> Result<(), (&'static str, String)> {
+    outcome_with_labels(
+        result,
+        "定时消息发送失败",
+        "定时消息发送结果待确认，请在会话中核对后再决定是否重发",
+    )
+}
+
+fn compact_outcome(result: Result<Value, ApiError>) -> Result<(), (&'static str, String)> {
+    outcome_with_labels(
+        result,
+        "定时压缩执行失败",
+        "定时压缩结果待确认，请在会话中核对后再决定是否重试",
+    )
 }
 
 fn public_message(message: &ScheduledMessage) -> Value {
@@ -924,6 +1075,7 @@ fn public_message(message: &ScheduledMessage) -> Value {
         "threadId":message.thread_id,
         "sendAtMs":message.send_at_ms,
         "prompt":message.payload["prompt"],
+        "compact":message.payload["compact"] == true,
         "clientUserMessageId":message.payload["clientUserMessageId"],
         "status":message.status,
         "lastError":message.last_error,
@@ -1075,6 +1227,7 @@ mod tests {
             updated_at_ms: created_at_ms,
             dispatch_started: false,
             dispatch_id: None,
+            compact_dispatched: false,
         }
     }
 
@@ -2024,5 +2177,137 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(withdrawn.payload["prompt"], "原设备修改");
+    }
+
+    #[tokio::test]
+    async fn scheduled_compaction_triggers_compact_and_optional_followup_send_when_due() {
+        let directory = tempfile::tempdir().unwrap();
+        let bridge = Arc::new(SendBridge {
+            calls: Default::default(),
+            send_fails: Default::default(),
+        });
+        crate::tests::install_test_access_key(directory.path());
+        let controller =
+            HarnessController::with_test_backend(bridge.clone(), directory.path().to_path_buf())
+                .unwrap();
+        controller.publish_access_policy(&crate::RemoteAccessSettings {
+            enabled: true,
+            ..Default::default()
+        });
+        controller.tunnel.set_running(true);
+        let device = {
+            let mut auth = controller.auth.lock_state().await;
+            let device = crate::Device {
+                id: "scheduled-compact-device".into(),
+                name: "定时压缩测试".into(),
+                token_hash: elves_core::sha256_hex("scheduled-compact-cookie"),
+                client_id_hash: String::new(),
+                created_at_ms: elves_core::now_ms(),
+                expires_at_ms: elves_core::now_ms() + 3_600_000,
+                last_seen_at_ms: elves_core::now_ms(),
+                key_id: auth.access_key.as_ref().unwrap().id.clone(),
+                public_origin: None,
+            };
+            auth.devices.push(device.clone());
+            device
+        };
+        let thread_id = "01234567-89ab-4cde-8123-456789abcdef";
+        let store = controller.engines.scheduled_messages().clone();
+
+        // 1. 纯定时压缩（空 prompt + compact: true）：通过真实 HTTP action 校验白名单与空正文放行。
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::COOKIE,
+            axum::http::HeaderValue::from_static("elves_device=scheduled-compact-cookie"),
+        );
+        headers.insert(
+            "idempotency-key",
+            axum::http::HeaderValue::from_static("create-compact-only"),
+        );
+        let send_at = elves_core::now_ms() + 60_000;
+        let created = crate::action(
+            axum::extract::State(crate::WebState {
+                desktop: false,
+                controller: controller.clone(),
+                settings: Default::default(),
+            }),
+            axum::extract::Path("createScheduledMessage".to_string()),
+            headers,
+            axum::Json(json!({
+                "prompt": "",
+                "compact": true,
+                "composerDraft": { "text": "", "skills": [], "compact": true },
+                "instanceId": "codex:local",
+                "threadId": thread_id,
+                "clientUserMessageId": "create-compact-only",
+                "sendAtMs": send_at,
+                "scheduledAtMs": send_at,
+                "model": "gpt-fixture",
+                "reasoningEffort": "high"
+            })),
+        )
+        .await
+        .map_err(|error| error.to_string())
+        .unwrap()
+        .0;
+        assert_eq!(created["state"], "completed", "{created}");
+        assert_eq!(created["result"]["message"]["compact"], true);
+        assert_eq!(created["result"]["message"]["prompt"], "");
+
+        let due = store.claim_due(send_at + 1).await;
+        assert_eq!(due.len(), 1);
+        store.dispatch(&controller, due[0].clone()).await;
+
+        let recorded = || {
+            bridge
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(action, _)| action == "compact" || action == "send")
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(recorded().len(), 1, "纯定时压缩只派发 compact，不触发 send");
+        assert_eq!(recorded()[0].0, "compact");
+        assert_eq!(recorded()[0].1["threadId"], thread_id);
+        assert_eq!(recorded()[0].1["model"], "gpt-fixture");
+        let snap_first = store.snapshot(thread_id).await.unwrap();
+        assert!(snap_first["messages"].as_array().unwrap().is_empty());
+
+        // 2. 定时压缩 + 后续指令（非空 prompt + compact: true）：先 compact，再串行 send，且 send 载荷剥离 compact 字段。
+        let send_at_2 = elves_core::now_ms() + 90_000;
+        let combo = controller
+            .execute(
+                device.clone(),
+                "create-compact-send".into(),
+                "createScheduledMessage".into(),
+                json!({
+                    "threadId": thread_id,
+                    "prompt": "压缩后继续完成重构",
+                    "compact": true,
+                    "composerDraft": { "text": "压缩后继续完成重构", "skills": [], "compact": true },
+                    "clientUserMessageId": "combo-msg-1",
+                    "sendAtMs": send_at_2,
+                    "scheduledAtMs": send_at_2,
+                    "model": "gpt-fixture"
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(combo["state"], "completed", "{combo}");
+        let due_2 = store.claim_due(send_at_2 + 1).await;
+        assert_eq!(due_2.len(), 1);
+        store.dispatch(&controller, due_2[0].clone()).await;
+
+        let actions = recorded();
+        assert_eq!(actions.len(), 3);
+        assert_eq!(actions[1].0, "compact");
+        assert_eq!(actions[2].0, "send");
+        assert_eq!(actions[2].1["prompt"], "压缩后继续完成重构");
+        assert!(actions[2].1.get("compact").is_none());
+        assert!(actions[2].1["composerDraft"].get("compact").is_none());
+        let snap_after = store.snapshot(thread_id).await.unwrap();
+        assert!(snap_after["messages"].as_array().unwrap().is_empty());
     }
 }

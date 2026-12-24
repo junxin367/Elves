@@ -941,6 +941,7 @@ export function createSideDraftAndFileHandlers(params: {
   | "onAddAttachments"
   | "onSetScheduledAt"
   | "onClearScheduledAt"
+  | "onClearCompactMode"
   | "onOpenSkillFile"
   | "onOpenFileMention"
   | "onOpenFileLink"
@@ -960,6 +961,7 @@ export function createSideDraftAndFileHandlers(params: {
           inlineQuotes: snapshot.inlineQuotes,
           goalMode: blockedGoal ? false : snapshot.hasGoal,
           scheduledAtMs: snapshot.scheduledAtMs,
+          compactMode: Boolean(snapshot.scheduledAtMs && snapshot.hasCompact),
         };
       });
       if (blockedGoal) onNotice?.(CLAUDE_GOAL_ATTACHMENTS_UNSUPPORTED_NOTICE, true);
@@ -985,7 +987,8 @@ export function createSideDraftAndFileHandlers(params: {
       }
     },
     onSetScheduledAt: scheduledAtMs => updateDraft(p => applyScheduledPromptSpacing(p, scheduledAtMs).draft),
-    onClearScheduledAt: () => updateDraft(p => ({ ...p, scheduledAtMs: null })),
+    onClearScheduledAt: () => updateDraft(p => ({ ...p, scheduledAtMs: null, compactMode: false })),
+    onClearCompactMode: () => updateDraft(p => ({ ...p, compactMode: false })),
     onOpenSkillFile: onOpenFile ? path => onOpenFile(path) : undefined,
     onOpenFileMention: onOpenFile
       ? (filePath, opts) => {

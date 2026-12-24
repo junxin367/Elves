@@ -2283,3 +2283,319 @@ test("ScheduledSendDialog 与定时消息更多菜单对齐基线 6072e9be6：42
   assert.match(dlgSrc, /variant="primary" size="md" aria-label="确认定时发送时间"/, "确定按钮须对齐基线 primary/md 36px 与无障碍标签");
   assert.match(listSrc, /<PopoverMenu[\s\S]{0,240}side="bottom"[\s\S]{0,260}aria-label="定时消息操作"/, "定时消息更多菜单须对齐基线优先向下展开");
 });
+
+test("定时发送结合压缩（Scheduled Compaction）：菜单切换、压缩中+额度受限双锁放行、空正文提交、列表文案与撤回回填边界", async () => {
+  const rulesMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/composer/composer-rules.ts");
+  const pendingMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/conversation/pending.ts");
+  const bridgeHelpersMod = await loadWorkspaceSsrModule("/src/workspace/conversation/prosemirrorPromptBridgeHelpers.ts");
+  const autocompleteMod = await loadWorkspaceSsrModule("/src/workspace/conversation/composerAutocompleteModel.ts");
+  const compactionCtrlMod = await loadWorkspaceSsrModule("/src/workspace/conversation/compactionControl.ts");
+  const viewModelMod = await loadWorkspaceSsrModule("/src/workspace/conversation/composerViewModel.ts");
+  const guardsMod = await loadWorkspaceSsrModule("/src/workspace/conversation/promptComposerGuards.ts");
+  const composerCtrlMod = await loadWorkspaceSsrModule("/src/workspace/runtime/composerController.ts");
+  const schedCtrlMod = await loadWorkspaceSsrModule("/src/workspace/runtime/scheduledMessageController.ts");
+  const auxPartsMod = await loadWorkspaceSsrModule("/src/workspace/conversation/ComposerAuxBarsParts.tsx");
+  const rootAuxMod = await loadWorkspaceSsrModule("/src/workspace/useWorkspaceRootAux.ts");
+  const authCtrlMod = await loadWorkspaceSsrModule("/src/workspace/runtime/authController.ts");
+
+  const futureSendAtMs = Date.now() + 30 * 60_000;
+
+  // 1) compactionControl：会话正在运行或正在压缩时，compactionDisabled=true 但 scheduledCompactionDisabled=false
+  const compactCtrl = compactionCtrlMod.resolveThreadCompactionControl({
+    backend: "claude",
+    creating: false,
+    selectedThreadId: "claude-t1",
+    readOnly: false,
+    connected: true,
+    isRunning: true,
+    sendingOrBusy: false,
+    hasPendingReceipts: false,
+    editingMessage: false,
+    editingQueued: false,
+    threadCapabilities: { compact: true },
+    compactionRecord: { state: "running", acknowledged: true },
+  });
+  assert.equal(compactCtrl.compactionDisabled, true, "压缩进行中普通立即压缩须禁用");
+  assert.equal(compactCtrl.scheduledCompactionDisabled, false, "压缩进行中定时压缩仍须允许配置");
+
+  // 2) `+` 菜单与 `/` 命令：未定时触发立即压缩，已定时切换压缩标签且不触发立即压缩，已开启时文案变为「点击取消定时压缩」
+  let immediateTriggered = 0;
+  let toggledCompact = 0;
+  const addItemsScheduled = rulesMod.resolveComposerAddMenuDescriptors({
+    backend: "claude",
+    capabilities: { canUseGoalAndSchedule: true, canManageAttachments: true },
+    scheduledSupported: true,
+    scheduledAtMs: futureSendAtMs,
+    scheduledLabel: "今天 13:52",
+    canCompact: true,
+    compactMode: false,
+    compactionDisabled: true,
+    scheduledCompactionDisabled: false,
+    onOpenScheduleDialog() {},
+    onTriggerCompaction: () => {
+      immediateTriggered += 1;
+    },
+    onToggleCompactMode: () => {
+      toggledCompact += 1;
+    },
+  });
+  const compactAddOpt = addItemsScheduled.find(item => item.id === "compact");
+  assert.ok(compactAddOpt, "+ 菜单须包含压缩项");
+  assert.equal(compactAddOpt.disabled, false, "已选定时发送时即使会话正在压缩中，+ 菜单压缩项仍须可用");
+  compactAddOpt.action();
+  assert.equal(immediateTriggered, 0, "已选定时发送时点击压缩严禁直接触发 /api/action/compact");
+  assert.equal(toggledCompact, 1, "已选定时发送时点击压缩须切换编辑区压缩标签");
+
+  const addItemsActive = rulesMod.resolveComposerAddMenuDescriptors({
+    backend: "claude",
+    capabilities: { canUseGoalAndSchedule: true, canManageAttachments: true },
+    scheduledSupported: true,
+    scheduledAtMs: futureSendAtMs,
+    canCompact: true,
+    compactMode: true,
+    compactionDisabled: true,
+    scheduledCompactionDisabled: false,
+    onOpenScheduleDialog() {},
+    onTriggerCompaction() {},
+    onToggleCompactMode() {},
+  });
+  assert.equal(addItemsActive.find(item => item.id === "compact")?.description, "点击取消定时压缩");
+
+  const slashItemsActive = autocompleteMod.buildBuiltinSlashCommandItems({
+    creating: false,
+    isSidePane: false,
+    readOnly: false,
+    disabled: false,
+    canCompact: true,
+    compactionDisabled: true,
+    compactMode: true,
+    scheduledCompactionDisabled: false,
+    scheduledAtMs: futureSendAtMs,
+    hasCompactHandler: true,
+    hasScheduledCompactHandler: true,
+  });
+  const slashCompact = slashItemsActive.find(item => item.id === "compact");
+  assert.equal(slashCompact?.disabled, false, "已选定时发送时 /compact 在压缩进行中仍须可用");
+  assert.equal(slashCompact?.description, "点击取消定时压缩");
+
+  // 3) 清除定时时间时自动剥离 compactMode，杜绝孤立压缩标签
+  const clearedSpacing = bridgeHelpersMod.applyScheduledPromptSpacing(
+    {
+      text: " ",
+      skills: [],
+      fileMentions: [],
+      inlineQuotes: [],
+      quotes: [],
+      attachments: [],
+      goalMode: false,
+      scheduledAtMs: futureSendAtMs,
+      compactMode: true,
+    },
+    null,
+  );
+  assert.equal(clearedSpacing.draft.scheduledAtMs, null);
+  assert.equal(clearedSpacing.draft.compactMode, false, "取消定时时间时须自动清除 compactMode");
+
+  // 4) 截图 image_a92291.png 双重受限场景（正在压缩 compacting=true + 5 小时额度耗尽 quotaLimited=true + 纯 [定时发送] [压缩] 无正文）
+  const pureScheduledCompactDraft = {
+    text: " ",
+    skills: [],
+    fileMentions: [],
+    inlineQuotes: [],
+    quotes: [],
+    attachments: [],
+    goalMode: false,
+    scheduledAtMs: futureSendAtMs,
+    compactMode: true,
+  };
+  assert.equal(composerCtrlMod.isComposerDraftEmpty(pureScheduledCompactDraft), false, "纯 [定时发送]+[压缩] 草稿不可判为空");
+  assert.equal(pendingMod.draftHasVisibleContent(pureScheduledCompactDraft), true, "纯 [定时发送]+[压缩] 草稿须视为可见草稿内容");
+
+  const runtimeView = viewModelMod.buildPromptComposerRuntimeView(
+    {
+      backend: "claude",
+      capabilities: {
+        canSend: true,
+        readOnly: false,
+        canUseSkills: true,
+        canManageAttachments: true,
+        canUseGoalAndSchedule: true,
+        canSwitchModel: true,
+        canSwitchPermissions: true,
+        canSwitchReasoningEffort: true,
+      },
+      text: " ",
+      onTextChange() {},
+      scheduledAtMs: futureSendAtMs,
+      compactMode: true,
+      supportsScheduled: true,
+      confirmedRunning: true,
+      compacting: true,
+      quotaLimited: true,
+    },
+    {
+      hasSubmittableContent: true,
+      selectedThreadId: "claude-t1",
+      sessionCapabilities: { scheduledMessages: true, scheduledCompaction: true, compactionQueueSend: false },
+      threadMeta: { id: "claude-t1", quotaLimited: true, capabilities: { compact: true } },
+    },
+  );
+  assert.equal(runtimeView.primaryAction, "send", "纯 [定时发送]+[压缩] 在执行/压缩中主按钮须切换为发送而非停止");
+  assert.equal(runtimeView.viewModel.sendDisabled, false, "正在压缩 + 额度耗尽下定时压缩发送按钮不可禁用");
+  assert.equal(runtimeView.viewModel.blockedBy, "");
+
+  const sendControls = guardsMod.resolvePromptComposerSendControls({
+    isDisabled: false,
+    isPromptDisabled: false,
+    sending: false,
+    showStopButton: false,
+    hasSubmittableContent: true,
+    compacting: true,
+    compactionQueueSendSupported: false,
+    scheduledAtMs: futureSendAtMs,
+    supportsScheduled: true,
+    quotaLimited: true,
+    quotaLimitedReason: "You've hit your 5-hour limit",
+    connected: true,
+    readOnly: false,
+  });
+  assert.equal(sendControls.primaryButtonAction, "send");
+  assert.equal(sendControls.sendDisabled, false, "resolvePromptComposerSendControls 在定时态下不得被 compacting 或 quotaLimited 锁死");
+  assert.equal(sendControls.blockedBy, "");
+
+  const preSubmitGuard = guardsMod.evaluatePromptComposerPreSubmitGuard({
+    backend: "claude",
+    text: " ",
+    scheduledAtMs: futureSendAtMs,
+    supportsScheduled: true,
+    quotaLimited: true,
+    quotaLimitedReason: "You've hit your 5-hour limit",
+    hasSubmittableContent: true,
+    connected: true,
+    readOnly: false,
+  });
+  assert.equal(preSubmitGuard.allowed, true, "evaluatePromptComposerPreSubmitGuard 在定时态下须放行 quotaLimited 会话");
+
+  // 5) 提交载荷、旧服务降级拦截、列表展示与撤回回填完整闭环
+  const calls = [];
+  const notices = [];
+  const stores = authCtrlMod.createWorkspaceRuntimeStores();
+  stores.session.getState().setSelectedThread("claude-t1");
+  const submitCtrl = composerCtrlMod.createComposerController({
+    stores,
+    transport: {
+      callJson: async (apiPath, body) => {
+        calls.push({ apiPath, body });
+        return { ok: true, state: "completed", threadId: "claude-t1", messageId: "sm-compact-1" };
+      },
+      isReadOnly: () => false,
+    },
+    onNotice: (msg, isError) => notices.push({ msg, isError: Boolean(isError) }),
+  });
+
+  // 旧服务显式声明 scheduledCompaction === false 时拦截并提示升级
+  const blockedOldServer = await submitCtrl.submitMessage({
+    creating: false,
+    threadId: "claude-t1",
+    backend: "claude",
+    capabilities: { scheduledMessages: true, scheduledCompaction: false, queuedDraftEditing: true },
+    quotaLimited: true,
+    draft: pureScheduledCompactDraft,
+  });
+  assert.equal(blockedOldServer.status, "cancelled");
+  assert.equal(calls.length, 0);
+  assert.ok(notices.some(n => n.msg.includes("尚不支持定时压缩上下文") && n.isError));
+
+  // 新服务正常提交纯定时压缩（含 quotaLimited=true）
+  const submitOutcome = await submitCtrl.submitMessage({
+    creating: false,
+    threadId: "claude-t1",
+    backend: "claude",
+    capabilities: { scheduledMessages: true, scheduledCompaction: true, queuedDraftEditing: true },
+    quotaLimited: true,
+    draft: pureScheduledCompactDraft,
+  });
+  assert.equal(submitOutcome.status, "completed");
+  assert.equal(submitOutcome.action, "createScheduledMessage");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].apiPath, "/api/action/createScheduledMessage");
+  assert.equal(calls[0].body.compact, true, "定时压缩提交载荷须携带顶层 compact: true");
+  assert.equal(calls[0].body.composerDraft?.compact, true, "定时压缩 composerDraft 须持久化 compact: true 供撤回还原");
+  assert.ok(
+    notices.some(n => n.msg.startsWith("已设置定时压缩") && !n.isError),
+    "创建成功后须提示「已设置定时压缩」",
+  );
+
+  // 列表展示：纯定时压缩展示「压缩上下文」，带后续正文展示「压缩上下文 · ...」
+  const normalizedPure = schedCtrlMod.normalizeScheduledMessageRow({
+    id: "sm-c1",
+    threadId: "claude-t1",
+    prompt: "",
+    compact: true,
+    sendAtMs: futureSendAtMs,
+    status: "pending",
+    canEdit: true,
+  });
+  const normalizedCombo = schedCtrlMod.normalizeScheduledMessageRow({
+    id: "sm-c2",
+    threadId: "claude-t1",
+    prompt: "  压缩后继续执行测试 ",
+    compact: true,
+    sendAtMs: futureSendAtMs,
+    status: "pending",
+    canEdit: true,
+  });
+  assert.equal(normalizedPure?.compact, true);
+  const compactListHtml = renderToStaticMarkup(
+    React.createElement(auxPartsMod.ScheduledMessagesListBar, {
+      items: [normalizedPure, normalizedCombo],
+      embedded: true,
+      onEditScheduled() {},
+      onCancelScheduled() {},
+    }),
+  );
+  assert.match(compactListHtml, />压缩上下文</, "纯定时压缩列表项须展示「压缩上下文」");
+  assert.match(compactListHtml, /压缩上下文 · 压缩后继续执行测试/, "定时压缩+正文列表项须展示「压缩上下文 · 正文」");
+  assert.doesNotMatch(compactListHtml, /（仅附件）/, "纯定时压缩严禁误显「（仅附件）」");
+
+  // 撤回编辑（withdrawScheduledMessage）完整还原 scheduledAtMs + compactMode
+  let appliedDraft = null;
+  const withdrawApplied = await rootAuxMod.executeScheduledMessageWithdrawToDraft({
+    item: normalizedPure,
+    scheduledMsgCtrl: {
+      withdrawScheduledMessageForEdit: async () => ({
+        ok: true,
+        draft: schedCtrlMod.buildScheduledWithdrawalDraft(
+          {
+            sendAtMs: futureSendAtMs,
+            draft: {
+              threadId: "claude-t1",
+              prompt: "",
+              compact: true,
+              composerDraft: { text: "", skills: [], compact: true },
+            },
+          },
+          "wd-compact-1",
+        ),
+      }),
+    },
+    getCurrentDraft: () => ({
+      text: "",
+      skills: [],
+      fileMentions: [],
+      inlineQuotes: [],
+      quotes: [],
+      attachments: [],
+      goalMode: false,
+      scheduledAtMs: null,
+    }),
+    isDraftEmpty: composerCtrlMod.isComposerDraftEmpty,
+    onApplyDraft: next => {
+      appliedDraft = next;
+    },
+  });
+  assert.equal(withdrawApplied.ok, true);
+  assert.equal(appliedDraft?.scheduledAtMs, futureSendAtMs);
+  assert.equal(appliedDraft?.compactMode, true, "撤回定时压缩任务后须还原编辑区 compactMode: true");
+  assert.equal(appliedDraft?.text, " ");
+});

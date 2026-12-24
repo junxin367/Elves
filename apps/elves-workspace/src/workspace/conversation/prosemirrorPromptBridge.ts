@@ -163,6 +163,43 @@ export function insertProseMirrorSkillAtSlash(
   };
 }
 
+export interface InsertProseMirrorCompactResult {
+  readonly toggled: boolean;
+  readonly active?: boolean;
+  readonly caretPos?: number;
+  readonly plainCaretOffset?: number;
+}
+
+/**
+ * 用户要求定时发送态下输入 `/compact` 选择压缩时不直接触发压缩请求，
+ * 而是在同一 ProseMirror 事务内删除 `/compact` 并于定时发送标签后切换行内「压缩」标签（Ctrl+Z 一步撤回）。
+ */
+export function insertProseMirrorCompactAtSlash(
+  pmHost: HTMLElement | null | undefined,
+  range: { readonly pmFrom?: number; readonly pmTo?: number; readonly queryStart?: number; readonly queryEnd?: number },
+): InsertProseMirrorCompactResult {
+  const runtime = getMountedProseMirrorRuntime(pmHost ?? null);
+  if (!runtime || runtime.isDestroyed()) return { toggled: false };
+  const pmModule = runtime.getModule();
+  const controller = runtime.getController();
+  if (!pmModule || !controller || controller.view.isDestroyed || typeof pmModule.insertPmCompactAtSlash !== "function") {
+    return { toggled: false };
+  }
+  const exactRange = resolveExactLivePmQueryRange(controller.view.state, range);
+  const res = pmModule.insertPmCompactAtSlash(runtime.element, exactRange);
+  if (!res) return { toggled: false };
+  if (!controller.view.isDestroyed && typeof controller.view.focus === "function") {
+    controller.view.focus();
+  }
+  const plainCaretOffset = computePlainCaretOffsetFromPmState(controller.view.state, 0).caretOffset;
+  return {
+    toggled: true,
+    active: Boolean(res.active),
+    caretPos: res.caretPos,
+    plainCaretOffset,
+  };
+}
+
 export interface InsertProseMirrorFileMentionResult {
   readonly inserted: boolean;
   readonly limitReached?: boolean;
@@ -259,7 +296,15 @@ function buildProseMirrorDoc(snapshot: PromptEditorDocSnapshot, promptModule?: P
   if (!mod || typeof mod.buildDocFromParts !== "function") {
     throw new Error("buildProseMirrorDoc 需要传入已加载的 prosemirror-prompt 模块或先完成 loadProseMirrorPromptModule()");
   }
-  return mod.buildDocFromParts(snapshot.text, snapshot.skills, snapshot.hasGoal, snapshot.scheduledAtMs, snapshot.fileMentions, snapshot.inlineQuotes);
+  return mod.buildDocFromParts(
+    snapshot.text,
+    snapshot.skills,
+    snapshot.hasGoal,
+    snapshot.scheduledAtMs,
+    snapshot.fileMentions,
+    snapshot.inlineQuotes,
+    Boolean(snapshot.scheduledAtMs !== null && snapshot.hasCompact),
+  );
 }
 
 function mountLoadedProseMirrorController(

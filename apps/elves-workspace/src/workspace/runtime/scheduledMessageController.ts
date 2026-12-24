@@ -31,6 +31,7 @@ export interface ScheduledWithdrawalDraftResult {
   readonly quotes: readonly Record<string, unknown>[];
   readonly goalMode: false;
   readonly scheduledAtMs: number;
+  readonly compactMode?: boolean;
   readonly scheduledMessage: {
     readonly withdrawalId: string;
     readonly model: string;
@@ -82,6 +83,7 @@ export function normalizeScheduledMessageRow(raw: unknown): ScheduledMessageItem
     id,
     threadId: typeof row.threadId === "string" ? row.threadId : undefined,
     prompt: typeof row.prompt === "string" ? row.prompt : "",
+    ...(row.compact === true ? { compact: true } : {}),
     scheduledAtMs: rawTime,
     sendAtMs: rawTime,
     status: normalizeScheduledStatus(row.status),
@@ -192,6 +194,7 @@ export function buildScheduledWithdrawalDraft(
         ? (source.quotes as Record<string, unknown>[]).map(entry => ({ ...entry }))
         : [];
   const permissionMode = typeof source.permissionMode === "string" && source.permissionMode.trim() ? source.permissionMode.trim() : undefined;
+  const compactMode = source.compact === true || rawComposerDraft?.compact === true;
   return {
     text: shift ? ` ${rawPrompt}` : rawPrompt,
     skills: shiftList(rawSkills),
@@ -201,6 +204,7 @@ export function buildScheduledWithdrawalDraft(
     quotes,
     goalMode: false,
     scheduledAtMs: result.sendAtMs,
+    ...(compactMode ? { compactMode: true } : {}),
     scheduledMessage: {
       withdrawalId,
       model: typeof source.model === "string" ? source.model : "",

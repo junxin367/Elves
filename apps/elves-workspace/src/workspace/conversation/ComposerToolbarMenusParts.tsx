@@ -223,6 +223,8 @@ export interface ComposerAddMenuButtonProps {
   readonly goalDisabledReason?: string;
   readonly canCompact?: boolean;
   readonly compactionDisabled?: boolean;
+  readonly compactMode?: boolean;
+  readonly scheduledCompactionDisabled?: boolean;
   readonly contextWindowInfo?: ContextWindowUsageInput | null;
   readonly localFilesSupported?: boolean;
   readonly localFilesDisabled?: boolean;
@@ -232,6 +234,7 @@ export interface ComposerAddMenuButtonProps {
   readonly guardSnapshot?: unknown;
   readonly onOpenScheduleDialog?: () => void;
   readonly onTriggerCompaction?: () => void;
+  readonly onToggleCompactMode?: () => void;
   readonly onToggleGoalMode?: () => void;
   readonly onPickFilesAndFolders?: () => void;
   readonly onPickImages?: () => void;

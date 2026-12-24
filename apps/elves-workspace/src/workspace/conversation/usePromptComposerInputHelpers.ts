@@ -70,6 +70,7 @@ export interface PastedInlineMentionsPayload {
   readonly inlineQuotes?: readonly Partial<InlineQuoteChip>[];
   readonly hasGoal?: boolean;
   readonly scheduledAtMs?: number | null;
+  readonly hasCompact?: boolean;
 }
 
 export interface ApplyPastedMentionsOptions {
@@ -82,11 +83,13 @@ export interface ApplyPastedMentionsOptions {
   readonly existingInlineQuotes?: readonly InlineQuoteChip[];
   readonly allowGoalBadge?: boolean;
   readonly allowScheduledBadge?: boolean;
+  readonly allowCompactBadge?: boolean;
   readonly hasTopQuotes?: boolean;
   readonly onSelectSkillItem?: (skill: SkillChip) => void;
   readonly onSelectFileMentionItem?: (mention: FileMentionChip) => void;
   readonly onSetGoalMode?: (next: boolean) => void;
   readonly onSetScheduledAt?: (ms: number | null) => void;
+  readonly onSetCompactMode?: (next: boolean) => void;
   readonly onNotice?: (message: string, isError?: boolean) => void;
 }
 
@@ -120,11 +123,13 @@ export interface LocalPasteCoordinatorParams {
   readonly getKnownSkillsById?: () => Map<string, unknown>;
   readonly canPasteGoalBadge?: () => boolean;
   readonly canPasteScheduledBadge?: () => boolean;
+  readonly canPasteCompactBadge?: () => boolean;
   readonly hasTopQuotes?: () => boolean;
   readonly onSelectSkillItem?: (skill: SkillChip) => void;
   readonly onSelectFileMentionItem?: (mention: FileMentionChip) => void;
   readonly onSetGoalMode?: (next: boolean) => void;
   readonly onSetScheduledAt?: (ms: number | null) => void;
+  readonly onSetCompactMode?: (next: boolean) => void;
   readonly onFallbackInsertText?: (text: string, range: { readonly start: number; readonly end: number; readonly sameText: boolean }) => void;
   readonly onNotice?: (message: string, isError?: boolean) => void;
   readonly foldPastedTextImpl?: (rawText: string, options: FoldPastedTextOptions) => Promise<FoldPastedTextResult>;
@@ -223,7 +228,10 @@ export function applyPastedInlineMentions(
   const wantsGoal = parsedInline?.hasGoal === true;
   const rawScheduledMs = Number(parsedInline?.scheduledAtMs);
   const wantsScheduled = Number.isSafeInteger(rawScheduledMs) && rawScheduledMs > 0;
-  if (skills.length === 0 && files.length === 0 && quotes.length === 0 && !wantsGoal && !wantsScheduled) return { handled: false, notices: [] };
+  const wantsCompact = parsedInline?.hasCompact === true;
+  if (skills.length === 0 && files.length === 0 && quotes.length === 0 && !wantsGoal && !wantsScheduled && !wantsCompact) {
+    return { handled: false, notices: [] };
+  }
   const notices: PasteNoticeRecord[] = [];
   const runtime = getMountedProseMirrorRuntime(options.pmHost ?? null);
   const pmMod = runtime?.getModule();
@@ -233,6 +241,7 @@ export function applyPastedInlineMentions(
       backend: options.backend ?? "",
       allowGoal: options.allowGoalBadge !== false,
       allowScheduled: options.allowScheduledBadge !== false,
+      allowCompact: options.allowCompactBadge !== false,
       hasTopQuotes: options.hasTopQuotes === true,
     });
     if (!res?.handled) return { handled: false, notices };
@@ -313,6 +322,9 @@ export function applyPastedInlineMentions(
       emitPasteNotice(notices, "定时时间已过期或超出 24 小时范围，未还原定时标记", true, options.onNotice);
     } else {
       options.onSetScheduledAt?.(rawScheduledMs);
+      if (wantsCompact && options.allowCompactBadge !== false) {
+        options.onSetCompactMode?.(true);
+      }
       inserted += 1;
     }
   } else if (wantsGoal) {
@@ -435,11 +447,13 @@ export function handlePastedTextAndMentions(ctx: {
       existingInlineQuotes: params.getExistingInlineQuotes?.(),
       allowGoalBadge: params.canPasteGoalBadge ? params.canPasteGoalBadge() : true,
       allowScheduledBadge: params.canPasteScheduledBadge ? params.canPasteScheduledBadge() : true,
+      allowCompactBadge: params.canPasteCompactBadge ? params.canPasteCompactBadge() : true,
       hasTopQuotes: params.hasTopQuotes ? params.hasTopQuotes() : false,
       onSelectSkillItem: params.onSelectSkillItem,
       onSelectFileMentionItem: params.onSelectFileMentionItem,
       onSetGoalMode: params.onSetGoalMode,
       onSetScheduledAt: params.onSetScheduledAt,
+      onSetCompactMode: params.onSetCompactMode,
       onNotice: params.onNotice,
     };
     const parsedInline = html ? parsePastedInlineMentionsFromHtml(html, backend) : null;

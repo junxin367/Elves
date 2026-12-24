@@ -210,6 +210,8 @@ export interface PromptComposerSendControlsInput {
   readonly goalMode?: boolean;
   readonly goalAllowed?: boolean;
   readonly goalReason?: string;
+  readonly scheduledAtMs?: number | null;
+  readonly supportsScheduled?: boolean;
   readonly fastSaving?: boolean;
   readonly permissionsSaving?: boolean;
   readonly blockedBy?: string;
@@ -253,6 +255,8 @@ export interface PromptComposerPreSubmitGuardInput {
   readonly goalMode?: boolean;
   readonly goalAllowed?: boolean;
   readonly goalReason?: string;
+  readonly scheduledAtMs?: number | null;
+  readonly supportsScheduled?: boolean;
   readonly quoteConflictReason?: string;
   readonly fastSaving?: boolean;
   readonly permissionsSaving?: boolean;
@@ -320,6 +324,10 @@ export function evaluatePromptComposerPreSubmitGuard(input: PromptComposerPreSub
   if (input.unsupportedProjectless === true) {
     return { allowed: false, code: "project-required", reason: "当前服务版本尚不支持无项目会话，请先更新程序或选择已有项目", isError: true };
   }
+  const validScheduledAt =
+    typeof input.scheduledAtMs === "number" && Number.isFinite(input.scheduledAtMs) && input.scheduledAtMs > 0 ? input.scheduledAtMs : null;
+  const isScheduled = validScheduledAt !== null;
+  const resolvedSupportsScheduled = input.supportsScheduled !== undefined ? input.supportsScheduled === true : isScheduled;
   const guardSnapshot = buildComposerGuardSnapshot({
     connected: input.connected !== false,
     readOnly: input.readOnly === true,
@@ -327,11 +335,14 @@ export function evaluatePromptComposerPreSubmitGuard(input: PromptComposerPreSub
     creating: false,
     hasThread: true,
     backend: input.backend,
+    scheduling: isScheduled,
+    scheduledAtMs: validScheduledAt,
+    supportsScheduled: resolvedSupportsScheduled,
     editingMessage: input.editingMessage === true,
     editingQueued: false,
     hasDraft: input.hasSubmittableContent !== false,
     hasQuoteGoalConflict: Boolean(input.quoteConflictReason),
-    quotaLimited: input.editingQueued !== true && input.quotaLimited === true,
+    quotaLimited: input.editingQueued !== true && !isScheduled && input.quotaLimited === true,
     pendingReceipt: input.pendingReceipt === true,
     attachmentsLoading: input.attachmentsLoading === true,
     fastSaving: false,
@@ -389,13 +400,18 @@ export function resolvePromptComposerSendControls(input: PromptComposerSendContr
       : input.showStopButton
         ? "stop"
         : "send";
+  const validScheduledAt =
+    typeof input.scheduledAtMs === "number" && Number.isFinite(input.scheduledAtMs) && input.scheduledAtMs > 0 ? input.scheduledAtMs : null;
+  const isScheduled = validScheduledAt !== null;
+  const resolvedSupportsScheduled = input.supportsScheduled !== undefined ? input.supportsScheduled === true : isScheduled;
+  // 定时发送/定时压缩只由 Harness 保存计划任务，不立即触发当前轮次发送或压缩，不受进行中的压缩或当前额度上限阻塞。
   const compactionSendBlocked = Boolean(
-    input.compacting && !input.editingQueued && !input.goalMode && !input.showStopButton && input.compactionQueueSendSupported === false,
+    input.compacting && !isScheduled && !input.editingQueued && !input.goalMode && !input.showStopButton && input.compactionQueueSendSupported === false,
   );
-  const compactionBlockedState = input.compactionBlockedState || (compactionSendBlocked ? "compaction-unsupported" : "");
+  const compactionBlockedState = isScheduled ? "" : input.compactionBlockedState || (compactionSendBlocked ? "compaction-unsupported" : "");
   const quoteConflictBlocked = Boolean(input.quoteConflictReason && !input.showStopButton);
   const goalBlocked = Boolean(input.goalMode && (Boolean(input.goalReason) || (input.goalAllowed === false && !quoteConflictBlocked)) && !input.showStopButton);
-  const quotaLimitedNow = Boolean((input.quotaLimited === true || input.blockedBy === "quota-limited") && !input.editingQueued);
+  const quotaLimitedNow = Boolean((input.quotaLimited === true || input.blockedBy === "quota-limited") && !input.editingQueued && !isScheduled);
   const blockedState = resolveComposerBlockedState(
     buildComposerGuardSnapshot({
       connected: input.connected !== false,
@@ -407,6 +423,9 @@ export function resolvePromptComposerSendControls(input: PromptComposerSendContr
       running: Boolean(input.showStopButton),
       compacting: Boolean(input.compacting),
       goalMode: input.goalMode === true,
+      scheduling: isScheduled,
+      scheduledAtMs: validScheduledAt,
+      supportsScheduled: resolvedSupportsScheduled,
       busySending: Boolean(input.sending),
       editingMessage: input.editingMessage === true,
       editingQueued: queuedEditState === "editing",

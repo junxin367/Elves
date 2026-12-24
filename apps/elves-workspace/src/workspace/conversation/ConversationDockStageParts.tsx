@@ -396,7 +396,9 @@ export interface ConversationDockStageOptionalExtras {
   readonly compacting?: boolean;
   readonly canCompact?: boolean;
   readonly compactionDisabled?: boolean;
+  readonly scheduledCompactionDisabled?: boolean;
   readonly onTriggerCompaction?: () => void;
+  readonly onToggleCompactMode?: () => void;
   readonly onToggleGoalMode?: () => void;
   readonly goalDisabledReason?: string;
   readonly onPickImages?: () => void;
@@ -493,6 +495,7 @@ export function useDockSlashCommands(
     const baseItems = props.slashItems ?? [];
     const existingCommandIds = new Set(baseItems.filter(item => item.kind === "command").map(item => item.id));
     const isTemporarySidePane = isSidePane && !pane.capabilities.canUseGoalAndSchedule;
+    const hasScheduled = typeof props.scheduledAtMs === "number" && Number.isFinite(props.scheduledAtMs) && props.scheduledAtMs > 0;
     const builtinCommands = buildBuiltinSlashCommandItems({
       creating: props.creating === true,
       // 按 6072e9be6 恢复（LP-0085 C2-0035）：旧位置 scripts/conversation-pane-dom.test.mjs:618-659；仅对临时侧边屏蔽目标模式，持久侧边放行。
@@ -501,8 +504,11 @@ export function useDockSlashCommands(
       disabled: composerDisabled,
       canCompact: props.canCompact !== false,
       compactionDisabled: props.compactionDisabled === true,
+      compactMode: hasScheduled && props.compactMode === true,
+      scheduledCompactionDisabled: props.scheduledCompactionDisabled,
       compactUsageText,
       hasCompactHandler: Boolean(props.onTriggerCompaction),
+      hasScheduledCompactHandler: Boolean(props.onToggleCompactMode),
       goalSupported: !isTemporarySidePane && pane.capabilities.canUseGoalAndSchedule,
       goalMode: props.goalMode === true,
       goalDisabledReason: effectiveGoalDisabledReason,
@@ -521,16 +527,19 @@ export function useDockSlashCommands(
     pane.capabilities.readOnly,
     promptOptSupported,
     props.canCompact,
+    props.compactMode,
     props.compactionDisabled,
     props.creating,
     effectiveGoalDisabledReason,
     props.goalMode,
     props.onClearGoalMode,
+    props.onToggleCompactMode,
     props.onToggleGoalMode,
     props.onTriggerCompaction,
     props.onTriggerPromptOptimization,
     props.promptOptimization?.status,
     props.scheduledAtMs,
+    props.scheduledCompactionDisabled,
     props.slashItems,
   ]);
 
@@ -541,11 +550,23 @@ export function useDockSlashCommands(
         props.onExecuteSlashCommand(item);
         return;
       }
-      if (item.id === "compact") props.onTriggerCompaction?.();
-      else if (item.id === "goal") (props.onToggleGoalMode ?? (props.goalMode ? props.onClearGoalMode : undefined))?.();
+      if (item.id === "compact") {
+        const isScheduled = typeof props.scheduledAtMs === "number" && Number.isFinite(props.scheduledAtMs) && props.scheduledAtMs > 0;
+        if (isScheduled && props.onToggleCompactMode) props.onToggleCompactMode();
+        else props.onTriggerCompaction?.();
+      } else if (item.id === "goal") (props.onToggleGoalMode ?? (props.goalMode ? props.onClearGoalMode : undefined))?.();
       else if (item.id === "promptOptimize") props.onTriggerPromptOptimization?.();
     },
-    [props.goalMode, props.onClearGoalMode, props.onExecuteSlashCommand, props.onToggleGoalMode, props.onTriggerCompaction, props.onTriggerPromptOptimization],
+    [
+      props.goalMode,
+      props.onClearGoalMode,
+      props.onExecuteSlashCommand,
+      props.onToggleCompactMode,
+      props.onToggleGoalMode,
+      props.onTriggerCompaction,
+      props.onTriggerPromptOptimization,
+      props.scheduledAtMs,
+    ],
   );
 
   return { effectiveSlashItems, handleExecuteSlashCommand };

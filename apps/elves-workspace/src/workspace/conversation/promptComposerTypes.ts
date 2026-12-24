@@ -30,6 +30,7 @@ export interface PromptEditorDocSnapshot {
   readonly inlineQuotes: readonly InlineQuoteChip[];
   readonly hasGoal: boolean;
   readonly scheduledAtMs: number | null;
+  readonly hasCompact?: boolean;
 }
 
 export interface PromptEditorHandle {
@@ -100,6 +101,7 @@ export interface PromptSubmitPayload {
   readonly attachments: readonly ComposerAttachmentRef[];
   readonly goalMode: boolean;
   readonly scheduledAtMs: number | null;
+  readonly compactMode?: boolean;
   /** 单次提交的发送方式覆盖（仅 Ctrl/⌘ + Shift + Enter 引导快捷键产生），不改动全局共享设置。 */
   readonly sendModeOverride?: "steer";
 }
@@ -128,6 +130,7 @@ export interface PromptComposerProps {
   readonly stagedImageDowngradeNote?: string;
   readonly goalMode?: boolean;
   readonly scheduledAtMs?: number | null;
+  readonly compactMode?: boolean;
   readonly onRemoveFileMention?: (path: string) => void;
   readonly onRemoveSkill?: (skill: SkillChip) => void;
   readonly onRemoveInlineQuote?: (quoteId: string) => void;
@@ -147,6 +150,7 @@ export interface PromptComposerProps {
   /** ProseMirror 行内 @file 芯片点击打开文件或目录回调 */
   readonly onOpenFileMention?: (path: string, options?: { readonly isDir?: boolean; readonly projectId?: string }) => void;
   readonly onClearGoalMode?: () => void;
+  readonly onClearCompactMode?: () => void;
   readonly onClearScheduledAt?: () => void;
   readonly onSetScheduledAt?: (ms: number | null) => void;
   readonly onEditorSnapshotSync?: (snapshot: PromptEditorDocSnapshot) => void;
@@ -241,10 +245,12 @@ export interface PromptComposerProps {
   /** 外置底栏完整会话 Token 统计快照（缺省由 tokenUsage 推导） */
   readonly composerMetrics?: ComposerMetricsSnapshot | null;
   readonly activeTurnDurationMs?: number | null;
-  /** `+` 菜单扩展入口：压缩、目标模式开关、单独选图 */
+  /** `+` 菜单扩展入口：压缩、定时压缩标签开关、目标模式开关、单独选图 */
   readonly canCompact?: boolean;
   readonly compactionDisabled?: boolean;
+  readonly scheduledCompactionDisabled?: boolean;
   readonly onTriggerCompaction?: () => void;
+  readonly onToggleCompactMode?: () => void;
   readonly onToggleGoalMode?: () => void;
   readonly goalDisabledReason?: string;
   readonly onPickImages?: () => void;

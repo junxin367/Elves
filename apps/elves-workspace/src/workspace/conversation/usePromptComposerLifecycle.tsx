@@ -153,6 +153,7 @@ export function useProseMirrorLifecycle({
   const pmHandleRef = useRef<PromptEditorHandle | null>(null);
   const latestDocSignatureFromPmRef = useRef<string | null>(null);
   const prevHasGoalRef = useRef<boolean>(currentDocSnapshot.hasGoal);
+  const prevHasCompactRef = useRef<boolean>(Boolean(currentDocSnapshot.hasCompact));
   const latestCaretOffsetRef = useRef<number>(currentDocSnapshot.text.length);
   const [pmMounted, setPmMounted] = useState(false);
 
@@ -265,7 +266,9 @@ export function useProseMirrorLifecycle({
   useLayoutEffect(() => {
     const handle = pmHandleRef.current;
     const prevHasGoal = prevHasGoalRef.current;
+    const prevHasCompact = prevHasCompactRef.current;
     prevHasGoalRef.current = currentDocSnapshot.hasGoal;
+    prevHasCompactRef.current = Boolean(currentDocSnapshot.hasCompact);
     if (!handle?.setDoc) return;
     if (latestDocSignatureFromPmRef.current === currentDocSignature) {
       latestDocSignatureFromPmRef.current = null;
@@ -276,8 +279,8 @@ export function useProseMirrorLifecycle({
     syncPromptEditorHeight(pmHostRef.current as unknown as PromptEditorSizingElement | null, Boolean(callbacksRef.current.compactForDock), {
       text: currentDocSnapshot.text,
     });
-    // 用户要求（2026-12-09）：通过左下角「+」菜单点击「目标」后光标必须落在「目标」标签之后（与 `/` 路径一致）。（LP-0506 按 6072e9be6 恢复）
-    if (!prevHasGoal && currentDocSnapshot.hasGoal) {
+    // 用户要求（2026-12-09 / 2026-12-23）：通过左下角「+」菜单点击「目标」或定时态「压缩」后光标必须落在标签之后（与 `/` 路径一致）。
+    if ((!prevHasGoal && currentDocSnapshot.hasGoal) || (!prevHasCompact && currentDocSnapshot.hasCompact)) {
       const targetOffset = Math.max(0, Math.min(latestCaretOffsetRef.current, currentDocSnapshot.text.length));
       syncPromptSelectionAfterGoalBadge(handle, { plainOffset: targetOffset, forceFocus: !isDisabled });
     } else if (!isDisabled) {
@@ -464,6 +467,7 @@ export function usePromptComposerSubmission(props: PromptComposerProps) {
     attachments = [],
     goalMode = false,
     scheduledAtMs = null,
+    compactMode = false,
     selectedModelId = "",
     reasoningEffort = "",
     permissionMode = backend === "codex" ? "configured" : "default",
@@ -490,14 +494,17 @@ export function usePromptComposerSubmission(props: PromptComposerProps) {
   // 区分业务只读/禁用（isPromptDisabled）与硬离线（!connected）：硬离线但非业务只读时保持编辑框可编辑与软键盘焦点不踢焦，仅禁用联机发送与联机动作。
   const isPromptDisabled = disabled || deleting || capabilities.readOnly || !capabilities.canSend;
   const isDisabled = isPromptDisabled || !connected;
+  const hasScheduledCompact = Boolean(typeof scheduledAtMs === "number" && Number.isFinite(scheduledAtMs) && scheduledAtMs > 0 && compactMode);
   const currentDocSnapshot = useMemo<PromptEditorDocSnapshot>(
-    () => ({ text, skills, fileMentions, inlineQuotes, hasGoal: goalMode, scheduledAtMs }),
-    [text, skills, fileMentions, inlineQuotes, goalMode, scheduledAtMs],
+    () => ({ text, skills, fileMentions, inlineQuotes, hasGoal: goalMode, scheduledAtMs, hasCompact: hasScheduledCompact }),
+    [text, skills, fileMentions, inlineQuotes, goalMode, scheduledAtMs, hasScheduledCompact],
   );
   const currentDocSignature = useMemo(() => serializePromptDocSignature(currentDocSnapshot), [currentDocSnapshot]);
   const sendDisposition = decideSendDisposition({ confirmedRunning, pendingLaunchToken, activeLaunchToken, hasStaleQueueOnly });
+  // 用户要求（2026-12-23）：已选定时发送并叠加「压缩」标签时，即使无正文/附件也可直接提交为定时压缩任务。
   const hasSubmittableContent = Boolean(
-    text.trim().length > 0 ||
+    hasScheduledCompact ||
+      text.trim().length > 0 ||
       fileMentions.length > 0 ||
       skills.some(s => !s.unresolved && Boolean(s.path)) ||
       inlineQuotes.length > 0 ||
@@ -577,6 +584,7 @@ export function usePromptComposerSubmission(props: PromptComposerProps) {
         attachments,
         goalMode,
         scheduledAtMs,
+        ...(hasScheduledCompact ? { compactMode: true } : {}),
         ...(shouldOverrideSteer ? { sendModeOverride: "steer" as const } : {}),
       }) as unknown;
       if (result && typeof (result as PromiseLike<unknown>).then === "function") {
@@ -596,6 +604,7 @@ export function usePromptComposerSubmission(props: PromptComposerProps) {
       connected,
       fileMentions,
       goalMode,
+      hasScheduledCompact,
       hasSubmittableContent,
       inlineQuotes,
       isDisabled,

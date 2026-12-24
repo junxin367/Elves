@@ -58,6 +58,7 @@ export interface DeriveComposerSnapshotInput {
   readonly goalReason?: string;
   readonly goalComposerPlaceholder?: string;
   readonly scheduledAtMs?: number | null;
+  readonly compactMode?: boolean;
   readonly supportsScheduled?: boolean;
   readonly editingMessage?: boolean;
   readonly editingQueued?: boolean;

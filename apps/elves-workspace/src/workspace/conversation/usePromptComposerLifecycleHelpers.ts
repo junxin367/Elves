@@ -64,7 +64,7 @@ export function serializePromptDocSignature(snapshot: PromptEditorDocSnapshot): 
         `${item.id}\u001F${item.kind}\u001F${item.text}\u001F${item.role ?? ""}\u001F${item.sourceMessageId ?? ""}\u001F${item.sourceThreadId ?? ""}\u001F${item.language ?? ""}\u001F${item._offset ?? ""}\u001F${item._order ?? ""}`,
     )
     .join("\u001E");
-  return `${snapshot.text}\u001D${snapshot.hasGoal ? "1" : "0"}\u001D${snapshot.scheduledAtMs ?? ""}\u001D${skillsSig}\u001D${filesSig}\u001D${quotesSig}`;
+  return `${snapshot.text}\u001D${snapshot.hasGoal ? "1" : "0"}\u001D${snapshot.scheduledAtMs ?? ""}\u001D${snapshot.hasCompact ? "1" : "0"}\u001D${skillsSig}\u001D${filesSig}\u001D${quotesSig}`;
 }
 
 export function isTouchShortcutDevice(): boolean {

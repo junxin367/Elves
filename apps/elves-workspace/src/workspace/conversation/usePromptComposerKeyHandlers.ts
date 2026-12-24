@@ -38,6 +38,7 @@ import {
 } from "./composerAutocompleteModel";
 import type { ConversationBackend, FileMentionChip, InlineQuoteChip, SkillChip } from "./conversationCoreModel";
 import type { PromptEditorSelectionInfo } from "./promptComposerTypes";
+import { insertProseMirrorCompactAtSlash } from "./prosemirrorPromptBridge";
 import { selectAtFileMentionItem, selectSlashSkillItem } from "./usePromptComposerInputHelpers";
 
 /**
@@ -365,6 +366,8 @@ export function useComposerAutocomplete(params: {
   readonly editingQueued?: boolean;
   readonly isComposing?: boolean;
   readonly pmHostRef?: RefObject<HTMLDivElement | null>;
+  readonly scheduledAtMs?: number | null;
+  readonly canScheduledCompact?: boolean;
   readonly skills?: readonly SkillChip[];
   readonly fileMentions?: readonly FileMentionChip[];
   readonly inlineQuotes?: readonly InlineQuoteChip[];
@@ -525,6 +528,18 @@ export function useComposerAutocomplete(params: {
     (item: SlashAutocompleteItem, query: ActiveTriggerQuery) => {
       if (item.disabled === true) return;
       if (item.kind === "command") {
+        const isScheduled = typeof params.scheduledAtMs === "number" && Number.isFinite(params.scheduledAtMs) && params.scheduledAtMs > 0;
+        // 用户要求（2026-12-23）：已选定时发送时 `/compact` 不立即发压缩请求，而是在单条 ProseMirror 事务内删除 `/compact` 并切换行内「压缩」标签。
+        if (item.id === "compact" && isScheduled && params.canScheduledCompact !== false) {
+          const pmResult = insertProseMirrorCompactAtSlash(params.pmHostRef?.current ?? null, {
+            queryStart: query.start,
+            queryEnd: query.end,
+          });
+          if (pmResult.toggled) {
+            if (typeof pmResult.plainCaretOffset === "number") setCaretPos(pmResult.plainCaretOffset);
+            return;
+          }
+        }
         executeSlashCommandItem(item, query, {
           text: params.text,
           onTextChange: params.onTextChange,
@@ -551,11 +566,13 @@ export function useComposerAutocomplete(params: {
     },
     [
       params.backend,
+      params.canScheduledCompact,
       params.onExecuteSlashCommand,
       params.onNotice,
       params.onSelectSkillItem,
       params.onTextChange,
       params.pmHostRef,
+      params.scheduledAtMs,
       params.skills,
       params.text,
       slashScope,

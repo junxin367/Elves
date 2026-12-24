@@ -53,6 +53,7 @@ export interface ProseMirrorExtractedState {
   readonly inlineQuotes: readonly ProseMirrorExtractedInlineQuote[];
   readonly hasGoal: boolean;
   readonly scheduledAtMs: number | null;
+  readonly hasCompact?: boolean;
 }
 
 export interface ProseMirrorSerializedClipboardRange {
@@ -147,6 +148,7 @@ export interface ProseMirrorPromptModule {
     scheduledAt?: number | null,
     fileMentions?: ReadonlyArray<unknown>,
     inlineQuotes?: ReadonlyArray<unknown>,
+    compactMode?: boolean,
   ) => unknown;
   readonly extractStateFromDoc: (doc: unknown) => ProseMirrorExtractedState;
   readonly docToPlainText?: (doc: unknown) => string;
@@ -157,6 +159,10 @@ export interface ProseMirrorPromptModule {
     range: { pmFrom?: number; pmTo?: number; queryStart?: number; queryEnd?: number },
     skill: unknown,
   ) => { appendedSpace: boolean; caretPos: number } | null;
+  readonly insertPmCompactAtSlash?: (
+    prompt: HTMLElement,
+    range: { pmFrom?: number; pmTo?: number; queryStart?: number; queryEnd?: number },
+  ) => { active: boolean; caretPos: number } | null;
   readonly insertPmFileMentionAtCaret: (prompt: HTMLElement, fileMention: unknown) => unknown;
   readonly insertPmFileMentionAtRange?: (
     prompt: HTMLElement,
@@ -195,6 +201,7 @@ export interface ProseMirrorPromptModule {
       readonly backend?: string;
       readonly allowGoal?: boolean;
       readonly allowScheduled?: boolean;
+      readonly allowCompact?: boolean;
       readonly hasTopQuotes?: boolean;
     },
   ) => {
@@ -306,14 +313,16 @@ export function normalizeExtractedSnapshot(extracted: ProseMirrorExtractedState)
     ...(Number.isFinite(item._order) ? { _order: item._order } : {}),
   }));
 
+  const scheduledAtMs =
+    typeof extracted.scheduledAtMs === "number" && Number.isFinite(extracted.scheduledAtMs) && extracted.scheduledAtMs > 0 ? extracted.scheduledAtMs : null;
   return {
     text: String(extracted.text ?? ""),
     skills,
     fileMentions,
     inlineQuotes,
     hasGoal: extracted.hasGoal === true,
-    scheduledAtMs:
-      typeof extracted.scheduledAtMs === "number" && Number.isFinite(extracted.scheduledAtMs) && extracted.scheduledAtMs > 0 ? extracted.scheduledAtMs : null,
+    scheduledAtMs,
+    hasCompact: Boolean(scheduledAtMs !== null && extracted.hasCompact === true),
   };
 }
 

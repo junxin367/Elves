@@ -184,6 +184,7 @@ export interface NewChatDraftSlot {
   readonly attachments: readonly ComposerAttachmentRef[];
   readonly goalMode: boolean;
   readonly scheduledAtMs: number | null;
+  readonly compactMode?: boolean;
   readonly modelId: string;
   readonly reasoningEffort: string;
   readonly permissionMode: string;
@@ -211,6 +212,9 @@ export function createNewChatDraftSlot(initial: Partial<Omit<NewChatDraftSlot, "
     goalMode: Boolean(initial.goalMode),
     scheduledAtMs:
       typeof initial.scheduledAtMs === "number" && Number.isSafeInteger(initial.scheduledAtMs) && initial.scheduledAtMs > 0 ? initial.scheduledAtMs : null,
+    compactMode: Boolean(
+      typeof initial.scheduledAtMs === "number" && Number.isSafeInteger(initial.scheduledAtMs) && initial.scheduledAtMs > 0 && initial.compactMode,
+    ),
     modelId: initial.modelId ?? "",
     reasoningEffort: initial.reasoningEffort ?? "",
     permissionMode: initial.permissionMode ?? "default",

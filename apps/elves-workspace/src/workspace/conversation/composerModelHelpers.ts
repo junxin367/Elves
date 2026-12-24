@@ -18,6 +18,7 @@ export interface PersistedDraftRecord {
   readonly attachments: readonly ComposerAttachmentRef[];
   readonly goalMode: boolean;
   readonly scheduledAtMs: number | null;
+  readonly compactMode?: boolean;
   readonly queueInsertBeforeIds?: readonly string[] | null;
   readonly permissionMode?: string;
   readonly permissionBackend?: ConversationBackend;
@@ -75,6 +76,7 @@ export interface LegacyFailedInputEntry {
     readonly attachments?: unknown;
     readonly goalMode?: unknown;
     readonly scheduledAtMs?: unknown;
+    readonly compactMode?: unknown;
     readonly queueInsertBeforeIds?: unknown;
   };
 }
@@ -161,6 +163,7 @@ function normalizeLegacyFailedRecoveryEntry(entry: LegacyFailedInputEntry, scope
       attachments: Array.isArray(draft.attachments) ? ([...draft.attachments] as ComposerAttachmentRef[]) : [],
       goalMode: draft.goalMode === true,
       scheduledAtMs: validRecoveryScheduledAt(draft.scheduledAtMs),
+      ...(draft.compactMode === true && validRecoveryScheduledAt(draft.scheduledAtMs) !== null ? { compactMode: true } : {}),
       ...(Array.isArray(draft.queueInsertBeforeIds) ? { queueInsertBeforeIds: [...(draft.queueInsertBeforeIds as string[])] } : {}),
     },
   };
@@ -299,6 +302,7 @@ export function buildDraftContentFingerprint(
     | "attachments"
     | "goalMode"
     | "scheduledAtMs"
+    | "compactMode"
     | "queueInsertBeforeIds"
     | "permissionMode"
     | "permissionBackend"
@@ -314,6 +318,7 @@ export function buildDraftContentFingerprint(
     attachments: draft.attachments,
     goalMode: normalizeDraftGoalModeValue(draft.goalMode),
     scheduledAtMs: typeof draft.scheduledAtMs === "number" && draft.scheduledAtMs > 0 ? draft.scheduledAtMs : null,
+    compactMode: Boolean(typeof draft.scheduledAtMs === "number" && draft.scheduledAtMs > 0 && draft.compactMode === true),
     queueInsertBeforeIds: Array.isArray(draft.queueInsertBeforeIds) ? draft.queueInsertBeforeIds : null,
     permissionMode: typeof draft.permissionMode === "string" && draft.permissionMode ? draft.permissionMode : null,
     permissionBackend: draft.permissionBackend ?? null,
@@ -342,6 +347,7 @@ export function areDraftContentsEqual(
     | "attachments"
     | "goalMode"
     | "scheduledAtMs"
+    | "compactMode"
     | "queueInsertBeforeIds"
     | "permissionMode"
     | "permissionBackend"
@@ -357,6 +363,7 @@ export function areDraftContentsEqual(
     | "attachments"
     | "goalMode"
     | "scheduledAtMs"
+    | "compactMode"
     | "queueInsertBeforeIds"
     | "permissionMode"
     | "permissionBackend"
@@ -374,6 +381,7 @@ export function areDraftContentsEqual(
       | "attachments"
       | "goalMode"
       | "scheduledAtMs"
+      | "compactMode"
       | "queueInsertBeforeIds"
       | "permissionMode"
       | "permissionBackend"
@@ -389,6 +397,7 @@ export function areDraftContentsEqual(
       attachments: draft.attachments,
       goalMode: Boolean(normalizeDraftGoalModeValue(draft.goalMode)),
       scheduledAtMs: typeof draft.scheduledAtMs === "number" && draft.scheduledAtMs > 0 ? draft.scheduledAtMs : null,
+      compactMode: Boolean(typeof draft.scheduledAtMs === "number" && draft.scheduledAtMs > 0 && draft.compactMode === true),
       queueInsertBeforeIds: Array.isArray(draft.queueInsertBeforeIds) ? draft.queueInsertBeforeIds : null,
       permissionMode: typeof draft.permissionMode === "string" && draft.permissionMode ? draft.permissionMode : null,
       permissionBackend: draft.permissionBackend ?? null,
@@ -530,12 +539,13 @@ export function planNewChatProjectSwitch(input: {
 // 用户要求对齐 Codex App（方案 B）：新建会话共用单一草稿 `$new`，切换实例时保留正文、图片/外部文件附件、`@file` 文件提及与工作区引用，（LP-0503 按 6072e9be6 恢复）
 // 清理原实例专属的权限模式、目标模式与定时字段；跨后端直接清理原 Skill，同后端切换不同实例保留 Skill 交由新目录刷新核对。
 export function buildNewChatInstanceSwitchDraftPatch<TSkill>(
-  draft: { readonly skills: readonly TSkill[]; readonly goalMode?: boolean; readonly scheduledAtMs?: number | null },
+  draft: { readonly skills: readonly TSkill[]; readonly goalMode?: boolean; readonly scheduledAtMs?: number | null; readonly compactMode?: boolean },
   options: { readonly previousBackend: ConversationBackend; readonly nextBackend: ConversationBackend },
 ): {
   readonly skills: readonly TSkill[];
   readonly goalMode: false;
   readonly scheduledAtMs: null;
+  readonly compactMode: false;
   readonly permissionMode: undefined;
   readonly permissionBackend: undefined;
   readonly draftFastMode: undefined;
@@ -545,6 +555,7 @@ export function buildNewChatInstanceSwitchDraftPatch<TSkill>(
     skills: backendChanged ? [] : [...draft.skills],
     goalMode: false,
     scheduledAtMs: null,
+    compactMode: false,
     permissionMode: undefined,
     permissionBackend: undefined,
     draftFastMode: undefined,

@@ -979,7 +979,8 @@ function parsePastedInlineMentionsCore(
   const mayHaveInlineQuote: any = includeInlineQuotes && html.includes("data-inline-quote-text");
   const mayHaveGoal: any = includeLeadBadges && html.includes("data-elves-goal");
   const mayHaveScheduled: any = includeLeadBadges && html.includes("data-elves-scheduled");
-  if (!mayHaveSkill && !mayHaveFile && !mayHaveInlineQuote && !mayHaveGoal && !mayHaveScheduled) return null;
+  const mayHaveCompact: any = includeLeadBadges && html.includes("data-elves-compact");
+  if (!mayHaveSkill && !mayHaveFile && !mayHaveInlineQuote && !mayHaveGoal && !mayHaveScheduled && !mayHaveCompact) return null;
   const targetBackend: any = backend === "claude" || backend === "antigravity" ? backend : "codex";
   let doc: any = null;
   try {
@@ -994,6 +995,7 @@ function parsePastedInlineMentionsCore(
   let pendingBlockBreak: any = false;
   let inlineOrder: any = 0;
   let hasGoal = false;
+  let hasCompact = false;
   let scheduledAtMs: number | null = null;
   const skills: any = [];
   const fileMentions: any = [];
@@ -1019,9 +1021,9 @@ function parsePastedInlineMentionsCore(
     if (node.nodeType !== 1) return;
     if (node.hasAttribute?.("data-prompt-tail")) return;
     const cls: any = node.classList;
-    if (cls?.contains?.("inline-goal") || cls?.contains?.("inline-scheduled")) {
-      // 用户要求（2026-12-22）：支持目标模式与定时发送标记复制粘贴还原；
-      // 仅识别带 data-elves-goal="1" / data-elves-scheduled="1" 且可见文字非空的本产品标记，防止外部 HTML 误注入。
+    if (cls?.contains?.("inline-goal") || cls?.contains?.("inline-scheduled") || cls?.contains?.("inline-compact")) {
+      // 用户要求（2026-12-22 / 定时压缩扩展）：支持目标模式、定时发送与定时压缩标记复制粘贴还原；
+      // 仅识别带 data-elves-goal="1" / data-elves-scheduled="1" / data-elves-compact="1" 且可见文字非空的本产品标记，防止外部 HTML 误注入或泄漏标签文字。
       if (includeLeadBadges) {
         if (node.getAttribute?.("data-elves-goal") === "1" && sanitizeDisplayName(node.textContent || "")) {
           hasGoal = true;
@@ -1032,6 +1034,9 @@ function parsePastedInlineMentionsCore(
             scheduledAtMs = parsedMs;
             hasContent = true;
           }
+        } else if (node.getAttribute?.("data-elves-compact") === "1" && sanitizeDisplayName(node.textContent || "")) {
+          hasCompact = true;
+          hasContent = true;
         }
       }
       return;
@@ -1047,6 +1052,13 @@ function parsePastedInlineMentionsCore(
       const parsedMs = Number(node.getAttribute?.("data-scheduled-at-ms") || "");
       if (sanitizeDisplayName(node.textContent || "") && scheduledAtMs == null && Number.isSafeInteger(parsedMs) && parsedMs > 0) {
         scheduledAtMs = parsedMs;
+        hasContent = true;
+      }
+      return;
+    }
+    if (includeLeadBadges && node.getAttribute?.("data-elves-compact") === "1") {
+      if (sanitizeDisplayName(node.textContent || "")) {
+        hasCompact = true;
         hasContent = true;
       }
       return;
@@ -1180,7 +1192,7 @@ function parsePastedInlineMentionsCore(
     if (block && hasContent) pendingBlockBreak = true;
   };
   for (const child of Array.from(root.childNodes || [])) visit(child, "BODY", false);
-  return { text, skills, fileMentions, inlineQuotes, hasGoal: scheduledAtMs != null ? false : hasGoal, scheduledAtMs };
+  return { text, skills, fileMentions, inlineQuotes, hasGoal: scheduledAtMs != null ? false : hasGoal, scheduledAtMs, hasCompact };
 }
 
 export function parsePastedSkillsFromHtml(html?: any, backend: any = "codex"): any {
@@ -1258,7 +1270,15 @@ export function parsePastedInlineMentionsFromHtml(html?: any, optionsOrBackend: 
     includeLeadBadges: true,
     includeOrder: true,
   });
-  if (!parsed || (!parsed.skills.length && !parsed.fileMentions.length && !parsed.inlineQuotes.length && !parsed.hasGoal && parsed.scheduledAtMs == null)) {
+  if (
+    !parsed ||
+    (!parsed.skills.length &&
+      !parsed.fileMentions.length &&
+      !parsed.inlineQuotes.length &&
+      !parsed.hasGoal &&
+      !parsed.hasCompact &&
+      parsed.scheduledAtMs == null)
+  ) {
     return null;
   }
   return parsed;
@@ -2028,7 +2048,9 @@ export function resolveComposerAddMenuDescriptors(params: {
   readonly goalMode?: boolean;
   readonly goalDisabledReason?: string;
   readonly canCompact?: boolean;
+  readonly compactMode?: boolean;
   readonly compactionDisabled?: boolean;
+  readonly scheduledCompactionDisabled?: boolean;
   readonly compactUsageText?: string;
   readonly localFilesSupported?: boolean;
   readonly localFilesDisabled?: boolean;
@@ -2037,6 +2059,7 @@ export function resolveComposerAddMenuDescriptors(params: {
   readonly guardSnapshot?: unknown;
   readonly onOpenScheduleDialog?: () => void;
   readonly onTriggerCompaction?: () => void;
+  readonly onToggleCompactMode?: () => void;
   readonly onToggleGoalMode?: () => void;
   readonly onPickFilesAndFolders?: () => void;
   readonly onPickImages?: () => void;
@@ -2055,7 +2078,9 @@ export function resolveComposerAddMenuDescriptors(params: {
     goalMode = false,
     goalDisabledReason = "",
     canCompact = true,
+    compactMode = false,
     compactionDisabled = false,
+    scheduledCompactionDisabled,
     compactUsageText = "",
     localFilesSupported = true,
     localFilesDisabled = false,
@@ -2064,14 +2089,17 @@ export function resolveComposerAddMenuDescriptors(params: {
     guardSnapshot = null,
     onOpenScheduleDialog,
     onTriggerCompaction,
+    onToggleCompactMode,
     onToggleGoalMode,
     onPickFilesAndFolders,
     onPickImages,
   } = params;
   // 按 6072e9be6 恢复（LP-0123 / LP-0126 / LP-0478 / LP-0531）：当显式传入 scheduledSupported（由服务端 capabilities.scheduledMessages 决定）时严格服从，
-  // 未声明该能力时不显示「定时发送」入口；未显式传入时按 capabilities.canUseGoalAndSchedule 与非临时侧边回退。
+  // 未声明该能力时不显示「定时发送」入口；持久侧边会话（canUseGoalAndSchedule === true）与主会话保持一致。
   const showSchedule = Boolean(
-    (scheduledSupported !== undefined ? scheduledSupported : capabilities.canUseGoalAndSchedule) && !isSidePane && onOpenScheduleDialog,
+    (scheduledSupported !== undefined ? scheduledSupported : capabilities.canUseGoalAndSchedule) &&
+      (!isSidePane || capabilities.canUseGoalAndSchedule) &&
+      onOpenScheduleDialog,
   );
   // 用户明确要求：临时侧边会话不包含目标模式，仅能力显式开启的持久侧边支持。（LP-0085 / LP-0600 按 6072e9be6 恢复）
   // 主会话 Codex 始终展示「目标」项：旧服务或当前会话不支持时以禁用态呈现并给出原因文案（session-menu-controller.js:841-859）。
@@ -2080,6 +2108,21 @@ export function resolveComposerAddMenuDescriptors(params: {
     (!isSidePane || capabilities.canUseGoalAndSchedule) &&
       (codexMainAlwaysShowGoal || (goalSupported !== undefined ? goalSupported : capabilities.canUseGoalAndSchedule)),
   );
+  // 用户要求已选择定时发送的情况下点击压缩不直接发送，而是在编辑区切换「压缩」标签。
+  const isScheduledActive = typeof scheduledAtMs === "number" && Number.isFinite(scheduledAtMs) && scheduledAtMs > 0;
+  const useScheduledCompactToggle = Boolean(isScheduledActive && onToggleCompactMode);
+  const effectiveCompactHandler = useScheduledCompactToggle ? onToggleCompactMode : onTriggerCompaction;
+  const effectiveCompactDisabled =
+    creating || (useScheduledCompactToggle ? (scheduledCompactionDisabled ?? compactionDisabled) : compactionDisabled) || !effectiveCompactHandler;
+  const effectiveCompactDescription = inlineDescriptions
+    ? creating
+      ? "开始会话后可用"
+      : useScheduledCompactToggle && compactMode
+        ? "点击取消定时压缩"
+        : compactUsageText || "压缩当前上下文"
+    : useScheduledCompactToggle && compactMode
+      ? "（点击取消定时压缩）"
+      : compactUsageText;
   const rawOptions = buildComposerAddMenuOptions({
     readOnly: disabled,
     inlineDescriptions,
@@ -2088,9 +2131,9 @@ export function resolveComposerAddMenuDescriptors(params: {
     scheduledLabel: scheduledLabel || "已设置定时",
     onOpenSchedule: onOpenScheduleDialog ?? null,
     compactSupported: canCompact,
-    compactUsageText: inlineDescriptions ? (creating ? "开始会话后可用" : compactUsageText || "压缩当前上下文") : compactUsageText,
-    compactDisabled: creating || compactionDisabled || !onTriggerCompaction,
-    onTriggerCompaction: onTriggerCompaction ?? null,
+    compactUsageText: effectiveCompactDescription,
+    compactDisabled: effectiveCompactDisabled,
+    onTriggerCompaction: effectiveCompactHandler ?? null,
     goalSupported: showGoal,
     selectedGoal: goalMode,
     goalDisabled: Boolean(scheduledAtMs) || Boolean(goalDisabledReason) || !onToggleGoalMode,

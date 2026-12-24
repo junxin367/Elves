@@ -327,6 +327,7 @@ export function isComposerDraftEmpty(draft: Partial<ComposerDraftPayload> | null
   if (!draft) return true;
   return (
     !(typeof draft.text === "string" && draft.text.trim().length > 0) &&
+    !(validScheduledAt(draft.scheduledAtMs) !== null && draft.compactMode === true) &&
     (draft.fileMentions?.length ?? 0) === 0 &&
     (draft.skills?.length ?? 0) === 0 &&
     (draft.inlineQuotes?.length ?? 0) === 0 &&
@@ -340,6 +341,7 @@ function isMatchingRecoveryDraft(current: ComposerDraftPayload, target: Composer
   return (
     current.text === target.text &&
     current.goalMode === target.goalMode &&
+    Boolean(current.compactMode) === Boolean(target.compactMode) &&
     JSON.stringify(current.skills ?? []) === JSON.stringify(target.skills ?? []) &&
     JSON.stringify(current.fileMentions ?? []) === JSON.stringify(target.fileMentions ?? []) &&
     JSON.stringify(current.inlineQuotes ?? []) === JSON.stringify(target.inlineQuotes ?? []) &&
@@ -358,6 +360,7 @@ export function isMatchingSubmittedPendingDraft(
     current.text === (submitted.text ?? "") &&
     Boolean(current.goalMode) === Boolean(submitted.goalMode) &&
     (current.scheduledAtMs ?? null) === (submitted.scheduledAtMs ?? null) &&
+    Boolean(current.scheduledAtMs && current.compactMode) === Boolean(submitted.scheduledAtMs && submitted.compactMode) &&
     JSON.stringify(current.skills ?? []) === JSON.stringify(submitted.skills ?? []) &&
     JSON.stringify(current.fileMentions ?? []) === JSON.stringify(submitted.fileMentions ?? []) &&
     JSON.stringify(current.inlineQuotes ?? []) === JSON.stringify(submitted.inlineQuotes ?? []) &&
@@ -1113,6 +1116,7 @@ function normalizeDraftSkills(skills: ComposerSubmitDraft["skills"], backend?: C
 }
 
 function normalizeDraft(d: ComposerSubmitDraft, backend?: ConversationBackend): ComposerDraftPayload {
+  const normalizedScheduledAt = validScheduledAt(d.scheduledAtMs);
   return {
     text: d.text ?? "",
     fileMentions: [...(d.fileMentions ?? [])],
@@ -1121,7 +1125,8 @@ function normalizeDraft(d: ComposerSubmitDraft, backend?: ConversationBackend): 
     quotes: [...(d.quotes ?? [])],
     attachments: [...(d.attachments ?? [])],
     goalMode: d.goalMode === true,
-    scheduledAtMs: validScheduledAt(d.scheduledAtMs),
+    scheduledAtMs: normalizedScheduledAt,
+    ...(normalizedScheduledAt !== null && d.compactMode === true ? { compactMode: true } : {}),
     ...(d.queueInsertBeforeIds ? { queueInsertBeforeIds: [...d.queueInsertBeforeIds] } : {}),
     ...(typeof d.permissionMode === "string" && d.permissionMode ? { permissionMode: d.permissionMode } : {}),
     ...(d.permissionBackend ? { permissionBackend: d.permissionBackend } : {}),
@@ -1286,6 +1291,7 @@ export function matchingDraft(
       !sameOrderedListJson(draftInlineQuotes, submitted.inlineQuotes) ||
       !quotesMatch(draftQuotes, submitted.quotes) ||
       (draft.goalMode || null) !== (submitted.goalMode || null) ||
+      Boolean(draft.scheduledAtMs && draft.compactMode) !== Boolean(submitted.scheduledAtMs && submitted.compactMode) ||
       draftScheduled?.withdrawalId !== subScheduled?.withdrawalId ||
       !sameQueueAnchors(draft.queueInsertBeforeIds, submitted.queueInsertBeforeIds)
     ) {
@@ -1306,6 +1312,7 @@ export function matchingDraft(
   return (
     effectiveDraftIsGoal === isGoal &&
     ((draft.scheduledAtMs as number | null | undefined) || null) === ((payload.scheduledAtMs as number | null | undefined) || null) &&
+    Boolean(draft.scheduledAtMs && draft.compactMode) === (payload.compact === true) &&
     serializedDraft.prompt === payload.prompt &&
     sameDraftSkills(validDraftSkills, Array.isArray(payload.skills) ? payload.skills : []) &&
     quotesMatch(expectedPayloadQuotes, payload.quotes) &&
@@ -1611,6 +1618,7 @@ const MAX_COMPOSER_DRAFT_ORDER = 100_000;
 function buildAutoComposerDraft(params: {
   readonly draft: ComposerSubmitDraft;
   readonly isGoalSubmission: boolean;
+  readonly isScheduledCompact?: boolean;
   readonly serializedMentions: readonly Record<string, unknown>[];
   readonly fileMentionsWithRanges: readonly { readonly sourceIndex?: number; readonly promptRange?: readonly number[] }[];
   readonly inlineQuotesDraft: readonly Record<string, unknown>[];
@@ -1650,6 +1658,7 @@ function buildAutoComposerDraft(params: {
   return {
     text,
     skills,
+    ...(params.isScheduledCompact ? { compact: true } : {}),
     ...(fileMentionsForDraft.length > 0 ? { fileMentions: fileMentionsForDraft } : {}),
     ...(!params.isGoalSubmission && params.inlineQuotesDraft.length > 0 ? { inlineQuotes: params.inlineQuotesDraft } : {}),
     ...(!params.isGoalSubmission && params.topQuotes.length > 0 ? { quotes: params.topQuotes } : {}),
@@ -1728,12 +1737,14 @@ function buildSubmitPayload(
   const queuedDraftEditing = effectiveCaps?.queuedDraftEditing === true;
   const hasCrossProjectGoalMentions =
     isGoalSubmission && serializedMentions.some(entry => typeof entry.projectId === "string" && entry.projectId.trim().length > 0);
+  const isScheduledCompact = action === "createScheduledMessage" && sendAtMs !== null && draft.compactMode === true;
   const resolvedComposerDraft =
     (!isGoalSubmission || hasCrossProjectGoalMentions) && queuedDraftEditing
       ? (draft.composerDraft ??
         buildAutoComposerDraft({
           draft,
           isGoalSubmission,
+          isScheduledCompact,
           serializedMentions,
           fileMentionsWithRanges,
           inlineQuotesDraft,
@@ -1746,6 +1757,7 @@ function buildSubmitPayload(
     goalMode: isGoalSubmission,
     sendAtMs,
     scheduledAtMs: sendAtMs,
+    compact: isScheduledCompact ? true : undefined,
     sendMode,
     queueOnly: isSend && draft.queueOnly === true,
     queueInsertBeforeIds,
@@ -2368,10 +2380,11 @@ class ComposerControllerRuntime {
         reloadThread: this.runtimeHooks.onReloadThread,
       });
       if (ctx.action === "createScheduledMessage") {
-        // 按 6072e9be6 恢复（LP-0542 C4-0420 / LP-0851）：定时发送创建成功后提示目标发送时间。
+        // 按 6072e9be6 恢复（LP-0542 C4-0420 / LP-0851）并支持定时压缩（2026-12-23）：定时发送/定时压缩创建成功后提示目标时间。
         const sendAtMs = validScheduledAt(ctx.input.draft.scheduledAtMs);
         const label = sendAtMs ? formatScheduledTime(sendAtMs) : "";
-        this.reportNotice(label ? `已设置定时发送 · ${label}` : "已设置定时发送", false);
+        const actionTitle = ctx.input.draft.compactMode === true ? "已设置定时压缩" : "已设置定时发送";
+        this.reportNotice(label ? `${actionTitle} · ${label}` : actionTitle, false);
       }
       await this.emitReceiptEvent(tid, { kind: "post_settled", action: ctx.action, completed: true, queued: isQueued, result: res });
       const extra = {
@@ -2733,6 +2746,9 @@ class ComposerControllerRuntime {
 
     // UI-010 单源收口（LP-0059 / LP-0092 / LP-0541 C4-0413）：已选定时芯片提交前统一经 canScheduleMessage 校验实例启用、只读与未来 24 小时时间窗口。
     if (hasScheduledChip) {
+      if (input.draft.compactMode === true && effectiveCaps?.scheduledCompaction === false) {
+        return cancelPreSend("当前服务版本尚不支持定时压缩上下文，请先更新程序。", true, "scheduled_compact_unsupported");
+      }
       const preInstanceEnabled = input.instanceEnabled !== false;
       const scheduleGuard = canScheduleMessage(
         buildComposerGuardSnapshot({
@@ -3033,9 +3049,13 @@ class ComposerControllerRuntime {
       };
     }
 
+    if (hasResolvedScheduledChip && effectiveInput.draft.compactMode === true && effectiveCaps?.scheduledCompaction === false) {
+      return cancelPreSend("当前服务版本尚不支持定时压缩上下文，请先更新程序。", true, "scheduled_compact_unsupported");
+    }
     // ARCH-003 / UI-010（LP-0541 / LP-0059）：最终提交门禁统一收口至 core/action-guards.js::canSendMessage 与 canQueueMessage。
     const hasDraftContent = Boolean(
-      finalPrompt.trim() ||
+      (hasResolvedScheduledChip && effectiveInput.draft.compactMode === true) ||
+        finalPrompt.trim() ||
         hasImages ||
         hasLocalFiles ||
         hasQuotes ||

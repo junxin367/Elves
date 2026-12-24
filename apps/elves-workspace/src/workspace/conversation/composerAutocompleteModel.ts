@@ -255,9 +255,12 @@ export interface BuildBuiltinSlashCommandItemsInput {
   readonly readOnly?: boolean;
   readonly disabled?: boolean;
   readonly canCompact?: boolean;
+  readonly compactMode?: boolean;
   readonly compactionDisabled?: boolean;
+  readonly scheduledCompactionDisabled?: boolean;
   readonly compactUsageText?: string;
   readonly hasCompactHandler?: boolean;
+  readonly hasScheduledCompactHandler?: boolean;
   readonly goalSupported?: boolean;
   readonly goalMode?: boolean;
   readonly goalDisabledReason?: string;
@@ -278,9 +281,12 @@ export function buildBuiltinSlashCommandItems(params: BuildBuiltinSlashCommandIt
     readOnly = false,
     disabled = false,
     canCompact = false,
+    compactMode = false,
     compactionDisabled = false,
+    scheduledCompactionDisabled,
     compactUsageText = "",
     hasCompactHandler = false,
+    hasScheduledCompactHandler,
     goalSupported = false,
     goalMode = false,
     goalDisabledReason = "",
@@ -292,14 +298,18 @@ export function buildBuiltinSlashCommandItems(params: BuildBuiltinSlashCommandIt
   } = params;
   const commands: SlashAutocompleteItem[] = [];
   if (canCompact) {
+    const isScheduledActive = typeof scheduledAtMs === "number" && Number.isFinite(scheduledAtMs) && scheduledAtMs > 0;
+    const useScheduledCompact = Boolean(isScheduledActive && (hasScheduledCompactHandler ?? hasCompactHandler));
+    const effectiveCompactDisabled = useScheduledCompact ? (scheduledCompactionDisabled ?? compactionDisabled) : compactionDisabled;
+    const effectiveHasCompactHandler = useScheduledCompact ? Boolean(hasScheduledCompactHandler ?? hasCompactHandler) : hasCompactHandler;
     commands.push({
       id: "compact",
       kind: "command",
       name: "压缩",
       displayName: "压缩",
-      description: creating ? "开始会话后可用" : compactUsageText || "压缩当前上下文",
+      description: creating ? "开始会话后可用" : useScheduledCompact && compactMode ? "点击取消定时压缩" : compactUsageText || "压缩当前上下文",
       aliases: SLASH_COMMAND_ALIASES.compact,
-      disabled: Boolean(readOnly || disabled || creating || compactionDisabled || !hasCompactHandler),
+      disabled: Boolean(readOnly || disabled || creating || effectiveCompactDisabled || !effectiveHasCompactHandler),
     });
   }
   // 用户要求临时侧边直接移除“目标”按钮，/ 菜单需同步隐藏；三端新建页均稳定展示禁用态“压缩”（除非实例明确不支持），Antigravity 目标入口按 ACP 动态能力探测开放。（LP-0085 按 6072e9be6 恢复）
@@ -680,6 +690,7 @@ export interface ScheduledMessageItem {
   readonly id: string;
   readonly threadId?: string;
   readonly prompt: string;
+  readonly compact?: boolean;
   readonly scheduledAtMs: number;
   readonly sendAtMs?: number;
   readonly status?: "pending" | "running" | "error" | "unknown";
