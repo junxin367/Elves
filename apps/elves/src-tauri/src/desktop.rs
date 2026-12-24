@@ -1052,7 +1052,9 @@ async fn client_titlebar_theme(
     app_bar::update_theme(&window, snapshot.clone()).map_err(|error| error.to_string())?;
     if window.label() == WINDOW_LABEL
         && let Some(about_window) = webview.app_handle().get_webview_window("elves-about")
+        && about_window.is_visible().unwrap_or(false)
     {
+        // 隐藏复用期间跳过主题脚本与背景写入，打开时由 show_about_window 一次性按最新主题同步。
         apply_about_window_state(&about_window, snapshot.theme.dark, false);
     }
     Ok(())
@@ -1744,14 +1746,97 @@ fn client_close_about(
     {
         return Err("只有 Elves 内置关于页可以关闭自身。".into());
     }
-    let window = webview.window();
+    let Some(window) = webview.app_handle().get_webview_window("elves-about") else {
+        return webview.window().close().map_err(|error| error.to_string());
+    };
     if state.lifecycle.is_exiting() {
         return window.close().map_err(|error| error.to_string());
     }
     // 非退出期隐藏复用已加载的关于窗口，消除再次打开时的 WebView 创建与页面渲染延迟。
-    window.hide().map_err(|error| error.to_string())?;
-    restore_parent_focus_after_about_hide(webview.app_handle());
-    Ok(())
+    hide_about_window(&window, true).map_err(|error| error.to_string())
+}
+
+fn set_about_window_cloaked(window: &tauri::WebviewWindow, cloaked: bool) {
+    use std::mem::size_of;
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    let enabled: i32 = i32::from(cloaked);
+    unsafe {
+        let hr = DwmSetWindowAttribute(
+            hwnd.0 as HWND,
+            DWMWA_CLOAK as u32,
+            std::ptr::from_ref(&enabled).cast(),
+            size_of::<i32>() as u32,
+        );
+        if hr != 0 {
+            eprintln!("设置关于窗口 DWMWA_CLOAK={cloaked} 失败：HRESULT=0x{hr:08X}");
+        }
+    }
+}
+
+unsafe fn apply_controller_visible(
+    controller: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller,
+    visible: bool,
+) {
+    if let Err(error) = unsafe { controller.SetIsVisible(visible) } {
+        eprintln!("同步关于窗口 WebView2 可见性({visible})失败：{error}");
+    }
+}
+
+fn set_about_webview_visible(window: &tauri::WebviewWindow, visible: bool) {
+    if let Err(error) = window.with_webview(move |webview| unsafe {
+        apply_controller_visible(&webview.controller(), visible);
+    }) {
+        eprintln!("调度关于窗口 WebView2 可见性({visible})失败：{error}");
+    }
+}
+
+/// 统一收口关于弹窗的隐藏复用动作（覆盖「确认」、Esc、标题栏关闭）：
+/// - 用户反馈 Windows 11 悬停主窗口缩略图卡片触发 Aero Peek 时会显示已 `SW_HIDE` 的归属关于弹窗，
+///   且 CDP 实测隐藏期子 WebView2 仍为 `visibilityState="visible"` 并持续运行 `rAF`；
+/// - 顺序固定为先设 `DWMWA_CLOAK=1`、再 `window.hide()`、最后通知 WebView2 `SetIsVisible(false)`
+///   （避免先撤 Surface 闪现空白底板），若隐藏失败则恢复 uncloak 保持状态一致；
+/// - 须与 `show_about_window` 的恢复顺序（先唤醒 WebView2，再解除 cloak 与 `show`）成对维护。
+fn hide_about_window(window: &tauri::WebviewWindow, restore_focus: bool) -> tauri::Result<()> {
+    set_about_window_cloaked(window, true);
+    let result = window.hide();
+    if result.is_ok() {
+        set_about_webview_visible(window, false);
+        if restore_focus {
+            restore_parent_focus_after_about_hide(window.app_handle());
+        }
+    } else {
+        set_about_window_cloaked(window, false);
+    }
+    result
+}
+
+fn show_about_window(
+    window: &tauri::WebviewWindow,
+    parent: &tauri::Window,
+    dark: bool,
+    already_exists: bool,
+) -> tauri::Result<()> {
+    if already_exists {
+        apply_about_window_state(window, dark, true);
+    }
+    center_about_window(window, parent)?;
+    // 先唤醒子 WebView2 合成器再解除 cloak 并显示窗口，避免复用首帧闪现底板；
+    // 若 show 失败则回滚到隐藏 + cloak + WebView2 不可见状态。
+    set_about_webview_visible(window, true);
+    set_about_window_cloaked(window, false);
+    if !window.is_visible().unwrap_or(false)
+        && let Err(error) = window.show()
+    {
+        set_about_window_cloaked(window, true);
+        set_about_webview_visible(window, false);
+        return Err(error);
+    }
+    window.set_focus()
 }
 
 fn restore_parent_focus_after_about_hide(app: &tauri::AppHandle) {
@@ -1923,10 +2008,13 @@ fn ensure_about_window(
     let window = builder.build()?;
     // 仅通过 DWM 属性设置关于窗口原生标题栏深浅色，不再调用 window.set_theme 防止反向污染共享 WebView2 Profile。
     apply_native_titlebar_dark_mode(&window, dark);
+    // 建窗即保持隐藏态 cloak，避免静默预热后的关于窗口被 Windows Aero Peek 合成显示。
+    set_about_window_cloaked(&window, true);
     // 关于弹窗同样使用本机窗口的浏览器快捷键白名单和右键菜单策略，
-    // 并恢复共享 Profile 为 AUTO 防止污染主窗口 prefers-color-scheme。
+    // 恢复共享 Profile 为 AUTO 防止污染主窗口 prefers-color-scheme，并同步初始 WebView2 不可见以休眠渲染。
     if let Err(error) = window.with_webview(|webview| unsafe {
         let controller = webview.controller();
+        apply_controller_visible(&controller, false);
         if let Err(error) = accelerators::register(&controller) {
             eprintln!("配置关于窗口浏览器快捷键策略失败：{error}");
         }
@@ -1951,8 +2039,7 @@ fn ensure_about_window(
             let app = close_window.app_handle();
             if !app.state::<ClientState>().lifecycle.is_exiting() {
                 api.prevent_close();
-                let _ = close_window.hide();
-                restore_parent_focus_after_about_hide(app);
+                let _ = hide_about_window(&close_window, true);
             }
         }
     });
@@ -1996,14 +2083,7 @@ fn open_about(app: &tauri::AppHandle) -> tauri::Result<()> {
     let dark = current_about_dark(&parent);
     let already_exists = app.get_webview_window("elves-about").is_some();
     let window = ensure_about_window(app, &parent, dark)?;
-    if already_exists {
-        apply_about_window_state(&window, dark, true);
-    }
-    center_about_window(&window, &parent)?;
-    if !window.is_visible().unwrap_or(false) {
-        window.show()?;
-    }
-    window.set_focus()
+    show_about_window(&window, &parent, dark, already_exists)
 }
 
 /// 隐藏并关闭客户端窗口前，先向本进程拥有的顶层模态对话框（如原生 MessageBox、文件选择器）

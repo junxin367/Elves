@@ -552,8 +552,29 @@ test("关于弹窗方案 C：512×288 双栏布局、深浅主题热同步、无
   assert.match(desktop, /fn schedule_about_window_prewarm\(/, "主窗口就绪后应延迟静默预热隐藏的关于窗口");
   assert.match(
     desktop,
-    /WindowEvent::CloseRequested \{ api, \.\. \}[\s\S]*?api\.prevent_close\(\);[\s\S]*?close_window\.hide\(\)/,
-    "非退出期关闭关于窗口应隐藏复用",
+    /WindowEvent::CloseRequested \{ api, \.\. \}[\s\S]*?api\.prevent_close\(\);[\s\S]*?hide_about_window\(&close_window,\s*true\)/,
+    "非退出期关闭关于窗口应走统一隐藏复用逻辑",
+  );
+  assert.match(desktop, /fn client_close_about\([\s\S]*?hide_about_window\(&window,\s*true\)/, "确认按钮与 Esc 关闭关于窗口应复用统一隐藏逻辑");
+  assert.match(
+    desktop,
+    /fn hide_about_window\([^{}]*\)[^{]*\{[\s\S]*?set_about_window_cloaked\(window,\s*true\);[\s\S]*?window\.hide\(\);[\s\S]*?set_about_webview_visible\(window,\s*false\);/,
+    "隐藏关于窗口应按 cloak -> hide -> SetIsVisible(false) 顺序执行",
+  );
+  assert.match(
+    desktop,
+    /fn show_about_window\([^{}]*\)[^{]*\{[\s\S]*?set_about_webview_visible\(window,\s*true\);[\s\S]*?set_about_window_cloaked\(window,\s*false\);[\s\S]*?window\.show\(\)/,
+    "显示关于窗口应先唤醒 WebView2 再解除 cloak 并显示",
+  );
+  assert.match(
+    desktop,
+    /if window\.label\(\) == WINDOW_LABEL[\s\S]*?get_webview_window\("elves-about"\)[\s\S]*?about_window\.is_visible\(\)\.unwrap_or\(false\)/,
+    "隐藏复用期间应跳过关于窗口主题脚本推送",
+  );
+  assert.match(
+    desktop,
+    /apply_native_titlebar_dark_mode\(&window,\s*dark\);[\s\S]*?set_about_window_cloaked\(&window,\s*true\);[\s\S]*?apply_controller_visible\(&controller,\s*false\);/,
+    "预热创建后的关于窗口应初始 cloak 并隐藏 WebView2 合成器",
   );
   assert.match(html, /class="about-rail"/);
   assert.match(html, /class="about-metrics"/);
