@@ -2263,7 +2263,7 @@ class ConversationControllerRuntime {
     const live = this.deps.liveStore.getState();
     const currentSlice = live.byThreadId[threadId];
     const existingTurns = currentSlice?.turns ?? [];
-    const activePending = this.deps.receiptStore.getState().owners[ownerKey]?.pending;
+    const activePending = this.deps.receiptStore.getState().getPendingForTarget(ownerKey, buildReceiptTargetKey({ threadId }));
     const hasEditPending = activePending?.action === "editMessage" && activePending.threadId === threadId;
     const activeEdit = this.getActiveMessageEditFn?.();
     const localEditInFlight = hasEditPending || isLocalMessageEditInFlight(threadId);
@@ -2503,7 +2503,7 @@ class ConversationControllerRuntime {
     // 按 6072e9be6 恢复（LP-0286）：旧位置 assets/harness/features/conversation/history.js:491-493 & history-view.js:1015-1035
     // 历史裁剪/替换后，若空闲行内编辑目标轮次或消息已不在当前记录中，立即触发自动退出并保留未提交修改（提交在途绝不误退）。
     if (activeEdit && activeEdit.threadId === threadId && !activeEdit.submitting) {
-      const pendingAfter = this.deps.receiptStore.getState().owners[ownerKey]?.pending;
+      const pendingAfter = this.deps.receiptStore.getState().getPendingForTarget(ownerKey, buildReceiptTargetKey({ threadId }));
       const inFlight = Boolean(pendingAfter && pendingAfter.action === "editMessage" && pendingAfter.threadId === threadId);
       const stillPresent = mergedTurns.some(turn => turn.id === activeEdit.turnId && (turn.items ?? []).some(item => item.id === activeEdit.messageId));
       if (!inFlight && !stillPresent) {
@@ -2851,8 +2851,11 @@ class ConversationControllerRuntime {
         // 切换主会话时清空上一会话的审批/问答缓存及 requestsEpoch 门控，防止跨后端切换（如 Claude -> Codex -> Claude）永久退役实例 epoch。
         const ownerKey = this.getOwnerKey(id);
         this.deps.receiptStore.getState().resetOwnerRequests(ownerKey);
-        // 按 6072e9be6 恢复（LP-0288）：切换会话时重置局部 stopping，确保新会话不被旧会话在途停止锁住。
-        this.deps.receiptStore.getState().setActivity(ownerKey, { stopping: false });
+        // 切换主会话时仅清理未绑定具体目标键的遗留面板级 stopping，保留原会话按 targetKey 分桶的在途停止态（待其 finally 自行释放）。
+        const curOwner = this.deps.receiptStore.getState().owners[ownerKey];
+        if (curOwner?.activities.stopping === true && !curOwner.activityTargetKey) {
+          this.deps.receiptStore.getState().setActivity(ownerKey, { stopping: false });
+        }
       }
       // 按 6072e9be6 恢复（LP-0292）：旧位置 assets/harness/features/conversation/selection.js & 15-streaming-scheduler-worker.case.mjs:2993-3065
       // 冷切读取前登记正整数 pendingOpenReadVersion，供读取提交后按原契约补交 opened: true 已读。
@@ -4335,7 +4338,7 @@ class ConversationControllerRuntime {
     const store = this.deps.receiptStore.getState();
     // 按 6072e9be6 恢复（LP-0568）：旧位置 assets/harness/features/conversation/pending.js:103-107
     // 并发预占防重提交（reserveReceipt 语义）：同面板存在未结案待确认回执时拒绝覆盖或重复提交。
-    const existingPending = store.owners[ownerKey]?.pending;
+    const existingPending = store.getBlockingPendingForTarget(ownerKey, buildReceiptTargetKey({ threadId: id }));
     if (existingPending && existingPending.state !== "failed") {
       throw Object.assign(new Error("此会话还有待确认的操作，请勿重复提交。"), { notSubmitted: true });
     }
@@ -4529,17 +4532,20 @@ class ConversationControllerRuntime {
   forkThreadAtTurn = async (threadId: string, turnId: string | null = null): Promise<ForkThreadOutcome> => {
     const id = assertThreadWritable(this.deps, threadId, "当前会话不支持分支");
     const slice = this.deps.liveStore.getState().byThreadId[id];
-    const owner = this.deps.receiptStore.getState().owners[this.getOwnerKey(id)];
+    const ownerKey = this.getOwnerKey(id);
+    const receiptStore = this.deps.receiptStore.getState();
     const isAgy = slice?.thread?.backend === "antigravity" || /^(?:antigravity|agy):/.test(id);
     // AGY session/fork 由独立 ACP 从磁盘快照分支：运行中、被动唤醒、压缩中或存在待审批问答时禁止分支
     const waiting = normalizeThreadStatusType(slice?.status ?? slice?.thread?.status) === "waiting";
-    const hasPendingReq = (owner?.approvals.length ?? 0) > 0 || (owner?.questions.length ?? 0) > 0;
+    const hasPendingReq = receiptStore.getApprovalsForThread(ownerKey, id).length > 0 || receiptStore.getQuestionsForThread(ownerKey, id).length > 0;
     const compactBusy = this.getCompactionRecord(id).state !== "idle";
     const agyBusy = isThreadSliceActive(slice) || waiting || Boolean(slice?.thread?.passiveActiveTurnId) || compactBusy || hasPendingReq;
     if (isAgy && agyBusy) throw createLocalApiError("当前 Antigravity 会话正在执行、压缩或等待确认，暂不可分支", 409);
+    const existingPending = receiptStore.getBlockingPendingForTarget(ownerKey, buildReceiptTargetKey({ threadId: id }));
+    if (existingPending && existingPending.state !== "failed") {
+      throw createLocalApiError("此会话还有待确认的操作，请勿重复分支", 409);
+    }
     const receiptId = createIdempotencyKey(this.deps.transport);
-    const ownerKey = this.getOwnerKey(id);
-    const receiptStore = this.deps.receiptStore.getState();
     const authEpoch = receiptStore.authEpoch;
     // 按 6072e9be6 恢复（LP-0319 C2-0931）：旧位置 11-compaction-fork-scheduled.case.mjs:2036
     // 提交分支前登记持久化 pending 回执，结果未知或跨刷新后仅查原 /api/receipts/<id>，不重复派发 forkThread。
@@ -4599,10 +4605,9 @@ class ConversationControllerRuntime {
     const store = this.deps.receiptStore.getState();
     const authEpoch = store.authEpoch;
     const scopeAtStart = this.scope();
-    const ownerEntries = Object.entries(store.owners);
-    for (const [ownerKey, slice] of ownerEntries) {
-      const pending = slice?.pending;
-      if (!pending || pending.action !== "forkThread" || !pending.receiptId) continue;
+    const pendingEntries = store.listPendingEntries();
+    for (const { ownerKey, entry: pending } of pendingEntries) {
+      if (pending.action !== "forkThread" || !pending.receiptId) continue;
       const receiptId = pending.receiptId;
       const sourceThreadId = (pending.sourceThreadId ?? pending.threadId ?? "").trim();
       if (!sourceThreadId) continue;

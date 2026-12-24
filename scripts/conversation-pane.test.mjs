@@ -1254,7 +1254,7 @@ test("[LP-0289] 历史编辑提交前跨刷新持久化待确认回执与修改�
   await new Promise(r => setTimeout(r, 0));
 
   // 旧用例 5637-5641 逐条对应：持久化记录保存修改文字与 clientUserMessageId、不覆盖普通草稿、可沿用草稿恢复
-  const pendingBeforeRefresh = receiptStore1.getState().owners.main?.pending;
+  const pendingBeforeRefresh = receiptStore1.getState().getPendingForTarget("main", receiptMod.buildReceiptTargetKey({ threadId: "main" }));
   assert.equal(pendingBeforeRefresh?.draft?.text, "修改后的历史问题");
   assert.equal(pendingBeforeRefresh?.editPayload?.clientUserMessageId, "edited-client");
   assert.equal(receiptMod.isOrdinaryInputPendingRecord(pendingBeforeRefresh), true, "失败后的编辑文字可沿用草稿恢复");
@@ -1273,7 +1273,7 @@ test("[LP-0289] 历史编辑提交前跨刷新持久化待确认回执与修改�
   assert.equal(typeof receiptStore2.getState().hydratePersistedPending, "function", "receiptStore 须暴露 hydratePersistedPending");
   const hydratedCount = receiptStore2.getState().hydratePersistedPending("scope-289");
   assert.equal(hydratedCount, 1, "刷新后须从存储恢复 1 条未结案待确认回执");
-  const hydratedPending = receiptStore2.getState().owners.main?.pending;
+  const hydratedPending = receiptStore2.getState().getPendingForTarget("main", receiptMod.buildReceiptTargetKey({ threadId: "main" }));
   assert.equal(hydratedPending?.state, "unknown", "刷新后在途 sending 须转为 unknown 以便立即核对回执");
   assert.equal(hydratedPending?.draft?.text, "修改后的历史问题");
   assert.equal(hydratedPending?.editPayload?.clientUserMessageId, "edited-client");
@@ -5905,7 +5905,7 @@ test("LP-0055：[M4-10C] 4 类回执主侧严格一致：queue_completed / queue
       });
       await composer.pollPendingReceipt(ownerKey, "r-q-ok");
       const snapA = live.getState().byThreadId[codexId]?.queue;
-      const pendingClearedA = receipt.getState().owners[ownerKey]?.pending === null;
+      const pendingClearedA = receipt.getState().getPendingForTarget(ownerKey, storesMod.buildReceiptTargetKey({ threadId: codexId })) === null;
       const reloadedA = readQueueCalls >= 1;
 
       // 同样核对 approval.recoverPendingActions 路径
@@ -5921,7 +5921,7 @@ test("LP-0055：[M4-10C] 4 类回执主侧严格一致：queue_completed / queue
       await approval.recoverPendingActions();
       const snapB = live.getState().byThreadId[codexId]?.queue;
       outcome.queue_completed = {
-        pendingCleared: pendingClearedA && receipt.getState().owners[ownerKey]?.pending === null,
+        pendingCleared: pendingClearedA && receipt.getState().getPendingForTarget(ownerKey, storesMod.buildReceiptTargetKey({ threadId: codexId })) === null,
         paused: snapA?.messages?.[0]?.paused === true && snapB?.messages?.[0]?.paused === true,
         queueRev: snapB?.version?.queueRevision ?? null,
         reloadedQueue: reloadedA && readQueueCalls >= 1,
@@ -5995,7 +5995,7 @@ test("LP-0055：[M4-10C] 4 类回执主侧严格一致：queue_completed / queue
       await approval.recoverPendingActions();
       const snap = live.getState().byThreadId[codexId]?.queue;
       outcome.queue_failed = {
-        pendingCleared: receipt.getState().owners[ownerKey]?.pending === null,
+        pendingCleared: receipt.getState().getPendingForTarget(ownerKey, storesMod.buildReceiptTargetKey({ threadId: codexId })) === null,
         queueCount: composerCount === 0 && (snap?.messages.length ?? -1) === 0 ? 0 : -1,
         queueRev: snap?.version?.queueRevision ?? null,
         reloadedQueue: composerReloaded && readQueueCalls >= 1,
@@ -6065,7 +6065,7 @@ test("LP-0055：[M4-10C] 4 类回执主侧严格一致：queue_completed / queue
       const reconciled = receipt.getState().reconcileOwnerTurns(ownerKey, live.getState().byThreadId[codexId]?.turns ?? [], { threadId: codexId }).turns;
       const bodyText = reconciled.flatMap(t => t.items.map(it => it.text ?? "")).join("\n");
       outcome.send_settled = {
-        pendingCleared: receipt.getState().owners[ownerKey]?.pending === null,
+        pendingCleared: receipt.getState().getPendingForTarget(ownerKey, storesMod.buildReceiptTargetKey({ threadId: codexId })) === null,
         occurrences: bodyText.split("回执确认发送正文").length - 1,
         reloadedThread: readThreadCalls >= 1,
       };
@@ -6198,7 +6198,7 @@ test("LP-0055：[M4-10C] 4 类回执主侧严格一致：queue_completed / queue
       const reconciled = receipt.getState().reconcileOwnerTurns(ownerKey, live.getState().byThreadId[claudeId]?.turns ?? [], { threadId: claudeId }).turns;
       const bodyText = reconciled.flatMap(t => t.items.map(it => it.text ?? "")).join("\n");
       outcome.steer_404_confirmed = {
-        pendingCleared: receipt.getState().owners[ownerKey]?.pending === null,
+        pendingCleared: receipt.getState().getPendingForTarget(ownerKey, storesMod.buildReceiptTargetKey({ threadId: claudeId })) === null,
         queueIds: (queueSlice?.messages ?? []).map(m => m.id),
         queueRev: queueSlice?.version?.queueRevision ?? null,
         hasSteeredMessageInBody: confirmedTextOnSteer.includes("待引导的Claude消息") || bodyText.includes("待引导的Claude消息"),

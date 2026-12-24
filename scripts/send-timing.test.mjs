@@ -2985,7 +2985,7 @@ test("[LP-0515] composerController 发送/新建/目标全链路接入 beginSend
     assert.equal(abortOut.status, "cancelled");
     await new Promise(resolve => setTimeout(resolve, 10));
     assert.equal(reports.length, countBeforeAbort, "授权变化后 isCurrent 为 false，不得再上报诊断");
-    receiptStore.getState().clearPending("main");
+    receiptStore.getState().clearPendingForTarget("main", storesMod.buildReceiptTargetKey({ threadId: tid }));
 
     const approval = approvalMod.createApprovalController({
       sessionStore,
@@ -4537,6 +4537,7 @@ test("[LP-0548] 输入时提前启动 Claude CLI：90 秒节流续期、12 项�
       notices,
       threadLiveStore,
       sessionStore,
+      receiptStore,
       advance: ms => {
         nowMs += ms;
       },

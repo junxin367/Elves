@@ -312,7 +312,6 @@ export interface SetApprovalsAndQuestionsInput {
 
 export interface ReceiptOwnerSlice {
   readonly ownerKey: string;
-  readonly pending: PendingReceiptEntry | null;
   readonly activities: ReceiptActivityState;
   /** UI-026：直接通过 setActivity 写入面板活动态时绑定的目标键（如会话键或新建草稿键），防止跨会话/新建页回退泄漏。 */
   readonly activityTargetKey?: string | null;
@@ -322,6 +321,54 @@ export interface ReceiptOwnerSlice {
   readonly confirmedMessages: readonly ConfirmedMessageRecord[];
   readonly blockingRequestsVersion: RequestPartitionVersion | null;
   readonly retiredRequestEpochs: readonly string[];
+}
+
+/** 视图层派生投影类型：显式携带当前目标隔离解析后的 pending，与 Store 内不含单槽 .pending 的 ReceiptOwnerSlice 严格区分。 */
+export interface ReceiptTargetViewSlice extends ReceiptOwnerSlice {
+  readonly pending: PendingReceiptEntry | null;
+}
+
+/** 构造视图层当前目标隔离投影：与 Store 内不含单槽 .pending 的 ReceiptOwnerSlice 严格区分。 */
+export function buildReceiptTargetViewSlice(params: {
+  readonly ownerKey: ReceiptOwnerKey;
+  readonly rawOwner: ReceiptOwnerSlice | undefined;
+  readonly pending: PendingReceiptEntry | null;
+  readonly activities: ReceiptActivityState;
+  readonly approvals?: readonly ReceiptApprovalEntry[];
+  readonly questions?: readonly ReceiptQuestionEntry[];
+  readonly confirmedMessages?: readonly ConfirmedMessageRecord[];
+}): ReceiptTargetViewSlice | undefined {
+  const { ownerKey, rawOwner, pending, activities, approvals, questions, confirmedMessages } = params;
+  if (rawOwner) {
+    return {
+      ...rawOwner,
+      pending,
+      activities,
+      ...(approvals !== undefined ? { approvals } : {}),
+      ...(questions !== undefined ? { questions } : {}),
+      ...(confirmedMessages !== undefined ? { confirmedMessages } : {}),
+    };
+  }
+  if (pending || activities.busy || activities.sending || activities.stopping) {
+    return {
+      ownerKey,
+      pending,
+      activities,
+      deferredErrors: EMPTY_DEFERRED_ERRORS,
+      approvals: EMPTY_APPROVALS,
+      questions: EMPTY_QUESTIONS,
+      confirmedMessages: EMPTY_CONFIRMED_MESSAGES,
+      blockingRequestsVersion: null,
+      retiredRequestEpochs: EMPTY_RETIRED_REQUEST_EPOCHS,
+    };
+  }
+  return undefined;
+}
+
+export interface PendingTargetEntry {
+  readonly ownerKey: ReceiptOwnerKey;
+  readonly targetKey: string;
+  readonly entry: PendingReceiptEntry;
 }
 
 export interface ReceiptStoreOptions {
@@ -338,6 +385,7 @@ export interface ReceiptStoreState {
   // 按 6072e9be6 恢复（LP-0258）：旧位置 assets/harness/features/conversation/receipt-context.js:45-216
   // 主面板按当前会话/新建目标隔离并发写活动与待确认回执，防止跨会话切页串显发送态或互相覆盖。
   readonly targetActivities: Readonly<Record<string, readonly ReceiptActivityToken[]>>;
+  readonly manualTargetActivities: Readonly<Record<string, ReceiptActivityState>>;
   readonly pendingsByTarget: Readonly<Record<string, PendingReceiptEntry>>;
   // 按 6072e9be6 恢复（LP-0227 / LP-0234）：按 threadId 追踪提前结案的 completedIds 与单调代次 generation（随授权变更重置）。
   readonly threadRequestTrackers: Readonly<Record<string, ThreadRequestTracker>>;
@@ -351,13 +399,20 @@ export interface ReceiptStoreState {
     authEpoch?: number,
   ) => boolean;
   readonly clearPending: (ownerKey: ReceiptOwnerKey, clientMessageId?: string) => boolean;
+  readonly clearPendingForTarget: (ownerKey: ReceiptOwnerKey, targetKey: string) => boolean;
+  readonly listPendingEntries: (ownerKey?: ReceiptOwnerKey) => readonly PendingTargetEntry[];
   readonly setActivity: (ownerKey: ReceiptOwnerKey, patch: Partial<ReceiptActivityState>, authEpoch?: number, targetKey?: string | null) => boolean;
   readonly clearActivity: (ownerKey: ReceiptOwnerKey) => boolean;
   readonly beginTargetActivity: (ownerKey: ReceiptOwnerKey, targetKey: string, kind?: "send" | "write" | "stop", authEpoch?: number) => () => void;
   readonly setTargetActivityPhase: (ownerKey: ReceiptOwnerKey, targetKey: string, phase: "sending" | "syncing", authEpoch?: number) => boolean;
   readonly getActivityForTarget: (ownerKey: ReceiptOwnerKey, targetKey: string) => ReceiptActivityState;
   readonly getPendingForTarget: (ownerKey: ReceiptOwnerKey, targetKey: string) => PendingReceiptEntry | null;
+  readonly getBlockingPendingForTarget: (ownerKey: ReceiptOwnerKey, targetKey: string) => PendingReceiptEntry | null;
   readonly findPendingByReceiptId: (ownerKey: ReceiptOwnerKey, receiptId: string) => PendingReceiptEntry | null;
+  readonly getApprovalsForThread: (ownerKey: ReceiptOwnerKey, threadId: string) => readonly ReceiptApprovalEntry[];
+  readonly getQuestionsForThread: (ownerKey: ReceiptOwnerKey, threadId: string) => readonly ReceiptQuestionEntry[];
+  readonly getConfirmedMessagesForThread: (ownerKey: ReceiptOwnerKey, threadId: string) => readonly ConfirmedMessageRecord[];
+  readonly clearConfirmedMessagesForThread: (ownerKey: ReceiptOwnerKey, threadId: string) => number;
   readonly pushDeferredError: (ownerKey: ReceiptOwnerKey, entry: DeferredErrorInput) => boolean;
   readonly dismissDeferredError: (ownerKey: ReceiptOwnerKey, turnId: string) => boolean;
   readonly consumeDeferredErrors: (ownerKey: ReceiptOwnerKey) => readonly DeferredErrorEntry[];
@@ -399,8 +454,12 @@ export interface ReceiptStoreState {
     incomingTurns: readonly ThreadTurnRecord[],
     options?: ReconcileConfirmedMessagesOptions,
   ) => ReconcileConfirmedMessagesResult;
-  readonly resolveSendDisposition: (ownerKey: ReceiptOwnerKey, input: SendDispositionInput) => SendDisposition;
+  readonly resolveSendDisposition: (
+    ownerKey: ReceiptOwnerKey,
+    input: SendDispositionInput & { readonly targetKey?: string | null; readonly threadId?: string | null },
+  ) => SendDisposition;
   readonly removeOwner: (ownerKey: ReceiptOwnerKey) => boolean;
+  readonly purgeThreadState: (threadId: string) => boolean;
   readonly resetForAuthChange: (nextAuthEpoch?: number) => number;
 }
 
@@ -421,7 +480,6 @@ const EMPTY_RETIRED_REQUEST_EPOCHS: readonly string[] = Object.freeze([]);
 
 export const EMPTY_RECEIPT_OWNER_SLICE: ReceiptOwnerSlice = Object.freeze({
   ownerKey: "",
-  pending: null,
   activities: IDLE_RECEIPT_ACTIVITY,
   deferredErrors: EMPTY_DEFERRED_ERRORS,
   approvals: EMPTY_APPROVALS,
@@ -456,7 +514,35 @@ export function buildReceiptTargetKey(target: ReceiptTargetIdentity | null | und
   return "";
 }
 
-function pendingEntryTargetKey(entry: Pick<PendingReceiptEntry, "threadId" | "action" | "backend" | "instanceId" | "projectId"> | null | undefined): string {
+function sideOwnerThreadId(ownerKey: string): string {
+  return ownerKey.startsWith("side:") ? ownerKey.slice("side:".length).trim() : "";
+}
+
+function extractThreadIdFromTargetKey(targetKey: string): string {
+  if (!targetKey.startsWith("[")) return "";
+  try {
+    const parsed: unknown = JSON.parse(targetKey);
+    if (Array.isArray(parsed) && parsed[0] === "thread" && typeof parsed[1] === "string") {
+      return parsed[1].trim();
+    }
+  } catch {
+    return "";
+  }
+  return "";
+}
+
+function resolveTargetKeyForOwner(ownerKey: string, rawTargetKey?: string | null): string {
+  const explicit = typeof rawTargetKey === "string" ? rawTargetKey.trim() : "";
+  if (explicit) return explicit;
+  // 仅 side:<threadId> 允许由 ownerKey 推导默认线程目标；主面板 "main" 严禁跨目标回退或猜测。
+  const sideTid = sideOwnerThreadId(ownerKey);
+  return sideTid ? buildReceiptTargetKey({ threadId: sideTid }) : "";
+}
+
+function pendingEntryTargetKey(
+  entry: Pick<PendingReceiptEntry, "threadId" | "action" | "backend" | "instanceId" | "projectId"> | null | undefined,
+  ownerKey?: string,
+): string {
   if (!entry) return "";
   const tid = typeof entry.threadId === "string" ? entry.threadId.trim() : "";
   if (tid) return buildReceiptTargetKey({ threadId: tid });
@@ -468,11 +554,28 @@ function pendingEntryTargetKey(entry: Pick<PendingReceiptEntry, "threadId" | "ac
       projectId: entry.projectId ?? "",
     });
   }
-  return "";
+  const sideTid = ownerKey ? sideOwnerThreadId(ownerKey) : "";
+  return sideTid ? buildReceiptTargetKey({ threadId: sideTid }) : "";
 }
 
 function makeTargetBucketKey(ownerKey: string, targetKey: string): string {
   return `${ownerKey}::${targetKey}`;
+}
+
+function parseTargetBucketKey(bucketKey: string): { readonly ownerKey: string; readonly targetKey: string } | null {
+  const sep = bucketKey.indexOf("::");
+  if (sep <= 0) return null;
+  const ownerKey = normalizeReceiptOwnerKey(bucketKey.slice(0, sep));
+  const targetKey = bucketKey.slice(sep + 2).trim();
+  return ownerKey && targetKey ? { ownerKey, targetKey } : null;
+}
+
+function matchesEntryThread(entryThreadId: string | null | undefined, ownerKey: string, targetThreadId: string, allowUnscopedOnMain: boolean): boolean {
+  const et = typeof entryThreadId === "string" ? entryThreadId.trim() : "";
+  if (et) return et === targetThreadId;
+  const sideTid = sideOwnerThreadId(ownerKey);
+  if (sideTid) return sideTid === targetThreadId;
+  return allowUnscopedOnMain && ownerKey === MAIN_RECEIPT_OWNER_KEY;
 }
 
 const STABLE_ACTIVITY_STATE_CACHE: Readonly<Record<string, ReceiptActivityState>> = Object.freeze({
@@ -1020,7 +1123,6 @@ export function reconcileConfirmedMessages(
 function createInitialOwnerSlice(ownerKey: string): ReceiptOwnerSlice {
   return {
     ownerKey,
-    pending: null,
     activities: IDLE_RECEIPT_ACTIVITY,
     activityTargetKey: null,
     deferredErrors: EMPTY_DEFERRED_ERRORS,
@@ -1154,7 +1256,7 @@ function readLegacyPendingArray(storage: PendingReceiptStorageLike | null, scope
     const clientMessageId = typeof payload?.clientUserMessageId === "string" && payload.clientUserMessageId.trim() ? payload.clientUserMessageId.trim() : id;
     const rawState = typeof rec.receiptState === "string" ? rec.receiptState : typeof rec.state === "string" ? rec.state : "unknown";
     const state: PendingReceiptState = rawState === "queued" || rawState === "failed" || rawState === "sending" ? rawState : "unknown";
-    out[ownerKey] = Object.freeze({
+    const entry: PendingReceiptEntry = Object.freeze({
       clientMessageId,
       createdAt: typeof rec.time === "number" && Number.isFinite(rec.time) ? rec.time : Date.now(),
       state,
@@ -1179,11 +1281,14 @@ function readLegacyPendingArray(storage: PendingReceiptStorageLike | null, scope
       backend: typeof payload?.backend === "string" ? payload.backend : null,
       scope: recScope ?? scope,
     });
+    const targetKey = pendingEntryTargetKey(entry, ownerKey);
+    if (!targetKey) continue;
+    out[makeTargetBucketKey(ownerKey, targetKey)] = entry;
   }
   return out;
 }
 
-// 按 6072e9be6 恢复（LP-0060）：合并 v1 与旧版 elves-pending 时按 receiptId/clientMessageId 去重，禁止把同一回执水合为双份 owner。
+// 按 6072e9be6 恢复（LP-0060）：合并 v1 与旧版 elves-pending 时按 receiptId/clientMessageId 与目标桶键去重，禁止把同一回执水合为双份。
 function mergeHydratedPendingEntries(
   v1Entries: Record<string, PendingReceiptEntry>,
   legacyEntries: Record<string, PendingReceiptEntry>,
@@ -1194,12 +1299,12 @@ function mergeHydratedPendingEntries(
     if (entry.clientMessageId) seenIds.add(entry.clientMessageId);
   }
   const merged: Record<string, PendingReceiptEntry> = { ...v1Entries };
-  for (const [ownerKey, entry] of Object.entries(legacyEntries)) {
-    if (Object.hasOwn(merged, ownerKey)) continue;
+  for (const [bucketKey, entry] of Object.entries(legacyEntries)) {
+    if (Object.hasOwn(merged, bucketKey)) continue;
     if ((entry.receiptId && seenIds.has(entry.receiptId)) || (entry.clientMessageId && seenIds.has(entry.clientMessageId))) {
       continue;
     }
-    merged[ownerKey] = entry;
+    merged[bucketKey] = entry;
     if (entry.receiptId) seenIds.add(entry.receiptId);
     if (entry.clientMessageId) seenIds.add(entry.clientMessageId);
   }
@@ -1379,6 +1484,46 @@ export function isReceiptSending(entry: PendingReceiptEntry | null | undefined, 
   return entry.state === "sending";
 }
 
+function normalizePersistedPendingEntry(value: unknown, scope: string): PendingReceiptEntry | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const rec = value as Partial<PendingReceiptEntry>;
+  const clientMessageId = typeof rec.clientMessageId === "string" ? rec.clientMessageId.trim() : "";
+  if (!clientMessageId) return null;
+  const state: PendingReceiptState =
+    rec.state === "queued" || rec.state === "unknown" || rec.state === "sending" || rec.state === "failed" ? rec.state : "unknown";
+  return Object.freeze({
+    clientMessageId,
+    createdAt: typeof rec.createdAt === "number" && Number.isFinite(rec.createdAt) ? rec.createdAt : Date.now(),
+    state,
+    abandonableAfterMs: typeof rec.abandonableAfterMs === "number" && Number.isFinite(rec.abandonableAfterMs) ? rec.abandonableAfterMs : null,
+    error: typeof rec.error === "string" ? rec.error : null,
+    receiptId: typeof rec.receiptId === "string" ? rec.receiptId : null,
+    threadId: typeof rec.threadId === "string" ? rec.threadId : null,
+    action: typeof rec.action === "string" ? rec.action : undefined,
+    receiptMissing: rec.receiptMissing === true ? true : undefined,
+    invalid: rec.invalid === true ? true : undefined,
+    recoveryUnavailable: rec.recoveryUnavailable === true ? true : undefined,
+    agySending: rec.agySending === true ? true : undefined,
+    draft: rec.draft && typeof rec.draft === "object" ? rec.draft : null,
+    editPayload: rec.editPayload && typeof rec.editPayload === "object" ? rec.editPayload : null,
+    projectId: typeof rec.projectId === "string" ? rec.projectId : null,
+    instanceId: typeof rec.instanceId === "string" ? rec.instanceId : null,
+    sourceThreadId: typeof rec.sourceThreadId === "string" ? rec.sourceThreadId : null,
+    turnId: typeof rec.turnId === "string" ? rec.turnId : null,
+    recoveryRef: typeof rec.recoveryRef === "string" ? rec.recoveryRef : null,
+    deviceId: typeof rec.deviceId === "string" ? rec.deviceId : null,
+    selectionToken: typeof rec.selectionToken === "string" ? rec.selectionToken : null,
+    operationScope: typeof rec.operationScope === "string" ? rec.operationScope : null,
+    messageId: typeof rec.messageId === "string" ? rec.messageId : null,
+    editId: typeof rec.editId === "string" ? rec.editId : null,
+    returnDraft: rec.returnDraft === true ? true : undefined,
+    goalMode: rec.goalMode === true ? true : undefined,
+    backend: typeof rec.backend === "string" ? rec.backend : null,
+    preSendDraftBaseline: normalizePersistedDraftBaselineMeta(rec.preSendDraftBaseline),
+    scope: typeof rec.scope === "string" ? rec.scope : scope,
+  });
+}
+
 function readPersistedPendingMap(storage: PendingReceiptStorageLike | null, scope: string): Record<string, PendingReceiptEntry> {
   if (!storage) return {};
   const raw = storage.getItem(pendingStorageKey(scope));
@@ -1386,56 +1531,31 @@ function readPersistedPendingMap(storage: PendingReceiptStorageLike | null, scop
   const parsed: unknown = JSON.parse(raw);
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
   const out: Record<string, PendingReceiptEntry> = {};
-  for (const [ownerKey, value] of Object.entries(parsed as Record<string, unknown>)) {
-    const normalizedOwner = normalizeReceiptOwnerKey(ownerKey);
-    if (!normalizedOwner || !value || typeof value !== "object" || Array.isArray(value)) continue;
-    const rec = value as Partial<PendingReceiptEntry>;
-    const clientMessageId = typeof rec.clientMessageId === "string" ? rec.clientMessageId.trim() : "";
-    if (!clientMessageId) continue;
-    const state: PendingReceiptState =
-      rec.state === "queued" || rec.state === "unknown" || rec.state === "sending" || rec.state === "failed" ? rec.state : "unknown";
-    out[normalizedOwner] = Object.freeze({
-      clientMessageId,
-      createdAt: typeof rec.createdAt === "number" && Number.isFinite(rec.createdAt) ? rec.createdAt : Date.now(),
-      state,
-      abandonableAfterMs: typeof rec.abandonableAfterMs === "number" && Number.isFinite(rec.abandonableAfterMs) ? rec.abandonableAfterMs : null,
-      error: typeof rec.error === "string" ? rec.error : null,
-      receiptId: typeof rec.receiptId === "string" ? rec.receiptId : null,
-      threadId: typeof rec.threadId === "string" ? rec.threadId : null,
-      action: typeof rec.action === "string" ? rec.action : undefined,
-      receiptMissing: rec.receiptMissing === true ? true : undefined,
-      invalid: rec.invalid === true ? true : undefined,
-      recoveryUnavailable: rec.recoveryUnavailable === true ? true : undefined,
-      agySending: rec.agySending === true ? true : undefined,
-      draft: rec.draft && typeof rec.draft === "object" ? rec.draft : null,
-      editPayload: rec.editPayload && typeof rec.editPayload === "object" ? rec.editPayload : null,
-      projectId: typeof rec.projectId === "string" ? rec.projectId : null,
-      instanceId: typeof rec.instanceId === "string" ? rec.instanceId : null,
-      sourceThreadId: typeof rec.sourceThreadId === "string" ? rec.sourceThreadId : null,
-      turnId: typeof rec.turnId === "string" ? rec.turnId : null,
-      recoveryRef: typeof rec.recoveryRef === "string" ? rec.recoveryRef : null,
-      deviceId: typeof rec.deviceId === "string" ? rec.deviceId : null,
-      selectionToken: typeof rec.selectionToken === "string" ? rec.selectionToken : null,
-      operationScope: typeof rec.operationScope === "string" ? rec.operationScope : null,
-      messageId: typeof rec.messageId === "string" ? rec.messageId : null,
-      editId: typeof rec.editId === "string" ? rec.editId : null,
-      returnDraft: rec.returnDraft === true ? true : undefined,
-      goalMode: rec.goalMode === true ? true : undefined,
-      backend: typeof rec.backend === "string" ? rec.backend : null,
-      preSendDraftBaseline: normalizePersistedDraftBaselineMeta(rec.preSendDraftBaseline),
-      scope: typeof rec.scope === "string" ? rec.scope : scope,
-    });
+  for (const [rawKey, value] of Object.entries(parsed as Record<string, unknown>)) {
+    const entry = normalizePersistedPendingEntry(value, scope);
+    if (!entry) continue;
+    // 兼容新版 `${ownerKey}::${targetKey}` 多目标桶字典与旧版 `{ main, "side:xxx" }` 单槽对象。
+    const parsedBucket = parseTargetBucketKey(rawKey);
+    const ownerKey = parsedBucket ? parsedBucket.ownerKey : normalizeReceiptOwnerKey(rawKey);
+    if (!ownerKey) continue;
+    const targetKey = pendingEntryTargetKey(entry, ownerKey) || parsedBucket?.targetKey || "";
+    if (!targetKey) continue;
+    out[makeTargetBucketKey(ownerKey, targetKey)] = entry;
   }
   return out;
 }
 
-function writePersistedPendingMap(storage: PendingReceiptStorageLike | null, scope: string, owners: Readonly<Record<string, ReceiptOwnerSlice>>): void {
+function writePersistedPendingMap(
+  storage: PendingReceiptStorageLike | null,
+  scope: string,
+  pendingsByTarget: Readonly<Record<string, PendingReceiptEntry>>,
+): void {
   if (!storage) return;
   const map: Record<string, PendingReceiptEntry> = {};
   let count = 0;
-  for (const [ownerKey, slice] of Object.entries(owners)) {
-    if (!slice?.pending) continue;
-    map[ownerKey] = slice.pending;
+  for (const [bucketKey, entry] of Object.entries(pendingsByTarget)) {
+    if (!entry || !parseTargetBucketKey(bucketKey)) continue;
+    map[bucketKey] = entry;
     count += 1;
   }
   const key = pendingStorageKey(scope);
@@ -1476,7 +1596,7 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
 
     const persistCurrentPending = (scopeOverride?: string | null): void => {
       const targetScope = scopeOverride ? normalizePersistenceScope(scopeOverride) : get().persistenceScope;
-      writePersistedPendingMap(getStorage(), targetScope, get().owners);
+      writePersistedPendingMap(getStorage(), targetScope, get().pendingsByTarget);
     };
 
     const requestListsSignature = (approvals: readonly ReceiptApprovalEntry[], questions: readonly ReceiptQuestionEntry[]): string =>
@@ -1537,6 +1657,7 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
       ownerKey: string,
       targetMap: Readonly<Record<string, readonly ReceiptActivityToken[]>>,
       prevActiveTurnId: string | null,
+      manualMap: Readonly<Record<string, ReceiptActivityState>> = get().manualTargetActivities,
     ): ReceiptActivityState => {
       const prefix = `${ownerKey}::`;
       const allTokens: ReceiptActivityToken[] = [];
@@ -1544,16 +1665,27 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
         if (!bucketKey.startsWith(prefix) || tokens.length === 0) continue;
         allTokens.push(...tokens);
       }
-      const { busy, stopping, sending, sendingPhase } = reduceActivityTokens(allTokens);
-      return stableActivityState(busy, stopping, sending, prevActiveTurnId, sendingPhase);
+      const reduced = reduceActivityTokens(allTokens);
+      let { busy, stopping, sending } = reduced;
+      let manualTurnId: string | null = null;
+      for (const [bucketKey, act] of Object.entries(manualMap)) {
+        if (!bucketKey.startsWith(prefix) || !act) continue;
+        if (act.busy) busy = true;
+        if (act.stopping) stopping = true;
+        if (act.sending) sending = true;
+        if (act.activeTurnId) manualTurnId = act.activeTurnId;
+      }
+      return stableActivityState(busy, stopping, sending, manualTurnId ?? prevActiveTurnId, reduced.sendingPhase);
     };
 
-    const pickRemainingPendingForOwner = (ownerKey: string, pendingMap: Readonly<Record<string, PendingReceiptEntry>>): PendingReceiptEntry | null => {
-      const prefix = `${ownerKey}::`;
-      for (const [bucketKey, entry] of Object.entries(pendingMap)) {
-        if (bucketKey.startsWith(prefix)) return entry;
+    const finalizeClearedPending = (clearedEntries: readonly PendingReceiptEntry[], nextTargetPendings: Record<string, PendingReceiptEntry>): void => {
+      const clearedScope = clearedEntries.find(entry => entry.scope)?.scope;
+      set({ pendingsByTarget: nextTargetPendings });
+      persistCurrentPending(clearedScope);
+      if (clearedScope && clearedScope !== get().persistenceScope) {
+        persistCurrentPending(get().persistenceScope);
       }
-      return null;
+      removeSettledPendingFromLegacyAndRegistry(getStorage(), clearedScope ?? get().persistenceScope, clearedEntries, options.storage === undefined);
     };
 
     return {
@@ -1561,6 +1693,7 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
       persistenceScope: initialScope,
       owners: {},
       targetActivities: {},
+      manualTargetActivities: {},
       pendingsByTarget: {},
       threadRequestTrackers: {},
 
@@ -1601,14 +1734,12 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
             }
           }
         }
-        const currentOwners = get().owners;
         const currentTargetPendings = get().pendingsByTarget;
-        let nextOwners: Record<string, ReceiptOwnerSlice> | null = null;
         let nextTargetPendings: Record<string, PendingReceiptEntry> | null = null;
         let hydratedCount = 0;
-        for (const [ownerKey, entry] of Object.entries(entries)) {
-          const existing = (nextOwners ?? currentOwners)[ownerKey];
-          if (existing?.pending && existing.pending.clientMessageId === entry.clientMessageId) continue;
+        for (const [bucketKey, entry] of Object.entries(entries)) {
+          const existing = (nextTargetPendings ?? currentTargetPendings)[bucketKey];
+          if (existing && existing.clientMessageId === entry.clientMessageId) continue;
           const recoveredEntry: PendingReceiptEntry = Object.freeze({
             ...entry,
             state: entry.state === "sending" ? "unknown" : entry.state,
@@ -1616,22 +1747,13 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
             agySending: false,
             scope: targetScope,
           });
-          const base = existing ?? createInitialOwnerSlice(ownerKey);
-          if (!nextOwners) nextOwners = { ...currentOwners };
-          nextOwners[ownerKey] = { ...base, pending: recoveredEntry };
-          const targetKey = pendingEntryTargetKey(recoveredEntry);
-          if (targetKey) {
-            if (!nextTargetPendings) nextTargetPendings = { ...currentTargetPendings };
-            nextTargetPendings[makeTargetBucketKey(ownerKey, targetKey)] = recoveredEntry;
-          }
+          if (!nextTargetPendings) nextTargetPendings = { ...currentTargetPendings };
+          nextTargetPendings[bucketKey] = recoveredEntry;
           hydratedCount += 1;
         }
-        if (hydratedCount > 0 && nextOwners) {
-          set({
-            owners: nextOwners,
-            ...(nextTargetPendings ? { pendingsByTarget: nextTargetPendings } : {}),
-          });
-          writePersistedPendingMap(storage, targetScope, nextOwners);
+        if (hydratedCount > 0 && nextTargetPendings) {
+          set({ pendingsByTarget: nextTargetPendings });
+          writePersistedPendingMap(storage, targetScope, nextTargetPendings);
         }
         return hydratedCount;
       },
@@ -1641,29 +1763,10 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
         if (!ownerKey) return false;
         if (input && isStaleAuthEpoch(input.authEpoch)) return false;
 
-        const existing = get().owners[ownerKey];
         if (!input) {
-          if (!existing || existing.pending === null) return false;
-          const clearedEntry = existing.pending;
-          const prevTargetKey = pendingEntryTargetKey(clearedEntry);
-          const currentTargetPendings = get().pendingsByTarget;
-          const bucketKey = prevTargetKey ? makeTargetBucketKey(ownerKey, prevTargetKey) : "";
-          const nextTargetPendings = bucketKey && Object.hasOwn(currentTargetPendings, bucketKey) ? { ...currentTargetPendings } : null;
-          if (nextTargetPendings && bucketKey) delete nextTargetPendings[bucketKey];
-          const fallbackPending = nextTargetPendings ? pickRemainingPendingForOwner(ownerKey, nextTargetPendings) : null;
-          set({
-            owners: {
-              ...get().owners,
-              [ownerKey]: { ...existing, pending: fallbackPending },
-            },
-            ...(nextTargetPendings ? { pendingsByTarget: nextTargetPendings } : {}),
-          });
-          persistCurrentPending(clearedEntry.scope);
-          if (clearedEntry.scope && clearedEntry.scope !== get().persistenceScope) {
-            persistCurrentPending(get().persistenceScope);
-          }
-          removeSettledPendingFromLegacyAndRegistry(getStorage(), clearedEntry.scope ?? get().persistenceScope, [clearedEntry], options.storage === undefined);
-          return true;
+          // 主面板 "main" 严禁无目标/无 ID 盲清全部会话；仅 side:<threadId> 允许推导自身线程目标清除。
+          const targetKey = resolveTargetKeyForOwner(ownerKey);
+          return targetKey ? get().clearPendingForTarget(ownerKey, targetKey) : false;
         }
 
         const clientMessageId = typeof input.clientMessageId === "string" ? input.clientMessageId.trim() : "";
@@ -1673,7 +1776,6 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
         if (input.scope && entryScope !== get().persistenceScope) {
           set({ persistenceScope: entryScope });
         }
-        const base = existing ?? createInitialOwnerSlice(ownerKey);
         const nextEntry: PendingReceiptEntry = Object.freeze({
           clientMessageId,
           createdAt: typeof input.createdAt === "number" && Number.isFinite(input.createdAt) ? input.createdAt : now(),
@@ -1706,19 +1808,16 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
           scope: entryScope,
         });
 
-        const nextTargetKey = pendingEntryTargetKey(nextEntry);
-        const bucketKey = nextTargetKey ? makeTargetBucketKey(ownerKey, nextTargetKey) : "";
-        const existingTargetEntry = bucketKey ? get().pendingsByTarget[bucketKey] : undefined;
-        if (existing && pendingEntriesEqual(existing.pending, nextEntry) && (!bucketKey || pendingEntriesEqual(existingTargetEntry ?? null, nextEntry))) {
+        const nextTargetKey = pendingEntryTargetKey(nextEntry, ownerKey);
+        // 无有效目标归属键（例如主面板 "main" 下既无 threadId 又非 create）直接拒绝写入，防跨会话单槽回退。
+        if (!nextTargetKey) return false;
+        const bucketKey = makeTargetBucketKey(ownerKey, nextTargetKey);
+        const existingTargetEntry = get().pendingsByTarget[bucketKey];
+        if (pendingEntriesEqual(existingTargetEntry ?? null, nextEntry)) {
           return false;
         }
-        const nextTargetPendings = bucketKey ? { ...get().pendingsByTarget, [bucketKey]: nextEntry } : get().pendingsByTarget;
         set({
-          owners: {
-            ...get().owners,
-            [ownerKey]: { ...base, pending: nextEntry },
-          },
-          pendingsByTarget: nextTargetPendings,
+          pendingsByTarget: { ...get().pendingsByTarget, [bucketKey]: nextEntry },
         });
         persistCurrentPending(entryScope);
         return true;
@@ -1727,21 +1826,18 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
       updatePendingState: (rawOwnerKey, clientMessageId, patch, authEpoch) => {
         const ownerKey = normalizeReceiptOwnerKey(rawOwnerKey);
         if (!ownerKey || !clientMessageId || isStaleAuthEpoch(authEpoch)) return false;
-        const existing = get().owners[ownerKey];
         const currentTargetPendings = get().pendingsByTarget;
         const prefix = `${ownerKey}::`;
         let matchedBucketKey = "";
-        let matchedTargetEntry: PendingReceiptEntry | null = null;
+        let sourceEntry: PendingReceiptEntry | null = null;
         for (const [bucketKey, entry] of Object.entries(currentTargetPendings)) {
           if (bucketKey.startsWith(prefix) && entry.clientMessageId === clientMessageId) {
             matchedBucketKey = bucketKey;
-            matchedTargetEntry = entry;
+            sourceEntry = entry;
             break;
           }
         }
-        const ownerMatches = Boolean(existing?.pending && existing.pending.clientMessageId === clientMessageId);
-        const sourceEntry = ownerMatches ? existing!.pending! : matchedTargetEntry;
-        if (!sourceEntry) return false;
+        if (!sourceEntry || !matchedBucketKey) return false;
         // 按 6072e9be6 恢复（LP-0037 C2-0603）：旧位置 features/conversation/pending.js:440 & 06-sidebar:6031
         // 发送已明确进入 failed 态后，草稿恢复出错不得再次把回执改回 unknown 或 sending。
         if (sourceEntry.state === "failed" && patch.state !== undefined && patch.state !== "failed") {
@@ -1754,11 +1850,12 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
           clientMessageId: sourceEntry.clientMessageId,
         });
         if (pendingEntriesEqual(sourceEntry, nextEntry)) return false;
-        const nextTargetPendings = matchedBucketKey ? { ...currentTargetPendings, [matchedBucketKey]: nextEntry } : currentTargetPendings;
-        set({
-          ...(ownerMatches && existing ? { owners: { ...get().owners, [ownerKey]: { ...existing, pending: nextEntry } } } : {}),
-          pendingsByTarget: nextTargetPendings,
-        });
+        const nextTargetKey = pendingEntryTargetKey(nextEntry, ownerKey);
+        const nextBucketKey = nextTargetKey ? makeTargetBucketKey(ownerKey, nextTargetKey) : matchedBucketKey;
+        const nextTargetPendings: Record<string, PendingReceiptEntry> = { ...currentTargetPendings };
+        if (nextBucketKey !== matchedBucketKey) delete nextTargetPendings[matchedBucketKey];
+        nextTargetPendings[nextBucketKey] = nextEntry;
+        set({ pendingsByTarget: nextTargetPendings });
         persistCurrentPending(nextEntry.scope);
         return true;
       },
@@ -1766,74 +1863,112 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
       clearPending: (rawOwnerKey, clientMessageId) => {
         const ownerKey = normalizeReceiptOwnerKey(rawOwnerKey);
         if (!ownerKey) return false;
-        const currentOwners = get().owners;
-        const existing = currentOwners[ownerKey];
+        if (clientMessageId === undefined) {
+          // 主面板 "main" 未指定回执 ID 时严禁盲清所有会话；仅 side:<threadId> 允许按自身线程目标清理。
+          const targetKey = resolveTargetKeyForOwner(ownerKey);
+          return targetKey ? get().clearPendingForTarget(ownerKey, targetKey) : false;
+        }
+        const normalizedId = clientMessageId.trim();
+        if (!normalizedId) return false;
         const currentTargetPendings = get().pendingsByTarget;
         const prefix = `${ownerKey}::`;
-        let removedTarget = false;
-        let clearedScope: string | null | undefined = existing?.pending?.scope;
         const clearedEntries: PendingReceiptEntry[] = [];
-        const matchesId = (entry: PendingReceiptEntry): boolean =>
-          clientMessageId === undefined || entry.clientMessageId === clientMessageId || entry.receiptId === clientMessageId;
         const nextTargetPendings: Record<string, PendingReceiptEntry> = { ...currentTargetPendings };
         for (const [bucketKey, entry] of Object.entries(currentTargetPendings)) {
           if (!bucketKey.startsWith(prefix)) continue;
-          if (matchesId(entry)) {
+          if (entry.clientMessageId === normalizedId || entry.receiptId === normalizedId) {
             delete nextTargetPendings[bucketKey];
-            removedTarget = true;
             clearedEntries.push(entry);
-            if (!clearedScope) clearedScope = entry.scope;
           }
         }
-        const ownerMatches = Boolean(existing?.pending && matchesId(existing.pending));
-        if (ownerMatches && existing?.pending) {
-          clearedEntries.push(existing.pending);
-        }
-        if (!ownerMatches && !removedTarget) {
-          return false;
-        }
+        if (clearedEntries.length === 0) return false;
         const clearedIds = new Set<string>();
         for (const entry of clearedEntries) {
           if (entry.clientMessageId) clearedIds.add(entry.clientMessageId);
           if (entry.receiptId) clearedIds.add(entry.receiptId);
         }
-        const nextOwners: Record<string, ReceiptOwnerSlice> = { ...currentOwners };
-        if (existing && ownerMatches) {
-          nextOwners[ownerKey] = { ...existing, pending: pickRemainingPendingForOwner(ownerKey, nextTargetPendings) };
-        }
-        if (clientMessageId !== undefined && clearedIds.size > 0) {
+        if (clearedIds.size > 0) {
           for (const [bucketKey, entry] of Object.entries(nextTargetPendings)) {
             if (clearedIds.has(entry.clientMessageId) || (entry.receiptId && clearedIds.has(entry.receiptId))) {
               delete nextTargetPendings[bucketKey];
-              removedTarget = true;
-            }
-          }
-          for (const [otherKey, slice] of Object.entries(nextOwners)) {
-            if (otherKey === ownerKey || !slice?.pending) continue;
-            if (clearedIds.has(slice.pending.clientMessageId) || (slice.pending.receiptId && clearedIds.has(slice.pending.receiptId))) {
-              nextOwners[otherKey] = { ...slice, pending: pickRemainingPendingForOwner(otherKey, nextTargetPendings) };
             }
           }
         }
-        set({
-          owners: nextOwners,
-          pendingsByTarget: removedTarget ? nextTargetPendings : currentTargetPendings,
-        });
-        persistCurrentPending(clearedScope);
-        if (clearedScope && clearedScope !== get().persistenceScope) {
-          persistCurrentPending(get().persistenceScope);
-        }
-        removeSettledPendingFromLegacyAndRegistry(getStorage(), clearedScope ?? get().persistenceScope, clearedEntries, options.storage === undefined);
+        finalizeClearedPending(clearedEntries, nextTargetPendings);
         return true;
+      },
+
+      clearPendingForTarget: (rawOwnerKey, rawTargetKey) => {
+        const ownerKey = normalizeReceiptOwnerKey(rawOwnerKey);
+        const targetKey = resolveTargetKeyForOwner(ownerKey, rawTargetKey);
+        if (!ownerKey || !targetKey) return false;
+        const bucketKey = makeTargetBucketKey(ownerKey, targetKey);
+        const currentTargetPendings = get().pendingsByTarget;
+        const entry = currentTargetPendings[bucketKey];
+        if (!entry) return false;
+        const nextTargetPendings: Record<string, PendingReceiptEntry> = { ...currentTargetPendings };
+        delete nextTargetPendings[bucketKey];
+        finalizeClearedPending([entry], nextTargetPendings);
+        return true;
+      },
+
+      listPendingEntries: rawOwnerKey => {
+        const filterOwner = rawOwnerKey !== undefined ? normalizeReceiptOwnerKey(rawOwnerKey) : null;
+        if (rawOwnerKey !== undefined && !filterOwner) return [];
+        const entries: PendingTargetEntry[] = [];
+        for (const [bucketKey, entry] of Object.entries(get().pendingsByTarget)) {
+          const parsed = parseTargetBucketKey(bucketKey);
+          if (!parsed) continue;
+          if (filterOwner && parsed.ownerKey !== filterOwner) continue;
+          entries.push({ ownerKey: parsed.ownerKey as ReceiptOwnerKey, targetKey: parsed.targetKey, entry });
+        }
+        return entries;
       },
 
       setActivity: (rawOwnerKey, patch, authEpoch, rawTargetKey) => {
         const ownerKey = normalizeReceiptOwnerKey(rawOwnerKey);
         if (!ownerKey || !patch || isStaleAuthEpoch(authEpoch)) return false;
 
-        const explicitTarget = typeof rawTargetKey === "string" ? rawTargetKey.trim() || null : rawTargetKey === null ? null : undefined;
+        const explicitTarget =
+          typeof rawTargetKey === "string" ? rawTargetKey.trim() || null : rawTargetKey === null ? null : resolveTargetKeyForOwner(ownerKey) || undefined;
         const existing = get().owners[ownerKey];
         const base = existing ?? createInitialOwnerSlice(ownerKey);
+        if (explicitTarget) {
+          const bucketKey = makeTargetBucketKey(ownerKey, explicitTarget);
+          const currentManual = get().manualTargetActivities;
+          const cur = currentManual[bucketKey] ?? IDLE_RECEIPT_ACTIVITY;
+          const nextBusy = typeof patch.busy === "boolean" ? patch.busy : cur.busy;
+          const nextStopping = typeof patch.stopping === "boolean" ? patch.stopping : cur.stopping;
+          const nextSending = typeof patch.sending === "boolean" ? patch.sending : cur.sending;
+          const nextActiveTurnId = patch.activeTurnId !== undefined ? (patch.activeTurnId ? patch.activeTurnId.trim() || null : null) : cur.activeTurnId;
+          const nextManual: ReceiptActivityState = stableActivityState(nextBusy, nextStopping, nextSending, nextActiveTurnId);
+          const hasAnyActiveFlag = nextBusy || nextStopping || nextSending || Boolean(nextActiveTurnId);
+          if (
+            cur.busy === nextManual.busy &&
+            cur.stopping === nextManual.stopping &&
+            cur.sending === nextManual.sending &&
+            cur.activeTurnId === nextManual.activeTurnId &&
+            Boolean(currentManual[bucketKey]) === hasAnyActiveFlag
+          ) {
+            return false;
+          }
+          const nextManualMap: Record<string, ReceiptActivityState> = { ...currentManual };
+          if (hasAnyActiveFlag) nextManualMap[bucketKey] = nextManual;
+          else delete nextManualMap[bucketKey];
+          const aggregated = aggregateOwnerActivityFromTargets(ownerKey, get().targetActivities, null, nextManualMap);
+          set({
+            manualTargetActivities: nextManualMap,
+            owners: {
+              ...get().owners,
+              [ownerKey]: {
+                ...base,
+                activities: aggregated,
+                activityTargetKey: aggregated === IDLE_RECEIPT_ACTIVITY ? null : hasAnyActiveFlag ? explicitTarget : base.activityTargetKey,
+              },
+            },
+          });
+          return true;
+        }
         const prevTargetKey = base.activityTargetKey ?? null;
         // UI-026：若旧会话延迟收尾（如后台 stop finally 或迟到 idle 事件）显式携带旧 targetKey，且面板已切到新目标，禁止跨目标误改当前目标活动态。
         if (explicitTarget && prevTargetKey && explicitTarget !== prevTargetKey) {
@@ -1881,10 +2016,20 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
             clearedTargets = true;
           }
         }
-        if ((!existing || (existing.activities === IDLE_RECEIPT_ACTIVITY && !existing.activityTargetKey)) && !clearedTargets) return false;
+        const currentManual = get().manualTargetActivities;
+        let clearedManual = false;
+        const nextManual: Record<string, ReceiptActivityState> = { ...currentManual };
+        for (const bucketKey of Object.keys(currentManual)) {
+          if (bucketKey.startsWith(prefix)) {
+            delete nextManual[bucketKey];
+            clearedManual = true;
+          }
+        }
+        if ((!existing || (existing.activities === IDLE_RECEIPT_ACTIVITY && !existing.activityTargetKey)) && !clearedTargets && !clearedManual) return false;
         set({
           ...(existing ? { owners: { ...get().owners, [ownerKey]: { ...existing, activities: IDLE_RECEIPT_ACTIVITY, activityTargetKey: null } } } : {}),
           ...(clearedTargets ? { targetActivities: nextTargets } : {}),
+          ...(clearedManual ? { manualTargetActivities: nextManual } : {}),
         });
         return true;
       },
@@ -1983,22 +2128,31 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
       getActivityForTarget: (rawOwnerKey, rawTargetKey) => {
         const ownerKey = normalizeReceiptOwnerKey(rawOwnerKey);
         if (!ownerKey) return IDLE_RECEIPT_ACTIVITY;
-        const targetKey = typeof rawTargetKey === "string" ? rawTargetKey.trim() : "";
+        const targetKey = resolveTargetKeyForOwner(ownerKey, rawTargetKey);
         const st = get();
         const owner = st.owners[ownerKey];
         if (targetKey) {
-          const matched = st.targetActivities[makeTargetBucketKey(ownerKey, targetKey)];
-          if (matched && matched.length > 0) {
-            const reduced = reduceActivityTokens(matched);
-            const ownerMatchesTarget = Boolean(owner && (!owner.activityTargetKey || owner.activityTargetKey === targetKey));
-            const stopping = reduced.stopping || Boolean(ownerMatchesTarget && owner?.activities.stopping === true);
-            const activeTurnId = ownerMatchesTarget ? (owner?.activities.activeTurnId ?? null) : null;
-            return stableActivityState(reduced.busy, stopping, reduced.sending, activeTurnId, reduced.sendingPhase);
+          const bucketKey = makeTargetBucketKey(ownerKey, targetKey);
+          const matched = st.targetActivities[bucketKey];
+          const manual = st.manualTargetActivities[bucketKey];
+          if ((matched && matched.length > 0) || manual) {
+            const reduced = matched && matched.length > 0 ? reduceActivityTokens(matched) : IDLE_RECEIPT_ACTIVITY;
+            const legacyMatches = Boolean(owner && !owner.activityTargetKey);
+            const busy = reduced.busy || Boolean(manual?.busy);
+            const stopping = reduced.stopping || Boolean(manual?.stopping) || Boolean(legacyMatches && owner?.activities.stopping === true);
+            const sending = reduced.sending || Boolean(manual?.sending);
+            const activeTurnId = manual?.activeTurnId ?? (legacyMatches ? (owner?.activities.activeTurnId ?? null) : null);
+            return stableActivityState(busy, stopping, sending, activeTurnId, reduced.sendingPhase);
           }
         }
         const prefix = `${ownerKey}::`;
         for (const [bucketKey, tokens] of Object.entries(st.targetActivities)) {
           if (bucketKey.startsWith(prefix) && tokens.length > 0) {
+            return IDLE_RECEIPT_ACTIVITY;
+          }
+        }
+        for (const bucketKey of Object.keys(st.manualTargetActivities)) {
+          if (bucketKey.startsWith(prefix)) {
             return IDLE_RECEIPT_ACTIVITY;
           }
         }
@@ -2012,35 +2166,84 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
 
       getPendingForTarget: (rawOwnerKey, rawTargetKey) => {
         const ownerKey = normalizeReceiptOwnerKey(rawOwnerKey);
-        if (!ownerKey) return null;
-        const targetKey = typeof rawTargetKey === "string" ? rawTargetKey.trim() : "";
-        const st = get();
-        if (targetKey) {
-          const direct = st.pendingsByTarget[makeTargetBucketKey(ownerKey, targetKey)];
-          if (direct) return direct;
+        const targetKey = resolveTargetKeyForOwner(ownerKey, rawTargetKey);
+        if (!ownerKey || !targetKey) return null;
+        return get().pendingsByTarget[makeTargetBucketKey(ownerKey, targetKey)] ?? null;
+      },
+
+      getBlockingPendingForTarget: (rawOwnerKey, rawTargetKey) => {
+        const ownerKey = normalizeReceiptOwnerKey(rawOwnerKey);
+        const targetKey = resolveTargetKeyForOwner(ownerKey, rawTargetKey);
+        if (!ownerKey || !targetKey) return null;
+        const pendings = get().pendingsByTarget;
+        const own = pendings[makeTargetBucketKey(ownerKey, targetKey)];
+        if (own && own.state !== "failed") return own;
+        // 同一线程同时在主面板与右侧多标签侧边栏打开时共享防重保护，阻断跨面板对同一会话并发双发，跨会话仍严格隔离。
+        const tid = extractThreadIdFromTargetKey(targetKey);
+        if (tid) {
+          const peerOwner = ownerKey === MAIN_RECEIPT_OWNER_KEY ? sideReceiptOwnerKey(tid) : MAIN_RECEIPT_OWNER_KEY;
+          const peer = pendings[makeTargetBucketKey(peerOwner, targetKey)];
+          if (peer && peer.state !== "failed") return peer;
         }
-        const ownerPending = st.owners[ownerKey]?.pending ?? null;
-        if (!ownerPending) return null;
-        const entryKey = pendingEntryTargetKey(ownerPending);
-        if (!entryKey) return targetKey ? null : ownerPending;
-        return entryKey === targetKey ? ownerPending : null;
+        return null;
       },
 
       findPendingByReceiptId: (rawOwnerKey, rawReceiptId) => {
         const ownerKey = normalizeReceiptOwnerKey(rawOwnerKey);
         const receiptId = typeof rawReceiptId === "string" ? rawReceiptId.trim() : "";
         if (!ownerKey || !receiptId) return null;
-        const st = get();
-        const ownerPending = st.owners[ownerKey]?.pending ?? null;
-        if (ownerPending && (ownerPending.receiptId === receiptId || ownerPending.clientMessageId === receiptId)) {
-          return ownerPending;
-        }
         const prefix = `${ownerKey}::`;
-        for (const [bucketKey, entry] of Object.entries(st.pendingsByTarget)) {
+        for (const [bucketKey, entry] of Object.entries(get().pendingsByTarget)) {
           if (!bucketKey.startsWith(prefix)) continue;
           if (entry.receiptId === receiptId || entry.clientMessageId === receiptId) return entry;
         }
         return null;
+      },
+
+      getApprovalsForThread: (rawOwnerKey, rawThreadId) => {
+        const ownerKey = normalizeReceiptOwnerKey(rawOwnerKey);
+        const tid = normalizedThreadKey(rawThreadId);
+        if (!ownerKey || !tid) return EMPTY_APPROVALS;
+        const approvals = get().owners[ownerKey]?.approvals;
+        if (!approvals || approvals.length === 0) return EMPTY_APPROVALS;
+        const matched = approvals.filter(entry => matchesEntryThread(entry.threadId, ownerKey, tid, true));
+        return matched.length === approvals.length ? approvals : matched.length > 0 ? matched : EMPTY_APPROVALS;
+      },
+
+      getQuestionsForThread: (rawOwnerKey, rawThreadId) => {
+        const ownerKey = normalizeReceiptOwnerKey(rawOwnerKey);
+        const tid = normalizedThreadKey(rawThreadId);
+        if (!ownerKey || !tid) return EMPTY_QUESTIONS;
+        const questions = get().owners[ownerKey]?.questions;
+        if (!questions || questions.length === 0) return EMPTY_QUESTIONS;
+        const matched = questions.filter(entry => matchesEntryThread(entry.threadId, ownerKey, tid, true));
+        return matched.length === questions.length ? questions : matched.length > 0 ? matched : EMPTY_QUESTIONS;
+      },
+
+      getConfirmedMessagesForThread: (rawOwnerKey, rawThreadId) => {
+        const ownerKey = normalizeReceiptOwnerKey(rawOwnerKey);
+        const tid = normalizedThreadKey(rawThreadId);
+        if (!ownerKey || !tid) return EMPTY_CONFIRMED_MESSAGES;
+        const records = get().owners[ownerKey]?.confirmedMessages;
+        if (!records || records.length === 0) return EMPTY_CONFIRMED_MESSAGES;
+        const matched = records.filter(entry => matchesEntryThread(entry.threadId, ownerKey, tid, false));
+        return matched.length === records.length ? records : matched.length > 0 ? matched : EMPTY_CONFIRMED_MESSAGES;
+      },
+
+      clearConfirmedMessagesForThread: (rawOwnerKey, rawThreadId) => {
+        const ownerKey = normalizeReceiptOwnerKey(rawOwnerKey);
+        const tid = normalizedThreadKey(rawThreadId);
+        if (!ownerKey || !tid) return 0;
+        const existing = get().owners[ownerKey];
+        if (!existing || existing.confirmedMessages.length === 0) return 0;
+        const remaining = existing.confirmedMessages.filter(entry => !matchesEntryThread(entry.threadId, ownerKey, tid, false));
+        const removed = existing.confirmedMessages.length - remaining.length;
+        if (removed === 0) return 0;
+        commitOwner(ownerKey, {
+          ...existing,
+          confirmedMessages: remaining.length > 0 ? remaining : EMPTY_CONFIRMED_MESSAGES,
+        });
+        return removed;
       },
 
       pushDeferredError: (rawOwnerKey, input) => {
@@ -2370,27 +2573,47 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
         const existing = get().owners[ownerKey];
         if (!existing) return false;
         // UI-026：主面板切换会话或进入新建会话时，同步清除未绑定在途目标令牌的遗留面板级活动态（busy / stopping / sending / activeTurnId），
-        // 仅保留真实仍在途的 targetActivities 聚合结果，彻底杜绝上一会话遗留忙态污染新建会话发送与另一旧会话「压缩」菜单。
-        const reconciledActivities = aggregateOwnerActivityFromTargets(ownerKey, get().targetActivities, null);
+        // 仅保留真实仍在途的 targetActivities 聚合结果与各会话自身有 finally 释放保障的在途 stopping，彻底杜绝遗留忙态跨会话污染。
+        const reconciledActivities = aggregateOwnerActivityFromTargets(ownerKey, get().targetActivities, null, {});
+        const prefix = `${ownerKey}::`;
+        const currentManual = get().manualTargetActivities;
+        let nextManual: Record<string, ReceiptActivityState> | null = null;
+        for (const [bucketKey, act] of Object.entries(currentManual)) {
+          if (!bucketKey.startsWith(prefix) || !act) continue;
+          if (act.busy || act.sending) {
+            if (!nextManual) nextManual = { ...currentManual };
+            if (act.stopping || act.activeTurnId) {
+              nextManual[bucketKey] = stableActivityState(false, act.stopping, false, act.activeTurnId);
+            } else {
+              delete nextManual[bucketKey];
+            }
+          }
+        }
         const requestsClean =
           existing.approvals.length === 0 &&
           existing.questions.length === 0 &&
           existing.blockingRequestsVersion === null &&
           existing.retiredRequestEpochs.length === 0;
         const activityClean = existing.activities === reconciledActivities && (existing.activityTargetKey ?? null) === null;
-        if (requestsClean && activityClean) {
+        if (requestsClean && activityClean && !nextManual) {
           return false;
         }
         // 主会话面板跨会话/跨后端切换时必须重置请求快照与 epoch 门控，
         // 避免前序后端的实例级 requestsEpoch 被写入 retiredRequestEpochs 后永久丢弃切回原后端的审批/问答请求。
-        commitOwner(ownerKey, {
-          ...existing,
-          activities: reconciledActivities,
-          activityTargetKey: null,
-          approvals: EMPTY_APPROVALS,
-          questions: EMPTY_QUESTIONS,
-          blockingRequestsVersion: null,
-          retiredRequestEpochs: EMPTY_RETIRED_REQUEST_EPOCHS,
+        set({
+          ...(nextManual ? { manualTargetActivities: nextManual } : {}),
+          owners: {
+            ...get().owners,
+            [ownerKey]: {
+              ...existing,
+              activities: reconciledActivities,
+              activityTargetKey: null,
+              approvals: EMPTY_APPROVALS,
+              questions: EMPTY_QUESTIONS,
+              blockingRequestsVersion: null,
+              retiredRequestEpochs: EMPTY_RETIRED_REQUEST_EPOCHS,
+            },
+          },
         });
         return true;
       },
@@ -2633,11 +2856,20 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
 
       resolveSendDisposition: (rawOwnerKey, input) => {
         const ownerKey = normalizeReceiptOwnerKey(rawOwnerKey);
+        const explicitTargetKey =
+          (typeof input.targetKey === "string" && input.targetKey.trim()) ||
+          (typeof input.threadId === "string" && input.threadId.trim() ? buildReceiptTargetKey({ threadId: input.threadId.trim() }) : "") ||
+          resolveTargetKeyForOwner(ownerKey);
         const owner = ownerKey ? get().owners[ownerKey] : undefined;
-        // 若调用方未显式传 activeLaunchToken 且当前 owner 持有 activeTurnId，则透传核对，防止误把自身启动占位当成另一条任务
+        const activeTurnId =
+          ownerKey && explicitTargetKey
+            ? get().getActivityForTarget(ownerKey, explicitTargetKey).activeTurnId
+            : owner && !owner.activityTargetKey
+              ? owner.activities.activeTurnId
+              : null;
         const enrichedInput: SendDispositionInput = {
           ...input,
-          ...(input.activeLaunchToken === undefined && owner?.activities.activeTurnId ? { activeLaunchToken: owner.activities.activeTurnId } : {}),
+          ...(input.activeLaunchToken === undefined && activeTurnId ? { activeLaunchToken: activeTurnId } : {}),
         };
         return decideReceiptSendDisposition(enrichedInput);
       },
@@ -2646,22 +2878,109 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
         const ownerKey = normalizeReceiptOwnerKey(rawOwnerKey);
         if (!ownerKey) return false;
         const currentOwners = get().owners;
-        if (!Object.hasOwn(currentOwners, ownerKey)) return false;
-        const hadPending = Boolean(currentOwners[ownerKey]?.pending);
-        const nextOwners = { ...currentOwners };
-        delete nextOwners[ownerKey];
         const prefix = `${ownerKey}::`;
         const nextTargets: Record<string, readonly ReceiptActivityToken[]> = { ...get().targetActivities };
+        let removedTargetActivity = false;
         for (const key of Object.keys(nextTargets)) {
-          if (key.startsWith(prefix)) delete nextTargets[key];
+          if (key.startsWith(prefix)) {
+            delete nextTargets[key];
+            removedTargetActivity = true;
+          }
+        }
+        const nextManual: Record<string, ReceiptActivityState> = { ...get().manualTargetActivities };
+        for (const key of Object.keys(nextManual)) {
+          if (key.startsWith(prefix)) {
+            delete nextManual[key];
+            removedTargetActivity = true;
+          }
         }
         const nextTargetPendings: Record<string, PendingReceiptEntry> = { ...get().pendingsByTarget };
+        let hadPending = false;
         for (const key of Object.keys(nextTargetPendings)) {
-          if (key.startsWith(prefix)) delete nextTargetPendings[key];
+          if (key.startsWith(prefix)) {
+            delete nextTargetPendings[key];
+            hadPending = true;
+          }
         }
-        set({ owners: nextOwners, targetActivities: nextTargets, pendingsByTarget: nextTargetPendings });
+        if (!Object.hasOwn(currentOwners, ownerKey) && !removedTargetActivity && !hadPending) return false;
+        const nextOwners = { ...currentOwners };
+        delete nextOwners[ownerKey];
+        set({
+          owners: nextOwners,
+          targetActivities: nextTargets,
+          manualTargetActivities: nextManual,
+          pendingsByTarget: nextTargetPendings,
+        });
         if (hadPending) persistCurrentPending();
         return true;
+      },
+
+      purgeThreadState: rawThreadId => {
+        const tid = normalizedThreadKey(rawThreadId);
+        if (!tid) return false;
+        const threadTargetKey = buildReceiptTargetKey({ threadId: tid });
+        const mainBucket = makeTargetBucketKey(MAIN_RECEIPT_OWNER_KEY, threadTargetKey);
+        let changed = get().removeOwner(sideReceiptOwnerKey(tid));
+        if (get().clearPendingForTarget(MAIN_RECEIPT_OWNER_KEY, threadTargetKey)) changed = true;
+        if (get().clearConfirmedMessagesForThread(MAIN_RECEIPT_OWNER_KEY, tid) > 0) changed = true;
+        if (get().discardDeferredErrorsForThread(tid) > 0) changed = true;
+        const st = get();
+        let nextTargets = st.targetActivities;
+        if (Object.hasOwn(nextTargets, mainBucket)) {
+          const copy = { ...nextTargets };
+          delete copy[mainBucket];
+          nextTargets = copy;
+          changed = true;
+        }
+        let nextManual = st.manualTargetActivities;
+        if (Object.hasOwn(nextManual, mainBucket)) {
+          const copy = { ...nextManual };
+          delete copy[mainBucket];
+          nextManual = copy;
+          changed = true;
+        }
+        let nextTrackers = st.threadRequestTrackers;
+        if (Object.hasOwn(nextTrackers, tid)) {
+          const copy = { ...nextTrackers };
+          delete copy[tid];
+          nextTrackers = copy;
+          changed = true;
+        }
+        const mainOwner = st.owners[MAIN_RECEIPT_OWNER_KEY];
+        let nextOwners = st.owners;
+        if (mainOwner) {
+          const nextApprovals = mainOwner.approvals.filter(item => item.threadId !== tid);
+          const nextQuestions = mainOwner.questions.filter(item => item.threadId !== tid);
+          const clearOwnerTarget = mainOwner.activityTargetKey === threadTargetKey;
+          if (nextApprovals.length !== mainOwner.approvals.length || nextQuestions.length !== mainOwner.questions.length || clearOwnerTarget) {
+            const agg = aggregateOwnerActivityFromTargets(MAIN_RECEIPT_OWNER_KEY, nextTargets, null, nextManual);
+            nextOwners = {
+              ...st.owners,
+              [MAIN_RECEIPT_OWNER_KEY]: {
+                ...mainOwner,
+                approvals: nextApprovals.length > 0 ? nextApprovals : EMPTY_APPROVALS,
+                questions: nextQuestions.length > 0 ? nextQuestions : EMPTY_QUESTIONS,
+                activities: clearOwnerTarget ? agg : mainOwner.activities,
+                activityTargetKey: clearOwnerTarget ? null : mainOwner.activityTargetKey,
+              },
+            };
+            changed = true;
+          }
+        }
+        if (
+          nextTargets !== st.targetActivities ||
+          nextManual !== st.manualTargetActivities ||
+          nextTrackers !== st.threadRequestTrackers ||
+          nextOwners !== st.owners
+        ) {
+          set({
+            targetActivities: nextTargets,
+            manualTargetActivities: nextManual,
+            threadRequestTrackers: nextTrackers,
+            owners: nextOwners,
+          });
+        }
+        return changed;
       },
 
       resetForAuthChange: nextAuthEpoch => {
@@ -2675,6 +2994,7 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
           authEpoch: resolvedEpoch,
           owners: {},
           targetActivities: {},
+          manualTargetActivities: {},
           pendingsByTarget: {},
           threadRequestTrackers: {},
         });
@@ -2694,9 +3014,11 @@ export function selectReceiptOwner(ownerKey: ReceiptOwnerKey) {
   return (state: ReceiptStoreState): ReceiptOwnerSlice => (normalized ? (state.owners[normalized] ?? EMPTY_RECEIPT_OWNER_SLICE) : EMPTY_RECEIPT_OWNER_SLICE);
 }
 
-export function selectOwnerPending(ownerKey: ReceiptOwnerKey) {
-  const normalized = normalizeReceiptOwnerKey(ownerKey);
-  return (state: ReceiptStoreState): PendingReceiptEntry | null => (normalized ? (state.owners[normalized]?.pending ?? null) : null);
+export function selectTargetPending(ownerKey: ReceiptOwnerKey, targetKey: string) {
+  const normalizedOwner = normalizeReceiptOwnerKey(ownerKey);
+  const resolvedTarget = resolveTargetKeyForOwner(normalizedOwner, targetKey);
+  return (state: ReceiptStoreState): PendingReceiptEntry | null =>
+    normalizedOwner && resolvedTarget ? state.getPendingForTarget(normalizedOwner, resolvedTarget) : null;
 }
 
 export function selectOwnerActivity(ownerKey: ReceiptOwnerKey) {

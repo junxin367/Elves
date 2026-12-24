@@ -1214,10 +1214,11 @@ class ComposerCatalogControllerRuntime {
     const body = { threadId, instanceId, permissionMode };
     const authEpoch = this.deps.receiptStore.getState().authEpoch;
     const clientMessageId = `setPermissions:${key}`;
+    const targetThreadId = threadId.trim();
     this.deps.receiptStore.getState().setPending(MAIN_RECEIPT_OWNER_KEY, {
       clientMessageId,
       receiptId: key,
-      threadId,
+      threadId: targetThreadId,
       instanceId,
       action: "setPermissions",
       state: "sending",

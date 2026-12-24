@@ -36,7 +36,7 @@ import { backendConnected, privateInputScope, queueCapability, threadReadOnly } 
 import { rememberThreadDisplay } from "../../protocol/session/thread-display";
 import { confirmAction as protocolConfirmAction, notice as protocolNotice } from "../../protocol/ui/host-hooks";
 import type { RawProtocolRequest, ReceiptApprovalEntry, ReceiptOwnerKey, ReceiptQuestionEntry } from "../../stores";
-import { buildReceiptTargetKey, type PendingReceiptDraftSnapshot, type PendingReceiptEntry } from "../../stores/receiptStore";
+import { MAIN_RECEIPT_OWNER_KEY, buildReceiptTargetKey, type PendingReceiptDraftSnapshot, type PendingReceiptEntry } from "../../stores/receiptStore";
 import type { ThreadQueueMessage, ThreadTurnItem, ThreadTurnRecord } from "../../stores";
 import type { ExtendedQueuedEditRecoveryState } from "../conversation/QueueRowParts";
 import type { ApprovalDecision, ElicitationRequestItem, ElicitationValidationResult, QuestionFieldItem } from "../conversation/conversationModel";
@@ -347,15 +347,9 @@ class ApprovalControllerRuntime {
 
   private buildPendingQueuedEditSignature(state: ReturnType<ResolvedRuntimeDeps["receiptStore"]["getState"]>): string {
     const parts: string[] = [];
-    for (const [ownerKey, slice] of Object.entries(state.owners)) {
-      const p = slice?.pending;
-      if (p && queuedEditActions.has(p.action)) {
-        parts.push(`${ownerKey}:${p.receiptId || p.clientMessageId}:${p.threadId || ""}:${p.editId || ""}:${p.state}`);
-      }
-    }
-    for (const [bucketKey, p] of Object.entries(state.pendingsByTarget)) {
-      if (p && queuedEditActions.has(p.action)) {
-        parts.push(`${bucketKey}:${p.receiptId || p.clientMessageId}:${p.editId || ""}:${p.state}`);
+    for (const { ownerKey, targetKey, entry: p } of state.listPendingEntries()) {
+      if (queuedEditActions.has(p.action)) {
+        parts.push(`${ownerKey}::${targetKey}:${p.receiptId || p.clientMessageId}:${p.editId || ""}:${p.state}`);
       }
     }
     return parts.join("|");
@@ -399,11 +393,12 @@ class ApprovalControllerRuntime {
         : null;
 
     const receiptState = this.deps.receiptStore.getState();
+    const threadTargetKey = buildReceiptTargetKey({ threadId });
     let storeEntry: PendingReceiptEntry | null = null;
     let storeOwnerKey: ReceiptOwnerKey | null = null;
     const candidateOwners: ReceiptOwnerKey[] = ["main", `side:${threadId}`];
     for (const key of candidateOwners) {
-      const candidate = receiptState.owners[key]?.pending ?? null;
+      const candidate = receiptState.getPendingForTarget(key, threadTargetKey);
       if (
         candidate &&
         queuedEditActions.has(candidate.action) &&
@@ -418,9 +413,8 @@ class ApprovalControllerRuntime {
       }
     }
     if (!storeEntry) {
-      for (const [bucketKey, candidate] of Object.entries(receiptState.pendingsByTarget)) {
+      for (const { ownerKey: bucketOwnerKey, entry: candidate } of receiptState.listPendingEntries()) {
         if (
-          candidate &&
           queuedEditActions.has(candidate.action) &&
           candidate.threadId === threadId &&
           typeof candidate.editId === "string" &&
@@ -428,8 +422,7 @@ class ApprovalControllerRuntime {
           matchesOwnerAuth(candidate.deviceId, candidate.operationScope ?? candidate.scope)
         ) {
           storeEntry = candidate;
-          const sep = bucketKey.indexOf("::");
-          storeOwnerKey = (sep > 0 ? bucketKey.slice(0, sep) : "main") as ReceiptOwnerKey;
+          storeOwnerKey = bucketOwnerKey;
           break;
         }
       }
@@ -822,24 +815,51 @@ class ApprovalControllerRuntime {
   ): void {
     const store = this.deps.receiptStore.getState();
     if (store.authEpoch !== authEpoch) return;
+    const selectedId = this.deps.sessionStore.getState().selectedThreadId?.trim() ?? "";
+    const mainSwitchedAway = ownerKey === MAIN_RECEIPT_OWNER_KEY && Boolean(selectedId && selectedId !== threadId);
+    const sideKey: ReceiptOwnerKey = `side:${threadId}`;
+    const hasSideOwner = Boolean(store.owners[sideKey]);
     if (Array.isArray(result?.requests)) {
-      store.ingestProtocolRequests(ownerKey, result.requests, {
+      const ingestOpts = {
         partition,
         threadId,
         requestsEpoch: result.requestsEpoch ?? null,
         requestsRevision: result.requestsRevision ?? null,
         authEpoch,
-      });
+      };
+      if (!mainSwitchedAway) {
+        store.ingestProtocolRequests(ownerKey, result.requests, ingestOpts);
+      } else {
+        store.recordResolvedRequest(threadId, requestId, authEpoch);
+      }
+      if (mainSwitchedAway && hasSideOwner) {
+        store.ingestProtocolRequests(sideKey, result.requests, ingestOpts);
+      }
       this.queueHooks.onRequestsChanged?.(threadId, result.requests);
       return;
     }
-    store.resolveRequest(ownerKey, requestId);
-    const updatedOwner = this.deps.receiptStore.getState().owners[ownerKey];
-    const remaining: RawProtocolRequest[] = [
-      ...(updatedOwner?.approvals ?? []).map(a => ({ id: a.id, method: a.method, params: a.params })),
-      ...(updatedOwner?.questions ?? []).map(q => ({ id: q.id, method: q.method, params: q.params })),
-    ];
-    this.queueHooks.onRequestsChanged?.(threadId, remaining);
+    store.recordResolvedRequest(threadId, requestId, authEpoch);
+    if (!mainSwitchedAway) {
+      store.resolveRequest(ownerKey, requestId, { threadId, authEpoch });
+      const updatedOwner = this.deps.receiptStore.getState().owners[ownerKey];
+      const remaining: RawProtocolRequest[] = [
+        ...(updatedOwner?.approvals ?? []).filter(a => !a.threadId || a.threadId === threadId).map(a => ({ id: a.id, method: a.method, params: a.params })),
+        ...(updatedOwner?.questions ?? []).filter(q => !q.threadId || q.threadId === threadId).map(q => ({ id: q.id, method: q.method, params: q.params })),
+      ];
+      this.queueHooks.onRequestsChanged?.(threadId, remaining);
+      return;
+    }
+    if (hasSideOwner) {
+      store.resolveRequest(sideKey, requestId, { threadId, authEpoch });
+    }
+    const targetId = String(requestId).trim();
+    const prevRequests = this.deps.liveStore.getState().byThreadId[threadId]?.thread?.requests;
+    if (Array.isArray(prevRequests)) {
+      this.queueHooks.onRequestsChanged?.(
+        threadId,
+        prevRequests.filter(req => String((req as { readonly id?: unknown })?.id ?? "").trim() !== targetId),
+      );
+    }
   }
 
   private patchAsyncQuestionReceiptState(
@@ -1451,15 +1471,13 @@ class ApprovalControllerRuntime {
 
   private collectRecoverablePendingActions(): Array<readonly [string, PendingTrackedAction]> {
     const merged = new Map<string, PendingTrackedAction>(this.pendingActions.entries());
-    const owners = this.deps.receiptStore.getState().owners;
-    for (const [ownerKey, slice] of Object.entries(owners)) {
-      const pending = slice?.pending;
-      if (!pending || !pending.receiptId || !pending.threadId || !pending.action || pending.invalid) continue;
+    for (const { ownerKey, entry: pending } of this.deps.receiptStore.getState().listPendingEntries()) {
+      if (!pending.receiptId || !pending.threadId || !pending.action || pending.invalid) continue;
       if (!isQueueReceiptAction(pending.action) && pending.action !== "reorderQueued") continue;
       if (merged.has(pending.receiptId)) continue;
       merged.set(pending.receiptId, {
         threadId: pending.threadId,
-        ownerKey: ownerKey as ReceiptOwnerKey,
+        ownerKey,
         action: pending.action as TrackedQueueActionKind,
         messageId: pending.messageId ?? undefined,
         clientMessageId: pending.clientMessageId,
@@ -1475,19 +1493,25 @@ class ApprovalControllerRuntime {
     const clientMessageId = action.clientMessageId || receiptId;
     const ownerKey = action.ownerKey;
     const threadId = action.threadId;
+    const { stale } = this.deps.captureReceipt(ownerKey, receiptId);
     try {
       const env = await this.deps.callJson<ReceiptEnvelope<RequestsSnapshotLike & QueueSnapshotLike>>(
         `/api/receipts/${encodeURIComponent(receiptId)}`,
         undefined,
         { resourcePriority: "background" },
       );
-      if (this.deps.receiptStore.getState().authEpoch !== epoch) return;
+      if (this.deps.receiptStore.getState().authEpoch !== epoch || stale()) return;
       const state = normalizeReceiptEnvelopeState(env);
       if (state !== "completed" && state !== "failed") return;
+      // 同一条消息可能已经重发并产生新一轮回执，迟到旧回执不得覆盖或清除新回执。
+      const activePending = this.deps.receiptStore.getState().findPendingByReceiptId(ownerKey, receiptId);
+      if (activePending && activePending.receiptId && activePending.receiptId !== receiptId) return;
       if (queueAction && isQueueReceiptAction(queueAction)) {
         if (state === "completed") {
           if (!isValidQueueCompletedReceipt(queueAction, threadId, action.messageId, env.result)) {
-            this.deps.receiptStore.getState().updatePendingState(ownerKey, clientMessageId, { state: "unknown" }, epoch);
+            if (activePending) {
+              this.deps.receiptStore.getState().updatePendingState(ownerKey, activePending.clientMessageId, { state: "unknown" }, epoch);
+            }
             this.reportThreadNotice(threadId, "队列操作回执的会话或消息不匹配，原请求标识已保留，请继续核对原回执。", true, ownerKey);
             return;
           }
@@ -1495,12 +1519,12 @@ class ApprovalControllerRuntime {
           const compact = action.compact === true || this.steerCompactIds.has(receiptId);
           if (queueAction === "steerQueued") {
             const msgId = action.messageId || clientMessageId;
-            this.confirmSteerDelivery(ownerKey, threadId, { messageId: msgId, clientMessageId }, epoch, env.result, undefined, compact);
+            this.confirmSteerDelivery(ownerKey, threadId, { messageId: msgId, clientMessageId, receiptId }, epoch, env.result, undefined, compact);
             if (typeof this.queueHooks.onReloadThread === "function") {
               void Promise.resolve(this.queueHooks.onReloadThread(threadId)).catch(() => {});
             }
           } else {
-            this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
+            this.deps.receiptStore.getState().clearPending(ownerKey, receiptId);
             const fallback =
               queueAction === "removeQueued" && action.messageId
                 ? (this.deps.liveStore.getState().byThreadId[threadId]?.queue.messages ?? []).filter(m => m.id !== action.messageId)
@@ -1518,7 +1542,7 @@ class ApprovalControllerRuntime {
         }
         // 明确 failed：清除锁定，提示原文；仅 pauseQueued / resumeQueued 自动刷新队列同步服务端状态（LP-0055 按 6072e9be6 恢复：旧位置 conversation-pane.js:2779-2781）
         this.pendingActions.delete(receiptId);
-        this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
+        this.deps.receiptStore.getState().clearPending(ownerKey, receiptId);
         this.reportThreadNotice(threadId, env.result?.message || "队列操作未完成，请核对原消息", true, ownerKey);
         if (queueAction === "pauseQueued" || queueAction === "resumeQueued") {
           this.pendingQueueReads.add(threadId);
@@ -1526,7 +1550,7 @@ class ApprovalControllerRuntime {
         return;
       }
       this.pendingActions.delete(receiptId);
-      this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
+      this.deps.receiptStore.getState().clearPending(ownerKey, receiptId);
       if (action.requestId) {
         if (state === "completed") this.applyRequestsResult(ownerKey, threadId, action.requestId, env.result, "blocking", epoch);
         else this.updateRequestItemStatus(ownerKey, action.requestId, "pending");
@@ -1545,7 +1569,7 @@ class ApprovalControllerRuntime {
         this.updateRequestItemStatus(ownerKey, action.requestId, "confirming");
         if (err.code === 404) {
           this.pendingActions.delete(receiptId);
-          this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
+          this.deps.receiptStore.getState().clearPending(ownerKey, receiptId);
         }
         return;
       }
@@ -1556,7 +1580,10 @@ class ApprovalControllerRuntime {
           await this.verifySteerQueuedReceipt(ownerKey, threadId, action.messageId, receiptId);
           return;
         }
-        this.deps.receiptStore.getState().updatePendingState(ownerKey, clientMessageId, { state: "unknown", receiptMissing: true }, epoch);
+        const activePending = this.deps.receiptStore.getState().findPendingByReceiptId(ownerKey, receiptId);
+        if (activePending) {
+          this.deps.receiptStore.getState().updatePendingState(ownerKey, activePending.clientMessageId, { state: "unknown", receiptMissing: true }, epoch);
+        }
       }
     }
   }
@@ -1580,13 +1607,30 @@ class ApprovalControllerRuntime {
     }
   };
 
+  private resolveTargetPendingForOwner(
+    store: ReturnType<ResolvedRuntimeDeps["receiptStore"]["getState"]>,
+    ownerKey: ReceiptOwnerKey,
+    target?: { readonly threadId?: string | null; readonly receiptId?: string | null },
+  ): PendingReceiptEntry | null {
+    const receiptId = target?.receiptId?.trim();
+    if (receiptId) return store.findPendingByReceiptId(ownerKey, receiptId);
+    const explicitThreadId = target?.threadId?.trim();
+    const resolvedThreadId =
+      explicitThreadId ||
+      (ownerKey.startsWith("side:") ? ownerKey.slice("side:".length).trim() : (this.deps.sessionStore.getState().selectedThreadId?.trim() ?? ""));
+    return resolvedThreadId ? store.getPendingForTarget(ownerKey, buildReceiptTargetKey({ threadId: resolvedThreadId })) : null;
+  }
+
   /**
    * 按 6072e9be6 恢复（LP-0065 C2-0589）：旧位置 scripts/harness-ui-state/06-sidebar:5522-5560 & session-aux-controller.js。
    * 队列回执 404（receiptMissing）或损坏（invalid）终态开放“已人工确认”入口，确认期间校验授权代次与设备身份防止误解锁。
    */
-  manualUnlockPendingQueueReceipt = async (ownerKey: ReceiptOwnerKey): Promise<boolean> => {
+  manualUnlockPendingQueueReceipt = async (
+    ownerKey: ReceiptOwnerKey,
+    target?: { readonly threadId?: string | null; readonly receiptId?: string | null },
+  ): Promise<boolean> => {
     const store = this.deps.receiptStore.getState();
-    const beforePending = store.owners[ownerKey]?.pending;
+    const beforePending = this.resolveTargetPendingForOwner(store, ownerKey, target);
     if (!beforePending || !isQueueReceiptAction(beforePending.action)) return false;
     if (beforePending.receiptMissing !== true && beforePending.invalid !== true) return false;
     const authEpoch = store.authEpoch;
@@ -1603,7 +1647,9 @@ class ApprovalControllerRuntime {
     );
     if (!confirmed) return false;
     const afterStore = this.deps.receiptStore.getState();
-    const afterPending = afterStore.owners[ownerKey]?.pending;
+    const afterPending = beforePending.receiptId
+      ? afterStore.findPendingByReceiptId(ownerKey, beforePending.receiptId)
+      : afterStore.getPendingForTarget(ownerKey, buildReceiptTargetKey({ threadId }));
     if (
       this.disposed ||
       afterStore.authEpoch !== authEpoch ||
@@ -1781,8 +1827,10 @@ class ApprovalControllerRuntime {
     readonly returnDraft?: boolean;
     readonly recoveryDraft?: Readonly<Record<string, unknown>> | null;
   }): Promise<{ readonly outcome: QueueMutationOutcome; readonly result?: QueueSnapshotLike }> {
-    const existingPending = this.deps.receiptStore.getState().owners[params.ownerKey]?.pending;
-    if (existingPending && (!existingPending.threadId || existingPending.threadId === params.threadId)) {
+    const existingPending = this.deps.receiptStore
+      .getState()
+      .getBlockingPendingForTarget(params.ownerKey, buildReceiptTargetKey({ threadId: params.threadId }));
+    if (existingPending && existingPending.state !== "failed") {
       return { outcome: { status: "pending", receiptId: existingPending.receiptId || "", error: "存在待确认队列操作，请先核对原回执。" } };
     }
     if (params.lockKey && this.inFlightQueueActions.has(params.lockKey)) {
@@ -2008,7 +2056,7 @@ class ApprovalControllerRuntime {
   private confirmSteerDelivery(
     ownerKey: ReceiptOwnerKey,
     threadId: string,
-    ids: { readonly messageId: string; readonly clientMessageId: string },
+    ids: { readonly messageId: string; readonly clientMessageId: string; readonly receiptId?: string },
     authEpoch: number,
     snapshot?: QueueSnapshotLike | null,
     text?: string,
@@ -2052,7 +2100,7 @@ class ApprovalControllerRuntime {
         authEpoch,
       );
     }
-    store.clearPending(ownerKey, clientMessageId);
+    store.clearPending(ownerKey, ids.receiptId || clientMessageId);
     const fallback = (this.deps.liveStore.getState().byThreadId[threadId]?.queue.messages ?? []).filter(item => item.id !== messageId);
     return this.applyQueueResult(threadId, snapshot ?? undefined, fallback);
   }
@@ -2065,7 +2113,7 @@ class ApprovalControllerRuntime {
     error?: string,
   ): SteerQueuedOutcome {
     const store = this.deps.receiptStore.getState();
-    if (status === "failed") store.clearPending(ownerKey, ids.clientMessageId);
+    if (status === "failed") store.clearPending(ownerKey, ids.receiptId || ids.clientMessageId);
     else store.updatePendingState(ownerKey, ids.clientMessageId, { state: "unknown", error: error ?? null }, authEpoch);
     return { status, ...ids, error };
   }
@@ -2074,14 +2122,14 @@ class ApprovalControllerRuntime {
     const id = assertThreadWritable(this.deps, threadId);
     const store = this.deps.receiptStore.getState();
     // 用户要求普通消息不能被原生当成问答答案；表单等待期间仍可编辑、删除和排序队列。（LP-0645 按 6072e9be6 恢复）
-    if (store.owners[ownerKey]?.questions.some(q => q.params?.nativeForm === true)) {
+    if (store.getQuestionsForThread(ownerKey, id).some(q => q.params?.nativeForm === true)) {
       this.reportNotice("请先回答或取消当前问题表单", true);
       throw createLocalApiError("请先回答或取消当前问题表单", 409);
     }
     const slice = this.deps.liveStore.getState().byThreadId[id];
     if (slice?.compaction?.active === true) throw createLocalApiError("上下文压缩进行中，暂不可引导发送", 409);
-    const existingPending = store.owners[ownerKey]?.pending;
-    if (existingPending && (!existingPending.threadId || existingPending.threadId === id)) {
+    const existingPending = store.getBlockingPendingForTarget(ownerKey, buildReceiptTargetKey({ threadId: id }));
+    if (existingPending && existingPending.state !== "failed") {
       return {
         status: "pending",
         receiptId: existingPending.receiptId || "",
@@ -2192,7 +2240,16 @@ class ApprovalControllerRuntime {
                 ...(env.result?.pendingSteering === true ? { pendingSteering: true } : {}),
               } as ThreadTurnItem)
             : null;
-        const queuedMessages = this.confirmSteerDelivery(ownerKey, id, { messageId, clientMessageId }, authEpoch, env.result, text, compact, confirmedItem);
+        const queuedMessages = this.confirmSteerDelivery(
+          ownerKey,
+          id,
+          { messageId, clientMessageId, receiptId },
+          authEpoch,
+          env.result,
+          text,
+          compact,
+          confirmedItem,
+        );
         if (typeof this.queueHooks.onReloadThread === "function") {
           const reloadStartedAt = typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : this.deps.now();
           void Promise.resolve(this.queueHooks.onReloadThread(id))
@@ -2245,7 +2302,7 @@ class ApprovalControllerRuntime {
       timing?.flush?.();
       this.inFlightQueueReceiptIds.delete(receiptId);
       this.inFlightQueueActions.delete(lockKey);
-      if (this.deps.receiptStore.getState().owners[ownerKey]?.pending?.receiptId !== receiptId) {
+      if (!this.deps.receiptStore.getState().findPendingByReceiptId(ownerKey, receiptId)) {
         this.steerMessageIds.delete(receiptId);
         this.steerCompactIds.delete(receiptId);
       }
@@ -2275,14 +2332,14 @@ class ApprovalControllerRuntime {
           this.deps.receiptStore.getState().updatePendingState(ownerKey, clientMessageId, { state: "unknown" }, authEpoch);
           return { confirmed: false, state: "unknown" };
         }
-        this.confirmSteerDelivery(ownerKey, threadId, { messageId, clientMessageId }, authEpoch, env.result, undefined, compact);
+        this.confirmSteerDelivery(ownerKey, threadId, { messageId, clientMessageId, receiptId }, authEpoch, env.result, undefined, compact);
         if (typeof this.queueHooks.onReloadThread === "function") {
           await Promise.resolve(this.queueHooks.onReloadThread(threadId)).catch(() => {});
         }
         return { confirmed: true, state: "completed" };
       }
       if (state === "failed") {
-        this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
+        this.deps.receiptStore.getState().clearPending(ownerKey, receiptId);
         return { confirmed: false, state: "failed" };
       }
       return { confirmed: false, state: "unknown" };
@@ -2323,7 +2380,7 @@ class ApprovalControllerRuntime {
               : "";
             const steeredText = typeof nativeItem.text === "string" && nativeItem.text.trim() ? nativeItem.text : contentText || undefined;
             syncQueueSnapshot(this.deps.liveStore, threadId, queue, { authoritative: true, updatedAt: this.deps.now() });
-            this.confirmSteerDelivery(ownerKey, threadId, { messageId, clientMessageId }, authEpoch, queue, steeredText, compact);
+            this.confirmSteerDelivery(ownerKey, threadId, { messageId, clientMessageId, receiptId }, authEpoch, queue, steeredText, compact);
             // 按 6072e9be6 恢复（LP-0055）：旧位置 assets/harness/features/conversation/conversation-pane.js:2854-2860
             // steer_404_confirmed 确认后同步重读线程，确保主/侧面板正文与剩余队列一致。
             if (typeof this.queueHooks.onReloadThread === "function") {
@@ -2338,7 +2395,7 @@ class ApprovalControllerRuntime {
       }
       return { confirmed: false, state: "unknown" };
     } finally {
-      if (this.deps.receiptStore.getState().owners[ownerKey]?.pending?.receiptId !== receiptId) {
+      if (!this.deps.receiptStore.getState().findPendingByReceiptId(ownerKey, receiptId)) {
         this.steerMessageIds.delete(receiptId);
         this.steerCompactIds.delete(receiptId);
       }

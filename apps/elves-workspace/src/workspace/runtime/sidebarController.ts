@@ -1535,7 +1535,7 @@ class SidebarRuntimeController {
       sideOwner?.activities.busy === true ||
       sideOwner?.activities.stopping === true;
     const storeSidebarBusy = Boolean(sbState.priorityClearingScope) || Boolean(sidebarBusy);
-    const storePendingReceipt = receiptOwners.some(owner => owner?.pending?.threadId === id);
+    const storePendingReceipt = this.receipt.listPendingEntries().some(item => item.entry.threadId === id);
     const storeCompactionLocked = Boolean((liveSlice?.compaction?.state && liveSlice.compaction.state !== "idle") || liveSlice?.compaction?.active === true);
     const storeApprovalOrQuestionInFlight = receiptOwners.some(
       owner =>

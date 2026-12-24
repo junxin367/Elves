@@ -38,17 +38,19 @@ const {
   DEFAULT_ABANDONABLE_AFTER_MS,
   EMPTY_RECEIPT_OWNER_SLICE,
   MAIN_RECEIPT_OWNER_KEY,
+  buildReceiptTargetKey,
   classifyProtocolRequests,
   createReceiptStore,
   decideReceiptSendDisposition,
   isPendingReceiptAbandonable,
   reconcileConfirmedMessages,
   selectOwnerActivity,
-  selectOwnerPending,
   selectReceiptOwner,
+  selectTargetPending,
   sideReceiptOwnerKey,
   useReceiptStore,
 } = receiptMod;
+const targetPending = (store, ownerKey, threadId) => store.getState().getPendingForTarget(ownerKey, buildReceiptTargetKey({ threadId }));
 
 const { workspaceStores } = storesIndexMod;
 
@@ -689,21 +691,23 @@ test("receiptStore：pending 放弃门控、deferredErrors 按 turnId 去重与�
   const owner = MAIN_RECEIPT_OWNER_KEY;
 
   // 1) pending：正常 sending 即使超过 3 分钟也绝不可放弃；仅 unknown 且满 abandonableAfterMs 才可放弃
+  const msg1Target = buildReceiptTargetKey({ threadId: "t-msg-1" });
   store.getState().setPending(owner, {
     clientMessageId: "msg-1",
+    threadId: "t-msg-1",
     state: "sending",
     abandonableAfterMs: DEFAULT_ABANDONABLE_AFTER_MS,
   });
-  assert.equal(isPendingReceiptAbandonable(selectOwnerPending(owner)(store.getState()), clock + 600_000), false);
+  assert.equal(isPendingReceiptAbandonable(selectTargetPending(owner, msg1Target)(store.getState()), clock + 600_000), false);
 
   // 传入错误 clientMessageId 清理不得误杀
   assert.equal(store.getState().clearPending(owner, "msg-other"), false);
-  assert.equal(selectOwnerPending(owner)(store.getState())?.clientMessageId, "msg-1");
+  assert.equal(selectTargetPending(owner, msg1Target)(store.getState())?.clientMessageId, "msg-1");
 
   // 转入 unknown 后按 abandonableAfterMs 精确判定
   store.getState().updatePendingState(owner, "msg-1", { state: "unknown", error: "连接中断" });
-  assert.equal(isPendingReceiptAbandonable(selectOwnerPending(owner)(store.getState()), clock + DEFAULT_ABANDONABLE_AFTER_MS - 1), false);
-  assert.equal(isPendingReceiptAbandonable(selectOwnerPending(owner)(store.getState()), clock + DEFAULT_ABANDONABLE_AFTER_MS), true);
+  assert.equal(isPendingReceiptAbandonable(selectTargetPending(owner, msg1Target)(store.getState()), clock + DEFAULT_ABANDONABLE_AFTER_MS - 1), false);
+  assert.equal(isPendingReceiptAbandonable(selectTargetPending(owner, msg1Target)(store.getState()), clock + DEFAULT_ABANDONABLE_AFTER_MS), true);
 
   // 2) deferredErrors 按 turnId 去重
   assert.equal(store.getState().pushDeferredError(owner, { turnId: "turn-1", message: "错误 A", code: 500 }), true);
@@ -826,7 +830,9 @@ test("receiptStore：多面板 ownerKey（main / side:<threadId>）严格隔离�
 
   assert.equal(mainNotifyCount, 0, "侧边面板状态变更绝不能触发主面板订阅重渲染");
   assert.equal(Object.is(selectReceiptOwner(mainKey)(store.getState()), mainSliceBefore), true);
-  assert.equal(selectOwnerPending(sideA)(store.getState())?.clientMessageId, "c-side-a");
+  const sideATarget = buildReceiptTargetKey({ threadId: "thread-side-a" });
+  const freshTarget = buildReceiptTargetKey({ threadId: "t-fresh" });
+  assert.equal(selectTargetPending(sideA, sideATarget)(store.getState())?.clientMessageId, "c-side-a");
   assert.equal(selectOwnerActivity(sideA)(store.getState()).activeTurnId, "t-side-a");
   assert.equal(selectReceiptOwner(sideB)(store.getState()).approvals.length, 1);
 
@@ -838,14 +844,14 @@ test("receiptStore：多面板 ownerKey（main / side:<threadId>）严格隔离�
   assert.equal(nextEpoch, 2);
   assert.equal(store.getState().authEpoch, 2);
   assert.deepEqual(Object.keys(store.getState().owners), []);
-  assert.equal(selectOwnerPending(mainKey)(store.getState()), null);
-  assert.equal(selectOwnerPending(sideA)(store.getState()), null);
+  assert.equal(selectTargetPending(mainKey, freshTarget)(store.getState()), null);
+  assert.equal(selectTargetPending(sideA, sideATarget)(store.getState()), null);
   assert.equal(selectReceiptOwner(sideB)(store.getState()).deferredErrors.length, 0);
   assert.equal(selectReceiptOwner(sideB)(store.getState()).approvals.length, 0);
   assert.equal(store.getState().reconcileOwnerTurns(mainKey, []).turns.length, 0);
 
   // 旧授权代次（authEpoch=1）在途异步回调必须被全部拒收
-  assert.equal(store.getState().setPending(mainKey, { clientMessageId: "c-stale", state: "sending", authEpoch: 1 }), false);
+  assert.equal(store.getState().setPending(mainKey, { clientMessageId: "c-stale", threadId: "t-fresh", state: "sending", authEpoch: 1 }), false);
   assert.equal(store.getState().setActivity(mainKey, { busy: true }, 1), false);
   assert.equal(store.getState().pushDeferredError(mainKey, { turnId: "t-old", message: "旧错误", authEpoch: 1 }), false);
   assert.equal(store.getState().ingestProtocolRequests(mainKey, [{ id: "old-req", method: "item/fileChange/requestApproval" }], { authEpoch: 1 }), false);
@@ -853,8 +859,8 @@ test("receiptStore：多面板 ownerKey（main / side:<threadId>）严格隔离�
   assert.deepEqual(Object.keys(store.getState().owners), []);
 
   // 新授权代次（authEpoch=2）正常写入
-  assert.equal(store.getState().setPending(mainKey, { clientMessageId: "c-fresh", state: "sending", authEpoch: 2 }), true);
-  assert.equal(selectOwnerPending(mainKey)(store.getState())?.clientMessageId, "c-fresh");
+  assert.equal(store.getState().setPending(mainKey, { clientMessageId: "c-fresh", threadId: "t-fresh", state: "sending", authEpoch: 2 }), true);
+  assert.equal(selectTargetPending(mainKey, freshTarget)(store.getState())?.clientMessageId, "c-fresh");
 });
 
 /* ============================================================================
@@ -1085,7 +1091,7 @@ test("LP-0007：registerHistoryHostHooks 生产全量登记，且编辑提交在
     ["turn-1", "turn-2-new"],
     "历史最新页命中已确认 editClientId 后必须裁掉旧分支并原位落盘新轮次",
   );
-  assert.equal(receiptStore.getState().owners[MAIN_RECEIPT_OWNER_KEY]?.pending ?? null, null, "确认历史页落地后须清理在途 editMessage pending");
+  assert.equal(targetPending(receiptStore, MAIN_RECEIPT_OWNER_KEY, threadId), null, "确认历史页落地后须清理在途 editMessage pending");
   assert.equal(msgEditProtoMod.isMessageEditApplied(threadId, editClientId), true, "确认历史页落地后须标记编辑已幂等应用");
 
   // 3) 验证 createWorkspaceHistoryHostHooks 10 个回调均可真实执行并产生预期副作用
@@ -4266,8 +4272,8 @@ test("LP-0492：失败输入恢复在 recoveryRef 缺草稿时抛错保留原回
   const missingOut = await fx.composer.pollPendingReceipt("main", "rcpt-492-missing", { threadId: "t-492", clientUserMessageId: "cid-492-missing" });
   assert.equal(missingOut.state, "failed");
   assert.equal(missingOut.message, "本地草稿暂时无法读取，原回执已保留。请恢复存储后再核对，勿重新发送。");
-  assert.equal(fx.receipt.getState().owners.main?.pending?.receiptId, "rcpt-492-missing", "草稿无法读取时严禁清除原回执");
-  assert.equal(fx.receipt.getState().owners.main?.pending?.state, "failed", "原回执须保持 failed 态不可回退为 unknown");
+  assert.equal(targetPending(fx.receipt, "main", "t-492")?.receiptId, "rcpt-492-missing", "草稿无法读取时严禁清除原回执");
+  assert.equal(targetPending(fx.receipt, "main", "t-492")?.state, "failed", "原回执须保持 failed 态不可回退为 unknown");
   assert.ok(
     fx.timers.some(t => !t.cleared && t.ms === 5000),
     "草稿读取失败保留原回执时须预约 5 秒后重试",
@@ -4284,8 +4290,8 @@ test("LP-0492：失败输入恢复在 recoveryRef 缺草稿时抛错保留原回
     draft: { text: bigText },
   });
   assert.equal(bigOut.status, "failed");
-  assert.ok(fxQuota.receipt.getState().owners.main?.pending, "恢复存储失败时必须保留原 pending 回执");
-  assert.equal(fxQuota.receipt.getState().owners.main?.pending?.state, "failed");
+  assert.ok(targetPending(fxQuota.receipt, "main", "t-492-big"), "恢复存储失败时必须保留原 pending 回执");
+  assert.equal(targetPending(fxQuota.receipt, "main", "t-492-big")?.state, "failed");
   fxQuota.composer.dispose();
 
   // 3) pendingHooks.recoverFailedInput：草稿可读且目标空槽自动回填并清理 failed 记录；目标非空不一致时不覆盖并保留 failed 记录
@@ -4513,7 +4519,7 @@ test("LP-0568：可靠提交并发防重提交（reserveReceipt）、selectionTo
     err => err?.notSubmitted === true && /待确认/.test(err.message),
   );
   assert.equal(calls.length, 0, "并发拦截不得发起第二次 POST");
-  assert.equal(fx.receipt.getState().owners.main?.pending?.receiptId, "rcpt-existing", "并发拦截不得覆盖原 pending 回执");
+  assert.equal(targetPending(fx.receipt, "main", "t-568")?.receiptId, "rcpt-existing", "并发拦截不得覆盖原 pending 回执");
 
   const conv = convCtrlMod.createConversationController({
     paneId: "main-568",
@@ -4604,7 +4610,7 @@ test("LP-0569：可靠写入 POST 未知/5xx/pending 保留原回执、清 agySe
     draft: { text: "断网未知消息" },
   });
   assert.equal(out.status, "unknown");
-  const pend = fx.receipt.getState().owners.main?.pending;
+  const pend = targetPending(fx.receipt, "main", "antigravity-569");
   assert.ok(pend, "结果未知必须保留原回执");
   assert.equal(pend.agySending, false, "结果未知必须清除 agySending");
   assert.ok(
@@ -4621,7 +4627,7 @@ test("LP-0569：可靠写入 POST 未知/5xx/pending 保留原回执、清 agySe
     reqs.some(p => p.startsWith("/api/receipts/")),
     "轮询必须只读核对 /api/receipts/<id>",
   );
-  assert.equal(fx.receipt.getState().owners.main?.pending, null, "轮询确认送达后应结案清理 pending");
+  assert.equal(targetPending(fx.receipt, "main", "antigravity-569"), null, "轮询确认送达后应结案清理 pending");
 
   // 2) POST 返回 state=pending -> 调度 2000ms 只读核对
   mode = "pending";
@@ -4659,8 +4665,8 @@ test("LP-0570：pollPendingReceipt 完整支持队列操作回执校验与结算
   };
   const pauseOut = await fx.composer.pollPendingReceipt("main", "rcpt-pause-1");
   assert.equal(pauseOut.state, "completed");
-  assert.equal(fx.receipt.getState().owners.main?.pending, null);
-  assert.equal(fx.receipt.getState().owners.main?.confirmedMessages.length, 0, "队列操作绝不能误插 confirmedMessages 正文池");
+  assert.equal(targetPending(fx.receipt, "main", "t-q-570"), null);
+  assert.equal(fx.receipt.getState().owners.main?.confirmedMessages.length ?? 0, 0, "队列操作绝不能误插 confirmedMessages 正文池");
   assert.ok(fx.receiptEvents.some(e => e.evt?.kind === "queue_completed" && e.evt?.action === "pauseQueued"));
 
   // 2) pauseQueued messageId 不匹配 -> 拒绝放行保留 pending 并弹提示
@@ -4675,9 +4681,9 @@ test("LP-0570：pollPendingReceipt 完整支持队列操作回执校验与结算
   nextResp = { state: "completed", result: { ok: true, threadId: "t-q-570", messageId: "other-msg", queuedMessages: [] } };
   const mismatchOut = await fx.composer.pollPendingReceipt("main", "rcpt-pause-mismatch");
   assert.equal(mismatchOut.state, "unknown");
-  assert.equal(fx.receipt.getState().owners.main?.pending?.receiptId, "rcpt-pause-mismatch", "messageId 不匹配必须保留 pending");
+  assert.equal(targetPending(fx.receipt, "main", "t-q-570")?.receiptId, "rcpt-pause-mismatch", "messageId 不匹配必须保留 pending");
   assert.ok(fx.notices.some(n => n.isErr && /会话或消息不匹配/.test(n.msg)));
-  fx.receipt.getState().clearPending("main");
+  fx.receipt.getState().clearPendingForTarget("main", buildReceiptTargetKey({ threadId: "t-q-570" }));
 
   // 3) removeQueued(returnDraft: true) -> 调用 applyWithdrawnQueuedMessageDraft（带 fallbackDraft）
   fx.receipt.getState().setPending("main", {
@@ -4805,8 +4811,8 @@ test("LP-0571：pollPendingReceipt 完整结算 create/editMessage/setGoal 与 C
     fx.notices.some(n => /未找到原目标回执/.test(n.msg)),
     "setGoal 404 必须提示未找到原目标回执并保留原请求",
   );
-  assert.equal(fx.receipt.getState().owners.main?.pending?.receiptId, "rcpt-goal-404");
-  fx.receipt.getState().clearPending("main");
+  assert.equal(targetPending(fx.receipt, "main", "t-goal")?.receiptId, "rcpt-goal-404");
+  fx.receipt.getState().clearPendingForTarget("main", buildReceiptTargetKey({ threadId: "t-goal" }));
 
   // 4) Claude / AGY steerQueued 404 双源原生核对（queue 已移出 + history 含原生非 pending userMessage -> confirmQueuedSteerDisplay + steer_404_confirmed）
   const agyTid = "antigravity-11111111-2222-4333-8444-555555555555";
@@ -4831,7 +4837,7 @@ test("LP-0571：pollPendingReceipt 完整结算 create/editMessage/setGoal 与 C
   };
   const steerOut = await fx.composer.pollPendingReceipt("main", "rcpt-steer-404");
   assert.equal(steerOut.state, "completed");
-  assert.equal(fx.receipt.getState().owners.main?.pending, null);
+  assert.equal(targetPending(fx.receipt, "main", agyTid), null);
   assert.ok(fx.queueCalls.some(c => c.kind === "confirmQueuedSteerDisplay" && c.mid === "q-steer-1"));
   assert.ok(fx.receiptEvents.some(e => e.evt?.kind === "steer_404_confirmed" && e.tid === agyTid));
 
@@ -4847,7 +4853,7 @@ test("LP-0571：pollPendingReceipt 完整结算 create/editMessage/setGoal 与 C
   });
   await fx.composer.pollPendingReceipt("main", "rcpt-pause-404");
   assert.equal(reqLog.length, 1, "非 steerQueued 遇 404 不得额外发 /api/read/queue、/api/read/history 或 /api/read/sendState");
-  assert.equal(fx.receipt.getState().owners.main?.pending?.receiptMissing, true);
+  assert.equal(targetPending(fx.receipt, "main", agyTid)?.receiptMissing, true);
   fx.composer.dispose();
 });
 
@@ -4906,7 +4912,7 @@ test("LP-0572：send 与 editMessage 回执 404 经 /api/read/sendState 完整�
   };
   const agyFail = await fx.composer.pollPendingReceipt("main", "rcpt-404-agy-fail");
   assert.equal(agyFail.state, "failed");
-  assert.equal(fx.receipt.getState().owners.main?.pending, null);
+  assert.equal(targetPending(fx.receipt, "main", agyId), null);
   assert.ok(
     fx.queueCalls.some(c => c.kind === "cancelMessageEdit"),
     "编辑失败恢复前须关闭行内编辑",
@@ -4976,14 +4982,14 @@ test("LP-0572：send 与 editMessage 回执 404 经 /api/read/sendState 完整�
   sendStateResp = { threadId: claudeId, clientUserMessageId: "cid-unconfirmed", deliveryState: "unknown", confirmed: false };
   const unconfirmed = await fx.composer.pollPendingReceipt("main", "rcpt-unconfirmed");
   assert.equal(unconfirmed.state, "unknown");
-  assert.equal(fx.receipt.getState().owners.main?.pending?.receiptMissing, true);
+  assert.equal(targetPending(fx.receipt, "main", claudeId)?.receiptMissing, true);
   assert.ok(
     fx.timers.some(t => !t.cleared && t.ms === 5000),
     "404 未确认必须预约 5 秒自动重试",
   );
 
   // 6) 第二轮回归（LP-0572）：AGY send 404 经 /api/read/sendState 返回明确失败时，接入 onAutoRestoreDraft 后直接把草稿恢复到输入框并清掉冗余恢复条
-  fx.receipt.getState().clearPending("main");
+  fx.receipt.getState().clearPendingForTarget("main", buildReceiptTargetKey({ threadId: claudeId }));
   const autoRestoredAgy = [];
   fx.composer.setRuntimeHooks({
     onAutoRestoreDraft: async (tid, nextDraft) => {
@@ -5010,7 +5016,7 @@ test("LP-0572：send 与 editMessage 回执 404 经 /api/read/sendState 完整�
   };
   const agySendFail = await fx.composer.pollPendingReceipt("main", "rcpt-agy-572");
   assert.equal(agySendFail.state, "failed");
-  assert.equal(fx.receipt.getState().owners.main?.pending, null);
+  assert.equal(targetPending(fx.receipt, "main", agyId), null);
   assert.deepEqual(autoRestoredAgy, [{ tid: agyId, text: "LPV_AGY_FAIL_DRAFT_572" }], "AGY 404 确认失败后必须自动恢复草稿到空输入框");
   assert.equal(
     (await fx.composer.listFailedRecoveries(agyId)).some(r => r.draft.text === "LPV_AGY_FAIL_DRAFT_572"),
@@ -5018,7 +5024,7 @@ test("LP-0572：send 与 editMessage 回执 404 经 /api/read/sendState 完整�
     "自动恢复至输入框后不得残留冗余失败恢复条",
   );
   // 6b) 第二轮回归（LP-0572）：冷加载时宿主尚未注册 onAutoRestoreDraft 或尚未切入该会话（返回 inactive），仍须落盘草稿并清掉冗余恢复条
-  fx.receipt.getState().clearPending("main");
+  fx.receipt.getState().clearPendingForTarget("main", buildReceiptTargetKey({ threadId: agyId }));
   await fx.composer.deleteDraft(agyId);
   fx.composer.setRuntimeHooks({ onAutoRestoreDraft: undefined });
   fx.receipt.getState().setPending("main", {
@@ -6431,7 +6437,7 @@ test("LP-0054：跨 queueEpoch 迟到快照（事件与发送回执）保持排�
   });
   bridge.receive({ method: "remote/threadReverted", params: { threadId } });
   assert.equal(liveStore.getState().byThreadId[threadId], undefined, "remote/threadReverted 必须清除运行态切片");
-  assert.equal(receiptStore.getState().owners[MAIN_RECEIPT_OWNER_KEY]?.pending ?? null, null, "remote/threadReverted 必须清理 pending");
+  assert.equal(targetPending(receiptStore, MAIN_RECEIPT_OWNER_KEY, threadId), null, "remote/threadReverted 必须清理 pending");
 
   // 5) 生产总装接线核对
   const latestRuntimeSrc = fs.readFileSync(path.resolve("apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts"), "utf8");
@@ -10357,7 +10363,7 @@ test("LP-0089：[M4-10C] send_404_confirmed 主/侧一致：send 回执 404 经 
     const reconciled = fx.receipt.getState().reconcileOwnerTurns(ownerKey, fx.live.getState().byThreadId[threadId]?.turns ?? [], { threadId }).turns;
     const bodyText = reconciled.flatMap(t => t.items.map(it => it.text ?? "")).join("\n");
     const result = {
-      pendingCleared: fx.receipt.getState().owners[ownerKey]?.pending === null,
+      pendingCleared: targetPending(fx.receipt, ownerKey, threadId) === null,
       occurrences: bodyText.split("404补认送达正文").length - 1,
       sendStateCalled,
       reloadedThread: fx.reloads.filter(r => r.tid === threadId).length >= 1,
@@ -10506,7 +10512,7 @@ test("LP-0056：回执结算与 404 sendState 遇跨 epoch needsReload/queueSync
     false,
     "发送中未获成功回执不得提前插正文",
   );
-  fx.receipt.getState().clearPending(ownerB3);
+  fx.receipt.getState().clearPendingForTarget(ownerB3, buildReceiptTargetKey({ threadId: "thread-b3-send" }));
   fx.receipt.getState().recordConfirmedMessage(ownerB3, {
     clientMessageId: "client-b3-1",
     threadId: "thread-b3-send",
@@ -10820,7 +10826,7 @@ test("LP-0290：Claude/AGY send 与 editMessage 未知/pending/404 回执自动�
       assert.equal((await fx.composer.loadDraft(claudeTid))?.text, `未送达稿-${action}`, `${action}：输入必须自动恢复至空草稿槽位（LP-0572）`);
       assert.equal((await fx.composer.listFailedRecoveries(claudeTid)).length, 0, `${action}：自动落盘后不得残留冗余失败恢复条`);
     }
-    assert.equal(fx.receipt.getState().owners.main?.pending, null, `${action}：锁定必须解除`);
+    assert.equal(targetPending(fx.receipt, "main", claudeTid), null, `${action}：锁定必须解除`);
     assert.match(fx.notices.at(-1)?.msg ?? "", /消息没有送达/);
     assert.equal(fx.notices.at(-1)?.isErr, true);
     assert.ok(!reqs.some(r => r.path.startsWith("/api/action/")), "绝不自动重发");
@@ -10855,7 +10861,7 @@ test("LP-0290：Claude/AGY send 与 editMessage 未知/pending/404 回执自动�
     const out = await fx.composer.pollPendingReceipt("main", "send-receipt-1");
     assert.equal(out.state, "unknown");
     assert.equal((await fx.composer.listFailedRecoveries(claudeTid)).length, 0);
-    assert.equal(fx.receipt.getState().owners.main?.pending?.receiptId, "send-receipt-1");
+    assert.equal(targetPending(fx.receipt, "main", claudeTid)?.receiptId, "send-receipt-1");
     assert.deepEqual(
       fx.timers.filter(t => !t.cleared).map(t => t.ms),
       [5000],
@@ -10887,7 +10893,7 @@ test("LP-0290：Claude/AGY send 与 editMessage 未知/pending/404 回执自动�
     });
     const pendOut = await fx.composer.pollPendingReceipt("main", "send-receipt-p");
     assert.equal(pendOut.state, "pending");
-    const afterPend = fx.receipt.getState().owners.main?.pending;
+    const afterPend = targetPending(fx.receipt, "main", claudeTid);
     assert.equal(afterPend?.state, "sending", "正常 pending 轮询绝不能误改成 unknown");
     assert.deepEqual(viewProjMod.projectPendingReceipts(afterPend, { backend: "claude" }), [], "Claude 正常 pending 不展示横幅");
     assert.deepEqual(
@@ -10938,14 +10944,14 @@ test("LP-0290：Claude/AGY send 与 editMessage 未知/pending/404 回执自动�
     const polling = fx.composer.pollPendingReceipt("main", "agy-rcpt-1");
     for (let i = 0; i < 6; i += 1) await Promise.resolve();
     assert.deepEqual(
-      viewProjMod.projectPendingReceipts(fx.receipt.getState().owners.main?.pending, { backend: "antigravity" }),
+      viewProjMod.projectPendingReceipts(targetPending(fx.receipt, "main", agyTid), { backend: "antigravity" }),
       [],
       "先只读核对原生证据期间不得提前闪出待确认横幅",
     );
     sendStateGate({ threadId: agyTid, clientUserMessageId: "client-agy-1", confirmed: true, deliveryState: "accepted", messageId: "native-message" });
     const okOut = await polling;
     assert.equal(okOut.state, "completed");
-    assert.equal(fx.receipt.getState().owners.main?.pending, null);
+    assert.equal(targetPending(fx.receipt, "main", agyTid), null);
     assert.deepEqual(fx.notices, []);
     assert.ok(reqs.every(p => !p.startsWith("/api/action/")));
     fx.composer.dispose();
@@ -10970,7 +10976,7 @@ test("LP-0290：Claude/AGY send 与 editMessage 未知/pending/404 回执自动�
     });
     const failOut = await fx.composer.pollPendingReceipt("main", "agy-rcpt-fail");
     assert.equal(failOut.state, "failed");
-    assert.equal(fx.receipt.getState().owners.main?.pending, null);
+    assert.equal(targetPending(fx.receipt, "main", agyTid), null);
     assert.equal((await fx.composer.loadDraft(agyTid))?.text, "agy 拒绝恢复", "AGY send 失败输入须自动恢复至空草稿槽位（LP-0572）");
     assert.equal((await fx.composer.listFailedRecoveries(agyTid)).length, 0, "自动落盘后不得残留冗余失败恢复条");
     assert.deepEqual(fx.notices, [{ msg: raw, isErr: true }], "AGY 迟到原生拒绝只提示原文一次");
@@ -11002,7 +11008,7 @@ test("LP-0290：Claude/AGY send 与 editMessage 未知/pending/404 回执自动�
     });
     const out = await fx.composer.pollPendingReceipt("main", "rcpt-agy-edit-404");
     assert.equal(out.state, "completed");
-    assert.equal(fx.receipt.getState().owners.main?.pending, null);
+    assert.equal(targetPending(fx.receipt, "main", agyTid), null);
     assert.equal(fx.queueCalls.filter(c => c.kind === "cancelMessageEdit").length, 1, "核对成功后必须退出行内编辑态");
     assert.equal(
       fx.receipt.getState().owners.main?.confirmedMessages.filter(m => m.threadId === agyTid).length,
@@ -11032,7 +11038,7 @@ test("LP-0290：Claude/AGY send 与 editMessage 未知/pending/404 回执自动�
       state: "unknown",
     });
     await fx.composer.pollPendingReceipt("main", "rcpt-agy-edit-unk");
-    assert.equal(fx.receipt.getState().owners.main?.pending?.receiptId, "rcpt-agy-edit-unk");
+    assert.equal(targetPending(fx.receipt, "main", agyTid)?.receiptId, "rcpt-agy-edit-unk");
     assert.deepEqual(
       fx.timers.filter(t => !t.cleared).map(t => t.ms),
       [5000],
@@ -11041,6 +11047,7 @@ test("LP-0290：Claude/AGY send 与 editMessage 未知/pending/404 回执自动�
     let editing = { threadId: agyTid, turnId: "t1", messageId: "m1" };
     let editingDuringRecover = "unset";
     const gaveUp = await fx.composer.giveUpPendingReceipt("main", {
+      threadId: agyTid,
       editingThreadId: agyTid,
       confirm: async () => true,
       onClearEditingMessage: () => {
@@ -11054,7 +11061,7 @@ test("LP-0290：Claude/AGY send 与 editMessage 未知/pending/404 回执自动�
     });
     assert.equal(gaveUp, true);
     assert.equal(editingDuringRecover, null, "放弃等待恢复输入前必须先退出行内编辑态");
-    assert.equal(fx.receipt.getState().owners.main?.pending, null);
+    assert.equal(targetPending(fx.receipt, "main", agyTid), null);
     fx.composer.dispose();
   }
 });
@@ -13244,13 +13251,13 @@ test("[LP-0060][b7] editMessage 404 回退 /api/read/sendState：queued 拒绝�
     // 1) 冷重载（selectedThreadId 尚未落位即 mainThreadId=null）水合不得把同一回执复制成 main 与 side:* 两份
     const hydrated = receiptStore.getState().hydratePersistedPending(realScope, { mainThreadId: null });
     assert.equal(hydrated, 1, "同 ID 待确认回执在 v1 与 elves-pending 同时存在时不得重复水合为双份 owner");
-    assert.equal(receiptStore.getState().owners[`side:${threadId}`]?.pending ?? null, null, "不得多出重复的 side:* 影子待确认回执");
-    assert.equal(receiptStore.getState().owners.main?.pending?.receiptId, receiptId);
+    assert.equal(targetPending(receiptStore, `side:${threadId}`, threadId), null, "不得多出重复的 side:* 影子待确认回执");
+    assert.equal(targetPending(receiptStore, "main", threadId)?.receiptId, receiptId);
 
     // 2) /api/read/sendState 返回 deliveryState="queued" 时绝不误判编辑成功
     const queuedOutcome = await composer.pollPendingReceipt("main", receiptId, { threadId });
     assert.equal(queuedOutcome.state, "unknown");
-    assert.equal(receiptStore.getState().owners.main?.pending?.state, "unknown", "排队证据不得解除 editMessage 待确认回执");
+    assert.equal(targetPending(receiptStore, "main", threadId)?.state, "unknown", "排队证据不得解除 editMessage 待确认回执");
     assert.ok(fakeStorage.getItem(v1Key), "排队证据不得清除持久化待确认回执");
 
     // 3) /api/read/sendState 返回 confirmed=true + deliveryState="accepted" 后必须彻底结案清除内存、v1 与 elves-pending
@@ -13258,7 +13265,7 @@ test("[LP-0060][b7] editMessage 404 回退 /api/read/sendState：queued 拒绝�
     const acceptedOutcome = await composer.pollPendingReceipt("main", receiptId, { threadId });
     assert.equal(acceptedOutcome.state, "completed");
     assert.equal(acceptedOutcome.confirmed, true);
-    assert.equal(receiptStore.getState().owners.main?.pending ?? null, null, "accepted 确认后必须清除主 owner 待确认回执");
+    assert.equal(targetPending(receiptStore, "main", threadId), null, "accepted 确认后必须清除主 owner 待确认回执");
     assert.equal(fakeStorage.getItem(v1Key), null, "accepted 确认后必须从 localStorage 清除 v1 待确认键");
     assert.equal(fakeStorage.getItem("elves-pending"), null, "accepted 确认后必须同步清除 elves-pending，防后续恢复复燃");
 
@@ -13303,7 +13310,7 @@ test("[LP-0060][b7] editMessage 404 回退 /api/read/sendState：queued 拒绝�
     });
     assert.equal(typeof hostHooks.clearStorePending, "function", "pending hostHooks 必须提供 clearStorePending 同步清理回调");
     hostHooks.clearStorePending({ id: "rec-proto-60", payload: { threadId, clientUserMessageId: "cid-proto-60" } });
-    assert.equal(receiptStore.getState().owners.main?.pending ?? null, null, "clearStorePending 必须清除 receiptStore 待确认回执");
+    assert.equal(targetPending(receiptStore, "main", threadId), null, "clearStorePending 必须清除 receiptStore 待确认回执");
     assert.equal(fakeStorage.getItem(v1Key), null, "clearStorePending 必须同步清除持久化键");
   } finally {
     composer.dispose();
@@ -14010,9 +14017,9 @@ test("Milestone-3 会话消息深度边界回归：流式缓释主键帧驱动�
     });
     assert.equal(outcome.state, "completed");
     assert.equal(outcome.confirmed, true);
-    assert.equal(receipts.getState().owners[MAIN_RECEIPT_OWNER_KEY].pending, null, "编辑回执结案后 pending 须清空");
+    assert.equal(targetPending(receipts, MAIN_RECEIPT_OWNER_KEY, tid), null, "编辑回执结案后 pending 须清空");
     assert.equal(
-      receipts.getState().owners[MAIN_RECEIPT_OWNER_KEY].confirmedMessages.length,
+      receipts.getState().getConfirmedMessagesForThread(MAIN_RECEIPT_OWNER_KEY, tid).length,
       0,
       "editMessage 命中原生轮次结案时严禁误走 confirmDirectOrQueued 产生重复蓝色确认气泡",
     );
@@ -14225,7 +14232,7 @@ test("回归：主/侧边编辑区有草稿时点击消息队列引导或暂停�
       // 1) 发起 steerQueued 后，在途收到包含同 clientUserMessageId 的队列事件与原生 userMessage 事件
       const steerPromise = approval.steerQueuedMessage(ownerKey, tid, "q-steer-1");
       await Promise.resolve();
-      const steerPending = fx.receipt.getState().owners[ownerKey]?.pending;
+      const steerPending = targetPending(fx.receipt, ownerKey, tid);
       assert.equal(steerPending?.action, "steerQueued");
       assert.equal(steerPending?.clientMessageId, "cm-steer-1");
 
@@ -14237,7 +14244,7 @@ test("回归：主/侧边编辑区有草稿时点击消息队列引导或暂停�
         },
       });
       assert.equal(cleared.length, 0, `${mode}：steerQueued 收到 thread/queue/changed 不得触发清草稿`);
-      assert.equal(fx.receipt.getState().owners[ownerKey]?.pending?.action, "steerQueued", `${mode}：thread/queue/changed 不得误清 steerQueued pending`);
+      assert.equal(targetPending(fx.receipt, ownerKey, tid)?.action, "steerQueued", `${mode}：thread/queue/changed 不得误清 steerQueued pending`);
 
       bridge.receive({
         method: "item/started",
@@ -14248,7 +14255,7 @@ test("回归：主/侧边编辑区有草稿时点击消息队列引导或暂停�
         },
       });
       assert.equal(cleared.length, 0, `${mode}：steerQueued 收到 item/started 不得触发清草稿`);
-      assert.equal(fx.receipt.getState().owners[ownerKey]?.pending?.action, "steerQueued", `${mode}：item/started 不得误清 steerQueued pending`);
+      assert.equal(targetPending(fx.receipt, ownerKey, tid)?.action, "steerQueued", `${mode}：item/started 不得误清 steerQueued pending`);
 
       bridge.receive({
         method: "turn/started",
@@ -14279,7 +14286,7 @@ test("回归：主/侧边编辑区有草稿时点击消息队列引导或暂停�
 
       assert.equal(directMatched, false, `${mode}：steerQueued 不得被 handleStreamMatchedPending 误结案`);
       assert.equal(cleared.length, 0, `${mode}：steerQueued 在途收到实时流事件不得触发清草稿`);
-      assert.equal(fx.receipt.getState().owners[ownerKey]?.pending?.action, "steerQueued", `${mode}：steerQueued pending 须保留等待自身回执结案`);
+      assert.equal(targetPending(fx.receipt, ownerKey, tid)?.action, "steerQueued", `${mode}：steerQueued pending 须保留等待自身回执结案`);
       assert.equal((await fx.composer.loadDraft(tid))?.text, "编辑区未发送草稿", `${mode}：磁盘草稿不得被 steerQueued 实时流误删`);
 
       resolveSteer();
@@ -14295,7 +14302,7 @@ test("回归：主/侧边编辑区有草稿时点击消息队列引导或暂停�
       });
       const pausePromise = approval.pauseQueuedMessage(ownerKey, tid, "q-pause-1");
       await Promise.resolve();
-      const pausePending = fx.receipt.getState().owners[ownerKey]?.pending;
+      const pausePending = targetPending(fx.receipt, ownerKey, tid);
       assert.equal(pausePending?.action, "pauseQueued");
       bridge.receive({
         method: "thread/queue/changed",
@@ -14305,7 +14312,7 @@ test("回归：主/侧边编辑区有草稿时点击消息队列引导或暂停�
         },
       });
       assert.equal(cleared.length, 0, `${mode}：pauseQueued 在途不得误清草稿`);
-      assert.equal(fx.receipt.getState().owners[ownerKey]?.pending?.action, "pauseQueued");
+      assert.equal(targetPending(fx.receipt, ownerKey, tid)?.action, "pauseQueued");
       resolvePause();
       await pausePromise;
       assert.equal((await fx.composer.loadDraft(tid))?.text, "编辑区未发送草稿", `${mode}：pauseQueued 完成后磁盘草稿仍须保留`);
@@ -14791,7 +14798,8 @@ test("草稿自动保存防抖支持 maxWait、IME 组词挂起、失焦/发送�
       const rawPending = lsMap.get("elves:pending-receipts:v1:scope-reload");
       assert.ok(rawPending, "pending 回执须已持久化");
       const parsedPending = JSON.parse(rawPending);
-      const savedMeta = parsedPending.main?.preSendDraftBaseline;
+      const createBucketKey = `main::${buildReceiptTargetKey({ creating: true, backend: "antigravity", instanceId: "antigravity:local", projectId: "proj-r" })}`;
+      const savedMeta = parsedPending[createBucketKey]?.preSendDraftBaseline;
       assert.equal(savedMeta?.hasSnapshot, true, "pending 回执须携带紧凑 preSendDraftBaseline 元数据");
       assert.equal("storedRecord" in savedMeta, false, "持久化基线不得夹带 storedRecord 大对象");
       ctrl1.dispose();
@@ -14907,7 +14915,7 @@ test("在途 5s 旁路快探（下行黑洞早结案 / 双次快速 404 半开�
       "failed",
       `双次快速 404 经墓碑封口后应自动结案为未送达 failed (apiLog=${JSON.stringify(apiLog)}, notices=${JSON.stringify(fxA.notices)})`,
     );
-    assert.equal(fxA.receipt.getState().owners.main?.pending ?? null, null, "必须自动清除 pending 锁定，不滞留未知黄条");
+    assert.equal(targetPending(fxA.receipt, "main", claudeTid), null, "必须自动清除 pending 锁定，不滞留未知黄条");
     assert.equal((await fxA.composer.loadDraft(claudeTid))?.text, "提交相关代码推送", "原输入草稿必须无损保留");
     assert.equal(apiLog.filter(entry => entry.reqPath === "/api/action/send").length, 1, "严禁自动重发第二次 /api/action/send");
     assert.equal(apiLog.filter(entry => entry.reqPath === "/api/action/abandonReceipt").length, 1, "必须调用一次 /api/action/abandonReceipt 原子封口");
@@ -14968,9 +14976,326 @@ test("在途 5s 旁路快探（下行黑洞早结案 / 双次快速 404 半开�
     probeB.cb();
     const outcomeB = await submitTaskB;
     assert.equal(outcomeB.status, "queued", "旁路查到服务端已完成入队时应提前无感结案为 queued");
-    assert.equal(fxB.receipt.getState().owners.main?.pending ?? null, null);
+    assert.equal(targetPending(fxB.receipt, "main", claudeTid), null);
     fxB.composer.dispose();
   } finally {
     coreStateMod.setSession(prevSession);
   }
+});
+
+test("主面板多会话回执与面板状态隔离：持久化全量恢复、并发不互锁、独立轮询定时器、全会话流核销与精准回退清理", async () => {
+  const storageMap = new Map();
+  const makeStorage = map => ({
+    getItem: key => map.get(key) ?? null,
+    setItem: (key, val) => map.set(key, String(val)),
+    removeItem: key => map.delete(key),
+    get length() {
+      return map.size;
+    },
+    key: idx => [...map.keys()][idx] ?? null,
+  });
+  const seedBlockingOnA = store =>
+    store.getState().setApprovalsAndQuestions("main", {
+      approvals: [
+        {
+          id: "ap-a",
+          method: "item/commandExecution/requestApproval",
+          kind: "command",
+          threadId: "t-iso-a",
+          isElicitation: false,
+          status: "pending",
+          params: null,
+        },
+      ],
+      questions: [
+        {
+          id: "q-a",
+          method: "item/tool/requestUserInput",
+          kind: "elicitation",
+          threadId: "t-iso-a",
+          isAsync: false,
+          isElicitation: true,
+          status: "pending",
+          params: { nativeForm: true },
+        },
+      ],
+    });
+  const scope = "scope-multi-iso";
+  const storage = makeStorage(storageMap);
+  const targetA = buildReceiptTargetKey({ threadId: "t-iso-a" });
+  const targetB = buildReceiptTargetKey({ threadId: "t-iso-b" });
+  const targetNew = buildReceiptTargetKey({ creating: true, backend: "codex", instanceId: "codex:local", projectId: "p-iso" });
+  const sideS = sideReceiptOwnerKey("t-iso-s");
+
+  // 1) 无目标写入/盲清拒绝 + 多目标共存 + 全量持久化 + 兼容旧版单槽字典水合
+  const s1 = createReceiptStore({ storage, scope });
+  assert.equal(s1.getState().setPending("main", { clientMessageId: "no-target", state: "unknown" }), false);
+  assert.equal(s1.getState().setPending("main", { clientMessageId: "c-a", receiptId: "r-a", threadId: "t-iso-a", action: "send", state: "unknown" }), true);
+  assert.equal(s1.getState().setPending("main", { clientMessageId: "c-b", receiptId: "r-b", threadId: "t-iso-b", action: "send", state: "unknown" }), true);
+  assert.equal(
+    s1.getState().setPending("main", {
+      clientMessageId: "c-new",
+      receiptId: "r-new",
+      action: "create",
+      backend: "codex",
+      instanceId: "codex:local",
+      projectId: "p-iso",
+      state: "unknown",
+    }),
+    true,
+  );
+  assert.equal(s1.getState().setPending(sideS, { clientMessageId: "c-s", receiptId: "r-s", threadId: "t-iso-s", action: "send", state: "unknown" }), true);
+  assert.equal("pending" in (s1.getState().owners.main ?? {}), false, "ReceiptOwnerSlice 不得残留单槽 pending 属性");
+  assert.equal(s1.getState().clearPending("main"), false, "main 未指定回执 ID 时严禁盲清全部会话");
+  assert.equal(s1.getState().setPending("main", null), false, "main setPending(null) 严禁盲清全部会话");
+  assert.equal(s1.getState().listPendingEntries("main").length, 3);
+  const s2 = createReceiptStore({ storage, scope });
+  assert.equal(s2.getState().hydratePersistedPending(scope), 4);
+  assert.equal(s2.getState().getPendingForTarget("main", targetA)?.receiptId, "r-a");
+  assert.equal(s2.getState().getPendingForTarget("main", targetB)?.receiptId, "r-b");
+  assert.equal(s2.getState().getPendingForTarget("main", targetNew)?.receiptId, "r-new");
+  assert.equal(s2.getState().getPendingForTarget(sideS, buildReceiptTargetKey({ threadId: "t-iso-s" }))?.receiptId, "r-s");
+
+  const legacyMap = new Map([
+    [
+      "elves:pending-receipts:v1:legacy-iso",
+      JSON.stringify({
+        main: { clientMessageId: "l-m", receiptId: "rl-m", threadId: "t-lm", action: "send", state: "unknown" },
+        "side:t-ls": { clientMessageId: "l-s", receiptId: "rl-s", threadId: "t-ls", action: "send", state: "unknown" },
+      }),
+    ],
+  ]);
+  const legacyStore = createReceiptStore({ storage: makeStorage(legacyMap), scope: "legacy-iso" });
+  assert.equal(legacyStore.getState().hydratePersistedPending("legacy-iso"), 2);
+  assert.equal(legacyStore.getState().findPendingByReceiptId("main", "rl-m")?.threadId, "t-lm");
+  assert.equal(legacyStore.getState().findPendingByReceiptId("side:t-ls", "rl-s")?.threadId, "t-ls");
+
+  // 2) approvals / questions / confirmedMessages 按线程隔离
+  seedBlockingOnA(s2);
+  s2.getState().recordConfirmedMessage("main", { clientMessageId: "cm-a", threadId: "t-iso-a", status: "confirmed", text: "A" });
+  s2.getState().recordConfirmedMessage("main", { clientMessageId: "cm-b", threadId: "t-iso-b", status: "confirmed", text: "B" });
+  assert.equal(s2.getState().getApprovalsForThread("main", "t-iso-b").length, 0);
+  assert.equal(s2.getState().getQuestionsForThread("main", "t-iso-b").length, 0);
+  assert.deepEqual(
+    s2
+      .getState()
+      .getConfirmedMessagesForThread("main", "t-iso-b")
+      .map(m => m.clientMessageId),
+    ["cm-b"],
+  );
+  assert.equal(s2.getState().clearConfirmedMessagesForThread("main", "t-iso-a"), 1);
+  assert.deepEqual(
+    s2
+      .getState()
+      .getConfirmedMessagesForThread("main", "t-iso-b")
+      .map(m => m.clientMessageId),
+    ["cm-b"],
+  );
+
+  // 3) 运行时联动：编辑/队列/引导/分支/权限切换互不阻塞 + 独立 retryTimers + captureReceipt 存活隔离 + recoverPendingSends 全量遍历
+  const approvalMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/approvalController.ts");
+  const authMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/authController.ts");
+  const bridgeMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/eventsBridge.ts");
+  const convMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/conversationController.ts");
+  const catalogMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/composerCatalogController.ts");
+  const sess = resetSweepSessionStore();
+  sess.setState({ selectedThreadId: "t-iso-b", connected: true, readOnly: false, deviceId: "dev-iso" });
+  const live = createThreadLiveStore();
+  live.getState().ingestThreadMeta("t-iso-a", { id: "t-iso-a", backend: "codex", status: { type: "idle" } });
+  live.getState().ingestThreadMeta("t-iso-b", { id: "t-iso-b", backend: "antigravity", status: { type: "idle" } });
+  live.getState().ingestQueueSnapshot("t-iso-b", { queuedMessages: [{ id: "qb-1", clientUserMessageId: "cb-1", text: "B队列" }], authoritative: true });
+  const calls = [];
+  const receipt = createReceiptStore({ storage: null, scope });
+  receipt.getState().setPending("main", {
+    clientMessageId: "c-create",
+    receiptId: "r-create",
+    action: "create",
+    backend: "codex",
+    instanceId: "codex:local",
+    projectId: "p-iso",
+    state: "unknown",
+  });
+  receipt.getState().setPending("main", { clientMessageId: "c-a", receiptId: "r-a", threadId: "t-iso-a", action: "send", state: "unknown" });
+  seedBlockingOnA(receipt);
+  const authDeps = authMod.resolveRuntimeStores({
+    receiptStore: receipt,
+    threadLiveStore: live,
+    sessionStore: sess,
+    transport: { requestJson: async () => ({}), getAuthScope: () => scope, getAuthEpoch: () => receipt.getState().authEpoch },
+  });
+  const capA = authDeps.captureReceipt("main", "r-a");
+  const capUnregistered = authDeps.captureReceipt("main", "r-external-approval");
+  assert.equal(capUnregistered.stale(), false, "无预存 pending 的独立审批或外部回执查询不得误判 stale");
+  receipt.getState().setPending("main", { clientMessageId: "c-x", receiptId: "r-x", threadId: "t-iso-x", action: "send", state: "sending" });
+  assert.equal(capA.stale(), false, "会话 X 写入新回执不得导致会话 A 的 captureReceipt 误判 stale");
+  assert.equal(capUnregistered.stale(), false, "其他会话写入 pending 不得导致独立审批回执查询误判 stale");
+  receipt.getState().clearPending("main", "r-x");
+
+  const fx = createPendingSend02Fixture(async reqPath => {
+    calls.push(reqPath);
+    if (reqPath === "/api/receipts/r-a") return { requestId: "r-a", state: "unknown", result: {} };
+    if (reqPath === "/api/receipts/r-b")
+      return { requestId: "r-b", state: "completed", result: { ok: true, threadId: "t-iso-b", clientUserMessageId: "c-b", deliveryState: "accepted" } };
+    if (reqPath === "/api/action/send")
+      return { requestId: "r-b-ok", state: "completed", result: { ok: true, threadId: "t-iso-b", clientUserMessageId: "c-b-ok", deliveryState: "accepted" } };
+    if (reqPath === "/api/action/setPermissions") throw Object.assign(new Error("timeout"), { code: 0 });
+    return {
+      requestId: reqPath.split("/").pop(),
+      state: "completed",
+      result: {
+        ok: true,
+        threadId: "t-iso-b",
+        turnId: "t2",
+        messageId: "qb-1",
+        sourceThreadId: "t-iso-b",
+        conversationId: "t-iso-b-fork",
+        status: "created",
+        queuedMessages: [],
+      },
+    };
+  });
+  fx.receipt.getState().setPending("main", { clientMessageId: "c-a", receiptId: "r-a", threadId: "t-iso-a", action: "send", state: "unknown" });
+  fx.receipt.getState().setPending("main", { clientMessageId: "c-b", receiptId: "r-b", threadId: "t-iso-b", action: "send", state: "unknown" });
+  await fx.composer.pollPendingReceipt("main", "r-a", { threadId: "t-iso-a", clientUserMessageId: "c-a" });
+  const timerA = fx.timers.find(t => !t.cleared && t.ms === 5000);
+  assert.ok(timerA, "会话 A 须调度 5s 后台轮询定时器");
+  await fx.composer.pollPendingReceipt("main", "r-b", { threadId: "t-iso-b", clientUserMessageId: "c-b" });
+  assert.equal(timerA.cleared, false, "会话 B 结案绝不得取消会话 A 的后台轮询定时器");
+  fx.receipt.getState().setPending("main", { clientMessageId: "c-c", receiptId: "r-c", threadId: "t-iso-c", action: "send", state: "unknown" });
+  calls.length = 0;
+  await fx.composer.recoverPendingSends(async () => {});
+  assert.ok(calls.includes("/api/receipts/r-a") && calls.includes("/api/receipts/r-c"), "recoverPendingSends 须遍历全部未结案回执");
+  fx.composer.dispose();
+
+  const transport = {
+    randomId: () => `iso-${calls.length}`,
+    getAuthScope: () => scope,
+    getAuthEpoch: () => receipt.getState().authEpoch,
+    requestJson: async reqPath => {
+      calls.push(reqPath);
+      if (reqPath === "/api/action/setPermissions") throw Object.assign(new Error("net"), { code: 0 });
+      if (reqPath === "/api/action/forkThread")
+        return {
+          state: "completed",
+          result: { ok: true, status: "created", sourceThreadId: "t-iso-b", threadId: "t-iso-b-fork", conversationId: "t-iso-b-fork" },
+        };
+      return { state: "completed", result: { ok: true, threadId: "t-iso-b", messageId: "qb-1", turnId: "tb-1", queuedMessages: [] } };
+    },
+  };
+  const approval = approvalMod.createApprovalController({
+    transport,
+    receiptStore: receipt,
+    threadLiveStore: live,
+    sessionStore: sess,
+    queueHooks: { confirmAction: async () => true },
+  });
+  const conv = convMod.createConversationController({
+    paneId: "main-iso",
+    paneKind: "main",
+    initialThreadId: "t-iso-b",
+    transport,
+    receiptStore: receipt,
+    threadLiveStore: live,
+    sessionStore: sess,
+  });
+  const catalog = catalogMod.createComposerCatalogController({ transport, receiptStore: receipt, threadLiveStore: live, sessionStore: sess });
+  assert.equal(
+    (await approval.steerQueuedMessage("main", "t-iso-b", "qb-1")).status,
+    "completed",
+    "会话 A 的 create 超时与 nativeForm 问题不得锁死会话 B 引导队列",
+  );
+  assert.equal(
+    (await conv.submitMessageEdit({ threadId: "t-iso-b", turnId: "t1", messageId: "m1", prompt: "编辑B" })).status,
+    "completed",
+    "会话 A 有待确认回执不得阻塞会话 B 编辑重发",
+  );
+  assert.equal((await conv.forkThreadAtTurn("t-iso-b", "t1")).status, "created", "会话 A 的待审批不得误锁 AGY 会话 B 分支");
+  await assert.rejects(() => catalog.setThreadPermissionMode("t-iso-a-perm", "codex:local", "default"), /net/);
+  assert.ok(receipt.getState().getPendingForTarget("main", buildReceiptTargetKey({ threadId: "t-iso-a-perm" })), "权限超时回执须归入自身线程目标桶");
+  assert.equal((await approval.pauseQueuedMessage("main", "t-iso-b", "qb-1")).status, "completed", "会话 A-perm 权限超时不得阻塞会话 B 队列写操作");
+  receipt.getState().setPending("main", {
+    clientMessageId: "c-unlock-a",
+    receiptId: "r-unlock-a",
+    threadId: "t-iso-a",
+    action: "pauseQueued",
+    receiptMissing: true,
+    state: "unknown",
+  });
+  receipt.getState().setPending("main", {
+    clientMessageId: "c-unlock-b",
+    receiptId: "r-unlock-b",
+    threadId: "t-iso-b",
+    action: "pauseQueued",
+    receiptMissing: true,
+    state: "unknown",
+  });
+  assert.equal(await approval.manualUnlockPendingQueueReceipt("main", { threadId: "t-iso-a" }), true);
+  assert.equal(targetPending(receipt, "main", "t-iso-a"), null);
+  assert.equal(targetPending(receipt, "main", "t-iso-b")?.receiptId, "r-unlock-b", "人工解锁会话 A 不得误解锁会话 B");
+
+  // 4) 实时流后台自动静默核销（选中会话为 B，收到 A 的原生消息仍自动核销 A）+ 单会话 threadReverted 隔离清理
+  receipt.getState().setPending("main", { clientMessageId: "c-stream-a", receiptId: "r-stream-a", threadId: "t-iso-a", action: "send", state: "unknown" });
+  receipt.getState().pushDeferredError("main", { turnId: "err-a", threadId: "t-iso-a", message: "A错误" });
+  receipt.getState().pushDeferredError("main", { turnId: "err-b", threadId: "t-iso-b", message: "B错误" });
+  const bridge = bridgeMod.createWorkspaceEventsBridge({ receiptStore: receipt, threadLiveStore: live, sessionStore: sess });
+  bridge.receive({
+    method: "item/started",
+    params: { threadId: "t-iso-a", turnId: "ta-1", item: { id: "ua-1", type: "userMessage", clientId: "c-stream-a", text: "A" } },
+  });
+  assert.equal(targetPending(receipt, "main", "t-iso-a"), null, "切到会话 B 时收到会话 A 实时流也须自动静默核销 A");
+  assert.equal(targetPending(receipt, "main", "t-iso-b")?.receiptId, "r-unlock-b");
+  receipt.getState().setPending("main", { clientMessageId: "c-rev-a", receiptId: "r-rev-a", threadId: "t-iso-a", action: "send", state: "unknown" });
+  bridge.receive({ method: "remote/threadReverted", params: { threadId: "t-iso-a" } });
+  assert.equal(targetPending(receipt, "main", "t-iso-a"), null);
+  assert.equal(targetPending(receipt, "main", "t-iso-b")?.receiptId, "r-unlock-b", "remote/threadReverted(A) 不得误清会话 B 的回执");
+  assert.deepEqual(
+    receipt.getState().owners.main.deferredErrors.map(e => e.threadId),
+    ["t-iso-b"],
+    "remote/threadReverted(A) 不得误清会话 B 的延迟错误",
+  );
+
+  // 5) 深层边界 B-1~B-5：多会话并发 stopping 分桶、主/侧同线程互斥、迟到审批不冲当前会话弹窗、resolveSendDisposition 隔离与 thread/deleted 全量清理
+  receipt.getState().setActivity("main", { stopping: true, activeTurnId: "launch-a" }, undefined, targetA);
+  receipt.getState().setActivity("main", { stopping: true }, undefined, targetB);
+  assert.equal(receipt.getState().getActivityForTarget("main", targetA).stopping, true, "会话 B 触发停止不得覆盖丢失会话 A 的在途 stopping");
+  assert.equal(receipt.getState().getActivityForTarget("main", targetB).stopping, true);
+  const dispB = receipt.getState().resolveSendDisposition("main", {
+    threadId: "t-iso-b",
+    confirmedRunning: true,
+    pendingLaunchToken: "launch-b",
+  });
+  const dispA = receipt.getState().resolveSendDisposition("main", {
+    threadId: "t-iso-a",
+    confirmedRunning: true,
+    pendingLaunchToken: "launch-b",
+  });
+  assert.equal(dispB, "direct", "会话 A 的 activeTurnId 不得泄漏为会话 B 的 activeLaunchToken 误判入队");
+  assert.equal(dispA, "enqueue", "会话 A 自身持有不同 activeTurnId 时仍须准确入队");
+  assert.equal(receipt.getState().getBlockingPendingForTarget("side:t-iso-b", targetB)?.receiptId, "r-unlock-b", "同线程主/侧面板须共享防重提交保护");
+  assert.equal(receipt.getState().getBlockingPendingForTarget("side:t-iso-a", targetA), null, "不同线程侧边面板不得被会话 B 误锁");
+
+  // 主面板已切到会话 B（持有审批 req-b）时，会话 A 迟到审批响应不得冲掉会话 B 在 main 的审批弹窗
+  sess.getState().syncFromCoreState({ selectedThreadId: "t-iso-b", connected: true, readOnly: false, deviceId: "dev-iso" });
+  receipt.getState().ingestProtocolRequests("main", [{ id: "req-b", method: "item/commandExecution/requestApproval", params: { threadId: "t-iso-b" } }], {
+    partition: "blocking",
+    threadId: "t-iso-b",
+  });
+  await approval.submitApproval("main", "t-iso-a", { id: "req-a", method: "item/commandExecution/requestApproval" }, { decision: "accept" });
+  assert.equal(receipt.getState().getApprovalsForThread("main", "t-iso-b").length, 1, "后台会话 A 审批返回不得清空当前选中会话 B 的审批弹窗");
+
+  // thread/deleted(B) 须一次性清除 main::thread:B 的 pending、stopping、confirmedMessages、deferredErrors 与审批，且保留会话 A
+  receipt.getState().setPending("main", { clientMessageId: "c-keep-a", receiptId: "r-keep-a", threadId: "t-iso-a", action: "send", state: "unknown" });
+  receipt.getState().recordConfirmedMessage("main", { clientMessageId: "cm-b", threadId: "t-iso-b", text: "B" });
+  bridge.receive({ method: "thread/deleted", params: { threadId: "t-iso-b" } });
+  assert.equal(targetPending(receipt, "main", "t-iso-b"), null, "thread/deleted 须清除主面板对应会话待确认回执");
+  assert.equal(receipt.getState().getActivityForTarget("main", targetB).stopping, false, "thread/deleted 须清除对应会话 stopping 状态");
+  assert.equal(receipt.getState().getConfirmedMessagesForThread("main", "t-iso-b").length, 0, "thread/deleted 须按 threadId 清除已确认消息");
+  assert.equal(receipt.getState().getApprovalsForThread("main", "t-iso-b").length, 0, "thread/deleted 须清除对应会话审批");
+  assert.equal(receipt.getState().owners.main.deferredErrors.length, 0, "thread/deleted 须清除对应会话延迟错误");
+  assert.equal(targetPending(receipt, "main", "t-iso-a")?.receiptId, "r-keep-a", "thread/deleted(B) 不得影响会话 A 的待确认回执");
+  assert.equal(receipt.getState().getActivityForTarget("main", targetA).stopping, true, "thread/deleted(B) 不得清除会话 A 的 stopping 状态");
+
+  approval.dispose();
+  conv.dispose();
+  catalog.dispose();
 });

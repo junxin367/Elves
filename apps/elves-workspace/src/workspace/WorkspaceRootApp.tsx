@@ -72,7 +72,7 @@ import { hasUnsentDraftPayload, readStoredThreadHasUnsentDraft } from "../protoc
 import { resolveConfirmDialogTone, syncNoticeOwner } from "../protocol/ui/host-hooks";
 import { MAIN_RECEIPT_OWNER_KEY, type SidebarStoreHook, isThreadSliceActive, workspaceStores } from "../stores";
 import type { ThreadTurnRecord } from "../stores/threadLiveStore";
-import { buildReceiptTargetKey, isReceiptSending } from "../stores/receiptStore";
+import { type ReceiptTargetViewSlice, buildReceiptTargetKey, buildReceiptTargetViewSlice, isReceiptSending } from "../stores/receiptStore";
 import type { ApprovalDecisionExtra } from "./conversation/ApprovalDock";
 import { ComposerFileMentionStateContext, type FileMentionMenuPhase } from "./conversation/ComposerAutocompleteMenu";
 import { type GoalComposerRecoveryBannerProps, type GoalComposerRecoveryRecord, resolveGoalComposerRecoveryModel } from "./conversation/ComposerAuxBars";
@@ -3403,25 +3403,18 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   );
   const mainTargetActivity = workspaceStores.receipt(s => s.getActivityForTarget(OWNER, mainTargetKey));
   const mainTargetPending = workspaceStores.receipt(s => s.getPendingForTarget(OWNER, mainTargetKey));
-  const receiptOwner = useMemo(
-    () =>
-      rawReceiptOwner
-        ? { ...rawReceiptOwner, pending: mainTargetPending, activities: mainTargetActivity }
-        : mainTargetPending || mainTargetActivity.busy || mainTargetActivity.sending || mainTargetActivity.stopping
-          ? {
-              ownerKey: OWNER,
-              pending: mainTargetPending,
-              activities: mainTargetActivity,
-              deferredErrors: [],
-              approvals: [],
-              questions: [],
-              confirmedMessages: [],
-              blockingRequestsVersion: null,
-              retiredRequestEpochs: [],
-            }
-          : undefined,
-    [mainTargetActivity, mainTargetPending, rawReceiptOwner],
-  );
+  const receiptOwner = useMemo<ReceiptTargetViewSlice | undefined>(() => {
+    const storeState = workspaceStores.receipt.getState();
+    return buildReceiptTargetViewSlice({
+      ownerKey: OWNER,
+      rawOwner: rawReceiptOwner,
+      pending: mainTargetPending,
+      activities: mainTargetActivity,
+      approvals: !creating && selectedThreadId ? storeState.getApprovalsForThread(OWNER, selectedThreadId) : [],
+      questions: !creating && selectedThreadId ? storeState.getQuestionsForThread(OWNER, selectedThreadId) : [],
+      confirmedMessages: !creating && selectedThreadId ? storeState.getConfirmedMessagesForThread(OWNER, selectedThreadId) : [],
+    });
+  }, [creating, mainTargetActivity, mainTargetPending, rawReceiptOwner, selectedThreadId]);
   const transportConnected = sessionState.transportConnected === true;
   // 按 6072e9be6 恢复（UI-023 / composer.js:128 & product-behavior.md 远程项目视图）：
   // 输入区连接态仅反映前后端服务通道与目标后端在线态，不得将新建态「暂无已启用/已探测就绪实例」混同为网络连接中断；
@@ -5569,7 +5562,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     async (threadId: string, reason: string): Promise<boolean> => {
       const cur = inlineOpRef.current;
       if (!cur.editId || cur.editThreadId !== threadId || cur.editBusy) return false;
-      const activePending = workspaceStores.receipt.getState().owners[OWNER]?.pending;
+      const activePending = workspaceStores.receipt.getState().getPendingForTarget(OWNER, buildReceiptTargetKey({ threadId }));
       if (activePending && activePending.action === "editMessage" && activePending.threadId === threadId) return false;
       const latestText = editDraftRef.current.text;
       const latestQuotes = editDraftRef.current.quotes;
@@ -7690,7 +7683,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         },
         onCheckReceipt: async record => {
           if (!record?.id) return;
-          const livePending = workspaceStores.receipt.getState().owners[OWNER]?.pending;
+          const livePending = workspaceStores.receipt.getState().findPendingByReceiptId(OWNER, record.id);
           if (livePending && (livePending.receiptId === record.id || livePending.clientMessageId === record.id)) {
             await composer.pollPendingReceipt(OWNER, record.id, { threadId: selectedThreadId }).finally(() => bumpGoalUiRevision());
             return;
@@ -7707,7 +7700,18 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         },
         onManualVerify: async record => {
           const recoveryThreadId = (goalRecordThreadId(record) as string | null) || null;
-          const livePending = workspaceStores.receipt.getState().owners[OWNER]?.pending;
+          const recoveryPayload = (record.payload ?? {}) as Record<string, unknown>;
+          const recoveryTargetKey = buildReceiptTargetKey(
+            recoveryThreadId
+              ? { threadId: recoveryThreadId }
+              : {
+                  creating: true,
+                  backend: typeof recoveryPayload.backend === "string" ? recoveryPayload.backend : activeBackend,
+                  instanceId: typeof recoveryPayload.instanceId === "string" ? recoveryPayload.instanceId : activeInstanceId,
+                  projectId: typeof recoveryPayload.projectId === "string" ? recoveryPayload.projectId : selectedProjectId,
+                },
+          );
+          const livePending = recoveryTargetKey ? workspaceStores.receipt.getState().getPendingForTarget(OWNER, recoveryTargetKey) : null;
           const livePendingId = livePending?.receiptId ?? livePending?.clientMessageId ?? null;
           const sameThreadOtherPending = Boolean(
             livePending && (!recoveryThreadId || !livePending.threadId || livePending.threadId === recoveryThreadId) && livePendingId !== record.id,
@@ -8566,6 +8570,8 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
             // 按 6072e9be6 恢复（LP-0520）：非 Claude/AGY 不可用/未知/404 回执弹二次确认框并在代次未变时清回执、在线重刷队列/会话。
             void composer.manualConfirmPendingReceipt(OWNER, {
               expectedReceiptId: r.id,
+              targetKey: mainTargetKey,
+              threadId: creating ? null : selectedThreadId,
               isOnline: () => activeConnected,
               getCurrentThreadId: () => workspaceStores.session.getState().selectedThreadId,
             });
@@ -8574,6 +8580,8 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
             // 按 6072e9be6 恢复（LP-0520 / LP-0521）：Claude/AGY 满 180 秒二次确认「放弃并恢复输入」，先恢复原输入草稿再清回执，失败保留回执并还原编辑态。
             void composer.giveUpPendingReceipt(OWNER, {
               expectedReceiptId: r.id,
+              targetKey: mainTargetKey,
+              threadId: creating ? null : selectedThreadId,
               allowEdit: true,
               editingThreadId: inlineOpRef.current.editThreadId,
               onClearEditingMessage: () => {

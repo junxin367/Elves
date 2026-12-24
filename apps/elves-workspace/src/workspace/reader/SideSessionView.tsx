@@ -1,6 +1,6 @@
 import { type ComponentType, type MutableRefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ScrollAnchorController } from "../../engines/virtual/index";
-import { isThreadSliceActive, sideReceiptOwnerKey, workspaceStores } from "../../stores";
+import { type ReceiptTargetViewSlice, buildReceiptTargetKey, isThreadSliceActive, sideReceiptOwnerKey, workspaceStores } from "../../stores";
 import { selectThreadTokenUsageVersion } from "../../stores/threadLiveStore";
 import type { ContextWindowUsageInput } from "../conversation/composerFooterHelpers";
 import type { ConversationDockStageOptionalExtras } from "../conversation/ConversationDockStage";
@@ -57,6 +57,7 @@ import {
   useSideSubmittedDraftClear,
   useSideThreadLoader,
 } from "./SideSessionViewParts";
+import { useSideReceiptOwner } from "./SideSessionViewHooks";
 import { useSideQuoteMessageHandler, useSideScheduledAndFileBindings, useSideSessionOverlayState } from "./useSideSessionBindings";
 
 export {
@@ -85,7 +86,7 @@ export interface SidePaneRuntimeHandle {
 }
 
 type SideThreadSlice = ReturnType<typeof workspaceStores.threadLive.getState>["byThreadId"][string] | undefined;
-type SideReceiptOwner = ReturnType<typeof workspaceStores.receipt.getState>["owners"][string] | undefined;
+type SideReceiptOwner = ReceiptTargetViewSlice | undefined;
 type SideSessionMeta = ReturnType<typeof useSideSessionMeta>;
 
 /** 侧边会话控制器、独立草稿、在线租约、自动已读与状态同步生命周期 Hook。 */
@@ -400,7 +401,7 @@ function useSideComposerActions(params: {
           withdrawFromServer: () => approval.withdrawQueuedMessageToDraft(ownerKey, threadId, item.id),
           reloadQueue: id => approval.reloadQueue(id),
           isOnline: () => paneOnline,
-          hasActiveReceipt: () => Boolean(workspaceStores.receipt.getState().owners[ownerKey]?.pending),
+          hasActiveReceipt: () => Boolean(threadId && workspaceStores.receipt.getState().getPendingForTarget(ownerKey, buildReceiptTargetKey({ threadId }))),
           isCurrentThread: () => true,
           showNotice: (msg, isErr) => onNotice?.(msg, isErr),
           onApplyDraft: (nextDraft, insertBeforeIds) => {
@@ -650,7 +651,7 @@ export function SideSessionView(props: SideSessionViewProps) {
 
   const threadSlice = workspaceStores.threadLive(state => (threadId ? state.byThreadId[threadId] : undefined));
   const tokenUsageVersion = workspaceStores.threadLive(selectThreadTokenUsageVersion(threadId || null));
-  const receiptOwner = workspaceStores.receipt(state => state.owners[ownerKey]);
+  const { sideTargetKey, receiptOwner } = useSideReceiptOwner(ownerKey, threadId, tab.id);
   useSyncAcceptedQueueMessages(ownerKey, threadId, threadSlice?.queue.messages, authState.authEpoch);
 
   const [dockMode, setDockMode] = useState<ApprovalDockMode>("card");
@@ -764,6 +765,7 @@ export function SideSessionView(props: SideSessionViewProps) {
   const draftAndFileHandlers = createSideDraftAndFileHandlers({
     backend: meta.backend,
     updateDraft: runtime.updateDraft,
+    warm: { composer, threadId, instanceId: meta.instanceId, capabilities: authState.capabilities },
     onNotice,
     onOpenFile,
   });
@@ -912,7 +914,7 @@ export function SideSessionView(props: SideSessionViewProps) {
       onReleaseExternalWriter={sideOwnership.onRelease}
       pendingReceipts={combinedSidePendingReceipts}
       onCheckPendingReceipt={r => void composer.pollPendingReceipt(ownerKey, r.id, { threadId })}
-      onGiveUpPendingReceipt={() => void composer.abandonPendingReceipt(ownerKey)}
+      onGiveUpPendingReceipt={() => void composer.abandonPendingReceipt(ownerKey, { targetKey: sideTargetKey, threadId })}
       // 按 6072e9be6 基线对齐（composer-view-model.js:842）：向侧边会话上下文圆环及「+」/「/」压缩菜单透传当前侧边线程 tokenUsage，避免显示空态 "—"。
       contextWindowInfo={(rawThread?.tokenUsage as ContextWindowUsageInput | null | undefined) ?? null}
       composerMetrics={composerMetrics}

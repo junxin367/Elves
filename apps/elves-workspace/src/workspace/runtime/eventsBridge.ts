@@ -588,10 +588,19 @@ class WorkspaceEventsBridgeImpl {
     return owners;
   }
 
+  private resolvePendingOwnersForThread(threadId: string): readonly ReceiptOwnerKey[] {
+    const owners = new Set<ReceiptOwnerKey>([MAIN_RECEIPT_OWNER_KEY, sideReceiptOwnerKey(threadId)]);
+    for (const ownerKey of this.resolveOwners(threadId)) {
+      owners.add(ownerKey);
+    }
+    return [...owners];
+  }
+
   private resolvePendingIfMatched(threadId: string, items: readonly ThreadTurnItem[], queued?: readonly ThreadQueueMessage[]): boolean {
     let resolved = false;
-    for (const ownerKey of this.resolveOwners(threadId)) {
-      const pending = this.receiptStore.getState().owners[ownerKey]?.pending;
+    const targetKey = buildReceiptTargetKey({ threadId });
+    for (const ownerKey of this.resolvePendingOwnersForThread(threadId)) {
+      const pending = this.receiptStore.getState().getPendingForTarget(ownerKey, targetKey);
       if (!pending || pending.threadId !== threadId) continue;
       const action = pending.action ?? "send";
       // 仅主/侧边输入提交（send / editMessage）允许由实时流按 clientMessageId 核销；
@@ -836,8 +845,7 @@ class WorkspaceEventsBridgeImpl {
       const deviceId = this.options.transport?.getDeviceId?.() ?? this.sessionStore.getState().deviceId ?? undefined;
       clearEvictedEditTurns(threadId);
       this.clearThreadLiveRuntime(threadId, touched);
-      this.receiptStore.getState().removeOwner(sideReceiptOwnerKey(threadId));
-      this.receiptStore.getState().removeConfirmedMessages(MAIN_RECEIPT_OWNER_KEY, [threadId]);
+      this.receiptStore.getState().purgeThreadState(threadId);
       this.sidebarStore.getState().resolveDeletionOutcome(threadId, { ok: true, deleted: true, threadId, receiptState: "completed" });
       touched.add("sidebar");
       this.options.onThreadDeleted?.(threadId, { deviceId, thread: previousThread });
@@ -920,10 +928,11 @@ class WorkspaceEventsBridgeImpl {
       }
       clearEvictedEditTurns(threadId);
       this.clearThreadLiveRuntime(threadId, touched);
-      for (const ownerKey of this.resolveOwners(threadId)) {
-        this.receiptStore.getState().clearPending(ownerKey);
-        this.receiptStore.getState().clearDeferredErrors(ownerKey);
+      const threadTargetKey = buildReceiptTargetKey({ threadId });
+      for (const ownerKey of this.resolvePendingOwnersForThread(threadId)) {
+        this.receiptStore.getState().clearPendingForTarget(ownerKey, threadTargetKey);
       }
+      this.receiptStore.getState().discardDeferredErrorsForThread(threadId);
       this.options.onThreadReverted?.(threadId, params);
       return this.result(method, threadId, touched);
     }
@@ -1051,8 +1060,9 @@ class WorkspaceEventsBridgeImpl {
     readonly messageId: string | null;
     readonly hasReceipt: boolean;
   } | null {
-    for (const ownerKey of this.resolveOwners(threadId)) {
-      const pending = this.receiptStore.getState().owners[ownerKey]?.pending;
+    const threadTargetKey = buildReceiptTargetKey({ threadId });
+    for (const ownerKey of this.resolvePendingOwnersForThread(threadId)) {
+      const pending = this.receiptStore.getState().getPendingForTarget(ownerKey, threadTargetKey);
       if (pending && pending.action === "editMessage" && pending.threadId === threadId) {
         const clientMessageId = pending.clientMessageId || pending.editPayload?.clientUserMessageId || null;
         const turnId = pending.editPayload?.turnId || (editingMessage?.threadId === threadId ? editingMessage.turnId : null) || null;

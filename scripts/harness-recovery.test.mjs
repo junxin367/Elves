@@ -7,7 +7,7 @@ ensureWorkspaceTsHooks();
 const runtime = file => importWorkspaceModule(`apps/elves-workspace/src/workspace/runtime/${file}.ts`);
 const { createAuthController } = await runtime("authController");
 const { createWorkspaceEventsBridge } = await runtime("eventsBridge");
-const { createReceiptStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/receiptStore.ts");
+const { createReceiptStore, buildReceiptTargetKey } = await importWorkspaceModule("apps/elves-workspace/src/stores/receiptStore.ts");
 const { createThreadLiveStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/threadLiveStore.ts");
 
 test("本机 401：同身份仅续签一次并保留现场，设备重新创建后清除旧数据", async () => {
@@ -41,7 +41,7 @@ test("本机 401：同身份仅续签一次并保留现场，设备重新创建�
   await auth.handleUnauthorized();
   assert.equal(renewals, 1);
   assert.deepEqual(resets, []);
-  assert.equal(receiptStore.getState().owners.main.pending.receiptId, "receipt");
+  assert.equal(receiptStore.getState().getPendingForTarget("main", buildReceiptTargetKey({ threadId: "a" })).receiptId, "receipt");
   assert.equal(receiptStore.getState().authEpoch, before.authEpoch);
   assert.equal(liveStore.getState().byThreadId.a, live);
   createdAtMs++;
@@ -146,7 +146,7 @@ test("核对发送回执时拒绝错配 requestId，不把旧操作当成已送�
   });
   const outcome = await composer.pollPendingReceipt("main", "expected");
   assert.equal(outcome.state, "unknown");
-  assert.equal(receiptStore.getState().owners.main.pending.receiptId, "expected");
+  assert.equal(receiptStore.getState().getPendingForTarget("main", buildReceiptTargetKey({ threadId: "a" })).receiptId, "expected");
   composer.dispose();
 });
 
@@ -177,7 +177,7 @@ for (const action of ["send", "steerQueued"]) {
       action === "send" ? { threadId: "a", clientUserMessageId: "m", confirmed: true, deliveryState: "accepted" } : { requestId: "old", state: "failed" },
     );
     await read;
-    assert.equal(receiptStore.getState().owners.main.pending?.receiptId, "new");
+    assert.equal(receiptStore.getState().getPendingForTarget("main", buildReceiptTargetKey({ threadId: "a" }))?.receiptId, "new");
     bundle.dispose();
   });
 }
@@ -245,7 +245,7 @@ test("重连并发核对原发送、审批、排队和压缩回执，404 只读 
   await Promise.all([bundle.recoverReceipts(), bundle.recoverReceipts()]);
   assert.equal(submitted.length, 3);
   assert.deepEqual(calls.sort(), ["/api/read/queue", "/api/read/sendState", ...submitted.map(id => `/api/receipts/${id}`), "/api/receipts/send"].sort());
-  assert.equal(receiptStore.getState().owners.main.pending, null);
+  assert.equal(receiptStore.getState().getPendingForTarget("main", buildReceiptTargetKey({ threadId: "a" })), null);
   assert.equal(threadLiveStore.getState().byThreadId.a.queue.messages[0].id, "new");
   assert.equal(bundle.conversation.getCompactionRecord("a").state, "running");
   bundle.dispose();

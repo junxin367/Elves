@@ -585,12 +585,7 @@ export function restoreWorkspacePendingReceipts(params: {
   restoreStoredPending();
   const hydratedCount = store.getState().hydratePersistedPending(targetScope, { mainThreadId: params.mainThreadId ?? null });
   const state = store.getState();
-  const candidates = [
-    ...Object.values(state.owners)
-      .map(slice => slice?.pending)
-      .filter((entry): entry is NonNullable<typeof entry> => Boolean(entry)),
-    ...Object.values(state.pendingsByTarget),
-  ];
+  const candidates = state.listPendingEntries().map(item => item.entry);
   let syncedCount = 0;
   for (const entry of candidates) {
     const id = (entry.receiptId || entry.clientMessageId || "").trim();
@@ -677,7 +672,7 @@ export function hasWorkspaceThreadDeletionConflict(threadId: string, deps: Works
     sideOwner?.activities.busy === true ||
     sideOwner?.activities.stopping === true;
   const storeSidebarBusy = Boolean(sbState.priorityClearingScope) || Boolean(sidebarBusy);
-  const storePendingReceipt = receiptOwners.some(owner => owner?.pending?.threadId === id);
+  const storePendingReceipt = receiptState.listPendingEntries().some(item => item.entry.threadId === id);
   const storeCompactionLocked = Boolean((liveSlice?.compaction?.state && liveSlice.compaction.state !== "idle") || liveSlice?.compaction?.active === true);
   const storeApprovalOrQuestionInFlight = receiptOwners.some(
     owner =>
@@ -3187,9 +3182,13 @@ function createRuntimeAssembly(
     isEditingSupported: () => caps().scheduledMessageEditing === true,
     isReadOnly: tid => bundle.auth.getState().readOnly === true || getSession().readOnly === true || (tid ? threadReadOnly(tid) : false),
     isBusyOrLocked: tid => {
-      const owners = workspaceStores.receipt.getState().owners;
-      const owner = tid && tid !== getSession().selectedThreadId ? owners.side : owners.main;
-      return Boolean(owner?.pending && owner.pending.state !== "failed");
+      const receiptState = workspaceStores.receipt.getState();
+      const targetId = typeof tid === "string" ? tid.trim() : "";
+      if (!targetId) return false;
+      const targetKey = buildReceiptTargetKey({ threadId: targetId });
+      const pending =
+        receiptState.getPendingForTarget(MAIN_RECEIPT_OWNER_KEY, targetKey) ?? receiptState.getPendingForTarget(sideReceiptOwnerKey(targetId), targetKey);
+      return Boolean(pending && pending.state !== "failed");
     },
     getSelectedThreadId: () => getSession().selectedThreadId,
     getAuthConnectionKey: () => JSON.stringify([bundle.auth.getState().authScope || bundle.auth.getState().deviceId || "", getNativeConnectionVersion()]),

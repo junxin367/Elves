@@ -283,19 +283,22 @@ export function resolveRuntimeStores(options: BaseRuntimeControllerOptions, defa
     transport: options.transport,
     liveStore: options.threadLiveStore ?? useThreadLiveStore,
     receiptStore,
-    // 查询回执与 404 二次补证共用同一份身份，不能用 clientMessageId 单独识别重试后的操作。
+    // 查询回执与 404 二次补证共用同一份身份，按 receiptId 精准捕获，避免同 owner 下其他会话写入导致误判 stale；
+    // 若捕获时无预存 pending（如独立审批或外部恢复记录只读查回执），只要代次未变且期间未插入同 ID 条目则保持有效。
     captureReceipt(ownerKey: string, receiptId: string) {
-      const { authEpoch, owners } = receiptStore.getState();
-      const pending = owners[ownerKey]?.pending;
+      const { authEpoch, findPendingByReceiptId } = receiptStore.getState();
+      const pending = findPendingByReceiptId(ownerKey, receiptId);
       const stale = () => {
         const current = receiptStore.getState();
-        const active = current.owners[ownerKey]?.pending;
+        if (current.authEpoch !== authEpoch) return true;
+        const active = current.findPendingByReceiptId(ownerKey, receiptId);
+        if (!pending) return active !== null;
         return (
-          current.authEpoch !== authEpoch ||
-          (pending?.receiptId != null && pending.receiptId !== receiptId) ||
-          active?.receiptId !== pending?.receiptId ||
-          active?.clientMessageId !== pending?.clientMessageId ||
-          active?.threadId !== pending?.threadId
+          !active ||
+          (pending.receiptId != null && pending.receiptId !== receiptId) ||
+          active.receiptId !== pending.receiptId ||
+          active.clientMessageId !== pending.clientMessageId ||
+          active.threadId !== pending.threadId
         );
       };
       return { authEpoch, pending, stale };

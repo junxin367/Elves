@@ -6052,7 +6052,9 @@ test("[LP-0289] 历史消息编辑提交返回 500 失败后写入失败恢复�
     transport: {
       requestJson: async apiPath => {
         if (apiPath === "/api/action/editMessage") {
-          capturedPendingDuringRequest = receiptStore.getState().owners[receiptStoreMod.MAIN_RECEIPT_OWNER_KEY]?.pending ?? null;
+          capturedPendingDuringRequest = receiptStore
+            .getState()
+            .getPendingForTarget(receiptStoreMod.MAIN_RECEIPT_OWNER_KEY, receiptStoreMod.buildReceiptTargetKey({ threadId }));
           throw Object.assign(new Error("服务器内部错误"), { status: 500, code: 500, notSent: true });
         }
         return {};
@@ -6212,17 +6214,26 @@ test("[LP-0037] 侧栏并发读合并与置顶补读、后台刷新退役放行�
   assert.ok(abortedCount >= 1, "退后台必须中止在途会话显示读取");
   assert.equal(threadReadSignal?.aborted, true);
   assert.equal(pendingWrite.signal.aborted, false);
-  assert.equal(receiptStore.getState().owners[receiptStoreMod.MAIN_RECEIPT_OWNER_KEY]?.pending?.state, "unknown");
+  assert.equal(
+    receiptStore.getState().getPendingForTarget(receiptStoreMod.MAIN_RECEIPT_OWNER_KEY, receiptStoreMod.buildReceiptTargetKey({ threadId: "thread-a" }))?.state,
+    "unknown",
+  );
   assert.equal(threadLiveStore.getState().byThreadId["thread-a"]?.turns.length, 1);
 
   // 5) C2-0603：pending 一旦进入 failed 态后，恢复草稿出错不得将其回退为 unknown
   receiptStore.getState().updatePendingState(receiptStoreMod.MAIN_RECEIPT_OWNER_KEY, "c-unknown-37", { state: "failed", error: "原生明确拒绝" });
-  assert.equal(receiptStore.getState().owners[receiptStoreMod.MAIN_RECEIPT_OWNER_KEY]?.pending?.state, "failed");
+  assert.equal(
+    receiptStore.getState().getPendingForTarget(receiptStoreMod.MAIN_RECEIPT_OWNER_KEY, receiptStoreMod.buildReceiptTargetKey({ threadId: "thread-a" }))?.state,
+    "failed",
+  );
   const downgraded = receiptStore
     .getState()
     .updatePendingState(receiptStoreMod.MAIN_RECEIPT_OWNER_KEY, "c-unknown-37", { state: "unknown", error: "存储暂时不可用" });
   assert.equal(downgraded, false, "明确失败后的回执不得被再次改成 unknown");
-  assert.equal(receiptStore.getState().owners[receiptStoreMod.MAIN_RECEIPT_OWNER_KEY]?.pending?.state, "failed");
+  assert.equal(
+    receiptStore.getState().getPendingForTarget(receiptStoreMod.MAIN_RECEIPT_OWNER_KEY, receiptStoreMod.buildReceiptTargetKey({ threadId: "thread-a" }))?.state,
+    "failed",
+  );
 
   assert.match(runtimeSrc, /retireForegroundReads/, "useWorkspaceRuntime.ts 退后台可见性回调必须调用 sidebar.retireForegroundReads");
   assert.match(runtimeSrc, /abortDisplayReads/, "useWorkspaceRuntime.ts 退后台可见性回调必须调用 conversation.abortDisplayReads");
@@ -6643,12 +6654,21 @@ test("[LP-0319] 原生添加文件夹切会话取消并消费/换授权保留 + 
   });
   const forkOut = await conv1.forkThreadAtTurn("src-thread", "turn-1");
   assert.equal(forkOut.status, "unknown");
-  assert.equal(receiptStore1.getState().owners[receiptStoreMod.MAIN_RECEIPT_OWNER_KEY]?.pending?.action, "forkThread", "fork unknown 必须持久化 pending 回执");
+  assert.equal(
+    receiptStore1.getState().getPendingForTarget(receiptStoreMod.MAIN_RECEIPT_OWNER_KEY, receiptStoreMod.buildReceiptTargetKey({ threadId: "src-thread" }))
+      ?.action,
+    "forkThread",
+    "fork unknown 必须持久化 pending 回执",
+  );
 
   // 模拟页面刷新：新 receiptStore 从 storage 恢复后，用户已切到 another 会话，核对仅查原回执，收到 completed 只清理不强制跳转
   const receiptStore2 = receiptStoreMod.createReceiptStore({ storage: sharedStorage, scope: scopeA });
   assert.equal(receiptStore2.getState().hydratePersistedPending(scopeA), 1);
-  assert.equal(receiptStore2.getState().owners[receiptStoreMod.MAIN_RECEIPT_OWNER_KEY]?.pending?.action, "forkThread");
+  assert.equal(
+    receiptStore2.getState().getPendingForTarget(receiptStoreMod.MAIN_RECEIPT_OWNER_KEY, receiptStoreMod.buildReceiptTargetKey({ threadId: "src-thread" }))
+      ?.action,
+    "forkThread",
+  );
   const sessionStore2 = sessionStoreMod.useSessionStore;
   sessionStore2.getState().syncFromCoreState({ selectedThreadId: "another" });
   const threadLiveStore2 = threadLiveStoreMod.createThreadLiveStore();
@@ -6680,7 +6700,11 @@ test("[LP-0319] 原生添加文件夹切会话取消并消费/换授权保留 + 
     onForkCompleted: id => navigatedIds.push(id),
   });
   assert.deepEqual(receiptReadPaths, ["/api/receipts/fork-req-1"], "刷新后只查原 /api/receipts/<id>");
-  assert.equal(receiptStore2.getState().owners[receiptStoreMod.MAIN_RECEIPT_OWNER_KEY]?.pending, null, "完成后必须清理待确认记录");
+  assert.equal(
+    receiptStore2.getState().getPendingForTarget(receiptStoreMod.MAIN_RECEIPT_OWNER_KEY, receiptStoreMod.buildReceiptTargetKey({ threadId: "src-thread" })),
+    null,
+    "完成后必须清理待确认记录",
+  );
   assert.deepEqual(navigatedIds, [], "已切到其他会话后收到分支完成回执绝不得强制跳转");
   assert.equal(sessionStore2.getState().selectedThreadId, "another");
 
@@ -6716,9 +6740,23 @@ test("[LP-0319] 原生添加文件夹切会话取消并消费/换授权保留 + 
   const legacyReceiptStore = receiptStoreMod.createReceiptStore({ storage: legacyDisk, scope: '["device-a",1]' });
   const restoredLegacyCount = legacyReceiptStore.getState().hydratePersistedPending('["device-a",1]', { mainThreadId: "main" });
   assert.equal(restoredLegacyCount, 3, "必须从旧 elves-pending 恢复主会话与全部侧边回执");
-  assert.equal(legacyReceiptStore.getState().owners[receiptStoreMod.MAIN_RECEIPT_OWNER_KEY]?.pending?.receiptId, "r-main");
-  assert.equal(legacyReceiptStore.getState().owners[receiptStoreMod.sideReceiptOwnerKey("side-a")]?.pending?.receiptId, "r-side-a");
-  assert.equal(legacyReceiptStore.getState().owners[receiptStoreMod.sideReceiptOwnerKey("side-b")]?.pending?.receiptId, "r-side-b");
+  assert.equal(
+    legacyReceiptStore.getState().getPendingForTarget(receiptStoreMod.MAIN_RECEIPT_OWNER_KEY, receiptStoreMod.buildReceiptTargetKey({ threadId: "main" }))
+      ?.receiptId,
+    "r-main",
+  );
+  assert.equal(
+    legacyReceiptStore
+      .getState()
+      .getPendingForTarget(receiptStoreMod.sideReceiptOwnerKey("side-a"), receiptStoreMod.buildReceiptTargetKey({ threadId: "side-a" }))?.receiptId,
+    "r-side-a",
+  );
+  assert.equal(
+    legacyReceiptStore
+      .getState()
+      .getPendingForTarget(receiptStoreMod.sideReceiptOwnerKey("side-b"), receiptStoreMod.buildReceiptTargetKey({ threadId: "side-b" }))?.receiptId,
+    "r-side-b",
+  );
   receiptStoreMod.clearStoredPendingReceipts('["device-a",1]', legacyDisk);
   assert.equal(legacyDisk.getItem("elves-pending"), null);
   assert.equal(legacyDisk.getItem("elves-pending:side:legacy-a"), null, "显式清理授权必须连带清除历史 :side: 残留键");
@@ -7489,7 +7527,7 @@ test("[LP-0176] 侧栏视图与最近置顶分组只读离线保护及失败回�
     transport: {
       requestJson: async (apiPath, body, opts) => {
         requests.push({ apiPath, body, opts });
-        pendingDuring409 = receiptStore.getState().owners.main?.pending ?? null;
+        pendingDuring409 = receiptStore.getState().getPendingForTarget("main", receiptStoreMod.buildReceiptTargetKey({ threadId: "main" }));
         throw Object.assign(new Error("权限配置已变化"), { code: 409 });
       },
       randomId: () => "perm-req-409",
@@ -7501,7 +7539,11 @@ test("[LP-0176] 侧栏视图与最近置顶分组只读离线保护及失败回�
 
   await assert.rejects(() => catalog409.setThreadPermissionMode("main", "codex:local", "default"), /权限配置已变化/);
   assert.ok(pendingDuring409 && pendingDuring409.action === "setPermissions", "提交权限期间应登记可靠原回执");
-  assert.equal(receiptStore.getState().owners.main?.pending ?? null, null, "明确 409 失败必须立即释放原回执，不留查回执横幅");
+  assert.equal(
+    receiptStore.getState().getPendingForTarget("main", receiptStoreMod.buildReceiptTargetKey({ threadId: "main" })),
+    null,
+    "明确 409 失败必须立即释放原回执，不留查回执横幅",
+  );
   assert.equal(requests.length, 1, "明确失败不需要查询原回执");
 
   // 对比：非明确失败（如 500/断线未知错误）须保留 unknown 回执等待核对
@@ -7521,7 +7563,11 @@ test("[LP-0176] 侧栏视图与最近置顶分组只读离线保护及失败回�
     () => catalogUnknown.setThreadPermissionMode("main", "codex:local", "full-access"),
     err => err?.pendingFeedback === true && err?.operationState === "unknown",
   );
-  assert.equal(receiptStore.getState().owners.main?.pending?.state, "unknown", "断线/未知失败必须保留 unknown 原回执阻止后续误发");
+  assert.equal(
+    receiptStore.getState().getPendingForTarget("main", receiptStoreMod.buildReceiptTargetKey({ threadId: "main" }))?.state,
+    "unknown",
+    "断线/未知失败必须保留 unknown 原回执阻止后续误发",
+  );
 
   // 4) fix4 G1-E：保留本机回环 window.offline 防断网保护（与 network-probe.test.mjs:916 一致），同时确认非回环断网进入 4500ms 宽限、
   // 且 connection.ts 在 grace-expired 遇到真实探活失败+浏览器离线时置 setConnection(false)
@@ -8174,7 +8220,7 @@ test("[LP-0518] 待确认回执区未启用实例横幅、pendingFeedbackReady �
     });
     try {
       await ctrl.submitMessage({ creating: false, threadId: "t-518", backend: "codex", draft: { text: "在途测试" } });
-      const pending = rStore.getState().owners.main?.pending;
+      const pending = rStore.getState().getPendingForTarget("main", receiptStoreMod.buildReceiptTargetKey({ threadId: "t-518" }));
       assert.equal(pending?.state, "sending", "收到 202 pending 时回执必须保持 sending 态，绝不可提前置为 unknown");
       assert.deepEqual(viewProjectors.projectPendingReceipts(pending), [], "正常在途 pending 经 projectPendingReceipts 后不得闪现回执横幅");
     } finally {
@@ -8914,7 +8960,7 @@ test("[LP-0652] beginQueuedMessageEdit 按 queuedWithdrawDraft 能力分流、�
       requestJson: async (apiPath, body) => {
         calls.push({ apiPath, body });
         if (apiPath === "/api/action/removeQueued") {
-          pendingSnapshotDuringCall = receiptStore.getState().owners.main?.pending ?? null;
+          pendingSnapshotDuringCall = receiptStore.getState().getPendingForTarget("main", receiptStoreMod.buildReceiptTargetKey({ threadId: "t-q" }));
           throw Object.assign(new Error("队列项已变化"), { code: 409 });
         }
         if (apiPath === "/api/read/queue") {

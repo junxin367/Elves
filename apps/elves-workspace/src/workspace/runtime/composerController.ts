@@ -718,6 +718,8 @@ export function clearLocalThreadUnreadAfterSend(
 
 export interface ManualConfirmPendingReceiptOptions {
   readonly expectedReceiptId?: string | null;
+  readonly threadId?: string | null;
+  readonly targetKey?: string | null;
   readonly isOnline?: () => boolean;
   readonly getCurrentThreadId?: () => string | null;
   readonly getRecoveryGeneration?: () => number;
@@ -727,6 +729,8 @@ export interface ManualConfirmPendingReceiptOptions {
 
 export interface GiveUpPendingReceiptOptions {
   readonly expectedReceiptId?: string | null;
+  readonly threadId?: string | null;
+  readonly targetKey?: string | null;
   readonly allowEdit?: boolean;
   readonly editingThreadId?: string | null;
   readonly onClearEditingMessage?: () => unknown;
@@ -1847,11 +1851,12 @@ class ComposerControllerRuntime {
   private readonly setTimerFn: (callback: () => void, delayMs: number) => unknown;
   private readonly clearTimerFn: (timerId: unknown) => void;
   private readonly activePromptOptimizations = new Map<string, Set<ActivePromptOptimizationEntry>>();
-  private readonly activeStopTokens = new Map<ReceiptOwnerKey, number>();
+  private readonly activeStopTokens = new Map<string, number>();
   private readonly failedRecoveryListeners = new Set<() => void>();
-  private readonly retryTimers = new Map<string, { readonly receiptId: string; readonly handle: unknown }>();
+  private readonly retryTimers = new Map<string, { readonly ownerKey: ReceiptOwnerKey; readonly targetKey: string; readonly handle: unknown }>();
   private readonly inFlightPermissionLoads = new Map<string, Promise<Record<string, unknown>>>();
   private readonly warmedAt = new Map<string, number>();
+  private warmedAuthEpoch: number | null = null;
   private readonly retryingTurnKeys = new Set<string>();
   private readonly sendSyncTracker: ComposerSendSyncTracker;
   // 按 6072e9be6 恢复（LP-0053 / LP-0258）：旧位置 assets/harness/features/composer/session-send-controller.js:2002-2013 & receipt-context.js:45-216
@@ -1951,11 +1956,13 @@ class ComposerControllerRuntime {
     await this.runtimeHooks.onReceiptEvent(threadId ?? null, event);
   }
 
-  private cancelPendingRetry(ownerKey: ReceiptOwnerKey): void {
-    const existing = this.retryTimers.get(ownerKey);
+  private cancelPendingRetry(receiptId: string | null | undefined): void {
+    const id = typeof receiptId === "string" ? receiptId.trim() : "";
+    if (!id) return;
+    const existing = this.retryTimers.get(id);
     if (!existing) return;
     this.clearTimerFn(existing.handle);
-    this.retryTimers.delete(ownerKey);
+    this.retryTimers.delete(id);
   }
 
   private schedulePendingRetry(
@@ -1964,19 +1971,44 @@ class ComposerControllerRuntime {
     delayMs: number,
     context: { readonly threadId?: string | null; readonly clientUserMessageId?: string; readonly text?: string } = {},
   ): void {
-    if (this.disposed || !receiptId) return;
-    this.cancelPendingRetry(ownerKey);
+    const id = typeof receiptId === "string" ? receiptId.trim() : "";
+    if (this.disposed || !id) return;
+    // 定时器按 receiptId 独立索引：会话 B 调度或结案绝不取消会话 A 的后台自愈轮询定时器。
+    this.cancelPendingRetry(id);
     const authEpoch = this.deps.receiptStore.getState().authEpoch;
+    const targetKey = buildReceiptTargetKey({ threadId: context.threadId ?? null });
     const handle = this.setTimerFn(() => {
-      const currentEntry = this.retryTimers.get(ownerKey);
-      if (currentEntry?.handle === handle) this.retryTimers.delete(ownerKey);
+      const currentEntry = this.retryTimers.get(id);
+      if (currentEntry?.handle === handle) this.retryTimers.delete(id);
       if (this.disposed) return;
       const st = this.deps.receiptStore.getState();
       if (st.authEpoch !== authEpoch) return;
-      if (!st.findPendingByReceiptId(ownerKey, receiptId)) return;
-      return this.pollPendingReceipt(ownerKey, receiptId, context);
+      if (!st.findPendingByReceiptId(ownerKey, id)) return;
+      return this.pollPendingReceipt(ownerKey, id, context);
     }, delayMs);
-    this.retryTimers.set(ownerKey, { receiptId, handle });
+    this.retryTimers.set(id, { ownerKey, targetKey, handle });
+  }
+
+  private resolveTargetPending(
+    store: ReturnType<ResolvedRuntimeDeps["receiptStore"]["getState"]>,
+    ownerKey: ReceiptOwnerKey,
+    options?: { readonly expectedReceiptId?: string | null; readonly threadId?: string | null; readonly targetKey?: string | null },
+  ): PendingReceiptEntry | null {
+    const expectedId = options?.expectedReceiptId?.trim();
+    if (expectedId) return store.findPendingByReceiptId(ownerKey, expectedId);
+    const explicitTargetKey = options?.targetKey?.trim();
+    if (explicitTargetKey) return store.getPendingForTarget(ownerKey, explicitTargetKey);
+    const explicitThreadId = options?.threadId?.trim();
+    if (explicitThreadId) return store.getPendingForTarget(ownerKey, buildReceiptTargetKey({ threadId: explicitThreadId }));
+    if (ownerKey.startsWith("side:")) {
+      return store.getPendingForTarget(ownerKey, buildReceiptTargetKey({ threadId: ownerKey.slice("side:".length).trim() }));
+    }
+    const selectedId = this.deps.sessionStore.getState().selectedThreadId?.trim();
+    if (selectedId) {
+      return store.getPendingForTarget(ownerKey, buildReceiptTargetKey({ threadId: selectedId }));
+    }
+    const createEntries = store.listPendingEntries(ownerKey).filter(item => !item.entry.threadId && item.entry.action === "create");
+    return createEntries.length === 1 ? createEntries[0]!.entry : null;
   }
 
   private getSessionStorage = (): SimpleStorageLike | null => resolveBrowserStorage("sessionStorage", this.customSessionStorage);
@@ -2538,7 +2570,7 @@ class ComposerControllerRuntime {
         draft: normalizeDraft(ctx.input.draft, ctx.input.backend),
       });
       this.preSendDraftBaselines.delete(ctx.receiptId);
-      this.cancelPendingRetry(ctx.ownerKey);
+      this.cancelPendingRetry(ctx.receiptId);
       this.deps.receiptStore.getState().clearPending(ctx.ownerKey, ctx.clientMessageId);
       this.cleanupRecoveryReceipt(ctx.scope, ctx.receiptId);
       return { ...this.outcomeBase(ctx), status: "failed", error, recoveryId: rec.id, ...failureMeta };
@@ -2572,7 +2604,7 @@ class ComposerControllerRuntime {
         void Promise.resolve(this.runtimeHooks.queueHooks?.reloadQueue?.(tid)).catch(() => {});
       }
     }
-    this.cancelPendingRetry(ctx.ownerKey);
+    this.cancelPendingRetry(ctx.receiptId);
     // 新建会话在执行可能切换选中会话的回调及后续异步磁盘清理前，先在新 threadId 目标挂上 send 令牌（Make-Before-Break），
     // 待 onAccepted 同步清完草稿并启动切入加载后立即释放原新建页令牌，消除跨 await 渲染的未发送空窗与原新建页残留（UI-026）。
     const finishCreatedHandover = ctx.input.creating ? this.sendSyncTracker.beginCreatedTargetHandover(syncEntry, tid) : () => {};
@@ -2580,7 +2612,7 @@ class ComposerControllerRuntime {
       if (isGoalSubmission && typeof this.runtimeHooks.onApplyGoalComposerReceipt === "function") {
         // 按 6072e9be6 恢复（LP-0597）：旧位置 assets/harness/features/goal/composer-submission.js:45-179
         // 目标提交统一经 onApplyGoalComposerReceipt 分阶段结案（Claude /goal、goalSubmission、consumedCreation 与恢复锁定）。
-        const pendingEntry = this.deps.receiptStore.getState().owners[ctx.ownerKey]?.pending;
+        const pendingEntry = this.deps.receiptStore.getState().findPendingByReceiptId(ctx.ownerKey, ctx.receiptId);
         const goalRecord = {
           ...(pendingEntry ?? {
             clientMessageId: ctx.clientMessageId,
@@ -2774,7 +2806,7 @@ class ComposerControllerRuntime {
     const claimedBaseline = this.takePreSendDraftBaseline(receiptId, pending);
     const claimedSync = this.sendSyncTracker.claimPendingEntry(ownerKey, receiptId);
     try {
-      this.cancelPendingRetry(ownerKey);
+      this.cancelPendingRetry(receiptId);
       this.clearThreadUnreadOnSend(threadId, currentScope);
       if (action === "editMessage") {
         store.clearPending(ownerKey, pending.clientMessageId);
@@ -3460,7 +3492,7 @@ class ComposerControllerRuntime {
     const store = this.deps.receiptStore.getState();
     // 按 6072e9be6 恢复（LP-0568 / LP-0258）：旧位置 assets/harness/features/conversation/pending.js:103-107
     // 并发预占防重提交（reserveReceipt 语义）：同目标存在未结案待确认回执时拒绝覆盖或重复提交，不同会话互不阻塞。
-    const existingPending = store.getPendingForTarget(ownerKey, submitTargetKey);
+    const existingPending = store.getBlockingPendingForTarget(ownerKey, submitTargetKey);
     if (existingPending && existingPending.state !== "failed") {
       reportSendSubmitBlocked({
         action: resolveActionKind(effectiveInput),
@@ -3757,7 +3789,7 @@ class ComposerControllerRuntime {
         });
         if (rawObj?.pendingFeedback === true) {
           const msg = err.message || "操作结果待确认";
-          if (!this.deps.receiptStore.getState().owners[ownerKey]?.pending) {
+          if (!this.deps.receiptStore.getState().findPendingByReceiptId(ownerKey, ctx.receiptId)) {
             this.reportNotice(msg, true);
             return { ...this.outcomeBase(ctx), status: "pending", error: msg };
           }
@@ -3797,7 +3829,7 @@ class ComposerControllerRuntime {
         }
         return incomplete;
       } finally {
-        const pendingNow = this.deps.receiptStore.getState().owners[ownerKey]?.pending;
+        const pendingNow = this.deps.receiptStore.getState().findPendingByReceiptId(ownerKey, ctx.receiptId);
         if (!pendingNow || pendingNow.receiptId !== ctx.receiptId) {
           this.preSendDraftBaselines.delete(ctx.receiptId);
         }
@@ -3810,11 +3842,13 @@ class ComposerControllerRuntime {
   };
 
   recoverPendingSends = async (verifySteer: (ownerKey: ReceiptOwnerKey, threadId: string, clientId: string, receiptId: string) => Promise<unknown>) => {
-    const { authEpoch, owners } = this.deps.receiptStore.getState();
-    for (const [ownerKey, { pending }] of Object.entries(owners)) {
+    const initialState = this.deps.receiptStore.getState();
+    const { authEpoch } = initialState;
+    for (const { ownerKey, entry: pending } of initialState.listPendingEntries()) {
       const current = this.deps.receiptStore.getState();
       if (current.authEpoch !== authEpoch) return;
-      if (!pending?.receiptId || pending.invalid || pending.state === "sending" || current.owners[ownerKey]?.pending !== pending) continue;
+      if (!pending.receiptId || pending.invalid || pending.state === "sending") continue;
+      if (current.findPendingByReceiptId(ownerKey, pending.receiptId) !== pending) continue;
       if (pending.action === "steerQueued" && pending.threadId) {
         await verifySteer(ownerKey, pending.threadId, pending.clientMessageId, pending.receiptId);
       } else {
@@ -3989,7 +4023,7 @@ class ComposerControllerRuntime {
           this.reportNotice("队列操作回执的会话或消息不匹配，原请求标识已保留，请继续核对原回执。", true);
           return { state: "unknown" };
         }
-        this.cancelPendingRetry(ownerKey);
+        this.cancelPendingRetry(receiptId);
         this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
         if (threadId && Array.isArray(result?.queuedMessages)) {
           syncQueueSnapshot(this.deps.liveStore, threadId, result, { authoritative: false, updatedAt: this.deps.now() });
@@ -4027,7 +4061,7 @@ class ComposerControllerRuntime {
         }
         return { state: "completed", confirmed: true };
       }
-      this.cancelPendingRetry(ownerKey);
+      this.cancelPendingRetry(receiptId);
       this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
       const errMsg = result?.message || "队列操作未完成，请核对原消息";
       this.reportNotice(errMsg, true);
@@ -4041,7 +4075,7 @@ class ComposerControllerRuntime {
     }
 
     if (action === "reorderQueued") {
-      this.cancelPendingRetry(ownerKey);
+      this.cancelPendingRetry(receiptId);
       this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
       if (state === "completed") {
         if (threadId) {
@@ -4058,7 +4092,7 @@ class ComposerControllerRuntime {
     }
 
     if (queuedEditActions.has(action)) {
-      this.cancelPendingRetry(ownerKey);
+      this.cancelPendingRetry(receiptId);
       this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
       const editId = pending.editId ?? "";
       if (state === "completed") {
@@ -4114,7 +4148,7 @@ class ComposerControllerRuntime {
                 )
             : null;
         if (matchedItem) {
-          this.cancelPendingRetry(ownerKey);
+          this.cancelPendingRetry(pending.receiptId ?? pending.clientMessageId);
           this.deps.receiptStore.getState().clearPending(ownerKey, pending.clientMessageId);
           // 按 6072e9be6 恢复（LP-0055）：旧位置 assets/harness/features/conversation/conversation-pane.js:2854-2860
           // 先确认引导正文展示并按 /api/read/queue 权威同步剩余队列，再触发线程重读保证主/侧正文与队列严格一致。
@@ -4144,7 +4178,7 @@ class ComposerControllerRuntime {
 
   private clearOwnerConfirmedDisplays(ownerKey: ReceiptOwnerKey, threadId: string): void {
     const store = this.deps.receiptStore.getState();
-    const ids = (store.owners[ownerKey]?.confirmedMessages ?? []).filter(record => record.threadId === threadId).map(record => record.clientMessageId);
+    const ids = store.getConfirmedMessagesForThread(ownerKey, threadId).map(record => record.clientMessageId);
     if (ids.length > 0) {
       store.removeConfirmedMessages(ownerKey, ids);
     }
@@ -4209,7 +4243,7 @@ class ComposerControllerRuntime {
     if (clearPreSendBaseline) {
       this.preSendDraftBaselines.delete(receiptId);
     }
-    this.cancelPendingRetry(ownerKey);
+    this.cancelPendingRetry(receiptId);
     this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
     this.cleanupRecoveryReceipt(currentScope, receiptId);
     this.reportNotice(message, true);
@@ -4385,17 +4419,7 @@ class ComposerControllerRuntime {
   }
 
   private captureTargetReceipt(ownerKey: ReceiptOwnerKey, receiptId: string) {
-    const initial = this.deps.receiptStore.getState();
-    const authEpoch = initial.authEpoch;
-    const pending = initial.findPendingByReceiptId(ownerKey, receiptId) ?? initial.owners[ownerKey]?.pending ?? null;
-    const stale = () => {
-      const current = this.deps.receiptStore.getState();
-      if (current.authEpoch !== authEpoch) return true;
-      if (pending?.receiptId != null && pending.receiptId !== receiptId) return true;
-      const active = current.findPendingByReceiptId(ownerKey, receiptId) ?? current.owners[ownerKey]?.pending ?? null;
-      return active?.receiptId !== pending?.receiptId || active?.clientMessageId !== pending?.clientMessageId || active?.threadId !== pending?.threadId;
-    };
-    return { authEpoch, pending, stale };
+    return this.deps.captureReceipt(ownerKey, receiptId);
   }
 
   private shouldSelectCreatedThreadInView(pending: PendingReceiptEntry | null | undefined): boolean {
@@ -4461,7 +4485,7 @@ class ComposerControllerRuntime {
     const claimedBaseline = this.takePreSendDraftBaseline(receiptId, pending);
     const claimedSync = this.sendSyncTracker.claimPendingEntry(ownerKey, receiptId);
     try {
-      this.cancelPendingRetry(ownerKey);
+      this.cancelPendingRetry(receiptId);
       this.clearThreadUnreadOnSend(threadId, currentScope);
       const syntheticResult: SendResultPayload = {
         deliveryState: "accepted",
@@ -4534,7 +4558,7 @@ class ComposerControllerRuntime {
     const claimedSync = this.sendSyncTracker.claimPendingEntry(ownerKey, receiptId);
     const finishCreatedHandover = action === "create" ? this.sendSyncTracker.beginCreatedTargetHandover(claimedSync, resolvedThreadId) : () => {};
     try {
-      this.cancelPendingRetry(ownerKey);
+      this.cancelPendingRetry(receiptId);
       if (resolvedThreadId && ["send", "editMessage", "steerQueued", "setGoal", "retryTurn"].includes(action)) {
         this.clearThreadUnreadOnSend(resolvedThreadId, currentScope);
       }
@@ -4572,12 +4596,11 @@ class ComposerControllerRuntime {
         // 先核对并清理已提交的 $new 草稿，再执行 selectCreatedThread（仅当用户在等待期间将 $new 改写为新未发草稿时才迁移至新会话），
         // 防止冷启动 202 慢创建结案时把刚发出的 $new 草稿反向拷入新会话或误删用户切去其他项目新写的未发草稿。
         // 若磁盘仍停留在发送前未改动的防抖旧快照，一并视为已提交草稿清理。
-        const storedNewDraft = pending?.draft ? await this.draftAdapter.loadDraft(currentScope, null).catch(() => null) : null;
+        const storedNewDraft = await this.draftAdapter.loadDraft(currentScope, null).catch(() => null);
         if (
-          !pending?.draft ||
           !storedNewDraft ||
-          isMatchingSubmittedPendingDraft(storedNewDraft, pending.draft as Partial<ComposerDraftPayload>) ||
-          this.draftAdapter.matchesUntouchedDraftBaseline?.(currentScope, NEW_CHAT_DRAFT_KEY, storedNewDraft, claimedBaseline)
+          Boolean(pending?.draft && isMatchingSubmittedPendingDraft(storedNewDraft, pending.draft as Partial<ComposerDraftPayload>)) ||
+          Boolean(claimedBaseline && this.draftAdapter.matchesUntouchedDraftBaseline?.(currentScope, NEW_CHAT_DRAFT_KEY, storedNewDraft, claimedBaseline))
         ) {
           await this.cleanupSubmittedDraftAndSessionRecoveries(NEW_CHAT_DRAFT_KEY);
         }
@@ -4699,13 +4722,13 @@ class ComposerControllerRuntime {
           return { state: "pending" };
         }
         if (outcome === "succeeded") {
-          this.cancelPendingRetry(ownerKey);
+          this.cancelPendingRetry(receiptId);
           this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
           this.cleanupRecoveryReceipt(currentScope, receiptId);
           return { state: "completed", confirmed: true };
         }
         if (outcome === "failed") {
-          this.cancelPendingRetry(ownerKey);
+          this.cancelPendingRetry(receiptId);
           this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
           this.cleanupRecoveryReceipt(currentScope, receiptId);
           return { state: "failed", confirmed: false, message: resultPayload?.message };
@@ -4780,7 +4803,7 @@ class ComposerControllerRuntime {
           // 断线转入待核对回执后确认因首次 CLI 引导失败且原行内编辑器仍在：
           // 先保留原编辑框且不写入冗余失败恢复横幅，待下方 clearPending 清除 pending 后再当场挂载引导区并解锁编辑器。（LP-0001 按 6072e9be6 恢复）
           if (!editFailedAfterRevert && errorCode === "agyOnboardingRequired") {
-            this.cancelPendingRetry(ownerKey);
+            this.cancelPendingRetry(receiptId);
             this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
             this.cleanupRecoveryReceipt(currentScope, receiptId);
             const applied = this.agyOnboardingFailureHandler?.(threadId, {
@@ -4812,7 +4835,7 @@ class ComposerControllerRuntime {
           return { state: "failed", confirmed: false, message: errMsg };
         }
         this.preSendDraftBaselines.delete(receiptId);
-        this.cancelPendingRetry(ownerKey);
+        this.cancelPendingRetry(receiptId);
         this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
         this.cleanupRecoveryReceipt(currentScope, receiptId);
         if (!retainedAgyOnboarding) {
@@ -4932,7 +4955,7 @@ class ComposerControllerRuntime {
     }
     if (confirmed) {
       const messageId = typeof confirmed.messageId === "string" ? confirmed.messageId : null;
-      this.cancelPendingRetry(ownerKey);
+      this.cancelPendingRetry(receiptId);
       this.clearThreadUnreadOnSend(threadId, currentScope);
       if (isEdit) {
         this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
@@ -5018,10 +5041,11 @@ class ComposerControllerRuntime {
   // 非 Claude/AGY 不可用/未知/404 回执的「已人工确认」/「已人工核对」：弹二次危险确认框，校验回执/作用域/代次未变后清回执，在线时重刷队列或会话。
   manualConfirmPendingReceipt = async (ownerKey: ReceiptOwnerKey, options: ManualConfirmPendingReceiptOptions = {}): Promise<boolean> => {
     const store = this.deps.receiptStore.getState();
-    const pending = store.owners[ownerKey]?.pending;
+    const pending = this.resolveTargetPending(store, ownerKey, options);
     if (!pending) return false;
     const expectedId = options.expectedReceiptId?.trim();
     if (expectedId && pending.receiptId !== expectedId && pending.clientMessageId !== expectedId) return false;
+    const pendingLookupId = pending.receiptId || pending.clientMessageId;
     const startAuthEpoch = store.authEpoch;
     const startScope = this.scope();
     const startGeneration = options.getRecoveryGeneration?.() ?? 0;
@@ -5040,14 +5064,14 @@ class ComposerControllerRuntime {
     const curState = this.deps.receiptStore.getState();
     if (
       this.disposed ||
-      curState.owners[ownerKey]?.pending !== pending ||
+      curState.findPendingByReceiptId(ownerKey, pendingLookupId) !== pending ||
       curState.authEpoch !== startAuthEpoch ||
       this.scope() !== startScope ||
       (options.getRecoveryGeneration?.() ?? 0) !== startGeneration
     ) {
       return false;
     }
-    this.cancelPendingRetry(ownerKey);
+    this.cancelPendingRetry(pending.receiptId ?? pending.clientMessageId);
     curState.clearPending(ownerKey, pending.clientMessageId);
     this.cleanupRecoveryReceipt(startScope, pending.receiptId);
     options.onAfterUnlock?.();
@@ -5067,10 +5091,11 @@ class ComposerControllerRuntime {
   // 先恢复原输入（编辑态先退编辑并在恢复失败时还原），恢复失败保留原回执并报错，恢复成功后才清除回执。
   giveUpPendingReceipt = async (ownerKey: ReceiptOwnerKey, options: GiveUpPendingReceiptOptions = {}): Promise<boolean> => {
     const store = this.deps.receiptStore.getState();
-    const pending = store.owners[ownerKey]?.pending;
+    const pending = this.resolveTargetPending(store, ownerKey, options);
     if (!pending) return false;
     const expectedId = options.expectedReceiptId?.trim();
     if (expectedId && pending.receiptId !== expectedId && pending.clientMessageId !== expectedId) return false;
+    const pendingLookupId = pending.receiptId || pending.clientMessageId;
     const action = pending.action ?? "send";
     const isClaudeOrAgyMessage =
       pending.invalid !== true &&
@@ -5095,7 +5120,7 @@ class ComposerControllerRuntime {
     if (
       !confirmed ||
       this.disposed ||
-      this.deps.receiptStore.getState().owners[ownerKey]?.pending !== pending ||
+      this.deps.receiptStore.getState().findPendingByReceiptId(ownerKey, pendingLookupId) !== pending ||
       this.deps.receiptStore.getState().authEpoch !== startAuthEpoch
     ) {
       return false;
@@ -5119,8 +5144,8 @@ class ComposerControllerRuntime {
     }
     if (isEditForSameThread) options.onAfterEditCleared?.();
     const finalState = this.deps.receiptStore.getState();
-    if (finalState.owners[ownerKey]?.pending === pending && finalState.authEpoch === startAuthEpoch) {
-      this.cancelPendingRetry(ownerKey);
+    if (finalState.findPendingByReceiptId(ownerKey, pendingLookupId) === pending && finalState.authEpoch === startAuthEpoch) {
+      this.cancelPendingRetry(pending.receiptId ?? pending.clientMessageId);
       finalState.clearPending(ownerKey, pending.clientMessageId);
       this.cleanupRecoveryReceipt(startScope, pending.receiptId);
       options.onAfterAbandon?.();
@@ -5128,11 +5153,17 @@ class ComposerControllerRuntime {
     return true;
   };
 
-  abandonPendingReceipt = (ownerKey: ReceiptOwnerKey): boolean => {
+  abandonPendingReceipt = (
+    ownerKey: ReceiptOwnerKey,
+    options?: { readonly expectedReceiptId?: string | null; readonly threadId?: string | null; readonly targetKey?: string | null },
+  ): boolean => {
     const store = this.deps.receiptStore.getState();
-    const pending = store.owners[ownerKey]?.pending;
+    const pending = this.resolveTargetPending(store, ownerKey, options);
     const cleared = isPendingReceiptAbandonable(pending, this.deps.now()) ? store.clearPending(ownerKey, pending?.clientMessageId) : false;
-    if (cleared && pending?.receiptId) this.preSendDraftBaselines.delete(pending.receiptId);
+    if (cleared && pending?.receiptId) {
+      this.cancelPendingRetry(pending.receiptId);
+      this.preSendDraftBaselines.delete(pending.receiptId);
+    }
     return cleared;
   };
 
@@ -5159,13 +5190,14 @@ class ComposerControllerRuntime {
     }
     options.onFlushStreamPacer?.();
     const stopTargetKey = buildReceiptTargetKey({ threadId: id });
+    const stopBucketKey = `${ownerKey}::${stopTargetKey}`;
     const authEpoch = this.deps.receiptStore.getState().authEpoch;
     const startEpoch = options.bindingEpoch ?? options.getBindingEpoch?.() ?? null;
     const stopToken = ++this.stopTokenSeq;
-    this.activeStopTokens.set(ownerKey, stopToken);
+    this.activeStopTokens.set(stopBucketKey, stopToken);
     this.deps.receiptStore.getState().setActivity(ownerKey, { stopping: true }, authEpoch, stopTargetKey);
     const isScopeValid = () => this.deps.receiptStore.getState().authEpoch === authEpoch;
-    const isSameBinding = () => this.activeStopTokens.get(ownerKey) === stopToken && (startEpoch === null || options.getBindingEpoch?.() === startEpoch);
+    const isSameBinding = () => this.activeStopTokens.get(stopBucketKey) === stopToken && (startEpoch === null || options.getBindingEpoch?.() === startEpoch);
     try {
       const raw = await this.deps.callJson<
         Record<string, unknown> & {
@@ -5217,8 +5249,8 @@ class ComposerControllerRuntime {
     } finally {
       const sameBinding = isSameBinding();
       // UI-026：无论停止在途期间用户是否切走进入新建会话（bindingEpoch 变化），均必须按 stopTargetKey 释放本次停止令牌与活动态，严禁遗留永久 stopping: true。
-      if (this.activeStopTokens.get(ownerKey) === stopToken) {
-        this.activeStopTokens.delete(ownerKey);
+      if (this.activeStopTokens.get(stopBucketKey) === stopToken) {
+        this.activeStopTokens.delete(stopBucketKey);
       }
       this.deps.receiptStore.getState().setActivity(ownerKey, { stopping: false }, authEpoch, stopTargetKey);
       // 用户要求（AGY-003）：点击停止后的最后一条消息必须仍可编辑。
@@ -5434,6 +5466,12 @@ class ComposerControllerRuntime {
   clearFailedRecoveriesForThread = async (threadId: string): Promise<number> => {
     const trimmed = typeof threadId === "string" ? threadId.trim() : "";
     if (!trimmed) return 0;
+    const targetKey = buildReceiptTargetKey({ threadId: trimmed });
+    for (const [receiptId, entry] of this.retryTimers.entries()) {
+      if (entry.targetKey === targetKey) {
+        this.cancelPendingRetry(receiptId);
+      }
+    }
     const list = await this.listFailedRecoveries(trimmed);
     for (const item of list) {
       await this.removeFailedRecovery(item.id);
@@ -5643,13 +5681,15 @@ class ComposerControllerRuntime {
     this.disposed = true;
     this.preSendDraftBaselines.clear();
     this.sendSyncTracker.dispose();
-    for (const ownerKey of [...this.retryTimers.keys()]) {
-      this.cancelPendingRetry(ownerKey);
+    for (const receiptId of [...this.retryTimers.keys()]) {
+      this.cancelPendingRetry(receiptId);
     }
     for (const threadId of [...this.activePromptOptimizations.keys()]) {
       this.cancelPromptOptimizationsForThread(threadId, { notifyServer: false });
     }
     clearRegistryPromptOptimizations({ notifyServer: false });
+    this.warmedAt.clear();
+    this.warmedAuthEpoch = null;
     this.catalog.dispose();
   };
 }

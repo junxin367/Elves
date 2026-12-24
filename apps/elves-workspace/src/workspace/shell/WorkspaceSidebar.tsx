@@ -347,7 +347,6 @@ export interface LiveThreadDeletionConflictSnapshot {
     Record<
       string,
       | {
-          readonly pending?: { readonly threadId?: string | null } | null;
           readonly activities?: { readonly busy?: boolean | null; readonly stopping?: boolean | null } | null;
           readonly activityTargetKey?: string | null;
           readonly approvals?: readonly { readonly threadId?: string | null; readonly status?: string | null }[];
@@ -356,6 +355,7 @@ export interface LiveThreadDeletionConflictSnapshot {
       | undefined
     >
   >;
+  readonly receiptPendings?: Readonly<Record<string, { readonly threadId?: string | null } | undefined>>;
   readonly receiptTargetActivities?: Readonly<Record<string, readonly { readonly kind?: string | null }[] | undefined>>;
 }
 
@@ -401,9 +401,13 @@ export function hasLiveThreadDeletionConflict(threadId: string, snapshot: LiveTh
   }
   for (const owner of Object.values(snapshot.receiptOwners)) {
     if (!owner) continue;
-    if (owner.pending?.threadId === id) return true;
     if (owner.approvals?.some(item => item.threadId === id && (item.status === "submitting" || item.status === "confirming"))) return true;
     if (owner.questions?.some(item => item.threadId === id && (item.status === "submitting" || item.status === "confirming"))) return true;
+  }
+  if (snapshot.receiptPendings) {
+    for (const entry of Object.values(snapshot.receiptPendings)) {
+      if (entry?.threadId === id) return true;
+    }
   }
   return false;
 }
@@ -2413,6 +2417,7 @@ export function WorkspaceSidebar({
               threadLiveById: useThreadLiveStore.getState().byThreadId,
               receiptOwners: liveReceipt.owners,
               receiptTargetActivities: liveReceipt.targetActivities,
+              receiptPendings: liveReceipt.pendingsByTarget,
             });
           })(),
     }).map<ContextMenuItem>(desc => {

@@ -78,7 +78,7 @@ export class ComposerSendSyncTracker {
           this.entries.delete(mapKey);
           continue;
         }
-        const pending = state.owners[entry.ownerKey]?.pending;
+        const pending = state.findPendingByReceiptId(entry.ownerKey, entry.receiptId);
         const stillInFlightPending =
           state.authEpoch === entry.authEpoch && Boolean(pending) && pending?.receiptId === entry.receiptId && pending?.state === "sending";
         if (!stillInFlightPending) {
@@ -217,7 +217,7 @@ export class ComposerSendSyncTracker {
   retainForPendingReceipt(entry: ActiveSendSyncEntry | undefined): boolean {
     if (!entry || entry.released || !entry.receiptId) return false;
     const st = this.deps.receiptStore.getState();
-    const pending = st.owners[entry.ownerKey]?.pending;
+    const pending = st.findPendingByReceiptId(entry.ownerKey, entry.receiptId);
     if (st.authEpoch !== entry.authEpoch || !pending || pending.receiptId !== entry.receiptId || pending.state !== "sending") {
       return false;
     }

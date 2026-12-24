@@ -1,6 +1,12 @@
 import { type MutableRefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { workspaceStores } from "../../stores";
-import { buildReceiptTargetKey, isReceiptSending, sideReceiptOwnerKey } from "../../stores/receiptStore";
+import {
+  type ReceiptTargetViewSlice,
+  buildReceiptTargetKey,
+  buildReceiptTargetViewSlice,
+  isReceiptSending,
+  sideReceiptOwnerKey,
+} from "../../stores/receiptStore";
 import type { ComposerMetricsSnapshot } from "../conversation/composerFooterHelpers";
 import { resolveThreadCompactionControlState } from "../conversation/compactionControl";
 import { areDraftContentsEqual } from "../conversation/composerModel";
@@ -178,7 +184,7 @@ export function useSideFailedRecoveries(params: {
 }
 
 type SideThreadSliceLike = ReturnType<typeof workspaceStores.threadLive.getState>["byThreadId"][string] | undefined;
-type SideReceiptOwnerLike = ReturnType<typeof workspaceStores.receipt.getState>["owners"][string] | undefined;
+type SideReceiptOwnerLike = ReceiptTargetViewSlice | undefined;
 type SideSessionMetaLike = ReturnType<typeof useSideSessionMeta>;
 
 /** 按 6072e9be6 恢复（LP-0025）：侧边面板独立的 Token 统计控制器，页面或面板隐藏时立即中止读取并清空定时器。 */
@@ -536,4 +542,28 @@ export function useSideCombinedPendingReceipts(params: {
     () => (sideFailedRecoveryItems.length > 0 ? [...params.pendingReceipts, ...sideFailedRecoveryItems] : params.pendingReceipts),
     [params.pendingReceipts, sideFailedRecoveryItems],
   );
+}
+
+/** 订阅并组装侧边面板当前目标的回执与活动态视图投影，避免主组件膨胀并保持目标隔离。 */
+export function useSideReceiptOwner(
+  ownerKey: string,
+  threadId: string,
+  fallbackId: string,
+): { readonly sideTargetKey: string; readonly receiptOwner: ReceiptTargetViewSlice | undefined } {
+  const rawReceiptOwner = workspaceStores.receipt(state => state.owners[ownerKey]);
+  const sideTargetKey = useMemo(() => buildReceiptTargetKey({ threadId: threadId || fallbackId }), [fallbackId, threadId]);
+  const sideTargetPending = workspaceStores.receipt(state => state.getPendingForTarget(ownerKey, sideTargetKey));
+  const sideTargetActivity = workspaceStores.receipt(state => state.getActivityForTarget(ownerKey, sideTargetKey));
+  const receiptOwner = useMemo<ReceiptTargetViewSlice | undefined>(
+    () =>
+      buildReceiptTargetViewSlice({
+        ownerKey,
+        rawOwner: rawReceiptOwner,
+        pending: sideTargetPending,
+        activities: sideTargetActivity,
+        confirmedMessages: threadId ? workspaceStores.receipt.getState().getConfirmedMessagesForThread(ownerKey, threadId) : rawReceiptOwner?.confirmedMessages,
+      }),
+    [ownerKey, rawReceiptOwner, sideTargetActivity, sideTargetPending, threadId],
+  );
+  return { sideTargetKey, receiptOwner };
 }

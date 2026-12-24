@@ -5059,7 +5059,7 @@ test("LP-0315: 7 种失效探测隔离、侧边查看租约全分支、tokenUsag
     createdAt: 1000,
   });
   assert.equal(setOk, true);
-  assert.equal(receiptStore.getState().owners.main?.pending?.receiptId, "r-steer-1", "切会话/离页/隐藏不得误删原 pending 记录");
+  assert.equal(receiptStore.getState().findPendingByReceiptId("main", "r-steer-1")?.receiptId, "r-steer-1", "切会话/离页/隐藏不得误删原 pending 记录");
 });
 
 /* ==================== LPK-b6-reader-composer-01：LP-0684 / LP-0340 / LP-0123 / LP-0504 回归测试 ==================== */
