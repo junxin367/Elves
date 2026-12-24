@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { statusTypeOf } from "../../../../../assets/harness/session-status.js";
 import { SESSION_STORE_SYNCING_ERROR_CODE, isSessionStoreSyncingError } from "../../protocol/core/store";
 import { isMissingThreadError } from "../../protocol/session/related";
 import { isThreadSliceActive, workspaceStores } from "../../stores";
@@ -16,6 +17,75 @@ import type { ReaderController } from "../runtime/readerController";
 import type { RuntimeTransport } from "../runtime/runtimeTransport";
 import { inferConversationBackend, projectTurnsToTranscript, readNonEmptyString } from "../workspaceViewProjectors";
 import type { ReaderSessionSlotContext } from "./ReaderExtensionViews";
+import { formatDurationCompact } from "./readerModels";
+import type { ReaderSubagentData } from "./readerTypes";
+
+const UNIX_SECONDS_UPPER_LIMIT = 1e11;
+
+function normalizeTimestampMs(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return null;
+  return value < UNIX_SECONDS_UPPER_LIMIT ? Math.round(value * 1000) : Math.round(value);
+}
+
+/**
+ * 计算子智能体详情顶部 36px 元信息条右侧的执行时间毫秒数：
+ * - 运行/等待态优先使用 startedAtMs 实时续计，其次使用 elapsedMs + 采样经过时间，最后回退轮次最早 startedAtMs；
+ * - 终态优先使用 completedAtMs - startedAtMs，其次回退轮次耗时（durationMs 累加或起止跨度），再回退冻结的 elapsedMs / updatedAtMs - startedAtMs；
+ * - 无可靠时间证据时返回 null，避免伪造 0s。
+ */
+export function resolveSubagentDetailElapsedMs(params: {
+  readonly subagentData?: Pick<ReaderSubagentData, "startedAtMs" | "completedAtMs" | "updatedAtMs" | "elapsedMs"> | null;
+  readonly turns?: ReadonlyArray<unknown> | null;
+  readonly live: boolean;
+  readonly nowMs: number;
+  readonly sampledAtMs: number;
+}): number | null {
+  const { subagentData, turns, live, nowMs, sampledAtMs } = params;
+  const startedAt = normalizeTimestampMs(subagentData?.startedAtMs);
+  const completedAt = normalizeTimestampMs(subagentData?.completedAtMs);
+  const updatedAt = normalizeTimestampMs(subagentData?.updatedAtMs);
+  const elapsedMs =
+    typeof subagentData?.elapsedMs === "number" && Number.isFinite(subagentData.elapsedMs) && subagentData.elapsedMs >= 0 ? subagentData.elapsedMs : null;
+
+  let turnMinStart: number | null = null;
+  let turnMaxEnd: number | null = null;
+  let turnDurationSum = 0;
+  let hasTurnDuration = false;
+  if (Array.isArray(turns)) {
+    for (const rawTurn of turns) {
+      if (!rawTurn || typeof rawTurn !== "object") continue;
+      const turn = rawTurn as Record<string, unknown>;
+      const tStart = normalizeTimestampMs(turn.startedAtMs);
+      const tEnd = normalizeTimestampMs(turn.completedAtMs);
+      if (tStart !== null && (turnMinStart === null || tStart < turnMinStart)) turnMinStart = tStart;
+      if (tEnd !== null && (turnMaxEnd === null || tEnd > turnMaxEnd)) turnMaxEnd = tEnd;
+      if (typeof turn.durationMs === "number" && Number.isFinite(turn.durationMs) && turn.durationMs >= 0) {
+        turnDurationSum += turn.durationMs;
+        hasTurnDuration = true;
+      }
+    }
+  }
+
+  if (live) {
+    if (startedAt !== null) return Math.max(0, nowMs - startedAt);
+    if (elapsedMs !== null) return Math.max(0, elapsedMs + Math.max(0, nowMs - sampledAtMs));
+    if (turnMinStart !== null) return Math.max(0, nowMs - turnMinStart);
+    return null;
+  }
+
+  if (completedAt !== null && startedAt !== null && completedAt >= startedAt) {
+    return completedAt - startedAt;
+  }
+  if (hasTurnDuration) return turnDurationSum;
+  if (turnMaxEnd !== null && turnMinStart !== null && turnMaxEnd >= turnMinStart) {
+    return turnMaxEnd - turnMinStart;
+  }
+  if (elapsedMs !== null) return elapsedMs;
+  if (updatedAt !== null && startedAt !== null && updatedAt >= startedAt) {
+    return updatedAt - startedAt;
+  }
+  return null;
+}
 
 export interface SubagentSessionViewProps {
   readonly context: ReaderSessionSlotContext;
@@ -411,7 +481,43 @@ export function SubagentSessionView(props: SubagentSessionViewProps) {
     () => projectTurnsToTranscript(threadSlice?.turns, { backend, sessionPlan: threadSlice?.sessionPlan, cwd: threadCwd }),
     [backend, threadCwd, threadSlice?.sessionPlan, threadSlice?.turns],
   );
-  const isRunning = isThreadSliceActive(threadSlice) || tab.subagentData?.status === "active";
+  const rawThreadStatus = statusTypeOf(rawThread?.status);
+  const isTerminalThread = ["completed", "failed", "interrupted", "cancelled", "canceled", "stopped", "idle"].includes(rawThreadStatus);
+  const isRunning = isThreadSliceActive(threadSlice) || (!isTerminalThread && tab.subagentData?.status === "active");
+  const isLiveTiming = isRunning || (!isTerminalThread && tab.subagentData?.status === "waiting");
+  const timingBasisKey = `${threadId || tab.id}:${tab.subagentData?.startedAtMs ?? ""}:${tab.subagentData?.elapsedMs ?? ""}`;
+  const timingSampleRef = useRef<{ key: string; sampledAtMs: number }>({ key: timingBasisKey, sampledAtMs: Date.now() });
+  if (timingSampleRef.current.key !== timingBasisKey) {
+    timingSampleRef.current = { key: timingBasisKey, sampledAtMs: Date.now() };
+  }
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const hasLiveTimingAnchor =
+    typeof tab.subagentData?.startedAtMs === "number" ||
+    typeof tab.subagentData?.elapsedMs === "number" ||
+    Boolean(
+      threadSlice?.turns?.some(rawTurn =>
+        Boolean(rawTurn && typeof rawTurn === "object" && normalizeTimestampMs((rawTurn as Record<string, unknown>).startedAtMs) !== null),
+      ),
+    );
+  const shouldTickDuration = Boolean(visible && isLiveTiming && transportConnected && hasLiveTimingAnchor);
+  useEffect(() => {
+    if (!shouldTickDuration) return;
+    setNowMs(Date.now());
+    const timer = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [shouldTickDuration]);
+  const elapsedMs = useMemo(
+    () =>
+      resolveSubagentDetailElapsedMs({
+        subagentData: tab.subagentData,
+        turns: threadSlice?.turns,
+        live: isLiveTiming,
+        nowMs,
+        sampledAtMs: timingSampleRef.current.sampledAtMs,
+      }),
+    [isLiveTiming, nowMs, tab.subagentData, threadSlice?.turns],
+  );
+  const subagentDurationLabel = elapsedMs === null ? null : formatDurationCompact(elapsedMs);
 
   return (
     <ConversationPane
@@ -435,6 +541,7 @@ export function SubagentSessionView(props: SubagentSessionViewProps) {
       models={models}
       selectedModelId={selectedModelId}
       reasoningEffort={reasoningEffort}
+      subagentDurationLabel={subagentDurationLabel}
       showUserMessageNavRail={false}
       onQuoteMessage={onQuoteMessage}
       inMobileFullScreen={inMobileFullScreen}

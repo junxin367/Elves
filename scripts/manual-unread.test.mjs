@@ -2175,6 +2175,80 @@ test("[LP-0167] 服务/Claude 子代理独立能力与只读、7 环境文件/�
     assert.equal(timers.length, afterHiddenCount, "document.hidden=true 时不得新建补读定时器");
     poll.dispose();
   }
+
+  // 4) 子智能体元信息条右侧执行时间计算与渲染（双端保留 36px 条、移除「只读子智能体」、展示执行时间）
+  assert.equal(typeof subagentMod.resolveSubagentDetailElapsedMs, "function", "SubagentSessionView 须导出 resolveSubagentDetailElapsedMs");
+  const calc = subagentMod.resolveSubagentDetailElapsedMs;
+  const BASE = 1_700_000_000_000;
+  assert.equal(
+    calc({ subagentData: { startedAtMs: BASE + 1_000 }, live: true, nowMs: BASE + 13_000, sampledAtMs: BASE + 10_000 }),
+    12_000,
+    "运行中优先按 startedAtMs 实时计算",
+  );
+  assert.equal(calc({ subagentData: { startedAtMs: 1_700_000_000 }, live: true, nowMs: BASE + 5_000, sampledAtMs: BASE }), 5_000, "秒级时间戳须归一化为毫秒");
+  assert.equal(
+    calc({ subagentData: { elapsedMs: 4_000 }, live: true, nowMs: BASE + 13_000, sampledAtMs: BASE + 10_000 }),
+    7_000,
+    "运行中仅含 elapsedMs 时须叠加采样差值",
+  );
+  assert.equal(
+    calc({
+      subagentData: {},
+      turns: [{ startedAtMs: BASE + 2_000 }, { startedAtMs: BASE + 5_000 }],
+      live: true,
+      nowMs: BASE + 10_000,
+      sampledAtMs: BASE + 10_000,
+    }),
+    8_000,
+    "运行中无 subagentData 时间时回退轮次最早 startedAtMs",
+  );
+  assert.equal(
+    calc({ subagentData: { startedAtMs: BASE + 1_000, completedAtMs: BASE + 210_000 }, live: false, nowMs: BASE + 999_000, sampledAtMs: BASE + 10_000 }),
+    209_000,
+    "终态优先使用 completedAtMs - startedAtMs 且不随 nowMs 增长",
+  );
+  assert.equal(
+    calc({ subagentData: {}, turns: [{ durationMs: 3_000 }, { durationMs: 4_000 }], live: false, nowMs: BASE + 999_000, sampledAtMs: BASE + 10_000 }),
+    7_000,
+    "终态无 completedAtMs 时回退轮次 durationMs 累加",
+  );
+  assert.equal(
+    calc({ subagentData: { elapsedMs: 9_000 }, live: false, nowMs: BASE + 999_000, sampledAtMs: BASE + 10_000 }),
+    9_000,
+    "终态仅含 elapsedMs 时冻结不递增",
+  );
+  assert.equal(
+    calc({ subagentData: { startedAtMs: BASE + 2_000, updatedAtMs: BASE + 8_000 }, live: false, nowMs: BASE + 999_000, sampledAtMs: BASE + 10_000 }),
+    6_000,
+    "终态兜底 updatedAtMs - startedAtMs",
+  );
+  assert.equal(calc({ subagentData: {}, turns: [], live: true, nowMs: BASE + 10_000, sampledAtMs: BASE + 10_000 }), null, "无可靠时间证据时返回 null");
+
+  const { createElement } = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const helpersMod = await server.ssrLoadModule("/src/workspace/conversation/ConversationPaneHelpers.tsx");
+  const headerWithTime = renderToStaticMarkup(
+    createElement(helpersMod.SubagentMetaHeader, {
+      backend: "codex",
+      modelLabel: "gpt-6.2-sol",
+      effortLabel: "高",
+      durationLabel: "3m29s",
+    }),
+  );
+  assert.ok(headerWithTime.includes('data-role="subagent-meta-duration"'), "提供 durationLabel 时须渲染执行时间节点");
+  assert.ok(headerWithTime.includes('title="执行时间"'), "执行时间节点须设置 title=执行时间");
+  assert.ok(headerWithTime.includes("3m29s"), "执行时间节点须展示 3m29s");
+  assert.equal(headerWithTime.includes("只读子智能体"), false, "不得再渲染「只读子智能体」文案");
+
+  const headerNoTime = renderToStaticMarkup(
+    createElement(helpersMod.SubagentMetaHeader, {
+      backend: "codex",
+      modelLabel: "gpt-6.2-sol",
+      effortLabel: "高",
+      durationLabel: null,
+    }),
+  );
+  assert.equal(headerNoTime.includes('data-role="subagent-meta-duration"'), false, "无时间证据时不得渲染执行时间节点");
 });
 
 // LP-0280：对齐 ref/scripts/user-message-nav.test.mjs:1330-1388,1502-1556（C2-1407 / C2-1410 / C2-1420）

@@ -368,23 +368,26 @@ export function ImageViewGroupBlock({
   );
 }
 
-// 按 v0.1.3 基线还原（UIP-0362）：36px 只读子智能体元信息条使用透明底、padding 6px 14px、左侧 16px 实例品牌图标与「模型 · 思考深度」次要文字，右侧无框灰字「只读子智能体」。
+// 用户要求（2026-12-24）：PC 右侧标签页与手机/Android 整页均保留 36px 子智能体元信息条（透明底、padding 6px 14px、左侧 16px 实例品牌图标与「模型 · 思考深度」），右侧原「只读子智能体」位置改为显示智能体执行时间（无时间证据时不渲染）。
 export function SubagentMetaHeader({
   backend,
   instanceId,
   modelId,
   modelLabel,
   effortLabel,
+  durationLabel,
 }: {
   readonly backend: ConversationBackend;
   readonly instanceId?: string;
   readonly modelId?: string;
   readonly modelLabel: string;
   readonly effortLabel: string;
+  readonly durationLabel?: string | null;
 }) {
   const trimmedModelLabel = modelLabel.trim();
   const trimmedModelId = (modelId ?? "").trim() || trimmedModelLabel;
   const trimmedEffortLabel = effortLabel.trim();
+  const trimmedDuration = typeof durationLabel === "string" ? durationLabel.trim() : "";
   // 用户要求（UI-004）：可见名称与无障碍/悬停文案统一称“思考深度”。
   const modelDescription = trimmedModelLabel
     ? `模型：${trimmedModelId}${trimmedModelLabel === trimmedModelId ? "" : `（${trimmedModelLabel}）`}${trimmedEffortLabel ? ` · ${REASONING_EFFORT_FIELD_LABEL}：${trimmedEffortLabel}` : ""}`
@@ -413,9 +416,16 @@ export function SubagentMetaHeader({
           ) : null}
         </span>
       ) : null}
-      <span className="related-session-readonly-badge ml-auto inline-flex shrink-0 items-center text-[length:var(--menu-description-font-size,0.78571rem)] leading-[1.3] whitespace-nowrap text-muted">
-        只读子智能体
-      </span>
+      {trimmedDuration ? (
+        <span
+          data-role="subagent-meta-duration"
+          title="执行时间"
+          aria-label={`执行时间：${trimmedDuration}`}
+          className="related-session-duration ml-auto inline-flex shrink-0 items-center font-mono text-[length:var(--menu-description-font-size,0.78571rem)] leading-[1.3] whitespace-nowrap text-muted tabular-nums"
+        >
+          {trimmedDuration}
+        </span>
+      ) : null}
     </header>
   );
 }

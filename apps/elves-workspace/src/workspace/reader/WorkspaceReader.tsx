@@ -471,6 +471,8 @@ export function WorkspaceReader({
             outcome: agent.outcome,
             elapsedMs: agent.elapsedMs,
             startedAtMs: agent.startedAtMs,
+            updatedAtMs: agent.updatedAtMs,
+            completedAtMs: agent.completedAtMs,
             ephemeral: agent.ephemeral,
             colorToken: agent.colorToken,
           },

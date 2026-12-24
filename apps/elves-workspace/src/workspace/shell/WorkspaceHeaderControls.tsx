@@ -28,7 +28,7 @@ export { formatConnectionIndicatorText, type ConnectionChannelState, type Connec
 // 1. 网络延迟探测指示器（#connection-state）：支持单通道与双通道展示，静默探测期间不切换视觉状态、不闪灰；
 // 2. Open in 拆分按钮组：位于会话菜单左侧，仅桌面可写本机工作区显示（外部占用不隐藏），178px 固定向左；
 // 3. 会话菜单触发器（#open-session-tools）：收纳变更、文件、窄屏浏览器、后台任务、子智能体、侧边会话；
-// 4. 关联会话整页顶栏附加项（思考深度 UI-004 / 只读子智能体徽章 / 返回）。
+// 4. 关联会话整页顶栏附加项（思考深度 UI-004 / 返回；「只读子智能体」徽章已按用户要求双端移除）。
 // ============================================================================
 
 export interface WorkspaceOpenInState {
@@ -134,8 +134,6 @@ export interface RelatedSessionHeaderState {
   returnsToSubagentList?: boolean;
   /** 可选自定义返回无障碍文案。 */
   backAriaLabel?: string;
-  /** 仅显式开启时展示顶栏只读徽章（默认按 related.js:186-188 在整页顶栏隐藏）。 */
-  showReadonlyBadge?: boolean;
   onBack?: () => void;
 }
 
@@ -1132,15 +1130,7 @@ export function RelatedSessionHeaderExtras({ state }: { state: RelatedSessionHea
           {state.effortLabel ? <span className="text-muted">· 思考深度 {state.effortLabel}</span> : null}
         </span>
       ) : null}
-      {/* 手机/Android 整页关联子代理保留原顶栏与返回按钮，隐藏只读徽章（PC 右侧只读子代理徽章由同文档 ConversationPane 元信息条渲染）。（LP-0681 按 6072e9be6 恢复） */}
-      {state.showReadonlyBadge === true && (state.kind === "subagent" || state.readOnly) ? (
-        <span
-          id="related-session-readonly-badge"
-          className="inline-flex h-6 items-center rounded-[6px] border border-line bg-side px-2 text-[length:var(--menu-description-font-size,11px)] text-muted"
-        >
-          只读子智能体
-        </span>
-      ) : null}
+      {/* 用户要求（2026-12-24）：双端（PC 与手机/Android）统一移除「只读子智能体」描述文案。 */}
       {state.onBack ? (
         <Button
           id="related-session-back"

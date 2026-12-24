@@ -9251,7 +9251,7 @@ test("[LP-0681] 关联会话整页布局：工作区类名、隐藏侧栏/连接
     const mobileOverlay = await server.ssrLoadModule("/src/workspace/reader/MobileReaderOverlay.tsx");
     const workspaceAppMod = await server.ssrLoadModule("/src/workspace/WorkspaceApp.tsx");
 
-    // 1) RelatedSessionHeaderExtras：区分「返回子智能体列表」/「返回主会话」、backPending 禁用、整页默认隐藏 #related-session-readonly-badge
+    // 1) RelatedSessionHeaderExtras：区分「返回子智能体列表」/「返回主会话」、backPending 禁用、双端已移除 #related-session-readonly-badge 与「只读子智能体」文案
     const subagentFromListHtml = renderToStaticMarkup(
       React.createElement(headerControls.RelatedSessionHeaderExtras, {
         state: { kind: "subagent", readOnly: true, returnsToSubagentList: true, backPending: true, onBack: () => {} },
@@ -9260,7 +9260,8 @@ test("[LP-0681] 关联会话整页布局：工作区类名、隐藏侧栏/连接
     assert.ok(subagentFromListHtml.includes('id="related-session-back"'));
     assert.ok(subagentFromListHtml.includes('aria-label="返回子智能体列表"'), "从子智能体列表进入关联整页时返回按钮 aria-label 须为「返回子智能体列表」");
     assert.match(subagentFromListHtml, /id="related-session-back"[^>]*disabled=""|disabled=""[^>]*id="related-session-back"/, "退出期间返回按钮须置 disabled");
-    assert.equal(subagentFromListHtml.includes('id="related-session-readonly-badge"'), false, "整页关联子代理顶栏默认隐藏只读徽章（对齐 related.js:186-188）");
+    assert.equal(subagentFromListHtml.includes('id="related-session-readonly-badge"'), false, "双端已移除只读子智能体徽章");
+    assert.equal(subagentFromListHtml.includes("只读子智能体"), false, "双端已移除「只读子智能体」文案");
 
     assert.equal(typeof headerControls.resolveRelatedSessionBackAriaLabel, "function", "WorkspaceHeaderControls 须导出 resolveRelatedSessionBackAriaLabel");
     assert.equal(headerControls.resolveRelatedSessionBackAriaLabel({ kind: "subagent", returnsToSubagentList: true }), "返回子智能体列表");

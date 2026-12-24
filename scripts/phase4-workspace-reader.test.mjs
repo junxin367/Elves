@@ -1360,6 +1360,15 @@ test("文件页与目录预览右侧元信息：文件夹、大小（KiB 一位�
   assert.match(rootAppSrc, /renderSubagent:\s*ctx\s*=>/, "WorkspaceRootApp 必须传入 renderSubagent 插槽以渲染只读子智能体会话");
   assert.match(subagentViewSrc, /paneKind:\s*"subagent"/, "SubagentSessionView 必须以 paneKind='subagent' 实例化 ConversationPane");
   assert.match(subagentViewSrc, /readOnly:\s*true/, "SubagentSessionView 必须锁定只读模式");
+  assert.match(
+    subagentViewSrc,
+    /subagentDurationLabel=\{subagentDurationLabel\}/,
+    "SubagentSessionView 必须透传 subagentDurationLabel 给 ConversationPane 元信息条",
+  );
+  assert.match(workspaceReaderSrc, /updatedAtMs:\s*agent\.updatedAtMs/, "WorkspaceReader 打开子智能体标签时须保留 updatedAtMs");
+  assert.match(workspaceReaderSrc, /completedAtMs:\s*agent\.completedAtMs/, "WorkspaceReader 打开子智能体标签时须保留 completedAtMs");
+  assert.match(rootAppSrc, /updatedAtMs:\s*agent\.updatedAtMs/, "WorkspaceRootApp 打开子智能体标签时须保留 updatedAtMs");
+  assert.match(rootAppSrc, /completedAtMs:\s*agent\.completedAtMs/, "WorkspaceRootApp 打开子智能体标签时须保留 completedAtMs");
   assert.doesNotMatch(
     workspaceReaderSrc,
     /const isMobileScreenOpen = Boolean\([^;]*?activeTab\.kind !== "subagent"/,

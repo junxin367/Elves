@@ -233,6 +233,8 @@ export interface ConversationPaneProps extends Partial<ConversationDockStageOpti
   readonly quotaSummary?: InstanceQuotaSummary | null;
   /** 子智能体只读元信息条展示用实例名 */
   readonly instanceDisplayName?: string;
+  /** 子智能体元信息条右侧展示的执行时间文案（如 3m29s），无有效时间证据时不渲染 */
+  readonly subagentDurationLabel?: string | null;
   /** 正文、行内编辑、工具水合、Diff、子智能体、Fork、错误重试与导览回调 */
   readonly onCopyMessageText?: (text: string, item: TranscriptItem, richHtml?: string) => void;
   readonly onQuoteMessage?: (payload: MessageQuoteSelectionPayload) => void;

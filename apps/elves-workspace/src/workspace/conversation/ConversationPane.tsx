@@ -532,7 +532,7 @@ export function ConversationPane(props: ConversationPaneProps & { readonly media
       }}
       className={cn("conversation-pane relative flex h-full min-h-0 w-full min-w-0 flex-1 flex-col bg-bg text-fg", className)}
     >
-      {/* 按 v0.1.3 基线还原（UIP-0362）：向只读子智能体 36px 元信息条传递真实实例 backend 与模型/思考深度，无模型时不填充伪文案。 */}
+      {/* 按 v0.1.3 基线还原（UIP-0362）并按用户要求（2026-12-24）更新：双端保留 36px 元信息条，右侧原「只读子智能体」位置显示智能体执行时间。 */}
       {pane.paneKind === "subagent" ? (
         <SubagentMetaHeader
           backend={pane.backend}
@@ -540,6 +540,7 @@ export function ConversationPane(props: ConversationPaneProps & { readonly media
           modelId={selectedModelId}
           modelLabel={selectedModel?.displayName || selectedModelId}
           effortLabel={formatReasoningEffortLabel(reasoningEffort)}
+          durationLabel={props.subagentDurationLabel}
         />
       ) : null}
 

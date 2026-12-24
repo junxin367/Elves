@@ -4803,6 +4803,8 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
           centerRatio,
           compactionVisibleWhenRunning,
           subMetaHeight: Math.round(subMeta?.getBoundingClientRect().height ?? 0),
+          subMetaText: subMeta?.textContent ?? "",
+          subMetaHasReadonlyBadge: Boolean(subMeta?.querySelector('.related-session-readonly-badge')),
           subHasForm,
           sideIsolated: sideText.includes('侧边独立会话内容') && !sideText.includes('只读子智能体输出内容'),
           subIsolated: subText.includes('只读子智能体输出内容') && !subText.includes('侧边独立会话内容'),
@@ -4818,6 +4820,8 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
         emptyAndMulti.subMetaHeight >= 32 && emptyAndMulti.subMetaHeight <= 40,
         `只读子智能体元信息条应保持约 36px，实测 ${emptyAndMulti.subMetaHeight}px`,
       );
+      assert.equal(emptyAndMulti.subMetaHasReadonlyBadge, false, "子智能体元信息条双端不得再渲染只读子智能体徽章");
+      assert.equal(emptyAndMulti.subMetaText.includes("只读子智能体"), false, "子智能体元信息条双端不得再显示「只读子智能体」文案");
       assert.equal(emptyAndMulti.sideIsolated, true);
       assert.equal(emptyAndMulti.subIsolated, true);
 
