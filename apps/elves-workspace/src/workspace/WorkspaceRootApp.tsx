@@ -1197,23 +1197,19 @@ export function createWorkspaceRemoteAccessAdapter(transport: Pick<RuntimeTransp
 }
 
 /**
- * 按 6072e9be6 恢复（LP-0769）：旧位置 assets/harness/session-menu.js:184,256,869,960
- * 推导顶栏会话主菜单的授权可读态（驱动「当前授权不可用」提示）与侧边整页视图态（驱动禁用「N 完成」入口）。
+ * 按 6072e9be6 恢复（LP-0769）：旧位置 assets/harness/session-menu.js:869
+ * 推导顶栏会话主菜单的侧边整页视图态（驱动禁用「N 完成」入口）；底部授权不可用与离线提示已按用户要求移除。
  */
 export function resolveSideSessionMenuAccess(params: {
-  readonly authenticated: boolean;
-  readonly deviceId?: string | null;
-  readonly authScope?: string | null;
   readonly creating: boolean;
   readonly selectedThreadId?: string | null;
   readonly relatedHeader?: RelatedSessionHeaderState | null;
   readonly threadViewKind?: string | null;
   readonly relatedViewKind?: string | null;
-}): { readonly canRead: boolean; readonly sideThreadView: boolean } {
+}): { readonly sideThreadView: boolean } {
   const hasThread = !params.creating && Boolean(params.selectedThreadId);
-  const canRead = Boolean(params.authenticated && params.deviceId && params.authScope && hasThread);
   const sideThreadView = Boolean(hasThread && (params.relatedHeader?.kind === "side" || params.threadViewKind === "side" || params.relatedViewKind === "side"));
-  return { canRead, sideThreadView };
+  return { sideThreadView };
 }
 
 /**
@@ -7579,9 +7575,6 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
 
   // O(1) 侧边菜单访问纯计算，禁止在登录态早退分支后调用 React Hook（防止切入 connected 态触发 React error #310）。
   const sideMenuAccess = resolveSideSessionMenuAccess({
-    authenticated: authState.authenticated,
-    deviceId: authState.deviceId,
-    authScope: authScopeKey,
     creating,
     selectedThreadId,
     relatedHeader,
@@ -7823,8 +7816,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           connected: transportConnected,
           // 按 6072e9be6 恢复（LP-0168）：旧位置 scripts/harness-ui-state/04-permissions-composer-theme.case.mjs:1486-1567 & session-menu.js:1102
           covered: sideMenuCovered,
-          // 按 6072e9be6 恢复（LP-0769）：旧位置 assets/harness/session-menu.js:184,256,869,960
-          canRead: sideMenuAccess.canRead,
+          // 按 6072e9be6 恢复（LP-0769）：旧位置 assets/harness/session-menu.js:869
           sideThreadView: sideMenuAccess.sideThreadView,
           readOnly: authState.readOnly,
           hasSelectedThread: !creating && Boolean(sideMenuOwnerThreadId),

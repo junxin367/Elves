@@ -2129,7 +2129,6 @@ test("LP-0768: /api/read/relatedThreads 协议严格校验与菜单刷新失败�
   const noCacheMenuView = menuHost.render({
     open: true,
     connected: true,
-    canRead: true,
     hasSelectedThread: true,
     snapshot: failNoCache,
   });
@@ -2139,7 +2138,6 @@ test("LP-0768: /api/read/relatedThreads 协议严格校验与菜单刷新失败�
   const staleMenuView = menuHost.render({
     open: true,
     connected: true,
-    canRead: true,
     hasSelectedThread: true,
     snapshot: staleSnap2,
   });
@@ -2154,7 +2152,6 @@ test("LP-0768: /api/read/relatedThreads 协议严格校验与菜单刷新失败�
   const syncingMenuView = menuHost.render({
     open: true,
     connected: true,
-    canRead: true,
     hasSelectedThread: true,
     snapshot: {
       ...staleSnap2,
@@ -2173,7 +2170,6 @@ test("LP-0768: /api/read/relatedThreads 协议严格校验与菜单刷新失败�
   const sideIncompleteMenuView = menuHost.render({
     open: true,
     connected: true,
-    canRead: true,
     hasSelectedThread: true,
     snapshot: {
       ...staleSnap2,
@@ -2191,7 +2187,6 @@ test("LP-0768: /api/read/relatedThreads 协议严格校验与菜单刷新失败�
   const subagentTimingView = menuHost.render({
     open: true,
     connected: true,
-    canRead: true,
     hasSelectedThread: true,
     clock: () => 10_000,
     snapshot: {
@@ -2213,6 +2208,40 @@ test("LP-0768: /api/read/relatedThreads 协议严格校验与菜单刷新失败�
   // 无时间戳时 sortSubagentsByRecent 按 id 升序排列：sa-active -> sa-unknown -> sa-waiting
   assert.deepEqual(timeLabels, ["3m29s", "状态暂不可用", "等待 · 12s"], "会话菜单运行中子智能体须仅显示纯耗时，等待与未知状态保持基线文案");
   assert.equal(subagentTimingView.text.includes("执行中 · "), false, "会话菜单运行中子智能体不得显示“执行中 · ”前缀");
+
+  // 5) 离线有缓存、离线无缓存与失败占位均静默不渲染底部异常提示条，有缓存时仍保留既有条目
+  const offlineCachedView = menuHost.render({
+    open: true,
+    connected: false,
+    hasSelectedThread: true,
+    snapshot: staleSnap2,
+  });
+  assert.equal(
+    offlineCachedView.nodes.some(node => node?.props?.["data-menu-key"] === "subagent:child"),
+    true,
+    "离线有缓存时仍须静默保留旧子智能体条目",
+  );
+  assert.equal(offlineCachedView.text.includes("当前离线，显示上次记录"), false, "离线有缓存时菜单底部不得展示提示");
+  assert.equal(offlineCachedView.text.includes("当前授权不可用"), false, "菜单底部不得展示授权不可用提示");
+  assert.equal(
+    offlineCachedView.nodes.some(node => node?.props?.role === "status"),
+    false,
+    "离线有缓存时不得渲染 role=status 提示条",
+  );
+
+  const offlineEmptyView = menuHost.render({
+    open: true,
+    connected: false,
+    hasSelectedThread: true,
+    snapshot: failNoCache,
+  });
+  assert.equal(offlineEmptyView.text.includes("当前离线，连接后读取相关会话"), false, "离线无缓存时菜单底部不得展示提示");
+  assert.equal(offlineEmptyView.text.includes("当前授权不可用"), false, "菜单底部不得展示授权不可用提示");
+  assert.equal(
+    offlineEmptyView.nodes.some(node => node?.props?.role === "status"),
+    false,
+    "离线无缓存时不得渲染 role=status 提示条",
+  );
   ctrl.dispose();
 });
 

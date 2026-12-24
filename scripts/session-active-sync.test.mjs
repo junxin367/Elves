@@ -1704,10 +1704,14 @@ test("[LP-0306] WorkspaceRootApp 透传远端 turnIndex 轻目录与跳转回调
   assert.equal(syncRes.errorCode, "session_store_syncing");
 });
 
-// 对应旧实现：assets/harness/session-menu.js:184,256,869,960
-test("[LP-0769] WorkspaceRootApp 向 SideSessionMenu 透传 canRead 与 sideThreadView", async () => {
+// 对应旧实现：assets/harness/session-menu.js:869（底部授权不可用与离线提示已按用户要求移除）
+test("[LP-0769] WorkspaceRootApp 向 SideSessionMenu 透传 sideThreadView 且不再透传 canRead", async () => {
   const rootSrc = fs.readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
-  assert.match(rootSrc, /sideSessionMenu=\{\{[\s\S]*?canRead\s*[,:]/, "WorkspaceRootApp 必须向 sideSessionMenu 透传 canRead");
+  assert.doesNotMatch(
+    rootSrc,
+    /sideSessionMenu=\{\{[\s\S]*?canRead\s*[,:]/,
+    "已移除底部授权不可用提示，WorkspaceRootApp 不得再向 sideSessionMenu 透传 canRead",
+  );
   assert.match(rootSrc, /sideSessionMenu=\{\{[\s\S]*?sideThreadView\s*[,:]/, "WorkspaceRootApp 必须向 sideSessionMenu 透传 sideThreadView");
 
   const server = await getRootWiringSsrServer();
@@ -1716,43 +1720,34 @@ test("[LP-0769] WorkspaceRootApp 向 SideSessionMenu 透传 canRead 与 sideThre
 
   assert.deepEqual(
     rootMod.resolveSideSessionMenuAccess({
-      authenticated: true,
-      deviceId: "dev-1",
-      authScope: "scope-1",
       creating: false,
       selectedThreadId: "t-main",
       relatedHeader: null,
       threadViewKind: null,
       relatedViewKind: null,
     }),
-    { canRead: true, sideThreadView: false },
+    { sideThreadView: false },
   );
   assert.deepEqual(
     rootMod.resolveSideSessionMenuAccess({
-      authenticated: false,
-      deviceId: "",
-      authScope: "",
-      creating: false,
-      selectedThreadId: "t-main",
-      relatedHeader: null,
-      threadViewKind: null,
-      relatedViewKind: null,
+      creating: true,
+      selectedThreadId: "t-side",
+      relatedHeader: { kind: "side" },
+      threadViewKind: "side",
+      relatedViewKind: "side",
     }),
-    { canRead: false, sideThreadView: false },
-    "未授权或缺失 deviceId/authScope 时 canRead 必须为 false（驱动底部显示「当前授权不可用」）",
+    { sideThreadView: false },
+    "新建会话态下 sideThreadView 必须为 false",
   );
   assert.deepEqual(
     rootMod.resolveSideSessionMenuAccess({
-      authenticated: true,
-      deviceId: "dev-1",
-      authScope: "scope-1",
       creating: false,
       selectedThreadId: "t-side",
       relatedHeader: { kind: "side" },
       threadViewKind: "side",
       relatedViewKind: "side",
     }),
-    { canRead: true, sideThreadView: true },
+    { sideThreadView: true },
     "侧边整页视图下 sideThreadView 必须为 true（驱动禁用「N 完成」按钮）",
   );
 });

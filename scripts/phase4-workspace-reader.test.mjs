@@ -3101,22 +3101,14 @@ test("[LP-0769] 会话菜单后台任务图标与耗时提示、子智能体按�
   assert.equal(unknownElapsed.text, "—", "未知开始时间时后台任务耗时须显示 —");
   assert.equal(unknownElapsed.title, "未获取到任务开始时间", "未知开始时间时 title 须为「未获取到任务开始时间」");
 
-  // 2) 底部状态行：已有会话且授权不可用显示“当前授权不可用”，新建态不显示
-  assert.equal(typeof sideMenuMod.resolveSideMenuFooterStatus, "function", "须导出 resolveSideMenuFooterStatus");
-  assert.equal(sideMenuMod.resolveSideMenuFooterStatus({ canRead: false, connected: true, hasSelectedThread: true, hasSnapshot: false }), "当前授权不可用");
-  assert.equal(
-    sideMenuMod.resolveSideMenuFooterStatus({ canRead: false, connected: true, hasSelectedThread: false, hasSnapshot: false }),
-    "",
-    "新建态无 threadId 时不得显示授权不可用提示",
+  // 2) 已移除底部授权不可用与离线提示条，静默保留缓存或留空等待恢复
+  assert.equal("resolveSideMenuFooterStatus" in sideMenuMod, false, "已移除底部异常提示，不应再导出 resolveSideMenuFooterStatus");
+  assert.doesNotMatch(
+    sideMenuSrc,
+    /当前授权不可用|当前离线，显示上次记录|当前离线，连接后读取相关会话/,
+    "SideSessionMenu 不得再包含底部授权不可用或离线提示文案",
   );
-  assert.equal(
-    sideMenuMod.resolveSideMenuFooterStatus({ canRead: true, connected: false, hasSelectedThread: true, hasSnapshot: true }),
-    "当前离线，显示上次记录",
-  );
-  assert.equal(
-    sideMenuMod.resolveSideMenuFooterStatus({ canRead: true, connected: false, hasSelectedThread: true, hasSnapshot: false }),
-    "当前离线，连接后读取相关会话",
-  );
+  assert.doesNotMatch(sideMenuSrc, /role="status"/, 'SideSessionMenu 不得再渲染底部 role="status" 提示条');
 
   // 3) 组件源码契约：后台任务图标、时间 title、子智能体按会话记忆折叠+回焦、sideThreadView 禁用“N 完成”、保留 C3-0258/C3-0259 注释
   assert.match(sideMenuSrc, /resolveBackgroundTaskIconName\(task\.kind\)/, "后台任务行须渲染左侧任务图标");

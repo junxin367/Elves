@@ -26,7 +26,6 @@ import {
   detectMobileMenuDismissMode,
   formatBackgroundTaskElapsedDisplay,
   resolveBackgroundTaskIconName,
-  resolveSideMenuFooterStatus,
   useMobileSideMenuDismiss,
   useSideMenuBoundsPosition,
 } from "./sideSessionMenuHooks";
@@ -38,7 +37,6 @@ export {
   computeSideMenuBounds,
   formatBackgroundTaskElapsedDisplay,
   resolveBackgroundTaskIconName,
-  resolveSideMenuFooterStatus,
 };
 
 /*
@@ -82,7 +80,6 @@ export function SideSessionMenu({
   backgroundListError,
   clock,
   connected = true,
-  canRead = true,
   readOnly = false,
   hasSelectedThread = true,
   sideThreadView = false,
@@ -529,9 +526,6 @@ export function SideSessionMenu({
   // 手机窄屏（<=760px）与 Android 容器保留浏览器与后台任务入口（对齐 6072e9be6 session-menu.js:101-102,602-606,775-783）。
   const showMobileBrowserItem = Boolean(onOpenBrowser && !isDesktopClient && isMobileMenuMode);
   const showMobileTaskRecordsItem = Boolean(onOpenTaskRecords && isMobileMenuMode && hasSelectedThread);
-  // 失败占位快照（带 loadErrorMessage）不视作真实缓存，仅用于离线状态文案判定；菜单底部不展示关联会话读取失败提示。
-  const hasRealSnapshot = Boolean(effectiveSnapshot && !effectiveSnapshot.loadErrorMessage);
-  const footerStatusMessage = resolveSideMenuFooterStatus({ canRead, connected, hasSelectedThread, hasSnapshot: hasRealSnapshot });
   const isMacPlatform =
     typeof navigator !== "undefined" &&
     /Mac/i.test((navigator as Navigator & { userAgentData?: { platform?: string } }).userAgentData?.platform || navigator.platform || "");
@@ -818,16 +812,7 @@ export function SideSessionMenu({
               ) : null}
             </section>
 
-            {/* 5. 授权不可用 / 离线降级提示 */}
-            {/* 用户要求新建会话时不显示选会话提示；已有会话仍保留授权异常说明。（LP-0769 按 6072e9be6 恢复） */}
-            {footerStatusMessage ? (
-              <p
-                role="status"
-                className="m-0 rounded-[6px] bg-side px-[var(--menu-item-padding-inline,10px)] py-1.5 text-[length:var(--menu-description-font-size,11px)] text-warning-text"
-              >
-                {footerStatusMessage}
-              </p>
-            ) : null}
+            {/* 用户要求：授权不可用与离线场景同样不在会话菜单底部展示提示条，静默保留既有缓存或留空等待恢复。 */}
           </div>
         </PopoverContent>
       </PopoverRoot>

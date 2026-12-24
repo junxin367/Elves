@@ -22,8 +22,6 @@ export interface SideSessionMenuProps {
   /** 可选时钟读取函数（默认 Date.now），便于测试与计时基准稳定续计 */
   readonly clock?: () => number;
   readonly connected?: boolean;
-  /** 按 6072e9be6 恢复（LP-0769）：当前授权是否可读，不可读且存在选中会话时底部提示「当前授权不可用」。 */
-  readonly canRead?: boolean;
   readonly readOnly?: boolean;
   /** 是否存在已选中的会话（新建会话未选中时为 false） */
   readonly hasSelectedThread?: boolean;

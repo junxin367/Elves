@@ -252,21 +252,6 @@ export function formatBackgroundTaskElapsedDisplay(
   return { text: formatDurationCompact(elapsed), title: "执行时间" };
 }
 
-/** 按 6072e9be6 恢复（LP-0769）：旧位置 assets/harness/session-menu.js:958-966。 */
-export function resolveSideMenuFooterStatus(options: {
-  readonly canRead: boolean;
-  readonly connected: boolean;
-  readonly hasSelectedThread: boolean;
-  readonly hasSnapshot: boolean;
-}): string {
-  // 用户要求新建会话时不显示选会话提示；已有会话仍保留授权异常说明。（LP-0769 按 6072e9be6 恢复）
-  if (!options.canRead) return options.hasSelectedThread ? "当前授权不可用" : "";
-  if (!options.connected && options.hasSelectedThread) {
-    return options.hasSnapshot ? "当前离线，显示上次记录" : "当前离线，连接后读取相关会话";
-  }
-  return "";
-}
-
 export interface SideThreadLongPressPoint {
   readonly x: number;
   readonly y: number;
