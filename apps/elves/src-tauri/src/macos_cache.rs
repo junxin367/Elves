@@ -1050,9 +1050,48 @@ mod tests {
     }
 
     async fn read_mock_request(socket: &mut TcpStream) -> String {
-        let mut buf = vec![0u8; 4096];
-        let n = socket.read(&mut buf).await.unwrap_or(0);
-        String::from_utf8_lossy(&buf[..n]).into_owned()
+        const MAX_MOCK_REQUEST_BYTES: usize = 64 * 1024;
+        let mut buf = Vec::with_capacity(1024);
+        let mut chunk = [0u8; 4096];
+        let mut expected_total: Option<usize> = None;
+
+        // 网关会按 header 与 body 分包转发 POST；循环读满 \r\n\r\n 与 Content-Length，避免慢速 VM 上单次 read 截断请求体。
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while buf.len() < MAX_MOCK_REQUEST_BYTES {
+                let Ok(n) = socket.read(&mut chunk).await else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if expected_total.is_none()
+                    && let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let body_start = header_end + 4;
+                    let headers = String::from_utf8_lossy(&buf[..header_end]);
+                    let content_length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    expected_total = Some(body_start.saturating_add(content_length));
+                }
+                if let Some(total) = expected_total
+                    && buf.len() >= total
+                {
+                    break;
+                }
+            }
+        })
+        .await;
+
+        String::from_utf8_lossy(&buf).into_owned()
     }
 
     async fn start_test_gateway(upstream_home: &Url) -> (tempfile::TempDir, MacCacheGateway) {
