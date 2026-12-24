@@ -1,15 +1,20 @@
 // OPT-003（设置中切换会话发送方式）+ OPT-010（发送快捷键切换）单元测试与真实无头 Chromium 端到端验收。
 import assert from "node:assert/strict";
-import { readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import reactPlugin from "@vitejs/plugin-react";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { createServer as createWorkspaceViteServer } from "vite";
+import { build as viteBuild, createServer as createWorkspaceViteServer } from "vite";
 import "./harness-test-safety.mjs";
 import { canSteerRunningTurn } from "../assets/harness/core/action-guards.js";
 import { mountSettingsIslandInBrowser } from "./extension-settings-test-helper.mjs";
+import { launchHeadlessBrowser } from "./harness-browser-cdp.mjs";
+import { findHeadlessBrowserExecutable } from "./harness-browser-launcher.mjs";
+import { serveHarnessStaticAsset } from "./harness-browser-static-server.mjs";
 import { REPO_ROOT, createSharedWorkspaceIslandBrowser, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 
 const {
@@ -952,6 +957,251 @@ test("[LP-0463] 额度 60 秒周期轮询、visibilitychange 暂停/续查、错
   assert.equal(footerMod.shouldPreventQuotaTriggerPointerDown({ isPrimary: true, button: 2 }, promptEl), false);
   assert.equal(footerMod.shouldPreventQuotaTriggerPointerDown({ isPrimary: true, button: 0 }, otherEl), false);
   ctrl.dispose();
+});
+
+// 长期回归：防止 Base UI Popover 默认初焦再次把额度弹窗焦点落到邮箱显隐小眼睛并抢走输入框焦点。
+test("[LP-0463] 真实无头 Chromium 验收：点击额度弹窗不落焦到邮箱显隐小眼睛且保留 Tab 进入与 Esc 关闭", async () => {
+  const exePath = await findHeadlessBrowserExecutable();
+  assert.ok(exePath, "需要本机可用 Chromium / Edge 运行额度弹窗焦点回归测试");
+  const workspaceRoot = path.join(REPO_ROOT, "apps/elves-workspace");
+  const uiPackageSrc = path.join(REPO_ROOT, "packages/elves-ui/src");
+  const tempRoot = path.join(REPO_ROOT, "temp");
+  mkdirSync(tempRoot, { recursive: true });
+  const tmpDir = mkdtempSync(path.join(tempRoot, "quota-focus-test-"));
+  const entryPath = path.join(tmpDir, "entry.tsx");
+  const outDir = path.join(tmpDir, "dist");
+  const quotaBarImport = path.join(workspaceRoot, "src/workspace/conversation/ComposerFooterBar.tsx").replaceAll("\\", "/");
+  writeFileSync(
+    entryPath,
+    `import React from "react";
+import { createRoot } from "react-dom/client";
+import { ExternalQuotaBar } from "${quotaBarImport}";
+
+document.addEventListener("pointerdown", () => {
+  document.documentElement.dataset.inputModality = "pointer";
+}, true);
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Tab" || e.key === "Enter" || e.key === " " || (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey)) {
+    document.documentElement.dataset.inputModality = "keyboard";
+  }
+}, true);
+
+const now = Date.now();
+const quota = {
+  backend: "antigravity",
+  instanceId: "agy:local:1",
+  accountScope: "acc-1",
+  accountEmail: "junxin@gmail.com",
+  subscriptionType: "ultra",
+  groups: [
+    {
+      id: "gemini",
+      label: "Gemini",
+      windows: [
+        { key: "fiveHour", short: "5h", label: "5 小时", usedPercent: 2, remainingPercent: 98, resetAtMs: now + 7_800_000 },
+        { key: "sevenDay", short: "7d", label: "7 天", usedPercent: 0, remainingPercent: 100, resetAtMs: now + 601_200_000 },
+      ],
+    },
+    {
+      id: "thirdParty",
+      label: "Claude · GPT",
+      windows: [{ key: "fiveHour", short: "5h", label: "5 小时", usedPercent: 10, remainingPercent: 90, resetAtMs: now + 7_800_000 }],
+    },
+  ],
+};
+
+createRoot(document.getElementById("mount")!).render(React.createElement(ExternalQuotaBar, { quota }));
+`,
+    "utf8",
+  );
+
+  const html = `<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <title>Quota Focus Test</title>
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/app/workspace-islands.css">
+  <style>
+    body { margin: 0; }
+    #prompt { position: fixed; left: 40px; top: 40px; width: 240px; height: 60px; }
+    #mount { position: fixed; right: 40px; bottom: 40px; }
+  </style>
+</head>
+<body>
+  <textarea id="prompt" placeholder="输入消息"></textarea>
+  <div id="mount"></div>
+  <script type="module" src="/bundle.js"></script>
+</body>
+</html>`;
+
+  let browser = null;
+  let server = null;
+  const prevNodeEnv = process.env.NODE_ENV;
+  try {
+    // 前序 Vite SSR 用例会将 process.env.NODE_ENV 置为 development，这里隔离构建避免 jsxDEV 与 production runtime 错配。
+    process.env.NODE_ENV = "production";
+    await viteBuild({
+      mode: "production",
+      configFile: false,
+      root: workspaceRoot,
+      logLevel: "error",
+      plugins: [reactPlugin()],
+      resolve: {
+        alias: [
+          { find: "@", replacement: path.resolve(workspaceRoot, "./src") },
+          { find: /^@elves\/ui\/styles\/(.*)$/, replacement: `${path.resolve(uiPackageSrc, "styles")}/$1` },
+          { find: /^@elves\/ui\/lib\/(.*)$/, replacement: `${path.resolve(uiPackageSrc, "lib")}/$1` },
+          { find: "@elves/ui", replacement: path.resolve(uiPackageSrc, "index.ts") },
+        ],
+      },
+      define: { "process.env.NODE_ENV": '"production"' },
+      build: {
+        outDir,
+        emptyOutDir: true,
+        minify: false,
+        lib: { entry: entryPath, formats: ["es"], fileName: () => "bundle.js" },
+      },
+    });
+    if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevNodeEnv;
+
+    server = http.createServer(async (req, res) => {
+      const reqUrl = (req.url || "/").split("?")[0];
+      if (reqUrl === "/") {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(html);
+        return;
+      }
+      if (/^\/[A-Za-z0-9._-]+\.js$/.test(reqUrl)) {
+        res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" });
+        res.end(readFileSync(path.join(outDir, reqUrl.slice(1))));
+        return;
+      }
+      await serveHarnessStaticAsset(res, reqUrl);
+    });
+
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    browser = await launchHeadlessBrowser(exePath, { prefix: "elves-quota-focus-" });
+    const { cdp } = browser;
+    await cdp.navigateAndWaitLoad(`http://127.0.0.1:${addr.port}/`);
+
+    const evalJson = async expression => {
+      const res = await cdp.send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
+      if (res.exceptionDetails) throw new Error(res.exceptionDetails.text);
+      return res.result.value;
+    };
+    const waitSelector = async (sel, present = true) => {
+      const deadline = Date.now() + 8000;
+      while (Date.now() < deadline) {
+        const matched = await evalJson(`Boolean(document.querySelector(${JSON.stringify(sel)}))`);
+        if (matched === present) return;
+        await new Promise(r => setTimeout(r, 40));
+      }
+      const body = await evalJson("document.body.innerHTML");
+      throw new Error(`等待选择器 ${sel}（期望存在=${present}）超时; exceptions=${JSON.stringify(cdp.exceptions)}; body=${body}`);
+    };
+    const mouseClickPoint = async (x, y) => {
+      await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
+      await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
+    };
+    const mouseClick = async sel => {
+      const pt = await evalJson(
+        `(() => { const r = document.querySelector(${JSON.stringify(sel)}).getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`,
+      );
+      await mouseClickPoint(pt.x, pt.y);
+    };
+    const pressKey = async (key, code, vk, text) => {
+      await cdp.send("Input.dispatchKeyEvent", {
+        type: text ? "keyDown" : "rawKeyDown",
+        key,
+        code,
+        windowsVirtualKeyCode: vk,
+        nativeVirtualKeyCode: vk,
+        ...(text ? { text, unmodifiedText: text } : {}),
+      });
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk });
+    };
+    const readFocus = async () => {
+      await new Promise(r => setTimeout(r, 120));
+      return evalJson(`(() => {
+        const active = document.activeElement;
+        const eye = document.querySelector('[data-role="quota-email-toggle"]');
+        const trigger = document.querySelector('[data-role="claude-usage-trigger"]');
+        return {
+          open: Boolean(document.querySelector('[data-role="instance-quota-popover"]')),
+          activeId: active?.id || "",
+          activeRole: active?.getAttribute?.("data-role") || "",
+          eyeFocusVisible: eye ? eye.matches(":focus-visible") : false,
+          triggerFocusVisible: trigger ? trigger.matches(":focus-visible") : false,
+          emailText: document.querySelector('[data-role="quota-account-email"]')?.textContent || "",
+        };
+      })()`);
+    };
+
+    await waitSelector('[data-role="claude-usage-trigger"]');
+
+    // 1) 从输入框点击额度触发器：焦点保持在 #prompt，不落到小眼睛且不触发焦点框
+    await mouseClick("#prompt");
+    await pressKey("a", "KeyA", 65, "a");
+    await mouseClick('[data-role="claude-usage-trigger"]');
+    await waitSelector('[data-role="instance-quota-popover"]');
+    let state = await readFocus();
+    assert.equal(state.activeId, "prompt", "从输入框点击额度触发器后焦点必须留在 #prompt");
+    assert.notEqual(state.activeRole, "quota-email-toggle");
+    assert.equal(state.eyeFocusVisible, false);
+
+    // 单次 Esc 关闭弹层并保留 #prompt 焦点
+    await pressKey("Escape", "Escape", 27);
+    await waitSelector('[data-role="instance-quota-popover"]', false);
+    state = await readFocus();
+    assert.equal(state.activeId, "prompt");
+
+    // 2) 焦点不在输入框时点击额度触发器：焦点停留在触发器且不落到小眼睛
+    await evalJson("document.activeElement?.blur()");
+    await mouseClick('[data-role="claude-usage-trigger"]');
+    await waitSelector('[data-role="instance-quota-popover"]');
+    state = await readFocus();
+    assert.equal(state.activeRole, "claude-usage-trigger");
+    assert.equal(state.eyeFocusVisible, false);
+    assert.equal(state.triggerFocusVisible, false);
+
+    // 直接点击小眼睛仍可切换明文邮箱且弹层保持打开
+    await mouseClick('[data-role="quota-email-toggle"]');
+    state = await readFocus();
+    assert.equal(state.open, true);
+    assert.equal(state.emailText, "junxin@gmail.com");
+    assert.equal(state.eyeFocusVisible, false);
+
+    // 点击弹层外部（#prompt）关闭弹层
+    await mouseClick("#prompt");
+    await waitSelector('[data-role="instance-quota-popover"]', false);
+
+    // 3) 键盘 Enter 打开时焦点停留在触发器，按 Tab 可正常进入小眼睛，两次 Esc 先关提示再关弹层
+    await evalJson('document.documentElement.dataset.inputModality = "keyboard"; document.querySelector(\'[data-role="claude-usage-trigger"]\').focus();');
+    await pressKey("Enter", "Enter", 13, "\r");
+    await waitSelector('[data-role="instance-quota-popover"]');
+    state = await readFocus();
+    assert.equal(state.activeRole, "claude-usage-trigger");
+    assert.equal(state.eyeFocusVisible, false);
+    await pressKey("Tab", "Tab", 9);
+    state = await readFocus();
+    assert.equal(state.activeRole, "quota-email-toggle");
+    assert.equal(state.eyeFocusVisible, true);
+    await pressKey("Escape", "Escape", 27);
+    await pressKey("Escape", "Escape", 27);
+    await waitSelector('[data-role="instance-quota-popover"]', false);
+    state = await readFocus();
+    assert.equal(state.activeRole, "claude-usage-trigger");
+    assert.deepEqual(cdp.exceptions, []);
+  } finally {
+    if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevNodeEnv;
+    await browser?.close();
+    server?.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 // LP-0464：旧用例搬自 02-attachments-fast-usage.case.mjs:4791,4932,4985

@@ -526,6 +526,9 @@ export function ExternalQuotaBar({
         align="end"
         data-role="instance-quota-popover"
         data-exit-motion="fade"
+        // Base UI Popover 默认在打开时聚焦弹层内首个可聚焦元素（邮箱显隐小眼睛），会抢走输入框焦点并显示焦点框；
+        // 对齐基线 6072e9be6 popover="manual" 行为关闭自动初焦，保留 Tab 进入弹层与 Esc 关闭。
+        initialFocus={false}
         className="claude-usage-tooltip block w-[320px] max-w-[calc(100vw-16px)] overflow-auto rounded-[10px] border border-menu-divider bg-control p-[14px] text-[length:var(--control-font-size-sm,12px)] leading-[1.5] text-fg"
       >
         <div className="claude-usage-title mb-3 flex items-center gap-2 text-[length:var(--control-font-size-md,13px)] leading-[1.5] font-semibold whitespace-nowrap">
