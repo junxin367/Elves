@@ -472,6 +472,12 @@ class Host:
         except OSError:
             return
         try:
+            # 先启动 CLI（成功或失败都算完成），再开放连接。反过来的话，Harness 恰好在这中间连上会收到没有原因的
+            # host_exit，新建或恢复会话就报“宿主没有响应”。与本机宿主（local_host.rs 的 run_host_server_with_config）顺序一致。
+            try:
+                self.start_cli()
+            except (OSError, RuntimeError, ValueError) as failure:
+                self.failure = str(failure)
             try:
                 os.unlink(path)
             except FileNotFoundError:
@@ -481,10 +487,6 @@ class Host:
             os.chmod(path, 0o600)
             listener.listen(4)
             threading.Thread(target=self.accept_loop, args=(listener,), daemon=True).start()
-            try:
-                self.start_cli()
-            except (OSError, RuntimeError, ValueError) as failure:
-                self.failure = str(failure)
             self.detached_at = time.monotonic()
             self.supervise()
         finally:

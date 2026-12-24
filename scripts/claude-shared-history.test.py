@@ -2560,6 +2560,38 @@ class SdkHostConnectionTests(unittest.TestCase):
         self.assertEqual(json.loads(reader.readline())["type"], "host_hello")
         return server, client, reader
 
+    def test_connections_open_only_after_the_cli_has_started_or_failed(self):
+        """宿主先启动完 CLI 再开放连接。曾经顺序相反：Harness 恰好在启动途中连上，收到没有原因的 host_exit，
+        新建或恢复会话偶尔报“宿主没有响应”。"""
+        for argv, expected, reason in ((["cat"], "host_hello", ""),
+                                       (["/missing/claude"], "host_exit", "/missing/claude")):
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as root:
+                path = str(Path(root) / "host.sock")
+                scope = self.load_host()
+                scope["socket_path"] = lambda _session, path=path: path
+                host = scope["Host"]("00000000-0000-4000-8000-000000000004", {"argv": argv, "cwd": "/"})
+                start_cli = host.start_cli
+                host.start_cli = lambda start=start_cli: (time.sleep(0.3), start())  # 拖慢启动，保证连接先到
+                runner = threading.Thread(target=host.run, daemon=True)
+                runner.start()
+                deadline = time.monotonic() + 5
+                while True:
+                    client = socket.socket(socket.AF_UNIX)
+                    try:
+                        client.connect(path)
+                        break
+                    except (FileNotFoundError, ConnectionRefusedError):
+                        client.close()
+                        self.assertLess(time.monotonic(), deadline, "宿主一直没有开放连接")
+                        time.sleep(0.02)
+                with client, client.makefile("rb") as reader:
+                    frame = json.loads(reader.readline())
+                host.detached_at = 0.0  # 不等宿主的空闲时限，立刻收尾
+                runner.join(timeout=5)
+                self.assertFalse(runner.is_alive())
+                self.assertEqual(frame["type"], expected)
+                self.assertIn(reason, frame.get("error", ""))
+
     def test_a_silent_harness_is_not_dropped_by_a_read_timeout(self):
         scope = self.load_host()
         scope["CLIENT_SEND_TIMEOUT"] = 0.3
