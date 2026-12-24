@@ -2446,9 +2446,18 @@ fn discover_local_sessions_keeps_healthy_products_when_one_database_fails() {
     assert_eq!(outcome.errors.len(), 1);
 }
 
+fn decode_test_hex(hex: &str) -> Vec<u8> {
+    let trimmed = hex.trim();
+    assert_eq!(trimmed.len() % 2, 0, "invalid hex length: {trimmed}");
+    (0..trimmed.len())
+        .step_by(2)
+        .map(|idx| u8::from_str_radix(&trimmed[idx..idx + 2], 16).unwrap())
+        .collect()
+}
+
 /// 与 `scripts/agy-discovery.test.py` 读同一份夹具：本机（Rust）与 WSL（`wsl_discover.py`）两套实现
 /// 对同一目录必须发现相同的会话集合与相同数量的目录级错误。
-/// 修改任一实现的归属规则时必须同步另一套并更新夹具；夹具说明见 JSON 的“说明”字段。
+/// 修改任一实现的归属或准入规则时必须同步另一套并更新夹具；夹具说明见 JSON 的“说明”字段。
 #[test]
 fn discover_local_sessions_matches_shared_fixture() {
     let spec: Value = serde_json::from_str(include_str!(
@@ -2460,47 +2469,93 @@ fn discover_local_sessions_matches_shared_fixture() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         for (product, product_spec) in case["products"].as_object().unwrap() {
+            let prod_dir = root.join(product);
+            std::fs::create_dir_all(&prod_dir).unwrap();
             if product_spec["corrupt"] == true {
-                std::fs::create_dir_all(root.join(product)).unwrap();
                 std::fs::write(
-                    root.join(product).join("conversation_summaries.db"),
+                    prod_dir.join("conversation_summaries.db"),
                     b"not-a-sqlite-file",
                 )
                 .unwrap();
                 continue;
             }
-            let rows: Vec<(String, String, i64, String, String)> = product_spec["rows"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|row| {
-                    (
-                        row[0].as_str().unwrap().to_owned(),
-                        row[1].as_str().unwrap().to_owned(),
-                        row[2].as_i64().unwrap(),
-                        row[3].as_str().unwrap().to_owned(),
-                        row[4].as_str().unwrap().to_owned(),
+            let conn =
+                rusqlite::Connection::open(prod_dir.join("conversation_summaries.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL DEFAULT '',
+                    preview TEXT NOT NULL DEFAULT '',
+                    step_count INTEGER NOT NULL DEFAULT 0,
+                    last_modified_time DATETIME NOT NULL,
+                    workspace_uris TEXT NOT NULL DEFAULT '',
+                    parent_conversation_id TEXT NOT NULL DEFAULT '',
+                    nesting_depth INTEGER NOT NULL DEFAULT 0,
+                    killed NUMERIC NOT NULL DEFAULT 0,
+                    app_data_dir TEXT NOT NULL DEFAULT '',
+                    raw_summary BLOB
+                );",
+            )
+            .unwrap();
+            for row in product_spec["rows"].as_array().unwrap() {
+                if let Some(arr) = row.as_array() {
+                    conn.execute(
+                        "INSERT INTO conversation_summaries VALUES (?1,?2,'',?3,?4,'','',0,0,?5,NULL)",
+                        rusqlite::params![
+                            arr[0].as_str().unwrap(),
+                            arr[1].as_str().unwrap(),
+                            arr[2].as_i64().unwrap(),
+                            arr[3].as_str().unwrap(),
+                            arr[4].as_str().unwrap(),
+                        ],
                     )
-                })
-                .collect();
-            let borrowed: Vec<(&str, &str, i64, &str, &str)> = rows
-                .iter()
-                .map(|(id, title, steps, lmt, app)| {
-                    (
-                        id.as_str(),
-                        title.as_str(),
-                        *steps,
-                        lmt.as_str(),
-                        app.as_str(),
+                    .unwrap();
+                } else {
+                    let raw_blob = row["rawSummaryHex"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(decode_test_hex);
+                    let json_to_sql = |v: &Value, default_int: i64| -> rusqlite::types::Value {
+                        if let Some(i) = v.as_i64() {
+                            rusqlite::types::Value::Integer(i)
+                        } else if let Some(s) = v.as_str() {
+                            rusqlite::types::Value::Text(s.to_owned())
+                        } else if let Some(b) = v.as_bool() {
+                            rusqlite::types::Value::Integer(i64::from(b))
+                        } else {
+                            rusqlite::types::Value::Integer(default_int)
+                        }
+                    };
+                    conn.execute(
+                        "INSERT INTO conversation_summaries VALUES (?1,?2,?3,?4,?5,'',?6,?7,?8,?9,?10)",
+                        rusqlite::params![
+                            row["id"].as_str().unwrap(),
+                            row["title"].as_str().unwrap_or(""),
+                            row["preview"].as_str().unwrap_or(""),
+                            json_to_sql(&row["steps"], 0),
+                            row["lastModifiedTime"].as_str().unwrap(),
+                            row["parentConversationId"].as_str().unwrap_or(""),
+                            json_to_sql(&row["nestingDepth"], 0),
+                            json_to_sql(&row["killed"], 0),
+                            row["appDataDir"].as_str().unwrap_or(""),
+                            raw_blob,
+                        ],
                     )
-                })
-                .collect();
-            write_summary_db(&root.join(product), &borrowed);
+                    .unwrap();
+                }
+            }
         }
         for relative in case["files"].as_array().unwrap() {
             let path = root.join(relative.as_str().unwrap());
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, b"").unwrap();
+        }
+        if let Some(text_files) = case["textFiles"].as_object() {
+            for (relative, content) in text_files {
+                let path = root.join(relative);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, content.as_str().unwrap()).unwrap();
+            }
         }
         let outcome = discover_local_sessions(root).unwrap();
         let mut ids: Vec<String> = outcome
@@ -2523,6 +2578,125 @@ fn discover_local_sessions_matches_shared_fixture() {
             outcome.errors
         );
     }
+}
+
+#[test]
+fn raw_summary_protobuf_classifier_identifies_all_non_main_markers_without_false_positives() {
+    use super::main_session_filter::{
+        RawSummaryClass, classify_raw_summary, raw_summary_marks_non_main_session,
+    };
+
+    // 1) 空或正常顶层主会话（仅携带 root_conversation_id field 6 = "main-1"）不拦截。
+    assert_eq!(classify_raw_summary(&[]), RawSummaryClass::Unknown);
+    assert_eq!(
+        classify_raw_summary(&decode_test_hex("8a010832066d61696e2d31")),
+        RawSummaryClass::ExplicitVisibleMain
+    );
+    assert!(!raw_summary_marks_non_main_session(&[]));
+    assert!(!raw_summary_marks_non_main_session(&decode_test_hex(
+        "8a010832066d61696e2d31"
+    )));
+    // 损坏截断字节必须安全容错放行，不 panic 也不误杀。
+    assert!(!raw_summary_marks_non_main_session(&[0x8a, 0x01, 0x99]));
+
+    // 2) SourceMetadata (field 12): hide_from_conversation_list=true (field 3=1) 为 HiddenUntilResumed；
+    //    tool (field 1)、sidecar (field 2)、NOTICE (field 9=2) 为 PermanentNonMain。
+    assert_eq!(
+        classify_raw_summary(&decode_test_hex("8a010462021801")),
+        RawSummaryClass::HiddenUntilResumed
+    );
+    assert_eq!(
+        classify_raw_summary(&decode_test_hex("8a010462020a00")),
+        RawSummaryClass::PermanentNonMain
+    );
+    assert!(raw_summary_marks_non_main_session(&decode_test_hex(
+        "8a010462021200"
+    )));
+    assert!(raw_summary_marks_non_main_session(&decode_test_hex(
+        "8a010462024802"
+    )));
+
+    // 3) CortexTrajectoryMetadata: parent_conversation_id (field 5 = "p1"), is_battle_mode_fork (field 16 = 1),
+    //    AgentScriptItem (field 4): hidden (field 10 = 1) / subagent (field 12 = 1).
+    assert!(raw_summary_marks_non_main_session(&decode_test_hex(
+        "8a01042a027031"
+    )));
+    assert!(raw_summary_marks_non_main_session(&decode_test_hex(
+        "8a0103800101"
+    )));
+    assert!(raw_summary_marks_non_main_session(&decode_test_hex(
+        "8a010422025001"
+    )));
+    assert!(raw_summary_marks_non_main_session(&decode_test_hex(
+        "8a010422026001"
+    )));
+}
+
+#[test]
+fn truncated_over_64kib_step0_transcript_avoids_user_prompt_substring_false_positives() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_summary_db(
+        &root.join("antigravity-cli"),
+        &[
+            (
+                "user-large-prompt",
+                "讨论系统消息的大提示词主会话",
+                2,
+                "2026-12-23 12:00:00+00:00",
+                "antigravity-cli",
+            ),
+            (
+                "real-large-subagent",
+                "超长系统信封派发子代理",
+                2,
+                "2026-12-23 12:01:00+00:00",
+                "antigravity-cli",
+            ),
+        ],
+    );
+    touch_conversation(root, "antigravity-cli", "user-large-prompt");
+    touch_conversation(root, "antigravity-cli", "real-large-subagent");
+
+    let pad = "x".repeat(80 * 1024);
+    let user_logs = root.join("antigravity-cli/brain/user-large-prompt/.system_generated/logs");
+    std::fs::create_dir_all(&user_logs).unwrap();
+    let user_row = json!({
+        "step_index": 0,
+        "type": "USER_INPUT",
+        "source": "USER",
+        "content": format!(
+            "请帮我审查这段包含 The following is a <SYSTEM_MESSAGE> not actually sent by the user. 与 \"type\": \"SYSTEM_MESSAGE\" 的日志：{pad}"
+        ),
+    });
+    std::fs::write(
+        user_logs.join("transcript.jsonl"),
+        format!("{}\n", serde_json::to_string(&user_row).unwrap()),
+    )
+    .unwrap();
+
+    let sub_logs = root.join("antigravity-cli/brain/real-large-subagent/.system_generated/logs");
+    std::fs::create_dir_all(&sub_logs).unwrap();
+    let sub_row = json!({
+        "step_index": 0,
+        "type": "USER_INPUT",
+        "content": format!(
+            "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n{pad}\n</SYSTEM_MESSAGE>"
+        ),
+    });
+    std::fs::write(
+        sub_logs.join("transcript.jsonl"),
+        format!("{}\n", serde_json::to_string(&sub_row).unwrap()),
+    )
+    .unwrap();
+
+    let outcome = discover_local_sessions(root).unwrap();
+    let ids: Vec<&str> = outcome
+        .sessions
+        .iter()
+        .map(|e| e["sessionId"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["user-large-prompt"]);
 }
 
 #[test]

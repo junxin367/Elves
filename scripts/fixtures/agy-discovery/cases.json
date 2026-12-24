@@ -1,5 +1,5 @@
 {
-  "说明": "Antigravity 会话发现的共享夹具：本机 Rust（antigravity/local_store.rs 的 discover_local_sessions）与 WSL Python（antigravity/wsl_discover.py，经 scripts/agy-discovery.test.py）读同一份，对同一目录必须发现相同的会话集合与相同数量的目录级错误。products 为各产品目录的摘要库（rows 为 [会话 ID, 标题, 步数, 最后修改时间, app_data_dir]，corrupt=true 表示摘要库不是有效 SQLite）；files 为要创建的对话文件；expect.ids 为去重后的会话 ID（排序），errors 为读取失败的目录数。跨库副本的去重与时间取新由 Rust 端完成，脚本输出允许重复，比较时按集合。",
+  "说明": "Antigravity 会话发现的共享夹具：本机 Rust（antigravity/local_store.rs 的 discover_local_sessions）与 WSL Python（antigravity/wsl_discover.py，经 scripts/agy-discovery.test.py）读同一份，对同一目录必须发现相同的会话集合与相同数量的目录级错误。products 为各产品目录的摘要库（rows 支持五元数组 [会话 ID, 标题, 步数, 最后修改时间, app_data_dir] 或带可选扩展字段 parentConversationId / nestingDepth / killed / rawSummaryHex / expectEmitted 的对象，corrupt=true 表示摘要库不是有效 SQLite）；files 为要创建的空对话文件；textFiles 为要创建的 UTF-8 文本文件（如 subagents/*.json、swarm/members.json、transcript.jsonl）；expect.ids 为去重后的主会话 ID（排序），errors 为读取失败的目录数。跨库副本的去重与时间取新由 Rust 端完成，脚本输出允许同一主会话的合法跨库副本重复出现，比较时按集合。",
   "cases": [
     {
       "name": "three-products-with-copies-and-stale-rows",
@@ -162,6 +162,242 @@
       "files": [],
       "expect": {
         "ids": [],
+        "errors": 0
+      }
+    },
+    {
+      "name": "excludes-non-main-subagents-workflows-headless-swarm-and-cross-db-replicas",
+      "products": {
+        "antigravity-cli": {
+          "rows": [
+            {
+              "id": "main-keep",
+              "title": "主会话兼 Swarm 协调者",
+              "steps": 6,
+              "lastModifiedTime": "2026-12-23 10:00:00+00:00",
+              "appDataDir": "antigravity-cli",
+              "rawSummaryHex": "8a010b32096d61696e2d6b656570"
+            },
+            {
+              "id": "forked-main-8",
+              "title": "分支主会话",
+              "steps": 8,
+              "lastModifiedTime": "2026-12-23 10:05:00+00:00",
+              "appDataDir": "antigravity-cli"
+            },
+            {
+              "id": "cross-replica-child",
+              "title": "跨库副本子代理",
+              "steps": 4,
+              "lastModifiedTime": "2026-12-23 09:50:00+00:00",
+              "appDataDir": "antigravity-cli",
+              "parentConversationId": "main-keep",
+              "nestingDepth": 1
+            },
+            {
+              "id": "headless-qa-1",
+              "title": "You are a concise QA auditor for module A",
+              "steps": 2,
+              "lastModifiedTime": "2026-12-23 09:45:00+00:00",
+              "appDataDir": "antigravity-cli",
+              "rawSummaryHex": "8a010462021801"
+            },
+            {
+              "id": "workflow-tool-2",
+              "title": "You are a concise QA auditor for module B",
+              "steps": 3,
+              "lastModifiedTime": "2026-12-23 09:40:00+00:00",
+              "appDataDir": "antigravity-cli",
+              "rawSummaryHex": "8a010662040a020801"
+            },
+            {
+              "id": "battle-fork-3",
+              "title": "Battle 对比分支",
+              "steps": 3,
+              "lastModifiedTime": "2026-12-23 09:35:00+00:00",
+              "appDataDir": "antigravity-cli",
+              "rawSummaryHex": "8a0103800101"
+            },
+            {
+              "id": "killed-child-4",
+              "title": "已终止子会话",
+              "steps": 2,
+              "lastModifiedTime": "2026-12-23 09:30:00+00:00",
+              "appDataDir": "antigravity-cli",
+              "killed": 1
+            },
+            {
+              "id": "registered-subagent-5",
+              "title": "磁盘已登记子代理",
+              "steps": 2,
+              "lastModifiedTime": "2026-12-23 09:25:00+00:00",
+              "appDataDir": "antigravity-cli"
+            },
+            {
+              "id": "swarm-worker-6",
+              "title": "Swarm 成员 Worker",
+              "steps": 4,
+              "lastModifiedTime": "2026-12-23 09:20:00+00:00",
+              "appDataDir": "antigravity-cli"
+            },
+            {
+              "id": "step0-sysmsg-7",
+              "title": "系统信封派发子代理",
+              "steps": 2,
+              "lastModifiedTime": "2026-12-23 09:15:00+00:00",
+              "appDataDir": "antigravity-cli"
+            }
+          ]
+        },
+        "antigravity": {
+          "rows": [
+            {
+              "id": "cross-replica-child",
+              "title": "跨库副本子代理（缺失父 ID 的旧副本）",
+              "steps": 4,
+              "lastModifiedTime": "2026-12-23 09:49:00+00:00",
+              "appDataDir": "antigravity-cli"
+            },
+            {
+              "id": "headless-qa-1",
+              "title": "You are a concise QA auditor for module A",
+              "steps": 2,
+              "lastModifiedTime": "2026-12-23 09:44:00+00:00",
+              "appDataDir": "antigravity-cli"
+            }
+          ]
+        }
+      },
+      "files": [
+        "antigravity-cli/conversations/main-keep.db",
+        "antigravity-cli/conversations/forked-main-8.db",
+        "antigravity-cli/conversations/cross-replica-child.db",
+        "antigravity-cli/conversations/headless-qa-1.db",
+        "antigravity-cli/conversations/workflow-tool-2.db",
+        "antigravity-cli/conversations/battle-fork-3.db",
+        "antigravity-cli/conversations/killed-child-4.db",
+        "antigravity-cli/conversations/registered-subagent-5.db",
+        "antigravity-cli/conversations/swarm-worker-6.db",
+        "antigravity-cli/conversations/step0-sysmsg-7.db"
+      ],
+      "textFiles": {
+        "antigravity-cli/brain/main-keep/.system_generated/logs/transcript.jsonl": "{\"step_index\":0,\"type\":\"USER_INPUT\",\"source\":\"USER\",\"content\":\"正常主会话提问\"}\n",
+        "antigravity-cli/brain/forked-main-8/.system_generated/logs/transcript.jsonl": "{\"step_index\":0,\"type\":\"USER_INPUT\",\"source\":\"USER\",\"content\":\"正常主会话提问\"}\n",
+        "antigravity-cli/brain/main-keep/.system_generated/subagents/registered-subagent-5.json": "{\"subagentDescriptor\":{\"role\":\"QA Auditor\"},\"state\":\"IDLE\"}",
+        "antigravity-cli/brain/main-keep/.system_generated/swarm/members.json": "{\"members\":{\"coordinator\":{\"conversation_id\":\"main-keep\",\"role\":\"coordinator\"},\"auditor_a\":{\"conversation_id\":\"swarm-worker-6\",\"role\":\"worker\"}}}",
+        "antigravity-cli/brain/step0-sysmsg-7/.system_generated/logs/transcript.jsonl": "{\"step_index\":0,\"type\":\"USER_INPUT\",\"content\":\"The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\\n\\n<SYSTEM_MESSAGE>\\n[Message] timestamp=2026-12-23T09:15:00Z sender=parent priority=high content=Audit\\n</SYSTEM_MESSAGE>\"}\n"
+      },
+      "expect": {
+        "ids": [
+          "forked-main-8",
+          "main-keep"
+        ],
+        "errors": 0
+      }
+    },
+    {
+      "name": "boundary-text-affinity-interactive-resume-bom-and-transcript-fallback",
+      "products": {
+        "antigravity-cli": {
+          "rows": [
+            {
+              "id": "text-false-main",
+              "title": "字符串 false 与空深度主会话",
+              "steps": "3",
+              "lastModifiedTime": "2026-12-23 11:10:00+00:00",
+              "appDataDir": "antigravity-cli",
+              "nestingDepth": "",
+              "killed": "false"
+            },
+            {
+              "id": "text-true-killed",
+              "title": "字符串 true 已终止子代理",
+              "steps": 2,
+              "lastModifiedTime": "2026-12-23 11:08:00+00:00",
+              "appDataDir": "antigravity-cli",
+              "killed": "true"
+            },
+            {
+              "id": "resumed-headless",
+              "title": "交互式 resume 恢复可见的主会话",
+              "steps": 5,
+              "lastModifiedTime": "2026-12-23 11:00:00+00:00",
+              "appDataDir": "antigravity-cli",
+              "rawSummaryHex": "8a010b32096d61696e2d6b656570"
+            },
+            {
+              "id": "still-hidden-newer-null-replica",
+              "title": "无头隐藏会话",
+              "steps": 2,
+              "lastModifiedTime": "2026-12-23 09:00:00+00:00",
+              "appDataDir": "antigravity-cli",
+              "rawSummaryHex": "8a010462021801"
+            },
+            {
+              "id": "bom-user-main",
+              "title": "UTF-8 BOM 正常主会话",
+              "steps": 2,
+              "lastModifiedTime": "2026-12-23 10:50:00+00:00",
+              "appDataDir": "antigravity-cli"
+            },
+            {
+              "id": "bom-sys-child",
+              "title": "UTF-8 BOM 系统子代理",
+              "steps": 2,
+              "lastModifiedTime": "2026-12-23 10:45:00+00:00",
+              "appDataDir": "antigravity-cli"
+            },
+            {
+              "id": "empty-full-fallback-child",
+              "title": "空完整日志回退紧凑日志子代理",
+              "steps": 2,
+              "lastModifiedTime": "2026-12-23 10:40:00+00:00",
+              "appDataDir": "antigravity-cli"
+            }
+          ]
+        },
+        "antigravity": {
+          "rows": [
+            {
+              "id": "resumed-headless",
+              "title": "旧无头隐藏副本",
+              "steps": 1,
+              "lastModifiedTime": "2026-12-23 09:00:00+00:00",
+              "appDataDir": "antigravity-cli",
+              "rawSummaryHex": "8a010462021801",
+              "expectEmitted": false
+            },
+            {
+              "id": "still-hidden-newer-null-replica",
+              "title": "缺失 raw_summary 的较新副本不能洗白隐藏标记",
+              "steps": 2,
+              "lastModifiedTime": "2026-12-23 11:05:00+00:00",
+              "appDataDir": "antigravity-cli"
+            }
+          ]
+        }
+      },
+      "files": [
+        "antigravity-cli/conversations/text-false-main.db",
+        "antigravity-cli/conversations/text-true-killed.db",
+        "antigravity-cli/conversations/resumed-headless.db",
+        "antigravity-cli/conversations/still-hidden-newer-null-replica.db",
+        "antigravity-cli/conversations/bom-user-main.db",
+        "antigravity-cli/conversations/bom-sys-child.db",
+        "antigravity-cli/conversations/empty-full-fallback-child.db"
+      ],
+      "textFiles": {
+        "antigravity-cli/brain/bom-user-main/.system_generated/logs/transcript.jsonl": "\ufeff{\"step_index\":0,\"type\":\"USER_INPUT\",\"source\":\"USER\",\"content\":\"带 BOM 的正常提问\"}\n",
+        "antigravity-cli/brain/bom-sys-child/.system_generated/logs/transcript.jsonl": "\ufeff{\"step_index\":0,\"type\":\"SYSTEM_MESSAGE\",\"content\":\"带 BOM 的子代理派发\"}\n",
+        "antigravity-cli/brain/empty-full-fallback-child/.system_generated/logs/transcript_full.jsonl": "   \n\n",
+        "antigravity-cli/brain/empty-full-fallback-child/.system_generated/logs/transcript.jsonl": "{\"step_index\":0,\"type\":\"SYSTEM_MESSAGE\",\"content\":\"回退紧凑日志命中系统消息\"}\n"
+      },
+      "expect": {
+        "ids": [
+          "bom-user-main",
+          "resumed-headless",
+          "text-false-main"
+        ],
         "errors": 0
       }
     }

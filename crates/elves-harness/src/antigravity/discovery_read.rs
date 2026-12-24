@@ -167,7 +167,28 @@ impl Antigravity {
             return Ok(false);
         }
         let session_count = sessions.len();
+        // 先在 `saved` 锁外快照子智能体发现缓存，保持锁序单向无嵌套。
+        let cached_subagents: Vec<(String, Vec<String>)> = {
+            let cache = self.subagent_discovery_cache.lock().await;
+            cache
+                .iter()
+                .map(|(parent_id, entry)| {
+                    let ids = entry
+                        .discovery
+                        .resolved
+                        .iter()
+                        .map(|sub| sub.native_id().to_owned())
+                        .collect();
+                    (parent_id.clone(), ids)
+                })
+                .collect()
+        };
         let mut saved = self.saved.lock().await;
+        // 用户要求（2026-12-23）：只拦截新扫描的非主会话（子代理、run_workflow 工作会话、/swarm worker、无头调用等），
+        // 不用清理已经进入 SavedStore 的既有会话。此处仅对尚未在同实例绑定任何会话记录的全新 native_id 核对内存已知子代理集，
+        // 绝不删除、隐藏或改动已入库会话，且仅扫描驻留内存轮次（零冷历史读盘）。
+        let known_subagent_ids =
+            Self::collect_resident_known_subagent_native_ids(&saved, &inst_id, &cached_subagents);
         let mut changed = false;
         for entry in sessions {
             let Some(native_id) = entry["sessionId"]
@@ -176,7 +197,12 @@ impl Antigravity {
             else {
                 continue;
             };
-            if self.deletions.deleted(&config.instance_id(), native_id) {
+            if self.deletions.deleted(&inst_id, native_id) {
+                continue;
+            }
+            if !Self::has_existing_binding_in_instance(&saved, &inst_id, native_id)
+                && known_subagent_ids.contains(native_id)
+            {
                 continue;
             }
             changed |= Self::merge_discovered_session(&mut saved, config, &entry, sidebar);
@@ -225,6 +251,64 @@ impl Antigravity {
             );
         }
         Ok(changed)
+    }
+
+    /// 检查目标 `native_id` 是否已在本实例的 `SavedStore` 中拥有绑定记录（含活跃、空闲、侧边及已删墓碑或历史换绑旧 ID）。
+    pub(super) fn has_existing_binding_in_instance(
+        saved: &SavedStore,
+        instance_id: &str,
+        native_id: &str,
+    ) -> bool {
+        saved.conversations.values().any(|c| {
+            c.config.instance_id() == instance_id
+                && (c.native_id == native_id
+                    || c.superseded_native_ids.iter().any(|old| old == native_id))
+        })
+    }
+
+    /// 收集同实例内存驻留态已知的全部子智能体 `native_id`（来自 `subagent_discovery_cache` 与已驻留内存的父会话轮次 `_agySubagentNativeId`），
+    /// 绝不触发未加载冷会话的 SQLite / JSON 历史读盘。
+    fn collect_resident_known_subagent_native_ids(
+        saved: &SavedStore,
+        instance_id: &str,
+        cached_subagents: &[(String, Vec<String>)],
+    ) -> HashSet<String> {
+        let mut known = HashSet::new();
+        for (parent_id, child_ids) in cached_subagents {
+            if saved
+                .conversations
+                .get(parent_id)
+                .is_some_and(|c| c.config.instance_id() == instance_id)
+            {
+                for cid in child_ids {
+                    if local_store::valid_native_id(cid) {
+                        known.insert(cid.clone());
+                    }
+                }
+            }
+        }
+        for conv in saved.conversations.values() {
+            if conv.deleted || conv.config.instance_id() != instance_id {
+                continue;
+            }
+            // 使用 `loaded_arc()` 同时覆盖 `staged` 与刚结束轮次提交至 `TurnSlot` 的驻留内存会话，
+            // 且不触碰 `OnceLock` 局部 `view_pin`、不触发已驱逐冷会话的磁盘加载。
+            let Some(turns) = conv.turns.loaded_arc() else {
+                continue;
+            };
+            for turn in turns.iter() {
+                for item_ref in crate::item_ref::TurnRef::new(turn.as_ref()).items() {
+                    if let Some(sub_id) = item_ref
+                        .agy_subagent_native_id()
+                        .map(str::trim)
+                        .filter(|s| local_store::valid_native_id(s))
+                    {
+                        known.insert(sub_id.to_owned());
+                    }
+                }
+            }
+        }
+        known
     }
 
     pub(super) fn merge_discovered_session(

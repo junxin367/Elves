@@ -499,24 +499,13 @@ pub(crate) fn merge_discovery_entries(entries: Vec<Value>) -> Vec<Value> {
     merged
 }
 
-/// 本机纯只读发现 Antigravity 原生顶层会话（CLI、桌面 App、IDE 三个产品目录）：
-/// 用户要求（2026-12-02）与 Claude 对齐，会话发现仅走本地只读逻辑，绝不冷启动 `agy acp`、不拉起 MCP、不复用任何活跃会话连接。
-/// 每个产品目录的摘要库单独读取，会话的归属目录以摘要行声明的 `app_data_dir` 为准（为空则取所在摘要库的目录），
-/// 并以归属目录下 `conversations/<id>.{db,pb}` 在盘存在为收录条件——摘要库里有大量没有对话文件的残留行，不能只看摘要行。
+/// 本机纯只读发现 Antigravity 原生顶层主会话（CLI、桌面 App、IDE 三个产品目录）：
+/// - 用户要求（2026-12-02）：会话发现仅走本地只读逻辑，绝不冷启动 `agy acp`、不拉起 MCP、不复用任何活跃会话连接；
+/// - 用户要求（2026-12-23）：只准入真实主会话，排除子智能体（`invoke_subagent`）、隐藏 `run_workflow` 工作会话、
+///   `/swarm` 成员 worker、无头调用（`agy -p` / `--input-format stream-json`）、`/btw` 侧边提问、Battle 分支与跨库非主副本；
+///   仅拦截新扫描会话，不清理已进入 `SavedStore` 的既有会话。
 pub(crate) fn discover_local_sessions(gemini_root: &Path) -> anyhow::Result<DiscoveryOutcome> {
-    let mut outcome = DiscoveryOutcome::default();
-    if !gemini_root.is_absolute() {
-        return Ok(outcome);
-    }
-    let mut entries = Vec::new();
-    for product in DISCOVERY_PRODUCTS {
-        match discover_product_sessions(gemini_root, product) {
-            Ok(found) => entries.extend(found),
-            Err(err) => outcome.errors.push(format!("{product}：{err:#}")),
-        }
-    }
-    outcome.sessions = merge_discovery_entries(entries);
-    Ok(outcome)
+    main_session_filter::discover_local_main_sessions(gemini_root)
 }
 
 /// 读取单个产品目录的摘要库：
@@ -563,130 +552,6 @@ fn inspect_summary_db_sidecars(gemini_root: &Path, db_path: &Path, product: &str
         }
     }
     Some(has_active_wal_or_shm)
-}
-
-fn discover_product_sessions(
-    gemini_root: &Path,
-    product: &'static str,
-) -> anyhow::Result<Vec<Value>> {
-    let Some((db_path, db_meta)) =
-        safe_descendant_path(gemini_root, &[product, "conversation_summaries.db"])
-    else {
-        return Ok(Vec::new());
-    };
-    if !db_meta.is_file() {
-        return Ok(Vec::new());
-    }
-    let Some(has_active_wal_or_shm) = inspect_summary_db_sidecars(gemini_root, &db_path, product)
-    else {
-        return Ok(Vec::new());
-    };
-
-    let uri = sqlite_discovery_uri(&db_path, !has_active_wal_or_shm)?;
-    let conn = rusqlite::Connection::open_with_flags(
-        uri,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-            | rusqlite::OpenFlags::SQLITE_OPEN_URI
-            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    let _ = conn.busy_timeout(std::time::Duration::from_millis(500));
-    let _ = conn.pragma_update(None, "query_only", true);
-    let table_exists: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'conversation_summaries')",
-        [],
-        |row| row.get::<_, i64>(0),
-    )? != 0;
-    if !table_exists {
-        return Ok(Vec::new());
-    }
-    let mut cols = std::collections::HashSet::new();
-    {
-        let mut info = conn.prepare("PRAGMA table_info(conversation_summaries)")?;
-        let mut rows = info.query([])?;
-        while let Some(row) = rows.next()? {
-            if let Ok(name) = row.get::<_, String>(1) {
-                cols.insert(name);
-            }
-        }
-    }
-    if !cols.contains("conversation_id") {
-        return Ok(Vec::new());
-    }
-    let col_or = |name: &'static str, fallback: &'static str| -> &'static str {
-        if cols.contains(name) { name } else { fallback }
-    };
-    let title_expr = col_or("title", "''");
-    let preview_expr = col_or("preview", "''");
-    let step_expr = col_or("step_count", "0");
-    let lmt_expr = col_or("last_modified_time", "''");
-    let uris_expr = col_or("workspace_uris", "''");
-    let parent_expr = col_or("parent_conversation_id", "''");
-    let depth_expr = col_or("nesting_depth", "0");
-    let app_dir_expr = col_or("app_data_dir", "''");
-    let sql = format!(
-        "SELECT conversation_id, {title_expr}, {preview_expr}, {step_expr}, {lmt_expr}, {uris_expr}, {app_dir_expr} \
-         FROM conversation_summaries \
-         WHERE COALESCE({parent_expr}, '') = '' \
-           AND COALESCE({depth_expr}, 0) = 0 \
-           AND (TRIM(COALESCE({title_expr}, '')) != '' OR TRIM(COALESCE({preview_expr}, '')) != '' OR COALESCE({step_expr}, 0) > 0) \
-         ORDER BY {lmt_expr} DESC \
-         LIMIT 2000"
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let mut rows = stmt.query([])?;
-    let mut sessions = Vec::new();
-    while let Some(row) = rows.next()? {
-        let Ok(cid_ref) = row.get_ref(0) else {
-            continue;
-        };
-        let cid = sql_value_to_string(cid_ref);
-        if !valid_native_id(&cid) {
-            continue;
-        }
-        // 归属目录：摘要行声明了合法产品目录就以它为准，为空则取所在摘要库的目录；声明了未知目录的行不收录。
-        let declared = row.get_ref(6).map(sql_value_to_string).unwrap_or_default();
-        let owner = if declared.trim().is_empty() {
-            product
-        } else {
-            let Some(owner) = DISCOVERY_PRODUCTS
-                .iter()
-                .copied()
-                .find(|candidate| *candidate == declared.trim())
-            else {
-                continue;
-            };
-            owner
-        };
-        // 按需校验归属目录下的轨迹文件在盘存在且非符号链接/Junction，彻底消除无序目录预扫截断问题。
-        let on_disk = has_any_safe_descendant_file(
-            gemini_root,
-            &[owner, "conversations"],
-            &[format!("{cid}.db"), format!("{cid}.pb")],
-        );
-        if !on_disk {
-            continue;
-        }
-        let raw_title = row.get_ref(1).map(sql_value_to_string).unwrap_or_default();
-        let raw_preview = row.get_ref(2).map(sql_value_to_string).unwrap_or_default();
-        let step_count = row.get_ref(3).map(sql_value_to_i64).unwrap_or(0);
-        let title = if !raw_title.trim().is_empty() {
-            truncate_chars(&raw_title, MAX_DISCOVERY_TITLE_CHARS)
-        } else {
-            truncate_chars(&raw_preview, MAX_DISCOVERY_TITLE_CHARS)
-        };
-        if title.is_empty() && step_count <= 0 {
-            continue;
-        }
-        let lmt = row.get_ref(4).map(sql_value_to_string).unwrap_or_default();
-        let workspace_uris = row.get_ref(5).map(sql_value_to_string).unwrap_or_default();
-        sessions.push(json!({
-            "sessionId": cid,
-            "cwd": extract_workspace_cwd(&workspace_uris, false),
-            "title": title,
-            "updatedAt": normalize_summary_timestamp(&lmt),
-        }));
-    }
-    Ok(sessions)
 }
 
 /// 计算 `conversation_summaries.db` 及 `-wal` 旁路文件的元数据水位签名（仅 `symlink_metadata`，绝不打开 SQLite），
@@ -2412,6 +2277,7 @@ pub(crate) fn read_subagent_local_transcript(
 
 mod extensions;
 mod input_identity;
+mod main_session_filter;
 mod occupancy;
 pub(super) use occupancy::safe_descendant_path_strict;
 mod transcript_parser;

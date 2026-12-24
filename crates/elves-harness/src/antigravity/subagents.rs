@@ -2026,6 +2026,10 @@ pub(crate) struct ResolvedSubagent {
 }
 
 impl ResolvedSubagent {
+    pub(crate) fn native_id(&self) -> &str {
+        &self.native_id
+    }
+
     #[cfg(test)]
     pub(crate) fn test_sentinel(
         parent_thread_id: &str,

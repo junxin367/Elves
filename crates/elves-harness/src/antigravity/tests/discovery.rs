@@ -1493,3 +1493,138 @@ async fn add_known_instances_hides_renamed_or_removed_wsl_distributions() {
         "当前存在的 WSL 发行版仍保留"
     );
 }
+
+#[tokio::test]
+async fn discovery_blocks_new_non_main_sessions_while_preserving_already_imported_entries() {
+    // 用户要求（2026-12-23）：只拦截新扫描的非主会话（隐藏 run_workflow / 无头 agy -p、子智能体、/swarm worker 等），
+    // 不用清理已经进入 SavedStore 的既有会话。
+    let dir = tempfile::tempdir().unwrap();
+    let ag = Antigravity::open_for_test(dir.path()).unwrap();
+    let cfg = missing_agy_env_config(dir.path());
+    let gemini_root = dir.path().join("gemini-main-only");
+    let cli_dir = gemini_root.join("antigravity-cli");
+    let conv_dir = cli_dir.join("conversations");
+    std::fs::create_dir_all(&conv_dir).unwrap();
+    for cid in [
+        "main-parent-1",
+        "legacy-imported-qa",
+        "new-hidden-qa",
+        "new-memory-subagent",
+    ] {
+        std::fs::write(conv_dir.join(format!("{cid}.db")), b"").unwrap();
+    }
+
+    // 预置两个已落盘会话，并执行 `persist_locked` 将已完结父会话轮次提交进 `TurnSlot`（`active=false`、`staged=None`）：
+    // 1) 刚结束轮次的空闲父主会话 `main-parent-1`，其 `TurnSlot` 驻留轮次已记录 `_agySubagentNativeId = "new-memory-subagent"`；
+    // 2) 历史升级前已误导入进来的非主会话 `legacy-imported-qa`（此次摘要库中已被标为 hide_from_conversation_list）。
+    {
+        let mut saved = ag.saved.lock().await;
+        let mut parent =
+            test_conversation("antigravity-main-parent-1", "main-parent-1", cfg.clone());
+        parent.title = "种草带货AI分拍分镜工作流改造".into();
+        parent.turns = vec![json!({
+            "id": "turn-1",
+            "status": "completed",
+            "items": [{
+                "id": "item-sub-1",
+                "type": "collabAgentToolCall",
+                "tool": "invoke_subagent",
+                "_agySubagentNativeId": "new-memory-subagent"
+            }]
+        })]
+        .into();
+        parent.active_turn_id = None;
+
+        let mut legacy = test_conversation(
+            "antigravity-legacy-imported-qa",
+            "legacy-imported-qa",
+            cfg.clone(),
+        );
+        legacy.title = "You are a concise QA auditor for legacy".into();
+        legacy.discovered = true;
+
+        saved.conversations.insert(parent.id.clone(), parent);
+        saved.conversations.insert(legacy.id.clone(), legacy);
+        ag.persist_locked(&mut saved, None).await.unwrap();
+        assert!(
+            !saved.conversations["antigravity-main-parent-1"]
+                .turns
+                .has_inline_staged_content(),
+            "persist_locked 后父会话正文应已移交 TurnSlot 而非滞留 staged"
+        );
+    }
+
+    // 构造摘要库（含 raw_summary 列）：
+    // - legacy-imported-qa 与 new-hidden-qa 均携带 hide_from_conversation_list=true（0x8a010462021801）；
+    // - new-memory-subagent 摘要库尚未写入父 ID / raw_summary，但已被父会话内存轮次登记为子代理；
+    // - new-real-main 为真实新增主会话。
+    std::fs::write(conv_dir.join("new-real-main.db"), b"").unwrap();
+    {
+        let conn = rusqlite::Connection::open(cli_dir.join("conversation_summaries.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                preview TEXT NOT NULL DEFAULT '',
+                step_count INTEGER NOT NULL DEFAULT 0,
+                last_modified_time DATETIME NOT NULL,
+                workspace_uris TEXT NOT NULL DEFAULT '',
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                nesting_depth INTEGER NOT NULL DEFAULT 0,
+                killed NUMERIC NOT NULL DEFAULT 0,
+                app_data_dir TEXT NOT NULL DEFAULT '',
+                raw_summary BLOB
+            );",
+        )
+        .unwrap();
+        let hidden_raw: &[u8] = &[0x8a, 0x01, 0x04, 0x62, 0x02, 0x18, 0x01];
+        for (cid, title, raw) in [
+            ("main-parent-1", "种草带货AI分拍分镜工作流改造", None),
+            (
+                "legacy-imported-qa",
+                "You are a concise QA auditor for legacy",
+                Some(hidden_raw),
+            ),
+            (
+                "new-hidden-qa",
+                "You are a concise QA auditor for new run",
+                Some(hidden_raw),
+            ),
+            ("new-memory-subagent", "内存刚派发的子代理", None),
+            ("new-real-main", "新创建的真实主会话", None),
+        ] {
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1,?2,'',3,'2026-12-23 11:00:00+00:00','[\"file:///E:/demo/python\"]','',0,0,'antigravity-cli',?3)",
+                rusqlite::params![cid, title, raw],
+            )
+            .unwrap();
+        }
+    }
+
+    *ag.test_gemini_root.lock().unwrap() = Some(gemini_root);
+    let sidebar = json!({ "projects": [], "recent": [], "pinnedThreads": [] });
+    assert!(ag.discover_in_and_notify(&cfg, &sidebar).await.unwrap());
+
+    // 1) 已经进入 SavedStore 的旧会话保持原样，不被自动清理或删除。
+    let legacy = ag
+        .conversation("antigravity-legacy-imported-qa")
+        .await
+        .expect("已进入 SavedStore 的既有会话不得被自动清理");
+    assert_eq!(legacy.title, "You are a concise QA auditor for legacy");
+    assert!(!legacy.deleted);
+
+    // 2) 新产生的隐藏会话 / 内存已知子代理一律不得导入为主会话。
+    assert!(ag.conversation("antigravity-new-hidden-qa").await.is_err());
+    assert!(
+        ag.conversation("antigravity-new-memory-subagent")
+            .await
+            .is_err()
+    );
+
+    // 3) 真实新增主会话正常导入。
+    let real_main = ag
+        .conversation("antigravity-new-real-main")
+        .await
+        .expect("真实主会话应正常导入");
+    assert_eq!(real_main.title, "新创建的真实主会话");
+}
