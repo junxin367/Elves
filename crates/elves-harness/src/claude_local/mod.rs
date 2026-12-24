@@ -562,6 +562,9 @@ mod tests {
         let q_msg = msgs.iter().find(|m| m["uuid"] == "q1").unwrap();
         assert_eq!(q_msg["type"], "user");
         assert_eq!(q_msg["attachment"]["source_uuid"], "src-q1");
+        // 引导之后的回复记在引导名下，队列据此判断同一轮里更早的消息也已完成。
+        let a2 = msgs.iter().find(|m| m["uuid"] == "a2").unwrap();
+        assert_eq!(a2["nativeReplyTo"], "q1");
 
         // 追加 rewind 标记（切到 q1 之前）：q1 与 a2 退出主链，a2 用量进入 retired_usage。
         let rewind_line = format!(
@@ -746,6 +749,57 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, None);
         assert_eq!(err.message, "本机 Claude 内没有该原生会话的有效历史");
+    }
+
+    // 自动压缩没压成时任务照常往下走，不能再挡住引导和排队的消息；手动压缩没有结果时要等用户核对。
+    #[rstest::rstest]
+    #[case::nothing_to_compact(false, Some("too_few_groups"), "completed", "idle")]
+    #[case::failed(false, Some("API Error: 400"), "failed", "idle")]
+    #[case::no_result(false, None, "unknown", "idle")]
+    #[case::manual_no_result(true, None, "unknown", "unknown")]
+    fn compaction_without_success_only_holds_messages_for_a_manual_command(
+        #[case] manual: bool,
+        #[case] failure: Option<&str>,
+        #[case] status: &str,
+        #[case] state: &str,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let open = |control: &Value| {
+            let root = Some(dir.path().to_path_buf());
+            let mut reader = reader::LocalSdkReader::new("unused", "s", root, None);
+            reader
+                .control(&json!({"subtype":"initialize","native_control":control}))
+                .unwrap();
+            reader
+        };
+        let mut commands = vec![];
+        if manual {
+            commands.push(json!({"id":"op","name":"compact","state":"pending","issuedAt":1}));
+        }
+        let mut reader = open(&json!({"commands":commands}));
+        let signal = |reader: &mut reader::LocalSdkReader, name: &str, value: Value| {
+            reader
+                .control(&json!({"subtype":"sdk_signal",name:value}))
+                .unwrap();
+        };
+        signal(&mut reader, "compacting", json!(true));
+        let running = reader.session.control_projection();
+        signal(&mut reader, "compacting", json!(false));
+        if let Some(failure) = failure {
+            signal(&mut reader, "compact_failed", json!(failure));
+        } else {
+            // 没给结果时等 5 秒才下结论。
+            *reader.compaction_ended_at.as_mut().unwrap() -= std::time::Duration::from_secs(6);
+        }
+        reader.poll(true, false);
+        let session = &reader.session;
+        assert_eq!(session.compaction["state"], state);
+        assert_eq!(
+            session.compaction_events[&session.compaction_event_id]["status"],
+            status
+        );
+        // 压缩途中重启：接回后按同样的规则处理。
+        assert_eq!(open(&running).session.compaction["state"], state);
     }
 
     #[test]

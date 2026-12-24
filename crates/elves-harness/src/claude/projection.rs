@@ -1093,9 +1093,16 @@ impl<'a, 'g> AnchoredHistoryProjector<'a, 'g> {
             }
         }
         let native_user = row["uuid"].as_str().unwrap_or("");
-        let client_id = self.frame["clients"][native_user]
-            .as_str()
-            .unwrap_or(native_user);
+        let client = self.frame["clients"][native_user].as_str();
+        if self.verify_replies {
+            // CLI 只在把执行中的引导并进当前这一轮时才写 `queued_command`；这一轮结束后才处理的引导是普通用户消息。
+            self.reply_evidence.begin_input(
+                native_user,
+                client,
+                row["attachment"]["type"] == "queued_command",
+            );
+        }
+        let client_id = client.unwrap_or(native_user);
         let mut turn = json!({"id":client_id,
             "status":"completed","itemsView":"full","itemsComplete":true,
             "turnStartedAtMs":row["timestampMs"],
@@ -1170,16 +1177,14 @@ impl<'a, 'g> AnchoredHistoryProjector<'a, 'g> {
                 TurnMut::new(turn).take_claude_api_retry();
                 if self.verify_replies
                     && let Some(native_user) = TurnRef::new(turn).native_user_id()
-                    && let Some(client) = self.frame["clients"][native_user].as_str()
                 {
-                    self.reply_evidence.observe(client, native_user, row);
+                    self.reply_evidence.observe(native_user, row);
                 }
             } else {
                 if self.verify_replies
                     && let Some(native_user) = TurnRef::new(turn).native_user_id()
-                    && let Some(client) = self.frame["clients"][native_user].as_str()
                 {
-                    self.reply_evidence.observe(client, native_user, row);
+                    self.reply_evidence.observe(native_user, row);
                 }
                 tools::confirm_task_continuation(turn, row);
                 let mut native_frame = row.clone();

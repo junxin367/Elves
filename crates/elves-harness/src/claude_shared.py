@@ -213,6 +213,12 @@ def native_tool_interruption(row, previous, links=None):
     return {"responseId": reference, "toolUseId": tool, "toolResultId": parent["uuid"]}
 
 
+def automatic_compaction(row):
+    """压缩边界是否由 CLI 自动触发；手动 /compact 和没有写明来源的旧记录都不算。"""
+    metadata = row.get("compactMetadata")
+    return isinstance(metadata, dict) and metadata.get("trigger") in ("auto", "automatic")
+
+
 def native_setting_source(row):
     """原生 CLI 自己写入的控制记录（本地斜杠命令及其输出）的来源核对；用户输入或引用的同样标签不属于此类。
 
@@ -1867,9 +1873,17 @@ class NativeSession:
             if isinstance(event, dict) and isinstance(event.get("id"), str):
                 self.compaction_events.setdefault(event["id"], dict(event))
         self.compaction_event_id = control.get("compactionEventId") or self.compaction_event_id
-        event = self.compaction_events.get(self.compaction_event_id)
-        if event and event.get("status") == "inProgress" and self.compaction.get("state") == "unknown":
+        if self.compaction.get("state") == "unknown":
+            self.settle_unconfirmed_compaction()
+
+    def settle_unconfirmed_compaction(self):
+        """压缩已经停下却没有结果：这一行标为“待确认”。手动压缩要等用户核对；自动压缩没有要等的命令，任务会照常往下走，
+        不能因为缺一个结果就一直挡住引导和排队的消息。同步核对 claude_local/session.rs 的同名函数。"""
+        event = self.compaction_events.get(self.compaction_event_id) or {}
+        if event.get("status") == "inProgress":
             event["status"] = "unknown"
+        automatic = event.get("source") == "automatic" and event.get("id") == self.compaction.get("itemId")
+        self.compaction["state"] = "idle" if automatic else "unknown"
 
     def compaction_anchor(self, before=None):
         # 同步 claude_local/session.rs::compaction_anchor：纳入 native_interruption 轮末中断锚点，确保停止后压缩定位在「已停止」下方。
@@ -1974,7 +1988,7 @@ class NativeSession:
             metadata = row.get("compactMetadata") or {}
             if not isinstance(metadata, dict):
                 metadata = {}
-            automatic = metadata.get("trigger") in ("auto", "automatic")
+            automatic = automatic_compaction(row)
             active = next((command for command in self.native_commands
                            if command["name"] == "compact" and command["state"] in ("pending", "running", "stopping", "unknown")), None)
             current = self.compaction_events.get(self.compaction_event_id)
@@ -2422,9 +2436,12 @@ class NativeSession:
                 self.row_links[row["uuid"]] = row.get("parentUuid")
                 # 队列只认同一条输入的最终回复。沿真实父链传递归属（含不展示的附件），缺父节点不按行序猜。
                 parent = row.get("parentUuid")
+                if row.get("subtype") == "compact_boundary":
+                    # 压缩边界的 parentUuid 固定为空，压缩前的最后一条记在 logicalParentUuid。执行到一半的自动压缩没有换输入，
+                    # 压缩后的回复仍归原来那条，排队的消息才能自然续发；手动 /compact 是单独的命令，不接到之前的输入上。
+                    # 同步核对：claude_local/session.rs（track_row_link_and_owner）。
+                    parent = row.get("logicalParentUuid") if automatic_compaction(row) else None
                 owner = self.reply_owners.get(parent) if isinstance(parent, str) else None
-                if row.get("subtype") == "compact_boundary" or row.get("isCompactSummary") is True:
-                    owner = None  # 内部摘要不是原输入的最终回复。
                 if owner:
                     self.reply_owners[row["uuid"]] = owner
                 if len(self.row_links) > ROW_LINK_LIMIT:
@@ -2751,8 +2768,7 @@ class SdkReader(NativeSession):
             return
         # 压缩已结束但原生记录里没有终态证据：保留同一行待核对，不无限显示“压缩中”或猜测成功。
         self.compaction_ended_at = None
-        event["status"] = "unknown"
-        self.compaction["state"] = "unknown"
+        self.settle_unconfirmed_compaction()
         for command in self.native_commands:
             if command["name"] == "compact" and command["state"] == "running":
                 command["state"] = "unknown"
@@ -2917,18 +2933,23 @@ class SdkReader(NativeSession):
         self.compaction_screen_active = active
 
     def sdk_compact_failed(self, message):
-        text = str(message or "")
+        # too_few_groups 是自动压缩的写法：消息太少，没有可压缩的内容。
+        noop = re.search(r"Nothing to compact|Not enough messages|Conversation too short|too_few_groups",
+                         str(message or ""), re.I)
+        status, fields = ("completed", {"outcome": "noop"}) if noop else ("failed", {})
+        identities = []
         for command in self.native_commands:
-            if command["name"] != "compact" or command["state"] not in ("pending", "running"):
-                continue
-            if re.search(r"Nothing to compact|Not enough messages|Conversation too short", text, re.I):
-                command.update(state="completed", message="当前历史无需压缩")
-                self.record_compaction_event(command["id"], "completed", outcome="noop")
-            else:
-                command.update(state="failed", message="原生压缩未完成，请在 CLI 中核对错误")
-                self.record_compaction_event(command["id"], "failed")
-            self.compaction_event_id = command["id"]
-            self.compaction = {"state": "idle", "itemId": command["id"]}
+            if command["name"] == "compact" and command["state"] in ("pending", "running"):
+                command.update(state=status, message="当前历史无需压缩" if noop else "原生压缩未完成，请在 CLI 中核对错误")
+                identities.append(command["id"])
+        current = self.compaction_events.get(self.compaction_event_id)
+        if not identities and current and current.get("status") == "inProgress":
+            # 自动压缩没有对应的命令，只有开始时登记的那一条，同样在这里收尾。
+            identities.append(current["id"])
+        for identity in identities:
+            self.record_compaction_event(identity, status, **fields)
+            self.compaction_event_id = identity
+            self.compaction = {"state": "idle", "itemId": identity}
             self.compaction_ended_at = None
 
     def sdk_signal(self, request):

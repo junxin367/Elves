@@ -1042,8 +1042,11 @@ async fn deferred_steer_keeps_next_turn_when_the_queue_retries() {
     assert_eq!(sent.last().unwrap()["steer"], true);
 }
 
+#[rstest::rstest]
+#[case::plain(false)]
+#[case::steered(true)]
 #[tokio::test]
-async fn main_reply_end_without_duration_drains_only_once_after_idle() {
+async fn main_reply_end_without_duration_drains_only_once_after_idle(#[case] steered: bool) {
     let (_directory, _auth_directory, service, c, auth, calls, replies) = fixture().await;
     replies.lock().await.push_back(Reply::SyncIdle);
     for (id, expected) in [("A", "accepted"), ("B", "queued"), ("C", "queued")] {
@@ -1053,10 +1056,25 @@ async fn main_reply_end_without_duration_drains_only_once_after_idle() {
             .unwrap();
         assert_eq!(result["deliveryState"], expected);
     }
-    let mut frame = json!({"native_id":c.native_id,"clients":{"u":"A"},"pending":[],"requests":{},
-        "messages":[{"type":"user","uuid":"u","message":{"content":"问题"}},
-            {"type":"assistant","uuid":"a","nativeReplyTo":"u","message":{"id":"response",
-                "model":"real","stop_reason":"end_turn","content":[{"type":"text","text":"完成"}]}}]});
+    let mut started = vec!["A"];
+    let mut replied = "u";
+    let mut messages = vec![json!({"type":"user","uuid":"u","message":{"content":"问题"}})];
+    if steered {
+        // 引导并进 A 的那一轮，最终回复只记在引导名下。
+        let mut steer = payload(&c, "S");
+        steer["sendMode"] = json!("steer");
+        let result = service.command("send", &steer, &auth).await.unwrap();
+        assert_eq!(result["deliveryState"], "accepted");
+        messages.push(json!({"type":"user","uuid":"s","attachment":{"type":"queued_command"},"message":{"content":"引导"}}));
+        started.push("S");
+        replied = "s";
+    }
+    messages.push(
+        json!({"type":"assistant","uuid":"a","nativeReplyTo":replied,"message":{"id":"response",
+        "model":"real","stop_reason":"end_turn","content":[{"type":"text","text":"完成"}]}}),
+    );
+    let mut frame = json!({"native_id":c.native_id,"clients":{"u":"A","s":"S"},"pending":[],"requests":{},
+        "messages":messages});
     frame["native_status"] = json!({"tempo":"idle","state":"idle"});
     service
         .apply_shared_snapshot(&c.id, "native-history-test", &frame, json!({}), false)
@@ -1072,18 +1090,19 @@ async fn main_reply_end_without_duration_drains_only_once_after_idle() {
             .as_deref(),
         Some("A")
     );
+    let released = [started.as_slice(), &["B"]].concat();
     for (status, expected) in [
-        (json!({"tempo":"active","state":"working"}), vec!["A"]),
+        (json!({"tempo":"active","state":"working"}), &started),
         (
             json!({"tempo":"blocked","state":"blocked","needs":"permission prompt"}),
-            vec!["A"],
+            &started,
         ),
         (
             json!({"tempo":"idle","state":"idle","needs":"input needed"}),
-            vec!["A"],
+            &started,
         ),
-        (json!({"tempo":"idle","state":"idle"}), vec!["A", "B"]),
-        (json!({"tempo":"idle","state":"idle"}), vec!["A", "B"]),
+        (json!({"tempo":"idle","state":"idle"}), &released),
+        (json!({"tempo":"idle","state":"idle"}), &released),
     ] {
         frame["native_status"] = status;
         service
@@ -1097,7 +1116,7 @@ async fn main_reply_end_without_duration_drains_only_once_after_idle() {
             .filter(|r| r["subtype"] == "shared_send")
             .map(|r| r["client_id"].as_str().unwrap())
             .collect();
-        assert_eq!(sent, expected);
+        assert_eq!(&sent, expected);
     }
     assert_eq!(
         service
@@ -1117,7 +1136,7 @@ fn main_reply_end_requires_final_text_matching_the_input_and_all_tool_results() 
     let mut reply = json!({"type":"assistant","nativeReplyTo":"u","message":{"id":"r","model":"real",
         "stop_reason":"end_turn","content":[{"type":"text","text":"完成"}]}});
     let released = |rows: Vec<Value>| {
-        let frame = json!({"clients":{"u":"A","u2":"B"},"messages":rows,"requests":{},
+        let frame = json!({"clients":{"u":"A","u2":"B","u3":"C"},"messages":rows,"requests":{},
             "native_status":{"tempo":"idle","state":"idle"}});
         let (turns, _, completed) = super::super::project_anchored_history(&frame, "test");
         let mut queue = RemoteQueue {
@@ -1146,7 +1165,7 @@ fn main_reply_end_requires_final_text_matching_the_input_and_all_tool_results() 
     assert!(!released(vec![
         user.clone(),
         json!({"type":"user","uuid":"u2","message":{"content":"另一条"}}),
-        other
+        other.clone()
     ]));
     let mut failure = reply.clone();
     failure["isApiErrorMessage"] = json!(true);
@@ -1161,8 +1180,31 @@ fn main_reply_end_requires_final_text_matching_the_input_and_all_tool_results() 
     reply["message"]["stop_reason"] = json!("stop_sequence");
     rows.push(reply.clone());
     assert!(released(rows.clone()));
-    rows.push(calls);
+    rows.push(calls.clone());
     assert!(!released(rows), "后续工具不能沿用之前的完成证据");
+
+    // 执行中的引导并进同一轮，最终回复只记在最后一条引导名下，等待中的那条也算完成。
+    let steer = |id: &str| json!({"type":"user","uuid":id,"attachment":{"type":"queued_command"},"message":{"content":"引导"}});
+    let mut rows = vec![
+        user,
+        calls.clone(),
+        result("t1"),
+        result("t2"),
+        steer("u3"),
+        steer("u2"),
+    ];
+    assert!(!released(rows.clone()), "引导还没有得到回复");
+    rows.push(other);
+    assert!(released(rows.clone()));
+    rows.push(calls);
+    assert!(!released(rows), "引导之后又调用工具，说明还没结束");
+
+    // 引导没对上 Elves 的消息编号（例如刚发出就重启）时，同一轮里更早的那条照样算完成；另起的普通消息不算。
+    reply["nativeReplyTo"] = json!("u4");
+    let user = json!({"type":"user","uuid":"u","message":{"content":"问题"}});
+    let next = json!({"type":"user","uuid":"u4","message":{"content":"另一条"}});
+    assert!(released(vec![user.clone(), steer("u4"), reply.clone()]));
+    assert!(!released(vec![user, next, reply]));
 }
 
 #[test]

@@ -7,7 +7,11 @@ use std::collections::HashSet;
 /// 只在一次主会话历史投影内使用。工具收到原生结果才算返回，任务转入后台不必等后台任务退出。
 #[derive(Default)]
 pub(super) struct ReplyEvidence<'a> {
-    current_client: Option<&'a str>,
+    /// CLI 正在执行的这一轮收下的消息。执行中的引导会并进同一轮，回复只记在最后一条引导名下，
+    /// 所以前面的消息要跟着一起算完成，否则排队的消息会一直等下去（用户要求引导完成后队列自然续发）。
+    run: Vec<&'a str>,
+    /// 这一轮最后收下的那条在原生记录里的 uuid。
+    last_input: &'a str,
     open_tools: HashSet<&'a str>,
     pub(super) completed: HashSet<&'a str>,
 }
@@ -29,10 +33,24 @@ impl<'a> ReplyEvidence<'a> {
                 .is_some_and(|requests| requests.is_empty())
     }
 
-    pub(super) fn observe(&mut self, client: &'a str, native_user: &str, row: &'a Value) {
-        if self.current_client != Some(client) {
-            self.open_tools.clear();
-            self.current_client = Some(client);
+    /// 收到一条用户消息。`joins_run` 表示它是执行中的引导，并进了正在执行的这一轮。
+    pub(super) fn begin_input(
+        &mut self,
+        native_user: &'a str,
+        client: Option<&'a str>,
+        joins_run: bool,
+    ) {
+        self.last_input = native_user;
+        self.open_tools.clear();
+        if !joins_run {
+            self.run.clear();
+        }
+        self.run.extend(client);
+    }
+
+    pub(super) fn observe(&mut self, native_user: &str, row: &'a Value) {
+        if native_user != self.last_input {
+            return;
         }
         let message = &row["message"];
         let assistant = row["type"] == "assistant";
@@ -74,9 +92,9 @@ impl<'a> ReplyEvidence<'a> {
             && !native_user.is_empty()
             && row["nativeReplyTo"] == native_user
         {
-            self.completed.insert(client);
+            self.completed.extend(&self.run);
         } else {
-            self.completed.remove(client);
+            self.completed.retain(|client| !self.run.contains(client));
         }
     }
 }

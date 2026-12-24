@@ -63,6 +63,14 @@ fn parse_claude_goal_notice(text: &str) -> Option<ClaudeGoalNotice> {
     }
 }
 
+/// 压缩边界是否由 CLI 自动触发；手动 `/compact` 和没有写明来源的旧记录都不算。
+fn automatic_compaction(row: &Value) -> bool {
+    matches!(
+        row["compactMetadata"]["trigger"].as_str(),
+        Some("auto" | "automatic")
+    )
+}
+
 fn rewind_refusal(reason: &str) -> (&'static str, String) {
     match reason {
         "target_not_found" => (
@@ -778,12 +786,33 @@ impl NativeSession {
         {
             self.compaction_event_id = id.to_owned();
         }
-        if self.compaction.get("state").and_then(Value::as_str) == Some("unknown")
-            && let Some(ev) = self.compaction_events.get_mut(&self.compaction_event_id)
-            && ev.get("status").and_then(Value::as_str) == Some("inProgress")
-        {
-            ev.insert("status".to_owned(), json!("unknown"));
+        if self.compaction.get("state").and_then(Value::as_str) == Some("unknown") {
+            self.settle_unconfirmed_compaction();
         }
+    }
+
+    /// 当前这次压缩是否还没有记下结果。
+    pub(super) fn compaction_in_progress(&self) -> bool {
+        self.compaction_events
+            .get(&self.compaction_event_id)
+            .is_some_and(|ev| ev.get("status").and_then(Value::as_str) == Some("inProgress"))
+    }
+
+    /// 压缩已经停下却没有结果：这一行标为“待确认”。手动压缩要等用户核对；自动压缩没有要等的命令，任务会照常往下走，
+    /// 不能因为缺一个结果就一直挡住引导和排队的消息。同步核对 claude_shared.py 的同名函数。
+    pub(super) fn settle_unconfirmed_compaction(&mut self) {
+        let mut state = "unknown";
+        if let Some(event) = self.compaction_events.get_mut(&self.compaction_event_id) {
+            if event.get("status").and_then(Value::as_str) == Some("inProgress") {
+                event.insert("status".to_owned(), json!("unknown"));
+            }
+            if event.get("source").and_then(Value::as_str) == Some("automatic")
+                && event.get("id") == self.compaction.get("itemId")
+            {
+                state = "idle";
+            }
+        }
+        self.compaction.insert("state".to_owned(), json!(state));
     }
 
     pub(super) fn compaction_anchor(&self, before: Option<i64>) -> Option<String> {
@@ -1128,10 +1157,7 @@ impl NativeSession {
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
-        let automatic = matches!(
-            metadata.get("trigger").and_then(Value::as_str),
-            Some("auto" | "automatic")
-        );
+        let automatic = automatic_compaction(row);
         let active_cmd = self
             .native_commands
             .iter()
@@ -2056,12 +2082,17 @@ impl NativeSession {
         }
         self.row_links
             .insert(uuid.to_owned(), parent_uuid.map(str::to_owned));
-        let mut owner = parent_uuid.and_then(|p| self.reply_owners.get(p)).cloned();
-        if row.get("subtype").and_then(Value::as_str) == Some("compact_boundary")
-            || row.get("isCompactSummary") == Some(&Value::Bool(true))
-        {
-            owner = None;
-        }
+        // 压缩边界的 parentUuid 固定为空，压缩前的最后一条记在 logicalParentUuid。执行到一半的自动压缩没有换输入，
+        // 压缩后的回复仍归原来那条，排队的消息才能自然续发；手动 `/compact` 是单独的命令，不接到之前的输入上。
+        // 同步核对：crates/elves-harness/src/claude_shared.py（NativeSession.read_messages）。
+        let previous = if row["subtype"] == "compact_boundary" {
+            row["logicalParentUuid"]
+                .as_str()
+                .filter(|_| automatic_compaction(row))
+        } else {
+            parent_uuid
+        };
+        let owner = previous.and_then(|p| self.reply_owners.get(p)).cloned();
         if let Some(ref own) = owner {
             self.reply_owners.insert(uuid.to_owned(), own.clone());
         }
@@ -2762,6 +2793,42 @@ mod tests {
         assert_eq!(parse_claude_goal_notice("Goal completed"), None);
         assert_eq!(parse_claude_goal_notice("Normal system notice"), None);
         assert_eq!(parse_claude_goal_notice(""), None);
+    }
+
+    #[test]
+    fn replies_after_an_automatic_compaction_still_belong_to_the_running_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = NativeSession::with_root("unused", "s", dir.path().to_path_buf());
+        let message = |kind: &str, uuid: &str, parent: &str| {
+            json!({"type":kind,"uuid":uuid,"parentUuid":parent,"message":{"id":uuid,"model":"real",
+                "stop_reason":"end_turn","content":[{"type":"text","text":uuid}]}})
+        };
+        let compaction = |trigger: &str, previous: &str| {
+            let mut summary = message("user", &format!("{trigger}-summary"), trigger);
+            summary["isCompactSummary"] = json!(true);
+            [
+                json!({"type":"system","subtype":"compact_boundary","uuid":trigger,"parentUuid":null,
+                    "logicalParentUuid":previous,"compactMetadata":{"trigger":trigger}}),
+                summary,
+            ]
+        };
+        let rows = [
+            vec![message("user", "u", "")],
+            compaction("auto", "u").into(),
+            vec![message("assistant", "a", "auto-summary")],
+            // 手动压缩之后没有新输入，这时的回复不能算到之前的输入上。
+            compaction("manual", "a").into(),
+            vec![message("assistant", "b", "manual-summary")],
+        ];
+        for row in rows.into_iter().flatten() {
+            session.ingest_jsonl_row(row, 0, "");
+        }
+        let owner = |uuid: &str| {
+            let row = session.all_messages.iter().find(|m| m["uuid"] == uuid);
+            row.unwrap()["nativeReplyTo"].as_str()
+        };
+        assert_eq!(owner("a"), Some("u"));
+        assert_eq!(owner("b"), None);
     }
 
     #[test]

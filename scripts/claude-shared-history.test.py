@@ -181,6 +181,33 @@ class SharedQueueHistoryTests(unittest.TestCase):
                          ("shared_compaction_started", "test-session", "last", "request"))
         self.assertEqual(reader.compaction_events["request"]["status"], "inProgress", "退出运行不是成功完成")
 
+    def test_compaction_without_success_only_holds_messages_for_a_manual_command(self):
+        # 自动压缩没压成时任务照常往下走，不能再挡住引导和排队的消息；手动压缩没有结果时要等用户核对。
+        for manual, failure, status, state in ((False, "too_few_groups", "completed", "idle"),
+                                               (False, "API Error: 400", "failed", "idle"),
+                                               (False, None, "unknown", "idle"),
+                                               (True, None, "unknown", "unknown")):
+            with self.subTest(manual=manual, failure=failure):
+                reader = self.native_active()
+                if manual:
+                    reader.native_commands = [{"id": "op", "name": "compact", "state": "pending", "issuedAt": 1}]
+                with contextlib.redirect_stdout(io.StringIO()):
+                    reader.sdk_signal({"compacting": True})
+                running = json.loads(json.dumps(reader.control_projection()))
+                reader.sdk_signal({"compacting": False})
+                if failure:
+                    reader.sdk_signal({"compact_failed": failure})
+                else:
+                    reader.compaction_ended_at -= 6  # 没给结果时等 5 秒才下结论
+                reader.expire_compaction()
+                self.assertEqual(reader.compaction["state"], state)
+                self.assertEqual(reader.compaction_events[reader.compaction_event_id]["status"], status)
+                # 压缩途中重启：接回后按同样的规则处理。
+                restored = self.native_active()
+                restored.context_configuration = lambda: {}
+                restored.initialize({"catalog": {}, "native_control": running})
+                self.assertEqual(restored.compaction["state"], state)
+
     def test_native_control_records_preserve_real_quotes_and_clean_command_output(self):
         command = {"type": "user", "uuid": "command", "entrypoint": "cli",
                    "message": {"content": "<command-name>/goal</command-name><command-message>goal</command-message><command-args>完成验收</command-args>"}}
@@ -448,10 +475,23 @@ class SharedQueueHistoryTests(unittest.TestCase):
                     "message": {"id": uuid, "model": "real", "stop_reason": reason,
                                 "content": [{"type": "text", "text": "完成"}]}}
 
+        def compaction(trigger, previous):
+            return [{"type": "system", "subtype": "compact_boundary", "uuid": trigger, "parentUuid": None,
+                     "logicalParentUuid": previous, "compactMetadata": {"trigger": trigger}},
+                    {"type": "user", "uuid": f"{trigger}-summary", "parentUuid": trigger, "isCompactSummary": True,
+                     "message": {"content": "内部摘要"}}]
+
         user = {"type": "user", "uuid": "u", "message": {"content": "问题"}}
         rows = [user, {"type": "attachment", "uuid": "hidden", "parentUuid": "u",
                        "attachment": {"type": "deferred_tools_delta"}}, final("a", "hidden"),
                 {**user, "uuid": "other", "parentUuid": "a"}, final("b", "other", "stop_sequence"),
+                # 执行中先引导一条，又在执行到一半时自动压缩：之后的回复记在引导名下。
+                {**user, "uuid": "long", "parentUuid": "b"},
+                {"type": "attachment", "uuid": "steer", "parentUuid": "long",
+                 "attachment": {"type": "queued_command", "commandMode": "prompt", "hostsOwnTurn": True, "prompt": "引导"}},
+                *compaction("auto", "steer"), final("c", "auto-summary"),
+                # 手动压缩之后没有新输入，这时的回复不能算到之前的输入上。
+                *compaction("manual", "c"), final("d", "manual-summary"),
                 final("unlinked", "missing"), {**final("side", "u"), "isSidechain": True}]
         reader = self.read(rows)
         for native in (reader, self.read(rows)):
@@ -459,6 +499,8 @@ class SharedQueueHistoryTests(unittest.TestCase):
             self.assertEqual(projected["a"]["nativeReplyTo"], "u")
             self.assertEqual(projected["b"]["nativeReplyTo"], "other")
             self.assertEqual(projected["b"]["message"]["stop_reason"], "stop_sequence")
+            self.assertEqual(projected["c"]["nativeReplyTo"], "steer")
+            self.assertNotIn("nativeReplyTo", projected["d"])
             self.assertNotIn("nativeReplyTo", projected["unlinked"])
             self.assertNotIn("side", projected)
         # 文件被替换后不能沿用旧分支的归属；相同 UUID 的父节点在新文件中缺失。

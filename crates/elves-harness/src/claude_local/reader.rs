@@ -167,12 +167,7 @@ impl LocalSdkReader {
         if self.session.compaction_screen_active {
             return;
         }
-        let is_in_progress = self
-            .session
-            .compaction_events
-            .get(&self.session.compaction_event_id)
-            .is_some_and(|ev| ev.get("status").and_then(Value::as_str) == Some("inProgress"));
-        if !is_in_progress {
+        if !self.session.compaction_in_progress() {
             self.compaction_ended_at = None;
             return;
         }
@@ -180,16 +175,7 @@ impl LocalSdkReader {
             return;
         }
         self.compaction_ended_at = None;
-        if let Some(ev) = self
-            .session
-            .compaction_events
-            .get_mut(&self.session.compaction_event_id)
-        {
-            ev.insert("status".to_owned(), json!("unknown"));
-        }
-        self.session
-            .compaction
-            .insert("state".to_owned(), json!("unknown"));
+        self.session.settle_unconfirmed_compaction();
         transition_compact_command_states(
             &mut self.session.native_commands,
             &["running"],
@@ -671,9 +657,11 @@ impl LocalSdkReader {
 
     fn sdk_compact_failed(&mut self, message: &str) {
         let lower = message.to_ascii_lowercase();
+        // too_few_groups 是自动压缩的写法：消息太少，没有可压缩的内容。
         let is_noop = lower.contains("nothing to compact")
             || lower.contains("not enough messages")
-            || lower.contains("conversation too short");
+            || lower.contains("conversation too short")
+            || lower.contains("too_few_groups");
         let mut updates = Vec::new();
         for cmd in &mut self.session.native_commands {
             let Some(obj) = cmd.as_object_mut() else {
@@ -701,6 +689,10 @@ impl LocalSdkReader {
                 );
             }
             updates.push(id);
+        }
+        if updates.is_empty() && self.session.compaction_in_progress() {
+            // 自动压缩没有对应的命令，只有开始时登记的那一条，同样在这里收尾。
+            updates.push(self.session.compaction_event_id.clone());
         }
         for id in updates {
             let mut fields = Map::new();
