@@ -593,6 +593,54 @@ const SideConversationPane = ConversationPane as ComponentType<ConversationPaneP
 /**
  * 右侧多标签面板同文档可写侧边会话视图（按 6072e9be6 恢复 LP-0023 / LP-0024 / LP-0025 / LP-0026 / LP-0028 / LP-0029 / LP-0684）。
  */
+function useSideSessionCoreState({
+  props,
+  paneId,
+  threadId,
+  rawThread,
+  threadSlice,
+  tokenUsageVersion,
+  scrollAnchorRef,
+  editorHandleRef,
+}: {
+  readonly props: SideSessionViewProps;
+  readonly paneId: string;
+  readonly threadId: string;
+  readonly rawThread: Record<string, unknown> | undefined;
+  readonly threadSlice: ReturnType<typeof workspaceStores.threadLive.getState>["byThreadId"][string] | undefined;
+  readonly tokenUsageVersion: number;
+  readonly scrollAnchorRef: { current: ScrollAnchorController | null };
+  readonly editorHandleRef: { current: PromptEditorHandle | null };
+}) {
+  const { authState, transportConnected, context } = props;
+  const { tab } = context;
+  const meta = useSideSessionMeta({
+    threadId,
+    rawThread,
+    sideSessionData: tab.sideSessionData,
+    authState,
+    transportConnected,
+    fallbackBackend: props.fallbackBackend,
+    fallbackInstanceId: props.fallbackInstanceId,
+    fallbackInstanceLabel: props.fallbackInstanceLabel,
+    fallbackModelId: props.fallbackModelId,
+    fallbackReasoningEffort: props.fallbackReasoningEffort,
+  });
+  const isRunning = isThreadSliceActive(threadSlice);
+  const runtime = useSideSessionRuntime({ props, paneId, meta, threadSlice, rawThread, isRunning, scrollAnchorRef, editorHandleRef });
+  const { sideOwnership, composerMetrics } = useSideAuxiliaryControllers({
+    props,
+    meta,
+    threadSlice,
+    rawThread,
+    isRunning,
+    tokenUsageVersion,
+    runtime,
+    editorHandleRef,
+  });
+  return { meta, isRunning, runtime, sideOwnership, composerMetrics };
+}
+
 export function SideSessionView(props: SideSessionViewProps) {
   const { context, composer, approval, authState, transportConnected, models, isDesktopClient = false, isAndroidContainer = false } = props;
   const { createPromptEditor, onCopyText, onNotice } = props;
@@ -615,42 +663,17 @@ export function SideSessionView(props: SideSessionViewProps) {
   }, []);
 
   const rawThread = threadSlice?.thread as Record<string, unknown> | undefined;
-  const meta = useSideSessionMeta({
-    threadId,
-    rawThread,
-    sideSessionData: tab.sideSessionData,
-    authState,
-    transportConnected,
-    fallbackBackend: props.fallbackBackend,
-    fallbackInstanceId: props.fallbackInstanceId,
-    fallbackInstanceLabel: props.fallbackInstanceLabel,
-    fallbackModelId: props.fallbackModelId,
-    fallbackReasoningEffort: props.fallbackReasoningEffort,
-  });
-  const isRunning = isThreadSliceActive(threadSlice);
-
-  const runtime = useSideSessionRuntime({
+  const { meta, isRunning, runtime, sideOwnership, composerMetrics } = useSideSessionCoreState({
     props,
     paneId,
-    meta,
-    threadSlice,
+    threadId,
     rawThread,
-    isRunning,
+    threadSlice,
+    tokenUsageVersion,
     scrollAnchorRef,
     editorHandleRef,
   });
   sideDraftRef.current = runtime.draft;
-
-  const { sideOwnership, composerMetrics } = useSideAuxiliaryControllers({
-    props,
-    meta,
-    threadSlice,
-    rawThread,
-    isRunning,
-    tokenUsageVersion,
-    runtime,
-    editorHandleRef,
-  });
   const sidePromptOpt = useSidePromptOptimization(
     buildSidePromptOptContext({
       props,

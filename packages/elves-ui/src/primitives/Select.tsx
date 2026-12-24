@@ -3,6 +3,7 @@ import { type CSSProperties, type KeyboardEvent, type ReactNode, type Ref, useEf
 import { cn } from "../lib/cn";
 import { useAutoMenuHorizontalAlign } from "../lib/useAutoMenuAlign";
 import { Icon } from "./Icon";
+import { isScrollHoverSuppressed } from "./hoverIntentGate";
 import { SearchInput } from "./Input";
 import { useOverlayZIndex } from "./OverlayLayerContext";
 import { MenuPopupHeader, MenuPopupNote, MenuPopupTail, MenuSectionGroup, resolveMenuPopupWidthStyle } from "./PopoverMenu";
@@ -704,8 +705,8 @@ export function Select<T extends string = string>({
         data-highlighted={isHovered ? "true" : undefined}
         data-selected={isSelected ? "true" : undefined}
         onMouseEnter={() => {
-          // 按 v0.1.3 基线还原（UIP-0275 手机连带）：仅精细指针支持悬停灰底，触屏/粗指针不残留悬停底色。
-          if (!option.disabled && canHoverFinePointer()) {
+          // 按 v0.1.3 基线还原（UIP-0275 手机连带）：仅精细指针支持悬停灰底，触屏/粗指针不残留悬停底色；滑动期间抑制合成抢选。
+          if (!option.disabled && canHoverFinePointer() && !isScrollHoverSuppressed()) {
             setHoveredIndex(flatIndex);
           }
         }}

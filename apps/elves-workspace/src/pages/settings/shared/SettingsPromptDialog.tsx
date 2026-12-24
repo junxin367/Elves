@@ -64,6 +64,35 @@ export interface SettingsPromptDialogProps {
  *   2. 「恢复默认」仅切换草稿状态（不直接落盘），点击「保存」时传 null 落盘；
  *   3. 支持 getBlock 独立冲突锁定、字符数/控制字符校验、保存中锁闭与未保存改动退出二次确认。
  */
+function resolvePromptDialogPlaceholder(placeholder: string | undefined, defaultValue: string | null | undefined): string {
+  if (placeholder !== undefined) return placeholder;
+  if (defaultValue === undefined) return "暂未取得默认提示词";
+  if (defaultValue === null) return "使用原生默认（无附加提示词）";
+  return "输入自定义提示词，或点击下方「恢复默认」使用内置模板";
+}
+
+function usePromptDialogValidation(displaySnapshot: PromptDialogDisplaySnapshot, useDefault: boolean, draftText: string) {
+  const isDirty = useMemo(() => {
+    const initialNormalized = displaySnapshot.value === null ? null : displaySnapshot.value;
+    const currentNormalized = useDefault ? null : draftText;
+    return currentNormalized !== initialNormalized;
+  }, [displaySnapshot.value, useDefault, draftText]);
+  const charCount = useMemo(() => Array.from(draftText).length, [draftText]);
+  const validationError = useMemo(() => {
+    if (useDefault) return "";
+    // 按 6072e9be6 恢复（LP-0809）：非法或空草稿统一提示范围与控制字符限制。
+    if (!draftText.trim() || PROMPT_CONTROL_CHAR_PATTERN.test(draftText) || charCount > displaySnapshot.maxLength) {
+      return `请输入 1～${displaySnapshot.maxLength} 个字符，不包含控制字符。`;
+    }
+    return "";
+  }, [useDefault, draftText, charCount, displaySnapshot.maxLength]);
+  const showDefaultPreview = useMemo(() => {
+    if (displaySnapshot.defaultValue === undefined || useDefault) return false;
+    return !(typeof displaySnapshot.defaultValue === "string" && draftText.trim() === displaySnapshot.defaultValue.trim());
+  }, [displaySnapshot.defaultValue, useDefault, draftText]);
+  return { isDirty, charCount, validationError, showDefaultPreview };
+}
+
 export function SettingsPromptDialog({
   open,
   onOpenChange,
@@ -101,14 +130,7 @@ export function SettingsPromptDialog({
 
   // 按 6072e9be6 恢复（LP-0808）：旧位置 assets/harness/ui/dialog.js:483,490；
   // 未传自定义 placeholder 且 defaultValue === undefined 时提示「暂未取得默认提示词」，defaultValue === null 时提示原生默认。
-  const resolvedPlaceholder =
-    placeholder !== undefined
-      ? placeholder
-      : defaultValue === undefined
-        ? "暂未取得默认提示词"
-        : defaultValue === null
-          ? "使用原生默认（无附加提示词）"
-          : "输入自定义提示词，或点击下方「恢复默认」使用内置模板";
+  const resolvedPlaceholder = resolvePromptDialogPlaceholder(placeholder, defaultValue);
 
   const liveBlockReason = readOnly ? readOnlyReason || "当前处于只读状态，不可编辑提示词。" : getBlock ? String(getBlock() || "").trim() : "";
 
@@ -160,30 +182,7 @@ export function SettingsPromptDialog({
   const blockReason = displaySnapshot.blockReason;
 
   const isLocked = Boolean(blockReason) || saving;
-
-  const isDirty = useMemo(() => {
-    const initialNormalized = displaySnapshot.value === null ? null : displaySnapshot.value;
-    const currentNormalized = useDefault ? null : draftText;
-    return currentNormalized !== initialNormalized;
-  }, [displaySnapshot.value, useDefault, draftText]);
-
-  const charCount = useMemo(() => Array.from(draftText).length, [draftText]);
-
-  const validationError = useMemo(() => {
-    if (useDefault) return "";
-    // 按 6072e9be6 恢复（LP-0809）：旧位置 assets/harness/ui/dialog.js:495；非法或空草稿统一提示范围与控制字符限制。
-    if (!draftText.trim() || PROMPT_CONTROL_CHAR_PATTERN.test(draftText) || charCount > displaySnapshot.maxLength) {
-      return `请输入 1～${displaySnapshot.maxLength} 个字符，不包含控制字符。`;
-    }
-    return "";
-  }, [useDefault, draftText, charCount, displaySnapshot.maxLength]);
-
-  const showDefaultPreview = useMemo(() => {
-    if (displaySnapshot.defaultValue === undefined) return false;
-    if (useDefault) return false;
-    if (typeof displaySnapshot.defaultValue === "string" && draftText.trim() === displaySnapshot.defaultValue.trim()) return false;
-    return true;
-  }, [displaySnapshot.defaultValue, useDefault, draftText]);
+  const { isDirty, charCount, validationError, showDefaultPreview } = usePromptDialogValidation(displaySnapshot, useDefault, draftText);
 
   // 用户要求恢复默认只修改弹窗草稿；取消不写入，保存才提交当前文本或移除实例覆盖。（LP-0808 按 6072e9be6 恢复）
   const requestClose = () => {

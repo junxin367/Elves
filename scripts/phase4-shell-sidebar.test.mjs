@@ -4,6 +4,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import path from "node:path";
 import test from "node:test";
+import { createFakeClock } from "./fixtures/logic-parity-test-helpers.mjs";
 import { loadHarnessCss, loadUiStylesheet } from "./harness-css-helper.mjs";
 import { REPO_ROOT, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 
@@ -91,39 +92,6 @@ const {
   reconcileRecentPriorityStatusState,
   toSharedSidebarMode,
 } = sidebarStoreMod;
-
-function createFakeClock() {
-  let now = 0;
-  let nextId = 1;
-  const tasks = new Map();
-  return {
-    get now() {
-      return now;
-    },
-    setTimer(callback, ms) {
-      const id = nextId++;
-      tasks.set(id, { at: now + ms, callback });
-      return id;
-    },
-    clearTimer(id) {
-      tasks.delete(id);
-    },
-    advance(ms) {
-      now += ms;
-      while (true) {
-        let ready = null;
-        for (const [id, task] of tasks) {
-          if (task.at <= now && (!ready || task.at < ready.task.at)) {
-            ready = { id, task };
-          }
-        }
-        if (!ready) break;
-        tasks.delete(ready.id);
-        ready.task.callback();
-      }
-    },
-  };
-}
 
 /* ============================================================================
  * 1. 主导航跨端隔离、路由边界与尺寸规范

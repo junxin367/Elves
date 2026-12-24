@@ -11,13 +11,25 @@ import { build, createServer as createViteServer } from "vite";
 import { DEFAULT_HARNESS_MIME_TYPES } from "../harness-browser-static-server.mjs";
 import { withHarnessMocks } from "../harness-esm-loader.mjs";
 
-export async function buildVirtualWorkspaceFixtureRoutes({ repoRoot, pluginName, virtualEntryId, virtualEntryCode }) {
+export async function buildVirtualWorkspaceFixtureRoutes({
+  repoRoot,
+  pluginName,
+  virtualEntryId,
+  virtualEntryCode,
+  logLevel = "error",
+  entryFileName = "fixture.js",
+  cssFileName = "fixture.css",
+  htmlRoute = "/",
+  includeStyleCss = false,
+  bodyStyle = "",
+  stageId = "root",
+}) {
   const uiSrcRoot = path.join(repoRoot, "packages", "elves-ui", "src");
   const workspaceSrcRoot = path.join(repoRoot, "apps", "elves-workspace", "src");
   const result = await build({
     root: repoRoot,
     configFile: false,
-    logLevel: "error",
+    logLevel,
     plugins: [
       {
         name: pluginName,
@@ -50,8 +62,8 @@ export async function buildVirtualWorkspaceFixtureRoutes({ repoRoot, pluginName,
         input: virtualEntryId,
         output: {
           format: "es",
-          entryFileNames: "fixture.js",
-          assetFileNames: assetInfo => (assetInfo.names?.some(n => n.endsWith(".css")) ? "fixture.css" : "assets/[name]-[hash][extname]"),
+          entryFileNames: entryFileName,
+          assetFileNames: assetInfo => (assetInfo.names?.some(n => n.endsWith(".css")) ? cssFileName : "assets/[name]-[hash][extname]"),
         },
       },
     },
@@ -60,13 +72,16 @@ export async function buildVirtualWorkspaceFixtureRoutes({ repoRoot, pluginName,
   const routes = Object.create(null);
   let hasCss = false;
   for (const file of outputs) {
-    if (file.fileName === "fixture.css") hasCss = true;
+    if (file.fileName === cssFileName) hasCss = true;
     const contentType = DEFAULT_HARNESS_MIME_TYPES[path.extname(file.fileName)] ?? "application/octet-stream";
     routes[`/${file.fileName}`] = { contentType, body: file.type === "chunk" ? file.code : file.source };
   }
-  routes["/"] = {
+  const styleLink = includeStyleCss ? '<link rel="stylesheet" href="/style.css">' : "";
+  const cssLink = hasCss ? `<link rel="stylesheet" href="/${cssFileName}">` : "";
+  const bodyAttr = bodyStyle ? ` style="${bodyStyle}"` : "";
+  routes[htmlRoute] = {
     contentType: "text/html; charset=utf-8",
-    body: `<!doctype html><html><head><meta charset="utf-8">${hasCss ? '<link rel="stylesheet" href="/fixture.css">' : ""}</head><body><div id="root"></div><script type="module" src="/fixture.js"></script></body></html>`,
+    body: `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">${styleLink}${cssLink}</head><body${bodyAttr}><div id="${stageId}"></div><script type="module" src="/${entryFileName}"></script></body></html>`,
   };
   return routes;
 }
@@ -315,6 +330,110 @@ export function createSharedSettingsSnapshotFixture({ revision, conversationWidt
       },
     },
   };
+}
+
+export function addSharedEventSyncAndHistoryMocks(
+  addDualMock,
+  mocks,
+  { noop, asyncNoop, scheduleSidebarRefresh = noop, readScope = () => "scope", threadDisplayKey = () => "" },
+) {
+  addDualMock(mocks, "conversation/event-sync", { scheduleSidebarRefresh });
+  addDualMock(mocks, "conversation/history-state", {
+    clearThreadInlineError: noop,
+    normalizeDisplayedTurnItems: x => x,
+    normalizeDisplayedUserMessage: x => x,
+    setRecentHistoryPage: noop,
+  });
+  addDualMock(mocks, "conversation/live-ingest", {
+    applyAnchoredCompactionsToLiveStore: noop,
+    ingestBackgroundThreadEvent: noop,
+    pruneLiveStoreBranch: noop,
+  });
+  addDualMock(mocks, "conversation/live-store", { markLiveThreadStale: noop, removeLiveThreadStore: noop });
+  addDualMock(mocks, "conversation/stream-pacer", { flushStreamPacer: noop });
+  addDualMock(mocks, "conversation/pending-state", { acceptedSendItem: () => null });
+  addDualMock(mocks, "conversation/receipt-context", { receiptActivityForThread: () => null });
+  addDualMock(mocks, "conversation/receipt-registry", { receiptForPayload: () => null });
+  addDualMock(mocks, "messages/message-edit", {
+    abortIdleMessageEdit: noop,
+    cancelPendingTranscriptPersist: noop,
+    clearCompletedLocalEditReverts: noop,
+    consumeLocalEditRevertEcho: () => null,
+    editingMessage: null,
+    isLocalMessageEditInFlight: () => false,
+    markMessageEditApplied: noop,
+    noteLocalEditReverted: noop,
+    setEditingMessage: noop,
+    settleLocalEditRevertAfterApply: noop,
+  });
+  addDualMock(mocks, "messages/subagents", { isSubagentItem: () => false });
+  addDualMock(mocks, "queue/sent-display", { clearSentMessageDisplays: noop, retiredSendPayloads: new Set() });
+  addDualMock(mocks, "session/connection-state", { stream: { readyState: 1 }, withRecoveryErrorSilence: fn => fn() });
+  addDualMock(mocks, "session/related", { retireNativeSideThreads: asyncNoop });
+  addDualMock(mocks, "session/thread-cache", { readScope, threadDisplayKey, threadDisplays: new Map() });
+  addDualMock(mocks, "session/thread-display", { rememberBackgroundThreadDisplay: noop });
+  addDualMock(mocks, "session/shell-hooks", { sessionMenu: { markSideThreadRead: noop, invalidate: () => false }, sessionTools: null });
+  addDualMock(mocks, "sidebar/deletion-state", { threadDeleted: () => false });
+  addDualMock(mocks, "sidebar/thread-deletion", { applyThreadDeletion: noop });
+}
+
+export function createFakeClock() {
+  let now = 0;
+  let nextId = 1;
+  const tasks = new Map();
+  return {
+    get now() {
+      return now;
+    },
+    setTimer(callback, ms) {
+      const id = nextId++;
+      tasks.set(id, { at: now + ms, callback });
+      return id;
+    },
+    clearTimer(id) {
+      tasks.delete(id);
+    },
+    advance(ms) {
+      now += ms;
+      while (true) {
+        let ready = null;
+        for (const [id, task] of tasks) {
+          if (task.at <= now && (!ready || task.at < ready.task.at)) {
+            ready = { id, task };
+          }
+        }
+        if (!ready) break;
+        tasks.delete(ready.id);
+        ready.task.callback();
+      }
+    },
+  };
+}
+
+export function ensureTsExtResolveHook() {
+  const hookSym = Symbol.for("elves.test.tsFileExtResolveHook");
+  if (globalThis[hookSym]) return;
+  globalThis[hookSym] = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      try {
+        return nextResolve(specifier, context);
+      } catch (error) {
+        if (specifier.startsWith("file:") && !/\.(?:m?js|cjs|ts|tsx|json)(?:[?#]|$)/.test(specifier)) {
+          const parsed = new URL(specifier);
+          const fsPath = fileURLToPath(parsed);
+          for (const candidate of [`${fsPath}.ts`, `${fsPath}/index.ts`]) {
+            if (existsSync(candidate)) {
+              const nextUrl = pathToFileURL(candidate);
+              nextUrl.search = parsed.search;
+              nextUrl.hash = parsed.hash;
+              return nextResolve(nextUrl.href, context);
+            }
+          }
+        }
+        throw error;
+      }
+    },
+  });
 }
 
 export function createCodexPermissionRecordFixture(overrides = {}) {

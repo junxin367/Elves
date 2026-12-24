@@ -1625,10 +1625,7 @@ impl Antigravity {
         if !local_store::valid_native_id(native_id) {
             return Ok(None);
         }
-        #[cfg(test)]
         let has_test_root = self.test_gemini_root.lock().unwrap().is_some();
-        #[cfg(not(test))]
-        let has_test_root = false;
 
         if let Some(gemini_root) = root {
             let nid = native_id.to_owned();

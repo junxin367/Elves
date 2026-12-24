@@ -362,27 +362,7 @@ async fn merged_sidebar_first_recent(service: &Arc<Claude>) -> Value {
     sidebar["recent"][0].clone()
 }
 
-fn test_environment(
-    id: &str,
-    label: &str,
-    distribution: &str,
-    user: &str,
-    home: &str,
-) -> crate::preferences::Environment {
-    crate::preferences::Environment {
-        id: id.into(),
-        label: label.into(),
-        distribution: distribution.into(),
-        user: user.into(),
-        home: home.into(),
-        claude_executable: String::new(),
-        executables: BTreeMap::new(),
-        configured: false,
-        error: None,
-        codex_home: String::new(),
-        claude_home: String::new(),
-    }
-}
+use crate::preferences::test_environment;
 
 pub(super) fn fixture() -> (tempfile::TempDir, Arc<Claude>, Conversation) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../temp");

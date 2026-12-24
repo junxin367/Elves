@@ -2,6 +2,21 @@
 @layer reset, tokens, theme, base, components, utilities;
 @import "tailwindcss";
 
+/* 独立代理管理器与工作区对齐：滑动期间（:root[data-scrolling="true"]）全面阻断 hover，常态需满 >= 300ms（data-hover-ready="true"）激活，已开菜单内 0ms 跟手。 */
+@custom-variant hover {
+  &:hover:where(:root:not([data-scrolling="true"]) *):where(
+      [data-hover-ready="true"],
+      .elves-menu-popup *,
+      .composer-popover *,
+      [data-hover-instant="true"],
+      [data-hover-instant="true"] *
+    ) {
+    @media (hover: hover) {
+      @slot;
+    }
+  }
+}
+
 @theme inline {
   --color-background: hsl(var(--background));
   --color-foreground: hsl(var(--foreground));
@@ -323,7 +338,7 @@ body {
   white-space: nowrap;
 }
 
-.nav-item:hover {
+:root:not([data-scrolling="true"]) .nav-item[data-hover-ready="true"]:hover {
   background: hsl(var(--sidebar-muted));
   box-shadow: inset 2px 0 0 hsl(var(--brand-accent) / 0.75);
 }
@@ -642,7 +657,7 @@ body {
   padding: 0;
 }
 
-.proxy-status-address-copy:hover {
+:root:not([data-scrolling="true"]) .proxy-status-address-copy[data-hover-ready="true"]:hover {
   background: hsl(var(--brand-accent) / 0.12);
 }
 
@@ -699,7 +714,7 @@ body {
     transform var(--motion-normal) var(--motion-ease);
 }
 
-.panel:hover {
+:root:not([data-scrolling="true"]) .panel[data-hover-ready="true"]:hover {
   border-color: hsl(var(--border) / 0.9);
   box-shadow: 0 14px 38px hsl(0 0% 0% / 0.24);
 }
@@ -3350,7 +3365,7 @@ body {
     background-color var(--motion-normal) var(--motion-ease);
 }
 
-.proxy-inline-toggle:hover:not(:has([role="switch"]:is(:disabled, [data-disabled], [aria-disabled="true"]))) {
+:root:not([data-scrolling="true"]) .proxy-inline-toggle[data-hover-ready="true"]:hover:not(:has([role="switch"]:is(:disabled, [data-disabled], [aria-disabled="true"]))) {
   border-color: hsl(var(--primary) / 0.32);
   background: hsl(var(--accent) / 0.45);
 }
@@ -4280,7 +4295,7 @@ body {
   line-height: 1;
 }
 
-.proxy-iq-ratio-item:hover {
+:root:not([data-scrolling="true"]) .proxy-iq-ratio-item[data-hover-ready="true"]:hover {
   border-color: hsl(var(--brand-accent) / 0.42);
   background: hsl(var(--accent));
   color: hsl(var(--foreground));
@@ -4860,7 +4875,7 @@ body {
   cursor: pointer;
 }
 
-.json-viewer button:hover {
+:root:not([data-scrolling="true"]) .json-viewer button[data-hover-ready="true"]:hover {
   color: hsl(var(--brand-accent));
 }
 

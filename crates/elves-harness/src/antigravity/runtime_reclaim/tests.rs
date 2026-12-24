@@ -420,10 +420,18 @@ async fn sidebar_external_writer(
         .clone()
 }
 
-#[tokio::test]
-async fn reclaim_closing_window_never_reports_external_occupancy_and_detects_real_external_after_exit()
- {
-    let (_dir, service, _auth, initial_rt) = audit_fixture(QUIET_FIXTURE, false, false).await;
+async fn setup_detached_reclaim_gemini(
+    create_presence: bool,
+    create_convs: bool,
+) -> (
+    tempfile::TempDir,
+    Arc<Antigravity>,
+    tempfile::TempDir,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+) {
+    let (dir, service, _auth, initial_rt) = audit_fixture(QUIET_FIXTURE, false, false).await;
     initial_rt.client.close().await;
     service.runtimes.lock().await.clear();
 
@@ -431,9 +439,28 @@ async fn reclaim_closing_window_never_reports_external_occupancy_and_detects_rea
     let gemini_root = gemini_dir.path().join(".gemini");
     let presence_dir = gemini_root.join("antigravity-cli").join("presence");
     let convs_dir = gemini_root.join("antigravity-cli").join("conversations");
-    std::fs::create_dir_all(&presence_dir).unwrap();
-    std::fs::create_dir_all(&convs_dir).unwrap();
+    if create_presence {
+        std::fs::create_dir_all(&presence_dir).unwrap();
+    }
+    if create_convs {
+        std::fs::create_dir_all(&convs_dir).unwrap();
+    }
     *service.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
+    (
+        dir,
+        service,
+        gemini_dir,
+        gemini_root,
+        presence_dir,
+        convs_dir,
+    )
+}
+
+#[tokio::test]
+async fn reclaim_closing_window_never_reports_external_occupancy_and_detects_real_external_after_exit()
+ {
+    let (_dir, service, _gemini_dir, gemini_root, presence_dir, _convs_dir) =
+        setup_detached_reclaim_gemini(true, true).await;
 
     let native_id = "reclaim-window-native";
     let lock_path = presence_dir.join(format!("{native_id}.lock"));
@@ -525,15 +552,8 @@ async fn reclaim_closing_window_never_reports_external_occupancy_and_detects_rea
 
 #[tokio::test]
 async fn owned_session_lease_exempts_self_blocks_others_and_invalidates_read_cache() {
-    let (_dir, service, _auth, initial_rt) = audit_fixture(QUIET_FIXTURE, false, false).await;
-    initial_rt.client.close().await;
-    service.runtimes.lock().await.clear();
-
-    let gemini_dir = tempfile::tempdir().unwrap();
-    let gemini_root = gemini_dir.path().join(".gemini");
-    let presence_dir = gemini_root.join("antigravity-cli").join("presence");
-    std::fs::create_dir_all(&presence_dir).unwrap();
-    *service.test_gemini_root.lock().unwrap() = Some(gemini_root);
+    let (_dir, service, _gemini_dir, _gemini_root, presence_dir, _convs_dir) =
+        setup_detached_reclaim_gemini(true, false).await;
 
     let native_id = "sync-lease-native";
     let lock_path = presence_dir.join(format!("{native_id}.lock"));
@@ -797,15 +817,8 @@ async fn sidebar_wsl_occupancy_cache_serves_fresh_entry_and_invalidates_on_epoch
 
 #[tokio::test]
 async fn cancelling_close_future_keeps_closing_lease_until_child_exits() {
-    let (_dir, service, _auth, initial_rt) = audit_fixture(QUIET_FIXTURE, false, false).await;
-    initial_rt.client.close().await;
-    service.runtimes.lock().await.clear();
-
-    let gemini_dir = tempfile::tempdir().unwrap();
-    let gemini_root = gemini_dir.path().join(".gemini");
-    let convs_dir = gemini_root.join("antigravity-cli").join("conversations");
-    std::fs::create_dir_all(&convs_dir).unwrap();
-    *service.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
+    let (_dir, service, _gemini_dir, gemini_root, _presence_dir, _convs_dir) =
+        setup_detached_reclaim_gemini(false, true).await;
 
     let native_id = "cancel-close-native";
     let (thread_id, _conv, inst_id) = insert_local_test_conversation(&service, native_id).await;

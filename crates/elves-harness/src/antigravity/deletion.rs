@@ -93,10 +93,7 @@ impl Antigravity {
     ) -> anyhow::Result<Value> {
         crate::instances::validate_instance_env_config(config)?;
         if config.is_local() {
-            #[cfg(test)]
             let test_override = self.test_gemini_root.lock().ok().and_then(|g| g.clone());
-            #[cfg(not(test))]
-            let test_override: Option<PathBuf> = None;
             let root = match test_override {
                 Some(path) => path,
                 None => directories::BaseDirs::new()

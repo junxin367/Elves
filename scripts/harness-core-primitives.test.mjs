@@ -5573,10 +5573,27 @@ test("[LP-0760] recovery-store.js clear/owned/removeIfStaleOrCorrupt 过期、�
   await warmRetryCache.activate("scope-warm-retry");
   assert.equal(warmRetryStores.meta.get("owner"), "scope-warm-retry", "warmOpen 失败后正式 activate 必须仍能重新打开并激活");
 
-  const appBootSrc = await readFile(new URL("../assets/harness/app.js", import.meta.url), "utf8");
-  assert.match(
-    appBootSrc,
-    /readCache\s*=\s*recoveryMod\.createReadCache\(\);[\s\S]{0,160}void readCache\?\.warmOpen\?\.\(\);/,
+  const { bootWorkspaceWithDeps } = await import("../assets/harness/app.js");
+  const bootOrder = [];
+  const fakeCache = { warmOpen: () => (bootOrder.push("warmOpen"), Promise.resolve(true)) };
+  const fakeRoot = {};
+  const returnedCache = await bootWorkspaceWithDeps({
+    root: fakeRoot,
+    currentReadCache: null,
+    loadRecovery: async () => ({ createReadCache: () => (bootOrder.push("createReadCache"), fakeCache) }),
+    loadIslands: async () => ({
+      createProseMirrorPromptEditor: () => ({}),
+      mountWorkspaceRoot: () => bootOrder.push("mountWorkspaceRoot"),
+    }),
+    makeHostDeps: () => ({}),
+    onError: (_root, error) => {
+      throw error;
+    },
+  });
+  assert.equal(returnedCache, fakeCache);
+  assert.deepEqual(
+    bootOrder,
+    ["createReadCache", "warmOpen", "mountWorkspaceRoot"],
     "app.js 在 bootWorkspace 创建 readCache 后必须立即调用 warmOpen() 预打开 IndexedDB",
   );
 

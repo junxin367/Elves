@@ -992,7 +992,6 @@ impl Conversation {
                     obj.insert("items".into(), Value::Array(seg_items));
                     obj.insert("turnStartedAtMs".into(), seg_started_at.clone());
                     obj.insert("startedAtMs".into(), seg_started_at);
-                    obj.insert("_pendingPrompts".into(), json!(0));
                 }
                 cloned
             } else {
@@ -1019,13 +1018,12 @@ impl Conversation {
                     "completedAt": completed_at.clone(),
                     "turnCompletedAtMs": completed_at,
                     "items": seg_items,
-                    "_pendingPrompts": 0,
                 })
             };
-            if let Some(obj) = seg.as_object_mut() {
-                // 清理旧的硬编码 editable: false，展示层按最新滑窗动态投影。
-                obj.remove("_pendingUserItem");
-            }
+            let mut tm = TurnMut::new(&mut seg);
+            tm.set_pending_prompts(0);
+            // 清理旧的硬编码 editable: false，展示层按最新滑窗动态投影。
+            tm.clear_pending_user_item();
             result.push(seg);
         }
         Some(result)

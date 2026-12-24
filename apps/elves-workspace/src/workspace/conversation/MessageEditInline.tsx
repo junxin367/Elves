@@ -102,6 +102,78 @@ function resizeMessageEditorTextarea(input: HTMLTextAreaElement | null, { follow
  *   Codex/Claude 等不回退文件的引擎默认隐藏该节点，保持原有简洁布局。（LP-0627、LP-0629 按 6072e9be6 恢复）
  * - 用户要求（conversation.css:1638,1645）：行内编辑框引用胶囊栏单行横向滚动、桌面 max-w 220px / 手机 max-w 140px，胶囊与清空按钮 flex-none 不压缩。
  */
+async function copyOnboardingCommandText(
+  command: string,
+  onCopyOnboardingCommand?: (cmd: string) => boolean | void | Promise<boolean | void>,
+): Promise<boolean> {
+  if (!command) return true;
+  if (onCopyOnboardingCommand) {
+    return Boolean(await onCopyOnboardingCommand(command));
+  }
+  if (typeof navigator !== "undefined" && typeof navigator.clipboard?.writeText === "function") {
+    return navigator.clipboard.writeText(command).then(
+      () => true,
+      () => false,
+    );
+  }
+  return false;
+}
+
+function useMessageEditEffects({
+  itemId,
+  text,
+  onboarding,
+  extractedRef,
+  lastEditItemIdRef,
+  textareaRef,
+  nextFollowEndRef,
+  setText,
+  setQuotes,
+  setInlineQuotes,
+  setLocalValidationError,
+  setLocalRevealCommand,
+}: {
+  readonly itemId: string;
+  readonly text: string;
+  readonly onboarding: MessageEditInlineProps["onboarding"];
+  readonly extractedRef: { readonly current: ReturnType<typeof extractEditableQuotesFromMessage> };
+  readonly lastEditItemIdRef: { current: string };
+  readonly textareaRef: { readonly current: HTMLTextAreaElement | null };
+  readonly nextFollowEndRef: { current: boolean };
+  readonly setText: (next: string) => void;
+  readonly setQuotes: (next: readonly TopQuoteCard[]) => void;
+  readonly setInlineQuotes: (next: readonly InlineQuoteChip[]) => void;
+  readonly setLocalValidationError: (next: string) => void;
+  readonly setLocalRevealCommand: (next: boolean) => void;
+}) {
+  // 按 6072e9be6 恢复（LP-0001）：仅在切换编辑目标 item.id 时重置草稿，避免父组件重渲染挂载引导区或回执更新时清空用户输入。
+  useEffect(() => {
+    if (lastEditItemIdRef.current === itemId) return;
+    lastEditItemIdRef.current = itemId;
+    const latest = extractedRef.current;
+    setText(latest.promptText);
+    setQuotes(latest.topQuotes);
+    setInlineQuotes(latest.inlineQuotes);
+    setLocalValidationError("");
+  }, [extractedRef, itemId, lastEditItemIdRef, setInlineQuotes, setLocalValidationError, setQuotes, setText]);
+
+  useEffect(() => {
+    setLocalRevealCommand(false);
+  }, [onboarding, setLocalRevealCommand]);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.focus({ preventScroll: true });
+    el.setSelectionRange(el.value.length, el.value.length);
+  }, [itemId, textareaRef]);
+
+  useLayoutEffect(() => {
+    resizeMessageEditorTextarea(textareaRef.current, { followEnd: nextFollowEndRef.current });
+    nextFollowEndRef.current = false;
+  }, [itemId, nextFollowEndRef, text, textareaRef]);
+}
+
 export function MessageEditInline({
   item,
   backend,
@@ -152,32 +224,20 @@ export function MessageEditInline({
   const statusId = `message-editor-status-${idSeed}`;
   const hintId = `message-editor-hint-${idSeed}`;
 
-  // 按 6072e9be6 恢复（LP-0001）：仅在切换编辑目标 item.id 时重置草稿，避免父组件重渲染挂载引导区或回执更新时清空用户输入。
-  useEffect(() => {
-    if (lastEditItemIdRef.current === item.id) return;
-    lastEditItemIdRef.current = item.id;
-    const latest = extractedRef.current;
-    setText(latest.promptText);
-    setQuotes(latest.topQuotes);
-    setInlineQuotes(latest.inlineQuotes);
-    setLocalValidationError("");
-  }, [item.id]);
-
-  useEffect(() => {
-    setLocalRevealCommand(false);
-  }, [onboarding]);
-
-  useEffect(() => {
-    const el = textareaRef.current;
-    if (!el) return;
-    el.focus({ preventScroll: true });
-    el.setSelectionRange(el.value.length, el.value.length);
-  }, [item.id]);
-
-  useLayoutEffect(() => {
-    resizeMessageEditorTextarea(textareaRef.current, { followEnd: nextFollowEndRef.current });
-    nextFollowEndRef.current = false;
-  }, [text, item.id]);
+  useMessageEditEffects({
+    itemId: item.id,
+    text,
+    onboarding,
+    extractedRef,
+    lastEditItemIdRef,
+    textareaRef,
+    nextFollowEndRef,
+    setText,
+    setQuotes,
+    setInlineQuotes,
+    setLocalValidationError,
+    setLocalRevealCommand,
+  });
 
   const originalQuotedRefs = useMemo(
     () =>
@@ -307,16 +367,7 @@ export function MessageEditInline({
   const handleCopyOnboardingCommand = async () => {
     const command = String(onboarding?.command ?? "").trim();
     if (!command) return;
-    let copied = false;
-    if (onCopyOnboardingCommand) {
-      copied = Boolean(await onCopyOnboardingCommand(command));
-    } else if (typeof navigator !== "undefined" && typeof navigator.clipboard?.writeText === "function") {
-      copied = await navigator.clipboard.writeText(command).then(
-        () => true,
-        () => false,
-      );
-    }
-    if (!copied) {
+    if (!(await copyOnboardingCommandText(command, onCopyOnboardingCommand))) {
       setLocalRevealCommand(true);
     }
   };

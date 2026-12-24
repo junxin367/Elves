@@ -380,6 +380,52 @@ function useImageLightboxKeyboardNav(
   }, [canNext, canPrev, onNext, onPrev, open, safeSrc]);
 }
 
+function useLightboxInitialFocus({
+  openSessionActive,
+  hasPresented,
+  initialFocusDoneRef,
+  dialogRef,
+  closeBtnRef,
+}: {
+  readonly openSessionActive: boolean;
+  readonly hasPresented: boolean;
+  readonly initialFocusDoneRef: { current: boolean };
+  readonly dialogRef: { readonly current: HTMLDialogElement | null };
+  readonly closeBtnRef: { readonly current: HTMLButtonElement | null };
+}) {
+  // 按 v0.1.3 基线还原（UIP-0295 / UIP-0450 / media-state.js:109-122,138）：
+  // 仅在首次打开退出 loading（React 已从 <dialog> 移除 visibility:hidden 的 .media-preview-loading）后聚焦关闭按钮一次，
+  // 避免左右切图时把焦点从切换按钮抢回关闭按钮（桌面与手机共用）。
+  useEffect(() => {
+    if (!openSessionActive || !hasPresented || initialFocusDoneRef.current) return;
+    const dialog = dialogRef.current;
+    const closeBtn = closeBtnRef.current;
+    if (!dialog || !closeBtn) return;
+    initialFocusDoneRef.current = true;
+    const focusedDialog = document.activeElement?.closest("dialog");
+    if (!focusedDialog || focusedDialog === dialog) {
+      closeBtn.focus({ preventScroll: true });
+    }
+  }, [closeBtnRef, dialogRef, hasPresented, initialFocusDoneRef, openSessionActive]);
+}
+
+function ImageLightboxLoadingIndicator({ isSwitchLoading }: { readonly isSwitchLoading: boolean }) {
+  return (
+    <div className={cn("media-preview-loading-indicator", isSwitchLoading && "z-[4]")} data-image-preview-loading="true">
+      <span
+        role="status"
+        className={cn(
+          "media-preview-loading-label flex items-center gap-2.5 text-[0.92857rem] text-white",
+          isSwitchLoading && "rounded-full border border-white/15 bg-black/60 px-4 py-2 shadow-[0_8px_24px_rgba(0,0,0,0.4)] backdrop-blur-[6px]",
+        )}
+      >
+        <Spinner size={18} className="text-white" />
+        <span>正在加载图片…</span>
+      </span>
+    </div>
+  );
+}
+
 export function SharedImageLightbox({
   open,
   onOpenChange,
@@ -578,20 +624,7 @@ export function SharedImageLightbox({
 
   useImageLightboxKeyboardNav(open, safeSrc, canPrev, canNext, onPrev, onNext);
 
-  // 按 v0.1.3 基线还原（UIP-0295 / UIP-0450 / media-state.js:109-122,138）：
-  // 仅在首次打开退出 loading（React 已从 <dialog> 移除 visibility:hidden 的 .media-preview-loading）后聚焦关闭按钮一次，
-  // 避免左右切图时把焦点从切换按钮抢回关闭按钮（桌面与手机共用）。
-  useEffect(() => {
-    if (!openSessionActive || !hasPresented || initialFocusDoneRef.current) return;
-    const dialog = dialogRef.current;
-    const closeBtn = closeBtnRef.current;
-    if (!dialog || !closeBtn) return;
-    initialFocusDoneRef.current = true;
-    const focusedDialog = document.activeElement?.closest("dialog");
-    if (!focusedDialog || focusedDialog === dialog) {
-      closeBtn.focus({ preventScroll: true });
-    }
-  }, [hasPresented, openSessionActive]);
+  useLightboxInitialFocus({ openSessionActive, hasPresented, initialFocusDoneRef, dialogRef, closeBtnRef });
 
   const handleImageLoad = useCallback(
     (imgSrc: string, img: HTMLImageElement) => {
@@ -676,20 +709,7 @@ export function SharedImageLightbox({
 
       {/* 用户要求图片预览加载态不再渲染「取消」按钮（已有点击遮罩/Esc 关闭能力）；150ms 后淡入居中白色星轨。
        * 切图加载期间上一张画面仍保持可见，因此改用 z-[4] 深色毛玻璃胶囊保证在浅色截图上同样清晰可读。 */}
-      {isLoading && showLoadingIndicator ? (
-        <div className={cn("media-preview-loading-indicator", isSwitchLoading && "z-[4]")} data-image-preview-loading="true">
-          <span
-            role="status"
-            className={cn(
-              "media-preview-loading-label flex items-center gap-2.5 text-[0.92857rem] text-white",
-              isSwitchLoading && "rounded-full border border-white/15 bg-black/60 px-4 py-2 shadow-[0_8px_24px_rgba(0,0,0,0.4)] backdrop-blur-[6px]",
-            )}
-          >
-            <Spinner size={18} className="text-white" />
-            <span>正在加载图片…</span>
-          </span>
-        </div>
-      ) : null}
+      {isLoading && showLoadingIndicator ? <ImageLightboxLoadingIndicator isSwitchLoading={isSwitchLoading} /> : null}
 
       {imageContextMenu.contextMenuNode}
     </dialog>,

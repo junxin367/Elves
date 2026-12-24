@@ -26,6 +26,7 @@ const deferredResourcePaths = new Set([
   "/vendor/mermaid.esm.js",
   "/vendor/prosemirror.esm.js",
   "/features/composer/prosemirror-prompt.js",
+  "/features/composer/atom-icon-paths.js",
   "/features/composer/file-mentions.js",
   "/features/quotes/model.js",
   "/file-reference.js",

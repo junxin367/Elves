@@ -14,9 +14,7 @@ import { readFileSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import test, { after, before, describe } from "node:test";
-import tailwindcss from "@tailwindcss/vite";
-import react from "@vitejs/plugin-react";
-import { build } from "vite";
+import { buildVirtualWorkspaceFixtureRoutes } from "./fixtures/logic-parity-test-helpers.mjs";
 import { CdpClient, waitForPageCondition } from "./harness-browser-cdp.mjs";
 import { findHeadlessBrowserExecutable, launchHeadlessBrowserProcess } from "./harness-browser-launcher.mjs";
 import { DEFAULT_HARNESS_MIME_TYPES, serveHarnessStaticAsset } from "./harness-browser-static-server.mjs";
@@ -42,6 +40,8 @@ import { createApprovalController } from "@/workspace/runtime/approvalController
 import { ConversationPane } from "@/workspace/conversation/ConversationPane";
 import { resolveDockStageActionGuards } from "@/workspace/conversation/ConversationDockStage";
 import * as ConvPaneMod from "@/workspace/conversation/ConversationPane";
+import { enhanceMessageInlineQuotes, reconcileHtmlBlockPreservingMedia } from "@/engines/markdown/MarkdownView";
+import { enhanceInlineQuoteElements } from "@/workspace/conversation/StaticUserQuotesBar";
 import { ActivityGroup } from "@/workspace/conversation/ActivityGroup";
 import { ApprovalDock } from "@/workspace/conversation/ApprovalDock";
 import { ComposerChipsBar } from "@/workspace/conversation/ComposerChipsBar";
@@ -2382,6 +2382,8 @@ function SceneLpkConvToolP101() {
       stopGeneration: async () => {},
       pollPendingReceipt: async () => {},
       abandonPendingReceipt: async () => {},
+      subscribeSubmittedDraftClear: () => () => {},
+      tryReleaseSendSync: () => false,
     }),
     [],
   );
@@ -3481,6 +3483,7 @@ function SceneAbaCrossWidthRace() {
   return (
     <div
       id="aba-grid-host"
+      data-thread-id={threadId}
       style={{
         display: "grid",
         gridTemplateColumns: \`minmax(320px, 1fr) \${readerTrack}\`,
@@ -3606,6 +3609,9 @@ function ConversationDomFixtureApp() {
     (window as any).__convDom = {
       setScene,
       getRuntimeErrors: () => [...runtimeErrorsRef.current],
+      enhanceMessageInlineQuotes,
+      reconcileHtmlBlockPreservingMedia,
+      enhanceInlineQuoteElements,
       splitQuestionOptionDisplay,
       hashSubagentVariant,
       SUBAGENT_VARIANT_COLORS,
@@ -3646,72 +3652,18 @@ if (stage) {
 `;
 
 async function buildConversationFixtureRoutes() {
-  const result = await build({
-    root: WORKSPACE_ROOT,
-    configFile: false,
-    logLevel: "error",
-    plugins: [
-      {
-        name: "virtual-conversation-pane-dom-entry",
-        resolveId(id) {
-          if (id === VIRTUAL_ENTRY_ID) return VIRTUAL_ENTRY_ID;
-          return null;
-        },
-        load(id) {
-          if (id === VIRTUAL_ENTRY_ID) return VIRTUAL_ENTRY_CODE;
-          return null;
-        },
-      },
-      react(),
-      tailwindcss(),
-    ],
-    resolve: {
-      alias: [
-        { find: "@", replacement: path.join(WORKSPACE_ROOT, "src") },
-        { find: /^@elves\/ui\/styles\/(.*)$/, replacement: `${path.join(UI_SRC_ROOT, "styles")}/$1` },
-        { find: /^@elves\/ui\/lib\/(.*)$/, replacement: `${path.join(UI_SRC_ROOT, "lib")}/$1` },
-        { find: "@elves/ui", replacement: path.join(UI_SRC_ROOT, "index.ts") },
-      ],
-    },
-    define: { "process.env.NODE_ENV": JSON.stringify("development") },
-    build: {
-      write: false,
-      minify: false,
-      cssCodeSplit: false,
-      rolldownOptions: {
-        input: VIRTUAL_ENTRY_ID,
-        output: {
-          format: "es",
-          entryFileNames: "conv-fixture.js",
-          assetFileNames: assetInfo => (assetInfo.names?.some(name => name.endsWith(".css")) ? "conv-fixture.css" : "assets/[name]-[hash][extname]"),
-        },
-      },
-    },
+  return buildVirtualWorkspaceFixtureRoutes({
+    repoRoot: REPO_ROOT,
+    pluginName: "virtual-conversation-pane-dom-entry",
+    virtualEntryId: VIRTUAL_ENTRY_ID,
+    virtualEntryCode: VIRTUAL_ENTRY_CODE,
+    entryFileName: "conv-fixture.js",
+    cssFileName: "conv-fixture.css",
+    htmlRoute: "/__conversation-pane-dom-fixture.html",
+    includeStyleCss: true,
+    bodyStyle: "margin:0;background:var(--bg,#111);color:var(--fg,#eee);",
+    stageId: "stage",
   });
-
-  const outputs = Array.isArray(result) ? result.flatMap(item => item.output) : result.output;
-  const routes = Object.create(null);
-  let hasCss = false;
-  for (const file of outputs) {
-    if (file.fileName === "conv-fixture.css") hasCss = true;
-    const contentType = DEFAULT_HARNESS_MIME_TYPES[path.extname(file.fileName)] ?? "application/octet-stream";
-    routes[`/${file.fileName}`] = { contentType, body: file.type === "chunk" ? file.code : file.source };
-  }
-  const html = `<!doctype html>
-<html lang="zh-CN">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <link rel="stylesheet" href="/style.css">
-  ${hasCss ? '<link rel="stylesheet" href="/conv-fixture.css">' : ""}
-</head>
-<body style="margin:0;background:var(--bg,#111);color:var(--fg,#eee);">
-  <div id="stage"></div>
-  <script type="module" src="/conv-fixture.js"></script>
-</body>
-</html>`;
-  routes["/__conversation-pane-dom-fixture.html"] = { contentType: "text/html; charset=utf-8", body: html };
-  return routes;
 }
 
 async function startFixtureServer(routes) {
@@ -5043,10 +4995,19 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
           items: [userOrigin, doneReasoning, doneOldReply, steerBubble(false)],
         });
         assert.equal(phase3.steerStyle?.pendingSteering, "", "晋升后清除 data-pending-steering");
+        // 阶段 2 & 3：波次 0 封口（折叠 -38.39px + 操作栏 +28px）且 --messages-shrink-buffer 暂托 scrollTop，
+        // 原地晋升真正的零跳动不变量是：steerBubble 自身高度与下方 pending-thinking 高度完全同构（0px 变化）且间距不变、紧邻 m1 无跳插。
+        const steerH2 = phase2.steerStyle.bottom - phase2.steerStyle.top;
+        const steerH3 = phase3.steerStyle.bottom - phase3.steerStyle.top;
+        const tailH2 = phase2.tailThinkRect.bottom - phase2.tailThinkRect.top;
+        const tailH3 = phase3.tailThinkRect.bottom - phase3.tailThinkRect.top;
+        assert.ok(Math.abs(steerH3 - steerH2) <= 1, `原地晋升引导气泡高度应保持不变：before=${steerH2}, after=${steerH3}`);
+        assert.ok(Math.abs(tailH3 - tailH2) <= 1, `原地晋升底部 pending-thinking 高度应完全同构（无摘要头突弹）：before=${tailH2}, after=${tailH3}`);
         assert.ok(
-          Math.abs(phase3.steerStyle.top - phase2.steerStyle.top) <= 4,
-          `原地晋升纵向位移应 <= 4px：before=${phase2.steerStyle.top}, after=${phase3.steerStyle.top}`,
+          Math.abs(phase3.tailThinkRect.top - phase3.steerStyle.bottom - (phase2.tailThinkRect.top - phase2.steerStyle.bottom)) <= 4,
+          `原地晋升气泡与 pending-thinking 相对间距位移应 <= 4px`,
         );
+        assert.ok(phase3.oldReplyRect && phase3.oldReplyRect.bottom <= phase3.steerStyle.top + 4, "晋升后前序回复仍须紧邻引导气泡上方无跳插");
         assert.ok(phase3.tailThinkRect && phase3.tailThinkRect.top >= phase3.steerStyle.bottom - 4, "晋升后同一 pending-thinking 节点继续在气泡下方平滑承接");
 
         // 阶段 3b：压缩或审批激活时隐藏底部承接节点
@@ -6405,7 +6366,7 @@ describe("LPK-root-pane-02: 逻辑对齐行为测试", () => {
       assert.match(rootSrc, /onReturnToConversation:/, "WorkspaceRootApp 须向 WorkspaceReader 透传 onReturnToConversation");
       assert.match(
         rootSrc,
-        /onOpenExternalHtml:\s*\(path,\s*previewUrl\)\s*=>[\s\S]{0,220}localFileMenu\.openBrowser\(path\)/,
+        /onOpenExternalHtml:\s*\(path,\s*previewUrl(?:,\s*source)?\)\s*=>[\s\S]{0,1200}localFileMenu\.openBrowser\(path\)/,
         "WorkspaceRootApp.onOpenExternalHtml 在 previewUrl 为空时必须回落 localFileMenu.openBrowser(path)",
       );
     } finally {
@@ -8330,10 +8291,18 @@ describe("ABA-cross-width-stream-race: 流式跨列宽切回贴底/离底与划�
         window.__abaRace.pushStream(2);
         await new Promise(r => setTimeout(r, 80));
         window.__abaRace.switchTo("A");
-        const firstW = await new Promise(resolve => requestAnimationFrame(() => {
-          const el = document.querySelector("#aba-main-col [data-role=virtual-transcript-list]")?.parentElement;
-          resolve(el ? el.clientWidth : -1);
-        }));
+        const firstW = await new Promise(resolve => {
+          const check = () => {
+            const host = document.querySelector("#aba-grid-host");
+            if (host?.dataset.threadId !== "A") {
+              requestAnimationFrame(check);
+              return;
+            }
+            const el = document.querySelector("#aba-main-col [data-role=virtual-transcript-list]")?.parentElement;
+            resolve(el ? el.clientWidth : -1);
+          };
+          requestAnimationFrame(check);
+        });
         await new Promise(r => setTimeout(r, 220));
         const el = document.querySelector("#aba-main-col [data-role=virtual-transcript-list]")?.parentElement;
         const dist = el ? Math.max(0, el.scrollHeight - el.clientHeight - el.scrollTop) : -1;
@@ -8538,5 +8507,67 @@ describe("ABA-cross-width-stream-race: 流式跨列宽切回贴底/离底与划�
     assert.equal(c2.after.autoFollow, true, `C2: 切回 LIVE_TAIL 后 autoFollow 必须恢复 true: ${JSON.stringify(c2)}`);
     assert.equal(c2.after.jumpBtnAfter, false, `C2: 切回 LIVE_TAIL 贴底后悬浮回底按钮必须收起: ${JSON.stringify(c2)}`);
     assert.deepEqual(await session.cdp.eval(`window.__convDom.getRuntimeErrors()`), [], "C1/C2 交叉验证全程零运行时异常");
+  });
+
+  test("2026-12-23 迁入真实 Chromium：单源 1.6 芯片图标与流式块内媒体原位对账（零 jsdom 依赖）", async () => {
+    const res = await session.cdp.eval(`(() => {
+      const bubble = document.createElement("div");
+      bubble.innerHTML =
+        '<p><span class="inline-quote message-inline-quote" data-inline-quote-index="0"><span class="inline-quote-label">引文</span></span>' +
+        '<span class="inline-quote message-inline-quote" data-inline-quote-index="1"><span class="inline-quote-label is-mono">fn()</span></span></p>';
+      const quotes = [
+        { id: "q-msg", kind: "message", role: "assistant", text: "引文", sourceMessageId: "m-1" },
+        { id: "q-code", kind: "code", role: "assistant", text: "fn()", sourceMessageId: "m-2", language: "rs" },
+      ];
+      window.__convDom.enhanceMessageInlineQuotes(bubble, quotes);
+      window.__convDom.enhanceInlineQuoteElements(bubble, quotes);
+      const icons = [...bubble.querySelectorAll(".inline-quote-icon")];
+
+      const target = document.createElement("div");
+      target.innerHTML =
+        '<ol><li><a class="message-image-link" href="/api/images/img1">' +
+        '<img class="message-image" data-remote-media="/api/images/img1" alt="截图"></a> 说明前段</li>' +
+        '<li><button class="message-video-preview" type="button"><span class="message-video-cover">' +
+        '<img class="message-video-poster" data-remote-media="/api/videos/v1/poster" alt=""></span>' +
+        '<span class="message-video-name">demo.mp4</span></button> 视频</li></ol>';
+      const origLink = target.querySelector("a.message-image-link");
+      const origImg = target.querySelector("img.message-image");
+      const origVideoBtn = target.querySelector("button.message-video-preview");
+      origLink.setAttribute("aria-label", "预览图片：截图");
+
+      const source = document.createElement("div");
+      source.innerHTML =
+        '<ol><li><a class="message-image-link" href="/api/images/img1">' +
+        '<img class="message-image" data-remote-media="/api/images/img1" alt="截图"></a> 说明前段，继续流式追加新文本</li>' +
+        '<li><button class="message-video-preview" type="button"><span class="message-video-cover">' +
+        '<img class="message-video-poster" data-remote-media="/api/videos/v1/poster" alt=""></span>' +
+        '<span class="message-video-name">demo.mp4</span></button> 视频流式说明</li>' +
+        '<li>新增第三项纯文本</li></ol>';
+      window.__convDom.reconcileHtmlBlockPreservingMedia(target, source, 0);
+      return {
+        iconCount: icons.length,
+        firstTag: icons[0]?.tagName,
+        firstSpec: icons[0]?.dataset?.chipIconSpec,
+        firstStroke: icons[0]?.querySelector("svg")?.getAttribute("stroke-width"),
+        firstHtml: icons[0]?.innerHTML || "",
+        secondHtml: icons[1]?.innerHTML || "",
+        sameLink: target.querySelector("a.message-image-link") === origLink,
+        sameImg: target.querySelector("img.message-image") === origImg,
+        sameVideoBtn: target.querySelector("button.message-video-preview") === origVideoBtn,
+        ariaLabel: origLink.getAttribute("aria-label"),
+        text: target.textContent || "",
+      };
+    })()`);
+    assert.equal(res.iconCount, 2, "每个行内短引用仅应存在单个 .inline-quote-icon 包装节点");
+    assert.equal(res.firstTag, "SPAN");
+    assert.equal(res.firstSpec, "1.6");
+    assert.equal(res.firstStroke, "1.6");
+    assert.match(res.firstHtml, /M5 5h14a2 2 0 0 1 2 2v8/, "普通引用必须渲染 OPT-011 方案 F 对话气泡双引号图标");
+    assert.match(res.secondHtml, /m8 7-5 5 5 5m8-10 5 5-5 5m-3-12-2 14/, "代码引用必须渲染带斜杠 </> 图标");
+    assert.equal(res.sameLink, true, "流式追加同块文本时必须原位保留原图片链接节点实例");
+    assert.equal(res.sameImg, true, "流式追加同块文本时必须原位保留原 <img> 节点实例，禁止销毁重载");
+    assert.equal(res.ariaLabel, "预览图片：截图", "已绑定的媒体无障碍属性不得被流式重绘洗掉");
+    assert.equal(res.sameVideoBtn, true, "流式追加同块文本时必须原位保留视频封面按钮实例");
+    assert.match(res.text, /继续流式追加新文本[\s\S]*视频流式说明[\s\S]*新增第三项纯文本/, "周边新增流式文本与新列表项必须同步更新");
   });
 });

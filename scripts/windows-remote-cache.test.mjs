@@ -9,6 +9,7 @@ import { withHarnessMocks } from "./harness-esm-loader.mjs";
 
 const WEB_ROOT = resolve(import.meta.dirname, "../apps/elves/web");
 const withWebScript = (relPath, globals, fn) => withWebScriptAtRoot(WEB_ROOT, relPath, globals, fn);
+const withPwaLoader = (android, globals, fn) => withHarnessMocks({ "platform.js": { isAndroidContainer: () => android } }, fn, { globals });
 
 async function withStartupPage(fn) {
   const calls = [];
@@ -126,8 +127,35 @@ test("Windows 普通 HTTP 使用原生资源缓存，并在前台请求结束后
       },
     },
   };
-  await withHarnessMocks(
-    { "platform.js": { isAndroidContainer: () => false } },
+  await withPwaLoader(
+    false,
+    {
+      __ELVES_NATIVE_RESOURCES__: { version: 1 },
+      window: host,
+      document,
+      navigator: { onLine: true },
+      isSecureContext: false,
+      location: { protocol: "http:", origin: "http://127.0.0.1:49123", hostname: "127.0.0.1" },
+      Date: class extends Date {
+        static now() {
+          return now;
+        }
+      },
+      CustomEvent: class {
+        constructor(type, options) {
+          this.type = type;
+          this.detail = options?.detail;
+        }
+      },
+      setTimeout: (callback, delay) => {
+        const timer = { callback, delay };
+        timers.push(timer);
+        return timer;
+      },
+      clearTimeout: timer => {
+        if (timer) timer.canceled = true;
+      },
+    },
     async loader => {
       const pwa = await loader.importModule("pwa.js");
       assert.equal(pwa.getPwaCacheState().status, "ready");
@@ -145,35 +173,6 @@ test("Windows 普通 HTTP 使用原生资源缓存，并在前台请求结束后
       assert.equal(pwa.getPwaCacheState().status, "waiting");
       assert.ok(calls.some(call => call.command === "client_cache_refresh"));
     },
-    {
-      globals: {
-        __ELVES_NATIVE_RESOURCES__: { version: 1 },
-        window: host,
-        document,
-        navigator: { onLine: true },
-        isSecureContext: false,
-        location: { protocol: "http:", origin: "http://127.0.0.1:49123", hostname: "127.0.0.1" },
-        Date: class extends Date {
-          static now() {
-            return now;
-          }
-        },
-        CustomEvent: class {
-          constructor(type, options) {
-            this.type = type;
-            this.detail = options?.detail;
-          }
-        },
-        setTimeout: (callback, delay) => {
-          const timer = { callback, delay };
-          timers.push(timer);
-          return timer;
-        },
-        clearTimeout: timer => {
-          if (timer) timer.canceled = true;
-        },
-      },
-    },
   );
 });
 
@@ -190,8 +189,48 @@ test("Elves 桌面端与子 frame 绝不注册 Service Worker，且桌面端主�
       dispatchEvent() {},
       ...(scenario.desktop ? { __TAURI__: { core: { invoke: () => Promise.resolve({}) } } } : {}),
     };
-    await withHarnessMocks(
-      { "platform.js": { isAndroidContainer: () => false } },
+    await withPwaLoader(
+      false,
+      {
+        window: host,
+        top: scenario.subframe ? {} : host,
+        document: {
+          visibilityState: "visible",
+          readyState: "complete",
+          querySelector: () => null,
+          getElementById: () => null,
+          addEventListener() {},
+        },
+        navigator: {
+          onLine: true,
+          serviceWorker: {
+            register: () => {
+              registerCalls++;
+              return Promise.resolve({});
+            },
+            getRegistrations: () =>
+              Promise.resolve([
+                {
+                  unregister: () => {
+                    unregistered++;
+                    return Promise.resolve(true);
+                  },
+                },
+              ]),
+            addEventListener() {},
+          },
+        },
+        isSecureContext: true,
+        location: { protocol: "http:", origin: "http://127.0.0.1:45223", hostname: "127.0.0.1" },
+        CustomEvent: class {
+          constructor(type, options) {
+            this.type = type;
+            this.detail = options?.detail;
+          }
+        },
+        setTimeout: () => 1,
+        clearTimeout() {},
+      },
       async loader => {
         const pwa = await loader.importModule("pwa.js");
         await pwa.retryPwaCache();
@@ -199,48 +238,6 @@ test("Elves 桌面端与子 frame 绝不注册 Service Worker，且桌面端主�
         assert.equal(registerCalls, 0, `${scenario.label}不得注册 /sw.js`);
         assert.equal(pwa.getPwaCacheState().status, "unsupported", scenario.label);
         assert.equal(unregistered, scenario.desktop ? 2 : 0, `${scenario.label}注销残留 SW 预期不符`);
-      },
-      {
-        globals: {
-          window: host,
-          top: scenario.subframe ? {} : host,
-          document: {
-            visibilityState: "visible",
-            readyState: "complete",
-            querySelector: () => null,
-            getElementById: () => null,
-            addEventListener() {},
-          },
-          navigator: {
-            onLine: true,
-            serviceWorker: {
-              register: () => {
-                registerCalls++;
-                return Promise.resolve({});
-              },
-              getRegistrations: () =>
-                Promise.resolve([
-                  {
-                    unregister: () => {
-                      unregistered++;
-                      return Promise.resolve(true);
-                    },
-                  },
-                ]),
-              addEventListener() {},
-            },
-          },
-          isSecureContext: true,
-          location: { protocol: "http:", origin: "http://127.0.0.1:45223", hostname: "127.0.0.1" },
-          CustomEvent: class {
-            constructor(type, options) {
-              this.type = type;
-              this.detail = options?.detail;
-            }
-          },
-          setTimeout: () => 1,
-          clearTimeout() {},
-        },
       },
     );
   }
@@ -272,49 +269,47 @@ test("Android 容器冷启动不会残留「正在加载远程会话…」，且
       },
     };
     const host = { addEventListener() {}, dispatchEvent() {} };
-    await withHarnessMocks(
-      { "platform.js": { isAndroidContainer: () => scenario.android } },
+    await withPwaLoader(
+      scenario.android,
+      {
+        window: host,
+        top: host,
+        document: {
+          visibilityState: "visible",
+          readyState: "complete",
+          querySelector: selector => (selector === "#app > .initial-loading" ? loading : null),
+          getElementById: () => null,
+          addEventListener() {},
+        },
+        navigator: {
+          onLine: scenario.online ?? true,
+          ...(scenario.android
+            ? {}
+            : {
+                serviceWorker: {
+                  register: () => Promise.resolve({}),
+                  getRegistrations: () => Promise.resolve([]),
+                  addEventListener() {},
+                },
+              }),
+        },
+        isSecureContext: true,
+        location: { protocol: "https:", origin: "https://elves.example", hostname: "elves.example" },
+        CustomEvent: class {
+          constructor(type, options) {
+            this.type = type;
+            this.detail = options?.detail;
+          }
+        },
+        setTimeout: () => 1,
+        clearTimeout() {},
+      },
       async loader => {
         await loader.importModule("pwa.js");
         assert.doesNotMatch(status.textContent, /正在加载远程会话/, `${scenario.label}不得显示“正在加载远程会话…”`);
         assert.equal(status.textContent, scenario.expectedText, scenario.label);
         assert.equal(retry.hidden, scenario.expectedRetryHidden, `${scenario.label}重试按钮显隐不符`);
         assert.equal(loading.dataset.auxVisible, scenario.expectedAux, `${scenario.label}辅助槽显隐标记不符`);
-      },
-      {
-        globals: {
-          window: host,
-          top: host,
-          document: {
-            visibilityState: "visible",
-            readyState: "complete",
-            querySelector: selector => (selector === "#app > .initial-loading" ? loading : null),
-            getElementById: () => null,
-            addEventListener() {},
-          },
-          navigator: {
-            onLine: scenario.online ?? true,
-            ...(scenario.android
-              ? {}
-              : {
-                  serviceWorker: {
-                    register: () => Promise.resolve({}),
-                    getRegistrations: () => Promise.resolve([]),
-                    addEventListener() {},
-                  },
-                }),
-          },
-          isSecureContext: true,
-          location: { protocol: "https:", origin: "https://elves.example", hostname: "elves.example" },
-          CustomEvent: class {
-            constructor(type, options) {
-              this.type = type;
-              this.detail = options?.detail;
-            }
-          },
-          setTimeout: () => 1,
-          clearTimeout() {},
-        },
       },
     );
   }

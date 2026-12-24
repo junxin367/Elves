@@ -193,40 +193,18 @@ impl Message {
 }
 
 impl crate::queue_edit::QueuedEditMessage for Message {
-    fn message_id(&self) -> &str {
-        &self.id
-    }
-
-    fn payload(&self) -> &Value {
-        &self.payload
-    }
-
-    fn is_compact(&self) -> bool {
-        self.compact
-    }
-
-    fn created_at(&self) -> u64 {
-        self.created_at
-    }
-
-    fn state(&self) -> &str {
-        &self.state
-    }
-
-    fn is_direct(&self) -> bool {
-        self.direct
-    }
-
-    fn apply_committed_payload(&mut self, payload: Value) {
-        self.payload = payload;
-        self.state = "queued".into();
-        self.reason.clear();
-        self.manual_paused = false;
-    }
-
-    fn render_view(&self, queue_paused: bool) -> Value {
-        self.view(queue_paused)
-    }
+    crate::impl_queued_edit_message_fields!(
+        is_direct: |s| s.direct,
+        apply_committed_payload: |s, payload| {
+            s.payload = payload;
+            s.state = "queued".into();
+            s.reason.clear();
+            s.manual_paused = false;
+        },
+        render_view: |s, queue_paused| {
+            s.view(queue_paused)
+        },
+    );
 }
 
 impl crate::queue_input::QueueMessageAccess for Message {
@@ -252,48 +230,7 @@ impl crate::queue_input::QueueEditAccess for Edit {
 impl crate::queue_edit::QueuedEditStore for RemoteQueue {
     type Message = Message;
 
-    fn is_queue_paused(&self) -> bool {
-        self.paused
-    }
-
-    fn native_paths(&self) -> bool {
-        true
-    }
-
-    fn find_message(&self, _thread_id: &str, message_id: &str) -> Option<&Self::Message> {
-        crate::queue_edit::find_queue_message(&self.messages, message_id)
-    }
-
-    fn mark_message_editing(&mut self, _thread_id: &str, message_id: &str) -> Result<(), ApiError> {
-        crate::queue_edit::mark_queue_message_editing(&mut self.messages, message_id)
-    }
-
-    fn replace_editing_message(
-        &mut self,
-        _thread_id: &str,
-        message_id: &str,
-        replacement: Self::Message,
-    ) -> Result<(), ApiError> {
-        crate::queue_edit::replace_queue_editing_message(
-            &mut self.messages,
-            message_id,
-            replacement,
-        )
-    }
-
-    fn get_edit(
-        &self,
-        edit_id: &str,
-    ) -> Option<crate::queue_edit::QueuedEditRecord<Self::Message>> {
-        crate::queue_edit::get_queue_edit_record(&self.edits, edit_id, |edit| {
-            (
-                edit.state.as_str(),
-                &edit.original,
-                &edit.result,
-                edit.fingerprint.as_deref(),
-            )
-        })
-    }
+    crate::impl_queued_edit_store_common!();
 
     fn put_edit(
         &mut self,
@@ -330,14 +267,6 @@ impl crate::queue_edit::QueuedEditStore for RemoteQueue {
     fn normalize_canceled_message(&self, _thread_id: &str, message: &mut Self::Message) {
         // 取消编辑必须保留原暂停状态；若编辑期间队列转为系统暂停，还原后的待发项（含原手动暂停项）须同步升级为系统暂停。
         crate::queue_edit::normalize_paused_canceled_message(self.paused, true, message);
-    }
-
-    fn compact_completed_edits(&mut self) {
-        crate::queue_edit::compact_edits_map(
-            &mut self.edits,
-            |edit| edit.state.as_str(),
-            |edit| edit.original.payload = Value::Null,
-        );
     }
 }
 

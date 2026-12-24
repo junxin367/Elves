@@ -639,9 +639,11 @@ test("源码合规守卫：核心对话目录满足全部规范与零违规边�
   assert.equal(toolbarMenusSource.includes("menuWidth={320}"), false, "W-17：ComposerToolbarMenus 严禁写死固定 menuWidth={320}");
   assert.match(toolbarMenusSource, /menuWidth:\s*"model"/, 'W-17：模型弹层必须采用 menuWidth: "model"（250～350px 自适应）');
   assert.match(toolbarMenusSource, /shouldShowMenuSearch\("auto"/, '模型弹层必须开启 searchMode="auto"（>=9 项锁存搜索）');
+  const modelOptionsListSource = readFileSync(path.join(convDir, "ComposerModelOptionsList.tsx"), "utf8");
+  assert.match(toolbarMenusSource, /modelsHaveBelowDescription[\s\S]*filteredModels\.some/, "模型菜单须基于当前展示列表动态判定是否存在第二行项");
   assert.match(
-    toolbarMenusSource,
-    /modelsHaveBelowDescription[\s\S]*filteredModels\.some[\s\S]*data-slot="menu-description-spacer"[\s\S]*h-\[1\.5em\]/,
+    modelOptionsListSource,
+    /modelsHaveBelowDescription\s*\?\s*[\s\S]{0,220}data-slot="menu-description-spacer"[\s\S]{0,220}h-\[1\.5em\]/,
     "模型菜单仅在当前展示列表存在第二行项时启用 1.5em 空行占位，全单行时保持垂直居中",
   );
   for (const [label, relPath] of [
@@ -687,7 +689,9 @@ test("源码合规守卫：核心对话目录满足全部规范与零违规边�
   const queueCodeOnly = queueSource.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
   assert.equal(queueCodeOnly.includes("排队消息已在其他操作中完成"), false, "队列区代码严禁残留已废弃的 queue-edit-ended 文案");
 
-  assert.match(activitySource, /computeActivityDisplayTransition/, "ActivityGroup 必须接入 420ms/320ms/180ms 纯状态机");
+  const activitySmoothSource = readFileSync(path.join(convDir, "useActivitySmoothedDisplay.ts"), "utf8");
+  assert.match(activitySource, /\buseActivitySmoothedDisplay\(/, "ActivityGroup 必须调用 useActivitySmoothedDisplay 接入平滑状态机");
+  assert.match(activitySmoothSource, /computeActivityDisplayTransition/, "useActivitySmoothedDisplay 必须接入 420ms/320ms/180ms 纯状态机");
 
   // 6. R1-A 回归核对：真实 ProseMirror 桥接模块、placeholder 移出挂载依赖、完整文档签名判重、用户引用条与幽灵交叉淡出
   assert.ok(files.includes("prosemirrorPromptBridge.ts"), "必须提供真实 prosemirrorPromptBridge.ts 封装");
@@ -729,8 +733,11 @@ test("源码合规守卫：核心对话目录满足全部规范与零违规边�
   const staticQuotesSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/StaticUserQuotesBar.tsx"), "utf8");
   assert.match(paneSource, /<StaticUserQuotesBar/, "ConversationPane 用户消息行必须渲染 StaticUserQuotesBar 静态引用条");
   assert.match(staticQuotesSrc, /data-role="message-quotes-strip"/, "StaticUserQuotesBar 必须渲染 item.quotes 静态引用条");
-  assert.match(activitySource, /fading:\s*false/, "ActivityGroup 离场幽灵首帧必须以 opacity-100（fading: false）挂载");
-  assert.match(activitySource, /fading:\s*true/, "ActivityGroup 离场幽灵须在下一 rAF 切至 opacity-0（fading: true）");
+  const appCss = loadUiStylesheet("app-workspace");
+  assert.match(activitySource, /command-group-title-unit is-exiting/, "ActivityGroup 离场单元必须通过 .command-group-title-unit.is-exiting 执行柔边扫换");
+  assert.match(activitySource, /data-exiting-from/, "ActivityGroup 离场幽灵必须标注 data-exiting-from 供动画与验收定位");
+  assert.ok(appCss.getKeyframes("command-group-wipe-out").length > 0, "motion-conversation.css 必须定义 N1-D 离场扫换关键帧");
+  assert.ok(appCss.getKeyframes("command-group-wipe-in").length > 0, "motion-conversation.css 必须定义 N1-D 入场扫换关键帧");
 });
 
 test("R1-A 回归：prosemirrorPromptBridge 真实构建与提取 ProseMirror 文档及芯片签名判重", async () => {
@@ -1962,7 +1969,8 @@ test("UIP-0205：Codex 会话输入区默认过滤 minimal 仅列 5 档、提示
   );
 
   const toolbarMenusSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ComposerToolbarMenus.tsx"), "utf8");
-  const modelGroupMatch = toolbarMenusSrc.match(/data-role="model-options-group"[\s\S]*?>/);
+  const modelOptionsListSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ComposerModelOptionsList.tsx"), "utf8");
+  const modelGroupMatch = modelOptionsListSrc.match(/data-role="model-options-group"[\s\S]*?>/);
   assert.ok(modelGroupMatch, "应能定位 model-options-group 容器");
   assert.match(
     modelGroupMatch[0],
@@ -4359,9 +4367,9 @@ test("新建非目标会话：携带 clientUserMessageId 并在确认后写入�
         if (apiPath === "/api/action/create" && body?.prompt === "慢创建首条消息") {
           return Promise.resolve({ requestId: opts?.idempotencyKey || "slow-1", state: "pending", result: { message: "等待创建" } });
         }
-        if (apiPath === "/api/read/receipt") {
+        if (apiPath.startsWith("/api/receipts/")) {
           return Promise.resolve({
-            requestId: body?.requestId,
+            requestId: decodeURIComponent(apiPath.slice("/api/receipts/".length)),
             state: "completed",
             result: { ok: true, threadId: "codex-created-slow", turnId: "turn-slow-1" },
           });
@@ -18719,78 +18727,15 @@ test("新用户零 CLI 冷启动引导门禁、首次安装 runtimeChanged 跨�
   );
 });
 
-test("2026-12-23 会话内容渲染统一修复：单源 1.6 芯片图标、流式块内媒体原位对账、Skill 卡片图标与展开态思考按需缓释", async () => {
+test("2026-12-23 会话内容渲染统一修复：Skill 卡片图标与展开态思考按需缓释（行内芯片与媒体原位对账见 conversation-pane-dom.test.mjs）", async () => {
   const React = (await import("react")).default;
   const { renderToStaticMarkup } = await import("react-dom/server");
-  const { JSDOM } = await import("jsdom");
   const server = await getComposerSsrServer();
-  const [mdViewMod, staticQuotesMod, rowPartsMod, streamPacerStoreMod, protocolPacerMod] = await Promise.all([
-    server.ssrLoadModule("/src/engines/markdown/MarkdownView.tsx"),
-    server.ssrLoadModule("/src/workspace/conversation/StaticUserQuotesBar.tsx"),
+  const [rowPartsMod, streamPacerStoreMod, protocolPacerMod] = await Promise.all([
     server.ssrLoadModule("/src/workspace/conversation/ConversationMessageRowParts.tsx"),
     server.ssrLoadModule("/src/stores/streamPacerStore.ts"),
     server.ssrLoadModule("/src/protocol/conversation/stream-pacer.ts"),
   ]);
-
-  const dom = new JSDOM("<!doctype html><html><body></body></html>");
-  const prevDoc = globalThis.document;
-  const prevWin = globalThis.window;
-  globalThis.document = dom.window.document;
-  globalThis.window = dom.window;
-  try {
-    // 1) UI-023 单源图标：HtmlBlockView 先执行 enhanceMessageInlineQuotes，再调 enhanceInlineQuoteElements 必须保持 OPT-011 方案 F 1.6 线宽图标
-    const bubble = dom.window.document.createElement("div");
-    bubble.innerHTML =
-      '<p><span class="inline-quote message-inline-quote" data-inline-quote-index="0"><span class="inline-quote-label">引文</span></span>' +
-      '<span class="inline-quote message-inline-quote" data-inline-quote-index="1"><span class="inline-quote-label is-mono">fn()</span></span></p>';
-    const quotes = [
-      { id: "q-msg", kind: "message", role: "assistant", text: "引文", sourceMessageId: "m-1" },
-      { id: "q-code", kind: "code", role: "assistant", text: "fn()", sourceMessageId: "m-2", language: "rs" },
-    ];
-    mdViewMod.enhanceMessageInlineQuotes(bubble, quotes);
-    staticQuotesMod.enhanceInlineQuoteElements(bubble, quotes);
-    const icons = [...bubble.querySelectorAll(".inline-quote-icon")];
-    assert.equal(icons.length, 2, "每个行内短引用仅应存在单个 .inline-quote-icon 包装节点");
-    assert.equal(icons[0].tagName, "SPAN");
-    assert.equal(icons[0].dataset.chipIconSpec, "1.6");
-    assert.equal(icons[0].querySelector("svg")?.getAttribute("stroke-width"), "1.6");
-    assert.match(icons[0].innerHTML, /M5 5h14a2 2 0 0 1 2 2v8/, "普通引用必须渲染 OPT-011 方案 F 对话气泡双引号图标");
-    assert.match(icons[1].innerHTML, /m8 7-5 5 5 5m8-10 5 5-5 5m-3-12-2 14/, "代码引用必须渲染带斜杠 </> 图标");
-
-    // 2) 流式活跃块内媒体原位保留：同段落或同列表项内流式追加文本时，既有 <a><img.message-image></a> 与 <button.message-video-preview> 实例引用严禁重建
-    const target = dom.window.document.createElement("div");
-    target.innerHTML = [
-      '<ol><li><a class="message-image-link" href="/api/images/img1">',
-      '<img class="message-image" data-remote-media="/api/images/img1" alt="截图"></a> 说明前段</li>',
-      '<li><button class="message-video-preview" type="button"><span class="message-video-cover">',
-      '<img class="message-video-poster" data-remote-media="/api/videos/v1/poster" alt=""></span>',
-      '<span class="message-video-name">demo.mp4</span></button> 视频</li></ol>',
-    ].join("");
-    const origLink = target.querySelector("a.message-image-link");
-    const origImg = target.querySelector("img.message-image");
-    const origVideoBtn = target.querySelector("button.message-video-preview");
-    origLink.setAttribute("aria-label", "预览图片：截图");
-
-    const source = dom.window.document.createElement("div");
-    source.innerHTML = [
-      '<ol><li><a class="message-image-link" href="/api/images/img1">',
-      '<img class="message-image" data-remote-media="/api/images/img1" alt="截图"></a> 说明前段，继续流式追加新文本</li>',
-      '<li><button class="message-video-preview" type="button"><span class="message-video-cover">',
-      '<img class="message-video-poster" data-remote-media="/api/videos/v1/poster" alt=""></span>',
-      '<span class="message-video-name">demo.mp4</span></button> 视频流式说明</li>',
-      "<li>新增第三项纯文本</li></ol>",
-    ].join("");
-
-    mdViewMod.reconcileHtmlBlockPreservingMedia(target, source, 0);
-    assert.equal(target.querySelector("a.message-image-link"), origLink, "流式追加同块文本时必须原位保留原图片链接节点实例");
-    assert.equal(target.querySelector("img.message-image"), origImg, "流式追加同块文本时必须原位保留原 <img> 节点实例，禁止销毁重载");
-    assert.equal(origLink.getAttribute("aria-label"), "预览图片：截图", "已绑定的媒体无障碍属性不得被流式重绘洗掉");
-    assert.equal(target.querySelector("button.message-video-preview"), origVideoBtn, "流式追加同块文本时必须原位保留视频封面按钮实例");
-    assert.match(target.textContent || "", /继续流式追加新文本[\s\S]*视频流式说明[\s\S]*新增第三项纯文本/, "周边新增流式文本与新列表项必须同步更新");
-  } finally {
-    globalThis.document = prevDoc;
-    globalThis.window = prevWin;
-  }
 
   // 3) UserInlineSkillsStrip 顶部行内 Skill 胶囊：渲染双层技能卡图标 .inline-skill-icon + .inline-skill-name，未解析态标记 data-skill-unresolved
   const stripHtml = renderToStaticMarkup(

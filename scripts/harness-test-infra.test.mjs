@@ -10,6 +10,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { inspect } from "node:util";
 
+import { ensureTsExtResolveHook } from "./fixtures/logic-parity-test-helpers.mjs";
 import {
   collectIconExtensionClasses,
   EXPECTED_STYLE_LAYERS,
@@ -56,30 +57,7 @@ const REPO_ROOT = resolve(import.meta.dirname, "..");
 const ASSET_ROOT = resolve(REPO_ROOT, "assets/harness");
 const PROTOCOL_ROOT = resolve(REPO_ROOT, "apps/elves-workspace/src/protocol");
 
-const TS_EXT_HOOK_SYMBOL = Symbol.for("elves.test.tsFileExtResolveHook");
-if (!globalThis[TS_EXT_HOOK_SYMBOL]) {
-  globalThis[TS_EXT_HOOK_SYMBOL] = registerHooks({
-    resolve(specifier, context, nextResolve) {
-      try {
-        return nextResolve(specifier, context);
-      } catch (error) {
-        if (specifier.startsWith("file:") && !/\.(?:m?js|cjs|ts|tsx|json)(?:[?#]|$)/.test(specifier)) {
-          const parsed = new URL(specifier);
-          const fsPath = fileURLToPath(parsed);
-          for (const candidate of [`${fsPath}.ts`, `${fsPath}/index.ts`]) {
-            if (existsSync(candidate)) {
-              const nextUrl = pathToFileURL(candidate);
-              nextUrl.search = parsed.search;
-              nextUrl.hash = parsed.hash;
-              return nextResolve(nextUrl.href, context);
-            }
-          }
-        }
-        throw error;
-      }
-    },
-  });
-}
+ensureTsExtResolveHook();
 
 function createMemoryStorage() {
   const store = new Map();

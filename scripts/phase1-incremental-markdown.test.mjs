@@ -2530,24 +2530,23 @@ test("2026-12-23 回归：流式长列表文件链接保持稳定 block.id 且�
   assert.match(mdCssSrc, bgCodeLinkCssRe);
 });
 
-test("2026-12-23 回归：流式块内媒体原位保留、1.6 线宽单源芯片图标、基线 CSS 补齐与展开态思考按需缓释", () => {
+test("2026-12-23 回归：流式块内媒体原位保留、1.6 线宽单源芯片图标、基线 CSS 补齐与展开态思考按需缓释", async () => {
   const mdViewSrc = readFileSync(path.join(MARKDOWN_ENGINE_DIR, "MarkdownView.tsx"), "utf8");
   const mdCssSrc = readFileSync(path.join(MARKDOWN_ENGINE_DIR, "markdown.css"), "utf8");
   const wsSheet = loadUiStylesheet("app-workspace");
   const staticQuotesSrc = readFileSync(path.join(WORKSPACE_SRC_DIR, "workspace/conversation/StaticUserQuotesBar.tsx"), "utf8");
   const streamPacerStoreSrc = readFileSync(path.join(WORKSPACE_SRC_DIR, "stores/streamPacerStore.ts"), "utf8");
   const toolOutputViewsSrc = readFileSync(path.join(WORKSPACE_SRC_DIR, "workspace/conversation/ToolOutputViews.tsx"), "utf8");
-  const prosemirrorPromptSrc = readFileSync(path.join(REPO_ROOT, "assets/harness/features/composer/prosemirror-prompt.js"), "utf8");
+  const { ATOM_ICON_PATHS } = await import("../assets/harness/features/composer/atom-icon-paths.js");
 
   // 1) 行内芯片图标 100% 与 prosemirror-prompt.js 单源对齐（1.6 线宽 + OPT-011 方案 F 对话气泡双引号 + 方案 J 双层技能卡），且 StaticUserQuotesBar 移除重复 useLayoutEffect
   assert.match(mdViewSrc, /\["stroke-width",\s*"1\.6"\]/, "MarkdownView 行内芯片图标线宽须统一为 1.6");
   assert.doesNotMatch(mdViewSrc, /\["stroke-width",\s*"1\.8"\]/, "不得残留旧版 1.8 线宽芯片图标");
   for (const key of ["skillCard", "folderClosed", "document", "fileChange", "code", "quote"]) {
-    const pmMatch = prosemirrorPromptSrc.match(new RegExp(`${key}:\\s*\\n?\\s*'([^']+)'`));
-    assert.ok(pmMatch?.[1], `prosemirror-prompt.js 应定义 ${key} 路径`);
-    assert.equal(mdViewSrc.includes(pmMatch[1]), true, `MarkdownView INLINE_CHIP_SVG_PATHS 须与编辑框 ${key} 路径逐字一致`);
+    assert.ok(ATOM_ICON_PATHS[key], `prosemirror-prompt.js 应定义 ${key} 路径`);
+    assert.equal(mdViewSrc.includes(ATOM_ICON_PATHS[key]), true, `MarkdownView INLINE_CHIP_SVG_PATHS 须与编辑框 ${key} 路径逐字一致`);
   }
-  assert.doesNotMatch(staticQuotesSrc, /useLayoutEffect/, "StaticUserQuotesBar 不得再对气泡重复执行 useLayoutEffect 图标注入");
+  assert.doesNotMatch(staticQuotesSrc, /\buseLayoutEffect\s*\(/, "StaticUserQuotesBar 不得再对气泡重复执行 useLayoutEffect 图标注入");
 
   // 2) 流式块内媒体原位保留：HtmlBlockView 锁定媒体块 dangerouslySetInnerHTML 并通过 reconcileHtmlBlockPreservingMedia 原位对账
   assert.match(mdViewSrc, /export function reconcileHtmlBlockPreservingMedia\(/);
@@ -2563,7 +2562,9 @@ test("2026-12-23 回归：流式块内媒体原位保留、1.6 线宽单源芯�
   assert.equal(wsSheet.hasDeclaration(".user-bubble .message-inline-quote", "border-color", /16%,\s*transparent/), true);
   for (const sel of [".inline-file", ".message-file-mention", ".markdown a.message-file-mention"]) {
     assert.equal(
-      wsSheet.hasDeclaration(sel, "max-width", "min(200px, calc(100vw - 84px))"),
+      wsSheet
+        .findRules(sel)
+        .some(rule => rule.media.length === 0 && rule.declarations.some(d => d.prop === "max-width" && d.value === "min(200px, calc(100vw - 84px))")),
       true,
       `${sel} 桌面端 max-width 须为 min(200px, calc(100vw - 84px))`,
     );

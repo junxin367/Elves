@@ -955,10 +955,12 @@ pub(crate) struct Antigravity {
     turn_steering_promoters: std::sync::Mutex<HashMap<String, steering::TurnSteeringPromoter>>,
     /// 前序 prompt 让位后引导防误判微窗时长（毫秒），默认取生产常量 `STEERING_SUPERSEDED_SETTLE_DELAY`（25ms）。
     steering_superseded_settle_delay_ms: AtomicU64,
+    /// 后台任务复查退避序列（生产默认 `[220ms, 650ms]`，测试可注入更短间隔）。
+    live_task_recheck_delays: std::sync::Mutex<&'static [Duration]>,
+    /// 可选隔离 `.gemini` 根目录覆盖（生产恒为 `None`，仅供测试注入避免触碰真实用户目录）。
+    test_gemini_root: std::sync::Mutex<Option<PathBuf>>,
     #[cfg(test)]
     published_events: std::sync::Mutex<Vec<Value>>,
-    #[cfg(test)]
-    test_gemini_root: std::sync::Mutex<Option<PathBuf>>,
     #[cfg(test)]
     pub(super) test_running_wsl: std::sync::Mutex<Option<Vec<String>>>,
     #[cfg(test)]
@@ -1487,10 +1489,14 @@ impl Antigravity {
             steering_superseded_settle_delay_ms: AtomicU64::new(
                 steering::STEERING_SUPERSEDED_SETTLE_DELAY.as_millis() as u64,
             ),
+            live_task_recheck_delays: {
+                const DEFAULT_LIVE_TASK_RECHECK_DELAYS: &[Duration] =
+                    &[Duration::from_millis(220), Duration::from_millis(650)];
+                std::sync::Mutex::new(DEFAULT_LIVE_TASK_RECHECK_DELAYS)
+            },
+            test_gemini_root: std::sync::Mutex::new(None),
             #[cfg(test)]
             published_events: std::sync::Mutex::new(Vec::new()),
-            #[cfg(test)]
-            test_gemini_root: std::sync::Mutex::new(None),
             #[cfg(test)]
             test_running_wsl: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -1710,10 +1716,6 @@ impl Antigravity {
         agy_update::clamp_wait(earliest)
     }
 
-    /// 服务启动后错峰空闲预热已启用 Antigravity 实例的模型目录（延迟 6 秒，避免与首屏探测争抢）。
-    /// 仅对本机或当前已运行的 WSL 实例执行（循环内逐项实时核对，绝不唤醒已停止的 WSL 发行版），
-    /// 纳入 `catalog_refreshing` 单飞去重，已有新鲜内存/磁盘缓存时直接跳过。
-    #[cfg(not(test))]
     /// 一次性低优先级后台回填旧版存档缺失的 `last_turn_outcome` 摘要：
     /// 仅在存在 `decode_cached_outcome == None` 的旧存档冷会话时触发；只读扫描侧文件计算摘要并丢弃正文（不常驻内存），
     /// 一次性写回 SQLite 后以后所有重启保持 0 读盘且永不丢失红三角与异常保护。
@@ -1818,6 +1820,9 @@ impl Antigravity {
         });
     }
 
+    /// 服务启动后错峰空闲预热已启用 Antigravity 实例的模型目录（延迟 6 秒，避免与首屏探测争抢）。
+    /// 仅对本机或当前已运行的 WSL 实例执行（循环内逐项实时核对，绝不唤醒已停止的 WSL 发行版），
+    /// 纳入 `catalog_refreshing` 单飞去重，已有新鲜内存/磁盘缓存时直接跳过。
     fn spawn_catalog_warmup(self: &Arc<Self>, runtime: &tokio::runtime::Handle) {
         let weak = Arc::downgrade(self);
         runtime.spawn(async move {

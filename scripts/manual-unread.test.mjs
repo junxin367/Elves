@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { addDualMock, ensureProtocolTsHook } from "./fixtures/logic-parity-test-helpers.mjs";
+import { addDualMock, addSharedEventSyncAndHistoryMocks, ensureProtocolTsHook } from "./fixtures/logic-parity-test-helpers.mjs";
 import { createHarnessModuleLoader } from "./harness-esm-loader.mjs";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
@@ -194,45 +194,7 @@ async function createEventsEnv({ threadId, deviceId, paneExtra = {}, onDispatch 
   addDualMock(mocks, "composer/options-state", { rememberPermissionSelection: noop });
   addDualMock(mocks, "composer/send-state", { sending: false });
   addDualMock(mocks, "conversation/compaction", { receiveCompactionLifecycle: noop });
-  addDualMock(mocks, "conversation/event-sync", { scheduleSidebarRefresh: noop });
-  addDualMock(mocks, "conversation/history-state", {
-    clearThreadInlineError: noop,
-    normalizeDisplayedTurnItems: x => x,
-    normalizeDisplayedUserMessage: x => x,
-    setRecentHistoryPage: noop,
-  });
-  addDualMock(mocks, "conversation/live-ingest", {
-    applyAnchoredCompactionsToLiveStore: noop,
-    ingestBackgroundThreadEvent: noop,
-    pruneLiveStoreBranch: noop,
-  });
-  addDualMock(mocks, "conversation/live-store", { markLiveThreadStale: noop, removeLiveThreadStore: noop });
-  addDualMock(mocks, "conversation/stream-pacer", { flushStreamPacer: noop });
-  addDualMock(mocks, "conversation/pending-state", { acceptedSendItem: () => null });
-  addDualMock(mocks, "conversation/receipt-context", { receiptActivityForThread: () => null });
-  addDualMock(mocks, "conversation/receipt-registry", { receiptForPayload: () => null });
-  addDualMock(mocks, "messages/message-edit", {
-    abortIdleMessageEdit: noop,
-    cancelPendingTranscriptPersist: noop,
-    clearCompletedLocalEditReverts: noop,
-    consumeLocalEditRevertEcho: () => null,
-    editingMessage: null,
-    isLocalMessageEditInFlight: () => false,
-    markMessageEditApplied: noop,
-    noteLocalEditReverted: noop,
-    setEditingMessage: noop,
-    settleLocalEditRevertAfterApply: noop,
-  });
-  addDualMock(mocks, "messages/subagents", { isSubagentItem: () => false });
-  addDualMock(mocks, "queue/sent-display", { clearSentMessageDisplays: noop, retiredSendPayloads: new Set() });
-  addDualMock(mocks, "session/connection-state", { stream: { readyState: 1 }, withRecoveryErrorSilence: fn => fn() });
-  addDualMock(mocks, "session/instances", { enabledInstanceIds: () => ["codex:local"] });
-  addDualMock(mocks, "session/related", { retireNativeSideThreads: asyncNoop });
-  addDualMock(mocks, "session/thread-cache", { readScope: () => "scope", threadDisplayKey: () => "", threadDisplays: new Map() });
-  addDualMock(mocks, "session/thread-display", { rememberBackgroundThreadDisplay: noop });
-  addDualMock(mocks, "session/shell-hooks", { sessionMenu: { markSideThreadRead: noop, invalidate: () => false }, sessionTools: null });
-  addDualMock(mocks, "sidebar/deletion-state", { threadDeleted: () => false });
-  addDualMock(mocks, "sidebar/thread-deletion", { applyThreadDeletion: noop });
+  addSharedEventSyncAndHistoryMocks(addDualMock, mocks, { noop, asyncNoop });
 
   const loader = createProtocolLoader(mocks, { document: { hidden: false } });
   const [stateCore, actionsCore, capabilitiesMod, listState, eventsMod] = await Promise.all([

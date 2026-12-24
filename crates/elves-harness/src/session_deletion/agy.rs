@@ -457,7 +457,6 @@ fn residue_exists(root: &Path, id: &str) -> anyhow::Result<bool> {
 #[cfg(windows)]
 fn scan_brain_tree(root_dir: &Path, total_files: &mut usize) -> anyhow::Result<TreeDigest> {
     use sha2::{Digest, Sha256};
-    use std::fmt::Write as _;
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::{
         Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, HANDLE, INVALID_HANDLE_VALUE},
@@ -606,6 +605,25 @@ fn scan_brain_tree(root_dir: &Path, total_files: &mut usize) -> anyhow::Result<T
         Ok(())
     }
 
+    finish_brain_tree_scan(root_dir, total_files, walk)
+}
+
+fn finish_brain_tree_scan(
+    root_dir: &Path,
+    total_files: &mut usize,
+    walk: fn(
+        &Path,
+        &str,
+        bool,
+        &mut sha2::Sha256,
+        &mut usize,
+        &mut usize,
+        &mut usize,
+    ) -> anyhow::Result<()>,
+) -> anyhow::Result<TreeDigest> {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+
     let root_meta = fs::symlink_metadata(root_dir)?;
     ensure!(
         !elves_core::is_link_metadata(&root_meta),
@@ -640,7 +658,6 @@ fn scan_brain_tree(root_dir: &Path, total_files: &mut usize) -> anyhow::Result<T
 #[cfg(not(windows))]
 fn scan_brain_tree(root_dir: &Path, total_files: &mut usize) -> anyhow::Result<TreeDigest> {
     use sha2::{Digest, Sha256};
-    use std::fmt::Write as _;
 
     fn walk(
         dir: &Path,
@@ -710,35 +727,7 @@ fn scan_brain_tree(root_dir: &Path, total_files: &mut usize) -> anyhow::Result<T
         Ok(())
     }
 
-    let root_meta = fs::symlink_metadata(root_dir)?;
-    ensure!(
-        !elves_core::is_link_metadata(&root_meta),
-        "会话数据包含链接或重解析点，未删除"
-    );
-    ensure!(root_meta.is_dir(), "会话目录状态异常，未删除");
-    let root_readonly = root_meta.permissions().readonly();
-    let mut hasher = Sha256::new();
-    let mut tree_files = 0usize;
-    let mut tree_dirs = 0usize;
-    walk(
-        root_dir,
-        "",
-        root_readonly,
-        &mut hasher,
-        &mut tree_files,
-        &mut tree_dirs,
-        total_files,
-    )?;
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    Ok(TreeDigest {
-        files: tree_files,
-        directories: tree_dirs,
-        sha256: hex,
-    })
+    finish_brain_tree_scan(root_dir, total_files, walk)
 }
 
 struct Scope {

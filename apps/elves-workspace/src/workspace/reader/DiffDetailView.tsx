@@ -245,21 +245,10 @@ function useDiffTabSearchBinding(params: {
   return { searchEntry, compiled, searchResult, total, scopeLabel, closeSearch };
 }
 
-export function DiffDetailView({
-  tab,
-  visible = true,
-  searchStore = useTabSearchStore,
-  hideDetailHeader = false,
-  isDesktopClient = false,
-  isAndroidContainer = false,
-  onToggleWrapLines,
-  onQuoteSelection,
-  onRefresh,
-}: DiffDetailViewProps) {
+function useDiffDetailParsedData(tab: ReaderTab, effectiveFilePath: string) {
   const rawDiffData = tab.diffData;
   const diffData = rawDiffData && isDiffContentMatchingTab(tab, rawDiffData) ? rawDiffData : null;
   const section = tab.section ?? diffData?.section ?? "unstaged";
-  const effectiveFilePath = tab.repository ? `${normalizeReaderPath(tab.repository)}/${normalizeReaderPath(tab.path)}` : tab.path;
   const isInitialLoading = tab.loadState === "loading" && !diffData;
   const isImageDiff = Boolean(
     diffData && (diffData.kind === "image" || diffData.before?.dataUrl || diffData.after?.dataUrl || diffData.before?.url || diffData.after?.url),
@@ -284,30 +273,34 @@ export function DiffDetailView({
     }
     return countPierreDiffStats(files);
   }, [diffData, files, isBinaryOrUnsupported, isImageDiff]);
+  return { diffData, section, isInitialLoading, isImageDiff, isBinaryOrUnsupported, guardedText, files, computedStats };
+}
 
-  const rootRef = useRef<HTMLDivElement | null>(null);
-  const controlsShellRef = useRef<HTMLDivElement | null>(null);
-  const controlsBarRef = useRef<HTMLDivElement | null>(null);
-  const detailBodyRef = useRef<HTMLElement | null>(null);
-  const [diffScrollerEl, setDiffScrollerEl] = useState<HTMLDivElement | null>(null);
-  const canSearchDiff = Boolean(diffData && !isInitialLoading && !isImageDiff && !isBinaryOrUnsupported);
-  const diffSearch = useDiffTabSearchBinding({
-    tab,
-    visible,
-    canSearchDiff,
-    firstFile: files[0] ?? null,
-    rootRef,
-    diffScrollerEl,
-    searchStore,
-  });
-  const isSearching = diffSearch.searchEntry.open && canSearchDiff;
+function useDiffDetailRefreshAndScroll({
+  tabId,
+  visible,
+  isSearching,
+  diffScrollerEl,
+  controlsShellRef,
+  controlsBarRef,
+  detailBodyRef,
+  onRefresh,
+}: {
+  readonly tabId: string;
+  readonly visible: boolean;
+  readonly isSearching: boolean;
+  readonly diffScrollerEl: HTMLDivElement | null;
+  readonly controlsShellRef: { readonly current: HTMLDivElement | null };
+  readonly controlsBarRef: { readonly current: HTMLDivElement | null };
+  readonly detailBodyRef: { readonly current: HTMLElement | null };
+  readonly onRefresh?: () => void | Promise<unknown>;
+}) {
   const isSearchingRef = useRef(isSearching);
   isSearchingRef.current = isSearching;
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
   const controlsScrollRef = useRef<ReturnType<typeof createPreviewControlsScrollController> | null>(null);
-  // 按 6072e9be6 恢复（LP-0271）：旧位置 scripts/harness-ui-state/13-context-menu-live-store.case.mjs:1435，
-  // 仅用户手动点击刷新期间禁用刷新按钮并标记 aria-busy 防重入，后台静默更新不禁用。
+  // 按 6072e9be6 恢复（LP-0271）：仅用户手动点击刷新期间禁用刷新按钮并标记 aria-busy 防重入，后台静默更新不禁用。
   const [manualRefreshing, setManualRefreshing] = useState(false);
   const mountedRef = useRef(true);
   const manualRefreshingRef = useRef(false);
@@ -329,8 +322,7 @@ export function DiffDetailView({
     });
   }, [onRefresh]);
 
-  // 按 6072e9be6 恢复（LP-0774）：旧位置 assets/harness/session-tools/changes-pages.js:153-157 与 session-files.js:829-902，
-  // 变更详情控制栏直接绑定内部真实滚动容器（diffScrollerEl），避免外层 section 被 hasInnerScrollable 误判拦截。
+  // 按 6072e9be6 恢复（LP-0774）：变更详情控制栏直接绑定内部真实滚动容器（diffScrollerEl），避免外层 section 被 hasInnerScrollable 误判拦截。
   useEffect(() => {
     const shell = controlsShellRef.current;
     const controls = controlsBarRef.current;
@@ -347,11 +339,58 @@ export function DiffDetailView({
       ctrl.dispose();
       if (controlsScrollRef.current === ctrl) controlsScrollRef.current = null;
     };
-  }, [diffScrollerEl]);
+  }, [controlsBarRef, controlsShellRef, detailBodyRef, diffScrollerEl]);
 
   useEffect(() => {
     controlsScrollRef.current?.reset();
-  }, [isSearching, tab.id, visible]);
+  }, [isSearching, tabId, visible]);
+
+  return { manualRefreshing, handleManualRefresh };
+}
+
+export function DiffDetailView({
+  tab,
+  visible = true,
+  searchStore = useTabSearchStore,
+  hideDetailHeader = false,
+  isDesktopClient = false,
+  isAndroidContainer = false,
+  onToggleWrapLines,
+  onQuoteSelection,
+  onRefresh,
+}: DiffDetailViewProps) {
+  const effectiveFilePath = tab.repository ? `${normalizeReaderPath(tab.repository)}/${normalizeReaderPath(tab.path)}` : tab.path;
+  const { diffData, section, isInitialLoading, isImageDiff, isBinaryOrUnsupported, guardedText, files, computedStats } = useDiffDetailParsedData(
+    tab,
+    effectiveFilePath,
+  );
+
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const controlsShellRef = useRef<HTMLDivElement | null>(null);
+  const controlsBarRef = useRef<HTMLDivElement | null>(null);
+  const detailBodyRef = useRef<HTMLElement | null>(null);
+  const [diffScrollerEl, setDiffScrollerEl] = useState<HTMLDivElement | null>(null);
+  const canSearchDiff = Boolean(diffData && !isInitialLoading && !isImageDiff && !isBinaryOrUnsupported);
+  const diffSearch = useDiffTabSearchBinding({
+    tab,
+    visible,
+    canSearchDiff,
+    firstFile: files[0] ?? null,
+    rootRef,
+    diffScrollerEl,
+    searchStore,
+  });
+  const isSearching = diffSearch.searchEntry.open && canSearchDiff;
+  const { manualRefreshing, handleManualRefresh } = useDiffDetailRefreshAndScroll({
+    tabId: tab.id,
+    visible,
+    isSearching,
+    diffScrollerEl,
+    controlsShellRef,
+    controlsBarRef,
+    detailBodyRef,
+    onRefresh,
+  });
 
   const displayDiffPath = displayWorkspacePath(effectiveFilePath || tab.title);
   const displayDiffBaseName = displayWorkspaceName((effectiveFilePath || tab.title || "").split(/[\\/]/).filter(Boolean).at(-1) || tab.title || "变更");

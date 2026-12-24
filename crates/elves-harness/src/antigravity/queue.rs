@@ -132,48 +132,7 @@ impl crate::queue_input::QueueEditAccess for QueuedEdit {
 impl crate::queue_edit::QueuedEditStore for AntigravityQueue {
     type Message = QueuedMessage;
 
-    fn is_queue_paused(&self) -> bool {
-        self.paused
-    }
-
-    fn native_paths(&self) -> bool {
-        true
-    }
-
-    fn find_message(&self, _thread_id: &str, message_id: &str) -> Option<&Self::Message> {
-        crate::queue_edit::find_queue_message(&self.messages, message_id)
-    }
-
-    fn mark_message_editing(&mut self, _thread_id: &str, message_id: &str) -> Result<(), ApiError> {
-        crate::queue_edit::mark_queue_message_editing(&mut self.messages, message_id)
-    }
-
-    fn replace_editing_message(
-        &mut self,
-        _thread_id: &str,
-        message_id: &str,
-        replacement: Self::Message,
-    ) -> Result<(), ApiError> {
-        crate::queue_edit::replace_queue_editing_message(
-            &mut self.messages,
-            message_id,
-            replacement,
-        )
-    }
-
-    fn get_edit(
-        &self,
-        edit_id: &str,
-    ) -> Option<crate::queue_edit::QueuedEditRecord<Self::Message>> {
-        crate::queue_edit::get_queue_edit_record(&self.edits, edit_id, |edit| {
-            (
-                edit.state.as_str(),
-                &edit.original,
-                &edit.result,
-                edit.fingerprint.as_deref(),
-            )
-        })
-    }
+    crate::impl_queued_edit_store_common!();
 
     fn put_edit(
         &mut self,
@@ -220,14 +179,6 @@ impl crate::queue_edit::QueuedEditStore for AntigravityQueue {
     fn normalize_canceled_message(&self, _thread_id: &str, message: &mut Self::Message) {
         // 若编辑期间队列转为系统暂停，取消编辑还原后须同步升级为系统暂停，不得绕过系统暂停保护。
         crate::queue_edit::normalize_paused_canceled_message(self.paused, false, message);
-    }
-
-    fn compact_completed_edits(&mut self) {
-        crate::queue_edit::compact_edits_map(
-            &mut self.edits,
-            |edit| edit.state.as_str(),
-            |edit| edit.original.payload = Value::Null,
-        );
     }
 }
 

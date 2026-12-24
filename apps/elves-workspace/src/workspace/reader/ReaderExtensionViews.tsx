@@ -623,6 +623,37 @@ function useTaskDetailTabSearch(params: {
   return { entry, isSearching, error: compiled.error, total: snapshot.total, ticks: snapshot.ticks, handleClose };
 }
 
+function TaskDetailFallbackView({
+  tab,
+  isTaskUnsupported,
+  rawReason,
+  missingDescription,
+  onRefresh,
+}: {
+  readonly tab: ReaderTab;
+  readonly isTaskUnsupported: boolean;
+  readonly rawReason?: string | null;
+  readonly missingDescription: string;
+  readonly onRefresh?: () => void;
+}) {
+  return (
+    <StateStage className="px-4" data-reader-view="task">
+      <StateBlock
+        kind={isTaskUnsupported ? "empty" : tab.loadState === "error" ? "error" : "empty"}
+        title={isTaskUnsupported ? "当前实例不支持后台任务" : tab.loadState === "error" ? "任务读取失败" : "暂无任务详情"}
+        description={isTaskUnsupported ? rawReason || undefined : missingDescription}
+        actions={
+          !isTaskUnsupported && onRefresh ? (
+            <Button variant="secondary" size="sm" onClick={onRefresh}>
+              重试
+            </Button>
+          ) : undefined
+        }
+      />
+    </StateStage>
+  );
+}
+
 export function TaskDetailView({
   tab,
   visible = true,
@@ -711,20 +742,13 @@ export function TaskDetailView({
   }
   if (!task) {
     return (
-      <StateStage className="px-4" data-reader-view="task">
-        <StateBlock
-          kind={isTaskUnsupported ? "empty" : tab.loadState === "error" ? "error" : "empty"}
-          title={isTaskUnsupported ? "当前实例不支持后台任务" : tab.loadState === "error" ? "任务读取失败" : "暂无任务详情"}
-          description={isTaskUnsupported ? rawTask?.reason || undefined : missingDescription}
-          actions={
-            !isTaskUnsupported && onRefresh ? (
-              <Button variant="secondary" size="sm" onClick={onRefresh}>
-                重试
-              </Button>
-            ) : undefined
-          }
-        />
-      </StateStage>
+      <TaskDetailFallbackView
+        tab={tab}
+        isTaskUnsupported={isTaskUnsupported}
+        rawReason={rawTask?.reason}
+        missingDescription={missingDescription}
+        onRefresh={onRefresh}
+      />
     );
   }
 

@@ -1166,6 +1166,35 @@ mod tests {
             ]
         });
 
+        let run_lagging_promote_clear_503 =
+            |priority: &Arc<RecentPriority>, fail_next: &Arc<Mutex<bool>>| {
+                let (lagging_seq, lagging_ids, observed) = {
+                    let mut state = priority.state.lock().unwrap();
+                    state.ids.insert(0, "B".to_owned());
+                    state.revision += 2;
+                    state.persist_seq += 1;
+                    (state.persist_seq, state.ids.clone(), state.revision)
+                };
+                let (ready_tx, ready_rx) = mpsc::channel();
+                let (release_tx, release_rx) = mpsc::channel();
+                let priority_lagging = Arc::clone(priority);
+                let lagging_thread = std::thread::spawn(move || {
+                    ready_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    priority_lagging.persist_async(lagging_seq, lagging_ids);
+                });
+                ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+                *fail_next.lock().unwrap() = true;
+                let err = priority
+                    .clear_with_snapshot(&sidebar, &HashSet::from(["A"]), observed)
+                    .unwrap_err();
+                assert_eq!(err.downcast_ref::<ApiError>().unwrap().status_code(), 503);
+
+                release_tx.send(()).unwrap();
+                lagging_thread.join().unwrap();
+            };
+
         // 1) `None`（fallback）路径：promote("B") 拿完 seq 后挂起在写盘前 -> clear 阶段 3 返回 503
         //    -> 放行 promote("B") 后磁盘最终必须包含 "B"，绝不被阶段 2 提前抬高的水位吞掉。
         {
@@ -1186,33 +1215,7 @@ mod tests {
             let priority = Arc::new(RecentPriority::new_with_test_writer(dir.path(), writer));
             priority.promote("A");
             assert_eq!(writes.lock().unwrap().last(), Some(&vec!["A".to_owned()]));
-
-            // 模拟 `promote("B")` 已完成 `state` 提交并拿到 seq，但在调用 `persist_async` 写盘前挂起。
-            let (lagging_seq, lagging_ids, observed) = {
-                let mut state = priority.state.lock().unwrap();
-                state.ids.insert(0, "B".to_owned());
-                state.revision += 2;
-                state.persist_seq += 1;
-                (state.persist_seq, state.ids.clone(), state.revision)
-            };
-            let (ready_tx, ready_rx) = mpsc::channel();
-            let (release_tx, release_rx) = mpsc::channel();
-            let priority_lagging = Arc::clone(&priority);
-            let lagging_thread = std::thread::spawn(move || {
-                ready_tx.send(()).unwrap();
-                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-                priority_lagging.persist_async(lagging_seq, lagging_ids);
-            });
-            ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-
-            *fail_next.lock().unwrap() = true;
-            let err = priority
-                .clear_with_snapshot(&sidebar, &HashSet::from(["A"]), observed)
-                .unwrap_err();
-            assert_eq!(err.downcast_ref::<ApiError>().unwrap().status_code(), 503);
-
-            release_tx.send(()).unwrap();
-            lagging_thread.join().unwrap();
+            run_lagging_promote_clear_503(&priority, &fail_next);
             assert_eq!(
                 writes.lock().unwrap().last(),
                 Some(&vec!["B".to_owned(), "A".to_owned()]),
@@ -1247,32 +1250,7 @@ mod tests {
                     .unwrap(),
                 vec!["A".to_owned()]
             );
-
-            let (lagging_seq, lagging_ids, observed) = {
-                let mut state = priority.state.lock().unwrap();
-                state.ids.insert(0, "B".to_owned());
-                state.revision += 2;
-                state.persist_seq += 1;
-                (state.persist_seq, state.ids.clone(), state.revision)
-            };
-            let (ready_tx, ready_rx) = mpsc::channel();
-            let (release_tx, release_rx) = mpsc::channel();
-            let priority_lagging = Arc::clone(&priority);
-            let lagging_thread = std::thread::spawn(move || {
-                ready_tx.send(()).unwrap();
-                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-                priority_lagging.persist_async(lagging_seq, lagging_ids);
-            });
-            ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-
-            *fail_next.lock().unwrap() = true;
-            let err = priority
-                .clear_with_snapshot(&sidebar, &HashSet::from(["A"]), observed)
-                .unwrap_err();
-            assert_eq!(err.downcast_ref::<ApiError>().unwrap().status_code(), 503);
-
-            release_tx.send(()).unwrap();
-            lagging_thread.join().unwrap();
+            run_lagging_promote_clear_503(&priority, &fail_next);
             assert_eq!(
                 db.load::<Vec<String>>(crate::storage::Domain::Priority)
                     .unwrap(),

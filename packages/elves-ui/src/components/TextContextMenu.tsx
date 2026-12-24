@@ -15,6 +15,7 @@ import {
 } from "../lib/clipboard";
 import { Icon, type IconName } from "../primitives/Icon";
 import { showToast } from "../primitives/Toast";
+import { installHoverIntentGate } from "../primitives/hoverIntentGate";
 import { ContextMenu, type ContextMenuItem, type ContextMenuPoint } from "./ContextMenu";
 import { COMPACT_CONTEXT_MENU_MIN_WIDTH, type ContextShortcuts, platformContextShortcuts, shouldYieldToNativeTouchMenu } from "./contextMenuUtils";
 
@@ -868,11 +869,13 @@ export function installInputModalityAndF5Guards({
     syncKeyboardModality(event as KeyboardEvent, doc);
   };
   // 在 window 捕获阶段优先监听（主页面同时监听 document 捕获阶段）：避免挂在 window 捕获阶段的组件调用
-  // stopPropagation() 后阻断模态更新；保留可选链以兼容轻量单测上下文。
+  // stopPropagation() 后阻断模态更新；同时挂载 300ms 悬停意图与滚动防误触门禁（按 Document 引用计数共享）。
+  const disposeHoverIntentGate = installHoverIntentGate({ win, doc });
   win?.addEventListener?.("pointerdown", onPointer, { capture: true });
   win?.addEventListener?.("keydown", onKeydown, { capture: true });
   if (listenDocumentPointerdown) doc?.addEventListener?.("pointerdown", onPointer, { capture: true });
   return () => {
+    disposeHoverIntentGate();
     win?.removeEventListener?.("pointerdown", onPointer, { capture: true });
     win?.removeEventListener?.("keydown", onKeydown, { capture: true });
     if (listenDocumentPointerdown) doc?.removeEventListener?.("pointerdown", onPointer, { capture: true });

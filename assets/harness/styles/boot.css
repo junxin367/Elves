@@ -17,7 +17,7 @@
     line-height: 1.2;
   }
 
-  .ui-button--secondary:hover:not(:disabled) {
+  :root:not([data-scrolling="true"]) .ui-button--secondary[data-hover-ready="true"]:hover:not(:disabled) {
     background: var(--control-hover, var(--hover));
   }
 

@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import "./harness-test-safety.mjs";
+import { createFakeClock } from "./fixtures/logic-parity-test-helpers.mjs";
 import { importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 const { createSidebarSearchAutoClose, SIDEBAR_SEARCH_AUTO_CLOSE_DELAY_MS } = await importWorkspaceModule(
   "apps/elves-workspace/src/protocol/sidebar/search-auto-close.ts",
@@ -49,39 +50,6 @@ function createEventTarget(extra = {}) {
     },
   };
   return node;
-}
-
-function createFakeClock() {
-  let now = 0;
-  let nextId = 1;
-  const tasks = new Map();
-  return {
-    get now() {
-      return now;
-    },
-    setTimer(callback, ms) {
-      const id = nextId++;
-      tasks.set(id, { at: now + ms, callback });
-      return id;
-    },
-    clearTimer(id) {
-      tasks.delete(id);
-    },
-    advance(ms) {
-      now += ms;
-      while (true) {
-        let ready = null;
-        for (const [id, task] of tasks) {
-          if (task.at <= now && (!ready || task.at < ready.task.at)) {
-            ready = { id, task };
-          }
-        }
-        if (!ready) break;
-        tasks.delete(ready.id);
-        ready.task.callback();
-      }
-    },
-  };
 }
 
 function createFixture({ delayMs = SIDEBAR_SEARCH_AUTO_CLOSE_DELAY_MS } = {}) {

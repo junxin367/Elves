@@ -201,18 +201,31 @@ function renderBootError(root, error) {
   root.replaceChildren(main);
 }
 
+export async function bootWorkspaceWithDeps({ root, currentReadCache = null, loadIslands, loadRecovery, makeHostDeps, onError }) {
+  try {
+    const [mod, recoveryMod] = await Promise.all([loadIslands(), currentReadCache ? Promise.resolve(null) : loadRecovery()]);
+    const nextCache = !currentReadCache && recoveryMod ? recoveryMod.createReadCache() : currentReadCache;
+    // 在 mountWorkspaceRoot 发起 GET /api/session 前立即预打开 IndexedDB 句柄，隐藏 LevelDB 冷打开开销。
+    void nextCache?.warmOpen?.();
+    mod.mountWorkspaceRoot(root, makeHostDeps(mod.createProseMirrorPromptEditor, nextCache));
+    return nextCache;
+  } catch (error) {
+    onError?.(root, error);
+    return currentReadCache;
+  }
+}
+
 async function bootWorkspace() {
   const root = document.getElementById("app");
   if (!root) return;
-  try {
-    const [mod, recoveryMod] = await Promise.all([import("./app/workspace-islands.js"), readCache ? Promise.resolve(null) : import("./recovery-store.js")]);
-    if (!readCache && recoveryMod) readCache = recoveryMod.createReadCache();
-    // 在 mountWorkspaceRoot 发起 GET /api/session 前立即预打开 IndexedDB 句柄，隐藏 LevelDB 冷打开开销。
-    void readCache?.warmOpen?.();
-    mod.mountWorkspaceRoot(root, buildHostDeps(mod.createProseMirrorPromptEditor));
-  } catch (error) {
-    renderBootError(root, error);
-  }
+  readCache = await bootWorkspaceWithDeps({
+    root,
+    currentReadCache: readCache,
+    loadIslands: () => import("./app/workspace-islands.js"),
+    loadRecovery: () => import("./recovery-store.js"),
+    makeHostDeps: createEditor => buildHostDeps(createEditor),
+    onError: renderBootError,
+  });
 }
 
 if (typeof window !== "undefined" && typeof document !== "undefined" && document.getElementById("app")) {

@@ -28,6 +28,112 @@ const ERR_COMPACT_NOT_EDITABLE: &str = "排队压缩不能编辑，只能删除�
 const ERR_QUEUE_CONTENT_CHANGED: &str = "队列消息的内容或身份已变化";
 const ERR_QUEUE_IMAGES_CHANGED: &str = "队列图片已变化";
 const ERR_EDIT_EXPIRED: &str = "队列编辑已失效";
+
+/// 统一实现 `QueuedEditMessage` 基础字段转发，消除三端队列消息与测试桩的样板重复。
+#[macro_export]
+macro_rules! impl_queued_edit_message_fields {
+    (
+        is_direct: $is_direct:expr,
+        apply_committed_payload: |$self_apply:ident, $payload_arg:ident| $apply_body:block,
+        render_view: |$self_view:ident, $paused_arg:ident| $view_body:block $(,)?
+    ) => {
+        fn message_id(&self) -> &str {
+            &self.id
+        }
+
+        fn payload(&self) -> &serde_json::Value {
+            &self.payload
+        }
+
+        fn is_compact(&self) -> bool {
+            self.compact
+        }
+
+        fn created_at(&self) -> u64 {
+            self.created_at
+        }
+
+        fn state(&self) -> &str {
+            &self.state
+        }
+
+        fn is_direct(&self) -> bool {
+            let fn_direct: fn(&Self) -> bool = $is_direct;
+            fn_direct(self)
+        }
+
+        fn apply_committed_payload(&mut self, $payload_arg: serde_json::Value) {
+            let $self_apply = self;
+            $apply_body
+        }
+
+        fn render_view(&self, $paused_arg: bool) -> serde_json::Value {
+            let $self_view = self;
+            $view_body
+        }
+    };
+}
+
+/// 统一实现 `QueuedEditStore` 的共享查找/标记/读取/裁剪方法，保留各后端独有的 `put_edit` / `remove_edit` / 校验与暂停钩子。
+#[macro_export]
+macro_rules! impl_queued_edit_store_common {
+    () => {
+        fn is_queue_paused(&self) -> bool {
+            self.paused
+        }
+
+        fn native_paths(&self) -> bool {
+            true
+        }
+
+        fn find_message(&self, _thread_id: &str, message_id: &str) -> Option<&Self::Message> {
+            $crate::queue_edit::find_queue_message(&self.messages, message_id)
+        }
+
+        fn mark_message_editing(
+            &mut self,
+            _thread_id: &str,
+            message_id: &str,
+        ) -> Result<(), $crate::ApiError> {
+            $crate::queue_edit::mark_queue_message_editing(&mut self.messages, message_id)
+        }
+
+        fn replace_editing_message(
+            &mut self,
+            _thread_id: &str,
+            message_id: &str,
+            replacement: Self::Message,
+        ) -> Result<(), $crate::ApiError> {
+            $crate::queue_edit::replace_queue_editing_message(
+                &mut self.messages,
+                message_id,
+                replacement,
+            )
+        }
+
+        fn get_edit(
+            &self,
+            edit_id: &str,
+        ) -> Option<$crate::queue_edit::QueuedEditRecord<Self::Message>> {
+            $crate::queue_edit::get_queue_edit_record(&self.edits, edit_id, |edit| {
+                (
+                    edit.state.as_str(),
+                    &edit.original,
+                    &edit.result,
+                    edit.fingerprint.as_deref(),
+                )
+            })
+        }
+
+        fn compact_completed_edits(&mut self) {
+            $crate::queue_edit::compact_edits_map(
+                &mut self.edits,
+                |edit| edit.state.as_str(),
+                |edit| edit.original.payload = serde_json::Value::Null,
+            );
+        }
+    };
+}
 const ERR_EDIT_CONFLICT: &str = "此次编辑已按其他内容完成";
 const ERR_EDITING_MESSAGE_CHANGED: &str = "编辑中的消息已变化";
 const ERR_RETAINED_IMAGES_CHANGED: &str = "保留图片的来源已变化";
@@ -683,48 +789,26 @@ mod tests {
     }
 
     impl QueuedEditMessage for MockMessage {
-        fn message_id(&self) -> &str {
-            &self.id
-        }
-
-        fn payload(&self) -> &Value {
-            &self.payload
-        }
-
-        fn is_compact(&self) -> bool {
-            self.compact
-        }
-
-        fn created_at(&self) -> u64 {
-            self.created_at
-        }
-
-        fn state(&self) -> &str {
-            &self.state
-        }
-
-        fn is_direct(&self) -> bool {
-            self.direct
-        }
-
-        fn apply_committed_payload(&mut self, payload: Value) {
-            self.payload = payload;
-            self.state = "queued".to_owned();
-            self.reason.clear();
-            self.manual_paused = false;
-        }
-
-        fn render_view(&self, queue_paused: bool) -> Value {
-            json!({
-                "id": self.id,
-                "text": crate::queue_input::prompt(&self.payload),
-                "state": self.state,
-                "paused": self.state == "paused" || queue_paused,
-                "manualPaused": self.state == "paused" && self.manual_paused,
-                "reason": self.reason,
-                "createdAt": self.created_at,
-            })
-        }
+        crate::impl_queued_edit_message_fields!(
+            is_direct: |s| s.direct,
+            apply_committed_payload: |s, payload| {
+                s.payload = payload;
+                s.state = "queued".to_owned();
+                s.reason.clear();
+                s.manual_paused = false;
+            },
+            render_view: |s, queue_paused| {
+                json!({
+                    "id": s.id,
+                    "text": crate::queue_input::prompt(&s.payload),
+                    "state": s.state,
+                    "paused": s.state == "paused" || queue_paused,
+                    "manualPaused": s.state == "paused" && s.manual_paused,
+                    "reason": s.reason,
+                    "createdAt": s.created_at,
+                })
+            },
+        );
     }
 
     #[derive(Default)]

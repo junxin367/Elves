@@ -133,7 +133,7 @@
   text-underline-offset: 3px;
 }
 
-.markdown a:not(.message-file-reference):not(.local-file-reference):not(.message-file-mention):hover {
+:root:not([data-scrolling="true"]) .markdown a:not(.message-file-reference):not(.local-file-reference):not(.message-file-mention):hover[data-hover-ready="true"] {
   color: var(--accent-text-hover);
 }
 

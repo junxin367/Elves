@@ -479,7 +479,9 @@ function projectSingleWaveSegment(
 
   const activityParts = content.filter((part): part is Extract<WaveContentPart, { readonly kind: "activity" }> => part.kind === "activity");
   const pureReconnecting = deps.isPureReconnectingBeforeReply(activityParts, waveFinalIndex, hasHistoryLoad && historyGapTarget >= 0, waveAwaitingClaude);
-  const headerPart = pureReconnecting ? undefined : timing.live ? activityParts[0] : activityParts.at(-1);
+  const rawHeaderPart = pureReconnecting ? undefined : timing.live ? activityParts[0] : activityParts.at(-1);
+  // 多波次非首波且尚无任何步骤的纯 pending-thinking 空占位保持无摘要头（与双层引导转正前同构，避免原地晋升时突然弹出整轮耗时行引起纵向跳动）。
+  const headerPart = rawHeaderPart && waveIndex > 0 && rawHeaderPart.entries.length === 0 && !rawHeaderPart.historyLoad ? undefined : rawHeaderPart;
   const lastActivityPart = activityParts.at(-1);
   const deferWorkingBelow = isLastWave && pendingSteeringsCount > 0;
 

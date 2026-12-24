@@ -6,7 +6,7 @@ import { resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import "./harness-test-safety.mjs";
-import { loadWorkspaceTsxInNode } from "./fixtures/logic-parity-test-helpers.mjs";
+import { ensureTsExtResolveHook, loadWorkspaceTsxInNode } from "./fixtures/logic-parity-test-helpers.mjs";
 import { ensureWorkspaceTsHooks, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
 import { ACTION_GUARD_CODES, canSendMessage, normalizeActionGuardSnapshot } from "../assets/harness/core/action-guards.js";
@@ -62,30 +62,7 @@ async function loadConversationControllerIsolated() {
   return bundle;
 }
 
-const TS_EXT_HOOK_SYMBOL = Symbol.for("elves.test.tsFileExtResolveHook");
-if (!globalThis[TS_EXT_HOOK_SYMBOL]) {
-  globalThis[TS_EXT_HOOK_SYMBOL] = registerHooks({
-    resolve(specifier, context, nextResolve) {
-      try {
-        return nextResolve(specifier, context);
-      } catch (error) {
-        if (specifier.startsWith("file:") && !/\.(?:m?js|cjs|ts|tsx|json)(?:[?#]|$)/.test(specifier)) {
-          const parsed = new URL(specifier);
-          const fsPath = fileURLToPath(parsed);
-          for (const candidate of [`${fsPath}.ts`, `${fsPath}/index.ts`]) {
-            if (existsSync(candidate)) {
-              const nextUrl = pathToFileURL(candidate);
-              nextUrl.search = parsed.search;
-              nextUrl.hash = parsed.hash;
-              return nextResolve(nextUrl.href, context);
-            }
-          }
-        }
-        throw error;
-      }
-    },
-  });
-}
+ensureTsExtResolveHook();
 
 // ---------------------------------------------------------------------------
 // 1. 文件 / 目录 / 变更对象能力描述器

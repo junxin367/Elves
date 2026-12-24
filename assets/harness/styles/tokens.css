@@ -205,7 +205,9 @@
     }
 
     @media (hover: hover) and (pointer: fine) {
-      html.theme-transition :is(.appearance-screen, [data-testid="settings-page"]) :is(.select-trigger, button[aria-haspopup="listbox"]):hover:not(:disabled) {
+      html.theme-transition:not([data-scrolling="true"])
+        :is(.appearance-screen, [data-testid="settings-page"])
+        :is(.select-trigger, button[aria-haspopup="listbox"])[data-hover-ready="true"]:hover:not(:disabled) {
         --settings-frame-bg: var(--composer-hover);
       }
     }

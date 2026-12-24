@@ -11,9 +11,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import path from "node:path";
 import test from "node:test";
-import tailwindcss from "@tailwindcss/vite";
-import react from "@vitejs/plugin-react";
-import { build } from "vite";
+import { buildVirtualWorkspaceFixtureRoutes } from "./fixtures/logic-parity-test-helpers.mjs";
 import { CdpClient, waitForPageCondition } from "./harness-browser-cdp.mjs";
 import { findHeadlessBrowserExecutable, launchHeadlessBrowserProcess } from "./harness-browser-launcher.mjs";
 import { DEFAULT_HARNESS_MIME_TYPES, serveHarnessStaticAsset } from "./harness-browser-static-server.mjs";
@@ -113,74 +111,19 @@ function buildSvgBuffer(color, width = 800, height = 500, label = "") {
 }
 
 async function buildFixtureRoutes() {
-  const result = await build({
-    configFile: false,
-    root: WORKSPACE_ROOT,
+  return buildVirtualWorkspaceFixtureRoutes({
+    repoRoot: REPO_ROOT,
+    pluginName: "virtual-lightbox-switch-entry",
+    virtualEntryId: VIRTUAL_ENTRY_ID,
+    virtualEntryCode: VIRTUAL_ENTRY_CODE,
     logLevel: "silent",
-    plugins: [
-      {
-        name: "virtual-lightbox-switch-entry",
-        resolveId(id) {
-          if (id === VIRTUAL_ENTRY_ID) return VIRTUAL_ENTRY_ID;
-          return null;
-        },
-        load(id) {
-          if (id === VIRTUAL_ENTRY_ID) return VIRTUAL_ENTRY_CODE;
-          return null;
-        },
-      },
-      react(),
-      tailwindcss(),
-    ],
-    resolve: {
-      alias: [
-        { find: "@", replacement: path.join(WORKSPACE_ROOT, "src") },
-        { find: /^@elves\/ui\/styles\/(.*)$/, replacement: `${path.join(UI_SRC_ROOT, "styles")}/$1` },
-        { find: /^@elves\/ui\/lib\/(.*)$/, replacement: `${path.join(UI_SRC_ROOT, "lib")}/$1` },
-        { find: "@elves/ui", replacement: path.join(UI_SRC_ROOT, "index.ts") },
-      ],
-    },
-    define: { "process.env.NODE_ENV": JSON.stringify("development") },
-    build: {
-      write: false,
-      minify: false,
-      cssCodeSplit: false,
-      rolldownOptions: {
-        input: VIRTUAL_ENTRY_ID,
-        output: {
-          format: "es",
-          entryFileNames: "lightbox-fixture.js",
-          assetFileNames: assetInfo => (assetInfo.names?.some(name => name.endsWith(".css")) ? "lightbox-fixture.css" : "assets/[name]-[hash][extname]"),
-        },
-      },
-    },
+    entryFileName: "lightbox-fixture.js",
+    cssFileName: "lightbox-fixture.css",
+    htmlRoute: "/__lightbox-switch-fixture.html",
+    includeStyleCss: true,
+    bodyStyle: "margin:0;background:var(--bg,#111);color:var(--text,#eee);",
+    stageId: "stage",
   });
-
-  const outputs = Array.isArray(result) ? result.flatMap(item => item.output) : result.output;
-  const routes = Object.create(null);
-  let hasCss = false;
-  for (const file of outputs) {
-    if (file.fileName === "lightbox-fixture.css") hasCss = true;
-    const contentType = DEFAULT_HARNESS_MIME_TYPES[path.extname(file.fileName)] ?? "application/octet-stream";
-    routes[`/${file.fileName}`] = { contentType, body: file.type === "chunk" ? file.code : file.source };
-  }
-  routes["/__lightbox-switch-fixture.html"] = {
-    contentType: "text/html; charset=utf-8",
-    body: `<!doctype html>
-<html lang="zh-CN">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <link rel="stylesheet" href="/style.css">
-  ${hasCss ? '<link rel="stylesheet" href="/lightbox-fixture.css">' : ""}
-</head>
-<body style="margin:0;background:var(--bg,#111);color:var(--text,#eee);">
-  <div id="stage"></div>
-  <script type="module" src="/lightbox-fixture.js"></script>
-</body>
-</html>`,
-  };
-  return routes;
 }
 
 async function startFixtureServer(routes) {

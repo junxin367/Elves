@@ -17,6 +17,7 @@ import { cn } from "../lib/cn";
 import { MENU_EXIT_DURATION_MS, prefersReducedMotion } from "../lib/motion";
 import { getVisualViewportRect } from "../lib/position";
 import { useOverlayRegistration, useOverlayZIndex } from "../primitives/OverlayLayerContext";
+import { isScrollHoverSuppressed } from "../primitives/hoverIntentGate";
 import {
   COMPACT_CONTEXT_MENU_MIN_WIDTH,
   CONTEXT_MENU_MAX_HEIGHT,
@@ -397,9 +398,9 @@ function ContextMenuPanel({
             }}
             // 保护正文与输入框当前划词选区不因点击右键菜单项而丢失
             onMouseDown={event => event.preventDefault()}
-            // 按 6072e9be6 恢复（LP-0821）：旧位置 assets/harness/ui/popup.js:685-699（悬停展开/关闭忽略 touch 兼容事件，并在离开展项时取消待触发计时器）
+            // 按 6072e9be6 恢复（LP-0821）：旧位置 assets/harness/ui/popup.js:685-699（悬停展开/关闭忽略 touch 兼容事件，并在离开展项时取消待触发计时器）；滑动期间抑制合成抢选。
             onPointerEnter={event => {
-              if (event.pointerType === "touch" || item.disabled) return;
+              if (event.pointerType === "touch" || item.disabled || isScrollHoverSuppressed()) return;
               onHighlight(actionIndex);
               if (onHoverSubmenu) {
                 onHoverSubmenu(isSubmenuParent ? actionIndex : -1, isSubmenuParent ? event.currentTarget : null);

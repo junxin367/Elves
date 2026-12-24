@@ -125,27 +125,7 @@ pub(super) fn sync_test_conversation(
     conv
 }
 
-pub(super) fn test_environment(
-    id: &str,
-    label: &str,
-    distribution: &str,
-    user: &str,
-    home: &str,
-) -> crate::preferences::Environment {
-    crate::preferences::Environment {
-        id: id.into(),
-        label: label.into(),
-        distribution: distribution.into(),
-        user: user.into(),
-        home: home.into(),
-        claude_executable: String::new(),
-        executables: BTreeMap::new(),
-        configured: false,
-        error: None,
-        codex_home: String::new(),
-        claude_home: String::new(),
-    }
-}
+pub(super) use crate::preferences::test_environment;
 
 pub(super) fn completed_turn_with_items(id: &str, items: Value) -> Value {
     json!({

@@ -22,6 +22,29 @@ use super::{ApiError, WebState};
 
 // 用户要求直接编辑用户级全局指令；128 KiB 只限制单个 UTF-8 指令文件，避免把整份日志误当指令载入。
 const MAX_INSTRUCTION_BYTES: usize = 128 * 1024;
+
+#[cfg(test)]
+pub(crate) fn test_environment(
+    id: &str,
+    label: &str,
+    distribution: &str,
+    user: &str,
+    home: &str,
+) -> Environment {
+    Environment {
+        id: id.into(),
+        label: label.into(),
+        distribution: distribution.into(),
+        user: user.into(),
+        home: home.into(),
+        claude_executable: String::new(),
+        executables: BTreeMap::new(),
+        configured: false,
+        error: None,
+        codex_home: String::new(),
+        claude_home: String::new(),
+    }
+}
 // WSL2 首次冷启内核及并发拉起多个停止中的发行版时，单个发行版冷启即可达 4～5 秒；
 // 放宽探测上限至 20 秒避免启动高峰误杀新发行版（热态仅约 200ms，不增加正常路径耗时）。
 const DETECTION_TIMEOUT: Duration = Duration::from_secs(20);

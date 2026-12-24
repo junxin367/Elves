@@ -374,6 +374,84 @@ pub(crate) fn enrich_codex_approval_request(
     spec.apply_to_request(frame);
 }
 
+fn codex_decision_option(
+    option_id: &str,
+    track: &'static str,
+    scope: &'static str,
+    primary: bool,
+    danger: bool,
+    label: impl Into<String>,
+    description: impl Into<String>,
+    decision: &str,
+) -> PublicApprovalOption {
+    PublicApprovalOption {
+        option_id: option_id.into(),
+        track,
+        scope,
+        primary,
+        danger,
+        label: label.into(),
+        title: None,
+        description: Some(description.into()),
+        payload: json!({ "decision": decision }),
+    }
+}
+
+fn accept_once_option() -> PublicApprovalOption {
+    codex_decision_option(
+        "accept",
+        "allow",
+        "once",
+        true,
+        false,
+        "允许一次",
+        "仅本次生效",
+        "accept",
+    )
+}
+
+fn accept_session_option(
+    label: impl Into<String>,
+    description: impl Into<String>,
+) -> PublicApprovalOption {
+    codex_decision_option(
+        "accept_session",
+        "allow",
+        "session",
+        false,
+        false,
+        label,
+        description,
+        "acceptForSession",
+    )
+}
+
+fn decline_option() -> PublicApprovalOption {
+    codex_decision_option(
+        "decline",
+        "deny",
+        "once",
+        true,
+        false,
+        "拒绝",
+        "仅拒绝本次，继续当前轮次",
+        "decline",
+    )
+}
+
+fn cancel_option() -> PublicApprovalOption {
+    codex_decision_option(
+        "cancel",
+        "deny",
+        "cancel",
+        false,
+        true,
+        "取消本轮",
+        "中止当前轮次",
+        "cancel",
+    )
+}
+
 fn build_codex_command_or_network_view(params: &Value) -> ApprovalViewSpec {
     let network = params
         .get("networkApprovalContext")
@@ -420,17 +498,7 @@ fn build_codex_command_or_network_view(params: &Value) -> ApprovalViewSpec {
                 match s {
                     "accept" if !has_accept => {
                         has_accept = true;
-                        options.push(PublicApprovalOption {
-                            option_id: "accept".into(),
-                            track: "allow",
-                            scope: "once",
-                            primary: true,
-                            danger: false,
-                            label: "允许一次".into(),
-                            title: None,
-                            description: Some("仅本次生效".into()),
-                            payload: json!({ "decision": "accept" }),
-                        });
+                        options.push(accept_once_option());
                     }
                     "acceptForSession" if !has_session => {
                         has_session = true;
@@ -439,45 +507,15 @@ fn build_codex_command_or_network_view(params: &Value) -> ApprovalViewSpec {
                         } else {
                             ("允许同类命令".to_owned(), "后续匹配命令不再询问")
                         };
-                        options.push(PublicApprovalOption {
-                            option_id: "accept_session".into(),
-                            track: "allow",
-                            scope: "session",
-                            primary: false,
-                            danger: false,
-                            label,
-                            title: None,
-                            description: Some(desc.into()),
-                            payload: json!({ "decision": "acceptForSession" }),
-                        });
+                        options.push(accept_session_option(label, desc));
                     }
                     "decline" if !has_decline => {
                         has_decline = true;
-                        options.push(PublicApprovalOption {
-                            option_id: "decline".into(),
-                            track: "deny",
-                            scope: "once",
-                            primary: true,
-                            danger: false,
-                            label: "拒绝".into(),
-                            title: None,
-                            description: Some("仅拒绝本次，继续当前轮次".into()),
-                            payload: json!({ "decision": "decline" }),
-                        });
+                        options.push(decline_option());
                     }
                     "cancel" if !has_cancel => {
                         has_cancel = true;
-                        options.push(PublicApprovalOption {
-                            option_id: "cancel".into(),
-                            track: "deny",
-                            scope: "cancel",
-                            primary: false,
-                            danger: true,
-                            label: "取消本轮".into(),
-                            title: None,
-                            description: Some("中止当前轮次".into()),
-                            payload: json!({ "decision": "cancel" }),
-                        });
+                        options.push(cancel_option());
                     }
                     _ => {}
                 }
@@ -567,78 +605,28 @@ fn build_codex_command_or_network_view(params: &Value) -> ApprovalViewSpec {
         has_session = true;
         has_decline = true;
         has_cancel = true;
-        options.push(PublicApprovalOption {
-            option_id: "accept".into(),
-            track: "allow",
-            scope: "once",
-            primary: true,
-            danger: false,
-            label: "允许一次".into(),
-            title: None,
-            description: Some("仅本次生效".into()),
-            payload: json!({ "decision": "accept" }),
-        });
-        options.push(PublicApprovalOption {
-            option_id: "accept_session".into(),
-            track: "allow",
-            scope: "session",
-            primary: false,
-            danger: false,
-            label: if network.is_some() && !host_for_label.is_empty() {
+        options.push(accept_once_option());
+        options.push(accept_session_option(
+            if network.is_some() && !host_for_label.is_empty() {
                 format!("允许访问 {host_for_label}")
             } else {
                 "允许同类命令".to_owned()
             },
-            title: None,
-            description: Some(
-                if network.is_some() {
-                    "后续不再询问"
-                } else {
-                    "后续匹配命令不再询问"
-                }
-                .into(),
-            ),
-            payload: json!({ "decision": "acceptForSession" }),
-        });
-        options.push(PublicApprovalOption {
-            option_id: "decline".into(),
-            track: "deny",
-            scope: "once",
-            primary: true,
-            danger: false,
-            label: "拒绝".into(),
-            title: None,
-            description: Some("仅拒绝本次，继续当前轮次".into()),
-            payload: json!({ "decision": "decline" }),
-        });
-        options.push(PublicApprovalOption {
-            option_id: "cancel".into(),
-            track: "deny",
-            scope: "cancel",
-            primary: false,
-            danger: true,
-            label: "取消本轮".into(),
-            title: None,
-            description: Some("中止当前轮次".into()),
-            payload: json!({ "decision": "cancel" }),
-        });
+            if network.is_some() {
+                "后续不再询问"
+            } else {
+                "后续匹配命令不再询问"
+            },
+        ));
+        options.push(decline_option());
+        options.push(cancel_option());
     }
 
     // 2026-12-24 实测修正（codex-cli 0.174.0）：commandExecution 的 availableDecisions 常仅列
     // ["accept", {execpolicy}, "cancel"] 而省略 "decline"，但服务端与 Codex App 均支持直接回传 "decline"；
     // 只要存在任意有效决策，始终确保提供主按钮「拒绝」，避免用户被迫只能取消整轮。
     if !has_decline && (has_accept || has_session || has_cancel || !options.is_empty()) {
-        options.push(PublicApprovalOption {
-            option_id: "decline".into(),
-            track: "deny",
-            scope: "once",
-            primary: true,
-            danger: false,
-            label: "拒绝".into(),
-            title: None,
-            description: Some("仅拒绝本次，继续当前轮次".into()),
-            payload: json!({ "decision": "decline" }),
-        });
+        options.push(decline_option());
     }
 
     ApprovalViewSpec {
@@ -707,55 +695,18 @@ fn build_codex_file_change_view(
 
     let mut options = Vec::new();
     if allow_decision("accept") {
-        options.push(PublicApprovalOption {
-            option_id: "accept".into(),
-            track: "allow",
-            scope: "once",
-            primary: true,
-            danger: false,
-            label: "允许一次".into(),
-            title: None,
-            description: Some("仅本次生效".into()),
-            payload: json!({ "decision": "accept" }),
-        });
+        options.push(accept_once_option());
     }
     if allow_decision("acceptForSession") {
-        options.push(PublicApprovalOption {
-            option_id: "accept_session".into(),
-            track: "allow",
-            scope: "session",
-            primary: false,
-            danger: false,
-            label: "允许后续文件修改".into(),
-            title: None,
-            description: Some("不再逐次询问文件变更".into()),
-            payload: json!({ "decision": "acceptForSession" }),
-        });
+        options.push(accept_session_option(
+            "允许后续文件修改",
+            "不再逐次询问文件变更",
+        ));
     }
     // 始终保留主按钮「拒绝」，防止部分请求省略 "decline" 导致只能取消整轮。
-    options.push(PublicApprovalOption {
-        option_id: "decline".into(),
-        track: "deny",
-        scope: "once",
-        primary: true,
-        danger: false,
-        label: "拒绝".into(),
-        title: None,
-        description: Some("仅拒绝本次，继续当前轮次".into()),
-        payload: json!({ "decision": "decline" }),
-    });
+    options.push(decline_option());
     if allow_decision("cancel") {
-        options.push(PublicApprovalOption {
-            option_id: "cancel".into(),
-            track: "deny",
-            scope: "cancel",
-            primary: false,
-            danger: true,
-            label: "取消本轮".into(),
-            title: None,
-            description: Some("中止当前轮次".into()),
-            payload: json!({ "decision": "cancel" }),
-        });
+        options.push(cancel_option());
     }
 
     ApprovalViewSpec {

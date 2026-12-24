@@ -2,7 +2,7 @@ import { cn } from "@elves/ui";
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { MarkdownView } from "../../engines/markdown";
 import { captureTrackedToolScrollers, readActivityGroupUiCache, restoreTrackedToolScrollers } from "../workspaceViewProjectors";
-import { resolveActivityStepDisplayMeta } from "./activityStreamModel";
+import { resolveActivityStepDisplayMeta } from "./activityStepDisplayMeta";
 import { type ActivityStepItem, formatBackgroundCommandLabel } from "./conversationModel";
 import type { ActivityGroupProps } from "./conversationPaneTypes";
 import { ActivityFoldChevron, ActivityStepStateGlyph } from "./MessageItemViews";

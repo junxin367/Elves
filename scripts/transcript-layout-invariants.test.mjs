@@ -8,9 +8,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import path from "node:path";
 import test from "node:test";
-import tailwindcss from "@tailwindcss/vite";
-import react from "@vitejs/plugin-react";
-import { build } from "vite";
+import { buildVirtualWorkspaceFixtureRoutes } from "./fixtures/logic-parity-test-helpers.mjs";
 import { CdpClient, waitForPageCondition } from "./harness-browser-cdp.mjs";
 import { findHeadlessBrowserExecutable, launchHeadlessBrowserProcess } from "./harness-browser-launcher.mjs";
 import { DEFAULT_HARNESS_MIME_TYPES, serveHarnessStaticAsset } from "./harness-browser-static-server.mjs";
@@ -638,72 +636,18 @@ if (stage) {
 `;
 
 async function buildTranscriptFixtureRoutes() {
-  const result = await build({
-    root: WORKSPACE_ROOT,
-    configFile: false,
-    logLevel: "error",
-    plugins: [
-      {
-        name: "virtual-transcript-layout-invariants-entry",
-        resolveId(id) {
-          if (id === VIRTUAL_ENTRY_ID) return VIRTUAL_ENTRY_ID;
-          return null;
-        },
-        load(id) {
-          if (id === VIRTUAL_ENTRY_ID) return VIRTUAL_ENTRY_CODE;
-          return null;
-        },
-      },
-      react(),
-      tailwindcss(),
-    ],
-    resolve: {
-      alias: [
-        { find: "@", replacement: path.join(WORKSPACE_ROOT, "src") },
-        { find: /^@elves\/ui\/styles\/(.*)$/, replacement: `${path.join(UI_SRC_ROOT, "styles")}/$1` },
-        { find: /^@elves\/ui\/lib\/(.*)$/, replacement: `${path.join(UI_SRC_ROOT, "lib")}/$1` },
-        { find: "@elves/ui", replacement: path.join(UI_SRC_ROOT, "index.ts") },
-      ],
-    },
-    define: { "process.env.NODE_ENV": JSON.stringify("development") },
-    build: {
-      write: false,
-      minify: false,
-      cssCodeSplit: false,
-      rolldownOptions: {
-        input: VIRTUAL_ENTRY_ID,
-        output: {
-          format: "es",
-          entryFileNames: "t1-fixture.js",
-          assetFileNames: assetInfo => (assetInfo.names?.some(name => name.endsWith(".css")) ? "t1-fixture.css" : "assets/[name]-[hash][extname]"),
-        },
-      },
-    },
+  return buildVirtualWorkspaceFixtureRoutes({
+    repoRoot: REPO_ROOT,
+    pluginName: "virtual-transcript-layout-invariants-entry",
+    virtualEntryId: VIRTUAL_ENTRY_ID,
+    virtualEntryCode: VIRTUAL_ENTRY_CODE,
+    entryFileName: "t1-fixture.js",
+    cssFileName: "t1-fixture.css",
+    htmlRoute: "/__t1-transcript-layout.html",
+    includeStyleCss: true,
+    bodyStyle: "margin:0;overflow:hidden;background:var(--bg,#111);color:var(--fg,#eee);",
+    stageId: "stage",
   });
-
-  const outputs = Array.isArray(result) ? result.flatMap(item => item.output) : result.output;
-  const routes = Object.create(null);
-  let hasCss = false;
-  for (const file of outputs) {
-    if (file.fileName === "t1-fixture.css") hasCss = true;
-    const contentType = DEFAULT_HARNESS_MIME_TYPES[path.extname(file.fileName)] ?? "application/octet-stream";
-    routes[`/${file.fileName}`] = { contentType, body: file.type === "chunk" ? file.code : file.source };
-  }
-  const html = `<!doctype html>
-<html lang="zh-CN">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <link rel="stylesheet" href="/style.css">
-  ${hasCss ? '<link rel="stylesheet" href="/t1-fixture.css">' : ""}
-</head>
-<body style="margin:0;overflow:hidden;background:var(--bg,#111);color:var(--fg,#eee);">
-  <div id="stage"></div>
-  <script type="module" src="/t1-fixture.js"></script>
-</body>
-</html>`;
-  routes["/__t1-transcript-layout.html"] = { contentType: "text/html; charset=utf-8", body: html };
-  return routes;
 }
 
 async function startFixtureServer(routes) {

@@ -3548,7 +3548,10 @@ describe("LPK-side-sessions-01: 侧边会话核心逻辑与全平台对齐回归
     const sideHelperMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/sidePresenceManager.ts");
     const auxMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts");
     const sideSrc = await readFile(path.join(WORKSPACE_SRC_ROOT, "workspace", "reader", "SideSessionView.tsx"), "utf8");
-    assert.match(sideSrc, /\bcreateSessionMetricsController\b/, "SideSessionView 必须挂载 createSessionMetricsController 读取侧边独立统计");
+    const sideHooksSrc = await readFile(path.join(WORKSPACE_SRC_ROOT, "workspace", "reader", "SideSessionViewHooks.tsx"), "utf8");
+    assert.match(sideSrc, /\buseSideAuxiliaryControllers\b/, "SideSessionView 必须调用 useSideAuxiliaryControllers 接入侧边辅助控制器");
+    assert.match(sideHooksSrc, /\bcreateSessionMetricsController\b/, "SideSessionViewHooks 必须挂载 createSessionMetricsController 读取侧边独立统计");
+    assert.match(sideHooksSrc, /\bbuildSideSessionMetricsInput\b/, "SideSessionViewHooks 必须调用 buildSideSessionMetricsInput 构造侧边统计入参");
     assert.equal(typeof sideHelperMod.buildSideSessionMetricsInput, "function", "必须导出 buildSideSessionMetricsInput");
 
     let clock = 10_000;
@@ -4484,6 +4487,7 @@ describe("LPK-reader-03: 阅读器交互、变更汇总与移动端历史栈对�
   test("LP-0777: formatChangesSummaryLine 多仓库仅展示计数（不重复拼全局告警）、单仓库保留截断与空变更文案", async () => {
     const mod = await loadChangesModels();
     const listViewsSrc = await readerFile("ReaderListViews.tsx");
+    const listViewPartsSrc = await readerFile("ReaderListViewsParts.tsx");
 
     // 1) 多仓库无仓库：由下方空状态卡片直接展示，汇总行返回空串不重复
     assert.equal(mod.formatChangesSummaryLine([], { repositories: [] }), "");
@@ -4518,6 +4522,7 @@ describe("LPK-reader-03: 阅读器交互、变更汇总与移动端历史栈对�
   test("LP-0782: 变更列表支持 WSL/DrvFS 还原名搜索、重命名「目录 · 原路径：…」格式与单根仓库不套多余仓库头", async () => {
     const mod = await loadChangesModels();
     const listViewsSrc = await readerFile("ReaderListViews.tsx");
+    const listViewPartsSrc = await readerFile("ReaderListViewsParts.tsx");
 
     // 1) WSL/DrvFS 保留字符（U+F03A -> ':'）还原名搜索匹配，同时覆盖 oldPath 还原名
     const drvfsFiles = [
@@ -4560,7 +4565,8 @@ describe("LPK-reader-03: 阅读器交互、变更汇总与移动端历史栈对�
     assert.equal(mod.formatChangeDirectoryLine("docs/new.md", "legacy/old\uf03a1.md"), "docs · 原路径：legacy/old:1.md");
     assert.equal(mod.formatChangeDirectoryLine("root.md", "prev.md"), "项目根目录 · 原路径：prev.md");
     assert.equal(mod.formatChangeDirectoryLine("src/app.ts", null), "src");
-    assert.match(listViewsSrc, /formatChangeDirectoryLine\(/, "ReaderListViews 重命名行须调用 formatChangeDirectoryLine 保留「· 原路径：」格式");
+    assert.match(listViewsSrc, /<ChangesRepoGroupSection\b/, "ReaderListViews 须渲染 ChangesRepoGroupSection 变更分组子组件");
+    assert.match(listViewPartsSrc, /formatChangeDirectoryLine\(/, "ReaderListViewsParts 重命名行须调用 formatChangeDirectoryLine 保留「· 原路径：」格式");
     assert.match(listViewsSrc, /没有匹配的变更文件。/, "无匹配提示须保留「没有匹配的变更文件。」");
   });
 

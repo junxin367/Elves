@@ -163,6 +163,19 @@ export {
   type WorkspaceInertOwner,
 } from "./primitives/MobileScreen";
 export {
+  HOVER_INTENT_DELAY_MS,
+  SCROLL_HOVER_UNLOCK_COOLDOWN_MS,
+  SCROLL_HOVER_UNLOCK_MIN_MOVE_PX,
+  createHoverIntentGateController,
+  installHoverIntentGate,
+  isScrollHoverSuppressed,
+  subscribeScrollHoverSuppression,
+  type HoverIntentGateController,
+  type HoverIntentGateControllerOptions,
+  type InstallHoverIntentGateOptions,
+  type ScrollHoverSuppressionListener,
+} from "./primitives/hoverIntentGate";
+export {
   HOVER_POPUP_DELAY_MS,
   MIN_TOOLTIP_DELAY_MS,
   TOOLTIP_HOVER_BRIDGE_DELAY_MS,

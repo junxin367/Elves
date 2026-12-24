@@ -15,7 +15,6 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -701,14 +700,12 @@ impl Antigravity {
             entry.recheck_gen
         };
         let tid = thread_id.to_owned();
+        let recheck_delays = *self
+            .live_task_recheck_delays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         tokio::spawn(async move {
-            #[cfg(not(test))]
-            const RECHECK_DELAYS: &[Duration] =
-                &[Duration::from_millis(220), Duration::from_millis(650)];
-            #[cfg(test)]
-            const RECHECK_DELAYS: &[Duration] = &[Duration::from_millis(25)];
-
-            for delay in RECHECK_DELAYS {
+            for delay in recheck_delays {
                 tokio::time::sleep(*delay).await;
                 if !service.is_accepting() {
                     return;

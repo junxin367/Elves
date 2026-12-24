@@ -482,15 +482,31 @@ fn interrupted_activation_blocks_runtime_and_restores_the_old_combination() {
     assert!(!directory.path().join(storage::UPGRADE_PENDING).exists());
 }
 
-#[test]
-fn installation_cleans_backups_and_reinstall_does_not_copy_unchanged_files() {
+fn setup_upgrade_dirs(
+    create_state_and_installed: bool,
+) -> (
+    tempfile::TempDir,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+) {
     let directory = tempfile::tempdir().unwrap();
     let state = directory.path().join("state");
     let installed = directory.path().join("installed");
     let package = directory.path().join("package");
-    for path in [&state, &installed, &package] {
-        std::fs::create_dir(path).unwrap();
+    if create_state_and_installed {
+        for path in [&state, &installed, &package] {
+            std::fs::create_dir(path).unwrap();
+        }
+    } else {
+        std::fs::create_dir(&package).unwrap();
     }
+    (directory, state, installed, package)
+}
+
+#[test]
+fn installation_cleans_backups_and_reinstall_does_not_copy_unchanged_files() {
+    let (_directory, state, installed, package) = setup_upgrade_dirs(true);
     std::fs::write(
         state.join("remote-harness-state.json"),
         br#"{"threadPins":["old"]}"#,
@@ -569,11 +585,7 @@ fn unchanged_files_are_checked_without_creating_payload_copies() {
 
 #[test]
 fn first_install_stages_new_files_without_backing_up_missing_files() {
-    let directory = tempfile::tempdir().unwrap();
-    let state = directory.path().join("state");
-    let installed = directory.path().join("installed");
-    let package = directory.path().join("package");
-    std::fs::create_dir(&package).unwrap();
+    let (_directory, state, installed, package) = setup_upgrade_dirs(false);
     for name in ["elves.exe", "elves-manager.exe"] {
         std::fs::write(package.join(name), b"new-program").unwrap();
     }
@@ -603,13 +615,7 @@ fn legacy_program_backup(state: &Path, installed: &Path) -> Pending {
 
 #[test]
 fn successful_install_reclaims_legacy_program_backups_but_preserves_unknown_data() {
-    let directory = tempfile::tempdir().unwrap();
-    let state = directory.path().join("state");
-    let installed = directory.path().join("installed");
-    let package = directory.path().join("package");
-    for path in [&state, &installed, &package] {
-        std::fs::create_dir(path).unwrap();
-    }
+    let (_directory, state, installed, package) = setup_upgrade_dirs(true);
     drop(storage::Database::open(&state).unwrap());
     let legacy = legacy_program_backup(&state, &installed);
     let failed = pending(&state);

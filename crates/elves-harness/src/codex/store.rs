@@ -64,39 +64,17 @@ impl Queued {
 }
 
 impl crate::queue_edit::QueuedEditMessage for Queued {
-    fn message_id(&self) -> &str {
-        &self.id
-    }
-
-    fn payload(&self) -> &Value {
-        &self.payload
-    }
-
-    fn is_compact(&self) -> bool {
-        self.compact
-    }
-
-    fn created_at(&self) -> u64 {
-        self.created_at
-    }
-
-    fn state(&self) -> &str {
-        &self.state
-    }
-
-    fn is_direct(&self) -> bool {
-        self.state.starts_with("direct-")
-    }
-
-    fn apply_committed_payload(&mut self, payload: Value) {
-        self.payload = payload;
-        self.state = "queued".into();
-        self.manual_paused = false;
-    }
-
-    fn render_view(&self, _queue_paused: bool) -> Value {
-        self.view()
-    }
+    crate::impl_queued_edit_message_fields!(
+        is_direct: |s| s.state.starts_with("direct-"),
+        apply_committed_payload: |s, payload| {
+            s.payload = payload;
+            s.state = "queued".into();
+            s.manual_paused = false;
+        },
+        render_view: |s, _queue_paused| {
+            s.view()
+        },
+    );
 }
 
 #[derive(Clone, Serialize, Deserialize)]

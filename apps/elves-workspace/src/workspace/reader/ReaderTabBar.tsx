@@ -343,6 +343,88 @@ function ReaderTabItem({
  * - 关闭钮 × 桌面态默认 invisible（含激活态也不常显），仅 hover / focus-visible / 无悬停设备显现；
  * - 右键菜单 112px 紧凑宽度、严格 4 项语义图标（无「关闭当前」、全部关闭非红字+顶分隔线），支持 ContextMenu / Shift+F10。
  */
+function ReaderTabBarContextMenu({
+  tabs,
+  contextMenu,
+  contextMenuItems,
+  isDesktopClient,
+  isAndroidContainer,
+  onClose,
+}: {
+  readonly tabs: readonly ReaderTab[];
+  readonly contextMenu: { readonly open: boolean; readonly tabId: string | null; readonly point: { readonly x: number; readonly y: number } | null };
+  readonly contextMenuItems: readonly ContextMenuItem[];
+  readonly isDesktopClient: boolean;
+  readonly isAndroidContainer: boolean;
+  readonly onClose: () => void;
+}) {
+  const contextTab = contextMenu.tabId ? (tabs.find(t => t.id === contextMenu.tabId) ?? null) : null;
+  const contextTabLabel = contextTab ? (contextTab.kind === "task" ? "任务详情" : contextTab.title) : "";
+  return (
+    <ContextMenu
+      items={contextMenuItems}
+      open={contextMenu.open}
+      anchorPoint={contextMenu.point}
+      minWidth={112}
+      onOpenChange={open => {
+        if (!open) onClose();
+      }}
+      isDesktopClient={isDesktopClient}
+      isAndroidContainer={isAndroidContainer}
+      // 按 6072e9be6 恢复（LP-0788）：旧位置 assets/harness/session-tools/reader-tabs.js:408-410，右键菜单无障碍名严格为「<标签名>标签页操作」（无多余空格）。
+      ariaLabel={contextTabLabel ? `${contextTabLabel}标签页操作` : "标签页操作菜单"}
+    />
+  );
+}
+
+function ReaderTabBarTrailingControls({
+  onOpenLauncher,
+  toggleDetached,
+  panelOpen,
+  onHidePanel,
+}: {
+  readonly onOpenLauncher?: () => void;
+  readonly toggleDetached: boolean;
+  readonly panelOpen: boolean;
+  readonly onHidePanel?: () => void;
+}) {
+  return (
+    <>
+      {/* 用户要求加号紧跟最后一个标签页后，只新开工具选择页，与最右侧的显隐开关分开（T-01 / T-06） */}
+      {/* 按 v0.1.3 基线还原（UIP-0041 / UIP-0046 / UIP-0313 / UIP-0314 / UIP-0316，style.css:3099 & session-tools.js:185）：移除 mb-[3px] 使按钮 top=9.5px、SVG top=17.5px 与显隐开关齐平，aria-label 与 title 均为「新建标签页」，沿用基线 0.15s ease 过渡。 */}
+      {onOpenLauncher ? (
+        <button
+          type="button"
+          aria-label="新建标签页"
+          title="新建标签页"
+          onClick={onOpenLauncher}
+          // 用户要求（2026-12-18，对齐 6072e9be6 tokens.css:142 & session-tools.js:68）：阅读器头栏「+」纯图标按钮悬停保持透明无灰底。
+          className="workspace-reader-new-tab elves-focus-ring inline-grid h-8 w-8 shrink-0 cursor-pointer place-items-center rounded-[8px] border-0 bg-transparent p-0 text-fg-secondary hover:text-fg active:enabled:opacity-65"
+        >
+          <Icon name="plus" size={16} />
+        </button>
+      ) : null}
+
+      {/* 用户要求显隐开关固定在窗口右上角（32×32，距右缘 24px），与主会话页头完全重合；入场过渡托管期间隐藏并由 padding-right: 59px 占位 */}
+      {/* 按 v0.1.3 基线还原（UIP-0010 / UIP-0043 / UIP-0315 / UIP-0316，baseline-src style.css:468,534,3055）：展开态显隐开关按钮常态使用主前景色 var(--text)（暗色 rgb(212,212,212)、浅色 rgb(26,28,31)），声明 aria-expanded={panelOpen} 并沿用基线 0.15s ease 过渡。 */}
+      {!toggleDetached ? (
+        <button
+          type="button"
+          data-action="toggle-reader"
+          aria-label="隐藏标签页"
+          aria-expanded={panelOpen}
+          title="隐藏标签页"
+          onClick={onHidePanel}
+          // 用户要求（2026-12-18，对齐 6072e9be6 tokens.css:142 & session-tools.js:90）：阅读器显隐开关纯图标按钮悬停保持透明无灰底。
+          className="workspace-reader-toggle elves-focus-ring ms-auto inline-grid h-8 w-8 shrink-0 cursor-pointer place-items-center rounded-[8px] border-0 bg-transparent p-0 text-fg active:enabled:opacity-65"
+        >
+          <Icon name="readerToggleExpanded" size={18} />
+        </button>
+      ) : null}
+    </>
+  );
+}
+
 export function ReaderTabBar({
   scopeKey,
   tabs,
@@ -615,63 +697,22 @@ export function ReaderTabBar({
         ))}
       </div>
 
-      {/* 用户要求加号紧跟最后一个标签页后，只新开工具选择页，与最右侧的显隐开关分开（T-01 / T-06） */}
-      {/* 按 v0.1.3 基线还原（UIP-0041 / UIP-0046 / UIP-0313 / UIP-0314 / UIP-0316，style.css:3099 & session-tools.js:185）：移除 mb-[3px] 使按钮 top=9.5px、SVG top=17.5px 与显隐开关齐平，aria-label 与 title 均为「新建标签页」，沿用基线 0.15s ease 过渡。 */}
-      {onOpenLauncher ? (
-        <button
-          type="button"
-          aria-label="新建标签页"
-          title="新建标签页"
-          onClick={onOpenLauncher}
-          // 用户要求（2026-12-18，对齐 6072e9be6 tokens.css:142 & session-tools.js:68）：阅读器头栏「+」纯图标按钮悬停保持透明无灰底。
-          className="workspace-reader-new-tab elves-focus-ring inline-grid h-8 w-8 shrink-0 cursor-pointer place-items-center rounded-[8px] border-0 bg-transparent p-0 text-fg-secondary hover:text-fg active:enabled:opacity-65"
-        >
-          <Icon name="plus" size={16} />
-        </button>
-      ) : null}
+      <ReaderTabBarTrailingControls onOpenLauncher={onOpenLauncher} toggleDetached={toggleDetached} panelOpen={panelOpen} onHidePanel={onHidePanel} />
 
-      {/* 用户要求显隐开关固定在窗口右上角（32×32，距右缘 24px），与主会话页头完全重合；入场过渡托管期间隐藏并由 padding-right: 59px 占位 */}
-      {/* 按 v0.1.3 基线还原（UIP-0010 / UIP-0043 / UIP-0315 / UIP-0316，baseline-src style.css:468,534,3055）：展开态显隐开关按钮常态使用主前景色 var(--text)（暗色 rgb(212,212,212)、浅色 rgb(26,28,31)），声明 aria-expanded={panelOpen} 并沿用基线 0.15s ease 过渡。 */}
-      {!toggleDetached ? (
-        <button
-          type="button"
-          data-action="toggle-reader"
-          aria-label="隐藏标签页"
-          aria-expanded={panelOpen}
-          title="隐藏标签页"
-          onClick={onHidePanel}
-          // 用户要求（2026-12-18，对齐 6072e9be6 tokens.css:142 & session-tools.js:90）：阅读器显隐开关纯图标按钮悬停保持透明无灰底。
-          className="workspace-reader-toggle elves-focus-ring ms-auto inline-grid h-8 w-8 shrink-0 cursor-pointer place-items-center rounded-[8px] border-0 bg-transparent p-0 text-fg active:enabled:opacity-65"
-        >
-          <Icon name="readerToggleExpanded" size={18} />
-        </button>
-      ) : null}
-
-      {(() => {
-        const contextTab = contextMenu.tabId ? (tabs.find(t => t.id === contextMenu.tabId) ?? null) : null;
-        const contextTabLabel = contextTab ? (contextTab.kind === "task" ? "任务详情" : contextTab.title) : "";
-        return (
-          <ContextMenu
-            items={contextMenuItems}
-            open={contextMenu.open}
-            anchorPoint={contextMenu.point}
-            minWidth={112}
-            onOpenChange={open => {
-              if (!open) {
-                setContextMenu({ open: false, tabId: null, point: null });
-                const idx = contextTriggerIdxRef.current;
-                if (idx >= 0) {
-                  tabButtonRefs.current[idx]?.focus({ preventScroll: true });
-                }
-              }
-            }}
-            isDesktopClient={isDesktopClient}
-            isAndroidContainer={isAndroidContainer}
-            // 按 6072e9be6 恢复（LP-0788）：旧位置 assets/harness/session-tools/reader-tabs.js:408-410，右键菜单无障碍名严格为「<标签名>标签页操作」（无多余空格）。
-            ariaLabel={contextTabLabel ? `${contextTabLabel}标签页操作` : "标签页操作菜单"}
-          />
-        );
-      })()}
+      <ReaderTabBarContextMenu
+        tabs={tabs}
+        contextMenu={contextMenu}
+        contextMenuItems={contextMenuItems}
+        isDesktopClient={isDesktopClient}
+        isAndroidContainer={isAndroidContainer}
+        onClose={() => {
+          setContextMenu({ open: false, tabId: null, point: null });
+          const idx = contextTriggerIdxRef.current;
+          if (idx >= 0) {
+            tabButtonRefs.current[idx]?.focus({ preventScroll: true });
+          }
+        }}
+      />
     </header>
   );
 }

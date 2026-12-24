@@ -1093,6 +1093,7 @@ async function runCheckHarnessAssets() {
         entry: "features/composer/prosemirror-prompt.js",
         expectedDeps: [
           "/features/composer/prosemirror-prompt.js",
+          "/features/composer/atom-icon-paths.js",
           "/vendor/prosemirror.esm.js",
           "/skill-path.js",
           "/features/composer/file-mentions.js",
