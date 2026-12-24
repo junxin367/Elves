@@ -1122,15 +1122,12 @@ test("[OPT-038 回归] 已发送消息里的引用：气泡显示预览，编辑
   quotedReferences.push({ ...inlineQuote, preview: inlineQuote.text, lineRange: [0, 0] });
   const rawText = [...blocks, escapeForAgy(promptText)].join("\n\n");
 
-  const [message] = projectTurnsToTranscript([
-    {
-      id: "turn-1",
-      status: "completed",
-      items: [
-        { id: "u-1", type: "userMessage", content: [{ type: "text", text: rawText }], displayText: rawText, quotePromptText: promptText, quotedReferences },
-      ],
-    },
-  ]);
+  const project = (...texts) => {
+    const content = texts.map(text => ({ type: "text", text }));
+    const item = { id: "u-1", type: "userMessage", content, quotePromptText: promptText, quotedReferences };
+    return projectTurnsToTranscript([{ id: "turn-1", status: "completed", items: [item] }])[0];
+  };
+  const message = project(rawText);
   assert.equal(message.text, promptText, "气泡正文显示用户原话，不带套给 AGY 的反引号");
   assert.deepEqual(
     message.quotes.map(quote => quote.preview),
@@ -1145,6 +1142,10 @@ test("[OPT-038 回归] 已发送消息里的引用：气泡显示预览，编辑
     serializeQuotesPayload([...topQuotes, inlineQuote]),
     "重发的引用必须与首次发送时逐字段一致",
   );
+
+  // 发给 Claude 时引用和提问是两段文字（claude_sdk/peer.rs::message_blocks），两段都要读，只读一段会丢掉引用。
+  const promptBlock = rawText.length - escapeForAgy(promptText).length - 1;
+  assert.deepEqual(project(rawText.slice(0, promptBlock - 1), rawText.slice(promptBlock)), message, "分两段发送的消息，读回来要和一整段时一样");
 });
 
 test("[ARCH-R45 单元测试] normalizeWorkspaceRelativePath / matchesWorkspaceRelativeMentionPath / scanQuoted* / quoteRenderSignatureTuple 表驱动边界", () => {

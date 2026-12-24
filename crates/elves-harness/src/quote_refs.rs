@@ -3797,7 +3797,7 @@ mod tests {
         let quoted = "让 @agent-Explore 去查\n再汇总";
         let mut inline = sample_message_quote("让 @agent-Explore 去查");
         inline.placement = Some("inline".into());
-        inline.prompt_range = Some([1, 23]);
+        inline.prompt_range = Some([1, 22]);
         for (prompt, quote, sent, start) in [
             (
                 "@agent-Plan 看看",
