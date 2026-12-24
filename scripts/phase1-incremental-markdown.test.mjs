@@ -10,6 +10,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Marked, Renderer, marked } from "marked";
+import { loadUiStylesheet } from "./harness-css-helper.mjs";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 const WORKSPACE_SRC_DIR = path.join(REPO_ROOT, "apps/elves-workspace/src");
@@ -2532,7 +2533,7 @@ test("2026-12-23 回归：流式长列表文件链接保持稳定 block.id 且�
 test("2026-12-23 回归：流式块内媒体原位保留、1.6 线宽单源芯片图标、基线 CSS 补齐与展开态思考按需缓释", () => {
   const mdViewSrc = readFileSync(path.join(MARKDOWN_ENGINE_DIR, "MarkdownView.tsx"), "utf8");
   const mdCssSrc = readFileSync(path.join(MARKDOWN_ENGINE_DIR, "markdown.css"), "utf8");
-  const wsCssSrc = readFileSync(path.join(WORKSPACE_SRC_DIR, "styles/workspace-app.css"), "utf8");
+  const wsSheet = loadUiStylesheet("app-workspace");
   const staticQuotesSrc = readFileSync(path.join(WORKSPACE_SRC_DIR, "workspace/conversation/StaticUserQuotesBar.tsx"), "utf8");
   const streamPacerStoreSrc = readFileSync(path.join(WORKSPACE_SRC_DIR, "stores/streamPacerStore.ts"), "utf8");
   const toolOutputViewsSrc = readFileSync(path.join(WORKSPACE_SRC_DIR, "workspace/conversation/ToolOutputViews.tsx"), "utf8");
@@ -2558,13 +2559,23 @@ test("2026-12-23 回归：流式块内媒体原位保留、1.6 线宽单源芯�
   assert.match(mdCssSrc, /\.markdown input\[type="checkbox"\]\s*\{[\s\S]*?accent-color:\s*var\(--accent-solid\);/);
   assert.match(mdCssSrc, /\.attachment-placeholder\s*\{[\s\S]*?display:\s*block;[\s\S]*?font-size:\s*0\.85714rem;/);
   assert.match(mdCssSrc, /\.image-load-retry\s*\{[\s\S]*?cursor:\s*pointer;/);
-  assert.match(wsCssSrc, /\.user-bubble \.message-inline-quote\s*\{[\s\S]*?7%,\s*transparent[\s\S]*?16%,\s*transparent/);
-  assert.match(
-    wsCssSrc,
-    /\.inline-file,\s*\.message-file-mention,\s*\.markdown a\.message-file-mention\s*\{[\s\S]*?max-width:\s*min\(200px,\s*calc\(100vw - 84px\)\);/,
+  assert.equal(wsSheet.hasDeclaration(".user-bubble .message-inline-quote", "background", /7%,\s*transparent/), true);
+  assert.equal(wsSheet.hasDeclaration(".user-bubble .message-inline-quote", "border-color", /16%,\s*transparent/), true);
+  for (const sel of [".inline-file", ".message-file-mention", ".markdown a.message-file-mention"]) {
+    assert.equal(
+      wsSheet.hasDeclaration(sel, "max-width", "min(200px, calc(100vw - 84px))"),
+      true,
+      `${sel} 桌面端 max-width 须为 min(200px, calc(100vw - 84px))`,
+    );
+  }
+  assert.equal(
+    wsSheet.hasDeclaration(".message-inline-quote", "max-width", "min(140px, calc(100vw - 84px))", {
+      media: /max-width:\s*760px/,
+    }),
+    true,
+    "手机端 .message-inline-quote max-width 须为 min(140px, calc(100vw - 84px))",
   );
-  assert.match(wsCssSrc, /@media \(max-width: 760px\)[\s\S]*?\.message-inline-quote\s*\{\s*max-width:\s*min\(140px,\s*calc\(100vw - 84px\)\);/);
-  assert.match(wsCssSrc, /\.message-skill\[data-skill-unresolved="true"\]/);
+  assert.equal(wsSheet.findRules('.message-skill[data-skill-unresolved="true"]').length > 0, true);
 
   // 4) 展开态思考流按需接入 useOnDemandStreamPacedText（折叠期零开销，首次展开 seedIfNew 打底）
   assert.match(streamPacerStoreSrc, /export function useOnDemandStreamPacedText\(/);
