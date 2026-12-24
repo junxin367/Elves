@@ -884,6 +884,7 @@ test("LP-0203（C2-0130）：桌面主导航切离、桌面返回及手机 reduc
   const origWindow = globalThis.window;
 
   try {
+    const effectCleanups = [];
     // 1) SettingsPage.tsx：桌面返回（无 mobile overlay）与手机 reducedMotion 返回均须在 onBack 卸载前先 blur 设置页内焦点
     const { exports: settingsMod } = await loadTsxModuleInNode(
       "apps/elves-workspace/src/pages/settings/SettingsPage.tsx",
@@ -892,7 +893,10 @@ test("LP-0203（C2-0130）：桌面主导航切离、桌面返回及手机 reduc
         TooltipProvider: () => null,
         cn: (...a) => a.filter(Boolean).join(" "),
         useCallback: fn => fn,
-        useEffect: noop,
+        useEffect: fn => {
+          const cleanup = fn();
+          if (typeof cleanup === "function") effectCleanups.push(cleanup);
+        },
         useMemo: fn => fn(),
         useRef: v => ({ current: v }),
         useState: v => [typeof v === "function" ? v() : v, noop],
@@ -998,7 +1002,9 @@ test("LP-0203（C2-0130）：桌面主导航切离、桌面返回及手机 reduc
     assert.equal(reducedBlurred, true, "手机 reducedMotion 返回离开设置页前必须先 blur 设置页内焦点");
     assert.equal(reducedBackCalled, true, "手机 reducedMotion 返回须在 blur 后调用 onBack");
 
-    // 1c) 手机端常规滑出返回：blur -> onBeforeBack -> data-settings-leaving="true" + inert=true
+    // 1c) 手机端常规滑出返回：blur -> onBeforeBack -> data-settings-leaving="true" + inert=true，
+    // 退场完成回调 onBack 时必须继续保持 data-settings-leaving="true" 与 inert=true 直至卸载 cleanup，杜绝重播入场动画
+    effectCleanups.length = 0;
     const order = [];
     const slideInput = {
       blur() {
@@ -1027,19 +1033,77 @@ test("LP-0203（C2-0130）：桌面主导航切离、桌面返回及手机 reduc
       addEventListener: noop,
       removeEventListener: noop,
     };
+    let apiEscapeCalls = 0;
+    const apiSubpageRef = {
+      current: {
+        requestClose: async () => true,
+        handleEscape: () => {
+          if (apiEscapeCalls === 0) {
+            apiEscapeCalls += 1;
+            return true;
+          }
+          return false;
+        },
+      },
+    };
     const slideHook = settingsMod.useSettingsBackTransition({
       rootRef: { current: slideRoot },
       onBeforeBack: () => order.push("beforeBack"),
-      onBack: () => order.push("back"),
-      apiSubpageControllerRef: { current: null },
+      onBack: () => {
+        assert.equal(slideScreen.dataset.settingsLeaving, "true", "onBack 卸载前必须保留 data-settings-leaving='true'，防止回退重播滑入动画");
+        assert.equal(slideScreen.inert, true, "onBack 卸载前必须保持 inert=true 防二次误触");
+        order.push("back");
+      },
+      apiSubpageControllerRef: apiSubpageRef,
     });
-    slideHook.requestBack();
+    // Android 原生返回委托入口：首次由 API 二级子页消费，不关闭整个设置页
+    assert.equal(slideHook.tryConsumeBackRequest({ isKeyboardEscape: false }), true);
+    assert.equal(apiEscapeCalls, 1);
+    assert.equal(slideScreen.dataset.settingsLeaving, undefined, "API 子页消费返回时不得提前启动整页滑出");
+
+    // 再次触发原生返回（二级子页已退出）-> 启动 165ms 整页滑出退场
+    assert.equal(slideHook.tryConsumeBackRequest({ isKeyboardEscape: false }), true);
     await Promise.resolve();
     assert.deepEqual(order, ["blur", "beforeBack"]);
     assert.equal(slideScreen.dataset.settingsLeaving, "true");
     assert.equal(slideScreen.inert, true);
     slideListeners.get("animationend")?.({ target: slideScreen, animationName: "related-session-exit" });
     assert.deepEqual(order, ["blur", "beforeBack", "back"]);
+    assert.equal(slideScreen.dataset.settingsLeaving, "true", "animationend 结算后在宿主卸载前仍须保持屏外退场标记");
+    assert.equal(slideListeners.size, 0, "animationend 结算后应卸载动画事件监听");
+
+    // 组件真正卸载时执行 useEffect cleanup 兜底复位
+    for (const cleanup of effectCleanups) cleanup();
+    assert.equal(slideScreen.dataset.settingsLeaving, undefined);
+    assert.equal(slideScreen.inert, false);
+
+    // 1d) CSS 单向入场门控：仅 [data-settings-entering="true"] 挂载 related-session-enter，且关联整页入场完成后 .related-session-entered 停用常驻动画
+    const { loadUiStylesheet } = await import("./harness-css-helper.mjs");
+    const appSheet = loadUiStylesheet("app-workspace");
+    assert.equal(
+      appSheet.hasDeclaration('[data-settings-overlay][data-settings-mobile="true"]', "animation", /related-session-enter/, { exact: true }),
+      false,
+      "裸 [data-settings-overlay][data-settings-mobile='true'] 禁止常驻挂载 related-session-enter，否则退场与卸载空档会二次重播打开动画",
+    );
+    assert.equal(
+      appSheet.hasDeclaration('[data-settings-overlay][data-settings-mobile="true"][data-settings-entering="true"]', "animation", /related-session-enter/),
+      true,
+      "手机设置覆盖层须仅在 [data-settings-entering='true'] 入场期播放 related-session-enter",
+    );
+    assert.equal(
+      appSheet.hasDeclaration(
+        '[data-settings-overlay][data-settings-mobile="true"][data-settings-leaving="true"]',
+        "animation",
+        /related-session-exit.*forwards/,
+      ),
+      true,
+      "手机设置覆盖层退场期须声明 related-session-exit forwards 保持屏外终态",
+    );
+    assert.equal(
+      appSheet.hasDeclaration(".workspace.related-session-view:is(.related-session-prepared, .related-session-entered) > .conversation", "animation", "none"),
+      true,
+      "关联会话整页入场收敛（.related-session-entered）后须停用常驻动画，防止外层工作区显隐恢复时二次滑入",
+    );
 
     // 2) WorkspaceApp.tsx：桌面端点击左侧主导航切离设置页前，须对设置页内 activeElement 同步调用 blur()
     const { src: appSrc, exports: appMod } = await loadTsxModuleInNode("apps/elves-workspace/src/workspace/WorkspaceApp.tsx", createWorkspaceAppTestScope(), [

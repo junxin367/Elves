@@ -53,6 +53,9 @@ export function SettingsStage({ mobile, entering, onEnterSettled, className, chi
       {...dataAttributes}
       data-settings-overlay={mobile ? "true" : undefined}
       data-settings-mobile={mobile ? "true" : undefined}
+      // 仅在入场阶段挂载 data-settings-entering="true" 触发 220ms 右滑入场，入场收敛后移除，
+      // 防止退场结束至组件异步卸载的空档回退匹配常驻入场规则导致设置页在合成器线程二次滑入重开。
+      data-settings-entering={mobile && entering ? "true" : undefined}
       onAnimationEnd={mobile ? handleAnimationEnd : undefined}
       className={cn(className, mobile && "absolute inset-0")}
     >

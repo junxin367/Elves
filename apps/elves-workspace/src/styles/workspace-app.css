@@ -546,7 +546,9 @@
   will-change: transform, opacity;
 }
 
-.workspace.related-session-view.related-session-prepared > .conversation {
+/* 关联整页由侧边创建等待页原地接替（.related-session-prepared）或首次 220ms 滑入已完成（.related-session-entered）后停用常驻入场动画，
+ * 防止外层 .workspace 切往设置/远程会话 hidden 再恢复可见（display: none -> flex）时无故重播 220ms 右滑入场。 */
+.workspace.related-session-view:is(.related-session-prepared, .related-session-entered) > .conversation {
   animation: none;
 }
 
@@ -610,14 +612,18 @@
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  [data-settings-overlay][data-settings-mobile="true"] {
+  /* 仅在入场期（data-settings-entering="true"）挂载 related-session-enter，稳态回归无动画；
+   * 退场期（data-settings-leaving="true"）保持 forwards 终态直至节点卸载，杜绝退场完成与路由卸载之间回退触发二次打开与关闭动画。 */
+  [data-settings-overlay][data-settings-mobile="true"][data-settings-entering="true"] {
     transform-origin: right center;
     animation: related-session-enter var(--motion-enter-ms, 220ms) var(--motion-ease-enter, cubic-bezier(0.22, 1, 0.36, 1));
     will-change: transform, opacity;
   }
 
   [data-settings-overlay][data-settings-mobile="true"][data-settings-leaving="true"] {
+    transform-origin: right center;
     animation: related-session-exit var(--motion-exit-ms, 165ms) var(--motion-ease-exit, cubic-bezier(0.4, 0, 1, 1)) forwards;
+    will-change: transform, opacity;
   }
 }
 

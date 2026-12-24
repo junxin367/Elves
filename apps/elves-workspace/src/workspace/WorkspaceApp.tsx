@@ -1,5 +1,5 @@
 import { Button, GlobalTextContextMenu, Icon, SkeletonLine, Tooltip, cn, copyText, showToast } from "@elves/ui";
-import { type CSSProperties, type TransitionEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { type AnimationEvent, type CSSProperties, type TransitionEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { DiffSelectionQuotePayload } from "../engines/diff/diffQuoteSelection";
 import { DEFAULT_LEFT_PANEL_WIDTH_PX, type PanelPushControllerState, createPanelMotionAnchorOrchestrator } from "../engines/panel/index";
 import { createPanelPushController } from "../engines/panel/panelPushController";
@@ -700,10 +700,12 @@ export function WorkspaceApp({
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [readerResizing, setReaderResizing] = useState(false);
   const [initialRelatedPrepared, setInitialRelatedPrepared] = useState(() => Boolean(relatedHeader));
+  const [relatedEntered, setRelatedEntered] = useState(() => Boolean(relatedHeader));
   const settingsStage = useSettingsStageTransition();
   const openSidebarBtnRef = useRef<HTMLButtonElement | null>(null);
   const mobileSettingsButtonRef = useRef<HTMLButtonElement | null>(null);
   const settingsFromRef = useRef<MainNavRouteId>("sessions");
+  const settingsBackHandlerRef = useRef<(() => boolean) | null>(null);
   const pendingSettingsBackFocusRef = useRef<{ readonly mobile: boolean; readonly destination: MainNavRouteId } | null>(null);
   const appRootRef = useRef<HTMLDivElement | null>(null);
   const workspaceStageRef = useRef<HTMLDivElement | null>(null);
@@ -795,13 +797,31 @@ export function WorkspaceApp({
   const safeRoute = resolveSafeNavRoute(navigation.platform, rawRoute, {
     desktopRemoteAccess: navigation.desktopRemoteAccess,
   });
+  // 外部受控路由（如提示词优化缺模型跳转设置页）直接将 safeRoute 从 sessions 切入 settings 时，同步补齐手机滑入阶段标记；
+  // 真实切离 settings 落地后再统一 settle，避免异步离开守卫等待期间提前把 transition 置空而引起底层工作区单帧 hidden 闪烁。
+  const prevSafeRouteForStageRef = useRef<MainNavRouteId>(safeRoute);
+  if (prevSafeRouteForStageRef.current !== safeRoute) {
+    const prevSafe = prevSafeRouteForStageRef.current;
+    prevSafeRouteForStageRef.current = safeRoute;
+    const reducedMotion = typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches === true;
+    if (useMobileBottomNav && prevSafe === "sessions" && safeRoute === "settings" && !reducedMotion) {
+      if (settingsStage.transition !== "entering") {
+        settingsStage.beginEnter();
+      }
+    } else if (safeRoute !== "settings" && settingsStage.transition !== null) {
+      settingsStage.settle();
+    }
+  }
   // 按 6072e9be6 恢复（LP-0613）：旧位置 assets/harness/features/main-navigation.js:67；同步当前有效路由至 protocol/core/state 单一真相源。
   useEffect(() => {
     setCoreActiveRoute(safeRoute, "main-navigation");
     if (safeRoute !== "settings") {
       settingsFromRef.current = safeRoute;
+      if (settingsStage.transition !== null) {
+        settingsStage.settle();
+      }
     }
-  }, [safeRoute]);
+  }, [safeRoute, settingsStage.settle, settingsStage.transition]);
 
   // 按 6072e9be6 恢复（LP-0203）：旧位置 assets/harness/features/main-navigation.js:185-189；
   // 等待 React 提交解除 workspace-sessions-stage 的 hidden/inert 后再回焦目标按钮，避免聚焦被 inert 静默忽略。
@@ -863,9 +883,10 @@ export function WorkspaceApp({
       }
       // 用户要求（2026-12-09）：手机端进入设置页 220ms 滑入期间保留底层原工作区可见（置 inert 禁交互），避免左侧露出空白区域；
       // 入场动画结束（SettingsStage animationend 或 280ms 兜底）后再隐藏底层工作区。
-      if (useMobileBottomNav && resolved === "settings" && isSessionsActive) {
+      const reducedMotion = typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches === true;
+      if (useMobileBottomNav && resolved === "settings" && isSessionsActive && !reducedMotion) {
         settingsStage.beginEnter();
-      } else {
+      } else if (controlledRoute === undefined || resolved === "settings") {
         settingsStage.settle();
       }
 
@@ -955,6 +976,17 @@ export function WorkspaceApp({
     returnToSessions:
       globalInputHooks?.returnToSessions ??
       (() => {
+        // Android MainActivity 在 window 上直接派发 elves-native-back（AT_TARGET 阶段按监听注册顺序触发）：
+        // 早挂载的 useShellGlobalInput 先于延迟挂载的 SettingsPage 收到事件，必须优先委托已挂载的 SettingsPage 执行二级 API 子页分层返回与 165ms 右滑退场动画，
+        // 仅在设置模块尚未挂载（加载中/错误态）时回退 handleSettingsBack。
+        if (safeRoute === "settings") {
+          if (settingsBackHandlerRef.current) {
+            settingsBackHandlerRef.current();
+          } else {
+            handleSettingsBack();
+          }
+          return;
+        }
         handleSelectRoute("sessions");
       }),
     isSessionWindow: navigation.isSessionWindow === true,
@@ -998,7 +1030,8 @@ export function WorkspaceApp({
       onLoadThreadOpenInTargets: bridgedLoadThreadOpenInTargets,
       onOpenThreadInTarget: bridgedOpenThreadInTarget,
       onOpenSettings: () => {
-        if (useMobileBottomNav && isSessionsActive) {
+        const reducedMotion = typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches === true;
+        if (useMobileBottomNav && isSessionsActive && !reducedMotion) {
           settingsStage.beginEnter();
         }
         if (sidebar.onOpenSettings) {
@@ -1204,6 +1237,37 @@ export function WorkspaceApp({
   };
 
   const [relatedBackPending, setRelatedBackPending] = useState(false);
+  const relatedSessionKey = relatedHeader ? `${relatedHeader.kind}:${conversation.pane.threadId ?? ""}` : "";
+  const prevRelatedSessionKeyRef = useRef(relatedSessionKey);
+  if (prevRelatedSessionKeyRef.current !== relatedSessionKey) {
+    prevRelatedSessionKeyRef.current = relatedSessionKey;
+    const skipEnterAnim =
+      !relatedHeader ||
+      relatedPrepared ||
+      initialRelatedPrepared ||
+      (typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches === true);
+    if (relatedEntered !== skipEnterAnim) {
+      setRelatedEntered(skipEnterAnim);
+    }
+  }
+
+  // 关联整页首次 220ms 右滑入场完成（animationend 或 280ms 兜底）后收敛为 .related-session-entered，
+  // 防止后续从设置页/远程会话页切回（.workspace 从 hidden 恢复可见）时再次重播入场滑入动画。
+  useEffect(() => {
+    if (!relatedHeader || relatedEntered) return;
+    const timer = setTimeout(() => setRelatedEntered(true), 280);
+    return () => clearTimeout(timer);
+  }, [relatedEntered, relatedHeader, relatedSessionKey]);
+
+  const handleConversationAnimationEnd = useCallback(
+    (event: AnimationEvent<HTMLDivElement>) => {
+      if (event.target !== event.currentTarget || event.animationName !== "related-session-enter") return;
+      if (relatedHeader && !relatedEntered) {
+        setRelatedEntered(true);
+      }
+    },
+    [relatedEntered, relatedHeader],
+  );
 
   // 按 6072e9be6 恢复（LP-0681）：旧位置 assets/harness/features/session/related.js:160，进入关联会话整页时收起移动端侧栏抽屉。
   useEffect(() => {
@@ -1344,6 +1408,7 @@ export function WorkspaceApp({
           // 按 6072e9be6 恢复（LP-0681）：旧位置 assets/harness/features/session/related.js:156-160，同步关联整页、原地预备与只读子智能体工作区类名。
           Boolean(relatedHeader) && "related-session-view",
           Boolean(relatedHeader) && (relatedPrepared || initialRelatedPrepared) && "related-session-prepared",
+          Boolean(relatedHeader) && relatedEntered && "related-session-entered",
           relatedHeader?.kind === "subagent" && "related-session-readonly",
           isDesktopGrid && "workspace-desktop-grid",
           isDesktopGrid && isLeftVisuallyCollapsed && "sidebar-collapsed",
@@ -1410,7 +1475,10 @@ export function WorkspaceApp({
           </div>
         ) : null}
 
-        <div className="conversation flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+        <div
+          className="conversation flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+          onAnimationEnd={relatedHeader ? handleConversationAnimationEnd : undefined}
+        >
           {/* 用户要求（2026-12-20 & 基线 features.css:2237）：手机/Android 关联会话整页覆盖在下层会话菜单（18 层）之上，
               由 workspace-app.css 保留不透明 var(--bg) 与 isolation: isolate 阻隔下层菜单透出，开启背景图片时同步镜像整窗底图。 */}
           {Boolean(relatedHeader) ? (
@@ -1622,6 +1690,10 @@ export function WorkspaceApp({
                   {...settingsProps}
                   // 用户要求手机网页 / Android 设置页顶部保留关闭按钮：与基线 main-navigation.js:288 同口径，复用 useMobileBottomNav 判定。
                   mobileOverlay={settingsProps?.mobileOverlay ?? useMobileBottomNav}
+                  onRegisterBackHandler={handler => {
+                    settingsBackHandlerRef.current = handler;
+                    settingsProps?.onRegisterBackHandler?.(handler);
+                  }}
                   onBeforeBack={() => {
                     settingsProps?.onBeforeBack?.();
                     if (mobileSettingsOverlay) settingsStage.beginLeave();

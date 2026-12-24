@@ -4249,7 +4249,13 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   const handleSelectRoute = useCallback(
     async (nextRoute: MainNavRouteId): Promise<boolean> => {
       if (nextRoute === activeRoute) return true;
-      if (leaveGuardRef.current && !(await Promise.resolve(leaveGuardRef.current()))) return false;
+      // 对齐 6072e9be6 main-navigation.js:211-229：仅当离开守卫返回 Promise（如存在未保存 API 子页异步确认框）时才 await，
+      // 同步返回 true 时在同一事件批次内直接提交 setActiveRoute，消除微任务拆批造成的退场后残留帧与底层工作区单帧显隐闪烁。
+      if (leaveGuardRef.current) {
+        const guardResult = leaveGuardRef.current();
+        const allowed = guardResult && typeof (guardResult as PromiseLike<boolean>).then === "function" ? await guardResult : Boolean(guardResult);
+        if (!allowed) return false;
+      }
       setActiveRoute(nextRoute);
       syncNoticeOwner();
       return true;

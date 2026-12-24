@@ -57,6 +57,8 @@ export interface SettingsPageProps {
   onBack?: () => void;
   /** 向宿主 main-navigation.js 注册离开守卫（如单实例 API 设置子页存在未保存修改） */
   onRegisterLeaveGuard?: (guard: (() => boolean | Promise<boolean>) | null) => void;
+  /** 向宿主壳层注册带二级子页分层拦截与 165ms 滑出退场的返回处理器（对齐 6072e9be6 Android elves-native-back 退场路径） */
+  onRegisterBackHandler?: (handler: (() => boolean) | null) => void;
   className?: string;
 }
 
@@ -231,13 +233,16 @@ function useSettingsBackTransition({
 
     let finished = false;
     let timerId: ReturnType<typeof setTimeout> | null = null;
-    const cleanup = () => {
+    const detachListeners = () => {
       if (timerId !== null) {
         clearTimeout(timerId);
         timerId = null;
       }
       screen.removeEventListener("animationend", handleAnimEnd);
       screen.removeEventListener("animationcancel", handleAnimEnd);
+    };
+    const cleanupOnUnmount = () => {
+      detachListeners();
       screen.inert = false;
       delete screen.dataset.settingsLeaving;
       leavingRef.current = false;
@@ -246,7 +251,10 @@ function useSettingsBackTransition({
     const finish = () => {
       if (finished) return;
       finished = true;
-      cleanup();
+      detachListeners();
+      // 对齐 6072e9be6 dialog.js:1113-1141 与 DESIGN.md 第 99.4 条：
+      // 退场结束回调 onBack() 前严禁提前 delete screen.dataset.settingsLeaving 或解除 inert，
+      // 保持 forwards 屏外终态（translate3d(100%,0,0) opacity:0）直至宿主完成路由卸载，防止异步渲染空档重播入场动画导致“关闭→再打开→再关闭”。
       onBack?.();
     };
     const handleAnimEnd = (event: AnimationEvent) => {
@@ -257,29 +265,35 @@ function useSettingsBackTransition({
     screen.addEventListener("animationend", handleAnimEnd);
     screen.addEventListener("animationcancel", handleAnimEnd);
     timerId = setTimeout(finish, MOBILE_EXIT_FALLBACK_MS);
-    leaveCleanupRef.current = cleanup;
+    leaveCleanupRef.current = cleanupOnUnmount;
   }, [onBack, onBeforeBack, rootRef]);
 
   const requestBack = useCallback(() => {
     void guardApiSubpageLeave(executeBack);
   }, [executeBack, guardApiSubpageLeave]);
 
+  const tryConsumeBackRequest = useCallback(
+    (options?: { readonly isKeyboardEscape?: boolean; readonly target?: EventTarget | null }): boolean => {
+      if (useOverlayStore.getState().hasOpenOverlay() || hasActiveDomOverlay()) return false;
+      if (options?.isKeyboardEscape && shouldYieldEscapeToTarget(options.target ?? null)) return false;
+      if (apiSubpageControllerRef.current?.handleEscape()) {
+        return true;
+      }
+      if (!onBack) return false;
+      requestBack();
+      return true;
+    },
+    [apiSubpageControllerRef, onBack, requestBack],
+  );
+
   // Esc 与 Android 原生返回有序仲裁：先礼让弹窗/取色器/下拉，其次由 API 子页消费，最后返回宿主页面。
   useEffect(() => {
     if (typeof window === "undefined") return;
     const consumeIfPossible = (event: Event, isKeyboardEscape: boolean) => {
       if (event.defaultPrevented) return;
-      if (useOverlayStore.getState().hasOpenOverlay() || hasActiveDomOverlay()) return;
-      if (isKeyboardEscape && shouldYieldEscapeToTarget(event.target)) return;
-      if (apiSubpageControllerRef.current?.handleEscape()) {
-        event.preventDefault();
-        event.stopImmediatePropagation();
-        return;
-      }
-      if (!onBack) return;
+      if (!tryConsumeBackRequest({ isKeyboardEscape, target: event.target })) return;
       event.preventDefault();
       event.stopImmediatePropagation();
-      requestBack();
     };
     const handleEscape = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.isComposing) return;
@@ -292,9 +306,9 @@ function useSettingsBackTransition({
       window.removeEventListener("keydown", handleEscape, true);
       window.removeEventListener("elves-native-back", handleNativeBack, true);
     };
-  }, [apiSubpageControllerRef, onBack, requestBack]);
+  }, [tryConsumeBackRequest]);
 
-  return { guardApiSubpageLeave, requestBack };
+  return { guardApiSubpageLeave, requestBack, tryConsumeBackRequest };
 }
 
 /**
@@ -316,6 +330,7 @@ export function SettingsPage({
   onBeforeBack,
   onBack,
   onRegisterLeaveGuard,
+  onRegisterBackHandler,
   className,
 }: SettingsPageProps) {
   const bridge = useMemo(() => providedBridge ?? createNoopSettingsRuntimeBridge(), [providedBridge]);
@@ -397,12 +412,20 @@ export function SettingsPage({
     };
   }, [onRegisterLeaveGuard]);
 
-  const { guardApiSubpageLeave, requestBack } = useSettingsBackTransition({
+  const { guardApiSubpageLeave, requestBack, tryConsumeBackRequest } = useSettingsBackTransition({
     rootRef,
     onBeforeBack: effectiveOnBeforeBack,
     onBack: effectiveOnBack,
     apiSubpageControllerRef,
   });
+
+  useEffect(() => {
+    if (!onRegisterBackHandler) return;
+    onRegisterBackHandler(() => tryConsumeBackRequest({ isKeyboardEscape: false }));
+    return () => {
+      onRegisterBackHandler(null);
+    };
+  }, [onRegisterBackHandler, tryConsumeBackRequest]);
 
   const commitPageChange = useCallback(
     (nextPage: SettingsPageId) => {
