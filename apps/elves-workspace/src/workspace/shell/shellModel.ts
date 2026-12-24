@@ -4,6 +4,7 @@ import { copySessionId, formatSessionIdForCopy as rawFormatSessionIdForCopy } fr
 import { sessionStatusPresentation, sessionWaitingDetails } from "../../../../../assets/harness/session-status.js";
 import { type FlattenedSidebarItem, flattenSidebarTree, type VirtualSidebarProjectGroup, type VirtualSidebarThread } from "../../engines/virtual/sidebarTree";
 import type { SidebarThreadSummary, WorkspaceInstanceSummary } from "../../stores/sessionStore";
+import { isWslExecutionInstance } from "./openInModel";
 
 export { copySessionId };
 
@@ -652,6 +653,7 @@ export interface InstanceFilterSummary {
   readonly label: string;
   readonly ariaLabel: string;
   readonly iconBackend: "all" | "codex" | "claude" | "antigravity";
+  readonly isWsl: boolean;
   readonly selectedCount: number;
   readonly isAll: boolean;
 }
@@ -664,6 +666,7 @@ export function getInstanceFilterSummary(filter: InstanceFilterValue, instances:
       label: "全部会话",
       ariaLabel: "筛选会话实例：全部会话",
       iconBackend: "all",
+      isWsl: false,
       selectedCount: 0,
       isAll: true,
     };
@@ -678,6 +681,7 @@ export function getInstanceFilterSummary(filter: InstanceFilterValue, instances:
       label,
       ariaLabel: `筛选会话实例：${label}`,
       iconBackend,
+      isWsl: isWslExecutionInstance(matched?.id ?? singleId, matched?.wslDistribution),
       selectedCount: 1,
       isAll: false,
     };
@@ -687,6 +691,7 @@ export function getInstanceFilterSummary(filter: InstanceFilterValue, instances:
     label,
     ariaLabel: `筛选会话实例：${label}`,
     iconBackend: "all",
+    isWsl: false,
     selectedCount: normalized.length,
     isAll: false,
   };

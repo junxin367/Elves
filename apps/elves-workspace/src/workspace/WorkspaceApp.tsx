@@ -419,6 +419,8 @@ export interface WorkspaceAppProps {
   readonly conversationSubtitle?: string;
   /** 已选会话所属实例后端（用于 #thread-backend-icon；新建/欢迎页传空不渲染旧品牌） */
   readonly conversationBackend?: string | null;
+  /** 已选会话是否运行在 WSL 实例下（用于 #thread-backend-icon 切换方案 3 全彩融合标识） */
+  readonly conversationIsWsl?: boolean;
   /** 是否处于新建会话态（新建态不渲染旧会话品牌图标，仅展示环境说明） */
   readonly creatingConversation?: boolean;
   /** 顶栏网络延迟探测指示器状态（#connection-state） */
@@ -679,6 +681,7 @@ export function WorkspaceApp({
   conversationTitle,
   conversationSubtitle,
   conversationBackend,
+  conversationIsWsl = false,
   creatingConversation = false,
   connectionIndicator,
   openIn,
@@ -1464,7 +1467,7 @@ export function WorkspaceApp({
                         data-tauri-drag-region={macDragRegion}
                         className="inline-flex shrink-0 items-center justify-center text-[1rem] leading-none max-[760px]:text-[0.85714rem]"
                       >
-                        <InstanceBackendIcon backend={conversationBackend} size="1em" />
+                        <InstanceBackendIcon backend={conversationBackend} isWsl={conversationIsWsl} size="1em" />
                       </span>
                     ) : null}
                     <h2

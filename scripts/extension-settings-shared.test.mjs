@@ -312,12 +312,17 @@ test("React 扩展设置页公共能力：环境分组图标、表单槽位 SPAN
     const text = dialog?.textContent || "";
     const idLabelEl = [...dialog.querySelectorAll("span, label")].find(el => (el.textContent || "").includes("服务名称（ID）"));
     const disabledCb = dialog?.querySelector('[role="checkbox"][aria-label*="Debian"]');
-    const offlineRow = [...dialog.querySelectorAll("div")].find(el => (el.textContent || "").includes("Debian") && (el.textContent || "").includes("离线"));
+    const offlineRow = [...dialog.querySelectorAll("div")]
+      .filter(el => (el.textContent || "").includes("Debian") && (el.textContent || "").includes("离线"))
+      .at(-1);
+    const offlineClaudeSvg = offlineRow?.querySelector('svg[data-backend="claude"]');
     return {
       idLabelTag: idLabelEl?.tagName || "",
       initialAlerts: dialog?.querySelectorAll('[role="alert"]').length ?? -1,
       hasOfflineBadge: text.includes("离线"),
-      offlineHasClaudeSvg: Boolean(offlineRow?.querySelector('svg[data-backend="claude"]')),
+      offlineHasClaudeSvg: Boolean(offlineClaudeSvg),
+      offlineClaudeIcon: offlineClaudeSvg?.getAttribute("data-icon") || "",
+      offlineClaudeWsl: offlineClaudeSvg?.getAttribute("data-wsl") || "",
       debianDisabled: disabledCb?.getAttribute("aria-disabled") === "true" || disabledCb?.hasAttribute("disabled") || !disabledCb,
     };
   })()`);
@@ -325,6 +330,8 @@ test("React 扩展设置页公共能力：环境分组图标、表单槽位 SPAN
   assert.equal(modalCommonCheck.initialAlerts, 0, "新增弹窗默认不得挂载 [role=alert] 错误节点");
   assert.equal(modalCommonCheck.hasOfflineBadge, true, "目标实例选择器应为离线实例显示「离线」徽章");
   assert.equal(modalCommonCheck.offlineHasClaudeSvg, true, "离线实例芯片必须保留品牌 SVG 图标");
+  assert.equal(modalCommonCheck.offlineClaudeIcon, "claudeWsl", "WSL 离线实例应使用方案 3 融合图标 claudeWsl");
+  assert.equal(modalCommonCheck.offlineClaudeWsl, "true", "WSL 离线实例 SVG 必须标注 data-wsl=true");
   assert.equal(modalCommonCheck.debianDisabled, true, "离线实例复选框不得允许勾选");
 
   // 提交空表单触发按需错误挂载，补填服务名后对应错误清除

@@ -533,6 +533,7 @@ export function ConversationPane(props: ConversationPaneProps & { readonly media
       {pane.paneKind === "subagent" ? (
         <SubagentMetaHeader
           backend={pane.backend}
+          instanceId={pane.instanceId}
           modelId={selectedModelId}
           modelLabel={selectedModel?.displayName || selectedModelId}
           effortLabel={formatReasoningEffortLabel(reasoningEffort)}

@@ -76,7 +76,7 @@ export function InstanceSourceChips({ sourceIds, instances }: { sourceIds: reado
             key={id}
             className={cn("inline-flex items-center gap-1 rounded-full border border-line bg-control-hover/70 px-2 py-0.5 text-fg-secondary", FS_XS)}
           >
-            {inst ? <MatrixBrandIcon backend={inst.backend} size={12} /> : null}
+            {inst ? <MatrixBrandIcon backend={inst.backend} isWsl={inst.isWsl} instanceId={inst.id} wslDistribution={inst.distribution} size={12} /> : null}
             <span>{inst ? formatInstanceDisplayLabel(inst) : id}</span>
           </span>
         );
@@ -114,7 +114,7 @@ export function TargetInstancesField({
               <Tooltip key={inst.id} delay={350} content={<RichTooltipContent title={disp} text={inst.error || "实例离线或配置文件不可访问"} />}>
                 <div className="flex items-center justify-between gap-2 rounded-[var(--radius-control,8px)] border border-line/70 bg-control-hover/40 px-2.5 py-2 opacity-65">
                   <span className={cn("inline-flex min-w-0 items-center gap-1.5 text-muted", FS_SM)}>
-                    <MatrixBrandIcon backend={inst.backend} size={14} />
+                    <MatrixBrandIcon backend={inst.backend} isWsl={inst.isWsl} instanceId={inst.id} wslDistribution={inst.distribution} size={14} />
                     <span className="truncate">{disp}</span>
                   </span>
                   <Badge variant="warning" size="sm">
@@ -141,7 +141,7 @@ export function TargetInstancesField({
                 aria-label={ariaLabelForInstance(inst)}
                 onCheckedChange={next => onToggle(inst.id, Boolean(next))}
               />
-              <MatrixBrandIcon backend={inst.backend} size={14} />
+              <MatrixBrandIcon backend={inst.backend} isWsl={inst.isWsl} instanceId={inst.id} wslDistribution={inst.distribution} size={14} />
               <span className={cn("min-w-0 flex-1 truncate text-fg", FS_SM)}>{disp}</span>
             </label>
           );
@@ -183,7 +183,9 @@ function McpInstanceDiffsCallout({
             <div key={diff.instanceId} className="flex flex-col gap-1 rounded-[6px] border border-line/70 bg-bg/70 px-2.5 py-1.5">
               <div className="flex flex-wrap items-center gap-2">
                 <span className={cn("inline-flex items-center gap-1 font-medium text-fg", FS_XS)}>
-                  {inst ? <MatrixBrandIcon backend={inst.backend} size={12} /> : null}
+                  {inst ? (
+                    <MatrixBrandIcon backend={inst.backend} isWsl={inst.isWsl} instanceId={inst.id} wslDistribution={inst.distribution} size={12} />
+                  ) : null}
                   <span>{inst ? formatInstanceDisplayLabel(inst) : diff.instanceId}</span>
                 </span>
                 <span className={cn("text-muted", FS_XS)}>{diff.summary?.length ? diff.summary.join("；") : "原生配置与统一仓库不同"}</span>
@@ -872,7 +874,9 @@ function McpImportItemCard({
                     />
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        {inst ? <MatrixBrandIcon backend={inst.backend} size={13} /> : null}
+                        {inst ? (
+                          <MatrixBrandIcon backend={inst.backend} isWsl={inst.isWsl} instanceId={inst.id} wslDistribution={inst.distribution} size={13} />
+                        ) : null}
                         <span className={cn("font-medium text-fg", FS_SM)}>{inst ? formatInstanceDisplayLabel(inst) : opt.instanceId}</span>
                         {opt.variantLabel ? (
                           <Badge variant="info" size="sm">

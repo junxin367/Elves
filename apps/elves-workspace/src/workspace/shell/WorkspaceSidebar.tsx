@@ -89,6 +89,7 @@ import {
   buildOpenInContextKey,
   createOpenInTargetsCache,
   filterOpenInTargetsForInstance,
+  isWslExecutionInstance,
   type OpenInTargetItem,
   type OpenInTargetsCache,
 } from "./openInModel";
@@ -490,10 +491,11 @@ function buildThreadOpenInSubmenuBinding(params: {
     if (filtered.length === 0) {
       return [{ id: "open-in-empty", label: "暂无可用打开方式", disabled: true }];
     }
+    const threadIsWsl = isWslExecutionInstance(thread.instanceId, thread.wslDistribution);
     return filtered.map(target => ({
       id: `open-in-target-${target.target}`,
       label: target.label,
-      icon: renderOpenInTargetIcon(target, "size-[1em]", explorerIconFallback),
+      icon: renderOpenInTargetIcon(target, "size-[1em]", explorerIconFallback, threadIsWsl),
       disabled: target.disabled === true || (!onOpenTarget && !onOpenLocalFallback),
       onSelect: () => {
         if (onOpenTarget) void onOpenTarget(thread, target);
@@ -1167,7 +1169,7 @@ function SidebarToolbar({
                           : "text-muted",
                   )}
                 >
-                  <InstanceBackendIcon backend={instanceSummary.iconBackend} size={16} />
+                  <InstanceBackendIcon backend={instanceSummary.iconBackend} isWsl={instanceSummary.isWsl} size={16} />
                   {instanceSummary.selectedCount > 1 ? (
                     <Badge
                       size="sm"
@@ -1793,7 +1795,7 @@ export function WorkspaceSidebar({
       ...enabledInstances.map(instance => ({
         id: instance.id,
         label: resolveInstanceDisplayName(instance),
-        icon: <InstanceBackendIcon backend={instance.backend} size={14} />,
+        icon: <InstanceBackendIcon backend={instance.backend} instanceId={instance.id} wslDistribution={instance.wslDistribution} size={14} />,
         role: "menuitemcheckbox" as const,
         checkable: true,
         selected: !isAllSelected && effectiveInstanceFilter.includes(instance.id),
@@ -2660,7 +2662,13 @@ export function WorkspaceSidebar({
         >
           {/* 对齐旧基线 sidebar/list.js:1536,1620,1841 与 conversation.css:426：项目/置顶/最近会话行均为单行，始终显示品牌图标与状态/删除悬浮提示。 */}
           <div title={titleTooltip} className="flex min-w-0 flex-1 items-center gap-[3px]">
-            <InstanceBackendIcon backend={threadBackend} size="1em" className="shrink-0" />
+            <InstanceBackendIcon
+              backend={threadBackend}
+              instanceId={thread.instanceId}
+              wslDistribution={thread.wslDistribution}
+              size="1em"
+              className="shrink-0"
+            />
             <span className="min-w-0 flex-1 truncate">{titleText}</span>
           </div>
 

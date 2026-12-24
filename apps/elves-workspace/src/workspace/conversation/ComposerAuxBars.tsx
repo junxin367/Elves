@@ -29,6 +29,7 @@ import {
 } from "../useWorkspaceRootAux";
 import { pendingFeedbackReady } from "../../protocol/composer/send-state";
 import { goalComposerReceiptMessage, goalRecordThreadId } from "../../protocol/goal/state";
+import { InstanceBackendIcon } from "../shell/ShellIcons";
 import type { NewChatInstanceOption } from "./ComposerBanners";
 import { ComposerHoverTooltip } from "./ComposerToolbarMenus";
 import { type ComposerModelCapability, resolveComposerReasoningEffortOptions } from "./composerModel";
@@ -94,7 +95,7 @@ export function PromptOptimizationDialogBody({ dialog, effortOptions, effortValu
       dialog.instanceOptionSpecs.map(opt => ({
         value: opt.value,
         label: opt.label,
-        icon: opt.iconBackend ? <Icon name={opt.iconBackend} size="1em" /> : undefined,
+        icon: opt.iconBackend ? <InstanceBackendIcon backend={opt.iconBackend} instanceId={opt.value} size="1em" /> : undefined,
         disabled: opt.disabled,
       })),
     [dialog.instanceOptionSpecs],

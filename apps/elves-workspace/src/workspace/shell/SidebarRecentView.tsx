@@ -226,7 +226,13 @@ export function SidebarRecentView({
           <div className="thread-label flex min-w-0 items-center gap-[3px] leading-[20px]">
             {/* 用户要求 Codex、Claude 与 Antigravity 列表均显示对应品牌，置顶不再用通用聊天图标；最近列表仅在标题行放图标，与项目/置顶列表共用 1em 尺寸、3px 间距和文字居中对齐规则。（LP-0738 按 6072e9be6 恢复） */}
             {/* 对齐 6072e9be6 conversation.css:426：保留原品牌配色且按文字 1em 缩放，严禁叠加 text-muted 或 opacity-* 覆盖品牌色。 */}
-            <InstanceBackendIcon backend={threadBackend} size="1em" className="shrink-0" />
+            <InstanceBackendIcon
+              backend={threadBackend}
+              instanceId={thread.instanceId}
+              wslDistribution={thread.wslDistribution}
+              size="1em"
+              className="shrink-0"
+            />
             <span className="min-w-0 flex-1 truncate">{titleText}</span>
           </div>
           <span className="thread-project truncate text-[0.78571rem] font-normal leading-[16px] text-muted">{projectName}</span>

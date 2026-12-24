@@ -12,6 +12,7 @@ import {
   shouldResetSlashSuppressionForOptimization,
 } from "../runtime/composerController";
 import { type ClaudeGoalNoticeBannerModel, isClaudeGoalNoticeExpanded, setClaudeGoalNoticeExpanded } from "../workspaceViewProjectors";
+import { InstanceBackendIcon } from "../shell/ShellIcons";
 import { ComposerHoverTooltip } from "./ComposerToolbarMenus";
 import type { ConversationBackend, TranscriptItem } from "./conversationCoreModel";
 import { isUserInitiatedCompactFocus } from "./prosemirrorPromptBridgeHelpers";
@@ -157,7 +158,7 @@ export function NewChatCreationBar({
       instances.map(inst => ({
         value: inst.id,
         label: inst.label,
-        icon: <Icon name={inst.backend} size="1em" />,
+        icon: <InstanceBackendIcon backend={inst.backend} instanceId={inst.id} size="1em" />,
         disabled: inst.disabled || inst.ready === false,
       })),
     [instances],

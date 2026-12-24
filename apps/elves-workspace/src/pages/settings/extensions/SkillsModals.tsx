@@ -731,7 +731,7 @@ export function SkillDetailModal({ open, skill, fetchDetail, onCopy, onClose }: 
                     className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-control,8px)] border border-line bg-composer/35 px-3 py-2"
                   >
                     <span className={cn("inline-flex items-center gap-1.5 text-fg", FS_XS)}>
-                      <MatrixBrandIcon backend={item.backend} size={14} />
+                      <MatrixBrandIcon backend={item.backend} instanceId={item.instanceId} size={14} />
                       <span className="font-medium">{item.label || item.instanceId}</span>
                       {stateMeta ? (
                         <Badge variant={stateMeta.variant} size="sm">

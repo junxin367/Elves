@@ -246,9 +246,32 @@ export function ExtensionGlyph({ name, size = 16, className }: { name: Extension
   );
 }
 
-export function MatrixBrandIcon({ backend, size = 15, className }: { backend: ExtensionBackend | string; size?: number; className?: string }) {
+export function MatrixBrandIcon({
+  backend,
+  isWsl,
+  instanceId,
+  wslDistribution,
+  size = 15,
+  className,
+}: {
+  backend: ExtensionBackend | string;
+  isWsl?: boolean;
+  instanceId?: string | null;
+  wslDistribution?: string | null;
+  size?: number;
+  className?: string;
+}) {
   const b = String(backend || "").toLowerCase();
-  return <InstanceBrandIcon backend={b} size={size} className={cn(b === "antigravity" && "text-[#3186ff]", b === "codex" && "text-fg", className)} />;
+  return (
+    <InstanceBrandIcon
+      backend={b}
+      isWsl={isWsl}
+      instanceId={instanceId}
+      wslDistribution={wslDistribution}
+      size={size}
+      className={cn(b === "antigravity" && "text-[#3186ff]", b === "codex" && "text-fg", className)}
+    />
+  );
 }
 
 /**
@@ -774,7 +797,7 @@ function MatrixDesktopTable({ view }: { view: MatrixViewProps }) {
                         !inst.available && "opacity-[0.58]",
                       )}
                     >
-                      <MatrixBrandIcon backend={inst.backend} size={16} />
+                      <MatrixBrandIcon backend={inst.backend} isWsl={inst.isWsl} instanceId={inst.id} wslDistribution={inst.distribution} size={16} />
                       {!iconOnly ? <span className="max-w-[96px] truncate font-semibold leading-none text-fg">{inst.name}</span> : null}
                       <span className={cn("inline-flex items-center justify-center font-semibold leading-none tabular-nums", FS_XS, countCls)}>
                         {inst.available ? String(count) : spec.offline}
@@ -886,7 +909,7 @@ function MatrixMobileCards({ view }: { view: MatrixViewProps }) {
                             {checked ? <Icon name="check" size={10} strokeWidth={2.2} /> : null}
                           </span>
                         )}
-                        <MatrixBrandIcon backend={inst.backend} size={15} />
+                        <MatrixBrandIcon backend={inst.backend} isWsl={inst.isWsl} instanceId={inst.id} wslDistribution={inst.distribution} size={15} />
                       </button>
                     </CellTip>
                   );

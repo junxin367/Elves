@@ -64,7 +64,7 @@ export function buildNamingInstanceOptions(instances: readonly SettingsInstanceR
     return {
       value: inst.id,
       label: blocked ? `${label}（暂不可用）` : label,
-      icon: <InstanceBrandIcon backend={inst.backend} size={14} />,
+      icon: <InstanceBrandIcon backend={inst.backend} instanceId={inst.id} wslDistribution={inst.distribution} size={14} />,
       disabled: blocked || !inst.ready || Boolean(inst.error),
     };
   });
@@ -76,7 +76,14 @@ export function buildNamingInstanceOptions(instances: readonly SettingsInstanceR
     options.push({
       value: selectedId,
       label: fallbackLabel,
-      icon: <InstanceBrandIcon backend={known?.backend || selectedId.split(":")[0] || "codex"} size={14} />,
+      icon: (
+        <InstanceBrandIcon
+          backend={known?.backend || selectedId.split(":")[0] || "codex"}
+          instanceId={selectedId}
+          wslDistribution={known?.distribution}
+          size={14}
+        />
+      ),
       disabled: true,
     });
   }

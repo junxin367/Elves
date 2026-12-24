@@ -133,14 +133,45 @@
     color: var(--text);
   }
 
+  /* 用户选定 WSL 实例融合图标方案 3（右下负空间咬合 · 全彩 Tux 企鹅）：
+   * 浅色主题使用深炭羽身，深色主题切换为冷炭灰羽身配细亮缘与高对比明黄嘴脚，避免深底融底；
+   * 仅作用于 Icon.tsx 中 codexWsl / claudeWsl / antigravityWsl，不干扰主品牌 currentColor 着色。 */
+  :root {
+    --wsl-tux-body: #23272f;
+    --wsl-tux-rim: transparent;
+    --wsl-tux-belly: #ffffff;
+    --wsl-tux-eye: #1a1c1f;
+    --wsl-tux-beak: #f59e0b;
+    --wsl-tux-feet: #f59e0b;
+  }
+
   :root[data-theme="dark"] [data-backend="codex"],
   .dark [data-backend="codex"] {
     color: #ffffff;
   }
 
+  :root[data-theme="dark"],
+  .dark {
+    --wsl-tux-body: #3e4656;
+    --wsl-tux-rim: rgba(255, 255, 255, 0.24);
+    --wsl-tux-belly: #f8fafc;
+    --wsl-tux-eye: #1e2430;
+    --wsl-tux-beak: #fbbf24;
+    --wsl-tux-feet: #fbbf24;
+  }
+
   @media (prefers-color-scheme: dark) {
     :root:not([data-theme="light"]):not(.light) [data-backend="codex"] {
       color: #ffffff;
+    }
+
+    :root:not([data-theme="light"]):not(.light) {
+      --wsl-tux-body: #3e4656;
+      --wsl-tux-rim: rgba(255, 255, 255, 0.24);
+      --wsl-tux-belly: #f8fafc;
+      --wsl-tux-eye: #1e2430;
+      --wsl-tux-beak: #fbbf24;
+      --wsl-tux-feet: #fbbf24;
     }
   }
 

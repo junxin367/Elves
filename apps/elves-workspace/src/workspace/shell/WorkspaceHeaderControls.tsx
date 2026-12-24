@@ -9,6 +9,7 @@ import {
   computeOpenInMenuPosition,
   filterOpenInTargetsForInstance,
   formatConnectionIndicatorText,
+  isWslExecutionInstance,
   normalizeOpenInLaunchResult,
   resolveOpenInCliOccupancyDecision,
   resolveOpenInFallbackIconKind,
@@ -245,7 +246,7 @@ export function ConnectionStateButton({ state, className }: { state: WorkspaceCo
   );
 }
 
-function OpenInFallbackGlyph({ targetId, sizeClass }: { readonly targetId: string; readonly sizeClass: string }) {
+function OpenInFallbackGlyph({ targetId, sizeClass, isWsl }: { readonly targetId: string; readonly sizeClass: string; readonly isWsl?: boolean }) {
   // 对齐 6072e9be6 features/session/open-in.js:53-63,127-138 & features.css:564-575：
   // 无实际程序 PNG 原图时按目标 ID 渲染对应品牌矢量/徽标与语义色，避免统一回退灰阶外链图标。
   if (targetId === "vscode") {
@@ -355,7 +356,7 @@ function OpenInFallbackGlyph({ targetId, sizeClass }: { readonly targetId: strin
   const fallbackKind = resolveOpenInFallbackIconKind(targetId);
   if (fallbackKind === "codex" || fallbackKind === "claude" || fallbackKind === "antigravity") {
     const cliColor = fallbackKind === "claude" ? "text-[#d97757]" : fallbackKind === "antigravity" ? "text-[#3186ff]" : "text-fg dark:text-white";
-    return <InstanceBackendIcon backend={fallbackKind} className={cn(sizeClass, cliColor)} />;
+    return <InstanceBackendIcon backend={fallbackKind} isWsl={isWsl} className={cn(sizeClass, cliColor)} />;
   }
   const terminalColor = targetId === "gitBash" ? "text-[#ee7054]" : targetId === "cmder" ? "text-[#377332] dark:text-[#a3cda0]" : undefined;
   return <Icon name={fallbackKind} className={cn(sizeClass, terminalColor)} />;
@@ -365,10 +366,12 @@ function OpenInTargetIcon({
   target,
   sizeClass,
   explorerIconFallback,
+  isWsl,
 }: {
   readonly target: OpenInTargetItem;
   readonly sizeClass: string;
   readonly explorerIconFallback?: string | null;
+  readonly isWsl?: boolean;
 }) {
   const rawIcon = target.iconData ?? target.icon ?? (target.target === "fileManager" || target.target === "explorer" ? explorerIconFallback : null);
   const pngSrc = resolveOpenInNativeIcon(rawIcon);
@@ -378,17 +381,17 @@ function OpenInTargetIcon({
       <img src={pngSrc} alt="" aria-hidden="true" onError={() => setFailedSrc(pngSrc)} className={cn(sizeClass, "shrink-0 rounded-[2px] object-contain")} />
     );
   }
-  return <OpenInFallbackGlyph targetId={target.target} sizeClass={sizeClass} />;
+  return <OpenInFallbackGlyph targetId={target.target} sizeClass={sizeClass} isWsl={isWsl} />;
 }
 
 /**
  * 渲染 Open in 菜单/按钮图标（优先原生 PNG 原图，失败回退品牌/通用图标，菜单内统一 1em 随字号缩放）。
  * 供顶栏 WorkspaceOpenInControl 与侧栏/文件右键「打开方式 >」二级子菜单共同复用，避免重复图标映射逻辑。
  */
-export function renderOpenInTargetIcon(target: OpenInTargetItem, sizeClass = "size-[1em]", explorerIconFallback?: string | null): ReactNode {
+export function renderOpenInTargetIcon(target: OpenInTargetItem, sizeClass = "size-[1em]", explorerIconFallback?: string | null, isWsl?: boolean): ReactNode {
   // 用户要求顶部 Open in 下拉菜单图标按公共菜单规范使用 1em（随字号缩放），
   // 与右键“打开方式”子菜单一致通过公共菜单附加图标，不得手工绕过。
-  return <OpenInTargetIcon target={target} sizeClass={sizeClass} explorerIconFallback={explorerIconFallback} />;
+  return <OpenInTargetIcon target={target} sizeClass={sizeClass} explorerIconFallback={explorerIconFallback} isWsl={isWsl} />;
 }
 
 function openInPreferenceStorageKey(scope: string, root: string): string {
@@ -774,13 +777,14 @@ export function WorkspaceOpenInControl({ state, className }: { state: WorkspaceO
   // 用户要求去掉弹出菜单顶部的 Open in 描述：只展示应用列表，保留按钮的无障碍名称。（LP-0677 按 6072e9be6 恢复）
   const primaryAriaLabel = primaryTarget?.label ? `用 ${primaryTarget.label} 打开工作区` : "用首选应用打开工作区";
   const primaryTitle = primaryTarget?.label ? primaryAriaLabel : fetchError || primaryAriaLabel;
+  const effectiveIsWsl = isWslExecutionInstance(effectiveThread?.instanceId, effectiveThread?.wslDistribution);
 
   const menuItems: PopoverMenuItem[] =
     filteredTargets.length > 0
       ? filteredTargets.map(target => ({
           id: `open-in-${target.target}`,
           label: target.label,
-          icon: renderOpenInTargetIcon(target, "size-[1em]", state.explorerIconFallback),
+          icon: renderOpenInTargetIcon(target, "size-[1em]", state.explorerIconFallback, effectiveIsWsl),
           disabled: target.disabled === true,
           onSelect: () => handleActivateTarget(target),
         }))
@@ -826,7 +830,7 @@ export function WorkspaceOpenInControl({ state, className }: { state: WorkspaceO
             className="workspace-open-in-primary elves-focus-ring inline-grid h-[26px] w-[30px] shrink-0 cursor-pointer place-items-center border-0 bg-transparent p-0 text-inherit transition-colors hover:enabled:bg-[color-mix(in_oklab,var(--text)_10%,transparent)] disabled:cursor-not-allowed disabled:opacity-50"
           >
             {primaryTarget ? (
-              renderOpenInTargetIcon(primaryTarget, "size-[14px] text-[14px]", state.explorerIconFallback)
+              renderOpenInTargetIcon(primaryTarget, "size-[14px] text-[14px]", state.explorerIconFallback, effectiveIsWsl)
             ) : (
               <Icon name="externalLink" className="size-[14px]" />
             )}

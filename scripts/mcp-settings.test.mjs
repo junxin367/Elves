@@ -149,7 +149,11 @@ test("MCP 环境分组 WSL 企鹅图标在桌面与移动端均统一复用原�
   assert.equal(nativePngIconData("javascript:alert(1)"), null);
   assert.equal(nativePngIconData(""), null);
 
-  const instancesWithWsl = [...LOCAL_3, { id: "claude:wsl:arch", backend: "claude", name: "Claude", distribution: "Arch", isWsl: true, available: true }];
+  const instancesWithWsl = [
+    ...LOCAL_3,
+    { id: "claude:wsl:arch", backend: "claude", name: "Claude", distribution: "Arch", isWsl: true, available: true },
+    { id: "antigravity:wsl:arch", backend: "antigravity", name: "Antigravity", distribution: "Arch", isWsl: true, available: true },
+  ];
   const snapSource = `async () => ({
     ok: true,
     snapshotSeq: 1,
@@ -194,6 +198,33 @@ test("MCP 环境分组 WSL 企鹅图标在桌面与移动端均统一复用原�
   assert.equal(withIcon.className.includes("text-info"), false, "WSL 分组条不得染成蓝色 info 色");
   assert.notEqual(withIcon.color, withIcon.resolvedInfoColor, "桌面表头 WSL 分组计算颜色不得为 --info 蓝色");
 
+  // 验证表头中本机实例沿用原图标，WSL 实例统一使用方案 3 全彩融合图标且 mask ID 互不碰撞
+  const wslFusionIcons = await sharedBrowser.cdp.eval(`(() => {
+    const tableIcons = [...document.querySelectorAll('thead svg[data-backend]')];
+    const nativeIcons = tableIcons.filter(svg => !svg.dataset.wsl);
+    const wslIcons = tableIcons.filter(svg => svg.dataset.wsl === "true");
+    const maskIds = wslIcons.map(svg => svg.querySelector("mask")?.id || "");
+    return {
+      nativeIcons: nativeIcons.map(svg => svg.dataset.icon),
+      wslIcons: wslIcons.map(svg => ({
+        backend: svg.dataset.backend,
+        icon: svg.dataset.icon,
+        viewBox: svg.getAttribute("viewBox"),
+        hasTuxEllipses: svg.querySelectorAll("ellipse").length >= 3,
+        hasTuxEyes: svg.querySelectorAll("circle").length >= 4,
+      })),
+      maskIds,
+      uniqueMaskCount: new Set(maskIds.filter(Boolean)).size,
+    };
+  })()`);
+  assert.deepEqual(wslFusionIcons.nativeIcons, ["codex", "claude", "antigravity"], "本机实例表头应保留原有纯品牌图标且不带 data-wsl");
+  assert.deepEqual(
+    wslFusionIcons.wslIcons.map(item => `${item.backend}:${item.icon}:${item.viewBox}:${item.hasTuxEllipses}:${item.hasTuxEyes}`),
+    ["claude:claudeWsl:0 0 24 24:true:true", "antigravity:antigravityWsl:0 0 24 24:true:true"],
+    "WSL 实例表头应统一渲染方案 3 全彩融合图标并保留 data-backend 语义",
+  );
+  assert.equal(wslFusionIcons.uniqueMaskCount, 2, "同页多个 WSL 融合图标的 SVG mask ID 必须相互隔离无碰撞");
+
   // 移动端（390×844）卡片 WSL 环境分组同样复用原生 PNG wslIcon、12px 尺寸且不染蓝色
   await sharedBrowser.cdp.send("Emulation.setDeviceMetricsOverride", {
     width: 390,
@@ -225,9 +256,11 @@ test("MCP 环境分组 WSL 企鹅图标在桌面与移动端均统一复用原�
         className: wslSpan?.className || "",
         color: wslSpan ? getComputedStyle(wslSpan).color : "",
         resolvedInfoColor,
+        mobileWslBrandIcons: [...(mobileCard?.querySelectorAll('svg[data-wsl="true"]') || [])].map(svg => svg.dataset.icon),
       };
     })()`);
     assert.equal(mobileWithIcon.src, validPng, "移动端卡片 WSL 分组应使用原生 PNG wslIcon");
+    assert.deepEqual(mobileWithIcon.mobileWslBrandIcons, ["claudeWsl", "antigravityWsl"], "移动端卡片 WSL 实例胶囊同样应渲染方案 3 全彩融合图标");
     assert.equal(mobileWithIcon.width, "12", "移动端 WSL 图标宽属性须为 12");
     assert.equal(mobileWithIcon.height, "12", "移动端 WSL 图标高属性须为 12");
     assert.equal(mobileWithIcon.rectW, 12, "移动端 WSL 图标渲染宽度须为 12px");

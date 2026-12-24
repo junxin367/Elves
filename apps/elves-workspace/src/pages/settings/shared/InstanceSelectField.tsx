@@ -6,17 +6,29 @@ import { type SettingsInstanceRecord, formatPathTailPreview } from "../model/ins
 
 export interface InstanceBrandIconProps {
   backend: ExtensionBackend | string;
+  isWsl?: boolean;
+  instanceId?: string | null;
+  wslDistribution?: string | null;
   size?: number;
   className?: string;
 }
 
 /**
  * 实例品牌图标（复用工作区 ShellIcons 官方路径，遵循 1em/指定尺寸且 0 边距）：
- * 用户要求保留现有 Codex 结形、Claude 橙色星芒（#D97757），实例选择器和页标题均直接复用统一图标。
+ * 用户要求保留现有 Codex 结形、Claude 橙色星芒（#D97757），WSL 实例统一展示方案 3 全彩融合标识。
  */
-export function InstanceBrandIcon({ backend, size = 15, className }: InstanceBrandIconProps) {
+export function InstanceBrandIcon({ backend, isWsl, instanceId, wslDistribution, size = 15, className }: InstanceBrandIconProps) {
   const normalized = String(backend || "").toLowerCase();
-  return <InstanceBackendIcon backend={normalized} size={size} className={cn(normalized === "claude" && "text-[#D97757]", className)} />;
+  return (
+    <InstanceBackendIcon
+      backend={normalized}
+      isWsl={isWsl}
+      instanceId={instanceId}
+      wslDistribution={wslDistribution}
+      size={size}
+      className={cn(normalized === "claude" && "text-[#D97757]", className)}
+    />
+  );
 }
 
 export interface InstanceSelectItem {
@@ -132,7 +144,7 @@ export function InstanceSelectField({
         label: displayName,
         description,
         disabled: itemDisabled,
-        icon: <InstanceBrandIcon backend={item.backend} size={15} />,
+        icon: <InstanceBrandIcon backend={item.backend} instanceId={item.id} wslDistribution={item.distribution} size={15} />,
       };
     });
 
@@ -144,7 +156,7 @@ export function InstanceSelectField({
         label: fallback.label,
         description: instances.length === 0 ? "正在检测实例环境" : "当前实例暂不可用",
         disabled: true,
-        ...(fallback.backend ? { icon: <InstanceBrandIcon backend={fallback.backend} size={15} /> } : {}),
+        ...(fallback.backend ? { icon: <InstanceBrandIcon backend={fallback.backend} instanceId={value} size={15} /> } : {}),
       });
     }
     return mapped;

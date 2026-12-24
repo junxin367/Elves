@@ -364,8 +364,16 @@ test("实例多选筛选、置顶项目/会话保序、WSL 实例隔离与折叠
   assert.equal(normalizeInstanceFilter(["claude:wsl:disabled-box"], instances), "all");
 
   assert.equal(getInstanceFilterSummary("all", instances).label, "全部会话");
-  assert.equal(getInstanceFilterSummary(["codex:local"], instances).iconBackend, "codex");
-  assert.equal(getInstanceFilterSummary(["codex:local", "antigravity:local"], instances).label, "已选 2 个会话实例");
+  assert.equal(getInstanceFilterSummary("all", instances).isWsl, false);
+  const localSummary = getInstanceFilterSummary(["codex:local"], instances);
+  assert.equal(localSummary.iconBackend, "codex");
+  assert.equal(localSummary.isWsl, false);
+  const wslSummary = getInstanceFilterSummary(["claude:wsl:wsl-elves-us"], instances);
+  assert.equal(wslSummary.iconBackend, "claude");
+  assert.equal(wslSummary.isWsl, true);
+  const multiSummary = getInstanceFilterSummary(["codex:local", "antigravity:local"], instances);
+  assert.equal(multiSummary.label, "已选 2 个会话实例");
+  assert.equal(multiSummary.isWsl, false);
 
   const groups = [
     {

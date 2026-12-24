@@ -143,7 +143,7 @@ function SettingsOuterHeader({
       <header className="mb-3 flex flex-wrap items-center justify-between gap-2" data-testid="settings-instances-api-header">
         <h2 className={panelTitleClass}>API 设置</h2>
         <span className="inline-flex max-w-full items-center gap-1.5 rounded-[8px] border border-line bg-side px-2.5 py-1 text-[length:var(--control-font-size-sm,12px)] font-medium text-fg-secondary max-[760px]:hidden">
-          <InstanceBrandIcon backend={apiSubpageHeader.backend} size={14} />
+          <InstanceBrandIcon backend={apiSubpageHeader.backend} instanceId={apiSubpageHeader.instanceId} size={14} />
           <span className="truncate">{apiSubpageHeader.label}</span>
         </span>
       </header>

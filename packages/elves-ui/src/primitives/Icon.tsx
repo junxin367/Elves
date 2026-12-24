@@ -1,4 +1,4 @@
-import type { ReactNode, Ref, SVGProps } from "react";
+import { type ReactNode, type Ref, type SVGProps, useId } from "react";
 import { cn } from "../lib/cn";
 
 // 用户要求 Harness 品牌 Logo 默认固定使用深色主版（elves-logo.svg），不随浅/深主题切换，与桌面原生标题栏图标保持一致。
@@ -39,6 +39,70 @@ const PAUSE_GLYPH = <path d="M8 5v14M16 5v14" />;
 const CHAT_BUBBLE_D = "M12 3a9 9 0 0 0-7.8 13.5L3 21l4.5-1.2A9 9 0 1 0 12 3Z";
 const SKILL_STAR_D = "M10.5 10.6c.25 1.85 1 2.6 2.85 2.85-1.85.25-2.6 1-2.85 2.85-.25-1.85-1-2.6-2.85-2.85 1.85-.25 2.6-1 2.85-2.85Z";
 const SPEAKER_BODY_PATH = <path d="M11 5 6 9H3v6h3l5 4Z" />;
+
+// 实例品牌矢量真源：本机图标与 WSL 融合图标共用同一路径常量，确保轮廓与视觉重心完全一致。
+const CODEX_BRAND_PATH_D =
+  "M304.246 295.411V249.828C304.246 245.989 305.687 243.109 309.044 241.191L400.692 188.412C413.167 181.215 428.042 177.858 443.394 177.858C500.971 177.858 537.44 222.482 537.44 269.982C537.44 273.34 537.44 277.179 536.959 281.018L441.954 225.358C436.197 222 430.437 222 424.68 225.358L304.246 295.411ZM518.245 472.945V364.024C518.245 357.304 515.364 352.507 509.608 349.149L389.174 279.096L428.519 256.543C431.877 254.626 434.757 254.626 438.115 256.543L529.762 309.323C556.154 324.679 573.905 357.304 573.905 388.971C573.905 425.436 552.315 459.024 518.245 472.941V472.945ZM275.937 376.982L236.592 353.952C233.235 352.034 231.794 349.154 231.794 345.315V239.756C231.794 188.416 271.139 149.548 324.4 149.548C344.555 149.548 363.264 156.268 379.102 168.262L284.578 222.964C278.822 226.321 275.942 231.119 275.942 237.838V376.986L275.937 376.982ZM360.626 425.922L304.246 394.255V327.083L360.626 295.416L417.002 327.083V394.255L360.626 425.922ZM396.852 571.789C376.698 571.789 357.989 565.07 342.151 553.075L436.674 498.374C442.431 495.017 445.311 490.219 445.311 483.499V344.352L485.138 367.382C488.495 369.299 489.936 372.179 489.936 376.018V481.577C489.936 532.917 450.109 571.785 396.852 571.785V571.789ZM283.134 464.79L191.486 412.01C165.094 396.654 147.343 364.029 147.343 332.362C147.343 295.416 169.415 262.309 203.48 248.393V357.791C203.48 364.51 206.361 369.308 212.117 372.665L332.074 442.237L292.729 464.79C289.372 466.707 286.491 466.707 283.134 464.79ZM277.859 543.48C223.639 543.48 183.813 502.695 183.813 452.314C183.813 448.475 184.294 444.636 184.771 440.797L279.295 495.498C285.051 498.856 290.812 498.856 296.568 495.498L417.002 425.927V471.509C417.002 475.349 415.562 478.229 412.204 480.146L320.557 532.926C308.081 540.122 293.206 543.48 277.854 543.48H277.859ZM396.852 600.576C454.911 600.576 503.37 559.313 514.41 504.612C568.149 490.696 602.696 440.315 602.696 388.976C602.696 355.387 588.303 322.762 562.392 299.25C564.791 289.173 566.231 279.096 566.231 269.024C566.231 200.411 510.571 149.067 446.274 149.067C433.322 149.067 420.846 150.984 408.37 155.305C386.775 134.192 357.026 120.758 324.4 120.758C266.342 120.758 217.883 162.02 206.843 216.721C153.104 230.637 118.557 281.018 118.557 332.357C118.557 365.946 132.95 398.571 158.861 422.083C156.462 432.16 155.022 442.237 155.022 452.309C155.022 520.922 210.682 572.266 274.978 572.266C287.931 572.266 300.407 570.349 312.883 566.028C334.473 587.141 364.222 600.576 396.852 600.576Z";
+const CLAUDE_BRAND_PATH_D =
+  "m4.714 15.956l4.718-2.648l.079-.23l-.08-.128h-.23l-.79-.048l-2.695-.073l-2.337-.097l-2.265-.122l-.57-.121l-.535-.704l.055-.353l.48-.321l.685.06l1.518.104l2.277.157l1.651.098l2.447.255h.389l.054-.158l-.133-.097l-.103-.098l-2.356-1.596l-2.55-1.688l-1.336-.972l-.722-.491L2 6.223l-.158-1.008l.656-.722l.88.06l.224.061l.893.686l1.906 1.476l2.49 1.833l.364.304l.146-.104l.018-.072l-.164-.274l-1.354-2.446l-1.445-2.49l-.644-1.032l-.17-.619a3 3 0 0 1-.103-.729L6.287.133L6.7 0l.995.134l.42.364l.619 1.415L9.735 4.14l1.555 3.03l.455.898l.243.832l.09.255h.159V9.01l.127-1.706l.237-2.095l.23-2.695l.08-.76l.376-.91l.747-.492l.583.28l.48.685l-.067.444l-.286 1.851l-.558 2.903l-.365 1.942h.213l.243-.242l.983-1.306l1.652-2.064l.728-.82l.85-.904l.547-.431h1.032l.759 1.129l-.34 1.166l-1.063 1.347l-.88 1.142l-1.263 1.7l-.79 1.36l.074.11l.188-.02l2.853-.606l1.542-.28l1.84-.315l.832.388l.09.395l-.327.807l-1.967.486l-2.307.462l-3.436.813l-.043.03l.049.061l1.548.146l.662.036h1.62l3.018.225l.79.522l.473.638l-.08.485l-1.213.62l-1.64-.389l-3.825-.91l-1.31-.329h-.183v.11l1.093 1.068l2.003 1.81l2.508 2.33l.127.578l-.321.455l-.34-.049l-2.204-1.657l-.85-.747l-1.925-1.62h-.127v.17l.443.649l2.343 3.521l.122 1.08l-.17.353l-.607.213l-.668-.122l-1.372-1.924l-1.415-2.168l-1.141-1.943l-.14.08l-.674 7.254l-.316.37l-.728.28l-.607-.461l-.322-.747l.322-1.476l.388-1.924l.316-1.53l.285-1.9l.17-.632l-.012-.042l-.14.018l-1.432 1.967l-2.18 2.945l-1.724 1.845l-.413.164l-.716-.37l.066-.662l.401-.589l2.386-3.036l1.439-1.882l.929-1.086l-.006-.158h-.055L4.138 18.56l-1.13.146l-.485-.456l.06-.746l.231-.243l1.907-1.312Z";
+const ANTIGRAVITY_BRAND_PATH_D =
+  "M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z";
+const WSL_TUX_MASK_BODY_D =
+  "M12 1.6C15.0 1.6 16.7 3.4 16.7 6.1c0 1.2-.2 2.0-.2 2.7 2.9 1.6 5.4 4.7 4.3 7.0-.7 1.3-2.0.7-2.8-.4.3 2.0 0 3.6-.9 4.5 1.8.4 2.7 1.6 1.6 2.3-1.2.6-4.7.2-6.7-1.3-2.0 1.5-5.5 1.9-6.7 1.3-1.1-.7-.2-1.9 1.6-2.3-.9-.9-1.2-2.5-.9-4.5-.8 1.1-2.1 1.7-2.8.4-1.1-2.3 1.4-5.4 4.3-7.0 0-.7-.2-1.5-.2-2.7 0-2.7 1.7-4.5 4.7-4.5Z";
+const WSL_TUX_BODY_D =
+  "M12 1.8C15.0 1.8 16.6 3.5 16.6 6.1c0 1.2-.2 2.0-.2 2.7 2.8 1.5 5.2 4.5 4.2 6.7-.7 1.3-2.0.7-2.8-.4.2 1.9 0 3.5-.9 4.4-1.3 1.2-3.0 1.6-4.9 1.6s-3.6-.4-4.9-1.6c-.9-.9-1.1-2.5-.9-4.4-.8 1.1-2.1 1.7-2.8.4-1.0-2.2 1.4-5.2 4.2-6.7 0-.7-.2-1.5-.2-2.7 0-2.6 1.6-4.3 4.6-4.3Z";
+
+const WSL_COLORED_TUX_GLYPH = (
+  <>
+    <path d={WSL_TUX_BODY_D} fill="var(--wsl-tux-body, #23272f)" stroke="var(--wsl-tux-rim, transparent)" strokeWidth={0.9} strokeLinejoin="round" />
+    <ellipse cx={12} cy={14.9} rx={4.2} ry={4.6} fill="var(--wsl-tux-belly, #ffffff)" stroke="none" />
+    <circle cx={9.9} cy={5.5} r={1.45} fill="#ffffff" stroke="none" />
+    <circle cx={14.1} cy={5.5} r={1.45} fill="#ffffff" stroke="none" />
+    <circle cx={10.1} cy={5.55} r={0.72} fill="var(--wsl-tux-eye, #1a1c1f)" stroke="none" />
+    <circle cx={13.9} cy={5.55} r={0.72} fill="var(--wsl-tux-eye, #1a1c1f)" stroke="none" />
+    <path d="M9.6 7.5 Q12 6.6 14.4 7.5 L12 10.1 Z" fill="var(--wsl-tux-beak, #f59e0b)" stroke="none" />
+    <ellipse cx={8.2} cy={21.0} rx={3.1} ry={1.65} transform="rotate(-10 8.2 21.0)" fill="var(--wsl-tux-feet, #f59e0b)" stroke="none" />
+    <ellipse cx={15.8} cy={21.0} rx={3.1} ry={1.65} transform="rotate(10 15.8 21.0)" fill="var(--wsl-tux-feet, #f59e0b)" stroke="none" />
+  </>
+);
+
+type BrandBackendKey = "codex" | "claude" | "antigravity";
+
+/**
+ * 渲染用户定稿的 WSL 实例融合图标（方案 3：右下负空间咬合 · 全彩 Tux 企鹅）：
+ * 主品牌沿用外层 [data-backend] 提供的 currentColor，右下按 0.52 比例叠合全彩企鹅，
+ * 并通过组件实例隔离的 maskId 裁出 3.8 宽度负空间呼吸沟，确保同页多实例无 SVG ID 碰撞。
+ */
+function renderWslBrandGlyph(backend: BrandBackendKey, maskId: string): ReactNode {
+  const isAntigravity = backend === "antigravity";
+  const brandTransform = isAntigravity ? "translate(0.0, 0.2) scale(0.80)" : "translate(0.4, 0.4) scale(0.82)";
+  const tuxTransform = isAntigravity ? "translate(11.8, 11.3) scale(0.52)" : "translate(11.4, 11.1) scale(0.52)";
+  const brandNode =
+    backend === "codex" ? (
+      <g transform="translate(-5.8, -5.8) scale(0.0495)">
+        <path d={CODEX_BRAND_PATH_D} fill="currentColor" stroke="none" />
+      </g>
+    ) : (
+      <path d={backend === "claude" ? CLAUDE_BRAND_PATH_D : ANTIGRAVITY_BRAND_PATH_D} fill="currentColor" stroke="none" />
+    );
+
+  return (
+    <>
+      <defs>
+        <mask id={maskId}>
+          <rect width={24} height={24} fill="white" stroke="none" />
+          <g transform={tuxTransform}>
+            <path d={WSL_TUX_MASK_BODY_D} fill="black" stroke="black" strokeWidth={3.8} strokeLinejoin="round" />
+          </g>
+        </mask>
+      </defs>
+      <g mask={`url(#${maskId})`} transform={brandTransform}>
+        {brandNode}
+      </g>
+      <g transform={tuxTransform}>{WSL_COLORED_TUX_GLYPH}</g>
+    </>
+  );
+}
 
 function renderReaderToggleGlyph(expanded: boolean): ReactNode {
   return (
@@ -213,31 +277,13 @@ const ICON_GLYPHS = {
   ),
   // 用户指定 Codex 使用真实结形标识，不用终端图；原始路径取自 OpenAI 官方文档，仅填色随主题适配。
   // https://openai.github.io/openai-agents-python/assets/logo.svg
-  codex: (
-    <path
-      d="M304.246 295.411V249.828C304.246 245.989 305.687 243.109 309.044 241.191L400.692 188.412C413.167 181.215 428.042 177.858 443.394 177.858C500.971 177.858 537.44 222.482 537.44 269.982C537.44 273.34 537.44 277.179 536.959 281.018L441.954 225.358C436.197 222 430.437 222 424.68 225.358L304.246 295.411ZM518.245 472.945V364.024C518.245 357.304 515.364 352.507 509.608 349.149L389.174 279.096L428.519 256.543C431.877 254.626 434.757 254.626 438.115 256.543L529.762 309.323C556.154 324.679 573.905 357.304 573.905 388.971C573.905 425.436 552.315 459.024 518.245 472.941V472.945ZM275.937 376.982L236.592 353.952C233.235 352.034 231.794 349.154 231.794 345.315V239.756C231.794 188.416 271.139 149.548 324.4 149.548C344.555 149.548 363.264 156.268 379.102 168.262L284.578 222.964C278.822 226.321 275.942 231.119 275.942 237.838V376.986L275.937 376.982ZM360.626 425.922L304.246 394.255V327.083L360.626 295.416L417.002 327.083V394.255L360.626 425.922ZM396.852 571.789C376.698 571.789 357.989 565.07 342.151 553.075L436.674 498.374C442.431 495.017 445.311 490.219 445.311 483.499V344.352L485.138 367.382C488.495 369.299 489.936 372.179 489.936 376.018V481.577C489.936 532.917 450.109 571.785 396.852 571.785V571.789ZM283.134 464.79L191.486 412.01C165.094 396.654 147.343 364.029 147.343 332.362C147.343 295.416 169.415 262.309 203.48 248.393V357.791C203.48 364.51 206.361 369.308 212.117 372.665L332.074 442.237L292.729 464.79C289.372 466.707 286.491 466.707 283.134 464.79ZM277.859 543.48C223.639 543.48 183.813 502.695 183.813 452.314C183.813 448.475 184.294 444.636 184.771 440.797L279.295 495.498C285.051 498.856 290.812 498.856 296.568 495.498L417.002 425.927V471.509C417.002 475.349 415.562 478.229 412.204 480.146L320.557 532.926C308.081 540.122 293.206 543.48 277.854 543.48H277.859ZM396.852 600.576C454.911 600.576 503.37 559.313 514.41 504.612C568.149 490.696 602.696 440.315 602.696 388.976C602.696 355.387 588.303 322.762 562.392 299.25C564.791 289.173 566.231 279.096 566.231 269.024C566.231 200.411 510.571 149.067 446.274 149.067C433.322 149.067 420.846 150.984 408.37 155.305C386.775 134.192 357.026 120.758 324.4 120.758C266.342 120.758 217.883 162.02 206.843 216.721C153.104 230.637 118.557 281.018 118.557 332.357C118.557 365.946 132.95 398.571 158.861 422.083C156.462 432.16 155.022 442.237 155.022 452.309C155.022 520.922 210.682 572.266 274.978 572.266C287.931 572.266 300.407 570.349 312.883 566.028C334.473 587.141 364.222 600.576 396.852 600.576Z"
-      fill="currentColor"
-      stroke="none"
-    />
-  ),
+  codex: <path d={CODEX_BRAND_PATH_D} fill="currentColor" stroke="none" />,
   // 用户要求 Claude 实例图标与 Codex、Antigravity 在小尺寸（13px/16px 等）下视觉大小一致：
   // 原手绘 10 角尖刺多边形外端趋零，在 13px～16px 抗锯齿后外圈虚化导致视觉直径明显偏小（墨迹均方根半径仅 0.252，
   // 远小于 Codex 的 0.369 与 Antigravity 的 0.319）；改用 Claude 官方 12 瓣圆端星芒剪影（满幅 0..24 画布、实心填充），
   // 使实心覆盖率与视觉半径（0.313）与另外两个官方实例标识自然对齐，无需偏离 1em 图标盒规格。
-  claude: (
-    <path
-      d="m4.714 15.956l4.718-2.648l.079-.23l-.08-.128h-.23l-.79-.048l-2.695-.073l-2.337-.097l-2.265-.122l-.57-.121l-.535-.704l.055-.353l.48-.321l.685.06l1.518.104l2.277.157l1.651.098l2.447.255h.389l.054-.158l-.133-.097l-.103-.098l-2.356-1.596l-2.55-1.688l-1.336-.972l-.722-.491L2 6.223l-.158-1.008l.656-.722l.88.06l.224.061l.893.686l1.906 1.476l2.49 1.833l.364.304l.146-.104l.018-.072l-.164-.274l-1.354-2.446l-1.445-2.49l-.644-1.032l-.17-.619a3 3 0 0 1-.103-.729L6.287.133L6.7 0l.995.134l.42.364l.619 1.415L9.735 4.14l1.555 3.03l.455.898l.243.832l.09.255h.159V9.01l.127-1.706l.237-2.095l.23-2.695l.08-.76l.376-.91l.747-.492l.583.28l.48.685l-.067.444l-.286 1.851l-.558 2.903l-.365 1.942h.213l.243-.242l.983-1.306l1.652-2.064l.728-.82l.85-.904l.547-.431h1.032l.759 1.129l-.34 1.166l-1.063 1.347l-.88 1.142l-1.263 1.7l-.79 1.36l.074.11l.188-.02l2.853-.606l1.542-.28l1.84-.315l.832.388l.09.395l-.327.807l-1.967.486l-2.307.462l-3.436.813l-.043.03l.049.061l1.548.146l.662.036h1.62l3.018.225l.79.522l.473.638l-.08.485l-1.213.62l-1.64-.389l-3.825-.91l-1.31-.329h-.183v.11l1.093 1.068l2.003 1.81l2.508 2.33l.127.578l-.321.455l-.34-.049l-2.204-1.657l-.85-.747l-1.925-1.62h-.127v.17l.443.649l2.343 3.521l.122 1.08l-.17.353l-.607.213l-.668-.122l-1.372-1.924l-1.415-2.168l-1.141-1.943l-.14.08l-.674 7.254l-.316.37l-.728.28l-.607-.461l-.322-.747l.322-1.476l.388-1.924l.316-1.53l.285-1.9l.17-.632l-.012-.042l-.14.018l-1.432 1.967l-2.18 2.945l-1.724 1.845l-.413.164l-.716-.37l.066-.662l.401-.589l2.386-3.036l1.439-1.882l.929-1.086l-.006-.158h-.055L4.138 18.56l-1.13.146l-.485-.456l.06-.746l.231-.243l1.907-1.312Z"
-      fill="currentColor"
-      stroke="none"
-    />
-  ),
-  antigravity: (
-    <path
-      d="M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z"
-      fill="currentColor"
-      stroke="none"
-    />
-  ),
+  claude: <path d={CLAUDE_BRAND_PATH_D} fill="currentColor" stroke="none" />,
+  antigravity: <path d={ANTIGRAVITY_BRAND_PATH_D} fill="currentColor" stroke="none" />,
   win: <path d="M3 4.5 10.5 3.5V11H3ZM12 3.3 21 2V11H12ZM3 12.5H10.5V20L3 19ZM12 12.5H21V21.5L12 20.2Z" fill="currentColor" stroke="none" />,
   // 用户要求修复 WSL 环境分组图标：自定义/通用 WSL 发行版使用实心 Linux 企鹅剪影，与 win 实心视觉重量对齐，不再回退为模糊的终端细线框。
   wsl: (
@@ -724,14 +770,27 @@ const ICON_GLYPHS = {
   ),
 } as const satisfies Record<string, ReactNode>;
 
-export type IconName = keyof typeof ICON_GLYPHS;
+const WSL_BACKEND_BRAND_MAP = {
+  codexWsl: "codex",
+  claudeWsl: "claude",
+  antigravityWsl: "antigravity",
+} as const satisfies Record<string, BrandBackendKey>;
 
-export const ICON_NAMES = Object.keys(ICON_GLYPHS) as ReadonlyArray<IconName>;
+type StaticIconName = keyof typeof ICON_GLYPHS;
+type WslBrandIconName = keyof typeof WSL_BACKEND_BRAND_MAP;
+
+export type IconName = StaticIconName | WslBrandIconName;
+
+export const ICON_NAMES = [...Object.keys(ICON_GLYPHS), ...Object.keys(WSL_BACKEND_BRAND_MAP)] as ReadonlyArray<IconName>;
 
 const BACKEND_BRAND_ICONS = new Set<IconName>(["codex", "claude", "antigravity"]);
 const VIEWBOX_20_ICONS = new Set<IconName>(["claudeManual", "claudeEdits", "claudePlan", "claudeAuto", "claudeBypass"]);
 const TASK_PLAN_STATUS_ICONS = new Set<IconName>(["taskCompleted", "taskInProgress", "taskPending", "taskCancelled", "taskFailed"]);
 const VIEWBOX_16_ICONS = new Set<IconName>(["recent", "sessionActive", ...TASK_PLAN_STATUS_ICONS]);
+
+function isWslBrandIconName(name: IconName): name is WslBrandIconName {
+  return name in WSL_BACKEND_BRAND_MAP;
+}
 
 export interface IconProps extends Omit<SVGProps<SVGSVGElement>, "width" | "height" | "children"> {
   /** 图标名称 */
@@ -744,9 +803,12 @@ export interface IconProps extends Omit<SVGProps<SVGSVGElement>, "width" | "heig
 }
 
 export function Icon({ name, size = 16, strokeWidth, className, "aria-label": ariaLabel, "aria-hidden": ariaHidden, role, ref, ...props }: IconProps) {
+  const reactId = useId();
   const isDecorative = ariaHidden ?? !ariaLabel;
-  // 用户要求所有实例 Select 保留品牌配色；触发器和下拉选项共用此标记，仅给品牌图标着色。
-  const backendBrand = BACKEND_BRAND_ICONS.has(name) ? name : undefined;
+  // 用户要求 WSL 实例全站使用方案 3 融合标识，并保留 data-backend="codex|claude|antigravity" 兼容既有品牌着色与测试选择器；
+  // 同时输出 data-wsl="true" 供样式与断言精确区分本机与 WSL 实例。
+  const wslBackend = isWslBrandIconName(name) ? WSL_BACKEND_BRAND_MAP[name] : undefined;
+  const backendBrand = wslBackend ?? (BACKEND_BRAND_ICONS.has(name) ? name : undefined);
   const viewBox =
     name === "codex" ? "118.557 120.758 484.139 479.818" : VIEWBOX_20_ICONS.has(name) ? "0 0 20 20" : VIEWBOX_16_ICONS.has(name) ? "0 0 16 16" : "0 0 24 24";
   const resolvedStrokeWidth =
@@ -760,6 +822,9 @@ export function Icon({ name, size = 16, strokeWidth, className, "aria-label": ar
           : name === "readerToggle" || name === "readerToggleExpanded"
             ? 1.5
             : 1.6);
+  const glyphContent = wslBackend
+    ? renderWslBrandGlyph(wslBackend, `elves-wsl-mask-${reactId.replace(/[^a-zA-Z0-9_-]/g, "")}`)
+    : ICON_GLYPHS[name as StaticIconName];
 
   return (
     <svg
@@ -777,11 +842,12 @@ export function Icon({ name, size = 16, strokeWidth, className, "aria-label": ar
       role={role ?? (ariaLabel ? "img" : undefined)}
       data-icon={name}
       data-backend={backendBrand}
+      data-wsl={wslBackend ? "true" : undefined}
       // DESIGN.md 第 12.1 条：强制图标自身零内边距与零外边距，不承担布局职责
       className={cn("block shrink-0 p-0 m-0", className)}
       {...props}
     >
-      {ICON_GLYPHS[name]}
+      {glyphContent}
     </svg>
   );
 }

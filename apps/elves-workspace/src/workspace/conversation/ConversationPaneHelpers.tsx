@@ -2,6 +2,7 @@ import { Button, Icon, Spinner, StateStage, cn } from "@elves/ui";
 import { type MouseEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CopyImageResult } from "../../engines/markdown";
 import { useImageContextMenu } from "../media";
+import { InstanceBackendIcon } from "../shell/ShellIcons";
 import { type PromptEditorApprovalElement, blurPromptForApproval, isUserInitiatedCompactFocus } from "./ComposerBanners";
 import {
   APPROVAL_OUTSIDE_EXEMPT_SELECTOR,
@@ -370,11 +371,13 @@ export function ImageViewGroupBlock({
 // 按 v0.1.3 基线还原（UIP-0362）：36px 只读子智能体元信息条使用透明底、padding 6px 14px、左侧 16px 实例品牌图标与「模型 · 思考深度」次要文字，右侧无框灰字「只读子智能体」。
 export function SubagentMetaHeader({
   backend,
+  instanceId,
   modelId,
   modelLabel,
   effortLabel,
 }: {
   readonly backend: ConversationBackend;
+  readonly instanceId?: string;
   readonly modelId?: string;
   readonly modelLabel: string;
   readonly effortLabel: string;
@@ -393,7 +396,7 @@ export function SubagentMetaHeader({
       className="conversation-pane-meta flex h-9 min-h-9 shrink-0 items-center gap-2 border-b border-line bg-transparent px-[14px] py-[6px] select-none [-webkit-user-select:none]"
     >
       <span data-backend={backend} aria-hidden="true" className="thread-backend-icon flex h-4 w-4 shrink-0 items-center justify-center leading-none">
-        <Icon name={backend} size={16} className="h-full w-full" />
+        <InstanceBackendIcon backend={backend} instanceId={instanceId} size={16} className="h-full w-full" />
       </span>
       {trimmedModelLabel ? (
         <span

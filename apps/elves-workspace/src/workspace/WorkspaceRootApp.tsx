@@ -207,6 +207,7 @@ import {
   type SidebarProjectEntry,
   type SidebarThreadEntry,
   copySessionId,
+  isWslExecutionInstance,
 } from "./shell/index";
 import { canShowThreadAutoNamingActions, normalizeInstanceFilter, resolvePriorityFocusedThreadId } from "./shell/shellModel";
 import {
@@ -7546,6 +7547,12 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       }
     : null;
 
+  const activeConversationWslDistro =
+    (typeof threadRec?.wslDistribution === "string" && threadRec.wslDistribution.trim() ? threadRec.wslDistribution : null) ??
+    sessionState.instances.find(inst => inst.id === activeInstanceId)?.wslDistribution ??
+    null;
+  const activeConversationIsWsl = !creating && isWslExecutionInstance(activeInstanceId, activeConversationWslDistro);
+
   return (
     <ComposerFileMentionStateContext.Provider value={fileMentionContextValue}>
       <WorkspaceApp
@@ -7557,6 +7564,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         conversationTitle={activeConversationTitle}
         conversationSubtitle={activeConversationSubtitle}
         conversationBackend={creating ? null : activeBackend}
+        conversationIsWsl={activeConversationIsWsl}
         creatingConversation={creating}
         connectionIndicator={{
           ...runtime.connectionIndicator,

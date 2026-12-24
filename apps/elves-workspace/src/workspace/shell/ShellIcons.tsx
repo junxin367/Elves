@@ -1,5 +1,6 @@
 import { Icon, type IconName, Spinner, Tooltip, cn } from "@elves/ui";
 import type { ReactNode } from "react";
+import { isWslExecutionInstance } from "./openInModel";
 import type { ResolvedSessionStatus } from "./shellModel";
 
 /*
@@ -37,15 +38,24 @@ export function SortStatusIcon({ size = 14, className }: SimpleIconProps) {
 
 export interface InstanceBackendIconProps {
   readonly backend?: string;
+  readonly isWsl?: boolean;
+  readonly instanceId?: string | null;
+  readonly wslDistribution?: string | null;
   readonly size?: number | string;
   readonly className?: string;
 }
 
-/** 渲染 Codex / Claude / Antigravity 官方实例标识或全选四格图标，保留原官方剪影与 0 边距规范。 */
-export function InstanceBackendIcon({ backend, size = 14, className }: InstanceBackendIconProps) {
+/**
+ * 渲染 Codex / Claude / Antigravity 官方实例标识或全选四格图标，保留原官方剪影与 0 边距规范。
+ * 用户要求全站 WSL 实例统一切换为方案 3 融合图标（主品牌 + 右下全彩 Tux 企鹅），
+ * 由 isWsl 或单源 isWslExecutionInstance(instanceId, wslDistribution) 统一判定。
+ */
+export function InstanceBackendIcon({ backend, isWsl, instanceId, wslDistribution, size = 14, className }: InstanceBackendIconProps) {
   const normalized = String(backend || "").toLowerCase();
   if (normalized === "codex" || normalized === "claude" || normalized === "antigravity") {
-    return <Icon name={normalized} size={size} className={className} />;
+    const resolvedWsl = Boolean(isWsl) || isWslExecutionInstance(instanceId, wslDistribution);
+    const iconName: IconName = resolvedWsl ? `${normalized}Wsl` : normalized;
+    return <Icon name={iconName} size={size} className={className} />;
   }
   return <Icon name="allSessions" size={size} className={className} />;
 }
