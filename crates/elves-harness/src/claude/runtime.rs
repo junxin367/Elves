@@ -1542,6 +1542,10 @@ impl Claude {
                 } else {
                     (Vec::new(), Vec::new())
                 };
+                let subagents_changed = history_changed
+                    && !Self::is_subagent_id(id)
+                    && subagents::turns_subagent_digest(c.turns.as_arcs())
+                        != subagents::turns_subagent_digest(&projected);
                 if history_changed {
                     if !projected.is_empty() {
                         self.history_baseline_pending
@@ -1597,6 +1601,7 @@ impl Claude {
                     update,
                     usage_changed,
                     reverted,
+                    subagents_changed,
                     naming_accepted,
                     naming_settled,
                     naming_compactions,
@@ -1609,6 +1614,7 @@ impl Claude {
             update,
             usage_changed,
             reverted,
+            subagents_changed,
             naming_accepted,
             naming_settled,
             naming_compactions,
@@ -1668,6 +1674,9 @@ impl Claude {
             );
             self.publish(json!({"method":"claude/history/updated","params":params}));
             self.publish(json!({"method":"remote/sidebarChanged","params":{"threadId":id}}));
+        }
+        if subagents_changed {
+            self.publish(json!({"method":"remote/relatedThreadsChanged","params":{"threadId":id}}));
         }
         if usage_changed {
             self.publish(json!({"method":"thread/tokenUsage/updated","params":{"threadId":id,"tokenUsage":usage}}));

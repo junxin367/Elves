@@ -148,6 +148,7 @@ pub(super) struct Connection {
     next_id: AtomicU64,
     active_ops: AtomicUsize,
     new_thread_metadata: Mutex<HashMap<String, Instant>>,
+    newly_started_threads: Mutex<HashMap<String, Instant>>,
     reader: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -397,6 +398,7 @@ impl Runtime {
             next_id: AtomicU64::new(1),
             active_ops: AtomicUsize::new(0),
             new_thread_metadata: Mutex::new(HashMap::new()),
+            newly_started_threads: Mutex::new(HashMap::new()),
             reader: Mutex::new(Some(reader)),
         });
         let initialized = connection
@@ -812,6 +814,18 @@ impl Runtime {
             .filter(|c| c.alive.load(Ordering::Acquire))
     }
 
+    /// 若 `thread_id` 是当前存活连接在未物化保护窗内通过 `thread/start` 新建的非临时主会话，返回其连接代次。
+    pub(super) async fn newly_started_thread_generation(&self, thread_id: &str) -> Option<String> {
+        let connection = self.existing_task_connection().await?;
+        let fresh = connection
+            .newly_started_threads
+            .lock()
+            .await
+            .get(thread_id)
+            .is_some_and(|at| at.elapsed() < NEW_THREAD_METADATA_WINDOW);
+        fresh.then(|| connection.generation.clone())
+    }
+
     /// 当前连接上仍在等待引擎响应的请求方法（去重、排序）；没有存活连接时为空。
     pub async fn pending_methods(&self) -> Vec<String> {
         let connection = self.connection.lock().await.clone();
@@ -1008,9 +1022,16 @@ impl Connection {
             && result["thread"]["ephemeral"] != true
             && let Some(id) = result["thread"]["id"].as_str().filter(|id| !id.is_empty())
         {
+            let now = Instant::now();
             let mut threads = self.new_thread_metadata.lock().await;
             threads.retain(|_, at| at.elapsed() < NEW_THREAD_METADATA_WINDOW);
-            threads.insert(id.to_owned(), Instant::now());
+            threads.insert(id.to_owned(), now);
+            drop(threads);
+            if method == "thread/start" {
+                let mut started = self.newly_started_threads.lock().await;
+                started.retain(|_, at| at.elapsed() < NEW_THREAD_METADATA_WINDOW);
+                started.insert(id.to_owned(), now);
+            }
         }
         Ok(result)
     }

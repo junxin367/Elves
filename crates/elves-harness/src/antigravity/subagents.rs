@@ -893,6 +893,29 @@ pub(crate) fn turns_have_subagent_cards<T: std::borrow::Borrow<Value>>(turns: &[
     })
 }
 
+/// 判断轮次列表中是否包含任何可能衍生原生子智能体或 Workflow 子会话的条目。
+pub(crate) fn turns_have_subagent_or_workflow_activity<T: std::borrow::Borrow<Value>>(
+    turns: &[T],
+) -> bool {
+    turns.iter().any(|turn| {
+        TurnRef::new(turn.borrow()).items().any(|item_ref| {
+            item_ref.is_type("collabAgentToolCall")
+                || matches!(
+                    item_ref.tool().unwrap_or(""),
+                    "invoke_subagent" | "send_message" | "manage_subagents" | "run_workflow"
+                )
+        })
+    })
+}
+
+fn can_short_circuit_unmaterialized_subagents(c: &Conversation, use_cache: bool) -> bool {
+    use_cache
+        && !c.discovered
+        && c.local_transcript_len == 0
+        && c.passive_wakeup.confirmed_no_transcript_on_disk
+        && !turns_have_subagent_or_workflow_activity(&c.turns)
+}
+
 /// 从 AGY 原生 `GENERIC` 创建回执头部解析 `Completed At: <RFC3339>`，仅扫描创建标记之前的原生头行。
 fn parse_generic_completed_at_ms(content: &str) -> Option<u64> {
     let header = content.split(CREATED_SUBAGENT_MARKER).next().unwrap_or("");
@@ -2621,6 +2644,13 @@ impl Antigravity {
         }
 
         let use_cache = gemini_root_override.is_none() && turns_override.is_none();
+        if can_short_circuit_unmaterialized_subagents(c, use_cache) {
+            return Ok(ResolvedDiscovery {
+                resolved: Vec::new(),
+                complete: true,
+                error: None,
+            });
+        }
         let is_local = c.config.is_local() || gemini_root_override.is_some();
         let gemini_root = match gemini_root_override {
             Some(root) => Some(root),

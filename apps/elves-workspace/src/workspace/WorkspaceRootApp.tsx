@@ -6273,8 +6273,21 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     const prevIdentity = sideMenuOwnerIdentityRef.current;
     const sameOwner = prevIdentity.authKey === currentMenuAuthKey && prevIdentity.threadId === sideMenuOwnerThreadId;
     sideMenuOwnerIdentityRef.current = { authKey: currentMenuAuthKey, threadId: sideMenuOwnerThreadId };
-    if (!sameOwner) setSyncedMenuBackgroundTasks(null);
-    const cached = reader.getCachedRelatedSnapshot(sideMenuOwnerThreadId, { relatedScope: relatedScopeKey });
+    if (!sameOwner) {
+      setSyncedMenuBackgroundTasks(null);
+      if (currentCreatedHandover?.threadId === sideMenuOwnerThreadId) {
+        sidebar.applyThreadBackgroundTasks(sideMenuOwnerThreadId, []);
+        workspaceStores.threadLive.getState().ingestThreadMeta(sideMenuOwnerThreadId, { backgroundTaskItems: [], backgroundTasks: null });
+      }
+    }
+    const cached =
+      reader.getCachedRelatedSnapshot(sideMenuOwnerThreadId, { relatedScope: relatedScopeKey }) ??
+      (currentCreatedHandover?.threadId === sideMenuOwnerThreadId
+        ? reader.seedCreatedThreadRelatedSnapshot(sideMenuOwnerThreadId, {
+            canCreateSideThread: currentCreatedHandover.backend !== "claude" && authState.capabilities.sideThreads !== false,
+            relatedScope: relatedScopeKey,
+          })
+        : null);
     if (cached) {
       setSideMenuPrevSnapshot(cached);
       setSideMenuSnapshot(cached);
@@ -6285,7 +6298,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     }
     // 同一 (authScope, ownerThreadId) 仅因网络重连推进 connectionGeneration 时保留原快照做 stale-while-revalidate，
     // 待下方 refreshSideMenuData 返回新代次真值后原地替换，杜绝手机端返回或短重连时侧边会话列表先消失再弹回。
-  }, [currentMenuAuthKey, reader, relatedScopeKey, sideMenuOwnerThreadId]);
+  }, [authState.capabilities.sideThreads, currentCreatedHandover, currentMenuAuthKey, reader, relatedScopeKey, sideMenuOwnerThreadId, sidebar]);
 
   useEffect(() => {
     if (!currentMenuAuthKey || !sideMenuOwnerThreadId) return;

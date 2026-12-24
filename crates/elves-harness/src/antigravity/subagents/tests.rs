@@ -3198,3 +3198,131 @@ fn bind_managed_turn_subagents_matches_pure_media_and_side_first_turn_by_fingerp
         "第一轮须按剥离侧边边界后的指纹精准对齐侧边首轮候选"
     );
 }
+
+#[tokio::test]
+async fn unmaterialized_managed_subagents_short_circuit_until_subagent_or_workflow_activity() {
+    let dir = tempfile::tempdir().unwrap();
+    let gemini_root = dir.path().join("gemini");
+    let parent_native = "11111111-1111-4111-8111-111111111199";
+    let parent_tid = format!("antigravity-{parent_native}");
+    let fake_child = "22222222-2222-4222-8222-222222222299";
+    // 在伪造的 gemini_root 下写入假的子智能体转录与父转录，若发生短路则不会扫出该子智能体。
+    write_jsonl(
+        &gemini_root,
+        parent_native,
+        "transcript.jsonl",
+        &[json!({
+            "type": "GENERIC",
+            "content": format!(
+                "Completed At: 2026-12-24T00:00:01Z\n{CREATED_SUBAGENT_MARKER}\n- Conversation ID: {fake_child}\n- Role: HiddenChild\n- Type: research"
+            )
+        })],
+    );
+    write_jsonl(
+        &gemini_root,
+        fake_child,
+        "transcript.jsonl",
+        &[json!({ "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "hi" })],
+    );
+
+    let mut conv = make_test_parent_conversation(&parent_tid, parent_native, dir.path(), true);
+    conv.discovered = false;
+    conv.local_transcript_len = 0;
+    conv.passive_wakeup.confirmed_no_transcript_on_disk = true;
+    conv.turns = vec![make_turn(
+        "t-plain",
+        Some("completed"),
+        Some(1_797_000_000_000),
+        vec![json!({
+            "id": "tool-read",
+            "type": "dynamicToolCall",
+            "tool": "read_file",
+            "status": "completed"
+        })],
+    )]
+    .into();
+
+    assert!(!turns_have_subagent_or_workflow_activity(&conv.turns));
+    assert!(can_short_circuit_unmaterialized_subagents(&conv, true));
+    assert!(!can_short_circuit_unmaterialized_subagents(&conv, false));
+
+    let service = open_service_with_parent(dir.path(), Some(gemini_root), conv.clone()).await;
+    let short_res = service
+        .discover_resolved_subagents(&conv, None)
+        .await
+        .unwrap();
+    assert!(short_res.complete);
+    assert!(short_res.error.is_none());
+    assert!(
+        short_res.resolved.is_empty(),
+        "未物化且无子代理/工作流活动时须走内存短路，跳过磁盘扫描"
+    );
+
+    // 非短路条件逐项校验：discovered / local_transcript_len / confirmed_no_transcript_on_disk。
+    let mut discovered_conv = conv.clone();
+    discovered_conv.discovered = true;
+    assert!(!can_short_circuit_unmaterialized_subagents(
+        &discovered_conv,
+        true
+    ));
+    let mut materialized_conv = conv.clone();
+    materialized_conv.local_transcript_len = 64;
+    assert!(!can_short_circuit_unmaterialized_subagents(
+        &materialized_conv,
+        true
+    ));
+    let mut unconfirmed_conv = conv.clone();
+    unconfirmed_conv
+        .passive_wakeup
+        .confirmed_no_transcript_on_disk = false;
+    assert!(!can_short_circuit_unmaterialized_subagents(
+        &unconfirmed_conv,
+        true
+    ));
+
+    // 插入 collabAgentToolCall 后立即解除短路。
+    let mut with_collab = conv.clone();
+    with_collab.turns = vec![make_turn(
+        "t-collab",
+        Some("inProgress"),
+        Some(1_797_000_000_100),
+        vec![collab_spawn_card(
+            "card-1",
+            "Worker",
+            "active",
+            None,
+            None,
+            "Worker",
+            Some("research"),
+            "task",
+        )],
+    )]
+    .into();
+    assert!(turns_have_subagent_or_workflow_activity(&with_collab.turns));
+    assert!(!can_short_circuit_unmaterialized_subagents(
+        &with_collab,
+        true
+    ));
+
+    // 插入 run_workflow 后同样立即解除短路。
+    let mut with_workflow = conv;
+    with_workflow.turns = vec![make_turn(
+        "t-wf",
+        Some("inProgress"),
+        Some(1_797_000_000_200),
+        vec![json!({
+            "id": "wf-1",
+            "type": "dynamicToolCall",
+            "tool": "run_workflow",
+            "status": "inProgress"
+        })],
+    )]
+    .into();
+    assert!(turns_have_subagent_or_workflow_activity(
+        &with_workflow.turns
+    ));
+    assert!(!can_short_circuit_unmaterialized_subagents(
+        &with_workflow,
+        true
+    ));
+}

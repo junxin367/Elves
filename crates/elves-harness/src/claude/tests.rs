@@ -5854,3 +5854,229 @@ async fn prepare_quote_submission_populates_resolved_path_for_claude_and_codex()
         "codex_request=true 应同步写入 _workspaceMentions：{codex_payload}"
     );
 }
+
+#[tokio::test]
+async fn unmaterialized_managed_subagents_short_circuits_and_preserves_missing_history_rules() {
+    const MISSING: &str = "Claude 控制请求失败：指定 WSL 内没有该原生会话的有效历史";
+    let (_directory, service, mut c) = fixture();
+    c.shared = true;
+    c.discovered = false;
+    c.turns = crate::turn_list::TurnList::from(vec![json!({
+        "id": "turn-plain",
+        "status": "completed",
+        "items": [{ "id": "u1", "type": "userMessage", "content": [{ "type": "text", "text": "你好" }] }]
+    })]);
+    insert_conversation(&service, &c).await;
+
+    let (fast_proc, fast_ch, fast_out) = mock_duplex_process("fast-subagents", json!({}), 0);
+    let calls = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let record = calls.clone();
+    let mode = Arc::new(std::sync::Mutex::new("missing"));
+    let mode_ref = mode.clone();
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(fast_out).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            let req = &frame["request"];
+            record.lock().await.push(req.clone());
+            let cur_mode = *mode_ref.lock().unwrap();
+            let resp = match cur_mode {
+                "agents" => Ok(json!({
+                    "agents": [{
+                        "nativeId": "sub_cold_1",
+                        "name": "Cold Subagent",
+                        "status": "active",
+                        "startedAtMs": 1000,
+                        "updatedAtMs": 1100
+                    }]
+                })),
+                _ => Err(error(503, MISSING)),
+            };
+            reply_pending(&fast_ch, &frame, resp).await;
+        }
+    });
+    *service
+        .discovery_state(&c.config)
+        .await
+        .unwrap()
+        .lock()
+        .await = DiscoveryState {
+        config: Some(c.config.clone()),
+        process: Some(fast_proc),
+        ..Default::default()
+    };
+
+    // 1) 在线新建托管会话且内存轮次已加载、无子代理条目：0ms 短路，不触达 native_fast_reader。
+    let live_proc = mock_passive_process("live-main");
+    service
+        .processes
+        .lock()
+        .await
+        .insert(c.id.clone(), live_proc);
+    let ok_short = service.related_threads(&c.id).await.unwrap();
+    assert_eq!(ok_short["ok"], true);
+    assert_eq!(ok_short["subagents"], json!([]));
+    assert!(
+        calls.lock().await.is_empty(),
+        "在线无子代理托管会话不得调用 native_fast_reader"
+    );
+
+    // 2) 子代理详情（agent.is_some()）即使托管且在线，缺失历史仍须返回 503。
+    let child_id = subagents::id(&c.id, "sub_missing");
+    let detail_err = service.subagent_detail(&child_id).await.unwrap_err();
+    assert_eq!(
+        detail_err.downcast_ref::<ApiError>().unwrap().status_code(),
+        503
+    );
+    assert_eq!(calls.lock().await.len(), 1);
+    assert_eq!(calls.lock().await[0]["subtype"], "read_subagent");
+
+    // 3) 托管但尚未挂载进程（!live）且缺失历史：回退空列表，不抛 503。
+    service.processes.lock().await.remove(&c.id);
+    let unmounted = service.related_threads(&c.id).await.unwrap();
+    assert_eq!(unmounted["ok"], true);
+    assert_eq!(unmounted["subagents"], json!([]));
+    assert_eq!(calls.lock().await.len(), 2);
+    assert_eq!(calls.lock().await[1]["subtype"], "read_subagents");
+
+    // 4) 外部发现的死会话（discovered && !live）缺失历史：仍保持 503。
+    service
+        .change(|saved| {
+            saved.conversations.get_mut(&c.id).unwrap().discovered = true;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let disc_err = service.related_threads(&c.id).await.unwrap_err();
+    assert_eq!(
+        disc_err.downcast_ref::<ApiError>().unwrap().status_code(),
+        503
+    );
+    assert_eq!(calls.lock().await.len(), 3);
+
+    // 5) 在线托管冷会话（!turns.is_loaded()）：不得误短路，须正常调用 native_fast_reader 返回子代理。
+    struct EmptyLoader;
+    impl crate::turn_cache::TurnLoader for EmptyLoader {
+        fn load_turns(&self) -> Result<crate::turn_cache::TurnLoadOutcome, ()> {
+            Err(())
+        }
+    }
+    let cache = crate::turn_cache::BoundedTurnCache::new(1024);
+    let cold_slot = crate::turn_cache::TurnSlot::new(c.id.clone(), cache, Arc::new(EmptyLoader));
+    let mut cold_conv = service.conversation(&c.id).await.unwrap();
+    cold_conv.discovered = false;
+    cold_conv.turns = crate::turn_list::TurnList::unloaded_with_slot(cold_slot);
+    put_saved_conversation(&service, &cold_conv).await;
+    *mode.lock().unwrap() = "agents";
+    let live_proc = mock_passive_process("live-cold");
+    service
+        .processes
+        .lock()
+        .await
+        .insert(c.id.clone(), live_proc);
+    let cold_res = service.related_threads(&c.id).await.unwrap();
+    assert_eq!(
+        calls.lock().await.len(),
+        4,
+        "冷态未加载轮次的在线会话不得走内存短路"
+    );
+    assert_eq!(cold_res["subagents"][0]["nativeId"], "sub_cold_1");
+}
+
+#[tokio::test]
+async fn apply_shared_snapshot_broadcasts_related_threads_changed_only_on_subagent_changes() {
+    let (_dir, _auth_dir, service, mut c, _auth, mut events) = subscribed_fixture().await;
+    c.shared = true;
+    c.discovered = false;
+    c.turns = crate::turn_list::TurnList::from(Vec::new());
+    insert_conversation(&service, &c).await;
+    while events.try_recv().is_ok() {}
+
+    let drain_related_events = |rx: &mut tokio::sync::broadcast::Receiver<Value>| {
+        let mut hit = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if ev["method"] == "remote/relatedThreadsChanged" {
+                hit.push(ev);
+            }
+        }
+        hit
+    };
+
+    let mut frame = json!({
+        "native_id": c.native_id,
+        "clients": {},
+        "native_status": { "tempo": "active" },
+        "messages": [
+            { "type": "user", "uuid": "u1", "timestampMs": 1000, "message": { "content": "查仓库" } },
+            { "type": "assistant", "uuid": "a1", "timestampMs": 1100, "message": { "id": "m1", "content": [{ "type": "text", "text": "开始检查" }] } }
+        ]
+    });
+    service
+        .apply_shared_snapshot(&c.id, "gen-sub", &frame, json!({}), false)
+        .await
+        .unwrap();
+    assert!(
+        drain_related_events(&mut events).is_empty(),
+        "普通文本首轮不得广播 relatedThreadsChanged"
+    );
+
+    frame["messages"].as_array_mut().unwrap().push(json!({
+        "type": "assistant", "uuid": "a2", "timestampMs": 1200,
+        "message": { "id": "m2", "content": [{ "type": "text", "text": "补充说明" }] }
+    }));
+    service
+        .apply_shared_snapshot(&c.id, "gen-sub", &frame, json!({}), false)
+        .await
+        .unwrap();
+    assert!(
+        drain_related_events(&mut events).is_empty(),
+        "普通文本追加不得广播 relatedThreadsChanged"
+    );
+
+    frame["messages"].as_array_mut().unwrap().push(json!({
+        "type": "assistant", "uuid": "a-spawn", "timestampMs": 1300,
+        "message": { "id": "m3", "content": [{ "type": "tool_use", "id": "tool-agent-1", "name": "Agent", "input": { "description": "搜索代码" } }] }
+    }));
+    frame["messages"].as_array_mut().unwrap().push(json!({
+        "type": "user", "uuid": "r-spawn", "timestampMs": 1350,
+        "nativeAgentResult": { "agentId": "agent_01", "status": "async_launched", "resolvedModel": "haiku-5.5" },
+        "message": { "content": [{ "type": "tool_result", "tool_use_id": "tool-agent-1", "content": "launched" }] }
+    }));
+    service
+        .apply_shared_snapshot(&c.id, "gen-sub", &frame, json!({}), false)
+        .await
+        .unwrap();
+    let spawned = drain_related_events(&mut events);
+    assert_eq!(
+        spawned.len(),
+        1,
+        "出现子代理条目时须广播一次 relatedThreadsChanged"
+    );
+    assert_eq!(spawned[0]["params"]["threadId"], c.id);
+
+    service
+        .apply_shared_snapshot(&c.id, "gen-sub", &frame, json!({}), false)
+        .await
+        .unwrap();
+    assert!(
+        drain_related_events(&mut events).is_empty(),
+        "重复相同快照不得重复广播"
+    );
+
+    frame["messages"].as_array_mut().unwrap().push(json!({
+        "type": "user", "uuid": "n-done", "timestampMs": 1600,
+        "nativeAgentNotification": { "agentId": "agent_01", "status": "completed", "completedAtMs": 1600 },
+        "message": { "content": "<task-notification>done</task-notification>" }
+    }));
+    service
+        .apply_shared_snapshot(&c.id, "gen-sub", &frame, json!({}), false)
+        .await
+        .unwrap();
+    let finished = drain_related_events(&mut events);
+    assert_eq!(
+        finished.len(),
+        1,
+        "子代理完成通知须再次广播 relatedThreadsChanged"
+    );
+    assert_eq!(finished[0]["params"]["threadId"], c.id);
+}

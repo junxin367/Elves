@@ -8097,3 +8097,85 @@ test("侧边会话“转为持久侧边”：会话菜单右键与右侧标签�
     tabBarH.unmount?.();
   }
 });
+
+test("S2 handover seedCreatedThreadRelatedSnapshot 命中当前 relatedScope、代次切换自动失效，并被 refreshRelatedSnapshot 权威结果覆盖", async () => {
+  const store = createReaderStore({ storage: null });
+  let requestCalls = 0;
+  const nextResponse = {
+    ok: true,
+    threadId: "t-seed",
+    subagents: [{ id: "sub-1", name: "子任务", status: "active", startedAtMs: 1000, updatedAtMs: 1200 }],
+    completedSubagents: [],
+    completedSubagentCount: 0,
+    sideThreads: [{ id: "side-1", title: "侧边讨论", createdAtMs: 1100, ephemeral: true, running: false, hasUnreadTurn: false }],
+    subagentsComplete: true,
+    subagentsLoading: false,
+    sideThreadsComplete: true,
+    sideThreadsError: null,
+    // 模拟 Antigravity 旧版引擎权威返回 false，校验预置 true 能被首轮静默刷新覆盖。
+    canCreateSideThread: false,
+  };
+  const controller = createReaderController({
+    readerStore: store,
+    transport: {
+      request: async pathName => {
+        assert.equal(pathName, "/api/read/relatedThreads");
+        requestCalls += 1;
+        return nextResponse;
+      },
+    },
+  });
+  try {
+    // 1) 同代次首次 seed 写入空关联快照，getCachedRelatedSnapshot 立即可命中。
+    const seeded = controller.seedCreatedThreadRelatedSnapshot("t-seed", {
+      canCreateSideThread: true,
+      relatedScope: "local:gen1:1:1",
+    });
+    assert.ok(seeded);
+    assert.equal(seeded.threadId, "t-seed");
+    assert.deepEqual(seeded.subagents, []);
+    assert.deepEqual(seeded.sideThreads, []);
+    assert.equal(seeded.canCreateSideThread, true);
+    assert.deepEqual(seeded.backgroundTasks, []);
+
+    const cachedSameScope = controller.getCachedRelatedSnapshot("t-seed", { relatedScope: "local:gen1:1:1" });
+    assert.equal(cachedSameScope, seeded);
+
+    // 2) 同代次已存在快照时再次 seed 保留现有快照，不覆写。
+    const kept = controller.seedCreatedThreadRelatedSnapshot("t-seed", {
+      canCreateSideThread: false,
+      relatedScope: "local:gen1:1:1",
+    });
+    assert.equal(kept, seeded);
+    assert.equal(kept.canCreateSideThread, true);
+
+    // 3) connectionGeneration / relatedScope 切换后旧缓存自动失效，可为新代次重新 seed。
+    assert.equal(controller.getCachedRelatedSnapshot("t-seed", { relatedScope: "local:gen2:1:1" }), null);
+    const reseeded = controller.seedCreatedThreadRelatedSnapshot("t-seed", {
+      canCreateSideThread: true,
+      relatedScope: "local:gen2:1:1",
+    });
+    assert.ok(reseeded);
+    assert.notEqual(reseeded, seeded);
+
+    // 4) 首轮静默刷新（不传 force）不得因 seed 的 loadedAtMs 跳过请求，须以权威结果合并覆盖。
+    const refreshed = await controller.refreshRelatedSnapshot("t-seed", {
+      scopeKey: "thread:t-seed",
+      relatedScope: "local:gen2:1:1",
+      quiet: true,
+    });
+    assert.equal(requestCalls, 1);
+    assert.ok(refreshed);
+    assert.equal(refreshed.canCreateSideThread, false, "旧版引擎权威 canCreateSideThread=false 须覆盖首帧预置 true");
+    assert.equal(refreshed.subagents.length, 1);
+    assert.equal(refreshed.subagents[0].id, "sub-1");
+    assert.equal(refreshed.sideThreads.length, 1);
+    assert.equal(refreshed.sideThreads[0].threadId, "side-1");
+
+    const cachedAfterRefresh = controller.getCachedRelatedSnapshot("t-seed", { relatedScope: "local:gen2:1:1" });
+    assert.equal(cachedAfterRefresh?.canCreateSideThread, false);
+    assert.equal(cachedAfterRefresh?.sideThreads.length, 1);
+  } finally {
+    controller.dispose();
+  }
+});

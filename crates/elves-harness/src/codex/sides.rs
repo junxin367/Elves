@@ -1487,8 +1487,68 @@ impl CodexHarness {
         ))
     }
 
+    async fn can_short_circuit_unmaterialized_related_sides(&self, parent: &str) -> bool {
+        let Some(generation) = self.runtime.newly_started_thread_generation(parent).await else {
+            return false;
+        };
+        let loaded_in_generation = self
+            .loaded
+            .lock()
+            .await
+            .get(parent)
+            .is_some_and(|loaded_gen| loaded_gen == &generation);
+        if !loaded_in_generation {
+            return false;
+        }
+        if self
+            .store_read()
+            .0
+            .persistent_sides
+            .values()
+            .any(|side| side.parent == parent)
+        {
+            return false;
+        }
+        let projection = self.projection.read().await;
+        projection.generation == generation
+            && !projection.is_deleted(parent)
+            && projection.related_version(parent) == 0
+            && !projection
+                .subagents
+                .candidates
+                .get(parent)
+                .is_some_and(|set| !set.is_empty())
+            && !projection
+                .persistent_sides
+                .values()
+                .any(|source| source == parent)
+            && !projection
+                .sides
+                .threads
+                .values()
+                .any(|side| side.parent == parent && !side.closed)
+    }
+
     pub(super) async fn related_sides(&self, payload: &Value) -> anyhow::Result<Value> {
         let parent = required(payload, "threadId")?;
+        if self
+            .can_short_circuit_unmaterialized_related_sides(parent)
+            .await
+        {
+            return Ok(json!({
+                "ok": true,
+                "threadId": parent,
+                "subagents": [],
+                "completedSubagents": [],
+                "completedSubagentCount": 0,
+                "subagentsComplete": true,
+                "subagentsLoading": false,
+                "sideThreadsComplete": true,
+                "sideThreadsError": Value::Null,
+                "sideThreads": [],
+                "canCreateSideThread": true
+            }));
+        }
         let identity = self
             .runtime
             .read(

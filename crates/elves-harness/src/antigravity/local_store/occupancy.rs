@@ -980,27 +980,21 @@ pub(crate) async fn wsl_session_occupancy_detailed_with_exempt_mode(
         "requireExemptHit": require_exempt_hit,
     }))
     .ok()?;
-    let mut command =
-        crate::wsl_python::build_wsl_python_command(&crate::wsl_python::WslPythonCommandOptions {
-            distribution,
-            user,
-            cd: None,
-            login_shell: false,
-            python_args: &[],
-            script_label: WSL_OCCUPANCY_SCRIPT.label(),
-            capture_stderr: true,
-        });
-    let child = command.spawn().ok()?;
-    let stdin_payload = WSL_OCCUPANCY_SCRIPT.encode_payload(&stdin_json);
     const MAX_OCCUPANCY_STDOUT_BYTES: usize = 256 * 1024;
     const MAX_OCCUPANCY_STDERR_BYTES: usize = 4 * 1024;
-    let output = crate::wsl_python::run_child_with_stdin(
-        child,
-        stdin_payload,
-        std::time::Duration::from_secs(4),
-        MAX_OCCUPANCY_STDOUT_BYTES,
-        MAX_OCCUPANCY_STDERR_BYTES,
-    )
+    let output = crate::wsl_worker::run_pooled_script(&crate::wsl_worker::PooledScriptRequest {
+        distribution,
+        user,
+        cd: None,
+        login_shell: false,
+        script: &WSL_OCCUPANCY_SCRIPT,
+        script_args: &[],
+        stdin_bytes: &stdin_json,
+        timeout: std::time::Duration::from_secs(4),
+        max_stdout_bytes: MAX_OCCUPANCY_STDOUT_BYTES,
+        max_stderr_bytes: MAX_OCCUPANCY_STDERR_BYTES,
+        logger: None,
+    })
     .await
     .ok()?;
     if !output.status.success() {

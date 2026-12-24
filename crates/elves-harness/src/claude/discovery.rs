@@ -402,6 +402,25 @@ impl Claude {
             })
     }
 
+    pub(super) async fn has_live_process(&self, id: &str) -> bool {
+        self.processes
+            .lock()
+            .await
+            .get(id)
+            .is_some_and(|p| p.channel.live.load(Ordering::Acquire))
+    }
+
+    pub(super) fn is_missing_native_history_error(failure: &anyhow::Error) -> bool {
+        failure.downcast_ref::<ApiError>().is_some_and(|failure| {
+            failure.status_code() == 503
+                && matches!(
+                    failure.message.as_str(),
+                    "Claude 控制请求失败：指定 WSL 内没有该原生会话的有效历史"
+                        | "Claude 控制请求失败：本机 Claude 内没有该原生会话的有效历史"
+                )
+        })
+    }
+
     /// 读取前是否需要补读原生历史：只有发现项或有待确认原生命令、且本程序没有接入这个会话时才需要。
     pub(super) async fn needs_discovery_sync(&self, id: &str) -> anyhow::Result<bool> {
         let wanted = {
@@ -412,13 +431,7 @@ impl Claude {
                 .ok_or_else(|| error(404, "Claude 会话不存在或已删除"))?;
             c.discovered || Self::has_pending_native_control(c)
         };
-        Ok(wanted
-            && !self
-                .processes
-                .lock()
-                .await
-                .get(id)
-                .is_some_and(|p| p.channel.live.load(Ordering::Acquire)))
+        Ok(wanted && !self.has_live_process(id).await)
     }
 
     pub(super) async fn sync_discovered(
@@ -446,14 +459,7 @@ impl Claude {
         let guard = lock.lock_owned().await;
         let c = self.conversation(id).await?;
         let pending_control = Self::has_pending_native_control(&c);
-        if (!c.discovered && !pending_control)
-            || self
-                .processes
-                .lock()
-                .await
-                .get(id)
-                .is_some_and(|p| p.channel.live.load(Ordering::Acquire))
-        {
+        if (!c.discovered && !pending_control) || self.has_live_process(id).await {
             return Ok(());
         }
         // 切换会话时前端并发请求 /api/read/thread 与 /api/read/history，两者会在 self.lock(id) 上先后进入此处；
@@ -540,16 +546,7 @@ impl Claude {
     ) -> anyhow::Result<()> {
         // 用户要求此类无有效原生历史的会话也消除未读；只匹配读取器明确回报的缺失历史错误，超时、断网等错误仍保留未读。
         // 本机文案与 `claude_local/discovery.rs::LocalNativeDiscovery::refresh_native` 强联动。
-        if !observed.unread
-            || !failure.downcast_ref::<ApiError>().is_some_and(|failure| {
-                failure.status_code() == 503
-                    && matches!(
-                        failure.message.as_str(),
-                        "Claude 控制请求失败：指定 WSL 内没有该原生会话的有效历史"
-                            | "Claude 控制请求失败：本机 Claude 内没有该原生会话的有效历史"
-                    )
-            })
-        {
+        if !observed.unread || !Self::is_missing_native_history_error(failure) {
             return Ok(());
         }
         // 本机读取按本机身份确认已读，不受远程只读开关影响；只读或已撤销的远程身份仍不能修改未读。

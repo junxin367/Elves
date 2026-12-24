@@ -4000,6 +4000,39 @@ class ReaderRuntimeController {
     return cached;
   };
 
+  /** 新建托管会话切换（S2 handover）时预置首帧空关联会话快照，避免菜单首帧闪烁并保障未物化窗口一致性。 */
+  seedCreatedThreadRelatedSnapshot = (
+    threadId: string,
+    opts: {
+      readonly canCreateSideThread: boolean;
+      readonly relatedScope?: string;
+    },
+  ): SideSessionMenuSnapshot | null => {
+    const safeId = threadId.trim();
+    if (this.disposed || !safeId || !isValidReaderThreadId(safeId)) return null;
+    const scope = this.resolveRelatedScope(opts.relatedScope);
+    const existing = this.getCachedRelatedSnapshot(safeId, { relatedScope: scope });
+    if (existing) return existing;
+    const snapshot: SideSessionMenuSnapshot = {
+      threadId: safeId,
+      subagents: [],
+      completedSubagents: [],
+      sideThreads: [],
+      completedSubagentCount: 0,
+      subagentsComplete: true,
+      subagentsLoading: false,
+      subagentsError: null,
+      sideThreadsComplete: true,
+      sideThreadsError: null,
+      canCreateSideThread: opts.canCreateSideThread,
+      backgroundTasks: [],
+      loadedAtMs: this.now(),
+    };
+    this.relatedSnapshots.set(safeId, snapshot);
+    this.relatedSnapshotScopes.set(safeId, scope);
+    return snapshot;
+  };
+
   /** 按 6072e9be6 恢复（LP-0794）：旧位置 assets/harness/subagent-views.js:21-40,449-490，严格校验子智能体列表响应身份与内容。 */
   readSubagentsSnapshot = async (threadId: string, signal?: AbortSignal): Promise<ReaderSubagentsSnapshot> => {
     const safeId = threadId.trim();

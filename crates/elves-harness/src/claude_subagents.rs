@@ -99,6 +99,52 @@ pub(super) fn observe_notification(turns: &mut [Value], frame: &Value) -> bool {
     true
 }
 
+fn is_subagent_related_claude_item(item: &Value) -> bool {
+    let item_ref = elves_protocol_types::ItemRef::new(item);
+    item_ref.claude_agent_id().is_some()
+        || item_ref.is_type("collabAgentToolCall")
+        || (item_ref.is_type("dynamicToolCall")
+            && matches!(
+                item_ref.tool(),
+                Some("Agent" | "Task" | "SendMessage" | "send_message")
+            ))
+}
+
+pub(super) fn turns_have_subagents<T: std::borrow::Borrow<Value>>(turns: &[T]) -> bool {
+    turns.iter().any(|turn| {
+        turn.borrow()["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(is_subagent_related_claude_item)
+    })
+}
+
+pub(super) fn turns_subagent_digest<T: std::borrow::Borrow<Value>>(turns: &[T]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for turn_item in turns {
+        let turn = turn_item.borrow();
+        let turn_id = turn["id"].as_str().unwrap_or("");
+        for item in turn["items"].as_array().into_iter().flatten() {
+            if !is_subagent_related_claude_item(item) {
+                continue;
+            }
+            let item_ref = elves_protocol_types::ItemRef::new(item);
+            turn_id.hash(&mut hasher);
+            item_ref.id().unwrap_or("").hash(&mut hasher);
+            item_ref.kind().unwrap_or("").hash(&mut hasher);
+            item_ref.tool().unwrap_or("").hash(&mut hasher);
+            item_ref.claude_agent_id().unwrap_or("").hash(&mut hasher);
+            item_ref.agent_thread_id().unwrap_or("").hash(&mut hasher);
+            item_ref.status_str().unwrap_or("").hash(&mut hasher);
+            item_ref.display_status().unwrap_or("").hash(&mut hasher);
+            item_ref.completed_at_ms().unwrap_or(0).hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
 impl Claude {
     async fn read_native_subagents(
         self: &std::sync::Arc<Self>,
@@ -107,16 +153,47 @@ impl Claude {
         messages: bool,
     ) -> anyhow::Result<(super::Conversation, Value)> {
         let conversation = self.conversation(parent).await?;
+        let live = self.has_live_process(parent).await;
+        if agent.is_none()
+            && !messages
+            && !conversation.discovered
+            && live
+            && !self
+                .history_baseline_pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(parent)
+            // 仅在正文已驻留内存时做纯内存判定，避免冷会话在此同步读盘或读错时静默回退为空数组误短路。
+            && conversation.turns.is_loaded()
+            && !conversation.turns.was_corrupt()
+            && !turns_have_subagents(conversation.turns.as_arcs())
+        {
+            return Ok((conversation, json!({ "agents": [] })));
+        }
         let process = self.native_fast_reader(&conversation.config).await?;
-        let result = process
+        let result = match process
             .control(
                 json!({
-                    "subtype":if agent.is_some() { "read_subagent" } else { "read_subagents" },
-                    "native_id":conversation.native_id,"agent_id":agent,"include_messages":messages
+                    "subtype": if agent.is_some() { "read_subagent" } else { "read_subagents" },
+                    "native_id": conversation.native_id,
+                    "agent_id": agent,
+                    "include_messages": messages
                 }),
                 None,
             )
-            .await?;
+            .await
+        {
+            Ok(val) => val,
+            Err(err)
+                // 新建托管或仍在线的主会话在 `.jsonl` 尚未落盘时按空列表回退；外部发现的死会话及子代理详情仍保持 503。
+                if agent.is_none()
+                    && (!conversation.discovered || live)
+                    && Self::is_missing_native_history_error(&err) =>
+            {
+                json!({ "agents": [] })
+            }
+            Err(err) => return Err(err),
+        };
         Ok((conversation, result))
     }
 

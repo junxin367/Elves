@@ -33,10 +33,10 @@ use super::model::{
 use super::registry::{read_dir_bundle_allow_root_link, summarize_dir_allow_root_link};
 use crate::extension_store::transport::{
     PermissionsSaveError, WSL_MAX_STDERR_BYTES, WrittenInstanceSnapshot, WslBatchReadSpec,
-    WslSpawnError, assemble_ordered_snapshots, build_wsl_batch_targets, claude_config_dir_override,
+    assemble_ordered_snapshots, build_wsl_batch_targets, claude_config_dir_override,
     collect_sorted_targets, format_wsl_nonzero_exit, map_permissions_save_error,
     normalized_path_key, partition_local_and_wsl_targets, run_wsl_batch_read,
-    run_wsl_guarded_json_write, spawn_wsl_python_script, strip_windows_prefix, use_wsl_subprocess,
+    run_wsl_guarded_json_write, strip_windows_prefix, use_wsl_subprocess, validate_wsl_env,
 };
 use crate::{HarnessAuthorization, permissions, preferences};
 
@@ -1636,21 +1636,6 @@ WSL 单一 Python 传输层（覆盖 WSL Claude 与 WSL Antigravity）
 static WSL_SKILL_STORE_SCRIPT: crate::wsl_python::CachedScript =
     crate::wsl_python::CachedScript::new("wsl_skill_store.py", include_str!("wsl_skill_store.py"));
 
-fn spawn_wsl_skill_helper(target: &SkillTarget) -> Result<tokio::process::Child, SkillError> {
-    spawn_wsl_python_script(&target.distribution, &target.user, &WSL_SKILL_STORE_SCRIPT).map_err(
-        |err| match err {
-            WslSpawnError::InvalidEnv => SkillError::new(400, "WSL 实例环境信息无效"),
-            WslSpawnError::SpawnFailed => SkillError::new(
-                503,
-                format!(
-                    "WSL 发行版 {} 不可访问或未安装 python3",
-                    target.distribution
-                ),
-            ),
-        },
-    )
-}
-
 fn target_canonical_wsl_root(target: &SkillTarget) -> Option<String> {
     target
         .canonical_agents_skills_dir
@@ -1805,7 +1790,9 @@ async fn read_wsl_batch(
 }
 
 async fn export_wsl_skill(target: &SkillTarget, id: &str) -> Result<SkillBundle, SkillError> {
-    let child = spawn_wsl_skill_helper(target)?;
+    if !validate_wsl_env(&target.distribution, &target.user) {
+        return Err(SkillError::new(400, "WSL 实例环境信息无效"));
+    }
     let mut req = json!({
         "op": "export",
         "target": target.backend,
@@ -1815,37 +1802,43 @@ async fn export_wsl_skill(target: &SkillTarget, id: &str) -> Result<SkillBundle,
     if target.backend == "claude" {
         req["claudeConfigDir"] = json!(target.claude_config_dir_override.as_deref().unwrap_or(""));
     }
-    let payload =
-        WSL_SKILL_STORE_SCRIPT.encode_payload(&serde_json::to_vec(&req).unwrap_or_default());
-    let output = match crate::wsl_python::run_child_with_stdin(
-        child,
-        payload,
-        WSL_WRITE_TIMEOUT,
-        WSL_MAX_EXPORT_STDOUT_BYTES,
-        WSL_MAX_STDERR_BYTES,
-    )
-    .await
-    {
-        Ok(out) => out,
-        Err(crate::wsl_python::RunError::Timeout(_)) => {
-            return Err(SkillError::new(
-                504,
-                format!("从 WSL {} 导出 Skill 超时", target.distribution),
-            ));
-        }
-        Err(crate::wsl_python::RunError::StdoutLimitExceeded { .. }) => {
-            return Err(SkillError::new(
-                503,
-                format!("WSL {} 导出 Skill 超出大小上限", target.distribution),
-            ));
-        }
-        Err(crate::wsl_python::RunError::Io(_)) => {
-            return Err(SkillError::new(
-                503,
-                format!("无法从 WSL {} 导出 Skill", target.distribution),
-            ));
-        }
-    };
+    let req_bytes = serde_json::to_vec(&req).unwrap_or_default();
+    let output =
+        match crate::wsl_worker::run_pooled_script(&crate::wsl_worker::PooledScriptRequest {
+            distribution: &target.distribution,
+            user: &target.user,
+            cd: None,
+            login_shell: false,
+            script: &WSL_SKILL_STORE_SCRIPT,
+            script_args: &[],
+            stdin_bytes: &req_bytes,
+            timeout: WSL_WRITE_TIMEOUT,
+            max_stdout_bytes: WSL_MAX_EXPORT_STDOUT_BYTES,
+            max_stderr_bytes: WSL_MAX_STDERR_BYTES,
+            logger: None,
+        })
+        .await
+        {
+            Ok(out) => out,
+            Err(crate::wsl_python::RunError::Timeout(_)) => {
+                return Err(SkillError::new(
+                    504,
+                    format!("从 WSL {} 导出 Skill 超时", target.distribution),
+                ));
+            }
+            Err(crate::wsl_python::RunError::StdoutLimitExceeded { .. }) => {
+                return Err(SkillError::new(
+                    503,
+                    format!("WSL {} 导出 Skill 超出大小上限", target.distribution),
+                ));
+            }
+            Err(crate::wsl_python::RunError::Io(_)) => {
+                return Err(SkillError::new(
+                    503,
+                    format!("无法从 WSL {} 导出 Skill", target.distribution),
+                ));
+            }
+        };
     if !output.status.success() {
         return Err(SkillError::new(
             503,

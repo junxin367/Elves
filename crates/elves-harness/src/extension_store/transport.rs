@@ -229,32 +229,6 @@ pub(crate) fn validate_wsl_env(distribution: &str, user: &str) -> bool {
     preferences::valid_distribution_name(distribution) && !user.is_empty() && !user.contains('\0')
 }
 
-pub(crate) enum WslSpawnError {
-    InvalidEnv,
-    SpawnFailed,
-}
-
-/// 按统一配置无窗口启动 WSL Python `stdin` 引导子进程（R24-Q4：统一开启 `capture_stderr: true` 以保留诊断详情）。
-pub(crate) fn spawn_wsl_python_script(
-    distribution: &str,
-    user: &str,
-    script: &wsl_python::CachedScript,
-) -> Result<tokio::process::Child, WslSpawnError> {
-    if !validate_wsl_env(distribution, user) {
-        return Err(WslSpawnError::InvalidEnv);
-    }
-    let mut command = wsl_python::build_wsl_python_command(&wsl_python::WslPythonCommandOptions {
-        distribution,
-        user,
-        cd: None,
-        login_shell: false,
-        python_args: &["-u"],
-        script_label: script.label(),
-        capture_stderr: true,
-    });
-    command.spawn().map_err(|_| WslSpawnError::SpawnFailed)
-}
-
 /// 构造 WSL 批量读取请求中的 `targets` 数组条目（自动附带 Claude `claudeConfigDir`）。
 pub(crate) fn build_wsl_batch_targets<T>(
     group: &[(usize, T)],

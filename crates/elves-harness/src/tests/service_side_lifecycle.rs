@@ -1676,3 +1676,94 @@ async fn harness_service_side_create_send_queue_stop_close_stays_in_memory() {
         )));
     controller.engines.codex().release().await;
 }
+
+#[tokio::test]
+async fn harness_newly_started_related_sides_short_circuits_zero_rpc_until_side_or_event() {
+    let (directory, auth) = harness_fixture().await;
+    let controller = &auth.controller;
+
+    // 1) 新建主会话 parent1：首次 relatedThreads 须 0 次 thread/read 与 thread/list RPC 返回空关联结果。
+    let parent1 = create_thread_ok(&auth, "project-a", "wait first parent").await;
+    let read_before_1 = count_engine_method(directory.path(), "thread/read", None);
+    let list_before_1 = count_engine_method(directory.path(), "thread/list", None);
+    let short_res = related_threads_ok(&auth, &parent1).await;
+    assert_eq!(short_res["ok"], true);
+    assert_eq!(short_res["threadId"], parent1);
+    assert_eq!(short_res["subagents"], json!([]));
+    assert_eq!(short_res["completedSubagents"], json!([]));
+    assert_eq!(short_res["completedSubagentCount"], 0);
+    assert_eq!(short_res["sideThreads"], json!([]));
+    assert_eq!(short_res["canCreateSideThread"], true);
+    assert_eq!(
+        count_engine_method(directory.path(), "thread/read", None),
+        read_before_1,
+        "新建主会话首次 relatedThreads 不得发起 thread/read RPC"
+    );
+    assert_eq!(
+        count_engine_method(directory.path(), "thread/list", None),
+        list_before_1,
+        "新建主会话首次 relatedThreads 不得发起 thread/list RPC"
+    );
+
+    // 2) 收到 remote/relatedThreadsChanged（related_version > 0）后立即解除短路，发起权威 thread/read 查询。
+    controller
+        .engines
+        .codex()
+        .push_test_event(json!({
+            "method": "remote/relatedThreadsChanged",
+            "params": { "threadId": parent1 }
+        }))
+        .await;
+    let after_event = related_threads_ok(&auth, &parent1).await;
+    assert_eq!(after_event["ok"], true);
+    assert!(
+        count_engine_method(directory.path(), "thread/read", None) > read_before_1,
+        "收到 remote/relatedThreadsChanged 后须解除短路并查询权威 thread/read"
+    );
+
+    // 3) 新建主会话 parent2：先验证 0 RPC 短路，再创建临时侧边会话并验证立刻返回真实侧边列表。
+    let main2 = call_ok(
+        &auth,
+        "create",
+        json!({"projectId": "project-a", "prompt": "wait second parent"}),
+    )
+    .await;
+    let parent2 = main2["threadId"].as_str().unwrap();
+    let read_before_2 = count_engine_method(directory.path(), "thread/read", None);
+    let list_before_2 = count_engine_method(directory.path(), "thread/list", None);
+    let short_res_2 = related_threads_ok(&auth, parent2).await;
+    assert_eq!(short_res_2["sideThreads"], json!([]));
+    assert_eq!(
+        count_engine_method(directory.path(), "thread/read", None),
+        read_before_2
+    );
+    assert_eq!(
+        count_engine_method(directory.path(), "thread/list", None),
+        list_before_2
+    );
+
+    controller
+        .engines
+        .codex()
+        .seed_test_history(json!({
+            "threadId": parent2,
+            "contexts": [{
+                "turn_id": main2["turnId"],
+                "collaboration_mode": { "mode": "default", "settings": { "developer_instructions": null } }
+            }]
+        }))
+        .await
+        .unwrap();
+    let side = call_ok(&auth, "createSideThread", json!({"threadId": parent2})).await;
+    let side_id = side["threadId"].as_str().unwrap();
+    let read_after_create = count_engine_method(directory.path(), "thread/read", None);
+    let after_side = related_threads_ok(&auth, parent2).await;
+    assert_eq!(after_side["sideThreads"].as_array().unwrap().len(), 1);
+    assert_eq!(after_side["sideThreads"][0]["id"], side_id);
+    assert!(
+        count_engine_method(directory.path(), "thread/read", None) > read_after_create,
+        "创建侧边会话后须解除短路返回权威侧边列表"
+    );
+
+    controller.engines.codex().release().await;
+}
