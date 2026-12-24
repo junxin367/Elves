@@ -480,6 +480,8 @@ export function useSideMenuBoundsPosition({
 }: UseSideMenuBoundsOptions): void {
   useEffect(() => {
     if (!isOpen || covered || typeof window === "undefined") return;
+    let lastAnchorKey = "";
+    let lastMaxHeight = Number.NaN;
     const tracker = createSideMenuPositionTracker({
       doc: typeof document !== "undefined" ? document : null,
       requestFrame: cb => window.requestAnimationFrame(cb),
@@ -506,12 +508,17 @@ export function useSideMenuBoundsPosition({
       },
       onApply: (layout, metrics) => {
         const anchorTop = Math.round(Math.max(metrics.view.top, metrics.headerRect.bottom));
-        virtualAnchorRef.current = {
-          getBoundingClientRect: () => new DOMRect(layout.left, anchorTop, layout.width, 0),
-        };
+        const nextAnchorKey = `${layout.left},${anchorTop},${layout.width}`;
+        if (nextAnchorKey !== lastAnchorKey) {
+          lastAnchorKey = nextAnchorKey;
+          virtualAnchorRef.current = {
+            getBoundingClientRect: () => new DOMRect(layout.left, anchorTop, layout.width, 0),
+          };
+        }
         onBoundsChange(layout);
         const panel = scrollContainerRef.current?.closest?.("[data-side-session-menu-panel]") as HTMLElement | null;
-        if (panel) {
+        if (panel && layout.maxHeight !== lastMaxHeight) {
+          lastMaxHeight = layout.maxHeight;
           panel.style.setProperty("--side-menu-max-height", `${layout.maxHeight}px`);
         }
       },

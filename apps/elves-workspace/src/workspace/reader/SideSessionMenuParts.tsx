@@ -136,7 +136,6 @@ export function SideSessionStatusMark({ badge }: { readonly badge: SideSessionSt
       <span
         role="img"
         aria-label={badge.label}
-        title={badge.label}
         className="session-related-menu-state unread session-related-menu-unread h-[6px] w-[6px] shrink-0 rounded-full bg-[#3076df]"
       />
     );
@@ -146,7 +145,6 @@ export function SideSessionStatusMark({ badge }: { readonly badge: SideSessionSt
       <span
         role="img"
         aria-label={badge.label}
-        title={badge.label}
         className="session-related-menu-state active session-related-menu-running inline-flex h-[12px] w-[12px] shrink-0 items-center justify-center text-[color:var(--session-status-active)]"
       >
         <Spinner size={12} aria-hidden="true" className="shrink-0" />
@@ -175,7 +173,6 @@ export function SideSessionStatusMark({ badge }: { readonly badge: SideSessionSt
       <span
         role="img"
         aria-label={badge.label}
-        title={badge.label}
         data-status-icon={iconName}
         className={cn("session-related-menu-state inline-flex shrink-0 items-center justify-center", sizeClass, badge.state, colorClass)}
       >
@@ -187,7 +184,6 @@ export function SideSessionStatusMark({ badge }: { readonly badge: SideSessionSt
     <span
       role="img"
       aria-label={badge.label}
-      title={badge.label}
       className={cn(
         "session-related-menu-state h-[6px] w-[6px] shrink-0 rounded-full",
         badge.state,

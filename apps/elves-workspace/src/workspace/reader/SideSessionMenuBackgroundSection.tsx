@@ -92,9 +92,7 @@ export function SideSessionMenuBackgroundSection({
                 >
                   <span className="flex min-w-0 flex-1 items-center gap-[var(--menu-item-gap,8px)]">
                     <Icon name={getTaskIconName(task)} size={14} className="shrink-0 text-muted" />
-                    <span className="min-w-0 flex-1 truncate" title={task.name || task.command || "后台任务"}>
-                      {task.name || task.command || "后台任务"}
-                    </span>
+                    <span className="min-w-0 flex-1 truncate">{task.name || task.command || "后台任务"}</span>
                   </span>
                   <span
                     title={elapsedDisplay.title}
@@ -111,9 +109,7 @@ export function SideSessionMenuBackgroundSection({
                 <div key={item.id} role="listitem" className={cn(itemClassName, "cursor-default hover:bg-transparent")}>
                   <span className="flex min-w-0 flex-1 items-center gap-[var(--menu-item-gap,8px)]">
                     <Icon name={item.icon} size={14} className="shrink-0 text-muted" />
-                    <span className="min-w-0 flex-1 truncate" title={item.name}>
-                      {item.name}
-                    </span>
+                    <span className="min-w-0 flex-1 truncate">{item.name}</span>
                   </span>
                   <span
                     title={elapsedDisplay.title}

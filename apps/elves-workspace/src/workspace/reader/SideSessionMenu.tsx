@@ -21,6 +21,7 @@ import {
   type SideMenuLayoutBounds,
   type SideMenuVirtualAnchor,
   computeSideMenuBounds,
+  computeSideMenuLayout,
   createSideThreadLongPressController,
   detectMobileMenuDismissMode,
   formatBackgroundTaskElapsedDisplay,
@@ -154,11 +155,38 @@ export function SideSessionMenu({
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const restoreFocusOnCloseRef = useRef(false);
   const [menuBoundsState, setMenuBoundsState] = useState<SideMenuLayoutBounds | null>(null);
+  const handleMenuBoundsChange = useCallback((next: SideMenuLayoutBounds) => {
+    setMenuBoundsState(prev =>
+      prev && prev.top === next.top && prev.left === next.left && prev.right === next.right && prev.width === next.width && prev.maxHeight === next.maxHeight
+        ? prev
+        : next,
+    );
+  }, []);
+  const isMobileMenuModeRef = useRef(false);
   const virtualAnchorRef = useRef<SideMenuVirtualAnchor>({
     getBoundingClientRect: () => {
-      const triggerRect = triggerRef.current?.getBoundingClientRect();
-      if (!triggerRect) return new DOMRect(0, 0, 0, 0);
-      return new DOMRect(triggerRect.left, triggerRect.bottom, triggerRect.width, 0);
+      const triggerEl = triggerRef.current;
+      if (!triggerEl || typeof window === "undefined") return new DOMRect(0, 0, 0, 0);
+      const triggerRect = triggerEl.getBoundingClientRect();
+      const mainEl = triggerEl.closest?.(".conversation, main") as HTMLElement | null;
+      const headerEl = triggerEl.closest?.("header, .chat-header") as HTMLElement | null;
+      if (!mainEl || !headerEl) return new DOMRect(triggerRect.left, triggerRect.bottom, triggerRect.width, 0);
+      const vv = window.visualViewport;
+      const view = {
+        left: vv?.offsetLeft || 0,
+        top: vv?.offsetTop || 0,
+        width: vv?.width || window.innerWidth,
+        height: vv?.height || window.innerHeight,
+      };
+      const headerRect = headerEl.getBoundingClientRect();
+      const layout = computeSideMenuLayout({
+        mainRect: mainEl.getBoundingClientRect(),
+        headerRect,
+        view,
+        isDesktopClient,
+        isNarrowViewport: isMobileMenuModeRef.current,
+      });
+      return new DOMRect(layout.left, Math.round(Math.max(view.top, headerRect.bottom)), layout.width, 0);
     },
   });
   // 用户要求进入关联页再返回仍保留菜单；按所属会话保存阅读位置，重绘和切回不能把原列表拉回顶部。
@@ -240,6 +268,7 @@ export function SideSessionMenu({
   // 按 v0.1.3 基线还原（UIP-0024 手机连带 / session-menu.js:101-102,602-606,717-722,831）：
   // Android 容器（含横屏/平板宽屏）无桌面标签栏，与 <=760px 窄屏统一走移动端菜单模式（保留浏览器/后台任务入口、不附加桌面快捷键提示）。
   const isMobileMenuMode = isAndroidContainer || isNarrowViewport;
+  isMobileMenuModeRef.current = isMobileMenuMode;
 
   // 按 6072e9be6 恢复（LP-0021 / LP-0771）：旧位置 assets/harness/session-menu.js:508-544,576-635；
   // - 相同任务快照引用不重置 sampledAtMs 计时基准；
@@ -353,7 +382,7 @@ export function SideSessionMenu({
     triggerRef,
     scrollContainerRef,
     virtualAnchorRef,
-    onBoundsChange: setMenuBoundsState,
+    onBoundsChange: handleMenuBoundsChange,
   });
 
   const handleMobileDismiss = useCallback(() => {
@@ -685,9 +714,7 @@ export function SideSessionMenu({
                             colorOverride={agent.colorToken}
                             className="h-4 w-4"
                           />
-                          <span className="min-w-0 flex-1 truncate" title={agent.name || agent.title || "子智能体"}>
-                            {agent.name || agent.title || "子智能体"}
-                          </span>
+                          <span className="min-w-0 flex-1 truncate">{agent.name || agent.title || "子智能体"}</span>
                         </span>
                         <span title="执行时间" className="shrink-0 font-mono text-[length:var(--menu-description-font-size,11px)] text-muted tabular-nums">
                           {st.label}
@@ -775,7 +802,6 @@ export function SideSessionMenu({
                         aria-expanded={sideCtxMenu.open && sideCtxMenu.item?.threadId === item.threadId}
                         data-state={badge.state}
                         aria-label={badge.state !== "idle" ? `${sideTitle}，${badge.label}` : sideTitle}
-                        title={badge.state !== "idle" ? `${sideTitle}，${badge.label}` : sideTitle}
                         onPointerDown={event => handleSidePointerDown(event, item)}
                         onContextMenu={event => openSideContext(event, item)}
                         onKeyDown={event => handleSideKeyDown(event, item)}

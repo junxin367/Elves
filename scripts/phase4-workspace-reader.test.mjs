@@ -8206,3 +8206,76 @@ test("S2 handover seedCreatedThreadRelatedSnapshot 命中当前 relatedScope、�
     controller.dispose();
   }
 });
+
+test("侧边会话 hover 高亮零闪烁守卫：移除菜单条目与状态徽章原生 title、增量局部元数据保活能力位、虚拟锚点幂等复用", async () => {
+  const sideMenuSrc = readFileSync(path.join(READER_DIR, "SideSessionMenu.tsx"), "utf8");
+  const sideMenuPartsSrc = readFileSync(path.join(READER_DIR, "SideSessionMenuParts.tsx"), "utf8");
+  const sideMenuBgSrc = readFileSync(path.join(READER_DIR, "SideSessionMenuBackgroundSection.tsx"), "utf8");
+  const sideMenuHooksSrc = readFileSync(path.join(READER_DIR, "sideSessionMenuHooks.ts"), "utf8");
+
+  // 1) 侧边会话行与状态徽章不得向 DOM 渲染原生 title（杜绝 Windows WebView2 原生 Tooltip 弹窗触发 WM_MOUSELEAVE 双闪烁），无障碍保留 aria-label
+  const sideThreadStart = sideMenuSrc.indexOf("sideThreads.map");
+  const sideThreadBlock = sideMenuSrc.slice(sideThreadStart, sideMenuSrc.indexOf("</section>", sideThreadStart));
+  assert.ok(sideThreadStart > 0 && sideThreadBlock.length > 0, "须定位到侧边会话列表渲染块");
+  assert.match(sideThreadBlock, /aria-label=/, "侧边会话菜单行必须保留 aria-label 无障碍名称");
+  assert.doesNotMatch(sideThreadBlock, /\btitle=\{/, "侧边会话菜单行严禁设置原生 title 悬停提示，防止 WebView2 原生气泡打断 hover 高亮造成双闪");
+
+  const statusMarkStart = sideMenuPartsSrc.indexOf("export function SideSessionStatusMark");
+  const statusMarkEnd = sideMenuPartsSrc.indexOf("export interface SideSessionMenuSideContextProps", statusMarkStart);
+  const statusMarkBlock = sideMenuPartsSrc.slice(statusMarkStart, statusMarkEnd);
+  assert.ok(statusMarkStart > 0 && statusMarkBlock.length > 0, "须定位到 SideSessionStatusMark");
+  assert.doesNotMatch(statusMarkBlock, /\btitle=\{/, "SideSessionStatusMark 状态徽章严禁设置原生 title，保留 role=img 与 aria-label");
+
+  // 运行中子智能体名称与后台任务名称同步移除原生 title（保留 LP-0769 时间节点 title="执行时间" / elapsedDisplay.title）
+  const activeSubStart = sideMenuSrc.indexOf("activeSubagents.map");
+  const activeSubBlock = sideMenuSrc.slice(activeSubStart, sideMenuSrc.indexOf("completedSubagentCount > 0", activeSubStart));
+  assert.doesNotMatch(activeSubBlock, /truncate"\s+title=/, "运行中子智能体名称节点不得设置原生 title");
+  assert.match(activeSubBlock, /title="执行时间"/, "运行中子智能体耗时节点继续保留 LP-0769 执行时间提示");
+  assert.doesNotMatch(sideMenuBgSrc, /truncate"\s+title=/, "后台任务名称节点不得设置原生 title");
+
+  // 2) Antigravity / Claude 增量元数据补丁（尚无 capabilities 布尔字段）到达时，须回退已确认同会话缓存，禁止短暂失能卸载重建按钮节点
+  const coreHelpersMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/conversationCoreModelHelpers.ts");
+  const agyId = "antigravity-hover-stable-1";
+  const claudeId = "claude-hover-stable-1";
+  const sessionCaps = { serviceSideThreads: true, serviceSubagents: true, antigravitySessions: true, claudeSessions: true };
+  assert.equal(
+    coreHelpersMod.resolveMainSideThreadsEnabled({
+      creating: false,
+      selectedThreadId: agyId,
+      backend: "antigravity",
+      thread: { id: agyId, backgroundTaskItems: [] },
+      sessionCapabilities: sessionCaps,
+      cachedEnabled: true,
+    }),
+    true,
+    "局部元数据尚未携带 capabilities 时，AGY 侧边会话能力须回退 cachedEnabled=true 防止菜单按钮卸载重挂闪烁",
+  );
+  assert.equal(
+    coreHelpersMod.resolveMainSideThreadsEnabled({
+      creating: false,
+      selectedThreadId: agyId,
+      backend: "antigravity",
+      thread: { id: agyId, capabilities: { sideThreads: false } },
+      sessionCapabilities: sessionCaps,
+      cachedEnabled: true,
+    }),
+    false,
+    "权威 capabilities.sideThreads=false 时必须严格禁用，不得被旧缓存覆盖",
+  );
+  assert.equal(
+    coreHelpersMod.resolveMainSubagentsEnabled({
+      creating: false,
+      selectedThreadId: claudeId,
+      backend: "claude",
+      thread: { id: claudeId, backgroundTaskItems: [] },
+      sessionCapabilities: sessionCaps,
+      cachedEnabled: true,
+    }),
+    true,
+    "局部元数据尚未携带 capabilities 时，子智能体能力须回退 cachedEnabled=true",
+  );
+
+  // 3) 虚拟定位锚点首帧同步采用 computeSideMenuLayout 且相同坐标幂等保持同一引用，避免触发器微移造成 Positioner 反复重绑
+  assert.match(sideMenuSrc, /computeSideMenuLayout\(\{/, "SideSessionMenu 首帧虚拟锚点须同步使用 computeSideMenuLayout 计算坐标");
+  assert.match(sideMenuHooksSrc, /if\s*\(nextAnchorKey\s*!==\s*lastAnchorKey\)/, "useSideMenuBoundsPosition 须仅在锚点坐标变化时更新 virtualAnchorRef 引用");
+});

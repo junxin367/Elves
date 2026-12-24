@@ -63,13 +63,14 @@ export interface MainRelatedCapabilityInput {
 }
 
 // 用户选择开放 Antigravity 本地转录只读子智能体：与 Claude 一致，仅在当前后台明确声明读取能力时复用子代理列表与只读详情。（LP-0181 按 6072e9be6 恢复：旧位置 assets/harness/features/session/capabilities.js:155-168）
+// 当增量元数据补丁（如后台任务/指标事件）先于 /api/read/thread 写入不含 capabilities 布尔字段的局部记录时，回退已确认的同会话缓存，防止菜单分组短暂失能卸载重建导致 hover 高亮闪烁。
 export function resolveMainSubagentsEnabled(input: MainRelatedCapabilityInput): boolean {
   if (input.creating || !input.selectedThreadId) return false;
   const matchedThread = input.thread && input.thread.id === input.selectedThreadId ? input.thread : null;
   if (input.backend === "claude" || input.backend === "antigravity") {
     if (matchedThread) {
       const caps = matchedThread.capabilities as Readonly<Record<string, unknown>> | undefined;
-      return caps?.subagents === true;
+      if (typeof caps?.subagents === "boolean") return caps.subagents;
     }
     return input.cachedEnabled === true;
   }
@@ -86,7 +87,7 @@ export function resolveMainSideThreadsEnabled(input: MainRelatedCapabilityInput)
     if (matchedThread) {
       if (matchedThread.viewKind === "side" || matchedThread.serviceSide === true) return true;
       const caps = matchedThread.capabilities as Readonly<Record<string, unknown>> | undefined;
-      return caps?.sideThreads === true;
+      if (typeof caps?.sideThreads === "boolean") return caps.sideThreads;
     }
     return input.cachedEnabled === true;
   }

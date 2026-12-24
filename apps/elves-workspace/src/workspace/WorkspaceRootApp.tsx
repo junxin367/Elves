@@ -7266,12 +7266,18 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     sessionCapabilities: authState.capabilities,
     cachedEnabled: cachedOwnerRelatedCaps?.sideThreads === true,
   });
+  const ownerThreadHasCapabilities = Boolean(
+    sideMenuOwnerThreadRec &&
+      sideMenuOwnerThreadRec.id === sideMenuOwnerThreadId &&
+      sideMenuOwnerThreadRec.capabilities &&
+      typeof sideMenuOwnerThreadRec.capabilities === "object",
+  );
   const sideMenuAwaitingOwnerThread = Boolean(
     !creating &&
       sideMenuOwnerThreadId &&
       transportConnected &&
       threadLoadError?.threadId !== sideMenuOwnerThreadId &&
-      (!sideMenuOwnerThreadRec || sideMenuOwnerThreadRec.id !== sideMenuOwnerThreadId) &&
+      !ownerThreadHasCapabilities &&
       (sideMenuOwnerBackend === "claude" || sideMenuOwnerBackend === "antigravity"),
   );
   sideCreateGuardStateRef.current.sideThreadsEnabled = mainSideThreadsEnabled;
