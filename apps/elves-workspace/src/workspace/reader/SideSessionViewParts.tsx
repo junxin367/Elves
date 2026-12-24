@@ -539,10 +539,19 @@ export function shouldAutoMarkSidePaneRead(params: {
 export function useSideSessionDraft(composer: ComposerController, threadId: string) {
   const [draft, setDraft] = useState<ComposerDraftPayload>(EMPTY_COMPOSER_DRAFT);
   const draftDirtyRef = useRef(false);
+  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const cancelPendingSave = useCallback(() => {
+    if (saveTimerRef.current !== null) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
     if (!threadId) return;
     let active = true;
+    cancelPendingSave();
     draftDirtyRef.current = false;
     void composer
       .loadDraft(threadId)
@@ -553,15 +562,21 @@ export function useSideSessionDraft(composer: ComposerController, threadId: stri
     return () => {
       active = false;
     };
-  }, [composer, threadId]);
+  }, [cancelPendingSave, composer, threadId]);
 
   useEffect(() => {
     if (!threadId || !draftDirtyRef.current) return;
     const timer = setTimeout(() => {
+      saveTimerRef.current = null;
+      if (!draftDirtyRef.current) return;
       draftDirtyRef.current = false;
       void composer.saveDraft(threadId, draft).catch(() => {});
     }, 300);
-    return () => clearTimeout(timer);
+    saveTimerRef.current = timer;
+    return () => {
+      clearTimeout(timer);
+      if (saveTimerRef.current === timer) saveTimerRef.current = null;
+    };
   }, [composer, draft, threadId]);
 
   const updateDraft = useCallback((updater: (prev: ComposerDraftPayload) => ComposerDraftPayload) => {
@@ -570,11 +585,12 @@ export function useSideSessionDraft(composer: ComposerController, threadId: stri
   }, []);
 
   const clearDraft = useCallback(() => {
+    cancelPendingSave();
     draftDirtyRef.current = false;
     setDraft(EMPTY_COMPOSER_DRAFT);
-  }, []);
+  }, [cancelPendingSave]);
 
-  return { draft, updateDraft, clearDraft };
+  return { draft, draftDirtyRef, updateDraft, clearDraft };
 }
 
 /** 侧边会话历史加载、缺失态与重新检查 Hook。 */

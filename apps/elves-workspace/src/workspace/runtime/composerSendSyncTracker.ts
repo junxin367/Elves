@@ -8,6 +8,7 @@ import {
   isThreadSliceActive,
 } from "../../stores";
 import { buildReceiptTargetKey } from "../../stores/receiptStore";
+import type { PersistedDraftRecord } from "../conversation/composerModelHelpers";
 import type { ComposerDraftPayload } from "./composerController";
 
 export interface ActiveSendSyncEntry {
@@ -37,6 +38,7 @@ export interface SubmittedDraftClearParams {
   readonly threadId: string | null;
   readonly creating: boolean;
   readonly submittedDraft?: Partial<ComposerDraftPayload> | null;
+  readonly stalePreSendDraft?: PersistedDraftRecord | null;
 }
 
 export type SubmittedDraftClearListener = (params: SubmittedDraftClearParams) => void;

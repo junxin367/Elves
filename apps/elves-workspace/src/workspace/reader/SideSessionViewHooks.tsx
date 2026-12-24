@@ -3,6 +3,7 @@ import { workspaceStores } from "../../stores";
 import { buildReceiptTargetKey, isReceiptSending, sideReceiptOwnerKey } from "../../stores/receiptStore";
 import type { ComposerMetricsSnapshot } from "../conversation/composerFooterHelpers";
 import { resolveThreadCompactionControlState } from "../conversation/compactionControl";
+import { areDraftContentsEqual } from "../conversation/composerModel";
 import type { ConversationBackend, PendingReceiptItem, PromptEditorHandle } from "../conversation/index";
 import {
   type PanePromptOptimizationContext,
@@ -373,18 +374,22 @@ export function useSideSubmittedDraftClear(params: {
   readonly ownerKey: string;
   readonly threadId: string;
   readonly sideDraftRef: MutableRefObject<ComposerDraftPayload>;
+  readonly sideDraftDirtyRef?: MutableRefObject<boolean>;
   readonly onClearMatched: () => void;
 }): void {
-  const { composer, ownerKey, threadId, sideDraftRef, onClearMatched } = params;
+  const { composer, ownerKey, threadId, sideDraftRef, sideDraftDirtyRef, onClearMatched } = params;
   const clearRef = useRef(onClearMatched);
   clearRef.current = onClearMatched;
   useEffect(() => {
     return composer.subscribeSubmittedDraftClear(cleared => {
       if (cleared.ownerKey !== ownerKey || cleared.creating || !threadId || cleared.threadId !== threadId) return;
-      if (cleared.submittedDraft && !isMatchingSubmittedPendingDraft(sideDraftRef.current, cleared.submittedDraft)) return;
+      const matchesSubmitted = !cleared.submittedDraft || isMatchingSubmittedPendingDraft(sideDraftRef.current, cleared.submittedDraft);
+      const matchesStalePreSend =
+        !sideDraftDirtyRef?.current && Boolean(cleared.stalePreSendDraft) && areDraftContentsEqual(sideDraftRef.current, cleared.stalePreSendDraft!);
+      if (!matchesSubmitted && !matchesStalePreSend) return;
       clearRef.current();
     });
-  }, [composer, ownerKey, sideDraftRef, threadId]);
+  }, [composer, ownerKey, sideDraftDirtyRef, sideDraftRef, threadId]);
 }
 
 /** 统一计算侧边会话发送态（含跨刷新慢回执），并在 syncing 阶段视图到位时及时释放同步锁。 */

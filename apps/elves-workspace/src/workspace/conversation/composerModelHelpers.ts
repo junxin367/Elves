@@ -244,9 +244,27 @@ export type DraftPersistenceSaveInput = Omit<PersistedDraftRecord, "key" | "scop
   readonly goalMode: DraftGoalModeValue;
 };
 
+export interface DraftPersistenceBaseline {
+  readonly scope: string;
+  readonly key: string;
+  readonly writeSeq: number;
+  readonly hasSnapshot: boolean;
+  readonly storedFingerprint: string | null;
+  readonly storedUpdatedAtMs: number | null;
+  readonly storedRecord: PersistedDraftRecord | null;
+}
+
 export interface DraftPersistenceAdapter {
   readonly resolveDraftKey: (threadId: string | null | undefined) => string;
   readonly peekDraftSync?: (scope: string, threadId: string | null | undefined) => { readonly hit: boolean; readonly record: PersistedDraftRecord | null };
+  readonly captureDraftBaseline?: (scope: string, threadId: string | null | undefined) => DraftPersistenceBaseline;
+  readonly isDraftBaselineUntouched?: (scope: string, threadId: string | null | undefined, baseline: DraftPersistenceBaseline | null | undefined) => boolean;
+  readonly matchesUntouchedDraftBaseline?: (
+    scope: string,
+    threadId: string | null | undefined,
+    stored: PersistedDraftRecord | null | undefined,
+    baseline: DraftPersistenceBaseline | null | undefined,
+  ) => boolean;
   readonly saveDraft: (
     scope: string,
     threadId: string | null | undefined,

@@ -161,7 +161,7 @@ function useSideSessionRuntime(params: {
 
   useEffect(() => () => sideController.dispose(), [sideController]);
 
-  const { draft, updateDraft, clearDraft } = useSideSessionDraft(composer, threadId);
+  const { draft, draftDirtyRef, updateDraft, clearDraft } = useSideSessionDraft(composer, threadId);
   const { loading, errorMessage, errorCode, missingState, loadSideThread, handleRecheckMissing } = useSideThreadLoader({
     threadId,
     visible,
@@ -270,6 +270,7 @@ function useSideSessionRuntime(params: {
     errorCode,
     missingState,
     draft,
+    draftDirtyRef,
     updateDraft,
     clearDraft,
     loadSideThread,
@@ -307,6 +308,7 @@ function useSideComposerActions(params: {
     ownerKey,
     threadId,
     sideDraftRef,
+    sideDraftDirtyRef: runtime.draftDirtyRef,
     onClearMatched: () => {
       setEditingQueued(false);
       setQueueInsertBeforeIds([]);

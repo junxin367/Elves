@@ -3706,7 +3706,10 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           ? current.creating || (Boolean(params.threadId) && current.threadId === params.threadId)
           : !current.creating && Boolean(params.threadId) && current.threadId === params.threadId;
         if (!matchesTarget) return;
-        if (params.submittedDraft && !isMatchingSubmittedPendingDraft(draftRef.current, params.submittedDraft)) return;
+        const matchesSubmitted = !params.submittedDraft || isMatchingSubmittedPendingDraft(draftRef.current, params.submittedDraft);
+        const matchesStalePreSend =
+          !draftDirtyRef.current && Boolean(params.stalePreSendDraft) && areDraftContentsEqual(draftRef.current, params.stalePreSendDraft!);
+        if (!matchesSubmitted && !matchesStalePreSend) return;
         resetMainDraftImmediate();
         clearQueuedEditMeta();
         if (params.creating) resetNewChatDraftAux();

@@ -22,6 +22,7 @@ import {
   type DraftPersistenceAdapter,
   type DraftPersistenceAdapterOptions,
   type DraftPersistenceBacking,
+  type DraftPersistenceBaseline,
   type FailedInputRecoveryRecord,
   NEW_CHAT_DRAFT_KEY,
   type PersistedDraftRecord,
@@ -383,6 +384,20 @@ export function createDraftPersistenceAdapter(
   const draftStorageKey = (scope: string, key: string) => `${namespace}:draft:${scope || "default"}:${key}`;
   const recoveryStorageKey = (scope: string) => `${namespace}:recoveries:${scope || "default"}`;
   const lastPersistedByStorageKey = new Map<string, { readonly fingerprint: string; readonly record: PersistedDraftRecord | null }>();
+  // 用户要求：点击发送后切换其他会话再返回时，已发送消息对应编辑框必须清空；
+  // 记录每个存储键的写入序号与本页在途写入，用于区分“发送前 300ms 防抖残留旧快照”与“发送后的新编辑/他页写入”，
+  // 同步拦截旧异步 saveDraft/loadDraft 晚于 deleteDraft 回填缓存。（同步核对 composerController.ts purgeSubmittedDraftPersistence）
+  const writeSeqByStorageKey = new Map<string, number>();
+  const inFlightWriteByStorageKey = new Map<
+    string,
+    { readonly opSeq: number; readonly fingerprint: string; readonly updatedAtMs: number; readonly record: PersistedDraftRecord }
+  >();
+  const getWriteSeq = (storageKey: string): number => writeSeqByStorageKey.get(storageKey) ?? 0;
+  const nextWriteSeq = (storageKey: string): number => {
+    const seq = getWriteSeq(storageKey) + 1;
+    writeSeqByStorageKey.set(storageKey, seq);
+    return seq;
+  };
   const EMPTY_DRAFT_FINGERPRINT = "__EMPTY__";
 
   const readRecoveries = async (scope: string): Promise<FailedInputRecoveryRecord[]> => {
@@ -433,6 +448,62 @@ export function createDraftPersistenceAdapter(
       }
       return { hit: false, record: null };
     },
+    captureDraftBaseline(scope, threadId) {
+      const normalizedScope = scope || "default";
+      const key = resolveDraftKey(threadId);
+      const storageKey = draftStorageKey(normalizedScope, key);
+      const writeSeq = getWriteSeq(storageKey);
+      const inFlight = inFlightWriteByStorageKey.get(storageKey);
+      if (inFlight) {
+        return {
+          scope: normalizedScope,
+          key,
+          writeSeq,
+          hasSnapshot: true,
+          storedFingerprint: inFlight.fingerprint,
+          storedUpdatedAtMs: inFlight.updatedAtMs,
+          storedRecord: inFlight.record,
+        };
+      }
+      const cached = lastPersistedByStorageKey.get(storageKey);
+      if (cached && cached.record && cached.fingerprint !== EMPTY_DRAFT_FINGERPRINT) {
+        return {
+          scope: normalizedScope,
+          key,
+          writeSeq,
+          hasSnapshot: true,
+          storedFingerprint: cached.fingerprint,
+          storedUpdatedAtMs: cached.record.updatedAtMs,
+          storedRecord: cached.record,
+        };
+      }
+      return {
+        scope: normalizedScope,
+        key,
+        writeSeq,
+        hasSnapshot: false,
+        storedFingerprint: null,
+        storedUpdatedAtMs: null,
+        storedRecord: null,
+      };
+    },
+    isDraftBaselineUntouched(scope, threadId, baseline) {
+      if (!baseline || !baseline.hasSnapshot) return false;
+      const normalizedScope = scope || "default";
+      const key = resolveDraftKey(threadId);
+      if (baseline.scope !== normalizedScope || baseline.key !== key) return false;
+      return getWriteSeq(draftStorageKey(normalizedScope, key)) === baseline.writeSeq;
+    },
+    matchesUntouchedDraftBaseline(scope, threadId, stored, baseline) {
+      if (!stored || !baseline || !baseline.hasSnapshot || !baseline.storedFingerprint || baseline.storedUpdatedAtMs === null) {
+        return false;
+      }
+      const normalizedScope = scope || "default";
+      const key = resolveDraftKey(threadId);
+      if (baseline.scope !== normalizedScope || baseline.key !== key) return false;
+      if (getWriteSeq(draftStorageKey(normalizedScope, key)) !== baseline.writeSeq) return false;
+      return stored.updatedAtMs === baseline.storedUpdatedAtMs && buildDraftContentFingerprint(stored) === baseline.storedFingerprint;
+    },
     async saveDraft(scope, threadId, draft, saveOptions) {
       if (!isOwnedScope(scope)) return null;
       const key = resolveDraftKey(threadId);
@@ -441,45 +512,66 @@ export function createDraftPersistenceAdapter(
       const nextFingerprint = empty ? EMPTY_DRAFT_FINGERPRINT : buildDraftContentFingerprint(draft);
       const cached = lastPersistedByStorageKey.get(storageKey);
       // 按 6072e9be6 恢复（LP-0127 / LP-0599）：常规自动保存按指纹未改动零写入；显式恢复草稿（force: true）须强制落盘，避免外部清理存储后被内存缓存跳过。
-      if (saveOptions?.force !== true && cached && cached.fingerprint === nextFingerprint) {
+      // 若同键存在在途非空写入，也不得跳过本次清空或更新，防止在途写入完成后覆盖预期状态。
+      if (saveOptions?.force !== true && !inFlightWriteByStorageKey.has(storageKey) && cached && cached.fingerprint === nextFingerprint) {
         return cached.record;
       }
       if (empty) {
         // 按 6072e9be6 恢复（LP-0141 C2-0742）：旧位置 assets/harness/features/composer/drafts.js:414-431
         // 切换或卸载时，本页从未加载/编辑过的空稿不得探查或删除另一同 scope 页面已持久化的新稿。
-        if (!cached) {
+        if (!cached && !inFlightWriteByStorageKey.has(storageKey)) {
           lastPersistedByStorageKey.set(storageKey, { fingerprint: EMPTY_DRAFT_FINGERPRINT, record: null });
           return null;
         }
+        const opSeq = nextWriteSeq(storageKey);
+        inFlightWriteByStorageKey.delete(storageKey);
         await backing.remove(storageKey);
-        lastPersistedByStorageKey.set(storageKey, { fingerprint: EMPTY_DRAFT_FINGERPRINT, record: null });
+        if (getWriteSeq(storageKey) === opSeq) {
+          lastPersistedByStorageKey.set(storageKey, { fingerprint: EMPTY_DRAFT_FINGERPRINT, record: null });
+        }
         return null;
       }
       const normalizedGoalMode = normalizeDraftGoalModeValue(draft.goalMode);
+      const updatedAtMs = Date.now();
       const record = {
         ...draft,
         goalMode: normalizedGoalMode,
         key,
         scope: scope || "default",
-        updatedAtMs: Date.now(),
+        updatedAtMs,
       } as unknown as PersistedDraftRecord;
-      await backing.set(storageKey, JSON.stringify(record));
-      lastPersistedByStorageKey.set(storageKey, { fingerprint: nextFingerprint, record });
+      const opSeq = nextWriteSeq(storageKey);
+      inFlightWriteByStorageKey.set(storageKey, { opSeq, fingerprint: nextFingerprint, updatedAtMs, record });
+      try {
+        await backing.set(storageKey, JSON.stringify(record));
+      } finally {
+        if (inFlightWriteByStorageKey.get(storageKey)?.opSeq === opSeq) {
+          inFlightWriteByStorageKey.delete(storageKey);
+        }
+      }
+      if (getWriteSeq(storageKey) === opSeq) {
+        lastPersistedByStorageKey.set(storageKey, { fingerprint: nextFingerprint, record });
+      }
       return record;
     },
     async loadDraft(scope, threadId) {
       const key = resolveDraftKey(threadId);
       const storageKey = draftStorageKey(scope, key);
+      const startSeq = getWriteSeq(storageKey);
       try {
         const raw = await backing.get(storageKey);
         if (!raw) {
-          lastPersistedByStorageKey.set(storageKey, { fingerprint: EMPTY_DRAFT_FINGERPRINT, record: null });
+          if (getWriteSeq(storageKey) === startSeq) {
+            lastPersistedByStorageKey.set(storageKey, { fingerprint: EMPTY_DRAFT_FINGERPRINT, record: null });
+          }
           return null;
         }
         const parsed = JSON.parse(raw) as PersistedDraftRecord;
         if (!parsed || typeof parsed.text !== "string") return null;
-        const fp = isDraftContentEmpty(parsed) ? EMPTY_DRAFT_FINGERPRINT : buildDraftContentFingerprint(parsed);
-        lastPersistedByStorageKey.set(storageKey, { fingerprint: fp, record: parsed });
+        if (getWriteSeq(storageKey) === startSeq) {
+          const fp = isDraftContentEmpty(parsed) ? EMPTY_DRAFT_FINGERPRINT : buildDraftContentFingerprint(parsed);
+          lastPersistedByStorageKey.set(storageKey, { fingerprint: fp, record: parsed });
+        }
         return parsed;
       } catch {
         return null;
@@ -489,8 +581,12 @@ export function createDraftPersistenceAdapter(
       if (!isOwnedScope(scope)) return;
       const key = resolveDraftKey(threadId);
       const storageKey = draftStorageKey(scope, key);
+      const opSeq = nextWriteSeq(storageKey);
+      inFlightWriteByStorageKey.delete(storageKey);
       await backing.remove(storageKey);
-      lastPersistedByStorageKey.set(storageKey, { fingerprint: EMPTY_DRAFT_FINGERPRINT, record: null });
+      if (getWriteSeq(storageKey) === opSeq) {
+        lastPersistedByStorageKey.set(storageKey, { fingerprint: EMPTY_DRAFT_FINGERPRINT, record: null });
+      }
     },
     async saveFailedRecovery(input) {
       const scope = input.scope || "default";

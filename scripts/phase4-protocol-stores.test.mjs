@@ -14315,3 +14315,259 @@ test("回归：主/侧边编辑区有草稿时点击消息队列引导或暂停�
     }
   }
 });
+
+test("发送前防抖旧草稿在切走会话后仍须清理，且不得误删发送后新编辑、他页草稿或受旧异步写入回填", async () => {
+  const server = await getSweepSsrServer();
+  const composerCtrlMod = await server.ssrLoadModule("/src/workspace/runtime/composerController.ts");
+  const composerModelMod = await server.ssrLoadModule("/src/workspace/conversation/composerModel.ts");
+  const emptyDraft = {
+    fileMentions: [],
+    skills: [],
+    inlineQuotes: [],
+    quotes: [],
+    attachments: [],
+    goalMode: false,
+    scheduledAtMs: null,
+  };
+  const makeComposerFixture = ({ callImpl, backing }) => {
+    const sessionStore = resetSweepSessionStore();
+    sessionStore.setState({ selectedThreadId: "t-a", connected: true, readOnly: false, deviceId: "dev-draft-fix" });
+    const live = createThreadLiveStore();
+    const receipt = createReceiptStore();
+    live.getState().putLiveSnapshot("t-a", { thread: { id: "t-a", backend: "antigravity", status: { type: "idle" } }, turns: [] });
+    live.getState().putLiveSnapshot("t-b", { thread: { id: "t-b", backend: "antigravity", status: { type: "idle" } }, turns: [] });
+    const composer = composerCtrlMod.createComposerController({
+      transport: {
+        requestJson: callImpl,
+        getAuthScope: () => "scope-draft-fix",
+        getAuthEpoch: () => receipt.getState().authEpoch,
+        randomId: (() => {
+          let seq = 0;
+          return () => `df-${++seq}`;
+        })(),
+        isReadOnly: () => false,
+      },
+      sessionStore,
+      threadLiveStore: live,
+      receiptStore: receipt,
+      draftBacking: backing,
+      recoveryStore: null,
+    });
+    return { sessionStore, live, receipt, composer };
+  };
+
+  // 1) 截图精确场景：自动保存旧快照（少最后一个“等”）-> 300ms 内补齐并点击发送 -> 立即切去 t-b -> 回包完成 -> t-a 磁盘与缓存均已清空
+  {
+    const disk = new Map();
+    let resolveSend;
+    const fx = makeComposerFixture({
+      backing: {
+        get: k => disk.get(k) ?? null,
+        peekSync: k => ({ hit: true, value: disk.get(k) ?? null }),
+        set: (k, v) => disk.set(k, v),
+        remove: k => disk.delete(k),
+      },
+      callImpl: async reqPath => {
+        if (reqPath === "/api/action/send") {
+          return await new Promise(resolve => {
+            resolveSend = resolve;
+          });
+        }
+        return { state: "completed", result: { ok: true } };
+      },
+    });
+    try {
+      await fx.composer.saveDraft("t-a", { ...emptyDraft, text: "n1在扩展几个以为调整去入场的时间等" });
+      const sendP = fx.composer.submitMessage({
+        ownerKey: "main",
+        creating: false,
+        threadId: "t-a",
+        backend: "antigravity",
+        instanceId: "antigravity:local",
+        draft: { ...emptyDraft, text: "n1在扩展几个以为调整去入场的时间等等" },
+      });
+      await new Promise(r => setTimeout(r, 10));
+      fx.sessionStore.getState().syncFromCoreState({ selectedThreadId: "t-b", connected: true, deviceId: "dev-draft-fix" });
+      assert.equal(typeof resolveSend, "function", "发送请求应已发出");
+      resolveSend({ state: "completed", result: { ok: true, threadId: "t-a", turnId: "turn-1", deliveryState: "accepted" } });
+      const outcome = await sendP;
+      assert.equal(outcome.status, "completed");
+      assert.equal(fx.composer.peekDraftSync("t-a").record, null, "切回前内存缓存须已清空旧防抖草稿");
+      assert.equal(await fx.composer.loadDraft("t-a"), null, "切回 t-a 时磁盘旧防抖草稿须已被删除");
+    } finally {
+      fx.composer.dispose();
+    }
+  }
+
+  // 2) 同标签发送后新编辑须保留
+  {
+    const disk = new Map();
+    let resolveSend;
+    const fx = makeComposerFixture({
+      backing: {
+        get: k => disk.get(k) ?? null,
+        peekSync: k => ({ hit: true, value: disk.get(k) ?? null }),
+        set: (k, v) => disk.set(k, v),
+        remove: k => disk.delete(k),
+      },
+      callImpl: async reqPath => {
+        if (reqPath === "/api/action/send") {
+          return await new Promise(resolve => {
+            resolveSend = resolve;
+          });
+        }
+        return { state: "completed", result: { ok: true } };
+      },
+    });
+    try {
+      await fx.composer.saveDraft("t-a", { ...emptyDraft, text: "旧快照" });
+      const sendP = fx.composer.submitMessage({
+        ownerKey: "main",
+        creating: false,
+        threadId: "t-a",
+        backend: "antigravity",
+        instanceId: "antigravity:local",
+        draft: { ...emptyDraft, text: "旧快照补全" },
+      });
+      await new Promise(r => setTimeout(r, 10));
+      await fx.composer.saveDraft("t-a", { ...emptyDraft, text: "发送后新输入草稿" });
+      resolveSend({ state: "completed", result: { ok: true, threadId: "t-a", turnId: "turn-2", deliveryState: "accepted" } });
+      await sendP;
+      assert.equal((await fx.composer.loadDraft("t-a"))?.text, "发送后新输入草稿", "发送后本页新编辑的草稿不得被误删");
+    } finally {
+      fx.composer.dispose();
+    }
+  }
+
+  // 3) 他页写入的新草稿（含发送开始前已落盘的他页稿）须保留
+  {
+    const disk = new Map();
+    let resolveSend;
+    const fx = makeComposerFixture({
+      backing: {
+        get: k => disk.get(k) ?? null,
+        peekSync: k => ({ hit: true, value: disk.get(k) ?? null }),
+        set: (k, v) => disk.set(k, v),
+        remove: k => disk.delete(k),
+      },
+      callImpl: async reqPath => {
+        if (reqPath === "/api/action/send") {
+          return await new Promise(resolve => {
+            resolveSend = resolve;
+          });
+        }
+        return { state: "completed", result: { ok: true } };
+      },
+    });
+    try {
+      await fx.composer.saveDraft("t-a", { ...emptyDraft, text: "本页旧快照" });
+      const otherTabRecord = {
+        ...emptyDraft,
+        text: "另一标签页的新草稿",
+        key: "t-a",
+        scope: "scope-draft-fix",
+        updatedAtMs: Date.now() + 50,
+      };
+      disk.set("elves:drafts:v2:draft:scope-draft-fix:t-a", JSON.stringify(otherTabRecord));
+      const sendP = fx.composer.submitMessage({
+        ownerKey: "main",
+        creating: false,
+        threadId: "t-a",
+        backend: "antigravity",
+        instanceId: "antigravity:local",
+        draft: { ...emptyDraft, text: "本页发送文本" },
+      });
+      await new Promise(r => setTimeout(r, 10));
+      resolveSend({ state: "completed", result: { ok: true, threadId: "t-a", turnId: "turn-3", deliveryState: "accepted" } });
+      await sendP;
+      assert.equal((await fx.composer.loadDraft("t-a"))?.text, "另一标签页的新草稿", "他页已写入的草稿绝不得被本页发送回执误删");
+    } finally {
+      fx.composer.dispose();
+    }
+  }
+
+  // 4) 慢回执 202 pending（send 与 create）：切走再切回时旧防抖草稿仍可识别清理；$new 已改写时保留
+  {
+    const disk = new Map();
+    let pollResp = { state: "completed", result: { ok: true, threadId: "t-a", turnId: "turn-slow", deliveryState: "accepted" } };
+    const fx = makeComposerFixture({
+      backing: {
+        get: k => disk.get(k) ?? null,
+        peekSync: k => ({ hit: true, value: disk.get(k) ?? null }),
+        set: (k, v) => disk.set(k, v),
+        remove: k => disk.delete(k),
+      },
+      callImpl: async reqPath => {
+        if (reqPath === "/api/action/send" || reqPath === "/api/action/create") return { state: "pending", result: { ok: true } };
+        if (reqPath.startsWith("/api/receipts/")) return pollResp;
+        return { state: "completed", result: { ok: true } };
+      },
+    });
+    const clearedEvents = [];
+    const unsub = fx.composer.subscribeSubmittedDraftClear(evt => clearedEvents.push(evt));
+    try {
+      await fx.composer.saveDraft("t-a", { ...emptyDraft, text: "慢回执旧快照等" });
+      const pendingSend = await fx.composer.submitMessage({
+        ownerKey: "main",
+        creating: false,
+        threadId: "t-a",
+        backend: "antigravity",
+        instanceId: "antigravity:local",
+        draft: { ...emptyDraft, text: "慢回执旧快照等等" },
+      });
+      assert.equal(pendingSend.status, "pending");
+      await fx.composer.pollPendingReceipt("main", pendingSend.receiptId, { threadId: "t-a" });
+      assert.equal(clearedEvents.at(-1)?.stalePreSendDraft?.text, "慢回执旧快照等", "202 慢回执结案须附带未触碰的发送前旧快照供编辑框清理");
+      assert.equal(await fx.composer.loadDraft("t-a"), null);
+
+      await fx.composer.saveDraft(null, { ...emptyDraft, text: "新建慢回执旧快照等" });
+      const pendingCreate = await fx.composer.submitMessage({
+        ownerKey: "main",
+        creating: true,
+        threadId: null,
+        projectId: "proj-1",
+        backend: "antigravity",
+        instanceId: "antigravity:local",
+        draft: { ...emptyDraft, text: "新建慢回执旧快照等等" },
+      });
+      assert.equal(pendingCreate.status, "pending");
+      pollResp = { state: "completed", result: { ok: true, threadId: "t-new-1", turnId: "turn-new-1", deliveryState: "accepted" } };
+      await fx.composer.pollPendingReceipt("main", pendingCreate.receiptId, {});
+      assert.equal(await fx.composer.loadDraft(null), null, "新建慢回执结案须清理未改动的 $new 发送前旧快照");
+    } finally {
+      unsub();
+      fx.composer.dispose();
+    }
+  }
+
+  // 5) 异步 draftBacking：旧 saveDraft 晚于 deleteDraft 完成时不得复活内存缓存
+  {
+    const disk = new Map();
+    let releaseSlowSet;
+    const adapter = composerModelMod.createDraftPersistenceAdapter(
+      {
+        get: async k => disk.get(k) ?? null,
+        set: (k, v) =>
+          new Promise(resolve => {
+            releaseSlowSet = () => {
+              disk.set(k, v);
+              resolve();
+            };
+          }),
+        remove: async k => {
+          disk.delete(k);
+        },
+      },
+      "elves:drafts:async-race",
+    );
+    const slowSave = adapter.saveDraft("s1", "t-async", { ...emptyDraft, text: "旧异步稿" });
+    await Promise.resolve();
+    const baseline = adapter.captureDraftBaseline("s1", "t-async");
+    assert.equal(baseline.hasSnapshot, true, "在途保存也须纳入发送前基线");
+    assert.equal(baseline.storedRecord?.text, "旧异步稿");
+    await adapter.deleteDraft("s1", "t-async");
+    releaseSlowSet();
+    await slowSave;
+    assert.equal(adapter.peekDraftSync("s1", "t-async").record, null, "旧异步 saveDraft 晚到不得覆盖 deleteDraft 后的空缓存");
+  }
+});

@@ -69,6 +69,7 @@ import {
 import type {
   ConversationBackend,
   DraftPersistenceBacking,
+  DraftPersistenceBaseline,
   FailedInputRecoveryRecord,
   PersistedDraftRecord,
   SendDisposition,
@@ -411,6 +412,7 @@ export interface ComposerRuntimeHooks {
     readonly threadId: string | null;
     readonly creating: boolean;
     readonly submittedDraft?: Partial<ComposerDraftPayload> | null;
+    readonly stalePreSendDraft?: PersistedDraftRecord | null;
   }) => void;
   // 按 6072e9be6 恢复（LP-0258）：旧位置 scripts/harness-ui-state/20-theme-session-isolation-mobile.case.mjs:3373-3488
   // 慢创建回执完成或首轮失败已建出 threadId 时，核对当前视图是否仍停留或切回原新建目标，防止切到其他项目/会话时误强切。
@@ -761,6 +763,7 @@ type SendCtx = {
   readonly scope: string;
   disposition: SendDisposition;
   submittedPayload?: Readonly<Record<string, unknown>>;
+  preSendDraftBaseline?: DraftPersistenceBaseline | null;
 };
 
 const validScheduledAt = (v: unknown): number | null => (typeof v === "number" && Number.isSafeInteger(v) && v > 0 ? v : null);
@@ -1797,6 +1800,7 @@ class ComposerControllerRuntime {
   // 按 6072e9be6 恢复（LP-0053 / LP-0258）：旧位置 assets/harness/features/composer/session-send-controller.js:2002-2013 & receipt-context.js:45-216
   // 主面板按目标归属键（已有会话 threadId / 新建目标 [backend, instanceId, projectId]）隔离同步防重入锁，阻断同目标连点双发同时放行跨会话并发发送。
   private readonly inFlightSubmitOwners = new Set<string>();
+  private readonly preSendDraftBaselines = new Map<string, DraftPersistenceBaseline>();
   private readonly fastSavingCounts = new Map<string, number>();
   private readonly permissionSavingCounts = new Map<string, number>();
   private stopTokenSeq = 0;
@@ -1958,7 +1962,11 @@ class ComposerControllerRuntime {
   purgeSubmittedDraftPersistence = async (
     key: string | null | undefined,
     payload: Readonly<Record<string, unknown>> | null | undefined,
-    opts: { readonly scope?: string; readonly deleteStoredDraft?: boolean } = {},
+    opts: {
+      readonly scope?: string;
+      readonly deleteStoredDraft?: boolean;
+      readonly preSendDraftBaseline?: DraftPersistenceBaseline | null;
+    } = {},
   ): Promise<{ readonly draftDeleted: boolean; readonly removedRecoveryIds: readonly string[]; readonly smallChanged: boolean }> => {
     if (!key || !payload) return { draftDeleted: false, removedRecoveryIds: [], smallChanged: false };
     const effectiveScope = (opts.scope ?? this.scope()).trim() || "default";
@@ -1968,7 +1976,13 @@ class ComposerControllerRuntime {
     let draftDeleted = false;
     if (deleteStoredDraft) {
       const stored = await this.draftAdapter.loadDraft(effectiveScope, normalizedKey).catch(() => null);
-      if (stored && matchingDraft(stored as unknown as Record<string, unknown>, payload)) {
+      const matchesPayload = Boolean(stored && matchingDraft(stored as unknown as Record<string, unknown>, payload));
+      // 用户要求：点击发送后切换会话再回来时编辑框须清空；若磁盘仍停留在发送前 300ms 防抖旧快照且发送后本页无新写入，一并清理；
+      // 发送后新编辑或他页写入仍严格保留，失败恢复记录仍仅按 matchingDraft 精确清理。
+      const matchesStalePreSend = Boolean(
+        stored && !matchesPayload && this.draftAdapter.matchesUntouchedDraftBaseline?.(effectiveScope, normalizedKey, stored, opts.preSendDraftBaseline),
+      );
+      if (matchesPayload || matchesStalePreSend) {
         await this.draftAdapter.deleteDraft(effectiveScope, normalizedKey);
         cancelPromptOptimizationForScope(promptOptimizationScopeKey(effectiveScope, targetKey, null), {
           notifyServer: true,
@@ -2021,11 +2035,23 @@ class ComposerControllerRuntime {
     return { draftDeleted, removedRecoveryIds, smallChanged };
   };
 
-  private async cleanupSubmittedDraftAndSessionRecoveries(draftKey: string | null, submittedPayload?: Readonly<Record<string, unknown>>): Promise<void> {
+  private takePreSendDraftBaseline(receiptId: string | null | undefined): DraftPersistenceBaseline | null {
+    const id = (receiptId ?? "").trim();
+    if (!id) return null;
+    const baseline = this.preSendDraftBaselines.get(id) ?? null;
+    this.preSendDraftBaselines.delete(id);
+    return baseline;
+  }
+
+  private async cleanupSubmittedDraftAndSessionRecoveries(
+    draftKey: string | null,
+    submittedPayload?: Readonly<Record<string, unknown>>,
+    preSendDraftBaseline?: DraftPersistenceBaseline | null,
+  ): Promise<void> {
     const scope = this.scope();
     const targetKey = draftKey ?? NEW_CHAT_DRAFT_KEY;
     if (submittedPayload) {
-      await this.purgeSubmittedDraftPersistence(targetKey, submittedPayload, { scope, deleteStoredDraft: true });
+      await this.purgeSubmittedDraftPersistence(targetKey, submittedPayload, { scope, deleteStoredDraft: true, preSendDraftBaseline });
       return;
     }
     await this.draftAdapter.deleteDraft(scope, draftKey);
@@ -2238,6 +2264,7 @@ class ComposerControllerRuntime {
         reason: error,
         draft: normalizeDraft(ctx.input.draft, ctx.input.backend),
       });
+      this.preSendDraftBaselines.delete(ctx.receiptId);
       this.cancelPendingRetry(ctx.ownerKey);
       this.deps.receiptStore.getState().clearPending(ctx.ownerKey, ctx.clientMessageId);
       this.cleanupRecoveryReceipt(ctx.scope, ctx.receiptId);
@@ -2329,7 +2356,8 @@ class ComposerControllerRuntime {
       finishCreatedHandover();
       this.cleanupRecoveryReceipt(ctx.scope, ctx.receiptId);
       const draftKey = ctx.input.creating ? NEW_CHAT_DRAFT_KEY : tid;
-      await this.cleanupSubmittedDraftAndSessionRecoveries(draftKey, ctx.submittedPayload);
+      const preSendDraftBaseline = this.takePreSendDraftBaseline(ctx.receiptId) ?? ctx.preSendDraftBaseline ?? null;
+      await this.cleanupSubmittedDraftAndSessionRecoveries(draftKey, ctx.submittedPayload, preSendDraftBaseline);
       if (tid && (ctx.action === "send" || ctx.action === "setGoal")) {
         // 用户要求（OPT-017）：发送新消息确认受理/入队后解除手动未读保护并清除本地未读蓝点。（LP-0545 / LP-0048 按 6072e9be6 恢复）
         this.clearThreadUnreadOnSend(tid, ctx.scope);
@@ -2461,6 +2489,7 @@ class ComposerControllerRuntime {
     const authEpoch = store.authEpoch;
     const currentScope = this.scope();
     const receiptId = pending.receiptId ?? "";
+    const claimedBaseline = this.takePreSendDraftBaseline(receiptId);
     const claimedSync = this.sendSyncTracker.claimPendingEntry(ownerKey, receiptId);
     try {
       this.cancelPendingRetry(ownerKey);
@@ -2489,7 +2518,7 @@ class ComposerControllerRuntime {
         text: pending.draft?.text,
         content: buildConfirmedUserContent(pending.draft),
       });
-      this.notifyClearSubmittedDraft(ownerKey, action, threadId, false, pending);
+      this.notifyClearSubmittedDraft(ownerKey, action, threadId, false, pending, claimedBaseline);
       this.cleanupRecoveryReceipt(currentScope, receiptId);
       void this.cleanupSubmittedDraftAndSessionRecoveries(threadId).catch(() => {});
       return true;
@@ -3192,6 +3221,17 @@ class ComposerControllerRuntime {
       const timingNow = () => timing.now();
       const precheckStartedAt = timingNow();
       const draftSnapshot = normalizeDraft(input.draft, input.backend);
+      // 在任何 await 之前同步捕获本页当前草稿存储基线，确保发送前 300ms 未落盘改动不会导致回执结案漏删旧快照。
+      const draftTargetKey = input.creating ? NEW_CHAT_DRAFT_KEY : threadId;
+      const preSendDraftBaseline =
+        (ctx.action === "send" || ctx.action === "create" || ctx.action === "setGoal" || ctx.action === "createScheduledMessage") &&
+        this.draftAdapter.captureDraftBaseline
+          ? this.draftAdapter.captureDraftBaseline(currentScope, draftTargetKey)
+          : null;
+      ctx.preSendDraftBaseline = preSendDraftBaseline;
+      if (preSendDraftBaseline) {
+        this.preSendDraftBaselines.set(receiptId, preSendDraftBaseline);
+      }
       // 对齐基线 6072e9be6 session-send-controller.js:2002-2016：先同步置位 pending 与发送中活动态（立即呈现“发送中…”星轨彗星），
       // 再执行 IndexedDB recoveryStore 落盘与请求，消除点击发送后几十毫秒的无反馈空窗。
       // 发送中绝不提前插正文：仅登记 pending 与发送中活动态（绝不伪造 activeTurnId 启动占位令牌）
@@ -3481,6 +3521,10 @@ class ComposerControllerRuntime {
         }
         return await this.settleIncompleteSend(ctx, classifyOperationErrorState(err) === "failed" ? "failed" : "unknown", err.message, rawError, syncEntry);
       } finally {
+        const pendingNow = this.deps.receiptStore.getState().owners[ownerKey]?.pending;
+        if (!pendingNow || pendingNow.receiptId !== receiptId) {
+          this.preSendDraftBaselines.delete(receiptId);
+        }
         timing.flush();
         this.sendSyncTracker.finalizeSubmit(submitLockKey, syncEntry);
       }
@@ -3959,9 +4003,17 @@ class ComposerControllerRuntime {
     threadId: string | null,
     creating: boolean,
     pending: PendingReceiptEntry | null | undefined,
+    preSendDraftBaseline?: DraftPersistenceBaseline | null,
   ): void {
     // 仅主/侧边输入区的 send / create 提交允许清理编辑区草稿，防止无草稿快照的队列/其他动作误触发清稿。
     if (action !== "send" && action !== "create") return;
+    const targetDraftKey = creating ? NEW_CHAT_DRAFT_KEY : threadId;
+    const stalePreSendDraft =
+      preSendDraftBaseline &&
+      preSendDraftBaseline.storedRecord &&
+      this.draftAdapter.isDraftBaselineUntouched?.(preSendDraftBaseline.scope, targetDraftKey, preSendDraftBaseline)
+        ? preSendDraftBaseline.storedRecord
+        : null;
     this.sendSyncTracker.notifySubmittedDraftClear(
       {
         ownerKey,
@@ -3969,6 +4021,7 @@ class ComposerControllerRuntime {
         threadId,
         creating,
         submittedDraft: pending?.draft as Partial<ComposerDraftPayload> | null | undefined,
+        ...(stalePreSendDraft ? { stalePreSendDraft } : {}),
       },
       this.runtimeHooks.onClearSubmittedDraft,
     );
@@ -3991,6 +4044,7 @@ class ComposerControllerRuntime {
     readonly messageId: string | null;
   }> {
     const { ownerKey, authEpoch, currentScope, receiptId, clientMessageId, threadId, action, pending, nativeMessageId, fallbackText } = params;
+    const claimedBaseline = this.takePreSendDraftBaseline(receiptId);
     const claimedSync = this.sendSyncTracker.claimPendingEntry(ownerKey, receiptId);
     try {
       this.cancelPendingRetry(ownerKey);
@@ -4026,7 +4080,7 @@ class ComposerControllerRuntime {
         content: buildConfirmedUserContent(pending?.draft, fallbackText),
       });
       if (action === "send") {
-        this.notifyClearSubmittedDraft(ownerKey, action, threadId, false, pending);
+        this.notifyClearSubmittedDraft(ownerKey, action, threadId, false, pending, claimedBaseline);
       }
       this.cleanupRecoveryReceipt(currentScope, receiptId);
       await this.cleanupSubmittedDraftAndSessionRecoveries(threadId);
@@ -4062,6 +4116,7 @@ class ComposerControllerRuntime {
     }
     const resolvedThreadId = resultThreadId ?? threadId;
     const isQueued = action === "send" && isQueuedSendResult(r);
+    const claimedBaseline = this.takePreSendDraftBaseline(receiptId);
     const claimedSync = this.sendSyncTracker.claimPendingEntry(ownerKey, receiptId);
     const finishCreatedHandover = action === "create" ? this.sendSyncTracker.beginCreatedTargetHandover(claimedSync, resolvedThreadId) : () => {};
     try {
@@ -4092,12 +4147,18 @@ class ComposerControllerRuntime {
       }
       if (action === "create") {
         this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
-        this.notifyClearSubmittedDraft(ownerKey, action, resolvedThreadId, true, pending);
+        this.notifyClearSubmittedDraft(ownerKey, action, resolvedThreadId, true, pending, claimedBaseline);
         this.cleanupRecoveryReceipt(currentScope, receiptId);
         // 先核对并清理已提交的 $new 草稿，再执行 selectCreatedThread（仅当用户在等待期间将 $new 改写为新未发草稿时才迁移至新会话），
         // 防止冷启动 202 慢创建结案时把刚发出的 $new 草稿反向拷入新会话或误删用户切去其他项目新写的未发草稿。
+        // 若磁盘仍停留在发送前未改动的防抖旧快照，一并视为已提交草稿清理。
         const storedNewDraft = pending?.draft ? await this.draftAdapter.loadDraft(currentScope, null).catch(() => null) : null;
-        if (!pending?.draft || !storedNewDraft || isMatchingSubmittedPendingDraft(storedNewDraft, pending.draft as Partial<ComposerDraftPayload>)) {
+        if (
+          !pending?.draft ||
+          !storedNewDraft ||
+          isMatchingSubmittedPendingDraft(storedNewDraft, pending.draft as Partial<ComposerDraftPayload>) ||
+          this.draftAdapter.matchesUntouchedDraftBaseline?.(currentScope, NEW_CHAT_DRAFT_KEY, storedNewDraft, claimedBaseline)
+        ) {
           await this.cleanupSubmittedDraftAndSessionRecoveries(NEW_CHAT_DRAFT_KEY);
         }
         // 按 6072e9be6 恢复（LP-0258）：慢创建回执完成时仅当当前视图仍停留或切回原新建目标才自动切入新会话；切到其他项目或会话时不误强切。
@@ -4132,7 +4193,7 @@ class ComposerControllerRuntime {
       };
       const settledState = this.confirmDirectOrQueued(ownerKey, authEpoch, resolvedThreadId, clientMessageId, opts);
       // 先同步清空编辑区仍匹配的草稿，再执行异步恢复清理与会话重读，杜绝释放期间暴露未发送上箭头。
-      this.notifyClearSubmittedDraft(ownerKey, action, resolvedThreadId, false, pending);
+      this.notifyClearSubmittedDraft(ownerKey, action, resolvedThreadId, false, pending, claimedBaseline);
       this.cleanupRecoveryReceipt(currentScope, receiptId);
       await this.cleanupSubmittedDraftAndSessionRecoveries(resolvedThreadId);
       await this.emitReceiptEvent(resolvedThreadId, { kind: "send_settled", action, completed: true, queued: isQueued, result: r });
@@ -4330,6 +4391,7 @@ class ComposerControllerRuntime {
           this.schedulePendingRetry(ownerKey, receiptId, 5000, context);
           return { state: "failed", confirmed: false, message: errMsg };
         }
+        this.preSendDraftBaselines.delete(receiptId);
         this.cancelPendingRetry(ownerKey);
         this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
         this.cleanupRecoveryReceipt(currentScope, receiptId);
@@ -4624,7 +4686,9 @@ class ComposerControllerRuntime {
   abandonPendingReceipt = (ownerKey: ReceiptOwnerKey): boolean => {
     const store = this.deps.receiptStore.getState();
     const pending = store.owners[ownerKey]?.pending;
-    return isPendingReceiptAbandonable(pending, this.deps.now()) ? store.clearPending(ownerKey, pending?.clientMessageId) : false;
+    const cleared = isPendingReceiptAbandonable(pending, this.deps.now()) ? store.clearPending(ownerKey, pending?.clientMessageId) : false;
+    if (cleared && pending?.receiptId) this.preSendDraftBaselines.delete(pending.receiptId);
+    return cleared;
   };
 
   stopGeneration = async (ownerKey: ReceiptOwnerKey, threadId: string, options: StopGenerationOptions = {}): Promise<boolean> => {
@@ -5132,6 +5196,7 @@ class ComposerControllerRuntime {
   };
   dispose = (): void => {
     this.disposed = true;
+    this.preSendDraftBaselines.clear();
     this.sendSyncTracker.dispose();
     for (const ownerKey of [...this.retryTimers.keys()]) {
       this.cancelPendingRetry(ownerKey);
