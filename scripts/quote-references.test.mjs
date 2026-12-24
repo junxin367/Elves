@@ -2702,6 +2702,130 @@ test("[LP-0833] 输入区核心按钮接入主题化 300ms Tooltip 并抑制原�
   assert.match(menusSrc, /<ComposerHoverTooltip[\s\S]*data-role="composer-model-effort-trigger"/, "模型选择触发按钮必须包裹 ComposerHoverTooltip");
 });
 
+test("发送按钮发送中与同步中隐藏 hover 气泡与原生 title，保留 aria-label 与状态文字", async () => {
+  const React = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const composerMod = await loadWorkspaceSsr("/src/workspace/conversation/PromptComposer.tsx");
+  const baseCaps = {
+    readOnly: false,
+    canSend: true,
+    canUseSkills: true,
+    canManageAttachments: true,
+    canSwitchModel: true,
+    canSwitchReasoningEffort: true,
+    canSwitchPermissionMode: true,
+    canUseGoalAndSchedule: true,
+  };
+  const extractSendSection = html => {
+    const start = html.indexOf('class="composer-send ');
+    assert.ok(start >= 0, "必须渲染 .composer-send 区域");
+    return html.slice(start);
+  };
+  const extractSendButtonTag = html => {
+    const section = extractSendSection(html);
+    const match = section.match(/<button\b[^>]*data-role="composer-send-button"[^>]*>/);
+    assert.ok(match, "必须渲染 composer-send-button 按钮");
+    return match[0];
+  };
+
+  // 1) 同步中（Antigravity syncing）：无 title、无 Tooltip 触发器（不显示 hover 气泡），保留 aria-label 与 .composer-send-status
+  const syncingHtml = renderToStaticMarkup(
+    React.createElement(composerMod.PromptComposer, {
+      backend: "antigravity",
+      capabilities: baseCaps,
+      text: "你好",
+      onTextChange: () => {},
+      sending: true,
+      sendingPhase: "syncing",
+      creating: true,
+    }),
+  );
+  const syncingSection = extractSendSection(syncingHtml);
+  const syncingBtn = extractSendButtonTag(syncingHtml);
+  assert.match(syncingSection, /composer-send-status[^>]*>同步中…<\/span>/, "同步阶段顶部状态栏必须展示「同步中…」");
+  assert.match(syncingBtn, /data-action="sending"/, "同步阶段按钮须处于 sending 动作态");
+  assert.match(syncingBtn, /aria-label="同步中…"/, "同步阶段须保留无障碍 aria-label");
+  assert.doesNotMatch(syncingBtn, /\btitle="/, "同步阶段不得输出原生 title");
+  assert.doesNotMatch(
+    syncingSection,
+    /\b(data-base-ui-tooltip-trigger|data-popup-open|aria-describedby|data-closed|data-open)=/,
+    "同步阶段不得挂载 hover Tooltip 触发器",
+  );
+
+  // 2) 发送中（Codex sending）：无 title、无 Tooltip 触发器，保留 aria-label 与 .composer-send-status
+  const sendingHtml = renderToStaticMarkup(
+    React.createElement(composerMod.PromptComposer, {
+      backend: "codex",
+      capabilities: baseCaps,
+      text: "你好",
+      onTextChange: () => {},
+      sending: true,
+      sendingPhase: "sending",
+      creating: true,
+    }),
+  );
+  const sendingSection = extractSendSection(sendingHtml);
+  const sendingBtn = extractSendButtonTag(sendingHtml);
+  assert.match(sendingSection, /composer-send-status[^>]*>发送中…<\/span>/, "发送阶段顶部状态栏必须展示「发送中…」");
+  assert.match(sendingBtn, /data-action="sending"/, "发送阶段按钮须处于 sending 动作态");
+  assert.match(sendingBtn, /aria-label="发送中…"/, "发送阶段须保留无障碍 aria-label");
+  assert.doesNotMatch(sendingBtn, /\btitle="/, "发送阶段不得输出原生 title");
+  assert.doesNotMatch(
+    sendingSection,
+    /\b(data-base-ui-tooltip-trigger|data-popup-open|aria-describedby|data-closed|data-open)=/,
+    "发送阶段不得挂载 hover Tooltip 触发器",
+  );
+
+  // 3) 非发送中态（普通发送、停止生成、取回排队消息 starting）：必须保留 title 供 hover 气泡与语义说明
+  const idleSendHtml = renderToStaticMarkup(
+    React.createElement(composerMod.PromptComposer, {
+      backend: "codex",
+      capabilities: baseCaps,
+      text: "你好",
+      onTextChange: () => {},
+      sending: false,
+      creating: true,
+    }),
+  );
+  const idleBtn = extractSendButtonTag(idleSendHtml);
+  const idleSection = extractSendSection(idleSendHtml);
+  assert.match(idleBtn, /data-action="send"/);
+  assert.match(idleBtn, /\btitle="发送消息/, "空闲发送态必须保留 hover 提示");
+  assert.match(idleSection, /\bdata-base-ui-tooltip-trigger="/, "空闲发送态须挂载 hover Tooltip 触发器");
+
+  const stopHtml = renderToStaticMarkup(
+    React.createElement(composerMod.PromptComposer, {
+      backend: "codex",
+      capabilities: baseCaps,
+      text: "",
+      onTextChange: () => {},
+      confirmedRunning: true,
+      creating: false,
+      selectedThreadId: "t-1",
+    }),
+  );
+  const stopBtn = extractSendButtonTag(stopHtml);
+  assert.match(stopBtn, /data-action="stop"/);
+  assert.match(stopBtn, /\btitle="停止生成"/, "停止生成态必须保留 hover 提示");
+
+  const startingHtml = renderToStaticMarkup(
+    React.createElement(composerMod.PromptComposer, {
+      backend: "codex",
+      capabilities: baseCaps,
+      text: "旧队列消息",
+      onTextChange: () => {},
+      sending: true,
+      editingQueued: true,
+      queuedEditState: "starting",
+      creating: false,
+      selectedThreadId: "t-1",
+    }),
+  );
+  const startingBtn = extractSendButtonTag(startingHtml);
+  assert.match(startingBtn, /data-action="send"/, "排队消息取回中不处于 sending 动作态");
+  assert.match(startingBtn, /\btitle="/, "非发送中态（starting）须保留 hover 提示");
+});
+
 // LP-0655：旧用例搬自 ref/scripts/quote-references.test.mjs:2528 及 ref/assets/harness/features/quotes/render.js:486-669
 test("[LP-0655] renderComposerQuotesBar 紧凑汇总单/多条文案与禁用态、胶囊禁用关浮层、移除键 Enter/Space 防冒泡、清空引用文案与静态胶囊单一真源（旧用例 quote-references.test.mjs:2528）", async () => {
   const React = await import("react");

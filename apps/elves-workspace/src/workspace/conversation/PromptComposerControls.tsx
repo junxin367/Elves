@@ -572,6 +572,9 @@ export function ComposerToolbarRow(toolbar: ComposerToolbarRowProps) {
   const primaryButtonAction = sendControls.primaryButtonAction;
   const baseActionLabel = viewModel.sendAriaLabel;
   const primaryButtonTitle = sendControls.sendTitleOverride || viewModel.sendTitle;
+  // 用户要求：会话编辑区发送按钮在发送中（含同步中）不显示 hover 气泡与原生 title，
+  // 仅保留无障碍 aria-label 与上方 .composer-send-status 状态文字；非发送中态（发送/停止/禁用原因等）照常显示。
+  const sendTooltipContent = primaryButtonAction === "sending" ? undefined : primaryButtonTitle;
 
   return (
     <div
@@ -625,14 +628,14 @@ export function ComposerToolbarRow(toolbar: ComposerToolbarRowProps) {
         </span>
 
         {/* 用户明确要求（T-D8）：输入区发送/停止按钮始终保留原中性色，不受自定义按钮色影响；固定 28×28px 圆形。 */}
-        <ComposerHoverTooltip content={primaryButtonTitle} className="shrink-0">
+        <ComposerHoverTooltip content={sendTooltipContent} className="shrink-0">
           <button
             type="button"
             data-role="composer-send-button"
             data-action={primaryButtonAction}
             data-queued-edit-state={sendControls.queuedEditState || undefined}
             aria-label={baseActionLabel}
-            title={primaryButtonTitle}
+            title={sendTooltipContent}
             disabled={sendControls.sendDisabled}
             onPointerDown={onSendButtonPointerDown}
             onClick={() => {
