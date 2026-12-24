@@ -4,6 +4,7 @@ import { performAndroidHapticFeedback } from "../../../../../assets/harness/plat
 import { QueuedEditRecoveryBanner, QueuedInlineAttachments, createQueuePointerDragController } from "./QueueRowParts";
 import {
   QUEUE_DRAG_NOTICE_DEFAULT,
+  QUEUE_STEER_PENDING_INDICATOR_DELAY_MS,
   type QueueDisplayItem,
   type QueueExtendedFields,
   type QueueSectionProps,
@@ -67,6 +68,7 @@ export function resolveQueuedRowPresentation(params: {
   readonly readOnly: boolean;
   readonly busy: boolean;
   readonly connected?: boolean;
+  readonly steeringDelayed?: boolean;
   readonly onPauseQueued?: (item: QueueDisplayItem) => void;
   readonly onResumeQueued?: (item: QueueDisplayItem) => void;
   readonly onEditQueued?: (item: QueueDisplayItem) => void;
@@ -130,6 +132,8 @@ export function resolveQueuedRowPresentation(params: {
     accepted: states.accepted,
     awaitingReceipt: states.awaitingReceipt,
     pendingInFlight: states.pendingInFlight,
+    steering: states.steering,
+    showSteeringPending: states.showSteeringPending,
     manualPaused: states.manualPaused,
     retryable: states.retryable,
     alreadyPaused: states.alreadyPaused,
@@ -173,12 +177,43 @@ function QueuedMessageRow({
 }: QueuedMessageRowProps) {
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [contextPoint, setContextPoint] = useState<ContextMenuPoint | null>(null);
+  // 用户要求（2026-12-24）：仅普通排队消息引导在途超过 1s 仍未成功时显示「引导中」过渡提示；
+  // 优先基于回执 createdAt 计算已流逝时间，避免切换会话或重挂载时重新等待 1s。
+  const isSteerTimingActive =
+    item.action !== "compact" &&
+    item.status !== "accepted" &&
+    item.remoteDeliveryState !== "accepted" &&
+    item.awaitingReceipt !== true &&
+    item.submissionStatus !== "outcome-unknown" &&
+    (item.status === "steering" || item.pendingAction === "steerQueued");
+  const steeringStartedAtMs = typeof item.steeringStartedAtMs === "number" && Number.isFinite(item.steeringStartedAtMs) ? item.steeringStartedAtMs : undefined;
+  const [steeringDelayed, setSteeringDelayed] = useState<boolean>(
+    () => isSteerTimingActive && steeringStartedAtMs !== undefined && Date.now() - steeringStartedAtMs >= QUEUE_STEER_PENDING_INDICATOR_DELAY_MS,
+  );
+
+  useEffect(() => {
+    if (!isSteerTimingActive) {
+      setSteeringDelayed(false);
+      return;
+    }
+    const elapsedMs = steeringStartedAtMs !== undefined ? Math.max(0, Date.now() - steeringStartedAtMs) : 0;
+    const remainingMs = QUEUE_STEER_PENDING_INDICATOR_DELAY_MS - elapsedMs;
+    if (remainingMs <= 0) {
+      setSteeringDelayed(true);
+      return;
+    }
+    setSteeringDelayed(false);
+    const timer = setTimeout(() => {
+      setSteeringDelayed(true);
+    }, remainingMs);
+    return () => clearTimeout(timer);
+  }, [isSteerTimingActive, steeringStartedAtMs]);
 
   const {
     compact,
     accepted,
     awaitingReceipt,
-    pendingInFlight,
+    showSteeringPending,
     manualPaused,
     retryable,
     alreadyPaused,
@@ -206,6 +241,7 @@ function QueuedMessageRow({
     readOnly,
     busy,
     connected,
+    steeringDelayed,
     onPauseQueued,
     onResumeQueued,
     onEditQueued,
@@ -335,7 +371,7 @@ function QueuedMessageRow({
         compact={compact}
         accepted={accepted}
         awaitingReceipt={awaitingReceipt}
-        pendingInFlight={pendingInFlight}
+        showSteeringPending={showSteeringPending}
         manualPaused={manualPaused}
         retryable={retryable}
         showClaudeSendAll={showClaudeSendAll}

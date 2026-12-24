@@ -3915,6 +3915,7 @@ export interface QueueReceiptProjectionInput {
   readonly state?: string | null;
   readonly receiptState?: string | null;
   readonly receiptMissing?: boolean;
+  readonly createdAt?: number | null;
   readonly payload?: { readonly threadId?: string | null; readonly messageId?: string | null } | null;
 }
 
@@ -4126,6 +4127,11 @@ export function projectQueuedMessages(list: readonly ThreadQueueMessage[] | unde
     const explicitPendingAction =
       rec.pendingAction === "steerQueued" || rec.pendingAction === "pauseQueued" || rec.pendingAction === "resumeQueued" ? rec.pendingAction : undefined;
     const pendingAction = pendingInFlight ? (receiptAction as "steerQueued" | "pauseQueued" | "resumeQueued") : explicitPendingAction;
+    // 用户要求（2026-12-24）：透传引导回执发起时间，供排队行准确判定引导在途是否超过 1s 再显示「引导中」。
+    const steeringStartedAtMs =
+      pendingAction === "steerQueued" && typeof activeReceipt?.createdAt === "number" && Number.isFinite(activeReceipt.createdAt)
+        ? activeReceipt.createdAt
+        : undefined;
     // 按 6072e9be6 恢复（LP-0081）：旧位置 assets/harness/features/queue/state.js:269 & scripts/quote-references.test.mjs:761；
     // 带引用队列项展示及临时投影须经 queueMessageDisplayPrompt 还原 Codex $skill、Claude /skill 与 AGY /skill 技能芯片名。
     const computedDisplayPrompt = readNonEmptyString(msg.displayPrompt) ?? readNonEmptyString(queueMessageDisplayPrompt(msg));
@@ -4142,6 +4148,7 @@ export function projectQueuedMessages(list: readonly ThreadQueueMessage[] | unde
       remoteDeliveryState,
       awaitingReceipt,
       ...(pendingAction ? { pendingAction } : {}),
+      ...(steeringStartedAtMs !== undefined ? { steeringStartedAtMs } : {}),
       ...(submissionStatus ? { submissionStatus } : {}),
       ...(inBusySet ? { actionBusy: true } : {}),
       canSteer: rec.canSteer !== false,

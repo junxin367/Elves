@@ -12208,6 +12208,7 @@ test("[LP-0062] 队列投影/菜单/压缩提交与 Claude 能力透传（搬运
       waitingForForm: opts.waitingForForm ?? false,
       readOnly: opts.readOnly ?? false,
       busy: opts.busy ?? false,
+      steeringDelayed: opts.steeringDelayed ?? false,
       onEditQueued: noop,
       onPauseQueued: noop,
       onResumeQueued: noop,
@@ -12446,19 +12447,83 @@ test("[LP-0062] 队列投影/菜单/压缩提交与 Claude 能力透传（搬运
   assert.equal(rowPres(nativeUnknown).primaryLabel, "待确认");
   assert.equal(rowPres(nativeUnknown).primaryDisabled, true);
 
-  for (const [action, expectedText] of [
-    ["pauseQueued", "暂停中"],
-    ["resumeQueued", "恢复中"],
-    ["steerQueued", "引导中"],
+  // 暂停/恢复/排队压缩全程及普通引导未满 1s 不切换过渡文案；仅普通引导超过 1s（steeringDelayed）显示「引导中」
+  for (const [raw, activeReceipt, rowOpts, expectedText, expectedAria] of [
+    [
+      { id: "m1", text: "普通消息", submission: { status: "queued" } },
+      { action: "pauseQueued", threadId: "main", messageId: "m1", receiptState: "pending", createdAt: Date.now() - 2000 },
+      { active: true, steeringDelayed: true },
+      "引导",
+      "引导此队列消息",
+    ],
+    [
+      { id: "m-compact-pause", action: "compact", text: "压缩上下文", submission: { status: "queued" } },
+      { action: "pauseQueued", threadId: "main", messageId: "m-compact-pause", receiptState: "pending", createdAt: Date.now() - 2000 },
+      { active: true, steeringDelayed: true },
+      "等待执行",
+      "等待当前任务结束后压缩",
+    ],
+    [
+      { id: "m-manual", text: "手动暂停", paused: true, manualPaused: true, submission: { status: "queued" } },
+      { action: "resumeQueued", threadId: "main", messageId: "m-manual", receiptState: "pending", createdAt: Date.now() - 2000 },
+      { active: true, steeringDelayed: true },
+      "重试",
+      "重试此队列消息",
+    ],
+    [
+      { id: "m1", text: "原引导", submission: { status: "sending" } },
+      { action: "steerQueued", threadId: "main", messageId: "m1", receiptState: "pending" },
+      { active: true, steeringDelayed: false },
+      "引导",
+      "引导此队列消息",
+    ],
+    [
+      { id: "m1-slow", text: "慢引导", submission: { status: "sending" } },
+      { action: "steerQueued", threadId: "main", messageId: "m1-slow", receiptState: "pending", createdAt: Date.now() - 1200 },
+      { active: true, steeringDelayed: true },
+      "引导中",
+      "正在引导此队列消息",
+    ],
+    [
+      { id: "m-sys", text: "系统暂停", paused: true, manualPaused: false, pausedReason: "旧异常", submission: { status: "sending" } },
+      { action: "steerQueued", threadId: "main", messageId: "m-sys", receiptState: "pending" },
+      { active: false, steeringDelayed: false },
+      "重试",
+      "重试此队列消息",
+    ],
+    [
+      { id: "m-sys-slow", text: "系统暂停慢重试", paused: true, manualPaused: false, pausedReason: "旧异常", submission: { status: "sending" } },
+      { action: "steerQueued", threadId: "main", messageId: "m-sys-slow", receiptState: "pending", createdAt: Date.now() - 1200 },
+      { active: false, steeringDelayed: true },
+      "引导中",
+      "正在引导此队列消息",
+    ],
+    [
+      { id: "m-compact-run", action: "compact", text: "压缩上下文", submission: { status: "sending" } },
+      { action: "steerQueued", threadId: "main", messageId: "m-compact-run", receiptState: "pending", createdAt: Date.now() - 2000 },
+      { active: false, steeringDelayed: true },
+      "执行",
+      "执行排队压缩",
+    ],
   ]) {
-    const [inFlight] = projectQueuedMessages([{ id: "m1", text: "原引导", submission: { status: "sending" } }], {
+    const [inFlight] = projectQueuedMessages([raw], {
       threadId: "main",
-      activeReceipt: { action, threadId: "main", messageId: "m1", receiptState: "pending" },
+      activeReceipt,
     });
-    const pIn = rowPres(inFlight);
+    const pIn = rowPres(inFlight, rowOpts);
     assert.equal(pIn.pendingInFlight, true);
     assert.equal(pIn.primaryLabel, expectedText);
+    assert.equal(pIn.primaryAriaLabel, expectedAria);
     assert.equal(pIn.primaryDisabled, true);
+    assert.ok(
+      pIn.menuItems.every(item => item.disabled),
+      `在途动作 ${activeReceipt.action} 期间应保持更多菜单项禁用`,
+    );
+    if (activeReceipt.action === "steerQueued" && typeof activeReceipt.createdAt === "number") {
+      assert.equal(inFlight.steeringStartedAtMs, activeReceipt.createdAt, "引导在途应透传回执发起时间戳");
+    } else {
+      assert.equal(inFlight.steeringStartedAtMs, undefined, "非引导动作不得透传 steeringStartedAtMs");
+    }
   }
   for (const state of ["checking", "unknown"]) {
     const [uncertain] = projectQueuedMessages([{ id: "m1", text: "原引导", submission: { status: "sending" } }], {
@@ -12498,21 +12563,83 @@ test("[LP-0643] 队列写操作确认投影、6 条无障碍描述、手柄防�
 
   assert.equal(typeof queueMod.focusReorderedQueueHandle, "function", "QueueSection 须导出 focusReorderedQueueHandle");
 
-  // 1) 6 条主按钮无障碍 aria-label 逐条对齐 queue.js:658-668
+  // 1) 主按钮无障碍 aria-label 与转圈图标：暂停/恢复/引导未满 1s 保持稳态，仅普通引导超过 1s 显示「引导中」与转圈图标
+  const now = Date.now();
   const cases = [
-    [{ id: "1", text: "a", remoteDeliveryState: "accepted" }, {}, "消息已发送，队列记录待同步"],
-    [{ id: "2", text: "a" }, { activeReceipt: { action: "steerQueued", threadId: "t1", messageId: "2", receiptState: "pending" } }, "正在引导此队列消息"],
-    [{ id: "3", text: "a" }, { activeReceipt: { action: "pauseQueued", threadId: "t1", messageId: "3", receiptState: "pending" } }, "正在暂停此队列消息"],
-    [{ id: "4", text: "a" }, { activeReceipt: { action: "resumeQueued", threadId: "t1", messageId: "4", receiptState: "pending" } }, "正在恢复此队列消息"],
-    [{ id: "5", text: "a" }, { activeReceipt: { action: "steerQueued", threadId: "t1", messageId: "5", receiptState: "unknown" } }, "队列消息结果待确认"],
-    [{ id: "6", text: "a", manualPaused: true }, {}, "重试此队列消息"],
+    [{ id: "1", text: "a", remoteDeliveryState: "accepted" }, {}, true, "消息已发送，队列记录待同步", "已发送", false],
+    [
+      { id: "2", text: "a" },
+      { activeReceipt: { action: "steerQueued", threadId: "t1", messageId: "2", receiptState: "pending", createdAt: now } },
+      true,
+      "引导此队列消息",
+      "引导",
+      false,
+    ],
+    [
+      { id: "2b", text: "a" },
+      { activeReceipt: { action: "steerQueued", threadId: "t1", messageId: "2b", receiptState: "pending", createdAt: now - 1200 } },
+      true,
+      "正在引导此队列消息",
+      "引导中",
+      true,
+    ],
+    [
+      { id: "3", text: "a" },
+      { activeReceipt: { action: "pauseQueued", threadId: "t1", messageId: "3", receiptState: "pending", createdAt: now - 2000 } },
+      true,
+      "引导此队列消息",
+      "引导",
+      false,
+    ],
+    [
+      { id: "4", text: "a", manualPaused: true },
+      { activeReceipt: { action: "resumeQueued", threadId: "t1", messageId: "4", receiptState: "pending", createdAt: now - 2000 } },
+      true,
+      "重试此队列消息",
+      "重试",
+      false,
+    ],
+    [
+      { id: "4b", text: "a", paused: true, pausedReason: "旧异常", submission: { status: "sending" } },
+      { activeReceipt: { action: "steerQueued", threadId: "t1", messageId: "4b", receiptState: "pending", createdAt: now } },
+      false,
+      "重试此队列消息",
+      "重试",
+      false,
+    ],
+    [
+      { id: "4c", text: "a", paused: true, pausedReason: "旧异常", submission: { status: "sending" } },
+      { activeReceipt: { action: "steerQueued", threadId: "t1", messageId: "4c", receiptState: "pending", createdAt: now - 1200 } },
+      false,
+      "正在引导此队列消息",
+      "引导中",
+      true,
+    ],
+    [
+      { id: "4d", action: "compact", text: "压缩上下文", submission: { status: "sending" } },
+      { activeReceipt: { action: "steerQueued", threadId: "t1", messageId: "4d", receiptState: "pending", createdAt: now - 2000 } },
+      false,
+      "执行排队压缩",
+      "执行",
+      false,
+    ],
+    [
+      { id: "5", text: "a" },
+      { activeReceipt: { action: "steerQueued", threadId: "t1", messageId: "5", receiptState: "unknown", createdAt: now - 2000 } },
+      true,
+      "队列消息结果待确认",
+      "待确认",
+      false,
+    ],
+    [{ id: "6", text: "a", manualPaused: true }, {}, true, "重试此队列消息", "重试", false],
   ];
-  for (const [raw, projOpts, expectedAria] of cases) {
+  for (const [raw, projOpts, active, expectedAria, expectedLabel, expectSpinner] of cases) {
     const [item] = projectQueuedMessages([raw], { threadId: "t1", ...projOpts });
     const html = renderToStaticMarkup(
       React.createElement(queueMod.QueueSection, {
         items: [item],
         threadId: "t1",
+        active,
         onSteerQueued: () => {},
         onResumeQueued: () => {},
         onPauseQueued: () => {},
@@ -12520,6 +12647,10 @@ test("[LP-0643] 队列写操作确认投影、6 条无障碍描述、手柄防�
       }),
     );
     assert.ok(html.includes(`aria-label="${expectedAria}"`), `缺失主按钮无障碍文案：${expectedAria}`);
+    assert.ok(html.includes(`<span>${expectedLabel}</span>`), `缺失主按钮文案：${expectedLabel}`);
+    assert.equal(html.includes('data-icon="sessionActive"'), expectSpinner, `队列主按钮转圈图标状态不符合预期：${raw.id}`);
+    assert.equal(/暂停中|恢复中|执行中/.test(html), false, `队列主按钮不得展示暂停/恢复/执行过渡文案：${raw.id}`);
+    assert.equal(html.includes("引导中"), expectSpinner, `队列主按钮「引导中」状态不符合预期：${raw.id}`);
   }
 
   // 2) 手柄 aria-label="拖动调整排队顺序" 且整行不开启 HTML5 draggable，手柄阻止 ondragstart

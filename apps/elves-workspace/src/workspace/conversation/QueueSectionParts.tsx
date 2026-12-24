@@ -15,6 +15,7 @@ export interface QueueExtendedFields {
   readonly remoteDeliveryState?: "accepted" | "queued";
   readonly awaitingReceipt?: boolean;
   readonly pendingAction?: "steerQueued" | "pauseQueued" | "resumeQueued";
+  readonly steeringStartedAtMs?: number;
   readonly submissionStatus?: string;
   readonly actionBusy?: boolean;
   readonly canSendNow?: boolean;
@@ -150,6 +151,9 @@ export function isKeyboardContextMenuTrigger(event: {
   return !touchOrPen && (event.button === -1 || event.pointerType === "" || event.pointerId === -1 || !hasPoint);
 }
 
+/** 用户要求（2026-12-24）：普通排队消息引导在途超过 1s 仍未成功时，才显示「引导中」过渡提示与转圈图标。 */
+export const QUEUE_STEER_PENDING_INDICATOR_DELAY_MS = 1000;
+
 export interface QueuedRowStateInput {
   readonly item: QueueDisplayItem;
   readonly index: number;
@@ -162,10 +166,13 @@ export interface QueuedRowStateInput {
   readonly readOnly: boolean;
   readonly busy: boolean;
   readonly connected?: boolean;
+  /** 引导在途是否已超过 1s 延迟门槛；仅影响「引导中」过渡提示，不影响禁用锁。 */
+  readonly steeringDelayed?: boolean;
 }
 
 export function resolveQueuedRowStates(params: QueuedRowStateInput) {
-  const { item, index, backend, supportsRemoteQueue, supportsQueueSendNow, active, compacting, waitingForForm, readOnly, busy, connected } = params;
+  const { item, index, backend, supportsRemoteQueue, supportsQueueSendNow, active, compacting, waitingForForm, readOnly, busy, connected, steeringDelayed } =
+    params;
   const compact = item.action === "compact";
   const accepted = item.status === "accepted" || item.remoteDeliveryState === "accepted";
   const awaitingReceipt = item.awaitingReceipt === true || item.submissionStatus === "outcome-unknown";
@@ -174,20 +181,17 @@ export function resolveQueuedRowStates(params: QueuedRowStateInput) {
   const pausing = pendingAction === "pauseQueued";
   const resuming = pendingAction === "resumeQueued";
   const pendingInFlight = steering || pausing || resuming;
+  // 用户要求（2026-12-24）：暂停/恢复/排队压缩不显示过渡文案与转圈图标；
+  // 仅普通排队消息在引导在途超过 1s（QUEUE_STEER_PENDING_INDICATOR_DELAY_MS）仍未成功时，才切换为「引导中」与转圈图标。
+  const showSteeringPending = !accepted && !awaitingReceipt && !compact && steering && steeringDelayed === true;
   const submissionBusy = Boolean(item.submissionStatus && item.submissionStatus !== "queued");
   const unavailable = readOnly || busy || connected === false || item.actionBusy === true || submissionBusy;
 
   // 用户要求（queue.js:572）：手动暂停单条消息不论是否执行中均变为“重试”并调 resumeQueued；非手动暂停空闲时显示“重试”。
-  const manualPaused = !accepted && !awaitingReceipt && !pendingInFlight && item.manualPaused === true && !submissionBusy;
-  const retryable =
-    manualPaused ||
-    (!active &&
-      !accepted &&
-      !awaitingReceipt &&
-      !pendingInFlight &&
-      typeof item.pausedReason === "string" &&
-      item.pausedReason.trim().length > 0 &&
-      !submissionBusy);
+  // 保持不被 pendingInFlight / submissionBusy 遮盖原暂停/重试态，在途未满 1s（以及暂停/恢复/排队压缩全程）维持原按钮显示并禁用防重复提交；
+  // 异常核对仍保留「待确认」，已受理待同步仍保留「已发送」。
+  const manualPaused = !accepted && !awaitingReceipt && item.manualPaused === true;
+  const retryable = manualPaused || (!active && !accepted && !awaitingReceipt && typeof item.pausedReason === "string" && item.pausedReason.trim().length > 0);
   const alreadyPaused =
     typeof item.paused === "boolean" ? item.paused : manualPaused || (typeof item.pausedReason === "string" && item.pausedReason.trim().length > 0);
 
@@ -197,44 +201,35 @@ export function resolveQueuedRowStates(params: QueuedRowStateInput) {
 
   const primaryLabel = accepted
     ? "已发送"
-    : steering
-      ? compact
-        ? "执行中"
-        : "引导中"
-      : pausing
-        ? "暂停中"
-        : resuming
-          ? "恢复中"
-          : awaitingReceipt
-            ? "待确认"
-            : retryable
-              ? "重试"
-              : compact
-                ? active
-                  ? "等待执行"
-                  : "执行"
-                : "引导";
+    : awaitingReceipt
+      ? "待确认"
+      : showSteeringPending
+        ? "引导中"
+        : retryable
+          ? "重试"
+          : compact
+            ? active
+              ? "等待执行"
+              : "执行"
+            : "引导";
 
-  // 按 6072e9be6 恢复（LP-0643 / LP-0644）：旧位置 assets/harness/features/queue/queue.js:657-675，补齐全部 9 条主按钮无障碍描述。
+  // 按 6072e9be6 恢复（LP-0643 / LP-0644）：旧位置 assets/harness/features/queue/queue.js:657-675；
+  // 2026-12-24 按用户要求移除暂停/恢复过渡文案，仅普通引导超过 1s 后显示「正在引导此队列消息」。
   const primaryAriaLabel = accepted
     ? "消息已发送，队列记录待同步"
-    : steering
-      ? "正在引导此队列消息"
-      : pausing
-        ? "正在暂停此队列消息"
-        : resuming
-          ? "正在恢复此队列消息"
-          : awaitingReceipt
-            ? "队列消息结果待确认"
-            : manualPaused
+    : awaitingReceipt
+      ? "队列消息结果待确认"
+      : showSteeringPending
+        ? "正在引导此队列消息"
+        : manualPaused
+          ? "重试此队列消息"
+          : compact
+            ? active
+              ? "等待当前任务结束后压缩"
+              : "执行排队压缩"
+            : retryable
               ? "重试此队列消息"
-              : compact
-                ? active
-                  ? "等待当前任务结束后压缩"
-                  : "执行排队压缩"
-                : retryable
-                  ? "重试此队列消息"
-                  : "引导此队列消息";
+              : "引导此队列消息";
 
   // 用户要求压缩期间仅限制引导；编辑、删除、暂停/恢复及排序继续按各自的队列状态判断。（LP-0644 按 6072e9be6 恢复）
   const primaryDisabled =
@@ -261,6 +256,8 @@ export function resolveQueuedRowStates(params: QueuedRowStateInput) {
     accepted,
     awaitingReceipt,
     pendingInFlight,
+    steering,
+    showSteeringPending,
     unavailable,
     manualPaused,
     retryable,
@@ -392,7 +389,7 @@ export interface QueuedRowControlsProps {
   readonly compact: boolean;
   readonly accepted: boolean;
   readonly awaitingReceipt: boolean;
-  readonly pendingInFlight: boolean;
+  readonly showSteeringPending: boolean;
   readonly manualPaused: boolean;
   readonly retryable: boolean;
   readonly showClaudeSendAll: boolean;
@@ -422,7 +419,7 @@ export function QueuedRowControls({
   compact,
   accepted,
   awaitingReceipt,
-  pendingInFlight,
+  showSteeringPending,
   manualPaused,
   retryable,
   showClaudeSendAll,
@@ -473,7 +470,7 @@ export function QueuedRowControls({
               // 用户要求（UI-023）：暂停态排队项「重试」按钮保持与重构前 6072e9be6 基线一致的次要文本色（conversation.css:1271 color: var(--muted)），不使用亮橙告警色。
               className="queued-steer-button elves-focus-ring inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-[7px] border-0 bg-transparent px-[7px] text-[length:var(--control-font-size-sm,12px)] text-muted hover:enabled:bg-hover hover:enabled:text-fg disabled:cursor-not-allowed disabled:opacity-45"
             >
-              {pendingInFlight ? (
+              {showSteeringPending ? (
                 <Spinner size={12} data-icon="sessionActive" />
               ) : (
                 <Icon name={retryable ? "retry" : compact ? "compactContext" : "steer"} size={14} />
