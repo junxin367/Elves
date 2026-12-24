@@ -147,6 +147,7 @@ function renderRowActivityGroup(props: MessageRowProps, fallbackGroupId: string)
         steps={item.activitySteps ?? []}
         entries={item.activityEntries}
         running={item.activityRunning === true}
+        ownsLiveTail={item.activityOwnsLiveTail ?? true}
         durationMs={item.activityDurationMs ?? null}
         startedAtMs={item.activityStartedAtMs ?? null}
         collapsible={item.activityCollapsible ?? true}

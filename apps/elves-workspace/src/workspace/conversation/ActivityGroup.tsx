@@ -567,6 +567,7 @@ export function ActivityGroup({
   steps,
   entries,
   running = false,
+  ownsLiveTail = true,
   durationMs = null,
   startedAtMs = null,
   collapsible = true,
@@ -743,14 +744,14 @@ export function ActivityGroup({
           renderBlocks.length === 0 ? (
             historyLoad ? (
               renderCommandGroup("history", [], false, historyLoad)
-            ) : effectiveWorking && !deferWorkingBelow ? (
+            ) : effectiveWorking && ownsLiveTail && !deferWorkingBelow ? (
               <div
                 role="status"
                 className="thinking-status working-label flex min-h-[26px] max-[760px]:min-h-[32px] [@media(hover:none)]:min-h-[32px] items-center text-muted"
               >
                 正在思考
               </div>
-            ) : deferWorkingBelow ? null : (
+            ) : deferWorkingBelow || !ownsLiveTail ? null : (
               renderCommandGroup("empty", [], false, null)
             )
           ) : (
@@ -765,7 +766,14 @@ export function ActivityGroup({
                 if (block.kind === "skill-read") {
                   return <SkillReadRow key={block.id} id={block.step.id} title={block.step.title} status={block.step.status} />;
                 }
-                const blockRunning = resolveCommandGroupBlockRunning(block.steps, effectiveWorking, deferWorkingBelow, idx === renderBlocks.length - 1);
+                // 对齐基线 6072e9be6 activity.js:484 与 Codex App ownsLiveHeader：
+                // 只有位于整轮时间线最末尾段的最后一块（ownsLiveTail && idx === renderBlocks.length - 1）才允许在全部步骤完成后进入空窗「正在思考」。
+                const blockRunning = resolveCommandGroupBlockRunning(
+                  block.steps,
+                  effectiveWorking,
+                  deferWorkingBelow,
+                  ownsLiveTail && idx === renderBlocks.length - 1,
+                );
                 const attachedHistory = pendingHistoryLoad;
                 pendingHistoryLoad = null;
                 return renderCommandGroup(block.id, block.steps, blockRunning, attachedHistory, deferWorkingBelow);
@@ -774,7 +782,7 @@ export function ActivityGroup({
                 renderedBlocks.unshift(renderCommandGroup("history", [], false, pendingHistoryLoad));
               }
               const lastBlock = renderBlocks.at(-1);
-              if (effectiveWorking && !deferWorkingBelow && reserveTrailingWorkSlot && lastBlock && lastBlock.kind !== "command-group") {
+              if (effectiveWorking && ownsLiveTail && !deferWorkingBelow && reserveTrailingWorkSlot && lastBlock && lastBlock.kind !== "command-group") {
                 // UI-018：运行中活动组以过程说明等非工具块收尾时，按 1:1 高度预留尾部工作行槽位，
                 // 避免下一段“正在思考”/工具汇总到达瞬间触发高度突增把上方正文向上顶跳。
                 renderedBlocks.push(

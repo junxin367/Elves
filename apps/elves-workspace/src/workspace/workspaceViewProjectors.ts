@@ -177,6 +177,8 @@ declare module "./conversation/conversationCoreModel" {
     readonly activitySummaryLabel?: string | null;
     /** 活动组归并原始工作条目数（供摘要 aria-label 播报） */
     readonly activityWorkCount?: number;
+    /** 该活动段是否位于整轮时间线最末尾且可承接空窗「正在思考」（避免同轮被压缩/模型切换等事件拆分后前置已完成段误亮） */
+    readonly activityOwnsLiveTail?: boolean;
     /** 标记该助手消息属于中间过程说明/活动组内正文（不渲染底部操作栏，UIP-0128） */
     readonly isCommentary?: boolean;
     /** 活动组稳定 DOM 键（对齐 activity.js:359，区分 history-load-pending 与 pending-thinking，LP-0051） */
@@ -3377,7 +3379,8 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
       activitySeq += 1;
       const showSummary = part === headerPart;
       const collapsible = part.collapsible && showSummary;
-      const reserveTrailingWorkSlot = timing.live && timelineFinalIndex < 0 && !deferWorkingBelow && part === lastActivityPart;
+      const ownsLiveTail = part === content.at(-1);
+      const reserveTrailingWorkSlot = timing.live && timelineFinalIndex < 0 && !deferWorkingBelow && ownsLiveTail && part === lastActivityPart;
       const firstEntry = part.entries[0];
       const firstEntryId = firstEntry ? (firstEntry.kind === "step" ? firstEntry.step.id : firstEntry.id) : "";
       // 区分“带较早过程记录按钮的空占位”与“纯等待思考占位”，防止同轮存在 pendingSteering 时与底部 pending-thinking 键冲突覆盖。（LP-0051 按 6072e9be6 恢复）
@@ -3399,6 +3402,7 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
         activityShowSummary: showSummary,
         activitySummaryLabel: showSummary ? timing.summaryLabel : null,
         activityWorkCount: part.entries.length,
+        activityOwnsLiveTail: ownsLiveTail,
         ...(deferWorkingBelow ? { activityDeferWorkingBelow: true } : {}),
         ...(reserveTrailingWorkSlot ? { activityReserveTrailingWorkSlot: true } : {}),
         ...(part.historyLoad ? { activityHistoryLoad: part.historyLoad } : {}),

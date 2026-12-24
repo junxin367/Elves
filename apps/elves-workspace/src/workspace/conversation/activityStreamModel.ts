@@ -630,7 +630,11 @@ export function flushPendingActivityTransition(current: ActivityDisplayState, no
   };
 }
 
-/** 按 6072e9be6 恢复（LP-0051）：旧位置 assets/harness/features/messages/activity.js:479-490；判定中层命令组是否处于活跃流光态。 */
+/**
+ * 按 6072e9be6 恢复（LP-0051）：旧位置 assets/harness/features/messages/activity.js:479-490；判定中层命令组是否处于活跃流光态。
+ * 调用方传入的 `isLastBlock` 必须同时满足位于整轮时间线最末尾段（`ownsLiveTail && idx === renderBlocks.length - 1`），
+ * 避免同轮被 `contextCompaction` 等事件拆分后前置已完成段误触发空窗「正在思考」。
+ */
 export function resolveCommandGroupBlockRunning(
   steps: readonly ActivityStepItem[],
   effectiveWorking: boolean,

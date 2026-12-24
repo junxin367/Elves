@@ -315,6 +315,8 @@ export interface ActivityGroupProps {
   readonly steps: readonly ActivityStepItem[];
   readonly entries?: readonly ActivityBodyEntry[];
   readonly running?: boolean;
+  /** 该活动段是否位于整轮时间线最末尾（默认 true；false 时禁止无进行中步骤的已完成前置段误触发空窗「正在思考」） */
+  readonly ownsLiveTail?: boolean;
   readonly durationMs?: number | null;
   readonly startedAtMs?: number | null;
   readonly collapsible?: boolean;

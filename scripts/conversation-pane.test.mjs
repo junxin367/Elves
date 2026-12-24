@@ -3390,6 +3390,147 @@ test("[LP-0621] 已发送用户消息四层结构 threadCwd 去重、缺失本�
   assertMatches(detailsHtml, /href="https:\/\/status\.example\.com\/health"/, "重连错误详情中的 URL 必须链接化");
 });
 
+test("[activity-owns-live-tail] 同轮经自动压缩或模型切换拆段后前置已完成活动组不得误显示「正在思考」（保留顶部实时计时与并行运行态）", async () => {
+  const { renderToStaticMarkup, rowMod } = await loadWorkspaceSsrRuntime();
+  const baseNowMs = Date.now();
+  const baseRowProps = makeTestBaseRowProps({
+    isLastItem: false,
+    pane: makeMainPaneFixture("antigravity"),
+    isRunning: true,
+  });
+
+  // 1) 复现截图场景：压缩前 6 条已完成步骤 → 已完成 contextCompaction → 末尾空等待占位
+  const compactedTurn = viewProjectors.projectTurnsToTranscript(
+    [
+      {
+        id: "t-compact-split",
+        status: "inProgress",
+        turnStartedAtMs: baseNowMs - 280_000,
+        items: [
+          { id: "u-cs-1", type: "userMessage", content: [{ type: "text", text: "检查活动状态" }] },
+          { id: "r-cs-1", type: "reasoning", status: "completed", summary: ["排查活动摘要"] },
+          { id: "c-cs-1", type: "commandExecution", command: "grep -rn activity-summary src/", status: "completed", exitCode: 0 },
+          { id: "t-cs-1", type: "dynamicToolCall", tool: "read_file", source: "antigravity", arguments: { path: "workflow.rs" }, status: "completed" },
+          { id: "c-cs-2", type: "commandExecution", command: "grep -n roots WorkspaceRootApp.tsx", status: "completed", exitCode: 0 },
+          { id: "r-cs-2", type: "reasoning", status: "completed", summary: ["核对状态边界"] },
+          { id: "c-cs-3", type: "commandExecution", command: "grep -n btn-mode temp/demo.html", status: "completed", exitCode: 0 },
+          { id: "cmp-cs-1", type: "contextCompaction", source: "automatic", status: "completed", completed: true, startedAtMs: baseNowMs - 10_000 },
+        ],
+      },
+    ],
+    { nowMs: baseNowMs, threadRunning: true, backend: "antigravity" },
+  );
+  assert.deepEqual(
+    compactedTurn.map(it => it.role),
+    ["user", "activity", "compaction", "activity"],
+    "自动压缩完成应将同一轮拆为前置活动段、压缩分隔线与末尾续接活动段",
+  );
+  const preCompactAct = compactedTurn[1];
+  const postCompactAct = compactedTurn[3];
+  assert.equal(preCompactAct.activityShowSummary, true, "顶部「已处理」摘要头应保留在前置活动段");
+  assert.equal(preCompactAct.activityRunning, true, "前置活动段仍须继承整轮 running 以保持顶部「已处理」实时跳秒");
+  assert.equal(preCompactAct.activityOwnsLiveTail, false, "被压缩分隔线切断的前置活动段不得持有 liveTail");
+  assert.equal(postCompactAct.activityShowSummary, false, "压缩后的续接段不应重复展示「已处理」摘要头");
+  assert.equal(postCompactAct.activityOwnsLiveTail, true, "压缩后的末尾段应持有 liveTail");
+
+  const preCompactHtml = renderToStaticMarkup(rowMod.renderSpecialRoleRow({ ...baseRowProps, item: preCompactAct }));
+  assertMatches(preCompactHtml, /已处理 4分4[01]秒/, "前置段顶部应继续展示「已处理」实时计时");
+  assertMatches(preCompactHtml, /浏览了文件运行了命令/, "前置已完成活动组应收敛为静态汇总文案");
+  assertMatches(preCompactHtml, /<details[^>]*data-running="false"[^>]*class="command-group /, '前置已完成命令组不得标为 data-running="true"');
+  assertNotMatches(preCompactHtml, /正在思考/, "压缩线之前的前置已完成活动组绝不得显示「正在思考」");
+
+  const postCompactHtml = renderToStaticMarkup(rowMod.renderSpecialRoleRow({ ...baseRowProps, isLastItem: true, item: postCompactAct }));
+  assertMatches(postCompactHtml, /正在思考/, "压缩线之后的末尾空等待段应显示全屏唯一「正在思考」");
+
+  // 2) 其他分隔事件（modelChanged）同样收敛前置段；且若前置段仍含并行运行中命令，须保留运行态不误熄灭
+  const modelChangedTurn = viewProjectors.projectTurnsToTranscript(
+    [
+      {
+        id: "t-model-split",
+        status: "inProgress",
+        turnStartedAtMs: baseNowMs - 12_000,
+        items: [
+          { id: "u-ms-1", type: "userMessage", content: [{ type: "text", text: "继续" }] },
+          { id: "c-ms-1", type: "commandExecution", command: "ls", status: "completed", exitCode: 0 },
+          { id: "mc-1", type: "modelChanged", fromModel: "model-a", toModel: "model-b", remoteInlineEvent: true },
+        ],
+      },
+    ],
+    { nowMs: baseNowMs, threadRunning: true, backend: "codex" },
+  );
+  assert.deepEqual(
+    modelChangedTurn.map(it => it.role),
+    ["user", "activity", "system", "activity"],
+    "轮内内联 modelChanged 应将同一轮拆为前置活动段、模型变更行与末尾续接段",
+  );
+  const preModelAct = modelChangedTurn[1];
+  assert.equal(preModelAct.activityOwnsLiveTail, false);
+  const preModelHtml = renderToStaticMarkup(rowMod.renderSpecialRoleRow({ ...baseRowProps, item: preModelAct }));
+  assertMatches(preModelHtml, /运行了命令/);
+  assertMatches(preModelHtml, /<details[^>]*data-running="false"[^>]*class="command-group /);
+  assertNotMatches(preModelHtml, /正在思考/);
+
+  const parallelTurn = viewProjectors.projectTurnsToTranscript(
+    [
+      {
+        id: "t-parallel-split",
+        status: "inProgress",
+        turnStartedAtMs: baseNowMs - 12_000,
+        items: [
+          { id: "u-ps-1", type: "userMessage", content: [{ type: "text", text: "并行执行" }] },
+          { id: "c-ps-1", type: "commandExecution", command: "cargo check", status: "inProgress" },
+          { id: "cmp-ps-1", type: "contextCompaction", source: "automatic", status: "completed", completed: true },
+        ],
+      },
+    ],
+    { nowMs: baseNowMs, threadRunning: true, backend: "codex" },
+  );
+  const preParallelAct = parallelTurn[1];
+  assert.equal(preParallelAct.activityOwnsLiveTail, false);
+  const preParallelHtml = renderToStaticMarkup(rowMod.renderSpecialRoleRow({ ...baseRowProps, item: preParallelAct }));
+  assertMatches(preParallelHtml, /<details[^>]*data-running="true"[^>]*class="command-group /, "前置段内真实运行中的并行命令不得被误熄灭");
+  assertMatches(preParallelHtml, /正在运行命令/);
+
+  // 3) 单段运行中且末项为已完成命令（无分隔事件）：仍持有 liveTail 并保持 running（供 640ms 空窗兜底「正在思考」）
+  const singleTailTurn = viewProjectors.projectTurnsToTranscript(
+    [
+      {
+        id: "t-single-tail",
+        status: "inProgress",
+        turnStartedAtMs: baseNowMs - 5_000,
+        items: [
+          { id: "u-st-1", type: "userMessage", content: [{ type: "text", text: "单段执行" }] },
+          { id: "c-st-1", type: "commandExecution", command: "echo ok", status: "completed", exitCode: 0 },
+        ],
+      },
+    ],
+    { nowMs: baseNowMs, threadRunning: true, backend: "codex" },
+  );
+  const singleAct = singleTailTurn[1];
+  assert.equal(singleAct.activityOwnsLiveTail, true);
+  const singleHtml = renderToStaticMarkup(rowMod.renderSpecialRoleRow({ ...baseRowProps, isLastItem: true, item: singleAct }));
+  assertMatches(singleHtml, /<details[^>]*data-running="true"[^>]*class="command-group /);
+
+  // 4) 同轮前置段后紧跟已完成的压缩行且审批等待抑制空占位（suppressWorkingPlaceholder）：前置段仍不得持有 liveTail
+  const suppressedTailTurn = viewProjectors.projectTurnsToTranscript(
+    [
+      {
+        id: "t-suppressed-tail",
+        status: "inProgress",
+        turnStartedAtMs: baseNowMs - 8_000,
+        items: [
+          { id: "u-su-1", type: "userMessage", content: [{ type: "text", text: "待确认" }] },
+          { id: "c-su-1", type: "commandExecution", command: "echo ok", status: "completed", exitCode: 0 },
+          { id: "cmp-su-1", type: "contextCompaction", source: "automatic", status: "completed", completed: true },
+        ],
+      },
+    ],
+    { nowMs: baseNowMs, threadRunning: true, backend: "codex", pendingRequests: [{ id: "req-1", kind: "approval" }] },
+  );
+  const suppressedPreAct = suppressedTailTurn.find(it => it.role === "activity");
+  assert.equal(suppressedPreAct?.activityOwnsLiveTail, false, "后有压缩分隔行且未补空占位时，前置段同样不得持有 liveTail");
+});
+
 /* ==================== 12. LPK-projector-dock-01：LP-0105 / LP-0240 / LP-0640 / LP-0116 ==================== */
 
 function makeComposerRuntimeFixture({ capabilities = {}, onCallJson = null } = {}) {
