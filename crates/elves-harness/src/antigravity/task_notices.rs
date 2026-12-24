@@ -7,6 +7,8 @@ use serde_json::{Value, json};
 
 const LAUNCH: &str = "Tool is running as a background task with task id: ";
 const ENVELOPE: &str = "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.";
+const HOOK_CHANGED_PREFIX: &str =
+    "A pre-tool hook changed the arguments of this tool call before it ran.";
 
 #[derive(Default)]
 enum Previous {
@@ -32,23 +34,25 @@ pub(super) enum Launch {
     },
 }
 
-/// 识别 `run_command` 参数中的显式守护进程意图（对齐 Claude `run_in_background: true`）。
+/// 识别 `run_command` 参数中的显式守护进程意图（严格对齐 Claude `run_in_background: true`，作为 UI 后台任务的唯一准入条件）。
 pub(super) fn is_daemon_command_args(args: &Value) -> bool {
     args["IsDaemon"].as_bool() == Some(true)
         || args["isDaemon"].as_bool() == Some(true)
         || args["is_daemon"].as_bool() == Some(true)
 }
 
-/// 判定模型在 `PLANNER_RESPONSE(MODEL, DONE)` 步骤是否已停止调用工具并输出非空回复交回控制权：
-/// 用户要求（2026-12-23）：AGY `WaitMsBeforeAsync` 上限仅 10s，普通慢命令在同轮跟进等待（调用 `manage_task`/其他工具或空文本静默等待）期间
-/// 不得误判为后台任务；仅当显式声明 `IsDaemon: true`，或模型已输出无 `tool_calls` 的可见回复交回控制权而命令仍未结算时，才晋升为后台任务。
-/// 与 `Previous::Answered` 同源；紧凑转录中 `content` 因过长被截断（`content_truncated == true`）同样证明回复非空。
-pub(super) fn is_planner_yield_without_tools(
-    calls: &[Value],
-    content: &str,
-    content_truncated: bool,
-) -> bool {
-    calls.is_empty() && (content_truncated || !content.trim().is_empty())
+/// 剥离 `PreToolUse` 钩子改写工具参数后 `agy` 在工具输出头部注入的一条或多条提示横幅及其后紧跟的空行。
+pub(super) fn skip_hook_change_notices<'a>(
+    mut first: &'a str,
+    lines: &mut std::str::Lines<'a>,
+) -> Option<&'a str> {
+    while first.starts_with(HOOK_CHANGED_PREFIX) {
+        first = lines.next()?;
+        if first.is_empty() {
+            first = lines.next()?;
+        }
+    }
+    Some(first)
 }
 
 impl Launch {
@@ -150,35 +154,34 @@ pub(super) fn resolve_batch_launch<T>(
     ))
 }
 
-fn is_native_duration(text: &str) -> bool {
-    let mut rest = text;
-    for unit in ['h', 'm'] {
-        if let Some((n, tail)) = rest.split_once(unit) {
-            // 避免把 `450ms` 误拆成分钟单位 `m`。
-            if unit == 'm' && tail.starts_with('s') {
-                continue;
-            }
-            if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
-                return false;
-            }
-            rest = tail;
-        }
-    }
-    if let Some(ms) = rest.strip_suffix("ms") {
-        return !ms.is_empty() && ms.bytes().all(|b| b.is_ascii_digit());
-    }
-    let Some(secs) = rest.strip_suffix('s') else {
-        return false;
-    };
-    match secs.split_once('.') {
+fn is_decimal_number(s: &str) -> bool {
+    match s.split_once('.') {
         Some((int, frac)) => {
             !int.is_empty()
                 && !frac.is_empty()
                 && int.bytes().all(|b| b.is_ascii_digit())
                 && frac.bytes().all(|b| b.is_ascii_digit())
         }
-        None => !secs.is_empty() && secs.bytes().all(|b| b.is_ascii_digit()),
+        None => !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()),
     }
+}
+
+fn is_native_duration(text: &str) -> bool {
+    for sub_unit in ["ms", "us", "µs", "μs", "ns"] {
+        if let Some(num) = text.strip_suffix(sub_unit) {
+            return is_decimal_number(num);
+        }
+    }
+    let mut rest = text;
+    for unit in ['h', 'm'] {
+        if let Some((n, tail)) = rest.split_once(unit) {
+            if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            rest = tail;
+        }
+    }
+    rest.strip_suffix('s').is_some_and(is_decimal_number)
 }
 
 fn timer_seconds(text: &str) -> Option<u64> {
@@ -197,6 +200,7 @@ fn timer_seconds(text: &str) -> Option<u64> {
 }
 
 struct CommandBatch {
+    start_step: u64,
     step: u64,
     single_step: Option<u64>,
     calls: Vec<(String, Launch)>,
@@ -214,7 +218,7 @@ pub(super) struct TaskNotices {
 
 pub(super) fn parse_launch_id_and_created_at(content: &str) -> Option<(&str, Option<u64>)> {
     let mut lines = content.lines();
-    let first = lines.next()?;
+    let first = skip_hook_change_notices(lines.next()?, &mut lines)?;
     if let Some(id) = first.strip_prefix(LAUNCH) {
         return Some((id, None));
     }
@@ -333,8 +337,15 @@ pub(super) fn has_pending_wait(turn: &Value, session: &str, now: u64) -> bool {
 fn result<'a>(
     content: &'a str,
     session: &str,
+    allow_truncated: bool,
 ) -> Option<(u64, &'static str, Option<i64>, &'a str)> {
-    let mut lines = content.lines();
+    let trimmed = content.trim_end_matches(['\r', '\n']);
+    let inner = match trimmed.strip_suffix("</SYSTEM_MESSAGE>") {
+        Some(s) => s.trim_end_matches(['\r', '\n']),
+        None if allow_truncated => trimmed,
+        None => return None,
+    };
+    let mut lines = inner.lines();
     if lines.next()? != ENVELOPE || lines.next()? != "" || lines.next()? != "<SYSTEM_MESSAGE>" {
         return None;
     }
@@ -356,18 +367,19 @@ fn result<'a>(
         .ok()?;
     let disposition = message.strip_prefix(sender)?;
     let mut first = lines.next()?;
-    if lines.next_back()? != "</SYSTEM_MESSAGE>" {
-        return None;
-    }
     match disposition {
-        "\" was canceled with result:" => Some((step, "stopped", None, first)),
+        "\" was canceled with result:" => {
+            first = skip_hook_change_notices(first, &mut lines)?;
+            Some((step, "stopped", None, first))
+        }
         "\" finished with result:" => {
-            // 只认原生结果开头（含官方截断预览头与可选 Duration 行），不扫描 stdout 或打开日志 URL 来猜退出码。
+            // 只认原生结果开头（兼容 PreToolUse 参数改写横幅、官方超长截断预览头与可选 Duration 行任意叠加），不扫描 stdout 来猜退出码。
+            first = skip_hook_change_notices(first, &mut lines)?;
             if first.starts_with("The tool's output was truncated due to being too long. You can find the full output in a file at file:///") {
                 if lines.next()? != "" || lines.next()? != "Here is a preview with the middle of the output truncated:" {
                     return None;
                 }
-                first = lines.next()?;
+                first = skip_hook_change_notices(lines.next()?, &mut lines)?;
             }
             // agy 2026-12-04 起在退出码前输出 `Duration: <耗时>` 行（常规与截断回执均有）；无该行的旧转录仍保持兼容。
             if let Some(duration) = first.strip_prefix("Duration: ") {
@@ -392,8 +404,12 @@ fn result<'a>(
     }
 }
 
-pub(super) fn parse_task_result_step(content: &str, session: &str) -> Option<u64> {
-    result(content, session).map(|(step, _, _, _)| step)
+pub(super) fn parse_task_result_step(
+    content: &str,
+    session: &str,
+    allow_truncated: bool,
+) -> Option<u64> {
+    result(content, session, allow_truncated).map(|(step, _, _, _)| step)
 }
 
 impl TaskNotices {
@@ -418,8 +434,8 @@ impl TaskNotices {
         }
     }
 
-    /// 仅导出已确认为真实后台工作（显式 `IsDaemon: true`、`schedule` 定时器，或模型在任务未结算期间输出无工具回复交回控制权）的任务记录；
-    /// 在同一前台工具执行链内超过 `WaitMsBeforeAsync`（0.5s～10s）后同步等完即退出的普通慢命令不混入历史后台任务列表。
+    /// 仅导出显式声明 `IsDaemon: true` 的真实后台 Shell 任务记录（严格对齐 `live_tasks.rs` 与 Claude `run_in_background: true`）；
+    /// `IsDaemon: false` 慢命令（即便模型中途输出“正在等待…”进度提示）与 `schedule` 定时器仅维持 `_agyNativeWaits` 保活，不混入后台任务列表。
     pub(super) fn into_promoted_tasks(self) -> Vec<Value> {
         self.tasks
             .into_iter()
@@ -454,7 +470,11 @@ impl TaskNotices {
             .as_array()
             .is_some_and(|f| f.iter().any(|v| v == "tool_calls"));
         if tool_calls_truncated
-            || (content_truncated && !matches!(kind, Some("GENERIC" | "PLANNER_RESPONSE")))
+            || (content_truncated
+                && !matches!(
+                    kind,
+                    Some("GENERIC" | "PLANNER_RESPONSE" | "SYSTEM_MESSAGE")
+                ))
         {
             return;
         }
@@ -466,7 +486,10 @@ impl TaskNotices {
             self.observe_planner_response(step, row, content, content_truncated, previous, turns);
         } else if kind == Some("GENERIC")
             && row["source"] == "MODEL"
-            && matches!(row["status"].as_str(), Some("RUNNING" | "DONE"))
+            && matches!(
+                row["status"].as_str(),
+                Some("RUNNING" | "DONE" | "ERROR" | "CANCELED" | "CANCELLED" | "INTERRUPTED")
+            )
         {
             self.observe_generic_launch(
                 session,
@@ -481,7 +504,16 @@ impl TaskNotices {
             && row["source"] == "SYSTEM"
             && row["status"] == "DONE"
         {
-            self.observe_system_message(session, step, content, previous, batch, turns, children);
+            self.observe_system_message(
+                session,
+                step,
+                content,
+                content_truncated,
+                previous,
+                batch,
+                turns,
+                children,
+            );
         }
     }
 
@@ -512,15 +544,10 @@ impl TaskNotices {
         {
             items.push(notice);
         }
-        let yielded_reply = is_planner_yield_without_tools(calls, content, content_truncated);
-        if yielded_reply {
-            for &(record_idx, _) in self.open.values() {
-                if let Some(promoted) = self.task_promoted.get_mut(record_idx) {
-                    *promoted = true;
-                }
-            }
-        }
+        let has_visible_reply =
+            calls.is_empty() && (content_truncated || !content.trim().is_empty());
         self.batch = Some(CommandBatch {
+            start_step: step.saturating_add(1),
             step,
             single_step: (calls.len() == 1).then(|| step.checked_add(1)).flatten(),
             calls: calls
@@ -534,11 +561,55 @@ impl TaskNotices {
                 })
                 .collect(),
         });
-        self.previous = if yielded_reply {
+        self.previous = if has_visible_reply {
             Previous::Answered(step)
         } else {
             Previous::Other
         };
+    }
+
+    fn settle_open_by_generic_terminal(
+        &mut self,
+        step: u64,
+        status_raw: &str,
+        row: &Value,
+        turns: &mut [Value],
+    ) {
+        let Some((record, owner)) = self.open.remove(&step) else {
+            return;
+        };
+        let (bg_status, item_status) = match status_raw {
+            "DONE" => ("completed", "completed"),
+            "ERROR" => ("failed", "failed"),
+            _ => ("stopped", "interrupted"),
+        };
+        let is_promoted = self.task_promoted.get(record).copied().unwrap_or(false);
+        let record_val = &mut self.tasks[record];
+        let is_timer = record_val["backgroundKind"] == "timer";
+        record_val["backgroundStatus"] = json!(bg_status);
+        record_val["status"] = json!(item_status);
+        if bg_status == "stopped" {
+            record_val["backgroundDisposition"] = json!("cancelled");
+        }
+        if let Some(ts) = elves_core::rfc3339_field_ms(row, "created_at") {
+            record_val["backgroundEndedAtMs"] = json!(ts);
+        }
+        if let Some((t, i)) = owner {
+            if !is_timer {
+                turns[t]["items"][i]["status"] = json!(item_status);
+            }
+            if is_promoted || is_timer {
+                for field in [
+                    "backgroundStatus",
+                    "backgroundEndedAtMs",
+                    "backgroundDisposition",
+                ] {
+                    if let Some(v) = record_val.get(field) {
+                        turns[t]["items"][i][field] = v.clone();
+                    }
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -552,13 +623,31 @@ impl TaskNotices {
         batch: Option<CommandBatch>,
         turns: &mut [Value],
     ) {
-        let Some(mut batch) = batch.filter(|batch| batch.step.checked_add(1) == Some(step)) else {
+        let status_raw = row["status"].as_str().unwrap_or("");
+        let Some(mut batch) = batch else {
+            if status_raw != "RUNNING" {
+                self.settle_open_by_generic_terminal(step, status_raw, row, turns);
+            }
             return;
         };
-        batch.step = step;
-        self.batch = Some(batch);
-        // 16 路并发批次中前序只读大输出工具在紧凑转录中可能标记 content 截断；推进 batch.step 后再跳过本行。
-        if content_truncated || row["status"] != "RUNNING" {
+        if step >= batch.start_step && step <= batch.step {
+            // 同一步或前序并发槽位从 RUNNING 演进到终态（或补发同槽位 RUNNING）：保持批次不断链并闭合可能已登记的句柄。
+            self.batch = Some(batch);
+            if status_raw != "RUNNING" {
+                self.settle_open_by_generic_terminal(step, status_raw, row, turns);
+                return;
+            }
+            if content_truncated {
+                return;
+            }
+        } else if batch.step.checked_add(1) == Some(step) {
+            batch.step = step;
+            self.batch = Some(batch);
+            // 16 路并发批次中前序只读大输出工具在紧凑转录中可能标记 content 截断；推进 batch.step 后再跳过本行。
+            if content_truncated || status_raw != "RUNNING" {
+                return;
+            }
+        } else {
             return;
         }
         let id = format!("{session}/task-{step}");
@@ -582,9 +671,10 @@ impl TaskNotices {
         ) else {
             return;
         };
-        let (mut task, initial_promoted) = match &launch {
+        let (mut task, promoted_bg_task, attach_card_bg_fields) = match &launch {
             Launch::Command { command, is_daemon } => (
                 json!({"type":"commandExecution","command":command}),
+                *is_daemon,
                 *is_daemon,
             ),
             Launch::Timer {
@@ -595,6 +685,7 @@ impl TaskNotices {
                 json!({"type":"dynamicToolCall","tool":"schedule",
                     "source":"antigravity","backgroundKind":"timer","description":prompt,
                     "arguments":{"Prompt":prompt,"DurationSeconds":seconds,"TimerCondition":condition}}),
+                false,
                 true,
             ),
         };
@@ -621,7 +712,7 @@ impl TaskNotices {
                 })
                 .map(|i| (turns.len() - 1, i))
         });
-        if let Some((t, i)) = owner {
+        if attach_card_bg_fields && let Some((t, i)) = owner {
             for field in [
                 "backgroundTaskId",
                 "backgroundStatus",
@@ -634,10 +725,10 @@ impl TaskNotices {
                 }
             }
         }
-        // 任务身份独立于聊天条目；同文并行调用无法唯一归属时仍可保留原生任务，不改写正文。
+        // 任务身份独立于聊天条目；非守护慢命令与同文并行调用均在 tasks/open 中追踪以保障 _agyNativeWaits 结算与输出回填，绝不污染非守护卡片的后台状态字段。
         self.open.insert(step, (self.tasks.len(), owner));
         self.task_turns.push(turns.len().checked_sub(1));
-        self.task_promoted.push(initial_promoted);
+        self.task_promoted.push(promoted_bg_task);
         self.tasks.push(task);
     }
 
@@ -647,34 +738,39 @@ impl TaskNotices {
         session: &str,
         step: u64,
         content: &str,
+        content_truncated: bool,
         previous: Previous,
         batch: Option<CommandBatch>,
         turns: &mut [Value],
         children: &super::subagents::SubagentObserver,
     ) {
         let Some((at, sender, body)) =
-            super::subagents::parse_system_message_envelope(content, false)
+            super::subagents::parse_system_message_envelope(content, content_truncated)
         else {
             return;
         };
         if native_stopped_all(&sender, &body) {
             // 仅原生 SYSTEM 的明确“全部停止”解除已有保护；普通用户输入、父轮结束或长时间安静均不能结算任务。
             for (_, (index, owner)) in self.open.drain() {
+                let is_promoted = self.task_promoted.get(index).copied().unwrap_or(false);
                 let record = &mut self.tasks[index];
+                let is_timer = record["backgroundKind"] == "timer";
                 record["backgroundStatus"] = json!("stopped");
                 record["status"] = json!("interrupted");
                 record["backgroundEndedAtMs"] = json!(at);
                 record["backgroundSummary"] = json!(body);
                 if let Some((t, i)) = owner {
-                    if record["backgroundKind"] != "timer" {
+                    if !is_timer {
                         turns[t]["items"][i]["status"] = json!("interrupted");
                     }
-                    for field in [
-                        "backgroundStatus",
-                        "backgroundEndedAtMs",
-                        "backgroundSummary",
-                    ] {
-                        turns[t]["items"][i][field] = record[field].clone();
+                    if is_promoted || is_timer {
+                        for field in [
+                            "backgroundStatus",
+                            "backgroundEndedAtMs",
+                            "backgroundSummary",
+                        ] {
+                            turns[t]["items"][i][field] = record[field].clone();
+                        }
                     }
                 }
             }
@@ -711,18 +807,22 @@ impl TaskNotices {
         let Some(&(record, owner)) = self.open.get(&task) else {
             return;
         };
+        let is_promoted = self.task_promoted.get(record).copied().unwrap_or(false);
         let is_timer = self.tasks[record]["backgroundKind"] == "timer";
         // 原生计时器直接把约定的 Prompt 作为消息投递；仍在运行的提醒与子代理回信不是命令成功。
-        let timer_fired = is_timer
+        let timer_fired = !content_truncated
+            && is_timer
             && high
             && self.tasks[record]["arguments"]["Prompt"].as_str() == Some(body.as_str());
         let outcome = if timer_fired {
             Some((task, "completed", None, body.as_str()))
         } else {
-            result(content, session).filter(|(_, status, _, _)| !is_timer || *status == "stopped")
+            result(content, session, content_truncated)
+                .filter(|(_, status, _, _)| !is_timer || *status == "stopped")
         };
         let Some((_, status, code, summary)) = outcome else {
-            if !is_timer
+            if is_promoted
+                && !is_timer
                 && high
                 && after_yield
                 && owner.is_some()
@@ -752,11 +852,13 @@ impl TaskNotices {
             command["backgroundDisposition"] = json!("cancelled");
         }
         command["backgroundSummary"] = json!(summary);
-        // 原生输出留在原工具，并保留内部空白与换行。只去掉信封的最后一个换行，不展开截断日志的路径。
+        // 原生输出留在原工具，并保留内部空白与换行。仅对未截断完整信封提取正文输出，避免紧凑日志残片覆盖完整输出。
         if !is_timer
+            && !content_truncated
             && let Some(body) = content
                 .strip_suffix("</SYSTEM_MESSAGE>")
                 .or_else(|| content.strip_suffix("</SYSTEM_MESSAGE>\n"))
+                .or_else(|| content.strip_suffix("</SYSTEM_MESSAGE>\r\n"))
             && let Some(body) = body
                 .strip_suffix("\r\n")
                 .or_else(|| body.strip_suffix('\n'))
@@ -773,15 +875,20 @@ impl TaskNotices {
             status
         });
         if let Some((t, i)) = owner {
-            for field in [
-                "backgroundStatus",
-                "backgroundEndedAtMs",
-                "backgroundDisposition",
-                "backgroundSummary",
-                "aggregatedOutput",
-                "exitCode",
-                "status",
-            ] {
+            let fields: &[&str] = if is_promoted || is_timer {
+                &[
+                    "backgroundStatus",
+                    "backgroundEndedAtMs",
+                    "backgroundDisposition",
+                    "backgroundSummary",
+                    "aggregatedOutput",
+                    "exitCode",
+                    "status",
+                ]
+            } else {
+                &["aggregatedOutput", "exitCode", "status"]
+            };
+            for &field in fields {
                 if is_timer && matches!(field, "status" | "exitCode") {
                     continue;
                 }
@@ -790,9 +897,8 @@ impl TaskNotices {
                 }
             }
         }
-        // 已答完且无待执行工具 → 本任务原生成功唤醒消息 → 新模型输出，三步连续才解释这次续跑。
-        // 中间夹入用户输入、其他任务或重试时不做归因；同一任务的重复结束回执已从 open 移除。
-        if status == "completed" && owner.is_some() && after_yield {
+        // 已答完且无待执行工具 → 真实后台任务/原生计时器成功唤醒消息 → 新模型输出，三步连续才解释这次续跑。
+        if (is_promoted || timer_fired) && status == "completed" && owner.is_some() && after_yield {
             self.previous = if timer_fired {
                 wake("timer", "triggered", summary)
             } else {

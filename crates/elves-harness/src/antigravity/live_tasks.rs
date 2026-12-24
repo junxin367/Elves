@@ -1,12 +1,11 @@
 //! Antigravity 运行中后台 Shell 命令双证据实时识别与 `task-<step>.log` 安全有界尾读（OPT-036 方案 A，2026-12-23 收紧边界）。
 //!
-//! 识别与安全边界（严格对齐 Claude `local_bash` 显式后台语义）：
+//! 识别与安全边界（严格对齐 Claude `local_bash` `run_in_background: true` 显式后台语义）：
 //! 1. 严格排除普通同步执行窗口（`WaitMsBeforeAsync` 内无后台任务回执）、`schedule` 定时器、`invoke_subagent`，
-//!    以及仅因耗时跨过 `WaitMsBeforeAsync`（0.5s～10s）但模型仍在同轮前台跟进等待（继续调用 `manage_task`/其他工具或空文本静默等待）的普通慢命令；
-//! 2. 真实后台晋升 + 双证据交叉核验：
-//!    - 原生后台身份与真实后台晋升证据：本地 `transcript[_full].jsonl` 已落盘 `run_command` 的 `GENERIC(RUNNING)` 启动回执
-//!      `Tool is running as a background task with task id: <native_id>/task-<step>`，未落盘对应终态 `<SYSTEM_MESSAGE>` 或全局停止通知，
-//!      且满足**显式守护意图（`IsDaemon: true`）**或**模型在任务未结算期间已输出无 `tool_calls` 的非空回复交回控制权**；
+//!    以及所有 `IsDaemon != true` 的普通慢命令（即使耗时跨过 `WaitMsBeforeAsync` 或模型在同一轮中途输出无工具进度提示文本）；
+//! 2. 显式守护意图 + 双证据交叉核验：
+//!    - 原生后台身份与显式守护证据：本地 `transcript[_full].jsonl` 已落盘 `IsDaemon: true` 的 `run_command` `GENERIC(RUNNING)` 启动回执
+//!      `Tool is running as a background task with task id: <native_id>/task-<step>`，且未落盘对应终态 `<SYSTEM_MESSAGE>`、同步骤终态 `GENERIC` 或全局停止通知；
 //!    - 实时连接存活与时序归属证据：会话挂载存活 `ActiveRuntime`（`active_turn_id` 非空），按当前活跃轮次全部 `commandExecution`
 //!      时间序先核销已进入终态的同名旧调用，确认该后台命令对应的 ACP 条目仍处于 `status == "inProgress"`（杜绝同名重跑假阳性）；
 //! 3. 毫秒级清零：进程退出触发 `tool_call_update(completed/failed)`、轮次收尾或连接断开即刻归零为 `[]`，不持久化运行态缓存；
@@ -37,11 +36,11 @@ pub(super) struct OpenShellLaunch {
     pub command: String,
     pub original_command: String,
     pub started_at_ms: Option<u64>,
-    pub promoted: bool,
 }
 
 #[derive(Clone, Debug)]
 struct PendingBatch {
+    start_step: u64,
     step: u64,
     single_step: Option<u64>,
     calls: Vec<task_notices::Launch>,
@@ -107,7 +106,11 @@ impl LiveShellScanner {
             .as_array()
             .is_some_and(|fields| fields.iter().any(|v| v == "tool_calls"));
         if tool_calls_truncated
-            || (content_truncated && !matches!(kind, Some("GENERIC" | "PLANNER_RESPONSE")))
+            || (content_truncated
+                && !matches!(
+                    kind,
+                    Some("GENERIC" | "PLANNER_RESPONSE" | "SYSTEM_MESSAGE")
+                ))
         {
             return;
         }
@@ -122,13 +125,8 @@ impl LiveShellScanner {
                 .as_array()
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            // 模型在仍有未结算后台句柄时输出无 tool_calls 的非空回复交回控制权，将该句柄晋升为真实后台任务。
-            if task_notices::is_planner_yield_without_tools(calls, content, content_truncated) {
-                for shell in self.open_shells.values_mut() {
-                    shell.promoted = true;
-                }
-            }
             self.batch = Some(PendingBatch {
+                start_step: step.saturating_add(1),
                 step,
                 single_step: (calls.len() == 1).then(|| step.checked_add(1)).flatten(),
                 calls: calls
@@ -138,32 +136,54 @@ impl LiveShellScanner {
             });
         } else if kind == Some("GENERIC")
             && row["source"] == "MODEL"
-            && matches!(row["status"].as_str(), Some("RUNNING" | "DONE"))
+            && matches!(
+                row["status"].as_str(),
+                Some("RUNNING" | "DONE" | "ERROR" | "CANCELED" | "CANCELLED" | "INTERRUPTED")
+            )
         {
-            let Some(mut batch) = prev_batch.filter(|b| b.step.checked_add(1) == Some(step)) else {
+            let status_raw = row["status"].as_str().unwrap_or("");
+            let Some(mut batch) = prev_batch else {
+                if status_raw != "RUNNING" {
+                    self.open_shells.remove(&step);
+                }
                 return;
             };
-            batch.step = step;
-            let single_step = batch.single_step;
-            // 兼容 agy 1.6.2 同轮 16 路并发工具：前序大输出只读工具若在紧凑转录中截断 content，须保持 batch 不断链。
-            if content_truncated || row["status"] != "RUNNING" {
+            if step >= batch.start_step && step <= batch.step {
                 self.batch = Some(batch);
+                if status_raw != "RUNNING" {
+                    self.open_shells.remove(&step);
+                    return;
+                }
+                if content_truncated {
+                    return;
+                }
+            } else if batch.step.checked_add(1) == Some(step) {
+                batch.step = step;
+                // 兼容 agy 1.6.2 同轮 16 路并发工具：前序大输出只读工具若在紧凑转录中截断 content，须保持 batch 不断链。
+                if content_truncated || status_raw != "RUNNING" {
+                    self.batch = Some(batch);
+                    return;
+                }
+                self.batch = Some(batch);
+            } else {
                 return;
             }
+            let Some(batch_ref) = self.batch.as_ref() else {
+                return;
+            };
+            let single_step = batch_ref.single_step;
             let expected_id = format!("{}/task-{step}", self.native_id);
             let Some((launched_id, launch_created_ms)) =
                 task_notices::parse_launch_id_and_created_at(content)
             else {
-                self.batch = Some(batch);
                 return;
             };
             if launched_id != expected_id || self.open_shells.contains_key(&step) {
-                self.batch = Some(batch);
                 return;
             }
             let description = task_notices::extract_launch_description(content);
             let chosen_command = task_notices::resolve_batch_launch(
-                &batch.calls,
+                &batch_ref.calls,
                 description,
                 single_step == Some(step),
                 // 实时路径下游必经 cross_verify_running_shells 与内存 ACP commandExecution 二次核验，可安全兼容 PreToolUse 唯一命令改写。
@@ -173,10 +193,10 @@ impl LiveShellScanner {
             .and_then(|(owner_idx, launch)| match launch {
                 task_notices::Launch::Command {
                     command: effective_cmd,
-                    is_daemon,
+                    is_daemon: true,
                 } => {
                     let orig_cmd = owner_idx
-                        .and_then(|idx| batch.calls.get(idx))
+                        .and_then(|idx| batch_ref.calls.get(idx))
                         .and_then(|item| match item {
                             task_notices::Launch::Command { command: orig, .. } => {
                                 Some(orig.clone())
@@ -184,13 +204,12 @@ impl LiveShellScanner {
                             task_notices::Launch::Timer { .. } => None,
                         })
                         .unwrap_or_else(|| effective_cmd.clone());
-                    Some((effective_cmd, orig_cmd, is_daemon))
+                    Some((effective_cmd, orig_cmd))
                 }
-                task_notices::Launch::Timer { .. } => None,
+                _ => None,
             });
-            self.batch = Some(batch);
-            // 仅收录 run_command Shell 命令，显式排除 schedule 定时器等非同类机制；非守护命令初始保持 promoted=false。
-            let Some((command, original_command, is_daemon)) = chosen_command else {
+            // 严格仅收录显式声明 `IsDaemon: true` 的守护 Shell 命令，彻底杜绝非守护慢命令与 schedule 定时器误亮实时后台任务胶囊。
+            let Some((command, original_command)) = chosen_command else {
                 return;
             };
             let started_at_ms =
@@ -203,14 +222,14 @@ impl LiveShellScanner {
                     command,
                     original_command,
                     started_at_ms,
-                    promoted: is_daemon,
                 },
             );
         } else if kind == Some("SYSTEM_MESSAGE")
             && row["source"] == "SYSTEM"
             && row["status"] == "DONE"
         {
-            let Some((_, sender, body)) = subagents::parse_system_message_envelope(content, false)
+            let Some((_, sender, body)) =
+                subagents::parse_system_message_envelope(content, content_truncated)
             else {
                 return;
             };
@@ -219,7 +238,7 @@ impl LiveShellScanner {
                 return;
             }
             if let Some(settled_step) =
-                task_notices::parse_task_result_step(content, &self.native_id)
+                task_notices::parse_task_result_step(content, &self.native_id, content_truncated)
             {
                 self.open_shells.remove(&settled_step);
                 // 并发工具批次执行期间若夹入前序后台任务的结算回执，同步推进 batch.step 保持后续工具不断链。
@@ -363,7 +382,7 @@ fn match_shells_pass(
     predicate: impl Fn(&OpenShellLaunch, &TurnCommandSnapshot) -> bool,
 ) {
     for (step, shell) in open_shells {
-        if !shell.promoted || matched_by_step.contains_key(step) {
+        if matched_by_step.contains_key(step) {
             continue;
         }
         if let Some(pos) = turn_commands
@@ -391,7 +410,7 @@ fn cross_verify_running_shells(
     open_shells: &BTreeMap<u64, OpenShellLaunch>,
     turn_commands: &[TurnCommandSnapshot],
 ) -> Vec<OpenShellLaunch> {
-    if !open_shells.values().any(|s| s.promoted) || !turn_commands.iter().any(|c| c.in_progress) {
+    if open_shells.is_empty() || !turn_commands.iter().any(|c| c.in_progress) {
         return Vec::new();
     }
     let mut used = vec![false; turn_commands.len()];
@@ -805,9 +824,7 @@ impl Antigravity {
             .filter(|c| c.in_progress)
             .count();
         let verified = cross_verify_running_shells(&scanner.open_shells, &latest_turn_commands);
-        let needs_flush_recheck = in_progress_count > 0
-            && (scanner.open_shells.values().any(|s| !s.promoted)
-                || verified.len() < in_progress_count);
+        let needs_flush_recheck = in_progress_count > 0 && verified.len() < in_progress_count;
         let changed = {
             let mut trackers = self
                 .live_task_trackers
@@ -908,11 +925,12 @@ mod tests {
     }
 
     #[test]
-    fn live_scanner_excludes_timers_foreground_unyielded_slow_commands_and_clears_on_exit() {
+    fn live_scanner_excludes_timers_and_all_non_daemon_slow_commands_even_after_mid_turn_progress_reply()
+     {
         let mut scanner = LiveShellScanner::default();
         scanner.reset("sess-1", PathBuf::from("/tmp/transcript_full.jsonl"));
 
-        // 1. 普通前台快命令（DONE）、schedule 定时器（RUNNING）及尚未交回回复的非守护慢命令均不得点亮实时后台列表。
+        // 1. 普通前台快命令（DONE）、schedule 定时器（RUNNING）及非守护慢命令（含中途无工具进度播报，如 4fa9fa00 实机场景）一律不得点亮实时后台列表。
         scanner.observe_row(&json!({
             "type": "USER_INPUT",
             "step_index": 0,
@@ -945,9 +963,6 @@ mod tests {
             "step_index": 3,
             "content": "Tool is running as a background task with task id: sess-1/task-3\nTask Description: Timer: 1m, Prompt: check later\nTask logs are available at: file:///tmp/task-3.log"
         }));
-        assert!(scanner.open_shells.is_empty());
-
-        // 2. 非守护 run_command 超出 WaitMsBeforeAsync 产生 task-4，但在模型继续调 manage_task 或空文本等待期间保持 promoted=false。
         scanner.observe_row(&json!({
             "type": "GENERIC",
             "source": "MODEL",
@@ -955,72 +970,27 @@ mod tests {
             "step_index": 4,
             "content": "Created At: 2026-12-21T10:00:10Z\nTool is running as a background task with task id: sess-1/task-4\nTask Description: git diff src/app.rs\nTask logs are available at: file:///tmp/task-4.log"
         }));
-        assert_eq!(scanner.open_shells.len(), 1);
-        assert!(!scanner.open_shells[&4].promoted);
-        let in_prog = vec![in_prog_cmd("git diff src/app.rs", None)];
-        assert!(
-            cross_verify_running_shells(&scanner.open_shells, &in_prog).is_empty(),
-            "模型仍在同轮前台执行/等待期间，超过 10s 的普通非守护命令不得误报为后台任务"
-        );
+        assert!(scanner.open_shells.is_empty());
 
+        let in_prog = vec![in_prog_cmd("git diff src/app.rs", None)];
         scanner.observe_row(&json!({
             "type": "PLANNER_RESPONSE",
             "source": "MODEL",
             "status": "DONE",
             "model": "gemini",
             "step_index": 5,
-            "content": "先检查任务状态",
-            "tool_calls": [
-                { "name": "manage_task", "args": { "Action": "status", "TaskId": "sess-1/task-4" } }
-            ]
-        }));
-        scanner.observe_row(&json!({
-            "type": "GENERIC",
-            "source": "MODEL",
-            "status": "DONE",
-            "step_index": 6,
-            "content": "RUNNING"
+            "content": "正在等待 git diff 完成以输出最终汇报。"
         }));
         assert!(
-            cross_verify_running_shells(&scanner.open_shells, &in_prog).is_empty(),
-            "继续调用 manage_task 轮询期间仍属前台执行链，不得晋升为后台任务"
+            scanner.open_shells.is_empty()
+                && cross_verify_running_shells(&scanner.open_shells, &in_prog).is_empty(),
+            "模型在等待非守护命令期间输出无 tool_calls 进度提示时，绝不能误晋升为后台任务"
         );
-
-        // 3. 模型输出无 tool_calls 的非空回复交回控制权而 task-4 仍未退出（含 OPT-036 分页器挂起场景），立即晋升点亮。
-        scanner.observe_row(&json!({
-            "type": "PLANNER_RESPONSE",
-            "source": "MODEL",
-            "status": "DONE",
-            "model": "gemini",
-            "step_index": 7,
-            "content": "审阅完成，后台命令仍在运行。"
-        }));
-        let shell = scanner.open_shells.get(&4).unwrap();
-        assert!(shell.promoted);
-        let verified = cross_verify_running_shells(&scanner.open_shells, &in_prog);
-        assert_eq!(verified.len(), 1);
-        let item = build_live_shell_item(&verified[0], shell.started_at_ms.unwrap() + 5_000);
-        assert_eq!(item["kind"], "shell");
-        assert_eq!(item["status"], "running");
-        assert_eq!(item["canStop"], false);
-        assert_eq!(item["elapsedMs"], 5_000);
-
-        let after_acp_done = cross_verify_running_shells(&scanner.open_shells, &[]);
-        assert!(after_acp_done.is_empty());
-
-        // 4. SYSTEM_MESSAGE 终态回执（含 agy 2026-12-04+ 的 Duration 行）到达后移除对应 open_shells。
-        scanner.observe_row(&json!({
-            "type": "SYSTEM_MESSAGE",
-            "source": "SYSTEM",
-            "status": "DONE",
-            "step_index": 8,
-            "content": "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-21T10:01:40Z sender=sess-1/task-4 priority=MESSAGE_PRIORITY_HIGH content=Task id \"sess-1/task-4\" finished with result:\nDuration: 1m30s\nCommand exited with code 0.\n</SYSTEM_MESSAGE>"
-        }));
-        assert!(scanner.open_shells.is_empty());
     }
 
     #[test]
-    fn live_scanner_promotes_daemon_immediately_and_blocks_same_command_rerun_false_positive() {
+    fn live_scanner_promotes_daemon_immediately_settles_with_hook_banner_or_truncation_and_blocks_rerun_false_positive()
+     {
         let mut scanner = LiveShellScanner::default();
         scanner.reset("sess-daemon", PathBuf::from("/tmp/transcript_full.jsonl"));
         scanner.observe_row(&json!({
@@ -1038,13 +1008,19 @@ mod tests {
             "source": "MODEL",
             "status": "RUNNING",
             "step_index": 2,
-            "content": "Created At: 2026-12-21T10:00:10Z\nTool is running as a background task with task id: sess-daemon/task-2\nTask Description: npm run dev\nTask logs are available at: file:///tmp/task-2.log"
+            "content": "A pre-tool hook changed the arguments of this tool call before it ran. Changed: NotificationTimeoutSeconds.\n\nCreated At: 2026-12-21T10:00:10Z\nTool is running as a background task with task id: sess-daemon/task-2\nTask Description: npm run dev\nTask logs are available at: file:///tmp/task-2.log"
         }));
         let bg_ms = scanner.open_shells[&2].started_at_ms.unwrap();
-        assert!(
-            scanner.open_shells[&2].promoted,
-            "IsDaemon: true 必须在启动回执落盘瞬间立即识别为后台任务"
+        let verified_initial = cross_verify_running_shells(
+            &scanner.open_shells,
+            &[in_prog_cmd("npm run dev", Some(bg_ms - 500))],
         );
+        assert_eq!(verified_initial.len(), 1);
+        let item = build_live_shell_item(&verified_initial[0], bg_ms + 5_000);
+        assert_eq!(item["kind"], "shell");
+        assert_eq!(item["status"], "running");
+        assert_eq!(item["canStop"], false);
+        assert_eq!(item["elapsedMs"], 5_000);
 
         // 场景 A：第一次 npm run dev 已在 ACP 退出（completed），SYSTEM_MESSAGE 尚未刷盘，模型立即重跑第二次 npm run dev（刚进 0~10s 同步窗）。
         let rerun_after_exit = vec![
@@ -1090,6 +1066,17 @@ mod tests {
             1,
             "前序早已结束的同名快命令不得误吞后续真正在运行的后台守护命令"
         );
+
+        // 场景 C：含 PreToolUse 横幅 + 超长截断预览头 + 紧凑转录 content_truncated 的 SYSTEM_MESSAGE 到达后即刻移除 open_shells。
+        scanner.observe_row(&json!({
+            "type": "SYSTEM_MESSAGE",
+            "source": "SYSTEM",
+            "status": "DONE",
+            "step_index": 3,
+            "truncated_fields": ["content"],
+            "content": "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-21T10:01:40Z sender=sess-daemon/task-2 priority=MESSAGE_PRIORITY_HIGH content=Task id \"sess-daemon/task-2\" finished with result:\nA pre-tool hook changed the arguments of this tool call before it ran. Changed: NotificationTimeoutSeconds.\n\nThe tool's output was truncated due to being too long. You can find the full output in a file at file:///tmp/output.txt.\n\nHere is a preview with the middle of the output truncated:\nDuration: 850µs\nCommand exited with code 0.\n\nCommand output:\nserver stopped..."
+        }));
+        assert!(scanner.open_shells.is_empty());
     }
 
     #[test]
@@ -1130,7 +1117,8 @@ mod tests {
     }
 
     #[test]
-    fn live_scanner_survives_16_way_parallel_truncated_siblings_and_pre_tool_use_command_rewrite() {
+    fn live_scanner_survives_16_way_parallel_truncated_siblings_interleaved_generic_and_pre_tool_use_rewrite()
+     {
         let mut scanner = LiveShellScanner::default();
         scanner.reset("sess-162", PathBuf::from("/tmp/transcript.jsonl"));
         scanner.observe_row(&json!({
@@ -1144,7 +1132,14 @@ mod tests {
                 { "name": "run_command", "args": { "CommandLine": "cargo test --workspace", "IsDaemon": true } }
             ]
         }));
-        // 前序并发只读工具在紧凑转录中发生 content 截断，不得打断同批后续后台命令识别。
+        // 前序并发只读工具在紧凑转录中发生 RUNNING -> DONE 演进与 content 截断，不得打断同批后续后台命令识别。
+        scanner.observe_row(&json!({
+            "type": "GENERIC",
+            "source": "MODEL",
+            "status": "RUNNING",
+            "step_index": 11,
+            "content": ""
+        }));
         scanner.observe_row(&json!({
             "type": "GENERIC",
             "source": "MODEL",
@@ -1165,7 +1160,6 @@ mod tests {
             .open_shells
             .get(&12)
             .expect("rewritten shell tracked");
-        assert!(shell.promoted);
         assert_eq!(shell.command, "RUST_BACKTRACE=1 cargo test --workspace");
         assert_eq!(shell.original_command, "cargo test --workspace");
 
@@ -1178,5 +1172,15 @@ mod tests {
             verified[0].command,
             "RUST_BACKTRACE=1 cargo test --workspace"
         );
+
+        // 同步骤 GENERIC(CANCELED) 直接终结时也须立即闭合 open_shells。
+        scanner.observe_row(&json!({
+            "type": "GENERIC",
+            "source": "MODEL",
+            "status": "CANCELED",
+            "step_index": 12,
+            "content": "canceled"
+        }));
+        assert!(scanner.open_shells.is_empty());
     }
 }

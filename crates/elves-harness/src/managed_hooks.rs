@@ -40,9 +40,9 @@ use crate::{ApiError, HarnessAuthorization, permissions};
 pub const UNINSTALL_MANAGED_HOOKS_ARG: &str = "--uninstall-managed-hooks";
 /// 受管钩子台账文件名（正式版位于 `~/.elves/managed-hooks.json`，Debug 版物理隔离于 `~/.elves-debug/`）。
 pub const MANAGED_HOOKS_LEDGER_FILE: &str = "managed-hooks.json";
-/// v2：本机实例（Windows / macOS）改由 Elves 派生 `agy acp` 时进程级注入 `AGY_CLI_BACKGROUND_TASK_IDLE_NUDGE_SECONDS=90`，
-/// 不再自动向全局 `~/.gemini/config/hooks.json` 写入钩子，并对 v1 历史自动注入条目执行一次性静默清理（保留设置页显式手动安装 v2）。
-pub const HOOK_ANTIGRAVITY_COMMAND_TIMEOUT_VERSION: u32 = 2;
+/// v3：全部 Antigravity 实例（Windows / macOS 本机与 WSL）统一改由 Elves 派生 `agy acp` 时进程级注入 `AGY_CLI_BACKGROUND_TASK_IDLE_NUDGE_SECONDS=90`，
+/// 默认不再自动向全局 `~/.gemini/config/hooks.json` 写入钩子，并对 v1/v2 历史自动注入条目执行一次性静默清理（保留设置页显式手动安装 v3）。
+pub const HOOK_ANTIGRAVITY_COMMAND_TIMEOUT_VERSION: u32 = 3;
 pub const ANTIGRAVITY_DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 90;
 /// 内置受管钩子允许的最大 `-` 连接符数量（用户要求：不允许超出 4 个 `-` 连接）。
 pub const MANAGED_HOOK_MAX_HYPHENS: usize = 4;
@@ -1121,17 +1121,15 @@ pub enum ReconcileHooksOutcome {
     CorruptHooksJson(String),
 }
 
-/// 本机实例（`antigravity:local`，含 Windows 与 macOS）不再自动注入全局 `hooks.json`
-/// （避免 Windows 外部启动 `agy.exe` 触发 `cmd /s /c` 弹窗、避免 macOS 无 Xcode CLT 环境触发 `/usr/bin/python3` 弹窗，且消除与 `AGY_CLI_BACKGROUND_TASK_IDLE_NUDGE_SECONDS=90` 的双重叠加）：
-/// - 若台账记录为 v2 且 `user_removed == false`（即用户在设置页显式手动点击安装），放行交由常规对账维护；
-/// - 否则若发现 v1 历史自动注入的受管条目，自动从 `hooks.json` 与 `.elves/hooks/antigravity/` 清理（100% 保留用户自有钩子）。
-fn reconcile_local_auto_clean(
+/// 全部 Antigravity 实例（Windows / macOS 本机与 WSL）统一不再默认自动注入全局 `hooks.json`
+/// （统一改由 Elves 托管派生的 `agy acp` 进程级注入 `AGY_CLI_BACKGROUND_TASK_IDLE_NUDGE_SECONDS=90`，
+/// 根除外部弹窗、每次 `run_command` 派生钩子子进程开销，以及 `PreToolUse` 参数改写横幅污染工具输出）：
+/// - 若台账记录为 v3+ 且 `user_removed == false`（即用户在「设置 → 扩展 → 钩子」显式手动点击安装），放行交由常规对账维护；
+/// - 否则若发现 v1/v2 历史自动注入的受管条目，自动从 `hooks.json` 与 `.elves/hooks/antigravity/` 清理（100% 保留用户自有钩子）。
+fn reconcile_auto_clean_legacy_hooks(
     state_dir: &Path,
     target: &AntigravityHookTarget<'_>,
 ) -> anyhow::Result<Option<ReconcileHooksOutcome>> {
-    if !target.is_local {
-        return Ok(None);
-    }
     let key = ledger_key(target.instance_id, HOOK_ANTIGRAVITY_COMMAND_TIMEOUT);
     let existing_ledger = load_ledger(state_dir)
         .ok()
@@ -1153,7 +1151,8 @@ fn reconcile_local_auto_clean(
         .join(".elves")
         .join("hooks")
         .join("antigravity")
-        .join(managed_timeout_script_name(true));
+        .join(managed_timeout_script_name(target.is_local));
+    let use_wsl_write = should_use_wsl_user_write(target.is_local, &hooks_path);
 
     let (raw_text, revision) =
         permissions::read_file(&hooks_path).map_err(|err| anyhow::anyhow!("{}", err.message))?;
@@ -1182,8 +1181,28 @@ fn reconcile_local_auto_clean(
                 map.remove(HOOK_ANTIGRAVITY_COMMAND_TIMEOUT);
             }
             let formatted = format_hooks_doc(&raw_text, &doc)?;
-            permissions::save_file(&hooks_path, &formatted, &revision)?;
-            let _ = remove_managed_script_and_empty_dirs(&user_home_fs);
+            if use_wsl_write {
+                let expected_sha = expected_sha256_for_read(&raw_text, &revision);
+                let hooks_item = build_wsl_write_file_item(
+                    &hooks_path,
+                    &user_home_fs,
+                    formatted.as_bytes(),
+                    0o600,
+                    Some(&expected_sha),
+                )?;
+                let mut req = json!({ "files": [hooks_item] });
+                if let (Some(linux_script), Some(linux_base)) = (
+                    wsl_linux_path_from_unc(&default_script_fs),
+                    wsl_linux_path_from_unc(&user_home_fs),
+                ) {
+                    req["removeScriptPath"] = json!(linux_script);
+                    req["removeBaseDir"] = json!(linux_base);
+                }
+                let _ = run_wsl_hooks_script_sync(target.distribution, target.user, &req)?;
+            } else {
+                permissions::save_file(&hooks_path, &formatted, &revision)?;
+                let _ = remove_managed_script_and_empty_dirs(&user_home_fs);
+            }
             record_antigravity_ledger(
                 state_dir,
                 target,
@@ -1193,9 +1212,10 @@ fn reconcile_local_auto_clean(
                 true,
             );
             let _ = elves_core::diagnostic_log::append_diagnostic_log(
-                "managed_hooks.windows_local_auto_cleaned",
+                "managed_hooks.legacy_auto_cleaned",
                 json!({
                     "instanceId": target.instance_id,
+                    "isLocal": target.is_local,
                     "path": hooks_path.display().to_string(),
                 }),
             );
@@ -1203,7 +1223,29 @@ fn reconcile_local_auto_clean(
         }
     }
 
-    let removed_script = remove_managed_script_and_empty_dirs(&user_home_fs);
+    let removed_script = if use_wsl_write {
+        if fs::symlink_metadata(&default_script_fs).is_ok()
+            && let (Some(linux_script), Some(linux_base)) = (
+                wsl_linux_path_from_unc(&default_script_fs),
+                wsl_linux_path_from_unc(&user_home_fs),
+            )
+        {
+            run_wsl_hooks_script_sync(
+                target.distribution,
+                target.user,
+                &json!({
+                    "files": [],
+                    "removeScriptPath": linux_script,
+                    "removeBaseDir": linux_base,
+                }),
+            )
+            .is_ok()
+        } else {
+            false
+        }
+    } else {
+        remove_managed_script_and_empty_dirs(&user_home_fs)
+    };
     if existing_ledger.is_some() || removed_script {
         record_antigravity_ledger(
             state_dir,
@@ -1217,13 +1259,13 @@ fn reconcile_local_auto_clean(
     Ok(Some(ReconcileHooksOutcome::AlreadyUpToDate))
 }
 
-/// 对已启用 Antigravity 实例执行幂等受管钩子自动对账（WSL 自动安装/平滑升级；Windows 与 macOS 本机默认改用进程级环境变量并自动清理 v1 遗留全局钩子）。
+/// 对已启用 Antigravity 实例执行幂等受管钩子自动对账（本机与 WSL 默认统一改用进程级环境变量并自动清理 v1/v2 遗留全局钩子；设置页显式手动安装 v3 条目继续受管维护）。
 pub fn reconcile_antigravity_managed_hooks(
     state_dir: &Path,
     target: &AntigravityHookTarget<'_>,
 ) -> anyhow::Result<ReconcileHooksOutcome> {
-    if let Some(local_outcome) = reconcile_local_auto_clean(state_dir, target)? {
-        return Ok(local_outcome);
+    if let Some(clean_outcome) = reconcile_auto_clean_legacy_hooks(state_dir, target)? {
+        return Ok(clean_outcome);
     }
     let key = ledger_key(target.instance_id, HOOK_ANTIGRAVITY_COMMAND_TIMEOUT);
     if let Ok(ledger) = load_ledger(state_dir)
@@ -1829,19 +1871,68 @@ mod tests {
             broken_content
         );
 
-        // 2. 合法 hooks.json（含用户自有 fastsh-enforce）首次自动合并安装，100% 保留用户钩子。
-        fs::write(
-            config_dir.join("hooks.json"),
-            r#"{"fastsh-enforce":{"enabled":true,"PreToolUse":[{"matcher":"run_command","hooks":[{"command":"fastsh hook"}]}]}}"#,
-        )
-        .unwrap();
-        let first = reconcile_antigravity_managed_hooks(&state_dir, &target).unwrap();
-        assert_eq!(first, ReconcileHooksOutcome::InstalledOrUpdated);
+        // 2. 合法 hooks.json（含用户自有 fastsh-enforce + 历史 v2 自动注入的 WSL 受管条目）：首次对账自动清理受管钩子并 100% 保留用户钩子。
         let script_file = home_dir
             .join(".elves")
             .join("hooks")
             .join("antigravity")
             .join(ANTIGRAVITY_TIMEOUT_POSIX_SCRIPT_NAME);
+        let (_, _) = inspect_or_prepare_script_file(&home_dir, false, true).unwrap();
+        assert!(script_file.is_file());
+        let mut wsl_legacy_doc = json!({
+            "fastsh-enforce": {"enabled": true, "PreToolUse": [{"matcher": "run_command", "hooks": [{"command": "fastsh hook"}]}]}
+        });
+        wsl_legacy_doc[HOOK_ANTIGRAVITY_COMMAND_TIMEOUT] =
+            build_antigravity_command_timeout_hook_entry(true, false);
+        fs::write(
+            config_dir.join("hooks.json"),
+            serde_json::to_string_pretty(&wsl_legacy_doc).unwrap(),
+        )
+        .unwrap();
+        let _ = upsert_ledger_entry(
+            &state_dir,
+            ManagedHookLedgerEntry {
+                instance_id: "antigravity:wsl:Ubuntu:dev".to_owned(),
+                hook_name: HOOK_ANTIGRAVITY_COMMAND_TIMEOUT.to_owned(),
+                backend: "antigravity".to_owned(),
+                env_kind: "wsl".to_owned(),
+                distribution: "Ubuntu".to_owned(),
+                user: "dev".to_owned(),
+                hooks_config_path: "/home/dev/.gemini/config/hooks.json".to_owned(),
+                script_path: "/home/dev/.elves/hooks/antigravity/elves-antigravity-cmd-timeout.py"
+                    .to_owned(),
+                script_version: 2,
+                user_removed: false,
+                updated_at_ms: 1,
+            },
+        );
+        let wsl_cleaned = reconcile_antigravity_managed_hooks(&state_dir, &target).unwrap();
+        assert_eq!(wsl_cleaned, ReconcileHooksOutcome::InstalledOrUpdated);
+        assert!(
+            !script_file.exists(),
+            "v1/v2 遗留 WSL 钩子脚本应被自动迁移清理"
+        );
+        let after_wsl_clean: Value =
+            serde_json::from_str(&fs::read_to_string(config_dir.join("hooks.json")).unwrap())
+                .unwrap();
+        assert!(
+            after_wsl_clean
+                .get(HOOK_ANTIGRAVITY_COMMAND_TIMEOUT)
+                .is_none()
+        );
+        assert!(after_wsl_clean["fastsh-enforce"].is_object());
+
+        // 3. 用户在设置页显式手动安装 WSL v3 条目后，自动对账予以保留，且手动关闭 enabled=false 后再次自动对账保持 enabled=false 零多余写盘。
+        record_antigravity_ledger(
+            &state_dir,
+            &target,
+            HOOK_ANTIGRAVITY_COMMAND_TIMEOUT,
+            &script_file,
+            &config_dir.join("hooks.json"),
+            false,
+        );
+        let first = reconcile_antigravity_managed_hooks(&state_dir, &target).unwrap();
+        assert_eq!(first, ReconcileHooksOutcome::InstalledOrUpdated);
         assert!(script_file.is_file());
 
         let installed_doc: Value =
@@ -1853,7 +1944,6 @@ mod tests {
             true
         );
 
-        // 3. 用户手动关闭 enabled=false 后再次自动对账，保留 enabled=false 且零多余写盘。
         let mut disabled_doc = installed_doc.clone();
         disabled_doc[HOOK_ANTIGRAVITY_COMMAND_TIMEOUT]["enabled"] = json!(false);
         fs::write(
@@ -1871,7 +1961,7 @@ mod tests {
             false
         );
 
-        // 4. 本机实例（is_local = true，覆盖 Windows 与 macOS）：默认均不再自动注入全局 hooks.json，且自动迁移清理 v1 遗留钩子，同时保留显式手动安装 v2 与完整卸载闭环。
+        // 4. 本机实例（is_local = true，覆盖 Windows 与 macOS）：默认同样不自动注入全局 hooks.json，自动迁移清理旧版遗留钩子，同时保留显式手动安装 v3 与完整卸载闭环。
         let local_home = temp.path().join("local-home");
         let local_gemini = local_home.join(".gemini");
         let local_cfg_dir = local_gemini.join("config");

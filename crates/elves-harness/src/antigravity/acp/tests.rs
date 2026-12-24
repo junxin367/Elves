@@ -175,7 +175,7 @@ fn acp_command_disables_auto_update_but_keeps_the_other_launch_options() {
     );
     assert_eq!(command_env(&plain, "AGY_CLI_AUTO_COMPACT_OVERRIDE"), None);
     assert_eq!(command_args(&plain), vec!["acp"]);
-    // 90 秒唤醒：Windows 本机经环境变量设置；WSL 由受管钩子负责，下方 WSL 参数断言确认没有重复设置。
+    // 90 秒唤醒：本机与 WSL 统一经进程级环境变量设置，零全局 hooks.json 污染。
     assert_eq!(
         command_env(&plain, AGY_BACKGROUND_TASK_IDLE_NUDGE_ENV),
         Some(Some(AGY_BACKGROUND_TASK_IDLE_NUDGE_SECS.into()))
@@ -237,13 +237,14 @@ fn acp_command_disables_auto_update_but_keeps_the_other_launch_options() {
             [
                 "env",
                 "AGY_CLI_DISABLE_AUTO_UPDATE=true",
+                "AGY_CLI_BACKGROUND_TASK_IDLE_NUDGE_SECONDS=90",
                 "AGY_CLI_AUTO_COMPACT_OVERRIDE=95%",
                 "/home/tester/.local/bin/agy",
                 "acp",
                 "--dangerously-skip-permissions",
             ]
         );
-        // 没有压缩阈值时也必须带禁用变量（此前只有设了阈值才会经 env）。
+        // 没有压缩阈值时也必须带禁用自更新与 90 秒后台静默唤醒变量。
         let bare = command_args(&AcpClient::acp_command(&wsl, "", "", None, false, None).unwrap());
         let env_at = bare.iter().position(|a| a == "env").unwrap();
         assert_eq!(
@@ -251,6 +252,7 @@ fn acp_command_disables_auto_update_but_keeps_the_other_launch_options() {
             [
                 "env",
                 "AGY_CLI_DISABLE_AUTO_UPDATE=true",
+                "AGY_CLI_BACKGROUND_TASK_IDLE_NUDGE_SECONDS=90",
                 "/home/tester/.local/bin/agy",
                 "acp"
             ]

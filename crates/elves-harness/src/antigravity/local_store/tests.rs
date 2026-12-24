@@ -103,12 +103,23 @@ fn background_task_timer_yields_and_only_its_own_native_message_settles_it() {
         json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","model":"m","step_index":3,"content":"等待"}),
     ];
     let open = parse_background_rows(&rows);
-    assert_eq!(open.background_tasks.len(), 1);
-    assert_eq!(open.background_tasks[0]["backgroundKind"], "timer");
+    assert!(
+        open.background_tasks.is_empty(),
+        "schedule 定时器与 live_tasks 同口径，不混入 UI 历史后台任务列表"
+    );
+    assert_eq!(open.turns[0]["items"][1]["backgroundKind"], "timer");
     assert_eq!(
         open.turns[0]["items"][1]["backgroundTaskId"],
         "local/task-2"
     );
+    assert_eq!(open.turns[0]["items"][1]["backgroundStatus"], "unknown");
+    // 2026-12-01T08:33:45Z（created_at 后 4s），位于 30m + 60s 宽限窗口内。
+    let within_deadline = 1_796_114_025_000;
+    assert!(super::super::task_notices::has_pending_wait(
+        &open.turns[0],
+        "local",
+        within_deadline
+    ));
     let signal = |sender: &str, body: &str| {
         json!({"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE","step_index":4,
         "content":format!("The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-01T09:03:41Z sender={sender} priority=MESSAGE_PRIORITY_HIGH content={body}\n</SYSTEM_MESSAGE>")})
@@ -121,13 +132,18 @@ fn background_task_timer_yields_and_only_its_own_native_message_settles_it() {
         let mut sample = rows.clone();
         sample.extend([wrong, reply.clone()]);
         assert_eq!(
-            parse_background_rows(&sample).background_tasks[0]["backgroundStatus"],
+            parse_background_rows(&sample).turns[0]["items"][1]["backgroundStatus"],
             "unknown"
         );
     }
     rows.push(signal("local/task-2", "检查结果"));
     let ended = parse_background_rows(&rows);
-    assert_eq!(ended.background_tasks[0]["backgroundStatus"], "completed");
+    assert_eq!(ended.turns[0]["items"][1]["backgroundStatus"], "completed");
+    assert!(!super::super::task_notices::has_pending_wait(
+        &ended.turns[0],
+        "local",
+        within_deadline
+    ));
     assert!(
         !ended.turns[0]["items"]
             .as_array()
@@ -147,7 +163,7 @@ fn background_task_timer_yields_and_only_its_own_native_message_settles_it() {
         (&notice["kind"], &notice["status"]),
         (&json!("timer"), &json!("triggered"))
     );
-    assert!(parsed.background_tasks[0]["exitCode"].is_null());
+    assert!(parsed.background_tasks.is_empty());
     let records = crate::background_tasks::historical(&parsed.turns, None);
     assert_eq!(records["local/task-2"]["kind"], "timer");
 }
@@ -428,7 +444,7 @@ fn background_task_receipts_only_explain_a_verified_native_continuation() {
     let rows = vec![
         json!({"type":"USER_INPUT","step_index":0,"content":"跑测试"}),
         json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","model":"m","step_index":1,
-            "tool_calls":[{"name":"run_command","args":{"CommandLine":"test"}}]}),
+            "tool_calls":[{"name":"run_command","args":{"CommandLine":"test","IsDaemon":true}}]}),
         json!({"type":"GENERIC","source":"MODEL","status":"RUNNING","step_index":2,"content":LAUNCH}),
         json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","model":"m","step_index":3,"content":"已转入后台"}),
         json!({"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE","step_index":4,
@@ -542,10 +558,20 @@ fn background_task_receipts_only_explain_a_verified_native_continuation() {
 }
 
 #[test]
-fn background_task_receipts_accept_native_duration_line_and_reject_invalid_duration() {
+fn background_task_receipts_accept_native_duration_hook_banner_and_reject_invalid_duration() {
     let cases = [
         (
             "Duration: 2m17s\nCommand exited with code 0.",
+            "completed",
+            Some(0),
+        ),
+        (
+            "A pre-tool hook changed the arguments of this tool call before it ran. Changed: NotificationTimeoutSeconds.\n\nDuration: 13s\nCommand exited with code 0.",
+            "completed",
+            Some(0),
+        ),
+        (
+            "A pre-tool hook changed the arguments of this tool call before it ran. Changed: NotificationTimeoutSeconds.\n\nThe tool's output was truncated due to being too long. You can find the full output in a file at file:///home/elves-test/steps/435/output.txt.\n\nHere is a preview with the middle of the output truncated:\nDuration: 7s\nCommand exited with code 0.",
             "completed",
             Some(0),
         ),
@@ -556,6 +582,11 @@ fn background_task_receipts_accept_native_duration_line_and_reject_invalid_durat
         ),
         (
             "Duration: 450ms\nCommand exited with code 0.",
+            "completed",
+            Some(0),
+        ),
+        (
+            "Duration: 850µs\nCommand exited with code 0.",
             "completed",
             Some(0),
         ),
@@ -604,10 +635,10 @@ fn background_task_receipts_accept_native_duration_line_and_reject_invalid_durat
 }
 
 #[test]
-fn non_daemon_slow_foreground_command_without_yield_is_excluded_from_records_but_preserves_output_and_wait()
+fn non_daemon_slow_foreground_command_is_always_excluded_from_records_and_card_bg_labels_but_settles_waits()
  {
-    // 1. 非守护普通慢命令跨过 WaitMsBeforeAsync 产生 task-2，模型在同轮调用 manage_task 等待直至结束再回复：
-    //    不得混入后台任务记录列表，但必须保留未结算期间的宿主保活（has_pending_wait）与终态输出/退出码回填。
+    // 1. 非守护普通慢命令跨过 WaitMsBeforeAsync 产生 task-2，无论模型调 manage_task 还是中途发无工具进度提示（4fa9fa00 实机场景）：
+    //    一律不得混入后台任务记录列表或污染聊天卡片 backgroundStatus/backgroundTaskId，但必须保留未结算期间的 _agyNativeWaits 保活与终态输出/退出码回填。
     let mut rows = vec![
         json!({"type":"USER_INPUT","step_index":0,"content":"跑单测"}),
         json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","model":"m","step_index":1,
@@ -623,45 +654,67 @@ fn non_daemon_slow_foreground_command_without_yield_is_excluded_from_records_but
     let in_flight = parse_background_rows(&rows);
     assert!(
         in_flight.background_tasks.is_empty(),
-        "未交回控制权的普通非守护慢命令不得进入后台任务列表"
+        "普通非守护慢命令不得进入后台任务列表"
     );
+    assert!(in_flight.turns[0]["items"][1]["backgroundTaskId"].is_null());
+    assert!(in_flight.turns[0]["items"][1]["backgroundStatus"].is_null());
     assert!(
         super::super::task_notices::has_pending_wait(&in_flight.turns[0], "local", 0),
         "未结算前仍须维持 _agyNativeWaits 宿主连接保活"
     );
 
-    rows.push(bg_exit(5, 2, 0));
+    rows.push(background_end(
+        5,
+        2,
+        "HIGH",
+        "finished with result:",
+        "A pre-tool hook changed the arguments of this tool call before it ran. Changed: NotificationTimeoutSeconds.\n\nDuration: 13s\nCommand exited with code 0.",
+    ));
     rows.push(json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","model":"m","step_index":6,"content":"单测通过"}));
     let finished = parse_background_rows(&rows);
     assert!(
         finished.background_tasks.is_empty(),
-        "同轮前台跟进等完的普通非守护命令结束后也不得污染历史后台任务记录"
+        "普通非守护命令结束后也不得污染历史后台任务记录"
     );
     assert!(
         !super::super::task_notices::has_pending_wait(&finished.turns[0], "local", 0),
-        "收到终态回执后解除宿主等待保护"
+        "带 PreToolUse 横幅的终态回执必须正常结算并解除宿主等待保护"
     );
     let cmd_card = &finished.turns[0]["items"][1];
+    assert!(cmd_card["backgroundTaskId"].is_null());
+    assert!(cmd_card["backgroundStatus"].is_null());
     assert_eq!(cmd_card["status"], "completed");
     assert_eq!(cmd_card["exitCode"], 0);
     assert_eq!(cmd_card["aggregatedOutput"], "  原始输出\n第二行  ");
 
-    // 2. 若模型在命令未结算期间已输出无 tool_calls 的回复交回控制权（含紧凑转录长文本截断），则晋升为真实后台任务记录。
-    let yielded_rows = vec![
+    // 2. 实机 4fa9fa00 复现：模型在非守护命令等待期间输出无 tool_calls 的“正在等待…”进度提示（含紧凑转录截断），同样不得误晋升为后台任务。
+    let mid_turn_progress_rows = vec![
         rows[0].clone(),
         rows[1].clone(),
         rows[2].clone(),
-        json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","model":"m","step_index":3,
-            "truncated_fields":["content"],"content":"已在后台启动构建，稍后继续..."}),
-        bg_exit(4, 2, 0),
+        json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","model":"gemini-helium","step_index":3,
+            "truncated_fields":["content"],"content":"正在等待后台 Rust 定向单元测试完成后汇总最终结果..."}),
+        background_end(
+            4,
+            2,
+            "HIGH",
+            "finished with result:",
+            "A pre-tool hook changed the arguments of this tool call before it ran. Changed: NotificationTimeoutSeconds.\n\nThe tool's output was truncated due to being too long. You can find the full output in a file at file:///home/elves-test/steps/435/output.txt.\n\nHere is a preview with the middle of the output truncated:\nDuration: 44s\nCommand exited with code 0.",
+        ),
+        json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","model":"gemini-helium","step_index":5,"content":"验证全部通过。"}),
     ];
-    let yielded = parse_background_rows(&yielded_rows);
-    assert_eq!(yielded.background_tasks.len(), 1);
-    assert_eq!(
-        yielded.background_tasks[0]["backgroundTaskId"],
-        "local/task-2"
+    let mid_turn = parse_background_rows(&mid_turn_progress_rows);
+    assert!(
+        mid_turn.background_tasks.is_empty(),
+        "中途无工具进度播报绝不能把 IsDaemon:false 前台命令误晋升为后台任务"
     );
-    assert_eq!(yielded.background_tasks[0]["backgroundStatus"], "completed");
+    assert!(
+        !super::super::task_notices::has_pending_wait(&mid_turn.turns[0], "local", 0),
+        "钩子横幅 + 超长截断预览头叠加回执必须可靠结算 _agyNativeWaits"
+    );
+    assert!(mid_turn.turns[0]["items"][1]["backgroundStatus"].is_null());
+    assert_eq!(mid_turn.turns[0]["items"][1]["status"], "completed");
+    assert_eq!(mid_turn.turns[0]["items"][1]["exitCode"], 0);
 }
 
 #[test]
