@@ -27,7 +27,7 @@ async fn open_frp_directory(state_dir: PathBuf) -> anyhow::Result<Value> {
     tokio::task::spawn_blocking(move || {
         let directory = crate::frp_program_directory(&state_dir);
         std::fs::create_dir_all(&directory)?;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             use crate::desktop_launch::{
                 ForegroundPolicy, LaunchAction, LaunchRequest, launch_visible_app,
@@ -46,7 +46,7 @@ async fn open_frp_directory(state_dir: PathBuf) -> anyhow::Result<Value> {
                 "foreground": outcome.foreground,
             }))
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             anyhow::bail!(
                 "当前服务不提供桌面文件管理器，请在服务端打开 {}",

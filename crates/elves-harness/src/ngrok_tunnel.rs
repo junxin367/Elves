@@ -10,12 +10,41 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
-// Pinned official distribution; its ngrok, Inc. Authenticode signature was verified.
-const DOWNLOAD_URL: &str =
-    "https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-3.39.11-windows-amd64.zip";
-const ARCHIVE_HASH: &str = "699bbf1932ec43a573b764bd03e6568efa2c4e45955eb3cc2089c19bb4be4464";
-const PROGRAM_HASH: &str = "d339bcbd0713233337e860163f5249eea679cf26750a5700510dbc241d201748";
+const NGROK_VERSION: &str = "3.39.11";
 const CONFIG_FILE: &str = "remote-access-ngrok.json";
+
+// Pinned official distributions per platform/arch; Windows x64 Authenticode was verified.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NgrokAssetSpec {
+    download_url: &'static str,
+    archive_sha256: &'static str,
+    binary_name: &'static str,
+    program_sha256: &'static str,
+}
+
+fn resolve_ngrok_asset_spec(os: &str, arch: &str) -> Option<NgrokAssetSpec> {
+    match (os, arch) {
+        ("windows", "x86_64") => Some(NgrokAssetSpec {
+            download_url: "https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-3.39.11-windows-amd64.zip",
+            archive_sha256: "699bbf1932ec43a573b764bd03e6568efa2c4e45955eb3cc2089c19bb4be4464",
+            binary_name: "ngrok.exe",
+            program_sha256: "d339bcbd0713233337e860163f5249eea679cf26750a5700510dbc241d201748",
+        }),
+        ("macos", "aarch64") => Some(NgrokAssetSpec {
+            download_url: "https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-3.39.11-darwin-arm64.zip",
+            archive_sha256: "8d0f21911dd37c81c07d90b0a3d05a643a10578645e98edd185fa58d0920eed4",
+            binary_name: "ngrok",
+            program_sha256: "62090720f0167d603918546215f50ee2fbb6ab55f8343ef3d71954df9b5efb36",
+        }),
+        ("macos", "x86_64") => Some(NgrokAssetSpec {
+            download_url: "https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-3.39.11-darwin-amd64.zip",
+            archive_sha256: "1fdf481556f61825ebd56a369ee2c1076c087f75bbee6effd36f4bc12031bc53",
+            binary_name: "ngrok",
+            program_sha256: "2703a2625d8c6c7875dd511cf61c55ec7d27707b3cfdcc6b7e7b2a27e83ca48c",
+        }),
+        _ => None,
+    }
+}
 
 pub(super) fn local_credentials(directory: &Path) -> (bool, Option<String>) {
     let path = directory.join(CONFIG_FILE);
@@ -235,21 +264,23 @@ pub(super) fn valid_origin(value: &str) -> bool {
 }
 
 async fn ensure_program(directory: &Path) -> anyhow::Result<PathBuf> {
-    anyhow::ensure!(
-        cfg!(all(windows, target_arch = "x86_64")),
-        "ngrok 托管下载当前支持 Windows x64"
-    );
-    let path = directory.join("tools/ngrok/3.39.11/ngrok.exe");
+    let spec = resolve_ngrok_asset_spec(std::env::consts::OS, std::env::consts::ARCH)
+        .context("ngrok 托管下载当前支持 Windows x64 与 macOS (arm64 / x64)")?;
+    let path = directory
+        .join("tools/ngrok")
+        .join(NGROK_VERSION)
+        .join(spec.binary_name);
     if let Ok(bytes) = std::fs::read(&path)
-        && format!("{:x}", Sha256::digest(&bytes)) == PROGRAM_HASH
+        && format!("{:x}", Sha256::digest(&bytes)).eq_ignore_ascii_case(spec.program_sha256)
     {
+        super::zrok_tunnel::ensure_executable_mode(&path, "ngrok")?;
         return Ok(path);
     }
     let mut response = reqwest::Client::builder()
         .https_only(true)
         .timeout(Duration::from_secs(75))
         .build()?
-        .get(DOWNLOAD_URL)
+        .get(spec.download_url)
         .send()
         .await?
         .error_for_status()?;
@@ -262,20 +293,23 @@ async fn ensure_program(directory: &Path) -> anyhow::Result<PathBuf> {
         bytes.extend_from_slice(&chunk);
     }
     anyhow::ensure!(
-        format!("{:x}", Sha256::digest(&bytes)) == ARCHIVE_HASH,
+        format!("{:x}", Sha256::digest(&bytes)).eq_ignore_ascii_case(spec.archive_sha256),
         "ngrok 下载摘要不匹配"
     );
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
-    let mut entry = archive.by_name("ngrok.exe")?;
+    let mut entry = archive.by_name(spec.binary_name)?;
     anyhow::ensure!(entry.size() <= 128 * 1024 * 1024, "ngrok 程序过大");
     let mut program = Vec::new();
     entry.read_to_end(&mut program)?;
     anyhow::ensure!(
-        format!("{:x}", Sha256::digest(&program)) == PROGRAM_HASH,
+        format!("{:x}", Sha256::digest(&program)).eq_ignore_ascii_case(spec.program_sha256),
         "ngrok 程序摘要不匹配"
     );
-    std::fs::create_dir_all(path.parent().unwrap())?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     crate::settings::atomic_write(&path, &program)?;
+    super::zrok_tunnel::ensure_executable_mode(&path, "ngrok")?;
     Ok(path)
 }
 
@@ -338,6 +372,56 @@ async fn start(directory: &Path, target: &str) -> anyhow::Result<Running> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolves_windows_and_macos_ngrok_assets() {
+        let win = resolve_ngrok_asset_spec("windows", "x86_64").expect("windows x64 supported");
+        assert_eq!(
+            win.download_url,
+            "https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-3.39.11-windows-amd64.zip"
+        );
+        assert_eq!(
+            win.archive_sha256,
+            "699bbf1932ec43a573b764bd03e6568efa2c4e45955eb3cc2089c19bb4be4464"
+        );
+        assert_eq!(win.binary_name, "ngrok.exe");
+        assert_eq!(
+            win.program_sha256,
+            "d339bcbd0713233337e860163f5249eea679cf26750a5700510dbc241d201748"
+        );
+
+        let mac_arm = resolve_ngrok_asset_spec("macos", "aarch64").expect("macos arm64 supported");
+        assert_eq!(
+            mac_arm.download_url,
+            "https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-3.39.11-darwin-arm64.zip"
+        );
+        assert_eq!(
+            mac_arm.archive_sha256,
+            "8d0f21911dd37c81c07d90b0a3d05a643a10578645e98edd185fa58d0920eed4"
+        );
+        assert_eq!(mac_arm.binary_name, "ngrok");
+        assert_eq!(
+            mac_arm.program_sha256,
+            "62090720f0167d603918546215f50ee2fbb6ab55f8343ef3d71954df9b5efb36"
+        );
+
+        let mac_x64 = resolve_ngrok_asset_spec("macos", "x86_64").expect("macos x64 supported");
+        assert_eq!(
+            mac_x64.download_url,
+            "https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-3.39.11-darwin-amd64.zip"
+        );
+        assert_eq!(
+            mac_x64.archive_sha256,
+            "1fdf481556f61825ebd56a369ee2c1076c087f75bbee6effd36f4bc12031bc53"
+        );
+        assert_eq!(mac_x64.binary_name, "ngrok");
+        assert_eq!(
+            mac_x64.program_sha256,
+            "2703a2625d8c6c7875dd511cf61c55ec7d27707b3cfdcc6b7e7b2a27e83ca48c"
+        );
+
+        assert!(resolve_ngrok_asset_spec("linux", "x86_64").is_none());
+    }
 
     #[tokio::test]
     async fn ngrok_command_does_not_inherit_proxy_settings() {

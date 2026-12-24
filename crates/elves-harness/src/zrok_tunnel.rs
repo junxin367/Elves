@@ -19,13 +19,59 @@ use tokio::sync::mpsc;
 use elves_core::now_ms;
 
 const ZROK_VERSION: &str = "2.0.8";
-const ZROK_ARCHIVE_URL: &str =
-    "https://github.com/openziti/zrok/releases/download/v2.0.8/zrok_2.0.8_windows_amd64.tar.gz";
-const ZROK_ARCHIVE_SHA256: &str =
-    "661a12c56c9610c71fc859fdf161873a5833c762b45c37ff5241e682b5017917";
-const ZROK_PROGRAM_SHA256: &str =
-    "771d63d500f64c2a0858ef44439d2dbe75db51d1d288bf77a69cdc56e535be3a";
 const ZROK_API_ENDPOINT: &str = "https://api-v2.zrok.io";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ZrokAssetSpec {
+    archive_url: &'static str,
+    archive_sha256: &'static str,
+    binary_name: &'static str,
+    managed_suffix: &'static str,
+    program_sha256: &'static str,
+}
+
+fn resolve_zrok_asset_spec(os: &str, arch: &str) -> Option<ZrokAssetSpec> {
+    match (os, arch) {
+        ("windows", "x86_64") => Some(ZrokAssetSpec {
+            archive_url: "https://github.com/openziti/zrok/releases/download/v2.0.8/zrok_2.0.8_windows_amd64.tar.gz",
+            archive_sha256: "661a12c56c9610c71fc859fdf161873a5833c762b45c37ff5241e682b5017917",
+            binary_name: "zrok2.exe",
+            managed_suffix: ".exe",
+            program_sha256: "771d63d500f64c2a0858ef44439d2dbe75db51d1d288bf77a69cdc56e535be3a",
+        }),
+        ("macos", "aarch64") => Some(ZrokAssetSpec {
+            archive_url: "https://github.com/openziti/zrok/releases/download/v2.0.8/zrok_2.0.8_darwin_arm64.tar.gz",
+            archive_sha256: "4bf2ec6cf7c42accdf96e575f7c163f0c4ab26ecb080b4ab481fc43ee1cdd98e",
+            binary_name: "zrok2",
+            managed_suffix: "",
+            program_sha256: "63ce90c6b3fb62b018ebb0479f29b0c3fadc9ae73988ab50388f3553d7014caf",
+        }),
+        ("macos", "x86_64") => Some(ZrokAssetSpec {
+            archive_url: "https://github.com/openziti/zrok/releases/download/v2.0.8/zrok_2.0.8_darwin_amd64.tar.gz",
+            archive_sha256: "788c37f1f9c4b192e725979bcb5e8e15e93aed87c1de1d208142d50611999d1d",
+            binary_name: "zrok2",
+            managed_suffix: "",
+            program_sha256: "32c0aa1976c8e37ea9d55f1000c1f4655a7758f5d903d874cb68d8ef50d9fe4c",
+        }),
+        _ => None,
+    }
+}
+
+fn current_zrok_asset_spec() -> Option<ZrokAssetSpec> {
+    resolve_zrok_asset_spec(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+pub(super) fn ensure_executable_mode(path: &Path, label: &str) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+            .with_context(|| format!("无法设置 {label} 可执行权限"))?;
+    }
+    #[cfg(not(unix))]
+    let _ = (path, label);
+    Ok(())
+}
 const ZROK_CONFIG_FILE: &str = "remote-access-zrok.json";
 const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PROGRAM_BYTES: u64 = 128 * 1024 * 1024;
@@ -964,21 +1010,23 @@ fn validate_target(target: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn managed_program_path(state_dir: &Path) -> PathBuf {
-    state_dir
-        .join("tools/zrok")
-        .join(format!("zrok2-{ZROK_VERSION}-{ZROK_PROGRAM_SHA256}.exe"))
+fn managed_program_path(state_dir: &Path, spec: &ZrokAssetSpec) -> PathBuf {
+    state_dir.join("tools/zrok").join(format!(
+        "zrok2-{ZROK_VERSION}-{}{}",
+        spec.program_sha256, spec.managed_suffix
+    ))
 }
 
 fn find_verified_program(state_dir: &Path) -> Option<PathBuf> {
-    let managed = managed_program_path(state_dir);
-    if verify_program_sha256(&managed).is_ok() {
+    let spec = current_zrok_asset_spec()?;
+    let managed = managed_program_path(state_dir, &spec);
+    if verify_program_sha256(&managed).is_ok() && ensure_executable_mode(&managed, "zrok").is_ok() {
         return Some(managed);
     }
     std::env::var_os("PATH")
         .into_iter()
         .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
-        .map(|directory| directory.join("zrok2.exe"))
+        .map(|directory| directory.join(spec.binary_name))
         .find(|candidate| verify_program_sha256(candidate).is_ok())
 }
 
@@ -986,10 +1034,8 @@ async fn ensure_managed_zrok(
     state_dir: &Path,
     progress: &DownloadProgress,
 ) -> anyhow::Result<PathBuf> {
-    anyhow::ensure!(
-        cfg!(all(target_os = "windows", target_arch = "x86_64")),
-        "zrok 自动下载仅支持 Windows x64"
-    );
+    let spec = current_zrok_asset_spec()
+        .context("zrok 自动下载当前支持 Windows x64 与 macOS (arm64 / x64)")?;
     let _guard = DOWNLOAD_LOCK.lock().await;
     if let Some(program) = find_verified_program(state_dir) {
         if let Ok(metadata) = std::fs::metadata(&program) {
@@ -1003,7 +1049,7 @@ async fn ensure_managed_zrok(
         return Ok(program);
     }
 
-    let path = managed_program_path(state_dir);
+    let path = managed_program_path(state_dir, &spec);
     let parent = path.parent().context("zrok 保存路径无效")?;
     std::fs::create_dir_all(parent).context("无法创建 zrok 工具目录")?;
     let temporary_path = parent.join(format!(
@@ -1018,7 +1064,7 @@ async fn ensure_managed_zrok(
         .timeout(Duration::from_secs(180))
         .build()?;
     let mut response = client
-        .get(ZROK_ARCHIVE_URL)
+        .get(spec.archive_url)
         .send()
         .await
         .context("无法下载官方 zrok，请检查网络后重试")?
@@ -1067,12 +1113,12 @@ async fn ensure_managed_zrok(
         progress.total_bytes.store(size, Ordering::Relaxed);
     }
     anyhow::ensure!(
-        format!("{:x}", hasher.finalize()) == ZROK_ARCHIVE_SHA256,
+        format!("{:x}", hasher.finalize()).eq_ignore_ascii_case(spec.archive_sha256),
         "官方 zrok 压缩包的 SHA-256 不匹配，已拒绝保存和运行"
     );
     let archive_path = temporary.path.clone();
     let target_path = path.clone();
-    tokio::task::spawn_blocking(move || extract_program(&archive_path, &target_path))
+    tokio::task::spawn_blocking(move || extract_program(&archive_path, &target_path, &spec))
         .await
         .context("zrok 解压任务未完成")??;
     temporary.remove()?;
@@ -1080,7 +1126,11 @@ async fn ensure_managed_zrok(
     Ok(path)
 }
 
-fn extract_program(archive_path: &Path, target_path: &Path) -> anyhow::Result<()> {
+fn extract_program(
+    archive_path: &Path,
+    target_path: &Path,
+    spec: &ZrokAssetSpec,
+) -> anyhow::Result<()> {
     let archive_file = File::open(archive_path).context("无法读取 zrok 压缩包")?;
     let mut archive = Archive::new(GzDecoder::new(archive_file));
     for entry in archive.entries().context("无法解析 zrok 压缩包")? {
@@ -1089,31 +1139,36 @@ fn extract_program(archive_path: &Path, target_path: &Path) -> anyhow::Result<()
             continue;
         }
         let path = entry.path().context("zrok 压缩包条目路径无效")?;
-        if path.file_name().and_then(|name| name.to_str()) != Some("zrok2.exe") {
+        if path.file_name().and_then(|name| name.to_str()) != Some(spec.binary_name) {
             continue;
         }
         let size = entry.size();
         anyhow::ensure!(
             size > 0 && size <= MAX_PROGRAM_BYTES,
-            "zrok2.exe 文件大小无效"
+            "{} 文件大小无效",
+            spec.binary_name
         );
         let mut bytes = Vec::with_capacity(size as usize);
         entry
             .take(MAX_PROGRAM_BYTES + 1)
             .read_to_end(&mut bytes)
-            .context("无法解压 zrok2.exe")?;
+            .with_context(|| format!("无法解压 {}", spec.binary_name))?;
         anyhow::ensure!(
             !bytes.is_empty() && bytes.len() as u64 <= MAX_PROGRAM_BYTES,
-            "zrok2.exe 文件大小无效"
+            "{} 文件大小无效",
+            spec.binary_name
         );
         anyhow::ensure!(
-            format!("{:x}", Sha256::digest(&bytes)) == ZROK_PROGRAM_SHA256,
-            "zrok2.exe 的 SHA-256 不匹配，已拒绝保存和运行"
+            format!("{:x}", Sha256::digest(&bytes)).eq_ignore_ascii_case(spec.program_sha256),
+            "{} 的 SHA-256 不匹配，已拒绝保存和运行",
+            spec.binary_name
         );
-        crate::settings::atomic_write(target_path, &bytes).context("无法保存 zrok2.exe")?;
+        crate::settings::atomic_write(target_path, &bytes)
+            .with_context(|| format!("无法保存 {}", spec.binary_name))?;
+        ensure_executable_mode(target_path, "zrok")?;
         return Ok(());
     }
-    anyhow::bail!("官方 zrok 压缩包中缺少 zrok2.exe")
+    anyhow::bail!("官方 zrok 压缩包中缺少 {}", spec.binary_name)
 }
 
 fn ensure_official_download(url: &reqwest::Url) -> anyhow::Result<()> {
@@ -1133,9 +1188,11 @@ fn ensure_official_download(url: &reqwest::Url) -> anyhow::Result<()> {
 }
 
 fn verify_program_sha256(path: &Path) -> anyhow::Result<()> {
+    let spec =
+        current_zrok_asset_spec().context("zrok 当前支持 Windows x64 与 macOS (arm64 / x64)")?;
     let bytes = read_limited_file(path, MAX_PROGRAM_BYTES).context("受管 zrok 缺失或无法读取")?;
     anyhow::ensure!(
-        format!("{:x}", Sha256::digest(&bytes)) == ZROK_PROGRAM_SHA256,
+        format!("{:x}", Sha256::digest(&bytes)).eq_ignore_ascii_case(spec.program_sha256),
         "zrok 程序校验失败，已拒绝运行"
     );
     Ok(())
