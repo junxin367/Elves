@@ -151,7 +151,6 @@ export interface QuoteDisplayLike {
   readonly text?: string;
   readonly preview?: string;
   readonly lineRange?: string;
-  readonly rawLineRange?: readonly [number, number];
   readonly lineStart?: number;
   readonly lineEnd?: number;
   readonly location?: string;
@@ -176,7 +175,6 @@ function toHarnessQuoteShape(quote: QuoteDisplayLike): Record<string, unknown> {
     ...(quote.preview ? { preview: quote.preview } : {}),
     ...(Number.isSafeInteger(quote.lineStart) ? { lineStart: quote.lineStart } : {}),
     ...(Number.isSafeInteger(quote.lineEnd) ? { lineEnd: quote.lineEnd } : {}),
-    ...(quote.rawLineRange && quote.rawLineRange.length === 2 ? { lineStart: quote.rawLineRange[0], lineEnd: quote.rawLineRange[1] } : {}),
   };
 }
 

@@ -72,6 +72,7 @@ const { extractSelectionQuoteCandidate, quoteDisplayLabel, resolveContextMenuQuo
 const { buildWithdrawnQueuedDraft, extractEditableQuotesFromMessage } = await importWorkspaceModule(
   "apps/elves-workspace/src/workspace/conversation/transcriptFeaturesModel.ts",
 );
+const { projectTurnsToTranscript } = await importWorkspaceModule("apps/elves-workspace/src/workspace/workspaceViewProjectors.ts");
 const { createProseMirrorPromptBridge, syncComposerAutocompleteAria } = await importWorkspaceModule(
   "apps/elves-workspace/src/workspace/conversation/prosemirrorPromptBridge.ts",
 );
@@ -1052,21 +1053,67 @@ test("[OPT-011 完整矩阵] 跨通道 12,000 字总配额、Workspace Mention �
   assert.equal(quoteIconName({ kind: "code", text: "x()" }), "code");
   assert.equal(quoteIconName({ kind: "doc", path: "docs/a.md" }), "document");
   assert.equal(quoteIconName({ kind: "message", text: "hi" }), "quote");
+});
 
-  // 4) extractEditableQuotesFromMessage 行内编辑脱壳还原顶部 + 行内双轨引用
-  const unwrapped = extractEditableQuotesFromMessage({
-    id: "m-edit-1",
-    role: "user",
-    text: "修复「暗色 2」问题",
-    rawTextForQuoteUnwrap: "> [AI] 原文背景\n\n修复「暗色 2」问题",
-    quotes: [{ id: "tq-1", kind: "message", role: "assistant", text: "", preview: "原文背景", rawLineRange: [0, 1] }],
-    inlineQuotes: [{ id: "iq-1", kind: "message", role: "assistant", text: "暗色 2", promptRange: [2, 8] }],
-  });
-  assert.equal(unwrapped.topQuotes.length, 1);
-  assert.equal(unwrapped.topQuotes[0].text, "原文背景");
-  assert.equal(unwrapped.inlineQuotes.length, 1);
-  assert.equal(unwrapped.inlineQuotes[0].text, "暗色 2");
-  assert.equal(unwrapped.promptText, "修复「暗色 2」问题");
+// 服务端只随引用下发 120 字预览和行号（quote_refs.rs::QuoteSummary），完整原文要靠投影从消息正文取回。
+// 按服务端真实下发的形状走完“历史消息 → 投影 → 行内编辑 → 重发载荷”，防止编辑后只剩预览、换行被压平，或文件、Diff、文档引用丢路径降级成代码片段。
+test("[OPT-038 回归] 已发送消息里的引用：气泡显示预览，编辑重发带完整原文、路径与类型；AGY 套过反引号的命令还原成原文", () => {
+  const longText = Array.from({ length: 6 }, (_, i) => `第 ${i + 1} 行：超过一百二十字的引用在编辑重发时也要逐字还原，不能只剩预览。`).join("\n");
+  const topQuotes = [
+    { id: "q-message", kind: "message", role: "assistant", text: longText },
+    { id: "q-code", kind: "code", role: "assistant", language: "sh", text: "ls\n  pwd" },
+    { id: "q-file", kind: "file", path: "src/a.rs", lineStart: 3, lineEnd: 4, language: "rust", text: "let a = 1;\nlet b = 2;" },
+    { id: "q-diff", kind: "diff", path: "src/b.ts", section: "unstaged", lineStart: 5, lineEnd: 5, text: "-const a = 0;\n+const a = 1;" },
+    { id: "q-doc", kind: "doc", path: "docs/spec.md", location: "第 3 节", text: "核心条款\n\n第二段" },
+    { id: "q-folder", kind: "workspaceFile", path: "src/components", fileKind: "folder", text: "" },
+    { id: "q-agy", kind: "message", role: "assistant", text: "先运行 /goal 再看 /plan" },
+  ];
+  const promptText = "修复「运行 /goal 后」的问题";
+  const inlineQuote = { id: "q-inline", kind: "message", role: "assistant", placement: "inline", text: "运行 /goal 后", promptRange: [2, 14] };
+  const escapeForAgy = text => text.replaceAll("/goal", "`/goal`").replaceAll("/plan", "`/plan`");
+
+  const blocks = [];
+  const quotedReferences = [];
+  let line = 0;
+  for (const quote of topQuotes) {
+    const original = formatQuoteBlockMarkdown(quote);
+    const block = quote.id === "q-agy" ? escapeForAgy(original) : original;
+    const { text, ...summary } = quote;
+    quotedReferences.push({
+      ...summary,
+      preview: [...(text || quote.path).replace(/\s+/g, " ")].slice(0, 120).join(""),
+      lineRange: [line, line + block.split("\n").length],
+      ...(block === original ? {} : { text }),
+    });
+    blocks.push(block);
+    line += block.split("\n").length + 1;
+  }
+  quotedReferences.push({ ...inlineQuote, preview: inlineQuote.text, lineRange: [0, 0] });
+  const rawText = [...blocks, escapeForAgy(promptText)].join("\n\n");
+
+  const [message] = projectTurnsToTranscript([
+    {
+      id: "turn-1",
+      status: "completed",
+      items: [
+        { id: "u-1", type: "userMessage", content: [{ type: "text", text: rawText }], displayText: rawText, quotePromptText: promptText, quotedReferences },
+      ],
+    },
+  ]);
+  assert.equal(message.text, promptText, "气泡正文显示用户原话，不带套给 AGY 的反引号");
+  assert.deepEqual(
+    message.quotes.map(quote => quote.preview),
+    quotedReferences.slice(0, topQuotes.length).map(quote => quote.preview),
+    "气泡引用胶囊仍显示服务端预览",
+  );
+
+  const draft = extractEditableQuotesFromMessage(message);
+  assert.equal(draft.promptText, promptText);
+  assert.deepEqual(
+    serializeQuotesPayload([...draft.topQuotes, ...draft.inlineQuotes]),
+    serializeQuotesPayload([...topQuotes, inlineQuote]),
+    "重发的引用必须与首次发送时逐字段一致",
+  );
 });
 
 test("[ARCH-R45 单元测试] normalizeWorkspaceRelativePath / matchesWorkspaceRelativeMentionPath / scanQuoted* / quoteRenderSignatureTuple 表驱动边界", () => {

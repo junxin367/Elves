@@ -1,10 +1,10 @@
 // 会话正文高级特性薄适配层：
 // 1. 排队消息排序/撤回编辑投影；
-// 2. 行内用户消息编辑引用脱壳还原直接委托留存原件 assets/harness/features/quotes/model.js::extractEditableQuotesFromItem；
+// 2. 行内用户消息编辑的初始正文与引用；
 // 3. OPT-012 左侧用户消息导览刻度栏阈值与 64 项密度分组直接委托 src/protocol/conversation/user-message-nav.ts 与 windowed-transcript.ts；
 // 4. 上下文压缩横幅状态直接委托 src/protocol/conversation/compaction.ts。
 
-import { extractEditableQuotesFromItem, normalizeQuoteNewlines, splitQuotesByPlacement } from "../../../../../assets/harness/features/quotes/model.js";
+import { normalizeQuoteNewlines } from "../../../../../assets/harness/features/quotes/model.js";
 import { pendingFeedbackReady as protocolPendingFeedbackReady } from "../../protocol/composer/send-state";
 import { compactionInProgress } from "../../protocol/conversation/compaction";
 import {
@@ -132,7 +132,7 @@ export function buildWithdrawnQueuedDraft(target: QueuedMessageItem, allItems: r
   };
 }
 
-/* ---------- 2. 行内消息编辑引用脱壳还原（直接委托 assets/harness/features/quotes/model.js） ---------- */
+/* ---------- 2. 行内消息编辑的初始正文与引用 ---------- */
 
 const PATH_BLOCK_PREFIX = "\n\n附加的本地文件和文件夹：\n";
 
@@ -160,60 +160,13 @@ export interface ExtractedMessageEditDraft {
   readonly inlineQuotes: readonly InlineQuoteChip[];
 }
 
-/** 历史用户消息原地行内编辑引用脱壳还原：直接调用留存原件 `quotes/model.js::extractEditableQuotesFromItem`。 */
+/** 历史用户消息行内编辑的初始内容：正文取服务端分离好的提问原文，引用已在投影时还原为完整原文（见 `workspaceViewProjectors.ts::projectUserQuotes`）。 */
 export function extractEditableQuotesFromMessage(item: TranscriptItem): ExtractedMessageEditDraft {
-  const rawSource = item.rawTextForQuoteUnwrap ?? item.text ?? "";
-  const quotedReferences = [
-    ...(item.quotes ?? []).map(ref => ({
-      ...ref,
-      placement: "top",
-      ...(ref.rawLineRange ? { lineRange: [...ref.rawLineRange] } : {}),
-    })),
-    ...(item.inlineQuotes ?? []).map(ref => ({
-      ...ref,
-      placement: "inline",
-      ...(ref.promptRange ? { promptRange: [...ref.promptRange] } : {}),
-    })),
-  ];
-
-  const restoredAll = extractEditableQuotesFromItem({ quotedReferences, quotePromptText: item.text ?? "" }, rawSource);
-  const split = splitQuotesByPlacement(restoredAll);
-
-  const topQuotes: TopQuoteCard[] = (item.quotes ?? []).map((orig, index) => {
-    const restored = split.topQuotes[index];
-    return {
-      ...orig,
-      text: (typeof restored?.text === "string" && restored.text ? restored.text : orig.text) || orig.preview || "",
-    };
-  });
-
-  const inlineQuotes: InlineQuoteChip[] = (item.inlineQuotes ?? []).map((orig, index) => {
-    const restored = split.inlineQuotes[index];
-    return {
-      ...orig,
-      text: typeof restored?.text === "string" ? restored.text : orig.text || "",
-    };
-  });
-
-  const rawBody = stripTrailingInputFilesBlock(rawSource).trim();
-  const lines = rawBody ? rawBody.split("\n") : [];
-  const consumedLineRanges: Array<readonly [number, number]> = [];
-  for (const ref of item.quotes ?? []) {
-    if (ref.rawLineRange && ref.rawLineRange.length === 2) {
-      const [start, end] = ref.rawLineRange;
-      if (Number.isInteger(start) && Number.isInteger(end) && start >= 0 && end > start && end <= lines.length) {
-        consumedLineRanges.push([start, end]);
-      }
-    }
-  }
-
-  let promptText = stripTrailingInputFilesBlock(item.text ?? "").trim();
-  if (consumedLineRanges.length > 0) {
-    const remainingLines = lines.filter((_, idx) => !consumedLineRanges.some(([start, end]) => idx >= start && idx < end));
-    promptText = remainingLines.join("\n").trim();
-  }
-
-  return { promptText, topQuotes, inlineQuotes };
+  return {
+    promptText: stripTrailingInputFilesBlock(item.text ?? "").trim(),
+    topQuotes: item.quotes ?? [],
+    inlineQuotes: item.inlineQuotes ?? [],
+  };
 }
 
 /* ---------- 3. OPT-012 左侧用户消息导览刻度栏模型（委托 protocol/conversation/user-message-nav.ts & windowed-transcript.ts） ---------- */

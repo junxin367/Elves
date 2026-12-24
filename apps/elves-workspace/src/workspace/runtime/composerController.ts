@@ -1708,13 +1708,8 @@ function buildSubmitPayload(
     inlineQuotesWithRanges = Array.isArray(serialized.inlineQuotesWithRanges) ? serialized.inlineQuotesWithRanges : [];
     fileMentionsWithRanges = Array.isArray(serialized.fileMentionsWithRanges) ? serialized.fileMentionsWithRanges : [];
   }
-  const normalizedTopQuotes = (draft.quotes ?? [])
-    .filter(item => !item || typeof item !== "object" || (item as { readonly placement?: string }).placement !== "inline")
-    .map(item => ({
-      ...item,
-      ...(item.sourcePath && !("path" in item && (item as { path?: string }).path) ? { path: item.sourcePath } : {}),
-    }));
-  const topQuotesPayload = !isGoalSubmission ? serializeQuotesPayload(normalizedTopQuotes) : [];
+  const topQuotes = (draft.quotes ?? []).filter(item => !item || typeof item !== "object" || (item as { readonly placement?: string }).placement !== "inline");
+  const topQuotesPayload = !isGoalSubmission ? serializeQuotesPayload(topQuotes) : [];
   const mergedQuotes = serializeQuotesPayload([...topQuotesPayload, ...inlineQuotesWithRanges]);
   const quotes = mergedQuotes.length > 0 ? mergedQuotes : undefined;
   const sendAtMs = action === "createScheduledMessage" ? validScheduledAt(draft.scheduledAtMs) : null;

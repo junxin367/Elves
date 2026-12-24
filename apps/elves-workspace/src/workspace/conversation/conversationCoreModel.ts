@@ -348,7 +348,6 @@ export interface TopQuoteCard {
   readonly sourceMessageId?: string;
   readonly sourceThreadId?: string;
   readonly lineRange?: string;
-  readonly rawLineRange?: readonly [number, number];
   readonly lineStart?: number;
   readonly lineEnd?: number;
   readonly section?: "staged" | "unstaged" | "untracked";
@@ -494,7 +493,6 @@ export interface TranscriptItem {
   readonly skills?: readonly SkillChip[];
   readonly inlineQuotes?: readonly InlineQuoteChip[];
   readonly quotes?: readonly TopQuoteCard[];
-  readonly rawTextForQuoteUnwrap?: string;
   readonly toolCall?: TranscriptToolCallInfo;
   readonly editedFiles?: readonly TranscriptEditedFileEntry[];
   readonly editedFilesIncomplete?: boolean;

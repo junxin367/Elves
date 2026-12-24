@@ -211,6 +211,7 @@ const SIDE_BOUNDARY_HEADER_MARKER: &str = "Side conversation boundary";
 /// 当侧边之前尚未发送斜杠命令（`prior_side_slash_messages == 0`）时，将本条之前的全部历史划为父历史；
 /// 若侧边先发了斜杠命令（如 `/goal 修复 A`、`/learn`）才顺延到本条注入边界，则明确保留前置 `k` 条侧边斜杠消息为本侧边活跃任务，
 /// 避免与“继续刚才的目标”等后续指令发生语义矛盾。
+/// 文字里举例的命令必须带反引号，否则 AGY 会当场执行（见 `command_names`）。
 pub(super) fn build_side_first_prompt_boundary_with_prior_slash(
     parent_native_id: Option<&str>,
     prior_side_slash_messages: usize,
@@ -249,7 +250,7 @@ pub(super) fn build_side_first_prompt_boundary_with_prior_slash(
             "{SIDE_BOUNDARY_OPEN_TAG}\n\
              {header}\n\
              All history before {scope_phrase} is inherited parent-thread history and is reference context only.\n\
-             The preceding {prior_side_slash_messages} slash-command message(s) (such as /goal or /learn), the user request below, and subsequent messages belong to this side conversation and are active instructions.\n\
+             The preceding {prior_side_slash_messages} slash-command message(s) (such as `/goal` or `/learn`), the user request below, and subsequent messages belong to this side conversation and are active instructions.\n\
              Do not continue, execute, or complete any parent-thread task, plan, approval, edit, or background task{bg_hint} from inherited parent-thread history.\n\
              If the user request below is ambiguous and does not refer to those preceding side-conversation slash-command task(s), ask what the user wants instead of resuming parent-thread work.\n\
              {SIDE_BOUNDARY_CLOSE_TAG}"
@@ -2688,6 +2689,11 @@ mod tests {
         assert!(delayed_text.contains("new-rewound-uuid/task-*"));
         assert!(delayed_text.contains("the preceding 1 side-conversation slash-command message"));
         assert!(delayed_text.contains("The preceding 1 slash-command message(s)"));
+        assert_eq!(
+            CommandNames::new(std::iter::empty()).escape(delayed_text),
+            None,
+            "提示文字里举例的命令必须带反引号，否则 AGY 会当场执行"
+        );
         assert!(
             !delayed_text
                 .contains("Everything before this message is inherited parent-thread history")

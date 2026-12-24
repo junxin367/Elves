@@ -940,18 +940,29 @@ test("Wave 4 行内编辑引用脱壳与 DETACHED 窗口抑制自动已读", () 
   assert.equal(shouldSuppressReadReport({ windowMode: "detached", isReadOnly: false }), true);
   assert.equal(shouldSuppressReadReport({ windowMode: "live_tail", isReadOnly: true }), true);
 
-  // 行内编辑脱壳：剥离尾部附加本地文件列表、脱壳 blockquote 引用块与行内引用，还原纯净待编辑正文
-  const messageWithWrappedQuote = {
-    id: "u-edit-1",
-    role: "user",
-    text: '> [AI] 第一行引用\n> 第二行引用\n\n请基于上述引用修改\n\n附加的本地文件和文件夹：\n"src/app.ts"',
-    quotes: [{ id: "q-top", kind: "message", role: "assistant", text: "", rawLineRange: [0, 2] }],
-  };
+  // 行内编辑初始内容：剥离尾部附加本地文件列表，引用取投影还原的完整原文，正文只剩用户的提问
+  const pathBlock = '\n\n附加的本地文件和文件夹：\n"src/app.ts"';
+  const [messageWithWrappedQuote, messageWithPathBlock] = viewProjectors.projectTurnsToTranscript([
+    {
+      id: "turn-edit-1",
+      status: "completed",
+      items: [
+        {
+          id: "u-edit-1",
+          type: "userMessage",
+          content: [{ type: "text", text: `> [AI] 第一行引用\n> 第二行引用\n\n请基于上述引用修改${pathBlock}` }],
+          quotePromptText: "请基于上述引用修改",
+          quotedReferences: [{ id: "q-top", kind: "message", role: "assistant", preview: "第一行引用 第二行引用", lineRange: [0, 2] }],
+        },
+        { id: "u-edit-2", type: "userMessage", content: [{ type: "text", text: `只看这个文件${pathBlock}` }] },
+      ],
+    },
+  ]);
   const extracted = extractEditableQuotesFromMessage(messageWithWrappedQuote);
   assert.equal(extracted.topQuotes.length, 1);
   assert.equal(extracted.topQuotes[0].text, "第一行引用\n第二行引用");
-  assert.equal(extracted.promptText.includes("附加的本地文件和文件夹"), false, "应自动剥离尾部附加本地文件块");
   assert.equal(extracted.promptText, "请基于上述引用修改");
+  assert.equal(extractEditableQuotesFromMessage(messageWithPathBlock).promptText, "只看这个文件", "应自动剥离尾部附加本地文件块");
 });
 
 /* ---------- 10. Wave 4 补齐：统一无边框双级语义错误、重试链收敛与上下文压缩状态机 ---------- */
@@ -2815,7 +2826,7 @@ test("2026-12-18 回归：projectTurnsToTranscript 优先消费服务端 display
           content: [{ type: "text", text: "> 原文引用\n\n只看这里" }],
           displayText: "> 原文引用\n\n只看这里",
           quotePromptText: "只看这里",
-          quotedReferences: [{ id: "q1", kind: "message", placement: "top", preview: "原文引用" }],
+          quotedReferences: [{ id: "q1", kind: "message", placement: "top", preview: "原文引用", lineRange: [0, 1] }],
         },
       ],
     },
@@ -2824,7 +2835,7 @@ test("2026-12-18 回归：projectTurnsToTranscript 优先消费服务端 display
   const okMsg = projected.find(it => it.id === "u-paste-ok");
   assert.ok(okMsg);
   assert.equal(okMsg.text, "这个就是", "必须优先展示服务端剥离路径后的 displayText");
-  assert.equal(okMsg.rawTextForQuoteUnwrap, rawWithPath, "必须保留原生完整正文供行内编辑脱壳");
+  assert.equal(extractEditableQuotesFromMessage(okMsg).promptText, "这个就是", "行内编辑的初始正文不得带出尾部路径块");
   assert.equal(okMsg.attachments?.length, 1);
   assert.equal(okMsg.attachments?.[0]?.name, "pasted-text-1.txt");
 
@@ -2841,7 +2852,7 @@ test("2026-12-18 回归：projectTurnsToTranscript 优先消费服务端 display
   const quotedMsg = projected.find(it => it.id === "u-quoted");
   assert.ok(quotedMsg);
   assert.equal(quotedMsg.text, "只看这里", "带 quotedReferences 且有 quotePromptText 时必须优先展示纯提问正文");
-  assert.equal(quotedMsg.rawTextForQuoteUnwrap, "> 原文引用\n\n只看这里");
+  assert.equal(quotedMsg.quotes[0].text, "原文引用");
 });
 
 test("2026-12-18 回归：目标卡操作、排队行更多菜单与正文工具/看图折叠头悬停保持透明无灰底", () => {

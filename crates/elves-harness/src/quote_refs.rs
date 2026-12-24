@@ -3,7 +3,7 @@
 //! 用户定稿要求（2026-12-08）：
 //! 1. 保持「引用在前、提问在后」零私有 XML 标签纯净自然 Markdown，对齐主流 App 与长上下文近因效应；
 //! 2. 允许仅引用无提问直接发送（方案 B）；上限 5 条引用 / 单条 4,000 字 / 总引用 12,000 字，受全站 128 KiB UTF-8 兜底；
-//! 3. 旁路索引复用 `harness.db` 既有表（`Domain::QuoteReferences`），只存 `< 1 KB` 轻量元数据与 0-based 行号区间，不重复存全文；
+//! 3. 旁路索引复用 `harness.db` 既有表（`Domain::QuoteReferences`），只存 `< 1 KB` 轻量元数据与 0-based 行号区间，不重复存全文（发给 AGY 且改写过命令的除外）；
 //! 4. 出口投影热路径（实时事件与持锁回执）只查内存 LRU 缓存、绝不同步查 SQLite；仅写入公开新字段 `quotedReferences` / `quotePromptText`，绝不覆写旧前端消费的 `displayText`；
 //! 5. 仅当前工作区内相对路径允许带路径引用与原位整文件引用；项目外路径一概拒绝，防止远程设备路径泄漏。
 
@@ -16,6 +16,7 @@ use std::{
     sync::{Arc, RwLock},
 };
 
+use crate::antigravity::CommandNames;
 use crate::item_ref::{PayloadMapMut, PayloadMapRef, PayloadMut};
 use crate::{ApiError, storage};
 
@@ -123,6 +124,10 @@ pub(crate) struct QuoteSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) prompt_range: Option<[usize; 2]>,
     pub(crate) preview: String,
+    /// 摘录原文。只有发给 AGY、摘录里的命令被套上反引号时才保存，编辑和复制要用它还原；
+    /// 其余情况前端按 `line_range` 从消息里取，不重复存储。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) text: Option<String>,
     #[serde(default)]
     pub(crate) line_range: [usize; 2],
 }
@@ -141,6 +146,9 @@ pub(crate) struct MessageQuoteEntry {
     pub(crate) client_user_message_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) prompt_line_range: Option<[usize; 2]>,
+    /// 提问原文。只有发给 AGY、行内引用里的命令被套上反引号时才保存；界面显示和 `prompt_range` 都以它为准。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) prompt_text: Option<String>,
     pub(crate) quotes: Vec<QuoteSummary>,
     pub(crate) updated_at_ms: u64,
 }
@@ -537,11 +545,13 @@ impl QuoteStore {
             },
         )?;
         let lines: Vec<&str> = effective_text.split('\n').collect();
-        let pure_prompt = matched
-            .prompt_line_range
-            .filter(|r| r[0] < r[1] && r[1] <= lines.len())
-            .map(|r| lines[r[0]..r[1]].join("\n"))
-            .unwrap_or_default();
+        let pure_prompt = matched.prompt_text.clone().unwrap_or_else(|| {
+            matched
+                .prompt_line_range
+                .filter(|r| r[0] < r[1] && r[1] <= lines.len())
+                .map(|r| lines[r[0]..r[1]].join("\n"))
+                .unwrap_or_default()
+        });
         let formatted = naming_prompt_from_summaries(&pure_prompt, &matched.quotes);
         if formatted.trim().is_empty() {
             return None;
@@ -798,10 +808,12 @@ impl QuoteStore {
         if !prompt_range_valid {
             return;
         }
-        let pure_prompt = entry
-            .prompt_line_range
-            .map(|r| lines[r[0]..r[1]].join("\n"))
-            .unwrap_or_default();
+        let pure_prompt = entry.prompt_text.clone().unwrap_or_else(|| {
+            entry
+                .prompt_line_range
+                .map(|r| lines[r[0]..r[1]].join("\n"))
+                .unwrap_or_default()
+        });
         let pure_prompt_chars = pure_prompt.chars().count();
         // Fail-Safe：顶部引用校验行号区间不越界，行内短引用校验在 pure_prompt 中的 Unicode 码点区间不越界。
         let ranges_valid = entry.quotes.iter().all(|q| {
@@ -1392,16 +1404,48 @@ pub(crate) fn assemble_message(
     quotes: Vec<QuotedReferenceInput>,
     client_user_message_id: Option<String>,
 ) -> Result<AssembledMessage, ApiError> {
-    assemble_message_with_cross_project_paths(raw_prompt, quotes, client_user_message_id, None)
+    assemble_message_with_cross_project_paths(
+        raw_prompt,
+        quotes,
+        client_user_message_id,
+        None,
+        None,
+    )
+}
+
+/// 给行内引用里的 AGY 命令套上反引号，没有改动时返回 `None`；提问里用户亲手输入的命令照常执行，不能动。
+/// `inline_quotes` 须已按位置排好序，并核对过与正文一致。
+fn escape_inline_quotes(
+    pure_prompt: &str,
+    inline_quotes: &[QuotedReferenceInput],
+    commands: &CommandNames,
+) -> Option<String> {
+    let chars: Vec<char> = pure_prompt.chars().collect();
+    let mut out = String::new();
+    let mut copied = 0;
+    for [start, end] in inline_quotes.iter().filter_map(|quote| quote.prompt_range) {
+        let token: String = chars[start..end].iter().collect();
+        if let Some(escaped) = commands.escape(&token) {
+            out.extend(&chars[copied..start]);
+            out.push_str(&escaped);
+            copied = end;
+        }
+    }
+    (copied > 0).then(|| {
+        out.extend(&chars[copied..]);
+        out
+    })
 }
 
 /// 与 `assemble_message` 同源；当存在经服务端受信任项目根解析的跨项目真实路径 `cross_project_paths` 时，
 /// 在引用块标题中使用真实绝对路径（对齐 Codex App `fsPath`），同时在 `QuoteSummary` 保留相对路径与 `source_project_id`。
+/// 发给 AGY 时传入 `agy_commands`，引用里的命令会套上反引号，否则 AGY 会直接执行；其他实例传 `None`，引用内容一字不变。
 pub(crate) fn assemble_message_with_cross_project_paths(
     raw_prompt: &str,
     quotes: Vec<QuotedReferenceInput>,
     client_user_message_id: Option<String>,
     cross_project_paths: Option<&HashMap<(String, String), String>>,
+    agy_commands: Option<&CommandNames>,
 ) -> Result<AssembledMessage, ApiError> {
     if quotes.is_empty() {
         return Err(ApiError::new(400, "引用列表不能为空"));
@@ -1469,6 +1513,10 @@ pub(crate) fn assemble_message_with_cross_project_paths(
         }
     }
 
+    let escaped_prompt = agy_commands
+        .and_then(|commands| escape_inline_quotes(&pure_prompt, &inline_quotes, commands));
+    let sent_prompt = escaped_prompt.as_deref().unwrap_or(&pure_prompt);
+
     let mut lines: Vec<String> = Vec::new();
     let mut summaries: Vec<QuoteSummary> =
         Vec::with_capacity(top_quotes.len() + inline_quotes.len());
@@ -1478,7 +1526,7 @@ pub(crate) fn assemble_message_with_cross_project_paths(
     let mut prompt_line_range =
         if (prompt_first || top_quotes.is_empty()) && !pure_prompt.is_empty() {
             let start_line = lines.len();
-            lines.extend(pure_prompt.split('\n').map(str::to_owned));
+            lines.extend(sent_prompt.split('\n').map(str::to_owned));
             let end_line = lines.len();
             Some([start_line, end_line])
         } else {
@@ -1496,8 +1544,10 @@ pub(crate) fn assemble_message_with_cross_project_paths(
                 .map(String::as_str)
         });
         let start_line = lines.len();
-        let block_lines = format_quote_block(normalized_quote, cross_display_path);
-        lines.extend(block_lines);
+        let block = format_quote_block(normalized_quote, cross_display_path).join("\n");
+        let escaped_block = agy_commands.and_then(|commands| commands.escape(&block));
+        let sent_block = escaped_block.as_deref().unwrap_or(&block);
+        lines.extend(sent_block.split('\n').map(str::to_owned));
         let end_line = lines.len();
 
         if normalized_quote.kind == "workspaceFile"
@@ -1539,6 +1589,7 @@ pub(crate) fn assemble_message_with_cross_project_paths(
             placement: None,
             prompt_range: None,
             preview: build_preview(normalized_quote),
+            text: escaped_block.map(|_| normalized_quote.text.clone()),
             line_range: [start_line, end_line],
         });
     }
@@ -1546,7 +1597,7 @@ pub(crate) fn assemble_message_with_cross_project_paths(
     if !top_quotes.is_empty() && !prompt_first && !pure_prompt.is_empty() {
         lines.push(String::new());
         let start_line = lines.len();
-        lines.extend(pure_prompt.split('\n').map(str::to_owned));
+        lines.extend(sent_prompt.split('\n').map(str::to_owned));
         let end_line = lines.len();
         prompt_line_range = Some([start_line, end_line]);
     }
@@ -1572,6 +1623,7 @@ pub(crate) fn assemble_message_with_cross_project_paths(
             placement: Some("inline".into()),
             prompt_range: normalized_quote.prompt_range,
             preview: build_preview(normalized_quote),
+            text: None,
             line_range: [0, 0],
         });
     }
@@ -1603,6 +1655,7 @@ pub(crate) fn assemble_message_with_cross_project_paths(
         collapsed_separator,
         client_user_message_id,
         prompt_line_range,
+        prompt_text: escaped_prompt.map(|_| pure_prompt.clone()),
         quotes: summaries,
         updated_at_ms: elves_core::now_ms(),
     };
@@ -3609,6 +3662,85 @@ mod tests {
         assert!(assemble_message(&format!("「{}」", too_long.text), vec![too_long], None).is_err());
     }
 
+    /// 引用里的命令要套上反引号，否则 AGY 会直接执行；提问里用户亲手输入的命令不动，界面拿到的仍是原文。
+    #[test]
+    fn escapes_agy_commands_only_inside_quotes_and_keeps_original_for_display() {
+        let dir = tempdir().unwrap();
+        let store = QuoteStore::new(storage::Database::open(dir.path()).unwrap());
+        let prompt = "先 /plan 一下，「输入 /goal 开始」是什么意思";
+        let message = "用 /goal 定目标\n再用 /learn 记下来";
+        let code = "/** 说明 */\n// 输入 /plan 开始";
+        let position = |mark| prompt.chars().position(|c| c == mark).unwrap();
+        let inline_range = [position('「'), position('」') + 1];
+        let quotes = || {
+            let mut code_quote = sample_message_quote(code);
+            code_quote.kind = "code".into();
+            let mut doc_quote = sample_message_quote("正文没有命令");
+            doc_quote.kind = "doc".into();
+            doc_quote.path = Some("docs/a.md".into());
+            doc_quote.location = Some("使用 /goal 模式".into());
+            let mut inline_quote = sample_message_quote("输入 /goal 开始");
+            inline_quote.placement = Some("inline".into());
+            inline_quote.prompt_range = Some(inline_range);
+            vec![
+                sample_message_quote(message),
+                code_quote,
+                doc_quote,
+                inline_quote,
+            ]
+        };
+        let assemble = |commands: Option<&CommandNames>| {
+            assemble_message_with_cross_project_paths(
+                prompt,
+                quotes(),
+                Some("cid".into()),
+                None,
+                commands,
+            )
+            .unwrap()
+        };
+
+        let commands = CommandNames::new(std::iter::empty());
+        let sent = assemble(Some(&commands));
+        assert_eq!(
+            sent.assembled_prompt,
+            "> [AI] 用 `/goal` 定目标\n> 再用 `/learn` 记下来\n\n\
+             > [AI] 代码片段\n```\n/** 说明 */\n// 输入 `/plan` 开始\n```\n\n\
+             `docs/a.md · 使用 `/goal` 模式`\n> 正文没有命令\n\n\
+             先 /plan 一下，「输入 `/goal` 开始」是什么意思"
+        );
+        assert_eq!(sent.pure_prompt, prompt, "标题和自动命名用原文");
+        store.register("t", sent.entry);
+        let mut shown =
+            json!({"type":"userMessage","content":[{"type":"text","text":sent.assembled_prompt}]});
+        store.attach_item(Some("t"), &mut shown);
+        assert_eq!(shown["quotePromptText"], prompt);
+        let refs = &shown["quotedReferences"];
+        assert_eq!(refs[0]["text"], message);
+        assert_eq!(refs[1]["text"], code);
+        assert_eq!(refs[3]["promptRange"], json!(inline_range));
+        assert_eq!(
+            store
+                .naming_prompt_for_message("t", &sent.assembled_prompt, 2_000)
+                .unwrap()
+                .lines()
+                .next(),
+            Some(prompt)
+        );
+
+        // 发给 Codex、Claude 的内容一字不变，也不重复存全文。
+        let plain = assemble(None);
+        assert_eq!(
+            plain.assembled_prompt,
+            sent.assembled_prompt
+                .replace("`/goal`", "/goal")
+                .replace("`/learn`", "/learn")
+                .replace("`/plan`", "/plan")
+        );
+        assert_eq!(plain.entry.prompt_text, None);
+        assert!(plain.entry.quotes.iter().all(|quote| quote.text.is_none()));
+    }
+
     #[test]
     fn normalize_mention_cmp_path_respects_extended_prefixes_wsl_unc_and_lowercase_posix() {
         let win_case = |win: &'static str, non_win: &'static str| {
@@ -3663,6 +3795,7 @@ mod tests {
                 collapsed_separator: None,
                 client_user_message_id: cid.map(str::to_owned),
                 prompt_line_range: None,
+                prompt_text: None,
                 quotes: Vec::new(),
                 updated_at_ms: ts,
             };

@@ -2847,6 +2847,17 @@ test("LPK-root-sweep-p0-02 [LP-0630]：submitMessageEdit 全量前置校验、�
     "不支持 messageEditModelSettings 时修改模型或思考深度须拦截",
   );
 
+  assert.deepEqual(
+    rootMod
+      .validateMainMessageEditBeforeSubmit({
+        ...baseCtx,
+        quotes: [{ id: "q-file", kind: "file", sourcePath: "src/a.rs", lineStart: 3, lineEnd: 4, text: "let a = 1;" }],
+      })
+      .quotesPayload.map(({ kind, path }) => ({ kind, path })),
+    [{ kind: "file", path: "src/a.rs" }],
+    "编辑重发文件引用必须带路径，不得降级成普通代码片段",
+  );
+
   // 2) 行内短引用按 Unicode 码点（含 emoji）还原为主输入框原子芯片
   const inlineText = "😀看「短引」结尾";
   const restored = rootMod.restoreRevertedMessageEditToDraft({

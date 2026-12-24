@@ -3,6 +3,76 @@
 use super::super::*;
 use super::helpers::*;
 
+/// 引用提到 `/goal` 时，AGY 收到的命令必须带反引号，否则会进入目标模式；存档和它收到的一致，界面拿到的仍是原文。
+#[tokio::test]
+async fn quoted_commands_reach_agy_escaped_and_keep_original_text_for_display() {
+    let (_dir, ag, auth, rt) = audit_fixture(
+        r#"if(q.method==="session/prompt")globalThis.sent=q.params.prompt;
+        console.log(JSON.stringify({id:q.id,result:q.method==="fixture/state"?{sent:globalThis.sent}:{stopReason:"end_turn"}}));"#,
+        false,
+        false,
+    )
+    .await;
+    let controller = &auth.controller;
+    // AGY 更新后新增的命令来自它公布的清单，不用改代码。
+    controller
+        .engines
+        .antigravity()
+        .command_catalogs
+        .lock()
+        .await
+        .insert(
+            ("antigravity:local".into(), "cwd".into()),
+            CachedCommands {
+                at: Instant::now(),
+                commands: vec![json!({ "name": "review" })],
+                supports_native_goal: Some(true),
+            },
+        );
+    let quoted = "可以用 /goal 开始一个目标，\n再用 /review 检查";
+    let request = json!({
+        "clientUserMessageId": "m1",
+        "prompt": "先 /plan 再说",
+        "quotes": [{ "id": "q1", "kind": "message", "role": "assistant", "text": quoted }],
+    });
+
+    let mut payload = request.clone();
+    payload["threadId"] = json!(AUDIT_THREAD_ID);
+    let (_, _, entry) = controller
+        .prepare_quote_submission("send", &mut payload, false, &auth)
+        .await
+        .unwrap()
+        .unwrap();
+    ag.command("send", &payload, &auth).await.unwrap();
+    wait_until_inactive(&ag, AUDIT_THREAD_ID, AUDIT_ACTION_TIMEOUT).await;
+    let sent = elicitation_state(&rt).await["sent"][0]["text"].clone();
+    assert_eq!(
+        sent,
+        "> [AI] 可以用 `/goal` 开始一个目标，\n> 再用 `/review` 检查\n\n先 /plan 再说"
+    );
+
+    let mut item = ag.conversation(AUDIT_THREAD_ID).await.unwrap().turns[0]["items"][0].clone();
+    assert_eq!(item["content"][0]["text"], sent);
+    let quotes = controller.engines.quote_refs();
+    quotes.register(AUDIT_THREAD_ID, entry);
+    quotes.attach_item(Some(AUDIT_THREAD_ID), &mut item);
+    assert_eq!(item["quotePromptText"], "先 /plan 再说");
+    assert_eq!(item["quotedReferences"][0]["text"], quoted);
+
+    // 新建 AGY 会话同样处理；发给 Claude 的不变。
+    for (backend, escaped) in [("antigravity", true), ("claude", false)] {
+        let mut payload = request.clone();
+        payload["backend"] = json!(backend);
+        controller
+            .prepare_quote_submission("create", &mut payload, false, &auth)
+            .await
+            .unwrap();
+        let prompt = payload["prompt"].as_str().unwrap();
+        assert_eq!(prompt.contains("`/goal`"), escaped, "{backend}: {prompt}");
+    }
+    rt.client.close().await;
+}
+
 async fn enqueue_and_steer_default(
     ag: &Arc<Antigravity>,
     auth: &HarnessAuthorization,

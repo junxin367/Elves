@@ -1,4 +1,5 @@
 use super::super::*;
+use super::targets_antigravity;
 use crate::item_ref::PayloadMut;
 
 struct CrossProjectTargetContext {
@@ -602,6 +603,17 @@ impl HarnessController {
         }
     }
 
+    /// 发往 AGY 的消息，引用里要避开的命令名；其他实例不会执行引用里的命令，返回 `None`。
+    pub(crate) async fn agy_commands_in_quotes(
+        &self,
+        payload: &Value,
+    ) -> Option<antigravity::CommandNames> {
+        if !targets_antigravity(payload) {
+            return None;
+        }
+        Some(self.engines.antigravity().command_names().await)
+    }
+
     /// 校验、组装带引用的发送/编辑载荷，解析原位整文件与（Codex）行内 `@path` mention（含跨项目来源解析）并回填单源 `resolved_path`，随后序列化并暂存旁路索引。
     pub(crate) async fn prepare_quote_submission(
         &self,
@@ -637,11 +649,13 @@ impl HarnessController {
             .as_str()
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        let agy_commands = self.agy_commands_in_quotes(payload).await;
         let mut assembled = quote_refs::assemble_message_with_cross_project_paths(
             &effective_prompt,
             parsed_quotes,
             client_msg_id.clone(),
             (!cross.display_by_key.is_empty()).then_some(&cross.display_by_key),
+            agy_commands.as_ref(),
         )?;
         let title_source =
             quote_refs::default_title_source(&assembled.pure_prompt, &assembled.quotes);

@@ -13,6 +13,7 @@ import {
   parseFileMentionPath,
   quotePreviewText,
   sanitizeSingleLine,
+  serializeQuotesPayload,
 } from "./composerFileMentions";
 import type { FileMentionChip, InlineQuoteChip, SkillChip, TopQuoteCard } from "./conversationCoreModel";
 
@@ -418,22 +419,7 @@ export function buildRichClipboardHtmlFromSegments(
 
   const topQuotes = options.topQuotes;
   if (topQuotes && topQuotes.length > 0) {
-    const topBlock = formatQuotesForCopy(
-      topQuotes.map(quote => ({
-        id: quote.id,
-        kind: quote.kind,
-        text: quote.text,
-        preview: quote.preview,
-        title: quote.title,
-        role: quote.role,
-        path: quote.sourcePath,
-        lineRange: quote.lineRange,
-        lineStart: quote.lineStart,
-        lineEnd: quote.lineEnd,
-        location: quote.location,
-        fileKind: quote.fileKind,
-      })),
-    );
+    const topBlock = formatQuotesForCopy(serializeQuotesPayload(topQuotes));
     if (topBlock) {
       const escapedTop = escapeRichHtml(topBlock).replaceAll("\n", "<br>");
       return bodyHtml ? `${escapedTop}<br><br>${bodyHtml}` : escapedTop;

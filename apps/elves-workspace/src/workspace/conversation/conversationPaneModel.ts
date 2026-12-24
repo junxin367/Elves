@@ -309,27 +309,10 @@ export function resolveTranscriptItemCopyText(item: ExtendedTranscriptItem): str
     if (item.questionReplies && item.questionReplies.length > 0) {
       return item.questionReplies.map(reply => `${reply.question.trim()}\n${reply.answer ?? ""}`).join("\n\n");
     }
-    const quotedReferences =
-      item.quotes && item.quotes.length > 0
-        ? item.quotes.map(quote => ({
-            id: quote.id,
-            kind: quote.kind,
-            text: quote.text,
-            preview: quote.preview,
-            title: quote.title,
-            role: quote.role,
-            path: quote.sourcePath,
-            lineRange: quote.lineRange,
-            lineStart: quote.lineStart,
-            lineEnd: quote.lineEnd,
-            location: quote.location,
-            fileKind: quote.fileKind,
-          }))
-        : undefined;
     return resolveMessageCopyText({
       type: "userMessage",
       text: item.text ?? "",
-      ...(quotedReferences ? { quotedReferences, quotePromptText: item.text ?? "" } : { displayText: item.text ?? "" }),
+      ...(item.quotes?.length ? { quotedReferences: item.quotes, quotePromptText: item.text ?? "" } : { displayText: item.text ?? "" }),
     });
   }
   const rawText = item.text || item.errorMessage || item.errorPayload?.message || "";

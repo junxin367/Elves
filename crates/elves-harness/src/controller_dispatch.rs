@@ -9,6 +9,17 @@ use super::*;
 use crate::item_ref::PayloadMut;
 pub(super) use cross_project::rewrite_cross_project_mentions_in_prompt;
 
+/// 请求是否发往 AGY：新建看 `backend` 或 `instanceId`，已有会话看会话 ID。
+fn targets_antigravity(payload: &Value) -> bool {
+    payload["backend"] == "antigravity"
+        || payload["instanceId"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("antigravity:"))
+        || payload["threadId"]
+            .as_str()
+            .is_some_and(antigravity::Antigravity::owns_id)
+}
+
 impl HarnessController {
     pub(super) async fn call_authorized(
         &self,

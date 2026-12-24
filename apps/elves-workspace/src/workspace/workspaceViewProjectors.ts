@@ -1610,16 +1610,20 @@ function projectUserFileAttachments(raw: ThreadTurnItem): ComposerAttachmentRef[
   return out;
 }
 
-function projectUserQuotes(raw: ThreadTurnItem): { quotes: TopQuoteCard[]; inlineQuotes: InlineQuoteChip[] } {
+function projectUserQuotes(raw: ThreadTurnItem, rawText = ""): { quotes: TopQuoteCard[]; inlineQuotes: InlineQuoteChip[] } {
   const rec = raw as Record<string, unknown>;
   const rawList = Array.isArray(rec.quotedReferences) ? rec.quotedReferences : Array.isArray(rec.quotes) ? rec.quotes : [];
+  // 用户要求编辑、复制已发送消息时引用保持原文：服务端只随引用下发 120 字预览和它在消息里的行号，
+  // 在投影时按行号取回完整原文，不能拿预览当原文，否则长引用被截断、换行被压成空格。
+  const originalTexts = new Map<string, string>();
+  for (const quote of extractEditableQuotesFromItem(rec, rawText)) originalTexts.set(quote.id, quote.text);
   const quotes: TopQuoteCard[] = [];
   const inlineQuotes: InlineQuoteChip[] = [];
   for (let i = 0; i < rawList.length; i++) {
     const q = rawList[i] as Record<string, unknown> | null;
     if (!q || typeof q !== "object") continue;
     const id = readNonEmptyString(q.id) ?? `${raw.id}-quote-${i}`;
-    const text = readNonEmptyString(q.text) ?? readNonEmptyString(q.preview) ?? "";
+    const text = originalTexts.get(id) ?? readNonEmptyString(q.text) ?? readNonEmptyString(q.preview) ?? "";
     if (q.placement === "inline") {
       const rawRange = q.promptRange;
       const promptRange =
@@ -1656,6 +1660,8 @@ function projectUserQuotes(raw: ThreadTurnItem): { quotes: TopQuoteCard[]; inlin
     const section = readNonEmptyString(q.section);
     const repository = readNonEmptyString(q.repository);
     const sourceProjectId = readNonEmptyString(q.sourceProjectId);
+    const location = readNonEmptyString(q.location);
+    const fileKind = readNonEmptyString(q.fileKind);
     quotes.push({
       id,
       kind,
@@ -1667,6 +1673,8 @@ function projectUserQuotes(raw: ThreadTurnItem): { quotes: TopQuoteCard[]; inlin
       ...(section ? { section } : {}),
       ...(repository ? { repository } : {}),
       ...(sourceProjectId ? { sourceProjectId } : {}),
+      ...(location ? { location } : {}),
+      ...(fileKind ? { fileKind } : {}),
       sourceMessageId: readNonEmptyString(q.sourceMessageId),
       sourceThreadId: readNonEmptyString(q.sourceThreadId),
       lineRange,
@@ -2806,7 +2814,7 @@ function projectUserMessageItem(
   const media = projectUserMedia(raw);
   const missingImagePlaceholders = projectUserMissingImagePlaceholders(raw, backend);
   const attachments = projectUserFileAttachments(raw);
-  const { quotes, inlineQuotes } = projectUserQuotes(raw);
+  const { quotes, inlineQuotes } = projectUserQuotes(raw, rawText);
   const rec = raw as Record<string, unknown>;
   const fileMentions = projectUserFileMentions(raw);
   // 按 6072e9be6 恢复（LP-0639）：合并 raw.skills 与原生 content 中 type==="skill" 条目，保留原生 path 字面 %20 不误解码。
@@ -2841,7 +2849,6 @@ function projectUserMessageItem(
   return {
     id: raw.id,
     text,
-    ...(rawText && rawText !== text ? { rawTextForQuoteUnwrap: rawText } : {}),
     turnId,
     ...(createdAtMs !== undefined ? { createdAtMs } : {}),
     role: "user",

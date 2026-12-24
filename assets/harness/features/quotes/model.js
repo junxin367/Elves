@@ -194,7 +194,8 @@ export function quotePreviewText(quote) {
 export function normalizeQuoteInput(raw, { generateId = () => `q-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}` } = {}) {
   if (!raw || typeof raw !== "object") return null;
   let kind = VALID_KINDS.has(raw.kind) ? raw.kind : "message";
-  const path = raw.path ? normalizeWorkspaceRelativePath(raw.path) : "";
+  // 引用卡片（输入框、已发送气泡）的路径字段叫 sourcePath；这里不认它，文件、Diff、文档引用在编辑重发时会丢路径并降级成代码片段。
+  const path = normalizeWorkspaceRelativePath(raw.path || raw.sourcePath || "");
   // 项目外路径无法安全归一化时自动降级为纯文本/代码片段引用（绝不携带绝对路径）。
   if (["file", "diff", "doc"].includes(kind) && !path) {
     kind = kind === "doc" ? "message" : "code";

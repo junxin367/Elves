@@ -1,5 +1,6 @@
 use super::super::*;
 use super::cross_project::rewrite_cross_project_mentions_in_prompt;
+use super::targets_antigravity;
 use crate::item_ref::PayloadMut;
 
 /// `call_authorized_inner` 跨越后端调用所携带的后处理上下文，避免主分发函数堆积过多局部变量。
@@ -98,15 +99,7 @@ impl HarnessController {
                 .conversation_naming()
                 .remember_owner(id, &authorization.device.id);
         }
-        if naming_input.is_some()
-            && (payload["backend"] == "antigravity"
-                || payload["instanceId"]
-                    .as_str()
-                    .is_some_and(|id| id.starts_with("antigravity:"))
-                || payload["threadId"]
-                    .as_str()
-                    .is_some_and(antigravity::Antigravity::owns_id))
-        {
+        if naming_input.is_some() && targets_antigravity(payload) {
             // 只标记用户的普通输入；ACP 后续确认不能把自主目标续跑或历史编辑重放计入命名。
             PayloadMut::new(payload).set_naming_input(true);
         }
@@ -410,14 +403,7 @@ impl HarnessController {
                     .is_some_and(claude::Claude::owns_id)
             {
                 "claude"
-            } else if payload["backend"] == "antigravity"
-                || payload["instanceId"]
-                    .as_str()
-                    .is_some_and(|id| id.starts_with("antigravity:"))
-                || payload["threadId"]
-                    .as_str()
-                    .is_some_and(antigravity::Antigravity::owns_id)
-            {
+            } else if targets_antigravity(payload) {
                 "antigravity"
             } else {
                 "codex"

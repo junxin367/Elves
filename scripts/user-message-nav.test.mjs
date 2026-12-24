@@ -1917,13 +1917,39 @@ test("[LP-0562] 空文本消息复制提示「这条消息没有可复制的文�
   });
   assert.equal(qaText, "语言？\n简体中文", "问答气泡复制必须复用 resolveMessageCopyText 拼接问答文本");
 
-  const quotedUserText = paneMod.resolveTranscriptItemCopyText({
-    id: "u-quote",
-    role: "user",
-    text: "请解释这段代码",
-    quotes: [{ id: "q-1", kind: "code", text: "const x = 1;" }],
-  });
-  assert.ok(quotedUserText.includes("const x = 1;") && quotedUserText.includes("请解释这段代码"), "带引用的用户消息复制应包含引用与提问文本");
+  // 服务端只随引用下发 120 字预览和行号：复制出来仍须与发送时逐字一致，长引用、换行、文件路径、代码语言和 Diff 分区都不能丢
+  const projectorsMod = await server.ssrLoadModule("/src/workspace/workspaceViewProjectors.ts");
+  const longLine = "很长的引用内容".repeat(30);
+  const quoteBlocks = `> [AI] ${longLine}\n> 第二行\n\n\`src/a.rs:L3-L4\`\n\`\`\`rust\nlet a = 1;\nlet b = 2;\n\`\`\`\n\n\`src/b.ts:L5 (Diff · unstaged)\`\n\`\`\`diff\n+const a = 1;\n\`\`\``;
+  const quotedUserItem = quotePromptText =>
+    projectorsMod.projectTurnsToTranscript([
+      {
+        id: "t-quote",
+        status: "completed",
+        items: [
+          {
+            id: "u-quote",
+            type: "userMessage",
+            content: [{ type: "text", text: `${quoteBlocks}\n\n${quotePromptText}` }],
+            quotePromptText,
+            quotedReferences: [
+              { id: "q-1", kind: "message", role: "assistant", preview: longLine.slice(0, 120), lineRange: [0, 2] },
+              { id: "q-2", kind: "file", path: "src/a.rs", lineStart: 3, lineEnd: 4, language: "rust", preview: "let a = 1; let b = 2;", lineRange: [3, 8] },
+              { id: "q-3", kind: "diff", path: "src/b.ts", lineStart: 5, lineEnd: 5, section: "unstaged", preview: "+const a = 1;", lineRange: [9, 13] },
+              { id: "q-4", kind: "message", placement: "inline", preview: "短引", promptRange: [2, 6], lineRange: [0, 0] },
+            ],
+          },
+        ],
+      },
+    ])[0];
+  assert.equal(
+    paneMod.resolveTranscriptItemCopyText(quotedUserItem("解释「短引」这段代码")),
+    `${quoteBlocks}\n\n解释「短引」这段代码`,
+    "复制带引用的消息必须所发即所拷",
+  );
+  const { resolveTranscriptItemRichCopyHtml } = await server.ssrLoadModule("/src/workspace/conversation/conversationPaneModel.ts");
+  const richHtml = resolveTranscriptItemRichCopyHtml(quotedUserItem("解释「短引」这段代码"));
+  assert.ok(richHtml.startsWith(quoteBlocks.replaceAll(">", "&gt;").replaceAll("\n", "<br>")), "带行内标签的富文本复制同样保留完整引用块");
 
   // 2) 纯图片/无文本消息点击复制 → 明确提示「这条消息没有可复制的文字」
   const emptyUserItem = { id: "u-img-only", role: "user", text: "", media: [{ id: "img-1", kind: "image", src: "/img.png" }] };
