@@ -12,7 +12,8 @@
 //! 2. 目标环境脚本按 `<实例 Home>/.elves/hooks/<backend>/<hook-name>.<ext>` 1:1 落盘，纯标准输入/输出处理 JSON，
 //!    不依赖 Elves 后台服务在线或回环端口，命令内置存在性短路包装（脚本或二进制缺失时立即输出 `{}` 并以 `0` 退出）：
 //!    - WSL 发行版实例落盘 `.py` 并由 `test -f ... && python3 ... || printf '{}'` 驱动；
-//!    - Windows 与 macOS 本机实例（v2 默认改由 `agy acp` 进程级注入 `AGY_CLI_BACKGROUND_TASK_IDLE_NUDGE_SECONDS=90`，停用全局自动注入并自动清理历史 v1 条目；仅在设置页手动安装时启用）：
+//!    - 全部实例（本机与 WSL）v3 默认改由 `agy acp` 进程级注入 `AGY_CLI_BACKGROUND_TASK_IDLE_NUDGE_SECONDS=90`，停用全局自动注入并自动清理历史 v1/v2 条目；脚本仅在设置页手动安装时落盘；
+//!    - Windows 与 macOS 本机实例：
 //!      Windows 落盘无引号 `pushd` 包装的 `.cmd`，macOS 落盘 `/bin/sh` 包装的 `.sh`（避免未装 Xcode CLT 的 Mac 触发 `/usr/bin/python3` 系统安装弹窗），
 //!      内部统一经 `resolve_callback_executable` 调用原生回调入口（Windows 优先 `elves-callback.exe` 回退 `elves.exe`，macOS 调用 `Elves.app/Contents/MacOS/elves`，零 Python 依赖）；
 //!      经 `agy.exe 1.6.2` 二进制复核：`hookexec.newShellCommand`（`0x141e9e820`）仅设置 `SysProcAttr.CmdLine = "cmd /s /c \"...\""`，未设置 `HideWindow` 或 `CREATE_NO_WINDOW`（`0x08000000`），`hookexec.(*LocalCommandRunner).Run` 亦未修改 `SysProcAttr`。
