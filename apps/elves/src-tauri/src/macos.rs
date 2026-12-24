@@ -32,6 +32,7 @@ use tauri::{
 use url::{Origin, Url};
 
 use crate::appearance::{AppBarAppearance, ThemeSnapshot, TitlebarTheme};
+use crate::desktop_updates::{self, DesktopUpdateCoordinator, DesktopUpdateSnapshot};
 use crate::macos_cache::MacCacheGateway;
 use crate::resource_cache::{CACHE_BOOTSTRAP, CacheInfo, ResourceCache};
 use crate::settings::{self, Settings, WindowState};
@@ -60,6 +61,7 @@ const COOKIE_VERIFY_MAX_ATTEMPTS: usize = 20;
 const COOKIE_VERIFY_INTERVAL: Duration = Duration::from_millis(15);
 
 const MENU_ABOUT_ID: &str = "macos_open_about";
+const MENU_CHECK_UPDATES_ID: &str = "macos_check_updates";
 const MENU_SHOW_ID: &str = "macos_show_main";
 const MENU_ADD_FOLDER_ID: &str = "macos_add_folder";
 const MENU_MANAGER_ID: &str = "macos_open_proxy_manager";
@@ -190,6 +192,7 @@ struct MacClientState {
     unread_badge: Mutex<Option<u32>>,
     /// 原生菜单「打开文件夹」完成后登记的待跳转项目，由前端显式确认消费。
     project_navigation: Mutex<Option<ProjectNavigation>>,
+    desktop_updates: Arc<DesktopUpdateCoordinator>,
     adding_folder: AtomicBool,
     bootstrap_in_flight: AtomicBool,
     exiting: AtomicBool,
@@ -203,6 +206,7 @@ impl MacClientState {
         settings_path: PathBuf,
         settings: Settings,
         cache: Arc<ResourceCache>,
+        desktop_updates: Arc<DesktopUpdateCoordinator>,
         window_sequence: u64,
     ) -> Self {
         Self {
@@ -226,6 +230,7 @@ impl MacClientState {
             focus_sequence: AtomicU64::new(1),
             unread_badge: Mutex::new(None),
             project_navigation: Mutex::new(None),
+            desktop_updates,
             adding_folder: AtomicBool::new(false),
             bootstrap_in_flight: AtomicBool::new(false),
             exiting: AtomicBool::new(false),
@@ -1362,6 +1367,13 @@ fn build_macos_menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
         true,
         None::<&str>,
     )?)?;
+    app_submenu.append(&MenuItem::with_id(
+        app,
+        MENU_CHECK_UPDATES_ID,
+        "检查更新...",
+        true,
+        None::<&str>,
+    )?)?;
     app_submenu.append(&PredefinedMenuItem::separator(app)?)?;
     app_submenu.append(&MenuItem::with_id(
         app,
@@ -1448,10 +1460,11 @@ fn build_macos_menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
 }
 
 fn build_tray(app: &tauri::App) -> tauri::Result<()> {
-    let entries: [(&str, String); 5] = [
+    let entries: [(&str, String); 6] = [
         (MENU_SHOW_ID, format!("显示 {TITLE}")),
         (MENU_ADD_FOLDER_ID, "打开文件夹...".to_owned()),
         (MENU_MANAGER_ID, "打开代理管理器".to_owned()),
+        (MENU_CHECK_UPDATES_ID, "检查更新...".to_owned()),
         (MENU_RELOAD_ID, "重新加载工作区".to_owned()),
         (MENU_QUIT_ID, format!("退出 {TITLE}")),
     ];
@@ -1599,29 +1612,13 @@ fn open_macos_about_window(app: &tauri::AppHandle) {
     });
 }
 
-/// 构造与 Windows `desktop_updates::DesktopUpdateSnapshot` 同构的快照，
-/// 确保主导航更新组件在 macOS 下平稳保持 `idle` 隐藏态且不弹出错误提示。
-fn macos_update_snapshot() -> Value {
-    json!({
-        "supported": false,
-        "platform": "macos",
-        "stateSeq": 0,
-        "status": "idle",
-        "currentVersion": env!("CARGO_PKG_VERSION"),
-        "currentBuild": crate::updates::current_build_number(),
-        "latestVersion": Value::Null,
-        "latestBuild": Value::Null,
-        "installerName": Value::Null,
-        "downloadedBytes": 0,
-        "totalBytes": 0,
-        "bytesPerSecond": 0,
-        "progressPercent": 0,
-        "error": Value::Null,
-        "noticeSeq": 0,
-        "noticeMessage": Value::Null,
-        "noticeIsError": false,
-        "visibleOnError": false
-    })
+fn trigger_macos_manual_update_check(app: &tauri::AppHandle) {
+    show_and_focus_main(app);
+    let coordinator = app.state::<Arc<MacClientState>>().desktop_updates.clone();
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = desktop_updates::run_check(app_handle, MAIN_WINDOW_LABEL, coordinator, true).await;
+    });
 }
 
 fn attach_shared_window_bridges<'a>(
@@ -2230,34 +2227,43 @@ fn client_project_navigation(
     Ok(pending.clone())
 }
 
-fn macos_update_command(webview: &tauri::Webview, state: &MacClientState) -> Result<Value, String> {
-    ensure_workspace_caller(webview, state, true, false)?;
-    Ok(macos_update_snapshot())
-}
-
 #[tauri::command]
 fn client_update_state(
     webview: tauri::Webview,
     state: tauri::State<'_, Arc<MacClientState>>,
-) -> Result<Value, String> {
-    macos_update_command(&webview, &state)
+) -> Result<DesktopUpdateSnapshot, String> {
+    ensure_workspace_caller(&webview, &state, true, false)?;
+    Ok(state.desktop_updates.snapshot())
 }
 
 #[tauri::command]
 fn client_update_action(
+    app: tauri::AppHandle,
     webview: tauri::Webview,
     state: tauri::State<'_, Arc<MacClientState>>,
     _action: Option<String>,
-) -> Result<Value, String> {
-    macos_update_command(&webview, &state)
+) -> Result<DesktopUpdateSnapshot, String> {
+    ensure_workspace_caller(&webview, &state, true, false)?;
+    Ok(desktop_updates::trigger_user_action(
+        app,
+        MAIN_WINDOW_LABEL,
+        state.desktop_updates.clone(),
+    ))
 }
 
 #[tauri::command]
 fn client_update_check(
+    app: tauri::AppHandle,
     webview: tauri::Webview,
     state: tauri::State<'_, Arc<MacClientState>>,
-) -> Result<Value, String> {
-    macos_update_command(&webview, &state)
+) -> Result<DesktopUpdateSnapshot, String> {
+    ensure_workspace_caller(&webview, &state, true, false)?;
+    let coordinator = state.desktop_updates.clone();
+    let current = coordinator.snapshot();
+    tauri::async_runtime::spawn(async move {
+        let _ = desktop_updates::run_check(app, MAIN_WINDOW_LABEL, coordinator, true).await;
+    });
+    Ok(current)
 }
 
 #[tauri::command]
@@ -2277,10 +2283,12 @@ pub fn run() -> anyhow::Result<()> {
     let settings_path = desktop_settings_path();
     let loaded_settings = settings::load(&settings_path).unwrap_or_default();
     let cache = ResourceCache::new(desktop_cache_dir()).context("初始化 macOS 网页资源缓存失败")?;
+    let desktop_updates = Arc::new(DesktopUpdateCoordinator::new(desktop_data_dir()));
     let client_state = Arc::new(MacClientState::new(
         settings_path,
         loaded_settings.clone(),
         cache,
+        desktop_updates,
         1,
     ));
 
@@ -2316,6 +2324,7 @@ pub fn run() -> anyhow::Result<()> {
             app.set_menu(menu)?;
             app.on_menu_event(|app_handle, event| match event.id().as_ref() {
                 MENU_ABOUT_ID => open_macos_about_window(app_handle),
+                MENU_CHECK_UPDATES_ID => trigger_macos_manual_update_check(app_handle),
                 MENU_SHOW_ID => show_and_focus_main(app_handle),
                 MENU_ADD_FOLDER_ID => add_folder(app_handle),
                 MENU_MANAGER_ID => open_proxy_manager(),
@@ -2413,6 +2422,18 @@ pub fn run() -> anyhow::Result<()> {
                     .exiting
                     .load(Ordering::Acquire)
             }));
+            let update_exit_app = app_handle.clone();
+            desktop_updates::spawn_background_tasks(
+                app_handle.clone(),
+                MAIN_WINDOW_LABEL,
+                client_state.desktop_updates.clone(),
+                move || {
+                    update_exit_app
+                        .state::<Arc<MacClientState>>()
+                        .exiting
+                        .load(Ordering::Acquire)
+                },
+            );
             start_local_bootstrap(app_handle);
             Ok(())
         })
@@ -2483,8 +2504,12 @@ mod tests {
 
     #[test]
     fn macos_update_snapshot_matches_desktop_update_contract() {
-        let snap = macos_update_snapshot();
-        assert_eq!(snap["supported"], false);
+        let snap = serde_json::to_value(DesktopUpdateSnapshot::initial(
+            env!("CARGO_PKG_VERSION"),
+            crate::updates::current_build_number(),
+        ))
+        .unwrap();
+        assert!(snap.get("supported").is_none());
         assert_eq!(snap["status"], "idle");
         assert_eq!(snap["currentVersion"], env!("CARGO_PKG_VERSION"));
         assert!(snap["currentBuild"].as_u64().unwrap_or(0) >= 1);
@@ -2545,6 +2570,7 @@ mod tests {
             PathBuf::from("/tmp/settings.json"),
             Settings::default(),
             ResourceCache::new(cache_dir.to_path_buf()).unwrap(),
+            Arc::new(DesktopUpdateCoordinator::new(cache_dir.to_path_buf())),
             3,
         )
     }

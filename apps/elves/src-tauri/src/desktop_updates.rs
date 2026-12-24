@@ -230,7 +230,8 @@ impl DesktopUpdateCoordinator {
                             inner.snapshot.status = "idle".into();
                         }
                         inner.snapshot.set_error_notice(format!(
-                            "发现新版本 v{version_label}，但该发行版暂未提供 Windows 安装包"
+                            "发现新版本 v{version_label}，但该发行版暂未提供 {}",
+                            updates::current_platform_installer_label()
                         ));
                     } else if inner.snapshot.status == "checking" {
                         inner.snapshot.status = "idle".into();
@@ -340,9 +341,10 @@ impl DesktopUpdateCoordinator {
                     return ActionPlan::CheckManual;
                 };
                 let Some(installer) = release.installer.clone() else {
-                    inner
-                        .snapshot
-                        .set_error_notice("当前发行版缺少可下载的 Windows 安装包");
+                    inner.snapshot.set_error_notice(format!(
+                        "当前发行版缺少可下载的 {}",
+                        updates::current_platform_installer_label()
+                    ));
                     inner.snapshot.bump_seq();
                     return ActionPlan::Noop(inner.snapshot.clone());
                 };

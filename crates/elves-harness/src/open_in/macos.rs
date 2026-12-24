@@ -314,8 +314,11 @@ pub(crate) fn render_instance_login_command_script(
         None => None,
     };
 
+    let capture_agy_email =
+        spec.disable_agy_auto_update && !spec.interactive_agy_onboarding && quoted_sig.is_some();
     let title = sanitize_terminal_title(spec.window_title);
-    let mut script = String::from("#!/bin/zsh -l\nset -u\nself_script=\"$0\"\nsignaled=0\n");
+    let mut script =
+        String::from("#!/bin/zsh -l\nset -u\nself_script=\"$0\"\nsignaled=0\nlogin_log=\"\"\n");
     if !title.is_empty() {
         script.push_str(&format!(
             "printf '\\033]0;%s\\007' {}\n",
@@ -335,7 +338,7 @@ pub(crate) fn render_instance_login_command_script(
     };
     if let Some(ref sig_q) = quoted_sig {
         script.push_str(&format!(
-            "cleanup_on_exit() {{\n  rm -f -- \"$self_script\" 2>/dev/null || true\n  if [ \"$signaled\" -eq 0 ]; then\n    sig={sig_q}\n    (printf '{default_trap_state}\\n' > \"${{sig}}.tmp\" && mv -f \"${{sig}}.tmp\" \"$sig\") 2>/dev/null || true\n  fi\n}}\ntrap cleanup_on_exit EXIT HUP INT TERM\n"
+            "cleanup_on_exit() {{\n  rm -f -- \"$self_script\" 2>/dev/null || true\n  if [ -n \"$login_log\" ]; then rm -f -- \"$login_log\" 2>/dev/null || true; fi\n  if [ \"$signaled\" -eq 0 ]; then\n    sig={sig_q}\n    (printf '{default_trap_state}\\n' > \"${{sig}}.tmp\" && mv -f \"${{sig}}.tmp\" \"$sig\") 2>/dev/null || true\n  fi\n}}\ntrap cleanup_on_exit EXIT HUP INT TERM\n"
         ));
     } else {
         script.push_str(
@@ -351,12 +354,21 @@ pub(crate) fn render_instance_login_command_script(
             "echo '正在启动 Antigravity CLI，请按界面提示依次完成登录与首次引导；完成后输入 /exit 或按 Ctrl+C 退出并关闭窗口，回到 Elves 将自动刷新状态。'\necho ''\n",
         );
     }
-    script.push_str(&shell_single_quote(exe));
+    let mut cmd_invocation = shell_single_quote(exe);
     for arg in spec.args {
-        script.push(' ');
-        script.push_str(&shell_single_quote(arg));
+        cmd_invocation.push(' ');
+        cmd_invocation.push_str(&shell_single_quote(arg));
     }
-    script.push_str("\ncode=$?\necho ''\n");
+    if capture_agy_email {
+        // 使用 macOS 系统自带 `/usr/bin/script -q` 分配真实 PTY 伪终端镜像输出（零 Python 依赖、100% 保持原生 TTY 交互与退出码），
+        // 仅在退出码为 0 时剥离 ANSI 控制序列提取 `Logged in as <email>` 写入信号文件，临时日志随 EXIT trap 立即销毁。
+        script.push_str(&format!(
+            "login_log=\"$(mktemp \"${{TMPDIR:-/tmp}}/elves-agy-login.XXXXXX\" 2>/dev/null || printf '')\"\nif [ -n \"$login_log\" ] && [ -x /usr/bin/script ]; then\n  /usr/bin/script -q \"$login_log\" {cmd_invocation}\n  code=$?\nelse\n  {cmd_invocation}\n  code=$?\nfi\necho ''\n"
+        ));
+    } else {
+        script.push_str(&cmd_invocation);
+        script.push_str("\ncode=$?\necho ''\n");
+    }
     if spec.interactive_agy_onboarding {
         if let Some(ref sig_q) = quoted_sig {
             script.push_str(&format!(
@@ -367,9 +379,15 @@ pub(crate) fn render_instance_login_command_script(
     } else {
         script.push_str("if [ \"$code\" -eq 0 ]; then\n");
         if let Some(ref sig_q) = quoted_sig {
-            script.push_str(&format!(
-                "  signaled=1\n  sig={sig_q}\n  (printf 'ok\\n' > \"${{sig}}.tmp\" && mv -f \"${{sig}}.tmp\" \"$sig\") 2>/dev/null || true\n"
-            ));
+            if capture_agy_email {
+                script.push_str(&format!(
+                    "  agy_email=\"\"\n  if [ -n \"$login_log\" ] && [ -f \"$login_log\" ]; then\n    agy_email=\"$(LC_ALL=C tr -d '\\r' < \"$login_log\" | sed -E $'s/\\x1b\\[[0-9;?]*[ -/]*[@-~]//g' | sed -nE 's/.*[Ll]ogged in as ([^[:space:]<>()\"'\\''\\,;]+@[^[:space:]<>()\"'\\''\\,;]+).*/\\1/p' | tail -n 1 | sed -E 's/[.:;,]+$//')\"\n  fi\n  signaled=1\n  sig={sig_q}\n  if [ -n \"$agy_email\" ]; then\n    (printf 'ok\\nemail=%s\\n' \"$agy_email\" > \"${{sig}}.tmp\" && mv -f \"${{sig}}.tmp\" \"$sig\") 2>/dev/null || true\n  else\n    (printf 'ok\\n' > \"${{sig}}.tmp\" && mv -f \"${{sig}}.tmp\" \"$sig\") 2>/dev/null || true\n  fi\n"
+                ));
+            } else {
+                script.push_str(&format!(
+                    "  signaled=1\n  sig={sig_q}\n  (printf 'ok\\n' > \"${{sig}}.tmp\" && mv -f \"${{sig}}.tmp\" \"$sig\") 2>/dev/null || true\n"
+                ));
+            }
         }
         script.push_str("  echo '登录已完成，正在关闭窗口…'\n  exit 0\nelse\n");
         if let Some(ref sig_q) = quoted_sig {
@@ -755,9 +773,25 @@ mod tests {
         .expect("应生成受控 macOS 实例登录脚本");
         assert!(login_ok.starts_with("#!/bin/zsh -l\n"));
         assert!(login_ok.contains("export AGY_CLI_DISABLE_AUTO_UPDATE='true'"));
-        assert!(login_ok.contains("'/opt/homebrew/bin/agy' 'login'"));
+        assert!(
+            login_ok.contains("/usr/bin/script -q \"$login_log\" '/opt/homebrew/bin/agy' 'login'")
+        );
+        assert!(login_ok.contains("printf 'ok\\nemail=%s\\n' \"$agy_email\""));
         assert!(login_ok.contains("echo '登录已完成，正在关闭窗口…'\n  exit 0"));
         assert!(login_ok.contains("read -r _"));
         assert!(!login_ok.contains("python3"));
+
+        let codex_login = render_instance_login_command_script(&MacosLoginScriptSpec {
+            executable: "/Users/dev/.local/bin/codex",
+            args: &["login"],
+            home_dir: Path::new("/Users/dev"),
+            window_title: "Codex 登录 · 本机",
+            disable_agy_auto_update: false,
+            interactive_agy_onboarding: false,
+            signal_path: Some(Path::new("/Users/dev/.elves/login-signals/codex-1.done")),
+        })
+        .expect("应生成受控 Codex 登录脚本");
+        assert!(!codex_login.contains("/usr/bin/script"));
+        assert!(!codex_login.contains("agy_email"));
     }
 }
