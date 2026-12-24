@@ -34,7 +34,12 @@ import {
   shouldSuppressPaneAutoRead,
 } from "./conversationPaneModel";
 import type { PromptSubmitPayload } from "./PromptComposer";
-import { applyMobileComposerRevealStyle, canMobileComposerCollapseNow } from "./useMobileComposerScroll";
+import {
+  applyMobileComposerRevealStyle,
+  canMobileComposerCollapseNow,
+  readLiveMobileComposerReveal,
+  resolveComposerInputNaturalHeight,
+} from "./useMobileComposerScroll";
 import type { ConversationMessageActionCapabilities } from "./UserMessageLayers";
 
 export type { ResolvePaneMessageActionsInput };
@@ -333,14 +338,19 @@ export function usePaneComposerScroll({
       },
       getInputHeight: () => {
         const inputEl = composerDockRef.current?.querySelector<HTMLElement>(".composer-input");
-        return inputEl?.firstElementChild?.scrollHeight ?? 80;
+        const measured = resolveComposerInputNaturalHeight(inputEl);
+        return measured > 0 ? measured : 80;
       },
-      onApplyRevealStyle: reveal => {
+      getLiveReveal: () => {
+        const inputEl = composerDockRef.current?.querySelector<HTMLElement>(".composer-input");
+        return readLiveMobileComposerReveal(inputEl);
+      },
+      onApplyRevealStyle: (reveal, styleOptions) => {
         const dockEl = composerDockRef.current;
         if (!dockEl) return;
         const formEl = dockEl.querySelector<HTMLElement>("form.composer, [data-role='prompt-composer']");
         const inputEl = dockEl.querySelector<HTMLElement>(".composer-input");
-        applyMobileComposerRevealStyle(inputEl, formEl, reveal);
+        applyMobileComposerRevealStyle(inputEl, formEl, reveal, styleOptions);
       },
       onCollapsedChange: collapsed => setInternalMobileScrollCollapsed(collapsed),
       onRecheckFollowAtBottom: () => {
@@ -359,14 +369,14 @@ export function usePaneComposerScroll({
     }),
   );
 
-  // 切会话、进入审批态或跨越 760px 切回桌面端时同步恢复展开输入区（LP-0523）
+  // 切会话、进入审批态或跨越 760px 切回桌面端时同步恢复展开输入区（LP-0523，非动画瞬时复位）
   useEffect(() => {
-    composerScrollController.expand({ recheckFollow: false });
+    composerScrollController.expand({ recheckFollow: false, animated: false });
   }, [composerScrollController, sessionKey]);
 
   useEffect(() => {
     if (hasActiveDock) {
-      composerScrollController.expand({ recheckFollow: false });
+      composerScrollController.expand({ recheckFollow: false, animated: false });
     }
   }, [composerScrollController, hasActiveDock]);
 
@@ -412,24 +422,24 @@ export function usePaneComposerScroll({
 
   const handleBeforeJumpToBottom = useCallback(() => {
     jumpingToBottomRef.current = true;
-    composerScrollController.expand({ recheckFollow: false });
+    composerScrollController.expand({ recheckFollow: false, animated: true });
   }, [composerScrollController, jumpingToBottomRef]);
 
   const handleExpandComposerAtBottom = useCallback(() => {
-    composerScrollController.expand({ recheckFollow: false });
+    composerScrollController.expand({ recheckFollow: false, animated: true });
     props.onExpandComposerAtBottom?.();
   }, [composerScrollController, props]);
 
   const handleExpandComposerForQuote = useCallback(() => {
-    composerScrollController.expand({ recheckFollow: true });
+    composerScrollController.expand({ recheckFollow: true, animated: true });
   }, [composerScrollController]);
 
   const handleDockStageClick = useCallback(
     (event: React.MouseEvent<HTMLDivElement>) => {
       // 按 6072e9be6 恢复（LP-0487）：旧位置 assets/harness/features/composer/composer.js:266-271
-      // 折叠态下点击表单空白区域展开输入区后立即聚焦编辑框。
+      // 折叠态下点击表单空白区域平滑展开输入区后立即聚焦编辑框。
       if (composerScrollController.getReveal() < 1 && (event.target === event.currentTarget || (event.target as HTMLElement)?.tagName === "FORM")) {
-        composerScrollController.expand();
+        composerScrollController.expand({ animated: true });
         const promptEl = composerDockRef.current?.querySelector<HTMLElement>('.composer .prompt-editor, .composer [data-role="prompt-textarea"]');
         focusPromptEditorWithGuard(promptEl as Parameters<typeof focusPromptEditorWithGuard>[0], { intent: "user-edit" });
       }

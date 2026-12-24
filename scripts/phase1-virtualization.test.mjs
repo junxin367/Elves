@@ -1276,22 +1276,24 @@ test("2026-12-21 回归（安卓远程会话上滑跳变）：程序滚动抑制
     "从跟底态首次上滑脱附瞬间必须同步捕获阅读锚点，消除首帧 scroll 前的锚点真空期",
   );
   const bodyPartsSrc = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/workspace/conversation/ComposerBodyParts.tsx"), "utf8");
-  assert.match(bodyPartsSrc, /var\(--composer-rows,0fr\)/, "ComposerBodyParts 折叠态必须消费 --composer-rows 跟手渐进高度");
   assert.match(
     bodyPartsSrc,
-    /!mobileScrollCollapsed && "max-\[760px\]:transition-\[grid-template-rows,opacity\]/,
-    "仅展开回 1fr 时启用 180ms 过渡，渐进折叠零滞后",
+    /max-\[760px\]:grid-rows-\[var\(--composer-rows,1fr\)\]/,
+    "ComposerBodyParts 必须静态绑定 var(--composer-rows,1fr) 作为单一安全回退，杜绝移除变量瞬间塌缩为 0fr",
+  );
+  assert.doesNotMatch(bodyPartsSrc, /var\(--composer-rows,0fr\)/, "严禁按 React 异步状态切换 0fr 回退引发 75px->0px->80px 重复缩放跳动");
+  assert.match(
+    bodyPartsSrc,
+    /data-\[composer-animating=true\]:max-\[760px\]:transition-\[grid-template-rows,opacity\]/,
+    "仅在受控自动展开（data-composer-animating=true）时启用 180ms 过渡，跟手滑动全程零过渡滞后",
   );
   const promptControlsSrc = readFileSync(path.join(repoRoot, "apps/elves-workspace/src/workspace/conversation/PromptComposerControls.tsx"), "utf8");
-  assert.match(promptControlsSrc, /var\(--composer-toolbar-gap,0px\)/, "PromptComposerControls 工具栏间距必须消费 --composer-toolbar-gap 避免 -2px 瞬跳");
+  assert.match(promptControlsSrc, /var\(--composer-toolbar-gap,6px\)/, "PromptComposerControls 工具栏间距必须静态绑定 var(--composer-toolbar-gap,6px) 零跳变");
 });
 
 test("2026-12-21 边界加固回归：同帧未结算用户滚动与 ResizeObserver 排版位移正交分离、滚出视口锚点即刻晋升、无锚点时不误跳慢帧回声与移动端折叠非有限数值防护", async () => {
-  const { applyMobileComposerRevealStyle } = await import(
-    new URL("../apps/elves-workspace/src/workspace/conversation/useMobileComposerScroll.ts", import.meta.url).href
-  );
-  const { createComposerScrollController } = await import(
-    new URL("../apps/elves-workspace/src/workspace/conversation/conversationPaneModel.ts", import.meta.url).href
+  const { applyMobileComposerRevealStyle, createComposerScrollController } = await importWorkspaceModule(
+    "apps/elves-workspace/src/workspace/conversation/useMobileComposerScroll.ts",
   );
 
   const prevHtmlElement = globalThis.HTMLElement;

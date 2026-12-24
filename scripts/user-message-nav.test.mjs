@@ -2538,11 +2538,11 @@ test("[LP-0487] 手机端 <=760px mountMobileComposerScroll 8 类手势绑定、
   }
   assert.equal(mediaQuery.listenerCount("change"), 1, "mediaQuery 必须注册 change 监听");
 
-  // 2) 手机端上滑 wheel 渐进折叠，更新 --composer-rows / --composer-reveal / --composer-toolbar-gap / pointerEvents
+  // 2) 手机端上滑 wheel 渐进折叠，按像素级线性轨道更新 --composer-rows / --composer-reveal / --composer-toolbar-gap / pointerEvents
   messagesEl.dispatch("wheel", { deltaY: -80, deltaX: 0, deltaMode: 0, ctrlKey: false, defaultPrevented: false, target: messagesEl });
   assert.equal(handle.collapsed, true, "手机端上滑后应进入折叠态");
   assert.equal(inputStyle.get("--composer-reveal"), "0.5");
-  assert.equal(inputStyle.get("--composer-rows"), "0.5fr");
+  assert.equal(inputStyle.get("--composer-rows"), "40px");
   assert.equal(formStyle.get("--composer-toolbar-gap"), "3px");
   assert.equal(inputStyle.pointerEvents, "");
   // 继续上滑至完全折叠（reveal=0）
@@ -4074,4 +4074,143 @@ test("用户消息导航定位蓝光仅覆盖消息框本身尺寸（.user-bubbl
   const peakStep = pulseKeyframes.at(-1).steps.find(step => step.keys.includes("18%"));
   const peakShadow = peakStep?.declarations.find(decl => decl.prop === "box-shadow")?.value ?? "";
   assert.match(peakShadow, /\binset\b[\s\S]*1\.5px/, `18% 峰值发光须使用 inset 内嵌描边防止超出气泡边界，实得：${peakShadow}`);
+});
+
+test("移动端会话滑动编辑区像素级线性轨道、从半展开起点平滑补完零 0px 塌缩、反向手势实时接管与触底重附着回归", async () => {
+  const server = await getPaneScrollSsrServer();
+  const mobileScrollMod = await server.ssrLoadModule("/src/workspace/conversation/useMobileComposerScroll.ts");
+  const paneMod = await server.ssrLoadModule("/src/workspace/conversation/ConversationPane.tsx");
+  const scrollAnchorMod = await server.ssrLoadModule("/src/engines/virtual/scrollAnchor.ts");
+  const pmBridgeMod = await server.ssrLoadModule("/src/workspace/conversation/prosemirrorPromptBridge.ts");
+  const pmBridgeHelpersMod = await server.ssrLoadModule("/src/workspace/conversation/prosemirrorPromptBridgeHelpers.ts");
+
+  const makeAnimatedDomMock = (naturalHeight = 80) => {
+    const styleMap = new Map();
+    const attrs = new Map();
+    const listeners = new Map();
+    let liveRectHeight = naturalHeight;
+    return {
+      get liveRectHeight() {
+        return liveRectHeight;
+      },
+      set liveRectHeight(v) {
+        liveRectHeight = v;
+      },
+      styleMap,
+      attrs,
+      offsetHeight: naturalHeight,
+      style: {
+        pointerEvents: "",
+        setProperty(k, v) {
+          styleMap.set(k, v);
+        },
+        removeProperty(k) {
+          styleMap.delete(k);
+        },
+        getPropertyValue(k) {
+          return styleMap.get(k) ?? "";
+        },
+      },
+      querySelector() {
+        return { offsetHeight: naturalHeight, scrollHeight: naturalHeight, style: { height: `${naturalHeight}px` } };
+      },
+      getBoundingClientRect() {
+        return { height: liveRectHeight };
+      },
+      setAttribute(k, v) {
+        attrs.set(k, v);
+      },
+      removeAttribute(k) {
+        attrs.delete(k);
+      },
+      getAttribute(k) {
+        return attrs.get(k) ?? null;
+      },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) {
+        listeners.get(type)?.delete(fn);
+      },
+      emitTransitionEnd(propertyName = "grid-template-rows") {
+        for (const fn of [...(listeners.get("transitionend") ?? [])]) {
+          fn({ target: this, propertyName });
+        }
+      },
+    };
+  };
+
+  const inputMock = makeAnimatedDomMock(80);
+  const formMock = makeAnimatedDomMock(136);
+
+  const ctrl = paneMod.createComposerScrollController({
+    enabled: true,
+    isNarrowViewport: () => true,
+    canCollapseNow: () => true,
+    getInputHeight: () => mobileScrollMod.resolveComposerInputNaturalHeight(inputMock) || 80,
+    getLiveReveal: () => mobileScrollMod.readLiveMobileComposerReveal(inputMock),
+    onApplyRevealStyle: (reveal, opts) => mobileScrollMod.applyMobileComposerRevealStyle(inputMock, formMock, reveal, opts),
+  });
+
+  // 1) 跟手折叠与展开全程为像素级线性轨道且不挂 data-composer-animating，推满 reveal=1 同步移除 --composer-rows 回落静态 1fr
+  ctrl.scrollConversation(-100, { scrollTop: 300, scrollHeight: 1200, clientHeight: 600 });
+  assert.equal(ctrl.getReveal(), 0.375);
+  assert.equal(inputMock.styleMap.get("--composer-rows"), "30px", "折叠期须写入真实像素轨道消除 Blink 0.5fr 二次方裁切畸变");
+  assert.equal(inputMock.getAttribute("data-composer-animating"), null, "手势跟手期间严禁启用 CSS transition");
+  inputMock.liveRectHeight = 30;
+
+  // 2) 半展开态（30px）松手触底触发 animated 补完展开：必须锁存 30px 起点过渡至 80px（严禁归零到 0px），transitionend 后归还 1fr
+  ctrl.expand({ recheckFollow: false, animated: true });
+  assert.equal(inputMock.getAttribute("data-composer-animating"), "true", "自动补完展开须开启 data-composer-animating");
+  assert.equal(inputMock.styleMap.get("--composer-rows"), "80px", "过渡目标须为同单位 80px 确保从 30px 线性插值到 80px");
+  assert.equal(formMock.styleMap.get("--composer-toolbar-gap"), "6px");
+
+  // 3) 过渡中途（例如插值到 56px，对应 reveal=0.7）手指再次按住反向拉动 -16px（-0.1）：须从实时 0.7 无缝接管到 0.6（48px）并立即关闭动画
+  inputMock.liveRectHeight = 56;
+  ctrl.scrollConversation(-16, { scrollTop: 300, scrollHeight: 1200, clientHeight: 600 });
+  assert.equal(inputMock.getAttribute("data-composer-animating"), null, "手指中途接管必须立即关闭 CSS transition");
+  assert.ok(Math.abs(ctrl.getReveal() - 0.6) < 1e-6, `反向打断须从实时插值 0.7 无缝衔接至 0.6，实得：${ctrl.getReveal()}`);
+  assert.equal(inputMock.styleMap.get("--composer-rows"), "48px");
+
+  // 4) 再次触发 animated 展开并在 transitionend 正常结算后移除 --composer-rows 交回 1fr 自适应轨道
+  inputMock.liveRectHeight = 48;
+  ctrl.expand({ recheckFollow: false, animated: true });
+  assert.equal(inputMock.getAttribute("data-composer-animating"), "true");
+  inputMock.emitTransitionEnd("grid-template-rows");
+  assert.equal(inputMock.getAttribute("data-composer-animating"), null, "transitionend 后须移除动画标记");
+  assert.equal(inputMock.styleMap.has("--composer-rows"), false, "动画结算后须移除内联像素轨道交回 1fr 自适应多行输入");
+
+  // 5) scrollAnchor.reengageAtBottomIfUnblocked：松手触底补完展开后原子恢复 autoFollow 与展开保护容差
+  let reengaged = 0;
+  const anchor = scrollAnchorMod.createScrollAnchorController({
+    initialAutoFollow: false,
+    isBlockedFromReengage: () => ctrl.isCollapsed(),
+    onReengage: () => {
+      reengaged += 1;
+    },
+  });
+  ctrl.scrollConversation(-80, { scrollTop: 580, scrollHeight: 1200, clientHeight: 600 });
+  anchor.reengageAtBottomIfUnblocked({ scrollTop: 590, scrollHeight: 1200, clientHeight: 600, nowMs: 100 });
+  assert.equal(anchor.getState().autoFollow, false, "输入区仍处于折叠 blocked 态时不得重附着");
+  ctrl.expand({ recheckFollow: false, animated: true });
+  inputMock.emitTransitionEnd("grid-template-rows");
+  anchor.reengageAtBottomIfUnblocked({ scrollTop: 590, scrollHeight: 1200, clientHeight: 600, nowMs: 120 });
+  assert.equal(anchor.getState().autoFollow, true, "底部松手补完展开解除 blocked 后须原子恢复贴底自动跟随");
+  assert.equal(reengaged, 1);
+
+  // 6) ProseMirror 同栈测高元数据标记：peekPromptInputMeta 不提前销毁记录，markPromptInputMetaHeightSynced 准确写入已同步文本
+  const hostKey = {};
+  pmBridgeHelpersMod.lastInputMetaByElement.set(hostKey, {
+    inputType: "insertParagraph",
+    isHistoryStep: false,
+    syncSource: "user",
+    caretAtEnd: true,
+  });
+  const peeked = pmBridgeMod.peekPromptInputMeta(hostKey);
+  assert.equal(peeked?.inputType, "insertParagraph");
+  pmBridgeMod.markPromptInputMetaHeightSynced(hostKey, "line1\nline2");
+  const consumed = pmBridgeMod.consumePromptInputMeta(hostKey);
+  assert.equal(consumed?.heightSyncedText, "line1\nline2", "须记录已在同步输入栈完成首帧测高的文本快照");
+  assert.equal(pmBridgeMod.consumePromptInputMeta(hostKey), null, "consume 后须清理单次输入元数据");
 });

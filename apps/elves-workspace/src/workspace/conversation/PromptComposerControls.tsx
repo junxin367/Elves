@@ -557,7 +557,6 @@ export function ComposerToolbarRow(toolbar: ComposerToolbarRowProps) {
     sending,
     showStopButton,
     compactForDock,
-    mobileScrollCollapsed,
     onSubmitCurrent,
     onSendButtonPointerDown,
     onCloseAutocompleteMenus,
@@ -592,8 +591,9 @@ export function ComposerToolbarRow(toolbar: ComposerToolbarRowProps) {
     <div
       className={cn(
         "composer-toolbar flex flex-nowrap items-center justify-between gap-3 max-[760px]:-ml-[7px] max-[760px]:gap-1.5",
-        compactForDock ? "mt-[4px]" : "mt-[6px]",
-        mobileScrollCollapsed && "max-[760px]:mt-[var(--composer-toolbar-gap,0px)]",
+        compactForDock
+          ? "mt-[4px]"
+          : "mt-[6px] max-[760px]:mt-[var(--composer-toolbar-gap,6px)] [[data-composer-animating=true]_&]:max-[760px]:transition-[margin-top] [[data-composer-animating=true]_&]:max-[760px]:duration-[180ms] [[data-composer-animating=true]_&]:max-[760px]:ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none",
       )}
     >
       <div className="composer-controls flex min-w-0 flex-1 flex-nowrap items-center gap-2 overflow-hidden max-[760px]:gap-0">

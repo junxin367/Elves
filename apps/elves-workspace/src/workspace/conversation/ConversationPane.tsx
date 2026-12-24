@@ -603,7 +603,7 @@ export function ConversationPane(props: ConversationPaneProps & { readonly media
           ref={composerDockRef}
           data-role="composer-dock-stage"
           className="w-full shrink-0"
-          onFocus={() => composerScrollController.expand()}
+          onFocus={() => composerScrollController.expand({ animated: true })}
           onClick={scrollCtrl.handleDockStageClick}
         >
           <ConversationDockStage

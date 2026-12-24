@@ -3,10 +3,10 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { formatSendShortcutLabels } from "../../protocol/composer/composer-rules";
 import { reportSendSubmitBlocked } from "../../protocol/composer/send-timing";
 import type { PromptEditorApprovalElement } from "./ComposerBanners";
-import { type PromptEditorSizingElement, syncPromptEditorHeight } from "./ComposerBodyParts";
+import { type PromptEditorSizingElement, shouldFollowEndForPromptInput, syncPromptEditorHeight } from "./ComposerBodyParts";
 import { type ConversationBackend, type ConversationPaneCapabilities, type InlineQuoteChip, decideSendDisposition } from "./conversationModel";
 import type { PromptComposerProps, PromptEditorBridge, PromptEditorDocSnapshot, PromptEditorHandle, PromptEditorMountOptions } from "./promptComposerTypes";
-import { notifyPromptEndFocusSync, syncPromptSelectionAfterGoalBadge } from "./prosemirrorPromptBridge";
+import { markPromptInputMetaHeightSynced, notifyPromptEndFocusSync, peekPromptInputMeta, syncPromptSelectionAfterGoalBadge } from "./prosemirrorPromptBridge";
 import {
   type ClippedRectLike,
   type ContextMenuPasteResult,
@@ -218,6 +218,18 @@ export function useProseMirrorLifecycle({
       getCurrentProjectId: () => callbacksRef.current.getCurrentProjectId?.() ?? "",
       onDocChanged: snapshot => {
         latestDocSignatureFromPmRef.current = serializePromptDocSignature(snapshot);
+        // 用户要求编辑框高度调整更顺滑、更跟手（2026-12-24）：
+        // ProseMirror dispatchTransaction 已同步更新 DOM，在触发 React 异步重渲染前于同一输入事件栈内直接同步高度，
+        // 消除换行/粘贴/删行时首帧文字先在旧高度内被裁切、下一帧才跳高的 1 帧滞后。
+        if (!callbacksRef.current.compactForDock) {
+          const pmMeta = peekPromptInputMeta(host);
+          syncPromptEditorHeight(host as unknown as PromptEditorSizingElement, false, {
+            followEnd: pmMeta ? shouldFollowEndForPromptInput(pmMeta) : false,
+            text: snapshot.text,
+            selectionAtEnd: pmMeta?.caretAtEnd,
+          });
+          markPromptInputMetaHeightSynced(host, snapshot.text);
+        }
         callbacksRef.current.onTextChange(snapshot.text);
         callbacksRef.current.onEditorSnapshotSync?.(snapshot);
       },

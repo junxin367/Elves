@@ -183,6 +183,8 @@ export interface ScrollAnchorController {
   onContentResize: (input: ScrollAnchorContentResizeInput) => ScrollAnchorContentResizeResult;
   /** 同步非 scroll 事件引起的视口距底变化（如 Mermaid 切换、离底后台流式增长、过程明细展开/折叠）对回底按钮显隐的影响，不修改 autoFollow 或 lastScrollTop */
   syncJumpToBottomVisibility: (input: ScrollAnchorViewportMetricsInput) => ScrollAnchorState;
+  /** 触屏在底部松手自动补完展开输入区后，若已解除 blocked 且距真实底边在阈值内，原子恢复贴底自动跟随与 220ms 展开容差保护 */
+  reengageAtBottomIfUnblocked?: (input: ScrollAnchorViewportMetricsInput & { readonly nowMs?: number }) => ScrollAnchorState;
   jumpToBottom: () => ScrollAnchorState;
   onUserSendMessage: () => ScrollAnchorState;
   markProgrammaticScroll: (nowMs?: number, durationMs?: number) => ScrollAnchorState;
@@ -609,6 +611,32 @@ export function createScrollAnchorController(options: ScrollAnchorControllerOpti
     return emitRuntimeIfChanged(rt);
   }
 
+  function reengageAtBottomIfUnblocked(input: ScrollAnchorViewportMetricsInput & { readonly nowMs?: number }): ScrollAnchorState {
+    const safeScrollHeight = toNonNegativeFinite(input.scrollHeight);
+    const safeClientHeight = toNonNegativeFinite(input.clientHeight);
+    if (safeClientHeight <= 0) return rt.cachedState;
+    const now = rt.resolveNow(input.nowMs);
+    const maxScrollTop = Math.max(0, safeScrollHeight - safeClientHeight);
+    const clampedScrollTop = Math.max(0, Math.min(maxScrollTop, toNonNegativeFinite(input.scrollTop)));
+    const distanceFromBottom = Math.max(0, safeScrollHeight - rt.shrinkBufferPx - safeClientHeight - clampedScrollTop);
+    const threshold = effectiveRuntimeBottomThreshold(rt, now);
+    if (rt.options.isBlockedFromReengage?.() === true || distanceFromBottom > threshold) {
+      return rt.cachedState;
+    }
+    const wasFollowing = rt.autoFollow;
+    rt.autoFollow = true;
+    rt.shrinkBufferPx = 0;
+    rt.showJumpToBottom = false;
+    rt.lastScrollTop = clampedScrollTop;
+    armRuntimeExtraTolerance(rt, BLOCKED_EXPAND_EXTRA_TOLERANCE_PX, BLOCKED_EXPAND_HOLD_MS, now);
+    rt.holdFollowUntilMs = Math.max(rt.holdFollowUntilMs, now + BLOCKED_EXPAND_HOLD_MS);
+    const state = emitRuntimeIfChanged(rt);
+    if (!wasFollowing) {
+      rt.options.onReengage?.({ reason: "scroll" });
+    }
+    return state;
+  }
+
   function reset(resetOptions?: { readonly autoFollow?: boolean }): ScrollAnchorState {
     rt.autoFollow = resetOptions?.autoFollow !== false;
     rt.showJumpToBottom = false;
@@ -634,6 +662,7 @@ export function createScrollAnchorController(options: ScrollAnchorControllerOpti
     onScroll: input => processScrollAnchorScroll(rt, input),
     onContentResize: input => processScrollAnchorContentResize(rt, input),
     syncJumpToBottomVisibility,
+    reengageAtBottomIfUnblocked,
     jumpToBottom: pinToBottomNow,
     onUserSendMessage: pinToBottomNow,
     markProgrammaticScroll,

@@ -496,6 +496,10 @@ export function ComposerEditorSurface({
     const pmMeta = createPromptEditor ? consumePromptInputMeta(pmHostRef.current) : null;
     const taMeta = !createPromptEditor ? pendingTextareaInputRef.current : null;
     pendingTextareaInputRef.current = null;
+    // ProseMirror 已在 onDocChanged 同步输入栈完成同文本首帧测高时跳过二次 height=auto 强制回流
+    if (pmMeta && pmMeta.heightSyncedText === text && !target._approvalTransitioning && target.style.height) {
+      return;
+    }
     const followEnd = pmMeta ? shouldFollowEndForPromptInput(pmMeta) : taMeta ? taMeta.followEnd : false;
     const selectionAtEnd = pmMeta ? pmMeta.caretAtEnd : taMeta ? taMeta.selectionAtEnd : undefined;
     syncPromptEditorHeight(target, false, {
@@ -530,14 +534,12 @@ export function ComposerEditorSurface({
 
   return (
     <div
+      data-mobile-collapsed={mobileScrollCollapsed ? "true" : undefined}
       className={cn(
-        // 移动端（<=760px）上滑渐进折叠直接跟手消费 --composer-rows / --composer-reveal（零过渡滞后，消除松手后 180ms 迟到高度回缩）；
-        // 仅在展开回 1fr（!mobileScrollCollapsed）时保留 180ms ease-out 过渡（对齐 LP-0824 触底展开容差）。
-        "composer-input min-w-0 max-[760px]:grid motion-reduce:transition-none",
-        !mobileScrollCollapsed && "max-[760px]:transition-[grid-template-rows,opacity] max-[760px]:duration-[180ms] max-[760px]:ease-out",
-        mobileScrollCollapsed
-          ? "max-[760px]:grid-rows-[var(--composer-rows,0fr)] max-[760px]:opacity-[var(--composer-reveal,0)]"
-          : "max-[760px]:grid-rows-[var(--composer-rows,1fr)] max-[760px]:opacity-[var(--composer-reveal,1)]",
+        // 用户要求（2026-12-24）：移动端（<=760px）滚动折叠/展开直接消费 --composer-rows / --composer-reveal 像素级线性轨道并恒定以 1fr 作为缺省回退，
+        // 严禁按 React 异步状态切换 0fr/1fr 回退值或常驻挂载 CSS transition，彻底消除滑至 reveal=1 及露出末段内容时先塌缩为 0px 再重播 180ms 放大的重复跳动；
+        // 仅在点击展开、回底展开或松手触底自动补完（data-composer-animating="true"）时启用 180ms Ease-Out 过渡。
+        "composer-input min-w-0 max-[760px]:grid max-[760px]:grid-rows-[var(--composer-rows,1fr)] max-[760px]:opacity-[var(--composer-reveal,1)] data-[composer-animating=true]:max-[760px]:transition-[grid-template-rows,opacity] data-[composer-animating=true]:max-[760px]:duration-[180ms] data-[composer-animating=true]:max-[760px]:ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none",
       )}
     >
       <div className="composer-input-content relative min-w-0 max-[760px]:min-h-0 max-[760px]:overflow-hidden">

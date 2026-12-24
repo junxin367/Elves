@@ -64,101 +64,11 @@ export function detachAutoFollowBeforeScrollNavigate(controller: ScrollAnchorCon
   onAutoFollowChange?.(false);
 }
 
-export interface ComposerScrollControllerOptions {
-  readonly enabled: boolean;
-  readonly isNarrowViewport: () => boolean;
-  readonly canCollapseNow: () => boolean;
-  readonly getInputHeight?: () => number;
-  readonly onApplyRevealStyle?: (reveal: number) => void;
-  readonly onCollapsedChange?: (collapsed: boolean) => void;
-  readonly onRecheckFollowAtBottom?: () => void;
-}
-
-export interface ComposerScrollController {
-  readonly getReveal: () => number;
-  readonly isCollapsed: () => boolean;
-  readonly expand: (options?: { readonly recheckFollow?: boolean }) => boolean;
-  readonly scrollConversation: (
-    delta: number,
-    metrics: { readonly scrollTop: number; readonly scrollHeight: number; readonly clientHeight: number },
-    options?: { readonly recheckFollow?: boolean },
-  ) => { readonly expandedNow: boolean };
-  readonly handleViewportChange: (isNarrow: boolean) => void;
-}
-
-/**
- * 按 6072e9be6 恢复（LP-0523）：旧位置 assets/harness/features/composer/session-composer.js:314-325 & composer.js:175-308
- * 手机端/窄视口（<= 760px）主会话滚动正文平滑折叠输入区，滑到底部/聚焦/引用/审批展开或切回桌面宽度（> 760px）自动恢复展开；
- * 侧边会话与子智能体不启用（enabled: false）。
- */
-export function createComposerScrollController({
-  enabled,
-  isNarrowViewport,
-  canCollapseNow,
-  getInputHeight = () => 80,
-  onApplyRevealStyle,
-  onCollapsedChange,
-  onRecheckFollowAtBottom,
-}: ComposerScrollControllerOptions): ComposerScrollController {
-  let reveal = 1;
-  let lastCollapsed = false;
-
-  const setReveal = (value: number, { recheckFollow = true }: { readonly recheckFollow?: boolean } = {}): boolean => {
-    // reveal 仅在移动端（<= 760px）才会折叠为 < 1；跨越 760px 切回桌面端触发 handleViewportChange 时
-    // isNarrowViewport() 已为 false，因此必须按 reveal < 1 判定原折叠态，确保底部会话同步恢复贴底跟随。（LP-0523 按 6072e9be6 恢复）
-    const wasCollapsed = reveal < 1;
-    const safeValue = Number.isFinite(value) ? value : 1;
-    reveal = Math.max(0, Math.min(1, safeValue));
-    onApplyRevealStyle?.(reveal);
-    const nextCollapsed = enabled && isNarrowViewport() && reveal < 1;
-    if (nextCollapsed !== lastCollapsed) {
-      lastCollapsed = nextCollapsed;
-      onCollapsedChange?.(nextCollapsed);
-    }
-    const expandedNow = wasCollapsed && reveal === 1;
-    // 输入区从折叠态恢复完全展开（reveal: <1 -> 1）时通知主会话面板复核是否已处于底部并恢复贴底跟随；
-    // 由切会话/显式回底触发时传 recheckFollow: false，由调用方按单一顺序处理。
-    if (recheckFollow && expandedNow) {
-      onRecheckFollowAtBottom?.();
-    }
-    return expandedNow;
-  };
-
-  const expand = (options?: { readonly recheckFollow?: boolean }) => setReveal(1, options);
-
-  const scrollConversation = (
-    delta: number,
-    metrics: { readonly scrollTop: number; readonly scrollHeight: number; readonly clientHeight: number },
-    { recheckFollow = true }: { readonly recheckFollow?: boolean } = {},
-  ): { readonly expandedNow: boolean } => {
-    if (!enabled || !isNarrowViewport() || !Number.isFinite(delta) || delta === 0 || !canCollapseNow()) {
-      return { expandedNow: false };
-    }
-    if (delta < 0) {
-      if (metrics.scrollTop <= 0 || metrics.scrollHeight <= metrics.clientHeight + 1) {
-        return { expandedNow: false };
-      }
-    }
-    const inputHeight = getInputHeight();
-    const distance = Math.max(160, (Number.isFinite(inputHeight) && inputHeight > 0 ? inputHeight : 80) * 2);
-    const expandedNow = setReveal(reveal + delta / distance, { recheckFollow });
-    return { expandedNow };
-  };
-
-  const handleViewportChange = (isNarrow: boolean) => {
-    if (!isNarrow) {
-      expand({ recheckFollow: true });
-    }
-  };
-
-  return {
-    getReveal: () => reveal,
-    isCollapsed: () => enabled && isNarrowViewport() && reveal < 1,
-    expand,
-    scrollConversation,
-    handleViewportChange,
-  };
-}
+export {
+  type ComposerScrollController,
+  type ComposerScrollControllerOptions,
+  createComposerScrollController,
+} from "./useMobileComposerScroll";
 
 /**
  * 按 6072e9be6 恢复（LP-0592 / LP-0294）：旧位置 assets/harness/features/conversation/history-view.js:454-522 & windowed-transcript.js:387-750

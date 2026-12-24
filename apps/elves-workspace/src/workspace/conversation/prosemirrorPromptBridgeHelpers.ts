@@ -310,6 +310,21 @@ export function registerProseMirrorPasteHandler(element: HTMLElement | null, han
   };
 }
 
+/** 只读查看最近一次 ProseMirror 文档变更元数据（不删除记录，保留供后续 consumePromptInputMeta 消费）。 */
+export function peekPromptInputMeta(element: HTMLElement | null): PromptInputMetaRecord | null {
+  if (!element) return null;
+  return lastInputMetaByElement.get(element) ?? null;
+}
+
+/** 标记当前 ProseMirror 输入事务已在同步输入栈内完成首帧高度测量，避免 React 提交阶段重复回流。 */
+export function markPromptInputMetaHeightSynced(element: HTMLElement | null, syncedText: string): void {
+  if (!element) return;
+  const meta = lastInputMetaByElement.get(element);
+  if (meta) {
+    lastInputMetaByElement.set(element, { ...meta, heightSyncedText: syncedText });
+  }
+}
+
 /** 读取并消费最近一次 ProseMirror 文档变更的输入来源与末尾光标状态（LP-0471 / LP-0506 按 6072e9be6 恢复）。 */
 export function consumePromptInputMeta(element: HTMLElement | null): PromptInputMetaRecord | null {
   if (!element) return null;

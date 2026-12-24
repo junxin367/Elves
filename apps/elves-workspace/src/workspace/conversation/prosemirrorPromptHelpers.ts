@@ -262,6 +262,7 @@ export interface PromptInputMetaRecord {
   readonly isHistoryStep: boolean;
   readonly syncSource: string;
   readonly caretAtEnd: boolean;
+  readonly heightSyncedText?: string;
 }
 
 export interface MountedProseMirrorRuntime {

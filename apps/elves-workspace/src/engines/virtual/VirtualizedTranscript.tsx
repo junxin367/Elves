@@ -621,6 +621,59 @@ function applyUserScrollIntentWithAnchor(controller: ScrollAnchorController, anc
   }
 }
 
+// 触屏方向反转消抖滞回阈值（px）：滤除手指滑到会话底部减速停住时肉垫形变产生的 ±2~3px 反向微抖，同向拖动 0px 死区直通。
+const TOUCH_REVERSAL_HYSTERESIS_PX = 4;
+// 桌面滚轮/任务清单主动手势与触屏松手合成器惯性 scroll 之间的互斥间隔（ms），避免滚轮既在 wheel 又在 scroll 重复折算。
+const DIRECT_GESTURE_MOMENTUM_GUARD_MS = 80;
+
+interface TouchGestureTrackingState {
+  dir: -1 | 0 | 1;
+  reversalAccumPx: number;
+}
+
+/** 计算经过初始触摸启动与方向反转滞回消抖（4px）后的有效触屏滚动增量；返回 0 表示仍在微抖死区内，同向连续拖动 0px 死区直通。 */
+function filterTouchReversalDelta(track: TouchGestureTrackingState, rawDelta: number): number {
+  if (!Number.isFinite(rawDelta) || rawDelta === 0) return 0;
+  const nextDir: -1 | 1 = rawDelta < 0 ? -1 : 1;
+  if (track.dir === nextDir) {
+    track.reversalAccumPx = 0;
+    return rawDelta;
+  }
+  track.reversalAccumPx += rawDelta;
+  if (Math.abs(track.reversalAccumPx) < TOUCH_REVERSAL_HYSTERESIS_PX) {
+    return 0;
+  }
+  const effective = track.reversalAccumPx;
+  track.dir = Math.sign(effective) < 0 ? -1 : 1;
+  track.reversalAccumPx = 0;
+  return effective;
+}
+
+/** 计算松手后合成器惯性滚动对移动端编辑框的单向推进增量（扣除容器增高引起的底部被动钳位，数学上阻断正负振荡环）。 */
+function computeMomentumComposerDelta(params: {
+  readonly momentumDir: -1 | 0 | 1;
+  readonly clampedTop: number;
+  readonly maxTop: number;
+  readonly clientHeight: number;
+  readonly prevClampedTop: number;
+  readonly prevClientHeight: number;
+  readonly isBlocked: boolean;
+}): number {
+  const { momentumDir, clampedTop, maxTop, clientHeight, prevClampedTop, prevClientHeight, isBlocked } = params;
+  if (momentumDir === 0) return 0;
+  const rawDelta = clampedTop - prevClampedTop;
+  if (momentumDir < 0 && rawDelta < -0.5) {
+    const chGrow = Math.max(0, clientHeight - prevClientHeight);
+    const passiveBottomClamp = clampedTop >= maxTop - 1 ? chGrow : 0;
+    const effectiveUp = Math.min(0, rawDelta + passiveBottomClamp);
+    return effectiveUp < -0.5 ? effectiveUp : 0;
+  }
+  if (momentumDir > 0 && rawDelta > 0.5 && isBlocked) {
+    return rawDelta;
+  }
+  return 0;
+}
+
 /** 绑定原生滚轮/触控/滚动条/滚动事件与任务清单嵌套交接（从 VirtualizedTranscript 拆出，保持主组件紧凑可读） */
 function useTranscriptScrollListeners({
   scrollContainerRef,
@@ -628,11 +681,13 @@ function useTranscriptScrollListeners({
   controller,
   anchorExecutor,
   touchPointRef,
+  isTouchActiveRef,
   pendingRestoreRef,
   isBlockedRef,
   onBottomBlockedRef,
   onUserScrollDeltaRef,
   onUserScrollRef,
+  syncVirtualizerOffsetRef,
   onUserCancelPendingJump,
   maybeTriggerTopLoadOlder,
   onAfterScroll,
@@ -642,6 +697,7 @@ function useTranscriptScrollListeners({
   readonly controller: ScrollAnchorController;
   readonly anchorExecutor: TranscriptAnchorExecutor;
   readonly touchPointRef: RefObject<{ x: number; y: number } | null>;
+  readonly isTouchActiveRef: RefObject<boolean>;
   readonly pendingRestoreRef: RefObject<TranscriptScrollSnapshot | null>;
   readonly isBlockedRef: RefObject<(() => boolean) | undefined>;
   readonly onBottomBlockedRef: RefObject<(() => void) | undefined>;
@@ -653,6 +709,7 @@ function useTranscriptScrollListeners({
     | undefined
   >;
   readonly onUserScrollRef: RefObject<(() => void) | undefined>;
+  readonly syncVirtualizerOffsetRef: RefObject<(scrollTop: number) => void>;
   readonly onUserCancelPendingJump: () => void;
   readonly maybeTriggerTopLoadOlder: (scrollEl: HTMLElement, isProgrammatic: boolean, scrollingUp: boolean) => void;
   readonly onAfterScroll: (el: HTMLElement) => void;
@@ -664,6 +721,21 @@ function useTranscriptScrollListeners({
     if (!el) return;
 
     const wheelLayerTracker = createWheelScrollLayerTracker();
+    const touchTrack: TouchGestureTrackingState = { dir: 0, reversalAccumPx: 0 };
+    let momentumDir: -1 | 0 | 1 = 0;
+    let lastDirectGestureAtMs = -Infinity;
+    let prevScrollSnap: { clampedTop: number; clientHeight: number } | null = null;
+    const nowMs = () => (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now());
+
+    const syncPrevScrollSnap = () => {
+      if (el.clientHeight <= 0) return;
+      const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+      prevScrollSnap = {
+        clampedTop: Math.max(0, Math.min(maxTop, el.scrollTop)),
+        clientHeight: el.clientHeight,
+      };
+    };
+
     const notifyUserScrollDelta = (
       deltaY: number,
       meta: { readonly scrollTop: number; readonly scrollHeight: number; readonly clientHeight: number; readonly source: "wheel" | "touch" | "taskPlan" },
@@ -678,12 +750,15 @@ function useTranscriptScrollListeners({
       if (extraTolerance > 0) {
         controller.armExtraTolerance(extraTolerance, BLOCKED_EXPAND_HOLD_MS);
       }
+      return gestureResult;
     };
 
     // 按 6072e9be6 恢复（LP-0581）：挂载任务清单与所属会话之间的滚轮（250ms 同轮锁定）及触屏惯性交接控制器
     const taskPlanScrollHandle = mountTaskPlanScroll(el, {
       getScope: () => sessionKey ?? "",
       onConversationScroll: (used, meta) => {
+        lastDirectGestureAtMs = nowMs();
+        momentumDir = 0;
         if (used < 0) {
           pendingRestoreRef.current = null;
           onUserCancelPendingJump();
@@ -719,12 +794,14 @@ function useTranscriptScrollListeners({
       if (!Number.isFinite(event.deltaY) || event.deltaY === 0 || Math.abs(event.deltaX) > Math.abs(event.deltaY)) {
         return;
       }
-      if (el.scrollHeight <= el.clientHeight + 1) return;
+      if (el.scrollHeight <= el.clientHeight + 1 && !(event.deltaY > 0 && isBlockedRef.current?.())) return;
       // 用户要求（task-plan-scroll.js:10 & conversation-pane.js:1766）：
       // 悬停在代码块 <pre>、.tool-body、任务清单等仍可内部滚动的子容器时由内层消费滚轮不误解锁外层跟底，
       // 且同一轮连续滚动（<= 250ms 间隔）不因清单经过鼠标而中途换层。
       const nestedCanConsume = canNestedVerticalScrollConsume(event.target, el, event.deltaY);
       if (wheelLayerTracker.resolveLayer(nestedCanConsume) === "nested") return;
+      lastDirectGestureAtMs = nowMs();
+      momentumDir = 0;
       pendingRestoreRef.current = null;
       onUserCancelPendingJump();
       applyUserScrollIntentWithAnchor(controller, anchorExecutor, event.deltaY < 0 ? "up" : "down");
@@ -740,6 +817,11 @@ function useTranscriptScrollListeners({
     const handleTouchStart = (event: TouchEvent) => {
       const touch = event.touches.length === 1 ? event.touches[0] : null;
       touchPointRef.current = touch ? { x: touch.clientX, y: touch.clientY } : null;
+      isTouchActiveRef.current = Boolean(touch);
+      touchTrack.dir = 0;
+      touchTrack.reversalAccumPx = 0;
+      momentumDir = 0;
+      syncPrevScrollSnap();
     };
 
     const handleTouchMove = (event: TouchEvent) => {
@@ -751,22 +833,64 @@ function useTranscriptScrollListeners({
       if (Math.abs(dx) < 2 && Math.abs(dy) < 2) return;
       touchPointRef.current = { x: touch.clientX, y: touch.clientY };
       if (Math.abs(dx) > Math.abs(dy)) return;
-      const scrollDelta = -dy;
-      if (el.scrollHeight <= el.clientHeight + 1) return;
-      if (canNestedVerticalScrollConsume(event.target, el, scrollDelta)) return;
+      const rawScrollDelta = -dy;
+      if (el.scrollHeight <= el.clientHeight + 1 && !(rawScrollDelta > 0 && isBlockedRef.current?.())) return;
+      if (canNestedVerticalScrollConsume(event.target, el, rawScrollDelta)) return;
+      const scrollDelta = filterTouchReversalDelta(touchTrack, rawScrollDelta);
+      if (scrollDelta === 0) return;
+      momentumDir = scrollDelta < 0 ? -1 : 1;
+      const shrinkBuf = controller.getState().shrinkBufferPx;
+      const wasAtBottomEdge = scrollDelta > 0 && el.scrollHeight - shrinkBuf - el.clientHeight - el.scrollTop <= 2;
       pendingRestoreRef.current = null;
       onUserCancelPendingJump();
       applyUserScrollIntentWithAnchor(controller, anchorExecutor, scrollDelta < 0 ? "up" : "down");
-      notifyUserScrollDelta(scrollDelta, {
+      const gestureRes = notifyUserScrollDelta(scrollDelta, {
         scrollTop: el.scrollTop,
         scrollHeight: el.scrollHeight,
         clientHeight: el.clientHeight,
         source: "touch",
       });
+      // 用户要求（2026-12-24）：当会话已滑到底部露出最后一段内容、手指继续上推使编辑框跟手增高时，
+      // 同帧同步将 scrollTop 贴合新 maxScrollTop，使最后一段内容与编辑框顶边一体顺滑上移、不被升起的编辑框遮挡。
+      if (wasAtBottomEdge) {
+        const nextMaxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+        if (nextMaxTop > el.scrollTop + 0.5) {
+          controller.markProgrammaticScroll();
+          el.scrollTop = nextMaxTop;
+          controller.syncScrollTop(el.scrollTop);
+          syncVirtualizerOffsetRef.current(el.scrollTop);
+        }
+        if (gestureRes?.expandedNow) {
+          controller.reengageAtBottomIfUnblocked?.({
+            scrollTop: el.scrollTop,
+            scrollHeight: el.scrollHeight,
+            clientHeight: el.clientHeight,
+          });
+        }
+      }
+      syncPrevScrollSnap();
     };
 
     const clearTouch = () => {
+      const endedDir = touchTrack.dir;
       touchPointRef.current = null;
+      isTouchActiveRef.current = false;
+      touchTrack.dir = 0;
+      touchTrack.reversalAccumPx = 0;
+      // 手指在会话底部（<= 24px）停止并松开时，若编辑框尚未展满且本轮手势非向上离底，从当前真实高度平滑补完展开并恢复贴底跟随。
+      if (endedDir >= 0 && el.clientHeight > 0 && isBlockedRef.current?.()) {
+        const shrinkBuf = controller.getState().shrinkBufferPx;
+        const distFromBottom = Math.max(0, el.scrollHeight - shrinkBuf - el.clientHeight - el.scrollTop);
+        if (endedDir > 0 && distFromBottom <= BOTTOM_SNAP_THRESHOLD_PX) {
+          onBottomBlockedRef.current?.();
+          controller.reengageAtBottomIfUnblocked?.({
+            scrollTop: el.scrollTop,
+            scrollHeight: el.scrollHeight,
+            clientHeight: el.clientHeight,
+          });
+        }
+      }
+      syncPrevScrollSnap();
     };
 
     const handlePointerDown = (event: PointerEvent) => {
@@ -775,6 +899,7 @@ function useTranscriptScrollListeners({
         pendingRestoreRef.current = null;
         onUserCancelPendingJump();
         controller.clearProgrammaticScroll();
+        momentumDir = 0;
         anchorExecutor.onUserScrollIntent();
       }
     };
@@ -782,6 +907,11 @@ function useTranscriptScrollListeners({
     const handleScroll = () => {
       // 按 LP-0149：非切页容器高度缩至 0 时浏览器可能把 scrollTop 归零并触发 scroll，忽略零高度事件防误切 autoFollow 或清零 lastScrollTop。
       if (el.clientHeight <= 0) return;
+      const maxTopBefore = Math.max(0, el.scrollHeight - el.clientHeight);
+      const clampedTopBefore = Math.max(0, Math.min(maxTopBefore, el.scrollTop));
+      const prevSnap = prevScrollSnap;
+      syncPrevScrollSnap();
+
       const result = controller.onScroll({
         scrollTop: el.scrollTop,
         scrollHeight: el.scrollHeight,
@@ -794,6 +924,27 @@ function useTranscriptScrollListeners({
         pendingRestoreRef.current = null;
         anchorExecutor.onUserScrollSettled();
         onUserScrollRef.current?.();
+        // 松手后的合成器惯性滚动（Momentum Scroll）：按松手前单向意图继续平滑推进编辑框收起/展开，消除轻拨松手后编辑框卡在半截的问题。
+        if (!isTouchActiveRef.current && prevSnap !== null && nowMs() - lastDirectGestureAtMs > DIRECT_GESTURE_MOMENTUM_GUARD_MS) {
+          const inertiaDelta = computeMomentumComposerDelta({
+            momentumDir,
+            clampedTop: clampedTopBefore,
+            maxTop: maxTopBefore,
+            clientHeight: el.clientHeight,
+            prevClampedTop: prevSnap.clampedTop,
+            prevClientHeight: prevSnap.clientHeight,
+            isBlocked: isBlockedRef.current?.() === true,
+          });
+          if (inertiaDelta !== 0) {
+            notifyUserScrollDelta(inertiaDelta, {
+              scrollTop: el.scrollTop,
+              scrollHeight: el.scrollHeight,
+              clientHeight: el.clientHeight,
+              source: "touch",
+            });
+            syncPrevScrollSnap();
+          }
+        }
       }
       const transientProgrammaticFollowGap = result.isProgrammatic && result.state.autoFollow && result.distanceFromBottom > BOTTOM_SNAP_THRESHOLD_PX;
       if (!transientProgrammaticFollowGap) {
@@ -824,6 +975,7 @@ function useTranscriptScrollListeners({
     anchorExecutor,
     controller,
     isBlockedRef,
+    isTouchActiveRef,
     maybeTriggerTopLoadOlder,
     onAfterScroll,
     onBottomBlockedRef,
@@ -833,6 +985,7 @@ function useTranscriptScrollListeners({
     pendingRestoreRef,
     scrollContainerRef,
     sessionKey,
+    syncVirtualizerOffsetRef,
     touchPointRef,
   ]);
 }
@@ -1441,7 +1594,11 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
     createScrollAnchorController({
       initialAutoFollow: !hasInitialDetachedRestore,
       isBlockedFromReengage: () => isBlockedRef.current?.() === true,
-      onBottomScrollWhileBlocked: () => onBottomBlockedRef.current?.(),
+      onBottomScrollWhileBlocked: () => {
+        // 手指仍按在屏幕上拖动时严禁越过手指跟手插值抢跑弹开编辑框，待松手（touchend）或松手后惯性滑到底部时再平滑补完。
+        if (isTouchActiveRef.current) return;
+        onBottomBlockedRef.current?.();
+      },
     }),
   );
   const [anchorState, setAnchorState] = useState<ScrollAnchorState>(() => controller.getState());
@@ -1457,6 +1614,7 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
   const prevUserSendSignalRef = useRef<number | undefined>(userSendSignal);
   const olderLoadInFlightRef = useRef<boolean>(false);
   const touchPointRef = useRef<{ x: number; y: number } | null>(null);
+  const isTouchActiveRef = useRef<boolean>(false);
   const pendingRestoreRef = useRef<TranscriptScrollSnapshot | null>(hasInitialDetachedRestore ? resolvedInitialSnapshot : null);
   const savedItemSizesRef = useRef<ReadonlyMap<string, number> | null>(resolvedInitialSnapshot?.itemSizes ?? null);
   const didInitialPositionRef = useRef<boolean>(false);
@@ -1714,11 +1872,13 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
     controller,
     anchorExecutor,
     touchPointRef,
+    isTouchActiveRef,
     pendingRestoreRef,
     isBlockedRef,
     onBottomBlockedRef,
     onUserScrollDeltaRef,
     onUserScrollRef,
+    syncVirtualizerOffsetRef,
     onUserCancelPendingJump: handleUserCancelPendingJump,
     maybeTriggerTopLoadOlder,
     onAfterScroll: handleAfterScroll,
