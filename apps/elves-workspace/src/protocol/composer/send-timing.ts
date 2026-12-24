@@ -84,6 +84,7 @@ export function beginSendTiming({
   const timer: any = {
     setContext(patch: any = {}): any {
       if (finished) return;
+      const prevRequestId = state.requestId;
       for (const key of [
         "requestId",
         "action",
@@ -103,6 +104,10 @@ export function beginSendTiming({
       for (const key of ["promptChars", "imageCount", "fileCount", "errorCode"]) {
         if (Number.isSafeInteger(patch[key]) && patch[key] >= 0) state[key] = patch[key];
       }
+      if (prevRequestId && prevRequestId !== state.requestId && activeTimings.get(prevRequestId) === timer) {
+        activeTimings.delete(prevRequestId);
+        if (state.requestId && trackedActions.has(state.action)) activeTimings.set(state.requestId, timer);
+      }
       if (state.requestId && trackedActions.has(state.action) && !expiryTimer) {
         // 用户要求慢发送、慢引导也有现场日志；最多保留 128 条、10 分钟，只保存消息身份与计时。
         if (activeTimings.size >= 128) activeTimings.values().next().value?.expire();
@@ -115,6 +120,9 @@ export function beginSendTiming({
         }, 5000);
         slowTimer?.unref?.();
       }
+    },
+    cancel(): any {
+      cleanup();
     },
     markStage(name?: any, durationMs?: any): any {
       if (!name || !Number.isFinite(durationMs) || durationMs < 0) return;

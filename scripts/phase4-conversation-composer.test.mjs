@@ -2286,22 +2286,29 @@ test("Claude 未信任项目新建会话必须触发信任确认弹窗并附带 
     threadLiveStore: createThreadLiveStore(),
     receiptStore: createReceiptStore(),
     transport: {
-      requestJson: async (reqPath, body) => {
-        calls.push({ reqPath, body });
-        if (reqPath === "/api/read/projectTrust") {
+      requestJson: async (reqPath, body, opts) => {
+        calls.push({ reqPath, body, idempotencyKey: opts?.idempotencyKey });
+        if (reqPath === "/api/action/create" && body?.trustProject !== true) {
           return {
-            instanceId: "claude:wsl:test",
-            instanceLabel: "Claude · wsl-elves-us",
-            trustPath: "/mnt/e/code/junes/test",
-            trusted: false,
+            requestId: opts?.idempotencyKey,
+            state: "failed",
+            result: {
+              ok: false,
+              code: 409,
+              notSent: true,
+              errorCode: "CLAUDE_PROJECT_UNTRUSTED",
+              instanceId: "claude:wsl:test",
+              instanceLabel: "Claude · wsl-elves-us",
+              trustPath: "/mnt/e/code/junes/test",
+            },
           };
         }
-        return { state: "completed", result: { threadId: "claude-new-1", turnId: "t-1" } };
+        return { requestId: opts?.idempotencyKey, state: "completed", result: { ok: true, threadId: "claude-new-1", turnId: "t-1" } };
       },
     },
   });
 
-  // 1) 用户取消信任确认 -> 绝不发起 /api/action/create
+  // 1) 用户取消信任确认 -> 不发起二次带 trustProject 的确认创建请求
   let promptArgs = null;
   const cancelled = await controller.submitMessage({
     creating: true,
@@ -2317,9 +2324,10 @@ test("Claude 未信任项目新建会话必须触发信任确认弹窗并附带 
   });
   assert.equal(cancelled.status, "cancelled");
   assert.equal(promptArgs?.trustPath, "/mnt/e/code/junes/test");
-  assert.equal(calls.filter(c => c.reqPath === "/api/action/create").length, 0);
+  assert.equal(calls.filter(c => c.body?.trustProject === true).length, 0);
 
-  // 2) 用户确认信任 -> /api/action/create 必须携带 trustProject=true 与 expectedProjectPath
+  // 2) 用户确认信任 -> 二次 /api/action/create 必须携带 trustProject=true 与 expectedProjectPath
+  calls.length = 0;
   const ok = await controller.submitMessage({
     creating: true,
     backend: "claude",
@@ -2330,7 +2338,8 @@ test("Claude 未信任项目新建会话必须触发信任确认弹窗并附带 
     draft: { text: "hello", model: "gpt-6.1-sol" },
   });
   assert.equal(ok.status, "completed");
-  const createCall = calls.find(c => c.reqPath === "/api/action/create");
+  const createCall = calls.find(c => c.reqPath === "/api/action/create" && c.body?.trustProject === true);
+  assert.ok(createCall);
   assert.equal(createCall?.body?.trustProject, true);
   assert.equal(createCall?.body?.expectedProjectPath, "/mnt/e/code/junes/test");
 });

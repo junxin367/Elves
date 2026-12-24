@@ -1544,3 +1544,61 @@ async fn an_acknowledged_interrupt_does_not_kill_the_cli() {
     assert!(response["response"]["forced"].is_null(), "{response}");
     assert!(!upper.cli_has_type("host_kill") && !upper.cli_has_type("host_stop"));
 }
+
+/// 新建会话单次冷启快车道：`eager_cli + catalog_from_cli` 并发拉起读取器与唯一真实会话 CLI，
+/// 将真实 CLI 的 `initialize` 目录（models / commands）反哺给读取器与上层响应，随后首条消息直接复用同一存活 CLI。
+#[tokio::test(start_paused = true)]
+async fn eager_cli_bootstraps_catalog_from_single_live_cli_and_reuses_it_for_first_send() {
+    let catalog_cli: Script = Arc::new(|frame| {
+        if frame["type"] == "control_request" && frame["request"]["subtype"] == "initialize" {
+            return vec![success(
+                &frame["request_id"],
+                json!({
+                    "models": [{"value": "sonnet", "displayName": "Claude Sonnet"}],
+                    "commands": [{"name": "compact"}, {"name": "goal"}],
+                }),
+            )];
+        }
+        standard_cli(frame)
+    });
+    let mut upper = Upper::start(catalog_cli, false, Duration::from_secs(600));
+    let init_resp = upper
+        .call(json!({
+            "subtype": "initialize",
+            "eager_cli": true,
+            "catalog_from_cli": true,
+            "catalog": {"permissionModes": ["default", "acceptEdits"]},
+            "model": "",
+            "effort": "",
+            "permission_mode": "default",
+            "attach": false,
+            "clients": {},
+            "pending": [],
+            "native_control": {}
+        }))
+        .await;
+    assert_eq!(init_resp["subtype"], "success", "{init_resp}");
+    let returned_catalog = &init_resp["response"];
+    assert_eq!(returned_catalog["models"][0]["value"], "sonnet");
+    assert_eq!(returned_catalog["commands"][0]["name"], "compact");
+    assert_eq!(
+        returned_catalog["permissionModes"],
+        json!(["default", "acceptEdits"])
+    );
+    assert_eq!(
+        lock(&upper.log.specs).len(),
+        1,
+        "初始化阶段只启动 1 个真实会话 CLI"
+    );
+    let reader_init = &upper.reader_log()[0];
+    assert_eq!(reader_init["subtype"], "initialize");
+    assert_eq!(reader_init["catalog"]["models"][0]["value"], "sonnet");
+    assert_eq!(reader_init["catalog"]["commands"][1]["name"], "goal");
+
+    upper.send_ok("client-1", "首条消息").await;
+    assert_eq!(
+        lock(&upper.log.specs).len(),
+        1,
+        "首条消息必须复用已并发拉起的唯一 CLI，不得二次冷启动"
+    );
+}

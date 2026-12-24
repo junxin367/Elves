@@ -14,7 +14,7 @@ import type { ComposerDraftPayload } from "./composerController";
 export interface ActiveSendSyncEntry {
   readonly lockKey: string;
   readonly ownerKey: ReceiptOwnerKey;
-  readonly receiptId: string;
+  receiptId: string;
   targetKey: string;
   threadId: string | null;
   readonly clientUserMessageId: string;

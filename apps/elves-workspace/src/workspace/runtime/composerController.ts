@@ -756,10 +756,31 @@ export interface WarmSessionInput {
   readonly capabilities?: Readonly<Record<string, boolean | undefined>> | null;
 }
 
+interface ClaudeUntrustedChallenge {
+  readonly instanceId?: string;
+  readonly instanceLabel?: string;
+  readonly trustPath?: string;
+}
+
+function extractClaudeUntrustedChallenge(candidate: unknown): ClaudeUntrustedChallenge | null {
+  if (!candidate || typeof candidate !== "object") return null;
+  const rec = candidate as Record<string, unknown>;
+  const details = rec.details && typeof rec.details === "object" ? (rec.details as Record<string, unknown>) : null;
+  const errorCode = typeof rec.errorCode === "string" ? rec.errorCode : typeof details?.errorCode === "string" ? details.errorCode : "";
+  if (errorCode !== "CLAUDE_PROJECT_UNTRUSTED") return null;
+  const pickStr = (key: string): string | undefined =>
+    typeof rec[key] === "string" ? (rec[key] as string) : typeof details?.[key] === "string" ? (details[key] as string) : undefined;
+  return {
+    instanceId: pickStr("instanceId"),
+    instanceLabel: pickStr("instanceLabel"),
+    trustPath: pickStr("trustPath"),
+  };
+}
+
 type SendCtx = {
   readonly ownerKey: ReceiptOwnerKey;
   readonly authEpoch: number;
-  readonly receiptId: string;
+  receiptId: string;
   readonly clientMessageId: string;
   readonly action: SubmitMessageOutcome["action"];
   readonly input: SubmitMessageInput;
@@ -2226,6 +2247,193 @@ class ComposerControllerRuntime {
     return { action: ctx.action, disposition: ctx.disposition, receiptId: ctx.receiptId, clientMessageId: ctx.clientMessageId, threadId };
   }
 
+  private abortUntrustedCreateAttempt(ctx: SendCtx, timing?: ReturnType<typeof beginSendTiming>): void {
+    timing?.cancel?.();
+    this.preSendDraftBaselines.delete(ctx.receiptId);
+    this.cleanupRecoveryReceipt(ctx.scope, ctx.receiptId);
+    this.deps.receiptStore.getState().clearPending(ctx.ownerKey, ctx.clientMessageId);
+  }
+
+  private async settleActionEnvelope(
+    ctx: SendCtx,
+    env: ReceiptEnvelope<SendResultPayload>,
+    timing: ReturnType<typeof beginSendTiming>,
+    timingNow: () => number,
+    syncEntry: ActiveSendSyncEntry,
+  ): Promise<SubmitMessageOutcome> {
+    const envState = normalizeReceiptEnvelopeState(env);
+    if (envState === "completed") {
+      timing.markAccepted();
+      const resThreadId = (env.result?.threadId || env.result?.conversationId || "").trim();
+      const resTurnId = typeof env.result?.turnId === "string" ? env.result.turnId : "";
+      const resMessageId = resolveQueuedResultMessageId(env.result, ctx.clientMessageId);
+      if (resThreadId || resTurnId || resMessageId) {
+        timing.setContext({
+          ...(resThreadId ? { threadId: resThreadId } : {}),
+          ...(resTurnId ? { turnId: resTurnId } : {}),
+          ...(resMessageId ? { messageId: resMessageId } : {}),
+        });
+      }
+      const postSyncStartedAt = timingNow();
+      const settled = await this.settleCompletedSend(ctx, env.result, syncEntry);
+      timing.setContext({ outcome: settled.status === "queued" ? "queued" : settled.status === "unknown" ? "unknown" : "completed" });
+      timing.markStage("postSyncMs", Math.max(0, timingNow() - postSyncStartedAt));
+      return settled;
+    }
+    timing.setContext({ outcome: envState === "pending" ? "pending" : envState === "failed" ? "failed" : "unknown" });
+    return await this.settleIncompleteSend(ctx, envState, env.result?.message, env.result, syncEntry);
+  }
+
+  private async confirmAndRetryUntrustedClaudeCreate(params: {
+    readonly ctx: SendCtx;
+    readonly input: SubmitMessageInput;
+    readonly effectiveInput: SubmitMessageInput;
+    readonly draftSnapshot: ComposerSubmitDraft;
+    readonly deviceId: string;
+    readonly selectionToken: string | null;
+    readonly isCreateStillCurrent: () => boolean;
+    readonly timing: ReturnType<typeof beginSendTiming>;
+    readonly timingNow: () => number;
+    readonly syncEntry: ActiveSendSyncEntry;
+    readonly challenge: ClaudeUntrustedChallenge;
+  }): Promise<
+    { readonly kind: "outcome"; readonly outcome: SubmitMessageOutcome } | { readonly kind: "envelope"; readonly env: ReceiptEnvelope<SendResultPayload> }
+  > {
+    const { ctx, input, effectiveInput, draftSnapshot, deviceId, selectionToken, isCreateStillCurrent, timing, timingNow, syncEntry, challenge } = params;
+    const trustStartedAt = timingNow();
+    const expectedInstanceId = input.instanceId ?? "";
+    if (this.deps.receiptStore.getState().authEpoch !== ctx.authEpoch || !isCreateStillCurrent()) {
+      timing.markStage("projectTrustMs", Math.max(0, timingNow() - trustStartedAt));
+      reportSendSubmitBlocked({
+        action: ctx.action,
+        backend: effectiveInput.backend,
+        stage: "submit_controller",
+        reasonCode: "project_trust_stale_target",
+        requestId: ctx.receiptId,
+        creating: effectiveInput.creating,
+        instanceId: effectiveInput.instanceId || undefined,
+        hasProjectId: Boolean((effectiveInput.projectId ?? "").trim()),
+        targetChanged: true,
+        silent: true,
+      });
+      this.abortUntrustedCreateAttempt(ctx, timing);
+      return { kind: "outcome", outcome: { ...this.outcomeBase(ctx), status: "cancelled" } };
+    }
+    if (challenge.instanceId !== expectedInstanceId || typeof challenge.trustPath !== "string" || !challenge.trustPath) {
+      timing.markStage("projectTrustMs", Math.max(0, timingNow() - trustStartedAt));
+      reportSendSubmitBlocked({
+        action: ctx.action,
+        backend: effectiveInput.backend,
+        stage: "submit_controller",
+        reasonCode: "project_trust_mismatch",
+        requestId: ctx.receiptId,
+        creating: effectiveInput.creating,
+        instanceId: effectiveInput.instanceId || undefined,
+        hasProjectId: Boolean((effectiveInput.projectId ?? "").trim()),
+        silent: false,
+        reason: "项目目录信任检查结果不匹配，草稿已保留，请重新选择项目后重试。",
+      });
+      throw createLocalApiError("项目目录信任检查结果不匹配，草稿已保留，请重新选择项目后重试。", 409);
+    }
+    // 单点目录信任确认：仅在后端 create_in 返回结构化 409 CLAUDE_PROJECT_UNTRUSTED 时按需弹窗；取消或切换项目均不写入、不留失败恢复条。
+    const instanceLabel = challenge.instanceLabel?.trim() || expectedInstanceId;
+    const confirmed =
+      typeof input.confirmClaudeProjectTrust === "function"
+        ? await input.confirmClaudeProjectTrust({
+            instanceId: expectedInstanceId,
+            instanceLabel,
+            trustPath: challenge.trustPath,
+          })
+        : await confirmAction(
+            "信任 Claude 项目目录",
+            `实例：${instanceLabel}\n目录：${challenge.trustPath}\n允许 Claude 加载此项目的规则和工具配置。仅确认你信任的项目；确认后继续发送当前消息。`,
+            "信任并继续",
+            false,
+            "project-trust-confirmation",
+          );
+    if (!confirmed || this.deps.receiptStore.getState().authEpoch !== ctx.authEpoch || !isCreateStillCurrent()) {
+      timing.markStage("projectTrustMs", Math.max(0, timingNow() - trustStartedAt));
+      reportSendSubmitBlocked({
+        action: ctx.action,
+        backend: effectiveInput.backend,
+        stage: "submit_controller",
+        reasonCode: confirmed ? "project_trust_stale_target" : "project_trust_cancelled",
+        requestId: ctx.receiptId,
+        creating: effectiveInput.creating,
+        instanceId: effectiveInput.instanceId || undefined,
+        hasProjectId: Boolean((effectiveInput.projectId ?? "").trim()),
+        targetChanged: confirmed,
+        silent: true,
+      });
+      this.abortUntrustedCreateAttempt(ctx, timing);
+      return { kind: "outcome", outcome: { ...this.outcomeBase(ctx), status: "cancelled" } };
+    }
+    timing.markStage("projectTrustMs", Math.max(0, timingNow() - trustStartedAt));
+
+    // 附加 trustProject 载荷后请求摘要变化，保持 clientMessageId 不变并轮换新的幂等 receiptId 重发 create。
+    const prevReceiptId = ctx.receiptId;
+    const generatedKey = createIdempotencyKey(this.deps.transport);
+    const nextReceiptId = generatedKey && generatedKey !== prevReceiptId ? generatedKey : `${prevReceiptId.slice(0, 90)}-trust`;
+    if (ctx.preSendDraftBaseline) {
+      this.preSendDraftBaselines.set(nextReceiptId, ctx.preSendDraftBaseline);
+    }
+    this.preSendDraftBaselines.delete(prevReceiptId);
+    this.cleanupRecoveryReceipt(ctx.scope, prevReceiptId);
+    ctx.receiptId = nextReceiptId;
+    syncEntry.receiptId = nextReceiptId;
+    let nextRecoveryRef: string | null = null;
+    const activeRecoveryStore = this.resolveRecoveryStore();
+    if (activeRecoveryStore) {
+      const persistRecord = {
+        id: nextReceiptId,
+        action: ctx.action,
+        deviceId,
+        selectionToken,
+        operationScope: ctx.scope,
+        recoveryScope: ctx.scope,
+        payload: {
+          threadId: ctx.threadId,
+          projectId: input.projectId,
+          backend: input.backend,
+          instanceId: input.instanceId,
+          clientUserMessageId: ctx.clientMessageId,
+        },
+        draft: draftSnapshot,
+        time: this.deps.now(),
+      };
+      try {
+        await activeRecoveryStore.put(ctx.scope, [
+          { kind: "pending", id: nextReceiptId, value: persistRecord },
+          { kind: "active", id: nextReceiptId, value: { id: nextReceiptId } },
+        ]);
+        nextRecoveryRef = nextReceiptId;
+      } catch {
+        nextRecoveryRef = null;
+      }
+    }
+    this.deps.receiptStore
+      .getState()
+      .updatePendingState(ctx.ownerKey, ctx.clientMessageId, { receiptId: nextReceiptId, recoveryRef: nextRecoveryRef, state: "sending" }, ctx.authEpoch);
+    timing.setContext({ requestId: nextReceiptId });
+
+    const retryPayload = buildSubmitPayload(effectiveInput, ctx.disposition, ctx.clientMessageId, {
+      trustProject: true,
+      expectedProjectPath: challenge.trustPath,
+    });
+    submittedDrafts.set(retryPayload, {
+      ...draftSnapshot,
+      permissionMode: effectiveInput.draft.explicitPermissionMode ?? undefined,
+    });
+    ctx.submittedPayload = retryPayload;
+    const retryStartedAt = timingNow();
+    const retryEnv = await this.deps.callJson<ReceiptEnvelope<SendResultPayload>>(`/api/action/${ctx.action}`, retryPayload, {
+      idempotencyKey: nextReceiptId,
+      isSidePanel: input.isSidePanel,
+    });
+    timing.markStage("requestMs", Math.max(0, timingNow() - retryStartedAt));
+    return { kind: "envelope", env: retryEnv };
+  }
+
   private async settleIncompleteSend(
     ctx: SendCtx,
     status: "pending" | "unknown" | "failed",
@@ -3388,98 +3596,13 @@ class ComposerControllerRuntime {
           throw recoveryStageError;
         }
         timing.markStage("precheckMs", Math.max(0, timingNow() - precheckStartedAt));
-        let trustOverride: { readonly trustProject: true; readonly expectedProjectPath: string } | null = null;
-        if (input.creating && input.backend === "claude" && input.requireClaudeProjectTrust === true && input.projectId) {
-          const trustStartedAt = timingNow();
-          const expectedInstanceId = input.instanceId ?? "";
-          const trustResp = await this.deps.callJson<{
-            readonly instanceId?: string;
-            readonly instanceLabel?: string;
-            readonly trustPath?: string;
-            readonly trusted?: boolean;
-          }>("/api/read/projectTrust", {
-            backend: "claude",
-            instanceId: expectedInstanceId,
-            projectId: input.projectId,
-          });
-          if (this.deps.receiptStore.getState().authEpoch !== authEpoch || !isCreateStillCurrent()) {
-            timing.markStage("projectTrustMs", Math.max(0, timingNow() - trustStartedAt));
-            reportSendSubmitBlocked({
-              action: ctx.action,
-              backend: effectiveInput.backend,
-              stage: "submit_controller",
-              reasonCode: "project_trust_stale_target",
-              requestId: receiptId,
-              creating: effectiveInput.creating,
-              instanceId: effectiveInput.instanceId || undefined,
-              hasProjectId: Boolean((effectiveInput.projectId ?? "").trim()),
-              targetChanged: true,
-              silent: true,
-            });
-            this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
-            return { ...this.outcomeBase(ctx), status: "cancelled" };
-          }
-          if (trustResp?.instanceId !== expectedInstanceId || typeof trustResp?.trustPath !== "string" || !trustResp.trustPath) {
-            timing.markStage("projectTrustMs", Math.max(0, timingNow() - trustStartedAt));
-            reportSendSubmitBlocked({
-              action: ctx.action,
-              backend: effectiveInput.backend,
-              stage: "submit_controller",
-              reasonCode: "project_trust_mismatch",
-              requestId: receiptId,
-              creating: effectiveInput.creating,
-              instanceId: effectiveInput.instanceId || undefined,
-              hasProjectId: Boolean((effectiveInput.projectId ?? "").trim()),
-              silent: false,
-              reason: "项目目录信任检查结果不匹配，草稿已保留，请重新选择项目后重试。",
-            });
-            throw createLocalApiError("项目目录信任检查结果不匹配，草稿已保留，请重新选择项目后重试。", 409);
-          }
-          if (trustResp.trusted !== true) {
-            // 用户要求在远程完成一次目录信任；明确显示实例和真实信任边界，取消和切换项目均不写入或发送。（LP-0140 / LP-0095 按 6072e9be6 恢复）
-            const instanceLabel = trustResp.instanceLabel?.trim() || expectedInstanceId;
-            const confirmed =
-              typeof input.confirmClaudeProjectTrust === "function"
-                ? await input.confirmClaudeProjectTrust({
-                    instanceId: expectedInstanceId,
-                    instanceLabel,
-                    trustPath: trustResp.trustPath,
-                  })
-                : await confirmAction(
-                    "信任 Claude 项目目录",
-                    `实例：${instanceLabel}\n目录：${trustResp.trustPath}\n允许 Claude 加载此项目的规则和工具配置。仅确认你信任的项目；确认后继续发送当前消息。`,
-                    "信任并继续",
-                    false,
-                    "project-trust-confirmation",
-                  );
-            if (!confirmed || this.deps.receiptStore.getState().authEpoch !== authEpoch || !isCreateStillCurrent()) {
-              timing.markStage("projectTrustMs", Math.max(0, timingNow() - trustStartedAt));
-              reportSendSubmitBlocked({
-                action: ctx.action,
-                backend: effectiveInput.backend,
-                stage: "submit_controller",
-                reasonCode: confirmed ? "project_trust_stale_target" : "project_trust_cancelled",
-                requestId: receiptId,
-                creating: effectiveInput.creating,
-                instanceId: effectiveInput.instanceId || undefined,
-                hasProjectId: Boolean((effectiveInput.projectId ?? "").trim()),
-                targetChanged: confirmed,
-                silent: true,
-              });
-              this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
-              return { ...this.outcomeBase(ctx), status: "cancelled" };
-            }
-            trustOverride = { trustProject: true, expectedProjectPath: trustResp.trustPath };
-          }
-          timing.markStage("projectTrustMs", Math.max(0, timingNow() - trustStartedAt));
-        }
         if (typeof input.prepareAsync === "function" && !(await input.prepareAsync())) {
           reportSendSubmitBlocked({
             action: ctx.action,
             backend: effectiveInput.backend,
             stage: "submit_controller",
             reasonCode: "prepare_async_cancelled",
-            requestId: receiptId,
+            requestId: ctx.receiptId,
             creating: effectiveInput.creating,
             instanceId: effectiveInput.instanceId || undefined,
             threadId,
@@ -3494,7 +3617,7 @@ class ComposerControllerRuntime {
             backend: effectiveInput.backend,
             stage: "submit_controller",
             reasonCode: "auth_epoch_changed",
-            requestId: receiptId,
+            requestId: ctx.receiptId,
             creating: effectiveInput.creating,
             instanceId: effectiveInput.instanceId || undefined,
             threadId,
@@ -3504,7 +3627,7 @@ class ComposerControllerRuntime {
           return { ...this.outcomeBase(ctx), status: "cancelled" };
         }
         ctx.disposition = this.resolveDispositionAfterPrepare(ctx);
-        const payload = buildSubmitPayload(effectiveInput, ctx.disposition, clientMessageId, trustOverride);
+        const payload = buildSubmitPayload(effectiveInput, ctx.disposition, clientMessageId, null);
         // 按 6072e9be6 恢复（LP-0177）：提交时将原草稿快照登记到 submittedDrafts（显式权限仅记原草稿显式值，不含发送阶段补齐的默认权限），供回执结案 matchingDraft 校验。
         submittedDrafts.set(payload, {
           ...draftSnapshot,
@@ -3513,7 +3636,7 @@ class ComposerControllerRuntime {
         ctx.submittedPayload = payload;
         const { imageCount, fileCount } = countDraftTimingAttachments(effectiveInput.draft);
         timing.setContext({
-          requestId: receiptId,
+          requestId: ctx.receiptId,
           action: ctx.action,
           backend: effectiveInput.backend,
           instanceId: effectiveInput.instanceId || "",
@@ -3526,37 +3649,65 @@ class ComposerControllerRuntime {
           imageCount,
           fileCount,
         });
-        const requestStartedAt = timingNow();
-        const env = await this.deps.callJson<ReceiptEnvelope<SendResultPayload>>(`/api/action/${ctx.action}`, payload, {
-          idempotencyKey: receiptId,
-          isSidePanel: input.isSidePanel,
-        });
-        timing.markStage("requestMs", Math.max(0, timingNow() - requestStartedAt));
+        const canChallengeTrust = input.creating === true && input.backend === "claude" && input.requireClaudeProjectTrust !== false;
+        let trustChallengeHandled = false;
+        let env: ReceiptEnvelope<SendResultPayload>;
+        try {
+          const requestStartedAt = timingNow();
+          env = await this.deps.callJson<ReceiptEnvelope<SendResultPayload>>(`/api/action/${ctx.action}`, payload, {
+            idempotencyKey: ctx.receiptId,
+            isSidePanel: input.isSidePanel,
+          });
+          timing.markStage("requestMs", Math.max(0, timingNow() - requestStartedAt));
+        } catch (firstError) {
+          const thrownChallenge = canChallengeTrust ? extractClaudeUntrustedChallenge(firstError) : null;
+          if (!thrownChallenge) throw firstError;
+          trustChallengeHandled = true;
+          const retried = await this.confirmAndRetryUntrustedClaudeCreate({
+            ctx,
+            input,
+            effectiveInput,
+            draftSnapshot,
+            deviceId,
+            selectionToken,
+            isCreateStillCurrent,
+            timing,
+            timingNow,
+            syncEntry,
+            challenge: thrownChallenge,
+          });
+          if (retried.kind === "outcome") return retried.outcome;
+          env = retried.env;
+        }
         if (this.deps.receiptStore.getState().authEpoch !== authEpoch) {
           timing.setContext({ outcome: "aborted" });
           return { ...this.outcomeBase(ctx), status: "cancelled" };
         }
-        const envState = normalizeReceiptEnvelopeState(env);
-        if (envState === "completed") {
-          timing.markAccepted();
-          const resThreadId = (env.result?.threadId || env.result?.conversationId || "").trim();
-          const resTurnId = typeof env.result?.turnId === "string" ? env.result.turnId : "";
-          const resMessageId = resolveQueuedResultMessageId(env.result, clientMessageId);
-          if (resThreadId || resTurnId || resMessageId) {
-            timing.setContext({
-              ...(resThreadId ? { threadId: resThreadId } : {}),
-              ...(resTurnId ? { turnId: resTurnId } : {}),
-              ...(resMessageId ? { messageId: resMessageId } : {}),
+        if (!trustChallengeHandled && canChallengeTrust && normalizeReceiptEnvelopeState(env) === "failed") {
+          const envChallenge = extractClaudeUntrustedChallenge(env.result);
+          if (envChallenge) {
+            const retried = await this.confirmAndRetryUntrustedClaudeCreate({
+              ctx,
+              input,
+              effectiveInput,
+              draftSnapshot,
+              deviceId,
+              selectionToken,
+              isCreateStillCurrent,
+              timing,
+              timingNow,
+              syncEntry,
+              challenge: envChallenge,
             });
+            if (retried.kind === "outcome") return retried.outcome;
+            env = retried.env;
+            if (this.deps.receiptStore.getState().authEpoch !== authEpoch) {
+              timing.setContext({ outcome: "aborted" });
+              return { ...this.outcomeBase(ctx), status: "cancelled" };
+            }
           }
-          const postSyncStartedAt = timingNow();
-          const settled = await this.settleCompletedSend(ctx, env.result, syncEntry);
-          timing.setContext({ outcome: settled.status === "queued" ? "queued" : settled.status === "unknown" ? "unknown" : "completed" });
-          timing.markStage("postSyncMs", Math.max(0, timingNow() - postSyncStartedAt));
-          return settled;
         }
-        timing.setContext({ outcome: envState === "pending" ? "pending" : envState === "failed" ? "failed" : "unknown" });
-        return await this.settleIncompleteSend(ctx, envState, env.result?.message, env.result, syncEntry);
+        return await this.settleActionEnvelope(ctx, env, timing, timingNow, syncEntry);
       } catch (rawError) {
         if (hasRecoveryStageError) {
           throw rawError;
@@ -3588,8 +3739,8 @@ class ComposerControllerRuntime {
         return await this.settleIncompleteSend(ctx, classifyOperationErrorState(err) === "failed" ? "failed" : "unknown", err.message, rawError, syncEntry);
       } finally {
         const pendingNow = this.deps.receiptStore.getState().owners[ownerKey]?.pending;
-        if (!pendingNow || pendingNow.receiptId !== receiptId) {
-          this.preSendDraftBaselines.delete(receiptId);
+        if (!pendingNow || pendingNow.receiptId !== ctx.receiptId) {
+          this.preSendDraftBaselines.delete(ctx.receiptId);
         }
         timing.flush();
         this.sendSyncTracker.finalizeSubmit(submitLockKey, syncEntry);

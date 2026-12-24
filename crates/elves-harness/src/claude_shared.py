@@ -17,8 +17,10 @@ import queue
 import re
 import signal
 import socket
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unicodedata
@@ -1204,16 +1206,189 @@ def release_native_holders(root, native_id, own=(), cli=None):
             "remaining": remaining, "stopFailed": stop_failed}
 
 
+def trust_config_path():
+    override = os.environ.get("CLAUDE_CONFIG_DIR")
+    if override:
+        root = Path(override).expanduser()
+        if not root.is_absolute():
+            raise ValueError("Claude 配置目录必须为绝对路径")
+        return root / ".claude.json"
+    return Path.home() / ".claude.json"
+
+
+def trust_read_config(path, writable=False):
+    if writable and path.is_symlink():
+        raise RuntimeError("Claude 配置为符号链接，未自动修改目录信任")
+    if not path.exists():
+        return {}, None
+    info = path.stat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_size > 16 * 1024 * 1024
+            or writable and info.st_uid != os.getuid()):
+        raise RuntimeError("Claude 配置无法安全读取，未修改目录信任")
+    value = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(value, dict) or not isinstance(value.get("projects", {}), dict):
+        raise RuntimeError("Claude 配置格式无效，未修改目录信任")
+    return value, info
+
+
+def trust_project_paths(cwd, managed=False):
+    if not isinstance(cwd, str) or not cwd or not Path(cwd).is_absolute():
+        raise ValueError("项目目录无效")
+    directory = Path(cwd).resolve(strict=not managed)
+    if directory.exists() and not directory.is_dir():
+        raise ValueError("项目路径不是目录")
+    boundary = directory
+    if directory.is_dir():
+        try:
+            result = subprocess.run(["git", "-C", str(directory), "rev-parse", "--show-toplevel"],
+                                    capture_output=True, timeout=5)
+        except FileNotFoundError:
+            result = None
+        if result is not None and result.returncode == 0:
+            boundary = Path(result.stdout.decode("utf-8").strip()).resolve(strict=True)
+            if directory != boundary and boundary not in directory.parents:
+                raise ValueError("项目的 Git 信任边界已变化")
+    # 用户只确认具体项目；不能将一次远程确认扩大为主目录、文件系统或整个挂载盘的信任。
+    if (boundary == Path("/") or boundary == Path.home().resolve()
+            or len(boundary.parts) == 3 and boundary.parts[1] == "mnt"):
+        raise ValueError("请选择具体项目目录，不能在此确认整个主目录或磁盘")
+    return directory, boundary
+
+
+def trust_inspect(cwd, managed=False, file=None):
+    directory, boundary = trust_project_paths(cwd, managed)
+    value, _ = trust_read_config(file or trust_config_path())
+    current = directory
+    trusted = False
+    while True:
+        entry = value.get("projects", {}).get(str(current), {})
+        if isinstance(entry, dict) and entry.get("hasTrustDialogAccepted") is True:
+            trusted = True
+            break
+        if current == boundary:
+            break
+        current = current.parent
+    return {"ok": True, "trusted": trusted, "projectPath": str(directory), "trustPath": str(boundary)}
+
+
+def trust_confirm(cwd, expected, managed=False, file=None):
+    path = file or trust_config_path()
+    directory, boundary = trust_project_paths(cwd, managed)
+    if expected != str(boundary):
+        raise ValueError("项目目录已变化，请重新确认信任")
+    if managed:
+        directory.mkdir(parents=True, exist_ok=True)
+    lock = Path(str(path) + ".lock")
+    deadline = time.monotonic() + 5
+    # 与原生 CLI 使用同一个 .claude.json.lock 目录锁；不删除或接管其他进程持有的锁。
+    while True:
+        try:
+            lock.mkdir(mode=0o700)
+            break
+        except FileExistsError:
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Claude 正在更新配置，请稍后重试目录信任")
+            time.sleep(0.05)
+    temporary = None
+    try:
+        value, info = trust_read_config(path, writable=True)
+        projects = value.setdefault("projects", {})
+        entry = projects.setdefault(str(boundary), {})
+        if not isinstance(entry, dict):
+            raise RuntimeError("Claude 项目配置格式无效，未修改目录信任")
+        if entry.get("hasTrustDialogAccepted") is not True:
+            # 仅更新所确认目录的原生信任标记；账号、密钥、其他项目与工具权限均保留原值。
+            entry["hasTrustDialogAccepted"] = True
+            fd, temporary = tempfile.mkstemp(prefix=".claude-trust-", dir=path.parent)
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                os.fchmod(stream.fileno(), stat.S_IMODE(info.st_mode) if info else 0o600)
+                json.dump(value, stream, ensure_ascii=False, indent=2)
+                stream.write("\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            # 原生配置若在持锁期间仍被其他写入者替换，停止本次更新，不覆盖其新数据。
+            current = path.stat() if path.exists() else None
+            if ((info is None) != (current is None)
+                    or info and current and (info.st_ino, info.st_mtime_ns, info.st_size)
+                    != (current.st_ino, current.st_mtime_ns, current.st_size)):
+                raise RuntimeError("Claude 配置已变化，请重新确认目录信任")
+            os.replace(temporary, path)
+            temporary = None
+        return {"ok": True, "trusted": True, "projectPath": str(directory), "trustPath": str(boundary)}
+    finally:
+        if temporary is not None:
+            Path(temporary).unlink(missing_ok=True)
+        lock.rmdir()
+
+
 class NativeDiscovery:
     """只读原生目录；发现与读取不调用 CLI、守护进程或模型，也不使用网页登记文件作为发现来源。
-    只有用户确认“关闭其他占用”的 release_holders 会结束别的进程（旧版后台任务经原生 claude stop）。"""
+    仅在用户确认“关闭其他占用”（release_holders）或确认目录信任（project_trust confirm）时执行受控原生同步。"""
     def __init__(self, root=None, cli=None):
         self.root = Path(root or os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude")).resolve()
         # 仅“关闭其他占用”停止旧版后台任务时用到 claude stop；其余发现与读取仍不调用 CLI。
         self.cli = cli
         self.logs, self.readers, self.rows = {}, {}, {}
+        # 已确认信任目录的配置文件指纹读穿缓存：(cfg_path, managed, cwd) -> {stat, directory, projectPath, trustPath}
+        self.trust_cache = {}
         self.scanned_at = None
         self.bytes_read = 0
+
+    def _record_trusted_cache(self, cfg_path, managed, cwd, result):
+        if result.get("ok") is not True or result.get("trusted") is not True or not cfg_path.exists():
+            return
+        try:
+            info = cfg_path.stat()
+        except OSError:
+            return
+        self.trust_cache[(str(cfg_path), managed, cwd)] = {
+            "stat": (info.st_ino, info.st_mtime_ns, info.st_size),
+            "directory": result["projectPath"],
+            "projectPath": result["projectPath"],
+            "trustPath": result["trustPath"],
+        }
+
+    def _try_cached_trust(self, cfg_path, managed, cwd):
+        cfg_key = str(cfg_path)
+        key = (cfg_key, managed, cwd)
+        cached = self.trust_cache.get(key)
+        if cached is None:
+            return None
+        try:
+            info = cfg_path.stat() if cfg_path.exists() else None
+        except OSError:
+            info = None
+        if info is None or (info.st_ino, info.st_mtime_ns, info.st_size) != cached["stat"]:
+            for k in [k for k in self.trust_cache if k[0] == cfg_key]:
+                self.trust_cache.pop(k, None)
+            return None
+        directory = Path(cached["directory"])
+        if not (directory.is_dir() if directory.exists() else managed):
+            self.trust_cache.pop(key, None)
+            return None
+        return {"ok": True, "trusted": True, "projectPath": cached["projectPath"], "trustPath": cached["trustPath"]}
+
+    def _project_trust(self, request):
+        try:
+            managed = request.get("managed", False)
+            if type(managed) is not bool:
+                raise ValueError("目录信任参数无效")
+            cwd = request.get("cwd")
+            cfg_path = trust_config_path()
+            if request.get("confirm") is True:
+                result = trust_confirm(cwd, request.get("expectedPath"), managed, file=cfg_path)
+                self._record_trusted_cache(cfg_path, managed, cwd, result)
+                return result
+            if isinstance(cwd, str) and cwd and Path(cwd).is_absolute():
+                hit = self._try_cached_trust(cfg_path, managed, cwd)
+                if hit is not None:
+                    return hit
+            result = trust_inspect(cwd, managed, file=cfg_path)
+            self._record_trusted_cache(cfg_path, managed, cwd, result)
+            return result
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            # 原生配置包含认证信息，不转发异常对象、配置原文或 Git stderr。
+            return {"ok": False, "code": 409, "message": "无法安全确认或保存 Claude 目录信任，首条消息尚未发送，请核对后重试"}
 
     def _scan_path(self, projects, path, native):
         try:
@@ -1353,6 +1528,8 @@ class NativeDiscovery:
             return {}
         if subtype == "discover":
             return {"sessions": self.scan(force=True)}
+        if subtype == "project_trust":
+            return self._project_trust(request)
         if subtype == "holders":
             # 只读核对别的进程是否持有某个原生会话；不 initialize、不恢复会话、不启动 CLI。
             own = request.get("own", [])

@@ -2853,13 +2853,23 @@ test("[LP-0515] composerController 发送/新建/目标全链路接入 beginSend
         sessionStore,
         threadLiveStore,
         receiptStore,
-        transport: createTimingTransport(async pathUrl => {
-          if (pathUrl === "/api/read/projectTrust") {
+        transport: createTimingTransport(async (pathUrl, reqBody) => {
+          if (pathUrl === "/api/action/create" && reqBody?.trustProject !== true) {
             setNow(30_040);
-            return { instanceId: "claude-1", trusted: false, trustPath: "/repo/demo" };
+            return {
+              state: "failed",
+              result: {
+                ok: false,
+                code: 409,
+                notSent: true,
+                errorCode: "CLAUDE_PROJECT_UNTRUSTED",
+                instanceId: "claude-1",
+                trustPath: "/repo/demo",
+              },
+            };
           }
           setNow(30_190);
-          return { state: "completed", result: { threadId: `created-${surfaceCase.name}`, turnId: "turn-1" } };
+          return { state: "completed", result: { ok: true, threadId: `created-${surfaceCase.name}`, turnId: "turn-1" } };
         }),
       });
 

@@ -236,6 +236,8 @@ struct Inner {
     selection: StdMutex<(String, String)>,
     state: StdMutex<PeerState>,
     cli: Mutex<Option<Cli>>,
+    /// 真实会话宿主 CLI 最近一次 `initialize` 原生响应（含 models / commands / account），供新建快车道反哺目录缓存。
+    cli_initialization: StdMutex<Option<Value>>,
     /// 宿主通过 `host_hello.pid` 报告的当前受控 CLI 进程号；供原地 `rewind_conversation` 核对外部占用时豁免自身。
     cli_pid: StdMutex<Option<u32>>,
     /// 停止 CLI 与启动 CLI 互斥：停止要等 CLI 真正退出才算完成，期间不能有人去启动（连上还没退净的宿主）。
@@ -311,6 +313,7 @@ pub(super) fn start(
         state: StdMutex::new(PeerState::new(Vec::new())),
         spec,
         cli: Mutex::new(None),
+        cli_initialization: StdMutex::new(None),
         cli_pid: StdMutex::new(None),
         lifecycle: Mutex::new(()),
         cli_generation: AtomicU64::new(0),
@@ -622,6 +625,41 @@ impl Inner {
             .filter(|mode| *mode != "configured")
             .map(normalize_mode);
         self.state(|state| *state = PeerState::new(modes));
+        if request["eager_cli"] == true {
+            // 新建会话单次冷启快车道：读取器进程与真实会话宿主 CLI 并发拉起，避免先起临时探测 CLI 再串行起宿主 CLI。
+            let boot = tokio::try_join!(self.spawn_reader_conn(), self.ensure_cli(false));
+            let (spawned_reader, _) = match boot {
+                Ok(pair) => pair,
+                Err(err) => {
+                    self.reader.lock().await.take();
+                    return Err(err);
+                }
+            };
+            if request["catalog_from_cli"] == true
+                && let Some(cli_init) = lock(&self.cli_initialization).clone()
+                && let Some(cli_obj) = cli_init.as_object()
+            {
+                let mut init_req = lock(&self.initialize_request);
+                if !init_req["catalog"].is_object() {
+                    init_req["catalog"] = json!({});
+                }
+                if let Some(cat_obj) = init_req["catalog"].as_object_mut() {
+                    for (k, v) in cli_obj {
+                        if k != "permissionModes" {
+                            cat_obj.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+            }
+            let context = if spawned_reader {
+                self.send_reader_initialize().await?
+            } else {
+                Value::Null
+            };
+            let mut catalog = lock(&self.initialize_request)["catalog"].clone();
+            catalog["contextConfiguration"] = context;
+            return Ok(catalog);
+        }
         let context = self.start_reader().await?;
         if request["attach"] == true {
             // 重启前仍在执行的会话：接回已经在 WSL 内继续运行的宿主；没有就保持空闲，不启动新的 CLI。
@@ -712,23 +750,28 @@ impl Inner {
             return Err(PeerError::plain(reason, true));
         }
         // 重新连接已有 CLI 时 initialize 也是安全的（实测第二次 initialize 返回同样的目录）。
-        self.cli_control(
-            "initialize",
-            json!({"supportedDialogKinds":[],"promptSuggestions":false}),
-            CLI_CONTROL_TIMEOUT,
-        )
-        .await
-        .map_err(|failure| {
-            diagnose(
-                "cli_init_failed",
-                &self.spec.native_id,
-                json!({"error":failure}),
-            );
-            PeerError::plain(
-                self.explain_exit(format!("Claude CLI 初始化失败：{failure}")),
-                true,
+        let init_response = self
+            .cli_control(
+                "initialize",
+                json!({"supportedDialogKinds":[],"promptSuggestions":false}),
+                CLI_CONTROL_TIMEOUT,
             )
-        })?;
+            .await
+            .map_err(|failure| {
+                diagnose(
+                    "cli_init_failed",
+                    &self.spec.native_id,
+                    json!({"error":failure}),
+                );
+                PeerError::plain(
+                    self.explain_exit(format!("Claude CLI 初始化失败：{failure}")),
+                    true,
+                )
+            })?;
+        *lock(&self.cli_initialization) = Some(init_response);
+        if !attach_only && let Some(ref launch_mode) = spec.permission_mode {
+            self.state(|state| state.actual.permission_mode = launch_mode.clone());
+        }
         let initialized_at = started.elapsed();
         if apply_selection {
             self.reapply_selection().await;
@@ -1259,11 +1302,10 @@ impl Inner {
 
     // ------------------------------------------------------------ 读取器
 
-    async fn start_reader(self: &Arc<Self>) -> Result<Value, PeerError> {
+    async fn spawn_reader_conn(self: &Arc<Self>) -> Result<bool, PeerError> {
         let mut guard = self.reader.lock().await;
         if guard.is_some() {
-            drop(guard);
-            return Ok(Value::Null);
+            return Ok(false);
         }
         let io = self
             .backend
@@ -1284,17 +1326,30 @@ impl Inner {
             tokio::spawn(drain_stderr(stderr));
         }
         tokio::spawn(read_reader(self.clone(), generation, io.reader));
-        drop(guard);
+        Ok(true)
+    }
+
+    async fn send_reader_initialize(self: &Arc<Self>) -> Result<Value, PeerError> {
         // 读取器直接使用上层的初始化请求（目录、网页消息身份、待确认列表、原生控制状态）。
         let mut init = lock(&self.initialize_request).clone();
         init["subtype"] = json!("initialize");
-        let response = self.reader_request(init).await.map_err(|failure| {
-            PeerError::plain(
-                format!("Claude 历史读取器初始化失败：{}", failure.message),
-                true,
-            )
-        })?;
-        Ok(response["contextConfiguration"].clone())
+        match self.reader_request(init).await {
+            Ok(response) => Ok(response["contextConfiguration"].clone()),
+            Err(failure) => {
+                self.reader.lock().await.take();
+                Err(PeerError::plain(
+                    format!("Claude 历史读取器初始化失败：{}", failure.message),
+                    true,
+                ))
+            }
+        }
+    }
+
+    async fn start_reader(self: &Arc<Self>) -> Result<Value, PeerError> {
+        if !self.spawn_reader_conn().await? {
+            return Ok(Value::Null);
+        }
+        self.send_reader_initialize().await
     }
 
     /// 读取器进程可能被外部结束（例如用户重启 WSL），而它只在建立连接时启动过一次：缺失时在使用前
@@ -1955,8 +2010,8 @@ impl Inner {
         } else {
             normalize_mode(&requested)
         };
-        if !self.alive() {
-            // CLI 尚未启动：下次启动用 --permission-mode 带上，立即生效。
+        if !self.alive() || self.state(|state| state.actual.permission_mode == mode) {
+            // CLI 尚未启动（下次启动带参数），或新建 eager_cli 已按相同 --permission-mode 启动：直接确认生效，免除冗余控制往返与 bypassPermissions 假重启。
             return self.apply_permission_mode(&requested, &mode, &mode);
         }
         match self

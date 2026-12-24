@@ -1,6 +1,14 @@
 use super::*;
 use elves_protocol_types::{FrameRef, TurnMut as ProtoTurnMut, TurnRef};
 
+struct SharedLaunchOptions {
+    shared_catalog: Option<Value>,
+    attach: bool,
+    eager_cli: bool,
+    catalog_from_cli: bool,
+    catalog_epoch_override: Option<u64>,
+}
+
 /// 判断轮次是否处于 `inProgress` 且满足可选进程代次约束（`None` 时不限定代次）。
 pub(super) fn is_in_progress_turn_for_generation(turn: &Value, generation: Option<&str>) -> bool {
     turn["status"] == "inProgress"
@@ -62,21 +70,59 @@ impl Claude {
     /// 用户要求改用 Claude Agent SDK 对接，新版本不再有 daemon 后台任务和终端画面识别，也不兼容旧版本遗留的后台任务：
     /// 旧版 Elves 的后台任务仍持有会话时，按“已在另一个应用中打开”处理，既不迁移也不停止它们。
     pub(super) async fn spawn(self: &Arc<Self>, c: &Conversation) -> anyhow::Result<Arc<Process>> {
+        self.spawn_with_options(c, false).await
+    }
+
+    /// 新建会话专用启动入口：并发拉起历史读取器与真实会话宿主 CLI，并在目录未缓存时由真实 CLI 的
+    /// `initialize` 回包直接反哺 `sdk_catalogs` 与 `catalog_store`，省去一次临时探测 CLI 冷启动。
+    pub(super) async fn spawn_for_create(
+        self: &Arc<Self>,
+        c: &Conversation,
+    ) -> anyhow::Result<Arc<Process>> {
+        self.spawn_with_options(c, true).await
+    }
+
+    async fn spawn_with_options(
+        self: &Arc<Self>,
+        c: &Conversation,
+        eager_cli: bool,
+    ) -> anyhow::Result<Arc<Process>> {
         self.deletions
             .barrier(&c.config.instance_id(), &c.native_id)?;
-        let (catalog, catalog_epoch) = {
+        let catalog_key = format!("{}\n{}", c.config.instance_id(), c.linux_cwd);
+        // 在获取 sdk_catalog 前同步采样 catalog_epoch，避免后续异步检查期间发生 invalidate_models_cache 后旧目录复活。
+        let epoch_before = self.catalog_store.epoch();
+        let (catalog, catalog_epoch, catalog_from_cli) = {
             let _stage = crate::send_timing::stage("claudeSpawnCatalogMs");
-            // 在获取 sdk_catalog 前同步采样 catalog_epoch，避免后续 ensure_not_held_elsewhere 等异步检查期间
-            // 发生 invalidate_models_cache 后，旧目录仍被打上新 epoch 复活进 catalog_store。
-            let epoch_before = self.catalog_store.epoch();
-            let (mut catalog, fresh) = self.sdk_catalog_with_freshness(c).await?;
-            catalog["permissionModes"] = json!(crate::permissions::claude_modes(&c.config).await);
-            let effective_epoch = if fresh && self.catalog_store.epoch() == epoch_before {
-                epoch_before
+            let modes = crate::permissions::claude_modes(&c.config).await;
+            if eager_cli {
+                let fresh_cached = self
+                    .sdk_catalogs
+                    .lock()
+                    .await
+                    .get(&catalog_key)
+                    .and_then(|(at, val)| (at.elapsed() < MODEL_CATALOG_TTL).then(|| val.clone()));
+                if let Some(mut catalog) = fresh_cached {
+                    catalog["permissionModes"] = json!(modes);
+                    let effective_epoch = if self.catalog_store.epoch() == epoch_before {
+                        epoch_before
+                    } else {
+                        u64::MAX
+                    };
+                    (catalog, effective_epoch, false)
+                } else {
+                    (json!({"permissionModes": modes}), epoch_before, true)
+                }
             } else {
-                u64::MAX
-            };
-            (catalog, effective_epoch)
+                let (mut catalog, fresh) = self.sdk_catalog_with_freshness(c).await?;
+                catalog["permissionModes"] = json!(modes);
+                let effective_epoch = if fresh && self.catalog_store.epoch() == epoch_before {
+                    epoch_before
+                } else {
+                    u64::MAX
+                };
+                (catalog, effective_epoch, false)
+            }
         };
         // 用户要求别的应用持有会话时不能在这里继续：两个 CLI 写同一份记录会损坏历史。
         // 接回自己宿主里仍在执行的 CLI 不受影响（WSL 按脚本路径识别，本机按 `--claude-host` / 当前进程识别）。
@@ -113,18 +159,70 @@ impl Claude {
                     Some("active" | "blocked")
                 )
                 || c.native_status["background"].is_string());
-        let _stage = crate::send_timing::stage("claudeSpawnLaunchIoMs");
-        self.launch_io_with_epoch(
-            c,
-            writer,
-            reader,
-            None,
-            None,
-            Some(catalog),
-            attach,
-            Some(catalog_epoch),
-        )
-        .await
+        let process = {
+            let _stage = crate::send_timing::stage("claudeSpawnLaunchIoMs");
+            self.launch_io_with_options(
+                c,
+                writer,
+                reader,
+                None,
+                None,
+                SharedLaunchOptions {
+                    shared_catalog: Some(catalog),
+                    attach,
+                    eager_cli,
+                    catalog_from_cli,
+                    catalog_epoch_override: Some(catalog_epoch),
+                },
+            )
+            .await?
+        };
+        if catalog_from_cli {
+            self.commit_cli_backfilled_catalog(
+                &c.config,
+                &catalog_key,
+                epoch_before,
+                &process.initialization,
+            )
+            .await;
+        }
+        Ok(process)
+    }
+
+    async fn commit_cli_backfilled_catalog(
+        &self,
+        config: &WslConfig,
+        catalog_key: &str,
+        epoch_before: u64,
+        initialization: &Value,
+    ) {
+        if !initialization["models"].is_array() && !initialization["data"].is_array() {
+            return;
+        }
+        {
+            let mut cache = self.sdk_catalogs.lock().await;
+            if self.catalog_store.epoch() != epoch_before {
+                return;
+            }
+            cache.insert(
+                catalog_key.to_owned(),
+                (Instant::now(), initialization.clone()),
+            );
+        }
+        let data = normalize_models(initialization);
+        if data["data"].as_array().is_some_and(|m| !m.is_empty()) {
+            let inst_key = config.instance_id();
+            self.catalog_store
+                .commit_fresh(&inst_key, epoch_before, data, |v| {
+                    crate::model_catalog_cache::PersistedModelCatalog::from_fresh_models(
+                        &inst_key,
+                        "claude",
+                        v,
+                        crate::model_catalog_cache::PersistedCatalogExtras::default(),
+                    )
+                })
+                .await;
+        }
     }
 
     /// 宿主和读取器脚本写入数据目录并换算成该实例里的路径（每个实例只换算一次，脚本内容随程序版本固定）。
@@ -412,31 +510,39 @@ impl Claude {
         shared_catalog: Option<Value>,
         attach: bool,
     ) -> anyhow::Result<Arc<Process>> {
-        self.launch_io_with_epoch(
+        self.launch_io_with_options(
             c,
             stdin,
             stdout,
             stderr,
             guard,
-            shared_catalog,
-            attach,
-            None,
+            SharedLaunchOptions {
+                shared_catalog,
+                attach,
+                eager_cli: false,
+                catalog_from_cli: false,
+                catalog_epoch_override: None,
+            },
         )
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn launch_io_with_epoch(
+    async fn launch_io_with_options(
         self: &Arc<Self>,
         c: &Conversation,
         stdin: impl AsyncWrite + Send + Unpin + 'static,
         stdout: impl AsyncRead + Send + Unpin + 'static,
         stderr: Option<Box<dyn AsyncRead + Send + Unpin>>,
         guard: Option<Box<dyn Send>>,
-        shared_catalog: Option<Value>,
-        attach: bool,
-        catalog_epoch_override: Option<u64>,
+        opts: SharedLaunchOptions,
     ) -> anyhow::Result<Arc<Process>> {
+        let SharedLaunchOptions {
+            shared_catalog,
+            attach,
+            eager_cli,
+            catalog_from_cli,
+            catalog_epoch_override,
+        } = opts;
         let (writer, _) = spawn_writer(stdin, WRITE_TIMEOUT);
         let channel = Arc::new(Channel {
             live: AtomicBool::new(true),
@@ -572,6 +678,7 @@ impl Claude {
                 pending.extend(c.remote_queue.native_intents());
                 json!({"subtype":"initialize","catalog":catalog,"model":c.model,"effort":c.effort,
                     "permission_mode":c.permission_mode,"attach":attach,
+                    "eager_cli":eager_cli,"catalog_from_cli":catalog_from_cli,
                     "clients":c.native_clients,"pending":pending,"native_control":c.native_control})
             } else {json!({"subtype":"initialize"})}, None)
             .await?;
@@ -647,6 +754,11 @@ impl Claude {
         let prefix = format!("{instance_id}\n");
         let mut sdk_catalogs = self.sdk_catalogs.lock().await;
         sdk_catalogs.retain(|key, _| !key.starts_with(&prefix));
+        drop(sdk_catalogs);
+        self.wsl_paths
+            .lock()
+            .await
+            .retain(|(inst, _), _| inst != instance_id);
         self.catalog_store.hard_invalidate(instance_id).await;
     }
 
@@ -724,7 +836,7 @@ impl Claude {
             native_id: uuid::Uuid::new_v4().to_string(),
             project_id: Value::Null,
             cwd: cwd.into(),
-            linux_cwd: Self::linux_cwd(&config, cwd).await?,
+            linux_cwd: self.resolve_linux_cwd(&config, cwd).await?,
             config,
             title: String::new(),
             model: String::new(),
@@ -848,9 +960,21 @@ impl Claude {
     }
 
     pub async fn project_trust(
-        &self,
+        self: &Arc<Self>,
         config: WslConfig,
         cwd: &str,
+        confirmed_path: Option<&str>,
+        authorization: Option<&HarnessAuthorization>,
+    ) -> anyhow::Result<Value> {
+        self.project_trust_with_linux_cwd(config, cwd, None, confirmed_path, authorization)
+            .await
+    }
+
+    pub(super) async fn project_trust_with_linux_cwd(
+        self: &Arc<Self>,
+        config: WslConfig,
+        cwd: &str,
+        pre_resolved_linux_cwd: Option<&str>,
         confirmed_path: Option<&str>,
         authorization: Option<&HarnessAuthorization>,
     ) -> anyhow::Result<Value> {
@@ -859,92 +983,74 @@ impl Claude {
         }
         crate::instances::validate_instance_env_config(&config)?;
         let managed = cwd.is_empty();
-        let directory = if managed {
-            self.directory.join("claude-workspaces")
+        let linux_cwd = if let Some(resolved) = pre_resolved_linux_cwd.filter(|_| !managed) {
+            resolved.to_owned()
         } else {
-            PathBuf::from(cwd)
+            let directory = if managed {
+                self.directory.join("claude-workspaces")
+            } else {
+                PathBuf::from(cwd)
+            };
+            self.resolve_linux_cwd(
+                &config,
+                directory.to_str().context("Claude 项目目录编码无效")?,
+            )
+            .await?
         };
-        let linux_cwd = Self::linux_cwd(
-            &config,
-            directory.to_str().context("Claude 项目目录编码无效")?,
-        )
-        .await?;
-        if config.is_local() {
+        let mut result = if config.is_local() {
             if confirmed_path.is_some()
                 && let Some(auth) = authorization
             {
                 auth.check().await?;
             }
+            let service = self.clone();
             let cwd_owned = linux_cwd.clone();
             let expected_owned = confirmed_path.map(str::to_owned);
-            let mut result = tokio::time::timeout(
+            tokio::time::timeout(
                 Duration::from_secs(15),
                 tokio::task::spawn_blocking(move || {
-                    local::trust::inspect_or_confirm(&cwd_owned, managed, expected_owned.as_deref())
+                    local::trust::inspect_or_confirm_cached(
+                        &service.local_trust_cache,
+                        &cwd_owned,
+                        managed,
+                        expected_owned.as_deref(),
+                    )
                 }),
             )
             .await
             .map_err(|_| error(503, "目录信任检查超时，首条消息尚未发送"))?
-            .map_err(|_| error(503, "目录信任检查失败，首条消息尚未发送"))?;
-            if result["ok"] != true {
-                return Err(error(
-                    409,
-                    "无法安全确认或保存 Claude 目录信任，首条消息尚未发送，请核对后重试",
-                ));
-            }
-            result["instanceId"] = json!(config.instance_id());
-            result["instanceLabel"] = json!(crate::instances::label(
-                "claude",
-                &config.distribution,
-                &config.user
-            ));
-            return Ok(result);
-        }
-        let script = self.directory.join("claude-project-trust.py");
-        crate::settings::atomic_write(&script, include_bytes!("../claude_project_trust.py"))?;
-        let linux_script = Self::linux_cwd(
-            &config,
-            script.to_str().context("Claude 信任连接端路径编码无效")?,
-        )
-        .await?;
-        let mut command = Self::wsl(&config)?;
-        command.args(["--cd", &linux_cwd]);
-        Self::wsl_login_exec(&mut command, "python3");
-        command.args(["-u", &linux_script]);
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .context("无法检查 Claude 项目目录信任，首条消息尚未发送")?;
-        let (writer, _) = spawn_writer(
-            child.stdin.take().context("目录信任连接不可用")?,
-            WRITE_TIMEOUT,
-        );
-        let mut bytes = serde_json::to_vec(&json!({
-            "cwd":linux_cwd,"managed":managed,
-            "confirm":confirmed_path.is_some(),"expectedPath":confirmed_path
-        }))?;
-        bytes.push(b'\n');
-        // 信任写入只由用户确认后的 create 携带；提交到所选实例前复核设备和当前策略。
-        guarded_write(
-            &writer,
-            bytes,
-            authorization.map(|value| value as &dyn crate::codex_service::ServiceDispatchGuard),
-            WRITE_TIMEOUT,
-        )
-        .await
-        .map_err(|_| error(503, "无法确认目录信任操作，首条消息尚未发送，请重试"))?;
-        drop(writer);
-        let output = tokio::time::timeout(Duration::from_secs(15), child.wait_with_output())
+            .map_err(|_| error(503, "目录信任检查失败，首条消息尚未发送"))?
+        } else {
+            // WSL 实例直接复用实例级常驻快通道读取器进程与内存配置文件指纹缓存，避免每次写脚本并连起多次 wsl.exe / bash -lc。
+            let reader = self
+                .native_fast_reader(&config)
+                .await
+                .context("无法检查 Claude 项目目录信任，首条消息尚未发送")?;
+            tokio::time::timeout(
+                Duration::from_secs(15),
+                reader.control(
+                    json!({
+                        "subtype": "project_trust",
+                        "cwd": linux_cwd,
+                        "managed": managed,
+                        "confirm": confirmed_path.is_some(),
+                        "expectedPath": confirmed_path,
+                    }),
+                    authorization,
+                ),
+            )
             .await
-            .map_err(|_| error(503, "目录信任检查超时，首条消息尚未发送"))??;
-        if !output.status.success() || output.stdout.len() > 32 * 1024 {
-            return Err(error(503, "目录信任检查失败，首条消息尚未发送"));
-        }
-        let mut result: Value = serde_json::from_slice(&output.stdout)
-            .map_err(|_| error(503, "目录信任检查结果无效，首条消息尚未发送"))?;
+            .map_err(|_| error(503, "目录信任检查超时，首条消息尚未发送"))?
+            .map_err(|err| {
+                if err.downcast_ref::<ApiError>().is_some_and(|e| {
+                    e.is_device_auth() || e.is_backend_auth_required() || e.status_code() == 403
+                }) {
+                    err
+                } else {
+                    error(503, "目录信任检查失败，首条消息尚未发送")
+                }
+            })?
+        };
         if result["ok"] != true {
             return Err(error(
                 409,

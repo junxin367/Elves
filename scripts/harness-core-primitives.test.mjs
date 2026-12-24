@@ -4759,14 +4759,20 @@ test("[LP-0095] 删除 unknown 跨设备隔离、Fast 写锁与默认模型、Cl
     const trustCtrl = compBundle.createComposerController({
       transport: {
         requestJson: async (path, body, opts) => {
-          trustCalls.push({ path, body });
-          if (path === "/api/read/projectTrust") {
+          trustCalls.push({ path, body, idempotencyKey: opts?.idempotencyKey });
+          if (path === "/api/action/create" && body?.trustProject !== true) {
             return {
-              ok: true,
-              instanceId: trustMode === "mismatch" ? "claude:other" : "claude:wsl:test",
-              instanceLabel: "Claude · 测试",
-              trusted: false,
-              trustPath: "/project",
+              requestId: opts?.idempotencyKey || "c-untrusted",
+              state: "failed",
+              result: {
+                ok: false,
+                code: 409,
+                notSent: true,
+                errorCode: "CLAUDE_PROJECT_UNTRUSTED",
+                instanceId: trustMode === "mismatch" ? "claude:other" : "claude:wsl:test",
+                instanceLabel: "Claude · 测试",
+                trustPath: "/project",
+              },
             };
           }
           return { requestId: opts?.idempotencyKey || "c-1", state: "completed", result: { ok: true, threadId: "created-claude" } };
@@ -4792,7 +4798,7 @@ test("[LP-0095] 删除 unknown 跨设备隔离、Fast 写锁与默认模型、Cl
       draft: { text: "切走测试" },
     });
     assert.equal(outSwitch.status, "cancelled", "确认期间切换选择必须取消发送");
-    assert.equal(trustCalls.filter(c => c.path === "/api/action/create").length, 0, "确认期间切走绝不能派发 create");
+    assert.equal(trustCalls.filter(c => c.body?.trustProject === true).length, 0, "确认期间切走绝不能派发带 trustProject 的确认创建");
     assert.equal(trustReceiptStore.getState().owners.main?.activities.busy ?? false, false);
 
     // 实例不匹配
@@ -4810,9 +4816,9 @@ test("[LP-0095] 删除 unknown 跨设备隔离、Fast 写锁与默认模型、Cl
     });
     assert.equal(outMismatch.status, "failed");
     assert.match(outMismatch.error || "", /检查结果不匹配/);
-    assert.equal(trustCalls.filter(c => c.path === "/api/action/create").length, 0);
+    assert.equal(trustCalls.filter(c => c.body?.trustProject === true).length, 0);
 
-    // 取消确认 -> 0 次 create；同意确认 -> 仅 1 次 create 且带 trustProject & expectedProjectPath
+    // 取消确认 -> 不发起二次信任提交；同意确认 -> 轮换 receiptId 携带 trustProject & expectedProjectPath 完成创建
     trustCalls.length = 0;
     trustMode = "ok";
     const outCancel = await trustCtrl.submitMessage({
@@ -4826,7 +4832,7 @@ test("[LP-0095] 删除 unknown 跨设备隔离、Fast 写锁与默认模型、Cl
       draft: { text: "取消信任" },
     });
     assert.equal(outCancel.status, "cancelled");
-    assert.equal(trustCalls.filter(c => c.path === "/api/action/create").length, 0);
+    assert.equal(trustCalls.filter(c => c.body?.trustProject === true).length, 0);
 
     trustCalls.length = 0;
     const outAccept = await trustCtrl.submitMessage({
@@ -4840,10 +4846,12 @@ test("[LP-0095] 删除 unknown 跨设备隔离、Fast 写锁与默认模型、Cl
       draft: { text: "确认信任" },
     });
     assert.equal(outAccept.status, "completed");
-    const createCall = trustCalls.find(c => c.path === "/api/action/create");
-    assert.ok(createCall);
+    assert.equal(trustCalls.length, 2);
+    const createCall = trustCalls[1];
+    assert.equal(createCall.path, "/api/action/create");
     assert.equal(createCall.body.trustProject, true);
     assert.equal(createCall.body.expectedProjectPath, "/project");
+    assert.notEqual(createCall.idempotencyKey, trustCalls[0].idempotencyKey);
     assert.equal(trustReceiptStore.getState().owners.main?.activities.busy ?? false, false);
     trustCtrl.dispose();
   }

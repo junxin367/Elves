@@ -51,29 +51,52 @@ impl Claude {
         } else {
             None
         };
+        let pre_linux_cwd = if !cwd.is_empty() {
+            let _stage = crate::send_timing::stage("claudeLinuxCwdMs");
+            Some(self.resolve_linux_cwd(&config, cwd).await?)
+        } else {
+            None
+        };
         let trust = {
             let _stage = crate::send_timing::stage("claudeProjectTrustMs");
-            self.project_trust(config.clone(), cwd, confirmed, Some(authorization))
-                .await?
+            self.project_trust_with_linux_cwd(
+                config.clone(),
+                cwd,
+                pre_linux_cwd.as_deref(),
+                confirmed,
+                Some(authorization),
+            )
+            .await?
         };
         if trust["trusted"] != true {
-            return Err(error(
+            // 单点目录信任准入网关：未信任时绝不创建空会话或启动 CLI，直接返回携带信任边界的结构化 409，
+            // 由前端按需弹出确认框并携带 trustProject + expectedProjectPath 重发 create。
+            let mut untrusted = ApiError::new(
                 409,
                 "项目目录尚未被 Claude 信任，请在远程页面确认信任后继续；首条消息尚未发送",
-            ));
+            )
+            .with_error_code("CLAUDE_PROJECT_UNTRUSTED")
+            .with_extra_field("instanceId", trust["instanceId"].clone())
+            .with_extra_field("instanceLabel", trust["instanceLabel"].clone())
+            .with_extra_field("trustPath", trust["trustPath"].clone());
+            if let Some(project_path) = trust.get("projectPath") {
+                untrusted = untrusted.with_extra_field("projectPath", project_path.clone());
+            }
+            return Err(untrusted.into());
         }
         let native_id = uuid::Uuid::new_v4().to_string();
         let standalone;
-        let cwd = if cwd.is_empty() {
+        let (cwd, linux_cwd) = if let Some(resolved) = pre_linux_cwd {
+            (cwd, resolved)
+        } else {
             standalone = self.directory.join("claude-workspaces").join(&native_id);
             std::fs::create_dir_all(&standalone)?;
-            standalone.to_str().context("无项目工作目录编码无效")?
-        } else {
-            cwd
-        };
-        let linux_cwd = {
-            let _stage = crate::send_timing::stage("claudeLinuxCwdMs");
-            Self::linux_cwd(&config, cwd).await?
+            let managed_cwd = standalone.to_str().context("无项目工作目录编码无效")?;
+            let resolved = {
+                let _stage = crate::send_timing::stage("claudeLinuxCwdMs");
+                self.resolve_linux_cwd(&config, managed_cwd).await?
+            };
+            (managed_cwd, resolved)
         };
         let mut c = Conversation {
             backend: claude_backend(),
@@ -131,7 +154,7 @@ impl Claude {
         };
         let process = {
             let _stage = crate::send_timing::stage("claudeSpawnMs");
-            self.spawn(&c).await?
+            self.spawn_for_create(&c).await?
         };
         // 用户要求实例默认思考深度用于后续新会话；仅首条消息补齐缺省值，显式等级和显式恢复默认保持优先。
         {

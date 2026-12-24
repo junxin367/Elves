@@ -322,6 +322,27 @@ impl LocalNativeDiscovery {
         if subtype == "discover" {
             return Ok(json!({"sessions": self.scan(true)}));
         }
+        if subtype == "project_trust" {
+            let Some(managed) = request.get("managed").map_or(Some(false), Value::as_bool) else {
+                return Ok(json!({
+                    "ok": false,
+                    "code": 409,
+                    "message": "无法安全确认或保存 Claude 目录信任，首条消息尚未发送，请核对后重试",
+                }));
+            };
+            let cwd = request.get("cwd").and_then(Value::as_str).unwrap_or("");
+            let confirmed = if request.get("confirm") == Some(&Value::Bool(true)) {
+                Some(
+                    request
+                        .get("expectedPath")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                )
+            } else {
+                None
+            };
+            return Ok(super::trust::inspect_or_confirm(cwd, managed, confirmed));
+        }
         if subtype == "holders" {
             let own = parse_own_markers(request)?;
             if let Some(ids_val) = request.get("native_ids") {

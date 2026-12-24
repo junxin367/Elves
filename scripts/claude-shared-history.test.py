@@ -25,9 +25,14 @@ exec(compile(source.read_text(encoding="utf-8"), str(source), "exec"), namespace
 SdkReader = namespace["SdkReader"]
 
 NativeDiscovery = namespace["NativeDiscovery"]
-trust_source = source.with_name("claude_project_trust.py")
-trust_namespace = {"__name__": "claude_project_trust_test"}
-exec(compile(trust_source.read_text(encoding="utf-8"), str(trust_source), "exec"), trust_namespace)
+trust_namespace = {
+    "subprocess": namespace["subprocess"],
+    "os": namespace["os"],
+    "time": namespace["time"],
+    "inspect": namespace["trust_inspect"],
+    "confirm": namespace["trust_confirm"],
+    "config_path": namespace["trust_config_path"],
+}
 
 
 class SharedQueueHistoryTests(unittest.TestCase):
@@ -1455,6 +1460,39 @@ class ProjectTrustTests(unittest.TestCase):
             self.assertTrue(trust_namespace["confirm"](str(managed), checked["trustPath"],
                                                        managed=True, file=config)["trusted"])
             self.assertTrue(managed.is_dir())
+
+    def test_fast_reader_project_trust_caches_by_config_stat_and_invalidates_on_external_revoke(self):
+        project, config = self.fixture()
+        with patch.dict(namespace["os"].environ, {"CLAUDE_CONFIG_DIR": str(config.parent)}), \
+                patch.object(namespace["subprocess"], "run") as run:
+            run.return_value.returncode = 128
+            discovery = NativeDiscovery(root=config.parent)
+            initial = discovery.control({"subtype": "project_trust", "cwd": str(project), "managed": False})
+            self.assertFalse(initial["trusted"])
+            self.assertEqual(run.call_count, 1)
+
+            confirmed = discovery.control({
+                "subtype": "project_trust",
+                "cwd": str(project),
+                "managed": False,
+                "confirm": True,
+                "expectedPath": initial["trustPath"],
+            })
+            self.assertTrue(confirmed["trusted"])
+            self.assertEqual(run.call_count, 2)
+
+            # 已信任目录且 .claude.json 指纹未变时：快通道直接命中内存指纹缓存，不再派生 git rev-parse 子进程。
+            cached_hit = discovery.control({"subtype": "project_trust", "cwd": str(project), "managed": False})
+            self.assertTrue(cached_hit["trusted"])
+            self.assertEqual(run.call_count, 2)
+
+            # 用户在外部修改 .claude.json 撤销信任后：文件指纹变化立即击穿缓存并如实返回 untrusted。
+            updated = json.loads(config.read_text(encoding="utf-8"))
+            updated["projects"][initial["trustPath"]]["hasTrustDialogAccepted"] = False
+            config.write_text(json.dumps(updated, indent=2) + "\n", encoding="utf-8")
+            after_revoke = discovery.control({"subtype": "project_trust", "cwd": str(project), "managed": False})
+            self.assertFalse(after_revoke["trusted"])
+            self.assertEqual(run.call_count, 3)
 
 
 usage_source = source.with_name("claude_usage_stats.py")

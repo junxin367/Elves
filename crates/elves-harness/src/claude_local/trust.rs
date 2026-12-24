@@ -1,4 +1,4 @@
-//! 本机 Windows Claude 项目目录信任检查与原子更新（1:1 对应 `claude_project_trust.py`）。
+//! 本机 Windows Claude 项目目录信任检查与原子更新（1:1 对应 `claude_shared.py` 目录信任模块）。
 //!
 //! - 不启动 Claude CLI、不发送消息、不改动工具审批权限，仅读写 `.claude.json["projects"][path].hasTrustDialogAccepted`；
 //! - 读取时同时兼容 Windows 正斜杠（`E:/...`）与历史反斜杠（`E:\...`）键名，且忽略盘符大小写；
@@ -336,6 +336,95 @@ pub(super) fn confirm_in(
     }))
 }
 
+#[derive(Clone)]
+struct CachedLocalTrust {
+    directory: PathBuf,
+    project_path: String,
+    trust_path: String,
+    config_stat: FileStat,
+}
+
+/// 本机 Claude 已信任项目目录的指纹读穿缓存：
+/// - 仅缓存 `trusted == true` 的目录；键绑定 `(cfg_path, managed, cwd)`；
+/// - 命中时仅做一次微秒级 `file_stat(.claude.json)` 校验指纹，未变则跳过 `git rev-parse` 子进程与 JSON 解析；
+/// - 一旦用户外部修改 `.claude.json`（如手动撤销信任），文件指纹失配立即失效并重走完整校验，保证与原生配置唯一真源严格一致。
+#[derive(Default)]
+pub(crate) struct LocalTrustCache {
+    entries: std::sync::Mutex<std::collections::HashMap<(String, bool, String), CachedLocalTrust>>,
+}
+
+impl LocalTrustCache {
+    fn lock_entries(
+        &self,
+    ) -> std::sync::MutexGuard<
+        '_,
+        std::collections::HashMap<(String, bool, String), CachedLocalTrust>,
+    > {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn record_trusted(&self, cfg_path: &Path, cwd: &str, managed: bool, value: &Value) {
+        if value["ok"] != true || value["trusted"] != true {
+            return;
+        }
+        let (Some(project_path), Some(trust_path)) =
+            (value["projectPath"].as_str(), value["trustPath"].as_str())
+        else {
+            return;
+        };
+        let Ok(directory) = resolve_path(Path::new(cwd), !managed) else {
+            return;
+        };
+        let Ok(stat) = file_stat(cfg_path) else {
+            return;
+        };
+        let key = (
+            elves_core::normalized_fs_path_key(cfg_path),
+            managed,
+            elves_core::normalized_fs_path_key(Path::new(cwd)),
+        );
+        self.lock_entries().insert(
+            key,
+            CachedLocalTrust {
+                directory,
+                project_path: project_path.to_owned(),
+                trust_path: trust_path.to_owned(),
+                config_stat: stat,
+            },
+        );
+    }
+
+    fn try_read_trusted(&self, cfg_path: &Path, cwd: &str, managed: bool) -> Option<Value> {
+        let cfg_key = elves_core::normalized_fs_path_key(cfg_path);
+        let key = (
+            cfg_key.clone(),
+            managed,
+            elves_core::normalized_fs_path_key(Path::new(cwd)),
+        );
+        let cached = self.lock_entries().get(&key).cloned()?;
+        let current_stat = file_stat(cfg_path).ok();
+        if current_stat.as_ref() != Some(&cached.config_stat) {
+            self.lock_entries().retain(|k, _| k.0 != cfg_key);
+            return None;
+        }
+        let dir_valid = if cached.directory.exists() {
+            cached.directory.is_dir()
+        } else {
+            managed
+        };
+        if !dir_valid {
+            self.lock_entries().remove(&key);
+            return None;
+        }
+        Some(json!({
+            "ok": true,
+            "trusted": true,
+            "projectPath": cached.project_path,
+            "trustPath": cached.trust_path,
+        }))
+    }
+}
+
 pub(crate) fn inspect_or_confirm(cwd: &str, managed: bool, confirmed_path: Option<&str>) -> Value {
     let result = match confirmed_path {
         Some(expected) => confirm_in(cwd, expected, managed, None),
@@ -343,6 +432,38 @@ pub(crate) fn inspect_or_confirm(cwd: &str, managed: bool, confirmed_path: Optio
     };
     match result {
         Ok(value) => value,
+        Err(_) => json!({
+            "ok": false,
+            "code": 409,
+            "message": "无法安全确认或保存 Claude 目录信任，首条消息尚未发送，请核对后重试",
+        }),
+    }
+}
+
+pub(crate) fn inspect_or_confirm_cached(
+    cache: &LocalTrustCache,
+    cwd: &str,
+    managed: bool,
+    confirmed_path: Option<&str>,
+) -> Value {
+    if confirmed_path.is_none()
+        && is_valid_local_cwd(cwd)
+        && let Ok(cfg_path) = default_config_path()
+        && let Some(hit) = cache.try_read_trusted(&cfg_path, cwd, managed)
+    {
+        return hit;
+    }
+    let result = match confirmed_path {
+        Some(expected) => confirm_in(cwd, expected, managed, None),
+        None => inspect_in(cwd, managed, None),
+    };
+    match result {
+        Ok(value) => {
+            if let Ok(cfg_path) = default_config_path() {
+                cache.record_trusted(&cfg_path, cwd, managed, &value);
+            }
+            value
+        }
         Err(_) => json!({
             "ok": false,
             "code": 409,

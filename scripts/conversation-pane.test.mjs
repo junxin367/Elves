@@ -1716,7 +1716,7 @@ test("[LP-0140] 07-ownership-deletion-send-recovery 6 项回归：confirmAction 
     assert.match(notices.at(-1).message, /会话已永久删除/);
   }
 
-  // 3) C2-0661：Claude 目录信任检查（trusted / confirm / cancel + 默认走 host confirmAction）
+  // 3) C2-0661：Claude 目录信任单点准入（乐观直发 create：已信任单次完成；未信任返 409 CLAUDE_PROJECT_UNTRUSTED 弹窗确认轮换幂等键重发；取消不二次派发）
   for (const trustState of ["trusted", "confirm", "cancel"]) {
     const calls = [];
     uiHooks.registerProtocolUiHooks({
@@ -1728,12 +1728,28 @@ test("[LP-0140] 07-ownership-deletion-send-recovery 6 项回归：confirmAction 
     const sessionStore = createTestSessionStore({ deviceId: "dev-trust", authScope: "scope-trust" });
     const composer = composerMod.createComposerController({
       transport: {
-        requestJson: async (p, body) => {
-          calls.push({ path: p, payload: body });
-          if (p === "/api/read/projectTrust") {
-            return { ok: true, instanceId: "claude:fixture", instanceLabel: "Claude · 测试", trusted: trustState === "trusted", trustPath: "/project" };
+        requestJson: async (p, body, opts) => {
+          calls.push({ path: p, payload: body, idempotencyKey: opts?.idempotencyKey });
+          if (p === "/api/action/create" && trustState !== "trusted" && body?.trustProject !== true) {
+            return {
+              requestId: opts?.idempotencyKey ?? "trust-id",
+              state: "failed",
+              result: {
+                ok: false,
+                code: 409,
+                notSent: true,
+                errorCode: "CLAUDE_PROJECT_UNTRUSTED",
+                instanceId: "claude:fixture",
+                instanceLabel: "Claude · 测试",
+                trustPath: "/project",
+              },
+            };
           }
-          return { state: "completed", result: { ok: true, threadId: "claude-new-1", deliveryState: "accepted" } };
+          return {
+            requestId: opts?.idempotencyKey ?? "trust-id",
+            state: "completed",
+            result: { ok: true, threadId: "claude-new-1", deliveryState: "accepted" },
+          };
         },
         getAuthScope: () => "scope-trust",
         randomId: () => "trust-id",
@@ -1750,23 +1766,27 @@ test("[LP-0140] 07-ownership-deletion-send-recovery 6 项回归：confirmAction 
       requireClaudeProjectTrust: true,
       draft: { text: "原消息" },
     });
-    assert.equal(calls[0].path, "/api/read/projectTrust");
+    assert.equal(calls[0].path, "/api/action/create", "新建发送必须乐观直发 /api/action/create，不发前置 /api/read/projectTrust");
+    assert.equal(calls[0].payload.trustProject, undefined);
+    assert.equal(calls[0].payload.expectedProjectPath, undefined);
+    assert.equal(calls[0].payload.prompt, "原消息");
     if (trustState === "trusted") {
       assert.equal(out.status, "completed");
-      assert.equal(calls[1].payload.trustProject, undefined);
-      assert.equal(calls[1].payload.expectedProjectPath, undefined);
-      assert.equal(calls[1].payload.prompt, "原消息");
+      assert.equal(calls.length, 1, "已信任目录仅需 1 次请求直达");
     } else if (trustState === "confirm") {
       assert.equal(out.status, "completed");
       assert.match(calls[1].message, /Claude · 测试/);
       assert.match(calls[1].message, /\/project/);
       assert.equal(calls[1].action, "信任并继续");
+      assert.equal(calls[2].path, "/api/action/create");
       assert.equal(calls[2].payload.trustProject, true);
       assert.equal(calls[2].payload.expectedProjectPath, "/project");
       assert.equal(calls[2].payload.prompt, "原消息");
+      assert.equal(calls[2].payload.clientUserMessageId, calls[0].payload.clientUserMessageId, "重试必须保持同一 clientUserMessageId");
+      assert.notEqual(calls[2].idempotencyKey, calls[0].idempotencyKey, "载荷摘要变化后重试必须轮换新的幂等 receiptId");
     } else {
       assert.equal(out.status, "cancelled");
-      assert.equal(calls.length, 2, "取消信任时不得发送创建请求");
+      assert.equal(calls.length, 2, "取消信任时不得发送带 trustProject 的创建重试请求");
     }
   }
 

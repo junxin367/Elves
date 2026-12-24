@@ -995,6 +995,10 @@ pub(super) struct Claude {
     queue_wakeups: std::sync::Mutex<std::collections::HashSet<String>>,
     // SDK 宿主/读取器脚本在各 WSL 实例里的路径；用来判断哪些 CLI 进程属于本程序，数据目录不变，进程生命周期内只换算一次。
     sdk_scripts: Mutex<HashMap<String, sdk::Scripts>>,
+    // 各 WSL 实例下宿主机目录到 Linux 路径的换算缓存 `(instance_id, normalized_host_path) -> linux_path`，消除单次新建多次启动 wslpath。
+    wsl_paths: Mutex<HashMap<(String, String), String>>,
+    // 本机 Claude 实例基于 `.claude.json` 文件指纹的已信任目录读穿缓存。
+    local_trust_cache: local::trust::LocalTrustCache,
     // 测试里假读取器对 holders 请求的回答：每项 {"pid":…,"mine":bool}；传入本程序脚本标记时 mine 项不算外部持有。
     #[cfg(test)]
     test_holders: std::sync::Mutex<Vec<Value>>,
@@ -1347,6 +1351,8 @@ impl Claude {
             sdk_catalog_refreshing: crate::model_catalog_cache::InflightRefreshTracker::new(),
             queue_wakeups: std::sync::Mutex::new(std::collections::HashSet::new()),
             sdk_scripts: Mutex::new(HashMap::new()),
+            wsl_paths: Mutex::new(HashMap::new()),
+            local_trust_cache: local::trust::LocalTrustCache::default(),
             #[cfg(test)]
             test_holders: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -2076,6 +2082,35 @@ impl Claude {
         Ok(path)
     }
 
+    /// 带实例级内存缓存的 `linux_cwd` 换算：本机路径零子进程直算；WSL 路径命中后免除重复 `wsl.exe --exec wslpath`。
+    pub(super) async fn resolve_linux_cwd(
+        &self,
+        config: &WslConfig,
+        cwd: &str,
+    ) -> anyhow::Result<String> {
+        if config.is_local() {
+            return Self::linux_cwd(config, cwd).await;
+        }
+        crate::instances::validate_instance_env_config(config)?;
+        let cache_key = (
+            config.instance_id(),
+            if cwd.is_empty() {
+                "$HOME".to_owned()
+            } else {
+                elves_core::normalize_path_key(cwd)
+            },
+        );
+        if let Some(cached) = self.wsl_paths.lock().await.get(&cache_key).cloned() {
+            return Ok(cached);
+        }
+        let resolved = Self::linux_cwd(config, cwd).await?;
+        self.wsl_paths
+            .lock()
+            .await
+            .insert(cache_key, resolved.clone());
+        Ok(resolved)
+    }
+
     pub(super) async fn local_input_paths(
         &self,
         thread_id: Option<&str>,
@@ -2096,8 +2131,10 @@ impl Claude {
         };
         let mut result = Vec::new();
         for path in paths {
-            result
-                .push(Self::linux_cwd(&config, path.to_str().context("附件路径编码无效")?).await?);
+            result.push(
+                self.resolve_linux_cwd(&config, path.to_str().context("附件路径编码无效")?)
+                    .await?,
+            );
         }
         Ok(result)
     }
@@ -3106,8 +3143,9 @@ impl Claude {
         // 用户要求发现只读：这里只启动 Python 文件读取连接，不执行 Claude、探测模型、恢复任务或复制网页登记文件。
         let path = self.directory.join("claude-shared.py");
         crate::settings::atomic_write(&path, include_bytes!("claude_shared.py"))?;
-        let linux_path =
-            Self::linux_cwd(config, path.to_str().context("Claude 连接端路径编码无效")?).await?;
+        let linux_path = self
+            .resolve_linux_cwd(config, path.to_str().context("Claude 连接端路径编码无效")?)
+            .await?;
         let mut command = Self::wsl(config)?;
         Self::wsl_login_exec(&mut command, "python3");
         // 通过 `--role` 显式区分慢通道（discovery）与快通道（fast），便于进程观测且保持向后兼容。

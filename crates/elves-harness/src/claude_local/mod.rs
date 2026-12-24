@@ -1,6 +1,6 @@
 //! 本机 Windows Claude 原生文件系统与会话读取器模块。
 //!
-//! 取代 WSL 下的 `claude_shared.py` 与 `claude_project_trust.py`，在零 Python / POSIX 依赖下
+//! 取代 WSL 下的 `claude_shared.py`（含内聚的目录信任检查），在零 Python / POSIX 依赖下
 //! 提供与 WSL 链路完全等价的：
 //! - 原生 JSONL 历史归一化、父子链回退裁剪、子代理只读投影与图片附件恢复（`history`）；
 //! - 原生会话外部进程占用枚举与释放（`holders`）；
@@ -634,6 +634,36 @@ mod tests {
         let saved: Value = serde_json::from_str(&fs::read_to_string(&config).unwrap()).unwrap();
         assert_eq!(saved["oauthAccount"]["emailAddress"], "keep@example.com");
         assert_eq!(saved["projects"][&expected]["hasTrustDialogAccepted"], true);
+
+        // 验证基于文件指纹的读穿缓存：命中时返回已信任，外部改写 .claude.json 撤销信任后指纹失配立即失效。
+        let cache = trust::LocalTrustCache::default();
+        // 使用临时覆盖目录测试 inspect_or_confirm_cached 完整生命周期。
+        let prev_cfg_dir = std::env::var_os("CLAUDE_CONFIG_DIR");
+        // SAFETY: 当前单测串行验证临时目录下的配置读取，作用域结束立即恢复原环境变量。
+        unsafe {
+            std::env::set_var("CLAUDE_CONFIG_DIR", dir.path());
+        }
+        let hit1 =
+            trust::inspect_or_confirm_cached(&cache, &project2.to_string_lossy(), false, None);
+        assert_eq!(hit1["trusted"], true);
+        let hit2 =
+            trust::inspect_or_confirm_cached(&cache, &project2.to_string_lossy(), false, None);
+        assert_eq!(hit2["trusted"], true);
+
+        // 外部撤销该目录信任并改写文件大小/时间戳，缓存必须立即失配返回 trusted=false。
+        let mut revoked = saved;
+        revoked["projects"][&expected]["hasTrustDialogAccepted"] = json!(false);
+        revoked["externalEditMarker"] = json!("revoked-outside-elves");
+        fs::write(&config, serde_json::to_string_pretty(&revoked).unwrap()).unwrap();
+        let after_revoke =
+            trust::inspect_or_confirm_cached(&cache, &project2.to_string_lossy(), false, None);
+        assert_eq!(after_revoke["trusted"], false);
+        unsafe {
+            match prev_cfg_dir {
+                Some(val) => std::env::set_var("CLAUDE_CONFIG_DIR", val),
+                None => std::env::remove_var("CLAUDE_CONFIG_DIR"),
+            }
+        }
     }
 
     #[test]

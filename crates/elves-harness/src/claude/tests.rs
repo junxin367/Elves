@@ -2960,6 +2960,74 @@ async fn project_trust_invalid_create_confirmation_does_not_spawn_or_register_a_
     assert!(service.saved.lock().await.conversations.is_empty());
 }
 
+#[tokio::test]
+async fn untrusted_create_returns_structured_409_challenge_without_spawning_or_saving() {
+    let directory = tempfile::tempdir().unwrap();
+    let project_dir = directory.path().join("untrusted-repo");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let service = Claude::open_for_test(directory.path()).unwrap();
+    let (_auth_directory, auth) = crate::tests::service_dispatch_fixture().await;
+    // 注入假快通道读取器应答 project_trust 为未信任，验证 WSL 单点信任准入网关与结构化 409 载荷。
+    let cfg = WslConfig {
+        distribution: "Ubuntu".into(),
+        user: "dev".into(),
+        executable: "/usr/bin/claude".into(),
+    };
+    service.wsl_paths.lock().await.insert(
+        (
+            cfg.instance_id(),
+            elves_core::normalize_path_key(&project_dir.to_string_lossy()),
+        ),
+        "/work/untrusted-repo".into(),
+    );
+    let (fake_reader, channel, output) = mock_duplex_process("fast-trust-fixture", json!({}), 0);
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(output).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            let request = &frame["request"];
+            assert_eq!(request["subtype"], "project_trust");
+            assert_eq!(request["cwd"], "/work/untrusted-repo");
+            assert_eq!(request["confirm"], false);
+            let resp = Ok(json!({
+                "ok": true,
+                "trusted": false,
+                "projectPath": "/work/untrusted-repo",
+                "trustPath": "/work/untrusted-repo",
+            }));
+            reply_pending(&channel, &frame, resp).await;
+        }
+    });
+    {
+        let disc_slot = service.discovery_state(&cfg).await.unwrap();
+        let mut disc = disc_slot.lock().await;
+        disc.config = Some(cfg.clone());
+        disc.process = Some(fake_reader);
+    }
+
+    let err = service
+        .create_in(
+            cfg.clone(),
+            &json!({"prompt": "测试未信任拦截"}),
+            &project_dir.to_string_lossy(),
+            &auth,
+        )
+        .await
+        .unwrap_err();
+    let api_err = err
+        .downcast_ref::<ApiError>()
+        .expect("应返回结构化 ApiError");
+    assert_eq!(api_err.status_code(), 409);
+    assert_eq!(api_err.error_code(), Some("CLAUDE_PROJECT_UNTRUSTED"));
+    let payload = api_err.error_payload(true);
+    assert_eq!(payload["notSent"], true);
+    assert_eq!(payload["errorCode"], "CLAUDE_PROJECT_UNTRUSTED");
+    assert_eq!(payload["instanceId"], cfg.instance_id());
+    assert_eq!(payload["trustPath"], "/work/untrusted-repo");
+    assert!(service.processes.lock().await.is_empty());
+    assert!(service.saved.lock().await.conversations.is_empty());
+}
+
 #[test]
 fn shared_settings_history_keeps_mid_turn_model_change_at_the_effective_request() {
     let frame = json!({"native_status":{"tempo":"idle"},"clients":{},"messages":[

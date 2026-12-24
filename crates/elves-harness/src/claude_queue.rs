@@ -1097,8 +1097,14 @@ impl Claude {
         payload["reasoningEffort"] = json!(effort);
         let payload_hash = fingerprint(&payload);
         // 用户要求以当前执行状态决定排队：发送前刷新同一连接的原生快照，不能沿用上轮 active 缓存。
-        // 此处仅查询；失败时本次消息尚未准入，必须保留草稿，不能转成送达未知或创建队列项。
-        {
+        // 全新未恢复且尚无任何轮次/历史派发记录的新建空会话在磁盘尚无原生 JSONL，首条消息直发可安全跳过空历史 shared_sync。
+        // 其余已有会话在此处仅查询；失败时本次消息尚未准入，必须保留草稿，不能转成送达未知或创建队列项。
+        let is_brand_new_empty = !c.resumed
+            && !c.discovered
+            && c.turns.is_empty()
+            && c.remote_queue.messages.is_empty()
+            && c.remote_queue.accepted.is_empty();
+        if !is_brand_new_empty {
             let _stage = crate::send_timing::stage("claudeSharedSyncMs");
             process
                 .control(json!({"subtype":"shared_sync"}), Some(authorization))
