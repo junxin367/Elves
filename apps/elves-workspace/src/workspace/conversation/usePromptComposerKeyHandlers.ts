@@ -37,6 +37,7 @@ import {
   setPendingSlashPromptOptimizationText,
 } from "./composerAutocompleteModel";
 import type { ConversationBackend, FileMentionChip, InlineQuoteChip, SkillChip } from "./conversationCoreModel";
+import type { PromptEditorSelectionInfo } from "./promptComposerTypes";
 import { selectAtFileMentionItem, selectSlashSkillItem } from "./usePromptComposerInputHelpers";
 
 /**
@@ -110,6 +111,55 @@ export function collectSlashBoundaryOffsets(
     }
   }
   return offsets;
+}
+
+export interface ComposerSelectionState {
+  readonly caretOffset: number;
+  readonly selectionEnd: number;
+  readonly empty: boolean;
+  readonly minStart: number | null;
+  readonly tokenOffsets: ReadonlySet<number> | null;
+}
+
+/** 无 ProseMirror 快照时仅取严格位于光标左侧（off < caretPos）的最后内联芯片偏移，避免 `/|[Chip]` 被误截断。 */
+export function resolveFallbackSlashMinStart(boundaryOffsets: ReadonlySet<number> | null | undefined, caretPos: number): number {
+  if (!boundaryOffsets || boundaryOffsets.size === 0) return 0;
+  let maxBoundary = 0;
+  for (const off of boundaryOffsets) {
+    if (Number.isInteger(off) && off >= 0 && off < caretPos && off > maxBoundary) {
+      maxBoundary = off;
+    }
+  }
+  return maxBoundary;
+}
+
+/**
+ * 参考 Codex App（TYyY）：统一解析当前光标处的 `/` 与 `@` 触发查询。
+ * - 非折叠选区（empty === false）不触发任何菜单；
+ * - 优先使用 ProseMirror `\uFFFC` 投影算出的 `minStart` 隔离芯片前文，缺省时回退到严格小于光标的 `boundaryOffsets`。
+ */
+export function resolveComposerTriggerSnapshot(params: {
+  readonly text: string;
+  readonly selection: ComposerSelectionState;
+  readonly slashBlockedByQueued: boolean;
+  readonly hasSlashItems: boolean;
+  readonly hasWorkspaceFileLookup: boolean;
+  readonly fallbackBoundaryOffsets?: ReadonlySet<number> | null;
+}): {
+  readonly rawSlashQuery: ActiveTriggerQuery | null;
+  readonly rawAtQuery: ActiveTriggerQuery | null;
+  readonly minStart: number;
+  readonly boundaryOffsets: ReadonlySet<number>;
+} {
+  const boundaryOffsets = params.selection.tokenOffsets ?? params.fallbackBoundaryOffsets ?? new Set<number>();
+  const minStart = params.selection.minStart !== null ? params.selection.minStart : resolveFallbackSlashMinStart(boundaryOffsets, params.selection.caretOffset);
+  if (!params.selection.empty) {
+    return { rawSlashQuery: null, rawAtQuery: null, minStart, boundaryOffsets };
+  }
+  const cursor = params.selection.caretOffset;
+  const rawSlashQuery = !params.slashBlockedByQueued && params.hasSlashItems ? readSlashQuery(params.text, cursor, cursor, minStart) : null;
+  const rawAtQuery = params.hasWorkspaceFileLookup ? readAtQuery(params.text, cursor, cursor, minStart) : null;
+  return { rawSlashQuery, rawAtQuery, minStart, boundaryOffsets };
 }
 
 export type KeyEventLike = Pick<KeyboardEvent, "key" | "altKey" | "ctrlKey" | "metaKey" | "shiftKey" | "preventDefault"> & {
@@ -330,7 +380,32 @@ export function useComposerAutocomplete(params: {
   const reactUid = useId();
   const autocompleteMenuId = useMemo(() => `composer-autocomplete-${(params.paneId || reactUid).replace(/[^A-Za-z0-9_-]/g, "_")}`, [params.paneId, reactUid]);
   const slashScope = `${params.paneId ?? ""}:${params.backend}`;
-  const [caretPos, setCaretPos] = useState(params.text.length);
+  const [selectionState, setSelectionState] = useState<ComposerSelectionState>(() => ({
+    caretOffset: params.text.length,
+    selectionEnd: params.text.length,
+    empty: true,
+    minStart: null,
+    tokenOffsets: null,
+  }));
+  const caretPos = selectionState.caretOffset;
+  const setCaretPos = useCallback((pos: number) => {
+    setSelectionState({
+      caretOffset: pos,
+      selectionEnd: pos,
+      empty: true,
+      minStart: null,
+      tokenOffsets: null,
+    });
+  }, []);
+  const handleSelectionChanged = useCallback((info: PromptEditorSelectionInfo) => {
+    setSelectionState({
+      caretOffset: info.caretOffset,
+      selectionEnd: typeof info.selectionEnd === "number" ? info.selectionEnd : info.caretOffset,
+      empty: info.empty !== false,
+      minStart: typeof info.minStart === "number" && Number.isFinite(info.minStart) ? info.minStart : null,
+      tokenOffsets: info.tokenOffsets ?? null,
+    });
+  }, []);
   const [autocompleteIndex, setAutocompleteIndex] = useState(0);
   const [suppressedSlash, setSuppressedSlash] = useState<unknown>(null);
   const [escapedAt, setEscapedAt] = useState<EscapedMenuSuppressionEntry | null>(null);
@@ -368,21 +443,35 @@ export function useComposerAutocomplete(params: {
   );
 
   const slashBlockedByQueued = isQueuedSkillBlocked({ editingQueued: params.editingQueued });
-  const rawSlashQuery = useMemo(
-    () => (!slashBlockedByQueued && params.slashItems.length > 0 ? readSlashQuery(params.text, caretPos, caretPos) : null),
-    [caretPos, params.slashItems.length, params.text, slashBlockedByQueued],
-  );
   const hasWorkspaceFileSearch = Boolean(params.onSearchWorkspaceFiles);
   const onSearchWorkspaceFilesRef = useRef(params.onSearchWorkspaceFiles);
   onSearchWorkspaceFilesRef.current = params.onSearchWorkspaceFiles;
-  const rawAtQuery = useMemo(
-    () => (params.workspaceFiles.length > 0 || hasWorkspaceFileSearch ? readAtQuery(params.text, caretPos, caretPos) : null),
-    [caretPos, hasWorkspaceFileSearch, params.text, params.workspaceFiles.length],
-  );
-  const boundaryOffsets = useMemo(
+  const fallbackBoundaryOffsets = useMemo(
     () => collectSlashBoundaryOffsets(params.skills, params.fileMentions, params.inlineQuotes),
     [params.fileMentions, params.inlineQuotes, params.skills],
   );
+  // 参考 Codex App（TYyY）：统一透传原子节点边界 minStart 与选区折叠态，避免「前文+芯片+/」被误拦及非折叠选区误弹菜单。
+  const triggerSnapshot = useMemo(
+    () =>
+      resolveComposerTriggerSnapshot({
+        text: params.text,
+        selection: selectionState,
+        slashBlockedByQueued,
+        hasSlashItems: params.slashItems.length > 0,
+        hasWorkspaceFileLookup: params.workspaceFiles.length > 0 || hasWorkspaceFileSearch,
+        fallbackBoundaryOffsets,
+      }),
+    [
+      fallbackBoundaryOffsets,
+      hasWorkspaceFileSearch,
+      params.slashItems.length,
+      params.text,
+      selectionState,
+      slashBlockedByQueued,
+      params.workspaceFiles.length,
+    ],
+  );
+  const { rawSlashQuery, rawAtQuery, boundaryOffsets } = triggerSnapshot;
   const slashResolution = useMemo(
     () =>
       resolveUnsuppressedSlashQuery(suppressedSlash, rawSlashQuery, {
@@ -491,6 +580,7 @@ export function useComposerAutocomplete(params: {
   return {
     caretPos,
     setCaretPos,
+    handleSelectionChanged,
     autocompleteMenuId,
     activeAutocompleteOptionId,
     autocompleteIndex,

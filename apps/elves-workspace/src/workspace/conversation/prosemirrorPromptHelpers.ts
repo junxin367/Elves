@@ -127,6 +127,17 @@ export interface ProseMirrorPromptHooks {
   readonly onCompositionEnd?: (event: CompositionEvent) => void;
 }
 
+export interface ProseMirrorSlashSnapshotLike {
+  readonly value: string;
+  readonly selectionStart: number;
+  readonly selectionEnd: number;
+  readonly collapsed: boolean;
+  readonly minStart: number;
+  readonly tokenOffsets?: ReadonlySet<number> | null;
+  readonly pmFrom?: number;
+  readonly pmTo?: number;
+}
+
 export interface ProseMirrorPromptModule {
   readonly mountProseMirrorPrompt: (prompt: HTMLElement, hooks?: ProseMirrorPromptHooks) => ProseMirrorPromptController;
   readonly buildDocFromParts: (
@@ -140,6 +151,7 @@ export interface ProseMirrorPromptModule {
   readonly extractStateFromDoc: (doc: unknown) => ProseMirrorExtractedState;
   readonly docToPlainText?: (doc: unknown) => string;
   readonly pmPosToPlainOffset?: (doc: unknown, targetPos: number) => number;
+  readonly readPmSlashSnapshot?: (state: unknown, view?: unknown) => ProseMirrorSlashSnapshotLike;
   readonly insertPmSkillAtSlash: (
     prompt: HTMLElement,
     range: { pmFrom?: number; pmTo?: number; queryStart?: number; queryEnd?: number },
@@ -347,7 +359,7 @@ export function computePlainSelectionRangeFromPmState(
   const pmState = state as {
     readonly doc?: {
       readonly content?: { readonly size?: number };
-      readonly textBetween?: (from: number, to: number, blockSeparator?: string, leafText?: string) => string;
+      readonly textBetween?: (from: number, to: number, blockSeparator?: string, leafText?: string | ((node: unknown) => string)) => string;
     };
     readonly selection?: { readonly from?: number; readonly to?: number; readonly empty?: boolean };
   } | null;
@@ -358,8 +370,11 @@ export function computePlainSelectionRangeFromPmState(
     const docSize = typeof pmState.doc.content?.size === "number" ? pmState.doc.content.size : Math.max(from, to);
     const clampedFrom = Math.max(0, Math.min(from, docSize));
     const clampedTo = Math.max(clampedFrom, Math.min(to, docSize));
-    const start = pmState.doc.textBetween(0, clampedFrom, "\n", "").length;
-    const end = clampedTo === clampedFrom ? start : pmState.doc.textBetween(0, clampedTo, "\n", "").length;
+    // prosemirror-model 对 leafText 做真值判断，传 "" 会回退到 spec.leafText（如 "Browser"），
+    // 使 [Browser] /| 后方有文字时光标偏移多算芯片显示名长度并导致 / 菜单失配；必须传函数 () => ""。
+    const emptyLeafText = () => "";
+    const start = pmState.doc.textBetween(0, clampedFrom, "\n", emptyLeafText).length;
+    const end = clampedTo === clampedFrom ? start : pmState.doc.textBetween(0, clampedTo, "\n", emptyLeafText).length;
     return { start, end, empty };
   }
   return { start: fallbackLength, end: fallbackLength, empty };
@@ -369,6 +384,75 @@ export function computePlainSelectionRangeFromPmState(
 export function computePlainCaretOffsetFromPmState(state: unknown, fallbackLength: number): { readonly caretOffset: number; readonly empty: boolean } {
   const range = computePlainSelectionRangeFromPmState(state, fallbackLength);
   return { caretOffset: range.start, empty: range.empty };
+}
+
+export interface PromptSelectionSnapshot {
+  readonly caretOffset: number;
+  readonly selectionEnd: number;
+  readonly empty: boolean;
+  readonly minStart?: number;
+  readonly tokenOffsets?: ReadonlySet<number> | null;
+}
+
+/**
+ * 参考 Codex App（TYyY）：优先复用 prosemirror-prompt.js::readPmSlashSnapshot 通过 `\uFFFC` 投影
+ * 计算原子节点之后的 `minStart` 与 `tokenOffsets` 及 DOM 选区折叠态，防止跨标签误拦 `/`、`@` 或非折叠选区误触发。
+ */
+export function computePromptSelectionSnapshotFromPmState(
+  pmModule: Pick<ProseMirrorPromptModule, "readPmSlashSnapshot"> | null | undefined,
+  state: unknown,
+  view: unknown,
+  fallbackLength: number,
+): PromptSelectionSnapshot {
+  const pmState = state as {
+    readonly doc?: unknown;
+    readonly selection?: { readonly $from?: { readonly parent?: unknown } };
+  } | null;
+  if (typeof pmModule?.readPmSlashSnapshot === "function" && pmState?.doc && pmState?.selection?.$from?.parent) {
+    const snap = pmModule.readPmSlashSnapshot(state, view);
+    return {
+      caretOffset: snap.selectionStart,
+      selectionEnd: snap.selectionEnd,
+      empty: snap.collapsed !== false && snap.selectionStart === snap.selectionEnd,
+      minStart: snap.minStart,
+      // 显式区分“已通过 live doc 计算且当前无原子节点(空 Set)”与“未接入 readPmSlashSnapshot(null)”。
+      tokenOffsets: snap.tokenOffsets ?? new Set<number>(),
+    };
+  }
+  const range = computePlainSelectionRangeFromPmState(state, fallbackLength);
+  return { caretOffset: range.start, selectionEnd: range.end, empty: range.empty };
+}
+
+/**
+ * 参考 Codex App（range: { from, to }）：当实时 ProseMirror 选区折叠且区间长度精确匹配无换行、无原子节点的纯文本查询时，
+ * 补充 `pmFrom`/`pmTo` 供单事务替换，避免 plainOffsetToPmPos(..., true) 在 `/|[Chip]` 处右跳误删右侧芯片。
+ * 保留原 queryStart/queryEnd 供兼容与测试桩复用。
+ */
+export function resolveExactLivePmQueryRange<
+  TRange extends { readonly pmFrom?: number; readonly pmTo?: number; readonly queryStart?: number; readonly queryEnd?: number },
+>(state: unknown, range: TRange): TRange {
+  if (Number.isInteger(range.pmFrom) && Number.isInteger(range.pmTo)) return range;
+  const pmState = state as {
+    readonly doc?: {
+      readonly content?: { readonly size?: number };
+      readonly textBetween?: (from: number, to: number, blockSeparator?: string, leafText?: string | ((node: unknown) => string)) => string;
+    };
+    readonly selection?: { readonly from?: number; readonly to?: number; readonly empty?: boolean };
+  } | null;
+  const sel = pmState?.selection;
+  const doc = pmState?.doc;
+  if (!sel || sel.empty === false || typeof sel.from !== "number" || sel.from !== sel.to) return range;
+  if (typeof range.queryStart !== "number" || typeof range.queryEnd !== "number" || range.queryEnd < range.queryStart) return range;
+  const spanLen = range.queryEnd - range.queryStart;
+  const pmTo = sel.from;
+  const pmFrom = pmTo - spanLen;
+  const docSize = typeof doc?.content?.size === "number" ? doc.content.size : pmTo;
+  if (pmFrom < 1 || pmTo > docSize || typeof doc?.textBetween !== "function") return range;
+  // 与 computePlainSelectionRangeFromPmState 保持一致：传 () => ""，防止 "" 回退为 spec.leafText。
+  if (doc.textBetween(0, pmTo, "\n", () => "").length !== range.queryEnd) return range;
+  const spanText = doc.textBetween(pmFrom, pmTo, "\n", "\uFFFC");
+  if (spanText.length !== spanLen || spanText.includes("\uFFFC") || spanText.includes("\n")) return range;
+  return { ...range, pmFrom, pmTo };
 }
 
 /**

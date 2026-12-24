@@ -51,6 +51,15 @@ export interface PromptEditorHandle {
   readonly destroy: () => void;
 }
 
+export interface PromptEditorSelectionInfo {
+  readonly caretOffset: number;
+  readonly selectionEnd?: number;
+  readonly empty: boolean;
+  readonly composing: boolean;
+  readonly minStart?: number;
+  readonly tokenOffsets?: ReadonlySet<number> | null;
+}
+
 export interface PromptEditorMountOptions {
   readonly element: HTMLElement;
   readonly placeholder: string;
@@ -62,7 +71,7 @@ export interface PromptEditorMountOptions {
   readonly getSendShortcut?: () => "enter" | "ctrl_enter";
   readonly initialSnapshot: PromptEditorDocSnapshot;
   readonly onDocChanged: (snapshot: PromptEditorDocSnapshot) => void;
-  readonly onSelectionChanged?: (info: { readonly caretOffset: number; readonly empty: boolean; readonly composing: boolean }) => void;
+  readonly onSelectionChanged?: (info: PromptEditorSelectionInfo) => void;
   readonly onKeydown?: (event: KeyboardEvent) => boolean | undefined;
   readonly onCompositionStart?: () => void;
   readonly onCompositionEnd?: (event: CompositionEvent) => void;

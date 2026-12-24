@@ -44,6 +44,8 @@ import {
   handleNonMenuComposerKeyDown,
   isSlashQuerySuppressed,
   recordCommittedSlashSuppression,
+  resolveComposerTriggerSnapshot,
+  resolveFallbackSlashMinStart,
   resolveUnsuppressedSlashQuery,
   useComposerAutocomplete,
   useComposerKeyboardHandlers,
@@ -61,6 +63,8 @@ export {
   indexKnownSkillsByPath,
   isSlashQuerySuppressed,
   recordCommittedSlashSuppression,
+  resolveComposerTriggerSnapshot,
+  resolveFallbackSlashMinStart,
   resolveUnsuppressedSlashQuery,
   runVersionedDesktopAttach,
   selectAtFileMentionItem,
@@ -602,7 +606,7 @@ export function usePromptComposerHandlers(options: UsePromptComposerHandlersOpti
     [isDisabled, localPasteCoordinator],
   );
 
-  const handleSelectionChanged = useCallback((info: { readonly caretOffset: number }) => ac.setCaretPos(info.caretOffset), [ac.setCaretPos]);
+  const handleSelectionChanged = ac.handleSelectionChanged;
   const handleCompositionStart = useCallback(() => {
     isComposingRef.current = true;
     setIsComposing(true);

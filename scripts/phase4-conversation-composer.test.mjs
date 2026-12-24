@@ -17026,6 +17026,167 @@ test("LP-0323：ProseMirror 多段落文档坐标 docTokenPlacements、readPmSla
   assert.ok(performance.now() - hugeT0 < 200, "2000 词目标迭代 DP 必须快速完成");
 });
 
+test("参考 Codex App（TYyY）：原子芯片边界 minStart 透传、非折叠选区抑制与精确 pmFrom/pmTo 不误删紧邻芯片", async () => {
+  const server = await getComposerSsrServer();
+  const [pmPrompt, pmVendor, bridgeMod, handlersMod] = await Promise.all([
+    import("../assets/harness/features/composer/prosemirror-prompt.js"),
+    import("../assets/harness/vendor/prosemirror.esm.js"),
+    importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/prosemirrorPromptBridge.ts"),
+    server.ssrLoadModule("/src/workspace/conversation/usePromptComposerHandlers.ts"),
+  ]);
+
+  // 1) 前文[Browser]/ 第8种…（光标在 / 后）：readPmSlashSnapshot 投影 \uFFFC 截断在芯片后，触发空查询 /
+  const chipBeforeSlashDoc = pmPrompt.buildDocFromParts("前文/ 第8种要加上试试", [{ name: "Browser", path: "/skills/browser/SKILL.md", _offset: 2 }]);
+  const chipBeforeSlashState = pmVendor.EditorState.create({
+    doc: chipBeforeSlashDoc,
+    selection: pmVendor.TextSelection.create(chipBeforeSlashDoc, 5),
+  });
+  const snap1 = bridgeMod.computePromptSelectionSnapshotFromPmState(pmPrompt, chipBeforeSlashState, null, 0);
+  assert.equal(snap1.caretOffset, 3);
+  assert.equal(snap1.minStart, 2);
+  assert.equal(snap1.empty, true);
+  assert.equal(snap1.tokenOffsets?.has(2), true);
+  const res1 = handlersMod.resolveComposerTriggerSnapshot({
+    text: pmPrompt.docToPlainText(chipBeforeSlashDoc),
+    selection: {
+      caretOffset: snap1.caretOffset,
+      selectionEnd: snap1.selectionEnd,
+      empty: snap1.empty,
+      minStart: snap1.minStart ?? null,
+      tokenOffsets: snap1.tokenOffsets ?? null,
+    },
+    slashBlockedByQueued: false,
+    hasSlashItems: true,
+    hasWorkspaceFileLookup: false,
+  });
+  assert.deepEqual(res1.rawSlashQuery, { trigger: "/", query: "", raw: "", hasTrailingSpace: false, start: 2, end: 3 });
+
+  // 2) [Browser] / 第8种…（截图场景）：芯片在开头、空格后输 /，后方含正文仍正常触发
+  const leadingChipDoc = pmPrompt.buildDocFromParts(" / 第8种要加上试试", [{ name: "Browser", path: "/skills/browser/SKILL.md", _offset: 0 }]);
+  const leadingChipState = pmVendor.EditorState.create({
+    doc: leadingChipDoc,
+    selection: pmVendor.TextSelection.create(leadingChipDoc, 4),
+  });
+  const snap2 = bridgeMod.computePromptSelectionSnapshotFromPmState(pmPrompt, leadingChipState, null, 0);
+  const res2 = handlersMod.resolveComposerTriggerSnapshot({
+    text: pmPrompt.docToPlainText(leadingChipDoc),
+    selection: {
+      caretOffset: snap2.caretOffset,
+      selectionEnd: snap2.selectionEnd,
+      empty: snap2.empty,
+      minStart: snap2.minStart ?? null,
+      tokenOffsets: snap2.tokenOffsets ?? null,
+    },
+    slashBlockedByQueued: false,
+    hasSlashItems: true,
+    hasWorkspaceFileLookup: false,
+  });
+  assert.deepEqual(res2.rawSlashQuery, { trigger: "/", query: "", raw: "", hasTrailingSpace: false, start: 1, end: 2 });
+
+  // 3) 前文[Browser]@src：minStart 同步透传给 @ 查询，不因芯片塌缩成邮箱/单词内 @
+  const atAfterChipDoc = pmPrompt.buildDocFromParts("前文@src", [{ name: "Browser", path: "/skills/browser/SKILL.md", _offset: 2 }]);
+  const atAfterChipState = pmVendor.EditorState.create({
+    doc: atAfterChipDoc,
+    selection: pmVendor.TextSelection.atEnd(atAfterChipDoc),
+  });
+  const snap3 = bridgeMod.computePromptSelectionSnapshotFromPmState(pmPrompt, atAfterChipState, null, 0);
+  const res3 = handlersMod.resolveComposerTriggerSnapshot({
+    text: pmPrompt.docToPlainText(atAfterChipDoc),
+    selection: {
+      caretOffset: snap3.caretOffset,
+      selectionEnd: snap3.selectionEnd,
+      empty: snap3.empty,
+      minStart: snap3.minStart ?? null,
+      tokenOffsets: snap3.tokenOffsets ?? null,
+    },
+    slashBlockedByQueued: false,
+    hasSlashItems: false,
+    hasWorkspaceFileLookup: true,
+  });
+  assert.deepEqual(res3.rawAtQuery, { trigger: "@", query: "src", raw: "src", quoted: false, start: 2, end: 6 });
+
+  // 4) 非折叠选区不触发 / 与 @；无原子节点时 tokenOffsets 返回空 Set 而非 null
+  const rangeState = pmVendor.EditorState.create({
+    doc: chipBeforeSlashDoc,
+    selection: pmVendor.TextSelection.create(chipBeforeSlashDoc, 4, 6),
+  });
+  const snapRange = bridgeMod.computePromptSelectionSnapshotFromPmState(pmPrompt, rangeState, null, 0);
+  assert.equal(snapRange.empty, false);
+  const resRange = handlersMod.resolveComposerTriggerSnapshot({
+    text: pmPrompt.docToPlainText(chipBeforeSlashDoc),
+    selection: {
+      caretOffset: snapRange.caretOffset,
+      selectionEnd: snapRange.selectionEnd,
+      empty: snapRange.empty,
+      minStart: snapRange.minStart ?? null,
+      tokenOffsets: snapRange.tokenOffsets ?? null,
+    },
+    slashBlockedByQueued: false,
+    hasSlashItems: true,
+    hasWorkspaceFileLookup: true,
+  });
+  assert.equal(resRange.rawSlashQuery, null);
+  assert.equal(resRange.rawAtQuery, null);
+
+  const plainDoc = pmPrompt.buildDocFromParts("/第8种", []);
+  const plainState = pmVendor.EditorState.create({ doc: plainDoc, selection: pmVendor.TextSelection.create(plainDoc, 2) });
+  const plainSnap = bridgeMod.computePromptSelectionSnapshotFromPmState(pmPrompt, plainState, null, 0);
+  assert.ok(plainSnap.tokenOffsets instanceof Set && plainSnap.tokenOffsets.size === 0, "无原子节点时须返回空 Set 覆盖旧 React 偏移");
+
+  // 5) 回退边界 resolveFallbackSlashMinStart 仅取严格小于光标的偏移，保障 /|[Browser] 正常触发
+  assert.equal(handlersMod.resolveFallbackSlashMinStart(new Set([1]), 1), 0);
+  assert.equal(handlersMod.resolveFallbackSlashMinStart(new Set([2]), 3), 2);
+  const beforeChipRes = handlersMod.resolveComposerTriggerSnapshot({
+    text: "/",
+    selection: { caretOffset: 1, selectionEnd: 1, empty: true, minStart: null, tokenOffsets: null },
+    slashBlockedByQueued: false,
+    hasSlashItems: true,
+    hasWorkspaceFileLookup: false,
+    fallbackBoundaryOffsets: new Set([1]),
+  });
+  assert.deepEqual(beforeChipRes.rawSlashQuery, { trigger: "/", query: "", raw: "", hasTrailingSpace: false, start: 0, end: 1 });
+
+  // 6) resolveExactLivePmQueryRange 在 前文[Browser]/|[Other] 与 /|[Other] 下精准限定 [pmFrom, pmTo]，不误删右侧芯片
+  const betweenChipsDoc = pmPrompt.buildDocFromParts("前文/", [
+    { name: "Browser", path: "/skills/browser/SKILL.md", _offset: 2 },
+    { name: "Other", path: "/skills/other/SKILL.md", _offset: 3 },
+  ]);
+  const betweenChipsState = pmVendor.EditorState.create({
+    doc: betweenChipsDoc,
+    selection: pmVendor.TextSelection.create(betweenChipsDoc, 5),
+  });
+  assert.deepEqual(bridgeMod.resolveExactLivePmQueryRange(betweenChipsState, { queryStart: 2, queryEnd: 3 }), {
+    queryStart: 2,
+    queryEnd: 3,
+    pmFrom: 4,
+    pmTo: 5,
+  });
+  const slashBeforeChipDoc = pmPrompt.buildDocFromParts("/", [{ name: "Other", path: "/skills/other/SKILL.md", _offset: 1 }]);
+  const slashBeforeChipState = pmVendor.EditorState.create({
+    doc: slashBeforeChipDoc,
+    selection: pmVendor.TextSelection.create(slashBeforeChipDoc, 2),
+  });
+  assert.deepEqual(bridgeMod.resolveExactLivePmQueryRange(slashBeforeChipState, { queryStart: 0, queryEnd: 1 }), {
+    queryStart: 0,
+    queryEnd: 1,
+    pmFrom: 1,
+    pmTo: 2,
+  });
+  // 非折叠选区不改写 range，且无 readPmSlashSnapshot 时安全回退（同时验证 atom leafText 不会被误计入偏移：截图 [Browser] /| 第8种…）
+  const nonCollapsedRange = { queryStart: 2, queryEnd: 3 };
+  assert.equal(bridgeMod.resolveExactLivePmQueryRange(rangeState, nonCollapsedRange), nonCollapsedRange);
+  const leadingChipRange = bridgeMod.computePlainSelectionRangeFromPmState(leadingChipState, 0);
+  assert.deepEqual(
+    leadingChipRange,
+    { start: 2, end: 2, empty: true },
+    "[Browser] /| 第8种… 的纯文本光标偏移必须为 2（忽略 skillMention.spec.leafText 'Browser'），不能误算为 9",
+  );
+  const fallbackSnap = bridgeMod.computePromptSelectionSnapshotFromPmState(null, chipBeforeSlashState, null, 0);
+  assert.equal(fallbackSnap.caretOffset, 3);
+  assert.equal(fallbackSnap.minStart, undefined);
+  assert.equal(fallbackSnap.tokenOffsets, undefined);
+});
+
 test("LP-0195：全局滚动条浅/深色配色、prefers-contrast: more 高对比度回退与侧栏右侧边距槽保护（搬自 conversation-pane-dom.test.mjs:5018-5253）", async () => {
   const tokensCss = loadHarnessCss();
   const workspaceCss = loadUiStylesheet("ui-workspace");

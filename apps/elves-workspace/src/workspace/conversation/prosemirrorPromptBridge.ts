@@ -38,6 +38,7 @@ import {
   type MountedProseMirrorRuntime,
   type PromptFileMentionHostContext,
   type PromptInputMetaRecord,
+  type PromptSelectionSnapshot,
   type ProseMirrorEditorViewLike,
   type ProseMirrorExtractedFileMention,
   type ProseMirrorExtractedInlineQuote,
@@ -48,9 +49,11 @@ import {
   type ProseMirrorPromptHooks,
   type ProseMirrorPromptModule,
   type ProseMirrorPromptModuleLoader,
+  type ProseMirrorSlashSnapshotLike,
   attachProseMirrorContextMenuHooks,
   computePlainCaretOffsetFromPmState,
   computePlainSelectionRangeFromPmState,
+  computePromptSelectionSnapshotFromPmState,
   detachProseMirrorContextMenuHooks,
   formatFileMentionLimitError,
   isFileMentionInsertAvailable,
@@ -59,6 +62,7 @@ import {
   prepareFileMentionInsertPayload,
   resolveBridgeOptions,
   resolveEnterBehavior,
+  resolveExactLivePmQueryRange,
   syncComposerAutocompleteAria,
 } from "./prosemirrorPromptHelpers";
 
@@ -72,6 +76,7 @@ export type {
   PromptEndFocusController,
   PromptFileMentionHostContext,
   PromptInputMetaRecord,
+  PromptSelectionSnapshot,
   ProseMirrorEditorViewLike,
   ProseMirrorExtractedFileMention,
   ProseMirrorExtractedInlineQuote,
@@ -82,6 +87,7 @@ export type {
   ProseMirrorPromptHooks,
   ProseMirrorPromptModule,
   ProseMirrorPromptModuleLoader,
+  ProseMirrorSlashSnapshotLike,
   ScheduledPromptSpacingInput,
 };
 
@@ -90,6 +96,7 @@ export {
   canAutoFocusPrompt,
   canInsertFileMention,
   computePlainSelectionRangeFromPmState,
+  computePromptSelectionSnapshotFromPmState,
   computeScheduledPromptSpaceShift,
   consumePromptInputMeta,
   createPromptEndFocusController,
@@ -101,6 +108,7 @@ export {
   registerPromptEndFocusSyncListener,
   registerPromptFileMentionHostContext,
   registerProseMirrorPasteHandler,
+  resolveExactLivePmQueryRange,
   resolveScheduledDialogFinalFocus,
   shouldAutoFocusEmptyPrompt,
   syncPromptSelectionAfterGoalBadge,
@@ -140,7 +148,8 @@ export function insertProseMirrorSkillAtSlash(
   if (!pmModule || !controller || controller.view.isDestroyed || typeof pmModule.insertPmSkillAtSlash !== "function") {
     return { inserted: false };
   }
-  const res = pmModule.insertPmSkillAtSlash(runtime.element, range, skill);
+  const exactRange = resolveExactLivePmQueryRange(controller.view.state, range);
+  const res = pmModule.insertPmSkillAtSlash(runtime.element, exactRange, skill);
   if (!res) return { inserted: false };
   if (!controller.view.isDestroyed && typeof controller.view.focus === "function") {
     controller.view.focus();
@@ -191,7 +200,8 @@ export function insertProseMirrorFileMentionAtRange(
     currentProjectId: hostCtx?.getCurrentProjectId ? hostCtx.getCurrentProjectId() : "",
   });
   if (!prepared.ok) return { inserted: false };
-  const res = pmModule.insertPmFileMentionAtRange(runtime.element, range, {
+  const exactRange = resolveExactLivePmQueryRange(controller.view.state, range);
+  const res = pmModule.insertPmFileMentionAtRange(runtime.element, exactRange, {
     ...prepared.payload,
     ...(fileMention.unresolved ? { unresolved: true } : {}),
   });
@@ -258,7 +268,8 @@ function mountLoadedProseMirrorController(
   bridgeOptions: ProseMirrorPromptBridgeOptions,
   onSnapshotUpdated: (snapshot: PromptEditorDocSnapshot) => void,
 ): ProseMirrorPromptController {
-  return pmModule.mountProseMirrorPrompt(mountOptions.element, {
+  let controller: ProseMirrorPromptController | null = null;
+  controller = pmModule.mountProseMirrorPrompt(mountOptions.element, {
     isReadOnly: () => mountOptions.readOnly,
     allowSkills: () => mountOptions.allowSkills,
     allowedSkillBackend: () => mountOptions.allowedSkillBackend,
@@ -269,8 +280,8 @@ function mountLoadedProseMirrorController(
       return bridgeOptions.onKeydown?.(view, event);
     },
     onSelectionChanged: info => {
-      const caret = computePlainCaretOffsetFromPmState(info.state, 0);
-      mountOptions.onSelectionChanged?.({ caretOffset: caret.caretOffset, empty: caret.empty, composing: info.composing });
+      const sel = computePromptSelectionSnapshotFromPmState(pmModule, info.state, controller?.view ?? null, 0);
+      mountOptions.onSelectionChanged?.({ ...sel, composing: info.composing });
       bridgeOptions.onSelectionChanged?.(info);
     },
     onCompositionStart: () => {
@@ -293,16 +304,16 @@ function mountLoadedProseMirrorController(
     },
     onDocChanged: ({ state, extracted, composing, inputType, isHistoryStep, syncSource }) => {
       const snapshot = normalizeExtractedSnapshot(extracted);
-      const caret = computePlainCaretOffsetFromPmState(state, snapshot.text.length);
+      const sel = computePromptSelectionSnapshotFromPmState(pmModule, state, controller?.view ?? null, snapshot.text.length);
       lastInputMetaByElement.set(mountOptions.element, {
         inputType: String(inputType || ""),
         isHistoryStep: Boolean(isHistoryStep),
         syncSource: String(syncSource || "user"),
-        caretAtEnd: caret.empty && caret.caretOffset === snapshot.text.length,
+        caretAtEnd: sel.empty && sel.caretOffset === snapshot.text.length,
       });
       onSnapshotUpdated(snapshot);
       mountOptions.onDocChanged(snapshot);
-      mountOptions.onSelectionChanged?.({ caretOffset: caret.caretOffset, empty: caret.empty, composing });
+      mountOptions.onSelectionChanged?.({ ...sel, composing });
     },
     resolveEnterAction: event => {
       // 按 6072e9be6 恢复（LP-0131）：旧位置 assets/harness/features/composer/composer-editor-bindings.js:204-255；
@@ -325,6 +336,7 @@ function mountLoadedProseMirrorController(
       return action;
     },
   });
+  return controller;
 }
 
 interface PromptEditorMutableState {
@@ -535,9 +547,14 @@ function createPromptEditorInstance(
 
   const emitLiveSelectionForAutocomplete = () => {
     if (state.destroyed || !state.activeController || state.activeController.view.isDestroyed) return;
-    const caret = computePlainCaretOffsetFromPmState(state.activeController.view.state, state.latestSnapshot.text.length);
+    const sel = computePromptSelectionSnapshotFromPmState(
+      state.activeModule,
+      state.activeController.view.state,
+      state.activeController.view,
+      state.latestSnapshot.text.length,
+    );
     const composing = Boolean(state.activeController.isComposing?.() || state.activeController.view.composing);
-    mountOptions.onSelectionChanged?.({ caretOffset: caret.caretOffset, empty: caret.empty, composing });
+    mountOptions.onSelectionChanged?.({ ...sel, composing });
   };
 
   // 用户要求（UI-006）：恢复焦点后 /query 与 @query 无需补空格就能显示；focus 不保证伴随 selectionchange。（LP-0531 按 6072e9be6 恢复）

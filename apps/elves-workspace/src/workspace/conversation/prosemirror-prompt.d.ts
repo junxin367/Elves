@@ -98,6 +98,18 @@ declare module "*assets/harness/features/composer/prosemirror-prompt.js" {
     inlineQuotes?: ReadonlyArray<unknown>,
   ): unknown;
   export function extractStateFromDoc(doc: unknown): ProseMirrorExtractedState;
+  export interface ProseMirrorSlashSnapshot {
+    value: string;
+    selectionStart: number;
+    selectionEnd: number;
+    collapsed: boolean;
+    minStart: number;
+    tokenOffsets: Set<number> | null;
+    pmFrom: number;
+    pmTo: number;
+  }
+
+  export function readPmSlashSnapshot(state: unknown, view?: unknown): ProseMirrorSlashSnapshot;
   export function insertPmSkillAtSlash(
     prompt: HTMLElement,
     range: { pmFrom?: number; pmTo?: number; queryStart?: number; queryEnd?: number },
