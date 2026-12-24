@@ -53,6 +53,7 @@ import {
   createGoalLiveTimerScheduler,
 } from "@/workspace/conversation/GoalBannerCard";
 import { MessageEditInline } from "@/workspace/conversation/MessageEditInline";
+import { createProseMirrorPromptEditor } from "@/workspace/conversation/prosemirrorPromptBridge";
 import {
   EditedFilesSummaryCard,
   SUBAGENT_VARIANT_COLORS,
@@ -570,6 +571,28 @@ function SceneAgySteeringEdit() {
     [],
   );
 
+  const editableRichTagsItem = useMemo(() => {
+    const body = "用 $root-cause-analysis 排查 @src/app.ts @E:/projA/README.md 里的 「关键报错行」";
+    const qStart = [...body.slice(0, body.indexOf("「关键报错行」"))].length;
+    const qEnd = qStart + [..."「关键报错行」"].length;
+    return {
+      id: "edit-rich-tags-item",
+      turnId: "t-edit-rich",
+      role: "user" as const,
+      text: body,
+      quotes: [{ id: "rich-top-q1", kind: "file" as const, sourcePath: "src/config.ts", text: "export const ok = true;" }],
+      inlineQuotes: [
+        { id: "rich-iq-1", kind: "message" as const, placement: "inline" as const, text: "关键报错行", promptRange: [qStart, qEnd] as const, sourceMessageId: "m-src-1" },
+      ],
+      fileMentions: [{ path: "src/app.ts" }],
+      skills: [{ name: "root-cause-analysis", path: "C:/skills/root-cause-analysis/SKILL.md", displayName: "根因分析" }],
+    };
+  }, []);
+
+  const [richOpenedFiles, setRichOpenedFiles] = useState<string[]>([]);
+  const [richSaveLog, setRichSaveLog] = useState<Array<Record<string, unknown>>>([]);
+  const [showRichEditor, setShowRichEditor] = useState(true);
+
   React.useEffect(() => {
     (window as any).__sceneSteering = {
       setPhase,
@@ -577,13 +600,16 @@ function SceneAgySteeringEdit() {
       setEditProgressStage,
       setEditError,
       setShowAgyEditor,
+      setShowRichEditor,
       setEditOnboarding,
       setOnboardingDesktop,
       getEditSaveLog: () => editSaveLog,
+      getRichOpenedFiles: () => richOpenedFiles,
+      getRichSaveLog: () => richSaveLog,
       getEditCancelCount: () => editCancelCount,
       getOnboardingLaunchCalls: () => onboardingLaunchCalls,
     };
-  }, [editSaveLog, editCancelCount, onboardingLaunchCalls]);
+  }, [editSaveLog, richOpenedFiles, richSaveLog, editCancelCount, onboardingLaunchCalls]);
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
@@ -675,6 +701,61 @@ function SceneAgySteeringEdit() {
           onSave={p => setEditSaveLog(prev => [...prev, { kind: "shortcut-android", text: p.text }])}
           onCancel={() => {}}
         />
+      </div>
+
+      <div id="edit-rich-tags-host" className="message-turn-item" style={{ contain: "layout style" }}>
+        {showRichEditor ? (
+          <MessageEditInline
+            item={editableRichTagsItem}
+            backend="codex"
+            threadId="t-rich-codex"
+            threadCwd="E:/proj"
+            supportsHistoryEdit
+            createPromptEditor={createProseMirrorPromptEditor}
+            slashItems={[
+              {
+                id: "skill:root-cause-analysis",
+                kind: "skill",
+                name: "root-cause-analysis",
+                displayName: "根因分析",
+                path: "C:/skills/root-cause-analysis/SKILL.md",
+                backend: "codex",
+              },
+              {
+                id: "skill:deploy-helper",
+                kind: "skill",
+                name: "deploy-helper",
+                displayName: "部署助手",
+                path: "C:/skills/deploy-helper/SKILL.md",
+                backend: "codex",
+              },
+              {
+                id: "cmd:compact",
+                kind: "command",
+                name: "compact",
+                displayName: "压缩上下文",
+                backend: "codex",
+              },
+            ]}
+            workspaceFiles={[
+              { path: "src/app.ts", isDir: false },
+              { path: "src/utils", isDir: true },
+            ]}
+            onOpenFileLink={filePath => setRichOpenedFiles(prev => [...prev, filePath])}
+            onSave={p =>
+              setRichSaveLog(prev => [
+                ...prev,
+                {
+                  text: p.text,
+                  quotes: p.quotes.length,
+                  inlineQuotes: p.inlineQuotes.length,
+                  skills: p.skills ?? null,
+                },
+              ])
+            }
+            onCancel={() => {}}
+          />
+        ) : null}
       </div>
     </div>
   );
@@ -4332,6 +4413,124 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
 
       const saveLog = await cdp.eval(`window.__sceneSteering.getEditSaveLog()`);
       assert.deepEqual(saveLog, [{ kind: "media-only", text: "" }], "桌面 Ctrl+Enter 与 Android Enter 均不得误触发提交");
+
+      // 真实浏览器 ProseMirror 富标签渲染与交互验收：行内引用 / 相对与跨项目绝对文件 / Skill 标签完整呈现并支持点击与移除提交
+      await waitForPageCondition(
+        cdp,
+        `(() => {
+          const host = document.getElementById('edit-rich-tags-host');
+          return Boolean(
+            host?.querySelector('.inline-skill') &&
+            host?.querySelectorAll('.inline-file').length === 2 &&
+            host?.querySelector('.inline-quote') &&
+            host?.querySelector('.quote-pill')
+          );
+        })()`,
+        { timeoutMs: 4000 },
+      );
+      const richCheck = await cdp.eval(`(() => {
+        const host = document.getElementById('edit-rich-tags-host');
+        const skillChip = host.querySelector('.inline-skill');
+        const fileChips = Array.from(host.querySelectorAll('.inline-file'));
+        const quoteChip = host.querySelector('.inline-quote');
+        const topQuote = host.querySelector('.quote-pill');
+        skillChip.click();
+        fileChips[0].click();
+        fileChips[1].click();
+        quoteChip.click();
+        return {
+          skillName: skillChip?.textContent?.trim(),
+          fileLabels: fileChips.map(el => el.textContent?.trim()),
+          filePaths: fileChips.map(el => el.dataset.fileMentionPath),
+          quoteText: quoteChip?.textContent?.trim(),
+          topQuoteText: topQuote?.textContent?.trim(),
+        };
+      })()`);
+      assert.equal(richCheck.skillName, "根因分析", "编辑态须显示 Skill 芯片展示名");
+      assert.deepEqual(richCheck.fileLabels, ["app.ts", "README.md"], "编辑态须显示工作区相对路径与跨项目绝对路径文件芯片");
+      assert.deepEqual(richCheck.filePaths, ["src/app.ts", "E:/projA/README.md"]);
+      assert.equal(richCheck.quoteText, "关键报错行", "编辑态须显示行内引用会话芯片");
+      assert.ok(richCheck.topQuoteText.includes("config.ts"), "编辑态顶部引用条须保留");
+
+      await waitForPageCondition(cdp, `Boolean(document.querySelector('[data-role="inline-quote-preview-popover"]')?.textContent?.includes('关键报错行'))`, {
+        timeoutMs: 2000,
+      });
+      // 边界回归：验证预览浮层经 Portal 挂载到 document.body 逃离 .message-turn-item 的 contain: layout style，
+      // 验证 ProseMirror 宿主已挂载右键粘贴处理器，并验证行内编辑补全菜单经 Portal 渲染至 document.body 且样式正确覆盖。
+      const richEdgeCheck = await cdp.eval(`(() => {
+        const host = document.getElementById('edit-rich-tags-host');
+        const pmHost = host.querySelector('[data-role="prosemirror-host"]');
+        const editable = pmHost?.querySelector('[contenteditable="true"]') || pmHost;
+        const popover = document.querySelector('[data-role="inline-quote-preview-popover"]');
+        const popoverParentIsBody = popover?.parentElement === document.body;
+        const popoverOutsideHost = Boolean(popover && !host.contains(popover));
+        const hasContextMenuPaste = typeof pmHost?.handleContextMenuPaste === 'function' || typeof editable?.handleContextMenuPaste === 'function';
+        return { popoverParentIsBody, popoverOutsideHost, hasContextMenuPaste };
+      })()`);
+      assert.equal(richEdgeCheck.popoverParentIsBody, true, "行内引用预览浮层必须经 Portal 挂在 document.body，逃离 .message-turn-item 的 contain: layout");
+      assert.equal(richEdgeCheck.popoverOutsideHost, true, "行内引用预览浮层不得被包在 .message-turn-item 内");
+      assert.equal(richEdgeCheck.hasContextMenuPaste, true, "行内富文本编辑宿主必须挂载 handleContextMenuPaste 供右键粘贴还原富标签");
+
+      const openedFiles = await cdp.eval(`window.__sceneSteering.getRichOpenedFiles()`);
+      assert.deepEqual(
+        openedFiles,
+        ["C:/skills/root-cause-analysis/SKILL.md", "src/app.ts", "E:/projA/README.md"],
+        "编辑态点击 Skill 与文件标签必须触发对应路径预览打开",
+      );
+
+      // 点击行内引用预览浮层「移除此引用」，验证芯片从 ProseMirror 移除且提交载荷精确同步
+      await cdp.eval(`document.querySelector('[data-role="inline-quote-preview-popover"] button[aria-label="移除此引用"]')?.click()`);
+      await waitForPageCondition(cdp, `!document.querySelector('#edit-rich-tags-host .inline-quote')`, { timeoutMs: 2000 });
+
+      // 边界回归：在编辑框内输入 '/' 触发仅 Skill 补全菜单，验证 Portal 挂在 document.body、排除 /compact 控制命令、且样式 position: static 生效
+      await cdp.eval(`(() => {
+        const host = document.getElementById('edit-rich-tags-host');
+        const editable = host.querySelector('.ProseMirror') || host.querySelector('[contenteditable="true"]');
+        editable.focus();
+        document.execCommand('insertText', false, ' /');
+      })()`);
+      await waitForPageCondition(
+        cdp,
+        `Boolean(document.querySelector('[data-role="message-editor-autocomplete-portal"] [data-role="composer-autocomplete-menu"]'))`,
+        { timeoutMs: 2500 },
+      );
+      const portalMenuCheck = await cdp.eval(`(() => {
+        const portal = document.querySelector('[data-role="message-editor-autocomplete-portal"]');
+        const menu = portal?.querySelector('[data-role="composer-autocomplete-menu"]');
+        const host = document.getElementById('edit-rich-tags-host');
+        return {
+          parentIsBody: portal?.parentElement === document.body,
+          outsideHost: Boolean(portal && !host.contains(portal)),
+          menuPosition: menu ? getComputedStyle(menu).position : '',
+          portalText: menu?.textContent || '',
+        };
+      })()`);
+      assert.equal(portalMenuCheck.parentIsBody, true, "行内编辑补全菜单 Portal 必须直接挂在 document.body");
+      assert.equal(portalMenuCheck.outsideHost, true, "行内编辑补全菜单必须脱离 .message-turn-item 包含块");
+      assert.equal(portalMenuCheck.menuPosition, "static", "Portal 内补全菜单必须由 twMerge 覆盖为 position: static，不得退回 absolute 偏移");
+      assert.ok(portalMenuCheck.portalText.includes("部署助手"), "行内编辑 '/' 补全菜单须展示未选 Skill 条目");
+      assert.equal(portalMenuCheck.portalText.includes("压缩上下文"), false, "行内编辑 '/' 补全菜单须过滤 /compact 等会话控制命令");
+      // 撤销刚输入的 ' /'，确保后续提交断言保持原样
+      await cdp.eval(`(() => {
+        const host = document.getElementById('edit-rich-tags-host');
+        const editable = host.querySelector('.ProseMirror') || host.querySelector('[contenteditable="true"]');
+        editable.focus();
+        document.execCommand('delete', false);
+        document.execCommand('delete', false);
+      })()`);
+      await waitForPageCondition(cdp, `!document.querySelector('[data-role="message-editor-autocomplete-portal"]')`, { timeoutMs: 2000 });
+
+      await cdp.eval(`document.querySelector('#edit-rich-tags-host button.message-editor-send')?.click()`);
+      await waitForPageCondition(cdp, `window.__sceneSteering.getRichSaveLog().length === 1`, { timeoutMs: 2000 });
+      const richSaves = await cdp.eval(`window.__sceneSteering.getRichSaveLog()`);
+      assert.equal(richSaves[0].quotes, 1);
+      assert.equal(richSaves[0].inlineQuotes, 0, "移除行内短引用后提交载荷不得再包含该行内引用");
+      assert.equal(
+        richSaves[0].text,
+        "用 $root-cause-analysis 排查 @src/app.ts @E:/projA/README.md 里的",
+        "移除行内短引用后须保留 Skill 与相对/跨项目文件提及的精确序列化文本",
+      );
+      assert.deepEqual(richSaves[0].skills, [{ name: "root-cause-analysis", path: "C:/skills/root-cause-analysis/SKILL.md" }]);
     });
 
     /* ==================== 6. GoalBannerCard 共享调度器与 TranscriptEventLine ==================== */

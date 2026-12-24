@@ -295,7 +295,11 @@ export function loadProseMirrorPromptModule(moduleUrl: string = DEFAULT_PROSEMIR
   return loadPromise;
 }
 
-function buildProseMirrorDoc(snapshot: PromptEditorDocSnapshot, promptModule?: Pick<ProseMirrorPromptModule, "buildDocFromParts">): unknown {
+function buildProseMirrorDoc(
+  snapshot: PromptEditorDocSnapshot,
+  promptModule?: Pick<ProseMirrorPromptModule, "buildDocFromParts">,
+  options?: { readonly allowAbsoluteFileMentions?: boolean },
+): unknown {
   const mod = promptModule ?? resolvedModuleCache.get(DEFAULT_PROSEMIRROR_PROMPT_MODULE_URL);
   if (!mod || typeof mod.buildDocFromParts !== "function") {
     throw new Error("buildProseMirrorDoc 需要传入已加载的 prosemirror-prompt 模块或先完成 loadProseMirrorPromptModule()");
@@ -308,6 +312,7 @@ function buildProseMirrorDoc(snapshot: PromptEditorDocSnapshot, promptModule?: P
     snapshot.fileMentions,
     snapshot.inlineQuotes,
     Boolean(snapshot.scheduledAtMs !== null && snapshot.hasCompact),
+    options?.allowAbsoluteFileMentions === true ? { allowAbsoluteFileMentions: true } : undefined,
   );
 }
 
@@ -322,6 +327,10 @@ function mountLoadedProseMirrorController(
     isReadOnly: () => mountOptions.readOnly,
     allowSkills: () => mountOptions.allowSkills,
     allowedSkillBackend: () => mountOptions.allowedSkillBackend,
+    ...(mountOptions.allowGoal !== undefined ? { allowGoal: () => mountOptions.allowGoal !== false } : {}),
+    ...(mountOptions.allowScheduled !== undefined ? { allowScheduled: () => mountOptions.allowScheduled !== false } : {}),
+    ...(mountOptions.allowCompact !== undefined ? { allowCompact: () => mountOptions.allowCompact !== false } : {}),
+    ...(mountOptions.allowAbsoluteFileMentions !== undefined ? { allowAbsoluteFileMentions: () => mountOptions.allowAbsoluteFileMentions === true } : {}),
     resolveProjectName: projectId => mountOptions.resolveProjectName?.(projectId) ?? bridgeOptions.resolveProjectName?.(projectId) ?? "",
     getCurrentProjectId: () => mountOptions.getCurrentProjectId?.() ?? bridgeOptions.getCurrentProjectId?.() ?? "",
     onKeydown: (view, event) => {
@@ -369,12 +378,14 @@ function mountLoadedProseMirrorController(
       // 统一经 resolveSendShortcutAction 仲裁换行/发送/防重与触屏软键盘；当已挂载 mountOptions.onKeydown 时发送键由
       // handleNonMenuComposerKeyDown 按 blockedBy / quoteConflictReason 三类分工仲裁，此处不再绕过 onKeydown 直接提交。
       const shortcut = bridgeOptions.getSendShortcut?.() ?? mountOptions.getSendShortcut?.() ?? mountOptions.sendShortcut ?? "ctrl_enter";
-      const isAndroid = typeof window !== "undefined" && Boolean((window as { ElvesAndroid?: { postMessage?: unknown } }).ElvesAndroid?.postMessage);
+      const isAndroid =
+        mountOptions.isAndroidContainer === true ||
+        (typeof window !== "undefined" && Boolean((window as { ElvesAndroid?: { postMessage?: unknown } }).ElvesAndroid?.postMessage));
       const rawAction = resolveSendShortcutAction(event, {
         mode: shortcut,
         isComposing: false,
         allowShiftEnterNewline: true,
-        allowSteerShortcut: true,
+        allowSteerShortcut: mountOptions.allowSteerShortcut !== false,
         touchOnly: isAndroid || isTouchOnlyShortcutEnvironment(),
         isAppleTouch: isAppleTouchShortcutPlatform(),
       }) as "send" | "steer" | "newline" | "ignore" | "none";
@@ -408,7 +419,12 @@ function buildPromptEditorHandle(mountOptions: PromptEditorMountOptions, state: 
     },
     getSnapshot: () => {
       if (state.activeController && state.activeModule) {
-        return normalizeExtractedSnapshot(state.activeModule.extractStateFromDoc(state.activeController.view.state.doc));
+        return normalizeExtractedSnapshot(
+          state.activeModule.extractStateFromDoc(
+            state.activeController.view.state.doc,
+            mountOptions.allowAbsoluteFileMentions === true ? { allowAbsoluteFileMentions: true } : undefined,
+          ),
+        );
       }
       return state.latestSnapshot;
     },
@@ -417,7 +433,9 @@ function buildPromptEditorHandle(mountOptions: PromptEditorMountOptions, state: 
       state.latestDocSilent = options?.silent ?? true;
       state.pendingReset = null;
       if (state.activeController && state.activeModule) {
-        const nextDoc = buildProseMirrorDoc(snapshot, state.activeModule);
+        const nextDoc = buildProseMirrorDoc(snapshot, state.activeModule, {
+          allowAbsoluteFileMentions: mountOptions.allowAbsoluteFileMentions === true,
+        });
         state.activeController.resetState(nextDoc, { silent: state.latestDocSilent });
       }
     },
@@ -668,7 +686,9 @@ function createPromptEditorInstance(
       controller.resetState(state.pendingReset.doc, state.pendingReset.options);
       state.pendingReset = null;
     } else {
-      const initialDoc = buildProseMirrorDoc(state.latestSnapshot, pmModule);
+      const initialDoc = buildProseMirrorDoc(state.latestSnapshot, pmModule, {
+        allowAbsoluteFileMentions: mountOptions.allowAbsoluteFileMentions === true,
+      });
       controller.resetState(initialDoc, { silent: state.latestDocSilent });
     }
     controller.setDisabled(state.latestDisabled);

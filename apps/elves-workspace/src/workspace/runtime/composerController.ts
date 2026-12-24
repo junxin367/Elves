@@ -73,8 +73,11 @@ import type {
   DraftPersistenceBacking,
   DraftPersistenceBaseline,
   FailedInputRecoveryRecord,
+  FileMentionChip,
+  InlineQuoteChip,
   PersistedDraftRecord,
   SendDisposition,
+  SkillChip,
   TopQuoteCard,
 } from "../conversation/conversationModel";
 import {
@@ -263,6 +266,10 @@ export interface SaveAbortedMessageEditInput {
   readonly originalText: string;
   readonly quotes?: readonly unknown[];
   readonly originalQuotes?: readonly unknown[];
+  readonly draftText?: string;
+  readonly skills?: readonly unknown[];
+  readonly fileMentions?: readonly unknown[];
+  readonly inlineQuotes?: readonly unknown[];
   readonly reason?: string;
 }
 
@@ -5540,6 +5547,12 @@ class ComposerControllerRuntime {
     const quotesChanged = JSON.stringify(editQuotes) !== JSON.stringify(origQuotes);
     const hasUnsaved = (input.text !== input.originalText || quotesChanged) && (input.text.trim().length > 0 || editQuotes.length > 0);
     if (!hasUnsaved) return null;
+    const rawSkills = Array.isArray(input.skills) ? (input.skills as SkillChip[]) : [];
+    const rawFiles = Array.isArray(input.fileMentions) ? (input.fileMentions as FileMentionChip[]) : [];
+    const rawInlineQuotes = Array.isArray(input.inlineQuotes) ? (input.inlineQuotes as InlineQuoteChip[]) : [];
+    const hasAbsoluteFileMention = rawFiles.some(entry => entry?.isAbsolute === true);
+    const preserveRichDraft =
+      typeof input.draftText === "string" && !hasAbsoluteFileMention && (rawSkills.length > 0 || rawFiles.length > 0 || rawInlineQuotes.length > 0);
     return this.persistFailedRecovery({
       id: `aborted-edit-${createIdempotencyKey(this.deps.transport)}`,
       key: threadId,
@@ -5547,10 +5560,10 @@ class ComposerControllerRuntime {
       action: "editMessage",
       reason: input.reason,
       draft: {
-        text: input.text,
-        fileMentions: [],
-        skills: [],
-        inlineQuotes: [],
+        text: preserveRichDraft ? input.draftText! : input.text,
+        fileMentions: preserveRichDraft ? rawFiles.map(entry => ({ ...entry })) : [],
+        skills: preserveRichDraft ? rawSkills.map(entry => ({ ...entry })) : [],
+        inlineQuotes: preserveRichDraft ? rawInlineQuotes.map(entry => ({ ...entry })) : [],
         quotes: editQuotes.map(entry => ({ ...(entry as Record<string, unknown>) })) as unknown as TopQuoteCard[],
         attachments: [],
         goalMode: false,

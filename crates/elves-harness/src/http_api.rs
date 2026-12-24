@@ -2491,6 +2491,12 @@ async fn action_inner(
             "Skill 选择无效，最多选择 16 项",
         )?;
         validate_input_images(&payload)?;
+    } else if action == "editMessage" {
+        validate_skills_selection(
+            payload.get("skills"),
+            false,
+            "Skill 选择无效，最多选择 16 项",
+        )?;
     }
     if matches!(
         action.as_str(),

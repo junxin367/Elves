@@ -1,7 +1,7 @@
 import { commandSkillBackendFromPath } from "../../../../../assets/harness/skill-path.js";
 import { getMainPaneRef, readMainComposerState } from "../core/pane-registry";
 import { compareInlineAtoms } from "./composer-rules";
-import { formatFileMentionToken, normalizeFileMentionPath } from "../../../../../assets/harness/features/composer/file-mentions.js";
+import { formatFileMentionToken, parseEditableFileMentionPath } from "../../../../../assets/harness/features/composer/file-mentions.js";
 import { formatInlineQuoteToken, isInlineQuoteCandidate } from "../../../../../assets/harness/features/quotes/model.js";
 
 export function composerPrompt(
@@ -12,7 +12,9 @@ export function composerPrompt(
   inlineQuotes: any = [],
   inlineRangeSink: any = null,
   fileMentionRangeSink: any = null,
+  options: { readonly allowAbsoluteFileMentions?: boolean } | null = null,
 ): any {
+  const allowAbsoluteFileMentions = options?.allowAbsoluteFileMentions === true;
   const body: any = String(text ?? "").replace(/\r\n?/g, "\n");
   // 对齐 Codex App preserveUnresolvedSkillMentions=false：发送序列化自动剥离失效/无路径 Skill（path === ""），草稿文档仍保留。
   // 第 4/5 参数 fileMentions / inlineQuotes 默认 [] 以保持纯函数向后兼容，绝不隐式读取主面板全局状态污染侧边会话与单测。
@@ -30,12 +32,17 @@ export function composerPrompt(
     });
   }
   for (const [index, mention] of (fileMentions || []).entries()) {
-    const normalizedPath: any = normalizeFileMentionPath(mention?.path || "");
-    if (!normalizedPath) continue;
+    const parsedMention = parseEditableFileMentionPath(mention?.path || "", { allowAbsolute: allowAbsoluteFileMentions });
+    if (!parsedMention.path) continue;
     ordered.push({
       kind: "fileMention",
       kindOrder: 1,
-      item: { ...mention, path: normalizedPath, isDir: mention?.isDir === true || mention?.isDirHint === true },
+      item: {
+        ...mention,
+        path: parsedMention.path,
+        isDir: mention?.isDir === true || mention?.isDirHint === true || parsedMention.isDirHint,
+        ...(parsedMention.isAbsolute ? { isAbsolute: true } : {}),
+      },
       index,
       order: Number.isFinite(mention?._order) ? mention._order : null,
       offset: Math.min(body.length, Math.max(0, Number.isFinite(mention?._offset) ? mention._offset : 0)),
@@ -109,7 +116,7 @@ export function composerPrompt(
       if (entry.kind === "fileMention") {
         const mentionStart: any = result.length;
         const mentionStartCp = resultCodePoints;
-        appendSegment(formatFileMentionToken(entry.item.path, entry.item.isDir));
+        appendSegment(formatFileMentionToken(entry.item.path, entry.item.isDir, { allowAbsolute: allowAbsoluteFileMentions }));
         const mentionEnd: any = result.length;
         const mentionEndCp = resultCodePoints;
         if (Array.isArray(fileMentionRangeSink)) {
@@ -174,9 +181,10 @@ export function serializeComposerPromptParts(
   goalMode: any = false,
   fileMentions: any = [],
   inlineQuotes: any = [],
+  options: { readonly allowAbsoluteFileMentions?: boolean } | null = null,
 ): any {
   const inlineQuotesWithRanges: any = [];
   const fileMentionsWithRanges: any = [];
-  const prompt: any = composerPrompt(text, skills, goalMode, fileMentions, inlineQuotes, inlineQuotesWithRanges, fileMentionsWithRanges);
+  const prompt: any = composerPrompt(text, skills, goalMode, fileMentions, inlineQuotes, inlineQuotesWithRanges, fileMentionsWithRanges, options);
   return { prompt, inlineQuotesWithRanges, fileMentionsWithRanges };
 }

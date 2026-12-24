@@ -40,6 +40,21 @@ export function parseFileMentionPath(raw) {
 }
 
 /**
+ * 解析可编辑的文件/目录提及路径：
+ * 默认仅接受工作区相对路径；仅当 `allowAbsolute === true`（历史已发送消息行内编辑还原跨项目 `@E:/...` / `@/mnt/...`）
+ * 时回退接受经 `normalizeAbsoluteFileMentionPath` 校验的绝对路径，主输入区草稿路径边界保持不变。
+ */
+export function parseEditableFileMentionPath(raw, { allowAbsolute = false } = {}) {
+  const rel = parseFileMentionPath(raw);
+  if (rel.path) return { path: rel.path, isDirHint: rel.isDirHint, isAbsolute: false };
+  if (!allowAbsolute) return { path: "", isDirHint: false, isAbsolute: false };
+  const value = String(raw ?? "");
+  const isDirHint = /[\\/]+$/.test(value);
+  const abs = normalizeAbsoluteFileMentionPath(value);
+  return abs ? { path: abs, isDirHint, isAbsolute: true } : { path: "", isDirHint: false, isAbsolute: false };
+}
+
+/**
  * 规整跨项目已发送气泡中的绝对文件路径（仅用于气泡芯片重名消歧与 Codex 原生 Mention 去重，绝不用于编辑区提交草稿）。
  * 直接复用 `file-reference.js::normalizeAbsoluteMentionPath` 单源校验，保证与渲染、DOMPurify 和点击绑定口径 100% 一致。
  */
@@ -57,8 +72,8 @@ export function fileMentionDisplayKey(path, projectId = "") {
  * 目录末尾附加 `/`，含任意无引号停止符（空白、引号、标点等）时使用 `@"..."` 并转义内部双引号，
  * 与后端 `is_inline_mention_unquoted_stop` / `format_at_token_for_resolved_path` 保持严格同构。
  */
-export function formatFileMentionToken(path, isDir = false) {
-  const parsed = parseFileMentionPath(path);
+export function formatFileMentionToken(path, isDir = false, { allowAbsolute = false } = {}) {
+  const parsed = parseEditableFileMentionPath(path, { allowAbsolute });
   if (!parsed.path) return "";
   const effectiveDir = Boolean(isDir || parsed.isDirHint);
   const displayPath = effectiveDir ? `${parsed.path}/` : parsed.path;

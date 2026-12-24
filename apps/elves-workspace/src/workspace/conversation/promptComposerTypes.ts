@@ -68,6 +68,12 @@ export interface PromptEditorMountOptions {
   readonly disabled: boolean;
   readonly allowSkills: boolean;
   readonly allowedSkillBackend: ConversationBackend;
+  readonly allowGoal?: boolean;
+  readonly allowScheduled?: boolean;
+  readonly allowCompact?: boolean;
+  readonly allowAbsoluteFileMentions?: boolean;
+  readonly allowSteerShortcut?: boolean;
+  readonly isAndroidContainer?: boolean;
   readonly sendShortcut?: "enter" | "ctrl_enter";
   readonly getSendShortcut?: () => "enter" | "ctrl_enter";
   readonly initialSnapshot: PromptEditorDocSnapshot;

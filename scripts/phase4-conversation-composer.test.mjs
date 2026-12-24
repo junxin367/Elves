@@ -19500,3 +19500,355 @@ test("2026-12-24 新建会话项目与实例选择栏：顶部悬浮脱离文档
     }
   }
 });
+
+test("已发送消息行内编辑富标签反解析、跨项目绝对路径受控放行与三后端无损往返序列化回归", async () => {
+  const React = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const { pathToFileURL } = await import("node:url");
+  const server = await getComposerSsrServer();
+  const [draftMod, editMod, pmMod, lifecycleHelpersMod, userLayerMod, composerCtrlMod, storesMod] = await Promise.all([
+    server.ssrLoadModule("/src/workspace/conversation/messageEditDraftModel.ts"),
+    server.ssrLoadModule("/src/workspace/conversation/MessageEditInline.tsx"),
+    import(pathToFileURL(path.join(REPO_ROOT, "assets/harness/features/composer/prosemirror-prompt.js")).href),
+    server.ssrLoadModule("/src/workspace/conversation/usePromptComposerLifecycleHelpers.ts"),
+    server.ssrLoadModule("/src/workspace/conversation/UserMessageLayerParts.tsx"),
+    server.ssrLoadModule("/src/workspace/runtime/composerController.ts"),
+    server.ssrLoadModule("/src/stores/index.ts"),
+  ]);
+
+  // 1) Codex 综合消息：行内短引用（普通 + 代码）+ 相对/含空格/跨项目绝对路径 @file + $skill + Markdown 链接 skill + 声明式无正文 skill + 代码块防误触
+  const codexText =
+    '请用 $root-cause-analysis 和 [deploy](C:/skills/deploy/SKILL.md) 排查 @src/app.ts @"docs/my doc.md" @E:/projA/README.md 中的 「核心报错」 和 `errCode=500`\n```ts\nconst x = "$root-cause-analysis @src/fake.ts";\n```\n行内 `@src/not-mention.ts` 与重复 $root-cause-analysis 保留原文';
+  const quote1Start = [...codexText.slice(0, codexText.indexOf("「核心报错」"))].length;
+  const quote1End = quote1Start + [..."「核心报错」"].length;
+  const quote2Start = [...codexText.slice(0, codexText.indexOf("`errCode=500`"))].length;
+  const quote2End = quote2Start + [..."`errCode=500`"].length;
+  const codexItem = {
+    id: "m-rich-codex",
+    turnId: "t-rich-codex",
+    role: "user",
+    text: codexText,
+    quotes: [{ id: "top-q1", kind: "file", sourcePath: "src/main.ts", text: "top quote body" }],
+    inlineQuotes: [
+      { id: "iq-1", kind: "message", placement: "inline", text: "核心报错", promptRange: [quote1Start, quote1End], sourceMessageId: "m-prev" },
+      { id: "iq-2", kind: "code", placement: "inline", text: "errCode=500", promptRange: [quote2Start, quote2End], sourceMessageId: "m-prev" },
+    ],
+    fileMentions: [{ path: "src/app.ts" }, { path: "docs/my doc.md" }],
+    skills: [
+      { name: "root-cause-analysis", path: "C:/skills/root-cause-analysis/SKILL.md", displayName: "根因分析" },
+      { name: "deploy", path: "C:/skills/deploy/SKILL.md" },
+      { name: "extra-declared", path: "C:/skills/extra/SKILL.md", displayName: "额外声明技能" },
+    ],
+  };
+
+  const codexExtracted = draftMod.extractEditableMessageDraft(codexItem, { backend: "codex", threadId: "t-codex" });
+  assert.equal(codexExtracted.topQuotes.length, 1, "顶部引用须保留在 topQuotes");
+  assert.equal(codexExtracted.inlineQuotes.length, 2, "2 枚行内短引用须完整反解析为原子节点");
+  assert.deepEqual(
+    codexExtracted.fileMentions.map(m => ({ path: m.path, isAbsolute: Boolean(m.isAbsolute) })),
+    [
+      { path: "src/app.ts", isAbsolute: false },
+      { path: "docs/my doc.md", isAbsolute: false },
+      { path: "E:/projA/README.md", isAbsolute: true },
+    ],
+    "须反解析工作区相对路径、含空格路径与跨项目绝对路径，同时跳过围栏代码块与行内反引号中的 @ 伪提及",
+  );
+  assert.deepEqual(
+    codexExtracted.skills.map(s => s.name),
+    ["extra-declared", "root-cause-analysis", "deploy"],
+    "未写在正文的声明式 skill 须置顶补齐且正文中重复 $skill 不产生重复芯片",
+  );
+  assert.ok(codexExtracted.docText.includes('const x = "$root-cause-analysis @src/fake.ts";'), "围栏代码块内容必须原样保留");
+  assert.ok(codexExtracted.docText.includes("`@src/not-mention.ts`"), "行内反引号内容必须原样保留");
+  assert.ok(codexExtracted.docText.includes("重复 $root-cause-analysis 保留原文"), "去重跳过的重复 $skill 不得吞字");
+
+  const codexSerialized = draftMod.serializeEditableMessageDraft({
+    docText: codexExtracted.docText,
+    skills: codexExtracted.skills,
+    fileMentions: codexExtracted.fileMentions,
+    inlineQuotes: codexExtracted.inlineQuotes,
+    backend: "codex",
+  });
+  assert.ok(codexSerialized.prompt.includes("$extra-declared"), "声明式技能须随序列化保留");
+  assert.ok(codexSerialized.prompt.includes("$root-cause-analysis"), "正文 $skill 须无损序列化");
+  assert.ok(codexSerialized.prompt.includes("@src/app.ts"), "相对路径 @file 须无损序列化");
+  assert.ok(codexSerialized.prompt.includes('@"docs/my doc.md"'), "含空格路径须以引号形式无损序列化");
+  assert.ok(codexSerialized.prompt.includes("@E:/projA/README.md"), "跨项目绝对路径须无损往返序列化");
+  assert.equal(codexSerialized.inlineQuotes.length, 2, "行内短引用须产出实时精确 promptRange");
+  for (const iq of codexSerialized.inlineQuotes) {
+    assert.ok(Array.isArray(iq.promptRange) && iq.promptRange[1] > iq.promptRange[0], "每条行内引用须携带有效 Unicode 码点 promptRange");
+    const chars = [...codexSerialized.prompt];
+    const sliced = chars.slice(iq.promptRange[0], iq.promptRange[1]).join("");
+    assert.ok(sliced.includes(iq.text), `promptRange 切片应精准包含引用正文，实际得到 ${sliced}`);
+  }
+  assert.deepEqual(
+    codexSerialized.codexSkills,
+    [
+      { name: "extra-declared", path: "C:/skills/extra/SKILL.md" },
+      { name: "root-cause-analysis", path: "C:/skills/root-cause-analysis/SKILL.md" },
+      { name: "deploy", path: "C:/skills/deploy/SKILL.md" },
+    ],
+    "Codex 须输出去重后的有效文件型 codexSkills 载荷",
+  );
+
+  // 删除全部 Codex Skill 芯片后，codexSkills 须显式输出空数组 [] 供服务端清除旧 skill
+  const codexNoSkills = draftMod.serializeEditableMessageDraft({
+    docText: "仅保留普通正文",
+    skills: [],
+    fileMentions: [],
+    inlineQuotes: [],
+    backend: "codex",
+  });
+  assert.deepEqual(codexNoSkills.codexSkills, [], "删光 Codex Skill 后须显式输出空数组 []");
+
+  // 2) Claude / Antigravity 命令型 Skill（/command）+ 文件提及 + 行内短引用无损往返
+  const claudeText = "先跑 /fai-ops 检查 @crates/elves-harness/src/http_api.rs 和 「超时日志」";
+  const claudeQuoteStart = [...claudeText.slice(0, claudeText.indexOf("「超时日志」"))].length;
+  const claudeQuoteEnd = claudeQuoteStart + [..."「超时日志」"].length;
+  const claudeExtracted = draftMod.extractEditableMessageDraft(
+    {
+      id: "m-rich-claude",
+      turnId: "t-rich-claude",
+      role: "user",
+      text: claudeText,
+      inlineQuotes: [{ id: "iq-c1", kind: "message", placement: "inline", text: "超时日志", promptRange: [claudeQuoteStart, claudeQuoteEnd] }],
+    },
+    {
+      backend: "claude",
+      threadId: "claude:inst-1:sess-1",
+      skillOptions: {
+        slashSkills: [{ name: "fai-ops", command: "fai-ops", backend: "claude", path: "claude-skill:fai-ops", displayName: "fai-ops" }],
+      },
+    },
+  );
+  assert.deepEqual(
+    claudeExtracted.skills.map(s => ({ name: s.name, path: s.path, backend: s.backend })),
+    [{ name: "fai-ops", path: "claude-skill:fai-ops", backend: "claude" }],
+    "Claude /command 须反解析为命令型 skillMention",
+  );
+  assert.deepEqual(
+    claudeExtracted.fileMentions.map(m => m.path),
+    ["crates/elves-harness/src/http_api.rs"],
+  );
+  assert.equal(claudeExtracted.inlineQuotes.length, 1);
+  const claudeSerialized = draftMod.serializeEditableMessageDraft({
+    docText: claudeExtracted.docText,
+    skills: claudeExtracted.skills,
+    fileMentions: claudeExtracted.fileMentions,
+    inlineQuotes: claudeExtracted.inlineQuotes,
+    backend: "claude",
+  });
+  assert.equal(claudeSerialized.prompt, claudeText, "Claude 编辑草稿往返序列化须 100% 字节级一致");
+  assert.equal(claudeSerialized.codexSkills, undefined, "非 Codex 后端不发送 codexSkills 数组");
+
+  // 3) ProseMirror 跨项目绝对路径受控隔离：默认主输入区拦截，仅历史编辑 allowAbsoluteFileMentions: true 放行
+  const mainDoc = pmMod.buildDocFromParts("看 ", [], false, null, [{ path: "E:/projA/README.md", _offset: 2 }], [], false);
+  const mainExtracted = pmMod.extractStateFromDoc(mainDoc);
+  assert.equal(mainExtracted.fileMentions.length, 0, "默认主输入区 buildDocFromParts 必须继续拦截绝对路径");
+
+  const editDoc = pmMod.buildDocFromParts("看 ", [], false, null, [{ path: "E:/projA/README.md", _offset: 2 }], [], false, { allowAbsoluteFileMentions: true });
+  const editExtracted = pmMod.extractStateFromDoc(editDoc, { allowAbsoluteFileMentions: true });
+  assert.equal(editExtracted.fileMentions.length, 1, "历史编辑态 allowAbsoluteFileMentions=true 须保留跨项目绝对路径芯片");
+  assert.equal(editExtracted.fileMentions[0].path, "E:/projA/README.md");
+  assert.equal(editExtracted.fileMentions[0].isAbsolute, true);
+
+  // 4) MessageEditInline SSR（传入 createPromptEditor）与生产透传接线校验
+  const richSsrHtml = renderToStaticMarkup(
+    React.createElement(editMod.MessageEditInline, {
+      item: codexItem,
+      backend: "codex",
+      supportsHistoryEdit: true,
+      revertsFiles: true,
+      createPromptEditor: () => ({ destroy: () => {} }),
+      onSave: () => {},
+      onCancel: () => {},
+    }),
+  );
+  assert.match(richSsrHtml, /data-role="prosemirror-host"/, "传入 createPromptEditor 时须挂载 ProseMirror 富文本编辑宿主");
+  assert.match(richSsrHtml, /role="textbox"[^>]*aria-multiline="true"/, "ProseMirror 行内编辑宿主须具备 textbox 无障碍语义");
+  assert.match(richSsrHtml, /aria-label="编辑历史消息"/, "ProseMirror 行内编辑宿主须保持准确 aria-label");
+  assert.match(richSsrHtml, /aria-describedby="message-editor-hint-/, "ProseMirror 行内编辑宿主须保持 aria-describedby 关联");
+
+  const rowSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ConversationMessageRow.tsx"), "utf8");
+  const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(rowSrc, /createPromptEditor=\{props\.createPromptEditor\}/, "ConversationMessageRow 须透传 createPromptEditor 至 MessageEditInline");
+  assert.match(rowSrc, /onOpenFileLink=\{props\.onOpenFileLink\}/, "ConversationMessageRow 须透传 onOpenFileLink 供编辑态点击打开文件与 Skill");
+  assert.match(rootSrc, /onMessageEditDraftChange:/, "WorkspaceRootApp 须通过 onMessageEditDraftChange 同步富文本草稿给空闲中止恢复");
+
+  // 5) 边界场景回归：含空格/<...> Skill 路径、多枚声明式 leadingSkills 空格隔离、threadCwd 继承 isDir、顶部浮层下翻、右键放行与粘贴、空闲中止保留富标签
+  const spaceSkillExtracted = draftMod.extractEditableMessageDraft(
+    {
+      id: "m-edge-space-skill",
+      turnId: "t-edge-1",
+      role: "user",
+      text: "请用 [space-skill](C:/my skills/space/SKILL.md) 与 [angle-skill](<C:/my skills/angle/SKILL.md>) 处理",
+      skills: [
+        { name: "space-skill", path: "C:/my skills/space/SKILL.md" },
+        { name: "angle-skill", path: "C:/my skills/angle/SKILL.md" },
+      ],
+    },
+    { backend: "codex", threadId: "t-codex" },
+  );
+  assert.deepEqual(
+    spaceSkillExtracted.skills.map(s => ({ name: s.name, path: s.path })),
+    [
+      { name: "space-skill", path: "C:/my skills/space/SKILL.md" },
+      { name: "angle-skill", path: "C:/my skills/angle/SKILL.md" },
+    ],
+    "含空格或 <...> 包裹路径的 Codex Markdown Skill 链接必须准确反解析",
+  );
+
+  const leadingSkillsExtracted = draftMod.extractEditableMessageDraft(
+    {
+      id: "m-edge-leading",
+      turnId: "t-edge-2",
+      role: "user",
+      text: "@src/index.ts 详情",
+      fileMentions: [{ path: "src/index.ts" }],
+      skills: [
+        { name: "skill-a", path: "C:/skills/a/SKILL.md" },
+        { name: "skill-b", path: "C:/skills/b/SKILL.md" },
+      ],
+    },
+    { backend: "codex", threadId: "t-codex" },
+  );
+  const leadingSkillsSerialized = draftMod.serializeEditableMessageDraft({
+    docText: leadingSkillsExtracted.docText,
+    skills: leadingSkillsExtracted.skills,
+    fileMentions: leadingSkillsExtracted.fileMentions,
+    inlineQuotes: leadingSkillsExtracted.inlineQuotes,
+    backend: "codex",
+  });
+  assert.equal(
+    leadingSkillsSerialized.prompt,
+    "$skill-a $skill-b @src/index.ts 详情",
+    "多枚未写在正文的声明式 Skill 之间及与开头芯片之间必须留 1 个空格防止粘连",
+  );
+
+  const dirMatchExtracted = draftMod.extractEditableMessageDraft(
+    {
+      id: "m-edge-dir",
+      turnId: "t-edge-3",
+      role: "user",
+      text: "检查 @src/utils 目录",
+      fileMentions: [{ path: "E:/proj/src/utils", isDir: true, projectId: "proj-1" }],
+    },
+    { backend: "codex", threadId: "t-codex", threadCwd: "E:/proj" },
+  );
+  assert.equal(dirMatchExtracted.fileMentions.length, 1);
+  assert.equal(dirMatchExtracted.fileMentions[0].path, "src/utils");
+  assert.equal(dirMatchExtracted.fileMentions[0].isDir, true, "传 threadCwd 时须用 Codex 绝对路径 item.fileMentions 匹配正文相对路径并继承 isDir");
+  assert.equal(dirMatchExtracted.fileMentions[0].projectId, "proj-1");
+
+  const flippedPos = lifecycleHelpersMod.computeQuotePreviewPosition({ left: 100, top: 40, bottom: 64 }, { width: 1200, height: 800 });
+  assert.equal(flippedPos.placement, "bottom", "触发芯片靠近视口顶部（top < 200）且下方空间充裕时必须自动翻转至下方");
+  assert.equal(flippedPos.top, 72);
+  const normalPos = lifecycleHelpersMod.computeQuotePreviewPosition({ left: 100, top: 500, bottom: 524 }, { width: 1200, height: 800 });
+  assert.equal(normalPos.placement, "top", "正常视口中下部仍保持顶部弹出");
+
+  assert.match(userLayerMod.NON_MESSAGE_MENU_TARGET_SELECTOR, /\.message-editor/, "外层消息右键选择器须放行 .message-editor");
+  assert.match(userLayerMod.NON_MESSAGE_MENU_TARGET_SELECTOR, /\[contenteditable="true"\]/, "外层消息右键选择器须放行 contenteditable 编辑区");
+  const prevDomParser = globalThis.DOMParser;
+  globalThis.DOMParser = class MockDomParser {
+    parseFromString(rawHtml) {
+      const pathMatch = String(rawHtml).match(/data-file-mention-path="([^"]+)"/);
+      const child = pathMatch
+        ? {
+            nodeType: 1,
+            tagName: "SPAN",
+            classList: { contains: cls => cls === "inline-file" },
+            getAttribute: name => (name === "data-file-mention-path" ? pathMatch[1] : name === "data-elves-file-mention" ? "1" : null),
+            querySelector: () => null,
+            textContent: pathMatch[1].split("/").at(-1) || pathMatch[1],
+            childNodes: [],
+          }
+        : null;
+      return { body: { childNodes: child ? [child] : [] } };
+    }
+  };
+  try {
+    let capturedAllowed = null;
+    let capturedBlocked = null;
+    const pasteHtml = '<span class="inline-file" data-elves-file-mention="1" data-file-mention-path="E:/other/app.ts">app.ts</span>';
+    const ctxPasteAllowed = lifecycleHelpersMod.createPromptContextMenuPasteHandler({
+      isDisposed: () => false,
+      isConnectedElement: () => true,
+      isPromptDisabled: () => false,
+      isPaneConnected: () => true,
+      getVersion: () => 1,
+      getBackend: () => "codex",
+      allowAbsoluteFileMentions: true,
+      readClipboardPayload: async () => ({ handled: true, text: "@E:/other/app.ts", html: pasteHtml }),
+      onApplyPastedInlineMentions: parsed => {
+        capturedAllowed = parsed;
+        return { handled: true };
+      },
+    });
+    const ctxPasteBlocked = lifecycleHelpersMod.createPromptContextMenuPasteHandler({
+      isDisposed: () => false,
+      isConnectedElement: () => true,
+      isPromptDisabled: () => false,
+      isPaneConnected: () => true,
+      getVersion: () => 1,
+      getBackend: () => "codex",
+      readClipboardPayload: async () => ({ handled: true, text: "@E:/other/app.ts", html: pasteHtml }),
+      onApplyPastedInlineMentions: parsed => {
+        capturedBlocked = parsed;
+        return { handled: true };
+      },
+    });
+    assert.equal((await ctxPasteAllowed()).handled, true);
+    assert.equal(capturedAllowed?.fileMentions?.[0]?.path, "E:/other/app.ts", "历史编辑右键粘贴开启 allowAbsoluteFileMentions 后须还原跨项目绝对路径芯片");
+    assert.equal(capturedAllowed?.fileMentions?.[0]?.isAbsolute, true);
+    await ctxPasteBlocked();
+    assert.equal(capturedBlocked, null, "主输入区默认右键粘贴必须继续拦截跨项目绝对路径芯片");
+  } finally {
+    if (prevDomParser === undefined) delete globalThis.DOMParser;
+    else globalThis.DOMParser = prevDomParser;
+  }
+
+  const memMap = new Map();
+  const memStorage = {
+    getItem: k => (memMap.has(k) ? memMap.get(k) : null),
+    setItem: (k, v) => memMap.set(k, String(v)),
+    removeItem: k => memMap.delete(k),
+  };
+  const recoveryCtrl = composerCtrlMod.createComposerController({
+    sessionStore: storesMod.useSessionStore,
+    threadLiveStore: storesMod.createThreadLiveStore(),
+    receiptStore: storesMod.createReceiptStore(),
+    sessionStorage: memStorage,
+    transport: { requestJson: async () => ({}), isNativeClient: () => false },
+  });
+  try {
+    const richRec = await recoveryCtrl.saveAbortedMessageEditRecovery({
+      threadId: "t-abort-rich",
+      text: "请用 $root-cause-analysis 看 @src/app.ts 的 「核心报错」",
+      originalText: "原消息",
+      draftText: "请用  看  的 ",
+      skills: [{ name: "root-cause-analysis", path: "C:/skills/root-cause-analysis/SKILL.md", _offset: 3, _order: 0 }],
+      fileMentions: [{ path: "src/app.ts", _offset: 6, _order: 1 }],
+      inlineQuotes: [{ id: "iq-a", kind: "message", text: "核心报错", _offset: 9, _order: 2 }],
+      reason: "编辑已中止",
+    });
+    assert.equal(richRec?.draft.text, "请用  看  的 ", "无跨项目绝对路径的空闲中止恢复须保留 ProseMirror 富草稿文本");
+    assert.equal(richRec?.draft.skills?.length, 1);
+    assert.equal(richRec?.draft.fileMentions?.length, 1);
+    assert.equal(richRec?.draft.inlineQuotes?.length, 1);
+
+    const absRec = await recoveryCtrl.saveAbortedMessageEditRecovery({
+      threadId: "t-abort-abs",
+      text: "看 @E:/other/app.ts 详情",
+      originalText: "原消息",
+      draftText: "看  详情",
+      skills: [],
+      fileMentions: [{ path: "E:/other/app.ts", isAbsolute: true, _offset: 2, _order: 0 }],
+      inlineQuotes: [],
+      reason: "编辑已中止",
+    });
+    assert.equal(absRec?.draft.text, "看 @E:/other/app.ts 详情", "含跨项目绝对路径的空闲中止恢复须安全回退为序列化纯文本以防主输入框丢失");
+    assert.deepEqual(absRec?.draft.fileMentions, []);
+  } finally {
+    recoveryCtrl.dispose();
+  }
+});

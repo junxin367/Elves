@@ -1,5 +1,6 @@
 import { Button, Icon, cn, showToast } from "@elves/ui";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { formatSendShortcutLabels } from "../../protocol/composer/composer-rules";
 import { reportSendSubmitBlocked } from "../../protocol/composer/send-timing";
 import type { PromptEditorApprovalElement } from "./ComposerBanners";
@@ -382,7 +383,7 @@ export function useProseMirrorInlineChipClicks({
         return;
       }
       const nextPos = computeQuotePreviewPosition(rect, viewport);
-      setPreview(prev => (prev && prev.chipEl === chip ? { ...prev, left: nextPos.left, top: nextPos.top } : prev));
+      setPreview(prev => (prev && prev.chipEl === chip ? { ...prev, left: nextPos.left, top: nextPos.top, placement: nextPos.placement } : prev));
     };
     const onScrollOrResize = (event: Event) => {
       if (event.type === "scroll" && typeof Node === "function" && event.target instanceof Node) {
@@ -441,10 +442,9 @@ export function useProseMirrorInlineChipClicks({
             if (prev && prev.chipEl === quoteChip) return null;
             quoteChip.classList.add("is-previewing");
             const rect = quoteChip.getBoundingClientRect();
-            const vw = window.innerWidth || 1200;
-            const left = Math.max(8, Math.min(vw - 328, rect.left));
-            const top = Math.max(8, rect.top - 8);
-            return { quote: matched, left, top, chipEl: quoteChip };
+            const viewport = { width: window.innerWidth || 1200, height: window.innerHeight || 800 };
+            const pos = computeQuotePreviewPosition(rect, viewport);
+            return { quote: matched, left: pos.left, top: pos.top, placement: pos.placement, chipEl: quoteChip };
           });
         },
       });
@@ -661,14 +661,19 @@ export function InlineQuotePreviewPopover({
   readonly onRemove: (quoteId: string) => void;
 }) {
   const canLocate = Boolean(onLocate && (preview.quote.sourceMessageId || preview.quote.sourceThreadId));
-  return (
+  const flipBelow = preview.placement === "bottom";
+  const popoverNode = (
     <div
       role="dialog"
       // 按 6072e9be6 恢复（LP-0654）：旧位置 assets/harness/features/quotes/render.js:296-297,333-363
       aria-label="引用内容预览"
       data-role="inline-quote-preview-popover"
+      data-placement={flipBelow ? "bottom" : "top"}
       style={{ left: `${preview.left}px`, top: `${preview.top}px` }}
-      className="quote-preview-popover fixed z-[350] w-[min(320px,calc(100vw-16px))] -translate-y-full overflow-hidden rounded-[12px] border border-line bg-control text-fg shadow-[0_12px_32px_rgba(0,0,0,0.18)]"
+      className={cn(
+        "quote-preview-popover fixed z-[350] w-[min(320px,calc(100vw-16px))] overflow-hidden rounded-[12px] border border-line bg-control text-fg shadow-[0_12px_32px_rgba(0,0,0,0.18)]",
+        !flipBelow && "-translate-y-full",
+      )}
     >
       <div className="quote-preview-header flex items-center justify-between gap-2 border-b border-menu-divider bg-[color-mix(in_srgb,var(--text)_3%,var(--control-bg,var(--side)))] px-3 py-2">
         <span className="text-[length:var(--control-font-size-sm,12px)] font-semibold text-fg">{preview.quote.kind === "code" ? "代码引用" : "行内引用"}</span>
@@ -713,4 +718,9 @@ export function InlineQuotePreviewPopover({
       </div>
     </div>
   );
+  // 脱离虚拟列表行 .message-turn-item 的 contain: layout style 包含块，避免 position: fixed 预览浮层被视口偏移或滚动裁切。
+  if (typeof document !== "undefined" && document.body) {
+    return createPortal(popoverNode, document.body);
+  }
+  return popoverNode;
 }

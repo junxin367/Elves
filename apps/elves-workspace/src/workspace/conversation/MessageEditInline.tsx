@@ -1,6 +1,20 @@
 import { Badge, Button, Icon, Spinner, cn } from "@elves/ui";
-import { type ChangeEvent, type FormEvent, type KeyboardEvent, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  type ChangeEvent,
+  type FormEvent,
+  type KeyboardEvent,
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
+import { createPortal } from "react-dom";
 import { isAppleTouchShortcutPlatform, isTouchOnlyShortcutEnvironment, resolveSendShortcutAction } from "../../protocol/composer/composer-rules";
+import { getProtocolSkillCatalogRevision, subscribeProtocolSkillCatalogRevision } from "../../protocol/composer/skill-catalog";
 import { antigravityUnsupportedGoalControl } from "../../protocol/goal/state";
 import {
   type MessageEditOnboardingState,
@@ -8,15 +22,36 @@ import {
   resolveMessageEditKeyAction,
   resolveMessageEditTextareaLabel,
 } from "../../protocol/messages/message-edit";
+import { ComposerAutocompleteMenu } from "./ComposerAutocompleteMenu";
 import { ComposerQuotesStrip } from "./ComposerChipsBar";
-import type { ConversationBackend, InlineQuoteChip, TopQuoteCard, TranscriptItem } from "./conversationCoreModel";
-import { extractEditableQuotesFromMessage } from "./transcriptFeaturesModel";
+import type { SlashAutocompleteItem, WorkspaceFileCandidate } from "./composerAutocompleteModel";
+import type { ConversationBackend, FileMentionChip, InlineQuoteChip, SkillChip, TopQuoteCard, TranscriptItem } from "./conversationCoreModel";
+import { type EditableMessageDraft, extractEditableMessageDraft, serializeEditableMessageDraft } from "./messageEditDraftModel";
+import type { PromptEditorBridge } from "./promptComposerTypes";
+import { type MessageEditRichDocState, useMessageEditRichEditor } from "./useMessageEditRichEditor";
+import { InlineQuotePreviewPopover } from "./usePromptComposerLifecycle";
+
+export interface MessageEditDraftChangePayload {
+  readonly text: string;
+  readonly quotes: readonly TopQuoteCard[];
+  readonly inlineQuotes: readonly InlineQuoteChip[];
+  readonly skills?: readonly SkillChip[];
+  readonly fileMentions?: readonly FileMentionChip[];
+  readonly draftText?: string;
+  readonly draftInlineQuotes?: readonly InlineQuoteChip[];
+}
 
 export interface MessageEditSavePayload {
   readonly item: TranscriptItem;
   readonly text: string;
   readonly quotes: readonly TopQuoteCard[];
   readonly inlineQuotes: readonly InlineQuoteChip[];
+  /** Codex 富文本编辑态下的最新有效文件型 Skill 列表（含清空全部 Skill 后的 []），供后端同步更新原生 skill 项 */
+  readonly skills?: readonly { readonly name: string; readonly path: string }[];
+  readonly fileMentions?: readonly FileMentionChip[];
+  readonly draftText?: string;
+  readonly draftSkills?: readonly SkillChip[];
+  readonly draftInlineQuotes?: readonly InlineQuoteChip[];
 }
 
 export interface MessageEditInlineProps {
@@ -24,6 +59,14 @@ export interface MessageEditInlineProps {
   readonly backend?: ConversationBackend;
   readonly threadId?: string | null;
   readonly threadCwd?: string;
+  readonly instanceId?: string | null;
+  readonly threadRecord?: Readonly<Record<string, unknown>> | null;
+  /** ProseMirror 编辑器工厂：生产路径始终透传以原位渲染行内引用、文件与 Skill 标签；缺省时降级为纯文本 textarea */
+  readonly createPromptEditor?: PromptEditorBridge["createPromptEditor"];
+  readonly slashItems?: readonly SlashAutocompleteItem[];
+  readonly workspaceFiles?: readonly WorkspaceFileCandidate[];
+  readonly loadingWorkspaceFiles?: boolean;
+  readonly onSearchWorkspaceFiles?: (query: string) => void;
   readonly sendShortcut?: "enter" | "ctrl_enter";
   readonly submitting?: boolean;
   readonly pending?: boolean;
@@ -53,7 +96,10 @@ export interface MessageEditInlineProps {
   readonly onCancel: () => void;
   readonly onClearError?: () => void;
   readonly onWarmInput?: (text: string) => void;
+  readonly onDraftChange?: (draft: MessageEditDraftChangePayload) => void;
   readonly onJumpToQuoteSource?: (quote: TopQuoteCard) => void;
+  readonly onOpenFileLink?: (path: string, line?: number | null) => void | Promise<void>;
+  readonly onNotice?: (message: string, isError?: boolean) => void;
   readonly onLaunchOnboardingTerminal?: () => void | Promise<void>;
   readonly onCopyOnboardingCommand?: (command: string) => boolean | Promise<boolean>;
   readonly onSwitchVersion?: (item: TranscriptItem, versionIndex: number) => void;
@@ -123,12 +169,15 @@ async function copyOnboardingCommandText(
 function useMessageEditEffects({
   itemId,
   text,
+  useRichEditor,
   onboarding,
   extractedRef,
   lastEditItemIdRef,
+  userDirtyRef,
   textareaRef,
   nextFollowEndRef,
   setText,
+  setRichDocState,
   setQuotes,
   setInlineQuotes,
   setLocalValidationError,
@@ -136,12 +185,15 @@ function useMessageEditEffects({
 }: {
   readonly itemId: string;
   readonly text: string;
+  readonly useRichEditor: boolean;
   readonly onboarding: MessageEditInlineProps["onboarding"];
-  readonly extractedRef: { readonly current: ReturnType<typeof extractEditableQuotesFromMessage> };
+  readonly extractedRef: { readonly current: EditableMessageDraft };
   readonly lastEditItemIdRef: { current: string };
+  readonly userDirtyRef: { current: boolean };
   readonly textareaRef: { readonly current: HTMLTextAreaElement | null };
   readonly nextFollowEndRef: { current: boolean };
   readonly setText: (next: string) => void;
+  readonly setRichDocState: (next: MessageEditRichDocState) => void;
   readonly setQuotes: (next: readonly TopQuoteCard[]) => void;
   readonly setInlineQuotes: (next: readonly InlineQuoteChip[]) => void;
   readonly setLocalValidationError: (next: string) => void;
@@ -151,28 +203,37 @@ function useMessageEditEffects({
   useEffect(() => {
     if (lastEditItemIdRef.current === itemId) return;
     lastEditItemIdRef.current = itemId;
+    userDirtyRef.current = false;
     const latest = extractedRef.current;
     setText(latest.promptText);
+    setRichDocState({
+      text: latest.docText,
+      skills: latest.skills,
+      fileMentions: latest.fileMentions,
+      inlineQuotes: latest.inlineQuotes,
+    });
     setQuotes(latest.topQuotes);
-    setInlineQuotes(latest.inlineQuotes);
+    setInlineQuotes(latest.originalInlineQuotes);
     setLocalValidationError("");
-  }, [extractedRef, itemId, lastEditItemIdRef, setInlineQuotes, setLocalValidationError, setQuotes, setText]);
+  }, [extractedRef, itemId, lastEditItemIdRef, setInlineQuotes, setLocalValidationError, setQuotes, setRichDocState, setText, userDirtyRef]);
 
   useEffect(() => {
     setLocalRevealCommand(false);
   }, [onboarding, setLocalRevealCommand]);
 
   useEffect(() => {
+    if (useRichEditor) return;
     const el = textareaRef.current;
     if (!el) return;
     el.focus({ preventScroll: true });
     el.setSelectionRange(el.value.length, el.value.length);
-  }, [itemId, textareaRef]);
+  }, [itemId, textareaRef, useRichEditor]);
 
   useLayoutEffect(() => {
+    if (useRichEditor) return;
     resizeMessageEditorTextarea(textareaRef.current, { followEnd: nextFollowEndRef.current });
     nextFollowEndRef.current = false;
-  }, [itemId, nextFollowEndRef, text, textareaRef]);
+  }, [itemId, nextFollowEndRef, text, textareaRef, useRichEditor]);
 }
 
 export function MessageEditInline({
@@ -180,6 +241,13 @@ export function MessageEditInline({
   backend,
   threadId = null,
   threadCwd = "",
+  instanceId = null,
+  threadRecord = null,
+  createPromptEditor,
+  slashItems,
+  workspaceFiles,
+  loadingWorkspaceFiles = false,
+  onSearchWorkspaceFiles,
   sendShortcut = "ctrl_enter",
   submitting = false,
   pending = false,
@@ -203,19 +271,44 @@ export function MessageEditInline({
   onCancel,
   onClearError,
   onWarmInput,
+  onDraftChange,
   onJumpToQuoteSource,
+  onOpenFileLink,
+  onNotice,
   onLaunchOnboardingTerminal,
   onCopyOnboardingCommand,
   onSwitchVersion,
   className,
 }: MessageEditInlineProps) {
-  const extracted = useMemo(() => extractEditableQuotesFromMessage(item), [item]);
+  const useRichEditor = Boolean(createPromptEditor);
+  // 订阅共享 Skill 目录修订号（与 MessageTextBubble 同源），异步加载目录后若用户未编辑可自动补全行内 Skill 标签。
+  const skillCatalogRev = useSyncExternalStore(subscribeProtocolSkillCatalogRevision, getProtocolSkillCatalogRevision, getProtocolSkillCatalogRevision);
+  const extracted = useMemo(
+    () =>
+      extractEditableMessageDraft(item, {
+        backend,
+        threadId,
+        threadCwd,
+        thread: threadRecord,
+        instanceId,
+        catalogRevision: skillCatalogRev,
+      }),
+    [backend, instanceId, item, skillCatalogRev, threadCwd, threadId, threadRecord],
+  );
   const extractedRef = useRef(extracted);
   extractedRef.current = extracted;
   const lastEditItemIdRef = useRef(item.id);
+  const userDirtyRef = useRef(false);
+  const formRef = useRef<HTMLFormElement | null>(null);
   const [text, setText] = useState(extracted.promptText);
+  const [richDocState, setRichDocState] = useState<MessageEditRichDocState>(() => ({
+    text: extracted.docText,
+    skills: extracted.skills,
+    fileMentions: extracted.fileMentions,
+    inlineQuotes: extracted.inlineQuotes,
+  }));
   const [quotes, setQuotes] = useState<readonly TopQuoteCard[]>(extracted.topQuotes);
-  const [inlineQuotes, setInlineQuotes] = useState<readonly InlineQuoteChip[]>(extracted.inlineQuotes);
+  const [inlineQuotes, setInlineQuotes] = useState<readonly InlineQuoteChip[]>(extracted.originalInlineQuotes);
   const [localValidationError, setLocalValidationError] = useState("");
   const [localRevealCommand, setLocalRevealCommand] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -229,17 +322,38 @@ export function MessageEditInline({
   useMessageEditEffects({
     itemId: item.id,
     text,
+    useRichEditor,
     onboarding,
     extractedRef,
     lastEditItemIdRef,
+    userDirtyRef,
     textareaRef,
     nextFollowEndRef,
     setText,
+    setRichDocState,
     setQuotes,
     setInlineQuotes,
     setLocalValidationError,
     setLocalRevealCommand,
   });
+
+  // 用户要求（2026-12-24）：已发送消息编辑时原位显示行内引用、文件与 Skill 等对应标签；
+  // 富文本态统一由 ProseMirror 文档序列化为 prompt、实时精确 promptRange 行内引用及 Codex skills 载荷。
+  const serializedRich = useMemo(
+    () =>
+      useRichEditor
+        ? serializeEditableMessageDraft({
+            docText: richDocState.text,
+            skills: richDocState.skills,
+            fileMentions: richDocState.fileMentions,
+            inlineQuotes: richDocState.inlineQuotes,
+            backend,
+          })
+        : null,
+    [backend, richDocState, useRichEditor],
+  );
+  const effectivePromptText = serializedRich ? serializedRich.prompt : text;
+  const effectiveInlineQuotes = serializedRich ? serializedRich.inlineQuotes : inlineQuotes;
 
   const originalQuotedRefs = useMemo(
     () =>
@@ -253,10 +367,10 @@ export function MessageEditInline({
   const evaluated = useMemo(
     () =>
       evaluateMessageEditState({
-        text,
-        originalText: extracted.promptText,
+        text: effectivePromptText,
+        originalText: serializedRich ? effectivePromptText : extracted.promptText,
         quotes,
-        inlineQuotes,
+        inlineQuotes: effectiveInlineQuotes,
         backend,
         threadId,
         threadCwd,
@@ -281,10 +395,11 @@ export function MessageEditInline({
         localRevealCommand,
       }),
     [
-      text,
+      effectivePromptText,
+      serializedRich,
       extracted.promptText,
       quotes,
-      inlineQuotes,
+      effectiveInlineQuotes,
       backend,
       threadId,
       threadCwd,
@@ -320,9 +435,23 @@ export function MessageEditInline({
     .filter(Boolean)
     .join(" ");
 
+  const emitDraftChange = useCallback(
+    (nextPrompt: string, nextQuotes: readonly TopQuoteCard[], nextInline: readonly InlineQuoteChip[], nextRich?: MessageEditRichDocState) => {
+      onDraftChange?.({
+        text: nextPrompt,
+        quotes: nextQuotes,
+        inlineQuotes: nextInline,
+        ...(nextRich
+          ? { skills: nextRich.skills, fileMentions: nextRich.fileMentions, draftText: nextRich.text, draftInlineQuotes: nextRich.inlineQuotes }
+          : {}),
+      });
+    },
+    [onDraftChange],
+  );
+
   const handleSubmit = useCallback(() => {
     if (evaluated.sendDisabled) return;
-    const validationError = resolveMessageEditSubmitValidationError({ backend, text });
+    const validationError = resolveMessageEditSubmitValidationError({ backend, text: effectivePromptText });
     if (validationError) {
       setLocalValidationError(validationError);
       return;
@@ -330,11 +459,66 @@ export function MessageEditInline({
     setLocalValidationError("");
     onSave({
       item,
-      text,
+      text: effectivePromptText,
       quotes,
       inlineQuotes: evaluated.activeInlineQuotes,
+      ...(serializedRich
+        ? {
+            ...(serializedRich.codexSkills !== undefined ? { skills: serializedRich.codexSkills } : {}),
+            fileMentions: richDocState.fileMentions,
+            draftText: richDocState.text,
+            draftSkills: richDocState.skills,
+            draftInlineQuotes: richDocState.inlineQuotes,
+          }
+        : {}),
     });
-  }, [backend, evaluated.activeInlineQuotes, evaluated.sendDisabled, item, onSave, quotes, text]);
+  }, [backend, effectivePromptText, evaluated.activeInlineQuotes, evaluated.sendDisabled, item, onSave, quotes, richDocState, serializedRich]);
+
+  const handleRichDocStateChange = useCallback(
+    (next: MessageEditRichDocState, opts?: { readonly fromUser?: boolean }) => {
+      setRichDocState(next);
+      const nextSerialized = serializeEditableMessageDraft({
+        docText: next.text,
+        skills: next.skills,
+        fileMentions: next.fileMentions,
+        inlineQuotes: next.inlineQuotes,
+        backend,
+      });
+      if (opts?.fromUser) {
+        userDirtyRef.current = true;
+        setLocalValidationError("");
+        onClearError?.();
+        onWarmInput?.(nextSerialized.prompt);
+        emitDraftChange(nextSerialized.prompt, quotes, nextSerialized.inlineQuotes, next);
+      }
+    },
+    [backend, emitDraftChange, onClearError, onWarmInput, quotes],
+  );
+
+  const richEditor = useMessageEditRichEditor({
+    itemId: item.id,
+    backend,
+    formRef,
+    createPromptEditor,
+    extracted,
+    docState: richDocState,
+    hasTopQuotes: quotes.length > 0,
+    inputReadOnly: evaluated.inputReadOnly,
+    locked: evaluated.locked,
+    sendShortcut,
+    isAndroidContainer,
+    slashItems,
+    workspaceFiles,
+    onSearchWorkspaceFiles,
+    onOpenFileLink,
+    onJumpToQuoteSource,
+    onNotice,
+    onDocStateChange: handleRichDocStateChange,
+    onCancel,
+    onSubmit: handleSubmit,
+    userDirtyRef,
+    lastEditItemIdRef,
+  });
 
   const handleFormSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -345,28 +529,37 @@ export function MessageEditInline({
     const inputType = String((event.nativeEvent as InputEvent | undefined)?.inputType ?? "");
     nextFollowEndRef.current = !["historyUndo", "historyRedo"].includes(inputType);
     const nextText = event.target.value;
+    userDirtyRef.current = true;
     setText(nextText);
     setLocalValidationError("");
     onClearError?.();
     onWarmInput?.(nextText);
+    emitDraftChange(nextText, quotes, inlineQuotes);
   };
 
   const handleRemoveQuote = useCallback(
     (quoteId: string) => {
       if (!canMutateQuotes) return;
-      setQuotes(prev => prev.filter(entry => entry.id !== quoteId));
+      userDirtyRef.current = true;
+      setQuotes(prev => {
+        const nextQuotes = prev.filter(entry => entry.id !== quoteId);
+        emitDraftChange(effectivePromptText, nextQuotes, effectiveInlineQuotes, useRichEditor ? richDocState : undefined);
+        return nextQuotes;
+      });
       setLocalValidationError("");
       onClearError?.();
     },
-    [canMutateQuotes, onClearError],
+    [canMutateQuotes, effectiveInlineQuotes, effectivePromptText, emitDraftChange, onClearError, richDocState, useRichEditor],
   );
 
   const handleClearAllQuotes = useCallback(() => {
     if (!canMutateQuotes) return;
+    userDirtyRef.current = true;
     setQuotes([]);
+    emitDraftChange(effectivePromptText, [], effectiveInlineQuotes, useRichEditor ? richDocState : undefined);
     setLocalValidationError("");
     onClearError?.();
-  }, [canMutateQuotes, onClearError]);
+  }, [canMutateQuotes, effectiveInlineQuotes, effectivePromptText, emitDraftChange, onClearError, richDocState, useRichEditor]);
 
   const handleCopyOnboardingCommand = async () => {
     const command = String(onboarding?.command ?? "").trim();
@@ -388,16 +581,59 @@ export function MessageEditInline({
       onSubmit: handleSubmit,
       onManualNewline: nextValue => {
         nextFollowEndRef.current = true;
+        userDirtyRef.current = true;
         setText(nextValue);
         setLocalValidationError("");
         onClearError?.();
         onWarmInput?.(nextValue);
+        emitDraftChange(nextValue, quotes, inlineQuotes);
       },
     });
   };
 
+  // 遵循 DESIGN.md 第 58 条：编辑消息补全菜单经 Portal 渲染至 document.body 并以 fixed 视口坐标锚定，
+  // 彻底避开虚拟列表行 .message-turn-item 的 contain: layout style 层叠遮挡与 .messages 滚屏裁切。
+  const showAutocompleteMenu = Boolean(useRichEditor && (richEditor.editSlashItems.length > 0 || (workspaceFiles?.length ?? 0) > 0 || onSearchWorkspaceFiles));
+  const autocompleteAnchor = richEditor.autocompleteAnchor;
+  const autocompleteNode = showAutocompleteMenu ? (
+    <ComposerAutocompleteMenu
+      menuId={richEditor.autocomplete.autocompleteMenuId}
+      activeQuery={richEditor.autocomplete.activeTriggerQuery}
+      slashItems={richEditor.editSlashItems}
+      selectedSkills={richDocState.skills}
+      workspaceFiles={workspaceFiles ?? []}
+      loadingFiles={loadingWorkspaceFiles}
+      activeIndex={richEditor.autocomplete.autocompleteIndex}
+      onActiveIndexChange={richEditor.autocomplete.setAutocompleteIndex}
+      onSelectSlashItem={richEditor.autocomplete.handleSelectSlashItem}
+      onSelectFileMention={richEditor.autocomplete.handleSelectFileMention}
+      onDismissEscape={() => richEditor.closeAutocompleteMenus()}
+      hasProject={Boolean(threadCwd)}
+      className={cn("max-h-[min(280px,45vh)]", autocompleteAnchor ? "static bottom-auto left-auto w-full" : "bottom-[calc(100%+6px)]")}
+    />
+  ) : null;
+  const portaledAutocompleteNode =
+    autocompleteNode && autocompleteAnchor && typeof document !== "undefined" && document.body
+      ? createPortal(
+          <div
+            data-role="message-editor-autocomplete-portal"
+            data-placement={autocompleteAnchor.placement}
+            style={{
+              left: `${autocompleteAnchor.left}px`,
+              top: `${autocompleteAnchor.top}px`,
+              width: `${autocompleteAnchor.width}px`,
+            }}
+            className={cn("fixed z-[240]", autocompleteAnchor.placement === "top" && "-translate-y-full")}
+          >
+            {autocompleteNode}
+          </div>,
+          document.body,
+        )
+      : autocompleteNode;
+
   return (
     <form
+      ref={formRef}
       data-role="message-edit-inline"
       data-message-id={item.id}
       data-reverts-files={revertsFiles ? "true" : "false"}
@@ -405,10 +641,12 @@ export function MessageEditInline({
       onSubmit={handleFormSubmit}
       // 用户要求已发送消息编辑交互 UI（除按钮外）与 6072e9be6 基线 conversation.css:1019,1053 对齐：全宽无边框圆角 18px 灰底、聚焦内描边 1px --line。
       className={cn(
-        "message-editor m-0 box-border flex w-full min-w-0 flex-col rounded-[18px] border-0 bg-hover px-[14px] py-[12px] text-fg focus-within:outline focus-within:outline-1 focus-within:outline-line",
+        "message-editor relative m-0 box-border flex w-full min-w-0 flex-col rounded-[18px] border-0 bg-hover px-[14px] py-[12px] text-fg focus-within:outline focus-within:outline-1 focus-within:outline-line",
         className,
       )}
     >
+      {portaledAutocompleteNode}
+
       {/* 按 6072e9be6 恢复（LP-0012）：复用 ComposerQuotesStrip 呈现分裂式顶部引用胶囊与轻量预览 Popover，
           仅当存在顶部引用时挂载；移除全部顶部引用或卸载编辑器时精准销毁所属 Popover，不误关主输入框预览。
           保留 ComposerQuotesStrip 自带 mb-2（8px）对齐基线 .composer-context-bar margin-bottom。 */}
@@ -425,18 +663,43 @@ export function MessageEditInline({
         />
       ) : null}
 
-      <textarea
-        ref={textareaRef}
-        aria-label={resolveMessageEditTextareaLabel(supportsHistoryEdit)}
-        aria-describedby={describedBy || undefined}
-        value={text}
-        readOnly={evaluated.inputReadOnly}
-        rows={2}
-        onChange={handleChange}
-        onKeyDown={handleKeyDown}
-        // 对齐 6072e9be6 conversation.css:1020-1021：透明无边框无内边距、54px～--prompt-editor-max-height、继承字体且行高 1.625。
-        className="message-editor-input m-0 box-border block max-h-[var(--prompt-editor-max-height,180px)] min-h-[54px] w-full resize-none overflow-y-hidden border-0 bg-transparent p-0 [font:inherit] leading-[1.625] text-fg outline-none focus:outline-none read-only:opacity-65"
-      />
+      {useRichEditor ? (
+        // 用户要求（2026-12-24）：已发送消息编辑时挂载 ProseMirror 编辑器以原位渲染行内引用、文件与 Skill 标签，
+        // 同步保持与基线 conversation.css:1020-1021 一致的透明无边框、54px~--prompt-editor-max-height 与 1.625 行高。
+        <div
+          ref={richEditor.pmHostRef}
+          data-role="prosemirror-host"
+          role="textbox"
+          aria-multiline="true"
+          aria-label={resolveMessageEditTextareaLabel(supportsHistoryEdit)}
+          aria-describedby={describedBy || undefined}
+          aria-disabled={evaluated.inputReadOnly ? "true" : "false"}
+          className="prompt-editor message-editor-input m-0 box-border block max-h-[var(--prompt-editor-max-height,180px)] min-h-[54px] w-full overflow-y-hidden border-0 bg-transparent p-0 [font:inherit] leading-[1.625] text-fg outline-none whitespace-pre-wrap break-words focus:outline-none aria-disabled:opacity-65"
+        />
+      ) : (
+        <textarea
+          ref={textareaRef}
+          aria-label={resolveMessageEditTextareaLabel(supportsHistoryEdit)}
+          aria-describedby={describedBy || undefined}
+          value={text}
+          readOnly={evaluated.inputReadOnly}
+          rows={2}
+          onChange={handleChange}
+          onKeyDown={handleKeyDown}
+          // 对齐 6072e9be6 conversation.css:1020-1021：透明无边框无内边距、54px～--prompt-editor-max-height、继承字体且行高 1.625。
+          className="message-editor-input m-0 box-border block max-h-[var(--prompt-editor-max-height,180px)] min-h-[54px] w-full resize-none overflow-y-hidden border-0 bg-transparent p-0 [font:inherit] leading-[1.625] text-fg outline-none focus:outline-none read-only:opacity-65"
+        />
+      )}
+
+      {useRichEditor && richEditor.inlineQuotePreview ? (
+        <InlineQuotePreviewPopover
+          preview={richEditor.inlineQuotePreview}
+          isDisabled={evaluated.inputReadOnly}
+          onClose={richEditor.closeInlineQuotePreview}
+          onLocate={richEditor.handleLocateInlineQuote}
+          onRemove={richEditor.handleRemoveInlineQuote}
+        />
+      ) : null}
 
       {/* 按 6072e9be6 恢复（LP-0627）：旧位置 assets/harness/features/messages/message-edit.js:846-939；
           AGY 首次 CLI 引导独立折行展示于输入框与操作栏之间，不挤压取消/发送按钮行。 */}
@@ -461,7 +724,22 @@ export function MessageEditInline({
         activeVersionIndex={activeVersionIndex}
         onSelectVersion={nextIdx => {
           const target = versions[nextIdx];
-          if (target) setText(target.text);
+          if (target) {
+            userDirtyRef.current = true;
+            setText(target.text);
+            if (useRichEditor) {
+              const versionExtracted = extractEditableMessageDraft(
+                { ...item, text: target.text },
+                { backend, threadId, threadCwd, thread: threadRecord, instanceId },
+              );
+              setRichDocState({
+                text: versionExtracted.docText,
+                skills: versionExtracted.skills,
+                fileMentions: versionExtracted.fileMentions,
+                inlineQuotes: versionExtracted.inlineQuotes,
+              });
+            }
+          }
           setLocalValidationError("");
           onSwitchVersion?.(item, nextIdx);
         }}

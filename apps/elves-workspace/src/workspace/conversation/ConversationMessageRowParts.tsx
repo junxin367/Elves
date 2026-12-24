@@ -17,7 +17,9 @@ import {
 } from "./conversationModel";
 import type { ConversationPaneProps, MessageQuoteSelectionPayload, VideoPreviewTarget } from "./conversationPaneTypes";
 import type { MediaRetryResult } from "./MediaLightbox";
-import type { MessageEditSavePayload } from "./MessageEditInline";
+import type { SlashAutocompleteItem, WorkspaceFileCandidate } from "./composerAutocompleteModel";
+import type { MessageEditDraftChangePayload, MessageEditSavePayload } from "./MessageEditInline";
+import type { PromptEditorBridge } from "./promptComposerTypes";
 import type { ExtendedTranscriptItem, QuestionReplyEntry } from "./UserMessageLayers";
 
 export type CompactionEdgePadKind = "none" | "action-bar" | "load-button" | "regular" | "error";
@@ -74,6 +76,12 @@ export interface MessageRowProps {
   readonly onCancelMessageEdit?: () => void;
   readonly onClearEditingError?: () => void;
   readonly onWarmMessageEdit?: (text: string) => void;
+  readonly onMessageEditDraftChange?: (draft: MessageEditDraftChangePayload) => void;
+  readonly createPromptEditor?: PromptEditorBridge["createPromptEditor"];
+  readonly slashItems?: readonly SlashAutocompleteItem[];
+  readonly workspaceFiles?: readonly WorkspaceFileCandidate[];
+  readonly loadingWorkspaceFiles?: boolean;
+  readonly onSearchWorkspaceFiles?: (query: string) => void;
   readonly onLaunchEditingOnboardingTerminal?: () => void | Promise<void>;
   readonly onCopyEditingOnboardingCommand?: (command: string) => boolean | Promise<boolean>;
   readonly onSwitchMessageEditVersion?: (item: TranscriptItem, versionIndex: number) => void;
@@ -421,6 +429,12 @@ export function buildMessageRowProps({
     onCancelMessageEdit: props.onCancelMessageEdit,
     onClearEditingError: props.onClearEditingError,
     onWarmMessageEdit: props.onWarmMessageEdit,
+    onMessageEditDraftChange: props.onMessageEditDraftChange,
+    createPromptEditor: props.createPromptEditor,
+    slashItems: props.slashItems,
+    workspaceFiles: props.workspaceFiles,
+    loadingWorkspaceFiles: props.loadingWorkspaceFiles,
+    onSearchWorkspaceFiles: props.onSearchWorkspaceFiles,
     onLaunchEditingOnboardingTerminal: props.onLaunchEditingOnboardingTerminal,
     onCopyEditingOnboardingCommand: props.onCopyEditingOnboardingCommand,
     onSwitchMessageEditVersion: props.onSwitchMessageEditVersion,

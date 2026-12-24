@@ -69,8 +69,10 @@ export interface ExtendedTranscriptItem extends TranscriptItem {
   readonly editedFilesLiveEnter?: boolean;
 }
 
+// 排除媒体、文件链接、菜单及行内消息编辑器（.message-editor / contenteditable / textarea），
+// 避免 <article onContextMenu> 劫持行内编辑框自带的剪切/复制/粘贴文本右键菜单。
 export const NON_MESSAGE_MENU_TARGET_SELECTOR =
-  'img, .message-image, .message-image-link, .mermaid-diagram-trigger, .message-video-preview, video, .local-file-reference, .local-file-link, [data-local-file-path], a.message-file-mention, [role="menu"]';
+  'img, .message-image, .message-image-link, .mermaid-diagram-trigger, .message-video-preview, video, .local-file-reference, .local-file-link, [data-local-file-path], a.message-file-mention, [role="menu"], .message-editor, [data-role="message-edit-inline"], [contenteditable="true"], textarea, input';
 
 export function resolveContextMenuAnchorPoint(
   clientX: number,

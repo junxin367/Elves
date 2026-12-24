@@ -114,11 +114,13 @@ import {
   type ComposerModelCapability,
   type ContextWindowUsageInput,
   type ConversationBackend,
+  type FileMentionChip,
   type InlineQuoteChip,
   type PendingReceiptItem,
   type PromptEditorHandle,
   type PromptSubmitPayload,
   type QueueDisplayItem,
+  type SkillChip,
   type TopQuoteCard,
   type WorkspaceFileCandidate,
   createConversationPaneIdentity,
@@ -126,6 +128,7 @@ import {
   formatReasoningEffortLabel,
   resolveComposerReasoningEffortOptions,
 } from "./conversation/index";
+import { isMentionOwnedByInlineFileMentions, isMentionOwnedByWorkspaceQuotes } from "./conversation/composerFileMentions";
 import {
   type ComposerSendTarget,
   areDraftContentsEqual,
@@ -688,6 +691,11 @@ export interface MainMessageEditValidationInput {
   readonly originalText: string;
   readonly quotes: readonly TopQuoteCard[];
   readonly inlineQuotes: readonly InlineQuoteChip[];
+  readonly skills?: readonly { readonly name: string; readonly path: string }[];
+  readonly draftText?: string;
+  readonly draftSkills?: readonly SkillChip[];
+  readonly draftFileMentions?: readonly FileMentionChip[];
+  readonly draftInlineQuotes?: readonly InlineQuoteChip[];
   readonly preservedAttachments?: {
     readonly content?: readonly unknown[];
     readonly fileAttachments?: readonly unknown[];
@@ -823,11 +831,20 @@ export function restoreRevertedMessageEditToDraft(params: {
   readonly originalText: string;
   readonly preservedQuotes: readonly TopQuoteCard[];
   readonly preservedInlineQuotes: readonly InlineQuoteChip[];
+  readonly draftText?: string;
+  readonly draftSkills?: readonly SkillChip[];
+  readonly draftFileMentions?: readonly FileMentionChip[];
+  readonly draftInlineQuotes?: readonly InlineQuoteChip[];
 }): ComposerDraftPayload | null {
   const cur = params.currentDraft;
   if (cur.attachments.length > 0) return null;
   // 按 6072e9be6 恢复（LP-0093 C2-0191 / LP-0630）：旧位置 assets/harness/features/messages/message-edit.js:1301-1351；
-  // 历史已回退但后续发送失败时单源委托 composerController.resolveRevertedEditComposerBackfill 安全回填正文与行内/顶部引用。
+  // 历史已回退但后续发送失败时单源委托 composerController.resolveRevertedEditComposerBackfill 安全回填正文与行内/顶部引用；
+  // 若来自 ProseMirror 富文本编辑且不含跨项目绝对路径文件芯片，额外无损恢复技能、工作区文件与行内短引用芯片。
+  const hasRichDraft =
+    typeof params.draftText === "string" &&
+    ((params.draftSkills?.length ?? 0) > 0 || (params.draftFileMentions?.length ?? 0) > 0 || (params.draftInlineQuotes?.length ?? 0) > 0);
+  const hasAbsoluteFileMention = Boolean(params.draftFileMentions?.some(m => m?.isAbsolute === true));
   const backfill = resolveRevertedEditComposerBackfill({
     editText: params.preservedText,
     originalText: params.originalText,
@@ -836,6 +853,16 @@ export function restoreRevertedMessageEditToDraft(params: {
     currentDraft: cur,
   });
   if (!backfill) return null;
+  if (hasRichDraft && !hasAbsoluteFileMention) {
+    return {
+      ...cur,
+      text: params.draftText!,
+      skills: [...(params.draftSkills ?? [])],
+      fileMentions: [...(params.draftFileMentions ?? [])],
+      inlineQuotes: [...(params.draftInlineQuotes ?? [])],
+      quotes: backfill.quotes as unknown as readonly TopQuoteCard[],
+    };
+  }
   return {
     ...cur,
     text: backfill.text,
@@ -856,6 +883,7 @@ export async function executeMainMessageEditSubmit(params: {
     readonly messageId: string;
     readonly prompt: string;
     readonly quotes?: readonly Record<string, unknown>[];
+    readonly skills?: readonly { readonly name: string; readonly path: string }[];
     readonly originalAttachments?: MessageEditOriginalAttachments | null;
     readonly historyHead?: string;
     readonly model?: string;
@@ -896,6 +924,7 @@ export async function executeMainMessageEditSubmit(params: {
       messageId: params.validationInput.messageId,
       prompt: checked.prompt,
       ...(checked.quotesPayload.length > 0 ? { quotes: checked.quotesPayload } : {}),
+      ...(Array.isArray(params.validationInput.skills) ? { skills: params.validationInput.skills } : {}),
       ...(params.historyHead ? { historyHead: params.historyHead } : {}),
       ...(checked.modelSettingsSupported && checked.model ? { model: checked.model } : {}),
       ...(checked.modelSettingsSupported && checked.reasoningEffort ? { reasoningEffort: checked.reasoningEffort } : {}),
@@ -928,6 +957,10 @@ export async function executeMainMessageEditSubmit(params: {
             originalText: params.validationInput.originalText,
             preservedQuotes: params.validationInput.quotes,
             preservedInlineQuotes: params.validationInput.inlineQuotes,
+            draftText: params.validationInput.draftText,
+            draftSkills: params.validationInput.draftSkills,
+            draftFileMentions: params.validationInput.draftFileMentions,
+            draftInlineQuotes: params.validationInput.draftInlineQuotes,
           });
           if (restored) {
             params.applyRestoredDraft(restored);
@@ -3101,7 +3134,14 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   const [inlineErrorRevision, setInlineErrorRevision] = useState(0);
   const inlineOpRef = useRef(inlineOp);
   inlineOpRef.current = inlineOp;
-  const editDraftRef = useRef<{ text: string; quotes: readonly TopQuoteCard[] }>({ text: "", quotes: [] });
+  const editDraftRef = useRef<{
+    text: string;
+    quotes: readonly TopQuoteCard[];
+    draftText?: string;
+    skills?: readonly SkillChip[];
+    fileMentions?: readonly FileMentionChip[];
+    draftInlineQuotes?: readonly InlineQuoteChip[];
+  }>({ text: "", quotes: [] });
   const [dockMode, setDockMode] = useState<ApprovalDockMode>("card");
   const [confirmState, setConfirmState] = useState<ConfirmActionState>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
@@ -5607,8 +5647,9 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       if (!cur.editId || cur.editThreadId !== threadId || cur.editBusy) return false;
       const activePending = workspaceStores.receipt.getState().getPendingForTarget(OWNER, buildReceiptTargetKey({ threadId }));
       if (activePending && activePending.action === "editMessage" && activePending.threadId === threadId) return false;
-      const latestText = editDraftRef.current.text;
-      const latestQuotes = editDraftRef.current.quotes;
+      const latestDraft = editDraftRef.current;
+      const latestText = latestDraft.text;
+      const latestQuotes = latestDraft.quotes;
       setInlineOp(prev => ({ ...IDLE_INLINE_EDIT_FIELDS, retryId: prev.retryId }));
       const saved = await composer.saveAbortedMessageEditRecovery({
         threadId,
@@ -5616,6 +5657,10 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         originalText: cur.editOriginalText,
         quotes: latestQuotes,
         originalQuotes: cur.editOriginalQuotes,
+        ...(typeof latestDraft.draftText === "string" ? { draftText: latestDraft.draftText } : {}),
+        ...(latestDraft.skills ? { skills: latestDraft.skills } : {}),
+        ...(latestDraft.fileMentions ? { fileMentions: latestDraft.fileMentions } : {}),
+        ...(latestDraft.draftInlineQuotes ? { inlineQuotes: latestDraft.draftInlineQuotes } : {}),
         reason,
       });
       if (reason) {
@@ -8719,17 +8764,35 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
               capabilities: authState.capabilities,
             });
           },
+          onMessageEditDraftChange: nextDraft => {
+            editDraftRef.current = {
+              text: nextDraft.text,
+              quotes: nextDraft.quotes,
+              ...(typeof nextDraft.draftText === "string" ? { draftText: nextDraft.draftText } : {}),
+              ...(nextDraft.skills ? { skills: nextDraft.skills } : {}),
+              ...(nextDraft.fileMentions ? { fileMentions: nextDraft.fileMentions } : {}),
+              ...(nextDraft.draftInlineQuotes ? { draftInlineQuotes: nextDraft.draftInlineQuotes } : {}),
+            };
+          },
           onLaunchEditingOnboardingTerminal: handleLaunchEditingOnboardingTerminal,
           onCopyEditingOnboardingCommand: handleCopyEditingOnboardingCommand,
           onCancelMessageEdit: () => {
             if (editingLocked) return;
             setInlineOp(prev => ({ ...IDLE_INLINE_EDIT_FIELDS, retryId: prev.retryId }));
           },
-          onSaveMessageEdit: async ({ item, text, quotes, inlineQuotes }) => {
+          onSaveMessageEdit: async ({ item, text, quotes, inlineQuotes, skills, fileMentions, draftText, draftSkills, draftInlineQuotes }) => {
             const targetThreadId = selectedThreadId;
             const startEpoch = selectionMetaRef.current.epoch;
             const startBindingEpoch = conversation.getPaneIdentity().bindingEpoch;
             const startScope = authState.authScope;
+            const editThreadCwd = readNonEmptyString(threadRec?.cwd) ?? "";
+            const originalTextForMentionFilter = inlineOpRef.current.editOriginalText || item.text || "";
+            const originalQuotedRefs = (item.quotes ?? []).map(q => ({ ...q, path: q.sourcePath }));
+            const isQuoteOrInlineFileMention = (part: Record<string, unknown>): boolean =>
+              part.type === "mention" &&
+              typeof part.path === "string" &&
+              ((originalQuotedRefs.length > 0 && isMentionOwnedByWorkspaceQuotes(part.path, originalQuotedRefs, editThreadCwd)) ||
+                isMentionOwnedByInlineFileMentions(part.path, originalTextForMentionFilter, editThreadCwd));
             const itemRec = item as unknown as {
               readonly content?: readonly unknown[];
               readonly media?: readonly unknown[];
@@ -8738,16 +8801,30 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
               readonly remoteVideos?: readonly unknown[];
             };
             const preservedContent = Array.isArray(itemRec.content)
-              ? itemRec.content.filter(part => part && typeof part === "object" && (part as Record<string, unknown>).type !== "text")
+              ? itemRec.content.filter(part => {
+                  if (!part || typeof part !== "object") return false;
+                  const rec = part as Record<string, unknown>;
+                  if (rec.type === "text") return false;
+                  if (Array.isArray(skills) && rec.type === "skill") return false;
+                  if (isQuoteOrInlineFileMention(rec)) return false;
+                  return true;
+                })
+              : [];
+            const preservedFileAttachments = Array.isArray(itemRec.fileAttachments)
+              ? itemRec.fileAttachments.filter(file => {
+                  if (!file || typeof file !== "object") return true;
+                  const rec = file as Record<string, unknown>;
+                  return !isQuoteOrInlineFileMention({ type: "mention", path: rec.path });
+                })
               : [];
             const originalAttachments: MessageEditOriginalAttachments | null =
               preservedContent.length > 0 ||
-              (itemRec.fileAttachments?.length ?? 0) > 0 ||
+              preservedFileAttachments.length > 0 ||
               ((itemRec.remoteImages ?? itemRec.media)?.length ?? 0) > 0 ||
               (itemRec.remoteVideos?.length ?? 0) > 0
                 ? {
                     ...(preservedContent.length > 0 ? { content: preservedContent } : {}),
-                    ...(itemRec.fileAttachments?.length ? { fileAttachments: itemRec.fileAttachments } : {}),
+                    ...(preservedFileAttachments.length > 0 ? { fileAttachments: preservedFileAttachments } : {}),
                     ...((itemRec.remoteImages ?? itemRec.media)?.length ? { remoteImages: itemRec.remoteImages ?? itemRec.media } : {}),
                     ...(itemRec.remoteVideos?.length ? { remoteVideos: itemRec.remoteVideos } : {}),
                   }
@@ -8763,8 +8840,14 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
                 originalText: inlineOpRef.current.editOriginalText,
                 quotes,
                 inlineQuotes,
+                ...(Array.isArray(skills) ? { skills } : {}),
+                ...(typeof draftText === "string" ? { draftText } : {}),
+                ...(draftSkills ? { draftSkills } : {}),
+                ...(fileMentions ? { draftFileMentions: fileMentions } : {}),
+                ...(draftInlineQuotes ? { draftInlineQuotes } : {}),
                 preservedAttachments: {
-                  fileAttachments: itemRec.fileAttachments,
+                  content: preservedContent,
+                  fileAttachments: preservedFileAttachments,
                   remoteImages: itemRec.remoteImages ?? itemRec.media,
                   remoteVideos: itemRec.remoteVideos,
                 },

@@ -790,6 +790,132 @@ async fn harness_history_edit_reverts_paginated_suffix_and_preserves_original_in
 }
 
 #[tokio::test]
+async fn harness_history_edit_updates_codex_skills_when_explicitly_provided() {
+    let (directory, authorization, id) = harness_history_fixture("completed", false, false).await;
+    let controller = &authorization.controller;
+    controller
+        .engines
+        .codex()
+        .seed_test_history(json!({
+            "threadId": id,
+            "turns": [{
+                "id": "round-0",
+                "status": "completed",
+                "startedAt": 1000,
+                "items": [{
+                    "id": "user-0",
+                    "type": "userMessage",
+                    "content": [
+                        {"type": "text", "text": "用 $review 检查"},
+                        {"type": "image", "url": "data:image/png;base64,fixture"},
+                        {"type": "skill", "name": "review", "path": "C:/fixture/review/SKILL.md"}
+                    ]
+                }]
+            }]
+        }))
+        .await
+        .unwrap();
+
+    // 1) 显式传入替换后的 skills：替换原 skill 项并保留原图片输入
+    let detail = read_thread_ok(&authorization, &id).await;
+    let replace_res = call_ok(
+        &authorization,
+        "editMessage",
+        json!({
+            "threadId": id,
+            "turnId": "round-0",
+            "messageId": "user-0",
+            "historyHead": detail["thread"]["editHistoryHead"],
+            "clientUserMessageId": "edit-replace-skill",
+            "prompt": "改用 $deploy 发布",
+            "skills": [{"name": "deploy", "path": "C:/fixture/deploy/SKILL.md"}]
+        }),
+    )
+    .await;
+    assert_eq!(replace_res["deliveryState"], "accepted");
+    let requests = harness_engine_requests(directory.path());
+    let start_replace = requests
+        .iter()
+        .rfind(|frame| frame["method"] == "turn/start")
+        .unwrap();
+    let replace_input = start_replace["params"]["input"].as_array().unwrap();
+    assert_eq!(replace_input[0]["text"], "改用 $deploy 发布");
+    assert!(
+        replace_input
+            .iter()
+            .any(|part| part["type"] == "image" && part["url"] == "data:image/png;base64,fixture"),
+        "替换 skill 时必须保留原图片输入"
+    );
+    let replace_skills: Vec<_> = replace_input
+        .iter()
+        .filter(|part| part["type"] == "skill")
+        .collect();
+    assert_eq!(
+        replace_skills,
+        vec![&json!({"type": "skill", "name": "deploy", "path": "C:/fixture/deploy/SKILL.md"})],
+        "显式提交 skills 须精准替换原轮次的 skill 项"
+    );
+
+    // 2) 显式传入空数组 skills: []（编辑时删除了全部 Skill 标签）：清除旧 skill，不留幽灵技能
+    controller
+        .engines
+        .codex()
+        .seed_test_history(json!({
+            "threadId": id,
+            "turns": [{
+                "id": "round-1",
+                "status": "completed",
+                "startedAt": 2000,
+                "items": [{
+                    "id": "user-1",
+                    "type": "userMessage",
+                    "content": [
+                        {"type": "text", "text": "用 $deploy 发布"},
+                        {"type": "image", "url": "data:image/png;base64,fixture"},
+                        {"type": "skill", "name": "deploy", "path": "C:/fixture/deploy/SKILL.md"}
+                    ]
+                }]
+            }]
+        }))
+        .await
+        .unwrap();
+    let detail_after = read_thread_ok(&authorization, &id).await;
+    let clear_res = call_ok(
+        &authorization,
+        "editMessage",
+        json!({
+            "threadId": id,
+            "turnId": "round-1",
+            "messageId": "user-1",
+            "historyHead": detail_after["thread"]["editHistoryHead"],
+            "clientUserMessageId": "edit-clear-skill",
+            "prompt": "仅保留纯文本",
+            "skills": []
+        }),
+    )
+    .await;
+    assert_eq!(clear_res["deliveryState"], "accepted");
+    let requests_after = harness_engine_requests(directory.path());
+    let start_clear = requests_after
+        .iter()
+        .rfind(|frame| frame["method"] == "turn/start")
+        .unwrap();
+    let clear_input = start_clear["params"]["input"].as_array().unwrap();
+    assert_eq!(clear_input[0]["text"], "仅保留纯文本");
+    assert!(
+        clear_input
+            .iter()
+            .any(|part| part["type"] == "image" && part["url"] == "data:image/png;base64,fixture"),
+        "清空 skill 后仍须保留原图片输入"
+    );
+    assert!(
+        !clear_input.iter().any(|part| part["type"] == "skill"),
+        "传入空 skills 数组时不得残留旧 skill 项"
+    );
+    controller.engines.codex().release().await;
+}
+
+#[tokio::test]
 async fn harness_history_edit_rejects_stale_foreign_and_running_targets_before_revert() {
     let (directory, authorization, id) = harness_history_fixture("completed", false, false).await;
     let controller = &authorization.controller;

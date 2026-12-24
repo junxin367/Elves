@@ -4,8 +4,8 @@
 // 3. OPT-012 左侧用户消息导览刻度栏阈值与 64 项密度分组直接委托 src/protocol/conversation/user-message-nav.ts 与 windowed-transcript.ts；
 // 4. 上下文压缩横幅状态直接委托 src/protocol/conversation/compaction.ts。
 
-import { normalizeQuoteNewlines } from "../../../../../assets/harness/features/quotes/model.js";
 import { pendingFeedbackReady as protocolPendingFeedbackReady } from "../../protocol/composer/send-state";
+import { stripTrailingInputFilesBlock } from "./messageEditDraftModel";
 import { compactionInProgress } from "../../protocol/conversation/compaction";
 import {
   USER_MSG_NAV_BOOKMARK_STORAGE_KEY as PROTOCOL_USER_MSG_NAV_BOOKMARK_STORAGE_KEY,
@@ -133,26 +133,6 @@ export function buildWithdrawnQueuedDraft(target: QueuedMessageItem, allItems: r
 }
 
 /* ---------- 2. 行内消息编辑的初始正文与引用 ---------- */
-
-const PATH_BLOCK_PREFIX = "\n\n附加的本地文件和文件夹：\n";
-
-function stripTrailingInputFilesBlock(raw: string): string {
-  const text = normalizeQuoteNewlines(raw).replace(/\n$/, "");
-  const index = text.lastIndexOf(PATH_BLOCK_PREFIX);
-  if (index < 0) return text;
-  const tail = text.slice(index + PATH_BLOCK_PREFIX.length);
-  const lines = tail.split("\n");
-  if (lines.length === 0 || lines.length > 16) return text;
-  for (const line of lines) {
-    try {
-      const parsed = JSON.parse(line);
-      if (typeof parsed !== "string" || !parsed) return text;
-    } catch {
-      return text;
-    }
-  }
-  return text.slice(0, index);
-}
 
 export interface ExtractedMessageEditDraft {
   readonly promptText: string;

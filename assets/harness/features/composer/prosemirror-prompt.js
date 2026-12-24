@@ -47,7 +47,7 @@ import {
   computeFileMentionDisplayMap,
   fileMentionDisplayKey,
   formatFileMentionToken,
-  normalizeFileMentionPath,
+  parseEditableFileMentionPath,
   parseFileMentionPath,
 } from "./file-mentions.js";
 import {
@@ -139,7 +139,7 @@ export function pmSkillNodeKey(skill) {
 }
 
 export function pmFileMentionNodeKey(fileMention) {
-  const path = normalizeFileMentionPath(fileMention?.path || "");
+  const path = parseEditableFileMentionPath(fileMention?.path || "", { allowAbsolute: true }).path;
   if (!path) return "";
   const projectId = typeof fileMention?.projectId === "string" ? fileMention.projectId.trim() : "";
   return projectId ? `file:${encodeURIComponent(projectId)}:${encodeURIComponent(path)}` : `file:${encodeURIComponent(path)}`;
@@ -228,7 +228,7 @@ function createFileMentionIconElement(isDir) {
 // 使用 14×14 线性文件/目录图标 + 青绿无底框样式（与已发送气泡 .message-file-mention 100% 同款），
 // 重名时由重名消歧插件在 .inline-file-name 内前置弱化父目录 .inline-file-dir-prefix。
 export function createFileMentionChipElement(fileMention, displayInfo = null) {
-  const parsed = parseFileMentionPath(fileMention?.path || "");
+  const parsed = parseEditableFileMentionPath(fileMention?.path || "", { allowAbsolute: true });
   const path = parsed.path;
   const isDir = fileMention?.isDir === true || parsed.isDirHint;
   const unresolved = fileMention?.unresolved === true;
@@ -245,6 +245,7 @@ export function createFileMentionChipElement(fileMention, displayInfo = null) {
     node.dataset.fileKey = pmFileMentionNodeKey({ path, projectId });
   }
   node.dataset.fileMentionDir = isDir ? "true" : "false";
+  if (parsed.isAbsolute || fileMention?.isAbsolute === true) node.dataset.fileMentionAbsolute = "true";
   if (projectId) node.dataset.fileMentionProjectId = projectId;
   if (unresolved) node.dataset.fileMentionUnresolved = "true";
   node.setAttribute("aria-label", `${isDir ? "目录" : "文件"}：${displayPath}`);
@@ -412,17 +413,18 @@ export const promptSchema = new Schema({
       attrs: {
         path: { default: "" },
         isDir: { default: false },
+        isAbsolute: { default: false },
         unresolved: { default: false },
         projectId: { default: "" },
       },
       leafText(node) {
-        return formatFileMentionToken(node.attrs.path, node.attrs.isDir === true);
+        return formatFileMentionToken(node.attrs.path, node.attrs.isDir === true, { allowAbsolute: true });
       },
       parseDOM: [
         {
           tag: 'span[data-elves-file-mention="1"][data-file-mention-path]',
           getAttrs(dom) {
-            const parsed = parseFileMentionPath(dom.getAttribute?.("data-file-mention-path") || "");
+            const parsed = parseEditableFileMentionPath(dom.getAttribute?.("data-file-mention-path") || "", { allowAbsolute: true });
             if (!parsed.path) return false;
             const dirAttr = dom.getAttribute?.("data-file-mention-dir");
             const isDir = dirAttr === "true" || dirAttr === "1" || parsed.isDirHint;
@@ -430,16 +432,17 @@ export const promptSchema = new Schema({
             const projectId = String(dom.getAttribute?.("data-file-mention-project-id") || "")
               .trim()
               .slice(0, 160);
-            return { path: parsed.path, isDir, unresolved, projectId };
+            return { path: parsed.path, isDir, isAbsolute: parsed.isAbsolute, unresolved, projectId };
           },
         },
       ],
       toDOM(node) {
-        const path = normalizeFileMentionPath(node.attrs.path || "");
-        const isDir = node.attrs.isDir === true;
+        const parsed = parseEditableFileMentionPath(node.attrs.path || "", { allowAbsolute: true });
+        const path = parsed.path;
+        const isDir = node.attrs.isDir === true || parsed.isDirHint;
         const unresolved = node.attrs.unresolved === true;
         const projectId = typeof node.attrs.projectId === "string" ? node.attrs.projectId.trim().slice(0, 160) : "";
-        const token = formatFileMentionToken(path, isDir);
+        const token = formatFileMentionToken(path, isDir, { allowAbsolute: true });
         const base = path ? `${path.split("/").at(-1) || path}${isDir ? "/" : ""}` : "";
         return [
           "span",
@@ -448,6 +451,7 @@ export const promptSchema = new Schema({
             "data-elves-file-mention": "1",
             "data-file-mention-path": path,
             "data-file-mention-dir": isDir ? "true" : "false",
+            ...(parsed.isAbsolute ? { "data-file-mention-absolute": "true" } : {}),
             ...(projectId ? { "data-file-mention-project-id": projectId } : {}),
             ...(unresolved ? { "data-file-mention-unresolved": "true" } : {}),
             "data-file-mention-token": token,
@@ -646,7 +650,7 @@ export function docToPlainText(doc) {
   return lines.join("\n");
 }
 
-export function extractStateFromDoc(doc) {
+export function extractStateFromDoc(doc, { allowAbsoluteFileMentions = false } = {}) {
   const skills = [];
   const fileMentions = [];
   const inlineQuotes = [];
@@ -676,15 +680,18 @@ export function extractStateFromDoc(doc) {
           _order: inlineOrder++,
         });
       } else if (child.type.name === "fileMention") {
-        const path = normalizeFileMentionPath(child.attrs.path || "");
-        if (path) {
-          const isDir = child.attrs.isDir === true;
-          const name = path.split("/").at(-1) || path;
+        const parsed = parseEditableFileMentionPath(child.attrs.path || "", {
+          allowAbsolute: allowAbsoluteFileMentions || child.attrs.isAbsolute === true,
+        });
+        if (parsed.path) {
+          const isDir = child.attrs.isDir === true || parsed.isDirHint;
+          const name = parsed.path.split("/").at(-1) || parsed.path;
           const projectId = typeof child.attrs.projectId === "string" ? child.attrs.projectId.trim().slice(0, 160) : "";
           fileMentions.push({
-            path,
+            path: parsed.path,
             name,
             isDir,
+            ...(parsed.isAbsolute ? { isAbsolute: true } : {}),
             unresolved: child.attrs.unresolved === true,
             ...(projectId ? { projectId } : {}),
             _offset: offset,
@@ -855,7 +862,17 @@ export function plainOffsetToPmPos(doc, targetOffset, afterTokens = true) {
   return Math.max(1, doc.content.size - 1);
 }
 
-export function buildDocFromParts(text = "", skills = [], goalMode = false, scheduledAt = null, fileMentions = [], inlineQuotes = [], compactMode = false) {
+export function buildDocFromParts(
+  text = "",
+  skills = [],
+  goalMode = false,
+  scheduledAt = null,
+  fileMentions = [],
+  inlineQuotes = [],
+  compactMode = false,
+  options = {},
+) {
+  const allowAbsoluteFileMentions = options?.allowAbsoluteFileMentions === true;
   const source = String(text ?? "").replace(/\r\n?/g, "\n");
   const seenSkillIds = new Set();
   const inlineAtoms = [];
@@ -877,7 +894,7 @@ export function buildDocFromParts(text = "", skills = [], goalMode = false, sche
   }
   let fileCount = 0;
   for (const item of Array.isArray(fileMentions) ? fileMentions : []) {
-    const parsed = parseFileMentionPath(item?.path || "");
+    const parsed = parseEditableFileMentionPath(item?.path || "", { allowAbsolute: allowAbsoluteFileMentions });
     if (!parsed.path) continue;
     if (fileCount >= MAX_FILE_MENTIONS) break;
     inlineAtoms.push(
@@ -887,6 +904,7 @@ export function buildDocFromParts(text = "", skills = [], goalMode = false, sche
         {
           path: parsed.path,
           isDir: item?.isDir === true || item?.isDirHint === true || parsed.isDirHint,
+          isAbsolute: parsed.isAbsolute,
           unresolved: item?.unresolved === true,
           projectId: typeof item?.projectId === "string" ? item.projectId.trim().slice(0, 160) : "",
         },
@@ -944,6 +962,7 @@ export function buildDocFromParts(text = "", skills = [], goalMode = false, sche
           promptSchema.nodes.fileMention.create({
             path: entry.item.path,
             isDir: entry.item.isDir,
+            isAbsolute: entry.item.isAbsolute === true,
             unresolved: entry.item.unresolved,
             projectId: typeof entry.item.projectId === "string" ? entry.item.projectId.trim().slice(0, 160) : "",
           }),
@@ -1178,6 +1197,7 @@ export function degradedSkillText(attrs) {
 function createInvariantsPlugin(options = {}) {
   const allowSkills = typeof options?.allowSkills === "function" ? options.allowSkills : () => true;
   const allowedSkillBackend = typeof options?.allowedSkillBackend === "function" ? options.allowedSkillBackend : () => "";
+  const allowAbsoluteFileMentions = typeof options?.allowAbsoluteFileMentions === "function" ? options.allowAbsoluteFileMentions : () => false;
   return new Plugin({
     key: invariantsPluginKey,
     appendTransaction(transactions, _oldState, newState) {
@@ -1185,6 +1205,7 @@ function createInvariantsPlugin(options = {}) {
       const doc = newState.doc;
       const skillsAllowed = allowSkills() !== false;
       const backend = allowedSkillBackend() || "";
+      const allowAbsoluteFiles = allowAbsoluteFileMentions() === true;
       let needsFix = false;
       const seenSkills = new Set();
       let skillCount = 0;
@@ -1212,8 +1233,8 @@ function createInvariantsPlugin(options = {}) {
           seenSkills.add(id);
           skillCount++;
         } else if (node.type.name === "fileMention") {
-          const normalizedPath = normalizeFileMentionPath(node.attrs?.path || "");
-          if (!normalizedPath || fileCount >= MAX_FILE_MENTIONS) {
+          const parsedPath = parseEditableFileMentionPath(node.attrs?.path || "", { allowAbsolute: allowAbsoluteFiles });
+          if (!parsedPath.path || fileCount >= MAX_FILE_MENTIONS) {
             needsFix = true;
             return;
           }
@@ -1269,8 +1290,8 @@ function createInvariantsPlugin(options = {}) {
             keptCount++;
           }
         } else if (node.type.name === "fileMention") {
-          const normalizedPath = normalizeFileMentionPath(node.attrs?.path || "");
-          if (!normalizedPath) {
+          const parsedPath = parseEditableFileMentionPath(node.attrs?.path || "", { allowAbsolute: allowAbsoluteFiles });
+          if (!parsedPath.path) {
             edits.push({ from: pos, to: pos + node.nodeSize, text: "" });
             return;
           }
@@ -1278,7 +1299,7 @@ function createInvariantsPlugin(options = {}) {
             edits.push({
               from: pos,
               to: pos + node.nodeSize,
-              text: formatFileMentionToken(normalizedPath, node.attrs?.isDir === true),
+              text: formatFileMentionToken(parsedPath.path, node.attrs?.isDir === true, { allowAbsolute: allowAbsoluteFiles }),
             });
           } else {
             keptFiles++;
@@ -1367,17 +1388,20 @@ function sanitizePastedFragment(fragment, skillsAllowed, backend = "", opts = {}
       return;
     }
     if (node.type.name === "fileMention") {
-      const parsed = parseFileMentionPath(node.attrs?.path || "");
+      const allowAbsoluteFiles = opts.allowAbsoluteFileMentions === true;
+      const parsed = parseEditableFileMentionPath(node.attrs?.path || "", { allowAbsolute: allowAbsoluteFiles });
       if (!parsed.path) {
         changed = true;
         return;
       }
       const nextIsDir = node.attrs?.isDir === true || parsed.isDirHint;
+      const nextIsAbsolute = parsed.isAbsolute;
       const nextUnresolved = node.attrs?.unresolved === true;
       const nextProjectId = typeof node.attrs?.projectId === "string" ? node.attrs.projectId.trim().slice(0, 160) : "";
       if (
         parsed.path !== node.attrs?.path ||
         nextIsDir !== (node.attrs?.isDir === true) ||
+        nextIsAbsolute !== (node.attrs?.isAbsolute === true) ||
         nextUnresolved !== (node.attrs?.unresolved === true) ||
         nextProjectId !== (node.attrs?.projectId || "")
       ) {
@@ -1386,6 +1410,7 @@ function sanitizePastedFragment(fragment, skillsAllowed, backend = "", opts = {}
           promptSchema.nodes.fileMention.create({
             path: parsed.path,
             isDir: nextIsDir,
+            isAbsolute: nextIsAbsolute,
             unresolved: nextUnresolved,
             projectId: nextProjectId,
           }),
@@ -1589,6 +1614,7 @@ function buildPlugins(hooks) {
     createInvariantsPlugin({
       allowSkills: () => hooks.allowSkills(),
       allowedSkillBackend: () => hooks.allowedSkillBackend(),
+      allowAbsoluteFileMentions: () => Boolean(hooks.allowAbsoluteFileMentions?.()),
     }),
     createDecorationPlugin(
       () => hooks.getPlaceholder(),
@@ -1745,6 +1771,8 @@ export function mountProseMirrorPrompt(prompt, hooks = {}) {
     allowedSkillBackend: () => (typeof hooks.allowedSkillBackend === "function" ? String(hooks.allowedSkillBackend() || "") : ""),
     allowGoal: () => (typeof hooks.allowGoal === "function" ? hooks.allowGoal() !== false : true),
     allowScheduled: () => (typeof hooks.allowScheduled === "function" ? hooks.allowScheduled() !== false : true),
+    allowCompact: () => (typeof hooks.allowCompact === "function" ? hooks.allowCompact() !== false : true),
+    allowAbsoluteFileMentions: () => (typeof hooks.allowAbsoluteFileMentions === "function" ? hooks.allowAbsoluteFileMentions() === true : false),
     resolveProjectName: pid => (typeof hooks.resolveProjectName === "function" ? String(hooks.resolveProjectName(pid) || "") : ""),
     getCurrentProjectId: () => (typeof hooks.getCurrentProjectId === "function" ? String(hooks.getCurrentProjectId() || "") : ""),
     onDocChanged: info => hooks.onDocChanged?.(info),
@@ -1813,6 +1841,8 @@ export function mountProseMirrorPrompt(prompt, hooks = {}) {
         sanitizePastedSlice(slice, resolvedHooks.allowSkills(), resolvedHooks.allowedSkillBackend(), {
           allowGoal: resolvedHooks.allowGoal(),
           allowScheduled: resolvedHooks.allowScheduled(),
+          allowCompact: resolvedHooks.allowCompact(),
+          allowAbsoluteFileMentions: resolvedHooks.allowAbsoluteFileMentions(),
           hasExistingScheduled: view.state.doc.child(0)?.firstChild?.type.name === "scheduledBadge",
         }),
       handleDrop(activeView, event, _slice, moved) {
@@ -1940,7 +1970,7 @@ export function mountProseMirrorPrompt(prompt, hooks = {}) {
             resolvedHooks.onDocChanged({
               doc: nextState.doc,
               state: nextState,
-              extracted: extractStateFromDoc(nextState.doc),
+              extracted: extractStateFromDoc(nextState.doc, { allowAbsoluteFileMentions: resolvedHooks.allowAbsoluteFileMentions() }),
               isHistoryStep,
               inputType,
               composing: Boolean(view.composing || manualComposing),
@@ -1985,6 +2015,7 @@ export function mountProseMirrorPrompt(prompt, hooks = {}) {
     syncEditable: syncEditableState,
     areSkillsAllowed: () => resolvedHooks.allowSkills(),
     getAllowedSkillBackend: () => resolvedHooks.allowedSkillBackend(),
+    allowsAbsoluteFileMentions: () => resolvedHooks.allowAbsoluteFileMentions(),
     isComposing: () => Boolean(view.composing || manualComposing),
     setComposing(flag) {
       manualComposing = Boolean(flag);
@@ -2007,7 +2038,7 @@ export function mountProseMirrorPrompt(prompt, hooks = {}) {
         resolvedHooks.onDocChanged({
           doc: next.doc,
           state: next,
-          extracted: extractStateFromDoc(next.doc),
+          extracted: extractStateFromDoc(next.doc, { allowAbsoluteFileMentions: resolvedHooks.allowAbsoluteFileMentions() }),
           isHistoryStep: false,
           inputType: "replace",
           composing: false,
@@ -2553,13 +2584,14 @@ export function pastePmInlineMentions(
       continue;
     }
     if (entry.kind === "fileMention") {
-      const parsedPath = parseFileMentionPath(entry.item?.path || "");
+      const allowAbsoluteFiles = Boolean(ctrl.allowsAbsoluteFileMentions?.());
+      const parsedPath = parseEditableFileMentionPath(entry.item?.path || "", { allowAbsolute: allowAbsoluteFiles });
       const path = parsedPath.path;
       const isDir = entry.item?.isDir === true || entry.item?.isDirHint === true || parsedPath.isDirHint;
       if (!path) continue;
       if (remainingFileCount + insertedFileCount >= MAX_FILE_MENTIONS) {
         fileOverflowed = true;
-        const token = formatFileMentionToken(path, isDir);
+        const token = formatFileMentionToken(path, isDir, { allowAbsolute: allowAbsoluteFiles });
         if (token) {
           hasDegradedText = true;
           parts.push({ type: "text", text: token });
@@ -2573,6 +2605,7 @@ export function pastePmInlineMentions(
         fileMention: {
           path,
           isDir,
+          isAbsolute: parsedPath.isAbsolute,
           unresolved: entry.item?.unresolved === true,
           ...(projectId ? { projectId } : {}),
         },

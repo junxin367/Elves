@@ -305,6 +305,7 @@ export interface ComposerAttachmentRef {
 export interface FileMentionChip {
   readonly path: string;
   readonly isDir?: boolean;
+  readonly isAbsolute?: boolean;
   readonly projectId?: string;
   readonly projectName?: string;
   readonly unresolved?: boolean;

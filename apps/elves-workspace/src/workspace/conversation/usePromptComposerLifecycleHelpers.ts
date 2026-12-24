@@ -122,11 +122,22 @@ export function computeQuotePreviewPosition(
   triggerRect: Pick<ClippedRectLike, "left" | "top" | "bottom">,
   viewport: { readonly width: number; readonly height: number },
   popoverWidth = 320,
-): { readonly left: number; readonly top: number } {
+): { readonly left: number; readonly top: number; readonly placement: "top" | "bottom" } {
   const vw = viewport.width || 1200;
+  const vh = viewport.height || 800;
   const left = Math.max(8, Math.min(vw - popoverWidth - 8, triggerRect.left));
+  // 遵循 DESIGN.md 第 58 条：触发芯片靠近视口顶部且下方空间更充裕时自动翻转至下方，防止被顶栏或视口上缘裁切。
+  const spaceAbove = triggerRect.top;
+  const spaceBelow = vh - triggerRect.bottom;
+  if (spaceAbove < 200 && spaceBelow > spaceAbove) {
+    return {
+      left: Math.round(left),
+      top: Math.round(Math.min(vh - 8, triggerRect.bottom + 8)),
+      placement: "bottom",
+    };
+  }
   const top = Math.max(8, triggerRect.top - 8);
-  return { left: Math.round(left), top: Math.round(top) };
+  return { left: Math.round(left), top: Math.round(top), placement: "top" };
 }
 
 export function collectClipAncestorRects(trigger: HTMLElement): Pick<ClippedRectLike, "left" | "top" | "right" | "bottom">[] {
@@ -169,6 +180,7 @@ export interface CreatePromptContextMenuPasteHandlerParams {
   readonly getVersion: () => number;
   readonly getBackend: () => ConversationBackend;
   readonly getEditingQueued?: () => unknown;
+  readonly allowAbsoluteFileMentions?: boolean;
   readonly readClipboardPayload: () => Promise<ContextMenuPasteResult | null | undefined>;
   readonly onFocusEditor?: () => void;
   readonly onApplyPastedInlineMentions?: (parsed: unknown) => { readonly handled?: boolean } | null | undefined;
@@ -216,7 +228,12 @@ export function createPromptContextMenuPasteHandler(params: CreatePromptContextM
       return { handled: true };
     }
     params.onFocusEditor?.();
-    const parsedInline = rawHtml ? parsePastedInlineMentionsFromHtml(rawHtml, pasteBackend) : null;
+    const parsedInline = rawHtml
+      ? parsePastedInlineMentionsFromHtml(rawHtml, {
+          backend: pasteBackend,
+          ...(params.allowAbsoluteFileMentions === true ? { allowAbsoluteFileMentions: true } : {}),
+        })
+      : null;
     if (parsedInline && params.onApplyPastedInlineMentions?.(parsedInline)?.handled) {
       return { handled: true };
     }
@@ -237,6 +254,7 @@ export interface InlineQuotePreviewState {
   readonly quote: InlineQuoteChip;
   readonly left: number;
   readonly top: number;
+  readonly placement?: "top" | "bottom";
   readonly chipEl: HTMLElement;
 }
 

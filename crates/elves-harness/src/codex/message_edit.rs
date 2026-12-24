@@ -278,6 +278,18 @@ impl CodexHarness {
                 json!({"type":"text","text":payload["prompt"],"text_elements":[]}),
             );
         }
+        // 用户要求（2026-12-24）：已发送消息行内编辑显式提交 `skills` 数组时，按最新列表同步替换原生 `type == "skill"` 输入项，
+        // 使编辑框内删除或新增的 Codex Skill 标签在回退重发后生效；未传 `skills` 字段的旧请求保持原样保留。
+        if let Some(skills) = payload.get("skills").and_then(Value::as_array) {
+            input.retain(|item| item["type"] != "skill");
+            for skill in skills {
+                input.push(json!({
+                    "type": "skill",
+                    "name": required(skill, "name")?,
+                    "path": required(skill, "path")?,
+                }));
+            }
+        }
         // OPT-011 + 方案 A：历史原地编辑时，先按 `_previousQuoteWorkspacePaths` 与原正文行内 `@path` 解析出的工作区候选路径
         // （含词法 `ws_root.join(&rel)`、`canon_root.join(&rel)`、工作区内 `canonicalize` 及 `cwd.join(&rel)`）
         // 精准移除旧工作区 mention（绝不误删位于应用暂存目录的用户上传附件），再追加本次编辑保留的 `_workspaceMentions`。

@@ -36,7 +36,19 @@ export { ConversationPane, type ConversationPaneProps, type MessageQuoteSelectio
 export { ElicitationFormCard, type ElicitationFormCardProps } from "./ElicitationFormCard";
 export { MediaLightbox, MessageMediaStrip, VideoLightbox, type MediaLightboxProps, type MessageMediaStripProps } from "./MediaLightbox";
 export type { ComposerMetricsSnapshot, ContextWindowUsageInput } from "./ComposerFooterBar";
-export { MessageEditInline, type MessageEditInlineProps, type MessageEditSavePayload } from "./MessageEditInline";
+export {
+  MessageEditInline,
+  type MessageEditDraftChangePayload,
+  type MessageEditInlineProps,
+  type MessageEditSavePayload,
+} from "./MessageEditInline";
+export {
+  extractEditableMessageDraft,
+  serializeEditableMessageDraft,
+  type EditableMessageDraft,
+  type ExtractEditableMessageDraftOptions,
+  type SerializedEditableMessageDraft,
+} from "./messageEditDraftModel";
 export {
   CompactionDivider,
   CompactionStatusBanner,

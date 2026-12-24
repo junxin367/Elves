@@ -891,6 +891,12 @@
   min-height: 1.7em;
 }
 
+/* 用户要求（2026-12-24）：已发送消息行内编辑器接入 ProseMirror 原位渲染引用/文件/Skill 标签，
+ * 段落行高与基线 conversation.css:1020 的 1.625 保持一致，避免与原 textarea 产生高度差异。 */
+.prompt-editor.message-editor-input.ProseMirror > p {
+  min-height: 1.625em;
+}
+
 .prompt-editor.ProseMirror.is-empty::before {
   content: attr(data-placeholder);
   position: absolute;

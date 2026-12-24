@@ -16,7 +16,7 @@ import { resolveTomorrowLocalTimeMs } from "../../../../../assets/harness/format
 import { canScheduleMessage, canStartGoal, canSteerRunningTurn, evaluateComposerGuards } from "../../../../../assets/harness/core/action-guards.js";
 import { MODEL_MENU_MAX_WIDTH, MODEL_MENU_MIN_WIDTH } from "../ui/host-hooks";
 import { menuHorizontalLeft } from "../ui/position";
-import { parseFileMentionPath } from "../../../../../assets/harness/features/composer/file-mentions.js";
+import { parseEditableFileMentionPath } from "../../../../../assets/harness/features/composer/file-mentions.js";
 import { isInlineQuoteCandidate, normalizeQuoteInput } from "../../../../../assets/harness/features/quotes/model.js";
 
 export { canonicalSkillPathKey, isOpenableSkillPath, normalizeSkillFilePath };
@@ -971,6 +971,7 @@ function parsePastedInlineMentionsCore(
     includeInlineQuotes = false,
     includeLeadBadges = false,
     includeOrder = true,
+    allowAbsoluteFileMentions = false,
   }: any = {},
 ): any {
   if (typeof html !== "string" || typeof DOMParser !== "function") return null;
@@ -1102,7 +1103,7 @@ function parsePastedInlineMentionsCore(
       );
       const rawPathAttr: any = node.getAttribute?.("data-file-mention-path") || "";
       if (hasElvesFileMarker && rawPathAttr) {
-        const parsed: any = parseFileMentionPath(rawPathAttr);
+        const parsed: any = parseEditableFileMentionPath(rawPathAttr, { allowAbsolute: allowAbsoluteFileMentions === true });
         const visibleText: any = sanitizeDisplayName(node.querySelector?.(".inline-file-name")?.textContent || node.textContent || "");
         if (!visibleText) return;
         if (parsed.path) {
@@ -1120,6 +1121,7 @@ function parsePastedInlineMentionsCore(
               path: parsed.path,
               name: parsed.path.split("/").at(-1) || parsed.path,
               isDir,
+              ...(parsed.isAbsolute ? { isAbsolute: true } : {}),
               unresolved,
               ...(projectId ? { projectId } : {}),
               _offset: text.length,
@@ -1262,6 +1264,7 @@ export function parsePastedFileMentionsFromHtml(html?: any): any {
  */
 export function parsePastedInlineMentionsFromHtml(html?: any, optionsOrBackend: any = "codex"): any {
   const backend: any = typeof optionsOrBackend === "string" ? optionsOrBackend : optionsOrBackend?.backend || "codex";
+  const allowAbsoluteFileMentions = typeof optionsOrBackend === "object" && optionsOrBackend?.allowAbsoluteFileMentions === true;
   const parsed: any = parsePastedInlineMentionsCore(html, {
     backend,
     includeSkills: true,
@@ -1269,6 +1272,7 @@ export function parsePastedInlineMentionsFromHtml(html?: any, optionsOrBackend: 
     includeInlineQuotes: true,
     includeLeadBadges: true,
     includeOrder: true,
+    allowAbsoluteFileMentions,
   });
   if (
     !parsed ||

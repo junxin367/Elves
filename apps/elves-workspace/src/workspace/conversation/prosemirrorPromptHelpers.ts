@@ -28,6 +28,7 @@ export interface ProseMirrorExtractedSkill {
 export interface ProseMirrorExtractedFileMention {
   readonly path: string;
   readonly isDir?: boolean;
+  readonly isAbsolute?: boolean;
   readonly unresolved?: boolean;
   readonly projectId?: string;
   readonly _offset?: number;
@@ -107,6 +108,10 @@ export interface ProseMirrorPromptHooks {
   readonly isReadOnly?: () => boolean;
   readonly allowSkills?: () => boolean;
   readonly allowedSkillBackend?: () => string;
+  readonly allowGoal?: () => boolean;
+  readonly allowScheduled?: () => boolean;
+  readonly allowCompact?: () => boolean;
+  readonly allowAbsoluteFileMentions?: () => boolean;
   readonly resolveProjectName?: (projectId: string) => string;
   readonly getCurrentProjectId?: () => string;
   readonly onDocChanged?: (info: {
@@ -149,8 +154,9 @@ export interface ProseMirrorPromptModule {
     fileMentions?: ReadonlyArray<unknown>,
     inlineQuotes?: ReadonlyArray<unknown>,
     compactMode?: boolean,
+    options?: { readonly allowAbsoluteFileMentions?: boolean },
   ) => unknown;
-  readonly extractStateFromDoc: (doc: unknown) => ProseMirrorExtractedState;
+  readonly extractStateFromDoc: (doc: unknown, options?: { readonly allowAbsoluteFileMentions?: boolean }) => ProseMirrorExtractedState;
   readonly docToPlainText?: (doc: unknown) => string;
   readonly pmPosToPlainOffset?: (doc: unknown, targetPos: number) => number;
   readonly readPmSlashSnapshot?: (state: unknown, view?: unknown) => ProseMirrorSlashSnapshotLike;
@@ -296,6 +302,7 @@ export function normalizeExtractedSnapshot(extracted: ProseMirrorExtractedState)
   const fileMentions: FileMentionChip[] = (Array.isArray(extracted.fileMentions) ? extracted.fileMentions : []).map(item => ({
     path: String(item.path || ""),
     ...(item.isDir === true ? { isDir: true } : {}),
+    ...(item.isAbsolute === true ? { isAbsolute: true } : {}),
     ...(item.unresolved === true ? { unresolved: true } : {}),
     ...(item.projectId ? { projectId: String(item.projectId) } : {}),
     ...(Number.isFinite(item._offset) ? { _offset: item._offset } : {}),

@@ -319,6 +319,8 @@ function InlineMessageEditorSlot({ props }: { readonly props: MessageRowProps })
   const threadModel = props.threadModelId !== undefined ? props.threadModelId : (threadRecord?.model ?? undefined);
   const threadReasoningEffort = props.threadReasoningEffort !== undefined ? props.threadReasoningEffort : (threadRecord?.reasoningEffort ?? undefined);
   const threadCwd = typeof threadRecord?.cwd === "string" ? threadRecord.cwd : "";
+  const effectiveInstanceId =
+    typeof threadRecord?.instanceId === "string" && threadRecord.instanceId.trim() ? threadRecord.instanceId : pane.instanceId || null;
 
   return (
     /* 用户要求已发送消息编辑交互 UI（除按钮外）与 6072e9be6 基线对齐：行内编辑框占满消息列 100% 宽度，不再限宽 85%。 */
@@ -328,6 +330,13 @@ function InlineMessageEditorSlot({ props }: { readonly props: MessageRowProps })
         backend={pane.backend}
         threadId={pane.threadId}
         threadCwd={threadCwd}
+        instanceId={effectiveInstanceId}
+        threadRecord={(threadRecord as Readonly<Record<string, unknown>> | null) ?? null}
+        createPromptEditor={props.createPromptEditor}
+        slashItems={props.slashItems}
+        workspaceFiles={props.workspaceFiles}
+        loadingWorkspaceFiles={props.loadingWorkspaceFiles}
+        onSearchWorkspaceFiles={props.onSearchWorkspaceFiles}
         sendShortcut={props.sendShortcut}
         submitting={editingSubmitting}
         pending={props.editingPending}
@@ -351,7 +360,10 @@ function InlineMessageEditorSlot({ props }: { readonly props: MessageRowProps })
         onCancel={props.onCancelMessageEdit!}
         onClearError={props.onClearEditingError}
         onWarmInput={props.onWarmMessageEdit}
+        onDraftChange={props.onMessageEditDraftChange}
         onJumpToQuoteSource={props.onJumpToQuoteSource}
+        onOpenFileLink={props.onOpenFileLink}
+        onNotice={props.onNotice}
         onLaunchOnboardingTerminal={props.onLaunchEditingOnboardingTerminal}
         onCopyOnboardingCommand={props.onCopyEditingOnboardingCommand}
         onSwitchVersion={props.onSwitchMessageEditVersion}

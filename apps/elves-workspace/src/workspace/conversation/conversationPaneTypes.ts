@@ -8,7 +8,7 @@ import type { ConversationDockStageOptionalExtras } from "./ConversationDockStag
 import type { NewChatInstanceOption, NewChatProjectOption, PendingReceiptItem } from "./ComposerBanners";
 import type { GoalRecoveryNotice } from "./GoalBannerCard";
 import type { MediaRetryResult } from "./MediaLightbox";
-import type { MessageEditSavePayload } from "./MessageEditInline";
+import type { MessageEditDraftChangePayload, MessageEditSavePayload } from "./MessageEditInline";
 import type {
   ActiveGoalSnapshot,
   ActivityStepItem,
@@ -254,6 +254,7 @@ export interface ConversationPaneProps extends Partial<ConversationDockStageOpti
   readonly editingOnboarding?: MessageEditOnboardingState | null;
   readonly onClearEditingError?: () => void;
   readonly onWarmMessageEdit?: (text: string) => void;
+  readonly onMessageEditDraftChange?: (draft: MessageEditDraftChangePayload) => void;
   readonly onLaunchEditingOnboardingTerminal?: () => void | Promise<void>;
   readonly onCopyEditingOnboardingCommand?: (command: string) => boolean | Promise<boolean>;
   readonly onSaveMessageEdit?: (payload: MessageEditSavePayload) => void;

@@ -12,6 +12,7 @@ declare module "*assets/harness/features/composer/prosemirror-prompt.js" {
   export interface ProseMirrorExtractedFileMention {
     path: string;
     isDir?: boolean;
+    isAbsolute?: boolean;
     unresolved?: boolean;
     projectId?: string;
     _offset?: number;
@@ -66,6 +67,10 @@ declare module "*assets/harness/features/composer/prosemirror-prompt.js" {
     isReadOnly?: () => boolean;
     allowSkills?: () => boolean;
     allowedSkillBackend?: () => string;
+    allowGoal?: () => boolean;
+    allowScheduled?: () => boolean;
+    allowCompact?: () => boolean;
+    allowAbsoluteFileMentions?: () => boolean;
     resolveProjectName?: (projectId: string) => string;
     getCurrentProjectId?: () => string;
     onDocChanged?: (info: {
@@ -98,8 +103,9 @@ declare module "*assets/harness/features/composer/prosemirror-prompt.js" {
     fileMentions?: ReadonlyArray<unknown>,
     inlineQuotes?: ReadonlyArray<unknown>,
     compactMode?: boolean,
+    options?: { readonly allowAbsoluteFileMentions?: boolean },
   ): unknown;
-  export function extractStateFromDoc(doc: unknown): ProseMirrorExtractedState;
+  export function extractStateFromDoc(doc: unknown, options?: { readonly allowAbsoluteFileMentions?: boolean }): ProseMirrorExtractedState;
   export interface ProseMirrorSlashSnapshot {
     value: string;
     selectionStart: number;

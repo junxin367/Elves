@@ -291,6 +291,7 @@ export interface MessageEditInput {
   readonly messageId: string;
   readonly prompt: string;
   readonly quotes?: readonly unknown[];
+  readonly skills?: readonly { readonly name: string; readonly path: string }[];
   readonly originalAttachments?: MessageEditOriginalAttachments | null;
   readonly historyHead?: string;
   readonly clientUserMessageId?: string;
@@ -327,6 +328,7 @@ export interface AcceptedMessageEditInput {
   readonly messageId?: string | null;
   readonly prompt?: string;
   readonly quotes?: readonly unknown[];
+  readonly skills?: readonly { readonly name: string; readonly path: string }[];
   readonly originalAttachments?: MessageEditOriginalAttachments | null;
   readonly clientUserMessageId?: string | null;
   readonly result?: Readonly<{
@@ -4092,9 +4094,17 @@ class ConversationControllerRuntime {
       input.originalAttachments ??
       (edit as { readonly preservedAttachments?: MessageEditOriginalAttachments | null } | null)?.preservedAttachments ??
       extractAttachmentsFromTurnItem(existingTurns[cutIndex], editedMessageId);
-    const nonTextContent = Array.isArray(attachments?.content)
+    const rawNonTextContent = Array.isArray(attachments?.content)
       ? attachments.content.filter(part => part && typeof part === "object" && (part as Record<string, unknown>).type !== "text")
       : [];
+    // 当编辑态显式提交 Codex `skills` 时，用最新技能替换原非文本内容里的旧 `type: "skill"` 项，防止原位确认气泡闪现已删除的技能标签。
+    const hasExplicitSkills = Array.isArray(input.skills);
+    const nonTextContent = hasExplicitSkills
+      ? [
+          ...rawNonTextContent.filter(part => (part as Record<string, unknown>).type !== "skill"),
+          ...input.skills!.map(skill => ({ type: "skill", name: skill.name, path: skill.path })),
+        ]
+      : rawNonTextContent;
     const preservedFileAttachments = Array.isArray(attachments?.fileAttachments) && attachments.fileAttachments.length > 0 ? attachments.fileAttachments : null;
     const preservedRemoteImages = Array.isArray(attachments?.remoteImages) && attachments.remoteImages.length > 0 ? attachments.remoteImages : null;
     const preservedRemoteVideos = Array.isArray(attachments?.remoteVideos) && attachments.remoteVideos.length > 0 ? attachments.remoteVideos : null;
@@ -4132,6 +4142,7 @@ class ConversationControllerRuntime {
         ...(preservedRemoteImages ? { remoteImages: preservedRemoteImages } : {}),
         ...(preservedRemoteVideos ? { remoteVideos: preservedRemoteVideos } : {}),
         ...(Array.isArray(input.quotes) && input.quotes.length > 0 ? { quotes: input.quotes } : {}),
+        ...(hasExplicitSkills && input.skills!.length > 0 ? { skills: input.skills } : {}),
         ...(effectiveClientId ? { clientId: effectiveClientId, clientMessageId: effectiveClientId } : {}),
         remoteConfirmedInput: true,
       };
@@ -4347,13 +4358,13 @@ class ConversationControllerRuntime {
     const clientUserMessageId = input.clientUserMessageId?.trim() || createIdempotencyKey(this.deps.transport);
     const currentScope = this.scope();
     const selectionToken = readMainSessionState().selectionToken || null;
-    const { turnId, messageId, prompt, quotes, historyHead, model, reasoningEffort } = input;
+    const { turnId, messageId, prompt, quotes, skills, historyHead, model, reasoningEffort } = input;
     // 按 6072e9be6 恢复（LP-0289）：旧位置 assets/harness/features/conversation/pending.js:133-143
     // 历史回退事件会重新加载正文；先保存编辑文字与引用到持久化待确认记录，绝不读取或覆盖普通输入框草稿。
     const editDraft = {
       text: prompt,
       fileMentions: [],
-      skills: [],
+      skills: Array.isArray(skills) ? skills.map(entry => ({ name: entry.name, path: entry.path })) : [],
       inlineQuotes: [],
       quotes: Array.isArray(quotes) ? (quotes.map(entry => ({ ...(entry as Record<string, unknown>) })) as unknown as TopQuoteCard[]) : [],
       attachments: [],
@@ -4474,7 +4485,15 @@ class ConversationControllerRuntime {
       return { status, receiptId, clientUserMessageId, error, errorCode, onboardingCommand, instanceLabel };
     };
 
-    const body = { threadId: id, turnId, messageId, prompt, clientUserMessageId, ...compactFields({ quotes, historyHead, model, reasoningEffort }) };
+    const body = {
+      threadId: id,
+      turnId,
+      messageId,
+      prompt,
+      clientUserMessageId,
+      ...(Array.isArray(skills) ? { skills } : {}),
+      ...compactFields({ quotes, historyHead, model, reasoningEffort }),
+    };
     try {
       type EditRes = {
         readonly turnId?: string;
@@ -4497,6 +4516,7 @@ class ConversationControllerRuntime {
         messageId,
         prompt,
         quotes,
+        ...(Array.isArray(skills) ? { skills } : {}),
         originalAttachments: input.originalAttachments ?? null,
         clientUserMessageId,
         result: res ?? null,
