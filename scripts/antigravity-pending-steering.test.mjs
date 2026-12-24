@@ -170,6 +170,37 @@ test("前端双层引导状态模型：live-ingest、history 合并、sent-displ
       false,
       "turn/completed 后不得残留 pendingSteering",
     );
+
+    // 4) live-ingest 统一压缩位置冻结：已闭合轮次启动冻结 afterTurn=true，活跃轮次（含 pendingSteering）启动冻结 afterTurn=false 且插在引导前
+    emit("item/started", { item: { id: "cmp-after-turn-1", type: "contextCompaction" } });
+    const closedCmpStart = turnItems().find(i => i.id === "cmp-after-turn-1");
+    assert.equal(closedCmpStart?.compactionAnchor?.afterTurn, true, "已闭合轮次收到压缩 item/started 时须冻结 afterTurn=true");
+    emit("item/completed", { item: { id: "cmp-after-turn-1", type: "contextCompaction", status: "completed" } });
+    assert.equal(
+      turnItems().find(i => i.id === "cmp-after-turn-1")?.compactionAnchor?.afterTurn,
+      true,
+      "item/completed 到达后必须保留启动瞬间冻结的 afterTurn=true",
+    );
+
+    store.turns.set("turn-2", {
+      id: "turn-2",
+      status: "inProgress",
+      items: [
+        { id: "turn-2-user", type: "userMessage", content: [{ type: "text", text: "新轮任务" }] },
+        { id: "turn-2-cmd", type: "commandExecution", command: "rg foo", status: "completed" },
+        makeSteerUserItem("turn-2-steer", "s-live", "优先处理 src/", true),
+      ],
+    });
+    ingestBackgroundThreadEvent(
+      scope,
+      { method: "item/started" },
+      { threadId, turnId: "turn-2", item: { id: "cmp-in-turn-2", type: "contextCompaction" } },
+      { allowSelected: true },
+    );
+    const turn2Ids = store.turns.get("turn-2").items.map(i => i.id);
+    assert.deepEqual(turn2Ids, ["turn-2-user", "turn-2-cmd", "cmp-in-turn-2", "turn-2-steer"], "运行中轮内压缩须插在已完成步骤后、pendingSteering 之前");
+    const inTurnCmp = store.turns.get("turn-2").items.find(i => i.id === "cmp-in-turn-2");
+    assert.deepEqual(inTurnCmp?.compactionAnchor, { afterItemId: "turn-2-cmd", afterTurn: false });
   });
 });
 

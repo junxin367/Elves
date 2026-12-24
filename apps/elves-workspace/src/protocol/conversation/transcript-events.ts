@@ -66,17 +66,31 @@ export function mergeTranscriptEvents(entries?: any, targetMap: any = readMainSe
   for (const entry of entries || []) mergeTranscriptEventEntry(targetMap, entry);
 }
 export function compactionAfterTurn(item?: any, items?: any, index?: any): any {
-  // 用户要求 Claude 起止位置一致：只有原生确认在轮次结束后开始，才放到该轮附属卡片之后。
-  // 同一轮后来继续产生正文时仍保留原消息锚点，不能把早先压缩拖到新回复后；其他实例沿用既有规则。
-  if (item?.type === "contextCompaction" && item.backend === "claude") {
-    const anchor: any = item.compactionAnchor;
-    const after: any = anchor?.afterTurn === true ? items.findIndex((candidate: any) => candidate.id === anchor.afterItemId) : -1;
-    return after >= 0 && !items.slice(after + 1).some((candidate: any) => !transcriptEventTypes.has(candidate.type) && !candidate.remoteHistoryContext);
+  // 用户要求（2026-12-24 统一压缩位置规则）：
+  // 1. 位置仅由触发/启动时刻的轮次闭合锚点决定，压缩中（inProgress/running）、未知（unknown）与终态（completed/failed/interrupted）
+  //    全程共享同一槽位，彻底废除 completedItem(item) 终态跳动条件；
+  // 2. 带有显式 compactionAnchor 时，三端统一按 afterTurn === true 且锚点后无新增实质正文/工具项判定；
+  // 3. 缺少显式锚点的历史冷读：Claude 保留 compact_boundary 原生顺序（false），其余实例的手动压缩（仅在轮间或排队至轮末启动）
+  //    只要其后无新的普通 userMessage 即归入轮末闭合区（afterTurnEvents）。
+  if (item?.type !== "contextCompaction") return false;
+  if (Number.isSafeInteger(item.nativeCheckpointStep) || (typeof item.beforeItemId === "string" && item.beforeItemId.length > 0)) {
+    return false;
   }
+  const hasBodyAfter = (fromIdx: number): boolean =>
+    items.slice(fromIdx + 1).some((candidate: any) => !transcriptEventTypes.has(candidate.type) && !candidate.remoteHistoryContext);
+  const anchor: any = item.compactionAnchor;
+  if (anchor && typeof anchor === "object") {
+    if (anchor.afterTurn !== true) return false;
+    if (typeof anchor.afterItemId === "string" && anchor.afterItemId.length > 0) {
+      const after: any = items.findIndex((candidate: any) => candidate.id === anchor.afterItemId);
+      if (after >= 0) return !hasBodyAfter(after);
+      if (item.backend === "claude") return false;
+    }
+    return Number.isInteger(index) && index >= 0 ? !hasBodyAfter(index) : !hasBodyAfter(-1);
+  }
+  if (item.backend === "claude") return false;
   return (
-    item?.type === "contextCompaction" &&
     item.source === "manual" &&
-    completedItem(item) &&
     !items.some(
       (candidate?: any, candidateIndex?: any) =>
         candidateIndex > index && candidate.type === "userMessage" && !candidate.remoteCompactionInput && !candidate.remoteHistoryContext,
@@ -98,17 +112,14 @@ export function enrichTurnTranscriptEvents(turn?: any, eventsMap: any = readMain
     );
   const pending: any = [];
   let initialCompaction: any = null;
-  const isAfterClaudeAfterTurnCompaction = (list: readonly any[], index: number): boolean =>
-    index > 0 &&
-    list
-      .slice(0, index)
-      .some((candidate: any, candidateIndex: number) => candidate?.backend === "claude" && compactionAfterTurn(candidate, list, candidateIndex));
+  const isAfterPostTurnCompaction = (list: readonly any[], index: number): boolean =>
+    index > 0 && list.slice(0, index).some((candidate: any, candidateIndex: number) => compactionAfterTurn(candidate, list, candidateIndex));
   const events: any = [...(eventsMap?.values?.() || [])].filter((entry: any) => entry.turnId === turn.id);
   const eventIds = new Set<any>(events.map((entry: any) => entry.item.id));
   for (let itemIndex = 0; itemIndex < items.length; itemIndex++) {
     const item = items[itemIndex];
-    // 位于 Claude afterTurn 压缩之后的无 beforeItemId modelChanged 属于压缩后续接事件，不得重排至 userMessage 之前（须留原位归入 afterTurnEvents）。
-    if (item.type === "modelChanged" && !eventIds.has(item.id) && (item.beforeItemId || !isAfterClaudeAfterTurnCompaction(items, itemIndex))) {
+    // 位于轮末 afterTurn 压缩之后的无 beforeItemId modelChanged 属于空闲期压缩后续接事件（三端统一），不得重排至 userMessage 之前。
+    if (item.type === "modelChanged" && !eventIds.has(item.id) && (item.beforeItemId || !isAfterPostTurnCompaction(items, itemIndex))) {
       events.push({ item, beforeItemId: item.beforeItemId || null });
     }
   }
@@ -125,8 +136,8 @@ export function enrichTurnTranscriptEvents(turn?: any, eventsMap: any = readMain
         entry.item.type === "contextCompaction" || entry.item.type === "goalCompleted"
           ? mergeItemProjection(items[existing], entry.item)
           : { ...items[existing], ...entry.item };
-      // Claude 同一轮中途换配置或位于 afterTurn 压缩之后的无锚点变更保留原生位置，不能把后半轮/压缩后的变化提前到用户问题之前。
-      if (item.type !== "modelChanged" || item.remoteInlineEvent || (!entry.beforeItemId && isAfterClaudeAfterTurnCompaction(items, existing))) {
+      // 同一轮中途换配置或位于 afterTurn 压缩之后的无锚点变更保留原生位置，不能把后半轮/压缩后的变化提前到用户问题之前。
+      if (item.type !== "modelChanged" || item.remoteInlineEvent || (!entry.beforeItemId && isAfterPostTurnCompaction(items, existing))) {
         items[existing] = item;
         continue;
       }
@@ -140,7 +151,7 @@ export function enrichTurnTranscriptEvents(turn?: any, eventsMap: any = readMain
       const entry: any = pending[index];
       const insertion: any = entry.beforeItemId
         ? items.findIndex((item: any) => item.id === entry.beforeItemId)
-        : entry.item.type === "modelChanged" && !entry.item.remoteInlineEvent && !isAfterClaudeAfterTurnCompaction(items, items.length)
+        : entry.item.type === "modelChanged" && !entry.item.remoteInlineEvent && !isAfterPostTurnCompaction(items, items.length)
           ? beforeInput()
           : items.length;
       if (insertion < 0) {
@@ -154,22 +165,22 @@ export function enrichTurnTranscriptEvents(turn?: any, eventsMap: any = readMain
     if (inserted) continue;
     for (const entry of pending.splice(0)) {
       const insertion: any =
-        ["modelChanged", "modelRerouted"].includes(entry.item.type) && !entry.item.remoteInlineEvent && !isAfterClaudeAfterTurnCompaction(items, items.length)
+        ["modelChanged", "modelRerouted"].includes(entry.item.type) && !entry.item.remoteInlineEvent && !isAfterPostTurnCompaction(items, items.length)
           ? beforeInput()
           : items.length;
       items.splice(insertion, 0, entry.item);
     }
   }
-  // Claude 的小事件与历史共用同一次原生锚点；完成只改状态，不凭来源或“没有新用户输入”重新排序。
+  // 显式携带 compactionAnchor.afterItemId 的压缩项（三端共用）严格锚定在目标消息之后；完成只改状态不改位置。
   // 反向插入使同一锚点后的多次压缩保持原顺序；找不到锚点时保留权威历史位置，实时缺锚仍由事件入口补读。
-  const claudeCompactions: any = items.filter(
+  const anchoredCompactions: any = items.filter(
     (item: any) =>
       item.type === "contextCompaction" &&
-      item.backend === "claude" &&
-      item.compactionAnchor?.afterItemId !== item.id &&
+      typeof item.compactionAnchor?.afterItemId === "string" &&
+      item.compactionAnchor.afterItemId !== item.id &&
       items.some((candidate: any) => candidate.id === item.compactionAnchor?.afterItemId),
   );
-  const placement: any = claudeCompactions.map((item: any) => ({ item, index: items.indexOf(item) })).reverse();
+  const placement: any = anchoredCompactions.map((item: any) => ({ item, index: items.indexOf(item) })).reverse();
   for (const { item } of placement) items.splice(items.indexOf(item), 1);
   while (placement.length) {
     let inserted: any = false;
@@ -189,10 +200,27 @@ export function enrichTurnTranscriptEvents(turn?: any, eventsMap: any = readMain
     for (const { item, index } of placement.sort((a?: any, b?: any) => a.index - b.index)) items.splice(Math.min(index, items.length), 0, item);
     break;
   }
-  const manualCompactions: any = items.filter((item?: any, index?: any) => item.backend !== "claude" && compactionAfterTurn(item, items, index));
-  if (manualCompactions.length) {
-    const moving = new Set<any>(manualCompactions);
-    items.splice(0, items.length, ...items.filter((item: any) => !moving.has(item)), ...manualCompactions);
+  // 无显式 afterItemId 的非 Claude 轮末压缩：仅当其后仍存在非事件实质项（如 Codex 历史列表把 manual 放在 reply 前）时移至实质项末尾，
+  // 保留与尾部其他 transcriptEvent（如 goalCompleted、压缩后 modelChanged）的既有先后顺序。
+  const unanchoredPostTurnCompactions: any = items.filter(
+    (item?: any, index?: any) =>
+      item.backend !== "claude" &&
+      !(typeof item.compactionAnchor?.afterItemId === "string" && items.some((candidate: any) => candidate.id === item.compactionAnchor.afterItemId)) &&
+      compactionAfterTurn(item, items, index) &&
+      items.slice(index + 1).some((candidate: any) => !transcriptEventTypes.has(candidate.type) && !candidate.remoteHistoryContext),
+  );
+  if (unanchoredPostTurnCompactions.length) {
+    const moving = new Set<any>(unanchoredPostTurnCompactions);
+    const remaining: any = items.filter((item: any) => !moving.has(item));
+    let lastBodyIdx = -1;
+    for (let i = remaining.length - 1; i >= 0; i--) {
+      if (!transcriptEventTypes.has(remaining[i].type) && !remaining[i].remoteHistoryContext) {
+        lastBodyIdx = i;
+        break;
+      }
+    }
+    remaining.splice(lastBodyIdx + 1, 0, ...unanchoredPostTurnCompactions);
+    items.splice(0, items.length, ...remaining);
   }
   // AGY 的完成快照可能晚于后半段流式回复；以所属原生检查点的后项为锚，不能将提示追加到轮末。
   const anchored: any = items
@@ -296,8 +324,17 @@ export function mergeItemProjection(previous?: any, item?: any, options: any = n
     if (cp !== oldCp || (cp && (item.nativeCheckpointStep !== previous.nativeCheckpointStep || item.recordedAtMs !== previous.recordedAtMs)))
       return cp ? { ...item, beforeItemId: item.beforeItemId || previous.beforeItemId } : previous;
     const merged: any = { ...previous, ...item };
-    // 同一 Claude 压缩已确认的位置不被终态或迟到快照改写；旧记录缺少定位信息时才接收本次原生投影。
-    if (previous.backend === "claude" && typeof previous.compactionAnchor?.afterItemId === "string") merged.compactionAnchor = previous.compactionAnchor;
+    // 同一压缩在启动时已冻结的位置锚点（三端统一）不被终态事件或迟到快照改写；仅旧记录缺锚时才接收新投影。
+    if (
+      previous.compactionAnchor &&
+      typeof previous.compactionAnchor === "object" &&
+      (typeof previous.compactionAnchor.afterItemId === "string" || typeof previous.compactionAnchor.afterTurn === "boolean")
+    ) {
+      merged.compactionAnchor =
+        !previous.compactionAnchor.afterItemId && typeof item.compactionAnchor?.afterItemId === "string"
+          ? { ...previous.compactionAnchor, afterItemId: item.compactionAnchor.afterItemId }
+          : previous.compactionAnchor;
+    }
     const evidence = (v: any) => {
       const model: any = [v.compactionModel, v.model].find(
         (s: any) =>

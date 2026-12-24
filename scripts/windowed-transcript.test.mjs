@@ -1620,6 +1620,227 @@ test("LP-0563: renderTurnSection#part2 尾部事件区、Claude 原生未回复/
   assert.ok(claudeContinuation.findIndex(i => i.id === "mc-after-cmp") > claudeContinuation.findIndex(i => i.id === "cmp-c1"));
   assert.ok(claudeContinuation.findIndex(i => i.id === "notice-after-cmp") > claudeContinuation.findIndex(i => i.id === "mc-after-cmp"));
 
+  // 1c) 三端统一压缩位置回归（U2/U3/U4/U5/U7A/U7B/U8/U9/U11）：
+  // - 无最终回复直接报错轮（U3）与停止轮（U4）后触发压缩：Codex 与 Claude 在压缩中/压缩后均位于 turn.error / 已停止 / 任务清单下方；
+  for (const backend of ["codex", "claude"]) {
+    for (const cmpStatus of ["inProgress", "completed"]) {
+      const noReplyErrored = viewProjectors.projectTurnsToTranscript(
+        [
+          {
+            id: `t-err-noreply-${backend}`,
+            status: "failed",
+            error: { message: "502 Bad Gateway", statusCode: 502 },
+            plan: [{ step: "执行检查", status: "inProgress" }],
+            items: [
+              { id: "u-err", type: "userMessage", text: "跑集成测试" },
+              { id: "cmd-err", type: "commandExecution", command: "cargo test", status: "failed", exitCode: 101 },
+              {
+                id: "cmp-err",
+                type: "contextCompaction",
+                backend,
+                source: "manual",
+                status: cmpStatus,
+                completed: cmpStatus === "completed",
+                remoteCompactionLifecycle: true,
+                ...(backend === "claude" ? { compactionAnchor: { afterItemId: "cmd-err", afterTurn: true } } : {}),
+              },
+            ],
+          },
+        ],
+        { backend },
+      );
+      const errRowIdx = noReplyErrored.findIndex(i => i.role === "error");
+      const errPlanIdx = noReplyErrored.findIndex(i => i.role === "turn_plan");
+      const errCmpIdx = noReplyErrored.findIndex(i => i.id === "cmp-err");
+      assert.ok(errRowIdx >= 0 && errPlanIdx > errRowIdx && errCmpIdx > errPlanIdx, `[${backend}/${cmpStatus}] 无回复报错后压缩须在 turn.error 与 Tasks 下方`);
+
+      const noReplyStopped = viewProjectors.projectTurnsToTranscript(
+        [
+          {
+            id: `t-stop-noreply-${backend}`,
+            status: "interrupted",
+            items: [
+              { id: "u-stop", type: "userMessage", text: "扫描全仓" },
+              {
+                id: "cmp-stop",
+                type: "contextCompaction",
+                backend,
+                source: "manual",
+                status: cmpStatus,
+                completed: cmpStatus === "completed",
+                remoteCompactionLifecycle: true,
+                ...(backend === "claude" ? { compactionAnchor: { afterItemId: "u-stop", afterTurn: true } } : {}),
+              },
+            ],
+          },
+        ],
+        { backend, threadRunning: false },
+      );
+      const stopNoteIdx = noReplyStopped.findIndex(i => i.turnEndNote?.text === "已停止");
+      const stopCmpIdx = noReplyStopped.findIndex(i => i.id === "cmp-stop");
+      assert.ok(stopNoteIdx >= 0 && stopCmpIdx > stopNoteIdx, `[${backend}/${cmpStatus}] 无回复停止后压缩须在「已停止」下方`);
+    }
+  }
+
+  // - 非 Claude 轮末多事件保序（U5）：goalCompleted -> 轮末压缩 -> 空闲期无锚点 modelChanged 严格保序，不倒挂回 userMessage 之前
+  const codexTailContinuation = viewProjectors.projectTurnsToTranscript(
+    [
+      {
+        id: "t-codex-tail-events",
+        status: "completed",
+        plan: [{ step: "收尾", status: "completed" }],
+        items: [
+          { id: "u-ct1", type: "userMessage", text: "收尾" },
+          { id: "a-ct1", type: "agentMessage", text: "已完成", phase: "final_answer" },
+          { id: "goal-ct1", type: "goalCompleted", outcome: "completed", objective: "发布" },
+          {
+            id: "cmp-ct1",
+            type: "contextCompaction",
+            backend: "codex",
+            source: "manual",
+            status: "inProgress",
+            completed: false,
+            remoteCompactionLifecycle: true,
+          },
+          { id: "mc-ct1", type: "modelChanged", fromModel: "gpt-5.4", toModel: "gpt-5.4-pro" },
+        ],
+      },
+    ],
+    { backend: "codex" },
+  );
+  const idxCt = id => codexTailContinuation.findIndex(i => i.id === id);
+  assert.ok(
+    idxCt("t-codex-tail-events-turn-plan") < idxCt("goal-ct1") && idxCt("goal-ct1") < idxCt("cmp-ct1") && idxCt("cmp-ct1") < idxCt("mc-ct1"),
+    "Codex 轮末 goalCompleted、进行中手动压缩与后续 modelChanged 须按序留在 Tasks 之后",
+  );
+
+  // - 执行中【已有 Tasks】触发轮内自动压缩（U7B）及随后报错（U8）：压缩中与压缩后均在前半轮下、Tasks（与后发报错）上方，双方零翻转
+  const inTurnTasksRunning = viewProjectors.projectTurnsToTranscript(
+    [
+      {
+        id: "t-inturn-tasks",
+        status: "inProgress",
+        plan: [
+          { step: "盘点门禁", status: "completed" },
+          { step: "统一锚点", status: "inProgress" },
+        ],
+        items: [
+          { id: "u-it", type: "userMessage", text: "按计划重构" },
+          { id: "m-mid", type: "agentMessage", text: "已完成第一步盘点，准备进入第二步" },
+          { id: "cmp-it", type: "contextCompaction", source: "automatic", status: "inProgress", completed: false, startedAtMs: 1000 },
+        ],
+      },
+    ],
+    { backend: "codex", threadRunning: true },
+  );
+  assert.deepEqual(
+    inTurnTasksRunning.map(i => i.role),
+    ["user", "activity", "compaction", "turn_plan"],
+    "执行中已有 Tasks 触发轮内自动压缩时：前置中间说明收敛进 activity、不追加多余空思考段，且压缩行必须在 Tasks 上方",
+  );
+  const inTurnTasksCompleted = viewProjectors.projectTurnsToTranscript(
+    [
+      {
+        id: "t-inturn-tasks",
+        status: "completed",
+        plan: [
+          { step: "盘点门禁", status: "completed" },
+          { step: "统一锚点", status: "completed" },
+        ],
+        items: [
+          { id: "u-it", type: "userMessage", text: "按计划重构" },
+          { id: "m-mid", type: "agentMessage", text: "已完成第一步盘点，准备进入第二步" },
+          { id: "cmp-it", type: "contextCompaction", source: "automatic", status: "completed", completed: true, startedAtMs: 1000, completedAtMs: 3000 },
+          { id: "cmd-it2", type: "commandExecution", command: "node --test", status: "completed", exitCode: 0 },
+          { id: "a-final", type: "agentMessage", text: "全部完成", phase: "final_answer" },
+        ],
+      },
+    ],
+    { backend: "codex", threadRunning: false },
+  );
+  assert.deepEqual(
+    inTurnTasksCompleted.map(i => i.role),
+    ["user", "activity", "compaction", "activity", "assistant", "turn_plan"],
+    "轮内自动压缩完成后：后半轮步骤与最终回复插在压缩行与 Tasks 之间，压缩行与 Tasks 零翻转",
+  );
+
+  // - 轮内自动压缩启动在前、报错发生在后（U8 因果镜像）：刷新冷读后压缩行仍在 turn.error 与 Tasks 上方
+  const inTurnAutoThenError = viewProjectors.projectTurnsToTranscript(
+    [
+      {
+        id: "t-auto-then-err",
+        status: "failed",
+        error: { message: "Upstream reset during post-compaction request", statusCode: 502 },
+        plan: [{ step: "步骤一", status: "inProgress" }],
+        items: [
+          { id: "u-ae", type: "userMessage", text: "继续分析" },
+          { id: "cmd-ae", type: "commandExecution", command: "rg ERROR", status: "completed", exitCode: 0 },
+          { id: "cmp-ae", type: "contextCompaction", source: "automatic", status: "completed", completed: true },
+        ],
+      },
+    ],
+    { backend: "codex", threadRunning: false },
+  );
+  assert.deepEqual(
+    inTurnAutoThenError.map(i => i.role),
+    ["user", "activity", "compaction", "error", "turn_plan"],
+    "先轮内自动压缩、后发生报错时，报错与 Tasks 均排在压缩行下方",
+  );
+
+  // - 独立纯压缩合成轮不夺走 lastRealTurnIndex（U2 重试保留 + U11 Claude 跨轮 sessionPlan 稳定）
+  const codexRetryWithStandaloneCompact = viewProjectors.projectTurnsToTranscript(
+    [
+      {
+        id: "t-429",
+        status: "failed",
+        error: { message: "Rate limit reached", statusCode: 429 },
+        items: [{ id: "u-429", type: "userMessage", text: "请求" }],
+      },
+      {
+        id: "t-standalone-compact",
+        status: "completed",
+        items: [{ id: "cmp-standalone", type: "contextCompaction", status: "completed", completed: true }],
+      },
+    ],
+    {
+      backend: "codex",
+      threadId: "codex-retry-thread",
+      threadRunning: false,
+      retryGate: { codexTurnRetrySupported: true, connected: true, instanceReady: true },
+    },
+  );
+  const retryErrItem = codexRetryWithStandaloneCompact.find(i => i.role === "error");
+  assert.equal(retryErrItem?.errorPayload?.canRetry, true, "尾部跟有独立纯压缩轮时，上一真实失败轮须保留 Codex 429 重试资格");
+
+  const claudeCrossTurnPlan = viewProjectors.projectTurnsToTranscript(
+    [
+      {
+        id: "cl-t1",
+        status: "completed",
+        items: [
+          { id: "u-cl1", type: "userMessage", text: "制定计划" },
+          { id: "a-cl1", type: "agentMessage", text: "已完成第一步", phase: "final_answer" },
+        ],
+      },
+      {
+        id: "compact-cl1",
+        status: "completed",
+        items: [{ id: "cmp-cl-standalone", type: "contextCompaction", backend: "claude", status: "completed", completed: true }],
+      },
+    ],
+    {
+      backend: "claude",
+      sessionPlan: [
+        { step: "第一步", status: "completed" },
+        { step: "第二步", status: "inProgress" },
+      ],
+    },
+  );
+  assert.ok(
+    claudeCrossTurnPlan.findIndex(i => i.role === "turn_plan") < claudeCrossTurnPlan.findIndex(i => i.id === "cmp-cl-standalone"),
+    "Claude 独立压缩轮期间唯一 sessionPlan 须保持在上一真实轮底部（压缩行上方）",
+  );
+
   // 2) goalCompleted 后仍有可见正文时留在原位，不拖到末尾
   const turnMidGoal = viewProjectors.projectTurnsToTranscript([
     {

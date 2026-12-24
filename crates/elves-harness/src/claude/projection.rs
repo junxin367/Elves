@@ -718,11 +718,18 @@ struct AnchoredHistoryProjector<'a, 'g> {
 
 impl<'a, 'g> AnchoredHistoryProjector<'a, 'g> {
     fn new(frame: &'a Value, generation: &'g str) -> Self {
+        // 用户要求压缩起止位置统一（触发即定锚、压缩中与压缩后同位）：
+        // 除正常 turn_duration 外，API 错误终态行（isApiErrorMessage）与原生中断行（native_interruption）
+        // 同样标志着本轮已闭合结束，随后触发的压缩必须落在该轮报错/已停止与任务清单之后（afterTurn = true）。
         let ended_anchors = frame["messages"]
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|row| row["subtype"] == "turn_duration")
+            .filter(|row| {
+                row["subtype"] == "turn_duration"
+                    || (row["type"] == "assistant" && row["isApiErrorMessage"] == true)
+                    || native_interruption(row).is_some()
+            })
             .filter_map(|row| row["uuid"].as_str().map(str::to_owned))
             .collect::<std::collections::HashSet<_>>();
         let compactions = frame["native_control"]["compactionEvents"]
@@ -1031,6 +1038,18 @@ impl<'a, 'g> AnchoredHistoryProjector<'a, 'g> {
                 "responseId":response,"text":text});
             if let Some(id) = row["uuid"].as_str() {
                 self.native_owners.insert(id, index);
+                if let Some(item_id) = self.turns[index]["items"]
+                    .as_array()
+                    .and_then(|items| items.last())
+                    .and_then(|item| item["id"].as_str())
+                    .map(str::to_owned)
+                {
+                    self.native_positions
+                        .insert(id.to_owned(), (index, item_id));
+                    if index + 1 == self.turns.len() {
+                        self.previous_native_anchor = Some(id.to_owned());
+                    }
+                }
             }
         }
         // 原生控制记录只结束关联轮次，后面的工具结果仍归原问题，不能制造新的用户气泡。

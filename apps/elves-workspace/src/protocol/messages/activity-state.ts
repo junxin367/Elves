@@ -1,4 +1,5 @@
 import { stripGoalSentinelForDisplay } from "../../engines/markdown/markdown";
+import { compactionAfterTurn } from "../conversation/transcript-events";
 function textContent(item?: any): string {
   if (!item) return "";
   if (typeof item.text === "string") return item.text;
@@ -25,7 +26,15 @@ export function finalMessageIndex(turn?: any, { ignoreItem = null, running = tur
   let trailingCompletedWork: any = false;
   for (let index: any = items.length - 1; index >= 0; index--) {
     const item: any = items[index];
-    if (item.type === "contextCompaction" || item.type === "goalCompleted") continue;
+    if (item.type === "goalCompleted") continue;
+    if (item.type === "contextCompaction") {
+      // 用户要求（2026-12-24 统一压缩位置规则）：活跃执行轮次中触发轮内自动压缩（in_turn）时，
+      // 压缩前刚输出的中间消息属于前半轮阶段产出，不得跨过进行中的轮内压缩先误判为独立最终回复再在续跑后缩回折叠组。
+      if (running && !compactionAfterTurn(item, items, index)) {
+        trailingCompletedWork = true;
+      }
+      continue;
+    }
     // 运行中的待生效引导固定在正文底部承接区，不打断上方慢步骤流式正文的 finalMessageIndex 判定。
     if (running && item.type === "userMessage" && item.pendingSteering === true) continue;
     if (typeof ignoreItem === "function" && ignoreItem(item)) continue;

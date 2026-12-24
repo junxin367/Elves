@@ -3236,6 +3236,110 @@ fn compaction_history_without_a_start_keeps_manual_and_automatic_boundaries_befo
 }
 
 #[test]
+fn compaction_after_api_error_or_native_interruption_resolves_after_turn_true_live_and_historical()
+{
+    // 1) 无正常回复直接报 API 错误结束的轮次：实时 compactionEvents 与无开始记录冷读 compact_boundary 均须标为 afterTurn = true
+    let api_error_messages = vec![
+        json!({"type":"user","uuid":"u-err","timestamp":"2026-12-24T03:00:00Z",
+            "message":{"content":"触发 500 报错"}}),
+        json!({"type":"assistant","uuid":"api-err-row","isApiErrorMessage":true,
+            "timestamp":"2026-12-24T03:00:02Z",
+            "message":{"id":"err-msg","content":[{"type":"text","text":"API Error: 500 Internal Server Error"}]}}),
+        json!({"type":"system","uuid":"boundary-err","subtype":"compact_boundary",
+            "timestamp":"2026-12-24T03:01:00Z",
+            "compactMetadata":{"trigger":"manual","preTokens":1200,"postTokens":300}}),
+    ];
+    let live_err_frame = json!({
+        "messages": api_error_messages,
+        "native_control": {
+            "compactionEvents": [{
+                "id": "cmp-after-err",
+                "status": "inProgress",
+                "source": "manual",
+                "afterUuid": "api-err-row",
+                "startedAtMs": 1000
+            }]
+        }
+    });
+    let live_err_turns = project_shared_history(&live_err_frame, "live-after-api-error");
+    assert_eq!(live_err_turns[0]["status"], "failed");
+    let live_err_cmp = live_err_turns[0]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == "cmp-after-err")
+        .unwrap();
+    assert_eq!(
+        live_err_cmp["compactionAnchor"],
+        json!({"afterItemId": "u-err", "afterTurn": true})
+    );
+    let cold_err_turns = project_shared_history(
+        &json!({"messages": api_error_messages, "native_control": {}}),
+        "cold-after-api-error",
+    );
+    let cold_err_cmp = cold_err_turns[0]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "contextCompaction")
+        .unwrap();
+    assert_eq!(
+        cold_err_cmp["compactionAnchor"],
+        json!({"afterItemId": "u-err", "afterTurn": true})
+    );
+
+    // 2) 用户主动停止（native_interruption）结束的轮次：实时与冷读均须锚定到中断结束边界（afterTurn = true）
+    let interrupted_messages = vec![
+        json!({"type":"user","uuid":"u-int","timestamp":"2026-12-24T03:05:00Z",
+            "message":{"content":"执行扫描"}}),
+        json!({"type":"user","uuid":"int-row","parentUuid":"u-int","interruptedMessageId":"u-int",
+            "timestamp":"2026-12-24T03:05:03Z",
+            "message":{"content":[{"type":"text","text":"[Request interrupted by user]"}]}}),
+        json!({"type":"system","uuid":"boundary-int","subtype":"compact_boundary",
+            "timestamp":"2026-12-24T03:06:00Z",
+            "compactMetadata":{"trigger":"manual","preTokens":900,"postTokens":200}}),
+    ];
+    let live_int_frame = json!({
+        "messages": interrupted_messages,
+        "native_control": {
+            "compactionEvents": [{
+                "id": "cmp-after-int",
+                "status": "inProgress",
+                "source": "manual",
+                "afterUuid": "int-row",
+                "startedAtMs": 2000
+            }]
+        }
+    });
+    let live_int_turns = project_shared_history(&live_int_frame, "live-after-interruption");
+    assert_eq!(live_int_turns[0]["status"], "interrupted");
+    let live_int_cmp = live_int_turns[0]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == "cmp-after-int")
+        .unwrap();
+    assert_eq!(
+        live_int_cmp["compactionAnchor"],
+        json!({"afterItemId": "u-int", "afterTurn": true})
+    );
+    let cold_int_turns = project_shared_history(
+        &json!({"messages": interrupted_messages, "native_control": {}}),
+        "cold-after-interruption",
+    );
+    let cold_int_cmp = cold_int_turns[0]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "contextCompaction")
+        .unwrap();
+    assert_eq!(
+        cold_int_cmp["compactionAnchor"],
+        json!({"afterItemId": "u-int", "afterTurn": true})
+    );
+}
+
+#[test]
 fn native_controls_compaction_usage_is_replaced_only_by_a_later_real_request() {
     let request = json!({"type":"assistant","message":{"id":"before","model":"fixture",
         "usage":{"input_tokens":10000,"output_tokens":12}}});

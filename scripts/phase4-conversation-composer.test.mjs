@@ -14621,35 +14621,40 @@ test("[LP-0097] AGY 原生正文与 turn.error 去重、历史过程错误保序
   const dedupNoticeHtml = renderToStaticMarkup(React.createElement(TurnErrorNotice, { error: dedupProjected.at(-1).errorPayload, backend: "antigravity" }));
   assert.match(dedupNoticeHtml, /turn-error-notice/, "去重后尾部唯一错误使用 turn-error-notice");
 
-  // 6) 旧用例 :3531-3741 核验 — Claude 轮末压缩 5 状态锚点位于 edited_files < turn_plan < compact 且会话级最新任务清单不重复
-  for (const status of ["inProgress", "unknown", "completed", "failed", "interrupted"]) {
-    const claudeTailTurn = {
-      id: "render-tail",
-      _nativeUserId: "native-render-tail",
-      status: "failed",
-      plan: [{ step: "保留任务清单", status: "completed" }],
-      items: [
-        { id: "input", type: "userMessage", text: "hi" },
-        { id: "fc", type: "fileChange", status: "completed", changes: [{ path: "a.ts", kind: "update", diff: "+1" }] },
-        { id: "reply", type: "agentMessage", text: "You've hit your 5-hour limit", phase: "final_answer" },
-        {
-          id: "compact",
-          type: "contextCompaction",
-          backend: "claude",
-          source: "manual",
-          status,
-          compactionAnchor: { afterItemId: "reply", afterTurn: true },
-          completed: ["completed", "failed", "interrupted"].includes(status),
-          remoteInlineEvent: true,
-          remoteCompactionLifecycle: true,
-        },
-      ],
-    };
-    const res = viewProjectors.projectTurnsToTranscript([claudeTailTurn], { backend: "claude", threadId: "claude-t1" });
-    const efIdx = res.findIndex(item => item.role === "edited_files");
-    const planIdx = res.findIndex(item => item.role === "turn_plan");
-    const cmpIdx = res.findIndex(item => item.id === "compact");
-    assert.ok(efIdx >= 0 && planIdx > efIdx && cmpIdx > planIdx, `${status} 状态均须满足 edited_files < turn_plan < compact`);
+  // 6) 旧用例 :3531-3741 升级为三实例统一规则核验 — Codex / Claude / Antigravity 轮末压缩 5 状态全程位于 edited_files < turn_plan < compact（起止同位零跳动）
+  for (const backend of ["claude", "codex", "antigravity"]) {
+    let baselineCompactIndex = -1;
+    for (const status of ["inProgress", "unknown", "completed", "failed", "interrupted"]) {
+      const tailTurn = {
+        id: `render-tail-${backend}`,
+        ...(backend === "claude" ? { _nativeUserId: "native-render-tail" } : {}),
+        status: "failed",
+        plan: [{ step: "保留任务清单", status: "completed" }],
+        items: [
+          { id: "input", type: "userMessage", text: "hi" },
+          { id: "fc", type: "fileChange", status: "completed", changes: [{ path: "a.ts", kind: "update", diff: "+1" }] },
+          { id: "reply", type: "agentMessage", text: "You've hit your 5-hour limit", phase: "final_answer" },
+          {
+            id: "compact",
+            type: "contextCompaction",
+            backend,
+            source: "manual",
+            status,
+            ...(backend === "claude" ? { compactionAnchor: { afterItemId: "reply", afterTurn: true } } : {}),
+            completed: ["completed", "failed", "interrupted"].includes(status),
+            remoteInlineEvent: true,
+            remoteCompactionLifecycle: true,
+          },
+        ],
+      };
+      const res = viewProjectors.projectTurnsToTranscript([tailTurn], { backend, threadId: `${backend}-t1` });
+      const efIdx = res.findIndex(item => item.role === "edited_files");
+      const planIdx = res.findIndex(item => item.role === "turn_plan");
+      const cmpIdx = res.findIndex(item => item.id === "compact");
+      assert.ok(efIdx >= 0 && planIdx > efIdx && cmpIdx > planIdx, `[${backend}] ${status} 状态均须满足 edited_files < turn_plan < compact`);
+      if (baselineCompactIndex < 0) baselineCompactIndex = cmpIdx;
+      else assert.equal(cmpIdx, baselineCompactIndex, `[${backend}] ${status} 状态压缩行纵向位置须与开始态完全一致（零跳动）`);
+    }
   }
 });
 

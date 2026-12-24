@@ -3125,6 +3125,33 @@ export function projectSideTranscriptItems(
   });
 }
 
+// 用户要求（2026-12-24 统一压缩位置规则）：纯上下文压缩独立合成轮次（无 userMessage、无正文/工具、无轮次错误与自身计划）
+// 不顶替上一真实用户轮次的 lastRealTurnIndex 身份，确保压缩完成后保留上一轮 Codex 429 报错的「重试」按钮资格，
+// 且 Claude 唯一会话级任务清单（sessionPlan）在轮间压缩期间稳定挂载在上一真实轮底部（压缩行正上方），待新用户轮启动后再迁移。
+function isStandaloneCompactionTurn(turn: ThreadTurnRecord | null | undefined, transcriptEvents?: ReadonlyMap<string, unknown> | null): boolean {
+  if (!turn || turn.error) return false;
+  if (Array.isArray(turn.plan) && turn.plan.length > 0) return false;
+  const turnRec = turn as Record<string, unknown>;
+  if (turnRec._nativeEndedWithoutReply === true || turnRec.nativeInterruption) return false;
+  const combinedItems: ThreadTurnItem[] = [...(turn.items ?? [])];
+  if (transcriptEvents && typeof transcriptEvents.values === "function") {
+    for (const rawEntry of transcriptEvents.values()) {
+      const entry = rawEntry && typeof rawEntry === "object" ? (rawEntry as { readonly turnId?: unknown; readonly item?: ThreadTurnItem }) : null;
+      if (entry?.turnId === turn.id && entry.item && !combinedItems.some(existing => existing?.id === entry.item?.id)) {
+        combinedItems.push(entry.item);
+      }
+    }
+  }
+  const visibleItems = combinedItems.filter((raw): raw is ThreadTurnItem =>
+    Boolean(raw && (raw.remotePendingInput !== true || raw.remoteConfirmedInput === true)),
+  );
+  return (
+    visibleItems.length > 0 &&
+    visibleItems.some(item => item.type === "contextCompaction") &&
+    visibleItems.every(item => PROTOCOL_TRANSCRIPT_EVENT_TYPES.has(item.type))
+  );
+}
+
 export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | undefined, options?: ProjectTurnsOptions): ExtendedTranscriptItem[] {
   const items: ExtendedTranscriptItem[] = [];
   const rawTurnList = turns ?? [];
@@ -3146,12 +3173,17 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
   const isClaudeSession = options?.backend === "claude";
   const nowMs = options?.nowMs ?? Date.now();
   // 仅 Claude 维护会话级最新清单，挂在最后一个真实轮次尾部；旧轮次 plan 保留在数据中不重复渲染。
-  // 用户要求（2026-12-23）：引导受理后追加的虚拟确认轮次（remote-confirmed-turn:*）不顶替真实轮次，
-  // 保持正在执行的上一轮仍为最后一个真实轮次（running 不被误判为 false）。
+  // 用户要求（2026-12-23 / 2026-12-24）：引导受理后追加的虚拟确认轮次（remote-confirmed-turn:*）与纯上下文压缩独立合成轮次均不顶替真实轮次，
+  // 保持上一真实轮次的 running / 重试门禁 / Claude sessionPlan 归属稳定。
   let lastRealTurnIndex = turnList.length - 1;
   for (let i = turnList.length - 1; i >= 0; i -= 1) {
     const candidate = turnList[i];
-    if (candidate && candidate.pendingUserMessageAdmission !== true && !isVirtualSentTurn(candidate)) {
+    if (
+      candidate &&
+      candidate.pendingUserMessageAdmission !== true &&
+      !isVirtualSentTurn(candidate) &&
+      !isStandaloneCompactionTurn(candidate, options?.transcriptEvents)
+    ) {
       lastRealTurnIndex = i;
       break;
     }
@@ -3244,12 +3276,16 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
       if (raw.type === "fileChange") collectTurnFileChanges(raw, turnEditedFiles, options?.cwd);
       if (index === timelineFinalIndex) continue;
       if (isDuplicateAgyErrorMessage(raw)) continue;
-      // 用户要求 Claude 压缩从开始就位于正确位置；同一锚点的运行、未知与终态共用尾部事件区。（LP-0563 按 6072e9be6 恢复）
-      // 用户要求目标已完成事件行（方案 A）置于该轮附属卡片（已编辑文件等）之后；仅当后续无实际可见正文/工具时归入尾部事件区。（LP-0563 按 6072e9be6 恢复）
+      // 用户要求（2026-12-24 统一压缩位置规则）：
+      // 1) 压缩启动即按轮次闭合锚点一次落位，压缩中、待确认与终态全程同位（零跳动）；
+      // 2) 废除 timelineFinalIndex >= 0 门禁：无最终回复的报错轮（turn.error）与停止轮（已停止）在结束后触发压缩时，三端统一落入尾部 afterTurnEvents（报错/已停止与任务清单下方）；
+      // 3) 执行中触发的轮内自动压缩（protocolCompactionAfterTurn === false）留在槽位 1 content[]（位于进行中任务清单 Tasks 与待生效引导上方）；
+      // 4) 轮末压缩之后紧跟的空闲期时间线事件（如 modelChanged / claudeNotice）三端统一顺延保留在 afterTurnEvents，不倒挂回用户消息前。
+      const hasPostTurnCompaction = afterTurnEvents.some(event => event.type === "contextCompaction");
       if (
-        ((timelineFinalIndex >= 0 || (raw as Record<string, unknown>).backend === "claude") && protocolCompactionAfterTurn(raw, timelineItems, index)) ||
+        protocolCompactionAfterTurn(raw, timelineItems, index) ||
         shouldPlaceGoalAfterTurn(raw, timelineItems, index, turnRunning, isDuplicateAgyErrorMessage) ||
-        ((afterTurnEvents[0] as Record<string, unknown> | undefined)?.backend === "claude" && PROTOCOL_TRANSCRIPT_EVENT_TYPES.has(raw.type))
+        (hasPostTurnCompaction && PROTOCOL_TRANSCRIPT_EVENT_TYPES.has(raw.type))
       ) {
         afterTurnEvents.push(raw);
         continue;
@@ -3337,6 +3373,13 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
     // 按 6072e9be6 恢复（LP-0615 / LP-0051）：旧位置 assets/harness/features/conversation/history-view.js:814-837；
     // 当底部已挂载待生效引导气泡（pendingSteerings）时，不在此处追加空思考占位，统一移至新引导气泡正下方承接；
     // 引导转正后或普通运行中/Claude 待启动轮次在此挂载 `${turn.id}:pending-thinking` 节点，实现原地无缝衔接。
+    const hasActiveCompactionInTurn = rawItems.some(raw => {
+      if (raw.type !== "contextCompaction") return false;
+      const rec = raw as Record<string, unknown>;
+      const status = typeof rec.status === "string" ? rec.status : (readNonEmptyString((rec.status as Record<string, unknown> | null)?.type) ?? "");
+      return rec.completed !== true && !Number.isFinite(rec.completedAtMs) && !["completed", "failed", "interrupted", "cancelled", "canceled"].includes(status);
+    });
+    const effectiveSuppressWorkingPlaceholder = suppressWorkingPlaceholder || hasActiveCompactionInTurn;
     const awaitingClaude = isLastRealTurn && claudeTurnAwaitingStart(turn);
     const lastPart = content.at(-1);
     if (
@@ -3345,7 +3388,7 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
       timelineFinalIndex < 0 &&
       lastPart?.kind !== "activity" &&
       timelineItems.some(item => item.type === "userMessage") &&
-      !suppressWorkingPlaceholder
+      !effectiveSuppressWorkingPlaceholder
     ) {
       content.push({ kind: "activity", steps: [], entries: [], collapsible: false });
     }
@@ -3507,7 +3550,7 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
       for (const pendingItem of pendingSteerings) {
         items.push(projectUserMessageItem(pendingItem, turn.id, true, options?.cwd, options?.backend));
       }
-      if (turnRunning && !suppressWorkingPlaceholder) {
+      if (turnRunning && !effectiveSuppressWorkingPlaceholder) {
         // 复用 `${turn.id}:pending-thinking` 节点：待生效引导转正进入正式时间线后，
         // 原位置无缝由上方空活动占位接手并平滑升级为下一步真实思考/工具组，零布局跳动。（LP-0051 按 6072e9be6 恢复）
         const pendingThinkingKey = `${turn.id}:pending-thinking`;

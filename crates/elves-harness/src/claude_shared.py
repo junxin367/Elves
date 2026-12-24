@@ -1695,9 +1695,10 @@ class NativeSession:
             event["status"] = "unknown"
 
     def compaction_anchor(self, before=None):
+        # 同步 claude_local/session.rs::compaction_anchor：纳入 native_interruption 轮末中断锚点，确保停止后压缩定位在「已停止」下方。
         return next((row["uuid"] for row in reversed(self.messages)
                      if row.get("uuid") and (before is None or native_time(row.get("timestamp")) <= before)
-                     and (real_user(row) or row.get("type") == "assistant"
+                     and (real_user(row) or bool(native_interruption(row)) or row.get("type") == "assistant"
                                             or row.get("subtype") == "turn_duration")), None)
 
     def record_compaction_event(self, identity, status, at=None, measure_start=True, **fields):

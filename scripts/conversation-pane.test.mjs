@@ -4894,16 +4894,25 @@ test("[LP-0138] 压缩提示行多态展示、展开态同次持久化复用、A
     beforeProjected.map(i => i.id),
     ["input", "manual", "reply"],
   );
-  const codexProjected = viewProjectors.projectTurnsToTranscript(
-    [{ id: "codex", status: "completed", items: [input, { ...manual, backend: "codex" }, reply] }],
-    {
-      backend: "codex",
-    },
-  );
-  assert.deepEqual(
-    codexProjected.map(i => i.id),
-    ["input", "reply", "manual"],
-  );
+  for (const status of ["inProgress", "completed"]) {
+    const codexProjected = viewProjectors.projectTurnsToTranscript(
+      [
+        {
+          id: "codex",
+          status: "completed",
+          items: [input, { ...manual, backend: "codex", status, completed: status === "completed" }, reply],
+        },
+      ],
+      {
+        backend: "codex",
+      },
+    );
+    assert.deepEqual(
+      codexProjected.map(i => i.id),
+      ["input", "reply", "manual"],
+      `Codex 手动轮末压缩在 ${status} 状态均须位于回复之后（起止同位）`,
+    );
+  }
 
   // 7) C2-0517（:4331）& C2-0519（:4376）：仅有时间字段 & 失败/中断/未知状态
   const tsOnly = { type: "contextCompaction", id: "compact", startedAtMs: 1794147063807 };

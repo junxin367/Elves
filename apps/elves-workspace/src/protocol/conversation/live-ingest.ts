@@ -614,7 +614,34 @@ export function ingestBackgroundThreadEvent(scope?: any, event?: any, rawParams?
   };
   if (nativeError?.item) normalizedParams.item = nativeError.item;
   if (normalizedParams.item?.type === "contextCompaction" && ["item/started", "item/completed"].includes(method)) {
-    normalizedParams.item = { ...normalizedParams.item, completed: method === "item/completed" };
+    let nextCompactionItem: any = { ...normalizedParams.item, completed: method === "item/completed" };
+    // 用户要求（2026-12-24 统一压缩位置规则）：压缩在启动瞬间（item/started）按目标轮次是否已闭合一次性冻结锚点，
+    // 保证「压缩中 === 压缩待确认 === 压缩后」全程零跳动；已存在原生检查点或显式锚点时保留原值。
+    if (
+      method === "item/started" &&
+      (!nextCompactionItem.compactionAnchor || typeof nextCompactionItem.compactionAnchor !== "object") &&
+      !Number.isSafeInteger(nextCompactionItem.nativeCheckpointStep) &&
+      !nextCompactionItem.beforeItemId
+    ) {
+      const existingStatus: any = typeof existingTurn?.status === "string" ? existingTurn.status : existingTurn?.status?.type;
+      const turnAlreadyClosed: boolean =
+        Boolean(existed) &&
+        (["completed", "failed", "interrupted", "cancelled", "canceled"].includes(existingStatus) ||
+          existingTurn?._nativeEndedWithoutReply === true ||
+          Boolean(existingTurn?.error));
+      const afterTurn: boolean = nextCompactionItem.source === "manual" ? true : nextCompactionItem.source === "automatic" ? false : turnAlreadyClosed;
+      const lastStableItem: any = [...(existingTurn?.items || [])]
+        .reverse()
+        .find((candidate: any) => candidate?.id && candidate.id !== nextCompactionItem.id && !candidate.pendingSteering && !candidate.remotePendingInput);
+      nextCompactionItem = {
+        ...nextCompactionItem,
+        compactionAnchor: {
+          ...(lastStableItem?.id ? { afterItemId: lastStableItem.id } : {}),
+          afterTurn,
+        },
+      };
+    }
+    normalizedParams.item = nextCompactionItem;
   }
   if (normalizedParams.item) {
     mergeTranscriptEventEntry(store.transcriptEvents, {

@@ -776,6 +776,7 @@ impl Projection {
                     "hoverObservedCompletedAtMs",
                     "source",
                     "status",
+                    "compactionAnchor",
                 ] {
                     if item[key].is_null() && !previous.item[key].is_null() {
                         item[key] = previous.item[key].clone();
@@ -1901,6 +1902,7 @@ impl Projection {
         let previous = self.compaction_records.iter().rev().find(|record| {
             record.thread_id == id && record.turn_id == turn_id && record.item["id"] == item["id"]
         });
+        let has_previous = previous.is_some();
         let already_completed = previous.is_some_and(|record| record.item["completed"] == true);
         if !completed && already_completed {
             return IngestFlow::Stop;
@@ -1942,13 +1944,20 @@ impl Projection {
             };
             self.push(event);
         }
-        self.remember_compaction(
-            id,
-            turn_id,
-            frame["params"]["item"].clone(),
-            completed,
-            true,
-        );
+        // 用户要求压缩启动瞬间按会话当时状态一次定锚（压缩中与压缩后同位零跳动）：
+        // 首次收到实时压缩且尚无 compactionAnchor 时，按 source 或目标轮次是否已闭合冻结 afterTurn，后续完成事件不重算覆盖。
+        let mut incoming_item = frame["params"]["item"].clone();
+        if !has_previous && !incoming_item["compactionAnchor"].is_object() {
+            let is_active_turn =
+                !turn_id.is_empty() && self.active.get(id).map(String::as_str) == Some(turn_id);
+            let after_turn = match incoming_item["source"].as_str() {
+                Some("manual") => true,
+                Some("automatic") => false,
+                _ => !is_active_turn,
+            };
+            incoming_item["compactionAnchor"] = json!({ "afterTurn": after_turn });
+        }
+        self.remember_compaction(id, turn_id, incoming_item, completed, true);
         if let Some(enriched) = self.compaction_event(
             id,
             turn_id,
@@ -3339,6 +3348,95 @@ mod tests {
             item: json!({ "id": "cmp-after", "type": "contextCompaction", "completed": true }),
         });
         assert!(projection.has_unpersisted_latest_turn(thread_id, Some(&latest_done_cmp)));
+    }
+
+    #[test]
+    fn ingest_compaction_item_freezes_start_anchor_for_closed_and_active_turns() {
+        let mut projection =
+            Projection::with_recent_priority(Arc::new(RecentPriority::new(&std::env::temp_dir())));
+        projection.ingest(json!({
+            "method": "harness/connected",
+            "_generation": "gen-anchor",
+            "_generationIndex": 1
+        }));
+
+        // 1) 已结束轮次触发无 source 字段的压缩：启动瞬间冻结 afterTurn = true，完成事件不得覆盖
+        projection.ingest(json!({
+            "method": "item/started",
+            "_generation": "gen-anchor",
+            "params": {
+                "threadId": "t-closed",
+                "turnId": "turn-closed",
+                "item": { "id": "cmp-closed", "type": "contextCompaction" }
+            }
+        }));
+        assert_eq!(
+            projection
+                .compaction_event("t-closed", "turn-closed", "cmp-closed")
+                .unwrap()["compactionAnchor"]["afterTurn"],
+            true
+        );
+        projection
+            .active
+            .insert("t-closed".to_owned(), "turn-closed".to_owned());
+        projection.ingest(json!({
+            "method": "item/completed",
+            "_generation": "gen-anchor",
+            "params": {
+                "threadId": "t-closed",
+                "turnId": "turn-closed",
+                "item": { "id": "cmp-closed", "type": "contextCompaction", "status": "completed" }
+            }
+        }));
+        assert_eq!(
+            projection
+                .compaction_event("t-closed", "turn-closed", "cmp-closed")
+                .unwrap()["compactionAnchor"]["afterTurn"],
+            true,
+            "完成事件到达时必须保留启动瞬间冻结的 afterTurn=true 锚点"
+        );
+
+        // 2) 活跃执行中轮次触发轮内压缩：启动瞬间冻结 afterTurn = false，轮次结束后完成也不跳到轮末
+        projection.ingest(json!({
+            "method": "turn/started",
+            "_generation": "gen-anchor",
+            "params": {
+                "threadId": "t-active",
+                "turn": { "id": "turn-active", "status": "inProgress" }
+            }
+        }));
+        projection.ingest(json!({
+            "method": "item/started",
+            "_generation": "gen-anchor",
+            "params": {
+                "threadId": "t-active",
+                "turnId": "turn-active",
+                "item": { "id": "cmp-active", "type": "contextCompaction" }
+            }
+        }));
+        assert_eq!(
+            projection
+                .compaction_event("t-active", "turn-active", "cmp-active")
+                .unwrap()["compactionAnchor"]["afterTurn"],
+            false
+        );
+        projection.active.remove("t-active");
+        projection.ingest(json!({
+            "method": "item/completed",
+            "_generation": "gen-anchor",
+            "params": {
+                "threadId": "t-active",
+                "turnId": "turn-active",
+                "item": { "id": "cmp-active", "type": "contextCompaction", "status": "completed" }
+            }
+        }));
+        assert_eq!(
+            projection
+                .compaction_event("t-active", "turn-active", "cmp-active")
+                .unwrap()["compactionAnchor"]["afterTurn"],
+            false,
+            "轮内压缩完成后即使所属轮次已结束，也必须保持启动时冻结的 afterTurn=false"
+        );
     }
 
     #[tokio::test]

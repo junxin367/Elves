@@ -20,12 +20,12 @@ use super::history::{
     NativeHistory, NativeSubagents, PERMISSION_MODES, REMOTE_IMAGE_LIMIT,
     REMOTE_IMAGES_TOTAL_LIMIT, ROW_LINK_LIMIT, after_delivery_intent, is_valid_agent_id,
     is_valid_client_id, match_local_output_xml, native_agent_notification,
-    native_command_input_key, native_local_command, native_local_output, native_pending_tool_uses,
-    native_sdk_interruption, native_setting_source, native_skill_command, native_system_notice,
-    native_task_notification, native_time, native_tool_interruption, native_tool_result,
-    native_turn_start, normalize_skill_records, parse_native_xml_command, preview_prompt_key,
-    preview_text_key, queued_human_prompt, real_user, remote_upload_path, remote_upload_url,
-    sanitize_message_content, skill_input_key, truncate_chars,
+    native_command_input_key, native_interruption, native_local_command, native_local_output,
+    native_pending_tool_uses, native_sdk_interruption, native_setting_source, native_skill_command,
+    native_system_notice, native_task_notification, native_time, native_tool_interruption,
+    native_tool_result, native_turn_start, normalize_skill_records, parse_native_xml_command,
+    preview_prompt_key, preview_text_key, queued_human_prompt, real_user, remote_upload_path,
+    remote_upload_url, sanitize_message_content, skill_input_key, truncate_chars,
 };
 use super::{
     FileIdentity, NativeError, content_text_parts, default_claude_root, file_stat,
@@ -800,7 +800,9 @@ impl NativeSession {
             {
                 continue;
             }
+            // 同步覆盖原生中断行（native_interruption），确保用户在停止轮次后触发压缩时锚定到该结束边界（afterTurn = true）。
             let eligible = real_user(row)
+                || native_interruption(row)
                 || row.get("type").and_then(Value::as_str) == Some("assistant")
                 || row.get("subtype").and_then(Value::as_str) == Some("turn_duration");
             if eligible {
