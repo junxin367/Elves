@@ -1269,12 +1269,12 @@ export function createSidebarSearchAutoCloseMachine(options: SidebarSearchAutoCl
  * ========================================================================== */
 
 export type ProjectContextActionId =
-  "new-session" | "toggle-pin-project" | "refresh-project" | "add-folder" | "open-in-explorer" | "open-in-local" | "remove-project";
+  "new-session" | "toggle-pin-project" | "refresh-project" | "add-folder" | "open-in-explorer" | "open-in-local" | "copy-cwd" | "remove-project";
 
 export interface ProjectContextMenuDescriptor {
   readonly id: ProjectContextActionId;
   readonly label: string;
-  readonly icon: "plus" | "pin" | "refresh" | "folder" | "externalLink" | "removeFromGroup";
+  readonly icon: "plus" | "pin" | "refresh" | "folder" | "folderClosed" | "externalLink" | "removeFromGroup";
   readonly danger?: boolean;
   readonly disabled?: boolean;
   readonly separatorBefore?: boolean;
@@ -1287,6 +1287,8 @@ export interface BuildProjectMenuParams {
   readonly canOpenInExplorer?: boolean;
   /** 项目缺少可用目录时禁用「在资源管理器中打开」但不隐藏该项（对齐 open-in.js:524） */
   readonly openInExplorerDisabled?: boolean;
+  /** 项目缺少可用目录时禁用「复制工作路径」但不隐藏该项 */
+  readonly copyWorkingPathDisabled?: boolean;
   /** 本机桌面工作区是否具备在资源管理器/本地应用打开目录的能力 */
   readonly canOpenInLocalApp?: boolean;
   /** 是否显示「刷新项目」操作 */
@@ -1301,6 +1303,7 @@ export interface BuildProjectMenuParams {
  * - 依次为「在此项目新建会话」「置顶项目 / 取消置顶项目」，按需提供「刷新项目」「添加文件夹」；
  * - 用户要求项目右键菜单增加“在资源管理器中打开”；仅本机桌面可写工作区显示，复用 Open in 的彩色 File Explorer 图标，远程 PC、手机、PWA 和 Android 不显示该项且不保留禁用占位。
  * - 仅 `platform === "desktop"` 且具备本机打开能力且非只读时显示「在本地应用打开」，远程端直接隐藏不留占位。
+ * - 用户要求（2026-12-24）紧跟「在资源管理器中打开」下方新增「复制工作路径」，复用会话右键子菜单同款文案与 folderClosed 图标，不加额外分隔线；远程/手机隐藏「在资源管理器中打开」后仍保留该项。
  */
 export function buildProjectContextMenuItems(params: BuildProjectMenuParams): readonly ProjectContextMenuDescriptor[] {
   const items: ProjectContextMenuDescriptor[] = [
@@ -1336,7 +1339,8 @@ export function buildProjectContextMenuItems(params: BuildProjectMenuParams): re
     });
   }
 
-  // 按 v0.1.3 基线还原（UIP-0099 / UIP-0100）：本机桌面项目右键第 3 项为「在资源管理器中打开」，与前两项间不插分隔线（保留 UIP-0101 移除项目上方分隔线，总宽 168px / 总高 147px）。
+  // 本机桌面项目右键第 3 项为「在资源管理器中打开」，与前两项间不插分隔线；
+  // 用户要求（2026-12-24）紧跟其下方新增「复制工作路径」（与「移除项目」之间保持原有单条分隔线），无可用目录时置灰禁用，只读访问仍允许复制。
   if (params.platform === "desktop" && params.canOpenInExplorer === true && params.readOnly !== true) {
     items.push({
       id: "open-in-explorer",
@@ -1351,6 +1355,13 @@ export function buildProjectContextMenuItems(params: BuildProjectMenuParams): re
       icon: "externalLink",
     });
   }
+
+  items.push({
+    id: "copy-cwd",
+    label: "复制工作路径",
+    icon: "folderClosed",
+    disabled: params.copyWorkingPathDisabled === true,
+  });
 
   // OPT-026：各端仅移出项目列表，使用移出分组图标，避免与删除会话或磁盘文件混淆。
   items.push({

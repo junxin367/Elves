@@ -8037,6 +8037,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
                 });
               }
             : undefined,
+          onCopyProjectPath: project => copyText((project.cwd ?? project.path)?.trim() || ""),
           onCopyThreadCwd: thread => copyText(thread.cwd || ""),
           // 按 6072e9be6 恢复（LP-0017）：旧位置 assets/harness/session-id-copy.js:127；经统一封装按后端/WSL 格式化会话 ID 并拒绝不完整 ID。
           onCopyThreadSessionId: thread =>

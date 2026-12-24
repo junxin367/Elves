@@ -551,17 +551,27 @@ test("OPT-026：部分侧栏快照不补回已移除项目的旧最近或置顶�
 });
 
 test("右键菜单跨端裁剪与相对时间格式化", () => {
-  // 项目菜单：Desktop 允许「在本地应用打开」，Web/PWA/Android 严禁展示且不留禁用占位
+  // 项目菜单：Desktop 允许「在本地应用打开」，Web/PWA/Android 严禁展示且不留禁用占位；各端均提供「复制工作路径」且无可用目录时置灰禁用。
   const desktopProjectMenu = buildProjectContextMenuItems({ pinned: false, platform: "desktop", canOpenInLocalApp: true });
   assert.deepEqual(
     desktopProjectMenu.map(item => item.id),
-    ["new-session", "toggle-pin-project", "open-in-local", "remove-project"],
+    ["new-session", "toggle-pin-project", "open-in-local", "copy-cwd", "remove-project"],
+  );
+  const desktopCopyCwd = desktopProjectMenu.find(item => item.id === "copy-cwd");
+  assert.equal(desktopCopyCwd?.label, "复制工作路径");
+  assert.equal(desktopCopyCwd?.icon, "folderClosed");
+  assert.equal(desktopCopyCwd?.separatorBefore, undefined);
+  assert.equal(desktopCopyCwd?.disabled, false);
+  assert.equal(
+    buildProjectContextMenuItems({ platform: "desktop", canOpenInExplorer: true, copyWorkingPathDisabled: true }).find(item => item.id === "copy-cwd")
+      ?.disabled,
+    true,
   );
   for (const remotePlatform of ["web", "pwa", "android"]) {
     const remoteProjectMenu = buildProjectContextMenuItems({ pinned: true, platform: remotePlatform, canOpenInLocalApp: true });
     assert.deepEqual(
       remoteProjectMenu.map(item => item.id),
-      ["new-session", "toggle-pin-project", "remove-project"],
+      ["new-session", "toggle-pin-project", "copy-cwd", "remove-project"],
     );
   }
   for (const platform of ["desktop", "web", "pwa", "android"]) {
@@ -570,7 +580,9 @@ test("右键菜单跨端裁剪与相对时间格式化", () => {
     assert.equal(remove.label, "移除项目");
     assert.equal(remove.separatorBefore, true);
     assert.equal(remove.danger, true);
-    assert.equal(buildProjectContextMenuItems({ platform, readOnly: true }).find(item => item.id === "remove-project")?.disabled, true);
+    const readOnlyMenu = buildProjectContextMenuItems({ platform, readOnly: true });
+    assert.equal(readOnlyMenu.find(item => item.id === "remove-project")?.disabled, true);
+    assert.equal(readOnlyMenu.find(item => item.id === "copy-cwd")?.disabled, false);
   }
 
   // 会话菜单：Desktop 含独立窗口与本地应用打开，远程端裁剪；运行中隐藏标记已读/未读
@@ -2155,13 +2167,21 @@ test("Open in 14+ 目标、WSL/本机严格隔离、外部占用不隐藏、固�
   cache.invalidateAll();
   assert.equal(cache.peek(key, 15_000), null);
 
-  // 项目右键「在资源管理器中打开」：仅本机桌面可写工作区显示，远程隐藏
+  // 项目右键「在资源管理器中打开」：仅本机桌面可写工作区显示，远程隐藏；「复制工作路径」紧跟其后并在远程端保留
   assert.equal(shouldShowProjectOpenInExplorer({ workspaceOpenIn: true, isDesktopClient: true, readOnly: false }), true);
   assert.equal(shouldShowProjectOpenInExplorer({ workspaceOpenIn: false, isDesktopClient: true, readOnly: false }), false);
   assert.equal(shouldShowProjectOpenInExplorer({ workspaceOpenIn: true, isDesktopClient: false, readOnly: false }), false);
   const desktopProjMenu = buildProjectContextMenuItems({ platform: "desktop", canOpenInExplorer: true, readOnly: false });
+  assert.deepEqual(
+    desktopProjMenu.map(item => item.id),
+    ["new-session", "toggle-pin-project", "open-in-explorer", "copy-cwd", "remove-project"],
+  );
   assert.ok(desktopProjMenu.some(item => item.id === "open-in-explorer" && item.label === "在资源管理器中打开"));
   const remoteProjMenu = buildProjectContextMenuItems({ platform: "web", canOpenInExplorer: true, readOnly: false });
+  assert.deepEqual(
+    remoteProjMenu.map(item => item.id),
+    ["new-session", "toggle-pin-project", "copy-cwd", "remove-project"],
+  );
   assert.equal(
     remoteProjMenu.some(item => item.id === "open-in-explorer"),
     false,

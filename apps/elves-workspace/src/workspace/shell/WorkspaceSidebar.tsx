@@ -289,6 +289,7 @@ export interface WorkspaceSidebarProps {
   readonly onRemoveProject?: (project: SidebarProjectEntry) => void;
   readonly onOpenProjectInExplorer?: (project: SidebarProjectEntry) => void;
   readonly onOpenProjectInLocalApp?: (project: SidebarProjectEntry) => void;
+  readonly onCopyProjectPath?: (project: SidebarProjectEntry) => void;
   readonly onRenameThread?: (thread: SidebarThreadEntry) => void;
   readonly onSubmitRenameThread?: (thread: SidebarThreadEntry, nextTitle: string) => void | boolean | Promise<void | boolean>;
   readonly onAutoNameThread?: (thread: SidebarThreadEntry, mode: ThreadAutoNamingMode) => void | boolean | Promise<void | boolean>;
@@ -1411,6 +1412,7 @@ export function WorkspaceSidebar({
   onRemoveProject,
   onOpenProjectInExplorer,
   onOpenProjectInLocalApp,
+  onCopyProjectPath,
   onRenameThread,
   onSubmitRenameThread,
   onAutoNameThread,
@@ -2203,8 +2205,26 @@ export function WorkspaceSidebar({
       else if (actionId === "add-folder") (onAddFolder ?? onAddProject)?.(project);
       else if (actionId === "open-in-explorer") (onOpenProjectInExplorer ?? onOpenProjectInLocalApp)?.(project);
       else if (actionId === "open-in-local") onOpenProjectInLocalApp?.(project);
+      else if (actionId === "copy-cwd") {
+        if (onCopyProjectPath) {
+          onCopyProjectPath(project);
+        } else {
+          const dir = (project.cwd ?? project.path)?.trim() ?? "";
+          if (dir) void copyText(dir);
+        }
+      }
     },
-    [onAddFolder, onAddProject, onNewSessionInProject, onOpenProjectInExplorer, onOpenProjectInLocalApp, onRefreshProject, onRemoveProject, onTogglePinProject],
+    [
+      onAddFolder,
+      onAddProject,
+      onCopyProjectPath,
+      onNewSessionInProject,
+      onOpenProjectInExplorer,
+      onOpenProjectInLocalApp,
+      onRefreshProject,
+      onRemoveProject,
+      onTogglePinProject,
+    ],
   );
 
   const dispatchThreadAction = useCallback(
@@ -2315,7 +2335,8 @@ export function WorkspaceSidebar({
         platform,
         canOpenInExplorer: openInExplorerAvailable,
         openInExplorerDisabled: openInExplorerAvailable && !projectHasDirectory,
-        // 按 v0.1.3 基线还原（UIP-0099 / UIP-0100）：本机桌面项目右键第 3 项统一渲染「在资源管理器中打开」与 13×13px 彩色 File Explorer PNG，避免回落为「在本地应用打开」。
+        copyWorkingPathDisabled: !projectHasDirectory,
+        // 本机桌面项目右键第 3 项统一渲染「在资源管理器中打开」与 13×13px 彩色 File Explorer PNG，紧跟其后为「复制工作路径」。
         canOpenInLocalApp: openInExplorerAvailable ? false : canOpenInLocalApp,
         canRefreshProject: Boolean(onRefreshProject),
         canAddFolder: Boolean(onAddFolder),

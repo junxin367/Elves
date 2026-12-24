@@ -248,7 +248,10 @@ export function threadMenuOptions(
 
 // 用户要求项目右键菜单增加“在资源管理器中打开”；仅本机桌面可写工作区显示，复用 Open in 的彩色 File Explorer 图标，
 // 远程 PC、手机、PWA 和 Android 不显示该项且不保留禁用占位。
+// 用户要求（2026-12-24）紧跟其下方新增“复制工作路径”，复用会话右键子菜单同款文案与 folderClosed 图标。
 export function projectMenuOptions(project?: any, { openInExplorer = null, startChat, togglePinned }: any = {}): any {
+  const rawProjectPath = project?.cwd ?? project?.path;
+  const projectPath = typeof rawProjectPath === "string" ? rawProjectPath.trim() : "";
   return [
     { value: "newChat", label: "在此项目新建会话", icon: "plus", action: startChat },
     { value: "pin", label: project?.pinned ? "取消置顶项目" : "置顶项目", icon: "pin", action: togglePinned },
@@ -263,6 +266,13 @@ export function projectMenuOptions(project?: any, { openInExplorer = null, start
           },
         ]
       : []),
+    {
+      value: "copyWorkingPath",
+      label: "复制工作路径",
+      icon: "folderClosed",
+      disabled: !projectPath,
+      action: () => void copyText(projectPath),
+    },
   ];
 }
 
