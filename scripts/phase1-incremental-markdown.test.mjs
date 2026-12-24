@@ -2571,3 +2571,16 @@ test("2026-12-23 回归：流式块内媒体原位保留、1.6 线宽单源芯�
   assert.match(streamPacerStoreSrc, /seedIfNew:\s*isFirstForKey/);
   assert.match(toolOutputViewsSrc, /useOnDemandStreamPacedText\(/);
 });
+
+test("2026-12-24 回归：用户气泡内 .markdown 重置 white-space: normal，避免 marked 块标签间换行撑出多余空行", () => {
+  const mdCssSrc = readFileSync(path.join(MARKDOWN_ENGINE_DIR, "markdown.css"), "utf8");
+  const paneSrc = readFileSync(path.join(WORKSPACE_SRC_DIR, "workspace/conversation/ConversationPane.tsx"), "utf8");
+
+  assert.match(
+    mdCssSrc,
+    /\.user-bubble\s+\.markdown\s*\{\s*white-space:\s*normal;\s*\}/,
+    "markdown.css 须声明 .user-bubble .markdown { white-space: normal; } 以隔离外层 .user-bubble 的 pre-wrap 继承",
+  );
+  assert.match(mdCssSrc, /连续普通空格/, "markdown.css 注释须记录方案 A 对连续空格的已知冲突点供后续反馈排查");
+  assert.match(paneSrc, /markdown\.css[\s\S]{0,60}\.user-bubble \.markdown/, "ConversationPane.tsx 须交叉引用 markdown.css 的重置约束");
+});

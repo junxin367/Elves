@@ -11,6 +11,22 @@
 }
 
 /* 对齐 6072e9be6 conversation.css:493-498,944-954：正文段落底距 1em，首末子元素清零避免用户气泡偏高与助手操作栏下移 */
+/* 用户要求（2026-12-24 · 方案 A）：隔离外层 .user-bubble 的 white-space: pre-wrap，防止 Markdown 块标签间换行渲染出多余空行。
+ * - 背景原因：.user-bubble 历史沿用 white-space: pre-wrap（见 ConversationPane.tsx），未在 .markdown 上重置时，
+ *   marked 输出的列表（<ol>/<ul>/<li>）、引用（<blockquote>）、表格（<table>）等标签间排版 `\n` 会被浏览器当成整行空行
+ *   （例如 `</li>\n</ul>\n</li>\n<li>` 连续 3 个 `\n` 叠加底距会产生超过 3 行空白；紧密列表样本总高从 403.3px 涨到 653.5px）。
+ * - 安全边界：用户消息解析已开启 breaks: true（单回车转 <br>）；连续空行 space token 原先已被 incrementalEngine.ts /
+ *   markdownRenderer.ts 跳过；代码块 <pre> 自带 white-space: pre；非 Markdown 的结构化问答气泡（QuestionRepliesContent）
+ *   不在 .markdown 内，仍保留外层 pre-wrap。
+ * - 已知冲突点（后续反馈排查用）：本规则会使 .user-bubble .markdown 内普通段落、列表项与行内 <code> 的连续普通空格
+ *   （如 `A    B`）折叠为 1 个空格（与助手消息、文件预览一致）。若后续有人反馈“用户消息连续空格/对齐丢失”或出现依赖
+ *   pre-wrap 的排版差异，请勿直接删除本规则（否则列表/引用/表格多余空行会立即复发），应重新评估改为：
+ *   仅在 userMessage 渲染输出中剔除块级标签间排版 `\n`（须避开 <pre> 与行内 <code>），或单独为行内 <code> 恢复 pre-wrap。
+ * 同步核对：apps/elves-workspace/src/workspace/conversation/ConversationPane.tsx（.user-bubble）。 */
+.user-bubble .markdown {
+  white-space: normal;
+}
+
 .markdown p {
   margin: 0 0 1em;
 }

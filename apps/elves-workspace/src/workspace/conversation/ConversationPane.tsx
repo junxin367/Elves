@@ -129,6 +129,9 @@ function MessageTextBubble({ rowProps, isUser }: { readonly rowProps: MessageRow
         "max-w-full text-[length:var(--font-size,14px)] text-fg select-text",
         // 用户要求（6072e9be6:conversation.css:14,18,381,839,943）：
         // 用户气泡无边框，桌面 max-w 85%、手机 95%，18px 圆角、12px 18px 内边距、whitespace-pre-wrap 与 1.625 行高；
+        // 注意（2026-12-24 · 方案 A）：此处的 whitespace-pre-wrap 仅服务于非 Markdown 内容（如 QuestionRepliesContent）；
+        // 内部 .markdown 已在 markdown.css 中重置为 white-space: normal，避免 marked 块级标签间的 `\n` 被渲染为多余空行。
+        // 若后续收到“用户消息连续空格被折叠”等相关反馈，请同步核对 markdown.css 的 `.user-bubble .markdown` 注释说明与方案取舍，切勿单独删掉重置规则。
         // 助手正文行高 1.625，手机端 0.92857rem，且末段由 markdown.css 清零下边距，确保操作栏紧贴正文无偏移。
         // 按 v0.1.3 基线还原（UIP-0139、UIP-0140、UIP-0141、UIP-0142）：桌面与手机正文及气泡统一 overflow-wrap: anywhere；.user-bubble 保持 min-width: auto，仅助手 .markdown 设 min-w-0。
         // 用户要求（2026-12-22）：会话左侧消息导航定位的蓝色发光仅覆盖消息框（.user-bubble）本身大小，严禁超出气泡边界。
