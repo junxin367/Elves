@@ -96,7 +96,8 @@ export function ActivityStepItemDetails({
               // 6072e9be6 items.js:252 & conversation.css:677-678：命令参数用 0.92857rem 等宽字体，运行中工具描述带 working-label 流光。
               <span
                 className={cn(
-                  "tool-description min-w-0 flex-1 truncate text-inherit",
+                  "tool-description min-w-0 truncate text-inherit",
+                  !meta.isCompactSummary && "flex-1",
                   meta.kind === "command" && "font-mono text-[0.92857rem]",
                   meta.isRunning && "working-label",
                 )}

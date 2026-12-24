@@ -1729,6 +1729,170 @@ fn split_mcp_tool_name(name: &str) -> Option<(String, String)> {
     Some((server.to_owned(), tool.to_owned()))
 }
 
+fn has_explicit_command_line(raw_input: &Value) -> bool {
+    ["CommandLine", "command_line", "commandLine", "command"]
+        .iter()
+        .any(|key| {
+            raw_input[*key]
+                .as_str()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+        })
+}
+
+fn read_mcp_meta_field(raw_input: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|key| super::subagents::unwrap_arg_string(&raw_input[*key]))
+}
+
+/// 识别 ACP 工具调用是否为 MCP 工具（覆盖 `agy acp` 以 `kind: "execute"` + `title: "MCP Tool <name>"`
+/// 下发的 `call_mcp_tool`），避免被误投影为 `commandExecution` 导致标题/展开卡字号、图标与前缀偏离其他 MCP 工具。
+fn resolve_acp_mcp_target(
+    update: &Value,
+    existing: Option<&Value>,
+    tool_name: &str,
+    title: &str,
+    raw_input: &Value,
+) -> Option<(String, String)> {
+    let existing_mcp = existing.filter(|e| e["type"] == "mcpToolCall");
+    if existing_mcp.is_none() && has_explicit_command_line(raw_input) {
+        return None;
+    }
+    let title_mcp_tool = title
+        .trim()
+        .strip_prefix("MCP Tool ")
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let input_server = read_mcp_meta_field(raw_input, &["ServerName", "server_name", "server"]);
+    let input_tool = read_mcp_meta_field(raw_input, &["ToolName", "tool_name", "tool"]);
+
+    if let Some(prev) = existing_mcp {
+        let server = prev["server"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or(input_server)
+            .unwrap_or_else(|| "mcp".to_owned());
+        let tool = prev["tool"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or(input_tool)
+            .or_else(|| title_mcp_tool.map(str::to_owned))
+            .unwrap_or_else(|| "tool".to_owned());
+        return Some((server, tool));
+    }
+
+    if let Some((server, mcp_tool)) = split_mcp_tool_name(tool_name) {
+        return Some((server, mcp_tool));
+    }
+
+    let explicit_call_mcp = update["name"]
+        .as_str()
+        .map(str::trim)
+        .is_some_and(|n| n == "call_mcp_tool")
+        || tool_name == "call_mcp_tool";
+    let has_server_and_tool = input_server.is_some() && input_tool.is_some();
+    if title_mcp_tool.is_some() || explicit_call_mcp || has_server_and_tool {
+        let server = input_server.unwrap_or_else(|| "mcp".to_owned());
+        let tool = input_tool
+            .or_else(|| title_mcp_tool.map(str::to_owned))
+            .unwrap_or_else(|| "call_mcp_tool".to_owned());
+        return Some((server, tool));
+    }
+    None
+}
+
+fn extract_command_output_wrapper(raw_output: &Value) -> Option<String> {
+    let obj = raw_output.as_object()?;
+    if obj.is_empty() {
+        return None;
+    }
+    const ALLOWED_KEYS: &[&str] = &[
+        "output",
+        "combinedOutput",
+        "combined_output",
+        "stdout",
+        "stderr",
+        "exitCode",
+        "exit_code",
+    ];
+    if !obj.keys().all(|k| ALLOWED_KEYS.contains(&k.as_str())) {
+        return None;
+    }
+    let text = extract_command_output(raw_output, "", None);
+    (!text.is_empty()).then_some(text)
+}
+
+fn extract_mcp_content_items(
+    content: &Value,
+    raw_output: &Value,
+    existing: Option<&Value>,
+) -> Vec<Value> {
+    let mut parts = Vec::new();
+    for entry in content.as_array().into_iter().flatten() {
+        if entry["type"] == "diff" {
+            continue;
+        }
+        push_tool_content_part(entry, &mut parts);
+    }
+    if !parts.is_empty() {
+        return parts;
+    }
+    if let Some(text) = extract_command_output_wrapper(raw_output) {
+        return vec![json!({ "type": "text", "text": text })];
+    }
+    extract_tool_content_items(content, raw_output, existing)
+}
+
+fn build_mcp_tool_item(
+    item_id: &str,
+    server: String,
+    mcp_tool: String,
+    kind: &str,
+    title: &str,
+    status: &str,
+    started_at: u64,
+    completed_at: Option<u64>,
+    raw_input: Value,
+    raw_output: Value,
+    content: &Value,
+    existing: Option<&Value>,
+) -> Value {
+    let mut arguments = if let Some(obj) = raw_input.as_object() {
+        Value::Object(obj.clone())
+    } else {
+        json!({})
+    };
+    if arguments["title"].is_null() {
+        arguments["title"] = json!(title);
+    }
+    let content_items = extract_mcp_content_items(content, &raw_output, existing);
+    let mut item = json!({
+        "id": item_id,
+        "type": "mcpToolCall",
+        "source": "antigravity",
+        "server": server,
+        "tool": mcp_tool,
+        "arguments": arguments,
+        "status": status,
+        "startedAtMs": started_at,
+    });
+    attach_acp_tool_meta(&mut item, kind, title, raw_input, raw_output);
+    if !content_items.is_empty() || status == "failed" {
+        item["result"] = json!({
+            "content": content_items,
+            "isError": status == "failed",
+        });
+    }
+    if let Some(at) = completed_at {
+        item["completedAtMs"] = json!(at);
+    }
+    item
+}
+
 fn extract_web_search_query(raw_input: &Value, title: &str, existing: Option<&Value>) -> String {
     if let Some(q) = raw_input["query"]
         .as_str()
@@ -1839,6 +2003,26 @@ fn project_tool_call(
             &tool_name,
         )
     };
+
+    // MCP 工具判定须先于 `kind == "execute"`：agy acp 会把 `call_mcp_tool` 标为 `kind: "execute"` + `title: "MCP Tool <name>"`。
+    if let Some((server, mcp_tool)) =
+        resolve_acp_mcp_target(update, existing, &tool_name, title, &raw_input)
+    {
+        return build_mcp_tool_item(
+            item_id,
+            server,
+            mcp_tool,
+            kind,
+            title,
+            status,
+            started_at,
+            completed_at,
+            raw_input,
+            raw_output,
+            &update["content"],
+            existing,
+        );
+    }
 
     if kind == "execute" {
         let command = raw_input["CommandLine"]
@@ -1963,30 +2147,6 @@ fn project_tool_call(
     }
 
     let content_items = extract_tool_content_items(&update["content"], &raw_output, existing);
-
-    if let Some((server, mcp_tool)) = split_mcp_tool_name(&tool_name) {
-        let mut item = json!({
-            "id": item_id,
-            "type": "mcpToolCall",
-            "source": "antigravity",
-            "server": server,
-            "tool": mcp_tool,
-            "arguments": arguments,
-            "status": status,
-            "startedAtMs": started_at,
-        });
-        attach_acp_tool_meta(&mut item, kind, title, raw_input, raw_output);
-        if !content_items.is_empty() || status == "failed" {
-            item["result"] = json!({
-                "content": content_items,
-                "isError": status == "failed",
-            });
-        }
-        if let Some(at) = completed_at {
-            item["completedAtMs"] = json!(at);
-        }
-        return item;
-    }
 
     let result_text = if !content_text.is_empty() {
         content_text

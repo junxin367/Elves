@@ -4332,3 +4332,44 @@ fn planner_response_places_reply_before_tool_calls_and_preserves_batch_slot_back
         "agentMessage 前置后，后续 GENERIC 槽位游标仍须精确回填 ask_question 答案"
     );
 }
+
+#[test]
+fn call_mcp_tool_local_transcript_projects_to_mcp_tool_call() {
+    let compact = project_local_tool_call(
+        3,
+        0,
+        &json!({
+            "name": "call_mcp_tool",
+            "args": {
+                "ServerName": "\"cua-driver\"",
+                "ToolName": "\"get_browser_state\"",
+                "Arguments": "{}"
+            }
+        }),
+        false,
+        "completed",
+    )
+    .expect("紧凑转录 call_mcp_tool 应投影成功");
+    assert_eq!(compact["type"], "mcpToolCall");
+    assert_eq!(compact["source"], "antigravity");
+    assert_eq!(compact["server"], "cua-driver");
+    assert_eq!(compact["tool"], "get_browser_state");
+
+    let full = project_local_tool_call(
+        4,
+        1,
+        &json!({
+            "name": "call_mcp_tool",
+            "args": {
+                "server_name": "fastsh",
+                "tool_name": "run_batch"
+            }
+        }),
+        false,
+        "completed",
+    )
+    .expect("完整转录 call_mcp_tool 应投影成功");
+    assert_eq!(full["type"], "mcpToolCall");
+    assert_eq!(full["server"], "fastsh");
+    assert_eq!(full["tool"], "run_batch");
+}

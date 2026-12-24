@@ -1072,6 +1072,24 @@ pub(super) fn project_local_tool_call(
                 "status": initial_status,
             }))
         }
+        "call_mcp_tool" => {
+            // 与实时 ACP 投影保持一致：解包紧凑转录的双层 JSON 引号，将 `call_mcp_tool` 归为 mcpToolCall。
+            let server = crate::antigravity::subagents::unwrap_arg_string(&args["ServerName"])
+                .or_else(|| crate::antigravity::subagents::unwrap_arg_string(&args["server_name"]))
+                .unwrap_or_else(|| "mcp".to_owned());
+            let tool = crate::antigravity::subagents::unwrap_arg_string(&args["ToolName"])
+                .or_else(|| crate::antigravity::subagents::unwrap_arg_string(&args["tool_name"]))
+                .unwrap_or_else(|| name.to_owned());
+            Some(json!({
+                "id": id,
+                "type": "mcpToolCall",
+                "source": "antigravity",
+                "server": server,
+                "tool": tool,
+                "arguments": args,
+                "status": initial_status,
+            }))
+        }
         _ if name.starts_with("mcp__") || name.starts_with("mcp_") => {
             let stripped = name
                 .strip_prefix("mcp__")

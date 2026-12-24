@@ -408,6 +408,85 @@ fn agy_acp_resolves_native_tool_names_web_search_mcp_and_content_items() {
     assert_eq!(mcp_item["tool"], "get_design");
     assert_eq!(mcp_item["result"]["content"][0]["text"], "design-ok");
     assert_eq!(mcp_item["result"]["isError"], false);
+
+    // 5. agy acp 以 kind="execute" + title="MCP Tool <name>" 下发的 call_mcp_tool 须投影为 mcpToolCall，
+    //    解包包裹型 rawOutput.output 为纯文本，并在后续精简增量更新中保持 mcpToolCall 不回退。
+    let agy_mcp_start = project_tool_call(
+        "agy-tool-call-mcp",
+        None,
+        &json!({
+            "kind": "execute",
+            "title": "MCP Tool get_browser_state",
+            "status": "in_progress",
+            "rawInput": {},
+        }),
+        140,
+    );
+    assert_eq!(agy_mcp_start["type"], "mcpToolCall");
+    assert_eq!(agy_mcp_start["source"], "antigravity");
+    assert_eq!(agy_mcp_start["server"], "mcp");
+    assert_eq!(agy_mcp_start["tool"], "get_browser_state");
+    assert_eq!(
+        agy_mcp_start["arguments"]["title"],
+        "MCP Tool get_browser_state"
+    );
+
+    let agy_mcp_done = project_tool_call(
+        "agy-tool-call-mcp",
+        Some(&agy_mcp_start),
+        &json!({
+            "status": "completed",
+            "rawOutput": { "output": "refused (browser_route_unavailable)\nNext: use accessibility tree", "exitCode": 1 },
+        }),
+        150,
+    );
+    assert_eq!(agy_mcp_done["type"], "mcpToolCall");
+    assert_eq!(
+        agy_mcp_done["result"]["content"][0]["text"],
+        "refused (browser_route_unavailable)\nNext: use accessibility tree"
+    );
+    assert_eq!(agy_mcp_done["result"]["isError"], false);
+
+    // 6. 含 ServerName/ToolName 的 execute MCP 调用提取真实服务器名与工具名，且业务 JSON rawOutput 保留原样。
+    let agy_mcp_named = project_tool_call(
+        "agy-tool-call-mcp-named",
+        None,
+        &json!({
+            "kind": "execute",
+            "title": "MCP Tool list_windows",
+            "status": "failed",
+            "rawInput": { "ServerName": "cua-driver", "ToolName": "list_windows" },
+            "rawOutput": { "output": "err", "code": "E_FAIL" },
+        }),
+        160,
+    );
+    assert_eq!(agy_mcp_named["type"], "mcpToolCall");
+    assert_eq!(agy_mcp_named["server"], "cua-driver");
+    assert_eq!(agy_mcp_named["tool"], "list_windows");
+    assert_eq!(agy_mcp_named["result"]["isError"], true);
+    let named_text = agy_mcp_named["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        named_text.contains("\"code\": \"E_FAIL\""),
+        "含业务字段的 rawOutput 对象不得被 output 包裹解包丢弃：{named_text}"
+    );
+
+    // 7. 含显式 CommandLine 的 execute 调用绝不得被误判为 mcpToolCall。
+    let real_cmd = project_tool_call(
+        "agy-tool-real-cmd",
+        None,
+        &json!({
+            "kind": "execute",
+            "title": "MCP Tool echo",
+            "status": "completed",
+            "rawInput": { "CommandLine": "echo MCP Tool test" },
+            "rawOutput": "MCP Tool test",
+        }),
+        170,
+    );
+    assert_eq!(real_cmd["type"], "commandExecution");
+    assert_eq!(real_cmd["command"], "echo MCP Tool test");
 }
 
 #[test]

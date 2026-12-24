@@ -690,7 +690,9 @@ export function resolveActivityStepDisplayMeta(step: ActivityStepItem, backgroun
   const isRunning = isStepInProgress(step.status);
   const isFailed = step.status === "failed";
   const isInterrupted = step.status === "interrupted";
-  const isCompactSummary = isGenericTool || kind === "reasoning";
+  // 用户要求（2026-12-24）：第 3 层 command 行（含 Antigravity 以 commandExecution 呈现的 MCP Tool 行与普通命令行）
+  // 与 genericTool / reasoning 统一使用紧凑摘要，折叠箭头紧随文字或状态标签右侧 6px，不再被 flex-1 推至最右端。
+  const isCompactSummary = isGenericTool || kind === "reasoning" || kind === "command";
   const showChevron = isGenericTool || kind === "command" || kind === "reasoning";
   const hideReasoningGlyph = kind === "reasoning" && !isRunning;
 

@@ -1246,6 +1246,63 @@ function SceneLpkTranscript02() {
     [mobileHitState.longTitle, mobileHitState.running],
   );
 
+  const chevronAlignSteps = useMemo(
+    () => [
+      {
+        id: "align-generic",
+        kind: "dynamicToolCall" as const,
+        tool: "read_file",
+        arguments: { path: "apps/list_windows.json" },
+        title: "读取文件 · list_windows.json",
+        status: "completed" as const,
+        source: "antigravity",
+      },
+      {
+        id: "align-cmd-mcp",
+        kind: "command" as const,
+        title: "MCP Tool list_windows",
+        command: "MCP Tool list_windows",
+        status: "completed" as const,
+        output: "ok",
+      },
+      {
+        id: "align-cmd-status",
+        kind: "command" as const,
+        title: "MCP Tool chk",
+        command: "MCP Tool chk",
+        status: "failed" as const,
+        exitCode: 1,
+        output: "err",
+      },
+      {
+        id: "align-cmd-empty",
+        kind: "command" as const,
+        title: "",
+        command: "",
+        status: "completed" as const,
+        output: "",
+      },
+      {
+        id: "align-cmd-long",
+        kind: "command" as const,
+        title: "MCP Tool long_command",
+        command:
+          "MCP Tool execute_very_long_browser_automation_action_with_parameters --target=main-window --selector=very-long-selector-name-for-truncation-verification-0123456789abcdef",
+        status: "completed" as const,
+        exitCode: 2,
+        output: "done",
+      },
+      {
+        id: "align-reasoning",
+        kind: "reasoning" as const,
+        title: "已完成思考",
+        status: "completed" as const,
+        detail: "分析过程明细",
+      },
+    ],
+    [],
+  );
+
   React.useEffect(() => {
     (window as any).__sceneLpk02 = {
       setSteerState: (next: any) => setSteerState(next),
@@ -1361,6 +1418,9 @@ function SceneLpkTranscript02() {
             showSummary={false}
             defaultOpen={false}
           />
+        </div>
+        <div id="lp0617-step-chevron-align" style={{ width: 640, maxWidth: "100%" }}>
+          <ActivityGroup groupId="act-step-chevron-align" steps={chevronAlignSteps} running={false} collapsible={false} showSummary={false} defaultOpen={true} />
         </div>
       </div>
     </div>
@@ -5803,6 +5863,102 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
           document.documentElement.classList.remove('dark');
           window.__sceneLpk02?.setMobileHitState?.({ shellMode: 'none', longTitle: false, running: false });
         })()`)
+          .catch(() => {});
+        await setViewport(1280, 860, false).catch(() => {});
+      }
+    });
+
+    await t.test("9h. 第 3 层 command / MCP 执行行折叠箭头紧随文字右侧，与 genericTool / reasoning 对齐（桌面 & 手机、浅/深色）", async () => {
+      await switchScene("lpk-transcript-02", "#lp0617-step-chevron-align");
+      try {
+        const cases = [
+          { label: "PC-浅色", width: 1280, height: 860, mobile: false, theme: "light", hostWidth: 640 },
+          { label: "PC-深色", width: 1280, height: 860, mobile: false, theme: "dark", hostWidth: 640 },
+          { label: "手机-浅色", width: 390, height: 844, mobile: true, theme: "light", hostWidth: 340 },
+          { label: "手机-深色", width: 390, height: 844, mobile: true, theme: "dark", hostWidth: 340 },
+        ];
+        for (const c of cases) {
+          await setViewport(c.width, c.height, c.mobile);
+          await cdp.eval(`(() => {
+            document.documentElement.dataset.theme = ${JSON.stringify(c.theme)};
+            document.documentElement.classList.toggle('dark', ${JSON.stringify(c.theme === "dark")});
+            const host = document.querySelector('#lp0617-step-chevron-align');
+            if (host) host.style.width = '${c.hostWidth}px';
+            window.__sceneLpk02?.syncThemeFromDom?.();
+          })()`);
+          await cdp.eval(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+
+          const rows = await cdp.eval(`(() => {
+            const host = document.querySelector('#lp0617-step-chevron-align');
+            const ids = ['align-generic', 'align-cmd-mcp', 'align-cmd-status', 'align-cmd-empty', 'align-cmd-long', 'align-reasoning'];
+            return ids.map(id => {
+              const details = host?.querySelector(\`details[data-step-id="\${id}"]\`);
+              const summary = details?.querySelector(':scope > summary');
+              const chevron = summary?.querySelector(':scope > .tool-chevron, :scope > .command-chevron');
+              const desc = summary?.querySelector('.tool-description');
+              const status = summary?.querySelector('.tool-status-label');
+              if (!details || !summary || !chevron) return { id, missing: true };
+              const dr = details.getBoundingClientRect();
+              const sr = summary.getBoundingClientRect();
+              const cr = chevron.getBoundingClientRect();
+              const prev = chevron.previousElementSibling;
+              const pr = prev ? prev.getBoundingClientRect() : null;
+              return {
+                id,
+                open: details.open,
+                detailsWidth: Math.round(dr.width),
+                detailsRight: Math.round(dr.right),
+                summaryWidth: Math.round(sr.width),
+                summaryRight: Math.round(sr.right),
+                chevronLeft: Math.round(cr.left),
+                chevronRight: Math.round(cr.right),
+                gapToPrev: pr ? cr.left - pr.right : null,
+                descTruncated: desc ? desc.scrollWidth > desc.clientWidth + 1 : false,
+                statusVisible: status ? status.getBoundingClientRect().width > 0 : null,
+                statusRight: status ? Math.round(status.getBoundingClientRect().right) : null,
+                overflowX: sr.right > dr.right + 1 || cr.right > dr.right + 1,
+              };
+            });
+          })()`);
+
+          for (const row of rows) {
+            assert.equal(Boolean(row.missing), false, `${c.label} ${row.id} 必须渲染完整折叠行与箭头`);
+            assert.equal(row.overflowX, false, `${c.label} ${row.id} 不得横向溢出父容器：${JSON.stringify(row)}`);
+            assert.ok(
+              row.gapToPrev !== null && Math.abs(row.gapToPrev - 6) <= 1.2,
+              `${c.label} ${row.id} 折叠箭头须紧跟前一个可见元素右侧 6px：${JSON.stringify(row)}`,
+            );
+            if (row.id !== "align-cmd-long") {
+              assert.ok(
+                row.summaryRight < row.detailsRight - 20,
+                `${c.label} ${row.id} 折叠摘要应保持 fit-content，不得把箭头推到最右侧：${JSON.stringify(row)}`,
+              );
+            } else {
+              assert.equal(row.descTruncated, true, `${c.label} 超长 command 文本必须单行省略：${JSON.stringify(row)}`);
+              assert.equal(row.statusVisible, true, `${c.label} 超长 command 状态标签必须保持可见：${JSON.stringify(row)}`);
+              assert.ok(row.chevronLeft >= (row.statusRight ?? 0), `${c.label} 超长 command 箭头不得被文字或状态标签挤压重叠：${JSON.stringify(row)}`);
+            }
+          }
+        }
+
+        // 点击展开/收起交互核验
+        await cdp.eval(`document.querySelector('#lp0617-step-chevron-align details[data-step-id="align-cmd-mcp"] > summary').click()`);
+        await waitForPageCondition(cdp, `document.querySelector('#lp0617-step-chevron-align details[data-step-id="align-cmd-mcp"]')?.open === true`, {
+          timeoutMs: 2000,
+        });
+        await cdp.eval(`document.querySelector('#lp0617-step-chevron-align details[data-step-id="align-cmd-mcp"] > summary').click()`);
+        await waitForPageCondition(cdp, `document.querySelector('#lp0617-step-chevron-align details[data-step-id="align-cmd-mcp"]')?.open === false`, {
+          timeoutMs: 2000,
+        });
+      } finally {
+        await cdp
+          .eval(`(() => {
+            document.documentElement.dataset.theme = 'light';
+            document.documentElement.classList.remove('dark');
+            const host = document.querySelector('#lp0617-step-chevron-align');
+            if (host) host.style.width = '640px';
+            window.__sceneLpk02?.syncThemeFromDom?.();
+          })()`)
           .catch(() => {});
         await setViewport(1280, 860, false).catch(() => {});
       }
