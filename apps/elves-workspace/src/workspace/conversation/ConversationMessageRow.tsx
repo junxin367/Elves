@@ -350,6 +350,7 @@ function InlineMessageEditorSlot({ props }: { readonly props: MessageRowProps })
         onSave={props.onSaveMessageEdit!}
         onCancel={props.onCancelMessageEdit!}
         onClearError={props.onClearEditingError}
+        onWarmInput={props.onWarmMessageEdit}
         onJumpToQuoteSource={props.onJumpToQuoteSource}
         onLaunchOnboardingTerminal={props.onLaunchEditingOnboardingTerminal}
         onCopyOnboardingCommand={props.onCopyEditingOnboardingCommand}

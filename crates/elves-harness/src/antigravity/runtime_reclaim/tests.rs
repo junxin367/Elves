@@ -1185,7 +1185,7 @@ async fn reclaim_closes_warm_only_host_after_short_warm_idle_and_keeps_used_host
     // 1) 仅预热、未挂载过会话的宿主（warm_only=true）。
     let warm_res = service
         .acp_pool
-        .warm_host_if_absent(warm_key.clone(), "", || make_bundle(warm_key.clone()))
+        .warm_host_if_absent(warm_key.clone(), "", None, || make_bundle(warm_key.clone()))
         .await
         .unwrap();
     assert_eq!(warm_res, super::super::acp_pool::WarmHostResult::Warmed);

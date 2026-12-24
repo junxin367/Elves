@@ -52,6 +52,7 @@ export interface MessageEditInlineProps {
   readonly onSave: (payload: MessageEditSavePayload) => void;
   readonly onCancel: () => void;
   readonly onClearError?: () => void;
+  readonly onWarmInput?: (text: string) => void;
   readonly onJumpToQuoteSource?: (quote: TopQuoteCard) => void;
   readonly onLaunchOnboardingTerminal?: () => void | Promise<void>;
   readonly onCopyOnboardingCommand?: (command: string) => boolean | Promise<boolean>;
@@ -201,6 +202,7 @@ export function MessageEditInline({
   onSave,
   onCancel,
   onClearError,
+  onWarmInput,
   onJumpToQuoteSource,
   onLaunchOnboardingTerminal,
   onCopyOnboardingCommand,
@@ -342,9 +344,11 @@ export function MessageEditInline({
   const handleChange = (event: ChangeEvent<HTMLTextAreaElement>) => {
     const inputType = String((event.nativeEvent as InputEvent | undefined)?.inputType ?? "");
     nextFollowEndRef.current = !["historyUndo", "historyRedo"].includes(inputType);
-    setText(event.target.value);
+    const nextText = event.target.value;
+    setText(nextText);
     setLocalValidationError("");
     onClearError?.();
+    onWarmInput?.(nextText);
   };
 
   const handleRemoveQuote = useCallback(
@@ -387,6 +391,7 @@ export function MessageEditInline({
         setText(nextValue);
         setLocalValidationError("");
         onClearError?.();
+        onWarmInput?.(nextValue);
       },
     });
   };

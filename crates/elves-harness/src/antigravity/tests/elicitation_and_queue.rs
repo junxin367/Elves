@@ -1374,18 +1374,19 @@ async fn warm_target_in_skips_missing_project_and_reuses_live_pool_host() {
         crate::instance_settings::antigravity_auto_compact_override(&ag.directory, &inst_id)
             .unwrap(),
     );
-    let dummy_client = crate::antigravity::acp::AcpClient::test_closed_writer();
+    let make_dummy_bundle =
+        |k: crate::antigravity::acp_pool::HostKey| crate::antigravity::acp_pool::ReadyHostBundle {
+            key: k,
+            client: crate::antigravity::acp::AcpClient::test_closed_writer(),
+            init: json!(null),
+            auth: json!(null),
+            gemini_root: None,
+            account: None,
+        };
     let pre = ag
         .acp_pool
-        .warm_host_if_absent(host_key.clone(), "", || async {
-            Ok(crate::antigravity::acp_pool::ReadyHostBundle {
-                key: host_key.clone(),
-                client: dummy_client,
-                init: json!(null),
-                auth: json!(null),
-                gemini_root: None,
-                account: None,
-            })
+        .warm_host_if_absent(host_key.clone(), "", None, || async {
+            Ok(make_dummy_bundle(host_key.clone()))
         })
         .await
         .unwrap();
@@ -1410,7 +1411,76 @@ async fn warm_target_in_skips_missing_project_and_reuses_live_pool_host() {
         })
     );
 
-    // 3) storage_failed 时与其他入口一致返回 503。
+    // 3) 行内编辑预热（intent="edit"）：已有空闲主会话尚无干净宿主时 has_clean_host_for_edit 为 false；
+    //    当池中备好干净 warm_only 宿主后，has_clean_host_for_edit 与 warm_session_for_thread(intent="edit") 均直接命中。
+    let tid = "antigravity-audit";
+    {
+        let mut saved = ag.saved.lock().await;
+        let conv = saved.conversations.get_mut(tid).unwrap();
+        conv.cwd = project_cwd.clone();
+        conv.linux_cwd = project_cwd.clone();
+    }
+    let edit_conv = ag.conversation(tid).await.unwrap();
+    assert!(
+        !ag.has_clean_host_for_edit(&edit_conv, false).await,
+        "无干净同组宿主时 has_clean_host_for_edit 应返回 false"
+    );
+    let clean_edit_key = ag
+        .resolve_host_launch_spec(&edit_conv, false)
+        .await
+        .unwrap()
+        .key;
+    ag.acp_pool
+        .warm_host_if_absent(clean_edit_key.clone(), "", None, || async {
+            Ok(make_dummy_bundle(clean_edit_key.clone()))
+        })
+        .await
+        .unwrap();
+    assert!(
+        ag.has_clean_host_for_edit(&edit_conv, false).await,
+        "池中存在未加载过本 native_id 的干净宿主时 has_clean_host_for_edit 应返回 true"
+    );
+    // 边界：多轮会话存在未确认队列消息时，编辑预热必须与 ensure_idle_for_edit 对齐返回 not-idle。
+    {
+        let mut saved = ag.saved.lock().await;
+        let conv = saved.conversations.get_mut(tid).unwrap();
+        conv.turns.push(json!({"id": "turn-1", "items": []}));
+        conv.turns.push(json!({"id": "turn-2", "items": []}));
+        conv.remote_queue
+            .messages
+            .push(crate::antigravity::queue::QueuedMessage {
+                id: "q-unconfirmed".into(),
+                payload: json!({"prompt": "待确认"}),
+                compact: false,
+                created_at: 1,
+                state: "unknown".into(),
+                reason: String::new(),
+                manual_paused: false,
+                direct: false,
+            });
+    }
+    let edit_warm_unconfirmed = ag
+        .warm_session_for_thread(tid, &json!({ "intent": "edit" }), &auth)
+        .await
+        .unwrap();
+    assert_eq!(edit_warm_unconfirmed["reason"], json!("not-idle"));
+    ag.saved
+        .lock()
+        .await
+        .conversations
+        .get_mut(tid)
+        .unwrap()
+        .remote_queue
+        .messages
+        .clear();
+
+    let edit_warm_res = ag
+        .warm_session_for_thread(tid, &json!({ "intent": "edit" }), &auth)
+        .await
+        .unwrap();
+    assert_eq!(edit_warm_res["reason"], json!("already-warm"));
+
+    // 4) storage_failed 时与其他入口一致返回 503。
     ag.storage_failed.store(true, Ordering::Release);
     let blocked = ag
         .warm_target_in(config, &project_cwd, &json!({}), &auth)

@@ -135,7 +135,9 @@ impl Antigravity {
         // 跨后端统一会话预热：在获取会话写锁之前执行，只预热共享 `AcpHost`（经 `AcpPool::starting` singleflight 去重），
         // 绝不阻塞同会话的发送/改名/删会话等写操作，且外部占用探测异常时静默跳过不抛错。
         if action == Some(CommandAction::WarmSession) {
-            return self.warm_session_for_thread(id, authorization).await;
+            return self
+                .warm_session_for_thread(id, payload, authorization)
+                .await;
         }
 
         let lock = self.lock(id).await;
@@ -226,7 +228,7 @@ impl Antigravity {
                     .await
             }
             CommandAction::WarmSession => {
-                self.warm_session_for_thread(ctx.id, ctx.authorization)
+                self.warm_session_for_thread(ctx.id, ctx.payload, ctx.authorization)
                     .await
             }
             CommandAction::Compact => self.cmd_compact(&ctx).await,
@@ -788,21 +790,27 @@ impl Antigravity {
             before_transcript_len,
             &prepared.original_text,
         );
-        // 用户要求（2026-12-03）优化 Antigravity 历史编辑响应速度：
-        // 实测 `agy acp` 冷启动耗时 90% 以上在 `initialize + authenticate`（3.3–11.6s），且此阶段不触碰任何会话 `.db` 或锁；
-        // 预热仍与 `/rewind` TUI 并行，但必须在 `openpty` 返回并通知就绪后再启动，
-        // 因为 Windows ConPTY 创建期间的临时可继承句柄会被并发子进程继承并导致 PTY 收尾阻塞。
+        // 用户要求（2026-12-03 & 2026-12-24）优化 Antigravity 历史编辑响应速度：
+        // 若编辑框打开期间的统一预热（或同项目其他会话）已在 `AcpPool` 备好未加载过本 `native_id` 的干净宿主
+        // （或同分组 singleflight 正在启动中），跳过冗余的 `prewarm_acp_client` 避免多起 350MB 进程并彻底规避
+        // ConPTY 句柄并发竞争；否则照常在 `openpty` 就绪后与 `/rewind` TUI 并行拉起新 ACP 宿主兜底。
+        let will_clear_to_new = prepared.target_idx == 0;
+        let reuse_clean_pool_host = self.has_clean_host_for_edit(&c, will_clear_to_new).await;
         let (pty_ready_tx, pty_ready_rx) = tokio::sync::oneshot::channel();
-        let mut prewarm_task = AbortOnDrop::new(tokio::spawn({
-            let service = self.clone();
-            let prewarm_conv = c.clone();
-            async move {
-                run_prewarm_after_pty_ready(pty_ready_rx, || async move {
-                    service.prewarm_acp_client(&prewarm_conv, false).await
-                })
-                .await
-            }
-        }));
+        let mut prewarm_task = (!reuse_clean_pool_host).then(|| {
+            AbortOnDrop::new(tokio::spawn({
+                let service = self.clone();
+                let prewarm_conv = c.clone();
+                async move {
+                    run_prewarm_after_pty_ready(pty_ready_rx, || async move {
+                        service
+                            .prewarm_acp_client(&prewarm_conv, will_clear_to_new)
+                            .await
+                    })
+                    .await
+                }
+            }))
+        });
         let rewind_spec = c.build_rewind_target_spec(prepared.target_idx, &prepared.original_text);
         let outcome = match self
             .rewind_target_via_tui(&c, &rewind_spec, pty_ready_tx)
@@ -810,7 +818,9 @@ impl Antigravity {
         {
             Ok(outcome) => outcome,
             Err(err) => {
-                if let Some(handle) = prewarm_task.take() {
+                if let Some(mut task) = prewarm_task.take()
+                    && let Some(handle) = task.take()
+                {
                     if handle.is_finished() {
                         if let Ok(Ok(prewarmed)) = handle.await {
                             prewarmed.bundle.client.close().await;
@@ -828,7 +838,7 @@ impl Antigravity {
             "method": "thread/editProgress",
             "params": { "threadId": id, "stage": "reconnecting" }
         }));
-        let prewarmed = match prewarm_task.take() {
+        let prewarmed = match prewarm_task.take().and_then(|mut task| task.take()) {
             Some(handle) => match handle.await {
                 Ok(Ok(client)) => Some(client),
                 Ok(Err(_)) | Err(_) => None,

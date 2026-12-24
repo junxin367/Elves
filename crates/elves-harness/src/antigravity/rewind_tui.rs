@@ -9,8 +9,9 @@ mod picker;
 use super::acp::EnvConfig;
 use super::quota_tui::{
     AGY_DISABLE_AUTO_UPDATE_ENV, AGY_DISABLE_AUTO_UPDATE_VALUE, ReaderShutdownOutcome,
-    WslTempDirCleanup, cleanup_wsl_dir_path, hidden_conpty_command, join_pty_reader_bounded,
-    normalize_trusted_workspace_path, run_wsl_file_command, wsl_temp_directory,
+    WslTempDirCleanup, cleanup_wsl_dir_path_with_term_wait, hidden_conpty_command,
+    join_pty_reader_bounded, normalize_trusted_workspace_path, run_wsl_file_command,
+    wsl_temp_directory,
 };
 use anyhow::{Context, bail, ensure};
 use base64::Engine;
@@ -75,7 +76,14 @@ const NATIVE_IN_PLACE_SETTLE_WINDOW: Duration = Duration::from_millis(300);
 const QUIET_BEFORE_CONFIRM: Duration = Duration::from_millis(350);
 const MAX_DRAIN_BEFORE_CONFIRM: Duration = Duration::from_millis(1500);
 const IN_PLACE_SETTLE_WINDOW: Duration = Duration::from_millis(900);
-const GRACEFUL_EXIT_TIMEOUT: Duration = Duration::from_millis(2500);
+// 用户要求（2026-12-24）优化 AGY 历史消息编辑时长：
+// 实测 `agy 1.6.4` TUI 启动内置 Language Server 后优雅退出固定耗时 2.8–3.9s，原 2500ms 同步等待导致
+// 64/64 次真实编辑 100% 撞满 2.65s 超时后仍由 `Drop` 终止进程树；而 `RewoundInPlace` 在到达此处前已
+// 完成 `statusLine` 新态确认与 300/900ms 稳态落盘窗口，同步路径改为短等 250ms 未自退即由 `Drop` 释放
+// OS 级 `presence` 锁与 `.db` 句柄；后台异步路径（`ClearedToNewSession`）不阻塞用户，放宽至 4500ms 优雅退出。
+const IN_PLACE_GRACEFUL_EXIT_TIMEOUT: Duration = Duration::from_millis(250);
+const BACKGROUND_GRACEFUL_EXIT_TIMEOUT: Duration = Duration::from_millis(4500);
+const REWIND_WSL_CLEANUP_TERM_WAIT_MS: u64 = 150;
 pub(crate) const ONBOARDING_REQUIRED_ERROR_CODE: &str = "agyOnboardingRequired";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1123,16 +1131,34 @@ impl RewindTerminal {
         Ok((last_token, changes))
     }
 
+    /// 返回优雅退出按键序列（每步为 `(发送字节, 发送后等待毫秒)`）与进程自退等待上限。
+    /// `Esc` 与 `Ctrl+C` 必须分离发送（粘连 `b"\x1b\x03"` 会被 Ink 解析器吞掉首次退出），
+    /// 且严禁发送回车，避免误提交回填进输入框的旧消息。
+    fn graceful_exit_plan(relaxed: bool) -> (u64, &'static [(&'static [u8], u64)], Duration, u64) {
+        static IN_PLACE_STEPS: &[(&[u8], u64)] = &[(b"\x1b", 40), (b"\x03", 60), (b"\x03", 0)];
+        static BACKGROUND_STEPS: &[(&[u8], u64)] =
+            &[(b"\x1b", 60), (b"\x03", 220), (b"\x03", 220), (b"\x03", 0)];
+        if relaxed {
+            (250, BACKGROUND_STEPS, BACKGROUND_GRACEFUL_EXIT_TIMEOUT, 50)
+        } else {
+            (50, IN_PLACE_STEPS, IN_PLACE_GRACEFUL_EXIT_TIMEOUT, 20)
+        }
+    }
+
     fn graceful_exit_and_drop(mut self, relaxed: bool) {
-        // 留出落盘窗口，并用 Esc + Ctrl+C 优雅退出（绝不再发回车，避免误提交已回填进输入框的旧消息）。
-        let initial_wait = if relaxed { 250 } else { 80 };
-        let ctrl_c_gap = if relaxed { 150 } else { 60 };
-        let poll_ms = if relaxed { 50 } else { 20 };
+        let (initial_wait, steps, exit_timeout, poll_ms) = Self::graceful_exit_plan(relaxed);
         std::thread::sleep(Duration::from_millis(initial_wait));
-        let _ = self.send(b"\x1b\x03");
-        std::thread::sleep(Duration::from_millis(ctrl_c_gap));
-        let _ = self.send(b"\x03");
-        let exit_deadline = Instant::now() + GRACEFUL_EXIT_TIMEOUT;
+        for &(bytes, delay_ms) in steps {
+            if matches!(self.child.try_wait(), Ok(Some(_)) | Err(_)) {
+                drop(self);
+                return;
+            }
+            let _ = self.send(bytes);
+            if delay_ms > 0 {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+        }
+        let exit_deadline = Instant::now() + exit_timeout;
         while Instant::now() < exit_deadline {
             if matches!(self.child.try_wait(), Ok(Some(_)) | Err(_)) {
                 break;
@@ -2226,7 +2252,11 @@ impl Drop for RewindTerminal {
         drop(self.master.take());
         let reader_outcome = self.reader.take().map(join_pty_reader_bounded);
         if !self.config.is_local() {
-            cleanup_wsl_dir_path(&self.config, &self.wsl_directory());
+            cleanup_wsl_dir_path_with_term_wait(
+                &self.config,
+                &self.wsl_directory(),
+                REWIND_WSL_CLEANUP_TERM_WAIT_MS,
+            );
         }
         let reader_handling = match reader_outcome {
             Some(ReaderShutdownOutcome::ReaderCancelled) => {
@@ -3397,5 +3427,36 @@ Keyboard: ↑/↓ Navigate  enter Select  esc Cancel";
             "statusline error lowercase only"
         ));
         assert!(!is_statusline_error_output(""));
+    }
+
+    #[test]
+    fn graceful_exit_plan_separates_esc_from_ctrl_c_never_submits_enter_and_bounds_in_place_wait() {
+        let (in_place_init, in_place_steps, in_place_timeout, _) =
+            RewindTerminal::graceful_exit_plan(false);
+        let (bg_init, bg_steps, bg_timeout, _) = RewindTerminal::graceful_exit_plan(true);
+        assert!(in_place_init <= 100);
+        assert!(
+            in_place_timeout <= Duration::from_millis(300),
+            "同步 RewoundInPlace 退出上限应控制在 300ms 以内，避免复现固定白等 2.5s"
+        );
+        assert!(
+            bg_timeout >= Duration::from_secs(4),
+            "异步后台 ClearedToNewSession 清理应留足 agy 优雅退出窗口"
+        );
+        assert!(bg_init >= in_place_init);
+        for steps in [in_place_steps, bg_steps] {
+            for &(bytes, _) in steps {
+                assert!(
+                    !bytes.contains(&b'\r') && !bytes.contains(&b'\n'),
+                    "退出按键序列严禁包含回车，避免误提交已回填进输入框的旧消息"
+                );
+                assert_ne!(
+                    bytes, b"\x1b\x03",
+                    "Esc 与 Ctrl+C 必须分离发送，防止被 Ink 解析器吞掉首次退出"
+                );
+            }
+            let ctrl_c_count = steps.iter().filter(|&&(b, _)| b == b"\x03").count();
+            assert!(ctrl_c_count >= 2, "至少发送两次独立 Ctrl+C");
+        }
     }
 }

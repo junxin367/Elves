@@ -18,6 +18,24 @@ use crate::{ApiError, notification_thread_id};
 /// 前端按 90 秒节流续期，服务端 120 秒收回，既避免持续打字反复冷启，又防止弃写时长期占用内存。
 pub(crate) const WARM_IDLE_RECLAIM: Duration = Duration::from_secs(120);
 
+/// `warmSession` 预热意图（跨三后端统一口径）：
+/// - `Default`：普通输入或新建会话预热，可复用当前健康热宿主/连接；
+/// - `Edit`：历史已发送消息行内编辑预热（仅限已有 `threadId`）；对需要回退后切到干净宿主的引擎（如 AGY），
+///   跳过曾加载过目标 `native_id` 的旧宿主并预热干净的 `warm_only` 宿主，且绝不提前降级旧宿主。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WarmIntent {
+    Default,
+    Edit,
+}
+
+/// 从已通过白名单校验的 `warmSession` 载荷解析预热意图。
+pub(crate) fn parse_warm_intent(payload: &Value) -> WarmIntent {
+    match payload.get("intent").and_then(Value::as_str) {
+        Some("edit") => WarmIntent::Edit,
+        _ => WarmIntent::Default,
+    }
+}
+
 /// `warmSession` 静默跳过的标准原因枚举（跨三后端统一口径）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WarmSkipReason {
@@ -100,7 +118,7 @@ impl WarmOutcome {
 
 /// 校验 `POST /api/action/warmSession` 载荷白名单与基础字段格式。
 /// 允许目标形态：
-/// 1) 已有会话：`{ threadId }`（可附带 `backend` / `instanceId`，由后续路由校验归属一致）；
+/// 1) 已有会话：`{ threadId, intent? }`（可附带 `backend` / `instanceId`，由后续路由校验归属一致；`intent` 仅允许 `"edit"`）；
 /// 2) 新建/待切换目标：`{ backend?, instanceId?, projectId?, permissionMode? }`（至少提供 `backend` 或 `instanceId`）。
 pub(crate) fn validate_warm_session_payload(payload: &Value) -> Result<(), ApiError> {
     let Some(object) = payload.as_object() else {
@@ -109,7 +127,7 @@ pub(crate) fn validate_warm_session_payload(payload: &Value) -> Result<(), ApiEr
     let all_allowed = object.keys().all(|key| {
         matches!(
             key.as_str(),
-            "threadId" | "backend" | "instanceId" | "projectId" | "permissionMode"
+            "threadId" | "backend" | "instanceId" | "projectId" | "permissionMode" | "intent"
         )
     });
     if !all_allowed {
@@ -152,6 +170,16 @@ pub(crate) fn validate_warm_session_payload(payload: &Value) -> Result<(), ApiEr
     {
         return Err(ApiError::new(400, "会话预热的权限模式无效"));
     }
+    if let Some(value) = object.get("intent")
+        && !value.is_null()
+    {
+        if value.as_str() != Some("edit") {
+            return Err(ApiError::new(400, "会话预热的意图类型无效"));
+        }
+        if !has_thread {
+            return Err(ApiError::new(400, "编辑预热需要指定已创建的会话标识"));
+        }
+    }
     if !has_thread && !has_backend && !has_instance {
         return Err(ApiError::new(400, "会话预热缺少会话或目标实例标识"));
     }
@@ -193,6 +221,21 @@ mod tests {
     #[test]
     fn validate_payload_accepts_thread_and_target_and_rejects_unknown_or_empty() {
         assert!(validate_warm_session_payload(&json!({ "threadId": "claude-1" })).is_ok());
+        assert_eq!(
+            parse_warm_intent(&json!({ "threadId": "claude-1" })),
+            WarmIntent::Default
+        );
+        assert!(
+            validate_warm_session_payload(&json!({
+                "threadId": "antigravity-1",
+                "intent": "edit"
+            }))
+            .is_ok()
+        );
+        assert_eq!(
+            parse_warm_intent(&json!({ "threadId": "antigravity-1", "intent": "edit" })),
+            WarmIntent::Edit
+        );
         assert!(
             validate_warm_session_payload(&json!({
                 "backend": "antigravity",
@@ -203,6 +246,22 @@ mod tests {
             .is_ok()
         );
         assert!(validate_warm_session_payload(&json!({})).is_err());
+        assert!(
+            validate_warm_session_payload(&json!({
+                "threadId": "claude-1",
+                "intent": "invalid"
+            }))
+            .is_err()
+        );
+        assert!(
+            validate_warm_session_payload(&json!({
+                "backend": "antigravity",
+                "instanceId": "antigravity:local",
+                "projectId": "proj-1",
+                "intent": "edit"
+            }))
+            .is_err()
+        );
         assert!(
             validate_warm_session_payload(&json!({
                 "threadId": "claude-1",

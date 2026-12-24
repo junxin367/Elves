@@ -611,6 +611,8 @@ impl AcpPool {
     /// 持 `self.hosts` 锁查找匹配 `key` 的健康可用 `Active` 宿主：
     /// - `reserve_slot == true` 时原子预占 1 个槽位并返回 `Some(HostSlotReservation)`；
     /// - `reserve_slot == false` 时仅刷新空置宿主的 `empty_since` 续期并返回 `hit = true`；
+    /// - `drain_dirty == true` 时将曾加载过 `exclude_native_dirty` 的旧宿主降级为 `Draining`（用于正式 `/rewind` 后接管）；
+    ///   `drain_dirty == false` 时仅跳过旧宿主、绝不提前降级（用于编辑框预热，取消编辑时旧宿主可继续正常服务）；
     /// - 途中发现不健康或超累计历史上限的旧 `Active` 宿主一并降级 `Draining`，空置者返回待后台关闭。
     fn scan_matching_active_host_locked(
         hosts: &mut Vec<Arc<AcpHost>>,
@@ -618,6 +620,7 @@ impl AcpPool {
         exclude_native_dirty: Option<&str>,
         target_native: Option<&str>,
         reserve_slot: bool,
+        drain_dirty: bool,
     ) -> (Option<HostSlotReservation>, bool, Vec<Arc<AcpHost>>) {
         Self::cleanup_dead_hosts_locked(hosts);
         let mut to_close: Vec<Arc<AcpHost>> = Vec::new();
@@ -645,14 +648,16 @@ impl AcpPool {
             if g.state != HostState::Active {
                 continue;
             }
-            // 若该会话刚经历 /rewind 或外部终端改写，绝不能回到曾加载过它的旧宿主，避免读到内存脏缓存。
+            // 若该会话即将或刚经历 /rewind 或外部终端改写，绝不能回到曾加载过它的旧宿主，避免读到内存脏缓存。
             if let Some(dirty_nid) = exclude_native_dirty
                 && !dirty_nid.is_empty()
                 && g.loaded_history.contains(dirty_nid)
             {
-                g.state = HostState::Draining;
-                if g.attached.is_empty() && g.pending_slots == 0 {
-                    to_close.push(host.clone());
+                if drain_dirty {
+                    g.state = HostState::Draining;
+                    if g.attached.is_empty() && g.pending_slots == 0 {
+                        to_close.push(host.clone());
+                    }
                 }
                 continue;
             }
@@ -707,6 +712,7 @@ impl AcpPool {
                 key,
                 exclude_native_dirty,
                 target_native,
+                true,
                 true,
             )
         };
@@ -791,15 +797,41 @@ impl AcpPool {
         }
     }
 
-    fn try_touch_existing_warm_host(self: &Arc<Self>, key: &HostKey) -> bool {
+    fn try_touch_existing_warm_host(
+        self: &Arc<Self>,
+        key: &HostKey,
+        exclude_native_dirty: Option<&str>,
+    ) -> bool {
         let (_, hit, to_close) = {
             let mut hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
-            Self::scan_matching_active_host_locked(&mut hosts, key, None, None, false)
+            Self::scan_matching_active_host_locked(
+                &mut hosts,
+                key,
+                exclude_native_dirty,
+                None,
+                false,
+                false,
+            )
         };
         for host in to_close {
             self.spawn_close_host_if_empty(host, HOST_GRACEFUL_CLOSE_WAIT, "unhealthy_or_rotated");
         }
         hit
+    }
+
+    /// 供 `cmd_edit_message` 在拉起 `/rewind` 并行 `prewarm_acp_client` 前判定池中是否已有可直接接棒的干净宿主
+    /// （未加载过 `exclude_native_dirty` 的健康 `Active` 宿主，或同 `key` 正在 singleflight 启动中的全新宿主）；
+    /// 命中现有空宿主时同步刷新 `empty_since` 续期，防止其在 `/rewind` 期间触发 120 秒短回收。
+    pub(super) fn touch_or_has_clean_active_or_starting_host(
+        self: &Arc<Self>,
+        key: &HostKey,
+        exclude_native_dirty: Option<&str>,
+    ) -> bool {
+        if self.try_touch_existing_warm_host(key, exclude_native_dirty) {
+            return true;
+        }
+        let starting = self.starting.lock().unwrap_or_else(|e| e.into_inner());
+        starting.contains_key(key)
     }
 
     /// 在同一把 `self.hosts` 锁内原子核查是否已有健康可复用同 Key `Active` 宿主：
@@ -809,12 +841,19 @@ impl AcpPool {
     fn try_register_warm_host_if_absent(
         self: &Arc<Self>,
         bundle: ReadyHostBundle,
+        exclude_native_dirty: Option<&str>,
         skills_mcp_fingerprint: Option<String>,
     ) -> Result<Arc<AcpHost>, ReadyHostBundle> {
         let (outcome, to_close) = {
             let mut hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
-            let (_, hit, to_close) =
-                Self::scan_matching_active_host_locked(&mut hosts, &bundle.key, None, None, false);
+            let (_, hit, to_close) = Self::scan_matching_active_host_locked(
+                &mut hosts,
+                &bundle.key,
+                exclude_native_dirty,
+                None,
+                false,
+                false,
+            );
             if hit {
                 (Err(bundle), to_close)
             } else {
@@ -832,27 +871,29 @@ impl AcpPool {
         outcome
     }
 
-    /// 跨后端统一会话预热：若同 `HostKey` 尚无健康可复用 `Active` 宿主，则经 singleflight 冷启并登记一个
+    /// 跨后端统一会话预热：若同 `HostKey` 尚无健康可复用 `Active` 宿主（当 `exclude_native_dirty` 非空时
+    /// 排除曾加载过目标会话的旧宿主但不提前降级它），则经 singleflight 冷启并登记一个
     /// `warm_only = true` 的空闲共享宿主（不绑定会话、不触碰 `.db` 锁，120 秒未用自动回收）；
     /// 若已有健康宿主则不另起进程并在空置时刷新 `empty_since` 续期。
     pub(super) async fn warm_host_if_absent<F, Fut>(
         self: &Arc<Self>,
         key: HostKey,
         skills_mcp_fingerprint: &str,
+        exclude_native_dirty: Option<&str>,
         spawner: F,
     ) -> anyhow::Result<WarmHostResult>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = anyhow::Result<ReadyHostBundle>>,
     {
-        if self.try_touch_existing_warm_host(&key) {
+        if self.try_touch_existing_warm_host(&key, exclude_native_dirty) {
             return Ok(WarmHostResult::AlreadyWarm);
         }
 
         let done_tx = match self.enter_starting_singleflight(&key) {
             Err(mut done_rx) => {
                 let _ = done_rx.wait_for(|done| *done).await;
-                return if self.try_touch_existing_warm_host(&key) {
+                return if self.try_touch_existing_warm_host(&key, exclude_native_dirty) {
                     Ok(WarmHostResult::AlreadyWarm)
                 } else {
                     anyhow::bail!("同分组并发冷启动未产出可用宿主")
@@ -867,13 +908,13 @@ impl AcpPool {
             done_tx,
         };
 
-        if self.try_touch_existing_warm_host(&key) {
+        if self.try_touch_existing_warm_host(&key, exclude_native_dirty) {
             return Ok(WarmHostResult::AlreadyWarm);
         }
 
         let bundle = spawner().await?;
         let fp = (!skills_mcp_fingerprint.is_empty()).then(|| skills_mcp_fingerprint.to_owned());
-        match self.try_register_warm_host_if_absent(bundle, fp) {
+        match self.try_register_warm_host_if_absent(bundle, exclude_native_dirty, fp) {
             Ok(_) => Ok(WarmHostResult::Warmed),
             Err(redundant) => {
                 redundant
@@ -2029,11 +2070,12 @@ mod tests {
         pool: &Arc<AcpPool>,
         k: &HostKey,
         fp: &str,
+        exclude_native_dirty: Option<&str>,
         spawns: &Arc<AtomicUsize>,
     ) -> WarmHostResult {
         let s = spawns.clone();
         let k_inner = k.clone();
-        pool.warm_host_if_absent(k.clone(), fp, move || async move {
+        pool.warm_host_if_absent(k.clone(), fp, exclude_native_dirty, move || async move {
             s.fetch_add(1, Ordering::Relaxed);
             Ok(mock_bundle(k_inner, mock_host_client()))
         })
@@ -2049,7 +2091,7 @@ mod tests {
         let k = key("antigravity:local", "e:\\warm-proj", false);
 
         // 1) 首次预热：拉起 1 个 warm_only=true 的空闲 Active 宿主并记录指纹。
-        let res1 = warm_mock_host(&pool, &k, "fp-warm-1", &spawns).await;
+        let res1 = warm_mock_host(&pool, &k, "fp-warm-1", None, &spawns).await;
         assert_eq!(res1, WarmHostResult::Warmed);
         assert_eq!(spawns.load(Ordering::Relaxed), 1);
 
@@ -2066,7 +2108,7 @@ mod tests {
         // 2) 再次预热同分组：命中同一宿主、不另起进程、刷新 empty_since 续期并返回 AlreadyWarm。
         tokio::time::sleep(Duration::from_millis(25)).await;
         let before_empty = warmed_host.empty_for().unwrap();
-        let res2 = warm_mock_host(&pool, &k, "fp-warm-1", &spawns).await;
+        let res2 = warm_mock_host(&pool, &k, "fp-warm-1", None, &spawns).await;
         assert_eq!(res2, WarmHostResult::AlreadyWarm);
         assert_eq!(spawns.load(Ordering::Relaxed), 1);
         assert!(
@@ -2094,7 +2136,7 @@ mod tests {
         let s_warm = spawns.clone();
         let warm_task = tokio::spawn(async move {
             p_warm
-                .warm_host_if_absent(k_warm.clone(), "fp-race", || async move {
+                .warm_host_if_absent(k_warm.clone(), "fp-race", None, || async move {
                     s_warm.fetch_add(1, Ordering::Relaxed);
                     tokio::time::sleep(Duration::from_millis(60)).await;
                     Ok(mock_bundle(k_warm, mock_host_client()))
@@ -2131,7 +2173,7 @@ mod tests {
         let holder_inner = active_holder.clone();
 
         let res = pool
-            .warm_host_if_absent(k.clone(), "fp-1", move || async move {
+            .warm_host_if_absent(k.clone(), "fp-1", None, move || async move {
                 let rewind_bundle = mock_bundle(k_mid.clone(), mock_host_client());
                 let (rewind_res, _) = p_mid
                     .acquire_or_spawn_for_session(
@@ -2160,5 +2202,52 @@ mod tests {
         assert!(!active.is_warm_only());
         assert_eq!(pool.snapshot_live_hosts().len(), 1);
         assert_eq!(pool.snapshot_live_hosts()[0].id, active.id);
+    }
+
+    #[tokio::test]
+    async fn warm_host_for_edit_skips_dirty_host_without_draining_and_enables_clean_reuse() {
+        let pool = new_pool();
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let k = key("antigravity:local", "e:\\edit-warm-proj", false);
+
+        // 1) 原会话已挂过旧宿主：loaded_history 包含 nid-edit。
+        let (res_old, _) = acquire_mock(&pool, &k, None, Some(&spawns)).await;
+        let old_host = res_old.commit_with_token("nid-edit", "t-edit", 1);
+        assert_eq!(old_host.state(), HostState::Active);
+        assert!(
+            !pool.touch_or_has_clean_active_or_starting_host(&k, Some("nid-edit")),
+            "池里只有加载过 nid-edit 的旧宿主时，编辑提交前不得判定为已有干净宿主"
+        );
+
+        // 2) 编辑框打开触发编辑预热：跳过旧宿主但绝不提前 Draining 它，另起 1 个干净 warm_only 宿主。
+        let edit_warm1 = warm_mock_host(&pool, &k, "fp-edit", Some("nid-edit"), &spawns).await;
+        assert_eq!(edit_warm1, WarmHostResult::Warmed);
+        assert_eq!(spawns.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            old_host.state(),
+            HostState::Active,
+            "编辑预热绝不能提前降级仍在服务会话的旧宿主，避免取消编辑时误伤"
+        );
+        assert!(
+            pool.touch_or_has_clean_active_or_starting_host(&k, Some("nid-edit")),
+            "预热出干净宿主后，编辑提交前应直接命中并跳过重复 prewarm_acp_client"
+        );
+
+        // 3) 再次编辑预热应命中刚拉起的干净宿主并返回 AlreadyWarm，不再多起进程。
+        let edit_warm2 = warm_mock_host(&pool, &k, "fp-edit", Some("nid-edit"), &spawns).await;
+        assert_eq!(edit_warm2, WarmHostResult::AlreadyWarm);
+        assert_eq!(spawns.load(Ordering::Relaxed), 2);
+
+        // 4) 真正 /rewind 完成后以 exclude_native_dirty 接管：零冷启直接复用该干净 warm_only 宿主。
+        let (res_new, cold_start) = acquire_mock(&pool, &k, Some("nid-edit"), Some(&spawns)).await;
+        assert!(
+            !cold_start,
+            "/rewind 后应零毫秒直接复用编辑期预热好的干净宿主"
+        );
+        assert_ne!(res_new.host().id, old_host.id);
+        let clean_host = res_new.commit_with_token("nid-edit", "t-edit", 2);
+        assert!(!clean_host.is_warm_only());
+        assert_eq!(old_host.state(), HostState::Draining);
+        assert_eq!(spawns.load(Ordering::Relaxed), 2);
     }
 }

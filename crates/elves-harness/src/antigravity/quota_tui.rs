@@ -979,6 +979,9 @@ mod tests {
         assert!(WSL_CLEANUP_SCRIPT.contains("ELVES_AGY_QUOTA_STATUS="));
         assert!(WSL_CLEANUP_SCRIPT.contains("signal.SIGTERM"));
         assert!(WSL_CLEANUP_SCRIPT.contains("signal.SIGKILL"));
+        assert!(WSL_CLEANUP_SCRIPT.contains("sys.argv[2]"));
+        assert!(WSL_CLEANUP_SCRIPT.contains("target=\"$1\""));
+        assert!(WSL_CLEANUP_SCRIPT.contains("ELVES_AGY_REWIND_DIR=$target"));
         assert!(WSL_CLEANUP_SCRIPT.contains("$1/pid"));
         assert!(WSL_CLEANUP_SCRIPT.contains("rmdir -- \"$1\""));
         assert!(
@@ -1167,6 +1170,15 @@ fn run_wsl_file_command_with_timeout(
     path: &str,
     timeout: Duration,
 ) -> Option<Vec<u8>> {
+    run_wsl_file_command_with_args_and_timeout(config, script, &[path], timeout)
+}
+
+fn run_wsl_file_command_with_args_and_timeout(
+    config: &EnvConfig,
+    script: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<Vec<u8>> {
     let mut command = crate::process::hidden_tokio_command("wsl.exe");
     command.args([
         "--distribution",
@@ -1184,8 +1196,8 @@ fn run_wsl_file_command_with_timeout(
         "-c",
         script,
         "--",
-        path,
     ]);
+    command.args(args);
     command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -1275,8 +1287,10 @@ def send_sig(pids, sig):
             pass
 pids = find_pids()
 if pids:
+    term_ms = int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2].isdigit() else 800
+    term_wait = max(0.05, min(term_ms, 2000) / 1000.0)
     send_sig(pids, signal.SIGTERM)
-    end = time.monotonic() + 0.8
+    end = time.monotonic() + term_wait
     while time.monotonic() < end:
         pids = find_pids()
         if not pids:
@@ -1290,15 +1304,19 @@ if pids:
             if not pids:
                 break
             time.sleep(0.025)
-' "$1" 2>/dev/null || true
+' "$1" "${2:-800}" 2>/dev/null || true
 elif [ -f "$1/pid" ]; then
-  pid=$(cat "$1/pid" 2>/dev/null || true)
+  target="$1"
+  pid=$(cat "$target/pid" 2>/dev/null || true)
   case "$pid" in ''|*[!0-9]*) pid="";; esac
-  match_pid() { [ -n "$pid" ] && [ "$pid" != "$$" ] && [ -r "/proc/$pid/environ" ] && tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -Fqx -e "ELVES_AGY_REWIND_DIR=$1" -e "ELVES_AGY_QUOTA_STATUS=$1/status.json"; }
+  match_pid() { [ -n "$pid" ] && [ "$pid" != "$$" ] && [ -r "/proc/$pid/environ" ] && tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -Fqx -e "ELVES_AGY_REWIND_DIR=$target" -e "ELVES_AGY_QUOTA_STATUS=$target/status.json"; }
   if match_pid; then
+    tw="${2:-800}"; case "$tw" in ''|*[!0-9]*) tw=800;; esac
+    [ "$tw" -gt 2000 ] && tw=2000
+    steps=$(( (tw + 49) / 50 )); [ "$steps" -lt 1 ] && steps=1
     kill -TERM "$pid" 2>/dev/null || true
     i=0
-    while [ "$i" -lt 16 ]; do
+    while [ "$i" -lt "$steps" ]; do
       match_pid || break
       sleep 0.05
       i=$((i + 1))
@@ -1318,13 +1336,30 @@ rm -f -- "$1/pid" "$1/status.json" "$1"/status.json.* "$1"/status-*.json "$1"/.t
 rmdir -- "$1/workspace" 2>/dev/null || true
 rmdir -- "$1""#;
 
+pub(super) const DEFAULT_WSL_CLEANUP_TERM_WAIT_MS: u64 = 800;
+
 pub(super) fn cleanup_wsl_dir_path(config: &EnvConfig, path: &str) {
+    cleanup_wsl_dir_path_with_term_wait(config, path, DEFAULT_WSL_CLEANUP_TERM_WAIT_MS);
+}
+
+/// 同步确保 WSL 内本次 TUI 及其子进程已退出并释放 presence 锁，再清理回调、pid 文件与临时目录。
+/// `term_wait_ms` 控制 `SIGTERM -> SIGKILL` 之间的等待上限（`quota_tui` 默认 800ms；
+/// `/rewind` 已走完稳态窗口，可传更短窗口避免额外白等 0.8s 后仍须 `SIGKILL`）。
+pub(super) fn cleanup_wsl_dir_path_with_term_wait(
+    config: &EnvConfig,
+    path: &str,
+    term_wait_ms: u64,
+) {
     if config.is_local() || path.is_empty() {
         return;
     }
-    // 先同步确保 WSL 内本次 TUI 及其子进程已退出并释放 presence 锁，再清理回调、pid 文件与临时目录（不递归删除）。
-    let _ =
-        run_wsl_file_command_with_timeout(config, WSL_CLEANUP_SCRIPT, path, WSL_CLEANUP_TIMEOUT);
+    let term_arg = term_wait_ms.clamp(50, 2000).to_string();
+    let _ = run_wsl_file_command_with_args_and_timeout(
+        config,
+        WSL_CLEANUP_SCRIPT,
+        &[path, &term_arg],
+        WSL_CLEANUP_TIMEOUT,
+    );
 }
 
 struct Terminal {

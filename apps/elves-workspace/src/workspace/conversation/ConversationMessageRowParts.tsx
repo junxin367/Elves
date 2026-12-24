@@ -73,6 +73,7 @@ export interface MessageRowProps {
   readonly onSaveMessageEdit?: (payload: MessageEditSavePayload) => void;
   readonly onCancelMessageEdit?: () => void;
   readonly onClearEditingError?: () => void;
+  readonly onWarmMessageEdit?: (text: string) => void;
   readonly onLaunchEditingOnboardingTerminal?: () => void | Promise<void>;
   readonly onCopyEditingOnboardingCommand?: (command: string) => boolean | Promise<boolean>;
   readonly onSwitchMessageEditVersion?: (item: TranscriptItem, versionIndex: number) => void;
@@ -419,6 +420,7 @@ export function buildMessageRowProps({
     onSaveMessageEdit: props.onSaveMessageEdit,
     onCancelMessageEdit: props.onCancelMessageEdit,
     onClearEditingError: props.onClearEditingError,
+    onWarmMessageEdit: props.onWarmMessageEdit,
     onLaunchEditingOnboardingTerminal: props.onLaunchEditingOnboardingTerminal,
     onCopyEditingOnboardingCommand: props.onCopyEditingOnboardingCommand,
     onSwitchMessageEditVersion: props.onSwitchMessageEditVersion,

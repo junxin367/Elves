@@ -253,6 +253,7 @@ export interface ConversationPaneProps extends Partial<ConversationDockStageOpti
   readonly editingProgressStage?: string | null;
   readonly editingOnboarding?: MessageEditOnboardingState | null;
   readonly onClearEditingError?: () => void;
+  readonly onWarmMessageEdit?: (text: string) => void;
   readonly onLaunchEditingOnboardingTerminal?: () => void | Promise<void>;
   readonly onCopyEditingOnboardingCommand?: (command: string) => boolean | Promise<boolean>;
   readonly onSaveMessageEdit?: (payload: MessageEditSavePayload) => void;

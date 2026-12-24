@@ -453,11 +453,13 @@ impl Antigravity {
     }
 
     /// 按会话/目标规格在共享 `AcpPool` 中预热匹配的 `agy acp` 宿主（不绑定会话、不触碰 `.db` 锁）。
-    /// 任一启动或握手失败均返回 `WarmOutcome::skipped(Unavailable)`，绝不向前端抛错或阻断后续正式发送。
+    /// `exclude_native_dirty` 非空时（历史编辑预热），跳过曾加载过该 `native_id` 的旧宿主且不提前降级，
+    /// 确保池中提前就绪一个 `/rewind` 后可直接零毫秒接管的干净宿主；任一失败均静默返回 `Unavailable`。
     async fn warm_host_for_conversation(
         self: &Arc<Self>,
         c: &Conversation,
         create_new: bool,
+        exclude_native_dirty: Option<&str>,
     ) -> crate::session_warm::WarmOutcome {
         use crate::session_warm::{WarmOutcome, WarmSkipReason};
 
@@ -473,9 +475,12 @@ impl Antigravity {
         }
         let warm_result = self
             .acp_pool
-            .warm_host_if_absent(spec.key.clone(), &skills_mcp_fingerprint, || {
-                self.spawn_host_bundle_task(c, &spec, true)
-            })
+            .warm_host_if_absent(
+                spec.key.clone(),
+                &skills_mcp_fingerprint,
+                exclude_native_dirty,
+                || self.spawn_host_bundle_task(c, &spec, true),
+            )
             .await;
         match warm_result {
             Ok(acp_pool::WarmHostResult::Warmed) => WarmOutcome::warmed(),
@@ -484,19 +489,37 @@ impl Antigravity {
         }
     }
 
+    /// 供 `cmd_edit_message` 在启动 `/rewind` 并行 `prewarm_acp_client` 前判定池中是否已存在（或正在启动）
+    /// 匹配当前最终分组规格且未加载过目标 `native_id` 的干净共享宿主；命中时可跳过冗余进程并在回退后直接复用。
+    pub(super) async fn has_clean_host_for_edit(&self, c: &Conversation, create_new: bool) -> bool {
+        let Ok((spec, _)) = self.prepare_host_key_and_fingerprint(c, create_new).await else {
+            return false;
+        };
+        let dirty = (!c.native_id.is_empty()).then_some(c.native_id.as_str());
+        self.acp_pool
+            .touch_or_has_clean_active_or_starting_host(&spec.key, dirty)
+    }
+
     /// 跨后端统一预热（已有 Antigravity 会话）：不持有 `thread_lock`，不绑定具体会话也不触碰 `.db` 锁，
     /// 复用与 Claude 一致的空闲、非只读、外部占用静默跳过契约，并按 `HostKey` 预热共享 `AcpHost`。
+    /// 当 `payload.intent == "edit"` 时按编辑意图校验可编辑前提（空 `native_id`、未确认队列、待处理审批静默跳过）
+    /// 并跳过曾加载过本会话 `native_id` 的旧宿主以预热干净宿主。
     pub(super) async fn warm_session_for_thread(
         self: &Arc<Self>,
         id: &str,
+        payload: &Value,
         authorization: &HarnessAuthorization,
     ) -> anyhow::Result<Value> {
-        use crate::session_warm::{WarmOutcome, WarmSkipReason};
+        use crate::session_warm::{WarmIntent, WarmOutcome, WarmSkipReason, parse_warm_intent};
 
         authorization.check().await?;
         let c = self.conversation(id).await?;
         let inst_id = c.config.instance_id();
         let respond = |outcome: WarmOutcome| outcome.into_json(Some(id), Some(&inst_id));
+        let is_edit = parse_warm_intent(payload) == WarmIntent::Edit;
+        if is_edit && c.is_side() {
+            return Ok(respond(WarmOutcome::skipped(WarmSkipReason::Unsupported)));
+        }
         if c.deleted
             || c.active()
             || c.compacting()
@@ -505,8 +528,23 @@ impl Antigravity {
         {
             return Ok(respond(WarmOutcome::skipped(WarmSkipReason::NotIdle)));
         }
+        if is_edit {
+            let has_unconfirmed = crate::queue_input::has_unconfirmed_message_state(
+                c.remote_queue.messages.iter().map(|m| m.state.as_str()),
+            );
+            let has_pending_requests = self
+                .requests
+                .lock()
+                .await
+                .get(id)
+                .is_some_and(|r| !r.is_empty());
+            if c.native_id.is_empty() || has_unconfirmed || has_pending_requests {
+                return Ok(respond(WarmOutcome::skipped(WarmSkipReason::NotIdle)));
+            }
+        }
         let want_skip = c.permission_mode.as_deref() == Some("bypassPermissions");
-        if let Some(existing) = self.runtimes.lock().await.get(id).cloned()
+        if !is_edit
+            && let Some(existing) = self.runtimes.lock().await.get(id).cloned()
             && existing.client.is_live()
             && existing.client.is_healthy_for_pool()
             && existing.dangerously_skip_permissions == want_skip
@@ -531,8 +569,10 @@ impl Antigravity {
             };
             return Ok(respond(WarmOutcome::skipped(reason)));
         }
+        let exclude_native = (is_edit && !c.native_id.is_empty()).then_some(c.native_id.as_str());
+        let create_new = c.native_id.is_empty() || (is_edit && c.turns.len() <= 1);
         let outcome = self
-            .warm_host_for_conversation(&c, c.native_id.is_empty())
+            .warm_host_for_conversation(&c, create_new, exclude_native)
             .await;
         Ok(respond(outcome))
     }
@@ -575,7 +615,9 @@ impl Antigravity {
         };
         let (_, temp_conv) =
             self.prepare_pending_create_conversation(&config, cwd, &linux_cwd, payload, now_ms());
-        let outcome = self.warm_host_for_conversation(&temp_conv, true).await;
+        let outcome = self
+            .warm_host_for_conversation(&temp_conv, true, None)
+            .await;
         Ok(respond(outcome))
     }
 

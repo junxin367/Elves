@@ -8643,6 +8643,16 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
               editOriginalText: extracted.promptText,
               editOriginalQuotes: extracted.topQuotes,
             }));
+            // 跨后端统一编辑预热（用户要求 2026-12-24）：点开行内编辑框即按 edit 意图预热（含纯图/纯引用消息）。
+            composer.warmSessionOnInput({
+              threadId: selectedThreadId,
+              backend: activeBackend,
+              text: extracted.promptText,
+              creating: false,
+              intent: "edit",
+              allowEmptyText: true,
+              capabilities: authState.capabilities,
+            });
           },
           editingMessageId: scopedEditingMessageId,
           editingSubmitting,
@@ -8656,6 +8666,16 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           editingProgressStage: inlineOp.editProgressStage,
           editingOnboarding: inlineOp.editOnboarding,
           onClearEditingError: () => setInlineOp(prev => (prev.editError ? { ...prev, editError: null } : prev)),
+          onWarmMessageEdit: text => {
+            composer.warmSessionOnInput({
+              threadId: selectedThreadId,
+              backend: activeBackend,
+              text,
+              creating: false,
+              intent: "edit",
+              capabilities: authState.capabilities,
+            });
+          },
           onLaunchEditingOnboardingTerminal: handleLaunchEditingOnboardingTerminal,
           onCopyEditingOnboardingCommand: handleCopyEditingOnboardingCommand,
           onCancelMessageEdit: () => {
@@ -8725,15 +8745,18 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
                 threadReasoningEffort: threadSlice?.thread?.reasoningEffort ?? null,
               },
               historyHead: inlineOpRef.current.editHistoryHead,
-              submitMessageEdit: payload =>
-                conversation.submitMessageEdit({
+              submitMessageEdit: payload => {
+                // 提交编辑将消费此前预热好的干净宿主，立即失效该会话编辑预热节流缓存，避免 90 秒内二次编辑漏预热。
+                composer.invalidateWarmSession(targetThreadId);
+                return conversation.submitMessageEdit({
                   ...payload,
                   ...(originalAttachments ? { originalAttachments } : {}),
                   expectedSelectionEpoch: startBindingEpoch,
                   isConnected: () => activeConnected,
                   isStopping: () => isStoppingRun,
                   isEditAllowed: () => sentMessageEditAllowed,
-                }),
+                });
+              },
               clearUnread: tid =>
                 clearLocalThreadUnreadAfterSend(tid, {
                   scope: startScope || undefined,

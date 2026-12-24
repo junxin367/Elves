@@ -12472,6 +12472,122 @@ test("[LP-0547] warmSessionOnInput：90 秒节流续期、10 项前置门控（�
     true,
     "新建目标超过 90 秒后应允许续期预热",
   );
+  // 6) 行内编辑预热使用独立节流键 `edit:<id>` 并透传 intent:"edit"，不被普通预热 90 秒节流吞掉，新建态不允许 intent:"edit"
+  assert.equal(
+    fxUnified.composer.warmSessionOnInput({
+      threadId: "antigravity-t1",
+      backend: "antigravity",
+      text: "普通输入先预热",
+      creating: false,
+      capabilities: unifiedCaps,
+    }),
+    true,
+  );
+  assert.equal(
+    fxUnified.composer.warmSessionOnInput({
+      threadId: "antigravity-t1",
+      backend: "antigravity",
+      text: "紧接着点开编辑框",
+      creating: false,
+      intent: "edit",
+      capabilities: unifiedCaps,
+    }),
+    true,
+    "行内编辑预热必须使用独立节流键，不得被普通输入预热 90 秒节流吞掉",
+  );
+  assert.equal(
+    fxUnified.composer.warmSessionOnInput({
+      threadId: "antigravity-t1",
+      backend: "antigravity",
+      text: "90 秒内继续编辑",
+      creating: false,
+      intent: "edit",
+      capabilities: unifiedCaps,
+    }),
+    false,
+    "90 秒内同会话重复编辑预热应节流",
+  );
+  assert.equal(
+    fxUnified.composer.warmSessionOnInput({
+      threadId: null,
+      creating: true,
+      backend: "antigravity",
+      instanceId: "antigravity:local",
+      projectId: "proj-1",
+      text: "新建态禁止 edit 意图",
+      intent: "edit",
+      capabilities: unifiedCaps,
+    }),
+    false,
+    "新建态不得触发 intent:edit 预热",
+  );
+  const lastWarmCall = fxUnified.calls[fxUnified.calls.length - 1];
+  assert.deepEqual(lastWarmCall?.payload, { threadId: "antigravity-t1", intent: "edit" });
+  // 旧服务端（无 warmSessionUnified）下编辑预热对 Claude 降级不发 intent，对 AGY 跳过
+  const legacyCallsBefore = fxUnified.calls.length;
+  assert.equal(
+    fxUnified.composer.warmSessionOnInput({
+      threadId: "antigravity-t1",
+      backend: "antigravity",
+      text: "旧后台不发 AGY",
+      creating: false,
+      intent: "edit",
+      capabilities: { warmSession: true },
+    }),
+    false,
+  );
+  assert.equal(fxUnified.calls.length, legacyCallsBefore);
+  const editInlineSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/MessageEditInline.tsx"), "utf8");
+  assert.match(editInlineSrc, /onWarmInput\?\.\(/, "MessageEditInline 输入变更时应触发编辑预热回调");
+  assert.match(rootSrc, /intent:\s*"edit"/, "WorkspaceRootApp 行内编辑打开与输入变更应透传 intent:'edit'");
+  assert.match(rootSrc, /composer\.invalidateWarmSession\(/, "WorkspaceRootApp 提交编辑前必须失效旧编辑预热节流缓存");
+
+  // 7) 边界加固：invalidateWarmSession 解除 90s 节流（支持二次编辑即刻预热）、allowEmptyText 仅对 edit 生效、已有会话 pending 回执拦截预热
+  fxUnified.composer.invalidateWarmSession("antigravity-t1");
+  assert.equal(
+    fxUnified.composer.warmSessionOnInput({
+      threadId: "antigravity-t1",
+      backend: "antigravity",
+      text: "",
+      creating: false,
+      intent: "edit",
+      allowEmptyText: true,
+      capabilities: unifiedCaps,
+    }),
+    true,
+    "编辑提交失效节流缓存后，二次打开纯图/空正文编辑框应立即再次预热",
+  );
+  assert.equal(
+    fxUnified.composer.warmSessionOnInput({
+      threadId: "antigravity-t1",
+      backend: "antigravity",
+      text: "",
+      creating: false,
+      allowEmptyText: true,
+      capabilities: unifiedCaps,
+    }),
+    false,
+    "普通输入不得借 allowEmptyText 绕过空正文校验",
+  );
+  fxUnified.composer.invalidateWarmSession("codex-t1");
+  fxUnified.receiptStore.getState().setPending("main", {
+    clientMessageId: "req-pending-warm-guard",
+    receiptId: "req-pending-warm-guard",
+    threadId: "codex-t1",
+    state: "unknown",
+  });
+  assert.equal(
+    fxUnified.composer.warmSessionOnInput({
+      threadId: "codex-t1",
+      backend: "codex",
+      text: "待确认回执期间不预热",
+      creating: false,
+      intent: "edit",
+      capabilities: unifiedCaps,
+    }),
+    false,
+    "已有会话存在待确认回执期间不得触发预热",
+  );
   fxUnified.composer.dispose();
 });
 

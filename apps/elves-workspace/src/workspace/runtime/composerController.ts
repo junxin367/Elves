@@ -771,6 +771,9 @@ export interface WarmSessionInput {
   readonly permissionMode?: string | null;
   readonly text?: string;
   readonly creating?: boolean;
+  readonly intent?: "edit";
+  /** 仅限行内编辑打开（intent === "edit" 且非新建态）允许纯图片/纯引用等空正文消息在打开编辑框瞬间预热。 */
+  readonly allowEmptyText?: boolean;
   readonly capabilities?: Readonly<Record<string, boolean | undefined>> | null;
 }
 
@@ -2708,6 +2711,14 @@ class ComposerControllerRuntime {
     }
   }
 
+  /** 清理指定会话的预热节流缓存（编辑提交或普通发送消费掉干净宿主后调用，避免 90 秒内二次编辑漏预热）。 */
+  invalidateWarmSession = (threadId?: string | null): void => {
+    const id = (threadId ?? "").trim();
+    if (!id) return;
+    this.warmedAt.delete(`edit:${id}`);
+    this.warmedAt.delete(`thread:${id}`);
+  };
+
   // 跨后端统一会话预热：输入框开始输入时按目标提前启动/保活对应运行宿主或 CLI（用户要求架构层统一、缩短首条消息等待）。
   // - 新服务端宣告 `warmSessionUnified: true` 时覆盖全部后端已有会话（主/侧边）及已选项目的新建会话，前端不按后端各自维护一套；
   // - 连接仅宣告 `warmSession: true` 的旧服务端时自动向后降级为仅已有 Claude 会话，避免对旧后台发送不支持的请求；
@@ -2717,7 +2728,8 @@ class ComposerControllerRuntime {
     const caps = input.capabilities ?? (protocolSession?.capabilities as Record<string, boolean | undefined> | undefined);
     if (caps?.warmSession !== true) return false;
     if (sessionState.readOnly === true) return false;
-    if (!(input.text ?? "").trim()) return false;
+    const allowEmptyForEdit = input.intent === "edit" && input.creating !== true && input.allowEmptyText === true;
+    if (!allowEmptyForEdit && !(input.text ?? "").trim()) return false;
 
     const unified = caps?.warmSessionUnified === true;
     const receiptState = this.deps.receiptStore.getState();
@@ -2733,7 +2745,7 @@ class ComposerControllerRuntime {
     let payload: Record<string, unknown> | null = null;
 
     if (input.creating === true) {
-      if (!unified) return false;
+      if (!unified || input.intent === "edit") return false;
       const projectId = (input.projectId ?? "").trim();
       const rawInstanceId = (input.instanceId ?? "").trim();
       const inferredFromInstance: ConversationBackend | undefined = rawInstanceId.startsWith("antigravity:")
@@ -2803,14 +2815,31 @@ class ComposerControllerRuntime {
       if (!unified && resolvedBackend !== "claude") return false;
       if (!isBackendOnline(resolvedBackend)) return false;
 
-      // 按当前会话目标读取发送/写活动态，其他会话发送在途不得误拦当前空闲会话预热。
+      // 按当前会话目标读取发送/写活动态、待确认回执及在途提交锁，既不误拦其他会话，也在刚点提交尚未落盘活跃态前止住预热。
       const warmTargetKey = buildReceiptTargetKey({ threadId: id });
+      const sideOwner = sideReceiptOwnerKey(id);
       const mainActivity = receiptState.getActivityForTarget(MAIN_RECEIPT_OWNER_KEY, warmTargetKey);
-      const sideActivity = receiptState.getActivityForTarget(sideReceiptOwnerKey(id), warmTargetKey);
-      if (mainActivity.busy || mainActivity.sending || sideActivity.busy || sideActivity.sending) return false;
+      const sideActivity = receiptState.getActivityForTarget(sideOwner, warmTargetKey);
+      const mainPending = receiptState.getPendingForTarget(MAIN_RECEIPT_OWNER_KEY, warmTargetKey);
+      const sidePending = receiptState.getPendingForTarget(sideOwner, warmTargetKey);
+      if (
+        mainActivity.busy ||
+        mainActivity.sending ||
+        sideActivity.busy ||
+        sideActivity.sending ||
+        (mainPending && mainPending.state !== "failed") ||
+        (sidePending && sidePending.state !== "failed") ||
+        this.inFlightSubmitOwners.has(buildComposerSubmitLockKey(MAIN_RECEIPT_OWNER_KEY, warmTargetKey)) ||
+        this.inFlightSubmitOwners.has(buildComposerSubmitLockKey(sideOwner, warmTargetKey))
+      ) {
+        return false;
+      }
 
-      throttleKey = `thread:${id}`;
-      payload = { threadId: id };
+      // 编辑已发送消息走独立节流键 `edit:<id>`，避免刚做过普通输入预热的 90 秒节流吞掉编辑打开时的干净宿主预热；
+      // 连接旧服务端（无 warmSessionUnified）时不发送 `intent` 扩展字段，保持白名单兼容。
+      const isEditIntent = input.intent === "edit";
+      throttleKey = isEditIntent && unified ? `edit:${id}` : `thread:${id}`;
+      payload = isEditIntent && unified ? { threadId: id, intent: "edit" } : { threadId: id };
     }
 
     const nowMs = this.deps.now();
@@ -3573,6 +3602,10 @@ class ComposerControllerRuntime {
       throw Object.assign(new Error("此会话还有待确认的操作，请勿重复提交。"), { notSubmitted: true });
     }
     this.inFlightSubmitOwners.add(submitLockKey);
+    if (threadId) {
+      // 发起普通发送后该会话可能消费或切换宿主，清除其旧 edit 预热节流缓存以免后续立即编辑漏预热。
+      this.warmedAt.delete(`edit:${threadId}`);
+    }
     try {
       const authEpoch = store.authEpoch;
       if (input.capabilities) {
