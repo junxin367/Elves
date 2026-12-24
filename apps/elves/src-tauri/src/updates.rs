@@ -24,8 +24,29 @@ const MAX_RELEASE_LIST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 const LATEST_MANIFEST_NAME: &str = "latest.json";
 const INSTALLER_PREFIX: &str = "Elves-";
-const INSTALLER_SUFFIX: &str = "-windows-x64-setup.exe";
+const WINDOWS_X64_INSTALLER_SUFFIX: &str = "-windows-x64-setup.exe";
+const MACOS_ARM64_DMG_SUFFIX: &str = "-macos-arm64.dmg";
+const MACOS_X64_DMG_SUFFIX: &str = "-macos-x64.dmg";
+const MACOS_ARM64_ZIP_SUFFIX: &str = "-macos-arm64.app.zip";
+const MACOS_X64_ZIP_SUFFIX: &str = "-macos-x64.app.zip";
+const KNOWN_CACHE_SUFFIXES: [&str; 5] = [
+    WINDOWS_X64_INSTALLER_SUFFIX,
+    MACOS_ARM64_DMG_SUFFIX,
+    MACOS_X64_DMG_SUFFIX,
+    MACOS_ARM64_ZIP_SUFFIX,
+    MACOS_X64_ZIP_SUFFIX,
+];
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
+
+pub fn current_platform_installer_label() -> &'static str {
+    if cfg!(windows) {
+        "Windows 安装包"
+    } else if cfg!(target_os = "macos") {
+        "macOS 安装包"
+    } else {
+        "当前平台安装包"
+    }
+}
 
 /// 当前桌面端程序编译期注入的同版本构建号（>= 1）；同 SemVer 热修递增此号，换新 SemVer 时归 1。
 pub fn current_build_number() -> u64 {
@@ -55,14 +76,66 @@ pub fn format_short_version_with_build(version: &str, build_number: u64) -> Stri
     }
 }
 
-/// 生成本地缓存目录 `~/.elves/desktop/updates/` 下的安装包文件名：
-/// - `build <= 1` 保持 `Elves-<version>-windows-x64-setup.exe`（兼容既有缓存与清理规则）；
-/// - `build > 1` 附 `-b<build>` 后缀，防止同版本热修与旧缓存包同名冲突或被误清理。
-pub fn installer_cache_name(version: &Version, build_number: u64) -> String {
+fn canonical_cache_suffix_for_asset(os: &str, arch: &str, asset_name: &str) -> &'static str {
+    let lower = asset_name.to_ascii_lowercase();
+    match (os, arch) {
+        ("macos", "aarch64") => {
+            if lower.ends_with(".zip") {
+                MACOS_ARM64_ZIP_SUFFIX
+            } else {
+                MACOS_ARM64_DMG_SUFFIX
+            }
+        }
+        ("macos", "x86_64") => {
+            if lower.ends_with(".zip") {
+                MACOS_X64_ZIP_SUFFIX
+            } else {
+                MACOS_X64_DMG_SUFFIX
+            }
+        }
+        _ => WINDOWS_X64_INSTALLER_SUFFIX,
+    }
+}
+
+pub fn installer_cache_name_for_suffix(
+    version: &Version,
+    build_number: u64,
+    suffix: &str,
+) -> String {
     if build_number > 1 {
-        format!("{INSTALLER_PREFIX}{version}-b{build_number}{INSTALLER_SUFFIX}")
+        format!("{INSTALLER_PREFIX}{version}-b{build_number}{suffix}")
     } else {
-        format!("{INSTALLER_PREFIX}{version}{INSTALLER_SUFFIX}")
+        format!("{INSTALLER_PREFIX}{version}{suffix}")
+    }
+}
+
+/// 生成本地缓存目录 `~/.elves/desktop/updates/` 下的默认 Windows 安装包文件名（保持既有导出向后兼容）。
+pub fn installer_cache_name(version: &Version, build_number: u64) -> String {
+    installer_cache_name_for_suffix(version, build_number, WINDOWS_X64_INSTALLER_SUFFIX)
+}
+
+fn candidate_installer_names_for_platform(os: &str, arch: &str, version: &Version) -> Vec<String> {
+    match (os, arch) {
+        ("windows", "x86_64") => vec![format!(
+            "{INSTALLER_PREFIX}{version}{WINDOWS_X64_INSTALLER_SUFFIX}"
+        )],
+        ("macos", "aarch64") => vec![
+            format!("{INSTALLER_PREFIX}{version}{MACOS_ARM64_DMG_SUFFIX}"),
+            format!("{INSTALLER_PREFIX}{version}-aarch64-apple-darwin.dmg"),
+            format!("Elves_{version}_aarch64.dmg"),
+            format!("{INSTALLER_PREFIX}{version}{MACOS_ARM64_ZIP_SUFFIX}"),
+            format!("{INSTALLER_PREFIX}{version}-aarch64-apple-darwin.app.zip"),
+            "Elves-aarch64-apple-darwin.app.zip".to_owned(),
+        ],
+        ("macos", "x86_64") => vec![
+            format!("{INSTALLER_PREFIX}{version}{MACOS_X64_DMG_SUFFIX}"),
+            format!("{INSTALLER_PREFIX}{version}-x86_64-apple-darwin.dmg"),
+            format!("Elves_{version}_x64.dmg"),
+            format!("{INSTALLER_PREFIX}{version}{MACOS_X64_ZIP_SUFFIX}"),
+            format!("{INSTALLER_PREFIX}{version}-x86_64-apple-darwin.app.zip"),
+            "Elves-x86_64-apple-darwin.app.zip".to_owned(),
+        ],
+        _ => Vec::new(),
     }
 }
 
@@ -112,6 +185,10 @@ fn project_url(text: &str, kind: &str) -> anyhow::Result<Url> {
 
 impl Release {
     pub fn parse(value: &Value) -> anyhow::Result<Self> {
+        Self::parse_for_platform(value, std::env::consts::OS, std::env::consts::ARCH)
+    }
+
+    pub fn parse_for_platform(value: &Value, os: &str, arch: &str) -> anyhow::Result<Self> {
         ensure!(
             value["draft"] != true && value["prerelease"] != true,
             "仅支持公开正式发行版"
@@ -128,13 +205,17 @@ impl Release {
             value["html_url"].as_str().context("发行版缺少项目地址")?,
             "tag",
         )?;
-        let name = format!("{INSTALLER_PREFIX}{version}{INSTALLER_SUFFIX}");
-        let installer = value["assets"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|asset| asset["name"] == name)
-            .map(|asset| -> anyhow::Result<Installer> {
+        let candidates = candidate_installer_names_for_platform(os, arch, &version);
+        let assets = value["assets"].as_array();
+        let matched_asset = candidates.iter().find_map(|candidate| {
+            assets
+                .into_iter()
+                .flatten()
+                .find(|asset| asset["name"].as_str() == Some(candidate.as_str()))
+                .map(|asset| (candidate.clone(), asset))
+        });
+        let installer = matched_asset
+            .map(|(name, asset)| -> anyhow::Result<Installer> {
                 let url = project_url(
                     asset["browser_download_url"]
                         .as_str()
@@ -163,8 +244,10 @@ impl Release {
                         Some(hash.to_ascii_lowercase())
                     }
                 };
+                let cache_suffix = canonical_cache_suffix_for_asset(os, arch, &name);
+                let cache_name = installer_cache_name_for_suffix(&version, 1, cache_suffix);
                 Ok(Installer {
-                    cache_name: name.clone(),
+                    cache_name,
                     name,
                     url,
                     size,
@@ -172,8 +255,7 @@ impl Release {
                 })
             })
             .transpose()?;
-        let manifest_url = value["assets"]
-            .as_array()
+        let manifest_url = assets
             .into_iter()
             .flatten()
             .find(|asset| asset["name"] == LATEST_MANIFEST_NAME)
@@ -195,10 +277,14 @@ impl Release {
         })
     }
 
-    /// 合并同发行版 `latest.json` 中的同版本构建号 `buildNumber`：
-    /// 必须严格匹配版本号，且 `buildNumber > 1` 时强制要求 `installerSha256` 与当前 Release 安装包摘要一致，
-    /// 杜绝发布流水线先传 EXE 后传 `latest.json` 的瞬时窗口产生错配下载。
+    /// 合并同发行版 `latest.json` 中的同版本构建号 `buildNumber`（按目标平台独立读取 SHA-256）：
+    /// - Windows 读取 `assets[].sha256` 或 `installerSha256`；
+    /// - macOS 读取 `assets[].sha256` 或 `macosArm64Sha256` / `macosX64Sha256`，绝不被 Windows 的 `installerSha256` 污染。
     pub fn apply_manifest(&mut self, manifest: &Value) -> bool {
+        self.apply_manifest_for_platform(manifest, std::env::consts::OS, std::env::consts::ARCH)
+    }
+
+    pub fn apply_manifest_for_platform(&mut self, manifest: &Value, os: &str, arch: &str) -> bool {
         let Some(raw_ver) = manifest["version"].as_str() else {
             return false;
         };
@@ -211,10 +297,32 @@ impl Release {
         let Some(build_number) = manifest["buildNumber"].as_u64().filter(|&n| n >= 1) else {
             return false;
         };
-        let manifest_sha = manifest["installerSha256"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let asset_sha = self.installer.as_ref().and_then(|installer| {
+            manifest["assets"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|row| row["name"].as_str() == Some(installer.name.as_str()))
+                .and_then(|row| row["sha256"].as_str())
+                .map(str::trim)
+                .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        });
+        let platform_field_sha = match (os, arch) {
+            ("windows", _) => manifest["installerSha256"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            ("macos", "aarch64") => manifest["macosArm64Sha256"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            ("macos", "x86_64") => manifest["macosX64Sha256"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            _ => None,
+        };
+        let manifest_sha = asset_sha.or(platform_field_sha);
         let installer_sha = self
             .installer
             .as_ref()
@@ -226,14 +334,23 @@ impl Release {
             if !expected.eq_ignore_ascii_case(actual) {
                 return false;
             }
-        } else if let Some(expected) = manifest_sha
-            && installer_sha.is_some_and(|actual| !expected.eq_ignore_ascii_case(actual))
-        {
-            return false;
+        } else if let Some(expected) = manifest_sha {
+            if installer_sha.is_some_and(|actual| !expected.eq_ignore_ascii_case(actual)) {
+                return false;
+            }
         }
         self.build_number = build_number;
         if let Some(installer) = self.installer.as_mut() {
-            installer.cache_name = installer_cache_name(&self.version, build_number);
+            if installer.sha256.is_none()
+                && let Some(expected) = manifest_sha
+                && expected.len() == 64
+                && expected.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                installer.sha256 = Some(expected.to_ascii_lowercase());
+            }
+            let suffix = canonical_cache_suffix_for_asset(os, arch, &installer.name);
+            installer.cache_name =
+                installer_cache_name_for_suffix(&self.version, build_number, suffix);
         }
         true
     }
@@ -253,6 +370,18 @@ impl Release {
     /// 从 GitHub `/releases` 列表 JSON 中过滤草稿、预发布与 `android-*` 独立发行版，
     /// 选取版本号最高的有效桌面端正式发行版；单个无效条目不影响其余合法条目。
     pub fn parse_latest_desktop_from_list(value: &Value) -> anyhow::Result<Option<Self>> {
+        Self::parse_latest_desktop_from_list_for_platform(
+            value,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+        )
+    }
+
+    pub fn parse_latest_desktop_from_list_for_platform(
+        value: &Value,
+        os: &str,
+        arch: &str,
+    ) -> anyhow::Result<Option<Self>> {
         let rows = value.as_array().context("发行版列表格式无效")?;
         let mut best: Option<Self> = None;
         for row in rows {
@@ -265,7 +394,7 @@ impl Release {
             if tag.to_ascii_lowercase().starts_with("android-") {
                 continue;
             }
-            if let Ok(parsed) = Self::parse(row)
+            if let Ok(parsed) = Self::parse_for_platform(row, os, arch)
                 && best
                     .as_ref()
                     .is_none_or(|current| parsed.version > current.version)
@@ -277,13 +406,12 @@ impl Release {
     }
 }
 
-/// 从规范本地缓存文件名中解析 `(version, build_number)`：
-/// - `Elves-<version>-windows-x64-setup.exe` → `(version, 1)`
-/// - `Elves-<version>-b<build>-windows-x64-setup.exe`（`build >= 2`）→ `(version, build)`
+/// 从规范本地缓存文件名（Windows `.exe` 与 macOS `.dmg` / `.app.zip`）中解析 `(version, build_number)`。
 pub fn parse_installer_version_and_build(file_name: &str) -> Option<(Version, u64)> {
-    let raw = file_name
-        .strip_prefix(INSTALLER_PREFIX)?
-        .strip_suffix(INSTALLER_SUFFIX)?;
+    let after_prefix = file_name.strip_prefix(INSTALLER_PREFIX)?;
+    let raw = KNOWN_CACHE_SUFFIXES
+        .iter()
+        .find_map(|suffix| after_prefix.strip_suffix(suffix))?;
     if let Some((ver_part, build_part)) = raw.rsplit_once("-b")
         && !build_part.is_empty()
         && build_part.bytes().all(|b| b.is_ascii_digit())
@@ -426,7 +554,39 @@ pub async fn check() -> anyhow::Result<Option<Release>> {
     check_for(env!("CARGO_PKG_VERSION")).await
 }
 
-/// 复验本地缓存目录中是否已存在指定版本/构建号的完整安装包（非符号链接 + 大小一致 + PE `MZ` 头 + SHA-256 一致）。
+fn validate_installer_header(
+    file_name: &str,
+    header: &[u8],
+    total_size: u64,
+) -> anyhow::Result<()> {
+    let lower = file_name.to_ascii_lowercase();
+    if lower.ends_with(".exe") {
+        ensure!(header.starts_with(b"MZ"), "下载文件不是 Windows 安装程序");
+        return Ok(());
+    }
+    if lower.ends_with(".zip") {
+        ensure!(
+            header.starts_with(b"PK\x03\x04"),
+            "下载文件不是有效的 ZIP 应用归档"
+        );
+        return Ok(());
+    }
+    if lower.ends_with(".dmg") {
+        // 压缩 UDIF `.dmg` 的 `koly` 尾块位于末尾 512 字节，头部为压缩块流；
+        // 拒绝小于 512 字节或伪装成 HTML/JSON 错误页的异常响应（完整内容由 SHA-256 严格锁定）。
+        ensure!(
+            total_size >= 512
+                && !header.is_empty()
+                && !header.starts_with(b"<")
+                && !header.starts_with(b"{"),
+            "下载文件不是有效的 macOS 磁盘映像 (.dmg)"
+        );
+        return Ok(());
+    }
+    anyhow::bail!("不支持的安装包文件格式：{file_name}")
+}
+
+/// 复验本地缓存目录中是否已存在指定版本/构建号的完整安装包（非符号链接 + 大小一致 + 格式头校验 + SHA-256 一致）。
 /// 若本地同名文件已损坏或被篡改则自动删除并返回 `None`，避免误启动失效文件。
 pub fn verify_cached_installer(installer: &Installer, directory: &Path) -> Option<PathBuf> {
     let expected = installer.sha256.as_deref()?;
@@ -444,15 +604,15 @@ pub fn verify_cached_installer(installer: &Installer, directory: &Path) -> Optio
     };
     let mut digest = Sha256::new();
     let mut total = 0u64;
-    let mut header = [0u8; 2];
+    let mut header = [0u8; 4];
     let mut header_filled = 0usize;
     let mut buffer = [0u8; 64 * 1024];
     loop {
         match file.read(&mut buffer) {
             Ok(0) => break,
             Ok(n) => {
-                if header_filled < 2 {
-                    let take = (2 - header_filled).min(n);
+                if header_filled < header.len() {
+                    let take = (header.len() - header_filled).min(n);
                     header[header_filled..header_filled + take].copy_from_slice(&buffer[..take]);
                     header_filled += take;
                 }
@@ -467,9 +627,9 @@ pub fn verify_cached_installer(installer: &Installer, directory: &Path) -> Optio
         }
     }
     if total != installer.size
-        || header_filled < 2
-        || &header != b"MZ"
-        || format!("{:x}", digest.finalize()) != expected
+        || validate_installer_header(&installer.cache_name, &header[..header_filled], total)
+            .is_err()
+        || !format!("{:x}", digest.finalize()).eq_ignore_ascii_case(expected)
     {
         let _ = std::fs::remove_file(&target);
         return None;
@@ -632,13 +792,13 @@ where
     });
 
     ensure!(
-        size == installer.size && format!("{:x}", digest.finalize()) == *expected,
+        size == installer.size && format!("{:x}", digest.finalize()).eq_ignore_ascii_case(expected),
         "安装包校验失败，请重试更新"
     );
     output.as_file_mut().rewind()?;
-    let mut signature = [0; 2];
-    output.as_file_mut().read_exact(&mut signature)?;
-    ensure!(&signature == b"MZ", "下载文件不是 Windows 安装程序");
+    let mut header = [0u8; 4];
+    let read_len = output.as_file_mut().read(&mut header)?;
+    validate_installer_header(&installer.cache_name, &header[..read_len], size)?;
     output.as_file().sync_all()?;
     let target = directory.join(&installer.cache_name);
     output.persist(&target).map_err(|error| error.error)?;
@@ -655,22 +815,21 @@ pub fn compute_progress_percent(downloaded: u64, total: u64) -> u8 {
 #[cfg(windows)]
 const INSTALLER_FOREGROUND_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// 启动本地已校验的 Windows NSIS 图形安装程序，并经统一桌面唤醒引擎将安装向导置前显示。
-/// 用户要求（2026-12-08）：下载完成后自动打开的安装包必须显示在电脑前台（即使用户下载期间已切往其他窗口）；
-/// 改用 `elves_core::desktop_launch::start_visible_app`（`ShellExecuteExW SW_SHOWNORMAL` + 启动前窗口快照与前台激活），
-/// 并在独立线程等待最长 8 秒以覆盖 Windows Defender 冷扫与 NSIS 固实 LZMA 自解压延迟，窗口一出现立即置前返回。
+/// 启动或挂载打开本地已校验的安装包：
+/// - Windows：经统一桌面唤醒引擎启动 NSIS `.exe` 安装向导并置前显示；
+/// - macOS：经 `open_with_default_app` 挂载 `.dmg` 磁盘映像（或打开 `.pkg` / 解压 `.app.zip`）并激活前台。
 pub fn launch_installer(path: &Path) -> anyhow::Result<()> {
     let meta = std::fs::symlink_metadata(path)
         .with_context(|| format!("找不到安装包：{}", path.display()))?;
     ensure!(meta.file_type().is_file(), "安装包路径无效");
-    let is_exe = path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
-    ensure!(is_exe, "安装包必须是 Windows 可执行程序");
 
     #[cfg(windows)]
     {
+        let is_exe = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+        ensure!(is_exe, "安装包必须是 Windows 可执行程序");
         use elves_core::desktop_launch::{
             ForegroundPolicy, LaunchAction, LaunchRequest, start_visible_app,
         };
@@ -696,7 +855,24 @@ pub fn launch_installer(path: &Path) -> anyhow::Result<()> {
             });
         Ok(())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let valid_ext = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("dmg")
+                    || ext.eq_ignore_ascii_case("pkg")
+                    || ext.eq_ignore_ascii_case("zip")
+            });
+        ensure!(valid_ext, "安装包必须是 macOS .dmg / .pkg / .zip 安装归档");
+        let abs_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        elves_core::desktop_launch::open_with_default_app(&abs_path)
+            .map_err(|err| anyhow::anyhow!("{err}"))
+            .with_context(|| format!("无法打开 macOS 安装包：{}", abs_path.display()))?;
+        Ok(())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         use std::process::Stdio;
         let _child = elves_core::process::hidden_command(path)
@@ -730,13 +906,13 @@ mod tests {
     #[test]
     fn updates_compare_versions_reject_android_tag_and_keep_missing_checksum_explicit() {
         let mut value = release();
-        let parsed = Release::parse(&value).unwrap();
+        let parsed = Release::parse_for_platform(&value, "windows", "x86_64").unwrap();
         assert!(parsed.newer_than("1.0.0").unwrap());
         assert!(!parsed.newer_than("1.3.0").unwrap());
 
         let mut android = release();
         android["tag_name"] = json!("android-v1.2.0");
-        assert!(Release::parse(&android).is_err());
+        assert!(Release::parse_for_platform(&android, "windows", "x86_64").is_err());
 
         // 发行版列表中若 Android 独立版排在最前，应自动跳过并选中最高版本的桌面正式版
         let mut older_desktop = release();
@@ -747,14 +923,15 @@ mod tests {
             "https://github.com/junxin367/Elves/releases/download/v1.1.0/Elves-1.1.0-windows-x64-setup.exe"
         );
         let list = json!([android, older_desktop, release()]);
-        let picked = Release::parse_latest_desktop_from_list(&list)
-            .unwrap()
-            .unwrap();
+        let picked =
+            Release::parse_latest_desktop_from_list_for_platform(&list, "windows", "x86_64")
+                .unwrap()
+                .unwrap();
         assert_eq!(picked.version, Version::parse("1.2.0").unwrap());
 
         value["assets"][0].as_object_mut().unwrap().remove("digest");
         assert!(
-            Release::parse(&value)
+            Release::parse_for_platform(&value, "windows", "x86_64")
                 .unwrap()
                 .installer
                 .unwrap()
@@ -762,7 +939,7 @@ mod tests {
                 .is_none()
         );
         value["assets"][0]["digest"] = json!("sha256:bad");
-        assert!(Release::parse(&value).is_err());
+        assert!(Release::parse_for_platform(&value, "windows", "x86_64").is_err());
     }
 
     #[test]
@@ -775,11 +952,14 @@ mod tests {
         ] {
             let mut value = release();
             value["assets"][0]["browser_download_url"] = json!(url);
-            assert!(Release::parse(&value).is_err(), "{url}");
+            assert!(
+                Release::parse_for_platform(&value, "windows", "x86_64").is_err(),
+                "{url}"
+            );
         }
         let mut value = release();
         value["assets"][0]["size"] = json!(MAX_INSTALLER_BYTES + 1);
-        assert!(Release::parse(&value).is_err());
+        assert!(Release::parse_for_platform(&value, "windows", "x86_64").is_err());
     }
 
     #[test]
@@ -865,29 +1045,41 @@ mod tests {
 
     #[test]
     fn same_version_hotfix_manifest_compares_build_and_enforces_installer_sha256_binding() {
-        let mut parsed = Release::parse(&release()).unwrap();
+        let mut parsed = Release::parse_for_platform(&release(), "windows", "x86_64").unwrap();
         assert_eq!(parsed.build_number, 1);
         assert!(!parsed.newer_than_build("1.2.0", 1).unwrap());
 
         // 缺少 installerSha256 或摘要不匹配（发布中途窗口）时拒绝提升 build_number > 1
-        assert!(!parsed.apply_manifest(&json!({
-            "version": "v1.2.0",
-            "buildNumber": 2
-        })));
+        assert!(!parsed.apply_manifest_for_platform(
+            &json!({
+                "version": "v1.2.0",
+                "buildNumber": 2
+            }),
+            "windows",
+            "x86_64"
+        ));
         assert_eq!(parsed.build_number, 1);
-        assert!(!parsed.apply_manifest(&json!({
-            "version": "v1.2.0",
-            "buildNumber": 2,
-            "installerSha256": "b".repeat(64)
-        })));
+        assert!(!parsed.apply_manifest_for_platform(
+            &json!({
+                "version": "v1.2.0",
+                "buildNumber": 2,
+                "installerSha256": "b".repeat(64)
+            }),
+            "windows",
+            "x86_64"
+        ));
         assert_eq!(parsed.build_number, 1);
 
         // 版本与 installerSha256 严格一致时启用 build 2，并切换本地缓存文件名防旧包冲突
-        assert!(parsed.apply_manifest(&json!({
-            "version": "v1.2.0",
-            "buildNumber": 2,
-            "installerSha256": "a".repeat(64)
-        })));
+        assert!(parsed.apply_manifest_for_platform(
+            &json!({
+                "version": "v1.2.0",
+                "buildNumber": 2,
+                "installerSha256": "a".repeat(64)
+            }),
+            "windows",
+            "x86_64"
+        ));
         assert_eq!(parsed.build_number, 2);
         assert_eq!(
             parsed.installer.as_ref().unwrap().cache_name,
@@ -973,5 +1165,68 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn macos_release_parsing_and_manifest_isolation_prevent_windows_sha_cross_pollution() {
+        let mac_sha = "c".repeat(64);
+        let win_sha = "a".repeat(64);
+        let mut rel = release();
+        let mac_name = "Elves-1.2.0-macos-arm64.dmg";
+        let mac_url = rel["assets"][0]["browser_download_url"]
+            .as_str()
+            .unwrap()
+            .replace("Elves-1.2.0-windows-x64-setup.exe", mac_name);
+        rel["assets"].as_array_mut().unwrap().push(json!({
+            "name": mac_name,
+            "size": 2048,
+            "browser_download_url": mac_url,
+            "digest": format!("sha256:{mac_sha}")
+        }));
+        let mut parsed = Release::parse_for_platform(&rel, "macos", "aarch64").unwrap();
+        let inst = parsed
+            .installer
+            .as_ref()
+            .expect("macos arm64 installer matched");
+        assert_eq!(inst.name, mac_name);
+        assert_eq!(inst.cache_name, mac_name);
+        assert_eq!(inst.sha256.as_deref(), Some(mac_sha.as_str()));
+
+        // 仅含 Windows installerSha256 的热修 manifest 不得误将 macOS 提升至 build 2
+        assert!(!parsed.apply_manifest_for_platform(
+            &json!({
+                "version": "v1.2.0",
+                "buildNumber": 2,
+                "installerSha256": win_sha,
+            }),
+            "macos",
+            "aarch64"
+        ));
+        assert_eq!(parsed.build_number, 1);
+
+        // 携带匹配的 macosArm64Sha256 时正确提升至 build 2 并更新本地缓存名
+        assert!(parsed.apply_manifest_for_platform(
+            &json!({
+                "version": "v1.2.0",
+                "buildNumber": 2,
+                "installerSha256": win_sha,
+                "macosArm64Sha256": mac_sha,
+            }),
+            "macos",
+            "aarch64"
+        ));
+        assert_eq!(parsed.build_number, 2);
+        assert_eq!(
+            parsed.installer.as_ref().unwrap().cache_name,
+            "Elves-1.2.0-b2-macos-arm64.dmg"
+        );
+        assert_eq!(
+            parse_installer_version_and_build("Elves-1.2.0-b2-macos-arm64.dmg"),
+            Some((Version::parse("1.2.0").unwrap(), 2))
+        );
+        assert_eq!(
+            parse_installer_version_and_build("Elves-1.2.0-macos-x64.app.zip"),
+            Some((Version::parse("1.2.0").unwrap(), 1))
+        );
     }
 }

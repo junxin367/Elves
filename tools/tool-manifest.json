@@ -24,6 +24,14 @@
         "windows-x64/LICENSE-UNLICENSE.txt"
       ],
       "targets": {
+        "macos-arm64": {
+          "path": "macos-arm64/rg",
+          "sha256": "a326a1fb48074202e9ad41e4cd1e389eeea372c8c6f7d7e80da81176d5d9430e"
+        },
+        "macos-x64": {
+          "path": "macos-x64/rg",
+          "sha256": "0c9a0066db0d26b640777db88045b0ccdd58509a746700e43e1c4ff8707a5ed0"
+        },
         "windows-x64": {
           "path": "windows-x64/rg.exe",
           "sha256": "AC20328B294AA0240BCA560CD1C1D220D855D54FAB132F2C7145E4BA0D667E6F"

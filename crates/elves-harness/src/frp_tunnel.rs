@@ -17,9 +17,53 @@ use tokio::process::Child;
 use super::{HarnessController, RemoteAccessSettings};
 
 const VERSION: &str = "0.71.1";
-const ARCHIVE_HASH: &str = "b90074b2b6a1d792a7a40f085ac6d276bcab2d1bc60201f8a86ca53ce65ce821";
-const PROGRAM_HASH: &str = "23d11640bee87207c7a99d006b84c554df997feeba7ac7243db20a88a9cb5e01";
 const MAX_PEM_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrpArchiveKind {
+    Zip,
+    TarGz,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FrpAssetSpec {
+    archive_name: &'static str,
+    archive_kind: FrpArchiveKind,
+    archive_sha256: &'static str,
+    member_path: &'static str,
+    binary_name: &'static str,
+    program_sha256: &'static str,
+}
+
+fn resolve_frp_asset_spec(os: &str, arch: &str) -> Option<FrpAssetSpec> {
+    match (os, arch) {
+        ("windows", "x86_64") => Some(FrpAssetSpec {
+            archive_name: "frp_0.71.1_windows_amd64.zip",
+            archive_kind: FrpArchiveKind::Zip,
+            archive_sha256: "b90074b2b6a1d792a7a40f085ac6d276bcab2d1bc60201f8a86ca53ce65ce821",
+            member_path: "frp_0.71.1_windows_amd64/frpc.exe",
+            binary_name: "frpc.exe",
+            program_sha256: "23d11640bee87207c7a99d006b84c554df997feeba7ac7243db20a88a9cb5e01",
+        }),
+        ("macos", "aarch64") => Some(FrpAssetSpec {
+            archive_name: "frp_0.71.1_darwin_arm64.tar.gz",
+            archive_kind: FrpArchiveKind::TarGz,
+            archive_sha256: "d15d0324b99e14619c9aa46e37f6db588c06a09be4bc6f7948890b6b61077842",
+            member_path: "frp_0.71.1_darwin_arm64/frpc",
+            binary_name: "frpc",
+            program_sha256: "7aaaba058dbeeedc86be876c44912c4f33756ab3e6e7a085f8d7af7814a073c1",
+        }),
+        ("macos", "x86_64") => Some(FrpAssetSpec {
+            archive_name: "frp_0.71.1_darwin_amd64.tar.gz",
+            archive_kind: FrpArchiveKind::TarGz,
+            archive_sha256: "8acb59b6fb998cc8d209d1373d90bf70fa5ec3efeb4dfbc7bda6ce3abd78cb45",
+            member_path: "frp_0.71.1_darwin_amd64/frpc",
+            binary_name: "frpc",
+            program_sha256: "01cb3d59aba860a7097e1343ce04f9b5d8164b7488e21f5c551a34e62406c4c6",
+        }),
+        _ => None,
+    }
+}
 
 #[derive(Default)]
 pub(super) struct DownloadProgress(Mutex<DownloadSnapshot>);
@@ -697,21 +741,77 @@ pub fn program_directory(directory: &Path) -> PathBuf {
     directory.join("tools").join("frp").join(VERSION)
 }
 
-async fn ensure_program(directory: &Path, progress: &DownloadProgress) -> anyhow::Result<PathBuf> {
+fn extract_frp_program_bytes(archive_bytes: &[u8], spec: &FrpAssetSpec) -> anyhow::Result<Vec<u8>> {
+    const MAX_FRP_BINARY_BYTES: u64 = 64 * 1024 * 1024;
+    let mut program = Vec::new();
+    match spec.archive_kind {
+        FrpArchiveKind::Zip => {
+            let mut archive = zip::ZipArchive::new(Cursor::new(archive_bytes))?;
+            let entry = archive.by_name(spec.member_path)?;
+            anyhow::ensure!(entry.size() <= MAX_FRP_BINARY_BYTES, "FRP 程序过大");
+            entry
+                .take(MAX_FRP_BINARY_BYTES + 1)
+                .read_to_end(&mut program)?;
+        }
+        FrpArchiveKind::TarGz => {
+            let mut archive =
+                tar::Archive::new(flate2::read::GzDecoder::new(Cursor::new(archive_bytes)));
+            let mut found = false;
+            for entry in archive.entries()? {
+                let entry = entry?;
+                if !entry.header().entry_type().is_file() {
+                    continue;
+                }
+                let entry_path = entry.path()?;
+                let normalized = entry_path.to_string_lossy().replace('\\', "/");
+                if normalized != spec.member_path {
+                    continue;
+                }
+                anyhow::ensure!(entry.size() <= MAX_FRP_BINARY_BYTES, "FRP 程序过大");
+                entry
+                    .take(MAX_FRP_BINARY_BYTES + 1)
+                    .read_to_end(&mut program)?;
+                found = true;
+                break;
+            }
+            anyhow::ensure!(found, "官方 FRP 压缩包中缺少 {}", spec.binary_name);
+        }
+    }
     anyhow::ensure!(
-        cfg!(all(windows, target_arch = "x86_64")),
-        "FRP 托管客户端当前支持 Windows x64"
+        !program.is_empty() && program.len() as u64 <= MAX_FRP_BINARY_BYTES,
+        "FRP 程序大小无效"
     );
-    let path = program_directory(directory).join("frpc.exe");
+    anyhow::ensure!(
+        format!("{:x}", Sha256::digest(&program)).eq_ignore_ascii_case(spec.program_sha256),
+        "FRP 程序摘要不匹配"
+    );
+    Ok(program)
+}
+
+async fn ensure_program(directory: &Path, progress: &DownloadProgress) -> anyhow::Result<PathBuf> {
+    let spec = resolve_frp_asset_spec(std::env::consts::OS, std::env::consts::ARCH)
+        .context("FRP 托管客户端当前支持 Windows x64 与 macOS (arm64 / x64)")?;
+    let path = program_directory(directory).join(spec.binary_name);
     if std::fs::read(&path).ok().is_some_and(|bytes| {
-        format!("{:x}", Sha256::digest(bytes)).eq_ignore_ascii_case(PROGRAM_HASH)
+        format!("{:x}", Sha256::digest(bytes)).eq_ignore_ascii_case(spec.program_sha256)
     }) {
+        super::zrok_tunnel::ensure_executable_mode(&path, "FRP 客户端")?;
         return Ok(path);
     }
     let _download = progress.begin();
-    let mut response = reqwest::Client::builder().https_only(true).connect_timeout(Duration::from_secs(20)).timeout(Duration::from_secs(300)).build()?
-        .get(format!("https://github.com/fatedier/frp/releases/download/v{VERSION}/frp_{VERSION}_windows_amd64.zip"))
-        .send().await?.error_for_status()?;
+    let download_url = format!(
+        "https://github.com/fatedier/frp/releases/download/v{VERSION}/{}",
+        spec.archive_name
+    );
+    let mut response = reqwest::Client::builder()
+        .https_only(true)
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(300))
+        .build()?
+        .get(download_url)
+        .send()
+        .await?
+        .error_for_status()?;
     let total = response.content_length();
     progress.update(0, total);
     let mut bytes = Vec::new();
@@ -724,20 +824,15 @@ async fn ensure_program(directory: &Path, progress: &DownloadProgress) -> anyhow
         progress.update(bytes.len() as u64, total);
     }
     anyhow::ensure!(
-        format!("{:x}", Sha256::digest(&bytes)) == ARCHIVE_HASH,
+        format!("{:x}", Sha256::digest(&bytes)).eq_ignore_ascii_case(spec.archive_sha256),
         "FRP 下载摘要不匹配"
     );
-    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
-    let mut entry = archive.by_name(&format!("frp_{VERSION}_windows_amd64/frpc.exe"))?;
-    anyhow::ensure!(entry.size() <= 64 * 1024 * 1024, "FRP 程序过大");
-    let mut bytes = Vec::new();
-    entry.read_to_end(&mut bytes)?;
-    anyhow::ensure!(
-        format!("{:x}", Sha256::digest(&bytes)).eq_ignore_ascii_case(PROGRAM_HASH),
-        "FRP 程序摘要不匹配"
-    );
-    std::fs::create_dir_all(path.parent().unwrap())?;
-    crate::settings::atomic_write(&path, &bytes)?;
+    let program_bytes = extract_frp_program_bytes(&bytes, &spec)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    crate::settings::atomic_write(&path, &program_bytes)?;
+    super::zrok_tunnel::ensure_executable_mode(&path, "FRP 客户端")?;
     Ok(path)
 }
 
@@ -949,5 +1044,49 @@ mod tests {
         let truncated = sanitize_runtime_log_line(&long_line, "");
         assert!(truncated.ends_with("..."));
         assert_eq!(truncated.chars().count(), RUNTIME_LOG_MAX_CHARS + 3);
+    }
+
+    #[test]
+    fn frp_resolves_windows_and_macos_assets_and_extracts_tar_gz_payload() {
+        let win = resolve_frp_asset_spec("windows", "x86_64").expect("windows x64 supported");
+        assert_eq!(win.archive_kind, FrpArchiveKind::Zip);
+        assert_eq!(win.binary_name, "frpc.exe");
+
+        let mac_arm = resolve_frp_asset_spec("macos", "aarch64").expect("macos arm64 supported");
+        assert_eq!(mac_arm.archive_kind, FrpArchiveKind::TarGz);
+        assert_eq!(mac_arm.binary_name, "frpc");
+        assert_eq!(mac_arm.member_path, "frp_0.71.1_darwin_arm64/frpc");
+
+        let mac_x64 = resolve_frp_asset_spec("macos", "x86_64").expect("macos x64 supported");
+        assert_eq!(mac_x64.archive_kind, FrpArchiveKind::TarGz);
+        assert_eq!(mac_x64.binary_name, "frpc");
+        assert!(resolve_frp_asset_spec("freebsd", "x86_64").is_none());
+
+        let payload = b"mach-o-frpc-stub";
+        let payload_hash = Box::leak(format!("{:x}", Sha256::digest(payload)).into_boxed_str());
+        let gz_buf = Vec::new();
+        let mut encoder = flate2::write::GzEncoder::new(gz_buf, flate2::Compression::fast());
+        {
+            let mut builder = tar::Builder::new(&mut encoder);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "frp_0.71.1_darwin_arm64/frpc", &payload[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let archive_bytes = encoder.finish().unwrap();
+        let test_spec = FrpAssetSpec {
+            archive_name: "frp_0.71.1_darwin_arm64.tar.gz",
+            archive_kind: FrpArchiveKind::TarGz,
+            archive_sha256: "",
+            member_path: "frp_0.71.1_darwin_arm64/frpc",
+            binary_name: "frpc",
+            program_sha256: payload_hash,
+        };
+        let extracted = extract_frp_program_bytes(&archive_bytes, &test_spec).unwrap();
+        assert_eq!(extracted, payload);
     }
 }

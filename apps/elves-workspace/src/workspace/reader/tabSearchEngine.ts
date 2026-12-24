@@ -1,6 +1,6 @@
 import { type RefObject, useEffect, useState } from "react";
 import type { PierreDiffLineKind, PierreUnifiedDiffView } from "../../engines/diff/pierreDiff";
-import type { ShikiTokenizedLine } from "../../engines/highlight";
+import type { ShikiClassToken } from "../../engines/highlight";
 import type { ReaderSpreadsheetSheet } from "./readerTypes";
 import type { TabSearchDiffScope, TabSearchSheetScope } from "./tabSearchStore";
 
@@ -184,7 +184,7 @@ export function findMatchesInLineAccessor(
  * 将单行语法高亮 token 流与该行搜索命中区间 [start, end) 无损交叉切分，同时保留 Shiki 配色与搜索高亮。
  */
 export function splitCodeTokensWithSearchHits(
-  renderTokens: ShikiTokenizedLine | null | undefined,
+  renderTokens: ReadonlyArray<ShikiClassToken> | null | undefined,
   lineText: string,
   rowHits: ReadonlyArray<RowLocalSearchHit> | undefined,
   activeIndex: number,

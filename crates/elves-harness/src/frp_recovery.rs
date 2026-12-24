@@ -32,9 +32,208 @@ fn matching_mapping(text: &str, saved: &Saved) -> bool {
             == Some(i64::from(saved.config.remote_port))
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(super) async fn release_local_mapping(_: &Path, _: &Path, _: &Saved) -> anyhow::Result<usize> {
     Ok(0)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_unix_ps_pid_and_command(line: &str) -> Option<(u32, &str)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let split_idx = trimmed.find(char::is_whitespace)?;
+    let pid = trimmed[..split_idx].parse::<u32>().ok()?;
+    let command = trimmed[split_idx..].trim();
+    if pid == 0 || command.is_empty() {
+        return None;
+    }
+    Some((pid, command))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn extract_unix_frpc_config_arg(
+    command_line: &str,
+    candidate_programs: &[String],
+) -> Option<(String, String)> {
+    let trimmed = command_line.trim();
+    for candidate in candidate_programs {
+        if candidate.is_empty() {
+            continue;
+        }
+        let Some(rest) = trimmed.strip_prefix(candidate.as_str()) else {
+            continue;
+        };
+        if !rest.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let args_str = rest.trim();
+        let config = if let Some(after) = args_str.strip_prefix("-c") {
+            after
+                .starts_with(char::is_whitespace)
+                .then(|| after.trim())?
+        } else if let Some(after) = args_str.strip_prefix("--config=") {
+            after.trim()
+        } else if let Some(after) = args_str.strip_prefix("--config") {
+            after
+                .starts_with(char::is_whitespace)
+                .then(|| after.trim())?
+        } else {
+            continue;
+        };
+        let cleaned = config
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| config.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .unwrap_or(config)
+            .trim();
+        if !cleaned.is_empty() {
+            return Some((candidate.clone(), cleaned.to_owned()));
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+async fn unix_pid_matches_command(pid: u32, expected_command: &str) -> bool {
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let mut command = crate::process::hidden_tokio_command("/bin/ps");
+    command
+        .args(["-p", &pid.to_string(), "-o", "command="])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(3), command.output()).await
+    else {
+        return false;
+    };
+    output.status.success()
+        && String::from_utf8_lossy(&output.stdout).trim() == expected_command.trim()
+}
+
+#[cfg(target_os = "macos")]
+async fn terminate_verified_unix_frpc(pid: u32, expected_command: &str) -> bool {
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    if !unix_pid_matches_command(pid, expected_command).await {
+        return false;
+    }
+    let pid_str = pid.to_string();
+    let term_ok = crate::process::hidden_command("/bin/kill")
+        .args(["-TERM", &pid_str])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !term_ok {
+        return false;
+    }
+    for _ in 0..15 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let still_alive = crate::process::hidden_command("/bin/kill")
+            .args(["-0", &pid_str])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !still_alive {
+            return true;
+        }
+    }
+    if !unix_pid_matches_command(pid, expected_command).await {
+        return true;
+    }
+    crate::process::hidden_command("/bin/kill")
+        .args(["-KILL", &pid_str])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(target_os = "macos")]
+pub(super) async fn release_local_mapping(
+    directory: &Path,
+    program: &Path,
+    saved: &Saved,
+) -> anyhow::Result<usize> {
+    use anyhow::Context;
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let Ok(expected_program) = program.canonicalize() else {
+        return Ok(0);
+    };
+    let mut candidate_programs = vec![expected_program.to_string_lossy().into_owned()];
+    let raw_program = program.to_string_lossy().into_owned();
+    if !candidate_programs.contains(&raw_program) {
+        candidate_programs.push(raw_program);
+    }
+
+    let mut command = crate::process::hidden_tokio_command("/bin/ps");
+    command
+        .args(["-axo", "pid=,command="])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(5), command.output())
+        .await
+        .context("核对本机旧 FRP 映射超时")??;
+    anyhow::ensure!(
+        output.status.success(),
+        "无法核对本机旧 FRP 映射，未停止任何未知进程"
+    );
+
+    let roots = [
+        directory.join("remote-access-frp"),
+        directory.join("remote-access-secrets/frp-test"),
+    ];
+    let self_pid = std::process::id();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut released = 0;
+    for line in stdout.lines() {
+        let Some((pid, cmd_line)) = parse_unix_ps_pid_and_command(line) else {
+            continue;
+        };
+        if pid == self_pid {
+            continue;
+        }
+        let Some((matched_prog, config_raw)) =
+            extract_unix_frpc_config_arg(cmd_line, &candidate_programs)
+        else {
+            continue;
+        };
+        if Path::new(&matched_prog).canonicalize().ok().as_ref() != Some(&expected_program) {
+            continue;
+        }
+        let Ok(config_path) = Path::new(&config_raw).canonicalize() else {
+            continue;
+        };
+        if !roots
+            .iter()
+            .filter_map(|root| root.canonicalize().ok())
+            .any(|root| config_path.starts_with(root))
+        {
+            continue;
+        }
+        if !std::fs::metadata(&config_path).is_ok_and(|meta| meta.len() <= 64 * 1024) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&config_path) else {
+            continue;
+        };
+        if matching_mapping(&text, saved) && terminate_verified_unix_frpc(pid, cmd_line).await {
+            released += 1;
+        }
+    }
+    Ok(released)
 }
 
 #[cfg(windows)]
@@ -225,5 +424,37 @@ remotePort = 39399
         ] {
             assert!(!matching_mapping(&changed, &saved));
         }
+    }
+
+    #[test]
+    fn unix_frpc_ps_parser_handles_spaces_in_paths_and_rejects_foreign_binaries() {
+        let candidates = vec![
+            "/Users/Jane Doe/.elves/tools/frp/0.71.1/frpc".to_owned(),
+            "/opt/elves/tools/frp/0.71.1/frpc".to_owned(),
+        ];
+        let line = "  4821 /Users/Jane Doe/.elves/tools/frp/0.71.1/frpc -c /Users/Jane Doe/.elves/remote-access-frp/active.toml";
+        let (pid, cmd) = parse_unix_ps_pid_and_command(line).expect("should parse pid and command");
+        assert_eq!(pid, 4821);
+        assert_eq!(
+            extract_unix_frpc_config_arg(cmd, &candidates),
+            Some((
+                "/Users/Jane Doe/.elves/tools/frp/0.71.1/frpc".to_owned(),
+                "/Users/Jane Doe/.elves/remote-access-frp/active.toml".to_owned()
+            ))
+        );
+        assert_eq!(
+            extract_unix_frpc_config_arg(
+                "/opt/elves/tools/frp/0.71.1/frpc --config=/tmp/test.toml",
+                &candidates
+            ),
+            Some((
+                "/opt/elves/tools/frp/0.71.1/frpc".to_owned(),
+                "/tmp/test.toml".to_owned()
+            ))
+        );
+        assert!(
+            extract_unix_frpc_config_arg("/usr/local/bin/frpc -c /etc/frp/frpc.toml", &candidates)
+                .is_none()
+        );
     }
 }

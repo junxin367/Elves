@@ -108,6 +108,9 @@ jobs:
           cargo test --locked ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} -p elves --lib resource_cache
           cargo test --locked ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} -p elves --lib macos::tests
           cargo test --locked ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} -p elves-manager --lib
+          cargo test --locked ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} -p elves-core --lib tool_runtime::tests
+          cargo test --locked ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} -p elves --lib updates::tests
+          cargo test --locked ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} -p elves --lib desktop_updates::tests
 
   macos-bundle:
     name: Build Elves macOS (${{ inputs.target || 'aarch64-apple-darwin' }})
@@ -166,23 +169,58 @@ jobs:
           BUNDLE_DIR="target/${MACOS_TARGET}/release/bundle/macos"
           DMG_DIR="target/${MACOS_TARGET}/release/bundle/dmg"
           DIST_DIR="dist/macos"
-          rm -rf "${DIST_DIR}"
+          VERSION="$(node -e 'const fs=require("fs"); const m=fs.readFileSync("Cargo.toml","utf8").match(/^\s*version\s*=\s*"([^"]+)"/m); if(!m) process.exit(1); process.stdout.write(m[1]);')"
+          case "${MACOS_TARGET}" in
+            aarch64-apple-darwin)
+              TOOL_TARGET="macos-arm64"
+              RG_ARCHIVE_DIR="ripgrep-15.2.0-aarch64-apple-darwin"
+              RG_URL="https://github.com/BurntSushi/ripgrep/releases/download/15.2.0/ripgrep-15.2.0-aarch64-apple-darwin.tar.gz"
+              RG_ARCHIVE_SHA256="3750b2e93f37e0c692657da574d7019a101c0084da05a790c83fd335bad973e4"
+              ;;
+            x86_64-apple-darwin)
+              TOOL_TARGET="macos-x64"
+              RG_ARCHIVE_DIR="ripgrep-15.2.0-x86_64-apple-darwin"
+              RG_URL="https://github.com/BurntSushi/ripgrep/releases/download/15.2.0/ripgrep-15.2.0-x86_64-apple-darwin.tar.gz"
+              RG_ARCHIVE_SHA256="af7825fcc69a2afc7a7aea55fc9af90e26421d8f20fe59df32e233c0b8a231c1"
+              ;;
+            *)
+              echo "不支持的 macOS 目标架构：${MACOS_TARGET}" >&2
+              exit 1
+              ;;
+          esac
+          rm -rf "${DIST_DIR}" "${DMG_DIR}"
           mkdir -p "${DIST_DIR}"
+          RG_TMP="$(mktemp -d)"
+          KEYCHAIN_PATH=""
+          ORIG_KEYCHAINS_FILE=""
+          KEYCHAIN_ARGS=()
+          cleanup() {
+            if [ -n "${KEYCHAIN_PATH}" ] && [ -f "${KEYCHAIN_PATH}" ]; then
+              security delete-keychain "${KEYCHAIN_PATH}" >/dev/null 2>&1 || true
+            fi
+            if [ -n "${ORIG_KEYCHAINS_FILE}" ] && [ -f "${ORIG_KEYCHAINS_FILE}" ]; then
+              RESTORE_KEYCHAINS=()
+              while IFS= read -r kc; do
+                if [ -n "${kc}" ]; then RESTORE_KEYCHAINS+=("${kc}"); fi
+              done < "${ORIG_KEYCHAINS_FILE}"
+              if [ "${#RESTORE_KEYCHAINS[@]}" -gt 0 ]; then
+                security list-keychains -d user -s "${RESTORE_KEYCHAINS[@]}" >/dev/null 2>&1 || true
+              fi
+            fi
+            rm -rf "${RG_TMP}"
+          }
+          trap cleanup EXIT
 
+          HAS_SIGNING=0
+          HAS_NOTARY=0
           if [ -z "${APPLE_SIGNING_IDENTITY:-}" ]; then
             echo "未配置 APPLE_SIGNING_IDENTITY，执行未签名构建 + Ad-hoc 重签打包流程。"
             # 必须显式 unset 空字符串环境变量，否则 Tauri 会把空字符串视作有效配置触发 `codesign --sign ""` 与空凭据 `notarytool` 崩溃。
             unset APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD
             (cd apps/elves && npx --yes "@tauri-apps/cli@${TAURI_CLI_VERSION}" build --target "${MACOS_TARGET}" --config "${GITHUB_WORKSPACE}/apps/elves/src-tauri/tauri.macos.conf.json" --bundles app --no-sign -- --locked)
             (cd apps/elves-manager && npx --yes "@tauri-apps/cli@${TAURI_CLI_VERSION}" build --target "${MACOS_TARGET}" --config "${GITHUB_WORKSPACE}/apps/elves-manager/src-tauri/tauri.macos.conf.json" --bundles app --no-sign -- --locked)
-
-            # Cargo release 开启了 strip = "symbols"，必须在打包归档前对整个 .app 执行 Ad-hoc 重签并严格校验，
-            # 否则 Apple Silicon 内核与 Gatekeeper 会因 Mach-O Linker-Signed 签名失效直接判定应用已损坏。
-            codesign --force --deep --sign - "${BUNDLE_DIR}/Elves.app"
-            codesign --force --deep --sign - "${BUNDLE_DIR}/Elves Proxy Manager.app"
-            codesign --verify --deep --strict --verbose=2 "${BUNDLE_DIR}/Elves.app"
-            codesign --verify --deep --strict --verbose=2 "${BUNDLE_DIR}/Elves Proxy Manager.app"
           else
+            HAS_SIGNING=1
             echo "检测到签名身份配置，执行签名 .app/.dmg 打包流程。"
             # 仅保留非空公证/证书 Secret，其余为空变量一律 unset，避免误触发空凭据公证或证书导入失败。
             if [ -z "${APPLE_ID:-}" ]; then unset APPLE_ID; fi
@@ -190,20 +228,115 @@ jobs:
             if [ -z "${APPLE_TEAM_ID:-}" ]; then unset APPLE_TEAM_ID; fi
             if [ -z "${APPLE_CERTIFICATE:-}" ]; then unset APPLE_CERTIFICATE; fi
             if [ -z "${APPLE_CERTIFICATE_PASSWORD:-}" ]; then unset APPLE_CERTIFICATE_PASSWORD; fi
-            (cd apps/elves && npx --yes "@tauri-apps/cli@${TAURI_CLI_VERSION}" build --target "${MACOS_TARGET}" --config "${GITHUB_WORKSPACE}/apps/elves/src-tauri/tauri.macos.conf.json" --bundles app,dmg -- --locked)
+            if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
+              HAS_NOTARY=1
+            fi
+            # 若通过 Secret 提供 p12 证书，由本步骤托管临时钥匙串直至全部外层重签与 DMG 签名结束；
+            # 否则 Tauri CLI 会在子进程结束时销毁它自建的临时钥匙串，导致后续签 rg / Elves.app / DMG 找不到私钥。
+            if [ -n "${APPLE_CERTIFICATE:-}" ] && [ -n "${APPLE_CERTIFICATE_PASSWORD:-}" ]; then
+              KEYCHAIN_PATH="${RG_TMP}/elves-sign.keychain-db"
+              KEYCHAIN_PW="$(uuidgen)"
+              ORIG_KEYCHAINS_FILE="${RG_TMP}/orig-keychains.txt"
+              security list-keychains -d user | sed 's/^[[:space:]]*"//;s/"[[:space:]]*$//' > "${ORIG_KEYCHAINS_FILE}"
+              ORIG_KEYCHAINS=()
+              while IFS= read -r kc; do
+                if [ -n "${kc}" ]; then ORIG_KEYCHAINS+=("${kc}"); fi
+              done < "${ORIG_KEYCHAINS_FILE}"
+              printf '%s' "${APPLE_CERTIFICATE}" | base64 --decode > "${RG_TMP}/signing-cert.p12"
+              security create-keychain -p "${KEYCHAIN_PW}" "${KEYCHAIN_PATH}"
+              security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+              security unlock-keychain -p "${KEYCHAIN_PW}" "${KEYCHAIN_PATH}"
+              security import "${RG_TMP}/signing-cert.p12" -P "${APPLE_CERTIFICATE_PASSWORD}" -A -t cert -f pkcs12 -k "${KEYCHAIN_PATH}"
+              security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PW}" "${KEYCHAIN_PATH}" >/dev/null
+              security list-keychains -d user -s "${KEYCHAIN_PATH}" ${ORIG_KEYCHAINS[@]+"${ORIG_KEYCHAINS[@]}"}
+              KEYCHAIN_ARGS=(--keychain "${KEYCHAIN_PATH}")
+              unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD
+            fi
+            # Elves 须在注入并签名 rg、更新包内 tool-manifest.json 后再封装 DMG 并公证；
+            # 因此先仅打 .app 且暂不在此阶段公证，避免改动 .app 后原有公证票据失效。
+            (cd apps/elves && env -u APPLE_ID -u APPLE_PASSWORD -u APPLE_TEAM_ID npx --yes "@tauri-apps/cli@${TAURI_CLI_VERSION}" build --target "${MACOS_TARGET}" --config "${GITHUB_WORKSPACE}/apps/elves/src-tauri/tauri.macos.conf.json" --bundles app -- --locked)
             (cd apps/elves-manager && npx --yes "@tauri-apps/cli@${TAURI_CLI_VERSION}" build --target "${MACOS_TARGET}" --config "${GITHUB_WORKSPACE}/apps/elves-manager/src-tauri/tauri.macos.conf.json" --bundles app,dmg -- --locked)
           fi
 
+          # 注入官方 ripgrep 15.2.0 至 Elves.app/Contents/Resources/tools/<target>/rg（遵循 Apple TN2206 嵌套代码与资源规范，
+          # 避免非 Mach-O 的 tool-manifest.json 落入 Contents/MacOS 子目录触发 codesign --strict / notarytool "code object is not signed at all"），
+          # 并先校验原始未签名哈希与可执行位。
+          ELVES_MACOS_DIR="${BUNDLE_DIR}/Elves.app/Contents/MacOS"
+          ELVES_RESOURCES_DIR="${BUNDLE_DIR}/Elves.app/Contents/Resources"
+          ELVES_TOOLS_DIR="${ELVES_RESOURCES_DIR}/tools"
+          RG_DEST="${ELVES_TOOLS_DIR}/${TOOL_TARGET}/rg"
+          MANIFEST_DEST="${ELVES_TOOLS_DIR}/tool-manifest.json"
+          mkdir -p "${ELVES_TOOLS_DIR}/${TOOL_TARGET}"
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 "${RG_URL}" -o "${RG_TMP}/rg.tar.gz"
+          ACTUAL_RG_ARCHIVE_SHA256="$(shasum -a 256 "${RG_TMP}/rg.tar.gz" | awk '{print $1}')"
+          if [ "${ACTUAL_RG_ARCHIVE_SHA256}" != "${RG_ARCHIVE_SHA256}" ]; then
+            echo "ripgrep 压缩包 SHA-256 不匹配：期望 ${RG_ARCHIVE_SHA256}，实际 ${ACTUAL_RG_ARCHIVE_SHA256}" >&2
+            exit 1
+          fi
+          tar -xzf "${RG_TMP}/rg.tar.gz" -C "${RG_TMP}" "${RG_ARCHIVE_DIR}/rg"
+          cp "${RG_TMP}/${RG_ARCHIVE_DIR}/rg" "${RG_DEST}"
+          chmod 755 "${RG_DEST}"
+          cp "tools/tool-manifest.json" "${MANIFEST_DEST}"
+          node scripts/verify-tool-runtime.mjs . --installed-only "${ELVES_RESOURCES_DIR}" "${TOOL_TARGET}"
+
+          # 按 Apple 官方由内向外规范签名：先签 rg -> 回写签名后 rg 的实际 SHA-256 至包内 tool-manifest.json ->
+          # 复验包内工具清单 -> 再签 Elves.app 外层（不加 --deep，避免覆写 rg 字节破坏运行时 SHA-256 强校验）。
+          if [ "${HAS_SIGNING}" -eq 1 ]; then
+            codesign --force --options runtime --timestamp ${KEYCHAIN_ARGS[@]+"${KEYCHAIN_ARGS[@]}"} --sign "${APPLE_SIGNING_IDENTITY}" "${RG_DEST}"
+          else
+            codesign --force --sign - "${RG_DEST}"
+          fi
+          SIGNED_RG_SHA256="$(shasum -a 256 "${RG_DEST}" | awk '{print $1}')"
+          node -e '
+            const fs = require("fs");
+            const [manifestPath, target, sha256] = process.argv.slice(1);
+            const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+            if (!manifest.tools?.rg?.targets?.[target]) {
+              throw new Error(`tool-manifest.json 缺少 rg target: ${target}`);
+            }
+            manifest.tools.rg.targets[target].sha256 = sha256.toLowerCase();
+            fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+          ' "${MANIFEST_DEST}" "${TOOL_TARGET}" "${SIGNED_RG_SHA256}"
+          node scripts/verify-tool-runtime.mjs . --installed-only "${ELVES_RESOURCES_DIR}" "${TOOL_TARGET}"
+
+          if [ "${HAS_SIGNING}" -eq 1 ]; then
+            codesign --force --options runtime --timestamp --entitlements "apps/elves/src-tauri/Entitlements.plist" ${KEYCHAIN_ARGS[@]+"${KEYCHAIN_ARGS[@]}"} --sign "${APPLE_SIGNING_IDENTITY}" "${BUNDLE_DIR}/Elves.app"
+          else
+            # Cargo release 开启了 strip = "symbols"，必须在打包归档前重签主二进制与 .app 并严格校验，
+            # 否则 Apple Silicon 内核与 Gatekeeper 会因 Mach-O Linker-Signed 签名失效直接判定应用已损坏。
+            codesign --force --sign - "${ELVES_MACOS_DIR}/elves"
+            codesign --force --sign - "${BUNDLE_DIR}/Elves.app"
+            codesign --force --deep --sign - "${BUNDLE_DIR}/Elves Proxy Manager.app"
+          fi
+          codesign --verify --deep --strict --verbose=2 "${BUNDLE_DIR}/Elves.app"
+          codesign --verify --deep --strict --verbose=2 "${BUNDLE_DIR}/Elves Proxy Manager.app"
+
           # 校验主二进制可执行位（0755）、目标架构并统一使用 macOS 原生 ditto 封装 .app.zip：
           # 严禁让 actions/upload-artifact 直接上传裸 .app 目录（其内置 ZIP 归档会剥离 POSIX +x 可执行权限与符号链接，导致下载解压后双击无法启动）。
-          test -x "${BUNDLE_DIR}/Elves.app/Contents/MacOS/elves"
+          test -x "${ELVES_MACOS_DIR}/elves"
+          test -x "${RG_DEST}"
           test -x "${BUNDLE_DIR}/Elves Proxy Manager.app/Contents/MacOS/elves-manager"
-          file "${BUNDLE_DIR}/Elves.app/Contents/MacOS/elves"
+          file "${ELVES_MACOS_DIR}/elves"
+          file "${RG_DEST}"
           file "${BUNDLE_DIR}/Elves Proxy Manager.app/Contents/MacOS/elves-manager"
           ditto -c -k --sequesterRsrc --keepParent "${BUNDLE_DIR}/Elves.app" "${DIST_DIR}/Elves-${MACOS_TARGET}.app.zip"
           ditto -c -k --sequesterRsrc --keepParent "${BUNDLE_DIR}/Elves Proxy Manager.app" "${DIST_DIR}/Elves-Proxy-Manager-${MACOS_TARGET}.app.zip"
           if [ -d "${DMG_DIR}" ]; then
             find "${DMG_DIR}" -maxdepth 1 -type f -name "*.dmg" -exec cp -p {} "${DIST_DIR}/" \;
+          fi
+          CANONICAL_ELVES_DMG="${DIST_DIR}/Elves-${VERSION}-${TOOL_TARGET}.dmg"
+          if [ "${HAS_SIGNING}" -eq 1 ]; then
+            hdiutil create -volname "Elves" -srcfolder "${BUNDLE_DIR}/Elves.app" -ov -format UDZO "${CANONICAL_ELVES_DMG}"
+            codesign --force --timestamp ${KEYCHAIN_ARGS[@]+"${KEYCHAIN_ARGS[@]}"} --sign "${APPLE_SIGNING_IDENTITY}" "${CANONICAL_ELVES_DMG}"
+            if [ "${HAS_NOTARY}" -eq 1 ]; then
+              xcrun notarytool submit "${CANONICAL_ELVES_DMG}" --apple-id "${APPLE_ID}" --password "${APPLE_PASSWORD}" --team-id "${APPLE_TEAM_ID}" --wait
+              xcrun stapler staple "${CANONICAL_ELVES_DMG}"
+            fi
+          elif [ ! -f "${CANONICAL_ELVES_DMG}" ] && [ -d "${DMG_DIR}" ]; then
+            EXISTING_ELVES_DMG="$(find "${DMG_DIR}" -maxdepth 1 -type f \( -name "Elves_*.dmg" -o -name "Elves-*.dmg" \) | head -n 1 || true)"
+            if [ -n "${EXISTING_ELVES_DMG}" ]; then
+              cp -p "${EXISTING_ELVES_DMG}" "${CANONICAL_ELVES_DMG}"
+            fi
           fi
           ls -lh "${DIST_DIR}"
 

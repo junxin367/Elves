@@ -37,6 +37,7 @@ const UPGRADE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const OUTPUT_LIMIT: usize = 16 * 1024;
 const CODEX_NPM_REGISTRY_URL: &str = "https://registry.npmjs.org/@openai/codex";
 const CODEX_WINDOWS_INSTALL_SCRIPT_URL: &str = "https://chatgpt.com/codex/install.ps1";
+const CODEX_UNIX_INSTALL_SCRIPT_URL: &str = "https://chatgpt.com/codex/install.sh";
 const CLAUDE_WINDOWS_INSTALL_SCRIPT_URL: &str = "https://claude.ai/install.ps1";
 const AGY_WINDOWS_INSTALL_SCRIPT_URL: &str = "https://antigravity.google/cli/install.ps1";
 
@@ -59,6 +60,7 @@ struct CachedUpdateCheck {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum InstallKind {
     OfficialInstaller,
+    Homebrew,
     Npm,
     Pnpm,
     NativeCli,
@@ -198,32 +200,66 @@ fn normalize_path_slashes(path: &str) -> String {
     path.trim().replace('\\', "/").to_ascii_lowercase()
 }
 
+fn candidate_normalized_install_paths(path: &str) -> Vec<String> {
+    let mut norms = vec![normalize_path_slashes(path)];
+    let raw_path = Path::new(path.trim());
+    if let Ok(target) = std::fs::read_link(raw_path) {
+        let resolved = if target.is_absolute() {
+            target
+        } else {
+            raw_path
+                .parent()
+                .map(|parent| parent.join(&target))
+                .unwrap_or(target)
+        };
+        let norm = normalize_path_slashes(&resolved.to_string_lossy());
+        if !norms.contains(&norm) {
+            norms.push(norm);
+        }
+    }
+    if let Ok(canon) = std::fs::canonicalize(raw_path) {
+        let norm = normalize_path_slashes(&canon.to_string_lossy());
+        if !norms.contains(&norm) {
+            norms.push(norm);
+        }
+    }
+    norms
+}
+
 pub(super) fn is_codex_official_installer_path(path: &str) -> bool {
-    let norm = normalize_path_slashes(path);
-    norm.contains("/programs/openai/codex/bin/")
-        || norm.ends_with("/programs/openai/codex/bin/codex.exe")
-        || norm.ends_with("/programs/openai/codex/bin/codex")
-        || norm.contains("/.codex/packages/standalone/")
+    candidate_normalized_install_paths(path).iter().any(|norm| {
+        norm.contains("/programs/openai/codex/bin/")
+            || norm.ends_with("/programs/openai/codex/bin/codex.exe")
+            || norm.ends_with("/programs/openai/codex/bin/codex")
+            || norm.contains("/.codex/packages/standalone/")
+    })
 }
 
 pub(super) fn is_codex_app_runtime_path(path: &str) -> bool {
     if is_codex_official_installer_path(path) {
         return false;
     }
-    let norm = normalize_path_slashes(path);
-    norm.contains("/openai/codex/bin/")
-        || norm.ends_with("/openai/codex/bin/codex.exe")
-        || norm.ends_with("/openai/codex/bin/codex")
+    candidate_normalized_install_paths(path).iter().any(|norm| {
+        norm.contains("/openai/codex/bin/")
+            || norm.ends_with("/openai/codex/bin/codex.exe")
+            || norm.ends_with("/openai/codex/bin/codex")
+    })
+}
+
+fn is_homebrew_codex_path(path: &str) -> bool {
+    candidate_normalized_install_paths(path)
+        .iter()
+        .any(|norm| norm.contains("/caskroom/codex/") || norm.contains("/cellar/codex/"))
 }
 
 fn is_npm_codex_path(path: &str) -> bool {
-    let norm = normalize_path_slashes(path);
-    if norm.contains("/node_modules/@openai/codex")
-        || norm.contains("/npm/codex.cmd")
-        || norm.ends_with("/npm/codex")
-        || norm.ends_with("/npm/codex.exe")
-        || norm.contains("/.npm-global/bin/codex")
-    {
+    if candidate_normalized_install_paths(path).iter().any(|norm| {
+        norm.contains("/node_modules/@openai/codex")
+            || norm.contains("/npm/codex.cmd")
+            || norm.ends_with("/npm/codex")
+            || norm.ends_with("/npm/codex.exe")
+            || norm.contains("/.npm-global/bin/codex")
+    }) {
         return true;
     }
     let p = Path::new(path);
@@ -234,6 +270,14 @@ fn is_npm_codex_path(path: &str) -> bool {
             .join("codex")
             .join("package.json")
             .is_file()
+            || parent.parent().is_some_and(|root| {
+                root.join("lib")
+                    .join("node_modules")
+                    .join("@openai")
+                    .join("codex")
+                    .join("package.json")
+                    .is_file()
+            })
         {
             return true;
         }
@@ -242,8 +286,9 @@ fn is_npm_codex_path(path: &str) -> bool {
 }
 
 fn is_pnpm_codex_path(path: &str) -> bool {
-    let norm = normalize_path_slashes(path);
-    norm.contains("/pnpm/codex") || norm.contains("/.local/share/pnpm/codex")
+    candidate_normalized_install_paths(path)
+        .iter()
+        .any(|norm| norm.contains("/pnpm/codex") || norm.contains("/.local/share/pnpm/codex"))
 }
 
 /// 按后端与可执行文件路径诚实分类安装来源及升级策略。
@@ -285,6 +330,13 @@ pub(super) fn classify_install(
                     strategy: "external",
                     source_label: format!("Codex App 托管 · {location}"),
                     external_reason: "当前路径由 Codex App 托管，请通过 Codex App 更新。".into(),
+                }
+            } else if is_homebrew_codex_path(trimmed) {
+                InstallClassification {
+                    kind: InstallKind::Homebrew,
+                    strategy: "two-step",
+                    source_label: format!("Homebrew 安装 · {location}"),
+                    external_reason: String::new(),
                 }
             } else if is_npm_codex_path(trimmed) {
                 InstallClassification {
@@ -361,7 +413,11 @@ pub(super) fn install_description(backend: &str) -> &'static str {
     match backend {
         "codex" => "本机尚未安装 Codex CLI，点击右侧经 OpenAI 官方安装脚本一键安装。",
         "claude" => {
-            "本机尚未安装 Claude CLI，点击右侧经 Anthropic 官方安装脚本一键安装（需已安装 Git for Windows）。"
+            if cfg!(windows) {
+                "本机尚未安装 Claude CLI，点击右侧经 Anthropic 官方安装脚本一键安装（需已安装 Git for Windows）。"
+            } else {
+                "本机尚未安装 Claude CLI，点击右侧经 Anthropic 官方安装脚本一键安装。"
+            }
         }
         "antigravity" => "本机尚未安装 Antigravity CLI，点击右侧经 Google 官方安装脚本一键安装。",
         _ => "本机尚未安装此 CLI。",
@@ -1039,6 +1095,190 @@ fn classify_codex_version_transition(
     }
 }
 
+async fn execute_codex_manual_upgrade(
+    state: &WebState,
+    environment: &crate::preferences::Environment,
+    instance_id: &str,
+    authorization: &crate::HarnessAuthorization,
+) -> Result<UpgradeExecution, ApiError> {
+    let fallback = environment
+        .executables
+        .get("codex")
+        .map(String::as_str)
+        .unwrap_or("");
+    let before = probe_local_codex_runtime(fallback, true).await;
+    let class = classify_install(
+        "codex",
+        &before.path,
+        &environment.distribution,
+        &environment.user,
+    );
+    if class.kind == InstallKind::External {
+        return Err(ApiError::new(
+            409,
+            if class.external_reason.is_empty() {
+                "当前 Codex 路径由外部托管，请通过原安装方式更新。".into()
+            } else {
+                class.external_reason
+            },
+        ));
+    }
+    if !matches!(
+        class.kind,
+        InstallKind::OfficialInstaller
+            | InstallKind::Homebrew
+            | InstallKind::Npm
+            | InstallKind::Pnpm
+    ) {
+        return Err(ApiError::new(
+            409,
+            "未检测到可手动升级的 Codex CLI 安装路径。",
+        ));
+    }
+    // 先校验缓存目标是否确实高于当前版本；缓存缺失或已过期/外部已升级时先实时拉取版本源，
+    // 防止官方安装脚本无 CODEX_RELEASE 时把 alpha 用户静默降级回稳定版，或拿旧缓存把新版降级。
+    let mut target_check = read_cached_update_check(instance_id, &before.path).await;
+    let cache_has_newer = target_check.as_ref().is_some_and(|entry| {
+        is_newer_codex_version(before.version.as_deref(), entry.latest_version.as_deref())
+    });
+    if !cache_has_newer {
+        let (_, has_update, _) = check_codex_update(
+            instance_id,
+            &before.path,
+            before.version.as_deref(),
+            authorization,
+        )
+        .await?;
+        target_check = read_cached_update_check(instance_id, &before.path).await;
+        if !has_update && let Some(curr) = before.version.as_deref() {
+            return Ok(UpgradeExecution {
+                ok: true,
+                previous_version: before.version.clone(),
+                current_version: before.version.clone(),
+                upgraded: false,
+                up_to_date: true,
+                message: format!("已是最新版本 v{curr}。"),
+                output: String::new(),
+            });
+        }
+    }
+    let (ok, output) = match class.kind {
+        InstallKind::OfficialInstaller => {
+            prepare_codex_upgrade(state, authorization).await?;
+            let target_release = target_check
+                .as_ref()
+                .and_then(|c| c.latest_version.as_deref())
+                .filter(|ver| {
+                    before.version.is_none()
+                        || is_newer_codex_version(before.version.as_deref(), Some(ver))
+                });
+            let mut cmd = build_codex_official_installer_command(target_release)?;
+            if let Some(base) = directories::BaseDirs::new()
+                && base.home_dir().is_dir()
+            {
+                cmd.current_dir(base.home_dir());
+            }
+            run_command_with_output(cmd, "Codex 官方安装脚本升级", authorization).await?
+        }
+        InstallKind::Homebrew => {
+            prepare_codex_upgrade(state, authorization).await?;
+            let cmd = build_unix_login_shell_command(
+                "set -euo pipefail; brew upgrade --cask codex || brew install --cask codex",
+            );
+            run_command_with_output(cmd, "Homebrew 升级 Codex", authorization).await?
+        }
+        InstallKind::Npm | InstallKind::Pnpm => {
+            let pkg_manager = if class.kind == InstallKind::Pnpm {
+                "pnpm"
+            } else {
+                "npm"
+            };
+            prepare_codex_upgrade(state, authorization).await?;
+            let tag = target_check
+                .as_ref()
+                .map(|entry| entry.install_tag.clone())
+                .unwrap_or_else(|| {
+                    if before.version.as_deref().is_some_and(|v| v.contains('-')) {
+                        "alpha".to_owned()
+                    } else {
+                        "latest".to_owned()
+                    }
+                });
+            let package_spec = format!("@openai/codex@{tag}");
+            let (cmd, label) = if cfg!(windows) {
+                let program = if pkg_manager == "pnpm" {
+                    "pnpm.cmd"
+                } else {
+                    "npm.cmd"
+                };
+                let mut cmd = crate::process::hidden_tokio_command(program);
+                if pkg_manager == "pnpm" {
+                    cmd.args(["add", "-g", &package_spec]);
+                } else {
+                    cmd.args(["install", "-g", &package_spec]);
+                }
+                if let Some(base) = directories::BaseDirs::new()
+                    && base.home_dir().is_dir()
+                {
+                    cmd.current_dir(base.home_dir());
+                }
+                (cmd, format!("{program} 升级 Codex"))
+            } else {
+                let script =
+                    render_unix_codex_pkg_upgrade_script(pkg_manager, &package_spec, &before.path);
+                (
+                    build_unix_login_shell_command(&script),
+                    format!("{pkg_manager} 升级 Codex"),
+                )
+            };
+            run_command_with_output(cmd, &label, authorization).await?
+        }
+        _ => unreachable!(),
+    };
+    state.controller.engines.codex().clear_retry_after().await;
+    invalidate_codex_runtime_cache().await;
+    let after = probe_local_codex_runtime(fallback, true).await;
+    // 仅在升级成功或本地版本已实际变化时清除已检目标缓存，避免失败后点击「重试升级」丢失通道与目标版本。
+    if ok || after.version != before.version {
+        clear_cached_update_check(instance_id).await;
+    }
+    if !ok {
+        let reason = summarize_error_line(&output, "Codex 升级命令执行失败");
+        return Ok(UpgradeExecution {
+            ok: false,
+            previous_version: before.version,
+            current_version: after.version,
+            upgraded: false,
+            up_to_date: false,
+            message: format!("升级失败：{reason}"),
+            output,
+        });
+    }
+    let transition =
+        classify_codex_version_transition(before.version.as_deref(), after.version.as_deref());
+    let upgraded = transition == CodexVersionTransition::Upgraded;
+    let up_to_date = transition == CodexVersionTransition::Same;
+    let message = match (transition, &before.version, &after.version) {
+        (CodexVersionTransition::Upgraded, Some(prev), Some(curr)) => {
+            format!("已从 v{prev} 升级至 v{curr}，新会话将使用新版本。")
+        }
+        (CodexVersionTransition::Same, _, Some(curr)) => format!("已是最新版本 v{curr}。"),
+        (CodexVersionTransition::Downgraded, _, Some(curr)) => {
+            format!("升级命令已执行完成，当前版本 v{curr}。")
+        }
+        _ => "升级命令已执行完成。".into(),
+    };
+    Ok(UpgradeExecution {
+        ok: true,
+        previous_version: before.version,
+        current_version: after.version,
+        upgraded,
+        up_to_date,
+        message,
+        output,
+    })
+}
+
 /// 按所选实例执行手动升级（Codex 走对应包管理器，Claude 走原生 `claude update`，Antigravity 走官方 `agy update`）。
 pub(super) async fn execute_manual_upgrade(
     state: &WebState,
@@ -1054,169 +1294,7 @@ pub(super) async fn execute_manual_upgrade(
     let _guard = UpgradeGuard::acquire(instance_id)?;
     match target.backend.as_str() {
         "codex" => {
-            let fallback = environment
-                .executables
-                .get("codex")
-                .map(String::as_str)
-                .unwrap_or("");
-            let before = probe_local_codex_runtime(fallback, true).await;
-            let class = classify_install(
-                "codex",
-                &before.path,
-                &environment.distribution,
-                &environment.user,
-            );
-            if class.kind == InstallKind::External {
-                return Err(ApiError::new(
-                    409,
-                    if class.external_reason.is_empty() {
-                        "当前 Codex 路径由外部托管，请通过原安装方式更新。".into()
-                    } else {
-                        class.external_reason
-                    },
-                ));
-            }
-            if !matches!(
-                class.kind,
-                InstallKind::OfficialInstaller | InstallKind::Npm | InstallKind::Pnpm
-            ) {
-                return Err(ApiError::new(
-                    409,
-                    "未检测到可手动升级的 Codex CLI 安装路径。",
-                ));
-            }
-            // 先校验缓存目标是否确实高于当前版本；缓存缺失或已过期/外部已升级时先实时拉取版本源，
-            // 防止官方安装脚本无 CODEX_RELEASE 时把 alpha 用户静默降级回稳定版，或拿旧缓存把新版降级。
-            let mut target_check = read_cached_update_check(instance_id, &before.path).await;
-            let cache_has_newer = target_check.as_ref().is_some_and(|entry| {
-                is_newer_codex_version(before.version.as_deref(), entry.latest_version.as_deref())
-            });
-            if !cache_has_newer {
-                let (_, has_update, _) = check_codex_update(
-                    instance_id,
-                    &before.path,
-                    before.version.as_deref(),
-                    authorization,
-                )
-                .await?;
-                target_check = read_cached_update_check(instance_id, &before.path).await;
-                if !has_update && let Some(curr) = before.version.as_deref() {
-                    return Ok(UpgradeExecution {
-                        ok: true,
-                        previous_version: before.version.clone(),
-                        current_version: before.version.clone(),
-                        upgraded: false,
-                        up_to_date: true,
-                        message: format!("已是最新版本 v{curr}。"),
-                        output: String::new(),
-                    });
-                }
-            }
-            let (ok, output) = match class.kind {
-                InstallKind::OfficialInstaller => {
-                    prepare_codex_upgrade(state, authorization).await?;
-                    let target_release = target_check
-                        .as_ref()
-                        .and_then(|c| c.latest_version.as_deref())
-                        .filter(|ver| {
-                            before.version.is_none()
-                                || is_newer_codex_version(before.version.as_deref(), Some(ver))
-                        });
-                    let mut cmd = build_codex_official_installer_command(target_release)?;
-                    if let Some(base) = directories::BaseDirs::new()
-                        && base.home_dir().is_dir()
-                    {
-                        cmd.current_dir(base.home_dir());
-                    }
-                    run_command_with_output(cmd, "Codex 官方安装脚本升级", authorization).await?
-                }
-                InstallKind::Npm | InstallKind::Pnpm => {
-                    let pkg_manager = if class.kind == InstallKind::Pnpm {
-                        "pnpm"
-                    } else {
-                        "npm"
-                    };
-                    prepare_codex_upgrade(state, authorization).await?;
-                    let tag = target_check
-                        .as_ref()
-                        .map(|entry| entry.install_tag.clone())
-                        .unwrap_or_else(|| {
-                            if before.version.as_deref().is_some_and(|v| v.contains('-')) {
-                                "alpha".to_owned()
-                            } else {
-                                "latest".to_owned()
-                            }
-                        });
-                    let package_spec = format!("@openai/codex@{tag}");
-                    let program = if cfg!(windows) {
-                        if pkg_manager == "pnpm" {
-                            "pnpm.cmd"
-                        } else {
-                            "npm.cmd"
-                        }
-                    } else {
-                        pkg_manager
-                    };
-                    let mut cmd = crate::process::hidden_tokio_command(program);
-                    if pkg_manager == "pnpm" {
-                        cmd.args(["add", "-g", &package_spec]);
-                    } else {
-                        cmd.args(["install", "-g", &package_spec]);
-                    }
-                    if let Some(base) = directories::BaseDirs::new()
-                        && base.home_dir().is_dir()
-                    {
-                        cmd.current_dir(base.home_dir());
-                    }
-                    run_command_with_output(cmd, &format!("{program} 升级 Codex"), authorization)
-                        .await?
-                }
-                _ => unreachable!(),
-            };
-            state.controller.engines.codex().clear_retry_after().await;
-            invalidate_codex_runtime_cache().await;
-            let after = probe_local_codex_runtime(fallback, true).await;
-            // 仅在升级成功或本地版本已实际变化时清除已检目标缓存，避免失败后点击「重试升级」丢失通道与目标版本。
-            if ok || after.version != before.version {
-                clear_cached_update_check(instance_id).await;
-            }
-            if !ok {
-                let reason = summarize_error_line(&output, "Codex 升级命令执行失败");
-                return Ok(UpgradeExecution {
-                    ok: false,
-                    previous_version: before.version,
-                    current_version: after.version,
-                    upgraded: false,
-                    up_to_date: false,
-                    message: format!("升级失败：{reason}"),
-                    output,
-                });
-            }
-            let transition = classify_codex_version_transition(
-                before.version.as_deref(),
-                after.version.as_deref(),
-            );
-            let upgraded = transition == CodexVersionTransition::Upgraded;
-            let up_to_date = transition == CodexVersionTransition::Same;
-            let message = match (transition, &before.version, &after.version) {
-                (CodexVersionTransition::Upgraded, Some(prev), Some(curr)) => {
-                    format!("已从 v{prev} 升级至 v{curr}，新会话将使用新版本。")
-                }
-                (CodexVersionTransition::Same, _, Some(curr)) => format!("已是最新版本 v{curr}。"),
-                (CodexVersionTransition::Downgraded, _, Some(curr)) => {
-                    format!("升级命令已执行完成，当前版本 v{curr}。")
-                }
-                _ => "升级命令已执行完成。".into(),
-            };
-            Ok(UpgradeExecution {
-                ok: true,
-                previous_version: before.version,
-                current_version: after.version,
-                upgraded,
-                up_to_date,
-                message,
-                output,
-            })
+            execute_codex_manual_upgrade(state, environment, instance_id, authorization).await
         }
         "claude" => {
             let config = target
@@ -1388,6 +1466,96 @@ pub(super) async fn execute_manual_upgrade(
     }
 }
 
+fn sanitize_codex_release_tag(release: Option<&str>) -> Option<&str> {
+    release.map(str::trim).filter(|v| {
+        !v.is_empty()
+            && v.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+    })
+}
+
+fn build_unix_login_shell_command(script: &str) -> tokio::process::Command {
+    let home = directories::BaseDirs::new()
+        .map(|base| base.home_dir().to_path_buf())
+        .filter(|dir| dir.is_dir());
+    let shell =
+        elves_core::macos_env::resolve_unix_login_shell(std::env::var_os("SHELL").as_deref());
+    let merged_path = elves_core::macos_env::merge_macos_gui_path(
+        None,
+        std::env::var_os("PATH").as_deref(),
+        home.as_deref(),
+    );
+    let mut cmd = crate::process::hidden_tokio_command(shell);
+    cmd.args(["-lc", script]).env("PATH", merged_path);
+    if let Some(home_dir) = home {
+        cmd.current_dir(home_dir);
+    }
+    cmd
+}
+
+fn render_unix_codex_install_or_upgrade_script(release: Option<&str>) -> String {
+    let clean_release = sanitize_codex_release_tag(release);
+    let export_release = match clean_release {
+        Some(ver) => format!("export CODEX_RELEASE='{ver}'; "),
+        None => String::new(),
+    };
+    if clean_release.is_some() {
+        return format!(
+            "set -euo pipefail; export CODEX_NON_INTERACTIVE=1; {export_release}curl -fsSL '{CODEX_UNIX_INSTALL_SCRIPT_URL}' | sh"
+        );
+    }
+    // macOS / Unix 一键零门槛安装：优先运行 OpenAI 官方零 Node 独立安装器（落盘 ~/.local/bin/codex）；
+    // 若网络受限失败，依次回退登录 Shell 下的 npm（全局目录无写权限时自动切换 ~/.local 前缀）与 Homebrew Cask。
+    format!(
+        concat!(
+            "set -uo pipefail; ",
+            "export CODEX_NON_INTERACTIVE=1; ",
+            "if command -v curl >/dev/null 2>&1 && curl -fsSL '{url}' | sh; then exit 0; fi; ",
+            "if command -v npm >/dev/null 2>&1; then ",
+            "  npm_prefix=\"$(npm config get prefix 2>/dev/null || printf '')\"; ",
+            "  if [ -n \"$npm_prefix\" ] && [ -w \"$npm_prefix\" ] && ( [ ! -e \"$npm_prefix/lib/node_modules\" ] || [ -w \"$npm_prefix/lib/node_modules\" ] ); then ",
+            "    if npm install -g @openai/codex@latest; then exit 0; fi; ",
+            "  else ",
+            "    mkdir -p \"$HOME/.local\" && if npm install -g --prefix \"$HOME/.local\" @openai/codex@latest; then exit 0; fi; ",
+            "  fi; ",
+            "fi; ",
+            "if command -v brew >/dev/null 2>&1; then ",
+            "  if brew install --cask codex; then exit 0; fi; ",
+            "fi; ",
+            "echo 'Codex 官方安装脚本、npm 与 Homebrew 安装均未成功，请检查网络连接。' >&2; exit 1"
+        ),
+        url = CODEX_UNIX_INSTALL_SCRIPT_URL,
+    )
+}
+
+fn render_unix_codex_pkg_upgrade_script(
+    pkg_manager: &str,
+    package_spec: &str,
+    current_path: &str,
+) -> String {
+    if pkg_manager == "pnpm" {
+        return format!("set -euo pipefail; pnpm add -g '{package_spec}'");
+    }
+    let norm = normalize_path_slashes(current_path);
+    if norm.contains("/.local/bin/codex") || norm.contains("/.local/lib/node_modules/") {
+        return format!(
+            "set -euo pipefail; mkdir -p \"$HOME/.local\"; npm install -g --prefix \"$HOME/.local\" '{package_spec}'"
+        );
+    }
+    format!(
+        concat!(
+            "set -euo pipefail; ",
+            "npm_prefix=\"$(npm config get prefix 2>/dev/null || printf '')\"; ",
+            "if [ -n \"$npm_prefix\" ] && [ -w \"$npm_prefix\" ] && ( [ ! -e \"$npm_prefix/lib/node_modules\" ] || [ -w \"$npm_prefix/lib/node_modules\" ] ); then ",
+            "  npm install -g '{spec}'; ",
+            "else ",
+            "  mkdir -p \"$HOME/.local\" && npm install -g --prefix \"$HOME/.local\" '{spec}'; ",
+            "fi"
+        ),
+        spec = package_spec,
+    )
+}
+
 fn build_codex_official_installer_command(
     release: Option<&str>,
 ) -> Result<tokio::process::Command, ApiError> {
@@ -1402,17 +1570,17 @@ fn build_codex_official_installer_command(
             &format!("irm {CODEX_WINDOWS_INSTALL_SCRIPT_URL} | iex"),
         ])
         .env("CODEX_NON_INTERACTIVE", "1");
-        if let Some(ver) = release.map(str::trim).filter(|v| {
-            !v.is_empty()
-                && v.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
-        }) {
+        if let Some(ver) = sanitize_codex_release_tag(release) {
             cmd.env("CODEX_RELEASE", ver);
         }
         Ok(cmd)
     } else {
-        let mut cmd = crate::process::hidden_tokio_command("npm");
-        cmd.args(["install", "-g", "@openai/codex@latest"]);
+        let script = render_unix_codex_install_or_upgrade_script(release);
+        let mut cmd = build_unix_login_shell_command(&script);
+        cmd.env("CODEX_NON_INTERACTIVE", "1");
+        if let Some(ver) = sanitize_codex_release_tag(release) {
+            cmd.env("CODEX_RELEASE", ver);
+        }
         Ok(cmd)
     }
 }
@@ -1463,12 +1631,10 @@ pub(super) async fn execute_local_install(
                 .env_remove("DISABLE_AUTOUPDATER");
                 c
             } else {
-                let mut c = crate::process::hidden_tokio_command("/bin/bash");
-                c.args([
-                    "-lc",
+                let mut c = build_unix_login_shell_command(
                     "set -o pipefail; unset DISABLE_AUTOUPDATER; curl -fsSL https://claude.ai/install.sh | bash",
-                ])
-                .env_remove("DISABLE_AUTOUPDATER");
+                );
+                c.env_remove("DISABLE_AUTOUPDATER");
                 c
             };
             (cmd, "Claude 官方安装脚本", "Claude")
@@ -1487,12 +1653,10 @@ pub(super) async fn execute_local_install(
                 .env(AGY_DISABLE_AUTO_UPDATE_ENV, AGY_DISABLE_AUTO_UPDATE_VALUE);
                 c
             } else {
-                let mut c = crate::process::hidden_tokio_command("/bin/bash");
-                c.args([
-                    "-lc",
+                let mut c = build_unix_login_shell_command(
                     "set -o pipefail; export AGY_CLI_DISABLE_AUTO_UPDATE=true; curl -fsSL https://antigravity.google/cli/install.sh | bash",
-                ])
-                .env(AGY_DISABLE_AUTO_UPDATE_ENV, AGY_DISABLE_AUTO_UPDATE_VALUE);
+                );
+                c.env(AGY_DISABLE_AUTO_UPDATE_ENV, AGY_DISABLE_AUTO_UPDATE_VALUE);
                 c
             };
             (cmd, "Antigravity 官方安装脚本", "Antigravity")
@@ -1694,6 +1858,33 @@ mod tests {
         );
         assert_eq!(local_agy.kind, InstallKind::NativeCli);
         assert_eq!(local_agy.strategy, "one-step");
+
+        let mac_standalone_codex = classify_install(
+            "codex",
+            "/Users/junes/.codex/packages/standalone/releases/0.180.0/codex",
+            "",
+            "",
+        );
+        assert_eq!(mac_standalone_codex.kind, InstallKind::OfficialInstaller);
+        assert_eq!(mac_standalone_codex.strategy, "two-step");
+
+        let mac_brew_codex = classify_install(
+            "codex",
+            "/opt/homebrew/Caskroom/codex/0.180.0/codex",
+            "",
+            "",
+        );
+        assert_eq!(mac_brew_codex.kind, InstallKind::Homebrew);
+        assert_eq!(mac_brew_codex.strategy, "two-step");
+
+        let unix_install = render_unix_codex_install_or_upgrade_script(None);
+        assert!(unix_install.contains(CODEX_UNIX_INSTALL_SCRIPT_URL));
+        assert!(unix_install.contains("--prefix \"$HOME/.local\""));
+        assert!(unix_install.contains("brew install --cask codex"));
+
+        let unix_targeted = render_unix_codex_install_or_upgrade_script(Some("0.180.0"));
+        assert!(unix_targeted.contains("export CODEX_RELEASE='0.180.0'"));
+        assert!(!unix_targeted.contains("brew install"));
     }
 
     #[test]

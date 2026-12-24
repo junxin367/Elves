@@ -71,6 +71,59 @@ fn command_failure(stderr: &str) -> anyhow::Result<CommandOutput> {
 }
 
 #[test]
+fn resolves_windows_and_macos_zrok_assets() {
+    let win = resolve_zrok_asset_spec("windows", "x86_64").expect("windows x64 supported");
+    assert_eq!(
+        win.archive_url,
+        "https://github.com/openziti/zrok/releases/download/v2.0.8/zrok_2.0.8_windows_amd64.tar.gz"
+    );
+    assert_eq!(
+        win.archive_sha256,
+        "661a12c56c9610c71fc859fdf161873a5833c762b45c37ff5241e682b5017917"
+    );
+    assert_eq!(win.binary_name, "zrok2.exe");
+    assert_eq!(win.managed_suffix, ".exe");
+    assert_eq!(
+        win.program_sha256,
+        "771d63d500f64c2a0858ef44439d2dbe75db51d1d288bf77a69cdc56e535be3a"
+    );
+
+    let mac_arm = resolve_zrok_asset_spec("macos", "aarch64").expect("macos arm64 supported");
+    assert_eq!(
+        mac_arm.archive_url,
+        "https://github.com/openziti/zrok/releases/download/v2.0.8/zrok_2.0.8_darwin_arm64.tar.gz"
+    );
+    assert_eq!(
+        mac_arm.archive_sha256,
+        "4bf2ec6cf7c42accdf96e575f7c163f0c4ab26ecb080b4ab481fc43ee1cdd98e"
+    );
+    assert_eq!(mac_arm.binary_name, "zrok2");
+    assert_eq!(mac_arm.managed_suffix, "");
+    assert_eq!(
+        mac_arm.program_sha256,
+        "63ce90c6b3fb62b018ebb0479f29b0c3fadc9ae73988ab50388f3553d7014caf"
+    );
+
+    let mac_x64 = resolve_zrok_asset_spec("macos", "x86_64").expect("macos x64 supported");
+    assert_eq!(
+        mac_x64.archive_url,
+        "https://github.com/openziti/zrok/releases/download/v2.0.8/zrok_2.0.8_darwin_amd64.tar.gz"
+    );
+    assert_eq!(
+        mac_x64.archive_sha256,
+        "788c37f1f9c4b192e725979bcb5e8e15e93aed87c1de1d208142d50611999d1d"
+    );
+    assert_eq!(mac_x64.binary_name, "zrok2");
+    assert_eq!(mac_x64.managed_suffix, "");
+    assert_eq!(
+        mac_x64.program_sha256,
+        "32c0aa1976c8e37ea9d55f1000c1f4655a7758f5d903d874cb68d8ef50d9fe4c"
+    );
+
+    assert!(resolve_zrok_asset_spec("linux", "x86_64").is_none());
+}
+
+#[test]
 fn command_diagnostic_summarizes_tls_panics() {
     let output = command_failure(
         "panic: client version error accessing api endpoint 'https://api-v2.zrok.io': \
