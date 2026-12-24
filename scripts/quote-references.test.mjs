@@ -562,7 +562,7 @@ test("[OPT-011 第 3 轮回归] Fast 模式策略、临时侧边禁目标与 Ant
   assert.ok(antigravityUnsupportedGoalControl(agyAfterStaleStrip, { backend: "antigravity" }), "失效 Skill 剥离后句首 /goal clear 必须被 AGY 拦截");
 });
 
-test("[OPT-011 展示与选区行为回归] 去除来源角色描述、单源分流路由、DOM 选区提取与 PC 右键引用桥接", () => {
+test("[OPT-011 展示与选区行为回归] 去除来源角色描述、单源分流路由、DOM 选区提取与 PC 右键引用桥接", async () => {
   // 1) quoteDisplayLabel 严格去除来源/角色信息描述（如「AI 回复」「我的消息」「思考过程」「代码片段」等）
   const forbiddenRoleLabels = ["AI 回复", "我的消息", "思考过程", "命令输出", "错误详情", "AI 代码", "代码片段"];
   for (const sample of [
@@ -682,6 +682,37 @@ test("[OPT-011 展示与选区行为回归] 去除来源角色描述、单源分
     assert.equal(ctxAction.icon, "quote");
     ctxAction.action();
     assert.equal(applied?.rawText, "const x = 1;");
+
+    // 会话标题栏（含标题与路径）仅允许复制，禁止「引用到输入框」与划词浮动条（含跨边界选区）
+    const workspaceAppSrc = await readFile(path.join(rootDir, "apps/elves-workspace/src/workspace/WorkspaceApp.tsx"), "utf8");
+    assert.match(
+      workspaceAppSrc,
+      /<header\s+data-slot="workspace-conversation-header"\s+data-no-quote="true"/,
+      '会话标题栏 header 必须标记 data-no-quote="true"，确保划词后仅允许复制',
+    );
+    const headerEl = makeNode("header", { className: "conversation-header", dataset: { noQuote: "true" } }, container);
+    const titleEl = makeNode("h2", {}, headerEl);
+    const pathEl = makeNode("span", {}, headerEl);
+    for (const [label, range] of [
+      ["标题", { commonAncestorContainer: titleEl, startContainer: titleEl, endContainer: titleEl }],
+      ["路径", { commonAncestorContainer: pathEl, startContainer: pathEl, endContainer: pathEl }],
+      ["跨标题栏与正文", { commonAncestorContainer: container, startContainer: titleEl, endContainer: msgEl }],
+    ]) {
+      globalThis.window = {
+        getSelection: () => ({
+          isCollapsed: false,
+          rangeCount: 1,
+          toString: () => "Analyzing Pasted Text File",
+          getRangeAt: () => range,
+        }),
+      };
+      assert.equal(extractSelectionQuoteCandidate(container), null, `会话标题栏${label}选区严禁触发划词引用`);
+      assert.equal(
+        resolveContextMenuQuoteAction(container, () => {}),
+        null,
+        `会话标题栏${label}选区右键菜单严禁出现「引用到输入框」`,
+      );
+    }
 
     // data-no-quote="true" 禁止递归套娃
     globalThis.window = { getSelection: () => mockSel("已有引用", forbiddenQuoteBar) };

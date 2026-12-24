@@ -1420,8 +1420,11 @@ export function WorkspaceApp({
             />
           ) : null}
           {showConversationHeader ? (
+            // 用户要求（2026-12-24）：会话标题栏（含 #thread-title 与 #thread-path）划词后仅允许复制，禁止「引用到输入框」及划词浮动条；
+            // 复用 [data-no-quote="true"] 接入 extractSelectionQuoteCandidate / diffQuoteSelection，不添加 user-select: none 以保留拖选复制。
             <header
               data-slot="workspace-conversation-header"
+              data-no-quote="true"
               data-tauri-drag-region={macDragRegion}
               className={cn(
                 // 对齐旧基线 layout.css:90,161,334-336,480-489：桌面 52px 最小高度、左 8px（无侧栏按钮的独立窗口 24px）右 24px 留白与 12px 间距。
