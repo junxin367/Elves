@@ -239,15 +239,15 @@ test("shouldShowOptimisticMessageInTranscript：sending / guiding / queued / unk
   assert.equal(shouldShowOptimisticMessageInTranscript("native_received"), true);
 });
 
-/* ---------- 4. 过程摘要 / 活动分组流式平滑（N1-D @ 0.5×：1680ms / 640ms / 1120ms 退 / 240ms+1360ms 入） ---------- */
+/* ---------- 4. 过程摘要 / 活动分组流式平滑（N1-D 840ms 档：840ms / 320ms / 560ms 退 / 120ms+680ms 入） ---------- */
 
-test("过程摘要流式平滑：1680ms 锁定跳过中间态不积压、640ms 空窗思考回退、1360ms 扫换与 reducedMotion 归零", () => {
-  assert.equal(ACTIVITY_DWELL_MS, 1680);
+test("过程摘要流式平滑：840ms 锁定跳过中间态不积压、320ms 空窗思考回退、680ms 扫换与 reducedMotion 归零", () => {
+  assert.equal(ACTIVITY_DWELL_MS, 840);
   assert.equal(ACTIVITY_DWELL_EPSILON_MS, 12);
   assert.equal(ACTIVITY_DWELL_TIMER_JITTER_MS, 10);
-  assert.equal(THINKING_FALLBACK_DELAY_MS, 640);
-  assert.equal(ACTIVITY_CROSSFADE_MS, 1360);
-  assert.equal(resolveActivityCrossfadeMs(false), 1360);
+  assert.equal(THINKING_FALLBACK_DELAY_MS, 320);
+  assert.equal(ACTIVITY_CROSSFADE_MS, 680);
+  assert.equal(resolveActivityCrossfadeMs(false), 680);
   assert.equal(resolveActivityCrossfadeMs(true), 0);
 
   // 首帧零延迟落定（对齐基线 v0.1.3 activity-state.js:204-206：command/fileChange/webSearch 运行态固定展示动作语义文案）
@@ -261,38 +261,38 @@ test("过程摘要流式平滑：1680ms 锁定跳过中间态不积压、640ms �
   assert.equal(t0.waitMs, 0);
   assert.equal(t0.nextState.committed?.text, "正在运行命令");
 
-  // 100ms 后快速切到 step2，随后 200ms 时又切到 step3 -> 均未满 1680ms，尾帧合并仅保留 step3（不排队重播 step2）
+  // 100ms 后快速切到 step2，随后 200ms 时又切到 step3 -> 均未满 840ms，尾帧合并仅保留 step3（不排队重播 step2）
   const step2 = summarizeActivitySteps([{ id: "s2", kind: "fileChange", title: "修改模型", status: "running" }], true);
   const t1 = computeActivityDisplayTransition({ current: t0.nextState, target: step2, nowMs: 1100 });
   assert.equal(t1.action, "schedule-wait");
-  assert.equal(t1.waitMs, 1580);
+  assert.equal(t1.waitMs, 740);
   assert.equal(t1.nextState.committed?.text, "正在运行命令");
   assert.equal(t1.nextState.pending?.text, "正在修改文件");
 
   const step3 = summarizeActivitySteps([{ id: "s3", kind: "webSearch", title: "查询规范", status: "running" }], true);
   const t2 = computeActivityDisplayTransition({ current: t1.nextState, target: step3, nowMs: 1200 });
   assert.equal(t2.action, "schedule-wait");
-  assert.equal(t2.waitMs, 1480);
+  assert.equal(t2.waitMs, 640);
   assert.equal(t2.nextState.pending?.text, "正在搜索网页", "停留期内尾帧合并，不排队重播 step2");
 
-  // 到期冲刷后以 1360ms 入场柔边扫换切换至 step3
-  const flushed = flushPendingActivityTransition(t2.nextState, 2680, false);
+  // 到期冲刷后以 680ms 入场柔边扫换切换至 step3
+  const flushed = flushPendingActivityTransition(t2.nextState, 1840, false);
   assert.equal(flushed.action, "commit-crossfade");
-  assert.equal(flushed.crossfadeMs, 1360);
+  assert.equal(flushed.crossfadeMs, 680);
   assert.equal(flushed.nextState.committed?.text, "正在搜索网页");
 
-  // 工具完成进入空窗兜底「正在思考」：即便距上次提交已超过 1680ms，仍须至少等待 640ms 吸收短间隙
+  // 工具完成进入空窗兜底「正在思考」：即便距上次提交已超过 840ms，仍须至少等待 320ms 吸收短间隙
   const idleGap = summarizeActivitySteps([{ id: "s3", kind: "webSearch", title: "查询规范", status: "completed" }], true);
   assert.equal(idleGap.kind, "idle-gap-thinking");
   assert.equal(idleGap.text, "正在思考");
   const tGap1 = computeActivityDisplayTransition({ current: flushed.nextState, target: idleGap, nowMs: 5000, gapKey: "gap-s3" });
   assert.equal(tGap1.action, "schedule-wait");
-  assert.equal(tGap1.waitMs, 640);
+  assert.equal(tGap1.waitMs, 320);
 
-  // 同空窗期间 240ms 后重复触发重渲染：沿用原 idleGapSinceMs，剩余 400ms 不饿死
-  const tGap2 = computeActivityDisplayTransition({ current: tGap1.nextState, target: idleGap, nowMs: 5240, gapKey: "gap-s3" });
+  // 同空窗期间 120ms 后重复触发重渲染：沿用原 idleGapSinceMs，剩余 200ms 不饿死
+  const tGap2 = computeActivityDisplayTransition({ current: tGap1.nextState, target: idleGap, nowMs: 5120, gapKey: "gap-s3" });
   assert.equal(tGap2.action, "schedule-wait");
-  assert.equal(tGap2.waitMs, 400);
+  assert.equal(tGap2.waitMs, 200);
 
   // 同条思考项流式追加：直通原地更新且不重置 committedAtMs
   const reasonA = summarizeActivitySteps([{ id: "r1", kind: "reasoning", title: "分析第一部分", status: "running" }], true);
@@ -319,13 +319,13 @@ test("过程摘要流式平滑：1680ms 锁定跳过中间态不积压、640ms �
   assert.equal(tApprovalPaused.crossfadeMs, 0);
 
   // 对齐 6072e9be6 activity.js:21,239：剩余停留 <=12ms 直接提交过渡；13ms 仍挂起等待
-  const tEpsWait = computeActivityDisplayTransition({ current: t0.nextState, target: step2, nowMs: 2667 });
+  const tEpsWait = computeActivityDisplayTransition({ current: t0.nextState, target: step2, nowMs: 1827 });
   assert.equal(tEpsWait.action, "schedule-wait");
   assert.equal(tEpsWait.waitMs, 13);
-  const tEpsCommit = computeActivityDisplayTransition({ current: t0.nextState, target: step2, nowMs: 2668 });
+  const tEpsCommit = computeActivityDisplayTransition({ current: t0.nextState, target: step2, nowMs: 1828 });
   assert.equal(tEpsCommit.action, "commit-crossfade");
   assert.equal(tEpsCommit.waitMs, 0);
-  assert.equal(tEpsCommit.crossfadeMs, 1360);
+  assert.equal(tEpsCommit.crossfadeMs, 680);
   assert.equal(tEpsCommit.nextState.committed?.text, "正在修改文件");
 
   // 对齐 6072e9be6 activity.js:249：定时器到期差值 <=10ms 复用原定时器，超过 10ms 或无在途定时器时重建
@@ -360,15 +360,15 @@ test("过程摘要流式平滑：1680ms 锁定跳过中间态不积压、640ms �
     "带星号强调且 reasoning/summary 渲染态变化时应触发标题淡换",
   );
 
-  // 过渡打断起始不透明度与兜底超时（N1-D @ 0.5×：常规满不透明度 1，兜底覆盖入场延迟 240ms + 入场 1360ms + 120ms）
+  // 过渡打断起始不透明度与兜底超时（N1-D 840ms 档：常规满不透明度 1，兜底覆盖入场延迟 120ms + 入场 680ms + 120ms）
   assert.equal(resolveActivityExitStartOpacity(null), 1);
   assert.equal(resolveActivityExitStartOpacity(1), 1);
   assert.equal(resolveActivityExitStartOpacity(0.42), 0.42);
   assert.equal(resolveActivityExitStartOpacity(0.05), 0, "隐身段（<=0.05）被打断应跳过残影避免闪现未见步骤");
   assert.equal(resolveActivityExitStartOpacity(0), 0);
   assert.equal(resolveActivityExitStartOpacity(-0.3), 0);
-  assert.equal(resolveActivityCrossfadeFallbackMs(1360), 1720);
-  assert.equal(resolveActivityCrossfadeFallbackMs(0), 1240);
+  assert.equal(resolveActivityCrossfadeFallbackMs(680), 920);
+  assert.equal(resolveActivityCrossfadeFallbackMs(0), 680);
 
   // 高频流式 noop 状态差异判定：仅可见字段或 pending 真正变化时才触发 React 状态更新
   const noopSame = computeActivityDisplayTransition({ current: t0.nextState, target: { ...step1 }, nowMs: 1050 });

@@ -5074,14 +5074,14 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
       };
 
       try {
-        // 1) 手机 390×844 深色主题：长工具标题 -> 短命令标题 -> 终态汇总（N1-D @ 0.5×：1680ms 锁定 / 1120ms 退 / 240ms+1360ms 入）
+        // 1) 手机 390×844 深色主题：长工具标题 -> 短命令标题 -> 终态汇总（N1-D 840ms 档：840ms 锁定 / 560ms 退 / 120ms+680ms 入）
         await setViewport(390, 844, true);
         await cdp.eval(`(() => {
           document.documentElement.dataset.theme = 'dark';
           document.documentElement.classList.add('dark');
           window.__sceneLpk02.syncThemeFromDom();
         })()`);
-        await new Promise(r => setTimeout(r, 1750));
+        await new Promise(r => setTimeout(r, 950));
 
         const s1 = await sampleCrossfade(
           `window.__sceneLpk02.setCrossfadeScenario({
@@ -5091,7 +5091,7 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
               { id: 'cf-s2', kind: 'command', title: '运行命令', command: 'npm test', status: 'running' },
             ],
           })`,
-          1850,
+          1100,
         );
         assertWipeTransition(s1, "手机深色-长工具切短命令");
         assert.ok(
@@ -5099,7 +5099,7 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
           "运行态标题入场必须同步保留内层 working-shimmer 与外层 command-group-wipe-in 解耦动画",
         );
 
-        await new Promise(r => setTimeout(r, 1750));
+        await new Promise(r => setTimeout(r, 950));
         const s2 = await sampleCrossfade(
           `window.__sceneLpk02.setCrossfadeScenario({
             running: false,
@@ -5108,12 +5108,12 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
               { id: 'cf-s2', kind: 'command', title: '运行命令', command: 'npm test', status: 'completed' },
             ],
           })`,
-          1850,
+          1100,
         );
         assertWipeTransition(s2, "手机深色-运行命令切终态汇总");
         assert.equal(s2.at(-1)?.active?.text, "浏览了文件运行了命令");
 
-        // 2a) PC 1280×860 浅色主题：100ms 早打断（仍在 240ms 入场延迟隐身段，不得闪现虚假残影）
+        // 2a) PC 1280×860 浅色主题：60ms 早打断（仍在 120ms 入场延迟隐身段，不得闪现虚假残影）
         await setViewport(1280, 860, false);
         await cdp.eval(`(() => {
           document.documentElement.dataset.theme = 'light';
@@ -5127,7 +5127,7 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
             steps: [{ id: 'cf-r1', kind: 'reasoning', title: '正在分析第一阶段问题', status: 'running' }],
           });
         })()`);
-        await new Promise(r => setTimeout(r, 1750));
+        await new Promise(r => setTimeout(r, 950));
 
         const s3Early = await sampleCrossfade(
           `window.__sceneLpk02.setCrossfadeScenario({
@@ -5147,24 +5147,24 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
                 { id: 'cf-c1', kind: 'command', title: '执行测试', status: 'completed' },
               ],
             });
-          }, 100);`,
-          1900,
+          }, 60);`,
+          1100,
         );
         assert.equal(
           s3Early.some(f => f.exiting && f.exiting.text === "正在运行命令"),
           false,
-          "240ms 入场延迟内未曾显现的中间步骤被打断时不得闪现虚假残影",
+          "120ms 入场延迟内未曾显现的中间步骤被打断时不得闪现虚假残影",
         );
         assert.equal(s3Early.at(-1)?.exiting, null);
         assert.equal(s3Early.at(-1)?.active?.text, "运行了命令");
 
-        // 2b) PC 1280×860 浅色主题：700ms 扫换中段打断（收尾必须卸载全部残影与图标残影）
+        // 2b) PC 1280×860 浅色主题：350ms 扫换中段打断（收尾必须卸载全部残影与图标残影）
         await cdp.eval(`window.__sceneLpk02.setCrossfadeScenario({
           groupId: 'act-crossfade-pc-mid',
           running: true,
           steps: [{ id: 'cf-m1', kind: 'reasoning', title: '正在分析第二阶段边界', status: 'running' }],
         })`);
-        await new Promise(r => setTimeout(r, 1750));
+        await new Promise(r => setTimeout(r, 950));
 
         const s3Mid = await sampleCrossfade(
           `window.__sceneLpk02.setCrossfadeScenario({
@@ -5184,8 +5184,8 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
                 { id: 'cf-m2', kind: 'command', title: '执行测试', status: 'completed' },
               ],
             });
-          }, 700);`,
-          2600,
+          }, 350);`,
+          1500,
         );
         assert.equal(s3Mid.at(-1)?.exiting, null, "中段打断结束后不得残留离场标题单元");
         assert.equal(s3Mid.at(-1)?.exitingIconCount, 0, "过渡结束后左侧图标不得滞留 .is-exiting SVG");

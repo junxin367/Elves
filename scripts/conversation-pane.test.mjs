@@ -477,21 +477,21 @@ test("OPT-023 问答自动推进状态机、三态停靠优先级与 Elicitation
 
 /* ==================== 6. ActivityGroup 节流平滑 + format.js 耗时真源 ==================== */
 
-test("活动分组 1680ms 最小停留、640ms 思考空窗防闪与 format.js 中文耗时唯一真源", () => {
-  assert.equal(activityModel.ACTIVITY_DWELL_MS, 1680);
-  assert.equal(activityModel.THINKING_FALLBACK_DELAY_MS, 640);
-  assert.equal(activityModel.ACTIVITY_ENTER_DELAY_MS, 240);
-  assert.equal(activityModel.ACTIVITY_CROSSFADE_MS, 1360);
-  assert.equal(activityModel.ACTIVITY_EXIT_MS, 1120);
+test("活动分组 840ms 最小停留、320ms 思考空窗防闪与 format.js 中文耗时唯一真源", () => {
+  assert.equal(activityModel.ACTIVITY_DWELL_MS, 840);
+  assert.equal(activityModel.THINKING_FALLBACK_DELAY_MS, 320);
+  assert.equal(activityModel.ACTIVITY_ENTER_DELAY_MS, 120);
+  assert.equal(activityModel.ACTIVITY_CROSSFADE_MS, 680);
+  assert.equal(activityModel.ACTIVITY_EXIT_MS, 560);
   assert.equal(activityModel.resolveActivityCrossfadeMs(true), 0);
-  assert.equal(activityModel.resolveActivityCrossfadeMs(false), 1360);
+  assert.equal(activityModel.resolveActivityCrossfadeMs(false), 680);
 
   // format.js 中文耗时验证（activity-state.js:116）
   assert.equal(formatMod.formatDurationMs(200, { precision: "seconds", minSeconds: 1, locale: "zh" }), "1秒");
   assert.equal(formatMod.formatDurationMs(215_000, { precision: "seconds", minSeconds: 1, locale: "zh" }), "3分35秒");
   assert.equal(formatMod.formatDurationMs(5_000, { precision: "seconds", minSeconds: 1 }), "5s");
 
-  // 1680ms 最小停留期内仅保留最后一次状态，不积压不排队
+  // 840ms 最小停留期内仅保留最后一次状态，不积压不排队
   let state = activityModel.createInitialActivityDisplayState();
   const p1 = activityModel.summarizeActivitySteps([{ id: "s1", kind: "command", title: "运行构建", status: "running" }], true);
   const r1 = activityModel.computeActivityDisplayTransition({ current: state, target: p1, nowMs: 1000, reducedMotion: false });
@@ -507,8 +507,8 @@ test("活动分组 1680ms 最小停留、640ms 思考空窗防闪与 format.js �
   );
   const r2 = activityModel.computeActivityDisplayTransition({ current: state, target: p2, nowMs: 1100, reducedMotion: false });
   assert.equal(r2.action, "schedule-wait");
-  assert.equal(r2.waitMs, 1580);
-  const flushed = activityModel.flushPendingActivityTransition(r2.nextState, 2680, false);
+  assert.equal(r2.waitMs, 740);
+  const flushed = activityModel.flushPendingActivityTransition(r2.nextState, 1840, false);
   assert.equal(flushed.action, "commit-crossfade");
   assert.equal(flushed.nextState.committed?.text, p2.text);
 });

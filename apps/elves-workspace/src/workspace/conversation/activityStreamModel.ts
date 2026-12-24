@@ -1,11 +1,11 @@
-// 过程摘要 / 活动分组流式平滑模型（N1-D @ 0.5×：1680ms dwell / 640ms idle-gap / 1120ms exit / 240ms delay + 1360ms enter）。
+// 过程摘要 / 活动分组流式平滑模型（N1-D 840ms 档：840ms dwell / 320ms idle-gap / 560ms exit / 120ms delay + 680ms enter）。
 // 零 DOM、零 React 依赖，可由 Node 单测直接导入并与 React 视图层共用同一真源。
 
-// 用户确认 N1-D @ 0.5× 方案（2026-12-23，docs/product-standards/core/product-behavior.md 第 80 行）：
-// 折叠过程分组摘要行跨步骤切换至少停留 1680ms（原 420ms 加倍再匹配 0.5× D3 实际锁定周期，避免在 1600ms 过渡完成前打断；
+// 用户确认 N1-D 840ms 档方案（2026-12-23 由原 0.5× 1680ms 等比收回至 1× 节奏，docs/product-standards/core/product-behavior.md 第 80 行）：
+// 折叠过程分组摘要行跨步骤切换至少停留 840ms（覆盖 120ms + 680ms = 800ms 完整过渡并留 40ms 余量，避免打断闪烁；
 // 停留期内仅覆盖保留最新一次状态，不排队不积压；<=12ms 容差直接提交，定时器偏差 <=10ms 不重建）；
-// 非思考项完成后的空窗兜底「正在思考」延迟 640ms 显现以吸收短间隙闪烁；
-// 切换时将标题与折叠箭头合并为同一单元，采用 48% 宽柔边渐变遮罩从左向右微错峰扫换（退场 1120ms / 入场延迟 240ms 后 1360ms），
+// 非思考项完成后的空窗兜底「正在思考」延迟 320ms 显现以吸收短间隙闪烁；
+// 切换时将标题与折叠箭头合并为同一单元，采用 48% 宽柔边渐变遮罩从左向右微错峰扫换（退场 560ms / 入场延迟 120ms 后 680ms），
 // 箭头零滑动随所属内容一体出现或消失；prefers-reduced-motion 下归零。
 import { stripActivityTitleEmphasis } from "./activityTitleEmphasis";
 import {
@@ -16,13 +16,13 @@ import {
   resolveIntegrationToolName,
 } from "./toolPresentationModel";
 
-export const ACTIVITY_DWELL_MS = 1680;
+export const ACTIVITY_DWELL_MS = 840;
 export const ACTIVITY_DWELL_EPSILON_MS = 12;
 export const ACTIVITY_DWELL_TIMER_JITTER_MS = 10;
-export const THINKING_FALLBACK_DELAY_MS = 640;
-export const ACTIVITY_ENTER_DELAY_MS = 240;
-export const ACTIVITY_CROSSFADE_MS = 1360;
-export const ACTIVITY_EXIT_MS = 1120;
+export const THINKING_FALLBACK_DELAY_MS = 320;
+export const ACTIVITY_ENTER_DELAY_MS = 120;
+export const ACTIVITY_CROSSFADE_MS = 680;
+export const ACTIVITY_EXIT_MS = 560;
 export const ACTIVITY_EXIT_START_OPACITY = 1;
 export const ACTIVITY_EXIT_MIN_VISIBLE_OPACITY = 0.05;
 export const ACTIVITY_CROSSFADE_FALLBACK_EXTRA_MS = 120;
@@ -138,7 +138,7 @@ export function resolveActivityExitingTitleWidthPx(prevWidth: number, groupWidth
   return Math.min(normalizedPrev, maxWidth);
 }
 
-/** 根据系统减少动态效果偏好解析活动摘要扫换入场时长（1360ms 或 0ms）。 */
+/** 根据系统减少动态效果偏好解析活动摘要扫换入场时长（680ms 或 0ms）。 */
 export function resolveActivityCrossfadeMs(reducedMotion = false): number {
   return reducedMotion ? 0 : ACTIVITY_CROSSFADE_MS;
 }
@@ -522,7 +522,7 @@ function sameVisualPresentation(left: ActivityPresentation, right: ActivityPrese
   return left.text === right.text && left.icon === right.icon && left.thinking === right.thinking && left.active === right.active;
 }
 
-/** 纯函数过程摘要状态转换器（1680ms dwell / 640ms idle-gap / N1-D @ 0.5× 柔边扫换）。 */
+/** 纯函数过程摘要状态转换器（840ms dwell / 320ms idle-gap / N1-D 840ms 档柔边扫换）。 */
 export function computeActivityDisplayTransition(input: ActivityTransitionInput): ActivityTransitionResult {
   const { current, target, nowMs, reducedMotion = false, pageHidden = false, pausedForApproval = false, gapKey = target.itemId } = input;
   const bypass = reducedMotion || pageHidden || pausedForApproval;

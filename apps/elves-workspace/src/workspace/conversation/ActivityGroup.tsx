@@ -223,7 +223,7 @@ function useActivitySmoothedDisplay({
         const wipeRaw = unitStyle?.getPropertyValue("--command-group-wipe-p").trim() ?? "";
         const wipeProgress = wipeRaw ? Number.parseFloat(wipeRaw) : Number.NaN;
         if (unitEl?.classList.contains("is-entering") && Number.isFinite(wipeProgress) && wipeProgress <= -44) {
-          // 入场延迟 240ms 内柔边遮罩仍在 -48%～-44% 隐身段，此时被打断直接跳过虚假残影避免闪现未见文案。
+          // 入场延迟 120ms 内柔边遮罩仍在 -48%～-44% 隐身段，此时被打断直接跳过虚假残影避免闪现未见文案。
           measuredOpacity = 0;
         } else {
           const parsed = Number.parseFloat(window.getComputedStyle(titleMeasureRef.current).opacity);
@@ -233,8 +233,8 @@ function useActivitySmoothedDisplay({
       const startOpacity = resolveActivityExitStartOpacity(measuredOpacity);
       const nextSeq = crossfadeSeqRef.current + 1;
       crossfadeSeqRef.current = nextSeq;
-      // 用户确认 N1-D @ 0.5×（2026-12-23）：为离场与入场「标题+箭头」单元分配单调递增 key，配合 motion-conversation.css
-      // 的 @keyframes command-group-wipe-out（1120ms）/ command-group-wipe-in（延迟 240ms 后 1360ms）48% 宽柔边扫换；
+      // 用户确认 N1-D 840ms 档（2026-12-23）：为离场与入场「标题+箭头」单元分配单调递增 key，配合 motion-conversation.css
+      // 的 @keyframes command-group-wipe-out（560ms）/ command-group-wipe-in（延迟 120ms 后 680ms）48% 宽柔边扫换；
       // 保留 prevCommitted.active 以防运行态旧标题退场瞬间熄灰闪烁。
       setTitleCrossfade({
         seq: nextSeq,
@@ -349,7 +349,7 @@ interface CommandGroupBlockProps {
   readonly handlers: ActivityStepHandlers;
 }
 
-/** 第 2 层过程步级分组折叠容器（<details class="command-group">，1680ms 锁定跳过中间态与 N1-D @ 0.5× 柔边扫换）。 */
+/** 第 2 层过程步级分组折叠容器（<details class="command-group">，840ms 锁定跳过中间态与 N1-D 840ms 档柔边扫换）。 */
 function CommandGroupBlock({
   groupId,
   blockId,
@@ -512,7 +512,7 @@ function CommandGroupBlock({
             >
               {renderActivityGroupTitle(displayPresentation.text, displayPresentation.kind)}
             </span>
-            {/* 用户要求（2026-12-23 N1-D @ 0.5×）：折叠箭头不水平滑动，绑定在所属标题单元内随内容一体柔边出现或消失。 */}
+            {/* 用户要求（2026-12-23 N1-D 840ms 档）：折叠箭头不水平滑动，绑定在所属标题单元内随内容一体柔边出现或消失。 */}
             <ActivityFoldChevron open={open} withOpacity className="command-group-chevron shrink-0 opacity-70" />
           </span>
         </span>

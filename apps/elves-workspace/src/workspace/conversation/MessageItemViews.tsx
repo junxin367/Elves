@@ -515,11 +515,11 @@ export function isDocumentPageHidden(doc: Document | null | undefined = typeof d
   return Boolean(doc && (doc.hidden === true || doc.documentElement?.getAttribute?.("data-page-hidden") === "true"));
 }
 
-// 用户确认 N1-D @ 0.5×（2026-12-23，折叠过程行慢速防闪烁切换）：
-// 摘要行图标变化时，旧图标以 command-group-icon-out（1240ms 纯透明度淡出）退场，新图标以 command-group-icon-in（1240ms 纯透明度淡入）入场，
-// 两者叠放在同一 16px 槽位；优先由 onAnimationEnd 收口，并提供 1240+120=1360ms 兜底超时。
+// 用户确认 N1-D 840ms 档（2026-12-23，与 motion-conversation.css / activityStreamModel.ts 等比联动）：
+// 摘要行图标变化时，旧图标以 command-group-icon-out（620ms 纯透明度淡出）退场，新图标以 command-group-icon-in（620ms 纯透明度淡入）入场，
+// 两者叠放在同一 16px 槽位；优先由 onAnimationEnd 收口，并提供 620+120=740ms 兜底超时。
 // 减少动态效果或页面处于后台/托盘隐藏态时直接替换并立即清零在途残影，不播放过渡。
-const COMMAND_GROUP_ICON_FALLBACK_MS = 1360;
+const COMMAND_GROUP_ICON_FALLBACK_MS = 740;
 
 export function CommandGroupStateIcon({ name, reducedMotion }: { readonly name: IconName; readonly reducedMotion: boolean }) {
   const [state, setState] = useState<{ readonly current: IconName; readonly ghost: IconName | null; readonly seq: number }>({
