@@ -31,6 +31,8 @@ pub enum ElvesErrorKind {
     MethodNotSupported,
     /// Codex 临时子智能体不支持 `includeTurns`。
     EphemeralIncludeTurnsUnsupported,
+    /// Codex 线程存储尚未建立分页元数据或不支持 `list_turns`（新建会话 SQLite 落盘瞬态窗口或旧格式会话）。
+    ListTurnsUnsupported,
     /// Codex rollout 文件为空导致读取元数据失败（瞬时落盘窗口）。
     EmptyRolloutMetadata,
     /// 本机 RPC 调用等待超时（如 ACP 本地 504）。
@@ -239,25 +241,33 @@ pub fn classify_websocket_error_text(raw: &str) -> ElvesErrorKind {
 
 /// 来源：OpenAI Codex CLI `app-server` JSON-RPC 2.0 错误输出（标准 `-32601` / `Method not found`）。
 const CODEX_METHOD_NOT_FOUND_PATTERNS: &[&str] = &["-32601", "method not found"];
+/// 来源：OpenAI Codex CLI `app-server` `LocalThreadStore::validate_thread_for_paginated_reads`（`-32601` / 409，新建会话 SQLite 元数据未落库或旧格式会话拒绝 `list_turns`）。
+const CODEX_LIST_TURNS_UNSUPPORTED_PATTERNS: &[&str] = &["list_turns is not supported yet"];
 /// 来源：OpenAI Codex CLI `app-server` 409 错误输出（临时子智能体拒绝 `includeTurns`）。
 const CODEX_EPHEMERAL_INCLUDE_TURNS_PATTERNS: &[&str] =
     &["ephemeral threads do not support includeturns"];
 /// 来源：OpenAI Codex CLI `app-server` 503 错误输出（新建 rollout 文件尚未落盘为空时的瞬态报错）。
 const CODEX_EMPTY_ROLLOUT_PATTERNS: &[&str] = &["failed to read session metadata", "rollout at "];
 
-/// 分类 Codex `app-server` JSON-RPC 与包装错误（优先按结构化错误码，其次按集中适配器表归类纯文本）。
+/// 分类 Codex `app-server` JSON-RPC 与包装错误（优先按精确协议能力缺口与结构化错误码，其次按集中适配器表归类纯文本）。
 pub fn classify_codex_rpc_error(
     rpc_code: Option<i64>,
     http_status: Option<u16>,
     raw: &str,
 ) -> ElvesErrorKind {
+    let lowered = raw.to_ascii_lowercase();
+    if rpc_code.is_none_or(|code| code == -32601)
+        && http_status.is_none_or(|status| status == 409)
+        && contains_any_pattern(&lowered, CODEX_LIST_TURNS_UNSUPPORTED_PATTERNS)
+    {
+        return ElvesErrorKind::ListTurnsUnsupported;
+    }
     if let Some(code) = rpc_code {
         let by_code = classify_jsonrpc_code(code);
         if by_code != ElvesErrorKind::Unknown {
             return by_code;
         }
     }
-    let lowered = raw.to_ascii_lowercase();
     if contains_any_pattern(&lowered, CODEX_METHOD_NOT_FOUND_PATTERNS) {
         return ElvesErrorKind::MethodNotSupported;
     }
@@ -473,6 +483,18 @@ mod tests {
         assert_eq!(
             classify_codex_rpc_error(None, Some(409), "Method not found"),
             ElvesErrorKind::MethodNotSupported
+        );
+        assert_eq!(
+            classify_codex_rpc_error(Some(-32601), Some(409), "list_turns is not supported yet"),
+            ElvesErrorKind::ListTurnsUnsupported
+        );
+        assert_eq!(
+            classify_codex_rpc_error(
+                None,
+                Some(409),
+                "Codex 操作失败：list_turns is not supported yet"
+            ),
+            ElvesErrorKind::ListTurnsUnsupported
         );
         assert_eq!(
             classify_codex_rpc_error(

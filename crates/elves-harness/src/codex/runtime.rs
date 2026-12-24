@@ -39,20 +39,44 @@ pub(super) enum ConnectionState {
     Lost,
 }
 
-fn is_empty_rollout_metadata_failure(failure: &anyhow::Error) -> bool {
+fn matches_retryable_codex_api_error(
+    failure: &anyhow::Error,
+    expected_status: u16,
+    expected_kind: elves_protocol_types::ElvesErrorKind,
+) -> bool {
     failure
         .downcast_ref::<super::super::ApiError>()
         .is_some_and(|error| {
-            error.status_code() == 503
+            error.status_code() == expected_status
                 && !error.outcome_unknown
-                && (error.error_kind()
-                    == elves_protocol_types::ElvesErrorKind::EmptyRolloutMetadata
+                && (error.error_kind() == expected_kind
                     || elves_protocol_types::classify_codex_rpc_error(
                         None,
                         Some(error.status_code()),
                         &error.message,
-                    ) == elves_protocol_types::ElvesErrorKind::EmptyRolloutMetadata)
+                    ) == expected_kind)
         })
+}
+
+fn is_empty_rollout_metadata_failure(failure: &anyhow::Error) -> bool {
+    matches_retryable_codex_api_error(
+        failure,
+        503,
+        elves_protocol_types::ElvesErrorKind::EmptyRolloutMetadata,
+    )
+}
+
+fn is_list_turns_unsupported_failure(failure: &anyhow::Error) -> bool {
+    matches_retryable_codex_api_error(
+        failure,
+        409,
+        elves_protocol_types::ElvesErrorKind::ListTurnsUnsupported,
+    )
+}
+
+fn is_new_thread_read_retryable_failure(method: &str, failure: &anyhow::Error) -> bool {
+    is_empty_rollout_metadata_failure(failure)
+        || (method == "thread/turns/list" && is_list_turns_unsupported_failure(failure))
 }
 
 fn thread_writer_locked(home: &Path, id: &str) -> anyhow::Result<bool> {
@@ -864,7 +888,7 @@ impl Runtime {
 
 impl Connection {
     async fn read(&self, method: &str, params: Value) -> anyhow::Result<Value> {
-        if method != "thread/read" {
+        if !matches!(method, "thread/read" | "thread/turns/list") {
             return self.request(method, params, None).await;
         }
         let thread_id = params["threadId"].as_str().unwrap_or("");
@@ -882,7 +906,8 @@ impl Connection {
             for delay_ms in NEW_THREAD_METADATA_RETRY_DELAYS_MS {
                 let Err(failure) = &result else { break };
                 let delay = Duration::from_millis(delay_ms);
-                if !is_empty_rollout_metadata_failure(failure) || Instant::now() + delay >= deadline
+                if !is_new_thread_read_retryable_failure(method, failure)
+                    || Instant::now() + delay >= deadline
                 {
                     break;
                 }
@@ -901,7 +926,9 @@ impl Connection {
                 result = next;
             }
         }
-        if result.is_ok() {
+        // `thread/read(includeTurns: false)` 仅确认 rollout 头可读，此时 Codex SQLite `state_5.sqlite`
+        // 分页元数据行可能尚未提交；须待 `thread/turns/list` 成功确认分页索引就绪（或 30s 窗口自然过期）后再移除保护。
+        if method == "thread/turns/list" && result.is_ok() {
             self.new_thread_metadata.lock().await.remove(thread_id);
         }
         result
@@ -999,6 +1026,7 @@ mod tests {
 const readline = require('readline');
 const input = readline.createInterface({input: process.stdin});
 let loadedPages = {'': {data: [], nextCursor: null}};
+let listTurnsFailuresRemaining = 0;
 const reads = [];
 input.on('line', line => {
   const request = JSON.parse(line);
@@ -1007,7 +1035,21 @@ input.on('line', line => {
   switch (request.method) {
     case 'initialize': result = {userAgent: 'test-engine'}; break;
     case 'test/loadedPages': loadedPages = request.params; result = {}; break;
+    case 'test/listTurnsFailures': listTurnsFailuresRemaining = Number(request.params.count || 0); result = {}; break;
     case 'test/reads': result = reads; break;
+    case 'thread/start': result = {thread: {id: request.params.testThreadId || 'new-thread-1', ephemeral: Boolean(request.params.ephemeral)}}; break;
+    case 'thread/read': reads.push(request); result = {thread: {id: request.params.threadId, ephemeral: false}}; break;
+    case 'thread/turns/list': {
+      reads.push(request);
+      if (listTurnsFailuresRemaining > 0) {
+        listTurnsFailuresRemaining -= 1;
+        process.stdout.write(JSON.stringify({id: request.id,
+          error: {code: -32601, message: 'list_turns is not supported yet'}}) + '\n');
+        return;
+      }
+      result = {data: [{id: 'turn-1', status: 'inProgress', items: []}], nextCursor: null};
+      break;
+    }
     case 'thread/loaded/list': {
       reads.push(request);
       const page = loadedPages[request.params.cursor || ''];
@@ -1289,5 +1331,88 @@ input.on('line', line => {
         let plain_err =
             anyhow::anyhow!("Failed to read session metadata: rollout at /tmp/r.jsonl is empty");
         assert!(!is_empty_rollout_metadata_failure(&plain_err));
+
+        let wrapped_list_turns = anyhow::Error::from(
+            crate::ApiError::new(409, "Codex 操作失败：list_turns is not supported yet")
+                .with_error_kind(elves_protocol_types::ElvesErrorKind::ListTurnsUnsupported),
+        )
+        .context(UnsupportedMethod);
+        assert!(is_new_thread_read_retryable_failure(
+            "thread/turns/list",
+            &wrapped_list_turns
+        ));
+        assert!(!is_new_thread_read_retryable_failure(
+            "thread/read",
+            &wrapped_list_turns
+        ));
+    }
+
+    #[tokio::test]
+    async fn new_thread_turns_list_retries_transient_sqlite_metadata_lag_after_thread_read() {
+        let runtime = runtime_with_transport(ServiceTransport::Stdio).await;
+        let started = runtime
+            .request(
+                "thread/start",
+                json!({"testThreadId": "created-codex-1", "ephemeral": false}),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(started["thread"]["id"], "created-codex-1");
+
+        // 1) 先执行 thread/read(includeTurns: false) 成功，不得提前移除新建保护标记；
+        // 2) 随后 thread/turns/list 遇到瞬态 -32601 `list_turns is not supported yet` 自动重试直至成功。
+        runtime
+            .request("test/listTurnsFailures", json!({"count": 2}), None)
+            .await
+            .unwrap();
+        let identity = runtime
+            .read(
+                "thread/read",
+                json!({"threadId": "created-codex-1", "includeTurns": false}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(identity["thread"]["id"], "created-codex-1");
+
+        let turns = runtime
+            .read(
+                "thread/turns/list",
+                json!({"threadId": "created-codex-1", "limit": 3}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(turns["data"].as_array().map(Vec::len), Some(1));
+
+        // 非新建（未登记 new_thread_metadata）的旧格式会话遇到 list_turns is not supported yet 须立即原样报错不空等重试。
+        runtime
+            .request("test/listTurnsFailures", json!({"count": 2}), None)
+            .await
+            .unwrap();
+        let legacy_err = runtime
+            .read(
+                "thread/turns/list",
+                json!({"threadId": "legacy-thread-old", "limit": 3}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            legacy_err
+                .downcast_ref::<crate::ApiError>()
+                .map(crate::ApiError::status_code),
+            Some(409)
+        );
+        let reads = runtime
+            .request("test/reads", json!({}), None)
+            .await
+            .unwrap();
+        let legacy_attempts = reads
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["params"]["threadId"] == "legacy-thread-old")
+            .count();
+        assert_eq!(legacy_attempts, 1, "非本连接新建会话不得重试 list_turns");
+        runtime.shutdown().await;
     }
 }
