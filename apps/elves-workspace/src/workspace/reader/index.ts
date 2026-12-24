@@ -223,7 +223,7 @@ export {
   useDomContainerSearch,
 } from "./tabSearchEngine";
 export {
-  type HtmlPreviewBridgeSearchState,
+  type HtmlPreviewFinderBridgeState,
   injectHtmlPreviewFinderIntoSrcDoc,
   useHtmlPreviewFinderBridge,
 } from "./tabSearchHtmlBridge";

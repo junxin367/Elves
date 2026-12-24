@@ -1,7 +1,7 @@
 import { cn } from "@elves/ui";
 import type { Virtualizer } from "@tanstack/react-virtual";
 import { type ReactNode, type RefObject, useCallback, useEffect, useMemo, useRef } from "react";
-import type { ShikiTokenizedLine } from "../../engines/highlight";
+import type { ShikiClassToken } from "../../engines/highlight";
 import { isSafeImageSourceUrl } from "./readerModels";
 import type { ReaderFileContent, ReaderFilePreviewKind, ReaderFileViewMode, ReaderTab } from "./readerTypes";
 import { type TabSearchScopeAction, useReaderTabSearchHotkeys } from "./TabSearchMorphBar";
@@ -92,7 +92,7 @@ function resolveFileDetailSearchDriver(params: {
     return (fileData.archive?.count ?? 0) > 0 ? "dom-body" : "none";
   }
   if (previewKind === "directory") {
-    return (fileData.entries?.length ?? 0) > 0 ? "dom-body" : "none";
+    return (fileData.directoryEntries?.length ?? 0) > 0 ? "dom-body" : "none";
   }
   if (showMarkdownPreview) return "markdown";
   if (isTextLike) return "source";
@@ -287,7 +287,7 @@ export function useFileDetailTabSearch(params: UseFileDetailTabSearchParams): Fi
 }
 
 export function renderSourceLineWithSearchHits(params: {
-  readonly renderTokens: ShikiTokenizedLine | null | undefined;
+  readonly renderTokens: ReadonlyArray<ShikiClassToken> | null | undefined;
   readonly lineText: string;
   readonly rowHits: ReadonlyArray<RowLocalSearchHit> | undefined;
   readonly activeIndex: number;
