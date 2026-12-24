@@ -2451,3 +2451,123 @@ test("回归：settledSnapshotCache 拒绝未决中间态（HTML/Table）、绑�
   assert.equal(settledCacheMod.peekSettledMarkdownSnapshot(keys[1]), null, "最久未用的 k1 必须被淘汰");
   assert.equal(settledCacheMod.peekSettledMarkdownSnapshot(keys[256]), snaps[256]);
 });
+
+test("2026-12-23 回归：流式长列表文件链接保持稳定 block.id 且绘制前同步注入图标", () => {
+  const { instance: renderer } = makeNewRenderer();
+  const engine = createIncrementalMarkdownEngine({ renderer });
+
+  const streamDoc = [
+    "执行提交/推送前核对出 4 个必须由您确认的现状差异，暂未执行 `git commit` 或 `git push`：",
+    "",
+    "1. **文件范围**：[managed_hooks.rs](crates/elves-harness/src/managed_hooks.rs) 与 [product-behavior.md](docs/product-standards/core/product-behavior.md)：",
+    "   - CI/清单：[macos-build.yml](.github/workflows/macos-build.yml)、[release-assets.yml](.github/workflows/release-assets.yml)、[tool-manifest.json](tools/tool-manifest.json)",
+    "   - 桌面壳：[desktop_updates.rs](apps/elves/src-tauri/src/desktop_updates.rs)、[lib.rs](apps/elves/src-tauri/src/lib.rs)、[macos.rs](apps/elves/src-tauri/src/macos.rs)",
+    "   - 核心与隧道：[tool_runtime.rs](crates/elves-core/src/tool_runtime.rs)、[frp_tunnel.rs](crates/elves-harness/src/frp_tunnel.rs)、[zrok_tunnel.rs](crates/elves-harness/src/zrok_tunnel.rs)",
+    "2. **分支现状**：当前 `main` 已领先 `origin/main` 1 个未推送提交。",
+    "3. **触发方式**：[macos-build.yml](.github/workflows/macos-build.yml) 仅支持 `workflow_dispatch`。",
+    "4. **提交门禁风险**：[lefthook.yml](lefthook.yml) 的 `pre-commit` 会执行格式检查。",
+    "",
+    "请确认以下决策后再执行：",
+    "",
+    "- 提交范围与分支策略确认。",
+  ].join("\n");
+
+  let introId = null;
+  let listId = null;
+  for (let len = 4; len <= streamDoc.length; len += 3) {
+    const snap = engine.update(streamDoc.slice(0, len), { streaming: true });
+    const ids = snap.blocks.map(b => b.id);
+    assert.equal(new Set(ids).size, ids.length, "流式更新期间 block.id 必须唯一");
+    if (snap.blocks[0]?.tokenType === "paragraph") {
+      if (introId === null) {
+        introId = snap.blocks[0].id;
+      } else {
+        assert.equal(snap.blocks[0].id, introId, "首段滑入冻结块前后须保持同一 block.id");
+      }
+    }
+    const listBlock = snap.blocks.find(b => b.tokenType === "list");
+    if (listBlock) {
+      if (listId === null) {
+        listId = listBlock.id;
+      } else {
+        assert.equal(listBlock.id, listId, "长列表流式追加与冻结时须保持同一 block.id");
+      }
+    }
+  }
+
+  const finalSnap = engine.update(streamDoc, { streaming: false });
+  assert.ok(introId && listId, "应捕获到首段与长列表的初始 block.id");
+  assert.equal(finalSnap.blocks[0]?.id, introId);
+  const settledList = finalSnap.blocks.find(b => b.tokenType === "list");
+  assert.equal(settledList?.id, listId, "流式收尾时长列表须保持同一 block.id");
+  assert.ok(
+    finalSnap.settledBlocks.some(b => b.id === listId),
+    "长列表应原位进入 settledBlocks",
+  );
+
+  const crlfEngine = createIncrementalMarkdownEngine({ renderer });
+  const crlfStep1 = crlfEngine.update("第一段\r\n\r\n1. [a.rs](src/a.rs)", { streaming: true });
+  const crlfStep2 = crlfEngine.update("第一段\r\n\r\n1. [a.rs](src/a.rs)\r\n2. [b.rs](src/b.rs)", { streaming: false });
+  assert.equal(crlfStep2.blocks[0]?.id, crlfStep1.blocks[0]?.id);
+  assert.equal(crlfStep2.blocks[1]?.id, crlfStep1.blocks[1]?.id);
+
+  const mdViewSrc = readFileSync(path.join(MARKDOWN_ENGINE_DIR, "MarkdownView.tsx"), "utf8");
+  const mdTsSrc = readFileSync(path.join(MARKDOWN_ENGINE_DIR, "markdown.ts"), "utf8");
+  const mdCssSrc = readFileSync(path.join(MARKDOWN_ENGINE_DIR, "markdown.css"), "utf8");
+
+  assert.match(mdViewSrc, /const useIsomorphicLayoutEffect = typeof window !== "undefined" \? useLayoutEffect : useEffect;/);
+  assert.doesNotMatch(mdViewSrc, /markdown-stream-update/, "流式提交不得延迟至下一帧 rAF");
+  const htmlBlockLayoutRe =
+    /const HtmlBlockView = memo\(function HtmlBlockView[\s\S]*?useIsomorphicLayoutEffect\(\(\) => \{\s*const el = containerRef\.current;/;
+  assert.match(mdViewSrc, htmlBlockLayoutRe, "HtmlBlockView 须在绘制前同步绑定文件引用");
+  assert.match(mdTsSrc, /node\.className = "ui-icon";/, "图标本体不得带外边距类");
+  const explicitLinkCssRe = /\.markdown a\.message-file-reference\s*\{[\s\S]*?font-weight:\s*600;/;
+  assert.match(mdCssSrc, explicitLinkCssRe, "显式文件链接须恢复 600 字重");
+  const implicitLinkCssRe = /\.markdown a\.message-file-reference\.message-file-reference--implicit\s*\{[\s\S]*?display:\s*inline;/;
+  assert.match(mdCssSrc, implicitLinkCssRe);
+  const bgCodeLinkCssRe = /:root\[data-has-background="true"\]\s+\.markdown a\.message-file-reference\.message-file-reference--code\s*\{/;
+  assert.match(mdCssSrc, bgCodeLinkCssRe);
+});
+
+test("2026-12-23 回归：流式块内媒体原位保留、1.6 线宽单源芯片图标、基线 CSS 补齐与展开态思考按需缓释", () => {
+  const mdViewSrc = readFileSync(path.join(MARKDOWN_ENGINE_DIR, "MarkdownView.tsx"), "utf8");
+  const mdCssSrc = readFileSync(path.join(MARKDOWN_ENGINE_DIR, "markdown.css"), "utf8");
+  const wsCssSrc = readFileSync(path.join(WORKSPACE_SRC_DIR, "styles/workspace-app.css"), "utf8");
+  const staticQuotesSrc = readFileSync(path.join(WORKSPACE_SRC_DIR, "workspace/conversation/StaticUserQuotesBar.tsx"), "utf8");
+  const streamPacerStoreSrc = readFileSync(path.join(WORKSPACE_SRC_DIR, "stores/streamPacerStore.ts"), "utf8");
+  const toolOutputViewsSrc = readFileSync(path.join(WORKSPACE_SRC_DIR, "workspace/conversation/ToolOutputViews.tsx"), "utf8");
+  const prosemirrorPromptSrc = readFileSync(path.join(REPO_ROOT, "assets/harness/features/composer/prosemirror-prompt.js"), "utf8");
+
+  // 1) 行内芯片图标 100% 与 prosemirror-prompt.js 单源对齐（1.6 线宽 + OPT-011 方案 F 对话气泡双引号 + 方案 J 双层技能卡），且 StaticUserQuotesBar 移除重复 useLayoutEffect
+  assert.match(mdViewSrc, /\["stroke-width",\s*"1\.6"\]/, "MarkdownView 行内芯片图标线宽须统一为 1.6");
+  assert.doesNotMatch(mdViewSrc, /\["stroke-width",\s*"1\.8"\]/, "不得残留旧版 1.8 线宽芯片图标");
+  for (const key of ["skillCard", "folderClosed", "document", "fileChange", "code", "quote"]) {
+    const pmMatch = prosemirrorPromptSrc.match(new RegExp(`${key}:\\s*\\n?\\s*'([^']+)'`));
+    assert.ok(pmMatch?.[1], `prosemirror-prompt.js 应定义 ${key} 路径`);
+    assert.equal(mdViewSrc.includes(pmMatch[1]), true, `MarkdownView INLINE_CHIP_SVG_PATHS 须与编辑框 ${key} 路径逐字一致`);
+  }
+  assert.doesNotMatch(staticQuotesSrc, /useLayoutEffect/, "StaticUserQuotesBar 不得再对气泡重复执行 useLayoutEffect 图标注入");
+
+  // 2) 流式块内媒体原位保留：HtmlBlockView 锁定媒体块 dangerouslySetInnerHTML 并通过 reconcileHtmlBlockPreservingMedia 原位对账
+  assert.match(mdViewSrc, /export function reconcileHtmlBlockPreservingMedia\(/);
+  assert.match(mdViewSrc, /dangerouslySetInnerHTML=\{\{\s*__html:\s*renderedHtmlProp\s*\}\}/);
+
+  // 3) markdown.css 与 workspace-app.css 补齐基线 6072e9be6 表格列对齐、任务复选框、附件/重试占位与用户气泡芯片规则
+  assert.match(mdCssSrc, /\.markdown th\[align="center"\],\s*\.markdown td\[align="center"\]\s*\{\s*text-align:\s*center;\s*\}/);
+  assert.match(mdCssSrc, /\.markdown th\[align="right"\],\s*\.markdown td\[align="right"\]\s*\{\s*text-align:\s*right;\s*\}/);
+  assert.match(mdCssSrc, /\.markdown input\[type="checkbox"\]\s*\{[\s\S]*?accent-color:\s*var\(--accent-solid\);/);
+  assert.match(mdCssSrc, /\.attachment-placeholder\s*\{[\s\S]*?display:\s*block;[\s\S]*?font-size:\s*0\.85714rem;/);
+  assert.match(mdCssSrc, /\.image-load-retry\s*\{[\s\S]*?cursor:\s*pointer;/);
+  assert.match(wsCssSrc, /\.user-bubble \.message-inline-quote\s*\{[\s\S]*?7%,\s*transparent[\s\S]*?16%,\s*transparent/);
+  assert.match(
+    wsCssSrc,
+    /\.inline-file,\s*\.message-file-mention,\s*\.markdown a\.message-file-mention\s*\{[\s\S]*?max-width:\s*min\(200px,\s*calc\(100vw - 84px\)\);/,
+  );
+  assert.match(wsCssSrc, /@media \(max-width: 760px\)[\s\S]*?\.message-inline-quote\s*\{\s*max-width:\s*min\(140px,\s*calc\(100vw - 84px\)\);/);
+  assert.match(wsCssSrc, /\.message-skill\[data-skill-unresolved="true"\]/);
+
+  // 4) 展开态思考流按需接入 useOnDemandStreamPacedText（折叠期零开销，首次展开 seedIfNew 打底）
+  assert.match(streamPacerStoreSrc, /export function useOnDemandStreamPacedText\(/);
+  assert.match(streamPacerStoreSrc, /seedIfNew:\s*isFirstForKey/);
+  assert.match(toolOutputViewsSrc, /useOnDemandStreamPacedText\(/);
+});

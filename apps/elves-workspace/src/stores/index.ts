@@ -109,6 +109,7 @@ import {
   sliceStreamTextSafely,
   streamPacerExternalStore,
   subscribeItemPacer,
+  useOnDemandStreamPacedText,
   useStreamPacedText,
 } from "./streamPacerStore";
 import {
@@ -216,6 +217,7 @@ export {
   useReceiptStore,
   useSessionStore,
   useSidebarStore,
+  useOnDemandStreamPacedText,
   useStreamPacedText,
   useThemeStore,
   useThreadLiveStore,

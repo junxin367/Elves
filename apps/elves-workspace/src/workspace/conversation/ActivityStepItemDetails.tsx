@@ -135,6 +135,7 @@ export function ActivityStepItemDetails({
             text={meta.reasoningBody}
             streaming={meta.isRunning}
             resetKey={step.id}
+            pacerKey={`reasoning:${groupId}:${step.id}`}
             onOpenFileLink={handlers.onOpenFileLink}
             onCopyCode={handlers.onCopyCode}
           />

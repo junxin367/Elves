@@ -6,7 +6,7 @@
 //    本地文件链接预热与打开、大 Markdown 文件预览（OPT-029 fileDocument:true）分段解析与按视口挂载。
 
 import { ContextMenu, type ContextMenuItem, type ContextMenuPoint, Icon, type IconName } from "@elves/ui";
-import { memo, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { computeFileMentionDisplayMap } from "../../../../../assets/harness/features/composer/file-mentions.js";
 import { quoteIconName, quotePreviewText } from "../../../../../assets/harness/features/quotes/model.js";
 import {
@@ -76,6 +76,8 @@ import type {
 const LONG_FILE_PARSE_THRESHOLD_CHARS = 32 * 1024;
 const VIEWPORT_EAGER_BLOCKS = 30;
 const VIEWPORT_OBSERVER_ROOT_MARGIN = "600px 0px";
+// 对齐 6072e9be6 media.js:899-906 同步 bindMarkdownSubtree 时序：浏览器环境下在绘制前同步完成图标前置与链接增强，SSR 环境安全回退 useEffect。
+const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 export interface MermaidBlockRenderProps {
   readonly source: string;
@@ -559,8 +561,8 @@ const CodePreBucketsView = memo(function CodePreBucketsView({ block, frameBudget
     };
   }, [block.committedLines, block.id, block.rawLanguage, frameBudgetMs, langReady, shikiLang]);
 
-  // 将 256 行 / 16 行 / 尾部余行增量写入三个分桶 <span>（纯 DOM API，仅触碰变更段）
-  useEffect(() => {
+  // 将 256 行 / 16 行 / 尾部余行在绘制前增量写入三个分桶 <span>（纯 DOM API，仅触碰变更段，避免代码块首挂载空帧闪烁）
+  useIsomorphicLayoutEffect(() => {
     const majorSpan = majorSpanRef.current;
     const minorSpan = minorSpanRef.current;
     const tailSpan = tailSpanRef.current;
@@ -840,7 +842,7 @@ const TableBlockView = memo(function TableBlockView({
   latestCallbacksRef.current = callbacks;
   const hasCustomProber = Boolean(callbacks.implicitFileRefProber);
 
-  useEffect(() => {
+  useIsomorphicLayoutEffect(() => {
     const el = rootRef.current;
     if (!el) return;
     let disposed = false;
@@ -892,16 +894,22 @@ const TableBlockView = memo(function TableBlockView({
   );
 });
 
-// 按 6072e9be6 恢复（LP-0623）：旧位置 assets/harness/features/messages/media.js:615-772；
-// 为已发送用户消息正文内的行内文件提及（@path）、行内短引用芯片与有效 Skill 胶囊提供图标、消歧前缀、无障碍属性与 6px/划词选区防误触交互。
-const INLINE_CHIP_SVG_PATHS: Readonly<Record<string, string>> = {
-  document: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M8 13h8"/><path d="M8 17h5"/>',
-  folderClosed: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
-  code: '<path d="m16 18 6-6-6-6"/><path d="m8 6-6 6 6 6"/>',
-  quote:
-    '<path d="M16 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/><path d="M5 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/>',
-  skill: '<path d="M12 3 4 7.5 12 12l8-4.5Z"/><path d="M4 12l8 4.5 8-4.5"/><path d="M4 16.5 12 21l8-4.5"/>',
-};
+// 按 6072e9be6 恢复（LP-0623 & UI-023 & OPT-011 方案 F）：
+// 已发送用户消息气泡内的行内 Skill（方案 J 双层技能卡）、@文件/目录与行内短引用芯片统一与编辑框 prosemirror-prompt.js:72-99 共用单一真源：
+// 24×24 画布、1.6 线宽、外层 <span class="inline-*-icon" aria-hidden="true"><svg .../></span> 结构，消除父子双增强器图标不一致。
+const SKILL_CARD_CHIP_SVG_PATH =
+  '<path d="M8.5 6V5a2 2 0 0 1 2-2h7.5a2 2 0 0 1 2 2v10.5a2 2 0 0 1-2 2h-1"/><rect x="4.5" y="6.5" width="12" height="14.5" rx="2.2"/><path class="skill-card-glow" d="M10.5 10.6c.25 1.85 1 2.6 2.85 2.85-1.85.25-2.6 1-2.85 2.85-.25-1.85-1-2.6-2.85-2.85 1.85-.25 2.6-1 2.85-2.85Z" fill="currentColor" stroke="none"/><path class="skill-card-star" d="M10.5 10.6c.25 1.85 1 2.6 2.85 2.85-1.85.25-2.6 1-2.85 2.85-.25-1.85-1-2.6-2.85-2.85 1.85-.25 2.6-1 2.85-2.85Z"/>';
+
+export const INLINE_CHIP_SVG_PATHS: Readonly<Record<string, string>> = Object.freeze({
+  skill: SKILL_CARD_CHIP_SVG_PATH,
+  skillCard: SKILL_CARD_CHIP_SVG_PATH,
+  folder: '<path d="M3 9V5a2 2 0 0 1 2-2h4l2 3h8a2 2 0 0 1 2 2v2"/><path d="M3 10h18l-3 10H3a1 1 0 0 1-1-1Z"/>',
+  folderClosed: '<path d="M20 20H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2Z"/><path d="M2 10h20"/>',
+  document: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/>',
+  fileChange: '<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9Z"/><path d="M14 3v6h6M8 14h8m-4-4v8"/>',
+  code: '<path d="m8 7-5 5 5 5m8-10 5 5-5 5m-3-12-2 14"/>',
+  quote: '<path d="M5 5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-6l-4 3v-3H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z"/><path d="M10.2 9.2 8.8 13M15.2 9.2 13.8 13"/>',
+});
 
 const INLINE_CHIP_SVG_ATTRS: ReadonlyArray<readonly [string, string]> = [
   ["viewBox", "0 0 24 24"],
@@ -909,34 +917,36 @@ const INLINE_CHIP_SVG_ATTRS: ReadonlyArray<readonly [string, string]> = [
   ["height", "14"],
   ["fill", "none"],
   ["stroke", "currentColor"],
-  ["stroke-width", "1.8"],
+  ["stroke-width", "1.6"],
   ["stroke-linecap", "round"],
   ["stroke-linejoin", "round"],
   ["aria-hidden", "true"],
 ];
 
-function createInlineChipSvgIcon(iconKey: string, className: string, dataAttr: readonly [string, string]): HTMLElement {
+export function createInlineChipSvgIcon(iconKey: string, className: string, dataAttr: readonly [string, string]): HTMLElement {
   const pathMarkup = INLINE_CHIP_SVG_PATHS[iconKey] ?? INLINE_CHIP_SVG_PATHS.quote!;
-  const svg =
-    typeof document.createElementNS === "function"
-      ? (document.createElementNS("http://www.w3.org/2000/svg", "svg") as unknown as HTMLElement)
-      : document.createElement("span");
-  // 按 6072e9be6 修复（LP-0297）：SVGElement.className 为只读 getter（SVGAnimatedString），赋值会抛 TypeError 致渲染目录芯片整页白屏，仅用 setAttribute("class", ...)。
-  svg.setAttribute("class", className);
-  for (const [attr, value] of INLINE_CHIP_SVG_ATTRS) {
-    svg.setAttribute(attr, value);
+  const wrapper = document.createElement("span");
+  wrapper.setAttribute("class", className);
+  wrapper.setAttribute("aria-hidden", "true");
+  if (wrapper.dataset) {
+    wrapper.dataset[dataAttr[0]] = dataAttr[1];
+    wrapper.dataset.chipIconSpec = "1.6";
   }
-  if (svg.dataset) {
-    svg.dataset[dataAttr[0]] = dataAttr[1];
-  }
-  if ("innerHTML" in svg) {
-    try {
-      (svg as HTMLElement).innerHTML = pathMarkup;
-    } catch {
-      // 轻 DOM 测试夹具可能无 innerHTML setter
+  if (typeof document.createElementNS === "function") {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg") as unknown as HTMLElement;
+    for (const [attr, value] of INLINE_CHIP_SVG_ATTRS) {
+      svg.setAttribute(attr, value);
     }
+    if ("innerHTML" in svg) {
+      try {
+        svg.innerHTML = pathMarkup;
+      } catch {
+        // 轻 DOM 测试夹具可能无 innerHTML setter
+      }
+    }
+    wrapper.append(svg);
   }
-  return svg;
+  return wrapper;
 }
 
 // 为可点击行内标签绑定指针按下与 6px 位移/非折叠选区守卫，避免划词复制气泡文本时误触点击动作。（LP-0623 按 6072e9be6 恢复）
@@ -1039,7 +1049,7 @@ export function enhanceMessageFileMentions(
     for (let idx = 1; idx < existingIcons.length; idx += 1) existingIcons[idx]?.remove?.();
     if (!primaryIcon) {
       node.prepend(createInlineChipSvgIcon(desiredIcon, "inline-file-icon", ["fileMentionIcon", desiredIcon]));
-    } else if (primaryIcon.dataset?.fileMentionIcon !== desiredIcon) {
+    } else if (primaryIcon.dataset?.fileMentionIcon !== desiredIcon || primaryIcon.dataset?.chipIconSpec !== "1.6") {
       primaryIcon.replaceWith(createInlineChipSvgIcon(desiredIcon, "inline-file-icon", ["fileMentionIcon", desiredIcon]));
     }
     let nameEl = node.querySelector?.(".inline-file-name") as HTMLElement | null;
@@ -1090,13 +1100,13 @@ export function enhanceMessageInlineQuotes(
     if (text) node.title = text;
 
     const desiredIcon = quoteIconName({ kind, role });
-    const svgKey = desiredIcon === "code" ? "code" : "quote";
+    const svgKey = INLINE_CHIP_SVG_PATHS[desiredIcon] ? desiredIcon : "quote";
     const existingIcons = [...(node.querySelectorAll?.(".inline-quote-icon") || [])] as HTMLElement[];
     const primaryIcon = existingIcons[0] || null;
     for (let i = 1; i < existingIcons.length; i += 1) existingIcons[i]?.remove?.();
     if (!primaryIcon) {
       node.prepend(createInlineChipSvgIcon(svgKey, "inline-quote-icon", ["quoteIcon", desiredIcon]));
-    } else if (primaryIcon.dataset?.quoteIcon !== desiredIcon) {
+    } else if (primaryIcon.dataset?.quoteIcon !== desiredIcon || primaryIcon.dataset?.chipIconSpec !== "1.6") {
       primaryIcon.replaceWith(createInlineChipSvgIcon(svgKey, "inline-quote-icon", ["quoteIcon", desiredIcon]));
     }
 
@@ -1184,6 +1194,232 @@ export function resolveLatestMarkdownCallbacks<T extends { readonly latestRef?: 
   return callbacks.latestRef?.current ?? callbacks;
 }
 
+const BLOCK_MEDIA_PRESERVE_SELECTOR = ".message-image, .image-load-retry, .message-video-preview";
+
+function blockHtmlContainsPreservableMedia(html: string): boolean {
+  return html.includes("message-image") || html.includes("message-video-preview");
+}
+
+function computeSingleMediaPreserveKey(el: Element): string {
+  if (el.matches(".image-load-retry")) {
+    return el.getAttribute("data-media-preserve-key") || "";
+  }
+  if (el.matches(".message-video-preview")) {
+    const poster = el.querySelector("img");
+    const src = poster?.getAttribute("data-remote-media") || poster?.getAttribute("src") || "";
+    const name = el.querySelector(".message-video-name")?.textContent?.trim() || "";
+    return JSON.stringify(["video", src, name]);
+  }
+  if (el.matches(".message-image")) {
+    const src = el.getAttribute("data-remote-media") || el.getAttribute("src") || "";
+    const alt = el.getAttribute("alt") || "";
+    const href = el.closest(".message-image-link")?.getAttribute("href") || "";
+    return JSON.stringify(["img", src, alt, href]);
+  }
+  return "";
+}
+
+function computeSubtreeMediaSignature(node: Node): string {
+  if (node.nodeType !== 1) return "";
+  const el = node as Element;
+  const mediaEls = el.matches(BLOCK_MEDIA_PRESERVE_SELECTOR) ? [el] : [...el.querySelectorAll(BLOCK_MEDIA_PRESERVE_SELECTOR)];
+  if (mediaEls.length === 0) return "";
+  const keys = mediaEls.map(computeSingleMediaPreserveKey).filter(Boolean);
+  return keys.length > 0 ? JSON.stringify(keys) : "";
+}
+
+function isAtomicMediaWrapperElement(el: Element): boolean {
+  return el.matches("a.message-image-link, img.message-image, button.image-load-retry, button.message-video-preview");
+}
+
+/**
+ * 按 6072e9be6 恢复（media.js:404-434,882-896）：活跃流式块含图片/重试按钮/视频封面时，
+ * 原位保留既有媒体节点并仅对账周边新增文本与兄弟节点，先移除废弃兄弟再插入新节点，杜绝媒体节点被重挂载或触发二次加载闪烁。
+ */
+export function reconcileHtmlBlockPreservingMedia(target: Element, source: Element, mediaReadVersion = 0): void {
+  const previous = [...target.childNodes];
+  const nextChildren: Node[] = [];
+  for (const child of [...source.childNodes]) {
+    const sig = computeSubtreeMediaSignature(child);
+    const matchIdx = sig
+      ? previous.findIndex(prevNode => {
+          if (prevNode.nodeType !== 1) return false;
+          const prevEl = prevNode as HTMLElement;
+          const isRetryReplacement = prevEl.classList?.contains("image-load-retry");
+          if (isRetryReplacement && mediaReadVersion > Number(prevEl.dataset?.mediaReadVersion || "0")) {
+            return false;
+          }
+          if (!isRetryReplacement && prevNode.nodeName !== child.nodeName) return false;
+          return computeSubtreeMediaSignature(prevNode) === sig;
+        })
+      : -1;
+    const retainedNode = matchIdx < 0 ? null : (previous.splice(matchIdx, 1)[0] ?? null);
+    if (!retainedNode) {
+      nextChildren.push(child);
+      continue;
+    }
+    const retainedEl = retainedNode as Element;
+    if (!isAtomicMediaWrapperElement(retainedEl) && child.nodeType === 1) {
+      const childEl = child as Element;
+      for (const attr of [...retainedEl.attributes]) {
+        if (!childEl.hasAttribute(attr.name)) retainedEl.removeAttribute(attr.name);
+      }
+      for (const attr of [...childEl.attributes]) {
+        if (retainedEl.getAttribute(attr.name) !== attr.value) retainedEl.setAttribute(attr.name, attr.value);
+      }
+      reconcileHtmlBlockPreservingMedia(retainedEl, childEl, mediaReadVersion);
+    }
+    nextChildren.push(retainedNode);
+  }
+  const retainedSet = new Set(nextChildren);
+  for (const existing of [...target.childNodes]) {
+    if (!retainedSet.has(existing)) existing.remove();
+  }
+  let cursor: ChildNode | null = target.firstChild;
+  for (const desired of nextChildren) {
+    if (cursor === desired) {
+      cursor = cursor.nextSibling;
+    } else {
+      target.insertBefore(desired, cursor);
+    }
+  }
+  while (cursor) {
+    const after = cursor.nextSibling;
+    cursor.remove();
+    cursor = after;
+  }
+}
+
+function bindHtmlBlockMessageImages(
+  el: HTMLElement,
+  mediaCleanups: Map<Element, () => void>,
+  getLatestCallbacks: () => MarkdownInteractionCallbacks,
+  isDisposed: () => boolean,
+): void {
+  // 按 6072e9be6 恢复（LP-0389 / LP-0622）：正文图片经 loadAttachmentThumbnail 先试缩略图再回退原图，已原位保留的图片跳过重复初始化。
+  for (const rawImg of el.querySelectorAll<HTMLImageElement>("img.message-image")) {
+    if (mediaCleanups.has(rawImg)) continue;
+    const img = rawImg as ImageWithRecovery;
+    const imageLink = img.closest("a.message-image-link");
+    if (imageLink) {
+      imageLink.removeAttribute("title");
+      imageLink.setAttribute("aria-label", img.alt ? `预览图片：${img.alt}` : "预览图片");
+    }
+    const preserveKey = computeSingleMediaPreserveKey(img);
+    const remoteSource = img.getAttribute("data-remote-media") || "";
+    const currentAttrSrc = img.getAttribute("src") || "";
+    const candidateSource = remoteSource || currentAttrSrc;
+    if (
+      candidateSource &&
+      (remoteImagePattern.test(candidateSource) || /^\/api\/(?:desktop\/)?input-files\//u.test(candidateSource)) &&
+      (!currentAttrSrc || remoteSource)
+    ) {
+      loadAttachmentThumbnail(img, candidateSource);
+    }
+    prepareMessageImage(img);
+    const onLoad = () => settleMessageImage(img);
+    const onError = () => {
+      if (img.attachmentRecovery && !img.attachmentRecovery.failed) return;
+      settleMessageImage(img);
+      const link = img.closest("a.message-image-link");
+      if (!link || !link.isConnected) return;
+      const retryBtn = document.createElement("button");
+      retryBtn.type = "button";
+      retryBtn.className = "attachment-placeholder image-load-retry";
+      retryBtn.textContent = "重试图片";
+      retryBtn.title = `图片不可用：${img.alt || "附件"}，点击重新加载`;
+      retryBtn.setAttribute("aria-label", `重新加载图片：${img.alt || "附件"}`);
+      if (preserveKey) retryBtn.dataset.mediaPreserveKey = preserveKey;
+      retryBtn.dataset.mediaReadVersion = String(getLatestCallbacks().mediaReadVersion ?? 0);
+      const reloadIntoLink = (nextSource: string) => {
+        if (!retryBtn.isConnected) return;
+        retryBtn.replaceWith(link);
+        if (nextSource) {
+          if (img.attachmentRecovery) img.attachmentRecovery.failed = true;
+          loadAttachmentThumbnail(img, nextSource);
+        }
+        prepareMessageImage(img);
+      };
+      (retryBtn as HTMLButtonElement & { __elvesRetryReload?: () => void }).__elvesRetryReload = () =>
+        reloadIntoLink(img.originalImageSource || candidateSource);
+      retryBtn.onclick = async () => {
+        if (!retryBtn.isConnected || retryBtn.disabled) return;
+        const capturedOwner = getLatestCallbacks().retryOwnerKey ?? "";
+        const isCurrentOwner = () => !isDisposed() && retryBtn.isConnected && (getLatestCallbacks().retryOwnerKey ?? "") === capturedOwner;
+        const retryFn = getLatestCallbacks().onRetryMedia;
+        const source = img.originalImageSource || candidateSource;
+        if (!retryFn) {
+          reloadIntoLink(source);
+          return;
+        }
+        retryBtn.disabled = true;
+        retryBtn.setAttribute("aria-busy", "true");
+        try {
+          const refreshed = await retryFn(source, img.alt || "附件");
+          if (!isCurrentOwner() || refreshed === false || refreshed === null) return;
+          const nextUrl = typeof refreshed === "object" && refreshed && typeof refreshed.url === "string" && refreshed.url ? refreshed.url : source;
+          reloadIntoLink(nextUrl);
+        } catch (error) {
+          if (isCurrentOwner()) {
+            const errMsg = error instanceof Error && error.message ? error.message : String(error || "请稍后重试");
+            retryBtn.title = `图片暂未恢复：${errMsg}，点击重试`;
+          }
+        } finally {
+          if (isCurrentOwner()) {
+            retryBtn.disabled = false;
+            retryBtn.setAttribute("aria-busy", "false");
+          }
+        }
+      };
+      link.replaceWith(retryBtn);
+    };
+    img.addEventListener("load", onLoad);
+    img.addEventListener("error", onError);
+    mediaCleanups.set(rawImg, () => {
+      img.removeEventListener("load", onLoad);
+      img.removeEventListener("error", onError);
+    });
+  }
+}
+
+function bindHtmlBlockVideoPreviews(el: HTMLElement, mediaCleanups: Map<Element, () => void>): void {
+  // 对齐 V-04 & 6072e9be6:attachments.js:842-862（bindMessageVideos）：已原位保留的视频卡片跳过重复加载封面。
+  for (const button of el.querySelectorAll<HTMLButtonElement>("button.message-video-preview")) {
+    if (mediaCleanups.has(button)) continue;
+    const poster = button.querySelector<HTMLImageElement>("img.message-video-poster") as ImageWithRecovery | null;
+    const cover = button.querySelector<HTMLElement>(".message-video-cover");
+    const posterUrl = poster?.getAttribute("data-remote-media") || poster?.getAttribute("src") || "";
+    const source = posterUrl.replace(/\/poster$/u, "");
+    if (!remoteVideoPattern.test(source) || posterUrl !== `${source}/poster`) continue;
+    const name = button.querySelector(".message-video-name")?.textContent?.trim() || "视频";
+    button.removeAttribute("title");
+    button.setAttribute("aria-haspopup", "dialog");
+    button.setAttribute("aria-label", formatVideoPreviewAriaLabel(name));
+    if (poster) {
+      const posterHandle = loadVideoPoster(
+        poster,
+        posterUrl,
+        () => {
+          if (poster.naturalWidth > 0 && poster.naturalHeight > 0) {
+            poster.hidden = false;
+            cover?.classList.remove("message-video-cover-empty");
+          } else {
+            poster.hidden = true;
+            cover?.classList.add("message-video-cover-empty");
+          }
+        },
+        () => {
+          poster.hidden = true;
+          cover?.classList.add("message-video-cover-empty");
+        },
+      );
+      mediaCleanups.set(button, () => posterHandle.dispose());
+    } else {
+      mediaCleanups.set(button, () => {});
+    }
+  }
+}
+
 const HtmlBlockView = memo(function HtmlBlockView({
   block,
   callbacks,
@@ -1196,23 +1432,56 @@ const HtmlBlockView = memo(function HtmlBlockView({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const latestCallbacksRef = useRef<MarkdownInteractionCallbacks>(callbacks);
   latestCallbacksRef.current = callbacks;
+  const mediaCleanupsRef = useRef<Map<Element, () => void>>(new Map());
+  const appliedHtmlRef = useRef<string | null>(null);
+  const unmountedRef = useRef(false);
+  const [lockedMediaHtml, setLockedMediaHtml] = useState<string | null>(() => (blockHtmlContainsPreservableMedia(block.html) ? block.html : null));
 
-  useEffect(() => {
+  const nextHasMedia = blockHtmlContainsPreservableMedia(block.html);
+  if (nextHasMedia && lockedMediaHtml === null) {
+    setLockedMediaHtml(block.html);
+  } else if (!nextHasMedia && lockedMediaHtml !== null) {
+    setLockedMediaHtml(null);
+  }
+  const renderedHtmlProp = nextHasMedia ? (lockedMediaHtml ?? block.html) : block.html;
+
+  useIsomorphicLayoutEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+      for (const dispose of mediaCleanupsRef.current.values()) dispose();
+      mediaCleanupsRef.current.clear();
+    };
+  }, []);
+
+  useIsomorphicLayoutEffect(() => {
     const el = containerRef.current;
     if (!el) return;
-    let disposed = false;
     const getLatestCallbacks = () => resolveLatestMarkdownCallbacks(latestCallbacksRef.current);
     const initialCallbacks = getLatestCallbacks();
+
+    if (appliedHtmlRef.current !== null && appliedHtmlRef.current !== block.html && nextHasMedia) {
+      if (el.querySelector(BLOCK_MEDIA_PRESERVE_SELECTOR)) {
+        const fresh = document.createElement("div");
+        fresh.innerHTML = block.html;
+        reconcileHtmlBlockPreservingMedia(el, fresh, initialCallbacks.mediaReadVersion ?? 0);
+      } else {
+        el.innerHTML = block.html;
+      }
+    }
+    appliedHtmlRef.current = block.html;
+
+    for (const [mediaEl, dispose] of [...mediaCleanupsRef.current.entries()]) {
+      if (!el.contains(mediaEl)) {
+        dispose();
+        mediaCleanupsRef.current.delete(mediaEl);
+      }
+    }
+
     const bindOptions = createLocalFileBindOptions(initialCallbacks);
     bindLocalFileReferences(el, bindOptions);
 
-    const cleanups: Array<() => void> = [
-      () => {
-        disposed = true;
-      },
-    ];
-    // 按 6072e9be6 恢复（LP-0623）：依次增强正文 Skill 标签、行内文件提及与行内短引用芯片；
-    // 点击/提示回调动态读取 getLatestCallbacks()，确保父组件重渲染更新 callbacks 时不卸载已替换的 .message-skill 监听。
+    const cleanups: Array<() => void> = [];
     const hasSkillOpener = Boolean(initialCallbacks.onOpenSkillFile || initialCallbacks.onOpenFileLink);
     const skillOpener = hasSkillOpener
       ? (path: string) => {
@@ -1233,127 +1502,11 @@ const HtmlBlockView = memo(function HtmlBlockView({
     cleanups.push(...enhanceMessageFileMentions(el, dynamicNotice));
     cleanups.push(...enhanceMessageInlineQuotes(el, initialCallbacks.inlineQuotes, dynamicQuoteActivator));
 
-    // 按 6072e9be6 恢复（LP-0389 / LP-0622）：旧位置 assets/harness/attachments.js:861-919 & features/messages/media.js:159-238
-    // 正文图片经 loadAttachmentThumbnail / startImageRecovery 先试多线路缩略图再回退原图，全部失败才进入重试占位。
-    for (const rawImg of el.querySelectorAll<HTMLImageElement>("img.message-image")) {
-      const img = rawImg as ImageWithRecovery;
-      const imageLink = img.closest("a.message-image-link");
-      if (imageLink) {
-        // 用户要求减少会话正文鼠标悬停时弹出的默认 title，图片链接改由 aria-label 提供无障碍名称。（LP-0622 按 6072e9be6 恢复）
-        imageLink.removeAttribute("title");
-        imageLink.setAttribute("aria-label", img.alt ? `预览图片：${img.alt}` : "预览图片");
-      }
-      const remoteSource = img.getAttribute("data-remote-media") || "";
-      const currentAttrSrc = img.getAttribute("src") || "";
-      const candidateSource = remoteSource || currentAttrSrc;
-      if (
-        candidateSource &&
-        (remoteImagePattern.test(candidateSource) || /^\/api\/(?:desktop\/)?input-files\//u.test(candidateSource)) &&
-        (!currentAttrSrc || remoteSource)
-      ) {
-        loadAttachmentThumbnail(img, candidateSource);
-      }
-      prepareMessageImage(img);
-      const onLoad = () => settleMessageImage(img);
-      const onError = () => {
-        if (img.attachmentRecovery && !img.attachmentRecovery.failed) return;
-        settleMessageImage(img);
-        const link = img.closest("a.message-image-link");
-        if (!link || !link.isConnected) return;
-        const retryBtn = document.createElement("button");
-        retryBtn.type = "button";
-        retryBtn.className = "attachment-placeholder image-load-retry";
-        retryBtn.textContent = "重试图片";
-        retryBtn.title = `图片不可用：${img.alt || "附件"}，点击重新加载`;
-        retryBtn.setAttribute("aria-label", `重新加载图片：${img.alt || "附件"}`);
-        retryBtn.dataset.mediaReadVersion = String(getLatestCallbacks().mediaReadVersion ?? 0);
-        const reloadIntoLink = (nextSource: string) => {
-          if (!retryBtn.isConnected) return;
-          retryBtn.replaceWith(link);
-          if (nextSource) {
-            if (img.attachmentRecovery) img.attachmentRecovery.failed = true;
-            loadAttachmentThumbnail(img, nextSource);
-          }
-          prepareMessageImage(img);
-        };
-        (retryBtn as HTMLButtonElement & { __elvesRetryReload?: () => void }).__elvesRetryReload = () =>
-          reloadIntoLink(img.originalImageSource || candidateSource);
-        retryBtn.onclick = async () => {
-          if (!retryBtn.isConnected || retryBtn.disabled) return;
-          const capturedOwner = getLatestCallbacks().retryOwnerKey ?? "";
-          const isCurrentOwner = () => !disposed && retryBtn.isConnected && (getLatestCallbacks().retryOwnerKey ?? "") === capturedOwner;
-          const retryFn = getLatestCallbacks().onRetryMedia;
-          const source = img.originalImageSource || candidateSource;
-          if (!retryFn) {
-            reloadIntoLink(source);
-            return;
-          }
-          retryBtn.disabled = true;
-          retryBtn.setAttribute("aria-busy", "true");
-          try {
-            const refreshed = await retryFn(source, img.alt || "附件");
-            if (!isCurrentOwner() || refreshed === false || refreshed === null) return;
-            const nextUrl = typeof refreshed === "object" && refreshed && typeof refreshed.url === "string" && refreshed.url ? refreshed.url : source;
-            reloadIntoLink(nextUrl);
-          } catch (error) {
-            if (isCurrentOwner()) {
-              const errMsg = error instanceof Error && error.message ? error.message : String(error || "请稍后重试");
-              retryBtn.title = `图片暂未恢复：${errMsg}，点击重试`;
-            }
-          } finally {
-            if (isCurrentOwner()) {
-              retryBtn.disabled = false;
-              retryBtn.setAttribute("aria-busy", "false");
-            }
-          }
-        };
-        link.replaceWith(retryBtn);
-      };
-      img.addEventListener("load", onLoad);
-      img.addEventListener("error", onError);
-      cleanups.push(() => {
-        img.removeEventListener("load", onLoad);
-        img.removeEventListener("error", onError);
-      });
-    }
-
-    // 对齐 V-04 & 6072e9be6:attachments.js:842-862（bindMessageVideos）：
-    // 按 6072e9be6 恢复（LP-0118 / LP-0387 / LP-0389）：DOMPurify 净化后补齐 aria-label="预览视频：…" 并经 loadVideoPoster 多线路加载封面。
-    for (const button of el.querySelectorAll<HTMLButtonElement>("button.message-video-preview")) {
-      const poster = button.querySelector<HTMLImageElement>("img.message-video-poster") as ImageWithRecovery | null;
-      const cover = button.querySelector<HTMLElement>(".message-video-cover");
-      const posterUrl = poster?.getAttribute("data-remote-media") || poster?.getAttribute("src") || "";
-      const source = posterUrl.replace(/\/poster$/u, "");
-      if (!remoteVideoPattern.test(source) || posterUrl !== `${source}/poster`) continue;
-      const name = button.querySelector(".message-video-name")?.textContent?.trim() || "视频";
-      button.removeAttribute("title");
-      button.setAttribute("aria-haspopup", "dialog");
-      button.setAttribute("aria-label", formatVideoPreviewAriaLabel(name));
-      if (poster) {
-        const posterHandle = loadVideoPoster(
-          poster,
-          posterUrl,
-          () => {
-            if (poster.naturalWidth > 0 && poster.naturalHeight > 0) {
-              poster.hidden = false;
-              cover?.classList.remove("message-video-cover-empty");
-            } else {
-              poster.hidden = true;
-              cover?.classList.add("message-video-cover-empty");
-            }
-          },
-          () => {
-            poster.hidden = true;
-            cover?.classList.add("message-video-cover-empty");
-          },
-        );
-        cleanups.push(() => posterHandle.dispose());
-      }
-    }
+    bindHtmlBlockMessageImages(el, mediaCleanupsRef.current, getLatestCallbacks, () => unmountedRef.current);
+    bindHtmlBlockVideoPreviews(el, mediaCleanupsRef.current);
 
     const handleClick = (event: MouseEvent) => {
       const targetEl = event.target instanceof Element ? event.target : null;
-      // 兼容异步存在性探活后才降级为 data-file-mention-unresolved="true" 的行内文件提及节点
       const unresolvedMention = targetEl?.closest<HTMLElement>('span.message-file-mention[data-file-mention-unresolved="true"]');
       if (unresolvedMention && unresolvedMention.dataset.unresolvedFileMentionBound !== "true") {
         if (event.button > 0) return;
@@ -1395,8 +1548,6 @@ const HtmlBlockView = memo(function HtmlBlockView({
       const imageLink = targetEl?.closest<HTMLAnchorElement>("a.message-image-link");
       const img = targetEl?.closest<HTMLImageElement>("img.message-image") || imageLink?.querySelector<HTMLImageElement>("img.message-image");
       if (img) {
-        // 按 6072e9be6 恢复（LP-0814）：旧位置 assets/harness/ui/media-menu.js:7-32
-        // 正文图片统一复用 useImageContextMenu，统一键盘触发聚焦/回焦与多通道原图复制。
         getLatestCallbacks().openImageContextMenu(event, () => img, imageLink ?? img);
         return;
       }
@@ -1424,7 +1575,7 @@ const HtmlBlockView = memo(function HtmlBlockView({
       el.removeEventListener("contextmenu", handleContextMenu);
       for (const cleanup of cleanups) cleanup();
     };
-  }, [block.html]);
+  }, [block.html, nextHasMedia]);
 
   // 独立监听 mediaReadVersion 推进以自动重载失败图片占位，避免重渲染 teardown 已替换的 DOM 监听。（LP-0622 / LP-0623）
   useEffect(() => {
@@ -1443,7 +1594,7 @@ const HtmlBlockView = memo(function HtmlBlockView({
   // 统一在此单点监听块内容、隐式路径归属键、验证开关与流式尾块结束（streamingActive: true -> false，即便 block.html 引用复用未变），
   // 流式活跃尾块跳过半截路径探活，定态后立即执行同步缓存直定与异步双桶补探（不卸载已有 .message-skill / .image-load-retry 监听）。
   const hasCustomProber = Boolean(callbacks.implicitFileRefProber);
-  useEffect(() => {
+  useIsomorphicLayoutEffect(() => {
     const el = containerRef.current;
     if (!el || streamingActive) return;
     if (!el.querySelector(".pending-file-reference, [data-pending-file-path]")) return;
@@ -1473,7 +1624,7 @@ const HtmlBlockView = memo(function HtmlBlockView({
       ref={containerRef}
       className="md-block"
       data-streaming-active-block={streamingActive ? "true" : undefined}
-      dangerouslySetInnerHTML={{ __html: block.html }}
+      dangerouslySetInnerHTML={{ __html: renderedHtmlProp }}
     />
   );
 });
@@ -1763,15 +1914,13 @@ function useMarkdownContent({
   );
   const engineSignatureRef = useRef<string>(initialBoot.signature);
   const snapshotCacheKeyRef = useRef<string | null>(initialBoot.cacheKey);
-  const schedulerRef = useFrameBudgetScheduler(frameBudgetMs);
   const [snapshot, setSnapshot] = useState<IncrementalMarkdownSnapshot>(initialBoot.snapshot);
   const snapshotRef = useRef<IncrementalMarkdownSnapshot>(initialBoot.snapshot);
   snapshotRef.current = snapshot;
 
-  useEffect(() => {
+  useIsomorphicLayoutEffect(() => {
     if (useDocumentWorker) return;
     let active = true;
-    const scheduler = schedulerRef.current;
     const isLongFile = fileDocument && !streaming && text.length > LONG_FILE_PARSE_THRESHOLD_CHARS;
     const sameCacheScope = snapshotCacheKeyRef.current === settledCacheKey;
 
@@ -1841,20 +1990,11 @@ function useMarkdownContent({
       return;
     }
 
-    const commit = () => {
-      if (!active) return;
-      const next = engine!.update(text, { streaming });
-      snapshotCacheKeyRef.current = settledCacheKey;
-      snapshotRef.current = next;
-      storeSettledMarkdownSnapshot(settledCacheKey, next);
-      setSnapshot(prev => (prev === next ? prev : next));
-    };
-
-    if (scheduler && streaming) {
-      scheduler.schedule(commit, "markdown-stream-update");
-    } else {
-      commit();
-    }
+    const next = engine.update(text, { streaming });
+    snapshotCacheKeyRef.current = settledCacheKey;
+    snapshotRef.current = next;
+    storeSettledMarkdownSnapshot(settledCacheKey, next);
+    setSnapshot(prev => (prev === next ? prev : next));
     return () => {
       active = false;
     };

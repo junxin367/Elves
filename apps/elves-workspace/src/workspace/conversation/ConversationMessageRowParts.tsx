@@ -222,23 +222,28 @@ export function UserInlineSkillsStrip({
     <div className="mb-1 flex flex-wrap items-center gap-1.5">
       {item.skills.map(skill => {
         const label = skill.displayName || skill.name;
+        const unresolved = !skill.path;
         return (
           <button
             key={`${skill.name}:${skill.path}`}
             type="button"
             data-skill-path={skill.path || undefined}
+            data-skill-unresolved={unresolved ? "true" : undefined}
             aria-label={`Skill：${label}`}
-            disabled={!skill.path || !onOpenFileLink}
+            disabled={unresolved || !onOpenFileLink}
             onClick={() => {
               if (skill.path) onOpenFileLink?.(skill.path);
             }}
             className={cn(
-              "inline-skill border-0 bg-transparent p-0 text-[length:var(--font-size,14px)] font-medium text-accent-text",
-              // 用户要求（2026-12-22）：已发送消息中的 Skill 芯片去除 hover 下划线高亮，仅保留手型光标。
+              "inline-skill message-skill elves-focus-ring border-0 bg-transparent p-0 text-[length:var(--font-size,14px)] font-medium",
+              // 用户要求（2026-12-22）：已发送消息中的 Skill 芯片去除 hover 下划线高亮，仅保留手型光标与同款双层技能卡图标。
               skill.path && onOpenFileLink ? "cursor-pointer" : "cursor-default",
             )}
           >
-            {label}
+            <span className="inline-skill-icon" aria-hidden="true">
+              <Icon name="skillCard" size={14} />
+            </span>
+            <span className="inline-skill-name">{label}</span>
           </button>
         );
       })}

@@ -1563,7 +1563,8 @@ function resolveLocalFileLinkReference(link: Element | null, rawPath: string | u
 function createLocalFileDocumentIcon(): HTMLSpanElement | null {
   if (typeof document === "undefined" || typeof document.createElement !== "function") return null;
   const node = document.createElement("span");
-  node.className = "ui-icon inline-flex h-[1em] w-[1em] shrink-0 items-center justify-center align-[-0.125em] me-[0.25em]";
+  // 遵循 DESIGN.md 第 12.1 / 56.1 条与 6072e9be6 conversation.css:506-517：图标本体零外边距，间距与基线对齐由 markdown.css 按显式/隐式文件链接语义承载。
+  node.className = "ui-icon";
   node.setAttribute("aria-hidden", "true");
   node.dataset.icon = "document";
   const svgNS = "http://www.w3.org/2000/svg";

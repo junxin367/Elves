@@ -418,7 +418,33 @@ export function createIncrementalMarkdownEngine(options: IncrementalMarkdownEngi
     return stripGoalSentinelForDisplay(rawTail, { streaming: false });
   }
 
+  function buildOrReuseTokenBlocks(
+    tokens: readonly Token[],
+    prevPool: readonly MarkdownBlock[],
+    allowObjectReuse: boolean,
+    links: Record<string, { href: string | null; title: string | null }>,
+    inlineQuoteSlots: InlineQuoteSlotTable | null,
+  ): MarkdownBlock[] {
+    const built: MarkdownBlock[] = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i]!;
+      if (tok.type === "space" || tok.type === "def") continue;
+      // 同索引旧块 raw 完全未变时复用对象引用；流式追加改写时复用稳定 block.id 避免每帧卸载重建 DOM 容器
+      const prev = prevPool[built.length];
+      const targetKind = tok.type === "code" ? "code" : "html";
+      const sameSlot = Boolean(prev && prev.kind === targetKind && prev.tokenType === tok.type);
+      if (allowObjectReuse && sameSlot && prev!.raw === tok.raw) {
+        built.push(prev!);
+      } else {
+        const blockId = sameSlot ? prev!.id : nextBlockId(tok.type);
+        built.push(buildBlockFromMarkedToken(blockId, tok, links, renderer, remoteImages, renderOptions, inlineQuoteSlots));
+      }
+    }
+    return built;
+  }
+
   function fullReparse(rawText: string, streaming: boolean): IncrementalMarkdownSnapshot {
+    const prevBlocks = currentSnapshot.blocks;
     fullReparseCount++;
     boundary = 0;
     settledBlocks = EMPTY_BLOCKS;
@@ -433,13 +459,8 @@ export function createIncrementalMarkdownEngine(options: IncrementalMarkdownEngi
 
     const links = (tokens.links || {}) as Record<string, { href: string | null; title: string | null }>;
     hasDefinitions = Object.keys(links).length > 0;
-
-    const built: MarkdownBlock[] = [];
-    for (let i = 0; i < tokens.length; i++) {
-      const tok = tokens[i]!;
-      if (tok.type === "space" || tok.type === "def") continue;
-      built.push(buildBlockFromMarkedToken(nextBlockId(tok.type), tok, links, renderer, remoteImages, renderOptions, prepared.inlineQuoteSlots));
-    }
+    const allowObjectReuse = !hasDefinitions && !hasInlineQuotes && !rawText.includes("\uE200");
+    const built = buildOrReuseTokenBlocks(tokens, prevBlocks, allowObjectReuse, links, prepared.inlineQuoteSlots);
 
     // 若本次不含链接定义、无 \r 且无行内短引用，则尝试推进安全前沿边界供后续增量复用
     if (!hasDefinitions && !hasInlineQuotes && !rawText.includes("\r") && !rawText.includes("\uE200")) {
@@ -719,18 +740,7 @@ export function createIncrementalMarkdownEngine(options: IncrementalMarkdownEngi
       return fullReparse(nextText, streaming);
     }
 
-    const builtTail: MarkdownBlock[] = [];
-    for (let i = 0; i < tailTokens.length; i++) {
-      const tok = tailTokens[i]!;
-      if (tok.type === "space" || tok.type === "def") continue;
-      // 若同索引旧尾部块 raw 完全未变，直接复用其对象引用（保留 Mermaid / 选区 / 滚动位置）
-      const prevCandidate = tailBlocks[builtTail.length];
-      if (prevCandidate && prevCandidate.tokenType === tok.type && prevCandidate.raw === tok.raw) {
-        builtTail.push(prevCandidate);
-      } else {
-        builtTail.push(buildBlockFromMarkedToken(nextBlockId(tok.type), tok, tailLinks, renderer, remoteImages, renderOptions, preparedTail.inlineQuoteSlots));
-      }
-    }
+    const builtTail = buildOrReuseTokenBlocks(tailTokens, tailBlocks, true, tailLinks, preparedTail.inlineQuoteSlots);
 
     tryAdvanceBoundaryFromTokens(rawTail, effectiveTail, tailTokens, builtTail);
 

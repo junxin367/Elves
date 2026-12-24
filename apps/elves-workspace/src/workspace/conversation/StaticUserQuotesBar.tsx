@@ -1,6 +1,6 @@
 import { type ContextMenuItem, type ContextMenuPoint, showToast } from "@elves/ui";
-import { type KeyboardEvent, type MouseEvent, type PointerEvent, type RefObject, useCallback, useLayoutEffect, useRef, useState } from "react";
-import type { RemoteVideoAssetLike } from "../../engines/markdown";
+import { type KeyboardEvent, type MouseEvent, type PointerEvent, type RefObject, useCallback, useRef, useState } from "react";
+import { type RemoteVideoAssetLike, createInlineChipSvgIcon } from "../../engines/markdown";
 import type { ScrollAnchorController } from "../../engines/virtual";
 import { useReaderStore } from "../reader/readerStore";
 import type { ConversationPaneIdentity, InlineQuoteChip, TopQuoteCard, TranscriptItem, transitionApprovalDockMode } from "./conversationModel";
@@ -61,12 +61,6 @@ export interface LocateQuoteTargetOptions {
 }
 
 const INLINE_QUOTE_CLICK_MAX_MOVE_PX = 6;
-// 用户要求（UI-023 & OPT-011 方案 F）：已发送消息气泡内的行内短引用图标必须与编辑框 .inline-quote（prosemirror-prompt.js:80-82 & ui/icons.js:213-215）一致，
-// 统一采用 24×24 画布、1.6 线宽、对话气泡双引号（quote）与带斜杠代码尖括号（code）。
-const INLINE_QUOTE_SVG_PATHS: Readonly<Record<string, string>> = {
-  code: '<path d="m8 7-5 5 5 5m8-10 5 5-5 5m-3-12-2 14"/>',
-  quote: '<path d="M5 5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-6l-4 3v-3H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z"/><path d="M10.2 9.2 8.8 13M15.2 9.2 13.8 13"/>',
-};
 
 interface InlineQuoteNodeLike {
   readonly dataset?: Record<string, string | undefined>;
@@ -74,32 +68,21 @@ interface InlineQuoteNodeLike {
   tabIndex?: number;
   title?: string;
   readonly setAttribute?: (k: string, v: string) => void;
-  readonly querySelectorAll?: (sel: string) => Iterable<{ readonly dataset?: Record<string, string | undefined>; remove?: () => void }>;
+  readonly querySelectorAll?: (
+    sel: string,
+  ) => Iterable<{ readonly dataset?: Record<string, string | undefined>; remove?: () => void; replaceWith?: (node: unknown) => void }>;
   readonly prepend?: (node: unknown) => void;
 }
 
 function createInlineQuoteIconNode(kind: string): unknown {
   const iconKind = kind === "code" ? "code" : "quote";
-  if (typeof document !== "undefined" && typeof document.createElementNS === "function") {
-    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-    svg.setAttribute("viewBox", "0 0 24 24");
-    svg.setAttribute("width", "14");
-    svg.setAttribute("height", "14");
-    svg.setAttribute("fill", "none");
-    svg.setAttribute("stroke", "currentColor");
-    svg.setAttribute("stroke-width", "1.6");
-    svg.setAttribute("stroke-linecap", "round");
-    svg.setAttribute("stroke-linejoin", "round");
-    svg.setAttribute("aria-hidden", "true");
-    svg.setAttribute("class", "inline-quote-icon");
-    svg.dataset.quoteIcon = iconKind;
-    svg.innerHTML = INLINE_QUOTE_SVG_PATHS[iconKind]!;
-    return svg;
+  if (typeof document !== "undefined" && typeof document.createElement === "function") {
+    return createInlineChipSvgIcon(iconKind, "inline-quote-icon", ["quoteIcon", iconKind]);
   }
   return {
     nodeType: 1,
     tagName: "SPAN",
-    dataset: { quoteIcon: iconKind },
+    dataset: { quoteIcon: iconKind, chipIconSpec: "1.6" },
     children: [],
     classList: { contains: (c: string) => c === "inline-quote-icon" },
   };
@@ -134,9 +117,12 @@ export function enhanceInlineQuoteElements(
     if (text) node.title = text;
 
     const existingIcons = [...(node.querySelectorAll?.(".inline-quote-icon") || [])];
+    const primaryIcon = existingIcons[0] ?? null;
     for (let i = 1; i < existingIcons.length; i += 1) existingIcons[i]?.remove?.();
-    if (existingIcons.length === 0) {
+    if (!primaryIcon) {
       node.prepend?.(createInlineQuoteIconNode(kind));
+    } else if (primaryIcon.dataset?.quoteIcon !== kind || primaryIcon.dataset?.chipIconSpec !== "1.6") {
+      primaryIcon.replaceWith?.(createInlineQuoteIconNode(kind));
     }
   }
 }
@@ -538,37 +524,33 @@ export function StaticUserQuotesBar({ quotes, onJumpToQuoteSource }: StaticUserQ
   );
 }
 
-/** 托管消息气泡内行内短引用芯片增强与点击/键盘/视频预览交互（从 ConversationPane 拆出以保持单文件 <= 750 行） */
+/**
+ * 托管消息气泡兜底点击/键盘委托（正文内 .message-inline-quote 与 .message-video-preview 的 DOM 增强与直绑由 MarkdownView 单源完成，
+ * 此处不再二次执行 useLayoutEffect DOM 改写，并通过 event.defaultPrevented 守卫避免与 HtmlBlockView 重复触发）。
+ */
 export function useMessageBubbleInteractiveHandlers({
-  bubbleRef,
   isUser,
   inlineQuotes,
-  text,
   remoteVideos,
   onJumpToQuoteSource,
   onPreviewVideo,
 }: {
-  readonly bubbleRef: RefObject<HTMLDivElement | null>;
+  readonly bubbleRef?: RefObject<HTMLDivElement | null>;
   readonly isUser: boolean;
   readonly inlineQuotes: readonly InlineQuoteChip[] | undefined;
-  readonly text: string;
+  readonly text?: string;
   readonly remoteVideos: readonly RemoteVideoAssetLike[] | undefined;
   readonly onJumpToQuoteSource?: (quote: TopQuoteCard) => void;
   readonly onPreviewVideo: (target: VideoPreviewTarget) => void;
 }) {
   const pointerDownPosRef = useRef<{ x: number; y: number } | null>(null);
 
-  useLayoutEffect(() => {
-    if (!isUser || !inlineQuotes?.length) return;
-    enhanceInlineQuoteElements(bubbleRef.current, inlineQuotes);
-  }, [bubbleRef, inlineQuotes, isUser, text]);
-
   const onPointerDown = (event: PointerEvent<HTMLDivElement>) => {
     pointerDownPosRef.current = { x: event.clientX, y: event.clientY };
   };
 
   const onClick = (event: MouseEvent<HTMLDivElement>) => {
-    if (!(event.target instanceof Element)) return;
+    if (event.defaultPrevented || !(event.target instanceof Element)) return;
     const inlineQuoteChip = isUser ? event.target.closest(".message-inline-quote[data-inline-quote-index]") : null;
     if (inlineQuoteChip instanceof HTMLElement) {
       const start = pointerDownPosRef.current;
@@ -592,7 +574,7 @@ export function useMessageBubbleInteractiveHandlers({
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (!isUser || (event.key !== "Enter" && event.key !== " ") || !(event.target instanceof Element)) return;
+    if (event.defaultPrevented || !isUser || (event.key !== "Enter" && event.key !== " ") || !(event.target instanceof Element)) return;
     const inlineQuoteChip = event.target.closest(".message-inline-quote[data-inline-quote-index]");
     if (!(inlineQuoteChip instanceof HTMLElement)) return;
     const quote = resolveInlineQuoteActivation(inlineQuoteChip, inlineQuotes);

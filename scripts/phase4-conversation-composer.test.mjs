@@ -18568,3 +18568,122 @@ test("新用户零 CLI 冷启动引导门禁、首次安装 runtimeChanged 跨�
     "首次初始化 sessionInstances 映射时不得将尚未安装的默认槽位提前固化为 false",
   );
 });
+
+test("2026-12-23 会话内容渲染统一修复：单源 1.6 芯片图标、流式块内媒体原位对账、Skill 卡片图标与展开态思考按需缓释", async () => {
+  const React = (await import("react")).default;
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const { JSDOM } = await import("jsdom");
+  const server = await getComposerSsrServer();
+  const [mdViewMod, staticQuotesMod, rowPartsMod, streamPacerStoreMod, protocolPacerMod] = await Promise.all([
+    server.ssrLoadModule("/src/engines/markdown/MarkdownView.tsx"),
+    server.ssrLoadModule("/src/workspace/conversation/StaticUserQuotesBar.tsx"),
+    server.ssrLoadModule("/src/workspace/conversation/ConversationMessageRowParts.tsx"),
+    server.ssrLoadModule("/src/stores/streamPacerStore.ts"),
+    server.ssrLoadModule("/src/protocol/conversation/stream-pacer.ts"),
+  ]);
+
+  const dom = new JSDOM("<!doctype html><html><body></body></html>");
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  globalThis.document = dom.window.document;
+  globalThis.window = dom.window;
+  try {
+    // 1) UI-023 单源图标：HtmlBlockView 先执行 enhanceMessageInlineQuotes，再调 enhanceInlineQuoteElements 必须保持 OPT-011 方案 F 1.6 线宽图标
+    const bubble = dom.window.document.createElement("div");
+    bubble.innerHTML =
+      '<p><span class="inline-quote message-inline-quote" data-inline-quote-index="0"><span class="inline-quote-label">引文</span></span>' +
+      '<span class="inline-quote message-inline-quote" data-inline-quote-index="1"><span class="inline-quote-label is-mono">fn()</span></span></p>';
+    const quotes = [
+      { id: "q-msg", kind: "message", role: "assistant", text: "引文", sourceMessageId: "m-1" },
+      { id: "q-code", kind: "code", role: "assistant", text: "fn()", sourceMessageId: "m-2", language: "rs" },
+    ];
+    mdViewMod.enhanceMessageInlineQuotes(bubble, quotes);
+    staticQuotesMod.enhanceInlineQuoteElements(bubble, quotes);
+    const icons = [...bubble.querySelectorAll(".inline-quote-icon")];
+    assert.equal(icons.length, 2, "每个行内短引用仅应存在单个 .inline-quote-icon 包装节点");
+    assert.equal(icons[0].tagName, "SPAN");
+    assert.equal(icons[0].dataset.chipIconSpec, "1.6");
+    assert.equal(icons[0].querySelector("svg")?.getAttribute("stroke-width"), "1.6");
+    assert.match(icons[0].innerHTML, /M5 5h14a2 2 0 0 1 2 2v8/, "普通引用必须渲染 OPT-011 方案 F 对话气泡双引号图标");
+    assert.match(icons[1].innerHTML, /m8 7-5 5 5 5m8-10 5 5-5 5m-3-12-2 14/, "代码引用必须渲染带斜杠 </> 图标");
+
+    // 2) 流式活跃块内媒体原位保留：同段落或同列表项内流式追加文本时，既有 <a><img.message-image></a> 与 <button.message-video-preview> 实例引用严禁重建
+    const target = dom.window.document.createElement("div");
+    target.innerHTML = [
+      '<ol><li><a class="message-image-link" href="/api/images/img1">',
+      '<img class="message-image" data-remote-media="/api/images/img1" alt="截图"></a> 说明前段</li>',
+      '<li><button class="message-video-preview" type="button"><span class="message-video-cover">',
+      '<img class="message-video-poster" data-remote-media="/api/videos/v1/poster" alt=""></span>',
+      '<span class="message-video-name">demo.mp4</span></button> 视频</li></ol>',
+    ].join("");
+    const origLink = target.querySelector("a.message-image-link");
+    const origImg = target.querySelector("img.message-image");
+    const origVideoBtn = target.querySelector("button.message-video-preview");
+    origLink.setAttribute("aria-label", "预览图片：截图");
+
+    const source = dom.window.document.createElement("div");
+    source.innerHTML = [
+      '<ol><li><a class="message-image-link" href="/api/images/img1">',
+      '<img class="message-image" data-remote-media="/api/images/img1" alt="截图"></a> 说明前段，继续流式追加新文本</li>',
+      '<li><button class="message-video-preview" type="button"><span class="message-video-cover">',
+      '<img class="message-video-poster" data-remote-media="/api/videos/v1/poster" alt=""></span>',
+      '<span class="message-video-name">demo.mp4</span></button> 视频流式说明</li>',
+      "<li>新增第三项纯文本</li></ol>",
+    ].join("");
+
+    mdViewMod.reconcileHtmlBlockPreservingMedia(target, source, 0);
+    assert.equal(target.querySelector("a.message-image-link"), origLink, "流式追加同块文本时必须原位保留原图片链接节点实例");
+    assert.equal(target.querySelector("img.message-image"), origImg, "流式追加同块文本时必须原位保留原 <img> 节点实例，禁止销毁重载");
+    assert.equal(origLink.getAttribute("aria-label"), "预览图片：截图", "已绑定的媒体无障碍属性不得被流式重绘洗掉");
+    assert.equal(target.querySelector("button.message-video-preview"), origVideoBtn, "流式追加同块文本时必须原位保留视频封面按钮实例");
+    assert.match(target.textContent || "", /继续流式追加新文本[\s\S]*视频流式说明[\s\S]*新增第三项纯文本/, "周边新增流式文本与新列表项必须同步更新");
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+  }
+
+  // 3) UserInlineSkillsStrip 顶部行内 Skill 胶囊：渲染双层技能卡图标 .inline-skill-icon + .inline-skill-name，未解析态标记 data-skill-unresolved
+  const stripHtml = renderToStaticMarkup(
+    React.createElement(rowPartsMod.UserInlineSkillsStrip, {
+      item: {
+        id: "u-skills",
+        role: "user",
+        text: "测试",
+        skills: [
+          { name: "valid-skill", displayName: "valid-skill", path: "/skills/valid/SKILL.md" },
+          { name: "ghost-skill", displayName: "ghost-skill", path: "" },
+        ],
+      },
+      onOpenFileLink: () => {},
+    }),
+  );
+  assert.match(stripHtml, /class="inline-skill-icon"/, "顶部行内 Skill 必须包含双层技能卡图标槽位");
+  assert.match(stripHtml, /skill-card-star/, "顶部行内 Skill 必须渲染方案 J 双层技能卡 SVG");
+  assert.match(stripHtml, /data-skill-unresolved="true"/, "无路径未解析 Skill 必须输出 data-skill-unresolved=true");
+
+  // 4) 展开态思考按需缓释：首次展开 seedIfNew 立即对齐已有全文，后续大块增量按帧平滑推进，收起清理游标
+  const isolatedStore = streamPacerStoreMod.createStreamPacerExternalStore();
+  const unbindPacer = streamPacerStoreMod.bindProtocolStreamPacer({ listenerId: "test-reasoning-pacer", store: isolatedStore });
+  const rKey = "reasoning:test-group:step-1";
+  try {
+    const seeded = protocolPacerMod.syncStreamText(rKey, "已累计的三百字思考前缀。".repeat(10), { running: true, seedIfNew: true });
+    isolatedStore.publishDisplayedLength(rKey, seeded.text.length, Boolean(seeded.active));
+    assert.equal(seeded.active, false, "首次展开思考明细时必须立即展示已累计全文，不重播历史打字机");
+    assert.equal(isolatedStore.getDisplayedLengthSnapshot(rKey).displayedLength, 120);
+
+    const grownText = `${"已累计的三百字思考前缀。".repeat(10)}${"后续突发的思考大块增量内容。".repeat(20)}`;
+    assert.equal(
+      streamPacerStoreMod.resolveStreamPacedText(grownText, isolatedStore.getDisplayedLengthSnapshot(rKey), true).length,
+      120,
+      "新大块思考增量到达的首帧渲染期必须锁定在上一已展示游标 120，禁止先全量闪现再回缩",
+    );
+    const nextPaced = protocolPacerMod.syncStreamText(rKey, grownText, { running: true, seedIfNew: false });
+    assert.equal(nextPaced.active, true, "展开期间到达的新思考增量必须进入平滑缓释队列");
+    protocolPacerMod.stepStreamPacerForTest(16.67);
+    const midLen = isolatedStore.getDisplayedLengthSnapshot(rKey).displayedLength;
+    assert.ok(midLen > 120 && midLen < grownText.length, `帧步进后思考游标应平滑推进（当前 ${midLen}）`);
+  } finally {
+    protocolPacerMod.dropStreamPacerKey(rKey);
+    unbindPacer();
+  }
+});

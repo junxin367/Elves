@@ -839,11 +839,15 @@
   mask-image: linear-gradient(to right, #000 calc(100% - 12px), rgba(0, 0, 0, 0.35) 100%);
 }
 
-.inline-file {
+/* 对齐 6072e9be6 conversation.css:60-62,74-78：shrink-to-fit .user-bubble 内须采用不含 100% 百分比的确定上界 min(200px, calc(100vw - 84px))，
+ * 防止 Chromium 计算气泡固有最大宽度时将 min(100%, ...) 视为 none 而把短消息气泡误撑宽；编辑框内另以 min(100%, 200px) 适配窄侧栏。 */
+.inline-file,
+.message-file-mention,
+.markdown a.message-file-mention {
   display: inline-flex;
   align-items: baseline;
   gap: 3px;
-  max-width: min(100%, 200px);
+  max-width: min(200px, calc(100vw - 84px));
   margin-right: 0;
   color: var(--file-mention-text);
   font-family: var(--code-font-family, Consolas, "SFMono-Regular", ui-monospace, monospace);
@@ -860,24 +864,29 @@
   font-weight: 400;
 }
 
-.inline-file[data-file-mention-unresolved="true"] {
+.inline-file[data-file-mention-unresolved="true"],
+.message-file-mention[data-file-mention-unresolved="true"],
+.markdown a.message-file-mention[data-file-mention-unresolved="true"] {
   background: color-mix(in srgb, var(--text) 6%, transparent);
   color: var(--muted);
   opacity: 0.72;
   border-radius: 4px;
   padding: 0 4px;
   cursor: default;
+  text-decoration: none;
 }
 
-.inline-file[data-file-mention-unresolved="true"] > .inline-file-name {
+.inline-file[data-file-mention-unresolved="true"] > .inline-file-name,
+.message-file-mention[data-file-mention-unresolved="true"] > .inline-file-name {
   text-decoration: line-through;
 }
 
-.inline-quote {
+.inline-quote,
+.message-inline-quote {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  max-width: min(100%, 200px);
+  max-width: min(200px, calc(100vw - 84px));
   min-width: 0;
   height: 22px;
   margin: 0 2px;
@@ -894,6 +903,16 @@
   transition: border-color 120ms ease, background-color 120ms ease;
 }
 
+.prompt-editor .inline-file,
+.prompt-editor .inline-quote {
+  max-width: min(100%, 200px);
+}
+
+.user-bubble .message-inline-quote {
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+  border-color: color-mix(in srgb, var(--text) 16%, transparent);
+}
+
 /* 排队消息行（34px / 移动端 36px 固定单行）内的行内短引用与文件提及胶囊垂直居中对齐，不撑高行盒。 */
 .queued-message-text.is-rich > .queued-inline-quote {
   vertical-align: middle;
@@ -904,11 +923,13 @@
   color: var(--muted);
 }
 
-.inline-quote[data-kind="code"] .inline-quote-icon {
+.inline-quote[data-kind="code"] .inline-quote-icon,
+.message-inline-quote[data-kind="code"] .inline-quote-icon {
   color: var(--accent-text);
 }
 
-.inline-quote[data-role="error"] .inline-quote-icon {
+.inline-quote[data-role="error"] .inline-quote-icon,
+.message-inline-quote[data-role="error"] .inline-quote-icon {
   color: var(--danger-text);
 }
 
@@ -957,7 +978,8 @@
   background: transparent;
 }
 
-.prompt-editor.ProseMirror .inline-skill[data-skill-unresolved="true"] {
+.prompt-editor.ProseMirror .inline-skill[data-skill-unresolved="true"],
+.message-skill[data-skill-unresolved="true"] {
   background: color-mix(in srgb, var(--text) 6%, transparent);
   color: var(--muted);
   opacity: 0.72;
@@ -965,10 +987,19 @@
   padding: 0 4px;
 }
 
+/* 对齐 6072e9be6 conversation.css:55,70,85,88（并遵循 2b5449877 已发送消息不加 hover 变色/下划线）：补齐已发送气泡内可交互行内芯片的手型光标与键盘焦点环。 */
 .prompt-editor:not([aria-disabled="true"]) .inline-skill[data-skill-openable="true"],
+.message-skill[data-skill-interactive="true"],
 .prompt-editor:not([aria-disabled="true"]) .inline-file:not([data-file-mention-unresolved="true"]),
-.prompt-editor:not([aria-disabled="true"]) .inline-quote {
+.message-file-mention:not([data-file-mention-unresolved="true"]),
+.prompt-editor:not([aria-disabled="true"]) .inline-quote,
+.message-inline-quote {
   cursor: pointer;
+}
+
+:root:not([data-input-modality="pointer"]) :is(.message-inline-quote, .message-file-mention, .message-skill[data-skill-interactive="true"]):focus-visible {
+  outline: 1px solid var(--focus-ring);
+  outline-offset: -1px;
 }
 
 .prompt-editor[aria-disabled="true"] .inline-skill[data-skill-openable="true"],
@@ -1021,6 +1052,14 @@
 }
 
 @media (max-width: 760px) {
+  .inline-file,
+  .message-file-mention,
+  .markdown a.message-file-mention,
+  .inline-quote,
+  .message-inline-quote {
+    max-width: min(140px, calc(100vw - 84px));
+  }
+
   .prompt-editor .inline-file,
   .prompt-editor .inline-quote,
   .message-quotes-bar.is-single,

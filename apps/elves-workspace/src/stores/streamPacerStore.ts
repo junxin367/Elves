@@ -3,17 +3,22 @@
 // 2. 后台会话与非流式条目通过 useStreamPacedText(..., enabled=false) 走常量空订阅，零订阅、零定时器、零重渲染；
 // 3. 兼容宿主 assets/harness/features/conversation/stream-pacer.js::registerStreamPacerListener 单向投影。
 
-import { useCallback, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useSyncExternalStore } from "react";
 import {
   clearStreamPacerForThread,
+  dropStreamPacerKey,
   flushStreamPacer,
+  hasStreamPacerListeners,
   installStreamPacer,
   registerMainStreamPacerListener,
   registerStreamPacerListener,
   streamPacerRenderState,
+  syncStreamText,
   unregisterMainStreamPacerListener,
   unregisterStreamPacerListener,
 } from "../protocol/conversation/stream-pacer";
+
+const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 export type StreamPacerListener = () => void;
 
@@ -303,6 +308,52 @@ export function useStreamPacedText(
   const snapshot = useSyncExternalStore(activeKey ? subscribe : NOOP_SUBSCRIBE, activeKey ? getSnapshot : GET_IDLE_SNAPSHOT, GET_IDLE_SNAPSHOT);
 
   return resolveStreamPacedText(fullText, snapshot, Boolean(activeKey));
+}
+
+/**
+ * 按需流式平滑吐字 Hook（对齐 6072e9be6 tool-output.js:369-370 展开态思考 `seedIfNew` 语义）：
+ * - 折叠期组件未挂载，零订阅、零定时器、零游标滞留；
+ * - 首次挂载展开时以当前累计全文打底（seedIfNew: true），不从第 0 字重播历史打字机；
+ * - 展开期间新增块以已展示长度为界平滑缓释（首帧零全量突跳），流式结束 <=8 帧快排收尾，卸载时自动清理游标。
+ */
+export function useOnDemandStreamPacedText(
+  itemKey: string | null | undefined,
+  fullText: string,
+  streaming: boolean = false,
+  store: StreamPacerExternalStore = streamPacerExternalStore,
+): string {
+  const activeKey = typeof itemKey === "string" && itemKey.length > 0 ? itemKey : "";
+  const seededKeyRef = useRef<string>("");
+
+  useIsomorphicLayoutEffect(() => {
+    return () => {
+      if (seededKeyRef.current === activeKey) {
+        seededKeyRef.current = "";
+      }
+      if (activeKey) {
+        dropStreamPacerKey(activeKey);
+        store.publishDisplayedLength(activeKey, -1, false);
+      }
+    };
+  }, [activeKey, store]);
+
+  useIsomorphicLayoutEffect(() => {
+    if (!activeKey) return;
+    if (!hasStreamPacerListeners()) {
+      if (store.getDisplayedLengthSnapshot(activeKey).displayedLength >= 0) {
+        store.publishDisplayedLength(activeKey, -1, false);
+      }
+      return;
+    }
+    const isFirstForKey = seededKeyRef.current !== activeKey;
+    if (isFirstForKey) seededKeyRef.current = activeKey;
+    const paced = syncStreamText(activeKey, fullText, { running: streaming, seedIfNew: isFirstForKey });
+    const keepPinnedLength = streaming || Boolean(paced?.active);
+    const nextLength = keepPinnedLength ? (typeof paced?.text === "string" ? paced.text.length : fullText.length) : -1;
+    store.publishDisplayedLength(activeKey, nextLength, Boolean(paced?.active));
+  }, [activeKey, fullText, store, streaming]);
+
+  return useStreamPacedText(activeKey, fullText, Boolean(activeKey), store);
 }
 
 /**

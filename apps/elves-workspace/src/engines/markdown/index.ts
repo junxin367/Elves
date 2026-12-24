@@ -88,7 +88,14 @@ export {
   type RenderedMarkdownBlockEntry,
   type SkillDescriptorLike,
 } from "./markdownRenderer";
-export { MarkdownView, type MarkdownViewProps, type MermaidBlockRenderProps } from "./MarkdownView";
+export {
+  INLINE_CHIP_SVG_PATHS,
+  MarkdownView,
+  createInlineChipSvgIcon,
+  reconcileHtmlBlockPreservingMedia,
+  type MarkdownViewProps,
+  type MermaidBlockRenderProps,
+} from "./MarkdownView";
 export {
   COMPACT_MEDIA_MENU_MIN_WIDTH,
   copyImageElementToClipboard,

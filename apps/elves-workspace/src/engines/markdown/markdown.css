@@ -89,6 +89,17 @@
   margin: 4px 0 8px;
 }
 
+/* 对齐 6072e9be6 conversation.css:499：GFM 任务列表复选框 14×14px、右侧 6px 间距、垂直居中对齐与主题强调色。 */
+.markdown input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  min-width: 0;
+  margin: 0 6px 0 0;
+  padding: 0;
+  vertical-align: middle;
+  accent-color: var(--accent-solid);
+}
+
 .markdown blockquote {
   margin: 14px 0;
   padding: 4px 14px;
@@ -110,9 +121,103 @@
   color: var(--accent-text-hover);
 }
 
-.markdown a.message-file-reference,
+.local-file-reference {
+  font-family: var(--code-font-family, "JetBrains Mono", Consolas, monospace);
+  font-size: 0.9em;
+  background: var(--code);
+  border-radius: 4px;
+  padding: 2px 4px;
+  overflow-wrap: anywhere;
+}
+
 .markdown a.local-file-reference {
+  color: var(--skill, var(--accent-text));
+  background: transparent;
+  padding: 0;
   text-decoration: none;
+  cursor: pointer;
+}
+
+/* 对齐 6072e9be6 conversation.css:505-522（并遵循 2026-12-22 2b5449877 已发送消息不加 hover 变色/下划线规范）：
+ * 1) 显式 Markdown 本地文件链接采用 inline-flex + 600 字重 + 4px 间距，1em 文档图标下移 0.125em 对齐文字基线；
+ * 2) 隐式路径升级链接（--implicit）保持 inline 自然折行与原字重/代码底色，通过 0.25em 标签左边距与 \2060 字连符避免断行孤立图标。 */
+.markdown a.message-file-reference {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  max-width: 100%;
+  font: inherit;
+  font-weight: 600;
+  color: var(--accent-text);
+  text-decoration: none;
+}
+
+.message-file-reference > .ui-icon {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 1em;
+  height: 1em;
+  position: relative;
+  top: 0.125em;
+}
+
+.message-file-reference > .ui-icon > svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.message-file-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.markdown a.message-file-reference.message-file-reference--implicit {
+  display: inline;
+  font: inherit;
+  color: var(--accent-text);
+  overflow-wrap: anywhere;
+}
+
+.markdown a.message-file-reference.message-file-reference--implicit > .ui-icon {
+  display: inline-block;
+  width: 1em;
+  height: 1em;
+  position: relative;
+  top: 0;
+  vertical-align: -0.125em;
+}
+
+.markdown a.message-file-reference.message-file-reference--implicit > .ui-icon + .message-file-label {
+  margin-inline-start: 0.25em;
+}
+
+.markdown a.message-file-reference.message-file-reference--implicit > .ui-icon + .message-file-label::before {
+  content: "\2060";
+}
+
+.markdown a.message-file-reference.message-file-reference--code {
+  font-family: var(--code-font-family, "JetBrains Mono", Consolas, monospace);
+  font-weight: var(--code-font-weight, 400);
+  font-size: var(--code-font-size, 12px);
+  background: var(--code);
+  padding: 1px 6px;
+  border-radius: 6px;
+}
+
+:root[data-has-background="true"] .markdown a.message-file-reference.message-file-reference--code {
+  background: var(--inline-code-bg);
+}
+
+.markdown a.message-file-reference:focus-visible {
+  outline: 1px solid var(--focus-ring);
+  outline-offset: -1px;
+}
+
+.markdown a.message-file-reference.message-file-reference--implicit:not(.message-file-reference--code):focus-visible {
+  outline-offset: 1px;
 }
 
 .markdown code {
@@ -203,6 +308,17 @@
   text-align: left;
 }
 
+/* 对齐 6072e9be6 conversation.css:500-501：恢复 marked 输出的 GFM 表格列居中/右对齐（HTML align 属性优先级低于作者 CSS text-align:left）。 */
+.markdown th[align="center"],
+.markdown td[align="center"] {
+  text-align: center;
+}
+
+.markdown th[align="right"],
+.markdown td[align="right"] {
+  text-align: right;
+}
+
 .markdown th {
   background: var(--side);
 }
@@ -276,6 +392,37 @@
   border: 0;
   opacity: 0;
   pointer-events: none;
+}
+
+/* 对齐 6072e9be6 conversation.css:525-526：未同步附件文本占位与图片加载失败重试按钮（补齐 Preflight 清零后的按钮描边、光标与焦点环，遵循 2b5449877 不设悬停变色）。 */
+.attachment-placeholder {
+  display: block;
+  margin-top: 8px;
+  color: var(--muted);
+  font-size: 0.85714rem;
+}
+
+.image-load-retry {
+  width: fit-content;
+  max-width: 100%;
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--side);
+  color: var(--text);
+  white-space: normal;
+  text-align: left;
+  cursor: pointer;
+}
+
+.image-load-retry:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.image-load-retry:focus-visible {
+  outline: 1px solid var(--focus-ring);
+  outline-offset: -1px;
 }
 
 /* Mermaid 离屏测绘与交互态（对齐 6072e9be6） */

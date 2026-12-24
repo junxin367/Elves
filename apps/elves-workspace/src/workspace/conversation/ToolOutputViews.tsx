@@ -1,6 +1,7 @@
 import { Button, Icon, cn } from "@elves/ui";
 import { useMemo, useRef, useState } from "react";
 import { MarkdownView } from "../../engines/markdown";
+import { useOnDemandStreamPacedText } from "../../stores/streamPacerStore";
 import type { ToolResultPart, TranscriptMediaAsset } from "./conversationModel";
 import { formatViewInNativeClientClause, resolveBackendTruncatedNote, slicePaginatedText } from "./toolPresentationModel";
 import {
@@ -391,26 +392,30 @@ export function ReasoningOutputBody({
   text,
   streaming,
   resetKey,
+  pacerKey,
   onOpenFileLink,
   onCopyCode,
 }: {
   readonly text: string;
   readonly streaming: boolean;
   readonly resetKey: string;
+  readonly pacerKey?: string | null;
   readonly onOpenFileLink?: (path: string, line?: number | null) => void;
   readonly onCopyCode?: (code: string, language: string) => void;
 }) {
   const outputRef = useRef<HTMLDivElement | null>(null);
+  const pacedText = useOnDemandStreamPacedText(pacerKey ?? `reasoning:${resetKey}`, text, streaming);
+  const effectiveStreaming = streaming || pacedText.length < text.length;
   const { shownChars, showMore } = usePaginatedShownChars(resetKey);
-  const { visibleText, hasMore } = slicePaginatedText(text, shownChars);
-  useTrackedSubScroller(outputRef, visibleText.length, { streaming });
+  const { visibleText, hasMore } = slicePaginatedText(pacedText, shownChars);
+  useTrackedSubScroller(outputRef, visibleText.length, { streaming: effectiveStreaming });
 
   return (
     <div className="tool-body mt-1 text-fg-secondary select-text">
-      {text ? (
+      {pacedText ? (
         <>
           <div ref={outputRef} className="tool-output reasoning-output markdown">
-            <MarkdownView text={visibleText} streaming={streaming} onOpenFileLink={onOpenFileLink} onCopyCode={onCopyCode} />
+            <MarkdownView text={visibleText} streaming={effectiveStreaming} onOpenFileLink={onOpenFileLink} onCopyCode={onCopyCode} />
           </div>
           {hasMore ? (
             <div className="mt-1">
