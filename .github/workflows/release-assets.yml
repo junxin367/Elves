@@ -229,23 +229,58 @@ jobs:
           if (!Number.isInteger(buildNumber) || buildNumber < 1) {
             throw new Error(`Invalid BUILD_NUMBER: ${process.env.BUILD_NUMBER}`);
           }
+          const extractSha256 = (asset) => {
+            const m = String(asset?.digest || "").match(/^sha256:([0-9a-fA-F]{64})$/);
+            return m ? m[1].toLowerCase() : undefined;
+          };
           const installerName = `Elves-${version}-windows-x64-setup.exe`;
           const installerAsset = (release.assets || []).find((asset) => asset.name === installerName);
-          const digest = String(installerAsset?.digest || "");
-          const shaMatch = digest.match(/^sha256:([0-9a-fA-F]{64})$/);
-          if (!shaMatch) {
-            throw new Error(`Missing valid sha256 digest on uploaded asset ${installerName}: ${digest}`);
+          const winSha = extractSha256(installerAsset);
+          if (!winSha) {
+            throw new Error(`Missing valid sha256 digest on uploaded asset ${installerName}: ${installerAsset?.digest}`);
           }
+          const findFirstMatchingSha = (candidates) => {
+            for (const name of candidates) {
+              const found = (release.assets || []).find((asset) => asset.name === name);
+              const sha = extractSha256(found);
+              if (sha) return sha;
+            }
+            return undefined;
+          };
+          const macosArm64Sha256 = findFirstMatchingSha([
+            `Elves-${version}-macos-arm64.dmg`,
+            `Elves-${version}-aarch64-apple-darwin.dmg`,
+            `Elves_${version}_aarch64.dmg`,
+            `Elves-${version}-macos-arm64.app.zip`,
+            `Elves-${version}-aarch64-apple-darwin.app.zip`,
+            "Elves-aarch64-apple-darwin.app.zip"
+          ]);
+          const macosX64Sha256 = findFirstMatchingSha([
+            `Elves-${version}-macos-x64.dmg`,
+            `Elves-${version}-x86_64-apple-darwin.dmg`,
+            `Elves_${version}_x64.dmg`,
+            `Elves-${version}-macos-x64.app.zip`,
+            `Elves-${version}-x86_64-apple-darwin.app.zip`,
+            "Elves-x86_64-apple-darwin.app.zip"
+          ]);
           const baseUrl = `https://github.com/${repo}/releases/download/${tag}`;
           const assets = (release.assets || [])
-            .map((asset) => asset.name)
-            .filter((name) => name !== "latest.json")
-            .map((name) => ({ name, url: `${baseUrl}/${encodeURIComponent(name)}` }));
+            .filter((asset) => asset.name && asset.name !== "latest.json")
+            .map((asset) => {
+              const sha256 = extractSha256(asset);
+              return {
+                name: asset.name,
+                url: `${baseUrl}/${encodeURIComponent(asset.name)}`,
+                ...(sha256 ? { sha256 } : {})
+              };
+            });
           const payload = {
             version: `v${version}`,
             buildNumber,
             buildCommit: process.env.BUILD_COMMIT || "",
-            installerSha256: shaMatch[1].toLowerCase(),
+            installerSha256: winSha,
+            ...(macosArm64Sha256 ? { macosArm64Sha256 } : {}),
+            ...(macosX64Sha256 ? { macosX64Sha256 } : {}),
             url: release.url || `https://github.com/${repo}/releases/tag/${tag}`,
             body: release.body || "",
             assets
