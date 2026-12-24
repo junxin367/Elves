@@ -99,24 +99,64 @@ fn discover() -> ToolRuntimeInfo {
     discover_with(tool_root_candidates(), env::var_os("PATH"))
 }
 
+fn resolve_tool_target(os: &str, arch: &str) -> Option<&'static str> {
+    match (os, arch) {
+        ("windows", "x86_64") => Some("windows-x64"),
+        ("macos", "aarch64") => Some("macos-arm64"),
+        ("macos", "x86_64") => Some("macos-x64"),
+        _ => None,
+    }
+}
+
+fn current_tool_target() -> Option<&'static str> {
+    resolve_tool_target(env::consts::OS, env::consts::ARCH)
+}
+
+fn manifest_declares_tool_for_target(manifest: &Value, tool_id: &str, target: &str) -> bool {
+    manifest["tools"][tool_id]["targets"][target].is_object()
+}
+
 fn discover_with(candidates: Vec<PathBuf>, original_path: Option<OsString>) -> ToolRuntimeInfo {
-    for tools_dir in candidates {
-        let Some(manifest) = read_manifest(&tools_dir) else {
-            continue;
-        };
-        let (Some(rg_path), Some(node_repl_path)) = (
-            verified_tool_path(&tools_dir, &manifest, RG_TOOL_ID),
-            verified_tool_path(&tools_dir, &manifest, NODE_REPL_TOOL_ID),
-        ) else {
-            continue;
-        };
-        return ToolRuntimeInfo {
-            tools_dir: Some(tools_dir),
-            rg_path: Some(rg_path),
-            node_repl_path: Some(node_repl_path),
-            source: "bundled",
-            verification: "sha256",
-        };
+    discover_with_target(candidates, original_path, current_tool_target())
+}
+
+fn discover_with_target(
+    candidates: Vec<PathBuf>,
+    original_path: Option<OsString>,
+    target: Option<&str>,
+) -> ToolRuntimeInfo {
+    if let Some(target) = target {
+        for tools_dir in candidates {
+            let Some(manifest) = read_manifest(&tools_dir) else {
+                continue;
+            };
+            let Some(rg_path) =
+                verified_tool_path_for_target(&tools_dir, &manifest, RG_TOOL_ID, target)
+            else {
+                continue;
+            };
+            let node_repl_path =
+                if manifest_declares_tool_for_target(&manifest, NODE_REPL_TOOL_ID, target) {
+                    let Some(verified) = verified_tool_path_for_target(
+                        &tools_dir,
+                        &manifest,
+                        NODE_REPL_TOOL_ID,
+                        target,
+                    ) else {
+                        continue;
+                    };
+                    Some(verified)
+                } else {
+                    find_on_path(NODE_REPL_TOOL_ID, original_path.as_ref())
+                };
+            return ToolRuntimeInfo {
+                tools_dir: Some(tools_dir),
+                rg_path: Some(rg_path),
+                node_repl_path,
+                source: "bundled",
+                verification: "sha256",
+            };
+        }
     }
     let rg_path = find_on_path(RG_TOOL_ID, original_path.as_ref());
     let node_repl_path = find_on_path(NODE_REPL_TOOL_ID, original_path.as_ref());
@@ -138,6 +178,21 @@ fn discover_with(candidates: Vec<PathBuf>, original_path: Option<OsString>) -> T
     }
 }
 
+fn exe_relative_tool_candidates(executable: &Path) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    let mut current = executable.parent().map(Path::to_path_buf);
+    for _ in 0..=6 {
+        let Some(directory) = current else {
+            break;
+        };
+        candidates.push(directory.join("tools"));
+        // macOS `.app` 包遵循 Apple TN2206 签名规范将包含 `tool-manifest.json` 的工具目录置于 `Contents/Resources/tools`。
+        candidates.push(directory.join("Resources").join("tools"));
+        current = directory.parent().map(Path::to_path_buf);
+    }
+    candidates
+}
+
 fn tool_root_candidates() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(value) = env::var_os("ELVES_TOOL_DIR") {
@@ -147,16 +202,9 @@ fn tool_root_candidates() -> Vec<PathBuf> {
         candidates.push(root.clone());
     }
     if let Ok(executable) = env::current_exe() {
-        let mut current = executable.parent().map(Path::to_path_buf);
-        for _ in 0..=6 {
-            let Some(directory) = current else {
-                break;
-            };
-            candidates.push(directory.join("tools"));
-            current = directory.parent().map(Path::to_path_buf);
-        }
+        candidates.extend(exe_relative_tool_candidates(&executable));
     }
-    // 开发构建从仓库 tools/ 读取；安装构建优先使用可执行文件旁的 tools/。
+    // 开发构建从仓库 tools/ 读取；安装构建优先使用可执行文件旁或 `.app/Contents/Resources/tools`。
     candidates.push(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
@@ -185,12 +233,17 @@ fn read_manifest(tools_dir: &Path) -> Option<Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
+#[cfg(test)]
 fn verified_tool_path(tools_dir: &Path, manifest: &Value, tool_id: &str) -> Option<PathBuf> {
-    let target = if cfg!(windows) && env::consts::ARCH == "x86_64" {
-        "windows-x64"
-    } else {
-        return None;
-    };
+    verified_tool_path_for_target(tools_dir, manifest, tool_id, current_tool_target()?)
+}
+
+fn verified_tool_path_for_target(
+    tools_dir: &Path,
+    manifest: &Value,
+    tool_id: &str,
+    target: &str,
+) -> Option<PathBuf> {
     let relative = manifest["tools"][tool_id]["targets"][target]["path"].as_str()?;
     let expected = manifest["tools"][tool_id]["targets"][target]["sha256"]
         .as_str()?
@@ -318,6 +371,66 @@ mod tests {
             }}}}
         });
         assert!(verified_tool_path(&tool_dir, &traversal, RG_TOOL_ID).is_none());
+    }
+
+    #[test]
+    fn macos_target_uses_bundled_rg_without_requiring_windows_only_node_repl() {
+        assert_eq!(resolve_tool_target("macos", "aarch64"), Some("macos-arm64"));
+        assert_eq!(resolve_tool_target("macos", "x86_64"), Some("macos-x64"));
+        assert_eq!(
+            resolve_tool_target("windows", "x86_64"),
+            Some("windows-x64")
+        );
+
+        let temp = tempfile::tempdir().unwrap();
+        let tool_dir = temp.path().join("tools");
+        fs::create_dir_all(tool_dir.join("macos-arm64")).unwrap();
+        let fake_rg = b"fake-mach-o-rg-payload";
+        let rg_file = tool_dir.join("macos-arm64").join("rg");
+        fs::write(&rg_file, fake_rg).unwrap();
+        let digest = format!("{:x}", Sha256::digest(fake_rg));
+        let manifest = serde_json::json!({
+            "schemaVersion": 1,
+            "tools": {
+                "node_repl": {
+                    "targets": {
+                        "windows-x64": {
+                            "path": "windows-x64/node_repl.exe",
+                            "sha256": "d203a942481258e0e5125e38cf30a9ed95f78ac9d3cc6a71b2678dcb47728b35"
+                        }
+                    }
+                },
+                "rg": {
+                    "targets": {
+                        "macos-arm64": {
+                            "path": "macos-arm64/rg",
+                            "sha256": digest
+                        }
+                    }
+                }
+            }
+        });
+        fs::write(
+            tool_dir.join(TOOL_MANIFEST),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let info = discover_with_target(vec![tool_dir.clone()], None, Some("macos-arm64"));
+        assert_eq!(info.source, "bundled");
+        assert_eq!(info.verification, "sha256");
+        assert_eq!(info.rg_path.as_deref(), Some(rg_file.as_path()));
+        assert!(info.node_repl_path.is_none());
+
+        // Windows 仍要求 node_repl 与 rg 同时校验通过，缺一不可。
+        let win_missing_rg = discover_with_target(vec![tool_dir], None, Some("windows-x64"));
+        assert_eq!(win_missing_rg.source, "unavailable");
+
+        let mac_bundle_candidates =
+            exe_relative_tool_candidates(Path::new("/Applications/Elves.app/Contents/MacOS/elves"));
+        assert!(mac_bundle_candidates.contains(&PathBuf::from(
+            "/Applications/Elves.app/Contents/Resources/tools"
+        )));
     }
 
     #[cfg(windows)]
