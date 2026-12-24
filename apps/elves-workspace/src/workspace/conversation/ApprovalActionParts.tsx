@@ -71,13 +71,15 @@ export function formatEffortValueIfApplicable(paramName: string, rawValue: unkno
 }
 
 export function resolveApprovalIdentity(kind: ApprovalRequestItem["kind"]): {
-  readonly icon: "terminal" | "file" | "settings" | "shield";
+  readonly icon: "terminal" | "file" | "globe" | "puzzle" | "shield";
   readonly label: string;
   readonly ariaLabel: string;
 } {
+  // OPT-020（2026-12-24 定稿）：三实例操作类型统一归为「终端 / 文件修改 / 互联网访问 / MCP 工具」四类，不拼单实例工具名。
   if (kind === "command") return { icon: "terminal", label: "终端", ariaLabel: "终端命令审批" };
   if (kind === "file") return { icon: "file", label: "文件修改", ariaLabel: "文件修改审批" };
-  if (kind === "mcp") return { icon: "settings", label: "MCP", ariaLabel: "MCP 工具审批" };
+  if (kind === "network") return { icon: "globe", label: "互联网访问", ariaLabel: "互联网访问审批" };
+  if (kind === "mcp") return { icon: "puzzle", label: "MCP 工具", ariaLabel: "MCP 工具审批" };
   if (kind === "plan") return { icon: "file", label: "执行计划", ariaLabel: "执行计划审批" };
   if (kind === "native_dialog") return { icon: "shield", label: "原生确认", ariaLabel: "原生确认审批" };
   if (kind === "unknown") return { icon: "shield", label: "等待授权", ariaLabel: "待处理请求" };
@@ -407,6 +409,7 @@ export function ApprovalCardHeaderRow({
 
 export function ApprovalCardBodyDetails({ approval }: { readonly approval: ApprovalRequestItem }) {
   const [commandExpanded, setCommandExpanded] = useState(false);
+  const [filesExpanded, setFilesExpanded] = useState(false);
   const nativeDialog = approval.nativeDialog;
   const isNativeDialog = approval.kind === "native_dialog" && Boolean(nativeDialog);
   const isPlanApproval = approval.kind === "plan" || nativeDialog?.kind === "plan";
@@ -416,11 +419,17 @@ export function ApprovalCardBodyDetails({ approval }: { readonly approval: Appro
   const rewindLines = isRewindDialog && nativeDialog ? claudeRewindDialogText(nativeDialog) : null;
   const detailText = approval.planMarkdown || approval.description || approval.reason || "";
   const showDetailText = !isRewindDialog && Boolean(detailText) && (isPlanApproval || detailText.trim() !== approval.title.trim());
+  const commandLines = approval.command ? approval.command.split("\n") : [];
+  const isLongCommand = Boolean(approval.command && (commandLines.length > 4 || approval.command.length > 140));
+  const files = approval.files ?? [];
+  const visibleFiles = filesExpanded ? files : files.slice(0, 3);
+  const hiddenFileCount = Math.max(0, files.length - visibleFiles.length);
 
   return (
     <>
-      {/* T-D6 & 6072e9be6 conversation.css:1458-1459：审批标题 0.92857rem font-medium、说明 0.78571rem 且与标题重复时去重，正文与命令摘要保持可选复制（select-text） */}
-      <strong className="approval-title mb-1 block text-[0.92857rem] font-medium leading-[1.45] text-fg select-text">{approval.title}</strong>
+      {/* T-D6 & OPT-020：审批标题 0.92857rem font-medium、副标题 0.78571rem 仅承载原生业务说明/原因并与标题去重；
+          不展示工具参数区，不展示工作目录/授权目录/目标地址/MCP 服务独立元信息灰框。 */}
+      <strong className="approval-title mb-1 block break-words text-[0.92857rem] font-medium leading-[1.45] text-fg select-text">{approval.title}</strong>
 
       {nativeTargetLine ? (
         <p className="approval-reason mb-1.5 text-[0.78571rem] font-normal leading-[1.45] text-muted select-text">{nativeTargetLine}</p>
@@ -455,49 +464,98 @@ export function ApprovalCardBodyDetails({ approval }: { readonly approval: Appro
         <small className="muted mb-1 block text-[0.78571rem] text-muted select-text">请在该会话的原版 Claude CLI 中处理，完成后这里会自动同步。</small>
       ) : null}
 
-      {approval.command ? (
-        <div className="approval-command-preview mb-1.5 min-w-0 overflow-hidden rounded-[8px] bg-code">
-          <pre
-            className={cn(
-              "approval-command-code m-0 overflow-auto p-2 font-mono text-[0.78571rem] leading-[1.6] text-fg select-text whitespace-pre-wrap break-words",
-              !commandExpanded && "max-h-[calc(4.8em+16px)] overflow-y-hidden",
-            )}
-          >
-            <code>{approval.command}</code>
-          </pre>
-          {approval.command.length > 120 || approval.command.includes("\n") ? (
-            /* 按 6072e9be6 恢复（LP-0451）：旧位置 assets/harness/features/approval-state.js:163-175 */
-            <button
-              type="button"
-              title={commandExpanded ? "收起完整命令" : "展开完整命令"}
-              aria-label={commandExpanded ? "收起完整命令" : "展开完整命令"}
-              aria-expanded={commandExpanded}
-              onClick={() => setCommandExpanded(prev => !prev)}
-              className="approval-command-toggle elves-focus-ring mr-1 mb-1 ml-auto block cursor-pointer border-0 bg-transparent px-2 py-1 text-[0.78571rem] text-muted select-none [-webkit-user-select:none] hover:text-fg"
-            >
-              {commandExpanded ? "收起" : "展开"}
-            </button>
-          ) : null}
+      {/* OPT-020：文件修改结构化列表（仅文件条目，无授权目录灰框；默认展示前 3 项，展开后由卡片唯一中部滚动层统一滚动） */}
+      {files.length > 0 ? (
+        <div
+          data-role="approval-files-box"
+          className="approval-files-box mb-1.5 flex flex-col gap-1 rounded-[8px] border border-line bg-code px-2.5 py-2 text-[0.78571rem] select-text"
+        >
+          <div className="flex items-center justify-between gap-2 text-muted">
+            <span>共 {files.length} 个文件</span>
+            {files.length > 3 ? (
+              <button
+                type="button"
+                aria-expanded={filesExpanded}
+                onClick={() => setFilesExpanded(prev => !prev)}
+                className="elves-focus-ring cursor-pointer rounded-[5px] border-0 bg-transparent px-1.5 py-0.5 text-[0.78571rem] text-muted select-none [-webkit-user-select:none] hover:bg-hover hover:text-fg"
+              >
+                {filesExpanded ? "收起列表" : `展开其余 ${hiddenFileCount} 个`}
+              </button>
+            ) : null}
+          </div>
+          <ul className="m-0 flex list-none flex-col gap-0.5 p-0 font-mono text-[0.78571rem]">
+            {visibleFiles.map(file => (
+              <li key={file.path} className="flex items-center justify-between gap-2">
+                <span className="min-w-0 flex-1 truncate text-fg" title={file.path}>
+                  {file.path}
+                </span>
+                {file.added !== undefined || file.deleted !== undefined ? (
+                  <span className="shrink-0 tabular-nums text-muted">
+                    {file.added !== undefined ? `+${file.added}` : ""}
+                    {file.added !== undefined && file.deleted !== undefined ? " " : ""}
+                    {file.deleted !== undefined ? `-${file.deleted}` : ""}
+                  </span>
+                ) : null}
+              </li>
+            ))}
+          </ul>
         </div>
       ) : null}
 
-      {approval.parameters && approval.parameters.length > 0 ? (
-        <details className="approval-tool-details mb-1.5 rounded-[8px] border border-line bg-code px-2.5 py-1.5 text-[length:var(--control-font-size-sm,12px)]">
-          {/* T-D6：仅折叠标题 <summary> 禁选，展开的参数名称与取值正文保持 select-text 可复制 */}
-          <summary className="cursor-pointer select-none [-webkit-user-select:none] font-medium text-fg-secondary">查看工具参数</summary>
-          <div data-role="approval-tool-params" className="mt-1.5 flex flex-col gap-1.5 select-text">
-            {approval.parameters.map(param => (
-              <div key={param.name} className="flex flex-col gap-0.5">
-                <span className="text-[length:var(--menu-description-font-size,11px)] font-medium text-muted select-text">
-                  {param.displayName || param.name}
-                </span>
-                <pre className="m-0 max-h-28 overflow-auto rounded-[6px] bg-bg px-2 py-1 font-mono text-[length:var(--code-font-size,12px)] text-fg select-text">
-                  {formatEffortValueIfApplicable(param.name, param.value)}
-                </pre>
-              </div>
-            ))}
+      {/* OPT-020：命令预览框严禁内层独立滚动条（禁止双滚动条），展开态自然撑高交由外层 .approval-card-scroll 统一滚动；
+          超过 4 行默认渐隐截断，底栏 sticky 展示行数、复制与展开完整命令按钮。 */}
+      {approval.command ? (
+        <div className="approval-command-preview mb-1.5 min-w-0 overflow-clip rounded-[8px] border border-line bg-code">
+          <div className="relative">
+            <pre
+              className={cn(
+                "approval-command-code m-0 p-2 font-mono text-[0.78571rem] leading-[1.55] text-fg select-text whitespace-pre-wrap break-words",
+                isLongCommand && !commandExpanded && "max-h-[calc(4*1.55em+16px)] overflow-hidden",
+              )}
+            >
+              <code>{approval.command}</code>
+            </pre>
+            {isLongCommand && !commandExpanded ? (
+              <div aria-hidden="true" className="pointer-events-none absolute right-0 bottom-0 left-0 h-5 bg-gradient-to-b from-transparent to-code" />
+            ) : null}
           </div>
-        </details>
+          {isLongCommand ? (
+            <div className="approval-command-toolbar sticky bottom-0 z-[2] flex items-center justify-between gap-2 border-t border-line bg-code px-2 py-1 text-[0.75rem] text-muted select-none [-webkit-user-select:none]">
+              <span className="tabular-nums">
+                共 {commandLines.length} 行 · {approval.command.length} 字符
+              </span>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  aria-label="复制完整命令"
+                  onClick={() => {
+                    const text = approval.command ?? "";
+                    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+                      void navigator.clipboard.writeText(text).then(
+                        () => showToast("已复制完整命令"),
+                        () => showToast("复制失败，请手动选中复制", { variant: "error" }),
+                      );
+                    }
+                  }}
+                  className="elves-focus-ring inline-flex cursor-pointer items-center gap-1 rounded-[5px] border-0 bg-transparent px-1.5 py-0.5 text-[0.75rem] text-muted hover:bg-hover hover:text-fg"
+                >
+                  <Icon name="copy" size={12} />
+                  <span>复制</span>
+                </button>
+                <button
+                  type="button"
+                  title={commandExpanded ? "收起完整命令" : "展开完整命令"}
+                  aria-label={commandExpanded ? "收起完整命令" : "展开完整命令"}
+                  aria-expanded={commandExpanded}
+                  onClick={() => setCommandExpanded(prev => !prev)}
+                  className="approval-command-toggle elves-focus-ring cursor-pointer rounded-[5px] border-0 bg-transparent px-1.5 py-0.5 text-[0.75rem] text-muted hover:bg-hover hover:text-fg"
+                >
+                  {commandExpanded ? "收起" : "展开完整命令"}
+                </button>
+              </div>
+            </div>
+          ) : null}
+        </div>
       ) : null}
     </>
   );
@@ -513,11 +571,6 @@ interface SpecialApprovalActionContext {
   readonly onRequestConfirm: (confirm: PendingApprovalConfirm) => void;
   readonly onDecision?: (requestId: string, decision: ApprovalDecision, extra?: ApprovalDecisionExtra) => void;
 }
-
-const MCP_PERSIST_OPTIONS = [
-  { optionId: "session", label: "本会话允许", ariaLabel: "按本次请求指定范围本会话允许" },
-  { optionId: "always", label: "始终允许", ariaLabel: "按本次请求指定范围始终允许" },
-] as const;
 
 function renderApprovalDecisionActionBar({
   approval,
@@ -668,9 +721,9 @@ function ApprovalNativeDialogActions({ ctx, nativeDialog }: { readonly ctx: Spec
   return null;
 }
 
-/** 渲染只读无权、nativeDialog、unknown、permission 与 MCP 工具审批底部操作；命令/文件审批返回 undefined 交由拆分按钮处理。 */
+/** 渲染只读无权、nativeDialog、unknown 与不支持的 MCP 工具提示；其余所有审批统一交由双轨拆分底栏处理。 */
 export function renderSpecialApprovalFooter(params: SpecialApprovalActionContext) {
-  const { approval, locked, readOnly, onDecision } = params;
+  const { approval, readOnly } = params;
   // 按 6072e9be6 恢复（LP-0455）：旧位置 assets/harness/features/approvals.js:376-380
   if (readOnly) {
     return <small className="muted mt-1 block text-[0.78571rem] text-muted select-text">此设备没有远程审批权限。</small>;
@@ -682,48 +735,9 @@ export function renderSpecialApprovalFooter(params: SpecialApprovalActionContext
   if (approval.kind === "unknown") {
     return <small className="muted mt-1 block text-[0.78571rem] text-muted select-text">当前服务暂不支持处理此类请求。</small>;
   }
-  if (approval.kind === "permission" || approval.method === "item/permissions/requestApproval") {
-    return renderApprovalDecisionActionBar({
-      approval,
-      locked,
-      denyLabel: "拒绝",
-      denyAriaLabel: "不授予权限",
-      allowLabel: "仅本轮授予",
-      allowAriaLabel: "仅本轮授予所列权限",
-      onDecision,
-    });
-  }
-  // 按 6072e9be6 恢复（LP-0459）：旧位置 assets/harness/features/approvals.js:709-740；
-  // MCP 工具审批区分 persist: "session"（「本会话允许」）与 persist: "always"（「始终允许」）。
-  if (approval.kind === "mcp" && approval.mcpToolApproval) {
-    const mcpApproval = approval.mcpToolApproval;
-    if (mcpApproval.unsupported) {
-      // 用户要求（2026-12-23）：移除写死的“Codex 桌面”，统一表述为对应原生客户端。
-      return <small className="muted mt-1 block text-[0.78571rem] text-muted select-text">此工具授权需要在对应原生客户端核对并处理。</small>;
-    }
-    const persistButtons = MCP_PERSIST_OPTIONS.filter(opt => mcpApproval.persist.includes(opt.optionId)).map(opt => (
-      <Button
-        key={opt.optionId}
-        variant="secondary"
-        size="md"
-        aria-label={opt.ariaLabel}
-        disabled={locked}
-        onClick={() => onDecision?.(approval.id, "allow_always", { optionId: opt.optionId })}
-      >
-        {opt.label}
-      </Button>
-    ));
-    return renderApprovalDecisionActionBar({
-      approval,
-      locked,
-      wrap: true,
-      leading: persistButtons,
-      denyLabel: "拒绝",
-      denyAriaLabel: "拒绝此工具操作",
-      allowLabel: "允许一次",
-      allowAriaLabel: "仅允许本次工具操作",
-      onDecision,
-    });
+  if (approval.kind === "mcp" && approval.mcpToolApproval?.unsupported) {
+    // 用户要求（2026-12-23）：移除写死的“Codex 桌面”，统一表述为对应原生客户端。
+    return <small className="muted mt-1 block text-[0.78571rem] text-muted select-text">此工具授权需要在对应原生客户端核对并处理。</small>;
   }
   return undefined;
 }

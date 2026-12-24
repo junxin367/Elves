@@ -685,6 +685,72 @@ fn permission_request_exposes_native_options_and_honors_explicit_option_id() {
         blocked_wrong_dir["outcome"]["outcome"], "cancelled",
         "仅有 reject_once 时 accept 绝不得回退选中 reject_once"
     );
+
+    // OPT-020：显式通过 declineAlways + optionId 选择 reject_always 应精确放行（普通 decline 仍由上方护栏拦住）。
+    let explicit_reject_always = build_permission_response(
+        &mapped_reject_order,
+        "approve",
+        &json!({ "decision": "declineAlways", "optionId": "reject_always" }),
+    );
+    assert_eq!(explicit_reject_always["outcome"]["outcome"], "selected");
+    assert_eq!(
+        explicit_reject_always["outcome"]["optionId"],
+        "reject_always"
+    );
+
+    // OPT-020：AGY MCP 工具必须归类为 mcp、不塞入 approvalCommand，并把 autoReview 升级原因译成可读中文。
+    let mapped_mcp = map_permission_request(
+        "antigravity-t1",
+        "req-mcp-1",
+        &json!({
+            "toolCall": {
+                "toolCallId": "call-mcp-1",
+                "kind": "execute",
+                "name": "call_mcp_tool",
+                "title": "MCP Tool mcp-server-tapd__get_bug",
+                "rawInput": {
+                    "ServerName": "mcp-server-tapd",
+                    "ToolName": "get_bug",
+                    "Arguments": { "id": "12345" }
+                }
+            },
+            "options": [
+                { "optionId": "allow_once", "kind": "allow_once", "name": "Allow once" },
+                { "optionId": "reject_once", "kind": "reject_once", "name": "Deny" }
+            ],
+            "_meta": {
+                "antigravity": {
+                    "autoReview": {
+                        "decision": "escalated",
+                        "mode": "auto",
+                        "trigger": { "type": "default_grant", "detail": "call_mcp_tool(get_bug)" }
+                    }
+                }
+            }
+        }),
+    );
+    assert_eq!(
+        mapped_mcp.elves_request["params"]["approvalCategory"],
+        "mcp"
+    );
+    assert_eq!(
+        mapped_mcp.elves_request["params"]["approvalTitle"],
+        "允许调用 mcp-server-tapd / get_bug？"
+    );
+    assert!(
+        mapped_mcp.elves_request["params"]
+            .get("approvalCommand")
+            .is_none(),
+        "MCP 工具审批不得塞入终端命令框"
+    );
+    assert_eq!(mapped_mcp.elves_request["params"]["riskLevel"], "high");
+    let desc = mapped_mcp.elves_request["params"]["approvalDescription"]
+        .as_str()
+        .expect("autoReview 升级审批应产出中文原因说明");
+    assert!(
+        desc.contains("自动模式") && !desc.contains("default_grant"),
+        "应翻译为面向用户的中文说明，不裸露内部 trigger.type：{desc}"
+    );
 }
 
 #[test]

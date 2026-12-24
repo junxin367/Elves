@@ -3613,7 +3613,65 @@ pub(crate) fn map_permission_request(
         .collect();
 
     let is_file_edit = tool_call["kind"].as_str() == Some("edit");
-    let mut elves_request = if is_file_edit {
+    let mcp_server = raw_input["ServerName"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mcp_tool = raw_input["ToolName"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let is_mcp_tool = tool_call["name"].as_str() == Some("call_mcp_tool")
+        || (mcp_server.is_some() && mcp_tool.is_some())
+        || title.starts_with("MCP Tool ");
+
+    let (auto_review_desc, auto_review_high_risk) =
+        match crate::approval_view::format_agy_auto_review_reason(params) {
+            Some((reason, high)) => (Some(reason), high),
+            None => (None, false),
+        };
+
+    let mut approval_files = Vec::new();
+    let (approval_category, approval_title, approval_command, mut elves_request) = if is_mcp_tool {
+        let unified_title =
+            crate::approval_view::format_mcp_approval_title(mcp_server, mcp_tool, title);
+        let req = json!({
+            "id": request_id,
+            "method": "item/commandExecution/requestApproval",
+            "params": {
+                "threadId": thread_id,
+                "reason": unified_title,
+                "availableDecisions": decisions,
+            }
+        });
+        ("mcp", unified_title, None, req)
+    } else if is_file_edit {
+        let mut seen_paths = std::collections::BTreeSet::new();
+        if let Some(content_items) = tool_call["content"].as_array() {
+            for item in content_items {
+                if item["type"].as_str() != Some("diff") {
+                    continue;
+                }
+                let Some(raw_path) = item["path"].as_str().filter(|s| !s.trim().is_empty()) else {
+                    continue;
+                };
+                let normalized = normalize_acp_file_path(raw_path);
+                if normalized.is_empty() || !seen_paths.insert(normalized.clone()) {
+                    continue;
+                }
+                let stats = crate::approval_view::compute_diff_line_stats(
+                    None,
+                    None,
+                    item["oldText"].as_str(),
+                    item["newText"].as_str(),
+                );
+                approval_files.push(crate::approval_view::ApprovalFileItem {
+                    path: normalized,
+                    added: stats.map(|(a, _)| a),
+                    deleted: stats.map(|(_, d)| d),
+                });
+            }
+        }
         let raw_path = raw_input["Path"]
             .as_str()
             .or_else(|| raw_input["TargetFile"].as_str())
@@ -3627,12 +3685,19 @@ pub(crate) fn map_permission_request(
             .or_else(|| title.strip_prefix("File ").map(str::trim))
             .unwrap_or("");
         let path = normalize_acp_file_path(raw_path);
+        if !path.is_empty() && seen_paths.insert(path.clone()) {
+            approval_files.push(crate::approval_view::ApprovalFileItem {
+                path: path.clone(),
+                added: None,
+                deleted: None,
+            });
+        }
         let reason = if path.is_empty() {
             title.to_owned()
         } else {
             format!("修改文件：{path}")
         };
-        json!({
+        let req = json!({
             "id": request_id,
             "method": "item/fileChange/requestApproval",
             "params": {
@@ -3641,14 +3706,15 @@ pub(crate) fn map_permission_request(
                 "reason": reason,
                 "availableDecisions": decisions,
             }
-        })
+        });
+        ("file", "允许修改以下文件？".to_owned(), None, req)
     } else {
         let command = raw_input["CommandLine"]
             .as_str()
             .or_else(|| raw_input["commandLine"].as_str())
             .or_else(|| raw_input["command"].as_str())
             .unwrap_or(title);
-        json!({
+        let req = json!({
             "id": request_id,
             "method": "item/commandExecution/requestApproval",
             "params": {
@@ -3657,11 +3723,164 @@ pub(crate) fn map_permission_request(
                 "reason": title,
                 "availableDecisions": decisions,
             }
-        })
+        });
+        (
+            "command",
+            "允许运行此命令？".to_owned(),
+            Some(command.to_owned()),
+            req,
+        )
     };
     if !native_options.is_empty() {
         elves_request["params"]["nativeOptions"] = json!(native_options);
     }
+
+    // OPT-020：为 Antigravity 一对一构建统一 `approvalOptions`（含多个 `allow_always` 与解除屏蔽的 `reject_always`），
+    // 并把 `cancel`（取消本轮）归位至左侧负向轨道。
+    let mut approval_options = Vec::new();
+    let mut allow_primary_set = false;
+    let mut deny_primary_set = false;
+    for (id, kind, name) in &options {
+        match kind.as_str() {
+            "allow_once" => {
+                let is_primary = !allow_primary_set;
+                allow_primary_set = true;
+                approval_options.push(crate::approval_view::PublicApprovalOption {
+                    option_id: id.clone(),
+                    track: "allow",
+                    scope: "once",
+                    primary: is_primary,
+                    danger: false,
+                    label: "允许一次".into(),
+                    description: Some("仅本次生效".into()),
+                    payload: json!({ "outcome": { "outcome": "selected", "optionId": id } }),
+                });
+            }
+            "allow_always" => {
+                let generic = matches!(
+                    name.trim().to_ascii_lowercase().as_str(),
+                    "always allow" | "allow always" | "allow_always" | "always"
+                );
+                let label = if generic || name.trim().is_empty() {
+                    "始终允许同类操作".to_owned()
+                } else {
+                    name.trim().to_owned()
+                };
+                approval_options.push(crate::approval_view::PublicApprovalOption {
+                    option_id: id.clone(),
+                    track: "allow",
+                    scope: "persist",
+                    primary: false,
+                    danger: false,
+                    label,
+                    description: Some("写入持久放行规则".into()),
+                    payload: json!({ "outcome": { "outcome": "selected", "optionId": id } }),
+                });
+            }
+            "reject_once" => {
+                let is_primary = !deny_primary_set;
+                deny_primary_set = true;
+                approval_options.push(crate::approval_view::PublicApprovalOption {
+                    option_id: id.clone(),
+                    track: "deny",
+                    scope: "once",
+                    primary: is_primary,
+                    danger: false,
+                    label: "拒绝".into(),
+                    description: Some("仅拒绝本次，继续当前轮次".into()),
+                    payload: json!({ "outcome": { "outcome": "selected", "optionId": id } }),
+                });
+            }
+            "reject_always" => {
+                let generic = matches!(
+                    name.trim().to_ascii_lowercase().as_str(),
+                    "always deny" | "reject always" | "reject_always" | "always reject"
+                );
+                let label = if generic || name.trim().is_empty() {
+                    "始终拒绝同类操作".to_owned()
+                } else {
+                    name.trim().to_owned()
+                };
+                approval_options.push(crate::approval_view::PublicApprovalOption {
+                    option_id: id.clone(),
+                    track: "deny",
+                    scope: "persist",
+                    primary: false,
+                    danger: true,
+                    label,
+                    description: Some("后续自动拦截".into()),
+                    payload: json!({ "outcome": { "outcome": "selected", "optionId": id } }),
+                });
+            }
+            other if other.starts_with("allow") => {
+                let is_primary = !allow_primary_set;
+                allow_primary_set = true;
+                approval_options.push(crate::approval_view::PublicApprovalOption {
+                    option_id: id.clone(),
+                    track: "allow",
+                    scope: "once",
+                    primary: is_primary,
+                    danger: false,
+                    label: if name.trim().is_empty() {
+                        "允许一次".into()
+                    } else {
+                        name.trim().to_owned()
+                    },
+                    description: Some("仅本次生效".into()),
+                    payload: json!({ "outcome": { "outcome": "selected", "optionId": id } }),
+                });
+            }
+            other if other.starts_with("reject") => {
+                let is_primary = !deny_primary_set;
+                deny_primary_set = true;
+                approval_options.push(crate::approval_view::PublicApprovalOption {
+                    option_id: id.clone(),
+                    track: "deny",
+                    scope: "once",
+                    primary: is_primary,
+                    danger: false,
+                    label: if name.trim().is_empty() {
+                        "拒绝".into()
+                    } else {
+                        name.trim().to_owned()
+                    },
+                    description: Some("仅拒绝本次，继续当前轮次".into()),
+                    payload: json!({ "outcome": { "outcome": "selected", "optionId": id } }),
+                });
+            }
+            _ => {}
+        }
+    }
+    approval_options.push(crate::approval_view::PublicApprovalOption {
+        option_id: "__cancel__".into(),
+        track: "deny",
+        scope: "cancel",
+        primary: false,
+        danger: true,
+        label: "取消本轮".into(),
+        description: Some("中止当前轮次".into()),
+        payload: json!({ "outcome": { "outcome": "cancelled" } }),
+    });
+
+    let view = crate::approval_view::ApprovalViewSpec {
+        category: approval_category,
+        title: approval_title,
+        description: auto_review_desc,
+        risk_level: if auto_review_high_risk {
+            "high"
+        } else {
+            "normal"
+        },
+        default_to_no: false,
+        command: approval_command,
+        files: approval_files,
+        options: approval_options,
+    };
+    view.apply_to_request(&mut elves_request);
+    // Antigravity 的 `PendingRequest::view()` 直接对外暴露 `elves_request`，因此立即剥离顶层私有键，
+    // 防止 `_elvesApprovalPayloads` 泄漏；回复校验统一以 `mapped.options` 为权威白名单。
+    crate::public_sanitize::sanitize_public_request(&mut elves_request);
+
     MappedPermission {
         elves_request,
         is_user_input: false,
@@ -3705,13 +3924,14 @@ pub(crate) fn build_permission_response(
     }
 
     let decision = payload["decision"].as_str().unwrap_or("cancel");
-    if decision == "cancel" {
+    if decision == "cancel" || payload["optionId"].as_str() == Some("__cancel__") {
         return json!({ "outcome": { "outcome": "cancelled" } });
     }
     // 前端按原生选项回传精确 `optionId` 时优先命中对应原生项，并严格按 `kind` 校验权限边界：
     // - `accept` 绝不允许命中 `allow_always`（防止单次批准越权升级为持久授权）；
     // - `acceptForSession` 严格限定为 `allow_always`（防止单次项冒充会话授权）；
-    // - `decline` 当存在 `reject_once` 时禁止静默升级为 `reject_always`。
+    // - `decline` 当存在 `reject_once` 时禁止静默升级为 `reject_always`；
+    // - `declineAlways`（OPT-020 左侧二级菜单显式「始终拒绝」）严格限定为 `reject_always`。
     if let Some(requested_opt_id) = payload["optionId"]
         .as_str()
         .map(str::trim)
@@ -3738,11 +3958,18 @@ pub(crate) fn build_permission_response(
                         && (kind != "reject_always"
                             || !mapped.options.iter().any(|(_, k, _)| k == "reject_once")))
             }
+            "declineAlways" => kind == "reject_always",
             _ => false,
         };
         if direction_ok {
             return json!({ "outcome": { "outcome": "selected", "optionId": opt_id } });
         }
+    }
+    if decision == "declineAlways" {
+        if let Some((opt_id, _, _)) = mapped.options.iter().find(|(_, k, _)| k == "reject_always") {
+            return json!({ "outcome": { "outcome": "selected", "optionId": opt_id } });
+        }
+        return json!({ "outcome": { "outcome": "cancelled" } });
     }
     let target_kind = match decision {
         "accept" => Some("allow_once"),

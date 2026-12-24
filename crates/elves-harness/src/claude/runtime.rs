@@ -2046,13 +2046,31 @@ impl Claude {
             input["answers"] = json!(values);
             json!({"behavior":"allow","updatedInput":input})
         } else {
-            let mut response = match payload["decision"].as_str() {
-                Some("accept") => json!({"behavior":"allow","updatedInput":original["input"]}),
-                Some("decline" | "cancel") => {
-                    json!({"behavior":"deny","message":"用户拒绝本次操作",
-                    "interrupt":payload["decision"]=="cancel"})
+            let mut response = if original["subtype"] != "native_dialog"
+                && let Some(option_id) = payload["optionId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                // OPT-020 安全白名单：从挂起请求内部白名单解析原生 `can_use_tool` 回复（含 `updatedPermissions` 与 `interrupt`），
+                // 防止前端自由伪造写盘规则。
+                let mut resolved =
+                    crate::approval_view::resolve_private_option_payload(&request, option_id)
+                        .ok_or_else(|| error(400, "此 Claude 审批请求不允许该选项"))?
+                        .clone();
+                if resolved["behavior"] == "allow" {
+                    resolved["updatedInput"] = original["input"].clone();
                 }
-                _ => return Err(error(400, "Claude 仅支持本次允许、拒绝或取消")),
+                resolved
+            } else {
+                match payload["decision"].as_str() {
+                    Some("accept") => json!({"behavior":"allow","updatedInput":original["input"]}),
+                    Some("decline" | "cancel") => {
+                        json!({"behavior":"deny","message":"用户拒绝本次操作",
+                        "interrupt":payload["decision"]=="cancel"})
+                    }
+                    _ => return Err(error(400, "Claude 仅支持本次允许、拒绝或取消")),
+                }
             };
             // 计划审批：批准时带所选原生编号，拒绝时带修改意见；只发给共享连接端，不进入 print 控制协议。
             if original["subtype"] == "native_dialog" && original["dialog"]["kind"] == "plan" {

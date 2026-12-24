@@ -120,8 +120,8 @@ function commandApprovalPresentation(params: any = {}): any {
     return {
       label: "互联网访问",
       icon: "globe",
-      title: `允许 ChatGPT 与 ${destination} 建立连接？`,
-      description: `${host} 不在当前网络允许列表中`,
+      title: destination ? `允许访问 ${destination}？` : "允许发起网络连接？",
+      description: host ? "该域名不在当前网络允许列表中" : "",
       command: "",
     };
   }
@@ -138,8 +138,8 @@ function commandApprovalPresentation(params: any = {}): any {
   return {
     label: "终端",
     icon: "terminal",
-    title: (typeof params.reason === "string" && params.reason.trim()) || "允许 ChatGPT 运行此命令？",
-    description: "",
+    title: "允许运行此命令？",
+    description: (typeof params.reason === "string" && params.reason.trim()) || "",
     command,
   };
 }

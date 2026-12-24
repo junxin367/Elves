@@ -181,7 +181,7 @@ export interface DeferredErrorInput {
   readonly authEpoch?: number;
 }
 
-export type ProtocolApprovalKind = "command" | "file" | "permission" | "mcp" | "native_dialog" | "unknown";
+export type ProtocolApprovalKind = "command" | "file" | "network" | "permission" | "mcp" | "native_dialog" | "unknown";
 export type ProtocolQuestionKind = "question" | "async_question" | "elicitation";
 
 export interface RawProtocolRequest {
@@ -668,10 +668,14 @@ export function classifyProtocolRequests(
     }
 
     let kind: ProtocolApprovalKind = "unknown";
-    if (request.method === "item/commandExecution/requestApproval") kind = "command";
-    else if (request.method === "item/fileChange/requestApproval") kind = "file";
+    const explicitCategory = typeof params?.approvalCategory === "string" ? params.approvalCategory : "";
+    if (params && isPlainRecord(params.nativeDialog)) kind = "native_dialog";
+    else if (explicitCategory === "command" || explicitCategory === "file" || explicitCategory === "network" || explicitCategory === "mcp") {
+      kind = explicitCategory;
+    } else if (request.method === "item/commandExecution/requestApproval") {
+      kind = params && isPlainRecord(params.networkApprovalContext) ? "network" : "command";
+    } else if (request.method === "item/fileChange/requestApproval") kind = "file";
     else if (request.method === "item/permissions/requestApproval") kind = "permission";
-    else if (params && isPlainRecord(params.nativeDialog)) kind = "native_dialog";
 
     approvals.push({
       id,

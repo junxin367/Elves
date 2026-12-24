@@ -1652,6 +1652,10 @@ impl Antigravity {
             return Err(error(409, "问题所属的原生连接已变化，请重新核对"));
         }
         let reply = pending.reply(action, payload)?;
+        let should_cancel_turn = matches!(
+            &pending.kind,
+            PendingRequestKind::Permission(mapped) if !mapped.is_user_input
+        ) && reply["outcome"]["outcome"] == "cancelled";
         let question_answers = match &pending.kind {
             PendingRequestKind::Form(form) => form.answers_summary(&reply),
             PendingRequestKind::Permission(mapped) => {
@@ -1663,6 +1667,11 @@ impl Antigravity {
             .respond(pending.rpc_id.clone(), Ok(reply))
             .await
             .map_err(|failure| map_dispatch_api_error("Antigravity 答复未确认", failure))?;
+        // 2026-12-24 agy 1.6.3 实测修正：仅回复 `outcome: "cancelled"` 只会拒绝单次工具并继续跑完本轮，
+        // 必须在解除 RPC 后紧跟发送 `session/cancel` 通知，才能真正中止本轮（stopReason = "cancelled"）。
+        if should_cancel_turn {
+            let _ = rt.client.session_cancel(&rt.native_session_id).await;
+        }
         // 严格遵守全局锁序 `saved -> requests / passive_settle_gen`：
         // 在移除待审批请求与持久化问答项之前先刷新 passive_settle_gen，防止旧看门狗在中间窗口趁 requests 为空误判空闲。
         self.remove_pending_request_and_rearm_passive_watchdog(id, req_id)

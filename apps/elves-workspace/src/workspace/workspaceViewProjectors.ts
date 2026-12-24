@@ -3573,19 +3573,22 @@ function projectApprovalDockEntry(entry: ReceiptApprovalEntry, arrivalIndex: num
   const rawKind = String(entry.kind || "");
   const rawNativeDialog =
     p.nativeDialog && typeof p.nativeDialog === "object" && !Array.isArray(p.nativeDialog) ? (p.nativeDialog as Record<string, unknown>) : null;
-  // 按 6072e9be6 恢复（LP-0455/LP-0460）：旧位置 assets/harness/features/approvals.js:327-375,771
-  // 保留 native_dialog 与 unknown，禁止将未知请求兜底降级为 permission 导致错误渲染审批按钮。
-  const kind: ApprovalRequestItem["kind"] =
-    rawKind === "command" ||
-    rawKind === "file" ||
-    rawKind === "mcp" ||
-    rawKind === "plan" ||
-    rawKind === "permission" ||
-    rawKind === "native_dialog" ||
-    rawKind === "unknown"
-      ? rawKind
-      : rawNativeDialog
-        ? "native_dialog"
+  const explicitCategory = readNonEmptyString(p.approvalCategory);
+  // 按 6072e9be6 恢复（LP-0455/LP-0460）：保留 native_dialog 与 unknown，不将未知请求兜底降级为 permission。
+  // OPT-020：优先使用后端三实例统一投影的 approvalCategory（command / file / network / mcp）。
+  const kind: ApprovalRequestItem["kind"] = rawNativeDialog
+    ? "native_dialog"
+    : explicitCategory === "command" || explicitCategory === "file" || explicitCategory === "network" || explicitCategory === "mcp"
+      ? explicitCategory
+      : rawKind === "command" ||
+          rawKind === "file" ||
+          rawKind === "network" ||
+          rawKind === "mcp" ||
+          rawKind === "plan" ||
+          rawKind === "permission" ||
+          rawKind === "native_dialog" ||
+          rawKind === "unknown"
+        ? rawKind
         : "unknown";
   const nativeDialog: ApprovalNativeDialogInfo | undefined = rawNativeDialog
     ? {
@@ -3619,11 +3622,8 @@ function projectApprovalDockEntry(entry: ReceiptApprovalEntry, arrivalIndex: num
           title?: unknown;
           subtitle?: unknown;
           elevatedRisk?: unknown;
-          parameterEntries?: unknown;
         } | null)
       : null;
-  // 按 6072e9be6 恢复（LP-0459）：旧位置 assets/harness/features/approvals.js:709-740 & approval-state.js:196-203；
-  // 完整保留 MCP 工具审批的 unsupported 判定、persist 范围（session/always）、标题、副标题、风险等级与工具参数列表。
   const mcpToolApproval = rawMcpToolApproval
     ? {
         unsupported: rawMcpToolApproval.unsupported === true,
@@ -3633,20 +3633,72 @@ function projectApprovalDockEntry(entry: ReceiptApprovalEntry, arrivalIndex: num
       }
     : undefined;
   const isPermissionMethod = entry.method === "item/permissions/requestApproval";
+  const netCtx =
+    p.networkApprovalContext && typeof p.networkApprovalContext === "object" && !Array.isArray(p.networkApprovalContext)
+      ? (p.networkApprovalContext as Record<string, unknown>)
+      : null;
+  const fallbackNetworkTitle = netCtx
+    ? (() => {
+        const host = readNonEmptyString(netCtx.host) ?? "";
+        const port = typeof netCtx.port === "number" ? `:${netCtx.port}` : "";
+        const protocol = readNonEmptyString(netCtx.protocol) ?? "";
+        const authority = `${host}${port}`;
+        const dest = protocol === "http" || protocol === "https" ? `${protocol}://${authority}` : authority;
+        return dest ? `允许访问 ${dest}？` : "允许发起网络连接？";
+      })()
+    : undefined;
+
+  const explicitTitle = readNonEmptyString(p.approvalTitle);
   const title = nativeDialog
     ? resolveNativeDialogTitle(nativeDialog)
     : kind === "unknown"
       ? "等待你的授权"
-      : (readNonEmptyString(rawMcpToolApproval?.title) ??
-        readNonEmptyString(p.title) ??
-        readNonEmptyString(p.toolName) ??
-        readNonEmptyString(p.reason) ??
-        entry.serverName ??
-        "");
-  // 按 6072e9be6 恢复（LP-0459）：旧位置 assets/harness/features/approvals.js:693-708；
-  // Codex 权限请求 item/permissions/requestApproval 仅开放「仅本轮授予」与「拒绝」，不开放本会话允许。
+      : (explicitTitle ??
+        fallbackNetworkTitle ??
+        (kind === "command"
+          ? "允许运行此命令？"
+          : kind === "file"
+            ? "允许修改以下文件？"
+            : (readNonEmptyString(rawMcpToolApproval?.title) ??
+              readNonEmptyString(p.title) ??
+              readNonEmptyString(p.toolName) ??
+              readNonEmptyString(p.reason) ??
+              entry.serverName ??
+              "")));
+
+  const rawApprovalOptions = Array.isArray(p.approvalOptions) ? (p.approvalOptions as Array<Record<string, unknown>>) : [];
+  const seenStructuredIds = new Set<string>();
+  const approvalOptions = rawApprovalOptions
+    .map(opt => {
+      const optionId = readNonEmptyString(opt?.optionId);
+      const label = readNonEmptyString(opt?.label);
+      const track: "allow" | "deny" | null = opt?.track === "allow" ? "allow" : opt?.track === "deny" ? "deny" : null;
+      const scope: "once" | "session" | "persist" | "cancel" | null =
+        opt?.scope === "once"
+          ? "once"
+          : opt?.scope === "session"
+            ? "session"
+            : opt?.scope === "persist"
+              ? "persist"
+              : opt?.scope === "cancel"
+                ? "cancel"
+                : null;
+      if (!optionId || !label || !track || !scope || seenStructuredIds.has(optionId)) return null;
+      seenStructuredIds.add(optionId);
+      return {
+        optionId,
+        track,
+        scope,
+        ...(opt.primary === true ? { primary: true as const } : {}),
+        ...(opt.danger === true ? { danger: true as const } : {}),
+        label,
+        ...(readNonEmptyString(opt.description) ? { description: readNonEmptyString(opt.description) } : {}),
+      };
+    })
+    .filter((item): item is NonNullable<typeof item> => item !== null);
+
   const availableDecisions = isPermissionMethod
-    ? ["accept", "decline"]
+    ? ["accept", "acceptForSession", "decline"]
     : Array.isArray(p.availableDecisions)
       ? p.availableDecisions.filter((d): d is string => typeof d === "string")
       : undefined;
@@ -3665,58 +3717,75 @@ function projectApprovalDockEntry(entry: ReceiptApprovalEntry, arrivalIndex: num
       };
     })
     .filter((item): item is NonNullable<typeof item> => item !== null);
+
+  // OPT-020：仅 command 类别展示命令代码块，优先采用后端剥壳后的 approvalCommand。
   const command =
-    readNonEmptyString(p.command) ??
-    (Array.isArray(p.command) ? p.command.filter((part): part is string => typeof part === "string" && part.length > 0).join(" ") || undefined : undefined);
-  const parameters: Array<{ readonly name: string; readonly displayName?: string; readonly value: unknown }> = [];
-  if (Array.isArray(rawMcpToolApproval?.parameterEntries)) {
-    for (const paramEntry of rawMcpToolApproval.parameterEntries as Array<Record<string, unknown>>) {
-      const name = readNonEmptyString(paramEntry?.name);
-      if (!name) continue;
-      parameters.push({
-        name,
-        displayName: readNonEmptyString(paramEntry?.displayName) ?? name,
-        value: paramEntry?.value,
-      });
-    }
+    kind === "command"
+      ? (readNonEmptyString(p.approvalCommand) ??
+        readNonEmptyString(p.command) ??
+        (Array.isArray(p.command) ? p.command.filter((part): part is string => typeof part === "string" && part.length > 0).join(" ") || undefined : undefined))
+      : undefined;
+
+  // OPT-020：文件修改类仅展示结构化文件列表（无授权目录灰框、无工具参数 JSON）。
+  const rawFiles = Array.isArray(p.approvalFiles)
+    ? (p.approvalFiles as Array<Record<string, unknown>>)
+    : Array.isArray(p.changes)
+      ? (p.changes as Array<Record<string, unknown>>)
+      : [];
+  const files: Array<{ readonly path: string; readonly added?: number; readonly deleted?: number }> = [];
+  const seenFilePaths = new Set<string>();
+  for (const item of rawFiles) {
+    const filePath = readNonEmptyString(item?.path) ?? readNonEmptyString(item?.filePath);
+    if (!filePath || seenFilePaths.has(filePath)) continue;
+    seenFilePaths.add(filePath);
+    files.push({
+      path: filePath,
+      ...(typeof item?.added === "number" && Number.isFinite(item.added) ? { added: item.added } : {}),
+      ...(typeof item?.deleted === "number" && Number.isFinite(item.deleted) ? { deleted: item.deleted } : {}),
+    });
   }
-  if (p.permissions && typeof p.permissions === "object") {
-    parameters.push({ name: "permissions", displayName: "请求权限", value: p.permissions });
+  if (files.length === 0 && kind === "file") {
+    const singlePath = readNonEmptyString(p.path);
+    if (singlePath) files.push({ path: singlePath });
   }
-  if (Array.isArray(p.changes) && p.changes.length > 0) {
-    parameters.push({ name: "changes", displayName: "涉及变更", value: p.changes });
-  }
-  if (readNonEmptyString(p.grantRoot)) {
-    parameters.push({ name: "grantRoot", displayName: "授权根目录", value: p.grantRoot });
-  }
-  if (p.input && typeof p.input === "object" && Object.keys(p.input as Record<string, unknown>).length > 0) {
-    parameters.push({ name: "input", displayName: "工具输入", value: p.input });
-  }
+
   const rawUnknownDesc = p.command ?? p.reason ?? p.message ?? entry.method;
+  const explicitDesc = readNonEmptyString(p.approvalDescription);
+  const fallbackNetworkDesc = netCtx && readNonEmptyString(netCtx.host) ? "该域名不在当前网络允许列表中" : undefined;
   const description =
     kind === "unknown"
       ? typeof rawUnknownDesc === "string"
         ? rawUnknownDesc
         : JSON.stringify(rawUnknownDesc, null, 2)
-      : (readNonEmptyString(p.description) ?? (isPermissionMethod && p.permissions ? JSON.stringify(p.permissions, null, 2) : undefined));
+      : (explicitDesc ??
+        fallbackNetworkDesc ??
+        readNonEmptyString(p.description) ??
+        readNonEmptyString(rawMcpToolApproval?.subtitle) ??
+        (kind === "command" ? readNonEmptyString(p.reason) : undefined));
+
+  const riskLevel: "normal" | "high" | undefined =
+    p.riskLevel === "high" || rawMcpToolApproval?.elevatedRisk === true || p.defaultToNo === true ? "high" : undefined;
+  const defaultToNo = p.defaultToNo === true ? true : undefined;
+
   return {
     id: entry.id,
     kind,
     method: entry.method,
     status: entry.status,
-    allowAlways: isPermissionMethod ? false : p.allowAlways !== false,
+    allowAlways: p.allowAlways !== false,
     title,
-    reason: readNonEmptyString(p.reason) ?? readNonEmptyString(rawMcpToolApproval?.subtitle),
+    reason: explicitDesc ? undefined : readNonEmptyString(p.reason),
     description,
     command,
-    cwd: readNonEmptyString(p.cwd),
-    ...(rawMcpToolApproval?.elevatedRisk === true ? { riskLevel: "high" as const } : {}),
+    ...(files.length > 0 ? { files } : {}),
+    ...(riskLevel ? { riskLevel } : {}),
+    ...(defaultToNo ? { defaultToNo } : {}),
     planMarkdown: nativeDialog?.kind === "plan" ? nativeDialog.description : (readNonEmptyString(p.planMarkdown) ?? readNonEmptyString(p.plan)),
     ...(nativeDialog ? { nativeDialog } : {}),
     ...(mcpToolApproval ? { mcpToolApproval } : {}),
     availableDecisions,
     ...(nativeOptions.length > 0 ? { nativeOptions } : {}),
-    ...(parameters.length > 0 ? { parameters } : {}),
+    ...(approvalOptions.length > 0 ? { approvalOptions } : {}),
     arrivalIndex,
   };
 }

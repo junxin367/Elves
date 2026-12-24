@@ -4716,7 +4716,7 @@ test("[LP-0459] 阻塞问答漏答跳题、权限请求仅本轮授予与 MCP �
   assert.equal(projectedQ.questions[0].allowSkip, true);
   assert.equal(approvalModel.findFirstUnansweredRequiredIndex(projectedQ.questions[0].questions, { "step-2": ["cn"] }, {}), 0);
 
-  // 2) Codex 权限请求 item/permissions/requestApproval：仅允许「仅本轮授予」与「拒绝」，不得提供本会话允许或提交 scope: "session"
+  // 2) OPT-020：Codex 权限请求 item/permissions/requestApproval 开放本轮与本会话授予；MCP 工具审批不展示工具参数区并统一接入双轨拆分底栏
   const permRaw = {
     id: "perm-1",
     method: "item/permissions/requestApproval",
@@ -4767,9 +4767,8 @@ test("[LP-0459] 阻塞问答漏答跳题、权限请求仅本轮授予与 MCP �
   };
   const projected = viewProjectors.projectDockEntries([permRaw, mcpUnsupportedRaw, mcpSupportedRaw], []);
   const permItem = projected.approvals[0];
-  assert.deepEqual(permItem.availableDecisions, ["accept", "decline"], "权限请求不得开放 acceptForSession");
-  assert.equal(permItem.allowAlways, false, "权限请求不得开放 allowAlways");
-  assert.match(permItem.description ?? "", /"example\.com"/);
+  assert.deepEqual(permItem.availableDecisions, ["accept", "acceptForSession", "decline"], "OPT-020：权限请求开放本会话授予");
+  assert.equal(permItem.allowAlways, true);
 
   const mcpUnsupItem = projected.approvals[1];
   assert.equal(mcpUnsupItem.mcpToolApproval?.unsupported, true);
@@ -4779,12 +4778,9 @@ test("[LP-0459] 阻塞问答漏答跳题、权限请求仅本轮授予与 MCP �
   assert.deepEqual(mcpSupItem.mcpToolApproval?.persist, ["session", "always"]);
   assert.equal(mcpSupItem.title, "允许写入仓库标签？");
   assert.equal(mcpSupItem.riskLevel, "high");
-  assert.equal(
-    mcpSupItem.parameters?.some(p => p.displayName === "仓库" && p.value === "Elves"),
-    true,
-  );
+  assert.equal(mcpSupItem.parameters, undefined, "OPT-020：审批卡不再展示工具参数折叠区");
 
-  // 3) approvalController：权限请求固定 scope: "turn"；MCP 工具审批区分 persist: "session" 与 "always"
+  // 3) approvalController：权限请求支持 turn / session；MCP 工具审批区分 persist: "session" 与 "always"
   const calls = [];
   const approval = createApprovalController({
     sessionStore: useSessionStore,
@@ -4802,7 +4798,7 @@ test("[LP-0459] 阻塞问答漏答跳题、权限请求仅本轮授予与 MCP �
   await approval.submitApproval("main", "t-lp0459", permRaw, { decision: "allow_always" });
   assert.deepEqual(calls[0].body.response, { grant: true, scope: "turn" });
   assert.deepEqual(calls[1].body.response, { grant: false, scope: "turn" });
-  assert.deepEqual(calls[2].body.response, { grant: false, scope: "turn" }, "权限请求绝不能提交 scope: session");
+  assert.deepEqual(calls[2].body.response, { grant: true, scope: "session" }, "OPT-020：权限请求本会话授予提交 scope: session");
 
   await approval.submitApproval("main", "t-lp0459", mcpSupportedRaw, { decision: "allow_always", optionId: "session" });
   await approval.submitApproval("main", "t-lp0459", mcpSupportedRaw, { decision: "allow_always", optionId: "always" });
@@ -4813,26 +4809,10 @@ test("[LP-0459] 阻塞问答漏答跳题、权限请求仅本轮授予与 MCP �
   assert.deepEqual(calls[5].body.response, { action: "decline", content: null, _meta: null });
   assert.deepEqual(calls[6].body.response, { action: "accept", content: {}, _meta: null });
 
-  // 4) ApprovalActionParts.tsx：MCP 工具审批按钮必须分别传 { optionId: "session" } 与 { optionId: "always" }，unsupported 不渲染按钮
+  // 4) ApprovalActionParts.tsx + approvalDecisionPlan.ts：unsupported MCP 不渲染按钮；supported MCP 与权限请求统一交由双轨拆分计划
   const rt = await loadWorkspaceSsrRuntime();
   const actionPartsMod = await rt.server.ssrLoadModule("/src/workspace/conversation/ApprovalActionParts.tsx");
-  const collectButtons = node => {
-    const found = [];
-    const visit = cur => {
-      if (!cur || typeof cur !== "object") return;
-      if (Array.isArray(cur)) {
-        cur.forEach(visit);
-        return;
-      }
-      if (typeof cur.props?.onClick === "function") {
-        const text = Array.isArray(cur.props.children) ? cur.props.children.join("") : String(cur.props.children ?? "");
-        found.push({ label: text, ariaLabel: cur.props["aria-label"], onClick: cur.props.onClick });
-      }
-      if (cur.props?.children !== undefined) visit(cur.props.children);
-    };
-    visit(node);
-    return found;
-  };
+  const decisionPlanMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/approvalDecisionPlan.ts");
   const baseFooterParams = {
     locked: false,
     readOnly: false,
@@ -4844,54 +4824,36 @@ test("[LP-0459] 阻塞问答漏答跳题、权限请求仅本轮授予与 MCP �
 
   const unsupTree = actionPartsMod.renderSpecialApprovalFooter({ ...baseFooterParams, approval: mcpUnsupItem });
   assert.match(rt.renderToStaticMarkup(unsupTree), /此工具授权需要在对应原生客户端核对并处理。/);
-  assert.equal(collectButtons(unsupTree).length, 0, "unsupported MCP 工具审批不得展示任何操作按钮");
 
-  const decisions = [];
-  const supTree = actionPartsMod.renderSpecialApprovalFooter({
-    ...baseFooterParams,
-    approval: mcpSupItem,
-    onDecision: (id, decision, extra) => decisions.push({ id, decision, extra }),
-  });
-  const supButtons = collectButtons(supTree);
-  assert.deepEqual(
-    supButtons.map(b => [b.label, b.ariaLabel]),
-    [
-      ["本会话允许", "按本次请求指定范围本会话允许"],
-      ["始终允许", "按本次请求指定范围始终允许"],
-      ["拒绝", "拒绝此工具操作"],
-      ["允许一次", "仅允许本次工具操作"],
-    ],
+  assert.equal(
+    actionPartsMod.renderSpecialApprovalFooter({ ...baseFooterParams, approval: mcpSupItem }),
+    undefined,
+    "OPT-020：支持的 MCP 工具审批交由统一双轨底栏处理",
   );
-  for (const btn of supButtons) btn.onClick();
-  assert.deepEqual(decisions, [
-    { id: "mcp-supported", decision: "allow_always", extra: { optionId: "session" } },
-    { id: "mcp-supported", decision: "allow_always", extra: { optionId: "always" } },
-    { id: "mcp-supported", decision: "deny", extra: undefined },
-    { id: "mcp-supported", decision: "allow_once", extra: undefined },
-  ]);
-  // 端到端串联 UI 点击参数 → approvalController.submitApproval，验证 persist 精确区分 session 与 always
+  const mcpPlan = decisionPlanMod.resolveApprovalDecisionPlan(mcpSupItem);
+  assert.equal(mcpPlan.primaryAllow?.label, "允许一次");
+  assert.equal(mcpPlan.secondaryAllowSession[0]?.optionId, "session");
+  assert.equal(mcpPlan.secondaryAllowPersist[0]?.optionId, "always");
+  assert.equal(mcpPlan.primaryDeny?.label, "拒绝");
+  assert.equal(mcpPlan.secondaryDeny[0]?.decision, "cancel_turn");
+
   const beforeUiCalls = calls.length;
-  await approval.submitApproval("main", "t-lp0459", mcpSupportedRaw, { decision: decisions[0].decision, ...decisions[0].extra });
-  await approval.submitApproval("main", "t-lp0459", mcpSupportedRaw, { decision: decisions[1].decision, ...decisions[1].extra });
+  await approval.submitApproval("main", "t-lp0459", mcpSupportedRaw, {
+    decision: mcpPlan.secondaryAllowSession[0].decision,
+    optionId: mcpPlan.secondaryAllowSession[0].optionId,
+  });
+  await approval.submitApproval("main", "t-lp0459", mcpSupportedRaw, {
+    decision: mcpPlan.secondaryAllowPersist[0].decision,
+    optionId: mcpPlan.secondaryAllowPersist[0].optionId,
+  });
   assert.deepEqual(calls[beforeUiCalls].body.response._meta, { persist: "session" });
   assert.deepEqual(calls[beforeUiCalls + 1].body.response._meta, { persist: "always" });
 
-  const permDecisions = [];
-  const permTree = actionPartsMod.renderSpecialApprovalFooter({
-    ...baseFooterParams,
-    approval: permItem,
-    onDecision: (id, decision, extra) => permDecisions.push({ id, decision, extra }),
-  });
-  const permButtons = collectButtons(permTree);
-  assert.deepEqual(
-    permButtons.map(b => [b.label, b.ariaLabel]),
-    [
-      ["拒绝", "不授予权限"],
-      ["仅本轮授予", "仅本轮授予所列权限"],
-    ],
-  );
-  permButtons[1].onClick();
-  assert.deepEqual(permDecisions, [{ id: "perm-1", decision: "allow_once", extra: undefined }]);
+  assert.equal(actionPartsMod.renderSpecialApprovalFooter({ ...baseFooterParams, approval: permItem }), undefined, "OPT-020：权限请求交由统一双轨底栏处理");
+  const permPlan = decisionPlanMod.resolveApprovalDecisionPlan(permItem);
+  assert.equal(permPlan.primaryAllow?.label, "允许一次");
+  assert.equal(permPlan.secondaryAllowSession[0]?.label, "本会话授予");
+  assert.equal(permPlan.primaryDeny?.label, "拒绝");
 });
 
 test("[LP-0138] 压缩提示行多态展示、展开态同次持久化复用、AGY 摘要用量、锚点定位与 Claude 目标原文折叠（搬自 05-goal-queue-compaction.case.mjs:3945-4386）", async () => {

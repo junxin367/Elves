@@ -343,16 +343,30 @@ function SceneApprovalsQuestions() {
   const approvalItem = useMemo(
     () => ({
       id: "apr-1",
-      kind: "plan" as const,
-      title: "执行构建计划审批",
-      description: "需要审批本次命令与计划文档",
+      kind: "command" as const,
+      title: "允许运行此命令？",
+      description: "需要审批本次构建与回归测试命令",
       command: "npm run workspace:check -- --strict",
-      planMarkdown: "## 变更计划\\n\\n- 校验组件类型\\n- 运行回归测试",
       parameters: [
         { name: "reasoningEffort", value: "xhigh" },
         { name: "cwd", value: "apps/elves-workspace" },
       ],
       allowAlways: true,
+    }),
+    [],
+  );
+
+  const effortDialogItem = useMemo(
+    () => ({
+      id: "apr-effort",
+      kind: "native_dialog" as const,
+      title: "切换思考深度",
+      nativeDialog: {
+        kind: "effort" as const,
+        state: "waiting" as const,
+        target: "xhigh",
+        remoteSupported: true,
+      },
     }),
     [],
   );
@@ -373,7 +387,7 @@ function SceneApprovalsQuestions() {
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
       <ApprovalDock
-        approvals={layerMode === "approval" ? [approvalItem] : []}
+        approvals={layerMode === "approval" ? [approvalItem] : layerMode === "effort-dialog" ? [effortDialogItem] : []}
         questions={layerMode === "multi-question" ? [multiQuestion] : layerMode === "single-question" ? [singleQuestion] : []}
         elicitations={[]}
         mode={dockMode}
@@ -4110,7 +4124,9 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
         const retryBtn = document.querySelector('[data-role="turn-error-retry-button"]');
         retryBtn?.click();
         return {
-          hasEffortZh: approvalText.includes('极高'),
+          hasToolParamsDetails: Boolean(document.querySelector('.approval-tool-details')),
+          hasDenySplit: Boolean(document.querySelector('[data-role="approval-deny-split-button"]')),
+          hasAllowSplit: Boolean(document.querySelector('[data-role="approval-split-button"]')),
           approvalCmdSelect: getComputedStyle(approvalCmd).userSelect,
           actToggleSelect: actToggle ? getComputedStyle(actToggle).userSelect : null,
           actBodySelect: getComputedStyle(actBody).userSelect,
@@ -4120,7 +4136,9 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
           turnErrorSelect: getComputedStyle(turnErrorEl).userSelect,
         };
       })()`);
-      assert.equal(td6.hasEffortZh, true, "UI-004：审批卡片思考深度参数必须映射为中文「极高」");
+      assert.equal(td6.hasToolParamsDetails, false, "OPT-020：普通审批卡不得渲染「查看工具参数」区");
+      assert.equal(td6.hasDenySplit, true, "OPT-020：PC 端存在取消本轮时须渲染左侧「拒绝 ▾」拆分按钮");
+      assert.equal(td6.hasAllowSplit, true, "OPT-020：PC 端存在会话扩展项时须渲染右侧「允许一次 ▾」拆分按钮");
       assert.equal(td6.actToggleSelect, "none", "T-D6：ActivityGroup 折叠标题必须禁选");
       assert.equal(td6.toolToggleSelect, "none", "T-D6：ToolCallDetailCard 折叠标题必须禁选");
       assert.equal(td6.editedToggleSelect, "none", "T-D6：EditedFilesSummaryCard 展开/收起按钮必须禁选");
@@ -4128,6 +4146,12 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
       assert.equal(td6.actBodySelect, "text", "T-D6：ActivityGroup 展开正文必须保持可选");
       assert.equal(td6.toolBodySelect, "text", "T-D6：工具输出正文必须保持可选");
       assert.equal(td6.turnErrorSelect, "text", "T-D6：错误原文必须保持可选");
+
+      // UI-004：思考深度切换确认卡（native_dialog kind=effort）仍须将 xhigh 映射为中文「极高」
+      await cdp.eval(`window.__sceneApprovals.setLayerMode("effort-dialog")`);
+      await waitForPageCondition(cdp, `document.querySelector('[data-role="approval-dock-card"]')?.textContent?.includes('极高')`, {
+        timeoutMs: 2000,
+      });
       await waitForPageCondition(cdp, `window.__sceneApprovals.getRetryCount() === 1`, { timeoutMs: 2000 });
     });
 

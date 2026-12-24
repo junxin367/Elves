@@ -664,6 +664,67 @@ mod timing_tests {
             "离线 markRead 必须成功清除本地叠加层"
         );
     }
+
+    #[test]
+    fn approval_response_honors_whitelist_option_id_and_rejects_unknown() {
+        let mut req = json!({
+            "id": 42,
+            "method": "item/commandExecution/requestApproval",
+            "params": {
+                "threadId": "t-1",
+                "command": "pwsh.exe -Command 'git status'",
+                "commandActions": [{ "command": "git status" }],
+                "availableDecisions": [
+                    "accept",
+                    { "acceptWithExecpolicyAmendment": { "execpolicy_amendment": ["git", "status"] } },
+                    "cancel"
+                ]
+            }
+        });
+        crate::approval_view::enrich_codex_approval_request(&mut req, None);
+
+        // 1) 白名单 optionId 还原原生对象决策载荷，前端无需也不能自行拼接策略对象。
+        let by_option = approval_response(
+            "approve",
+            "item/commandExecution/requestApproval",
+            &json!({ "decision": "acceptForSession", "optionId": "execpolicy_0" }),
+            &req,
+        )
+        .expect("白名单 execpolicy_0 应成功还原");
+        assert_eq!(
+            by_option,
+            json!({
+                "decision": {
+                    "acceptWithExecpolicyAmendment": { "execpolicy_amendment": ["git", "status"] }
+                }
+            })
+        );
+
+        // 2) codex-cli 0.174.0 的 availableDecisions 常省略 "decline"，旧路径回传 "decline" 仍须放行。
+        let fallback_decline = approval_response(
+            "approve",
+            "item/commandExecution/requestApproval",
+            &json!({ "decision": "decline" }),
+            &req,
+        )
+        .expect("availableDecisions 省略 decline 时仍须允许单次拒绝");
+        assert_eq!(fallback_decline, json!({ "decision": "decline" }));
+
+        // 3) 未命中白名单的伪造 optionId 一律拒绝（HTTP 400）。
+        let err = approval_response(
+            "approve",
+            "item/commandExecution/requestApproval",
+            &json!({ "decision": "accept", "optionId": "forged_execpolicy" }),
+            &req,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<crate::ApiError>()
+                .expect("应返回 ApiError")
+                .status_code(),
+            400
+        );
+    }
 }
 
 impl CodexHarness {
@@ -2966,13 +3027,28 @@ fn approval_response(
     payload: &Value,
     request: &Value,
 ) -> anyhow::Result<Value> {
+    // OPT-020 安全白名单：前端仅回传 `optionId`，由后端对照挂起请求内存白名单还原原生响应载荷
+    // （覆盖命令/网络对象决策、文件变更、权限范围与 MCP 工具持久化），前端绝不能自由拼接策略载荷。
+    if let Some(option_id) = payload["optionId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let resolved = crate::approval_view::resolve_private_option_payload(request, option_id)
+            .ok_or_else(|| error(400, "此请求不允许该审批决定"))?;
+        return Ok(resolved.clone());
+    }
     if action == "approve" {
         let decision = required(payload, "decision")?;
-        if !["accept", "acceptForSession", "decline", "cancel"].contains(&decision)
-            || request["params"]["availableDecisions"]
-                .as_array()
-                .is_some_and(|a| !a.contains(&json!(decision)))
-        {
+        // 2026-12-24 实测修正（codex-cli 0.174.0）：commandExecution 的 availableDecisions 可能省略 "decline"，
+        // 但服务端与 Codex App 均接受 "decline" 作为单次拒绝，因此仅对非 decline 决策做 availableDecisions 过滤。
+        let decision_allowed = ["accept", "acceptForSession", "decline", "cancel"]
+            .contains(&decision)
+            && (decision == "decline"
+                || request["params"]["availableDecisions"]
+                    .as_array()
+                    .is_none_or(|a| a.contains(&json!(decision))));
+        if !decision_allowed {
             return Err(error(400, "此请求不允许该审批决定"));
         }
         if ![

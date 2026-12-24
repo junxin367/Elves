@@ -85,6 +85,9 @@ pub(super) struct Projection {
     event_notify: Arc<tokio::sync::Notify>,
     /// 最近一次原生 `project/list` 返回的本地项目根目录纯内存快照（供跨项目文件边界校验零 RPC 读取）。
     pub native_project_roots: Vec<std::path::PathBuf>,
+    /// OPT-020：按 `(threadId, itemId)` 暂存前序 `item/started (type: "fileChange")` 的 `changes` 列表，
+    /// 供后续只带 `itemId` 的 `item/fileChange/requestApproval` 关联补全 `approvalFiles`。
+    pending_file_changes: HashMap<(String, String), Value>,
 }
 
 impl Default for Projection {
@@ -126,6 +129,7 @@ impl Default for Projection {
             related_versions: HashMap::new(),
             event_notify: Arc::new(tokio::sync::Notify::new()),
             native_project_roots: Vec::new(),
+            pending_file_changes: HashMap::new(),
         }
     }
 }
@@ -1235,6 +1239,24 @@ impl Projection {
                     return;
                 }
             }
+            "item/started" if frame["params"]["item"]["type"] == "fileChange" => {
+                if let Some(item_id) = frame["params"]["item"]["id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    && frame["params"]["item"]["changes"].is_array()
+                {
+                    self.pending_file_changes.insert(
+                        (id.clone(), item_id.to_owned()),
+                        frame["params"]["item"]["changes"].clone(),
+                    );
+                }
+            }
+            "item/completed" if frame["params"]["item"]["type"] == "fileChange" => {
+                if let Some(item_id) = frame["params"]["item"]["id"].as_str() {
+                    self.pending_file_changes
+                        .remove(&(id.clone(), item_id.to_owned()));
+                }
+            }
             "item/started" if frame["params"]["item"]["type"] == "contextCompaction" => {
                 if self.ingest_compaction_item(&mut frame, &id, false) == IngestFlow::Stop {
                     return;
@@ -1409,6 +1431,7 @@ impl Projection {
         self.retired_plan_turns.clear();
         self.completed.clear();
         self.hidden_threads.clear();
+        self.pending_file_changes.clear();
         self.subagents = super::subagents::SubagentState::default();
         self.sides.expire();
         self.push(json!({"method":"remote/resync"}));
@@ -1536,7 +1559,13 @@ impl Projection {
             if !self.requests.contains_key(&key) {
                 self.promote_priority(id);
             }
-            self.requests.insert(key.clone(), frame.clone());
+            let mut stored_frame = frame.clone();
+            let cached_changes = frame["params"]["itemId"].as_str().and_then(|item_id| {
+                self.pending_file_changes
+                    .get(&(id.to_owned(), item_id.to_owned()))
+            });
+            crate::approval_view::enrich_codex_approval_request(&mut stored_frame, cached_changes);
+            self.requests.insert(key.clone(), stored_frame);
             self.notify(
                 id,
                 if meta.method.contains("Approval") {

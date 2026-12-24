@@ -24,12 +24,29 @@ export const QUESTION_AUTO_ADVANCE_CANCEL_EVENT = "elves:cancel-question-auto-ad
 export type ApprovalDockMode = "card" | "composer-focus" | "manual-collapse";
 export type ApprovalDockEvent = "composer-focus" | "composer-blur-outside" | "escape" | "composer-submitted" | "manual-collapse" | "expand";
 export type ApprovalDockLayer = "none" | "question" | "elicitation" | "approval";
-export type ApprovalDecision = "allow_once" | "allow_always" | "deny" | "cancel_turn";
+export type ApprovalDecision = "allow_once" | "allow_always" | "deny" | "deny_always" | "cancel_turn";
 
 export interface ApprovalToolParameter {
   readonly name: string;
   readonly displayName?: string;
   readonly value: unknown;
+}
+
+export interface ApprovalFileChangeItem {
+  readonly path: string;
+  readonly added?: number;
+  readonly deleted?: number;
+}
+
+/** OPT-020 三实例统一后端审批选项契约（由后端白名单投影下发，前端只回传 optionId）。 */
+export interface ApprovalStructuredOption {
+  readonly optionId: string;
+  readonly track: "allow" | "deny";
+  readonly scope: "once" | "session" | "persist" | "cancel";
+  readonly primary?: boolean;
+  readonly danger?: boolean;
+  readonly label: string;
+  readonly description?: string;
 }
 
 export interface ApprovalNativeOption {
@@ -41,20 +58,24 @@ export interface ApprovalNativeOption {
 
 export interface ApprovalRequestItem {
   readonly id: string;
-  readonly kind: "command" | "file" | "mcp" | "plan" | "permission" | "native_dialog" | "unknown";
+  readonly kind: "command" | "file" | "network" | "mcp" | "plan" | "permission" | "native_dialog" | "unknown";
   readonly method?: string;
   readonly title: string;
   readonly description?: string;
   readonly reason?: string;
   readonly command?: string;
+  readonly files?: readonly ApprovalFileChangeItem[];
   readonly cwd?: string;
   readonly planMarkdown?: string;
   readonly nativeDialog?: ApprovalNativeDialogInfo;
   readonly mcpToolApproval?: ApprovalMcpToolPresentation;
   readonly riskLevel?: "normal" | "high";
+  /** Claude 高危默认拒绝保护（弱化允许按钮主色，轻边框提示拒绝，不做红横幅）。 */
+  readonly defaultToNo?: boolean;
   readonly allowAlways?: boolean;
   readonly availableDecisions?: readonly string[];
   readonly nativeOptions?: readonly ApprovalNativeOption[];
+  readonly approvalOptions?: readonly ApprovalStructuredOption[];
   readonly parameters?: readonly ApprovalToolParameter[];
   readonly status?: "pending" | "submitting" | "confirming";
   /** 请求入队顺序索引（对齐 6072e9be6:approval-deck.js，严禁按类型强行覆写到达顺序） */

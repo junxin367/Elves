@@ -2183,12 +2183,12 @@ test("问答与权限请求协议长期回归：nativeForm 原生表单、Codex 
   const agyCmdApproval = projected.approvals.find(a => a.id === "req-agy-cmd");
   assert.equal(agyCmdApproval?.command, "echo hello");
   const plan = resolveApprovalDecisionPlan(agyCmdApproval);
-  assert.equal(plan.allowOnce, true);
-  assert.equal(plan.allowOnceOptionId, "opt-once");
-  assert.equal(plan.denyOptionId, "opt-deny");
-  assert.equal(plan.allowCancel, false, "availableDecisions 不含 cancel 时须隐藏取消本轮");
-  assert.equal(plan.alwaysItems[0]?.optionId, "opt-always-echo");
-  assert.match(plan.alwaysItems[0]?.label ?? "", /echo \*/);
+  assert.equal(plan.primaryAllow?.decision, "allow_once");
+  assert.equal(plan.primaryAllow?.optionId, "opt-once");
+  assert.equal(plan.primaryDeny?.optionId, "opt-deny");
+  assert.equal(plan.secondaryDeny.length, 0, "availableDecisions 不含 cancel 且无 reject_always 时须隐藏左侧拒绝下拉");
+  assert.equal(plan.secondaryAllowPersist[0]?.optionId, "opt-always-echo");
+  assert.match(plan.secondaryAllowPersist[0]?.label ?? "", /echo \*/);
 
   // 2) buildQuestionAnswerMap 覆盖仅自定义自由输入题目与多选拼接（单元素数组匹配三后端协议）
   const qMap = buildQuestionAnswerMap({ q1: ["选项 A", "选项 B"] }, { q2: "自由输入答案" }, ["q1", "q2"]);
@@ -18835,4 +18835,98 @@ test("2026-12-23 会话内容渲染统一修复：单源 1.6 芯片图标、流�
     protocolPacerMod.dropStreamPacerKey(rKey);
     unbindPacer();
   }
+});
+
+test("OPT-020：双轨拆分菜单、无扩展隐藏箭头、无单次允许自动升格主按钮与三实例统一卡片渲染", async () => {
+  const { resolveApprovalDecisionPlan } = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/approvalDecisionPlan.ts");
+  const { projectDockEntries } = await importWorkspaceModule("apps/elves-workspace/src/workspace/workspaceViewProjectors.ts");
+  const { classifyProtocolRequests, createReceiptStore, createThreadLiveStore, useSessionStore } = await importWorkspaceModule(
+    "apps/elves-workspace/src/stores/index.ts",
+  );
+  const { createApprovalController } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/approvalController.ts");
+
+  // 1) AGY MCP 仅含 allow_once + reject_once + cancel：右侧允许无扩展项（自动隐藏箭头），取消本轮归入左侧拒绝轨道
+  const agyMcpClassified = classifyProtocolRequests(
+    [
+      {
+        id: "req-agy-mcp",
+        method: "item/commandExecution/requestApproval",
+        params: {
+          approvalCategory: "mcp",
+          approvalTitle: "允许调用 magpie-image / generate_image？",
+          approvalOptions: [
+            { optionId: "allow", track: "allow", scope: "once", primary: true, label: "允许一次", description: "仅本次生效" },
+            { optionId: "deny", track: "deny", scope: "once", primary: true, label: "拒绝", description: "仅拒绝本次，继续当前轮次" },
+            { optionId: "__cancel__", track: "deny", scope: "cancel", danger: true, label: "取消本轮", description: "中止当前轮次" },
+          ],
+        },
+      },
+    ],
+    "t-opt020",
+  );
+  const agyMcpItem = projectDockEntries(agyMcpClassified.approvals, []).approvals[0];
+  assert.equal(agyMcpItem.kind, "mcp");
+  assert.equal(agyMcpItem.title, "允许调用 magpie-image / generate_image？");
+  assert.equal(agyMcpItem.command, undefined, "MCP 审批不得把标题塞入命令框");
+  const agyMcpPlan = resolveApprovalDecisionPlan(agyMcpItem);
+  assert.equal(agyMcpPlan.primaryAllow?.label, "允许一次");
+  assert.equal(agyMcpPlan.secondaryAllowSession.length, 0);
+  assert.equal(agyMcpPlan.secondaryAllowPersist.length, 0);
+  assert.equal(agyMcpPlan.primaryDeny?.label, "拒绝");
+  assert.equal(agyMcpPlan.secondaryDeny.map(o => o.label).join(","), "取消本轮");
+
+  // 2) 边界态：无单次允许（仅有本会话允许与始终允许），自动升格最安全正向项为主按钮，不塌陷
+  const noOncePlan = resolveApprovalDecisionPlan({
+    id: "req-no-once",
+    kind: "mcp",
+    title: "允许调用 mcp-server-tapd / get_bug？",
+    approvalOptions: [
+      { optionId: "allow_session", track: "allow", scope: "session", label: "本会话允许" },
+      { optionId: "allow_always", track: "allow", scope: "persist", label: "始终允许 mcp-server-tapd / get_bug" },
+      { optionId: "deny", track: "deny", scope: "once", primary: true, label: "拒绝" },
+      { optionId: "cancel", track: "deny", scope: "cancel", danger: true, label: "取消本轮" },
+    ],
+  });
+  assert.equal(noOncePlan.primaryAllow?.label, "本会话允许");
+  assert.equal(noOncePlan.secondaryAllowPersist[0]?.optionId, "allow_always");
+  assert.equal(noOncePlan.secondaryDeny[0]?.decision, "cancel_turn");
+
+  // 3) AGY reject_always 显式持久拒绝经 approvalController 传 decision="declineAlways" + optionId，绝不与普通 decline 混用
+  const calls = [];
+  const approval = createApprovalController({
+    sessionStore: useSessionStore,
+    threadLiveStore: createThreadLiveStore(),
+    receiptStore: createReceiptStore(),
+    transport: {
+      requestJson: async (reqPath, body) => {
+        calls.push({ path: reqPath, body });
+        return { state: "completed", result: { ok: true, requests: [] } };
+      },
+    },
+  });
+  const agyAlwaysEntry = {
+    id: "req-agy-reject-always",
+    method: "item/commandExecution/requestApproval",
+    kind: "command",
+    threadId: "t-opt020",
+    isElicitation: false,
+    status: "pending",
+    params: {
+      approvalCategory: "command",
+      approvalTitle: "允许运行此命令？",
+      approvalOptions: [
+        { optionId: "allow-once", track: "allow", scope: "once", primary: true, label: "允许一次" },
+        { optionId: "reject-once", track: "deny", scope: "once", primary: true, label: "拒绝" },
+        { optionId: "reject-always", track: "deny", scope: "persist", danger: true, label: "始终拒绝脚本" },
+      ],
+    },
+  };
+  const agyAlwaysPlan = resolveApprovalDecisionPlan(projectDockEntries([agyAlwaysEntry], []).approvals[0]);
+  assert.equal(agyAlwaysPlan.secondaryDeny[0]?.decision, "deny_always");
+  await approval.submitApproval("main", "t-opt020", agyAlwaysEntry, {
+    decision: agyAlwaysPlan.secondaryDeny[0].decision,
+    optionId: agyAlwaysPlan.secondaryDeny[0].optionId,
+  });
+  assert.equal(calls[0].body.decision, "declineAlways");
+  assert.equal(calls[0].body.optionId, "reject-always");
 });

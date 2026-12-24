@@ -1016,8 +1016,10 @@ test("LP-0458：本会话允许二次确认文案、取消本轮与无可用方�
   assert.ok(noDecisionHtml.includes("当前服务暂不支持此请求的审批方式。"), "availableDecisions 为空须提示「当前服务暂不支持此请求的审批方式。」");
 
   const dockSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ApprovalDock.tsx"), "utf8");
-  assert.match(dockSrc, /label:\s*"取消本轮"/, "命令/文件审批取消按钮文案须为「取消本轮」");
-  assert.match(dockSrc, /resolveAcceptForSessionConfirmCopy/, "ApprovalDock 点击本会话允许须走二次确认弹窗");
+  const planSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/approvalDecisionPlan.ts"), "utf8");
+  assert.match(planSrc, /label:\s*"取消本轮"/, "命令/文件审批取消按钮文案须为「取消本轮」");
+  assert.doesNotMatch(dockSrc, /resolveAcceptForSessionConfirmCopy/, "OPT-020：会话级与持久生效项均免二次确认一步提交");
+  assert.match(dockSrc, /data-role="approval-deny-split-button"/, "OPT-020：PC 端须采用双轨语义拆分，将取消本轮与始终拒绝归入左侧「拒绝 ▾」");
 
   // 3) Antigravity optionsOnly 原样旧用例场景：无自由输入框 + 明示边界提示 + 左侧「取消」+ 右侧「提交回答」
   const classifiedQ = classifyProtocolRequests(

@@ -2021,19 +2021,28 @@ pub(super) fn permission_request(thread: &str, id: &str, request: &Value) -> any
         FrameMut::new(&mut req).set_claude_request(request.clone());
         return Ok(req);
     }
+    // OPT-020：按工具类型（终端/文件/网络/MCP）构建统一审批视图与后端 optionId 白名单，
+    // 绝不把非 Bash 工具的原始 input JSON 参数塞进命令框。
+    let view = crate::approval_view::build_claude_tool_approval_view(request);
+    let method = if view.category == "file" {
+        "item/fileChange/requestApproval"
+    } else {
+        "item/commandExecution/requestApproval"
+    };
+    let mut params = json!({
+        "threadId": thread,
+        "reason": request["decision_reason"],
+        "availableDecisions": ["accept", "decline", "cancel"],
+    });
+    if let Some(cmd) = view.command.as_deref() {
+        params["command"] = json!(cmd);
+    }
     let mut req = json!({
         "id": id,
-        "method": "item/commandExecution/requestApproval",
-        "params": {
-            "threadId": thread,
-            "command": request["input"]["command"]
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("{} {}", request["tool_name"], request["input"])),
-            "reason": request["decision_reason"],
-            "availableDecisions": ["accept", "decline", "cancel"]
-        }
+        "method": method,
+        "params": params
     });
+    view.apply_to_request(&mut req);
     FrameMut::new(&mut req).set_claude_request(request.clone());
     Ok(req)
 }

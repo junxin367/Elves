@@ -556,7 +556,7 @@ impl PeerState {
                 )
             }
             _ => {
-                let reason = ["decision_reason", "title", "description"]
+                let reason = ["decision_reason", "title"]
                     .iter()
                     .find_map(|key| {
                         request[*key]
@@ -564,13 +564,41 @@ impl PeerState {
                             .filter(|text| !text.trim().is_empty())
                     })
                     .map_or(Value::Null, |text| json!(text));
-                (
-                    RequestKind::Tool,
-                    json!({"subtype":"can_use_tool","tool_name":tool,"input":input,
-                        "tool_use_id":tool_use_id,"decision_reason":reason,
-                        "display_name":request["display_name"],"blocked_path":request["blocked_path"]}),
-                    BTreeMap::new(),
-                )
+                // OPT-020：完整保留 Claude `can_use_tool` 原生权限建议、描述、默认拒绝与禁止持久放行标记，
+                // 供投影层构建统一选项白名单并在用户选择后原样回传给 Claude CLI。
+                let mut raw = json!({
+                    "subtype": "can_use_tool",
+                    "tool_name": tool,
+                    "input": input,
+                    "tool_use_id": tool_use_id,
+                    "decision_reason": reason,
+                    "display_name": request["display_name"],
+                    "blocked_path": request["blocked_path"],
+                });
+                if let Some(desc) = request["description"]
+                    .as_str()
+                    .filter(|text| !text.trim().is_empty())
+                {
+                    raw["description"] = json!(desc);
+                }
+                if let Some(reason_type) = request["decision_reason_type"]
+                    .as_str()
+                    .filter(|text| !text.trim().is_empty())
+                {
+                    raw["decision_reason_type"] = json!(reason_type);
+                }
+                if request["permission_suggestions"].is_array() {
+                    raw["permission_suggestions"] = request["permission_suggestions"].clone();
+                }
+                if request["defaultToNo"] == true || request["default_to_no"] == true {
+                    raw["defaultToNo"] = json!(true);
+                }
+                if request["suppressAlwaysAllowRule"] == true
+                    || request["suppress_always_allow_rule"] == true
+                {
+                    raw["suppressAlwaysAllowRule"] = json!(true);
+                }
+                (RequestKind::Tool, raw, BTreeMap::new())
             }
         };
         self.requests.insert(
@@ -683,7 +711,15 @@ impl PeerState {
             RequestKind::Question | RequestKind::Tool => {
                 if behavior == "allow" {
                     let input = answer.get("updatedInput").filter(|value| value.is_object());
-                    json!({"behavior":"allow","updatedInput":input.cloned().unwrap_or_else(|| request.input.clone())})
+                    let mut value = json!({"behavior":"allow","updatedInput":input.cloned().unwrap_or_else(|| request.input.clone())});
+                    if matches!(request.kind, RequestKind::Tool)
+                        && let Some(updated_permissions) = answer
+                            .get("updatedPermissions")
+                            .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+                    {
+                        value["updatedPermissions"] = updated_permissions.clone();
+                    }
+                    value
                 } else {
                     json!({"behavior":"deny",
                         "message":answer["message"].as_str().unwrap_or("用户拒绝本次操作"),
@@ -1371,5 +1407,62 @@ mod tests {
             5,
         );
         assert!(state.steer_restricted());
+    }
+
+    #[test]
+    fn tool_approval_preserves_suggestions_and_forwards_updated_permissions() {
+        let mut state = state();
+        let suggestion = json!({
+            "type": "addRules",
+            "destination": "localSettings",
+            "behavior": "allow",
+            "rules": [{ "toolName": "Bash", "ruleContent": "npm test:*" }]
+        });
+        state.observe_cli(
+            &json!({
+                "type": "control_request",
+                "request_id": "req-opt020",
+                "request": {
+                    "subtype": "can_use_tool",
+                    "tool_name": "Bash",
+                    "tool_use_id": "tu-1",
+                    "input": { "command": "npm test" },
+                    "description": "运行项目单元测试",
+                    "decision_reason": "命令需要用户确认",
+                    "decision_reason_type": "rule",
+                    "defaultToNo": true,
+                    "suppressAlwaysAllowRule": true,
+                    "permission_suggestions": [suggestion.clone()]
+                }
+            }),
+            10,
+        );
+
+        let raw_requests = state.requests_value();
+        let stored = &raw_requests["req-opt020"];
+        assert_eq!(stored["description"], "运行项目单元测试");
+        assert_eq!(stored["decision_reason"], "命令需要用户确认");
+        assert_eq!(stored["decision_reason_type"], "rule");
+        assert_eq!(stored["defaultToNo"], true);
+        assert_eq!(stored["suppressAlwaysAllowRule"], true);
+        assert_eq!(
+            stored["permission_suggestions"],
+            json!([suggestion.clone()])
+        );
+
+        // 回传普通工具的 updatedPermissions 时原样透传给 Claude CLI，并补齐 toolUseID 与 updatedInput。
+        let reply = state
+            .answer(
+                "req-opt020",
+                &json!({
+                    "behavior": "allow",
+                    "updatedPermissions": [suggestion.clone()]
+                }),
+            )
+            .expect("带 updatedPermissions 的工具批准应通过校验");
+        assert_eq!(reply["behavior"], "allow");
+        assert_eq!(reply["updatedInput"], json!({ "command": "npm test" }));
+        assert_eq!(reply["updatedPermissions"], json!([suggestion]));
+        assert_eq!(reply["toolUseID"], "tu-1");
     }
 }

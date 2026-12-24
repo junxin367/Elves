@@ -506,6 +506,8 @@ export interface PopoverMenuItem {
   label: string;
   /** 按 v0.1.3 基线还原（UIP-0196 / ui/menu-parts.js:158）：可选覆盖菜单项无障碍名称，默认仅使用 label 不拼接描述文本 */
   ariaLabel?: string;
+  /** 可选原生悬停提示（用于超长命令/规则文本单行截断时查看完整原文） */
+  title?: string;
   description?: string;
   /** 说明位置：默认 "below" 换行居下；“＋”定时发送、压缩与目标显式传 "inline" 同行显示 */
   descriptionPlacement?: MenuDescriptionPlacement;
@@ -1002,6 +1004,7 @@ export function PopoverMenu({
                           role={itemRole}
                           // 按 v0.1.3 基线还原（UIP-0196 / ui/menu-parts.js:158,165）：菜单项无障碍名称默认等于主标签 label，避免将同行/下方说明拼入 menuItemName（桌面与手机共用）。
                           aria-label={item.ariaLabel ?? item.label}
+                          title={item.title}
                           aria-checked={ariaChecked}
                           disabled={item.disabled}
                           data-item-id={item.id}

@@ -2086,7 +2086,8 @@ impl AcpClient {
                         "terminal": false,
                         // 用户要求 AGY 原生问答显示表单；只声明已实现的 form，不声明 URL 授权流程。
                         "elicitation": { "form": {} },
-                        "_meta": { "antigravity": { "tier": true } }
+                        // OPT-020（2026-12-24 agy 1.6.3 实测确认）：显式宣告 autoReview 才会下发 `_meta.antigravity.autoReview` 升级原因。
+                        "_meta": { "antigravity": { "tier": true, "autoReview": true } }
                     },
                     "clientInfo": {
                         "name": "elves",

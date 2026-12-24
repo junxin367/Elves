@@ -236,10 +236,11 @@ interface QueueEditReadResponse extends QueueSnapshotLike {
   readonly result?: { readonly ok?: boolean; readonly message?: string; readonly [key: string]: unknown };
 }
 
-const PROTOCOL_DECISION: Readonly<Record<ApprovalDecision, "accept" | "acceptForSession" | "decline" | "cancel">> = {
+const PROTOCOL_DECISION: Readonly<Record<ApprovalDecision, "accept" | "acceptForSession" | "decline" | "declineAlways" | "cancel">> = {
   allow_once: "accept",
   allow_always: "acceptForSession",
   deny: "decline",
+  deny_always: "declineAlways",
   cancel_turn: "cancel",
 };
 
@@ -1090,25 +1091,25 @@ class ApprovalControllerRuntime {
     opts: ApprovalSubmitOptions,
   ): Promise<ApprovalActionOutcome> => {
     const decision = PROTOCOL_DECISION[opts.decision];
-    // Codex 权限请求（item/permissions/requestApproval）须走 /api/action/answer 并提交 { response: { grant, scope } }（codex/commands.rs:3006-3016）；
-    // MCP 工具审批（mcpServer/elicitation/request）同样走 /api/action/answer；命令/文件审批走 /api/action/approve。
+    // OPT-020 安全白名单：若请求携带后端投影的 approvalOptions 且调用方传入了 optionId，
+    // 直接回传 optionId 交由后端按挂起请求白名单还原原生响应（兼容 Codex 权限/MCP/对象决策、Claude updatedPermissions、AGY reject_always）。
+    const hasStructuredOptions = Array.isArray(request.params?.approvalOptions) && request.params.approvalOptions.length > 0;
     const isPermissionRequest = request.method === "item/permissions/requestApproval";
     const isElicitation = request.isElicitation || request.method === "mcpServer/elicitation/request";
     const action: "approve" | "answer" = isPermissionRequest || isElicitation ? "answer" : "approve";
     const elicitAction = decision === "accept" || decision === "acceptForSession" ? "accept" : decision === "cancel" ? "cancel" : "decline";
-    // 按 6072e9be6 恢复（LP-0459）：旧位置 assets/harness/features/approvals.js:693-740；
-    // item/permissions/requestApproval 仅支持 scope: "turn"（「仅本轮授予」/「拒绝」），绝不升级为 session；
-    // mcpServer/elicitation/request 持久化允许按本次请求指定范围区分 persist: "session" 与 "always"。
-    const elicitPersist: "session" | "always" = opts.optionId === "always" ? "always" : "session";
+    const elicitPersist: "session" | "always" = opts.optionId === "always" || opts.optionId === "accept_always" ? "always" : "session";
     const fields: Record<string, unknown> = isPermissionRequest
       ? {
+          ...(hasStructuredOptions && opts.optionId ? { optionId: opts.optionId } : {}),
           response: {
-            grant: decision === "accept",
-            scope: "turn",
+            grant: decision === "accept" || decision === "acceptForSession",
+            scope: decision === "acceptForSession" ? "session" : "turn",
           },
         }
       : isElicitation
         ? {
+            ...(hasStructuredOptions && opts.optionId ? { optionId: opts.optionId } : {}),
             response: {
               action: elicitAction,
               content: elicitAction === "accept" ? {} : null,
