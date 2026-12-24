@@ -370,6 +370,18 @@ impl Release {
     /// 从 GitHub `/releases` 列表 JSON 中过滤草稿、预发布与 `android-*` 独立发行版，
     /// 选取版本号最高的有效桌面端正式发行版；单个无效条目不影响其余合法条目。
     pub fn parse_latest_desktop_from_list(value: &Value) -> anyhow::Result<Option<Self>> {
+        Self::parse_latest_desktop_from_list_for_platform(
+            value,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+        )
+    }
+
+    pub fn parse_latest_desktop_from_list_for_platform(
+        value: &Value,
+        os: &str,
+        arch: &str,
+    ) -> anyhow::Result<Option<Self>> {
         let rows = value.as_array().context("发行版列表格式无效")?;
         let mut best: Option<Self> = None;
         for row in rows {
@@ -382,7 +394,7 @@ impl Release {
             if tag.to_ascii_lowercase().starts_with("android-") {
                 continue;
             }
-            if let Ok(parsed) = Self::parse(row)
+            if let Ok(parsed) = Self::parse_for_platform(row, os, arch)
                 && best
                     .as_ref()
                     .is_none_or(|current| parsed.version > current.version)
@@ -894,13 +906,13 @@ mod tests {
     #[test]
     fn updates_compare_versions_reject_android_tag_and_keep_missing_checksum_explicit() {
         let mut value = release();
-        let parsed = Release::parse(&value).unwrap();
+        let parsed = Release::parse_for_platform(&value, "windows", "x86_64").unwrap();
         assert!(parsed.newer_than("1.0.0").unwrap());
         assert!(!parsed.newer_than("1.3.0").unwrap());
 
         let mut android = release();
         android["tag_name"] = json!("android-v1.2.0");
-        assert!(Release::parse(&android).is_err());
+        assert!(Release::parse_for_platform(&android, "windows", "x86_64").is_err());
 
         // 发行版列表中若 Android 独立版排在最前，应自动跳过并选中最高版本的桌面正式版
         let mut older_desktop = release();
@@ -911,14 +923,15 @@ mod tests {
             "https://github.com/junxin367/Elves/releases/download/v1.1.0/Elves-1.1.0-windows-x64-setup.exe"
         );
         let list = json!([android, older_desktop, release()]);
-        let picked = Release::parse_latest_desktop_from_list(&list)
-            .unwrap()
-            .unwrap();
+        let picked =
+            Release::parse_latest_desktop_from_list_for_platform(&list, "windows", "x86_64")
+                .unwrap()
+                .unwrap();
         assert_eq!(picked.version, Version::parse("1.2.0").unwrap());
 
         value["assets"][0].as_object_mut().unwrap().remove("digest");
         assert!(
-            Release::parse(&value)
+            Release::parse_for_platform(&value, "windows", "x86_64")
                 .unwrap()
                 .installer
                 .unwrap()
@@ -926,7 +939,7 @@ mod tests {
                 .is_none()
         );
         value["assets"][0]["digest"] = json!("sha256:bad");
-        assert!(Release::parse(&value).is_err());
+        assert!(Release::parse_for_platform(&value, "windows", "x86_64").is_err());
     }
 
     #[test]
@@ -939,11 +952,14 @@ mod tests {
         ] {
             let mut value = release();
             value["assets"][0]["browser_download_url"] = json!(url);
-            assert!(Release::parse(&value).is_err(), "{url}");
+            assert!(
+                Release::parse_for_platform(&value, "windows", "x86_64").is_err(),
+                "{url}"
+            );
         }
         let mut value = release();
         value["assets"][0]["size"] = json!(MAX_INSTALLER_BYTES + 1);
-        assert!(Release::parse(&value).is_err());
+        assert!(Release::parse_for_platform(&value, "windows", "x86_64").is_err());
     }
 
     #[test]
@@ -1029,29 +1045,41 @@ mod tests {
 
     #[test]
     fn same_version_hotfix_manifest_compares_build_and_enforces_installer_sha256_binding() {
-        let mut parsed = Release::parse(&release()).unwrap();
+        let mut parsed = Release::parse_for_platform(&release(), "windows", "x86_64").unwrap();
         assert_eq!(parsed.build_number, 1);
         assert!(!parsed.newer_than_build("1.2.0", 1).unwrap());
 
         // 缺少 installerSha256 或摘要不匹配（发布中途窗口）时拒绝提升 build_number > 1
-        assert!(!parsed.apply_manifest(&json!({
-            "version": "v1.2.0",
-            "buildNumber": 2
-        })));
+        assert!(!parsed.apply_manifest_for_platform(
+            &json!({
+                "version": "v1.2.0",
+                "buildNumber": 2
+            }),
+            "windows",
+            "x86_64"
+        ));
         assert_eq!(parsed.build_number, 1);
-        assert!(!parsed.apply_manifest(&json!({
-            "version": "v1.2.0",
-            "buildNumber": 2,
-            "installerSha256": "b".repeat(64)
-        })));
+        assert!(!parsed.apply_manifest_for_platform(
+            &json!({
+                "version": "v1.2.0",
+                "buildNumber": 2,
+                "installerSha256": "b".repeat(64)
+            }),
+            "windows",
+            "x86_64"
+        ));
         assert_eq!(parsed.build_number, 1);
 
         // 版本与 installerSha256 严格一致时启用 build 2，并切换本地缓存文件名防旧包冲突
-        assert!(parsed.apply_manifest(&json!({
-            "version": "v1.2.0",
-            "buildNumber": 2,
-            "installerSha256": "a".repeat(64)
-        })));
+        assert!(parsed.apply_manifest_for_platform(
+            &json!({
+                "version": "v1.2.0",
+                "buildNumber": 2,
+                "installerSha256": "a".repeat(64)
+            }),
+            "windows",
+            "x86_64"
+        ));
         assert_eq!(parsed.build_number, 2);
         assert_eq!(
             parsed.installer.as_ref().unwrap().cache_name,
