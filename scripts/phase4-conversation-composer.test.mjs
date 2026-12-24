@@ -2492,6 +2492,11 @@ test("2026-12-22 回归：编辑区与会话内容全部引用、行内芯片及
       `${sel}[data-quote-overflow="true"] 必须应用 12px → 35% 右侧线性透明度渐隐`,
     );
   }
+  // 标签会隐藏超出部分，行高太小就会切掉 g、p、y 的下半截（/goal 看起来像 /qoal）；常用字体至少需要约 1.33。
+  for (const sel of [".inline-quote", ".message-inline-quote"]) {
+    const lineHeight = Number(appSheet.getDeclarationEntries(sel).find(d => d.prop === "line-height")?.value);
+    assert.ok(lineHeight >= 1.4, `${sel} 行高 ${lineHeight} 会切掉文字下半截`);
+  }
 
   // 3) 组件接入核对：全部涉及组件移除 truncate 且 WorkspaceApp / Portal 预览浮层头部均挂载 observer
   const chipsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/ComposerChipsBar.tsx"), "utf8");

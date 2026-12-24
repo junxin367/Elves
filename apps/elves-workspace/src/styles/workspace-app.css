@@ -897,7 +897,8 @@
   color: var(--text);
   font-size: var(--control-font-size-sm, 12px);
   font-weight: 500;
-  line-height: 1;
+  /* 芯片高度已固定为 22px，行高不能再压到 1：文字标签会隐藏超出部分，g、p、y 的下半截会被切掉。 */
+  line-height: 1.5;
   vertical-align: -0.2em;
   white-space: nowrap;
   transition: border-color 120ms ease, background-color 120ms ease;
