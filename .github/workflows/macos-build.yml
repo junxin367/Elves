@@ -27,6 +27,41 @@ on:
         required: false
         default: false
         type: boolean
+  workflow_call:
+    inputs:
+      target:
+        description: "macOS Rust target triple"
+        required: false
+        default: "aarch64-apple-darwin"
+        type: string
+      runner:
+        description: "GitHub Actions macOS runner"
+        required: false
+        default: "macos-latest"
+        type: string
+      ref:
+        description: "Git ref/commit to checkout and build"
+        required: false
+        default: ""
+        type: string
+      skip_tests:
+        description: "Skip macOS Rust unit tests job"
+        required: false
+        default: false
+        type: boolean
+    secrets:
+      APPLE_SIGNING_IDENTITY:
+        required: false
+      APPLE_CERTIFICATE:
+        required: false
+      APPLE_CERTIFICATE_PASSWORD:
+        required: false
+      APPLE_ID:
+        required: false
+      APPLE_PASSWORD:
+        required: false
+      APPLE_TEAM_ID:
+        required: false
   push:
     tags:
       - "macos-*"
@@ -35,7 +70,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: macos-build-${{ github.ref }}
+  group: macos-build-${{ github.ref }}-${{ inputs.target || 'aarch64-apple-darwin' }}
   cancel-in-progress: true
 
 jobs:
@@ -54,6 +89,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
         with:
+          ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
 
       - name: Setup Node
@@ -124,6 +160,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
         with:
+          ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
 
       - name: Setup Node

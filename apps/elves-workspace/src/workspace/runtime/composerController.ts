@@ -469,6 +469,9 @@ export interface ComposerControllerOptions extends ComposerCatalogControllerOpti
 }
 
 type SendResultPayload = QueueSnapshotFields & {
+  readonly ok?: boolean;
+  readonly outcomeUnknown?: boolean;
+  readonly clientUserMessageId?: string;
   readonly threadId?: string;
   readonly conversationId?: string;
   readonly turnId?: string;
@@ -1202,7 +1205,7 @@ export function buildConfirmedUserContent(draft: unknown, fallbackText?: string)
 }
 
 function resolveDraftImagePreviewUrl(image: Readonly<Record<string, unknown>>): string {
-  if (image.staged) return stagedImageUrl(image);
+  if (image.staged) return stagedImageUrl(image) ?? "";
   if (typeof image.dataUrl === "string" && image.dataUrl) return image.dataUrl;
   if (typeof image.previewUrl === "string" && image.previewUrl) return image.previewUrl;
   if (typeof image.url === "string" && image.url) return image.url;

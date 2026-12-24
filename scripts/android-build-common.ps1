@@ -56,7 +56,13 @@ function Get-AndroidBuildInputs {
                     throw "Android 构建输入不允许符号链接或目录联接：$($entry.FullName)"
                 }
                 if ($entry.PSIsContainer) {
-                    if ($entry.Name -notin $excludedDirectories) { $pending.Push($entry.FullName) }
+                    $relativeDirectoryPath = [System.IO.Path]::GetRelativePath($root, $entry.FullName).Replace("\", "/")
+                    # assets/harness/app 与 assets/harness/management 为 Git 忽略的前端构建产物目录（源码 apps/elves-workspace 与 packages/elves-ui 已单独纳入哈希）；
+                    # 排除二者避免 CI 构建 job（执行 workspace:build 后）与发布 job（干净检出 tag）计算出的输入哈希不一致。
+                    if ($entry.Name -notin $excludedDirectories -and
+                        $relativeDirectoryPath -notin @("assets/harness/app", "assets/harness/management")) {
+                        $pending.Push($entry.FullName)
+                    }
                 } elseif ($entry.Name -ne "local.properties" -and $entry.Name -notmatch '\.(?:jks|keystore|log)$') {
                     $files.Add($entry.FullName)
                 }

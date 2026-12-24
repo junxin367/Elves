@@ -4,6 +4,7 @@ import { isThreadSliceActive, sideReceiptOwnerKey, workspaceStores } from "../..
 import { selectThreadTokenUsageVersion } from "../../stores/threadLiveStore";
 import type { ContextWindowUsageInput } from "../conversation/composerFooterHelpers";
 import type { ConversationDockStageOptionalExtras } from "../conversation/ConversationDockStage";
+import { applyScheduledPromptSpacing } from "../conversation/prosemirrorPromptBridge";
 import { useSyncAcceptedQueueMessages } from "../conversation/useSyncAcceptedQueueMessages";
 import {
   type ApprovalDockMode,

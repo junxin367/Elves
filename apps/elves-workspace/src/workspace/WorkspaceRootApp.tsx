@@ -71,6 +71,7 @@ import { consumeRestoredReadingPositionThread, rememberReadingPosition } from ".
 import { hasUnsentDraftPayload, readStoredThreadHasUnsentDraft } from "../protocol/sidebar/list";
 import { resolveConfirmDialogTone, syncNoticeOwner } from "../protocol/ui/host-hooks";
 import { MAIN_RECEIPT_OWNER_KEY, type SidebarStoreHook, isThreadSliceActive, workspaceStores } from "../stores";
+import type { ThreadTurnRecord } from "../stores/threadLiveStore";
 import { buildReceiptTargetKey, isReceiptSending } from "../stores/receiptStore";
 import type { ApprovalDecisionExtra } from "./conversation/ApprovalDock";
 import { ComposerFileMentionStateContext, type FileMentionMenuPhase } from "./conversation/ComposerAutocompleteMenu";
