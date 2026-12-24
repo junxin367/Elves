@@ -17,11 +17,16 @@ on:
       runner:
         description: "GitHub Actions macOS runner（arm64 排队拥堵时可选 macos-15-intel 交叉构建）"
         required: false
-        default: "macos-latest"
+        default: "macos-15-intel"
         type: choice
         options:
-          - macos-latest
           - macos-15-intel
+          - macos-latest
+      ref:
+        description: "可选 Git ref/commit（缺省构建当前分支/标签 HEAD）"
+        required: false
+        default: ""
+        type: string
       skip_tests:
         description: "跳过 Rust 单测 job（仅在同提交已通过单测、需快速补打 .app 包时勾选）"
         required: false
@@ -37,7 +42,7 @@ on:
       runner:
         description: "GitHub Actions macOS runner"
         required: false
-        default: "macos-latest"
+        default: "macos-15-intel"
         type: string
       ref:
         description: "Git ref/commit to checkout and build"
