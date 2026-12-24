@@ -950,10 +950,10 @@ async fn steer_queued_timing_counts_selected_claude_message() {
 async fn remote_queue_holds_multiple_messages_and_steers_only_selected_message() {
     let (directory, _auth_directory, service, c, auth, calls, _) = fixture().await;
     for id in ["B", "C", "D"] {
-        let result = service
-            .command("send", &payload(&c, id), &auth)
-            .await
-            .unwrap();
+        let mut input = payload(&c, id);
+        // 引用要单独成段发送，排队期间不能丢掉提问的起始位置。
+        input["_quotePromptStart"] = json!(3);
+        let result = service.command("send", &input, &auth).await.unwrap();
         assert_eq!(result["deliveryState"], "queued");
     }
     assert!(
@@ -981,6 +981,7 @@ async fn remote_queue_holds_multiple_messages_and_steers_only_selected_message()
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0]["subtype"], "shared_send");
     assert_eq!(sent[0]["client_id"], "C");
+    assert_eq!(sent[0]["prompt_start"], 3);
     assert_eq!(sent[0]["steer"], true);
     assert_eq!(sent[0]["idle_only"], false);
     let current = service.conversation(&c.id).await.unwrap();

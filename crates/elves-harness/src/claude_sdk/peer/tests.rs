@@ -676,6 +676,40 @@ async fn steer_messages_ask_the_cli_for_next_priority() {
     assert_eq!(user["priority"], "next");
 }
 
+/// CLI 只解析最后一段文字：引用必须单独成段，提问和图片路径留在最后一段；用换行拼起来要和登记的原文一字不差。
+#[tokio::test(start_paused = true)]
+async fn quotes_reach_the_cli_in_their_own_block_before_the_prompt() {
+    let quotes = "> [AI] 看 @docs/a.md";
+    let question = "\n什么意思\n@/uploads/0.png";
+    let text = format!("{quotes}\n{question}");
+    let mut upper = Upper::start_initialized_idle(Arc::new(finishing_cli)).await;
+    for (mut request, start, expected) in [
+        (
+            send_request("quote-1", &text),
+            json!(quotes.len() + 2),
+            json!([{"type":"text","text":quotes},{"type":"text","text":question}]),
+        ),
+        (
+            edit_request(&text),
+            json!(quotes.len() + 2),
+            json!([{"type":"text","text":quotes},{"type":"text","text":question}]),
+        ),
+        // 位置对不上时宁可不分段，也不能切坏正文。
+        (
+            send_request("quote-2", &text),
+            json!(quotes.len() - 1),
+            json!([{"type":"text","text":text}]),
+        ),
+    ] {
+        request["prompt_start"] = start;
+        let response = upper.call(request).await;
+        assert_eq!(response["subtype"], "success", "{response}");
+        let cli = upper.cli_log();
+        let sent = cli.iter().rfind(|frame| frame["type"] == "user").unwrap();
+        assert_eq!(sent["message"]["content"], expected);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn missing_receipt_is_reported_as_unknown_and_never_resent() {
     // 假 CLI 收到消息后不回 queued：对端只能报告“结果待核对”，不能自动重发。

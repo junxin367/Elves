@@ -3,7 +3,7 @@
 //! 用户定稿要求（2026-12-08）：
 //! 1. 保持「引用在前、提问在后」零私有 XML 标签纯净自然 Markdown，对齐主流 App 与长上下文近因效应；
 //! 2. 允许仅引用无提问直接发送（方案 B）；上限 5 条引用 / 单条 4,000 字 / 总引用 12,000 字，受全站 128 KiB UTF-8 兜底；
-//! 3. 旁路索引复用 `harness.db` 既有表（`Domain::QuoteReferences`），只存 `< 1 KB` 轻量元数据与 0-based 行号区间，不重复存全文（发给 AGY 且改写过命令的除外）；
+//! 3. 旁路索引复用 `harness.db` 既有表（`Domain::QuoteReferences`），只存 `< 1 KB` 轻量元数据与 0-based 行号区间，不重复存全文（发送时套过反引号的除外，见 `QuoteGuard`）；
 //! 4. 出口投影热路径（实时事件与持锁回执）只查内存 LRU 缓存、绝不同步查 SQLite；仅写入公开新字段 `quotedReferences` / `quotePromptText`，绝不覆写旧前端消费的 `displayText`；
 //! 5. 仅当前工作区内相对路径允许带路径引用与原位整文件引用；项目外路径一概拒绝，防止远程设备路径泄漏。
 
@@ -17,6 +17,7 @@ use std::{
 };
 
 use crate::antigravity::CommandNames;
+use crate::claude::QuotedMentions;
 use crate::item_ref::{PayloadMapMut, PayloadMapRef, PayloadMut};
 use crate::{ApiError, storage};
 
@@ -124,7 +125,7 @@ pub(crate) struct QuoteSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) prompt_range: Option<[usize; 2]>,
     pub(crate) preview: String,
-    /// 摘录原文。只有发给 AGY、摘录里的命令被套上反引号时才保存，编辑和复制要用它还原；
+    /// 摘录原文。只有发送时套过反引号（见 `QuoteGuard`）才保存，编辑和复制要用它还原；
     /// 其余情况前端按 `line_range` 从消息里取，不重复存储。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) text: Option<String>,
@@ -146,7 +147,7 @@ pub(crate) struct MessageQuoteEntry {
     pub(crate) client_user_message_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) prompt_line_range: Option<[usize; 2]>,
-    /// 提问原文。只有发给 AGY、行内引用里的命令被套上反引号时才保存；界面显示和 `prompt_range` 都以它为准。
+    /// 提问原文。只有行内引用在发送时套过反引号（见 `QuoteGuard`）才保存；界面显示和 `prompt_range` 都以它为准。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) prompt_text: Option<String>,
     pub(crate) quotes: Vec<QuoteSummary>,
@@ -172,6 +173,44 @@ pub(crate) struct AssembledMessage {
     pub(crate) entry: MessageQuoteEntry,
     /// `(显示名, 工作区相对路径, 是否为目录, 来源项目 ID)`，已按 `(来源项目 ID, 相对路径)` 去重。
     pub(crate) workspace_file_paths: Vec<(String, String, bool, Option<String>)>,
+    /// 顶部引用要单独成段发送时，提问在 `assembled_prompt` 里从第几个字节开始；只有发给 Claude 才会有。
+    pub(crate) prompt_start: Option<usize>,
+}
+
+/// 引用拼进消息后，目标 CLI 会把里面的哪些写法当成用户写的；Codex 没有这个问题。
+pub(crate) enum QuoteGuard {
+    /// AGY 执行消息里任何位置的命令，每处引用都要套反引号。
+    Antigravity(CommandNames),
+    /// Claude 只解析最后一段文字：顶部引用能单独成段就原样发送，分不开的才套反引号。
+    Claude(QuotedMentions),
+}
+
+impl QuoteGuard {
+    fn escape(&self, text: &str) -> Option<String> {
+        match self {
+            Self::Antigravity(names) => names.escape(text),
+            Self::Claude(mentions) => mentions.escape(text),
+        }
+    }
+}
+
+/// 顶部引用能不能和提问分成两段：没有提问时无从分起；`/技能` 要把引用当参数收下，也不能分。
+fn top_quotes_stand_alone(pure_prompt: &str) -> bool {
+    !pure_prompt.is_empty() && leading_slash_command(pure_prompt).is_none()
+}
+
+/// 发给 Claude 时没法单独成段的引用里，带 `@` 的摘录原文。
+pub(crate) fn mentions_sent_with_prompt(
+    raw_prompt: &str,
+    quotes: &[QuotedReferenceInput],
+) -> Vec<String> {
+    let stand_alone = top_quotes_stand_alone(&normalize_for_hash(raw_prompt));
+    quotes
+        .iter()
+        .filter(|quote| !stand_alone || quote.placement.as_deref() == Some("inline"))
+        .filter(|quote| quote.text.contains('@'))
+        .map(|quote| quote.text.clone())
+        .collect()
 }
 
 impl AssembledMessage {
@@ -1413,19 +1452,19 @@ pub(crate) fn assemble_message(
     )
 }
 
-/// 给行内引用里的 AGY 命令套上反引号，没有改动时返回 `None`；提问里用户亲手输入的命令照常执行，不能动。
+/// 给行内引用里会被当真的写法套上反引号，没有改动时返回 `None`；提问里用户亲手输入的照常生效，不能动。
 /// `inline_quotes` 须已按位置排好序，并核对过与正文一致。
 fn escape_inline_quotes(
     pure_prompt: &str,
     inline_quotes: &[QuotedReferenceInput],
-    commands: &CommandNames,
+    guard: &QuoteGuard,
 ) -> Option<String> {
     let chars: Vec<char> = pure_prompt.chars().collect();
     let mut out = String::new();
     let mut copied = 0;
     for [start, end] in inline_quotes.iter().filter_map(|quote| quote.prompt_range) {
         let token: String = chars[start..end].iter().collect();
-        if let Some(escaped) = commands.escape(&token) {
+        if let Some(escaped) = guard.escape(&token) {
             out.extend(&chars[copied..start]);
             out.push_str(&escaped);
             copied = end;
@@ -1439,13 +1478,13 @@ fn escape_inline_quotes(
 
 /// 与 `assemble_message` 同源；当存在经服务端受信任项目根解析的跨项目真实路径 `cross_project_paths` 时，
 /// 在引用块标题中使用真实绝对路径（对齐 Codex App `fsPath`），同时在 `QuoteSummary` 保留相对路径与 `source_project_id`。
-/// 发给 AGY 时传入 `agy_commands`，引用里的命令会套上反引号，否则 AGY 会直接执行；其他实例传 `None`，引用内容一字不变。
+/// `guard` 见 `QuoteGuard`；传 `None` 时引用内容一字不变。
 pub(crate) fn assemble_message_with_cross_project_paths(
     raw_prompt: &str,
     quotes: Vec<QuotedReferenceInput>,
     client_user_message_id: Option<String>,
     cross_project_paths: Option<&HashMap<(String, String), String>>,
-    agy_commands: Option<&CommandNames>,
+    guard: Option<&QuoteGuard>,
 ) -> Result<AssembledMessage, ApiError> {
     if quotes.is_empty() {
         return Err(ApiError::new(400, "引用列表不能为空"));
@@ -1513,9 +1552,12 @@ pub(crate) fn assemble_message_with_cross_project_paths(
         }
     }
 
-    let escaped_prompt = agy_commands
-        .and_then(|commands| escape_inline_quotes(&pure_prompt, &inline_quotes, commands));
+    let escaped_prompt =
+        guard.and_then(|guard| escape_inline_quotes(&pure_prompt, &inline_quotes, guard));
     let sent_prompt = escaped_prompt.as_deref().unwrap_or(&pure_prompt);
+    let separated = matches!(guard, Some(QuoteGuard::Claude(_)))
+        && !top_quotes.is_empty()
+        && top_quotes_stand_alone(&pure_prompt);
 
     let mut lines: Vec<String> = Vec::new();
     let mut summaries: Vec<QuoteSummary> =
@@ -1545,7 +1587,9 @@ pub(crate) fn assemble_message_with_cross_project_paths(
         });
         let start_line = lines.len();
         let block = format_quote_block(normalized_quote, cross_display_path).join("\n");
-        let escaped_block = agy_commands.and_then(|commands| commands.escape(&block));
+        let escaped_block = guard
+            .filter(|_| !separated)
+            .and_then(|guard| guard.escape(&block));
         let sent_block = escaped_block.as_deref().unwrap_or(&block);
         lines.extend(sent_block.split('\n').map(str::to_owned));
         let end_line = lines.len();
@@ -1633,6 +1677,8 @@ pub(crate) fn assemble_message_with_cross_project_paths(
     all_quotes.extend(inline_quotes);
 
     let assembled = lines.join("\n");
+    // 引用在前、提问在后，提问就是末尾那一截。
+    let prompt_start = separated.then(|| assembled.len() - sent_prompt.len());
     if assembled.len() > MAX_ASSEMBLED_PROMPT_BYTES {
         return Err(ApiError::new(
             400,
@@ -1666,6 +1712,7 @@ pub(crate) fn assemble_message_with_cross_project_paths(
         quotes: all_quotes,
         entry,
         workspace_file_paths,
+        prompt_start,
     })
 }
 
@@ -3689,19 +3736,20 @@ mod tests {
                 inline_quote,
             ]
         };
-        let assemble = |commands: Option<&CommandNames>| {
+        let assemble = |guard: Option<&QuoteGuard>| {
             assemble_message_with_cross_project_paths(
                 prompt,
                 quotes(),
                 Some("cid".into()),
                 None,
-                commands,
+                guard,
             )
             .unwrap()
         };
 
-        let commands = CommandNames::new(std::iter::empty());
-        let sent = assemble(Some(&commands));
+        let guard = QuoteGuard::Antigravity(CommandNames::new(std::iter::empty()));
+        let sent = assemble(Some(&guard));
+        assert_eq!(sent.prompt_start, None, "AGY 不分段");
         assert_eq!(
             sent.assembled_prompt,
             "> [AI] 用 `/goal` 定目标\n> 再用 `/learn` 记下来\n\n\
@@ -3728,7 +3776,7 @@ mod tests {
             Some(prompt)
         );
 
-        // 发给 Codex、Claude 的内容一字不变，也不重复存全文。
+        // 发给 Codex 的内容一字不变，也不重复存全文。
         let plain = assemble(None);
         assert_eq!(
             plain.assembled_prompt,
@@ -3739,6 +3787,82 @@ mod tests {
         );
         assert_eq!(plain.entry.prompt_text, None);
         assert!(plain.entry.quotes.iter().all(|quote| quote.text.is_none()));
+    }
+
+    /// Claude 只解析最后一段文字：顶部引用单独成段、一字不改；和提问分不开的引用才套反引号。界面拿到的都是原文。
+    #[test]
+    fn claude_quotes_are_sent_apart_or_escaped_and_keep_original_for_display() {
+        let dir = tempdir().unwrap();
+        let store = QuoteStore::new(storage::Database::open(dir.path()).unwrap());
+        let quoted = "让 @agent-Explore 去查\n再汇总";
+        let mut inline = sample_message_quote("让 @agent-Explore 去查");
+        inline.placement = Some("inline".into());
+        inline.prompt_range = Some([1, 23]);
+        for (prompt, quote, sent, start) in [
+            (
+                "@agent-Plan 看看",
+                sample_message_quote(quoted),
+                "> [AI] 让 @agent-Explore 去查\n> 再汇总\n\n@agent-Plan 看看",
+                Some("@agent-Plan 看看"),
+            ),
+            (
+                "问「让 @agent-Explore 去查」和 @agent-Plan",
+                inline,
+                "问「让 `@agent-Explore` 去查」和 @agent-Plan",
+                None,
+            ),
+            (
+                "/review @agent-Plan",
+                sample_message_quote(quoted),
+                "/review @agent-Plan\n\n> [AI] 让 `@agent-Explore` 去查\n> 再汇总",
+                None,
+            ),
+            (
+                "",
+                sample_message_quote(quoted),
+                "> [AI] 让 `@agent-Explore` 去查\n> 再汇总",
+                None,
+            ),
+        ] {
+            let quotes = vec![quote.clone()];
+            let texts = mentions_sent_with_prompt(prompt, &quotes);
+            let guard = QuoteGuard::Claude(QuotedMentions::find(&texts, None));
+            let message = assemble_message_with_cross_project_paths(
+                prompt,
+                quotes,
+                Some(prompt.into()),
+                None,
+                Some(&guard),
+            )
+            .unwrap();
+            assert_eq!(message.assembled_prompt, sent);
+            assert_eq!(
+                message
+                    .prompt_start
+                    .map(|start| &message.assembled_prompt[start..]),
+                start
+            );
+            // 分段发送的消息，读回来就是两段文字。
+            let parts = match message.prompt_start {
+                Some(start) => vec![&sent[..start - 2], &sent[start - 1..]],
+                None => vec![sent],
+            };
+            store.register("t", message.entry);
+            let content: Vec<_> = parts
+                .iter()
+                .map(|text| json!({"type":"text","text":text}))
+                .collect();
+            let mut shown = json!({"type":"userMessage","content":content});
+            store.attach_item(Some("t"), &mut shown);
+            assert_eq!(shown["quotePromptText"], prompt);
+            let shown = &shown["quotedReferences"][0];
+            // 没改写过的引用不重复存全文，界面按行号从消息里取。
+            if quote.placement.is_none() && start.is_none() {
+                assert_eq!(shown["text"], quoted);
+            } else {
+                assert!(shown["text"].is_null(), "{shown}");
+            }
+        }
     }
 
     #[test]

@@ -1565,10 +1565,13 @@ impl Inner {
             .reader_control(json!({"subtype":"sdk_prepare","uuid":uuid,"client_id":client_id,"content":content}))
             .await
             .map_err(reader_error)?;
-        let text = prepared["text"].as_str().unwrap_or("").to_owned();
+        let blocks = message_blocks(
+            prepared["text"].as_str().unwrap_or(""),
+            request["prompt_start"].as_u64(),
+        );
         self.state(|state| state.record_sent(&uuid));
         let mut frame = json!({"type":"user","uuid":uuid,"parent_tool_use_id":null,
-            "message":{"role":"user","content":[{"type":"text","text":text}]}});
+            "message":{"role":"user","content":blocks}});
         if request["steer"] == true {
             // “引导”：当前工具调用完成后吸收这条消息；本轮已结束则作为下一轮。
             frame["priority"] = json!("next");
@@ -1853,7 +1856,7 @@ impl Inner {
         }
         self.emit_edit_progress("sending");
         let send = json!({"subtype":"shared_send","client_id":client_id,"content":prepared["content"],
-            "steer":false,"idle_only":false});
+            "prompt_start":request["prompt_start"],"steer":false,"idle_only":false});
         match self.send(&send).await {
             Ok(mut result) => {
                 result["reverted"] = json!(true);
@@ -2136,6 +2139,18 @@ impl Inner {
             json!({"stopped":true})
         })
     }
+}
+
+/// 引用和提问分成两段发给 CLI。CLI 只解析最后一段文字，合在一段时，引用里的 `@文件`、`@agent-名称`、`ultrathink`
+/// 会被当成用户写的。读取端用一个换行拼接各段，拼回来必须和 `text` 一字不差，否则历史里认不出引用，所以中间的空行归到提问那段。
+fn message_blocks(text: &str, prompt_start: Option<u64>) -> Value {
+    let quotes = prompt_start
+        .and_then(|start| text.get(..usize::try_from(start).ok()?))
+        .and_then(|head| head.strip_suffix("\n\n"));
+    let Some(quotes) = quotes else {
+        return json!([{"type":"text","text":text}]);
+    };
+    json!([{"type":"text","text":quotes}, {"type":"text","text":&text[quotes.len() + 1..]}])
 }
 
 /// CLI 接受的权限模式名：网页里的 manual 就是 CLI 的 default。

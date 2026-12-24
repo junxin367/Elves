@@ -980,6 +980,7 @@ mod tests {
         let request_param_keys = [
             "_namingInput",
             "_quoteNamingSource",
+            "_quotePromptStart",
             "_quoteTitleSource",
             "_previousQuoteWorkspacePaths",
             "_workspaceMentions",

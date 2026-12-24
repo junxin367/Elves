@@ -1,5 +1,6 @@
 //! 网页待发送队列与 Claude 已受理内容分开保存；只在实际投递时进入同一个原生会话。
 use super::*;
+use crate::item_ref::PayloadRef;
 use crate::queue_input::publish_queue_changed;
 use std::collections::HashSet;
 
@@ -1412,6 +1413,7 @@ impl Claude {
             }
             let catalog = normalize_models(&process.initialization);
             let (model, effort) = model_selection(&c, &message.payload, &catalog)?;
+            let prompt_start = PayloadRef::new(&message.payload).quote_prompt_start();
             if let Some(edit) = &message.native_edit {
                 let (model, effort) = (model.to_owned(), effort.to_owned());
                 edit_settings = Some((model.clone(), effort.clone()));
@@ -1419,7 +1421,8 @@ impl Claude {
                     .control(
                         json!({"subtype":"shared_edit_message","client_id":message.id,
                     "native_user_id":edit["native_user_id"],"history_head":edit["history_head"],
-                    "prompt":message.payload["prompt"],"model":model,"effort":effort}),
+                    "prompt":message.payload["prompt"],"prompt_start":prompt_start,
+                    "model":model,"effort":effort}),
                         Some(authorization),
                     )
                     .await;
@@ -1458,7 +1461,7 @@ impl Claude {
                 .control(
                     json!({"subtype":"shared_send","client_id":message.id,
                     // 远程队列自行管理普通消息顺序；只有点击“引导”或 OPT-003 直发引导才把 steer=true 交给原生 nextTurn。
-                    "content":content,"steer":steer,
+                    "content":content,"prompt_start":prompt_start,"steer":steer,
                     // OPT-003：区分执行中直发引导（遇压缩/审批静默降级 deferred）与手动队列引导（遇受限态直接拒绝）。
                     "fallback_on_restricted":steer && remove_if_unsent,
                     // 普通直接发送允许由 CLI 保留到审批完成；只有网页队列的自动续发才要求原生空闲。

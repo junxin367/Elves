@@ -3245,10 +3245,12 @@ fn native_project(sidebar: &Value, config: &WslConfig, linux_cwd: &str) -> (Valu
 mod commands;
 mod discovery;
 mod projection;
+mod quoted_mentions;
 mod runtime;
 #[cfg(test)]
 pub(crate) use projection::input_content;
 use projection::*;
+pub(crate) use quoted_mentions::QuotedMentions;
 
 #[cfg(test)]
 mod tests;

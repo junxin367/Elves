@@ -948,6 +948,43 @@ mod tests {
         assert_eq!(model_norm["nativeSettingCommand"]["value"], "sonnet");
     }
 
+    /// 引用单独成段发给 CLI（见 `claude_sdk/peer.rs` 的 `message_blocks`），登记的原文是一整段；
+    /// 两段必须用换行拼回原文，否则送达核对会漏认，图片也还原不出来。
+    #[test]
+    fn quote_and_question_sent_in_two_blocks_still_match_the_sent_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let sid = "55555555-6666-7777-8888-999999999999";
+        let upload = root.join("remote-attachments/web-client/0.png");
+        fs::create_dir_all(upload.parent().unwrap()).unwrap();
+        fs::write(&upload, b"png").unwrap();
+        let proj = root.join("projects").join("E--repo");
+        fs::create_dir_all(&proj).unwrap();
+        let row = json!({
+            "type": "user", "uuid": "native-user", "sessionId": sid, "entrypoint": "sdk-cli",
+            "timestamp": "2026-12-24T02:00:00.000Z",
+            "message": {"role": "user", "content": [
+                {"type": "text", "text": "> [AI] 看 @docs/a.md"},
+                {"type": "text", "text": format!("\n什么意思\n@{}", upload.display())}
+            ]}
+        });
+        fs::write(proj.join(format!("{sid}.jsonl")), format!("{row}\n")).unwrap();
+
+        let mut sess = session::NativeSession::with_root("unused", sid, root.to_path_buf());
+        sess.pending = vec![json!({
+            "clientUserMessageId": "web-client",
+            "_nativeText": format!("> [AI] 看 @docs/a.md\n\n什么意思\n@{}", upload.display()),
+            "_afterOffset": 0
+        })];
+        sess.read_messages();
+        assert!(sess.pending.is_empty());
+        assert_eq!(sess.clients["native-user"], "web-client");
+        assert_eq!(
+            sess.messages[0]["remote_upload_paths"],
+            json!([upload.display().to_string()])
+        );
+    }
+
     #[test]
     fn normalized_skill_with_quote_persists_across_repeated_reads_and_matches_quote_store() {
         let dir = tempfile::tempdir().unwrap();

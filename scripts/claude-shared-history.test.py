@@ -1126,6 +1126,30 @@ class SharedQueueHistoryTests(unittest.TestCase):
         restored.read_messages()
         self.assertEqual(len(restored.messages), 2)
 
+    def test_quote_and_question_sent_in_two_blocks_still_match_the_sent_text(self):
+        # 引用单独成段发给 CLI（见 claude_sdk/peer.rs 的 message_blocks），登记的原文是一整段；
+        # 两段必须用换行拼回原文，否则送达核对会漏认，图片也还原不出来。
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name)
+        upload = root / "remote-attachments" / "web-client" / "0.png"
+        upload.parent.mkdir(parents=True)
+        upload.write_bytes(b"png")
+        blocks = [{"type": "text", "text": "> [AI] 看 @docs/a.md"},
+                  {"type": "text", "text": f"\n什么意思\n@{upload}"}]
+        for row in ({"type": "user", "uuid": "native-user", "message": {"content": blocks}},
+                    self.queued_hosted(prompt=blocks, source_uuid="")):
+            with self.subTest(type=row["type"]):
+                native = SdkReader("unused", "test-session")
+                native.root, native.log_path = root, root / f"{row['type']}.jsonl"
+                native.log_path.write_text(json.dumps(row) + "\n")
+                native.pending = [{"clientUserMessageId": "web-client", "_after": 0, "content": [],
+                                   "_nativeText": f"> [AI] 看 @docs/a.md\n\n什么意思\n@{upload}"}]
+                native.read_messages()
+                self.assertEqual(native.pending, [])
+                self.assertEqual(native.clients, {row["uuid"]: "web-client"})
+                self.assertEqual(native.messages[0]["remote_upload_paths"], [str(upload)])
+
     def test_native_usage_and_cache_iterations_are_not_dropped_by_the_bridge(self):
         usage = {"input_tokens": 100, "cache_read_input_tokens": 1000,
                  "cache_creation_input_tokens": 200, "output_tokens": 50,

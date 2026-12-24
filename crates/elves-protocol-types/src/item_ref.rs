@@ -3,7 +3,7 @@
 //! 定位边界：
 //! - 仅包装 `&'a Value` / `&'a mut Value`（以及极少数直接持有 `&'a Map<String, Value>` / `&'a mut Map<String, Value>` 的场景），
 //!   零额外协议字段、不改变底层 JSON 形状与已发布对外协议；
-//! - 全仓 90 个内部 `_` 键的业务读写一律通过本模块的逐字段强类型方法完成，不再在业务模块散落 `[KEY_*]`、
+//! - 全仓 91 个内部 `_` 键的业务读写一律通过本模块的逐字段强类型方法完成，不再在业务模块散落 `[KEY_*]`、
 //!   `.get(KEY_*)` / `.insert(KEY_*, ...)` 或 `set_field(KEY_*, ...)` 通用键值访问。
 use serde_json::{Map, Value, json};
 
@@ -1331,6 +1331,11 @@ impl<'a> PayloadRef<'a> {
         self.0.get(KEY_QUOTE_NAMING_SOURCE)
     }
 
+    /// 引用要单独成段发送时，提问在 `prompt` 里从第几个字节开始。
+    pub fn quote_prompt_start(self) -> Option<u64> {
+        self.0.get(KEY_QUOTE_PROMPT_START).and_then(Value::as_u64)
+    }
+
     pub fn quote_title_source(self) -> Option<&'a str> {
         self.0.get(KEY_QUOTE_TITLE_SOURCE).and_then(Value::as_str)
     }
@@ -1416,6 +1421,10 @@ impl<'a> PayloadMut<'a> {
         set_obj_field(self.0, KEY_QUOTE_NAMING_SOURCE, source);
     }
 
+    pub fn set_quote_prompt_start(&mut self, start: usize) {
+        set_obj_field(self.0, KEY_QUOTE_PROMPT_START, json!(start));
+    }
+
     pub fn set_quote_title_source(&mut self, source: Value) {
         set_obj_field(self.0, KEY_QUOTE_TITLE_SOURCE, source);
     }
@@ -1449,6 +1458,7 @@ impl<'a> PayloadMut<'a> {
         obj.remove(KEY_PREVIOUS_QUOTE_WORKSPACE_PATHS);
         obj.remove(KEY_QUOTE_TITLE_SOURCE);
         obj.remove(KEY_QUOTE_NAMING_SOURCE);
+        obj.remove(KEY_QUOTE_PROMPT_START);
         obj.remove(KEY_NAMING_INPUT);
         obj.remove(KEY_QUEUE_EDIT_FINGERPRINT);
         obj.remove(KEY_AGY_EXTERNAL_MEDIA_BLOCKS);
@@ -1553,6 +1563,11 @@ impl<'a> PayloadMapMut<'a> {
         if let Some(value) = source.quote_naming_source_value() {
             self.0
                 .insert(KEY_QUOTE_NAMING_SOURCE.to_owned(), value.clone());
+        }
+        self.0.remove(KEY_QUOTE_PROMPT_START);
+        if let Some(start) = source.quote_prompt_start() {
+            self.0
+                .insert(KEY_QUOTE_PROMPT_START.to_owned(), json!(start));
         }
     }
 }
@@ -1979,6 +1994,7 @@ mod tests {
             KEY_PREVIOUS_QUOTE_WORKSPACE_PATHS: [],
             KEY_QUOTE_TITLE_SOURCE: "a",
             KEY_QUOTE_NAMING_SOURCE: "b",
+            KEY_QUOTE_PROMPT_START: 3,
             KEY_NAMING_INPUT: true,
             KEY_QUEUE_EDIT_FINGERPRINT: "fp",
             KEY_AGY_EXTERNAL_MEDIA_BLOCKS: []
@@ -1990,7 +2006,8 @@ mod tests {
             "prompt": "old",
             KEY_WORKSPACE_MENTIONS: [{"path": "a.rs"}],
             KEY_QUOTE_TITLE_SOURCE: "old-title",
-            KEY_QUOTE_NAMING_SOURCE: "old-name"
+            KEY_QUOTE_NAMING_SOURCE: "old-name",
+            KEY_QUOTE_PROMPT_START: 3
         });
         let edit = json!({
             KEY_WORKSPACE_MENTIONS: [{"path": "b.rs"}],
@@ -2007,6 +2024,8 @@ mod tests {
             Some("new-title")
         );
         assert_eq!(PayloadRef::new(&updated).quote_naming_source(), None);
+        // 旧的提问位置不能留给改过的正文，否则会从错误的地方切开。
+        assert_eq!(PayloadRef::new(&updated).quote_prompt_start(), None);
 
         let mention_ok = json!({
             "path": "src/lib.rs",

@@ -1,6 +1,6 @@
 use super::super::*;
 use super::cross_project::rewrite_cross_project_mentions_in_prompt;
-use super::targets_antigravity;
+use super::{targets_antigravity, targets_claude};
 use crate::item_ref::PayloadMut;
 
 /// `call_authorized_inner` 跨越后端调用所携带的后处理上下文，避免主分发函数堆积过多局部变量。
@@ -394,14 +394,7 @@ impl HarnessController {
         validate_queue_insert_anchor_payload(action, payload)?;
         if let Some(mode) = payload.get("permissionMode") {
             let _perm_stage = send_timing::stage("permissionLookupMs");
-            let backend = if payload["backend"] == "claude"
-                || payload["instanceId"]
-                    .as_str()
-                    .is_some_and(|id| id.starts_with("claude:"))
-                || payload["threadId"]
-                    .as_str()
-                    .is_some_and(claude::Claude::owns_id)
-            {
+            let backend = if targets_claude(payload) {
                 "claude"
             } else if targets_antigravity(payload) {
                 "antigravity"

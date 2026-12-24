@@ -1,5 +1,5 @@
 use super::super::*;
-use super::targets_antigravity;
+use super::{targets_antigravity, targets_claude};
 use crate::item_ref::PayloadMut;
 
 struct CrossProjectTargetContext {
@@ -494,76 +494,45 @@ impl HarnessController {
             }
         }
 
-        if !candidates.is_empty() {
-            let identity = if let Some(tid) = payload["threadId"].as_str().filter(|s| !s.is_empty())
-            {
-                Some(json!({"threadId": tid}))
-            } else if let Some(pid) = target_project_id {
-                Some(json!({"projectId": pid}))
-            } else {
-                None
-            };
-            if let Some(identity) = identity
-                && let Ok(ctx_res) = self
-                    .call_backend("workspaceContext", identity, authorization)
+        if !candidates.is_empty()
+            && let Some(cwd) = self
+                .target_cwd(payload, target_project_id, authorization)
+                .await
+        {
+            let meta_by_rel: HashMap<String, (String, bool)> = candidates
+                .iter()
+                .map(|(name, rel, _, from_quote)| (rel.clone(), (name.clone(), *from_quote)))
+                .collect();
+            let batch_items: Vec<(String, Option<bool>)> = candidates
+                .into_iter()
+                .map(|(_, rel, expected_is_dir, _)| (rel, expected_is_dir))
+                .collect();
+            if let Ok(resolved_targets) =
+                workspace::resolve_strict_workspace_targets_batch(cwd, batch_items, authorization)
                     .await
-                && let Ok(ctx) = native_result(ctx_res)
-                && ctx["hostId"] == "local"
-                && let Some(cwd_str) = ctx["cwd"].as_str().filter(|s| !s.is_empty())
             {
-                let cwd = if cfg!(windows)
-                    && let Some(distro) = ctx["wslDistribution"].as_str().filter(|s| !s.is_empty())
-                    && matches!(ctx["backend"].as_str(), Some("claude" | "antigravity"))
-                {
-                    let linux = ctx["linuxCwd"].as_str().unwrap_or(cwd_str);
-                    preferences::wsl_path(distro, linux).unwrap_or_else(|_| PathBuf::from(cwd_str))
-                } else {
-                    PathBuf::from(cwd_str)
-                };
-                if cwd.is_absolute() {
-                    let meta_by_rel: HashMap<String, (String, bool)> = candidates
-                        .iter()
-                        .map(|(name, rel, _, from_quote)| {
-                            (rel.clone(), (name.clone(), *from_quote))
-                        })
-                        .collect();
-                    let batch_items: Vec<(String, Option<bool>)> = candidates
-                        .into_iter()
-                        .map(|(_, rel, expected_is_dir, _)| (rel, expected_is_dir))
-                        .collect();
-                    if let Ok(resolved_targets) = workspace::resolve_strict_workspace_targets_batch(
-                        cwd,
-                        batch_items,
-                        authorization,
-                    )
-                    .await
-                    {
-                        for (rel_path, full_path) in resolved_targets {
-                            let Some((name, from_quote)) = meta_by_rel.get(&rel_path) else {
-                                continue;
-                            };
-                            let full_str = full_path.to_string_lossy().into_owned();
-                            if *from_quote {
-                                resolved_scoped.insert((None, rel_path.clone()), full_str.clone());
-                                if let Some(pid) = target_project_id {
-                                    resolved_scoped.insert(
-                                        (Some(pid.to_owned()), rel_path.clone()),
-                                        full_str.clone(),
-                                    );
-                                }
-                            }
-                            if write_codex_mentions
-                                && seen_physical
-                                    .insert(quote_refs::normalize_mention_cmp_path(&full_str, true))
-                            {
-                                mentions.push(json!({
-                                    "name": name,
-                                    "path": full_str,
-                                    "relativePath": rel_path,
-                                    "quoteWorkspaceFile": *from_quote
-                                }));
-                            }
+                for (rel_path, full_path) in resolved_targets {
+                    let Some((name, from_quote)) = meta_by_rel.get(&rel_path) else {
+                        continue;
+                    };
+                    let full_str = full_path.to_string_lossy().into_owned();
+                    if *from_quote {
+                        resolved_scoped.insert((None, rel_path.clone()), full_str.clone());
+                        if let Some(pid) = target_project_id {
+                            resolved_scoped
+                                .insert((Some(pid.to_owned()), rel_path.clone()), full_str.clone());
                         }
+                    }
+                    if write_codex_mentions
+                        && seen_physical
+                            .insert(quote_refs::normalize_mention_cmp_path(&full_str, true))
+                    {
+                        mentions.push(json!({
+                            "name": name,
+                            "path": full_str,
+                            "relativePath": rel_path,
+                            "quoteWorkspaceFile": *from_quote
+                        }));
                     }
                 }
             }
@@ -603,15 +572,66 @@ impl HarnessController {
         }
     }
 
-    /// 发往 AGY 的消息，引用里要避开的命令名；其他实例不会执行引用里的命令，返回 `None`。
-    pub(crate) async fn agy_commands_in_quotes(
+    /// 目标会话（新建时为目标项目）的工作目录，换算成本机能直接访问的路径；查不到时返回 `None`。
+    async fn target_cwd(
         &self,
         payload: &Value,
-    ) -> Option<antigravity::CommandNames> {
-        if !targets_antigravity(payload) {
+        project_id: Option<&str>,
+        authorization: &HarnessAuthorization,
+    ) -> Option<PathBuf> {
+        let identity = match payload["threadId"].as_str().filter(|s| !s.is_empty()) {
+            Some(tid) => json!({"threadId": tid}),
+            None => json!({"projectId": project_id?}),
+        };
+        let ctx = self
+            .call_backend("workspaceContext", identity, authorization)
+            .await
+            .ok()?;
+        let ctx = native_result(ctx).ok()?;
+        let cwd_str = ctx["cwd"].as_str().filter(|s| !s.is_empty())?;
+        if ctx["hostId"] != "local" {
             return None;
         }
-        Some(self.engines.antigravity().command_names().await)
+        let cwd = if cfg!(windows)
+            && let Some(distro) = ctx["wslDistribution"].as_str().filter(|s| !s.is_empty())
+            && matches!(ctx["backend"].as_str(), Some("claude" | "antigravity"))
+        {
+            let linux = ctx["linuxCwd"].as_str().unwrap_or(cwd_str);
+            preferences::wsl_path(distro, linux).unwrap_or_else(|_| PathBuf::from(cwd_str))
+        } else {
+            PathBuf::from(cwd_str)
+        };
+        cwd.is_absolute().then_some(cwd)
+    }
+
+    /// 发往 AGY、Claude 时，引用里哪些写法会被它当成用户写的；发往 Codex 返回 `None`，引用一字不变。
+    pub(crate) async fn quote_guard(
+        &self,
+        payload: &Value,
+        raw_prompt: &str,
+        quotes: &[quote_refs::QuotedReferenceInput],
+        authorization: &HarnessAuthorization,
+    ) -> Option<quote_refs::QuoteGuard> {
+        if targets_antigravity(payload) {
+            let names = self.engines.antigravity().command_names().await;
+            return Some(quote_refs::QuoteGuard::Antigravity(names));
+        }
+        if !targets_claude(payload) {
+            return None;
+        }
+        let texts = quote_refs::mentions_sent_with_prompt(raw_prompt, quotes);
+        let mentions = if texts.is_empty() {
+            claude::QuotedMentions::default()
+        } else {
+            let project_id = payload["projectId"].as_str().filter(|s| !s.is_empty());
+            let cwd = self.target_cwd(payload, project_id, authorization).await;
+            tokio::task::spawn_blocking(move || {
+                claude::QuotedMentions::find(&texts, cwd.as_deref())
+            })
+            .await
+            .unwrap_or_default()
+        };
+        Some(quote_refs::QuoteGuard::Claude(mentions))
     }
 
     /// 校验、组装带引用的发送/编辑载荷，解析原位整文件与（Codex）行内 `@path` mention（含跨项目来源解析）并回填单源 `resolved_path`，随后序列化并暂存旁路索引。
@@ -649,13 +669,15 @@ impl HarnessController {
             .as_str()
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        let agy_commands = self.agy_commands_in_quotes(payload).await;
+        let guard = self
+            .quote_guard(payload, &effective_prompt, &parsed_quotes, authorization)
+            .await;
         let mut assembled = quote_refs::assemble_message_with_cross_project_paths(
             &effective_prompt,
             parsed_quotes,
             client_msg_id.clone(),
             (!cross.display_by_key.is_empty()).then_some(&cross.display_by_key),
-            agy_commands.as_ref(),
+            guard.as_ref(),
         )?;
         let title_source =
             quote_refs::default_title_source(&assembled.pure_prompt, &assembled.quotes);
@@ -694,6 +716,9 @@ impl HarnessController {
             let mut payload_mut = PayloadMut::new(payload);
             payload_mut.set_quote_title_source(json!(title_source));
             payload_mut.set_quote_naming_source(json!(naming_source));
+            if let Some(start) = assembled.prompt_start {
+                payload_mut.set_quote_prompt_start(start);
+            }
         }
         let target_tid = (action != "create")
             .then(|| {

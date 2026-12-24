@@ -542,13 +542,15 @@ impl ScheduledMessages {
         };
         if !parsed_quotes.is_empty() {
             // 预检引用组装后不超 128 KiB 且不与 /goal 目标模式冲突，避免定时到期才失败。
-            let agy_commands = controller.agy_commands_in_quotes(payload).await;
+            let guard = controller
+                .quote_guard(payload, &effective_prompt, &parsed_quotes, authorization)
+                .await;
             let _ = super::quote_refs::assemble_message_with_cross_project_paths(
                 &effective_prompt,
                 parsed_quotes,
                 None,
                 cross.has_display_paths().then_some(cross.display_map()),
-                agy_commands.as_ref(),
+                guard.as_ref(),
             )?;
         }
         // 用户确认方案 A（2026-12-01）：Antigravity 定时消息创建阶段前置拦截非法 /goal 控制子命令，避免到期派发才报错；

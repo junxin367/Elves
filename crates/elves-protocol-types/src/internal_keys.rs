@@ -83,6 +83,7 @@ pub const KEY_REJECTED_INPUT_ID: &str = "_rejectedInputId";
 pub const KEY_LATEST_TURN: &str = "_latestTurn";
 pub const KEY_QUOTE_TITLE_SOURCE: &str = "_quoteTitleSource";
 pub const KEY_QUOTE_NAMING_SOURCE: &str = "_quoteNamingSource";
+pub const KEY_QUOTE_PROMPT_START: &str = "_quotePromptStart";
 pub const KEY_PREVIOUS_QUOTE_WORKSPACE_PATHS: &str = "_previousQuoteWorkspacePaths";
 pub const KEY_PROCESS: &str = "_process";
 pub const KEY_PROCESS_ID: &str = "_processId";

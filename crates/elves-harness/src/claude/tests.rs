@@ -5892,6 +5892,21 @@ async fn prepare_quote_submission_populates_resolved_path_for_claude_and_codex()
         claude_payload.get("_workspaceMentions").is_none(),
         "codex_request=false 不得写入 Codex 专用 _workspaceMentions"
     );
+    // 引用要单独成段发给 Claude，派发时靠这个位置切开。
+    let sent = claude_payload["prompt"].as_str().unwrap();
+    let start = claude_payload["_quotePromptStart"].as_u64().unwrap() as usize;
+    assert_eq!(&sent[start..], "查看这个文件");
+    // 没有提问时分不开，只给项目里真实存在的路径套反引号。
+    let mut quote_only = json!({
+        "threadId": claude_tid,
+        "quotes": [{ "id": "q", "kind": "message", "text": "看 @src/demo.rs 和 @src/none.rs" }]
+    });
+    auth.controller
+        .prepare_quote_submission("send", &mut quote_only, false, &auth)
+        .await
+        .unwrap();
+    assert_eq!(quote_only["prompt"], "> 看 `@src/demo.rs` 和 @src/none.rs");
+    assert!(quote_only.get("_quotePromptStart").is_none());
 
     // 2) codex_request = true（Codex 会话；使用独立控制器以安装 CodexQuoteBackend，避免与 service_dispatch_fixture 的 OnceLock 冲突）
     struct CodexQuoteBackend(String);
@@ -5967,6 +5982,7 @@ async fn prepare_quote_submission_populates_resolved_path_for_claude_and_codex()
             .is_some_and(|arr| !arr.is_empty()),
         "codex_request=true 应同步写入 _workspaceMentions：{codex_payload}"
     );
+    assert!(codex_payload.get("_quotePromptStart").is_none());
 }
 
 #[tokio::test]

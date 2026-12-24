@@ -20,6 +20,17 @@ fn targets_antigravity(payload: &Value) -> bool {
             .is_some_and(antigravity::Antigravity::owns_id)
 }
 
+/// 请求是否发往 Claude，判断依据同上。
+fn targets_claude(payload: &Value) -> bool {
+    payload["backend"] == "claude"
+        || payload["instanceId"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("claude:"))
+        || payload["threadId"]
+            .as_str()
+            .is_some_and(claude::Claude::owns_id)
+}
+
 impl HarnessController {
     pub(super) async fn call_authorized(
         &self,
