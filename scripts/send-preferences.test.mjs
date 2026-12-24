@@ -2599,3 +2599,88 @@ test("定时发送结合压缩（Scheduled Compaction）：菜单切换、压缩
   assert.equal(appliedDraft?.compactMode, true, "撤回定时压缩任务后须还原编辑区 compactMode: true");
   assert.equal(appliedDraft?.text, " ");
 });
+
+test("定时发送叠加「压缩」标签后去除编辑区后方占位描述信息，取消压缩恢复且禁用/断连保留提示", async () => {
+  const pmPromptMod = await import("../assets/harness/features/composer/prosemirror-prompt.js");
+  const placeholder = "给 Claude 发送消息，输入 / 选择命令…";
+  const futureSendAtMs = Date.now() + 60 * 60 * 1000;
+
+  const inspectDecorations = (doc, isDisabled = false) => {
+    const plugin = pmPromptMod.createDecorationPlugin(
+      () => placeholder,
+      () => isDisabled,
+    );
+    const decoSet = plugin.props.decorations({ doc, selection: { empty: true } });
+    const inlinePh = decoSet.find(undefined, undefined, spec => String(spec?.key || "").startsWith("lead-ph:"));
+    const firstPara = doc.child(0);
+    const paraAttrs = decoSet
+      .find(0, firstPara.nodeSize)
+      .filter(deco => deco.from === 0 && deco.to === firstPara.nodeSize && deco.type?.attrs?.["data-placeholder"]);
+    return { inlinePh, paraAttrs };
+  };
+
+  // 1) 仅定时发送（无压缩）：保持显示占位描述信息
+  const scheduledOnlyDoc = pmPromptMod.buildDocFromParts(" ", [], false, futureSendAtMs, [], [], false);
+  const scheduledOnly = inspectDecorations(scheduledOnlyDoc, false);
+  assert.equal(scheduledOnly.paraAttrs.length, 1, "仅定时发送应保留 data-placeholder");
+  assert.equal(scheduledOnly.inlinePh.length, 1, "仅定时发送应渲染同行占位 widget");
+  assert.equal(scheduledOnly.inlinePh[0].from, 3, "仅定时发送占位应紧随 scheduledBadge + 空格之后");
+
+  // 2) 定时发送 + 压缩（正常可编辑态，含单空格与空正文）：去除 data-placeholder 与同行占位 widget
+  for (const text of [" ", ""]) {
+    const doc = pmPromptMod.buildDocFromParts(text, [], false, futureSendAtMs, [], [], true);
+    const res = inspectDecorations(doc, false);
+    assert.equal(res.paraAttrs.length, 0, `定时压缩（text=${JSON.stringify(text)}）不得挂载 data-placeholder`);
+    assert.equal(res.inlinePh.length, 0, `定时压缩（text=${JSON.stringify(text)}）不得渲染同行占位 widget`);
+  }
+
+  // 3) 定时发送 + 压缩（禁用/断连提示态）：保留提示且插在 compactBadge + 空格之后
+  const disabledDoc = pmPromptMod.buildDocFromParts(" ", [], false, futureSendAtMs, [], [], true);
+  const disabledRes = inspectDecorations(disabledDoc, true);
+  assert.equal(disabledRes.paraAttrs.length, 1, "禁用/断连态应保留阻断提示 data-placeholder");
+  assert.equal(disabledRes.inlinePh.length, 1, "禁用/断连态应保留阻断提示 widget");
+  assert.equal(disabledRes.inlinePh[0].from, 4, "禁用/断连态提示应位于 scheduledBadge + compactBadge + 空格之后");
+
+  // 4) ComposerEditorSurface 与 PromptComposerControls：回退 textarea 与 pmHost aria-placeholder 同步抑制
+  const controlsSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/PromptComposerControls.tsx"), "utf8");
+  assert.match(controlsSrc, /suppressPlaceholder:\s*hasScheduledCompact\s*&&\s*!isDisabled/);
+
+  const bodyPartsMod = await loadWorkspaceSsrModule("/src/workspace/conversation/ComposerBodyParts.tsx");
+  const baseEditorProps = {
+    pmHostRef: { current: null },
+    placeholder,
+    compactForDock: false,
+    text: " ",
+    isDisabled: false,
+    lineCount: 1,
+    onTextChange() {},
+    onCaretPosChange() {},
+    onTextareaKeyDown() {},
+  };
+
+  const hiddenTextareaHtml = renderToStaticMarkup(
+    React.createElement(bodyPartsMod.ComposerEditorSurface, {
+      ...baseEditorProps,
+      suppressPlaceholder: true,
+    }),
+  );
+  assert.match(hiddenTextareaHtml, /placeholder=""/, "回退 textarea 在定时压缩态应隐藏占位文案");
+
+  const visibleTextareaHtml = renderToStaticMarkup(
+    React.createElement(bodyPartsMod.ComposerEditorSurface, {
+      ...baseEditorProps,
+      suppressPlaceholder: false,
+    }),
+  );
+  assert.match(visibleTextareaHtml, new RegExp(`placeholder="${placeholder}"`), "普通或取消压缩后回退 textarea 应恢复占位文案");
+
+  const hiddenPmHostHtml = renderToStaticMarkup(
+    React.createElement(bodyPartsMod.ComposerEditorSurface, {
+      ...baseEditorProps,
+      createPromptEditor: () => ({ destroy() {} }),
+      suppressPlaceholder: true,
+    }),
+  );
+  assert.match(hiddenPmHostHtml, /aria-placeholder=""/, "ProseMirror 宿主在定时压缩态应清空 aria-placeholder");
+  assert.match(hiddenPmHostHtml, new RegExp(`data-placeholder="${placeholder}"`), "ProseMirror 宿主应保留 data-placeholder 供删标签同帧恢复");
+});

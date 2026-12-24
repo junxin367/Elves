@@ -1893,7 +1893,8 @@ test("UIP-0110 / UIP-0191：在线新建与空闲态统一基线占位文案，P
   assert.match(hostTag, /className=\{PROMPT_EDITOR_PM_HOST_CLASS\}/, "div#prompt 必须绑定静态 className 防止 React 重渲染抹掉 .ProseMirror（UIP-0191）");
   assert.doesNotMatch(hostTag, /className=\{cn\(/, "div#prompt 禁止使用动态 cn(...) 覆写运行时类名");
   assert.match(hostTag, /data-compact=\{compactForDock \? "true" : "false"\}/, "紧凑态须通过 data-compact 属性表达");
-  assert.match(hostTag, /aria-placeholder=\{placeholder\}/, "宿主须同步透传 aria-placeholder");
+  assert.match(bodyPartsSrc, /const visiblePlaceholder = suppressPlaceholder \? "" : placeholder;/, "定时压缩态须经 visiblePlaceholder 抑制可见/无障碍占位");
+  assert.match(hostTag, /aria-placeholder=\{visiblePlaceholder\}/, "宿主须同步透传 aria-placeholder");
 });
 
 test("UIP-0205：Codex 会话输入区默认过滤 minimal 仅列 5 档、提示词优化保留目录档位且 1px 分隔线归属 .model-options 底部", () => {

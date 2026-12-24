@@ -374,6 +374,7 @@ export function ComposerEditorSurface({
   createPromptEditor,
   pmHostRef,
   placeholder,
+  suppressPlaceholder = false,
   compactForDock,
   mobileScrollCollapsed = false,
   text,
@@ -391,6 +392,8 @@ export function ComposerEditorSurface({
   readonly createPromptEditor?: PromptEditorBridge["createPromptEditor"];
   readonly pmHostRef: RefObject<HTMLDivElement | null>;
   readonly placeholder: string;
+  /** 用户要求：定时发送并开启「压缩」标签时（非禁用/断连提示态）隐藏占位描述信息，pmHost 仍保留 data-placeholder 供 ProseMirror 在删标签同帧恢复。 */
+  readonly suppressPlaceholder?: boolean;
   readonly compactForDock: boolean;
   readonly mobileScrollCollapsed?: boolean;
   readonly text: string;
@@ -462,6 +465,7 @@ export function ComposerEditorSurface({
   }, [createPromptEditor, onCaretPosChange]);
 
   const showDraftBadge = compactForDock && lineCount > 1 && text.trim().length > 0;
+  const visiblePlaceholder = suppressPlaceholder ? "" : placeholder;
 
   return (
     <div
@@ -487,7 +491,7 @@ export function ComposerEditorSurface({
             role="textbox"
             aria-multiline="true"
             aria-label="消息输入"
-            aria-placeholder={placeholder}
+            aria-placeholder={visiblePlaceholder}
             aria-disabled={isDisabled ? "true" : "false"}
             onPointerDown={() => onFocusIntent?.()}
             className={PROMPT_EDITOR_PM_HOST_CLASS}
@@ -501,7 +505,7 @@ export function ComposerEditorSurface({
             aria-disabled={isDisabled ? "true" : "false"}
             value={text}
             disabled={isDisabled}
-            placeholder={placeholder}
+            placeholder={visiblePlaceholder}
             rows={compactForDock ? 1 : 3}
             onFocus={event => {
               onFocusIntent?.();

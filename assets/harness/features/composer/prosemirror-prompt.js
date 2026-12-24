@@ -1442,7 +1442,7 @@ function sanitizePastedSlice(slice, skillsAllowed, backend = "", opts = {}) {
 // 跨选原子节点时添加 data-composer-inline-atom-selected，呈现高对比无缝反色；
 // 仅含前置 Goal/Scheduled 且无正文时，通过 Decoration.widget 在 <br class="ProseMirror-trailingBreak"> 之前渲染同行占位文案。
 const decorationPluginKey = new PluginKey("elvesPromptDecorations");
-function createDecorationPlugin(getPlaceholder) {
+export function createDecorationPlugin(getPlaceholder, isDisabled = () => false) {
   return new Plugin({
     key: decorationPluginKey,
     props: {
@@ -1459,12 +1459,17 @@ function createDecorationPlugin(getPlaceholder) {
         const firstPara = doc.child(0);
         const placeholder = getPlaceholder();
         if (firstPara && placeholder) {
-          decos.push(Decoration.node(0, firstPara.nodeSize, { "data-placeholder": placeholder }));
+          const extracted = extractStateFromDoc(doc);
+          // 用户要求：定时发送并使用「压缩」标签后（非禁用/断连提示态），去除编辑区后方的占位描述信息；取消压缩标签后恢复。
+          const hidePlaceholder = extracted.scheduledAtMs != null && extracted.hasCompact && !isDisabled();
+          if (!hidePlaceholder) {
+            decos.push(Decoration.node(0, firstPara.nodeSize, { "data-placeholder": placeholder }));
+          }
           if (doc.childCount === 1) {
-            const extracted = extractStateFromDoc(doc);
             const hasLeadBadge = extracted.hasGoal || extracted.scheduledAtMs != null;
             const onlyLeadEmpty =
               hasLeadBadge &&
+              !hidePlaceholder &&
               extracted.skills.length === 0 &&
               extracted.fileMentions.length === 0 &&
               extracted.inlineQuotes.length === 0 &&
@@ -1597,7 +1602,10 @@ function buildPlugins(hooks) {
       allowSkills: () => hooks.allowSkills(),
       allowedSkillBackend: () => hooks.allowedSkillBackend(),
     }),
-    createDecorationPlugin(() => hooks.getPlaceholder()),
+    createDecorationPlugin(
+      () => hooks.getPlaceholder(),
+      () => Boolean(hooks.isDisabled?.()),
+    ),
     createFileMentionDisambiguationPlugin(hooks),
     keymap({
       Backspace: chainCommands(deleteSelection, deleteAtomicNearCaret("before"), joinBackward),
@@ -1743,6 +1751,7 @@ export function mountProseMirrorPrompt(prompt, hooks = {}) {
 
   const resolvedHooks = {
     getPlaceholder: () => prompt.dataset.placeholder || "",
+    isDisabled: () => disabled || Boolean(hooks.isReadOnly?.()),
     isReadOnly: () => Boolean(hooks.isReadOnly?.()),
     allowSkills: () => (typeof hooks.allowSkills === "function" ? hooks.allowSkills() !== false : true),
     allowedSkillBackend: () => (typeof hooks.allowedSkillBackend === "function" ? String(hooks.allowedSkillBackend() || "") : ""),

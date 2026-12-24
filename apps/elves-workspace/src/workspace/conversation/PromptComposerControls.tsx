@@ -234,6 +234,8 @@ export function buildComposerFormSurfaceProps(params: {
     createPromptEditor,
   } = props;
 
+  const hasScheduledCompact = Boolean(scheduledAtMs && scheduledAtMs > 0 && props.compactMode);
+
   return {
     autocomplete: {
       menuId: handlers.autocompleteMenuId,
@@ -270,7 +272,7 @@ export function buildComposerFormSurfaceProps(params: {
       quotes,
       goalMode,
       scheduledAtMs,
-      compactMode: Boolean(scheduledAtMs && scheduledAtMs > 0 && props.compactMode),
+      compactMode: hasScheduledCompact,
       disabled: isDisabled,
       hasProseMirror: Boolean(createPromptEditor),
       compactForDock,
@@ -291,6 +293,8 @@ export function buildComposerFormSurfaceProps(params: {
       createPromptEditor,
       pmHostRef,
       placeholder,
+      // 用户要求：定时发送并使用「压缩」标签后（非禁用/断连提示态），去除编辑区后方的占位描述信息。
+      suppressPlaceholder: hasScheduledCompact && !isDisabled,
       compactForDock,
       mobileScrollCollapsed,
       text,
