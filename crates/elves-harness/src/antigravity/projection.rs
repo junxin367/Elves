@@ -3692,6 +3692,21 @@ pub(crate) fn map_permission_request(
                 deleted: None,
             });
         }
+        if let Some(locations) = tool_call["locations"].as_array() {
+            for loc in locations {
+                let Some(loc_raw) = loc["path"].as_str().filter(|s| !s.trim().is_empty()) else {
+                    continue;
+                };
+                let loc_path = normalize_acp_file_path(loc_raw);
+                if !loc_path.is_empty() && seen_paths.insert(loc_path.clone()) {
+                    approval_files.push(crate::approval_view::ApprovalFileItem {
+                        path: loc_path,
+                        added: None,
+                        deleted: None,
+                    });
+                }
+            }
+        }
         let reason = if path.is_empty() {
             title.to_owned()
         } else {
@@ -3752,19 +3767,23 @@ pub(crate) fn map_permission_request(
                     primary: is_primary,
                     danger: false,
                     label: "允许一次".into(),
+                    title: None,
                     description: Some("仅本次生效".into()),
                     payload: json!({ "outcome": { "outcome": "selected", "optionId": id } }),
                 });
             }
             "allow_always" => {
+                let trimmed = name.trim();
                 let generic = matches!(
-                    name.trim().to_ascii_lowercase().as_str(),
+                    trimmed.to_ascii_lowercase().as_str(),
                     "always allow" | "allow always" | "allow_always" | "always"
                 );
-                let label = if generic || name.trim().is_empty() {
-                    "始终允许同类操作".to_owned()
+                let (label, opt_title) = if generic || trimmed.is_empty() {
+                    ("始终允许同类操作".to_owned(), None)
                 } else {
-                    name.trim().to_owned()
+                    let short = crate::approval_view::truncate_inline(trimmed, 64);
+                    let full = (short != trimmed).then(|| trimmed.to_owned());
+                    (short, full)
                 };
                 approval_options.push(crate::approval_view::PublicApprovalOption {
                     option_id: id.clone(),
@@ -3773,6 +3792,7 @@ pub(crate) fn map_permission_request(
                     primary: false,
                     danger: false,
                     label,
+                    title: opt_title,
                     description: Some("写入持久放行规则".into()),
                     payload: json!({ "outcome": { "outcome": "selected", "optionId": id } }),
                 });
@@ -3787,19 +3807,23 @@ pub(crate) fn map_permission_request(
                     primary: is_primary,
                     danger: false,
                     label: "拒绝".into(),
+                    title: None,
                     description: Some("仅拒绝本次，继续当前轮次".into()),
                     payload: json!({ "outcome": { "outcome": "selected", "optionId": id } }),
                 });
             }
             "reject_always" => {
+                let trimmed = name.trim();
                 let generic = matches!(
-                    name.trim().to_ascii_lowercase().as_str(),
+                    trimmed.to_ascii_lowercase().as_str(),
                     "always deny" | "reject always" | "reject_always" | "always reject"
                 );
-                let label = if generic || name.trim().is_empty() {
-                    "始终拒绝同类操作".to_owned()
+                let (label, opt_title) = if generic || trimmed.is_empty() {
+                    ("始终拒绝同类操作".to_owned(), None)
                 } else {
-                    name.trim().to_owned()
+                    let short = crate::approval_view::truncate_inline(trimmed, 64);
+                    let full = (short != trimmed).then(|| trimmed.to_owned());
+                    (short, full)
                 };
                 approval_options.push(crate::approval_view::PublicApprovalOption {
                     option_id: id.clone(),
@@ -3808,6 +3832,7 @@ pub(crate) fn map_permission_request(
                     primary: false,
                     danger: true,
                     label,
+                    title: opt_title,
                     description: Some("后续自动拦截".into()),
                     payload: json!({ "outcome": { "outcome": "selected", "optionId": id } }),
                 });
@@ -3826,6 +3851,7 @@ pub(crate) fn map_permission_request(
                     } else {
                         name.trim().to_owned()
                     },
+                    title: None,
                     description: Some("仅本次生效".into()),
                     payload: json!({ "outcome": { "outcome": "selected", "optionId": id } }),
                 });
@@ -3844,6 +3870,7 @@ pub(crate) fn map_permission_request(
                     } else {
                         name.trim().to_owned()
                     },
+                    title: None,
                     description: Some("仅拒绝本次，继续当前轮次".into()),
                     payload: json!({ "outcome": { "outcome": "selected", "optionId": id } }),
                 });
@@ -3858,6 +3885,7 @@ pub(crate) fn map_permission_request(
         primary: false,
         danger: true,
         label: "取消本轮".into(),
+        title: None,
         description: Some("中止当前轮次".into()),
         payload: json!({ "outcome": { "outcome": "cancelled" } }),
     });

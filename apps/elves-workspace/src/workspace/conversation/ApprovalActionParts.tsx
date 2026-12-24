@@ -1,7 +1,7 @@
 // 审批卡片通用展示区与特殊请求类型（Claude nativeDialog / permission / mcp / unknown）操作子组件：
 // 从 ApprovalDock.tsx 按职责拆分，保持每模块 <= 750 行并完整保留 6072e9be6 恢复逻辑与用户要求注释。
 
-import { Button, ConfirmDialog, Icon, cn, showToast } from "@elves/ui";
+import { Button, ConfirmDialog, Icon, cn, copyText, showToast } from "@elves/ui";
 import { type ReactNode, type RefObject, useEffect, useState } from "react";
 import { MarkdownView } from "../../engines/markdown";
 import { reloadThread } from "../../protocol/core/actions";
@@ -38,19 +38,29 @@ export interface PendingApprovalConfirm {
   readonly onConfirm: () => void;
 }
 
+function detectMobileOrCoarseTouchViewport(): boolean {
+  if (typeof window === "undefined") return false;
+  if (window.innerWidth <= APPROVAL_DOCK_MOBILE_BREAKPOINT_PX) return true;
+  // 对齐 product-behavior.md：手机/触屏端（<= 760px 或粗指针无悬停）收口为单行底栏 + 底部操作表。
+  return typeof window.matchMedia === "function" && window.matchMedia("(hover: none) and (pointer: coarse)").matches;
+}
+
 export function useIsMobileViewport(override?: boolean): boolean {
-  const [detected, setDetected] = useState(() => {
-    if (override !== undefined) return override;
-    if (typeof window === "undefined") return false;
-    return window.innerWidth <= APPROVAL_DOCK_MOBILE_BREAKPOINT_PX;
-  });
+  const [detected, setDetected] = useState(() => (override !== undefined ? override : detectMobileOrCoarseTouchViewport()));
 
   useEffect(() => {
     if (override !== undefined || typeof window === "undefined") return;
-    const update = () => setDetected(window.innerWidth <= APPROVAL_DOCK_MOBILE_BREAKPOINT_PX);
+    const update = () => setDetected(detectMobileOrCoarseTouchViewport());
     update();
     window.addEventListener("resize", update);
-    return () => window.removeEventListener("resize", update);
+    const mq = typeof window.matchMedia === "function" ? window.matchMedia("(hover: none) and (pointer: coarse)") : null;
+    if (mq?.addEventListener) mq.addEventListener("change", update);
+    else mq?.addListener?.(update);
+    return () => {
+      window.removeEventListener("resize", update);
+      if (mq?.removeEventListener) mq.removeEventListener("change", update);
+      else mq?.removeListener?.(update);
+    };
   }, [override]);
 
   return override !== undefined ? override : detected;
@@ -529,13 +539,10 @@ export function ApprovalCardBodyDetails({ approval }: { readonly approval: Appro
                   type="button"
                   aria-label="复制完整命令"
                   onClick={() => {
-                    const text = approval.command ?? "";
-                    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-                      void navigator.clipboard.writeText(text).then(
-                        () => showToast("已复制完整命令"),
-                        () => showToast("复制失败，请手动选中复制", { variant: "error" }),
-                      );
-                    }
+                    // 复用 @elves/ui 统一剪贴板工具（含局域网 HTTP execCommand 降级、elves-copy 通知与错误反馈）。
+                    void copyText(approval.command ?? "", {
+                      notify: (msg, isError) => showToast(isError ? msg : "已复制完整命令", isError ? { variant: "error" } : undefined),
+                    });
                   }}
                   className="elves-focus-ring inline-flex cursor-pointer items-center gap-1 rounded-[5px] border-0 bg-transparent px-1.5 py-0.5 text-[0.75rem] text-muted hover:bg-hover hover:text-fg"
                 >

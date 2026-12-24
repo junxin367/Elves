@@ -1228,6 +1228,7 @@ impl Projection {
             }
             "thread/archived" => {
                 self.manual_unread.remove(&id);
+                self.pending_file_changes.retain(|(tid, _), _| tid != &id);
                 self.threads.entry(id.clone()).or_insert_with(|| json!({}))["archived"] =
                     json!(true);
                 self.priority_runtime_changed();
@@ -1800,6 +1801,8 @@ impl Projection {
                 .get(id)
                 .is_none_or(|compact| compact["turnId"] == turn["id"])
         {
+            // OPT-020 内存边界：轮次结束（含拒绝/取消审批后异常中止）时回收该会话残留的 fileChange 缓存。
+            self.pending_file_changes.retain(|(tid, _), _| tid != id);
             // 同一轮次已经结束时立即退出执行态；缺失 thread/status/changed 不能让重连快照一直显示 active。
             // 较旧轮次的迟到完成事件不得清除另一条已经开始的轮次或压缩。
             self.threads
@@ -2022,6 +2025,7 @@ impl Projection {
             self.expire_side(&id);
         }
         self.requests.clear();
+        self.pending_file_changes.clear();
         self.pending_notifications.clear();
         for thread in self.threads.values_mut() {
             thread["status"] = json!({"type":"notLoaded"});

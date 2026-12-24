@@ -173,6 +173,7 @@ function ApprovalActionFooter({
   const allowCaretBtnRef = useRef<HTMLButtonElement | null>(null);
   const denyCaretBtnRef = useRef<HTMLButtonElement | null>(null);
   const mobileMoreBtnRef = useRef<HTMLButtonElement | null>(null);
+  const sheetBackdropPointerDownRef = useRef(false);
 
   // OPT-020（2026-12-24 定稿）：全部允许（含会话与持久写盘）及拒绝/持久拒绝/取消本轮均免二次确认，点击一步直接提交。
   const pickOption = useCallback(
@@ -225,13 +226,15 @@ function ApprovalActionFooter({
     };
   }, [closeMobileSheet, mobileSheetOpen]);
 
+  const resolveOptionTooltip = (opt: ApprovalTrackOption): string | undefined => opt.title ?? (opt.label.length > 28 ? opt.label : undefined);
+
   const allowMenuItems = useMemo<PopoverMenuItem[]>(() => {
     const items: PopoverMenuItem[] = [];
     for (const opt of decisionPlan.secondaryAllowSession) {
       items.push({
         id: opt.id,
         label: opt.label,
-        title: opt.label,
+        title: resolveOptionTooltip(opt),
         description: opt.description,
         group: "本次会话",
         icon: <Icon name={resolveTrackOptionIcon(opt)} size={14} />,
@@ -243,7 +246,7 @@ function ApprovalActionFooter({
       items.push({
         id: opt.id,
         label: opt.label,
-        title: opt.label,
+        title: resolveOptionTooltip(opt),
         description: opt.description,
         group: "持久生效",
         icon: <Icon name={resolveTrackOptionIcon(opt)} size={14} />,
@@ -258,7 +261,7 @@ function ApprovalActionFooter({
     return decisionPlan.secondaryDeny.map(opt => ({
       id: opt.id,
       label: opt.label,
-      title: opt.label,
+      title: resolveOptionTooltip(opt),
       description: opt.description,
       icon: <Icon name={resolveTrackOptionIcon(opt)} size={14} />,
       danger: opt.danger,
@@ -296,9 +299,18 @@ function ApprovalActionFooter({
         ? createPortal(
             <div
               data-role="approval-mobile-sheet-backdrop"
-              className="approval-mobile-sheet-backdrop fixed inset-0 z-[240] flex items-end bg-black/45 p-0"
+              className="approval-mobile-sheet-backdrop fixed inset-0 z-[var(--z-modal,500)] flex items-end bg-black/45 p-0"
+              onPointerDown={event => {
+                // DESIGN.md 第 88 条：仅当指针按下与释放都落在遮罩自身且期间未进入操作表内容区时才允许关闭。
+                sheetBackdropPointerDownRef.current = event.target === event.currentTarget;
+              }}
+              onPointerCancel={() => {
+                sheetBackdropPointerDownRef.current = false;
+              }}
               onClick={event => {
-                if (event.target === event.currentTarget) closeMobileSheet(false);
+                const startedOnBackdrop = sheetBackdropPointerDownRef.current;
+                sheetBackdropPointerDownRef.current = false;
+                if (startedOnBackdrop && event.target === event.currentTarget) closeMobileSheet(false);
               }}
             >
               {/* OPT-020（2026-12-24 定稿）：手机端底部操作表采用顶部抓手条 + 按作用域分组圆角卡片（1px 细分割线、>=46px 触控行高、单层内滚） */}
@@ -320,7 +332,7 @@ function ApprovalActionFooter({
                             key={opt.id}
                             type="button"
                             role="menuitem"
-                            title={opt.label}
+                            title={resolveOptionTooltip(opt)}
                             disabled={locked}
                             onClick={() => {
                               setMobileSheetOpen(false);
@@ -434,6 +446,9 @@ function ApprovalActionFooter({
             <PopoverMenu
               items={denyMenuItems}
               side="top"
+              popupAutoWidth
+              menuMinWidth={230}
+              menuMaxWidth={350}
               open={denyMenuOpen}
               onOpenChange={open => {
                 setDenyMenuOpen(open);
@@ -484,6 +499,9 @@ function ApprovalActionFooter({
             <PopoverMenu
               items={allowMenuItems}
               side="top"
+              popupAutoWidth
+              menuMinWidth={230}
+              menuMaxWidth={350}
               open={allowMenuOpen}
               onOpenChange={open => {
                 setAllowMenuOpen(open);
@@ -553,7 +571,18 @@ function ApprovalActionCard({
   const [denyMenuOpen, setDenyMenuOpen] = useState(false);
   const [planFeedbackDrafts, setPlanFeedbackDrafts] = useState<Readonly<Record<string, string>>>({});
   const [pendingConfirm, setPendingConfirm] = useState<PendingApprovalConfirm | null>(null);
+  const [bodyHasOverflow, setBodyHasOverflow] = useState(false);
+  const scrollBodyRef = useRef<HTMLDivElement | null>(null);
+  const scrollInnerRef = useRef<HTMLDivElement | null>(null);
   const locked = readOnly || !backendOnline || approval.status === "submitting" || approval.status === "confirming";
+
+  // 边界守卫：并发审批切换（1/N）或当前请求被外部处理自动切入下一项时，立即关闭已展开菜单与二次确认框，防止误批下一请求。
+  useEffect(() => {
+    setMobileSheetOpen(false);
+    setAllowMenuOpen(false);
+    setDenyMenuOpen(false);
+    setPendingConfirm(null);
+  }, [approval.id]);
 
   useEffect(() => {
     if (!isMobile || locked) setMobileSheetOpen(false);
@@ -562,6 +591,21 @@ function ApprovalActionCard({
       setDenyMenuOpen(false);
     }
   }, [isMobile, locked]);
+
+  useEffect(() => {
+    const el = scrollBodyRef.current;
+    if (!el) {
+      setBodyHasOverflow(false);
+      return;
+    }
+    const syncOverflow = () => setBodyHasOverflow(el.scrollHeight > el.clientHeight + 1);
+    syncOverflow();
+    if (typeof ResizeObserver !== "function") return;
+    const ro = new ResizeObserver(syncOverflow);
+    ro.observe(el);
+    if (scrollInnerRef.current) ro.observe(scrollInnerRef.current);
+    return () => ro.disconnect();
+  }, [approval.id, approval.command, approval.files, approval.description, approval.planMarkdown]);
 
   const decisionPlan = useMemo(() => resolveApprovalDecisionPlan(approval), [approval]);
 
@@ -585,10 +629,6 @@ function ApprovalActionCard({
     onDecision,
   });
 
-  const hasScrollableContent = Boolean(
-    (approval.command && (approval.command.split("\n").length > 4 || approval.command.length > 140)) || (approval.files && approval.files.length > 3),
-  );
-
   return (
     /* OPT-020（2026-12-24 定稿）：审批卡片改为三段式吸顶（头）/ 唯一中部滚动层（内容）/ 吸底（底栏），
        彻底杜绝命令框与外卡双滚动条并保证展开长命令或长文件列表时不顶走底部审批按钮。 */
@@ -611,14 +651,20 @@ function ApprovalActionCard({
         />
       </div>
 
-      <div className="approval-card-scroll min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain px-3 pb-1.5 max-[760px]:px-2.5">
-        <ApprovalCardBodyDetails approval={approval} />
+      <div
+        ref={scrollBodyRef}
+        className="approval-card-scroll min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain px-3 pb-1.5 max-[760px]:px-2.5"
+      >
+        {/* 按 approval.id 重置展开态，避免多请求 1/N 切换时把前一项的命令/文件展开态串带到下一项；内层容器供 ResizeObserver 感知展开高度变化。 */}
+        <div ref={scrollInnerRef}>
+          <ApprovalCardBodyDetails key={approval.id} approval={approval} />
+        </div>
       </div>
 
       <div
         className={cn(
           "approval-card-foot shrink-0 border-t px-3 pt-1.5 pb-2.5 max-[760px]:px-2.5 max-[760px]:pb-[9px]",
-          hasScrollableContent ? "border-line" : "border-transparent",
+          bodyHasOverflow ? "border-line" : "border-transparent",
         )}
       >
         {specialFooter !== undefined ? (

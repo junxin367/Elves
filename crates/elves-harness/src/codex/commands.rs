@@ -3098,6 +3098,9 @@ fn approval_response(
             )
         }
         "mcpServer/elicitation/request" => {
+            if crate::approval_view::is_codex_mcp_execution_bound(&request["params"]) {
+                return Err(error(400, "此工具授权需要在对应原生客户端核对并处理"));
+            }
             if !["accept", "decline", "cancel"].contains(&response["action"].as_str().unwrap_or(""))
             {
                 return Err(error(400, "回答无效"));

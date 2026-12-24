@@ -7,6 +7,7 @@ export interface ApprovalTrackOption {
   readonly track: "allow" | "deny";
   readonly scope: "once" | "session" | "persist" | "cancel";
   readonly label: string;
+  readonly title?: string;
   readonly description?: string;
   readonly optionId?: string;
   readonly danger?: boolean;
@@ -59,6 +60,7 @@ function buildPlanFromStructuredOptions(rawOptions: readonly ApprovalStructuredO
       track: opt.track,
       scope: opt.scope,
       label: opt.label,
+      title: opt.title,
       description: opt.description,
       optionId: opt.optionId,
       danger: opt.danger,
@@ -220,12 +222,15 @@ export function resolveApprovalDecisionPlan(approval: ApprovalRequestItem): Appr
       if (allowAlwaysOptions.length > 0) {
         for (const opt of allowAlwaysOptions) {
           const scopeName = (opt.name ?? "").trim();
+          const useCustom = Boolean(scopeName && !isGenericAlwaysName(scopeName));
+          const label = useCustom ? truncateApprovalScopeLabel(scopeName) : "始终允许同类操作";
           allowItems.push({
             id: `allow-always-${opt.optionId}`,
             decision: "allow_always",
             track: "allow",
             scope: "persist",
-            label: scopeName && !isGenericAlwaysName(scopeName) ? truncateApprovalScopeLabel(scopeName) : "始终允许同类操作",
+            label,
+            title: useCustom && label !== scopeName ? scopeName : undefined,
             description: "写入持久放行规则",
             optionId: opt.optionId,
           });
@@ -255,12 +260,15 @@ export function resolveApprovalDecisionPlan(approval: ApprovalRequestItem): Appr
     }
     for (const opt of rejectAlwaysOptions) {
       const scopeName = (opt.name ?? "").trim();
+      const useCustom = Boolean(scopeName && !isGenericRejectAlwaysName(scopeName));
+      const label = useCustom ? truncateApprovalScopeLabel(scopeName) : "始终拒绝同类操作";
       denyItems.push({
         id: `reject-always-${opt.optionId}`,
         decision: "deny_always",
         track: "deny",
         scope: "persist",
-        label: scopeName && !isGenericRejectAlwaysName(scopeName) ? truncateApprovalScopeLabel(scopeName) : "始终拒绝同类操作",
+        label,
+        title: useCustom && label !== scopeName ? scopeName : undefined,
         description: "后续自动拦截",
         optionId: opt.optionId,
         danger: true,

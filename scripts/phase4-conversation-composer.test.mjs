@@ -576,8 +576,8 @@ test("源码合规守卫：核心对话目录满足全部规范与零违规边�
   // 1. 严禁出现 dangerouslySetInnerHTML
   assert.equal(combinedSource.includes("dangerouslySetInnerHTML"), false, "严禁使用 dangerouslySetInnerHTML");
 
-  // 2. 严禁出现 OPT-016（会话内容搜索）与 OPT-020（权限弹窗 UI）
-  for (const forbidden of ["OPT-016", "OPT-020", "会话内容搜索", "会话搜索", "权限弹窗"]) {
+  // 2. 严禁出现尚未定稿的 OPT-016（会话内容搜索）范围外标识（OPT-020 授权弹窗已于 2026-12-24 正式定稿实施）
+  for (const forbidden of ["OPT-016", "会话内容搜索", "会话搜索"]) {
     assert.equal(codeOnly.includes(forbidden), false, `严禁包含范围外功能标识：${forbidden}`);
   }
 
@@ -18929,4 +18929,35 @@ test("OPT-020：双轨拆分菜单、无扩展隐藏箭头、无单次允许自�
   });
   assert.equal(calls[0].body.decision, "declineAlways");
   assert.equal(calls[0].body.optionId, "reject-always");
+
+  // 4) 边界回归：Codex 权限请求（approvalCategory: "permission"）保持 kind="permission"，且超长选项 title 完整透传、短选项不带冗余 title
+  const permClassified = classifyProtocolRequests(
+    [
+      {
+        id: "req-codex-perm",
+        method: "item/permissions/requestApproval",
+        params: {
+          approvalCategory: "permission",
+          approvalTitle: "允许授予请求的权限？",
+          approvalOptions: [
+            { optionId: "grant_turn", track: "allow", scope: "once", primary: true, label: "允许一次" },
+            {
+              optionId: "execpolicy_0",
+              track: "allow",
+              scope: "persist",
+              label: "始终允许 npm --prefix apps/elves-management run build:manager…",
+              title: "始终允许 npm --prefix apps/elves-management run build:manager -- --mode production",
+            },
+            { optionId: "decline", track: "deny", scope: "once", primary: true, label: "拒绝" },
+          ],
+        },
+      },
+    ],
+    "t-opt020",
+  );
+  const permItem = projectDockEntries(permClassified.approvals, []).approvals[0];
+  assert.equal(permItem.kind, "permission", "Codex 权限审批必须归类为 permission 而非 mcp");
+  const permPlan = resolveApprovalDecisionPlan(permItem);
+  assert.equal(permPlan.primaryAllow?.title, undefined);
+  assert.equal(permPlan.secondaryAllowPersist[0]?.title, "始终允许 npm --prefix apps/elves-management run build:manager -- --mode production");
 });

@@ -21,6 +21,8 @@ pub(crate) struct PublicApprovalOption {
     pub primary: bool,
     pub danger: bool,
     pub label: String,
+    /// 可选完整未截断悬停提示（仅当 `label` 被截断或含更多规则明细时序列化为 `title`）。
+    pub title: Option<String>,
     pub description: Option<String>,
     pub payload: Value,
 }
@@ -38,6 +40,14 @@ impl PublicApprovalOption {
             obj.insert("danger".into(), json!(true));
         }
         obj.insert("label".into(), json!(self.label));
+        if let Some(title) = self
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != self.label.trim())
+        {
+            obj.insert("title".into(), json!(title));
+        }
         if let Some(desc) = self
             .description
             .as_deref()
@@ -417,6 +427,7 @@ fn build_codex_command_or_network_view(params: &Value) -> ApprovalViewSpec {
                             primary: true,
                             danger: false,
                             label: "允许一次".into(),
+                            title: None,
                             description: Some("仅本次生效".into()),
                             payload: json!({ "decision": "accept" }),
                         });
@@ -435,6 +446,7 @@ fn build_codex_command_or_network_view(params: &Value) -> ApprovalViewSpec {
                             primary: false,
                             danger: false,
                             label,
+                            title: None,
                             description: Some(desc.into()),
                             payload: json!({ "decision": "acceptForSession" }),
                         });
@@ -448,6 +460,7 @@ fn build_codex_command_or_network_view(params: &Value) -> ApprovalViewSpec {
                             primary: true,
                             danger: false,
                             label: "拒绝".into(),
+                            title: None,
                             description: Some("仅拒绝本次，继续当前轮次".into()),
                             payload: json!({ "decision": "decline" }),
                         });
@@ -461,6 +474,7 @@ fn build_codex_command_or_network_view(params: &Value) -> ApprovalViewSpec {
                             primary: false,
                             danger: true,
                             label: "取消本轮".into(),
+                            title: None,
                             description: Some("中止当前轮次".into()),
                             payload: json!({ "decision": "cancel" }),
                         });
@@ -478,10 +492,15 @@ fn build_codex_command_or_network_view(params: &Value) -> ApprovalViewSpec {
                                 .join(" ")
                         })
                         .unwrap_or_default();
-                    let label = if prefix.trim().is_empty() {
-                        "始终允许同类命令".to_owned()
+                    let trimmed_prefix = prefix.trim();
+                    let (label, opt_title) = if trimmed_prefix.is_empty() {
+                        ("始终允许同类命令".to_owned(), None)
                     } else {
-                        format!("始终允许 {}", truncate_inline(&prefix, 64))
+                        let short = truncate_inline(trimmed_prefix, 64);
+                        let label = format!("始终允许 {short}");
+                        let full = format!("始终允许 {trimmed_prefix}");
+                        let opt_title = (full != label).then_some(full);
+                        (label, opt_title)
                     };
                     let option_id = format!("execpolicy_{exec_idx}");
                     exec_idx += 1;
@@ -492,6 +511,7 @@ fn build_codex_command_or_network_view(params: &Value) -> ApprovalViewSpec {
                         primary: false,
                         danger: false,
                         label,
+                        title: opt_title,
                         description: Some("写入持久命令放行规则".into()),
                         payload: json!({ "decision": entry.clone() }),
                     });
@@ -514,6 +534,7 @@ fn build_codex_command_or_network_view(params: &Value) -> ApprovalViewSpec {
                             primary: false,
                             danger: false,
                             label,
+                            title: None,
                             description: Some("加入网络允许列表".into()),
                             payload: json!({ "decision": entry.clone() }),
                         });
@@ -532,6 +553,7 @@ fn build_codex_command_or_network_view(params: &Value) -> ApprovalViewSpec {
                             primary: false,
                             danger: true,
                             label,
+                            title: None,
                             description: Some("加入网络拒绝列表".into()),
                             payload: json!({ "decision": entry.clone() }),
                         });
@@ -552,6 +574,7 @@ fn build_codex_command_or_network_view(params: &Value) -> ApprovalViewSpec {
             primary: true,
             danger: false,
             label: "允许一次".into(),
+            title: None,
             description: Some("仅本次生效".into()),
             payload: json!({ "decision": "accept" }),
         });
@@ -566,6 +589,7 @@ fn build_codex_command_or_network_view(params: &Value) -> ApprovalViewSpec {
             } else {
                 "允许同类命令".to_owned()
             },
+            title: None,
             description: Some(
                 if network.is_some() {
                     "后续不再询问"
@@ -583,6 +607,7 @@ fn build_codex_command_or_network_view(params: &Value) -> ApprovalViewSpec {
             primary: true,
             danger: false,
             label: "拒绝".into(),
+            title: None,
             description: Some("仅拒绝本次，继续当前轮次".into()),
             payload: json!({ "decision": "decline" }),
         });
@@ -593,6 +618,7 @@ fn build_codex_command_or_network_view(params: &Value) -> ApprovalViewSpec {
             primary: false,
             danger: true,
             label: "取消本轮".into(),
+            title: None,
             description: Some("中止当前轮次".into()),
             payload: json!({ "decision": "cancel" }),
         });
@@ -609,6 +635,7 @@ fn build_codex_command_or_network_view(params: &Value) -> ApprovalViewSpec {
             primary: true,
             danger: false,
             label: "拒绝".into(),
+            title: None,
             description: Some("仅拒绝本次，继续当前轮次".into()),
             payload: json!({ "decision": "decline" }),
         });
@@ -687,6 +714,7 @@ fn build_codex_file_change_view(
             primary: true,
             danger: false,
             label: "允许一次".into(),
+            title: None,
             description: Some("仅本次生效".into()),
             payload: json!({ "decision": "accept" }),
         });
@@ -699,6 +727,7 @@ fn build_codex_file_change_view(
             primary: false,
             danger: false,
             label: "允许后续文件修改".into(),
+            title: None,
             description: Some("不再逐次询问文件变更".into()),
             payload: json!({ "decision": "acceptForSession" }),
         });
@@ -711,6 +740,7 @@ fn build_codex_file_change_view(
         primary: true,
         danger: false,
         label: "拒绝".into(),
+        title: None,
         description: Some("仅拒绝本次，继续当前轮次".into()),
         payload: json!({ "decision": "decline" }),
     });
@@ -722,6 +752,7 @@ fn build_codex_file_change_view(
             primary: false,
             danger: true,
             label: "取消本轮".into(),
+            title: None,
             description: Some("中止当前轮次".into()),
             payload: json!({ "decision": "cancel" }),
         });
@@ -753,6 +784,7 @@ fn build_codex_permissions_view(params: &Value) -> ApprovalViewSpec {
             primary: true,
             danger: false,
             label: "允许一次".into(),
+            title: None,
             description: Some("仅本轮授予所请求的权限".into()),
             payload: json!({ "scope": "turn", "permissions": permissions }),
         },
@@ -763,6 +795,7 @@ fn build_codex_permissions_view(params: &Value) -> ApprovalViewSpec {
             primary: false,
             danger: false,
             label: "本会话授予".into(),
+            title: None,
             description: Some("当前会话内自动授予该权限".into()),
             payload: json!({ "scope": "session", "permissions": params.get("permissions").cloned().unwrap_or_else(|| json!({})) }),
         },
@@ -773,12 +806,13 @@ fn build_codex_permissions_view(params: &Value) -> ApprovalViewSpec {
             primary: true,
             danger: false,
             label: "拒绝".into(),
+            title: None,
             description: Some("仅拒绝本次，继续当前轮次".into()),
             payload: json!({ "scope": "turn", "permissions": {} }),
         },
     ];
     ApprovalViewSpec {
-        category: "mcp",
+        category: "permission",
         title: "允许授予请求的权限？".to_owned(),
         description,
         risk_level: "normal",
@@ -787,6 +821,13 @@ fn build_codex_permissions_view(params: &Value) -> ApprovalViewSpec {
         files: Vec::new(),
         options,
     }
+}
+
+/// 判定 Codex MCP 工具审批是否属于执行绑定（`executionBound`），此类请求严禁远程一键放行，须在对应原生客户端处理。
+pub(crate) fn is_codex_mcp_execution_bound(params: &Value) -> bool {
+    params["serverName"].as_str() == Some("codex_apps")
+        && params["_meta"]["connector_id"].as_str()
+            == Some("connector_20205bf7d4e99a89d7154bb849718324")
 }
 
 fn build_codex_mcp_tool_view(params: &Value) -> Option<ApprovalViewSpec> {
@@ -801,6 +842,42 @@ fn build_codex_mcp_tool_view(params: &Value) -> Option<ApprovalViewSpec> {
     if kind != "mcp_tool_call" {
         return None;
     }
+    // OPT-020 安全边界：与前端 `mcpToolApprovalPresentation` 保持一致的严格结构校验；
+    // 凡 executionBound 或缺少 connector_id / tool_params / persist 非法的 unsupported 请求，绝不下发白名单选项。
+    if is_codex_mcp_execution_bound(params) {
+        return None;
+    }
+    if !meta.get("connector_id").is_some_and(Value::is_string)
+        || !meta.get("tool_params").is_some_and(Value::is_object)
+    {
+        return None;
+    }
+    if ["connector_name", "tool_name", "tool_title"]
+        .iter()
+        .any(|key| meta.get(*key).is_some_and(|v| !v.is_string()))
+    {
+        return None;
+    }
+    if meta
+        .get("codex_request_type")
+        .is_some_and(|v| v.as_str() != Some("approval_request"))
+    {
+        return None;
+    }
+    let persist: Vec<&str> = match meta.get("persist") {
+        None => Vec::new(),
+        Some(Value::String(s)) if matches!(s.as_str(), "session" | "always") => vec![s.as_str()],
+        Some(Value::Array(arr))
+            if (1..=2).contains(&arr.len())
+                && arr
+                    .iter()
+                    .all(|v| matches!(v.as_str(), Some("session" | "always"))) =>
+        {
+            arr.iter().filter_map(Value::as_str).collect()
+        }
+        _ => return None,
+    };
+
     let server_name = non_empty_str(&params["serverName"])
         .or_else(|| meta.get("connector_name").and_then(non_empty_str))
         .or_else(|| meta.get("connector_id").and_then(non_empty_str));
@@ -824,12 +901,6 @@ fn build_codex_mcp_tool_view(params: &Value) -> Option<ApprovalViewSpec> {
         "normal"
     };
 
-    let persist: Vec<&str> = match meta.get("persist") {
-        Some(Value::String(s)) => vec![s.as_str()],
-        Some(Value::Array(arr)) => arr.iter().filter_map(Value::as_str).collect(),
-        _ => Vec::new(),
-    };
-
     let tool_display = match (server_name, tool_name) {
         (Some(s), Some(t)) => format!("{s} / {t}"),
         (None, Some(t)) => t.to_owned(),
@@ -844,6 +915,7 @@ fn build_codex_mcp_tool_view(params: &Value) -> Option<ApprovalViewSpec> {
         primary: true,
         danger: false,
         label: "允许一次".into(),
+        title: None,
         description: Some("仅本次生效".into()),
         payload: json!({ "action": "accept", "content": {}, "_meta": Value::Null }),
     }];
@@ -855,6 +927,7 @@ fn build_codex_mcp_tool_view(params: &Value) -> Option<ApprovalViewSpec> {
             primary: false,
             danger: false,
             label: format!("允许调用 {tool_display}"),
+            title: None,
             description: Some("后续不再询问".into()),
             payload: json!({ "action": "accept", "content": {}, "_meta": { "persist": "session" } }),
         });
@@ -867,6 +940,7 @@ fn build_codex_mcp_tool_view(params: &Value) -> Option<ApprovalViewSpec> {
             primary: false,
             danger: false,
             label: format!("始终允许 {tool_display}"),
+            title: None,
             description: Some("写入持久放行规则".into()),
             payload: json!({ "action": "accept", "content": {}, "_meta": { "persist": "always" } }),
         });
@@ -878,6 +952,7 @@ fn build_codex_mcp_tool_view(params: &Value) -> Option<ApprovalViewSpec> {
         primary: true,
         danger: false,
         label: "拒绝".into(),
+        title: None,
         description: Some("仅拒绝本次，继续当前轮次".into()),
         payload: json!({ "action": "decline", "content": Value::Null, "_meta": Value::Null }),
     });
@@ -888,6 +963,7 @@ fn build_codex_mcp_tool_view(params: &Value) -> Option<ApprovalViewSpec> {
         primary: false,
         danger: true,
         label: "取消本轮".into(),
+        title: None,
         description: Some("中止当前轮次".into()),
         payload: json!({ "action": "cancel", "content": Value::Null, "_meta": Value::Null }),
     });
@@ -942,10 +1018,12 @@ pub(crate) fn build_claude_tool_approval_view(request: &Value) -> ApprovalViewSp
                 }]
             })
             .unwrap_or_default();
+        // OPT-020 去重边界：Read 有文件列表时标题统一为「允许读取以下文件？」，路径仅在下方文件列表展示，避免与标题重复。
         let title = if tool_name == "Read" {
-            match path {
-                Some(p) => format!("允许读取 {p}？"),
-                None => "允许读取文件？".to_owned(),
+            if files.is_empty() {
+                "允许读取文件？".to_owned()
+            } else {
+                "允许读取以下文件？".to_owned()
             }
         } else {
             "允许修改以下文件？".to_owned()
@@ -987,14 +1065,29 @@ pub(crate) fn build_claude_tool_approval_view(request: &Value) -> ApprovalViewSp
         primary: true,
         danger: false,
         label: "允许一次".into(),
+        title: None,
         description: Some("仅本次生效".into()),
         payload: json!({ "behavior": "allow" }),
     }];
 
     if let Some(suggestions) = request["permission_suggestions"].as_array() {
+        let mut persist_add_rule_counts = std::collections::BTreeMap::<&str, usize>::new();
+        for suggestion in suggestions {
+            if suggestion["type"].as_str() == Some("addRules")
+                && suggestion["behavior"].as_str().is_none_or(|b| b == "allow")
+            {
+                let dest = suggestion["destination"].as_str().unwrap_or("session");
+                if matches!(dest, "localSettings" | "projectSettings" | "userSettings") {
+                    *persist_add_rule_counts.entry(dest).or_insert(0) += 1;
+                }
+            }
+        }
         for (idx, suggestion) in suggestions.iter().enumerate() {
-            let Some((scope, label, desc)) =
-                describe_claude_suggestion(suggestion, suppress_always)
+            let dest = suggestion["destination"].as_str().unwrap_or("session");
+            let duplicate_persist_dest =
+                persist_add_rule_counts.get(dest).copied().unwrap_or(0) > 1;
+            let Some((scope, label, opt_title, desc)) =
+                describe_claude_suggestion(suggestion, suppress_always, duplicate_persist_dest)
             else {
                 continue;
             };
@@ -1005,6 +1098,7 @@ pub(crate) fn build_claude_tool_approval_view(request: &Value) -> ApprovalViewSp
                 primary: false,
                 danger: false,
                 label,
+                title: opt_title,
                 description: Some(desc),
                 payload: json!({
                     "behavior": "allow",
@@ -1021,6 +1115,7 @@ pub(crate) fn build_claude_tool_approval_view(request: &Value) -> ApprovalViewSp
         primary: true,
         danger: false,
         label: "拒绝".into(),
+        title: None,
         description: Some("仅拒绝本次，继续当前轮次".into()),
         payload: json!({
             "behavior": "deny",
@@ -1035,6 +1130,7 @@ pub(crate) fn build_claude_tool_approval_view(request: &Value) -> ApprovalViewSp
         primary: false,
         danger: true,
         label: "取消本轮".into(),
+        title: None,
         description: Some("中止当前轮次".into()),
         payload: json!({
             "behavior": "deny",
@@ -1058,7 +1154,8 @@ pub(crate) fn build_claude_tool_approval_view(request: &Value) -> ApprovalViewSp
 fn describe_claude_suggestion(
     suggestion: &Value,
     suppress_always: bool,
-) -> Option<(&'static str, String, String)> {
+    disambiguate_persist_rule: bool,
+) -> Option<(&'static str, String, Option<String>, String)> {
     let dest = suggestion["destination"].as_str().unwrap_or("session");
     let is_persist = matches!(dest, "localSettings" | "projectSettings" | "userSettings");
     if is_persist && suppress_always {
@@ -1080,8 +1177,12 @@ fn describe_claude_suggestion(
 
     match suggestion["type"].as_str().unwrap_or("") {
         "addRules" => {
-            if let Some((label, desc)) = persist_copy {
-                return Some((scope, label.to_owned(), desc.to_owned()));
+            // 安全边界：仅投影 allow 行为的规则到允许轨道，防止 behavior: "deny" 误入允许菜单。
+            if suggestion["behavior"]
+                .as_str()
+                .is_some_and(|b| b != "allow")
+            {
+                return None;
             }
             let first_rule = suggestion["rules"].as_array().and_then(|arr| arr.first());
             let rule_tool = first_rule
@@ -1090,20 +1191,46 @@ fn describe_claude_suggestion(
             let rule_content = first_rule
                 .and_then(|r| non_empty_str(&r["ruleContent"]))
                 .unwrap_or("");
-            let label = if !rule_content.is_empty() {
-                if rule_tool == "Bash" {
-                    format!("允许同类命令（{}）", truncate_inline(rule_content, 44))
-                } else if !rule_tool.is_empty() {
-                    format!("允许 {rule_tool}（{}）", truncate_inline(rule_content, 40))
+            if let Some((base_label, desc)) = persist_copy {
+                let (label, opt_title) = if !rule_content.is_empty() {
+                    let full = format!("{base_label}（{rule_content}）");
+                    if disambiguate_persist_rule {
+                        let short =
+                            format!("{base_label}（{}）", truncate_inline(rule_content, 36));
+                        let title = (full != short).then_some(full);
+                        (short, title)
+                    } else {
+                        (base_label.to_owned(), Some(full))
+                    }
                 } else {
-                    format!("允许 {}", truncate_inline(rule_content, 48))
+                    (base_label.to_owned(), None)
+                };
+                return Some((scope, label, opt_title, desc.to_owned()));
+            }
+            let (label, opt_title) = if !rule_content.is_empty() {
+                if rule_tool == "Bash" {
+                    let short = format!("允许同类命令（{}）", truncate_inline(rule_content, 44));
+                    let full = format!("允许同类命令（{rule_content}）");
+                    let title = (full != short).then_some(full);
+                    (short, title)
+                } else if !rule_tool.is_empty() {
+                    let short =
+                        format!("允许 {rule_tool}（{}）", truncate_inline(rule_content, 40));
+                    let full = format!("允许 {rule_tool}（{rule_content}）");
+                    let title = (full != short).then_some(full);
+                    (short, title)
+                } else {
+                    let short = format!("允许 {}", truncate_inline(rule_content, 48));
+                    let full = format!("允许 {rule_content}");
+                    let title = (full != short).then_some(full);
+                    (short, title)
                 }
             } else if !rule_tool.is_empty() {
-                format!("允许 {rule_tool}")
+                (format!("允许 {rule_tool}"), None)
             } else {
-                "允许同类操作".to_owned()
+                ("允许同类操作".to_owned(), None)
             };
-            Some((scope, label, "后续匹配规则不再询问".to_owned()))
+            Some((scope, label, opt_title, "后续匹配规则不再询问".to_owned()))
         }
         "addDirectories" => {
             let dirs: Vec<&str> = suggestion["directories"]
@@ -1112,19 +1239,30 @@ fn describe_claude_suggestion(
                 .flatten()
                 .filter_map(non_empty_str)
                 .collect();
+            let full_dirs = dirs.join(", ");
             let dir_summary = if dirs.is_empty() {
                 "所选目录".to_owned()
             } else {
-                truncate_inline(&dirs.join(", "), 48)
+                truncate_inline(&full_dirs, 48)
             };
             if let Some((label, desc)) = persist_copy {
-                return Some((scope, format!("{label}（{dir_summary}）"), desc.to_owned()));
+                let short = format!("{label}（{dir_summary}）");
+                let full = if dirs.is_empty() {
+                    short.clone()
+                } else {
+                    format!("{label}（{full_dirs}）")
+                };
+                let title = (full != short).then_some(full);
+                return Some((scope, short, title, desc.to_owned()));
             }
-            Some((
-                scope,
-                format!("允许访问目录 {dir_summary}"),
-                "后续不再询问".to_owned(),
-            ))
+            let short = format!("允许访问目录 {dir_summary}");
+            let full = if dirs.is_empty() {
+                short.clone()
+            } else {
+                format!("允许访问目录 {full_dirs}")
+            };
+            let title = (full != short).then_some(full);
+            Some((scope, short, title, "后续不再询问".to_owned()))
         }
         "setMode" => {
             let mode = suggestion["mode"].as_str().unwrap_or("");
@@ -1141,9 +1279,9 @@ fn describe_claude_suggestion(
                 _ => return None,
             };
             if let Some((_, pdesc)) = persist_copy {
-                Some((scope, label, pdesc.to_owned()))
+                Some((scope, label, None, pdesc.to_owned()))
             } else {
-                Some((scope, label, desc))
+                Some((scope, label, None, desc))
             }
         }
         _ => None,
@@ -1284,7 +1422,9 @@ mod tests {
         });
         let view = build_claude_tool_approval_view(&req);
         assert_eq!(view.category, "file");
-        assert_eq!(view.title, "允许读取 /tmp/a.txt？");
+        assert_eq!(view.title, "允许读取以下文件？");
+        assert_eq!(view.files.len(), 1);
+        assert_eq!(view.files[0].path, "/tmp/a.txt");
         assert_eq!(
             view.description.as_deref(),
             Some("Path is outside allowed working directories")
@@ -1300,6 +1440,107 @@ mod tests {
             view.options
                 .iter()
                 .any(|o| o.scope == "persist" && o.label == "写入仓库共享设置")
+        );
+    }
+
+    #[test]
+    fn codex_mcp_unsupported_and_permissions_and_long_title_guards() {
+        // 1) executionBound MCP 请求绝不下发白名单选项，防止绕过原生客户端核对边界。
+        let mut exec_bound = json!({
+            "id": 10,
+            "method": "mcpServer/elicitation/request",
+            "params": {
+                "threadId": "t1",
+                "mode": "form",
+                "serverName": "codex_apps",
+                "_meta": {
+                    "codex_approval_kind": "mcp_tool_call",
+                    "connector_id": "connector_20205bf7d4e99a89d7154bb849718324",
+                    "tool_params": {},
+                    "persist": ["session"]
+                }
+            }
+        });
+        enrich_codex_approval_request(&mut exec_bound, None);
+        assert!(exec_bound["params"].get("approvalOptions").is_none());
+        assert!(resolve_private_option_payload(&exec_bound, "accept").is_none());
+
+        // 2) item/permissions/requestApproval 归类为 permission，不得误归类为 mcp。
+        let mut perm = json!({
+            "id": 11,
+            "method": "item/permissions/requestApproval",
+            "params": { "threadId": "t1", "permissions": { "network": true } }
+        });
+        enrich_codex_approval_request(&mut perm, None);
+        assert_eq!(perm["params"]["approvalCategory"], "permission");
+
+        // 3) 超长 execpolicy 命令截断 label 但完整保留未截断 title 供悬停查看。
+        let long_prefix = vec![
+            "npm",
+            "--prefix",
+            "apps/elves-management",
+            "run",
+            "build:manager",
+            "--",
+            "--mode",
+            "production",
+            "--outDir",
+            "dist/manager/release",
+        ];
+        let mut long_cmd = json!({
+            "id": 12,
+            "method": "item/commandExecution/requestApproval",
+            "params": {
+                "threadId": "t1",
+                "command": long_prefix.join(" "),
+                "availableDecisions": [
+                    "accept",
+                    { "acceptWithExecpolicyAmendment": { "execpolicy_amendment": long_prefix } },
+                    "cancel"
+                ]
+            }
+        });
+        enrich_codex_approval_request(&mut long_cmd, None);
+        let exec_opt = long_cmd["params"]["approvalOptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["optionId"] == "execpolicy_0")
+            .unwrap();
+        assert!(exec_opt["label"].as_str().unwrap().ends_with('…'));
+        assert_eq!(
+            exec_opt["title"].as_str().unwrap(),
+            format!("始终允许 {}", long_prefix.join(" "))
+        );
+    }
+
+    #[test]
+    fn claude_suggestions_reject_deny_rules_and_disambiguate_same_destination() {
+        let req = json!({
+            "subtype": "can_use_tool",
+            "tool_name": "Bash",
+            "input": { "command": "npm test" },
+            "permission_suggestions": [
+                { "type": "addRules", "behavior": "deny", "destination": "session", "rules": [{ "toolName": "Bash", "ruleContent": "rm:*" }] },
+                { "type": "addRules", "behavior": "allow", "destination": "localSettings", "rules": [{ "toolName": "Bash", "ruleContent": "npm test:*" }] },
+                { "type": "addRules", "behavior": "allow", "destination": "localSettings", "rules": [{ "toolName": "Bash", "ruleContent": "npm run build:*" }] }
+            ]
+        });
+        let view = build_claude_tool_approval_view(&req);
+        assert!(
+            !view.options.iter().any(|o| o.option_id == "suggestion_0"),
+            "behavior=deny 规则不得混入允许菜单"
+        );
+        let persist_labels: Vec<&str> = view
+            .options
+            .iter()
+            .filter(|o| o.scope == "persist")
+            .map(|o| o.label.as_str())
+            .collect();
+        assert_eq!(persist_labels.len(), 2);
+        assert_ne!(
+            persist_labels[0], persist_labels[1],
+            "同目标多条持久规则必须自动消歧"
         );
     }
 

@@ -670,7 +670,13 @@ export function classifyProtocolRequests(
     let kind: ProtocolApprovalKind = "unknown";
     const explicitCategory = typeof params?.approvalCategory === "string" ? params.approvalCategory : "";
     if (params && isPlainRecord(params.nativeDialog)) kind = "native_dialog";
-    else if (explicitCategory === "command" || explicitCategory === "file" || explicitCategory === "network" || explicitCategory === "mcp") {
+    else if (
+      explicitCategory === "command" ||
+      explicitCategory === "file" ||
+      explicitCategory === "network" ||
+      explicitCategory === "mcp" ||
+      explicitCategory === "permission"
+    ) {
       kind = explicitCategory;
     } else if (request.method === "item/commandExecution/requestApproval") {
       kind = params && isPlainRecord(params.networkApprovalContext) ? "network" : "command";

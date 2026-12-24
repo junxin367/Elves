@@ -3575,10 +3575,14 @@ function projectApprovalDockEntry(entry: ReceiptApprovalEntry, arrivalIndex: num
     p.nativeDialog && typeof p.nativeDialog === "object" && !Array.isArray(p.nativeDialog) ? (p.nativeDialog as Record<string, unknown>) : null;
   const explicitCategory = readNonEmptyString(p.approvalCategory);
   // 按 6072e9be6 恢复（LP-0455/LP-0460）：保留 native_dialog 与 unknown，不将未知请求兜底降级为 permission。
-  // OPT-020：优先使用后端三实例统一投影的 approvalCategory（command / file / network / mcp）。
+  // OPT-020：优先使用后端三实例统一投影的 approvalCategory（command / file / network / mcp / permission）。
   const kind: ApprovalRequestItem["kind"] = rawNativeDialog
     ? "native_dialog"
-    : explicitCategory === "command" || explicitCategory === "file" || explicitCategory === "network" || explicitCategory === "mcp"
+    : explicitCategory === "command" ||
+        explicitCategory === "file" ||
+        explicitCategory === "network" ||
+        explicitCategory === "mcp" ||
+        explicitCategory === "permission"
       ? explicitCategory
       : rawKind === "command" ||
           rawKind === "file" ||
@@ -3685,6 +3689,7 @@ function projectApprovalDockEntry(entry: ReceiptApprovalEntry, arrivalIndex: num
                 : null;
       if (!optionId || !label || !track || !scope || seenStructuredIds.has(optionId)) return null;
       seenStructuredIds.add(optionId);
+      const optTitle = readNonEmptyString(opt.title);
       return {
         optionId,
         track,
@@ -3692,6 +3697,7 @@ function projectApprovalDockEntry(entry: ReceiptApprovalEntry, arrivalIndex: num
         ...(opt.primary === true ? { primary: true as const } : {}),
         ...(opt.danger === true ? { danger: true as const } : {}),
         label,
+        ...(optTitle && optTitle !== label ? { title: optTitle } : {}),
         ...(readNonEmptyString(opt.description) ? { description: readNonEmptyString(opt.description) } : {}),
       };
     })

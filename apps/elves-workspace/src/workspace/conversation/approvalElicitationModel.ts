@@ -46,6 +46,8 @@ export interface ApprovalStructuredOption {
   readonly primary?: boolean;
   readonly danger?: boolean;
   readonly label: string;
+  /** 可选完整未截断悬停提示（仅超长命令或规则前缀被截断时提供）。 */
+  readonly title?: string;
   readonly description?: string;
 }
 

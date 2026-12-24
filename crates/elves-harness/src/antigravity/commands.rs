@@ -1652,10 +1652,16 @@ impl Antigravity {
             return Err(error(409, "问题所属的原生连接已变化，请重新核对"));
         }
         let reply = pending.reply(action, payload)?;
-        let should_cancel_turn = matches!(
-            &pending.kind,
-            PendingRequestKind::Permission(mapped) if !mapped.is_user_input
-        ) && reply["outcome"]["outcome"] == "cancelled";
+        // OPT-020 边界守卫：仅用户显式请求「取消本轮」时才紧跟发送 session/cancel，
+        // 避免非法/防越权兜底返回的 outcome: "cancelled" 误杀整轮执行。
+        let explicit_cancel = payload["decision"].as_str() == Some("cancel")
+            || payload["optionId"].as_str() == Some("__cancel__");
+        let should_cancel_turn = explicit_cancel
+            && matches!(
+                &pending.kind,
+                PendingRequestKind::Permission(mapped) if !mapped.is_user_input
+            )
+            && reply["outcome"]["outcome"] == "cancelled";
         let question_answers = match &pending.kind {
             PendingRequestKind::Form(form) => form.answers_summary(&reply),
             PendingRequestKind::Permission(mapped) => {
