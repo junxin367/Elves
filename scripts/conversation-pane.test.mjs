@@ -3355,39 +3355,84 @@ test("[LP-0621] 已发送用户消息四层结构 threadCwd 去重、缺失本�
     assert.deepEqual(stepParts, directParts, `backend=${backend ?? "default"} 经 projectTurnsToTranscript 投影的工具结果占位应一致`);
   }
 
-  // 3) 分支 3：type === "error" 匹配 Reconnecting X/Y -> 无 additionalDetails 渲染纯 div.reconnecting-status.is-plain；有详情渲染 <details class="reconnecting-status muted">
-  const projectedReconnect = viewProjectors.projectTurnsToTranscript([
-    {
-      id: "t-reconn-1",
-      status: "inProgress",
-      items: [
-        { id: "err-r1", type: "error", message: "Reconnecting... 2/5" },
-        { id: "err-r2", type: "error", message: "Reconnecting 1 / 3", additionalDetails: "连接重置 https://status.example.com/health" },
-      ],
-    },
-  ]);
-  const plainItem = projectedReconnect.find(it => it.id === "err-r1");
-  const detailItem = projectedReconnect.find(it => it.id === "err-r2");
-  assert.equal(plainItem?.reconnectingStatus?.label, "正在重新连接 2/5");
-  assert.equal(plainItem?.reconnectingStatus?.detail, "");
-  assert.equal(detailItem?.reconnectingStatus?.label, "正在重新连接 1/3");
-  assert.equal(detailItem?.reconnectingStatus?.detail, "连接重置 https://status.example.com/health");
+  // 3) 分支 3：type === "error" 匹配 Reconnecting X/Y -> 轮次运行中归入同一 ActivityGroup（不拆分独立 item 亦不追加空 pending-thinking）；
+  //    尚未产出任何真实步骤/正文时隐藏「已处理 X秒」摘要头与「正在思考」，无 additionalDetails 渲染纯 div.reconnecting-status.is-plain，有详情渲染 <details class="reconnecting-status muted">；
+  //    若重连前已有已完成工具步骤，保持单一活动组展示「已处理 X秒」、收敛前置步骤为静止汇总，并在同组末尾显示「正在重新连接 X/Y」且不重复出现「正在思考」。
+  const projectedReconnect = viewProjectors.projectTurnsToTranscript(
+    [
+      {
+        id: "t-reconn-1",
+        status: "inProgress",
+        turnStartedAtMs: 1_000,
+        items: [
+          { id: "u-r1", type: "userMessage", content: [{ type: "text", text: "1" }] },
+          { id: "err-r1", type: "error", message: "Reconnecting... 2/5" },
+          { id: "err-r2", type: "error", message: "Reconnecting 1 / 3", additionalDetails: "连接重置 https://status.example.com/health" },
+        ],
+      },
+    ],
+    { nowMs: 15_000, threadRunning: true },
+  );
+  assert.deepEqual(
+    projectedReconnect.map(it => it.role),
+    ["user", "activity"],
+    "纯重连运行中轮次不得在重连条下方再追加第二个 pending-thinking 活动组",
+  );
+  const reconnectActivity = projectedReconnect[1];
+  assert.equal(reconnectActivity.activityShowSummary, false, "尚未建立连接产出步骤前不得同时显示「已处理 X秒」");
+  assert.equal(reconnectActivity.activityStartedAtMs, null, "纯重连阶段不启动活动耗时滴答计时器");
+  const plainEntry = reconnectActivity.activityEntries?.find(e => e.kind === "error" && e.id === "err-r1");
+  const detailEntry = reconnectActivity.activityEntries?.find(e => e.kind === "error" && e.id === "err-r2");
+  assert.equal(plainEntry?.reconnectingStatus?.label, "正在重新连接 2/5");
+  assert.equal(plainEntry?.reconnectingStatus?.detail, "");
+  assert.equal(detailEntry?.reconnectingStatus?.label, "正在重新连接 1/3");
+  assert.equal(detailEntry?.reconnectingStatus?.detail, "连接重置 https://status.example.com/health");
 
   const baseRowProps = makeTestBaseRowProps({
-    isLastItem: false,
-    pane: makeMainPaneFixture("codex"),
+    isLastItem: true,
+    pane: makeMainPaneFixture("claude"),
     isRunning: true,
   });
-  const plainHtml = renderToStaticMarkup(rowMod.renderSpecialRoleRow({ ...baseRowProps, item: plainItem }));
-  assertMatches(plainHtml, /<div[^>]*class="reconnecting-status muted is-plain[^"]*"[^>]*>正在重新连接 2\/5<\/div>/);
-  assertNotMatches(plainHtml, /<details/, "无 additionalDetails 时不得渲染 <details>");
+  const pureReconnectHtml = renderToStaticMarkup(rowMod.renderSpecialRoleRow({ ...baseRowProps, item: reconnectActivity }));
+  assertMatches(pureReconnectHtml, /<div[^>]*class="reconnecting-status muted is-plain[^"]*"[^>]*>正在重新连接 2\/5<\/div>/);
+  assertMatches(pureReconnectHtml, /<details[^>]*class="reconnecting-status muted[^"]*"/);
+  assertMatches(pureReconnectHtml, /<summary[^>]*data-reconnect-label="正在重新连接 1\/3"/);
+  assertMatches(pureReconnectHtml, /data-reconnect-detail="连接重置 https:\/\/status\.example\.com\/health"[^>]*class="reconnecting-error[^"]*"/);
+  assertMatches(pureReconnectHtml, /href="https:\/\/status\.example\.com\/health"/, "重连错误详情中的 URL 必须链接化");
+  assertNotMatches(pureReconnectHtml, /正在思考/, "重连等待期间绝不能同时渲染「正在思考」");
+  assertNotMatches(pureReconnectHtml, /已处理/, "纯重连尚未产出任何活动时不得渲染可见「已处理」状态头");
+  assertNotMatches(pureReconnectHtml, /data-trailing-work-slot="true"/, "重连收尾时不得预留空白工作槽位");
 
-  const detailsHtml = renderToStaticMarkup(rowMod.renderSpecialRoleRow({ ...baseRowProps, item: detailItem }));
-  assertMatches(detailsHtml, /<details[^>]*class="reconnecting-status muted[^"]*"/);
-  assertMatches(detailsHtml, /<summary[^>]*data-reconnect-label="正在重新连接 1\/3"/);
-  assertMatches(detailsHtml, /正在重新连接 1\/3/);
-  assertMatches(detailsHtml, /data-reconnect-detail="连接重置 https:\/\/status\.example\.com\/health"[^>]*class="reconnecting-error[^"]*"/);
-  assertMatches(detailsHtml, /href="https:\/\/status\.example\.com\/health"/, "重连错误详情中的 URL 必须链接化");
+  // 3b) 中途重连（前序已有已完成命令步骤）-> 保持单个 ActivityGroup（显示「已处理 14秒」+ 静止「运行了命令」+「正在重新连接 3/10」），不劈裂、不闪「正在思考」
+  const baseNowMs = Date.now();
+  const midTurnReconnect = viewProjectors.projectTurnsToTranscript(
+    [
+      {
+        id: "t-reconn-mid",
+        status: "inProgress",
+        turnStartedAtMs: baseNowMs - 14_000,
+        items: [
+          { id: "u-mid", type: "userMessage", content: [{ type: "text", text: "运行检查" }] },
+          { id: "cmd-mid", type: "commandExecution", command: "cargo check", status: "completed", exitCode: 0 },
+          { id: "native-retry-t-reconn-mid", type: "error", message: "Reconnecting 3/10", additionalDetails: "2.1s 后重试" },
+        ],
+      },
+    ],
+    { nowMs: baseNowMs, threadRunning: true, backend: "claude" },
+  );
+  assert.deepEqual(
+    midTurnReconnect.map(it => it.role),
+    ["user", "activity"],
+    "中途重连必须保持在单个连续活动组内，不得劈成上下两段",
+  );
+  const midAct = midTurnReconnect[1];
+  assert.equal(midAct.activityShowSummary, true, "已有真实步骤执行后应保留本轮耗时头");
+  assert.equal(midAct.activityDurationMs, 14_000);
+  const midHtml = renderToStaticMarkup(rowMod.renderSpecialRoleRow({ ...baseRowProps, item: midAct }));
+  assertMatches(midHtml, /已处理 1[45]秒/);
+  assertMatches(midHtml, /运行了命令/);
+  assertMatches(midHtml, /正在重新连接 3\/10/);
+  assertNotMatches(midHtml, /正在思考/, "中途重连时前序已完成工具组与组尾均不得显示「正在思考」");
 });
 
 test("[activity-owns-live-tail] 同轮经自动压缩或模型切换拆段后前置已完成活动组不得误显示「正在思考」（保留顶部实时计时与并行运行态）", async () => {

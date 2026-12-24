@@ -142,6 +142,7 @@ export type ActivityExtraBodyEntry =
       readonly message: string;
       readonly additionalDetails?: string;
       readonly errorPayload?: TranscriptErrorPayload;
+      readonly reconnectingStatus?: ReconnectingStatusInfo;
     };
 
 export type ActivityBodyEntry = { readonly kind: "step"; readonly step: ActivityStepItem } | ActivityExtraBodyEntry;
@@ -3061,6 +3062,40 @@ function projectInlineErrorItem(raw: ThreadTurnItem, turnId: string): ExtendedTr
   };
 }
 
+function projectActivityErrorEntry(raw: ThreadTurnItem): Extract<ActivityExtraBodyEntry, { readonly kind: "error" }> {
+  const rawObj = raw as Record<string, unknown>;
+  const errText = readItemText(raw) || readNonEmptyString(rawObj.nativeMessage) || "执行出错";
+  const additionalDetails = readNonEmptyString(rawObj.additionalDetails);
+  const reconnectingStatus = parseReconnectingStatusItem(errText, additionalDetails);
+  return {
+    kind: "error",
+    id: raw.id,
+    message: errText,
+    additionalDetails,
+    errorPayload: buildStructuredErrorPayload(rawObj, errText, { isActivityError: true }),
+    ...(reconnectingStatus ? { reconnectingStatus } : {}),
+  };
+}
+
+function isReconnectingActivityEntry(entry: ActivityBodyEntry): boolean {
+  return entry.kind === "error" && Boolean(entry.reconnectingStatus ?? parseReconnectingStatusItem(entry.message, entry.additionalDetails));
+}
+
+function isPureReconnectingBeforeReply(
+  activityParts: readonly { readonly entries: readonly ActivityBodyEntry[] }[],
+  timelineFinalIndex: number,
+  hasHistoryLoad: boolean,
+  awaitingClaude: boolean,
+): boolean {
+  return (
+    timelineFinalIndex < 0 &&
+    !hasHistoryLoad &&
+    !awaitingClaude &&
+    activityParts.length > 0 &&
+    activityParts.every(part => part.entries.length > 0 && part.entries.every(isReconnectingActivityEntry))
+  );
+}
+
 function resolveSuppressWorkingPlaceholder(options?: ProjectTurnsOptions): boolean {
   const compacting = options?.compacting === true || options?.forkGate?.compacting === true || options?.retryGate?.compacting === true;
   if (compacting) return true;
@@ -3318,20 +3353,7 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
         continue;
       }
       if (raw.type === "error") {
-        if (timelineFinalIndex < 0) {
-          flushActivity();
-          content.push({ kind: "item", item: projectInlineErrorItem(raw, turn.id) });
-        } else {
-          const rawObj = raw as Record<string, unknown>;
-          const errText = readItemText(raw) || readNonEmptyString(rawObj.nativeMessage) || "执行出错";
-          workEntries.push({
-            kind: "error",
-            id: raw.id,
-            message: errText,
-            additionalDetails: readNonEmptyString(rawObj.additionalDetails),
-            errorPayload: buildStructuredErrorPayload(rawObj, errText, { isActivityError: true }),
-          });
-        }
+        workEntries.push(projectActivityErrorEntry(raw));
         continue;
       }
       const claudeReplies = extractClaudeQuestionReplies(raw);
@@ -3416,7 +3438,8 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
     }
 
     const activityParts = content.filter((part): part is Extract<TurnContentPart, { readonly kind: "activity" }> => part.kind === "activity");
-    const headerPart = timing.live ? activityParts[0] : activityParts.at(-1);
+    const pureReconnecting = isPureReconnectingBeforeReply(activityParts, timelineFinalIndex, hasHistoryLoad, awaitingClaude);
+    const headerPart = pureReconnecting ? undefined : timing.live ? activityParts[0] : activityParts.at(-1);
     const lastActivityPart = activityParts.at(-1);
     const deferWorkingBelow = pendingSteerings.length > 0;
     let activitySeq = 0;
@@ -3430,7 +3453,9 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
       const showSummary = part === headerPart;
       const collapsible = part.collapsible && showSummary;
       const ownsLiveTail = part === content.at(-1);
-      const reserveTrailingWorkSlot = timing.live && timelineFinalIndex < 0 && !deferWorkingBelow && ownsLiveTail && part === lastActivityPart;
+      const endsWithReconnecting = Boolean(part.entries.length > 0 && isReconnectingActivityEntry(part.entries[part.entries.length - 1]!));
+      const reserveTrailingWorkSlot =
+        timing.live && timelineFinalIndex < 0 && !deferWorkingBelow && !endsWithReconnecting && ownsLiveTail && part === lastActivityPart;
       const firstEntry = part.entries[0];
       const firstEntryId = firstEntry ? (firstEntry.kind === "step" ? firstEntry.step.id : firstEntry.id) : "";
       // 区分“带较早过程记录按钮的空占位”与“纯等待思考占位”，防止同轮存在 pendingSteering 时与底部 pending-thinking 键冲突覆盖。（LP-0051 按 6072e9be6 恢复）

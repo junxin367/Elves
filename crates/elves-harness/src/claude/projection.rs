@@ -1576,20 +1576,25 @@ pub(super) fn claude_retry_item(turn_id: &str, retry: &Value) -> Option<Value> {
     if attempt == 0 || max_retries == 0 {
         return None;
     }
-    let mut details = Vec::new();
-    if let Some(status) = retry["error_status"]
+    let status_code = retry["error_status"]
         .as_u64()
         .or_else(|| retry["errorStatus"].as_u64())
-        .filter(|code| (400..=599).contains(code))
-    {
+        .filter(|code| (400..=599).contains(code));
+    let mut details = Vec::new();
+    if let Some(status) = status_code {
         details.push(format!("HTTP {status}"));
     }
-    if let Some(err) = retry["error"].as_str().filter(|s| !s.trim().is_empty()) {
-        details.push(err.trim().to_owned());
+    if let Some(err) = retry["error"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"))
+    {
+        details.push(err.to_owned());
     }
     if let Some(delay_ms) = retry["retry_delay_ms"]
         .as_u64()
         .or_else(|| retry["retryDelayMs"].as_u64())
+        .or_else(|| retry["retryInMs"].as_u64())
         .filter(|ms| *ms > 0)
     {
         if delay_ms >= 1000 {
@@ -1608,10 +1613,7 @@ pub(super) fn claude_retry_item(turn_id: &str, retry: &Value) -> Option<Value> {
     if !details.is_empty() {
         item["additionalDetails"] = json!(details.join(" · "));
     }
-    if let Some(status) = retry["error_status"]
-        .as_u64()
-        .filter(|code| (400..=599).contains(code))
-    {
+    if let Some(status) = status_code {
         item["statusCode"] = json!(status);
     }
     Some(item)

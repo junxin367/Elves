@@ -124,7 +124,7 @@ function renderActivityExtraEntry(entry: ActivityExtraBodyEntry, props: MessageR
       />
     );
   }
-  const reconnecting = parseReconnectingStatusItem(entry.message, entry.additionalDetails);
+  const reconnecting = entry.reconnectingStatus ?? parseReconnectingStatusItem(entry.message, entry.additionalDetails);
   if (reconnecting) {
     return <ReconnectingStatusNotice itemId={entry.id} label={reconnecting.label} detail={reconnecting.detail} className="py-1" />;
   }

@@ -3958,6 +3958,30 @@ fn api_error_projects_to_turn_error_and_api_retry_updates_in_place() {
     assert_eq!(retry_item["type"], "error");
     assert_eq!(retry_item["message"], "Reconnecting 2/5");
     assert_eq!(retry_item["statusCode"], 529);
+    assert_eq!(
+        retry_item["additionalDetails"],
+        "HTTP 529 · overloaded_error · 2.0s 后重试"
+    );
+
+    // 1b) 无 HTTP 状态码且 error 为 SDK 兜底枚举 "unknown" 时过滤占位词，仅展示干净重试倒计时
+    let unknown_retry_frame = json!({
+        "clients": {"u1": "c1"},
+        "native_status": {"tempo": "active"},
+        "messages": [
+            {"type": "user", "uuid": "u1", "message": {"content": "1"}},
+            {"type": "system", "subtype": "api_retry", "attempt": 3, "max_retries": 10, "error_status": null, "error": "unknown", "retry_delay_ms": 2100}
+        ]
+    });
+    let unknown_turns = project_shared_history(&unknown_retry_frame, "conn");
+    let unknown_item = unknown_turns[0]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == "native-retry-c1")
+        .unwrap();
+    assert_eq!(unknown_item["message"], "Reconnecting 3/10");
+    assert_eq!(unknown_item["additionalDetails"], "2.1s 后重试");
+    assert!(unknown_item.get("statusCode").is_none());
 
     // 2) 收到 isApiErrorMessage 后写入 turn.error、置 failed，不投影为正常 agentMessage 且清除重连条
     let failed_frame = json!({
