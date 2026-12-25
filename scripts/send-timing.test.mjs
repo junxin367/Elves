@@ -1845,6 +1845,294 @@ test("LP-0499：上下文占用圆环 7 项指针/键盘交互（mouse-only 300m
   ctrl.dispose();
 });
 
+// 长期回归：防止 Base UI PopoverTrigger 的 useClick 与受控 hover/focus 态冲突导致“点击固定”反被关闭，
+// 以及防止 FloatingFocusManager 抢走 #prompt / 触发器焦点或在 body 获焦悬停关闭时异常回焦圆环。
+test("LP-0499：真实无头 Chromium 验收上下文气泡悬停/聚焦/点击固定与不抢焦行为", async () => {
+  const [
+    { mkdirSync, mkdtempSync, readFileSync: readLocalFile, rmSync, writeFileSync },
+    { default: http },
+    { default: reactPlugin },
+    { build: viteBuild },
+    { launchHeadlessBrowser },
+    { findHeadlessBrowserExecutable },
+    { serveHarnessStaticAsset },
+  ] = await Promise.all([
+    import("node:fs"),
+    import("node:http"),
+    import("@vitejs/plugin-react"),
+    import("vite"),
+    import("./harness-browser-cdp.mjs"),
+    import("./harness-browser-launcher.mjs"),
+    import("./harness-browser-static-server.mjs"),
+  ]);
+  const exePath = await findHeadlessBrowserExecutable();
+  assert.ok(exePath, "需要本机可用 Chromium / Edge 运行上下文气泡真实浏览器回归测试");
+  const workspaceRoot = path.join(REPO_ROOT, "apps/elves-workspace");
+  const uiPackageSrc = path.join(REPO_ROOT, "packages/elves-ui/src");
+  const tempRoot = path.join(REPO_ROOT, "temp");
+  mkdirSync(tempRoot, { recursive: true });
+  const tmpDir = mkdtempSync(path.join(tempRoot, "context-ring-test-"));
+  const entryPath = path.join(tmpDir, "entry.tsx");
+  const outDir = path.join(tmpDir, "dist");
+  const footerImport = path.join(workspaceRoot, "src/workspace/conversation/ComposerFooterBar.tsx").replaceAll("\\", "/");
+  writeFileSync(
+    entryPath,
+    `import React from "react";
+import { createRoot } from "react-dom/client";
+import { ContextUsageRingButton } from "${footerImport}";
+
+document.addEventListener("pointerdown", () => {
+  document.documentElement.dataset.inputModality = "pointer";
+}, true);
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Tab" || e.key === "Escape" || e.key === "Enter" || e.key === " ") {
+    document.documentElement.dataset.inputModality = "keyboard";
+  }
+}, true);
+
+createRoot(document.getElementById("root")!).render(
+  <div style={{ padding: 200 }}>
+    <textarea id="prompt" className="prompt-editor" aria-label="prompt" />
+    <div id="blank" style={{ width: 80, height: 40, marginTop: 12 }}>blank</div>
+    <div style={{ marginLeft: 300 }}>
+      <ContextUsageRingButton
+        contextWindowInfo={{
+          modelContextWindow: 600000,
+          last: { totalTokens: 120100 },
+        }}
+      />
+    </div>
+  </div>
+);
+`,
+    "utf8",
+  );
+
+  const html = `<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <title>Context Ring Test</title>
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/app/workspace-islands.css">
+</head>
+<body>
+  <div id="root"></div>
+  <script src="/bundle.js"></script>
+</body>
+</html>`;
+
+  let browser = null;
+  let server = null;
+  const prevNodeEnv = process.env.NODE_ENV;
+  try {
+    process.env.NODE_ENV = "production";
+    await viteBuild({
+      mode: "production",
+      configFile: false,
+      root: workspaceRoot,
+      logLevel: "error",
+      plugins: [reactPlugin()],
+      resolve: {
+        alias: [
+          { find: "@", replacement: path.resolve(workspaceRoot, "./src") },
+          { find: /^@elves\/ui\/styles\/(.*)$/, replacement: `${path.resolve(uiPackageSrc, "styles")}/$1` },
+          { find: /^@elves\/ui\/lib\/(.*)$/, replacement: `${path.resolve(uiPackageSrc, "lib")}/$1` },
+          { find: "@elves/ui", replacement: path.resolve(uiPackageSrc, "index.ts") },
+        ],
+      },
+      define: { "process.env.NODE_ENV": '"production"' },
+      build: {
+        outDir,
+        emptyOutDir: true,
+        minify: false,
+        lib: { entry: entryPath, formats: ["iife"], name: "ContextRingTest", fileName: () => "bundle.js" },
+      },
+    });
+    server = http.createServer(async (req, res) => {
+      const reqUrl = (req.url || "/").split("?")[0];
+      if (reqUrl === "/") {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(html);
+        return;
+      }
+      if (reqUrl === "/bundle.js") {
+        res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" });
+        res.end(readLocalFile(path.join(outDir, "bundle.js")));
+        return;
+      }
+      await serveHarnessStaticAsset(res, reqUrl);
+    });
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    const port = server.address().port;
+    browser = await launchHeadlessBrowser(exePath, { width: 1000, height: 700, prefix: "elves-context-ring-" });
+    const cdp = browser.cdp;
+    await cdp.navigateAndWaitLoad(`http://127.0.0.1:${port}/`);
+    const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+    await sleep(250);
+    const box = sel =>
+      cdp.eval(
+        `(() => { const el = document.querySelector(${JSON.stringify(sel)}); if (!el) return null; const r = el.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`,
+      );
+    const move = (x, y) => cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+    const click = async (x, y) => {
+      await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
+      await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
+    };
+    const pressKey = async (key, code, vk, text) => {
+      await cdp.send("Input.dispatchKeyEvent", {
+        type: text ? "keyDown" : "rawKeyDown",
+        key,
+        code,
+        windowsVirtualKeyCode: vk,
+        nativeVirtualKeyCode: vk,
+        ...(text ? { text, unmodifiedText: text } : {}),
+      });
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk });
+    };
+    const readState = () =>
+      cdp.eval(`(() => {
+        const p = document.querySelector('[data-role="context-usage-popover"]');
+        return {
+          present: Boolean(p),
+          ending: p?.hasAttribute("data-ending-style") || false,
+          active: document.activeElement?.getAttribute?.("data-role") || document.activeElement?.id || document.activeElement?.tagName || "",
+        };
+      })()`);
+
+    const ring = await box('[data-role="context-usage-ring"]');
+    const prompt = await box("#prompt");
+    const blank = await box("#blank");
+    const reset = async () => {
+      await click(prompt.x, prompt.y);
+      await sleep(300);
+      await move(10, 10);
+      await sleep(150);
+    };
+
+    // 1) 悬停打开（不抢 #prompt 焦点）后点击圆环必须转为固定，移出不关闭，再次点击关闭
+    await reset();
+    await move(ring.x, ring.y);
+    await sleep(400);
+    let state = await readState();
+    assert.equal(state.present, true);
+    assert.equal(state.active, "prompt", "悬停打开不得抢走 #prompt 焦点");
+    await click(ring.x, ring.y);
+    await sleep(300);
+    state = await readState();
+    assert.equal(state.present, true, "悬停打开后点击圆环必须转为固定，不得淡出关闭");
+    assert.equal(state.ending, false);
+    assert.equal(state.active, "prompt", "点击固定不得抢走 #prompt 焦点");
+    await move(10, 10);
+    await sleep(400);
+    state = await readState();
+    assert.equal(state.present, true, "固定态移开鼠标不得自动关闭");
+    await click(ring.x, ring.y);
+    await sleep(300);
+    state = await readState();
+    assert.equal(state.present, false, "固定态再次点击圆环必须关闭");
+
+    // 2) 悬停移出宽限期内点击圆环仍必须固定，点击外部关闭
+    await reset();
+    await move(ring.x, ring.y);
+    await sleep(400);
+    await move(10, 10);
+    await sleep(40);
+    await click(ring.x, ring.y);
+    await sleep(300);
+    state = await readState();
+    assert.equal(state.present, true, "移出宽限期内点击圆环必须固定");
+    await click(blank.x, blank.y);
+    await sleep(300);
+    state = await readState();
+    assert.equal(state.present, false, "点击外部必须关闭固定气泡");
+
+    // 3) 键盘聚焦即时打开且焦点留在圆环上；Enter 固定、移开不关、再按 Enter 关闭；鼠标点击亦可固定
+    await move(10, 10);
+    await cdp.eval(`document.documentElement.dataset.inputModality = "keyboard"; document.querySelector('[data-role="context-usage-ring"]').focus();`);
+    await sleep(100);
+    state = await readState();
+    assert.equal(state.present, true);
+    assert.equal(state.active, "context-usage-ring", "键盘聚焦打开时焦点必须留在触发器上");
+    await pressKey("Enter", "Enter", 13, "\r");
+    await sleep(250);
+    state = await readState();
+    assert.equal(state.present, true, "键盘聚焦打开后按 Enter 必须转为固定");
+    assert.equal(state.active, "context-usage-ring");
+    await pressKey("Enter", "Enter", 13, "\r");
+    await sleep(300);
+    state = await readState();
+    assert.equal(state.present, false, "固定态再按 Enter 必须关闭");
+    await cdp.eval(`document.documentElement.dataset.inputModality = "keyboard"; document.querySelector('[data-role="context-usage-ring"]').focus();`);
+    await sleep(100);
+    await click(ring.x, ring.y);
+    await sleep(300);
+    state = await readState();
+    assert.equal(state.present, true, "键盘聚焦打开后鼠标点击必须转为固定");
+    await move(10, 10);
+    await sleep(400);
+    assert.equal((await readState()).present, true);
+
+    // 4) 快速点击固定后按 Esc 关闭且焦点留在 #prompt
+    await reset();
+    await move(ring.x, ring.y);
+    await sleep(50);
+    await click(ring.x, ring.y);
+    await sleep(100);
+    assert.equal((await readState()).active, "prompt");
+    const pop = await box('[data-role="context-usage-popover"]');
+    await click(pop.x, pop.y);
+    await sleep(100);
+    await move(10, 10);
+    await sleep(400);
+    assert.equal((await readState()).present, true, "固定态点击气泡内容并移开后不得关闭");
+    await pressKey("Escape", "Escape", 27);
+    await sleep(300);
+    assert.equal((await readState()).present, false, "Esc 必须关闭气泡");
+    await reset();
+    await move(ring.x, ring.y);
+    await sleep(50);
+    await click(ring.x, ring.y);
+    await sleep(100);
+    await pressKey("Escape", "Escape", 27);
+    await sleep(300);
+    state = await readState();
+    assert.equal(state.present, false);
+    assert.equal(state.active, "prompt", "Esc 关闭固定气泡后焦点应继续留在 #prompt");
+
+    // 5) 悬停打开 -> 移入气泡保持可见 -> 移出自动关闭；body 获焦时不强行回焦圆环
+    await reset();
+    await move(ring.x, ring.y);
+    await sleep(400);
+    const hoverPop = await box('[data-role="context-usage-popover"]');
+    await move(hoverPop.x, hoverPop.y);
+    await sleep(200);
+    assert.equal((await readState()).present, true);
+    await move(10, 10);
+    await sleep(400);
+    state = await readState();
+    assert.equal(state.present, false, "未固定态离开气泡后必须自动关闭");
+    assert.equal(state.active, "prompt");
+    await cdp.eval("document.activeElement?.blur()");
+    await move(ring.x, ring.y);
+    await sleep(400);
+    assert.equal((await readState()).active, "BODY", "body 获焦时悬停打开不得抢焦点");
+    await move(10, 10);
+    await sleep(400);
+    state = await readState();
+    assert.equal(state.present, false);
+    assert.equal(state.active, "BODY", "body 获焦时悬停关闭不得回焦到圆环");
+
+    assert.deepEqual(cdp.exceptions, []);
+  } finally {
+    if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevNodeEnv;
+    await browser?.close();
+    server?.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 // 搬运旧用例 scripts/harness-ui-state/18-skills-effort-approval-deck.case.mjs:3114-3175 + 长草稿滚动位置保护
 test("LP-0506：+ 菜单开启目标后选区落目标标签之后并同步 DOM Selection（组合不抢焦），且重算高度保留阅读滚动位", async () => {
   const bridgeMod = await loadComposerSsrModule("/src/workspace/conversation/prosemirrorPromptBridge.ts");

@@ -143,7 +143,14 @@ export function ContextUsageRingButton({ contextWindowInfo, tokenUsage, classNam
             onFocus={() => interaction.onFocus()}
             onBlur={() => interaction.onBlur()}
             onPointerDown={event => interaction.onPointerDown(event)}
-            onClick={() => interaction.onClick()}
+            onClick={event => {
+              // Base UI useClick 在受控 open 由 hover 或键盘聚焦打开时看不到 openEvent，会误将“点击固定”反转为关闭并清零 pinned；
+              // 统一由 createContextUsageInteractionController 接管触发器点击（未开→固定，已开未固定→固定，已固定→关闭）。
+              if ("preventBaseUIHandler" in event && typeof event.preventBaseUIHandler === "function") {
+                event.preventBaseUIHandler();
+              }
+              interaction.onClick();
+            }}
             className={cn(
               // 用户要求（2026-12-17）：编辑器中上下文进度圆圈悬停时不显示 hover 背景。
               // 按 v0.1.3 基线还原（UIP-0233 手机/触屏连带，baseline-src style.css:1354）：粗指针触屏端同步使用 32×36px 点击热区。
@@ -169,6 +176,10 @@ export function ContextUsageRingButton({ contextWindowInfo, tokenUsage, classNam
         align="start"
         data-role="context-usage-popover"
         data-exit-motion="fade"
+        // 对齐基线 6072e9be6 popover="manual"：悬停、键盘聚焦与点击打开均不抢走输入框或触发器焦点，
+        // 关闭时也不主动回焦到触发器，避免焦点在输入框或 body 时被强行拉走。
+        initialFocus={false}
+        finalFocus={false}
         onPointerEnter={() => interaction.onTooltipPointerEnter()}
         onPointerLeave={() => interaction.onTooltipPointerLeave()}
         className="context-usage-tooltip w-max min-w-[min(140px,calc(100vw-16px))] max-w-[min(300px,calc(100vw-16px))] gap-[5px] overflow-auto rounded-[var(--radius-popup,12px)] border border-line bg-control px-3 py-2.5 text-[length:calc(var(--font-size,14px)*0.8)] leading-[1.6] [overflow-wrap:anywhere]"
