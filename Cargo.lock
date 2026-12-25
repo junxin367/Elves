@@ -1243,7 +1243,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "elves"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1277,11 +1277,11 @@ dependencies = [
 
 [[package]]
 name = "elves-assets"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "elves-callback"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "elves-core",
  "serde_json",
@@ -1290,7 +1290,7 @@ dependencies = [
 
 [[package]]
 name = "elves-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -1332,7 +1332,7 @@ dependencies = [
 
 [[package]]
 name = "elves-harness"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -1387,7 +1387,7 @@ dependencies = [
 
 [[package]]
 name = "elves-manager"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "elves-core",
@@ -1404,7 +1404,7 @@ dependencies = [
 
 [[package]]
 name = "elves-protocol-types"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1412,7 +1412,7 @@ dependencies = [
 
 [[package]]
 name = "elves-session-store"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "elves-protocol-types",
@@ -1426,7 +1426,7 @@ dependencies = [
 
 [[package]]
 name = "elves-unpack"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ruzstd",
  "sha2",
