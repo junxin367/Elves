@@ -909,7 +909,7 @@ function makeCodexSettingsPayload(overrides = {}) {
       hiddenModelIds: [],
       compactionModelEnabled: false,
       compactionModel: "session",
-      compactionModelMode: "always",
+      compactionModelMode: "cache_expired",
     },
     models: [{ model: "gpt-5", displayName: "GPT-5", hiddenByInstance: false, supportedReasoningEfforts: [{ reasoningEffort: "high" }] }],
     extraSettings: [],
@@ -934,10 +934,10 @@ function makeCompactionModelExtra(enabledValue) {
     enabledKey: "compactionModelEnabled",
     enabledValue,
     modeKey: "compactionModelMode",
-    modeValue: "always",
+    modeValue: "cache_expired",
     modeOptions: [
-      { value: "always", label: "默认使用", description: "手动压缩时始终切换" },
       { value: "cache_expired", label: "缓存失效使用", description: "无有效缓存时切换" },
+      { value: "always", label: "默认使用", description: "手动压缩时始终切换" },
     ],
     options: [
       { value: "session", label: "跟随会话模型" },
@@ -1114,7 +1114,7 @@ test("LP-0705 实例开关保留原生默认 indeterminate 三态，且退出登
 
 test("LP-0706 手动压缩模型策略控件具备策略提示与键盘展开，手机端开关位于首行右侧，且工具记忆保留原生默认三态（旧用例 01-navigation-settings）", async () => {
   const disabledPayload = makeCodexSettingsPayload({
-    settings: { compactionModelEnabled: false, compactionModel: "session", compactionModelMode: "always", memories: true, memoriesAllowTools: null },
+    settings: { compactionModelEnabled: false, compactionModel: "session", compactionModelMode: "cache_expired", memories: true, memoriesAllowTools: null },
     extraSettings: [makeCompactionModelExtra(false)],
   });
   await mountInstancesFixture({
@@ -1148,10 +1148,10 @@ test("LP-0706 手动压缩模型策略控件具备策略提示与键盘展开，
   assert.equal(disabledCheck.modeDisabled, true);
   assert.equal(disabledCheck.modelDisabled, true);
   assert.equal(disabledCheck.modeHasPopup, "menu");
-  assert.equal(disabledCheck.modeAriaDesc, "当前策略：默认使用");
-  assert.equal(disabledCheck.modeTitle, "手动压缩模型策略：默认使用 · 手动压缩时始终切换");
+  assert.equal(disabledCheck.modeAriaDesc, "当前策略：缓存失效使用");
+  assert.equal(disabledCheck.modeTitle, "手动压缩模型策略：缓存失效使用 · 无有效缓存时切换");
 
-  // 开启独立开关后，通过键盘 End 展开策略菜单并聚焦末项，点击切换为 cache_expired
+  // 开启独立开关后，通过键盘 End 展开策略菜单并聚焦末项，点击切换为 always
   await sharedBrowser.cdp.eval("document.querySelector('[aria-label=\"启用手动压缩模型\"]').click()");
   await sharedBrowser.waitFor("document.getElementById('settings-general-compactionModelMode')?.disabled === false");
   await sharedBrowser.cdp.eval(`(() => {
@@ -1164,15 +1164,34 @@ test("LP-0706 手动压缩模型策略控件具备策略提示与键盘展开，
     const active = document.activeElement;
     return active?.getAttribute("aria-label") || (active?.textContent || "").trim();
   })()`);
-  assert.equal(focusedMenuLabel, "缓存失效使用", "按 End 键打开策略菜单时应定位到末项");
+  assert.equal(focusedMenuLabel, "默认使用", "按 End 键打开策略菜单时应定位到末项");
   await sharedBrowser.cdp.eval(`(() => {
     const items = [...document.querySelectorAll('[role="menu"] [role^="menuitem"]')];
     items[1]?.click();
   })()`);
-  await sharedBrowser.waitFor("window.__SETTINGS_TEST__.saved.some(s => s.compactionModelMode === 'cache_expired')");
+  await sharedBrowser.waitFor("window.__SETTINGS_TEST__.saved.some(s => s.compactionModelMode === 'always')");
   assert.equal(
     await sharedBrowser.cdp.eval("document.getElementById('settings-general-compactionModelMode')?.getAttribute('aria-description')"),
-    "当前策略：缓存失效使用",
+    "当前策略：默认使用",
+  );
+
+  // 菜单展开期间关闭开关并重新开启，策略菜单不得意外自动弹出
+  await sharedBrowser.cdp.eval(`(() => {
+    const mode = document.getElementById("settings-general-compactionModelMode");
+    mode.focus();
+    mode.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true, cancelable: true }));
+  })()`);
+  await sharedBrowser.waitFor('Boolean(document.querySelector(\'[role="menu"] [role^="menuitem"]\'))');
+  await sharedBrowser.cdp.eval("document.querySelector('[aria-label=\"启用手动压缩模型\"]').click()");
+  await sharedBrowser.waitFor("document.getElementById('settings-general-compactionModelMode')?.disabled === true");
+  await sharedBrowser.waitFor('!document.querySelector(\'[role="menu"] [role^="menuitem"]\')');
+  await sharedBrowser.cdp.eval("document.querySelector('[aria-label=\"启用手动压缩模型\"]').click()");
+  await sharedBrowser.waitFor("document.getElementById('settings-general-compactionModelMode')?.disabled === false");
+  await new Promise(r => setTimeout(r, 80));
+  assert.equal(
+    await sharedBrowser.cdp.eval('Boolean(document.querySelector(\'[role="menu"] [role^="menuitem"]\'))'),
+    false,
+    "重新开启手动压缩模型开关后，此前被禁用的策略菜单不得自动弹出",
   );
 
   // 手机端（390px）：开关位于首行右侧与标题同行，模型与策略控件落在次行

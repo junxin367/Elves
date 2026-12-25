@@ -389,6 +389,9 @@ function CompactionModelCompoundRow({
   const modeOptions = option.modeOptions ?? [];
   const rawMode = (modeKey ? values[modeKey] : undefined) ?? option.modeValue ?? modeOptions[0]?.value ?? "";
   const modeValue = typeof rawMode === "string" ? rawMode : String(rawMode);
+  const currentMode = modeOptions.find(choice => choice.value === modeValue) ?? modeOptions[0] ?? null;
+  // 当空串或未匹配策略值回退显示首项时，菜单勾选态与点击去重须同步对齐当前展示项。
+  const effectiveModeValue = currentMode?.value ?? modeValue;
   const modelValue = typeof values[option.id] === "string" && values[option.id] ? String(values[option.id]) : "session";
 
   const modelChoices = useMemo<SelectOption<string>[]>(() => {
@@ -408,14 +411,21 @@ function CompactionModelCompoundRow({
         label: choice.label,
         description: choice.description || undefined,
         role: "menuitemradio",
-        selected: choice.value === modeValue,
+        selected: choice.value === effectiveModeValue,
       })),
-    [modeOptions, modeValue],
+    [modeOptions, effectiveModeValue],
   );
-  const currentMode = modeOptions.find(choice => choice.value === modeValue) ?? modeOptions[0] ?? null;
   const [modeOpen, setModeOpen] = useState(false);
   const pendingModeEdgeRef = useRef<"first" | "last" | null>(null);
   const modeAriaLabel = `${option.label}使用策略`;
+  const modeDisabled = disabled || !enabled;
+
+  useEffect(() => {
+    // 菜单展开期间若开关被关闭或行转为只读禁用，必须复位内部展开态，避免恢复可用时意外自动弹出。
+    if (!modeDisabled) return;
+    pendingModeEdgeRef.current = null;
+    if (modeOpen) setModeOpen(false);
+  }, [modeDisabled, modeOpen]);
 
   useEffect(() => {
     if (!modeOpen || !pendingModeEdgeRef.current) return;
@@ -435,7 +445,6 @@ function CompactionModelCompoundRow({
   // 用户要求「手动压缩模型」增加独立开关（默认关闭，避免默认就生效）：（LP-0706 按 6072e9be6 恢复）
   // 关闭时禁用模型与策略选择并保留已选配置；开启后右侧按 [模型 Select] [策略菜单按钮] [开关] 排列（手机端开关置于首行右侧）。
   // 同步核对 6072e9be6 assets/harness/features/settings/instance-settings.js:1118-1180 与 styles/features.css:1104-1109,1708-1723。
-  const modeDisabled = disabled || !enabled;
   return (
     <div
       data-compaction-model-row="true"
@@ -487,7 +496,7 @@ function CompactionModelCompoundRow({
             menuMinWidth={220}
             showCheck
             onSelect={item => {
-              if (item.id !== modeValue) onSave({ [modeKey]: item.id });
+              if (item.id !== effectiveModeValue) onSave({ [modeKey]: item.id });
             }}
             trigger={
               <button

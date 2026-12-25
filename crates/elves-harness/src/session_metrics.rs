@@ -58,6 +58,9 @@ pub(super) fn with_cache_expiry(mut metrics: Value, session_identity: &str) -> V
                 object.remove(field);
             }
         }
+        if !snapshot.model.trim().is_empty() {
+            metrics["cacheModel"] = json!(snapshot.model);
+        }
         add_cache_expiry(&mut metrics, snapshot.expiry);
     }
     metrics
@@ -110,32 +113,56 @@ fn add_cache_expiry(metrics: &mut Value, expiry: Option<CacheExpiry>) {
     object.insert("cacheExpirySource".to_owned(), json!(expiry.source));
 }
 
+fn is_antigravity_thought_suffix(rest: &str) -> bool {
+    matches!(
+        rest,
+        "-minimal"
+            | "-low"
+            | "-medium"
+            | "-high"
+            | "-xhigh"
+            | "-max"
+            | "-tiered-minimal"
+            | "-tiered-low"
+            | "-tiered-medium"
+            | "-tiered-high"
+            | "-tiered-xhigh"
+            | "-tiered-max"
+    )
+}
+
 fn cache_model_matches(observed: &str, current: &str) -> bool {
     let observed = observed.trim();
     let current = current.trim();
     if observed.is_empty() || current.is_empty() {
-        return true;
+        return false;
     }
     if observed.eq_ignore_ascii_case(current) {
         return true;
     }
-    // Antigravity 转录模型常带思考深度后缀（如 gemini-4-neon-high），匹配其基础模型名。
+    // 仅精确匹配 Antigravity 转录模型常见的思考深度后缀（如 -high、-tiered-high），
+    // 避免将 gpt-5.3-codex-mini 或 gemini-4-pro-preview 等不同模型误判为同模型热缓存。
     let obs_lower = observed.to_ascii_lowercase();
     let cur_lower = current.to_ascii_lowercase();
     obs_lower
         .strip_prefix(&cur_lower)
-        .is_some_and(|rest| rest.starts_with('-'))
+        .is_some_and(is_antigravity_thought_suffix)
 }
 
 /// 依据已有模型缓存倒计时判断当前会话模型是否处于有效缓存期内。
-/// 仅当存在明确未过期的缓存记录且归属当前模型时返回 `true`；过期、换模型或缺少缓存记录均视为缓存失效。
+/// 仅当存在明确未过期的缓存记录且归属当前模型时返回 `true`；过期、换模型、未知或缺少模型归属均视为缓存失效。
 pub(super) fn cache_is_valid(metrics: &Value, current_model: &str, now_ms: u64) -> bool {
     if !metrics.is_object() {
         return false;
     }
-    if let Some(observed) = metrics["cacheModel"].as_str()
-        && !cache_model_matches(observed, current_model)
-    {
+    let Some(observed) = metrics["cacheModel"]
+        .as_str()
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+    else {
+        return false;
+    };
+    if !cache_model_matches(observed, current_model) {
         return false;
     }
     if let Some(expires_at) = count(&metrics["cacheExpiresAtMs"]) {

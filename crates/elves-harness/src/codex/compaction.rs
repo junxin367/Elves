@@ -402,11 +402,8 @@ impl CodexHarness {
                             )
                             .await
                         {
-                            let _ = self.store.lock().await.commit(|data| {
-                                data.compaction_model_restores.remove(id);
-                                Ok(())
-                            });
-                            let _ = self
+                            // 先回滚原会话模型，仅在回滚成功后再清除待恢复标记，避免切换中途失败导致会话滞留错误模型。
+                            if self
                                 .reload_thread_with_model(
                                     id,
                                     &restore.original_model,
@@ -415,7 +412,14 @@ impl CodexHarness {
                                     Some(authorization),
                                     true,
                                 )
-                                .await;
+                                .await
+                                .is_ok()
+                            {
+                                let _ = self.store.lock().await.commit(|data| {
+                                    data.compaction_model_restores.remove(id);
+                                    Ok(())
+                                });
+                            }
                             return Err(error(
                                 503,
                                 &format!("切换压缩模型 {target_model} 失败，压缩未发出：{failure}"),

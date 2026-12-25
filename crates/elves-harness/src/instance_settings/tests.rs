@@ -1485,21 +1485,25 @@ fn unified_auto_compact_percent_rules_cover_codex_claude_and_antigravity() {
         {"model":"gpt-6.1-sol","displayName":"GPT-6.1 Sol"},
         {"model":"gpt-6.1-terra","displayName":"GPT-6.1 Terra"}
     ]});
-    // 未设置过偏好时：开关默认关闭、模型默认跟随会话模型、策略默认「默认使用」。
+    // 未设置过偏好时：开关默认关闭、模型默认跟随会话模型、策略默认「缓存失效使用」。
     let unset_pref = compaction_model_preference(dir.path(), "codex:unset").unwrap();
     assert_eq!(
         unset_pref,
         CompactionModelPreference {
             enabled: false,
             model: None,
-            mode: CompactionModelMode::Always,
+            mode: CompactionModelMode::CacheExpired,
         }
+    );
+    assert_eq!(
+        super::compaction_and_context::parse_compaction_model_mode(&json!("")).unwrap(),
+        CompactionModelMode::CacheExpired
     );
     let model_row = compaction_model_row(
         Some(&model_catalog),
         false,
         Some("gpt-6.1-sol"),
-        CompactionModelMode::Always,
+        CompactionModelMode::CacheExpired,
         false,
         None,
     );
@@ -1511,17 +1515,17 @@ fn unified_auto_compact_percent_rules_cover_codex_claude_and_antigravity() {
     assert_eq!(model_row["enabledValue"], false);
     assert_eq!(model_row["value"], "gpt-6.1-sol");
     assert_eq!(model_row["modeKey"], "compactionModelMode");
-    assert_eq!(model_row["modeValue"], "always");
+    assert_eq!(model_row["modeValue"], "cache_expired");
     assert_eq!(model_row["modeOptions"].as_array().unwrap().len(), 2);
-    assert_eq!(model_row["modeOptions"][0]["value"], "always");
+    assert_eq!(model_row["modeOptions"][0]["value"], "cache_expired");
     assert_eq!(
         model_row["modeOptions"][0]["description"],
-        "手动压缩时始终切换"
+        "无有效缓存时切换"
     );
-    assert_eq!(model_row["modeOptions"][1]["value"], "cache_expired");
+    assert_eq!(model_row["modeOptions"][1]["value"], "always");
     assert_eq!(
         model_row["modeOptions"][1]["description"],
-        "无有效缓存时切换"
+        "手动压缩时始终切换"
     );
     assert_eq!(model_row["options"].as_array().unwrap().len(), 3);
 
@@ -1573,7 +1577,7 @@ fn unified_auto_compact_percent_rules_cover_codex_claude_and_antigravity() {
             "instances": {
                 "codex:saved": {
                     "compactionModelEnabled": false,
-                    "compactionModelMode": "cache_expired"
+                    "compactionModelMode": "always"
                 }
             }
         }))
@@ -1583,7 +1587,7 @@ fn unified_auto_compact_percent_rules_cover_codex_claude_and_antigravity() {
     let preserved = compaction_model_preference(dir.path(), "codex:saved").unwrap();
     assert!(!preserved.enabled);
     assert_eq!(preserved.model, None);
-    assert_eq!(preserved.mode, CompactionModelMode::CacheExpired);
+    assert_eq!(preserved.mode, CompactionModelMode::Always);
     assert!(validate_compaction_model_choice(Some("gpt-6.1-sol"), Some(&model_catalog)).is_ok());
     assert!(validate_compaction_model_choice(Some("unknown-model"), Some(&model_catalog)).is_err());
 
@@ -1987,37 +1991,37 @@ async fn try_save_compaction_preference_validates_and_persists_all_keys() {
         .unwrap();
     assert!(!untouched);
 
-    // 三键独立保存与“跟随会话模型”清空（保留已保存策略）
+    // 三键独立保存与“跟随会话模型”清空（默认策略为缓存失效使用，显式保存的策略独立保留）
     let success_steps = [
         (
             json!({"compactionModelEnabled": true}),
             true,
             None,
-            CompactionModelMode::Always,
+            CompactionModelMode::CacheExpired,
         ),
         (
             json!({"compactionModel": "gpt-6.1-sol"}),
             true,
             Some("gpt-6.1-sol"),
-            CompactionModelMode::Always,
+            CompactionModelMode::CacheExpired,
         ),
         (
-            json!({"compactionModelMode": "cache_expired"}),
+            json!({"compactionModelMode": "always"}),
             true,
             Some("gpt-6.1-sol"),
-            CompactionModelMode::CacheExpired,
+            CompactionModelMode::Always,
         ),
         (
             json!({"compactionModel": "session"}),
             true,
             None,
-            CompactionModelMode::CacheExpired,
+            CompactionModelMode::Always,
         ),
         (
             json!({"compactionModelEnabled": false}),
             false,
             None,
-            CompactionModelMode::CacheExpired,
+            CompactionModelMode::Always,
         ),
     ];
     for (payload, expected_enabled, expected_model, expected_mode) in success_steps {

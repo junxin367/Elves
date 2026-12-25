@@ -24,7 +24,7 @@ const CONTEXT_WINDOW_MAX: u64 = 10_000_000;
 const ANTIGRAVITY_MIN_AUTO_COMPACT_VERSION: (u64, u64, u64) = (1, 5, 15);
 const MAX_CODEX_CATALOG_BYTES: usize = 4 * 1024 * 1024;
 
-// 用户要求「手动压缩模型」提供独立开关（默认关闭，避免默认就生效）与策略菜单（未设置时默认「默认使用」，可选「缓存失效使用」）；
+// 用户要求「手动压缩模型」提供独立开关（默认关闭，避免默认就生效）与策略菜单（「缓存失效使用」排第一位且为未设置时的默认值，可选「默认使用」）；
 // 开关、模型和策略三者独立保存，选择「跟随会话模型」或关闭开关不得改写已设置的策略。
 pub(crate) const COMPACTION_MODEL_MODE_CACHE_EXPIRED: &str = "cache_expired";
 pub(crate) const COMPACTION_MODEL_MODE_ALWAYS: &str = "always";
@@ -739,14 +739,16 @@ pub(super) fn parse_compaction_model(value: &Value) -> Result<Option<String>, Ap
 
 pub(super) fn parse_compaction_model_mode(value: &Value) -> Result<CompactionModelMode, ApiError> {
     if value.is_null() {
-        return Ok(CompactionModelMode::Always);
+        return Ok(CompactionModelMode::CacheExpired);
     }
     match value.as_str().map(str::trim) {
-        Some(COMPACTION_MODEL_MODE_ALWAYS) | Some("") => Ok(CompactionModelMode::Always),
-        Some(COMPACTION_MODEL_MODE_CACHE_EXPIRED) => Ok(CompactionModelMode::CacheExpired),
+        Some(COMPACTION_MODEL_MODE_CACHE_EXPIRED) | Some("") => {
+            Ok(CompactionModelMode::CacheExpired)
+        }
+        Some(COMPACTION_MODEL_MODE_ALWAYS) => Ok(CompactionModelMode::Always),
         _ => Err(ApiError::new(
             400,
-            "手动压缩模型策略仅支持“默认使用”或“缓存失效使用”",
+            "手动压缩模型策略仅支持“缓存失效使用”或“默认使用”",
         )),
     }
 }
@@ -875,7 +877,7 @@ pub(super) fn compaction_model_row(
 ) -> Value {
     // 用户要求所有会话实例的「缓存与压缩」统一提供「手动压缩模型」：
     // 独立开关默认关闭（避免默认就生效），关闭时禁用模型与策略选择并保留原值；
-    // 未设置过时模型默认「跟随会话模型」、策略默认「默认使用」，已设置过的策略不因改选模型而被重置。
+    // 未设置过时模型默认「跟随会话模型」、策略默认「缓存失效使用」且排在第一位，已设置过的策略不因改选模型或关闭开关而被重置。
     let mut options = vec![json!({"value": "session", "label": "跟随会话模型"})];
     let mut seen = BTreeSet::from(["session".to_owned()]);
     if let Some(rows) = catalog.and_then(|value| value["data"].as_array()) {
@@ -920,14 +922,14 @@ pub(super) fn compaction_model_row(
         // 用户要求策略下拉菜单描述保持简短，在窄弹层中单行显示，不重复外层说明。
         "modeOptions": [
             {
-                "value": COMPACTION_MODEL_MODE_ALWAYS,
-                "label": "默认使用",
-                "description": "手动压缩时始终切换"
-            },
-            {
                 "value": COMPACTION_MODEL_MODE_CACHE_EXPIRED,
                 "label": "缓存失效使用",
                 "description": "无有效缓存时切换"
+            },
+            {
+                "value": COMPACTION_MODEL_MODE_ALWAYS,
+                "label": "默认使用",
+                "description": "手动压缩时始终切换"
             }
         ],
         "readOnly": read_only,

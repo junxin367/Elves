@@ -692,21 +692,27 @@ impl Claude {
                     }
                     .await;
                     if let Err(failure) = switch_res {
-                        c.compaction_model_restore = None;
-                        let _ = self
-                            .change(|saved| {
-                                if let Some(current) = saved.conversations.get_mut(&id) {
-                                    current.compaction_model_restore = None;
-                                }
-                                Ok(())
-                            })
-                            .await;
-                        if !original_model.is_empty() {
-                            let _ = process
+                        // 仅在原模型已确认切回（或原模型为空）时清除恢复标记，避免 set_model 成功但等待超时的场景丢失回滚机会。
+                        let rolled_back = if original_model.is_empty() {
+                            true
+                        } else {
+                            process
                                 .control(
                                     json!({"subtype":"set_model","model":original_model}),
                                     Some(authorization),
                                 )
+                                .await
+                                .is_ok()
+                        };
+                        if rolled_back {
+                            c.compaction_model_restore = None;
+                            let _ = self
+                                .change(|saved| {
+                                    if let Some(current) = saved.conversations.get_mut(&id) {
+                                        current.compaction_model_restore = None;
+                                    }
+                                    Ok(())
+                                })
                                 .await;
                         }
                         return Err(failure);

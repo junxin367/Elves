@@ -891,6 +891,42 @@ fn session_metrics_cache_is_valid_checks_expiry_and_model_matching() {
         "gemini-4-neon",
         5_000
     ));
+    assert!(cache_is_valid(
+        &json!({"cacheModel": "gemini-4-hydrogen-tiered-high", "cacheExpiresAtMs": 10_000}),
+        "gemini-4-hydrogen",
+        5_000
+    ));
+    // 缺失或空模型归属、以及带非思考深度后缀的不同模型，均不得误判为当前模型热缓存。
+    assert!(!cache_is_valid(
+        &json!({"cacheExpiresAtMs": 10_000}),
+        "gpt-6.1-sol",
+        5_000
+    ));
+    assert!(!cache_is_valid(
+        &json!({"cacheModel": "", "cacheExpiresAtMs": 10_000}),
+        "gpt-6.1-sol",
+        5_000
+    ));
+    assert!(!cache_is_valid(
+        &json!({"cacheModel": "gpt-6.1-sol", "cacheExpiresAtMs": 10_000}),
+        "",
+        5_000
+    ));
+    assert!(!cache_is_valid(
+        &json!({"cacheModel": "gpt-5.3-codex-mini", "cacheExpiresAtMs": 10_000}),
+        "gpt-5.3-codex",
+        5_000
+    ));
+    assert!(!cache_is_valid(
+        &json!({"cacheModel": "gemini-4-pro-preview", "cacheExpiresAtMs": 10_000}),
+        "gemini-4-pro",
+        5_000
+    ));
+    assert!(!cache_is_valid(
+        &json!({"cacheModel": "gpt-6.1-sol-fast", "cacheExpiresAtMs": 10_000}),
+        "gpt-6.1-sol",
+        5_000
+    ));
 }
 
 #[test]

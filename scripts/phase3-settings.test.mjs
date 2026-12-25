@@ -1566,7 +1566,7 @@ test("基线 01/04/11/12/14/20 补齐：实例 8 区块响应校验、额外数�
         autoCompactThreshold: 80,
         compactionModelEnabled: true,
         compactionModel: "claude-haiku-4-5",
-        compactionModelMode: "default",
+        compactionModelMode: "cache_miss",
       },
       extraSettings: [
         {
@@ -1603,8 +1603,8 @@ test("基线 01/04/11/12/14/20 补齐：实例 8 区块响应校验、额外数�
           enabledKey: "compactionModelEnabled",
           modeKey: "compactionModelMode",
           modeOptions: [
-            { value: "default", label: "默认使用" },
             { value: "cache_miss", label: "缓存失效使用" },
+            { value: "default", label: "默认使用" },
           ],
           options: [{ value: "claude-haiku-4-5", label: "Haiku 4.5" }],
         },
