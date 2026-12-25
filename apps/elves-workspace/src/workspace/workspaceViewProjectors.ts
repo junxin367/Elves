@@ -22,7 +22,7 @@ import {
   skillScopeKey as protocolSkillScopeKey,
 } from "../protocol/composer/skill-catalog";
 import { resolveSkillTargetContext as protocolResolveSkillTargetContext } from "../protocol/composer/skill-context";
-import { compactionQueueSendReason } from "../protocol/conversation/compaction";
+import { COMPACTION_COPY, compactionQueueSendReason } from "../protocol/conversation/compaction";
 import { isVirtualSentTurn } from "../protocol/conversation/live-store";
 import { readMainSessionState } from "../protocol/core/pane-registry";
 import { transcriptEventTypes as PROTOCOL_TRANSCRIPT_EVENT_TYPES } from "../protocol/conversation/history-state";
@@ -1237,20 +1237,20 @@ function buildCompactionEventPresentation(item: TranscriptEventPayload): Transcr
   const queueReason =
     typeof item.compactionQueueSendReason === "string" ? item.compactionQueueSendReason : String(compactionQueueSendReason(item.threadId ?? undefined) || "");
   const lead = failed
-    ? "上下文压缩未完成，请查看原生会话中的错误。"
+    ? COMPACTION_COPY.failed
     : interrupted
-      ? "上下文压缩已中断，未确认成功完成。"
+      ? COMPACTION_COPY.interrupted
       : item.outcome === "noop"
-        ? "原生会话确认当前历史无需压缩。"
+        ? COMPACTION_COPY.noop
         : status === "unknown"
-          ? "尚未确认压缩结果，请重新读取原生状态；不会自动重发压缩请求。"
+          ? COMPACTION_COPY.unknown
           : compacting && item.phase === "stopping"
-            ? "已请求停止压缩，等待原生执行结束。"
+            ? COMPACTION_COPY.stopping
             : compacting
-              ? `正在缩短较早的会话上下文。${queueReason || "可继续编辑并发送普通消息，消息会加入原生队列，在压缩完成后执行。"}`
+              ? queueReason || COMPACTION_COPY.queueAllowed
               : ended
-                ? "已缩短较早的会话上下文，以便继续处理后续消息。"
-                : "尚未收到明确的压缩完成状态，请以原生会话为准。";
+                ? COMPACTION_COPY.completed
+                : COMPACTION_COPY.fallback;
   const model = sanitizeEventModelName(item.compactionModel) || sanitizeEventModelName(item.model);
   const modelSource = item.compactionModelSource || (item.backend === "antigravity" && item.source === "manual" ? "inferred" : "");
   // 用户要求压缩模型展示去除「（推定）」后缀，直接显示型号；保留「（指定）」与底层 compactionModelSource 证据等级用于合并防降级。

@@ -27,7 +27,7 @@ import { composerPrompt, serializeComposerPromptParts } from "../../protocol/com
 import { sendSyncSatisfied } from "../../protocol/composer/send-state";
 import { beginSendTiming, reportSendSubmitBlocked } from "../../protocol/composer/send-timing";
 import { evaluateSendSubmissionPolicy } from "../../protocol/composer/session-send-rules";
-import { compactionLocked, compactionQueueSendReason, currentCompaction } from "../../protocol/conversation/compaction";
+import { compactionLocked, compactionQueueSendReason, currentCompaction, resolveCompactionQueueBlockReason } from "../../protocol/conversation/compaction";
 import { clearThreadInlineError, setThreadInlineError } from "../../protocol/conversation/history-state";
 import { getMainConversationPane, readMainSessionState } from "../../protocol/core/pane-registry";
 import { session as protocolSession } from "../../protocol/core/state";
@@ -1130,35 +1130,26 @@ export function resolveCompactionSubmitBlockReason(input: {
   const effectiveCaps = input.capabilities ?? (protocolSession?.capabilities as Record<string, boolean | undefined> | undefined);
   if (tid && compactionLocked(tid)) {
     if (input.capabilities) {
-      if (isClaudeBackend && input.threadQueueCapability === true) return "";
       const current = currentCompaction(tid);
-      if (current.deviceId && protocolSession?.device?.id && current.deviceId !== protocolSession.device.id) {
-        return "压缩回执属于旧设备授权，可继续编辑草稿；请重新读取或在本机核对后再发送。";
-      }
-      if (current.state === "unknown") {
-        return "压缩结果仍待确认，可继续编辑草稿；不会自动重发压缩请求，请查回执、重新读取或在本机核对后再发送。";
-      }
-      if (current.state === "pending" && !current.acknowledged && !current.nativeConfirmed) {
-        return "正在提交压缩请求，可继续编辑草稿。";
-      }
-      if (input.capabilities.compactionQueueSend !== true) {
-        return "当前服务尚不支持压缩期间发送排队消息，可继续编辑草稿；请更新远程服务或等待压缩完成。";
-      }
-      return "";
+      return resolveCompactionQueueBlockReason({
+        isClaudeWithNativeQueue: isClaudeBackend && input.threadQueueCapability === true,
+        deviceId: current.deviceId,
+        currentDeviceId: protocolSession?.device?.id,
+        requireKnownCurrentDevice: true,
+        state: current.state,
+        acknowledged: current.acknowledged,
+        nativeConfirmed: current.nativeConfirmed,
+        compactionQueueSendSupported: input.capabilities.compactionQueueSend === true,
+      });
     }
     return String(compactionQueueSendReason(tid) || "");
   }
   if (input.compacting === true) {
-    if (isClaudeBackend && input.threadQueueCapability === true) return "";
-    if (input.compactionState === "unknown") {
-      return "压缩结果仍待确认，可继续编辑草稿；不会自动重发压缩请求，请查回执、重新读取或在本机核对后再发送。";
-    }
-    if (input.compactionState === "pending") {
-      return "正在提交压缩请求，可继续编辑草稿。";
-    }
-    if (effectiveCaps?.compactionQueueSend !== true) {
-      return "当前服务尚不支持压缩期间发送排队消息，可继续编辑草稿；请更新远程服务或等待压缩完成。";
-    }
+    return resolveCompactionQueueBlockReason({
+      isClaudeWithNativeQueue: isClaudeBackend && input.threadQueueCapability === true,
+      state: input.compactionState,
+      compactionQueueSendSupported: effectiveCaps?.compactionQueueSend === true,
+    });
   }
   return "";
 }

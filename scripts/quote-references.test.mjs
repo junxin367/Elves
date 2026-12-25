@@ -5921,7 +5921,7 @@ test("[LP-0549] renderCompactionBanner / CompactionStatusBanner：pendingFeedbac
     { showInProgressBanner: false, isClaude: true, nativeCommands: [{ name: "compact", state: "pending" }] },
   );
   assert.equal(staleDeviceModel.visible, true);
-  assert.equal(staleDeviceModel.text, "正在另一设备压缩上下文。不会自动重发压缩请求。");
+  assert.equal(staleDeviceModel.text, "正在另一设备压缩上下文。不会自动重发。");
   assert.equal(staleDeviceModel.showCheckReceipt, false);
   assert.equal(staleDeviceModel.showReload, true);
   assert.equal(staleDeviceModel.showManualUnlock, true);

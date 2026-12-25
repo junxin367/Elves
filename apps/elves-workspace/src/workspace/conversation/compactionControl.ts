@@ -58,6 +58,7 @@ export function resolveThreadCompactionControlState(params: ThreadCompactionCont
         receiptId: readNonEmptyString(params.compaction?.receiptId) ?? null,
         acknowledged,
         nativeConfirmed,
+        deviceId: readNonEmptyString(params.compaction?.deviceId) ?? null,
       }
     : null;
   // 按 v0.1.3 基线还原（UIP-0196 / session-menu-controller.js:773-805）并按 6072e9be6 恢复（LP-0061 C2-0448）：

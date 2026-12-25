@@ -13723,7 +13723,7 @@ test("[LP-0019] 压缩状态提示登记会话归属后切换会话调用 syncNo
     dismissNotice: id => dismissed.push(id),
     confirmAction: async () => false,
   });
-  hooks.notice("压缩尚未结束，可继续编辑并发送普通消息到原生队列，压缩完成后执行。", false, () => ownerAlive);
+  hooks.notice("可继续发送，消息将排队至压缩完成后执行。", false, () => ownerAlive);
   ownerAlive = false;
   hooks.syncNoticeOwner();
   assert.deepEqual(dismissed, ["toast-compaction-a"], "LP-0019：syncNoticeOwner 必须收起归属旧会话的通知");

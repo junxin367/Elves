@@ -5003,7 +5003,28 @@ test("[LP-0138] 压缩提示行多态展示、展开态同次持久化复用、A
   const base = { id: "operation", type: "contextCompaction", remoteCompactionLifecycle: true, status: "inProgress", startedAtMs: 1000 };
   const live = renderEvent(base);
   assert.match(live.label, /正在压缩上下文/);
-  assert.doesNotMatch(live.ariaLabel, /Codex|Claude/);
+  assert.doesNotMatch(live.ariaLabel, /Codex|Claude|Antigravity/);
+  assert.doesNotMatch(live.description, /正在缩短较早/);
+  // 三类实例同一压缩状态下的标题与状态说明必须完全一致，不按实例区分文案
+  const statusMatrix = [
+    { status: "inProgress", completed: false },
+    { status: "inProgress", completed: false, phase: "stopping" },
+    { status: "unknown" },
+    { status: "completed", completed: true },
+    { status: "completed", completed: true, source: "automatic" },
+    { status: "failed", completed: true },
+    { status: "interrupted", completed: true },
+    { status: "completed", completed: true, outcome: "noop" },
+  ];
+  for (const statePatch of statusMatrix) {
+    const byBackend = ["codex", "claude", "antigravity"].map(backend => {
+      const p = renderEvent({ ...base, backend, compactionQueueSendReason: "", ...statePatch });
+      return { label: p.label, lead: p.description.split("\n")[0] };
+    });
+    assert.deepEqual(byBackend[1], byBackend[0], `Claude 与 Codex 在 ${JSON.stringify(statePatch)} 下压缩文案必须一致`);
+    assert.deepEqual(byBackend[2], byBackend[0], `Antigravity 与 Codex 在 ${JSON.stringify(statePatch)} 下压缩文案必须一致`);
+    assert.doesNotMatch(byBackend[0].lead, /Codex|Claude|Antigravity/);
+  }
   assert.match(renderEvent({ ...base, phase: "stopping" }).label, /正在停止压缩/);
   const unk = renderEvent({ ...base, status: "unknown" });
   assert.match(unk.label, /压缩结果待确认/);

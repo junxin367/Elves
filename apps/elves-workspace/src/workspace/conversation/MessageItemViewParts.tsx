@@ -1,4 +1,5 @@
 import { Button, Icon, type IconName, Spinner, cn } from "@elves/ui";
+import { COMPACTION_COPY } from "../../protocol/conversation/compaction";
 import { TOOL_PRESENTATION_ICON_MAP } from "../workspaceViewProjectors";
 import type { TranscriptErrorPayload } from "./conversationCoreModel";
 import { type ActivityStepItem, type ActivityStepStatus, genericToolPresentation, type normalizeActivityStepKind } from "./conversationModel";
@@ -280,7 +281,7 @@ export function CompactionDivider({ label = "上下文已压缩", detail }: { re
       variantClass="context-compaction"
       iconKind="compaction"
       label={label}
-      description={detail || "已缩短较早的会话上下文，以便继续处理后续消息。"}
+      description={detail || COMPACTION_COPY.completed}
       role="note"
       enableTooltip
     />

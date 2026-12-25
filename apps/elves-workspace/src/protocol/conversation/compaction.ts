@@ -65,6 +65,53 @@ export function compactionInProgress(value: any = currentCompaction(), id: any =
   // 用户要求压缩时显示可用的停止按钮；未确认送达或结果未知的压缩不能凭本地锁定状态发起停止。
   return value.state === "running" || (value.state === "pending" && (value.acknowledged || value.nativeConfirmed));
 }
+// 用户要求（2026-12-25）：多实例（Codex、Claude、Antigravity）同一压缩状态下使用完全一致的简短描述，
+// 避免与事件行标题重复，并集中维护，禁止在多个模块重复拷贝文案。
+export const COMPACTION_COPY = {
+  queueOldDevice: "压缩回执属旧设备授权，请核对后再发送。",
+  queueUnknown: "压缩结果待确认，不会自动重发，请核对后再发送。",
+  queuePending: "正在提交压缩，可先编辑草稿。",
+  queueUnsupported: "服务不支持压缩期间排队，请更新或等待完成。",
+  queueAllowed: "可继续发送，消息将排队至压缩完成后执行。",
+  stopping: "已请求停止，等待原生结束。",
+  completed: "已缩短较早上下文。",
+  failed: "未完成，请查看原生会话错误。",
+  interrupted: "未确认成功完成。",
+  noop: "原生确认无需执行。",
+  unknown: "不会自动重发，请重新读取原生状态。",
+  fallback: "未收到完成状态，请以原生会话为准。",
+  bannerOldDevice: "压缩回执属旧设备授权，不会自动重发，请核对后解锁。",
+  bannerUnknown: "压缩结果待确认，不会自动重发，请查回执或核对后解锁。",
+  bannerPending: "正在确认压缩结果。",
+  bannerRunning: "正在压缩上下文。",
+  recoveredIdle: "已确认压缩结束，可以继续发送。",
+} as const;
+
+export function resolveCompactionQueueBlockReason(input: {
+  readonly isClaudeWithNativeQueue?: boolean;
+  readonly deviceId?: string | null;
+  readonly currentDeviceId?: string | null;
+  readonly requireKnownCurrentDevice?: boolean;
+  readonly state?: string | null;
+  readonly acknowledged?: boolean;
+  readonly nativeConfirmed?: boolean;
+  readonly compactionQueueSendSupported?: boolean;
+}): string {
+  if (input.isClaudeWithNativeQueue) return "";
+  if (
+    input.deviceId &&
+    (input.requireKnownCurrentDevice ? Boolean(input.currentDeviceId) && input.deviceId !== input.currentDeviceId : input.deviceId !== input.currentDeviceId)
+  ) {
+    return COMPACTION_COPY.queueOldDevice;
+  }
+  if (input.state === "unknown") return COMPACTION_COPY.queueUnknown;
+  if (input.state === "pending" && !input.acknowledged && !input.nativeConfirmed) {
+    return COMPACTION_COPY.queuePending;
+  }
+  if (input.compactionQueueSendSupported !== true) return COMPACTION_COPY.queueUnsupported;
+  return "";
+}
+
 export function compactionQueueSendReason(id: any = readMainSessionState().selectedId): any {
   // Claude 普通发送继续由原生实际执行状态决定是否排队；压缩回执不能阻塞聊天主流程。
   const targetThread: any =
@@ -74,15 +121,20 @@ export function compactionQueueSendReason(id: any = readMainSessionState().selec
         ? readMainSessionState().thread
         : null;
   const targetClaude: any = targetThread ? targetThread.backend === "claude" : id && id !== readMainSessionState().selectedId ? claudeThreadId(id) : isClaude();
-  if (targetClaude && (targetThread ? targetThread.capabilities?.queue === true : claudeNativeQueue())) return "";
+  const isClaudeWithNativeQueue: boolean = Boolean(targetClaude && (targetThread ? targetThread.capabilities?.queue === true : claudeNativeQueue()));
+  if (isClaudeWithNativeQueue) return "";
   // 用户要求主会话与临时侧边在已确认压缩期间均可排队；只保留回执、授权及服务能力校验。
   const current: any = currentCompaction(id);
   if (!compactionLocked(id)) return "";
-  if (current.deviceId && current.deviceId !== session?.device.id) return "压缩回执属于旧设备授权，可继续编辑草稿；请重新读取或在本机核对后再发送。";
-  if (current.state === "unknown") return "压缩结果仍待确认，可继续编辑草稿；不会自动重发压缩请求，请查回执、重新读取或在本机核对后再发送。";
-  if (current.state === "pending" && !current.acknowledged && !current.nativeConfirmed) return "正在提交压缩请求，可继续编辑草稿。";
-  if (session?.capabilities?.compactionQueueSend !== true) return "当前服务尚不支持压缩期间发送排队消息，可继续编辑草稿；请更新远程服务或等待压缩完成。";
-  return "";
+  return resolveCompactionQueueBlockReason({
+    isClaudeWithNativeQueue,
+    deviceId: current.deviceId,
+    currentDeviceId: session?.device.id,
+    state: current.state,
+    acknowledged: current.acknowledged,
+    nativeConfirmed: current.nativeConfirmed,
+    compactionQueueSendSupported: session?.capabilities?.compactionQueueSend === true,
+  });
 }
 export function persistCompactions(required: any = false): any {
   const stored: any = [...compactions.values()]
@@ -291,7 +343,7 @@ export async function resolveCompactionReceipt(id?: any, { background = false }:
   const targetOnline: any = backendConnected(id);
   if (!current?.receiptId || !session || !targetOnline) return;
   if (current.deviceId && current.deviceId !== session.device.id) {
-    notice("压缩回执属于旧设备授权。请在本机核对后人工解除锁定。", true);
+    notice(COMPACTION_COPY.bannerOldDevice, true);
     return;
   }
   if (compactionReceiptChecks.has(current.receiptId)) return;
@@ -335,9 +387,7 @@ async function recoverCompaction(id?: any): Promise<any> {
     // 切换会话或更换授权后不再弹出原会话的压缩状态提示，防止跨会话串显。
     if (privateInputScope(session) !== scope || readMainSessionState().selectedId !== id) return;
     const reason: any = compactionQueueSendReason(id);
-    const message: any = compactionLocked(id)
-      ? reason || "压缩尚未结束，可继续编辑并发送普通消息到原生队列，压缩完成后执行。"
-      : "已确认压缩结束，可以继续发送消息。";
+    const message: any = compactionLocked(id) ? reason || COMPACTION_COPY.queueAllowed : COMPACTION_COPY.recoveredIdle;
     if (owner) receiptNotice(owner, message, !!reason);
     else notice(message, !!reason);
   } catch (error: any) {

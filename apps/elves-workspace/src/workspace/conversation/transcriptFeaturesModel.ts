@@ -6,7 +6,7 @@
 
 import { pendingFeedbackReady as protocolPendingFeedbackReady } from "../../protocol/composer/send-state";
 import { stripTrailingInputFilesBlock } from "./messageEditDraftModel";
-import { compactionInProgress } from "../../protocol/conversation/compaction";
+import { COMPACTION_COPY, compactionInProgress } from "../../protocol/conversation/compaction";
 import {
   USER_MSG_NAV_BOOKMARK_STORAGE_KEY as PROTOCOL_USER_MSG_NAV_BOOKMARK_STORAGE_KEY,
   USER_MSG_NAV_FLASH_MS as PROTOCOL_USER_MSG_NAV_FLASH_MS,
@@ -327,8 +327,10 @@ export function resolveCompactionBannerState(
   );
   if (unavailable) {
     const defaultText = compaction.sendReason
-      ? `${compaction.sendReason}不会自动重发压缩请求。`
-      : "压缩回执属于旧设备授权，不会自动重发压缩请求；请重新读取或在本机核对后人工解除锁定。";
+      ? compaction.sendReason.includes("不会自动重发")
+        ? compaction.sendReason
+        : `${compaction.sendReason}不会自动重发。`
+      : COMPACTION_COPY.bannerOldDevice;
     return {
       visible: true,
       tone: "warning",
@@ -358,7 +360,7 @@ export function resolveCompactionBannerState(
       return {
         visible: true,
         tone: "warning",
-        text: compaction.message || "压缩结果仍待确认，不会自动重发压缩请求；请查回执、重新读取或在本机核对后手动解锁。",
+        text: compaction.message || COMPACTION_COPY.bannerUnknown,
         showCheckReceipt: Boolean(compaction.receiptId),
         showReload: true,
         showManualUnlock: true,
@@ -367,7 +369,7 @@ export function resolveCompactionBannerState(
     return {
       visible: true,
       tone: "warning",
-      text: compaction.message || "正在确认压缩结果。",
+      text: compaction.message || COMPACTION_COPY.bannerPending,
       showCheckReceipt: Boolean(compaction.receiptId),
       showReload: true,
       showManualUnlock: false,
@@ -387,7 +389,7 @@ export function resolveCompactionBannerState(
     return {
       visible: true,
       tone: "info",
-      text: compaction.message || "正在压缩上下文，完成后自动继续。",
+      text: compaction.message || COMPACTION_COPY.bannerRunning,
       showCheckReceipt: false,
       showReload: true,
       showManualUnlock: false,

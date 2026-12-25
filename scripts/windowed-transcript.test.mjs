@@ -1184,7 +1184,8 @@ test("LP-0619: 压缩进行中动态读取 compactionQueueSendReason，且 model
       status: "running",
       completed: false,
     });
-    assert.match(unsupportedPres.description, /尚不支持压缩期间发送排队消息/, "服务不支持压缩期间排队时应展示真实原因");
+    assert.match(unsupportedPres.description, /不支持压缩期间排队/, "服务不支持压缩期间排队时应展示真实原因");
+    assert.doesNotMatch(unsupportedPres.description, /正在缩短较早/, "进行中气泡不应重复拼接冗余前半句");
 
     coreStateProto.setSession({ device: { id: "dev-new" }, capabilities: { compactionQueueSend: true } });
     const allowedPres = viewProjectors.buildTranscriptEventPresentation({
@@ -1194,7 +1195,20 @@ test("LP-0619: 压缩进行中动态读取 compactionQueueSendReason，且 model
       status: "running",
       completed: false,
     });
-    assert.match(allowedPres.description, /可继续编辑并发送普通消息，消息会加入原生队列，在压缩完成后执行/);
+    assert.equal(allowedPres.description.split("\n")[0], compactionProto.COMPACTION_COPY.queueAllowed);
+    assert.doesNotMatch(allowedPres.description, /正在缩短较早/, "进行中气泡不应重复标题语义");
+
+    // 验证旧设备授权通过共享 resolveCompactionQueueBlockReason 与 compactionQueueSendReason 输出一致短文案
+    assert.equal(
+      compactionProto.resolveCompactionQueueBlockReason({
+        deviceId: "dev-old",
+        currentDeviceId: "dev-new",
+        requireKnownCurrentDevice: true,
+        state: "running",
+        compactionQueueSendSupported: true,
+      }),
+      compactionProto.COMPACTION_COPY.queueOldDevice,
+    );
 
     // 3) 回归（LP-0618 / LP-0619）：projectTurnsToTranscript 透传 models 与 compactionQueueSendReason，
     //    不依赖旧协议层全局 compactions Map 即可在不支持队列的压缩进行中气泡展示动态原因，并按目录映射模型 displayName 且保持非压缩事件 enableTooltip=false。
@@ -1217,11 +1231,11 @@ test("LP-0619: 压缩进行中动态读取 compactionQueueSendReason，且 model
           { id: "claude-sonnet-4-5", displayName: "Sonnet 4.5" },
           { id: "claude-opus-4-1", displayName: "Opus 4.1" },
         ],
-        compactionQueueSendReason: "当前服务尚不支持压缩期间发送排队消息，可继续编辑草稿；请更新远程服务或等待压缩完成。",
+        compactionQueueSendReason: compactionProto.COMPACTION_COPY.queueUnsupported,
       },
     );
     const nqPres = viewProjectors.buildTranscriptEventPresentation(dynamicProjected.find(e => e.id === "cmp-nq")?.eventPayload);
-    assert.match(nqPres.description, /尚不支持压缩期间发送排队消息/, "不支持队列的压缩进行中气泡须透传动态不可排队原因");
+    assert.match(nqPres.description, /不支持压缩期间排队/, "不支持队列的压缩进行中气泡须透传动态不可排队原因");
     assert.equal(nqPres.enableTooltip, true, "压缩事件保持启用详情气泡");
     const mrMappedPres = viewProjectors.buildTranscriptEventPresentation(dynamicProjected.find(e => e.id === "mr-mapped")?.eventPayload);
     assert.equal(mrMappedPres.label, "模型已从 Sonnet 4.5 重新路由到 Opus 4.1", "modelRerouted 须按 models 目录映射 displayName");

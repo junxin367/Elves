@@ -12793,7 +12793,7 @@ test("[LP-0062] 队列投影/菜单/压缩提交与 Claude 能力透传（搬运
     compactionMod.compactions.set("side-lp62", { state: "running", nativeConfirmed: true, threadId: "side-lp62" });
     assert.equal(rootMod.resolveCompactionSubmitBlockReason({ creating: false, threadId: "side-lp62", compactionLocked: true }), "");
     compactionMod.compactions.set("side-lp62", { state: "unknown", threadId: "side-lp62" });
-    assert.match(rootMod.resolveCompactionSubmitBlockReason({ creating: false, threadId: "side-lp62", compactionLocked: true }), /结果仍待确认/);
+    assert.match(rootMod.resolveCompactionSubmitBlockReason({ creating: false, threadId: "side-lp62", compactionLocked: true }), /结果待确认/);
     compactionMod.compactions.set("side-lp62", { state: "running", deviceId: "old-dev", threadId: "side-lp62" });
     assert.match(rootMod.resolveCompactionSubmitBlockReason({ creating: false, threadId: "side-lp62", compactionLocked: true }), /旧设备授权/);
   } finally {

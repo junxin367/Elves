@@ -20,6 +20,7 @@ import {
   compactionInProgress as isProtocolCompactionInProgress,
   compactionLocked as isProtocolCompactionLocked,
   compactionQueueSendReason,
+  resolveCompactionQueueBlockReason,
 } from "../protocol/conversation/compaction";
 import { threadInlineError } from "../protocol/conversation/history-state";
 import {
@@ -5275,16 +5276,16 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       threadRec?.capabilities && typeof threadRec.capabilities === "object" && !Array.isArray(threadRec.capabilities)
         ? (threadRec.capabilities as Record<string, unknown>)
         : null;
-    const resolvedCompactionQueueReason =
-      activeBackend === "claude" && memoThreadCaps?.queue === true
-        ? ""
-        : compactionState?.state === "unknown"
-          ? "压缩结果仍待确认，可继续编辑草稿；不会自动重发压缩请求，请查回执、重新读取或在本机核对后再发送。"
-          : compactionState?.state === "pending" && !compactionState.acknowledged && !compactionState.nativeConfirmed
-            ? "正在提交压缩请求，可继续编辑草稿。"
-            : authState.capabilities?.compactionQueueSend !== true
-              ? "当前服务尚不支持压缩期间发送排队消息，可继续编辑草稿；请更新远程服务或等待压缩完成。"
-              : "";
+    const resolvedCompactionQueueReason = resolveCompactionQueueBlockReason({
+      isClaudeWithNativeQueue: activeBackend === "claude" && memoThreadCaps?.queue === true,
+      deviceId: compactionState?.deviceId,
+      currentDeviceId: authState.deviceId || null,
+      requireKnownCurrentDevice: true,
+      state: compactionState?.state,
+      acknowledged: compactionState?.acknowledged,
+      nativeConfirmed: compactionState?.nativeConfirmed,
+      compactionQueueSendSupported: authState.capabilities?.compactionQueueSend === true,
+    });
     const inlineErr = inlineErrorRevision >= 0 && !creating && selectedThreadId && !isRunning ? threadInlineError(selectedThreadId) : null;
     return transcriptProjectionCacheRef.current!.project({
       authEpoch: authState.authEpoch,
@@ -5309,6 +5310,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     authState.authEpoch,
     authState.capabilities.codexTurnRetry,
     authState.capabilities?.compactionQueueSend,
+    authState.deviceId,
     authState.readOnly,
     aux.editingQueued,
     aux.fastMode?.saving,
@@ -5316,6 +5318,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     awaitingAcceptedTurnStartedAtMs,
     compactionLocked,
     compactionState?.acknowledged,
+    compactionState?.deviceId,
     compactionState?.nativeConfirmed,
     compactionState?.state,
     creating,

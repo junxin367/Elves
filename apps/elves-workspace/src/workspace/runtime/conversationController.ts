@@ -4,7 +4,7 @@
 
 import { describeToolOutputPipeline, isDeferredToolOutputStub } from "../../../../../assets/harness/core/object-capabilities.js";
 import { requestsSnapshotIsVersioned } from "../../protocol/approval-state";
-import { compactionQueueSendReason } from "../../protocol/conversation/compaction";
+import { COMPACTION_COPY, compactionQueueSendReason } from "../../protocol/conversation/compaction";
 import {
   pendingOpenReadVersion,
   pendingPassiveReadThreadId,
@@ -5258,7 +5258,7 @@ class ConversationControllerRuntime {
       if (!isSameOwner()) return false;
       const locked = this.getCompactionRecord(id).state !== "idle";
       const reason = locked ? String(compactionQueueSendReason(id) || "") : "";
-      const message = locked ? reason || "压缩尚未结束，可继续编辑并发送普通消息到原生队列，压缩完成后执行。" : "已确认压缩结束，可以继续发送消息。";
+      const message = locked ? reason || COMPACTION_COPY.queueAllowed : COMPACTION_COPY.recoveredIdle;
       // 按 6072e9be6 恢复（LP-0019）：经 host-hooks.notice 绑定会话归属 isSameOwner，切换会话时 syncNoticeOwner 自动收起旧归属通知。
       notice(message, Boolean(reason), isSameOwner);
       return true;
