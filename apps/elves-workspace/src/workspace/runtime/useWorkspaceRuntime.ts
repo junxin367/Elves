@@ -14,6 +14,8 @@ import { createScheduledMessageController } from "./scheduledMessageController";
 import { sharedEventsAvailable } from "../../../../../assets/harness/events-client.js";
 import { appearance as legacyAppearance } from "../../../../../assets/harness/features/appearance/theme.js";
 import { creationBackend, creationInstanceId, creationProject } from "../../protocol/composer/creation-state";
+import { rememberInstancePermissionCatalog as protocolRememberInstancePermissionCatalog } from "../../protocol/composer/options-state";
+import { dispatchInstancePermissionCatalogUpdated } from "../useWorkspaceRootAux";
 import { createWorkspaceConversationEventsHostHooks, registerConversationEventsHostHooks } from "../../protocol/conversation/events";
 import { registerActions } from "../../protocol/core/actions";
 import { createWorkspaceHistoryHostHooks, registerHistoryHostHooks } from "../../protocol/conversation/history";
@@ -2034,6 +2036,9 @@ function createRuntimeAssembly(
         // 按 6072e9be6 恢复（LP-0491 & 缺陷修复）：首次连接或切换设备身份时以 replace: true 激活当前授权 recoveryStore，
         // 清理客户端重启后残留的旧设备 owner；同身份运行期重连保持 replace: false 以保护其他标签页可能刚切换的新授权。
         swallow(late.pendingHooks?.restorePrivateInputs(_session, { replace: !sameIdentity }));
+        if (!sameIdentity && isNativeDesktopClient(hostDepsRef.current) && state.authScope) {
+          late.bundle?.composer.pruneStaleDraftScopes(state.authScope);
+        }
         // 按 6072e9be6 恢复（LP-0289 / LP-0319 / LP-0057 / LP-0060）：连接就绪后恢复跨刷新持久化待确认回执至 receiptStore 与 receipt-registry，并触发普通发送、排队编辑与分支回执核对。
         const hydratedPending = restoreWorkspacePendingReceipts({
           scope: state.authScope || state.deviceId || "local",
@@ -2834,6 +2839,8 @@ function createRuntimeAssembly(
         nextDraft as unknown as Readonly<Record<string, unknown>>,
         record as unknown as Readonly<Record<string, unknown>>,
       ) ?? "inactive",
+    // 用户要求（AC-R2-10）：多标签页更换授权触发 RecoveryAuthorizationError 时自动重拉 /api/session 同步最新设备身份。
+    onAuthorizationChanged: () => swallow(bundle.auth.handleAuthorizationChanged()),
     queueHooks: {
       confirmQueuedSteerDisplay: (tid, mid, res) => pendingHooks.confirmQueuedSteerDisplay(tid, mid, res),
       applyWithdrawnQueuedMessageDraft: (tid, res, opts) =>
@@ -3224,6 +3231,9 @@ function createRuntimeAssembly(
       return Boolean(pending && pending.state !== "failed");
     },
     getSelectedThreadId: () => getSession().selectedThreadId,
+    getAuthScope: () => bundle.auth.getState().authScope || resolveRecoveryScope() || "",
+    getDeviceId: () => bundle.auth.getState().deviceId || getSession().deviceId || session?.device?.id || "",
+    getSelectionToken: () => readMainSessionState().selectionToken ?? null,
     getAuthConnectionKey: () => JSON.stringify([bundle.auth.getState().authScope || bundle.auth.getState().deviceId || "", getNativeConnectionVersion()]),
     isSideThreadActive: tid => Boolean(resolveActiveSideView(tid)),
     getScopeKey: () =>
@@ -3237,6 +3247,17 @@ function createRuntimeAssembly(
       const raw = (workspaceStores.threadLive.getState().byThreadId[tid]?.thread as { readonly scheduledMessageRevision?: unknown } | undefined)
         ?.scheduledMessageRevision;
       return typeof raw === "number" && Number.isSafeInteger(raw) ? raw : -1;
+    },
+    // 用户要求（AC-R2-05）：撤回定时消息前强制落盘共享 IndexedDB recoveryStore；换授权触发重连自愈，结果未知登记待核对回执。
+    recoveryStore: protocolRecoveryStore,
+    onAuthorizationChanged: () => swallow(bundle.auth.handleAuthorizationChanged()),
+    onRegisterPendingWithdrawal: record => {
+      try {
+        savePending(record);
+        swallow(resolvePending(record));
+      } catch {
+        installReceipt(record);
+      }
     },
     onNotice: showNotice,
     onSummaryUpdated: (tid, summary, revision) => {
@@ -3545,6 +3566,14 @@ function buildWorkspaceSettingsRuntimeBridge(params: {
       refreshSkillCatalog: clearCaches,
       invalidateModelCatalog: async (_scope, options) => {
         controllers.composer.invalidateModelCatalog(options?.instanceId, options?.mode !== "soft");
+      },
+      rememberInstancePermissionCatalog: (instanceId, result, options) => {
+        protocolRememberInstancePermissionCatalog(instanceId, result);
+        dispatchInstancePermissionCatalogUpdated({
+          instanceId,
+          result,
+          resetNewChatChoice: options?.resetNewChatChoice === true,
+        });
       },
       syncInstanceCatalog: force => refreshInstances(Boolean(force)),
       renderSidebar: () => swallow(controllers.sidebar.loadSidebar({ fresh: true })),

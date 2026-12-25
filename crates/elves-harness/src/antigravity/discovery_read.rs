@@ -189,6 +189,11 @@ impl Antigravity {
         // 绝不删除、隐藏或改动已入库会话，且仅扫描驻留内存轮次（零冷历史读盘）。
         let known_subagent_ids =
             Self::collect_resident_known_subagent_native_ids(&saved, &inst_id, &cached_subagents);
+        let default_perm = crate::instance_settings::antigravity_default_permission_mode(
+            &self.directory,
+            &inst_id,
+        )
+        .ok();
         let mut changed = false;
         for entry in sessions {
             let Some(native_id) = entry["sessionId"]
@@ -205,7 +210,13 @@ impl Antigravity {
             {
                 continue;
             }
-            changed |= Self::merge_discovered_session(&mut saved, config, &entry, sidebar);
+            changed |= Self::merge_discovered_session_with_default_permission(
+                &mut saved,
+                config,
+                &entry,
+                sidebar,
+                default_perm.as_deref(),
+            );
         }
         if changed && let Err(err) = self.persist_locked(&mut saved, None).await {
             drop(saved);
@@ -311,11 +322,22 @@ impl Antigravity {
         known
     }
 
+    #[cfg(test)]
     pub(super) fn merge_discovered_session(
         saved: &mut SavedStore,
         config: &EnvConfig,
         entry: &Value,
         sidebar: &Value,
+    ) -> bool {
+        Self::merge_discovered_session_with_default_permission(saved, config, entry, sidebar, None)
+    }
+
+    pub(super) fn merge_discovered_session_with_default_permission(
+        saved: &mut SavedStore,
+        config: &EnvConfig,
+        entry: &Value,
+        sidebar: &Value,
+        default_permission_mode: Option<&str>,
     ) -> bool {
         let Some(native_id) = entry["sessionId"].as_str().filter(|s| !s.is_empty()) else {
             return false;
@@ -415,7 +437,14 @@ impl Antigravity {
                 title,
                 model: String::new(),
                 effort: String::new(),
-                permission_mode: Some("default".into()),
+                // 首次发现外部 CLI 创建的原生会话时优先采纳该实例配置的默认权限模式（与 insert_recovered 对齐），未配置时回退 default。
+                permission_mode: Some(
+                    default_permission_mode
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("default")
+                        .to_owned(),
+                ),
                 permission_revision: 0,
                 available_modes: vec![
                     "default".into(),

@@ -623,7 +623,8 @@ impl Inner {
         );
         lock(&self.launch).permission_mode = request["permission_mode"]
             .as_str()
-            .filter(|mode| *mode != "configured")
+            .map(str::trim)
+            .filter(|mode| !mode.is_empty() && *mode != "configured")
             .map(normalize_mode);
         self.state(|state| *state = PeerState::new(modes));
         if request["eager_cli"] == true {
@@ -1253,6 +1254,11 @@ impl Inner {
         *lock(&self.link) = Link::Gone;
         self.link_changed.notify_waiters();
         self.state(|state| state.set_alive(false, elves_core::now_ms()));
+        // 主动权限重启流程持有 `restarting` 期间由 `restart_for_permission` 在 `ensure_cli` 结束后统一结算，
+        // 避免新 CLI 尚未启动前提前推送 `applied`；其余退出路径（崩溃、空闲回收、强杀等）立即离线转正。
+        if !self.restarting.load(Ordering::Acquire) {
+            self.settle_pending_permission_when_cli_inactive();
+        }
         let detail = self.explain_exit("Claude 进程已退出".to_owned());
         for (_, sender) in lock(&self.cli_pending).drain() {
             let _ = sender.send(Err(CliControlFailure::Disconnected(detail.clone())));
@@ -2079,6 +2085,37 @@ impl Inner {
         Ok(json!({"permissionPending":false,"nativeSettings":self.settings_projection()}))
     }
 
+    /// CLI 已确认不存活（退出、重启失败）或重启完成后，将待生效权限变更转正为已应用；
+    /// 下次冷启本就会携带 `self.launch.permission_mode` 参数，避免快照永久滞留 `pending`。
+    fn settle_pending_permission_when_cli_inactive(&self) -> bool {
+        let launch_mode = lock(&self.launch)
+            .permission_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|mode| !mode.is_empty())
+            .map(str::to_owned);
+        let Some(launch_mode) = launch_mode else {
+            return false;
+        };
+        let settled = {
+            let mut changes = lock(&self.changes);
+            if changes["permissionMode"]["state"] == "pending" {
+                changes["permissionMode"]["state"] = json!("applied");
+                changes["permissionMode"]["actual"] = json!(launch_mode);
+                if let Some(change) = changes["permissionMode"].as_object_mut() {
+                    change.remove("reason");
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if settled {
+            self.state(|state| state.actual.permission_mode = launch_mode);
+        }
+        settled
+    }
+
     /// 待生效的完全访问权限：会话空闲时重启 CLI 以带上启动参数。重启要等旧进程退出，
     /// 不能在 CLI 读取任务里同步等待，所以另起任务并保证同一时间只有一次。
     fn schedule_pending_permission(self: &Arc<Self>) {
@@ -2090,6 +2127,10 @@ impl Inner {
         tokio::spawn(async move {
             inner.restart_for_permission().await;
             inner.restarting.store(false, Ordering::Release);
+            // 兜底窗口：若在 `restarting` 持标期间 CLI 已退出并跳过结算，释放标记后补做一次离线转正。
+            if !inner.alive() && inner.settle_pending_permission_when_cli_inactive() {
+                inner.bump();
+            }
         });
     }
 
@@ -2101,24 +2142,15 @@ impl Inner {
         }
         self.stop_cli().await;
         if self.ensure_cli(false).await.is_err() {
+            // 旧 CLI 已退出但重建新 CLI 失败时，确认 CLI 不存活即刻转正，下次发送冷启将携带新权限参数。
+            if !self.alive() && self.settle_pending_permission_when_cli_inactive() {
+                self.bump();
+            }
             return;
         }
-        let actual = lock(&self.launch)
-            .permission_mode
-            .clone()
-            .unwrap_or_default();
-        {
-            let mut changes = lock(&self.changes);
-            if changes["permissionMode"]["state"] == "pending" {
-                changes["permissionMode"]["state"] = json!("applied");
-                changes["permissionMode"]["actual"] = json!(actual);
-                if let Some(change) = changes["permissionMode"].as_object_mut() {
-                    change.remove("reason");
-                }
-            }
+        if self.settle_pending_permission_when_cli_inactive() {
+            self.bump();
         }
-        self.state(|state| state.actual.permission_mode = actual);
-        self.bump();
     }
 
     async fn shutdown(self: &Arc<Self>) -> Reply {

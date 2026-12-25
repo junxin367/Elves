@@ -12,7 +12,7 @@ import {
   setGlobalSkillsLoadedAt,
   validCachedSkill,
 } from "../composer/skill-catalog";
-import { evaluateQueueSnapshot } from "../conversation/session-model";
+import { applyThreadSettingsUpdate, evaluateQueueSnapshot } from "../conversation/session-model";
 import { reconcileSentMessageDisplays } from "../queue/sent-display";
 import { conversationBackend, normalizeRelatedView, privateInputScope, validRelatedThreadId } from "./capabilities";
 import { relatedHistoryKey, threadSideCapabilities, threadSubagentCapabilities } from "./related-state";
@@ -22,6 +22,7 @@ import {
   captureModelCatalogRestoreState,
   currentThreadDisplay,
   discardPersistentThreadDisplay,
+  getActiveReadCache,
   optionalCachedRead,
   persistentThreadDisplayAllowed,
   readGeneration,
@@ -63,6 +64,9 @@ export function rememberThreadDisplay(value: any = readMainSessionState().thread
     model: value.model || "",
     reasoningEffort: value.reasoningEffort || "",
     ...(typeof value.fastMode === "boolean" ? { fastMode: value.fastMode } : {}),
+    ...(typeof value.permissionMode === "string" ? { permissionMode: value.permissionMode } : {}),
+    ...(Number.isSafeInteger(value.permissionRevision) ? { permissionRevision: value.permissionRevision } : {}),
+    ...(value.nativeSettings && typeof value.nativeSettings === "object" ? { nativeSettings: value.nativeSettings } : {}),
     ...(normalizeComposerMetrics(value.sessionMetrics) ? { sessionMetrics: normalizeComposerMetrics(value.sessionMetrics) } : {}),
     // 用户要求缺容量时仍保留真实最后请求用量；缓存不能把已知 Token 一并丢掉，也不能伪造百分比。
     tokenUsage:
@@ -127,11 +131,105 @@ export function rememberThreadDisplay(value: any = readMainSessionState().thread
   if (persist) cacheDisplayData("thread", value.id, display);
   return display;
 }
+const settingsReadCacheSyncQueue = new Map<string, Promise<void>>();
+
+function mergeSettingsFieldsIntoCachedDisplay(cached: Record<string, unknown>, updated: Record<string, unknown>): Record<string, unknown> {
+  const prevCaps = cached.capabilities && typeof cached.capabilities === "object" ? (cached.capabilities as Record<string, unknown>) : null;
+  const nextCaps = updated.capabilities && typeof updated.capabilities === "object" ? (updated.capabilities as Record<string, unknown>) : null;
+  const mergedCaps =
+    nextCaps && (typeof nextCaps.subagents === "boolean" || typeof nextCaps.sideThreads === "boolean")
+      ? {
+          ...(prevCaps || {}),
+          ...(typeof nextCaps.subagents === "boolean" ? { subagents: nextCaps.subagents } : {}),
+          ...(typeof nextCaps.sideThreads === "boolean" ? { sideThreads: nextCaps.sideThreads } : {}),
+        }
+      : prevCaps;
+  return {
+    ...cached,
+    ...(typeof updated.fastMode === "boolean" ? { fastMode: updated.fastMode } : {}),
+    ...(typeof updated.permissionMode === "string" ? { permissionMode: updated.permissionMode } : {}),
+    ...(Number.isSafeInteger(updated.permissionRevision) ? { permissionRevision: updated.permissionRevision } : {}),
+    ...(updated.nativeSettings && typeof updated.nativeSettings === "object" ? { nativeSettings: updated.nativeSettings } : {}),
+    ...(typeof updated.model === "string" && updated.model ? { model: updated.model } : {}),
+    ...(typeof updated.reasoningEffort === "string" ? { reasoningEffort: updated.reasoningEffort } : {}),
+    ...(mergedCaps ? { capabilities: mergedCaps } : {}),
+  };
+}
+
+// 用户要求（AC-R2-11）：已被 LRU 驱逐出内存的后台非活跃会话收到 thread/settings/updated 时，
+// 仅在 readCache("thread", id) 中原本已存在快照时按 permissionRevision 单调保护增量合并写回，绝不为未加载会话凭空写入残缺空壳。
+function syncCachedThreadSettingsInReadCache(id: string, params: Record<string, unknown>): Promise<void> {
+  const scope: any = readScope;
+  if (!scope || scope !== privateInputScope(session) || !validRelatedThreadId(id) || threadDeleted(id)) {
+    return Promise.resolve();
+  }
+  const cache: any = getActiveReadCache();
+  if (!cache || typeof cache.get !== "function") return Promise.resolve();
+  const genAtStart = readGeneration;
+  const queueKey = JSON.stringify([scope, id]);
+  const prev = settingsReadCacheSyncQueue.get(queueKey) ?? Promise.resolve();
+  const task = prev
+    .catch(() => {})
+    .then(async () => {
+      if (readGeneration !== genAtStart || readScope !== scope || scope !== privateInputScope(session) || threadDeleted(id)) return;
+      const displayKey = threadDisplayKey(id);
+      const liveDisplay = threadDisplays.get(displayKey);
+      if (liveDisplay) {
+        const mergedLive = applyThreadSettingsUpdate(liveDisplay, params);
+        rememberThreadDisplay(mergedLive);
+        return;
+      }
+      const cached: any = await cache.get(scope, "thread", id);
+      if (readGeneration !== genAtStart || readScope !== scope || scope !== privateInputScope(session) || threadDeleted(id)) return;
+      if (!cached || typeof cached !== "object" || cached.id !== id) return;
+      if (!persistentThreadDisplayAllowed(id, cached)) return;
+      const updated = applyThreadSettingsUpdate(cached, params) as Record<string, unknown>;
+      const nextCached = mergeSettingsFieldsIntoCachedDisplay(cached as Record<string, unknown>, updated);
+      cacheDisplayData("thread", id, nextCached);
+    })
+    .catch(() => {});
+  settingsReadCacheSyncQueue.set(queueKey, task);
+  void task.finally(() => {
+    if (settingsReadCacheSyncQueue.get(queueKey) === task) {
+      settingsReadCacheSyncQueue.delete(queueKey);
+    }
+  });
+  return task;
+}
+
+/** 同步前后台会话的 thread/settings/updated 到内存 threadDisplays 与持久化 readCache("thread", id)（单调保护且不写空壳）。 */
+export function syncThreadSettingsDisplayCache(
+  id: string,
+  params: Record<string, unknown>,
+  opts: { readonly isSelected?: boolean; readonly liveThread?: Record<string, unknown> | null } = {},
+): Promise<void> {
+  if (!validRelatedThreadId(id) || threadDeleted(id) || !params || typeof params !== "object") {
+    return Promise.resolve();
+  }
+  const key: any = threadDisplayKey(id);
+  const existingDisplay = threadDisplays.get(key);
+  if (existingDisplay) {
+    const merged = applyThreadSettingsUpdate(existingDisplay, params);
+    rememberThreadDisplay(merged);
+    return Promise.resolve();
+  }
+  if (opts.isSelected && opts.liveThread && typeof opts.liveThread === "object") {
+    rememberThreadDisplay(opts.liveThread);
+    return Promise.resolve();
+  }
+  return syncCachedThreadSettingsInReadCache(id, params);
+}
+
 export function rememberBackgroundThreadDisplay(event?: any, params?: any): any {
   const queueChanged = event.method === "thread/queue/changed";
   const goalChanged: any = ["thread/goal/updated", "thread/goal/cleared"].includes(event.method);
   const usageChanged = event.method === "thread/tokenUsage/updated";
+  const settingsChanged = event.method === "thread/settings/updated";
   const id: any = params.threadId;
+  if (settingsChanged) {
+    if (id === readMainSessionState().selectedId || !validRelatedThreadId(id)) return;
+    return syncThreadSettingsDisplayCache(id, params);
+  }
   if (
     (!queueChanged && !goalChanged && !usageChanged) ||
     id === readMainSessionState().selectedId ||

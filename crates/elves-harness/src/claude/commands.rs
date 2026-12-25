@@ -207,14 +207,31 @@ impl Claude {
             self.start_turn(&c.id, &process, content, payload, authorization)
                 .await
         };
+        let resolved_perm =
+            resolved_conversation_permission_mode(&c, Some(&process.initialization));
         match started {
-            Ok(value) => Ok(value),
+            Ok(mut value) => {
+                if let Some(mode) = resolved_perm.as_deref()
+                    && value["permissionMode"].as_str().is_none_or(str::is_empty)
+                {
+                    value["permissionMode"] = json!(mode);
+                }
+                Ok(value)
+            }
             Err(failure) => {
                 // 创建记录与发送是两步；失败回执保留原会话 ID，不能让网页盲目重建另一条会话。
-                Ok(
-                    json!({"ok":false,"threadId":c.id,"status":"created","confirmed":true,
-                    "outcomeUnknown":true,"message":format!("Claude 会话已登记，首条消息结果待核对：{failure}")}),
-                )
+                let mut fallback = json!({
+                    "ok": false,
+                    "threadId": c.id,
+                    "status": "created",
+                    "confirmed": true,
+                    "outcomeUnknown": true,
+                    "message": format!("Claude 会话已登记，首条消息结果待核对：{failure}")
+                });
+                if let Some(mode) = resolved_perm.as_deref() {
+                    fallback["permissionMode"] = json!(mode);
+                }
+                Ok(fallback)
             }
         }
     }
@@ -463,9 +480,7 @@ impl Claude {
                 }
                 // 共享会话入队前仅做快速头校验，真正向 CLI 派发时再执行无感压缩，避免多轮重复解码。
                 validate_input_content(payload)?;
-                if let Some(mode) = payload["permissionMode"].as_str() {
-                    c.permission_mode = Some(mode.to_owned());
-                }
+                // 普通发送载荷不反写覆盖会话已保存的 permission_mode，避免历史/定时消息篡改会话权限。
                 let process = self
                     .processes
                     .lock()
@@ -893,44 +908,50 @@ impl Claude {
         let lock = crate::keyed_locks::keyed_lock(&self.locks, id).await;
         let _guard = lock.lock().await;
         let mut c = self.conversation(id).await?;
-        let queued = !c.remote_queue.messages(&c.queued_messages).is_empty()
-            || !crate::queue_edit::build_queued_edits_snapshot(
-                c.remote_queue.edit_refs(&c.id),
-                &c.id,
-                c.remote_queue.paused,
-            )
-            .is_empty();
+        let queued = c.has_queued_work();
         if queued || c.active() && !c.shared {
             // 用户要求执行中允许选择权限且不影响会话；旧 stdio 会话保留下一轮生效，
             // 共享 CLI 则交给连接端安全切换，遇到审批、草稿等交互时记录待生效，不停止任务。
             // 已有待发消息保留入队时的权限；新选择仅保存给后续新消息，不能被旧队列投递覆盖。
             let requested = if mode == "configured" {
-                crate::permissions::configured_claude_mode(&self.directory, &c.config.instance_id())
+                self.configured_claude_mode_for_instance(&c.config.instance_id())
                     .await?
             } else {
                 mode.to_owned()
             };
-            supported_permission_mode(&c.config, &requested).await?;
+            let supported = supported_permission_mode(&c.config, &requested).await?;
+            let requested_native_mode = normalize_native_permission_mode(&supported);
             authorization.check().await?;
             c.permission_mode = Some(mode.to_owned());
             let revision = c
                 .permission_revision
                 .checked_add(1)
                 .ok_or_else(|| error(409, "会话权限版本已达上限"))?;
-            self.change(|saved| {
-                let current = saved
-                    .conversations
-                    .get_mut(id)
-                    .context("Claude 会话不存在")?;
-                current.permission_mode = Some(mode.to_owned());
-                current.permission_revision = revision;
-                Ok(())
-            })
-            .await?;
+            let reason = if queued { "queued" } else { "nextTurn" };
+            let (pending, updated_settings) = self
+                .change(|saved| {
+                    let current = saved
+                        .conversations
+                        .get_mut(id)
+                        .context("Claude 会话不存在")?;
+                    current.permission_mode = Some(mode.to_owned());
+                    current.permission_revision = revision;
+                    let (pending, updated_settings) = record_deferred_permission_change(
+                        &mut current.native_control,
+                        &requested_native_mode,
+                        reason,
+                    );
+                    Ok((pending, updated_settings))
+                })
+                .await?;
             let result = json!({"ok":true,"threadId":id,"instanceId":c.config.instance_id(),
                 "permissionMode":mode,"permissionRevision":revision,
-                "permissionPending":true,"appliesTo":"nextTurn"});
+                "permissionPending":pending,
+                "nativePermissionMode":updated_settings["permissionMode"],
+                "nativeSettings":updated_settings,
+                "appliesTo":if pending {"nextTurn"} else {"immediate"}});
             self.publish(json!({"method":"thread/settings/updated","params":result}));
+            self.refresh_pending_approval_hints(id).await;
             return Ok(result);
         }
         let process = self
@@ -963,28 +984,30 @@ impl Claude {
             .permission_revision
             .checked_add(1)
             .ok_or_else(|| error(409, "会话权限版本已达上限"))?;
-        self.change(|saved| {
-            let current = saved
-                .conversations
-                .get_mut(id)
-                .context("Claude 会话不存在")?;
-            current.permission_mode = Some(mode.to_owned());
-            current.permission_revision = revision;
-            merge_native_permission_settings(
-                &mut current.native_control,
-                &c.native_control["settings"],
-            );
-            Ok(())
-        })
-        .await?;
-        let pending =
-            c.native_control["settings"]["changes"]["permissionMode"]["state"] == "pending";
+        let updated_settings = self
+            .change(|saved| {
+                let current = saved
+                    .conversations
+                    .get_mut(id)
+                    .context("Claude 会话不存在")?;
+                current.permission_mode = Some(mode.to_owned());
+                current.permission_revision = revision;
+                merge_native_permission_settings(
+                    &mut current.native_control,
+                    &c.native_control["settings"],
+                );
+                Ok(current.native_control["settings"].clone())
+            })
+            .await?;
+        let pending = updated_settings["changes"]["permissionMode"]["state"] == "pending";
         let result = json!({"ok":true,"threadId":id,"instanceId":c.config.instance_id(),
             "permissionMode":mode,"permissionRevision":revision,
             "permissionPending":pending,
-            "nativePermissionMode":c.native_control["settings"]["permissionMode"],
+            "nativePermissionMode":updated_settings["permissionMode"],
+            "nativeSettings":updated_settings,
             "appliesTo":if pending {"whenReady"} else {"immediate"}});
         self.publish(json!({"method":"thread/settings/updated","params":result}));
+        self.refresh_pending_approval_hints(id).await;
         Ok(result)
     }
 

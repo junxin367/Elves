@@ -886,6 +886,62 @@ impl Conversation {
                     .last()
                     .is_some_and(|t| t["status"] == "completed" && t["error"].is_null())
     }
+
+    /// 轻量判定空闲共享会话是否可能存在待同步给存活 CLI 的权限变更（不执行异步配置读取）。
+    pub(super) fn has_idle_permission_sync_hint(&self) -> bool {
+        if !self.shared
+            || self.deleted
+            || self.active()
+            || self.is_compacting()
+            || self.is_waiting_interaction()
+            || self.remote_queue.awaiting_compaction.is_some()
+            || self.remote_queue.awaiting_turn.is_some()
+            || self.has_queued_work()
+        {
+            return false;
+        }
+        let settings = &self.native_control["settings"];
+        let change = &settings["changes"]["permissionMode"];
+        let change_state = change["state"].as_str();
+        let change_reason = change["reason"].as_str();
+        if change_state == Some("pending") && change_reason == Some("queued") {
+            return true;
+        }
+        let Some(selected) = self
+            .permission_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        let native_effective = settings["permissionMode"]
+            .as_str()
+            .map(normalize_native_permission_mode)
+            .filter(|s| !s.is_empty() && s != "configured");
+        if selected == "configured" {
+            // 若 peer 已受理同一 configured 切换（正在重启或已生效），避免每个空闲周期重复查询实例配置。
+            if change["requested"].as_str() == Some("configured")
+                && (change_state == Some("applied")
+                    || (change_state == Some("pending") && change_reason != Some("queued")))
+            {
+                return false;
+            }
+            return native_effective.is_some() || change_state == Some("pending");
+        }
+        let expected = normalize_native_permission_mode(selected);
+        if change_state == Some("pending")
+            && change_reason != Some("queued")
+            && change["requested"]
+                .as_str()
+                .map(normalize_native_permission_mode)
+                .is_some_and(|req| req == expected)
+        {
+            return false;
+        }
+        native_effective.is_some_and(|effective| effective != expected)
+            || change_state == Some("pending")
+    }
 }
 
 /// 执行中共享会话普通消息入队前的 `shared_sync` 有界等待预算（1.5 秒）：
@@ -1784,6 +1840,182 @@ impl Claude {
                 .dispatch_remote(&id, &message.id, &process, message.steer, &auth, false)
                 .await;
         }
+        // 队列排空或删空变空闲后，主动将待生效/滞后权限同步给仍存活的 CLI，避免下一轮撞上旧权限进程。
+        let live_process_ids: Vec<String> = self
+            .processes
+            .lock()
+            .await
+            .iter()
+            .filter(|(id, p)| !id.is_empty() && p.channel.live.load(Ordering::Acquire))
+            .map(|(id, _)| id.clone())
+            .collect();
+        if !live_process_ids.is_empty() {
+            let perm_candidates: Vec<String> = {
+                let snapshot = self.saved.read_snapshot();
+                live_process_ids
+                    .into_iter()
+                    .filter(|id| {
+                        snapshot
+                            .get(id)
+                            .is_some_and(Conversation::has_idle_permission_sync_hint)
+                    })
+                    .collect()
+            };
+            for id in perm_candidates {
+                self.sync_pending_permission_when_idle_locked(&id).await;
+            }
+        }
+    }
+
+    /// 精确计算空闲共享会话需要补偿同步给存活 CLI 的目标 `permissionMode`。
+    async fn pending_idle_permission_sync_target(&self, c: &Conversation) -> Option<String> {
+        if !c.has_idle_permission_sync_hint() {
+            return None;
+        }
+        let settings = &c.native_control["settings"];
+        let change = &settings["changes"]["permissionMode"];
+        let change_state = change["state"].as_str();
+        let change_reason = change["reason"].as_str();
+        let change_requested = change["requested"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let selected = c
+            .permission_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if change_state == Some("pending") && change_reason == Some("queued") {
+            return selected.or(change_requested).map(str::to_owned);
+        }
+
+        let target = selected?;
+        let expected_native = if target == "configured" {
+            self.configured_claude_mode_for_instance(&c.config.instance_id())
+                .await
+                .ok()
+                .map(|m| normalize_native_permission_mode(&m))?
+        } else {
+            normalize_native_permission_mode(target)
+        };
+        if expected_native.is_empty() || expected_native == "configured" {
+            return None;
+        }
+        let change_matches_target = change_requested.is_some_and(|req| {
+            req == target || normalize_native_permission_mode(req) == expected_native
+        });
+        // peer 已接手同一目标的待重启（非 queued）变更时不重复下发，等待 peer 重启转正。
+        if change_state == Some("pending")
+            && change_reason != Some("queued")
+            && change_matches_target
+        {
+            return None;
+        }
+        let native_effective = settings["permissionMode"]
+            .as_str()
+            .map(normalize_native_permission_mode)
+            .filter(|s| !s.is_empty() && s != "configured");
+        if let Some(effective) = native_effective {
+            if effective != expected_native || change_state == Some("pending") {
+                return Some(target.to_owned());
+            }
+            return None;
+        }
+        if change_state == Some("pending") {
+            return Some(target.to_owned());
+        }
+        None
+    }
+
+    /// 在调用方已持有 `lifecycle_gate.read()` 时执行单会话空闲权限同步补偿，避免 RwLock 重入死锁。
+    async fn sync_pending_permission_when_idle_locked(self: &Arc<Self>, id: &str) {
+        if !self.accepting() {
+            return;
+        }
+        let lock = crate::keyed_locks::keyed_lock(&self.locks, id).await;
+        let Ok(_guard) = lock.try_lock() else {
+            return;
+        };
+        let Ok(mut c) = self.conversation(id).await else {
+            return;
+        };
+        if self
+            .requests
+            .lock()
+            .await
+            .get(id)
+            .is_some_and(|r| !r.is_empty())
+        {
+            return;
+        }
+        let Some(process) = self
+            .processes
+            .lock()
+            .await
+            .get(id)
+            .filter(|p| p.channel.live.load(Ordering::Acquire))
+            .cloned()
+        else {
+            return;
+        };
+        let Some(target_mode) = self.pending_idle_permission_sync_target(&c).await else {
+            return;
+        };
+        if let Err(failure) = apply_permissions_with_state_dir(
+            &process,
+            &mut c,
+            &json!({"permissionMode": target_mode}),
+            &self.directory,
+            None,
+        )
+        .await
+        {
+            diagnose_event(
+                "claude.permission.idle_sync_failed",
+                json!({"threadId": id, "error": format!("{failure:#}")}),
+            );
+            return;
+        }
+        let Ok(Some(event)) = self
+            .change(|saved| {
+                let Some(current) = saved.conversations.get_mut(id).filter(|cur| !cur.deleted)
+                else {
+                    return Ok(None);
+                };
+                merge_native_permission_settings(
+                    &mut current.native_control,
+                    &c.native_control["settings"],
+                );
+                let updated_settings = current.native_control["settings"].clone();
+                let pending = updated_settings["changes"]["permissionMode"]["state"] == "pending";
+                Ok(Some(json!({
+                    "ok": true,
+                    "threadId": id,
+                    "instanceId": current.config.instance_id(),
+                    "permissionMode": current.permission_mode,
+                    "permissionRevision": current.permission_revision,
+                    "permissionPending": pending,
+                    "nativePermissionMode": updated_settings["permissionMode"],
+                    "nativeSettings": updated_settings,
+                    "appliesTo": if pending { "whenReady" } else { "immediate" },
+                })))
+            })
+            .await
+        else {
+            return;
+        };
+        self.publish(json!({"method": "thread/settings/updated", "params": event}));
+        self.refresh_pending_approval_hints(id).await;
+    }
+
+    /// 供队列清空、快照变空闲等异步触发点调用的后台权限补偿入口。
+    pub(super) async fn sync_pending_permission_background(self: &Arc<Self>, id: &str) {
+        if !self.accepting() {
+            return;
+        }
+        let _lifecycle = self.lifecycle_gate.read().await;
+        self.sync_pending_permission_when_idle_locked(id).await;
     }
 
     pub(super) async fn edit_remote_queue(
@@ -1870,6 +2102,16 @@ impl Claude {
         }
         if mutated {
             publish_queue_changed(self.queue(id), |event| self.publish(event)).await;
+            // 排队消息或排队编辑被删除/取消后若队列已排空且会话空闲，立即后台同步待生效权限。
+            if c.has_idle_permission_sync_hint() && self.accepting() {
+                let weak = Arc::downgrade(self);
+                let thread_id = id.to_owned();
+                tokio::spawn(async move {
+                    if let Some(service) = weak.upgrade() {
+                        service.sync_pending_permission_background(&thread_id).await;
+                    }
+                });
+            }
         }
         // 空闲态实际恢复队列项后，若目标共享会话无存活进程（如冷会话或空闲退出），
         // 经每会话去重 + lifecycle_gate 停机栅栏 + 持锁重读最新会话，安全拉起并同步快照。

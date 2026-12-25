@@ -370,6 +370,13 @@ impl CodexHarness {
         Ok(super::permissions::codex_config_preset(&response)?)
     }
 
+    /// AC-R2-08：同步会话最新目标权限至投影，并实时重算/重推该会话挂起审批卡的顶栏内联原因提示。
+    pub(crate) async fn sync_target_permission_mode(&self, id: &str, mode: &str) {
+        let mut projection = self.projection.write().await;
+        projection.set_target_permission_mode(id, mode);
+        projection.refresh_pending_approval_hints(id);
+    }
+
     async fn start(self: &Arc<Self>) -> anyhow::Result<()> {
         let mut worker = self.worker.lock().await;
         if worker.is_none() {
@@ -2112,7 +2119,9 @@ impl CodexHarness {
         let result = if message.compact {
             self.start_compaction(id, authorization).await
         } else {
-            self.start_turn(id, &message.payload, authorization).await
+            // AC-R2-04：排队出队新轮次实时重读最新 SessionPermissions，不沿用入队时冻结的旧权限。
+            self.start_turn_from_queue(id, &message.payload, authorization)
+                .await
         };
         // 普通队列实际送达后与直接发送共用命名计数；压缩、取回编辑和未确认的回执不计。
         if !message.compact
@@ -3302,5 +3311,109 @@ input.on('line', line => {
             .enabled
             .store(false, Ordering::Release);
         controller.engines.codex().release().await;
+    }
+
+    #[test]
+    fn codex_projection_approval_header_hint_tracks_turn_mode_and_refreshes_on_target_change() {
+        let req_frame = |id: &str, method: &str, params: Value| json!({"id": id, "method": method, "_generation": "g1", "_generationIndex": 1, "params": params});
+        let mut projection = Projection::default();
+        projection.ingest(
+            json!({"method": "harness/connected", "_generation": "g1", "_generationIndex": 1}),
+        );
+        let epoch = projection.epoch.clone();
+
+        // 1) auto 轮次初始无提示；运行中切 full-access 实时刷新并推 remote/requestsChanged；切回清除。
+        projection.set_active_turn_permission_mode("t-hint", "auto");
+        projection.set_target_permission_mode("t-hint", "auto");
+        projection.started("t-hint", "turn-1");
+        projection.ingest(req_frame(
+            "req-cmd-1",
+            "item/commandExecution/requestApproval",
+            json!({"threadId": "t-hint", "command": "git status"}),
+        ));
+        assert!(
+            projection.requests_for("t-hint")[0]["params"]
+                .get("approvalHeaderHint")
+                .is_none()
+        );
+
+        let cursor_before_hint = projection.sequence;
+        projection.set_target_permission_mode("t-hint", "full-access");
+        assert!(projection.refresh_pending_approval_hints("t-hint"));
+        assert_eq!(
+            projection.requests_for("t-hint")[0]["params"]["approvalHeaderHint"],
+            "当前轮次仍按原权限执行，下一轮自动生效"
+        );
+        let events_after_hint =
+            projection.events(&json!({"epoch": epoch, "cursor": cursor_before_hint}));
+        assert!(
+            events_after_hint["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|ev| ev["method"] == "remote/requestsChanged")
+        );
+
+        let cursor_before_clear = projection.sequence;
+        projection.set_target_permission_mode("t-hint", "auto");
+        assert!(projection.refresh_pending_approval_hints("t-hint"));
+        assert!(
+            projection.requests_for("t-hint")[0]["params"]
+                .get("approvalHeaderHint")
+                .is_none()
+        );
+        let events_after_clear =
+            projection.events(&json!({"epoch": epoch, "cursor": cursor_before_clear}));
+        assert!(
+            events_after_clear["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|ev| ev["method"] == "remote/requestsChanged")
+        );
+
+        // 2) turn/completed 清理活跃权限；新一轮 full-access 下 MCP / browser-use / permissions 分别给出纯原因。
+        projection.resolve(&projection::request_key("g1", &json!("req-cmd-1")));
+        projection.ingest(json!({
+            "method": "turn/completed", "_generation": "g1", "_generationIndex": 1,
+            "params": {"threadId": "t-hint", "turn": {"id": "turn-1", "status": "completed"}}
+        }));
+        assert!(projection.active_turn_permission_mode("t-hint").is_none());
+
+        projection.set_active_turn_permission_mode("t-hint", "full-access");
+        projection.set_target_permission_mode("t-hint", "full-access");
+        projection.started("t-hint", "turn-2");
+        projection.ingest(req_frame(
+            "req-mcp-1",
+            "mcpServer/elicitation/request",
+            json!({"threadId": "t-hint", "mode": "form", "serverName": "github",
+                "_meta": {"codex_approval_kind": "mcp_tool_call", "connector_id": "c1", "tool_name": "open_pr", "tool_params": {}}}),
+        ));
+        projection.ingest(req_frame(
+            "req-browser-1",
+            "mcpServer/elicitation/request",
+            json!({"threadId": "t-hint", "mode": "form", "serverName": "browser-use",
+                "requestedSchema": {"properties": {}}, "_meta": {"origin": "https://example.com", "persist": ["session", "always"]}}),
+        ));
+        projection.ingest(req_frame(
+            "req-perm-1",
+            "item/permissions/requestApproval",
+            json!({"threadId": "t-hint", "permissions": {"fileSystem": {"write": ["/opt/data"]}}}),
+        ));
+        let active_reqs = projection.requests_for("t-hint");
+        let hint_for = |req_id: &str| {
+            active_reqs
+                .iter()
+                .find(|r| r["id"] == req_id)
+                .and_then(|r| r["params"]["approvalHeaderHint"].as_str())
+                .unwrap_or("")
+                .to_owned()
+        };
+        assert_eq!(hint_for("req-mcp-1"), "MCP 外部工具调用需额外确认");
+        assert_eq!(hint_for("req-browser-1"), "外部站点访问需额外确认");
+        assert_eq!(
+            hint_for("req-perm-1"),
+            "超出当前工作区沙盒边界，需单次或会话授权"
+        );
     }
 }

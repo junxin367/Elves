@@ -21,6 +21,10 @@ struct Log {
     reader_stop: StdMutex<Option<oneshot::Sender<()>>>,
     /// 为真时假读取器拒绝初始化请求。
     refuse_reader_init: StdMutex<bool>,
+    /// 外部主动断开当前假 CLI 进程连接（模拟 CLI 崩溃/意外退出，不走 host_stop）。
+    cli_stop: StdMutex<Option<oneshot::Sender<()>>>,
+    /// 为真时后续 `spawn_cli` 直接断开连接（模拟权限重启阶段重建新 CLI 失败）。
+    refuse_cli_spawn: StdMutex<bool>,
 }
 
 impl Log {
@@ -164,7 +168,7 @@ impl Backend for Fake {
         lock(&self.log.specs).push(spec.clone());
         let (writer, mut cli_in) = duplex(1 << 20);
         let (mut cli_out, reader) = duplex(1 << 20);
-        if self.refuse {
+        if self.refuse || *lock(&self.log.refuse_cli_spawn) {
             drop((cli_in, cli_out));
             return Ok(duplex_io(writer, reader));
         }
@@ -195,10 +199,19 @@ impl Backend for Fake {
             // CLI 收尾结束的信号：真实宿主在 CLI 收尾期间保持连接，收尾结束才报告退出并断开。
             let (finished, mut cli_gone) = oneshot::channel::<()>();
             let mut finished = Some(finished);
+            let (abort_tx, abort_rx) = oneshot::channel::<()>();
+            *lock(&log.cli_stop) = Some(abort_tx);
+            let abort_fut = async move {
+                if abort_rx.await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::pin!(abort_fut);
             loop {
                 let next = tokio::select! {
                     next = lines.next_line() => next,
                     _ = &mut cli_gone => break,
+                    _ = &mut abort_fut => break,
                 };
                 // 对端关闭写端：真实的连接端会立刻放开这条连接（即使 CLI 还在收尾），这里同样立刻断开。
                 let Ok(Some(text)) = next else {
@@ -1634,5 +1647,105 @@ async fn eager_cli_bootstraps_catalog_from_single_live_cli_and_reuses_it_for_fir
         lock(&upper.log.specs).len(),
         1,
         "首条消息必须复用已并发拉起的唯一 CLI，不得二次冷启动"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn bypass_permission_pending_settles_on_unexpected_cli_exit() {
+    let mut upper = Upper::start_working(Arc::new(standard_cli)).await;
+    let response = upper
+        .call(json!({"subtype":"set_permission_mode","mode":"bypassPermissions"}))
+        .await;
+    assert_eq!(response["response"]["permissionPending"], true);
+    assert_eq!(
+        response["response"]["nativeSettings"]["changes"]["permissionMode"]["state"],
+        "pending"
+    );
+
+    // 模拟运行中 CLI 意外退出（不经 interrupt 重启）：对端必须立即结清 pending 并推快照。
+    let _ = lock(&upper.log.cli_stop).take().unwrap().send(());
+    let applied = upper
+        .wait_for(|frame| {
+            frame["type"] == "shared_snapshot"
+                && frame["native_status"]["sessionAlive"] == false
+                && frame["native_control"]["settings"]["changes"]["permissionMode"]["state"]
+                    == "applied"
+        })
+        .await;
+    assert_eq!(
+        applied["native_control"]["settings"]["permissionMode"],
+        "bypassPermissions"
+    );
+    assert_eq!(
+        applied["native_control"]["settings"]["changes"]["permissionMode"]["actual"],
+        "bypassPermissions"
+    );
+    assert!(
+        applied["native_control"]["settings"]["changes"]["permissionMode"]
+            .get("reason")
+            .is_none()
+    );
+
+    // 下次发送冷启新 CLI 必须自动带上 bypassPermissions。
+    assert_eq!(
+        upper.call(send_request("client-2", "after-crash")).await["subtype"],
+        "success"
+    );
+    let specs = lock(&upper.log.specs).clone();
+    assert_eq!(specs.len(), 2);
+    assert_eq!(
+        specs[1].permission_mode.as_deref(),
+        Some("bypassPermissions")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn bypass_permission_pending_settles_when_restart_ensure_cli_fails() {
+    let idle_after_run: Script = Arc::new(|frame| {
+        let mut out = standard_cli(frame);
+        if frame["type"] == "control_request" && frame["request"]["subtype"] == "interrupt" {
+            out.push(json!({"type":"system","subtype":"session_state_changed","state":"idle"}));
+        }
+        out
+    });
+    let mut upper = Upper::start(idle_after_run, false, Duration::from_secs(600));
+    upper.initialize(json!({})).await;
+    assert_eq!(
+        upper.call(send_request("client-1", "work")).await["subtype"],
+        "success"
+    );
+    let response = upper
+        .call(json!({"subtype":"set_permission_mode","mode":"bypassPermissions"}))
+        .await;
+    assert_eq!(response["response"]["permissionPending"], true);
+
+    // 让权限重启阶段停止旧 CLI 后的 ensure_cli(false) 失败：旧进程已退出，不能永久停在 pending。
+    *lock(&upper.log.refuse_cli_spawn) = true;
+    upper.call(json!({"subtype":"interrupt"})).await;
+    let applied = upper
+        .wait_for(|frame| {
+            frame["type"] == "shared_snapshot"
+                && frame["native_status"]["sessionAlive"] == false
+                && frame["native_control"]["settings"]["changes"]["permissionMode"]["state"]
+                    == "applied"
+        })
+        .await;
+    assert_eq!(
+        applied["native_control"]["settings"]["permissionMode"],
+        "bypassPermissions"
+    );
+    assert_eq!(
+        applied["native_control"]["settings"]["changes"]["permissionMode"]["actual"],
+        "bypassPermissions"
+    );
+    assert!(
+        applied["native_control"]["settings"]["changes"]["permissionMode"]
+            .get("reason")
+            .is_none()
+    );
+    assert_eq!(
+        lock(&upper.log.specs).len(),
+        2,
+        "应先尝试重启新 CLI，失败且确认进程不存活后离线转正"
     );
 }

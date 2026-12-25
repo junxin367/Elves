@@ -2170,16 +2170,17 @@ impl Antigravity {
             current.permission_revision,
             current.compaction_model_restore.clone(),
         );
-        if !current.is_side()
-            && let Some(mode) = msg.payload["permissionMode"].as_str()
-        {
-            current.permission_mode = Some(mode.to_owned());
+        // 已有会话的权限模式统一仅允许通过独立的 setPermissions 命令变更：
+        // 发送与排队消费端忽略并剥离历史或旧端载荷中夹带的 permissionMode，防止覆盖用户已切换的无限制/常规权限。
+        let mut options_payload = msg.payload.clone();
+        if let Some(obj) = options_payload.as_object_mut() {
+            obj.remove("permissionMode");
         }
         let (runtime, _) = self.ensure_runtime(&current, false).await?;
         if self.conversation(id).await?.active() {
             return Err(self.defer_message_while_active(id, msg, flags).await);
         }
-        if let Err(err) = Self::apply_acp_options(&runtime, &mut current, &msg.payload).await {
+        if let Err(err) = Self::apply_acp_options(&runtime, &mut current, &options_payload).await {
             if acp::is_session_not_found(&err) {
                 self.evict_stale_runtime_on_missing_session(id, &runtime)
                     .await;
@@ -2520,9 +2521,7 @@ impl Antigravity {
                 return Ok(None);
             }
             let mut queued_payload = payload.clone();
-            if conv.is_side()
-                && let Some(obj) = queued_payload.as_object_mut()
-            {
+            if let Some(obj) = queued_payload.as_object_mut() {
                 obj.remove("permissionMode");
             }
             let msg = conv
@@ -2613,9 +2612,7 @@ impl Antigravity {
                 None
             };
             let mut queued_payload = payload.clone();
-            if conv.is_side()
-                && let Some(obj) = queued_payload.as_object_mut()
-            {
+            if let Some(obj) = queued_payload.as_object_mut() {
                 obj.remove("permissionMode");
             }
             if let Some(reason) = fallback_reason {
@@ -2678,9 +2675,7 @@ impl Antigravity {
             conv.remote_queue.freeze_pending_if_paused();
             conv.remote_queue.paused = false;
             let mut queued_payload = payload.clone();
-            if conv.is_side()
-                && let Some(obj) = queued_payload.as_object_mut()
-            {
+            if let Some(obj) = queued_payload.as_object_mut() {
                 obj.remove("permissionMode");
             }
             let msg = conv.remote_queue.enqueue_compact(queued_payload, now_ms());

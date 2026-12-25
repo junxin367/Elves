@@ -4,10 +4,12 @@
 // - 遵循旧版 features/composer/scheduled-message.js 权威状态机：离线/隐藏/离页/无能力跳过、同 scope 并发合流与 onlyIfNeeded 去重、
 //   仅当前前台真实读取错误提示一次、退后台/断线退役读取保留列表、取消被拒显式提示原因、撤回编辑先读核验再原子撤回并保留前置空格。
 
+import { recoveryStorageMessage } from "../../../../../assets/harness/recovery-store.js";
+import { recoveryStore as defaultRecoveryStore } from "../../protocol/core/stores";
 import type { ScheduledMessageItem } from "../conversation/composerAutocompleteModel";
 import { queuedMessageInputDraft } from "../conversation/composerFileMentions";
 import { type RawDesktopLocalInput, buildStagedImageUrl } from "../conversation/localInputsBridge";
-import { type ReceiptEnvelope, createIdempotencyKey, normalizeReceiptEnvelopeState, toApiError } from "./authController";
+import { type ReceiptEnvelope, classifyOperationErrorState, createIdempotencyKey, normalizeReceiptEnvelopeState, toApiError } from "./authController";
 
 export interface ScheduledMessageSummary {
   readonly count: number;
@@ -40,6 +42,12 @@ export interface ScheduledWithdrawalDraftResult {
   };
 }
 
+export interface ScheduledWithdrawalRecoveryStoreLike {
+  readonly activate: (scope: string, options?: { readonly replace?: boolean }) => Promise<unknown>;
+  readonly put: (scope: string, records: ReadonlyArray<{ readonly kind: string; readonly id: string; readonly value: unknown }>) => Promise<unknown>;
+  readonly remove: (scope: string, kind: string, id: string) => Promise<unknown>;
+}
+
 export interface ScheduledMessageControllerDeps {
   readonly callJson: <T>(
     path: string,
@@ -47,6 +55,7 @@ export interface ScheduledMessageControllerDeps {
     options?: { readonly signal?: AbortSignal; readonly idempotencyKey?: string; readonly resourcePriority?: "foreground" | "background" },
   ) => Promise<T>;
   readonly randomId?: () => string;
+  readonly now?: () => number;
   readonly isConnected: () => boolean;
   readonly isHidden: () => boolean;
   readonly isPageLeaving: () => boolean;
@@ -58,9 +67,15 @@ export interface ScheduledMessageControllerDeps {
   readonly isEditingMessageOrQueue?: (threadId?: string | null) => boolean;
   readonly getSelectedThreadId: () => string | null;
   readonly getScopeKey: () => string;
+  readonly getAuthScope?: () => string;
+  readonly getDeviceId?: () => string;
+  readonly getSelectionToken?: () => string | null | undefined;
   readonly getAuthConnectionKey?: () => string;
   readonly isSideThreadActive?: (threadId: string) => boolean;
   readonly getThreadRevision?: (threadId: string) => number;
+  readonly recoveryStore?: ScheduledWithdrawalRecoveryStoreLike | null;
+  readonly onAuthorizationChanged?: () => void;
+  readonly onRegisterPendingWithdrawal?: (record: Readonly<Record<string, unknown>>) => void;
   readonly onNotice?: (message: string, isError?: boolean) => void;
   readonly onSummaryUpdated?: (threadId: string, summary: ScheduledMessageSummary | null, revision: number) => void;
 }
@@ -232,6 +247,8 @@ interface ScheduledWithdrawalOptions {
   readonly withdrawalId?: string;
   readonly allowNonSelectedThread?: boolean;
   readonly validateBeforeWithdraw?: (previewDraft: ScheduledWithdrawalDraftResult) => string;
+  /** 撤回确认完成后、清理 recoveryStore 备份前调用，确保草稿先安全接手落盘后再移除持久化保护。 */
+  readonly onDraftReady?: (nextDraft: ScheduledWithdrawalDraftResult) => void | Promise<unknown>;
 }
 
 interface ScheduledWithdrawalOutcome {
@@ -239,6 +256,82 @@ interface ScheduledWithdrawalOutcome {
   readonly draft?: ScheduledWithdrawalDraftResult;
   readonly reason?: string;
   readonly replacedCurrent?: boolean;
+}
+
+const SCHEDULED_WITHDRAWAL_AUTH_CHANGED_NOTICE = "授权已在其他页面更换，正在同步最新连接状态，请稍后重试";
+
+function resolveScheduledRecoveryStore(deps: ScheduledMessageControllerDeps): ScheduledWithdrawalRecoveryStoreLike | null {
+  if (deps.recoveryStore !== undefined) return deps.recoveryStore;
+  if (typeof globalThis.indexedDB !== "undefined") return defaultRecoveryStore as unknown as ScheduledWithdrawalRecoveryStoreLike;
+  return null;
+}
+
+async function cleanupScheduledWithdrawalRecovery(store: ScheduledWithdrawalRecoveryStoreLike | null, scope: string, withdrawalId: string): Promise<void> {
+  if (!store || !scope || !withdrawalId) return;
+  await Promise.allSettled([Promise.resolve(store.remove(scope, "active", withdrawalId)), Promise.resolve(store.remove(scope, "pending", withdrawalId))]);
+}
+
+// 用户要求（AC-R2-05）：撤回会物理删除服务端定时任务，发起 /api/action/withdrawScheduledMessage 前必须先将完整原输入
+// 写入 IndexedDB recoveryStore(pending+active)；落盘失败绝不降级无备份裸发请求，跨页换授权时同步触发重连自愈。
+async function persistScheduledWithdrawalRecovery(params: {
+  readonly deps: ScheduledMessageControllerDeps;
+  readonly store: ScheduledWithdrawalRecoveryStoreLike | null;
+  readonly withdrawalId: string;
+  readonly threadId: string;
+  readonly payload: Readonly<Record<string, unknown>>;
+  readonly previewDraft: ScheduledWithdrawalDraftResult;
+  readonly original: Readonly<Record<string, unknown>>;
+  readonly isTargetScopeUnchanged: () => boolean;
+}): Promise<
+  { readonly ok: true; readonly scope: string; readonly record: Readonly<Record<string, unknown>> | null } | { readonly ok: false; readonly reason: string }
+> {
+  const { deps, store, withdrawalId, threadId, payload, previewDraft, original, isTargetScopeUnchanged } = params;
+  if (!store) return { ok: true, scope: "", record: null };
+  const currentScope = deps.getAuthScope?.().trim() || "";
+  if (!currentScope) {
+    const reason = "草稿和回执保存失败，操作未提交。设备授权状态未就绪，请稍后重试。";
+    deps.onNotice?.(reason, true);
+    return { ok: false, reason };
+  }
+  const selectionToken = deps.getSelectionToken?.();
+  const persistRecord: Readonly<Record<string, unknown>> = {
+    id: withdrawalId,
+    action: "withdrawScheduledMessage",
+    threadId,
+    payload,
+    deviceId: deps.getDeviceId?.() ?? "",
+    ...(typeof selectionToken === "string" && selectionToken ? { selectionToken } : {}),
+    operationScope: currentScope,
+    recoveryScope: currentScope,
+    recoveryRef: withdrawalId,
+    draft: previewDraft,
+    scheduledMessageData: original,
+    time: deps.now ? deps.now() : Date.now(),
+  };
+  try {
+    await store.activate(currentScope, { replace: false });
+    if (!isTargetScopeUnchanged() || !deps.isConnected() || deps.isReadOnly(threadId)) {
+      return { ok: false, reason: "会话状态已变化，已放弃撤回" };
+    }
+    await store.put(currentScope, [
+      { kind: "pending", id: withdrawalId, value: persistRecord },
+      { kind: "active", id: withdrawalId, value: { id: withdrawalId } },
+    ]);
+  } catch (error) {
+    if ((error as { readonly name?: string } | null | undefined)?.name === "RecoveryAuthorizationError") {
+      deps.onAuthorizationChanged?.();
+      deps.onNotice?.(SCHEDULED_WITHDRAWAL_AUTH_CHANGED_NOTICE, true);
+      return { ok: false, reason: SCHEDULED_WITHDRAWAL_AUTH_CHANGED_NOTICE };
+    }
+    const reason = recoveryStorageMessage(error, true);
+    deps.onNotice?.(reason, true);
+    return { ok: false, reason };
+  }
+  if (!isTargetScopeUnchanged() || !deps.isConnected() || deps.isReadOnly(threadId)) {
+    await cleanupScheduledWithdrawalRecovery(store, currentScope, withdrawalId);
+    return { ok: false, reason: "会话状态已变化，已放弃撤回" };
+  }
+  return { ok: true, scope: currentScope, record: persistRecord };
 }
 
 async function fetchScheduledMessagesForThread(
@@ -366,8 +459,12 @@ async function runScheduledWithdrawal(params: {
     messageId: message.id,
     ...(typeof message.updatedAtMs === "number" ? { expectedUpdatedAtMs: message.updatedAtMs } : {}),
   };
+  const recoveryStore = resolveScheduledRecoveryStore(deps);
+  let persistedScope = "";
+  let persistedId = "";
+  let persistedRecord: Readonly<Record<string, unknown>> | null = null;
   try {
-    // 用户要求撤回到统一编辑框：先读取并校验完整数据，再原子撤回；不再打开独立内容编辑弹窗。（LP-0145 / LP-0850）
+    // 用户要求撤回到统一编辑框：先读取并校验完整数据，再强制落盘 recoveryStore 后原子撤回；不再打开独立内容编辑弹窗。（LP-0145 / LP-0850 / AC-R2-05）
     const original = await deps.callJson<{
       readonly ok?: boolean;
       readonly threadId?: string;
@@ -382,17 +479,34 @@ async function runScheduledWithdrawal(params: {
       throw new Error("定时消息原数据不完整，尚未撤回");
     }
     const withdrawalId = options.withdrawalId || createIdempotencyKey(deps.randomId ? { randomId: deps.randomId } : undefined);
+    const previewDraft = buildScheduledWithdrawalDraft(
+      { sendAtMs: original.sendAtMs as number, draft: original.draft as Readonly<Record<string, unknown>> },
+      withdrawalId,
+    );
     if (typeof options.validateBeforeWithdraw === "function") {
-      const previewDraft = buildScheduledWithdrawalDraft(
-        { sendAtMs: original.sendAtMs as number, draft: original.draft as Readonly<Record<string, unknown>> },
-        withdrawalId,
-      );
       const mergeBlocked = options.validateBeforeWithdraw(previewDraft);
       if (mergeBlocked) {
         deps.onNotice?.(mergeBlocked, true);
         return { ok: false, reason: mergeBlocked };
       }
     }
+    const persisted = await persistScheduledWithdrawalRecovery({
+      deps,
+      store: recoveryStore,
+      withdrawalId,
+      threadId,
+      payload,
+      previewDraft,
+      original,
+      isTargetScopeUnchanged,
+    });
+    if (!persisted.ok) {
+      return { ok: false, reason: persisted.reason };
+    }
+    persistedScope = persisted.scope;
+    persistedId = persisted.record ? withdrawalId : "";
+    persistedRecord = persisted.record;
+
     const receipt = await deps.callJson<
       ReceiptEnvelope<{
         readonly ok?: boolean;
@@ -411,6 +525,11 @@ async function runScheduledWithdrawal(params: {
           : state === "failed"
             ? "定时消息撤回失败"
             : "定时消息撤回结果待确认，请核对回执";
+      if (state === "failed") {
+        await cleanupScheduledWithdrawalRecovery(recoveryStore, persistedScope, persistedId);
+      } else if (persistedRecord) {
+        deps.onRegisterPendingWithdrawal?.(persistedRecord);
+      }
       deps.onNotice?.(msg, true);
       return { ok: false, reason: msg };
     }
@@ -419,9 +538,32 @@ async function runScheduledWithdrawal(params: {
       { sendAtMs: receipt.result.sendAtMs as number, draft: receipt.result.draft as Readonly<Record<string, unknown>> },
       withdrawalId,
     );
+    if (typeof options.onDraftReady === "function") {
+      try {
+        await options.onDraftReady(nextDraft);
+      } catch (applyError) {
+        if (persistedRecord) deps.onRegisterPendingWithdrawal?.(persistedRecord);
+        const msg = applyError instanceof Error && applyError.message ? applyError.message : "撤回草稿写入失败，原内容已安全备份，请核对回执";
+        deps.onNotice?.(msg, true);
+        return { ok: false, reason: msg };
+      }
+    }
+    await cleanupScheduledWithdrawalRecovery(recoveryStore, persistedScope, persistedId);
     return { ok: true, draft: nextDraft, replacedCurrent: options.currentDraftEmpty !== false };
   } catch (rawError) {
     const err = toApiError(rawError, "定时消息撤回失败");
+    if (persistedRecord) {
+      const definiteFailed =
+        (rawError as { readonly notSubmitted?: boolean } | null | undefined)?.notSubmitted === true ||
+        classifyOperationErrorState(rawError) === "failed" ||
+        classifyOperationErrorState(err) === "failed";
+      if (definiteFailed) {
+        await cleanupScheduledWithdrawalRecovery(recoveryStore, persistedScope, persistedId);
+      } else {
+        // 撤回请求网络超时/5xx 结果未知时绝不清理 recoveryStore，交由未决回执对账恢复，避免原定时内容丢失。
+        deps.onRegisterPendingWithdrawal?.(persistedRecord);
+      }
+    }
     deps.onNotice?.(err.message, true);
     return { ok: false, reason: err.message };
   } finally {

@@ -909,6 +909,10 @@ function assertRuntimeRegistersHooks(registerFnName, hookNames) {
 function createMemoryStorageLike() {
   const map = new Map();
   return {
+    get length() {
+      return map.size;
+    },
+    key: idx => [...map.keys()][idx] ?? null,
     getItem: key => (map.has(String(key)) ? map.get(String(key)) : null),
     setItem: (key, val) => {
       map.set(String(key), String(val));
@@ -4181,9 +4185,11 @@ function createPendingSend02Fixture(requestJson, opts = {}) {
   const reloads = [];
   const appliedEdits = [];
   const queueCalls = [];
+  let authChangedCalls = 0;
   let seq = 0;
   const draftBacking = {
     get: k => disk.get(k) ?? null,
+    peekSync: k => ({ hit: true, value: disk.has(k) ? disk.get(k) : null }),
     set: (k, v) => {
       if (opts.failBackingSet?.(k, v)) throw Object.assign(new Error("backing full"), { name: "QuotaExceededError" });
       disk.set(k, v);
@@ -4207,6 +4213,7 @@ function createPendingSend02Fixture(requestJson, opts = {}) {
     sessionStore,
     draftBacking,
     sessionStorage: sessionDisk,
+    ...(opts.storageEventTarget !== undefined ? { storageEventTarget: opts.storageEventTarget } : {}),
     recoveryStore: opts.recoveryStore ?? null,
     setTimer: (cb, ms) => {
       const handle = { id: timers.length + 1, ms, cb, cleared: false };
@@ -4231,6 +4238,10 @@ function createPendingSend02Fixture(requestJson, opts = {}) {
     },
     onCancelMessageEdit: () => queueCalls.push({ kind: "cancelMessageEdit" }),
     onApplyGoalComposerReceipt: opts.onApplyGoalComposerReceipt,
+    onAuthorizationChanged: () => {
+      authChangedCalls += 1;
+      opts.onAuthorizationChanged?.();
+    },
     queueHooks: {
       confirmQueuedSteerDisplay: (tid, mid, res) => queueCalls.push({ kind: "confirmQueuedSteerDisplay", tid, mid, res }),
       applyWithdrawnQueuedMessageDraft: (tid, res, extra) => queueCalls.push({ kind: "applyWithdrawnQueuedMessageDraft", tid, res, extra }),
@@ -4262,6 +4273,7 @@ function createPendingSend02Fixture(requestJson, opts = {}) {
     reloads,
     appliedEdits,
     queueCalls,
+    getAuthChangedCalls: () => authChangedCalls,
     transport,
     composer,
   };
@@ -4678,11 +4690,16 @@ test("LP-0568：可靠提交并发防重提交（reserveReceipt）、selectionTo
     "小体量降级须弹本地草稿存储不可用提示",
   );
 
-  // 2b) recoveryStore 写入失败 + 超 128 KiB 大载荷 -> 阻断提交并抛 notSubmitted: true
-  await assert.rejects(
-    () => fxStore.composer.submitMessage({ creating: false, threadId: "t-568-ok", backend: "codex", draft: { text: "大".repeat(140_000) } }),
-    err => err?.notSubmitted === true,
-  );
+  // 2b) recoveryStore 写入失败 + 超 128 KiB 大载荷 -> 优雅返回 failed + notSubmitted: true（不抛未捕获 reject，保留草稿）
+  const largeBlocked = await fxStore.composer.submitMessage({
+    creating: false,
+    threadId: "t-568-ok",
+    backend: "codex",
+    draft: { text: "大".repeat(140_000) },
+  });
+  assert.equal(largeBlocked.status, "failed");
+  assert.equal(largeBlocked.notSubmitted, true);
+  assert.ok(largeBlocked.error, "大载荷阻断必须携带失败提示文案");
   fxStore.composer.dispose();
 
   // 3) 真实 createRecoveryStore 回归：客户端重启后 IndexedDB 残留上一会话旧 owner，经 restorePrivateInputs 接管后发送绝不误报“浏览器本地草稿存储不可用”；
@@ -4734,14 +4751,22 @@ test("LP-0568：可靠提交并发防重提交（reserveReceipt）、selectionTo
       "重启后接管旧 owner 并发送时绝不得弹出本地草稿存储不可用错误提示",
     );
 
-    // 另一标签页切换 owner 后，当前旧标签页未重连直接发送须被 RecoveryAuthorizationError 阻断且不误报本地草稿存储不可用
+    // 另一标签页切换 owner 后，当前旧标签页未重连直接发送须被 RecoveryAuthorizationError 阻断，
+    // 优雅返回 failed + notSubmitted: true 并自动触发 onAuthorizationChanged 重拉 /api/session，且不误报本地草稿存储不可用
     const otherTabScope = JSON.stringify(["dev-other-tab", 1700000199999]);
     await realRecoveryStore.activate(otherTabScope, { replace: true });
     const callsBeforeStaleTab = postCalls.length;
-    await assert.rejects(
-      () => fxReal.composer.submitMessage({ creating: false, threadId: "t-real-idb", backend: "antigravity", draft: { text: "过期标签页发送" } }),
-      err => err?.notSubmitted === true && err?.name === "RecoveryAuthorizationError" && /授权已在其他页面更换/.test(err.message),
-    );
+    const staleOut = await fxReal.composer.submitMessage({
+      creating: false,
+      threadId: "t-real-idb",
+      backend: "antigravity",
+      draft: { text: "过期标签页发送" },
+    });
+    assert.equal(staleOut.status, "failed");
+    assert.equal(staleOut.notSubmitted, true);
+    assert.equal(staleOut.errorName, "RecoveryAuthorizationError");
+    assert.match(staleOut.error ?? "", /授权已在其他页面更换/);
+    assert.equal(fxReal.getAuthChangedCalls(), 1, "遇到 RecoveryAuthorizationError 须同步触发 onAuthorizationChanged 重拉 /api/session");
     assert.equal(postCalls.length, callsBeforeStaleTab, "跨页面授权已更换时必须阻断提交，不得发出 POST 请求");
     assert.equal(
       fxReal.notices.some(n => /浏览器本地草稿存储不可用/.test(n.msg)),
@@ -16383,5 +16408,543 @@ test("回归：editMessage 8s Fast-Ack 返回 pending 后，三处早到原位�
       /onAgyOnboardingFailure:\s*\(threadId,\s*detail\)\s*=>\s*\{[\s\S]*?editProgressStage:\s*""/,
       "onAgyOnboardingFailure 必须同步清空残留的 editProgressStage",
     );
+  }
+});
+
+test("扩展防线回归：设置页保存默认权限清理旧 newChat.permissionMode 接线、本机旧 scope 孤儿草稿清理与 QuotaExceededError 自愈", async () => {
+  const composerCtrlMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/composerController.ts");
+  const { createComposerController, evictForeignDraftScopeKeysFromStorage } = composerCtrlMod;
+
+  // 1) pruneStaleDraftScopes：精确清理非当前 scope（含 JSON 数组与冒号 scope）的 elves:drafts:v2:* 孤儿键，保留当前 scope 草稿与其他非草稿键
+  const backingMap = new Map([
+    ['elves:drafts:v2:draft:["dev-old-1",100]:$new', '{"text":"旧草稿1"}'],
+    ['elves:drafts:v2:recoveries:["dev-old-1",100]', "[]"],
+    ["elves:drafts:v2:draft:legacy:colon:scope:t-1", '{"text":"旧草稿2"}'],
+    ['elves:drafts:v2:draft:["dev-current",200]:$new', '{"text":"当前活跃草稿"}'],
+    ['elves:drafts:v2:recoveries:["dev-current",200]', '[{"id":"r1"}]'],
+    ["elves-remote-login-client-id", "keep-client-id"],
+  ]);
+  const activeScope = '["dev-current",200]';
+  const ctrl = createComposerController({
+    transport: {
+      requestJson: async () => ({ state: "completed", result: { ok: true } }),
+      getAuthScope: () => activeScope,
+    },
+    receiptStore: createReceiptStore(),
+    threadLiveStore: createThreadLiveStore(),
+    draftBacking: {
+      get: k => backingMap.get(k) ?? null,
+      set: (k, v) => {
+        backingMap.set(k, v);
+      },
+      remove: k => {
+        backingMap.delete(k);
+      },
+      listKeys: () => [...backingMap.keys()],
+    },
+    recoveryStore: null,
+  });
+  try {
+    const pruned = ctrl.pruneStaleDraftScopes(activeScope);
+    assert.equal(pruned, 3, "必须精确清理 3 个非当前 scope 的草稿与恢复孤儿键");
+    assert.equal(backingMap.get('elves:drafts:v2:draft:["dev-current",200]:$new'), '{"text":"当前活跃草稿"}');
+    assert.equal(backingMap.get("elves-remote-login-client-id"), "keep-client-id");
+    assert.equal(backingMap.has('elves:drafts:v2:draft:["dev-old-1",100]:$new'), false);
+    assert.equal(backingMap.has("elves:drafts:v2:draft:legacy:colon:scope:t-1"), false);
+  } finally {
+    ctrl.dispose();
+  }
+
+  // 2) evictForeignDraftScopeKeysFromStorage：真实 StorageLike 接口上仅驱逐外域草稿键，供 QuotaExceededError 自愈重试复用
+  const fakeLocalStorage = createMemoryStorageLike();
+  fakeLocalStorage.setItem('elves:drafts:v2:draft:["stale-a",1]:t-old', "X".repeat(1024));
+  fakeLocalStorage.setItem('elves:drafts:v2:draft:["live-b",2]:t-live', "keep");
+  fakeLocalStorage.setItem("unrelated-key", "keep-too");
+  const evictedCount = evictForeignDraftScopeKeysFromStorage(fakeLocalStorage, '["live-b",2]');
+  assert.equal(evictedCount, 1);
+  assert.equal(fakeLocalStorage.getItem('elves:drafts:v2:draft:["stale-a",1]:t-old'), null);
+  assert.equal(fakeLocalStorage.getItem('elves:drafts:v2:draft:["live-b",2]:t-live'), "keep");
+  assert.equal(fakeLocalStorage.getItem("unrelated-key"), "keep-too");
+
+  // 3) 设置页保存实例默认权限联动守卫：PermissionsSection 保存成功须传 resetNewChatChoice:true 并置空 newChat[id].permissionMode，useWorkspaceRuntime 须接线 rememberInstancePermissionCatalog
+  const permSectionSrc = fs.readFileSync(path.resolve("apps/elves-workspace/src/pages/settings/agents/PermissionsSection.tsx"), "utf8");
+  const runtimeSrc = fs.readFileSync(path.resolve("apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts"), "utf8");
+  assert.match(permSectionSrc, /rememberInstancePermissionCatalog\(id,\s*mergedResult\.raw,\s*\{\s*resetNewChatChoice:\s*true\s*\}\)/);
+  assert.match(permSectionSrc, /saveSharedSettings\(\{\s*newChat:\s*\{\s*\[id\]:\s*\{\s*permissionMode:\s*null\s*\}\s*\}\s*\}\)/);
+  assert.match(runtimeSrc, /rememberInstancePermissionCatalog:\s*\(instanceId,\s*result,\s*options\)\s*=>/);
+  assert.match(runtimeSrc, /pruneStaleDraftScopes\(state\.authScope\)/);
+});
+
+test("AC-R2-05：撤回定时消息前强制落盘 recoveryStore，失败/换授权阻断撤回，成功落盘后清理，未知/超时保留并兼容重连恢复", async () => {
+  const schedMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/scheduledMessageController.ts");
+  const { createRecoveryStore } = await import("../assets/harness/recovery-store.js");
+  const idbTables = { records: new Map(), images: new Map(), meta: new Map() };
+  const realRecoveryStore = createRecoveryStore({ indexedDB: createFakeIndexedDb(idbTables) });
+  const scope = JSON.stringify(["dev-sched-1", 1700001000000]);
+  await realRecoveryStore.activate(scope, { replace: true });
+
+  const futureSendAt = Date.now() + 600_000;
+  const origDraft = { threadId: "t-sched-r2", prompt: "必须受保护的定时消息", quotes: [], images: [], files: [] };
+  const item = { id: "sm-r2-1", threadId: "t-sched-r2", status: "pending", sendAtMs: futureSendAt, updatedAtMs: 500, canEdit: true };
+
+  let actionMode = "completed";
+  let persistedDuringPost = null;
+  let postCount = 0;
+  let authChangedCount = 0;
+  const registeredPending = [];
+  const notices = [];
+
+  const ctrl = schedMod.createScheduledMessageController({
+    callJson: async (apiPath, body) => {
+      if (apiPath === "/api/read/scheduledMessage") {
+        return { ok: true, threadId: body.threadId, messageId: body.messageId, sendAtMs: futureSendAt, draft: origDraft };
+      }
+      if (apiPath === "/api/action/withdrawScheduledMessage") {
+        postCount += 1;
+        const listed = await realRecoveryStore.listMany(scope, ["pending", "active"]);
+        persistedDuringPost = listed;
+        if (actionMode === "completed") {
+          return { state: "completed", result: { ok: true, threadId: body.threadId, messageId: body.messageId, sendAtMs: futureSendAt, draft: origDraft } };
+        }
+        if (actionMode === "pending") return { state: "pending", result: {} };
+        if (actionMode === "failed") return { state: "failed", result: { ok: false, message: "已被发送" } };
+        if (actionMode === "409") throw Object.assign(new Error("版本冲突"), { code: 409 });
+        throw Object.assign(new Error("网关超时"), { code: 503 });
+      }
+      return { messages: [], revision: 1 };
+    },
+    isConnected: () => true,
+    isHidden: () => false,
+    isPageLeaving: () => false,
+    isSupported: () => true,
+    isWithdrawalSupported: () => true,
+    isReadOnly: () => false,
+    getSelectedThreadId: () => "t-sched-r2",
+    getScopeKey: () => `main:${scope}:t-sched-r2`,
+    getAuthScope: () => scope,
+    getDeviceId: () => "dev-sched-1",
+    getSelectionToken: () => "sel-r2",
+    recoveryStore: realRecoveryStore,
+    onAuthorizationChanged: () => {
+      authChangedCount += 1;
+    },
+    onRegisterPendingWithdrawal: rec => registeredPending.push(rec),
+    onNotice: (msg, isErr) => notices.push({ msg, isErr }),
+  });
+
+  // 1) 正常撤回：POST 执行前 recoveryStore 已有 pending+active 记录；onDraftReady 接手后清理干净
+  let draftReadySeenStillPersisted = false;
+  const okRes = await ctrl.withdrawScheduledMessageForEdit(item, {
+    withdrawalId: "wd-ok-1",
+    onDraftReady: async () => {
+      const [p] = await realRecoveryStore.listMany(scope, ["pending"]);
+      draftReadySeenStillPersisted = p.some(e => e.id === "wd-ok-1");
+    },
+  });
+  assert.equal(okRes.ok, true);
+  assert.equal(persistedDuringPost?.[0]?.[0]?.value?.action, "withdrawScheduledMessage");
+  assert.equal(persistedDuringPost?.[0]?.[0]?.value?.scheduledMessageData?.messageId, "sm-r2-1");
+  assert.equal(persistedDuringPost?.[1]?.[0]?.id, "wd-ok-1");
+  assert.equal(draftReadySeenStillPersisted, true, "草稿尚未接手前不得提前清理 recoveryStore");
+  const afterOk = await realRecoveryStore.listMany(scope, ["pending", "active"]);
+  assert.equal(afterOk[0].length, 0);
+  assert.equal(afterOk[1].length, 0);
+
+  // 2) pending / 503 未知结果：必须保留 recoveryStore 记录并登记待核对回执
+  actionMode = "pending";
+  const pendingRes = await ctrl.withdrawScheduledMessageForEdit(item, { withdrawalId: "wd-pend-1" });
+  assert.equal(pendingRes.ok, false);
+  const afterPend = await realRecoveryStore.listMany(scope, ["pending", "active"]);
+  assert.equal(
+    afterPend[0].some(e => e.id === "wd-pend-1"),
+    true,
+    "pending 结果必须保留 pending 记录",
+  );
+  assert.equal(
+    afterPend[1].some(e => e.id === "wd-pend-1"),
+    true,
+    "pending 结果必须保留 active 记录",
+  );
+  assert.equal(registeredPending.at(-1)?.id, "wd-pend-1");
+  assert.equal(registeredPending.at(-1)?.action, "withdrawScheduledMessage");
+
+  actionMode = "503";
+  const timeoutRes = await ctrl.withdrawScheduledMessageForEdit(item, { withdrawalId: "wd-503-1" });
+  assert.equal(timeoutRes.ok, false);
+  const after503 = await realRecoveryStore.listMany(scope, ["pending"]);
+  assert.equal(
+    after503[0].some(e => e.id === "wd-503-1"),
+    true,
+    "503 超时结果未知必须保留 recoveryStore 记录",
+  );
+
+  // 2b) 端到端核验重连 restorePrivateInputs 能直接读出上述持久化记录并登记至协议层回执注册表
+  const receiptRegMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/conversation/receipt-registry.ts");
+  const origAct = coreStoresMod.recoveryStore.activate;
+  const origListMany = coreStoresMod.recoveryStore.listMany;
+  const origRemove = coreStoresMod.recoveryStore.remove;
+  const prevSess = coreStateMod.session;
+  const reconnectSession = { device: { id: "dev-sched-1", createdAtMs: 1700001000000 }, capabilities: {} };
+  coreStateMod.setSession(reconnectSession);
+  coreStoresMod.recoveryStore.activate = (s, o) => realRecoveryStore.activate(s, o);
+  coreStoresMod.recoveryStore.listMany = (s, k) => realRecoveryStore.listMany(s, k);
+  coreStoresMod.recoveryStore.remove = (s, k, id) => realRecoveryStore.remove(s, k, id);
+  try {
+    const hooks = buildMinimalPendingHostHooks({ authEpoch: 1, deviceId: "dev-sched-1", authScope: scope, authenticated: true, readOnly: false });
+    await hooks.restorePrivateInputs(reconnectSession, { replace: false });
+    const restoredRec = receiptRegMod.receiptById("wd-pend-1");
+    assert.equal(restoredRec?.action, "withdrawScheduledMessage");
+    assert.equal(restoredRec?.payload?.messageId, "sm-r2-1");
+    assert.equal(restoredRec?.scheduledMessageData?.draft?.prompt, "必须受保护的定时消息");
+    receiptRegMod.removeReceipt(restoredRec);
+    const restored503 = receiptRegMod.receiptById("wd-503-1");
+    if (restored503) receiptRegMod.removeReceipt(restored503);
+  } finally {
+    coreStoresMod.recoveryStore.activate = origAct;
+    coreStoresMod.recoveryStore.listMany = origListMany;
+    coreStoresMod.recoveryStore.remove = origRemove;
+    coreStateMod.setSession(prevSess);
+  }
+
+  // 3) 明确 failed / 409：服务端未删除，清理本次对应记录
+  actionMode = "409";
+  const conflictRes = await ctrl.withdrawScheduledMessageForEdit(item, { withdrawalId: "wd-409-1" });
+  assert.equal(conflictRes.ok, false);
+  const after409 = await realRecoveryStore.listMany(scope, ["pending", "active"]);
+  assert.equal(
+    after409[0].some(e => e.id === "wd-409-1"),
+    false,
+    "409 明确未删除应清理本次 recoveryStore 记录",
+  );
+  assert.equal(
+    after409[1].some(e => e.id === "wd-409-1"),
+    false,
+  );
+
+  // 4) 跨页换授权（RecoveryAuthorizationError）：阻断撤回绝不发 POST，并触发 onAuthorizationChanged
+  const postsBeforeAuth = postCount;
+  await realRecoveryStore.activate(JSON.stringify(["dev-other", 1700009999999]), { replace: true });
+  const authBlocked = await ctrl.withdrawScheduledMessageForEdit(item, { withdrawalId: "wd-auth-1" });
+  assert.equal(authBlocked.ok, false);
+  assert.equal(postCount, postsBeforeAuth, "RecoveryAuthorizationError 时绝不得发起 withdrawScheduledMessage POST");
+  assert.equal(authChangedCount, 1, "RecoveryAuthorizationError 时须触发 onAuthorizationChanged 自愈");
+  assert.match(authBlocked.reason ?? "", /授权已在其他页面更换/);
+
+  // 5) 存储写入失败（QuotaExceededError）：绝不降级无备份裸发请求
+  let quotaPostCalled = false;
+  const quotaCtrl = schedMod.createScheduledMessageController({
+    callJson: async apiPath => {
+      if (apiPath === "/api/read/scheduledMessage") {
+        return { ok: true, threadId: "t-sched-r2", messageId: "sm-r2-1", sendAtMs: futureSendAt, draft: origDraft };
+      }
+      if (apiPath === "/api/action/withdrawScheduledMessage") quotaPostCalled = true;
+      return { messages: [], revision: 1 };
+    },
+    isConnected: () => true,
+    isHidden: () => false,
+    isPageLeaving: () => false,
+    isSupported: () => true,
+    isWithdrawalSupported: () => true,
+    isReadOnly: () => false,
+    getSelectedThreadId: () => "t-sched-r2",
+    getScopeKey: () => "k-quota",
+    getAuthScope: () => scope,
+    recoveryStore: {
+      activate: async () => {},
+      put: async () => {
+        throw Object.assign(new Error("quota"), { name: "QuotaExceededError" });
+      },
+      remove: async () => {},
+    },
+  });
+  const quotaRes = await quotaCtrl.withdrawScheduledMessageForEdit(item, { withdrawalId: "wd-quota-1" });
+  assert.equal(quotaRes.ok, false);
+  assert.equal(quotaPostCalled, false, "recoveryStore 写入失败时绝不得裸发撤回请求");
+  ctrl.dispose();
+  quotaCtrl.dispose();
+});
+
+test("AC-R2-07 & AC-R2-10：Claude 未配置 defaultMode 回退 default 对齐按钮展示 + 跨授权隔离权限与 Fast 乐观覆盖", async () => {
+  const auxMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts");
+  const vmMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerViewModelHelpers.ts");
+
+  // 1) AC-R2-07：Claude 已有会话未显式设置（"" 或 "configured"）且 nativePermissionMode/catalogDefaultMode 均为空时回退 "default"
+  assert.equal(
+    auxMod.resolveExistingThreadPermissionMode({ backend: "claude", threadPermissionMode: "", nativePermissionMode: "", catalogDefaultMode: "" }),
+    "default",
+  );
+  assert.equal(
+    auxMod.resolveExistingThreadPermissionMode({ backend: "claude", threadPermissionMode: "configured", nativePermissionMode: null, catalogDefaultMode: "" }),
+    "default",
+  );
+  // 下游 normalizeDisplayPermissionMode 自动对齐该实例支持的 "default" 或 "manual"，空目录仍安全返回 ""
+  assert.equal(vmMod.normalizeDisplayPermissionMode("claude", "default", [{ value: "manual", label: "每次询问", description: "" }]), "manual");
+  assert.equal(vmMod.normalizeDisplayPermissionMode("claude", "default", [{ value: "default", label: "每次询问", description: "" }]), "default");
+  assert.equal(vmMod.normalizeDisplayPermissionMode("claude", "default", []), "");
+  // 显式值与 Codex 语义不受影响
+  assert.equal(
+    auxMod.resolveExistingThreadPermissionMode({ backend: "claude", threadPermissionMode: "plan", nativePermissionMode: "", catalogDefaultMode: "" }),
+    "plan",
+  );
+  assert.equal(
+    auxMod.resolveExistingThreadPermissionMode({ backend: "codex", threadPermissionMode: "", nativePermissionMode: "", catalogDefaultMode: "" }),
+    "configured",
+  );
+
+  // 2) AC-R2-10：跨 authScope 隔离 threadPermissionOverride 与 threadFastOverride，杜绝切授权落回同 threadId 串读旧覆盖
+  const permOverride = { scope: "scope-rw", threadId: "t-same", mode: "full-access", baseRevision: 3 };
+  assert.equal(
+    auxMod.resolveScopedThreadPermissionOverride({
+      authScope: "scope-rw",
+      selectedThreadId: "t-same",
+      override: permOverride,
+      serverPermissionMode: "auto",
+      serverPermissionRevision: 3,
+    }),
+    "full-access",
+  );
+  assert.equal(
+    auxMod.resolveScopedThreadPermissionOverride({
+      authScope: "scope-ro",
+      selectedThreadId: "t-same",
+      override: permOverride,
+      serverPermissionMode: "auto",
+      serverPermissionRevision: 3,
+    }),
+    null,
+    "切换 authScope 后绝不得沿用旧授权的权限乐观覆盖",
+  );
+  const fastOverride = { scope: "scope-rw", threadId: "t-same", enabled: true };
+  assert.equal(auxMod.resolveScopedThreadFastOverride({ authScope: "scope-rw", selectedThreadId: "t-same", override: fastOverride, fallback: false }), true);
+  assert.equal(
+    auxMod.resolveScopedThreadFastOverride({ authScope: "scope-ro", selectedThreadId: "t-same", override: fastOverride, fallback: false }),
+    false,
+    "切换 authScope 后绝不得沿用旧授权的 Fast 乐观覆盖",
+  );
+});
+
+test("AC-R2-09：多窗口共享 localStorage 草稿响应 storage 事件失效/更新内存缓存并驱动未编辑会话自动刷新", async () => {
+  const composerModelMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerModel.ts");
+  const storageListeners = new Set();
+  const fakeWindow = {
+    addEventListener: (type, fn) => {
+      if (type === "storage") storageListeners.add(fn);
+    },
+    removeEventListener: (type, fn) => {
+      if (type === "storage") storageListeners.delete(fn);
+    },
+    dispatchStorage: event => {
+      for (const fn of [...storageListeners]) fn(event);
+    },
+  };
+
+  const scope = '["dev-win",1700002000000]';
+  const fx = createPendingSend02Fixture(async () => ({ state: "completed", result: { ok: true } }), {
+    scope,
+    storageEventTarget: fakeWindow,
+  });
+  const extEvents = [];
+  const unsub = fx.composer.subscribeExternalDraftChange(ev => extEvents.push(ev));
+  try {
+    const keyT1 = `elves:drafts:v2:draft:${scope}:claude:local:t-win-1`;
+    const keyT2 = `elves:drafts:v2:draft:${scope}:t-win-2`;
+    // 窗口 A 先将 T1 落盘并命中缓存
+    await fx.composer.saveDraft("claude:local:t-win-1", { text: "窗口 A 旧草稿" });
+    assert.equal(fx.composer.peekDraftSync("claude:local:t-win-1").record?.text, "窗口 A 旧草稿");
+
+    // 独立窗口 B 发送清空 T1 并派发 storage 事件 -> 窗口 A 缓存失效，peekDraftSync 不再命中旧稿，且收到自动清空通知
+    fx.disk.delete(keyT1);
+    fakeWindow.dispatchStorage({ key: keyT1, newValue: null });
+    assert.equal(fx.composer.peekDraftSync("claude:local:t-win-1").record, null, "跨窗清空后 peekDraftSync 绝不得命中过期旧缓存");
+    assert.equal(extEvents.at(-1)?.draftKey, "claude:local:t-win-1");
+    assert.equal(extEvents.at(-1)?.record, null);
+
+    // shouldApplyExternalDraftSync：未脏未聚焦时允许自动同步，用户正在编辑或聚焦时绝不覆盖
+    assert.equal(
+      composerModelMod.shouldApplyExternalDraftSync({
+        authenticated: true,
+        currentDraftKey: "claude:local:t-win-1",
+        event: extEvents.at(-1),
+        isDirty: false,
+        isComposing: false,
+        isEditorFocused: false,
+        isInlineEditing: false,
+        isEditingQueued: false,
+      }),
+      true,
+    );
+    assert.equal(
+      composerModelMod.shouldApplyExternalDraftSync({
+        authenticated: true,
+        currentDraftKey: "claude:local:t-win-1",
+        event: extEvents.at(-1),
+        isDirty: true,
+        isComposing: false,
+        isEditorFocused: false,
+        isInlineEditing: false,
+        isEditingQueued: false,
+      }),
+      false,
+    );
+
+    // 独立窗口 B 写入 T2 新草稿并派发 storage 事件 -> 窗口 A 直接读到最新草稿
+    const nextRecJson = JSON.stringify({ text: "窗口 B 新稿", key: "t-win-2", scope, updatedAtMs: Date.now() });
+    fx.disk.set(keyT2, nextRecJson);
+    fakeWindow.dispatchStorage({ key: keyT2, newValue: nextRecJson });
+    assert.equal(fx.composer.peekDraftSync("t-win-2").record?.text, "窗口 B 新稿");
+
+    // localStorage.clear() (key === null) 清空非在途缓存
+    fx.disk.clear();
+    fakeWindow.dispatchStorage({ key: null, newValue: null });
+    assert.equal(fx.composer.peekDraftSync("t-win-2").record, null);
+    assert.equal(extEvents.at(-1)?.clearedAll, true);
+  } finally {
+    unsub();
+    fx.composer.dispose();
+  }
+  assert.equal(storageListeners.size, 0, "composer.dispose() 后必须解绑 window storage 监听器");
+
+  // 额外验证：本页存在 inFlightWrite 时，同键外部 storage 事件不得破坏本页在途写入
+  let releaseInFlight;
+  const asyncDisk = new Map();
+  const adapter = composerModelMod.createDraftPersistenceAdapter({
+    get: k => asyncDisk.get(k) ?? null,
+    peekSync: k => ({ hit: true, value: asyncDisk.has(k) ? asyncDisk.get(k) : null }),
+    set: (k, v) =>
+      new Promise(resolve => {
+        releaseInFlight = () => {
+          asyncDisk.set(k, v);
+          resolve();
+        };
+      }),
+    remove: k => {
+      asyncDisk.delete(k);
+    },
+  });
+  const saveTask = adapter.saveDraft("s-inflight", "t-in", { text: "本页在途写入" });
+  const ignored = adapter.invalidateFromExternalStorage("elves:drafts:v2:draft:s-inflight:t-in", null, "s-inflight");
+  assert.equal(ignored.affected, false, "存在本页在途写入时须忽略同键外部 storage 失效");
+  releaseInFlight();
+  await saveTask;
+  assert.equal(adapter.peekDraftSync("s-inflight", "t-in").record?.text, "本页在途写入");
+});
+
+test("AC-R2-11：被 threadLiveStore LRU 驱逐的后台非活跃会话收到 thread/settings/updated 同步更新 threadDisplays 与 readCache 且不写空壳", async () => {
+  const { createReadCache } = await import("../assets/harness/recovery-store.js");
+  const threadCacheMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/session/thread-cache.ts");
+  const threadDisplayMod = await importWorkspaceModule("apps/elves-workspace/src/protocol/session/thread-display.ts");
+
+  const idbTables = { records: new Map(), images: new Map(), meta: new Map() };
+  const hostReadCache = createReadCache({ indexedDB: createFakeIndexedDb(idbTables) });
+  const testSession = { device: { id: "dev-r2-11", createdAtMs: 1700003000000 }, capabilities: {} };
+  const testScope = capabilitiesProtoMod.privateInputScope(testSession);
+
+  const prevSession = coreStateMod.session;
+  const prevReadScope = threadCacheMod.readScope;
+  const prevBoundCache = threadCacheMod.getActiveReadCache();
+  coreStateMod.setSession(testSession);
+  threadCacheMod.setReadScope(testScope);
+  threadCacheMod.bindReadCache(hostReadCache);
+  threadCacheMod.threadDisplays.clear();
+  await hostReadCache.activate(testScope);
+
+  const { live, receipt, sb, sessionStore } = createLiveStore02Fixture();
+  sessionStore.setState({ selectedThreadId: "active-thread-11" });
+  const bridge = eventsBridgeMod.createWorkspaceEventsBridge({
+    threadLiveStore: live,
+    receiptStore: receipt,
+    sidebarStore: sb,
+    sessionStore,
+  });
+
+  try {
+    // 1) 已被 threadLiveStore 和 threadDisplays 驱逐，但 readCache("thread", id) 中已有历史快照的后台会话
+    await hostReadCache.put(testScope, "thread", "bg-evicted-11", {
+      id: "bg-evicted-11",
+      backend: "claude",
+      model: "claude-sonnet-4",
+      reasoningEffort: "medium",
+      fastMode: false,
+      permissionMode: "default",
+      permissionRevision: 2,
+      goal: { objective: "保留原有目标", status: "active" },
+    });
+    assert.equal(live.getState().byThreadId["bg-evicted-11"], undefined);
+    assert.equal(threadCacheMod.threadDisplays.has(threadCacheMod.threadDisplayKey("bg-evicted-11")), false);
+
+    // 乱序旧 permissionRevision=1 须被单调保护忽略，但 model / fastMode 仍生效
+    bridge.receive({
+      method: "thread/settings/updated",
+      params: {
+        threadId: "bg-evicted-11",
+        permissionMode: "plan",
+        permissionRevision: 1,
+        model: "claude-opus-4",
+        fastMode: true,
+      },
+    });
+    // 推进 permissionRevision=3 携 nativeSettings 同步落盘
+    bridge.receive({
+      method: "thread/settings/updated",
+      params: {
+        threadId: "bg-evicted-11",
+        permissionMode: "acceptEdits",
+        permissionRevision: 3,
+        reasoningEffort: "high",
+        nativeSettings: { permissionMode: "acceptEdits", changes: { permissionMode: { requested: "acceptEdits", state: "applied" } } },
+      },
+    });
+    // 等待异步 readCache 串行合并写回完成
+    await threadDisplayMod.syncThreadSettingsDisplayCache("bg-evicted-11", {});
+
+    assert.equal(live.getState().byThreadId["bg-evicted-11"], undefined, "后台已驱逐会话不得向 threadLiveStore 写入无 turns 空壳");
+    const persistedBg = await hostReadCache.get(testScope, "thread", "bg-evicted-11");
+    assert.equal(persistedBg?.permissionMode, "acceptEdits");
+    assert.equal(persistedBg?.permissionRevision, 3);
+    assert.equal(persistedBg?.nativeSettings?.permissionMode, "acceptEdits");
+    assert.equal(persistedBg?.model, "claude-opus-4");
+    assert.equal(persistedBg?.reasoningEffort, "high");
+    assert.equal(persistedBg?.fastMode, true);
+    assert.equal(persistedBg?.goal?.objective, "保留原有目标", "增量更新设置不得覆盖已有 goal 等展示字段");
+
+    // 2) 仍在 threadDisplays 中但已被 threadLiveStore 驱逐的后台会话 -> 立即同步更新 threadDisplays 与 readCache
+    threadDisplayMod.rememberThreadDisplay({
+      id: "bg-display-11",
+      backend: "antigravity",
+      model: "gemini-2.5",
+      permissionMode: "default",
+      permissionRevision: 4,
+    });
+    bridge.receive({
+      method: "thread/settings/updated",
+      params: {
+        threadId: "bg-display-11",
+        permissionMode: "bypassPermissions",
+        permissionRevision: 5,
+        nativeSettings: { permissionMode: "bypassPermissions", changes: {} },
+      },
+    });
+    const updatedDisplay = threadCacheMod.threadDisplays.get(threadCacheMod.threadDisplayKey("bg-display-11"));
+    assert.equal(updatedDisplay?.permissionMode, "bypassPermissions");
+    assert.equal(updatedDisplay?.permissionRevision, 5);
+    assert.equal(updatedDisplay?.nativeSettings?.permissionMode, "bypassPermissions");
+    const persistedInDisp = await hostReadCache.get(testScope, "thread", "bg-display-11");
+    assert.equal(persistedInDisp?.permissionMode, "bypassPermissions");
+    assert.equal(persistedInDisp?.permissionRevision, 5);
+
+    // 3) 从未加载过的会话：readCache 与 threadDisplays 中均无记录，收到 thread/settings/updated 绝不写入残缺空壳
+    bridge.receive({
+      method: "thread/settings/updated",
+      params: { threadId: "never-loaded-11", permissionMode: "plan", permissionRevision: 1, model: "gpt-5" },
+    });
+    await threadDisplayMod.syncThreadSettingsDisplayCache("never-loaded-11", {});
+    assert.equal(live.getState().byThreadId["never-loaded-11"], undefined);
+    assert.equal(threadCacheMod.threadDisplays.has(threadCacheMod.threadDisplayKey("never-loaded-11")), false);
+    assert.equal(await hostReadCache.get(testScope, "thread", "never-loaded-11"), null, "未加载过的会话绝不得凭空写入残缺空壳快照");
+  } finally {
+    threadCacheMod.bindReadCache(prevBoundCache);
+    threadCacheMod.setReadScope(prevReadScope);
+    threadCacheMod.threadDisplays.clear();
+    coreStateMod.setSession(prevSession);
   }
 });

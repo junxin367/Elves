@@ -20401,6 +20401,64 @@ test("Antigravity TC-01 回归：create 回包 permissionMode 透传交接快照
     const effectiveAfterRead =
       (typeof authoritativeThreadMeta.permissionMode === "string" && authoritativeThreadMeta.permissionMode) || activeDuringPartialLiveEvent?.permissionMode;
     assert.equal(effectiveAfterRead, "auto", "权威 /api/read/thread 返回 permissionMode 后立即让权给服务端真值");
+
+    // 3) Claude 新建切入交接保真：create 回包直返具体生效权限（如 bypassPermissions）时直接采用；
+    //    若回包为 configured 或缺失，优先采用新建页当前已加载的具体展示模式（如实例默认 bypassPermissions），不退化为空或 configured
+    const { resolveHandoverInitialPermissionMode } = await server.ssrLoadModule("/src/workspace/WorkspaceRootApp.tsx");
+    assert.equal(
+      resolveHandoverInitialPermissionMode({
+        backend: "claude",
+        acceptedPermissionMode: "bypassPermissions",
+        capabilities: { claudeSessions: true, sessionPermissions: true },
+        displayPermissionMode: "default",
+      }),
+      "bypassPermissions",
+      "Claude create 回包返回真实生效 bypassPermissions 时 handover 必须直接采用",
+    );
+    assert.equal(
+      resolveHandoverInitialPermissionMode({
+        backend: "claude",
+        acceptedPermissionMode: "configured",
+        capabilities: { claudeSessions: true, sessionPermissions: true },
+        displayPermissionMode: "bypassPermissions",
+      }),
+      "bypassPermissions",
+      "Claude 配置继承载荷为 configured 时 handover 必须回退新建页具体展示的实例默认 bypassPermissions",
+    );
+
+    // 4) createPermissionCatalogController.remember：设置页保存实例默认权限后实时刷新 60s 内权限目录缓存，无需刷新整页
+    const { createPermissionCatalogController } = await importWorkspaceModule("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts");
+    let latestSnapshots = {};
+    const catCtrl = createPermissionCatalogController({
+      getScope: () => '["dev-tc01",1]',
+      loadPermissions: async () => ({
+        ok: true,
+        instanceId: "antigravity:wsl:test",
+        backend: "antigravity",
+        supportedModes: ["default", "accept-edits", "auto", "bypassPermissions"],
+        settings: { permissionMode: "default" },
+      }),
+      onChange: next => {
+        latestSnapshots = next;
+      },
+    });
+    try {
+      const firstLoaded = await catCtrl.load("antigravity:wsl:test");
+      assert.equal(firstLoaded?.defaultMode, "default");
+      const remembered = catCtrl.remember("antigravity:wsl:test", {
+        ok: true,
+        instanceId: "antigravity:wsl:test",
+        backend: "antigravity",
+        supportedModes: ["default", "accept-edits", "auto", "bypassPermissions"],
+        settings: { permissionMode: "bypassPermissions" },
+      });
+      assert.equal(remembered?.defaultMode, "bypassPermissions");
+      assert.equal(latestSnapshots["antigravity:wsl:test"]?.defaultMode, "bypassPermissions");
+      const cachedWithinTtl = await catCtrl.load("antigravity:wsl:test");
+      assert.equal(cachedWithinTtl?.defaultMode, "bypassPermissions", "remember 更新后 60s TTL 内读取必须返回最新保存的默认权限");
+    } finally {
+      catCtrl.dispose();
+    }
   } finally {
     ctrl.dispose();
   }

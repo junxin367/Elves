@@ -346,21 +346,28 @@ function useSideComposerActions(params: {
       const canSteerOverride =
         !editingQueued && !isGoal && !isScheduled && !queueOnly && payload.sendModeOverride === "steer" && authState.capabilities.sessionSendMode === true;
       runtime.flushDraftNow({ resetComposing: true });
-      const outcome = await composer.submitMessage({
-        ownerKey,
-        creating: false,
-        threadId,
-        backend,
-        instanceId,
-        quotaLimited: rawThread?.quotaLimited === true,
-        draft: {
-          ...payload,
-          model: payload.modelId,
-          ...(canSteerOverride ? { sendMode: "steer" as const } : {}),
-          ...(queueInsertBeforeIdsRef.current.length > 0 ? { queueInsertBeforeIds: queueInsertBeforeIdsRef.current } : {}),
-        },
-        onAccepted: applyAcceptedSubmit,
-      });
+      let outcome;
+      try {
+        outcome = await composer.submitMessage({
+          ownerKey,
+          creating: false,
+          threadId,
+          backend,
+          instanceId,
+          quotaLimited: rawThread?.quotaLimited === true,
+          draft: {
+            ...payload,
+            model: payload.modelId,
+            ...(canSteerOverride ? { sendMode: "steer" as const } : {}),
+            ...(queueInsertBeforeIdsRef.current.length > 0 ? { queueInsertBeforeIds: queueInsertBeforeIdsRef.current } : {}),
+          },
+          onAccepted: applyAcceptedSubmit,
+        });
+      } catch (submitError) {
+        const msg = submitError instanceof Error && submitError.message ? submitError.message : "消息发送失败";
+        onNotice?.(msg, true);
+        return;
+      }
       if (outcome.status === "completed" || outcome.status === "queued") {
         if (!acceptedHandled) applyAcceptedSubmit({ status: outcome.status, action: outcome.action });
       } else if (outcome.error && !outcome.suppressNotice) onNotice?.(outcome.error, outcome.status === "failed");

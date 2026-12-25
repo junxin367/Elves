@@ -30,7 +30,7 @@ import { antigravityThreadId, claudeThreadId } from "../../protocol/session/capa
 import { stream as protocolStream } from "../../protocol/session/connection-state";
 import { subscribePageLifecycleResume } from "../../protocol/session/page-lifecycle";
 import { currentThreadDisplay, threadDisplayKey, threadDisplays } from "../../protocol/session/thread-cache";
-import { rememberBackgroundThreadDisplay, rememberThreadDisplay } from "../../protocol/session/thread-display";
+import { rememberBackgroundThreadDisplay, rememberThreadDisplay, syncThreadSettingsDisplayCache } from "../../protocol/session/thread-display";
 import { notifyThreadDisplayCacheRevision } from "./conversationController";
 import { normalizeTurnOutcome } from "../../protocol/sidebar/list-state";
 import {
@@ -1546,22 +1546,31 @@ class WorkspaceEventsBridgeImpl {
       patchSummary(item => ({ ...item, title: nextTitle }));
       this.options.onThreadNameUpdated?.(targetThreadId, nextTitle);
     } else if (method === "thread/settings/updated") {
-      // 按 6072e9be6 恢复（LP-0578）：旧位置 assets/harness/features/conversation/session-model.js:882-926
-      // 统一经 applyThreadSettingsUpdate 执行 permissionRevision 单调保护、透传 model/reasoningEffort 并联动更新 nativeCapabilities 与 capabilities。
-      const currentThread = this.threadLiveStore.getState().byThreadId[targetThreadId]?.thread ?? { id: targetThreadId };
-      const updated = applyThreadSettingsUpdate(currentThread, params) as Record<string, unknown>;
-      patchMeta(
-        compactRecord({
-          fastMode: updated.fastMode,
-          permissionMode: updated.permissionMode,
-          permissionRevision: updated.permissionRevision,
-          nativeSettings: updated.nativeSettings,
-          model: updated.model,
-          reasoningEffort: updated.reasoningEffort,
-          nativeCapabilities: updated.nativeCapabilities,
-          capabilities: updated.capabilities,
-        }) as Partial<ThreadRecordLike>,
-      );
+      // 按 6072e9be6 恢复（LP-0578）与 AC-R2-11 补全：
+      // 统一经 applyThreadSettingsUpdate 执行 permissionRevision 单调保护、透传 model/reasoningEffort 并联动更新 nativeCapabilities 与 capabilities；
+      // 同时同步更新已存在的 threadDisplays 与 readCache("thread", id) 缓存快照，不对未加载/已驱逐后台会话向 liveStore 写入空壳。
+      const existingLiveThread = this.threadLiveStore.getState().byThreadId[targetThreadId]?.thread;
+      const isSelected = targetThreadId === ctx.selectedId;
+      if (existingLiveThread || isSelected) {
+        const currentThread = existingLiveThread ?? { id: targetThreadId };
+        const updated = applyThreadSettingsUpdate(currentThread, params) as Record<string, unknown>;
+        patchMeta(
+          compactRecord({
+            fastMode: updated.fastMode,
+            permissionMode: updated.permissionMode,
+            permissionRevision: updated.permissionRevision,
+            nativeSettings: updated.nativeSettings,
+            model: updated.model,
+            reasoningEffort: updated.reasoningEffort,
+            nativeCapabilities: updated.nativeCapabilities,
+            capabilities: updated.capabilities,
+          }) as Partial<ThreadRecordLike>,
+        );
+        void syncThreadSettingsDisplayCache(targetThreadId, params, { isSelected, liveThread: existingLiveThread ? updated : null });
+      } else {
+        void syncThreadSettingsDisplayCache(targetThreadId, params);
+      }
+      notifyThreadDisplayCacheRevision();
     } else if (method === "remote/sideIdleReleased") {
       // 按 6072e9be6 恢复（LP-0162）：旧位置 assets/harness/features/conversation/session-model.js:430 & scripts/conversation-pane-dom.test.mjs:697
       // 统一经 applySideIdleReleasedToThread 分流：持久侧边（ephemeral === false）保持可写，仅标 notLoaded+stale；临时侧边才切入只读过期终态。

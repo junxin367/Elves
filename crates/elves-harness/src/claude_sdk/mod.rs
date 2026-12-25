@@ -95,7 +95,10 @@ impl WslBackend {
     }
 }
 
-async fn build_cli_arguments(config: &WslConfig, spec: &CliSpec) -> anyhow::Result<Vec<String>> {
+pub(super) async fn build_cli_arguments(
+    config: &WslConfig,
+    spec: &CliSpec,
+) -> anyhow::Result<Vec<String>> {
     // 用户要求保持原生系统提示、MCP、Skills、Hooks 和权限；不传 bare、替代提示或跳过审批参数。
     let mut argv: Vec<String> = [
         config.executable.as_str(),
@@ -116,7 +119,12 @@ async fn build_cli_arguments(config: &WslConfig, spec: &CliSpec) -> anyhow::Resu
     } else {
         argv.extend(["--session-id".to_owned(), spec.native_id.clone()]);
     }
-    if let Some(mode) = spec.permission_mode.as_deref() {
+    if let Some(mode) = spec
+        .permission_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|mode| !mode.is_empty() && *mode != "configured")
+    {
         argv.extend(super::cli_permission_args(config, mode).await?);
     }
     Ok(argv)
@@ -243,4 +251,54 @@ pub(super) fn connect_with(
     };
     drop(peer::start(backend, spec, peer_reader, peer_writer));
     (host_writer, host_reader)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn build_cli_arguments_includes_bypass_flag_when_mode_is_bypass_permissions() {
+        let config = WslConfig {
+            distribution: "test-dist".into(),
+            user: "tester".into(),
+            executable: "/tmp/claude-sdk-args-test/claude".into(),
+        };
+        crate::permissions::cache_test_claude_modes(&config, &["default", "bypassPermissions"])
+            .await;
+
+        let bypass_spec = CliSpec {
+            native_id: "11111111-1111-4111-8111-111111111111".into(),
+            resumed: false,
+            permission_mode: Some("bypassPermissions".into()),
+            attach_only: false,
+        };
+        let bypass_argv = build_cli_arguments(&config, &bypass_spec).await.unwrap();
+        let mode_pos = bypass_argv
+            .iter()
+            .position(|arg| arg == "--permission-mode")
+            .expect("bypassPermissions 必须传入 --permission-mode");
+        assert_eq!(
+            &bypass_argv[mode_pos..mode_pos + 3],
+            [
+                "--permission-mode",
+                "bypassPermissions",
+                "--allow-dangerously-skip-permissions",
+            ]
+        );
+
+        for mode in [None, Some("configured".to_owned()), Some(String::new())] {
+            let spec = CliSpec {
+                native_id: "11111111-1111-4111-8111-111111111111".into(),
+                resumed: true,
+                permission_mode: mode,
+                attach_only: false,
+            };
+            let argv = build_cli_arguments(&config, &spec).await.unwrap();
+            assert!(
+                !argv.iter().any(|arg| arg == "--permission-mode"),
+                "未解析或 configured 占位不应透传为 --permission-mode"
+            );
+        }
+    }
 }

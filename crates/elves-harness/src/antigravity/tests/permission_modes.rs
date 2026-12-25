@@ -881,3 +881,24 @@ async fn detached_mismatched_runtime_broadcasts_settled_permission_immediately()
 
     detached.client.close().await;
 }
+
+#[test]
+fn external_discovered_session_inherits_configured_instance_default_permission_mode() {
+    let config = EnvConfig::default();
+    let mut saved = SavedStore::default();
+    let imported = Antigravity::merge_discovered_session_with_default_permission(
+        &mut saved,
+        &config,
+        &discovery_entry("cli-ext-bypass", "2026-12-25T06:00:00Z"),
+        &json!({ "projects": [] }),
+        Some("bypassPermissions"),
+    );
+    assert!(imported);
+    assert_eq!(
+        saved.conversations["antigravity-cli-ext-bypass"]
+            .permission_mode
+            .as_deref(),
+        Some("bypassPermissions"),
+        "外部 CLI 新建并被首次发现导入的会话必须采纳实例默认无限制权限"
+    );
+}

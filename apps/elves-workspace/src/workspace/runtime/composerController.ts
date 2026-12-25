@@ -231,6 +231,8 @@ export interface SubmitMessageOutcome {
   readonly permissionMode?: string | null;
   readonly steeringFallback?: boolean;
   readonly error?: string;
+  readonly errorName?: string;
+  readonly notSubmitted?: boolean;
   readonly recoveryId?: string;
   readonly inlineError?: boolean;
   readonly backendAuthRequired?: boolean;
@@ -465,13 +467,29 @@ export interface ComposerRuntimeHooks {
     draft: ComposerDraftPayload,
     record: ExtendedFailedInputRecoveryRecord,
   ) => Promise<boolean | "applied" | "inactive" | "blocked"> | boolean | "applied" | "inactive" | "blocked";
+  /** 预提交 recoveryStore 检测到跨页换授权（RecoveryAuthorizationError）时同步通知宿主重拉 /api/session 自愈。 */
+  readonly onAuthorizationChanged?: () => void;
   readonly queueHooks?: ComposerQueueReceiptHooks;
+}
+
+export interface ExternalDraftStorageChangeEvent {
+  readonly clearedAll: boolean;
+  readonly storageKey: string | null;
+  readonly draftKey: string | null;
+  readonly scope: string;
+  readonly record: PersistedDraftRecord | null;
+}
+
+export interface StorageEventTargetLike {
+  readonly addEventListener: (type: "storage", listener: (event: StorageEvent) => void) => void;
+  readonly removeEventListener: (type: "storage", listener: (event: StorageEvent) => void) => void;
 }
 
 export interface ComposerControllerOptions extends ComposerCatalogControllerOptions, ComposerRuntimeHooks {
   readonly sidebarStore?: SidebarStoreHook;
   readonly draftBacking?: DraftPersistenceBacking;
   readonly sessionStorage?: SimpleStorageLike | null;
+  readonly storageEventTarget?: StorageEventTargetLike | null;
   readonly recoveryStore?: ComposerRecoveryStoreLike | null;
   readonly setTimer?: (callback: () => void, delayMs: number) => unknown;
   readonly clearTimer?: (timerId: unknown) => void;
@@ -841,6 +859,54 @@ interface DefaultDraftBackingWithKeys extends DraftPersistenceBacking {
   readonly listKeys?: () => readonly string[];
 }
 
+function isQuotaExceededStorageError(error: unknown): boolean {
+  const err = error as { readonly name?: string; readonly code?: number } | null | undefined;
+  return err?.name === "QuotaExceededError" || err?.name === "NS_ERROR_DOM_QUOTA_REACHED" || err?.code === 22 || err?.code === 1014;
+}
+
+/**
+ * 清理 localStorage 中不属于 keepScope 的历史废弃设备作用域 elves:drafts:v2:* 孤儿键。
+ * 使用精确前缀匹配兼容含冒号或 JSON 数组字符串的作用域标识，绝不误删当前活跃作用域草稿或非草稿配置键。
+ */
+export function evictForeignDraftScopeKeysFromStorage(st: SimpleStorageLike | null | undefined, keepScope: string): number {
+  if (!st || !keepScope || typeof st.length !== "number" || typeof st.key !== "function" || typeof st.removeItem !== "function") {
+    return 0;
+  }
+  const nsPrefix = "elves:drafts:v2:";
+  const keepDraftPrefix = `elves:drafts:v2:draft:${keepScope}:`;
+  const keepRecoveriesKey = `elves:drafts:v2:recoveries:${keepScope}`;
+  const staleKeys: string[] = [];
+  try {
+    for (let i = 0; i < st.length; i += 1) {
+      const key = st.key(i);
+      if (typeof key !== "string" || !key.startsWith(nsPrefix)) continue;
+      if (key.startsWith(keepDraftPrefix) || key === keepRecoveriesKey) continue;
+      staleKeys.push(key);
+    }
+    for (const staleKey of staleKeys) {
+      st.removeItem(staleKey);
+    }
+  } catch {
+    return 0;
+  }
+  return staleKeys.length;
+}
+
+function extractDraftScopeFromBackingKey(key: string): string | null {
+  const draftPrefix = "elves:drafts:v2:draft:";
+  if (key.startsWith(draftPrefix)) {
+    const rest = key.slice(draftPrefix.length);
+    const lastColon = rest.lastIndexOf(":");
+    return lastColon > 0 ? rest.slice(0, lastColon) : null;
+  }
+  const recPrefix = "elves:drafts:v2:recoveries:";
+  if (key.startsWith(recPrefix)) {
+    const scope = key.slice(recPrefix.length);
+    return scope || null;
+  }
+  return null;
+}
+
 function createDefaultDraftBacking(): DefaultDraftBackingWithKeys {
   const mem = new Map<string, string>();
   const st = resolveBrowserStorage("localStorage");
@@ -862,8 +928,20 @@ function createDefaultDraftBacking(): DefaultDraftBackingWithKeys {
     set: (k, v) => {
       // 保留真实存储异常（如磁盘满/隐私模式/失败恢复故障注入），使 saveFailedRecovery 能正常降级 sessionStorage
       // 并在两层持久化均失败时抛给调用方维持 failed 态，绝不静默吞错写入内存 Map。（fix4 G1-E：LP-0037）
-      if (st) st.setItem(k, v);
-      else mem.set(k, v);
+      if (st) {
+        try {
+          st.setItem(k, v);
+        } catch (error) {
+          const curScope = isQuotaExceededStorageError(error) ? extractDraftScopeFromBackingKey(k) : null;
+          if (curScope && evictForeignDraftScopeKeysFromStorage(st, curScope) > 0) {
+            st.setItem(k, v);
+            return;
+          }
+          throw error;
+        }
+      } else {
+        mem.set(k, v);
+      }
     },
     remove: k =>
       safe(
@@ -1857,6 +1935,35 @@ interface ActivePromptOptimizationEntry {
   cancelled: boolean;
 }
 
+const RECOVERY_AUTH_CHANGED_SUBMIT_NOTICE = "授权已在其他页面更换，正在同步最新连接状态，请稍后重试。";
+
+// 用户要求（AC-R2-10）：预提交 recoveryStore 阶段遇到 RecoveryAuthorizationError、设备授权已更换或大草稿落盘阻断时，
+// 优雅返回标准失败 SubmitMessageOutcome（notSubmitted: true）而非抛出未捕获异常，确保输入框草稿保留、showNotice 弹出且触发重连自愈。
+function buildRecoveryStageFailedOutcome(
+  base: Pick<SubmitMessageOutcome, "action" | "disposition" | "receiptId" | "clientMessageId" | "threadId">,
+  recoveryStageError: unknown,
+  onAuthorizationChanged?: () => void,
+): SubmitMessageOutcome {
+  const errObj = recoveryStageError as { readonly name?: string; readonly message?: string } | null | undefined;
+  const errorName = typeof errObj?.name === "string" && errObj.name ? errObj.name : undefined;
+  if (errorName === "RecoveryAuthorizationError") {
+    onAuthorizationChanged?.();
+  }
+  const error =
+    errorName === "RecoveryAuthorizationError"
+      ? RECOVERY_AUTH_CHANGED_SUBMIT_NOTICE
+      : typeof errObj?.message === "string" && errObj.message.trim()
+        ? errObj.message.trim()
+        : "草稿和回执保存失败，操作未提交。";
+  return {
+    ...base,
+    status: "failed",
+    error,
+    notSubmitted: true,
+    ...(errorName ? { errorName } : {}),
+  };
+}
+
 class ComposerControllerRuntime {
   private readonly deps: ResolvedRuntimeDeps;
   private readonly sidebarStore: SidebarStoreHook;
@@ -1870,6 +1977,8 @@ class ComposerControllerRuntime {
   private readonly activePromptOptimizations = new Map<string, Set<ActivePromptOptimizationEntry>>();
   private readonly activeStopTokens = new Map<string, number>();
   private readonly failedRecoveryListeners = new Set<() => void>();
+  private readonly externalDraftChangeListeners = new Set<(event: ExternalDraftStorageChangeEvent) => void>();
+  private readonly storageEventTarget: StorageEventTargetLike | null;
   private readonly retryTimers = new Map<string, { readonly ownerKey: ReceiptOwnerKey; readonly targetKey: string; readonly handle: unknown }>();
   private readonly inFlightPermissionLoads = new Map<string, Promise<Record<string, unknown>>>();
   private readonly warmedAt = new Map<string, number>();
@@ -1918,10 +2027,54 @@ class ComposerControllerRuntime {
       onApplyAcceptedMessageEdit: options.onApplyAcceptedMessageEdit,
       onCancelMessageEdit: options.onCancelMessageEdit,
       onApplyGoalComposerReceipt: options.onApplyGoalComposerReceipt,
+      onAuthorizationChanged: options.onAuthorizationChanged,
       queueHooks: options.queueHooks,
     };
     this.catalog = options.catalog ?? createComposerCatalogController(options);
+    this.storageEventTarget =
+      options.storageEventTarget !== undefined
+        ? options.storageEventTarget
+        : typeof window !== "undefined" && typeof window.addEventListener === "function"
+          ? (window as unknown as StorageEventTargetLike)
+          : null;
+    this.storageEventTarget?.addEventListener("storage", this.handleExternalStorageEvent);
   }
+
+  private readonly handleExternalStorageEvent = (event: StorageEvent): void => {
+    if (this.disposed) return;
+    if (event.storageArea && typeof globalThis.localStorage !== "undefined" && event.storageArea !== globalThis.localStorage) {
+      return;
+    }
+    this.syncDraftFromExternalStorage(event.key ?? null, event.newValue);
+  };
+
+  /** 同步多窗口/多标签页共享 localStorage 草稿变更：失效或刷新适配器缓存，并通知当前活跃窗口组件。 */
+  syncDraftFromExternalStorage = (changedKey: string | null, newValue?: string | null): void => {
+    if (this.disposed) return;
+    const currentScope = this.scope() || "default";
+    const synced = this.draftAdapter.invalidateFromExternalStorage?.(changedKey, newValue, currentScope);
+    if (!synced?.affected) return;
+    if (!synced.clearedAll && (synced.scope !== currentScope || typeof synced.key !== "string")) return;
+    const detail: ExternalDraftStorageChangeEvent = {
+      clearedAll: synced.clearedAll === true,
+      storageKey: changedKey,
+      draftKey: synced.clearedAll ? null : (synced.key ?? null),
+      scope: currentScope,
+      record: synced.record ?? null,
+    };
+    for (const listener of [...this.externalDraftChangeListeners]) {
+      try {
+        listener(detail);
+      } catch {}
+    }
+  };
+
+  subscribeExternalDraftChange = (listener: (event: ExternalDraftStorageChangeEvent) => void): (() => void) => {
+    this.externalDraftChangeListeners.add(listener);
+    return () => {
+      this.externalDraftChangeListeners.delete(listener);
+    };
+  };
 
   setRuntimeHooks = (hooks: ComposerRuntimeHooks): void => {
     this.runtimeHooks = {
@@ -3812,7 +3965,8 @@ class ComposerControllerRuntime {
           }
         }
         if (hasRecoveryStageError) {
-          throw recoveryStageError;
+          timing.setContext({ outcome: "failed" });
+          return buildRecoveryStageFailedOutcome(this.outcomeBase(ctx), recoveryStageError, this.runtimeHooks.onAuthorizationChanged);
         }
         timing.markStage("precheckMs", Math.max(0, timingNow() - precheckStartedAt));
         if (typeof input.prepareAsync === "function" && !(await input.prepareAsync())) {
@@ -5866,11 +6020,40 @@ class ComposerControllerRuntime {
     this.notifyFailedRecoveries();
   };
 
+  /**
+   * 清理草稿主存储中不属于 activeScope 的历史旧设备孤儿草稿分桶（供本机单身份客户端启动切换新本机会话 scope 时回收孤儿空间）。
+   */
+  pruneStaleDraftScopes = (activeScope?: string | null): number => {
+    const keepScope = (typeof activeScope === "string" && activeScope.trim() ? activeScope.trim() : this.scope()).trim();
+    if (!keepScope || keepScope === "default") return 0;
+    const nsPrefix = "elves:drafts:v2:";
+    const keepDraftPrefix = `elves:drafts:v2:draft:${keepScope}:`;
+    const keepRecoveriesKey = `elves:drafts:v2:recoveries:${keepScope}`;
+    const backingKeys = typeof this.draftBacking.listKeys === "function" ? this.draftBacking.listKeys() : [];
+    let removed = 0;
+    for (const fullKey of backingKeys) {
+      if (!fullKey.startsWith(nsPrefix)) continue;
+      if (fullKey.startsWith(keepDraftPrefix) || fullKey === keepRecoveriesKey) continue;
+      try {
+        void this.draftBacking.remove(fullKey);
+        removed += 1;
+      } catch {}
+    }
+    for (const trackedScope of [...this.trackedDraftKeys.keys()]) {
+      if (trackedScope !== keepScope) {
+        this.trackedDraftKeys.delete(trackedScope);
+      }
+    }
+    return removed;
+  };
+
   clearCaches = (): void => {
     this.catalog.clearCaches();
   };
   dispose = (): void => {
     this.disposed = true;
+    this.storageEventTarget?.removeEventListener("storage", this.handleExternalStorageEvent);
+    this.externalDraftChangeListeners.clear();
     this.preSendDraftBaselines.clear();
     this.sendSyncTracker.dispose();
     for (const receiptId of [...this.retryTimers.keys()]) {

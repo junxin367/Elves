@@ -72,7 +72,7 @@ declare module "../../../../../assets/harness/recovery-store.js" {
   export function createRecoveryStore(): any;
   export function createTranscriptCache(): any;
   export function createSidebarPreferenceStore(options?: any): any;
-  export function recoveryStorageMessage(error?: any): string;
+  export function recoveryStorageMessage(error?: any, submitting?: boolean): string;
 }
 
 declare module "../../../../../assets/harness/core/request-scheduler.js" {

@@ -449,14 +449,12 @@ async fn steering_ack_idle_fallback_applies_queued_options_without_reopening_the
     finish_turn_with_reason(&service, "end_turn").await;
     let message = {
         let mut saved = service.saved.lock().await;
-        let message = &mut saved
-            .conversations
-            .get_mut(THREAD_ID)
-            .unwrap()
-            .remote_queue
-            .messages[0];
+        let conv = saved.conversations.get_mut(THREAD_ID).unwrap();
+        conv.permission_mode = Some("default".into());
+        let message = &mut conv.remote_queue.messages[0];
         message.payload["model"] = json!("new-model");
         message.payload["reasoningEffort"] = json!("low");
+        // 升级前残留或外部请求夹带的 permissionMode 在已有会话出队时必须被忽略，不得覆盖会话既有权限。
         message.payload["permissionMode"] = json!("auto");
         message.clone()
     };
@@ -474,7 +472,11 @@ async fn steering_ack_idle_fallback_applies_queued_options_without_reopening_the
     let current = service.conversation(THREAD_ID).await.unwrap();
     assert_eq!(current.model, "new-model");
     assert_eq!(current.effort, "low");
-    assert_eq!(current.permission_mode.as_deref(), Some("auto"));
+    assert_eq!(
+        current.permission_mode.as_deref(),
+        Some("default"),
+        "已有会话出队不得被消息载荷中的旧 permissionMode 覆写"
+    );
     assert_eq!(current.turns[0]["status"], "completed");
     runtime.client.close().await;
 }

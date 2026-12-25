@@ -7,6 +7,7 @@ struct SharedLaunchOptions {
     eager_cli: bool,
     catalog_from_cli: bool,
     catalog_epoch_override: Option<u64>,
+    launch_permission_mode: Option<String>,
 }
 
 /// 判断轮次是否处于 `inProgress` 且满足可选进程代次约束（`None` 时不限定代次）。
@@ -31,6 +32,38 @@ fn turn_has_visible_change(recent_old: &[&Value], turn: &Value) -> bool {
 }
 
 impl Claude {
+    /// 读取指定 Claude 实例配置的默认权限模式（单测可经 `test_configured_claude_mode` 隔离宿主机环境）。
+    pub(super) async fn configured_claude_mode_for_instance(
+        &self,
+        instance_id: &str,
+    ) -> anyhow::Result<String> {
+        #[cfg(test)]
+        if let Some(override_mode) = self
+            .test_configured_claude_mode
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return Ok(override_mode);
+        }
+        crate::permissions::configured_claude_mode(&self.directory, instance_id)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// 解析会话冷启 CLI 或终端打开时应携带的权限模式参数；
+    /// 保留 `c.permission_mode` 原值，并在实例默认配置为 `bypassPermissions` 等显式模式时一步补齐启动参数。
+    pub(super) async fn resolve_launch_permission_mode(&self, c: &Conversation) -> Option<String> {
+        if let Some(fast) = resolve_launch_permission_mode_with_configured(c, None) {
+            return Some(fast);
+        }
+        let configured = self
+            .configured_claude_mode_for_instance(&c.config.instance_id())
+            .await
+            .ok();
+        resolve_launch_permission_mode_with_configured(c, configured.as_deref())
+    }
+
     pub(super) async fn spawn_stdio(
         self: &Arc<Self>,
         c: &Conversation,
@@ -54,12 +87,9 @@ impl Claude {
             command.args(["--session-id", &c.native_id]);
         }
         if !c.id.is_empty()
-            && let Some(mode) = c
-                .permission_mode
-                .as_deref()
-                .filter(|mode| *mode != "configured")
+            && let Some(mode) = self.resolve_launch_permission_mode(c).await
         {
-            command.args(cli_permission_args(&c.config, mode).await?);
+            command.args(cli_permission_args(&c.config, &mode).await?);
         }
         self.launch(c, command, None).await
     }
@@ -159,6 +189,11 @@ impl Claude {
                     Some("active" | "blocked")
                 )
                 || c.native_status["background"].is_string());
+        let launch_permission_mode = if c.id.is_empty() {
+            None
+        } else {
+            self.resolve_launch_permission_mode(c).await
+        };
         let process = {
             let _stage = crate::send_timing::stage("claudeSpawnLaunchIoMs");
             self.launch_io_with_options(
@@ -173,6 +208,7 @@ impl Claude {
                     eager_cli,
                     catalog_from_cli,
                     catalog_epoch_override: Some(catalog_epoch),
+                    launch_permission_mode,
                 },
             )
             .await?
@@ -522,6 +558,7 @@ impl Claude {
                 eager_cli: false,
                 catalog_from_cli: false,
                 catalog_epoch_override: None,
+                launch_permission_mode: None,
             },
         )
         .await
@@ -542,6 +579,7 @@ impl Claude {
             eager_cli,
             catalog_from_cli,
             catalog_epoch_override,
+            launch_permission_mode,
         } = opts;
         let (writer, _) = spawn_writer(stdin, WRITE_TIMEOUT);
         let channel = Arc::new(Channel {
@@ -646,20 +684,30 @@ impl Claude {
                 ));
             }
             if let Some(service) = weak.upgrade() {
-                let mut processes = service.processes.lock().await;
-                if processes
-                    .get(&id)
-                    .is_some_and(|p| p.channel.generation == read_channel.generation)
-                {
-                    processes.remove(&id);
-                }
-                drop(processes);
+                let replaced = {
+                    let mut processes = service.processes.lock().await;
+                    if processes
+                        .get(&id)
+                        .is_some_and(|p| p.channel.generation == read_channel.generation)
+                    {
+                        processes.remove(&id);
+                        false
+                    } else {
+                        processes
+                            .get(&id)
+                            .is_some_and(|p| p.channel.live.load(Ordering::Acquire))
+                    }
+                };
                 if let Ok(conversation) = service.conversation(&id).await
                     && !conversation.shared
                 {
                     let _ = service
                         .finish(&id, Some(&detail), true, Some(&read_channel.generation))
                         .await;
+                }
+                // 进程读循环断开且无更新进程接替时，若会话已非活跃但仍残留待生效权限，立即离线转正并广播。
+                if !id.is_empty() && !replaced {
+                    service.settle_pending_permission_on_disconnect(&id).await;
                 }
             }
         });
@@ -676,8 +724,11 @@ impl Claude {
             .control(if let Some(catalog) = shared_catalog {
                 let mut pending = c.queued_messages.clone();
                 pending.extend(c.remote_queue.native_intents());
+                let init_permission_mode = launch_permission_mode
+                    .as_deref()
+                    .or(c.permission_mode.as_deref());
                 json!({"subtype":"initialize","catalog":catalog,"model":c.model,"effort":c.effort,
-                    "permission_mode":c.permission_mode,"attach":attach,
+                    "permission_mode":init_permission_mode,"attach":attach,
                     "eager_cli":eager_cli,"catalog_from_cli":catalog_from_cli,
                     "clients":c.native_clients,"pending":pending,"native_control":c.native_control})
             } else {json!({"subtype":"initialize"})}, None)
@@ -1259,7 +1310,16 @@ impl Claude {
         }
         if frame["type"] == "control_request" {
             let request_id = frame["request_id"].as_str().context("Claude 请求缺少 ID")?;
-            let request = permission_request(id, request_id, &frame["request"])?;
+            let request = {
+                let saved = self.saved.lock().await;
+                let perm_ctx = saved
+                    .conversations
+                    .get(id)
+                    .filter(|c| !c.deleted)
+                    .map(claude_permission_context_from_conversation)
+                    .unwrap_or_default();
+                permission_request_with_context(id, request_id, &frame["request"], perm_ctx)?
+            };
             self.requests
                 .lock()
                 .await
@@ -1477,15 +1537,60 @@ impl Claude {
                 // 同一次快照前后使用同一计时基准，不能仅因后台任务多运行了几毫秒就重发整段历史。
                 let view_time = now_ms();
                 let previous_view = c.view_at(view_time);
+                let was_perm_pending = previous_view["nativeSettings"]["changes"]["permissionMode"]
+                    ["state"]
+                    .as_str()
+                    == Some("pending");
+                let prev_native_perm = previous_view["nativeSettings"]["permissionMode"]
+                    .as_str()
+                    .map(str::to_owned);
+                let prev_queued_perm_control = (c.native_control["settings"]["changes"]
+                    ["permissionMode"]["state"]
+                    .as_str()
+                    == Some("pending")
+                    && c.native_control["settings"]["changes"]["permissionMode"]["reason"].as_str()
+                        == Some("queued"))
+                .then(|| c.native_control.clone());
                 if frame["native_control"].is_object() {
                     c.native_control = frame["native_control"].clone();
                     c.apply_native_settings(&frame["native_control"]["settings"]);
+                    if let Some(prev_nc) = prev_queued_perm_control.as_ref() {
+                        preserve_queued_permission_change_across_snapshot(
+                            prev_nc,
+                            &mut c.native_control,
+                            c.permission_mode.as_deref(),
+                        );
+                    }
                     c.remote_queue.pause_for_version_recovery(
                         c.native_control["versionRecovery"]["reason"]
                             .as_str()
                             .unwrap_or_default(),
                     );
                 }
+                let now_perm_pending = c.native_control["settings"]["changes"]["permissionMode"]
+                    ["state"]
+                    .as_str()
+                    == Some("pending");
+                let next_native_perm = c.native_control["settings"]["permissionMode"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty());
+                let perm_settings_event = if (was_perm_pending && !now_perm_pending)
+                    || (next_native_perm.is_some() && prev_native_perm.as_deref() != next_native_perm)
+                {
+                    Some(json!({
+                        "ok": true,
+                        "threadId": id,
+                        "instanceId": c.config.instance_id(),
+                        "permissionMode": c.permission_mode,
+                        "permissionRevision": c.permission_revision,
+                        "permissionPending": now_perm_pending,
+                        "nativePermissionMode": c.native_control["settings"]["permissionMode"],
+                        "nativeSettings": c.native_control["settings"],
+                        "appliesTo": if now_perm_pending { "whenReady" } else { "immediate" },
+                    }))
+                } else {
+                    None
+                };
                 let previous_queue = c.queue_snapshot(&self.epoch);
                 c.native_id = native_id.into();
                 c.native_status = frame["native_status"].clone();
@@ -1677,6 +1782,7 @@ impl Claude {
                         Some("pending" | "running")
                     )
                     && !c.remote_queue.is_awaiting_compaction();
+                let needs_idle_permission_sync = c.has_idle_permission_sync_hint();
                 let mut view = c.view_at(view_time);
                 let changed = history_changed
                     || previous_view != view
@@ -1713,6 +1819,8 @@ impl Claude {
                     naming_compactions,
                     ledger_changed,
                     needs_compaction_restore,
+                    needs_idle_permission_sync,
+                    perm_settings_event,
                 ))
             })
             .await?;
@@ -1726,6 +1834,8 @@ impl Claude {
             naming_compactions,
             ledger_changed,
             needs_compaction_restore,
+            needs_idle_permission_sync,
+            perm_settings_event,
         ) = update;
         if reverted || ledger_changed {
             self.flush_or_retry_later().await;
@@ -1756,8 +1866,20 @@ impl Claude {
             .await
             .insert(id.into(), generation.into());
         let mut requests = BTreeMap::new();
-        for (request_id, raw) in frame["requests"].as_object().into_iter().flatten() {
-            requests.insert(request_id.clone(), permission_request(id, request_id, raw)?);
+        if let Some(raw_map) = frame["requests"].as_object() {
+            let saved = self.saved.lock().await;
+            let perm_ctx = saved
+                .conversations
+                .get(id)
+                .filter(|c| !c.deleted)
+                .map(claude_permission_context_from_conversation)
+                .unwrap_or_default();
+            for (request_id, raw) in raw_map {
+                requests.insert(
+                    request_id.clone(),
+                    permission_request_with_context(id, request_id, raw, perm_ctx)?,
+                );
+            }
         }
         let snapshot_requests: Vec<Value> = requests.values().cloned().collect();
         let mut all_requests = self.requests.lock().await;
@@ -1766,6 +1888,12 @@ impl Claude {
         drop(all_requests);
         if requests_changed {
             self.requests_changed(id).await;
+        }
+        if let Some(perm_ev) = perm_settings_event {
+            self.publish(json!({ "method": "thread/settings/updated", "params": perm_ev }));
+            if !requests_changed {
+                self.refresh_pending_approval_hints(id).await;
+            }
         }
         // 用户要求沿用网页聊天组件；共享消息按原生 UUID 投影成完整轮次，不把终端画面塞进聊天区。
         if reverted {
@@ -1793,6 +1921,12 @@ impl Claude {
                 service
                     .restore_compaction_model_background(&thread_id)
                     .await;
+            });
+        }
+        if needs_idle_permission_sync && let Some(service) = self.weak.upgrade() {
+            let thread_id = id.to_owned();
+            tokio::spawn(async move {
+                service.sync_pending_permission_background(&thread_id).await;
             });
         }
         Ok(())
@@ -1952,6 +2086,82 @@ impl Claude {
             );
         }
         Ok(())
+    }
+
+    /// 进程读循环断开且无更新进程接替时，若会话已非活跃但仍残留 `pending` 权限变更，
+    /// 结清本地持久化状态并主动广播 `thread/settings/updated` 与挂起审批提示刷新。
+    pub(super) async fn settle_pending_permission_on_disconnect(&self, id: &str) {
+        let has_pending = self.saved.read_snapshot().get(id).is_some_and(|c| {
+            !c.deleted
+                && !c.active()
+                && c.native_control["settings"]["changes"]["permissionMode"]["state"].as_str()
+                    == Some("pending")
+        });
+        if !has_pending {
+            return;
+        }
+        let Ok(settled_event) = self
+            .change(|saved| {
+                let Some(c) = saved.conversations.get_mut(id) else {
+                    return Ok(None);
+                };
+                if !c.settle_pending_permission_when_inactive() {
+                    return Ok(None);
+                }
+                Ok(Some(json!({
+                    "ok": true,
+                    "threadId": id,
+                    "instanceId": c.config.instance_id(),
+                    "permissionMode": c.permission_mode,
+                    "permissionRevision": c.permission_revision,
+                    "permissionPending": false,
+                    "nativePermissionMode": c.native_control["settings"]["permissionMode"],
+                    "nativeSettings": c.native_control["settings"],
+                    "appliesTo": "immediate",
+                })))
+            })
+            .await
+        else {
+            return;
+        };
+        if let Some(event) = settled_event {
+            self.publish(json!({"method": "thread/settings/updated", "params": event}));
+            self.refresh_pending_approval_hints(id).await;
+        }
+    }
+
+    /// 会话权限在挂起审批期间发生切换或撤回时，按最新会话权限上下文重算挂起 `can_use_tool` 请求的 `approvalHeaderHint` 并推送刷新。
+    pub(super) async fn refresh_pending_approval_hints(&self, id: &str) {
+        let changed = {
+            let saved = self.saved.lock().await;
+            let Some(c) = saved.conversations.get(id).filter(|c| !c.deleted) else {
+                return;
+            };
+            let perm_ctx = claude_permission_context_from_conversation(c);
+            let mut all_requests = self.requests.lock().await;
+            let Some(thread_requests) = all_requests.get_mut(id) else {
+                return;
+            };
+            let mut any_changed = false;
+            for (request_id, existing) in thread_requests.iter_mut() {
+                let Some(raw) = FrameRef::new(existing).claude_request().cloned() else {
+                    continue;
+                };
+                if raw["subtype"] != "can_use_tool" || raw["tool_name"] == "AskUserQuestion" {
+                    continue;
+                }
+                if let Ok(rebuilt) = permission_request_with_context(id, request_id, &raw, perm_ctx)
+                    && *existing != rebuilt
+                {
+                    *existing = rebuilt;
+                    any_changed = true;
+                }
+            }
+            any_changed
+        };
+        if changed {
+            self.requests_changed(id).await;
+        }
     }
 
     pub(super) async fn requests_changed(&self, id: &str) {

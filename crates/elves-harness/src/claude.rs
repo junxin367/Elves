@@ -510,6 +510,60 @@ impl Conversation {
             || (!self.native_status["needs"].is_null() && !self.native_status["needs"].is_string())
     }
 
+    /// 判断会话是否存在尚未排空的排队消息或排队编辑。
+    pub(super) fn has_queued_work(&self) -> bool {
+        !self.remote_queue.messages(&self.queued_messages).is_empty()
+            || !crate::queue_edit::build_queued_edits_snapshot(
+                self.remote_queue.edit_refs(&self.id),
+                &self.id,
+                self.remote_queue.paused,
+            )
+            .is_empty()
+    }
+
+    /// 当会话已确认非活跃（进程断开、服务启动恢复空闲会话）且仍残留 `changes.permissionMode.state == "pending"` 时，
+    /// 将待生效权限变更结算对齐；因队列未排空产生的 `reason == "queued"` 且队列仍非空时不提前清除。
+    pub(super) fn settle_pending_permission_when_inactive(&mut self) -> bool {
+        if self.deleted || self.active() {
+            return false;
+        }
+        if self.native_control["settings"]["changes"]["permissionMode"]["state"].as_str()
+            != Some("pending")
+        {
+            return false;
+        }
+        if self.native_control["settings"]["changes"]["permissionMode"]["reason"].as_str()
+            == Some("queued")
+            && self.has_queued_work()
+        {
+            return false;
+        }
+        if let Some(mode) = self
+            .permission_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|mode| !mode.is_empty() && *mode != "configured")
+        {
+            let actual = normalize_native_permission_mode(mode);
+            self.native_control["settings"]["permissionMode"] = json!(actual);
+            self.native_control["settings"]["changes"]["permissionMode"]["state"] =
+                json!("applied");
+            self.native_control["settings"]["changes"]["permissionMode"]["actual"] = json!(actual);
+            if let Some(change) =
+                self.native_control["settings"]["changes"]["permissionMode"].as_object_mut()
+            {
+                change.remove("reason");
+            }
+            return true;
+        }
+        // 未显式指定或跟随实例配置时，不伪造离线生效模式，仅移除过期的 `pending` 变更记录。
+        if let Some(changes) = self.native_control["settings"]["changes"].as_object_mut() {
+            changes.remove("permissionMode");
+            return true;
+        }
+        false
+    }
+
     fn view(&self) -> Value {
         self.view_at(now_ms())
     }
@@ -1057,6 +1111,9 @@ pub(super) struct Claude {
     test_skip_holders: AtomicBool,
     #[cfg(test)]
     pub(super) test_running_wsl: std::sync::Mutex<Option<Vec<String>>>,
+    // 单元测试按需覆写实例默认权限模式，避免宿主机真实 WSL 配置污染用例结果。
+    #[cfg(test)]
+    pub(super) test_configured_claude_mode: std::sync::Mutex<Option<String>>,
     skill_metadata: Mutex<HashMap<String, (Instant, Value)>>,
     reconnect_enabled: AtomicBool,
     lifecycle_gate: RwLock<()>,
@@ -1371,6 +1428,10 @@ impl Claude {
                 }
                 metadata_changed = true;
             }
+            // 服务启动恢复空闲非活跃会话时，结清此前残留的待生效权限变更，避免无活跃 CLI 却永久停留在 pending。
+            if conversation.settle_pending_permission_when_inactive() {
+                metadata_changed = true;
+            }
         }
         if metadata_changed {
             // 仅在崩溃窗口对账或启动中断收尾确实修正了元数据时，一次性将对齐后的元数据写回 `harness.db`。
@@ -1409,6 +1470,8 @@ impl Claude {
             test_skip_holders: AtomicBool::new(true),
             #[cfg(test)]
             test_running_wsl: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            test_configured_claude_mode: std::sync::Mutex::new(None),
             skill_metadata: Mutex::new(HashMap::new()),
             reconnect_enabled: AtomicBool::new(true),
             lifecycle_gate: RwLock::new(()),
@@ -3057,14 +3120,9 @@ impl Claude {
             super::open_in::format_cli_window_title("Claude CLI", &c.title, &c.native_id);
         let occupancy = self.occupancy(&c).await?;
         // 用户要求终端直接恢复同一原生会话和权限；菜单预读不能因此启动 CLI 探测。
-        let mut arguments = vec!["--resume".into(), c.native_id];
-        if prepare_launch
-            && let Some(mode) = c
-                .permission_mode
-                .as_deref()
-                .filter(|mode| *mode != "configured")
-        {
-            arguments.extend(cli_permission_args(&c.config, mode).await?);
+        let mut arguments = vec!["--resume".into(), c.native_id.clone()];
+        if prepare_launch && let Some(mode) = self.resolve_launch_permission_mode(&c).await {
+            arguments.extend(cli_permission_args(&c.config, &mode).await?);
         }
         Ok(Some((
             super::open_in::CliSession {

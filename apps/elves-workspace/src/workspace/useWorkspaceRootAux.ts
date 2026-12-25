@@ -363,6 +363,21 @@ export function validatePermissionCatalogResponse(
 // - 自动同步（explicit: false）：同 scope 已缓存（含 error 记录）且未过 60 秒时绝不重复自动请求，杜绝读取失败循环；
 // - 显式重读（explicit: true）：跳过 error 缓存重新拉取，同 scope 在途去重，切实例中止其他实例在途请求；
 // - 回包校验失败写入空候选与 error 缓存并错误提示，显式重读成功后清除 error 恢复选项。
+export const ELVES_INSTANCE_PERMISSION_CATALOG_UPDATED_EVENT = "elves:instance-permission-catalog-updated";
+
+export interface InstancePermissionCatalogUpdatedDetail {
+  readonly instanceId: string;
+  readonly result: unknown;
+  readonly resetNewChatChoice?: boolean;
+}
+
+export function dispatchInstancePermissionCatalogUpdated(detail: InstancePermissionCatalogUpdatedDetail): void {
+  if (!detail.instanceId || typeof window === "undefined" || typeof window.dispatchEvent !== "function" || typeof CustomEvent !== "function") {
+    return;
+  }
+  window.dispatchEvent(new CustomEvent<InstancePermissionCatalogUpdatedDetail>(ELVES_INSTANCE_PERMISSION_CATALOG_UPDATED_EVENT, { detail }));
+}
+
 export function createPermissionCatalogController(options: PermissionCatalogControllerOptions) {
   const now = options.now ?? (() => Date.now());
   const catalogs = new Map<string, PermissionCatalogEntry>();
@@ -437,13 +452,29 @@ export function createPermissionCatalogController(options: PermissionCatalogCont
     return promise;
   };
 
+  const remember = (instanceId: string, rawResult: unknown): PermissionCatalogEntry | null => {
+    if (disposed || !instanceId || (!instanceId.startsWith("claude:") && !instanceId.startsWith("antigravity:"))) {
+      return null;
+    }
+    const scope = options.getScope();
+    try {
+      const { modes, defaultMode } = validatePermissionCatalogResponse(instanceId, asRecord(rawResult));
+      const entry: PermissionCatalogEntry = { scope, modes, defaultMode, loadedAt: now() };
+      catalogs.set(instanceId, entry);
+      emitSnapshot();
+      return entry;
+    } catch {
+      return null;
+    }
+  };
+
   const dispose = () => {
     disposed = true;
     for (const op of inflight.values()) op.controller?.abort();
     inflight.clear();
   };
 
-  return { load, get, dispose };
+  return { load, get, remember, dispose };
 }
 
 const PERMISSION_CATALOG_TTL_MS = 60_000;
@@ -947,9 +978,10 @@ export function resolveNewChatPermissionMode(
   return matched || catalogDefaultMode || "";
 }
 
-// 按 v0.1.3 基线还原（UIP-0214 / baseline-src permissions.js:103-104）：
+// 按 v0.1.3 基线还原（UIP-0214 / baseline-src permissions.js:103-104）与 AC-R2-07 修正：
 // 已有 Claude 会话未显式设置 permissionMode 或值为 "configured" 时，优先回退读取 threadMeta.nativeSettings.permissionMode，
-// 再回退实例默认权限，避免命中空值导致权限按钮退化为“权限”且菜单无选中勾号（桌面与手机共用）。
+// 再回退实例默认权限；若实例 ~/.claude/settings.json 未显式配置 permissions.defaultMode 导致两者均为空，则回退 "default"
+// （下游 normalizeDisplayPermissionMode 自动对齐该实例支持的 "default" 或 "manual" 项，消除按钮退化显示无选中态“权限”）。
 export function resolveExistingThreadPermissionMode(params: {
   readonly backend: ConversationBackend;
   readonly overrideMode?: string | null;
@@ -962,9 +994,53 @@ export function resolveExistingThreadPermissionMode(params: {
   if (backend === "codex") return chosen || "configured";
   if (backend === "antigravity") return chosen || readNonEmptyString(catalogDefaultMode) || "default";
   if (!chosen || chosen === "configured") {
-    return readNonEmptyString(nativePermissionMode) || readNonEmptyString(catalogDefaultMode) || "";
+    return readNonEmptyString(nativePermissionMode) || readNonEmptyString(catalogDefaultMode) || "default";
   }
   return chosen;
+}
+
+export interface ScopedThreadPermissionOverride {
+  readonly scope: string;
+  readonly threadId: string;
+  readonly mode: string;
+  readonly baseRevision: number | null;
+}
+
+export interface ScopedThreadFastOverride {
+  readonly scope: string;
+  readonly threadId: string;
+  readonly enabled: boolean;
+}
+
+// 用户要求（AC-R2-10）：按 authScope 隔离会话级权限与 Fast 乐观覆盖，杜绝切换只读/读写授权重登落回同会话时串读旧授权乐观状态。
+export function resolveScopedThreadPermissionOverride(params: {
+  readonly authScope: string;
+  readonly selectedThreadId: string | null;
+  readonly override: ScopedThreadPermissionOverride | null;
+  readonly serverPermissionMode: string | null;
+  readonly serverPermissionRevision: number | null;
+}): string | null {
+  const { authScope, selectedThreadId, override, serverPermissionMode, serverPermissionRevision } = params;
+  if (!selectedThreadId || !override) return null;
+  if (override.scope !== authScope || override.threadId !== selectedThreadId) return null;
+  if (override.baseRevision !== null && serverPermissionRevision !== null && serverPermissionRevision > override.baseRevision) {
+    return null;
+  }
+  if (serverPermissionMode === override.mode) return null;
+  return override.mode;
+}
+
+export function resolveScopedThreadFastOverride(params: {
+  readonly authScope: string;
+  readonly selectedThreadId: string | null;
+  readonly override: ScopedThreadFastOverride | null;
+  readonly fallback: boolean | undefined;
+}): boolean | undefined {
+  const { authScope, selectedThreadId, override, fallback } = params;
+  if (selectedThreadId && override && override.scope === authScope && override.threadId === selectedThreadId) {
+    return override.enabled;
+  }
+  return fallback;
 }
 
 // 按 6072e9be6 恢复（LP-0500）：旧位置 assets/harness/features/composer/model-choice.js:63-82
@@ -3826,7 +3902,7 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
   const [loadingSkills, setLoadingSkills] = useState(false);
   const [slashErrorMessage, setSlashErrorMessage] = useState("");
   const [draftFastEnabled, setDraftFastEnabled] = useState(false);
-  const [threadFastOverride, setThreadFastOverride] = useState<{ readonly threadId: string; readonly enabled: boolean } | null>(null);
+  const [threadFastOverride, setThreadFastOverride] = useState<ScopedThreadFastOverride | null>(null);
   const [fastWriteTick, setFastWriteTick] = useState(0);
   const [optViewState, setOptViewState] = useState<PromptOptimizationRunnerViewState>({ status: "idle", canUndo: false });
   const [promptOptOpenRequest, setPromptOptOpenRequest] = useState<{ readonly seq: number; readonly initialStatus: string } | null>(null);
@@ -3906,11 +3982,7 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
   queueInsertBeforeIdsRef.current = queueInsertBeforeIds;
   const [permissionCatalogs, setPermissionCatalogs] = useState<Readonly<Record<string, PermissionCatalogEntry>>>({});
   const [draftPermissionChoices, setDraftPermissionChoices] = useState<Readonly<Record<string, string>>>({});
-  const [threadPermissionOverride, setThreadPermissionOverride] = useState<{
-    readonly threadId: string;
-    readonly mode: string;
-    readonly baseRevision: number | null;
-  } | null>(null);
+  const [threadPermissionOverride, setThreadPermissionOverride] = useState<ScopedThreadPermissionOverride | null>(null);
   const [permissionSaveTick, setPermissionSaveTick] = useState(0);
   const codexGlobalSkillsRef = useRef<{ scope: string; items: readonly SlashAutocompleteItem[] }>({ scope: "", items: [] });
 
@@ -3963,11 +4035,13 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
     return entry && entry.scope === authScope ? entry : null;
   }, [activeInstanceId, authScope, permissionCatalogs]);
 
-  // 切换授权域清理新建草稿临时选择与提示词优化默认模板缓存及跨会话优化注册表（不携带新凭据发取消），切换会话清理原会话临时覆盖。
+  // 切换授权域清理新建草稿临时选择、会话权限/Fast 乐观覆盖与提示词优化默认模板缓存及跨会话优化注册表（不携带新凭据发取消），切换会话清理原会话临时覆盖。
   const prevAuthScopeRef = useRef(authScope);
   useEffect(() => {
     setDraftPermissionChoices({});
     setDraftFastEnabled(false);
+    setThreadPermissionOverride(null);
+    setThreadFastOverride(null);
     setPromptOptDefaultsState(null);
     promptOptDefaultsInflightRef.current = null;
     if (prevAuthScopeRef.current !== authScope) {
@@ -3993,6 +4067,27 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
       window.removeEventListener("elves:clear-submitted-draft", onClearSubmitted);
     };
   }, []);
+  // 设置页读取或主动保存实例默认权限后同步刷新会话区权限目录缓存；主动保存（resetNewChatChoice=true）时一并移除该实例新建页临时权限覆盖。
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onPermCatalogUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent<InstancePermissionCatalogUpdatedDetail>).detail;
+      const targetId = typeof detail?.instanceId === "string" ? detail.instanceId.trim() : "";
+      if (!targetId) return;
+      permissionCatalogCtrlRef.current?.remember(targetId, detail.result);
+      if (detail.resetNewChatChoice === true) {
+        setDraftPermissionChoices(prev => {
+          const suffix = `:${targetId}`;
+          const nextEntries = Object.entries(prev).filter(([k]) => !k.endsWith(suffix));
+          return nextEntries.length === Object.keys(prev).length ? prev : Object.fromEntries(nextEntries);
+        });
+      }
+    };
+    window.addEventListener(ELVES_INSTANCE_PERMISSION_CATALOG_UPDATED_EVENT, onPermCatalogUpdated);
+    return () => {
+      window.removeEventListener(ELVES_INSTANCE_PERMISSION_CATALOG_UPDATED_EVENT, onPermCatalogUpdated);
+    };
+  }, []);
 
   const currentDraftPermissionKey = resolveDraftPermissionChoiceKey({
     scope: authScope,
@@ -4008,14 +4103,14 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
     typeof threadMeta?.permissionRevision === "number" && Number.isSafeInteger(threadMeta.permissionRevision)
       ? (threadMeta.permissionRevision as number)
       : null;
-  // 当服务端 threadMeta 权限已追平或 revision 已被其他端/原生事件推进超越覆写基准时，自动让权服务端真值。
-  const threadOverridePermissionMode =
-    selectedThreadId &&
-    threadPermissionOverride?.threadId === selectedThreadId &&
-    !(threadPermissionOverride.baseRevision !== null && rawThreadPermRev !== null && rawThreadPermRev > threadPermissionOverride.baseRevision) &&
-    readNonEmptyString(threadMeta?.permissionMode) !== threadPermissionOverride.mode
-      ? threadPermissionOverride.mode
-      : null;
+  // 当服务端 threadMeta 权限已追平、revision 已被其他端/原生事件推进超越覆写基准或授权域切换时，自动让权服务端真值。
+  const threadOverridePermissionMode = resolveScopedThreadPermissionOverride({
+    authScope,
+    selectedThreadId,
+    override: threadPermissionOverride,
+    serverPermissionMode: readNonEmptyString(threadMeta?.permissionMode) ?? null,
+    serverPermissionRevision: rawThreadPermRev,
+  });
   const permissionMode = useMemo(() => {
     if (creating) {
       return resolveNewChatPermissionMode(
@@ -4185,7 +4280,7 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
         const curMetaRev =
           typeof permissionContextRef.current.threadPermissionRevision === "number" ? permissionContextRef.current.threadPermissionRevision : null;
         const baseRevision = typeof confirmedRevision === "number" && Number.isSafeInteger(confirmedRevision) ? confirmedRevision : curMetaRev;
-        setThreadPermissionOverride({ threadId, mode, baseRevision });
+        setThreadPermissionOverride({ scope: permissionContextRef.current.authScope, threadId, mode, baseRevision });
       },
       onSavingChange: () => setPermissionSaveTick(v => v + 1),
       showNotice: (msg, isErr) => permissionContextRef.current.showNotice(msg, isErr),
@@ -4463,7 +4558,7 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
         cur.updateDraft(prev => ({ ...prev, draftFastMode: enabled }));
         void cur.composer.saveDraft(null, { ...cur.draft, draftFastMode: enabled }).catch(() => {});
       },
-      onApplyThreadFast: (threadId, enabled) => setThreadFastOverride({ threadId, enabled }),
+      onApplyThreadFast: (threadId, enabled) => setThreadFastOverride({ scope: fastContextRef.current.authScope, threadId, enabled }),
       onReloadModels: async forceReload => {
         const cur = fastContextRef.current;
         await cur.composer.loadModels({
@@ -4483,9 +4578,12 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
 
   const effectiveFastPreference = creating
     ? draftFastEnabled
-    : selectedThreadId && threadFastOverride?.threadId === selectedThreadId
-      ? threadFastOverride.enabled
-      : threadFastMode;
+    : resolveScopedThreadFastOverride({
+        authScope,
+        selectedThreadId,
+        override: threadFastOverride,
+        fallback: threadFastMode,
+      });
 
   const currentFastOwner = JSON.stringify([authScope, activeInstanceId, nativeConnectionVersion]);
   const fastLoading = useMemo(
@@ -6049,8 +6147,43 @@ export async function executeScheduledMessageWithdrawToDraft(params: {
   readonly getCurrentDraft: () => ComposerDraftPayload;
   readonly isDraftEmpty: (draft: ComposerDraftPayload) => boolean;
   readonly allowNonSelectedThread?: boolean;
-  readonly onApplyDraft: (nextDraft: ComposerDraftPayload) => void;
+  readonly onApplyDraft: (nextDraft: ComposerDraftPayload) => void | Promise<unknown>;
 }): Promise<{ readonly ok: boolean }> {
+  let appliedInCallback = false;
+  const applyWithdrawnResult = async (
+    withdrawn: NonNullable<
+      Awaited<ReturnType<import("./runtime/scheduledMessageController").ScheduledMessageController["withdrawScheduledMessageForEdit"]>>["draft"]
+    >,
+  ) => {
+    const incomingDraft: ComposerDraftPayload = {
+      ...EMPTY_COMPOSER_DRAFT,
+      text: withdrawn.text,
+      skills: withdrawn.skills as unknown as ComposerDraftPayload["skills"],
+      fileMentions: withdrawn.fileMentions as unknown as ComposerDraftPayload["fileMentions"],
+      inlineQuotes: withdrawn.inlineQuotes as unknown as ComposerDraftPayload["inlineQuotes"],
+      attachments: withdrawn.attachments as unknown as ComposerDraftPayload["attachments"],
+      quotes: withdrawn.quotes as unknown as ComposerDraftPayload["quotes"],
+      goalMode: false,
+      scheduledAtMs: withdrawn.scheduledAtMs,
+      ...(withdrawn.compactMode === true ? { compactMode: true } : {}),
+    };
+    const liveCurrent = params.getCurrentDraft();
+    if (params.isDraftEmpty(liveCurrent)) {
+      await params.onApplyDraft(incomingDraft);
+      return;
+    }
+    const merged = mergeOrdinaryDrafts(liveCurrent, incomingDraft);
+    const nextScheduledAtMs = withdrawn.scheduledAtMs ?? liveCurrent.scheduledAtMs ?? null;
+    const nextCompactMode = Boolean(nextScheduledAtMs && (withdrawn.compactMode === true || liveCurrent.compactMode === true));
+    const finalDraft: ComposerDraftPayload = {
+      ...liveCurrent,
+      ...merged,
+      goalMode: false,
+      scheduledAtMs: nextScheduledAtMs,
+      ...(nextCompactMode ? { compactMode: true } : { compactMode: false }),
+    };
+    await params.onApplyDraft(finalDraft);
+  };
   const res = await params.scheduledMsgCtrl.withdrawScheduledMessageForEdit(params.item, {
     currentDraftEmpty: params.isDraftEmpty(params.getCurrentDraft()),
     allowNonSelectedThread: params.allowNonSelectedThread,
@@ -6071,36 +6204,16 @@ export async function executeScheduledMessageWithdrawToDraft(params: {
         skillCount: preview.skills.length,
       });
     },
+    // 用户要求（AC-R2-05）：在撤回确认后先由调用方接手并落盘草稿，再由控制器清理 recoveryStore 备份。
+    onDraftReady: async withdrawn => {
+      appliedInCallback = true;
+      await applyWithdrawnResult(withdrawn);
+    },
   });
   if (!res.ok || !res.draft) return { ok: false };
-  const incomingDraft: ComposerDraftPayload = {
-    ...EMPTY_COMPOSER_DRAFT,
-    text: res.draft.text,
-    skills: res.draft.skills as unknown as ComposerDraftPayload["skills"],
-    fileMentions: res.draft.fileMentions as unknown as ComposerDraftPayload["fileMentions"],
-    inlineQuotes: res.draft.inlineQuotes as unknown as ComposerDraftPayload["inlineQuotes"],
-    attachments: res.draft.attachments as unknown as ComposerDraftPayload["attachments"],
-    quotes: res.draft.quotes as unknown as ComposerDraftPayload["quotes"],
-    goalMode: false,
-    scheduledAtMs: res.draft.scheduledAtMs,
-    ...(res.draft.compactMode === true ? { compactMode: true } : {}),
-  };
-  const liveCurrent = params.getCurrentDraft();
-  if (params.isDraftEmpty(liveCurrent)) {
-    params.onApplyDraft(incomingDraft);
-    return { ok: true };
+  if (!appliedInCallback) {
+    await applyWithdrawnResult(res.draft);
   }
-  const merged = mergeOrdinaryDrafts(liveCurrent, incomingDraft);
-  const nextScheduledAtMs = res.draft.scheduledAtMs ?? liveCurrent.scheduledAtMs ?? null;
-  const nextCompactMode = Boolean(nextScheduledAtMs && (res.draft.compactMode === true || liveCurrent.compactMode === true));
-  const finalDraft: ComposerDraftPayload = {
-    ...liveCurrent,
-    ...merged,
-    goalMode: false,
-    scheduledAtMs: nextScheduledAtMs,
-    ...(nextCompactMode ? { compactMode: true } : { compactMode: false }),
-  };
-  params.onApplyDraft(finalDraft);
   return { ok: true };
 }
 

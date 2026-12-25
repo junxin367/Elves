@@ -358,32 +358,230 @@ fn format_network_destination(network: &Value) -> (String, String) {
     (host.to_owned(), destination)
 }
 
-/// 为 Codex 挂起审批请求补全统一公开审批视图与私有 `optionId -> 原生响应` 白名单。
+/// Codex 审批卡顶栏内联原因提示的会话权限上下文（供 `enrich_codex_approval_request_with_context` 与实时刷新复用）。
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct CodexPermissionRequestContext<'a> {
+    /// 当前活跃轮次启动时实际生效的权限模式（如 `"auto"` / `"read-only"` / `"full-access"` / `"configured"` / `"guardian-approvals"`）。
+    pub active_turn_mode: Option<&'a str>,
+    /// 用户当前已保存的会话目标权限模式（下轮生效）。
+    pub target_mode: Option<&'a str>,
+}
+
+/// 为 Codex 挂起审批请求补全统一公开审批视图与私有 `optionId -> 原生响应` 白名单（无权限上下文的默认兼容入口）。
 ///
 /// 覆盖 4 种原生审批 method：
 /// - `item/commandExecution/requestApproval`（终端命令 + 互联网访问策略）
 /// - `item/fileChange/requestApproval`（关联前序 `fileChange` item 的文件列表与 diff 统计）
-/// - `item/permissions/requestApproval`（本轮 / 本会话授予）
-/// - `mcpServer/elicitation/request`（仅限合法的 `mcp_tool_call`；普通动态表单与 `unsupported` 保持原样）
+/// - `item/permissions/requestApproval`（本轮 / 本会话授予，含文件系统路径与网络摘要提取）
+/// - `mcpServer/elicitation/request`（合法的 `mcp_tool_call` 与 `browser`/`browser-use` origin 表单审批；动态表单与 `unsupported` 保持原样）
 pub(crate) fn enrich_codex_approval_request(
     frame: &mut Value,
     cached_file_changes: Option<&Value>,
 ) {
+    enrich_codex_approval_request_with_context(
+        frame,
+        cached_file_changes,
+        CodexPermissionRequestContext::default(),
+    );
+}
+
+/// 携带当前 Codex 会话活跃轮次与目标权限上下文构造统一审批视图与顶栏内联原因 `approvalHeaderHint`。
+pub(crate) fn enrich_codex_approval_request_with_context(
+    frame: &mut Value,
+    cached_file_changes: Option<&Value>,
+    ctx: CodexPermissionRequestContext<'_>,
+) {
     let method = frame["method"].as_str().unwrap_or("").to_owned();
     let params = frame["params"].clone();
-    let spec = match method.as_str() {
+    let mut is_browser_origin = false;
+    let mut spec = match method.as_str() {
         "item/commandExecution/requestApproval" => build_codex_command_or_network_view(&params),
         "item/fileChange/requestApproval" => {
             build_codex_file_change_view(&params, cached_file_changes)
         }
         "item/permissions/requestApproval" => build_codex_permissions_view(&params),
         "mcpServer/elicitation/request" => match build_codex_mcp_tool_view(&params) {
-            Some(view) => view,
+            Some((view, browser_origin)) => {
+                is_browser_origin = browser_origin;
+                view
+            }
             None => return,
         },
         _ => return,
     };
+    let first_file_path = spec.files.first().map(|f| f.path.as_str());
+    let header_hint = resolve_codex_approval_header_hint(
+        &method,
+        &params,
+        ctx,
+        is_browser_origin,
+        first_file_path,
+    );
+    if let Some(hint) = header_hint {
+        // 用户定稿规范：顶栏原因与正文副标题同源重复时清空副标题，避免双行重复。
+        if spec.description.as_deref().map(str::trim) == Some(hint.trim()) {
+            spec.description = None;
+        }
+        spec.header_hint = Some(hint);
+    }
     spec.apply_to_request(frame);
+}
+
+/// AC-R2-08：目标权限更新时无损重算挂起 Codex 审批卡的 `approvalHeaderHint`，
+/// 不破坏既有 `approvalFiles`、`approvalOptions` 与私有白名单，仅在可见字段变化时返回 `true`。
+pub(crate) fn refresh_codex_approval_header_hint(
+    frame: &mut Value,
+    ctx: CodexPermissionRequestContext<'_>,
+) -> bool {
+    let method = frame["method"].as_str().unwrap_or("").to_owned();
+    if !matches!(
+        method.as_str(),
+        "item/commandExecution/requestApproval"
+            | "item/fileChange/requestApproval"
+            | "item/permissions/requestApproval"
+            | "mcpServer/elicitation/request"
+    ) {
+        return false;
+    }
+    // 仅刷新已通过白名单富化出审批选项的卡片，跳过普通动态表单、executionBound 或问答请求。
+    if !frame["params"]["approvalOptions"].is_array() {
+        return false;
+    }
+    let is_browser_origin = method == "mcpServer/elicitation/request"
+        && is_codex_browser_origin_approval(&frame["params"]);
+    let first_file_path = frame["params"]["approvalFiles"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .and_then(|item| item["path"].as_str())
+        .map(str::to_owned);
+    let next_hint = resolve_codex_approval_header_hint(
+        &method,
+        &frame["params"],
+        ctx,
+        is_browser_origin,
+        first_file_path.as_deref(),
+    );
+    let Some(params) = frame["params"].as_object_mut() else {
+        return false;
+    };
+    let prev_hint = params
+        .get("approvalHeaderHint")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let prev_desc = params
+        .get("approvalDescription")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let title_trimmed = params
+        .get("approvalTitle")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    let raw_reason = params
+        .get("reason")
+        .and_then(non_empty_str)
+        .map(str::to_owned);
+
+    match next_hint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(hint) => {
+            params.insert("approvalHeaderHint".into(), json!(hint));
+            if params
+                .get("approvalDescription")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                == Some(hint)
+            {
+                params.remove("approvalDescription");
+            }
+        }
+        None => {
+            params.remove("approvalHeaderHint");
+            if !params.contains_key("approvalDescription")
+                && let Some(reason) = raw_reason
+                && reason.trim() != title_trimmed
+            {
+                params.insert("approvalDescription".into(), json!(reason));
+            }
+        }
+    }
+
+    let new_hint = params
+        .get("approvalHeaderHint")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let new_desc = params
+        .get("approvalDescription")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    prev_hint != new_hint || prev_desc != new_desc
+}
+
+/// 解析 Codex 审批卡顶部同行内联原因提示（`approvalHeaderHint`）。
+///
+/// 用户定稿规范：
+/// - 严禁携带 `完全访问：` 等任何权限模式前缀，仅输出纯原因短句；
+/// - 场景 A：当前轮次按非 `full-access` 启动，运行中已将目标权限切换为 `full-access`（下轮生效）；
+/// - 场景 B：当前轮次本身已按 `full-access` 启动，但仍触发 MCP 工具 / 浏览器站点 / 沙盒边界审批。
+pub(crate) fn resolve_codex_approval_header_hint(
+    method: &str,
+    params: &Value,
+    ctx: CodexPermissionRequestContext<'_>,
+    is_browser_origin: bool,
+    first_file_path: Option<&str>,
+) -> Option<String> {
+    let active_mode = ctx
+        .active_turn_mode
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let target_mode = ctx.target_mode.map(str::trim).filter(|s| !s.is_empty());
+
+    // 场景 A：当前轮次按非 full-access 启动，运行中目标权限已切为 full-access（下一轮自动生效）。
+    if target_mode == Some("full-access") && active_mode != Some("full-access") {
+        return Some("当前轮次仍按原权限执行，下一轮自动生效".to_owned());
+    }
+
+    // 场景 B：当前轮次已按 full-access 启动，但仍命中需额外确认的安全边界。
+    if active_mode == Some("full-access") {
+        return Some(match method {
+            "mcpServer/elicitation/request" => {
+                if is_browser_origin {
+                    "外部站点访问需额外确认".to_owned()
+                } else {
+                    "MCP 外部工具调用需额外确认".to_owned()
+                }
+            }
+            "item/permissions/requestApproval" => {
+                "超出当前工作区沙盒边界，需单次或会话授权".to_owned()
+            }
+            "item/commandExecution/requestApproval" => {
+                if params
+                    .get("networkApprovalContext")
+                    .is_some_and(Value::is_object)
+                {
+                    "外部网络访问受策略保护，需额外确认".to_owned()
+                } else {
+                    "命中命令安全规则或执行策略保护，需额外确认".to_owned()
+                }
+            }
+            "item/fileChange/requestApproval" => {
+                if let Some(p) = first_file_path.map(str::trim).filter(|s| !s.is_empty())
+                    && is_sensitive_protected_path(p, false)
+                {
+                    "命中受保护路径安全边界，需额外确认".to_owned()
+                } else {
+                    "超出当前工作区沙盒边界，需单次或会话授权".to_owned()
+                }
+            }
+            _ => "命中原生安全保护规则，需额外确认".to_owned(),
+        });
+    }
+
+    None
 }
 
 fn codex_decision_option(
@@ -735,12 +933,187 @@ fn build_codex_file_change_view(
     }
 }
 
+fn push_unique_non_empty_strings(
+    value: Option<&Value>,
+    out: &mut Vec<String>,
+    seen: &mut std::collections::BTreeSet<String>,
+) {
+    match value {
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                if let Some(s) = non_empty_str(item)
+                    && seen.insert(s.to_owned())
+                {
+                    out.push(s.to_owned());
+                }
+            }
+        }
+        Some(Value::String(_)) => {
+            if let Some(s) = value.and_then(non_empty_str)
+                && seen.insert(s.to_owned())
+            {
+                out.push(s.to_owned());
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 从 Codex `item/permissions/requestApproval` 的 `permissions` 字段提取文件系统路径与中文摘要，
+/// 消除 `reason` 为空时的空白盲批卡片。
+fn extract_codex_permissions_details(
+    permissions: &Value,
+) -> (Vec<ApprovalFileItem>, Option<String>) {
+    let mut write_paths = Vec::new();
+    let mut write_seen = std::collections::BTreeSet::new();
+    let mut read_paths = Vec::new();
+    let mut read_seen = std::collections::BTreeSet::new();
+
+    if let Some(fs) = permissions
+        .get("fileSystem")
+        .or_else(|| permissions.get("file_system"))
+        .filter(|v| v.is_object())
+    {
+        push_unique_non_empty_strings(fs.get("write"), &mut write_paths, &mut write_seen);
+        push_unique_non_empty_strings(fs.get("read"), &mut read_paths, &mut read_seen);
+    }
+
+    // 按先 write 后 read 的顺序去重保序，填入审批卡文件列表。
+    let mut files = Vec::new();
+    let mut file_seen = std::collections::BTreeSet::new();
+    for path in write_paths.iter().chain(read_paths.iter()) {
+        if file_seen.insert(path.clone()) {
+            files.push(ApprovalFileItem {
+                path: path.clone(),
+                added: None,
+                deleted: None,
+            });
+        }
+    }
+
+    let mut network_enabled = false;
+    let mut network_domains = Vec::new();
+    let mut domain_seen = std::collections::BTreeSet::new();
+    match permissions.get("network") {
+        Some(Value::Bool(true)) => {
+            network_enabled = true;
+        }
+        Some(Value::Object(obj)) => {
+            for key in ["allowedDomains", "allowed_domains", "domains", "hosts"] {
+                push_unique_non_empty_strings(obj.get(key), &mut network_domains, &mut domain_seen);
+            }
+            let explicit_enabled = obj.get("enabled").and_then(Value::as_bool);
+            if !network_domains.is_empty()
+                || explicit_enabled == Some(true)
+                || (explicit_enabled != Some(false) && !obj.is_empty())
+            {
+                network_enabled = true;
+            }
+        }
+        Some(Value::Array(_)) => {
+            push_unique_non_empty_strings(
+                permissions.get("network"),
+                &mut network_domains,
+                &mut domain_seen,
+            );
+            if !network_domains.is_empty() {
+                network_enabled = true;
+            }
+        }
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            if !trimmed.is_empty()
+                && !matches!(lower.as_str(), "none" | "disabled" | "false" | "off")
+            {
+                network_enabled = true;
+                if !matches!(
+                    lower.as_str(),
+                    "true" | "enabled" | "on" | "allow" | "allowed" | "full" | "restricted"
+                ) && domain_seen.insert(trimmed.to_owned())
+                {
+                    network_domains.push(trimmed.to_owned());
+                }
+            }
+        }
+        _ => {}
+    }
+
+    let mut summary_parts = Vec::new();
+    match (write_paths.is_empty(), read_paths.is_empty()) {
+        (false, false) => summary_parts.push(format!(
+            "请求 {} 个路径的写入与 {} 个路径的读取权限",
+            write_paths.len(),
+            read_paths.len()
+        )),
+        (false, true) => summary_parts.push(if write_paths.len() == 1 {
+            "请求目录写入权限".to_owned()
+        } else {
+            format!("请求 {} 个路径的写入权限", write_paths.len())
+        }),
+        (true, false) => summary_parts.push(if read_paths.len() == 1 {
+            "请求目录读取权限".to_owned()
+        } else {
+            format!("请求 {} 个路径的读取权限", read_paths.len())
+        }),
+        (true, true) => {}
+    }
+
+    if network_enabled {
+        if !network_domains.is_empty() {
+            let preview = network_domains
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("、");
+            if network_domains.len() > 3 {
+                summary_parts.push(format!(
+                    "请求网络访问（{preview} 等 {} 个域名）",
+                    network_domains.len()
+                ));
+            } else {
+                summary_parts.push(format!("请求网络访问（{preview}）"));
+            }
+        } else {
+            summary_parts.push("请求网络访问权限".to_owned());
+        }
+    }
+
+    if let Some(obj) = permissions.as_object() {
+        let extra_keys: Vec<&str> = obj
+            .iter()
+            .filter(|(k, v)| {
+                !matches!(k.as_str(), "fileSystem" | "file_system" | "network")
+                    && !v.is_null()
+                    && v.as_bool() != Some(false)
+                    && !v.as_object().is_some_and(Map::is_empty)
+                    && !v.as_array().is_some_and(Vec::is_empty)
+            })
+            .map(|(k, _)| k.as_str())
+            .collect();
+        if !extra_keys.is_empty() {
+            summary_parts.push(format!("请求额外权限（{}）", extra_keys.join("、")));
+        }
+    }
+
+    let summary = if summary_parts.is_empty() {
+        Some("请求扩展当前轮次的权限范围".to_owned())
+    } else {
+        Some(summary_parts.join("；"))
+    };
+    (files, summary)
+}
+
 fn build_codex_permissions_view(params: &Value) -> ApprovalViewSpec {
     let permissions = params
         .get("permissions")
         .cloned()
         .unwrap_or_else(|| json!({}));
-    let description = non_empty_str(&params["reason"]).map(str::to_owned);
+    let (files, generated_summary) = extract_codex_permissions_details(&permissions);
+    let description = non_empty_str(&params["reason"])
+        .map(str::to_owned)
+        .or(generated_summary);
     let options = vec![
         PublicApprovalOption {
             option_id: "grant_turn".into(),
@@ -784,7 +1157,7 @@ fn build_codex_permissions_view(params: &Value) -> ApprovalViewSpec {
         risk_level: "normal",
         default_to_no: false,
         command: None,
-        files: Vec::new(),
+        files,
         options,
     }
 }
@@ -796,84 +1169,76 @@ pub(crate) fn is_codex_mcp_execution_bound(params: &Value) -> bool {
             == Some("connector_20205bf7d4e99a89d7154bb849718324")
 }
 
-fn build_codex_mcp_tool_view(params: &Value) -> Option<ApprovalViewSpec> {
-    if params["mode"].as_str() != Some("form") {
-        return None;
-    }
-    let meta = params.get("_meta")?.as_object()?;
-    let kind = meta
-        .get("codex_approval_kind")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if kind != "mcp_tool_call" {
-        return None;
-    }
-    // OPT-020 安全边界：与前端 `mcpToolApprovalPresentation` 保持一致的严格结构校验；
-    // 凡 executionBound 或缺少 connector_id / tool_params / persist 非法的 unsupported 请求，绝不下发白名单选项。
-    if is_codex_mcp_execution_bound(params) {
-        return None;
-    }
-    if !meta.get("connector_id").is_some_and(Value::is_string)
-        || !meta.get("tool_params").is_some_and(Value::is_object)
-    {
-        return None;
-    }
-    if ["connector_name", "tool_name", "tool_title"]
-        .iter()
-        .any(|key| meta.get(*key).is_some_and(|v| !v.is_string()))
-    {
-        return None;
-    }
-    if meta
-        .get("codex_request_type")
-        .is_some_and(|v| v.as_str() != Some("approval_request"))
-    {
-        return None;
-    }
-    let persist: Vec<&str> = match meta.get("persist") {
-        None => Vec::new(),
-        Some(Value::String(s)) if matches!(s.as_str(), "session" | "always") => vec![s.as_str()],
+fn parse_mcp_persist(value: Option<&Value>, required: bool) -> Option<Vec<&str>> {
+    match value {
+        None if !required => Some(Vec::new()),
+        None => None,
+        Some(Value::String(s)) if matches!(s.as_str(), "session" | "always") => {
+            Some(vec![s.as_str()])
+        }
         Some(Value::Array(arr))
             if (1..=2).contains(&arr.len())
                 && arr
                     .iter()
                     .all(|v| matches!(v.as_str(), Some("session" | "always"))) =>
         {
-            arr.iter().filter_map(Value::as_str).collect()
+            let mut result = Vec::new();
+            for item in arr.iter().filter_map(Value::as_str) {
+                if !result.contains(&item) {
+                    result.push(item);
+                }
+            }
+            (!result.is_empty()).then_some(result)
         }
-        _ => return None,
-    };
+        _ => None,
+    }
+}
 
-    let server_name = non_empty_str(&params["serverName"])
-        .or_else(|| meta.get("connector_name").and_then(non_empty_str))
-        .or_else(|| meta.get("connector_id").and_then(non_empty_str));
-    let tool_name = meta
-        .get("tool_name")
-        .and_then(non_empty_str)
-        .or_else(|| meta.get("tool_title").and_then(non_empty_str));
-    let title = format_mcp_approval_title(
-        server_name,
-        tool_name,
-        non_empty_str(&params["message"]).unwrap_or(""),
-    );
-    let description = meta
-        .get("subtitle")
-        .and_then(non_empty_str)
-        .or_else(|| non_empty_str(&params["message"]))
-        .map(str::to_owned);
-    let risk_level = if meta.get("riskLevel").and_then(Value::as_str) == Some("high") {
-        "high"
-    } else {
-        "normal"
-    };
+/// 严格对齐前端 `approval-state.ts` 的 `browser` / `browser-use` origin 表单审批判定条件：
+/// 仅当 `mode == "form"`、`serverName` 为 `browser`/`browser-use`、`requestedSchema.properties` 为空对象 `{}`、
+/// `_meta.persist` 存在且合法、`_meta.origin` 非空时才下发白名单一键审批选项。
+fn parse_codex_browser_origin_approval<'a>(
+    params: &'a Value,
+) -> Option<(&'a Map<String, Value>, &'a str, Vec<&'a str>)> {
+    if params["mode"].as_str() != Some("form") {
+        return None;
+    }
+    if !matches!(
+        params["serverName"].as_str(),
+        Some("browser" | "browser-use")
+    ) {
+        return None;
+    }
+    let props = params
+        .pointer("/requestedSchema/properties")
+        .and_then(Value::as_object)?;
+    if !props.is_empty() {
+        return None;
+    }
+    let meta = params.get("_meta")?.as_object()?;
+    if meta
+        .get("codex_approval_kind")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind == "mcp_tool_call")
+    {
+        return None;
+    }
+    let persist = parse_mcp_persist(meta.get("persist"), true)?;
+    let origin = meta.get("origin").and_then(non_empty_str)?;
+    Some((meta, origin, persist))
+}
 
-    let tool_display = match (server_name, tool_name) {
-        (Some(s), Some(t)) => format!("{s} / {t}"),
-        (None, Some(t)) => t.to_owned(),
-        (Some(s), None) => s.to_owned(),
-        (None, None) => "该工具".to_owned(),
-    };
+fn is_codex_browser_origin_approval(params: &Value) -> bool {
+    parse_codex_browser_origin_approval(params).is_some()
+}
 
+fn build_mcp_elicitation_options(
+    persist: &[&str],
+    session_label: String,
+    session_title: Option<String>,
+    always_label: String,
+    always_title: Option<String>,
+) -> Vec<PublicApprovalOption> {
     let mut options = vec![PublicApprovalOption {
         option_id: "accept".into(),
         track: "allow",
@@ -892,8 +1257,8 @@ fn build_codex_mcp_tool_view(params: &Value) -> Option<ApprovalViewSpec> {
             scope: "session",
             primary: false,
             danger: false,
-            label: format!("允许调用 {tool_display}"),
-            title: None,
+            label: session_label,
+            title: session_title,
             description: Some("后续不再询问".into()),
             payload: json!({ "action": "accept", "content": {}, "_meta": { "persist": "session" } }),
         });
@@ -905,8 +1270,8 @@ fn build_codex_mcp_tool_view(params: &Value) -> Option<ApprovalViewSpec> {
             scope: "persist",
             primary: false,
             danger: false,
-            label: format!("始终允许 {tool_display}"),
-            title: None,
+            label: always_label,
+            title: always_title,
             description: Some("写入持久放行规则".into()),
             payload: json!({ "action": "accept", "content": {}, "_meta": { "persist": "always" } }),
         });
@@ -933,22 +1298,150 @@ fn build_codex_mcp_tool_view(params: &Value) -> Option<ApprovalViewSpec> {
         description: Some("中止当前轮次".into()),
         payload: json!({ "action": "cancel", "content": Value::Null, "_meta": Value::Null }),
     });
-
-    Some(ApprovalViewSpec {
-        category: "mcp",
-        title,
-        description,
-        header_hint: None,
-        risk_level,
-        default_to_no: false,
-        command: None,
-        files: Vec::new(),
-        options,
-    })
+    options
 }
 
-/// 为 Claude `can_use_tool` 构造三实例统一审批视图与白名单载荷。
+fn build_codex_mcp_tool_view(params: &Value) -> Option<(ApprovalViewSpec, bool)> {
+    if params["mode"].as_str() != Some("form") {
+        return None;
+    }
+    let meta = params.get("_meta")?.as_object()?;
+    let kind = meta
+        .get("codex_approval_kind")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if kind == "mcp_tool_call" {
+        // OPT-020 安全边界：与前端 `mcpToolApprovalPresentation` 保持一致的严格结构校验；
+        // 凡 executionBound 或缺少 connector_id / tool_params / persist 非法的 unsupported 请求，绝不下发白名单选项。
+        if is_codex_mcp_execution_bound(params) {
+            return None;
+        }
+        if !meta.get("connector_id").is_some_and(Value::is_string)
+            || !meta.get("tool_params").is_some_and(Value::is_object)
+        {
+            return None;
+        }
+        if ["connector_name", "tool_name", "tool_title"]
+            .iter()
+            .any(|key| meta.get(*key).is_some_and(|v| !v.is_string()))
+        {
+            return None;
+        }
+        if meta
+            .get("codex_request_type")
+            .is_some_and(|v| v.as_str() != Some("approval_request"))
+        {
+            return None;
+        }
+        let persist = parse_mcp_persist(meta.get("persist"), false)?;
+
+        let server_name = non_empty_str(&params["serverName"])
+            .or_else(|| meta.get("connector_name").and_then(non_empty_str))
+            .or_else(|| meta.get("connector_id").and_then(non_empty_str));
+        let tool_name = meta
+            .get("tool_name")
+            .and_then(non_empty_str)
+            .or_else(|| meta.get("tool_title").and_then(non_empty_str));
+        let title = format_mcp_approval_title(
+            server_name,
+            tool_name,
+            non_empty_str(&params["message"]).unwrap_or(""),
+        );
+        let description = meta
+            .get("subtitle")
+            .and_then(non_empty_str)
+            .or_else(|| non_empty_str(&params["message"]))
+            .map(str::to_owned);
+        let risk_level = if meta.get("riskLevel").and_then(Value::as_str) == Some("high") {
+            "high"
+        } else {
+            "normal"
+        };
+
+        let tool_display = match (server_name, tool_name) {
+            (Some(s), Some(t)) => format!("{s} / {t}"),
+            (None, Some(t)) => t.to_owned(),
+            (Some(s), None) => s.to_owned(),
+            (None, None) => "该工具".to_owned(),
+        };
+        let options = build_mcp_elicitation_options(
+            &persist,
+            format!("允许调用 {tool_display}"),
+            None,
+            format!("始终允许 {tool_display}"),
+            None,
+        );
+
+        return Some((
+            ApprovalViewSpec {
+                category: "mcp",
+                title,
+                description,
+                header_hint: None,
+                risk_level,
+                default_to_no: false,
+                command: None,
+                files: Vec::new(),
+                options,
+            },
+            false,
+        ));
+    }
+
+    if let Some((browser_meta, origin, persist)) = parse_codex_browser_origin_approval(params) {
+        let title = format!("允许访问 {origin}？");
+        let description = browser_meta
+            .get("subtitle")
+            .and_then(non_empty_str)
+            .or_else(|| non_empty_str(&params["message"]))
+            .map(str::to_owned);
+        let risk_level = if browser_meta.get("riskLevel").and_then(Value::as_str) == Some("high") {
+            "high"
+        } else {
+            "normal"
+        };
+        let short_origin = truncate_inline(origin, 64);
+        let session_label = format!("允许访问 {short_origin}");
+        let session_title = (short_origin != origin).then(|| format!("允许访问 {origin}"));
+        let always_label = format!("始终允许 {short_origin}");
+        let always_title = (short_origin != origin).then(|| format!("始终允许 {origin}"));
+        let options = build_mcp_elicitation_options(
+            &persist,
+            session_label,
+            session_title,
+            always_label,
+            always_title,
+        );
+        return Some((
+            ApprovalViewSpec {
+                category: "mcp",
+                title,
+                description,
+                header_hint: None,
+                risk_level,
+                default_to_no: false,
+                command: None,
+                files: Vec::new(),
+                options,
+            },
+            true,
+        ));
+    }
+
+    None
+}
+
+/// 为 Claude `can_use_tool` 构造三实例统一审批视图与白名单载荷（单测无上下文默认入口）。
+#[cfg(test)]
 pub(crate) fn build_claude_tool_approval_view(request: &Value) -> ApprovalViewSpec {
+    build_claude_tool_approval_view_with_context(request, ClaudePermissionRequestContext::default())
+}
+
+/// 携带当前 Claude 会话权限上下文构造审批视图，在无限制已启用或切入待生效期间填充顶部同行 `approvalHeaderHint`。
+pub(crate) fn build_claude_tool_approval_view_with_context(
+    request: &Value,
+    ctx: ClaudePermissionRequestContext<'_>,
+) -> ApprovalViewSpec {
     let tool_name = request["tool_name"].as_str().unwrap_or("").trim();
     let input = &request["input"];
     let decision_reason = non_empty_str(&request["decision_reason"]);
@@ -958,7 +1451,7 @@ pub(crate) fn build_claude_tool_approval_view(request: &Value) -> ApprovalViewSp
     let suppress_always =
         request["suppressAlwaysAllowRule"] == true || request["suppress_always_allow_rule"] == true;
 
-    let (category, title, description, command, files) = if tool_name == "Bash" {
+    let (category, title, mut description, command, files) = if tool_name == "Bash" {
         let cmd = non_empty_str(&input["command"]).map(str::to_owned);
         let desc = decision_reason.or(raw_desc).map(str::to_owned);
         (
@@ -1106,11 +1599,24 @@ pub(crate) fn build_claude_tool_approval_view(request: &Value) -> ApprovalViewSp
         }),
     });
 
+    let first_file_path = files
+        .first()
+        .map(|f| f.path.as_str())
+        .or_else(|| non_empty_str(&request["blocked_path"]));
+    let header_hint = resolve_claude_approval_header_hint(request, ctx, first_file_path);
+    // 顶部同行 header_hint 已承载原因时，若正文 description 仅是同源 decision_reason，不再重复渲染第二行副标题（保持零增高）。
+    if header_hint.is_some()
+        && description.as_deref() == decision_reason
+        && raw_desc.filter(|d| Some(*d) != decision_reason).is_none()
+    {
+        description = None;
+    }
+
     ApprovalViewSpec {
         category,
         title,
         description,
-        header_hint: None,
+        header_hint,
         risk_level: if default_to_no { "high" } else { "normal" },
         default_to_no,
         command,
@@ -1363,11 +1869,20 @@ fn detect_agy_meta_force_ask_hint(params: &Value) -> Option<String> {
     }
 }
 
-pub(crate) fn is_agy_sensitive_protected_path(path: &str) -> bool {
+fn is_sensitive_protected_path(path: &str, include_claude: bool) -> bool {
     let normalized = path.trim().replace('\\', "/").to_ascii_lowercase();
     let trimmed = normalized.trim_end_matches('/');
     if trimmed.is_empty() {
         return false;
+    }
+    if include_claude
+        && (normalized.contains("/.claude/")
+            || normalized.starts_with(".claude/")
+            || normalized.starts_with("~/.claude/")
+            || trimmed == ".claude"
+            || trimmed.ends_with("/.claude"))
+    {
+        return true;
     }
     const SEGMENTS: &[&str] = &["/.gemini/", "/.vscode/", "/.git/", "/.agents/", "/.elves/"];
     const EXACT_OR_SUFFIX_DIRS: &[&str] = &[
@@ -1391,6 +1906,92 @@ pub(crate) fn is_agy_sensitive_protected_path(path: &str) -> bool {
         || EXACT_OR_SUFFIX_DIRS
             .iter()
             .any(|dir| trimmed == *dir || trimmed.ends_with(&format!("/{dir}")))
+}
+
+pub(crate) fn is_agy_sensitive_protected_path(path: &str) -> bool {
+    is_sensitive_protected_path(path, false)
+}
+
+pub(crate) fn is_claude_sensitive_protected_path(path: &str) -> bool {
+    is_sensitive_protected_path(path, true)
+}
+
+/// Claude 权限模式中文短名映射（对齐前端 `PERMISSION_MODES_BY_BACKEND.claude` 按钮文案）。
+pub(crate) fn claude_permission_short_label(mode: &str) -> &'static str {
+    match mode.trim() {
+        "acceptEdits" => "接受编辑",
+        "plan" => "计划",
+        "auto" => "自动",
+        "bypassPermissions" => "绕过权限",
+        _ => "手动",
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ClaudePermissionRequestContext<'a> {
+    pub requested_mode: Option<&'a str>,
+    pub native_effective_mode: Option<&'a str>,
+    pub permission_pending: bool,
+}
+
+/// 解析 Claude 审批卡顶部同行内联原因提示（`approvalHeaderHint`）。
+///
+/// 与 Antigravity P2 规范保持一致：内联于顶部身份行、不含权限模式前缀、不增加卡片高度；
+/// 覆盖“切入绕过权限待生效期间”与“绕过权限已生效但仍命中钩子/敏感路径/规则强制询问”两类场景。
+pub(crate) fn resolve_claude_approval_header_hint(
+    request: &Value,
+    ctx: ClaudePermissionRequestContext<'_>,
+    first_file_path: Option<&str>,
+) -> Option<String> {
+    let req_mode = ctx.requested_mode.map(str::trim).filter(|s| !s.is_empty());
+    let eff_mode = ctx
+        .native_effective_mode
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let is_pending_bypass = req_mode == Some("bypassPermissions")
+        && (ctx.permission_pending || eff_mode.is_some_and(|eff| eff != "bypassPermissions"));
+    if is_pending_bypass {
+        let eff_label = claude_permission_short_label(eff_mode.unwrap_or("default"));
+        return Some(format!(
+            "当前仍按“{eff_label}”执行，待原生可安全切换时自动生效"
+        ));
+    }
+
+    let is_bypass_active =
+        eff_mode == Some("bypassPermissions") || req_mode == Some("bypassPermissions");
+    if !is_bypass_active {
+        return None;
+    }
+
+    let reason_type = non_empty_str(&request["decision_reason_type"]).unwrap_or("");
+    let decision_reason = non_empty_str(&request["decision_reason"]).unwrap_or("");
+    let lower_reason = decision_reason.to_ascii_lowercase();
+
+    if reason_type.eq_ignore_ascii_case("hook")
+        || lower_reason.contains("pretooluse")
+        || lower_reason.contains("hook")
+    {
+        return Some("命中本地 PreToolUse 钩子强制询问，需单次确认".to_owned());
+    }
+    if let Some(p) = first_file_path.map(str::trim).filter(|s| !s.is_empty())
+        && is_claude_sensitive_protected_path(p)
+    {
+        return Some(format!("命中敏感路径或本地规则保护（{p}），需单次确认"));
+    }
+    let blocked_path = non_empty_str(&request["blocked_path"]);
+    if reason_type.eq_ignore_ascii_case("rule")
+        || blocked_path.is_some()
+        || lower_reason.contains("outside allowed")
+        || lower_reason.contains("ask")
+    {
+        if let Some(bp) = blocked_path {
+            return Some(format!(
+                "命中目录边界或本地 Ask 规则保护（{bp}），需单次确认"
+            ));
+        }
+        return Some("命中本地 Ask 规则或目录边界保护，需单次确认".to_owned());
+    }
+    Some("命中原生安全保护规则，需单次确认".to_owned())
 }
 
 /// 解析 Antigravity 审批卡顶部同行内联原因提示（`approvalHeaderHint`）。
@@ -1849,5 +2450,477 @@ mod tests {
         assert!(is_agy_sensitive_protected_path("~/.gemini/GEMINI.md"));
         assert!(!is_agy_sensitive_protected_path(".gitignore"));
         assert!(!is_agy_sensitive_protected_path(".github/workflows/ci.yml"));
+    }
+
+    #[test]
+    fn claude_approval_header_hint_covers_pending_and_bypass_force_ask_without_mode_prefix() {
+        let assert_no_prefix = |text: &str| {
+            assert!(
+                !text.contains("绕过权限：") && !text.contains("无限制模式："),
+                "Claude 顶栏原因不得包含权限模式前缀: {text}"
+            );
+        };
+
+        // 1) 运行中切入 bypassPermissions 待生效期间（当前原生仍为 acceptEdits）
+        let pending_req = json!({
+            "subtype": "can_use_tool",
+            "tool_name": "Bash",
+            "input": { "command": "git status" },
+            "decision_reason": "Command requires approval"
+        });
+        let pending_view = build_claude_tool_approval_view_with_context(
+            &pending_req,
+            ClaudePermissionRequestContext {
+                requested_mode: Some("bypassPermissions"),
+                native_effective_mode: Some("acceptEdits"),
+                permission_pending: true,
+            },
+        );
+        let pending_hint = pending_view.header_hint.as_deref().unwrap();
+        assert_eq!(
+            pending_hint,
+            "当前仍按“接受编辑”执行，待原生可安全切换时自动生效"
+        );
+        assert_no_prefix(pending_hint);
+        assert!(
+            pending_view.description.is_none(),
+            "顶栏已承载原因且无独立 description 时不得重复输出正文副标题"
+        );
+
+        // 2) bypassPermissions 已生效但命中 PreToolUse 钩子
+        let hook_req = json!({
+            "subtype": "can_use_tool",
+            "tool_name": "Bash",
+            "input": { "command": "rm -rf dist" },
+            "decision_reason_type": "hook",
+            "decision_reason": "PreToolUse hook returned ask"
+        });
+        let hook_view = build_claude_tool_approval_view_with_context(
+            &hook_req,
+            ClaudePermissionRequestContext {
+                requested_mode: Some("bypassPermissions"),
+                native_effective_mode: Some("bypassPermissions"),
+                permission_pending: false,
+            },
+        );
+        let hook_hint = hook_view.header_hint.as_deref().unwrap();
+        assert_eq!(hook_hint, "命中本地 PreToolUse 钩子强制询问，需单次确认");
+        assert_no_prefix(hook_hint);
+        assert!(hook_view.description.is_none());
+
+        // 3) bypassPermissions 已生效但编辑 .claude 敏感保护路径
+        let sensitive_req = json!({
+            "subtype": "can_use_tool",
+            "tool_name": "Edit",
+            "input": { "file_path": ".claude/settings.json" },
+            "decision_reason": "Protected configuration file"
+        });
+        let sensitive_view = build_claude_tool_approval_view_with_context(
+            &sensitive_req,
+            ClaudePermissionRequestContext {
+                requested_mode: Some("bypassPermissions"),
+                native_effective_mode: Some("bypassPermissions"),
+                permission_pending: false,
+            },
+        );
+        assert_eq!(
+            sensitive_view.header_hint.as_deref(),
+            Some("命中敏感路径或本地规则保护（.claude/settings.json），需单次确认")
+        );
+
+        // 4) bypassPermissions 已生效但命中目录越界 / Ask 规则（含 blocked_path）
+        let rule_req = json!({
+            "subtype": "can_use_tool",
+            "tool_name": "Read",
+            "input": { "file_path": "/etc/passwd" },
+            "blocked_path": "/etc",
+            "decision_reason_type": "rule",
+            "decision_reason": "Path is outside allowed working directories"
+        });
+        let rule_view = build_claude_tool_approval_view_with_context(
+            &rule_req,
+            ClaudePermissionRequestContext {
+                requested_mode: Some("bypassPermissions"),
+                native_effective_mode: Some("bypassPermissions"),
+                permission_pending: false,
+            },
+        );
+        assert_eq!(
+            rule_view.header_hint.as_deref(),
+            Some("命中目录边界或本地 Ask 规则保护（/etc），需单次确认")
+        );
+
+        // 5) 常规非无限制模式保持 header_hint 为 None 且保留原正文 decision_reason
+        let normal_view = build_claude_tool_approval_view_with_context(
+            &rule_req,
+            ClaudePermissionRequestContext {
+                requested_mode: Some("default"),
+                native_effective_mode: Some("default"),
+                permission_pending: false,
+            },
+        );
+        assert!(normal_view.header_hint.is_none());
+        assert_eq!(
+            normal_view.description.as_deref(),
+            Some("Path is outside allowed working directories")
+        );
+    }
+
+    #[test]
+    fn codex_permissions_view_extracts_filesystem_paths_and_network_summary() {
+        // 1) 无 reason 时自动提取 fileSystem.write/read（去重保序）与 network 域名摘要，消除空白盲批卡片。
+        let mut frame = json!({
+            "id": 21,
+            "method": "item/permissions/requestApproval",
+            "params": {
+                "threadId": "t1",
+                "permissions": {
+                    "fileSystem": {
+                        "write": ["E:\\repo\\out", "E:\\repo\\out", "E:\\repo\\cache"],
+                        "read": ["E:\\repo\\cache", "E:\\shared\\config"]
+                    },
+                    "network": {
+                        "enabled": true,
+                        "allowedDomains": ["api.github.com", "registry.npmjs.org"]
+                    }
+                }
+            }
+        });
+        enrich_codex_approval_request(&mut frame, None);
+        assert_eq!(frame["params"]["approvalCategory"], "permission");
+        let files = frame["params"]["approvalFiles"].as_array().unwrap();
+        assert_eq!(files.len(), 3);
+        assert_eq!(files[0]["path"], "E:\\repo\\out");
+        assert_eq!(files[1]["path"], "E:\\repo\\cache");
+        assert_eq!(files[2]["path"], "E:\\shared\\config");
+        let desc = frame["params"]["approvalDescription"].as_str().unwrap();
+        assert!(desc.contains("写入"), "desc={desc}");
+        assert!(desc.contains("读取"), "desc={desc}");
+        assert!(desc.contains("api.github.com"), "desc={desc}");
+        assert!(desc.contains("registry.npmjs.org"), "desc={desc}");
+        // 原有 3 项白名单选项与原生载荷完全保持兼容。
+        let opts = frame["params"]["approvalOptions"].as_array().unwrap();
+        let ids: Vec<&str> = opts.iter().filter_map(|o| o["optionId"].as_str()).collect();
+        assert_eq!(ids, vec!["grant_turn", "grant_session", "decline"]);
+        assert_eq!(
+            resolve_private_option_payload(&frame, "grant_turn").unwrap()["scope"],
+            "turn"
+        );
+        assert_eq!(
+            resolve_private_option_payload(&frame, "grant_session").unwrap()["scope"],
+            "session"
+        );
+        assert_eq!(
+            resolve_private_option_payload(&frame, "decline").unwrap()["permissions"],
+            json!({})
+        );
+
+        // 2) 原生 reason 非空时优先保留 reason，同时继续填充 approvalFiles。
+        let mut with_reason = json!({
+            "id": 22,
+            "method": "item/permissions/requestApproval",
+            "params": {
+                "threadId": "t1",
+                "reason": "构建产物需要写入外部输出目录",
+                "permissions": {
+                    "file_system": { "write": ["/tmp/build"] },
+                    "network": true
+                }
+            }
+        });
+        enrich_codex_approval_request(&mut with_reason, None);
+        assert_eq!(
+            with_reason["params"]["approvalDescription"],
+            "构建产物需要写入外部输出目录"
+        );
+        assert_eq!(
+            with_reason["params"]["approvalFiles"][0]["path"],
+            "/tmp/build"
+        );
+    }
+
+    #[test]
+    fn codex_mcp_browser_origin_approval_builds_whitelist_and_rejects_invalid_forms() {
+        // 1) browser + persist 数组 ["session", "always"] 生成完整 5 项白名单。
+        let mut browser_frame = json!({
+            "id": 31,
+            "method": "mcpServer/elicitation/request",
+            "params": {
+                "threadId": "t1",
+                "mode": "form",
+                "serverName": "browser",
+                "message": "Allow browser access to origin",
+                "requestedSchema": { "type": "object", "properties": {} },
+                "_meta": {
+                    "origin": "https://example.com",
+                    "persist": ["session", "always"]
+                }
+            }
+        });
+        enrich_codex_approval_request(&mut browser_frame, None);
+        assert_eq!(browser_frame["params"]["approvalCategory"], "mcp");
+        assert_eq!(
+            browser_frame["params"]["approvalTitle"],
+            "允许访问 https://example.com？"
+        );
+        let opts = browser_frame["params"]["approvalOptions"]
+            .as_array()
+            .unwrap();
+        let ids: Vec<&str> = opts.iter().filter_map(|o| o["optionId"].as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "accept",
+                "accept_session",
+                "accept_always",
+                "decline",
+                "cancel"
+            ]
+        );
+        assert_eq!(
+            resolve_private_option_payload(&browser_frame, "accept").unwrap(),
+            &json!({ "action": "accept", "content": {}, "_meta": Value::Null })
+        );
+        assert_eq!(
+            resolve_private_option_payload(&browser_frame, "accept_session").unwrap(),
+            &json!({ "action": "accept", "content": {}, "_meta": { "persist": "session" } })
+        );
+        assert_eq!(
+            resolve_private_option_payload(&browser_frame, "accept_always").unwrap(),
+            &json!({ "action": "accept", "content": {}, "_meta": { "persist": "always" } })
+        );
+        assert_eq!(
+            resolve_private_option_payload(&browser_frame, "decline").unwrap(),
+            &json!({ "action": "decline", "content": Value::Null, "_meta": Value::Null })
+        );
+        assert_eq!(
+            resolve_private_option_payload(&browser_frame, "cancel").unwrap(),
+            &json!({ "action": "cancel", "content": Value::Null, "_meta": Value::Null })
+        );
+
+        // 2) browser-use + 单字符串 persist: "session" 生成 4 项白名单（不含 accept_always）。
+        let mut browser_use_frame = json!({
+            "id": 32,
+            "method": "mcpServer/elicitation/request",
+            "params": {
+                "threadId": "t1",
+                "mode": "form",
+                "serverName": "browser-use",
+                "requestedSchema": { "properties": {} },
+                "_meta": {
+                    "origin": "https://docs.rs",
+                    "persist": "session"
+                }
+            }
+        });
+        enrich_codex_approval_request(&mut browser_use_frame, None);
+        let ids: Vec<&str> = browser_use_frame["params"]["approvalOptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|o| o["optionId"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["accept", "accept_session", "decline", "cancel"]);
+
+        // 3) 非空表单字段、缺少 persist/origin 或非法 persist 均不得生成一键放行白名单。
+        let invalid_cases = [
+            json!({
+                "id": 33,
+                "method": "mcpServer/elicitation/request",
+                "params": {
+                    "threadId": "t1",
+                    "mode": "form",
+                    "serverName": "browser",
+                    "requestedSchema": { "properties": { "token": { "type": "string" } } },
+                    "_meta": { "origin": "https://example.com", "persist": ["session"] }
+                }
+            }),
+            json!({
+                "id": 34,
+                "method": "mcpServer/elicitation/request",
+                "params": {
+                    "threadId": "t1",
+                    "mode": "form",
+                    "serverName": "browser",
+                    "requestedSchema": { "properties": {} },
+                    "_meta": { "origin": "https://example.com" }
+                }
+            }),
+            json!({
+                "id": 35,
+                "method": "mcpServer/elicitation/request",
+                "params": {
+                    "threadId": "t1",
+                    "mode": "form",
+                    "serverName": "browser-use",
+                    "requestedSchema": { "properties": {} },
+                    "_meta": { "origin": "   ", "persist": ["session"] }
+                }
+            }),
+            json!({
+                "id": 36,
+                "method": "mcpServer/elicitation/request",
+                "params": {
+                    "threadId": "t1",
+                    "mode": "form",
+                    "serverName": "browser",
+                    "requestedSchema": { "properties": {} },
+                    "_meta": { "origin": "https://example.com", "persist": ["forever"] }
+                }
+            }),
+            json!({
+                "id": 37,
+                "method": "mcpServer/elicitation/request",
+                "params": {
+                    "threadId": "t1",
+                    "mode": "form",
+                    "serverName": "other-mcp",
+                    "requestedSchema": { "properties": {} },
+                    "_meta": { "origin": "https://example.com", "persist": ["session"] }
+                }
+            }),
+        ];
+        for mut case in invalid_cases {
+            enrich_codex_approval_request(&mut case, None);
+            assert!(
+                case["params"].get("approvalOptions").is_none(),
+                "非法表单不得下发白名单: {case}"
+            );
+            assert!(resolve_private_option_payload(&case, "accept").is_none());
+        }
+    }
+
+    #[test]
+    fn codex_approval_header_hint_covers_pending_full_access_active_full_access_and_clear() {
+        let assert_no_mode_prefix = |hint: &str| {
+            assert!(
+                !hint.starts_with("完全访问：") && !hint.starts_with("完全访问 ·"),
+                "Codex 顶栏原因不得包含权限模式前缀: {hint}"
+            );
+        };
+
+        // 1) 场景 A：本轮按 auto 启动，运行中目标权限切为 full-access，并验证切回后无损清除且保留 approvalFiles。
+        let mut file_frame = json!({
+            "id": 41,
+            "method": "item/fileChange/requestApproval",
+            "params": {
+                "threadId": "t1",
+                "reason": "当前轮次仍按原权限执行，下一轮自动生效"
+            }
+        });
+        let cached = json!([
+            { "path": "E:\\repo\\src\\main.rs", "kind": { "type": "update" }, "diff": "+let x = 1;\n" }
+        ]);
+        enrich_codex_approval_request_with_context(
+            &mut file_frame,
+            Some(&cached),
+            CodexPermissionRequestContext {
+                active_turn_mode: Some("auto"),
+                target_mode: Some("full-access"),
+            },
+        );
+        let pending_hint = file_frame["params"]["approvalHeaderHint"].as_str().unwrap();
+        assert_eq!(pending_hint, "当前轮次仍按原权限执行，下一轮自动生效");
+        assert_no_mode_prefix(pending_hint);
+        assert!(
+            file_frame["params"].get("approvalDescription").is_none(),
+            "与顶栏提示同源重复时须清空正文副标题避免双行重复"
+        );
+        assert_eq!(
+            file_frame["params"]["approvalFiles"][0]["path"],
+            "E:\\repo\\src\\main.rs"
+        );
+
+        // 中途切回原权限 auto：清除 approvalHeaderHint 且不丢失既有 approvalFiles 与白名单载荷。
+        let changed = refresh_codex_approval_header_hint(
+            &mut file_frame,
+            CodexPermissionRequestContext {
+                active_turn_mode: Some("auto"),
+                target_mode: Some("auto"),
+            },
+        );
+        assert!(changed);
+        assert!(file_frame["params"].get("approvalHeaderHint").is_none());
+        assert_eq!(
+            file_frame["params"]["approvalFiles"][0]["path"],
+            "E:\\repo\\src\\main.rs"
+        );
+        assert!(resolve_private_option_payload(&file_frame, "accept").is_some());
+
+        // 2) 场景 B：本轮已按 full-access 启动，仍触发 MCP 工具 / browser-use / permissions 审批。
+        let full_ctx = CodexPermissionRequestContext {
+            active_turn_mode: Some("full-access"),
+            target_mode: Some("full-access"),
+        };
+
+        let mut mcp_frame = json!({
+            "id": 42,
+            "method": "mcpServer/elicitation/request",
+            "params": {
+                "threadId": "t1",
+                "mode": "form",
+                "serverName": "github",
+                "_meta": {
+                    "codex_approval_kind": "mcp_tool_call",
+                    "connector_id": "github-conn",
+                    "tool_name": "create_issue",
+                    "tool_params": {}
+                }
+            }
+        });
+        enrich_codex_approval_request_with_context(&mut mcp_frame, None, full_ctx);
+        let mcp_hint = mcp_frame["params"]["approvalHeaderHint"].as_str().unwrap();
+        assert_eq!(mcp_hint, "MCP 外部工具调用需额外确认");
+        assert_no_mode_prefix(mcp_hint);
+
+        let mut browser_frame = json!({
+            "id": 43,
+            "method": "mcpServer/elicitation/request",
+            "params": {
+                "threadId": "t1",
+                "mode": "form",
+                "serverName": "browser-use",
+                "requestedSchema": { "properties": {} },
+                "_meta": {
+                    "origin": "https://example.org",
+                    "persist": ["session"]
+                }
+            }
+        });
+        enrich_codex_approval_request_with_context(&mut browser_frame, None, full_ctx);
+        let browser_hint = browser_frame["params"]["approvalHeaderHint"]
+            .as_str()
+            .unwrap();
+        assert_eq!(browser_hint, "外部站点访问需额外确认");
+        assert_no_mode_prefix(browser_hint);
+
+        let mut perm_frame = json!({
+            "id": 44,
+            "method": "item/permissions/requestApproval",
+            "params": {
+                "threadId": "t1",
+                "permissions": { "fileSystem": { "write": ["/etc/hosts"] } }
+            }
+        });
+        enrich_codex_approval_request_with_context(&mut perm_frame, None, full_ctx);
+        let perm_hint = perm_frame["params"]["approvalHeaderHint"].as_str().unwrap();
+        assert_eq!(perm_hint, "超出当前工作区沙盒边界，需单次或会话授权");
+        assert_no_mode_prefix(perm_hint);
+
+        // 3) 常规模式（非 full-access 且未切入 full-access）不输出 approvalHeaderHint。
+        let mut normal_cmd = json!({
+            "id": 45,
+            "method": "item/commandExecution/requestApproval",
+            "params": { "threadId": "t1", "command": "cargo test" }
+        });
+        enrich_codex_approval_request_with_context(
+            &mut normal_cmd,
+            None,
+            CodexPermissionRequestContext {
+                active_turn_mode: Some("auto"),
+                target_mode: Some("auto"),
+            },
+        );
+        assert!(normal_cmd["params"].get("approvalHeaderHint").is_none());
     }
 }

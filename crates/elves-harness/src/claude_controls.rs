@@ -510,9 +510,7 @@ impl Claude {
         command_id: Option<&str>,
     ) -> anyhow::Result<Value> {
         let allow_queue = command_id.is_none();
-        if let Some(mode) = payload["permissionMode"].as_str() {
-            c.permission_mode = Some(mode.to_owned());
-        }
+        // 原生命令载荷（compact / setGoal / updateGoal）不反写覆盖会话已保存的 permission_mode。
         let (name, argument) = match action {
             // 用户要求 Claude 压缩提示词改为不支持，原生 /compact 不附加自定义提示词。
             "compact" => ("compact", ""),

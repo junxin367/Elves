@@ -725,6 +725,298 @@ mod timing_tests {
             400
         );
     }
+
+    #[test]
+    fn approval_response_honors_browser_origin_whitelist_options_and_rejects_forged() {
+        let mut req = json!({
+            "id": 43,
+            "method": "mcpServer/elicitation/request",
+            "params": {
+                "threadId": "t-browser",
+                "mode": "form",
+                "serverName": "browser-use",
+                "requestedSchema": { "properties": {} },
+                "_meta": {
+                    "origin": "https://example.com",
+                    "persist": ["session", "always"]
+                }
+            }
+        });
+        crate::approval_view::enrich_codex_approval_request(&mut req, None);
+
+        let session_resp = approval_response(
+            "answer",
+            "mcpServer/elicitation/request",
+            &json!({ "optionId": "accept_session" }),
+            &req,
+        )
+        .expect("browser-use accept_session 应还原持久化载荷");
+        assert_eq!(
+            session_resp,
+            json!({ "action": "accept", "content": {}, "_meta": { "persist": "session" } })
+        );
+
+        let always_resp = approval_response(
+            "answer",
+            "mcpServer/elicitation/request",
+            &json!({ "optionId": "accept_always" }),
+            &req,
+        )
+        .expect("browser-use accept_always 应还原持久化载荷");
+        assert_eq!(
+            always_resp,
+            json!({ "action": "accept", "content": {}, "_meta": { "persist": "always" } })
+        );
+
+        let decline_resp = approval_response(
+            "answer",
+            "mcpServer/elicitation/request",
+            &json!({ "optionId": "decline" }),
+            &req,
+        )
+        .expect("browser-use decline 应还原拒绝载荷");
+        assert_eq!(
+            decline_resp,
+            json!({ "action": "decline", "content": Value::Null, "_meta": Value::Null })
+        );
+
+        let err = approval_response(
+            "answer",
+            "mcpServer/elicitation/request",
+            &json!({ "optionId": "forged_browser_option" }),
+            &req,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<crate::ApiError>()
+                .expect("应返回 ApiError")
+                .status_code(),
+            400
+        );
+    }
+
+    async fn wait_codex_thread_idle(
+        controller: &crate::HarnessController,
+        authorization: &HarnessAuthorization,
+        thread_id: &str,
+    ) {
+        for _ in 0..100 {
+            let detail = controller
+                .call_authorized("thread", json!({"threadId": thread_id}), authorization)
+                .await
+                .unwrap();
+            if detail["thread"]["priority"]["active"] == false {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_queued_dispatch_and_steer_idle_fallback_use_latest_session_permissions() {
+        let (_directory, authorization) = crate::tests::harness_fixture().await;
+        let controller = &authorization.controller;
+        let codex = controller.engines.codex();
+
+        // 1) 主会话以 auto 创建并自然进入空闲；入队消息 M1 冻结了旧权限 auto，
+        //    随后 setPermissions 切为 full-access，dispatch_queued_inner 出队必须采用最新 full-access。
+        let created_a = controller
+            .call_authorized(
+                "create",
+                json!({"projectId":"project-a","prompt":"hello","permissionMode":"auto"}),
+                &authorization,
+            )
+            .await
+            .unwrap();
+        let thread_a = created_a["threadId"].as_str().unwrap().to_owned();
+        wait_codex_thread_idle(controller, &authorization, &thread_a).await;
+        assert_eq!(
+            controller
+                .engines
+                .permissions()
+                .get(&thread_a)
+                .await
+                .unwrap()
+                .mode,
+            "auto"
+        );
+
+        let queued_a = Queued::new(
+            json!({
+                "threadId": thread_a,
+                "prompt": "wait queued-full-access",
+                "permissionMode": "auto",
+                "clientUserMessageId": "ac-r2-04-m1"
+            }),
+            &authorization,
+        );
+        codex
+            .store
+            .lock()
+            .await
+            .commit(|data| {
+                data.queues.insert(thread_a.clone(), vec![queued_a.clone()]);
+                Ok(())
+            })
+            .unwrap();
+
+        let switched = controller
+            .call_authorized(
+                "setPermissions",
+                json!({"threadId": thread_a, "permissionMode": "full-access"}),
+                &authorization,
+            )
+            .await
+            .unwrap();
+        assert_eq!(switched["permissionMode"], "full-access");
+
+        // 直接核验队列实时解析结果经 apply_codex 产出 dangerFullAccess + never。
+        let (live_payload, saved_mode) = codex
+            .resolve_live_permission_payload(&thread_a, &queued_a.payload, &authorization, true)
+            .await
+            .unwrap();
+        assert_eq!(saved_mode.as_deref(), Some("full-access"));
+        let mut live_params = json!({"threadId": thread_a, "input": []});
+        crate::permissions::apply_codex(&live_payload, &mut live_params, "", false).unwrap();
+        assert_eq!(live_params["approvalPolicy"], "never");
+        assert_eq!(live_params["sandboxPolicy"]["type"], "dangerFullAccess");
+
+        // 真正走 dispatch_queued_inner 出队启动新轮次，验证本轮生效权限为 full-access。
+        codex
+            .dispatch_queued_inner(&thread_a, &queued_a, &authorization, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            codex
+                .projection
+                .read()
+                .await
+                .active_turn_permission_mode(&thread_a),
+            Some("full-access"),
+            "dispatch_queued_inner 出队必须实时读取最新 full-access 权限，不得沿用入队冻结的 auto"
+        );
+
+        // 2) steerQueued 发现会话刚空闲回退走 start_turn 时，同样必须采用最新 SessionPermissions，
+        //    并在该非 full-access 轮次中验证 setPermissions 实时刷新与清除挂起审批卡的 approvalHeaderHint。
+        let created_b = controller
+            .call_authorized(
+                "create",
+                json!({"projectId":"project-a","prompt":"hello","permissionMode":"full-access"}),
+                &authorization,
+            )
+            .await
+            .unwrap();
+        let thread_b = created_b["threadId"].as_str().unwrap().to_owned();
+        wait_codex_thread_idle(controller, &authorization, &thread_b).await;
+
+        let queued_b = Queued::new(
+            json!({
+                "threadId": thread_b,
+                "prompt": "wait steer-idle-read-only",
+                "permissionMode": "full-access",
+                "clientUserMessageId": "ac-r2-04-m2"
+            }),
+            &authorization,
+        );
+        let msg_b_id = queued_b.id.clone();
+        codex
+            .store
+            .lock()
+            .await
+            .commit(|data| {
+                data.queues.insert(thread_b.clone(), vec![queued_b.clone()]);
+                Ok(())
+            })
+            .unwrap();
+        controller
+            .call_authorized(
+                "setPermissions",
+                json!({"threadId": thread_b, "permissionMode": "read-only"}),
+                &authorization,
+            )
+            .await
+            .unwrap();
+
+        codex
+            .command(
+                "steerQueued",
+                json!({"threadId": thread_b, "messageId": msg_b_id}),
+                &authorization,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            codex
+                .projection
+                .read()
+                .await
+                .active_turn_permission_mode(&thread_b),
+            Some("read-only"),
+            "steerQueued 空闲回退 start_turn 必须采用最新 read-only 权限，不得沿用入队冻结的 full-access"
+        );
+
+        // 在 read-only 活跃轮次中注入挂起审批，验证 setPermissions("full-access") 实时刷新顶栏原因且切回时清除。
+        let generation = codex.projection.read().await.generation.clone();
+        codex.projection.write().await.ingest(json!({
+            "id": "req-live-refresh-1",
+            "method": "item/commandExecution/requestApproval",
+            "_generation": generation,
+            "params": { "threadId": thread_b, "command": "cargo check" }
+        }));
+        let initial_reqs = codex.projection.read().await.requests_for(&thread_b);
+        assert_eq!(initial_reqs.len(), 1);
+        assert!(
+            initial_reqs[0]["params"]
+                .get("approvalHeaderHint")
+                .is_none()
+        );
+
+        controller
+            .call_authorized(
+                "setPermissions",
+                json!({"threadId": thread_b, "permissionMode": "full-access"}),
+                &authorization,
+            )
+            .await
+            .unwrap();
+        let hinted_reqs = codex.projection.read().await.requests_for(&thread_b);
+        assert_eq!(
+            hinted_reqs[0]["params"]["approvalHeaderHint"],
+            "当前轮次仍按原权限执行，下一轮自动生效"
+        );
+
+        controller
+            .call_authorized(
+                "setPermissions",
+                json!({"threadId": thread_b, "permissionMode": "read-only"}),
+                &authorization,
+            )
+            .await
+            .unwrap();
+        let cleared_reqs = codex.projection.read().await.requests_for(&thread_b);
+        assert!(
+            cleared_reqs[0]["params"]
+                .get("approvalHeaderHint")
+                .is_none(),
+            "中途切回非 full-access 权限时必须实时清除待生效顶栏提示"
+        );
+
+        // 3) 未在 SessionPermissions 建档的会话从队列出队时，剥离入队残留旧权限字段。
+        let (stripped_payload, stripped_mode) = codex
+            .resolve_live_permission_payload(
+                "unregistered-codex-thread",
+                &json!({"permissionMode": "full-access", "permissionConfig": {"approvalPolicy": "never"}}),
+                &authorization,
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(stripped_mode.is_none());
+        assert!(stripped_payload.get("permissionMode").is_none());
+        assert!(stripped_payload.get("permissionConfig").is_none());
+
+        codex.release().await;
+    }
 }
 
 impl CodexHarness {
@@ -1422,7 +1714,9 @@ impl CodexHarness {
             queued.manual_paused = false;
             Ok(())
         })?;
-        let result = self.steer(id, input, &message.payload, authorization).await;
+        let result = self
+            .steer(id, input, &message.payload, authorization, true)
+            .await;
         self.store.lock().await.commit(|data| {
             commit_queued_dispatch_outcome(
                 data,
@@ -1824,7 +2118,7 @@ impl CodexHarness {
             }
             authorization.check().await?;
             attempted = true;
-            self.steer(id, input, &message.payload, authorization)
+            self.steer(id, input, &message.payload, authorization, false)
                 .await
                 .map(Some)
         }
@@ -1918,7 +2212,7 @@ impl CodexHarness {
             }
         }
         let mut response = self
-            .start_input_inner(id, &sanitized, Vec::new(), authorization, true)
+            .start_input_inner(id, &sanitized, Vec::new(), authorization, true, false)
             .await?;
         response["retriedTurnId"] = json!(expected_turn_id);
         Ok(response)
@@ -1934,6 +2228,18 @@ impl CodexHarness {
             .await
     }
 
+    /// AC-R2-04：排队出队与 `steerQueued` 空闲回退专用入口，强制实时重读 `SessionPermissions`，
+    /// 并在无记录时剥离入队残留旧权限字段，绝不沿用入队时冻结的旧档位。
+    pub(super) async fn start_turn_from_queue(
+        &self,
+        id: &str,
+        payload: &Value,
+        authorization: &HarnessAuthorization,
+    ) -> anyhow::Result<Value> {
+        self.start_input_inner(id, payload, inputs(payload)?, authorization, false, true)
+            .await
+    }
+
     pub(super) async fn start_input(
         &self,
         id: &str,
@@ -1941,8 +2247,49 @@ impl CodexHarness {
         input: Vec<Value>,
         authorization: &HarnessAuthorization,
     ) -> anyhow::Result<Value> {
-        self.start_input_inner(id, payload, input, authorization, false)
+        self.start_input_inner(id, payload, input, authorization, false, false)
             .await
+    }
+
+    /// AC-R2-04：为即将发起的新轮次实时解析最新主会话权限，返回 `(apply_codex_payload, latest_saved_mode)`。
+    /// - 若 `SessionPermissions` 已有该主会话记录，一律采用最新保存的模式；当最新模式为 `"configured"` 时，
+    ///   队列出队或入参未携带现算配置时实时调用 `configured_permissions()` 重读。
+    /// - 若 `SessionPermissions` 尚无记录（例如 `create` 首轮尚未在后处理落盘），仅非队列路径保留当前已校验字段，
+    ///   队列路径直接返回空对象以剥离入队冻结字段。
+    async fn resolve_live_permission_payload(
+        &self,
+        id: &str,
+        payload: &Value,
+        authorization: &HarnessAuthorization,
+        from_queue: bool,
+    ) -> anyhow::Result<(Value, Option<String>)> {
+        if let Some(selection) = authorization.controller.engines.permissions().get(id).await {
+            let mut resolved = json!({ "permissionMode": selection.mode });
+            if selection.mode == "configured" {
+                let reuse_fresh = !from_queue
+                    && payload["permissionMode"].as_str() == Some("configured")
+                    && payload["permissionConfig"].is_object();
+                let config = if reuse_fresh {
+                    payload["permissionConfig"].clone()
+                } else {
+                    self.configured_permissions().await?
+                };
+                resolved["permissionConfig"] = config;
+            }
+            return Ok((resolved, Some(selection.mode)));
+        }
+        if from_queue {
+            return Ok((json!({}), None));
+        }
+        let mut fallback = json!({});
+        if let Some(obj) = fallback.as_object_mut() {
+            for key in ["permissionMode", "permissionConfig"] {
+                if let Some(value) = payload.get(key).filter(|value| !value.is_null()) {
+                    obj.insert(key.to_owned(), value.clone());
+                }
+            }
+        }
+        Ok((fallback, None))
     }
 
     async fn start_input_inner(
@@ -1952,6 +2299,7 @@ impl CodexHarness {
         input: Vec<Value>,
         authorization: &HarnessAuthorization,
         is_retry: bool,
+        from_queue: bool,
     ) -> anyhow::Result<Value> {
         {
             let _stage = crate::send_timing::stage("codexEnsureLoadedMs");
@@ -1978,16 +2326,30 @@ impl CodexHarness {
             .unwrap_or("")
             .to_owned();
         // 会话菜单只覆盖后续新轮次；steer 不更改正在执行的轮次权限。
-        if !self
+        // 持久侧边继续沿用创建时冻结的权限快照；主会话（含队列出队与 steer 空闲回退）实时读取最新 SessionPermissions。
+        let is_persistent_side = self
             .store
             .lock()
             .await
             .data
             .persistent_sides
-            .contains_key(id)
-        {
-            super::super::permissions::apply_codex(payload, &mut params, &cwd, false)?;
-        }
+            .contains_key(id);
+        let (effective_permission_mode, latest_saved_target_mode) = if !is_persistent_side {
+            let (perm_payload, saved_mode) = self
+                .resolve_live_permission_payload(id, payload, authorization, from_queue)
+                .await?;
+            let mode = perm_payload["permissionMode"].as_str().map(str::to_owned);
+            super::super::permissions::apply_codex(&perm_payload, &mut params, &cwd, false)?;
+            (mode, saved_mode)
+        } else {
+            let mode = self
+                .store_read()
+                .0
+                .persistent_sides
+                .get(id)
+                .and_then(|side| side.permission_mode.as_str().map(str::to_owned));
+            (mode, None)
+        };
         for (source, target) in [
             ("model", "model"),
             ("reasoningEffort", "effort"),
@@ -1998,6 +2360,8 @@ impl CodexHarness {
             }
         }
         self.apply_persistent_turn(id, &mut params).await?;
+        let turn_effective_mode =
+            resolve_codex_turn_effective_mode(effective_permission_mode.as_deref(), &params);
         // Fast 按保存成功后的偏好在新轮次派发时读取，排队消息不冻结入队时的旧档位。
         if is_retry {
             self.apply_fast_to_turn_for_retry(id, &mut params).await?;
@@ -2008,7 +2372,7 @@ impl CodexHarness {
         crate::send_timing::set_model_and_effort(
             params["model"].as_str().unwrap_or(""),
             params["effort"].as_str().unwrap_or(""),
-            payload["permissionMode"].as_str(),
+            effective_permission_mode.as_deref(),
         );
         if let Some(controller) = self.controller.get().and_then(std::sync::Weak::upgrade) {
             controller
@@ -2016,11 +2380,30 @@ impl CodexHarness {
                 .send_timing_tracker()
                 .register_current(id, None);
         }
+        // AC-R2-08：发 turn/start 前预登记本轮实际生效权限模式，防止极速到达的审批帧先于 turn/start 响应入投影。
+        {
+            let mut projection = self.projection.write().await;
+            projection.set_active_turn_permission_mode(id, &turn_effective_mode);
+            if let Some(target_mode) = latest_saved_target_mode.as_deref() {
+                projection.set_target_permission_mode(id, target_mode);
+            }
+        }
         let response = {
             let _stage = crate::send_timing::stage("codexTurnStartMs");
-            self.runtime
+            match self
+                .runtime
                 .request("turn/start", params, Some(authorization))
-                .await?
+                .await
+            {
+                Ok(response) => response,
+                Err(err) => {
+                    let mut projection = self.projection.write().await;
+                    if !projection.active.contains_key(id) {
+                        projection.clear_active_turn_permission_mode(id);
+                    }
+                    return Err(err);
+                }
+            }
         };
         let turn_id = required(&response["turn"], "id")?;
         crate::send_timing::set_turn_id(turn_id);
@@ -2066,6 +2449,7 @@ impl CodexHarness {
         input: Vec<Value>,
         payload: &Value,
         authorization: &HarnessAuthorization,
+        from_queue: bool,
     ) -> anyhow::Result<Value> {
         let client_id = payload["clientUserMessageId"].clone();
         let turn_id = self.projection.read().await.active.get(id).cloned();
@@ -2084,6 +2468,8 @@ impl CodexHarness {
                 json!({"ok":true,"threadId":id,"confirmed":true,"deliveryState":"accepted","steered":true,
                 "clientUserMessageId":client_id,"turnId":response["turnId"]}),
             )
+        } else if from_queue {
+            self.start_turn_from_queue(id, payload, authorization).await
         } else {
             self.start_turn(id, payload, authorization).await
         }
@@ -2388,7 +2774,7 @@ impl CodexHarness {
         })?;
         drop(store);
         if !skip {
-            self.steer(id, inputs(&message)?, &message, authorization)
+            self.steer(id, inputs(&message)?, &message, authorization, false)
                 .await?;
             self.store.lock().await.commit(|data| {
                 data.answered_questions.get_mut(&key).unwrap()["state"] = json!("accepted");
@@ -3024,6 +3410,21 @@ pub(super) fn commit_queued_dispatch_outcome(
             data.pause_queue(id, pause_reason);
         }
     }
+}
+
+/// 结合 `turn/start` 实际沙盒/审批策略与来源模式，推导当前活跃轮次的生效权限模式，
+/// 供 AC-R2-08 审批卡顶栏内联原因准确区分 `full-access` 与非 `full-access` 轮次。
+fn resolve_codex_turn_effective_mode(mode_hint: Option<&str>, params: &Value) -> String {
+    let is_full_access_policy = params["approvalPolicy"].as_str() == Some("never")
+        && params["sandboxPolicy"]["type"].as_str() == Some("dangerFullAccess");
+    if is_full_access_policy {
+        return "full-access".to_owned();
+    }
+    mode_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("configured")
+        .to_owned()
 }
 
 fn approval_response(

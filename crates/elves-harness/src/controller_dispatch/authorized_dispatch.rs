@@ -348,6 +348,11 @@ impl HarnessController {
             .permissions()
             .save(id, instance, mode, authorization)
             .await?;
+        // AC-R2-08：同步最新目标权限至 Codex 投影，并实时刷新该会话挂起审批卡的顶栏内联原因提示。
+        self.engines
+            .codex()
+            .sync_target_permission_mode(id, mode)
+            .await;
         let result = json!({"ok":true,"threadId":id,"instanceId":instance,
             "permissionMode":mode,"permissionRevision":revision,"appliesTo":"nextTurn"});
         self.publish_event(json!({"method":"thread/settings/updated","params":result}));
@@ -360,6 +365,29 @@ impl HarnessController {
         action: &str,
         payload: &mut Value,
     ) -> anyhow::Result<()> {
+        // AC-R2-06：针对已有会话的动作统一先剥离客户端/外部载荷夹带的旧或伪造权限字段，
+        // 仅由下方服务端查询到的该会话真实 `selection` 按需注入。
+        let is_existing_thread_action =
+            !matches!(action, "create" | "warmSession" | "setPermissions")
+                && (payload["threadId"]
+                    .as_str()
+                    .is_some_and(|id| !id.trim().is_empty())
+                    || matches!(
+                        action,
+                        "send"
+                            | "retryTurn"
+                            | "setGoal"
+                            | "updateGoal"
+                            | "compact"
+                            | "editMessage"
+                            | "steerQueued"
+                            | "createSideThread"
+                            | "forkThread"
+                    ));
+        if is_existing_thread_action && let Some(obj) = payload.as_object_mut() {
+            obj.remove("permissionMode");
+            obj.remove("permissionConfig");
+        }
         if matches!(
             action,
             "send"
@@ -653,6 +681,11 @@ impl HarnessController {
                     value["permissionWarning"] = json!(
                         "本轮已使用所选权限，但会话权限保存失败，请重新选择；不要重复发送消息"
                     );
+                } else if !claude::Claude::owns_id(id) && !antigravity::Antigravity::owns_id(id) {
+                    self.engines
+                        .codex()
+                        .sync_target_permission_mode(id, &mode)
+                        .await;
                 }
             }
         }
@@ -1298,4 +1331,143 @@ fn session_store_read_error(action: &str, thread_id: &str, error: anyhow::Error)
     #[cfg(test)]
     let _ = (action, thread_id, error);
     ApiError::new(503, HARNESS_READ_GUIDANCE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn prepare_authorized_permissions_strips_forged_existing_thread_mode_and_preserves_create()
+     {
+        let (_directory, authorization) = crate::tests::harness_fixture().await;
+        let controller = &authorization.controller;
+
+        // 1) create 合法携带的 permissionMode 必须完整保留，同时剥离外部伪造的 permissionConfig。
+        let mut create_payload = json!({
+            "projectId": "project-a",
+            "prompt": "hello",
+            "permissionMode": "full-access",
+            "permissionConfig": { "approvalPolicy": "never" }
+        });
+        controller
+            .prepare_authorized_permissions_and_mode("create", &mut create_payload)
+            .await
+            .unwrap();
+        assert_eq!(create_payload["permissionMode"], "full-access");
+        assert!(create_payload.get("permissionConfig").is_none());
+
+        // 2) 未在 SessionPermissions 建档的已有会话动作，外部夹带的 permissionMode/permissionConfig 一律剥离。
+        for action in [
+            "send",
+            "retryTurn",
+            "setGoal",
+            "updateGoal",
+            "compact",
+            "editMessage",
+            "steerQueued",
+            "createSideThread",
+            "forkThread",
+        ] {
+            let mut payload = json!({
+                "threadId": "codex-unregistered-thread",
+                "permissionMode": "full-access",
+                "permissionConfig": { "approvalPolicy": "never" }
+            });
+            controller
+                .prepare_authorized_permissions_and_mode(action, &mut payload)
+                .await
+                .unwrap();
+            assert!(
+                payload.get("permissionMode").is_none(),
+                "action={action} 必须剥离外部夹带的 permissionMode"
+            );
+            assert!(
+                payload.get("permissionConfig").is_none(),
+                "action={action} 必须剥离外部夹带的 permissionConfig"
+            );
+        }
+
+        // 3) Antigravity 已有会话夹带的 permissionMode 同样被彻底剥离。
+        let mut agy_payload = json!({
+            "threadId": "antigravity:local:sess-1",
+            "permissionMode": "bypassPermissions",
+            "permissionConfig": { "approvalPolicy": "never" }
+        });
+        controller
+            .prepare_authorized_permissions_and_mode("send", &mut agy_payload)
+            .await
+            .unwrap();
+        assert!(agy_payload.get("permissionMode").is_none());
+        assert!(agy_payload.get("permissionConfig").is_none());
+
+        // 4) 服务端已保存真实会话权限时，剥离伪造值并注入服务端保存值；updateGoal/compact 不注入。
+        controller
+            .engines
+            .permissions()
+            .save("codex-saved-ro", "codex:local", "read-only", &authorization)
+            .await
+            .unwrap();
+        for action in ["send", "forkThread", "createSideThread"] {
+            let mut payload = json!({
+                "threadId": "codex-saved-ro",
+                "permissionMode": "full-access",
+                "permissionConfig": { "approvalPolicy": "never" }
+            });
+            controller
+                .prepare_authorized_permissions_and_mode(action, &mut payload)
+                .await
+                .unwrap();
+            assert_eq!(
+                payload["permissionMode"], "read-only",
+                "action={action} 应注入服务端保存的 read-only"
+            );
+            assert!(payload.get("permissionConfig").is_none());
+        }
+        for action in ["updateGoal", "compact"] {
+            let mut payload = json!({
+                "threadId": "codex-saved-ro",
+                "permissionMode": "full-access"
+            });
+            controller
+                .prepare_authorized_permissions_and_mode(action, &mut payload)
+                .await
+                .unwrap();
+            assert!(payload.get("permissionMode").is_none());
+        }
+
+        // 5) 服务端保存为 configured 时，剥离客户端伪造值并由服务端重新解析 permissionConfig。
+        controller.engines.codex().prepare().await.unwrap();
+        controller
+            .engines
+            .permissions()
+            .save(
+                "codex-saved-configured",
+                "codex:local",
+                "configured",
+                &authorization,
+            )
+            .await
+            .unwrap();
+        let mut configured_payload = json!({
+            "threadId": "codex-saved-configured",
+            "permissionMode": "full-access",
+            "permissionConfig": { "approvalPolicy": "forged-client-policy" }
+        });
+        controller
+            .prepare_authorized_permissions_and_mode("send", &mut configured_payload)
+            .await
+            .unwrap();
+        assert_eq!(configured_payload["permissionMode"], "configured");
+        assert!(
+            configured_payload["permissionConfig"].is_object(),
+            "configured 模式必须由服务端重新解析 permissionConfig"
+        );
+        assert_ne!(
+            configured_payload["permissionConfig"]["approvalPolicy"],
+            "forged-client-policy"
+        );
+
+        controller.engines.codex().release().await;
+    }
 }

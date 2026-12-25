@@ -143,6 +143,7 @@ import {
   planNewChatProjectSwitch,
   resolveRememberedNewChatChoice,
   resolveSelectionHeaderText,
+  shouldApplyExternalDraftSync,
   shouldAutoSelectCreatedThread,
   shouldReloadDraftOnSessionSwitch,
   stripPersistedDraftMeta,
@@ -233,6 +234,8 @@ import {
   resolveMainThreadSentMessageEditAllowed,
   shouldBlockClaudeGoalAddingAttachments,
   shouldBlockClaudeGoalToggleWithAttachments,
+  ELVES_INSTANCE_PERMISSION_CATALOG_UPDATED_EVENT,
+  type InstancePermissionCatalogUpdatedDetail,
   isPromptOptimizationThreadReadOnly,
   useExternalOwnershipActions,
   useWorkspaceRootAux,
@@ -2040,6 +2043,39 @@ export function resolveCurrentCreatedHandover(params: {
   return pendingCreatedThread;
 }
 
+/**
+ * 解析新建切入 handover 的初始权限模式（覆盖三端）：
+ * 优先采纳 create 回包服务端已确认的具体权限模式（排除纯继承占位 "configured"），
+ * 若回包为 "configured" 或缺失，在 Claude 默认配置继承场景优先回退新建页当前已加载的具体展示模式。
+ */
+export function resolveHandoverInitialPermissionMode(params: {
+  readonly backend: ConversationBackend;
+  readonly acceptedPermissionMode?: string | null;
+  readonly capabilities?: Readonly<Record<string, boolean | undefined>> | null;
+  readonly explicitDraftPermission?: string | null;
+  readonly resolvedRememberedPermission?: string | null;
+  readonly displayPermissionMode?: string | null;
+}): string | undefined {
+  const accepted = readNonEmptyString(params.acceptedPermissionMode);
+  if (accepted && !(params.backend === "claude" && accepted === "configured")) {
+    return accepted;
+  }
+  const resolvedPayload = resolveCreationPermissionModePayload({
+    backend: params.backend,
+    capabilities: params.capabilities,
+    explicitDraftPermission: params.explicitDraftPermission,
+    resolvedRememberedPermission: params.resolvedRememberedPermission,
+    displayPermissionMode: params.displayPermissionMode,
+  });
+  if (params.backend === "claude" && (!resolvedPayload || resolvedPayload === "configured")) {
+    const concreteDisplay = readNonEmptyString(params.displayPermissionMode);
+    if (concreteDisplay && concreteDisplay !== "configured") {
+      return concreteDisplay;
+    }
+  }
+  return resolvedPayload ?? accepted ?? undefined;
+}
+
 export function buildPendingCreatedThreadHandover(input: {
   readonly threadId: string;
   readonly authEpoch?: number;
@@ -2311,6 +2347,67 @@ export function buildMainSubmitMessageInput(params: {
     ...(params.goalBlockReason !== undefined ? { goalBlockReason: params.goalBlockReason } : {}),
     ...(params.onAccepted ? { onAccepted: params.onAccepted } : {}),
   };
+}
+
+function isMainPromptEditorActivelyFocused(editorHandle: PromptEditorHandle | null): boolean {
+  if (typeof document === "undefined") return false;
+  if (typeof document.hasFocus === "function" && !document.hasFocus()) return false;
+  const active = document.activeElement;
+  if (!active) return false;
+  const viewDom = (editorHandle?.view as { readonly dom?: Element | null } | null | undefined)?.dom ?? null;
+  if (viewDom && (active === viewDom || viewDom.contains(active))) return true;
+  const promptEl = document.querySelector("#prompt, .prompt-editor");
+  return Boolean(promptEl && (active === promptEl || promptEl.contains(active)));
+}
+
+// 用户要求（AC-R2-09）：多窗口/多标签页共享 localStorage 草稿时，若跨窗口 storage 变更恰好命中当前会话且本窗口未处于编辑脏态，
+// 自动刷新当前输入框为最新跨窗口状态（如独立窗口发送清空草稿后主窗口同步清空，不残留幽灵旧稿）。
+function useMainExternalDraftSync(params: {
+  readonly composer: ComposerController;
+  readonly authenticated: boolean;
+  readonly creating: boolean;
+  readonly selectedThreadId: string | null;
+  readonly draftRef: { current: ComposerDraftPayload };
+  readonly draftDirtyRef: { current: boolean };
+  readonly draftSaverRef: { current: ReturnType<typeof createDebouncedDraftSaver> | null };
+  readonly editorHandleRef: { current: PromptEditorHandle | null };
+  readonly inlineOpRef: { current: { readonly editId?: string | null } };
+  readonly editingQueued: boolean;
+  readonly setDraft: (next: ComposerDraftPayload) => void;
+}) {
+  const { composer, authenticated, creating, selectedThreadId, draftRef, draftDirtyRef, draftSaverRef, editorHandleRef, inlineOpRef, editingQueued, setDraft } =
+    params;
+  const stateRef = useRef({ authenticated, creating, selectedThreadId, editingQueued });
+  stateRef.current = { authenticated, creating, selectedThreadId, editingQueued };
+  useEffect(() => {
+    if (typeof composer.subscribeExternalDraftChange !== "function") return;
+    return composer.subscribeExternalDraftChange(event => {
+      const cur = stateRef.current;
+      const currentDraftKey = cur.creating || !cur.selectedThreadId ? NEW_CHAT_DRAFT_KEY : cur.selectedThreadId;
+      if (
+        !shouldApplyExternalDraftSync({
+          authenticated: cur.authenticated,
+          currentDraftKey,
+          event,
+          isDirty: draftDirtyRef.current,
+          isComposing: draftSaverRef.current?.isComposing() === true,
+          isEditorFocused: isMainPromptEditorActivelyFocused(editorHandleRef.current),
+          isInlineEditing: Boolean(inlineOpRef.current.editId),
+          isEditingQueued: cur.editingQueued,
+        })
+      ) {
+        return;
+      }
+      const nextDraft: ComposerDraftPayload = event.record
+        ? { ...EMPTY_COMPOSER_DRAFT, ...stripPersistedDraftMeta(event.record as unknown as Record<string, unknown>) }
+        : { ...EMPTY_COMPOSER_DRAFT, fileMentions: [], skills: [], inlineQuotes: [], quotes: [], attachments: [] };
+      if (areDraftContentsEqual(draftRef.current, nextDraft)) return;
+      draftSaverRef.current?.cancel({ resetComposing: false });
+      draftDirtyRef.current = false;
+      draftRef.current = nextDraft;
+      setDraft(nextDraft);
+    });
+  }, [composer, draftDirtyRef, draftRef, draftSaverRef, editorHandleRef, inlineOpRef, setDraft]);
 }
 
 /**
@@ -3565,6 +3662,27 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   const codexSessionDefaultsEnabled = authState.capabilities.codexSessionDefaults === true;
   const [defaultsCatalogVersion, setDefaultsCatalogVersion] = useState(0);
   const bumpDefaultsCatalogVersion = useCallback(() => setDefaultsCatalogVersion(v => v + 1), []);
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onPermCatalogUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent<InstancePermissionCatalogUpdatedDetail>).detail;
+      const targetId = typeof detail?.instanceId === "string" ? detail.instanceId.trim() : "";
+      if (!targetId) return;
+      if (targetId.startsWith("codex:")) {
+        bumpDefaultsCatalogVersion();
+      }
+      if (detail.resetNewChatChoice === true) {
+        lastSavedNewChatRef.current = "";
+        if (draftRef.current.permissionMode) {
+          setDraft(prev => (prev.permissionMode ? { ...prev, permissionMode: "" } : prev));
+        }
+      }
+    };
+    window.addEventListener(ELVES_INSTANCE_PERMISSION_CATALOG_UPDATED_EVENT, onPermCatalogUpdated);
+    return () => {
+      window.removeEventListener(ELVES_INSTANCE_PERMISSION_CATALOG_UPDATED_EVENT, onPermCatalogUpdated);
+    };
+  }, [bumpDefaultsCatalogVersion]);
   // 按 6072e9be6 恢复（LP-0502）：校验 sharedSettingsSnap.scope 与当前授权服务一致，杜绝授权切换单帧串读旧服务记忆。
   const rememberedNewChat = useMemo<RememberedNewChatChoice>(
     () => resolveRememberedNewChatChoice(sharedSettingsSnap, sharedSettingsScopeKey, activeInstanceId),
@@ -4018,6 +4136,20 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       cancelled = true;
     };
   }, [authScopeKey, authState.authenticated, aux.editingQueued, composer, creating, selectedThreadId]);
+
+  useMainExternalDraftSync({
+    composer,
+    authenticated: authState.authenticated,
+    creating,
+    selectedThreadId,
+    draftRef,
+    draftDirtyRef,
+    draftSaverRef,
+    editorHandleRef: composerEditorHandleRef,
+    inlineOpRef,
+    editingQueued: aux.editingQueued,
+    setDraft,
+  });
 
   // 按 6072e9be6 恢复（LP-0031）：加载侧边会话期间若用户点击或聚焦回主会话区，立即撤销延迟聚焦令牌防止迟到抢焦。
   useEffect(() => {
@@ -4633,17 +4765,16 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
                 : aux.fastMode?.visible && !aux.fastMode.loading
                   ? aux.fastMode.enabled
                   : undefined,
-            // 用户要求（P0-3 & TC-01 真机修复）：优先采纳 create 回包服务端已确认的真实权限模式（覆盖冷刷新目录未就绪极速发送场景），
-            // 再回退前端新建权限解析值，确保首个 /api/read/thread 未返回前绝不单帧闪回默认「询问确认」。
-            permissionMode:
-              readNonEmptyString(acceptedPermissionMode) ??
-              resolveCreationPermissionModePayload({
-                backend: handoverBackend,
-                capabilities: authState.capabilities as Record<string, boolean | undefined>,
-                explicitDraftPermission: aux.explicitDraftPermissionMode,
-                resolvedRememberedPermission: rememberedNewChat?.permissionMode ?? null,
-                displayPermissionMode: readNonEmptyString(payload.permissionMode) ?? aux.permissionMode,
-              }),
+            // 用户要求（P0-3 & TC-01 + Claude 对齐）：优先采纳 create 回包服务端已确认的具体权限模式（覆盖冷刷新目录未就绪极速发送场景），
+            // Claude 配置继承为 "configured" 时自动回退新建页具体展示权限，确保首个 /api/read/thread 未返回前绝不单帧闪回默认。
+            permissionMode: resolveHandoverInitialPermissionMode({
+              backend: handoverBackend,
+              acceptedPermissionMode,
+              capabilities: authState.capabilities as Record<string, boolean | undefined>,
+              explicitDraftPermission: aux.explicitDraftPermissionMode,
+              resolvedRememberedPermission: rememberedNewChat?.permissionMode ?? null,
+              displayPermissionMode: readNonEmptyString(payload.permissionMode) ?? aux.permissionMode,
+            }),
             submittedDraft: submittedDraftSnapshot,
             submittedText: payload.text,
             projects: latestSidebar.projects,
@@ -4710,35 +4841,50 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         }
       };
       flushDirtyDraftNow({ resetComposing: true });
-      const outcome = await composer.submitMessage(
-        buildMainSubmitMessageInput({
-          ownerKey: OWNER,
-          creating,
+      let outcome: SubmitMessageOutcome;
+      try {
+        outcome = await composer.submitMessage(
+          buildMainSubmitMessageInput({
+            ownerKey: OWNER,
+            creating,
+            threadId: creating ? null : selectedThreadId,
+            projectId: creating ? (selectedProjectId ?? "") : undefined,
+            backend: activeBackend,
+            instanceId: activeInstanceId,
+            instanceEnabled: !activeInstanceDisabled,
+            capabilities: authState.capabilities,
+            confirmClaudeProjectTrust: requestClaudeProjectTrust,
+            draft: submitDraft,
+            connected: activeConnected && resolveBackendConnected(activeBackend),
+            deleting: selectedThreadDeleting,
+            editingMessage: Boolean(inlineOpRef.current.editId),
+            editingQueued: aux.editingQueued,
+            fastSaving: aux.fastMode?.saving === true,
+            permissionsSaving: aux.permissionSaving,
+            hasPendingReceipt: effectiveHasPendingReceipt,
+            attachmentsLoading: attachmentsLoadingNow,
+            quotaLimited: (threadSlice?.thread as Record<string, unknown> | undefined)?.quotaLimited === true,
+            rememberedNewChat,
+            loadCodexCreationDefaults: creating && activeBackend === "codex" && codexSessionDefaultsEnabled ? loadCodexCreationDefaults : undefined,
+            isCreationContextCurrent: () => isSameComposerSendTarget(sentTarget, activeComposerTargetRef.current),
+            configuredSendMode: submitPreferredSendMode,
+            goalSupported: goalCapabilitySupported,
+            onAccepted: applyAcceptedSubmit,
+          }),
+        );
+      } catch (submitError) {
+        const msg = submitError instanceof Error && submitError.message ? submitError.message : "消息发送失败";
+        outcome = {
+          status: "failed",
+          action: submitDraft.goalMode ? "setGoal" : submitDraft.scheduledAtMs ? "createScheduledMessage" : creating ? "create" : "send",
+          disposition: "direct",
+          receiptId: "",
+          clientMessageId: "",
           threadId: creating ? null : selectedThreadId,
-          projectId: creating ? (selectedProjectId ?? "") : undefined,
-          backend: activeBackend,
-          instanceId: activeInstanceId,
-          instanceEnabled: !activeInstanceDisabled,
-          capabilities: authState.capabilities,
-          confirmClaudeProjectTrust: requestClaudeProjectTrust,
-          draft: submitDraft,
-          connected: activeConnected && resolveBackendConnected(activeBackend),
-          deleting: selectedThreadDeleting,
-          editingMessage: Boolean(inlineOpRef.current.editId),
-          editingQueued: aux.editingQueued,
-          fastSaving: aux.fastMode?.saving === true,
-          permissionsSaving: aux.permissionSaving,
-          hasPendingReceipt: effectiveHasPendingReceipt,
-          attachmentsLoading: attachmentsLoadingNow,
-          quotaLimited: (threadSlice?.thread as Record<string, unknown> | undefined)?.quotaLimited === true,
-          rememberedNewChat,
-          loadCodexCreationDefaults: creating && activeBackend === "codex" && codexSessionDefaultsEnabled ? loadCodexCreationDefaults : undefined,
-          isCreationContextCurrent: () => isSameComposerSendTarget(sentTarget, activeComposerTargetRef.current),
-          configuredSendMode: submitPreferredSendMode,
-          goalSupported: goalCapabilitySupported,
-          onAccepted: applyAcceptedSubmit,
-        }),
-      );
+          error: msg,
+          notSubmitted: true,
+        };
+      }
       const currentTarget = activeComposerTargetRef.current;
       const sameAuth = sentTarget.authEpoch === currentTarget.authEpoch && sentTarget.authScope === currentTarget.authScope;
       // 按 6072e9be6 恢复（LP-0324）：新建慢回执完成或首轮失败但已建出 threadId 时，若仍在或切回原新建页（同项目/同实例）自动切入，切去其他项目新建页时不误强切。
@@ -8560,10 +8706,12 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
                   scheduledMsgCtrl,
                   getCurrentDraft: () => draftRef.current,
                   isDraftEmpty: isComposerDraftEmpty,
-                  onApplyDraft: nextDraft => {
+                  onApplyDraft: async nextDraft => {
                     draftDirtyRef.current = true;
                     setDraft(nextDraft);
-                    if (selectedThreadId) void composer.saveDraft(selectedThreadId, nextDraft).catch(() => {});
+                    if (selectedThreadId) {
+                      await composer.saveDraft(selectedThreadId, nextDraft).catch(() => {});
+                    }
                     composerEditorHandleRef.current?.focus?.();
                   },
                 });

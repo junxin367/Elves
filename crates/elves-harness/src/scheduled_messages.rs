@@ -627,6 +627,8 @@ impl ScheduledMessages {
             payload_obj.remove("sendAtMs");
             payload_obj.remove("scheduledAtMs");
         }
+        // 定时消息落盘不保留创建瞬间的 permissionMode，确保到期按会话最新权限执行。
+        strip_permission_mode_from_payload(&mut message_payload);
         let client_id = message_payload["clientUserMessageId"]
             .as_str()
             .filter(|value| !value.is_empty())
@@ -1008,13 +1010,23 @@ fn build_compact_dispatch_payload(payload: &Value) -> Value {
         "threadId": payload["threadId"],
     });
     if let Some(obj) = compact_payload.as_object_mut() {
-        for key in ["model", "reasoningEffort", "permissionMode", "instanceId"] {
+        // 定时压缩仅携带会话与模型/思考深度，不透传历史保存时的 permissionMode 以免覆盖此后已切换的会话权限。
+        for key in ["model", "reasoningEffort", "instanceId"] {
             if let Some(val) = payload.get(key).filter(|v| !v.is_null()) {
                 obj.insert((*key).to_owned(), val.clone());
             }
         }
     }
     compact_payload
+}
+
+fn strip_permission_mode_from_payload(payload: &mut Value) {
+    if let Some(obj) = payload.as_object_mut() {
+        obj.remove("permissionMode");
+        if let Some(draft_obj) = obj.get_mut("composerDraft").and_then(Value::as_object_mut) {
+            draft_obj.remove("permissionMode");
+        }
+    }
 }
 
 fn strip_compact_flag_for_send(payload: &Value) -> Value {
@@ -1025,6 +1037,8 @@ fn strip_compact_flag_for_send(payload: &Value) -> Value {
             draft_obj.remove("compact");
         }
     }
+    // 历史落盘的定时普通消息到期派发时同步剥离 permissionMode，避免旧权限覆盖后续已切换的会话权限。
+    strip_permission_mode_from_payload(&mut next);
     next
 }
 
@@ -2311,5 +2325,154 @@ mod tests {
         assert!(actions[2].1["composerDraft"].get("compact").is_none());
         let snap_after = store.snapshot(thread_id).await.unwrap();
         assert!(snap_after["messages"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn scheduled_message_create_and_send_strip_stale_permission_mode() {
+        // 1) strip_compact_flag_for_send 剥离顶层与 composerDraft 中的 compact 及 permissionMode，保留其他字段。
+        let stripped = strip_compact_flag_for_send(&json!({
+            "threadId": "t1",
+            "prompt": "按最新权限执行",
+            "compact": true,
+            "permissionMode": "default",
+            "model": "gpt-fixture",
+            "composerDraft": {
+                "text": "按最新权限执行",
+                "compact": true,
+                "permissionMode": "default",
+                "skills": []
+            }
+        }));
+        assert!(stripped.get("compact").is_none());
+        assert!(stripped.get("permissionMode").is_none());
+        assert!(stripped["composerDraft"].get("compact").is_none());
+        assert!(stripped["composerDraft"].get("permissionMode").is_none());
+        assert_eq!(stripped["prompt"], "按最新权限执行");
+        assert_eq!(stripped["model"], "gpt-fixture");
+        assert_eq!(stripped["composerDraft"]["text"], "按最新权限执行");
+
+        // 2) 创建落盘与历史遗留定时消息到期派发均不得携带旧 permissionMode。
+        let directory = tempfile::tempdir().unwrap();
+        let bridge = Arc::new(SendBridge {
+            calls: Default::default(),
+            send_fails: Default::default(),
+        });
+        crate::tests::install_test_access_key(directory.path());
+        let controller =
+            HarnessController::with_test_backend(bridge.clone(), directory.path().to_path_buf())
+                .unwrap();
+        controller.publish_access_policy(&crate::RemoteAccessSettings {
+            enabled: true,
+            ..Default::default()
+        });
+        controller.tunnel.set_running(true);
+        let device = {
+            let mut auth = controller.auth.lock_state().await;
+            let device = crate::Device {
+                id: "scheduled-perm-device".into(),
+                name: "定时权限清理测试".into(),
+                token_hash: elves_core::sha256_hex("scheduled-perm-cookie"),
+                client_id_hash: String::new(),
+                created_at_ms: elves_core::now_ms(),
+                expires_at_ms: elves_core::now_ms() + 3_600_000,
+                last_seen_at_ms: elves_core::now_ms(),
+                key_id: auth.access_key.as_ref().unwrap().id.clone(),
+                public_origin: None,
+            };
+            auth.devices.push(device.clone());
+            device
+        };
+        let thread_id = "01234567-89ab-4cde-8123-456789abcdef";
+        let store = controller.engines.scheduled_messages().clone();
+        let send_at = elves_core::now_ms() + 60_000;
+
+        // 2a) 新创建定时消息落盘即剥离 permissionMode。
+        let created = controller
+            .execute(
+                device.clone(),
+                "create-strip-perm".into(),
+                "createScheduledMessage".into(),
+                json!({
+                    "threadId": thread_id,
+                    "prompt": "新建定时消息",
+                    "model": "gpt-fixture",
+                    "permissionMode": "default",
+                    "composerDraft": { "text": "新建定时消息", "skills": [], "permissionMode": "default" },
+                    "clientUserMessageId": "strip-perm-new",
+                    "sendAtMs": send_at,
+                    "scheduledAtMs": send_at
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created["state"], "completed", "{created}");
+        {
+            let state = store.state.lock().await;
+            let saved = state
+                .stored
+                .messages
+                .iter()
+                .find(|m| m.thread_id == thread_id)
+                .expect("新建定时消息应落盘");
+            assert!(saved.payload.get("permissionMode").is_none());
+            assert!(
+                saved.payload["composerDraft"]
+                    .get("permissionMode")
+                    .is_none()
+            );
+        }
+
+        // 2b) 模拟历史旧版已落盘（仍残留 permissionMode）的定时消息到期派发，send 载荷同样必须剥离。
+        let legacy_send_at = elves_core::now_ms() + 65_000;
+        {
+            let mut state = store.state.lock().await;
+            let now = elves_core::now_ms();
+            state.stored.messages.push(ScheduledMessage {
+                id: "legacy-perm-msg".into(),
+                thread_id: thread_id.into(),
+                payload: json!({
+                    "threadId": thread_id,
+                    "prompt": "历史落盘定时消息",
+                    "model": "gpt-fixture",
+                    "permissionMode": "default",
+                    "composerDraft": { "text": "历史落盘定时消息", "skills": [], "permissionMode": "default" },
+                    "clientUserMessageId": "legacy-perm-client"
+                }),
+                send_at_ms: legacy_send_at,
+                device_id: device.id.clone(),
+                key_id: device.key_id.clone(),
+                status: "scheduled".into(),
+                last_error: None,
+                created_at_ms: now,
+                updated_at_ms: now,
+                dispatch_started: false,
+                dispatch_id: None,
+                compact_dispatched: false,
+            });
+        }
+        let due = store.claim_due(legacy_send_at + 1).await;
+        assert_eq!(due.len(), 2);
+        for msg in due {
+            store.dispatch(&controller, msg).await;
+        }
+        let sends: Vec<Value> = bridge
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(action, _)| action == "send")
+            .map(|(_, payload)| payload.clone())
+            .collect();
+        assert_eq!(sends.len(), 2);
+        for sent in sends {
+            assert!(
+                sent.get("permissionMode").is_none(),
+                "派发载荷不得残留顶层 permissionMode：{sent}"
+            );
+            assert!(
+                sent["composerDraft"].get("permissionMode").is_none(),
+                "派发载荷不得残留 composerDraft.permissionMode：{sent}"
+            );
+        }
     }
 }

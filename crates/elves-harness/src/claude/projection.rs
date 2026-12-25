@@ -1739,11 +1739,145 @@ pub(super) async fn cli_permission_args(
     Ok(args)
 }
 
-pub(super) async fn apply_permissions(
+/// 规范化 Claude 原生权限模式名：网页里的 `manual` 对应 CLI 原生 `default`。
+pub(super) fn normalize_native_permission_mode(mode: &str) -> String {
+    let trimmed = mode.trim();
+    if trimmed == "manual" {
+        "default".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// 根据会话自身选择、原生历史权限以及实例默认配置，解析 CLI 启动 / 终端打开时应传入的权限参数。
+///
+/// - 会话显式权限选择（非 `configured`）直接优先；
+/// - 未显式选择（`None`）或尚未接管的外部发现会话（`discovered`）若已有原生历史生效权限，
+///   优先尊重原会话历史，避免被实例全局默认配置覆盖或提权；
+/// - 其余 `None` / `configured` 会话读取实例默认配置：若为显式非默认模式（特别是 `bypassPermissions`），
+///   将其作为启动参数传入，使冷启一步到位补齐 `--permission-mode` 与 `--allow-dangerously-skip-permissions`，
+///   同时保持 `c.permission_mode` 原值继续跟随配置。
+pub(super) fn resolve_launch_permission_mode_with_configured(
+    c: &Conversation,
+    configured_mode: Option<&str>,
+) -> Option<String> {
+    let explicit = c
+        .permission_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|mode| !mode.is_empty());
+    if let Some(mode) = explicit
+        && mode != "configured"
+    {
+        return Some(mode.to_owned());
+    }
+    let native_effective = c.native_control["settings"]["permissionMode"]
+        .as_str()
+        .map(str::trim)
+        .filter(|mode| !mode.is_empty() && *mode != "configured");
+    if (explicit.is_none() || c.discovered)
+        && let Some(history_mode) = native_effective
+    {
+        return Some(history_mode.to_owned());
+    }
+    let configured = configured_mode.map(str::trim)?;
+    if configured.is_empty() || matches!(configured, "configured" | "default" | "manual") {
+        return None;
+    }
+    Some(configured.to_owned())
+}
+
+/// 在队列排队或非共享活跃早退分支保存新权限选择时，同步更新 `native_control.settings.changes.permissionMode`：
+/// 保留原有 `settings.permissionMode` 不被覆盖；切回与当前原生生效模式一致时清除 `pending` 置 `applied`。
+/// 返回 `(permission_pending, updated_settings)`。
+pub(super) fn record_deferred_permission_change(
+    native_control: &mut Value,
+    requested_native_mode: &str,
+    reason: &str,
+) -> (bool, Value) {
+    if !native_control.is_object() {
+        *native_control = json!({});
+    }
+    if !native_control["settings"].is_object() {
+        native_control["settings"] = json!({});
+    }
+    if !native_control["settings"]["changes"].is_object() {
+        native_control["settings"]["changes"] = json!({});
+    }
+    let current_native_mode = native_control["settings"]["permissionMode"]
+        .as_str()
+        .map(normalize_native_permission_mode)
+        .filter(|mode| !mode.is_empty() && mode != "configured");
+    let same_as_native = current_native_mode.as_deref() == Some(requested_native_mode);
+    let pending = !same_as_native;
+    native_control["settings"]["changes"]["permissionMode"] = if same_as_native {
+        json!({
+            "requested": requested_native_mode,
+            "actual": requested_native_mode,
+            "state": "applied",
+        })
+    } else {
+        json!({
+            "requested": requested_native_mode,
+            "state": "pending",
+            "reason": reason,
+        })
+    };
+    (pending, native_control["settings"].clone())
+}
+
+/// 运行中快照覆盖 `c.native_control` 时，保留尚未下发给 peer 的队列延后权限变更（`reason == "queued"`），
+/// 防止普通流式快照把待生效提示冲掉；若新快照已带原生变更记录或已对齐到目标模式则自然放行转正。
+pub(super) fn preserve_queued_permission_change_across_snapshot(
+    prev_native_control: &Value,
+    next_native_control: &mut Value,
+    session_permission_mode: Option<&str>,
+) {
+    let prev_change = &prev_native_control["settings"]["changes"]["permissionMode"];
+    if prev_change["state"].as_str() != Some("pending")
+        || prev_change["reason"].as_str() != Some("queued")
+    {
+        return;
+    }
+    if next_native_control["settings"]["changes"]["permissionMode"].is_object() {
+        return;
+    }
+    let next_effective = next_native_control["settings"]["permissionMode"]
+        .as_str()
+        .map(normalize_native_permission_mode)
+        .filter(|mode| !mode.is_empty() && mode != "configured");
+    let prev_requested = prev_change["requested"]
+        .as_str()
+        .map(normalize_native_permission_mode)
+        .filter(|mode| !mode.is_empty());
+    if next_effective.is_some() && next_effective == prev_requested {
+        return;
+    }
+    if let Some(selected) = session_permission_mode
+        .map(str::trim)
+        .filter(|mode| !mode.is_empty() && *mode != "configured")
+        && next_effective.as_deref() == Some(normalize_native_permission_mode(selected).as_str())
+    {
+        return;
+    }
+    if !next_native_control.is_object() {
+        *next_native_control = json!({});
+    }
+    if !next_native_control["settings"].is_object() {
+        next_native_control["settings"] = json!({});
+    }
+    if !next_native_control["settings"]["changes"].is_object() {
+        next_native_control["settings"]["changes"] = json!({});
+    }
+    next_native_control["settings"]["changes"]["permissionMode"] = prev_change.clone();
+}
+
+pub(super) async fn apply_permissions_with_state_dir(
     process: &Process,
     c: &mut Conversation,
     payload: &Value,
-    auth: &HarnessAuthorization,
+    state_dir: &Path,
+    auth: Option<&HarnessAuthorization>,
 ) -> anyhow::Result<()> {
     let Some(mode) = payload.get("permissionMode") else {
         return Ok(());
@@ -1754,11 +1888,9 @@ pub(super) async fn apply_permissions(
     } else {
         let configured;
         let requested = if mode == "configured" {
-            configured = crate::permissions::configured_claude_mode(
-                &auth.controller.state_dir,
-                &c.config.instance_id(),
-            )
-            .await?;
+            configured =
+                crate::permissions::configured_claude_mode(state_dir, &c.config.instance_id())
+                    .await?;
             configured.as_str()
         } else {
             mode
@@ -1768,12 +1900,22 @@ pub(super) async fn apply_permissions(
     let result = process
         .control(
             json!({"subtype":"set_permission_mode","mode":native_mode}),
-            Some(auth),
+            auth,
         )
         .await?;
     merge_native_permission_settings(&mut c.native_control, &result["nativeSettings"]);
     // 用户选择与当前投递所用权限分开：旧队列消息应用自己的权限时，不能覆盖用户后来保存的会话选择。
     Ok(())
+}
+
+pub(super) async fn apply_permissions(
+    process: &Process,
+    c: &mut Conversation,
+    payload: &Value,
+    auth: &HarnessAuthorization,
+) -> anyhow::Result<()> {
+    apply_permissions_with_state_dir(process, c, payload, &auth.controller.state_dir, Some(auth))
+        .await
 }
 
 pub(super) fn merge_native_permission_settings(
@@ -1800,6 +1942,25 @@ pub(super) fn merge_native_permission_settings(
         }
         native_control["settings"]["changes"]["permissionMode"] =
             source_settings["changes"]["permissionMode"].clone();
+    } else if let Some(actual) = actual
+        && native_control["settings"]["changes"]["permissionMode"]["state"].as_str()
+            == Some("pending")
+    {
+        let normalized_actual = normalize_native_permission_mode(actual);
+        let matches_requested =
+            native_control["settings"]["changes"]["permissionMode"]["requested"]
+                .as_str()
+                .map(normalize_native_permission_mode)
+                .is_some_and(|req| req == normalized_actual);
+        if matches_requested {
+            native_control["settings"]["changes"]["permissionMode"]["state"] = json!("applied");
+            native_control["settings"]["changes"]["permissionMode"]["actual"] = json!(actual);
+            if let Some(change) =
+                native_control["settings"]["changes"]["permissionMode"].as_object_mut()
+            {
+                change.remove("reason");
+            }
+        }
     }
 }
 
@@ -1979,7 +2140,89 @@ pub(super) async fn input_content_async(payload: &Value) -> anyhow::Result<Vec<V
         .map_err(|_| error(503, "适配 Claude 图片任务已中断"))?
 }
 
+pub(super) fn claude_permission_context_from_conversation(
+    c: &Conversation,
+) -> crate::approval_view::ClaudePermissionRequestContext<'_> {
+    let settings = &c.native_control["settings"];
+    let native_effective = settings["permissionMode"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "configured");
+    let change = &settings["changes"]["permissionMode"];
+    let change_requested = change["requested"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "configured");
+    let permission_pending = change["state"].as_str() == Some("pending");
+    let requested_mode = match c.permission_mode.as_deref().map(str::trim) {
+        Some(m) if !m.is_empty() && m != "configured" => Some(m),
+        _ => change_requested.or(native_effective),
+    };
+    crate::approval_view::ClaudePermissionRequestContext {
+        requested_mode,
+        native_effective_mode: native_effective,
+        permission_pending,
+    }
+}
+
+/// 解析 Claude 会话创建完成时的实际生效权限模式，供 `create_in` 回包直返前端切入交接快照。
+pub(super) fn resolved_conversation_permission_mode(
+    c: &Conversation,
+    initialization: Option<&Value>,
+) -> Option<String> {
+    if let Some(explicit) = c
+        .permission_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && *m != "configured")
+    {
+        return Some(explicit.to_owned());
+    }
+    if let Some(native_eff) = c.native_control["settings"]["permissionMode"]
+        .as_str()
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && *m != "configured")
+    {
+        return Some(native_eff.to_owned());
+    }
+    if let Some(init) = initialization {
+        for candidate in [
+            init["permissionMode"].as_str(),
+            init["settings"]["permissionMode"].as_str(),
+            init["defaultPermissionMode"].as_str(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let clean = candidate.trim();
+            if !clean.is_empty() && clean != "configured" {
+                return Some(clean.to_owned());
+            }
+        }
+    }
+    c.permission_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_owned)
+}
+
+#[cfg(test)]
 pub(super) fn permission_request(thread: &str, id: &str, request: &Value) -> anyhow::Result<Value> {
+    permission_request_with_context(
+        thread,
+        id,
+        request,
+        crate::approval_view::ClaudePermissionRequestContext::default(),
+    )
+}
+
+pub(super) fn permission_request_with_context(
+    thread: &str,
+    id: &str,
+    request: &Value,
+    ctx: crate::approval_view::ClaudePermissionRequestContext<'_>,
+) -> anyhow::Result<Value> {
     if request["subtype"] == "native_dialog" {
         let dialog = &request["dialog"];
         // plan：计划模式审批框，批准项编号与修改意见由连接端 answer_plan 按原生交互发送。
@@ -2028,7 +2271,7 @@ pub(super) fn permission_request(thread: &str, id: &str, request: &Value) -> any
     }
     // OPT-020：按工具类型（终端/文件/网络/MCP）构建统一审批视图与后端 optionId 白名单，
     // 绝不把非 Bash 工具的原始 input JSON 参数塞进命令框。
-    let view = crate::approval_view::build_claude_tool_approval_view(request);
+    let view = crate::approval_view::build_claude_tool_approval_view_with_context(request, ctx);
     let method = if view.category == "file" {
         "item/fileChange/requestApproval"
     } else {

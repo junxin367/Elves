@@ -427,9 +427,22 @@ export function createDebouncedDraftSaver(options: DebouncedDraftSaverOptions): 
   };
 }
 
+export interface ExternalDraftStorageSyncResult {
+  readonly affected: boolean;
+  readonly clearedAll?: boolean;
+  readonly scope?: string;
+  readonly key?: string;
+  readonly record?: PersistedDraftRecord | null;
+}
+
 export interface DraftPersistenceAdapter {
   readonly resolveDraftKey: (threadId: string | null | undefined) => string;
   readonly peekDraftSync?: (scope: string, threadId: string | null | undefined) => { readonly hit: boolean; readonly record: PersistedDraftRecord | null };
+  readonly invalidateFromExternalStorage?: (
+    changedKey: string | null,
+    newValue?: string | null,
+    currentScope?: string | null,
+  ) => ExternalDraftStorageSyncResult;
   readonly captureDraftBaseline?: (scope: string, threadId: string | null | undefined) => DraftPersistenceBaseline;
   readonly isDraftBaselineUntouched?: (scope: string, threadId: string | null | undefined, baseline: DraftPersistenceBaseline | null | undefined) => boolean;
   readonly matchesUntouchedDraftBaseline?: (

@@ -88,6 +88,10 @@ pub(super) struct Projection {
     /// OPT-020：按 `(threadId, itemId)` 暂存前序 `item/started (type: "fileChange")` 的 `changes` 列表，
     /// 供后续只带 `itemId` 的 `item/fileChange/requestApproval` 关联补全 `approvalFiles`。
     pending_file_changes: HashMap<(String, String), Value>,
+    /// AC-R2-08：记录各 Codex 会话当前活跃轮次启动时实际生效的权限模式，供本轮审批卡顶栏原因联动。
+    active_turn_permission_modes: HashMap<String, String>,
+    /// AC-R2-08：记录各 Codex 会话当前已保存的目标权限模式（下轮生效），与 `SessionPermissions` 同步。
+    target_permission_modes: HashMap<String, String>,
 }
 
 impl Default for Projection {
@@ -130,6 +134,8 @@ impl Default for Projection {
             event_notify: Arc::new(tokio::sync::Notify::new()),
             native_project_roots: Vec::new(),
             pending_file_changes: HashMap::new(),
+            active_turn_permission_modes: HashMap::new(),
+            target_permission_modes: HashMap::new(),
         }
     }
 }
@@ -271,6 +277,8 @@ impl Projection {
         self.goal_records.remove(id);
         self.pending_goal_completions.remove(id);
         self.pending_goal_turn_lookups.remove(id);
+        self.active_turn_permission_modes.remove(id);
+        self.target_permission_modes.remove(id);
         self.plans.retain(|(thread, _), _| thread != id);
         self.retired_plan_turns.retain(|(thread, _)| thread != id);
         self.notifications.retain(|entry| entry["threadId"] != id);
@@ -319,6 +327,7 @@ impl Projection {
 
     fn clear_side_runtime(&mut self, id: &str) {
         self.active.remove(id);
+        self.active_turn_permission_modes.remove(id);
         self.threads.remove(id);
         self.forget_compactions(id);
         let requests: Vec<_> = self
@@ -390,6 +399,92 @@ impl Projection {
 
     pub(super) fn is_manual_unread(&self, id: &str) -> bool {
         self.manual_unread.contains(id)
+    }
+
+    pub(super) fn set_active_turn_permission_mode(&mut self, thread_id: &str, mode: &str) {
+        let trimmed = mode.trim();
+        if trimmed.is_empty() {
+            self.active_turn_permission_modes.remove(thread_id);
+        } else {
+            self.active_turn_permission_modes
+                .insert(thread_id.to_owned(), trimmed.to_owned());
+        }
+    }
+
+    pub(super) fn clear_active_turn_permission_mode(&mut self, thread_id: &str) {
+        self.active_turn_permission_modes.remove(thread_id);
+    }
+
+    #[cfg(test)]
+    pub(super) fn active_turn_permission_mode(&self, thread_id: &str) -> Option<&str> {
+        self.active_turn_permission_modes
+            .get(thread_id)
+            .map(String::as_str)
+    }
+
+    pub(super) fn set_target_permission_mode(&mut self, thread_id: &str, mode: &str) {
+        let trimmed = mode.trim();
+        if trimmed.is_empty() {
+            self.target_permission_modes.remove(thread_id);
+        } else {
+            self.target_permission_modes
+                .insert(thread_id.to_owned(), trimmed.to_owned());
+        }
+    }
+
+    fn approval_permission_context<'a>(
+        &'a self,
+        thread_id: &str,
+    ) -> crate::approval_view::CodexPermissionRequestContext<'a> {
+        let active_turn_mode = self
+            .active_turn_permission_modes
+            .get(thread_id)
+            .map(String::as_str)
+            .or_else(|| {
+                self.sides
+                    .threads
+                    .get(thread_id)
+                    .and_then(|side| side.metadata["permissionMode"].as_str())
+            });
+        let target_mode = self
+            .target_permission_modes
+            .get(thread_id)
+            .map(String::as_str);
+        crate::approval_view::CodexPermissionRequestContext {
+            active_turn_mode,
+            target_mode,
+        }
+    }
+
+    /// AC-R2-08：目标权限更新后重算该会话所有挂起审批卡的 `approvalHeaderHint`，有变化时立即重推 `remote/requestsChanged`。
+    pub(super) fn refresh_pending_approval_hints(&mut self, thread_id: &str) -> bool {
+        let active_owned = self
+            .approval_permission_context(thread_id)
+            .active_turn_mode
+            .map(str::to_owned);
+        let target_owned = self.target_permission_modes.get(thread_id).cloned();
+        let ctx = crate::approval_view::CodexPermissionRequestContext {
+            active_turn_mode: active_owned.as_deref(),
+            target_mode: target_owned.as_deref(),
+        };
+        let mut changed = false;
+        for request in self.requests.values_mut() {
+            if request["params"]["threadId"].as_str() == Some(thread_id) {
+                changed |= crate::approval_view::refresh_codex_approval_header_hint(request, ctx);
+            }
+        }
+        if changed {
+            self.push(json!({
+                "method": "remote/requestsChanged",
+                "params": {
+                    "threadId": thread_id,
+                    "requests": self.requests_for(thread_id),
+                    "requestsEpoch": self.epoch,
+                    "requestsRevision": self.sequence + 1
+                }
+            }));
+        }
+        changed
     }
 
     /// 结合内存投影与最新原生快照判断主会话是否处于执行中或待审批/回复态。
@@ -551,6 +646,7 @@ impl Projection {
         }
         if idle {
             changed |= self.active.remove(id).is_some();
+            self.active_turn_permission_modes.remove(id);
         }
         if let Some(turn) = latest {
             let turn_id = turn["id"].as_str().unwrap_or("");
@@ -1186,6 +1282,7 @@ impl Projection {
             "thread/status/changed" => {
                 if frame["params"]["status"]["type"] == "idle" {
                     self.active.remove(&id);
+                    self.active_turn_permission_modes.remove(&id);
                 }
                 if self
                     .threads
@@ -1565,7 +1662,12 @@ impl Projection {
                 self.pending_file_changes
                     .get(&(id.to_owned(), item_id.to_owned()))
             });
-            crate::approval_view::enrich_codex_approval_request(&mut stored_frame, cached_changes);
+            let perm_ctx = self.approval_permission_context(id);
+            crate::approval_view::enrich_codex_approval_request_with_context(
+                &mut stored_frame,
+                cached_changes,
+                perm_ctx,
+            );
             self.requests.insert(key.clone(), stored_frame);
             self.notify(
                 id,
@@ -1702,6 +1804,7 @@ impl Projection {
             if matches_active {
                 // 终态错误可能独立于 turn/completed 到达；释放当前活跃轮次，避免重试被永久 409 锁死。
                 self.active.remove(id);
+                self.active_turn_permission_modes.remove(id);
                 self.threads
                     .entry(id.to_owned())
                     .or_insert_with(|| json!({}))["status"] = json!({"type":"idle"});
@@ -1872,6 +1975,7 @@ impl Projection {
             // 用户要求完成事件的服务端投影原子地结束运行态，再通知优先事项刷新；
             // 这样同一份侧栏快照不会在 active 和 unread 之间产生短暂叠加。
             self.active.remove(id);
+            self.active_turn_permission_modes.remove(id);
         }
         if let Some(turn_id) = frame["params"]["turn"]["id"].as_str() {
             let key = format!("{id}:{turn_id}");
@@ -2014,6 +2118,7 @@ impl Projection {
     fn ingest_disconnected(&mut self) {
         self.pending_compaction_models.clear();
         self.active.clear();
+        self.active_turn_permission_modes.clear();
         self.last_turn_ids.clear();
         self.goal_revisions.clear();
         self.goal_records.clear();

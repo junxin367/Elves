@@ -481,6 +481,7 @@ async fn scripted_process(
 #[tokio::test]
 async fn open_in_claude_uses_current_mode_and_target_cli_capabilities() {
     let (_directory, service, mut c) = fixture();
+    *service.test_configured_claude_mode.lock().unwrap() = Some("default".into());
     c.config.executable = format!("/tmp/{}/claude", c.native_id);
     crate::permissions::cache_test_claude_modes(
         &c.config,
@@ -539,6 +540,7 @@ async fn open_in_claude_uses_current_mode_and_target_cli_capabilities() {
 async fn open_in_wsl_session_resumes_exact_history_and_reports_who_holds_it() {
     use super::super::open_in::Occupancy;
     let (_directory, service, mut c, _calls) = shared_discovery_fixture(None).await;
+    *service.test_configured_claude_mode.lock().unwrap() = Some("default".into());
 
     // 没有任何进程持有：直接可打开；Claude 会话不再有可 attach 的后台任务，一律按原生会话 ID resume。
     let (session, occupancy) = service.open_in_session(&c.id, true).await.unwrap().unwrap();
@@ -6205,4 +6207,680 @@ async fn apply_shared_snapshot_broadcasts_related_threads_changed_only_on_subage
         "子代理完成通知须再次广播 relatedThreadsChanged"
     );
     assert_eq!(finished[0]["params"]["threadId"], c.id);
+}
+
+#[tokio::test]
+async fn claude_permission_resolution_and_pending_approval_hint_refresh() {
+    let (_directory, _auth_dir, service, mut c, _auth, mut events) = subscribed_fixture().await;
+    c.shared = true;
+    c.turns.clear();
+    insert_conversation(&service, &c).await;
+    let id = c.id.clone();
+
+    // 1) 新建会话传 configured 时，resolved_conversation_permission_mode 优先解析 CLI 真实生效模式（如 bypassPermissions）
+    c.permission_mode = Some("configured".into());
+    c.native_control = json!({ "settings": { "permissionMode": "bypassPermissions" } });
+    assert_eq!(
+        resolved_conversation_permission_mode(&c, None).as_deref(),
+        Some("bypassPermissions")
+    );
+    c.native_control = Value::Null;
+    let init = json!({ "permissionMode": "acceptEdits" });
+    assert_eq!(
+        resolved_conversation_permission_mode(&c, Some(&init)).as_deref(),
+        Some("acceptEdits")
+    );
+    c.permission_mode = Some("bypassPermissions".into());
+    assert_eq!(
+        resolved_conversation_permission_mode(&c, Some(&init)).as_deref(),
+        Some("bypassPermissions"),
+        "用户显式选择的权限模式优先于 initialization 默认值"
+    );
+
+    // 2) 挂起 can_use_tool 审批期间，会话切入 bypassPermissions 待生效及撤回时实时重算并广播 approvalHeaderHint
+    c.permission_mode = Some("default".into());
+    c.native_control = json!({ "settings": { "permissionMode": "default" } });
+    service
+        .change(|saved| {
+            saved.conversations.insert(id.clone(), c.clone());
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let raw_bash = json!({
+        "subtype": "can_use_tool",
+        "tool_name": "Bash",
+        "input": { "command": "echo hi" },
+        "decision_reason": "Command needs approval"
+    });
+    let initial_req = permission_request_with_context(
+        &id,
+        "req-claude-1",
+        &raw_bash,
+        claude_permission_context_from_conversation(&c),
+    )
+    .unwrap();
+    assert!(initial_req["params"].get("approvalHeaderHint").is_none());
+    service
+        .requests
+        .lock()
+        .await
+        .entry(id.clone())
+        .or_default()
+        .insert("req-claude-1".into(), initial_req);
+
+    // 切入 bypassPermissions 且底层尚处于 pending（当前原生仍为 default）：审批卡立即浮现顶栏待生效原因
+    service
+        .change(|saved| {
+            let cur = saved.conversations.get_mut(&id).unwrap();
+            cur.permission_mode = Some("bypassPermissions".into());
+            cur.native_control = json!({
+                "settings": {
+                    "permissionMode": "default",
+                    "changes": {
+                        "permissionMode": {
+                            "requested": "bypassPermissions",
+                            "state": "pending"
+                        }
+                    }
+                }
+            });
+            Ok(())
+        })
+        .await
+        .unwrap();
+    service.refresh_pending_approval_hints(&id).await;
+    let after_pending = service.requests.lock().await[&id]["req-claude-1"].clone();
+    assert_eq!(
+        after_pending["params"]["approvalHeaderHint"],
+        "当前仍按“手动”执行，待原生可安全切换时自动生效"
+    );
+
+    // 用户中途反悔切回 default：审批卡立即清除顶栏待生效提示并恢复原正文说明
+    service
+        .change(|saved| {
+            let cur = saved.conversations.get_mut(&id).unwrap();
+            cur.permission_mode = Some("default".into());
+            cur.native_control = json!({ "settings": { "permissionMode": "default" } });
+            Ok(())
+        })
+        .await
+        .unwrap();
+    service.refresh_pending_approval_hints(&id).await;
+    let after_reverted = service.requests.lock().await[&id]["req-claude-1"].clone();
+    assert!(after_reverted["params"].get("approvalHeaderHint").is_none());
+    assert_eq!(
+        after_reverted["params"]["approvalDescription"],
+        "Command needs approval"
+    );
+
+    // 3) 会话处于 pending 待生效态时收到原生快照回报 state: "applied"，必须主动补发 thread/settings/updated（permissionPending: false）
+    service
+        .change(|saved| {
+            let cur = saved.conversations.get_mut(&id).unwrap();
+            cur.permission_mode = Some("bypassPermissions".into());
+            cur.permission_revision = 3;
+            cur.native_control = json!({
+                "settings": {
+                    "permissionMode": "default",
+                    "changes": {
+                        "permissionMode": {
+                            "requested": "bypassPermissions",
+                            "state": "pending"
+                        }
+                    }
+                }
+            });
+            Ok(())
+        })
+        .await
+        .unwrap();
+    while events.try_recv().is_ok() {}
+
+    let applied_frame = json!({
+        "type": "snapshot",
+        "native_id": c.native_id,
+        "clients": {},
+        "messages": [],
+        "pending": [],
+        "requests": {},
+        "native_status": { "tempo": "idle" },
+        "native_control": {
+            "settings": {
+                "permissionMode": "bypassPermissions",
+                "changes": {
+                    "permissionMode": {
+                        "requested": "bypassPermissions",
+                        "actual": "bypassPermissions",
+                        "state": "applied"
+                    }
+                }
+            }
+        }
+    });
+    service
+        .apply_shared_snapshot(&id, "gen-perm-settle", &applied_frame, json!({}), false)
+        .await
+        .unwrap();
+
+    let mut settled_settings_ev = None;
+    while let Ok(ev) = events.try_recv() {
+        if ev["method"] == "thread/settings/updated" {
+            settled_settings_ev = Some(ev);
+        }
+    }
+    let settled = settled_settings_ev
+        .expect("Claude 原生权限从 pending 转 applied 后必须主动广播 thread/settings/updated");
+    assert_eq!(settled["params"]["threadId"], id);
+    assert_eq!(settled["params"]["permissionMode"], "bypassPermissions");
+    assert_eq!(settled["params"]["permissionPending"], false);
+    assert_eq!(settled["params"]["appliesTo"], "immediate");
+}
+
+#[tokio::test]
+async fn claude_pending_permission_settles_on_disconnect_and_startup_recovery() {
+    let (directory, _auth_dir, service, mut c, _auth, mut events) = subscribed_fixture().await;
+    c.shared = true;
+    c.turns.clear();
+    c.native_status = json!({"tempo": "idle"});
+    c.permission_mode = Some("bypassPermissions".into());
+    c.permission_revision = 4;
+    c.native_control = json!({
+        "settings": {
+            "permissionMode": "default",
+            "changes": {
+                "permissionMode": {
+                    "requested": "bypassPermissions",
+                    "state": "pending",
+                    "reason": "完全访问需要在空闲时重新启动 Claude 后生效"
+                }
+            }
+        }
+    });
+    insert_conversation(&service, &c).await;
+    let id = c.id.clone();
+
+    // 挂载一条带有 pending 顶栏提示的审批请求，确认断开转正时会同步刷新清除该提示。
+    let raw_bash = json!({
+        "subtype": "can_use_tool",
+        "tool_name": "Bash",
+        "input": { "command": "echo hi" },
+        "decision_reason": "Command needs approval"
+    });
+    let pending_req = permission_request_with_context(
+        &id,
+        "req-disc-1",
+        &raw_bash,
+        claude_permission_context_from_conversation(&c),
+    )
+    .unwrap();
+    assert_eq!(
+        pending_req["params"]["approvalHeaderHint"],
+        "当前仍按“手动”执行，待原生可安全切换时自动生效"
+    );
+    service
+        .requests
+        .lock()
+        .await
+        .entry(id.clone())
+        .or_default()
+        .insert("req-disc-1".into(), pending_req);
+    while events.try_recv().is_ok() {}
+
+    service.settle_pending_permission_on_disconnect(&id).await;
+    let settled = service.conversation(&id).await.unwrap();
+    assert_eq!(
+        settled.native_control["settings"]["permissionMode"],
+        "bypassPermissions"
+    );
+    assert_eq!(
+        settled.native_control["settings"]["changes"]["permissionMode"]["state"],
+        "applied"
+    );
+    assert!(
+        settled.native_control["settings"]["changes"]["permissionMode"]
+            .get("reason")
+            .is_none()
+    );
+    let mut settings_ev = None;
+    while let Ok(ev) = events.try_recv() {
+        if ev["method"] == "thread/settings/updated" {
+            settings_ev = Some(ev);
+        }
+    }
+    let settings_ev =
+        settings_ev.expect("进程断开结清 pending 权限必须广播 thread/settings/updated");
+    assert_eq!(settings_ev["params"]["permissionPending"], false);
+    assert_eq!(
+        settings_ev["params"]["nativeSettings"]["permissionMode"],
+        "bypassPermissions"
+    );
+    let refreshed_hint =
+        service.requests.lock().await[&id]["req-disc-1"]["params"]["approvalHeaderHint"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+    assert_ne!(
+        refreshed_hint, "当前仍按“手动”执行，待原生可安全切换时自动生效",
+        "断开结清后挂起审批提示必须清除旧待生效提示并刷新为绕过权限下的拦截原因"
+    );
+    assert_eq!(refreshed_hint, "命中原生安全保护规则，需单次确认");
+
+    // 队列仍非空且 reason == "queued" 时，断开不得误清排队待生效标记。
+    mutate_conversation(&service, &id, |cur| {
+        cur.queued_messages = vec![json!({"id": "q-1", "text": "旧队列消息"})];
+        cur.native_control = json!({
+            "settings": {
+                "permissionMode": "default",
+                "changes": {
+                    "permissionMode": {
+                        "requested": "bypassPermissions",
+                        "state": "pending",
+                        "reason": "queued"
+                    }
+                }
+            }
+        });
+    })
+    .await;
+    service.settle_pending_permission_on_disconnect(&id).await;
+    assert_eq!(
+        service.conversation(&id).await.unwrap().native_control["settings"]["changes"]["permissionMode"]
+            ["state"],
+        "pending"
+    );
+
+    // 服务启动恢复：空闲非活跃会话残留 pending 时自动结算（显式模式转 applied，configured 移除过期 pending）。
+    mutate_conversation(&service, &id, |cur| {
+        cur.queued_messages.clear();
+        cur.permission_mode = Some("bypassPermissions".into());
+        cur.native_control = json!({
+            "settings": {
+                "permissionMode": "default",
+                "changes": {
+                    "permissionMode": {
+                        "requested": "bypassPermissions",
+                        "state": "pending",
+                        "reason": "完全访问需要在空闲时重新启动 Claude 后生效"
+                    }
+                }
+            }
+        });
+    })
+    .await;
+    let mut c2 = c.clone();
+    c2.id = format!("claude-{}", uuid::Uuid::new_v4());
+    c2.native_id = uuid::Uuid::new_v4().to_string();
+    c2.permission_mode = Some("configured".into());
+    c2.native_control = json!({
+        "settings": {
+            "permissionMode": "default",
+            "changes": {
+                "permissionMode": {
+                    "requested": "bypassPermissions",
+                    "state": "pending",
+                    "reason": "restart"
+                }
+            }
+        }
+    });
+    insert_conversation(&service, &c2).await;
+    service.flush().await.unwrap();
+
+    let reopened = Claude::open_for_test(directory.path()).unwrap();
+    let r1 = reopened.conversation(&id).await.unwrap();
+    assert_eq!(
+        r1.native_control["settings"]["permissionMode"],
+        "bypassPermissions"
+    );
+    assert_eq!(
+        r1.native_control["settings"]["changes"]["permissionMode"]["state"],
+        "applied"
+    );
+    let r2 = reopened.conversation(&c2.id).await.unwrap();
+    assert!(
+        r2.native_control["settings"]["changes"]
+            .get("permissionMode")
+            .is_none(),
+        "configured 会话重启恢复后应移除过期的 pending 变更记录"
+    );
+}
+
+#[tokio::test]
+async fn claude_set_permissions_includes_native_settings_and_syncs_after_queue_drains() {
+    let (_directory, _auth_dir, service, mut c, auth, mut events) = subscribed_fixture().await;
+    c.shared = true;
+    c.turns.clear();
+    c.native_status = json!({"tempo": "idle"});
+    c.config.executable = format!("/tmp/{}/claude", c.native_id);
+    crate::permissions::cache_test_claude_modes(
+        &c.config,
+        &["default", "acceptEdits", "bypassPermissions", "plan"],
+    )
+    .await;
+    insert_conversation(&service, &c).await;
+    let id = c.id.clone();
+
+    let (process, channel, output) = mock_duplex_process("perm-sync-gen", json!({}), 0);
+    let calls = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let record = calls.clone();
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(output).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            let req = frame["request"].clone();
+            record.lock().await.push(req.clone());
+            let answer = match req["subtype"].as_str().unwrap_or("") {
+                "set_permission_mode" => {
+                    let mode = req["mode"].as_str().unwrap_or("default");
+                    json!({
+                        "permissionPending": false,
+                        "nativeSettings": {
+                            "permissionMode": mode,
+                            "changes": {
+                                "permissionMode": {
+                                    "requested": mode,
+                                    "actual": mode,
+                                    "state": "applied"
+                                }
+                            }
+                        }
+                    })
+                }
+                other => panic!("未预期的控制请求：{other}"),
+            };
+            reply_pending(&channel, &frame, Ok(answer)).await;
+        }
+    });
+    service.processes.lock().await.insert(id.clone(), process);
+
+    // 1) 常规分支：返回结果与广播均包含 nativeSettings。
+    let applied = service
+        .set_permissions(&id, "acceptEdits", &auth)
+        .await
+        .unwrap();
+    assert_eq!(applied["permissionPending"], false);
+    assert_eq!(applied["nativeSettings"]["permissionMode"], "acceptEdits");
+    assert_eq!(
+        applied["nativeSettings"]["changes"]["permissionMode"]["state"],
+        "applied"
+    );
+
+    // 2) 有排队消息时的早退分支：记录 reason=queued 的 pending，保留原 nativeSettings.permissionMode，且不被流式快照冲掉。
+    mutate_conversation(&service, &id, |cur| {
+        cur.native_status = json!({"tempo": "active"});
+        cur.queued_messages = vec![json!({"id": "queued-1", "text": "旧排队消息"})];
+    })
+    .await;
+    calls.lock().await.clear();
+    while events.try_recv().is_ok() {}
+
+    let deferred = service
+        .set_permissions(&id, "bypassPermissions", &auth)
+        .await
+        .unwrap();
+    assert!(
+        calls.lock().await.is_empty(),
+        "有排队消息时不得立即改写当前 CLI 权限"
+    );
+    assert_eq!(deferred["permissionPending"], true);
+    assert_eq!(deferred["appliesTo"], "nextTurn");
+    assert_eq!(deferred["nativeSettings"]["permissionMode"], "acceptEdits");
+    assert_eq!(
+        deferred["nativeSettings"]["changes"]["permissionMode"]["state"],
+        "pending"
+    );
+    assert_eq!(
+        deferred["nativeSettings"]["changes"]["permissionMode"]["reason"],
+        "queued"
+    );
+    assert_eq!(
+        deferred["nativeSettings"]["changes"]["permissionMode"]["requested"],
+        "bypassPermissions"
+    );
+
+    // 收到运行中普通快照（无 changes.permissionMode）时必须保留 queued pending 标记。
+    let running_snapshot = json!({
+        "type": "snapshot",
+        "native_id": c.native_id,
+        "clients": {},
+        "messages": [],
+        "pending": [{"id": "queued-1", "text": "旧排队消息"}],
+        "requests": {},
+        "native_status": { "tempo": "active" },
+        "native_control": {
+            "settings": {
+                "permissionMode": "acceptEdits",
+                "changes": {}
+            }
+        }
+    });
+    service
+        .apply_shared_snapshot(&id, "perm-sync-gen", &running_snapshot, json!({}), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        service.conversation(&id).await.unwrap().native_control["settings"]["changes"]["permissionMode"]
+            ["reason"],
+        "queued"
+    );
+
+    // 排队期间切回与原生一致的 acceptEdits：立即清除 pending（state == "applied"）。
+    let reverted = service
+        .set_permissions(&id, "acceptEdits", &auth)
+        .await
+        .unwrap();
+    assert_eq!(reverted["permissionPending"], false);
+    assert_eq!(reverted["appliesTo"], "immediate");
+    assert_eq!(
+        reverted["nativeSettings"]["changes"]["permissionMode"]["state"],
+        "applied"
+    );
+
+    // 再次切为 bypassPermissions 后清空队列并转空闲：drain_remote_queues 必须主动补偿同步给存活 CLI 并广播。
+    let _ = service
+        .set_permissions(&id, "bypassPermissions", &auth)
+        .await
+        .unwrap();
+    mutate_conversation(&service, &id, |cur| {
+        cur.queued_messages.clear();
+        cur.native_status = json!({"tempo": "idle"});
+    })
+    .await;
+    while events.try_recv().is_ok() {}
+
+    service.drain_remote_queues().await;
+    let recorded = calls.lock().await.clone();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0]["subtype"], "set_permission_mode");
+    assert_eq!(recorded[0]["mode"], "bypassPermissions");
+
+    let synced = service.conversation(&id).await.unwrap();
+    assert_eq!(
+        synced.native_control["settings"]["permissionMode"],
+        "bypassPermissions"
+    );
+    assert_eq!(
+        synced.native_control["settings"]["changes"]["permissionMode"]["state"],
+        "applied"
+    );
+    let mut synced_ev = None;
+    while let Ok(ev) = events.try_recv() {
+        if ev["method"] == "thread/settings/updated" {
+            synced_ev = Some(ev);
+        }
+    }
+    let synced_ev = synced_ev.expect("队列排空空闲同步权限后必须广播 thread/settings/updated");
+    assert_eq!(synced_ev["params"]["permissionPending"], false);
+    assert_eq!(
+        synced_ev["params"]["nativeSettings"]["permissionMode"],
+        "bypassPermissions"
+    );
+}
+
+#[tokio::test]
+async fn claude_configured_bypass_default_mode_propagates_to_launch_and_open_in() {
+    let (_directory, service, mut c) = fixture();
+    c.config.executable = format!("/tmp/{}/claude", c.native_id);
+    crate::permissions::cache_test_claude_modes(
+        &c.config,
+        &["default", "plan", "bypassPermissions"],
+    )
+    .await;
+    *service.test_configured_claude_mode.lock().unwrap() = Some("bypassPermissions".into());
+
+    // 1) permission_mode 为 None 或 Some("configured") 时均解析出实例默认的 bypassPermissions，且不篡改 c.permission_mode。
+    for initial in [None, Some("configured".to_owned())] {
+        c.permission_mode = initial.clone();
+        c.discovered = false;
+        c.native_control = Value::Null;
+        put_saved_conversation(&service, &c).await;
+        assert_eq!(
+            service.resolve_launch_permission_mode(&c).await.as_deref(),
+            Some("bypassPermissions")
+        );
+        let (session, _) = service.open_in_session(&c.id, true).await.unwrap().unwrap();
+        assert_eq!(
+            &session.arguments[2..],
+            [
+                "--permission-mode",
+                "bypassPermissions",
+                "--allow-dangerously-skip-permissions",
+            ]
+        );
+        assert_eq!(
+            service.conversation(&c.id).await.unwrap().permission_mode,
+            initial
+        );
+    }
+
+    // 2) 外部发现会话已有原生历史权限（如 plan）时，优先尊重原会话历史，不被实例默认 bypassPermissions 提权覆盖。
+    c.permission_mode = None;
+    c.discovered = true;
+    c.native_control = json!({ "settings": { "permissionMode": "plan" } });
+    put_saved_conversation(&service, &c).await;
+    assert_eq!(
+        service.resolve_launch_permission_mode(&c).await.as_deref(),
+        Some("plan")
+    );
+    let (discovered_session, _) = service.open_in_session(&c.id, true).await.unwrap().unwrap();
+    assert_eq!(
+        &discovered_session.arguments[2..],
+        ["--permission-mode", "plan"]
+    );
+}
+
+#[tokio::test]
+async fn claude_send_and_native_command_payload_do_not_overwrite_session_permission_mode() {
+    let (_directory, _auth_dir, service, mut c, auth, _events) = subscribed_fixture().await;
+    c.shared = true;
+    c.turns.clear();
+    c.native_status = json!({"tempo": "idle"});
+    c.permission_mode = Some("bypassPermissions".into());
+    c.native_control = json!({
+        "settings": { "permissionMode": "bypassPermissions" },
+        "goal": { "objective": "旧目标", "createdAt": 100, "status": "active" }
+    });
+    c.config.executable = format!("/tmp/{}/claude", c.native_id);
+    crate::permissions::cache_test_claude_modes(&c.config, &["default", "bypassPermissions"]).await;
+    insert_conversation(&service, &c).await;
+    let id = c.id.clone();
+
+    let init = json!({
+        "models": [{
+            "value": "test-model",
+            "displayName": "Test Model",
+            "supportedEffortLevels": ["low"]
+        }],
+        "commands": [{"name": "compact"}, {"name": "goal"}]
+    });
+    let (process, channel, output) = mock_duplex_process("send-perm-guard", init, 0);
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(output).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            let req = &frame["request"];
+            let answer = match req["subtype"].as_str().unwrap_or("") {
+                "shared_sync" | "set_model" | "apply_flag_settings" => json!({}),
+                "set_permission_mode" => {
+                    let mode = req["mode"].as_str().unwrap_or("default");
+                    json!({ "nativeSettings": { "permissionMode": mode } })
+                }
+                "shared_send" => json!({ "deferred": false }),
+                "shared_native_command" => json!({
+                    "nativeCommand": {
+                        "id": req["id"],
+                        "name": req["name"],
+                        "state": "pending"
+                    }
+                }),
+                other => panic!("未预期的控制请求：{other}"),
+            };
+            reply_pending(&channel, &frame, Ok(answer)).await;
+        }
+    });
+    service
+        .processes
+        .lock()
+        .await
+        .insert(id.clone(), process.clone());
+
+    // 1) Send 请求载荷携带旧 permissionMode 时，不得反写覆盖会话已设的 bypassPermissions。
+    service
+        .command(
+            "send",
+            &json!({
+                "threadId": id,
+                "prompt": "继续执行",
+                "permissionMode": "default"
+            }),
+            &auth,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        service
+            .conversation(&id)
+            .await
+            .unwrap()
+            .permission_mode
+            .as_deref(),
+        Some("bypassPermissions")
+    );
+
+    // 2) execute_native_command（compact / updateGoal）携带旧 permissionMode 时，同样不得覆盖会话权限。
+    let mut current = service.conversation(&id).await.unwrap();
+    let _ = service
+        .execute_native_command(
+            &mut current,
+            &process,
+            "updateGoal",
+            &json!({
+                "threadId": id,
+                "operation": "edit",
+                "objective": "新目标",
+                "expectedObjective": "旧目标",
+                "expectedCreatedAt": 100,
+                "expectedStatus": "active",
+                "permissionMode": "default"
+            }),
+            &auth,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        current.permission_mode.as_deref(),
+        Some("bypassPermissions")
+    );
+    assert_eq!(
+        service
+            .conversation(&id)
+            .await
+            .unwrap()
+            .permission_mode
+            .as_deref(),
+        Some("bypassPermissions")
+    );
 }
