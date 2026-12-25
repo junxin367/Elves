@@ -8322,10 +8322,10 @@ test("LP-0163：子智能体卡片 Space/Enter 键盘触发打开、防误触与
   const SCOPE_PARENT = `thread:${AGY_PARENT_ID}`;
   const SCOPE_OTHER = "thread:codex-other-thread";
 
-  // 1) 12 套独立彩色几何图形与稳定 FNV-1a 哈希
-  assert.equal(SUBAGENT_VARIANT_COLORS.length, 12, "子智能体卡片必须保留 12 套彩色图形调色板");
-  const seenVariants = new Set(Array.from({ length: 48 }, (_, i) => hashSubagentVariant(`AGY-agent-${i}`)));
-  assert.ok(seenVariants.size >= 10 && [...seenVariants].every(v => v >= 0 && v < 12));
+  // 1) 20 套独立彩色几何图形与稳定 FNV-1a 哈希
+  assert.equal(SUBAGENT_VARIANT_COLORS.length, 20, "子智能体卡片必须保留 20 套彩色图形调色板");
+  const seenVariants = new Set(Array.from({ length: 80 }, (_, i) => hashSubagentVariant(`AGY-agent-${i}`)));
+  assert.ok(seenVariants.size >= 16 && [...seenVariants].every(v => v >= 0 && v < 20));
 
   // 2) PC 宽屏主会话：原生 button 承载 Space / Enter / 鼠标点击，打开并复用只读右侧标签，主会话不切换
   const pcStore = createReaderStore({ storage: null });

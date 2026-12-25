@@ -1,7 +1,7 @@
 // 真实无头 Chromium 浏览器端到端验收：会话正文（Conversation 域）全量组件与视图回归
 // 覆盖：
 // 1. 用户消息严格四层独立兄弟顺序（图片/视频 → 文件胶囊 → 静态引用条 → 正文气泡）与 MediaLightbox（PC 1280×860 & 手机 390×844）；
-// 2. Antigravity 排除 Fork、Codex 启用 Fork、消息底栏（UI-003）与 AGY-011 子智能体 12 套独立几何图形；
+// 2. Antigravity 排除 Fork、Codex 启用 Fork、消息底栏（UI-003）与 AGY-011 子智能体 20 套独立几何图形；
 // 3. W-28 ElicitationFormCard 零原生 date/datetime-local、统一复用 @elves/ui DateTimePicker 与三实例推荐标记拆分；
 // 4. OPT-023 三段式问答卡片（无暂停按钮/手机横滑/自动推进）、ApprovalDock 三态停靠（38px 胶囊）与 T-D6 计算样式全量校验；
 // 5. Antigravity 双层运行中引导（pendingSteering 原地晋升）与 MessageEditInline（AGY 回退提示 / /goal+引用互斥 / 纯媒体允许重发）；
@@ -104,10 +104,10 @@ function makePane(id: string, kind: "main" | "side" | "subagent", backend: "code
   });
 }
 
-function buildTwelveVariantNames(): string[] {
-  const names = new Array<string>(12).fill("");
+function buildTwentyVariantNames(): string[] {
+  const names = new Array<string>(20).fill("");
   let found = 0;
-  for (let i = 0; i < 500 && found < 12; i++) {
+  for (let i = 0; i < 800 && found < 20; i++) {
     const candidate = \`agent-probe-\${i}\`;
     const variant = hashSubagentVariant(candidate);
     if (!names[variant]) {
@@ -118,7 +118,7 @@ function buildTwelveVariantNames(): string[] {
   return names;
 }
 
-const TWELVE_VARIANT_NAMES = buildTwelveVariantNames();
+const TWENTY_VARIANT_NAMES = buildTwentyVariantNames();
 
 function createMemoryStorage(): Storage {
   const map = new Map<string, string>();
@@ -246,7 +246,7 @@ function SceneMainLayers() {
       </div>
 
       <div id="subagents-gallery" style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", gap: 8 }}>
-        {TWELVE_VARIANT_NAMES.map((agentName, idx) => (
+        {TWENTY_VARIANT_NAMES.map((agentName, idx) => (
           <SubagentCard
             key={idx}
             subagent={{
@@ -3909,8 +3909,8 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
       await setViewport(1280, 860, false);
     });
 
-    /* ==================== 2. Antigravity Fork 排除、Codex Fork 与 AGY-011 子智能体 12 图形 ==================== */
-    await t.test("2. Antigravity 明确排除 Fork、Codex 主面板启用 Fork、AGY-011 子智能体 12 套独立几何图形与禁嵌套", async () => {
+    /* ==================== 2. Antigravity Fork 排除、Codex Fork 与 AGY-011 子智能体 20 图形 ==================== */
+    await t.test("2. Antigravity 明确排除 Fork、Codex 主面板启用 Fork、AGY-011 子智能体 20 套独立几何图形与禁嵌套", async () => {
       // 当前后端为 antigravity：验证已完成助手消息不存在 Fork 菜单入口
       const agyForkCheck = await cdp.eval(`(() => {
         const doneMsg = document.querySelector('[data-message-id="a-done"]');
@@ -3947,11 +3947,11 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
       const forkLog = await cdp.eval(`window.__sceneMain.getForkLog()`);
       assert.deepEqual(forkLog, ["turn-1"], "点击「分支到新聊天」必须精准触发 onForkTurn");
 
-      // AGY-011 子智能体卡片 12 套独立 SVG 几何图形、运行态自旋无波纹、主面板可点击、侧边禁嵌套、无原生 title
+      // AGY-011 子智能体卡片 20 套独立 SVG 几何图形、运行态自旋无波纹、主面板可点击、侧边禁嵌套、无原生 title
       const subagentCheck = await cdp.eval(`(() => {
         const cards = Array.from(document.querySelectorAll('#subagents-gallery [data-role="subagent-card"]'));
-        const mainCards = cards.slice(0, 12);
-        const sideCard = cards[12];
+        const mainCards = cards.slice(0, 20);
+        const sideCard = cards[20];
         const svgSignatures = mainCards.map(card => card.querySelector('svg')?.innerHTML.trim() || '');
         const uniqueSvgCount = new Set(svgSignatures).size;
         const anyNativeTitle = cards.some(card => card.hasAttribute('title'));
@@ -3970,8 +3970,8 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
           sideDisabled: sideCard.disabled,
         };
       })()`);
-      assert.equal(subagentCheck.totalMain, 12);
-      assert.equal(subagentCheck.uniqueSvgCount, 12, "子智能体卡片必须具备 12 套互不相同的几何图形 SVG");
+      assert.equal(subagentCheck.totalMain, 20);
+      assert.equal(subagentCheck.uniqueSvgCount, 20, "子智能体卡片必须具备 20 套互不相同的几何图形 SVG");
       assert.equal(subagentCheck.anyNativeTitle, false, "子智能体卡片不得挂载冗余原生 title 属性");
       assert.equal(subagentCheck.runningHasSpin, true, "运行中子智能体几何图形应保留自旋动效");
       assert.equal(subagentCheck.runningHasPulseRing, false, "运行中子智能体不得保留旧脉冲外扩圆环");
