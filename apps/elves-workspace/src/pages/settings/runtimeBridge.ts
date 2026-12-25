@@ -180,7 +180,7 @@ export interface SettingsHostActionsBridge {
   loadModels: (force?: boolean, options?: { background?: boolean; includeAvailable?: boolean }) => Promise<void>;
   refreshSkillCatalog: (options?: { reload?: boolean }) => Promise<void>;
   pruneLiveThreadStores: (scope?: string, selectedThreadId?: string | null) => void;
-  rememberInstancePermissionCatalog: (instanceId: string, result: unknown, options?: { readonly resetNewChatChoice?: boolean }) => void;
+  rememberInstancePermissionCatalog: (instanceId: string, result: unknown) => void;
   invalidateModelCatalog: (scope: string, options?: { mode?: "soft" | "hard"; instanceId?: string | null; notifySidePanes?: boolean }) => Promise<void>;
   syncInstanceCatalog: (force?: boolean) => Promise<unknown>;
   renderSidebar: () => void;

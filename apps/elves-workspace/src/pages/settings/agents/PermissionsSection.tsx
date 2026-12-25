@@ -406,14 +406,9 @@ function usePermissionsController(runtimeBridge: SettingsRuntimeBridge, adapters
           message: "已保存至实例全局配置。新会话及后续按实例配置加载的操作使用新设置。",
         },
       }));
-      runtimeBridge.hostActions.rememberInstancePermissionCatalog(id, mergedResult.raw, { resetNewChatChoice: true });
-      // 用户在「设置 → 权限」主动保存实例全局默认权限后，同步清空该实例陈旧的 newChat.<id>.permissionMode 覆盖记忆（保留同实例已记的 model / reasoningEffort），
-      // 使新建会话立即跟随新保存的实例默认权限，避免被历史单次手点记忆永久遮蔽。
-      const canWriteShared =
-        typeof runtimeBridge.sharedSettings.sharedSettingsWritable === "function" ? runtimeBridge.sharedSettings.sharedSettingsWritable() : true;
-      if (canWriteShared && typeof runtimeBridge.sharedSettings.saveSharedSettings === "function") {
-        void Promise.resolve(runtimeBridge.sharedSettings.saveSharedSettings({ newChat: { [id]: { permissionMode: null } } })).catch(() => {});
-      }
+      // 用户要求：仅在用户未选择过新建权限时跟随实例默认权限，已选择过则保留上一次选择记忆（newChat.<id>.permissionMode）。
+      // 此处仅刷新权限目录缓存，不清空 newChat 选择记录，也不重置新建页临时选择。
+      runtimeBridge.hostActions.rememberInstancePermissionCatalog(id, mergedResult.raw);
       runtimeBridge.hostActions.updateComposer();
     } catch (error) {
       if (mountedRef.current && readAuthScope(runtimeBridge) === savedScope) {

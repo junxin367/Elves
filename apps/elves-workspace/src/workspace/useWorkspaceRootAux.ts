@@ -368,7 +368,6 @@ export const ELVES_INSTANCE_PERMISSION_CATALOG_UPDATED_EVENT = "elves:instance-p
 export interface InstancePermissionCatalogUpdatedDetail {
   readonly instanceId: string;
   readonly result: unknown;
-  readonly resetNewChatChoice?: boolean;
 }
 
 export function dispatchInstancePermissionCatalogUpdated(detail: InstancePermissionCatalogUpdatedDetail): void {
@@ -978,10 +977,9 @@ export function resolveNewChatPermissionMode(
   return matched || catalogDefaultMode || "";
 }
 
-// 按 v0.1.3 基线还原（UIP-0214 / baseline-src permissions.js:103-104）与 AC-R2-07 修正：
+// 按 v0.1.3 基线还原（UIP-0214 / baseline-src permissions.js:103-104）：
 // 已有 Claude 会话未显式设置 permissionMode 或值为 "configured" 时，优先回退读取 threadMeta.nativeSettings.permissionMode，
-// 再回退实例默认权限；若实例 ~/.claude/settings.json 未显式配置 permissions.defaultMode 导致两者均为空，则回退 "default"
-// （下游 normalizeDisplayPermissionMode 自动对齐该实例支持的 "default" 或 "manual" 项，消除按钮退化显示无选中态“权限”）。
+// 再回退实例默认权限，避免命中空值导致权限按钮退化为“权限”且菜单无选中勾号（桌面与手机共用）。
 export function resolveExistingThreadPermissionMode(params: {
   readonly backend: ConversationBackend;
   readonly overrideMode?: string | null;
@@ -994,7 +992,7 @@ export function resolveExistingThreadPermissionMode(params: {
   if (backend === "codex") return chosen || "configured";
   if (backend === "antigravity") return chosen || readNonEmptyString(catalogDefaultMode) || "default";
   if (!chosen || chosen === "configured") {
-    return readNonEmptyString(nativePermissionMode) || readNonEmptyString(catalogDefaultMode) || "default";
+    return readNonEmptyString(nativePermissionMode) || readNonEmptyString(catalogDefaultMode) || "";
   }
   return chosen;
 }
@@ -4067,7 +4065,8 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
       window.removeEventListener("elves:clear-submitted-draft", onClearSubmitted);
     };
   }, []);
-  // 设置页读取或主动保存实例默认权限后同步刷新会话区权限目录缓存；主动保存（resetNewChatChoice=true）时一并移除该实例新建页临时权限覆盖。
+  // 设置页读取或主动保存实例默认权限后仅同步刷新会话区权限目录缓存；
+  // 按用户要求，已选择过的新建页权限与上一次选择记忆保持不变，仅未选择过的场景跟随新默认权限。
   useEffect(() => {
     if (typeof window === "undefined") return;
     const onPermCatalogUpdated = (ev: Event) => {
@@ -4075,13 +4074,6 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
       const targetId = typeof detail?.instanceId === "string" ? detail.instanceId.trim() : "";
       if (!targetId) return;
       permissionCatalogCtrlRef.current?.remember(targetId, detail.result);
-      if (detail.resetNewChatChoice === true) {
-        setDraftPermissionChoices(prev => {
-          const suffix = `:${targetId}`;
-          const nextEntries = Object.entries(prev).filter(([k]) => !k.endsWith(suffix));
-          return nextEntries.length === Object.keys(prev).length ? prev : Object.fromEntries(nextEntries);
-        });
-      }
     };
     window.addEventListener(ELVES_INSTANCE_PERMISSION_CATALOG_UPDATED_EVENT, onPermCatalogUpdated);
     return () => {

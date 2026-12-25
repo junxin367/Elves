@@ -2036,9 +2036,6 @@ function createRuntimeAssembly(
         // 按 6072e9be6 恢复（LP-0491 & 缺陷修复）：首次连接或切换设备身份时以 replace: true 激活当前授权 recoveryStore，
         // 清理客户端重启后残留的旧设备 owner；同身份运行期重连保持 replace: false 以保护其他标签页可能刚切换的新授权。
         swallow(late.pendingHooks?.restorePrivateInputs(_session, { replace: !sameIdentity }));
-        if (!sameIdentity && isNativeDesktopClient(hostDepsRef.current) && state.authScope) {
-          late.bundle?.composer.pruneStaleDraftScopes(state.authScope);
-        }
         // 按 6072e9be6 恢复（LP-0289 / LP-0319 / LP-0057 / LP-0060）：连接就绪后恢复跨刷新持久化待确认回执至 receiptStore 与 receipt-registry，并触发普通发送、排队编辑与分支回执核对。
         const hydratedPending = restoreWorkspacePendingReceipts({
           scope: state.authScope || state.deviceId || "local",
@@ -3567,12 +3564,11 @@ function buildWorkspaceSettingsRuntimeBridge(params: {
       invalidateModelCatalog: async (_scope, options) => {
         controllers.composer.invalidateModelCatalog(options?.instanceId, options?.mode !== "soft");
       },
-      rememberInstancePermissionCatalog: (instanceId, result, options) => {
+      rememberInstancePermissionCatalog: (instanceId, result) => {
         protocolRememberInstancePermissionCatalog(instanceId, result);
         dispatchInstancePermissionCatalogUpdated({
           instanceId,
           result,
-          resetNewChatChoice: options?.resetNewChatChoice === true,
         });
       },
       syncInstanceCatalog: force => refreshInstances(Boolean(force)),

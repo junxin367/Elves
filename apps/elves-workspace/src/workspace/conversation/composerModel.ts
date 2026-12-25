@@ -23,7 +23,6 @@ import {
   type DraftPersistenceAdapterOptions,
   type DraftPersistenceBacking,
   type DraftPersistenceBaseline,
-  type ExternalDraftStorageSyncResult,
   type FailedInputRecoveryRecord,
   NEW_CHAT_DRAFT_KEY,
   type PersistedDraftRecord,
@@ -372,102 +371,6 @@ export function stripPersistedDraftMeta<T extends Readonly<Record<string, unknow
   return rest;
 }
 
-const EMPTY_DRAFT_PERSIST_FINGERPRINT = "__EMPTY__";
-
-interface DraftAdapterCacheMaps {
-  readonly lastPersistedByStorageKey: Map<string, { readonly fingerprint: string; readonly record: PersistedDraftRecord | null }>;
-  readonly inFlightWriteByStorageKey: Map<
-    string,
-    { readonly opSeq: number; readonly fingerprint: string; readonly updatedAtMs: number; readonly record: PersistedDraftRecord }
-  >;
-  readonly nextWriteSeq: (storageKey: string) => number;
-}
-
-// 用户要求（AC-R2-09）：多窗口/多标签页共享 localStorage 草稿时，响应跨窗 storage 事件及时失效或同步内存缓存，
-// 确保切入会话 peekDraftSync 绝不命中过期旧缓存，并保护本页正在执行的 inFlight 写入不被误清。
-function applyExternalDraftStorageInvalidation(
-  namespace: string,
-  maps: DraftAdapterCacheMaps,
-  changedKey: string | null,
-  newValue?: string | null,
-  currentScope?: string | null,
-): ExternalDraftStorageSyncResult {
-  if (changedKey === null) {
-    for (const storageKey of [...maps.lastPersistedByStorageKey.keys()]) {
-      if (!maps.inFlightWriteByStorageKey.has(storageKey)) {
-        maps.lastPersistedByStorageKey.delete(storageKey);
-        maps.nextWriteSeq(storageKey);
-      }
-    }
-    return { affected: true, clearedAll: true, record: null };
-  }
-  const draftPrefix = `${namespace}:draft:`;
-  if (typeof changedKey !== "string" || !changedKey.startsWith(draftPrefix)) {
-    return { affected: false };
-  }
-  if (maps.inFlightWriteByStorageKey.has(changedKey)) {
-    return { affected: false };
-  }
-  maps.nextWriteSeq(changedKey);
-  let parsedRecord: PersistedDraftRecord | null = null;
-  if (typeof newValue === "string" && newValue.length > 0) {
-    try {
-      const candidate = JSON.parse(newValue) as PersistedDraftRecord;
-      if (candidate && typeof candidate.text === "string") {
-        parsedRecord = candidate;
-        const fp = isDraftContentEmpty(candidate) ? EMPTY_DRAFT_PERSIST_FINGERPRINT : buildDraftContentFingerprint(candidate);
-        maps.lastPersistedByStorageKey.set(changedKey, { fingerprint: fp, record: candidate });
-      } else {
-        maps.lastPersistedByStorageKey.delete(changedKey);
-      }
-    } catch {
-      maps.lastPersistedByStorageKey.delete(changedKey);
-    }
-  } else {
-    maps.lastPersistedByStorageKey.delete(changedKey);
-  }
-  const normalizedScope = typeof currentScope === "string" && currentScope.trim() ? currentScope.trim() : "";
-  if (normalizedScope) {
-    const scopePrefix = `${namespace}:draft:${normalizedScope}:`;
-    if (changedKey.startsWith(scopePrefix)) {
-      return {
-        affected: true,
-        scope: normalizedScope,
-        key: changedKey.slice(scopePrefix.length),
-        record: parsedRecord,
-      };
-    }
-  }
-  if (parsedRecord && typeof parsedRecord.scope === "string" && typeof parsedRecord.key === "string") {
-    return {
-      affected: true,
-      scope: parsedRecord.scope,
-      key: parsedRecord.key,
-      record: parsedRecord,
-    };
-  }
-  return { affected: true, record: parsedRecord };
-}
-
-/** 判定当前窗口在收到跨窗口 storage 草稿变更后，是否应将当前展示会话输入框自动同步为最新跨窗口状态。 */
-export function shouldApplyExternalDraftSync(params: {
-  readonly authenticated: boolean;
-  readonly currentDraftKey: string;
-  readonly event: { readonly clearedAll: boolean; readonly draftKey: string | null };
-  readonly isDirty: boolean;
-  readonly isComposing: boolean;
-  readonly isEditorFocused: boolean;
-  readonly isInlineEditing: boolean;
-  readonly isEditingQueued: boolean;
-}): boolean {
-  if (!params.authenticated) return false;
-  if (!params.event.clearedAll && params.event.draftKey !== params.currentDraftKey) return false;
-  if (params.isDirty || params.isComposing || params.isInlineEditing || params.isEditingQueued || params.isEditorFocused) {
-    return false;
-  }
-  return true;
-}
-
 function createFailedRecoveryPersistenceMethods(params: {
   readonly backing: DraftPersistenceBacking;
   readonly options: DraftPersistenceAdapterOptions;
@@ -569,7 +472,7 @@ export function createDraftPersistenceAdapter(
     writeSeqByStorageKey.set(storageKey, seq);
     return seq;
   };
-  const EMPTY_DRAFT_FINGERPRINT = EMPTY_DRAFT_PERSIST_FINGERPRINT;
+  const EMPTY_DRAFT_FINGERPRINT = "__EMPTY__";
   const recoveryMethods = createFailedRecoveryPersistenceMethods({ backing, options, resolveDraftKey, recoveryStorageKey });
 
   const isOwnedScope = (scope: string): boolean => {
@@ -582,15 +485,6 @@ export function createDraftPersistenceAdapter(
 
   return {
     resolveDraftKey,
-    invalidateFromExternalStorage(changedKey, newValue, currentScope) {
-      return applyExternalDraftStorageInvalidation(
-        namespace,
-        { lastPersistedByStorageKey, inFlightWriteByStorageKey, nextWriteSeq },
-        changedKey,
-        newValue,
-        currentScope,
-      );
-    },
     peekDraftSync(scope, threadId) {
       const key = resolveDraftKey(threadId);
       const storageKey = draftStorageKey(scope, key);

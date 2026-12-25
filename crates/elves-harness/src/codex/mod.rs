@@ -3390,12 +3390,6 @@ input.on('line', line => {
                 "_meta": {"codex_approval_kind": "mcp_tool_call", "connector_id": "c1", "tool_name": "open_pr", "tool_params": {}}}),
         ));
         projection.ingest(req_frame(
-            "req-browser-1",
-            "mcpServer/elicitation/request",
-            json!({"threadId": "t-hint", "mode": "form", "serverName": "browser-use",
-                "requestedSchema": {"properties": {}}, "_meta": {"origin": "https://example.com", "persist": ["session", "always"]}}),
-        ));
-        projection.ingest(req_frame(
             "req-perm-1",
             "item/permissions/requestApproval",
             json!({"threadId": "t-hint", "permissions": {"fileSystem": {"write": ["/opt/data"]}}}),
@@ -3410,7 +3404,6 @@ input.on('line', line => {
                 .to_owned()
         };
         assert_eq!(hint_for("req-mcp-1"), "MCP 外部工具调用需额外确认");
-        assert_eq!(hint_for("req-browser-1"), "外部站点访问需额外确认");
         assert_eq!(
             hint_for("req-perm-1"),
             "超出当前工作区沙盒边界，需单次或会话授权"

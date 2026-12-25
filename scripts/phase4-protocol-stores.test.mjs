@@ -16411,68 +16411,20 @@ test("回归：editMessage 8s Fast-Ack 返回 pending 后，三处早到原位�
   }
 });
 
-test("扩展防线回归：设置页保存默认权限清理旧 newChat.permissionMode 接线、本机旧 scope 孤儿草稿清理与 QuotaExceededError 自愈", async () => {
-  const composerCtrlMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/composerController.ts");
-  const { createComposerController, evictForeignDraftScopeKeysFromStorage } = composerCtrlMod;
-
-  // 1) pruneStaleDraftScopes：精确清理非当前 scope（含 JSON 数组与冒号 scope）的 elves:drafts:v2:* 孤儿键，保留当前 scope 草稿与其他非草稿键
-  const backingMap = new Map([
-    ['elves:drafts:v2:draft:["dev-old-1",100]:$new', '{"text":"旧草稿1"}'],
-    ['elves:drafts:v2:recoveries:["dev-old-1",100]', "[]"],
-    ["elves:drafts:v2:draft:legacy:colon:scope:t-1", '{"text":"旧草稿2"}'],
-    ['elves:drafts:v2:draft:["dev-current",200]:$new', '{"text":"当前活跃草稿"}'],
-    ['elves:drafts:v2:recoveries:["dev-current",200]', '[{"id":"r1"}]'],
-    ["elves-remote-login-client-id", "keep-client-id"],
-  ]);
-  const activeScope = '["dev-current",200]';
-  const ctrl = createComposerController({
-    transport: {
-      requestJson: async () => ({ state: "completed", result: { ok: true } }),
-      getAuthScope: () => activeScope,
-    },
-    receiptStore: createReceiptStore(),
-    threadLiveStore: createThreadLiveStore(),
-    draftBacking: {
-      get: k => backingMap.get(k) ?? null,
-      set: (k, v) => {
-        backingMap.set(k, v);
-      },
-      remove: k => {
-        backingMap.delete(k);
-      },
-      listKeys: () => [...backingMap.keys()],
-    },
-    recoveryStore: null,
-  });
-  try {
-    const pruned = ctrl.pruneStaleDraftScopes(activeScope);
-    assert.equal(pruned, 3, "必须精确清理 3 个非当前 scope 的草稿与恢复孤儿键");
-    assert.equal(backingMap.get('elves:drafts:v2:draft:["dev-current",200]:$new'), '{"text":"当前活跃草稿"}');
-    assert.equal(backingMap.get("elves-remote-login-client-id"), "keep-client-id");
-    assert.equal(backingMap.has('elves:drafts:v2:draft:["dev-old-1",100]:$new'), false);
-    assert.equal(backingMap.has("elves:drafts:v2:draft:legacy:colon:scope:t-1"), false);
-  } finally {
-    ctrl.dispose();
-  }
-
-  // 2) evictForeignDraftScopeKeysFromStorage：真实 StorageLike 接口上仅驱逐外域草稿键，供 QuotaExceededError 自愈重试复用
-  const fakeLocalStorage = createMemoryStorageLike();
-  fakeLocalStorage.setItem('elves:drafts:v2:draft:["stale-a",1]:t-old', "X".repeat(1024));
-  fakeLocalStorage.setItem('elves:drafts:v2:draft:["live-b",2]:t-live', "keep");
-  fakeLocalStorage.setItem("unrelated-key", "keep-too");
-  const evictedCount = evictForeignDraftScopeKeysFromStorage(fakeLocalStorage, '["live-b",2]');
-  assert.equal(evictedCount, 1);
-  assert.equal(fakeLocalStorage.getItem('elves:drafts:v2:draft:["stale-a",1]:t-old'), null);
-  assert.equal(fakeLocalStorage.getItem('elves:drafts:v2:draft:["live-b",2]:t-live'), "keep");
-  assert.equal(fakeLocalStorage.getItem("unrelated-key"), "keep-too");
-
-  // 3) 设置页保存实例默认权限联动守卫：PermissionsSection 保存成功须传 resetNewChatChoice:true 并置空 newChat[id].permissionMode，useWorkspaceRuntime 须接线 rememberInstancePermissionCatalog
+test("扩展防线回归：设置页保存默认权限保留旧 newChat.permissionMode 记忆且刷新权限目录缓存", async () => {
+  // 设置页保存实例默认权限联动守卫：仅刷新目录缓存，保留用户上一次新建权限选择记忆（newChat[id].permissionMode）与当前草稿选择
   const permSectionSrc = fs.readFileSync(path.resolve("apps/elves-workspace/src/pages/settings/agents/PermissionsSection.tsx"), "utf8");
   const runtimeSrc = fs.readFileSync(path.resolve("apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts"), "utf8");
-  assert.match(permSectionSrc, /rememberInstancePermissionCatalog\(id,\s*mergedResult\.raw,\s*\{\s*resetNewChatChoice:\s*true\s*\}\)/);
-  assert.match(permSectionSrc, /saveSharedSettings\(\{\s*newChat:\s*\{\s*\[id\]:\s*\{\s*permissionMode:\s*null\s*\}\s*\}\s*\}\)/);
-  assert.match(runtimeSrc, /rememberInstancePermissionCatalog:\s*\(instanceId,\s*result,\s*options\)\s*=>/);
-  assert.match(runtimeSrc, /pruneStaleDraftScopes\(state\.authScope\)/);
+  const auxSrc = fs.readFileSync(path.resolve("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts"), "utf8");
+  const rootAppSrc = fs.readFileSync(path.resolve("apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  assert.match(permSectionSrc, /rememberInstancePermissionCatalog\(id,\s*mergedResult\.raw\)/);
+  assert.doesNotMatch(permSectionSrc, /resetNewChatChoice/);
+  assert.doesNotMatch(permSectionSrc, /saveSharedSettings\(\{\s*newChat:\s*\{\s*\[id\]:\s*\{\s*permissionMode:\s*null\s*\}\s*\}\s*\}\)/);
+  assert.match(runtimeSrc, /rememberInstancePermissionCatalog:\s*\(instanceId,\s*result\)\s*=>/);
+  assert.doesNotMatch(runtimeSrc, /resetNewChatChoice/);
+  assert.doesNotMatch(runtimeSrc, /pruneStaleDraftScopes/);
+  assert.doesNotMatch(rootAppSrc, /detail\.resetNewChatChoice/);
+  assert.doesNotMatch(auxSrc, /detail\.resetNewChatChoice/);
 });
 
 test("AC-R2-05：撤回定时消息前强制落盘 recoveryStore，失败/换授权阻断撤回，成功落盘后清理，未知/超时保留并兼容重连恢复", async () => {
@@ -16664,23 +16616,18 @@ test("AC-R2-05：撤回定时消息前强制落盘 recoveryStore，失败/换授
   quotaCtrl.dispose();
 });
 
-test("AC-R2-07 & AC-R2-10：Claude 未配置 defaultMode 回退 default 对齐按钮展示 + 跨授权隔离权限与 Fast 乐观覆盖", async () => {
+test("AC-R2-10：跨授权隔离权限与 Fast 乐观覆盖，Claude 未配置 defaultMode 保持空值", async () => {
   const auxMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts");
-  const vmMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerViewModelHelpers.ts");
 
-  // 1) AC-R2-07：Claude 已有会话未显式设置（"" 或 "configured"）且 nativePermissionMode/catalogDefaultMode 均为空时回退 "default"
+  // 1) Claude 已有会话未显式设置（"" 或 "configured"）且 nativePermissionMode/catalogDefaultMode 均为空时保持返回 ""
   assert.equal(
     auxMod.resolveExistingThreadPermissionMode({ backend: "claude", threadPermissionMode: "", nativePermissionMode: "", catalogDefaultMode: "" }),
-    "default",
+    "",
   );
   assert.equal(
     auxMod.resolveExistingThreadPermissionMode({ backend: "claude", threadPermissionMode: "configured", nativePermissionMode: null, catalogDefaultMode: "" }),
-    "default",
+    "",
   );
-  // 下游 normalizeDisplayPermissionMode 自动对齐该实例支持的 "default" 或 "manual"，空目录仍安全返回 ""
-  assert.equal(vmMod.normalizeDisplayPermissionMode("claude", "default", [{ value: "manual", label: "每次询问", description: "" }]), "manual");
-  assert.equal(vmMod.normalizeDisplayPermissionMode("claude", "default", [{ value: "default", label: "每次询问", description: "" }]), "default");
-  assert.equal(vmMod.normalizeDisplayPermissionMode("claude", "default", []), "");
   // 显式值与 Codex 语义不受影响
   assert.equal(
     auxMod.resolveExistingThreadPermissionMode({ backend: "claude", threadPermissionMode: "plan", nativePermissionMode: "", catalogDefaultMode: "" }),
@@ -16721,112 +16668,6 @@ test("AC-R2-07 & AC-R2-10：Claude 未配置 defaultMode 回退 default 对齐�
     false,
     "切换 authScope 后绝不得沿用旧授权的 Fast 乐观覆盖",
   );
-});
-
-test("AC-R2-09：多窗口共享 localStorage 草稿响应 storage 事件失效/更新内存缓存并驱动未编辑会话自动刷新", async () => {
-  const composerModelMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerModel.ts");
-  const storageListeners = new Set();
-  const fakeWindow = {
-    addEventListener: (type, fn) => {
-      if (type === "storage") storageListeners.add(fn);
-    },
-    removeEventListener: (type, fn) => {
-      if (type === "storage") storageListeners.delete(fn);
-    },
-    dispatchStorage: event => {
-      for (const fn of [...storageListeners]) fn(event);
-    },
-  };
-
-  const scope = '["dev-win",1700002000000]';
-  const fx = createPendingSend02Fixture(async () => ({ state: "completed", result: { ok: true } }), {
-    scope,
-    storageEventTarget: fakeWindow,
-  });
-  const extEvents = [];
-  const unsub = fx.composer.subscribeExternalDraftChange(ev => extEvents.push(ev));
-  try {
-    const keyT1 = `elves:drafts:v2:draft:${scope}:claude:local:t-win-1`;
-    const keyT2 = `elves:drafts:v2:draft:${scope}:t-win-2`;
-    // 窗口 A 先将 T1 落盘并命中缓存
-    await fx.composer.saveDraft("claude:local:t-win-1", { text: "窗口 A 旧草稿" });
-    assert.equal(fx.composer.peekDraftSync("claude:local:t-win-1").record?.text, "窗口 A 旧草稿");
-
-    // 独立窗口 B 发送清空 T1 并派发 storage 事件 -> 窗口 A 缓存失效，peekDraftSync 不再命中旧稿，且收到自动清空通知
-    fx.disk.delete(keyT1);
-    fakeWindow.dispatchStorage({ key: keyT1, newValue: null });
-    assert.equal(fx.composer.peekDraftSync("claude:local:t-win-1").record, null, "跨窗清空后 peekDraftSync 绝不得命中过期旧缓存");
-    assert.equal(extEvents.at(-1)?.draftKey, "claude:local:t-win-1");
-    assert.equal(extEvents.at(-1)?.record, null);
-
-    // shouldApplyExternalDraftSync：未脏未聚焦时允许自动同步，用户正在编辑或聚焦时绝不覆盖
-    assert.equal(
-      composerModelMod.shouldApplyExternalDraftSync({
-        authenticated: true,
-        currentDraftKey: "claude:local:t-win-1",
-        event: extEvents.at(-1),
-        isDirty: false,
-        isComposing: false,
-        isEditorFocused: false,
-        isInlineEditing: false,
-        isEditingQueued: false,
-      }),
-      true,
-    );
-    assert.equal(
-      composerModelMod.shouldApplyExternalDraftSync({
-        authenticated: true,
-        currentDraftKey: "claude:local:t-win-1",
-        event: extEvents.at(-1),
-        isDirty: true,
-        isComposing: false,
-        isEditorFocused: false,
-        isInlineEditing: false,
-        isEditingQueued: false,
-      }),
-      false,
-    );
-
-    // 独立窗口 B 写入 T2 新草稿并派发 storage 事件 -> 窗口 A 直接读到最新草稿
-    const nextRecJson = JSON.stringify({ text: "窗口 B 新稿", key: "t-win-2", scope, updatedAtMs: Date.now() });
-    fx.disk.set(keyT2, nextRecJson);
-    fakeWindow.dispatchStorage({ key: keyT2, newValue: nextRecJson });
-    assert.equal(fx.composer.peekDraftSync("t-win-2").record?.text, "窗口 B 新稿");
-
-    // localStorage.clear() (key === null) 清空非在途缓存
-    fx.disk.clear();
-    fakeWindow.dispatchStorage({ key: null, newValue: null });
-    assert.equal(fx.composer.peekDraftSync("t-win-2").record, null);
-    assert.equal(extEvents.at(-1)?.clearedAll, true);
-  } finally {
-    unsub();
-    fx.composer.dispose();
-  }
-  assert.equal(storageListeners.size, 0, "composer.dispose() 后必须解绑 window storage 监听器");
-
-  // 额外验证：本页存在 inFlightWrite 时，同键外部 storage 事件不得破坏本页在途写入
-  let releaseInFlight;
-  const asyncDisk = new Map();
-  const adapter = composerModelMod.createDraftPersistenceAdapter({
-    get: k => asyncDisk.get(k) ?? null,
-    peekSync: k => ({ hit: true, value: asyncDisk.has(k) ? asyncDisk.get(k) : null }),
-    set: (k, v) =>
-      new Promise(resolve => {
-        releaseInFlight = () => {
-          asyncDisk.set(k, v);
-          resolve();
-        };
-      }),
-    remove: k => {
-      asyncDisk.delete(k);
-    },
-  });
-  const saveTask = adapter.saveDraft("s-inflight", "t-in", { text: "本页在途写入" });
-  const ignored = adapter.invalidateFromExternalStorage("elves:drafts:v2:draft:s-inflight:t-in", null, "s-inflight");
-  assert.equal(ignored.affected, false, "存在本页在途写入时须忽略同键外部 storage 失效");
-  releaseInFlight();
-  await saveTask;
-  assert.equal(adapter.peekDraftSync("s-inflight", "t-in").record?.text, "本页在途写入");
 });
 
 test("AC-R2-11：被 threadLiveStore LRU 驱逐的后台非活跃会话收到 thread/settings/updated 同步更新 threadDisplays 与 readCache 且不写空壳", async () => {

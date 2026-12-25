@@ -227,25 +227,6 @@ fn at<'a>(value: &'a Value, path: &[String]) -> Option<&'a Value> {
 }
 
 fn put(value: &mut Value, path: &[String], replacement: Value) {
-    if path.len() == 3
-        && path[0] == "newChat"
-        && matches!(
-            path[2].as_str(),
-            "model" | "reasoningEffort" | "permissionMode"
-        )
-        && replacement.is_null()
-    {
-        if let Some(choice_map) = value
-            .as_object_mut()
-            .and_then(|root| root.get_mut("newChat"))
-            .and_then(Value::as_object_mut)
-            .and_then(|instances| instances.get_mut(&path[1]))
-            .and_then(Value::as_object_mut)
-        {
-            choice_map.remove(&path[2]);
-        }
-        return;
-    }
     if path.is_empty() {
         *value = replacement;
         return;
@@ -1021,50 +1002,6 @@ mod shared_settings_development {
             "new-model"
         );
         assert!(value["settings"]["newChat"]["codex:local"]["reasoningEffort"].is_null());
-
-        // 支持对 newChat.<instanceId>.permissionMode 传 null 清除单字段新建记忆且保留同实例 model
-        let saved_perm = settings
-            .update(
-                &json!({
-                    "operation": "save",
-                    "expectedRevision": value["revision"],
-                    "patch": {
-                        "newChat": {
-                            "codex:local": { "permissionMode": "full-access" }
-                        }
-                    }
-                }),
-                &auth,
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            saved_perm["settings"]["newChat"]["codex:local"]["permissionMode"],
-            "full-access"
-        );
-        let cleared_perm = settings
-            .update(
-                &json!({
-                    "operation": "save",
-                    "expectedRevision": saved_perm["revision"],
-                    "patch": {
-                        "newChat": {
-                            "codex:local": { "permissionMode": null }
-                        }
-                    }
-                }),
-                &auth,
-            )
-            .await
-            .unwrap();
-        assert!(
-            cleared_perm["settings"]["newChat"]["codex:local"]["permissionMode"].is_null(),
-            "传 null 应清除 newChat.<instanceId>.permissionMode 且不报 400"
-        );
-        assert_eq!(
-            cleared_perm["settings"]["newChat"]["codex:local"]["model"], "new-model",
-            "清除单字段权限记忆不得丢失同实例已记的 model"
-        );
     }
 
     #[tokio::test]

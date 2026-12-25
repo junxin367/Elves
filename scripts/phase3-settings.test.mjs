@@ -4492,6 +4492,7 @@ test("LP-0756：权限保存校验授权 scope、ownerKey、backend 非静默兜
   // 2) PermissionsSection handleSave：4 项保护（scope 切换静默丢弃、ownerKey 变化抛错、backend 错配抛错、blocked 自动补读）
   const mountPermCase = async ({ saveFn, peekFn, readFn, scopeRef, epochRef }) => {
     const remembered = [];
+    const sharedPatches = [];
     let composerUpdated = 0;
     const h = await createNodeTsxHarness(
       "apps/elves-workspace/src/pages/settings/agents/PermissionsSection.tsx",
@@ -4502,7 +4503,7 @@ test("LP-0756：权限保存校验授权 scope、ownerKey、backend 非静默兜
       scopeFn: () => scopeRef.current,
       epochFn: () => epochRef.current,
       hostActions: {
-        rememberInstancePermissionCatalog: (id, raw) => remembered.push({ id, raw }),
+        rememberInstancePermissionCatalog: (...args) => remembered.push({ id: args[0], raw: args[1], options: args[2] }),
         updateComposer: () => {
           composerUpdated += 1;
         },
@@ -4514,6 +4515,11 @@ test("LP-0756：权限保存校验授权 scope、ownerKey、backend 非静默兜
         invalidateInstance: () => {},
       },
     });
+    props.runtimeBridge.sharedSettings.sharedSettingsWritable = () => true;
+    props.runtimeBridge.sharedSettings.saveSharedSettings = async patch => {
+      sharedPatches.push(patch);
+      return {};
+    };
     h.render(h.mod.PermissionsSection, props);
     await new Promise(r => setImmediate(r));
     let tree = expandTree(h.render(h.mod.PermissionsSection, props));
@@ -4528,7 +4534,7 @@ test("LP-0756：权限保存校验授权 scope、ownerKey、backend 非静默兜
         const btn = findTreeNodes(t, n => n.type === h.env.Button && collectTreeText(n) === "保存")[0];
         return btn.props.onClick();
       },
-      getStats: () => ({ remembered, composerUpdated }),
+      getStats: () => ({ remembered, sharedPatches, composerUpdated }),
     };
   };
 
@@ -4623,6 +4629,14 @@ test("LP-0756：权限保存校验授权 scope、ownerKey、backend 非静默兜
     await c.clickSave();
     await new Promise(r => setImmediate(r));
     assert.equal(readCalls, 2, "保存结束时若缓存仍处于 blocked 必须自动触发补读");
+    // 用户要求：保存默认权限仅刷新目录缓存，不清空已选择的 newChat.<id>.permissionMode 记忆，也不传 resetNewChatChoice。
+    assert.deepEqual(c.getStats().sharedPatches, [], "保存默认权限不得调用 saveSharedSettings 清空 newChat 权限记忆");
+    assert.equal(c.getStats().remembered.length, 4, "首读 + 保存 + blocked 补读缓存与回包均须刷新权限目录缓存");
+    assert.equal(
+      c.getStats().remembered.every(item => item.options === undefined),
+      true,
+      "所有 rememberInstancePermissionCatalog 调用均不得携带 resetNewChatChoice 重置参数",
+    );
     c.h.unmount();
   }
 });

@@ -143,7 +143,6 @@ import {
   planNewChatProjectSwitch,
   resolveRememberedNewChatChoice,
   resolveSelectionHeaderText,
-  shouldApplyExternalDraftSync,
   shouldAutoSelectCreatedThread,
   shouldReloadDraftOnSessionSwitch,
   stripPersistedDraftMeta,
@@ -2349,67 +2348,6 @@ export function buildMainSubmitMessageInput(params: {
   };
 }
 
-function isMainPromptEditorActivelyFocused(editorHandle: PromptEditorHandle | null): boolean {
-  if (typeof document === "undefined") return false;
-  if (typeof document.hasFocus === "function" && !document.hasFocus()) return false;
-  const active = document.activeElement;
-  if (!active) return false;
-  const viewDom = (editorHandle?.view as { readonly dom?: Element | null } | null | undefined)?.dom ?? null;
-  if (viewDom && (active === viewDom || viewDom.contains(active))) return true;
-  const promptEl = document.querySelector("#prompt, .prompt-editor");
-  return Boolean(promptEl && (active === promptEl || promptEl.contains(active)));
-}
-
-// 用户要求（AC-R2-09）：多窗口/多标签页共享 localStorage 草稿时，若跨窗口 storage 变更恰好命中当前会话且本窗口未处于编辑脏态，
-// 自动刷新当前输入框为最新跨窗口状态（如独立窗口发送清空草稿后主窗口同步清空，不残留幽灵旧稿）。
-function useMainExternalDraftSync(params: {
-  readonly composer: ComposerController;
-  readonly authenticated: boolean;
-  readonly creating: boolean;
-  readonly selectedThreadId: string | null;
-  readonly draftRef: { current: ComposerDraftPayload };
-  readonly draftDirtyRef: { current: boolean };
-  readonly draftSaverRef: { current: ReturnType<typeof createDebouncedDraftSaver> | null };
-  readonly editorHandleRef: { current: PromptEditorHandle | null };
-  readonly inlineOpRef: { current: { readonly editId?: string | null } };
-  readonly editingQueued: boolean;
-  readonly setDraft: (next: ComposerDraftPayload) => void;
-}) {
-  const { composer, authenticated, creating, selectedThreadId, draftRef, draftDirtyRef, draftSaverRef, editorHandleRef, inlineOpRef, editingQueued, setDraft } =
-    params;
-  const stateRef = useRef({ authenticated, creating, selectedThreadId, editingQueued });
-  stateRef.current = { authenticated, creating, selectedThreadId, editingQueued };
-  useEffect(() => {
-    if (typeof composer.subscribeExternalDraftChange !== "function") return;
-    return composer.subscribeExternalDraftChange(event => {
-      const cur = stateRef.current;
-      const currentDraftKey = cur.creating || !cur.selectedThreadId ? NEW_CHAT_DRAFT_KEY : cur.selectedThreadId;
-      if (
-        !shouldApplyExternalDraftSync({
-          authenticated: cur.authenticated,
-          currentDraftKey,
-          event,
-          isDirty: draftDirtyRef.current,
-          isComposing: draftSaverRef.current?.isComposing() === true,
-          isEditorFocused: isMainPromptEditorActivelyFocused(editorHandleRef.current),
-          isInlineEditing: Boolean(inlineOpRef.current.editId),
-          isEditingQueued: cur.editingQueued,
-        })
-      ) {
-        return;
-      }
-      const nextDraft: ComposerDraftPayload = event.record
-        ? { ...EMPTY_COMPOSER_DRAFT, ...stripPersistedDraftMeta(event.record as unknown as Record<string, unknown>) }
-        : { ...EMPTY_COMPOSER_DRAFT, fileMentions: [], skills: [], inlineQuotes: [], quotes: [], attachments: [] };
-      if (areDraftContentsEqual(draftRef.current, nextDraft)) return;
-      draftSaverRef.current?.cancel({ resetComposing: false });
-      draftDirtyRef.current = false;
-      draftRef.current = nextDraft;
-      setDraft(nextDraft);
-    });
-  }, [composer, draftDirtyRef, draftRef, draftSaverRef, editorHandleRef, inlineOpRef, setDraft]);
-}
-
 /**
  * 按 6072e9be6 恢复（LP-0087 C2-0038 / C2-0045）：旧位置 scripts/conversation-pane-parity-composer.test.mjs:139,324；
  * 统一提交返包后的草稿收敛判定：
@@ -3671,12 +3609,6 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       if (targetId.startsWith("codex:")) {
         bumpDefaultsCatalogVersion();
       }
-      if (detail.resetNewChatChoice === true) {
-        lastSavedNewChatRef.current = "";
-        if (draftRef.current.permissionMode) {
-          setDraft(prev => (prev.permissionMode ? { ...prev, permissionMode: "" } : prev));
-        }
-      }
     };
     window.addEventListener(ELVES_INSTANCE_PERMISSION_CATALOG_UPDATED_EVENT, onPermCatalogUpdated);
     return () => {
@@ -4136,20 +4068,6 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       cancelled = true;
     };
   }, [authScopeKey, authState.authenticated, aux.editingQueued, composer, creating, selectedThreadId]);
-
-  useMainExternalDraftSync({
-    composer,
-    authenticated: authState.authenticated,
-    creating,
-    selectedThreadId,
-    draftRef,
-    draftDirtyRef,
-    draftSaverRef,
-    editorHandleRef: composerEditorHandleRef,
-    inlineOpRef,
-    editingQueued: aux.editingQueued,
-    setDraft,
-  });
 
   // 按 6072e9be6 恢复（LP-0031）：加载侧边会话期间若用户点击或聚焦回主会话区，立即撤销延迟聚焦令牌防止迟到抢焦。
   useEffect(() => {

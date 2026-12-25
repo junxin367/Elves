@@ -28,7 +28,7 @@ import {
   buildPanePromptOptimizationViewProps,
   createPanePromptOptimizationRunner,
 } from "../conversation/promptOptimizationState";
-import { areDraftContentsEqual, createDebouncedDraftSaver, shouldApplyExternalDraftSync, stripPersistedDraftMeta } from "../conversation/composerModel";
+import { createDebouncedDraftSaver } from "../conversation/composerModelHelpers";
 import { selectRecallableLastQueuedMessage } from "../conversation/queuedWithdrawModel";
 import { resolveThreadCompactionControlState } from "../conversation/compactionControl";
 import { applyScheduledPromptSpacing, blurPromptEditorIfFocused } from "../conversation/prosemirrorPromptBridge";
@@ -592,34 +592,6 @@ export function useSideSessionDraft(composer: ComposerController, threadId: stri
       active = false;
       cancelPendingSave();
     };
-  }, [cancelPendingSave, composer, threadId]);
-
-  useEffect(() => {
-    if (!threadId || typeof composer.subscribeExternalDraftChange !== "function") return;
-    return composer.subscribeExternalDraftChange(event => {
-      if (
-        !shouldApplyExternalDraftSync({
-          authenticated: true,
-          currentDraftKey: threadIdRef.current,
-          event,
-          isDirty: draftDirtyRef.current,
-          isComposing: draftSaverRef.current?.isComposing() === true,
-          isEditorFocused: false,
-          isInlineEditing: false,
-          isEditingQueued: false,
-        })
-      ) {
-        return;
-      }
-      const next: ComposerDraftPayload = event.record
-        ? { ...EMPTY_COMPOSER_DRAFT, ...stripPersistedDraftMeta(event.record as unknown as Record<string, unknown>) }
-        : EMPTY_COMPOSER_DRAFT;
-      if (areDraftContentsEqual(draftRef.current, next)) return;
-      cancelPendingSave();
-      draftDirtyRef.current = false;
-      draftRef.current = next;
-      setDraft(next);
-    });
   }, [cancelPendingSave, composer, threadId]);
 
   useEffect(() => {
