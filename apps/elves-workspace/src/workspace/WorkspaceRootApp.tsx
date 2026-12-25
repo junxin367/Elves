@@ -1,5 +1,5 @@
 import { Button, ConfirmDialog, ContainerDialog, Input, MobileScreen, Spinner, copyRichContent, copyText as copyTextToClipboard } from "@elves/ui";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { remoteChannelRoutes } from "../../../../assets/harness/channels.js";
 import { buildComposerGuardSnapshot, evaluateComposerGuards, resolveInstanceEnabledFlag } from "../../../../assets/harness/core/action-guards.js";
 import { openAndroidBrowser } from "../../../../assets/harness/platform.js";
@@ -1730,6 +1730,72 @@ type ConfirmActionState =
       readonly className?: string;
     }
   | null;
+
+interface ConfirmDialogState {
+  readonly open: boolean;
+  readonly payload: ConfirmActionState;
+}
+
+// 显式按 kind 映射根确认弹窗内容，关闭退场期（165ms）继续沿用上次 payload，禁止落入无条件「退出」兜底分支（DESIGN.md 第 99.4 条）。
+export function resolveRootConfirmDialogContent(confirmState: ConfirmActionState): {
+  readonly className?: string;
+  readonly tone: "danger" | "warning" | "info";
+  readonly title: string;
+  readonly description: ReactNode;
+  readonly confirmLabel: string;
+} {
+  if (!confirmState) {
+    return { tone: "info", title: "", description: null, confirmLabel: "" };
+  }
+  switch (confirmState.kind) {
+    case "protocol":
+      return {
+        className: confirmState.className,
+        tone: resolveConfirmDialogTone(confirmState.danger),
+        title: confirmState.title,
+        description: <span className="whitespace-pre-line [overflow-wrap:anywhere]">{confirmState.body}</span>,
+        confirmLabel: confirmState.confirmLabel,
+      };
+    case "remove-project":
+      return {
+        tone: "danger",
+        title: "移除项目",
+        description: (
+          <span className="[overflow-wrap:anywhere]">
+            移除「{confirmState.project.name || confirmState.project.id}」后，所有设备的项目列表和最近会话都会隐藏该项目及关联会话。不删除磁盘文件或会话历史。
+            {confirmState.project.path ? <span className="mt-2 block">{confirmState.project.path}</span> : null}
+          </span>
+        ),
+        confirmLabel: "移除",
+      };
+    case "delete":
+      return {
+        tone: "danger",
+        title: "删除会话",
+        // 用户要求简化删除说明，同时保留目标名称、永久删除原生会话历史、不可恢复与项目文件不受影响等核心边界。（LP-0198 按 6072e9be6 恢复）
+        description: `将永久删除「${confirmState.thread.title || "未命名会话"}」及其原生会话历史与草稿，不可恢复；项目文件不受影响。`,
+        confirmLabel: "删除会话",
+      };
+    case "claude-project-trust":
+      return {
+        tone: "warning",
+        title: "信任 Claude 项目目录",
+        description: (
+          <span className="whitespace-pre-line [overflow-wrap:anywhere]">
+            {`实例：${confirmState.instanceLabel}\n目录：${confirmState.trustPath}\n允许 Claude 加载此项目的规则和工具配置。仅确认你信任的项目；确认后继续发送当前消息。`}
+          </span>
+        ),
+        confirmLabel: "信任并继续",
+      };
+    case "logout":
+      return {
+        tone: "danger",
+        title: "退出",
+        description: "将撤销当前浏览器的访问授权；再次进入需要重新输入访问密钥。",
+        confirmLabel: "退出",
+      };
+  }
+}
 type ModelCatalogState = {
   readonly owner: string;
   readonly list: readonly ComposerModelCapability[];
@@ -3146,7 +3212,9 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     draftInlineQuotes?: readonly InlineQuoteChip[];
   }>({ text: "", quotes: [] });
   const [dockMode, setDockMode] = useState<ApprovalDockMode>("card");
-  const [confirmState, setConfirmState] = useState<ConfirmActionState>(null);
+  // 拆开 open 与 payload，关闭时仅置 open=false 并保留上次 payload，防止 165ms 退场动画期间文案闪变为退出确认（DESIGN.md 第 99.4 条）。
+  const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState>({ open: false, payload: null });
+  const confirmState = confirmDialog.payload;
   const [confirmBusy, setConfirmBusy] = useState(false);
   const trustConfirmResolveRef = useRef<((confirmed: boolean) => void) | null>(null);
   const protocolConfirmResolveRef = useRef<((confirmed: boolean) => void) | null>(null);
@@ -3166,7 +3234,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     if (protocolConfirmResolveRef.current) return Promise.resolve(false);
     return new Promise<boolean>(resolve => {
       protocolConfirmResolveRef.current = resolve;
-      setConfirmState({ kind: "protocol", title, body, confirmLabel, danger, className: kind || undefined });
+      setConfirmDialog({ open: true, payload: { kind: "protocol", title, body, confirmLabel, danger, className: kind || undefined } });
     });
   }, []);
   const requestClaudeProjectTrust = useCallback(
@@ -3174,7 +3242,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       settleTrustConfirm(false);
       return new Promise<boolean>(resolve => {
         trustConfirmResolveRef.current = resolve;
-        setConfirmState({ kind: "claude-project-trust", instanceLabel: info.instanceLabel, trustPath: info.trustPath });
+        setConfirmDialog({ open: true, payload: { kind: "claude-project-trust", instanceLabel: info.instanceLabel, trustPath: info.trustPath } });
       });
     },
     [settleTrustConfirm],
@@ -3203,7 +3271,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   useEffect(() => {
     // 切换项目、实例、退出新建页或切换授权域时自动取消未决的 Claude 项目目录信任弹窗，防止旧确认串用于新目标。
     settleTrustConfirm(false);
-    setConfirmState(prev => (prev?.kind === "claude-project-trust" ? null : prev));
+    setConfirmDialog(prev => (prev.open && prev.payload?.kind === "claude-project-trust" ? { ...prev, open: false } : prev));
   }, [authState.authScope, creating, selectedInstanceId, selectedProjectId, settleTrustConfirm]);
   const [threadLoadError, setThreadLoadError] = useState<{
     readonly threadId: string;
@@ -4762,7 +4830,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     if (selectedProjectId && sessionState.sidebar?.removedProjectIds?.includes(selectedProjectId)) setSelectedProjectId(null);
   }, [selectedProjectId, sessionState.sidebar?.removedProjectIds]);
   useEffect(() => {
-    setConfirmState(current => (current?.kind === "remove-project" ? null : current));
+    setConfirmDialog(current => (current.open && current.payload?.kind === "remove-project" ? { ...current, open: false } : current));
   }, [authState.authScope]);
   const [displayCacheRevision, setDisplayCacheRevision] = useState(0);
   useEffect(() => subscribeThreadDisplayCacheRevision(() => setDisplayCacheRevision(v => v + 1)), []);
@@ -7633,9 +7701,10 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   }
 
   // 按 6072e9be6 恢复（LP-0730）：打开退出确认框时快照当前 deviceId，确认期间若设备授权变更则中止登出。
-  const requestLogout = isDesktopClient ? undefined : () => setConfirmState({ kind: "logout", expectedDeviceId: authState.deviceId });
-  const loggingOut = confirmBusy && confirmState?.kind === "logout";
-  const removeTarget = confirmState?.kind === "remove-project" ? confirmState.project : null;
+  const requestLogout = isDesktopClient ? undefined : () => setConfirmDialog({ open: true, payload: { kind: "logout", expectedDeviceId: authState.deviceId } });
+  const loggingOut = confirmBusy && confirmDialog.open && confirmState?.kind === "logout";
+  const removeTarget = confirmDialog.open && confirmState?.kind === "remove-project" ? confirmState.project : null;
+  const confirmDialogContent = resolveRootConfirmDialogContent(confirmState);
   const queuedIds = queuedMessages.map(m => m.id);
   const withThread =
     <A extends unknown[]>(fn: (tid: string, ...args: A) => unknown) =>
@@ -8067,7 +8136,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           onAddProject: isDesktopClient ? () => void runtime.requestAddFolder() : undefined,
           onTogglePinThread: thread => void sidebar.togglePinThread(thread.id, !thread.pinned),
           onTogglePinProject: project => void sidebar.togglePinProject(project.id, !project.pinned),
-          onRemoveProject: project => setConfirmState({ kind: "remove-project", project }),
+          onRemoveProject: project => setConfirmDialog({ open: true, payload: { kind: "remove-project", project } }),
           onOpenProjectInExplorer:
             isDesktopClient && workspaceOpenInSupported
               ? project => {
@@ -8169,7 +8238,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
               sidebarStore: workspaceStores.sidebar,
               deviceId: authState.deviceId || undefined,
               thread,
-              openConfirm: () => setConfirmState({ kind: "delete", thread, expectedDeviceId: authState.deviceId }),
+              openConfirm: () => setConfirmDialog({ open: true, payload: { kind: "delete", thread, expectedDeviceId: authState.deviceId } }),
               onNotice: showNotice,
             });
           },
@@ -9520,77 +9589,33 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       ) : null}
 
       <ConfirmDialog
-        open={confirmState !== null}
-        className={confirmState?.kind === "protocol" ? confirmState.className : undefined}
+        open={confirmDialog.open && confirmState !== null}
+        className={confirmDialogContent.className}
         onOpenChange={open => {
-          if (!open && !confirmBusy) {
+          if (!open && confirmDialog.open && !confirmBusy) {
             if (confirmState?.kind === "delete") {
               workspaceStores.sidebar.getState().cancelDeletionConfirm(confirmState.thread.id, confirmState.expectedDeviceId || undefined);
             }
             if (confirmState?.kind === "claude-project-trust") settleTrustConfirm(false);
             if (confirmState?.kind === "protocol") settleProtocolConfirm(false);
-            setConfirmState(null);
+            setConfirmDialog(prev => ({ ...prev, open: false }));
           }
         }}
-        tone={
-          confirmState?.kind === "protocol"
-            ? resolveConfirmDialogTone(confirmState.danger)
-            : confirmState?.kind === "claude-project-trust"
-              ? "warning"
-              : "danger"
-        }
-        title={
-          confirmState?.kind === "protocol"
-            ? confirmState.title
-            : removeTarget
-              ? "移除项目"
-              : confirmState?.kind === "delete"
-                ? "删除会话"
-                : confirmState?.kind === "claude-project-trust"
-                  ? "信任 Claude 项目目录"
-                  : "退出"
-        }
-        description={
-          confirmState?.kind === "protocol" ? (
-            <span className="whitespace-pre-line [overflow-wrap:anywhere]">{confirmState.body}</span>
-          ) : removeTarget ? (
-            <span className="[overflow-wrap:anywhere]">
-              移除「{removeTarget.name || removeTarget.id}」后，所有设备的项目列表和最近会话都会隐藏该项目及关联会话。不删除磁盘文件或会话历史。
-              {removeTarget.path ? <span className="mt-2 block">{removeTarget.path}</span> : null}
-            </span>
-          ) : confirmState?.kind === "delete" ? (
-            // 用户要求简化删除说明，同时保留目标名称、永久删除原生会话历史、不可恢复与项目文件不受影响等核心边界。（LP-0198 按 6072e9be6 恢复）
-            `将永久删除「${confirmState.thread.title || "未命名会话"}」及其原生会话历史与草稿，不可恢复；项目文件不受影响。`
-          ) : confirmState?.kind === "claude-project-trust" ? (
-            <span className="whitespace-pre-line [overflow-wrap:anywhere]">
-              {`实例：${confirmState.instanceLabel}\n目录：${confirmState.trustPath}\n允许 Claude 加载此项目的规则和工具配置。仅确认你信任的项目；确认后继续发送当前消息。`}
-            </span>
-          ) : (
-            "将撤销当前浏览器的访问授权；再次进入需要重新输入访问密钥。"
-          )
-        }
-        confirmLabel={
-          confirmState?.kind === "protocol"
-            ? confirmState.confirmLabel
-            : removeTarget
-              ? "移除"
-              : confirmState?.kind === "delete"
-                ? "删除会话"
-                : confirmState?.kind === "claude-project-trust"
-                  ? "信任并继续"
-                  : "退出"
-        }
+        tone={confirmDialogContent.tone}
+        title={confirmDialogContent.title}
+        description={confirmDialogContent.description}
+        confirmLabel={confirmDialogContent.confirmLabel}
         confirmDisabled={Boolean(removeTarget && (authState.readOnly || !transportConnected || !sidebarData.projects.some(p => p.id === removeTarget.id)))}
         confirmLoading={confirmBusy}
         onConfirm={() => {
-          if (!confirmState || confirmBusy) return;
+          if (!confirmDialog.open || !confirmState || confirmBusy) return;
           if (confirmState.kind === "protocol") {
-            setConfirmState(null);
+            setConfirmDialog(prev => ({ ...prev, open: false }));
             settleProtocolConfirm(true);
             return;
           }
           if (confirmState.kind === "claude-project-trust") {
-            setConfirmState(null);
+            setConfirmDialog(prev => ({ ...prev, open: false }));
             settleTrustConfirm(true);
             return;
           }
@@ -9599,7 +9624,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
             void sidebar
               .removeProject(confirmState.project.id)
               .then(ok => {
-                if (ok) setConfirmState(null);
+                if (ok) setConfirmDialog(prev => ({ ...prev, open: false }));
               })
               .finally(() => setConfirmBusy(false));
             return;
@@ -9609,9 +9634,9 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
             // 校验确认期间 deviceId 变更；/api/logout 失败时弹出错误提示并恢复按钮，停留在原工作区不强制登出。
             void auth
               .logout({ expectedDeviceId: confirmState.expectedDeviceId })
-              .then(() => setConfirmState(null))
+              .then(() => setConfirmDialog(prev => ({ ...prev, open: false })))
               .catch(error => {
-                setConfirmState(null);
+                setConfirmDialog(prev => ({ ...prev, open: false }));
                 if ((error as { readonly name?: unknown } | null)?.name === "AbortError") return;
                 showNotice(error instanceof Error && error.message ? error.message : "退出失败，请重试。", true);
               })
@@ -9621,7 +9646,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           // 按 6072e9be6 恢复（LP-0198）：确认后校验设备授权与连接状态，先同帧释放 confirming 占位再由 sidebar.deleteThread 原子转入 submitting。
           workspaceStores.sidebar.getState().cancelDeletionConfirm(confirmState.thread.id, confirmState.expectedDeviceId || undefined);
           if ((confirmState.expectedDeviceId && authState.deviceId !== confirmState.expectedDeviceId) || authState.readOnly || !anyBackendConnected) {
-            setConfirmState(null);
+            setConfirmDialog(prev => ({ ...prev, open: false }));
             setConfirmBusy(false);
             return;
           }
@@ -9629,7 +9654,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           transcriptProjectionCacheRef.current?.evictThread(confirmState.thread.id);
           workspaceStores.receipt.getState().discardDeferredErrorsForThread(confirmState.thread.id);
           const task = sidebar.deleteThread({ id: confirmState.thread.id, title: confirmState.thread.title });
-          void task.then(() => setConfirmState(null)).finally(() => setConfirmBusy(false));
+          void task.then(() => setConfirmDialog(prev => ({ ...prev, open: false }))).finally(() => setConfirmBusy(false));
         }}
       />
       <ContainerDialog

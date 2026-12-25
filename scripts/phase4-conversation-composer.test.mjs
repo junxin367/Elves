@@ -12591,17 +12591,87 @@ test("[LP-0547] warmSessionOnInput：90 秒节流续期、10 项前置门控（�
   fxUnified.composer.dispose();
 });
 
-// 尾项接线核对（LP-0198 删除确认弹窗文案/按钮/confirming 锁 + LP-0518 projectPendingReceipts 透传）
-test("[LP-0198/LP-0518] WorkspaceRootApp 删除确认弹窗文案与 confirming 锁及 projectPendingReceipts 透传选项", () => {
+// 尾项接线核对（LP-0198 删除确认弹窗文案/按钮/confirming 锁 + 退场期保留载荷不闪变「退出」 + LP-0518 projectPendingReceipts 透传）
+test("[LP-0198/LP-0518] WorkspaceRootApp 删除确认弹窗文案与 confirming 锁及 projectPendingReceipts 透传选项", async () => {
   const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+  const server = await getComposerSsrServer();
+  const rootMod = await server.ssrLoadModule("/src/workspace/WorkspaceRootApp.tsx");
+  assert.equal(typeof rootMod.resolveRootConfirmDialogContent, "function", "WorkspaceRootApp 须导出 resolveRootConfirmDialogContent");
+
   assert.match(
     rootSrc,
     /将永久删除「\$\{confirmState\.thread\.title \|\| "未命名会话"\}」及其原生会话历史与草稿，不可恢复；项目文件不受影响。/,
     "LP-0198：主会话删除确认文案须保留永久删除、原生会话历史与草稿、不可恢复与项目文件不受影响",
   );
-  assert.match(rootSrc, /confirmState\?\.kind === "delete"[\s\S]{0,40}"删除会话"/, "LP-0198：删除确认主按钮文案须为「删除会话」");
+  assert.match(rootSrc, /case "delete":[\s\S]{0,360}confirmLabel:\s*"删除会话"/, "LP-0198：删除确认主按钮文案须为「删除会话」");
   assert.match(rootSrc, /beginDeletionConfirm\(/, "LP-0198：打开删除确认弹窗前须登记 confirming 锁");
   assert.match(rootSrc, /cancelDeletionConfirm\(/, "LP-0198：取消或退出删除确认弹窗须释放 confirming 锁");
+  // 退场期间仅置 open: false 保留 payload，严禁 setConfirmState(null) 或无条件兜底「退出」。
+  assert.doesNotMatch(rootSrc, /setConfirmState\(null\)/, "关闭确认弹窗时不得清空 payload，须保留退场期原内容");
+  assert.match(rootSrc, /setConfirmDialog\(prev => \(\{ \.\.\.prev, open: false \}\)\)/, "关闭确认弹窗时须仅将 open 置为 false");
+  assert.match(rootSrc, /if \(!open && confirmDialog\.open && !confirmBusy\)/, "退场期间重复触发 onOpenChange(false) 不得重复结算取消");
+  assert.match(rootSrc, /if \(!confirmDialog\.open \|\| !confirmState \|\| confirmBusy\) return;/, "退场期间触发 onConfirm 不得执行副作用");
+
+  const emptyContent = rootMod.resolveRootConfirmDialogContent(null);
+  assert.equal(emptyContent.title, "", "无载荷时不得兜底渲染「退出」标题");
+  assert.equal(emptyContent.confirmLabel, "", "无载荷时不得兜底渲染「退出」按钮");
+  assert.equal(emptyContent.description, null, "无载荷时不得兜底渲染退出说明");
+  assert.equal(emptyContent.tone, "info");
+
+  const deleteContent = rootMod.resolveRootConfirmDialogContent({
+    kind: "delete",
+    thread: { id: "th-1", title: "测试会话" },
+  });
+  assert.equal(deleteContent.tone, "danger");
+  assert.equal(deleteContent.title, "删除会话");
+  assert.equal(deleteContent.confirmLabel, "删除会话");
+  assert.equal(deleteContent.description, "将永久删除「测试会话」及其原生会话历史与草稿，不可恢复；项目文件不受影响。");
+
+  const untitledDeleteContent = rootMod.resolveRootConfirmDialogContent({
+    kind: "delete",
+    thread: { id: "th-2", title: "" },
+  });
+  assert.equal(untitledDeleteContent.description, "将永久删除「未命名会话」及其原生会话历史与草稿，不可恢复；项目文件不受影响。");
+
+  const removeContent = rootMod.resolveRootConfirmDialogContent({
+    kind: "remove-project",
+    project: { id: "proj-1", name: "示例项目", path: "E:/code/demo" },
+  });
+  assert.equal(removeContent.tone, "danger");
+  assert.equal(removeContent.title, "移除项目");
+  assert.equal(removeContent.confirmLabel, "移除");
+
+  const trustContent = rootMod.resolveRootConfirmDialogContent({
+    kind: "claude-project-trust",
+    instanceLabel: "Claude 本机",
+    trustPath: "E:/code/demo",
+  });
+  assert.equal(trustContent.tone, "warning");
+  assert.equal(trustContent.title, "信任 Claude 项目目录");
+  assert.equal(trustContent.confirmLabel, "信任并继续");
+
+  const protocolContent = rootMod.resolveRootConfirmDialogContent({
+    kind: "protocol",
+    title: "解除压缩锁定",
+    body: "确认解除？",
+    confirmLabel: "解除锁定",
+    danger: true,
+    className: "compaction-unlock",
+  });
+  assert.equal(protocolContent.tone, "danger");
+  assert.equal(protocolContent.title, "解除压缩锁定");
+  assert.equal(protocolContent.confirmLabel, "解除锁定");
+  assert.equal(protocolContent.className, "compaction-unlock");
+
+  const logoutContent = rootMod.resolveRootConfirmDialogContent({
+    kind: "logout",
+    expectedDeviceId: "dev-1",
+  });
+  assert.equal(logoutContent.tone, "danger");
+  assert.equal(logoutContent.title, "退出");
+  assert.equal(logoutContent.confirmLabel, "退出");
+  assert.equal(logoutContent.description, "将撤销当前浏览器的访问授权；再次进入需要重新输入访问密钥。");
+
   assert.match(
     rootSrc,
     /projectPendingReceipts\(receiptOwner\?\.pending,\s*\{[\s\S]{0,220}currentDeviceId[\s\S]{0,220}backend[\s\S]{0,220}instanceDisabled/,
