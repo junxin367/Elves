@@ -54,7 +54,7 @@ export function getVisualViewportHorizontalRect(fallbackWidth = 1366): Horizonta
  * 用户要求通用菜单按可视区域左 65% / 右 35% 展开：
  * - 入口中心 < 可视区域左边界 + 可视区域宽度 × 0.65 -> "start"（左边缘对齐入口左边缘，向右展开）；
  * - 入口中心 >= 分界（含恰好位于 65% 分界）-> "end"（右边缘对齐入口右边缘，向左展开）。
- * 例外（会话主菜单主区域内 12px 定位、Open in 固定向左等）见 docs/product-standards/core/product-behavior.md。
+ * 例外（会话主菜单主区域内 12px 定位、Open in 固定向左等）见 docs/product-standards/core/components.md#已有特殊定位规则。
  */
 export function menuHorizontalAlign(anchor: HorizontalAnchorRect, viewport: HorizontalViewportRect): MenuHorizontalAlign {
   const boundary = viewport.left + viewport.width * MENU_HORIZONTAL_BOUNDARY_RATIO;

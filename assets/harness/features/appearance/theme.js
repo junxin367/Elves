@@ -1099,7 +1099,7 @@ function appearanceHslToHex(h, s, l) {
   const p = 2 * lig - q;
   return appearanceRgbToHex(hue2rgb(p, q, hue + 1 / 3) * 255, hue2rgb(p, q, hue) * 255, hue2rgb(p, q, hue - 1 / 3) * 255);
 }
-// 用户确认采用“极性固定 + 明暗视觉适应”按钮配色方案（与 DESIGN.md 普通 Button 规范及 product-behavior.md 同步）：
+// 用户确认采用“极性固定 + 明暗视觉适应”按钮配色方案（与 DESIGN.md 普通 Button 规范及 docs/product-standards/core/settings.md#普通主按钮文字与状态层 同步）：
 // - 按钮浅字/深字极性仅由配置底色 B 决定，跨浅色/深色背景永不翻转；
 // - 宿主页面背景亮度 L(G) 仅通过单一连续因子 darkAdapt（L<=0.18 为 1，L>=0.35 为 0）调节明暗视觉适应：
 //   浅底保持 Apple HIG 般的脆亮纯白与鲜明原色，深底启用柔和同色柔白与死区/荧光护栏去眩光；

@@ -82,7 +82,7 @@ Android 网页的 GET `/api/session` 和 `/api/channels` 请求会附加单独�
 
 ### 内置浏览器的文件刷新
 
-文件读取及网络诊断展示遵循[正文文件引用与浏览器规则](product-standards/core/product-behavior.md#正文文件引用右键菜单)。排查时区分底部工具栏“刷新”和页面自身刷新，并记录首次读取与刷新各自的结果。
+文件读取及网络诊断展示遵循[Android 内置浏览器与网络诊断](product-standards/clients/mobile-web-pwa-android.md#android-内置浏览器与网络诊断)。排查时区分底部工具栏“刷新”和页面自身刷新，并记录首次读取与刷新各自的结果。
 
 `native.browser.document` 的 `phase=response`、`status`、`bytes` 表示原生已取得文件响应状态及完整正文长度；`phase=failure` 记录受控错误类别，不记录文件内容、完整路径或凭据。此事件不能单独证明 WebView 已完成渲染。`native.browser.page` 的 `complete` 仅表示页面回调结束，不能据此推断 HTTP `200`；网络面板的“未确认”表示没有取得实际状态，须结合主文档错误、原生文件响应及隧道事件判断。
 

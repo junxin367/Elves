@@ -10,7 +10,7 @@
 - 未知费用仍显示 `—`，极小非零费用显示 `<$0.0001`，真实零值保留；不显示单价、公式或介绍。
 - 悬停、点击固定、键盘关闭、文本选择复制及原位数据更新沿用共享交互；新轮次尚无统计时关闭旧详情。
 
-主规则维护于[会话 Token 统计 hover](../product-standards/core/product-behavior.md#会话-token-统计-hover)，实现和样式处保留用户要求注释。
+主规则维护于[会话 Token 统计 hover](../product-standards/sessions/usage.md#会话-token-统计-hover)，实现和样式处保留用户要求注释。
 
 ## 验证结果
 

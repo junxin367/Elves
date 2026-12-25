@@ -2,7 +2,7 @@
 
 2026-11-28。**用户已确认按下列顺序实施；本机和远程文件面板均不提供“下载原文件”入口。** 下表保留设计目标，不把源码接入或本机自动化测试等同于公网、安装版或 Android 真机验收。
 
-后续用户调整了图片和音视频的交互：直接在文件页内显示并按标签可用宽高适配，不再通过独立按钮进入预览弹窗。当前规则以[文件页内的图片与媒体](product-standards/core/product-behavior.md#文件页内的图片与媒体)为准；下文关于“查看原图”与播放入口的描述保留为首版方案记录。
+后续用户调整了图片和音视频的交互：直接在文件页内显示并按标签可用宽高适配，不再通过独立按钮进入预览弹窗。当前规则以[文件页内的图片与媒体](product-standards/sessions/files.md#文件页内的图片与媒体)为准；下文关于“查看原图”与播放入口的描述保留为首版方案记录。
 
 ## 用户打开的到底是哪份文件
 
@@ -73,11 +73,11 @@ HTML、XML 和脚本在“查看源码”里仍是文本，不在已授权工作
 
 后续设备验证应使用隔离测试项目，不为验收而打开用户正式远程入口；按[工作区工具的内容查看规则](product-standards/sessions/workspace-tools-and-side-sessions.md#内容查看)分别记录实际使用的客户端、线路和编码。
 
-当前实现和既有规则：[文件面板](../assets/harness/session-files.js)、[项目范围与文件读取](../crates/elves-harness/src/workspace.rs)、[Office 与 PDF 解析预算](../crates/elves-harness/src/document_preview.rs)、[图片缩略图](../crates/elves-harness/src/image_preview.rs)、[工作区工具](product-standards/sessions/workspace-tools-and-side-sessions.md#文件与正文引用)、[视频交互](product-standards/core/product-behavior.md#会话视频预览)、[本机窗口](product-standards/clients/windows-workspace.md#启动与本机工作区)。
+当前实现和既有规则：[文件面板](../assets/harness/session-files.js)、[项目范围与文件读取](../crates/elves-harness/src/workspace.rs)、[Office 与 PDF 解析预算](../crates/elves-harness/src/document_preview.rs)、[图片缩略图](../crates/elves-harness/src/image_preview.rs)、[工作区工具](product-standards/sessions/workspace-tools-and-side-sessions.md#文件与正文引用)、[视频交互](product-standards/sessions/files.md#会话视频预览)、[本机窗口](product-standards/clients/windows-workspace.md#启动与本机工作区)。
 
 ## 后续页内媒体调整与验证
 
-用户要求本机与远程都直接在文件页查看图片、播放视频，并随标签大小适配。规则已归入[文件页内的图片与媒体](product-standards/core/product-behavior.md#文件页内的图片与媒体)。实现移除了中转按钮和文件媒体弹窗，复用图片缩放手势，播放器按容器与真实画面比例计算尺寸；聊天正文预览继续使用原有弹窗。
+用户要求本机与远程都直接在文件页查看图片、播放视频，并随标签大小适配。规则已归入[文件页内的图片与媒体](product-standards/sessions/files.md#文件页内的图片与媒体)。实现移除了中转按钮和文件媒体弹窗，复用图片缩放手势，播放器按容器与真实画面比例计算尺寸；聊天正文预览继续使用原有弹窗。
 
 参考本机安装的 Codex App `26.1120.6357.0`，不是对全网最新版本或运行界面的判断。包内 `webview/assets/async/696149.6964b1f770.js` 的文件预览分支直接挂载图片，并向媒体组件传入 `videoSizing:"container"`；`429508.1427cfcd51.js` 的 `i3yT` 图片组件使用 `max-h-full max-w-full object-contain`。两份脚本的实际 SHA-256 均与 ASAR 记录一致。REA 清单沿用该安装包的摘要 `c524092e7df40f372081771fe2afe1b2fdf4920c6df014c5432b4517a5330ba0`，清单记录的 8 项外置原生文件摘要矛盾未用于本次界面判断。
 
@@ -88,6 +88,6 @@ HTML、XML 和脚本在“查看源码”里仍是文本，不在已授权工作
 
 ## 不支持预览的居中缺省状态
 
-用户确认效果稿后，文件接口返回 `unsupported`／`binary` 的页面已接入居中图标、标题及原因，规则见[文件无法预览时的展示](product-standards/core/product-behavior.md#文件无法预览时的展示)。保留文件信息栏；首次读取、缓存复读和异步完成均不会重复出现顶部提示。超限、加密及解析失败保留实际原因，现有文本查看和旧服务升级引导保持可用。
+用户确认效果稿后，文件接口返回 `unsupported`／`binary` 的页面已接入居中图标、标题及原因，规则见[文件无法预览时的展示](product-standards/sessions/files.md#文件无法预览时的展示)。保留文件信息栏；首次读取、缓存复读和异步完成均不会重复出现顶部提示。超限、加密及解析失败保留实际原因，现有文本查看和旧服务升级引导保持可用。
 
 资源门禁及 55 项相关前端回归通过。使用真实文件页组件和隔离响应，在 Chrome 完成 33 项检查，覆盖浅深主题、窄标签、程序默认字号下的确认稿尺寸、缓存复读、具体原因、PDF／表格文本回退、未知格式、HTML 文字安全、长原因滚动及正常文件切换。临时检查脚本不保留；本次未构建或安装客户端，不作为原生窗口或 Android 真机验收。

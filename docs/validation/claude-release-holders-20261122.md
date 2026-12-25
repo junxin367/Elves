@@ -1,6 +1,6 @@
 # “关闭其他占用”与被占用时的 Open in 真实环境验收（2026-11-22）
 
-本记录接在[Claude Agent SDK 传输真实环境验收](claude-sdk-transport-20261122.md)之后：使用者编译试用新版后提出两点，一是占用提示只有“重试”，不知道是谁在占用时无法继续使用；二是 Claude 会话被占用时 Open in 入口消失。实现见[会话被其他应用持有](../product-standards/core/product-behavior.md#会话被其他应用持有)和[Harness 架构](../harness-architecture.md#claude-执行引擎)。
+本记录接在[Claude Agent SDK 传输真实环境验收](claude-sdk-transport-20261122.md)之后：使用者编译试用新版后提出两点，一是占用提示只有“重试”，不知道是谁在占用时无法继续使用；二是 Claude 会话被占用时 Open in 入口消失。实现见[会话被其他应用持有](../product-standards/sessions/lifecycle.md#会话被其他应用持有)和[Harness 架构](../harness-architecture.md#claude-执行引擎)。
 
 ## 验收环境
 

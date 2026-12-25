@@ -2000,7 +2000,7 @@ function VirtualizedTranscriptCore<T extends TranscriptRowItem = TranscriptRowIt
         <div data-role="response-spacer" aria-hidden="true" className="pointer-events-none w-full shrink-0" style={spacerStyle} />
       </div>
 
-      {/* 用户要求（docs/product-standards/core/product-behavior.md 第 84-87 行 & conversation.css:478,480）：
+      {/* 用户要求（docs/product-standards/sessions/conversation.md#消息区跳转按钮 & conversation.css:478,480）：
           消息区底部圆形跳转按钮对齐消息列/输入框内容中轴、外边框统一 1.5px；执行中显示三个 3.5px 流体波浪圆点（柔和前景色），
           其余状态显示向下箭头，严格遵守 prefers-reduced-motion 降级静止，显现阈值 > 100px 且与 autoFollow 解耦。 */}
       {showButton ? (

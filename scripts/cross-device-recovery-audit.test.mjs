@@ -1359,7 +1359,7 @@ test("LP-0316：AGY 必填单选与 qN_other 保持共存不致校验死锁，�
   assert.deepEqual(validation.content, { q1: "1", q1_other: "附加签名" });
 });
 
-// LP-0442：按 6072e9be6 approval-deck-render.js:75-162,270-299 与 product-behavior.md:130
+// LP-0442：按 6072e9be6 approval-deck-render.js:75-162,270-299 与 docs/product-standards/sessions/messaging.md#问答与审核弹窗停靠与输入区联动
 test("LP-0442：收起胶囊单题/多题/多请求计数与审核身份前缀、无障碍标签及多请求切换条对齐", async () => {
   const server = await getWorkspaceSsrServer();
   const { ApprovalDock } = await server.ssrLoadModule("/src/workspace/conversation/ApprovalDock.tsx");
@@ -1374,7 +1374,7 @@ test("LP-0442：收起胶囊单题/多题/多请求计数与审核身份前缀�
   assert.ok(singleEmptyQHtml.includes('aria-label="展开待回答：请回答当前问题"'), "问答收起胶囊须设置 aria-label「展开待回答：…」");
   assert.ok(singleEmptyQHtml.includes('aria-label="展开卡片"'), "收起胶囊展开按钮须设置 aria-label「展开卡片」");
 
-  // 2) 单题多请求问答收起胶囊：显示「项 1/2」（规范 product-behavior.md:130）
+  // 2) 单题多请求问答收起胶囊：显示「项 1/2」（规范 docs/product-standards/sessions/messaging.md#问答与审核弹窗停靠与输入区联动）
   const singleMultiReqHtml = renderDockMarkup(ApprovalDock, {
     mode: "manual-collapse",
     questions: [{ id: "q-m1", questions: [{ id: "f1", prompt: "是否发布？" }] }],

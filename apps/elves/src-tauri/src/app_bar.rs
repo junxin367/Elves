@@ -808,7 +808,7 @@ unsafe fn paint(hwnd: HWND) {
                 // 左侧固定保留“Elves”（33..80px）及“文件/帮助”（88..184px），在“帮助”右侧直接绘制无底框圆点 + 文字；
                 // 带有点击动作（如就绪态点击即复制、失败态点击查看原因）时，仅内容紧致热区呈现悬停/按压底色并响应点击，
                 // 右侧其余空白区域继续透传窗口拖动与双击最大化，窄窗自动省略不挤压右侧 138px 窗口按钮。
-                // 同步核对：desktop.rs DevtoolsDebugState 与 docs/product-standards/core/product-behavior.md。
+                // 同步核对：desktop.rs DevtoolsDebugState 与 docs/product-standards/clients/windows-workspace.md#elves-原生文件与帮助菜单。
                 if let Some(rendered) = status.as_ref() {
                     let text_width = measure_status_text_width(memory, &rendered.text);
                     if let Some(layout) =

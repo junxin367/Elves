@@ -1,7 +1,7 @@
 // 过程摘要 / 活动分组流式平滑模型（N1-D 840ms 档：840ms dwell / 320ms idle-gap / 560ms exit / 120ms delay + 680ms enter）。
 // 零 DOM、零 React 依赖，可由 Node 单测直接导入并与 React 视图层共用同一真源。
 
-// 用户确认 N1-D 840ms 档方案（2026-12-23 由原 0.5× 1680ms 等比收回至 1× 节奏，docs/product-standards/core/product-behavior.md 第 80 行）：
+// 用户确认 N1-D 840ms 档方案（2026-12-23 由原 0.5× 1680ms 等比收回至 1× 节奏，docs/product-standards/sessions/conversation.md#流式展示与滚动跟随）：
 // 折叠过程分组摘要行跨步骤切换至少停留 840ms（覆盖 120ms + 680ms = 800ms 完整过渡并留 40ms 余量，避免打断闪烁；
 // 停留期内仅覆盖保留最新一次状态，不排队不积压；<=12ms 容差直接提交，定时器偏差 <=10ms 不重建）；
 // 非思考项完成后的空窗兜底「正在思考」延迟 320ms 显现以吸收短间隙闪烁；

@@ -1,6 +1,6 @@
 # Codex 与 AGY 后台任务识别修复验证
 
-产品约定见[后台任务展示](../product-standards/core/product-behavior.md#后台任务展示)。本次不涉及定时任务、协议代理、安装迁移或真实任务停止。
+产品约定见[后台任务展示](../product-standards/sessions/conversation.md#后台任务展示)。本次不涉及定时任务、协议代理、安装迁移或真实任务停止。
 
 ## AGY
 

@@ -861,7 +861,7 @@ test("源码合规守卫：严禁 OPT-016 / OPT-020 / 代理管理器泄露 / �
   assert.match(
     sidebarSource,
     /menuLabel="会话实例多选筛选"[\s\S]{0,160}searchMode="off"|searchMode="off"[\s\S]{0,160}menuLabel="会话实例多选筛选"/,
-    '实例筛选菜单必须固定 searchMode="off"（product-behavior.md:176）',
+    '实例筛选菜单必须固定 searchMode="off"（docs/product-standards/core/components.md#菜单搜索框）',
   );
   assert.doesNotMatch(appSource, /id="thread-state"/, "UI-001：顶栏严禁恢复 #thread-state 状态图标");
 

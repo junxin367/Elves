@@ -2,7 +2,7 @@
 
 本目录存放 Harness 与独立代理管理器共用基础 UI 组件的独立 HTML 效果稿，可直接用浏览器打开查阅各档位、状态与视觉对照。
 
-> 说明：本目录效果稿用于设计对照与归档参考；实际组件行为、尺寸与验收口径以根目录 [DESIGN.md](../../DESIGN.md)、[产品行为与交互规范](../product-standards/core/product-behavior.md) 及 [工作区前端架构与公共组件](../product-standards/frontend/workspace-architecture-and-components.md) 为准。
+> 说明：本目录效果稿用于设计对照与归档参考；实际组件行为、尺寸与验收口径以根目录 [DESIGN.md](../../DESIGN.md)、[公共控件规范](../product-standards/core/components.md) 及 [工作区前端架构与公共组件](../product-standards/frontend/workspace-architecture-and-components.md) 为准。
 
 | 效果稿 | 对应组件 | 存档说明 |
 | --- | --- | --- |

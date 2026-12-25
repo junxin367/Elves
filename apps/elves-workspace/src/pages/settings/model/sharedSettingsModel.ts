@@ -34,7 +34,7 @@ function normalizeRevision(value: number | null | undefined): number | null {
 }
 
 /**
- * 共享设置 revision 冲突检测器（同步 product-behavior.md 共享设置约束）：
+ * 共享设置 revision 冲突检测器（同步 docs/product-standards/core/settings.md#共享设置与同步）：
  * - 当 serverRevision !== localRevision（或服务 epoch 变更）且存在未保存本地草稿时，
  *   必须返回 hasConflict=true、canAutoApplyServer=false、action="prompt-merge"，严禁静默覆盖用户输入；
  * - 无本地草稿且服务端版本前进时返回 auto-refresh；无草稿且乱序旧快照到达时返回 ignore-stale。

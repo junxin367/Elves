@@ -511,7 +511,7 @@ export function formatScheduledTime(value, now = Date.now()) {
 // - 当天（dayDiff === 0）：HH:mm；
 // - 当前本地本周内早于今天的日期（dayDiff < 0 且距今天数 <= 本周已过天数 (current.getDay() + 6) % 7）：星期XHH:mm；
 // - 上周及更早（含跨年，例如周一时上周四不显示星期四）或异常未来时间（dayDiff > 0）：M月D日 HH:mm；
-// 跨年不追加年份，hover title 统一保留完整 YYYY-MM-DD HH:mm:ss（与产品规范 product-behavior.md 保持同步）。
+// 跨年不追加年份，hover title 统一保留完整 YYYY-MM-DD HH:mm:ss（与产品规范 docs/product-standards/sessions/usage.md#统一-token-与时间格式化 保持同步）。
 /**
  * @param {number | Date | null | undefined} value
  * @param {number | Date} [now]

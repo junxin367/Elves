@@ -3526,7 +3526,7 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
       }
     }
 
-    // 用户要求（OPT-034 & product-behavior.md 会话任务清单恢复）：
+    // 用户要求（OPT-034 & docs/product-standards/sessions/conversation.md#会话任务清单恢复）：
     // Codex 与 Antigravity 按轮次渲染各自 turn.plan；Claude 仅在最新真实轮次尾部展示会话级最新清单（优先 sessionPlan，明确空数组表示清空）。
     // 用户要求（2026-12-22）：运行中存在待生效引导消息（pendingSteering，仅 Antigravity 产生）时，
     // 任务清单固定置于引导消息与承接的 pending-thinking 指示器下方（本轮最底部），避免引导转正后跨过任务清单从下方跳到上方。
@@ -4092,7 +4092,7 @@ export function projectQueuedMessages(list: readonly ThreadQueueMessage[] | unde
   const receiptStateRaw = readNonEmptyString(activeReceipt?.receiptState) ?? readNonEmptyString(activeReceipt?.state) ?? "";
   const isQueueWriteAction = receiptAction === "steerQueued" || receiptAction === "pauseQueued" || receiptAction === "resumeQueued";
   const confirmedMessages = options.confirmedMessages;
-  // 用户要求（2026-12-23）：对齐旧界面 queue.js（6072e9be6）与 product-behavior.md，
+  // 用户要求（2026-12-23）：对齐旧界面 queue.js（6072e9be6）与 docs/product-standards/sessions/messaging.md#会话操作回执的归属，
   // Claude 引导取得受理证据（accepted）且已进入已确认展示池后立即移除排队行，不再等到 CLI 真正读到；
   // 仅隐藏已确认展示的 accepted 行，未受理（queued/paused/待确认）或无已确认记录时保持展示。
   const visibleList = confirmedMessages?.length ? (list ?? []).filter(msg => !isQueueMessageInTranscript(confirmedMessages, threadId, msg)) : (list ?? []);

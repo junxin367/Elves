@@ -1224,7 +1224,7 @@ const ANTIGRAVITY_SKU_WORDS: &[&str] = &[
 /// 统一规则未命中时，按 AGY 原生命名 `<基础型号>[-服务标签]-<思考深度>` 剥离至多
 /// [`ANTIGRAVITY_MAX_SERVING_TAGS`] 个服务标签后重查（`gemini-4-hydrogen-tiered` → `gemini-4-hydrogen`）。
 /// 必须保留的边界：价格表已收录带标签的完整名称时先用它；型号代号与版本号永不剥离，不猜新型号；
-/// 规则变更须同步 docs/product-standards/core/product-behavior.md「费用复用项目统一的公开模型价格表」一段。
+/// 规则变更须同步 docs/product-standards/sessions/usage.md#费用估算与耗时指标。
 pub(crate) fn lookup_antigravity<'a>(models: &'a Value, model: &str) -> Option<&'a Value> {
     if let Some(row) = lookup(models, model) {
         return Some(row);

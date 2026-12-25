@@ -340,7 +340,7 @@ export function focusInvalidElicitationField(
   return true;
 }
 
-// 按基线 6072e9be6（conversation.css:1319-1321 & docs/product-standards/core/product-behavior.md）恢复：
+// 按基线 6072e9be6（conversation.css:1319-1321 & docs/product-standards/sessions/messaging.md#原生问答表单与回答恢复）恢复：
 // 提问卡片与已回答用户气泡共用绿色 4px 圆角行内推荐徽标，严禁改用 inline-flex flex-wrap 容器，
 // 以免选项文字较长时 Flexbox 将整个文字块或后置标签挤成单独一行。
 export function QuestionRecBadge({ position }: { readonly position: "prefix" | "suffix" }) {

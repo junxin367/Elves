@@ -1,6 +1,6 @@
 # 协议代理上下文压缩与历史恢复
 
-本文只说明已启用的本地协议代理如何处理压缩及压缩后的请求。工作区的压缩入口、实例配置及可用能力见 [Elves 产品规范](product-standards/core/product-behavior.md#实例模型与压缩)。改造前问题和实测见 [2026-08-03 至 2026-08-05 历史验证](validation/context-compaction-20260803-20260805.md)。
+本文只说明已启用的本地协议代理如何处理压缩及压缩后的请求。工作区的压缩入口、实例配置及可用能力见 [Elves 产品规范](product-standards/core/instances.md#实例模型与压缩)。改造前问题和实测见 [2026-08-03 至 2026-08-05 历史验证](validation/context-compaction-20260803-20260805.md)。
 
 ## 目标
 

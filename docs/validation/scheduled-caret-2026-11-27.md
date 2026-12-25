@@ -4,7 +4,7 @@
 
 ## 行为
 
-按[会话定时发送规范](../product-standards/core/product-behavior.md#会话定时发送)，定时标签保持在内容最前方：
+按[会话定时发送规范](../product-standards/sessions/messaging.md#会话定时发送)，定时标签保持在内容最前方：
 
 - 空内容确认时间后，光标位于标签后，可直接输入正文。
 - 已有内容确认时间后，正文光标或选区保持原位置，包括多行文本和 Skill 前后边界。

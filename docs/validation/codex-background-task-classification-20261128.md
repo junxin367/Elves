@@ -1,6 +1,6 @@
 # Codex 普通命令误收为后台任务
 
-产品规则见[后台任务展示](../product-standards/core/product-behavior.md#后台任务展示)。
+产品规则见[后台任务展示](../product-standards/sessions/conversation.md#后台任务展示)。
 
 ## 问题与证据
 

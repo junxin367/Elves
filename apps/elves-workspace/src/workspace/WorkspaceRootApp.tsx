@@ -3589,7 +3589,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     });
   }, [creating, mainTargetActivity, mainTargetPending, rawReceiptOwner, selectedThreadId]);
   const transportConnected = sessionState.transportConnected === true;
-  // 按 6072e9be6 恢复（UI-023 / composer.js:128 & product-behavior.md 远程项目视图）：
+  // 按 6072e9be6 恢复（UI-023 / composer.js:128 & docs/product-standards/core/product-behavior.md#远程项目视图）：
   // 输入区连接态仅反映前后端服务通道与目标后端在线态，不得将新建态「暂无已启用/已探测就绪实例」混同为网络连接中断；
   // 当服务在线且至少一个后端引擎就绪、仅当前尚未启用或尚未选定就绪实例时保持在线态，交由实例停用横幅与发送门禁提示开启实例。
   const unreadyCreationWithOnlineService = creating && !mainInstanceState.creationInstanceReady && creationInstance?.ready !== true && transportConnected;
@@ -8591,7 +8591,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           onRemoveSkill: t => updateDraft(p => ({ ...p, skills: p.skills.filter(i => i.name !== t.name || i.path !== t.path) })),
           onRemoveInlineQuote: id => updateDraft(p => ({ ...p, inlineQuotes: p.inlineQuotes.filter(i => i.id !== id) })),
           onRemoveQuote: id => updateDraft(p => ({ ...p, quotes: p.quotes.filter(i => i.id !== id) })),
-          // 按 6072e9be6 恢复（LP-0120）：旧位置 scripts/quote-references.test.mjs:855 & product-behavior.md:842；仅清空顶部引用栏，绝不误删上传附件与正文行内短引用（inlineQuotes）。
+          // 按 6072e9be6 恢复（LP-0120）：旧位置 scripts/quote-references.test.mjs:855；规范见 docs/product-standards/sessions/composer.md#多源内容引用；仅清空顶部引用栏，绝不误删上传附件与正文行内短引用（inlineQuotes）。
           onClearAllQuotes: () => updateDraft(clearTopQuotesOnlyFromDraft),
           onRemoveAttachment: id => updateDraft(p => ({ ...p, attachments: p.attachments.filter(i => i.id !== id) })),
           onAddAttachments: (next, notice) => {

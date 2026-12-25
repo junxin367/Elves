@@ -1,5 +1,5 @@
 // 审批 / 提问三态停靠与 MCP Elicitation JSON Schema 动态表单校验纯 TS 模型（零 DOM/React 依赖）。
-// 对齐 assets/harness/features/elicitation-form.js 与 docs/product-standards/core/product-behavior.md。
+// 对齐 assets/harness/features/elicitation-form.js 与 docs/product-standards/sessions/messaging.md#原生问答表单与回答恢复。
 
 import {
   type ApprovalItemKind,
@@ -13,7 +13,7 @@ export * from "./approvalDialogHelpers";
 
 /* ---------- 1. 审批 / 提问三态停靠模型（ApprovalDock） ---------- */
 
-// 用户要求（docs/product-standards/core/product-behavior.md 第 124-131 行）：
+// 用户要求（docs/product-standards/sessions/messaging.md#问答与审核弹窗停靠与输入区联动）：
 // - 文档流 .composer-dock-stage 停靠零遮挡，手动折叠或聚焦收窄胶囊条固定高 38px；
 // - 移动端（<= 760px）底部触发条与按钮等高 34px；
 // - 多问题提问在非末题选中选项后 3 秒（3000ms）自动推进下一题，可随时取消。

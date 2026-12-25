@@ -139,7 +139,7 @@ runner 另保存主/控制两份普通草稿、unknown 锁定菜单、刷新后�
 - `imageFixture`：真实本机图片 `{path,sha256,size,name}`；`skill`：当前测试项目获准的 `{name,path,displayName}`。
 - `approvalUI`：已批准的具体 `{requestIncludes,buttonName}`；`questionUI`：`{fields:[{label,value}],submitName}`。不批准任意出现的工具或权限请求。
 - `projectFixture`：本轮专用 `{name,path}`，两者均含 runId。独立原生驱动通过受支持接口新建，不复用用户已有项目。
-- [侧栏视图及排序由同一 Harness 共享](product-standards/core/product-behavior.md#远程设置分类与实例配置)，临时搜索词只留在当前客户端。`project.search_preferences` 只在专用 Harness 上执行：记录原视图与搜索词，通过测试页面切换视图并核对刷新后保留，结束时在 `finally` 恢复。切换视图会写入该服务的共享设置；本案例不改变项目或会话的实际排序，不额外发送消息，也不把单页刷新结果当作跨设备同步证明。
+- [侧栏视图及排序由同一 Harness 共享](product-standards/core/settings.md#共享设置与同步)，临时搜索词只留在当前客户端。`project.search_preferences` 只在专用 Harness 上执行：记录原视图与搜索词，通过测试页面切换视图并核对刷新后保留，结束时在 `finally` 恢复。切换视图会写入该服务的共享设置；本案例不改变项目或会话的实际排序，不额外发送消息，也不把单页刷新结果当作跨设备同步证明。
 - `contextFixtures`：`{zeroKey,missingKey}` 指向两个本轮已登记且原生实际值分别为零/缺失的会话；夹具不存在时阻塞。
 - `readOnlyTab`：调用方明确绑定、正在显示同一专用 main ID 的真实只读授权页，用于独立提示词优化的权限检查，不修改授权。
 

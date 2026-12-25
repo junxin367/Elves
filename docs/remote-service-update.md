@@ -20,7 +20,7 @@ cargo check --workspace
 
 ## 安装与升级
 
-获得明确的升级要求后运行 `dist/windows/Elves-<版本>-windows-x64-setup.exe`。安装包通过同一程序的退出模式关闭 Harness 后再替换程序，一律放行：Codex 仍在执行时，任务留在 Elves 私有 Codex 服务里继续，新版本启动后自动接上；没有执行中的会话时 Codex 一并关闭。等待审批的轮次、随退出中断的任务和已保存待续的操作逐条写入安装日志。共享设置、密钥、设备授权及 WebView 数据保留。判定口径及安装日志的逐条提示，以[产品行为与交互规范](product-standards/core/product-behavior.md#elves-安装启动与-harness)中托盘退出与安装升级的约定为准。
+获得明确的升级要求后运行 `dist/windows/Elves-<版本>-windows-x64-setup.exe`。安装包通过同一程序的退出模式关闭 Harness 后再替换程序，一律放行：Codex 仍在执行时，任务留在 Elves 私有 Codex 服务里继续，新版本启动后自动接上；没有执行中的会话时 Codex 一并关闭。等待审批的轮次、随退出中断的任务和已保存待续的操作逐条写入安装日志。共享设置、密钥、设备授权及 WebView 数据保留。判定口径及安装日志的逐条提示，以[Windows 本机工作区](product-standards/clients/windows-workspace.md#托盘退出与安装升级)中托盘退出与安装升级的约定为准。
 
 关停判定由正在运行的旧版 Harness 做出，但不再决定能否安装：安装程序记下结论后一律自己关闭 Elves，不要求用户先退出。从尚未使用私有服务的旧版升级时，旧版的 Codex 是 stdio 子进程，执行中的任务无法交接，会随旧版一起中断；旧版也可能把没有执行的会话误判为执行中，安装日志会列出它的判断。完成这次升级后，执行中的 Codex 由 Elves 私有服务承载。本地代理与客户端是同一个 `elves.exe`，安装期间必须结束，经本地代理调用模型的任务在这段时间可能报错结束。
 

@@ -346,7 +346,7 @@ export function selectSideRecallableQueuedMessage<T extends Readonly<Record<stri
 }
 
 /**
- * 按 6072e9be6 恢复（LP-0120）：旧位置 scripts/quote-references.test.mjs:855 & docs/product-standards/core/product-behavior.md:842。
+ * 按 6072e9be6 恢复（LP-0120）：旧位置 scripts/quote-references.test.mjs:855；规范见 docs/product-standards/sessions/composer.md#多源内容引用。
  * 点击顶部引用栏「清空引用」仅清空顶部 quotes，绝不误删上传附件与正文行内短引用（inlineQuotes）。
  */
 export function clearTopQuotesOnlyFromDraft<T extends { readonly quotes: readonly unknown[] }>(draft: T): T {

@@ -326,7 +326,7 @@ function isInteractiveDescendantEvent(target: EventTarget | null, currentTarget:
 /**
  * 基于 `@tanstack/react-virtual` 的侧栏扁平化虚拟列表引擎。
  *
- * 严格遵循 `docs/product-standards/core/product-behavior.md` 第 35 行与 DESIGN.md 交互规范：
+ * 严格遵循 `docs/product-standards/core/product-behavior.md#操作控件与内容的文字选择` 与 DESIGN.md 交互规范：
  * - 通过 `flattenSidebarTree` 在 O(N) 确定性展平置顶分组、项目分组标题与会话行；
  * - 轻量固定行高估计叠加 `measureElement` 动态测量，支持上千会话 60fps 流畅滚动；
  * - 所有操作行与标题控件统一应用 `select-none`（含 `-webkit-user-select: none`）禁选文字；

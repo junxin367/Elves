@@ -5,7 +5,7 @@ import { type TrackedSubScrollerController, createTrackedSubScrollerController }
 
 /**
  * 会话轮次尾部任务清单卡片（OPT-034 方案 A + 贯通图标删除线）：
- * - 用户要求（product-behavior.md 会话任务清单恢复）：
+ * - 用户要求（docs/product-standards/sessions/conversation.md#会话任务清单恢复）：
  *   1) 仅统计原生计划快照（不从正文推测），全实例默认收起，按内容宽度占位（fit-content，上限 100%）；
  *   2) PC 端（hover:hover 且 pointer:fine）展开最小宽度 min(350px, 100%)、明细区高上限 120px、右侧留白 50px；
  *   3) 折叠行仅保留 aria-label 不设冗余 title，标题禁选、展开正文可选；

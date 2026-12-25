@@ -5390,7 +5390,7 @@ test("[LP-0139] Claude 自动续跑提示、后台任务摘要、本地命令与
 });
 
 test("[LP-0265] Claude 模型/等级变更行与首次生效插在问题前、中途变更保原位且重绘不重复（搬自 05-goal-queue-compaction.case.mjs:4212,4253）", () => {
-  // 1) C2-0514（:4212）：纯思考深度变更不显假模型切换，Codex 切换保留压缩提示，enableTooltip=false 保留原生 title 悬停（product-behavior.md:636）
+  // 1) C2-0514（:4212）：纯思考深度变更不显假模型切换，Codex 切换保留压缩提示，enableTooltip=false 保留原生 title 悬停（docs/product-standards/core/settings.md#设置文案与状态口径）
   const effort = viewProjectors.buildTranscriptEventPresentation({
     id: "effort",
     type: "modelChanged",

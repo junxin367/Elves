@@ -4,7 +4,7 @@
  * 由 workspace-app.css 导入。
  *
  * 用户要求（2026-12-16）：检查并补齐整个 UI 的动画规则，新旧动画口径以基线 6072e9be6 为准；产品规范见
- * docs/product-standards/core/product-behavior.md 第 66 行（过程行渐缓与柔和淡换）、第 92 行（过程运行态克制微动效）与 DESIGN.md 第 8 章。
+ * docs/product-standards/sessions/conversation.md#流式展示与滚动跟随（过程行渐缓与柔和淡换）、docs/product-standards/sessions/conversation.md#会话正文过程图标与发送中指示（过程运行态克制微动效）与 DESIGN.md 第 8 章。
  * 必须保留的约束：
  * 1. 运行态微动效只在 .command-group[data-running="true"] / .skill-read-item[data-running="true"] 期间呈现，结束态立即回归纯净静态线框；
  * 2. 全部动画在 prefers-reduced-motion: reduce 下关闭（流光文字回退为继承色，技能卡保留静态柔光）；

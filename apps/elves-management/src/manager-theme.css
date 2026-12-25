@@ -111,7 +111,7 @@
     --button-active: color-mix(in srgb, hsl(var(--primary)) 82%, hsl(var(--primary-foreground)));
     --button-outline: transparent;
 
-    /* 顶部 Toast（#notice）对齐 product-behavior.md：普通提示由当前背景与强调色派生，错误提示使用独立语义红。 */
+    /* 顶部 Toast（#notice）对齐 docs/product-standards/core/settings.md#外观与主题：普通提示由当前背景与强调色派生，错误提示使用独立语义红。 */
     --notice-bg: color-mix(in srgb, hsl(var(--primary)) 12%, hsl(var(--popover)));
     --notice-text: hsl(var(--foreground));
     --notice-border: color-mix(in srgb, hsl(var(--primary)) 45%, hsl(var(--border)));

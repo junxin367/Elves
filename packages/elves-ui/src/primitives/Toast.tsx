@@ -307,7 +307,7 @@ const toastVariantStyles: Record<NormalizedToastVariant, { container: string }> 
  * 2) 四边边框粗细统一为 1px，不再加粗左侧边框；圆角 12px，阴影 0 8px 28px #0004，max-height 遵循 --popup-max-height；
  * 3) 内间距按左右:上下 1.3:1 比例计算并保持四舍五入整数像素：桌面端保持上下 12px、左右 16px（round(12×1.3)=16），
  *    手机端（max-width:760px）使用紧凑间距上下 8px、左右 10px（round(8×1.3)=10），工作区与代理管理器共同复用，
- *    同步核对 docs/product-standards/core/product-behavior.md；
+ *    同步核对 docs/product-standards/core/settings.md#外观与主题；
  * 4) z-index 600 始终压过模态弹窗，统一引用 --motion-* 动效 Token（220ms 轻落弹入 / 165ms 语义保真上收退场，退场期保留原语义底色并禁交互）。
  */
 export function ToastViewport({ portal = true, className }: ToastViewportProps) {

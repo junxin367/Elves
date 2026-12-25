@@ -84,4 +84,4 @@ node scripts/verify-windows-build-inputs.mjs . --source-only
 
 ## 修复与防复发
 
-运行时修复集中在 `antigravity/mod.rs`、`acp.rs`、`queue.rs`、`projection.rs`、`local_store.rs` 和新增的生产模块 `transcript_metrics.rs`；问答复用共享 `approvals.js` 与现有样式，Token 数字恢复修复位于共享 `composer/metrics.js`。失败状态与界面约定维护在[AGY 主规范](../product-standards/core/product-behavior.md#antigravity-acp-实例)，统计更新规则维护在同一文档的“会话 Token 统计 hover”章节，实现处保留中文约束注释。回归加入原有测试模块，没有新增永久测试文件；临时脚本和截图不入库。
+运行时修复集中在 `antigravity/mod.rs`、`acp.rs`、`queue.rs`、`projection.rs`、`local_store.rs` 和新增的生产模块 `transcript_metrics.rs`；问答复用共享 `approvals.js` 与现有样式，Token 数字恢复修复位于共享 `composer/metrics.js`。失败状态与界面约定维护在[AGY 规范](../product-standards/providers/antigravity.md#消息送达与停止)，统计更新规则见[会话 Token 统计 hover](../product-standards/sessions/usage.md#会话-token-统计-hover)，实现处保留中文约束注释。回归加入原有测试模块，没有新增永久测试文件；临时脚本和截图不入库。

@@ -47,8 +47,9 @@
 
 ## 产品规范
 
-- 设计、开发、修改、审查或验收界面布局、视觉样式、控件或交互行为前，必须先读根目录 [Web UI 与交互设计规范](DESIGN.md)，再按 [产品规范索引](docs/product-standards/README.md) 阅读 Elves 主规范及相关专题的对应章节。仅打开索引不算完成阅读。
-- 新增或调整产品交互约定时，更新索引所指的对应主规范章节，并核对实现处的需求注释；其他文档引用该章节，不另写一套规则。
+- 设计、开发、修改、审查或验收界面布局、视觉样式、控件或交互行为前，先读 [DESIGN.md](DESIGN.md) 和 [Elves 主规范](docs/product-standards/core/product-behavior.md)，再按[产品规范索引](docs/product-standards/README.md)查阅任务对应章节。仅打开索引或主规范不算完成阅读。
+- 控件、设置与实例接入查 `core/`，会话和工作区操作查 `sessions/`；逐一核对涉及的 `providers/` 实例差异和 `clients/` 客户端约定。前端实现、复用与资源登记另查 `frontend/`。
+- 新增或调整产品约定时，只更新[归属章节](docs/product-standards/README.md#维护规则)并核对实现处的需求注释；其他位置用文件路径和章节锚点引用，不写行号或复制规则。拆分、移动或改名后同步索引并验证引用目标。
 
 ## 用户特定要求的代码注释
 

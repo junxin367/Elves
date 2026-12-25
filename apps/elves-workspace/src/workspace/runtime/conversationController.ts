@@ -2374,7 +2374,7 @@ class ConversationControllerRuntime {
       knownTurnIds: respOrder ?? currentSlice?.order ?? null,
       hasOlder: Boolean(resp.nextCursor || currentSlice?.hasOlder),
     });
-    // 遵守产品规范（product-behavior.md 会话任务清单恢复）：缺少 plan 字段不代表清空，明确返回数组才覆写；
+    // 遵守产品规范（docs/product-standards/sessions/conversation.md#会话任务清单恢复）：缺少 plan 字段不代表清空，明确返回数组才覆写；
     // 若服务端历史页缺省 plan 但本地实时态已有同轮次 plan，则保留已有 plan。
     // 同时按 LP-0301 经 mergeItemProjection 合并同 ID 条目（保护 AGY 子代理 agentThreadId 与已核对终态），
     // 并按 LP-0307 对挂起期间真实新增 touch（afterStartProbe / sinceDetachedProbe）执行零假阳性合流。

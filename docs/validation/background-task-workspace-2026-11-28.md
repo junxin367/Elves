@@ -1,6 +1,6 @@
 # 会话后台任务与工作区标签页验收
 
-产品行为见[后台任务展示](../product-standards/core/product-behavior.md#后台任务展示)。本次验证开发源码，没有安装、切换正式服务或生成安装包。
+产品行为见[后台任务展示](../product-standards/sessions/conversation.md#后台任务展示)。本次验证开发源码，没有安装、切换正式服务或生成安装包。
 
 ## 单任务控制验证
 

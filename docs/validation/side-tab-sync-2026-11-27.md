@@ -4,7 +4,7 @@
 
 ## 范围与原因
 
-修复 PC 网页与 Elves Windows 客户端共用工作区中，侧边会话命名后标签仍显示旧名称、会话确认关闭后仍残留标签的问题。行为约定见[子会话的侧边标签](../product-standards/core/product-behavior.md#子会话的侧边标签)。
+修复 PC 网页与 Elves Windows 客户端共用工作区中，侧边会话命名后标签仍显示旧名称、会话确认关闭后仍残留标签的问题。行为约定见[子会话的侧边标签](../product-standards/sessions/lifecycle.md#子会话的侧边标签)。
 
 检查源码并通过反例回归确认：
 

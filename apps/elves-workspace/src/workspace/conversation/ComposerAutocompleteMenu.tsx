@@ -175,7 +175,7 @@ export interface AutocompleteMenuVisibilityTransition {
 }
 
 /**
- * 按 6072e9be6 恢复（LP-0226 / OPT-002）：旧位置 scripts/conversation-pane-dom.test.mjs:5982, docs/product-standards/core/product-behavior.md:312。
+ * 按 6072e9be6 恢复（LP-0226 / OPT-002）：旧位置 scripts/conversation-pane-dom.test.mjs:5982；规范见 docs/product-standards/core/components.md#菜单与日期时间浮层零延迟打开与关闭退场120ms。
  * 斜杠命令/Skill 与 `@` 文件补全菜单保持 0ms 即时打开、120ms 关闭淡出（退场期间冻结快照防止首帧塌陷）、
  * 淡出中途快速重开立即复位无双层残留，且在 `prefers-reduced-motion: reduce` 下立即卸载。
  */

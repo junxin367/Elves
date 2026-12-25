@@ -1,6 +1,6 @@
 # Claude Agent SDK 传输真实环境验收（2026-11-22）
 
-本记录对应 Claude 会话从“daemon 后台任务 + 终端画面识别”改为“Claude Agent SDK 的 stream-json 控制协议 + WSL 内宿主”，以及随之而来的会话占用与“在 WSL 打开”行为。实现与进程分工见[Harness 架构](../harness-architecture.md#claude-执行引擎)，产品行为见[远程接入指南](../product-standards/sessions/remote-access-guide.md)和[会话被其他应用持有](../product-standards/core/product-behavior.md#会话被其他应用持有)。
+本记录对应 Claude 会话从“daemon 后台任务 + 终端画面识别”改为“Claude Agent SDK 的 stream-json 控制协议 + WSL 内宿主”，以及随之而来的会话占用与“在 WSL 打开”行为。实现与进程分工见[Harness 架构](../harness-architecture.md#claude-执行引擎)，产品行为见[远程接入指南](../product-standards/sessions/remote-access-guide.md)和[会话被其他应用持有](../product-standards/sessions/lifecycle.md#会话被其他应用持有)。
 
 验收分两轮：第一轮用发行版内的模拟上游把传输层的 28 个检查点跑通；第二轮上游替换后，用真实的 gpt-6.1-sol 重新覆盖全部场景，并补测会话占用、在 WSL 打开和长时间等待审批。下面的结果以第二轮为准。
 

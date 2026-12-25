@@ -396,7 +396,7 @@ const FALLBACK_SKELETON_INSTANCES: ReadonlyArray<ExtensionMatrixInstance> = Obje
 
 // 监听扩展矩阵横向滚动容器的真实溢出/滚动位置：
 // 仅当左侧或右侧存在未滚出内容（发生遮挡）时标记对应侧 stuck，供 workspace-app.css 在有背景图片时按需将固定首末列恢复实底，
-// 未横向滚动时整张 MCP / Skills 卡片与常规/外观等设置卡片保持一致的 52% 半透明透出（对齐 product-behavior.md 背景图片规范）。
+// 未横向滚动时整张 MCP / Skills 卡片与常规/外观等设置卡片保持一致的 52% 半透明透出（对齐 docs/product-standards/core/settings.md#外观与主题）。
 function useMatrixHorizontalScrollState(depKey: string) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [stuck, setStuck] = useState<{ left: boolean; right: boolean }>({ left: false, right: false });

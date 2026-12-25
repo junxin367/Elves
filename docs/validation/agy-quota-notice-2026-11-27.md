@@ -2,7 +2,7 @@
 
 ## 范围与行为
 
-产品约定见[Antigravity ACP 实例](../product-standards/core/product-behavior.md#antigravity-acp-实例)中的“额度与原生失败提示”。
+产品约定见[额度与原生失败提示](../product-standards/sessions/messaging.md#错误提示原位重试与暂停队列)。
 
 - ACP 最终错误保留原生来源、错误码、原文与明确文本详情，轮次保存后继续提供给历史接口。明确 RPC 拒绝与断线分开处理。
 - 页面沿用普通回复样式，仅展示原文、复制和本轮结束时间；主错误与扩展文本分别原样展示及复制，不拼接、翻译或裁剪空白，不解析提示中的 HTML，不转换原文内的时间或时区。原生正文已经包含相同提示时也按纯文本渲染并去重。

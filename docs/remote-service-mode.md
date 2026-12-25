@@ -14,13 +14,13 @@ Codex 的读取和写入统一进入 `Harness`，只使用服务独立启动的 
 
 ### 服务模式独立侧边会话
 
-临时和持久侧边均由 Harness 的独立 app-server 执行，不同步 Codex App 的标签状态。入口、开关及关闭行为见 [工作区工具与关联会话](product-standards/sessions/workspace-tools-and-side-sessions.md#侧边会话)；关联发现、关闭与闲置退订以 [侧边会话生命周期](product-standards/core/product-behavior.md#侧边会话生命周期) 为准。
+临时和持久侧边均由 Harness 的独立 app-server 执行，不同步 Codex App 的标签状态。入口、开关及关闭行为见 [工作区工具与关联会话](product-standards/sessions/workspace-tools-and-side-sessions.md#侧边会话)；关联发现、关闭与闲置退订以 [侧边会话生命周期](product-standards/sessions/lifecycle.md#侧边会话生命周期) 为准。
 
 `thread/fork` 继承源会话上下文并核对返回的工作目录。在当前项目开发者指令后追加侧边规则，再用 `thread/inject_items` 写入原生任务边界；只有边界及创建快照确认后才开放发送。已保存的主会话权限选择优先；未覆盖时读取独立引擎的原生继承结果，不读取 Codex App 权限偏好。不能确认原生权限或边界时，不开放写入，也不降级为普通 fork；临时分支尝试释放，已出现的持久关联保持只读并核对原回执。
 
 临时侧边正文和队列只保存在当前服务进程内。待发队列最多 100 条，待发送内容（包括仍在编辑的草稿）合计最多 16 MiB；超限明确拒绝新增待发内容，不截断已接收的正文。正文和会话数量不使用这两项限制。引擎连接结束或临时侧边被卸载后，仍可按当前服务保留的最后快照只读查看，不能用 `thread/resume` 恢复临时侧边；服务重启后不恢复临时内容。普通网页刷新和主侧往返不会关闭仍存活的侧边。
 
-重复发送复用消息标识及原确认结果，结果未知时不重发。确认执行、压缩和队列派发的规则见 [压缩期间的排队消息](product-standards/core/product-behavior.md#压缩期间的排队消息)，Fast 继续按本页的 [后续轮次约定](#fast-与后续轮次) 生效。
+重复发送复用消息标识及原确认结果，结果未知时不重发。确认执行、压缩和队列派发的规则见 [压缩期间的排队消息](product-standards/sessions/messaging.md#压缩期间的排队消息)，Fast 继续按本页的 [后续轮次约定](#fast-与后续轮次) 生效。
 
 ## 执行隔离与诊断
 
@@ -72,7 +72,7 @@ Harness 本机入口启动后，异步启动隐藏的 app-server，预热会话�
 
 读取会话不调用 `thread/resume`。确需写入时，由独立 app-server 恢复会话并遵守原生 writer 锁；其他进程仍持有会话时，保留原生拒绝，不能转发给持有者代执行。队列仅使用服务自己的持久状态及原生完成证据，不读取 Codex App 私有队列。停止操作只能作用于本服务已加载、能确认运行状态的会话。
 
-已由服务持有的普通会话继续使用同一写入者，多个设备不会另建第二个运行时写入同一会话。当前会话的外部写入锁检查及输入区占用提示遵循[产品规范](product-standards/core/product-behavior.md#会话被其他应用持有)，检查不恢复会话、不创建分支。
+已由服务持有的普通会话继续使用同一写入者，多个设备不会另建第二个运行时写入同一会话。当前会话的外部写入锁检查及输入区占用提示遵循[产品规范](product-standards/sessions/lifecycle.md#会话被其他应用持有)，检查不恢复会话、不创建分支。
 
 ### 实时更新与外部会话边界
 
@@ -96,7 +96,7 @@ Harness 本机入口启动后，异步启动隐藏的 app-server，预热会话�
 | 提示词优化、浏览器隧道 | 沿用已有独立服务 |
 | 通知、断线重连、双线路回放 | 独立事件记录；按设备过滤定向事件，保留连续游标 |
 
-队列、编辑事务与 HTTP 回执已统一落盘到状态目录的 `harness.db`（运行时 `SQLite WAL + NORMAL`，单写线程 + 4 读连接池，见 [Harness 统一存储与共享缓存](harness-architecture.md#harness-统一存储与共享缓存)），不另建第二套请求去重规则。旧 `remote-harness-state.json`、`remote-access-receipts.json` 及 `remote-access-device-runtimes.json` 不再由运行时读取或改写；安装迁移中的临时恢复副本遵循[安装备份规则](product-standards/core/product-behavior.md#elves-安装启动与-harness)。
+队列、编辑事务与 HTTP 回执已统一落盘到状态目录的 `harness.db`（运行时 `SQLite WAL + NORMAL`，单写线程 + 4 读连接池，见 [Harness 统一存储与共享缓存](harness-architecture.md#harness-统一存储与共享缓存)），不另建第二套请求去重规则。旧 `remote-harness-state.json`、`remote-access-receipts.json` 及 `remote-access-device-runtimes.json` 不再由运行时读取或改写；安装迁移中的临时恢复副本遵循[安装备份规则](product-standards/clients/windows-workspace.md#elves-安装启动与-harness)。
 
 进程中断时，已经派发但未确认的消息恢复为“待核对”，不能自动重发。服务只在历史中找到相同客户端消息标识的接受记录后确认成功。引擎内部错误与参数拒绝分别处理，不能把写入后的内部错误解释为“尚未发送”。
 

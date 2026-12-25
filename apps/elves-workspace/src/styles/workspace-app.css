@@ -812,7 +812,7 @@
 }
 
 /*
- * 用户要求（MCP / Skills 表格背景透出一致性，对齐 product-behavior.md）：
+ * 用户要求（MCP / Skills 表格背景透出一致性，对齐 docs/product-standards/core/settings.md#外观与主题）：
  * - 开启背景图且表格未发生对应侧横向滚动遮挡时，表头采用与 --side-tint 一致的微透层，首列（名称）与末列（操作）保持透明，
  *   让整张表格卡片与其他设置卡片一样统一呈现 52% 半透明底色，消除“左白-中透-右白”割裂感；
  * - 仅当横向滚动导致左侧或右侧内容进入固定列下方（data-scroll-left/right-stuck="true"）时，对应侧固定列恢复实底防文字穿透。
@@ -1720,7 +1720,7 @@
 
 /* ============================================================
  * 会话轮次尾部任务清单（OPT-034 方案 A · 静态线性圆环 + 贯通图标删除线）
- * - 遵循 product-behavior.md：全实例默认收起、fit-content 占位（PC 展开最小 min(350px,100%)、右侧 50px 留白）、
+ * - 遵循 docs/product-standards/sessions/conversation.md#流式展示与滚动跟随：全实例默认收起、fit-content 占位（PC 展开最小 min(350px,100%)、右侧 50px 留白）、
  *   明细高上限 120px（.turn-plan 类名与 scrollAnchor.ts 的 250ms 滚轮连续性分层追踪绑定）。
  * - 用户要求（OPT-034）：5 状态图标统一为无动画静态线性圆环；已完成态横线须连同 14×14px 图标、间距与文字形成连续贯穿直线，
  *   同时保持多行折行悬挂缩进左对齐首行文字；图标本体零 padding/margin（DESIGN.md 12.1）。
@@ -1991,7 +1991,7 @@ html[data-page-hidden="true"] .session-active-halo {
  * 独立渲染场景按 <=760px 或无悬停粗指针兜底），PC 与桌面客户端（含 Windows 窄窗 [data-mobile-nav="false"]）保持 fit-content。
  * 本规则按 workspace-app.css 既有约定置于未分层区域（高于 Tailwind @layer utilities，零 !important）；
  * 折叠箭头已并入第 2 列 .command-group-title-unit 与文字一体扫换（零滑动），统一使用两列 16px minmax(0, 1fr)。
- * 需同步核对 ActivityGroup.tsx 与 product-behavior.md。
+ * 需同步核对 ActivityGroup.tsx 与 docs/product-standards/sessions/conversation.md#流式展示与滚动跟随。
  */
 [data-slot="elves-workspace-app"][data-mobile-nav="true"] .command-group-summary {
   width: 100%;

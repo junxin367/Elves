@@ -809,7 +809,7 @@ test("[LP-0559] 顶部历史分页按钮与轮次断层加载按钮：可见 UI�
   assert.match(paneActionsSrc, /handleAtTopLoadOlder/, "LP-0559：ConversationPaneActions 须统一包装顶部加载更早消息状态以同步禁用全部轮次断层按钮");
 });
 
-// LP-0581：旧实现 ref/assets/harness/features/conversation/task-plan-scroll.js:1-265 & product-behavior.md:972-974
+// LP-0581：旧实现 ref/assets/harness/features/conversation/task-plan-scroll.js:1-265 & docs/product-standards/sessions/conversation.md#会话任务清单恢复
 test("[LP-0581] mountTaskPlanScroll 250ms 滚轮轮次隔离、边界余量无缝交接、触屏手势与惯性衰减及清理", async () => {
   const server = await getPaneScrollSsrServer();
   const scrollMod = await server.ssrLoadModule("/src/workspace/conversation/taskPlanScroll.ts");

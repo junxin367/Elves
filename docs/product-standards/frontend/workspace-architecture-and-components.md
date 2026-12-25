@@ -2,7 +2,7 @@
 
 Elves 与 Harness 共用工作区网页，运行时资源输出并驻留于 `assets/harness/`。会话工作区采用 **React 19 + React Compiler 1.0 + TypeScript + Vite 8/Rolldown + Tailwind v4 + Zustand 5 + TanStack Virtual**（源码位于 `apps/elves-workspace/`），与独立代理管理器（`apps/elves-management/`）共同直连复用 monorepo 共享组件库 `@elves/ui`（`packages/elves-ui/`，基于 React 19 + Base UI + Tailwind v4）。代理管理器构建为独立 Tauri 资源 `apps/elves-management/dist/manager/`，不进入 Harness 资源清单；Harness、浏览器 PWA、Android APK 和 Elves Windows 客户端只内嵌 `assets/harness/` 会话工作区资源。
 
-`session-status.js` 提供无页面副作用的九状态展示、提示文字与状态摘要校验，供主列表、侧边菜单和同文档侧边标签共用；优先级与图形配色遵循[会话正文阅读与未读](../core/product-behavior.md#会话正文阅读与未读)。内部执行保护仍保留统一等待分组，展示时区分审批和回复；后台状态复用 `background-tasks.js` 的原生任务规范化。业务入口仍负责读取身份、请求代次及写操作权限；图标状态不能授予操作能力。
+`session-status.js` 提供无页面副作用的九状态展示、提示文字与状态摘要校验，供主列表、侧边菜单和同文档侧边标签共用；优先级与图形配色遵循[会话正文阅读与未读](../sessions/conversation.md#会话正文阅读与未读)。内部执行保护仍保留统一等待分组，展示时区分审批和回复；后台状态复用 `background-tasks.js` 的原生任务规范化。业务入口仍负责读取身份、请求代次及写操作权限；图标状态不能授予操作能力。
 
 远程会话只是 Harness 的网页和 Android 访问能力，不是项目或整体架构名称。本机和远程授权隔离见 [架构说明](../../harness-architecture.md)；产品行为和视觉要求由 [产品规范索引](../README.md) 指向对应章节。
 
@@ -82,13 +82,13 @@ flowchart TB
 
 主导航由 `apps/elves-workspace/src/workspace/shell/MainNavigation.tsx` 与 `MobileBottomNav.tsx` 按[主导航规范](../core/product-behavior.md#统一左侧主导航)渲染，本机入口固定为会话、远程会话，网页/PWA/Android 仅显示会话入口；**主导航切换时通过 `hidden` + `inert` 隐藏而不销毁会话 DOM**（`WorkspaceApp.tsx`），保活草稿与侧边 HTML iframe。Harness 不创建管理 iframe，也不加载 `/management/` 资源；渠道管理、本地代理和上下文压缩由 `apps/elves-manager/src-tauri/` 的独立 Tauri 窗口提供。
 
-[设置页](../core/product-behavior.md#远程设置分类与实例配置)由主导航在独立内容区挂载；登录页（`LoginScreen.tsx`）复用同一个 `SettingsPage` 组件（`fromLogin={true}`），返回时显示原登录表单并恢复焦点。离开设置时清理当次页面的监听与读取结果订阅（中止在途读取），各分类仍通过自身接口保存。
+[设置页](../core/settings.md#远程设置分类与实例配置)由主导航在独立内容区挂载；登录页（`LoginScreen.tsx`）复用同一个 `SettingsPage` 组件（`fromLogin={true}`），返回时显示原登录表单并恢复焦点。离开设置时清理当次页面的监听与读取结果订阅（中止在途读取），各分类仍通过自身接口保存。
 
 管理前端源码位于 `apps/elves-management/src/ManagementApp.tsx` 与 `management-screens.tsx`，与工作区共同直连复用 `packages/elves-ui/`（`@elves/ui`）单一组件真源（已删除 `components/harness/` 反向适配包装层）。独立管理器命令桥位于 `apps/elves-manager/src-tauri/`，直接调用 `elves-core`，命令固定在 Tauri `manager_command` 白名单内并由独立管理器进程核对配置 revision；远程设备不参与管理器调用。代理服务使用单独的 `--proxy-service` 进程模式，管理器退出不会回收代理监听。前端修改后运行 `npm --prefix apps/elves-management run check` 和 `run build:manager`，再执行 `cargo check -p elves-manager`。生成的 `apps/elves-management/dist/manager/` 只作为 Tauri 输入，不进入 Harness 资源清单。
 
 ## 通用 UI 组件（`@elves/ui`）
 
-公共组件统一维护于 `packages/elves-ui/src/`（`primitives/`、`components/`、`lib/`），由工作区与独立代理管理器共同导入。组件规格如下（交互、尺寸与视觉细节同时遵循根目录 [DESIGN.md](../../../DESIGN.md) 与 [产品行为规范](../core/product-behavior.md)）：
+公共组件统一维护于 `packages/elves-ui/src/`（`primitives/`、`components/`、`lib/`），由工作区与独立代理管理器共同导入。组件规格如下（交互、尺寸与视觉细节同时遵循根目录 [DESIGN.md](../../../DESIGN.md) 与 [公共控件规范](../core/components.md)）：
 
 | 模块 / 组件 | 核心导出 | 必须满足的规格与行为约束 |
 | --- | --- | --- |
@@ -112,30 +112,30 @@ flowchart TB
 | `primitives/Tooltip.tsx` | `TooltipProvider`、`Tooltip`、`MIN_TOOLTIP_DELAY_MS`、`HOVER_POPUP_DELAY_MS` | 主题化悬停工具提示：输入区与普通悬停气泡统一延迟 **`300ms`**，**设置页富文本悬停提示延迟 `350ms`**；支持指针移入浮层保持可见 |
 | `primitives/Skeleton.tsx` | `SkeletonBox`、`SkeletonLine`、`RevalidatingContainer` | 整行纯骨架与 0px 占高顶部 2px 后台刷新扫描线 |
 
-新增通用组件放在 `packages/elves-ui/src/`，只依赖 React、Base UI 与 CSS 令牌；需要业务行为时由调用方通过 props 回调或注册观测器接入。新增工作区普通操作按钮统一复用 `@elves/ui` 的 `Button`，不在业务模块内零散拼装按钮外观；显示及豁免见[公共 Button](../core/product-behavior.md#公共-button)。新增工作区日期/时间表单统一复用 `@elves/ui` 的 `DateTimePicker`，**不在业务模块内直接使用原生 `datetime-local` 或 `<select>`**；显示及交互见[公共 DateTime](../core/product-behavior.md#公共-datetime)。新增工作区普通单行输入、带后置图标动作输入、页面级搜索框、草稿输入与带单位后缀数字输入统一复用 `@elves/ui` 的 `Input`、`ActionInput`、`SearchInput`、`DraftInput` 与 `UnitInput`，不在业务模块内零散手写输入外框、清除按钮、独立草稿回退或外置单位文案；显示及宽度档位见[公共单行与带单位输入框](../core/product-behavior.md#公共单行与带单位输入框)。新增工作区下拉表单复用 `@elves/ui` 的 `Select`，通过受控 `value` / `options` 同步程序状态，不另建原生下拉或独立弹层；显示及交互见[公共 Select](../core/product-behavior.md#公共-select)。
+新增通用组件放在 `packages/elves-ui/src/`，只依赖 React、Base UI 与 CSS 令牌；需要业务行为时由调用方通过 props 回调或注册观测器接入。新增工作区普通操作按钮统一复用 `@elves/ui` 的 `Button`，不在业务模块内零散拼装按钮外观；显示及豁免见[公共 Button](../core/components.md#公共-button)。新增工作区日期/时间表单统一复用 `@elves/ui` 的 `DateTimePicker`，**不在业务模块内直接使用原生 `datetime-local` 或 `<select>`**；显示及交互见[公共 DateTime](../core/components.md#公共-datetime)。新增工作区普通单行输入、带后置图标动作输入、页面级搜索框、草稿输入与带单位后缀数字输入统一复用 `@elves/ui` 的 `Input`、`ActionInput`、`SearchInput`、`DraftInput` 与 `UnitInput`，不在业务模块内零散手写输入外框、清除按钮、独立草稿回退或外置单位文案；显示及宽度档位见[公共单行与带单位输入框](../core/components.md#公共单行与带单位输入框)。新增工作区下拉表单复用 `@elves/ui` 的 `Select`，通过受控 `value` / `options` 同步程序状态，不另建原生下拉或独立弹层；显示及交互见[公共 Select](../core/components.md#公共-select)。
 
 ### 跨页面业务展示字典
 
 通用 UI 组件只承载外观与交互，不内置业务枚举。跨 2 个及以上页面/入口共用的业务展示文案与格式化规则，统一收口在 `assets/harness/` 根目录零 DOM/零业务副作用模块中维护（单页私有文案仍就近保留，避免过度集中）：
 
-- `display-labels.js`：统一维护思考深度字段名（`REASONING_EFFORT_FIELD_LABEL`）、标准顺序（`REASONING_EFFORT_ORDER`）、映射字典（`effortLabels`）、单值格式化（`formatReasoningEffortLabel`）与解耦过滤策略的选项构造器（`buildReasoningEffortOptions`）；显示规则与例外以[设置文案与状态口径](../core/product-behavior.md#设置文案与状态口径)为准。
+- `display-labels.js`：统一维护思考深度字段名（`REASONING_EFFORT_FIELD_LABEL`）、标准顺序（`REASONING_EFFORT_ORDER`）、映射字典（`effortLabels`）、单值格式化（`formatReasoningEffortLabel`）与解耦过滤策略的选项构造器（`buildReasoningEffortOptions`）；显示规则与例外以[设置文案与状态口径](../core/settings.md#设置文案与状态口径)为准。
 - 既有专用根目录字典沿用原位置：数值与时间格式在 `format.js`、会话九态在 `session-status.js`、权限模式在 `permissions.js`、工作区相对路径规范化在 `file-reference.js`、Skill 展示名在 `skill-path.js`。
-- **新增功能一致维护要求**：新增页面或控件展示已有业务枚举前，先核对主规范[设置文案与状态口径](../core/product-behavior.md#设置文案与状态口径)及上述真源模块，直接复用导出函数，禁止在业务页面内重建重复映射表；需要差异化过滤可选范围时，通过显式参数传入而不修改共享字典。`node scripts/check-harness-assets.mjs` 与 `ast-grep` 三语言（JS/TS/TSX）锁定规则（见 [重复实现防控规则](../../agent-rules/duplicate-code.md)）自动拦截重复思考深度字典、英文思考深度选项表、旧称回流及重复函数实现。
+- **新增功能一致维护要求**：新增页面或控件展示已有业务枚举前，先核对[设置文案与状态口径](../core/settings.md#设置文案与状态口径)及上述真源模块，直接复用导出函数，禁止在业务页面内重建重复映射表；需要差异化过滤可选范围时，通过显式参数传入而不修改共享字典。`node scripts/check-harness-assets.mjs` 与 `ast-grep` 三语言（JS/TS/TSX）锁定规则（见 [重复实现防控规则](../../agent-rules/duplicate-code.md)）自动拦截重复思考深度字典、英文思考深度选项表、旧称回流及重复函数实现。
 
 ### 菜单与弹层规格
 
-菜单的适用范围、字号、尺寸、状态和业务例外统一遵循[统一菜单组件](../core/product-behavior.md#统一菜单组件)。`@elves/ui` 的 `Select`、`PopoverMenu`、`Menu*` 与 `ContextMenu` 提供公共菜单组件。常驻会话菜单（`SideSessionMenu.tsx`）保留独立结构和交互，**尺寸直接复用 `--menu-padding`、`--menu-item-height`、`--menu-item-padding-block/inline`、`--menu-item-gap`**；其他常驻分组菜单和信息浮层不受影响。
+菜单的适用范围、字号、尺寸、状态和业务例外统一遵循[统一菜单组件](../core/components.md#统一菜单组件)。`@elves/ui` 的 `Select`、`PopoverMenu`、`Menu*` 与 `ContextMenu` 提供公共菜单组件。常驻会话菜单（`SideSessionMenu.tsx`）保留独立结构和交互，**尺寸直接复用 `--menu-padding`、`--menu-item-height`、`--menu-item-padding-block/inline`、`--menu-item-gap`**；其他常驻分组菜单和信息浮层不受影响。
 
 - **菜单内容结构与语义**：支持分组、分隔线、标题、分组标签、说明与空状态。菜单项接收主文字、说明、`icon`、禁用、危险语义、子菜单标记与动作回调。**`descriptionPlacement` 默认为 `below`，“＋”定时发送、压缩与目标显式传 `inline`**。`role` 与 `selected` 表达选择语义，勾选保留等宽占位；Slash 菜单不显示勾选占位（`showCheck: false`），**活动项及 `aria-activedescendant` 仍由编辑器管理**。独立菜单按钮（如动作按钮行）的图标与文字整体居中；帮助链接使用说明字号。菜单图标保留 SVG、图片及彩色 Emoji 的原有图案。
-- **菜单搜索框显示与 IME 规则**：`shouldShowMenuSearch(mode, candidateCount, wasVisible)` 是搜索显示的统一判断入口，参数值和数量规则（`auto` 为 ≥9 项且本次展开期锁存不因筛选结果减少而消失）见[菜单搜索框](../core/product-behavior.md#菜单搜索框)。调用方显式设置 `searchMode`，普通 `Select` 默认 `off`；候选数使用查询过滤之前的列表，本次展开状态由弹层宿主管理。菜单搜索框复用 `@elves/ui` 的 `SearchInput`（`32px` 紧凑高度、方案 C 纯净透明无底框清除按钮与 `clearOnEscape: false`），不再渲染裸原生 `<input type="search">`；通过标准 `compositionend` 监听输入法组合完成并合并组合结束及随后的重复输入事件。弹层在原列表/说明前动态插入搜索框容器，支持通过 `searchLabelOnly`（及选项级 `searchLabelOnly`）仅按选项主标签匹配（**项目选择默认启用，不匹配路径 `description`**），模型菜单复用相同显示判断；调用方须防止旧输入节点更新新菜单查询。
+- **菜单搜索框显示与 IME 规则**：`shouldShowMenuSearch(mode, candidateCount, wasVisible)` 是搜索显示的统一判断入口，参数值和数量规则（`auto` 为 ≥9 项且本次展开期锁存不因筛选结果减少而消失）见[菜单搜索框](../core/components.md#菜单搜索框)。调用方显式设置 `searchMode`，普通 `Select` 默认 `off`；候选数使用查询过滤之前的列表，本次展开状态由弹层宿主管理。菜单搜索框复用 `@elves/ui` 的 `SearchInput`（`32px` 紧凑高度、方案 C 纯净透明无底框清除按钮与 `clearOnEscape: false`），不再渲染裸原生 `<input type="search">`；通过标准 `compositionend` 监听输入法组合完成并合并组合结束及随后的重复输入事件。弹层在原列表/说明前动态插入搜索框容器，支持通过 `searchLabelOnly`（及选项级 `searchLabelOnly`）仅按选项主标签匹配（**项目选择默认启用，不匹配路径 `description`**），模型菜单复用相同显示判断；调用方须防止旧输入节点更新新菜单查询。
 - **字号计算唯一入口**：`assets/harness/features/appearance/apply.js` 的 `applyAppearance` 是字号计算入口，一次写入 `--control-font-size-lg`、`--control-font-size-md`、`--control-font-size-sm` 与 `--menu-font-size`、`--menu-description-font-size`、`--menu-search-font-size`。控件与菜单组件只引用计算结果，外观更新沿用现有菜单重定位和各页面同步机制。
 - **弹层头部、宽度与重绘稳定规则**：
   - 标题与帮助同时存在且开启标题行后置帮助（`popupHelpAfterTitle`）时，共用单行头部（`.popup-header`）；其他帮助与说明位置按原配置排列。
   - **搜索框显隐与弹层宽度分开处理**：未指定固定宽度时，声明 `auto` / `on` 的菜单沿用搜索菜单宽度，避免自动显隐导致宽度跳动；开启按内容扩展时以最小宽度为下限随内容扩展，并支持最大宽度上限（设置与输入区的模型菜单统一为 **`250px～350px`**，共用 `MODEL_MENU_MIN_WIDTH` / `MODEL_MENU_MAX_WIDTH` 常量）。
-  - `Select` 保证选项、值和有效用户变更的单次回调（同值不重复触发）；Select、普通按钮菜单和模型菜单采用统一水平对齐，会话主菜单与 Open in 采用[定位例外](../core/product-behavior.md#已有特殊定位规则)。
+  - `Select` 保证选项、值和有效用户变更的单次回调（同值不重复触发）；Select、普通按钮菜单和模型菜单采用统一水平对齐，会话主菜单与 Open in 采用[定位例外](../core/components.md#已有特殊定位规则)。
   - **列表动态重绘按稳定标识恢复有效焦点，并保留选项区阅读位置（`scrollTop`）**。
 - **模型菜单与 Slash 菜单**：各会话面板的模型菜单与 Slash 菜单统一由输入区组件与 `ComposerAutocompleteMenu` 承载，并经全局浮层协调器统一仲裁 Esc 与外部点击收起。**Slash 的 Skill 描述限制单行省略，底部命令分组不收缩、不出独立滚动条并完整露出，高度收缩与滚动由上方 Skill 列表承担（极端低视口由外层菜单兜底滚动）；各实例在已有文字或文件内容后触发 `/` 均显示匹配 Skill 并在光标处原位插入。**
-- **业务与安全边界**：业务模块提供真实数据、可用状态及回调，并校验会话、实例、授权和异步请求归属。公共组件不导入业务模块，不提交会话请求，也不替代原有失效检查。维护时运行下方[检查清单](#检查清单)，并在实际页面核对主规范中的字号、状态、焦点、滚动及定位要求；**浏览器视口模拟不等同于 Windows 或 Android 实机验收**。
+- **业务与安全边界**：业务模块提供真实数据、可用状态及回调，并校验会话、实例、授权和异步请求归属。公共组件不导入业务模块，不提交会话请求，也不替代原有失效检查。维护时运行下方[检查清单](#检查清单)，并在实际页面核对[公共控件规范](../core/components.md)中的字号、状态、焦点、滚动及定位要求；**浏览器视口模拟不等同于 Windows 或 Android 实机验收**。
 
 ## 网页资源登记
 

@@ -6646,7 +6646,7 @@ test("[LP-0126] buildPromptComposerRuntimeView 与 PromptComposer 拆分 localFi
   assert.match(composerSource, /localFilesDisabled=\{localFilesDisabled\}/, "ComposerToolbarRow 必须将 localFilesDisabled 透传给 ComposerAddMenuButton");
 });
 
-// 旧用例：scripts/quote-references.test.mjs:855 & docs/product-standards/core/product-behavior.md:842
+// 旧用例：scripts/quote-references.test.mjs:855 & docs/product-standards/sessions/composer.md#多源内容引用
 // 「[OPT-011 布局结构] 图片/文件附件在引用胶囊上方，单行横滚且无内部分隔线；清空引用仅清顶部引用栏，绝不误删上传附件与行内短引用」
 test("[LP-0120] 侧边会话 onClearAllQuotes 仅清空顶部 quotes，绝不误删正文行内短引用（inlineQuotes）与上传附件", async () => {
   const ssr = await getQuoteSsrServer();
@@ -7168,7 +7168,7 @@ test("[LP-0027] Skill 后台预热拦截 sideIdleReleased 与 threadMissing/thre
   assert.match(rootSrc, /onReloadCompaction\s*:/, "WorkspaceRootApp 必须向主会话透传 onReloadCompaction");
 });
 
-// LP-0120 尾项：旧用例搬自 ref/scripts/quote-references.test.mjs:855 & product-behavior.md:842
+// LP-0120 尾项：旧用例搬自 ref/scripts/quote-references.test.mjs:855 & docs/product-standards/sessions/composer.md#多源内容引用
 test("[LP-0120] WorkspaceRootApp 主会话 onClearAllQuotes 仅清空顶部 quotes，保留正文行内短引用 inlineQuotes 与上传附件", async () => {
   const ssr = await getQuoteSsrServer();
   const sidePartsMod = await ssr.ssrLoadModule("/src/workspace/reader/SideSessionViewParts.tsx");

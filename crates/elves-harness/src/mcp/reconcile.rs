@@ -294,7 +294,7 @@ fn variant_label_for_index(idx: usize) -> String {
 
 /// 合并统一仓库与全部实例的实时快照，生成最终接口响应。
 ///
-/// 安全红线（见 product-behavior.md）：当 `redact_sensitive == true`（远程网页 / PWA / Android）时，
+/// 安全红线（见 docs/product-standards/core/instances.md#mcp-管理）：当 `redact_sensitive == true`（远程网页 / PWA / Android）时，
 /// 严格剥离 `command`、`args`、`env`、`cwd`、`url`、`headers`、`configPath`、`targetPreview`、
 /// `instanceDiffs` 与 `discovered`，确保任何凭据或命令原文绝不下发到网络端。
 pub(crate) fn build_matrix_response(

@@ -551,7 +551,7 @@ export function SideSessionMenu({
             setOpen(true);
             return;
           }
-          // 用户要求（product-behavior.md#会话菜单的展开状态）并按 v0.1.3 基线还原（UIP-0323 / UIP-0025，D5 依定稿实现，session-menu.js:104,282-284,1060-1067）：
+          // 用户要求（docs/product-standards/core/components.md#会话菜单的展开状态）并按 v0.1.3 基线还原（UIP-0323 / UIP-0025，D5 依定稿实现，session-menu.js:104,282-284,1060-1067）：
           // - PC 与手机均保持常驻展开：点击工具、正文、侧栏、右侧标签页、页面空白或按 Escape 均不自动收起主会话菜单（二级右键菜单由 ContextMenu 自身响应 Escape 关闭）；
           // - 手机端进入全屏子页及点击子页内容/返回按钮同样保持展开，仅在主会话未被覆盖时由上方外点/滑动监听关闭；
           // - Base UI 自动触发的 outside-press / focus-out / escape-key 一律拦截，仅放行再次点击四宫格图标（trigger-press）。

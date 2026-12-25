@@ -198,7 +198,7 @@ Claude 会话通过 Claude Agent SDK 使用的 stream-json 控制协议驱动所
 
 空闲会话不启动 CLI：只启动读取器显示历史，下一次发送再用 `--resume` 接续同一个原生会话；空闲 10 分钟后对端让 CLI 退出以释放内存。Harness 重启后，退出前仍在执行或等待的会话用 `host_attach` 接回宿主，没有宿主就保持空闲。完全访问（`bypassPermissions`）必须在 CLI 启动时声明，所以只在会话空闲时通过重启 CLI 切换。
 
-同一个原生会话同一时间只允许一个进程写入。发送、编辑历史、压缩、设置目标派发前和启动 CLI 前，发现读取器核对 `~/.claude/sessions/<pid>.json` 的进程登记：会话 ID 相同、进程存活且启动标识与 `/proc` 一致的进程算持有者，按命令行里的宿主、读取器脚本路径排除 Elves 自己的宿主、CLI 和回退用的短进程。别的应用持有时，线程读取返回 `externalWriter` 并置只读，派发被拒绝，网页在输入区原位提示“已在另一个应用中打开”。在 WSL 打开会话时，Open in 返回 `occupancy`，由用户确认后才关闭 Elves 自己的占用（见[Open in 的应用识别与前台显示](product-standards/core/product-behavior.md#open-in-的应用识别与前台显示)）。被占用的会话仍显示 Open in 入口，占用只让输入只读。
+同一个原生会话同一时间只允许一个进程写入。发送、编辑历史、压缩、设置目标派发前和启动 CLI 前，发现读取器核对 `~/.claude/sessions/<pid>.json` 的进程登记：会话 ID 相同、进程存活且启动标识与 `/proc` 一致的进程算持有者，按命令行里的宿主、读取器脚本路径排除 Elves 自己的宿主、CLI 和回退用的短进程。别的应用持有时，线程读取返回 `externalWriter` 并置只读，派发被拒绝，网页在输入区原位提示“已在另一个应用中打开”。在 WSL 打开会话时，Open in 返回 `occupancy`，由用户确认后才关闭 Elves 自己的占用（见[Open in 的应用识别与前台显示](product-standards/clients/windows-workspace.md#open-in-的应用识别与前台显示)）。被占用的会话仍显示 Open in 入口，占用只让输入只读。
 
 用户在占用提示上确认“关闭其他占用”后，任一端（本机客户端、网页、PWA、手机、Android，不区分设备，只读访问除外）提交 `releaseExternalHolders`（只接受会话标识，非 Claude 会话返回 409），Claude 服务经发现读取器发 `release_holders`：读取器重新枚举持有者，登记为 `kind=bg` 且带任务 ID 的旧版后台任务先执行原生 `claude stop <任务 ID>`（真实 CLI 验证：只结束进程会被守护进程约 15 秒内重新拉起），其余持有者 SIGTERM，5 秒后仍不退出才 SIGKILL；每次发信号前核对 `/proc` 启动标识，僵尸进程不算持有，Elves 自己的宿主和读取器按脚本路径排除。线程读取在被占用时带 `externalHolders`（只含 PID、类型和入口，最多八项），网页以它判断是否提供该按钮并在确认框里说明占用者；会话能力 `releaseExternalHolders` 对所有设备声明为真。
 
@@ -344,7 +344,7 @@ Codex 的各业务字段分别落表；Claude / AGY 按会话保存元数据，�
 
 ### 现有文件按字段迁移
 
-以下转换只在安装入口执行。完成报告记录各域实际 SQL 行数、可重建缓存失效数、变更/备份文件数与备份批次位置；位置只标识原安装批次，不代表副本仍存在。安装期间的固定备份清单记录每个原路径、暂存/备份编号及 SHA-256，不包含凭据内容。成功后的清理遵循[安装备份规则](product-standards/core/product-behavior.md#elves-安装启动与-harness)。
+以下转换只在安装入口执行。完成报告记录各域实际 SQL 行数、可重建缓存失效数、变更/备份文件数与备份批次位置；位置只标识原安装批次，不代表副本仍存在。安装期间的固定备份清单记录每个原路径、暂存/备份编号及 SHA-256，不包含凭据内容。成功后的清理遵循[安装备份规则](product-standards/clients/windows-workspace.md#elves-安装启动与-harness)。
 
 | 当前来源 | 持久保留的内容 | 可重建或单独处理的内容 |
 | --- | --- | --- |
@@ -378,7 +378,7 @@ Codex 的各业务字段分别落表；Claude / AGY 按会话保存元数据，�
 
 额度响应新增 `cacheStatus`，包含 `state: fresh | historical | empty`、`observedAtMs`、`refreshing` 与 `error`；错误区分不支持、未登录、不完整、查询失败和存储失败。原有额度数据、来源、窗口与时间字段保留。失败不覆盖最后完整结果；当前页面用已有通知提示，同实例相同错误去重，详情保留失败说明，首次没有完整记录时仍隐藏额度底栏。
 
-额度的 72 小时是资料有效期和陈旧标记，**不是最后完整快照的删除期限**。按模型组原子发布同次采集的 5h / 7d，窗口到期或部分响应保留上次完整记录；换账号、失去账号授权或用户清除时失效；读取、复制、落盘和迁移均不延长原采集时间。产品行为以[额度底栏规则](product-standards/core/product-behavior.md#claude-额度底栏显示)为准，客户端恢复继续遵循[展示缓存与恢复](product-standards/sessions/display-cache-and-recovery.md)。
+额度的 72 小时是资料有效期和陈旧标记，**不是最后完整快照的删除期限**。按模型组原子发布同次采集的 5h / 7d，窗口到期或部分响应保留上次完整记录；换账号、失去账号授权或用户清除时失效；读取、复制、落盘和迁移均不延长原采集时间。产品行为以[额度底栏规则](product-standards/sessions/usage.md#claude-额度底栏显示)为准，客户端恢复继续遵循[展示缓存与恢复](product-standards/sessions/display-cache-and-recovery.md)。
 
 额度存储失败分开处理：写入失败标记待补存，下次发布相同内容也会重试，保留原采集时间；读取失败只保存错误，不能生成待写的空值。读库失败后按 60 秒退避，在同实例、同账号再次绑定时重读；明确取得新观测或执行清除后取消旧值重读。换账号不会重试上一账号的待写记录，这些存储重试不会新增 CLI 查询。
 

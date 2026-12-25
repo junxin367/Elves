@@ -13,7 +13,7 @@ import java.util.Set;
  * JPEG（含透明通道时转为 PNG）再交给工作区，保留原图不改写，不误劫持 AVIF 或普通图片。
  */
 final class HeifImagePolicy {
-    // 与 docs/product-standards/core/product-behavior.md「图片输入格式」对齐的安全上限。
+    // 与 docs/product-standards/sessions/composer.md#图片输入格式 对齐的安全上限。
     static final int MAX_IMAGE_DIMENSION = 16_384;
     static final long MAX_IMAGE_PIXELS = 100_000_000L;
     // 单张 ARGB_8888 Bitmap 约占 4 字节/像素；25MP 约 100 MiB，既无损保留主流 12MP/16MP/24MP

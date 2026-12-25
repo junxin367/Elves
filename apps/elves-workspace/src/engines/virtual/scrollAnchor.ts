@@ -1,7 +1,7 @@
 /**
  * 会话正文虚拟滚动锚点状态机（纯逻辑，零 DOM 强耦合）。
  *
- * 严格遵循 `docs/product-standards/core/product-behavior.md` 第 66 行及
+ * 严格遵循 `docs/product-standards/sessions/conversation.md#流式展示与滚动跟随` 及
  * `assets/harness/markdown.js`（ResponseSpacer 收缩缓冲）产品约定：
  * 1. 用户滚轮、触控划动、滚动条拖拽或方向键向上滚动时，立即解除贴底自动跟随并清零程序滚动抑制窗口，
  *    绝不阻断浏览器平滑滚轮动画；
@@ -13,23 +13,23 @@
  * 5. 目标与当前 `scrollTop` 位移 < 1px 时抑制重复写入，防止同行流式吐字打断平滑滚轮动画。
  */
 
-// 用户要求（docs/product-standards/core/product-behavior.md 第 66 行）：
+// 用户要求（docs/product-standards/sessions/conversation.md#流式展示与滚动跟随）：
 // ResponseSpacer 底部收缩缓冲绝对上限为 160px，与 35% 视口高度取较小值，防止矮视口被过厚空白撑开或高视口残留大块留白。
 export const MAX_SCROLL_SHRINK_BUFFER_PX = 160;
 
-// 用户要求（docs/product-standards/core/product-behavior.md 第 66 行）：
+// 用户要求（docs/product-standards/sessions/conversation.md#流式展示与滚动跟随）：
 // ResponseSpacer 底部收缩缓冲视口占比上限为 35%（与 160px 共同构成 min(floor(clientHeight * 0.35), 160)）。
 export const MAX_SCROLL_SHRINK_BUFFER_VIEWPORT_RATIO = 0.35;
 
-// 用户要求（docs/product-standards/core/product-behavior.md 第 66 行）：
+// 用户要求（docs/product-standards/sessions/conversation.md#流式展示与滚动跟随）：
 // 退出贴底跟随后，用户主动向下滚动回到真实底部 <= 24px 才恢复自动跟随并清零底部收缩缓冲。
 export const BOTTOM_SNAP_THRESHOLD_PX = 24;
 
-// 用户要求（docs/product-standards/core/product-behavior.md 第 66 行）：
+// 用户要求（docs/product-standards/sessions/conversation.md#流式展示与滚动跟随）：
 // “回到底部”圆形跳转按钮在距真实底部 > 100px 时显现，与 autoFollow 解除跟随状态解耦。
 export const SCROLL_BUTTON_SHOW_THRESHOLD_PX = 100;
 
-// 用户要求（docs/product-standards/core/product-behavior.md 第 66 行）：
+// 用户要求（docs/product-standards/sessions/conversation.md#流式展示与滚动跟随）：
 // 位移 < 1px 时不重复写入 scrollTop，避免 60fps 同行吐字覆盖浏览器合成器线程的鼠标滚轮平滑滚动动画。
 export const SCROLL_TOP_WRITE_EPSILON_PX = 1;
 
@@ -717,7 +717,7 @@ function isKnownNestedScrollBoundary(node: ScrollableNodeLike): boolean {
  * （或经 `overscroll-behavior-y: contain|none` 阻断链式滚动）的内部可滚容器
  * （例如代码块 `<pre>`、`.tool-body`、`.tool-output`、任务清单 `.turn-plan`）。
  *
- * 严格遵循 `docs/product-standards/core/product-behavior.md` 第 66 行与 `assets/harness/ui/scroll-follow.js`：
+ * 严格遵循 `docs/product-standards/sessions/conversation.md#流式展示与滚动跟随` 与 `assets/harness/ui/scroll-follow.js`：
  * 悬停在仍可内部滚动的子容器时仅由内层消费滚轮，不得误触发外层跟底解锁。
  */
 export function canNestedVerticalScrollConsume(

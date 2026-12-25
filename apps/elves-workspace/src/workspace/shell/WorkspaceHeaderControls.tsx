@@ -972,7 +972,7 @@ export function WorkspaceSessionToolsTrigger({
     }
 
     if (state?.onOpenBackgroundTasks) {
-      // 用户要求会话菜单顶部固定包含「后台任务」入口（对齐 product-behavior.md#238 与 SideSessionMenu.tsx），
+      // 用户要求会话菜单顶部固定包含「后台任务」入口（对齐 docs/product-standards/sessions/conversation.md#后台任务展示 与 SideSessionMenu.tsx），
       // 即使当前无运行中任务也可查看已完成/失败的历史后台任务记录，避免手机端缺失入口。
       const bgCount = state.backgroundTasks?.length ?? 0;
       list.push({

@@ -46,7 +46,7 @@ export interface PendingApprovalConfirm {
 function detectMobileOrCoarseTouchViewport(): boolean {
   if (typeof window === "undefined") return false;
   if (window.innerWidth <= APPROVAL_DOCK_MOBILE_BREAKPOINT_PX) return true;
-  // 对齐 product-behavior.md：手机/触屏端（<= 760px 或粗指针无悬停）收口为单行底栏 + 底部操作表。
+  // 对齐 docs/product-standards/sessions/messaging.md#问答与审核弹窗停靠与输入区联动：手机/触屏端（<= 760px 或粗指针无悬停）收口为单行底栏 + 底部操作表。
   return typeof window.matchMedia === "function" && window.matchMedia("(hover: none) and (pointer: coarse)").matches;
 }
 
@@ -234,7 +234,7 @@ export function ApprovalPendingConfirmDialog({
   );
 }
 
-/** 按 6072e9be6 恢复（LP-0442）：旧位置 assets/harness/features/approval-deck-render.js:93-125 & product-behavior.md:130，计算收起态胶囊摘要与计数徽章。 */
+/** 按 6072e9be6 恢复（LP-0442）：旧位置 assets/harness/features/approval-deck-render.js:93-125 & docs/product-standards/sessions/messaging.md#问答与审核弹窗停靠与输入区联动，计算收起态胶囊摘要与计数徽章。 */
 export function summarizeCollapsedDockPill(params: {
   readonly layer: "question" | "elicitation" | "approval";
   readonly activeQuestion: QuestionRequestItem | null;

@@ -6281,7 +6281,7 @@ export function createPermissionModeController(deps: PermissionModeControllerDep
       ) {
         lastExplicitNewChat = null;
       }
-      // 按 6072e9be6 恢复（LP-0231）：重复选择同一权限值返回 false，不触发多余草稿保存或网络写入（对齐 product-behavior.md:239）。
+      // 按 6072e9be6 恢复（LP-0231）：重复选择同一权限值返回 false，不触发多余草稿保存或网络写入（对齐 docs/product-standards/core/components.md#菜单状态与基础交互）。
       // 用户要求（P0-1）：新建页当前仅展示目录/实例默认值、尚未显式保存草稿或记忆时（hasExplicitNewChatChoice === false），
       // 首次点击当前默认展示同值仍需落盘草稿与共享记忆，落盘后再次选择同值保持幂等返回 false。
       const isInitialUnpersistedNewChatChoice =

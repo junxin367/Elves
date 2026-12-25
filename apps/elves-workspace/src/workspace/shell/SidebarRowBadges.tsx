@@ -16,7 +16,7 @@ export interface SidebarRowBadgesProps {
  * 侧栏会话行主状态指示器：
  * - 用户要求（UI-001）：去除会话标题区与子智能体元信息条的状态图标（原 .thread-state-header 圆圈感叹号），仅保留列表与侧边标签状态图标。
  * - 用户要求异常会话图标使用危险语义红色；错误图标同时属于通用 ui-icon 时，不能被侧栏 muted 规则覆盖。
- * - 按 6072e9be6 基线（list.js:1600-1628 & product-behavior.md）：同一位置只显示优先级最高的单个状态，不叠加定时、后台或删除徽章胶囊；
+ * - 按 6072e9be6 基线（list.js:1600-1628 & docs/product-standards/sessions/conversation.md#会话状态图标与优先级）：同一位置只显示优先级最高的单个状态，不叠加定时、后台或删除徽章胶囊；
  *   低优先级状态与删除说明仅通过标题 title 提示与右键菜单保留，删除锁定态继续由行级 opacity-60 表达。
  */
 export function SidebarRowBadges({ status, includePrimaryStatus = true, className }: SidebarRowBadgesProps) {

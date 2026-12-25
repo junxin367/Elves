@@ -657,7 +657,7 @@ export function PopoverMenu({
   const savedScrollTopRef = useRef(0);
   const prevOpenRef = useRef(currentOpen);
 
-  // 对齐产品规范（docs/product-standards/core/product-behavior.md#弹出菜单的水平展开方向）：
+  // 对齐产品规范（docs/product-standards/core/components.md#弹出菜单的水平展开方向#弹出菜单的水平展开方向）：
   // 通用菜单默认按可视区域左 65% / 右 35% 决定水平展开方向并动态重定位；调用方显式传 align（如 Open in 固定向左）时锁定不覆写。
   const { align: resolvedAlign, syncNow: syncAutoAlign } = useAutoMenuHorizontalAlign({
     open: currentOpen,

@@ -41,7 +41,7 @@
 ## 异常状态溯源
 
 - 适用约束：同一已读原生历史仅重建展示信息时，不得变为未读；确认原生仍执行时可以排队，原生已空闲时旧投影不能继续标成执行中。
-- 约束依据：`docs/product-standards/core/product-behavior.md` 的会话正文阅读、压缩详情与压缩期间排队约定，以及根 `AGENTS.md` 的发送准入约束。
+- 约束依据：[会话正文阅读](../product-standards/sessions/conversation.md#会话正文阅读与未读)、[压缩详情](../product-standards/sessions/usage.md#上下文压缩详情)与[压缩期间排队](../product-standards/sessions/messaging.md#压缩期间的排队消息)约定，以及根 `AGENTS.md` 的发送准入约束。
 - 本次运行前提：Claude 两个无正文变化样本命中；Codex 在 18:35:42 前后分别属于执行中与已结束。
 - 值判断：两个 Claude 样本的展示变化触发未读违反约束；压缩尚未结束时入队符合约束；结束后持续显示执行中违反约束。
 - 来源与传播：Claude 原生投影 → 字段比较 → `Conversation.unread` → 侧栏；Codex 原生事件 → `Projection.threads.status` → 覆盖只读查询 → 侧栏及编辑区。
@@ -55,7 +55,7 @@
 - 证据保护：恢复不制造开始时间、耗时、新模型证据、未读、成功回执或自动重发；失败及未知队列继续沿用已有保护。
 - 回归：在现有测试文件中补充升级投影、真实新增内容、压缩恢复、迟到读取、新轮次保护及实际发送路径。
 
-后续变更的长期约束见[会话正文阅读与未读](../product-standards/core/product-behavior.md#会话正文阅读与未读)。每次修改 Claude 历史解析、投影字段或通知类型，都须同时验证旧版已读存档升级后保持已读，以及真实新消息仍产生未读；不能只测当前版本生成的存档。
+后续变更的长期约束见[会话正文阅读与未读](../product-standards/sessions/conversation.md#会话正文阅读与未读)。每次修改 Claude 历史解析、投影字段或通知类型，都须同时验证旧版已读存档升级后保持已读，以及真实新消息仍产生未读；不能只测当前版本生成的存档。
 
 ## 生效与现有数据处理
 

@@ -3,7 +3,7 @@ import { type RefObject, useCallback, useEffect, useLayoutEffect } from "react";
 
 /*
  * 侧栏会话 / 项目右键菜单行内相对偏移锚点与刷新/滚动跟随控制器：
- * 对齐产品规范 docs/product-standards/core/product-behavior.md#已有特殊定位规则
+ * 对齐产品规范 docs/product-standards/core/components.md#已有特殊定位规则
  * 与 6072e9be6 旧基线（features/sidebar/list.js:499-534 captureSidebarPopup/restoreSidebarPopup & ui/popup.js:730-753）：
  * 1. 打开右键/长按/「…」菜单时保存相对于目标行的行内偏移，而非仅冻结打开瞬间的绝对屏幕坐标；
  * 2. 侧栏刷新重排或滚动期间，保留同一弹层节点并按目标新行位置实时重算锚点坐标；

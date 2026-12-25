@@ -1,6 +1,6 @@
 # 排队消息取回编辑优化验收记录
 
-日期：2026-11-28。产品规则以[排队消息取回与编辑](../product-standards/core/product-behavior.md#排队消息取回与编辑)为准。
+日期：2026-11-28。产品规则以[排队消息取回与编辑](../product-standards/sessions/messaging.md#排队消息取回与编辑)为准。
 
 ## 问题与改动
 

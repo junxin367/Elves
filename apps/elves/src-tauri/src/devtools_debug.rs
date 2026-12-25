@@ -1,6 +1,6 @@
 //! Elves 客户端按需 WebView2 AI 远程调试（零重启热启停、开关仅本次生效、优先复用上次回环端口）。
 //!
-//! 设计约束（见 docs/product-standards/core/product-behavior.md#elves-原生文件与帮助菜单）：
+//! 设计约束（见 docs/product-standards/clients/windows-workspace.md#elves-原生文件与帮助菜单）：
 //! - 仅面向 Elves 自身 WebView2 窗口，绝不连接、启动或注入 Codex App；
 //! - 开启与关闭 AI 远程调试不得重启 Elves 客户端；用户要求（2026-12-04）默认优先复用上次成功使用的对外端口，
 //!   仅在该端口已被占用时更换端口，内部 WebView2 端口仍由系统动态分配；
