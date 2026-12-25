@@ -65,16 +65,16 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 文件提及选择数组校验、引号文件提及扫描与行内文件提及主扫描循环 | `js-lock-file-mentions` | `assets/harness/features/composer/file-mentions.js`：`validFileMentionSelection` |
 | 排除指定故障源的通道测量快照、统一 AbortError 构造、1500ms 保护窗防抖联网通知、侧栏轮询视图暂停收口与上下文键序列化及 WS 只读 JSON RPC 回退编排 | `js-lock-channels` | `assets/harness/channels.js`：`abortError`、`measurementsExcludingOrigin`、`notifyStreamOnlineIfNotGuarded`、`pausePollingState`、`readJsonOverWsOrFallback`、`serializeViewContextKey` |
 | Skill 展示名统一格式化、唯一比较身份键与 Codex 发送载荷技能判定 | `js-lock-skill-path`（含 `ts`/`tsx`） | `assets/harness/skill-path.js`：`isCodexPayloadSkill`、`skillIdentity`、`skillVisibleName` |
-| 协议层审批请求分区替换规则（原 `features/approval-state.js` 原样迁移） | `js-lock-approval-state`（含 `ts`/`tsx`） | `apps/elves-workspace/src/protocol/approval-state.ts`：`replaceApprovalRequests` |
-| 协议层会话队列版本门控、可见队列键与快照合并规则（原 `features/conversation/session-model.js` 原样迁移） | `js-lock-session-model`（含 `ts`/`tsx`） | `apps/elves-workspace/src/protocol/conversation/session-model.ts`：`applyPaneQueueSnapshotOrReload`、`isVersionedQueueSnapshot`、`bumpStateTouchedVersions`、`visibleQueueMessageKey` |
-| 协议层侧栏手动未读抑制守卫（原 `features/sidebar/list-state.js` 原样迁移） | `js-lock-sidebar-list-state`（含 `ts`/`tsx`） | `apps/elves-workspace/src/protocol/sidebar/list-state.ts`：`runWithSidebarReadSuppression` |
-| 协议层窗口化对话文本块拼接规则（原 `features/conversation/windowed-transcript.js` 原样迁移） | `js-lock-windowed-transcript`（含 `ts`/`tsx`） | `apps/elves-workspace/src/protocol/conversation/windowed-transcript.ts`：`textFromParts` |
-| 协议层输入区行内原子排序与展示名归一化规则（原 `features/composer/composer-rules.js` 原样迁移） | `js-lock-composer-rules`（含 `ts`/`tsx`） | `apps/elves-workspace/src/protocol/composer/composer-rules.ts`：`sanitizeDisplayName`、`compareInlineAtoms` |
-| 协议层模型目录 Ultra 思考深度过滤规则（原 `features/composer/catalog-resource.js` 原样迁移） | `js-lock-catalog-resource`（含 `ts`/`tsx`） | `apps/elves-workspace/src/protocol/composer/catalog-resource.ts`：`filterModelUltraReasoningEfforts` |
-| 协议层技能目录缓存保鲜期校验（原 `features/composer/skill-catalog.js` 原样迁移） | `js-lock-skill-catalog`（含 `ts`/`tsx`） | `apps/elves-workspace/src/protocol/composer/skill-catalog.ts`：`catalogWithinMaxAge` |
-| 协议层新建会话与定时任务共用工作区项目选项构造（原 `features/composer/creation-state.js` 原样迁移） | `js-lock-creation-state`（含 `ts`/`tsx`） | `apps/elves-workspace/src/protocol/composer/creation-state.ts`：`buildWorkspaceProjectOptions` |
-| 协议层会话实例选项枚举规则（原 `features/session/instances.js` 原样迁移） | `js-lock-session-instances`（含 `ts`/`tsx`） | `apps/elves-workspace/src/protocol/session/instances.ts`：`listSessionInstanceOptions` |
-| 协议层 AbortSignal 竞态等待原语（原 `core/util.js` 原样迁移） | `js-lock-core-util`（含 `ts`/`tsx`） | `apps/elves-workspace/src/protocol/core/util.ts`：`awaitWithAbort` |
+| 协议层审批请求分区替换规则 | `js-lock-approval-state`（含 `ts`/`tsx`） | `apps/elves-workspace/src/protocol/approval-state.ts`：`replaceApprovalRequests` |
+| 协议层会话队列版本门控、可见队列键与快照合并规则 | `js-lock-session-model`（含 `ts`/`tsx`） | `apps/elves-workspace/src/protocol/conversation/session-model.ts`：`applyPaneQueueSnapshotOrReload`、`isVersionedQueueSnapshot`、`bumpStateTouchedVersions`、`visibleQueueMessageKey` |
+| 协议层侧栏手动未读抑制守卫 | `js-lock-sidebar-list-state`（含 `ts`/`tsx`） | `apps/elves-workspace/src/protocol/sidebar/list-state.ts`：`runWithSidebarReadSuppression` |
+| 协议层窗口化对话文本块拼接规则 | `js-lock-windowed-transcript`（含 `ts`/`tsx`） | `apps/elves-workspace/src/protocol/conversation/windowed-transcript.ts`：`textFromParts` |
+| 协议层输入区行内原子排序与展示名归一化规则 | `js-lock-composer-rules`（含 `ts`/`tsx`） | `apps/elves-workspace/src/protocol/composer/composer-rules.ts`：`sanitizeDisplayName`、`compareInlineAtoms` |
+| 协议层模型目录 Ultra 思考深度过滤规则 | `js-lock-catalog-resource`（含 `ts`/`tsx`） | `apps/elves-workspace/src/protocol/composer/catalog-resource.ts`：`filterModelUltraReasoningEfforts` |
+| 协议层技能目录缓存保鲜期校验 | `js-lock-skill-catalog`（含 `ts`/`tsx`） | `apps/elves-workspace/src/protocol/composer/skill-catalog.ts`：`catalogWithinMaxAge` |
+| 协议层新建会话工作区项目选项构造 | `js-lock-creation-state`（含 `ts`/`tsx`） | `apps/elves-workspace/src/protocol/composer/creation-state.ts`：`buildWorkspaceProjectOptions` |
+| 协议层会话实例选项枚举规则 | `js-lock-session-instances`（含 `ts`/`tsx`） | `apps/elves-workspace/src/protocol/session/instances.ts`：`listSessionInstanceOptions` |
+| 协议层 AbortSignal 竞态等待原语 | `js-lock-core-util`（含 `ts`/`tsx`） | `apps/elves-workspace/src/protocol/core/util.ts`：`awaitWithAbort` |
 | MCP / Skills 矩阵共用暂停写错误判定与同步报告后缀格式化 | `js-lock-extension-settings-shell`（含 `ts`/`tsx`） | `apps/elves-workspace/src/pages/settings/model/extensionMutationScheduler.ts`：`formatSyncReportSuffix`、`isPauseWriteError` |
 | MCP / Skills 弹窗共用初始启用实例集合与草稿签名序列化 | `js-lock-extension-modals-common`（含 `ts`/`tsx`） | `apps/elves-workspace/src/pages/settings/extensions/McpModals.tsx`：`initialEnabledInstanceSet`、`serializeDraftSignature` |
 | 全站统一动效减弱偏好探测与一次性过渡等待原语 | `js-lock-ui-motion`（含 `ts`/`tsx`） | `packages/elves-ui/src/lib/motion.ts`：`canAnimateMotion`、`prefersReducedMotion`、`waitForMotionEnd` |
@@ -98,7 +98,7 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 场景 | 命令 | 说明 |
 | --- | --- | --- |
 | 日常改动自查 | `node scripts/check-arch-ratchets.mjs --quick` | 不运行 jscpd；≥300 行函数、export let、CSS !important、预加载规模只报告。快检不能更新基线或代替全检 |
-| 提交前、CI、更新基线前 | `node scripts/check-arch-ratchets.mjs` | 含 jscpd 四范围、ast-grep 锁定规则和全部规模上限，违规必须修复 |
+| 提交前、CI、更新基线前 | `node scripts/check-arch-ratchets.mjs` | 含 jscpd 五范围、ast-grep 锁定规则和全部规模上限，违规必须修复 |
 | 只查锁定规则 | `npm --prefix apps/elves-management run dup:lock` | 秒级 |
 | 新增了函数或组件，要确认没有同职责实现 | `node scripts/dup-tools.mjs slopo agent-review --config-version=1` | 自动启动本机向量服务；只对改动单元算向量；可加 `--base=<提交>` |
 | 排合并先后 | `node scripts/dup-tools.mjs cochange --cross-backend` | 约 10 秒；输出 `temp/dup-tools/`，用完删除 |

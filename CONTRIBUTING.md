@@ -25,8 +25,6 @@ cargo check --workspace
 - `apps/elves-management/`：共享管理前端，构建到 `assets/harness/management/`。
 - `apps/elves-android/`：Android 容器，版本及签名独立维护。
 
-禁止恢复 Codex App 注入、CDP、renderer 脚本、桌面执行桥接、独立管理器或旧启动器。
-
 ## 验证与提交
 
 ```powershell

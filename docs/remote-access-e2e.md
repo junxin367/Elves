@@ -138,7 +138,7 @@ runner 另保存主/控制两份普通草稿、unknown 锁定菜单、刷新后�
 - `messages`：获准的 `stream/active/stop/unread/multiline/image/skill/optimization/approval/question/goal`。字符串支持 `{ack}` 和 `{runId}`；脚本追加完整标记。`active/stop/unread` 需有明确且有限的真实执行时间窗口。
 - `imageFixture`：真实本机图片 `{path,sha256,size,name}`；`skill`：当前测试项目获准的 `{name,path,displayName}`。
 - `approvalUI`：已批准的具体 `{requestIncludes,buttonName}`；`questionUI`：`{fields:[{label,value}],submitName}`。不批准任意出现的工具或权限请求。
-- `projectFixture`：本轮专用 `{name,path}`，两者均含 runId。独立原生驱动通过受支持接口新建，不调用 Codex App，不复用用户已有项目。
+- `projectFixture`：本轮专用 `{name,path}`，两者均含 runId。独立原生驱动通过受支持接口新建，不复用用户已有项目。
 - [侧栏视图及排序由同一 Harness 共享](product-standards/core/product-behavior.md#远程设置分类与实例配置)，临时搜索词只留在当前客户端。`project.search_preferences` 只在专用 Harness 上执行：记录原视图与搜索词，通过测试页面切换视图并核对刷新后保留，结束时在 `finally` 恢复。切换视图会写入该服务的共享设置；本案例不改变项目或会话的实际排序，不额外发送消息，也不把单页刷新结果当作跨设备同步证明。
 - `contextFixtures`：`{zeroKey,missingKey}` 指向两个本轮已登记且原生实际值分别为零/缺失的会话；夹具不存在时阻塞。
 - `readOnlyTab`：调用方明确绑定、正在显示同一专用 main ID 的真实只读授权页，用于独立提示词优化的权限检查，不修改授权。
@@ -176,7 +176,7 @@ runner 会执行固定步骤、保存远程页观察并读取 rawFacts 自行断
 | 驱动 | 必需能力与真实环境 |
 | --- | --- |
 | `files` | choose-image：响应 runner 已打开的真实系统图片选择器，选择明确文件；证明 fileName/fileSha256/pickerUsed，保留实际 UI 图与树 |
-| `native` | create-project、observe-project、observe-context、wait-optimization-terminal、observe-draft、observe-request、observe-question-recovery、observe-project-membership、observe-side-aggregate、observe-queue-boundary、observe-dequeue-window、observe-queue-race、observe-side-lifecycle、observe-late-side-create、observe-compaction、observe-goal、observe-scenario。只读取独立 app-server RPC、远程服务回执及原生日志；唯一的项目准备写入须受 allowProjects 授权，不接受 Codex App 桥接 |
+| `native` | create-project、observe-project、observe-context、wait-optimization-terminal、observe-draft、observe-request、observe-question-recovery、observe-project-membership、observe-side-aggregate、observe-queue-boundary、observe-dequeue-window、observe-queue-race、observe-side-lifecycle、observe-late-side-create、observe-compaction、observe-goal、observe-scenario。只读取独立 app-server RPC、远程服务回执及原生日志；唯一的项目准备写入须受 allowProjects 授权 |
 | `environment` | acquire-environment-lease、restore-environment-resource、inspect-environment-lease；真实 disconnect-service、disconnect-network、restart-native、drop-next-action-receipt、start-question-recovery-observation、drop-question-answer-receipt、release-question-receipt-on-reload、delay-side-create-delivery、fail-active-upstream；observe-transport/recovery/original-receipt/question-recovery/optimization/authorization。只操作原始证据核对的独立实例或授权 tab 租约，不伪造响应 |
 | `android` | observe-installed、open-thread、fill-draft、background-app、resume-app、open-model-menu、press-back、observe-navigation、observe-notification、tap-notification、observe-notification-navigation、check/apply-resource-update、reload-webview、attempt-unavailable-resource-update、observe-resource-update。每步均有实际设备 UI 与版本/原生回执 |
 

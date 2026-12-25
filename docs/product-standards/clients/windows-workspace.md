@@ -60,4 +60,4 @@ npm --prefix apps/elves-management run vite:build
 
 日常开发验收与 AI CUA 并行操控可运行 `scripts/build-windows-debug.ps1` 编译独立并存版 `target/release-fast/elves-debug.exe`（`--features debug-edition`，不走安装包）：使用独立单实例标识 `com.elves.app.debug`、窗口/托盘标题 `Elves Debug`、顶栏橙色 `DEBUG` 角标与橙色 `D` 角标图标，默认状态目录 `~/.elves-debug`、本机端口 `46223`、远程端口 `46222`（默认关），禁用自动更新并跳过抢占 `45221` 本地代理（直接复用正式版代理）；首次启动自动从 `~/.elves` 只读拷贝并脱敏配置与 `harness.db` 基线（清空排队与回执表），支持 `elves-debug.exe --reset-debug-state` 一键重同步及 `scripts/elves-devtools.ps1 -DebugEdition` 联合诊断。
 
-源码位于 `apps/elves/`，Harness 位于 `crates/elves-harness/`。项目不再包含 Codex App 注入、CDP、renderer 脚本或桌面执行桥接。
+源码位于 `apps/elves/`，Harness 位于 `crates/elves-harness/`。

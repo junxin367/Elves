@@ -7,7 +7,7 @@ Elves macOS 客户端沿用与 Windows 客户端完全一致的「轻量原生�
 - **独立本机运行**：`apps/elves/src-tauri/src/macos.rs` 通过 Tauri 2 + WKWebView 启动并直连本机 Harness（默认 `127.0.0.1:45223`），不展示远程地址或配对页，不读取历史远程地址，不自动修改远程会话开关；仅初始化失败时向启动页返回 `{ version, starting: false, error }` 展示真实版本、原因与重试。
 - **本机授权与 Cookie 注入**：通过 Tauri 2 内置 `WebviewWindow::set_cookie` 将 `elves_desktop` 以 `HttpOnly`、`SameSite=Strict`、`Path=/`、`Domain=127.0.0.1` 写入 `WKHTTPCookieStore`（遵循 `wry 0.55.1` 约束：保持 `secure` 未设置，避免写入 `NSHTTPCookieSecure="FALSE"` 导致 `http://127.0.0.1` 拒发 Cookie）；同源 `client_recover_authentication` 仅原地刷新 Cookie、不整页重载以保留草稿。
 - **独立本地代理与后台生命周期**：按用户配置开关在后台随需拉起 `--proxy-service`（默认回环端口 `45221`），不依赖远程会话或独立代理管理器窗口；`crates/elves-harness/src/service.rs` 非 Windows 侧通过 `AtomicU32` 记录拉起/接管的 `--harness-service` PID 并复用 `elves_core::process::process_id_is_running` 实时探活，确保客户端退出时优雅停服不留孤儿进程。
-- **严格零桌面桥接与命令门禁**：不调用、不注入、不复用 Codex App 任何进程、端口或对象；所有外部子进程（含 `/usr/bin/open`、`ps`、`kill`）统一经 `elves_core::process::hidden_command` 启动并附带 `Stdio::null()`，100% 通过 `crates/elves-core/tests/command_policy.rs` 全仓门禁。
+- **命令门禁**：所有外部子进程（含 `/usr/bin/open`、`ps`、`kill`）统一经 `elves_core::process::hidden_command` 启动并附带 `Stdio::null()`，100% 通过 `crates/elves-core/tests/command_policy.rs` 全仓门禁。
 - **原生体验与 ACL 对齐**：
   - 主窗口标签统一为 `elves-content`，独立会话/预览窗使用自增 `elves-content-session-{seq}` 标签与业务键映射表，100% 匹配 `capabilities/*.json` 白名单并在命令入口逐次复核调用来源；
   - 主窗与独立窗注入完整桌面桥接脚本（`theme-bridge.js`、`local-inputs-bridge.js`、`diagnostics-bridge.js` 及主窗独占 `unread-bridge.js`），同步初始 macOS 系统主题与 `WindowEvent::ThemeChanged` 事件，主窗通过 `set_badge_count` 同步真实 Dock 未读角标；

@@ -1,6 +1,6 @@
 # Elves 产品行为与交互规范
 
-本文记录已确认的产品行为与交互约定，适用于 Elves Windows 客户端、独立 Harness 工作区及其网页、PWA、Android 远程会话能力。项目不再提供 Codex App 注入。通用设计遵循根目录 [DESIGN.md](../../../DESIGN.md)，本文记录 Elves 的具体约定及明确例外；按主题查阅 [产品规范索引](../README.md)。
+本文记录已确认的产品行为与交互约定，适用于 Elves Windows 客户端、独立 Harness 工作区及其网页、PWA、Android 远程会话能力。通用设计遵循根目录 [DESIGN.md](../../../DESIGN.md)，本文记录 Elves 的具体约定及明确例外；按主题查阅 [产品规范索引](../README.md)。
 
 新增或调整产品约定时，维护对应章节，并同步核对实现处的需求注释和相关使用说明。
 
@@ -40,7 +40,7 @@ Codex 实例设为显示且命中当前筛选时，除用户明确移除的项�
 
 远程项目继承 Codex App 的项目置顶及置顶区、普通项目区的排列顺序，App 后续修改在侧栏刷新时生效。远程明确置顶或取消置顶仅保存在远程服务中，对操作时的 App 排序记录有效；App 后续改变置顶或顺序后，旧远程覆盖失效。仅存在于原生引擎的项目继续使用远程偏好，并按原生顺序补在对应分组后方。
 
-项目同步只读持久化的项目定义、项目 ID 映射、项目顺序和置顶列表，不读取账号、执行队列、审批或 App 内存状态，不连接或驱动 Codex App，也不修改 App 的状态文件。App 尚未迁入原生引擎的项目可以查看文件和选择新建；只有用户明确发送新会话时，才通过独立 app-server 的幂等项目导入接口登记项目。读取失败保留同一 Home 上次成功的项目记录并显示原因，不影响原生项目列表。
+项目同步只读持久化的项目定义、项目 ID 映射、项目顺序和置顶列表，不读取账号、执行队列、审批或 App 内存状态，也不修改 App 的状态文件。App 尚未迁入原生引擎的项目可以查看文件和选择新建；只有用户明确发送新会话时，才通过独立 app-server 的幂等项目导入接口登记项目。读取失败保留同一 Home 上次成功的项目记录并显示原因，不影响原生项目列表。
 
 ## 交互体验规范
 
@@ -357,7 +357,7 @@ Harness 工作区与独立代理管理器（通过 `@harness-ui/*` 与 `@harness
 
 - **冷启动统一常驻视图（2026-12-23）**：PC 原生启动页（`apps/elves/web/`）、Android 本地资源校验页（`MainActivity.startSessionPage`）、Harness 首帧 HTML/CSS（`assets/harness/index.html`、`styles/boot.css`）以及 React `InitialLoadingView` / `NativeInitRecoveryView` / `RemoteReconnectPanel` / `ColdStartBootOverlay` 统一使用单一常驻无底板蝶翼折光琉璃 SVG Logo（PC `72×72` / 手机 `60×60`，非圆形，浅深配对）、`Elves` 标题（`24px` / `21px`）、`4:6` 偏上重心、固定 `24px` 描述槽与固定 `92px` 预留辅助槽，切换描述或出现错误按钮时 Logo `0px` 位移。首帧 `150ms` 内仅展示 Logo 与标题，已显示描述后停留不足 `180ms` 的中间步骤直接跳过；超过 `4s` 或异常时在预留 `92px` 槽位淡入恢复说明/重试按钮；已登录冷启动期间常驻遮罩等待 `restoreWorkspaceLastSession()` 与目标会话首屏历史/错误落地后再以 `220ms` 淡出（确认无上次会话则直接淡出显示欢迎页），消除欢迎页闪现；该遮罩保留不透明 `var(--bg)` 与 `isolation: isolate` 阻隔底层工作区，同时通过 `RemoteBackgroundMirrorLayer` 镜像顶层 `#remote-background` 以延续已设置的背景图与透明度（首帧静态启动页无透明度可接受，进入 Harness 后的各阶段不得丢失透明度）；Android 容器、桌面无缓存端与子 frame 的 `pwa.js` 在环境判定完成前不得写入 `"正在加载远程会话…"`。
 
-安装包部署 `elves.exe`、`elves-manager.exe` 及卸载程序；桌面和完成页提供“Elves”，开始菜单同时提供“Elves 代理管理器”。代理管理器也可从 Elves 托盘菜单“打开代理管理器”启动，同一时间只运行一个，再次打开唤回原窗口，规则见 [Windows 客户端“原生窗口与生命周期”](../clients/windows-workspace.md#原生窗口与生命周期)。Harness 执行后端通过 `elves.exe --harness-service` 运行，管理器不再嵌入 Harness；旧 launcher、任务看板和 Codex App 注入代码继续删除。安装程序默认按当前用户权限运行并安装到 `$LOCALAPPDATA\Programs\Elves`；若检测到已有安装目录（如历史安装的 `Program Files` 目录）当前无写权限，保持原安装路径不变并自动按需请求管理员提权完成覆盖安装与卸载，同时向提权进程透传实际使用者的 `ELVES_STATE_DIR` 与快捷方式目录，避免 UAC 换账号读错数据目录，完成页在提权状态下回归普通桌面用户权限启动 Elves。
+安装包部署 `elves.exe`、`elves-manager.exe` 及卸载程序；桌面和完成页提供“Elves”，开始菜单同时提供“Elves 代理管理器”。代理管理器也可从 Elves 托盘菜单“打开代理管理器”启动，同一时间只运行一个，再次打开唤回原窗口，规则见 [Windows 客户端“原生窗口与生命周期”](../clients/windows-workspace.md#原生窗口与生命周期)。Harness 执行后端通过 `elves.exe --harness-service` 运行，管理器不再嵌入 Harness；任务看板代码继续删除。安装程序默认按当前用户权限运行并安装到 `$LOCALAPPDATA\Programs\Elves`；若检测到已有安装目录（如历史安装的 `Program Files` 目录）当前无写权限，保持原安装路径不变并自动按需请求管理员提权完成覆盖安装与卸载，同时向提权进程透传实际使用者的 `ELVES_STATE_DIR` 与快捷方式目录，避免 UAC 换账号读错数据目录，完成页在提权状态下回归普通桌面用户权限启动 Elves。
 
 安装包仅在用户明确要求时构建。普通修改、检查、提交推送或单独编译程序，不自动附带安装包构建。
 
@@ -403,9 +403,9 @@ Elves 的“文件”“帮助”位于现有 36px 原生顶栏内，不增加�
 
 项目跳转由原生保存请求 ID，主工作区完成显示后确认；页面尚未加载或读取失败时保留请求。用户后来主动切换会话时取消旧跳转，更换授权后旧异步结果不更新界面。网页命令只能读取和确认已登记的项目 ID，不能传入文件系统路径或打开系统选择器。
 
-“帮助”固定保留 5 个单行菜单项（不再提供与 DevTools / 控制台诊断桥接重复的“Harness 诊断快照”）：上方工具组依次为“打开 DevTools”“开启 AI 远程调试 / 关闭 AI 远程调试”，下方经分隔线后依次为“检查更新”（与系统托盘「检查更新」共用同一手动检查逻辑）、“项目地址”（位于“关于 Elves”上方，使用与“关于 Elves”弹窗同款的 GitHub 图标并调用默认浏览器打开 `https://github.com/junxin367/Elves`）和“关于 Elves”（右侧附当前程序版本号 `v<version>`）。打开 DevTools 只打开当前本地 WebView2 的 DevTools，不连接、注入或驱动 Codex App；页面内置的 `window.__ELVES_HARNESS_DIAGNOSTICS__()` 控制台诊断桥接与本机回环 `/admin/diagnostics` 通道继续保留，仍仅向本机独立客户端及本机回环管理通道开放，不向远程网页和 Android 开放。“关于 Elves”使用独立小窗口展示 SVG logo、程序版本、内嵌网页资源版本、可点击“项目地址”链接和 MIT 协议，便于区分安装包与网页资源是否已更新。
+“帮助”固定保留 5 个单行菜单项（不再提供与 DevTools / 控制台诊断桥接重复的“Harness 诊断快照”）：上方工具组依次为“打开 DevTools”“开启 AI 远程调试 / 关闭 AI 远程调试”，下方经分隔线后依次为“检查更新”（与系统托盘「检查更新」共用同一手动检查逻辑）、“项目地址”（位于“关于 Elves”上方，使用与“关于 Elves”弹窗同款的 GitHub 图标并调用默认浏览器打开 `https://github.com/junxin367/Elves`）和“关于 Elves”（右侧附当前程序版本号 `v<version>`）。打开 DevTools 只打开当前本地 WebView2 的 DevTools；页面内置的 `window.__ELVES_HARNESS_DIAGNOSTICS__()` 控制台诊断桥接与本机回环 `/admin/diagnostics` 通道继续保留，仍仅向本机独立客户端及本机回环管理通道开放，不向远程网页和 Android 开放。“关于 Elves”使用独立小窗口展示 SVG logo、程序版本、内嵌网页资源版本、可点击“项目地址”链接和 MIT 协议，便于区分安装包与网页资源是否已更新。
 
-按需 AI 远程调试默认关闭，开启状态不持久化，仅针对 Elves 自身 WebView2 窗口（绝不连接或注入 Codex App）：主窗口 WebView2 启动时始终使用操作系统动态分配的内部随机回环 CDP 端口（避让上次成功使用的对外端口或命令行指定端口、保留 Wry 默认参数且不放开跨站 `Origin`），默认不启动对外监听、不写入 `~/.elves/devtools-endpoint.json`、顶栏不显示调试状态。无论是否开启，“帮助”菜单始终仅保留上述 5 个等高菜单项（**不在“帮助”菜单内追加顶部状态条或额外菜单项**），未开启时第二项为“开启 AI 远程调试”（右侧辅助标识“仅本次”），开启后切换为“关闭 AI 远程调试”（零重启即时切换，无“重启界面”尾标）；开启与关闭均通过进程内按需启停的本机回环 HTTP/1.1 + WebSocket 反向代理**零重启即时生效**（不重启客户端、不刷新页面、不中断任何后台会话）。
+按需 AI 远程调试默认关闭，开启状态不持久化，仅针对 Elves 自身 WebView2 窗口：主窗口 WebView2 启动时始终使用操作系统动态分配的内部随机回环 CDP 端口（避让上次成功使用的对外端口或命令行指定端口、保留 Wry 默认参数且不放开跨站 `Origin`），默认不启动对外监听、不写入 `~/.elves/devtools-endpoint.json`、顶栏不显示调试状态。无论是否开启，“帮助”菜单始终仅保留上述 5 个等高菜单项（**不在“帮助”菜单内追加顶部状态条或额外菜单项**），未开启时第二项为“开启 AI 远程调试”（右侧辅助标识“仅本次”），开启后切换为“关闭 AI 远程调试”（零重启即时切换，无“重启界面”尾标）；开启与关闭均通过进程内按需启停的本机回环 HTTP/1.1 + WebSocket 反向代理**零重启即时生效**（不重启客户端、不刷新页面、不中断任何后台会话）。
 
 用户 2026-12-04 要求 AI 排查入口优先复用上次端口：菜单开启及 `--remote-debugging-port=auto` 均先直接绑定上次成功使用的对外回环端口，只有端口已被占用时才通过 `127.0.0.1:0` 由操作系统原子分配其他空闲端口；没有有效历史记录时也由系统分配。绑定与监听使用同一套接字，不先探测后释放再重绑。显式传入 `--remote-debugging-port=<port>` 时仍按指定端口绑定，占用或其他绑定错误明确报告，不擅自换端口。探活成功后将最近成功端口单独原子写入 `~/.elves/devtools-port.json`，供关闭后再开启及重启客户端后复用；该文件只记录端口，不记录开启状态，关闭或退出不删除，失败或取消的探活不覆盖成功记录。记录读取或保存失败写入诊断日志，保存失败仍保留本进程的成功端口。代理侧继续校验回环 `Host` 防 DNS 重绑定、拒收带 `Origin` 头的跨站请求，并将 `/json*` 返回中的内部端口重写为对外代理端口。
 
@@ -528,7 +528,7 @@ Elver 默认按钮色 `#16A34A` 在深色背景 `#222222`（`darkAdapt = 1`）�
 4. **缓存与压缩**（紧随显示模型）：三端统一按顺序提供“上下文大小”“自动压缩阈值”“缓存时间”“手动压缩模型”“压缩提示词”，Codex 末尾追加第 6 项“Remote Compaction V2”（开关，开启时将当前自定义 provider 的 `name` 写为 `"OpenAI"`，官方 OpenAI 接入只读默认开启）。
 5. **连接与模型推理**（仅 Codex）：依次为“WebSocket”（纯开关；自定义 `model_provider` 直接读写 `supports_websockets` 并同步 Elves 模型目录 `prefer_websockets`，不做上游探测也不限制本地代理地址；官方 OpenAI 接入只读默认开启）、“开放 Ultra 思考深度”“思考摘要”“默认服务档位”。
 6. **子智能体与常规设置**：Codex 展示“子智能体”卡片（“子智能体（V2 模式）”开关 + “子智能体并发上限”数字输入，独立写入 `features.multi_agent_v2.enabled` 与 `agents.max_concurrent_threads_per_session`）；Claude 展示“Claude 常规设置”卡片（“离开期间回顾”与“输入建议”）。
-7. **记忆**（仅 Codex，对齐 Codex App 交互）：包含“启用记忆功能”（`features.memories`）、“允许从使用工具的聊天中生成记忆”（映射官方 `memories.disable_on_external_context` 反向语义，读取兼容旧键 `no_memories_if_mcp_or_web_search`，写入时清理旧键；上方总开关关闭时自动禁用）、“删除 Codex 记忆”（危险红按钮，经二次确认调用独立 Codex CLI app-server `memory/reset`，不桥接 Codex App）。
+7. **记忆**（仅 Codex，对齐 Codex App 交互）：包含“启用记忆功能”（`features.memories`）、“允许从使用工具的聊天中生成记忆”（映射官方 `memories.disable_on_external_context` 反向语义，读取兼容旧键 `no_memories_if_mcp_or_web_search`，写入时清理旧键；上方总开关关闭时自动禁用）、“删除 Codex 记忆”（危险红按钮，经二次确认调用独立 Codex CLI app-server `memory/reset`）。
 8. **高级选项**：Codex 包含“任务清单（Todo）”“目标模式”“持久侧边会话”与“压缩本地聊天历史”（开关，写入 `features.local_thread_store_compression`，需当前 Codex 实例特性目录确认支持）；Claude 包含 5 项经目标本机或所属 WSL CLI 核对确认的同步与原生启动选项；Antigravity 包含“持久侧边会话”（与 Codex 共享同一实例偏好键 `persistentSideThreads`，默认关闭，旧版 CLI 未同时宣告 `sessionCapabilities.fork` 与 `_meta.antigravity.systemPrompt.append` 时禁用并说明原因）。
 
 本机端独立“API 设置”子视图仅面向 Codex 与 Claude 实例开放（Antigravity 不支持 API 模式接入与设置）：进入子视图时，外层设置页顶部主标题原地切换为“API 设置”（桌面端同行右侧显示当前实例品牌图标与名称，760px 及以下窄屏隐藏）并隐藏“按实例管理接入方式、显示模型、缓存压缩、连接推理与高级选项。”说明块；子视图内部不再重复展示标题与副标题，顶部仅保留可返回的面包屑（`← 会话实例 / <实例名> / API 设置`）与底部分割线直接进入表单，返回、保存完成或离开时外层主标题与说明块立即还原。表单顶部固定提供**名称**（选填）、**API 请求地址**与**API Key**（同行两列等宽，去除两列下方多余说明文字，API Key 带显隐眼睛按钮；Claude 在 API Key 标签右侧提供 `Auth Token` / `API Key` 鉴权方式切换，不提供远端拉取模型按钮）。下方模型配置区均采用自适应列宽表格且不出现横向滚动条，按后端原生机制区分：**Codex** 展示“模型列表”（拖拽把手与 `Alt+↑/↓` 排序、菜单显示名、实际请求模型内联搜索组合框、上下文窗口、删除图标按钮及“手动添加”按钮，切换实际请求模型时仅在原上下文为空、默认 `1000000` 或等于旧模型已知默认值时自动补填，不覆盖手动值），保存原子写入 `config.toml`、`auth.json`（`OPENAI_API_KEY`）及 `elves-model-catalog.json`；**Claude** 展示单表合并的“模型映射”（标题下方不显示描述信息；列依次为**模型角色**、**菜单显示名**、**实际请求模型**内联搜索组合框、**支持 1M** 复选框及操作列），前 4 行固定为 `Sonnet`、`Opus`、`Fable`、`Haiku` 原生角色槽位（不可删除，留空自动沿用 `Sonnet` 或首个已填档以确保子 agent 与后台始终可用），右上角“手动添加”可在第 5 行起追加可删除的 `自定义` 行，保存时经目标本机或所属 WSL 用户原子更新 `settings.json` 中的 `env.ANTHROPIC_BASE_URL`、`env.ANTHROPIC_AUTH_TOKEN` 或 `env.ANTHROPIC_API_KEY`（互斥清理另一键）、4 组 `env.ANTHROPIC_DEFAULT_{SONNET,OPUS,FABLE,HAIKU}_MODEL`（勾选 `1M` 时附带 `[1m]` 后缀）与对应 `_NAME`、清理已弃用的 `env.ANTHROPIC_SMALL_FAST_MODEL`，并将全表已填行去重保序写入原生 `modelPicker`（`replaceBuiltInOptions: true`）与 `availableModels`（需 Claude Code v2.1.242+），同时同步去重模型清单至 Elves 实例偏好。已有的顶层 `model`、`env.ANTHROPIC_MODEL`、`env.ANTHROPIC_DEFAULT_MODEL` 必须与 `modelPicker` 里同一模型的精确 id（含 `[1m]` 后缀）一致：不在新白名单内改为回退模型，仍在白名单内但后缀不一致则对齐到 `modelPicker` 的写法（本地与 WSL 两条写入路径一致）；否则 Claude CLI 会把不一致的那个当作额外的 Custom 模型再返回一行，“显示模型”里出现同一个模型两次。有未保存改动点击返回或取消时弹出“放弃本次修改？”确认；Codex 与 Claude 保存后均立即失效模型缓存并刷新主页，Claude 另须失效启动会话用的 SDK 目录缓存，保存前已开始的探测与已启动的 CLI 进程目录不得再写回实例共享目录（已在运行的会话进程沿用其启动时的目录，重新启动后使用新配置）。
@@ -652,7 +652,7 @@ Codex 主会话没有正式名称时，首条消息预览转为单行纯文本�
 
 首次生成和后续检查分别保存进行中、成功、明确失败、结果待核对状态，不以“尝试过”永久阻止后续命名。明确失败保留原标题和计数，按 30 秒、2 分钟、10 分钟最多补试三次；后台自动命名失败与待核对均静默记入诊断日志而不弹出提醒，用户可按需在会话重命名弹窗中手动重命名或重新生成标题。派发后超时、断流或重启导致的未知推理不自动重发；已保存待写回标题时先只读核对是否写回成功，未确认时由用户核对后重新生成。重启恢复已登记的待处理任务，配置变化重新核对未成功任务，不批量扫描旧会话。任何恢复均不重发原会话消息。
 
-标题生成与提示词优化共用统一的 `isolated_inference` 隔离推理引擎，完全在 CLI 启动与协议层实现目录/配置/工具/MCP/Skills/Hooks 隔离，不依赖本地协议代理（`45221`）做魔术前缀识别或请求清洗，不桥接 Codex App：Codex 优先在 `<state_dir>/isolated-runtime/codex/<uuid>/` 创建隔离 `CODEX_HOME`（仅复制 `auth.json` 与白名单极简 `config.toml`，并关闭自定义 provider 的 WebSocket）和独立空 `cwd`，经临时 stdio `codex app-server`（无 `--analytics-default-enabled`）以 `config/read(includeLayers: true)` 禁用全层 MCP 并关闭 `tools.update_plan`、`tools.experimental_request_user_input`、`skills.include_instructions` 与环境/协作指令（Keyring-only 账号自动回退主 `CODEX_HOME` + 空 `cwd` + 全层 MCP 禁用，不提取系统凭据）；会话命名优先选择 `medium`（中等）思考深度，模型目录不支持时按“模型默认档位 → `low`/`high`/邻近受支持档位 → 省略 `effort`”自动回退，若运行时仍收到明确的 `effort` 不支持拒绝则自动去掉 `effort` 重试一次。Claude 经目标本机或所属 WSL 发行版及用户的原生 CLI 在独立空工作目录（WSL 登录 shell 内 `mktemp -d` + `EXIT` 自动清理）下以 `--print --output-format json --no-session-persistence --safe-mode --disable-slash-commands --tools "" --strict-mcp-config --mcp-config '{"mcpServers":{}}' --settings '{"disableAllHooks":true}' --permission-mode dontAsk --permission-prompts none --system-prompt` 执行，会话命名默认附带 `--effort medium`（旧版 CLI、企业托管 MCP 策略或目标模型/上游不支持 `--effort` / `output_config` 时自动按维度做有限单次降级重试）。原生返回工具、计划或交互操作时丢弃命名结果（旧版 Codex CLI `< 0.160` 触发计划事件时附带升级提示）。初始输入最多 2000 字符（首条过短/配图泛指延至首轮完成后附带首轮终态助手摘要前 300 字符）；自动命名更新采用持久化 `activeTaskAnchor`（≤ 400 字符）+ `taskClosedSinceAnchor` + 紧凑最近 4 轮（总预算 ≤ 6000 字符，每轮剥离过程播报仅保留末条终态答复前 300 字符），并通过显式 `decision: "keep" | "switch"` 二分类门控（自定义提示词未要求 `decision` 时自动兼容）防止同任务追问、顺带小修与收尾流程词覆盖主需求；诊断日志 `remote_access.conversation_naming.completed` 同步记录 `triggerReason`、`decision`、`previousTitle` 与 `newTitle` 便于质量审计。命名记录、消息去重和手动保护由服务持久保存，客户端收到成功事件后刷新侧栏及当前标题。
+标题生成与提示词优化共用统一的 `isolated_inference` 隔离推理引擎，完全在 CLI 启动与协议层实现目录/配置/工具/MCP/Skills/Hooks 隔离，不依赖本地协议代理（`45221`）做魔术前缀识别或请求清洗：Codex 优先在 `<state_dir>/isolated-runtime/codex/<uuid>/` 创建隔离 `CODEX_HOME`（仅复制 `auth.json` 与白名单极简 `config.toml`，并关闭自定义 provider 的 WebSocket）和独立空 `cwd`，经临时 stdio `codex app-server`（无 `--analytics-default-enabled`）以 `config/read(includeLayers: true)` 禁用全层 MCP 并关闭 `tools.update_plan`、`tools.experimental_request_user_input`、`skills.include_instructions` 与环境/协作指令（Keyring-only 账号自动回退主 `CODEX_HOME` + 空 `cwd` + 全层 MCP 禁用，不提取系统凭据）；会话命名优先选择 `medium`（中等）思考深度，模型目录不支持时按“模型默认档位 → `low`/`high`/邻近受支持档位 → 省略 `effort`”自动回退，若运行时仍收到明确的 `effort` 不支持拒绝则自动去掉 `effort` 重试一次。Claude 经目标本机或所属 WSL 发行版及用户的原生 CLI 在独立空工作目录（WSL 登录 shell 内 `mktemp -d` + `EXIT` 自动清理）下以 `--print --output-format json --no-session-persistence --safe-mode --disable-slash-commands --tools "" --strict-mcp-config --mcp-config '{"mcpServers":{}}' --settings '{"disableAllHooks":true}' --permission-mode dontAsk --permission-prompts none --system-prompt` 执行，会话命名默认附带 `--effort medium`（旧版 CLI、企业托管 MCP 策略或目标模型/上游不支持 `--effort` / `output_config` 时自动按维度做有限单次降级重试）。原生返回工具、计划或交互操作时丢弃命名结果（旧版 Codex CLI `< 0.160` 触发计划事件时附带升级提示）。初始输入最多 2000 字符（首条过短/配图泛指延至首轮完成后附带首轮终态助手摘要前 300 字符）；自动命名更新采用持久化 `activeTaskAnchor`（≤ 400 字符）+ `taskClosedSinceAnchor` + 紧凑最近 4 轮（总预算 ≤ 6000 字符，每轮剥离过程播报仅保留末条终态答复前 300 字符），并通过显式 `decision: "keep" | "switch"` 二分类门控（自定义提示词未要求 `decision` 时自动兼容）防止同任务追问、顺带小修与收尾流程词覆盖主需求；诊断日志 `remote_access.conversation_naming.completed` 同步记录 `triggerReason`、`decision`、`previousTitle` 与 `newTitle` 便于质量审计。命名记录、消息去重和手动保护由服务持久保存，客户端收到成功事件后刷新侧栏及当前标题。
 
 ### 最近会话的优先事项与置顶分组
 
@@ -812,7 +812,7 @@ Elves 本机客户端和远程网页、PWA、Android 打开文件图片时，直
 
 **已打开的会话与列表同步。** 先在 Elves 打开会话、之后才被其他应用占用（或之后被释放）时，输入区提示必须与会话列表的锁标识在同一个刷新周期内一起出现或消失，不能要求切走再切回或手动刷新。主会话没有独立的详情轮询，所以每次侧栏刷新后，若当前选中会话的列表行与已加载详情的 `externalWriter` 都是明确布尔值且不一致，就静默重读一次该会话详情，以详情为准（发送、编辑等写保护也依赖详情）。任一侧为 `null` 或缺失（探测失败、旧后台）不比较，不当作已占用或已释放；页面在后台、选择会话中或已有读取在途时不触发；列表与详情持续不一致时，同一个列表值最多补读 1 次，之后不再重试，直到列表值变化。Antigravity 另有一项：列表行的 `updatedAt` 相比上次刷新推进、且本会话自己没有在执行（执行期间和刚结束的第一次刷新视为自身活动，只吸收基线）时，同样静默重读，因为后端只在读取详情时才同步原生转录，不重读就发现不了外部 CLI 的继续或回退。Codex、Claude 的内容过期重读未验证，暂不开放。用户要求（AGY-007）：列表与内容区的占用提示保持一致，所有实例共用。
 
-占用检查只读：Codex 不恢复会话、不抢占写入锁、不删除锁文件、不调用 Codex App；Claude 的检查不启动 CLI、不恢复会话、不停止对方（只有用户确认的“关闭其他占用”才会结束别的进程），也不迁移旧版遗留的后台任务（它们仍持有会话时按“已在另一个应用中打开”处理）。重试仅重新读取会话状态，检查期间显示进行状态；仍被持有时保留提示，确认释放后恢复原编辑器，不自动发送草稿或重放写操作。切换会话、授权或连接代次后，迟到重试不抢焦点、不影响新页面。原生写操作继续校验：Codex 派发时校验写入锁，Claude 在发送、编辑历史、压缩、设置目标派发前和启动 CLI 前再次核对持有者，读取快照不能代替派发时的校验。核对本身失败（例如 WSL 暂时不可用）不挡住历史读取，但写操作会因无法确认占用而不派发。
+占用检查只读：Codex 不恢复会话、不抢占写入锁、不删除锁文件；Claude 的检查不启动 CLI、不恢复会话、不停止对方（只有用户确认的“关闭其他占用”才会结束别的进程），也不迁移旧版遗留的后台任务（它们仍持有会话时按“已在另一个应用中打开”处理）。重试仅重新读取会话状态，检查期间显示进行状态；仍被持有时保留提示，确认释放后恢复原编辑器，不自动发送草稿或重放写操作。切换会话、授权或连接代次后，迟到重试不抢焦点、不影响新页面。原生写操作继续校验：Codex 派发时校验写入锁，Claude 在发送、编辑历史、压缩、设置目标派发前和启动 CLI 前再次核对持有者，读取快照不能代替派发时的校验。核对本身失败（例如 WSL 暂时不可用）不挡住历史读取，但写操作会因无法确认占用而不派发。
 
 **关闭其他占用。** 用户常常不知道是哪个应用占着会话（旧版 Elves 遗留的后台任务、早已看不到的终端、其他应用里的 Claude），只剩“重试”就无法继续使用，所以 Claude 会话在“重试”右侧提供“关闭其他占用”文字按钮，使用危险语义色；Elves 本机客户端、网页、PWA、手机和 Android 一样提供，不按设备区分。该按钮只在同时满足下列条件时显示：会话被其他应用持有；服务端声明了 `releaseExternalHolders` 能力（对所有设备声明，只是让内置旧网页包连到不认识该动作的旧后台时不显示按钮）；线程读取带有 `externalHolders` 清单（只有 Claude 会话提供，Codex 会话仍只有“重试”）；设备不是只读授权（只读访问下服务端同样拒绝）。
 
@@ -1003,7 +1003,7 @@ Harness 工作区（`assets/harness/format.js`）与独立代理管理器（`app
 
 任务清单只来自原生计划，不根据正文或执行时间生成。Codex 按轮次显示；独立服务收到计划更新后保留该会话、该轮次的最新快照，新开页面、刷新及切回会话时通过历史响应补齐，不等待模型再次更新计划。缺少计划字段不代表清空，明确空数组才清空；迟到历史和旧版本计划不能覆盖新更新。编辑回退只撤销被移除轮次的计划，删除会话释放全部计划；侧边清单只来自自身事件，过期后随只读正文保留，关闭后释放。
 
-Codex 快照仅属于当前独立引擎运行代次；服务或引擎重建后，不承诺恢复之前未持久化的计划，也不把旧浏览器缓存当作当前计划。其他客户端的任务若没有被本服务收到，不通过 Codex App 桥接补齐。
+Codex 快照仅属于当前独立引擎运行代次；服务或引擎重建后，不承诺恢复之前未持久化的计划，也不把旧浏览器缓存当作当前计划。其他客户端的任务若没有被本服务收到，本服务不会补齐显示。
 
 Claude 的原生任务工具在会话内持续维护同一份任务状态；新轮次可以在上一轮任务上追加、更新或删除，但每个轮次都必须保存该轮次结束时的最终 `plan` 快照。首屏和旧页可以额外返回当前会话最新快照作为兼容数据，不受每页 10 轮或实时通知轮次窗口影响；有明确的轮次 `plan` 时，轮次快照优先，迟到读取不能覆盖更新或回退后的快照。
 
@@ -1258,7 +1258,7 @@ Codex（含侧边会话）、Claude 与 Antigravity 的排队消息「更多」�
 
 刷新保留搜索、折叠、选中项、换行设置和阅读位置；相同版本保持原 DOM。正文前方新增内容时优先保持当前阅读行，原行已移除则保持可用滚动位置。正在选择文字时延后替换，选区结束后显示最新内容。文件退出所选分区后清除旧差异，显示“当前范围已无差异。”并保留标签；读取不完整、仓库或授权失效不能冒充没有差异。原生状态变更与提交、还原造成的空差异均不自动关闭标签。
 
-列表与差异页头各提供一个“刷新”图标，分别核对当前列表或当前差异及其归属列表，不重置阅读状态。服务按工作目录共享监听、仓库发现结果与只读响应，合并同目标请求；普通本机目录每 15 秒补充核对，WSL、网络目录、监听失败或监听范围不完整时每 5 秒核对。监听在最后一次读取后 60 秒内释放。所有读取前后保留授权校验，不借用 Codex App 或其他会话的执行连接。
+列表与差异页头各提供一个“刷新”图标，分别核对当前列表或当前差异及其归属列表，不重置阅读状态。服务按工作目录共享监听、仓库发现结果与只读响应，合并同目标请求；普通本机目录每 15 秒补充核对，WSL、网络目录、监听失败或监听范围不完整时每 5 秒核对。监听在最后一次读取后 60 秒内释放。所有读取前后保留授权校验，不借用其他会话的执行连接。
 
 ### 子会话的侧边标签
 
@@ -1342,7 +1342,7 @@ IDEA 检查 App Paths、PATH 和常见 JetBrains 安装目录。PowerShell 优�
 
 服务端在启动前再次核对；请求没有带用户确认标记（`releaseHarness`）时，不会静默关闭 Elves 的占用。关闭占用失败时不启动终端，会话保持原样。实例 CLI 启动成功后，网页约 2.5 秒和 7 秒各重新读取一次会话，让“已在另一个应用中打开”提示及时出现；在终端里关闭该会话后点击提示上的“重试”即可回到 Elves 继续。
 
-用户点击打开后，应正常显示应用，并恢复、激活所选应用的新窗口或当前目录对应的已有窗口。PowerShell、WSL 和实例 CLI 使用 Windows Terminal 新窗口时只确认本次新窗口，不能用同目录的旧终端代替当前对话；PowerShell 标题显示初始目录，纯 WSL 标题显示发行版与 Linux 目录，实例 CLI 标题显示目标名、对话名及原生会话短 ID，用于区分同目录下的不同对话。只通过 Windows 系统接口处理目标应用，保留独立服务边界，不复用 Codex App 或管理器执行通道。
+用户点击打开后，应正常显示应用，并恢复、激活所选应用的新窗口或当前目录对应的已有窗口。PowerShell、WSL 和实例 CLI 使用 Windows Terminal 新窗口时只确认本次新窗口，不能用同目录的旧终端代替当前对话；PowerShell 标题显示初始目录，纯 WSL 标题显示发行版与 Linux 目录，实例 CLI 标题显示目标名、对话名及原生会话短 ID，用于区分同目录下的不同对话。只通过 Windows 系统接口处理目标应用，保留独立服务边界，不复用管理器执行通道。
 
 启动成功与前台显示分别确认：仅在目标窗口实际成为前台时回执 `foreground: true`。窗口尚未出现或 Windows 未允许激活时静默保留启动成功回执，不再弹出“未能确认窗口已切到前台/在任务栏查看”提示，也不因激活失败重复启动。不得模拟按键或修改系统前台限制来伪造成功。
 

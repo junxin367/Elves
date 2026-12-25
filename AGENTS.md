@@ -50,14 +50,6 @@
 - 设计、开发、修改、审查或验收界面布局、视觉样式、控件或交互行为前，必须先读根目录 [Web UI 与交互设计规范](DESIGN.md)，再按 [产品规范索引](docs/product-standards/README.md) 阅读 Elves 主规范及相关专题的对应章节。仅打开索引不算完成阅读。
 - 新增或调整产品交互约定时，更新索引所指的对应主规范章节，并核对实现处的需求注释；其他文档引用该章节，不另写一套规则。
 
-## 远程会话禁止桥接 Codex App（强制）
-
-- 本约束适用于远程会话网页、Elves Windows 客户端、Android 及其服务端的全部能力，包括只读查询、实时订阅、发送、审批、停止、删除和异常恢复。
-- 远程会话必须独立于 Codex App 运行。允许独立服务启动和使用 Codex 原生 CLI / app-server 及其受支持接口，这不属于桌面桥接；不得复用或接管 Codex App 持有的连接、内部对象或执行上下文。
-- 禁止通过 CDP、浏览器或页面注入、React / renderer 状态访问、桌面 owner / follower IPC、转发到本地管理器等方式，调用或驱动 Codex App 来提供远程能力。只读、单独封装接口或仅作为兜底，也不能绕过此约束。
-- 不得以“修复删除占用”“让持有者代删或释放”“已有本地原生入口”“兼容旧版本”等理由恢复桌面桥接。独立服务缺少安全可用的原生能力时，明确向用户说明已验证的限制、未解决的场景及缺失接口；不得把错误提示或回执加固报告为功能问题已解决。
-- 排查、设计、实现和验收均须遵守本约束。发现历史代码、文档或记录仍描述远程 Codex App 桥接时，以本条为准，将其作为需要核对的遗留内容，不得据此恢复桥接，也不得仅凭规则已写入就声称现有实现已经全部移除桥接。
-
 ## 用户特定要求的代码注释
 
 - 实现或修改用户明确指定的行为、尺寸、布局、能力优先级、兼容或降级边界时，必须在对应代码、样式或配置附近添加简体中文注释，说明用户要求、适用条件和必须保留的约束；不能只在项目文档或提交信息中记录。
@@ -76,11 +68,10 @@
 - 产品名统一为 `Elves`，仓库为 `https://github.com/junxin367/Elves`。
 - Windows 安装 `elves.exe` 和 `elves-manager.exe`；桌面与完成页提供 Elves，开始菜单额外提供 Elves 代理管理器；后台由 `elves.exe --harness-service` 模式承载。
 - `Harness` 是独立执行产品，代码位于 `crates/elves-harness/`；远程会话只是它的网页和 Android 访问能力，不得用它称呼 Elves 或整体架构。
-- `crates/elves-core/` 提供配置与协议代理，`crates/elves-session-store/` 存储会话与轮次；`apps/elves/` 为原生客户端，`apps/elves-management/` 为独立代理管理器前端，`apps/elves-manager/` 为其 Tauri 壳，`assets/harness/` 为工作区资源。
+- `crates/elves-core/` 提供配置与协议代理，`crates/elves-session-store/` 存储会话与轮次；`apps/elves/` 为原生客户端，`apps/elves-management/` 为独立代理管理器前端，`apps/elves-manager/` 为其 Tauri 壳；`apps/elves-workspace/`（React）与 `packages/elves-ui/` 为工作区前端，构建到 `assets/harness/app/`，与 `assets/harness/` 一同内嵌进客户端。
 - Elves 启动必须直接打开本机 Harness，不显示远程地址或配对页，不读取上次远程地址，不自动修改远程会话开关。只有本机初始化失败时显示原因和重试。
 - Harness 本机入口默认回环端口 `45223`，本地代理默认 `45221`，网页默认 `45222`。禁止远程监听占用本机或代理端口。远程关闭、只读、换密钥、撤销设备及公网变化不能影响 Elves 本机授权、执行或代理。
 - 本地代理由当前已启用供应商的开关控制；开关已开启时可随 Elves / Harness 启动，也可由独立代理管理器启动 `--proxy-service`，不能依赖远程会话或管理器窗口已开启。
-- 项目不再提供 Codex App 注入。禁止恢复 launcher、CDP、renderer 脚本、桌面桥接或其功能开关；允许通过独立原生 CLI / app-server 执行、只读解析项目元数据和检查会话占用。
 - 产品名、Android `applicationId`（`com.junxin367.elves`）、协议字段、设备 Cookie（`elves_device`）、本地存储键及环境变量统一使用 `Elves` / `elves_*` / `ELVES_*` 命名，不保留旧品牌兼容字段；仅保留既有正式 Android 签名证书与历史发布/验收记录。升级清理旧程序和快捷方式，保留设置、历史、授权和缓存。
 - Windows 产物为 `target/release/elves.exe`、`target/release/elves-manager.exe`、`dist/windows/app/` 下的安装输入与 `dist/windows/Elves-<version>-windows-x64-setup.exe`（不再生成或向 GitHub 发布便携版客户端）。
 - 历史发布与验收记录按当时事实保留，不批量重写历史。
@@ -90,7 +81,6 @@
 开发和维护时必须保持以下行为：
 
 - Windows 客户端及共享管理库版本号以根 `Cargo.toml` 的 `workspace.package.version` 为准。Android 版本独立维护于 `apps/elves-android/version.properties`，不随 Windows 版本号同步。普通编译不调整 Android 版本；桌面发版需要同步发布 Android 时，按[构建与发布规则](docs/agent-rules/build-and-release.md)递增 Android 独立版本和 `versionCode`，并保持现有正式签名证书。
-- 默认本地协议代理端口保持 `45221`。
 - Windows 客户端关闭主窗口时收进托盘，再次启动唤回原窗口，并保持上次窗口大小、位置及显示器。
 - Elves/Harness 本机主导航固定为会话、远程会话；网页、PWA、Android 仅显示会话入口，不开放代理设置、上下文压缩、远程会话配置、供应商/API 配置、本地代理、请求日志或相应管理接口。代理管理器使用独立窗口和 Tauri 命令桥；导航宽 52px，按钮 36px，左右各 8px，设置固定底部。
 - 独立代理管理器固定三页结构（渠道管理、本地代理、上下文压缩），不提供会话管理页；会话删除由 Elves 工作区侧栏直接完成。
@@ -118,7 +108,7 @@
 - Antigravity 实例涉及**调用官方运行时与上游在线能力**的场景（包括对话执行与流式输出、模型与思考深度能力发现、会话权限模式切换、审批与提问交互、会话创建/恢复/中断，以及官方订阅/额度查询与隔离命名调用等），必须通过目标本机或所属 WSL 实例的官方 `agy` CLI 公开接口（`agy acp` 协议，以及官方无状态查询命令 `agy usage --json`、`agy models` 等）处理；禁止绕过官方 CLI 提取或复用凭据、直连非官方内部端口、抓取网页或直接请求 Google / Antigravity 私有上游接口。
 - Antigravity 官方 CLI 的更新只经官方 `agy update` 完成：Elves 启动的所有 `agy` 进程必须带 `AGY_CLI_DISABLE_AUTO_UPDATE=true`（值必须是 `true`，`1` 仍会自更新；自带更新会无隐藏窗口地拉起子进程弹窗），禁用自更新不等于不更新，Elves 在启动后及空闲时经 `agy update` 主动更新（只更新用户启用的实例，成功后 24 小时内不再检查，失败按 1～12 小时退避），且只在该实例没有会话进程在运行并安静一段时间后执行，不强杀运行中的会话。用户要求：更新对用户完全无感，不得向界面输出任何更新提示（含更新中、成功、失败），只写诊断日志；启动会话任何情况下都不能被更新拖住，更新不得持有锁或让会话等待。新增启动 `agy` 的代码路径时必须同时设置该变量并登记进程（`antigravity/agy_update.rs` 的 `lease` / `lease_helper`），不得手写绕过。
 - 本地非敏感状态与用户配置文件（如 `~/.gemini/google_accounts.json` 登录展示邮箱记录、`~/.gemini/GEMINI.md`、`~/.gemini/config/mcp_config.json`、`~/.gemini/config/hooks.json`、`~/.gemini/config/skills/`、`~/.gemini/antigravity/skills/` 及 Elves 实例偏好文件）和本地已落盘会话转录读取/清理不涉及调用 Google 上游能力，允许按本机或所属 WSL 实例直接安全读写（绝不读取 `oauth_creds.json` 等凭据文件），读写时须校验路径范围、保留原文件无关内容并防范并发覆盖。
-- 开发中的 Antigravity 实例不做任何特殊旧状态回退兼容逻辑（如已移除模式的自动迁移或历史开发期缺陷补丁）；涉及官方 CLI 或 ACP 暂不支持的能力（如原生会话分支、手动 `/compact`、工作区文件回退等），明确告知用户缺失的能力、原因及影响范围，不得绕过官方 CLI 偷偷补齐。
+- 涉及官方 CLI 或 ACP 暂不支持的能力（如原生会话分支、手动 `/compact`、工作区文件回退等），明确告知用户缺失的能力、原因及影响范围，不得绕过官方 CLI 偷偷补齐。
 
 ## 远程会话发送与显示约束
 
@@ -133,7 +123,7 @@
 
 Harness 与工作区资源内嵌于 Elves 客户端，代理管理器单独编译为 `elves-manager.exe`。更新采用新的 Windows 安装包，升级会短暂关闭 Elves 及其拥有的后台，并同步替换管理器。仅编译或改源码时不安装、不切换正式服务。
 
-工作区资源变更后递增 `assets/harness/resource-revision.txt`。共享管理页面变更后先构建前端，再构建客户端；核对程序内嵌资源与当前源码相同。远程网页入口更新与 Elves 本机入口分别验收，不能将网页可用当作本机客户端可用。
+工作区资源变更后递增 `assets/harness/resource-revision.txt`。工作区前端变更后先执行 `npm run workspace:build`，再构建客户端；核对程序内嵌资源与当前源码相同。代理管理器页面不内嵌进 Harness。远程网页入口更新与 Elves 本机入口分别验收，不能将网页可用当作本机客户端可用。
 
 ### 安装包、客户端、Android 与发版
 
@@ -142,6 +132,6 @@ Harness 与工作区资源内嵌于 Elves 客户端，代理管理器单独编�
 - 生成 Windows 安装包、编译 Android、发版、推送发布标签、编写版本说明，或判断是否同步发布 Android 前，先读完[构建与发布规则](docs/agent-rules/build-and-release.md)。
 - 修改 Elves Windows 客户端（`apps/elves/`），或修改与它配合的网页功能（应用顶栏配色、任务栏角标、添加文件夹、本机授权恢复、内置网页包缓存）前，先读完[Elves Windows 客户端约束](docs/agent-rules/windows-client.md)。
 
-## 共享管理前端检查入口
+## 代理管理器前端检查入口
 
-在仓库根目录执行代理管理器前端检查时，使用 `npm --prefix apps/elves-management run check`；构建使用 `npm --prefix apps/elves-management run build:manager`，输出为独立管理器的 `dist/manager/`，由 `apps/elves-manager/` 的 Tauri 壳提供。
+在仓库根目录执行代理管理器前端检查时，使用 `npm --prefix apps/elves-management run check`；构建使用 `npm --prefix apps/elves-management run build:manager`，输出为 `apps/elves-management/dist/manager/`，由 `apps/elves-manager/` 的 Tauri 壳提供。

@@ -14,7 +14,7 @@ trigger: always_on
 | 场景 / 改动范围 | 必须执行的验证 | 禁止擅自执行 |
 | --- | --- | --- |
 | 仅改文档 / 规则（`docs/`、`*.md`、`.agents/`） | 免跑构建与测试；仅核对内容与路径 | 任何 `cargo`、`node` 测试或构建脚本 |
-| 仅改前端 / 脚本（`assets/harness/`、`scripts/`） | 运行 `npm --prefix apps/elves-management run format:changed`、`node scripts/check-harness-assets.mjs` 与最小受影响范围的定向 `node --test <file>` | 任何 `cargo` 命令或客户端/安装包编译 |
+| 仅改前端 / 脚本（`assets/harness/`、`apps/elves-workspace/`、`packages/elves-ui/`、`scripts/`） | 运行 `npm --prefix apps/elves-management run format:changed`、`node scripts/check-harness-assets.mjs` 与最小受影响范围的定向 `node --test <file>`；改 `apps/elves-workspace/` 或 `packages/elves-ui/` 时另运行 `npm run workspace:check` | 任何 `cargo` 命令或客户端/安装包编译 |
 | 改 Rust（`crates/`、`apps/*/src-tauri/`），日常开发或修复 | 运行 `npm --prefix apps/elves-management run format:changed`、`cargo check -p <crate>` 与最小受影响范围的定向单测 `cargo test -p <crate> --lib -- <filter>`（或单个 `--test <name> -- <filter>`）；仅当用户明确要求跳过时可跳过 | 全量 `cargo test`、`cargo test --workspace`、`cargo test --all-targets`、`cargo clippy --all-targets`、`build-windows-*.ps1` |
 | 改动跨多个 Rust crate 或受影响单测范围不明 | 先列出拟执行的最小定向单测清单向用户确认，再执行 | 未确认直接全量跑测 |
 | 用户明确要求编译客户端 / 安装包 / Android | 仅执行 `AGENTS.md` 指定的对应专用脚本 | 未请求的平台构建、Android 构建或发布标签操作 |

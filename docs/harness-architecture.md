@@ -36,7 +36,7 @@ flowchart TB
         SqliteWal["harness.db (SQLite WAL+NORMAL · 单写线程 + 4 读连接池 · 提交后发布)"]
     end
 
-    subgraph NativeEngines["原生执行引擎与上游服务 (禁止桥接 Codex App)"]
+    subgraph NativeEngines["原生执行引擎与上游服务"]
         CodexEngine["Codex 私有 app-server (Unix Socket Proxy / stdio 兜底)"]
         ClaudeEngine["WSL Claude CLI (stream-json · host.py + claude_shared.py)"]
         AgyEngine["Antigravity 官方 agy CLI (agy acp + 本地非敏感配置/转录)"]
@@ -86,7 +86,7 @@ flowchart TB
 | `assets/harness/` | Elves 与 Harness 网页共用的工作区资源 |
 | `apps/elves-android/` | Android 远程接入容器，使用 `com.junxin367.elves` 并保留正式签名 |
 
-依赖方向为客户端调用 Harness，Harness 使用 core 与 data，data 使用 core；客户端与 Harness 共用 assets，`elves-callback` 仅依赖 `elves-core`。core 不依赖 Harness 或桌面窗口。管理接口使用固定白名单；所有执行仍经过目标原生实例，禁止桥接 Codex App。
+依赖方向为客户端调用 Harness，Harness 使用 core 与 data，data 使用 core；客户端与 Harness 共用 assets，`elves-callback` 仅依赖 `elves-core`。core 不依赖 Harness 或桌面窗口。管理接口使用固定白名单；所有执行仍经过目标原生实例。
 
 ## 加速执行器（`harness-exec`）与文件锁容错边界
 
@@ -206,7 +206,7 @@ Claude 会话通过 Claude Agent SDK 使用的 stream-json 控制协议驱动所
 
 ## 数据与兼容
 
-共享设置、历史和授权继续使用既有用户状态目录。已发布协议字段、Cookie、缓存键和 Android 标识按兼容需要保留旧名称；它们不作为新产品名。Windows 安装包含 `elves.exe` 与 `elves-manager.exe`，固定工具只由 Elves 客户端内嵌并按需释放。旧 launcher、注入脚本及任务看板入口删除。
+共享设置、历史和授权继续使用既有用户状态目录。已发布协议字段、Cookie、缓存键和 Android 标识按兼容需要保留旧名称；它们不作为新产品名。Windows 安装包含 `elves.exe` 与 `elves-manager.exe`，固定工具只由 Elves 客户端内嵌并按需释放。任务看板入口删除。
 
 桌面主窗口关闭收进托盘，明确退出才执行安全回收。回收按原生任务状态和未确认操作判断，结果未知时保留原始回执，不自动重发或把强制终止视为成功。
 
