@@ -341,7 +341,7 @@ export function withSentMessageDisplays(
                 ...(previous?.content?.length && !item.content?.length ? { content: previous.content } : {}),
                 ...(!item.remoteImages?.length && previous?.remoteImages?.length ? { remoteImages: previous.remoteImages } : {}),
                 ...(!item.remoteVideos?.length && previous?.remoteVideos?.length ? { remoteVideos: previous.remoteVideos } : {}),
-                ...(!item.fileAttachments?.length && previous?.fileAttachments?.length ? { fileAttachments: previous.fileAttachments } : {}),
+                ...(!Object.hasOwn(item, "fileAttachments") && previous?.fileAttachments?.length ? { fileAttachments: previous.fileAttachments } : {}),
                 ...(!item.quotedReferences?.length && previous?.quotedReferences?.length
                   ? { quotedReferences: previous.quotedReferences, quotePromptText: previous.quotePromptText ?? "" }
                   : {}),

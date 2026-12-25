@@ -38,6 +38,7 @@ import { handleDesktopReaderEscape } from "@/workspace/reader/readerInteractionM
 import { createComposerController } from "@/workspace/runtime/composerController";
 import { createApprovalController } from "@/workspace/runtime/approvalController";
 import { ConversationPane } from "@/workspace/conversation/ConversationPane";
+import { installQuoteOverflowObserver } from "@/workspace/conversation/quoteOverflowObserver";
 import { resolveDockStageActionGuards } from "@/workspace/conversation/ConversationDockStage";
 import * as ConvPaneMod from "@/workspace/conversation/ConversationPane";
 import { enhanceMessageInlineQuotes, reconcileHtmlBlockPreservingMedia } from "@/engines/markdown/MarkdownView";
@@ -267,6 +268,108 @@ function SceneMainLayers() {
           canOpenInSidePanel={false}
           onOpenSubagent={id => setSubagentLog(prev => [...prev, \`side:\${id}\`])}
         />
+      </div>
+
+      <SceneFilePillAlign pane={pane} />
+    </div>
+  );
+}
+
+function SceneFilePillAlign({ pane }: { readonly pane: ReturnType<typeof makePane> }) {
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  React.useEffect(() => {
+    if (!hostRef.current) return;
+    return installQuoteOverflowObserver(hostRef.current);
+  }, []);
+  const wideItems = useMemo(
+    () => [
+      {
+        id: "u-long-file-pill",
+        turnId: "turn-pill-1",
+        role: "user" as const,
+        text: "",
+        createdAtMs: BASE_TS,
+        attachments: [
+          {
+            id: "att-long-1",
+            kind: "file" as const,
+            name: "codex-clipboard-94ab15a1-f00d-44fc-bd7c-c63c29f452a8.png",
+            path: "C:/Users/junes/AppData/Local/Temp/codex-clipboard-94ab15a1-f00d-44fc-bd7c-c63c29f452a8.png",
+          },
+        ],
+      },
+      {
+        id: "u-short-file-pill",
+        turnId: "turn-pill-2",
+        role: "user" as const,
+        text: "短文件",
+        createdAtMs: BASE_TS + 1000,
+        attachments: [{ id: "att-short-1", kind: "file" as const, name: "short.txt", path: "docs/short.txt" }],
+      },
+      {
+        id: "u-multi-file-overflow",
+        turnId: "turn-pill-3",
+        role: "user" as const,
+        text: "多文件横滑",
+        createdAtMs: BASE_TS + 2000,
+        attachments: Array.from({ length: 6 }, (_, i) => ({
+          id: \`att-multi-\${i}\`,
+          kind: "file" as const,
+          name: \`very-long-attachment-filename-sample-number-\${i}-abcdefghij.png\`,
+          path: \`docs/very-long-attachment-filename-sample-number-\${i}-abcdefghij.png\`,
+        })),
+      },
+    ],
+    [],
+  );
+  const narrowItems = useMemo(
+    () => [
+      {
+        id: "u-narrow-long-pill",
+        turnId: "turn-narrow-1",
+        role: "user" as const,
+        text: "窄栏",
+        createdAtMs: BASE_TS,
+        attachments: [
+          {
+            id: "att-narrow-1",
+            kind: "file" as const,
+            name: "codex-clipboard-94ab15a1-f00d-44fc-bd7c-c63c29f452a8.png",
+            path: "docs/codex-clipboard-94ab15a1-f00d-44fc-bd7c-c63c29f452a8.png",
+          },
+        ],
+      },
+    ],
+    [],
+  );
+  const highlightItem = useMemo(
+    () => ({
+      id: "u-long-file-pill-highlight",
+      turnId: "turn-pill-hl",
+      role: "user" as const,
+      text: "",
+      createdAtMs: BASE_TS,
+      attachments: [
+        {
+          id: "att-long-hl",
+          kind: "file" as const,
+          name: "codex-clipboard-94ab15a1-f00d-44fc-bd7c-c63c29f452a8.png",
+          path: "C:/Users/junes/AppData/Local/Temp/codex-clipboard-94ab15a1-f00d-44fc-bd7c-c63c29f452a8.png",
+        },
+      ],
+    }),
+    [],
+  );
+  return (
+    <div ref={hostRef} id="file-pill-align-host" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+      <div id="file-pill-wide-host" style={{ width: 700, maxWidth: "100%", height: 520, display: "flex", flexDirection: "column" }}>
+        <ConversationPane pane={pane} items={wideItems} />
+      </div>
+      <div id="file-pill-highlight-host" style={{ width: 700, maxWidth: "100%" }}>
+        <ConvPaneMod.MessageRow item={highlightItem} pane={pane} isLastItem={false} isRunning={false} isHighlighted />
+      </div>
+      <div id="file-pill-narrow-host" style={{ width: 240, height: 220, display: "flex", flexDirection: "column" }}>
+        <ConversationPane pane={pane} items={narrowItems} />
       </div>
     </div>
   );
@@ -3850,6 +3953,8 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
           fileTexts,
           fileIconsCount,
           filesFlexWrap: filesStyle.flexWrap,
+          filesOverflowY: filesStyle.overflowY,
+          filesOverscrollX: filesStyle.overscrollBehaviorX,
           fileChipHeight,
           quoteTexts,
           quoteExpandBtns,
@@ -3863,6 +3968,8 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
       assert.equal(pc.strictlyIncreasing, true, "四层 DOM 顺序必须严格为：图片/视频 → 文件胶囊 → 静态引用条 → 正文气泡");
       assert.equal(pc.notNestedInBubble, true, "前三层不得嵌套进 .user-bubble");
       assert.equal(pc.filesFlexWrap, "nowrap", "文件胶囊栏必须单行不折行");
+      assert.equal(pc.filesOverflowY, "hidden", "文件胶囊栏不得产生纵向滚动条");
+      assert.equal(pc.filesOverscrollX, "contain", "文件胶囊栏横向滑动须隔离滚动穿透");
       assert.ok(pc.fileIconsCount >= 2, "文件胶囊必须复用 @elves/ui FileIcon");
       assert.ok(pc.fileTexts.some(t => t.includes("design.md")) && pc.fileTexts.some(t => t.includes("extra.ts")), "必须包含附件与未被引用覆盖的文件胶囊");
       assert.equal(
@@ -3897,15 +4004,103 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
       await cdp.eval(`document.querySelector('[data-role="media-lightbox-close"]').click()`);
       await waitForPageCondition(cdp, `!document.querySelector('[data-role="media-lightbox"]')`, { timeoutMs: 3000 });
 
+      // 核验用户消息四层及文件胶囊在 PC 1280×860 下的右对齐、宽度上限、高亮框与多文件左起横向滚动
+      const pillPc = await cdp.eval(`(() => {
+        const measure = (id) => {
+          const msg = document.querySelector(\`[data-message-id="\${id}"]\`);
+          if (!msg) return null;
+          const art = msg.getBoundingClientRect();
+          const strip = msg.querySelector('.user-file-attachments');
+          const stripRect = strip?.getBoundingClientRect();
+          const pills = Array.from(msg.querySelectorAll('[data-role="user-file-capsule"]'));
+          const firstPill = pills[0];
+          const firstRect = firstPill?.getBoundingClientRect();
+          const firstLabel = firstPill?.querySelector('.user-file-attachment-label');
+          const highlightBox = msg.querySelector('[data-role="user-attachment-highlight-box"]')?.getBoundingClientRect();
+          return {
+            artRight: art.right,
+            stripWidth: stripRect?.width ?? 0,
+            stripRightGap: stripRect ? art.right - stripRect.right : -1,
+            stripScrollW: strip?.scrollWidth ?? 0,
+            stripClientW: strip?.clientWidth ?? 0,
+            stripScrollLeft: strip?.scrollLeft ?? -1,
+            firstPillWidth: firstRect?.width ?? 0,
+            firstPillRightGap: firstRect ? art.right - firstRect.right : -1,
+            firstPillLeftOffset: firstRect && stripRect ? firstRect.left - stripRect.left : -1,
+            firstOverflowAttr: firstLabel?.getAttribute('data-quote-overflow') ?? null,
+            highlightWidth: highlightBox?.width ?? 0,
+          };
+        };
+        const fourMsg = document.querySelector('[data-message-id="u-four-layers"]');
+        const fourArt = fourMsg.getBoundingClientRect();
+        const fourRightGaps = ['.user-attachments', '.user-file-attachments', '.message-quotes-bar', '.user-bubble'].map(sel => {
+          const r = fourMsg.querySelector(sel)?.getBoundingClientRect();
+          return r ? fourArt.right - r.right : -1;
+        });
+        return {
+          fourRightGaps,
+          longPill: measure('u-long-file-pill'),
+          highlightPill: measure('u-long-file-pill-highlight'),
+          shortPill: measure('u-short-file-pill'),
+          multiPill: measure('u-multi-file-overflow'),
+          narrowPill: measure('u-narrow-long-pill'),
+          narrowHostWidth: document.getElementById('file-pill-narrow-host')?.getBoundingClientRect().width ?? 0,
+        };
+      })()`);
+      for (const [idx, gap] of pillPc.fourRightGaps.entries()) {
+        assert.ok(Math.abs(gap) <= 1, `u-four-layers 第 ${idx + 1} 层应右对齐消息列，实测 rightGap=${gap}`);
+      }
+      assert.ok(pillPc.longPill, "必须渲染 u-long-file-pill");
+      assert.ok(
+        pillPc.longPill.stripWidth <= 201 && pillPc.longPill.firstPillWidth <= 201,
+        `长文件名容器与胶囊均须收敛在 200px，实测 ${JSON.stringify(pillPc.longPill)}`,
+      );
+      assert.ok(Math.abs(pillPc.longPill.firstPillRightGap) <= 1, `长文件名单胶囊必须贴齐消息右边缘，实测 rightGap=${pillPc.longPill.firstPillRightGap}`);
+      assert.ok(Math.abs(pillPc.longPill.stripRightGap) <= 1, `长文件名容器必须贴齐消息右边缘，实测 rightGap=${pillPc.longPill.stripRightGap}`);
+      assert.equal(pillPc.longPill.firstOverflowAttr, "true", "长文件名单胶囊溢出时必须保留 data-quote-overflow=true 渐隐");
+      assert.ok(
+        pillPc.highlightPill.highlightWidth > 0 && pillPc.highlightPill.highlightWidth <= 202,
+        `纯文件高亮框须紧贴胶囊宽度，实测 ${pillPc.highlightPill.highlightWidth}`,
+      );
+      assert.ok(Math.abs(pillPc.highlightPill.firstPillRightGap) <= 1, `纯文件高亮态胶囊须贴齐消息右边缘，实测 ${pillPc.highlightPill.firstPillRightGap}`);
+      assert.ok(
+        pillPc.shortPill.firstPillWidth < 160 && Math.abs(pillPc.shortPill.firstPillRightGap) <= 1,
+        `短文件名胶囊须按内容收缩并右对齐，实测 ${JSON.stringify(pillPc.shortPill)}`,
+      );
+      assert.equal(pillPc.shortPill.firstOverflowAttr, null, "短文件名胶囊不得误标溢出渐隐");
+      assert.ok(pillPc.multiPill.stripScrollW > pillPc.multiPill.stripClientW, "多枚长文件胶囊须触发横向滚动");
+      assert.ok(
+        pillPc.multiPill.stripScrollLeft === 0 && Math.abs(pillPc.multiPill.firstPillLeftOffset) <= 1,
+        `多枚超宽胶囊须保持左起不裁切首枚，实测 ${JSON.stringify(pillPc.multiPill)}`,
+      );
+      assert.ok(
+        pillPc.narrowPill.stripWidth <= pillPc.narrowHostWidth + 1 && Math.abs(pillPc.narrowPill.stripRightGap) <= 1,
+        `窄栏容器不得撑破面板且须右对齐，实测 ${JSON.stringify(pillPc.narrowPill)}`,
+      );
+
       // 切换手机断点 390×844 核验紧凑布局
       await setViewport(390, 844, true);
       const mobileCheck = await cdp.eval(`(() => {
         const msg = document.querySelector('[data-message-id="u-four-layers"]');
         const quoteChip = msg.querySelector('[data-role="static-quote-pill"]');
         const quoteMaxW = parseFloat(getComputedStyle(quoteChip).maxWidth);
-        return { quoteMaxW };
+        const longMsg = document.querySelector('[data-message-id="u-long-file-pill"]');
+        const longArt = longMsg.getBoundingClientRect();
+        const longStrip = longMsg.querySelector('.user-file-attachments').getBoundingClientRect();
+        const longPill = longMsg.querySelector('[data-role="user-file-capsule"]').getBoundingClientRect();
+        return {
+          quoteMaxW,
+          longStripW: longStrip.width,
+          longPillW: longPill.width,
+          longPillRightGap: longArt.right - longPill.right,
+        };
       })()`);
       assert.ok(Number.isFinite(mobileCheck.quoteMaxW) && mobileCheck.quoteMaxW <= 200, `手机断点引用胶囊上限应受控，实测 ${mobileCheck.quoteMaxW}`);
+      assert.ok(
+        mobileCheck.longStripW <= 169 && mobileCheck.longPillW <= 169,
+        `手机断点长文件名胶囊与容器均须收敛在 168px，实测 ${JSON.stringify(mobileCheck)}`,
+      );
+      assert.ok(Math.abs(mobileCheck.longPillRightGap) <= 1, `手机断点长文件名胶囊须贴齐右边缘，实测 rightGap=${mobileCheck.longPillRightGap}`);
       await setViewport(1280, 860, false);
     });
 
@@ -4692,9 +4887,11 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
 
       // 书签：点击不冒泡不触发跳转、悬停/邻近全阶梯保持主题蓝且宽 >=16px、持久化、切会话隔离、切回恢复
       await cdp.eval(`document.querySelector('#nav-rail-host [data-role="user-msg-nav-bookmark-toggle"]').click()`);
-      const bmAfterClick = await cdp.eval(`(() => {
+      const bmAfterClick = await cdp.eval(`(async () => {
         const tick2 = document.querySelectorAll('#nav-rail-host [data-role="user-msg-nav-tick"]')[2];
         const bar2 = tick2.querySelector('span');
+        // 等待 150ms 背景色过渡结束后再采样稳态色，避免并发负载下取到过渡插值帧
+        await Promise.all(bar2.getAnimations().map(a => a.finished.catch(() => {})));
         return {
           pressed: document.querySelector('#nav-rail-host [data-role="user-msg-nav-bookmark-toggle"]')?.getAttribute('aria-pressed'),
           tickMarked: tick2.getAttribute('data-bookmarked'),
@@ -4721,8 +4918,9 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
         `document.querySelectorAll('#nav-rail-host [data-role="user-msg-nav-tick"]')[2]?.getAttribute('data-proximity') === '1'`,
         { timeoutMs: 500 },
       );
-      const bmP1After = await cdp.eval(`(() => {
+      const bmP1After = await cdp.eval(`(async () => {
         const bar2 = document.querySelectorAll('#nav-rail-host [data-role="user-msg-nav-tick"]')[2].querySelector('span');
+        await Promise.all(bar2.getAnimations().map(a => a.finished.catch(() => {})));
         return { cls: bar2.className, bg: getComputedStyle(bar2).backgroundColor, hasAccent: bar2.className.includes('bg-accent-solid') };
       })()`);
       assert.equal(bmP1After.hasAccent, true, "OPT-035：已加书签刻度在邻近态(p1)必须保持 bg-accent-solid");

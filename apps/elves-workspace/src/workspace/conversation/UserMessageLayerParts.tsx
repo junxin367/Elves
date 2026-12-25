@@ -383,7 +383,7 @@ export function UserFileAttachmentsStrip({
   return (
     <div
       data-role="user-file-attachments"
-      className="user-file-attachments flex max-w-full flex-nowrap items-center gap-1.5 overflow-x-auto [scrollbar-width:thin]"
+      className="user-file-attachments flex min-w-0 max-w-full flex-nowrap items-center gap-1.5 overflow-x-auto overflow-y-hidden overscroll-x-contain [scrollbar-width:thin]"
     >
       {files.map(entry => {
         const accessibleLabel = `${entry.isDir ? "文件夹" : "文件"}：${entry.name}`;
@@ -395,7 +395,10 @@ export function UserFileAttachmentsStrip({
           </>
         );
         const pillClass =
-          "message-file-attachment elves-focus-ring inline-flex min-h-8 max-w-[min(100%,200px)] max-[760px]:max-w-[168px] flex-none items-center gap-1.5 rounded-[16px] border border-line bg-[color-mix(in_srgb,var(--text)_6%,var(--side))] px-2.5 py-[5px] text-[0.85714rem] leading-[20px] text-fg select-none [-webkit-user-select:none]";
+          // 用户要求（2026-12-25）：右对齐 flex 列内 .user-file-attachments 为 shrink-to-fit 容器，
+          // 桌面端须采用不含 100% 百分比的确定上界 min(200px, calc(100vw - 84px))（与 workspace-app.css:994 行内芯片同规则），
+          // 防止 Chromium/WebView2 计算固有宽度时忽略百分比上限而撑宽容器、让胶囊停在左侧留出大片空白。
+          "message-file-attachment elves-focus-ring inline-flex min-h-8 max-w-[min(200px,calc(100vw_-_84px))] max-[760px]:max-w-[168px] flex-none items-center gap-1.5 rounded-[16px] border border-line bg-[color-mix(in_srgb,var(--text)_6%,var(--side))] px-2.5 py-[5px] text-[0.85714rem] leading-[20px] text-fg select-none [-webkit-user-select:none]";
         if (onOpenFileLink && !entry.isDir && entry.path) {
           return (
             <button

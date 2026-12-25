@@ -4711,6 +4711,76 @@ test("[LP-0116] 纯文件/文件夹可靠发送、旧服务能力拦截、跨轮
     assert.equal(invalidated.displayText, null);
     assert.equal(invalidated.fileAttachments.length, 0);
 
+    // 5b) sent-display 接替边界：服务端显式返回 fileAttachments: []（如 Codex Desktop 图片双写去重清空或附件失效撤回）时，
+    // 不得回填旧副本的 fileAttachments；仅当新条目完全省略 fileAttachments 字段时才保留旧附件。
+    {
+      const threadKey = "sent-display-empty-files-boundary";
+      sentDisplay.clearSentMessageDisplays(threadKey);
+      const staleFiles = [{ kind: "file", name: "codex-clipboard-dup.png", path: "C:/tmp/codex-clipboard-dup.png" }];
+      const msgPayload = {
+        threadId: threadKey,
+        clientUserMessageId: "client-empty-files",
+        prompt: "看图",
+        fileAttachments: staleFiles,
+      };
+      sentDisplay.rememberSendDisplay(msgPayload);
+      sentDisplay.confirmSendDisplay(msgPayload, {
+        ok: true,
+        threadId: threadKey,
+        turnId: "t-boundary",
+        clientUserMessageId: msgPayload.clientUserMessageId,
+        deliveryState: "accepted",
+      });
+      const clearedResult = sentDisplay.withSentMessageDisplays(
+        [
+          {
+            id: "t-boundary",
+            status: "completed",
+            items: [
+              {
+                id: "u-boundary",
+                type: "userMessage",
+                clientId: msgPayload.clientUserMessageId,
+                content: [{ type: "text", text: "看图" }],
+                fileAttachments: [],
+              },
+            ],
+          },
+        ],
+        threadKey,
+      );
+      assert.deepEqual(clearedResult[0].items[0].fileAttachments, [], "显式 fileAttachments: [] 不得被 sent-display 旧副本覆盖复活");
+      // 重新构造带旧附件的发送副本，核验省略 fileAttachments 字段时仍会继承旧副本附件
+      sentDisplay.clearSentMessageDisplays(threadKey);
+      sentDisplay.rememberSendDisplay(msgPayload);
+      sentDisplay.confirmSendDisplay(msgPayload, {
+        ok: true,
+        threadId: threadKey,
+        turnId: "t-boundary",
+        clientUserMessageId: msgPayload.clientUserMessageId,
+        deliveryState: "accepted",
+      });
+      const omittedResult = sentDisplay.withSentMessageDisplays(
+        [
+          {
+            id: "t-boundary",
+            status: "completed",
+            items: [
+              {
+                id: "u-boundary",
+                type: "userMessage",
+                clientId: msgPayload.clientUserMessageId,
+                content: [{ type: "text", text: "看图" }],
+              },
+            ],
+          },
+        ],
+        threadKey,
+      );
+      assert.deepEqual(omittedResult[0].items[0].fileAttachments, staleFiles, "省略 fileAttachments 字段时仍须保留旧附件");
+      sentDisplay.clearSentMessageDisplays(threadKey);
+    }
+
     // 5) C2-0670：已核对原文不再解释为 Codex 包装，复制和编辑保留用户完整内容（:3991）
     for (const text of [
       "这是文档示例\n## My request:\n保留标题之前的内容",

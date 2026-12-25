@@ -639,17 +639,21 @@ impl HarnessController {
         let bridged = input_files::project_file_message(&self.state_dir, item);
         let mut has_fresh_base = bridged;
         if !bridged {
-            let historical = item["content"]
-                .as_array()
-                .into_iter()
-                .flatten()
+            let content_slice = item["content"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            let historical_entries = content_slice
+                .iter()
                 .filter(|content| content["type"] == "text")
                 .filter_map(|content| content["text"].as_str())
-                .flat_map(input_files::mentioned_file_attachments)
+                .flat_map(input_files::parse_mentioned_file_entries)
                 .collect::<Vec<_>>();
-            if !historical.is_empty() {
+            if !historical_entries.is_empty() {
+                let historical = input_files::filter_mentioned_file_entries_against_images(
+                    historical_entries,
+                    content_slice,
+                );
                 // Codex App 历史消息把附件写在用户正文的兼容块中；保留原正文供模型和编辑使用，
                 // 另提供独立附件列表供各端按文件芯片显示，不能再把路径当普通正文渲染。
+                // 当兼容块中的条目全部是同消息图片附件时显式写 []，防止前端合并层保留旧快照里的重复文件胶囊。
                 item["fileAttachments"] = Value::Array(historical);
                 has_fresh_base = true;
             }

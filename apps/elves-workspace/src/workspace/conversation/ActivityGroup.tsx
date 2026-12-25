@@ -488,7 +488,8 @@ export function ActivityGroup({
     >
       <summary
         hidden={!showSummary}
-        aria-label={summaryAriaLabel}
+        aria-hidden={!showSummary || undefined}
+        aria-label={showSummary ? summaryAriaLabel : undefined}
         onClick={event => {
           event.preventDefault();
           if (!effectiveCollapsible) return;
@@ -512,12 +513,16 @@ export function ActivityGroup({
             : "uncollapsible is-placeholder cursor-default",
         )}
       >
-        <span className="truncate font-normal tabular-nums">{outerTitle}</span>
-        <ActivityFoldChevron
-          open={outerOpen}
-          withOpacity
-          className={cn("activity-chevron duration-200", !effectiveCollapsible && "pointer-events-none opacity-0")}
-        />
+        {showSummary ? (
+          <>
+            <span className="truncate font-normal tabular-nums">{outerTitle}</span>
+            <ActivityFoldChevron
+              open={outerOpen}
+              withOpacity
+              className={cn("activity-chevron duration-200", !effectiveCollapsible && "pointer-events-none opacity-0")}
+            />
+          </>
+        ) : null}
       </summary>
 
       {/* 按 v0.1.3 基线还原（UIP-0164、UIP-0127 / activity.js:375,428 & style.css:2193-2195）：

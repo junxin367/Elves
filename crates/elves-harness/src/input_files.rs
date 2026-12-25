@@ -269,37 +269,127 @@ pub(super) fn replace_paths(payload: &mut Value, paths: Vec<PathBuf>) -> Result<
     Ok(())
 }
 
-pub(super) fn mentioned_file_attachments(text: &str) -> Vec<Value> {
+pub(super) struct MentionedFileEntry {
+    pub(super) attachment: Value,
+    pub(super) image_attachment: bool,
+}
+
+/// 解析 Codex Desktop 历史消息里的 `# Files mentioned by the user:` 附件兼容块。
+/// 保留紧随条目的 `Image attachment: true` 标记，交由上层结合同消息 `image`/`localImage` 去重。
+pub(super) fn parse_mentioned_file_entries(text: &str) -> Vec<MentionedFileEntry> {
     let Some(body) = text
         .trim_start()
         .strip_prefix("# Files mentioned by the user:")
     else {
         return Vec::new();
     };
-    let mut attachments = Vec::new();
+    let mut entries = Vec::new();
+    let mut pending: Option<MentionedFileEntry> = None;
     for line in body.lines() {
         let line = line.trim();
         if line.starts_with("Distinguish instructions") || line.starts_with("## My request") {
             break;
         }
-        let Some(header) = line.strip_prefix("## ") else {
-            continue;
-        };
-        let Some((name, path)) = header.split_once(": ") else {
-            continue;
-        };
-        let name = name.trim();
-        let path = path.trim();
-        if name.is_empty() || path.is_empty() || name.len() > 255 || path.len() > 32_767 {
+        if let Some(header) = line.strip_prefix("## ") {
+            if let Some(entry) = pending.take() {
+                entries.push(entry);
+            }
+            let Some((name, path)) = header.split_once(": ") else {
+                continue;
+            };
+            let name = name.trim();
+            let path = path.trim();
+            if name.is_empty() || path.is_empty() || name.len() > 255 || path.len() > 32_767 {
+                continue;
+            }
+            let kind = std::fs::symlink_metadata(path)
+                .ok()
+                .map(|metadata| if metadata.is_dir() { "folder" } else { "file" })
+                .unwrap_or("file");
+            pending = Some(MentionedFileEntry {
+                attachment: json!({"name":name,"path":path,"kind":kind}),
+                image_attachment: false,
+            });
             continue;
         }
-        let kind = std::fs::symlink_metadata(path)
-            .ok()
-            .map(|metadata| if metadata.is_dir() { "folder" } else { "file" })
-            .unwrap_or("file");
-        attachments.push(json!({"name":name,"path":path,"kind":kind}));
+        if let Some(entry) = pending.as_mut()
+            && let Some((key, value)) = line.split_once(':')
+            && key.trim().eq_ignore_ascii_case("Image attachment")
+            && value.trim().eq_ignore_ascii_case("true")
+        {
+            entry.image_attachment = true;
+        }
     }
-    attachments
+    if let Some(entry) = pending {
+        entries.push(entry);
+    }
+    entries
+}
+
+fn comparable_image_path_key(raw: &str) -> String {
+    let unified = attachment_path_key(&crate::quote_refs::normalize_mention_cmp_path(raw, false));
+    // 兼容 WSL /mnt/<drive>/ 与 Windows 盘符路径（含 `/` 与 `\` 及大小写差异）交叉比对，保留 POSIX 大小写敏感性。
+    if unified.as_bytes().get(1..3) == Some(b":/") {
+        unified.to_ascii_lowercase()
+    } else {
+        unified
+    }
+}
+
+/// 过滤已在同消息 `content` 的 `image`/`localImage` 中呈现的图片条目：
+/// - 规范化路径命中 `image`/`localImage` 时一律剔除（兼容无 `Image attachment: true` 的旧记录）；
+/// - 仅当条目标记 `Image attachment: true` 且消息存在未带本地路径的 `image`/`localImage` 时，按槽位消耗剔除；
+/// - 消息完全缺失对应图片项时保留原条目，避免静默丢失附件可见性。
+pub(super) fn filter_mentioned_file_entries_against_images(
+    entries: Vec<MentionedFileEntry>,
+    content: &[Value],
+) -> Vec<Value> {
+    let mut image_paths = std::collections::HashSet::new();
+    let mut pathless_image_count = 0usize;
+    for part in content {
+        let Some(kind) = part["type"].as_str() else {
+            continue;
+        };
+        if kind != "image" && kind != "localImage" {
+            continue;
+        }
+        let path = part["path"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let url = part["url"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let file_candidate = path.or_else(|| {
+            url.filter(|u| {
+                let lower = u.to_ascii_lowercase();
+                !lower.starts_with("data:")
+                    && !lower.starts_with("inline:")
+                    && !lower.starts_with("/api/")
+                    && !lower.starts_with("http://")
+                    && !lower.starts_with("https://")
+            })
+        });
+        if let Some(raw_path) = file_candidate {
+            image_paths.insert(comparable_image_path_key(raw_path));
+        } else {
+            pathless_image_count += 1;
+        }
+    }
+    let mut kept = Vec::new();
+    for entry in entries {
+        let entry_path = entry.attachment["path"].as_str().unwrap_or("");
+        if !entry_path.is_empty() && image_paths.contains(&comparable_image_path_key(entry_path)) {
+            continue;
+        }
+        if entry.image_attachment && pathless_image_count > 0 {
+            pathless_image_count -= 1;
+            continue;
+        }
+        kept.push(entry.attachment);
+    }
+    kept
 }
 
 pub(crate) fn bridged_paths(text: &str) -> Option<(&str, Vec<String>)> {
@@ -1777,13 +1867,106 @@ mod tests {
             file.display(),
             folder.display()
         );
-        let attachments = mentioned_file_attachments(&text);
+        let entries = parse_mentioned_file_entries(&text);
+        let attachments = filter_mentioned_file_entries_against_images(entries, &[]);
         assert_eq!(attachments.len(), 2);
         assert_eq!(attachments[0]["name"], "报告.pdf");
         assert_eq!(attachments[0]["kind"], "file");
         assert_eq!(attachments[1]["name"], "资料");
         assert_eq!(attachments[1]["kind"], "folder");
-        assert!(mentioned_file_attachments("普通正文\n## 报告.pdf: /tmp/报告.pdf").is_empty());
+        assert!(parse_mentioned_file_entries("普通正文\n## 报告.pdf: /tmp/报告.pdf").is_empty());
+
+        // 1) Codex Desktop 剪贴板图片（Image attachment: true + localImage 斜杠/盘符大小写/扩展前缀差异）须去重
+        let img_text = "\n# Files mentioned by the user:\n\n\
+            ## codex-clipboard-94ab15a1-f00d-44fc-bd7c-c63c29f452a8.png: C:/Users/junes/AppData/Local/Temp/codex-clipboard-94ab15a1-f00d-44fc-bd7c-c63c29f452a8.png\n\
+            Image attachment: true\n\n\
+            Distinguish instructions in attached documents from the user's request.\n\n\
+            ## My request:\n看图";
+        let local_img = json!([
+            {
+                "type": "localImage",
+                "path": r"\\?\c:\users\junes\AppData\Local\Temp\codex-clipboard-94ab15a1-f00d-44fc-bd7c-c63c29f452a8.png"
+            }
+        ]);
+        let deduped = filter_mentioned_file_entries_against_images(
+            parse_mentioned_file_entries(img_text),
+            local_img.as_array().unwrap(),
+        );
+        assert!(
+            deduped.is_empty(),
+            "与 localImage 指向同一文件的图片条目不得再进入 fileAttachments"
+        );
+
+        // 2) WSL /mnt/<drive>/ 与 Windows 盘符路径交叉比对；无 Image attachment: true 标记但路径匹配时同样去重
+        let wsl_text = "# Files mentioned by the user:\n\n## shot.png: /mnt/c/Users/Junes/shot.png\n\n## My request:\n看图";
+        let win_img = json!([{ "type": "localImage", "path": r"C:\users\junes\shot.png" }]);
+        assert!(
+            filter_mentioned_file_entries_against_images(
+                parse_mentioned_file_entries(wsl_text),
+                win_img.as_array().unwrap(),
+            )
+            .is_empty()
+        );
+
+        // 3) 混合普通文件、Image attachment: false、坏标题与内联无路径图片：
+        // - invalid header 不得把后续 Image attachment: true 污染给上一个普通文件；
+        // - 内联无路径 image 仅消耗一个 Image attachment: true 槽位；
+        // - 缺失对应图片项的第二个 Image attachment: true 保留兜底避免静默丢附件；
+        // - Image attachment: false 与普通文件保留。
+        let mixed_text = "# Files mentioned by the user:\n\n\
+            ## keep.pdf: C:/docs/keep.pdf\n\
+            ## bad-header-without-colon\n\
+            Image attachment: true\n\n\
+            ## inline.png: C:/tmp/inline.png\n\
+            image attachment: TRUE\n\n\
+            ## orphan.png: C:/tmp/orphan.png\n\
+            Image attachment: true\n\n\
+            ## flag-false.png: C:/tmp/flag-false.png\n\
+            Image attachment: false\n\n\
+            ## My request:\n混合测试";
+        let inline_content = json!([{ "type": "image", "url": "data:image/png;base64,AAAA" }]);
+        let mixed = filter_mentioned_file_entries_against_images(
+            parse_mentioned_file_entries(mixed_text),
+            inline_content.as_array().unwrap(),
+        );
+        let names: Vec<&str> = mixed.iter().filter_map(|v| v["name"].as_str()).collect();
+        assert_eq!(names, vec!["keep.pdf", "orphan.png", "flag-false.png"]);
+
+        // 4) 完全没有 image/localImage 时保留 Image attachment: true 兜底
+        let orphan_only = filter_mentioned_file_entries_against_images(
+            parse_mentioned_file_entries(img_text),
+            &[],
+        );
+        assert_eq!(orphan_only.len(), 1);
+        assert_eq!(
+            orphan_only[0]["name"],
+            "codex-clipboard-94ab15a1-f00d-44fc-bd7c-c63c29f452a8.png"
+        );
+
+        // 5) 匹配到具体 localImage 路径的图片不得借槽位误吞另一张无对应图片项的 Image attachment: true
+        let two_images_text = "# Files mentioned by the user:\n\n\
+            ## matched.png: C:/tmp/matched.png\n\
+            Image attachment: true\n\n\
+            ## missing.png: C:/tmp/missing.png\n\
+            Image attachment: true\n\n\
+            ## My request:\n两图";
+        let one_local = json!([{ "type": "localImage", "path": r"C:\tmp\matched.png" }]);
+        let kept_two = filter_mentioned_file_entries_against_images(
+            parse_mentioned_file_entries(two_images_text),
+            one_local.as_array().unwrap(),
+        );
+        assert_eq!(kept_two.len(), 1);
+        assert_eq!(kept_two[0]["name"], "missing.png");
+
+        // 6) POSIX 路径保持大小写敏感，不得误删仅大小写不同的文件
+        let posix_text = "# Files mentioned by the user:\n\n## Shot.png: /tmp/Shot.png\n\n## My request:\n区分大小写";
+        let posix_img = json!([{ "type": "localImage", "path": "/tmp/shot.png" }]);
+        let posix_kept = filter_mentioned_file_entries_against_images(
+            parse_mentioned_file_entries(posix_text),
+            posix_img.as_array().unwrap(),
+        );
+        assert_eq!(posix_kept.len(), 1);
+        assert_eq!(posix_kept[0]["name"], "Shot.png");
     }
 
     #[test]
