@@ -11,6 +11,9 @@ const MAX_LOGICAL_HEIGHT: f64 = 4320.0;
 const CASCADE_STEP_LOGICAL_PX: f64 = 28.0;
 const CASCADE_OVERLAP_THRESHOLD_LOGICAL_PX: f64 = 16.0;
 const MAX_CASCADE_STEPS: usize = 16;
+const MAX_TOP_FRAME_OVERHANG_LOGICAL_PX: f64 = 12.0;
+const MIN_TOP_FRAME_OVERHANG_PHYSICAL_PX: f64 = 12.0;
+const MAX_TOP_FRAME_OVERHANG_PHYSICAL_PX: f64 = 32.0;
 
 /// 桌面窗口逻辑尺寸、物理坐标与最大化状态。
 /// `width` / `height` 使用客户区逻辑像素，`x` / `y` 使用虚拟屏幕物理像素，
@@ -104,15 +107,43 @@ pub struct RestoreGeometry {
     pub scale: f64,
 }
 
-fn find_target_monitor(monitors: &[MonitorRect], position: (i32, i32)) -> Option<&MonitorRect> {
+fn top_frame_overhang_tolerance(monitor: &MonitorRect) -> i64 {
+    let scale = if monitor.scale.is_finite() && monitor.scale > 0.0 {
+        monitor.scale
+    } else {
+        1.0
+    };
+    (MAX_TOP_FRAME_OVERHANG_LOGICAL_PX * scale).round().clamp(
+        MIN_TOP_FRAME_OVERHANG_PHYSICAL_PX,
+        MAX_TOP_FRAME_OVERHANG_PHYSICAL_PX,
+    ) as i64
+}
+
+fn monitor_matches_position(
+    monitor: &MonitorRect,
+    position: (i32, i32),
+    top_overhang_tolerance: i64,
+) -> bool {
     let (x, y) = position;
-    monitors.iter().find(|monitor| {
-        // 至少保留 80×40 物理像素操作区（含 36px 标题栏）；显示器移除后不再沿用旧位置。
-        i64::from(x) + 80 > i64::from(monitor.left)
-            && i64::from(x) < i64::from(monitor.left) + i64::from(monitor.width) - 80
-            && i64::from(y) >= i64::from(monitor.top)
-            && i64::from(y) < i64::from(monitor.top) + i64::from(monitor.height) - 40
-    })
+    // 至少保留 80×40 物理像素操作区（含 36px 标题栏）；显示器移除后不再沿用旧位置。
+    i64::from(x) + 80 > i64::from(monitor.left)
+        && i64::from(x) < i64::from(monitor.left) + i64::from(monitor.width) - 80
+        && i64::from(y) + top_overhang_tolerance >= i64::from(monitor.top)
+        && i64::from(y) < i64::from(monitor.top) + i64::from(monitor.height) - 40
+}
+
+fn find_target_monitor(monitors: &[MonitorRect], position: (i32, i32)) -> Option<&MonitorRect> {
+    // 先精确匹配顶边落入显示器内的位置；未命中时再允许 Windows 最大化/无边框窗口外框向顶边
+    // 溢出的隐形边框容差（100%–300% DPI 实测为 8–24px，容差限定在 12–32px 且严格小于 40px 标题栏底线），
+    // 避免多屏环境下副屏顶边贴边或历史已落盘的 -8px 坐标被误判为显示器已移除而退回主屏居中。
+    monitors
+        .iter()
+        .find(|monitor| monitor_matches_position(monitor, position, 0))
+        .or_else(|| {
+            monitors.iter().find(|monitor| {
+                monitor_matches_position(monitor, position, top_frame_overhang_tolerance(monitor))
+            })
+        })
 }
 
 fn clamp_position_to_monitor(
@@ -294,19 +325,40 @@ pub fn sample_native_window<W: NativeWindowAdapter>(
     target: &mut WindowState,
     constraints: WindowBoundsConstraints,
 ) {
+    let minimized = window.is_minimized();
+    let fullscreen = window.is_fullscreen();
+    let hwnd_raw = window.hwnd_raw();
+    let maximized = is_win32_window_maximized(hwnd_raw).unwrap_or_else(|| window.is_maximized());
     apply_window_snapshot(
         target,
         WindowSnapshot {
-            minimized: window.is_minimized(),
-            maximized: window.is_maximized(),
-            fullscreen: window.is_fullscreen(),
+            minimized,
+            maximized,
+            fullscreen,
             physical_size: window.physical_inner_size(),
             scale_factor: window.scale_factor(),
             outer_position: window.outer_position(),
-            hwnd_raw: window.hwnd_raw(),
+            hwnd_raw,
         },
         constraints,
     );
+    // 全程最大化状态下经系统快捷键（如 Win+Shift+←/→）跨屏切换时，保留普通还原宽高不变，
+    // 若已保存坐标已不属于当前显示器，则同步坐标到当前显示器，避免下次打开跳回旧屏。
+    if !fullscreen
+        && !minimized
+        && maximized
+        && let Some(monitor) = window.current_monitor()
+        && target
+            .x
+            .zip(target.y)
+            .is_none_or(|pos| find_target_monitor(&[monitor], pos).is_none())
+    {
+        let fallback_pos = capture_win32_normal_outer_position(hwnd_raw)
+            .filter(|&pos| find_target_monitor(&[monitor], pos).is_some())
+            .unwrap_or((monitor.left, monitor.top));
+        target.x = Some(fallback_pos.0);
+        target.y = Some(fallback_pos.1);
+    }
 }
 
 /// 将 `WindowState` 经多屏边界、DPI 换算与多开阶梯错位后应用到原生窗口：
@@ -376,7 +428,8 @@ macro_rules! define_tauri_window_adapter {
             }
 
             fn is_maximized(&self) -> bool {
-                self.0.is_maximized().unwrap_or(false)
+                $crate::window_state::is_win32_window_maximized($hwnd_fn(self.0))
+                    .unwrap_or_else(|| self.0.is_maximized().unwrap_or(false))
             }
 
             fn is_fullscreen(&self) -> bool {
@@ -458,7 +511,8 @@ pub fn apply_window_snapshot(
     if snapshot.fullscreen {
         return;
     }
-    let logical_size = if !snapshot.minimized && !snapshot.maximized {
+    let maximized = is_win32_window_maximized(snapshot.hwnd_raw).unwrap_or(snapshot.maximized);
+    let logical_size = if !snapshot.minimized && !maximized {
         snapshot
             .physical_size
             .zip(snapshot.scale_factor)
@@ -468,7 +522,7 @@ pub fn apply_window_snapshot(
         None
     };
     let normal_fallback =
-        if !snapshot.minimized && snapshot.maximized && (state.x.is_none() || state.y.is_none()) {
+        if !snapshot.minimized && maximized && (state.x.is_none() || state.y.is_none()) {
             capture_win32_normal_outer_position(snapshot.hwnd_raw)
         } else {
             None
@@ -476,7 +530,7 @@ pub fn apply_window_snapshot(
     apply_live_window_sample(
         state,
         snapshot.minimized,
-        snapshot.maximized,
+        maximized,
         logical_size,
         snapshot.outer_position,
         normal_fallback,
@@ -539,6 +593,24 @@ pub fn normal_position_from_workspace_rect(
         normal_left.saturating_add(offset_x),
         normal_top.saturating_add(offset_y),
     )
+}
+
+/// 在 Windows 上直接查询 Win32 `IsZoomed(hwnd)` 获取实时最大化态：
+/// `tao` 在 `WM_WINDOWPOSCHANGED` 同步派发 `WindowEvent::Moved` 时，内部 `WindowFlags::MAXIMIZED`
+/// 尚未在随后的 `WM_SIZE` 中更新，直接依赖 `tauri::Window::is_maximized()` 会在最大化瞬间误报
+/// `false`，把最大化外框溢出坐标（如 -8px）与全屏尺寸写回普通状态。
+#[cfg(windows)]
+pub fn is_win32_window_maximized(hwnd_raw: isize) -> Option<bool> {
+    use core::ffi::c_void;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::IsZoomed;
+
+    (hwnd_raw != 0).then(|| unsafe { IsZoomed(HWND(hwnd_raw as *mut c_void)).as_bool() })
+}
+
+#[cfg(not(windows))]
+pub fn is_win32_window_maximized(_hwnd_raw: isize) -> Option<bool> {
+    None
 }
 
 /// 在 Windows 上读取窗口最大化前的物理还原位置（外框左上角），用于初始最大化或贴边最大化且尚未采样普通坐标时的兜底。
@@ -854,5 +926,303 @@ mod tests {
         std::fs::write(&path, b"{broken").unwrap();
         assert!(load_window_state_file(&path, default_state).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"{broken");
+    }
+
+    #[test]
+    fn restore_geometry_handles_win32_top_frame_overhang_on_multi_monitor_and_stacked_layouts() {
+        let primary = MonitorRect::from((0, 0, 1920, 1080, 1.0));
+        let left_portrait = MonitorRect::from((-1080, -487, 1080, 1920, 1.0));
+        let monitors = [primary, left_portrait];
+
+        // 左侧竖屏副屏最大化遗留的 -8px 外框溢出坐标应命中副屏并钳制到副屏左上角，不退回主屏居中。
+        let secondary_maximized_overhang = WindowState {
+            width: 1080.0,
+            height: 1920.0,
+            x: Some(-1088),
+            y: Some(-495),
+            maximized: true,
+        };
+        let restored_secondary = restore_geometry(
+            &secondary_maximized_overhang,
+            &monitors,
+            1.0,
+            WindowBoundsConstraints::ELVES_CLIENT,
+        );
+        assert_eq!(restored_secondary.position, Some((-1080, -487)));
+        assert_eq!(
+            (restored_secondary.width, restored_secondary.height),
+            (1080, 1920)
+        );
+
+        // 主屏顶边负边框贴边坐标（如预览窗 -8, -4）同样命中主屏并钳制到屏内。
+        let primary_edge = WindowState {
+            width: 1920.0,
+            height: 1032.0,
+            x: Some(-8),
+            y: Some(-4),
+            maximized: false,
+        };
+        let restored_primary = restore_geometry(
+            &primary_edge,
+            &monitors,
+            1.0,
+            WindowBoundsConstraints::ELVES_CLIENT,
+        );
+        assert_eq!(restored_primary.position, Some((0, 0)));
+
+        // 2.0x 高 DPI 副屏顶边 -16px 外框溢出仍命中副屏。
+        let hidpi_secondary = MonitorRect::from((-2160, -900, 2160, 3840, 2.0));
+        let hidpi_state = WindowState {
+            width: 960.0,
+            height: 1400.0,
+            x: Some(-2176),
+            y: Some(-916),
+            maximized: true,
+        };
+        let restored_hidpi = restore_geometry(
+            &hidpi_state,
+            &[primary, hidpi_secondary],
+            1.0,
+            WindowBoundsConstraints::ELVES_CLIENT,
+        );
+        assert_eq!(restored_hidpi.position, Some((-2160, -900)));
+        assert_eq!(restored_hidpi.scale, 2.0);
+
+        // 上下堆叠双屏：下方屏顶边 -8px 命中下方屏而不误归上方屏；上方屏内窗口仍归上方屏。
+        let top_monitor = MonitorRect::from((0, -1080, 1920, 1080, 1.0));
+        let stacked = [top_monitor, primary];
+        let bottom_overhang = WindowState {
+            width: 1200.0,
+            height: 800.0,
+            x: Some(-8),
+            y: Some(-8),
+            maximized: true,
+        };
+        assert_eq!(
+            restore_geometry(
+                &bottom_overhang,
+                &stacked,
+                1.0,
+                WindowBoundsConstraints::ELVES_CLIENT,
+            )
+            .position,
+            Some((0, 0))
+        );
+        let in_top_monitor = WindowState {
+            width: 1200.0,
+            height: 800.0,
+            x: Some(120),
+            y: Some(-100),
+            maximized: false,
+        };
+        assert_eq!(
+            restore_geometry(
+                &in_top_monitor,
+                &stacked,
+                1.0,
+                WindowBoundsConstraints::ELVES_CLIENT,
+            )
+            .position,
+            Some((120, -800))
+        );
+
+        // 拔掉左侧副屏或上方副屏后，原副屏坐标仍正确判定为离屏并退回居中。
+        assert_eq!(
+            restore_geometry(
+                &secondary_maximized_overhang,
+                &[primary],
+                1.0,
+                WindowBoundsConstraints::ELVES_CLIENT,
+            )
+            .position,
+            None
+        );
+        assert_eq!(
+            restore_geometry(
+                &in_top_monitor,
+                &[primary],
+                1.0,
+                WindowBoundsConstraints::ELVES_CLIENT,
+            )
+            .position,
+            None
+        );
+    }
+
+    struct MockWindow {
+        minimized: bool,
+        maximized: bool,
+        fullscreen: bool,
+        physical_size: Option<(u32, u32)>,
+        scale_factor: Option<f64>,
+        outer_position: Option<(i32, i32)>,
+        current_monitor: Option<MonitorRect>,
+    }
+
+    impl NativeWindowAdapter for MockWindow {
+        type Error = ();
+
+        fn is_minimized(&self) -> bool {
+            self.minimized
+        }
+
+        fn is_maximized(&self) -> bool {
+            self.maximized
+        }
+
+        fn is_fullscreen(&self) -> bool {
+            self.fullscreen
+        }
+
+        fn physical_inner_size(&self) -> Option<(u32, u32)> {
+            self.physical_size
+        }
+
+        fn scale_factor(&self) -> Option<f64> {
+            self.scale_factor
+        }
+
+        fn outer_position(&self) -> Option<(i32, i32)> {
+            self.outer_position
+        }
+
+        fn hwnd_raw(&self) -> isize {
+            0
+        }
+
+        fn available_monitors(&self) -> Vec<MonitorRect> {
+            self.current_monitor.into_iter().collect()
+        }
+
+        fn current_monitor(&self) -> Option<MonitorRect> {
+            self.current_monitor
+        }
+
+        fn set_physical_position(&self, _x: i32, _y: i32) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn set_physical_size(&self, _width: u32, _height: u32) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn center_window(&self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn maximize_window(&self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn sample_native_window_syncs_monitor_when_maximized_window_moves_across_monitors() {
+        let primary = MonitorRect::from((0, 0, 1920, 1080, 1.0));
+        let secondary = MonitorRect::from((-1080, -487, 1080, 1920, 1.0));
+        let mut state = WindowState {
+            width: 960.0,
+            height: 720.0,
+            x: Some(180),
+            y: Some(120),
+            maximized: false,
+        };
+
+        // 同屏最大化：逐像素保留原普通尺寸与原坐标。
+        let same_monitor = MockWindow {
+            minimized: false,
+            maximized: true,
+            fullscreen: false,
+            physical_size: Some((1920, 1032)),
+            scale_factor: Some(1.0),
+            outer_position: Some((-8, -8)),
+            current_monitor: Some(primary),
+        };
+        sample_native_window(
+            &same_monitor,
+            &mut state,
+            WindowBoundsConstraints::ELVES_CLIENT,
+        );
+        assert!(state.maximized);
+        assert_eq!((state.width, state.height), (960.0, 720.0));
+        assert_eq!((state.x, state.y), (Some(180), Some(120)));
+
+        // 最大化状态下切到副屏（如 Win+Shift+←）：保留普通宽高，同步坐标到副屏。
+        let moved_to_secondary = MockWindow {
+            minimized: false,
+            maximized: true,
+            fullscreen: false,
+            physical_size: Some((1080, 1920)),
+            scale_factor: Some(1.0),
+            outer_position: Some((-1088, -495)),
+            current_monitor: Some(secondary),
+        };
+        sample_native_window(
+            &moved_to_secondary,
+            &mut state,
+            WindowBoundsConstraints::ELVES_CLIENT,
+        );
+        assert!(state.maximized);
+        assert_eq!((state.width, state.height), (960.0, 720.0));
+        assert_eq!((state.x, state.y), (Some(-1080), Some(-487)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn apply_window_snapshot_uses_win32_is_zoomed_when_framework_maximized_flag_lags() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_MAXIMIZE, WS_OVERLAPPEDWINDOW,
+        };
+        use windows::core::w;
+
+        assert_eq!(is_win32_window_maximized(0), None);
+        // 创建不带 WS_VISIBLE 的隐藏测试窗口，验证 Win32 已置 WS_MAXIMIZE 但框架缓存标志仍滞后为
+        // false（对应 WM_WINDOWPOSCHANGED 早于 WM_SIZE）时，不将最大化外框与尺寸写入普通状态。
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!(""),
+                WS_OVERLAPPEDWINDOW | WS_MAXIMIZE,
+                0,
+                0,
+                400,
+                300,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("create hidden maximized probe window");
+        let hwnd_raw = hwnd.0 as isize;
+        assert_eq!(is_win32_window_maximized(hwnd_raw), Some(true));
+
+        let mut state = WindowState {
+            width: 960.0,
+            height: 760.0,
+            x: Some(-980),
+            y: Some(-200),
+            maximized: false,
+        };
+        apply_window_snapshot(
+            &mut state,
+            WindowSnapshot {
+                minimized: false,
+                maximized: false,
+                fullscreen: false,
+                physical_size: Some((1080, 1920)),
+                scale_factor: Some(1.0),
+                outer_position: Some((-1088, -495)),
+                hwnd_raw,
+            },
+            WindowBoundsConstraints::ELVES_CLIENT,
+        );
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+
+        assert!(state.maximized);
+        assert_eq!((state.width, state.height), (960.0, 760.0));
+        assert_eq!((state.x, state.y), (Some(-980), Some(-200)));
     }
 }
