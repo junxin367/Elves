@@ -40,6 +40,7 @@ import {
   findSideHydrateToolTarget,
   maybeReturnSideDetachedToLiveTail,
   notifySideQueueOutcome,
+  openSideFullPageWithFocusPolicy,
   projectSideCompactionState,
   resolveSideCanQuote,
   resolveSideQueuePanelProps,
@@ -66,6 +67,7 @@ export {
   clearTopQuotesOnlyFromDraft,
   createSideCompactionHandlers,
   createSideQuoteMessageHandler,
+  openSideFullPageWithFocusPolicy,
   projectSideCompactionState,
   resolveSideCanQuote,
   resolveSideQueuePanelProps,
@@ -182,8 +184,6 @@ function useSideSessionRuntime(params: {
     threadId,
     visible,
     isReadOnly,
-    isAndroidContainer: props.isAndroidContainer,
-    isDesktopClient: props.isDesktopClient,
     skipInitialFocus: true,
     missing: missingState.missing,
     paneOnline,
@@ -719,13 +719,11 @@ export function SideSessionView(props: SideSessionViewProps) {
     onNotice,
   });
 
-  // 在审批/问答投影完成后再执行侧边会话首次聚焦判定，确保手机端与存在待处理审批/问答时不抢焦弹软键盘。
+  // 在审批/问答投影完成后再执行 PC 右侧侧边面板首次聚焦判定，确保存在待处理审批/问答时不抢焦。
   useSidePaneInitialFocus({
     visible: context.visible,
     isReadOnly: meta.isReadOnly,
     hasActiveDock: approvals.length > 0 || questions.length > 0 || elicitations.length > 0,
-    isAndroidContainer,
-    isDesktopClient,
     editorHandleRef,
   });
 

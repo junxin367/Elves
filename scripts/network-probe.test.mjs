@@ -4738,19 +4738,16 @@ test("LP-0254: 切换到有草稿的会话后只定位末尾一次，空编辑�
     assert.ok(empty.allListenersEmpty(), "空编辑框聚焦成功后同样释放监听");
   }
 
-  // 3) Android 容器与纯触屏移动网页：无论空编辑区、有文本草稿还是仅行内标签，均不自动聚焦弹软键盘（2026-12-23 用户要求）
+  // 3) Android 容器与纯触屏移动网页：空编辑框不自动聚焦，仅行内标签按 0 偏移交给选区函数
   for (const envOpts of [{ android: true }, { coarseTouch: true }]) {
     const mobileEmpty = makeHarness(envOpts);
     mobileEmpty.prompt.value = "";
     mobileEmpty.ctrl.request();
     assert.equal(mobileEmpty.prompt.focusCalls, 0, "Android 与纯触屏空编辑框不自动聚焦");
-    mobileEmpty.prompt.value = "已有草稿";
-    mobileEmpty.ctrl.request();
-    assert.equal(mobileEmpty.prompt.focusCalls, 0, "Android 与纯触屏有文本草稿也不自动聚焦");
-    mobileEmpty.prompt.value = "";
     mobileEmpty.setTokenOnly(true);
     mobileEmpty.ctrl.request();
-    assert.equal(mobileEmpty.prompt.focusCalls, 0, "Android 与纯触屏仅含行内标签也不自动聚焦");
+    assert.equal(mobileEmpty.prompt.focusCalls, 1);
+    assert.equal(mobileEmpty.restores[0][1], 0, "仅标签也按正文末尾定位，由选区函数越过不可编辑标记");
   }
 
   // 4) 延迟启用保留请求、启用后定位 1 次；等待期间交互取消旧请求

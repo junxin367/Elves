@@ -32,9 +32,9 @@ export interface AutoFocusEnvOptions {
 }
 
 /**
- * 遵循项目跨端焦点规范：PC 端（Elves 客户端与 PC 网页含窄窗）允许自动聚焦，
- * Android App 与纯触屏移动网页不自动聚焦编辑区以免误唤起软键盘（含空编辑区、文本草稿与行内标签）；
- * 右侧同文档侧边会话面板拥有独立的编辑器实例与焦点调度，共用此环境判定。（LP-0575 按 6072e9be6 恢复，2026-12-23 按用户要求扩展至非空草稿与侧边会话）
+ * 用户要求切换会话时即使编辑区无内容也将光标焦点放入编辑区；
+ * 遵循项目跨端焦点规范：PC 端（Elves 客户端与 PC 网页含窄窗）自动聚焦，Android App 与纯触屏移动网页不因空输入框自动唤起软键盘；
+ * 右侧同文档侧边会话面板拥有独立的编辑器实例与焦点调度，此处只控制主会话编辑区。（LP-0575 按 6072e9be6 恢复）
  */
 export function shouldAutoFocusEmptyPrompt(options: AutoFocusEnvOptions = {}): boolean {
   if (options.isAndroidContainer === true) return false;
@@ -44,18 +44,44 @@ export function shouldAutoFocusEmptyPrompt(options: AutoFocusEnvOptions = {}): b
   return !mm("(hover: none) and (pointer: coarse)")?.matches;
 }
 
-/**
- * 判断切会话时是否允许自动聚焦编辑区。
- * 用户要求（2026-12-23）：Android App 与纯触屏移动网页无论空编辑区、有文本草稿还是仅含行内标签，均不自动聚焦以免弹出软键盘造成闪烁；
- * PC 端（Elves 客户端与 PC 网页含窄窗）保持有内容定位末尾、空编辑区在 allowEmpty=true 时聚焦。
- */
 export function canAutoFocusPrompt(
   content: { readonly text?: string; readonly hasInlineTokens?: boolean } | null | undefined,
   options: AutoFocusEnvOptions & { readonly allowEmpty?: boolean } = {},
 ): boolean {
-  if (!shouldAutoFocusEmptyPrompt(options)) return false;
   const hasContent = Boolean(content && ((typeof content.text === "string" && content.text.length > 0) || content.hasInlineTokens === true));
-  return hasContent || options.allowEmpty === true;
+  return hasContent || (options.allowEmpty === true && shouldAutoFocusEmptyPrompt(options));
+}
+
+/**
+ * 用户要求手机版打开侧边会话时焦点不要在编辑区内：
+ * 手机整页侧边会话与主会话共用同一主面板编辑区 DOM，切入侧边会话时若编辑区仍残留焦点则主动失焦，焦点在其他控件时不干扰。
+ */
+export function blurPromptEditorIfFocused(
+  handle: Pick<PromptEditorHandle, "blur"> | null | undefined,
+  options: {
+    readonly doc?: {
+      readonly activeElement?: unknown;
+      readonly querySelector?: (selector: string) => { readonly contains?: (node: unknown) => boolean } | null;
+    } | null;
+    readonly promptElement?: { readonly contains?: (node: unknown) => boolean; readonly blur?: () => void } | null;
+  } = {},
+): boolean {
+  const doc = options.doc !== undefined ? options.doc : typeof document !== "undefined" ? document : null;
+  const activeEl = (doc?.activeElement ?? null) as { readonly blur?: () => void; readonly closest?: (selector: string) => unknown } | null;
+  const promptEl =
+    options.promptElement !== undefined
+      ? options.promptElement
+      : (doc?.querySelector?.("#prompt, .prompt-editor") as { readonly contains?: (node: unknown) => boolean; readonly blur?: () => void } | null);
+  const focusedInsidePrompt = Boolean(
+    activeEl &&
+      (activeEl === promptEl ||
+        (typeof promptEl?.contains === "function" && promptEl.contains(activeEl)) ||
+        (typeof activeEl.closest === "function" && activeEl.closest("#prompt, .prompt-editor"))),
+  );
+  if (!focusedInsidePrompt) return false;
+  handle?.blur?.();
+  activeEl?.blur?.();
+  return true;
 }
 
 /** 审批/问答紧凑态下判断当前聚焦是否属于用户主动授权或键盘导航（LP-0241 按 6072e9be6 恢复；下沉至无 UI 依赖层以供桥接与组件共用）。 */

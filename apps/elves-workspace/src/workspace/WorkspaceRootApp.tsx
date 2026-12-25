@@ -157,7 +157,7 @@ import {
   useEffectiveMobile,
   useReaderStore,
 } from "./reader/index";
-import { clearTopQuotesOnlyFromDraft, type SidePaneRuntimeHandle, SideSessionView } from "./reader/SideSessionView";
+import { clearTopQuotesOnlyFromDraft, openSideFullPageWithFocusPolicy, type SidePaneRuntimeHandle, SideSessionView } from "./reader/SideSessionView";
 import { SubagentSessionView } from "./reader/SubagentSessionView";
 import type { ComposerCatalogController } from "./runtime/composerCatalogController";
 import {
@@ -537,7 +537,7 @@ export async function orchestrateSessionSwitchPromptFocus(params: {
   params.requestPromptEndFocus?.();
 }
 
-function orchestrateSessionSwitchPromptFocusSync(params: {
+export function orchestrateSessionSwitchPromptFocusSync(params: {
   readonly switchedThread: boolean;
   readonly isCreating: boolean;
   readonly focus?: boolean;
@@ -554,8 +554,8 @@ function orchestrateSessionSwitchPromptFocusSync(params: {
   }
   if (!params.switchedThread) return;
   params.restoreQueuedEdit?.();
-  // 用户要求（2026-12-23）：切入已有会话时同样遵守 canTakeFocus（含手机端禁自动聚焦），不跳过排队编辑恢复。
-  if (params.canTakeFocus ? params.canTakeFocus() : true) {
+  // 用户要求手机版打开侧边会话时焦点不要在编辑区内：显式传入 focus: false 时跳过切会话聚焦，仍保留排队编辑恢复。
+  if (params.focus !== false && (params.canTakeFocus ? params.canTakeFocus() : true)) {
     params.requestPromptEndFocus?.();
   }
 }
@@ -3660,7 +3660,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           pageLeaving: false,
           inCompactApproval: Boolean(promptEl?.closest?.(".composer.is-compact-for-approval")),
           inHiddenOrInert: Boolean(promptEl?.closest?.("[hidden],[inert]")),
-          canTakeFocus: !snap.isAndroidContainer && !externalEditableFocused,
+          canTakeFocus: !externalEditableFocused,
           text: snap.text,
           hasInlineTokens: snap.hasInlineTokens || hasDomInlineTokens,
         };
@@ -4168,7 +4168,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
                 });
               }
             },
-            canTakeFocus: () => !isAndroidContainer && selectionMetaRef.current.epoch === switchEpoch,
+            canTakeFocus: () => selectionMetaRef.current.epoch === switchEpoch,
             focusNewChatEnd: () => {
               if (opts.replaceHistory === true || selectionMetaRef.current.epoch !== switchEpoch) return;
               promptEndFocusLatestRef.current = {
@@ -6511,12 +6511,14 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   );
 
   // 按 6072e9be6 恢复（LP-0023 / LP-0667）：PC 桌面端经 openDesktopSideThreadTab 打开右侧同文档标签，非法/自套目标同步拒绝且绝不回落至手机整页；
-  // 手机与 Android 容器（即使宽屏平板）同步拒绝桌面分栏，放行走整页关联视图并标已读、聚焦输入框。
+  // 手机与 Android 容器（含横屏触屏移动网页）拒绝桌面分栏，放行走整页关联视图并标已读；手机版打开侧边会话不聚焦编辑区。
   const openSideTab = useCallback(
     (side: ReaderSideSessionData, opts?: { readonly onViewReady?: () => void; readonly preparedView?: boolean }) => {
       const targetId = typeof side?.threadId === "string" ? side.threadId.trim() : "";
       if (!activeScopeKey || !targetId || !isValidReaderThreadId(targetId) || targetId === selectedThreadId) return;
-      const isMobileOrAndroid = effectiveIsMobile || isAndroidContainer;
+      const isCoarseNoHoverMobileWeb =
+        !isDesktopClient && typeof window !== "undefined" && window.matchMedia?.("(hover: none) and (pointer: coarse)")?.matches === true;
+      const isMobileOrAndroid = effectiveIsMobile || isAndroidContainer || isCoarseNoHoverMobileWeb;
       if (!isMobileOrAndroid) {
         if (
           openDesktopSideThreadTab({
@@ -6607,18 +6609,18 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
             owner: relatedNavigationOwner,
             returnToParent: true,
           });
-          await switchSessionView({
-            thread: { id: item.threadId, title: item.title || "侧边会话" },
+          await openSideFullPageWithFocusPolicy({
+            isDesktopClient,
+            enterPromise,
+            editorHandle: composerEditorHandleRef.current,
+            cancelPendingEndFocus: () => promptEndFocusRef.current?.cancel(),
+            switchToSideThread: ({ focus }) =>
+              switchSessionView({
+                thread: { id: item.threadId, title: item.title || "侧边会话" },
+                focus,
+              }),
+            isStillSelectedTarget: () => workspaceStores.session.getState().selectedThreadId === item.threadId,
           });
-          if (enterPromise) {
-            void enterPromise.then(() => {
-              if (workspaceStores.session.getState().selectedThreadId === item.threadId) {
-                composerEditorHandleRef.current?.focus?.();
-              }
-            });
-          } else {
-            composerEditorHandleRef.current?.focus?.();
-          }
         },
         markRead: tid =>
           conversation.reportThreadRead(tid, {
@@ -6639,6 +6641,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       effectiveIsMobile,
       handleDeferredSidebarReload,
       isAndroidContainer,
+      isDesktopClient,
       selectedThreadId,
       switchSessionView,
       threadRec,
@@ -6842,7 +6845,9 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       onShowSideCreation: record => {
         pendingSideFocusRef.current.arm(record.id);
         const cur = sideCreateGuardStateRef.current;
-        if (!cur.effectiveIsMobile && !isAndroidContainer && cur.activeScopeKey) {
+        const coarseTouchMobile =
+          !cur.isDesktopClient && typeof window !== "undefined" && window.matchMedia?.("(hover: none) and (pointer: coarse)")?.matches === true;
+        if (!cur.effectiveIsMobile && !isAndroidContainer && !coarseTouchMobile && cur.activeScopeKey) {
           if (sideCreationHandlesRef.current.has(record.id)) return;
           // 按 6072e9be6 恢复（LP-0667）：桌面等待标签经 openDesktopSideCreationTab 守卫，手机/Android 同步返回 null 放行走整页等待。
           const handle = openDesktopSideCreationTab({
@@ -6911,7 +6916,9 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           canPersist: payload.canPersist,
         };
         const pcEntry = [...sideCreationHandlesRef.current.entries()].find(([, entry]) => !entry.canceled);
-        if (!cur.effectiveIsMobile && !isAndroidContainer && cur.activeScopeKey) {
+        const coarseTouchMobile =
+          !cur.isDesktopClient && typeof window !== "undefined" && window.matchMedia?.("(hover: none) and (pointer: coarse)")?.matches === true;
+        if (!cur.effectiveIsMobile && !isAndroidContainer && !coarseTouchMobile && cur.activeScopeKey) {
           const store = useReaderStore.getState();
           if (pcEntry) {
             const [reqId, entry] = pcEntry;
@@ -9652,7 +9659,10 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         </form>
       </ContainerDialog>
       {/* 按 6072e9be6 恢复（LP-0682 分支 4）：手机/Android 新建侧边等待整页复用 MobileScreen（220ms/165ms 动效、inert 引用计数锁、Tab 焦点陷阱） */}
-      {effectiveIsMobile && mobileSideCreation
+      {(effectiveIsMobile ||
+        isAndroidContainer ||
+        (!isDesktopClient && typeof window !== "undefined" && window.matchMedia?.("(hover: none) and (pointer: coarse)")?.matches === true)) &&
+      mobileSideCreation
         ? (() => {
             const vm = resolveMobileSideCreationViewModel(mobileSideCreation);
             return (

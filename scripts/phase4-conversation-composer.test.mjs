@@ -13336,28 +13336,12 @@ test("[LP-0575] 切会话光标定位末尾、空编辑区跨端焦点与延迟�
     "纯触屏移动网页空编辑区不自动聚焦",
   );
 
-  // 2) PC/Elves 有内容定位末尾且空编辑区按 allowEmpty 聚焦；Android / 纯触屏任何内容均不自动聚焦弹软键盘（2026-12-23）
+  // 2) 有内容全端定位末尾；空编辑区仅 PC/Elves 聚焦
   assert.equal(pmBridgeMod.canAutoFocusPrompt({ text: "", hasInlineTokens: false }, { allowEmpty: false }), false);
   assert.equal(
-    pmBridgeMod.canAutoFocusPrompt(
-      { text: "提交相关代码推送", hasInlineTokens: false },
-      { allowEmpty: true, isAndroidContainer: true, isDesktopClient: false },
-    ),
-    false,
-    "Android 有文本草稿时不自动聚焦弹软键盘",
-  );
-  assert.equal(
     pmBridgeMod.canAutoFocusPrompt({ text: "", hasInlineTokens: true }, { allowEmpty: true, isAndroidContainer: true, isDesktopClient: false }),
-    false,
-    "Android 仅含行内标签时不自动聚焦弹软键盘",
-  );
-  assert.equal(
-    pmBridgeMod.canAutoFocusPrompt(
-      { text: "已有草稿", hasInlineTokens: false },
-      { allowEmpty: true, isAndroidContainer: false, isDesktopClient: false, matchMedia: () => ({ matches: true }) },
-    ),
-    false,
-    "纯触屏移动网页有文本草稿时不自动聚焦弹软键盘",
+    true,
+    "Android/纯触屏仅含行内标签时仍自动聚焦末尾",
   );
   assert.equal(
     pmBridgeMod.canAutoFocusPrompt({ text: "保留草稿", hasInlineTokens: false }, { allowEmpty: false, isAndroidContainer: false, isDesktopClient: true }),
@@ -13461,18 +13445,15 @@ test("[LP-0575] 切会话光标定位末尾、空编辑区跨端焦点与延迟�
     assert.equal(delayed.state.focusedOffsets[0], initText.length);
   }
 
-  // Android / 纯触屏空编辑区、文本草稿与行内标签均不自动聚焦弹软键盘（2026-12-23）
+  // Android / 纯触屏空编辑区不聚焦，有行内芯片时聚焦末尾
   for (const env of [{ android: true }, { coarseTouch: true }]) {
     const m = makeFocusHarness({ ...env, text: "" });
     m.ctrl.request();
     assert.equal(m.state.focusCalls, 0);
-    m.state.text = "提交相关代码推送";
-    m.ctrl.request();
-    assert.equal(m.state.focusCalls, 0);
-    m.state.text = "";
     m.state.hasInlineTokens = true;
     m.ctrl.request();
-    assert.equal(m.state.focusCalls, 0);
+    assert.equal(m.state.focusCalls, 1);
+    assert.equal(m.state.focusedOffsets[0], 0);
   }
 
   // 紧凑态聚焦拦截：未授权程序性聚焦被拦，用户主动授权（250ms 内）或键盘导航放行
@@ -13535,17 +13516,39 @@ test("[LP-0575] 切会话光标定位末尾、空编辑区跨端焦点与延迟�
     );
   }
 
-  // 4) WorkspaceRootApp、QuestionDeckCard 与 SideSessionViewParts 门禁核对
+  // 4) WorkspaceRootApp、QuestionDeckCard、PC SideSessionViewParts 与手机整页侧边会话聚焦门禁核对
   const rootSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
   assert.match(rootSrc, /createPromptEndFocusController\(/, "WorkspaceRootApp 须接入 createPromptEndFocusController");
   assert.match(rootSrc, /promptEndFocus\.request\(/, "WorkspaceRootApp 切会话草稿恢复后须触发 promptEndFocus.request()");
-  assert.match(rootSrc, /canTakeFocus:\s*!snap\.isAndroidContainer && !externalEditableFocused/, "promptEndFocusRef 须叠加 !snap.isAndroidContainer");
-  assert.match(
-    rootSrc,
-    /if \(params\.canTakeFocus \? params\.canTakeFocus\(\) : true\) \{\s*params\.requestPromptEndFocus\?\.\(\);/,
-    "orchestrateSessionSwitchPromptFocusSync 非新建分支须遵守 canTakeFocus",
-  );
+  assert.match(rootSrc, /openSideFullPageWithFocusPolicy\(/, "WorkspaceRootApp 整页侧边会话入口须经 openSideFullPageWithFocusPolicy 统一协调焦点");
   assert.ok(typeof rootMod.shouldAutoFocusComposerOnSessionSwitch === "function", "保留现有 shouldAutoFocusComposerOnSessionSwitch 导出");
+  assert.equal(typeof rootMod.orchestrateSessionSwitchPromptFocusSync, "function", "WorkspaceRootApp 须导出 orchestrateSessionSwitchPromptFocusSync");
+
+  let queuedRestored = 0;
+  let endFocusRequested = 0;
+  rootMod.orchestrateSessionSwitchPromptFocusSync({
+    switchedThread: true,
+    isCreating: false,
+    focus: false,
+    canTakeFocus: () => true,
+    restoreQueuedEdit: () => {
+      queuedRestored += 1;
+    },
+    requestPromptEndFocus: () => {
+      endFocusRequested += 1;
+    },
+  });
+  assert.equal(queuedRestored, 1, "focus: false 时仍须恢复排队编辑草稿");
+  assert.equal(endFocusRequested, 0, "focus: false 时不得发起切会话末尾聚焦请求");
+  rootMod.orchestrateSessionSwitchPromptFocusSync({
+    switchedThread: true,
+    isCreating: false,
+    canTakeFocus: () => true,
+    requestPromptEndFocus: () => {
+      endFocusRequested += 1;
+    },
+  });
+  assert.equal(endFocusRequested, 1, "普通切会话默认允许发起末尾聚焦请求");
 
   const questionCardSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/workspace/conversation/QuestionDeckCard.tsx"), "utf8");
   assert.match(
@@ -13557,47 +13560,103 @@ test("[LP-0575] 切会话光标定位末尾、空编辑区跨端焦点与延迟�
 
   const sidePartsMod = await server.ssrLoadModule("/src/workspace/reader/SideSessionViewParts.tsx");
   assert.equal(typeof sidePartsMod.shouldAutoFocusSidePane, "function", "SideSessionViewParts 须导出 shouldAutoFocusSidePane");
+  assert.equal(sidePartsMod.shouldAutoFocusSidePane({ visible: true, isReadOnly: false, hasActiveDock: false }), true);
   assert.equal(
-    sidePartsMod.shouldAutoFocusSidePane({ visible: true, isReadOnly: false, hasActiveDock: false, isAndroidContainer: false, isDesktopClient: true }),
-    true,
+    sidePartsMod.shouldAutoFocusSidePane({ visible: true, isReadOnly: false, hasActiveDock: true }),
+    false,
+    "PC 右侧侧边面板存在待处理审批/问答时不得抢焦",
   );
+  assert.equal(sidePartsMod.shouldAutoFocusSidePane({ visible: true, isReadOnly: true, hasActiveDock: false }), false);
+
+  // 5) 手机版整页打开或新建进入侧边会话：不聚焦编辑区、取消挂起聚焦并清理共用主面板编辑区的残留焦点；Elves 桌面客户端窄窗保留聚焦
+  assert.equal(typeof pmBridgeMod.blurPromptEditorIfFocused, "function", "prosemirrorPromptBridge 须导出 blurPromptEditorIfFocused");
+  assert.equal(typeof sidePartsMod.openSideFullPageWithFocusPolicy, "function", "SideSessionViewParts 须导出 openSideFullPageWithFocusPolicy");
+
+  let editorFocusCount = 0;
+  let editorBlurCount = 0;
+  let activeBlurCount = 0;
+  let pendingCanceled = 0;
+  const switchFocusArgs = [];
+  const promptHostEl = { contains: node => node === innerPmEl };
+  const innerPmEl = {
+    blur() {
+      activeBlurCount += 1;
+    },
+  };
+  const externalBtnEl = {
+    blur() {
+      activeBlurCount += 100;
+    },
+  };
+  const editorHandle = {
+    focus() {
+      editorFocusCount += 1;
+    },
+    blur() {
+      editorBlurCount += 1;
+    },
+  };
+
   assert.equal(
-    sidePartsMod.shouldAutoFocusSidePane({
-      visible: true,
-      isReadOnly: false,
-      hasActiveDock: false,
-      isAndroidContainer: false,
-      isDesktopClient: false,
-      matchMedia: () => ({ matches: false }),
+    pmBridgeMod.blurPromptEditorIfFocused(editorHandle, {
+      doc: { activeElement: externalBtnEl, querySelector: () => promptHostEl },
     }),
-    true,
-  );
-  assert.equal(
-    sidePartsMod.shouldAutoFocusSidePane({ visible: true, isReadOnly: false, hasActiveDock: false, isAndroidContainer: true, isDesktopClient: false }),
     false,
-    "Android 进入侧边会话不得自动聚焦编辑区",
+    "焦点位于外部按钮或菜单时不得误触发编辑区失焦",
   );
-  assert.equal(
-    sidePartsMod.shouldAutoFocusSidePane({
-      visible: true,
-      isReadOnly: false,
-      hasActiveDock: false,
-      isAndroidContainer: false,
-      isDesktopClient: false,
-      matchMedia: () => ({ matches: true }),
-    }),
-    false,
-    "纯触屏移动网页进入侧边会话不得自动聚焦编辑区",
-  );
-  assert.equal(
-    sidePartsMod.shouldAutoFocusSidePane({ visible: true, isReadOnly: false, hasActiveDock: true, isAndroidContainer: false, isDesktopClient: true }),
-    false,
-    "侧边会话存在待处理审批/问答时 PC 端也不得抢焦",
-  );
-  assert.equal(
-    sidePartsMod.shouldAutoFocusSidePane({ visible: true, isReadOnly: true, hasActiveDock: false, isAndroidContainer: false, isDesktopClient: true }),
-    false,
-  );
+  assert.equal(editorBlurCount, 0);
+  assert.equal(activeBlurCount, 0);
+
+  let resolveEnterAnim;
+  const enterAnimPromise = new Promise(resolve => {
+    resolveEnterAnim = resolve;
+  });
+  await sidePartsMod.openSideFullPageWithFocusPolicy({
+    isDesktopClient: false,
+    enterPromise: enterAnimPromise,
+    editorHandle,
+    cancelPendingEndFocus: () => {
+      pendingCanceled += 1;
+    },
+    switchToSideThread: async ({ focus }) => {
+      switchFocusArgs.push(focus);
+    },
+    isStillSelectedTarget: () => true,
+    doc: { activeElement: innerPmEl, querySelector: () => promptHostEl },
+  });
+  resolveEnterAnim();
+  await enterAnimPromise;
+  assert.deepEqual(switchFocusArgs, [false], "手机版打开整页侧边会话必须以 focus: false 切换会话");
+  assert.equal(editorFocusCount, 0, "手机版打开整页侧边会话（含 220ms 滑入动画结束后）绝不聚焦编辑区");
+  assert.ok(pendingCanceled >= 2, "手机版打开整页侧边会话须取消挂起的末尾聚焦请求");
+  assert.ok(editorBlurCount >= 1 && activeBlurCount >= 1, "手机版切入侧边会话前若共用编辑区已聚焦，须主动移出焦点");
+
+  // 无动画路径（如新建侧边 preparedView 或 prefers-reduced-motion）在手机版同样不聚焦
+  await sidePartsMod.openSideFullPageWithFocusPolicy({
+    isDesktopClient: false,
+    enterPromise: null,
+    editorHandle,
+    switchToSideThread: async ({ focus }) => {
+      switchFocusArgs.push(focus);
+    },
+    isStillSelectedTarget: () => true,
+    doc: { activeElement: externalBtnEl, querySelector: () => promptHostEl },
+  });
+  assert.deepEqual(switchFocusArgs, [false, false]);
+  assert.equal(editorFocusCount, 0, "手机版新建侧边无动画进入整页同样不聚焦编辑区");
+
+  // Elves Windows 桌面客户端窄窗（isDesktopClient: true）保留进入侧边后的聚焦行为
+  await sidePartsMod.openSideFullPageWithFocusPolicy({
+    isDesktopClient: true,
+    enterPromise: null,
+    editorHandle,
+    switchToSideThread: async ({ focus }) => {
+      switchFocusArgs.push(focus);
+    },
+    isStillSelectedTarget: () => true,
+  });
+  assert.deepEqual(switchFocusArgs, [false, false, true]);
+  assert.equal(editorFocusCount, 1, "Elves 桌面客户端窄窗进入侧边会话保持聚焦");
 });
 
 /* ---------- LPK-pane-subagent-p1-01（LP-0565 / LP-0616 / LP-0634 / LP-0639 / LP-0623） ---------- */

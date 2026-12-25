@@ -31,7 +31,7 @@ import {
 import { createDebouncedDraftSaver } from "../conversation/composerModelHelpers";
 import { selectRecallableLastQueuedMessage } from "../conversation/queuedWithdrawModel";
 import { resolveThreadCompactionControlState } from "../conversation/compactionControl";
-import { applyScheduledPromptSpacing, shouldAutoFocusEmptyPrompt } from "../conversation/prosemirrorPromptBridge";
+import { applyScheduledPromptSpacing, blurPromptEditorIfFocused } from "../conversation/prosemirrorPromptBridge";
 import type { CompactionStateSnapshot } from "../conversation/transcriptFeaturesModel";
 import type { ApprovalController } from "../runtime/approvalController";
 import type { AuthControllerState } from "../runtime/authController";
@@ -804,56 +804,75 @@ export function useSideSessionMeta(params: {
 }
 
 /**
- * 判断首次显式打开侧边会话时是否允许自动聚焦编辑区。
- * 用户要求（2026-12-23）：手机端（Android App 及纯触屏移动网页）点击进入侧边会话时不自动聚焦编辑区，
- * 且存在待处理审批/问答（紧凑态）时不抢焦以免触发软键盘与审批卡闪烁；PC 端与独立 Harness 逻辑不受影响。
+ * 判断 PC 右侧侧边会话面板首次显式打开时是否允许自动聚焦编辑区：
+ * 可见且可写、不存在待处理审批/问答紧凑态时自动聚焦；存在审批/问答紧凑态时不抢焦。
  */
-export function shouldAutoFocusSidePane(params: {
-  readonly visible: boolean;
-  readonly isReadOnly: boolean;
-  readonly hasActiveDock?: boolean;
-  readonly isAndroidContainer?: boolean;
-  readonly isDesktopClient?: boolean;
-  readonly matchMedia?: ((query: string) => { readonly matches: boolean } | null | undefined) | null;
-}): boolean {
-  if (!params.visible || params.isReadOnly || params.hasActiveDock) return false;
-  return shouldAutoFocusEmptyPrompt({
-    isAndroidContainer: params.isAndroidContainer,
-    isDesktopClient: params.isDesktopClient,
-    matchMedia: params.matchMedia,
-  });
+export function shouldAutoFocusSidePane(params: { readonly visible: boolean; readonly isReadOnly: boolean; readonly hasActiveDock?: boolean }): boolean {
+  return Boolean(params.visible && !params.isReadOnly && !params.hasActiveDock);
 }
 
-/** 侧边会话首次显式打开自动聚焦 Hook（需在审批/问答投影完成后调用以精确识别 hasActiveDock）。 */
+/**
+ * 手机整页关联侧边会话（openSideTab -> openMobilePage）打开与聚焦协调：
+ * 用户要求手机版（手机网页、PWA、Android App）打开或新建进入侧边会话时焦点不要在编辑区里面
+ * （传入 focus: false 阻断切会话草稿末尾聚焦、移除末尾 focus()，并在共用主面板编辑区原持有焦点时主动 blur）；
+ * 仅 Elves 桌面客户端缩窄窗口（<= 760px）保留进入整页侧边后的聚焦行为。
+ */
+export async function openSideFullPageWithFocusPolicy(params: {
+  readonly isDesktopClient?: boolean;
+  readonly enterPromise?: Promise<void> | null;
+  readonly editorHandle?: Pick<PromptEditorHandle, "focus" | "blur"> | null;
+  readonly cancelPendingEndFocus?: () => void;
+  readonly switchToSideThread: (options: { readonly focus: boolean }) => Promise<void>;
+  readonly isStillSelectedTarget: () => boolean;
+  readonly doc?: Parameters<typeof blurPromptEditorIfFocused>[1] extends { readonly doc?: infer D } ? D : never;
+}): Promise<void> {
+  const allowFocus = params.isDesktopClient === true;
+  if (!allowFocus) {
+    params.cancelPendingEndFocus?.();
+    blurPromptEditorIfFocused(params.editorHandle, { doc: params.doc });
+  }
+  await params.switchToSideThread({ focus: allowFocus });
+  if (!allowFocus) {
+    params.cancelPendingEndFocus?.();
+    blurPromptEditorIfFocused(params.editorHandle, { doc: params.doc });
+    if (params.enterPromise) {
+      void params.enterPromise.then(() => {
+        if (params.isStillSelectedTarget()) {
+          params.cancelPendingEndFocus?.();
+          blurPromptEditorIfFocused(params.editorHandle, { doc: params.doc });
+        }
+      });
+    }
+    return;
+  }
+  if (params.enterPromise) {
+    void params.enterPromise.then(() => {
+      if (params.isStillSelectedTarget()) {
+        params.editorHandle?.focus?.();
+      }
+    });
+  } else {
+    params.editorHandle?.focus?.();
+  }
+}
+
+/** PC 右侧侧边会话首次显式打开自动聚焦 Hook（需在审批/问答投影完成后调用以精确识别 hasActiveDock）。 */
 export function useSidePaneInitialFocus(params: {
   readonly visible: boolean;
   readonly isReadOnly: boolean;
   readonly hasActiveDock?: boolean;
-  readonly isAndroidContainer?: boolean;
-  readonly isDesktopClient?: boolean;
   readonly editorHandleRef: MutableRefObject<PromptEditorHandle | null>;
 }): void {
-  const { visible, isReadOnly, hasActiveDock = false, isAndroidContainer = false, isDesktopClient = false, editorHandleRef } = params;
+  const { visible, isReadOnly, hasActiveDock = false, editorHandleRef } = params;
   const initialFocusDoneRef = useRef(false);
 
-  // 按 6072e9be6 恢复（LP-0029 C2-1454）并按 2026-12-23 用户要求收敛：
-  // 首次显式打开可写侧边标签时仅在 PC 端且无待处理审批/问答时触发聚焦；后续切回保活标签不乱抢焦点。
+  // 按 6072e9be6 恢复（LP-0029 C2-1454）：首次显式打开可写侧边标签且无待处理审批/问答时触发聚焦；后续切回保活标签不乱抢焦点。
   useEffect(() => {
     if (!visible || isReadOnly || initialFocusDoneRef.current) return;
     initialFocusDoneRef.current = true;
-    if (
-      !shouldAutoFocusSidePane({
-        visible,
-        isReadOnly,
-        hasActiveDock,
-        isAndroidContainer,
-        isDesktopClient,
-      })
-    ) {
-      return;
-    }
+    if (!shouldAutoFocusSidePane({ visible, isReadOnly, hasActiveDock })) return;
     editorHandleRef.current?.focus?.();
-  }, [editorHandleRef, hasActiveDock, isAndroidContainer, isDesktopClient, isReadOnly, visible]);
+  }, [editorHandleRef, hasActiveDock, isReadOnly, visible]);
 }
 
 /** 侧边会话首次聚焦与多面板在线租约同步 Hook。 */
@@ -862,9 +881,6 @@ export function useSidePanePresenceAndFocus(params: {
   readonly threadId: string;
   readonly visible: boolean;
   readonly isReadOnly: boolean;
-  readonly hasActiveDock?: boolean;
-  readonly isAndroidContainer?: boolean;
-  readonly isDesktopClient?: boolean;
   readonly skipInitialFocus?: boolean;
   readonly missing: boolean;
   readonly paneOnline: boolean;
@@ -880,9 +896,6 @@ export function useSidePanePresenceAndFocus(params: {
     threadId,
     visible,
     isReadOnly,
-    hasActiveDock = false,
-    isAndroidContainer = false,
-    isDesktopClient = false,
     skipInitialFocus = false,
     missing,
     paneOnline,
@@ -895,24 +908,13 @@ export function useSidePanePresenceAndFocus(params: {
   } = params;
   const initialFocusDoneRef = useRef(false);
 
-  // 按 6072e9be6 恢复（LP-0029 C2-1454）：首次显式打开可写侧边标签时按跨端与审批门禁决定是否聚焦；
+  // 按 6072e9be6 恢复（LP-0029 C2-1454）：首次显式打开可写侧边标签时触发输入区聚焦；
   // SideSessionView 传入 skipInitialFocus 改由 useSidePaneInitialFocus 在审批/问答投影就绪后判定。
   useEffect(() => {
     if (skipInitialFocus || !visible || isReadOnly || initialFocusDoneRef.current) return;
     initialFocusDoneRef.current = true;
-    if (
-      !shouldAutoFocusSidePane({
-        visible,
-        isReadOnly,
-        hasActiveDock,
-        isAndroidContainer,
-        isDesktopClient,
-      })
-    ) {
-      return;
-    }
     editorHandleRef.current?.focus?.();
-  }, [editorHandleRef, hasActiveDock, isAndroidContainer, isDesktopClient, isReadOnly, skipInitialFocus, visible]);
+  }, [editorHandleRef, isReadOnly, skipInitialFocus, visible]);
 
   // 按 6072e9be6 恢复（LP-0028 / LP-0684）：多面板侧边在线租约管理，按 ownerId 独立 30s 续租并在隐藏/离页/断线/卸载时释放。
   useEffect(() => {
