@@ -1526,18 +1526,20 @@ function showLocalFileMenu(link: HTMLAnchorElement, position: { x: number; y: nu
     return;
   }
   // 按 6072e9be6 恢复（LP-0297）：透传触发器节点 link，确保兜底阶段识别 data-file-mention-dir="true" 目录标记。
-  const menuOptions: readonly LocalFileMenuOption[] = getMenuOptions
-    ? getMenuOptions(path, line, link)
-    : [
-        { value: "openFile", label: "文件", icon: "folder", disabled: typeof openFile !== "function", action: () => openFile?.(path, line) },
-        {
-          value: "openBrowser",
-          label: "浏览器",
-          icon: "globe",
-          disabled: typeof openBrowser !== "function",
-          action: () => openBrowser?.(path, line),
-        },
-      ];
+  // P0-4 安全边界：远程网页/PWA 未传入 openBrowser 回调时，兜底菜单同步省略「浏览器」项，不展示无效或 403 宿主机入口。
+  const fallbackOptions: LocalFileMenuOption[] = [
+    { value: "openFile", label: "文件", icon: "folder", disabled: typeof openFile !== "function", action: () => openFile?.(path, line) },
+  ];
+  if (typeof openBrowser === "function") {
+    fallbackOptions.push({
+      value: "openBrowser",
+      label: "浏览器",
+      icon: "globe",
+      disabled: false,
+      action: () => openBrowser(path, line),
+    });
+  }
+  const menuOptions: readonly LocalFileMenuOption[] = getMenuOptions ? getMenuOptions(path, line, link) : fallbackOptions;
   localFileMenuTrigger = link;
   activeLocalFileMenuCloser = openPopupMenu?.(link, menuOptions, position) || null;
 }

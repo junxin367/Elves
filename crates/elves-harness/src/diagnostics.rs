@@ -847,6 +847,7 @@ impl HarnessController {
             .context("Elves 本机桌面身份尚未初始化，请先打开一次 Elves 窗口后再执行本机快照")?;
         Ok(HarnessAuthorization {
             controller: self.clone(),
+            desktop_channel: device.key_id == desktop::DEVICE_KEY_ID,
             device,
             write_action: None,
             request_id: None,

@@ -214,6 +214,60 @@ test("describeWorkspaceTarget: 文件/目录/变更在不同环境（桌面/WSL/
   assert.equal(androidHugeImg.canOpen, true);
   assert.equal(androidHugeImg.canOpenBrowser, false);
 
+  // 1f. 远程网页 / PWA 边界（P0-4）：可内嵌打开预览与引用，但隐藏宿主机系统默认浏览器打开、独立窗口及本机外部应用
+  for (const remotePath of ["docs/index.html", "assets/logo.png", "docs/spec.pdf"]) {
+    const remoteDesc = describeWorkspaceTarget(
+      {
+        kind: "file",
+        path: remotePath,
+        fullPath: `/home/dev/repo/${remotePath}`,
+        relativePath: remotePath,
+        size: 2048,
+      },
+      {
+        android: false,
+        isDesktop: false,
+        isRemote: true,
+        readOnly: false,
+        canQuote: true,
+      },
+    );
+    assert.equal(remoteDesc.canOpen, true, `${remotePath} 远程端应允许内嵌预览`);
+    assert.equal(remoteDesc.canOpenBrowser, false, `${remotePath} 远程网页端应禁止宿主机浏览器打开`);
+    assert.equal(remoteDesc.canOpenIndependentWindow, false);
+    assert.equal(remoteDesc.canOpenInExternal, false);
+    assert.equal(remoteDesc.canRevealInExplorer, false);
+    assert.match(remoteDesc.disabledReasons.openBrowser, /本机桌面端|Android/);
+    const remoteMenu = buildWorkspaceTargetMenuDescriptors(
+      {
+        kind: "file",
+        path: remotePath,
+        fullPath: `/home/dev/repo/${remotePath}`,
+        relativePath: remotePath,
+        size: 2048,
+      },
+      {
+        android: false,
+        isDesktop: false,
+        isRemote: true,
+        readOnly: false,
+        canQuote: true,
+      },
+      {
+        onOpenFile: () => {},
+        onOpenBrowser: () => {},
+        onQuote: () => {},
+        onCopyPath: () => {},
+        onCopyRelativePath: () => {},
+      },
+    );
+    assert.equal(
+      remoteMenu.some(item => item.value === "openBrowser"),
+      false,
+      `${remotePath} 远程网页右键菜单必须隐藏「浏览器打开」`,
+    );
+  }
+
   const icoFallback = inferWorkspaceTargetFallbackCapabilities({ path: "assets/favicon.ico", size: 4096 });
   assert.equal(icoFallback.canPreview, true);
   assert.equal(icoFallback.canOpenBrowserDesktop, true);

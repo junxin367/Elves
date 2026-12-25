@@ -4,9 +4,12 @@ use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 
 use elves_core::paths::safe_relative_path;
-use elves_core::strip_verbatim_prefix;
 
-use super::{ApiError, is_allowed_local_or_same_wsl, path_has_git_component};
+use super::path_security::{
+    current_policy_allows_canonical, current_policy_denies_lexical_path,
+    current_policy_denies_lexical_target,
+};
+use super::{ApiError, path_has_git_component};
 
 /// 工作区路径解析结果：同时保留逻辑路径与物理规范路径，避免下游混淆或反向泄露 canonical 路径。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,13 +25,16 @@ impl ResolvedWorkspacePath {
         if !safe_relative_path(relative) {
             return Err(ApiError::new(400, "文件路径无效"));
         }
-        // 用户要求放开符号链接与 Windows 重解析点预览限制：允许链接指向本机或同 WSL 内的真实目标，
-        // 仍严格拒绝路径穿越（..）、网络路径与 .git 内部路径。
+        if current_policy_denies_lexical_target(root, relative) {
+            return Err(ApiError::new(403, "不允许访问受保护的凭据或配置路径"));
+        }
+        // 用户要求放开符号链接与 Windows 重解析点预览限制，同时通过统一路径信任域策略收口远程边界与全局机密禁区：
+        // 本机端放行本机或同 WSL 常规目标（禁读 oauth_creds.json）；远程端强制目标位于受信任物理根内且不命中凭据禁区。
         let logical_path = root.join(relative);
         let physical_path = match std::fs::canonicalize(&logical_path) {
             Ok(canonical) => {
                 if !canonical_target_allowed(root, &canonical) {
-                    return Err(ApiError::new(403, "不预览网络路径或 Git 内部文件"));
+                    return Err(ApiError::new(403, "不允许访问受保护或超出授权范围的路径"));
                 }
                 Some(canonical)
             }
@@ -76,32 +82,11 @@ pub(super) enum EntryTarget {
     Unsupported,
 }
 
-// 用户要求放开符号链接与 Windows 重解析点预览限制，允许目标指向本机或同 WSL 内的真实文件/目录；
-// 仍始终拦截 .git 内部路径以及 SMB/网络路径与跨 WSL 发行版路径。
+// 统一委派给请求级 `PathAccessPolicy`：
+// 始终拦截 .git 内部路径、SMB 网络共享、跨 WSL 发行版路径及 `oauth_creds.json`；
+// 远程端额外强制物理路径位于受信任物理根集合内，并一票否决 `<state_dir>` 与各 CLI 凭据禁区。
 pub(super) fn canonical_target_allowed(anchor: &Path, candidate: &Path) -> bool {
-    if path_has_git_component(candidate) {
-        return false;
-    }
-    let actual = PathBuf::from(
-        strip_verbatim_prefix(candidate, false)
-            .to_string_lossy()
-            .replace('\\', "/"),
-    );
-    let anchor_norm = PathBuf::from(
-        strip_verbatim_prefix(anchor, false)
-            .to_string_lossy()
-            .replace('\\', "/"),
-    );
-    let same_root = actual.starts_with(anchor_norm)
-        || std::fs::canonicalize(anchor).is_ok_and(|canonical_anchor| {
-            let norm = PathBuf::from(
-                strip_verbatim_prefix(&canonical_anchor, false)
-                    .to_string_lossy()
-                    .replace('\\', "/"),
-            );
-            actual.starts_with(norm)
-        });
-    same_root || is_allowed_local_or_same_wsl(anchor, candidate)
+    current_policy_allows_canonical(anchor, candidate)
 }
 
 pub(super) fn safe_local_path(root: &Path, relative: &str) -> Result<PathBuf, ApiError> {
@@ -155,10 +140,18 @@ pub(super) fn classify_entry(
             },
         );
     }
+    if current_policy_denies_lexical_path(entry_path) {
+        return Ok(EntryTarget::Unsupported);
+    }
     if metadata.is_dir() {
         let canonical = resolve_regular_dir_canonical
             .then(|| std::fs::canonicalize(entry_path).ok())
             .flatten();
+        if let Some(ref canon) = canonical
+            && !canonical_target_allowed(root, canon)
+        {
+            return Ok(EntryTarget::Unsupported);
+        }
         Ok(EntryTarget::Directory {
             canonical,
             is_symlink: false,
@@ -292,7 +285,7 @@ pub(super) fn probe_strict_workspace_kind(
     canonical_root: &Path,
     relative: &str,
 ) -> Option<StrictWorkspacePathKind> {
-    if !safe_relative_path(relative) {
+    if !safe_relative_path(relative) || current_policy_denies_lexical_target(root, relative) {
         return None;
     }
     let logical_path = root.join(relative);
@@ -301,7 +294,7 @@ pub(super) fn probe_strict_workspace_kind(
         return None;
     }
     let rel = canonical_target.strip_prefix(canonical_root).ok()?;
-    if path_has_git_component(rel) {
+    if path_has_git_component(rel) || !canonical_target_allowed(root, &canonical_target) {
         return None;
     }
     let metadata = std::fs::metadata(&canonical_target).ok()?;

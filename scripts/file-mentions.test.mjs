@@ -2961,6 +2961,27 @@ test("LP-0754：Markdown 正文前置图标、异步能力探测关闭与文件�
     popupRecords[0].opts[1].action();
     assert.deepEqual(openedFallback.at(-1), ["doc-browser", "README.md", null]);
 
+    // 6b) P0-4 远程端未传 openBrowser 回调时，兜底右键菜单须省略「浏览器」项，仅保留「文件」
+    const remoteDocLink = createMockLocalFileLink("README.md", { messageFile: false });
+    const remotePopupRecords = [];
+    bindLocalFileReferences(
+      { querySelectorAll: () => [remoteDocLink] },
+      {
+        allowFilename: true,
+        openFile: (p, l) => openedFallback.push(["remote-doc-file", p, l]),
+        openPopupMenu: (_el, opts, pos) => {
+          remotePopupRecords.push({ opts, pos });
+          return () => {};
+        },
+      },
+    );
+    remoteDocLink.fire("contextmenu");
+    assert.equal(remotePopupRecords.length, 1);
+    assert.deepEqual(
+      remotePopupRecords[0].opts.map(item => ({ value: item.value, label: item.label, disabled: item.disabled })),
+      [{ value: "openFile", label: "文件", disabled: false }],
+    );
+
     // 7) 异步探测展开后的菜单在左键点击（closeLocalFileMenu）时须同步关闭，且动态裁剪无悬空分隔线（旧用例 18:1794）
     const asyncLink = createMockLocalFileLink("docs/guide.html", { messageFile: true });
     let activeTrigger = null;
@@ -3147,6 +3168,24 @@ test("LP-0754：Markdown 正文前置图标、异步能力探测关闭与文件�
       computeVirtualSourceRowTranslateY: ({ rowStart }) => rowStart,
       isVirtualSourceHeightCapped: () => false,
       mapDomScrollTopToVirtual: top => top,
+      useTabSearchStore: { getState: () => ({ stepMatch: () => {} }) },
+      TabSearchD1Layer: tag("TabSearchD1Layer"),
+      MatchTickRail: tag("MatchTickRail"),
+      useFileDetailTabSearch: () => ({
+        isSearching: false,
+        canSearch: false,
+        entry: { open: false, query: "", revealSeq: 0 },
+        total: 0,
+        error: null,
+        placeholder: "",
+        scopeAction: null,
+        ticks: [],
+        clampedActiveIndex: 0,
+        spreadsheetSearchResult: null,
+        lineSearchResult: null,
+        onClose: () => {},
+      }),
+      renderSourceLineWithSearchHits: ({ line }) => line,
     },
     ["FileDetailView"],
   );
@@ -3186,6 +3225,7 @@ test("LP-0754：Markdown 正文前置图标、异步能力探测关闭与文件�
   const externalOpened = [];
   const nodes1 = renderFileDetail({
     tab: mdTab,
+    isDesktopClient: true,
     onChangeViewMode() {},
     onToggleWrapLines() {},
     onOpenFileLink() {},
@@ -3199,6 +3239,7 @@ test("LP-0754：Markdown 正文前置图标、异步能力探测关闭与文件�
   assert.equal(externalOpened.length, 0, "越界路径不得调用 onOpenExternalHtml");
   const nodesAfterErr = renderFileDetail({
     tab: mdTab,
+    isDesktopClient: true,
     onChangeViewMode() {},
     onToggleWrapLines() {},
     onOpenFileLink() {},
@@ -3222,6 +3263,7 @@ test("LP-0754：Markdown 正文前置图标、异步能力探测关闭与文件�
   try {
     const nodes2 = renderFileDetail({
       tab: mdTab,
+      isDesktopClient: true,
       onChangeViewMode() {},
       onToggleWrapLines() {},
       onOpenFileLink() {},
@@ -3235,6 +3277,20 @@ test("LP-0754：Markdown 正文前置图标、异步能力探测关闭与文件�
   } finally {
     globalThis.window = prevWin2;
   }
+
+  // P0-4 远程网页场景（isDesktopClient: false, isAndroidContainer: false）：MarkdownView 不透传宿主机 onOpenBrowser
+  const nodesRemote = renderFileDetail({
+    tab: mdTab,
+    isDesktopClient: false,
+    isAndroidContainer: false,
+    onChangeViewMode() {},
+    onToggleWrapLines() {},
+    onOpenFileLink() {},
+    onScrollTopChange() {},
+  });
+  const mdNodeRemote = nodesRemote.find(n => n.type?.displayName === "MarkdownView");
+  assert.ok(mdNodeRemote, "远程态 FileDetailView 仍须正常渲染 MarkdownView");
+  assert.equal(mdNodeRemote.props.onOpenBrowser, undefined, "远程网页端 MarkdownView 不得透传宿主机 onOpenBrowser 回调");
 });
 
 // LP-0282（搬自 6072e9be6 scripts/workspace-tabs.test.mjs:2805-3103）：

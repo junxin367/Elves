@@ -323,9 +323,15 @@ pub struct HarnessAuthorization {
     device: Device,
     write_action: Option<String>,
     request_id: Option<String>,
+    /// 该请求是否经由 Elves 本机桌面通道授权（统一 `PathAccessPolicy` 桌面/远程真源）。
+    desktop_channel: bool,
 }
 
 impl HarnessAuthorization {
+    pub(crate) fn is_desktop_channel(&self) -> bool {
+        self.desktop_channel && self.device.key_id == desktop::DEVICE_KEY_ID
+    }
+
     pub async fn check(&self) -> anyhow::Result<()> {
         self.prepare_dispatch().await?.commit(|| Ok(()))
     }
@@ -906,8 +912,26 @@ impl HarnessController {
         device: Device,
         write_action: Option<&str>,
     ) -> HarnessAuthorization {
+        let desktop_channel =
+            device.key_id == desktop::DEVICE_KEY_ID && self.auth.is_desktop_running();
         HarnessAuthorization {
             controller: self.clone(),
+            device,
+            write_action: write_action.map(str::to_owned),
+            request_id: None,
+            desktop_channel,
+        }
+    }
+
+    fn authorization_with_channel(
+        self: &Arc<Self>,
+        device: Device,
+        write_action: Option<&str>,
+        desktop_channel: bool,
+    ) -> HarnessAuthorization {
+        HarnessAuthorization {
+            controller: self.clone(),
+            desktop_channel: desktop_channel && device.key_id == desktop::DEVICE_KEY_ID,
             device,
             write_action: write_action.map(str::to_owned),
             request_id: None,
@@ -1657,6 +1681,17 @@ struct WebState {
     desktop: bool,
     controller: Arc<HarnessController>,
     settings: RemoteAccessSettings,
+}
+
+impl WebState {
+    pub(crate) fn authorization(
+        &self,
+        device: Device,
+        write_action: Option<&str>,
+    ) -> HarnessAuthorization {
+        self.controller
+            .authorization_with_channel(device, write_action, self.desktop)
+    }
 }
 
 #[derive(Clone, Copy, Default)]

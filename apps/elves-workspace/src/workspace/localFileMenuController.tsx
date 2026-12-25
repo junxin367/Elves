@@ -1351,6 +1351,8 @@ export function createLocalFileReferenceActions(config: {
     | null;
   readonly isAndroid?: () => boolean;
   readonly isReadOnly?: () => boolean;
+  readonly isDesktop?: () => boolean;
+  readonly isRemote?: () => boolean;
   readonly isIndependentWindowAvailable?: () => boolean;
   readonly canQuoteFile?: (() => boolean) | null;
   readonly onQuoteFile?: ((relPath: string, info: { readonly isDirectory: boolean }, sourceProjectId: string) => void) | null;
@@ -1375,6 +1377,8 @@ export function createLocalFileReferenceActions(config: {
     createOpening = null,
     isAndroid = () => false,
     isReadOnly = () => false,
+    isDesktop,
+    isRemote,
     isIndependentWindowAvailable = () => false,
     canQuoteFile = null,
     onQuoteFile = null,
@@ -1569,6 +1573,8 @@ export function createLocalFileReferenceActions(config: {
         capabilities,
         android: isAndroid(),
         readOnly: isReadOnly(),
+        ...(typeof isDesktop === "function" ? { isDesktop: isDesktop() } : {}),
+        ...(typeof isRemote === "function" ? { isRemote: isRemote() } : {}),
         canOpenFile: !isDirectoryTarget && typeof openFile === "function",
         onOpenFile: () => {
           if (isOwned()) preview(path, line, owner);
@@ -2371,7 +2377,8 @@ export function useLocalFileContextMenu(params: UseLocalFileContextMenuParams) {
               if (isOwned()) onOpenIndependentWindow(path, line);
             }
           : null,
-        canOpenBrowser: !isDirectory && isOwned() && (isAndroidContainer ? !creating && Boolean(effectiveThreadId) : !readOnly),
+        // P0-4 安全边界：系统默认浏览器仅允许本机桌面端触发（Android 走内置浏览器），远程网页/PWA 统一收口为 false。
+        canOpenBrowser: !isDirectory && isOwned() && (isAndroidContainer ? !creating && Boolean(effectiveThreadId) : allowDesktopHost && !readOnly),
         onOpenBrowser: () => {
           if (isOwned()) openBrowser(path, cap);
         },

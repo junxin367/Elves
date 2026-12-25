@@ -6569,7 +6569,7 @@ describe("LPK-root-pane-02: 逻辑对齐行为测试", () => {
       assert.match(rootSrc, /onReturnToConversation:/, "WorkspaceRootApp 须向 WorkspaceReader 透传 onReturnToConversation");
       assert.match(
         rootSrc,
-        /onOpenExternalHtml:\s*\(path,\s*previewUrl(?:,\s*source)?\)\s*=>[\s\S]{0,1200}localFileMenu\.openBrowser\(path\)/,
+        /onOpenExternalHtml:\s*\(path,\s*previewUrl(?:,\s*source)?\)\s*=>[\s\S]{0,1800}localFileMenu\.openBrowser\(path\)/,
         "WorkspaceRootApp.onOpenExternalHtml 在 previewUrl 为空时必须回落 localFileMenu.openBrowser(path)",
       );
     } finally {

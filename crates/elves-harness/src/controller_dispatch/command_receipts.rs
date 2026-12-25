@@ -64,8 +64,17 @@ impl HarnessController {
         action: String,
         payload: Value,
     ) -> Result<Value, ApiError> {
-        self.execute_with_timing(device, request_id, action, payload, Instant::now(), false)
-            .await
+        let desktop_channel =
+            device.key_id == crate::desktop::DEVICE_KEY_ID && self.auth.is_desktop_running();
+        self.execute_with_timing(
+            device,
+            request_id,
+            action,
+            payload,
+            Instant::now(),
+            desktop_channel,
+        )
+        .await
     }
 
     pub(crate) async fn execute_with_timing(
@@ -93,7 +102,7 @@ impl HarnessController {
         });
         let auth_check_started = Instant::now();
         let authorization = self
-            .authorize_client_request(device.clone(), &action, &request_id)
+            .authorize_client_request(device.clone(), &action, &request_id, desktop_channel)
             .await?;
         // `warmSession` 为无业务状态变更的旁路预热动作（失败静默、无需跨重启回放）：
         // 跳过持久回执写盘，避免每 90 秒刷盘污染回执存储或挤占发送/删除回执槽位；仍执行进出双重授权校验。
@@ -193,8 +202,10 @@ impl HarnessController {
         device: Device,
         action: &str,
         request_id: &str,
+        desktop_channel: bool,
     ) -> Result<HarnessAuthorization, ApiError> {
-        let mut authorization = self.authorization(device, Some(action));
+        let mut authorization =
+            self.authorization_with_channel(device, Some(action), desktop_channel);
         authorization.request_id = Some(request_id.to_owned());
         authorization.check().await.map_err(authorization_error)?;
         if !is_valid_client_request_id(request_id) {
@@ -212,8 +223,15 @@ impl HarnessController {
         request_id: String,
         target_request_id: String,
     ) -> Result<Value, ApiError> {
+        let desktop_channel =
+            device.key_id == crate::desktop::DEVICE_KEY_ID && self.auth.is_desktop_running();
         let _authorization = self
-            .authorize_client_request(device.clone(), "abandonReceipt", &request_id)
+            .authorize_client_request(
+                device.clone(),
+                "abandonReceipt",
+                &request_id,
+                desktop_channel,
+            )
             .await?;
         if !is_valid_client_request_id(&target_request_id) || target_request_id == request_id {
             return Err(ApiError::new(400, "待作废的目标回执 ID 无效"));

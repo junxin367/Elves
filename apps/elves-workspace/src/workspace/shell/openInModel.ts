@@ -490,7 +490,7 @@ export interface LocalFileContextActionDescriptor {
   id: LocalFileActionId;
   label: string;
   section: "open" | "quote" | "copy";
-  /** 仅 Android 使用内置浏览器，其他端通过已授权服务调用系统默认浏览器打开原文件。 */
+  /** 仅 Android 使用内置浏览器，本机桌面端通过已授权服务调用系统默认浏览器打开原文件，远程网页/PWA 隐藏此项。 */
   browserTarget?: "android-in-app" | "system-default";
   /** 用户拍板（2026-12-08）：正文文件链接右键「引用此文件/目录到输入框」改为直接向编辑框光标处插入行内 `@path` 芯片。 */
   quoteInsertionMode?: "inline-mention";
@@ -513,10 +513,10 @@ export function canShowOpenInSeparateWindow(input: {
 }
 
 /**
- * 解析浏览器打开策略：仅 Android 使用内置浏览器，其他端调用系统默认浏览器。
+ * 解析浏览器打开策略：仅 Android 使用内置浏览器，本机桌面端调用系统默认浏览器，远程网页/PWA 隐藏此项。
  */
 export function resolveBrowserOpenStrategy(isAndroid: boolean): "android-in-app" | "system-default" {
-  // 用户要求仅 Android 使用内置浏览器，其他端通过已授权服务调用系统默认浏览器打开原文件；
+  // 用户要求仅 Android 使用内置浏览器，本机桌面端通过已授权服务调用系统默认浏览器打开原文件，远程网页/PWA 不暴露宿主机浏览器入口；
   // 不能因窗口变窄或来自侧边会话而改用网页预览、新窗口或文件的默认编辑器。
   return isAndroid ? "android-in-app" : "system-default";
 }

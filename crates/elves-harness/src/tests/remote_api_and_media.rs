@@ -821,7 +821,9 @@ async fn image_http_cache_revalidates_content_and_authorization() {
         120_000,
     )
     .await;
-    let source_path = directory.path().join("image.png");
+    let staged_dir = directory.path().join("desktop-input-files");
+    std::fs::create_dir_all(&staged_dir).unwrap();
+    let source_path = staged_dir.join("image.png");
     let write_source = |seed: u32| {
         image::RgbaImage::from_fn(1200, 800, |x, y| {
             image::Rgba([

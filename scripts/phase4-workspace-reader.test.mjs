@@ -5988,6 +5988,24 @@ test("[LP-0609] 文件预览 Markdown 链接浏览器打开解析 new: 新建项
     computeVirtualSourceRowTranslateY: ({ rowStart }) => rowStart,
     isVirtualSourceHeightCapped: () => false,
     mapDomScrollTopToVirtual: top => top,
+    useTabSearchStore: { getState: () => ({ stepMatch: () => {} }) },
+    TabSearchD1Layer: stub("TabSearchD1Layer"),
+    MatchTickRail: stub("MatchTickRail"),
+    useFileDetailTabSearch: () => ({
+      isSearching: false,
+      canSearch: false,
+      entry: { open: false, query: "", revealSeq: 0 },
+      total: 0,
+      error: null,
+      placeholder: "",
+      scopeAction: null,
+      ticks: [],
+      clampedActiveIndex: 0,
+      spreadsheetSearchResult: null,
+      lineSearchResult: null,
+      onClose: () => {},
+    }),
+    renderSourceLineWithSearchHits: ({ line }) => line,
   });
   const baseTab = {
     id: "tab-md-lp0609",
@@ -6011,6 +6029,7 @@ test("[LP-0609] 文件预览 Markdown 链接浏览器打开解析 new: 新建项
     // 1) 新建项目作用域 new:<projectId> 须在 elves-open-local-file 事件中准确携带 projectId
     const newProjTree = h.render("FileDetailView", {
       tab: baseTab,
+      isDesktopClient: true,
       onChangeViewMode() {},
       onToggleWrapLines() {},
       onOpenFileLink() {},
@@ -6027,6 +6046,7 @@ test("[LP-0609] 文件预览 Markdown 链接浏览器打开解析 new: 新建项
     const externalCalls = [];
     const sideTree = h.render("FileDetailView", {
       tab: { ...baseTab, scopeKey: "thread:main-1", sourceThreadId: "side-9" },
+      isDesktopClient: true,
       onChangeViewMode() {},
       onToggleWrapLines() {},
       onOpenFileLink() {},
@@ -6041,6 +6061,7 @@ test("[LP-0609] 文件预览 Markdown 链接浏览器打开解析 new: 新建项
     dispatched.length = 0;
     const crossProjTree = h.render("FileDetailView", {
       tab: { ...baseTab, scopeKey: "thread:main-1", sourceProjectId: "proj-ext-7" },
+      isDesktopClient: true,
       onChangeViewMode() {},
       onToggleWrapLines() {},
       onOpenFileLink() {},
@@ -7142,7 +7163,11 @@ test("[LP-0186/0304/0767/0821/0187/0676/0268/0404/0763/0764/0364/0753/0194] Wave
 
   // 1) LP-0186 / LP-0304 / LP-0767: WorkspaceReader 与 WorkspaceRootApp 透传 onOpenBrowser / onRevealInFolder / resolveAbsolutePath
   assert.match(readerSrc, /onOpenBrowser=\{onOpenBrowser\}/, "WorkspaceReader 须向 ReaderFileContextMenu 透传 onOpenBrowser");
-  assert.match(rootSrc, /onOpenBrowser:\s*target\s*=>/, "WorkspaceRootApp 须向 WorkspaceReader 透传 onOpenBrowser");
+  assert.match(
+    rootSrc,
+    /onOpenBrowser:\s*isDesktopClient\s*\|\|\s*isAndroidContainer\s*\?\s*target\s*=>/,
+    "WorkspaceRootApp 须仅在桌面端或 Android 容器下向 WorkspaceReader 透传 onOpenBrowser",
+  );
   assert.match(rootSrc, /onRevealInFolder:\s*target\s*=>/, "WorkspaceRootApp 须向 WorkspaceReader 透传 onRevealInFolder");
   assert.match(rootSrc, /resolveAbsolutePath:\s*target\s*=>/, "WorkspaceRootApp 须向 WorkspaceReader 透传 resolveAbsolutePath");
 

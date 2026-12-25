@@ -440,7 +440,7 @@ where
     Fut: std::future::Future<Output = Result<GitOutput, ApiError>>,
 {
     let changes_reg = state.controller.workspace.changes();
-    if let Some(hot) = changes_reg.hot_change_statuses(root).await {
+    if let Some(hot) = changes_reg.hot_change_statuses(root, state.desktop).await {
         return MentionChangeSet {
             exact: Arc::new(hot),
             untracked_dirs: Arc::new(Vec::new()),
@@ -740,7 +740,7 @@ where
     F: FnOnce(&Path, &HarnessAuthorization) -> Fut,
     Fut: std::future::Future<Output = Result<GitOutput, ApiError>>,
 {
-    let authorization = state.controller.authorization(device, None);
+    let authorization = state.authorization(device, None);
     authorization
         .check()
         .await
@@ -777,8 +777,9 @@ where
     crate::workspace_identity(&identity)?;
 
     let request_deadline = Instant::now() + budgets.request_timeout;
-    let (root, snapshot, changes) = tokio::time::timeout(budgets.request_timeout, async {
-        let cwd = crate::workspace_context(state, &identity, &authorization).await?;
+    let (root, context, snapshot, changes) = tokio::time::timeout(budgets.request_timeout, async {
+        let (cwd, context) =
+            crate::workspace_file_context(state, &identity, &authorization).await?;
         let root = match resolve_workspace_root(cwd, &authorization).await {
             Ok(root) => root,
             Err(error) if error.status_code() == 504 => {
@@ -840,38 +841,60 @@ where
         };
 
         let (snapshot_res, changes) = tokio::join!(index_fut, changes_fut);
-        Ok::<_, ApiError>((root, snapshot_res?, changes))
+        Ok::<_, ApiError>((root, context, snapshot_res?, changes))
     })
     .await
     .map_err(|_| ApiError::new(503, "工作区文件检索超时，请稍后重试"))??;
 
-    let outcome = super::index_service::rank_entries(
-        &snapshot.entries,
-        super::index_service::RankSearchParams {
-            consumer: super::index_service::SearchConsumer::MentionPopup,
-            query: &query,
-            limit,
-            include_ignored: false,
-            is_changed: |path| changes.status_for(path).is_some(),
-            cancelled: None,
-        },
-    );
-    let items: Vec<MentionSearchItem> = outcome
-        .indices
-        .into_iter()
-        .map(|idx| {
-            let entry = &snapshot.entries[idx];
-            let status = changes.status_for(entry.path()).map(str::to_owned);
-            MentionSearchItem {
-                path: entry.path().to_owned(),
-                name: entry.name().to_owned(),
-                kind: if entry.is_dir() { "directory" } else { "file" },
-                changed: status.is_some(),
-                change_status: status,
+    let policy =
+        PathAccessPolicy::for_workspace_request(state, Some(&context), Some(&root), &authorization)
+            .await;
+    let root_for_rank = root.clone();
+    let query_for_rank = query.clone();
+    let rank_cancelled = Arc::new(AtomicBool::new(false));
+    let _rank_cancel_guard = CancelGuard(rank_cancelled.clone());
+    let (items, truncated) = policy
+        .run_blocking(move || {
+            let active_policy = path_security::current_thread_policy();
+            let mut entry_filter = WorkspaceIndexEntryFilter::new(&root_for_rank, &active_policy);
+            let outcome = super::index_service::rank_entries(
+                &snapshot.entries,
+                super::index_service::RankSearchParams {
+                    consumer: super::index_service::SearchConsumer::MentionPopup,
+                    query: &query_for_rank,
+                    limit,
+                    include_ignored: false,
+                    is_changed: |path| changes.status_for(path).is_some(),
+                    is_allowed: |entry| entry_filter.is_allowed(entry),
+                    cancelled: Some(&rank_cancelled),
+                },
+            );
+            if outcome.cancelled {
+                return Err(ApiError::new(503, "工作区文件检索已取消，请稍后重试"));
             }
+            let items: Vec<MentionSearchItem> = outcome
+                .indices
+                .into_iter()
+                .map(|idx| {
+                    let entry = &snapshot.entries[idx];
+                    let status = changes.status_for(entry.path()).map(str::to_owned);
+                    MentionSearchItem {
+                        path: entry.path().to_owned(),
+                        name: entry.name().to_owned(),
+                        kind: if entry.is_dir() { "directory" } else { "file" },
+                        changed: status.is_some(),
+                        change_status: status,
+                    }
+                })
+                .collect();
+            let result_truncated = outcome.total_matches > limit;
+            Ok::<_, ApiError>((
+                items,
+                snapshot.truncated_for(outcome.auto_included_ignored) || result_truncated,
+            ))
         })
-        .collect();
-    let result_truncated = outcome.total_matches > limit;
+        .await
+        .map_err(|_| ApiError::new(503, "工作区文件检索失败，请稍后重试"))??;
     authorization
         .check()
         .await
@@ -882,7 +905,7 @@ where
             .to_string_lossy()
             .replace('\\', "/"),
         "query": query,
-        "truncated": snapshot.truncated_for(outcome.auto_included_ignored) || result_truncated,
+        "truncated": truncated,
         "items": items,
     }))
 }

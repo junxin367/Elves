@@ -769,7 +769,7 @@ function useInstancesController(props: InstancesSectionProps) {
   };
 }
 
-function InstanceGeneralBody({
+export function InstanceGeneralBody({
   ctrl,
   runtimeBridge,
   effectiveHidden,
@@ -780,7 +780,8 @@ function InstanceGeneralBody({
   effectiveHidden: readonly string[];
   showManualReloadSpinner: boolean;
 }) {
-  const { s, io, core, currentInstance, globalReadOnly, canWrite, identityWritable, canReadPrompt, runtime, visibilityQueue, mutations } = ctrl;
+  const { s, io, core, currentInstance, canOpenDesktopApi, globalReadOnly, canWrite, identityWritable, canReadPrompt, runtime, visibilityQueue, mutations } =
+    ctrl;
   const { record } = s;
   return (
     <RevalidatingContainer revalidating={showManualReloadSpinner}>
@@ -796,6 +797,7 @@ function InstanceGeneralBody({
                 readOnly={Boolean(record.readOnly || globalReadOnly)}
                 readOnlyReason={record.readOnlyReason}
                 canWrite={canWrite}
+                canManageRuntime={canOpenDesktopApi}
                 runtimeOp={runtime.currentOp}
                 onCheckUpdate={() => void runtime.runAction("checkUpdate")}
                 onUpgrade={() => void runtime.runAction("upgrade")}

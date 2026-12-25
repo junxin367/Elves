@@ -43,11 +43,12 @@ export const WORKSPACE_READ_ENDPOINTS = Object.freeze([
   }),
   Object.freeze({ path: "/api/workspace/paths-exist", wsAction: "workspace/paths-exist", timeoutMs: 20000, secondaryAllowed: true }),
   Object.freeze({ path: "/api/workspace/mention-search", wsAction: "workspace/mention-search", timeoutMs: 12000, secondaryAllowed: true }),
+  // 本机桌面专属接口：保留在只读端点表中供桌面端 Read-Over-WS 与 45s 超时复用，但不允许走远程次通道（P0-4）。
   Object.freeze({
     path: "/api/workspace/open-in-targets",
     wsAction: "workspace/open-in-targets",
     timeoutMs: 45000,
-    secondaryAllowed: true,
+    secondaryAllowed: false,
   }),
 ]);
 export const WORKSPACE_READ_ENDPOINT_BY_PATH = new Map(WORKSPACE_READ_ENDPOINTS.map(entry => [entry.path, entry]));

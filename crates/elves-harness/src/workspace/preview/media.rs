@@ -655,9 +655,9 @@ pub(crate) async fn content(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let device = crate::authorized(&state, &headers).await?;
-    let auth = state.controller.authorization(device, None);
+    let auth = state.authorization(device, None);
     let lease = lookup(&state, &auth, &id)?;
-    let (root, path) =
+    let (root, path, policy) =
         tokio::time::timeout(REQUEST_TIMEOUT, resolve(&state, &lease.identity, &auth))
             .await
             .map_err(|_| ApiError::new(504, "文件身份核对超时"))??;
@@ -665,16 +665,17 @@ pub(crate) async fn content(
         return Err(changed());
     }
     let expected = lease.version.clone();
-    let (file, size) = tokio::task::spawn_blocking(move || {
-        let f = open_local(&root, &path)?.ok_or_else(|| ApiError::new(404, "原文件不存在"))?;
-        if version(&f)? != expected {
-            return Err(changed());
-        }
-        let size = f.metadata().map_err(io_error)?.len();
-        Ok::<_, ApiError>((f, size))
-    })
-    .await
-    .map_err(|_| ApiError::new(503, "无法打开媒体"))??;
+    let (file, size) = policy
+        .run_blocking(move || {
+            let f = open_local(&root, &path)?.ok_or_else(|| ApiError::new(404, "原文件不存在"))?;
+            if version(&f)? != expected {
+                return Err(changed());
+            }
+            let size = f.metadata().map_err(io_error)?.len();
+            Ok::<_, ApiError>((f, size))
+        })
+        .await
+        .map_err(|_| ApiError::new(503, "无法打开媒体"))??;
     let etag = format!("\"{}\"", lease.version);
     let mut bounds = None;
     if method != Method::HEAD
@@ -794,12 +795,12 @@ pub(crate) async fn poster(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let device = crate::authorized(&state, &headers).await?;
-    let auth = state.controller.authorization(device, None);
+    let auth = state.authorization(device, None);
     let lease = lookup(&state, &auth, &id)?;
     if !lease.mime.starts_with("video/") {
         return Err(ApiError::new(404, "仅视频文件支持封面预览"));
     }
-    let (root, path) =
+    let (root, path, policy) =
         tokio::time::timeout(REQUEST_TIMEOUT, resolve(&state, &lease.identity, &auth))
             .await
             .map_err(|_| ApiError::new(504, "文件身份核对超时"))??;
@@ -809,25 +810,27 @@ pub(crate) async fn poster(
     let expected = lease.version.clone();
     let verify_root = root.clone();
     let verify_path = path.clone();
-    let canonical = tokio::task::spawn_blocking(move || {
-        let f = open_local(&root, &path)?.ok_or_else(|| ApiError::new(404, "原文件不存在"))?;
-        if version(&f)? != expected {
-            return Err(changed());
-        }
-        let target = safe_local_path(&root, &path)?;
-        let canonical_root = std::fs::canonicalize(&root).map_err(io_error)?;
-        let canonical = std::fs::canonicalize(&target).map_err(io_error)?;
-        // 允许指向本机或同 WSL 且非 .git 的真实目标；非固定本机磁盘（如 WSL/可移动盘）返回 None 降级 204 由前端解码首帧。
-        if !canonical_target_allowed(&canonical_root, &canonical) {
-            return Err(ApiError::new(403, "视频封面不在当前允许的本地目录内"));
-        }
-        if !crate::canonical_path_is_local(&canonical) {
-            return Ok(None);
-        }
-        Ok::<_, ApiError>(Some(canonical))
-    })
-    .await
-    .map_err(|_| ApiError::new(503, "无法读取视频封面"))??;
+    let verify_policy = policy.clone();
+    let canonical = policy
+        .run_blocking(move || {
+            let f = open_local(&root, &path)?.ok_or_else(|| ApiError::new(404, "原文件不存在"))?;
+            if version(&f)? != expected {
+                return Err(changed());
+            }
+            let target = safe_local_path(&root, &path)?;
+            let canonical_root = std::fs::canonicalize(&root).map_err(io_error)?;
+            let canonical = std::fs::canonicalize(&target).map_err(io_error)?;
+            // 允许指向当前策略授权范围内的真实目标；非固定本机磁盘（如 WSL/可移动盘）返回 None 降级 204 由前端解码首帧。
+            if !canonical_target_allowed(&canonical_root, &canonical) {
+                return Err(ApiError::new(403, "视频封面不在当前允许的本地目录内"));
+            }
+            if !crate::canonical_path_is_local(&canonical) {
+                return Ok(None);
+            }
+            Ok::<_, ApiError>(Some(canonical))
+        })
+        .await
+        .map_err(|_| ApiError::new(503, "无法读取视频封面"))??;
     let Some(canonical) = canonical else {
         auth.check().await.map_err(crate::authorization_error)?;
         return Ok(poster_no_content());
@@ -855,7 +858,7 @@ pub(crate) async fn poster(
     let expected_after = lease.version.clone();
     let image = match tokio::time::timeout(
         POSTER_EXTRACT_TIMEOUT,
-        tokio::task::spawn_blocking(move || {
+        verify_policy.run_blocking(move || {
             let _permit = permit;
             if let Some(Some(cached)) = controller.workspace.lookup_image_preview(&key) {
                 return Ok::<_, ApiError>(Some(cached));

@@ -36,6 +36,7 @@ pub(crate) async fn desktop_authorization(
 ) -> HarnessAuthorization {
     authorization.device.key_id = desktop::DEVICE_KEY_ID.into();
     authorization.device.expires_at_ms = u64::MAX;
+    authorization.desktop_channel = true;
     let controller = &authorization.controller;
     controller
         .auth

@@ -850,6 +850,11 @@ pub(super) async fn access_boundary_response(
     {
         // 用户要求（OPT-018）：标签页 HTML 预览隔离源仅限 Elves 本机客户端使用，不向远程网页/PWA 暴露。
         Some("HTML 预览仅可在 Elves 本机客户端使用")
+    } else if path == "/api/workspace/open-browser"
+        || path.starts_with("/api/workspace/open-browser/")
+    {
+        // 用户要求统一收口宿主机桌面进程启动边界（P0-4）：系统默认浏览器打开仅限 Elves 本机客户端使用。
+        Some("宿主机浏览器打开仅可在 Elves 本机客户端使用")
     } else {
         None
     };
@@ -2089,7 +2094,7 @@ pub(super) async fn execute_read_value(
     }
     let started = Instant::now();
     let guidance = HARNESS_READ_GUIDANCE;
-    let authorization = controller.authorization(device, None);
+    let authorization = controller.authorization_with_channel(device, None, desktop);
     let mut value = match action.as_str() {
         "scheduledMessage" => {
             controller
@@ -2571,7 +2576,6 @@ pub(super) async fn receipt(
         .recover_delete_receipt(&receipt, value)
         .await;
     state
-        .controller
         .authorization(device, None)
         .check()
         .await
@@ -2638,11 +2642,13 @@ pub(super) async fn image_response(
     } else {
         None
     };
+    let media_policy =
+        workspace::path_security::PathAccessPolicy::for_media_request(&state, &device).await;
     let controller = state.controller.clone();
     let image = tokio::task::spawn_blocking(move || {
         // 请求被取消后，阻塞解码仍可能运行；许可必须由实际工作持有到结束。
         let _permit = permit;
-        let source = read_registered_image(&image)?;
+        let source = read_registered_image_with_policy(&image, &media_policy)?;
         if !thumbnail {
             return Ok(source);
         }
@@ -2659,7 +2665,6 @@ pub(super) async fn image_response(
     .await
     .map_err(|_| ApiError::new(503, "无法读取本机图片"))??;
     state
-        .controller
         .authorization(device, None)
         .check()
         .await

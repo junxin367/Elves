@@ -9152,7 +9152,8 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           navRemoteEntries,
           onNavGutterEligibleChange: setNavGutterEligible,
           onJumpToRemoteTurn: handleJumpToRemoteTurn,
-          onOpenBrowser: path => localFileMenu.openBrowser(path),
+          // 用户要求统一宿主机桌面进程启动边界（P0-4）：仅 Elves 本机桌面端与 Android 客户端开放浏览器打开回调，远程网页/PWA 不暴露。
+          onOpenBrowser: isDesktopClient || isAndroidContainer ? path => localFileMenu.openBrowser(path) : undefined,
           getFileMenuOptions: localFileMenu.getFileMenuOptions,
           prefetchFileContextMenu: localFileMenu.prefetchFileContextMenu,
           // 按 6072e9be6 恢复（LP-0303）：向主会话正文透传 workspacePathsExist 批量探活、工作区级缓存作用域与待确认隐式文件引用原位升级回调。
@@ -9276,57 +9277,65 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
               }
             : undefined,
           onReturnToConversation: handleReturnFromMobileSubagent,
-          // 按 6072e9be6 恢复（LP-0191 / LP-0187）：previewUrl 为空时回落 localFileMenu.openBrowser(path) 满足「浏览器打开」要求。
-          onOpenExternalHtml: (path, previewUrl, source) => {
-            if (previewUrl && typeof window !== "undefined") {
-              window.open(previewUrl, "_blank", "noopener,noreferrer");
-              return;
-            }
-            if (!path) return;
-            if (source?.sourceThreadId || source?.sourceProjectId) {
-              const srcProjRoot = source.sourceProjectId ? (sidebarData.projects.find(p => p.id === source.sourceProjectId)?.path ?? "") : "";
-              const resolvedPath =
-                isAndroidContainer && srcProjRoot && !/^(?:\/|[a-z]:[\\/]|\\\\)/iu.test(path)
-                  ? `${srcProjRoot.replace(/[\\/]+$/, "")}/${path.replaceAll("\\", "/").replace(/^\/+/, "")}`
-                  : path;
-              void openLocalFileInBrowser({
-                path: resolvedPath,
-                isAndroidContainer,
-                threadId: source.sourceThreadId ?? null,
-                projectId: source.sourceProjectId ?? null,
-                creating,
-                selectedThreadId,
-                request: (endpoint, init) => transport.request(endpoint, init),
-                onNotice: showNotice,
-              });
-              return;
-            }
-            localFileMenu.openBrowser(path);
-          },
+          // 按 6072e9be6 恢复（LP-0191 / LP-0187）：previewUrl 为空时回落 localFileMenu.openBrowser(path) 满足「浏览器打开」要求；
+          // P0-4 边界收口：远程网页/PWA 禁止调用宿主机 /api/workspace/open-browser，仅本机桌面端与 Android 传递此回调。
+          ...(isDesktopClient || isAndroidContainer
+            ? {
+                onOpenExternalHtml: (path, previewUrl, source) => {
+                  if (previewUrl && typeof window !== "undefined") {
+                    window.open(previewUrl, "_blank", "noopener,noreferrer");
+                    return;
+                  }
+                  if (!path) return;
+                  if (source?.sourceThreadId || source?.sourceProjectId) {
+                    const srcProjRoot = source.sourceProjectId ? (sidebarData.projects.find(p => p.id === source.sourceProjectId)?.path ?? "") : "";
+                    const resolvedPath =
+                      isAndroidContainer && srcProjRoot && !/^(?:\/|[a-z]:[\\/]|\\\\)/iu.test(path)
+                        ? `${srcProjRoot.replace(/[\\/]+$/, "")}/${path.replaceAll("\\", "/").replace(/^\/+/, "")}`
+                        : path;
+                    void openLocalFileInBrowser({
+                      path: resolvedPath,
+                      isAndroidContainer,
+                      threadId: source.sourceThreadId ?? null,
+                      projectId: source.sourceProjectId ?? null,
+                      creating,
+                      selectedThreadId,
+                      request: (endpoint, init) => transport.request(endpoint, init),
+                      onNotice: showNotice,
+                    });
+                    return;
+                  }
+                  localFileMenu.openBrowser(path);
+                },
+              }
+            : {}),
           // 按 6072e9be6 恢复（LP-0186 / LP-0304 / LP-0767）：向文件树/变更列表右键菜单补传浏览器打开、资源管理器定位与工作区绝对路径解析。
-          onOpenBrowser: target => {
-            const rel = target.repository ? `${target.repository}/${target.path}` : target.path;
-            if (target.sourceThreadId || target.sourceProjectId) {
-              const srcProjRoot = target.sourceProjectId ? (sidebarData.projects.find(p => p.id === target.sourceProjectId)?.path ?? "") : "";
-              const browserPath =
-                target.absolutePath ||
-                (isAndroidContainer && srcProjRoot && !/^(?:\/|[a-z]:[\\/]|\\\\)/iu.test(rel)
-                  ? `${srcProjRoot.replace(/[\\/]+$/, "")}/${rel.replaceAll("\\", "/").replace(/^\/+/, "")}`
-                  : rel);
-              void openLocalFileInBrowser({
-                path: browserPath,
-                isAndroidContainer,
-                threadId: target.sourceThreadId ?? null,
-                projectId: target.sourceProjectId ?? null,
-                creating,
-                selectedThreadId,
-                request: (endpoint, init) => transport.request(endpoint, init),
-                onNotice: showNotice,
-              });
-              return;
-            }
-            localFileMenu.openBrowser(target.absolutePath || rel);
-          },
+          onOpenBrowser:
+            isDesktopClient || isAndroidContainer
+              ? target => {
+                  const rel = target.repository ? `${target.repository}/${target.path}` : target.path;
+                  if (target.sourceThreadId || target.sourceProjectId) {
+                    const srcProjRoot = target.sourceProjectId ? (sidebarData.projects.find(p => p.id === target.sourceProjectId)?.path ?? "") : "";
+                    const browserPath =
+                      target.absolutePath ||
+                      (isAndroidContainer && srcProjRoot && !/^(?:\/|[a-z]:[\\/]|\\\\)/iu.test(rel)
+                        ? `${srcProjRoot.replace(/[\\/]+$/, "")}/${rel.replaceAll("\\", "/").replace(/^\/+/, "")}`
+                        : rel);
+                    void openLocalFileInBrowser({
+                      path: browserPath,
+                      isAndroidContainer,
+                      threadId: target.sourceThreadId ?? null,
+                      projectId: target.sourceProjectId ?? null,
+                      creating,
+                      selectedThreadId,
+                      request: (endpoint, init) => transport.request(endpoint, init),
+                      onNotice: showNotice,
+                    });
+                    return;
+                  }
+                  localFileMenu.openBrowser(target.absolutePath || rel);
+                }
+              : undefined,
           onRevealInFolder: target => {
             const rel = target.repository ? `${target.repository}/${target.path}` : target.path;
             void reader.openInApplication(resolveReaderTargetIdentity(readerIdentity, target), "fileManager", { path: rel }).catch(err => {

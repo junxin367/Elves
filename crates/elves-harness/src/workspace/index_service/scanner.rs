@@ -28,7 +28,11 @@ const MAX_TRACKED_SHALLOW_STAMPS: usize = 64;
 const ENTRY_FLAG_IS_DIR: u8 = 1 << 0;
 const ENTRY_FLAG_IGNORED: u8 = 1 << 1;
 const ENTRY_FLAG_WITHIN_WORKSPACE: u8 = 1 << 2;
+/// 条目自身或其任一祖先路径穿过了符号链接/重解析点（Phase B 链接子树全量置位，
+/// 确保下游 `paths-exist` 自动绕开热快照并由 `workspace_index_entry_allowed` 强制复核物理规范路径）。
 const ENTRY_FLAG_IS_SYMLINK: u8 = 1 << 3;
+/// 仅当条目叶子节点自身是符号链接/重解析点时置位，供单次检索按父目录记忆化 `canonicalize` 时区分常规子文件与叶子链接。
+const ENTRY_FLAG_LEAF_SYMLINK: u8 = 1 << 4;
 
 /// 紧凑内存路径索引项（56 字节，仅 2 次精确容量堆分配，basename 通过字节偏移零拷贝切片）。
 #[derive(Clone, Debug)]
@@ -129,8 +133,21 @@ impl IndexedPathEntry {
     }
 
     #[inline]
+    pub(crate) fn with_leaf_symlink(mut self, is_leaf_symlink: bool) -> Self {
+        if is_leaf_symlink {
+            self.flags |= ENTRY_FLAG_LEAF_SYMLINK;
+        }
+        self
+    }
+
+    #[inline]
     pub(crate) fn is_symlink(&self) -> bool {
         (self.flags & ENTRY_FLAG_IS_SYMLINK) != 0
+    }
+
+    #[inline]
+    pub(crate) fn is_leaf_symlink(&self) -> bool {
+        (self.flags & ENTRY_FLAG_LEAF_SYMLINK) != 0
     }
 }
 

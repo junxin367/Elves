@@ -2196,6 +2196,26 @@ test("Open in 14+ 目标、WSL/本机严格隔离、外部占用不隐藏、固�
   );
   assert.equal(androidFile.actions.find(a => a.id === "open-browser")?.browserTarget, "android-in-app");
 
+  // 远程 PC / 手机网页 / PWA 端隐藏宿主机浏览器打开、独立窗口、Explorer 与打开方式（P0-4）
+  const remoteWebFile = resolveLocalFileContextActions({
+    isDesktopClient: false,
+    isWideDesktop: true,
+    isAndroid: false,
+    workspaceOpenIn: false,
+    isDirectory: false,
+    canOpenFile: true,
+    canOpenWindow: true,
+    canOpenBrowser: true,
+    canQuote: true,
+    hasAbsolutePath: true,
+    hasRelativePath: true,
+  });
+  assert.deepEqual(
+    remoteWebFile.actions.map(a => a.id),
+    ["open-file", "quote-file", "copy-path", "copy-relative-path"],
+  );
+  assert.equal(remoteWebFile.showSeparatorBeforeCopy, true);
+
   // 目录禁开文件/预览，无打开项时不渲染悬空分隔线，旧授权 scope 拒绝操作
   const dirOnlyCopy = resolveLocalFileContextActions({
     isDesktopClient: false,

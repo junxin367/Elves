@@ -813,7 +813,7 @@ export function FileDetailView({
                 documentVisible={visible}
                 onDocumentReady={restoreReadingPosition}
                 onOpenFileLink={(href, line) => handleOpenMarkdownLink("file", href, line)}
-                onOpenBrowser={href => handleOpenMarkdownLink("browser", href)}
+                onOpenBrowser={isDesktopClient || isAndroidContainer ? href => handleOpenMarkdownLink("browser", href) : undefined}
                 onPreviewMedia={target =>
                   setMarkdownLightbox({
                     open: true,

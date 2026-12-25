@@ -322,7 +322,9 @@ async fn channel_ticket_cors_websockets_and_revocation_share_one_device() {
         invalid_optimization.status(),
         reqwest::StatusCode::BAD_REQUEST
     );
-    let image_path = _directory.path().join("channel.png");
+    let staged_dir = _directory.path().join("desktop-input-files");
+    std::fs::create_dir_all(&staged_dir).unwrap();
+    let image_path = staged_dir.join("channel.png");
     std::fs::write(&image_path, encode_solid_rgb_png(4, 4)).unwrap();
     let image_id = controller.workspace.register_image_for_test(image_path);
     let image_url = format!("http://{address}/api/images/{image_id}?channel_token={media_token}");

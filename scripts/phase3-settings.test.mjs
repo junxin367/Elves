@@ -3576,6 +3576,41 @@ test("LP-0200：版本与升级卡片 28px 红色重试标签（重试升级/重
   );
   assert.equal(findTreeNodes(agyBlockedTree, n => n.type === runtimeHarness.env.Badge && collectTreeText(n) === "会话占用").length, 1);
 
+  // 3b) 远程端（canManageRuntime: false，P0-4）：隐藏宿主机 CLI 安装与升级按钮，保留静态状态徽章与 Codex 两步只读检查更新
+  const remoteUninstalledTree = expandTree(
+    runtimeHarness.render(runtimeHarness.mod.InstanceRuntimeCard, {
+      ...baseProps,
+      canManageRuntime: false,
+      runtime: { installed: false, version: null, latestVersion: null, hasUpdate: false, updating: false, updateStrategy: "installable", path: "" },
+      runtimeOp: { phase: "idle", message: "", output: "", failedAction: "" },
+    }),
+  );
+  assert.equal(findTreeNodes(remoteUninstalledTree, n => n.type === runtimeHarness.env.Button && n.props.id === "settings-general-version-action").length, 0);
+  assert.equal(findTreeNodes(remoteUninstalledTree, n => n.type === runtimeHarness.env.Badge && collectTreeText(n) === "未安装").length, 1);
+
+  const remoteHasUpdateTree = expandTree(
+    runtimeHarness.render(runtimeHarness.mod.InstanceRuntimeCard, {
+      ...baseProps,
+      canManageRuntime: false,
+      runtimeOp: { phase: "idle", message: "", output: "", failedAction: "" },
+    }),
+  );
+  assert.equal(findTreeNodes(remoteHasUpdateTree, n => n.type === runtimeHarness.env.Button && n.props.id === "settings-general-version-action").length, 0);
+  assert.equal(findTreeNodes(remoteHasUpdateTree, n => n.type === runtimeHarness.env.Badge && collectTreeText(n) === "仅本机可升级").length, 1);
+
+  const remoteTwoStepIdleTree = expandTree(
+    runtimeHarness.render(runtimeHarness.mod.InstanceRuntimeCard, {
+      ...baseProps,
+      canManageRuntime: false,
+      runtime: { ...baseProps.runtime, hasUpdate: false, updateStrategy: "two-step" },
+      runtimeOp: { phase: "idle", message: "", output: "", failedAction: "" },
+    }),
+  );
+  assert.equal(
+    collectTreeText(findTreeNodes(remoteTwoStepIdleTree, n => n.type === runtimeHarness.env.Button && n.props.id === "settings-general-version-action")[0]),
+    "检查更新",
+  );
+
   // 4) CSS 结构化契约（同旧用例 19-scroll-install-focus-catalog.case.mjs:928-939）：.instance-version-tag position:relative、.instance-version-tag--retry 与手机端 <=760px ::before >=32px 触控热区
   const appCss = loadUiStylesheet("app-workspace");
   assert.equal(

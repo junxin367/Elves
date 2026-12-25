@@ -436,7 +436,7 @@ pub(crate) async fn create_session(
         return Err(ApiError::new(400, "文件路径无效"));
     }
     let device = crate::authorized(&state, &headers).await?;
-    let authorization = state.controller.authorization(device.clone(), None);
+    let authorization = state.authorization(device.clone(), None);
     authorization
         .check()
         .await
@@ -464,25 +464,26 @@ pub(crate) async fn create_session(
             }
             let check_root = narrow_root.clone();
             let check_rel = narrow_rel.clone();
-            let revision = tokio::task::spawn_blocking(move || {
-                ensure_strict_root_containment(&check_root, &check_rel)?;
-                let side = read_local(&check_root, &check_rel)?;
-                if !side.exists() {
-                    return Err(ApiError::new(404, "文件不存在或已被删除"));
-                }
-                if side.is_unsupported() {
-                    return Err(ApiError::new(422, "目录或操作系统特殊文件不支持 HTML 预览"));
-                }
-                if side.is_truncated() {
-                    return Err(ApiError::new(
-                        413,
-                        "HTML 文件超过 4 MiB，暂不支持标签页内预览，请查看源码或在浏览器打开",
-                    ));
-                }
-                Ok::<_, ApiError>(format!("{:x}", Sha256::digest(side.into_bytes())))
-            })
-            .await
-            .map_err(|_| ApiError::new(503, "读取 HTML 文件失败"))??;
+            let revision = super::path_security::PathAccessPolicy::desktop()
+                .run_blocking(move || {
+                    ensure_strict_root_containment(&check_root, &check_rel)?;
+                    let side = read_local(&check_root, &check_rel)?;
+                    if !side.exists() {
+                        return Err(ApiError::new(404, "文件不存在或已被删除"));
+                    }
+                    if side.is_unsupported() {
+                        return Err(ApiError::new(422, "目录或操作系统特殊文件不支持 HTML 预览"));
+                    }
+                    if side.is_truncated() {
+                        return Err(ApiError::new(
+                            413,
+                            "HTML 文件超过 4 MiB，暂不支持标签页内预览，请查看源码或在浏览器打开",
+                        ));
+                    }
+                    Ok::<_, ApiError>(format!("{:x}", Sha256::digest(side.into_bytes())))
+                })
+                .await
+                .map_err(|_| ApiError::new(503, "读取 HTML 文件失败"))??;
             Ok::<_, ApiError>((narrow_root, narrow_rel, outside, revision, watch))
         })
         .await
@@ -553,7 +554,7 @@ pub(crate) async fn delete_session(
         return Err(ApiError::new(400, "预览租约标识无效"));
     }
     let device = crate::authorized(&state, &headers).await?;
-    let authorization = state.controller.authorization(device, None);
+    let authorization = state.authorization(device, None);
     authorization
         .check()
         .await
@@ -608,7 +609,7 @@ async fn serve_asset_inner(
     )
     .ok_or_else(|| ApiError::new(404, "HTML 预览租约已失效，请刷新重新打开"))?;
 
-    let authorization = state.controller.authorization(lease.device.clone(), None);
+    let authorization = state.authorization(lease.device.clone(), None);
     authorization
         .check()
         .await
@@ -646,22 +647,23 @@ async fn serve_asset_inner(
     let root = lease.root.clone();
     let rel_for_read = relative.clone();
     let bytes = tokio::time::timeout(REQUEST_TIMEOUT, async move {
-        tokio::task::spawn_blocking(move || {
-            ensure_strict_root_containment(&root, &rel_for_read)?;
-            let side = read_local(&root, &rel_for_read)?;
-            if !side.exists() {
-                return Err(ApiError::new(404, "资源文件不存在"));
-            }
-            if side.is_unsupported() {
-                return Err(ApiError::new(403, "不支持在 HTML 预览中读取目录或特殊文件"));
-            }
-            if side.is_truncated() {
-                return Err(ApiError::new(413, "预览资源超过 4 MiB 上限"));
-            }
-            Ok::<_, ApiError>(side.into_bytes())
-        })
-        .await
-        .map_err(|_| ApiError::new(503, "读取 HTML 预览资源失败"))?
+        super::path_security::PathAccessPolicy::desktop()
+            .run_blocking(move || {
+                ensure_strict_root_containment(&root, &rel_for_read)?;
+                let side = read_local(&root, &rel_for_read)?;
+                if !side.exists() {
+                    return Err(ApiError::new(404, "资源文件不存在"));
+                }
+                if side.is_unsupported() {
+                    return Err(ApiError::new(403, "不支持在 HTML 预览中读取目录或特殊文件"));
+                }
+                if side.is_truncated() {
+                    return Err(ApiError::new(413, "预览资源超过 4 MiB 上限"));
+                }
+                Ok::<_, ApiError>(side.into_bytes())
+            })
+            .await
+            .map_err(|_| ApiError::new(503, "读取 HTML 预览资源失败"))?
     })
     .await
     .map_err(|_| ApiError::new(504, "读取 HTML 预览资源超时"))??;

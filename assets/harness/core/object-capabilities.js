@@ -716,11 +716,14 @@ export function describeWorkspaceTarget(target, env) {
     }
   }
 
-  const browserAllowedByFormat = android ? probe.canOpenBrowserAndroid : !readOnly && probe.canOpenBrowserDesktop;
+  // 用户要求统一宿主机桌面进程启动边界（P0-4）：Android 走内置浏览器虚拟隔离源，系统默认浏览器打开仅限本机桌面端，远程网页/PWA 隐藏该项。
+  const hostBrowserAllowed = android || (isDesktop && !isRemote);
+  const browserAllowedByFormat = android ? probe.canOpenBrowserAndroid : hostBrowserAllowed && !readOnly && probe.canOpenBrowserDesktop;
   const canOpenBrowser = valid && sessionAvailable && browserAllowedByFormat && allowBrowserEnv;
   if (!canOpenBrowser) {
     if (!valid) disabledReasons.openBrowser = "目标归属已失效，请重新打开菜单";
     else if (!sessionAvailable) disabledReasons.openBrowser = "当前会话不可用";
+    else if (!hostBrowserAllowed) disabledReasons.openBrowser = "仅本机桌面端或 Android 客户端支持在浏览器中打开";
     else if (!android && readOnly) disabledReasons.openBrowser = "当前会话为只读模式，禁止调用宿主机浏览器打开";
     else if (!probe.exists) disabledReasons.openBrowser = "文件不存在，无法在浏览器中打开";
     else if (!browserAllowedByFormat) {
@@ -852,7 +855,10 @@ export function buildWorkspaceTargetMenuDescriptors(target, env, handlers) {
   const showIndependentWindow = e.showIndependentWindow === true;
   const allowIndependent = typeof e.canOpenIndependentWindow === "boolean" ? e.canOpenIndependentWindow : descriptor.valid;
   const allowBrowser = e.canOpenBrowser !== false;
-  const browserAllowedByFormat = android ? probe.canOpenBrowserAndroid : !readOnly && probe.canOpenBrowserDesktop;
+  const isRemote = e.isRemote === true;
+  const isDesktop = typeof e.isDesktop === "boolean" ? e.isDesktop : !android && !isRemote;
+  const hostBrowserAllowed = android || (isDesktop && !isRemote);
+  const browserAllowedByFormat = android ? probe.canOpenBrowserAndroid : hostBrowserAllowed && !readOnly && probe.canOpenBrowserDesktop;
 
   /** @type {ObjectMenuDescriptor[]} */
   const openItems = [];

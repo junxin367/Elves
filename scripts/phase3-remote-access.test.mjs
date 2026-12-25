@@ -3688,3 +3688,140 @@ test("[LP-0409] loadDeferredModule 未传 preloadDeps 时从动态导入失败�
     );
   }
 });
+
+test("[P0-4] InstancesSection 与 InstanceRuntimeCard 对远程端收口宿主机 CLI 安装与升级门禁（canManageRuntime）", async () => {
+  const sectionSrc = readFileSync(path.join(REPO_ROOT, "apps/elves-workspace/src/pages/settings/instances/InstancesSection.tsx"), "utf8");
+  assert.match(
+    sectionSrc,
+    /canManageRuntime=\{canOpenDesktopApi\}/,
+    "InstancesSection 必须将宿主机安装/升级权限直接绑定到 canOpenDesktopApi（不耦合 canWrite，避免桌面保存忙碌期误闪现仅本机可升级）",
+  );
+
+  const React = (await import("react")).default;
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const { createWorkspaceSsrLoader } = await import("./fixtures/logic-parity-test-helpers.mjs");
+  const loader = createWorkspaceSsrLoader(REPO_ROOT);
+  try {
+    const ssr = await loader.getSsr();
+    const cardMod = await ssr.ssrLoadModule("/src/pages/settings/instances/InstanceRuntimeCard.tsx");
+    const baseProps = {
+      instanceLabel: "Codex",
+      backend: "codex",
+      runtime: {
+        installed: true,
+        version: "0.170.0",
+        latestVersion: "0.172.0",
+        hasUpdate: true,
+        updating: false,
+        updateStrategy: "two-step",
+        path: "redacted:0123456789abcdef",
+      },
+      disableAutoUpdate: false,
+      readOnly: false,
+      canWrite: true,
+      canManageRuntime: false,
+      runtimeOp: { phase: "idle", message: "", output: "", failedAction: "" },
+      onCheckUpdate: () => {},
+      onUpgrade: () => {},
+      onInstall: () => {},
+      onToggleDisableAutoUpdate: () => {},
+      onCopyText: async () => true,
+    };
+
+    const uninstalledHtml = renderToStaticMarkup(
+      React.createElement(cardMod.InstanceRuntimeCard, {
+        ...baseProps,
+        runtime: { installed: false, version: null, latestVersion: null, hasUpdate: false, updating: false, updateStrategy: "installable", path: "" },
+      }),
+    );
+    assert.doesNotMatch(uninstalledHtml, /id="settings-general-version-action"/, "远程端未安装实例不得渲染一键安装按钮");
+    assert.match(uninstalledHtml, /未安装/, "远程端未安装实例应展示未安装状态徽章");
+
+    const hasUpdateHtml = renderToStaticMarkup(React.createElement(cardMod.InstanceRuntimeCard, baseProps));
+    assert.doesNotMatch(hasUpdateHtml, /id="settings-general-version-action"/, "远程端有更新态不得渲染宿主机升级按钮");
+    assert.match(hasUpdateHtml, /仅本机可升级/, "远程端有更新态应展示「仅本机可升级」徽章");
+
+    const remoteCheckErrorHtml = renderToStaticMarkup(
+      React.createElement(cardMod.InstanceRuntimeCard, {
+        ...baseProps,
+        runtime: { ...baseProps.runtime, hasUpdate: false, latestVersion: null },
+        runtimeOp: { phase: "error", message: "网络超时", output: "", failedAction: "check" },
+      }),
+    );
+    assert.match(remoteCheckErrorHtml, /id="settings-general-version-action"/, "远程端 two-step 检查更新失败后必须提供重试检查按钮");
+    assert.match(remoteCheckErrorHtml, /重试检查/, "远程端 two-step 检查更新失败后按钮文案应为「重试检查」");
+
+    const remoteCheckUpToDateHtml = renderToStaticMarkup(
+      React.createElement(cardMod.InstanceRuntimeCard, {
+        ...baseProps,
+        runtime: { ...baseProps.runtime, hasUpdate: false, latestVersion: "0.170.0" },
+        runtimeOp: { phase: "success", message: "已是最新版本", output: "", failedAction: "" },
+      }),
+    );
+    assert.match(remoteCheckUpToDateHtml, /已是最新版本/, "远程端 two-step 检查已是最新版时应优先展示本次检查成功文案");
+
+    const desktopHtml = renderToStaticMarkup(React.createElement(cardMod.InstanceRuntimeCard, { ...baseProps, canManageRuntime: true }));
+    assert.match(desktopHtml, /id="settings-general-version-action"/, "本机桌面可写端必须正常渲染升级按钮");
+
+    const desktopBusyHtml = renderToStaticMarkup(React.createElement(cardMod.InstanceRuntimeCard, { ...baseProps, canManageRuntime: true, canWrite: false }));
+    assert.match(desktopBusyHtml, /id="settings-general-version-action"[^>]*disabled/, "本机桌面端保存/校验忙碌期应保持禁用态升级按钮");
+    assert.doesNotMatch(desktopBusyHtml, /仅本机可升级/, "本机桌面端保存/校验忙碌期不得误闪现「仅本机可升级」徽章");
+
+    // 真实加载 InstancesSection.tsx 并渲染 InstanceGeneralBody，杜绝漏解构 canOpenDesktopApi 导致的运行时 ReferenceError。
+    const sectionMod = await ssr.ssrLoadModule("/src/pages/settings/instances/InstancesSection.tsx");
+    const makeGeneralBodyProps = canOpenDesktopApi => ({
+      ctrl: {
+        s: {
+          selectedId: "codex:local",
+          recordIdentity: "id-codex-local",
+          record: {
+            backend: "codex",
+            readOnly: false,
+            runtime: baseProps.runtime,
+            settings: { disableAutoUpdate: false },
+            models: [],
+          },
+        },
+        io: { showingSkeleton: false, detecting: false, statusMessage: "" },
+        core: { patchIo: () => {} },
+        currentInstance: { id: "codex:local", label: "Codex" },
+        canOpenDesktopApi,
+        globalReadOnly: false,
+        canWrite: true,
+        identityWritable: true,
+        canReadPrompt: true,
+        runtime: { currentOp: baseProps.runtimeOp, runAction: async () => {} },
+        visibilityQueue: { savingHiddenRef: { current: false }, submitHiddenIds: () => {} },
+        mutations: { saveInstancePatch: async () => {} },
+      },
+      runtimeBridge: { hostActions: { copyText: async () => true } },
+      effectiveHidden: [],
+      showManualReloadSpinner: false,
+    });
+    const remoteBodyHtml = renderToStaticMarkup(React.createElement(sectionMod.InstanceGeneralBody, makeGeneralBodyProps(false)));
+    assert.doesNotMatch(remoteBodyHtml, /id="settings-general-version-action"/, "InstanceGeneralBody 远程态不得渲染宿主机升级按钮");
+    assert.match(remoteBodyHtml, /仅本机可升级/, "InstanceGeneralBody 远程态应透传 canOpenDesktopApi=false 并展示「仅本机可升级」");
+    const desktopBodyHtml = renderToStaticMarkup(React.createElement(sectionMod.InstanceGeneralBody, makeGeneralBodyProps(true)));
+    assert.match(desktopBodyHtml, /id="settings-general-version-action"/, "InstanceGeneralBody 桌面态应透传 canOpenDesktopApi=true 并渲染升级按钮");
+
+    const htmlPreviewMod = await ssr.ssrLoadModule("/src/workspace/reader/HtmlPreviewView.tsx");
+    const remoteHtmlPreview = renderToStaticMarkup(
+      React.createElement(htmlPreviewMod.HtmlPreviewView, {
+        tab: {
+          id: "html-1",
+          scopeKey: "s1",
+          kind: "html-preview",
+          path: "index.html",
+          title: "index.html",
+          loadState: "error",
+          errorMessage: "预览加载失败",
+          htmlPreviewData: {},
+        },
+        onOpenSource: () => {},
+      }),
+    );
+    assert.doesNotMatch(remoteHtmlPreview, /浏览器打开/, "远程端未传递 onOpenExternal 时 HTML 降级视图不得展示「浏览器打开」按钮");
+  } finally {
+    await loader.closeSsr();
+  }
+});

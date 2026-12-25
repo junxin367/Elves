@@ -71,11 +71,18 @@ async fn parse_settings_request<'a>(
         return Err(ApiError::new(403, "当前为只读访问"));
     }
     let can_configure_desktop_api = api_config::desktop_api_writable(state, &device);
+    // 用户要求统一收口宿主机运维与账号交互边界（P0-4）：常规受控配置读写保持跨端共享，
+    // 宿主机 CLI 安装（install）、二进制升级（upgrade）及终端账号登录/登出（login/logout）统一仅限 Elves 本机客户端执行。
+    if matches!(operation, "install" | "upgrade" | "login" | "logout") && !can_configure_desktop_api
+    {
+        return Err(ApiError::new(
+            403,
+            "实例安装、升级与账号登录操作仅可在 Elves 本机客户端执行",
+        ));
+    }
     let allow_account_probe =
         !write && (device.key_id == crate::desktop::DEVICE_KEY_ID || !state.settings.read_only);
-    let authorization = state
-        .controller
-        .authorization(device, write.then_some("setInstanceSettings"));
+    let authorization = state.authorization(device, write.then_some("setInstanceSettings"));
     if write {
         // 必须在任何环境探测、安装脚本、升级或停服操作前完成动态访问策略与设备授权核验，
         // 防止运行期切换为只读或设备撤销后绕过鉴权执行本机脚本。

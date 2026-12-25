@@ -5,9 +5,19 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+const HOST_GUARD_CACHE_TTL: Duration = Duration::from_secs(5);
+
+struct HostGuardCache {
+    loaded_at: Instant,
+    state_dir: PathBuf,
+    configured_desktop_port: u16,
+    host_ips: Arc<[IpAddr]>,
+}
+
 pub(super) struct Registry {
     all: Arc<Semaphore>,
     devices: std::sync::Mutex<HashMap<String, Weak<Semaphore>>>,
+    host_guard_cache: std::sync::Mutex<Option<HostGuardCache>>,
 }
 
 struct Slots {
@@ -20,7 +30,46 @@ impl Registry {
         Self {
             all: Arc::new(Semaphore::new(128)),
             devices: std::sync::Mutex::new(HashMap::new()),
+            host_guard_cache: std::sync::Mutex::new(None),
         }
+    }
+
+    /// 缓存宿主机网卡 IP 与配置的本机桌面端口（TTL 5 秒）：
+    /// Android 内置浏览器单页并发建立 10～32 条 WebSocket 隧道流时复用内存快照，避免重复读盘与高频调用 `GetAdaptersAddresses`。
+    async fn host_guard_snapshot(&self, state_dir: &std::path::Path) -> (u16, Arc<[IpAddr]>) {
+        if let Some(cached) = self
+            .host_guard_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|entry| {
+                entry.loaded_at.elapsed() < HOST_GUARD_CACHE_TTL && entry.state_dir == state_dir
+            })
+        {
+            return (cached.configured_desktop_port, Arc::clone(&cached.host_ips));
+        }
+        let dir_for_load = state_dir.to_path_buf();
+        let (configured_desktop_port, host_ips) = tokio::task::spawn_blocking(move || {
+            let configured_port =
+                crate::settings::SettingsStore::new(dir_for_load.join("settings.json"))
+                    .load_or_last_good()
+                    .ok()
+                    .map_or(0, |s| s.harness.desktop_port);
+            let ips: Arc<[IpAddr]> = collect_local_interface_ips().into();
+            (configured_port, ips)
+        })
+        .await
+        .unwrap_or_else(|_| (0, Arc::from([])));
+        *self
+            .host_guard_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(HostGuardCache {
+            loaded_at: Instant::now(),
+            state_dir: state_dir.to_path_buf(),
+            configured_desktop_port,
+            host_ips: Arc::clone(&host_ips),
+        });
+        (configured_desktop_port, host_ips)
     }
 
     async fn acquire(&self, device: &str) -> Result<Slots, ApiError> {
@@ -51,15 +100,127 @@ impl Registry {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Target {
     host: String,
     port: u16,
 }
 
+const STATIC_FORBIDDEN_LOOPBACK_PORTS: &[u16] = &[
+    elves_core::protocol_proxy::DEFAULT_PROTOCOL_PROXY_PORT,
+    45222,
+    elves_core::settings::PRODUCTION_DESKTOP_PORT,
+    elves_core::debug_baseline::DEBUG_REMOTE_PORT,
+    elves_core::debug_baseline::DEBUG_DESKTOP_PORT,
+];
+
+fn normalize_ip_addr(address: IpAddr) -> IpAddr {
+    match address {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    }
+}
+
+/// 拦截多播、未指定地址、测试保留回环地址 `127.0.0.2` 以及云元数据/链路本地地址（`169.254.0.0/16`、`fe80::/10`、`fd00:ec2::254`）。
+fn is_forbidden_tunnel_ip(raw_ip: IpAddr) -> bool {
+    let ip = normalize_ip_addr(raw_ip);
+    if ip.is_multicast() || ip.is_unspecified() {
+        return true;
+    }
+    match ip {
+        IpAddr::V4(v4) => v4 == std::net::Ipv4Addr::new(127, 0, 0, 2) || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            v6.is_unicast_link_local() || v6.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
+        }
+    }
+}
+
+/// 拦截回环与宿主机本机接口簇上的 Elves 特权服务端口（本地协议代理 `45221`、本机桌面与远程管理端口），
+/// 防止远程设备借浏览器原始 TCP 隧道穿透回环或局域网代理信任边界免鉴权调用本地协议代理或本机入口。
+fn is_forbidden_loopback_port(port: u16, dynamic_ports: &[u16]) -> bool {
+    STATIC_FORBIDDEN_LOOPBACK_PORTS.contains(&port)
+        || dynamic_ports.iter().any(|&p| p != 0 && p == port)
+}
+
+/// 判断地址是否属于 RFC1918 私网、CGNAT（100.64.0.0/10）或 IPv6 ULA（fc00::/7），用于联防局域网代理端口 `45221`。
+fn is_private_or_cgnat_or_ula(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            v4.is_private() || (octets[0] == 100 && (64..=127).contains(&octets[1]))
+        }
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xfe00) == 0xfc00,
+    }
+}
+
+/// 枚举当前宿主机所有网卡 IP 并归一化（含 IPv4-mapped IPv6），避免开启局域网代理监听 `0.0.0.0:45221` 时
+/// 借宿主机 LAN IP 绕过回环端口检查。
+fn collect_local_interface_ips() -> Vec<IpAddr> {
+    let mut ips = Vec::new();
+    if let Ok(interfaces) = if_addrs::get_if_addrs() {
+        for iface in interfaces {
+            let normalized = normalize_ip_addr(iface.ip());
+            if !ips.contains(&normalized) {
+                ips.push(normalized);
+            }
+        }
+    }
+    ips
+}
+
+fn validate_tunnel_ip_and_port(
+    raw_ip: IpAddr,
+    port: u16,
+    dynamic_ports: &[u16],
+    host_ips: &[IpAddr],
+) -> Result<(), ApiError> {
+    let ip = normalize_ip_addr(raw_ip);
+    if is_forbidden_tunnel_ip(ip) {
+        return Err(ApiError::new(403, "浏览器隧道不允许连接受保护的目标地址"));
+    }
+    let is_local_host_ip = ip.is_loopback() || host_ips.contains(&ip);
+    if is_local_host_ip && is_forbidden_loopback_port(port, dynamic_ports) {
+        return Err(ApiError::new(
+            403,
+            "浏览器隧道不允许连接 Elves 内部服务端口",
+        ));
+    }
+    // 统一封禁默认本地协议代理端口 45221 在回环、宿主机接口及私网/CGNAT/ULA 地址段的隧道直连，
+    // 阻断开启 lan_proxy 后经本机 LAN IP 或内网侧向盗刷本地协议代理。
+    if port == elves_core::protocol_proxy::DEFAULT_PROTOCOL_PROXY_PORT
+        && (is_local_host_ip || is_private_or_cgnat_or_ula(ip))
+    {
+        return Err(ApiError::new(
+            403,
+            "浏览器隧道不允许连接 Elves 内部服务端口",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_resolved_tunnel_addr(
+    addr: SocketAddr,
+    dynamic_ports: &[u16],
+    host_ips: &[IpAddr],
+) -> Result<(), ApiError> {
+    validate_tunnel_ip_and_port(addr.ip(), addr.port(), dynamic_ports, host_ips)
+}
+
 impl Target {
+    #[cfg(test)]
     fn parse(text: &str) -> Result<Self, ApiError> {
+        Self::parse_with_forbidden_ports(text, &[], &[])
+    }
+
+    fn parse_with_forbidden_ports(
+        text: &str,
+        dynamic_ports: &[u16],
+        host_ips: &[IpAddr],
+    ) -> Result<Self, ApiError> {
         let invalid = || ApiError::new(400, "浏览器目标地址无效");
         if text.len() > 1024 {
             return Err(invalid());
@@ -70,19 +231,8 @@ impl Target {
             return Err(invalid());
         }
         if let Ok(address) = target.host.parse::<IpAddr>() {
-            let address = match address {
-                IpAddr::V6(address) => address
-                    .to_ipv4_mapped()
-                    .map(IpAddr::V4)
-                    .unwrap_or(IpAddr::V6(address)),
-                address => address,
-            };
-            if address.is_multicast()
-                || address.is_unspecified()
-                || address.to_string() == "127.0.0.2"
-            {
-                return Err(invalid());
-            }
+            let address = normalize_ip_addr(address);
+            validate_tunnel_ip_and_port(address, target.port, dynamic_ports, host_ips)?;
             target.host = address.to_string();
         } else if !target.host.split('.').all(|label| {
             !label.is_empty()
@@ -96,6 +246,12 @@ impl Target {
             return Err(invalid());
         }
         if target.host == "localhost" || target.host.ends_with(".localhost") {
+            validate_tunnel_ip_and_port(
+                IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                target.port,
+                dynamic_ports,
+                host_ips,
+            )?;
             target.host = "127.0.0.1".into();
         }
         Ok(target)
@@ -108,16 +264,18 @@ pub(super) async fn tunnel(
     upgrade: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
     let device = authorized(&state, &headers).await?;
-    let authorization = state
-        .controller
-        .authorization(device.clone(), Some("browserTunnel"));
+    let authorization = state.authorization(device.clone(), Some("browserTunnel"));
     authorization.check().await.map_err(authorization_error)?;
-    let slots = state
-        .controller
-        .workspace
-        .browser_tunnels()
-        .acquire(&device.id)
-        .await?;
+    let tunnels = state.controller.workspace.browser_tunnels();
+    let slots = tunnels.acquire(&device.id).await?;
+    let (configured_desktop_port, host_ips) = tunnels
+        .host_guard_snapshot(&state.controller.state_dir)
+        .await;
+    let dynamic_forbidden_ports = [
+        state.settings.port,
+        state.controller.auth.desktop_port(),
+        configured_desktop_port,
+    ];
     Ok(upgrade
         .max_message_size(65536)
         .max_frame_size(65536)
@@ -125,7 +283,7 @@ pub(super) async fn tunnel(
             let _slots = slots;
             // Dropping either branch closes pending DNS, TCP, and backpressured writes.
             let result = tokio::select! {
-                result = transfer(&mut socket, &authorization) => result,
+                result = transfer(&mut socket, &authorization, &dynamic_forbidden_ports, &host_ips) => result,
                 error = authorization_lost(&authorization) => Err(error),
             };
             if let Err(error) = result {
@@ -167,6 +325,8 @@ async fn authorization_lost(authorization: &HarnessAuthorization) -> ApiError {
 async fn transfer(
     socket: &mut WebSocket,
     authorization: &HarnessAuthorization,
+    dynamic_forbidden_ports: &[u16],
+    host_ips: &[IpAddr],
 ) -> Result<(), ApiError> {
     let first = tokio::time::timeout(Duration::from_secs(10), socket.recv())
         .await
@@ -176,15 +336,35 @@ async fn transfer(
     let WebSocketMessage::Text(text) = first else {
         return Err(ApiError::new(400, "浏览器连接首帧必须为目标地址"));
     };
-    let target = Target::parse(&text)?;
+    let target = Target::parse_with_forbidden_ports(&text, dynamic_forbidden_ports, host_ips)?;
     authorization.check().await.map_err(authorization_error)?;
-    let mut tcp = tokio::time::timeout(
-        Duration::from_secs(15),
-        TcpStream::connect((target.host.as_str(), target.port)),
+    // 先解析 DNS 并校验全部候选 SocketAddr 未指向受保护回环/宿主机本机接口端口、私网代理端口或链路本地元数据地址，再连接已核验地址以免疫 DNS Rebinding。
+    let resolved_addrs: Vec<SocketAddr> = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::net::lookup_host((target.host.as_str(), target.port)),
     )
     .await
-    .map_err(|_| ApiError::new(504, "电脑连接目标地址超时"))?
-    .map_err(|_| ApiError::new(502, "电脑无法连接目标地址"))?;
+    .map_err(|_| ApiError::new(504, "电脑解析目标地址超时"))?
+    .map_err(|_| ApiError::new(502, "电脑无法解析目标地址"))?
+    .collect();
+    if resolved_addrs.is_empty() {
+        return Err(ApiError::new(502, "电脑无法解析目标地址"));
+    }
+    for addr in &resolved_addrs {
+        validate_resolved_tunnel_addr(*addr, dynamic_forbidden_ports, host_ips)?;
+    }
+    let mut tcp_opt = None;
+    for addr in resolved_addrs {
+        match tokio::time::timeout(Duration::from_secs(15), TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => {
+                tcp_opt = Some(stream);
+                break;
+            }
+            Ok(Err(_)) => continue,
+            Err(_) => return Err(ApiError::new(504, "电脑连接目标地址超时")),
+        }
+    }
+    let mut tcp = tcp_opt.ok_or_else(|| ApiError::new(502, "电脑无法连接目标地址"))?;
     let _ = tcp.set_nodelay(true);
     authorization.check().await.map_err(authorization_error)?;
     send(socket, WebSocketMessage::Text(r#"{"ok":true}"#.into())).await?;
@@ -664,5 +844,118 @@ mod tests {
             );
             server.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn blocks_elves_privileged_loopback_ports_and_cloud_metadata_targets() {
+        // 1. 静态解析门禁：Elves 保留回环端口、宿主机本机网卡特权端口、私网/CGNAT/ULA 45221 代理端口及云元数据地址一律 403 拒绝。
+        let simulated_host_ips: [IpAddr; 2] = [
+            "192.168.1.10".parse().unwrap(),
+            "100.64.2.5".parse().unwrap(),
+        ];
+        for (host, port, dyn_ports) in [
+            ("127.0.0.1", 45221u16, &[0u16, 0u16][..]),
+            ("localhost", 45222, &[0, 0][..]),
+            ("app.localhost", 45223, &[0, 0][..]),
+            ("::1", 46222, &[0, 0][..]),
+            ("127.0.0.1", 46223, &[0, 0][..]),
+            ("localhost", 51234, &[51234, 0][..]),
+            ("::1", 52345, &[0, 52345][..]),
+            ("192.168.1.10", 45221, &[0, 0][..]),
+            ("192.168.1.10", 45223, &[0, 0][..]),
+            ("192.168.1.10", 52345, &[0, 52345][..]),
+            ("100.64.2.5", 45221, &[0, 0][..]),
+            ("10.0.0.99", 45221, &[0, 0][..]),
+            ("fd12::1", 45221, &[0, 0][..]),
+            ("169.254.169.254", 80, &[0, 0][..]),
+            ("::ffff:169.254.169.254", 80, &[0, 0][..]),
+            ("fe80::1", 80, &[0, 0][..]),
+            ("fd00:ec2::254", 80, &[0, 0][..]),
+        ] {
+            let err = Target::parse_with_forbidden_ports(
+                &json!({"host": host, "port": port}).to_string(),
+                dyn_ports,
+                &simulated_host_ips,
+            )
+            .unwrap_err();
+            assert_eq!(err.status_code(), 403, "host={host}, port={port}");
+            if let Ok(ip) = host.parse::<IpAddr>() {
+                let resolved_err = validate_resolved_tunnel_addr(
+                    SocketAddr::new(ip, port),
+                    dyn_ports,
+                    &simulated_host_ips,
+                )
+                .unwrap_err();
+                assert_eq!(
+                    resolved_err.status_code(),
+                    403,
+                    "resolved host={host}, port={port}"
+                );
+            }
+        }
+        // 宿主机局域网 IP 上的普通业务开发端口仍放行
+        assert!(
+            Target::parse_with_forbidden_ports(
+                &json!({"host": "192.168.1.10", "port": 8080}).to_string(),
+                &[0, 0],
+                &simulated_host_ips,
+            )
+            .is_ok()
+        );
+
+        // 2. WebSocket 隧道端到端：拒绝回环特权端口，放行普通本地开发端口。
+        let (_directory, _controller, url, server) = fixture().await;
+        let (mut denied_ws, _) = tokio_tungstenite::connect_async(request(&url, true))
+            .await
+            .unwrap();
+        denied_ws
+            .send(Message::Text(
+                json!({"host": "localhost", "port": 45221})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let denied_reply: Value = serde_json::from_str(
+            &denied_ws
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .into_text()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(denied_reply["ok"], false);
+        assert_eq!(denied_reply["code"], 403);
+
+        let dev_server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dev_port = dev_server.local_addr().unwrap().port();
+        let accept_task = tokio::spawn(async move {
+            let (_stream, _) = dev_server.accept().await.unwrap();
+        });
+        let (mut allowed_ws, _) = tokio_tungstenite::connect_async(request(&url, true))
+            .await
+            .unwrap();
+        allowed_ws
+            .send(Message::Text(
+                json!({"host": "localhost", "port": dev_port})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            allowed_ws
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .into_text()
+                .unwrap(),
+            r#"{"ok":true}"#
+        );
+        accept_task.await.unwrap();
+        server.abort();
     }
 }

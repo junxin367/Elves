@@ -117,9 +117,7 @@ pub(crate) fn remote_request_access_with_upgrade(
 }
 
 fn is_allowed_proxy_request(method: &str, path: &str, is_websocket_upgrade: bool) -> bool {
-    if method.eq_ignore_ascii_case("OPTIONS") {
-        return is_proxy_path(path);
-    }
+    // 禁止浏览器 CORS OPTIONS 预检通过局域网代理入口，仅放行原生客户端推理与模型目录请求。
     if crate::protocol_proxy::is_responses_proxy_path(path) {
         return method.eq_ignore_ascii_case("POST")
             || (is_websocket_upgrade && method.eq_ignore_ascii_case("GET"));
@@ -133,14 +131,6 @@ fn is_allowed_proxy_request(method: &str, path: &str, is_websocket_upgrade: bool
         return method.eq_ignore_ascii_case("POST");
     }
     crate::protocol_proxy::is_models_proxy_path(path) && method.eq_ignore_ascii_case("GET")
-}
-
-fn is_proxy_path(path: &str) -> bool {
-    crate::protocol_proxy::is_responses_proxy_path(path)
-        || crate::protocol_proxy::is_chat_completions_proxy_path(path)
-        || crate::protocol_proxy::is_anthropic_messages_proxy_path(path)
-        || crate::protocol_proxy::is_anthropic_count_tokens_proxy_path(path)
-        || crate::protocol_proxy::is_models_proxy_path(path)
 }
 
 #[cfg(test)]
@@ -233,16 +223,16 @@ mod tests {
     }
 
     #[test]
-    fn remote_preflight_only_requires_an_allowed_proxy_path() {
+    fn remote_preflight_options_requests_are_rejected() {
         let remote = Some(SocketAddr::from(([192, 168, 1, 25], 50000)));
 
         assert_eq!(
             remote_request_access(remote, true, true, "OPTIONS", "/v1/chat/completions"),
-            Ok(())
+            Err(RemoteAccessError::ForbiddenRoute)
         );
         assert_eq!(
             remote_request_access(remote, true, true, "OPTIONS", "/v1/messages"),
-            Ok(())
+            Err(RemoteAccessError::ForbiddenRoute)
         );
     }
 

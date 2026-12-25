@@ -227,13 +227,13 @@ Git 项目以当前 worktree 根目录为边界；非 Git 项目以会话实际�
 
 短按打开文件页；长按、右键打开文件菜单。`:行号`、`#L行号` 等已识别行号带入源码定位。远程端没有 Explorer 和“打开方式”，本机入口见主规范。
 
-“浏览器打开”按端区分身份范围：Android 原生通过授权下的 `/api/workspace/view/<threadId>/<path>` 读取文件（须已有会话，新建页无 `threadId` 隐藏该项），并将 HTML 及其目录资源交给独立虚拟 HTTPS 来源渲染；其他可写端调用 `/api/workspace/open-browser`（支持已有会话 `threadId` 或新建页已选项目 `projectId`），由已授权服务经统一的宿主机桌面唤醒逻辑（`elves_core::desktop_launch`，与 Open in、Default app、FRP 目录及桌面外链共用启动与前台激活管线）用宿主机系统默认浏览器打开原文件并激活浏览器窗口到前台（保留授权、只读、本机/同 WSL 目标范围与不采集无关应用窗口内容的安全边界）。该入口不执行通用“浏览器”菜单的 FRP 前置检查；从侧边打开使用其来源主会话身份。资源类型、外链、存储及隔离边界遵循[正文文件引用右键菜单](../core/product-behavior.md#正文文件引用右键菜单)，与文件页的源码查看不同。服务端最终 HTTP 响应仍保留原文件专用 CSP；仅在原生已确认的虚拟来源内设置预览 CSP，不能改写真实服务来源的策略。
+“浏览器打开”仅面向 Elves 本机客户端与 Android App 开放（远程 PC/手机网页与 PWA 隐藏该项）：Android 原生通过授权下的 `/api/workspace/view/<threadId>/<path>` 读取文件（须已有会话，新建页无 `threadId` 隐藏该项），并将 HTML 及其目录资源交给独立虚拟 HTTPS 来源渲染；Elves 本机可写客户端调用 `/api/workspace/open-browser`（支持已有会话 `threadId` 或新建页已选项目 `projectId`，服务端对非本机设备一律返回 `403`），由已授权本机服务经统一的宿主机桌面唤醒逻辑（`elves_core::desktop_launch`，与 Open in、Default app、FRP 目录及桌面外链共用启动与前台激活管线）用宿主机系统默认浏览器打开原文件并激活浏览器窗口到前台（保留授权、只读、本机/同 WSL 目标范围与不采集无关应用窗口内容的安全边界）。该入口不执行通用“浏览器”菜单的 FRP 前置检查；从侧边打开使用其来源主会话身份。资源类型、外链、存储及隔离边界遵循[正文文件引用右键菜单](../core/product-behavior.md#正文文件引用右键菜单)，与文件页的源码查看不同。服务端最终 HTTP 响应仍保留原文件专用 CSP；仅在原生已确认的虚拟来源内设置预览 CSP，不能改写真实服务来源的策略。
 
 Android 的首次读取、工具栏刷新和页面自身刷新，以及网络诊断中的失败与“未确认”状态，统一遵循上述主规范。验收须分别检查两种刷新；原生读取链路修改需要更新 APK，网页资源更新不能替代手机验证。实现验证同时检查完整正文与 CSP、授权失效、取消后重读及旧请求结果隔离。
 
 虚拟来源使用当前设备授权、服务 Origin、会话及 HTML 目录生成稳定标识，不包含明文路径或凭据。资源 URL 只映射到该目录内列明的网页资源类型，查询参数不传给文件接口；字体和 WebAssembly 的通用二进制响应按扩展名补齐 MIME。源响应 Cookie、CORS 授权及会话响应头不转交预览页面。并发、目录映射及授权测试与真实浏览器的 CSS、模块、JSON、字体、存储和跨源阻断测试分别验收。
 
-客户端可提交项目或所属引擎目录内的相对路径或绝对文件路径，但不能指定项目根目录。Elves 本机客户端不受“项目或所属引擎目录”范围限制，可查看本机任意位置的绝对文件路径（以目标所在目录为逻辑根，不能指定磁盘根目录本身，目录列表仍以项目为根）；网页、PWA、Android 等远程设备仍只能访问项目与所属引擎目录，避免读到本机各 CLI 的 `auth.json`、`settings.json` 等凭据。服务端允许通过符号链接或 Windows 重解析点读取本机或同 WSL 内的真实常规文件与目录列表，同时对所有设备继续拒绝目录穿越（`..`）、网络路径、跨 WSL 发行版路径、`.git` 元数据及管道/设备等操作系统特殊文件；远程设备另外拒绝范围之外的路径。
+客户端可提交项目或所属引擎目录内的相对路径或绝对文件路径，但不能指定项目根目录。Elves 本机客户端不受“项目或所属引擎目录”范围限制，可查看本机任意位置的绝对文件路径（以目标所在目录为逻辑根，不能指定磁盘根目录本身，目录列表仍以项目为根）；网页、PWA、Android 等远程设备通过统一路径信任域（`PathAccessPolicy`）开放项目及整个所属引擎目录（`~/.gemini`、`~/.claude`、`~/.codex`、`~/.agents`，确保 CLI 在 `antigravity-cli/brain/`、`plans/`、`tool-results/`、`tmp/` 等生成的临时数据与扩展文件均可查看），同时在物理规范路径层实施全局机密禁区一票否决——对远程设备硬拦截 Elves `<state_dir>`（仅豁免 `desktop-input-files` 上传暂存子目录）、三大 CLI 凭据与含密钥配置文件（`oauth_creds.json`、`google_accounts.json`、`mcp_config.json`、`auth.json`、`config.toml`、`.credentials*`、`settings.json`、`settings.local.json`、`~/.claude.json`）以及 `~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.kube`、`~/.azure`、`~/.config/gh`、`~/.config/gcloud`、`.git-credentials` 等系统凭据（其中 `oauth_creds.json` 在本机与远程均禁读）。本机客户端允许通过符号链接或 Windows 重解析点读取本机或同 WSL 内的真实常规文件与目录列表；远程设备穿过符号链接、重解析点或读取会话图片/视频（`/api/images/{id}`、`/api/videos/{id}`）时，规范化后的真实物理路径必须落入远程受信任物理根集合（`当前工作区/引擎根 ∪ 已登记项目与会话目录 ∪ 已确认引擎目录与 ~/.agents（含已纳管外部链接型 Skill 子目录） ∪ desktop-input-files`）且未命中上述机密禁区。服务端对所有设备继续拒绝目录穿越（`..`）、网络路径、跨 WSL 发行版路径、`.git` 元数据及管道/设备等操作系统特殊文件。
 
 文件树与内容页不提供文件编辑、删除、上传、暂存或提交；复制文本、图片预览及浏览器查看使用各自现有入口。文件树、变更列表与正文文件链接右键对工作区内文件提供「引用此文件到输入框」，文件页源码/Markdown/表格/提取文字态 PDF 及变更 Diff 选区支持划词与右键引用，手机全屏文件/变更页点击引用后留页连续收集；具体协议、隐私边界与交互规则遵循[多源内容引用](../core/product-behavior.md#多源内容引用)。
 
@@ -284,14 +284,14 @@ Android 的首次读取、工具栏刷新和页面自身刷新，以及网络诊
 | `POST /api/workspace/html-preview-session` | 仅本机桌面端；`threadId` 或 `projectId`，加 HTML `path` | 校验授权、HTML 扩展名、目录边界与 4 MiB 上限后签发独立短租约，返回 `leaseId`、`origin`（`http://elves-preview-<40hex>.localhost:<port>`）、`url` 与 `outsideWorkspace`（远程端一律返回 `403`） |
 | `DELETE /api/workspace/html-preview-session/<id>` | 仅本机桌面端；当前授权持有的 `leaseId` | 立即撤销对应 HTML 预览租约，原预览 URL 随即失效（`404`） |
 | `GET`/`HEAD /preview/<leaseId>/<path>` | 仅本机桌面端且须命中匹配的 `elves-preview-<40hex>.localhost:<port>` Host | 只读提供预览根内的白名单网页静态资源，返回独立沙箱 CSP（含 `frame-ancestors http://127.0.0.1:<port>`）、补齐标准 MIME、每次复验签发授权；主 Host、非预览路径、非法编码/越界/非白名单路径一律拒绝 |
-| `POST /api/workspace/open-browser` | 已有会话 `threadId` 或新建页 `projectId`，加文件 `path` | 按授权检查后，请求宿主机用系统默认浏览器打开原文件（仅可写端可用） |
+| `POST /api/workspace/open-browser` | 仅本机桌面端（可写）；已有会话 `threadId` 或新建页 `projectId`，加文件 `path` | 校验本机桌面授权后，请求宿主机用系统默认浏览器打开原文件（远程设备一律返回 `403`） |
 | `POST /api/read/relatedThreads` | 主会话 `threadId` | 子智能体、侧边列表及各自完整性状态；`sideThreadsComplete:false` 不能视为已知持久侧边被删除 |
 | `POST /api/action/createSideThread` | 主会话 `threadId`、可选 `model/reasoningEffort`，稳定 `Idempotency-Key`；权限由服务端继承 | 操作回执；成功结果包含新 `threadId/parentThreadId`，可包含首屏 `thread` |
 | `POST /api/action/closeSideThread` | 侧边 `threadId/parentThreadId`，稳定 `Idempotency-Key` | 操作回执；临时分支确认关闭后返回 `closed=true`，持久侧边还返回 `ephemeral=false` 和 `historyRetained=true` |
 | `GET /api/receipts/<id>` | 原操作 ID | 查询 `pending/completed/failed/unknown`，不重复执行原操作 |
-| `GET /api/browser/tunnel` | 当前设备授权及合法的浏览器转发协议消息 | WebSocket 转发电脑网络，不是任意会话操作或磁盘路径读取接口 |
+| `GET /api/browser/tunnel` | 当前设备授权及合法的浏览器转发协议消息 | WebSocket 转发电脑网络（硬封禁回环地址上的 Elves 特权保留端口与活跃监听端口以及 `169.254.0.0/16` 等链路本地云元数据网段，并在连接前校验全部 DNS 解析 IP 防 Rebinding），不是任意会话操作或磁盘路径读取接口 |
 
-全部工作区只读 POST 接口（`context/changes/change/files/file/preview/file-capabilities/paths-exist/open-in-targets`，由前后端单一真源表 1:1 同步）均属于安全读取。当前传输会按可用线路排序，失败或慢请求在符合条件时顺序尝试另一条授权线路，最多两路；不会把动作写入发到两路竞速。侧边创建、关闭等动作只派发一次，结果不确定后查询原回执。
+全部工作区只读 POST 接口（`context/changes/change/files/file/preview/file-capabilities/paths-exist/mention-search/open-in-targets`，由前后端单一真源表维护，其中 `open-in-targets` 标记 `secondaryAllowed: false` 仅限本机桌面端使用且不进入远程次通道）均属于安全读取。当前传输会按可用线路排序，失败或慢请求在符合条件时顺序尝试另一条授权线路，最多两路；不会把动作写入发到两路竞速。侧边创建、关闭等动作只派发一次，结果不确定后查询原回执。
 
 `revision` 是完整可见响应的 SHA-256，包含目录及内容；`ifRevision` 必须为 64 位小写十六进制。相同时返回 HTTP 200 的 `{ok:true,notModified:true,revision,root}`，不附带完整数据。私有响应使用 `Cache-Control: no-store`，展示缓存由客户端显式管理；服务器仍实时读取并检查当前状态。
 

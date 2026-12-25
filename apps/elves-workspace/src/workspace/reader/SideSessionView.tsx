@@ -865,7 +865,7 @@ export function SideSessionView(props: SideSessionViewProps) {
       {...dockActionHandlers}
       {...runtime.draft}
       {...draftAndFileHandlers}
-      onOpenBrowser={path => sideLocalFileMenu.openBrowser(path)}
+      onOpenBrowser={isDesktopClient || isAndroidContainer ? path => sideLocalFileMenu.openBrowser(path) : undefined}
       getFileMenuOptions={sideLocalFileMenu.getFileMenuOptions}
       prefetchFileContextMenu={sideLocalFileMenu.prefetchFileContextMenu}
       {...sideLocalFileMenu.implicitFileRefProps}

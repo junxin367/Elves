@@ -1275,15 +1275,13 @@ pub(super) async fn environments_value(
     device: crate::Device,
     payload: Value,
 ) -> Result<Value, ApiError> {
-    let authorization = state.controller.authorization(device.clone(), None);
+    let authorization = state.authorization(device.clone(), None);
     let force = payload["force"] == true;
     let values = detect(&state.controller.state_dir, force).await;
     // 用户要求已检测到的 Claude 实例在未配置回顾时默认关闭；检测函数本身仍只读，
     // 默认值写入在设备授权下单独执行，并保留用户已显式选择的值及只读访问边界。
     let is_desktop = state.desktop && device.key_id == super::desktop::DEVICE_KEY_ID;
-    let recap_authorization = state
-        .controller
-        .authorization(device, Some("initializeClaudeRecap"));
+    let recap_authorization = state.authorization(device, Some("initializeClaudeRecap"));
     let recap_defaults = super::permissions::initialize_claude_recaps_with_force(
         &values,
         &recap_authorization,
@@ -1337,10 +1335,46 @@ pub(super) async fn environments_value(
         .check()
         .await
         .map_err(super::authorization_error)?;
+    // 用户要求远程端不暴露宿主机底层主目录与二进制绝对路径（防止远程枚举拼装宿主机凭据路径），
+    // 同时保持前端按实例身份指纹（InstanceFingerprint）隔离只读缓存的能力：非空路径在远程端统一映射为稳定不可逆指纹。
+    let response_environments = if is_desktop {
+        values
+    } else {
+        values
+            .into_iter()
+            .map(redact_environment_for_remote)
+            .collect()
+    };
+    if !is_desktop {
+        for inst in &mut instances {
+            inst.executable = redact_remote_host_path(&inst.executable);
+        }
+    }
     Ok(
-        json!({"ok":true,"environments":values,"types":super::instances::TYPES,"instances":instances,
+        json!({"ok":true,"environments":response_environments,"types":super::instances::TYPES,"instances":instances,
         "claudeRecapDefaults":recap_defaults}),
     )
+}
+
+fn redact_remote_host_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        let digest = elves_core::sha256_hex(trimmed);
+        format!("redacted:{}", &digest[..16])
+    }
+}
+
+fn redact_environment_for_remote(mut env: Environment) -> Environment {
+    env.home = redact_remote_host_path(&env.home);
+    env.claude_executable = redact_remote_host_path(&env.claude_executable);
+    env.codex_home = redact_remote_host_path(&env.codex_home);
+    env.claude_home = redact_remote_host_path(&env.claude_home);
+    for path in env.executables.values_mut() {
+        *path = redact_remote_host_path(path);
+    }
+    env
 }
 
 pub(super) async fn environments(
@@ -1475,21 +1509,11 @@ pub(crate) fn conversation_host_root(
 }
 
 pub(super) fn wsl_distribution(path: &Path) -> Option<String> {
-    let text = path.to_string_lossy().replace('\\', "/");
-    let text = text
-        .strip_prefix("//?/UNC/")
-        .map(|value| format!("//{value}"))
-        .unwrap_or(text);
-    let mut parts = text.strip_prefix("//")?.split('/');
-    let host = parts.next()?;
-    if !["wsl.localhost", "wsl$"]
-        .iter()
-        .any(|value| host.eq_ignore_ascii_case(value))
-    {
-        return None;
-    }
-    let distribution = parts.next()?;
-    valid_distribution_name(distribution).then(|| distribution.to_owned())
+    let raw = path.to_string_lossy();
+    let (_, wsl_unc) = elves_core::strip_extended_and_parse_wsl_unc(&raw);
+    wsl_unc
+        .map(|(distribution, _)| distribution)
+        .filter(|distribution| valid_distribution_name(distribution))
 }
 
 /// 校验会话上下文中的非空 `wslUser` 与服务端推导的 `instanceId` 一致后再探测目标 WSL 环境。
@@ -1510,6 +1534,134 @@ async fn probe_verified_wsl_environment(
         &json!({"distribution": distribution, "user": user}),
     )
     .await)
+}
+
+async fn cached_valid_wsl_environments(state_dir: Option<&Path>) -> Vec<Environment> {
+    let cached_wsl_envs: Vec<Environment> = {
+        let map = ENVIRONMENTS
+            .get_or_init(|| std::sync::RwLock::new(HashMap::new()))
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        match state_dir {
+            Some(dir) => map
+                .get(dir)
+                .map(|snap| {
+                    snap.values
+                        .iter()
+                        .filter(|env| !env.distribution.is_empty() && env.error.is_none())
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default(),
+            None => map
+                .values()
+                .flat_map(|snap| snap.values.iter().cloned())
+                .filter(|env| !env.distribution.is_empty() && env.error.is_none())
+                .collect(),
+        }
+    };
+    #[cfg(test)]
+    {
+        let map = TEST_ENVIRONMENTS
+            .get_or_init(|| Mutex::new(BTreeMap::new()))
+            .lock()
+            .await;
+        let fixture_envs: Vec<Environment> = match state_dir {
+            Some(dir) => map
+                .get(dir)
+                .into_iter()
+                .flat_map(|list| list.iter().cloned())
+                .filter(|env| !env.distribution.is_empty() && env.error.is_none())
+                .collect(),
+            None => map
+                .values()
+                .flat_map(|list| list.iter().cloned())
+                .filter(|env| !env.distribution.is_empty() && env.error.is_none())
+                .collect(),
+        };
+        if !fixture_envs.is_empty() {
+            return fixture_envs;
+        }
+    }
+    if !cached_wsl_envs.is_empty() {
+        return cached_wsl_envs;
+    }
+    // 冷启动阶段内存快照尚未填充时，只读回退磁盘持久化缓存 wsl-environments-cache.json（零 wsl.exe 唤醒），
+    // 确保服务重启后首屏媒体读取与自定义 WSL 引擎目录禁区校验均不缺失 WSL 根路径。
+    let Some(dir) = state_dir.map(Path::to_path_buf) else {
+        return Vec::new();
+    };
+    tokio::task::spawn_blocking(move || {
+        load_persisted_wsl_environments(&dir)
+            .into_values()
+            .map(|entry| entry.env)
+            .filter(|env| !env.distribution.is_empty() && env.error.is_none())
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// 汇总本机与已缓存 WSL 环境的全部引擎目录、引擎配置根及用户主目录（零额外 `wsl.exe` 子进程探测），
+/// 供统一路径信任域策略（`workspace::path_security`）构建远程受信任根与引擎凭据禁区使用。
+pub(crate) async fn known_engine_roots_and_homes(
+    state_dir: &Path,
+) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
+    let mut trusted_roots = Vec::new();
+    let mut engine_homes = Vec::new();
+    let mut user_homes = Vec::new();
+
+    let mut all_envs = vec![native_environment()];
+    all_envs.extend(cached_valid_wsl_environments(Some(state_dir)).await);
+
+    let to_host_path = |env: &Environment, raw: &str| -> Option<PathBuf> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let path = if env.distribution.is_empty() {
+            PathBuf::from(trimmed)
+        } else {
+            wsl_path(&env.distribution, trimmed).ok()?
+        };
+        path.is_absolute().then_some(path)
+    };
+
+    for env in &all_envs {
+        if let Some(user_home) = to_host_path(env, &env.home)
+            && !user_homes.contains(&user_home)
+        {
+            user_homes.push(user_home);
+        }
+        let agy_home = env.antigravity_home();
+        for raw_engine in [
+            env.codex_home.as_str(),
+            env.claude_home.as_str(),
+            agy_home.as_str(),
+        ] {
+            if let Some(engine_path) = to_host_path(env, raw_engine)
+                && !engine_homes.contains(&engine_path)
+            {
+                engine_homes.push(engine_path);
+            }
+        }
+        let backends: &[&str] = if env.distribution.is_empty() {
+            &["codex", "claude", "antigravity"]
+        } else {
+            &["claude", "antigravity"]
+        };
+        for backend in backends {
+            if let Ok(roots) = harness_roots(env, backend) {
+                for root in roots {
+                    if !trusted_roots.contains(&root) {
+                        trusted_roots.push(root);
+                    }
+                }
+            }
+        }
+    }
+
+    (trusted_roots, engine_homes, user_homes)
 }
 
 pub(super) async fn harness_file_roots(context: &Value) -> Result<Vec<PathBuf>, ApiError> {
@@ -1533,25 +1685,7 @@ pub(super) async fn harness_file_roots(context: &Value) -> Result<Vec<PathBuf>, 
                 }
             }
         }
-        let mut cached_wsl_envs: Vec<Environment> = ENVIRONMENTS
-            .get_or_init(|| std::sync::RwLock::new(HashMap::new()))
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .flat_map(|snap| snap.values.iter().cloned())
-            .filter(|env| !env.distribution.is_empty() && env.error.is_none())
-            .collect();
-        #[cfg(test)]
-        {
-            cached_wsl_envs = TEST_ENVIRONMENTS
-                .get_or_init(|| Mutex::new(BTreeMap::new()))
-                .lock()
-                .await
-                .values()
-                .flat_map(|list| list.iter().cloned())
-                .filter(|env| !env.distribution.is_empty() && env.error.is_none())
-                .collect();
-        }
+        let cached_wsl_envs = cached_valid_wsl_environments(None).await;
         for env in &cached_wsl_envs {
             for b in ["claude", "antigravity"] {
                 if let Ok(roots) = harness_roots(env, b) {
@@ -1789,7 +1923,7 @@ async fn instructions_inner(
     if writing && state.settings.read_only {
         return Err(ApiError::new(403, "当前为只读访问"));
     }
-    let mut authorization = state.controller.authorization(device, None);
+    let mut authorization = state.authorization(device, None);
     if writing {
         authorization.write_action = Some("saveInstructions".into());
     }

@@ -2315,7 +2315,11 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
         rustHttpApiSource.includes(`"${entry.wsAction}" => Some((Method::POST, "${entry.path}"))`),
         `http_api.rs ws_rpc_http_mapping 缺少 ${entry.wsAction}`,
       );
-      assert.ok(rustChannelsSource.includes(`"${entry.path}"`), `channels.rs WORKSPACE_READ_PATHS 缺少 ${entry.path}`);
+      if (entry.secondaryAllowed) {
+        assert.ok(rustChannelsSource.includes(`"${entry.path}"`), `channels.rs WORKSPACE_READ_PATHS 缺少 ${entry.path}`);
+      } else {
+        assert.ok(!rustChannelsSource.includes(`"${entry.path}"`), `channels.rs WORKSPACE_READ_PATHS 不应包含本机桌面专属的 ${entry.path}`);
+      }
       assert.ok(devHarnessSource.includes(`"${entry.path}"`), `dev-harness.mjs 缺少 ${entry.path}`);
       assert.ok(androidOriginSource.includes(`"${entry.path}"`), `Android ServiceOrigin.java 缺少 ${entry.path}`);
     }

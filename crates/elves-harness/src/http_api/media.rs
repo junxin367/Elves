@@ -568,7 +568,10 @@ pub(crate) fn canonical_media_path_is_allowed(path: &FsPath) -> bool {
     }
 }
 
-pub(crate) fn read_registered_image(image: &RegisteredImage) -> Result<LoadedImage, ApiError> {
+pub(crate) fn read_registered_image_with_policy(
+    image: &RegisteredImage,
+    policy: &crate::workspace::path_security::PathAccessPolicy,
+) -> Result<LoadedImage, ApiError> {
     let RegisteredImageSource::Path(path) = &image.source else {
         let RegisteredImageSource::Inline { bytes, mime } = &image.source else {
             unreachable!();
@@ -580,8 +583,8 @@ pub(crate) fn read_registered_image(image: &RegisteredImage) -> Result<LoadedIma
     };
     let path =
         std::fs::canonicalize(path).map_err(|_| ApiError::new(404, "图片文件不存在或无法读取"))?;
-    if !canonical_media_path_is_allowed(&path) {
-        return Err(ApiError::new(403, "图片不在本机固定磁盘"));
+    if !policy.allows_canonical_media(&path) {
+        return Err(ApiError::new(403, "图片不在当前允许的授权目录范围内"));
     }
     let metadata =
         std::fs::metadata(&path).map_err(|_| ApiError::new(404, "图片文件不存在或无法读取"))?;

@@ -6674,3 +6674,875 @@ async fn ui027_03_match_registered_project_absolute_target_skips_incompatible_ws
         elves_core::normalize_path_key(&proj_b.to_string_lossy())
     );
 }
+
+async fn writable_remote_workspace_fixture() -> (
+    tempfile::TempDir,
+    tempfile::TempDir,
+    Repository,
+    WebState,
+    HeaderMap,
+) {
+    let (fixture, state_dir, repo) = fixture_repo().await;
+    repo.authorization
+        .controller
+        .publish_access_policy(&super::super::RemoteAccessSettings {
+            enabled: true,
+            read_only: false,
+            ..super::super::RemoteAccessSettings::default()
+        });
+    let (remote_state, remote_headers) = fixture_web_state(&repo);
+    (fixture, state_dir, repo, remote_state, remote_headers)
+}
+
+/// 在不关闭远程隧道、不修改远程访问策略、不清空已登记远程设备的前提下，
+/// 向同一 `HarnessController` 注册共存的本机桌面设备与 `desktop_channel == true` 授权，供双端隔离回归共用。
+async fn attach_coexisting_desktop_device(
+    controller: &std::sync::Arc<crate::HarnessController>,
+) -> (WebState, HarnessAuthorization) {
+    let desktop_device = crate::Device {
+        id: "coexisting-desktop-device".into(),
+        name: "Elves 桌面测试".into(),
+        token_hash: elves_core::sha256_hex("coexisting-desktop-token"),
+        client_id_hash: String::new(),
+        key_id: crate::desktop::DEVICE_KEY_ID.into(),
+        created_at_ms: elves_core::now_ms(),
+        expires_at_ms: u64::MAX,
+        last_seen_at_ms: elves_core::now_ms(),
+        public_origin: None,
+    };
+    controller
+        .auth
+        .set_desktop_device_for_test(Some(desktop_device.clone()))
+        .await;
+    controller.auth.set_desktop_running_for_test(true);
+    let desktop_state = WebState {
+        desktop: true,
+        controller: controller.clone(),
+        settings: super::super::RemoteAccessSettings::default(),
+    };
+    let desktop_auth = desktop_state.authorization(desktop_device, None);
+    assert!(
+        desktop_auth.is_desktop_channel(),
+        "共存桌面授权必须具备 desktop_channel == true"
+    );
+    desktop_auth.check().await.unwrap();
+    (desktop_state, desktop_auth)
+}
+
+#[cfg(windows)]
+fn create_windows_junction(link: &Path, target: &Path) -> bool {
+    let resolved_target = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+    let clean_link = elves_core::strip_verbatim_prefix(link, false)
+        .to_string_lossy()
+        .replace('/', "\\");
+    let clean_target = elves_core::strip_verbatim_prefix(&resolved_target, false)
+        .to_string_lossy()
+        .replace('/', "\\");
+    elves_core::process::hidden_command("cmd")
+        .args(["/C", "mklink", "/J", &clean_link, &clean_target])
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[tokio::test]
+async fn p0_remote_trust_scope_allows_engine_temp_artifacts_and_blocks_secrets_and_untrusted_escapes()
+ {
+    let (_fixture, state_dir, repo, remote_state, remote_headers) =
+        writable_remote_workspace_fixture().await;
+    let controller = &repo.authorization.controller;
+    // 显式登记当前测试仓库为已注册本地项目，保证干净 CI 与开发机上的 `/api/images` 受信任根行为一致。
+    controller
+        .engines
+        .codex()
+        .add_local_folder(&repo.root.to_string_lossy())
+        .await
+        .unwrap();
+    let (desktop_state, desktop_auth) = attach_coexisting_desktop_device(controller).await;
+
+    // 1. 在系统临时目录（脱离当前代码仓库，避免受开发机 `.codex-global-state.json` 污染）构造模拟引擎目录与未注册私人目录
+    let fake_home_dir = tempfile::tempdir().unwrap();
+    let fake_home = std::fs::canonicalize(fake_home_dir.path()).unwrap();
+    let gemini_dir = fake_home.join(".gemini");
+    let codex_dir = fake_home.join(".codex");
+    let claude_dir = fake_home.join(".claude");
+    let agents_dir = fake_home.join(".agents");
+    let outside_dir = fake_home.join("private-notes");
+    std::fs::create_dir_all(gemini_dir.join("antigravity-cli/brain/conv-1")).unwrap();
+    std::fs::create_dir_all(gemini_dir.join("config")).unwrap();
+    std::fs::create_dir_all(codex_dir.join("tmp")).unwrap();
+    std::fs::create_dir_all(claude_dir.join("plans")).unwrap();
+    std::fs::create_dir_all(agents_dir.join("skills/demo")).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+
+    let agy_brain = gemini_dir.join("antigravity-cli/brain/conv-1/plan.md");
+    let codex_tmp = codex_dir.join("tmp/tool-output.txt");
+    let claude_plan = claude_dir.join("plans/step1.md");
+    let shared_skill = agents_dir.join("skills/demo/SKILL.md");
+    std::fs::write(&agy_brain, "# AGY Brain Plan\n").unwrap();
+    std::fs::write(&codex_tmp, "codex temp output\n").unwrap();
+    std::fs::write(&claude_plan, "# Claude Plan\n").unwrap();
+    std::fs::write(&shared_skill, "# Demo Skill\n").unwrap();
+
+    let oauth_creds = gemini_dir.join("oauth_creds.json");
+    let mcp_cfg = gemini_dir.join("config/mcp_config.json");
+    let codex_auth = codex_dir.join("auth.json");
+    let codex_cfg = codex_dir.join("config.toml");
+    let claude_settings = claude_dir.join("settings.json");
+    let claude_creds = claude_dir.join(".credentials.json");
+    let claude_dot = fake_home.join(".claude.json");
+    let outside_secret = outside_dir.join("bank.txt");
+    for secret in [
+        &oauth_creds,
+        &mcp_cfg,
+        &codex_auth,
+        &codex_cfg,
+        &claude_settings,
+        &claude_creds,
+        &claude_dot,
+        &outside_secret,
+    ] {
+        std::fs::write(secret, "{\"secret\":true}\n").unwrap();
+    }
+
+    // 2. 通过符号链接或 Windows 非管理员 NTFS 目录联接测试工作区内逃逸，杜绝标准 Windows 下静默跳过核心断言
+    let state_key_file = state_dir.path().join("remote-access-key.json");
+    let link_outside = repo.root.join("escape-outside.txt");
+    let link_state_key = repo.root.join("escape-access-key.json");
+    let link_oauth = repo.root.join("escape-oauth.json");
+    let mut created_junctions: Vec<PathBuf> = Vec::new();
+    #[cfg(unix)]
+    let escape_targets = {
+        std::os::unix::fs::symlink(&outside_secret, &link_outside).unwrap();
+        std::os::unix::fs::symlink(&state_key_file, &link_state_key).unwrap();
+        std::os::unix::fs::symlink(&oauth_creds, &link_oauth).unwrap();
+        (
+            "escape-outside.txt",
+            "escape-access-key.json",
+            "escape-oauth.json",
+        )
+    };
+    #[cfg(windows)]
+    let escape_targets = {
+        let file_links_ok = std::os::windows::fs::symlink_file(&outside_secret, &link_outside)
+            .is_ok()
+            && std::os::windows::fs::symlink_file(&state_key_file, &link_state_key).is_ok()
+            && std::os::windows::fs::symlink_file(&oauth_creds, &link_oauth).is_ok();
+        if file_links_ok {
+            (
+                "escape-outside.txt",
+                "escape-access-key.json",
+                "escape-oauth.json",
+            )
+        } else {
+            let _ = std::fs::remove_file(&link_outside);
+            let _ = std::fs::remove_file(&link_state_key);
+            let _ = std::fs::remove_file(&link_oauth);
+            let j_outside = repo.root.join("escape-outside-dir");
+            let j_state = repo.root.join("escape-state-dir");
+            let j_gemini = repo.root.join("escape-gemini-dir");
+            assert!(
+                create_windows_junction(&j_outside, &outside_dir)
+                    && create_windows_junction(&j_state, state_dir.path())
+                    && create_windows_junction(&j_gemini, &gemini_dir),
+                "Windows 下必须能经 mklink /J 创建目录联接以真实覆盖越界拦截"
+            );
+            created_junctions.extend([j_outside, j_state, j_gemini]);
+            (
+                "escape-outside-dir/bank.txt",
+                "escape-state-dir/remote-access-key.json",
+                "escape-gemini-dir/oauth_creds.json",
+            )
+        }
+    };
+
+    // 验证统一策略引擎对引擎临时产物放行、对全部机密禁区与未授信逃逸一票否决
+    let engine_roots = [
+        gemini_dir.clone(),
+        codex_dir.clone(),
+        claude_dir.clone(),
+        agents_dir.clone(),
+    ];
+    let remote_policy = path_security::PathAccessPolicy::for_workspace_request(
+        &remote_state,
+        None,
+        Some(&repo.root),
+        &repo.authorization,
+    )
+    .await;
+    for allowed_temp in [&agy_brain, &codex_tmp, &claude_plan, &shared_skill] {
+        let anchor = engine_roots
+            .iter()
+            .find(|r| allowed_temp.starts_with(r))
+            .unwrap();
+        assert!(
+            remote_policy.allows_canonical(anchor, allowed_temp),
+            "引擎临时产物与 Skill 必须在远程端可读: {allowed_temp:?}"
+        );
+    }
+    // 使用当前工作区根作为 anchor 验证未授信外部目录与全局/后缀机密均被远程策略拒绝，
+    // 同时以各自引擎目录作为 anchor 验证引擎目录内机密文件即便命中同根也会被一票否决。
+    for (anchor, denied_secret) in [
+        (&gemini_dir, &oauth_creds),
+        (&gemini_dir, &mcp_cfg),
+        (&codex_dir, &codex_auth),
+        (&codex_dir, &codex_cfg),
+        (&claude_dir, &claude_creds),
+        (&fake_home, &claude_dot),
+        (&repo.root, &claude_settings),
+        (&repo.root, &state_key_file),
+        (&repo.root, &outside_secret),
+    ] {
+        assert!(
+            !remote_policy.allows_canonical(anchor, denied_secret),
+            "远程端必须拦截机密与未授信文件: anchor={anchor:?}, target={denied_secret:?}"
+        );
+    }
+    assert!(
+        !path_security::PathAccessPolicy::desktop().allows_canonical(&gemini_dir, &oauth_creds),
+        "本机桌面端同样必须硬禁 oauth_creds.json"
+    );
+
+    let (escape_outside_rel, escape_state_rel, escape_oauth_rel) = escape_targets;
+    for escaped_rel in [escape_outside_rel, escape_state_rel, escape_oauth_rel] {
+        let err = file(
+            State(remote_state.clone()),
+            remote_headers.clone(),
+            Json(json!({"threadId": "thread-1", "path": escaped_rel})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.status_code(),
+            403,
+            "远程软链接/目录联接越界必须 403: {escaped_rel}"
+        );
+    }
+    // 本机桌面端保留外部常规软链接/目录联接读取，但仍硬禁 oauth_creds.json
+    assert!(
+        file_value(
+            &desktop_state,
+            desktop_auth.device.clone(),
+            json!({"threadId": "thread-1", "path": escape_outside_rel}),
+        )
+        .await
+        .is_ok()
+    );
+    assert_eq!(
+        file_value(
+            &desktop_state,
+            desktop_auth.device.clone(),
+            json!({"threadId": "thread-1", "path": escape_oauth_rel}),
+        )
+        .await
+        .unwrap_err()
+        .status_code(),
+        403
+    );
+    for junction in created_junctions {
+        let _ = std::fs::remove_dir(junction);
+    }
+
+    // 3. 验证远程 /api/images/{id} 与 /api/videos/{id} 仅放行受信任根与 desktop-input-files，硬拦 state_dir 与未注册外部目录
+    let staged_dir = state_dir.path().join("desktop-input-files");
+    std::fs::create_dir_all(&staged_dir).unwrap();
+    let png_bytes = crate::tests::encode_solid_rgb_png(4, 4);
+    let mp4_bytes: Vec<u8> = (0..512).map(|b| (b % 251) as u8).collect();
+    let staged_img = staged_dir.join("ok.png");
+    let workspace_img = repo.root.join("ws.png");
+    let outside_img = outside_dir.join("leak.png");
+    let state_root_img = state_dir.path().join("state-leak.png");
+    for p in [&staged_img, &workspace_img, &outside_img, &state_root_img] {
+        std::fs::write(p, &png_bytes).unwrap();
+    }
+    let staged_vid = staged_dir.join("ok.mp4");
+    let outside_vid = outside_dir.join("leak.mp4");
+    std::fs::write(&staged_vid, &mp4_bytes).unwrap();
+    std::fs::write(&outside_vid, &mp4_bytes).unwrap();
+
+    let server = spawn_workspace_http_server(&remote_state).await;
+    let client = crate::tests::local_no_proxy_client();
+    for (img_path, expected) in [
+        (staged_img, 200u16),
+        (workspace_img, 200),
+        (outside_img, 403),
+        (state_root_img, 403),
+    ] {
+        let id = controller.workspace.register_image_for_test(img_path);
+        let resp = client
+            .get(format!("{}/api/images/{id}", server.origin))
+            .headers(remote_headers.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), expected);
+    }
+    for (vid_path, expected) in [(staged_vid, 200u16), (outside_vid, 403)] {
+        let clean_vid = elves_core::strip_verbatim_prefix(&vid_path, false);
+        let mut item =
+            json!({"type": "userMessage", "content": [{"type": "localVideo", "path": clean_vid}]});
+        crate::video::attach_item(controller, &mut item, None);
+        let url_tail = item["remoteVideos"][0]["url"].as_str().unwrap();
+        let resp = client
+            .get(format!("{}{url_tail}", server.origin))
+            .headers(remote_headers.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), expected);
+    }
+}
+
+#[tokio::test]
+async fn p0_remote_redacts_environment_paths_and_blocks_desktop_only_host_actions() {
+    let (_fixture, _state_dir, _repo, remote_state, remote_headers) =
+        writable_remote_workspace_fixture().await;
+    let server = spawn_workspace_http_server(&remote_state).await;
+    let client = crate::tests::local_no_proxy_client();
+    let base = &server.origin;
+
+    // 1. /api/settings/environments 对远程端将所有非空宿主机路径字段脱敏为 redacted:<16hex>
+    let env_resp = client
+        .post(format!("{base}/api/settings/environments"))
+        .header("Origin", base)
+        .headers(remote_headers.clone())
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(env_resp.status().as_u16(), 200);
+    let env_json: Value = env_resp.json().await.unwrap();
+    for env_item in env_json["environments"].as_array().into_iter().flatten() {
+        for key in ["home", "codexHome", "claudeHome", "claudeExecutable"] {
+            if let Some(val) = env_item[key].as_str().filter(|s| !s.is_empty()) {
+                assert!(
+                    val.starts_with("redacted:") && val.len() == "redacted:".len() + 16,
+                    "远程环境字段 {key} 未脱敏: {val}"
+                );
+            }
+        }
+        if let Some(execs) = env_item["executables"].as_object() {
+            for (k, v) in execs {
+                if let Some(val) = v.as_str().filter(|s| !s.is_empty()) {
+                    assert!(
+                        val.starts_with("redacted:"),
+                        "远程环境 executables.{k} 未脱敏: {val}"
+                    );
+                }
+            }
+        }
+    }
+    for inst in env_json["instances"].as_array().into_iter().flatten() {
+        if let Some(val) = inst["executable"].as_str().filter(|s| !s.is_empty()) {
+            assert!(
+                val.starts_with("redacted:"),
+                "远程实例 executable 未脱敏: {val}"
+            );
+        }
+    }
+
+    // 2. /api/workspace/open-browser 与 /api/settings/instance 的 install/upgrade/login/logout 对远程可写端一律 403
+    let open_browser_resp = client
+        .post(format!("{base}/api/workspace/open-browser"))
+        .header("Origin", base)
+        .headers(remote_headers.clone())
+        .json(&json!({"threadId": "thread-1", "path": "AGENTS.md"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(open_browser_resp.status().as_u16(), 403);
+
+    for op in ["install", "upgrade", "login", "logout"] {
+        let op_resp = client
+            .post(format!("{base}/api/settings/instance"))
+            .header("Origin", base)
+            .headers(remote_headers.clone())
+            .json(&json!({"instanceId": "codex:local", "operation": op}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            op_resp.status().as_u16(),
+            403,
+            "远程端 operation={op} 必须被 DesktopOnly 门禁 403 拒绝"
+        );
+    }
+}
+
+#[tokio::test]
+async fn p0_stage2_hardens_git_staged_mention_search_wsl_aliases_and_secret_precision() {
+    let (_fixture, state_dir, repo, remote_state, _remote_headers) =
+        writable_remote_workspace_fixture().await;
+    let controller = &repo.authorization.controller;
+    let (desktop_state, desktop_auth) = attach_coexisting_desktop_device(controller).await;
+
+    // 1. 禁区精细化：项目内共享 .claude/settings.json、.npmrc、.pypirc、.cargo/config.toml 放行；
+    //    项目内 .claude/settings.local.json、oauth_creds.json 与用户主目录备份/凭据一律拦截。
+    std::fs::create_dir_all(repo.root.join(".claude")).unwrap();
+    std::fs::create_dir_all(repo.root.join(".cargo")).unwrap();
+    for (rel, body) in [
+        (".claude/settings.json", "{\"team\":true}\n"),
+        (".claude/settings.local.json", "{\"token\":\"secret\"}\n"),
+        (".npmrc", "shamefully-hoist=true\n"),
+        (".pypirc", "[distutils]\n"),
+        (".cargo/config.toml", "[build]\n"),
+        ("oauth_creds.json", "{\"refresh_token\":\"secret\"}\n"),
+    ] {
+        std::fs::write(repo.root.join(rel), body).unwrap();
+    }
+
+    for allowed_rel in [
+        ".claude/settings.json",
+        ".npmrc",
+        ".pypirc",
+        ".cargo/config.toml",
+    ] {
+        let ok = file_value(
+            &remote_state,
+            repo.authorization.device.clone(),
+            json!({"threadId": "thread-1", "path": allowed_rel}),
+        )
+        .await;
+        assert!(ok.is_ok(), "项目内普通工程文件不应误杀: {allowed_rel}");
+    }
+    for denied_rel in [".claude/settings.local.json", "oauth_creds.json"] {
+        let err = file_value(
+            &remote_state,
+            repo.authorization.device.clone(),
+            json!({"threadId": "thread-1", "path": denied_rel}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status_code(), 403, "远程端必须拦截: {denied_rel}");
+    }
+
+    // 2. Git staged 分区与变更列表同样受 PathAccessPolicy 拦截，且 live 缓存与 hot_change_statuses 严格按桌面/远程作用域隔离
+    assert!(
+        git_unchecked(
+            &repo.root,
+            &[
+                "add",
+                ".claude/settings.local.json",
+                "oauth_creds.json",
+                ".npmrc"
+            ],
+            4096,
+        )
+        .await
+        .unwrap()
+        .success
+    );
+    let remote_changes = changes_value(
+        &remote_state,
+        repo.authorization.device.clone(),
+        json!({"threadId": "thread-1", "live": true}),
+    )
+    .await
+    .unwrap();
+    let listed_paths: Vec<&str> = remote_changes["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item["path"].as_str())
+        .collect();
+    assert!(!listed_paths.contains(&".claude/settings.local.json"));
+    assert!(!listed_paths.contains(&"oauth_creds.json"));
+    assert!(listed_paths.contains(&".npmrc"));
+
+    let remote_hot = controller
+        .workspace
+        .changes()
+        .hot_change_statuses(&repo.root, false)
+        .await
+        .expect("hot_change_statuses 必须命中带 remote 作用域前缀的 live 列表缓存");
+    assert!(remote_hot.contains_key(".npmrc"));
+    assert!(!remote_hot.contains_key(".claude/settings.local.json"));
+    assert!(
+        controller
+            .workspace
+            .changes()
+            .hot_change_statuses(&repo.root, true)
+            .await
+            .is_none(),
+        "桌面端 hot_change_statuses 不得串读远程端列表缓存"
+    );
+
+    // 先由桌面端查看 .claude/settings.local.json 写入 desktop 作用域 live 缓存，远程端不得命中或绕过
+    assert!(
+        change_value(
+            &desktop_state,
+            desktop_auth.device.clone(),
+            json!({"threadId": "thread-1", "section": "staged", "path": ".claude/settings.local.json", "live": true}),
+        )
+        .await
+        .is_ok()
+    );
+    let remote_staged_err = change_value(
+        &remote_state,
+        repo.authorization.device.clone(),
+        json!({"threadId": "thread-1", "section": "staged", "path": ".claude/settings.local.json", "live": true}),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(remote_staged_err.status_code(), 403 | 409),
+        "远程端不得经 staged 或桌面 live 缓存读取机密变更: {remote_staged_err:?}"
+    );
+    // 直接调用底层 Repository::detail 绕过 snapshot 列表同样必须 403
+    let direct_staged_entry = ChangeEntry {
+        path: ".claude/settings.local.json".into(),
+        old_path: None,
+        status: "A".into(),
+        section: "staged".into(),
+    };
+    assert_eq!(
+        repo.detail(&direct_staged_entry)
+            .await
+            .unwrap_err()
+            .status_code(),
+        403
+    );
+
+    // 3. mention_search（含工作区内链接别名目录）、paths_exist(includeDirectories: true) 与 resolve_strict_workspace_targets_batch 全闭环
+    let alias_claude = repo.root.join("alias-claude");
+    #[cfg(unix)]
+    let alias_created =
+        std::os::unix::fs::symlink(repo.root.join(".claude"), &alias_claude).is_ok();
+    #[cfg(windows)]
+    let alias_created = create_windows_junction(&alias_claude, &repo.root.join(".claude"));
+    assert!(
+        alias_created,
+        "应能创建指向工作区内 .claude 的目录链接以验证子树策略校验"
+    );
+
+    let mention_res = mention_search_value(
+        &remote_state,
+        repo.authorization.device.clone(),
+        json!({"threadId": "thread-1", "query": "oauth_creds"}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        mention_res["items"]
+            .as_array()
+            .is_some_and(|items| items.is_empty()),
+        "mention_search 不得暴露 oauth_creds.json"
+    );
+    let alias_mention_res = mention_search_value(
+        &remote_state,
+        repo.authorization.device.clone(),
+        json!({"threadId": "thread-1", "query": "settings.local.json"}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        alias_mention_res["items"]
+            .as_array()
+            .is_some_and(|items| items.is_empty()),
+        "工作区内指向 .claude 的别名链接目录不得在 mention_search 中暴露 settings.local.json"
+    );
+    let exist_res = paths_exist_value(
+        &remote_state,
+        repo.authorization.device.clone(),
+        json!({
+            "threadId": "thread-1",
+            "includeDirectories": true,
+            "paths": [
+                ".claude/settings.local.json",
+                "alias-claude/settings.local.json",
+                ".claude/settings.json",
+                "oauth_creds.json"
+            ]
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(exist_res["results"][".claude/settings.local.json"], false);
+    assert_eq!(
+        exist_res["results"]["alias-claude/settings.local.json"],
+        false
+    );
+    assert_eq!(exist_res["results"]["oauth_creds.json"], false);
+    assert_eq!(exist_res["results"][".claude/settings.json"], true);
+    let _ = std::fs::remove_dir(&alias_claude);
+
+    let batch_resolved = resolve_strict_workspace_targets_batch(
+        repo.root.clone(),
+        vec![
+            (".claude/settings.local.json".into(), Some(false)),
+            ("oauth_creds.json".into(), Some(false)),
+            (".claude/settings.json".into(), Some(false)),
+        ],
+        &repo.authorization,
+    )
+    .await
+    .unwrap();
+    let batch_rels: Vec<&str> = batch_resolved.iter().map(|(r, _)| r.as_str()).collect();
+    assert_eq!(batch_rels, vec![".claude/settings.json"]);
+
+    // 4. 冷启磁盘 wsl-environments-cache.json 回退 + 词法段折叠 + WSL UNC 别名禁区命中
+    let persisted_wsl = json!([{
+        "id": "wsl:Ubuntu",
+        "label": "WSL · Ubuntu",
+        "distribution": "Ubuntu",
+        "user": "alice",
+        "home": "/home/alice",
+        "claudeExecutable": "/home/alice/.local/bin/claude",
+        "executables": { "claude": "/home/alice/.local/bin/claude" },
+        "configured": false,
+        "error": null,
+        "codexHome": "/home/alice/my-codex",
+        "claudeHome": "/home/alice/my-claude",
+        "probedUserMode": "default"
+    }]);
+    std::fs::write(
+        state_dir.path().join("wsl-environments-cache.json"),
+        serde_json::to_vec(&persisted_wsl).unwrap(),
+    )
+    .unwrap();
+    let remote_policy = path_security::PathAccessPolicy::for_workspace_request(
+        &remote_state,
+        None,
+        Some(&repo.root),
+        &repo.authorization,
+    )
+    .await;
+    assert!(
+        remote_policy.denies_lexical_target(&repo.root, ".claude/./settings.local.json")
+            && remote_policy
+                .denies_lexical_target(&repo.root, ".claude//sub/../settings.local.json"),
+        "词法段折叠必须拦截含 . / .. / // 的敏感相对路径变体"
+    );
+    if cfg!(windows) {
+        for denied_path in [
+            r"\\wsl$\Ubuntu\home\alice\my-claude\settings.json",
+            r"\\wsl.localhost\UBUNTU\home\alice\my-codex\auth.json",
+            r"\\wsl$\UBUNTU\home\alice\my-codex\.env.local",
+            r"\\wsl$\UBUNTU\home\alice\my-codex\.\sub\..\.env.local",
+            r"\\wsl.localhost\Ubuntu\home\alice\.claude.json.backup.1700000000",
+            r"\\wsl.localhost\Ubuntu\home\alice\.npmrc",
+            r"\\wsl.localhost\Ubuntu\home\alice\.config\antigravity\app_storage.json",
+            r"\\wsl.localhost\Ubuntu\home\alice\.gemini\credentials.json",
+        ] {
+            assert!(
+                remote_policy.denies_lexical_path(Path::new(denied_path)),
+                "WSL 别名与补漏凭据必须命中远程机密禁区: {denied_path}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn p0_stage3_hardens_skill_scan_isolation_linked_dir_listing_and_state_dir_overlap() {
+    let (_fixture, state_dir, repo, remote_state, remote_headers) =
+        writable_remote_workspace_fixture().await;
+    let controller = &repo.authorization.controller;
+    controller
+        .engines
+        .codex()
+        .add_local_folder(&repo.root.to_string_lossy())
+        .await
+        .unwrap();
+
+    // 1. P0-1 防护：业务仓库 `skills/*` 指向未授信外部目录的链接不得污染全局 `trusted_roots`
+    let outside_wrap = tempfile::tempdir().unwrap();
+    let outside_dir = std::fs::canonicalize(outside_wrap.path()).unwrap();
+    let outside_secret = outside_dir.join("bank.txt");
+    let outside_img = outside_dir.join("leak.png");
+    std::fs::write(&outside_secret, "private-bank-data\n").unwrap();
+    std::fs::write(&outside_img, crate::tests::encode_solid_rgb_png(4, 4)).unwrap();
+
+    let repo_skills_dir = repo.root.join("skills");
+    std::fs::create_dir_all(&repo_skills_dir).unwrap();
+    let evil_skill = repo_skills_dir.join("evil-skill");
+    #[cfg(unix)]
+    let evil_skill_ok = std::os::unix::fs::symlink(&outside_dir, &evil_skill).is_ok();
+    #[cfg(windows)]
+    let evil_skill_ok = create_windows_junction(&evil_skill, &outside_dir);
+    assert!(evil_skill_ok, "应能创建仓库内 skills/evil-skill 链接目录");
+
+    let evil_file_err = file_value(
+        &remote_state,
+        repo.authorization.device.clone(),
+        json!({"threadId": "thread-1", "path": "skills/evil-skill/bank.txt"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        evil_file_err.status_code(),
+        403,
+        "仓库内 skills/* 恶意链接绝不得将未授信目录注入 trusted_roots"
+    );
+
+    let server = spawn_workspace_http_server(&remote_state).await;
+    let client = crate::tests::local_no_proxy_client();
+    let img_id = controller.workspace.register_image_for_test(outside_img);
+    let img_resp = client
+        .get(format!("{}/api/images/{img_id}", server.origin))
+        .headers(remote_headers.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        img_resp.status().as_u16(),
+        403,
+        "仓库内 skills/* 恶意链接不得污染全局 /api/images 物理根白名单"
+    );
+    let _ = std::fs::remove_dir(&evil_skill);
+
+    // 2. P0-2 & P1-3：已注册第二项目下的 `.claude` 经主工作区链接 `ext-claude` 展开（不在 Phase A visited_dirs 中），
+    //    真实触发 Phase B 扫描、parent_canon_cache 记忆化过滤与 project_directory 目录浏览物理路径复核。
+    let second_wrap = tempfile::tempdir().unwrap();
+    let second_proj = std::fs::canonicalize(second_wrap.path()).unwrap();
+    let second_claude = second_proj.join(".claude");
+    std::fs::create_dir_all(&second_claude).unwrap();
+    std::fs::write(
+        second_claude.join("settings.local.json"),
+        "{\"apiKey\":\"secret\"}\n",
+    )
+    .unwrap();
+    std::fs::write(second_claude.join("notes.md"), "# Public Notes\n").unwrap();
+    controller
+        .engines
+        .codex()
+        .add_local_folder(&second_proj.to_string_lossy())
+        .await
+        .unwrap();
+
+    let ext_claude = repo.root.join("ext-claude");
+    #[cfg(unix)]
+    let ext_ok = std::os::unix::fs::symlink(&second_claude, &ext_claude).is_ok();
+    #[cfg(windows)]
+    let ext_ok = create_windows_junction(&ext_claude, &second_claude);
+    assert!(ext_ok, "应能创建指向外部已注册项目 .claude 的目录链接");
+    controller.workspace.path_index().mark_dirty(&repo.root);
+
+    let dir_listing = files_value(
+        &remote_state,
+        repo.authorization.device.clone(),
+        json!({"threadId": "thread-1", "path": "ext-claude"}),
+    )
+    .await
+    .unwrap();
+    let listed_names: Vec<&str> = dir_listing["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item["name"].as_str())
+        .collect();
+    assert!(
+        !listed_names.contains(&"settings.local.json"),
+        "远程目录列表浏览链接目录时必须隐藏受保护凭据文件: {listed_names:?}"
+    );
+    assert!(
+        listed_names.contains(&"notes.md"),
+        "远程目录列表浏览受信任链接目录时应保留普通文件: {listed_names:?}"
+    );
+
+    let dir_preview = file_value(
+        &remote_state,
+        repo.authorization.device.clone(),
+        json!({"threadId": "thread-1", "path": "ext-claude"}),
+    )
+    .await
+    .unwrap();
+    let preview_names: Vec<&str> = dir_preview["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item["name"].as_str())
+        .collect();
+    assert!(!preview_names.contains(&"settings.local.json"));
+    assert!(preview_names.contains(&"notes.md"));
+
+    let search_secret = files_value(
+        &remote_state,
+        repo.authorization.device.clone(),
+        json!({"threadId": "thread-1", "query": "settings.local"}),
+    )
+    .await
+    .unwrap();
+    let secret_paths: Vec<&str> = search_secret["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item["path"].as_str())
+        .collect();
+    assert!(
+        !secret_paths.contains(&"ext-claude/settings.local.json"),
+        "Phase B + parent_canon_cache 必须在文件搜索中拦截外部链接目录下的凭据文件: {secret_paths:?}"
+    );
+
+    let search_notes = files_value(
+        &remote_state,
+        repo.authorization.device.clone(),
+        json!({"threadId": "thread-1", "query": "notes.md"}),
+    )
+    .await
+    .unwrap();
+    let notes_paths: Vec<&str> = search_notes["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item["path"].as_str())
+        .collect();
+    assert!(
+        notes_paths.contains(&"ext-claude/notes.md"),
+        "确认 Phase B 真实展开了 ext-claude 链接子树（非空过）: {notes_paths:?}"
+    );
+
+    let mention_secret = mention_search_value(
+        &remote_state,
+        repo.authorization.device.clone(),
+        json!({"threadId": "thread-1", "query": "settings.local"}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        mention_secret["items"]
+            .as_array()
+            .is_some_and(|items| items.is_empty()),
+        "mention_search 不得暴露链接目录内的 settings.local.json"
+    );
+    let _ = std::fs::remove_dir(&ext_claude);
+
+    // 3. P1-1 自定义 state_dir 位于工作区下时，`root_overlaps_state_dir` 与热路径过滤均严防状态目录任意文件泄露
+    let state_parent = std::fs::canonicalize(state_dir.path())
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let state_dir_name = std::fs::canonicalize(state_dir.path())
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let remote_policy = path_security::PathAccessPolicy::for_workspace_request(
+        &remote_state,
+        None,
+        Some(&state_parent),
+        &repo.authorization,
+    )
+    .await;
+    assert!(
+        remote_policy.root_overlaps_state_dir(&state_parent),
+        "包含自定义 state_dir 的父目录必须命中 root_overlaps_state_dir"
+    );
+    assert!(
+        !remote_policy.root_overlaps_state_dir(&repo.root),
+        "与 state_dir 无重叠的普通工作区不应触发 root_overlaps_state_dir"
+    );
+    let mut overlap_filter = WorkspaceIndexEntryFilter::new(&state_parent, &remote_policy);
+    let custom_state_entry = index_service::IndexedPathEntry::new(
+        format!("{state_dir_name}/custom-unlisted-secret.dat"),
+        64,
+        false,
+        false,
+        true,
+        false,
+    );
+    assert!(
+        !overlap_filter.is_allowed(&custom_state_entry),
+        "自定义 state_dir 下的任意非标准名文件在 WorkspaceIndexEntryFilter 中也必须拦截"
+    );
+}

@@ -358,12 +358,13 @@ async fn resolve_file(
         relative,
         requested: requested.to_owned(),
     };
-    tokio::task::spawn_blocking(move || {
-        super::workspace::open_in_file_path(&file.root, &file.relative)?;
-        Ok(Some(file))
-    })
-    .await
-    .map_err(|_| ApiError::new(503, "无法确认所选文件"))?
+    crate::workspace::path_security::PathAccessPolicy::desktop()
+        .run_blocking(move || {
+            super::workspace::open_in_file_path(&file.root, &file.relative)?;
+            Ok(Some(file))
+        })
+        .await
+        .map_err(|_| ApiError::new(503, "无法确认所选文件"))?
 }
 
 fn response(value: Value) -> Response {
@@ -685,7 +686,7 @@ pub(super) async fn targets_value(
     if !available(state, &device) {
         return Err(ApiError::new(403, DESKTOP_ONLY));
     }
-    let authorization = state.controller.authorization(device, None);
+    let authorization = state.authorization(device, None);
     authorization
         .check()
         .await
@@ -707,46 +708,49 @@ pub(super) async fn targets_value(
     } else {
         (None, None)
     };
-    let result = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
-        let targets: Vec<_> = if let Some(file_target) = file.as_ref() {
-            // 文件右键菜单：按真实内容区分文本类与非文本类，只列适用打开程序；目录/会话/项目菜单走下方 else 保持全量应用不变。
-            let is_text_like =
-                super::workspace::file_open_in_is_text(&file_target.root, &file_target.relative)?;
-            // Default app 跟随本次已通过 resolve_file 校验的原文件；不同文件的关联图标不能互用。
-            let path = file_target.root.join(&file_target.relative);
-            build_file_target_entries(
-                applications(single_file_root(&root, Some(file_target)), None, None),
-                is_text_like,
-                (cfg!(windows) || cfg!(target_os = "macos")).then_some(path.as_path()),
-            )
-        } else {
-            applications(&root, wsl_shell.as_ref(), cli_session.as_ref())
-                .into_iter()
-                .map(|app| {
-                    let mut value = target_entry(app.target, app.label, application_icon(&app));
-                    if target_spec(app.target)
-                        .is_some_and(|spec| matches!(spec.kind, TargetKind::SessionCli(_)))
-                        && let Some(occupancy) = occupancy
-                    {
-                        // 仅实例 CLI 会话入口携带会话占用状态；纯 WSL 终端入口只进系统 shell，不参与会话占用锁定。
-                        value["occupancy"] = json!(occupancy.as_str());
-                    }
-                    value
-                })
-                .collect()
-        };
-        // 只公开应用 ID、名称、程序图标 PNG 和原生确认的目录，不向网页暴露安装路径。
-        let root_text = strip_verbatim_prefix(&root, false)
-            .to_string_lossy()
-            .into_owned();
-        let mut value = json!({"ok": true, "root": root_text, "targets": targets});
-        if let Some(file) = file {
-            value["path"] = json!(file.requested);
-        }
-        Ok(value)
-    })
-    .await
-    .map_err(|_| ApiError::new(503, "无法检测可用的工作区应用"))??;
+    let result = crate::workspace::path_security::PathAccessPolicy::desktop()
+        .run_blocking(move || -> Result<Value, ApiError> {
+            let targets: Vec<_> = if let Some(file_target) = file.as_ref() {
+                // 文件右键菜单：按真实内容区分文本类与非文本类，只列适用打开程序；目录/会话/项目菜单走下方 else 保持全量应用不变。
+                let is_text_like = super::workspace::file_open_in_is_text(
+                    &file_target.root,
+                    &file_target.relative,
+                )?;
+                // Default app 跟随本次已通过 resolve_file 校验的原文件；不同文件的关联图标不能互用。
+                let path = file_target.root.join(&file_target.relative);
+                build_file_target_entries(
+                    applications(single_file_root(&root, Some(file_target)), None, None),
+                    is_text_like,
+                    (cfg!(windows) || cfg!(target_os = "macos")).then_some(path.as_path()),
+                )
+            } else {
+                applications(&root, wsl_shell.as_ref(), cli_session.as_ref())
+                    .into_iter()
+                    .map(|app| {
+                        let mut value = target_entry(app.target, app.label, application_icon(&app));
+                        if target_spec(app.target)
+                            .is_some_and(|spec| matches!(spec.kind, TargetKind::SessionCli(_)))
+                            && let Some(occupancy) = occupancy
+                        {
+                            // 仅实例 CLI 会话入口携带会话占用状态；纯 WSL 终端入口只进系统 shell，不参与会话占用锁定。
+                            value["occupancy"] = json!(occupancy.as_str());
+                        }
+                        value
+                    })
+                    .collect()
+            };
+            // 只公开应用 ID、名称、程序图标 PNG 和原生确认的目录，不向网页暴露安装路径。
+            let root_text = strip_verbatim_prefix(&root, false)
+                .to_string_lossy()
+                .into_owned();
+            let mut value = json!({"ok": true, "root": root_text, "targets": targets});
+            if let Some(file) = file {
+                value["path"] = json!(file.requested);
+            }
+            Ok(value)
+        })
+        .await
+        .map_err(|_| ApiError::new(503, "无法检测可用的工作区应用"))??;
     authorization
         .check()
         .await
@@ -772,9 +776,7 @@ pub(super) async fn open(
     if !available(&state, &device) {
         return Err(ApiError::new(403, DESKTOP_ONLY));
     }
-    let authorization = state
-        .controller
-        .authorization(device, Some("openWorkspace"));
+    let authorization = state.authorization(device, Some("openWorkspace"));
     authorization
         .check()
         .await
@@ -838,9 +840,7 @@ pub(super) async fn open_agy_onboarding(
             "仅 Elves 本机客户端支持打开 Antigravity 引导终端",
         ));
     }
-    let authorization = state
-        .controller
-        .authorization(device, Some("openAgyOnboarding"));
+    let authorization = state.authorization(device, Some("openAgyOnboarding"));
     authorization
         .check()
         .await

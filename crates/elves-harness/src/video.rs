@@ -139,12 +139,15 @@ fn registered(state: &WebState, id: &str) -> Result<Video, ApiError> {
         .ok_or_else(|| ApiError::new(404, "视频不存在或已过期"))
 }
 
-async fn local_file(video: &Video) -> Result<(PathBuf, std::fs::Metadata), ApiError> {
+async fn local_file(
+    video: &Video,
+    policy: &crate::workspace::path_security::PathAccessPolicy,
+) -> Result<(PathBuf, std::fs::Metadata), ApiError> {
     let path = tokio::fs::canonicalize(&video.path)
         .await
         .map_err(|_| ApiError::new(404, "视频文件不存在或无法读取"))?;
-    if !super::canonical_media_path_is_allowed(&path) {
-        return Err(ApiError::new(403, "视频不在本机固定磁盘"));
+    if !policy.allows_canonical_media(&path) {
+        return Err(ApiError::new(403, "视频不在当前允许的授权目录范围内"));
     }
     let metadata = tokio::fs::metadata(&path)
         .await
@@ -164,7 +167,9 @@ pub(super) async fn content(
 ) -> Result<Response, ApiError> {
     let device = super::authorized(&state, &headers).await?;
     let video = registered(&state, &id)?;
-    let (path, metadata) = local_file(&video).await?;
+    let policy =
+        crate::workspace::path_security::PathAccessPolicy::for_media_request(&state, &device).await;
+    let (path, metadata) = local_file(&video, &policy).await?;
     stream_local_video(
         &state, device, &id, path, metadata, video.mime, method, &headers,
     )
@@ -216,7 +221,6 @@ pub(super) async fn stream_local_video(
         .await
         .map_err(|_| ApiError::new(503, "无法读取视频片段"))?;
     state
-        .controller
         .authorization(device, None)
         .check()
         .await
@@ -326,7 +330,9 @@ pub(super) async fn poster(
 ) -> Result<Response, ApiError> {
     let device = super::authorized(&state, &headers).await?;
     let video = registered(&state, &id)?;
-    let (path, metadata) = local_file(&video).await?;
+    let policy =
+        crate::workspace::path_security::PathAccessPolicy::for_media_request(&state, &device).await;
+    let (path, metadata) = local_file(&video, &policy).await?;
     poster_response_for_path(&state, device, &id, path, &metadata, &headers).await
 }
 
@@ -364,7 +370,6 @@ pub(super) async fn poster_response_for_path(
     .await
     .map_err(|_| ApiError::new(503, "无法生成视频预览"))?;
     state
-        .controller
         .authorization(device, None)
         .check()
         .await

@@ -106,13 +106,19 @@ impl Registry {
     }
 
     /// 尝试零阻塞复用变更页热缓存中的 Git 变更路径及状态映射；未命中或正持锁刷新时返回 `None`，
-    /// 绝不阻塞 `@` 模糊检索等待慢速全量 Git 变更扫描。
-    pub(super) async fn hot_change_statuses(&self, root: &Path) -> Option<HashMap<String, String>> {
+    /// 绝不阻塞 `@` 模糊检索等待慢速全量 Git 变更扫描。按桌面/远程作用域隔离缓存键，防止跨端命中或泄露敏感变更状态。
+    pub(super) async fn hot_change_statuses(
+        &self,
+        root: &Path,
+        desktop: bool,
+    ) -> Option<HashMap<String, String>> {
         let entry = self.inner.entries.lock().await.get(root).cloned()?;
         let cache = entry.cache.try_lock().ok()?;
         let generation = entry.generation.load(Ordering::Acquire);
-        let cached = ["list:true", "list:false"].into_iter().find_map(|key| {
-            cache.get(key).filter(|item| {
+        let scope = if desktop { "desktop" } else { "remote" };
+        let scoped_keys = [format!("{scope}:list:true"), format!("{scope}:list:false")];
+        let cached = scoped_keys.iter().find_map(|key| {
+            cache.get(key.as_str()).filter(|item| {
                 item.generation == generation
                     && item.at.elapsed() < Duration::from_millis(item.max_age_ms)
             })

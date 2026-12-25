@@ -177,19 +177,21 @@ pub(super) async fn repository_in_workspace(
 ) -> Result<Repository, ApiError> {
     let root = root.to_owned();
     let relative = relative.to_owned();
-    let selected = tokio::task::spawn_blocking(move || {
-        let selected = if relative.is_empty() {
-            root
-        } else {
-            safe_local_path(&root, &relative)?
-        };
-        if !has_repository_marker(&selected) {
-            return Err(ApiError::new(409, "仓库目录已变化，请刷新变更列表"));
-        }
-        Ok(selected)
-    })
-    .await
-    .map_err(|_| ApiError::new(503, "无法读取所选仓库目录"))??;
+    let policy = PathAccessPolicy::from_authorization(authorization, None, Some(&root)).await;
+    let selected = policy
+        .run_blocking(move || {
+            let selected = if relative.is_empty() {
+                root
+            } else {
+                safe_local_path(&root, &relative)?
+            };
+            if !has_repository_marker(&selected) {
+                return Err(ApiError::new(409, "仓库目录已变化，请刷新变更列表"));
+            }
+            Ok(selected)
+        })
+        .await
+        .map_err(|_| ApiError::new(503, "无法读取所选仓库目录"))??;
     let repository = Repository::discover(selected.clone(), authorization.clone()).await?;
     if repository.root != selected {
         return Err(ApiError::new(409, "仓库归属已变化，请刷新变更列表"));
@@ -629,6 +631,16 @@ impl Repository {
                     || diff.entry_has_content_change(&entry.path)
             });
         }
+        // 按当前请求级路径信任策略过滤机密禁区条目（含 oauth_creds.json 与远程凭据路径），
+        // 避免远程变更列表暴露受保护配置文件。
+        let policy = self.path_policy().await;
+        snapshot.files.retain(|entry| {
+            !policy.denies_lexical_target(&self.root, &entry.path)
+                && entry
+                    .old_path
+                    .as_deref()
+                    .is_none_or(|old| !policy.denies_lexical_target(&self.root, old))
+        });
         Ok(snapshot)
     }
 
@@ -806,23 +818,68 @@ impl Repository {
             .map_err(crate::authorization_error)?;
         let root = self.root.clone();
         let path = path.to_owned();
-        tokio::task::spawn_blocking(move || {
-            if git_symlink {
-                read_symlink_or_local(&root, &path)
-            } else if tracked_file {
-                read_tracked_local(&root, &path)
-            } else {
-                read_local(&root, &path)
+        let policy =
+            PathAccessPolicy::from_authorization(&self.authorization, None, Some(&self.root)).await;
+        policy
+            .run_blocking(move || {
+                if git_symlink {
+                    read_symlink_or_local(&root, &path)
+                } else if tracked_file {
+                    read_tracked_local(&root, &path)
+                } else {
+                    read_local(&root, &path)
+                }
+            })
+            .await
+            .map_err(|_| ApiError::new(503, "无法读取工作目录文件"))?
+    }
+
+    async fn path_policy(&self) -> PathAccessPolicy {
+        PathAccessPolicy::from_authorization(&self.authorization, None, Some(&self.root)).await
+    }
+
+    async fn verify_change_entry_allowed(
+        &self,
+        policy: &PathAccessPolicy,
+        entry: &ChangeEntry,
+    ) -> Result<(), ApiError> {
+        let mut paths = vec![entry.path.clone()];
+        if let Some(old_path) = entry.old_path.as_deref()
+            && old_path != entry.path
+        {
+            paths.push(old_path.to_owned());
+        }
+        for rel in &paths {
+            if policy.denies_lexical_target(&self.root, rel) {
+                return Err(ApiError::new(403, "不允许访问受保护的凭据或配置路径"));
             }
-        })
-        .await
-        .map_err(|_| ApiError::new(503, "无法读取工作目录文件"))?
+        }
+        // 若对应工作树路径在盘上存在（含软链接/NTFS Junction），同步校验规范化物理目标仍满足当前策略，
+        // 阻断经 staged blob / git diff 读取受保护或越界目标。
+        let root = self.root.clone();
+        let policy_check = policy.clone();
+        policy
+            .run_blocking(move || {
+                for rel in paths {
+                    let candidate = root.join(&rel);
+                    if let Ok(canonical) = std::fs::canonicalize(&candidate)
+                        && !policy_check.allows_canonical(&root, &canonical)
+                    {
+                        return Err(ApiError::new(403, "不允许访问受保护或超出授权范围的路径"));
+                    }
+                }
+                Ok::<_, ApiError>(())
+            })
+            .await
+            .map_err(|_| ApiError::new(503, "无法校验变更文件权限"))?
     }
 
     pub(super) async fn load_change_sides(
         &self,
         entry: &ChangeEntry,
     ) -> Result<ChangeSides, ApiError> {
+        let policy = self.path_policy().await;
+        self.verify_change_entry_allowed(&policy, entry).await?;
         let old_path = entry.old_path.as_deref().unwrap_or(&entry.path);
         let conflict = entry.status == "U";
         let (before_blob, after_blob) = match entry.section.as_str() {
@@ -927,6 +984,8 @@ impl Repository {
     }
 
     pub(super) async fn detail(&self, entry: &ChangeEntry) -> Result<Value, ApiError> {
+        let policy = self.path_policy().await;
+        self.verify_change_entry_allowed(&policy, entry).await?;
         let old_path = entry.old_path.as_deref().unwrap_or(&entry.path);
         let conflict = entry.status == "U";
         let ChangeSides {
@@ -1029,15 +1088,16 @@ impl Repository {
                 .map_err(crate::authorization_error)?;
             let root = self.root.clone();
             let path = entry.path.clone();
-            let current = tokio::task::spawn_blocking(move || {
-                if tracked_file {
-                    tracked_local_stamp(&root, &path)
-                } else {
-                    local_stamp(&root, &path)
-                }
-            })
-            .await
-            .map_err(|_| ApiError::new(503, "无法校验文件状态"))??;
+            let current = policy
+                .run_blocking(move || {
+                    if tracked_file {
+                        tracked_local_stamp(&root, &path)
+                    } else {
+                        local_stamp(&root, &path)
+                    }
+                })
+                .await
+                .map_err(|_| ApiError::new(503, "无法校验文件状态"))??;
             if current.as_ref() != Some(stamp) {
                 return Err(ApiError::new(409, "文件内容在读取期间更新，请刷新后重试"));
             }

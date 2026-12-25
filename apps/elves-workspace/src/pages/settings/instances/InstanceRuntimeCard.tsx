@@ -586,6 +586,8 @@ export interface InstanceRuntimeCardProps {
   readOnly: boolean;
   readOnlyReason?: string;
   canWrite: boolean;
+  /** 仅 Elves 本机桌面客户端允许执行宿主机 CLI 安装与升级（P0-4 边界收口）。 */
+  canManageRuntime?: boolean;
   runtimeOp: InstanceRuntimeOpState;
   onCheckUpdate: () => void;
   onUpgrade: () => void;
@@ -627,6 +629,7 @@ function resolveVersionDescription(
   op: InstanceRuntimeOpState,
   isReadOnly: boolean,
   readOnlyReason: string | undefined,
+  hostRuntimeAllowed: boolean,
   f: RuntimeDerivedFlags,
 ): VersionDescriptionMeta {
   if (f.isChecking) return { text: "正在查询新版本…", tone: "info", showLogDetail: false };
@@ -651,7 +654,11 @@ function resolveVersionDescription(
   if (op.phase === "error") return { text: op.message || "操作失败，请稍后重试。", tone: "danger", showLogDetail: Boolean(op.output) };
   if (f.isUninstalled) {
     return {
-      text: isReadOnly ? readOnlyReason || "当前为只读访问，无法执行安装。" : runtime.installDescription || "本机尚未安装此 CLI，点击右侧一键安装。",
+      text: isReadOnly
+        ? readOnlyReason || "当前为只读访问，无法执行安装。"
+        : !hostRuntimeAllowed
+          ? "请在 Elves 本机客户端安装此 CLI。"
+          : runtime.installDescription || "本机尚未安装此 CLI，点击右侧一键安装。",
       tone: "muted",
       showLogDetail: false,
     };
@@ -660,6 +667,15 @@ function resolveVersionDescription(
   if (f.isMissing) return { text: runtime.versionError || "未检测到可用的 CLI 可执行文件，请先安装对应 CLI。", tone: "warning", showLogDetail: false };
   if (f.isBlocked) return { text: runtime.blockedReason || "当前存在运行中的会话，请稍后再升级。", tone: "warning", showLogDetail: false };
   if (isReadOnly) return { text: readOnlyReason || "当前为只读访问，仅支持查看版本信息。", tone: "muted", showLogDetail: false };
+  // 远程端触发 Codex 两步「检查更新」且确认已是最新版时，优先显示本次检查成功反馈，避免被静态本机提示掩盖。
+  if (op.phase === "success" && op.message && !f.hasUpdate && !runtime.versionError) {
+    return { text: op.message, tone: "success", showLogDetail: false };
+  }
+  if (!hostRuntimeAllowed) {
+    return f.hasUpdate
+      ? { text: `发现新版本 ${formatVersionText(runtime.latestVersion)}，请在 Elves 本机客户端执行升级。`, tone: "info", showLogDetail: false }
+      : { text: "安装与升级操作仅支持在 Elves 本机客户端执行。", tone: "muted", showLogDetail: false };
+  }
   if (f.hasUpdate) return { text: `发现新版本 ${formatVersionText(runtime.latestVersion)}，点击右侧标签开始升级。`, tone: "success", showLogDetail: false };
   if (runtime.versionError) return { text: runtime.versionError, tone: "warning", showLogDetail: false };
   if (op.phase === "success" && op.message) return { text: op.message, tone: "success", showLogDetail: false };
@@ -676,12 +692,13 @@ function RuntimeActionTag(props: {
   runtimeOp: InstanceRuntimeOpState;
   readOnly: boolean;
   canWrite: boolean;
+  hostRuntimeAllowed: boolean;
   flags: RuntimeDerivedFlags;
   onCheckUpdate: () => void;
   onUpgrade: () => void;
   onInstall: () => void;
 }) {
-  const { instanceLabel, runtime, runtimeOp, readOnly, canWrite, flags, onCheckUpdate, onUpgrade, onInstall } = props;
+  const { instanceLabel, runtime, runtimeOp, readOnly, canWrite, hostRuntimeAllowed, flags, onCheckUpdate, onUpgrade, onInstall } = props;
   if (flags.isChecking || flags.isUpgrading || flags.isInstalling) {
     // 按 6072e9be6 恢复（LP-0708）：旧位置 assets/harness/features/settings/instance-settings.js:1814
     const busyText = flags.isChecking ? "检查中…" : flags.isInstalling ? "安装中…" : "升级中…";
@@ -708,6 +725,13 @@ function RuntimeActionTag(props: {
           只读
         </Badge>
       );
+    if (!hostRuntimeAllowed) {
+      return (
+        <Badge size="sm" variant="warning">
+          未安装
+        </Badge>
+      );
+    }
     if (flags.isInstallable && flags.hasMatchingRetryError) {
       // 按 6072e9be6 恢复（LP-0200）：旧位置 assets/harness/features/settings/instance-settings.js:1827-1838
       return (
@@ -770,6 +794,43 @@ function RuntimeActionTag(props: {
         只读
       </Badge>
     );
+  if (!hostRuntimeAllowed) {
+    if (runtime.updateStrategy === "two-step" && !flags.hasUpdate) {
+      if (flags.hasMatchingRetryError && runtimeOp.failedAction === "check") {
+        return (
+          <Button
+            id="settings-general-version-action"
+            variant="danger-soft"
+            size="sm"
+            disabled={!canWrite}
+            leadingIcon={<Icon name="refresh" size="1em" />}
+            onClick={onCheckUpdate}
+            className="instance-version-tag instance-version-tag--retry"
+          >
+            重试检查
+          </Button>
+        );
+      }
+      return (
+        <Button
+          id="settings-general-version-action"
+          variant="secondary"
+          size="sm"
+          aria-label="检查当前实例的新版本"
+          disabled={!canWrite}
+          onClick={onCheckUpdate}
+          className="instance-version-tag"
+        >
+          检查更新
+        </Button>
+      );
+    }
+    return (
+      <Badge size="sm" variant="neutral">
+        仅本机可升级
+      </Badge>
+    );
+  }
   if (flags.hasMatchingRetryError) {
     // 按 6072e9be6 恢复（LP-0200）：旧位置 assets/harness/features/settings/instance-settings.js:1865-1878
     const isCheckRetry = runtimeOp.failedAction === "check";
@@ -849,6 +910,7 @@ export function InstanceRuntimeCard(props: InstanceRuntimeCardProps) {
     readOnly,
     readOnlyReason,
     canWrite,
+    canManageRuntime,
     runtimeOp,
     onCheckUpdate,
     onUpgrade,
@@ -895,7 +957,8 @@ export function InstanceRuntimeCard(props: InstanceRuntimeCardProps) {
     hasMatchingRetryError,
   };
 
-  const descMeta = resolveVersionDescription(backend, runtime, runtimeOp, readOnly, readOnlyReason, flags);
+  const hostRuntimeAllowed = canManageRuntime !== false;
+  const descMeta = resolveVersionDescription(backend, runtime, runtimeOp, readOnly, readOnlyReason, hostRuntimeAllowed, flags);
 
   const handleCopyPath = async () => {
     if (!runtime.path) return;
@@ -952,6 +1015,7 @@ export function InstanceRuntimeCard(props: InstanceRuntimeCardProps) {
                   runtimeOp={runtimeOp}
                   readOnly={readOnly}
                   canWrite={canWrite}
+                  hostRuntimeAllowed={hostRuntimeAllowed}
                   flags={flags}
                   onCheckUpdate={onCheckUpdate}
                   onUpgrade={onUpgrade}

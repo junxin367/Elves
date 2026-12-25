@@ -63,7 +63,8 @@ pub(super) fn scan_phase_b_links(
                         child_ignored,
                         within_ws,
                         true,
-                    ),
+                    )
+                    .with_leaf_symlink(true),
                     limits,
                 );
             }
@@ -88,7 +89,8 @@ pub(super) fn scan_phase_b_links(
                         child_ignored,
                         within_ws,
                         true,
-                    ),
+                    )
+                    .with_leaf_symlink(true),
                     limits,
                 );
                 if visited_dirs.insert(canonical_dir_key(&canon_dir)) {
@@ -175,6 +177,8 @@ pub(super) fn scan_phase_b_links(
                         true,
                         dir_ignored,
                     );
+                    // Phase B 链接子树产出的所有后代目录均将 `is_symlink` 置为 true（语义为“条目自身或任一祖先路径穿过了符号链接/重解析点”），
+                    // 确保下游 `paths-exist` 自动跳过热快照且 `workspace_index_entry_allowed` 强制复核物理规范路径。
                     push_entry_within_limits(
                         build,
                         IndexedPathEntry::new(
@@ -183,8 +187,9 @@ pub(super) fn scan_phase_b_links(
                             true,
                             child_ignored,
                             within_ws,
-                            is_symlink,
-                        ),
+                            true,
+                        )
+                        .with_leaf_symlink(is_symlink),
                         limits,
                     );
                     if visited_dirs.insert(canonical_dir_key(&canon_dir)) {
@@ -209,6 +214,8 @@ pub(super) fn scan_phase_b_links(
                         false,
                         dir_ignored,
                     );
+                    // Phase B 链接子树产出的所有后代文件均将 `is_symlink` 置为 true（语义为“条目自身或任一祖先路径穿过了符号链接/重解析点”），
+                    // 阻断工作区内指向 `.claude`/`.ssh`/`.elves` 的别名目录链接在索引搜索与 `paths-exist` 中绕过物理策略校验。
                     push_entry_within_limits(
                         build,
                         IndexedPathEntry::new(
@@ -217,8 +224,9 @@ pub(super) fn scan_phase_b_links(
                             false,
                             child_ignored,
                             within_ws,
-                            is_symlink,
-                        ),
+                            true,
+                        )
+                        .with_leaf_symlink(is_symlink),
                         limits,
                     );
                 }

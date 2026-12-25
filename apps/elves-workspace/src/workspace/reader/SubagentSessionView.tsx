@@ -550,7 +550,8 @@ export function SubagentSessionView(props: SubagentSessionViewProps) {
       onCopyMessageText={text => onCopyText?.(text)}
       onCopyCode={code => onCopyText?.(code)}
       onOpenFileLink={onOpenFile ? (path, line, opts) => onOpenFile(path, line, opts?.projectId ?? undefined) : undefined}
-      onOpenBrowser={path => subagentFileMenu.openBrowser(path)}
+      // P0-4 安全边界：远程网页/PWA 不传递宿主机默认浏览器回调，仅本机桌面端与 Android 容器保留该入口。
+      onOpenBrowser={isDesktopClient || isAndroidContainer ? path => subagentFileMenu.openBrowser(path) : undefined}
       getFileMenuOptions={subagentFileMenu.getFileMenuOptions}
       prefetchFileContextMenu={subagentFileMenu.prefetchFileContextMenu}
       verifyImplicitFileRefs={verifyImplicitFileRefs}

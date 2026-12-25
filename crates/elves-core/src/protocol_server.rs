@@ -15,8 +15,9 @@ use anyhow::Context;
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::ws::WebSocketUpgrade;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
 use axum::http::{HeaderMap as AxumHeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use serde_json::json;
@@ -125,8 +126,66 @@ pub fn build_router(gateway: Arc<Gateway>) -> Router {
         .route("/v1/v1/models", models_route())
         .route("/codex/v1/models", models_route())
         .fallback(any(handle_unknown_route))
+        .layer(middleware::from_fn(browser_cross_origin_middleware))
         .layer(DefaultBodyLimit::max(MAX_PROXY_HTTP_BODY_BYTES))
         .with_state(gateway)
+}
+
+/// 阻断浏览器网页跨站盗刷与探测本地/局域网协议代理（P0-2 架构加固）：
+/// 挂载于协议代理全局路由中间件，本地代理仅面向无 `Origin` / 无浏览器 Fetch Metadata 头的原生 CLI 与 SDK 开放，
+/// 一律不注入 `Access-Control-Allow-*` 响应头，并对 `OPTIONS` 预检、携带 `Origin` 头或携带 `Sec-Fetch-Site` 头的
+/// 所有 HTTP / WebSocket / 未知路由请求直接返回 `403`。
+async fn browser_cross_origin_middleware(request: Request, next: Next) -> Response {
+    let remote_addr = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| *addr);
+    if let Some(rejected) = check_browser_cross_origin(
+        request.headers(),
+        request.method(),
+        request.uri().path(),
+        remote_addr,
+    ) {
+        return rejected;
+    }
+    next.run(request).await
+}
+
+fn check_browser_cross_origin(
+    headers: &AxumHeaderMap,
+    method: &Method,
+    path: &str,
+    remote_addr: Option<SocketAddr>,
+) -> Option<Response> {
+    let has_origin = headers.contains_key(axum::http::header::ORIGIN);
+    let has_sec_fetch_site = headers.contains_key("sec-fetch-site");
+    if method != Method::OPTIONS && !has_origin && !has_sec_fetch_site {
+        return None;
+    }
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "helper.browser_origin_rejected",
+        json!({
+            "method": method.as_str(),
+            "path": path,
+            "remote_addr": remote_addr.map(|addr| addr.to_string()).unwrap_or_default(),
+            "has_origin": has_origin,
+            "has_sec_fetch_site": has_sec_fetch_site,
+        }),
+    );
+    let body = serde_json::to_vec(&json!({
+        "error": {
+            "code": "browser_origin_forbidden",
+            "message": "Elves 本地协议代理拒绝来自浏览器网页的跨源请求"
+        }
+    }))
+    .unwrap_or_default();
+    Some(
+        Response::builder()
+            .status(StatusCode::FORBIDDEN)
+            .header("content-type", "application/json; charset=utf-8")
+            .body(Body::from(body))
+            .unwrap(),
+    )
 }
 
 fn check_lan_access(
@@ -176,13 +235,13 @@ fn check_lan_access(
         "error": {"code": code, "message": message}
     }))
     .unwrap_or_default();
-    let mut resp = Response::builder()
-        .status(StatusCode::FORBIDDEN)
-        .header("content-type", "application/json; charset=utf-8")
-        .body(Body::from(body))
-        .unwrap();
-    append_cors_headers(resp.headers_mut());
-    Some(resp)
+    Some(
+        Response::builder()
+            .status(StatusCode::FORBIDDEN)
+            .header("content-type", "application/json; charset=utf-8")
+            .body(Body::from(body))
+            .unwrap(),
+    )
 }
 
 async fn handle_responses_get_ws(
@@ -199,14 +258,12 @@ async fn handle_responses_get_ws(
         return rejected;
     }
     let Ok(ws) = ws else {
-        let mut resp = (
+        return (
             StatusCode::METHOD_NOT_ALLOWED,
             [("content-type", "application/json; charset=utf-8")],
             r#"{"error":{"code":"method_not_allowed","message":"Use POST for HTTP or Upgrade: websocket for WebSocket."}}"#,
         )
             .into_response();
-        append_cors_headers(resp.headers_mut());
-        return resp;
     };
 
     let converted_headers = convert_headers(&headers);
@@ -341,13 +398,11 @@ async fn dispatch_model_post(
                 "error": {"code": code, "message": message}
             }))
             .unwrap_or_default();
-            let mut resp = Response::builder()
+            return Response::builder()
                 .status(status)
                 .header("content-type", "application/json; charset=utf-8")
                 .body(Body::from(payload))
                 .unwrap();
-            append_cors_headers(resp.headers_mut());
-            return resp;
         }
     };
     let path = match uri.query() {
@@ -443,30 +498,17 @@ async fn handle_models_get(
     into_axum_response(gw_resp)
 }
 
-async fn handle_cors_preflight(
-    State(gateway): State<Arc<Gateway>>,
-    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
-    uri: Uri,
-) -> Response {
-    let path = uri.path().to_string();
-    if let Some(rejected) = check_lan_access(&gateway, remote_addr, &Method::OPTIONS, &path, false)
-    {
-        return rejected;
-    }
-    let mut resp = StatusCode::NO_CONTENT.into_response();
-    append_cors_headers(resp.headers_mut());
-    resp
+async fn handle_cors_preflight() -> Response {
+    StatusCode::FORBIDDEN.into_response()
 }
 
 async fn handle_unknown_route() -> Response {
-    let mut resp = (
+    (
         StatusCode::NOT_FOUND,
         [("content-type", "application/json; charset=utf-8")],
         r#"{"error":{"message":"Unknown proxy endpoint"}}"#,
     )
-        .into_response();
-    append_cors_headers(resp.headers_mut());
-    resp
+        .into_response()
 }
 
 fn into_axum_response(gw_resp: GatewayResponse) -> Response {
@@ -489,11 +531,9 @@ fn into_axum_response(gw_resp: GatewayResponse) -> Response {
                     builder = builder.header(name, val);
                 }
             }
-            let mut resp = builder
+            builder
                 .body(Body::from(body))
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-            append_cors_headers(resp.headers_mut());
-            resp
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
         GatewayResponse::Stream {
             status,
@@ -521,25 +561,11 @@ fn into_axum_response(gw_resp: GatewayResponse) -> Response {
                     builder = builder.header(name, val);
                 }
             }
-            let mut resp = builder
+            builder
                 .body(Body::from_stream(stream))
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-            append_cors_headers(resp.headers_mut());
-            resp
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
     }
-}
-
-fn append_cors_headers(headers: &mut AxumHeaderMap) {
-    headers.insert("access-control-allow-origin", HeaderValue::from_static("*"));
-    headers.insert(
-        "access-control-allow-methods",
-        HeaderValue::from_static("GET, POST, OPTIONS"),
-    );
-    headers.insert(
-        "access-control-allow-headers",
-        HeaderValue::from_static("*"),
-    );
 }
 
 fn convert_headers(headers: &AxumHeaderMap) -> tokio_tungstenite::tungstenite::http::HeaderMap {
@@ -621,5 +647,123 @@ mod tests {
             mixed_case.headers().get("x-request-id").unwrap(),
             "req_stream_1"
         );
+    }
+
+    #[tokio::test]
+    async fn local_proxy_blocks_browser_cross_origin_and_preflight_but_allows_cli() {
+        let runtime = start_on_port(&BackendSettings::default(), 0).await.unwrap();
+        let addr = runtime.bound_addr();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. OPTIONS 浏览器 CORS 预检请求一律 403 且不返回任何 Access-Control-Allow-Origin 头。
+        let preflight = client
+            .request(
+                reqwest::Method::OPTIONS,
+                format!("http://{addr}/v1/chat/completions"),
+            )
+            .header("Origin", "https://evil.example")
+            .header("Access-Control-Request-Method", "POST")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(preflight.status(), reqwest::StatusCode::FORBIDDEN);
+        assert!(
+            preflight
+                .headers()
+                .get("access-control-allow-origin")
+                .is_none()
+        );
+
+        // 2. 携带浏览器 Origin 头的 HTTP / WebSocket 请求（含 Origin: null 沙箱 iframe）均被 403 拦截。
+        for origin in ["https://evil.example", "http://localhost:3000", "null"] {
+            let get_models = client
+                .get(format!("http://{addr}/v1/models"))
+                .header("Origin", origin)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                get_models.status(),
+                reqwest::StatusCode::FORBIDDEN,
+                "origin={origin}"
+            );
+            assert!(
+                get_models
+                    .headers()
+                    .get("access-control-allow-origin")
+                    .is_none()
+            );
+
+            let post_chat = client
+                .post(format!("http://{addr}/v1/chat/completions"))
+                .header("Origin", origin)
+                .json(&json!({"model": "gpt-test", "messages": []}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                post_chat.status(),
+                reqwest::StatusCode::FORBIDDEN,
+                "origin={origin}"
+            );
+
+            use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+            let mut ws_req = format!("ws://{addr}/v1/responses")
+                .into_client_request()
+                .unwrap();
+            ws_req
+                .headers_mut()
+                .insert("Origin", origin.parse().unwrap());
+            let ws_err = tokio_tungstenite::connect_async(ws_req).await.unwrap_err();
+            match ws_err {
+                tokio_tungstenite::tungstenite::Error::Http(resp) => {
+                    assert_eq!(resp.status().as_u16(), 403, "ws origin={origin}");
+                }
+                other => panic!("expected HTTP 403 on WS upgrade, got {other:?}"),
+            }
+        }
+
+        // 2b. 不带 Origin 头但携带浏览器 Fetch Metadata（Sec-Fetch-Site）的跨站探测/表单请求同样 403 拦截。
+        for site in ["cross-site", "same-site"] {
+            let get_probe = client
+                .get(format!("http://{addr}/v1/models"))
+                .header("Sec-Fetch-Site", site)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                get_probe.status(),
+                reqwest::StatusCode::FORBIDDEN,
+                "sec-fetch-site={site}"
+            );
+            let post_probe = client
+                .post(format!("http://{addr}/v1/chat/completions"))
+                .header("Sec-Fetch-Site", site)
+                .json(&json!({"model": "gpt-test", "messages": []}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                post_probe.status(),
+                reqwest::StatusCode::FORBIDDEN,
+                "post sec-fetch-site={site}"
+            );
+        }
+
+        // 3. 不携带 Origin 与 Sec-Fetch-Site 头的原生 CLI 请求不被跨源门禁误杀（未配置渠道时按网关正常返回非 403 或模型列表 200）。
+        let cli_models = client
+            .get(format!("http://{addr}/v1/models"))
+            .send()
+            .await
+            .unwrap();
+        assert_ne!(cli_models.status(), reqwest::StatusCode::FORBIDDEN);
+        assert!(
+            cli_models
+                .headers()
+                .get("access-control-allow-origin")
+                .is_none()
+        );
+
+        runtime.shutdown().await;
     }
 }

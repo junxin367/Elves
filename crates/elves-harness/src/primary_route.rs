@@ -1108,7 +1108,9 @@ mod tests {
             json!([origin, "https://second.ngrok-free.app"])
         );
         let cookie_header = cookie.split(';').next().unwrap();
-        let image_path = directory.path().join("http-preview.png");
+        let staged_dir = directory.path().join("desktop-input-files");
+        std::fs::create_dir_all(&staged_dir).unwrap();
+        let image_path = staged_dir.join("http-preview.png");
         image::RgbaImage::from_pixel(64, 48, image::Rgba([40, 120, 200, 255]))
             .save(&image_path)
             .unwrap();
@@ -1142,7 +1144,7 @@ mod tests {
             assert_eq!(cached.status(), 304);
             image_etag = Some(etag);
         }
-        let video_path = directory.path().join("http-video.mp4");
+        let video_path = directory.path().join("desktop-input-files/http-video.mp4");
         let video_bytes: Vec<u8> = (0..2048).map(|value| (value % 251) as u8).collect();
         std::fs::write(&video_path, &video_bytes).unwrap();
         let mut video_item =

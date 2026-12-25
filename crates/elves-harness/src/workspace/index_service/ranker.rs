@@ -25,15 +25,17 @@ pub(crate) struct RankedSearchOutcome {
     pub(crate) cancelled: bool,
 }
 
-pub(crate) struct RankSearchParams<'a, F>
+pub(crate) struct RankSearchParams<'a, F, A>
 where
     F: Fn(&str) -> bool,
+    A: FnMut(&IndexedPathEntry) -> bool,
 {
     pub(crate) consumer: SearchConsumer,
     pub(crate) query: &'a str,
     pub(crate) limit: usize,
     pub(crate) include_ignored: bool,
     pub(crate) is_changed: F,
+    pub(crate) is_allowed: A,
     pub(crate) cancelled: Option<&'a AtomicBool>,
 }
 
@@ -71,21 +73,22 @@ impl<'a> PreparedQueryToken<'a> {
     }
 }
 
-pub(crate) fn rank_entries<F>(
+pub(crate) fn rank_entries<F, A>(
     entries: &[IndexedPathEntry],
-    params: RankSearchParams<'_, F>,
+    mut params: RankSearchParams<'_, F, A>,
 ) -> RankedSearchOutcome
 where
     F: Fn(&str) -> bool,
+    A: FnMut(&IndexedPathEntry) -> bool,
 {
     let normalized = params.query.trim().replace('\\', "/");
     let without_dot = normalized.strip_prefix("./").unwrap_or(&normalized);
 
     if without_dot.trim_matches('/').is_empty() {
         if params.consumer == SearchConsumer::FilesPanel && !normalized.is_empty() {
-            return rank_root_level_only(entries, &params);
+            return rank_root_level_only(entries, &mut params);
         }
-        return rank_empty_query(entries, &params);
+        return rank_empty_query(entries, &mut params);
     }
 
     let query_lower = fold_lowercase(without_dot);
@@ -94,7 +97,7 @@ where
         .filter_map(PreparedQueryToken::new)
         .collect();
     if tokens.is_empty() {
-        return rank_empty_query(entries, &params);
+        return rank_empty_query(entries, &mut params);
     }
 
     let allow_full_subsequence = params.consumer == SearchConsumer::MentionPopup;
@@ -123,6 +126,9 @@ where
         let Some(raw_score) = score_entry_tokens(entry, &tokens, allow_full_subsequence) else {
             continue;
         };
+        if !(params.is_allowed)(entry) {
+            continue;
+        }
         let changed_bonus = if (params.is_changed)(entry.path()) {
             25
         } else {
@@ -183,17 +189,31 @@ where
 }
 
 /// 当用户在文件面板仅输入 `/` 或 `./` 时的边界保护：仅展示工作区顶层条目（`depth == 0`），避免倾泻全仓数万深层文件触发假截断告警。
-fn rank_root_level_only<F>(
+fn rank_root_level_only<F, A>(
     entries: &[IndexedPathEntry],
-    params: &RankSearchParams<'_, F>,
+    params: &mut RankSearchParams<'_, F, A>,
 ) -> RankedSearchOutcome
 where
     F: Fn(&str) -> bool,
+    A: FnMut(&IndexedPathEntry) -> bool,
 {
     let mut ranked: Vec<(bool, bool, usize)> = Vec::new();
     let mut ignored_match_count = 0usize;
     for (idx, entry) in entries.iter().enumerate() {
-        if entry.depth() != 0 {
+        if idx & 1023 == 1023
+            && params
+                .cancelled
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return RankedSearchOutcome {
+                indices: Vec::new(),
+                total_matches: 0,
+                ignored_match_count: 0,
+                auto_included_ignored: false,
+                cancelled: true,
+            };
+        }
+        if entry.depth() != 0 || !(params.is_allowed)(entry) {
             continue;
         }
         if entry.is_ignored() {
@@ -222,19 +242,33 @@ where
     }
 }
 
-fn rank_empty_query<F>(
+fn rank_empty_query<F, A>(
     entries: &[IndexedPathEntry],
-    params: &RankSearchParams<'_, F>,
+    params: &mut RankSearchParams<'_, F, A>,
 ) -> RankedSearchOutcome
 where
     F: Fn(&str) -> bool,
+    A: FnMut(&IndexedPathEntry) -> bool,
 {
     let strict_within_ws = params.consumer == SearchConsumer::MentionPopup;
     let mut ranked: Vec<(u8, usize, bool, usize)> = Vec::new();
     let mut ignored_match_count = 0usize;
 
     for (idx, entry) in entries.iter().enumerate() {
-        if strict_within_ws && !entry.is_within_workspace() {
+        if idx & 1023 == 1023
+            && params
+                .cancelled
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return RankedSearchOutcome {
+                indices: Vec::new(),
+                total_matches: 0,
+                ignored_match_count: 0,
+                auto_included_ignored: false,
+                cancelled: true,
+            };
+        }
+        if (strict_within_ws && !entry.is_within_workspace()) || !(params.is_allowed)(entry) {
             continue;
         }
         if entry.is_ignored() {

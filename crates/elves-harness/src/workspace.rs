@@ -30,6 +30,7 @@ mod fs_policy;
 pub(crate) mod html_preview;
 pub(crate) mod index_service;
 pub(super) mod live;
+pub(crate) mod path_security;
 pub(super) mod preview;
 
 use fs_policy::{
@@ -37,6 +38,7 @@ use fs_policy::{
     probe_strict_workspace_kind, resolve_branch_dir, safe_local_path, tracked_local_target,
 };
 pub(crate) use index_service::WorkspaceIndexService;
+use path_security::{PathAccessPolicy, is_potentially_sensitive_relative};
 
 const MAX_STATUS_BYTES: usize = 2 * 1024 * 1024;
 const MAX_FILES: usize = 2_000;
@@ -419,7 +421,7 @@ pub(super) async fn context_value(
     device: crate::Device,
     payload: Value,
 ) -> Result<Value, ApiError> {
-    let authorization = state.controller.authorization(device, None);
+    let authorization = state.authorization(device, None);
     authorization
         .check()
         .await
@@ -457,7 +459,7 @@ pub(super) async fn changes_value(
     device: crate::Device,
     payload: Value,
 ) -> Result<Value, ApiError> {
-    let authorization = state.controller.authorization(device, None);
+    let authorization = state.authorization(device, None);
     authorization
         .check()
         .await
@@ -469,6 +471,11 @@ pub(super) async fn changes_value(
         Some(_) => return Err(ApiError::new(400, "多仓库读取选项无效")),
     };
     let cwd = super::workspace_context(state, &payload, &authorization).await?;
+    let cache_scope = if authorization.is_desktop_channel() {
+        "desktop"
+    } else {
+        "remote"
+    };
     let result = tokio::time::timeout(REQUEST_TIMEOUT, async {
         let (live, fresh) = live_options(&payload)?;
         if live {
@@ -479,7 +486,7 @@ pub(super) async fn changes_value(
                 .changes()
                 .read(
                     root.clone(),
-                    format!("list:{all_repositories}"),
+                    format!("{cache_scope}:list:{all_repositories}"),
                     fresh,
                     std::sync::Arc::downgrade(&state.controller),
                     || async {
@@ -568,7 +575,7 @@ pub(super) async fn change_value(
     device: crate::Device,
     payload: Value,
 ) -> Result<Value, ApiError> {
-    let authorization = state.controller.authorization(device, None);
+    let authorization = state.authorization(device, None);
     authorization
         .check()
         .await
@@ -594,6 +601,11 @@ pub(super) async fn change_value(
         .ok_or_else(|| ApiError::new(400, "变更分区无效"))?
         .to_owned();
     let cwd = super::workspace_context(state, &payload, &authorization).await?;
+    let cache_scope = if authorization.is_desktop_channel() {
+        "desktop"
+    } else {
+        "remote"
+    };
     let result = tokio::time::timeout(REQUEST_TIMEOUT, async {
         let (live, fresh) = live_options(&payload)?;
         let live_root = if live {
@@ -601,7 +613,8 @@ pub(super) async fn change_value(
         } else {
             None
         };
-        let key = serde_json::to_string(&("detail", &repository, &section, &path)).unwrap();
+        let key =
+            serde_json::to_string(&(cache_scope, "detail", &repository, &section, &path)).unwrap();
         let read = || async {
             let workspace_root = if repository.is_some() {
                 Some(resolve_workspace_root(cwd.clone(), &authorization).await?)
@@ -707,9 +720,14 @@ pub(super) async fn open_browser(
     Json(payload): Json<Value>,
 ) -> Result<Response, ApiError> {
     let device = super::authorized(&state, &headers).await?;
-    let authorization = state
-        .controller
-        .authorization(device, Some("openFileInBrowser"));
+    // 用户要求统一收口宿主机应用唤醒边界（P0-4）：系统默认浏览器打开与 Open in 一致，仅向 Elves 本机客户端开放。
+    if !super::open_in::available(&state, &device) {
+        return Err(ApiError::new(
+            403,
+            "仅 Elves 本机客户端支持调用系统默认浏览器打开文件",
+        ));
+    }
+    let authorization = state.authorization(device, Some("openFileInBrowser"));
     authorization
         .check()
         .await
@@ -737,7 +755,15 @@ pub(super) async fn open_browser(
             &authorization,
         )
         .await?;
-        tokio::task::spawn_blocking(move || local_browser_file_url(&root, &path))
+        let policy = PathAccessPolicy::for_workspace_request(
+            &state,
+            Some(&context),
+            Some(&root),
+            &authorization,
+        )
+        .await;
+        policy
+            .run_blocking(move || local_browser_file_url(&root, &path))
             .await
             .map_err(|_| ApiError::new(503, "无法确认项目文件路径"))?
     })
@@ -915,7 +941,7 @@ pub(super) async fn file_capabilities_value(
     device: crate::Device,
     payload: Value,
 ) -> Result<Value, ApiError> {
-    let authorization = state.controller.authorization(device, None);
+    let authorization = state.authorization(device, None);
     authorization
         .check()
         .await
@@ -997,10 +1023,17 @@ pub(super) async fn file_capabilities_value(
             };
             let repo_root = repo.root.clone();
             let rel = requested.clone();
+            let policy = PathAccessPolicy::for_workspace_request(
+                state,
+                None,
+                Some(&repo.root),
+                &authorization,
+            )
+            .await;
             // 并行执行 Git 差异可预览判定与磁盘原件能力探测，缩短变更项右键响应耗时。
             let (preview_res, disk_res) = tokio::join!(
                 repo.change_can_preview(&requested, &section),
-                tokio::task::spawn_blocking(move || probe_disk_capabilities_json(&repo_root, &rel))
+                policy.run_blocking(move || probe_disk_capabilities_json(&repo_root, &rel))
             );
             let can_preview = match preview_res {
                 Ok(value) => value,
@@ -1036,10 +1069,17 @@ pub(super) async fn file_capabilities_value(
                 Err(error) => return Err(error),
             };
         let rel_for_quote = relative.clone();
-        let mut caps =
-            tokio::task::spawn_blocking(move || probe_disk_capabilities_json(&root, &relative))
-                .await
-                .map_err(|_| ApiError::new(503, "无法确认文件能力"))??;
+        let policy = PathAccessPolicy::for_workspace_request(
+            state,
+            Some(&context),
+            Some(&root),
+            &authorization,
+        )
+        .await;
+        let mut caps = policy
+            .run_blocking(move || probe_disk_capabilities_json(&root, &relative))
+            .await
+            .map_err(|_| ApiError::new(503, "无法确认文件能力"))??;
         if let Some(obj) = caps.as_object_mut() {
             // OPT-011：向右键菜单权威透出工作区内外边界与工作区根相对路径（项目外严禁返回路径防泄漏），
             // 解决 Git 子目录会话正文链接相对路径基准错位及目录/文件区分问题。
@@ -1189,6 +1229,10 @@ fn evaluate_paths_exist_batch_with_options(
     let mut raw_harness_roots = Some(harness_roots);
     let mut prepared_harness_roots: Option<Vec<(PathBuf, Option<PathBuf>)>> = None;
     let mut canonical_workspace_root: Option<Option<PathBuf>> = None;
+    let active_policy = path_security::current_thread_policy();
+    let root_denied =
+        !active_policy.is_desktop() && active_policy.denies_lexical_path(workspace_root);
+    let root_overlaps_state_dir = active_policy.root_overlaps_state_dir(workspace_root);
 
     let mut map = serde_json::Map::with_capacity(classified.len());
     let mut kinds = if include_directories {
@@ -1201,11 +1245,14 @@ fn evaluate_paths_exist_batch_with_options(
             return Err(ApiError::new(503, "路径存在性校验超时，请稍后重试"));
         }
         if include_directories {
-            if let ClassifiedPathExistTarget::Workspace(ref relative) = target
+            if !root_denied
+                && !root_overlaps_state_dir
+                && let ClassifiedPathExistTarget::Workspace(ref relative) = target
                 && let Some(entry) =
                     hot_snapshot.and_then(|snapshot| snapshot.lookup_relative(relative))
                 && entry.is_within_workspace()
                 && !entry.is_symlink()
+                && !is_potentially_sensitive_relative(relative)
             {
                 let kind_label = if entry.is_dir() { "directory" } else { "file" };
                 map.insert(requested.clone(), Value::Bool(true));
@@ -1214,14 +1261,18 @@ fn evaluate_paths_exist_batch_with_options(
             }
             let kind = match target {
                 ClassifiedPathExistTarget::Workspace(relative) => {
-                    let canon_opt = canonical_workspace_root.get_or_insert_with(|| {
-                        std::fs::canonicalize(workspace_root)
-                            .ok()
-                            .filter(|canon| canon.is_dir())
-                    });
-                    canon_opt.as_deref().and_then(|canon_root| {
-                        probe_strict_workspace_kind(workspace_root, canon_root, &relative)
-                    })
+                    if root_denied {
+                        None
+                    } else {
+                        let canon_opt = canonical_workspace_root.get_or_insert_with(|| {
+                            std::fs::canonicalize(workspace_root)
+                                .ok()
+                                .filter(|canon| canon.is_dir())
+                        });
+                        canon_opt.as_deref().and_then(|canon_root| {
+                            probe_strict_workspace_kind(workspace_root, canon_root, &relative)
+                        })
+                    }
                 }
                 ClassifiedPathExistTarget::ExternalAbsolute(_)
                 | ClassifiedPathExistTarget::Invalid => None,
@@ -1243,9 +1294,14 @@ fn evaluate_paths_exist_batch_with_options(
         }
         let exists = match target {
             ClassifiedPathExistTarget::Workspace(relative) => {
-                if let Some(entry) =
-                    hot_snapshot.and_then(|snapshot| snapshot.lookup_relative(&relative))
+                if root_denied {
+                    false
+                } else if !root_overlaps_state_dir
+                    && let Some(entry) =
+                        hot_snapshot.and_then(|snapshot| snapshot.lookup_relative(&relative))
                     && !entry.is_symlink()
+                    && entry.is_within_workspace()
+                    && !is_potentially_sensitive_relative(&relative)
                 {
                     !entry.is_dir()
                 } else {
@@ -1316,13 +1372,13 @@ fn try_resolve_paths_exist_all_hot(
         match target {
             ClassifiedPathExistTarget::Workspace(relative) => {
                 let entry = snapshot.lookup_relative(relative)?;
-                if entry.is_symlink() {
+                if entry.is_symlink()
+                    || !entry.is_within_workspace()
+                    || is_potentially_sensitive_relative(relative)
+                {
                     return None;
                 }
                 if include_directories {
-                    if !entry.is_within_workspace() {
-                        return None;
-                    }
                     let kind_label = if entry.is_dir() { "directory" } else { "file" };
                     map.insert(requested.clone(), Value::Bool(true));
                     kinds.insert(requested.clone(), Value::String(kind_label.to_owned()));
@@ -1351,7 +1407,7 @@ pub(super) async fn paths_exist_value(
     device: crate::Device,
     payload: Value,
 ) -> Result<Value, ApiError> {
-    let authorization = state.controller.authorization(device, None);
+    let authorization = state.authorization(device, None);
     authorization
         .check()
         .await
@@ -1439,7 +1495,18 @@ pub(super) async fn paths_exist_value(
             .workspace
             .path_index()
             .peek_fresh(&workspace_root, current_topo);
-        if let Some(ref snapshot) = hot_snapshot
+        let policy = PathAccessPolicy::for_workspace_request(
+            state,
+            Some(&context),
+            Some(&workspace_root),
+            &authorization,
+        )
+        .await;
+        let root_denied = !policy.is_desktop() && policy.denies_lexical_path(&workspace_root);
+        let root_overlaps_state_dir = policy.root_overlaps_state_dir(&workspace_root);
+        if !root_denied
+            && !root_overlaps_state_dir
+            && let Some(ref snapshot) = hot_snapshot
             && let Some(resolved) =
                 try_resolve_paths_exist_all_hot(&classified, include_directories, snapshot)
         {
@@ -1456,21 +1523,22 @@ pub(super) async fn paths_exist_value(
         let cancelled = Arc::new(AtomicBool::new(false));
         let _cancel_guard = CancelGuard(cancelled.clone());
         let local_unrestricted = is_local_desktop(&authorization);
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            evaluate_paths_exist_batch_with_options(
-                &workspace_root,
-                harness_roots,
-                classified,
-                local_unrestricted,
-                include_directories,
-                hot_snapshot.as_ref(),
-                &cancelled,
-                deadline,
-            )
-        })
-        .await
-        .map_err(|_| ApiError::new(503, "无法确认路径存在性"))?
+        policy
+            .run_blocking(move || {
+                let _permit = permit;
+                evaluate_paths_exist_batch_with_options(
+                    &workspace_root,
+                    harness_roots,
+                    classified,
+                    local_unrestricted,
+                    include_directories,
+                    hot_snapshot.as_ref(),
+                    &cancelled,
+                    deadline,
+                )
+            })
+            .await
+            .map_err(|_| ApiError::new(503, "无法确认路径存在性"))?
     })
     .await
     .map_err(|_| ApiError::new(503, "路径存在性校验超时，请稍后重试"))??;
@@ -1559,7 +1627,7 @@ pub(super) async fn view(
         return Err(ApiError::new(400, "文件路径无效"));
     }
     let device = super::authorized(&state, &headers).await?;
-    let authorization = state.controller.authorization(device, None);
+    let authorization = state.authorization(device, None);
     authorization
         .check()
         .await
@@ -1577,24 +1645,32 @@ pub(super) async fn view(
             &authorization,
         )
         .await?;
-        tokio::task::spawn_blocking(move || {
-            let side = read_local(&root, &path)?;
-            if !side.exists() {
-                return Err(ApiError::new(404, "文件不存在或已被删除"));
-            }
-            if side.is_unsupported() {
-                return Err(ApiError::new(
-                    422,
-                    "目录或操作系统特殊文件不能在浏览器中打开",
-                ));
-            }
-            if side.is_truncated() {
-                return Err(ApiError::new(413, "文件超过 4 MiB，暂不提供浏览器打开"));
-            }
-            Ok((path, side.into_bytes()))
-        })
-        .await
-        .map_err(|_| ApiError::new(503, "读取项目文件失败"))?
+        let policy = PathAccessPolicy::for_workspace_request(
+            &state,
+            Some(&context),
+            Some(&root),
+            &authorization,
+        )
+        .await;
+        policy
+            .run_blocking(move || {
+                let side = read_local(&root, &path)?;
+                if !side.exists() {
+                    return Err(ApiError::new(404, "文件不存在或已被删除"));
+                }
+                if side.is_unsupported() {
+                    return Err(ApiError::new(
+                        422,
+                        "目录或操作系统特殊文件不能在浏览器中打开",
+                    ));
+                }
+                if side.is_truncated() {
+                    return Err(ApiError::new(413, "文件超过 4 MiB，暂不提供浏览器打开"));
+                }
+                Ok((path, side.into_bytes()))
+            })
+            .await
+            .map_err(|_| ApiError::new(503, "读取项目文件失败"))?
     })
     .await
     .map_err(|_| ApiError::new(504, "读取项目文件超时，请重试"))??;
@@ -1649,7 +1725,7 @@ async fn browse_workspace_value(
     payload: Value,
     content: bool,
 ) -> Result<Value, ApiError> {
-    let authorization = state.controller.authorization(device, None);
+    let authorization = state.authorization(device, None);
     authorization
         .check()
         .await
@@ -1684,31 +1760,40 @@ async fn browse_workspace_value(
             &authorization,
         )
         .await?;
+        let policy = PathAccessPolicy::for_workspace_request(
+            state,
+            Some(&context),
+            Some(&root),
+            &authorization,
+        )
+        .await;
         let watch = live::FileWatch::start(state, &payload, &root, outside_workspace).await?;
         // 架构级分流：文件检索独立走统一 `WorkspaceIndexService` 内存快照与可取消打分快路径，
         // 不再在每次按键搜索时拉起 `branch_metadata` 与 `populate_directory_branches` 子仓库 Git 子进程。
         if !content && !query.trim().is_empty() {
-            let value = search_workspace_files_fast(state, &root, &query, include_ignored).await?;
+            let value =
+                search_workspace_files_fast(state, &root, &query, include_ignored, &policy).await?;
             return Ok::<_, ApiError>(watch.attach(value));
         }
-        let (mut value, root, branch_directory) = tokio::task::spawn_blocking(move || {
-            let mut value = if content {
-                project_file_content(&root, &path)?
-            } else {
-                project_directory(&root, &path)?
-            };
-            if content && let Some(obj) = value.as_object_mut() {
-                // OPT-011 隐私边界：由后端权威告知前端当前目标是否位于项目工作区外（含本机任意文件与引擎目录文件），
-                // 防止项目外文件划词被误标为当前工作区相对路径。
-                obj.insert("outsideWorkspace".into(), json!(outside_workspace));
-            }
-            // 复用 fs_policy::resolve_branch_dir 统一计算文件/目录的 Git 分支解析物理目录。
-            let branch_directory =
-                resolve_branch_dir(&root, &path, !content || value["kind"] == "directory");
-            Ok::<_, ApiError>((value, root, branch_directory))
-        })
-        .await
-        .map_err(|_| ApiError::new(503, "读取项目文件失败"))??;
+        let (mut value, root, branch_directory) = policy
+            .run_blocking(move || {
+                let mut value = if content {
+                    project_file_content(&root, &path)?
+                } else {
+                    project_directory(&root, &path)?
+                };
+                if content && let Some(obj) = value.as_object_mut() {
+                    // OPT-011 隐私边界：由后端权威告知前端当前目标是否位于项目工作区外（含本机任意文件与引擎目录文件），
+                    // 防止项目外文件划词被误标为当前工作区相对路径。
+                    obj.insert("outsideWorkspace".into(), json!(outside_workspace));
+                }
+                // 复用 fs_policy::resolve_branch_dir 统一计算文件/目录的 Git 分支解析物理目录。
+                let branch_directory =
+                    resolve_branch_dir(&root, &path, !content || value["kind"] == "directory");
+                Ok::<_, ApiError>((value, root, branch_directory))
+            })
+            .await
+            .map_err(|_| ApiError::new(503, "读取项目文件失败"))??;
         let (git, ()) = tokio::join!(
             branch_metadata(&branch_directory, &authorization),
             populate_directory_branches(&mut value, &root, &authorization),
@@ -1866,15 +1951,18 @@ async fn resolve_file_target_with_scope(
         Err(_) if local_desktop => Vec::new(),
         Err(error) => return Err(error),
     };
-    tokio::task::spawn_blocking(move || match harness_file_target(&roots, &effective) {
-        Err(error) if local_desktop && error.status_code() == 403 => {
-            local_unrestricted_target(&root, &effective).map(|(r, p)| (r, p, true))
-        }
-        Ok((r, p)) => Ok((r, p, true)),
-        Err(error) => Err(error),
-    })
-    .await
-    .map_err(|_| ApiError::new(503, "无法确认会话引擎文件路径"))?
+    let policy =
+        PathAccessPolicy::from_authorization(authorization, Some(context), Some(&root)).await;
+    policy
+        .run_blocking(move || match harness_file_target(&roots, &effective) {
+            Err(error) if local_desktop && error.status_code() == 403 => {
+                local_unrestricted_target(&root, &effective).map(|(r, p)| (r, p, true))
+            }
+            Ok((r, p)) => Ok((r, p, true)),
+            Err(error) => Err(error),
+        })
+        .await
+        .map_err(|_| ApiError::new(503, "无法确认会话引擎文件路径"))?
 }
 
 /// 跨项目只读单文件兜底校验：当当前工作区与引擎目录均返回 403 且目标为绝对路径时，
@@ -1958,35 +2046,44 @@ pub(super) async fn match_registered_project_absolute_target(
                 None => continue,
             };
         let proj_root_clone = proj_root.clone();
-        let check = tokio::task::spawn_blocking(move || {
-            let rel = project_relative_path(&proj_root_clone, &mapped_for_root, false)?;
-            if rel.is_empty()
-                || rel.split('/').any(|seg| seg.eq_ignore_ascii_case(".git"))
-            {
-                return Err(ApiError::new(403, "不允许访问 .git 内部路径"));
-            }
-            let canon_root = std::fs::canonicalize(&proj_root_clone)
-                .map_err(|_| ApiError::new(404, "项目工作目录不可用"))?;
-            let canon_target = std::fs::canonicalize(proj_root_clone.join(&rel))
-                .map_err(|_| ApiError::new(404, "文件不存在"))?;
-            if !canon_target.starts_with(&canon_root) {
-                return Err(ApiError::new(403, "符号链接目标超出已登记项目范围"));
-            }
-            if canon_target
-                .strip_prefix(&canon_root)
-                .ok()
-                .is_none_or(|stripped| {
-                    stripped.components().any(|comp| {
-                        matches!(comp, std::path::Component::Normal(name) if name.eq_ignore_ascii_case(".git"))
+        let policy =
+            PathAccessPolicy::from_authorization(authorization, None, Some(&proj_root)).await;
+        let check = policy
+            .run_blocking(move || {
+                let rel = project_relative_path(&proj_root_clone, &mapped_for_root, false)?;
+                if rel.is_empty()
+                    || rel.split('/').any(|seg| seg.eq_ignore_ascii_case(".git"))
+                {
+                    return Err(ApiError::new(403, "不允许访问 .git 内部路径"));
+                }
+                if path_security::current_policy_denies_lexical_target(&proj_root_clone, &rel) {
+                    return Err(ApiError::new(403, "不允许访问受保护的凭据或配置路径"));
+                }
+                let canon_root = std::fs::canonicalize(&proj_root_clone)
+                    .map_err(|_| ApiError::new(404, "项目工作目录不可用"))?;
+                let canon_target = std::fs::canonicalize(proj_root_clone.join(&rel))
+                    .map_err(|_| ApiError::new(404, "文件不存在"))?;
+                if !canon_target.starts_with(&canon_root) {
+                    return Err(ApiError::new(403, "符号链接目标超出已登记项目范围"));
+                }
+                if canon_target
+                    .strip_prefix(&canon_root)
+                    .ok()
+                    .is_none_or(|stripped| {
+                        stripped.components().any(|comp| {
+                            matches!(comp, std::path::Component::Normal(name) if name.eq_ignore_ascii_case(".git"))
+                        })
                     })
-                })
-            {
-                return Err(ApiError::new(403, "不允许访问 .git 内部元数据路径"));
-            }
-            let clean_target = strip_windows_verbatim_prefix(canon_target);
-            Ok::<_, ApiError>((proj_root_clone, rel, clean_target))
-        })
-        .await;
+                {
+                    return Err(ApiError::new(403, "不允许访问 .git 内部元数据路径"));
+                }
+                if !canonical_target_allowed(&proj_root_clone, &canon_target) {
+                    return Err(ApiError::new(403, "不允许访问受保护或超出授权范围的路径"));
+                }
+                let clean_target = strip_windows_verbatim_prefix(canon_target);
+                Ok::<_, ApiError>((proj_root_clone, rel, clean_target))
+            })
+            .await;
         if let Ok(Ok(found)) = check {
             return Some(found);
         }
@@ -2112,6 +2209,9 @@ fn resolve_strict_workspace_target_sync(
     {
         return Err(ApiError::new(403, "引用路径超出当前工作区安全范围"));
     }
+    if path_security::current_policy_denies_lexical_target(root, &normalized) {
+        return Err(ApiError::new(403, "不允许引用受保护的凭据或配置路径"));
+    }
     let candidate = root.join(&normalized);
     let canonical_target = std::fs::canonicalize(&candidate)
         .map_err(|_| ApiError::new(404, "工作区引用目标不存在或无法读取"))?;
@@ -2127,6 +2227,9 @@ fn resolve_strict_workspace_target_sync(
         .is_none_or(path_has_git_component)
     {
         return Err(ApiError::new(403, "不允许引用 .git 内部元数据路径"));
+    }
+    if !canonical_target_allowed(root, &canonical_target) {
+        return Err(ApiError::new(403, "不允许引用受保护或超出授权范围的路径"));
     }
     let meta = std::fs::metadata(&canonical_target)
         .map_err(|_| ApiError::new(403, "无法读取引用目标属性"))?;
@@ -2162,18 +2265,20 @@ pub(super) async fn resolve_strict_workspace_quote_target(
 ) -> Result<PathBuf, ApiError> {
     let root = resolve_workspace_root(cwd, authorization).await?;
     let relative = relative.to_owned();
-    tokio::task::spawn_blocking(move || {
-        let canonical_root = std::fs::canonicalize(&root)
-            .map_err(|_| ApiError::new(404, "当前工作区目录不存在或无法读取"))?;
-        resolve_strict_workspace_target_sync(&root, &canonical_root, &relative, Some(allow_dir))
-    })
-    .await
-    .map_err(|_| ApiError::new(503, "校验工作区引用路径失败"))?
+    let policy = PathAccessPolicy::from_authorization(authorization, None, Some(&root)).await;
+    policy
+        .run_blocking(move || {
+            let canonical_root = std::fs::canonicalize(&root)
+                .map_err(|_| ApiError::new(404, "当前工作区目录不存在或无法读取"))?;
+            resolve_strict_workspace_target_sync(&root, &canonical_root, &relative, Some(allow_dir))
+        })
+        .await
+        .map_err(|_| ApiError::new(503, "校验工作区引用路径失败"))?
 }
 
-/// 用户选择方案 A：Codex 工作区提及批量严格解析器（单次 `resolve_workspace_root` + 单次 `spawn_blocking`）：
+/// 用户选择方案 A：Codex 工作区提及批量严格解析器（单次 `resolve_workspace_root` + 单次 `run_blocking`）：
 /// - `expected_is_dir == None` 时允许常规文件或目录，`Some(true/false)` 严格匹配目录或常规文件；
-/// - 全部目标严格校验位于 `canonical_root` 内且不在 `.git` 内；单条不存在或越界时静默跳过不阻断整批发送。
+/// - 全部目标严格校验位于 `canonical_root` 内且不在 `.git` 或当前策略禁区内；单条不存在或越界时静默跳过不阻断整批发送。
 pub(super) async fn resolve_strict_workspace_targets_batch(
     cwd: PathBuf,
     items: Vec<(String, Option<bool>)>,
@@ -2183,27 +2288,31 @@ pub(super) async fn resolve_strict_workspace_targets_batch(
         return Ok(Vec::new());
     }
     let root = resolve_workspace_root(cwd, authorization).await?;
-    tokio::task::spawn_blocking(move || {
-        let canonical_root = std::fs::canonicalize(&root)
-            .map_err(|_| ApiError::new(404, "当前工作区目录不存在或无法读取"))?;
-        let mut resolved = Vec::with_capacity(items.len());
-        for (rel, expected_is_dir) in items {
-            if let Ok(full_path) =
-                resolve_strict_workspace_target_sync(&root, &canonical_root, &rel, expected_is_dir)
-            {
-                resolved.push((rel, full_path));
+    let policy = PathAccessPolicy::from_authorization(authorization, None, Some(&root)).await;
+    policy
+        .run_blocking(move || {
+            let canonical_root = std::fs::canonicalize(&root)
+                .map_err(|_| ApiError::new(404, "当前工作区目录不存在或无法读取"))?;
+            let mut resolved = Vec::with_capacity(items.len());
+            for (rel, expected_is_dir) in items {
+                if let Ok(full_path) = resolve_strict_workspace_target_sync(
+                    &root,
+                    &canonical_root,
+                    &rel,
+                    expected_is_dir,
+                ) {
+                    resolved.push((rel, full_path));
+                }
             }
-        }
-        Ok::<_, ApiError>(resolved)
-    })
-    .await
-    .map_err(|_| ApiError::new(503, "批量校验工作区引用路径失败"))?
+            Ok::<_, ApiError>(resolved)
+        })
+        .await
+        .map_err(|_| ApiError::new(503, "批量校验工作区引用路径失败"))?
 }
 
-// 是否为 Elves 本机客户端设备。判定与 lib.rs 中其他本机专属能力一致：固定的桌面设备密钥标识，
-// 其令牌在每次授权分发（prepare_dispatch）时已与本机登记的设备核对；远程设备的密钥标识来自远程访问密钥，不会相同。
+// 是否为 Elves 本机桌面通道授权：与 `PathAccessPolicy` 共用 `HarnessAuthorization::is_desktop_channel()` 单一真源。
 fn is_local_desktop(authorization: &HarnessAuthorization) -> bool {
-    authorization.device.key_id == super::desktop::DEVICE_KEY_ID
+    authorization.is_desktop_channel()
 }
 
 // 用户要求（2026-12-06）：放开「只能查看当前会话项目或所属引擎目录内的文件」限制，Elves 本机客户端可查看本机任意位置的文件。
@@ -2500,11 +2609,16 @@ fn project_relative_path(
 }
 
 fn project_directory(root: &Path, relative: &str) -> Result<Value, ApiError> {
+    let active_policy = path_security::current_thread_policy();
+    if !active_policy.is_desktop() && active_policy.denies_lexical_path(root) {
+        return Err(ApiError::new(403, "不允许访问受保护的目录"));
+    }
     let path = if relative.is_empty() {
         root.to_owned()
     } else {
         safe_local_path(root, relative)?
     };
+    let dir_canon = std::fs::canonicalize(&path).ok();
     let entries =
         std::fs::read_dir(&path).map_err(|_| ApiError::new(404, "目录不存在或无法读取"))?;
     let mut files = Vec::new();
@@ -2522,6 +2636,9 @@ fn project_directory(root: &Path, relative: &str) -> Result<Value, ApiError> {
         if !safe_relative_path(&child) {
             continue;
         }
+        if path_security::current_policy_denies_lexical_target(root, &child) {
+            continue;
+        }
         if files.len() == MAX_FILES {
             truncated = true;
             break;
@@ -2534,6 +2651,19 @@ fn project_directory(root: &Path, relative: &str) -> Result<Value, ApiError> {
             EntryTarget::File { size, is_symlink } => ("file", Some(size), is_symlink),
             EntryTarget::Unsupported => ("unsupported", None, false),
         };
+        // 浏览符号链接/目录联接内部时，常规子文件/子目录须按真实物理目录 `dir_canon.join(&name)` 复核访问策略，
+        // 防止 `alias_claude -> ~/.claude` 等链接目录在远程文件树与目录预览中暴露受保护凭据子项。
+        if !is_symlink_entry
+            && matches!(
+                target,
+                EntryTarget::File { .. } | EntryTarget::Directory { .. }
+            )
+            && dir_canon
+                .as_ref()
+                .is_none_or(|dir| !active_policy.allows_canonical(root, &dir.join(&name)))
+        {
+            continue;
+        }
         let mut file = json!({"name": name, "path": child, "kind": kind, "size": size});
         // 普通文件夹继续显示“文件夹”；.git 目录或文件才表示独立仓库，符号链接/目录联接不参与子仓库识别。
         if kind == "directory" && !is_symlink_entry && has_repository_marker(&entry_path) {
@@ -2597,6 +2727,7 @@ async fn search_workspace_files_fast(
     root: &Path,
     query: &str,
     include_ignored: bool,
+    policy: &PathAccessPolicy,
 ) -> Result<Value, ApiError> {
     let cancelled = Arc::new(AtomicBool::new(false));
     let _cancel_guard = CancelGuard(cancelled.clone());
@@ -2613,7 +2744,9 @@ async fn search_workspace_files_fast(
             || changes_reg.current_topology(root),
         )
         .await?;
-    let hot_changes = changes_reg.hot_change_statuses(root).await;
+    let hot_changes = changes_reg
+        .hot_change_statuses(root, policy.is_desktop())
+        .await;
     let cached_git_status = if hot_changes.is_none() {
         let topo = changes_reg.current_topology(root).await;
         state
@@ -2627,19 +2760,20 @@ async fn search_workspace_files_fast(
     let root_buf = root.to_path_buf();
     let query_owned = query.to_owned();
     let rank_cancelled = cancelled.clone();
-    tokio::task::spawn_blocking(move || {
-        format_project_search_from_snapshot(
-            &root_buf,
-            &query_owned,
-            include_ignored,
-            &snapshot,
-            hot_changes.as_ref(),
-            cached_git_status.as_ref(),
-            Some(&rank_cancelled),
-        )
-    })
-    .await
-    .map_err(|_| ApiError::new(503, "搜索项目文件失败"))?
+    policy
+        .run_blocking(move || {
+            format_project_search_from_snapshot(
+                &root_buf,
+                &query_owned,
+                include_ignored,
+                &snapshot,
+                hot_changes.as_ref(),
+                cached_git_status.as_ref(),
+                Some(&rank_cancelled),
+            )
+        })
+        .await
+        .map_err(|_| ApiError::new(503, "搜索项目文件失败"))?
 }
 
 #[cfg(test)]
@@ -2655,6 +2789,61 @@ fn project_search(root: &Path, query: &str) -> Result<Value, ApiError> {
     format_project_search_from_snapshot(root, query, false, &snapshot, None, None, None)
 }
 
+/// 单次索引检索期间的路径可见性校验器（供文件面板搜索与 `@` 提及检索共用）：
+/// - 构造时预判工作区根自身是否命中远程敏感禁区（如会话 cwd 直接位于 `~/.ssh` / `~/.elves`），禁止枚举敏感根；
+/// - 常规条目在非敏感名热路径直接零 I/O 放行，命中潜在敏感文件名时走词法禁区校验；
+/// - 穿过符号链接/重解析点的条目（`is_symlink() == true`）一律核验真实物理路径；非叶子链接的常规子文件按父目录记忆化 `canonicalize`，避免大型链接目录下重复系统调用。
+pub(super) struct WorkspaceIndexEntryFilter<'a> {
+    root: &'a Path,
+    policy: &'a PathAccessPolicy,
+    root_denied: bool,
+    root_overlaps_state_dir: bool,
+    parent_canon_cache: HashMap<String, Option<PathBuf>>,
+}
+
+impl<'a> WorkspaceIndexEntryFilter<'a> {
+    pub(super) fn new(root: &'a Path, policy: &'a PathAccessPolicy) -> Self {
+        let root_denied = !policy.is_desktop() && policy.denies_lexical_path(root);
+        let root_overlaps_state_dir = policy.root_overlaps_state_dir(root);
+        Self {
+            root,
+            policy,
+            root_denied,
+            root_overlaps_state_dir,
+            parent_canon_cache: HashMap::new(),
+        }
+    }
+
+    pub(super) fn is_allowed(&mut self, entry: &index_service::IndexedPathEntry) -> bool {
+        if self.root_denied {
+            return false;
+        }
+        let rel = entry.path();
+        if (self.root_overlaps_state_dir || is_potentially_sensitive_relative(rel))
+            && self.policy.denies_lexical_target(self.root, rel)
+        {
+            return false;
+        }
+        if entry.is_symlink() || (!self.policy.is_desktop() && !entry.is_within_workspace()) {
+            if !entry.is_leaf_symlink()
+                && let Some((parent_rel, file_name)) = rel.rsplit_once('/')
+            {
+                let parent_canon = self
+                    .parent_canon_cache
+                    .entry(parent_rel.to_owned())
+                    .or_insert_with(|| std::fs::canonicalize(self.root.join(parent_rel)).ok());
+                return parent_canon.as_ref().is_some_and(|dir| {
+                    self.policy
+                        .allows_canonical(self.root, &dir.join(file_name))
+                });
+            }
+            return std::fs::canonicalize(self.root.join(rel))
+                .is_ok_and(|canon| self.policy.allows_canonical(self.root, &canon));
+        }
+        true
+    }
+}
+
 fn format_project_search_from_snapshot(
     root: &Path,
     raw_query: &str,
@@ -2665,6 +2854,8 @@ fn format_project_search_from_snapshot(
     cancelled: Option<&AtomicBool>,
 ) -> Result<Value, ApiError> {
     let query_display = index_service::fold_lowercase(raw_query.trim());
+    let active_policy = path_security::current_thread_policy();
+    let mut entry_filter = WorkspaceIndexEntryFilter::new(root, &active_policy);
     let outcome = index_service::rank_entries(
         &snapshot.entries,
         index_service::RankSearchParams {
@@ -2676,6 +2867,7 @@ fn format_project_search_from_snapshot(
                 hot_changes.is_some_and(|map| map.contains_key(path))
                     || cached_git_status.is_some_and(|cached| cached.contains_changed_path(path))
             },
+            is_allowed: |entry| entry_filter.is_allowed(entry),
             cancelled,
         },
     );
