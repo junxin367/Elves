@@ -17,7 +17,6 @@ import {
 import { cn } from "../lib/cn";
 import { useAutoMenuHorizontalAlign } from "../lib/useAutoMenuAlign";
 import { Icon } from "./Icon";
-import { isScrollHoverSuppressed } from "./hoverIntentGate";
 import { SearchInput } from "./Input";
 import { useOverlayZIndex } from "./OverlayLayerContext";
 import {
@@ -1013,7 +1012,7 @@ export function PopoverMenu({
                           data-highlighted={highlighted ? "true" : undefined}
                           data-selected={item.selected ? "true" : undefined}
                           onMouseEnter={() => {
-                            if (!item.disabled && !isScrollHoverSuppressed()) {
+                            if (!item.disabled) {
                               setHighlightVisualActive(true);
                               setHighlightedIndex(flatIndex);
                               highlightedIdRef.current = item.id;

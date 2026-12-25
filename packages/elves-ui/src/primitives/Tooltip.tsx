@@ -17,13 +17,12 @@ import {
 } from "react";
 import { cn } from "../lib/cn";
 import { useOverlayRegistration, useOverlayZIndex } from "./OverlayLayerContext";
-import { HOVER_INTENT_DELAY_MS, isScrollHoverSuppressed, subscribeScrollHoverSuppression } from "./hoverIntentGate";
 
 /*
- * 用户要求所有 hover 视觉效果及气泡、弹窗提示统一 >= 300ms 才生效，且滑动期间绝不误触（DESIGN.md 第 43.1 / 57 / 93 条）；
- * 工作区与独立代理管理器各悬停提示统一绑定 HOVER_INTENT_DELAY_MS 单一真源，禁止零延迟或低于 300ms 立即弹出。
+ * 用户要求 hover 触发气泡、弹窗等提示至少延迟 300ms 后再显示（DESIGN.md 第 57 条）；
+ * 工作区与独立代理管理器各悬停提示统一复用此常量，禁止零延迟或低于 300ms 立即弹出。
  */
-export const HOVER_POPUP_DELAY_MS = HOVER_INTENT_DELAY_MS;
+export const HOVER_POPUP_DELAY_MS = 300;
 export const MIN_TOOLTIP_DELAY_MS = HOVER_POPUP_DELAY_MS;
 
 /*
@@ -202,7 +201,6 @@ export function registerPinnedTooltipId(pinId: string): () => void {
 }
 
 export function canOpenHoverTooltip(pinId?: string): boolean {
-  if (isScrollHoverSuppressed()) return false;
   if (activePinnedTooltipIds.size === 0) return true;
   return Boolean(pinId && activePinnedTooltipIds.has(pinId));
 }
@@ -589,108 +587,6 @@ function useTooltipNativeTitleSuppression({
   };
 }
 
-function useTooltipScrollHoverLifecycle({
-  active,
-  openControlled,
-  pinned,
-  pinId,
-  delayMs,
-  hoverOpen,
-  hoverOpenRef,
-  pinnedRef,
-  setHoverOpen,
-  setSideHoverPoint,
-  onOpenChangeRef,
-}: {
-  readonly active: boolean;
-  readonly openControlled: boolean;
-  readonly pinned: boolean;
-  readonly pinId: string;
-  readonly delayMs: number;
-  readonly hoverOpen: boolean;
-  readonly hoverOpenRef: { current: boolean };
-  readonly pinnedRef: { current: boolean };
-  readonly setHoverOpen: (open: boolean) => void;
-  readonly setSideHoverPoint: (pt: { readonly x: number; readonly y: number } | null) => void;
-  readonly onOpenChangeRef: { current: ((open: boolean) => void) | undefined };
-}) {
-  const pointerInsideRef = useRef(false);
-  const recoveryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const clearRecoveryTimer = useCallback(() => {
-    if (recoveryTimerRef.current !== null) {
-      clearTimeout(recoveryTimerRef.current);
-      recoveryTimerRef.current = null;
-    }
-  }, []);
-
-  useEffect(() => clearRecoveryTimer, [clearRecoveryTimer]);
-
-  // 按 6072e9be6 恢复（LP-0210）并接入滚动零误触与解锁恢复：窗口失焦或开始滑动时立即收起未固定气泡；
-  // 若元素在滚动期间滚入光标下方且用户随后在该元素内部主动移动鼠标 >=2px 解锁抑制（未触发新的 pointerenter），按 300ms 重新计时展示提示。
-  useEffect(() => {
-    if (!active || openControlled || typeof window === "undefined") return;
-    const dismissHoverTooltip = () => {
-      clearRecoveryTimer();
-      if (pinnedRef.current || !hoverOpenRef.current) return;
-      hoverOpenRef.current = false;
-      setHoverOpen(false);
-      setSideHoverPoint(null);
-      onOpenChangeRef.current?.(false);
-    };
-    const onWindowBlur = () => {
-      pointerInsideRef.current = false;
-      dismissHoverTooltip();
-    };
-    window.addEventListener("blur", onWindowBlur);
-    const unsubScroll = subscribeScrollHoverSuppression(suppressed => {
-      if (suppressed) {
-        dismissHoverTooltip();
-        return;
-      }
-      if (pointerInsideRef.current && !pinnedRef.current && !hoverOpenRef.current) {
-        clearRecoveryTimer();
-        recoveryTimerRef.current = setTimeout(() => {
-          recoveryTimerRef.current = null;
-          if (!pointerInsideRef.current || pinnedRef.current || hoverOpenRef.current || !canOpenHoverTooltip(pinId)) return;
-          hoverOpenRef.current = true;
-          setHoverOpen(true);
-          onOpenChangeRef.current?.(true);
-        }, delayMs);
-      }
-    });
-    return () => {
-      window.removeEventListener("blur", onWindowBlur);
-      unsubScroll();
-      clearRecoveryTimer();
-    };
-  }, [
-    active,
-    clearRecoveryTimer,
-    delayMs,
-    hoverOpen,
-    hoverOpenRef,
-    onOpenChangeRef,
-    openControlled,
-    pinId,
-    pinned,
-    pinnedRef,
-    setHoverOpen,
-    setSideHoverPoint,
-  ]);
-
-  return {
-    markPointerInside: (pointerType?: string) => {
-      if (pointerType !== "touch") pointerInsideRef.current = true;
-    },
-    markPointerLeft: () => {
-      pointerInsideRef.current = false;
-      clearRecoveryTimer();
-    },
-    clearRecoveryTimer,
-  };
-}
-
 /*
  * 用户要求 hover 信息跟随主题配色；浏览器原生 title 无法应用网页主题，编辑区及关联菜单改用可访问的普通提示层。
  * 全部会话事件行（压缩、目标已完成、切换模型等）统一复用同一提示层并支持点击固定（pinOnClick）；
@@ -759,6 +655,20 @@ export function Tooltip({
     hoverOpenRef.current = hoverOpen;
   }, [hoverOpen]);
 
+  // 按 6072e9be6 恢复（LP-0210）：旧位置 assets/harness/ui/tooltip.js:381-384；普通悬停气泡在窗口失焦时自动关闭，固定气泡不关闭。
+  useEffect(() => {
+    if (!hoverOpen || pinned || open !== undefined || typeof window === "undefined") return;
+    const onWindowBlur = () => {
+      if (pinnedRef.current) return;
+      hoverOpenRef.current = false;
+      setHoverOpen(false);
+      setSideHoverPoint(null);
+      onOpenChangeRef.current?.(false);
+    };
+    window.addEventListener("blur", onWindowBlur);
+    return () => window.removeEventListener("blur", onWindowBlur);
+  }, [hoverOpen, open, pinned]);
+
   usePinnedTooltipLifecycle(pinned, pinId, triggerRef, dismissPinnedState, dismissOnViewportChange);
 
   useEffect(() => {
@@ -794,21 +704,6 @@ export function Tooltip({
   const directChildHasTitleProp = Boolean(rawElement && "title" in rawElement.props);
   const directChildTitle = typeof rawElement?.props?.title === "string" ? rawElement.props.title.trim() : "";
 
-  const effectiveDelay = normalizeTooltipDelay(delay);
-  const scrollHoverLifecycle = useTooltipScrollHoverLifecycle({
-    active: !disabled && hasContent && triggerMode === "hover",
-    openControlled: open !== undefined,
-    pinned,
-    pinId,
-    delayMs: effectiveDelay,
-    hoverOpen,
-    hoverOpenRef,
-    pinnedRef,
-    setHoverOpen,
-    setSideHoverPoint,
-    onOpenChangeRef,
-  });
-
   const nativeTitleHandlers = useTooltipNativeTitleSuppression({
     triggerRef,
     active: !disabled && hasContent && triggerMode === "hover",
@@ -839,12 +734,12 @@ export function Tooltip({
     );
   }
 
+  const effectiveDelay = normalizeTooltipDelay(delay);
   const allowPointerInteraction = Boolean(interactive || hoverable || pinned);
   const effectiveCloseDelay = closeDelay ?? (interactive && hoverable ? TOOLTIP_HOVER_BRIDGE_DELAY_MS : 0);
   const resolvedAlign = sideVirtualAnchor ? "center" : (align ?? "center");
 
   const handleOpenChange: BaseTooltip.Root.Props["onOpenChange"] = nextOpen => {
-    scrollHoverLifecycle.clearRecoveryTimer();
     if (pinOnClick && pinnedRef.current && !nextOpen) return;
     if (nextOpen && !pinnedRef.current && !canOpenHoverTooltip(pinId)) return;
     hoverOpenRef.current = nextOpen;
@@ -854,7 +749,6 @@ export function Tooltip({
   };
 
   const handleTriggerClick = (event: MouseEvent) => {
-    scrollHoverLifecycle.clearRecoveryTimer();
     if (!pinOnClick) return;
     const nextPinned = !pinnedRef.current;
     pinnedRef.current = nextPinned;
@@ -870,7 +764,6 @@ export function Tooltip({
   };
 
   const handleTriggerPointerEnter = (event: ReactPointerEvent<HTMLElement>) => {
-    scrollHoverLifecycle.markPointerInside(event.pointerType);
     nativeTitleHandlers.onTriggerPointerEnter(event.currentTarget);
     if (anchorToTrigger) {
       setSideHoverPoint(null);
@@ -881,7 +774,6 @@ export function Tooltip({
     existing?.(event);
   };
   const handleTriggerPointerMove = (event: ReactPointerEvent<HTMLElement>) => {
-    scrollHoverLifecycle.markPointerInside(event.pointerType);
     nativeTitleHandlers.onTriggerPointerMove(event.currentTarget);
     // 300ms 等待期间采用最后悬停点；弹出后保留原位置避免小幅移动引起气泡抖动。
     if (!anchorToTrigger && !pinnedRef.current && !hoverOpenRef.current) {
@@ -892,13 +784,11 @@ export function Tooltip({
     existing?.(event);
   };
   const handleTriggerPointerLeave = (event: ReactPointerEvent<HTMLElement>) => {
-    scrollHoverLifecycle.markPointerLeft();
     nativeTitleHandlers.onTriggerPointerLeave();
     const existing = rawElement?.props?.onPointerLeave as ((e: ReactPointerEvent<HTMLElement>) => void) | undefined;
     existing?.(event);
   };
   const handleTriggerFocus = (event: FocusEvent<HTMLElement>) => {
-    scrollHoverLifecycle.clearRecoveryTimer();
     nativeTitleHandlers.onTriggerFocus(event.currentTarget);
     setSideHoverPoint(null);
     const existing = rawElement?.props?.onFocus as ((e: FocusEvent<HTMLElement>) => void) | undefined;

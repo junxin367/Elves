@@ -1,4 +1,3 @@
-import { isScrollHoverSuppressed, subscribeScrollHoverSuppression } from "@elves/ui";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
 
@@ -115,10 +114,6 @@ export function TooltipLayer({ theme }: { theme: "dark" | "light" }) {
   }, [clearHoverTimer, hide]);
 
   const scheduleShow = useCallback((anchor: HTMLElement | null) => {
-    if (isScrollHoverSuppressed()) {
-      clearHoverTimer();
-      return;
-    }
     const text = tooltipText(anchor);
     if (!anchor || !text || !anchorAvailable(anchor)) {
       hide();
@@ -130,7 +125,6 @@ export function TooltipLayer({ theme }: { theme: "dark" | "light" }) {
       hoverTimerRef.current = null;
       const currentText = tooltipText(anchor);
       if (
-        isScrollHoverSuppressed() ||
         pendingAnchorRef.current !== anchor ||
         hoveredAnchorRef.current !== anchor ||
         !anchorAvailable(anchor) ||
@@ -236,14 +230,8 @@ export function TooltipLayer({ theme }: { theme: "dark" | "light" }) {
     window.addEventListener("blur", hide);
     window.addEventListener("resize", updatePosition);
     window.addEventListener("scroll", updatePosition, true);
-    const unsubScrollSuppression = subscribeScrollHoverSuppression(suppressed => {
-      if (suppressed && document.documentElement.dataset.inputModality !== "keyboard") {
-        hide();
-      }
-    });
 
     return () => {
-      unsubScrollSuppression();
       document.removeEventListener("mouseover", handleMouseOver);
       document.removeEventListener("mouseout", handleMouseOut);
       document.removeEventListener("focusin", handleFocusIn);

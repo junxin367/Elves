@@ -1,4 +1,4 @@
-import { FileIcon, Icon, MENU_EXIT_DURATION_MS, PROMPT_OPTIMIZATION_EMOJI, cn, isScrollHoverSuppressed } from "@elves/ui";
+import { FileIcon, Icon, MENU_EXIT_DURATION_MS, PROMPT_OPTIMIZATION_EMOJI, cn } from "@elves/ui";
 import { type ReactNode, createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { prefersReducedMotion } from "../../../../../packages/elves-ui/src/lib/motion";
 import { ComposerHoverTooltip } from "./ComposerToolbarMenus";
@@ -302,7 +302,7 @@ function SlashAutocompleteBody({
                     disabled={item.disabled}
                     aria-disabled={item.disabled || undefined}
                     onMouseEnter={() => {
-                      if (!item.disabled && !isScrollHoverSuppressed()) onActiveIndexChange(idx);
+                      if (!item.disabled) onActiveIndexChange(idx);
                     }}
                     onMouseDown={event => event.preventDefault()}
                     onClick={() => activeQuery && !item.disabled && onSelectSlashItem(item, activeQuery)}
@@ -352,7 +352,7 @@ function SlashAutocompleteBody({
                 disabled={item.disabled}
                 aria-disabled={item.disabled || undefined}
                 onMouseEnter={() => {
-                  if (!item.disabled && !isScrollHoverSuppressed()) onActiveIndexChange(flatIdx);
+                  if (!item.disabled) onActiveIndexChange(flatIdx);
                 }}
                 onMouseDown={event => event.preventDefault()}
                 onClick={() => activeQuery && !item.disabled && onSelectSlashItem(item, activeQuery)}
@@ -607,9 +607,7 @@ export function ComposerAutocompleteMenu({
                   role="option"
                   aria-selected={selected}
                   aria-label={resolveFileMentionOptionAccessibleLabel(file)}
-                  onMouseEnter={() => {
-                    if (!isScrollHoverSuppressed()) onActiveIndexChange(idx);
-                  }}
+                  onMouseEnter={() => onActiveIndexChange(idx)}
                   onMouseDown={event => event.preventDefault()}
                   onClick={() => activeQuery && onSelectFileMention(file, activeQuery)}
                   className={cn(

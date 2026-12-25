@@ -1,10 +1,4 @@
-import {
-  MOBILE_SCREEN_ROUTE_KEYS,
-  clearMobileScreenRoutes,
-  installHoverIntentGate,
-  installSessionActiveAnimationSync,
-  stripRelatedReturnToParent,
-} from "@elves/ui";
+import { MOBILE_SCREEN_ROUTE_KEYS, clearMobileScreenRoutes, installSessionActiveAnimationSync, stripRelatedReturnToParent } from "@elves/ui";
 import { useEffect, useRef } from "react";
 import { notifyAllPanesWorkspaceVisibility } from "../../protocol/core/pane-registry";
 import {
@@ -102,7 +96,6 @@ export function installShellGlobalInputListeners(
     return typeof previousBackHandler === "function" ? Boolean(previousBackHandler()) : false;
   };
   win.__ELVES_HANDLE_NATIVE_BACK__ = nativeBackBridge;
-  const disposeHoverIntentGate = installHoverIntentGate({ win: win as unknown as EventTarget, doc: doc as Document });
 
   win.addEventListener("keydown", handleCaptureKeydown as EventListener, { capture: true });
   win.addEventListener("keydown", handleBubbleKeydown as EventListener);
@@ -115,7 +108,6 @@ export function installShellGlobalInputListeners(
   win.addEventListener("focus", handleWindowFocus);
 
   return () => {
-    disposeHoverIntentGate();
     win.removeEventListener("keydown", handleCaptureKeydown as EventListener, { capture: true });
     win.removeEventListener("keydown", handleBubbleKeydown as EventListener);
     doc.removeEventListener("pointerdown", handlePointerDown as EventListener, { capture: true });

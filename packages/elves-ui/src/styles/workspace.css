@@ -16,27 +16,6 @@
 @import "./motion-overlays.css";
 @source "..";
 
-/*
- * 用户要求（DESIGN.md 第 43.1 / 57 / 93 条 & product-behavior.md）：
- * 1) 滑动及滑动刚停静止期间（:root[data-scrolling="true"]）全面阻断 hover 视觉效果；
- * 2) 全局悬停视觉效果统一满 >= 300ms（由 hoverIntentGate.ts 向祖先链挂载 data-hover-ready="true"）后才激活，移出 0ms 即时复位；
- * 3) 已展开的高频效率菜单/选择器内部（.elves-menu-popup / .composer-popover / [data-hover-instant="true"]）保持 0ms 连续扫选跟手；
- * 4) 全程以 :where(...) 维持 0 特指度增量，确保 hover:* 与 group-hover/*:* 工具类保留原生 (0,2,0) 级联权重。
- */
-@custom-variant hover {
-  &:hover:where(:root:not([data-scrolling="true"]) *):where(
-      [data-hover-ready="true"],
-      .elves-menu-popup *,
-      .composer-popover *,
-      [data-hover-instant="true"],
-      [data-hover-instant="true"] *
-    ) {
-    @media (hover: hover) {
-      @slot;
-    }
-  }
-}
-
 @layer reset {
   /* 跳过 Tailwind Preflight 后补齐按钮与排版标签基础重置（位于最低 @layer reset，不覆盖显式 border/bg/margin 工具类及 @layer components 下的 .markdown 排版） */
   button {
@@ -91,7 +70,6 @@
     --motion-scale-from: 0.96;
     --motion-shift-panel: 14px;
     --duration-menu-exit: 120ms;
-    --hover-intent-delay: 300ms;
     --ui-narrow-unit: calc(0.75px + (clamp(360px, 100vw, 760px) - 360px) / 1600);
     --ui-control-pad-x: calc(5px + (clamp(360px, 100vw, 760px) - 360px) / 80);
     --ui-control-gap-tight: calc(4px + (clamp(360px, 100vw, 760px) - 360px) / 200);

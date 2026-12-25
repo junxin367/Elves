@@ -1335,7 +1335,6 @@ export function DateTimePicker({
           <BasePopover.Popup
             ref={popupRef}
             role="dialog"
-            data-hover-instant="true"
             aria-label={isRange ? "选择日期范围" : safeMode === "date" ? "选择日期" : "选择日期与时间"}
             className={cn(
               "elves-menu-popup flex w-max max-w-[calc(100vw-16px)] flex-col overflow-hidden p-0 outline-none tabular-nums",

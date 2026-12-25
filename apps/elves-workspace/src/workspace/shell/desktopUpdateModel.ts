@@ -8,11 +8,6 @@
 // - 单一持久 20×20px SVG（外圆半径 r=10.2，视觉体量与下方设置齿轮齐平），所有状态切换 0px 尺寸变化、不重建 DOM；
 // - 下载中左键点击不取消（防误触），且不弹出正常进度轻提示（悬停 Tooltip 与圆环实时展示进度）；已下载待安装再次点击直接打开本地安装包。
 
-import {
-  HOVER_INTENT_DELAY_MS,
-  isScrollHoverSuppressed,
-  subscribeScrollHoverSuppression,
-} from "../../../../../packages/elves-ui/src/primitives/hoverIntentGate";
 import { formatByteSize } from "../../../../../assets/harness/format.js";
 
 export type DesktopUpdateStatus = "idle" | "checking" | "available" | "downloading" | "verifying" | "ready" | "launching" | "error";
@@ -70,7 +65,7 @@ export interface MountDesktopUpdateControlOptions {
 
 export const UPDATE_RING_RADIUS = 10.2;
 export const UPDATE_RING_CIRCUMFERENCE = 2 * Math.PI * UPDATE_RING_RADIUS;
-export const UPDATE_TOOLTIP_DELAY_MS = HOVER_INTENT_DELAY_MS;
+export const UPDATE_TOOLTIP_DELAY_MS = 300;
 const SVG_NS = "http://www.w3.org/2000/svg";
 const DESKTOP_BYTE_FORMAT = { units: ["B", "KB", "MB"], kiloDecimals: 1 } as const;
 const VISIBLE_UPDATE_STATUSES = new Set<string>(["available", "downloading", "verifying", "ready", "launching"]);
@@ -476,20 +471,16 @@ export function mountDesktopUpdateControl({
 
   function scheduleTooltip(immediate = false): void {
     if (disposed || buttonNode.hidden) return;
-    if (!immediate && isScrollHoverSuppressed()) return;
     if (tooltipTimer != null) clearTimeout(tooltipTimer);
     if (immediate) {
       showTooltip();
       return;
     }
-    tooltipTimer = setTimeout(() => {
-      if (isScrollHoverSuppressed()) return;
-      showTooltip();
-    }, UPDATE_TOOLTIP_DELAY_MS);
+    tooltipTimer = setTimeout(showTooltip, UPDATE_TOOLTIP_DELAY_MS);
   }
 
   const onPointerEnter = (event: Event) => {
-    if ((event as PointerEvent)?.pointerType === "touch" || isScrollHoverSuppressed()) return;
+    if ((event as PointerEvent)?.pointerType === "touch") return;
     scheduleTooltip(false);
   };
   const onPointerDown = () => {
@@ -541,15 +532,9 @@ export function mountDesktopUpdateControl({
   buttonNode.addEventListener("click", onClick);
   targetWindow?.addEventListener?.("blur", onWindowBlur);
   targetWindow?.addEventListener?.("resize", onWindowResize);
-  const unsubScrollSuppression = subscribeScrollHoverSuppression(suppressed => {
-    if (suppressed && document.documentElement?.dataset?.inputModality !== "keyboard") {
-      hideTooltip();
-    }
-  });
 
   return () => {
     disposed = true;
-    unsubScrollSuppression();
     controller.dispose();
     hideTooltip();
     buttonNode.removeEventListener("pointerenter", onPointerEnter);

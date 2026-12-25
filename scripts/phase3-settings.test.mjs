@@ -44,7 +44,6 @@ const threadLiveStoreMod = await importWorkspaceModule("apps/elves-workspace/src
 const composerModelMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerModel.ts");
 const composerAutocompleteModelMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerAutocompleteModel.ts");
 const composerFileMentionsMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/composerFileMentions.ts");
-const hoverIntentGateMod = await importWorkspaceModule("packages/elves-ui/src/primitives/hoverIntentGate.ts");
 
 async function loadTsxModuleExports(relPath, exportNames, extraGlobals = {}) {
   const transformed = await transformTsxFileClassic(REPO_ROOT, relPath);
@@ -86,9 +85,6 @@ async function loadTsxModuleExports(relPath, exportNames, extraGlobals = {}) {
     isValidElement: () => false,
     cloneElement: x => x,
     MENU_EXIT_DURATION_MS: 120,
-    HOVER_INTENT_DELAY_MS: hoverIntentGateMod.HOVER_INTENT_DELAY_MS,
-    isScrollHoverSuppressed: hoverIntentGateMod.isScrollHoverSuppressed,
-    subscribeScrollHoverSuppression: hoverIntentGateMod.subscribeScrollHoverSuppression,
     PROMPT_OPTIMIZATION_EMOJI: "✨️",
     prefersReducedMotion: () => false,
     ...extraGlobals,

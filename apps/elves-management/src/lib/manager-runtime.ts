@@ -7,7 +7,6 @@
 import {
   type OverlayDismissCallback,
   type OverlayRegistrationMeta,
-  installHoverIntentGate,
   registerOverlayObserver,
 } from "@elves/ui";
 import { useSyncExternalStore } from "react";
@@ -272,7 +271,6 @@ export function installManagerRuntime(): () => void {
     }
   };
 
-  const disposeHoverIntentGate = installHoverIntentGate({ win: window, doc: document });
   window.addEventListener("pointerdown", handleCapturePointerDown, true);
   window.addEventListener("keydown", handleCaptureKeyDown, true);
   document.addEventListener("pointerdown", handleCapturePointerDown, true);
@@ -297,7 +295,6 @@ export function installManagerRuntime(): () => void {
   });
 
   return () => {
-    disposeHoverIntentGate();
     window.removeEventListener("pointerdown", handleCapturePointerDown, true);
     window.removeEventListener("keydown", handleCaptureKeyDown, true);
     document.removeEventListener("pointerdown", handleCapturePointerDown, true);

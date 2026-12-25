@@ -1,4 +1,4 @@
-import { Button, FileIcon, Icon, SearchInput, Spinner, cn, isScrollHoverSuppressed } from "@elves/ui";
+import { Button, FileIcon, Icon, SearchInput, Spinner, cn } from "@elves/ui";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { type KeyboardEvent, type MouseEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { type FlattenedFileTreeRow, type WorkspaceRowContextGestureController, flattenVisibleFileTree } from "../runtime/readerController";
@@ -299,7 +299,7 @@ function FilesTreeRow({
           isUnsupported
             ? undefined
             : event => {
-                if (event.pointerType !== "mouse" || isScrollHoverSuppressed()) return;
+                if (event.pointerType !== "mouse") return;
                 if (!node.isDirectory) actions.onItemHoverPrefetch?.(ctxTarget);
               }
         }

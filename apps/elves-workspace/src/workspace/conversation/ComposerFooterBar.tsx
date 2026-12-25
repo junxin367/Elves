@@ -1,4 +1,4 @@
-import { Icon, PopoverContent, PopoverRoot, PopoverTrigger, cn, subscribeScrollHoverSuppression } from "@elves/ui";
+import { Icon, PopoverContent, PopoverRoot, PopoverTrigger, cn } from "@elves/ui";
 import { type CSSProperties, type KeyboardEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { isValidNonNegativeNumber, maskAccountEmail } from "../../../../../assets/harness/format.js";
 import {
@@ -114,11 +114,7 @@ export function ContextUsageRingButton({ contextWindowInfo, tokenUsage, classNam
 
   useEffect(() => {
     const ctrl = interactionRef.current;
-    const unsubScroll = subscribeScrollHoverSuppression(suppressed => {
-      if (suppressed) ctrl?.onScrollSuppressed();
-    });
     return () => {
-      unsubScroll();
       ctrl?.dispose();
     };
   }, []);

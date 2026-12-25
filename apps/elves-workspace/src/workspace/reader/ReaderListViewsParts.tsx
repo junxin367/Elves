@@ -1,4 +1,4 @@
-import { Badge, Button, FileIcon, Icon, StateBlock, StateStage, cn, isScrollHoverSuppressed } from "@elves/ui";
+import { Badge, Button, FileIcon, Icon, StateBlock, StateStage, cn } from "@elves/ui";
 import { type KeyboardEvent, type MouseEvent, type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   type FlattenedFileTreeRow,
@@ -611,7 +611,7 @@ export function ChangesSectionItemButton({
       onPointerUp={rowGesture.onPointerUp}
       onPointerCancel={rowGesture.onPointerCancel}
       onPointerEnter={event => {
-        if (event.pointerType === "mouse" && !isScrollHoverSuppressed()) onItemHoverPrefetch?.(ctxTarget);
+        if (event.pointerType === "mouse") onItemHoverPrefetch?.(ctxTarget);
       }}
       onPointerLeave={() => onItemHoverCancel?.()}
       className={cn(

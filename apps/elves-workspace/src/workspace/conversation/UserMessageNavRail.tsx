@@ -1,4 +1,4 @@
-import { cn, isScrollHoverSuppressed, subscribeScrollHoverSuppression } from "@elves/ui";
+import { cn } from "@elves/ui";
 import {
   type FocusEvent as ReactFocusEvent,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -175,20 +175,9 @@ function useNavRailPreviewAndKeyboard({
 
   useEffect(() => () => clearTimers(), [clearTimers]);
 
-  // 用户滚动会话列表期间抑制刻度栏悬停触发，并立即收起非拖扫态的悬停预览卡与邻近波浪。
-  useEffect(() => {
-    return subscribeScrollHoverSuppression(suppressed => {
-      if (!suppressed || scrubbing) return;
-      clearTimers();
-      setPreviewState(null);
-      setHoveredIdx(-1);
-    });
-  }, [clearTimers, scrubbing]);
-
   const schedulePreviewShow = useCallback(
     (entry: ResolvedNavEntry, topPx: number, index: number, immediate = false) => {
       clearTimers();
-      if (!immediate && isScrollHoverSuppressed()) return;
       // 已开预览状态或显式 immediate（键盘聚焦 / 拖扫）下 0ms 连续切项，否则强制等待 >= 300ms
       if (immediate || previewOpenRef.current) {
         setPreviewState({ entry, topPx, index });
@@ -196,7 +185,6 @@ function useNavRailPreviewAndKeyboard({
       }
       hoverTimerRef.current = setTimeout(() => {
         hoverTimerRef.current = null;
-        if (isScrollHoverSuppressed()) return;
         setPreviewState({ entry, topPx, index });
       }, effectiveHoverDelayMs);
     },
@@ -253,13 +241,12 @@ function useNavRailPreviewAndKeyboard({
 
   const handleTickHover = useCallback(
     (entry: ResolvedNavEntry, idx: number, buttonEl: HTMLButtonElement) => {
-      if (!scrubbing && isScrollHoverSuppressed()) return;
       const trackTop = trackRef.current?.getBoundingClientRect().top ?? 0;
       const tickRect = buttonEl.getBoundingClientRect();
       setHoveredIdx(idx);
       schedulePreviewShow(entry, tickRect.top - trackTop + tickRect.height / 2, idx);
     },
-    [schedulePreviewShow, scrubbing, trackRef],
+    [schedulePreviewShow, trackRef],
   );
 
   // 按 6072e9be6 恢复（LP-0589）：键盘刻度漫游避让 Alt+Arrow、ArrowRight 先开预览并检查书签禁态、Esc 阻断冒泡

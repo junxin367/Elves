@@ -579,14 +579,6 @@
     background-color: var(--reader-tab-hover-bg);
     color: var(--text);
   }
-
-  /* 保持上方既有精确选择器契约，未满 300ms 悬停意图或滑动期间恢复静止透明态。 */
-  .workspace-reader-tab:not(.selected):hover:not([data-hover-ready="true"]),
-  :root[data-scrolling="true"] .workspace-reader-tab:not(.selected):hover {
-    border-color: transparent;
-    background-color: transparent;
-    color: var(--text-secondary);
-  }
 }
 
 /* 用户要求（2026-12-24，方案 E 调整 pr 为 6px）：右侧标签标题取消 "..." 省略号，
@@ -775,8 +767,8 @@
   background: var(--appearance-card-translucent);
 }
 
-/* 后台任务卡片接入设置页同款 52% 半透明层后，显式保留 300ms 悬停反馈且滑动期间不误触（避免未分层 card 规则盖住 Tailwind hover:bg-hover）。 */
-:root[data-has-background="true"]:not([data-scrolling="true"]) .task-record[data-workspace-surface="card"][data-hover-ready="true"]:hover {
+/* 后台任务卡片接入设置页同款 52% 半透明层后，显式保留悬停反馈（避免未分层 card 规则盖住 Tailwind hover:bg-hover）。 */
+:root[data-has-background="true"] .task-record[data-workspace-surface="card"]:hover {
   background: color-mix(in srgb, var(--appearance-card-translucent), var(--text) 6%);
 }
 
@@ -1171,18 +1163,18 @@
 }
 
 @media (hover: hover) {
-  :root:not([data-scrolling="true"]) .prompt-editor:not([aria-disabled="true"]) .inline-scheduled[data-hover-ready="true"]:hover > .inline-skill-name {
+  .prompt-editor:not([aria-disabled="true"]) .inline-scheduled:hover > .inline-skill-name {
     text-decoration: underline;
     text-underline-offset: 3px;
   }
 
-  :root:not([data-scrolling="true"]) .prompt-editor:not([aria-disabled="true"]) .inline-skill[data-skill-openable="true"][data-hover-ready="true"]:hover > .inline-skill-name,
-  :root:not([data-scrolling="true"]) .prompt-editor:not([aria-disabled="true"]) .inline-file:not([data-file-mention-unresolved="true"])[data-hover-ready="true"]:hover > .inline-file-name {
+  .prompt-editor:not([aria-disabled="true"]) .inline-skill[data-skill-openable="true"]:hover > .inline-skill-name,
+  .prompt-editor:not([aria-disabled="true"]) .inline-file:not([data-file-mention-unresolved="true"]):hover > .inline-file-name {
     text-decoration: underline dashed 0.5px currentColor;
     text-underline-offset: 2px;
   }
 
-  :root:not([data-scrolling="true"]) .prompt-editor:not([aria-disabled="true"]) .inline-quote[data-hover-ready="true"]:hover {
+  .prompt-editor:not([aria-disabled="true"]) .inline-quote:hover {
     border-color: color-mix(in srgb, var(--text) 24%, var(--line));
     background: color-mix(in srgb, var(--text) 9%, var(--composer-bg));
   }
@@ -1345,7 +1337,7 @@
   background: var(--composer-bg);
   color: var(--text);
 }
-:root:not([data-scrolling="true"]) .instance-version-tag[data-hover-ready="true"]:hover:not(:disabled) {
+.instance-version-tag:hover:not(:disabled) {
   background: var(--composer-hover);
 }
 .instance-version-tag--upgrade {
@@ -1353,7 +1345,7 @@
   background: color-mix(in srgb, var(--green) 14%, transparent);
   color: var(--green);
 }
-:root:not([data-scrolling="true"]) .instance-version-tag--upgrade[data-hover-ready="true"]:hover:not(:disabled) {
+.instance-version-tag--upgrade:hover:not(:disabled) {
   background: color-mix(in srgb, var(--green) 22%, transparent);
 }
 .instance-version-tag--retry {
@@ -1361,7 +1353,7 @@
   background: color-mix(in srgb, var(--danger) 12%, transparent);
   color: var(--danger);
 }
-:root:not([data-scrolling="true"]) .instance-version-tag--retry[data-hover-ready="true"]:hover:not(:disabled) {
+.instance-version-tag--retry:hover:not(:disabled) {
   border-color: color-mix(in srgb, var(--danger) 56%, transparent);
   background: color-mix(in srgb, var(--danger) 20%, transparent);
 }
@@ -1617,7 +1609,7 @@
   cursor: pointer;
   z-index: 3;
 }
-:root:not([data-scrolling="true"]) .image-preview-close[data-hover-ready="true"]:hover {
+.image-preview-close:hover {
   background: rgba(0, 0, 0, 0.78);
   border-color: rgba(255, 255, 255, 0.45);
 }
@@ -1758,7 +1750,7 @@
 .turn-plan-block > .turn-plan-title::-webkit-details-marker {
   display: none;
 }
-:root:not([data-scrolling="true"]) .turn-plan-block > .turn-plan-title[data-hover-ready="true"]:hover {
+.turn-plan-block > .turn-plan-title:hover {
   color: var(--text);
 }
 .turn-plan-block > .turn-plan-title:focus-visible {
@@ -1954,7 +1946,7 @@
   background: var(--reader-section-bg);
 }
 
-:root[data-has-background="true"]:not([data-scrolling="true"]) [data-reader-view="changes"] :is(.session-tools-repo-header, .session-tools-section-header)[data-hover-ready="true"]:hover {
+:root[data-has-background="true"] [data-reader-view="changes"] :is(.session-tools-repo-header, .session-tools-section-header):hover {
   background: var(--hover);
 }
 
@@ -2271,12 +2263,12 @@ html[data-page-hidden="true"] .session-active-halo {
 }
 
 @media (hover: hover) and (pointer: fine) {
-  :root:not([data-scrolling="true"]) .elves-tab-search-opt[data-hover-ready="true"]:hover:not(:disabled):not([aria-pressed="true"]) {
+  .elves-tab-search-opt:hover:not(:disabled):not([aria-pressed="true"]) {
     background: color-mix(in srgb, var(--text) 6%, transparent);
     color: var(--text);
   }
 
-  :root:not([data-scrolling="true"]) .elves-tab-search-nav-btn[data-hover-ready="true"]:hover:not(:disabled) {
+  .elves-tab-search-nav-btn:hover:not(:disabled) {
     background: color-mix(in srgb, var(--text) 7%, transparent);
     color: var(--text);
   }

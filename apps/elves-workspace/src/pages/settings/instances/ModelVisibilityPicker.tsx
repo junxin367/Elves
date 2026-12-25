@@ -1,4 +1,4 @@
-import { Badge, Button, Checkbox, Icon, Input, PopoverMenu, type PopoverMenuItem, cn, isScrollHoverSuppressed } from "@elves/ui";
+import { Badge, Button, Checkbox, Icon, Input, PopoverMenu, type PopoverMenuItem, cn } from "@elves/ui";
 import { type KeyboardEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { type ClaudeApiMappingRow, type InstanceApiModelChoice, type InstanceApiValidationErrors, getClaudeRoleLabel } from "../model/instanceSettingsModel";
@@ -425,9 +425,7 @@ export function ModelRequestCombobox(props: ModelRequestComboboxProps) {
                 setHighlighted(-1);
                 onOpenChange(false);
               }}
-              onMouseEnter={() => {
-                if (!isScrollHoverSuppressed()) setHighlighted(idx);
-              }}
+              onMouseEnter={() => setHighlighted(idx)}
               className={cn(
                 "elves-focus-ring flex w-full items-center justify-between gap-2 rounded-[6px] border-0 bg-transparent px-2.5 py-1.5 text-left font-mono text-[length:var(--code-font-size,12px)] text-fg cursor-pointer select-none",
                 idx === highlighted && "bg-hover",

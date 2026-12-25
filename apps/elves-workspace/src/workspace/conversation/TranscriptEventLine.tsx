@@ -1,4 +1,4 @@
-import { HOVER_POPUP_DELAY_MS, Icon, cn, isScrollHoverSuppressed, subscribeScrollHoverSuppression } from "@elves/ui";
+import { HOVER_POPUP_DELAY_MS, Icon, cn } from "@elves/ui";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   type TranscriptEventLinePresentation,
@@ -89,15 +89,6 @@ export function TranscriptEventLine({
 
   useEffect(() => clearHoverTimer, []);
 
-  // 用户滑动期间禁止触发或残留未固定的事件详情气泡，点击固定态（tooltipPinned）不受影响。
-  useEffect(() => {
-    return subscribeScrollHoverSuppression(suppressed => {
-      if (!suppressed) return;
-      clearHoverTimer();
-      if (!tooltipPinned) setTooltipOpen(false);
-    });
-  }, [tooltipPinned]);
-
   useEffect(() => {
     wasTooltipOpenRef.current = tooltipOpen;
   }, [tooltipOpen]);
@@ -181,11 +172,10 @@ export function TranscriptEventLine({
             // 用户要求 hover 气泡复用网页主题并至少延迟 300ms（DESIGN.md 第 57 条）；支持自定义详情气泡时不挂原生 title，避免双弹窗重叠。
             title={pinnableTooltip ? undefined : resolvedDescription}
             onMouseEnter={() => {
-              if (!pinnableTooltip || tooltipPinned || isScrollHoverSuppressed()) return;
+              if (!pinnableTooltip || tooltipPinned) return;
               clearHoverTimer();
               hoverTimerRef.current = setTimeout(() => {
                 hoverTimerRef.current = null;
-                if (isScrollHoverSuppressed()) return;
                 setTooltipOpen(true);
               }, HOVER_POPUP_DELAY_MS);
             }}

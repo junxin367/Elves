@@ -2,7 +2,6 @@
 // 将 Fast 模式、提示词优化、会话 Token 统计、Claude/AGY 额度、Skill 目录、新建会话项目分支、
 // 排队撤回编辑与多源引用路由收口到独立模块，避免 WorkspaceRootApp 单函数持续膨胀。
 
-import { HOVER_INTENT_DELAY_MS, isScrollHoverSuppressed } from "../../../../packages/elves-ui/src/primitives/hoverIntentGate";
 import { type MutableRefObject, type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   formatDateTime,
@@ -5457,7 +5456,6 @@ export function useExternalOwnershipActions(options: UseExternalOwnershipActions
 export interface ContextUsageInteractionDeps {
   readonly setTimeout?: typeof globalThis.setTimeout;
   readonly clearTimeout?: typeof globalThis.clearTimeout;
-  readonly isScrollSuppressed?: () => boolean;
   readonly getOpen: () => boolean;
   readonly setOpen: (next: boolean) => void;
   readonly getInputModality: () => string;
@@ -5514,19 +5512,16 @@ export function createContextUsageInteractionController(deps: ContextUsageIntera
     },
     onPointerEnter: (event: { readonly pointerType?: string }) => {
       if (event.pointerType !== "mouse") return;
-      const checkSuppressed = deps.isScrollSuppressed ?? isScrollHoverSuppressed;
-      if (checkSuppressed()) return;
       if (deps.getOpen()) {
         clearCloseTimer();
         return;
       }
       clearHoverTimer();
-      // 用户要求 hover 触发气泡弹窗统一 >= 300ms 才生效且滑动期间不误触。（LP-0499 & DESIGN.md 第 57 / 93 条）
+      // 用户要求 hover 触发气泡弹窗至少延迟 300ms 后再显示，避免鼠标经过上下文环时立即闪出。（LP-0499 按 6072e9be6 恢复）
       hoverTimer = setTimer(() => {
         hoverTimer = null;
-        if (checkSuppressed()) return;
         deps.setOpen(true);
-      }, HOVER_INTENT_DELAY_MS);
+      }, 300);
     },
     onPointerMove: (event: { readonly pointerType?: string }) => {
       if (event.pointerType === "mouse" && deps.getOpen()) clearCloseTimer();
@@ -5556,13 +5551,6 @@ export function createContextUsageInteractionController(deps: ContextUsageIntera
       clearCloseTimer();
       if (!nextOpen) pinned = false;
       deps.setOpen(nextOpen);
-    },
-    onScrollSuppressed: () => {
-      clearHoverTimer();
-      if (deps.getOpen() && !pinned && !(deps.isTriggerFocused() && deps.getInputModality() === "keyboard")) {
-        clearCloseTimer();
-        deps.setOpen(false);
-      }
     },
     isPinned: () => pinned,
     dispose: () => {
