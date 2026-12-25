@@ -5343,8 +5343,32 @@ test("真实无头 Chromium DOM 验收：会话正文四层结构、AGY Fork 排
       assert.equal(notes[2].textAlign, "right", "轮次结束/已停止标记应按基线右对齐");
     });
 
-    await t.test("9d. LP-0617: ActivityGroup 不可折叠守卫、折叠恢复内部 .tool-output 滚动位与展开触发 historyLoad 补载", async () => {
+    await t.test("9d. LP-0617: ActivityGroup 不可折叠守卫、摘要行无底边框且等高、折叠恢复内部 .tool-output 滚动位与展开触发 historyLoad 补载", async () => {
       await switchScene("lpk-transcript-02", "#lp0617-host");
+      // 0) 用户要求（2026-12-25）：仅去除活动摘要行（如「用时 54秒 >」）下方底边框横线，且不可折叠占位与可折叠态保持等高。
+      const summaryBorderAndHeight = await cdp.eval(`(() => {
+        const read = selector => {
+          const el = document.querySelector(selector);
+          const cs = getComputedStyle(el);
+          return {
+            borderBottomWidth: cs.borderBottomWidth,
+            borderBottomStyle: cs.borderBottomStyle,
+            height: Math.round(el.getBoundingClientRect().height * 100) / 100,
+          };
+        };
+        return {
+          uncollapsible: read('#lp0617-uncollapsible summary.activity-summary'),
+          collapsible: read('#lp0617-scroll-restore summary.activity-summary'),
+        };
+      })()`);
+      assert.equal(summaryBorderAndHeight.uncollapsible.borderBottomWidth, "0px", "不可折叠活动摘要不得保留底边框宽度");
+      assert.equal(summaryBorderAndHeight.collapsible.borderBottomWidth, "0px", "可折叠活动摘要不得保留底边框宽度");
+      assert.equal(summaryBorderAndHeight.collapsible.borderBottomStyle, "none", "可折叠活动摘要不得绘制底边框横线");
+      assert.ok(
+        Math.abs(summaryBorderAndHeight.uncollapsible.height - summaryBorderAndHeight.collapsible.height) <= 0.1,
+        `不可折叠与可折叠活动摘要高度必须一致：${JSON.stringify(summaryBorderAndHeight)}`,
+      );
+
       // 1) !collapsible 时点击 summary 阻止折叠保持展开
       await cdp.eval(`document.querySelector('#lp0617-uncollapsible summary.activity-summary').click()`);
       const uncollapsibleOpen = await cdp.eval(`document.querySelector('#lp0617-uncollapsible details.activity-group').open`);

@@ -502,13 +502,14 @@ export function ActivityGroup({
           });
         }}
         className={cn(
-          "activity-summary elves-focus-ring w-full max-w-full min-h-[28px] list-none items-center gap-2 border-b pt-1 pb-2 text-[1rem] leading-[1.5] text-muted select-none [-webkit-user-select:none] [&::-webkit-details-marker]:hidden",
+          // 用户要求（2026-12-25）：仅去除活动摘要行（如「用时 54秒 >」）下方的底边框横线，保持其余位置分隔线、宽度与留白不变。
+          "activity-summary elves-focus-ring w-full max-w-full min-h-[28px] list-none items-center gap-2 pt-1 pb-2 text-[1rem] leading-[1.5] text-muted select-none [-webkit-user-select:none] [&::-webkit-details-marker]:hidden",
           // 用户要求滑动期间绝不误触「用时 42秒 >」等整行摘要的悬停高亮，且鼠标稳定悬停满 >= 300ms 才平滑提亮文字（移出 0ms 即时复位）。
-          "transition-[color,border-bottom-color] duration-[150ms] ease-[ease] motion-reduce:transition-none",
+          "transition-[color] duration-[150ms] ease-[ease] motion-reduce:transition-none",
           !showSummary ? "hidden" : "flex",
           effectiveCollapsible
-            ? "cursor-pointer border-line [@media(hover:hover)_and_(pointer:fine)]:hover:text-fg touch-manipulation"
-            : "uncollapsible is-placeholder cursor-default border-transparent",
+            ? "cursor-pointer [@media(hover:hover)_and_(pointer:fine)]:hover:text-fg touch-manipulation"
+            : "uncollapsible is-placeholder cursor-default",
         )}
       >
         <span className="truncate font-normal tabular-nums">{outerTitle}</span>
