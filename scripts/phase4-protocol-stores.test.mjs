@@ -8170,6 +8170,13 @@ test("[LP-0106] 历史编辑交接 10 项全链路边界（搬自 17-history-edi
     });
     const selectCalls = [];
     const silentReloads = [];
+    const cancelCalls = [];
+    const abortCalls = [];
+    let activeEdit = null;
+    const cancelEdit = tid => {
+      cancelCalls.push(tid ?? null);
+      if (!tid || !activeEdit || activeEdit.threadId === tid) activeEdit = null;
+    };
     const ctrl = createConversationController({
       initialThreadId: threadId,
       sessionStore,
@@ -8178,6 +8185,14 @@ test("[LP-0106] 历史编辑交接 10 项全链路边界（搬自 17-history-edi
       receiptStore,
       storage: createMemoryStorageLike(),
       readCache,
+      getActiveMessageEdit: () => activeEdit,
+      onCancelMessageEdit: cancelEdit,
+      onAbortIdleMessageEdit: (tid, opts) => {
+        abortCalls.push({ threadId: tid, reason: opts?.reason ?? "" });
+        if (!activeEdit || activeEdit.threadId !== tid || activeEdit.submitting) return false;
+        activeEdit = null;
+        return true;
+      },
       onCancelTranscriptPersist,
       onFollowMessagesChange,
       onWakeEditReceipt,
@@ -8193,13 +8208,32 @@ test("[LP-0106] 历史编辑交接 10 项全链路边界（搬自 17-history-edi
       sidebarStore,
       threadLiveStore: liveStore,
       receiptStore,
+      getActiveMessageEdit: () => activeEdit,
+      onCancelMessageEdit: cancelEdit,
+      onAbortIdleMessageEdit: (tid, opts) => {
+        abortCalls.push({ threadId: tid, reason: opts?.reason ?? "" });
+      },
       onThreadReverted: tid => selectCalls.push(tid),
       onForceSelectThread: tid => selectCalls.push(tid),
       onAbsorbedThreadRevertReload: tid => silentReloads.push(tid),
       onFollowMessagesChange,
       onWakeEditReceipt,
     });
-    return { liveStore, receiptStore, sessionStore, ctrl, bridge, selectCalls, silentReloads };
+    return {
+      liveStore,
+      receiptStore,
+      sessionStore,
+      ctrl,
+      bridge,
+      selectCalls,
+      silentReloads,
+      cancelCalls,
+      abortCalls,
+      getActiveEdit: () => activeEdit,
+      setActiveEdit: next => {
+        activeEdit = next;
+      },
+    };
   };
 
   // 1) C2-1170：Claude 只消费对应的晚到回声
@@ -8275,11 +8309,22 @@ test("[LP-0106] 历史编辑交接 10 项全链路边界（搬自 17-history-edi
         return { ok: true };
       },
     });
-    msgEditProtoMod.setEditingMessage({ threadId: id, turnId: "p-t2", messageId: "p-u2", clientUserMessageId: "cid-hist-1", submitting: true });
+    fx.setActiveEdit({
+      threadId: id,
+      turnId: "p-t2",
+      messageId: "p-u2",
+      text: "新第二轮",
+      originalText: "旧第二轮",
+      quotes: [],
+      originalQuotes: [],
+      clientUserMessageId: "cid-hist-1",
+      submitting: true,
+    });
     const submitPromise = fx.ctrl.submitMessageEdit({ threadId: id, turnId: "p-t2", messageId: "p-u2", prompt: "新第二轮", clientUserMessageId: "cid-hist-1" });
     await Promise.resolve();
     await fx.ctrl.reloadThread(id);
-    assert.equal(msgEditProtoMod.editingMessage, null, "readHistoryPage 命中新消息后应立即退出编辑态");
+    assert.equal(fx.getActiveEdit(), null, "readHistoryPage 命中新消息后应经单源桥接立即退出编辑态");
+    assert.equal(fx.abortCalls.length, 0, "readHistoryPage 命中新消息后不得误触发空闲编辑缺失退出");
     const mergedNewTurn = fx.liveStore.getState().byThreadId[id].turns.find(t => t.id === "p-t2-new");
     assert.equal(mergedNewTurn.status, "completed", "不得用硬编码 inProgress 覆盖服务端已终态 status");
     assert.equal(mergedNewTurn._nativeUserId, "nu-p2-new", "必须完整保留 _nativeUserId");
@@ -8320,8 +8365,17 @@ test("[LP-0106] 历史编辑交接 10 项全链路边界（搬自 17-history-edi
         return { ok: true };
       },
     });
-    const editState = { threadId: id, turnId: "r-t2", messageId: "r-u2", clientUserMessageId: "cid-retire-1", submitting: true, reverted: false };
-    msgEditProtoMod.setEditingMessage(editState);
+    fx.setActiveEdit({
+      threadId: id,
+      turnId: "r-t2",
+      messageId: "r-u2",
+      text: "修改后",
+      originalText: "第二轮编辑中",
+      quotes: [],
+      originalQuotes: [],
+      clientUserMessageId: "cid-retire-1",
+      submitting: true,
+    });
     const submitPromise = fx.ctrl.submitMessageEdit({ threadId: id, turnId: "r-t2", messageId: "r-u2", prompt: "修改后", clientUserMessageId: "cid-retire-1" });
     await Promise.resolve();
     await fx.ctrl.reloadThread(id);
@@ -8330,10 +8384,10 @@ test("[LP-0106] 历史编辑交接 10 项全链路边界（搬自 17-history-edi
       ["r-t1", "r-t2", "r-t3"],
       "在途编辑未确认前必须护住编辑轮及后续旧轮",
     );
-    assert.equal(editState.reverted, true, "检测到原编辑轮已不在服务端 order 时应记录 reverted=true");
     resolveEdit({ state: "failed", result: { ok: false, message: "上游模型拒绝请求 (400)" } });
-    await submitPromise;
-    assert.equal(msgEditProtoMod.editingMessage, null, "已观测到回退后发送失败，必须自动退出幽灵编辑态");
+    const failOutcome = await submitPromise;
+    assert.equal(failOutcome.revertedBeforeFail, true, "检测到原编辑轮已不在服务端 order 时应通过 noteLocalEditReverted 记为 revertedBeforeFail");
+    assert.equal(fx.getActiveEdit(), null, "已观测到回退后发送失败，必须经单源桥接自动退出幽灵编辑态");
     assert.equal(fx.selectCalls.length, 1, "已回退后发送失败应刷新会话清理失效旧分支");
     fx.bridge.dispose();
     fx.ctrl.dispose();
@@ -8499,8 +8553,17 @@ test("[LP-0106] 历史编辑交接 10 项全链路边界（搬自 17-history-edi
         return { ok: true };
       },
     });
-    const earlyEdit = { threadId: idEarly, turnId: "t4", messageId: "u4", clientUserMessageId: "cid-early", submitting: true, reverted: false };
-    msgEditProtoMod.setEditingMessage(earlyEdit);
+    fxEarly.setActiveEdit({
+      threadId: idEarly,
+      turnId: "t4",
+      messageId: "u4",
+      text: "新第4轮",
+      originalText: "第4轮",
+      quotes: [],
+      originalQuotes: [],
+      clientUserMessageId: "cid-early",
+      submitting: true,
+    });
     const pEarly = fxEarly.ctrl.submitMessageEdit({ threadId: idEarly, turnId: "t4", messageId: "u4", prompt: "新第4轮", clientUserMessageId: "cid-early" });
     await Promise.resolve();
     await fxEarly.ctrl.reloadThread(idEarly);
@@ -8509,9 +8572,11 @@ test("[LP-0106] 历史编辑交接 10 项全链路边界（搬自 17-history-edi
       ["t4", "t5"],
       "编辑在途收到未确认中间分页必须早退",
     );
-    assert.equal(earlyEdit.reverted, true);
+    assert.equal(fxEarly.getActiveEdit()?.turnId, "t4", "未确认中间分页不得提前退出在途编辑");
+    assert.equal(fxEarly.abortCalls.length, 0);
     resolveEarly();
     await pEarly;
+    assert.equal(fxEarly.getActiveEdit(), null, "HTTP 确认完成后必须经单源桥接退出编辑态");
     await fxEarly.ctrl.reloadThread(idEarly);
     assert.deepEqual(
       fxEarly.liveStore.getState().byThreadId[idEarly].turns.map(t => t.id),
@@ -15565,4 +15630,758 @@ test("useSideReceiptOwner 经 React Compiler 编译后多次同参渲染保持�
     [3, 3, 3],
     "useSideReceiptOwner 在首次渲染、同参数重渲染（命中 React Compiler 缓存）及切换 threadId 时都必须稳定执行 3 次 useReceiptStore Hook",
   );
+});
+
+test("回归：editMessage 8s Fast-Ack 返回 pending 后，三处早到原位交接同步清 React 编辑态且 2s 轮询闭环收敛（绝不误报历史消息已不在当前记录中）", async () => {
+  const { createConversationController } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/conversationController.ts");
+  const { createComposerController } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/composerController.ts");
+  const { createWorkspaceEventsBridge } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/eventsBridge.ts");
+  const { pendingFeedbackReady } = await importWorkspaceModule("apps/elves-workspace/src/protocol/composer/send-state.ts");
+  const ssrServer = await getSweepSsrServer();
+  const { executeMainMessageEditSubmit, shouldAbortMissingInlineEdit } = await ssrServer.ssrLoadModule("/src/workspace/WorkspaceRootApp.tsx");
+
+  // 静态防线：workspace/runtime/ 严禁再引用废弃全局 editingMessage / setEditingMessage / isLocalMessageEditInFlight
+  for (const rel of ["apps/elves-workspace/src/workspace/runtime/eventsBridge.ts", "apps/elves-workspace/src/workspace/runtime/conversationController.ts"]) {
+    const src = fs.readFileSync(path.resolve(rel), "utf8");
+    assert.doesNotMatch(src, /\b(setEditingMessage|isLocalMessageEditInFlight)\b/, `${rel} 不得再依赖废弃全局编辑态接口`);
+    assert.doesNotMatch(src, /\beditingMessage\b/, `${rel} 不得再读写废弃全局 editingMessage`);
+  }
+
+  const createFullEditHarness = ({ threadId, backend, initialTurns, apiImpl }) => {
+    const { live: liveStore, receipt: receiptStore, sb: sidebarStore, sessionStore } = createLiveStore02Fixture();
+    sessionStore.getState().syncFromCoreState({
+      selectedThreadId: threadId,
+      connected: true,
+      transportConnected: true,
+      deviceId: "dev-fast-ack",
+      authenticated: true,
+    });
+    liveStore.getState().putLiveSnapshot(threadId, {
+      thread: { id: threadId, backend, status: { type: "idle" }, messageEditReady: true, capabilities: { messageEditHistory: backend !== "antigravity" } },
+      turns: initialTurns,
+      syncState: "live",
+    });
+
+    const timers = new Map();
+    let timerSeq = 1;
+    const notices = [];
+    const abortCalls = [];
+    const reloadCalls = [];
+    const onboardingCalls = [];
+    const scheduledPolls = [];
+    const backingMap = new Map();
+    const draftBacking = {
+      get: k => backingMap.get(k) ?? null,
+      set: (k, v) => backingMap.set(k, v),
+      remove: k => backingMap.delete(k),
+    };
+
+    // 模拟 WorkspaceRootApp 的单源 React inlineOp + inlineOpRef
+    let inlineOp = {
+      editId: null,
+      editTurnId: null,
+      editThreadId: null,
+      editOriginalText: "",
+      editBusy: false,
+      editProgressStage: "",
+      editError: null,
+    };
+    let editDraftText = "";
+    const clearInlineEdit = tid => {
+      if (tid && inlineOp.editThreadId && inlineOp.editThreadId !== tid) return;
+      inlineOp = {
+        editId: null,
+        editTurnId: null,
+        editThreadId: null,
+        editOriginalText: "",
+        editBusy: false,
+        editProgressStage: "",
+        editError: null,
+      };
+    };
+    const getActiveEdit = () =>
+      inlineOp.editId && inlineOp.editThreadId && inlineOp.editTurnId
+        ? {
+            threadId: inlineOp.editThreadId,
+            turnId: inlineOp.editTurnId,
+            messageId: inlineOp.editId,
+            text: editDraftText,
+            originalText: inlineOp.editOriginalText,
+            quotes: [],
+            originalQuotes: [],
+            submitting: inlineOp.editBusy,
+          }
+        : null;
+
+    const transport = {
+      requestJson: async (p, body, opts) => (apiImpl ? await apiImpl(p, body, opts) : { ok: true }),
+      randomId: () => `id-${Math.random().toString(36).slice(2, 8)}`,
+      getAuthScope: () => "scope-fast-ack",
+      getDeviceId: () => "dev-fast-ack",
+      getAuthEpoch: () => receiptStore.getState().authEpoch,
+      isReadOnly: () => false,
+    };
+
+    let composer;
+    const abortIdle = async (tid, reason) => {
+      if (!inlineOp.editId || inlineOp.editThreadId !== tid || inlineOp.editBusy) return false;
+      const activePending = receiptStore.getState().getPendingForTarget(MAIN_RECEIPT_OWNER_KEY, buildReceiptTargetKey({ threadId: tid }));
+      if (activePending && activePending.action === "editMessage" && activePending.threadId === tid) return false;
+      abortCalls.push({ threadId: tid, reason });
+      const orig = inlineOp.editOriginalText;
+      clearInlineEdit(tid);
+      const saved = await composer.saveAbortedMessageEditRecovery({
+        threadId: tid,
+        text: editDraftText,
+        originalText: orig,
+        quotes: [],
+        originalQuotes: [],
+        reason,
+      });
+      notices.push({ message: saved ? `${reason}，你未提交的编辑内容已保留。` : `${reason}，已退出历史消息编辑。`, isError: Boolean(saved) });
+      return true;
+    };
+
+    const conv = createConversationController({
+      initialThreadId: threadId,
+      backend,
+      sessionStore,
+      sidebarStore,
+      threadLiveStore: liveStore,
+      receiptStore,
+      storage: createMemoryStorageLike(),
+      draftBacking,
+      getActiveMessageEdit: getActiveEdit,
+      onCancelMessageEdit: clearInlineEdit,
+      onAbortIdleMessageEdit: (tid, opts) => abortIdle(tid, opts?.reason ?? ""),
+      onScheduleEditReceiptPoll: params => {
+        scheduledPolls.push(params);
+        composer.schedulePendingReceiptPoll(params);
+      },
+      onEditMessageSettled: params => composer.settleStreamConfirmedEditReceipt(params),
+      onForceSelectThread: tid => reloadCalls.push({ tid, force: true }),
+      transport,
+    });
+
+    composer = createComposerController({
+      sessionStore,
+      sidebarStore,
+      threadLiveStore: liveStore,
+      receiptStore,
+      storage: createMemoryStorageLike(),
+      draftBacking,
+      transport,
+      setTimer: (cb, ms) => {
+        const id = timerSeq++;
+        timers.set(id, { cb, ms });
+        return id;
+      },
+      clearTimer: id => {
+        timers.delete(id);
+      },
+      onNotice: (message, isError) => notices.push({ message, isError: Boolean(isError) }),
+      onApplyAcceptedMessageEdit: params => {
+        const outcome = conv.applyAcceptedMessageEdit(params);
+        if (outcome.applied || outcome.needsFullSelect) clearInlineEdit(params.threadId);
+        return outcome;
+      },
+      onCancelMessageEdit: clearInlineEdit,
+      onReloadThread: (tid, opts) => {
+        reloadCalls.push({ tid, force: Boolean(opts?.force) });
+      },
+    });
+    composer.setAgyOnboardingFailureHandler((tid, detail) => {
+      onboardingCalls.push({ tid, detail });
+      return true;
+    });
+
+    const bridge = createWorkspaceEventsBridge({
+      sessionStore,
+      sidebarStore,
+      threadLiveStore: liveStore,
+      receiptStore,
+      getActiveMessageEdit: getActiveEdit,
+      onCancelMessageEdit: clearInlineEdit,
+      onAbortIdleMessageEdit: (tid, opts) => void abortIdle(tid, opts?.reason ?? ""),
+      onMessageEditProgress: (tid, stage) => {
+        if (inlineOp.editId && inlineOp.editThreadId === tid) {
+          inlineOp = { ...inlineOp, editProgressStage: stage };
+        }
+      },
+      onEditMessageSettledByStream: params => composer.settleStreamConfirmedEditReceipt(params),
+      onForceSelectThread: tid => reloadCalls.push({ tid, force: true }),
+      onPendingMatchedByStream: info => composer.handleStreamMatchedPending(info),
+      transport,
+    });
+
+    const startEdit = (turnId, messageId, originalText, nextText) => {
+      inlineOp = {
+        editId: messageId,
+        editTurnId: turnId,
+        editThreadId: threadId,
+        editOriginalText: originalText,
+        editBusy: false,
+        editProgressStage: "",
+        editError: null,
+      };
+      editDraftText = nextText;
+    };
+
+    const runSubmit = () =>
+      executeMainMessageEditSubmit({
+        validationInput: {
+          threadId,
+          selectedThreadId: threadId,
+          turnId: inlineOp.editTurnId,
+          messageId: inlineOp.editId,
+          backend,
+          text: editDraftText,
+          originalText: inlineOp.editOriginalText,
+          quotes: [],
+          inlineQuotes: [],
+          busy: false,
+          stopping: false,
+          hasPending: false,
+          submitting: false,
+          onboardingLaunching: false,
+          readOnly: false,
+          sentMessageEditAllowed: true,
+          connected: true,
+          compactionLocked: false,
+          isActiveThread: false,
+          stale: false,
+          messageEditHistory: backend !== "antigravity",
+          quotedReferencesSupported: true,
+          messageEditModelSettingsSupported: false,
+        },
+        submitMessageEdit: payload => conv.submitMessageEdit(payload),
+        clearUnread: () => {},
+        reloadThread: async tid => {
+          reloadCalls.push({ tid, force: false });
+        },
+        forceSelectThread: async tid => {
+          reloadCalls.push({ tid, force: true });
+        },
+        loadSidebar: async () => {},
+        isStillSameSelection: () => true,
+        isStillSameScope: () => true,
+        isStillEditingThis: () => inlineOp.editThreadId === threadId && Boolean(inlineOp.editId),
+        getCurrentDraft: () => ({
+          text: "",
+          fileMentions: [],
+          skills: [],
+          inlineQuotes: [],
+          quotes: [],
+          attachments: [],
+          goalMode: false,
+          scheduledAtMs: null,
+        }),
+        applyRestoredDraft: () => {},
+        onStartSubmitting: () => {
+          inlineOp = { ...inlineOp, editBusy: true, editError: null, editProgressStage: "" };
+        },
+        onClearEdit: () => clearInlineEdit(threadId),
+        onEditError: message => {
+          inlineOp = { ...inlineOp, editError: message };
+        },
+        onEditOnboarding: () => {},
+        onNotice: (message, isError) => notices.push({ message, isError: Boolean(isError) }),
+        onFinishSubmitting: opts => {
+          inlineOp = {
+            ...inlineOp,
+            editBusy: false,
+            ...(opts?.keepProgressStage ? {} : { editProgressStage: "" }),
+          };
+        },
+      });
+
+    const checkMissingEffect = async () => {
+      const pending = targetPending(receiptStore, MAIN_RECEIPT_OWNER_KEY, threadId);
+      const hasInFlightEditPending = Boolean(pending && pending.action === "editMessage" && pending.threadId === inlineOp.editThreadId);
+      const turns = liveStore.getState().byThreadId[threadId]?.turns ?? [];
+      const transcriptItems = turns.flatMap(t => t.items ?? []);
+      if (
+        shouldAbortMissingInlineEdit({
+          editingMessageId: inlineOp.editId,
+          editingTurnId: inlineOp.editTurnId,
+          editingThreadId: inlineOp.editThreadId,
+          selectedThreadId: threadId,
+          editBusy: inlineOp.editBusy,
+          hasInFlightEditPending,
+          historyInitialized: true,
+          fullTurns: turns,
+          transcriptItems,
+        })
+      ) {
+        await abortIdle(inlineOp.editThreadId, "正在编辑的历史消息已不在当前记录中");
+      }
+    };
+
+    const runNextTimer = async () => {
+      const first = timers.entries().next().value;
+      if (!first) return false;
+      const [id, entry] = first;
+      timers.delete(id);
+      await entry.cb();
+      return true;
+    };
+
+    return {
+      liveStore,
+      receiptStore,
+      conv,
+      composer,
+      bridge,
+      timers,
+      notices,
+      abortCalls,
+      reloadCalls,
+      onboardingCalls,
+      scheduledPolls,
+      getInlineOp: () => inlineOp,
+      startEdit,
+      runSubmit,
+      checkMissingEffect,
+      runNextTimer,
+      dispose: () => {
+        bridge.dispose();
+        composer.dispose();
+        conv.dispose();
+      },
+    };
+  };
+
+  // 场景 1（实机根因精确复现）：Antigravity 编辑 8s Fast-Ack 返回 pending -> 47ms 后流式 item/updated 携带新 userMessage 到达
+  {
+    const tid = "antigravity-fast-ack-item-updated";
+    let sentClientId = "";
+    let sentReceiptId = "";
+    let resolveHttp;
+    const h = createFullEditHarness({
+      threadId: tid,
+      backend: "antigravity",
+      initialTurns: [
+        { id: "t1", status: "completed", items: [{ id: "u1", type: "userMessage", text: "第一轮" }] },
+        { id: "t2", status: "interrupted", items: [{ id: "u2", type: "userMessage", text: "旧问题" }] },
+      ],
+      apiImpl: async (p, body, opts) => {
+        if (p === "/api/action/editMessage") {
+          sentClientId = body.clientUserMessageId;
+          sentReceiptId = opts?.idempotencyKey ?? "";
+          return await new Promise(r => {
+            resolveHttp = r;
+          });
+        }
+        return { ok: true };
+      },
+    });
+    h.startEdit("t2", "u2", "旧问题", "优先修根因");
+    const submitting = h.runSubmit();
+    for (let i = 0; i < 4; i += 1) await Promise.resolve();
+
+    // 后端推进进度、发 remote/threadReverted、发空 items 的 turn/started
+    h.bridge.receive({ method: "thread/editProgress", params: { threadId: tid, stage: "sending" } });
+    h.bridge.receive({ method: "remote/threadReverted", params: { threadId: tid } });
+    h.bridge.receive({ method: "turn/started", params: { threadId: tid, turnId: "t3", turn: { id: "t3", status: "inProgress", items: [] } } });
+    assert.equal(h.getInlineOp().editProgressStage, "sending");
+
+    // 满 8s：后端返回 state="pending"
+    resolveHttp({ requestId: sentReceiptId, state: "pending" });
+    await submitting;
+
+    const pendingAfter8s = targetPending(h.receiptStore, MAIN_RECEIPT_OWNER_KEY, tid);
+    assert.equal(pendingAfter8s?.state, "sending", "8s Fast-Ack 返回 pending 时须保持 sending 态，绝不提前降级为 unknown 弹回执栏");
+    assert.equal(pendingFeedbackReady(pendingAfter8s), false, "正常 pending 等待不得触发 pendingFeedbackReady");
+    assert.equal(h.getInlineOp().editBusy, false);
+    assert.equal(h.getInlineOp().editProgressStage, "sending", "8s pending 期间必须保留分阶段进度文案");
+    assert.equal(h.scheduledPolls.length, 1, "8s pending 后必须启动 2s 后台轮询兜底");
+    assert.equal(h.scheduledPolls[0].delayMs, 2000);
+    assert.equal(h.timers.size, 1);
+
+    // 47ms 后：后端确认落盘并广播 item/updated（userMessage）
+    h.bridge.receive({
+      method: "item/updated",
+      params: {
+        threadId: tid,
+        turnId: "t3",
+        item: { id: "t3-user", type: "userMessage", clientId: sentClientId, content: [{ type: "text", text: "优先修根因" }] },
+      },
+    });
+    assert.equal(h.getInlineOp().editId, null, "item/updated 原位接替必须同步清空 React inlineOp，杜绝双轨失步");
+    assert.equal(targetPending(h.receiptStore, MAIN_RECEIPT_OWNER_KEY, tid), null, "item/updated 接替后必须清理 pending");
+    assert.equal(h.timers.size, 0, "流式早到结案后必须同步取消 2s 后台轮询定时器");
+    assert.deepEqual(
+      h.liveStore.getState().byThreadId[tid].turns.map(t => t.id),
+      ["t1", "t3"],
+    );
+
+    // 下一帧 WorkspaceRootApp 缺失检测 useEffect 执行
+    await h.checkMissingEffect();
+    assert.equal(h.abortCalls.length, 0, "绝不得误触发 abortIdleInlineEdit");
+    assert.equal(h.notices.length, 0, "绝不得弹出「正在编辑的历史消息已不在当前记录中」错误提示");
+    assert.equal((await h.composer.listFailedRecoveries(tid)).length, 0, "绝不得写入「上次历史编辑未完成」失败恢复横幅");
+    h.dispose();
+  }
+
+  // 场景 2：Claude 8s pending 后由 claude/history/updated 早到接替
+  {
+    const tid = "claude-fast-ack-history-updated";
+    let sentClientId = "";
+    const h = createFullEditHarness({
+      threadId: tid,
+      backend: "claude",
+      initialTurns: [
+        { id: "c1", status: "completed", items: [{ id: "cu1", type: "userMessage", text: "第一轮" }] },
+        { id: "c2", status: "completed", items: [{ id: "cu2", type: "userMessage", text: "旧第二轮" }] },
+      ],
+      apiImpl: async (p, body, opts) => {
+        if (p === "/api/action/editMessage") {
+          sentClientId = body.clientUserMessageId;
+          return { requestId: opts?.idempotencyKey, state: "pending" };
+        }
+        return { ok: true };
+      },
+    });
+    h.startEdit("c2", "cu2", "旧第二轮", "Claude 新问题");
+    await h.runSubmit();
+    assert.equal(h.timers.size, 1);
+
+    h.bridge.receive({
+      method: "claude/history/updated",
+      params: {
+        threadId: tid,
+        thread: { id: tid, backend: "claude", status: { type: "active" } },
+        turnIds: ["c1", "c2-new"],
+        turns: [
+          { id: "c1", status: "completed", items: [{ id: "cu1", type: "userMessage", text: "第一轮" }] },
+          { id: "c2-new", status: "inProgress", items: [{ id: "cu2-new", type: "userMessage", clientId: sentClientId, text: "Claude 新问题" }] },
+        ],
+      },
+    });
+    assert.equal(h.getInlineOp().editId, null, "claude/history/updated 原位接替必须同步清空 React inlineOp");
+    assert.equal(h.timers.size, 0, "claude/history/updated 接替后必须取消 2s 轮询");
+    await h.checkMissingEffect();
+    assert.equal(h.abortCalls.length, 0);
+    assert.equal((await h.composer.listFailedRecoveries(tid)).length, 0);
+    h.dispose();
+  }
+
+  // 场景 3：8s pending 后由 /api/read/history（applyHistoryPage）早到接替，同函数末尾绝不自触发缺失退出
+  {
+    const tid = "codex-fast-ack-read-history";
+    let sentClientId = "";
+    const h = createFullEditHarness({
+      threadId: tid,
+      backend: "codex",
+      initialTurns: [
+        { id: "h1", status: "completed", items: [{ id: "hu1", type: "userMessage", text: "第一轮" }] },
+        { id: "h2", status: "completed", items: [{ id: "hu2", type: "userMessage", text: "旧第二轮" }] },
+      ],
+      apiImpl: async (p, body, opts) => {
+        if (p === "/api/action/editMessage") {
+          sentClientId = body.clientUserMessageId;
+          return { requestId: opts?.idempotencyKey, state: "pending" };
+        }
+        if (p === "/api/read/thread") return { thread: { id: tid, backend: "codex", status: { type: "active" } } };
+        if (p === "/api/read/history") {
+          return {
+            ok: true,
+            threadId: tid,
+            order: ["h1", "h2-new"],
+            nextCursor: null,
+            data: [
+              { id: "h2-new", status: "inProgress", items: [{ id: "hu2-new", type: "userMessage", clientId: sentClientId, text: "分页确认新问题" }] },
+              { id: "h1", status: "completed", items: [{ id: "hu1", type: "userMessage", text: "第一轮" }] },
+            ],
+          };
+        }
+        return { ok: true };
+      },
+    });
+    h.startEdit("h2", "hu2", "旧第二轮", "分页确认新问题");
+    await h.runSubmit();
+    await h.conv.reloadThread(tid);
+    assert.equal(h.getInlineOp().editId, null, "applyHistoryPage 命中确认新轮后必须同步清空 React inlineOp");
+    assert.equal(h.timers.size, 0, "applyHistoryPage 接替后必须取消 2s 轮询");
+    assert.equal(h.abortCalls.length, 0, "applyHistoryPage 末尾绝不得对刚完成交接的编辑误触发缺失退出");
+    await h.checkMissingEffect();
+    assert.equal((await h.composer.listFailedRecoveries(tid)).length, 0);
+    h.dispose();
+  }
+
+  // 场景 4：8s pending 后无流式推送，经 2s 轮询自动收敛失败（含回退后失败强刷 + 未回退 agyOnboardingRequired 留框引导）与网络 unknown 5s 轮询
+  {
+    const tidFail = "antigravity-fast-ack-poll-fail";
+    let pollStep = 0;
+    const hFail = createFullEditHarness({
+      threadId: tidFail,
+      backend: "antigravity",
+      initialTurns: [
+        { id: "f1", status: "completed", items: [{ id: "fu1", type: "userMessage", text: "第一轮" }] },
+        { id: "f2", status: "completed", items: [{ id: "fu2", type: "userMessage", text: "旧问题" }] },
+      ],
+      apiImpl: async (p, _body, opts) => {
+        if (p === "/api/action/editMessage") return { requestId: opts?.idempotencyKey, state: "pending" };
+        if (p.startsWith("/api/receipts/")) {
+          const rid = decodeURIComponent(p.slice("/api/receipts/".length));
+          pollStep += 1;
+          if (pollStep === 1) return { requestId: rid, state: "pending" };
+          return { requestId: rid, state: "failed", result: { ok: false, message: "历史已回退，但重发超时" } };
+        }
+        if (p === "/api/read/sendState") return { ok: true, confirmed: false };
+        return { ok: true };
+      },
+    });
+    hFail.startEdit("f2", "fu2", "旧问题", "轮询失败草稿");
+    await hFail.runSubmit();
+    assert.equal(await hFail.runNextTimer(), true);
+    assert.equal(targetPending(hFail.receiptStore, MAIN_RECEIPT_OWNER_KEY, tidFail)?.state, "sending", "首轮轮询仍 pending 时保持 sending");
+    assert.equal(await hFail.runNextTimer(), true);
+    assert.equal(hFail.getInlineOp().editId, null, "轮询确认回退失败后必须退出编辑态");
+    assert.equal(targetPending(hFail.receiptStore, MAIN_RECEIPT_OWNER_KEY, tidFail), null, "失败结案后清除 pending");
+    assert.equal((await hFail.composer.listFailedRecoveries(tidFail)).length, 1, "失败结案后须保留编辑草稿供恢复");
+    assert.ok(
+      hFail.reloadCalls.some(c => c.tid === tidFail && c.force === true),
+      "轮询确认回退后失败必须触发强制重读清理旧分支",
+    );
+    hFail.dispose();
+
+    const tidOnb = "antigravity-fast-ack-poll-onboarding";
+    const hOnb = createFullEditHarness({
+      threadId: tidOnb,
+      backend: "antigravity",
+      initialTurns: [{ id: "o1", status: "completed", items: [{ id: "ou1", type: "userMessage", text: "旧问题" }] }],
+      apiImpl: async (p, _body, opts) => {
+        if (p === "/api/action/editMessage") return { requestId: opts?.idempotencyKey, state: "pending" };
+        if (p.startsWith("/api/receipts/")) {
+          const rid = decodeURIComponent(p.slice("/api/receipts/".length));
+          return {
+            requestId: rid,
+            state: "failed",
+            result: { ok: false, message: "需先完成首次引导", errorCode: "agyOnboardingRequired", onboardingCommand: "agy", instanceLabel: "本机 AGY" },
+          };
+        }
+        return { ok: true };
+      },
+    });
+    hOnb.startEdit("o1", "ou1", "旧问题", "需要引导");
+    await hOnb.runSubmit();
+    assert.equal(await hOnb.runNextTimer(), true);
+    assert.equal(targetPending(hOnb.receiptStore, MAIN_RECEIPT_OWNER_KEY, tidOnb), null);
+    assert.equal(hOnb.getInlineOp().editId, "ou1", "未回退的 agyOnboardingRequired 必须保留原行内编辑框");
+    assert.equal(hOnb.onboardingCalls.length, 1);
+    assert.equal((await hOnb.composer.listFailedRecoveries(tidOnb)).length, 0);
+    hOnb.dispose();
+
+    const tidUnk = "antigravity-fast-ack-unknown";
+    const hUnk = createFullEditHarness({
+      threadId: tidUnk,
+      backend: "antigravity",
+      initialTurns: [{ id: "k1", status: "completed", items: [{ id: "ku1", type: "userMessage", text: "旧问题" }] }],
+      apiImpl: async p => {
+        if (p === "/api/action/editMessage") throw Object.assign(new Error("网络中断"), { code: 503 });
+        return { ok: true };
+      },
+    });
+    hUnk.startEdit("k1", "ku1", "旧问题", "断网草稿");
+    await hUnk.runSubmit();
+    const unkPending = targetPending(hUnk.receiptStore, MAIN_RECEIPT_OWNER_KEY, tidUnk);
+    assert.equal(unkPending?.state, "unknown");
+    assert.equal(unkPending?.abandonableAfterMs, 180000, "进入 unknown 态必须写入 180s 放弃等待门限");
+    assert.equal(hUnk.scheduledPolls.length, 1);
+    assert.equal(hUnk.scheduledPolls[0].delayMs, 5000, "进入 unknown 态必须启动 5s 后台轮询");
+    hUnk.dispose();
+  }
+
+  // 场景 5：实时流 item/updated 已在 HTTP 回包前确认接替，随后 HTTP 遭遇 503 网络闪断 -> 幂等按成功收尾，绝不误弹错误提示或重开轮询
+  {
+    const tid = "antigravity-stream-first-http-blip";
+    let sentClientId = "";
+    let rejectHttp;
+    const h = createFullEditHarness({
+      threadId: tid,
+      backend: "antigravity",
+      initialTurns: [
+        { id: "b1", status: "completed", items: [{ id: "bu1", type: "userMessage", text: "第一轮" }] },
+        { id: "b2", status: "completed", items: [{ id: "bu2", type: "userMessage", text: "旧问题" }] },
+      ],
+      apiImpl: async (p, body) => {
+        if (p === "/api/action/editMessage") {
+          sentClientId = body.clientUserMessageId;
+          return await new Promise((_resolve, reject) => {
+            rejectHttp = reject;
+          });
+        }
+        return { ok: true };
+      },
+    });
+    h.startEdit("b2", "bu2", "旧问题", "早到成功但 HTTP 闪断");
+    const submitting = h.runSubmit();
+    for (let i = 0; i < 4; i += 1) await Promise.resolve();
+
+    h.bridge.receive({
+      method: "item/updated",
+      params: {
+        threadId: tid,
+        turnId: "b3",
+        item: { id: "b3-user", type: "userMessage", clientId: sentClientId, content: [{ type: "text", text: "早到成功但 HTTP 闪断" }] },
+      },
+    });
+    assert.equal(h.getInlineOp().editId, null);
+
+    // HTTP 随后因连接闪断报错
+    rejectHttp(Object.assign(new Error("连接中断"), { code: 503 }));
+    await submitting;
+    assert.equal(h.notices.length, 0, "流式已确认应用的编辑遇迟到 HTTP 503 绝不得弹出错误 Toast");
+    assert.equal(h.scheduledPolls.length, 0, "流式已确认应用后绝不得再调度 5s 轮询");
+    assert.equal(targetPending(h.receiptStore, MAIN_RECEIPT_OWNER_KEY, tid), null);
+    assert.equal((await h.composer.listFailedRecoveries(tid)).length, 0);
+    h.dispose();
+  }
+
+  // 场景 6：Codex 8s pending 后经 turn/started 直接携带原生 userMessage -> 完整保留原生 item（含附件与元数据）而不降级为合成占位
+  {
+    const tid = "codex-fast-ack-turn-started-item";
+    let sentClientId = "";
+    const h = createFullEditHarness({
+      threadId: tid,
+      backend: "codex",
+      initialTurns: [
+        { id: "x1", status: "completed", items: [{ id: "xu1", type: "userMessage", text: "第一轮" }] },
+        { id: "x2", status: "completed", items: [{ id: "xu2", type: "userMessage", text: "旧问题" }] },
+      ],
+      apiImpl: async (p, body, opts) => {
+        if (p === "/api/action/editMessage") {
+          sentClientId = body.clientUserMessageId;
+          return { requestId: opts?.idempotencyKey, state: "pending" };
+        }
+        return { ok: true };
+      },
+    });
+    h.startEdit("x2", "xu2", "旧问题", "带图新提问");
+    await h.runSubmit();
+    h.bridge.receive({
+      method: "turn/started",
+      params: {
+        threadId: tid,
+        turnId: "x3",
+        turn: {
+          id: "x3",
+          status: "inProgress",
+          items: [
+            {
+              id: "xu3-native",
+              type: "userMessage",
+              clientId: sentClientId,
+              sentAtMs: 1798181500000,
+              remoteImages: [{ id: "img-keep-1", url: "/api/images/keep" }],
+              content: [{ type: "text", text: "带图新提问" }],
+            },
+          ],
+        },
+      },
+    });
+    assert.equal(h.getInlineOp().editId, null, "turn/started 匹配结案必须同步清空编辑态");
+    assert.equal(h.timers.size, 0, "turn/started 匹配结案必须取消 2s 轮询");
+    const turns = h.liveStore.getState().byThreadId[tid].turns;
+    assert.deepEqual(
+      turns.map(t => t.id),
+      ["x1", "x3"],
+    );
+    assert.equal(turns[1].items[0].id, "xu3-native", "必须保留 turn/started 原生 userMessage 条目而非退化为合成占位");
+    assert.equal(turns[1].items[0].remoteConfirmedInput, undefined);
+    assert.equal(turns[1].items[0].remoteImages?.[0]?.id, "img-keep-1", "原生 userMessage 附件信息必须完整保留");
+    h.dispose();
+  }
+
+  // 场景 7：后台会话 item/updated 遇 cutIndex < 0 不抢切前台，且按 threadId 隔离不误清当前前台会话编辑框
+  {
+    const tidBg = "antigravity-bg-cut-miss";
+    const tidFg = "antigravity-fg-active";
+    const { live: live2, receipt: receipt2, sb: sb2, sessionStore: sess2 } = createLiveStore02Fixture();
+    sess2.getState().syncFromCoreState({ selectedThreadId: tidFg, connected: true, transportConnected: true, deviceId: "dev-bg" });
+    live2.getState().putLiveSnapshot(tidBg, { thread: { id: tidBg, backend: "antigravity", status: { type: "idle" } }, turns: [], syncState: "live" });
+    receipt2.getState().setPending(MAIN_RECEIPT_OWNER_KEY, {
+      clientMessageId: "cid-bg-1",
+      receiptId: "rcpt-bg-1",
+      threadId: tidBg,
+      action: "editMessage",
+      state: "sending",
+      editPayload: { threadId: tidBg, turnId: "bg-missing", messageId: "bgu1", clientUserMessageId: "cid-bg-1" },
+    });
+    const fgForceSelects = [];
+    let fgEditThread = tidFg;
+    const bridgeBg = createWorkspaceEventsBridge({
+      sessionStore: sess2,
+      sidebarStore: sb2,
+      threadLiveStore: live2,
+      receiptStore: receipt2,
+      onCancelMessageEdit: tid => {
+        if (!tid || fgEditThread === tid) fgEditThread = null;
+      },
+      onForceSelectThread: tid => fgForceSelects.push(tid),
+    });
+    bridgeBg.receive({
+      method: "item/updated",
+      params: {
+        threadId: tidBg,
+        turnId: "bg-new",
+        item: { id: "bg-new-u", type: "userMessage", clientId: "cid-bg-1", content: [{ type: "text", text: "后台新消息" }] },
+      },
+    });
+    assert.equal(fgForceSelects.length, 0, "后台会话 cutIndex < 0 不得调用 onForceSelectThread 抢切前台会话");
+    assert.equal(fgEditThread, tidFg, "后台会话清编辑态按 threadId 隔离，不得误清前台其他会话的编辑框");
+    assert.equal(live2.getState().byThreadId[tidBg], undefined, "后台会话切点缺失时应清理旧 live 切片以便切回重读");
+    assert.equal(targetPending(receipt2, MAIN_RECEIPT_OWNER_KEY, tidBg), null);
+    bridgeBg.dispose();
+  }
+
+  // 场景 8：重连 recoverPendingSends 立即唤醒已进入 8s 轮询池的 sending 回执 + 人工解除 editMessage 锁定同步清编辑态 + agyOnboardingFailure 清 editProgressStage
+  {
+    const tid = "codex-fast-ack-reconnect-and-manual";
+    let receiptPolls = 0;
+    let pollResponse = { state: "pending" };
+    const h = createFullEditHarness({
+      threadId: tid,
+      backend: "codex",
+      initialTurns: [{ id: "m1", status: "completed", items: [{ id: "mu1", type: "userMessage", text: "旧问题" }] }],
+      apiImpl: async (p, _body, opts) => {
+        if (p === "/api/action/editMessage") return { requestId: opts?.idempotencyKey, state: "pending" };
+        if (p.startsWith("/api/receipts/")) {
+          receiptPolls += 1;
+          const rid = decodeURIComponent(p.slice("/api/receipts/".length));
+          return { requestId: rid, ...pollResponse };
+        }
+        if (p === "/api/read/sendState") return { ok: true, confirmed: false };
+        return { ok: true };
+      },
+    });
+    h.startEdit("m1", "mu1", "旧问题", "重连测试");
+    await h.runSubmit();
+    assert.equal(h.timers.size, 1);
+
+    // 断线重连立即唤醒已处于 8s 轮询池的 sending 回执
+    await h.composer.recoverPendingSends(async () => {});
+    assert.equal(receiptPolls, 1, "重连 recoverPendingSends 必须立即唤醒已入轮询池的 8s Fast-Ack 回执");
+
+    // 用户点击「已人工确认」解除 editMessage 锁定 -> 必须先退出编辑态再清 pending/重读，防止误报缺失退出
+    const unlocked = await h.composer.manualConfirmPendingReceipt(MAIN_RECEIPT_OWNER_KEY, {
+      threadId: tid,
+      confirm: async () => true,
+      isOnline: () => true,
+      getCurrentThreadId: () => tid,
+    });
+    assert.equal(unlocked, true);
+    assert.equal(h.getInlineOp().editId, null, "manualConfirmPendingReceipt 解除 editMessage 锁定时必须同步退出行内编辑态");
+    assert.equal(targetPending(h.receiptStore, MAIN_RECEIPT_OWNER_KEY, tid), null);
+    h.dispose();
+
+    // 静态核对 WorkspaceRootApp.onAgyOnboardingFailure 必须清空残留的 editProgressStage
+    const rootSrc = fs.readFileSync(path.resolve("apps/elves-workspace/src/workspace/WorkspaceRootApp.tsx"), "utf8");
+    assert.match(
+      rootSrc,
+      /onAgyOnboardingFailure:\s*\(threadId,\s*detail\)\s*=>\s*\{[\s\S]*?editProgressStage:\s*""/,
+      "onAgyOnboardingFailure 必须同步清空残留的 editProgressStage",
+    );
+  }
 });

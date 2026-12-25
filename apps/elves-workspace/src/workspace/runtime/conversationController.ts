@@ -35,10 +35,8 @@ import { randomId } from "../../protocol/core/util";
 import { notice, confirmAction as protocolConfirmAction, syncNoticeOwner } from "../../protocol/ui/host-hooks";
 import {
   collectEvictedBranchIdentities,
-  editingMessage,
   getEditCutRevision,
   getEvictedEditTurnsMap,
-  isLocalMessageEditInFlight,
   isMessageEditApplied,
   isTurnEvictedByEdit,
   isTurnIdEvictedByEdit,
@@ -47,7 +45,6 @@ import {
   noteLocalMessageEditFailed,
   noteLocalMessageEditStarted,
   recordEvictedEditTurns,
-  setEditingMessage,
   settleLocalEditRevertAfterApply,
 } from "../../protocol/messages/message-edit";
 import { sentMessageIdentities } from "../../protocol/queue/sent-display";
@@ -98,7 +95,7 @@ import type {
   ThreadTurnRecord,
 } from "../../stores";
 import { MAIN_RECEIPT_OWNER_KEY, isThreadSliceActive, normalizeThreadStatusType, sideReceiptOwnerKey, useSidebarStore } from "../../stores";
-import { buildReceiptTargetKey } from "../../stores/receiptStore";
+import { DEFAULT_ABANDONABLE_AFTER_MS, buildReceiptTargetKey } from "../../stores/receiptStore";
 import { clearProtocolStreamPacerForThread, streamPacerExternalStore } from "../../stores/streamPacerStore";
 import type {
   ConversationBackend,
@@ -355,6 +352,7 @@ export interface ActiveMessageEditSnapshot {
   readonly originalQuotes: readonly unknown[];
   readonly submitting: boolean;
   readonly historyHead?: string;
+  readonly clientUserMessageId?: string | null;
 }
 export interface MessageEditStaleTarget {
   readonly turnId: string;
@@ -477,6 +475,16 @@ export interface ConversationControllerOptions extends BaseRuntimeControllerOpti
   readonly sidebarStore?: SidebarStoreHook;
   readonly getActiveMessageEdit?: () => ActiveMessageEditSnapshot | null;
   readonly onAbortIdleMessageEdit?: (threadId: string, options: { readonly reason: string }) => unknown;
+  readonly onCancelMessageEdit?: (threadId?: string) => void;
+  readonly onScheduleEditReceiptPoll?: (params: {
+    readonly ownerKey: ReceiptOwnerKey;
+    readonly receiptId: string;
+    readonly delayMs: number;
+    readonly threadId: string;
+    readonly clientUserMessageId: string;
+    readonly text: string;
+  }) => void;
+  readonly onEditMessageSettled?: (params: { readonly threadId: string; readonly receiptId?: string | null; readonly clientMessageId?: string | null }) => void;
   // 按 6072e9be6 恢复（LP-0300）：注入实时 SSE 连接状态与离线只读缓存，区分冷启动 SSE CONNECTING 与真正离线回退 IDB。
   readonly getStreamState?: () => StreamStateSnapshot | null;
   readonly readCache?: ConversationReadCacheLike | null;
@@ -1394,6 +1402,20 @@ class ConversationControllerRuntime {
   private readonly draftAdapter: ReturnType<typeof createDraftPersistenceAdapter> | null;
   private getActiveMessageEditFn: (() => ActiveMessageEditSnapshot | null) | null;
   private onAbortIdleMessageEditFn: ((threadId: string, options: { readonly reason: string }) => unknown) | null;
+  private onCancelMessageEditFn: ((threadId?: string) => void) | null;
+  private readonly onScheduleEditReceiptPollFn:
+    | ((params: {
+        readonly ownerKey: ReceiptOwnerKey;
+        readonly receiptId: string;
+        readonly delayMs: number;
+        readonly threadId: string;
+        readonly clientUserMessageId: string;
+        readonly text: string;
+      }) => void)
+    | null;
+  private readonly onEditMessageSettledFn:
+    | ((params: { readonly threadId: string; readonly receiptId?: string | null; readonly clientMessageId?: string | null }) => void)
+    | null;
   private readonly getStreamStateFn: (() => StreamStateSnapshot | null) | null;
   private readonly readCache: ConversationReadCacheLike | null;
   private readonly paneKind: ConversationPaneKind;
@@ -1472,6 +1494,9 @@ class ConversationControllerRuntime {
       : null;
     this.getActiveMessageEditFn = options.getActiveMessageEdit ?? null;
     this.onAbortIdleMessageEditFn = options.onAbortIdleMessageEdit ?? null;
+    this.onCancelMessageEditFn = options.onCancelMessageEdit ?? null;
+    this.onScheduleEditReceiptPollFn = options.onScheduleEditReceiptPoll ?? null;
+    this.onEditMessageSettledFn = options.onEditMessageSettled ?? null;
     this.getStreamStateFn = options.getStreamState ?? null;
     this.readCache = options.readCache ?? null;
     this.onFailedRecoverySavedFn = options.onFailedRecoverySaved ?? null;
@@ -1788,9 +1813,11 @@ class ConversationControllerRuntime {
   setMessageEditHooks = (hooks: {
     readonly getActiveMessageEdit?: (() => ActiveMessageEditSnapshot | null) | null;
     readonly onAbortIdleMessageEdit?: ((threadId: string, options: { readonly reason: string }) => unknown) | null;
+    readonly onCancelMessageEdit?: ((threadId?: string) => void) | null;
   }): void => {
     if (hooks.getActiveMessageEdit !== undefined) this.getActiveMessageEditFn = hooks.getActiveMessageEdit;
     if (hooks.onAbortIdleMessageEdit !== undefined) this.onAbortIdleMessageEditFn = hooks.onAbortIdleMessageEdit;
+    if (hooks.onCancelMessageEdit !== undefined) this.onCancelMessageEditFn = hooks.onCancelMessageEdit;
   };
 
   private restoreCompactions(): void {
@@ -2268,19 +2295,12 @@ class ConversationControllerRuntime {
     const activePending = this.deps.receiptStore.getState().getPendingForTarget(ownerKey, buildReceiptTargetKey({ threadId }));
     const hasEditPending = activePending?.action === "editMessage" && activePending.threadId === threadId;
     const activeEdit = this.getActiveMessageEditFn?.();
-    const localEditInFlight = hasEditPending || isLocalMessageEditInFlight(threadId);
+    const activeEditForThread = activeEdit?.threadId === threadId ? activeEdit : null;
+    const localEditInFlight = hasEditPending || Boolean(activeEditForThread?.submitting);
     const activeEditClientId = localEditInFlight
-      ? activePending?.clientMessageId ||
-        activePending?.editPayload?.clientUserMessageId ||
-        (editingMessage?.threadId === threadId ? editingMessage.clientUserMessageId : null) ||
-        null
+      ? activePending?.clientMessageId || activePending?.editPayload?.clientUserMessageId || activeEditForThread?.clientUserMessageId || null
       : null;
-    const activeEditTurnId = localEditInFlight
-      ? activePending?.editPayload?.turnId ||
-        (activeEdit?.threadId === threadId ? activeEdit.turnId : null) ||
-        (editingMessage?.threadId === threadId ? editingMessage.turnId : null) ||
-        null
-      : null;
+    const activeEditTurnId = localEditInFlight ? activePending?.editPayload?.turnId || activeEditForThread?.turnId || null : null;
     const confirmedEditTurn =
       localEditInFlight && typeof activeEditClientId === "string" && activeEditClientId
         ? (turnsData.find(turn => Boolean(acceptedSendItem(turn?.items || [], activeEditClientId))) ?? null)
@@ -2296,7 +2316,6 @@ class ConversationControllerRuntime {
         const missingFromOrder = Array.isArray(respOrder) && !respOrder.includes(activeEditTurnId);
         const missingFromCompleteData = !Array.isArray(respOrder) && resp.nextCursor == null && !turnsData.some(turn => turn.id === activeEditTurnId);
         if (missingFromOrder || missingFromCompleteData) {
-          if (editingMessage?.threadId === threadId) editingMessage.reverted = true;
           noteLocalEditReverted(threadId, activeEditClientId);
         }
       }
@@ -2307,12 +2326,14 @@ class ConversationControllerRuntime {
     if (confirmedEditHandoffActive && confirmedEditTurn && activeEditClientId) {
       // 按 6072e9be6 恢复（LP-0106）：旧位置 assets/harness/features/messages/message-edit.js:279-378
       // 分页读取命中已确认新轮时按权威 keepIds（authoritativeTurnIds ∪ pageTurnIds ∪ {confirmedTurnId}）原位裁剪旧分支，
-      // 不推高版本号且不混入同 ID 旧轮字段，完整保留服务端权威快照并唤醒在途回执与追随态。
-      if (editingMessage?.threadId === threadId) setEditingMessage(null);
+      // 必须同步清掉 React 行内编辑态（单源真源）并清理挂起回执与轮询，避免末尾缺失检测误报「正在编辑的历史消息已不在当前记录中」。
+      const settledReceiptId = hasEditPending ? (activePending?.receiptId ?? null) : null;
+      this.onCancelMessageEditFn?.(threadId);
       markMessageEditApplied(threadId, activeEditClientId);
       settleLocalEditRevertAfterApply(threadId, activeEditClientId);
       if (hasEditPending) {
         this.deps.receiptStore.getState().clearPending(ownerKey, activeEditClientId);
+        this.onEditMessageSettledFn?.({ threadId, receiptId: settledReceiptId, clientMessageId: activeEditClientId });
       }
       const keepIds = new Set<string>([...(Array.isArray(respOrder) ? respOrder : []), ...turnsData.map(turn => turn.id), confirmedEditTurn.id]);
       const cutIndex = activeEditTurnId ? existingTurns.findIndex(turn => turn.id === activeEditTurnId) : -1;
@@ -2503,11 +2524,14 @@ class ConversationControllerRuntime {
     this.advanceMediaReadVersion(threadId);
     this.scheduleDeferredFileChangeHydration(threadId, mergedTurns);
     // 按 6072e9be6 恢复（LP-0286）：旧位置 assets/harness/features/conversation/history.js:491-493 & history-view.js:1015-1035
-    // 历史裁剪/替换后，若空闲行内编辑目标轮次或消息已不在当前记录中，立即触发自动退出并保留未提交修改（提交在途绝不误退）。
-    if (activeEdit && activeEdit.threadId === threadId && !activeEdit.submitting) {
+    // 历史裁剪/替换后，若空闲行内编辑目标轮次或消息已不在当前记录中，立即触发自动退出并保留未提交修改（提交在途或刚完成本轮确认交接绝不误退）。
+    const latestActiveEdit = confirmedEditHandoffActive ? null : this.getActiveMessageEditFn?.();
+    if (latestActiveEdit && latestActiveEdit.threadId === threadId && !latestActiveEdit.submitting) {
       const pendingAfter = this.deps.receiptStore.getState().getPendingForTarget(ownerKey, buildReceiptTargetKey({ threadId }));
       const inFlight = Boolean(pendingAfter && pendingAfter.action === "editMessage" && pendingAfter.threadId === threadId);
-      const stillPresent = mergedTurns.some(turn => turn.id === activeEdit.turnId && (turn.items ?? []).some(item => item.id === activeEdit.messageId));
+      const stillPresent = mergedTurns.some(
+        turn => turn.id === latestActiveEdit.turnId && (turn.items ?? []).some(item => item.id === latestActiveEdit.messageId),
+      );
       if (!inFlight && !stillPresent) {
         // 按 6072e9be6 恢复（LP-0564）：旧位置 assets/harness/features/conversation/history-view.js:1032 精确原因文案。
         void this.onAbortIdleMessageEditFn?.(threadId, { reason: "正在编辑的历史消息已不在当前记录中" });
@@ -4123,7 +4147,8 @@ class ConversationControllerRuntime {
   applyAcceptedMessageEdit = (input: AcceptedMessageEditInput): AcceptedMessageEditResult => {
     const id = typeof input.threadId === "string" ? input.threadId.trim() : "";
     if (!id) return { applied: false, rendered: false, needsFullSelect: false };
-    const edit = editingMessage?.threadId === id ? editingMessage : null;
+    const activeEdit = this.getActiveMessageEditFn?.();
+    const edit = activeEdit?.threadId === id ? activeEdit : null;
     const editedTurnId = input.turnId ?? edit?.turnId ?? null;
     const editedMessageId = input.messageId ?? edit?.messageId ?? null;
     const effectivePrompt = typeof input.prompt === "string" && input.prompt.trim() ? input.prompt.trim() : (edit?.text?.trim() ?? "");
@@ -4133,10 +4158,11 @@ class ConversationControllerRuntime {
     const store = this.deps.receiptStore.getState();
     const authEpoch = store.authEpoch;
     const selectedId = this.resolveCurrentPaneThreadId();
+    const existingPendingReceiptId = store.getPendingForTarget(ownerKey, buildReceiptTargetKey({ threadId: id }))?.receiptId ?? null;
 
     // 已切离该会话：绝不改动前台会话，取消延迟写盘并清理旧缓存，防止切回闪出旧历史。
     if (selectedId !== id) {
-      if (edit) setEditingMessage(null);
+      this.onCancelMessageEditFn?.(id);
       this.cancelPendingTranscriptPersist(id);
       const deviceId = this.deps.sessionStore.getState().deviceId || coreSession?.device?.id || this.scope();
       if (deviceId) {
@@ -4154,6 +4180,7 @@ class ConversationControllerRuntime {
       }
       if (effectiveClientId) {
         store.clearPending(ownerKey, effectiveClientId);
+        this.onEditMessageSettledFn?.({ threadId: id, receiptId: existingPendingReceiptId, clientMessageId: effectiveClientId });
         markMessageEditApplied(id, effectiveClientId);
       }
       settleLocalEditRevertAfterApply(id, effectiveClientId);
@@ -4162,8 +4189,9 @@ class ConversationControllerRuntime {
 
     // 幂等保护：早到的原生事件或 readHistoryPage 已原位接替后，后续并发路径绝不覆写已确认快照或再次触发清屏。
     if (effectiveClientId && isMessageEditApplied(id, effectiveClientId)) {
-      if (editingMessage?.threadId === id) setEditingMessage(null);
+      this.onCancelMessageEditFn?.(id);
       store.clearPending(ownerKey, effectiveClientId);
+      this.onEditMessageSettledFn?.({ threadId: id, receiptId: existingPendingReceiptId, clientMessageId: effectiveClientId });
       return { applied: true, rendered: false, needsFullSelect: false, alreadyApplied: true };
     }
 
@@ -4175,16 +4203,17 @@ class ConversationControllerRuntime {
     const historyInitialized = existingTurns.length > 0 || Boolean(readMainSessionState().historyInitialized);
     const cutIndex = historyInitialized && editedTurnId ? existingTurns.findIndex(turn => turn.id === editedTurnId) : -1;
     if (!historyInitialized || cutIndex < 0) {
-      if (editingMessage?.threadId === id) setEditingMessage(null);
+      this.onCancelMessageEditFn?.(id);
       if (effectiveClientId) {
         store.clearPending(ownerKey, effectiveClientId);
+        this.onEditMessageSettledFn?.({ threadId: id, receiptId: existingPendingReceiptId, clientMessageId: effectiveClientId });
         markMessageEditApplied(id, effectiveClientId);
       }
       settleLocalEditRevertAfterApply(id, effectiveClientId);
       return { applied: false, rendered: false, needsFullSelect: true };
     }
 
-    if (editingMessage?.threadId === id) setEditingMessage(null);
+    this.onCancelMessageEditFn?.(id);
     const nowMs = this.deps.now();
     if (liveSlice?.windowMode === "detached") {
       live.setWindowMode(id, {
@@ -4528,6 +4557,21 @@ class ConversationControllerRuntime {
     };
 
     const fail = async (status: "pending" | "unknown" | "failed", error?: string, detailSource?: unknown): Promise<MessageEditOutcome> => {
+      // 幂等保护：若在 HTTP 回包前（或网络闪断/超时前）实时流/历史页已确认并原位应用本条编辑，
+      // 绝不把迟到的网络异常或 8s pending 错判为失败/未知、弹出错误提示或重开无效轮询。
+      if (isMessageEditApplied(id, clientUserMessageId)) {
+        this.deps.receiptStore.getState().clearPending(ownerKey, clientUserMessageId);
+        this.onEditMessageSettledFn?.({ threadId: id, receiptId, clientMessageId: clientUserMessageId });
+        return {
+          status: "completed",
+          receiptId,
+          clientUserMessageId,
+          turnId,
+          messageId: null,
+          needsFullSelect: false,
+          alreadyApplied: true,
+        };
+      }
       const errorCode = pickField(detailSource, "errorCode");
       const onboardingCommand = pickField(detailSource, "onboardingCommand");
       const instanceLabel = pickField(detailSource, "instanceLabel");
@@ -4538,8 +4582,8 @@ class ConversationControllerRuntime {
         const revertedBeforeFail = revertRecorded === true || turnMissing || /历史已回退/.test(String(error ?? ""));
         // 按 6072e9be6 恢复（LP-0492 / LP-0001 / LP-0106）：先标记 failed；已观测到回退后失败必须退出幽灵编辑态并触发一次 selectThread 清理旧分支；
         // 未回退的 agyOnboardingRequired 直接清 pending 保留原位编辑框；其余先落盘失败恢复记录再清 pending。
-        if (revertedBeforeFail && editingMessage?.threadId === id) {
-          setEditingMessage(null);
+        if (revertedBeforeFail) {
+          this.onCancelMessageEditFn?.(id);
         }
         this.deps.receiptStore
           .getState()
@@ -4600,7 +4644,37 @@ class ConversationControllerRuntime {
           ...(recoveryId ? { recoveryId } : {}),
         };
       }
-      this.deps.receiptStore.getState().updatePendingState(ownerKey, clientUserMessageId, { state: "unknown", error: error ?? null }, authEpoch);
+      // 对齐 composerController.settleIncompleteSend（LP-0518 / LP-0290 / 8s Fast-Ack 契约）：
+      // - 后端返回 state="pending" 属于正常在途等待：保持 receiptStore.state="sending"（不触发 pendingFeedbackReady 误弹回执核对栏），启动 2s 后台轮询；
+      // - 真正进入 unknown（断网/5xx/传输超时）时才写入 state="unknown" + 180s 放弃等待门限，并启动 5s 后台轮询，防止 8s 后失败或丢流时永久卡锁。
+      if (status === "pending") {
+        this.deps.receiptStore.getState().updatePendingState(ownerKey, clientUserMessageId, { state: "sending" }, authEpoch);
+        this.onScheduleEditReceiptPollFn?.({
+          ownerKey,
+          receiptId,
+          delayMs: 2000,
+          threadId: id,
+          clientUserMessageId,
+          text: prompt,
+        });
+      } else {
+        this.deps.receiptStore
+          .getState()
+          .updatePendingState(
+            ownerKey,
+            clientUserMessageId,
+            { state: "unknown", abandonableAfterMs: DEFAULT_ABANDONABLE_AFTER_MS, agySending: false, error: error ?? null },
+            authEpoch,
+          );
+        this.onScheduleEditReceiptPollFn?.({
+          ownerKey,
+          receiptId,
+          delayMs: 5000,
+          threadId: id,
+          clientUserMessageId,
+          text: prompt,
+        });
+      }
       return { status, receiptId, clientUserMessageId, error, errorCode, onboardingCommand, instanceLabel };
     };
 

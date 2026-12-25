@@ -1306,7 +1306,7 @@ function createMessageEditRuntimeBridge(bundle: ReturnType<typeof createConversa
     onMessageEditProgress: ((threadId: string, stage: string) => void) | null;
     onAgyOnboardingFailure: ((threadId: string, detail: AgyOnboardingFailureDetail) => boolean | void) | null;
     onAbortIdleMessageEdit: ((threadId: string, options: { readonly reason: string }) => unknown) | null;
-    onCancelMessageEdit: (() => void) | null;
+    onCancelMessageEdit: ((threadId?: string) => void) | null;
     getActiveMessageEdit: (() => ActiveMessageEditSnapshot | null) | null;
   } = {
     onMessageEditProgress: null,
@@ -1320,7 +1320,7 @@ function createMessageEditRuntimeBridge(bundle: ReturnType<typeof createConversa
       readonly onMessageEditProgress?: ((threadId: string, stage: string) => void) | null;
       readonly onAgyOnboardingFailure?: ((threadId: string, detail: AgyOnboardingFailureDetail) => boolean | void) | null;
       readonly onAbortIdleMessageEdit?: ((threadId: string, options: { readonly reason: string }) => unknown) | null;
-      readonly onCancelMessageEdit?: (() => void) | null;
+      readonly onCancelMessageEdit?: ((threadId?: string) => void) | null;
       readonly getActiveMessageEdit?: (() => ActiveMessageEditSnapshot | null) | null;
     }) => {
       if (next.onMessageEditProgress !== undefined) handlers.onMessageEditProgress = next.onMessageEditProgress;
@@ -1331,9 +1331,11 @@ function createMessageEditRuntimeBridge(bundle: ReturnType<typeof createConversa
       bundle.conversation.setMessageEditHooks({
         getActiveMessageEdit: handlers.getActiveMessageEdit,
         onAbortIdleMessageEdit: handlers.onAbortIdleMessageEdit,
+        onCancelMessageEdit: handlers.onCancelMessageEdit,
       });
       bundle.composer.setAgyOnboardingFailureHandler(handlers.onAgyOnboardingFailure);
     },
+    getActiveMessageEdit: () => handlers.getActiveMessageEdit?.() ?? null,
     applyMessageEditProgress: (threadId: string, stage: string) => {
       handlers.onMessageEditProgress?.(threadId, stage);
     },
@@ -1346,8 +1348,8 @@ function createMessageEditRuntimeBridge(bundle: ReturnType<typeof createConversa
       return Boolean(handlers.onAgyOnboardingFailure?.(threadId, normalized));
     },
     abortIdleMessageEdit: (threadId: string, options: { readonly reason: string }) => handlers.onAbortIdleMessageEdit?.(threadId, options),
-    cancelMessageEdit: () => {
-      handlers.onCancelMessageEdit?.();
+    cancelMessageEdit: (threadId?: string) => {
+      handlers.onCancelMessageEdit?.(threadId);
     },
   };
   // 按 6072e9be6 恢复（LP-0001 / LP-0286 / LP-0626）：保留消息编辑恢复注册，其余协议层宿主回调由 registerProtocolConversationHostHooks 统一总装。
@@ -1948,9 +1950,11 @@ function createRuntimeAssembly(
           swallow(late.bundle?.approval.reloadQueue(threadId));
         }
       },
-      // 按 6072e9be6 恢复（LP-0106）：历史编辑截断点缺失/回退失败全量重选与在途回执唤醒。
+      // 按 6072e9be6 恢复（LP-0106）：历史编辑截断点缺失/回退失败全量重选、在途回执唤醒及 8s Fast-Ack 异步轮询接线。
       onForceSelectThread: threadId => swallow(late.bundle?.conversation.selectAndLoadThread(threadId, { replaceHistory: true })),
       onWakeEditReceipt: () => swallow(late.bundle?.recoverReceipts()),
+      onScheduleEditReceiptPoll: params => late.bundle?.composer.schedulePendingReceiptPoll(params),
+      onEditMessageSettled: params => late.bundle?.composer.settleStreamConfirmedEditReceipt(params),
       // 按 6072e9be6 恢复（LP-0354 / LP-0068）：注入并统一绑定真实 IndexedDB readCache 与 SSE 退避状态。
       readCache: boundReadCache,
       getStreamState: () => ({
@@ -2525,6 +2529,9 @@ function createRuntimeAssembly(
     onWakeEditReceipt: () => swallow(bundle.recoverReceipts()),
     onMessageEditProgress: (threadId, stage) => messageEditBridge.applyMessageEditProgress(threadId, stage),
     onAbortIdleMessageEdit: (threadId, opts) => void messageEditBridge.abortIdleMessageEdit(threadId, opts),
+    getActiveMessageEdit: () => messageEditBridge.getActiveMessageEdit(),
+    onCancelMessageEdit: threadId => messageEditBridge.cancelMessageEdit(threadId),
+    onEditMessageSettledByStream: params => bundle.composer.settleStreamConfirmedEditReceipt(params),
     // 按 6072e9be6 恢复（LP-0454）：审批/问答变更即时同步主侧栏、侧边标签与 AGY 队列引导态。
     onRequestsChanged: (threadId, requests, meta) => syncApprovalRequestViews(threadId, requests, meta),
     // 按 6072e9be6 恢复（LP-0148）：流式思考/回复/直发可见时经 sendSyncSatisfied 立即释放同步中。
@@ -2819,7 +2826,7 @@ function createRuntimeAssembly(
     onReloadThread: (tid, opts) => reloadRuntimeThread(tid, opts),
     // 按 6072e9be6 恢复（LP-0293）：回执恢复与编辑原位切换统一单源经 pendingHooks -> bundle.conversation.applyAcceptedMessageEdit。
     onApplyAcceptedMessageEdit: params => pendingHooks.applyAcceptedMessageEdit(params),
-    onCancelMessageEdit: () => pendingHooks.cancelMessageEdit(),
+    onCancelMessageEdit: threadId => pendingHooks.cancelMessageEdit(threadId),
     onApplyGoalComposerReceipt: (record, receipt, opts) => goalSubmissionController.applyGoalComposerReceipt(record, receipt, opts),
     onAutoRestoreDraft: (tid, nextDraft, record) =>
       uiBridgeHandlers.onAutoRestoreDraft?.(

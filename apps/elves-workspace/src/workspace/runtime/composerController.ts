@@ -40,7 +40,7 @@ import { sessionInstanceEnabled, sessionInstances } from "../../protocol/session
 import { threadDeleted, threadDeletionLocked } from "../../protocol/sidebar/deletion-state";
 import { clearThreadUnreadAfterSend } from "../../protocol/sidebar/list-state";
 import { confirmAction } from "../../protocol/ui/host-hooks";
-import type { PendingReceiptEntry, ReceiptOwnerKey, SidebarStoreHook, ThreadLiveStoreHook, useSessionStore } from "../../stores";
+import type { PendingReceiptEntry, ReceiptOwnerKey, SidebarStoreHook, ThreadLiveStoreHook, ThreadTurnItem, useSessionStore } from "../../stores";
 import { serializeComposerFilesPayload, serializeComposerImagesPayload } from "../conversation/composerAttachmentsHelpers";
 import { bindSubmittedMediaPreviewThread, registerSubmittedMediaPreviews } from "../conversation/sentMediaPreviewCache";
 import {
@@ -453,7 +453,7 @@ export interface ComposerRuntimeHooks {
     readonly clientUserMessageId?: string | null;
     readonly result?: unknown;
   }) => { readonly applied?: boolean; readonly rendered?: boolean; readonly needsFullSelect?: boolean } | null | undefined;
-  readonly onCancelMessageEdit?: () => void;
+  readonly onCancelMessageEdit?: (threadId?: string) => void;
   readonly onApplyGoalComposerReceipt?: (
     record: PendingReceiptEntry,
     receipt: { readonly state: string; readonly result?: unknown },
@@ -1991,6 +1991,38 @@ class ComposerControllerRuntime {
     this.retryTimers.delete(id);
   }
 
+  /**
+   * 供 conversationController（如 editMessage 8s Fast-Ack 返回 pending 或传输未知）调度后台只读回执轮询，
+   * 复用与 send 相同的去重定时器与 2s/5s 策略，流式或历史页早到结案后由 settleStreamConfirmedEditReceipt 同步取消。
+   */
+  schedulePendingReceiptPoll = (params: {
+    readonly ownerKey: ReceiptOwnerKey;
+    readonly receiptId: string;
+    readonly delayMs: number;
+    readonly threadId?: string | null;
+    readonly clientUserMessageId?: string;
+    readonly text?: string;
+  }): void => {
+    this.schedulePendingRetry(params.ownerKey, params.receiptId, params.delayMs, {
+      threadId: params.threadId ?? null,
+      clientUserMessageId: params.clientUserMessageId,
+      text: params.text,
+    });
+  };
+
+  /**
+   * 当实时流（item/*、claude/history/updated）或历史页早到完成 editMessage 原位交接并清除 pending 时，
+   * 同步取消可能已在途的 2s/5s 后台轮询定时器、清理持久化恢复记录并清未读，避免残留定时器或未读蓝点。
+   */
+  settleStreamConfirmedEditReceipt = (params: { readonly threadId: string; readonly receiptId?: string | null }): void => {
+    const currentScope = this.scope();
+    if (params.receiptId) {
+      this.cancelPendingRetry(params.receiptId);
+      this.cleanupRecoveryReceipt(currentScope, params.receiptId);
+    }
+    this.clearThreadUnreadOnSend(params.threadId, currentScope);
+  };
+
   private schedulePendingRetry(
     ownerKey: ReceiptOwnerKey,
     receiptId: string,
@@ -2907,8 +2939,10 @@ class ComposerControllerRuntime {
     readonly pending: PendingReceiptEntry;
     readonly isQueued: boolean;
     readonly messageId: string | null;
+    readonly turnId?: string | null;
+    readonly item?: ThreadTurnItem | null;
   }): boolean => {
-    const { ownerKey, threadId, pending, isQueued, messageId } = info;
+    const { ownerKey, threadId, pending, isQueued, messageId, turnId, item } = info;
     const action = pending.action ?? "send";
     // 实时流匹配结案仅限主/侧边输入提交（send / editMessage）；
     // steerQueued 等队列写操作必须由自身回执或 verifySteerQueuedReceipt 结案，避免误清编辑区草稿与磁盘草稿。
@@ -2939,11 +2973,19 @@ class ComposerControllerRuntime {
           prompt: pending.draft?.text ?? "",
           quotes: pending.draft?.quotes ?? null,
           clientUserMessageId: pending.clientMessageId,
-          result: { deliveryState: "accepted", threadId, ...(messageId ? { messageId } : {}) },
+          result: {
+            deliveryState: "accepted",
+            threadId,
+            ...(turnId ? { turnId } : {}),
+            ...(messageId ? { messageId } : {}),
+            ...(item?.type === "userMessage" ? { item } : {}),
+          },
         });
         if (!editHandoff) {
           this.clearOwnerConfirmedDisplays(ownerKey, threadId);
-          this.runtimeHooks.onCancelMessageEdit?.();
+          this.runtimeHooks.onCancelMessageEdit?.(threadId);
+        } else if (!editHandoff.applied && !editHandoff.needsFullSelect) {
+          this.runtimeHooks.onCancelMessageEdit?.(threadId);
         }
         return true;
       }
@@ -3982,7 +4024,10 @@ class ComposerControllerRuntime {
     for (const { ownerKey, entry: pending } of initialState.listPendingEntries()) {
       const current = this.deps.receiptStore.getState();
       if (current.authEpoch !== authEpoch) return;
-      if (!pending.receiptId || pending.invalid || pending.state === "sending") continue;
+      // HTTP 仍在途的原生 sending 跳过不抢查；已进入 8s Fast-Ack 后台轮询（retryTimers 登记）的 sending 回执在断线重连后立即唤醒核对。
+      if (!pending.receiptId || pending.invalid) continue;
+      if (pending.state === "sending" && !this.retryTimers.has(pending.receiptId)) continue;
+      if (this.retryTimers.has(pending.receiptId)) this.cancelPendingRetry(pending.receiptId);
       if (current.findPendingByReceiptId(ownerKey, pending.receiptId) !== pending) continue;
       if (pending.action === "steerQueued" && pending.threadId) {
         await verifySteer(ownerKey, pending.threadId, pending.clientMessageId, pending.receiptId);
@@ -4421,7 +4466,7 @@ class ComposerControllerRuntime {
     if (outcome.kind === "abandoned") {
       if (action === "editMessage" && threadId) {
         noteLocalMessageEditFailed(threadId, clientMessageId);
-        this.runtimeHooks.onCancelMessageEdit?.();
+        this.runtimeHooks.onCancelMessageEdit?.(threadId);
       }
       return await this.recoverAndClearNotDeliveredPending({
         ownerKey,
@@ -4641,7 +4686,9 @@ class ComposerControllerRuntime {
         });
         if (!editHandoff) {
           this.clearOwnerConfirmedDisplays(ownerKey, threadId);
-          this.runtimeHooks.onCancelMessageEdit?.();
+          this.runtimeHooks.onCancelMessageEdit?.(threadId);
+        } else if (!editHandoff.applied && !editHandoff.needsFullSelect) {
+          this.runtimeHooks.onCancelMessageEdit?.(threadId);
         }
         await this.emitReceiptEvent(threadId, { kind: "send_settled", action, completed: true, queued: false, result: syntheticResult, editHandoff });
         return { state: "completed", confirmed: true, messageId: nativeMessageId };
@@ -4712,7 +4759,11 @@ class ComposerControllerRuntime {
         });
         if (!editHandoff) {
           this.clearOwnerConfirmedDisplays(ownerKey, resolvedThreadId);
-          this.runtimeHooks.onCancelMessageEdit?.();
+          this.runtimeHooks.onCancelMessageEdit?.(resolvedThreadId);
+          await this.runtimeHooks.onReloadThread?.(resolvedThreadId, { force: true });
+        } else if (!editHandoff.applied && !editHandoff.needsFullSelect) {
+          this.runtimeHooks.onCancelMessageEdit?.(resolvedThreadId);
+        } else if (editHandoff.needsFullSelect === true) {
           await this.runtimeHooks.onReloadThread?.(resolvedThreadId, { force: true });
         }
         await this.emitReceiptEvent(resolvedThreadId, { kind: "send_settled", action, completed: true, queued: false, result: r, editHandoff });
@@ -4957,7 +5008,7 @@ class ComposerControllerRuntime {
               retainedAgyOnboarding,
             };
           }
-          this.runtimeHooks.onCancelMessageEdit?.();
+          this.runtimeHooks.onCancelMessageEdit?.(threadId);
         }
         try {
           await this.recoverPendingDraftOrThrow(pending, receiptId, threadId, message);
@@ -4981,6 +5032,9 @@ class ComposerControllerRuntime {
         }
         if (threadId) {
           await this.emitReceiptEvent(threadId, { kind: "send_settled", action, completed: false, queued: false, result: res, editFailedAfterRevert });
+          if (action === "editMessage" && editFailedAfterRevert) {
+            await this.runtimeHooks.onReloadThread?.(threadId, { force: true });
+          }
         }
         return {
           state: "failed",
@@ -5068,7 +5122,7 @@ class ComposerControllerRuntime {
       if (isEdit) {
         const revertRecorded = noteLocalMessageEditFailed(threadId, clientMessageId);
         revertedBeforeFail = revertRecorded === true || /历史已回退/.test(confirmed.message);
-        this.runtimeHooks.onCancelMessageEdit?.();
+        this.runtimeHooks.onCancelMessageEdit?.(threadId);
       }
       return await this.recoverAndClearNotDeliveredPending({
         ownerKey,
@@ -5107,7 +5161,9 @@ class ComposerControllerRuntime {
         if (!editHandoff) {
           // 按 6072e9be6 恢复（LP-0290）：旧位置 assets/harness/features/conversation/pending.js:898-901
           this.clearOwnerConfirmedDisplays(ownerKey, threadId);
-          this.runtimeHooks.onCancelMessageEdit?.();
+          this.runtimeHooks.onCancelMessageEdit?.(threadId);
+        } else if (!editHandoff.applied && !editHandoff.needsFullSelect) {
+          this.runtimeHooks.onCancelMessageEdit?.(threadId);
         }
         await this.runtimeHooks.onReloadThread?.(threadId, { force: !editHandoff || editHandoff.needsFullSelect === true });
         return { state: "completed" as const, confirmed: true, messageId };
@@ -5138,7 +5194,7 @@ class ComposerControllerRuntime {
     if ((await this.checkClaudeSendNotDelivered(threadId, clientMessageId).catch(() => false)) && !stale()) {
       if (isEdit) {
         noteLocalMessageEditFailed(threadId, clientMessageId);
-        this.runtimeHooks.onCancelMessageEdit?.();
+        this.runtimeHooks.onCancelMessageEdit?.(threadId);
       }
       return await this.recoverAndClearNotDeliveredPending({
         ownerKey,
@@ -5207,6 +5263,10 @@ class ComposerControllerRuntime {
       return false;
     }
     this.cancelPendingRetry(pending.receiptId ?? pending.clientMessageId);
+    if (action === "editMessage") {
+      // 人工解除 editMessage 锁定前先退出对应会话的行内编辑态，防止紧随其后的 onReloadThread 读回已变更历史后误报缺失退出。
+      this.runtimeHooks.onCancelMessageEdit?.(pending.threadId ?? undefined);
+    }
     curState.clearPending(ownerKey, pending.clientMessageId);
     this.cleanupRecoveryReceipt(startScope, pending.receiptId);
     options.onAfterUnlock?.();

@@ -457,7 +457,7 @@ export interface WorkspacePendingHostDeps {
   };
   readonly messageEditBridge: {
     readonly applyAgyOnboardingFailure: (threadId: string, detail?: any) => boolean;
-    readonly cancelMessageEdit: () => void;
+    readonly cancelMessageEdit: (threadId?: string) => void;
   };
   readonly stores: {
     readonly threadLive: { getState: () => any };
@@ -876,7 +876,7 @@ function createForkGoalAndEditHostHooks(deps: WorkspacePendingHostDeps, clearSub
     const outcome = delegate(params) ?? { applied: false, rendered: false, needsFullSelect: false };
     const threadId = typeof params?.threadId === "string" ? params.threadId : "";
     if (outcome.applied || outcome.needsFullSelect) {
-      deps.messageEditBridge.cancelMessageEdit();
+      deps.messageEditBridge.cancelMessageEdit(threadId || undefined);
       if (threadId) clearSentMessageDisplays(threadId, { retire: true });
       updateComposer();
     }
@@ -891,9 +891,9 @@ function createForkGoalAndEditHostHooks(deps: WorkspacePendingHostDeps, clearSub
     applyGoalComposerReceipt: applyGoalComposerReceiptHook,
     applyAcceptedMessageEdit: applyAcceptedMessageEditHook,
     applyAgyOnboardingFailure: (threadId: string, detail?: any) => deps.messageEditBridge.applyAgyOnboardingFailure(threadId, detail),
-    cancelMessageEdit: () => {
-      if (editingMessage) setEditingMessage(null);
-      deps.messageEditBridge.cancelMessageEdit();
+    cancelMessageEdit: (threadId?: string) => {
+      if (editingMessage && (!threadId || editingMessage.threadId === threadId)) setEditingMessage(null);
+      deps.messageEditBridge.cancelMessageEdit(threadId);
     },
   };
 }

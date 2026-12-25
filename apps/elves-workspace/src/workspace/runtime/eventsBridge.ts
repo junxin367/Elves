@@ -17,15 +17,12 @@ import {
   clearEvictedEditTurns,
   collectEvictedBranchIdentities,
   consumeLocalEditRevertEcho,
-  editingMessage,
-  isLocalMessageEditInFlight,
   isMessageEditApplied,
   isTurnEvictedByEdit,
   isTurnIdEvictedByEdit,
   markMessageEditApplied,
   noteLocalEditReverted,
   recordEvictedEditTurns,
-  setEditingMessage,
   settleLocalEditRevertAfterApply,
 } from "../../protocol/messages/message-edit";
 import { reconcileConfirmedInputOrder, sentMessageIdentities } from "../../protocol/queue/sent-display";
@@ -169,6 +166,20 @@ export interface WorkspaceEventsBridgeOptions {
   readonly onMessageEditProgress?: (threadId: string, stage: string) => void;
   // 按 6072e9be6 恢复（LP-0286）：旧位置 assets/harness/features/conversation/events.js:576-577,633-634,740-741
   readonly onAbortIdleMessageEdit?: (threadId: string, options: { readonly reason: string }) => void;
+  // 行内编辑态单一真源桥接：供 item/*、claude/history/updated、remote/threadReverted 读写与同步清空 React inlineOp，杜绝死变量失步。
+  readonly getActiveMessageEdit?: () => {
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly messageId: string;
+    readonly submitting: boolean;
+    readonly clientUserMessageId?: string | null;
+  } | null;
+  readonly onCancelMessageEdit?: (threadId?: string) => void;
+  readonly onEditMessageSettledByStream?: (params: {
+    readonly threadId: string;
+    readonly receiptId?: string | null;
+    readonly clientMessageId?: string | null;
+  }) => void;
   // 按 6072e9be6 恢复（LP-0626）：吸收本地历史编辑自己的 remote/threadReverted 回声，防止触发整页清屏
   readonly shouldAbsorbThreadRevert?: (threadId: string, params: Readonly<Record<string, unknown>>) => boolean;
   // 按 6072e9be6 恢复（LP-0106）：吸收已确认编辑的晚到回退回声后触发静默补读；cutIndex < 0 退回全量重选；Claude Frame 2 恢复追随态并唤醒回执核对
@@ -206,6 +217,8 @@ export interface WorkspaceEventsBridgeOptions {
     readonly pending: PendingReceiptEntry;
     readonly isQueued: boolean;
     readonly messageId: string | null;
+    readonly turnId?: string | null;
+    readonly item?: ThreadTurnItem | null;
   }) => boolean;
   // 按 6072e9be6 恢复（LP-0054）：旧位置 assets/harness/features/conversation/live-ingest.js:477 & queue/queue.js:397
   // 跨 queueEpoch 迟到非权威队列快照触发 needsReload 时，立即补读权威 /api/read/queue。
@@ -596,7 +609,7 @@ class WorkspaceEventsBridgeImpl {
     return [...owners];
   }
 
-  private resolvePendingIfMatched(threadId: string, items: readonly ThreadTurnItem[], queued?: readonly ThreadQueueMessage[]): boolean {
+  private resolvePendingIfMatched(threadId: string, items: readonly ThreadTurnItem[], queued?: readonly ThreadQueueMessage[], turnId?: string | null): boolean {
     let resolved = false;
     const targetKey = buildReceiptTargetKey({ threadId });
     for (const ownerKey of this.resolvePendingOwnersForThread(threadId)) {
@@ -612,7 +625,17 @@ class WorkspaceEventsBridgeImpl {
         if (typeof this.options.onPendingMatchedByStream === "function") {
           const messageId =
             asString((matchedItem as Record<string, unknown> | undefined)?.id ?? (matchedQueue as Record<string, unknown> | undefined)?.id) ?? null;
-          if (this.options.onPendingMatchedByStream({ ownerKey, threadId, pending, isQueued: Boolean(matchedQueue), messageId })) {
+          if (
+            this.options.onPendingMatchedByStream({
+              ownerKey,
+              threadId,
+              pending,
+              isQueued: Boolean(matchedQueue),
+              messageId,
+              ...(turnId ? { turnId } : {}),
+              ...(matchedItem?.type === "userMessage" ? { item: matchedItem } : {}),
+            })
+          ) {
             resolved = true;
           }
           continue;
@@ -910,10 +933,7 @@ class WorkspaceEventsBridgeImpl {
     }
     if (method === "remote/threadReverted" && threadId) {
       const activeEdit = this.findInFlightEditForThread(threadId);
-      const localEditInFlight = activeEdit !== null || isLocalMessageEditInFlight(threadId);
-      if (localEditInFlight && editingMessage?.threadId === threadId) {
-        editingMessage.reverted = true;
-      }
+      const localEditInFlight = activeEdit !== null;
       const echo = consumeLocalEditRevertEcho(threadId, {
         inFlight: localEditInFlight,
         clientUserMessageId: activeEdit?.clientMessageId ?? null,
@@ -1055,27 +1075,31 @@ class WorkspaceEventsBridgeImpl {
 
   private findInFlightEditForThread(threadId: string): {
     readonly ownerKey: ReceiptOwnerKey | null;
+    readonly receiptId: string | null;
     readonly clientMessageId: string | null;
     readonly turnId: string | null;
     readonly messageId: string | null;
     readonly hasReceipt: boolean;
   } | null {
+    const activeEdit = this.options.getActiveMessageEdit?.();
+    const activeEditForThread = activeEdit?.threadId === threadId ? activeEdit : null;
     const threadTargetKey = buildReceiptTargetKey({ threadId });
     for (const ownerKey of this.resolvePendingOwnersForThread(threadId)) {
       const pending = this.receiptStore.getState().getPendingForTarget(ownerKey, threadTargetKey);
       if (pending && pending.action === "editMessage" && pending.threadId === threadId) {
-        const clientMessageId = pending.clientMessageId || pending.editPayload?.clientUserMessageId || null;
-        const turnId = pending.editPayload?.turnId || (editingMessage?.threadId === threadId ? editingMessage.turnId : null) || null;
-        const messageId = pending.editPayload?.messageId || (editingMessage?.threadId === threadId ? editingMessage.messageId : null) || null;
-        return { ownerKey, clientMessageId, turnId, messageId, hasReceipt: true };
+        const clientMessageId = pending.clientMessageId || pending.editPayload?.clientUserMessageId || activeEditForThread?.clientUserMessageId || null;
+        const turnId = pending.editPayload?.turnId || activeEditForThread?.turnId || null;
+        const messageId = pending.editPayload?.messageId || activeEditForThread?.messageId || null;
+        return { ownerKey, receiptId: pending.receiptId ?? null, clientMessageId, turnId, messageId, hasReceipt: true };
       }
     }
-    if (editingMessage?.threadId === threadId && (editingMessage.submitting || isLocalMessageEditInFlight(threadId))) {
+    if (activeEditForThread?.submitting) {
       return {
         ownerKey: null,
-        clientMessageId: typeof editingMessage.clientUserMessageId === "string" ? editingMessage.clientUserMessageId : null,
-        turnId: typeof editingMessage.turnId === "string" ? editingMessage.turnId : null,
-        messageId: typeof editingMessage.messageId === "string" ? editingMessage.messageId : null,
+        receiptId: null,
+        clientMessageId: typeof activeEditForThread.clientUserMessageId === "string" ? activeEditForThread.clientUserMessageId : null,
+        turnId: typeof activeEditForThread.turnId === "string" ? activeEditForThread.turnId : null,
+        messageId: typeof activeEditForThread.messageId === "string" ? activeEditForThread.messageId : null,
         hasReceipt: false,
       };
     }
@@ -1170,14 +1194,14 @@ class WorkspaceEventsBridgeImpl {
         if (activeEdit.turnId) {
           const snapshotIds = rawTurnIds ?? rawTurns.map(t => t?.id).filter((id): id is string => typeof id === "string" && id.length > 0);
           if (!snapshotIds.includes(activeEdit.turnId)) {
-            if (editingMessage?.threadId === threadId) editingMessage.reverted = true;
             noteLocalEditReverted(threadId, activeEdit.clientMessageId);
           }
         }
         this.options.onScheduleSidebarRefresh?.("claude/history/updated");
         return this.result("claude/history/updated", threadId, touched, true);
       }
-      if (editingMessage?.threadId === threadId) setEditingMessage(null);
+      // 同步清空 React 行内编辑态（单源真源）并取消挂起轮询，防止清 pending + 替换 turns 后缺失检测误报。
+      this.options.onCancelMessageEdit?.(threadId);
       if (activeEdit.clientMessageId) {
         markMessageEditApplied(threadId, activeEdit.clientMessageId);
         settleLocalEditRevertAfterApply(threadId, activeEdit.clientMessageId);
@@ -1192,6 +1216,11 @@ class WorkspaceEventsBridgeImpl {
       if (activeEdit.ownerKey && activeEdit.clientMessageId) {
         this.receiptStore.getState().clearPending(activeEdit.ownerKey, activeEdit.clientMessageId);
         touched.add("receipt");
+        this.options.onEditMessageSettledByStream?.({
+          threadId,
+          receiptId: activeEdit.receiptId,
+          clientMessageId: activeEdit.clientMessageId,
+        });
       }
       if (activeEdit.hasReceipt && activeEdit.clientMessageId) {
         this.options.onWakeEditReceipt?.(threadId, activeEdit.clientMessageId);
@@ -1935,7 +1964,7 @@ class WorkspaceEventsBridgeImpl {
     });
     this.acknowledgeOwnersNativeTurns(targetThreadId, [turnRecord], touched);
     // 按 6072e9be6 恢复（UI-023 / events.js:689-698）：turn/started 与 turn/completed 携带 items 时均核销匹配的慢回执，避免轮次已结束仍滞留隐藏 sending 回执锁死下次发送。
-    this.resolvePendingIfMatched(targetThreadId, turnRecord.items);
+    this.resolvePendingIfMatched(targetThreadId, turnRecord.items, undefined, turnId);
     if (!started) {
       if (clearProtocolStreamPacerForThread(targetThreadId, this.streamPacerStore) > 0) {
         addTouched(touched, "streamPacer");
@@ -2071,16 +2100,29 @@ class WorkspaceEventsBridgeImpl {
         if (activeEdit?.clientMessageId && acceptedSendItem([incoming], activeEdit.clientMessageId)) {
           const alreadyApplied = isMessageEditApplied(targetThreadId, activeEdit.clientMessageId);
           if (!alreadyApplied) {
-            if (editingMessage?.threadId === targetThreadId) setEditingMessage(null);
+            // 必须在清 pending 与替换 turns 之前同步清空 React 行内编辑态（单源真源），
+            // 否则 8s Fast-Ack 返回 pending 释放 editBusy 后，下一帧缺失检测会误报「正在编辑的历史消息已不在当前记录中」。
+            this.options.onCancelMessageEdit?.(targetThreadId);
             markMessageEditApplied(targetThreadId, activeEdit.clientMessageId);
             settleLocalEditRevertAfterApply(targetThreadId, activeEdit.clientMessageId);
             if (activeEdit.ownerKey) {
               this.receiptStore.getState().clearPending(activeEdit.ownerKey, activeEdit.clientMessageId);
               touched.add("receipt");
+              this.options.onEditMessageSettledByStream?.({
+                threadId: targetThreadId,
+                receiptId: activeEdit.receiptId,
+                clientMessageId: activeEdit.clientMessageId,
+              });
             }
             const cutIndex = activeEdit.turnId ? existingTurns.findIndex(t => t.id === activeEdit.turnId) : -1;
             if (cutIndex < 0) {
-              (this.options.onForceSelectThread ?? this.options.onThreadReverted)?.(targetThreadId, params);
+              // 仅当前台正处于目标会话时才触发全量重选；后台会话切点缺失时仅移除旧 live 切片，绝不抢切前台当前会话。
+              if (targetThreadId === ctx.selectedId) {
+                (this.options.onForceSelectThread ?? this.options.onThreadReverted)?.(targetThreadId, params);
+              } else {
+                this.threadLiveStore.getState().removeThread(targetThreadId);
+                touched.add("threadLive");
+              }
               return;
             }
             const nowMs = this.now();
@@ -2166,7 +2208,7 @@ class WorkspaceEventsBridgeImpl {
       if (incoming.type === "contextCompaction" && (method === "item/started" || method === "item/completed")) {
         this.options.onCompactionLifecycle?.({ method }, { threadId: targetThreadId, turnId, item: incoming });
       }
-      if (this.resolvePendingIfMatched(targetThreadId, [incoming])) touched.add("receipt");
+      if (this.resolvePendingIfMatched(targetThreadId, [incoming], undefined, turnId)) touched.add("receipt");
       this.options.onLiveTurnActivity?.(targetThreadId);
       return;
     }

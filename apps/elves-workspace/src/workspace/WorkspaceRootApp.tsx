@@ -907,7 +907,7 @@ export async function executeMainMessageEditSubmit(params: {
   readonly onEditError: (message: string | null) => void;
   readonly onEditOnboarding: (onboarding: MessageEditOnboardingState) => void;
   readonly onNotice: (message: string, isError?: boolean) => void;
-  readonly onFinishSubmitting: () => void;
+  readonly onFinishSubmitting: (opts?: { readonly keepProgressStage?: boolean }) => void;
 }): Promise<void> {
   const checked = validateMainMessageEditBeforeSubmit(params.validationInput);
   if (checked.kind === "blocked") return;
@@ -920,6 +920,7 @@ export async function executeMainMessageEditSubmit(params: {
     return;
   }
   params.onStartSubmitting();
+  let keepProgressStage = false;
   try {
     const out = await params.submitMessageEdit({
       threadId: checked.threadId,
@@ -947,6 +948,11 @@ export async function executeMainMessageEditSubmit(params: {
       // 用户要求（2026-12-03）优化历史消息编辑响应速度：
       // 主会话详情同步完成后立即结束活动锁与编辑态，侧栏列表改为后台异步刷新，不再阻塞用户继续操作。（LP-0630 按 6072e9be6 恢复）
       void Promise.resolve(params.loadSidebar()).catch(() => {});
+      return;
+    }
+    if (out.status === "pending") {
+      // 8s Fast-Ack 返回 pending 属于正常后台继续执行：保持分阶段进度文案，交由实时流或 2s 轮询结案。
+      keepProgressStage = true;
       return;
     }
     const stillEditing = params.isStillEditingThis();
@@ -1004,7 +1010,7 @@ export async function executeMainMessageEditSubmit(params: {
       params.onNotice(msg, true);
     }
   } finally {
-    params.onFinishSubmitting();
+    params.onFinishSubmitting({ keepProgressStage });
   }
 }
 
@@ -5753,6 +5759,17 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   const editingLocked = editLocks.locked;
   const editingUnavailable = editLocks.unavailable;
 
+  // 单源同步清空行内编辑态与 ref 快照，防止实时流或历史页原位接替后同帧同步读取旧 editId 误触发缺失退出。
+  const clearInlineEditState = useCallback((threadId?: string) => {
+    const cur = inlineOpRef.current;
+    if (threadId && cur.editThreadId && cur.editThreadId !== threadId) return;
+    inlineOpRef.current = { ...IDLE_INLINE_EDIT_FIELDS, retryId: cur.retryId };
+    setInlineOp(prev => {
+      if (threadId && prev.editThreadId && prev.editThreadId !== threadId) return prev;
+      return { ...IDLE_INLINE_EDIT_FIELDS, retryId: prev.retryId };
+    });
+  }, []);
+
   const abortIdleInlineEdit = useCallback(
     async (threadId: string, reason: string): Promise<boolean> => {
       const cur = inlineOpRef.current;
@@ -5762,7 +5779,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       const latestDraft = editDraftRef.current;
       const latestText = latestDraft.text;
       const latestQuotes = latestDraft.quotes;
-      setInlineOp(prev => ({ ...IDLE_INLINE_EDIT_FIELDS, retryId: prev.retryId }));
+      clearInlineEditState(threadId);
       const saved = await composer.saveAbortedMessageEditRecovery({
         threadId,
         text: latestText,
@@ -5780,7 +5797,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       }
       return true;
     },
-    [composer, showNotice],
+    [clearInlineEditState, composer, showNotice],
   );
 
   useEffect(() => {
@@ -5803,28 +5820,37 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       onMessageEditProgress: (threadId, stage) => {
         const cur = inlineOpRef.current;
         if (!cur.editId || cur.editThreadId !== threadId) return;
+        if (cur.editProgressStage !== stage) {
+          inlineOpRef.current = { ...cur, editProgressStage: stage };
+        }
         setInlineOp(prev => (prev.editProgressStage === stage ? prev : { ...prev, editProgressStage: stage }));
       },
       onAgyOnboardingFailure: (threadId, detail) => {
         const cur = inlineOpRef.current;
         if (!cur.editId || cur.editThreadId !== threadId) return false;
+        const nextOnboarding: MessageEditOnboardingState = {
+          message: detail.message,
+          command: detail.onboardingCommand,
+          instanceLabel: detail.instanceLabel,
+          launching: false,
+          launched: false,
+          launchError: "",
+          revealCommand: false,
+        };
+        // 8s Fast-Ack 转后台轮询后若最终以 agyOnboardingRequired 收尾，必须同步清掉残留的 editBusy 与 editProgressStage，
+        // 防止「正在重新连接/正在发送」状态条滞留在引导卡片上方。
+        inlineOpRef.current = { ...cur, editBusy: false, editError: null, editProgressStage: "", editOnboarding: nextOnboarding };
         setInlineOp(prev => ({
           ...prev,
+          editBusy: false,
           editError: null,
-          editOnboarding: {
-            message: detail.message,
-            command: detail.onboardingCommand,
-            instanceLabel: detail.instanceLabel,
-            launching: false,
-            launched: false,
-            launchError: "",
-            revealCommand: false,
-          },
+          editProgressStage: "",
+          editOnboarding: nextOnboarding,
         }));
         return true;
       },
       onAbortIdleMessageEdit: (threadId, opts) => abortIdleInlineEdit(threadId, opts.reason),
-      onCancelMessageEdit: () => setInlineOp(prev => ({ ...IDLE_INLINE_EDIT_FIELDS, retryId: prev.retryId })),
+      onCancelMessageEdit: threadId => clearInlineEditState(threadId),
     });
     return () => {
       controllers.messageEditBridge.setHandlers({
@@ -5835,7 +5861,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         onCancelMessageEdit: null,
       });
     };
-  }, [abortIdleInlineEdit, controllers.messageEditBridge]);
+  }, [abortIdleInlineEdit, clearInlineEditState, controllers.messageEditBridge]);
 
   useEffect(() => {
     if (!inlineOp.editId || typeof document === "undefined") return;
@@ -5856,7 +5882,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   useEffect(() => {
     if (!inlineOp.editId || !inlineOp.editThreadId || inlineOp.editBusy) return;
     if (inlineOp.editThreadId !== selectedThreadId) {
-      setInlineOp(prev => ({ ...IDLE_INLINE_EDIT_FIELDS, retryId: prev.retryId }));
+      clearInlineEditState();
       return;
     }
     const activePending = mainTargetPending;
@@ -5879,6 +5905,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     }
   }, [
     abortIdleInlineEdit,
+    clearInlineEditState,
     inlineOp.editBusy,
     inlineOp.editId,
     inlineOp.editThreadId,
@@ -8800,11 +8827,14 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
               editingThreadId: inlineOpRef.current.editThreadId,
               onClearEditingMessage: () => {
                 const prev = inlineOpRef.current;
-                setInlineOp(p => ({ ...IDLE_INLINE_EDIT_FIELDS, retryId: p.retryId }));
+                clearInlineEditState();
                 return prev;
               },
               onRestoreEditingMessage: prev => {
-                if (prev && typeof prev === "object") setInlineOp(prev as InlineOpState);
+                if (prev && typeof prev === "object") {
+                  inlineOpRef.current = prev as InlineOpState;
+                  setInlineOp(prev as InlineOpState);
+                }
               },
               onAfterEditCleared: () => setInlineErrorRevision(v => v + 1),
             });
@@ -8841,16 +8871,17 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           onEditAndResend: item => {
             const extracted = extractEditableQuotesFromMessage(item);
             editDraftRef.current = { text: extracted.promptText, quotes: extracted.topQuotes };
-            setInlineOp(prev => ({
+            const nextEditFields = {
               ...IDLE_INLINE_EDIT_FIELDS,
-              retryId: prev.retryId,
               editId: item.id,
               editTurnId: item.turnId ?? null,
               editThreadId: selectedThreadId,
               editHistoryHead: readNonEmptyString(threadRec?.editHistoryHead) ?? null,
               editOriginalText: extracted.promptText,
               editOriginalQuotes: extracted.topQuotes,
-            }));
+            };
+            inlineOpRef.current = { ...nextEditFields, retryId: inlineOpRef.current.retryId };
+            setInlineOp(prev => ({ ...nextEditFields, retryId: prev.retryId }));
             // 跨后端统一编辑预热（用户要求 2026-12-24）：点开行内编辑框即按 edit 意图预热（含纯图/纯引用消息）。
             composer.warmSessionOnInput({
               threadId: selectedThreadId,
@@ -8898,7 +8929,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           onCopyEditingOnboardingCommand: handleCopyEditingOnboardingCommand,
           onCancelMessageEdit: () => {
             if (editingLocked) return;
-            setInlineOp(prev => ({ ...IDLE_INLINE_EDIT_FIELDS, retryId: prev.retryId }));
+            clearInlineEditState();
           },
           onSaveMessageEdit: async ({ item, text, quotes, inlineQuotes, skills, fileMentions, draftText, draftSkills, draftInlineQuotes }) => {
             const targetThreadId = selectedThreadId;
@@ -9025,12 +9056,27 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
               focusPromptEditor: () => {
                 composerEditorHandleRef.current?.focus?.();
               },
-              onStartSubmitting: () => setInlineOp(prev => ({ ...prev, editBusy: true, editError: null, editOnboarding: null, editProgressStage: "" })),
-              onClearEdit: () => setInlineOp(prev => ({ ...IDLE_INLINE_EDIT_FIELDS, retryId: prev.retryId })),
+              onStartSubmitting: () => {
+                inlineOpRef.current = { ...inlineOpRef.current, editBusy: true, editError: null, editOnboarding: null, editProgressStage: "" };
+                setInlineOp(prev => ({ ...prev, editBusy: true, editError: null, editOnboarding: null, editProgressStage: "" }));
+              },
+              onClearEdit: () => clearInlineEditState(),
               onEditError: message => setInlineOp(prev => ({ ...prev, editError: message, editOnboarding: null })),
               onEditOnboarding: onboarding => setInlineOp(prev => ({ ...prev, editError: null, editOnboarding: onboarding })),
               onNotice: showNotice,
-              onFinishSubmitting: () => setInlineOp(prev => ({ ...prev, editBusy: false, editProgressStage: "" })),
+              onFinishSubmitting: opts => {
+                const keepStage = opts?.keepProgressStage === true;
+                inlineOpRef.current = {
+                  ...inlineOpRef.current,
+                  editBusy: false,
+                  ...(keepStage ? {} : { editProgressStage: "" }),
+                };
+                setInlineOp(prev => ({
+                  ...prev,
+                  editBusy: false,
+                  ...(keepStage ? {} : { editProgressStage: "" }),
+                }));
+              },
             });
           },
           onForkTurn: async turnId => {
