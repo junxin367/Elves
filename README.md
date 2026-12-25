@@ -112,7 +112,7 @@
 前往 [GitHub Releases](https://github.com/junxin367/Elves/releases) 下载（本机或 WSL 需至少已安装 **Codex CLI**、**Claude CLI**、**Antigravity (`agy`) CLI** 之一）：
 
 - **Windows x64**：`Elves-<version>-windows-x64-setup.exe`（正式安装包，覆盖升级自动保留设置与历史）
-- **macOS（Apple Silicon）**：`Elves-aarch64-apple-darwin.app.zip` 等应用包（当前尚未 Apple 公证，首次打开按系统提示在「系统设置 → 隐私与安全性」允许即可）
+- **macOS（Apple Silicon）**：`Elves-<version>-macos-arm64.dmg`（单个磁盘映像，内含 `Elves.app` 与 `Elves Proxy Manager.app`；当前尚未 Apple 公证，首次打开按系统提示在「系统设置 → 隐私与安全性」允许即可）
 - **Android**：独立 `android-v<version>` Release 下的 `Elves-<androidVersion>-android.apk`（正式签名，支持覆盖升级；iOS 可直接用手机浏览器 / PWA）
 
 1. **打开即用**：启动直达本地工作区，无需注册或填写远程地址。

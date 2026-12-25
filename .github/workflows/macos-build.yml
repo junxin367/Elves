@@ -1,8 +1,9 @@
 name: macOS build
 
 # Elves macOS 独立原生壳（Apple Silicon / Intel）编译与验证工作流：
-# - 仅在手动触发或推送 macOS 发布检查分支/标签时运行，避免普通 PR 消耗 macOS runner 时长；
-# - 缺省无 Apple 开发者签名凭据时执行未签名 `.app` 构建验收（`--no-sign`），配置凭据后自动打出签名 `.app` / `.dmg` 并支持按需公证。
+# - 仅在手动触发、release-assets.yml 复用或推送 macOS 发布检查标签时运行，避免普通 PR 消耗 macOS runner 时长；
+# - 无论是否配置 Apple 开发者签名凭据，均统一构建 Elves.app 与 Elves Proxy Manager.app 并合并打成单个 .dmg（含 Applications 软链接）；
+#   缺省无签名凭据时执行 ad-hoc 重签未公证 .dmg，配置凭据后自动打出签名 .dmg 并支持按需公证。
 on:
   workflow_dispatch:
     inputs:
@@ -209,7 +210,6 @@ jobs:
         run: |
           set -euo pipefail
           BUNDLE_DIR="target/${MACOS_TARGET}/release/bundle/macos"
-          DMG_DIR="target/${MACOS_TARGET}/release/bundle/dmg"
           DIST_DIR="dist/macos"
           VERSION="$(node -e 'const fs=require("fs"); const m=fs.readFileSync("Cargo.toml","utf8").match(/^\s*version\s*=\s*"([^"]+)"/m); if(!m) process.exit(1); process.stdout.write(m[1]);')"
           case "${MACOS_TARGET}" in
@@ -230,7 +230,7 @@ jobs:
               exit 1
               ;;
           esac
-          rm -rf "${DIST_DIR}" "${DMG_DIR}"
+          rm -rf "${DIST_DIR}"
           mkdir -p "${DIST_DIR}"
           RG_TMP="$(mktemp -d)"
           KEYCHAIN_PATH=""
@@ -294,10 +294,10 @@ jobs:
               KEYCHAIN_ARGS=(--keychain "${KEYCHAIN_PATH}")
               unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD
             fi
-            # Elves 须在注入并签名 rg、更新包内 tool-manifest.json 后再封装 DMG 并公证；
-            # 因此先仅打 .app 且暂不在此阶段公证，避免改动 .app 后原有公证票据失效。
+            # 两个应用须先仅打 .app，待 Elves 注入并签名 rg、更新包内 tool-manifest.json 后再统一装入单个 DMG 并签名/公证，
+            # 避免改动 .app 后原有公证票据失效或为代理管理器多出独立 DMG。
             (cd apps/elves && env -u APPLE_ID -u APPLE_PASSWORD -u APPLE_TEAM_ID npx --yes "@tauri-apps/cli@${TAURI_CLI_VERSION}" build --target "${MACOS_TARGET}" --config "${GITHUB_WORKSPACE}/apps/elves/src-tauri/tauri.macos.conf.json" --bundles app -- --locked)
-            (cd apps/elves-manager && npx --yes "@tauri-apps/cli@${TAURI_CLI_VERSION}" build --target "${MACOS_TARGET}" --config "${GITHUB_WORKSPACE}/apps/elves-manager/src-tauri/tauri.macos.conf.json" --bundles app,dmg -- --locked)
+            (cd apps/elves-manager && env -u APPLE_ID -u APPLE_PASSWORD -u APPLE_TEAM_ID npx --yes "@tauri-apps/cli@${TAURI_CLI_VERSION}" build --target "${MACOS_TARGET}" --config "${GITHUB_WORKSPACE}/apps/elves-manager/src-tauri/tauri.macos.conf.json" --bundles app -- --locked)
           fi
 
           # 注入官方 ripgrep 15.2.0 至 Elves.app/Contents/Resources/tools/<target>/rg（遵循 Apple TN2206 嵌套代码与资源规范，
@@ -353,31 +353,30 @@ jobs:
           codesign --verify --deep --strict --verbose=2 "${BUNDLE_DIR}/Elves.app"
           codesign --verify --deep --strict --verbose=2 "${BUNDLE_DIR}/Elves Proxy Manager.app"
 
-          # 校验主二进制可执行位（0755）、目标架构并统一使用 macOS 原生 ditto 封装 .app.zip：
-          # 严禁让 actions/upload-artifact 直接上传裸 .app 目录（其内置 ZIP 归档会剥离 POSIX +x 可执行权限与符号链接，导致下载解压后双击无法启动）。
+          # 校验主二进制可执行位（0755）及目标架构，随后使用 ditto 将两个 .app 完整复制到临时 staging 目录
+          # （保留 POSIX +x 权限、符号链接及代码签名元数据）并附带 /Applications 软链接，统一打包为单个 .dmg。
+          # 用户要求（2026-12-24）：macOS 产物合并为单个 .dmg，同时包含 Elves.app 与 Elves Proxy Manager.app，不再拆成多个 .app.zip。
           test -x "${ELVES_MACOS_DIR}/elves"
           test -x "${RG_DEST}"
           test -x "${BUNDLE_DIR}/Elves Proxy Manager.app/Contents/MacOS/elves-manager"
           file "${ELVES_MACOS_DIR}/elves"
           file "${RG_DEST}"
           file "${BUNDLE_DIR}/Elves Proxy Manager.app/Contents/MacOS/elves-manager"
-          ditto -c -k --sequesterRsrc --keepParent "${BUNDLE_DIR}/Elves.app" "${DIST_DIR}/Elves-${MACOS_TARGET}.app.zip"
-          ditto -c -k --sequesterRsrc --keepParent "${BUNDLE_DIR}/Elves Proxy Manager.app" "${DIST_DIR}/Elves-Proxy-Manager-${MACOS_TARGET}.app.zip"
-          if [ -d "${DMG_DIR}" ]; then
-            find "${DMG_DIR}" -maxdepth 1 -type f -name "*.dmg" -exec cp -p {} "${DIST_DIR}/" \;
-          fi
+
+          DMG_STAGING="${RG_TMP}/dmg-staging"
+          mkdir -p "${DMG_STAGING}"
+          ditto "${BUNDLE_DIR}/Elves.app" "${DMG_STAGING}/Elves.app"
+          ditto "${BUNDLE_DIR}/Elves Proxy Manager.app" "${DMG_STAGING}/Elves Proxy Manager.app"
+          ln -s /Applications "${DMG_STAGING}/Applications"
+
           CANONICAL_ELVES_DMG="${DIST_DIR}/Elves-${VERSION}-${TOOL_TARGET}.dmg"
+          hdiutil create -volname "Elves" -srcfolder "${DMG_STAGING}" -ov -format UDZO "${CANONICAL_ELVES_DMG}"
+          test -s "${CANONICAL_ELVES_DMG}"
           if [ "${HAS_SIGNING}" -eq 1 ]; then
-            hdiutil create -volname "Elves" -srcfolder "${BUNDLE_DIR}/Elves.app" -ov -format UDZO "${CANONICAL_ELVES_DMG}"
             codesign --force --timestamp ${KEYCHAIN_ARGS[@]+"${KEYCHAIN_ARGS[@]}"} --sign "${APPLE_SIGNING_IDENTITY}" "${CANONICAL_ELVES_DMG}"
             if [ "${HAS_NOTARY}" -eq 1 ]; then
               xcrun notarytool submit "${CANONICAL_ELVES_DMG}" --apple-id "${APPLE_ID}" --password "${APPLE_PASSWORD}" --team-id "${APPLE_TEAM_ID}" --wait
               xcrun stapler staple "${CANONICAL_ELVES_DMG}"
-            fi
-          elif [ ! -f "${CANONICAL_ELVES_DMG}" ] && [ -d "${DMG_DIR}" ]; then
-            EXISTING_ELVES_DMG="$(find "${DMG_DIR}" -maxdepth 1 -type f \( -name "Elves_*.dmg" -o -name "Elves-*.dmg" \) | head -n 1 || true)"
-            if [ -n "${EXISTING_ELVES_DMG}" ]; then
-              cp -p "${EXISTING_ELVES_DMG}" "${CANONICAL_ELVES_DMG}"
             fi
           fi
           ls -lh "${DIST_DIR}"
@@ -386,7 +385,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: elves-macos-${{ env.MACOS_TARGET }}
-          # 仅上传已清空重建的 dist/macos/ 目录（内含 .app.zip 与可选 .dmg），避免未签名模式缺 .dmg 时产生通配符告警。
+          # 仅上传已清空重建的 dist/macos/ 目录（内含单个合并版 .dmg）。
           path: dist/macos/
           if-no-files-found: error
           retention-days: 7

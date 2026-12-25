@@ -112,7 +112,7 @@ Background tasks run detached from the window, continuing smoothly across tray m
 Download from [GitHub Releases](https://github.com/junxin367/Elves/releases) (requires at least one of **Codex CLI**, **Claude CLI**, or **Antigravity (`agy`) CLI** installed on your host or WSL):
 
 - **Windows x64**: `Elves-<version>-windows-x64-setup.exe` (installer; in-place upgrades preserve all settings and history)
-- **macOS (Apple Silicon)**: `Elves-aarch64-apple-darwin.app.zip` app bundles (currently unnotarized—allow in **System Settings → Privacy & Security** on first launch)
+- **macOS (Apple Silicon)**: `Elves-<version>-macos-arm64.dmg` (single disk image containing `Elves.app` and `Elves Proxy Manager.app`; currently unnotarized—allow in **System Settings → Privacy & Security** on first launch)
 - **Android**: `Elves-<androidVersion>-android.apk` under independent `android-v<version>` releases (signed for in-place upgrades; iOS works via mobile browser / PWA)
 
 1. **Launch right in**: Opens directly into your local workspace—no sign-in or remote URL required.
