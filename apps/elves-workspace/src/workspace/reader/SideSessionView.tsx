@@ -1,7 +1,7 @@
 import { type ComponentType, type MutableRefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ScrollAnchorController } from "../../engines/virtual/index";
 import { type ReceiptTargetViewSlice, buildReceiptTargetKey, isThreadSliceActive, sideReceiptOwnerKey, workspaceStores } from "../../stores";
-import { selectThreadTokenUsageVersion } from "../../stores/threadLiveStore";
+import { selectThreadTokenUsageVersion, useThreadLiveStore } from "../../stores/threadLiveStore";
 import type { ContextWindowUsageInput } from "../conversation/composerFooterHelpers";
 import type { ConversationDockStageOptionalExtras } from "../conversation/ConversationDockStage";
 import { applyScheduledPromptSpacing } from "../conversation/prosemirrorPromptBridge";
@@ -649,8 +649,9 @@ export function SideSessionView(props: SideSessionViewProps) {
   const paneId = `side-pane-${threadId || tab.id}`;
   const ownerKey = useMemo(() => sideReceiptOwnerKey(threadId || tab.id), [tab.id, threadId]);
 
-  const threadSlice = workspaceStores.threadLive(state => (threadId ? state.byThreadId[threadId] : undefined));
-  const tokenUsageVersion = workspaceStores.threadLive(selectThreadTokenUsageVersion(threadId || null));
+  // 必须通过 use* 标识符直接调用 useThreadLiveStore，禁止改回 workspaceStores.threadLive(...) 成员表达式，防止 React Compiler 误缓存引发 React #310 白屏。
+  const threadSlice = useThreadLiveStore(state => (threadId ? state.byThreadId[threadId] : undefined));
+  const tokenUsageVersion = useThreadLiveStore(selectThreadTokenUsageVersion(threadId || null));
   const { sideTargetKey, receiptOwner } = useSideReceiptOwner(ownerKey, threadId, tab.id);
   useSyncAcceptedQueueMessages(ownerKey, threadId, threadSlice?.queue.messages, authState.authEpoch);
 

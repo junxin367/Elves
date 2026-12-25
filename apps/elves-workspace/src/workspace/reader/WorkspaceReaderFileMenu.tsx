@@ -1,6 +1,7 @@
 import { type ContextMenuPoint, cn } from "@elves/ui";
 import type { ReactNode } from "react";
 import { loadWorkspaceDirectoryChildren } from "../runtime/readerController";
+import { WorkspaceErrorBoundary } from "../WorkspaceErrorBoundary";
 import { HtmlPreviewView } from "./ReaderContentViews";
 import { type ReaderSessionSlotContext, SessionSlotView } from "./ReaderExtensionViews";
 import { ReaderFileContextMenu, type useOpenInAppsPrefetch } from "./ReaderFileContextMenu";
@@ -25,6 +26,7 @@ export function KeepAliveSessionTabLayer(props: {
   ) => void;
   readonly renderSideSession?: (context: ReaderSessionSlotContext) => ReactNode;
   readonly renderSubagent?: (context: ReaderSessionSlotContext) => ReactNode;
+  readonly onCloseTab?: (scopeKey: string, tabId: string) => void;
 }) {
   return (
     <>
@@ -43,16 +45,26 @@ export function KeepAliveSessionTabLayer(props: {
             // 对齐 KeepAliveContentTabSlot：保持隐藏保活会话面板几何尺寸不被 display:none 归零，避免虚拟列表 ResizeObserver 误测 0px 清空窗口与丢失 scrollTop。
             className={cn("min-h-0 flex-1 flex-col", isCurrentPaneVisible ? "relative flex" : "pointer-events-none invisible absolute inset-0 -z-10 flex")}
           >
-            <SessionSlotView
-              tab={tab}
-              scopeKey={ownerScopeKey}
-              visible={isCurrentPaneActive}
-              onOpenFile={(filePath, line, sourceProjectId) =>
-                props.onOpenFileFromSlot(ownerScopeKey, tab, props.storeAuthEpoch, isCurrentPaneActive, filePath, line, sourceProjectId)
-              }
-              renderSideSession={props.renderSideSession}
-              renderSubagent={props.renderSubagent}
-            />
+            {/* 单标签错误边界：隔离侧边会话/子智能体渲染异常，防止击穿整页导致主会话白屏 */}
+            <WorkspaceErrorBoundary
+              resetKey={`${ownerScopeKey}::${tab.id}::${tab.threadId ?? ""}`}
+              scopeLabel={`reader-session:${tab.kind}`}
+              title={tab.kind === "side" ? "侧边会话渲染异常" : "子智能体渲染异常"}
+              description="当前标签页遇到未预期的渲染错误，主会话与其他标签未受影响。可点击重新加载恢复。"
+              onClose={props.onCloseTab ? () => props.onCloseTab?.(ownerScopeKey, tab.id) : undefined}
+              closeLabel="关闭标签"
+            >
+              <SessionSlotView
+                tab={tab}
+                scopeKey={ownerScopeKey}
+                visible={isCurrentPaneActive}
+                onOpenFile={(filePath, line, sourceProjectId) =>
+                  props.onOpenFileFromSlot(ownerScopeKey, tab, props.storeAuthEpoch, isCurrentPaneActive, filePath, line, sourceProjectId)
+                }
+                renderSideSession={props.renderSideSession}
+                renderSubagent={props.renderSubagent}
+              />
+            </WorkspaceErrorBoundary>
           </div>
         );
       })}

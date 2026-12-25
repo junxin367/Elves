@@ -24,15 +24,14 @@ import {
 } from "../protocol/queue/sent-display";
 import { queueMessageDisplayPrompt } from "../protocol/queue/state";
 import { privateInputScope } from "../protocol/session/capabilities";
+// 直接导入零运行时依赖的叶子辅助模块，禁止经 conversationModel.ts 聚合 barrel 导入，避免与 workspaceViewProjectors.ts 形成值循环依赖。
 import {
-  type MessageSendStatus,
   type PersistedDraftBaselineMeta,
-  type SendDisposition,
-  type SendDispositionInput,
   normalizePersistedDraftBaselineMeta,
   persistedDraftBaselineMetaEqual,
-  shouldShowOptimisticMessageInTranscript,
-} from "../workspace/conversation/conversationModel";
+} from "../workspace/conversation/composerModelHelpers";
+import { type MessageSendStatus, shouldShowOptimisticMessageInTranscript } from "../workspace/conversation/conversationCoreModelHelpers";
+import type { SendDisposition, SendDispositionInput } from "../workspace/conversation/conversationModel";
 import type { ThreadQueueMessage, ThreadTurnItem, ThreadTurnRecord } from "./threadLiveStore";
 
 export const MAIN_RECEIPT_OWNER_KEY = "main" as const;

@@ -319,7 +319,13 @@ export {
 };
 
 /**
- * 暴露给 Vanilla 宿主桥的统一 Store 访问契约。
+ * 暴露给 Vanilla 宿主桥与非 React 回调（`.getState()` / `.subscribe()`）的统一 Store 访问契约。
+ *
+ * 强制约束（由 scripts/check-workspace-store-invariants.mjs 在资源检查与生产构建时拦截）：
+ * - 严禁在 React 组件或自定义 Hook 中以 `workspaceStores.<store>(selector)` 成员表达式形式订阅，
+ *   React Compiler 1.0 仅识别 `use*` 标识符，成员表达式会被包进条件缓存分支导致二次渲染触发 React #310 白屏；
+ * - React 侧必须直接从对应子模块（如 `stores/receiptStore`、`stores/threadLiveStore`）导入并调用 `use*Store(...)`；
+ * - `src/stores/*.ts` 子模块不得直接或间接值依赖本 barrel 文件，避免 ESM 循环初始化（TDZ / undefined）。
  */
 export const workspaceStores = {
   theme: useThemeStore,

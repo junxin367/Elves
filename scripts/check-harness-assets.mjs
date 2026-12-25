@@ -3,6 +3,7 @@ import { dirname, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseThemeDocument, parseThemeManifest } from "../assets/harness/features/appearance/theme-files.js";
 import { checkHarnessCoreTypes } from "./check-harness-core-types.mjs";
+import { checkWorkspaceStoreInvariants } from "./check-workspace-store-invariants.mjs";
 import { collectPatternIdentifiers, getPropertyKeyName, getStaticStringValue, parseJsAst, unwrapParens, walkAst } from "./harness-ast.mjs";
 import { clearHarnessCssCache, loadHarnessCss, parseCss, stripCssComments } from "./harness-css-helper.mjs";
 import { listHarnessUiResources, harnessResourceContentTypes, separatelyServedResources } from "./harness-resources.mjs";
@@ -1375,6 +1376,11 @@ async function runCheckHarnessAssets() {
 
   // 前端测试卫生防回归门禁（ARCH-006）：禁止新增 harness-source.mjs / vm.runInContext / vm.createContext 与直接读取 style.css 债务。
   for (const finding of checkTestHygiene(root)) {
+    errors.push(finding);
+  }
+
+  // 工作区 Store Hook 与模块循环依赖门禁：禁止成员表达式调用 Store Hook 与 stores/* 回指 barrel 导致 TDZ / React #310 白屏。
+  for (const finding of checkWorkspaceStoreInvariants(root).errors) {
     errors.push(finding);
   }
 

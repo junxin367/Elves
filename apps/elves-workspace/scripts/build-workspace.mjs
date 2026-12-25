@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdir, readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
 import { dirname, join, relative, resolve } from "node:path";
 import { parseSync } from "oxc-parser";
+import { assertWorkspaceStoreInvariants, findConditionalStoreHooksInBuiltChunk } from "../../../scripts/check-workspace-store-invariants.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 const repoRoot = resolve(root, "../..");
@@ -146,6 +147,12 @@ function verifyJsModuleArtifact(code, relPath, isEntry) {
   }
 
   assertNoUnsafeEvalAst(parsed.program, relPath);
+
+  // 防止 React Compiler 1.0 将非 use* 成员表达式 Store Hook 编译进条件缓存分支导致生产 React #310 白屏
+  const conditionalHookErrors = findConditionalStoreHooksInBuiltChunk(code, relPath);
+  if (conditionalHookErrors.length > 0) {
+    throw new Error(`产物校验失败：\n${conditionalHookErrors.join("\n")}`);
+  }
 }
 
 async function verifyBuildArtifacts() {
@@ -201,6 +208,9 @@ async function verifyBuildArtifacts() {
 if (process.argv.slice(2).some(argument => argument !== "--force")) {
   throw new Error("仅支持 --force；自定义 Vite 参数请使用 npm run vite:build。");
 }
+
+// 每次构建先校验工作区 Store Hook 写法与 stores/* 模块无循环依赖（耗时 <200ms，命中缓存前同样拦截）
+assertWorkspaceStoreInvariants(repoRoot);
 
 const force = process.argv.includes("--force");
 const input = await inputFingerprint();

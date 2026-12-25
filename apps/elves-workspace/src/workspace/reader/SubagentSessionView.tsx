@@ -3,6 +3,7 @@ import { statusTypeOf } from "../../../../../assets/harness/session-status.js";
 import { SESSION_STORE_SYNCING_ERROR_CODE, isSessionStoreSyncingError } from "../../protocol/core/store";
 import { isMissingThreadError } from "../../protocol/session/related";
 import { isThreadSliceActive, workspaceStores } from "../../stores";
+import { useThreadLiveStore } from "../../stores/threadLiveStore";
 import { type MissingThreadState, executeMissingThreadRecheck } from "../conversation/ConversationPaneHelpers";
 import {
   type ComposerModelCapability,
@@ -248,7 +249,8 @@ export function SubagentSessionView(props: SubagentSessionViewProps) {
     onReturnToConversationFromMobileScreen,
   } = props;
   const { threadId, visible, tab, onOpenFile } = context;
-  const threadSlice = workspaceStores.threadLive(state => (threadId ? state.byThreadId[threadId] : undefined));
+  // 必须通过 use* 标识符直接调用 useThreadLiveStore，禁止改回 workspaceStores.threadLive(...) 成员表达式，防止 React Compiler 误缓存引发 React #310 白屏。
+  const threadSlice = useThreadLiveStore(state => (threadId ? state.byThreadId[threadId] : undefined));
   const [loading, setLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [errorCode, setErrorCode] = useState<string | null>(null);

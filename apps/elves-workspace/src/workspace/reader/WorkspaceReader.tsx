@@ -12,6 +12,7 @@ import {
   loadWorkspaceDirectoryChildren,
 } from "../runtime/readerController";
 import { canSessionSlotOpenFile } from "../runtime/sidePresenceManager";
+import { WorkspaceErrorBoundary } from "../WorkspaceErrorBoundary";
 import { focusWorkspaceReaderToggle, formatReaderSeparatorValueText, handleDesktopReaderEscape } from "./readerInteractionModels";
 import { MobileReaderOverlay } from "./MobileReaderOverlay";
 import type { ReaderCodeQuotePayload } from "./ReaderContentViews";
@@ -806,7 +807,16 @@ export function WorkspaceReader({
                     scrollTop={tab.scrollTop}
                     visible={isCurrentContentVisible}
                   >
-                    {renderDispatchedView(ownerScopeKey, tab, isCurrentContentActive)}
+                    <WorkspaceErrorBoundary
+                      resetKey={`${ownerScopeKey}::${tab.id}`}
+                      scopeLabel={`reader-content:${tab.kind}`}
+                      title="标签页渲染异常"
+                      description="当前标签页遇到未预期的渲染错误，主会话与其他标签未受影响。可点击重新加载恢复。"
+                      onClose={() => runTabBarClose(ownerScopeKey, () => store.getState().closeTab(tab.id, ownerScopeKey))}
+                      closeLabel="关闭标签"
+                    >
+                      {renderDispatchedView(ownerScopeKey, tab, isCurrentContentActive)}
+                    </WorkspaceErrorBoundary>
                   </KeepAliveContentTabSlot>
                 );
               })}
@@ -827,6 +837,7 @@ export function WorkspaceReader({
                 onOpenFileFromSlot={openFileFromSessionSlot}
                 renderSideSession={renderSideSession}
                 renderSubagent={renderSubagent}
+                onCloseTab={(scopeKey, tabId) => runTabBarClose(scopeKey, () => store.getState().closeTab(tabId, scopeKey))}
               />
 
               {/* 隐藏保活 HTML 安全沙盒层（同标签原地切换预览/源码，按 3 槽 LRU 保活） */}
@@ -860,7 +871,18 @@ export function WorkspaceReader({
           onReturnToConversation={onReturnToConversation}
           onBack={requestMobileBack}
           onRefreshTab={resolveMobileTabRefresh}
-          renderTab={(sKey, tab, vis) => renderDispatchedView(sKey, tab, vis, true)}
+          renderTab={(sKey, tab, vis) => (
+            <WorkspaceErrorBoundary
+              resetKey={`${sKey}::${tab.id}::${tab.threadId ?? ""}`}
+              scopeLabel={`mobile-reader:${tab.kind}`}
+              title={tab.kind === "subagent" ? "子智能体渲染异常" : "页面渲染异常"}
+              description="当前视图遇到未预期的渲染错误，主会话未受影响。可点击重新加载或返回会话。"
+              onClose={onReturnToConversation ?? requestMobileBack}
+              closeLabel="返回会话"
+            >
+              {renderDispatchedView(sKey, tab, vis, true)}
+            </WorkspaceErrorBoundary>
+          )}
           renderHtmlPreview={(sKey, tab) =>
             renderWorkspaceReaderMobileHtmlPreview({
               scopeKey: sKey,

@@ -7,6 +7,7 @@ import { workspaceStores } from "../stores/index";
 import type { FilePreviewStandaloneAppProps } from "../workspace/FilePreviewStandaloneApp";
 import type { WorkspaceHostDeps } from "../workspace/runtime/useWorkspaceRuntime";
 import { createDeferredLazyComponent } from "../workspace/lazyModuleLoader";
+import { WorkspaceErrorBoundary } from "../workspace/WorkspaceErrorBoundary";
 import type { WorkspaceRootAppProps } from "../workspace/WorkspaceRootApp";
 import { SmokeProbeIsland } from "./SmokeProbeIsland";
 
@@ -162,12 +163,26 @@ export function mountIsland<P extends object = Record<string, unknown>>(
 
   const renderWithProps = (currentProps: P | undefined) => {
     if (disposed) return;
+    const handleReloadPage =
+      typeof location !== "undefined" && typeof location.reload === "function"
+        ? () => {
+            location.reload();
+          }
+        : undefined;
     root.render(
       <ToastProvider renderViewport={false}>
         <TooltipProvider delay={300}>
-          <Suspense fallback={fallback}>
-            <Component {...((currentProps ?? {}) as Record<string, unknown>)} />
-          </Suspense>
+          <WorkspaceErrorBoundary
+            resetKey={id}
+            scopeLabel={`island:${id}`}
+            title="页面渲染异常"
+            description="工作区遇到未预期的渲染错误。可点击重新加载或刷新页面恢复。"
+            onReloadPage={handleReloadPage}
+          >
+            <Suspense fallback={fallback}>
+              <Component {...((currentProps ?? {}) as Record<string, unknown>)} />
+            </Suspense>
+          </WorkspaceErrorBoundary>
         </TooltipProvider>
       </ToastProvider>,
     );

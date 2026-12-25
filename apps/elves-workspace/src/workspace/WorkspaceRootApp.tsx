@@ -71,8 +71,10 @@ import { consumeRestoredReadingPositionThread, rememberReadingPosition } from ".
 import { hasUnsentDraftPayload, readStoredThreadHasUnsentDraft } from "../protocol/sidebar/list";
 import { resolveConfirmDialogTone, syncNoticeOwner } from "../protocol/ui/host-hooks";
 import { MAIN_RECEIPT_OWNER_KEY, type SidebarStoreHook, isThreadSliceActive, workspaceStores } from "../stores";
-import type { ThreadTurnRecord } from "../stores/threadLiveStore";
-import { type ReceiptTargetViewSlice, buildReceiptTargetKey, buildReceiptTargetViewSlice, isReceiptSending } from "../stores/receiptStore";
+import { type ReceiptTargetViewSlice, buildReceiptTargetKey, buildReceiptTargetViewSlice, isReceiptSending, useReceiptStore } from "../stores/receiptStore";
+import { useSessionStore } from "../stores/sessionStore";
+import { useSidebarStore } from "../stores/sidebarStore";
+import { type ThreadTurnRecord, useThreadLiveStore } from "../stores/threadLiveStore";
 import type { ApprovalDecisionExtra } from "./conversation/ApprovalDock";
 import { ComposerFileMentionStateContext, type FileMentionMenuPhase } from "./conversation/ComposerAutocompleteMenu";
 import { type GoalComposerRecoveryBannerProps, type GoalComposerRecoveryRecord, resolveGoalComposerRecoveryModel } from "./conversation/ComposerAuxBars";
@@ -3108,16 +3110,17 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   const supportsScheduledMessages = authState.capabilities.scheduledMessages === true;
   const supportsScheduledWithdrawal = authState.capabilities.scheduledMessageWithdrawal === true || authState.capabilities.scheduledMessageEditing === true;
 
-  const sessionState = workspaceStores.session();
-  const priorityClearing = workspaceStores.sidebar(s => s.priorityClearingScope !== null);
+  // 必须通过 use* 标识符直接订阅各 Store Hook，禁止通过 workspaceStores.<store>(...) 成员表达式调用，防止 React Compiler 将 Hook 包进条件缓存分支引发 React #310 白屏。
+  const sessionState = useSessionStore();
+  const priorityClearing = useSidebarStore(s => s.priorityClearingScope !== null);
   const selectedThreadId = sessionState.selectedThreadId;
   // 按 6072e9be6 恢复（LP-0488）：旧位置 assets/harness/features/composer/composer.js:105
   // 同时识别 deletionLocked 与 threadDeleted，且仅在非新建会话时生效。
-  const rawSelectedThreadDeleting = workspaceStores.sidebar(s =>
+  const rawSelectedThreadDeleting = useSidebarStore(s =>
     Boolean(selectedThreadId && (s.isThreadDeletionLocked(selectedThreadId, authState.deviceId) || s.isThreadDeleted(selectedThreadId, authState.deviceId))),
   );
-  const threadSlice = workspaceStores.threadLive(s => (selectedThreadId ? s.byThreadId[selectedThreadId] : undefined));
-  const rawReceiptOwner = workspaceStores.receipt(s => s.owners[OWNER]);
+  const threadSlice = useThreadLiveStore(s => (selectedThreadId ? s.byThreadId[selectedThreadId] : undefined));
+  const rawReceiptOwner = useReceiptStore(s => s.owners[OWNER]);
   const readerAuthEpoch = useReaderStore(s => s.authEpoch);
 
   const [activeRoute, setActiveRoute] = useState<MainNavRouteId>("sessions");
@@ -3441,10 +3444,10 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       ),
     [activeBackend, activeInstanceId, creating, selectedProjectId, selectedThreadId],
   );
-  const mainTargetActivity = workspaceStores.receipt(s => s.getActivityForTarget(OWNER, mainTargetKey));
-  const mainTargetPending = workspaceStores.receipt(s => s.getPendingForTarget(OWNER, mainTargetKey));
+  const mainTargetActivity = useReceiptStore(s => s.getActivityForTarget(OWNER, mainTargetKey));
+  const mainTargetPending = useReceiptStore(s => s.getPendingForTarget(OWNER, mainTargetKey));
   const receiptOwner = useMemo<ReceiptTargetViewSlice | undefined>(() => {
-    const storeState = workspaceStores.receipt.getState();
+    const storeState = useReceiptStore.getState();
     return buildReceiptTargetViewSlice({
       ownerKey: OWNER,
       rawOwner: rawReceiptOwner,

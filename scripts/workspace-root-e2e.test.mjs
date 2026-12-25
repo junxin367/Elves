@@ -677,6 +677,58 @@ async function startMockHarnessServer() {
       if (pathname.startsWith("/api/action/")) {
         if (pathname === "/api/action/create") state.createCalls.push(body);
         const receiptId = String(req.headers["idempotency-key"] || `act-${Date.now()}`);
+        if (pathname === "/api/action/createSideThread") {
+          const parentThreadId = String(body?.threadId || body?.parentThreadId || "");
+          const existingList = state.sideThreadsByParent[parentThreadId] || [];
+          const seq = existingList.length + 1;
+          const newSideId = `side-created-${parentThreadId}-${seq}`;
+          const parentThread = state.threads[parentThreadId] || {};
+          const newSideThread = {
+            id: newSideId,
+            threadId: newSideId,
+            parentThreadId,
+            title: `新建侧边会话 ${seq}`,
+            backend: parentThread.backend || "codex",
+            instanceId: parentThread.instanceId || "codex:local",
+            projectId: parentThread.projectId || "elves-project-e2e-alpha",
+            cwd: parentThread.cwd || "E:/code/elves-alpha",
+            updatedAt: Math.floor(Date.now() / 1000),
+            status: { type: "idle" },
+            ephemeral: true,
+            canPersist: true,
+            hasUnreadTurn: false,
+          };
+          state.threads[newSideId] = newSideThread;
+          state.historyByThread[newSideId] = [
+            {
+              id: `turn-init-${newSideId}`,
+              status: "completed",
+              items: [{ id: `msg-a-${newSideId}`, type: "agentMessage", status: "completed", text: `新建侧边会话 ${seq} 已就绪` }],
+            },
+          ];
+          state.sideThreadsByParent[parentThreadId] = [
+            ...existingList,
+            {
+              id: newSideId,
+              threadId: newSideId,
+              parentThreadId,
+              title: newSideThread.title,
+              backend: newSideThread.backend,
+              instanceId: newSideThread.instanceId,
+              status: { type: "idle" },
+              ephemeral: true,
+              canPersist: true,
+              updatedAt: newSideThread.updatedAt,
+            },
+          ];
+          sendJson(200, {
+            requestId: receiptId,
+            state: "completed",
+            result: { ok: true, parentThreadId, threadId: newSideId, sideThread: newSideThread },
+          });
+          pushEvent({ method: "remote/sidebarChanged" });
+          return;
+        }
         if (pathname === "/api/action/removeProject") {
           state.removeProjectCalls.push(body);
           if (state.rejectProjectRemoval || state.readOnly) {
@@ -2502,6 +2554,136 @@ test("Claude 引导受理：主会话点击引导与吸收去重、刷新快照�
       ctx2.errors.assertZeroErrors("Claude 引导受理刷新/跨端真实渲染");
     } finally {
       await ctx2.close();
+    }
+  } finally {
+    await browser.close();
+    await mock.close();
+  }
+});
+
+test("独立 Harness 生产包：点击已有侧边会话与新建侧边会话多次重渲染零白屏（React Compiler 生产回归）", async t => {
+  const executable = await findHeadlessBrowserExecutable();
+  if (!executable) {
+    t.skip("本机未检测到可用无头 Chromium/Edge，跳过生产包侧边会话回归");
+    return;
+  }
+
+  const mock = await startMockHarnessServer();
+  const browser = await launchHeadlessBrowserProcess({
+    executablePath: executable,
+    prefix: "elves-side-session-prod-e2e-",
+  });
+
+  try {
+    const parentTid = "th-e2e-1";
+    const existingSideTid = "side-e2e-existing-1";
+    mock.state.serviceSideThreads = true;
+    mock.state.threads[parentTid] = {
+      ...mock.state.threads[parentTid],
+      capabilities: { sideThreads: true, remoteQueue: true, queue: true },
+    };
+    mock.state.threads[existingSideTid] = {
+      id: existingSideTid,
+      nativeId: "codex-side-native-1",
+      title: "已有侧边排查",
+      backend: "codex",
+      instanceId: "codex:local",
+      projectId: "elves-project-e2e-alpha",
+      cwd: "E:/code/elves-alpha",
+      parentThreadId: parentTid,
+      updatedAt: Math.floor(Date.now() / 1000) - 5,
+      status: { type: "idle" },
+      ephemeral: true,
+      canPersist: true,
+      hasUnreadTurn: false,
+    };
+    mock.state.historyByThread[existingSideTid] = [
+      {
+        id: "side-existing-turn-1",
+        status: "completed",
+        items: [
+          { id: "side-u-1", type: "userMessage", text: "检查侧边会话二次渲染" },
+          { id: "side-a-1", type: "agentMessage", status: "completed", text: "已有侧边会话首帧与重渲染正文正常" },
+        ],
+      },
+    ];
+    mock.state.sideThreadsByParent[parentTid] = [
+      {
+        id: existingSideTid,
+        threadId: existingSideTid,
+        parentThreadId: parentTid,
+        title: "已有侧边排查",
+        backend: "codex",
+        instanceId: "codex:local",
+        status: { type: "idle" },
+        ephemeral: true,
+        canPersist: true,
+        updatedAt: Math.floor(Date.now() / 1000) - 5,
+      },
+    ];
+
+    const ctx = await openTrackedPage(browser, { injectDesktop: true, viewport: { width: 1366, height: 820 } });
+    try {
+      await ctx.cdp.navigateAndWaitLoad(`${mock.baseUrl}/#thread=${encodeURIComponent(parentTid)}`);
+      await waitFor(
+        ctx.cdp,
+        `Boolean(document.querySelector('#open-session-tools')) && (document.querySelector('[data-pane-kind="main"]')?.textContent || "").includes("已完成 React 19 生产切流")`,
+        { label: "独立 Harness 生产包主会话就绪" },
+      );
+
+      // 1) 点击已有侧边会话并连续推送状态更新触发 React Compiler 缓存路径重渲染，不得触发 React #310 白屏
+      await ctx.cdp.clickSelector("#open-session-tools");
+      await waitFor(ctx.cdp, `Boolean(document.querySelector('[data-side-session-menu="true"] [data-menu-key="side:${existingSideTid}"]'))`, {
+        label: "已有侧边会话菜单项出现",
+      });
+      await ctx.cdp.clickSelector(`[data-side-session-menu="true"] [data-menu-key="side:${existingSideTid}"]`);
+      await waitFor(ctx.cdp, `(document.querySelector('[data-pane-kind="side"]')?.textContent || "").includes("已有侧边会话首帧与重渲染正文正常")`, {
+        label: "点击已有侧边会话后正常渲染正文",
+      });
+
+      // 连续触发 2 轮同参数重渲染（模拟生产环境 useSideThreadLoader / useSideSessionMetrics 挂载后立即刷新状态）
+      mock.pushEvent({ method: "thread/status/changed", params: { threadId: existingSideTid, status: { type: "active" } } });
+      await ctx.cdp.eval(`new Promise(r => setTimeout(r, 80))`);
+      mock.pushEvent({ method: "thread/status/changed", params: { threadId: existingSideTid, status: { type: "idle" } } });
+      await ctx.cdp.eval(`new Promise(r => setTimeout(r, 120))`);
+
+      const afterExistingRerender = await ctx.cdp.eval(`({
+        hasMain: (document.querySelector('[data-pane-kind="main"]')?.textContent || "").includes("已完成 React 19 生产切流"),
+        hasSide: (document.querySelector('[data-pane-kind="side"]')?.textContent || "").includes("已有侧边会话首帧与重渲染正文正常"),
+        hasErrorFallback: Boolean(document.querySelector('[data-slot="workspace-error-boundary-fallback"]')),
+      })`);
+      assert.equal(afterExistingRerender.hasMain, true, "已有侧边会话重渲染后主会话不得白屏消失");
+      assert.equal(afterExistingRerender.hasSide, true, "已有侧边会话二次渲染后正文必须保持可见");
+      assert.equal(afterExistingRerender.hasErrorFallback, false, "正常侧边会话不得落入错误边界降级态");
+
+      // 2) 在菜单中点击「新建侧边会话」，确认完成创建接替到新侧边会话并再次重渲染零异常
+      await ctx.cdp.clickSelector('[data-side-session-menu-panel="true"] button[aria-label="新建侧边会话"]');
+      const createdSideId = `side-created-${parentTid}-2`;
+      await waitFor(
+        ctx.cdp,
+        `(() => {
+          const pane = document.querySelector('[data-reader-view="side"][data-thread-id="${createdSideId}"]');
+          return pane && (pane.textContent || "").includes("新建侧边会话 2 已就绪");
+        })()`,
+        { label: "新建侧边会话接替并正常挂载渲染", timeoutMs: 8000 },
+      );
+      mock.pushEvent({ method: "thread/status/changed", params: { threadId: createdSideId, status: { type: "active" } } });
+      await ctx.cdp.eval(`new Promise(r => setTimeout(r, 80))`);
+      mock.pushEvent({ method: "thread/status/changed", params: { threadId: createdSideId, status: { type: "idle" } } });
+      await ctx.cdp.eval(`new Promise(r => setTimeout(r, 120))`);
+
+      const afterCreateRerender = await ctx.cdp.eval(`({
+        hasMain: (document.querySelector('[data-pane-kind="main"]')?.textContent || "").includes("已完成 React 19 生产切流"),
+        hasNewSide: (document.querySelector('[data-reader-view="side"][data-thread-id="${createdSideId}"]')?.textContent || "").includes("新建侧边会话 2 已就绪"),
+        hasErrorFallback: Boolean(document.querySelector('[data-slot="workspace-error-boundary-fallback"]')),
+      })`);
+      assert.equal(afterCreateRerender.hasMain, true, "新建侧边会话后主会话必须保持可见");
+      assert.equal(afterCreateRerender.hasNewSide, true, "新建侧边会话多次重渲染后正文必须保持可见");
+      assert.equal(afterCreateRerender.hasErrorFallback, false, "新建侧边会话不得触发错误边界降级");
+
+      ctx.errors.assertZeroErrors("独立 Harness 生产包侧边会话点击与新建回归");
+    } finally {
+      await ctx.close();
     }
   } finally {
     await browser.close();
