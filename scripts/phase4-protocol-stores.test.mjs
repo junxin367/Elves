@@ -1,6 +1,7 @@
 import "./harness-test-safety.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { createRequire, stripTypeScriptTypes } from "node:module";
 import path from "node:path";
 import test from "node:test";
 import React from "react";
@@ -15298,4 +15299,104 @@ test("主面板多会话回执与面板状态隔离：持久化全量恢复、�
   approval.dispose();
   conv.dispose();
   catalog.dispose();
+});
+
+test("useSideReceiptOwner 经 React Compiler 编译后多次同参渲染保持固定 Hook 次数，防止侧边会话触发 React #310 白屏", () => {
+  const hooksFilePath = path.resolve("apps/elves-workspace/src/workspace/reader/SideSessionViewHooks.tsx");
+  const fullSource = fs.readFileSync(hooksFilePath, "utf8");
+  const startIdx = fullSource.indexOf("export function useSideReceiptOwner(");
+  assert.notEqual(startIdx, -1, "SideSessionViewHooks.tsx 必须导出 useSideReceiptOwner");
+  const hookSource = fullSource.slice(startIdx);
+  const hookSourceWithoutComments = hookSource.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
+  assert.doesNotMatch(
+    hookSourceWithoutComments,
+    /\bworkspaceStores\.receipt\s*\(/,
+    "useSideReceiptOwner 不得以 workspaceStores.receipt(...) 成员表达式调用 Hook，否则 React Compiler 会将其包进条件缓存分支引发 React #310",
+  );
+  assert.match(hookSourceWithoutComments, /\buseReceiptStore\s*\(/, "useSideReceiptOwner 必须直接通过 useReceiptStore(...) 标识符订阅回执状态");
+  assert.equal(
+    storesIndexMod.workspaceStores.receipt,
+    receiptMod.useReceiptStore,
+    "stores/index.ts 与 stores/receiptStore.ts 之间不得存在循环初始化导致 workspaceStores.receipt 为 undefined 或 TDZ",
+  );
+
+  const workspaceRequire = createRequire(path.resolve("apps/elves-workspace/package.json"));
+  const babel = workspaceRequire("@babel/core");
+  const reactCompilerPlugin = workspaceRequire("babel-plugin-react-compiler");
+
+  // 1) 整份文件经真实 babel-plugin-react-compiler 编译不得报错
+  const fullCompiled = babel.transformSync(fullSource, {
+    filename: hooksFilePath,
+    parserOpts: { plugins: ["typescript", "jsx"] },
+    plugins: [reactCompilerPlugin],
+    babelrc: false,
+    configFile: false,
+  });
+  assert.ok(fullCompiled?.code && fullCompiled.code.includes("function useSideReceiptOwner"), "整份 SideSessionViewHooks.tsx 须能正常通过 React Compiler 编译");
+
+  // 2) 编译独立的 useSideReceiptOwner 模块并按 react/compiler-runtime 语义模拟跨渲染缓存槽，验证同参重渲染不跳过 Hook
+  const isolatedModule = [
+    'import { useMemo } from "react";',
+    'import { buildReceiptTargetKey, buildReceiptTargetViewSlice, useReceiptStore } from "../../stores/receiptStore";',
+    hookSource,
+  ].join("\n");
+  const isolatedCompiled = babel.transformSync(isolatedModule, {
+    filename: "SideSessionViewHooks.isolated.tsx",
+    parserOpts: { plugins: ["typescript", "jsx"] },
+    plugins: [reactCompilerPlugin],
+    babelrc: false,
+    configFile: false,
+  });
+  assert.ok(isolatedCompiled?.code, "独立的 useSideReceiptOwner 模块须成功经 React Compiler 编译");
+
+  // 擦除 TypeScript 类型注解并剥离 ESM import/export（仅用于沙盒执行 React Compiler 编译后的 Hook，保留编译器提升到顶层的 helper）
+  const runnableBody = stripTypeScriptTypes(isolatedCompiled.code)
+    .replace(/^import\s+[^\n]+;\s*$/gm, "")
+    .replace(/\bexport\s+function\s+useSideReceiptOwner\b/, "function useSideReceiptOwner");
+
+  const sentinel = Symbol.for("react.memo_cache_sentinel");
+  let memoCacheSlots = null;
+  const _c = size => {
+    if (!memoCacheSlots) memoCacheSlots = Array.from({ length: size }, () => sentinel);
+    return memoCacheSlots;
+  };
+
+  const mockStoreState = {
+    owners: { "side:t-1": { confirmedMessages: [] } },
+    getPendingForTarget: () => null,
+    getActivityForTarget: () => ({ sending: false, stopping: false, busy: false }),
+    getConfirmedMessagesForThread: () => [],
+  };
+  let hookCallsInRender = 0;
+  const mockUseReceiptStore = selector => {
+    hookCallsInRender += 1;
+    return selector(mockStoreState);
+  };
+  mockUseReceiptStore.getState = () => mockStoreState;
+
+  const compiledHook = new Function(
+    "_c",
+    "useMemo",
+    "useReceiptStore",
+    "buildReceiptTargetKey",
+    "buildReceiptTargetViewSlice",
+    `${runnableBody}\nreturn useSideReceiptOwner;`,
+  )(_c, fn => fn(), mockUseReceiptStore, receiptMod.buildReceiptTargetKey, receiptMod.buildReceiptTargetViewSlice);
+
+  const renderCounts = [];
+  for (const args of [
+    ["side:t-1", "t-1", "tab-1"],
+    ["side:t-1", "t-1", "tab-1"],
+    ["side:t-1", "t-2", "tab-1"],
+  ]) {
+    hookCallsInRender = 0;
+    const result = compiledHook(...args);
+    assert.ok(result && typeof result.sideTargetKey === "string");
+    renderCounts.push(hookCallsInRender);
+  }
+  assert.deepEqual(
+    renderCounts,
+    [3, 3, 3],
+    "useSideReceiptOwner 在首次渲染、同参数重渲染（命中 React Compiler 缓存）及切换 threadId 时都必须稳定执行 3 次 useReceiptStore Hook",
+  );
 });

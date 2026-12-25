@@ -6,6 +6,7 @@ import {
   buildReceiptTargetViewSlice,
   isReceiptSending,
   sideReceiptOwnerKey,
+  useReceiptStore,
 } from "../../stores/receiptStore";
 import type { ComposerMetricsSnapshot } from "../conversation/composerFooterHelpers";
 import { resolveThreadCompactionControlState } from "../conversation/compactionControl";
@@ -349,7 +350,7 @@ export function buildSidePromptOptContext(params: {
     isThreadDeleted: tid => workspaceStores.sidebar.getState().isThreadDeleted(tid, authState.deviceId || undefined),
     isThreadReadOnly: tid => isPromptOptimizationThreadReadOnly(tid, authState.readOnly),
     hasPendingReceiptForThread: tid =>
-      Boolean(workspaceStores.receipt.getState().getPendingForTarget(sideReceiptOwnerKey(tid), buildReceiptTargetKey({ threadId: tid }))),
+      Boolean(useReceiptStore.getState().getPendingForTarget(sideReceiptOwnerKey(tid), buildReceiptTargetKey({ threadId: tid }))),
     blocked: !meta.paneOnline || receiptOwner?.activities.sending === true || Boolean(receiptOwner?.pending),
     visible: context.visible,
     isAndroidContainer,
@@ -550,10 +551,14 @@ export function useSideReceiptOwner(
   threadId: string,
   fallbackId: string,
 ): { readonly sideTargetKey: string; readonly receiptOwner: ReceiptTargetViewSlice | undefined } {
-  const rawReceiptOwner = workspaceStores.receipt(state => state.owners[ownerKey]);
+  // 必须直接通过 use* 标识符调用 useReceiptStore，禁止改为 workspaceStores.receipt(...) 成员表达式：
+  // 1) 生产构建启用 React Compiler 1.0，非 use* 成员调用会被误判为普通函数并包进条件缓存分支，
+  //    二次渲染参数未变时跳过 3 次 Hook 调用触发 React #310（Rendered fewer hooks than expected），在无 ErrorBoundary 时导致整页白屏；
+  // 2) 直接导入 receiptStore 也可避免单文件打包场景下 stores/index.ts 循环初始化导致 workspaceStores.receipt 为 undefined。
+  const rawReceiptOwner = useReceiptStore(state => state.owners[ownerKey]);
   const sideTargetKey = useMemo(() => buildReceiptTargetKey({ threadId: threadId || fallbackId }), [fallbackId, threadId]);
-  const sideTargetPending = workspaceStores.receipt(state => state.getPendingForTarget(ownerKey, sideTargetKey));
-  const sideTargetActivity = workspaceStores.receipt(state => state.getActivityForTarget(ownerKey, sideTargetKey));
+  const sideTargetPending = useReceiptStore(state => state.getPendingForTarget(ownerKey, sideTargetKey));
+  const sideTargetActivity = useReceiptStore(state => state.getActivityForTarget(ownerKey, sideTargetKey));
   const receiptOwner = useMemo<ReceiptTargetViewSlice | undefined>(
     () =>
       buildReceiptTargetViewSlice({
@@ -561,7 +566,7 @@ export function useSideReceiptOwner(
         rawOwner: rawReceiptOwner,
         pending: sideTargetPending,
         activities: sideTargetActivity,
-        confirmedMessages: threadId ? workspaceStores.receipt.getState().getConfirmedMessagesForThread(ownerKey, threadId) : rawReceiptOwner?.confirmedMessages,
+        confirmedMessages: threadId ? useReceiptStore.getState().getConfirmedMessagesForThread(ownerKey, threadId) : rawReceiptOwner?.confirmedMessages,
       }),
     [ownerKey, rawReceiptOwner, sideTargetActivity, sideTargetPending, threadId],
   );

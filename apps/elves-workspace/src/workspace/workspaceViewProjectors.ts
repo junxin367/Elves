@@ -51,18 +51,17 @@ import {
   validRelatedThreadId,
 } from "../protocol/session/capabilities";
 import { currentThreadDisplay } from "../protocol/session/thread-cache";
+// 禁止经由 ../stores barrel 值导入，避免与 stores/receiptStore.ts -> conversationModel.ts -> messageEditDraftModel.ts 形成循环初始化（TDZ / workspaceStores.receipt 为 undefined）
 import {
   type ConfirmedMessageRecord,
   type PendingReceiptEntry,
   type ReceiptApprovalEntry,
   type ReceiptQuestionEntry,
-  type SidebarState,
-  type ThreadQueueMessage,
-  type ThreadTurnItem,
-  type ThreadTurnRecord,
   isQueueMessageInTranscript,
   reconcileConfirmedMessages,
-} from "../stores";
+} from "../stores/receiptStore";
+import type { SidebarState } from "../stores/sessionStore";
+import type { ThreadQueueMessage, ThreadTurnItem, ThreadTurnRecord } from "../stores/threadLiveStore";
 import { claudeRewindDialogText } from "./conversation/approvalDialogHelpers";
 import { type ApprovalNativeDialogInfo, type ApprovalNativeDialogOption, resolveNativeDialogTitle } from "./conversation/approvalElicitationModel";
 import {
