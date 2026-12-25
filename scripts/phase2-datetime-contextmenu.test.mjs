@@ -493,6 +493,10 @@ test("R1 审查回归守卫：Portal z-index 层级上下文、CSS @source 隔�
   assert.match(dialogSrc, /BACKDROP_DRAG_THRESHOLD_PX/);
   assert.match(dialogSrc, /if \(!nextOpen && confirmLoading\)/);
   assert.match(dialogSrc, /disabled=\{confirmLoading\}/);
+  // 退场期（165ms）快照保护：ConfirmDialog / ContainerDialog 须接入 useRetainedDialogDisplay，且 ConfirmDialog 退场期拦截 onConfirm
+  assert.match(dialogSrc, /export function useRetainedDialogDisplay<T>/);
+  assert.equal((dialogSrc.match(/useRetainedDialogDisplay\(open,/g) ?? []).length, 2, "ConfirmDialog 与 ContainerDialog 均须接入退场期展示快照");
+  assert.match(dialogSrc, /if \(open === false \|\| confirmLoading\) return;/, "ConfirmDialog 退场期须拦截 onConfirm 防止误触旧回调");
 
   // 6. [R1-B P1-5] Toast 性能优化与双 rAF
   const toastSrc = readUi("packages/elves-ui/src/primitives/Toast.tsx");
@@ -986,7 +990,7 @@ test('UIP-0292 回归：ContainerDialog 支持 closeIconVariant="baseline" 还�
     /<svg viewBox="0 0 16 16"[\s\S]{0,160}<path d="m4 4 8 8M12 4l-8 8" \/>/,
     "默认 default 变体必须保持 0 0 16 16 与 m4 4 8 8M12 4l-8 8，不影响 UIP-0225 及代理管理器外观",
   );
-  assert.match(dialogCode, /<CloseCrossIcon size=\{16\} variant=\{closeIconVariant\} \/>/);
+  assert.match(dialogCode, /<CloseCrossIcon size=\{16\} variant=\{display\.closeIconVariant\} \/>/);
   assert.match(iconSrc, /close:\s*<path d="m6 6 12 12M18 6 6 18" \/>/);
 });
 
@@ -1287,26 +1291,66 @@ test("LP-0806：DateTimePicker icon 模式输入框保留 ui-datetime-input 类�
   assert.equal(/aria-haspopup="dialog"/.test(triggerHtml), true);
 });
 
+function createMinimalHookRunner(React) {
+  const internals = React.__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
+  assert.ok(internals && "H" in internals, "当前 React 19 环境须提供 Hook dispatcher");
+  const refSlot = { current: undefined };
+  let hasMountedRef = false;
+  let pendingLayoutEffect = null;
+  return {
+    render(fn) {
+      pendingLayoutEffect = null;
+      const prevDispatcher = internals.H;
+      internals.H = {
+        useRef(initial) {
+          if (!hasMountedRef) {
+            refSlot.current = initial;
+            hasMountedRef = true;
+          }
+          return refSlot;
+        },
+        useLayoutEffect(effect) {
+          pendingLayoutEffect = effect;
+        },
+      };
+      try {
+        return fn();
+      } finally {
+        internals.H = prevDispatcher;
+      }
+    },
+    commit() {
+      if (typeof pendingLayoutEffect === "function") pendingLayoutEffect();
+    },
+  };
+}
+
 // LP-0807：旧实现参考 ui/dialog.js:100-187（ContainerDialog 默认禁止点击遮罩关闭 + 子浮层展开时拦截外层遮罩关闭）
 test("LP-0807：ContainerDialog 默认 closeOnBackdropClick=false 且 BackdropDismissGuard 在子菜单展开时拦截外层遮罩关闭", async () => {
-  const { loadUi } = await uiPrimitivesLoader.load();
+  const { React, loadUi } = await uiPrimitivesLoader.load();
   const { ContainerDialog, createBackdropDismissGuard, hasActiveMenuPopup } = await loadUi("packages/elves-ui/src/primitives/Dialog.tsx");
+  const defaultRunner = createMinimalHookRunner(React);
+  const explicitRunner = createMinimalHookRunner(React);
 
   // 1) ContainerDialog 默认禁用点击遮罩关闭（与旧 createModalDialog closeOnBackdrop=false 一致）
-  const defaultDialogEl = ContainerDialog({
-    open: true,
-    title: "重命名侧边会话",
-    children: "表单内容",
-  });
+  const defaultDialogEl = defaultRunner.render(() =>
+    ContainerDialog({
+      open: true,
+      title: "重命名侧边会话",
+      children: "表单内容",
+    }),
+  );
   assert.equal(defaultDialogEl.props.disablePointerDismissal, true, "ContainerDialog 默认不得允许点击遮罩关闭");
 
   // 2) 显式传入 closeOnBackdropClick={true} 允许点击遮罩关闭
-  const explicitBackdropEl = ContainerDialog({
-    open: true,
-    title: "默认提示词",
-    closeOnBackdropClick: true,
-    children: "只读内容",
-  });
+  const explicitBackdropEl = explicitRunner.render(() =>
+    ContainerDialog({
+      open: true,
+      title: "默认提示词",
+      closeOnBackdropClick: true,
+      children: "只读内容",
+    }),
+  );
   assert.equal(explicitBackdropEl.props.disablePointerDismissal, false, "显式 closeOnBackdropClick=true 时应允许点击遮罩关闭");
 
   // 3) hasActiveMenuPopup 检测独立 Portal 中的活动 .elves-menu-popup（排除退场态）
@@ -2257,4 +2301,49 @@ test("[LP-0802] Checkbox 半选 indeterminate={true} 归零受控 checked 并保
   const controlledChecked = Checkbox({ checked: true, disabled: true });
   assert.equal(controlledChecked.props.checked, true);
   assert.equal(controlledChecked.props.disabled, true);
+});
+
+test("Dialog 退场期展示快照（useRetainedDialogDisplay）：关闭后冻结上一帧打开内容，重开与非受控保持实时", async () => {
+  const { React, loadUi } = await uiPrimitivesLoader.load();
+  const { useRetainedDialogDisplay } = await loadUi("packages/elves-ui/src/primitives/Dialog.tsx");
+  assert.equal(typeof useRetainedDialogDisplay, "function");
+
+  const runner = createMinimalHookRunner(React);
+  const renderFrame = (open, current) => runner.render(() => useRetainedDialogDisplay(open, current));
+  const commitFrame = () => runner.commit();
+
+  // 1) 初始关闭挂载：返回初始兜底内容
+  const initialFallback = { title: "确认删除？", description: undefined };
+  assert.deepEqual(renderFrame(false, initialFallback), initialFallback);
+  commitFrame();
+
+  // 2) 打开并渲染业务内容 A
+  const openA = { title: "删除 MCP「context7」？", description: "将永久删除" };
+  assert.deepEqual(renderFrame(true, openA), openA);
+  commitFrame();
+
+  // 3) 打开期间动态更新为 B
+  const openB = { title: "删除 MCP「figma」？", description: "影响 2 个实例" };
+  assert.deepEqual(renderFrame(true, openB), openB);
+  commitFrame();
+
+  // 4) 关闭瞬间业务层清空 payload 落回兜底文案：必须冻结在上一帧 B
+  assert.deepEqual(renderFrame(false, { title: "确认删除？", description: undefined }), openB);
+  commitFrame();
+
+  // 5) 退场动画期间再次重渲染（内容继续被置空）：依然冻结在 B
+  assert.deepEqual(renderFrame(false, { title: "", description: "" }), openB);
+  commitFrame();
+
+  // 6) 退场中途直接重开新弹窗 C：立即切换为实时 C 并覆盖快照
+  const openC = { title: "退出 Claude 账号", description: "确认退出当前实例登录态" };
+  assert.deepEqual(renderFrame(true, openC), openC);
+  commitFrame();
+  assert.deepEqual(renderFrame(false, { title: "退出账号", description: "" }), openC);
+  commitFrame();
+
+  // 7) 非受控 open=undefined：始终返回实时值
+  const uncontrolled = { title: "实时更新内容", description: "不冻结" };
+  assert.deepEqual(renderFrame(undefined, uncontrolled), uncontrolled);
+  commitFrame();
 });

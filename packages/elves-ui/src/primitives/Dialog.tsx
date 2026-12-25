@@ -10,6 +10,7 @@ import {
   createContext,
   isValidElement,
   useContext,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -509,6 +510,23 @@ function CloseCrossIcon({ size = 15, variant = "default" }: { size?: number; var
   );
 }
 
+/**
+ * 保留弹窗关闭退场期（DESIGN.md 第 99.4 条，165ms）的上一帧展示快照：
+ * - open !== false 时直接返回实时值并在 useLayoutEffect 中更新快照；
+ * - open === false 时返回最后一次打开态提交的快照，阻止业务层置空 payload 后出现闪空或兜底文案错显；
+ * - 刻意使用 ref 而非 setState，避免调用方每帧新建 JSX 对象时触发无限重渲染；仅用于纯展示字段，禁止冻结回调或 loading/锁态。
+ */
+export function useRetainedDialogDisplay<T>(open: boolean | undefined, current: T): T {
+  const isClosingOrClosed = open === false;
+  const lastOpenDisplayRef = useRef<T>(current);
+  useLayoutEffect(() => {
+    if (!isClosingOrClosed) {
+      lastOpenDisplayRef.current = current;
+    }
+  });
+  return isClosingOrClosed ? lastOpenDisplayRef.current : current;
+}
+
 /* ---------- 信息确认弹窗 ConfirmDialog（DESIGN.md 第 87 / 92.1 / 99.1-99.3 条） ---------- */
 
 export interface ConfirmDialogProps {
@@ -560,7 +578,20 @@ export function ConfirmDialog({
   className,
 }: ConfirmDialogProps) {
   const cancelButtonRef = useRef<HTMLButtonElement | null>(null);
+  const display = useRetainedDialogDisplay(open, {
+    title,
+    description,
+    tone,
+    icon,
+    confirmLabel,
+    cancelLabel,
+    confirmDisabled,
+    closeLabel,
+    className,
+  });
+  // 交互锁控必须使用实时 tone 与 closeOnBackdropClick；视觉危险样式使用退场期快照 display.tone，避免关闭瞬间徽章/按钮变色。
   const isDanger = tone === "danger";
+  const displayIsDanger = display.tone === "danger";
   const allowBackdropClose = isDanger ? false : (closeOnBackdropClick ?? true);
 
   // 确认提交请求进行中（confirmLoading=true）强制锁定弹窗，禁止经 Esc、遮罩或关闭按钮绕过关闭。
@@ -587,10 +618,10 @@ export function ConfirmDialog({
         <DialogViewport>
           <DialogPopup
             initialFocus={cancelButtonRef}
-            className={cn("w-[min(420px,calc(100vw-32px))] max-h-[var(--popup-max-height,80dvh)] overflow-y-auto px-5 pt-5 pb-[18px]", className)}
+            className={cn("w-[min(420px,calc(100vw-32px))] max-h-[var(--popup-max-height,80dvh)] overflow-y-auto px-5 pt-5 pb-[18px]", display.className)}
           >
             <BaseDialog.Close
-              aria-label={closeLabel}
+              aria-label={display.closeLabel}
               disabled={confirmLoading}
               onClick={() => {
                 if (!confirmLoading) onCancel?.();
@@ -609,23 +640,23 @@ export function ConfirmDialog({
               <span
                 className={cn(
                   "inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px] border [&>svg]:h-[18px] [&>svg]:w-[18px]",
-                  tone === "danger" &&
+                  display.tone === "danger" &&
                     "border-[var(--confirmation-danger-border,rgba(220,38,38,0.18))] bg-[var(--confirmation-danger-bg,rgba(220,38,38,0.08))] text-[var(--confirmation-danger-icon,var(--danger))]",
-                  tone === "warning" &&
+                  display.tone === "warning" &&
                     "border-[color-mix(in_srgb,var(--warning,#a56200)_24%,transparent)] bg-[color-mix(in_srgb,var(--warning,#a56200)_11%,transparent)] text-warning",
-                  tone === "info" &&
+                  display.tone === "info" &&
                     "border-[color-mix(in_srgb,var(--info,#2563eb)_22%,transparent)] bg-[color-mix(in_srgb,var(--info,#2563eb)_11%,transparent)] text-info",
                 )}
                 aria-hidden="true"
               >
-                {icon ?? <ConfirmToneIcon tone={tone} />}
+                {display.icon ?? <ConfirmToneIcon tone={display.tone} />}
               </span>
               <div className="min-w-0 flex-1 pt-[1px]">
-                <BaseDialog.Title className="m-0 text-[1.07143rem] font-semibold leading-[1.35] text-fg">{title}</BaseDialog.Title>
+                <BaseDialog.Title className="m-0 text-[1.07143rem] font-semibold leading-[1.35] text-fg">{display.title}</BaseDialog.Title>
                 {/* 用户要求在远程确认具体实例和完整项目目录，以及 Antigravity 登录前首次引导确认弹窗保留清晰分段换行，长路径不能被截断或撑出弹窗。 */}
-                {description ? (
+                {display.description ? (
                   <BaseDialog.Description className="mt-1.5 mb-0 whitespace-pre-line break-words [overflow-wrap:anywhere] text-[length:var(--control-font-size-md,13px)] leading-[1.55] text-muted">
-                    {description}
+                    {display.description}
                   </BaseDialog.Description>
                 ) : null}
               </div>
@@ -635,20 +666,21 @@ export function ConfirmDialog({
               <BaseDialog.Close
                 render={
                   <Button ref={cancelButtonRef} variant="secondary" size="md" disabled={confirmLoading} onClick={() => onCancel?.()}>
-                    {cancelLabel}
+                    {display.cancelLabel}
                   </Button>
                 }
               />
               <Button
-                variant={isDanger ? "danger" : "primary"}
+                variant={displayIsDanger ? "danger" : "primary"}
                 size="md"
                 loading={confirmLoading}
-                disabled={confirmDisabled}
+                disabled={display.confirmDisabled}
                 onClick={() => {
+                  if (open === false || confirmLoading) return;
                   void onConfirm();
                 }}
               >
-                {confirmLabel}
+                {display.confirmLabel}
               </Button>
             </div>
           </DialogPopup>
@@ -714,50 +746,73 @@ export function ContainerDialog({
   bodyClassName,
   footerClassName,
 }: ContainerDialogProps) {
+  const display = useRetainedDialogDisplay(open, {
+    title,
+    description,
+    children,
+    footer,
+    showCloseButton,
+    closeDisabled,
+    closeLabel,
+    closeIconVariant,
+    className,
+    viewportClassName,
+    headerClassName,
+    titleClassName,
+    bodyClassName,
+    footerClassName,
+  });
+
   return (
     <DialogRoot open={open} defaultOpen={defaultOpen} onOpenChange={onOpenChange} disablePointerDismissal={!closeOnBackdropClick} actionsRef={actionsRef}>
       {trigger && isValidElement(trigger) ? <BaseDialog.Trigger render={trigger} /> : null}
       <BaseDialog.Portal>
         <DialogBackdrop />
-        <DialogViewport className={viewportClassName}>
+        <DialogViewport className={display.viewportClassName}>
           <DialogPopup
             initialFocus={initialFocus}
             finalFocus={finalFocus}
-            className={cn("flex w-[min(560px,calc(100vw-32px))] max-h-[min(84dvh,720px)] flex-col overflow-hidden", className)}
+            className={cn("flex w-[min(560px,calc(100vw-32px))] max-h-[min(84dvh,720px)] flex-col overflow-hidden", display.className)}
           >
-            <header className={cn("flex shrink-0 items-center justify-between gap-3 border-b border-line px-[18px] py-3.5", headerClassName)}>
+            <header className={cn("flex shrink-0 items-center justify-between gap-3 border-b border-line px-[18px] py-3.5", display.headerClassName)}>
               <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                <BaseDialog.Title className={cn("m-0 text-[1.07143rem] font-semibold leading-[1.35] text-fg", titleClassName)}>{title}</BaseDialog.Title>
-                {description ? (
+                <BaseDialog.Title className={cn("m-0 text-[1.07143rem] font-semibold leading-[1.35] text-fg", display.titleClassName)}>
+                  {display.title}
+                </BaseDialog.Title>
+                {display.description ? (
                   <BaseDialog.Description className="m-0 text-[length:var(--control-font-size-sm,12px)] leading-[1.45] text-muted">
-                    {description}
+                    {display.description}
                   </BaseDialog.Description>
                 ) : null}
               </div>
-              {showCloseButton ? (
+              {display.showCloseButton ? (
                 <BaseDialog.Close
-                  aria-label={closeLabel}
-                  disabled={closeDisabled}
+                  aria-label={display.closeLabel}
+                  disabled={display.closeDisabled}
                   className={cn(
                     "elves-focus-ring",
                     "inline-grid h-[30px] w-[30px] shrink-0 place-items-center rounded-[6px] border-0 bg-transparent p-0",
                     "text-muted cursor-pointer transition-[background-color,color] duration-150 hover:enabled:bg-hover hover:enabled:text-fg disabled:cursor-not-allowed disabled:opacity-45",
                   )}
                 >
-                  <CloseCrossIcon size={16} variant={closeIconVariant} />
+                  <CloseCrossIcon size={16} variant={display.closeIconVariant} />
                 </BaseDialog.Close>
               ) : null}
             </header>
 
-            <div className={cn("flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto overscroll-contain px-[18px] py-4", bodyClassName)}>{children}</div>
+            <div className={cn("flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto overscroll-contain px-[18px] py-4", display.bodyClassName)}>
+              {display.children}
+            </div>
 
             {/*
              * 用户要求恢复默认只修改弹窗草稿；取消不写入，保存才提交当前文本或移除实例覆盖。
              * 操作区沿用设置页层级：恢复默认、取消为文字/次级按钮，保存为唯一主按钮。
              */}
-            {footer ? (
-              <footer className={cn("flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-line bg-side px-[18px] py-3", footerClassName)}>
-                {footer}
+            {display.footer ? (
+              <footer
+                className={cn("flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-line bg-side px-[18px] py-3", display.footerClassName)}
+              >
+                {display.footer}
               </footer>
             ) : null}
           </DialogPopup>
