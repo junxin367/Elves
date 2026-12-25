@@ -1,14 +1,15 @@
 import { cn } from "@elves/ui";
 import type { ReactNode } from "react";
 
-// 用户要求（6072e9be6 subagents.js:157 & conversation.css:1096，2026-12-24 扩展至 20 套）：
-// 子智能体内置图标扩展为 20 套独立几何图形与 20 色（0～5 保留原色，6～11 一期扩展，12～19 二期扩展且浅深背景均满足非文本 >= 3:1），
+// 用户要求（6072e9be6 subagents.js:157 & conversation.css:1096，2026-12-24 扩展至 20 套，2026-12-25 调整 #3/#5/#17）：
+// 子智能体内置图标扩展为 20 套独立几何图形与 20 色（0～5 除 #3 改亮琥珀橙外保留原色，6～11 一期扩展，12～19 二期扩展且浅深背景均满足非文本 >= 3:1），
 // 按显示名称 FNV-1a 哈希稳定映射，保持正文卡片、关联菜单与子智能体列表三处完全同源一致。
 export const SUBAGENT_VARIANT_COLORS: readonly string[] = [
   "#35aa87",
   "#df8c4f",
   "#8a70dc",
-  "#d96591",
+  // 用户要求（2026-12-25）：替换原偏灰 #d96591，且避免红色系，改用高饱和亮琥珀橙（浅底 3.19:1 / 深底 4.99:1）。
+  "#d97706",
   "#4a91d1",
   "#9a9b3c",
   "#2699b0",
@@ -37,8 +38,6 @@ export function hashSubagentVariant(name: string | null | undefined): number {
   return (hash >>> 0) % SUBAGENT_VARIANT_COLORS.length;
 }
 
-const SUNBURST_ANGLES = Array.from({ length: 16 }, (_, idx) => idx * 22.5);
-
 function SubagentGeometricGlyph({ variant }: { readonly variant: number }): ReactNode {
   switch (variant % SUBAGENT_VARIANT_COLORS.length) {
     case 0:
@@ -60,17 +59,15 @@ function SubagentGeometricGlyph({ variant }: { readonly variant: number }): Reac
     case 2:
       return <path d="M10 1.5 12.5 7.5 18.5 10 12.5 12.5 10 18.5 7.5 12.5 1.5 10 7.5 7.5Z" />;
     case 3:
-      return <path d="M10 2v16M2 10h16M4.35 4.35l11.3 11.3M4.35 15.65l11.3-11.3" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" />;
+      // 用户要求（2026-12-25）：替换原八角米字星，改用圆润胖海星（纯实心，5 折旋转围绕 (10, 10) 居中自旋）。
+      return (
+        <path d="M8.35 6.61Q8.22 4.69 9.08 3.26Q10.00 2.40 10.92 3.26Q11.78 4.69 11.65 6.61Q12.09 7.13 12.71 7.38Q14.50 6.67 16.12 7.04Q17.23 7.65 16.69 8.80Q15.60 10.05 13.73 10.52Q13.38 11.10 13.33 11.77Q14.56 13.25 14.71 14.91Q14.47 16.15 13.21 15.99Q11.68 15.34 10.65 13.71Q10.00 13.55 9.35 13.71Q8.32 15.34 6.79 15.99Q5.53 16.15 5.29 14.91Q5.44 13.25 6.67 11.77Q6.62 11.10 6.27 10.52Q4.40 10.05 3.31 8.80Q2.77 7.65 3.88 7.04Q5.50 6.67 7.29 7.38Q7.91 7.13 8.35 6.61Z" />
+      );
     case 4:
       return <path d="M10 2 18 10 10 18 2 10Z" />;
     case 5:
-      return (
-        <>
-          {SUNBURST_ANGLES.map(angle => (
-            <path key={angle} d="M10 2v5.5" transform={`rotate(${angle} 10 10)`} />
-          ))}
-        </>
-      );
+      // 用户要求（2026-12-25）：替换原 16 射线太阳芒（小尺寸细碎且旋转辨识度低），改用饱满斜置实心新月（1 折对称，6s 自旋肉眼清晰可辨）。
+      return <path d="M15.56 4.98A7.2 7.2 0 1 0 15.56 15.02A5.2 5.2 0 1 1 15.56 4.98Z" transform="rotate(-25 10 10)" />;
     case 6:
       return <path d="M10 2 16.93 6v8L10 18 3.07 14V6Z" />;
     case 7:
@@ -123,8 +120,16 @@ function SubagentGeometricGlyph({ variant }: { readonly variant: number }): Reac
         </>
       );
     case 17:
-      // 用户要求（2026-12-24）：替换原细线双臂旋涡，改用斜置实心橄榄叶（2 折对称，旋转变化明显）。
-      return <path d="M2.4 10Q10 1.4 17.6 10Q10 18.6 2.4 10Z" transform="rotate(-30 10 10)" />;
+      // 用户要求（2026-12-25）：由实心叶脉橄榄叶切换为无根部镂空主脉阔叶（1 折对称，6s 自旋辨识度高）。
+      // 必须使用 stroke="none" + fillRule="evenodd" 做透明负空间主脉，避免外层 1.2px 描边糊死纹路并保证浅深底色通用。
+      return (
+        <path
+          stroke="none"
+          fillRule="evenodd"
+          d="M10 2.0C16.8 6.8 17.8 14.4 10 18.0C2.2 14.4 3.2 6.8 10 2.0ZM10.78 15.6Q10.35 11.0 10 6.2Q9.65 11.0 9.22 15.6Q10 16.1 10.78 15.6Z"
+          transform="rotate(38 10 10)"
+        />
+      );
     case 18:
       return (
         <>
