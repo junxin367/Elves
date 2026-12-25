@@ -296,6 +296,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
    if(t.ephemeral){threads.delete(p.threadId);modelContexts.delete(p.threadId);}else t.status={type:'notLoaded'};
    event('thread/closed',{threadId:p.threadId});result={status:'unsubscribed'};break;
  case 'thread/read': if(!t){output({id:q.id,error:{code:-32600,message:'unknown thread'}});return;}
+   if(sidePolicy.emptyRolloutThreads?.includes(p.threadId)){output({id:q.id,error:{code:-32000,message:`failed to read thread: thread-store internal error: failed to read session metadata ${t.path}: rollout at ${t.path} is empty`}});return;}
    if(sidePolicy.readFailures?.includes(p.threadId)){output({id:q.id,error:{code:-32000,message:'isolated side read failure'}});return;}
    if(fastPolicy.finishCompactionRead){
      const count=(boundaryReads.get(p.threadId)||0)+1;boundaryReads.set(p.threadId,count);
@@ -313,6 +314,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
    if(t?.name==='external-writer'){output({id:q.id,error:{code:-32600,message:`thread ${p.threadId} already has an active writer`}});return;}
    result={thread:t,model:'gpt-6.1-sol',reasoningEffort:'high'};break;
  case 'thread/turns/list':
+   if(sidePolicy.listTurnsUnsupportedThreads?.includes(p.threadId)){output({id:q.id,error:{code:-32601,message:'list_turns is not supported yet'}});return;}
    if(t?.ephemeral&&related.ephemeralHistoryUnavailable){output({id:q.id,error:{code:-32600,message:'ephemeral threads do not support thread/turns/list'}});return;}
     result=pageRows(t?.turns||[],p,'turns');
     if(sidePolicy.sideUserMessagePending&&(t?.ephemeral||t?.attachedToThreadId))
@@ -333,7 +335,9 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
    t.turns=p.turns;t.historyCursorLoop=p.cursorLoop===true;t.foreignHistoryTurn=p.foreignTurn===true;
    t.status={type:t.turns.some(turn=>turn.status==='inProgress')?'active':'idle'};
    event('thread/status/changed',{threadId:p.threadId,status:t.status});break;
- case 'thread/goal/get':result={goal:goals.get(p.threadId)||null};break;
+ case 'thread/goal/get':
+   if(sidePolicy.emptyRolloutGoalThreads?.includes(p.threadId)){output({id:q.id,error:{code:-32000,message:`failed to read thread: thread-store internal error: failed to read session metadata ${t?.path||p.threadId}: rollout at ${t?.path||p.threadId} is empty`}});return;}
+   result={goal:goals.get(p.threadId)||null};break;
  case 'thread/goal/set':{
    const goal={...(goals.get(p.threadId)||{createdAt:1,tokensUsed:0,timeUsedSeconds:0,tokenBudget:null}),...p,updatedAt:2};
    goals.set(p.threadId,goal);result={goal};event('thread/goal/updated',{threadId:p.threadId,goal});break;

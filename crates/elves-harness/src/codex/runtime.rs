@@ -17,9 +17,12 @@ use crate::item_ref::FrameMut;
 use crate::service_transport::{WriteFrame, guarded_write};
 
 const TIMEOUT: Duration = Duration::from_secs(45);
-// 用户要求服务模式新建后能立即打开会话：30 秒覆盖创建和首轮准备，
-// 仅对本连接刚创建、尚未成功读取元数据的持久会话处理短暂空文件。
-// 首次失败后最多等待 3 秒、重试 5 次；100/200/400/800/1000ms 共 2.5 秒，余量留给 RPC。
+// 用户要求服务模式新建后能立即打开会话：30 秒覆盖创建和首轮准备。
+// 1. 对本连接通过 `thread/start` 新建的非临时主会话缓存初始 `thread/start` 响应，供 `thread` / `history` /
+//    `workspace_context` 在 Codex `rollout-*.jsonl` 尚未写出 `session_meta`（`EmptyRolloutMetadata`）时
+//    单次探查后立即回退，避免长尾落盘（超过 2.5 秒）与并发读锁串行放大导致新建会话顶部出现「最新记录加载失败，重试」；
+// 2. 对 `thread/fork`、后台自动命名及 `thread/turns/list` 仍保留首次失败后最多 3 秒、5 次退避重试
+//    （100/200/400/800/1000ms 共 2.5 秒，余量留给 RPC）。
 const NEW_THREAD_METADATA_WINDOW: Duration = Duration::from_secs(30);
 const NEW_THREAD_METADATA_RETRY_BUDGET: Duration = Duration::from_secs(3);
 const NEW_THREAD_METADATA_RETRY_DELAYS_MS: [u64; 5] = [100, 200, 400, 800, 1000];
@@ -58,7 +61,7 @@ fn matches_retryable_codex_api_error(
         })
 }
 
-fn is_empty_rollout_metadata_failure(failure: &anyhow::Error) -> bool {
+pub(super) fn is_empty_rollout_metadata_failure(failure: &anyhow::Error) -> bool {
     matches_retryable_codex_api_error(
         failure,
         503,
@@ -66,7 +69,7 @@ fn is_empty_rollout_metadata_failure(failure: &anyhow::Error) -> bool {
     )
 }
 
-fn is_list_turns_unsupported_failure(failure: &anyhow::Error) -> bool {
+pub(super) fn is_list_turns_unsupported_failure(failure: &anyhow::Error) -> bool {
     matches_retryable_codex_api_error(
         failure,
         409,
@@ -133,6 +136,16 @@ pub(super) struct Runtime {
     test_only: AtomicBool,
 }
 
+#[derive(Clone)]
+struct NewlyStartedThread {
+    started_at: Instant,
+    // 仅在首次 `thread/read` 成功前保留 `thread/start` 原始响应；首次成功即清为 None，
+    // 既恢复正常 ReadCache 合并，也避免后续真实 rollout 损坏被误回退为未物化空历史。
+    initial_response: Option<Value>,
+    // 仅在首次 `thread/turns/list` 成功前为 false；首次成功即置 true，彻底解除分页回退。
+    turns_materialized: bool,
+}
+
 pub(super) struct Connection {
     pub generation: String,
     pub generation_index: u64,
@@ -148,7 +161,7 @@ pub(super) struct Connection {
     next_id: AtomicU64,
     active_ops: AtomicUsize,
     new_thread_metadata: Mutex<HashMap<String, Instant>>,
-    newly_started_threads: Mutex<HashMap<String, Instant>>,
+    newly_started_threads: Mutex<HashMap<String, NewlyStartedThread>>,
     reader: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -471,6 +484,27 @@ impl Runtime {
         self.reads
             .read(scope, key, max_age, connection.read(method, params.clone()))
             .await
+    }
+
+    /// 对新建主会话未物化窗口在指定活跃连接代次发起单次直连只读探查（不进入 `ReadCache` 互斥锁，
+    /// 也不执行 2.5s 退避重试，也不跨代次冷启动新连接）：
+    /// - 返回 `Ok(Some(value))`：同代次连接返回原生权威响应；
+    /// - 返回 `Ok(None)`：连接已切换或失活，调用方应放弃旧代次快照并走常规路径；
+    /// - 返回 `Err(err)`：同代次连接返回原生错误（如 `EmptyRolloutMetadata`）。
+    pub(super) async fn probe_read_in_generation(
+        &self,
+        expected_generation: &str,
+        method: &str,
+        params: Value,
+    ) -> anyhow::Result<Option<Value>> {
+        let Some(connection) = self.existing_task_connection().await else {
+            return Ok(None);
+        };
+        if connection.generation != expected_generation {
+            return Ok(None);
+        }
+        execution::transport(connection.transport.execution_label(), method, false);
+        connection.request(method, params, None).await.map(Some)
     }
 
     pub async fn request_in_generation(
@@ -822,8 +856,43 @@ impl Runtime {
             .lock()
             .await
             .get(thread_id)
-            .is_some_and(|at| at.elapsed() < NEW_THREAD_METADATA_WINDOW);
+            .is_some_and(|entry| entry.started_at.elapsed() < NEW_THREAD_METADATA_WINDOW);
         fresh.then(|| connection.generation.clone())
+    }
+
+    /// 若 `thread_id` 是当前存活连接在未物化保护窗内通过 `thread/start` 新建、且尚未观察到 `thread/read`
+    /// 成功的非临时主会话，返回 `(connection.generation, thread/start 原始响应)` 供空 rollout 时安全回退。
+    pub(super) async fn newly_started_thread_snapshot(
+        &self,
+        thread_id: &str,
+    ) -> Option<(String, Value)> {
+        let connection = self.existing_task_connection().await?;
+        let snapshot = connection
+            .newly_started_threads
+            .lock()
+            .await
+            .get(thread_id)
+            .filter(|entry| entry.started_at.elapsed() < NEW_THREAD_METADATA_WINDOW)
+            .and_then(|entry| entry.initial_response.clone())?;
+        Some((connection.generation.clone(), snapshot))
+    }
+
+    /// 若 `thread_id` 是当前存活连接在未物化保护窗内通过 `thread/start` 新建、且尚未观察到
+    /// `thread/turns/list` 成功的非临时主会话，返回其连接代次。
+    pub(super) async fn newly_started_unmaterialized_turns_generation(
+        &self,
+        thread_id: &str,
+    ) -> Option<String> {
+        let connection = self.existing_task_connection().await?;
+        let unmaterialized = connection
+            .newly_started_threads
+            .lock()
+            .await
+            .get(thread_id)
+            .is_some_and(|entry| {
+                entry.started_at.elapsed() < NEW_THREAD_METADATA_WINDOW && !entry.turns_materialized
+            });
+        unmaterialized.then(|| connection.generation.clone())
     }
 
     /// 当前连接上仍在等待引擎响应的请求方法（去重、排序）；没有存活连接时为空。
@@ -968,6 +1037,14 @@ impl Connection {
         params: Value,
         guard: Option<&dyn ServiceDispatchGuard>,
     ) -> anyhow::Result<Value> {
+        let tracked_read_thread_id = matches!(method, "thread/read" | "thread/turns/list")
+            .then(|| {
+                params["threadId"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+            })
+            .flatten();
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = oneshot::channel();
         {
@@ -1029,8 +1106,25 @@ impl Connection {
             drop(threads);
             if method == "thread/start" {
                 let mut started = self.newly_started_threads.lock().await;
-                started.retain(|_, at| at.elapsed() < NEW_THREAD_METADATA_WINDOW);
-                started.insert(id.to_owned(), now);
+                started.retain(|_, entry| entry.started_at.elapsed() < NEW_THREAD_METADATA_WINDOW);
+                started.insert(
+                    id.to_owned(),
+                    NewlyStartedThread {
+                        started_at: now,
+                        initial_response: Some(result.clone()),
+                        turns_materialized: false,
+                    },
+                );
+            }
+        } else if let Some(read_tid) = tracked_read_thread_id {
+            let mut started = self.newly_started_threads.lock().await;
+            if let Some(entry) = started.get_mut(&read_tid) {
+                if method == "thread/read" {
+                    entry.initial_response = None;
+                } else if method == "thread/turns/list" {
+                    entry.initial_response = None;
+                    entry.turns_materialized = true;
+                }
             }
         }
         Ok(result)

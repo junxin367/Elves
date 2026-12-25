@@ -2373,8 +2373,143 @@ test("[LP-0091] 非主面板仅对明确终态/空闲状态触发轻量重读、
       err500Msg,
       "reloadThread 遇 /api/read/history 500 失败须写入 liveStore.historyError，避免冷启动 swallow 后退回「此会话暂无消息。」",
     );
+    assert.equal(
+      live.getState().byThreadId["t-566-500"]?.thread?.title,
+      "首屏失败",
+      "reloadThread 遇 /api/read/history 500 时仍须保留已成功返回的 /api/read/thread 元数据",
+    );
     assert.equal(live.getState().byThreadId["t-566-500"]?.transcriptChecking, false, "历史 500 失败后须清除 transcriptChecking");
     err500Ctrl.dispose();
+
+    // 3a-3) 解耦 /api/read/thread 与 /api/read/history：详情 503 失败而并行历史成功时，须提交历史且不误写 historyError；
+    //       skipHistory: true 时详情 503 失败同样不得给已有消息会话误写 historyError。
+    const threadFailId = "t-decoupled-thread-503";
+    let threadFailCalls = 0;
+    const decoupledCtrl = createConversationController({
+      paneId: "main-decoupled-503",
+      paneKind: "main",
+      initialThreadId: threadFailId,
+      threadLiveStore: live,
+      receiptStore: receipt,
+      sidebarStore: sb,
+      transport: {
+        getAuthScope: () => "r02-sync-dev",
+        requestJson: async reqPath => {
+          if (reqPath === "/api/read/thread") {
+            threadFailCalls += 1;
+            throw Object.assign(new Error("详情接口临时 503"), { status: 503, code: 503 });
+          }
+          if (reqPath === "/api/read/history") {
+            return {
+              threadId: threadFailId,
+              data: [{ id: "turn-decoupled-1", status: "completed", items: [{ id: "u-dec-1", type: "userMessage", text: "hi" }] }],
+              nextCursor: null,
+            };
+          }
+          return { ok: true };
+        },
+      },
+    });
+    await assert.rejects(() => decoupledCtrl.reloadThread(threadFailId), /详情接口临时 503/);
+    assert.equal(threadFailCalls, 1);
+    assert.equal(live.getState().byThreadId[threadFailId]?.historyError, "", "并行 /api/read/history 成功时，/api/read/thread 失败不得误写 historyError");
+    assert.equal(live.getState().byThreadId[threadFailId]?.transcriptChecking, false);
+    assert.ok(live.getState().byThreadId[threadFailId]?.turns.some(t => t.id === "turn-decoupled-1"));
+
+    await assert.rejects(() => decoupledCtrl.reloadThread(threadFailId, { skipHistory: true }), /详情接口临时 503/);
+    assert.equal(live.getState().byThreadId[threadFailId]?.historyError, "", "skipHistory: true 时 /api/read/thread 失败不得误写 historyError");
+    decoupledCtrl.dispose();
+
+    // 3a-4) 边界审核：
+    //   - 侧边会话 /api/read/thread 404 unknown thread 进 THREAD_MISSING 后，不得继续提交并行 /api/read/history 200；
+    //   - 侧边会话 /api/read/thread 200 但 /api/read/history 404 unknown thread 进 THREAD_MISSING 后，不得覆写已缺失会话的 thread 元数据；
+    //   - 空正文主会话 /api/read/thread 返回异常载荷（thread 缺失）时，仍须写入 historyError 避免静默退回空态。
+    const missingSideThread404 = "side-missing-thread-404";
+    const side404Ctrl = createConversationController({
+      paneId: "side-missing-404-a",
+      paneKind: "side",
+      initialThreadId: missingSideThread404,
+      threadLiveStore: live,
+      receiptStore: receipt,
+      sidebarStore: sb,
+      transport: {
+        getAuthScope: () => "r02-sync-dev",
+        requestJson: async reqPath => {
+          if (reqPath === "/api/read/thread") {
+            throw Object.assign(new Error(`unknown thread: ${missingSideThread404}`), { status: 404, code: 404 });
+          }
+          if (reqPath === "/api/read/history") {
+            return {
+              threadId: missingSideThread404,
+              data: [{ id: "turn-should-not-commit", status: "completed", items: [{ id: "u-no", type: "userMessage", text: "stale" }] }],
+              nextCursor: null,
+            };
+          }
+          return { ok: true };
+        },
+      },
+    });
+    await assert.rejects(() => side404Ctrl.reloadThread(missingSideThread404), /unknown thread/);
+    assert.equal(side404Ctrl.getLifecycleState().availability, "missing");
+    assert.equal(
+      live.getState().byThreadId[missingSideThread404]?.turns?.length ?? 0,
+      0,
+      "/api/read/thread 404 触发 THREAD_MISSING 后不得再提交并行 /api/read/history 轮次",
+    );
+    side404Ctrl.dispose();
+
+    const missingSideHist404 = "side-missing-hist-404";
+    const sideHist404Ctrl = createConversationController({
+      paneId: "side-missing-404-b",
+      paneKind: "side",
+      initialThreadId: missingSideHist404,
+      threadLiveStore: live,
+      receiptStore: receipt,
+      sidebarStore: sb,
+      transport: {
+        getAuthScope: () => "r02-sync-dev",
+        requestJson: async reqPath => {
+          if (reqPath === "/api/read/thread") return { thread: { id: missingSideHist404, title: "不应写入的标题" } };
+          if (reqPath === "/api/read/history") {
+            throw Object.assign(new Error(`unknown thread: ${missingSideHist404}`), { status: 404, code: 404 });
+          }
+          return { ok: true };
+        },
+      },
+    });
+    await assert.rejects(() => sideHist404Ctrl.reloadThread(missingSideHist404), /unknown thread/);
+    assert.equal(sideHist404Ctrl.getLifecycleState().availability, "missing");
+    assert.equal(
+      live.getState().byThreadId[missingSideHist404]?.thread ?? null,
+      null,
+      "/api/read/history 404 触发 THREAD_MISSING 后不得再以 thread 响应覆写已缺失会话",
+    );
+    sideHist404Ctrl.dispose();
+
+    const malformedId = "t-malformed-thread-empty";
+    const malformedCtrl = createConversationController({
+      paneId: "main-malformed",
+      paneKind: "main",
+      initialThreadId: malformedId,
+      threadLiveStore: live,
+      receiptStore: receipt,
+      sidebarStore: sb,
+      transport: {
+        getAuthScope: () => "r02-sync-dev",
+        requestJson: async reqPath => {
+          if (reqPath === "/api/read/thread") return { thread: { id: "wrong-id" } };
+          return { threadId: malformedId, data: [], nextCursor: null };
+        },
+      },
+    });
+    await assert.rejects(() => malformedCtrl.reloadThread(malformedId), /会话返回内容与当前会话不一致/);
+    assert.equal(
+      live.getState().byThreadId[malformedId]?.historyError,
+      "会话返回内容与当前会话不一致",
+      "空正文会话遇 /api/read/thread 身份异常时须保留 historyError 供重试",
+    );
+    assert.equal(live.getState().byThreadId[malformedId]?.transcriptChecking, false);
+    malformedCtrl.dispose();
 
     // 3b) /api/read/turnsAround 503 sessionStoreSyncing → 结构化同步中结果，重试后成功
     const jumpFail = await ctrl.jumpToTurn(threadId, { turnSeq: 2 });

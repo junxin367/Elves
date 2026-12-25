@@ -1767,3 +1767,174 @@ async fn harness_newly_started_related_sides_short_circuits_zero_rpc_until_side_
 
     controller.engines.codex().release().await;
 }
+
+#[tokio::test]
+async fn harness_newly_started_thread_and_history_fallback_on_empty_rollout_and_recover() {
+    let (directory, auth) = harness_fixture().await;
+    let controller = &auth.controller;
+    let side_policy_path = directory.path().join("side-policy.json");
+
+    // 1) 新建 Codex 主会话并模拟 rollout 空文件（EmptyRolloutMetadata）：
+    //    并发 thread / history / workspaceContext 必须单次探查即回退 200（不走 2.5s×N 串行重试失败），
+    //    且保留 active 运行态与 null historyFingerprint。
+    let created = call_ok(
+        &auth,
+        "create",
+        json!({"projectId": "project-a", "prompt": "wait rollout materialize", "model": "gpt-6.1-terra", "reasoningEffort": "xhigh"}),
+    )
+    .await;
+    let tid = created["threadId"].as_str().unwrap().to_owned();
+    std::fs::write(
+        &side_policy_path,
+        json!({"emptyRolloutThreads": [&tid]}).to_string(),
+    )
+    .unwrap();
+
+    let started = std::time::Instant::now();
+    let (detail, history, ctx) = tokio::join!(
+        read_thread_ok(&auth, &tid),
+        call_ok(&auth, "history", json!({"threadId": &tid})),
+        call_ok(&auth, "workspaceContext", json!({"threadId": &tid}))
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "未物化新建主会话并发读取不应陷入 2.5s×N 串行重试阻塞，实测 {:?}",
+        started.elapsed()
+    );
+    let thread = &detail["thread"];
+    assert_eq!(thread["id"], tid);
+    assert_eq!(thread["status"]["type"], "active");
+    assert_eq!(thread["priority"]["active"], true);
+    assert_eq!(thread["historyFingerprint"], Value::Null);
+    assert_eq!(thread["messageEditReady"], false);
+    assert_eq!(thread["editableMessage"], Value::Null);
+    assert_eq!(thread["model"], "gpt-6.1-terra");
+    assert_eq!(thread["reasoningEffort"], "xhigh");
+    assert_eq!(history["ok"], true);
+    assert_eq!(history["data"], json!([]));
+    assert_eq!(history["turnsComplete"], true);
+    assert_eq!(ctx["ok"], true);
+    assert_eq!(ctx["threadId"], tid);
+
+    // 2) 模拟 rollout 刚写出但 SQLite 分页索引仍报 list_turns is not supported yet：
+    //    首页 history 与 thread 仍安全回退，而带 cursor 翻页绝不伪造空页。
+    std::fs::write(
+        &side_policy_path,
+        json!({"listTurnsUnsupportedThreads": [&tid]}).to_string(),
+    )
+    .unwrap();
+    let detail_lag = read_thread_ok(&auth, &tid).await;
+    let history_lag = call_ok(&auth, "history", json!({"threadId": &tid})).await;
+    assert_eq!(detail_lag["thread"]["historyFingerprint"], Value::Null);
+    assert_eq!(history_lag["data"], json!([]));
+    let paged_err = controller
+        .call_authorized(
+            "history",
+            json!({"threadId": &tid, "cursor": "turns:1"}),
+            &auth,
+        )
+        .await
+        .expect_err("带游标翻页不得伪造空页回退");
+    assert_eq!(
+        paged_err
+            .downcast_ref::<ApiError>()
+            .map(ApiError::status_code),
+        Some(409)
+    );
+
+    // 3) rollout 与分页索引落盘后，立即自动切回权威数据，返回真实轮次与非空指纹。
+    std::fs::write(&side_policy_path, "{}").unwrap();
+    controller
+        .engines
+        .codex()
+        .seed_test_history(json!({
+            "threadId": &tid,
+            "turns": [{
+                "id": created["turnId"],
+                "status": "completed",
+                "startedAt": 1000,
+                "items": [
+                    {"id": "u1", "type": "userMessage", "content": [{"type": "text", "text": "wait rollout materialize"}]},
+                    {"id": "a1", "type": "agentMessage", "text": "done"}
+                ]
+            }]
+        }))
+        .await
+        .unwrap();
+    let detail_mat = read_thread_ok(&auth, &tid).await;
+    let history_mat = call_ok(&auth, "history", json!({"threadId": &tid})).await;
+    assert!(
+        detail_mat["thread"]["historyFingerprint"].is_object(),
+        "落盘后须恢复非空权威指纹: {detail_mat}"
+    );
+    assert_eq!(history_mat["data"].as_array().map(Vec::len), Some(1));
+    assert_eq!(history_mat["data"][0]["id"], created["turnId"]);
+
+    // 3b) 已观察到物化成功后，等 200ms ReadCache TTL 过期再模拟空 rollout，
+    //     即便仍在 30 秒窗口内也不得静默伪造空历史，必须如实报 503。
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    std::fs::write(
+        &side_policy_path,
+        json!({"emptyRolloutThreads": [&tid]}).to_string(),
+    )
+    .unwrap();
+    let corrupted_err = controller
+        .call_authorized("history", json!({"threadId": &tid}), &auth)
+        .await
+        .expect_err("已物化会话后续空 rollout 不得误回退为空历史");
+    assert_eq!(
+        corrupted_err
+            .downcast_ref::<ApiError>()
+            .map(ApiError::status_code),
+        Some(503)
+    );
+    std::fs::write(&side_policy_path, "{}").unwrap();
+
+    // 3c) 带活跃目标新建会话时，若 thread/read 与 thread/goal/get 同遇空 rollout，不得以假 null 覆盖内存已有活跃目标。
+    let goal_created = call_ok(
+        &auth,
+        "create",
+        json!({"projectId": "project-a", "prompt": "keep active goal", "goalMode": true}),
+    )
+    .await;
+    let goal_tid = goal_created["threadId"].as_str().unwrap().to_owned();
+    std::fs::write(
+        &side_policy_path,
+        json!({
+            "emptyRolloutThreads": [&goal_tid],
+            "emptyRolloutGoalThreads": [&goal_tid]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let goal_detail = read_thread_ok(&auth, &goal_tid).await;
+    assert_eq!(
+        goal_detail["thread"]["goal"]["status"], "active",
+        "未物化期 thread/goal/get 暂不可读时必须保留 projection 活跃目标，不得写回 null"
+    );
+    assert_eq!(
+        goal_detail["thread"]["goal"]["objective"],
+        "keep active goal"
+    );
+    std::fs::write(&side_policy_path, "{}").unwrap();
+
+    // 4) thread/fork 产出的分支会话自带历史，不得命中 thread/start 空历史回退，遇空 rollout 须仍返回 503。
+    let forked = call_ok(&auth, "forkThread", json!({"threadId": &tid})).await;
+    let forked_id = forked["threadId"].as_str().unwrap().to_owned();
+    std::fs::write(
+        &side_policy_path,
+        json!({"emptyRolloutThreads": [&forked_id]}).to_string(),
+    )
+    .unwrap();
+    let fork_hist_err = controller
+        .call_authorized("history", json!({"threadId": &forked_id}), &auth)
+        .await
+        .expect_err("fork 会话自带历史，空 rollout 不得伪造空历史");
+    assert_eq!(
+        fork_hist_err
+            .downcast_ref::<ApiError>()
+            .map(ApiError::status_code),
+        Some(503)
+    );
+    controller.engines.codex().release().await;
+}

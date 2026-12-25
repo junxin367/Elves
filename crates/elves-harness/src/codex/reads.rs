@@ -987,10 +987,7 @@ impl CodexHarness {
                     "instanceId": "codex:local"
                 }));
             }
-            let response = self
-                .runtime
-                .read("thread/read", json!({"threadId":id,"includeTurns":false}))
-                .await?;
+            let (response, _) = self.read_thread_identity_or_unmaterialized(id).await?;
             return Ok(json!({
                 "ok": true,
                 "hostId": "local",
@@ -1032,6 +1029,108 @@ impl CodexHarness {
             "roots":project["roots"],"name":project["name"]}))
     }
 
+    /// 核对 `id` 是否仍在给定连接代次 `generation` 下由本服务加载且未被删除。
+    async fn is_loaded_alive_in_generation(&self, id: &str, generation: &str) -> bool {
+        let loaded_in_generation = self
+            .loaded
+            .lock()
+            .await
+            .get(id)
+            .is_some_and(|loaded_gen| loaded_gen == generation);
+        if !loaded_in_generation {
+            return false;
+        }
+        let projection = self.projection.read().await;
+        projection.generation == generation && !projection.is_deleted(id)
+    }
+
+    /// 仅当 `id` 属于当前存活连接在未物化保护窗内通过 `thread/start` 新建、尚未观察到 `thread/read` 成功、
+    /// 仍在当前代次已加载且未被删除的非临时主会话时，返回 `(generation, thread/start 原始响应)` 供空 rollout 回退。
+    /// `thread/fork`、侧边、子智能体及既有会话均不命中此条件，仍严格走原生读取与报错契约。
+    async fn unmaterialized_newly_started_thread(&self, id: &str) -> Option<(String, Value)> {
+        let (generation, initial_response) = self.runtime.newly_started_thread_snapshot(id).await?;
+        let thread = &initial_response["thread"];
+        if thread["id"].as_str() != Some(id)
+            || thread["ephemeral"] == true
+            || attached_parent_id(thread).is_some()
+            || crate::codex_service::subagent_parent_id(thread).is_some()
+        {
+            return None;
+        }
+        if !self.is_loaded_alive_in_generation(id, &generation).await {
+            return None;
+        }
+        Some((generation, initial_response))
+    }
+
+    /// 仅当 `id` 属于当前存活连接在未物化保护窗内通过 `thread/start` 新建、尚未观察到 `thread/turns/list`
+    /// 成功的非临时主会话时返回 `true`，供首轮分页索引延迟落盘时安全回退（已物化后的后续异常绝不误回退）。
+    async fn can_fallback_unmaterialized_turns(&self, id: &str) -> bool {
+        let Some(generation) = self
+            .runtime
+            .newly_started_unmaterialized_turns_generation(id)
+            .await
+        else {
+            return false;
+        };
+        self.is_loaded_alive_in_generation(id, &generation).await
+    }
+
+    async fn read_thread_identity_or_unmaterialized(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<(Value, Option<String>)> {
+        if let Some((generation, initial_response)) =
+            self.unmaterialized_newly_started_thread(id).await
+        {
+            match self
+                .runtime
+                .probe_read_in_generation(
+                    &generation,
+                    "thread/read",
+                    json!({"threadId":id,"includeTurns":false}),
+                )
+                .await
+            {
+                Ok(Some(response)) => return Ok((response, None)),
+                Ok(None) => {}
+                Err(failure) if super::runtime::is_empty_rollout_metadata_failure(&failure) => {
+                    return Ok((initial_response, Some(generation)));
+                }
+                Err(failure) => return Err(failure),
+            }
+        }
+        let response = self
+            .runtime
+            .read("thread/read", json!({"threadId":id,"includeTurns":false}))
+            .await?;
+        Ok((response, None))
+    }
+
+    async fn finish_turns_history(
+        &self,
+        id: &str,
+        turns: Vec<Value>,
+        next_cursor: Option<&str>,
+        backwards_cursor: Value,
+        pagination: serde_json::Map<String, Value>,
+        latest_page: bool,
+        subagent: bool,
+    ) -> Value {
+        let history = json!({"ok":true,"scope":"turns","threadId":id,"data":turns,
+            "nextCursor":next_cursor,"backwardsCursor":backwards_cursor,
+            "turnOrder":"desc","itemOrder":"asc","turnsPageComplete":true,
+            "turnsComplete":next_cursor.is_none(),"itemsPaginationByTurnId":pagination,"transcriptEvents":[]});
+        let history = self
+            .projection
+            .read()
+            .await
+            .history(id, history, latest_page);
+        let history = self.compaction_history_details(id, history, true).await;
+        self.apply_goal_history_events(id, history, latest_page, true, subagent)
+            .await
+    }
+
     pub(super) async fn thread(&self, payload: &Value) -> anyhow::Result<Value> {
         let id = required(payload, "threadId")?;
         if self.known_side(id).await {
@@ -1041,14 +1140,11 @@ impl CodexHarness {
             let proj = self.projection.read().await;
             (proj.activity_version(id), proj.goal_version(id))
         };
-        let response = match self
-            .runtime
-            .read("thread/read", json!({"threadId":id,"includeTurns":false}))
-            .await
-        {
-            Ok(response) => response,
-            Err(failure) => return Err(self.subagent_read_error(id, failure).await),
-        };
+        let (response, unmaterialized_generation) =
+            match self.read_thread_identity_or_unmaterialized(id).await {
+                Ok(result) => result,
+                Err(failure) => return Err(self.subagent_read_error(id, failure).await),
+            };
         if crate::codex_service::subagent_parent_id(&response["thread"]).is_some() {
             return self.subagent_detail(id, &response["thread"]).await;
         }
@@ -1061,26 +1157,85 @@ impl CodexHarness {
             }
         }
         // 只读独立引擎的目标与历史，读取不恢复会话或连接桌面。
-        let (goal, latest) = tokio::try_join!(
-            self.runtime.read("thread/goal/get", json!({"threadId":id})),
-            self.latest_turn(id)
-        )?;
+        // 新建主会话 rollout 尚未落盘（EmptyRolloutMetadata）时跳过会失败的 latest_turn 读盘；
+        // 若 `thread/goal/get` 同样报空 rollout，保持 goal=None 不以假 null 覆盖内存已有活跃目标；
+        // 若 rollout 刚写出但 SQLite 分页索引仍短暂未就绪，也在未物化保护窗内降级为未物化空尾轮并置空 historyFingerprint。
+        let (goal, latest, unmaterialized) = if let Some(ref generation) = unmaterialized_generation
+        {
+            let goal = match self
+                .runtime
+                .probe_read_in_generation(generation, "thread/goal/get", json!({"threadId":id}))
+                .await
+            {
+                Ok(Some(goal)) => Some(goal),
+                Ok(None) => None,
+                Err(failure) if super::runtime::is_empty_rollout_metadata_failure(&failure) => None,
+                Err(failure) => return Err(failure),
+            };
+            (goal, None, true)
+        } else {
+            let (goal_res, latest_res) = tokio::join!(
+                self.runtime.read("thread/goal/get", json!({"threadId":id})),
+                self.latest_turn(id)
+            );
+            let goal = Some(goal_res?);
+            match latest_res {
+                Ok(latest) => (goal, latest, false),
+                Err(failure)
+                    if (super::runtime::is_empty_rollout_metadata_failure(&failure)
+                        || super::runtime::is_list_turns_unsupported_failure(&failure))
+                        && self.can_fallback_unmaterialized_turns(id).await =>
+                {
+                    (goal, None, true)
+                }
+                Err(failure) => return Err(failure),
+            }
+        };
         let resolved_goal = {
             let mut projection = self.projection.write().await;
-            // 用户要求重装后恢复真实执行状态；旧 thread/started 快照不能覆盖本次原生 idle，
-            // 压缩开始发生在旧连接时，从同一原生轮次补回条目，保留读取期间新事件的优先级。
-            projection.reconcile_native_activity(
-                id,
-                &activity_version,
-                &response["thread"],
-                latest.as_ref(),
-            );
-            // 在同一把写锁内原子完成代次+修订号核对与回写，消除锁外二次加读锁 TOCTOU 竞态。
-            let resolved_goal = projection.reconcile_native_goal(id, &goal_version, &goal["goal"]);
+            // 未物化回退使用的是 `turn/start` 之前的 `thread/start` 初始快照（status=idle、latest=None），
+            // 不能拿它调用 reconcile_native_activity 覆写已进入执行态的首轮。
+            if !unmaterialized {
+                // 用户要求重装后恢复真实执行状态；旧 thread/started 快照不能覆盖本次原生 idle，
+                // 压缩开始发生在旧连接时，从同一原生轮次补回条目，保留读取期间新事件的优先级。
+                projection.reconcile_native_activity(
+                    id,
+                    &activity_version,
+                    &response["thread"],
+                    latest.as_ref(),
+                );
+            }
+            // 在同一把写锁内原子完成代次+修订号核对与回写，消除锁外二次加读锁 TOCTOU 竞态；
+            // 未物化期 `thread/goal/get` 暂不可读时只读保留 projection 现有目标，绝不以假 null 覆盖活跃目标。
+            let resolved_goal = if let Some(goal) = goal.as_ref() {
+                projection.reconcile_native_goal(id, &goal_version, &goal["goal"])
+            } else {
+                projection
+                    .threads
+                    .get(id)
+                    .and_then(|snapshot| snapshot.get("goal"))
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            };
             if let Some(latest_id) = latest.as_ref().and_then(|t| t["id"].as_str()) {
                 projection.remember_latest_turn_id(id, latest_id);
             }
             thread = projection.thread(id, thread);
+            if unmaterialized
+                && projection.active.contains_key(id)
+                && matches!(
+                    thread["status"]
+                        .as_str()
+                        .or_else(|| thread["status"]["type"].as_str()),
+                    None | Some("idle" | "notLoaded" | "unknown")
+                )
+            {
+                let active_status = json!({"type": "active"});
+                thread["status"] = active_status.clone();
+                if let Some(priority) = thread["priority"].as_object_mut() {
+                    priority.insert("status".to_owned(), active_status);
+                }
+            }
             resolved_goal
         };
         thread["goal"] = resolved_goal;
@@ -1109,9 +1264,10 @@ impl CodexHarness {
         };
         thread["editableMessage"] = Value::Null;
         // 对齐 history() 的 normalize_history_turn 归一化后构造轻量指纹；
-        // 当存在尚未落盘的投影轮次（活跃计划/未落盘压缩记录）时置 null，由前端静默补拉历史确保一致；
+        // 当存在尚未落盘的投影轮次（活跃计划/未落盘压缩记录）或新建未物化回退时置 null，
+        // 确保后续切回或本轮完成后前端 skipInitialHistoryIfFresh 必重新拉取已落盘权威历史；
         // 复用 executing_history_turn（包含 pending）判断 truncatable，避免非执行中超 40 条分页轮次误判失配。
-        thread["historyFingerprint"] = if has_unpersisted {
+        thread["historyFingerprint"] = if unmaterialized || has_unpersisted {
             Value::Null
         } else {
             let truncatable = normalized_latest.as_ref().is_some_and(|turn| {
@@ -1228,16 +1384,13 @@ impl CodexHarness {
         if self.known_side(id).await {
             return self.side_history(payload).await;
         }
-        let identity = match self
-            .runtime
-            .read("thread/read", json!({"threadId":id,"includeTurns":false}))
-            .await
-        {
-            Ok(identity) => identity,
-            Err(failure) => {
-                return Err(self.subagent_read_error(id, failure).await);
-            }
-        };
+        let (identity, unmaterialized_generation) =
+            match self.read_thread_identity_or_unmaterialized(id).await {
+                Ok(result) => result,
+                Err(failure) => {
+                    return Err(self.subagent_read_error(id, failure).await);
+                }
+            };
         anyhow::ensure!(identity["thread"]["id"] == id, "会话历史身份不匹配");
         let subagent = crate::codex_service::subagent_parent_id(&identity["thread"]).is_some();
         let side = attached_parent_id(&identity["thread"]).is_some();
@@ -1271,14 +1424,51 @@ impl CodexHarness {
                 .apply_goal_history_events(id, history, false, item_cursor.is_none(), subagent)
                 .await);
         }
-        let page = self
+        if unmaterialized_generation.is_some() && cursor.is_none() && !subagent && !side {
+            return Ok(self
+                .finish_turns_history(
+                    id,
+                    Vec::new(),
+                    None,
+                    Value::Null,
+                    serde_json::Map::new(),
+                    true,
+                    false,
+                )
+                .await);
+        }
+        let page = match self
             .runtime
             .read(
                 "thread/turns/list",
                 json!({"threadId":id,"cursor":cursor,
             "limit":3,"itemsView":"notLoaded","sortDirection":"desc"}),
             )
-            .await?;
+            .await
+        {
+            Ok(page) => page,
+            Err(failure)
+                if cursor.is_none()
+                    && !subagent
+                    && !side
+                    && (super::runtime::is_empty_rollout_metadata_failure(&failure)
+                        || super::runtime::is_list_turns_unsupported_failure(&failure))
+                    && self.can_fallback_unmaterialized_turns(id).await =>
+            {
+                return Ok(self
+                    .finish_turns_history(
+                        id,
+                        Vec::new(),
+                        None,
+                        Value::Null,
+                        serde_json::Map::new(),
+                        true,
+                        false,
+                    )
+                    .await);
+            }
+            Err(failure) => return Err(failure),
+        };
         let mut turns = page["data"]
             .as_array()
             .ok_or_else(|| error(503, "会话历史分页返回无效"))?
@@ -1291,18 +1481,16 @@ impl CodexHarness {
         let pagination = self
             .hydrate_history_turns(id, &mut turns, !subagent && !side)
             .await?;
-        let history = json!({"ok":true,"scope":"turns","threadId":id,"data":turns,
-            "nextCursor":next_cursor,"backwardsCursor":page["backwardsCursor"],
-            "turnOrder":"desc","itemOrder":"asc","turnsPageComplete":true,
-            "turnsComplete":next_cursor.is_none(),"itemsPaginationByTurnId":pagination,"transcriptEvents":[]});
-        let history = self
-            .projection
-            .read()
-            .await
-            .history(id, history, cursor.is_none());
-        let history = self.compaction_history_details(id, history, true).await;
         Ok(self
-            .apply_goal_history_events(id, history, cursor.is_none(), true, subagent)
+            .finish_turns_history(
+                id,
+                turns,
+                next_cursor,
+                page["backwardsCursor"].clone(),
+                pagination,
+                cursor.is_none(),
+                subagent,
+            )
             .await)
     }
 

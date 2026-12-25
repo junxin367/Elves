@@ -3071,6 +3071,12 @@ class ConversationControllerRuntime {
             ? Math.max(before.totalTurns, liveBaselineIds.length)
             : liveBaselineIds.length;
         const requestsReadGeneration = this.deps.receiptStore.getState().getThreadRequestGeneration(threadId);
+        type SettledRead<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: unknown };
+        const settleRead = <T>(promise: Promise<T>): Promise<SettledRead<T>> =>
+          promise.then(
+            value => ({ ok: true as const, value }),
+            error => ({ ok: false as const, error }),
+          );
         let historySyncingError: unknown = null;
         const fetchHistorySafe = () =>
           this.deps.callJson<HistoryReadResponse>("/api/read/history", this.latestHistoryBody(threadId), { signal }).catch(err => {
@@ -3082,25 +3088,91 @@ class ConversationControllerRuntime {
           });
         // 按 6072e9be6 恢复（LP-0085）：旧位置 assets/harness/features/conversation/session-reader.js:1965-1975
         // 缺失重查期间先等待 /api/read/thread 确认会话有效再启动历史读取，防止并行 /api/read/history 抢先 200 写回 turns 或在 500 时破坏缺失占位。
+        // 并行读取时解耦 /api/read/thread 与 /api/read/history 的失败处理（对齐基线 session-reader.js:1965-2045）：
+        // 避免 /api/read/thread 单边失败连坐清空已成功历史或误写 liveStore.historyError，也避免 /api/read/history 失败丢弃已返回的会话元数据。
         const serialThreadFirst = opts.allowMissingCheck === true || this.lifecycleState.availability === "missing";
-        const histReq = fetchHistory && !useLiveFreshSkip && !serialThreadFirst ? fetchHistorySafe() : Promise.resolve(null);
-        const [threadResp, initialHistoryResp] = await Promise.all([
-          this.deps.callJson<{ readonly thread?: ThreadReadPayload }>("/api/read/thread", { threadId }, { signal }),
-          histReq,
-        ]);
+        const runParallelHistory = fetchHistory && !useLiveFreshSkip && !serialThreadFirst;
+        const threadReq = settleRead(this.deps.callJson<{ readonly thread?: ThreadReadPayload }>("/api/read/thread", { threadId }, { signal }));
+        const histReq: Promise<SettledRead<HistoryReadResponse | null>> = runParallelHistory
+          ? settleRead(fetchHistorySafe())
+          : Promise.resolve({ ok: true as const, value: null });
+        const threadOutcome = await threadReq;
         if (isStale() || this.sidebarStore.getState().isThreadDeleted(threadId) || (opts.recoveryCurrent && !opts.recoveryCurrent())) {
           return { ok: false, stale: true };
         }
-        let historyResp = initialHistoryResp;
-        const latest = threadResp?.thread;
+        if (!threadOutcome.ok) {
+          const handled = await this.handleThreadReadError(threadOutcome.error, threadId);
+          if (handled) return handled;
+          if (isStale() || this.sidebarStore.getState().isThreadDeleted(threadId) || (opts.recoveryCurrent && !opts.recoveryCurrent())) {
+            return { ok: false, stale: true };
+          }
+          const threadMarkedMissing =
+            this.lifecycleState.availability === "missing" || (this.paneIdentity.paneKind === "main" && isMissingThreadError(threadOutcome.error, threadId));
+          if (threadMarkedMissing) {
+            // 会话已被标记缺失或触发主面板清理：严禁继续等待并提交并行 /api/read/history 覆盖缺失占位。
+            this.deps.liveStore.getState().setTranscriptChecking(threadId, false);
+            throw threadOutcome.error;
+          }
+          if (runParallelHistory) {
+            const histOutcome = await histReq;
+            if (isStale() || this.sidebarStore.getState().isThreadDeleted(threadId) || (opts.recoveryCurrent && !opts.recoveryCurrent())) {
+              return { ok: false, stale: true };
+            }
+            if (historySyncingError) {
+              this.recordHistoryReadFailure(threadId, historySyncingError);
+            } else if (!histOutcome.ok) {
+              const histHandled = await this.handleThreadReadError(histOutcome.error, threadId);
+              if (histHandled) return histHandled;
+              if (isStale() || this.sidebarStore.getState().isThreadDeleted(threadId) || (opts.recoveryCurrent && !opts.recoveryCurrent())) {
+                return { ok: false, stale: true };
+              }
+              if (
+                this.lifecycleState.availability === "missing" ||
+                (this.paneIdentity.paneKind === "main" && isMissingThreadError(histOutcome.error, threadId))
+              ) {
+                this.deps.liveStore.getState().setTranscriptChecking(threadId, false);
+              } else {
+                this.recordHistoryReadFailure(threadId, histOutcome.error);
+              }
+            } else if (!opts.recoveryCurrent && histOutcome.value && Array.isArray(histOutcome.value.data)) {
+              this.commitLiveTailHistory(threadId, histOutcome.value, false, {
+                sliceAtStart: historyReadSliceAtStart,
+                wasDetached: historyReadSliceAtStart?.windowMode === "detached",
+                detachedEpoch: historyReadSliceAtStart?.detachedTouchEpoch ?? historyReadSliceAtStart?.touchEpoch ?? null,
+                detachedRev: historyReadSliceAtStart?.detachedTouchRevision ?? historyReadSliceAtStart?.touchRevision ?? 0,
+                editCutRevAtStart,
+              });
+            } else {
+              const curSlice = this.deps.liveStore.getState().byThreadId[threadId];
+              if (!opts.recoveryCurrent && (curSlice?.turns?.length ?? 0) === 0) {
+                this.recordHistoryReadFailure(threadId, threadOutcome.error);
+              } else {
+                this.deps.liveStore.getState().setTranscriptChecking(threadId, false);
+              }
+            }
+          } else {
+            const curSlice = this.deps.liveStore.getState().byThreadId[threadId];
+            if (fetchHistory && (curSlice?.turns?.length ?? 0) === 0) {
+              this.recordHistoryReadFailure(threadId, threadOutcome.error);
+            } else {
+              this.deps.liveStore.getState().setTranscriptChecking(threadId, false);
+            }
+          }
+          throw threadOutcome.error;
+        }
+        const latest = threadOutcome.value?.thread;
         if (!latest || latest.id !== threadId) throw new Error("会话返回内容与当前会话不一致");
         if (this.lifecycleState.availability === "missing") {
           this.dispatchLifecycle({ type: "THREAD_LOADED", thread: latest }, { threadId });
         }
+        let historyOutcome: SettledRead<HistoryReadResponse | null> = runParallelHistory ? await histReq : { ok: true, value: null };
+        if (isStale() || this.sidebarStore.getState().isThreadDeleted(threadId) || (opts.recoveryCurrent && !opts.recoveryCurrent())) {
+          return { ok: false, stale: true };
+        }
         if (serialThreadFirst && fetchHistory && !useLiveFreshSkip) {
           historyReadSliceAtStart = this.deps.liveStore.getState().byThreadId[threadId];
           editCutRevAtStart = getEditCutRevision();
-          historyResp = await fetchHistorySafe();
+          historyOutcome = await settleRead(fetchHistorySafe());
           if (isStale() || this.sidebarStore.getState().isThreadDeleted(threadId) || (opts.recoveryCurrent && !opts.recoveryCurrent())) {
             return { ok: false, stale: true };
           }
@@ -3127,14 +3199,31 @@ class ConversationControllerRuntime {
             this.activeReads.get("history-older")?.abort(new DOMException("指纹失配补拉中止旧页请求", "AbortError"));
             historyReadSliceAtStart = this.deps.liveStore.getState().byThreadId[threadId];
             editCutRevAtStart = getEditCutRevision();
-            historyResp = await fetchHistorySafe();
+            historyOutcome = await settleRead(fetchHistorySafe());
             if (isStale() || (opts.recoveryCurrent && !opts.recoveryCurrent())) return { ok: false, stale: true };
           }
         }
+        const historyResp = historyOutcome.ok ? historyOutcome.value : null;
 
         // 补偿读取只提交完整且未被新事件超越的快照；历史失败、已切换窗口或新一轮输出均保留现场。
         // 按 6072e9be6 恢复（LP-0561）：遇到 503 sessionStoreSyncing 时不得在此早退吞掉同步错误，交由下方写入 historyError 与 historyErrorCode 供顶部重试条展示。
         if (opts.recoveryCurrent) {
+          if (!historyOutcome.ok) {
+            const histHandled = await this.handleThreadReadError(historyOutcome.error, threadId);
+            if (histHandled) return histHandled;
+            if (isStale() || this.sidebarStore.getState().isThreadDeleted(threadId) || !opts.recoveryCurrent()) {
+              return { ok: false, stale: true };
+            }
+            if (
+              this.lifecycleState.availability === "missing" ||
+              (this.paneIdentity.paneKind === "main" && isMissingThreadError(historyOutcome.error, threadId))
+            ) {
+              this.deps.liveStore.getState().setTranscriptChecking(threadId, false);
+            } else {
+              this.recordHistoryReadFailure(threadId, historyOutcome.error);
+            }
+            throw historyOutcome.error;
+          }
           if (
             fetchHistory &&
             !skippedHistory &&
@@ -3144,6 +3233,21 @@ class ConversationControllerRuntime {
             return { ok: false, stale: true };
           }
           if (before?.revisions !== this.deps.liveStore.getState().byThreadId[threadId]?.revisions) return { ok: false, superseded: true };
+        }
+        if (!historyOutcome.ok) {
+          const histHandled = await this.handleThreadReadError(historyOutcome.error, threadId);
+          if (histHandled) return histHandled;
+          if (isStale() || this.sidebarStore.getState().isThreadDeleted(threadId)) {
+            return { ok: false, stale: true };
+          }
+          // /api/read/history 404 已触发缺失收敛或主面板清理：严禁继续用 thread 元数据覆写已缺失/已清理会话。
+          if (
+            this.lifecycleState.availability === "missing" ||
+            (this.paneIdentity.paneKind === "main" && isMissingThreadError(historyOutcome.error, threadId))
+          ) {
+            this.deps.liveStore.getState().setTranscriptChecking(threadId, false);
+            throw historyOutcome.error;
+          }
         }
         // 压缩完成或新的用量通知可能先于旧快照返回；仅保留期间变化的用量，其余元数据正常合并。
         const currentSliceNow = this.deps.liveStore.getState().byThreadId[threadId];
@@ -3208,6 +3312,10 @@ class ConversationControllerRuntime {
           // 按 6072e9be6 恢复（LP-0013）：主面板拉取会话元数据后同步关联会话布局与地址栏状态。
           applyRelatedThreadMetadata(latest);
         }
+        if (!historyOutcome.ok) {
+          this.recordHistoryReadFailure(threadId, historyOutcome.error);
+          throw historyOutcome.error;
+        }
         if (historySyncingError) {
           // 按 6072e9be6 恢复（LP-0091）：/api/read/history 返回 503 sessionStoreSyncing 时保留服务端中文消息与 errorCode 供重试恢复。
           const syncMessage = sessionStoreSyncingMessage(historySyncingError);
@@ -3216,6 +3324,7 @@ class ConversationControllerRuntime {
             turns: [],
             historyError: syncMessage,
             historyErrorCode: SESSION_STORE_SYNCING_ERROR_CODE,
+            transcriptChecking: false,
             updatedAt: this.deps.now(),
           });
           return {
@@ -3272,24 +3381,34 @@ class ConversationControllerRuntime {
         return { ok: true, ...(skippedHistory ? { skippedHistory: true } : {}) };
       } catch (error) {
         if (isStale() || this.sidebarStore.getState().isThreadDeleted(threadId)) return { ok: false, stale: true };
-        const handled = await this.handleThreadReadError(error, threadId);
-        if (handled) return handled;
-        // 按 6072e9be6 恢复（LP-0566）：普通 500/网络失败同样写入 liveStore.historyError 并清除 transcriptChecking，
-        // 避免冷启动 swallow() 等调用方吞错后退回「此会话暂无消息。」且缺失重试入口。
-        const errMessage = error instanceof Error && error.message ? error.message : "加载会话失败";
-        const errCode = isSessionStoreSyncingError(error) ? SESSION_STORE_SYNCING_ERROR_CODE : "";
-        this.deps.liveStore.getState().ingestTurnsPatch(threadId, {
-          mode: "upsert",
-          turns: [],
-          historyError: errMessage,
-          historyErrorCode: errCode,
-          transcriptChecking: false,
-          updatedAt: this.deps.now(),
-        });
+        if (error instanceof Error && error.message === "会话返回内容与当前会话不一致") {
+          const curSlice = this.deps.liveStore.getState().byThreadId[threadId];
+          if (fetchHistory && (curSlice?.turns?.length ?? 0) === 0) {
+            this.recordHistoryReadFailure(threadId, error);
+          } else {
+            this.deps.liveStore.getState().setTranscriptChecking(threadId, false);
+          }
+        }
         throw error;
       }
     });
   };
+
+  private recordHistoryReadFailure(threadId: string, error: unknown): void {
+    // 按 6072e9be6 恢复（LP-0566）：普通 500/网络失败同样写入 liveStore.historyError 并清除 transcriptChecking，
+    // 避免冷启动 swallow() 等调用方吞错后退回「此会话暂无消息。」且缺失重试入口。
+    const syncing = isSessionStoreSyncingError(error);
+    const errMessage = syncing ? sessionStoreSyncingMessage(error) : error instanceof Error && error.message ? error.message : "加载会话失败";
+    const errCode = syncing ? SESSION_STORE_SYNCING_ERROR_CODE : "";
+    this.deps.liveStore.getState().ingestTurnsPatch(threadId, {
+      mode: "upsert",
+      turns: [],
+      historyError: errMessage,
+      historyErrorCode: errCode,
+      transcriptChecking: false,
+      updatedAt: this.deps.now(),
+    });
+  }
 
   // 按 6072e9be6 恢复（LP-0088）：旧位置 scripts/conversation-pane-parity-lifecycle.test.mjs:484-580 & session-reader.js:1884-2026
   // 统一处理 /api/read/thread 与 /api/read/history 失败：
