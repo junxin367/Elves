@@ -2883,6 +2883,30 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
       const attrDisconnect = trigger?.getAttribute("data-has-background-tasks") ?? "";
       const syncedDisconnect = fx.getLogs().bgSynced.at(-1)?.length ?? -1;
 
+      // 断线且处于覆盖态（covered=true, connected=false）时连续父重渲染：不得因内联 [] 反复触发 onBackgroundTasksSync
+      renderMenu({
+        connected: false,
+        covered: true,
+        coveredBackgroundTasks: itemsA2,
+        snapshot: { ...baseSnap, backgroundTasks: itemsA2, loadedAtMs: 4100 },
+      });
+      await new Promise(r => setTimeout(r, 30));
+      const syncCountAfterCoveredDisconnect = fx.getLogs().bgSynced.length;
+      renderMenu({
+        connected: false,
+        covered: true,
+        coveredBackgroundTasks: itemsA2,
+        snapshot: { ...baseSnap, backgroundTasks: itemsA2, loadedAtMs: 4200 },
+      });
+      renderMenu({
+        connected: false,
+        covered: true,
+        coveredBackgroundTasks: itemsA2,
+        snapshot: { ...baseSnap, backgroundTasks: itemsA2, loadedAtMs: 4300 },
+      });
+      await new Promise(r => setTimeout(r, 40));
+      const syncCountAfterRepeatedCoveredDisconnect = fx.getLogs().bgSynced.length;
+
       // 重连恢复（connected=true）但仍传断线前的同一份 itemsA2：退役旧快照不得复活
       renderMenu({ connected: true, snapshot: { ...baseSnap, backgroundTasks: itemsA2, loadedAtMs: 4500 } });
       await new Promise(r => setTimeout(r, 40));
@@ -2917,6 +2941,8 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
         litDisconnect,
         attrDisconnect,
         syncedDisconnect,
+        syncCountAfterCoveredDisconnect,
+        syncCountAfterRepeatedCoveredDisconnect,
         litReconnectStale,
         syncedReconnectStale,
         litReconnectFresh,
@@ -2936,6 +2962,11 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
     assert.equal(res.litDisconnect, false, "断线时必须立即清除 trigger.has-background-tasks");
     assert.equal(res.attrDisconnect, "false", "断线时 data-has-background-tasks 必须为 false");
     assert.equal(res.syncedDisconnect, 0, "断线时 onBackgroundTasksSync 必须同步为空列表");
+    assert.equal(
+      res.syncCountAfterRepeatedCoveredDisconnect,
+      res.syncCountAfterCoveredDisconnect,
+      "断线覆盖态连续父重渲染不得因每次生成新 [] 重复触发 onBackgroundTasksSync",
+    );
     assert.equal(res.litReconnectStale, false, "重连恢复不能让断线前已退役的同一份任务快照复活");
     assert.equal(res.syncedReconnectStale, 0, "重连旧快照不得同步点亮输入框光晕");
     assert.equal(res.litReconnectFresh, true, "重新读取到新任务快照后再恢复运行提示");

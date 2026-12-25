@@ -2347,3 +2347,236 @@ test("Dialog 退场期展示快照（useRetainedDialogDisplay）：关闭后冻�
   assert.deepEqual(renderFrame(undefined, uncontrolled), uncontrolled);
   commitFrame();
 });
+
+function createStatefulHookHarness(React) {
+  const internals = React.__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
+  assert.ok(internals && "H" in internals, "当前 React 19 环境须提供 Hook dispatcher");
+  const slots = [];
+  const pendingEffects = [];
+  let stateSetterCalls = 0;
+
+  const depsChanged = (prev, next) => {
+    if (!prev || !next || prev.length !== next.length) return true;
+    for (let i = 0; i < prev.length; i += 1) {
+      if (!Object.is(prev[i], next[i])) return true;
+    }
+    return false;
+  };
+
+  return {
+    getSetStateCount() {
+      return stateSetterCalls;
+    },
+    resetSetStateCount() {
+      stateSetterCalls = 0;
+    },
+    render(fn) {
+      let cursor = 0;
+      const prevDispatcher = internals.H;
+      const nextSlot = init => {
+        const idx = cursor++;
+        if (idx >= slots.length) slots.push(init());
+        return slots[idx];
+      };
+      internals.H = {
+        useState(initial) {
+          const cell = nextSlot(() => ({
+            kind: "state",
+            value: typeof initial === "function" ? initial() : initial,
+            setter: null,
+          }));
+          if (!cell.setter) {
+            cell.setter = action => {
+              stateSetterCalls += 1;
+              cell.value = typeof action === "function" ? action(cell.value) : action;
+            };
+          }
+          return [cell.value, cell.setter];
+        },
+        useRef(initial) {
+          return nextSlot(() => ({ current: initial }));
+        },
+        useMemo(factory, deps) {
+          const cell = nextSlot(() => ({ deps: undefined, value: undefined, initialized: false }));
+          if (!cell.initialized || depsChanged(cell.deps, deps)) {
+            cell.value = factory();
+            cell.deps = deps;
+            cell.initialized = true;
+          }
+          return cell.value;
+        },
+        useCallback(cb, deps) {
+          const cell = nextSlot(() => ({ deps: undefined, value: cb, initialized: false }));
+          if (!cell.initialized || depsChanged(cell.deps, deps)) {
+            cell.value = cb;
+            cell.deps = deps;
+            cell.initialized = true;
+          }
+          return cell.value;
+        },
+        useContext(ctx) {
+          return ctx?._currentValue;
+        },
+        useId() {
+          const cell = nextSlot(() => ({ id: `:test-id-${slots.length}:` }));
+          return cell.id;
+        },
+        useEffect(effect, deps) {
+          const cell = nextSlot(() => ({ deps: undefined, cleanup: null, initialized: false }));
+          if (!cell.initialized || !deps || depsChanged(cell.deps, deps)) {
+            cell.deps = deps;
+            cell.initialized = true;
+            pendingEffects.push({ cell, effect });
+          }
+        },
+        useLayoutEffect(effect, deps) {
+          const cell = nextSlot(() => ({ deps: undefined, cleanup: null, initialized: false }));
+          if (!cell.initialized || !deps || depsChanged(cell.deps, deps)) {
+            cell.deps = deps;
+            cell.initialized = true;
+            pendingEffects.push({ cell, effect });
+          }
+        },
+      };
+      try {
+        return fn();
+      } finally {
+        internals.H = prevDispatcher;
+      }
+    },
+    flushEffects() {
+      const batch = pendingEffects.splice(0, pendingEffects.length);
+      for (const item of batch) {
+        if (typeof item.cell.cleanup === "function") {
+          item.cell.cleanup();
+          item.cell.cleanup = null;
+        }
+        const cleanup = item.effect();
+        item.cell.cleanup = typeof cleanup === "function" ? cleanup : null;
+      }
+    },
+    cleanup() {
+      for (const slot of slots) {
+        if (slot && typeof slot.cleanup === "function") {
+          slot.cleanup();
+          slot.cleanup = null;
+        }
+      }
+    },
+  };
+}
+
+test("ContextMenu 关闭态防 React #185 回归：重复传入新 items 不触发多余 setState，异步子菜单打开后关闭仍正常中止与重置", async () => {
+  const { React, loadUi } = await uiPrimitivesLoader.load();
+  const { ContextMenu } = await loadUi("packages/elves-ui/src/components/ContextMenu.tsx");
+
+  const harness = createStatefulHookHarness(React);
+  const makeStaticItems = idx => [{ id: "copyImage", label: `复制图片-${idx}`, onSelect() {} }];
+
+  // 1) 初始关闭态挂载并冲刷副作用：零 setState 调度
+  harness.render(() => ContextMenu({ open: false, items: makeStaticItems(0) }));
+  harness.flushEffects();
+  assert.equal(harness.getSetStateCount(), 0, "关闭态初次挂载不得执行多余 setAsyncSubmenus / setSubmenuClosing 调度");
+
+  // 2) 关闭态连续 80 次收到新数组 items（模拟流式输出高频父重渲染）：仍保持零 setState
+  for (let i = 1; i <= 80; i += 1) {
+    harness.render(() => ContextMenu({ open: false, items: makeStaticItems(i) }));
+    harness.flushEffects();
+  }
+  assert.equal(harness.getSetStateCount(), 0, "关闭态频繁传入新数组 items 不得调度 DefaultLane 状态更新");
+
+  // 3) 打开带异步子菜单的菜单并预加载，再关闭时必须中止 AbortSignal 并重置异步状态；之后继续关闭态重渲染再次归零
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  globalThis.window = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    visualViewport: null,
+    addEventListener() {},
+    removeEventListener() {},
+    setTimeout: globalThis.setTimeout.bind(globalThis),
+    clearTimeout: globalThis.clearTimeout.bind(globalThis),
+    matchMedia: () => ({ matches: false }),
+  };
+  globalThis.document = {
+    activeElement: null,
+    body: { nodeType: 1 },
+    documentElement: null,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  try {
+    let capturedSignal = null;
+    let loadCalls = 0;
+    const asyncItems = [
+      {
+        id: "openWith",
+        label: "打开方式",
+        preloadSubmenu: true,
+        loadSubmenu: ({ signal }) => {
+          loadCalls += 1;
+          capturedSignal = signal;
+          return new Promise(() => {});
+        },
+      },
+    ];
+    harness.render(() => ContextMenu({ open: true, items: asyncItems, anchorPoint: { x: 20, y: 20 } }));
+    harness.flushEffects();
+    assert.equal(loadCalls, 1, "打开菜单应触发异步二级菜单预加载");
+    assert.equal(capturedSignal?.aborted, false, "打开期间在途预加载信号不得被中止");
+
+    harness.resetSetStateCount();
+    harness.render(() => ContextMenu({ open: false, items: asyncItems, anchorPoint: { x: 20, y: 20 } }));
+    harness.flushEffects();
+    assert.equal(capturedSignal?.aborted, true, "关闭菜单必须中止在途异步二级菜单请求");
+    assert.ok(harness.getSetStateCount() > 0, "关闭有异步状态的菜单时必须执行一次异步状态重置");
+
+    harness.resetSetStateCount();
+    for (let i = 0; i < 20; i += 1) {
+      harness.render(() => ContextMenu({ open: false, items: makeStaticItems(i) }));
+      harness.flushEffects();
+    }
+    assert.equal(harness.getSetStateCount(), 0, "异步子菜单状态清空后，关闭态继续高频重渲染不得再次触发 setState");
+  } finally {
+    harness.cleanup();
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+    if (prevDocument === undefined) delete globalThis.document;
+    else globalThis.document = prevDocument;
+  }
+});
+
+test("useImageContextMenu 与 TextContextMenu：首次打开前延迟挂载、打开后保持稳定 items 引用与关闭退场", async () => {
+  const { React, loadUi } = await uiPrimitivesLoader.load();
+  const { useImageContextMenu } = await loadUi("apps/elves-workspace/src/workspace/media/useImageContextMenu.tsx");
+
+  const harness = createStatefulHookHarness(React);
+  const first = harness.render(() => useImageContextMenu({ ariaLabel: "图片操作" }));
+  assert.equal(first.isOpen, false);
+  assert.equal(first.contextMenuNode, null, "从未打开图片右键菜单前不得预挂载 ContextMenu 节点");
+
+  // 打开菜单：挂载 ContextMenu 且 open=true
+  first.openForImage({ preventDefault() {}, stopPropagation() {}, clientX: 48, clientY: 64 }, { tagName: "IMG" });
+  const opened = harness.render(() => useImageContextMenu({ ariaLabel: "图片操作" }));
+  assert.equal(opened.isOpen, true);
+  assert.ok(opened.contextMenuNode, "打开后必须挂载 ContextMenu 节点");
+  const openItemsRef = opened.contextMenuNode.props.items;
+  const openOnChangeRef = opened.contextMenuNode.props.onOpenChange;
+  assert.equal(opened.contextMenuNode.props.open, true);
+
+  // 关闭菜单后保持挂载以完整播放 120ms 退场动效，且重渲染期间 items / onOpenChange 引用严格稳定
+  opened.close();
+  const closed1 = harness.render(() => useImageContextMenu({ ariaLabel: "图片操作" }));
+  const closed2 = harness.render(() => useImageContextMenu({ ariaLabel: "图片操作" }));
+  assert.equal(closed1.isOpen, false);
+  assert.ok(closed1.contextMenuNode, "首次打开后关闭须保留节点挂载以播放 120ms 退场动效");
+  assert.equal(closed1.contextMenuNode.props.open, false);
+  assert.equal(closed1.contextMenuNode.props.items, openItemsRef, "关闭后 items 引用必须保持稳定");
+  assert.equal(closed2.contextMenuNode.props.items, openItemsRef, "持续父重渲染期间 items 引用不得重建");
+  assert.equal(closed2.contextMenuNode.props.onOpenChange, openOnChangeRef, "持续父重渲染期间 onOpenChange 引用不得重建");
+
+  // TextContextMenu 关闭态不再向 ContextMenu 传入字面量新空数组
+  const textMenuSrc = readFileSync(path.join(REPO_ROOT, "packages/elves-ui/src/components/TextContextMenu.tsx"), "utf8");
+  assert.doesNotMatch(textMenuSrc, /<ContextMenu[^>]*items=\{\[\]\}/, "TextContextMenu 不得向 ContextMenu 传入字面量 items={[]}");
+  assert.doesNotMatch(textMenuSrc, /items=\{menuState\?\.items \?\? \[\]\}/, "TextContextMenu 关闭态不得通过 ?? [] 每次新建数组");
+});

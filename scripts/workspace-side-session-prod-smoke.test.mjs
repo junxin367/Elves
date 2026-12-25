@@ -92,9 +92,11 @@ test("真实生产包 /app/workspace-islands.js：桌面与手机、浅/深色�
         mobile: cfg.mobile,
       });
 
-      // 1) 验证 mountIsland 根级 WorkspaceErrorBoundary：根组件抛错时不白屏，点击「重新加载」原地恢复
+      // 1) 验证 mountIsland 根级 WorkspaceErrorBoundary：根组件抛错时不白屏，保留 4/6 居中与安全区避让（不压手机状态栏），点击「重新加载」原地恢复
+      const safeTopPx = cfg.mobile ? 44 : 0;
       await browser.cdp.eval(`(async () => {
         document.documentElement.dataset.theme = ${JSON.stringify(cfg.theme)};
+        document.documentElement.style.setProperty("--safe-area-top", ${JSON.stringify(`${safeTopPx}px`)});
         window.__CRASH_ROOT__ = true;
         window.__ISLANDS_MOD__.registerIsland("test-crash-root-boundary", () => {
           if (window.__CRASH_ROOT__) {
@@ -109,11 +111,14 @@ test("真实生产包 /app/workspace-islands.js：桌面与手机、浅/深色�
       );
       const rootFallback = await browser.cdp.eval(`(() => {
         const el = document.querySelector('[data-slot="workspace-error-boundary-fallback"]');
+        const block = el?.querySelector('[data-slot="state-block-head"]');
         const rect = el?.getBoundingClientRect();
+        const blockRect = block?.getBoundingClientRect();
         return {
           text: (el?.textContent || "").trim(),
           width: rect?.width || 0,
           height: rect?.height || 0,
+          blockTop: blockRect?.top ?? -1,
           hasReloadBtn: [...(el?.querySelectorAll("button") || [])].some(b => (b.textContent || "").includes("重新加载")),
           runtimeErrors: window.__ISLAND__.runtimeErrors.slice(),
         };
@@ -121,10 +126,36 @@ test("真实生产包 /app/workspace-islands.js：桌面与手机、浅/深色�
       assert.match(rootFallback.text, /页面渲染异常/, `${cfg.label}: 根错误边界应展示清晰标题而非白屏`);
       assert.match(rootFallback.text, /模拟工作区根渲染异常/, `${cfg.label}: 根错误边界应展示可读错误摘要`);
       assert.equal(rootFallback.hasReloadBtn, true, `${cfg.label}: 根错误边界应提供重新加载按钮`);
-      assert.ok(rootFallback.width > 0 && rootFallback.height > 0, `${cfg.label}: 根错误边界降级视图应有正常几何尺寸`);
+      assert.ok(rootFallback.width > 0 && rootFallback.height >= cfg.height - 2, `${cfg.label}: 根错误边界应占满视口高度以启用 4/6 居中`);
+      assert.ok(
+        rootFallback.blockTop >= safeTopPx + 16 && rootFallback.blockTop > cfg.height * 0.2,
+        `${cfg.label}: 根错误边界内容应避开顶部安全区（${safeTopPx}px）并按 4/6 线居中，实测 top=${rootFallback.blockTop}`,
+      );
       assert.deepEqual(rootFallback.runtimeErrors, [], `${cfg.label}: 根错误边界拦截的异常不得沦为未捕获全局错误`);
 
+      if (cfg.mobile && cfg.theme === "light") {
+        // 极端矮视口叠加顶部安全区时，弹簧收缩归零仍须靠 --safe-area-top 守住不压状态栏
+        await browser.cdp.send("Emulation.setDeviceMetricsOverride", {
+          width: 390,
+          height: 220,
+          deviceScaleFactor: 1,
+          mobile: true,
+        });
+        const shortTop = await browser.cdp.eval(`(() => {
+          const block = document.querySelector('[data-slot="workspace-error-boundary-fallback"] [data-slot="state-block-head"]');
+          return block?.getBoundingClientRect().top ?? -1;
+        })()`);
+        assert.ok(shortTop >= safeTopPx, `${cfg.label}: 极矮视口下错误块顶部（${shortTop}px）不得侵入状态栏安全区（${safeTopPx}px）`);
+        await browser.cdp.send("Emulation.setDeviceMetricsOverride", {
+          width: cfg.width,
+          height: cfg.height,
+          deviceScaleFactor: 1,
+          mobile: cfg.mobile,
+        });
+      }
+
       await browser.cdp.eval(`(() => {
+        document.documentElement.style.removeProperty("--safe-area-top");
         window.__CRASH_ROOT__ = false;
         const btn = [...document.querySelectorAll('[data-slot="workspace-error-boundary-fallback"] button')].find(b => (b.textContent || "").includes("重新加载"));
         btn?.click();

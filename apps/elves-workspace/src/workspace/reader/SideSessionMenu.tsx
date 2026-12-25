@@ -51,6 +51,9 @@ export {
 export const CODEX_SERVICE_POLL_INTERVAL_MS = 1000;
 export const CODEX_SERVICE_SNAPSHOT_TTL_MS = 2000;
 
+// 断连覆盖态与空结果共享稳定空数组，避免 useMemo 每帧产生新引用导致 onBackgroundTasksSync 触发被动重渲染空转。
+const EMPTY_BACKGROUND_TASKS: ReadonlyArray<ReaderBackgroundTaskItem> = Object.freeze([]);
+
 // 用户要求编辑框发光描边及提示前缀与会话实时后台任务严格同步：
 // 主视图直接复用菜单同源列表，covered 侧边视图读取当前可见会话。
 export function resolveVisibleBackgroundTasks(
@@ -58,10 +61,10 @@ export function resolveVisibleBackgroundTasks(
   coveredTasks: ReadonlyArray<ReaderBackgroundTaskItem> | null | undefined,
   covered: boolean,
 ): ReadonlyArray<ReaderBackgroundTaskItem> {
-  if (covered && Array.isArray(coveredTasks)) {
-    return coveredTasks.filter(item => item.status === "running");
-  }
-  return primaryTasks.filter(item => item.status === "running");
+  const source = covered && Array.isArray(coveredTasks) ? coveredTasks : primaryTasks;
+  if (source.length === 0) return EMPTY_BACKGROUND_TASKS;
+  const running = source.filter(item => item.status === "running");
+  return running.length > 0 ? running : EMPTY_BACKGROUND_TASKS;
 }
 
 // 统一复用 --menu-* 菜单项变量（对齐 tokens.css 与 6072e9be6 features.css:894，避免硬编码 h-8/px-2/gap-2）
@@ -308,19 +311,23 @@ export function SideSessionMenu({
     () => normalizeSideMenuBackgroundTasks(effectiveBgTasksInput, effectiveBgSummaryInput),
     [effectiveBgSummaryInput, effectiveBgTasksInput],
   );
-  const runningTasks = useMemo(
-    () => (Array.isArray(effectiveBgTasksInput) ? effectiveBgTasksInput.filter(item => item.status === "running") : []),
-    [effectiveBgTasksInput],
-  );
+  const runningTasks = useMemo(() => {
+    if (!Array.isArray(effectiveBgTasksInput) || effectiveBgTasksInput.length === 0) return EMPTY_BACKGROUND_TASKS;
+    const running = effectiveBgTasksInput.filter(item => item.status === "running");
+    return running.length > 0 ? running : EMPTY_BACKGROUND_TASKS;
+  }, [effectiveBgTasksInput]);
   const runningTasksRef = useRef(runningTasks);
   runningTasksRef.current = runningTasks;
+  const effectiveCoveredBackgroundTasks = connected ? coveredBackgroundTasks : EMPTY_BACKGROUND_TASKS;
   const syncedTasks = useMemo(
-    () => resolveVisibleBackgroundTasks(runningTasks, connected ? coveredBackgroundTasks : [], covered),
-    [connected, covered, coveredBackgroundTasks, runningTasks],
+    () => resolveVisibleBackgroundTasks(runningTasks, effectiveCoveredBackgroundTasks, covered),
+    [covered, effectiveCoveredBackgroundTasks, runningTasks],
   );
+  const onBackgroundTasksSyncRef = useRef(onBackgroundTasksSync);
+  onBackgroundTasksSyncRef.current = onBackgroundTasksSync;
   useEffect(() => {
-    onBackgroundTasksSync?.(syncedTasks);
-  }, [onBackgroundTasksSync, syncedTasks]);
+    onBackgroundTasksSyncRef.current?.(syncedTasks);
+  }, [syncedTasks]);
 
   // 用户要求（2026-12-17）：会话菜单内子智能体分组按最近执行时间倒序排列。
   const activeSubagents = useMemo(

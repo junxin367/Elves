@@ -20,6 +20,7 @@ import { COMPACT_CONTEXT_MENU_MIN_WIDTH, type ContextShortcuts, platformContextS
 
 const NON_TEXT_INPUT_TYPES = new Set(["button", "submit", "reset", "checkbox", "radio", "range", "color", "file", "hidden", "image"]);
 const NAVIGATION_ARROW_KEYS = new Set(["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"]);
+const EMPTY_CONTEXT_MENU_ITEMS: ReadonlyArray<ContextMenuItem> = Object.freeze([]);
 const EXISTING_MENU_SELECTOR =
   ".elves-menu-popup, .ui-popup, .ui-menu, .session-related-menu, .quote-selection-toolbar, .quote-mobile-bar, .quote-preview-popover, [role='menu']";
 
@@ -520,7 +521,7 @@ export function installTextContextMenu({
           }}
         />
       ) : (
-        <ContextMenu open={false} items={[]} />
+        <ContextMenu open={false} items={EMPTY_CONTEXT_MENU_ITEMS} />
       ),
     );
   };
@@ -781,7 +782,7 @@ export function GlobalTextContextMenu({
     <ContextMenu
       open={Boolean(menuState)}
       anchorPoint={menuState?.point ?? null}
-      items={menuState?.items ?? []}
+      items={menuState?.items ?? EMPTY_CONTEXT_MENU_ITEMS}
       ariaLabel={menuState?.label ?? "文本操作"}
       minWidth={menuState?.minWidth ?? COMPACT_CONTEXT_MENU_MIN_WIDTH}
       restoreFocusOnClose={menuState?.keyboardTrigger ?? false}

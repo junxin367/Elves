@@ -1,5 +1,6 @@
 import { Button, StateBlock, StateStage } from "@elves/ui";
 import { Component, type ErrorInfo, type ReactNode } from "react";
+import { recordDiagnostic } from "../../../../assets/harness/diagnostics.js";
 
 export interface WorkspaceErrorBoundaryProps {
   /** 当 resetKey 变化（如切换标签页、切换会话或刷新挂载）时自动清除已捕获的错误态 */
@@ -12,6 +13,8 @@ export interface WorkspaceErrorBoundaryProps {
   readonly description?: string;
   /** 紧凑模式（用于较窄的局部面板），默认使用 default 居中布局 */
   readonly compact?: boolean;
+  /** 整页根级兜底模式（挂在非 Flex 根容器 #app 下时保留 100% 高度 4/6 线居中并避让系统安全区，防止手机端标题压住顶部状态栏） */
+  readonly fullPage?: boolean;
   /** 可选关闭/返回动作（如关闭异常侧边标签或手机端返回主会话） */
   readonly onClose?: () => void;
   readonly closeLabel?: string;
@@ -58,6 +61,14 @@ export class WorkspaceErrorBoundary extends Component<WorkspaceErrorBoundaryProp
   override componentDidCatch(error: Error, info: ErrorInfo): void {
     const scope = this.props.scopeLabel || "workspace";
     console.error(`[Elves][ErrorBoundary:${scope}] 捕获到组件渲染异常：`, error, info.componentStack);
+    try {
+      recordDiagnostic("react.error_boundary", {
+        errorType: error?.name || "Error",
+        phase: "failure",
+      });
+    } catch {
+      /* 诊断上报失败不影响错误边界降级展示 */
+    }
     this.props.onError?.(error, info);
   }
 
@@ -83,8 +94,14 @@ export class WorkspaceErrorBoundary extends Component<WorkspaceErrorBoundaryProp
     const summary = summarizeBoundaryError(error);
     const description = summary ? `${baseDesc}（${summary}）` : baseDesc;
 
+    // 整页根级兜底（#app 非 Flex 容器）必须保留 StateStage 的 min-h-full 以启用 4:6 居中并叠加四边安全区，避免手机顶部状态栏压住标题；
+    // 局部 Flex 槽位继续使用 min-h-0 flex-1，防止矮容器内撑破外层布局。
+    const stageClassName = this.props.fullPage
+      ? "min-h-full w-full overflow-y-auto pt-[max(16px,var(--safe-area-top,0px))] pr-[max(16px,var(--safe-area-right,0px))] pb-[max(16px,var(--safe-area-bottom,0px))] pl-[max(16px,var(--safe-area-left,0px))]"
+      : "min-h-0 flex-1 overflow-y-auto px-4";
+
     return (
-      <StateStage className="min-h-0 flex-1 px-4" data-slot="workspace-error-boundary-fallback" data-boundary-scope={this.props.scopeLabel || "workspace"}>
+      <StateStage className={stageClassName} data-slot="workspace-error-boundary-fallback" data-boundary-scope={this.props.scopeLabel || "workspace"}>
         <StateBlock
           kind="error"
           density={this.props.compact ? "compact" : "default"}

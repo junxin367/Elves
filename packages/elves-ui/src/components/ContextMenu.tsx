@@ -698,6 +698,8 @@ function useContextMenuInteractions({
   ]);
 }
 
+const EMPTY_ASYNC_SUBMENUS: Record<string, AsyncSubmenuState> = Object.freeze({});
+
 export function ContextMenu({
   items,
   open,
@@ -748,7 +750,8 @@ export function ContextMenu({
   const lastPointerTypeRef = useRef<string>("");
   const submenuFocusWhenLoadedRef = useRef<boolean>(false);
   const preloadControllersRef = useRef<Map<string, AbortController>>(new Map());
-  const [asyncSubmenus, setAsyncSubmenus] = useState<Record<string, AsyncSubmenuState>>({});
+  const hasAsyncSubmenusRef = useRef(false);
+  const [asyncSubmenus, setAsyncSubmenus] = useState<Record<string, AsyncSubmenuState>>(EMPTY_ASYNC_SUBMENUS);
 
   if (prevOpenState !== currentOpen) {
     setPrevOpenState(currentOpen);
@@ -834,6 +837,7 @@ export function ContextMenu({
     const controller = new AbortController();
     controllers.set(key, controller);
     const cached = !force && typeof action.peekSubmenu === "function" ? action.peekSubmenu() : null;
+    hasAsyncSubmenusRef.current = true;
     setAsyncSubmenus(prev => ({
       ...prev,
       [key]: {
@@ -845,6 +849,7 @@ export function ContextMenu({
     void Promise.resolve(action.loadSubmenu({ signal: controller.signal })).then(
       loaded => {
         if (controller.signal.aborted || controllers.get(key) !== controller) return;
+        hasAsyncSubmenusRef.current = true;
         setAsyncSubmenus(prev => ({
           ...prev,
           [key]: { status: "resolved", busy: false, items: Array.isArray(loaded) ? loaded : [] },
@@ -856,6 +861,7 @@ export function ContextMenu({
         const errorItem = buildAsyncSubmenuErrorItem(error, () => {
           startAsyncSubmenuLoad(action, { force: true });
         });
+        hasAsyncSubmenusRef.current = true;
         setAsyncSubmenus(prev => ({
           ...prev,
           [key]: {
@@ -871,12 +877,19 @@ export function ContextMenu({
 
   // 用户要求右键菜单的「打开方式」等异步二级菜单在父菜单打开时提前预加载，
   // 避免点开或悬停展开时再临时请求、从“正在加载…”跳变为实际列表；父菜单关闭或项失效时统一取消。
+  // 关闭态仅在确实存在在途请求或已写入异步子菜单状态时才清理与重置，
+  // 防止高频流式重渲染期间多个关闭态 ContextMenu 反复调度 DefaultLane 更新叠加推高 React nestedUpdateCount 触发 #185。
   useEffect(() => {
     const controllers = preloadControllersRef.current;
     if (!currentOpen) {
-      for (const controller of controllers.values()) controller.abort();
-      controllers.clear();
-      setAsyncSubmenus({});
+      if (controllers.size > 0) {
+        for (const controller of controllers.values()) controller.abort();
+        controllers.clear();
+      }
+      if (hasAsyncSubmenusRef.current) {
+        hasAsyncSubmenusRef.current = false;
+        setAsyncSubmenus(EMPTY_ASYNC_SUBMENUS);
+      }
       return;
     }
 
@@ -985,8 +998,10 @@ export function ContextMenu({
       return;
     }
     if (!currentOpen) {
-      setSubmenuClosing(false);
-      setRenderedSubmenuIndex(-1);
+      if (renderedSubmenuIndex >= 0) {
+        setSubmenuClosing(false);
+        setRenderedSubmenuIndex(-1);
+      }
       return;
     }
     if (renderedSubmenuIndex < 0) return;

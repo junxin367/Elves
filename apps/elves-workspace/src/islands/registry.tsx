@@ -177,6 +177,7 @@ export function mountIsland<P extends object = Record<string, unknown>>(
             scopeLabel={`island:${id}`}
             title="页面渲染异常"
             description="工作区遇到未预期的渲染错误。可点击重新加载或刷新页面恢复。"
+            fullPage
             onReloadPage={handleReloadPage}
           >
             <Suspense fallback={fallback}>

@@ -6,6 +6,7 @@
 import {
   type ClipboardImageTarget,
   ContextMenu,
+  type ContextMenuItem,
   type ContextMenuPoint,
   Icon,
   cn,
@@ -15,7 +16,7 @@ import {
   isKeyboardContextMenuEvent,
   showToast,
 } from "@elves/ui";
-import { type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { resolveClipboardImageCandidates } from "../../engines/markdown/mediaActions";
 
 export const COMPACT_IMAGE_MENU_MIN_WIDTH = 112;
@@ -42,6 +43,7 @@ export interface ImageContextMenuTriggerResolution {
 
 interface ImageContextMenuState {
   readonly open: boolean;
+  readonly hasOpened: boolean;
   readonly point: ContextMenuPoint | null;
   readonly keyboardTriggered: boolean;
   readonly restoreFocusTarget: HTMLElement | null;
@@ -341,6 +343,7 @@ export function useImageContextMenu({
 }: UseImageContextMenuOptions = {}): UseImageContextMenuResult {
   const [state, setState] = useState<ImageContextMenuState>({
     open: false,
+    hasOpened: false,
     point: null,
     keyboardTriggered: false,
     restoreFocusTarget: null,
@@ -350,7 +353,7 @@ export function useImageContextMenu({
   onCopyStatusRef.current = onCopyStatus;
 
   const close = useCallback(() => {
-    setState(prev => (prev.open ? { open: false, point: null, keyboardTriggered: false, restoreFocusTarget: null } : prev));
+    setState(prev => (prev.open ? { ...prev, open: false, point: null, keyboardTriggered: false, restoreFocusTarget: null } : prev));
   }, []);
 
   const executeCopy = useCallback(() => {
@@ -382,9 +385,29 @@ export function useImageContextMenu({
       event.stopPropagation();
       targetRef.current = targetOrGetter;
       const { point, isKeyboard, restoreFocusTarget } = resolveImageContextMenuTrigger(event, fallbackEl);
-      setState({ open: true, point, keyboardTriggered: isKeyboard, restoreFocusTarget });
+      setState({ open: true, hasOpened: true, point, keyboardTriggered: isKeyboard, restoreFocusTarget });
     },
     [],
+  );
+
+  // 稳定 items 与 onOpenChange 引用，并在首次打开前跳过挂载 ContextMenu（首次打开后保持挂载以完整播放 120ms 退场动效），
+  // 避免流式输出期间每条 MarkdownView 重渲染都向关闭态 ContextMenu 传入新数组触发级联更新。
+  const menuItems = useMemo<ReadonlyArray<ContextMenuItem>>(
+    () => [
+      {
+        id: "copyImage",
+        label: "复制图片",
+        icon: <Icon name="copy" size={14} />,
+        onSelect: executeCopy,
+      },
+    ],
+    [executeCopy],
+  );
+  const handleOpenChange = useCallback(
+    (nextOpen: boolean) => {
+      if (!nextOpen) close();
+    },
+    [close],
   );
 
   const renderInsideDialog = Boolean(hostDialogRef);
@@ -399,29 +422,20 @@ export function useImageContextMenu({
       onClose={close}
       onCopy={executeCopy}
     />
-  ) : (
+  ) : state.open || state.hasOpened ? (
     <ContextMenu
       open={state.open}
       anchorPoint={state.point}
-      onOpenChange={nextOpen => {
-        if (!nextOpen) close();
-      }}
+      onOpenChange={handleOpenChange}
       minWidth={COMPACT_IMAGE_MENU_MIN_WIDTH}
       restoreFocusOnClose={state.keyboardTriggered}
       restoreFocusTarget={state.restoreFocusTarget}
       isDesktopClient={isDesktopClient}
       isAndroidContainer={isAndroidContainer}
       ariaLabel={ariaLabel}
-      items={[
-        {
-          id: "copyImage",
-          label: "复制图片",
-          icon: <Icon name="copy" size={14} />,
-          onSelect: executeCopy,
-        },
-      ]}
+      items={menuItems}
     />
-  );
+  ) : null;
 
   return {
     isOpen: state.open,
