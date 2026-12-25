@@ -939,6 +939,9 @@ mod tests {
             elves_request: json!({
                 "params": { "questions": [{ "question": "选择执行方案？" }] }
             }),
+            raw_params: Value::Null,
+            auto_review_desc: None,
+            first_file_path: None,
         };
         assert_eq!(
             permission_question_answers(

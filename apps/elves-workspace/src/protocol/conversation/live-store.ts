@@ -421,6 +421,9 @@ export function putLiveThreadStore(
     ) {
       nextThread.permissionMode = existing.thread.permissionMode;
       nextThread.permissionRevision = existing.thread.permissionRevision;
+      if (Object.hasOwn(existing.thread, "nativeSettings")) {
+        nextThread.nativeSettings = existing.thread.nativeSettings;
+      }
     }
     if (
       Number.isSafeInteger(existing.thread.scheduledMessageRevision) &&

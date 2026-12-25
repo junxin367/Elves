@@ -204,9 +204,22 @@ async fn audit_idle_bypass_transition_releases_runtime_without_deadlock() {
         ),
     )
     .await;
+    let payload = result
+        .expect("切换无限制模式不能重复持有 runtimes 锁")
+        .unwrap();
+    // P1 方案 A：空闲会话切入无限制时立即分离旧宿主，不标 pending，直接返回 immediate。
+    assert_eq!(payload["appliesTo"], "immediate");
+    assert_eq!(payload["permissionPending"], false);
+    assert_eq!(
+        payload["nativeSettings"]["permissionMode"],
+        "bypassPermissions"
+    );
+    assert!(payload["nativeSettings"]["changes"]["permissionMode"].is_null());
+    assert!(
+        !ag.runtimes.lock().await.contains_key("antigravity-audit"),
+        "空闲切入无限制后应立即摘除旧权限组运行时"
+    );
     rt.client.close().await;
-    assert!(result.is_ok(), "切换无限制模式不能重复持有 runtimes 锁");
-    assert_eq!(result.unwrap().unwrap()["appliesTo"], "nextTurn");
 }
 
 #[tokio::test]

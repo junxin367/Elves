@@ -1,5 +1,9 @@
 // 审批与提问逻辑对齐纯辅助（零 DOM/React 依赖，按 6072e9be6 恢复）：
-// 覆盖 pointer 横滑判定、自动跳题取消守卫、Claude nativeDialog 标题/选项/回退说明、二次确认文案与裸 JSON 校验。
+// 覆盖 pointer 横滑判定、自动跳题取消守卫、Claude nativeDialog 标题/选项/回退说明、二次确认文案、身份分类与裸 JSON 校验。
+
+import { formatReasoningEffortLabel } from "./conversationModel";
+
+export type ApprovalItemKind = "command" | "file" | "network" | "mcp" | "plan" | "permission" | "native_dialog" | "unknown";
 
 export const QUESTION_SWIPE_MIN_DX_PX = 56;
 export const QUESTION_SWIPE_HORIZONTAL_RATIO = 1.6;
@@ -186,4 +190,50 @@ export function validateElicitationStringFormat(value: string, format: string | 
     return Number.isFinite(parsed) ? null : "请输入有效的 ISO 日期时间";
   }
   return null;
+}
+
+export function stripRedundantQuestionPrefix(raw: string): string {
+  return raw.replace(/^(?:待回答|需要你回答|提问)\s*[:：]\s*/u, "").trim() || raw;
+}
+
+export function formatEffortValueIfApplicable(paramName: string, rawValue: unknown): string {
+  const str = typeof rawValue === "string" ? rawValue : JSON.stringify(rawValue, null, 2);
+  // 用户要求（UI-004，approvals.js:346）：思考深度确认卡同步复用共享中文与 Max/Ultra 显示映射，不暴露裸英文 low/xhigh。
+  if (/effort|reasoning/i.test(paramName) && typeof rawValue === "string") {
+    const mapped = formatReasoningEffortLabel(rawValue);
+    if (mapped && mapped !== rawValue) return mapped;
+  }
+  return str;
+}
+
+export function resolveApprovalIdentity(kind: ApprovalItemKind): {
+  readonly icon: "terminal" | "file" | "globe" | "puzzle" | "shield";
+  readonly label: string;
+  readonly ariaLabel: string;
+} {
+  // OPT-020（2026-12-24 定稿）：三实例操作类型统一归为「终端 / 文件修改 / 互联网访问 / MCP 工具」四类，不拼单实例工具名。
+  if (kind === "command") return { icon: "terminal", label: "终端", ariaLabel: "终端命令审批" };
+  if (kind === "file") return { icon: "file", label: "文件修改", ariaLabel: "文件修改审批" };
+  if (kind === "network") return { icon: "globe", label: "互联网访问", ariaLabel: "互联网访问审批" };
+  if (kind === "mcp") return { icon: "puzzle", label: "MCP 工具", ariaLabel: "MCP 工具审批" };
+  if (kind === "plan") return { icon: "file", label: "执行计划", ariaLabel: "执行计划审批" };
+  if (kind === "native_dialog") return { icon: "shield", label: "原生确认", ariaLabel: "原生确认审批" };
+  if (kind === "unknown") return { icon: "shield", label: "等待授权", ariaLabel: "待处理请求" };
+  return { icon: "shield", label: "权限", ariaLabel: "权限审批" };
+}
+
+/** 兼容读取提问字段文案（优先 prompt，回退后端原始字段 question）。 */
+export function resolveQuestionFieldPrompt(field: { readonly prompt?: string; readonly question?: string } | null | undefined): string {
+  if (!field) return "";
+  const prompt = typeof field.prompt === "string" ? field.prompt.trim() : "";
+  if (prompt) return prompt;
+  return typeof field.question === "string" ? field.question.trim() : "";
+}
+
+/** 按 6072e9be6 恢复（LP-0453）：旧位置 assets/harness/features/approvals.js:201，Codex 异步问答默认标题为「Codex 需要你回答」。 */
+export function resolveQuestionCardTitle(request: { readonly title?: string; readonly isAsync?: boolean } | null | undefined): string {
+  if (!request) return "";
+  const raw = typeof request.title === "string" ? request.title.trim() : "";
+  if (raw) return raw;
+  return request.isAsync === true ? "Codex 需要你回答" : "";
 }

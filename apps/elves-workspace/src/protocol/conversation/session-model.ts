@@ -885,13 +885,18 @@ export function applyThreadSettingsUpdate(thread?: any, params?: any): any {
   const next: any = { ...thread };
   if (!params || typeof params !== "object") return next;
   if (typeof params.fastMode === "boolean") next.fastMode = params.fastMode;
-  if (typeof params.permissionMode === "string") {
-    const nextRev: any = Number.isSafeInteger(params.permissionRevision) ? /** @type {number} */ (params.permissionRevision) : null;
-    const curRev: any = Number.isSafeInteger(next.permissionRevision) ? /** @type {number} */ (next.permissionRevision) : -1;
-    if (nextRev === null || nextRev >= curRev) {
-      next.permissionMode = params.permissionMode;
-      if (nextRev !== null) next.permissionRevision = nextRev;
-    }
+  const nextRev: any = Number.isSafeInteger(params.permissionRevision) ? /** @type {number} */ (params.permissionRevision) : null;
+  const curRev: any = Number.isSafeInteger(next.permissionRevision) ? /** @type {number} */ (next.permissionRevision) : -1;
+  const permissionRevAllowed = nextRev === null || nextRev >= curRev;
+  if (typeof params.permissionMode === "string" && permissionRevAllowed) {
+    next.permissionMode = params.permissionMode;
+    if (nextRev !== null) next.permissionRevision = nextRev;
+  }
+  // 用户要求（P1 方案 A）：实时事件携带的 nativeSettings（含 Antigravity/Claude 待生效 changes.permissionMode）
+  // 遵循与 permissionMode 相同的 permissionRevision 单调保护，防止乱序旧事件回退待生效/已生效状态。
+  if (params.nativeSettings && typeof params.nativeSettings === "object" && permissionRevAllowed) {
+    next.nativeSettings = params.nativeSettings;
+    if (nextRev !== null) next.permissionRevision = nextRev;
   }
   if (typeof params.model === "string" && params.model) next.model = params.model;
   if (typeof params.reasoningEffort === "string") next.reasoningEffort = params.reasoningEffort;
@@ -1345,6 +1350,9 @@ export function reconcileThreadReadSnapshot(
     ) {
       latest.permissionMode = prevThread.permissionMode;
       latest.permissionRevision = prevThread.permissionRevision;
+      if (Object.hasOwn(prevThread, "nativeSettings")) {
+        latest.nativeSettings = prevThread.nativeSettings;
+      }
     }
     const latestSchedRev: any =
       typeof latest.scheduledMessageRevision === "number" && Number.isSafeInteger(latest.scheduledMessageRevision) ? latest.scheduledMessageRevision : -1;

@@ -1351,7 +1351,9 @@ impl Antigravity {
             })
             .ok_or_else(|| error(400, "Antigravity 权限模式无效"))?;
         let want_skip = mode == "bypassPermissions";
-        let mut applied_live = false;
+        // 用户定稿（方案 A）：仅当存在权限组不匹配的存活旧 ACP 进程且当前因轮次活跃或挂起请求无法立即分离时，
+        // 才标记为待生效（`nextTurn` / `permissionPending: true`）；空闲会话当场分离旧进程或本就无存活进程时立即生效。
+        let mut still_pending_runtime: Option<Arc<ActiveRuntime>> = None;
         let current_runtime = self.runtimes.lock().await.get(id).cloned();
         if let Some(rt) = current_runtime
             && rt.client.is_live()
@@ -1365,38 +1367,57 @@ impl Antigravity {
                         return Err(err);
                     }
                 }
-                applied_live = true;
-            } else if let IdleDetachOutcome::Detached {
-                runtime: old_rt,
-                closing_lease,
-                ..
-            } = self
-                .try_detach_idle_runtime(
-                    id,
-                    IdleDetachSpec {
-                        expected_runtime: Some(&rt),
-                        protect_unsettled_command: false,
-                        lease_reason: "set_permissions_restart",
-                    },
-                    |_| true,
-                    |_| true,
-                )
-                .await
-            {
-                let _ = spawn_close_runtime_with_lease(
-                    self.acp_pool.clone(),
-                    old_rt,
-                    closing_lease,
-                    CloseRuntimeMode::SessionCloseThenClose,
-                )
-                .await;
+            } else {
+                match self
+                    .try_detach_idle_runtime(
+                        id,
+                        IdleDetachSpec {
+                            expected_runtime: Some(&rt),
+                            protect_unsettled_command: true,
+                            lease_reason: "set_permissions_restart",
+                        },
+                        |_| true,
+                        |_| true,
+                    )
+                    .await
+                {
+                    IdleDetachOutcome::Detached {
+                        runtime: old_rt,
+                        closing_lease,
+                        ..
+                    } => {
+                        let _ = spawn_close_runtime_with_lease(
+                            self.acp_pool.clone(),
+                            old_rt,
+                            closing_lease,
+                            CloseRuntimeMode::SessionCloseThenClose,
+                        )
+                        .await;
+                    }
+                    IdleDetachOutcome::Busy => {
+                        still_pending_runtime = Some(rt);
+                    }
+                    IdleDetachOutcome::NotMatched => {
+                        still_pending_runtime = self
+                            .runtimes
+                            .lock()
+                            .await
+                            .get(id)
+                            .filter(|cur| {
+                                cur.client.is_live()
+                                    && cur.dangerously_skip_permissions != want_skip
+                            })
+                            .cloned();
+                    }
+                }
             }
         }
         let instance_id = c.config.instance_id();
         let prev_skip = c.permission_mode.as_deref() == Some("bypassPermissions");
-        if want_skip != prev_skip && !c.native_id.is_empty() {
-            // 切入/切出无限制模式将切换不同权限组的共享宿主；将曾加载过本会话的旧宿主标为 Draining，
-            // 防止用户稍后切回原权限模式时回到残留旧状态的宿主命中内存脏缓存。
+        if still_pending_runtime.is_none() && want_skip != prev_skip && !c.native_id.is_empty() {
+            // 仅在旧权限组连接已当场分离（或无存活旧连接）时将曾加载过本会话的旧共享宿主标为 Draining；
+            // 运行中暂缓生效（still_pending_runtime.is_some()）时延后至轮末分离或 ensure_runtime 真正换宿主时再标记，
+            // 避免用户在同一轮内反悔切回原权限时无谓淘汰仍在服务同项目其他会话的共享宿主。
             self.acp_pool.drain_hosts_holding_native(
                 &instance_id,
                 &c.native_id,
@@ -1415,12 +1436,42 @@ impl Antigravity {
             self.persist_locked(&mut saved, None).await?;
             rev
         };
-        // 必须同时返回并广播 instanceId 与 appliesTo，以通过前端 changeComposerPermissions 回执核对。
-        let applies_to = if applied_live {
-            "immediate"
-        } else {
-            "nextTurn"
-        };
+        let (native_settings, is_pending, pending_reason) =
+            build_antigravity_native_permission_settings(
+                Some(mode),
+                still_pending_runtime.as_deref(),
+            );
+        // 若当前会话有挂起的工具审批请求，同步刷新其顶部同行提示 `approvalHeaderHint`（并清理冲突副标题），
+        // 确保用户在审批弹窗期间切换无限制模式时能立即看到或撤销待生效说明。
+        let mut pending_requests_updated = false;
+        {
+            let mut requests = self.requests.lock().await;
+            if let Some(map) = requests.get_mut(id) {
+                for pending in map.values_mut() {
+                    if let PendingRequestKind::Permission(mapped) = &mut pending.kind
+                        && !mapped.is_user_input
+                    {
+                        let rt_for_req = still_pending_runtime
+                            .as_deref()
+                            .unwrap_or(pending.runtime.as_ref());
+                        let eff_mode = rt_for_req.effective_permission_mode();
+                        let ctx = projection::AgyPermissionRequestContext {
+                            requested_mode: Some(mode),
+                            runtime_skip_permissions: rt_for_req.dangerously_skip_permissions,
+                            runtime_effective_mode: Some(eff_mode.as_str()),
+                        };
+                        if mapped.refresh_approval_header_hint(ctx) {
+                            pending_requests_updated = true;
+                        }
+                    }
+                }
+            }
+        }
+        if pending_requests_updated {
+            self.requests_changed(id).await;
+        }
+        // 必须同时返回并广播 instanceId、appliesTo、permissionPending 与 nativeSettings，供前端回执核对与待生效提示。
+        let applies_to = if is_pending { "nextTurn" } else { "immediate" };
         self.publish(json!({
             "method": "thread/settings/updated",
             "params": {
@@ -1429,6 +1480,9 @@ impl Antigravity {
                 "permissionMode": mode,
                 "permissionRevision": rev,
                 "appliesTo": applies_to,
+                "permissionPending": is_pending,
+                "pendingReason": pending_reason,
+                "nativeSettings": native_settings,
             }
         }));
         Ok(json!({
@@ -1438,6 +1492,9 @@ impl Antigravity {
             "permissionMode": mode,
             "permissionRevision": rev,
             "appliesTo": applies_to,
+            "permissionPending": is_pending,
+            "pendingReason": pending_reason,
+            "nativeSettings": native_settings,
         }))
     }
 
@@ -1707,6 +1764,9 @@ impl Antigravity {
             "method": "serverRequest/resolved",
             "params": { "threadId": id, "requestId": req_id }
         }));
+        // 若答复审批/问答后会话已归于空闲且旧 ACP 宿主权限组与已保存目标权限不一致，自动分离旧宿主并广播转正（当前已持有 thread_lock）。
+        self.settle_pending_permission_runtime_if_idle_locked(id)
+            .await;
         Ok(json!({ "ok": true, "threadId": id, "requestId": req_id }))
     }
 

@@ -214,6 +214,8 @@ export interface SubmitMessageInput {
     readonly turnId: string | null;
     readonly messageId: string | null;
     readonly isQueued: boolean;
+    /** 服务端在 create 回包中直接确认的初始会话权限模式（如实例默认 bypassPermissions），供切入交接快照零闪回保真。 */
+    readonly permissionMode?: string | null;
   }) => void | Promise<unknown>;
 }
 
@@ -226,6 +228,7 @@ export interface SubmitMessageOutcome {
   readonly threadId: string | null;
   readonly turnId?: string | null;
   readonly messageId?: string | null;
+  readonly permissionMode?: string | null;
   readonly steeringFallback?: boolean;
   readonly error?: string;
   readonly recoveryId?: string;
@@ -485,6 +488,8 @@ type SendResultPayload = QueueSnapshotFields & {
   readonly turnId?: string;
   readonly messageId?: string;
   readonly deliveryState?: string;
+  readonly permissionMode?: string | null;
+  readonly thread?: Readonly<Record<string, unknown>> | null;
   readonly queued?: boolean;
   readonly queueSyncPending?: boolean;
   readonly steeringFallback?: boolean;
@@ -1418,7 +1423,10 @@ export function resolveCreationPermissionModePayload(params: {
     return remembered || "configured";
   }
   if (params.backend === "antigravity") {
-    return remembered || "default";
+    // 用户要求（P0-1）：Antigravity 新建会话无显式/记忆选择时采纳当前已加载的合法实例默认展示值，
+    // 权限目录尚未就绪或展示值非法时返回 undefined 交由后端读取实例默认配置，绝不硬编码降级为 "default"。
+    if (remembered) return remembered;
+    return display && permissionModeKnown("antigravity", display) ? display : undefined;
   }
   return remembered || display || undefined;
 }
@@ -1745,6 +1753,11 @@ function buildSubmitPayload(
   const images = Array.isArray(draft.images) && draft.images.length > 0 ? draft.images : serializeComposerImagesPayload(draft.attachments);
   const files = Array.isArray(draft.files) && draft.files.length > 0 ? draft.files : serializeComposerFilesPayload(draft.attachments);
   const effectiveCapsForPerm = input.capabilities ?? (protocolSession?.capabilities as Record<string, boolean | undefined> | undefined);
+  // 用户要求（P0-2，对齐 v0.1.3 session-send-controller.js:1613-1625）：
+  // 仅新建会话（creating === true）在 create 载荷中传递 permissionMode；
+  // 已有会话（普通直发、运行中引导、排队）严禁透传 UI 展示层派生的 draft.permissionMode，
+  // 防止刚切换会话 thread 未就绪或 handover 间隙由兜底 "default" 覆写后端已持久化的权限模式；
+  // 已有会话权限变更统一由独立的 /api/action/setPermissions 接口控制。
   const permissionMode = creating
     ? resolveCreationPermissionModePayload({
         backend,
@@ -1753,7 +1766,7 @@ function buildSubmitPayload(
         resolvedRememberedPermission: draft.resolvedRememberedPermissionMode,
         displayPermissionMode: draft.permissionMode,
       })
-    : draft.permissionMode;
+    : undefined;
   const action = resolveActionKind(input);
   // 按 6072e9be6 恢复（LP-0597）：旧位置 assets/harness/features/goal/composer-submission.js & session-send-controller.js
   // 新建会话开启目标模式时 action==="create"，仍须保留 goalMode:true，避免服务端将目标创建降级为普通会话创建。
@@ -2671,6 +2684,13 @@ class ComposerControllerRuntime {
       const status = this.confirmAcceptedSubmission(ctx.ownerKey, ctx.authEpoch, ctx.action, isGoalSubmission, tid, ctx.clientMessageId, res, opts);
       // 对齐基线 6072e9be6 session-send-controller.js:2108-2160：在释放 sending 活动态之前先通知宿主清空已提交草稿，
       // 防止释放瞬间出现“sending=false、pending=null、草稿仍在”导致按钮先回闪成未发送上箭头再变执行中。
+      const acceptedPermissionMode =
+        typeof res?.permissionMode === "string" && res.permissionMode.trim()
+          ? res.permissionMode.trim()
+          : typeof (res?.thread as Record<string, unknown> | undefined)?.permissionMode === "string" &&
+              String((res?.thread as Record<string, unknown>).permissionMode).trim()
+            ? String((res?.thread as Record<string, unknown>).permissionMode).trim()
+            : null;
       const acceptedSyncTask = ctx.input.onAccepted?.({
         status,
         action: ctx.action,
@@ -2678,6 +2698,7 @@ class ComposerControllerRuntime {
         turnId: res?.turnId ?? null,
         messageId: res?.messageId ?? null,
         isQueued,
+        permissionMode: acceptedPermissionMode,
       });
       finishCreatedHandover();
       this.cleanupRecoveryReceipt(ctx.scope, ctx.receiptId);
@@ -2709,6 +2730,7 @@ class ComposerControllerRuntime {
       const extra = {
         turnId: res?.turnId ?? null,
         messageId: res?.messageId ?? null,
+        ...(acceptedPermissionMode ? { permissionMode: acceptedPermissionMode } : {}),
         steeringFallback: res?.steeringFallback === true,
         ...(ctx.submittedPayload ? { submittedPayload: ctx.submittedPayload } : {}),
       };
@@ -3735,6 +3757,16 @@ class ComposerControllerRuntime {
                 this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
               }
               recoveryStageError = error;
+              hasRecoveryStageError = true;
+            } else if ((error as { readonly name?: string })?.name === "RecoveryAuthorizationError") {
+              // 对齐 6072e9be6 基线（pending.js:167）：RecoveryAuthorizationError 表示跨页面授权已更换而非本地存储损坏，
+              // 必须阻断过期授权页面提交，绝不误报“浏览器本地草稿存储不可用”并继续发请求。
+              this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);
+              const wrapped = error instanceof Error ? error : new Error(String(error));
+              recoveryStageError = Object.assign(new Error(recoveryStorageMessage(wrapped, true)), {
+                name: "RecoveryAuthorizationError",
+                notSubmitted: true,
+              });
               hasRecoveryStageError = true;
             } else if (!smallInputStorageRecord(persistRecord)) {
               this.deps.receiptStore.getState().clearPending(ownerKey, clientMessageId);

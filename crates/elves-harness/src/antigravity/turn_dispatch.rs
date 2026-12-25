@@ -211,6 +211,9 @@ impl Antigravity {
             .await?;
         started["conversationId"] = json!(id);
         started["threadId"] = json!(id);
+        if let Some(ref mode) = c.permission_mode {
+            started["permissionMode"] = json!(mode);
+        }
         if goal_mode {
             self.finalize_create_goal_response(&id, &mut started).await;
         }
@@ -1147,6 +1150,10 @@ impl Antigravity {
             } => (final_turn, token_usage_event),
         };
         self.clear_live_background_tasks_and_notify(thread_id).await;
+        // 用户定稿（方案 A）：本轮完全结束后，若用户在本轮内切换了无限制/普通权限组，
+        // 立即自动分离已空闲的旧权限组 ACP 宿主并广播 `thread/settings/updated` 转正，避免待生效提示滞留。
+        self.settle_pending_permission_runtime_if_idle(thread_id)
+            .await;
         if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
             controller.engines.conversation_naming().on_turn_settled(
                 thread_id,

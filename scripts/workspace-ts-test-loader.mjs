@@ -223,3 +223,105 @@ export async function createSharedWorkspaceIslandBrowser({ prefix = "elves-islan
     },
   };
 }
+
+export function createFakeIndexedDb(stores = {}, beforeCommit = null, hooks = {}) {
+  const db = {
+    onversionchange: null,
+    objectStoreNames: {
+      contains: name => Object.hasOwn(stores, name),
+    },
+    createObjectStore(name) {
+      if (!Object.hasOwn(stores, name)) stores[name] = new Map();
+      hooks.onCreateObjectStore?.(name);
+      return stores[name];
+    },
+    close() {
+      hooks.onClose?.();
+    },
+    transaction(_names, mode = "readwrite") {
+      hooks.onTransaction?.(mode);
+      const gate = typeof beforeCommit === "function" ? beforeCommit(mode) : null;
+      let settled = false;
+      let pendingReqs = 0;
+      const finish = () => {
+        if (settled || pendingReqs > 0) return;
+        settled = true;
+        tx.oncomplete?.();
+      };
+      const tryComplete = () => {
+        if (settled || pendingReqs > 0) return;
+        if (!beforeCommit) {
+          settled = true;
+          queueMicrotask(() => tx.oncomplete?.());
+        } else if (gate) {
+          gate.then(() => queueMicrotask(finish));
+        } else {
+          queueMicrotask(finish);
+        }
+      };
+      const scheduleRead = result => {
+        const req = { result, onsuccess: null };
+        pendingReqs++;
+        queueMicrotask(() => {
+          req.onsuccess?.();
+          pendingReqs--;
+          tryComplete();
+        });
+        return req;
+      };
+      const tx = {
+        oncomplete: null,
+        onerror: null,
+        onabort: null,
+        error: null,
+        abort() {
+          if (settled) return;
+          settled = true;
+          queueMicrotask(() => tx.onabort?.());
+        },
+        objectStore(name) {
+          const map = stores[name];
+          return {
+            get(key) {
+              return scheduleRead(map.get(key));
+            },
+            getAll() {
+              return scheduleRead([...map.values()]);
+            },
+            put(value, key) {
+              map.set(key, value);
+              return {};
+            },
+            delete(key) {
+              map.delete(key);
+              return {};
+            },
+            clear() {
+              map.clear();
+              return {};
+            },
+          };
+        },
+      };
+      queueMicrotask(tryComplete);
+      return tx;
+    },
+  };
+  return {
+    open() {
+      hooks.onOpen?.(db);
+      const req = { result: db, error: null, onsuccess: null, onerror: null, onupgradeneeded: null };
+      queueMicrotask(() => {
+        const openError = typeof hooks.nextOpenError === "function" ? hooks.nextOpenError() : null;
+        if (openError) {
+          req.error = openError;
+          req.onerror?.();
+          return;
+        }
+        if (hooks.upgradeNeeded) req.onupgradeneeded?.();
+        req.onsuccess?.();
+      });
+      return req;
+    },
+  };
+}

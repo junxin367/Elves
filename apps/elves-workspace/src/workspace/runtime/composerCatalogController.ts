@@ -210,6 +210,8 @@ export interface PermissionUpdateResult {
   readonly permissionRevision?: number;
   readonly appliesTo?: string;
   readonly permissionPending?: boolean;
+  readonly pendingReason?: string;
+  readonly nativeSettings?: Readonly<Record<string, unknown>>;
   readonly message?: string;
 }
 
@@ -1285,7 +1287,9 @@ class ComposerCatalogControllerRuntime {
     const incomingRev = typeof result.permissionRevision === "number" && Number.isSafeInteger(result.permissionRevision) ? result.permissionRevision : null;
     if (incomingRev === null || incomingRev >= currentRev) {
       const rev = incomingRev !== null ? { permissionRevision: incomingRev } : {};
-      this.deps.liveStore.getState().ingestThreadMeta(threadId, { permissionMode, ...rev, updatedAt: this.deps.now() });
+      // 用户要求（P1 方案 A）：同步落盘 setPermissions 回包中的 nativeSettings，使按钮待生效态零延迟更新且不依赖实时推送竞态。
+      const nativeSettingsPatch = result.nativeSettings && typeof result.nativeSettings === "object" ? { nativeSettings: result.nativeSettings } : {};
+      this.deps.liveStore.getState().ingestThreadMeta(threadId, { permissionMode, ...rev, ...nativeSettingsPatch, updatedAt: this.deps.now() });
     }
     return result;
   };

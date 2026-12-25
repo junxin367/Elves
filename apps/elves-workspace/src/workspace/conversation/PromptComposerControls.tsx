@@ -338,7 +338,7 @@ export function ComposerToolbarLeadingControls({
     backend,
     capabilities,
     // 按 v0.1.3 基线还原（UIP-0107 / permissions.js:98）：新建 Codex 会话未显式传入权限时不默认回落 "configured"，由 /api/read/newSessionDefaults 与共享记忆决定（桌面“完全访问”85px、手机纯图标同源着色）。
-    permissionMode = backend === "codex" ? (props.creating ? "" : "configured") : "default",
+    permissionMode = backend === "codex" ? (props.creating ? "" : "configured") : backend === "antigravity" && props.creating ? "" : "default",
     isSidePane = false,
   } = props;
 

@@ -1,7 +1,14 @@
 // 审批 / 提问三态停靠与 MCP Elicitation JSON Schema 动态表单校验纯 TS 模型（零 DOM/React 依赖）。
 // 对齐 assets/harness/features/elicitation-form.js 与 docs/product-standards/core/product-behavior.md。
 
-import { type ApprovalMcpToolPresentation, type ApprovalNativeDialogInfo, validateElicitationStringFormat } from "./approvalDialogHelpers";
+import {
+  type ApprovalItemKind,
+  type ApprovalMcpToolPresentation,
+  type ApprovalNativeDialogInfo,
+  resolveQuestionCardTitle,
+  resolveQuestionFieldPrompt,
+  validateElicitationStringFormat,
+} from "./approvalDialogHelpers";
 export * from "./approvalDialogHelpers";
 
 /* ---------- 1. 审批 / 提问三态停靠模型（ApprovalDock） ---------- */
@@ -60,9 +67,11 @@ export interface ApprovalNativeOption {
 
 export interface ApprovalRequestItem {
   readonly id: string;
-  readonly kind: "command" | "file" | "network" | "mcp" | "plan" | "permission" | "native_dialog" | "unknown";
+  readonly kind: ApprovalItemKind;
   readonly method?: string;
   readonly title: string;
+  /** Antigravity 无限制模式强制询问或待下轮生效原因：同行内联在卡片顶栏左侧类型身份行，不单独占副标题行，不含权限模式前缀。 */
+  readonly headerHint?: string;
   readonly description?: string;
   readonly reason?: string;
   readonly command?: string;
@@ -130,22 +139,6 @@ export interface QuestionRequestItem {
   readonly status?: "pending" | "submitting" | "confirming";
   readonly arrivalIndex?: number;
   readonly createdAtMs?: number;
-}
-
-/** 兼容读取提问字段文案（优先 prompt，回退后端原始字段 question）。 */
-export function resolveQuestionFieldPrompt(field: QuestionFieldItem | null | undefined): string {
-  if (!field) return "";
-  const prompt = typeof field.prompt === "string" ? field.prompt.trim() : "";
-  if (prompt) return prompt;
-  return typeof field.question === "string" ? field.question.trim() : "";
-}
-
-/** 按 6072e9be6 恢复（LP-0453）：旧位置 assets/harness/features/approvals.js:201，Codex 异步问答默认标题为「Codex 需要你回答」。 */
-export function resolveQuestionCardTitle(request: QuestionRequestItem | null | undefined): string {
-  if (!request) return "";
-  const raw = typeof request.title === "string" ? request.title.trim() : "";
-  if (raw) return raw;
-  return request.isAsync === true ? "Codex 需要你回答" : "";
 }
 
 /* ---------- 2. MCP Elicitation JSON Schema 动态表单模型 ---------- */

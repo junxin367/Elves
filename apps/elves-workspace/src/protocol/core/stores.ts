@@ -74,10 +74,40 @@ import { createReadCache, createRecoveryStore, createTranscriptCache } from "../
  * @property {(scope?: string | null) => Promise<void>} clear
  */
 
+export interface RecoveryOwnerSnapshot {
+  readonly owner: string | null;
+  readonly generation: string | null;
+}
+
+export interface RecoveryActivateOptions {
+  readonly replace?: boolean;
+  readonly expected?: RecoveryOwnerSnapshot | null;
+}
+
+export interface RecoveryRecordWrite {
+  readonly kind: string;
+  readonly id: string;
+  readonly value: unknown;
+}
+
+export interface RecoveryRecordEntry {
+  readonly id: string;
+  readonly value: unknown;
+}
+
+export interface RecoveryStore {
+  readonly observe: () => Promise<RecoveryOwnerSnapshot>;
+  readonly activate: (scope: string, options?: RecoveryActivateOptions) => Promise<RecoveryOwnerSnapshot>;
+  readonly put: (scope: string, values: readonly RecoveryRecordWrite[], removals?: readonly (readonly [string, string])[]) => Promise<void>;
+  readonly remove: (scope: string, kind: string, id: string) => Promise<void>;
+  readonly list: (scope: string, kind: string) => Promise<RecoveryRecordEntry[]>;
+  readonly listMany: (scope: string, kinds: readonly string[]) => Promise<RecoveryRecordEntry[][]>;
+  readonly clear: (expectedScope?: string | null) => Promise<void>;
+}
+
 // 阶段 1 中 recovery-store.js 尚未纳入 checkJs（其内部 transaction 泛型未标注而被推断为 Promise<void>），
-// 在此于 core/stores.js 契约边界显式收口单例类型；待后续将 recovery-store.js 纳入防线后可移除该桥接断言。
-/** @type {RecoveryStore} */
-export const recoveryStore = /** @type {RecoveryStore} */ (/** @type {unknown} */ (createRecoveryStore()));
+// 在此于 core/stores.ts 契约边界显式收口单例类型。
+export const recoveryStore: RecoveryStore = createRecoveryStore() as unknown as RecoveryStore;
 
 /** @type {TranscriptCache} */
 export const transcriptCache = /** @type {TranscriptCache} */ (/** @type {unknown} */ (createTranscriptCache()));

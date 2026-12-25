@@ -1965,11 +1965,13 @@ export function resolveComposerPermissionControlState(input: ComposerPermissionC
   const effectiveMode = input.effectiveMode ?? null;
 
   // 用户要求未主动切换时不显示待生效；只有对应切换仍在等待且原生值尚未达到目标才说明。（LP-0504 按 6072e9be6 恢复）
-  const showPendingNote = isClaude && !creating && Boolean(pendingMode) && !samePermissionValue(effectiveMode, pendingMode);
+  // 用户要求（P1 方案 A）：Antigravity 运行中切入/切出无限制模式同步复用待生效说明，默认后缀统一为“本轮结束后自动生效。”，不中断当前轮次。
+  const showPendingNote = (isClaude || antigravity) && !creating && Boolean(pendingMode) && !samePermissionValue(effectiveMode, pendingMode);
   const effectiveLabel = input.effectiveLabel || (effectiveMode ? effectiveMode : "");
   const pendingReason = typeof input.pendingReason === "string" ? input.pendingReason.trim() : "";
+  const defaultPendingSuffix = antigravity ? "本轮结束后自动生效。" : "原生允许时自动应用，不中断任务。";
   const pendingDescription = showPendingNote
-    ? `已选“${label}”，待生效；${effectiveLabel ? `当前“${effectiveLabel}”` : "当前权限未知"}。${pendingReason || "原生允许时自动应用，不中断任务。"}`
+    ? `已选“${label}”，待生效；${effectiveLabel ? `当前“${effectiveLabel}”` : "当前权限未知"}。${pendingReason || defaultPendingSuffix}`
     : undefined;
 
   const catalogError = typeof input.catalogError === "string" ? input.catalogError.trim() : "";

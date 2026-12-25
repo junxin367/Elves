@@ -149,7 +149,10 @@ impl Antigravity {
             .session_set_mode(&runtime.native_session_id, mode)
             .await
         {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                runtime.set_active_acp_mode(mode);
+                Ok(())
+            }
             // 只对官方未实现的设置入口使用另一个公开入口；参数拒绝、登录或连接失败必须原样返回。
             Err(err)
                 if err
@@ -160,6 +163,7 @@ impl Antigravity {
                     .client
                     .session_set_config_option(&runtime.native_session_id, "mode", mode)
                     .await?;
+                runtime.set_active_acp_mode(mode);
                 Ok(())
             }
             Err(err) => Err(err),
@@ -278,6 +282,25 @@ impl Antigravity {
         if c.active() {
             return Err(error(409, "Antigravity 当前轮次仍在执行，请等待结束"));
         }
+        // 在 ensure_runtime 前记录原会话设置并预应用非侧边载荷中的合法 permissionMode，
+        // 避免空闲会话携带跨组 permissionMode 触发手动压缩（含排队压缩出队）时命中旧宿主而误报 409。
+        let requested_perm_override = (!c.is_side())
+            .then(|| {
+                payload["permissionMode"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|m| {
+                        matches!(
+                            *m,
+                            "default" | "accept-edits" | "auto" | "bypassPermissions"
+                        )
+                    })
+                    .map(str::to_owned)
+            })
+            .flatten();
+        if let Some(ref mode) = requested_perm_override {
+            c.permission_mode = Some(mode.clone());
+        }
         let (runtime, _) = self.ensure_runtime(&c, false).await?;
         c = self.conversation(thread_id).await?;
         if c.compacting() {
@@ -286,9 +309,14 @@ impl Antigravity {
         if c.active() {
             return Err(error(409, "Antigravity 当前轮次仍在执行，请等待结束"));
         }
-        // 确保原会话模型与残留的恢复状态先就位。
         let (prev_model, prev_effort, prev_mode) =
             (c.model.clone(), c.effort.clone(), c.permission_mode.clone());
+        if let Some(mode) = requested_perm_override
+            && c.permission_mode.as_deref() != Some(mode.as_str())
+        {
+            c.permission_mode = Some(mode);
+            c.permission_revision += 1;
+        }
         if let Err(err) = Self::apply_acp_options(&runtime, &mut c, payload).await {
             if acp::is_session_not_found(&err) {
                 self.evict_stale_runtime_on_missing_session(thread_id, &runtime)
@@ -297,6 +325,7 @@ impl Antigravity {
             return Err(err);
         }
         let mut settings_changed = false;
+        let mut perm_changed = false;
         let active_after_options = {
             let mut saved = self.saved.lock().await;
             let conv = saved
@@ -306,7 +335,11 @@ impl Antigravity {
             if conv.compacting() || conv.active() {
                 true
             } else {
-                settings_changed = conv.model != c.model || conv.effort != c.effort;
+                perm_changed = conv.permission_mode != c.permission_mode;
+                if perm_changed && c.permission_revision <= conv.permission_revision {
+                    c.permission_revision = conv.permission_revision + 1;
+                }
+                settings_changed = conv.model != c.model || conv.effort != c.effort || perm_changed;
                 conv.model = c.model.clone();
                 conv.effort = c.effort.clone();
                 conv.permission_mode = c.permission_mode.clone();
@@ -328,14 +361,29 @@ impl Antigravity {
             return Err(error(409, "Antigravity 当前轮次仍在执行，请等待结束"));
         }
         if settings_changed {
-            // 手动压缩前顺带应用了输入区新选的模型或思考深度时，同步广播给各客户端刷新模型按钮（含排队压缩出队场景）。
+            // 手动压缩前顺带应用了输入区新选的模型、思考深度或权限模式时，同步广播给各客户端刷新输入区状态（含排队压缩出队场景）。
+            let mut params = json!({
+                "threadId": thread_id,
+                "model": c.model,
+                "reasoningEffort": c.effort,
+            });
+            if perm_changed {
+                let (native_settings, is_pending, pending_reason) =
+                    build_antigravity_native_permission_settings(
+                        c.permission_mode.as_deref(),
+                        Some(&runtime),
+                    );
+                params["instanceId"] = json!(c.config.instance_id());
+                params["permissionMode"] = json!(c.permission_mode);
+                params["permissionRevision"] = json!(c.permission_revision);
+                params["appliesTo"] = json!(if is_pending { "nextTurn" } else { "immediate" });
+                params["permissionPending"] = json!(is_pending);
+                params["pendingReason"] = json!(pending_reason);
+                params["nativeSettings"] = native_settings;
+            }
             self.publish(json!({
                 "method": "thread/settings/updated",
-                "params": {
-                    "threadId": thread_id,
-                    "model": c.model,
-                    "reasoningEffort": c.effort,
-                }
+                "params": params,
             }));
         }
 
@@ -818,6 +866,10 @@ impl Antigravity {
                 .on_standalone_compaction(thread_id, &compaction_id);
         }
 
+        // 手动压缩走独立收尾路径（不经 finish_turn）：若用户在压缩执行期间切换了无限制/普通权限组，
+        // 压缩结束归于空闲后立即自动分离旧宿主并广播转正，避免待生效状态滞留。
+        self.settle_pending_permission_runtime_if_idle(thread_id)
+            .await;
         self.spawn_capture_idle_transcript_tail(thread_id);
         publish_queue_changed(self.queue(thread_id), |event| self.publish(event)).await;
     }

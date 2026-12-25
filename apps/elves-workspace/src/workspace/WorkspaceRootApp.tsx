@@ -176,6 +176,7 @@ import {
   isComposerDraftEmpty,
   isMatchingSubmittedPendingDraft,
   matchingDraft,
+  resolveCreationPermissionModePayload,
   resolveRevertedEditComposerBackfill,
 } from "./runtime/composerController";
 import {
@@ -2005,6 +2006,8 @@ export interface PendingCreatedThreadHandover {
   readonly model?: string;
   readonly reasoningEffort?: string;
   readonly fastMode?: boolean;
+  /** 用户要求（P0-3）：新建会话切入至首个 /api/read/thread 回包期间的临时权限交接值，防左下角权限按钮闪回默认。 */
+  readonly permissionMode?: string;
   readonly transitionTitle?: string;
   readonly projectId?: string | null;
   readonly projectName?: string | null;
@@ -2014,7 +2017,23 @@ export interface PendingCreatedThreadHandover {
   readonly seedTurn?: ThreadTurnRecord | null;
 }
 
-function buildPendingCreatedThreadHandover(input: {
+export function resolveCurrentCreatedHandover(params: {
+  readonly creating: boolean;
+  readonly selectedThreadId: string | null;
+  readonly pendingCreatedThread: PendingCreatedThreadHandover | null;
+  readonly authEpoch: number;
+}): PendingCreatedThreadHandover | null {
+  const { creating, selectedThreadId, pendingCreatedThread, authEpoch } = params;
+  if (creating || !selectedThreadId || pendingCreatedThread?.threadId !== selectedThreadId) {
+    return null;
+  }
+  if (pendingCreatedThread.authEpoch !== undefined && pendingCreatedThread.authEpoch !== authEpoch) {
+    return null;
+  }
+  return pendingCreatedThread;
+}
+
+export function buildPendingCreatedThreadHandover(input: {
   readonly threadId: string;
   readonly authEpoch?: number;
   readonly backend: ConversationBackend;
@@ -2023,6 +2042,7 @@ function buildPendingCreatedThreadHandover(input: {
   readonly model?: string;
   readonly reasoningEffort?: string;
   readonly fastMode?: boolean;
+  readonly permissionMode?: string;
   readonly submittedDraft: ComposerDraftPayload;
   readonly submittedText?: string;
   readonly projects: readonly { readonly id: string; readonly name?: string; readonly cwd?: string; readonly path?: string }[];
@@ -2066,6 +2086,7 @@ function buildPendingCreatedThreadHandover(input: {
     model: input.model,
     reasoningEffort: input.reasoningEffort,
     fastMode: input.fastMode,
+    permissionMode: readNonEmptyString(input.permissionMode),
     transitionTitle,
     projectId: cleanProjectId,
     projectName,
@@ -3442,13 +3463,12 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
 
   // 新建会话已受理切入种子：在当前新会话停留期间保持稳定（支撑顶栏/侧栏单次原地淡入与空标题过渡兜底），
   // UI-012 实例/模型/Fast 临时偏好仍严格通过 activeCreatedHandover 在 threadSlice.thread 回包瞬间让权服务端真值。
-  const currentCreatedHandover =
-    !creating &&
-    selectedThreadId &&
-    pendingCreatedThread?.threadId === selectedThreadId &&
-    (pendingCreatedThread.authEpoch === undefined || pendingCreatedThread.authEpoch === authState.authEpoch)
-      ? pendingCreatedThread
-      : null;
+  const currentCreatedHandover = resolveCurrentCreatedHandover({
+    creating,
+    selectedThreadId,
+    pendingCreatedThread,
+    authEpoch: authState.authEpoch,
+  });
   const activeCreatedHandover = !threadSlice?.thread ? currentCreatedHandover : null;
   useEffect(() => {
     if (!pendingCreatedThread) return;
@@ -3911,6 +3931,9 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     isAndroidContainer,
     authScope: authScopeKey,
     threadFastMode: typeof rawThreadFastMode === "boolean" ? rawThreadFastMode : activeCreatedHandover?.fastMode,
+    // TC-01 修复：早期实时事件（如 turn/started / status）可能先于 /api/read/thread 创建不含 permissionMode 的局部 threadSlice.thread，
+    // 因此交接权限直接从 currentCreatedHandover 透传，直至 threadMeta.permissionMode 真实到达或切离会话后再自动让权。
+    handoverPermissionMode: currentCreatedHandover?.permissionMode,
     threadMeta: (threadSlice?.thread as Record<string, unknown> | undefined) ?? null,
     // 按 v0.1.3 基线还原（UIP-0167）：透传当前会话轮次记录供 useWorkspaceRootAux 推导工具耗时与压缩耗时（桌面与手机共用）。
     threadTurns: creating ? undefined : (threadSlice?.turns as readonly Readonly<Record<string, unknown>>[] | undefined),
@@ -4572,7 +4595,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       });
       // 按 6072e9be6 恢复（LP-0540 / LP-0405 / LP-0087 / LP-0488）：经 buildMainSubmitMessageInput 透传发前门禁（含 instanceEnabled/deleting/permissionsSaving/goalSupported）与新建预读参数。
       const submittedDraftSnapshot = draftRef.current;
-      const transitionToCreatedThread = (createdThreadId: string): Promise<unknown> => {
+      const transitionToCreatedThread = (createdThreadId: string, acceptedPermissionMode?: string | null): Promise<unknown> => {
         const handoverBackend = sentTarget.backend ?? activeBackend;
         const handoverInstanceId = sentTarget.instanceId ?? activeInstanceId;
         activeComposerTargetRef.current = {
@@ -4603,6 +4626,17 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
                 : aux.fastMode?.visible && !aux.fastMode.loading
                   ? aux.fastMode.enabled
                   : undefined,
+            // 用户要求（P0-3 & TC-01 真机修复）：优先采纳 create 回包服务端已确认的真实权限模式（覆盖冷刷新目录未就绪极速发送场景），
+            // 再回退前端新建权限解析值，确保首个 /api/read/thread 未返回前绝不单帧闪回默认「询问确认」。
+            permissionMode:
+              readNonEmptyString(acceptedPermissionMode) ??
+              resolveCreationPermissionModePayload({
+                backend: handoverBackend,
+                capabilities: authState.capabilities as Record<string, boolean | undefined>,
+                explicitDraftPermission: aux.explicitDraftPermissionMode,
+                resolvedRememberedPermission: rememberedNewChat?.permissionMode ?? null,
+                displayPermissionMode: readNonEmptyString(payload.permissionMode) ?? aux.permissionMode,
+              }),
             submittedDraft: submittedDraftSnapshot,
             submittedText: payload.text,
             projects: latestSidebar.projects,
@@ -4619,6 +4653,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         readonly status: "completed" | "queued";
         readonly action: SubmitMessageOutcome["action"];
         readonly threadId: string | null;
+        readonly permissionMode?: string | null;
       }): void | Promise<unknown> => {
         if (acceptedHandled) return;
         acceptedHandled = true;
@@ -4662,7 +4697,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           clearQueuedEditMeta();
         }
         if (sentTarget.creating && accepted.threadId && sameAuth) {
-          const syncTask = autoSelectCreated ? transitionToCreatedThread(accepted.threadId) : undefined;
+          const syncTask = autoSelectCreated ? transitionToCreatedThread(accepted.threadId, accepted.permissionMode) : undefined;
           void sidebar.loadSidebar({ fresh: true }).catch(() => {});
           return syncTask;
         }
@@ -4711,7 +4746,12 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       });
       if (outcome.status === "completed" || outcome.status === "queued") {
         if (!acceptedHandled) {
-          void applyAcceptedSubmit({ status: outcome.status, action: outcome.action, threadId: outcome.threadId });
+          void applyAcceptedSubmit({
+            status: outcome.status,
+            action: outcome.action,
+            threadId: outcome.threadId,
+            permissionMode: outcome.permissionMode,
+          });
         }
       } else {
         if (draftUpdate.action === "restore") {
@@ -4719,7 +4759,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         }
         if (outcome.inlineError) setInlineErrorRevision(v => v + 1);
         if (autoSelectCreated && outcome.threadId && sameAuth) {
-          void transitionToCreatedThread(outcome.threadId);
+          void transitionToCreatedThread(outcome.threadId, outcome.permissionMode);
           void sidebar.loadSidebar({ fresh: true }).catch(() => {});
         }
         if (outcome.error && !outcome.suppressNotice && sameAuth) {
@@ -4742,6 +4782,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       aux.fastMode?.loading,
       aux.fastMode?.saving,
       aux.fastMode?.visible,
+      aux.permissionMode,
       aux.permissionSaving,
       aux.queueInsertBeforeIds,
       clearQueuedEditMeta,

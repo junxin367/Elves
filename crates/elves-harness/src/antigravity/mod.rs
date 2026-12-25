@@ -54,6 +54,7 @@ use tokio::sync::{Mutex, RwLock, oneshot};
 use self::acp::{AcpChannels, AcpClient, AcpIncomingRequest, EnvConfig, OrderedRequest};
 use self::projection::MappedPermission;
 use self::queue::AntigravityQueue;
+use self::runtime_host::build_antigravity_native_permission_settings;
 use self::sides::SideConversationState;
 use super::{ApiError, HarnessAuthorization, HarnessController};
 use crate::session_store_bridge::MirrorConversation as _;
@@ -180,9 +181,48 @@ struct ActiveRuntime {
     supports_embedded_context: bool,
     supports_steering: bool,
     dangerously_skip_permissions: bool,
+    /// 当前存活 ACP 运行时底层生效的非无限制常规模式（`"default" | "accept-edits" | "auto"`），
+    /// 供待生效原因提示与审批卡顶部内联提示读取真实生效模式。
+    active_acp_mode: std::sync::RwLock<String>,
 }
 
 impl ActiveRuntime {
+    pub(super) fn normalize_active_acp_mode(mode: Option<&str>) -> String {
+        match mode.map(str::trim) {
+            Some(m @ ("default" | "accept-edits" | "auto")) => m.to_owned(),
+            _ => "default".to_owned(),
+        }
+    }
+
+    pub(super) fn set_active_acp_mode(&self, mode: &str) {
+        let trimmed = mode.trim();
+        if matches!(trimmed, "default" | "accept-edits" | "auto") {
+            *self
+                .active_acp_mode
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = trimmed.to_owned();
+        }
+    }
+
+    /// 返回当前存活 ACP 运行时实际正在执行的权限模式：无限制宿主固定为 `"bypassPermissions"`，
+    /// 普通宿主返回最近一次已生效的常规 ACP 模式（默认 `"default"`）。
+    pub(super) fn effective_permission_mode(&self) -> String {
+        if self.dangerously_skip_permissions {
+            "bypassPermissions".to_owned()
+        } else {
+            let current = self
+                .active_acp_mode
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if current.trim().is_empty() {
+                "default".to_owned()
+            } else {
+                current
+            }
+        }
+    }
+
     pub(super) fn prompt_capabilities(&self) -> projection::PromptCapabilities {
         projection::PromptCapabilities {
             image: self.supports_image,
@@ -218,6 +258,7 @@ impl ActiveRuntime {
             supports_embedded_context: caps.embedded_context,
             supports_steering,
             dangerously_skip_permissions,
+            active_acp_mode: std::sync::RwLock::new("default".into()),
         }
     }
 
@@ -1130,11 +1171,13 @@ impl Antigravity {
     ///      `updated_at` 与 `last_turn_outcome`，并清空重启后失效的 `active_turn_id`；
     ///    - 若 SQLite 末轮为 `inProgress`（或含未收敛被动项），返回需强制 `eager` 加载的会话 ID 集合，交由启动中断收尾归一化。
     fn reconcile_saved_from_session_store(
+        directory: &Path,
         saved: &mut SavedStore,
         deletions: &crate::session_deletion::Store,
         session_store: &crate::session_store_bridge::SessionStoreBridge,
     ) -> (HashSet<String>, bool) {
         struct Adapter<'a> {
+            directory: &'a Path,
             saved: &'a mut SavedStore,
             recovery_eager_ids: HashSet<String>,
         }
@@ -1225,13 +1268,21 @@ impl Antigravity {
                 if needs_interrupt_recovery {
                     self.recovery_eager_ids.insert(sid.clone());
                 }
+                // 用户要求（P0-4）：崩溃对账重建的 Antigravity 会话必须沿用所属实例已配置的默认权限模式
+                // （如无限制模式），不得硬编码回退为 default。
+                let default_permission_mode =
+                    crate::instance_settings::antigravity_default_permission_mode(
+                        self.directory,
+                        &config.instance_id(),
+                    )
+                    .unwrap_or_else(|_| "default".into());
                 let recovered = Conversation {
                     backend: antigravity_backend(),
                     id: sid.clone(),
                     native_id: snap.native_id,
                     config,
                     title,
-                    permission_mode: Some("default".into()),
+                    permission_mode: Some(default_permission_mode),
                     available_modes: vec![
                         "default".into(),
                         "accept-edits".into(),
@@ -1251,6 +1302,7 @@ impl Antigravity {
             }
         }
         let mut adapter = Adapter {
+            directory,
             saved,
             recovery_eager_ids: HashSet::new(),
         };
@@ -1278,8 +1330,12 @@ impl Antigravity {
         )?;
         let (storage, mut saved, deletions, turn_cache) =
             (ctx.storage, ctx.saved, ctx.deletions, ctx.turn_cache);
-        let (recovery_eager_ids, mut metadata_changed) =
-            Self::reconcile_saved_from_session_store(&mut saved, &deletions, &session_store);
+        let (recovery_eager_ids, mut metadata_changed) = Self::reconcile_saved_from_session_store(
+            directory,
+            &mut saved,
+            &deletions,
+            &session_store,
+        );
         // ARCH-R02 阶段 C / MEM-001 M1：启动期仅对重启前活跃、含排队消息或两库崩溃对账需中断收尾的极少数会话立即加载；
         // 其余已完结历史会话一律挂载轻量 `TurnSlot`（0 字节读盘、0 字节 JSON 解析），并可随 LRU 预算自由驱逐。
         for conversation in saved.conversations.values_mut() {
@@ -1971,6 +2027,7 @@ impl Antigravity {
             )
             .await
         {
+            let detached_skip = rt.dangerously_skip_permissions;
             // 必须发送 session/close 释放 `presence/<id>.lock` 后再分离/优雅退出，避免硬杀留下 5 分钟自锁。
             let _ = spawn_close_runtime_with_lease(
                 self.acp_pool.clone(),
@@ -1979,6 +2036,8 @@ impl Antigravity {
                 CloseRuntimeMode::SessionCloseThenGraceful(std::time::Duration::from_secs(5)),
             )
             .await;
+            self.notify_permission_settled_on_runtime_detached(id, detached_skip)
+                .await;
         }
     }
 
@@ -3119,16 +3178,22 @@ impl Antigravity {
         );
         // OPT-003：仅当该会话存在存活且连接活跃（is_live）的 ACP 运行时时向前端透出已知的 supportsSteering 能力，
         // 避免低版本 agy (< 1.5.0) 提前误显示引导图标/文案；未启动或已关闭运行时不透出过期能力值。
-        if let Some(rt) = self
+        let live_runtime = self
             .runtimes
             .lock()
             .await
             .get(id)
             .filter(|rt| rt.client.is_live())
-            .cloned()
-        {
+            .cloned();
+        if let Some(rt) = &live_runtime {
             thread["capabilities"]["supportsSteering"] = json!(rt.supports_steering);
         }
+        // 用户定稿（方案 A）：详情同步投影 `nativeSettings`，切入/切出无限制但旧进程仍在跑本轮时透出待生效状态与原因。
+        let (native_settings, _, _) = build_antigravity_native_permission_settings(
+            c.permission_mode.as_deref(),
+            live_runtime.as_deref(),
+        );
+        thread["nativeSettings"] = native_settings;
         // OPT-036：详情接口同步返回双证据核实的运行中后台 Shell 命令快照（含空数组 []），避免刷新抹除或残留运行提示。
         let live_shells = self.sync_live_background_tasks(id, false).await;
         let live_now = now_ms();

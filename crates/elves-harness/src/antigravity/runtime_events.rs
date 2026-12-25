@@ -85,7 +85,9 @@ pub(super) async fn dispatch_runtime_update_frame(
     }
     if frame["method"] == "session/update" {
         let update = &frame["params"]["update"];
-        service.handle_session_update(tid_updates, update).await;
+        service
+            .handle_session_update_for_runtime(tid_updates, Some(update_runtime), update)
+            .await;
     } else if let Some(barrier_id) = order_barrier::barrier_id(&frame) {
         update_runtime.order.release(barrier_id);
     }
@@ -224,6 +226,7 @@ impl Antigravity {
                         Some(_) => false,
                     }
                 };
+                let removed_dead = removed_dead_native.is_some();
                 if let Some(dead_sid) = removed_dead_native {
                     let inst_id = service
                         .saved
@@ -239,6 +242,14 @@ impl Antigravity {
                     service
                         .acp_pool
                         .detach_session_with_token(&host, &sid, Some(token), true);
+                }
+                if removed_dead {
+                    service
+                        .notify_permission_settled_on_runtime_detached(
+                            &tid_updates,
+                            update_runtime.dangerously_skip_permissions,
+                        )
+                        .await;
                 }
                 if is_still_owner {
                     service
@@ -340,7 +351,18 @@ impl Antigravity {
         }
     }
 
+    #[cfg(test)]
     pub(super) async fn handle_session_update(&self, thread_id: &str, update: &Value) {
+        self.handle_session_update_for_runtime(thread_id, None, update)
+            .await;
+    }
+
+    pub(super) async fn handle_session_update_for_runtime(
+        &self,
+        thread_id: &str,
+        source_runtime: Option<&Arc<ActiveRuntime>>,
+        update: &Value,
+    ) {
         if self.deletions.confirmed_thread(thread_id) {
             return;
         }
@@ -379,6 +401,124 @@ impl Antigravity {
             let normalized = projection::normalize_available_commands(list);
             self.record_available_commands(thread_id, normalized, supports_goal)
                 .await;
+            return;
+        }
+        if update["sessionUpdate"] == "current_mode_update" {
+            let mode = update["currentModeId"]
+                .as_str()
+                .or_else(|| update["modeId"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let Some(mode) = mode else {
+                return;
+            };
+            // 严格遵守全局锁序 `saved -> runtimes`；不依赖已有轮次，确保 0 轮新会话同样正确处理权限更新与保护。
+            let mut saved = self.saved.lock().await;
+            let rt_opt = match source_runtime {
+                Some(rt) => Some(rt.clone()),
+                None => self.runtimes.lock().await.get(thread_id).cloned(),
+            };
+            let prev_rt_mode = rt_opt.as_ref().map(|rt| rt.effective_permission_mode());
+            if let Some(rt) = &rt_opt {
+                rt.set_active_acp_mode(mode);
+            }
+            let next_rt_mode = rt_opt.as_ref().map(|rt| rt.effective_permission_mode());
+            let Some(c) = saved
+                .conversations
+                .get_mut(thread_id)
+                .filter(|c| c.can_accept_runtime_write())
+            else {
+                return;
+            };
+            let runtime_skip = rt_opt
+                .as_ref()
+                .is_some_and(|rt| rt.dangerously_skip_permissions);
+            // 用户要求（P0-4）：`agy acp --dangerously-skip-permissions` 在 ACP modes 中没有 bypassPermissions ID，
+            // 上报 `current_mode_update` 时会报常规模式（如 default/auto）；凡侧边会话、已选无限制会话或无限制运行时，
+            // 严禁覆写 `c.permission_mode`。仅普通模式真实变化时同步更新、递增 `permission_revision` 并广播设置变更。
+            if !c.is_side()
+                && !runtime_skip
+                && c.permission_mode.as_deref() != Some("bypassPermissions")
+                && matches!(mode, "default" | "accept-edits" | "auto")
+                && c.permission_mode.as_deref() != Some(mode)
+            {
+                c.permission_mode = Some(mode.to_owned());
+                c.permission_revision += 1;
+                let rev = c.permission_revision;
+                let instance_id = c.config.instance_id();
+                let (native_settings, _, _) =
+                    build_antigravity_native_permission_settings(Some(mode), rt_opt.as_deref());
+                if self.is_accepting()
+                    && let Ok(_gate) = self.lifecycle_gate.try_read()
+                {
+                    let _ = self.persist_locked(&mut saved, None).await;
+                }
+                saved.publish_now();
+                self.publish(json!({
+                    "method": "thread/settings/updated",
+                    "params": {
+                        "threadId": thread_id,
+                        "instanceId": instance_id,
+                        "permissionMode": mode,
+                        "permissionRevision": rev,
+                        "appliesTo": "immediate",
+                        "permissionPending": false,
+                        "nativeSettings": native_settings,
+                    }
+                }));
+            } else if !c.is_side()
+                && !runtime_skip
+                && c.permission_mode.as_deref() == Some("bypassPermissions")
+                && prev_rt_mode != next_rt_mode
+            {
+                // 待切入无限制（pending）期间若底层旧普通宿主在当轮内主动变更了常规模式，
+                // 保持会话目标权限与 revision 不变，同步刷新待生效原因与挂起审批的顶部同行提示。
+                let rev = c.permission_revision;
+                let instance_id = c.config.instance_id();
+                let (native_settings, is_pending, pending_reason) =
+                    build_antigravity_native_permission_settings(
+                        Some("bypassPermissions"),
+                        rt_opt.as_deref(),
+                    );
+                drop(saved);
+                let mut pending_requests_updated = false;
+                if let Some(rt) = &rt_opt {
+                    let eff = rt.effective_permission_mode();
+                    let mut requests = self.requests.lock().await;
+                    if let Some(map) = requests.get_mut(thread_id) {
+                        for pending in map.values_mut() {
+                            if let PendingRequestKind::Permission(mapped) = &mut pending.kind
+                                && !mapped.is_user_input
+                                && mapped.refresh_approval_header_hint(
+                                    projection::AgyPermissionRequestContext {
+                                        requested_mode: Some("bypassPermissions"),
+                                        runtime_skip_permissions: false,
+                                        runtime_effective_mode: Some(eff.as_str()),
+                                    },
+                                )
+                            {
+                                pending_requests_updated = true;
+                            }
+                        }
+                    }
+                }
+                if pending_requests_updated {
+                    self.requests_changed(thread_id).await;
+                }
+                self.publish(json!({
+                    "method": "thread/settings/updated",
+                    "params": {
+                        "threadId": thread_id,
+                        "instanceId": instance_id,
+                        "permissionMode": "bypassPermissions",
+                        "permissionRevision": rev,
+                        "appliesTo": if is_pending { "nextTurn" } else { "immediate" },
+                        "permissionPending": is_pending,
+                        "pendingReason": pending_reason,
+                        "nativeSettings": native_settings,
+                    }
+                }));
+            }
             return;
         }
         {
@@ -563,11 +703,8 @@ impl Antigravity {
                     "params": { "threadId": thread_id, "name": title, "title": title }
                 }));
             }
-            if !c.is_side()
-                && let Some(mode) = effect.mode_updated
-            {
-                c.permission_mode = Some(mode);
-            }
+            // `current_mode_update` 已在上方独立分支按 P0-4 规则处理（含无限制保护与 `permission_revision` 递增）。
+            let _ = effect.mode_updated;
             if update["sessionUpdate"] == "usage_update" && !c.compacting() {
                 let active = c.active_turn_id.as_deref() == turn_id.as_str() && turn_id.is_string();
                 record_usage_update(&mut c.turns[idx], update, &c.model, active, now);
@@ -1348,6 +1485,8 @@ impl Antigravity {
                         .await;
                 }
             }
+            self.settle_pending_permission_runtime_if_idle(thread_id)
+                .await;
             self.refresh_waits_after_yield(thread_id);
             publish_queue_changed(self.queue(thread_id), |event| self.publish(event)).await;
         }
@@ -1370,6 +1509,8 @@ impl Antigravity {
         let id = thread_id.to_owned();
         tokio::spawn(async move {
             service.sync_local_transcript_if_available(&id).await;
+            // 当本地转录核销掉最后一条后台命令、定时器或子代理等待回执后，若存在暂缓切换的旧权限组宿主，立即自动分离并转正。
+            service.settle_pending_permission_runtime_if_idle(&id).await;
         });
     }
 
@@ -1797,10 +1938,23 @@ impl Antigravity {
                 }
             }
         } else {
-            PendingRequestKind::Permission(projection::map_permission_request(
+            // 用户定稿（P2）：投影审批卡时携带当前会话目标权限与存活运行时生效模式，
+            // 用于在顶部身份行内联展示无限制强制询问或待生效原因（`approvalHeaderHint`）。
+            let requested_mode = self
+                .conversation(thread_id)
+                .await
+                .ok()
+                .and_then(|c| c.permission_mode);
+            let runtime_effective_mode = runtime.effective_permission_mode();
+            PendingRequestKind::Permission(projection::map_permission_request_with_context(
                 thread_id,
                 &request_id,
                 &req.params,
+                projection::AgyPermissionRequestContext {
+                    requested_mode: requested_mode.as_deref(),
+                    runtime_skip_permissions: runtime.dangerously_skip_permissions,
+                    runtime_effective_mode: Some(runtime_effective_mode.as_str()),
+                },
             ))
         };
         // 同一原生连接重放同一 RPC 时复用已有表单，不能清空草稿或重复答复。
@@ -2068,6 +2222,8 @@ impl Antigravity {
             .await;
         self.publish(json!({"method":"serverRequest/resolved","params":{"threadId":thread_id,"requestId":id}}));
         self.requests_changed(thread_id).await;
+        self.settle_pending_permission_runtime_if_idle(thread_id)
+            .await;
         Ok(())
     }
 

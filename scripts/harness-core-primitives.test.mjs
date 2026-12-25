@@ -41,7 +41,7 @@ import { sessionStatusPresentation } from "../assets/harness/session-status.js";
 import { canonicalSkillPathKey, decodeLocalSkillUri, isOpenableSkillPath, normalizeSkillFilePath } from "../assets/harness/skill-path.js";
 import { loadHarnessCss, parseCss } from "./harness-css-helper.mjs";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
-import { ensureWorkspaceTsHooks, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
+import { createFakeIndexedDb as createP0FakeIndexedDb, ensureWorkspaceTsHooks, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 
 ensureWorkspaceTsHooks();
 const REPO_ROOT = resolve(import.meta.dirname, "..");
@@ -5128,108 +5128,6 @@ test("[LP-0485] 切实例自动转内联前先同步附件禁用态，禁用时�
 // LPK-p0-consistent-tests-01：P0 一致单元补齐长期行为测试
 // 覆盖 LP-0149, LP-0321, LP-0322, LP-0759, LP-0760, LP-0185, LP-0796
 // ---------------------------------------------------------------------------
-
-function createP0FakeIndexedDb(stores, beforeCommit = null, hooks = {}) {
-  const db = {
-    onversionchange: null,
-    objectStoreNames: {
-      contains: name => Object.hasOwn(stores, name),
-    },
-    createObjectStore(name) {
-      if (!Object.hasOwn(stores, name)) stores[name] = new Map();
-      hooks.onCreateObjectStore?.(name);
-      return stores[name];
-    },
-    close() {
-      hooks.onClose?.();
-    },
-    transaction(_names, mode = "readwrite") {
-      hooks.onTransaction?.(mode);
-      const gate = typeof beforeCommit === "function" ? beforeCommit(mode) : null;
-      let settled = false;
-      let pendingReqs = 0;
-      const finish = () => {
-        if (settled || pendingReqs > 0) return;
-        settled = true;
-        tx.oncomplete?.();
-      };
-      const tryComplete = () => {
-        if (settled || pendingReqs > 0) return;
-        if (!beforeCommit) {
-          settled = true;
-          queueMicrotask(() => tx.oncomplete?.());
-        } else if (gate) {
-          gate.then(() => queueMicrotask(finish));
-        } else {
-          queueMicrotask(finish);
-        }
-      };
-      const scheduleRead = result => {
-        const req = { result, onsuccess: null };
-        pendingReqs++;
-        queueMicrotask(() => {
-          req.onsuccess?.();
-          pendingReqs--;
-          tryComplete();
-        });
-        return req;
-      };
-      const tx = {
-        oncomplete: null,
-        onerror: null,
-        onabort: null,
-        error: null,
-        abort() {
-          if (settled) return;
-          settled = true;
-          queueMicrotask(() => tx.onabort?.());
-        },
-        objectStore(name) {
-          const map = stores[name];
-          return {
-            get(key) {
-              return scheduleRead(map.get(key));
-            },
-            getAll() {
-              return scheduleRead([...map.values()]);
-            },
-            put(value, key) {
-              map.set(key, value);
-              return {};
-            },
-            delete(key) {
-              map.delete(key);
-              return {};
-            },
-            clear() {
-              map.clear();
-              return {};
-            },
-          };
-        },
-      };
-      queueMicrotask(tryComplete);
-      return tx;
-    },
-  };
-  return {
-    open() {
-      hooks.onOpen?.(db);
-      const req = { result: db, error: null, onsuccess: null, onerror: null, onupgradeneeded: null };
-      queueMicrotask(() => {
-        const openError = typeof hooks.nextOpenError === "function" ? hooks.nextOpenError() : null;
-        if (openError) {
-          req.error = openError;
-          req.onerror?.();
-          return;
-        }
-        if (hooks.upgradeNeeded) req.onupgradeneeded?.();
-        req.onsuccess?.();
-      });
-      return req;
-    },
-  };
-}
 
 test("[LP-0149] recovery-store.js::deleteOwnedReadCacheEntries 精准清理孤儿/单键/批量归属只读缓存且不误删其他 scope 或会话", async () => {
   // 对应旧用例：scripts/harness-ui-state/14-skeleton-scheduled-redesign.case.mjs:4410（[ARCH-R45 r45-16-3]）

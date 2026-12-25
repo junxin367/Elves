@@ -555,13 +555,13 @@ impl Antigravity {
         enabled: Option<&[String]>,
         include_occupancy: bool,
     ) {
-        let live: HashMap<String, String> = self
+        let live: HashMap<String, Arc<ActiveRuntime>> = self
             .runtimes
             .lock()
             .await
             .iter()
             .filter(|(_, rt)| rt.client.is_live())
-            .map(|(id, rt)| (id.clone(), rt.native_session_id.clone()))
+            .map(|(id, rt)| (id.clone(), rt.clone()))
             .collect();
         let configured_windows =
             crate::instance_settings::antigravity_context_window_map(&self.directory)
@@ -636,7 +636,10 @@ impl Antigravity {
                 continue;
             }
             let inst_id = c.config.instance_id();
-            let self_owned_now = live.get(&c.id).is_some_and(|sid| sid == &c.native_id)
+            let matched_live_rt = live
+                .get(&c.id)
+                .filter(|rt| rt.native_session_id == c.native_id);
+            let self_owned_now = matched_live_rt.is_some()
                 || self
                     .owned_sessions
                     .check(Some(&c.id), &inst_id, &c.native_id)
@@ -654,7 +657,7 @@ impl Antigravity {
                 inst_id.clone(),
                 Self::command_catalog_cwd_key(&c.config, &c.cwd),
             );
-            let has_live_rt = live.get(&c.id).is_some_and(|sid| sid == &c.native_id);
+            let has_live_rt = matched_live_rt.is_some();
             let mut view = c.view_with_capabilities(
                 waiting.contains_key(&c.id),
                 &self.epoch,
@@ -664,6 +667,11 @@ impl Antigravity {
                 instance_fork_history_support.get(&inst_id).copied(),
                 instance_side_support.get(&inst_id).copied(),
             );
+            let (native_settings, _, _) = build_antigravity_native_permission_settings(
+                c.permission_mode.as_deref(),
+                matched_live_rt.map(Arc::as_ref),
+            );
+            view["nativeSettings"] = native_settings;
             view["backgroundTaskItems"] =
                 json!(self.cached_live_background_task_items(c, has_live_rt, now_ms(),));
             crate::service_history::apply_waiting_requests(

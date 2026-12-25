@@ -4737,3 +4737,102 @@ test("前端 reportSendSubmitBlocked 仅上报白名单元数据并执行 1 秒�
     assert.equal(reports[1].body.hasProjectId, true);
   });
 });
+
+test("Antigravity P1：resolveComposerPermissionControlState 与 ComposerPermissionSelect 待生效说明及桌面「· 待生效」后缀渲染", async () => {
+  const [menusMod, rulesMod] = await loadModulesSequentially([
+    "/src/workspace/conversation/ComposerToolbarMenus.tsx",
+    "/src/protocol/composer/composer-rules.ts",
+  ]);
+  const React = (await import("react")).default;
+  const { renderToStaticMarkup } = await import("react-dom/server");
+
+  // 1) 无自定义 pendingReason 时，Antigravity 待生效说明统一以「本轮结束后自动生效。」收尾
+  const defaultPending = rulesMod.resolveComposerPermissionControlState({
+    backend: "antigravity",
+    creating: false,
+    permissionMode: "bypassPermissions",
+    buttonLabel: "无限制",
+    pendingMode: "bypassPermissions",
+    effectiveMode: "default",
+    effectiveLabel: "询问确认",
+    pendingReason: "",
+    supportedCount: 4,
+  });
+  assert.equal(defaultPending.showPendingNote, true);
+  assert.equal(defaultPending.pendingDescription, "已选“无限制”，待生效；当前“询问确认”。本轮结束后自动生效。");
+  assert.equal(defaultPending.triggerTitle, "已选“无限制”，待生效；当前“询问确认”。本轮结束后自动生效。");
+
+  // 2) 后端携带具体 pendingReason 时直接拼接该原因；原生已等于目标时不再显示待生效
+  const withReason = rulesMod.resolveComposerPermissionControlState({
+    backend: "antigravity",
+    creating: false,
+    permissionMode: "bypassPermissions",
+    buttonLabel: "无限制",
+    pendingMode: "bypassPermissions",
+    effectiveMode: "default",
+    effectiveLabel: "询问确认",
+    pendingReason: "当前轮次（含运行中引导）仍按“询问确认”执行，本轮结束后自动生效。",
+    supportedCount: 4,
+  });
+  assert.equal(withReason.showPendingNote, true);
+  assert.equal(withReason.pendingDescription, "已选“无限制”，待生效；当前“询问确认”。当前轮次（含运行中引导）仍按“询问确认”执行，本轮结束后自动生效。");
+
+  const settled = rulesMod.resolveComposerPermissionControlState({
+    backend: "antigravity",
+    creating: false,
+    permissionMode: "bypassPermissions",
+    buttonLabel: "无限制",
+    pendingMode: "bypassPermissions",
+    effectiveMode: "bypassPermissions",
+    effectiveLabel: "无限制",
+    pendingReason: "残留原因",
+    supportedCount: 4,
+  });
+  assert.equal(settled.showPendingNote, false);
+  assert.equal(settled.pendingDescription, undefined);
+
+  // 3) ComposerPermissionSelect 渲染 Antigravity 待生效态：桌面附带「· 待生效」且宽上限放宽至 180px，<=760px 折叠隐藏后缀
+  const agyPendingHtml = renderToStaticMarkup(
+    React.createElement(menusMod.ComposerPermissionSelect, {
+      backend: "antigravity",
+      visible: true,
+      permissionMode: "bypassPermissions",
+      supportedModes: ["default", "accept-edits", "auto", "bypassPermissions"],
+      pendingMode: "bypassPermissions",
+      effectiveMode: "default",
+      pendingReason: "",
+    }),
+  );
+  assert.match(agyPendingHtml, /data-permission-pending="true"/);
+  assert.match(agyPendingHtml, /data-role="permission-pending-suffix"/);
+  assert.match(agyPendingHtml, /· 待生效/);
+  assert.match(agyPendingHtml, /max-w-\[180px\]/);
+  assert.match(agyPendingHtml, /permission-pending-suffix[^"]*max-\[760px\]:hidden/);
+  assert.match(agyPendingHtml, /max-\[760px\]:w-7 max-\[760px\]:max-w-7/);
+  assert.match(agyPendingHtml, /已选“无限制”，待生效；当前“询问确认”。本轮结束后自动生效。/);
+
+  // 4) 非待生效态保持 150px 且不渲染待生效后缀；Claude 待生效态不附带 Antigravity 专属按钮后缀
+  const agyNormalHtml = renderToStaticMarkup(
+    React.createElement(menusMod.ComposerPermissionSelect, {
+      backend: "antigravity",
+      visible: true,
+      permissionMode: "bypassPermissions",
+      supportedModes: ["default", "accept-edits", "auto", "bypassPermissions"],
+    }),
+  );
+  assert.match(agyNormalHtml, /max-w-\[150px\]/);
+  assert.doesNotMatch(agyNormalHtml, /permission-pending-suffix/);
+
+  const claudePendingHtml = renderToStaticMarkup(
+    React.createElement(menusMod.ComposerPermissionSelect, {
+      backend: "claude",
+      visible: true,
+      permissionMode: "plan",
+      supportedModes: ["default", "acceptEdits", "plan"],
+      pendingMode: "plan",
+      effectiveMode: "default",
+    }),
+  );
+  assert.match(claudePendingHtml, /data-permission-pending="true"/);
+  assert.doesNotMatch(claudePendingHtml, /permission-pending-suffix/);
+});

@@ -674,11 +674,26 @@ function createDraftRecoveryHostHooks(
     deps.composer.notifyFailedRecoveries?.();
   };
 
-  const restorePrivateInputsHook = async (value?: any) => {
+  const restorePrivateInputsHook = async (
+    value?: any,
+    options?: {
+      readonly replace?: boolean;
+      readonly expected?: { readonly owner: string | null; readonly generation: string | null } | null;
+      readonly onAuthorizedScopeReady?: () => void;
+    },
+  ) => {
     const scope = privateInputScope(value) || resolveScope();
     if (!scope) return;
     const expectedGen = getRecoveryGen();
-    await recoveryStore.activate(scope, { replace: false });
+    // 对齐 6072e9be6 基线（draft-restore.js:199）：授权启动或新身份恢复时允许 replace=true 接管并清理磁盘上一次会话遗留的旧 owner，
+    // 防止 IndexedDB meta["owner"] 卡在旧设备作用域导致后续每次发送均抛 RecoveryAuthorizationError 误报“本地草稿存储不可用”；
+    // 携带 expected 快照时同步校验 CAS，同身份运行期重连（replace: false）则拒绝覆盖其他标签页已更换的新授权。
+    const hasExplicitExpected = Boolean(options && typeof options === "object" && "expected" in options);
+    const replace = typeof options?.replace === "boolean" ? options.replace : hasExplicitExpected ? Boolean(options?.expected) : true;
+    await recoveryStore.activate(scope, {
+      replace,
+      ...(hasExplicitExpected ? { expected: options?.expected ?? null } : {}),
+    });
     if (expectedGen !== getRecoveryGen()) return;
     scopeApi.set(scope);
     if (typeof sessionStorage !== "undefined") {
@@ -686,6 +701,7 @@ function createDraftRecoveryHostHooks(
         sessionStorage.setItem("elves-input-owner", scope);
       } catch {}
     }
+    options?.onAuthorizedScopeReady?.();
     // 用户要求（2026-12-09）：排队消息取回即为普通草稿，升级后自动清理旧版会话存储中的受限队列编辑残留。（LP-0491 按 6072e9be6 恢复）
     restoreQueuedEdits();
     const listed: any =

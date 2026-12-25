@@ -612,58 +612,71 @@ export function ComposerPermissionSelect(props: ComposerPermissionSelectExtended
 
   // 按 6072e9be6 恢复（LP-0171）：Claude 权限目录未就绪或读取失败时保留入口按钮供用户点击重新读取，仅非 Claude 空候选或显式不可见/侧边态隐藏。
   if (!visible || isSidePane || (view.options.length === 0 && backend !== "claude")) return null;
+  const showAntigravityPendingSuffix = backend === "antigravity" && controlState.showPendingNote;
 
   return (
-    <Select
-      ref={triggerRef}
-      ariaLabel={controlState.showPendingNote ? `选择会话权限，已选${view.buttonLabel}，待生效` : `选择会话权限，当前为${view.buttonLabel}`}
-      options={view.options}
-      value={view.displayMode}
-      allowEmpty
-      onValueChange={nextValue => onPermissionModeChange?.(nextValue)}
-      onOpenChange={open => {
-        if (open) onOpenIntent?.();
-      }}
-      triggerVariant="toolbar-ghost"
-      hideChevron
-      size="sm"
-      width="auto"
-      searchMode="off"
-      menuWidth={340}
-      popupAutoWidth={false}
-      popupMaxHeight={view.isCodex ? 360 : backend === "antigravity" ? 340 : 440}
-      title={view.isCodex ? "应如何批准 Codex 操作？" : undefined}
-      titleClassName="text-muted"
-      help={view.isCodex ? { label: "了解更多", href: "https://developers.openai.com/codex/agent-approvals-security" } : undefined}
-      popupHelpAfterTitle={view.isCodex}
-      note={noteText}
-      notePosition={view.isCodex ? "bottom" : "top"}
-      noteClassName={view.isCodex ? "mt-[var(--menu-padding,4px)] border-t border-menu-divider" : "mx-2 mb-1 border-b border-menu-divider"}
-      side="top"
-      disabled={controlState.disabled}
-      menuClassName={cn("composer-permissions-popup", `composer-${backend}-permissions-popup`)}
-      className={cn(
-        // 按 v0.1.3 基线还原（UIP-0216 桌面与手机连带）：过渡沿用 Select toolbar-ghost 的全局 button 0.15s ease，<=760px 同步重置四边内边距为 0（对齐 style.css:4094）
-        "permission-button min-h-[30px] max-w-[150px] gap-[5px] rounded-[7px] px-1.5 py-1 text-[length:var(--control-font-size-md,13px)] whitespace-nowrap",
-        "max-[760px]:h-9 max-[760px]:w-7 max-[760px]:max-w-7 max-[760px]:gap-0 max-[760px]:p-0",
-        // 提权模式在常态、悬停与菜单展开态（aria-expanded=true）均保持警示色，不被 toolbar-ghost 的 text-fg 覆盖。
-        view.elevatedActive
-          ? "text-[color:var(--permission-elevated-color)] hover:not-disabled:text-[color:var(--permission-elevated-color)] aria-[expanded=true]:text-[color:var(--permission-elevated-color)]"
-          : "text-muted aria-[expanded=true]:text-fg",
-      )}
-      renderValue={() => (
-        <span
-          title={controlState.triggerTitle}
-          data-permission-pending={String(controlState.showPendingNote)}
-          data-permission-mode={view.displayMode}
-          data-saving={String(controlState.saving)}
-          aria-busy={controlState.saving}
-          className="inline-flex min-w-0 items-center gap-[5px] max-[760px]:gap-0"
-        >
-          <Icon name={view.selectedDef ? resolvePermissionIconName(view.selectedDef) : "shield"} size={16} className="shrink-0" />
-          <span className="permission-button-label min-w-0 truncate max-[760px]:hidden">{view.buttonLabel}</span>
-        </span>
-      )}
-    />
+    <ComposerHoverTooltip content={controlState.triggerTitle} className="shrink-0">
+      <Select
+        ref={triggerRef}
+        ariaLabel={controlState.showPendingNote ? `选择会话权限，已选${view.buttonLabel}，待生效` : `选择会话权限，当前为${view.buttonLabel}`}
+        options={view.options}
+        value={view.displayMode}
+        allowEmpty
+        onValueChange={nextValue => onPermissionModeChange?.(nextValue)}
+        onOpenChange={open => {
+          if (open) onOpenIntent?.();
+        }}
+        triggerVariant="toolbar-ghost"
+        hideChevron
+        size="sm"
+        width="auto"
+        searchMode="off"
+        menuWidth={340}
+        popupAutoWidth={false}
+        popupMaxHeight={view.isCodex ? 360 : backend === "antigravity" ? 340 : 440}
+        title={view.isCodex ? "应如何批准 Codex 操作？" : undefined}
+        titleClassName="text-muted"
+        help={view.isCodex ? { label: "了解更多", href: "https://developers.openai.com/codex/agent-approvals-security" } : undefined}
+        popupHelpAfterTitle={view.isCodex}
+        note={noteText}
+        notePosition={view.isCodex ? "bottom" : "top"}
+        noteClassName={view.isCodex ? "mt-[var(--menu-padding,4px)] border-t border-menu-divider" : "mx-2 mb-1 border-b border-menu-divider"}
+        side="top"
+        disabled={controlState.disabled}
+        menuClassName={cn("composer-permissions-popup", `composer-${backend}-permissions-popup`)}
+        className={cn(
+          // 按 v0.1.3 基线还原（UIP-0216 桌面与手机连带）：过渡沿用 Select toolbar-ghost 的全局 button 0.15s ease，<=760px 同步重置四边内边距为 0（对齐 style.css:4094）；
+          // 用户要求（P1 方案 A）：Antigravity 待生效态桌面按钮同行附带「· 待生效」后缀时最大宽度放宽至 180px（常态 150px），<=760px 仍折叠为 28×36px 纯图标不挤压同行控件。
+          "permission-button min-h-[30px] gap-[5px] rounded-[7px] px-1.5 py-1 text-[length:var(--control-font-size-md,13px)] whitespace-nowrap",
+          showAntigravityPendingSuffix ? "max-w-[180px]" : "max-w-[150px]",
+          "max-[760px]:h-9 max-[760px]:w-7 max-[760px]:max-w-7 max-[760px]:gap-0 max-[760px]:p-0",
+          // 提权模式在常态、悬停与菜单展开态（aria-expanded=true）均保持警示色，不被 toolbar-ghost 的 text-fg 覆盖。
+          view.elevatedActive
+            ? "text-[color:var(--permission-elevated-color)] hover:not-disabled:text-[color:var(--permission-elevated-color)] aria-[expanded=true]:text-[color:var(--permission-elevated-color)]"
+            : "text-muted aria-[expanded=true]:text-fg",
+        )}
+        renderValue={() => (
+          <span
+            title={controlState.triggerTitle}
+            data-permission-pending={String(controlState.showPendingNote)}
+            data-permission-mode={view.displayMode}
+            data-saving={String(controlState.saving)}
+            aria-busy={controlState.saving}
+            className="inline-flex min-w-0 items-center gap-[5px] max-[760px]:gap-0"
+          >
+            <Icon name={view.selectedDef ? resolvePermissionIconName(view.selectedDef) : "shield"} size={16} className="shrink-0" />
+            <span className="permission-button-label min-w-0 truncate max-[760px]:hidden">{view.buttonLabel}</span>
+            {showAntigravityPendingSuffix ? (
+              <span
+                data-role="permission-pending-suffix"
+                className="permission-pending-suffix shrink-0 text-[11.5px] font-normal text-muted max-[760px]:hidden"
+              >
+                · 待生效
+              </span>
+            ) : null}
+          </span>
+        )}
+      />
+    </ComposerHoverTooltip>
   );
 }

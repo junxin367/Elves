@@ -1568,6 +1568,7 @@ mod tests {
                 supports_embedded_context: false,
                 supports_steering: false,
                 dangerously_skip_permissions: false,
+                active_acp_mode: std::sync::RwLock::new("default".into()),
             });
             let mut conv = base.clone();
             conv.id = tid.clone();

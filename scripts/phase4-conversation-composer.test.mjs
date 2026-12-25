@@ -19981,3 +19981,427 @@ test("已发送消息行内编辑富标签反解析、跨项目绝对路径受�
     recoveryCtrl.dispose();
   }
 });
+
+test("Antigravity P0-1/P0-2/P0-3：新建权限回退实例默认、首次点默认同值落盘、已有会话发送不传 permissionMode 与创建交接保真", async () => {
+  const [composerMod, auxMod] = await Promise.all([
+    importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/composerController.ts"),
+    importWorkspaceModule("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts"),
+  ]);
+
+  // 1) P0-1：resolveCreationPermissionModePayload 对 Antigravity 采纳合法实例默认展示值，目录未就绪或非法值返回 undefined（绝不硬编码 "default"）
+  assert.equal(
+    composerMod.resolveCreationPermissionModePayload({
+      backend: "antigravity",
+      capabilities: { sessionPermissions: true },
+      explicitDraftPermission: null,
+      resolvedRememberedPermission: null,
+      displayPermissionMode: "bypassPermissions",
+    }),
+    "bypassPermissions",
+    "无显式/记忆选择时应采纳当前已加载的合法实例默认展示值 bypassPermissions",
+  );
+  assert.equal(
+    composerMod.resolveCreationPermissionModePayload({
+      backend: "antigravity",
+      capabilities: { sessionPermissions: true },
+      explicitDraftPermission: null,
+      resolvedRememberedPermission: null,
+      displayPermissionMode: "",
+    }),
+    undefined,
+    "权限目录尚未加载完时应返回 undefined 交由后端读取实例默认，绝不塞入 default",
+  );
+  assert.equal(
+    composerMod.resolveCreationPermissionModePayload({
+      backend: "antigravity",
+      capabilities: { sessionPermissions: true },
+      explicitDraftPermission: null,
+      resolvedRememberedPermission: null,
+      displayPermissionMode: "invalid-mode",
+    }),
+    undefined,
+    "非法展示值不得被降级成 default",
+  );
+  assert.equal(
+    composerMod.resolveCreationPermissionModePayload({
+      backend: "antigravity",
+      capabilities: { sessionPermissions: true },
+      explicitDraftPermission: "auto",
+      resolvedRememberedPermission: "accept-edits",
+      displayPermissionMode: "bypassPermissions",
+    }),
+    "auto",
+    "显式草稿选择优先级最高",
+  );
+  assert.equal(
+    composerMod.resolveCreationPermissionModePayload({
+      backend: "antigravity",
+      capabilities: { sessionPermissions: true },
+      explicitDraftPermission: null,
+      resolvedRememberedPermission: "accept-edits",
+      displayPermissionMode: "bypassPermissions",
+    }),
+    "accept-edits",
+    "共享记忆选择优先于实例默认展示值",
+  );
+
+  // 2) P0-1：新建页仅展示实例默认值（hasExplicitNewChatChoice=false）时，首次手点当前同值必须成功落盘草稿与共享记忆，二次点击仍幂等返回 false
+  let hasExplicitChoice = false;
+  let currentMode = "bypassPermissions";
+  const persisted = [];
+  const remembered = [];
+  const ctrl = auxMod.createPermissionModeController({
+    getContext: () => ({
+      authScope: "scope-agy-p0",
+      backend: "antigravity",
+      instanceId: "antigravity:local",
+      creating: true,
+      threadId: null,
+      currentMode,
+      hasExplicitNewChatChoice: hasExplicitChoice,
+    }),
+    persistNewChatDraftPermission: patch => {
+      persisted.push(patch);
+      currentMode = patch.permissionMode;
+      hasExplicitChoice = true;
+    },
+    rememberNewChat: patch => {
+      remembered.push(patch);
+    },
+    setThreadPermissionMode: async () => ({ appliesTo: "immediate" }),
+    onConfirmedThreadPermission: () => {},
+    showNotice: () => {},
+  });
+  assert.equal(await ctrl.change("bypassPermissions"), true, "未显式落盘的新建默认展示同值首次点击必须落盘");
+  assert.deepEqual(persisted, [{ permissionMode: "bypassPermissions", permissionBackend: "antigravity" }]);
+  assert.deepEqual(remembered, [{ permissionMode: "bypassPermissions" }]);
+  assert.equal(await ctrl.change("bypassPermissions"), false, "落盘后再次选择同一权限必须幂等返回 false");
+  assert.equal(persisted.length, 1);
+  assert.equal(remembered.length, 1);
+
+  // 2b) P0-2 & P1-1 边界：新建页权限目录尚未加载完时 resolveNewChatPermissionMode 返回 ""（不误传 "default" 覆盖实例默认无限制）；
+  //     重置新建草稿（resetNewChatChoice）且外部记忆未落盘时，再次点击默认同值可重新落盘
+  assert.equal(auxMod.resolveNewChatPermissionMode("antigravity", false, null, undefined, null, [], ""), "", "权限目录未就绪时必须返回空串而非硬编码 default");
+  assert.equal(
+    auxMod.resolveNewChatPermissionMode("antigravity", false, null, undefined, null, ["default", "bypassPermissions"], "bypassPermissions"),
+    "bypassPermissions",
+    "权限目录就绪后返回实例默认 bypassPermissions",
+  );
+  hasExplicitChoice = false;
+  ctrl.resetNewChatChoice();
+  assert.equal(await ctrl.change("bypassPermissions"), true, "resetNewChatChoice 重置后应允许再次点击默认同值落盘");
+  assert.equal(persisted.length, 2);
+
+  // 3) P0-2：已有会话（creating=false）无论是普通直发、运行中引导还是入队，请求载荷绝不得携带 UI 派生的 permissionMode
+  for (const sendCase of [
+    { label: "直发", running: false, draftExtra: {} },
+    { label: "运行中引导", running: true, draftExtra: { sendMode: "steer" } },
+    { label: "运行中入队", running: true, draftExtra: { queueOnly: true } },
+  ]) {
+    const fx = await createSendAuxTestFixture({
+      callImpl: async () => ({ state: "completed", result: { ok: true, threadId: "t-agy-existing" } }),
+    });
+    if (sendCase.running) {
+      fx.liveStore.getState().ingestStatus("t-agy-existing", { status: { type: "active" } });
+    }
+    const out = await fx.composer.submitMessage({
+      ownerKey: "main",
+      creating: false,
+      threadId: "t-agy-existing",
+      backend: "antigravity",
+      instanceId: "antigravity:local",
+      capabilities: { sessionPermissions: true, sessionSendMode: true },
+      connected: true,
+      draft: {
+        text: `测试${sendCase.label}`,
+        permissionMode: "default",
+        ...sendCase.draftExtra,
+      },
+    });
+    assert.equal(out.status === "completed" || out.status === "queued", true, `${sendCase.label} 应发送成功`);
+    assert.equal(fx.calls.length, 1);
+    assert.equal(fx.calls[0].reqPath, "/api/action/send");
+    assert.equal(Object.hasOwn(fx.calls[0].payload, "permissionMode"), false, `${sendCase.label} 发送载荷绝不得携带 permissionMode`);
+    fx.composer.dispose();
+  }
+
+  // 4) P0-3：buildPendingCreatedThreadHandover 保留新建 permissionMode，防首个 /api/read/thread 回包前权限按钮闪回默认
+  const server = await getComposerSsrServer();
+  const rootMod = await server.ssrLoadModule("/src/workspace/WorkspaceRootApp.tsx");
+  assert.equal(typeof rootMod.buildPendingCreatedThreadHandover, "function");
+  const handover = rootMod.buildPendingCreatedThreadHandover({
+    threadId: "t-agy-handover-1",
+    backend: "antigravity",
+    instanceId: "antigravity:local",
+    projectId: "proj-1",
+    permissionMode: "bypassPermissions",
+    submittedDraft: { text: "新会话首句", attachments: [], quotes: [], inlineQuotes: [], fileMentions: [], skills: [] },
+    projects: [{ id: "proj-1", name: "Elves", cwd: "E:/code" }],
+    instances: [{ id: "antigravity:local" }],
+  });
+  assert.equal(handover.permissionMode, "bypassPermissions", "创建交接快照必须保留本次新建权限模式");
+});
+
+test("Antigravity P1：setThreadPermissionMode 透传 nativeSettings/pendingReason 且 createPermissionModeController 输出方案 A 定稿 Toast", async () => {
+  const [{ createComposerCatalogController }, auxMod, storesMod] = await Promise.all([
+    importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/composerCatalogController.ts"),
+    importWorkspaceModule("apps/elves-workspace/src/workspace/useWorkspaceRootAux.ts"),
+    importWorkspaceModule("apps/elves-workspace/src/stores/index.ts"),
+  ]);
+
+  const liveStore = storesMod.createThreadLiveStore();
+  const pendingNativeSettings = {
+    permissionMode: "default",
+    changes: {
+      permissionMode: {
+        requested: "bypassPermissions",
+        state: "pending",
+        reason: "当前轮次（含运行中引导）仍按“询问确认”执行，本轮结束后自动生效。",
+      },
+    },
+  };
+  const cat = createComposerCatalogController({
+    threadLiveStore: liveStore,
+    transport: {
+      requestJson: async () => ({
+        state: "completed",
+        result: {
+          threadId: "t-agy-p1",
+          instanceId: "antigravity:local",
+          permissionMode: "bypassPermissions",
+          permissionRevision: 2,
+          appliesTo: "nextTurn",
+          permissionPending: true,
+          pendingReason: "当前轮次（含运行中引导）仍按“询问确认”执行，本轮结束后自动生效。",
+          nativeSettings: pendingNativeSettings,
+        },
+      }),
+    },
+  });
+
+  const savedResult = await cat.setThreadPermissionMode("t-agy-p1", "antigravity:local", "bypassPermissions");
+  assert.equal(savedResult.permissionPending, true);
+  assert.equal(savedResult.pendingReason, "当前轮次（含运行中引导）仍按“询问确认”执行，本轮结束后自动生效。");
+  assert.deepEqual(savedResult.nativeSettings, pendingNativeSettings);
+  assert.deepEqual(
+    liveStore.getState().byThreadId["t-agy-p1"]?.thread?.nativeSettings,
+    pendingNativeSettings,
+    "setThreadPermissionMode 须将 nativeSettings 同步入 liveStore",
+  );
+
+  const notices = [];
+  let currentMode = "default";
+  let nextMockResult = {
+    appliesTo: "nextTurn",
+    permissionPending: true,
+    pendingReason: "当前轮次（含运行中引导）仍按“询问确认”执行，本轮结束后自动生效。",
+  };
+  const ctrl = auxMod.createPermissionModeController({
+    getContext: () => ({
+      authScope: "scope-agy-p1",
+      backend: "antigravity",
+      instanceId: "antigravity:local",
+      creating: false,
+      threadId: "t-agy-p1",
+      currentMode,
+    }),
+    persistNewChatDraftPermission: () => {},
+    rememberNewChat: () => {},
+    setThreadPermissionMode: async () => nextMockResult,
+    onConfirmedThreadPermission: (_id, mode) => {
+      currentMode = mode;
+    },
+    showNotice: (msg, isErr) => notices.push({ msg, isErr: Boolean(isErr) }),
+  });
+
+  // 1) 带后端 pendingReason
+  await ctrl.change("bypassPermissions");
+  assert.deepEqual(notices.at(-1), {
+    msg: "已保存为“无限制”；当前轮次（含运行中引导）仍按“询问确认”执行，本轮结束后自动生效。",
+    isErr: false,
+  });
+
+  // 2) 未带 pendingReason 时兜底「本轮结束后自动生效。」
+  nextMockResult = { appliesTo: "nextTurn", permissionPending: true };
+  await ctrl.change("default");
+  assert.deepEqual(notices.at(-1), {
+    msg: "已保存为“询问确认”；本轮结束后自动生效。",
+    isErr: false,
+  });
+
+  // 3) 空闲切换立即生效
+  nextMockResult = { appliesTo: "immediate", permissionPending: false };
+  await ctrl.change("bypassPermissions");
+  assert.deepEqual(notices.at(-1), { msg: "会话权限已生效。", isErr: false });
+});
+
+test("Antigravity P2：approvalHeaderHint 映射零增高不污染正文副标题，审批卡顶栏左侧同行内联单行省略且右侧控件 shrink-0", async () => {
+  const React = (await import("react")).default;
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const { projectDockEntries } = await importWorkspaceModule("apps/elves-workspace/src/workspace/workspaceViewProjectors.ts");
+  const server = await getComposerSsrServer();
+  const [actionPartsMod, uiMod] = await Promise.all([
+    server.ssrLoadModule("/src/workspace/conversation/ApprovalActionParts.tsx"),
+    server.ssrLoadModule("@elves/ui"),
+  ]);
+
+  // 1) 携带 approvalHeaderHint 且无显式 approvalDescription 时：仅写入 headerHint，不得把兜底 reason 塞入 description/reason
+  const hintEntry = {
+    id: "req-agy-hint-1",
+    method: "item/commandExecution/requestApproval",
+    kind: "command",
+    threadId: "t-agy-p2",
+    isElicitation: false,
+    status: "pending",
+    params: {
+      approvalCategory: "command",
+      approvalTitle: "允许运行此命令？",
+      approvalHeaderHint: "由本地 PreToolUse 钩子要求确认",
+      reason: "由本地 PreToolUse 钩子要求确认",
+      command: "rm -rf ./dist",
+    },
+  };
+  const projectedHint = projectDockEntries([hintEntry], []).approvals[0];
+  assert.equal(projectedHint.headerHint, "由本地 PreToolUse 钩子要求确认");
+  assert.equal(projectedHint.description, undefined, "有 approvalHeaderHint 且无显式 approvalDescription 时不得回退 p.reason 到 description");
+  assert.equal(projectedHint.reason, undefined, "有 approvalHeaderHint 时不得保留重复 reason 触发正文副标题");
+
+  // 2) 未携带 approvalHeaderHint 的 Codex/Claude 命令审批：原有 reason -> description 推导零回归
+  const legacyEntry = {
+    id: "req-codex-legacy-1",
+    method: "item/commandExecution/requestApproval",
+    kind: "command",
+    threadId: "t-codex-p2",
+    isElicitation: false,
+    status: "pending",
+    params: {
+      approvalCategory: "command",
+      approvalTitle: "允许运行此命令？",
+      reason: "需要修改工作区外文件",
+      command: "cat /etc/hosts",
+    },
+  };
+  const projectedLegacy = projectDockEntries([legacyEntry], []).approvals[0];
+  assert.equal(projectedLegacy.headerHint, undefined);
+  assert.equal(projectedLegacy.description, "需要修改工作区外文件");
+  assert.equal(projectedLegacy.reason, "需要修改工作区外文件");
+
+  // 3) SSR 验证 ApprovalCardHeaderRow + ApprovalCardBodyDetails：
+  //    原因提示内联在顶部 .approval-identity（不含「无限制模式：」前缀），正文标题下无 .approval-reason，右侧 .approval-deck-controls 保持 shrink-0
+  const identity = actionPartsMod.resolveApprovalIdentity(projectedHint.kind);
+  const renderedHtml = renderToStaticMarkup(
+    React.createElement(
+      uiMod.TooltipProvider,
+      { delay: 300 },
+      React.createElement(
+        React.Fragment,
+        null,
+        React.createElement(actionPartsMod.ApprovalCardHeaderRow, {
+          approval: projectedHint,
+          identity,
+          deckEntries: [
+            { id: projectedHint.id, kind: "approval" },
+            { id: "req-agy-hint-2", kind: "approval" },
+          ],
+          safeDeckIdx: 0,
+          totalApprovalCount: 2,
+          onSelectDeckRequest: () => {},
+          onCollapse: () => {},
+        }),
+        React.createElement(actionPartsMod.ApprovalCardBodyDetails, {
+          approval: projectedHint,
+        }),
+      ),
+    ),
+  );
+  assert.match(renderedHtml, /approval-identity flex min-w-0 flex-1/);
+  assert.match(renderedHtml, /approval-kind-label shrink-0">终端<\/span>/);
+  assert.match(renderedHtml, /data-role="approval-header-hint"/);
+  assert.match(renderedHtml, /approval-inline-hint-text min-w-0 truncate text-muted">由本地 PreToolUse 钩子要求确认<\/span>/);
+  assert.doesNotMatch(renderedHtml, /无限制模式：/, "顶栏内联提示严禁拼接权限模式前缀");
+  assert.doesNotMatch(renderedHtml, /class="approval-reason/, "headerHint 承载原因时标题下不得再多渲染一行 .approval-reason");
+  assert.match(renderedHtml, /approval-deck-controls ml-auto flex shrink-0/);
+});
+
+test("Antigravity TC-01 回归：create 回包 permissionMode 透传交接快照，且早期无 permissionMode 局部 threadSlice.thread 到达时不闪回询问确认", async () => {
+  const { createComposerController } = await importWorkspaceModule("apps/elves-workspace/src/workspace/runtime/composerController.ts");
+  const { createReceiptStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/receiptStore.ts");
+  const { createThreadLiveStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/threadLiveStore.ts");
+  const { useSessionStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/sessionStore.ts");
+  const server = await getComposerSsrServer();
+  const { buildPendingCreatedThreadHandover, resolveCurrentCreatedHandover } = await server.ssrLoadModule("/src/workspace/WorkspaceRootApp.tsx");
+
+  // 1) 冷刷新极速发送（前端未显式传 permissionMode）时，create 回包的 permissionMode="bypassPermissions" 必须透传给 onAccepted 与 outcome
+  let acceptedSnapshot = null;
+  const ctrl = createComposerController({
+    transport: {
+      requestJson: async reqPath => {
+        assert.equal(reqPath, "/api/action/create");
+        return {
+          state: "completed",
+          result: {
+            ok: true,
+            threadId: "antigravity-tc01-created",
+            turnId: "turn-1",
+            deliveryState: "accepted",
+            permissionMode: "bypassPermissions",
+          },
+        };
+      },
+      getAuthScope: () => '["dev-tc01",1]',
+      randomId: () => `rcpt-tc01-${Math.random().toString(16).slice(2, 8)}`,
+    },
+    receiptStore: createReceiptStore(),
+    threadLiveStore: createThreadLiveStore(),
+    sessionStore: useSessionStore,
+    recoveryStore: null,
+  });
+
+  try {
+    const outcome = await ctrl.submitMessage({
+      creating: true,
+      threadId: null,
+      backend: "antigravity",
+      instanceId: "antigravity:wsl:test",
+      capabilities: { antigravitySessions: true, sessionPermissions: true },
+      draft: { text: "冷刷新极速发送" },
+      onAccepted: info => {
+        acceptedSnapshot = info;
+      },
+    });
+    assert.equal(outcome.status, "completed");
+    assert.equal(acceptedSnapshot?.threadId, "antigravity-tc01-created");
+    assert.equal(acceptedSnapshot?.permissionMode, "bypassPermissions", "onAccepted 必须携带服务端 create 回包解析出的 permissionMode");
+    assert.equal(outcome.permissionMode, "bypassPermissions", "SubmitMessageOutcome 必须同步携带服务端 create 回包的 permissionMode");
+
+    // 2) 早期实时事件先于 /api/read/thread 创建了不含 permissionMode 的局部 threadSlice.thread 时，
+    //    currentCreatedHandover 仍持续提供 handoverPermissionMode，直至权威 threadMeta.permissionMode 到达才让权
+    const handover = buildPendingCreatedThreadHandover({
+      threadId: "antigravity-tc01-created",
+      authEpoch: 1,
+      backend: "antigravity",
+      instanceId: "antigravity:wsl:test",
+      permissionMode: acceptedSnapshot?.permissionMode ?? undefined,
+      submittedDraft: { text: "冷刷新极速发送", skills: [], fileMentions: [], inlineQuotes: [], quotes: [], attachments: [] },
+      projects: [],
+      instances: [],
+    });
+    const activeDuringPartialLiveEvent = resolveCurrentCreatedHandover({
+      creating: false,
+      selectedThreadId: "antigravity-tc01-created",
+      pendingCreatedThread: handover,
+      authEpoch: 1,
+    });
+    const partialThreadMeta = { id: "antigravity-tc01-created", status: "running" };
+    const effectiveDuringPartial =
+      (typeof partialThreadMeta.permissionMode === "string" && partialThreadMeta.permissionMode) || activeDuringPartialLiveEvent?.permissionMode;
+    assert.equal(effectiveDuringPartial, "bypassPermissions", "早期局部 threadSlice.thread 缺少 permissionMode 时绝不得闪回 default");
+
+    const authoritativeThreadMeta = { id: "antigravity-tc01-created", status: "running", permissionMode: "auto" };
+    const effectiveAfterRead =
+      (typeof authoritativeThreadMeta.permissionMode === "string" && authoritativeThreadMeta.permissionMode) || activeDuringPartialLiveEvent?.permissionMode;
+    assert.equal(effectiveAfterRead, "auto", "权威 /api/read/thread 返回 permissionMode 后立即让权给服务端真值");
+  } finally {
+    ctrl.dispose();
+  }
+});

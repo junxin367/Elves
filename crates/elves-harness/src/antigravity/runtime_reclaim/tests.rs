@@ -943,6 +943,7 @@ async fn spawn_shared_host_with_sessions(
             supports_embedded_context: false,
             supports_steering: false,
             dangerously_skip_permissions: false,
+            active_acp_mode: std::sync::RwLock::new("default".into()),
         });
         let mut conv = base_conv.clone();
         conv.id = tid.clone();

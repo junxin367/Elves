@@ -88,6 +88,8 @@ pub(crate) struct ApprovalViewSpec {
     pub category: &'static str, // "command" | "file" | "network" | "mcp"
     pub title: String,
     pub description: Option<String>,
+    /// 用户定稿（2026-12-25）：顶部身份行（如“终端 / 文件修改”）同行内联原因提示，不单独占副标题行。
+    pub header_hint: Option<String>,
     pub risk_level: &'static str, // "normal" | "high"
     pub default_to_no: bool,
     pub command: Option<String>,
@@ -113,6 +115,16 @@ impl ApprovalViewSpec {
                 params.insert("approvalDescription".into(), json!(desc));
             } else {
                 params.remove("approvalDescription");
+            }
+            if let Some(hint) = self
+                .header_hint
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                params.insert("approvalHeaderHint".into(), json!(hint));
+            } else {
+                params.remove("approvalHeaderHint");
             }
             params.insert("riskLevel".into(), json!(self.risk_level));
             if self.default_to_no {
@@ -633,6 +645,7 @@ fn build_codex_command_or_network_view(params: &Value) -> ApprovalViewSpec {
         category,
         title,
         description,
+        header_hint: None,
         risk_level: "normal",
         default_to_no: false,
         command,
@@ -713,6 +726,7 @@ fn build_codex_file_change_view(
         category: "file",
         title: "允许修改以下文件？".to_owned(),
         description,
+        header_hint: None,
         risk_level: "normal",
         default_to_no: false,
         command: None,
@@ -766,6 +780,7 @@ fn build_codex_permissions_view(params: &Value) -> ApprovalViewSpec {
         category: "permission",
         title: "允许授予请求的权限？".to_owned(),
         description,
+        header_hint: None,
         risk_level: "normal",
         default_to_no: false,
         command: None,
@@ -923,6 +938,7 @@ fn build_codex_mcp_tool_view(params: &Value) -> Option<ApprovalViewSpec> {
         category: "mcp",
         title,
         description,
+        header_hint: None,
         risk_level,
         default_to_no: false,
         command: None,
@@ -1094,6 +1110,7 @@ pub(crate) fn build_claude_tool_approval_view(request: &Value) -> ApprovalViewSp
         category,
         title,
         description,
+        header_hint: None,
         risk_level: if default_to_no { "high" } else { "normal" },
         default_to_no,
         command,
@@ -1270,6 +1287,156 @@ pub(crate) fn format_agy_auto_review_reason(params: &Value) -> Option<(String, b
         _ => "自动模式升级人工确认".to_owned(),
     };
     Some((reason, true))
+}
+
+/// Antigravity 权限模式中文短名映射（供待生效原因提示与审批卡内联原因共用）。
+pub(crate) fn agy_permission_short_label(mode: &str) -> &'static str {
+    match mode.trim() {
+        "accept-edits" => "自动编辑",
+        "auto" => "自动执行",
+        "bypassPermissions" => "无限制",
+        _ => "询问确认",
+    }
+}
+
+fn detect_agy_meta_force_ask_hint(params: &Value) -> Option<String> {
+    let mut has_hook = false;
+    let mut has_admin = false;
+    let mut has_ask_rule = false;
+
+    for meta in [
+        params.pointer("/_meta/antigravity"),
+        params.pointer("/toolCall/_meta/antigravity"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_object)
+    {
+        if let Some(admin_val) = meta.get("adminControls") {
+            let active_admin = match admin_val {
+                Value::Bool(b) => *b,
+                Value::Object(obj) => !obj.is_empty(),
+                Value::String(s) => !s.trim().is_empty(),
+                _ => false,
+            };
+            if active_admin {
+                has_admin = true;
+            }
+        }
+        for key in [
+            "hook",
+            "hookName",
+            "permissionReason",
+            "reason",
+            "policy",
+            "rule",
+        ] {
+            let Some(val) = meta.get(key).and_then(non_empty_str) else {
+                continue;
+            };
+            let lower = val.to_ascii_lowercase();
+            let is_free_text_reason = key == "reason";
+            if matches!(key, "hook" | "hookName")
+                || lower.contains("force_ask")
+                || lower.contains("pretooluse")
+                || (!is_free_text_reason && lower.contains("hook"))
+            {
+                has_hook = true;
+            } else if lower.contains("admincontrols")
+                || (!is_free_text_reason && lower.contains("admin"))
+            {
+                has_admin = true;
+            } else if !is_free_text_reason && (lower.contains("ask") || lower.contains("rule")) {
+                has_ask_rule = true;
+            }
+        }
+    }
+
+    if has_hook {
+        Some("命中本地 PreToolUse 钩子强制询问（force_ask），需单次确认".to_owned())
+    } else if has_admin {
+        Some("受组织管理员权限上限（AdminControls）约束，需确认".to_owned())
+    } else if has_ask_rule {
+        Some("命中本地 Ask 规则保护，需单次确认".to_owned())
+    } else {
+        None
+    }
+}
+
+pub(crate) fn is_agy_sensitive_protected_path(path: &str) -> bool {
+    let normalized = path.trim().replace('\\', "/").to_ascii_lowercase();
+    let trimmed = normalized.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return false;
+    }
+    const SEGMENTS: &[&str] = &["/.gemini/", "/.vscode/", "/.git/", "/.agents/", "/.elves/"];
+    const EXACT_OR_SUFFIX_DIRS: &[&str] = &[
+        ".gemini",
+        ".gemini/config",
+        ".vscode",
+        ".git",
+        ".agents",
+        ".elves",
+    ];
+    const PREFIXES: &[&str] = &[
+        ".gemini/",
+        "~/.gemini/",
+        ".vscode/",
+        ".git/",
+        ".agents/",
+        ".elves/",
+    ];
+    SEGMENTS.iter().any(|seg| normalized.contains(seg))
+        || PREFIXES.iter().any(|prefix| normalized.starts_with(prefix))
+        || EXACT_OR_SUFFIX_DIRS
+            .iter()
+            .any(|dir| trimmed == *dir || trimmed.ends_with(&format!("/{dir}")))
+}
+
+/// 解析 Antigravity 审批卡顶部同行内联原因提示（`approvalHeaderHint`）。
+///
+/// 用户定稿要求（2026-12-25）：
+/// - 原因提示内联在审批卡顶部身份行（如“终端 / 文件修改”同行），不单独占用副标题行；
+/// - 严禁包含 `无限制模式：`、`无限制 · 待生效：` 等权限模式前缀；
+/// - 仅在“待下轮生效切入无限制”或“无限制模式已启用但仍触发强制询问”两类场景下返回提示，普通模式返回 `None`。
+pub(crate) fn resolve_agy_approval_header_hint(
+    params: &Value,
+    requested_mode: Option<&str>,
+    runtime_skip_permissions: bool,
+    runtime_effective_mode: Option<&str>,
+    has_allow_always: bool,
+    first_file_path: Option<&str>,
+) -> Option<String> {
+    if !runtime_skip_permissions && requested_mode == Some("bypassPermissions") {
+        let eff = runtime_effective_mode
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default");
+        let eff_label = agy_permission_short_label(eff);
+        return Some(format!("当前轮次仍按“{eff_label}”执行，本轮结束后自动生效"));
+    }
+
+    if runtime_skip_permissions {
+        if let Some((reason, _)) = format_agy_auto_review_reason(params) {
+            return Some(reason);
+        }
+        if let Some(meta_hint) = detect_agy_meta_force_ask_hint(params) {
+            return Some(meta_hint);
+        }
+        if let Some(p) = first_file_path.map(str::trim).filter(|s| !s.is_empty())
+            && is_agy_sensitive_protected_path(p)
+        {
+            return Some(format!(
+                "命中敏感路径或本地 Ask 规则保护（{p}），需单次确认"
+            ));
+        }
+        if !has_allow_always {
+            return Some("命中本地 PreToolUse 钩子、Ask 规则或权限上限，需单次确认".to_owned());
+        }
+        return Some("命中原生安全保护规则，需人工确认".to_owned());
+    }
+
+    None
 }
 
 #[cfg(test)]
@@ -1511,5 +1678,176 @@ mod tests {
         let (reason, high_risk) = format_agy_auto_review_reason(&params).unwrap();
         assert!(high_risk);
         assert_eq!(reason, "超出自动模式默认授权范围（write_file(/)）");
+    }
+
+    #[test]
+    fn agy_approval_header_hint_covers_pending_and_bypass_force_ask_without_mode_prefix() {
+        let assert_no_mode_prefix = |hint: &str| {
+            assert!(
+                !hint.starts_with("无限制模式") && !hint.starts_with("无限制 ·"),
+                "顶部同行提示严禁带权限模式前缀：{hint}"
+            );
+        };
+
+        // 1) 待下轮生效切入无限制：返回不含前缀的待生效说明。
+        let pending_hint = resolve_agy_approval_header_hint(
+            &json!({}),
+            Some("bypassPermissions"),
+            false,
+            Some("auto"),
+            true,
+            None,
+        )
+        .expect("待切入无限制必须输出顶部原因提示");
+        assert_eq!(
+            pending_hint,
+            "当前轮次仍按“自动执行”执行，本轮结束后自动生效"
+        );
+        assert_no_mode_prefix(&pending_hint);
+
+        // 2) 无限制模式已启用 + autoReview escalated：直接复用结构化升级原因。
+        let auto_review_params = json!({
+            "_meta": {
+                "antigravity": {
+                    "autoReview": {
+                        "decision": "escalated",
+                        "mode": "auto",
+                        "trigger": { "type": "default_grant", "detail": "write_file(/)" }
+                    }
+                }
+            }
+        });
+        let escalated_hint = resolve_agy_approval_header_hint(
+            &auto_review_params,
+            Some("bypassPermissions"),
+            true,
+            Some("bypassPermissions"),
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(escalated_hint, "超出自动模式默认授权范围（write_file(/)）");
+        assert_no_mode_prefix(&escalated_hint);
+
+        // 3) 无限制模式已启用 + force_ask / PreToolUse 钩子元数据。
+        let hook_hint = resolve_agy_approval_header_hint(
+            &json!({ "_meta": { "antigravity": { "permissionReason": "force_ask" } } }),
+            Some("bypassPermissions"),
+            true,
+            Some("bypassPermissions"),
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            hook_hint,
+            "命中本地 PreToolUse 钩子强制询问（force_ask），需单次确认"
+        );
+        assert_no_mode_prefix(&hook_hint);
+
+        // 4) 无限制模式已启用 + AdminControls 元数据。
+        let admin_hint = resolve_agy_approval_header_hint(
+            &json!({ "toolCall": { "_meta": { "antigravity": { "adminControls": true } } } }),
+            Some("bypassPermissions"),
+            true,
+            Some("bypassPermissions"),
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            admin_hint,
+            "受组织管理员权限上限（AdminControls）约束，需确认"
+        );
+        assert_no_mode_prefix(&admin_hint);
+
+        // 5) 无限制模式已启用 + Ask 规则元数据。
+        let ask_hint = resolve_agy_approval_header_hint(
+            &json!({ "_meta": { "antigravity": { "policy": "ask" } } }),
+            Some("bypassPermissions"),
+            true,
+            Some("bypassPermissions"),
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(ask_hint, "命中本地 Ask 规则保护，需单次确认");
+        assert_no_mode_prefix(&ask_hint);
+
+        // 6) 无限制模式已启用 + 敏感配置路径。
+        let path_hint = resolve_agy_approval_header_hint(
+            &json!({}),
+            Some("bypassPermissions"),
+            true,
+            Some("bypassPermissions"),
+            false,
+            Some(r"E:\repo\.gemini\config\settings.json"),
+        )
+        .unwrap();
+        assert_eq!(
+            path_hint,
+            r"命中敏感路径或本地 Ask 规则保护（E:\repo\.gemini\config\settings.json），需单次确认"
+        );
+        assert_no_mode_prefix(&path_hint);
+
+        // 7) 无限制模式已启用 + 默认诚实兜底（单次确认 vs 含 allow_always）。
+        let fallback_once = resolve_agy_approval_header_hint(
+            &json!({}),
+            Some("bypassPermissions"),
+            true,
+            Some("bypassPermissions"),
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            fallback_once,
+            "命中本地 PreToolUse 钩子、Ask 规则或权限上限，需单次确认"
+        );
+        assert_no_mode_prefix(&fallback_once);
+
+        let fallback_always = resolve_agy_approval_header_hint(
+            &json!({}),
+            Some("bypassPermissions"),
+            true,
+            Some("bypassPermissions"),
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(fallback_always, "命中原生安全保护规则，需人工确认");
+        assert_no_mode_prefix(&fallback_always);
+
+        // 8) 常规模式（非无限制且未请求切入无限制）返回 None。
+        assert!(
+            resolve_agy_approval_header_hint(
+                &auto_review_params,
+                Some("auto"),
+                false,
+                Some("auto"),
+                true,
+                Some(".gemini/config/settings.json"),
+            )
+            .is_none()
+        );
+
+        // 9) 边界加固：自然语言 reason 中的普通词（asked / admin_panel.ts / hookup）不得误报为结构化钩子或 AdminControls。
+        let natural_reason_hint = resolve_agy_approval_header_hint(
+            &json!({ "_meta": { "antigravity": { "reason": "User asked to confirm admin_panel.ts" } } }),
+            Some("bypassPermissions"),
+            true,
+            Some("bypassPermissions"),
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            natural_reason_hint,
+            "命中本地 PreToolUse 钩子、Ask 规则或权限上限，需单次确认"
+        );
+        assert!(is_agy_sensitive_protected_path(r"E:\repo\.git"));
+        assert!(is_agy_sensitive_protected_path("~/.gemini/GEMINI.md"));
+        assert!(!is_agy_sensitive_protected_path(".gitignore"));
+        assert!(!is_agy_sensitive_protected_path(".github/workflows/ci.yml"));
     }
 }

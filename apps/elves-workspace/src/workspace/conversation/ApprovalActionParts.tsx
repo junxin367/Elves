@@ -1,7 +1,7 @@
 // 审批卡片通用展示区与特殊请求类型（Claude nativeDialog / permission / mcp / unknown）操作子组件：
 // 从 ApprovalDock.tsx 按职责拆分，保持每模块 <= 750 行并完整保留 6072e9be6 恢复逻辑与用户要求注释。
 
-import { Button, ConfirmDialog, Icon, cn, copyText, showToast } from "@elves/ui";
+import { Button, ConfirmDialog, HOVER_POPUP_DELAY_MS, Icon, Tooltip, cn, copyText, showToast } from "@elves/ui";
 import { type ReactNode, type RefObject, useEffect, useState } from "react";
 import { MarkdownView } from "../../engines/markdown";
 import { reloadThread } from "../../protocol/core/actions";
@@ -15,14 +15,19 @@ import {
   type QuestionRequestItem,
   claudePlanOptionLabel,
   claudeRewindDialogText,
+  formatEffortValueIfApplicable,
   pairElicitationFields,
+  resolveApprovalIdentity,
   resolveElicitationFields,
   resolveNativeDialogTargetLabel,
   resolveQuestionCardTitle,
   resolveQuestionFieldPrompt,
   resolveRewindCloseConfirmCopy,
+  stripRedundantQuestionPrefix,
 } from "./approvalElicitationModel";
 import { formatReasoningEffortLabel } from "./conversationModel";
+
+export { formatEffortValueIfApplicable, resolveApprovalIdentity, stripRedundantQuestionPrefix };
 
 export interface ApprovalDecisionExtra {
   readonly optionId?: string;
@@ -64,36 +69,6 @@ export function useIsMobileViewport(override?: boolean): boolean {
   }, [override]);
 
   return override !== undefined ? override : detected;
-}
-
-export function stripRedundantQuestionPrefix(raw: string): string {
-  return raw.replace(/^(?:待回答|需要你回答|提问)\s*[:：]\s*/u, "").trim() || raw;
-}
-
-export function formatEffortValueIfApplicable(paramName: string, rawValue: unknown): string {
-  const str = typeof rawValue === "string" ? rawValue : JSON.stringify(rawValue, null, 2);
-  // 用户要求（UI-004，approvals.js:346）：思考深度确认卡同步复用共享中文与 Max/Ultra 显示映射，不暴露裸英文 low/xhigh。
-  if (/effort|reasoning/i.test(paramName) && typeof rawValue === "string") {
-    const mapped = formatReasoningEffortLabel(rawValue);
-    if (mapped && mapped !== rawValue) return mapped;
-  }
-  return str;
-}
-
-export function resolveApprovalIdentity(kind: ApprovalRequestItem["kind"]): {
-  readonly icon: "terminal" | "file" | "globe" | "puzzle" | "shield";
-  readonly label: string;
-  readonly ariaLabel: string;
-} {
-  // OPT-020（2026-12-24 定稿）：三实例操作类型统一归为「终端 / 文件修改 / 互联网访问 / MCP 工具」四类，不拼单实例工具名。
-  if (kind === "command") return { icon: "terminal", label: "终端", ariaLabel: "终端命令审批" };
-  if (kind === "file") return { icon: "file", label: "文件修改", ariaLabel: "文件修改审批" };
-  if (kind === "network") return { icon: "globe", label: "互联网访问", ariaLabel: "互联网访问审批" };
-  if (kind === "mcp") return { icon: "puzzle", label: "MCP 工具", ariaLabel: "MCP 工具审批" };
-  if (kind === "plan") return { icon: "file", label: "执行计划", ariaLabel: "执行计划审批" };
-  if (kind === "native_dialog") return { icon: "shield", label: "原生确认", ariaLabel: "原生确认审批" };
-  if (kind === "unknown") return { icon: "shield", label: "等待授权", ariaLabel: "待处理请求" };
-  return { icon: "shield", label: "权限", ariaLabel: "权限审批" };
 }
 
 export function isTriggerVisibleInCard(trigger: HTMLElement | null): boolean {
@@ -357,16 +332,39 @@ export function ApprovalCardHeaderRow({
   readonly onCollapse: () => void;
 }) {
   const hasMultiDeck = deckEntries.length > 1;
+  const fullHeaderHintTooltip = approval.headerHint
+    ? [identity.label, approval.riskLevel === "high" ? "较高风险" : "", approval.headerHint].filter(Boolean).join(" · ")
+    : undefined;
+  const identityContent = (
+    <div className="approval-identity flex min-w-0 flex-1 items-center gap-[6px] text-[0.78571rem] leading-[20px] text-muted select-none [-webkit-user-select:none]">
+      <Icon name={identity.icon} size={14} className="shrink-0" />
+      <span className="approval-kind-label shrink-0">{identity.label}</span>
+      {approval.riskLevel === "high" ? <span className="approval-risk-label shrink-0 font-semibold text-warning-text">较高风险</span> : null}
+      {!hasMultiDeck && totalApprovalCount > 1 ? <span className="shrink-0 tabular-nums">· 共 {totalApprovalCount} 项</span> : null}
+      {approval.headerHint ? (
+        <span data-role="approval-header-hint" className="approval-inline-hint flex min-w-0 flex-1 items-center gap-[5px] overflow-hidden">
+          <span aria-hidden="true" className="approval-inline-sep shrink-0 opacity-65">
+            ·
+          </span>
+          <span className="approval-inline-hint-text min-w-0 truncate text-muted">{approval.headerHint}</span>
+        </span>
+      ) : null}
+    </div>
+  );
   return (
     /* 对齐 6072e9be6 approval-deck-render.js:394-425 & conversation.css:826,1460-1470：
-       审批卡顶部单行左侧展示精简类型图标+文字，右侧直接内联多请求 1/N 翻页控制与收起按钮，不再叠加独立多请求顶条 */
+       审批卡顶部单行左侧展示精简类型图标+文字，右侧直接内联多请求 1/N 翻页控制与收起按钮，不再叠加独立多请求顶条；
+       用户要求（P2 / DESIGN.md 第 31.1 & 57 条）：Antigravity 无限制模式强制询问或待下轮生效原因仅以 `· <headerHint>`
+       同行内联在左侧身份行，不拼接权限模式前缀、不单独占副标题行、窄屏单行省略且绝不挤压右侧翻页与收起控件，
+       稳定悬停 >=300ms（HOVER_POPUP_DELAY_MS）经主题 Tooltip 查看完整说明。 */
     <div className="approval-deck-top-row approval-deck-identity-row mb-1 flex min-w-0 items-center justify-between gap-2">
-      <div className="approval-identity flex min-w-0 items-center gap-[7px] text-[0.78571rem] leading-[20px] text-muted select-none [-webkit-user-select:none]">
-        <Icon name={identity.icon} size={14} className="shrink-0" />
-        <span className="truncate">{identity.label}</span>
-        {approval.riskLevel === "high" ? <span className="approval-risk-label shrink-0 font-semibold text-warning-text">较高风险</span> : null}
-        {!hasMultiDeck && totalApprovalCount > 1 ? <span className="shrink-0 tabular-nums">· 共 {totalApprovalCount} 项</span> : null}
-      </div>
+      {approval.headerHint && fullHeaderHintTooltip ? (
+        <Tooltip content={fullHeaderHintTooltip} delay={HOVER_POPUP_DELAY_MS} side="top" anchorToTrigger pinOnClick className="max-w-[340px]">
+          {identityContent}
+        </Tooltip>
+      ) : (
+        identityContent
+      )}
 
       <div className="approval-deck-controls ml-auto flex shrink-0 items-center gap-[2px] text-[0.78571rem] tabular-nums text-muted select-none [-webkit-user-select:none]">
         {hasMultiDeck ? (

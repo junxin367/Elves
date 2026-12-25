@@ -482,7 +482,7 @@ export function usePromptComposerSubmission(props: PromptComposerProps) {
     compactMode = false,
     selectedModelId = "",
     reasoningEffort = "",
-    permissionMode = backend === "codex" ? "configured" : "default",
+    permissionMode = backend === "codex" ? "configured" : backend === "antigravity" && props.creating ? "" : "default",
     confirmedRunning = false,
     pendingLaunchToken = null,
     activeLaunchToken = null,

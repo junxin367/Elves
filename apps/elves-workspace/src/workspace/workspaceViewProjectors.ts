@@ -3756,17 +3756,23 @@ function projectApprovalDockEntry(entry: ReceiptApprovalEntry, arrivalIndex: num
 
   const rawUnknownDesc = p.command ?? p.reason ?? p.message ?? entry.method;
   const explicitDesc = readNonEmptyString(p.approvalDescription);
+  const headerHint = readNonEmptyString(p.approvalHeaderHint);
   const fallbackNetworkDesc = netCtx && readNonEmptyString(netCtx.host) ? "该域名不在当前网络允许列表中" : undefined;
+  // 用户要求（P2）：当后端下发 approvalHeaderHint 且无显式 approvalDescription 时，原因由审批卡顶栏左侧类型身份行同行内联展示，
+  // 严禁回退读取 p.reason / p.description 在标题下方多渲染一行独立副标题（保持卡片零增高）；
+  // 未下发 approvalHeaderHint 时保持 Codex / Claude 原有推导逻辑不变。
   const description =
     kind === "unknown"
       ? typeof rawUnknownDesc === "string"
         ? rawUnknownDesc
         : JSON.stringify(rawUnknownDesc, null, 2)
-      : (explicitDesc ??
-        fallbackNetworkDesc ??
-        readNonEmptyString(p.description) ??
-        readNonEmptyString(rawMcpToolApproval?.subtitle) ??
-        (kind === "command" ? readNonEmptyString(p.reason) : undefined));
+      : headerHint && !explicitDesc
+        ? undefined
+        : (explicitDesc ??
+          fallbackNetworkDesc ??
+          readNonEmptyString(p.description) ??
+          readNonEmptyString(rawMcpToolApproval?.subtitle) ??
+          (kind === "command" ? readNonEmptyString(p.reason) : undefined));
 
   const riskLevel: "normal" | "high" | undefined =
     p.riskLevel === "high" || rawMcpToolApproval?.elevatedRisk === true || p.defaultToNo === true ? "high" : undefined;
@@ -3779,7 +3785,8 @@ function projectApprovalDockEntry(entry: ReceiptApprovalEntry, arrivalIndex: num
     status: entry.status,
     allowAlways: p.allowAlways !== false,
     title,
-    reason: explicitDesc ? undefined : readNonEmptyString(p.reason),
+    ...(headerHint ? { headerHint } : {}),
+    reason: explicitDesc || headerHint ? undefined : readNonEmptyString(p.reason),
     description,
     command,
     ...(files.length > 0 ? { files } : {}),

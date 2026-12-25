@@ -245,6 +245,8 @@ export interface WorkspaceRootAuxParams {
   readonly selectionVersion?: number;
   readonly nativeConnectionVersion?: number;
   readonly threadFastMode?: boolean;
+  /** 新建会话刚切入、首个 /api/read/thread 尚未返回期间的临时权限交接值，服务端回包后自动让权。 */
+  readonly handoverPermissionMode?: string;
   readonly threadMeta?: Readonly<Record<string, unknown>> | null;
   readonly threadTurns?: readonly Readonly<Record<string, unknown>>[] | null;
   readonly threadMissing?: boolean;
@@ -932,7 +934,9 @@ export function resolveNewChatPermissionMode(
   if (backend === "antigravity") {
     if (validDraftChoice) return validDraftChoice;
     const opts = PERMISSION_MODES_BY_BACKEND.antigravity;
-    return opts.find(opt => opt.value === rememberedMode)?.value || opts.find(opt => opt.value === catalogDefaultMode)?.value || "default";
+    // 权限目录尚未返回（catalogDefaultMode 为空）且无显式草稿与记忆时返回 ""（与 Codex / Claude 对齐），
+    // 避免极速发送与首字输入预热误将未就绪态当作显式 "default" 覆盖服务端实例默认的无限制配置。
+    return opts.find(opt => opt.value === rememberedMode)?.value || opts.find(opt => opt.value === catalogDefaultMode)?.value || "";
   }
   if (validDraftChoice) {
     if (catalogModes.length === 0) return validDraftChoice;
@@ -3808,6 +3812,7 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
     nativeConnectionVersion = 0,
     isRunning,
     threadFastMode,
+    handoverPermissionMode,
     threadMeta,
     threadTurns,
     threadMissing = false,
@@ -3901,13 +3906,19 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
   queueInsertBeforeIdsRef.current = queueInsertBeforeIds;
   const [permissionCatalogs, setPermissionCatalogs] = useState<Readonly<Record<string, PermissionCatalogEntry>>>({});
   const [draftPermissionChoices, setDraftPermissionChoices] = useState<Readonly<Record<string, string>>>({});
-  const [threadPermissionOverride, setThreadPermissionOverride] = useState<{ readonly threadId: string; readonly mode: string } | null>(null);
+  const [threadPermissionOverride, setThreadPermissionOverride] = useState<{
+    readonly threadId: string;
+    readonly mode: string;
+    readonly baseRevision: number | null;
+  } | null>(null);
   const [permissionSaveTick, setPermissionSaveTick] = useState(0);
   const codexGlobalSkillsRef = useRef<{ scope: string; items: readonly SlashAutocompleteItem[] }>({ scope: "", items: [] });
 
   const sessionPermissionsEnabled = capabilities.sessionPermissions === true;
   const codexSessionDefaultsEnabled = capabilities.codexSessionDefaults === true;
-  const threadPermissionMode = readNonEmptyString(threadMeta?.permissionMode);
+  // 用户要求（P0-3）：新建会话刚切入、首个 /api/read/thread 尚未返回期间，临时回退使用创建交接快照的 permissionMode，
+  // 避免左下角权限按钮闪回默认「询问确认」；服务端 threadMeta?.permissionMode 到达后立即以服务端真值为准。
+  const threadPermissionMode = readNonEmptyString(threadMeta?.permissionMode) ?? readNonEmptyString(handoverPermissionMode);
   const threadNativeSettings = asRecord(threadMeta?.nativeSettings);
   const threadNativePermissionMode = readNonEmptyString(threadNativeSettings?.permissionMode) ?? null;
 
@@ -3993,7 +4004,18 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
   // 按 v0.1.3 基线还原（UIP-0107 / UIP-0214 / new-chat-settings.js:120-161, permissions.js:84-109）：
   // 新建 Codex 会话优先采用 /api/read/newSessionDefaults 与共享记忆（桌面“完全访问”85px、深色 rgb(227,179,94) / 浅色 rgb(157,105,10)，手机纯图标同源着色）；
   // 已有 Claude 会话未显式保存权限或值为 configured 时，优先回退读取 threadMeta.nativeSettings.permissionMode。
-  const threadOverridePermissionMode = selectedThreadId && threadPermissionOverride?.threadId === selectedThreadId ? threadPermissionOverride.mode : null;
+  const rawThreadPermRev =
+    typeof threadMeta?.permissionRevision === "number" && Number.isSafeInteger(threadMeta.permissionRevision)
+      ? (threadMeta.permissionRevision as number)
+      : null;
+  // 当服务端 threadMeta 权限已追平或 revision 已被其他端/原生事件推进超越覆写基准时，自动让权服务端真值。
+  const threadOverridePermissionMode =
+    selectedThreadId &&
+    threadPermissionOverride?.threadId === selectedThreadId &&
+    !(threadPermissionOverride.baseRevision !== null && rawThreadPermRev !== null && rawThreadPermRev > threadPermissionOverride.baseRevision) &&
+    readNonEmptyString(threadMeta?.permissionMode) !== threadPermissionOverride.mode
+      ? threadPermissionOverride.mode
+      : null;
   const permissionMode = useMemo(() => {
     if (creating) {
       return resolveNewChatPermissionMode(
@@ -4065,13 +4087,18 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
 
     const requestedMode = threadOverridePermissionMode ?? threadPermissionMode ?? "";
     const desiredPermission = requestedMode === "configured" ? activePermissionCatalog?.defaultMode || null : permissionMode || null;
+    // 用户要求（P1 方案 A）：Antigravity 运行中切入/切出无限制模式与 Claude 共用待生效状态机，
+    // 仅在存在 pending 变更记录且当前原生权限尚未达到目标模式时判定为待生效。
     const isPending =
-      activeBackend === "claude" &&
       !creating &&
       Boolean(requestedMode) &&
       readNonEmptyString(changeRec?.requested) === requestedMode &&
       readNonEmptyString(changeRec?.state) === "pending" &&
-      !sameClaudePermissionMode(nativePermission, desiredPermission);
+      (activeBackend === "claude"
+        ? !sameClaudePermissionMode(nativePermission, desiredPermission)
+        : activeBackend === "antigravity"
+          ? Boolean(nativePermission) && nativePermission !== requestedMode
+          : false);
 
     return {
       supportedPermissionModes: supportedModes,
@@ -4095,6 +4122,14 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
     threadPermissionMode,
   ]);
 
+  // 按 6072e9be6 恢复（LP-0177）：向主提交链路显式区分草稿显式/旧草稿权限与界面展示默认权限，避免将 Claude 实例默认展示值误传为覆盖。
+  const explicitDraftPermissionMode = creating
+    ? (activeDraftPermission ?? (draft.permissionMode && (!draft.permissionBackend || draft.permissionBackend === activeBackend) ? draft.permissionMode : null))
+    : null;
+  const hasExplicitNewChatPermissionChoice =
+    Boolean(explicitDraftPermissionMode) ||
+    Boolean(rememberedNewChat?.permissionMode && isKnownPermissionMode(activeBackend, rememberedNewChat.permissionMode));
+
   const permissionContextRef = useRef({
     authScope,
     backend: activeBackend,
@@ -4102,6 +4137,8 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
     creating,
     threadId: selectedThreadId,
     currentMode: permissionMode,
+    threadPermissionRevision: rawThreadPermRev,
+    hasExplicitNewChatChoice: hasExplicitNewChatPermissionChoice,
     draft,
     updateDraft,
     composer,
@@ -4115,6 +4152,8 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
     creating,
     threadId: selectedThreadId,
     currentMode: permissionMode,
+    threadPermissionRevision: rawThreadPermRev,
+    hasExplicitNewChatChoice: hasExplicitNewChatPermissionChoice,
     draft,
     updateDraft,
     composer,
@@ -4131,6 +4170,7 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
         creating: permissionContextRef.current.creating,
         threadId: permissionContextRef.current.threadId,
         currentMode: permissionContextRef.current.currentMode,
+        hasExplicitNewChatChoice: permissionContextRef.current.hasExplicitNewChatChoice,
       }),
       persistNewChatDraftPermission: patch => {
         const cur = permissionContextRef.current;
@@ -4141,7 +4181,12 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
       },
       rememberNewChat: patch => permissionContextRef.current.onRememberNewChat?.(patch),
       setThreadPermissionMode: (threadId, instanceId, mode) => permissionContextRef.current.composer.setThreadPermissionMode(threadId, instanceId, mode),
-      onConfirmedThreadPermission: (threadId, mode) => setThreadPermissionOverride({ threadId, mode }),
+      onConfirmedThreadPermission: (threadId, mode, confirmedRevision) => {
+        const curMetaRev =
+          typeof permissionContextRef.current.threadPermissionRevision === "number" ? permissionContextRef.current.threadPermissionRevision : null;
+        const baseRevision = typeof confirmedRevision === "number" && Number.isSafeInteger(confirmedRevision) ? confirmedRevision : curMetaRev;
+        setThreadPermissionOverride({ threadId, mode, baseRevision });
+      },
       onSavingChange: () => setPermissionSaveTick(v => v + 1),
       showNotice: (msg, isErr) => permissionContextRef.current.showNotice(msg, isErr),
     });
@@ -4916,7 +4961,13 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
   const resetNewChatDraftAux = useCallback(() => {
     setDraftPermissionChoices({});
     setDraftFastEnabled(false);
+    permissionCtrlRef.current?.resetNewChatChoice();
   }, []);
+  useEffect(() => {
+    if (!creating) {
+      permissionCtrlRef.current?.resetNewChatChoice();
+    }
+  }, [creating]);
 
   // 排队消息取回：用户要求取回排队消息后直接作为当前端的普通草稿，不做编辑态限制也不跨端自动拉回，
   // 后续在对应端发送时按普通发送流程直接发送或继续排队。（LP-0650 / LP-0064 / LP-0063 按 6072e9be6 恢复）
@@ -5147,11 +5198,7 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
     handleQuoteReaderDiff,
     handleQuoteReaderFileTarget,
     permissionMode,
-    // 按 6072e9be6 恢复（LP-0177）：向主提交链路显式区分草稿显式/旧草稿权限与界面展示默认权限，避免将 Claude 实例默认展示值误传为覆盖。
-    explicitDraftPermissionMode: creating
-      ? (activeDraftPermission ??
-        (draft.permissionMode && (!draft.permissionBackend || draft.permissionBackend === activeBackend) ? draft.permissionMode : null))
-      : null,
+    explicitDraftPermissionMode,
     supportedPermissionModes: permissionDerived.supportedPermissionModes,
     allowBypassPermission: permissionDerived.allowBypassPermission,
     permissionPendingMode: permissionDerived.permissionPendingMode,
@@ -6065,6 +6112,8 @@ export interface PermissionModeControllerDeps {
     readonly creating: boolean;
     readonly threadId: string | null;
     readonly currentMode?: string;
+    /** 新建页是否已存在显式保存的草稿或记忆选择；为 false 时允许首次点击当前默认展示同值并落盘。 */
+    readonly hasExplicitNewChatChoice?: boolean;
   };
   readonly persistNewChatDraftPermission: (patch: { readonly permissionMode: string; readonly permissionBackend: ConversationBackend }) => void;
   readonly rememberNewChat: (patch: RememberedNewChatChoice) => void;
@@ -6072,10 +6121,21 @@ export interface PermissionModeControllerDeps {
     threadId: string,
     instanceId: string,
     mode: string,
-  ) => Promise<{ readonly appliesTo?: string; readonly permissionPending?: boolean }>;
-  readonly onConfirmedThreadPermission: (threadId: string, mode: string) => void;
+  ) => Promise<{
+    readonly permissionRevision?: number;
+    readonly appliesTo?: string;
+    readonly permissionPending?: boolean;
+    readonly pendingReason?: string;
+    readonly nativeSettings?: Readonly<Record<string, unknown>>;
+  }>;
+  readonly onConfirmedThreadPermission: (threadId: string, mode: string, confirmedRevision?: number | null) => void;
   readonly onSavingChange?: () => void;
   readonly showNotice: (message: string, isError?: boolean) => void;
+}
+
+function resolveAntigravityPermissionShortLabel(mode: string): string {
+  const matched = PERMISSION_MODES_BY_BACKEND.antigravity.find(opt => opt.value === mode);
+  return matched?.shortLabel || matched?.label || mode;
 }
 
 // 按 6072e9be6 恢复（LP-0505 / LP-0231）：旧位置 assets/harness/features/composer/permissions.js:234-281
@@ -6084,8 +6144,18 @@ export interface PermissionModeControllerDeps {
 // 重复选择与当前已生效值相同的权限模式直接返回 false，不触发多余保存或网络写入。
 export function createPermissionModeController(deps: PermissionModeControllerDeps) {
   const permissionWrites = new Map<string, { readonly scope: string; readonly mode: string; readonly completion: Promise<boolean> }>();
+  // 记录新建页在外部状态尚未刷新前刚显式落盘的权限，确保首次点击当前默认展示同值可落盘且紧接着二次点击保持幂等。
+  let lastExplicitNewChat: {
+    readonly scope: string;
+    readonly backend: ConversationBackend;
+    readonly instanceId: string;
+    readonly mode: string;
+  } | null = null;
 
   return {
+    resetNewChatChoice: () => {
+      lastExplicitNewChat = null;
+    },
     isSaving: (threadId: string | null | undefined) => Boolean(threadId && permissionWrites.has(threadId)),
     awaitWrite: async (threadId: string | null | undefined, expectedScope?: string) => {
       const active = threadId ? permissionWrites.get(threadId) : undefined;
@@ -6096,14 +6166,41 @@ export function createPermissionModeController(deps: PermissionModeControllerDep
     change: async (nextMode: string): Promise<boolean> => {
       if (!nextMode) return false;
       const start = deps.getContext();
+      if (
+        !start.creating ||
+        start.hasExplicitNewChatChoice !== false ||
+        (lastExplicitNewChat &&
+          (lastExplicitNewChat.scope !== start.authScope ||
+            lastExplicitNewChat.backend !== start.backend ||
+            lastExplicitNewChat.instanceId !== start.instanceId))
+      ) {
+        lastExplicitNewChat = null;
+      }
       // 按 6072e9be6 恢复（LP-0231）：重复选择同一权限值返回 false，不触发多余草稿保存或网络写入（对齐 product-behavior.md:239）。
-      if (start.currentMode && (nextMode === start.currentMode || (start.backend === "claude" && sameClaudePermissionMode(nextMode, start.currentMode)))) {
+      // 用户要求（P0-1）：新建页当前仅展示目录/实例默认值、尚未显式保存草稿或记忆时（hasExplicitNewChatChoice === false），
+      // 首次点击当前默认展示同值仍需落盘草稿与共享记忆，落盘后再次选择同值保持幂等返回 false。
+      const isInitialUnpersistedNewChatChoice =
+        start.creating &&
+        start.hasExplicitNewChatChoice === false &&
+        !(
+          lastExplicitNewChat &&
+          lastExplicitNewChat.scope === start.authScope &&
+          lastExplicitNewChat.backend === start.backend &&
+          lastExplicitNewChat.instanceId === start.instanceId &&
+          lastExplicitNewChat.mode === nextMode
+        );
+      if (
+        !isInitialUnpersistedNewChatChoice &&
+        start.currentMode &&
+        (nextMode === start.currentMode || (start.backend === "claude" && sameClaudePermissionMode(nextMode, start.currentMode)))
+      ) {
         return false;
       }
       if (start.creating) {
         deps.persistNewChatDraftPermission({ permissionMode: nextMode, permissionBackend: start.backend });
         // 用户要求两类实例都记住新建选择；按远程授权及实例保存，不修改原生全局配置。（LP-0505 按 6072e9be6 恢复）
         deps.rememberNewChat({ permissionMode: nextMode });
+        lastExplicitNewChat = { scope: start.authScope, backend: start.backend, instanceId: start.instanceId, mode: nextMode };
         return true;
       }
       const id = start.threadId;
@@ -6119,15 +6216,23 @@ export function createPermissionModeController(deps: PermissionModeControllerDep
       try {
         const result = await deps.setThreadPermissionMode(id, start.instanceId, nextMode);
         if (deps.getContext().authScope !== start.authScope) return false;
-        deps.onConfirmedThreadPermission(id, nextMode);
+        const confirmedRev =
+          typeof result.permissionRevision === "number" && Number.isSafeInteger(result.permissionRevision) ? result.permissionRevision : null;
+        deps.onConfirmedThreadPermission(id, nextMode, confirmedRev);
         saved = true;
-        deps.showNotice(
-          result.appliesTo === "immediate"
-            ? "会话权限已生效。"
-            : result.permissionPending === true
-              ? "权限选择已保存，等待原生可安全切换时生效；当前会话可继续使用。"
-              : "已保存，仅本会话的后续新轮次使用所选权限。",
-        );
+        if (result.appliesTo === "immediate") {
+          deps.showNotice("会话权限已生效。");
+        } else if (start.backend === "antigravity" && (result.permissionPending === true || result.appliesTo === "nextTurn")) {
+          // 用户要求（P1 方案 A）：Antigravity 运行中切入/切出无限制模式不中断当前轮次，
+          // 提示目标短名与后端待生效原因（默认“本轮结束后自动生效。”）。
+          const targetShortLabel = resolveAntigravityPermissionShortLabel(nextMode);
+          const pendingReason = typeof result.pendingReason === "string" ? result.pendingReason.trim() : "";
+          deps.showNotice(pendingReason ? `已保存为“${targetShortLabel}”；${pendingReason}` : `已保存为“${targetShortLabel}”；本轮结束后自动生效。`);
+        } else {
+          deps.showNotice(
+            result.permissionPending === true ? "权限选择已保存，等待原生可安全切换时生效；当前会话可继续使用。" : "已保存，仅本会话的后续新轮次使用所选权限。",
+          );
+        }
       } catch (error) {
         const err = error as { readonly message?: string; readonly pendingFeedback?: boolean; readonly operationState?: string };
         if (deps.getContext().authScope === start.authScope && (!err?.pendingFeedback || err.operationState === "failed")) {

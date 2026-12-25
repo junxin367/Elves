@@ -751,6 +751,7 @@ impl Antigravity {
                 );
             }
             if let Some((rt, closing_lease)) = stale_runtime {
+                let detached_skip = rt.dangerously_skip_permissions;
                 let inst_id = rt
                     .host
                     .as_ref()
@@ -774,18 +775,29 @@ impl Antigravity {
                     CloseRuntimeMode::SessionCloseThenClose,
                 )
                 .await;
-            } else if tail_changed {
-                // 即便当前会话未挂载在 runtimes，仍可能有存活的共享宿主在 `loaded_history` 里缓存了它的旧状态，
-                // 检测到外部转录推进时统一将该宿主标为 Draining。
-                if let Some(conv) = service.saved.read_snapshot().conversations.get(&thread_id_owned)
+                // TC-06 修复：后台定时器/子代理唤醒落定后由此处 `transcript_sync_evict` 摘除旧空闲连接时，
+                // 必须同步补发权限转正事件，防止前端继续滞留 `· 待生效`。
+                service
+                    .notify_permission_settled_on_runtime_detached(&thread_id_owned, detached_skip)
+                    .await;
+            } else {
+                if tail_changed
+                    && let Some(conv) = service.saved.read_snapshot().conversations.get(&thread_id_owned)
                     && !conv.native_id.is_empty()
                 {
+                    // 即便当前会话未挂载在 runtimes，仍可能有存活的共享宿主在 `loaded_history` 里缓存了它的旧状态，
+                    // 检测到外部转录推进时统一将该宿主标为 Draining。
                     service.acp_pool.drain_hosts_holding_native(
                         &conv.config.instance_id(),
                         &conv.native_id,
                         "external_transcript_changed",
                     );
                 }
+                // 若本次转录同步仅核销了后台等待回执（`task_view_changed` 且 `tail_changed == false`），
+                // 仍在落盘完成后主动检查并分离暂缓切换的旧权限组宿主。
+                service
+                    .settle_pending_permission_runtime_if_idle(&thread_id_owned)
+                    .await;
             }
             tail_changed
         })

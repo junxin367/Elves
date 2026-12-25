@@ -13,4 +13,5 @@ mod goals_and_rewind;
 mod metrics_and_history;
 mod passive_wakeup;
 mod passive_wakeup_watermarks;
+mod permission_modes;
 mod turn_dispatch_and_stop;

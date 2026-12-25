@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
+import { createFakeIndexedDb, importWorkspaceModule } from "./workspace-ts-test-loader.mjs";
 
 const streamPacerMod = await importWorkspaceModule("apps/elves-workspace/src/stores/streamPacerStore.ts");
 const threadLiveMod = await importWorkspaceModule("apps/elves-workspace/src/stores/threadLiveStore.ts");
@@ -3845,6 +3845,82 @@ test("LP-0578：thread/settings/updated 统一委托 applyThreadSettingsUpdate �
   assert.equal(afterNew.capabilities?.forkHistory, true);
 });
 
+test("Antigravity P1：thread/settings/updated 透传 nativeSettings 并遵循 permissionRevision 单调保护", () => {
+  const { live, receipt, sb } = createLiveStore02Fixture();
+  const bridge = eventsBridgeMod.createWorkspaceEventsBridge({ threadLiveStore: live, receiptStore: receipt, sidebarStore: sb });
+
+  live.getState().ingestThreadMeta("thread-agy-perm-1", {
+    id: "thread-agy-perm-1",
+    permissionMode: "bypassPermissions",
+    permissionRevision: 5,
+    nativeSettings: {
+      permissionMode: "default",
+      changes: {
+        permissionMode: {
+          requested: "bypassPermissions",
+          state: "pending",
+          reason: "当前轮次（含运行中引导）仍按“询问确认”执行，本轮结束后自动生效。",
+        },
+      },
+    },
+  });
+
+  // 1) 乱序旧 permissionRevision=4 携带的 nativeSettings 必须被单调保护忽略
+  bridge.receive({
+    method: "thread/settings/updated",
+    params: {
+      threadId: "thread-agy-perm-1",
+      permissionMode: "default",
+      permissionRevision: 4,
+      nativeSettings: { permissionMode: "default", changes: {} },
+    },
+  });
+  const afterStale = live.getState().byThreadId["thread-agy-perm-1"].thread;
+  assert.equal(afterStale.permissionMode, "bypassPermissions");
+  assert.equal(afterStale.permissionRevision, 5);
+  assert.equal(afterStale.nativeSettings?.changes?.permissionMode?.state, "pending", "乱序旧 permissionRevision 不得覆盖 nativeSettings");
+
+  // 2) 新 permissionRevision=6 轮末转正生效后，同步更新 nativeSettings 清除 pending
+  bridge.receive({
+    method: "thread/settings/updated",
+    params: {
+      threadId: "thread-agy-perm-1",
+      permissionMode: "bypassPermissions",
+      permissionRevision: 6,
+      nativeSettings: {
+        permissionMode: "bypassPermissions",
+        changes: {
+          permissionMode: {
+            requested: "bypassPermissions",
+            state: "applied",
+          },
+        },
+      },
+    },
+  });
+  const afterApplied = live.getState().byThreadId["thread-agy-perm-1"].thread;
+  assert.equal(afterApplied.permissionRevision, 6);
+  assert.equal(afterApplied.nativeSettings?.permissionMode, "bypassPermissions");
+  assert.equal(afterApplied.nativeSettings?.changes?.permissionMode?.state, "applied");
+
+  // 3) 迟到的在途 /api/read/thread 旧快照（permissionRevision=4）经 ingestThreadMeta / reconcileThreadReadSnapshot 写入时，
+  //    严禁覆盖更高 revision=6 的 nativeSettings（防止抹掉刚切换出的 `· 待生效` 或刚转正状态）
+  live.getState().ingestThreadMeta("thread-agy-perm-1", {
+    id: "thread-agy-perm-1",
+    permissionMode: "default",
+    permissionRevision: 4,
+    nativeSettings: {
+      permissionMode: "default",
+      changes: { permissionMode: null },
+    },
+  });
+  const afterLateRead = live.getState().byThreadId["thread-agy-perm-1"].thread;
+  assert.equal(afterLateRead.permissionMode, "bypassPermissions");
+  assert.equal(afterLateRead.permissionRevision, 6);
+  assert.equal(afterLateRead.nativeSettings?.permissionMode, "bypassPermissions", "迟到 read/thread 快照不得回退 nativeSettings");
+  assert.equal(afterLateRead.nativeSettings?.changes?.permissionMode?.state, "applied");
+});
+
 test("LP-0579：jumpToTurn 本地命中快路径、目标命中校验不覆写现场、显式同步 olderCursor 与 Codex 不透明游标防污染（搬自 windowed-transcript.test.mjs）", async () => {
   const { live, receipt, sb } = createLiveStore02Fixture();
   const aroundCalls = [];
@@ -4191,6 +4267,27 @@ function createPendingSend02Fixture(requestJson, opts = {}) {
   };
 }
 
+function buildMinimalPendingHostHooks(authState) {
+  return pendingMod.createWorkspacePendingHostHooks({
+    auth: { getState: () => authState },
+    conversation: { selectAndLoadThread: async () => ({}), reloadThread: async () => ({}) },
+    composer: {
+      saveDraft: async () => null,
+      loadDraft: async () => null,
+      deleteDraft: async () => {},
+      saveAbortedMessageEditRecovery: async () => null,
+      cancelPromptOptimizationsForThread: () => 0,
+    },
+    approval: { reloadQueue: async () => [] },
+    sidebar: { loadSidebar: async () => true },
+    transport: { request: async () => ({}) },
+    messageEditBridge: { applyAgyOnboardingFailure: () => false, cancelMessageEdit: () => {} },
+    stores: { threadLive: createThreadLiveStore(), receipt: createReceiptStore(), streamPacer: createStreamPacerExternalStore() },
+    getSelectedThreadId: () => null,
+    showNotice: () => {},
+  });
+}
+
 test("LP-0491：授权启动恢复时清理旧版 IndexedDB queue-edit 残留与 sessionStorage elves-queue-edits（搬自 08-reconnect-side-drafts.case.mjs & draft-restore.js:216,254-257）", async () => {
   await withFakeSessionStorage(async storage => {
     storage.setItem("elves-queue-edits", JSON.stringify([{ editId: "legacy-q-1", threadId: "t-old" }]));
@@ -4200,8 +4297,12 @@ test("LP-0491：授权启动恢复时清理旧版 IndexedDB queue-edit 残留与
     const origListMany = coreStoresMod.recoveryStore.listMany;
     const origRemove = coreStoresMod.recoveryStore.remove;
     const removed = [];
+    const activateCalls = [];
     coreStateMod.setSession({ device: { id: "dev-491" }, capabilities: {} });
-    coreStoresMod.recoveryStore.activate = async () => ({ owner: "dev-491", generation: "1" });
+    coreStoresMod.recoveryStore.activate = async (scope, opts) => {
+      activateCalls.push([scope, opts]);
+      return { owner: "dev-491", generation: "1" };
+    };
     coreStoresMod.recoveryStore.list = async (_scope, kind) => {
       if (kind === "queue-edit")
         return [
@@ -4215,23 +4316,12 @@ test("LP-0491：授权启动恢复时清理旧版 IndexedDB queue-edit 残留与
       removed.push([scope, kind, id]);
     };
     try {
-      const hooks = pendingMod.createWorkspacePendingHostHooks({
-        auth: { getState: () => ({ authEpoch: 2, deviceId: "dev-491", authScope: "dev-491", authenticated: true, readOnly: false }) },
-        conversation: { selectAndLoadThread: async () => ({}), reloadThread: async () => ({}) },
-        composer: {
-          saveDraft: async () => null,
-          loadDraft: async () => null,
-          deleteDraft: async () => {},
-          saveAbortedMessageEditRecovery: async () => null,
-          cancelPromptOptimizationsForThread: () => 0,
-        },
-        approval: { reloadQueue: async () => [] },
-        sidebar: { loadSidebar: async () => true },
-        transport: { request: async () => ({}) },
-        messageEditBridge: { applyAgyOnboardingFailure: () => false, cancelMessageEdit: () => {} },
-        stores: { threadLive: createThreadLiveStore(), receipt: createReceiptStore(), streamPacer: createStreamPacerExternalStore() },
-        getSelectedThreadId: () => null,
-        showNotice: () => {},
+      const hooks = buildMinimalPendingHostHooks({
+        authEpoch: 2,
+        deviceId: "dev-491",
+        authScope: "dev-491",
+        authenticated: true,
+        readOnly: false,
       });
       const expectedScope = capabilitiesProtoMod.privateInputScope({ device: { id: "dev-491" } });
       await hooks.restorePrivateInputs({ device: { id: "dev-491" } });
@@ -4244,9 +4334,14 @@ test("LP-0491：授权启动恢复时清理旧版 IndexedDB queue-edit 残留与
         ],
         "授权恢复必须遍历删除当前 scope 下全部 IndexedDB queue-edit 残留记录",
       );
+      assert.deepEqual(activateCalls, [[expectedScope, { replace: true }]], "首次恢复私有输入必须以 replace: true 激活当前授权作用域");
       const runtimeSrc = fs.readFileSync(path.join(process.cwd(), "apps/elves-workspace/src/workspace/runtime/useWorkspaceRuntime.ts"), "utf8");
       assert.match(runtimeSrc, /restoreQueuedEdits\(\)/, "useWorkspaceRuntime 授权启动链路必须调用 restoreQueuedEdits()");
-      assert.match(runtimeSrc, /restorePrivateInputs\(_session\)/, "useWorkspaceRuntime onSessionConnected 必须触发 restorePrivateInputs 清理旧版残留");
+      assert.match(
+        runtimeSrc,
+        /restorePrivateInputs\(_session,\s*\{\s*replace:\s*!sameIdentity\s*\}\)/,
+        "useWorkspaceRuntime onSessionConnected 必须按 !sameIdentity 激活 recoveryStore 清理旧授权残留",
+      );
     } finally {
       coreStoresMod.recoveryStore.activate = origActivate;
       coreStoresMod.recoveryStore.list = origList;
@@ -4589,6 +4684,77 @@ test("LP-0568：可靠提交并发防重提交（reserveReceipt）、selectionTo
     err => err?.notSubmitted === true,
   );
   fxStore.composer.dispose();
+
+  // 3) 真实 createRecoveryStore 回归：客户端重启后 IndexedDB 残留上一会话旧 owner，经 restorePrivateInputs 接管后发送绝不误报“浏览器本地草稿存储不可用”；
+  //    而跨标签页在运行中更换 owner 后，旧页面提交必须被 RecoveryAuthorizationError 阻断且不误报本地草稿存储不可用。
+  const { createRecoveryStore } = await import("../assets/harness/recovery-store.js");
+  const idbTables = { records: new Map(), images: new Map(), meta: new Map() };
+  const realRecoveryStore = createRecoveryStore({ indexedDB: createFakeIndexedDb(idbTables) });
+  const staleScope = JSON.stringify(["dev-old", 1700000000000]);
+  await realRecoveryStore.activate(staleScope, { replace: true });
+  await realRecoveryStore.put(staleScope, [{ kind: "pending", id: "stale-rcpt", value: { id: "stale-rcpt" } }]);
+
+  const nextSession = { device: { id: "dev-new", createdAtMs: 1700000099999 }, capabilities: {} };
+  const nextScope = capabilitiesProtoMod.privateInputScope(nextSession);
+  const origGlobalActivate = coreStoresMod.recoveryStore.activate;
+  const origGlobalListMany = coreStoresMod.recoveryStore.listMany;
+  const origGlobalRemove = coreStoresMod.recoveryStore.remove;
+  const prevGlobalSession = coreStateMod.session;
+  coreStateMod.setSession(nextSession);
+  coreStoresMod.recoveryStore.activate = (s, o) => realRecoveryStore.activate(s, o);
+  coreStoresMod.recoveryStore.listMany = (s, k) => realRecoveryStore.listMany(s, k);
+  coreStoresMod.recoveryStore.remove = (s, k, id) => realRecoveryStore.remove(s, k, id);
+  try {
+    const hostHooks = buildMinimalPendingHostHooks({
+      authEpoch: 3,
+      deviceId: "dev-new",
+      authScope: nextScope,
+      authenticated: true,
+      readOnly: false,
+    });
+    await hostHooks.restorePrivateInputs(nextSession, { replace: true });
+    const postCalls = [];
+    const fxReal = createPendingSend02Fixture(
+      async (reqPath, body) => {
+        postCalls.push({ reqPath, body });
+        return { state: "completed", result: { ok: true, threadId: "t-real-idb", deliveryState: "accepted", messageId: "m-real" } };
+      },
+      { recoveryStore: realRecoveryStore, scope: nextScope },
+    );
+    const sendRes = await fxReal.composer.submitMessage({
+      creating: false,
+      threadId: "t-real-idb",
+      backend: "antigravity",
+      draft: { text: "重启后首次发送" },
+    });
+    assert.equal(sendRes.status, "completed");
+    assert.equal(
+      fxReal.notices.some(n => /浏览器本地草稿存储不可用/.test(n.msg)),
+      false,
+      "重启后接管旧 owner 并发送时绝不得弹出本地草稿存储不可用错误提示",
+    );
+
+    // 另一标签页切换 owner 后，当前旧标签页未重连直接发送须被 RecoveryAuthorizationError 阻断且不误报本地草稿存储不可用
+    const otherTabScope = JSON.stringify(["dev-other-tab", 1700000199999]);
+    await realRecoveryStore.activate(otherTabScope, { replace: true });
+    const callsBeforeStaleTab = postCalls.length;
+    await assert.rejects(
+      () => fxReal.composer.submitMessage({ creating: false, threadId: "t-real-idb", backend: "antigravity", draft: { text: "过期标签页发送" } }),
+      err => err?.notSubmitted === true && err?.name === "RecoveryAuthorizationError" && /授权已在其他页面更换/.test(err.message),
+    );
+    assert.equal(postCalls.length, callsBeforeStaleTab, "跨页面授权已更换时必须阻断提交，不得发出 POST 请求");
+    assert.equal(
+      fxReal.notices.some(n => /浏览器本地草稿存储不可用/.test(n.msg)),
+      false,
+      "跨页面授权已更换时不得误报浏览器本地草稿存储不可用",
+    );
+    fxReal.composer.dispose();
+  } finally {
+    coreStoresMod.recoveryStore.activate = origGlobalActivate;
+    coreStoresMod.recoveryStore.listMany = origGlobalListMany;
+    coreStoresMod.recoveryStore.remove = origGlobalRemove;
+    coreStateMod.setSession(prevGlobalSession);
+  }
 });
 
 test("LP-0569：可靠写入 POST 未知/5xx/pending 保留原回执、清 agySending、派发 post_unknown 并自动调度周期轮询绝不自动重发（搬自 06/07 & pending.js:350-385）", async () => {

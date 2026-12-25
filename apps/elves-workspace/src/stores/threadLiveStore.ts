@@ -137,6 +137,7 @@ export interface ThreadRecordLike {
   readonly fastMode?: boolean;
   readonly permissionMode?: string;
   readonly permissionRevision?: number | null;
+  readonly nativeSettings?: Readonly<Record<string, unknown>> | null;
   readonly scheduledMessageSummary?: unknown;
   readonly scheduledMessageRevision?: number | null;
   readonly goal?: unknown;

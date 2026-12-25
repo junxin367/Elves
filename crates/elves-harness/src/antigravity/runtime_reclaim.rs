@@ -195,6 +195,7 @@ impl Antigravity {
                             }
                         }
                     }
+                    let removed_dead = removed_dead_native.is_some();
                     if let Some(dead_sid) = removed_dead_native
                         && let Some(inst_id) = self
                             .saved
@@ -208,6 +209,13 @@ impl Antigravity {
                     if let Some((host, sid, token)) = detached_dead_host {
                         self.acp_pool
                             .detach_session_with_token(&host, &sid, Some(token), true);
+                    }
+                    if removed_dead {
+                        self.notify_permission_settled_on_runtime_detached(
+                            &thread_id,
+                            runtime.dangerously_skip_permissions,
+                        )
+                        .await;
                     }
                     continue;
                 }
@@ -504,6 +512,7 @@ impl Antigravity {
             return false;
         };
         // 在不可取消后台任务中持有关闭租约完成会话分离（或独立夹具的优雅退出）：并发发送排队等待，并发侧栏/详情读请求按自身关闭期豁免，绝不误判为外部占用。
+        let detached_skip = runtime.dangerously_skip_permissions;
         let host_id = runtime.host.as_ref().map(|h| h.id);
         let _ = super::spawn_close_runtime_with_lease(
             self.acp_pool.clone(),
@@ -512,6 +521,8 @@ impl Antigravity {
             super::CloseRuntimeMode::SessionCloseThenGraceful(policy.graceful_wait),
         )
         .await;
+        self.notify_permission_settled_on_runtime_detached(id, detached_skip)
+            .await;
         if persistent_side {
             // 持久侧边进程闲置回收后保留历史与父关联，广播事件同步前端生命周期态，下次发送自动重连。
             self.publish(json!({

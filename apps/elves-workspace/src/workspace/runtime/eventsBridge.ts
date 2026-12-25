@@ -1526,6 +1526,7 @@ class WorkspaceEventsBridgeImpl {
           fastMode: updated.fastMode,
           permissionMode: updated.permissionMode,
           permissionRevision: updated.permissionRevision,
+          nativeSettings: updated.nativeSettings,
           model: updated.model,
           reasoningEffort: updated.reasoningEffort,
           nativeCapabilities: updated.nativeCapabilities,

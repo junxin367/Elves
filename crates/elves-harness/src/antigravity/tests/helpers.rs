@@ -250,7 +250,7 @@ pub(super) fn write_fake_node_wrapper(dir: &Path, stem: &str, js_body: &str) -> 
     }
 }
 
-async fn spawn_node_acp_client(script: &str) -> (Arc<AcpClient>, AcpChannels) {
+pub(super) async fn spawn_node_acp_client(script: &str) -> (Arc<AcpClient>, AcpChannels) {
     let mut command = crate::process::hidden_tokio_command("node");
     command
         .args(["-e", script])
@@ -266,7 +266,7 @@ async fn spawn_node_acp_client(script: &str) -> (Arc<AcpClient>, AcpChannels) {
     (client, channels)
 }
 
-async fn register_audit_runtime(
+pub(super) async fn register_audit_runtime(
     ag: &Arc<Antigravity>,
     conv: Conversation,
     rt: Arc<ActiveRuntime>,

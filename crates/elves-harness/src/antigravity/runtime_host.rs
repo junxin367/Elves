@@ -1029,6 +1029,13 @@ impl Antigravity {
                     || (!has_own_turns && c.local_transcript_len == 0),
             )
         });
+        let initial_acp_mode = ActiveRuntime::normalize_active_acp_mode(
+            extract_setup_current_mode(&setup).or_else(|| {
+                (!dangerously_skip_permissions)
+                    .then_some(c.permission_mode.as_deref())
+                    .flatten()
+            }),
+        );
         let runtime = Arc::new(ActiveRuntime {
             client: client.clone(),
             host: Some(committed_host),
@@ -1043,6 +1050,7 @@ impl Antigravity {
             supports_embedded_context: prompt_caps.embedded_context,
             supports_steering,
             dangerously_skip_permissions,
+            active_acp_mode: std::sync::RwLock::new(initial_acp_mode),
         });
         Ok(PendingRuntimeMount {
             runtime,
@@ -1104,6 +1112,8 @@ impl Antigravity {
                 true,
             )
         });
+        let initial_acp_mode =
+            ActiveRuntime::normalize_active_acp_mode(extract_setup_current_mode(&setup));
         let runtime = Arc::new(ActiveRuntime {
             client,
             host: Some(committed_host),
@@ -1118,6 +1128,7 @@ impl Antigravity {
             supports_embedded_context: prompt_caps.embedded_context,
             supports_steering,
             dangerously_skip_permissions,
+            active_acp_mode: std::sync::RwLock::new(initial_acp_mode),
         });
         PendingRuntimeMount {
             runtime,
@@ -1192,6 +1203,7 @@ impl Antigravity {
             return Err(err);
         }
         let want_skip = c.permission_mode.as_deref() == Some("bypassPermissions");
+        let mut switched_permissions_runtime = false;
         // 克隆后立即释放表锁；后续切换启动参数会移除旧连接，不能在同一分支重复持锁。
         let existing = self.runtimes.lock().await.get(&c.id).cloned();
         if !create_new
@@ -1264,14 +1276,17 @@ impl Antigravity {
                         CloseRuntimeMode::SessionCloseThenClose,
                     )
                     .await;
-                    if need_switch_permissions && !old_nid.is_empty() {
-                        // 切入/切出无限制模式会在新权限组宿主上续聊；将曾加载过该会话的旧宿主标为 Draining，
-                        // 避免用户随后再切回原权限模式时命中内存脏缓存。
-                        self.acp_pool.drain_hosts_holding_native(
-                            &inst_id,
-                            &old_nid,
-                            "permission_mode_switched",
-                        );
+                    if need_switch_permissions {
+                        switched_permissions_runtime = true;
+                        if !old_nid.is_empty() {
+                            // 切入/切出无限制模式会在新权限组宿主上续聊；将曾加载过该会话的旧宿主标为 Draining，
+                            // 避免用户随后再切回原权限模式时命中内存脏缓存。
+                            self.acp_pool.drain_hosts_holding_native(
+                                &inst_id,
+                                &old_nid,
+                                "permission_mode_switched",
+                            );
+                        }
                     }
                 }
             }
@@ -1387,6 +1402,264 @@ impl Antigravity {
                 true,
             )
             .await;
+        if switched_permissions_runtime {
+            // 若新轮次派发（如 drain_queues / cmd_send / start_compaction）抢先完成跨权限组宿主切换，
+            // 必须同步广播 thread/settings/updated 转正，避免前端 `· 待生效` 提示跨轮滞留。
+            self.publish_settled_permission_settings(&c.id, Some(&runtime));
+        }
         Ok((runtime, setup))
     }
+
+    /// 按全局锁序（`lifecycle_gate -> thread_lock -> saved -> requests -> runtimes`）获取会话锁后，
+    /// 检查并分离与已保存权限组不匹配的空闲旧 ACP 宿主，防止与 `deliver_queued` / `cmd_set_permissions` 发生并发竞态。
+    pub(super) async fn settle_pending_permission_runtime_if_idle(&self, thread_id: &str) {
+        let Ok(_lifecycle) = self.lifecycle_gate.try_read() else {
+            return;
+        };
+        if !self
+            .has_pending_permission_runtime_mismatch(thread_id)
+            .await
+        {
+            return;
+        }
+        let _guard = self.lock(thread_id).await.lock_owned().await;
+        self.settle_pending_permission_runtime_if_idle_locked(thread_id)
+            .await;
+    }
+
+    /// 已持有目标会话 `thread_lock` 时调用：在轮次结束、被动唤醒收敛、压缩完成或挂起审批/问答解决归于空闲后，
+    /// 自动检查并分离与已保存权限组不匹配的空闲旧 ACP 宿主（同时开启 `protect_unsettled_command: true`
+    /// 保护等待原生 `schedule` 定时器、运行中子代理或后台命令被动唤醒的活跃连接），关闭旧连接并广播转正。
+    pub(super) async fn settle_pending_permission_runtime_if_idle_locked(&self, thread_id: &str) {
+        let Some(rt) = self
+            .runtimes
+            .lock()
+            .await
+            .get(thread_id)
+            .filter(|rt| rt.client.is_live())
+            .cloned()
+        else {
+            return;
+        };
+        let initial_mismatch = {
+            let saved = self.saved.read_snapshot();
+            saved
+                .conversations
+                .get(thread_id)
+                .filter(|c| !c.deleted)
+                .is_some_and(|c| {
+                    let want_skip = c.permission_mode.as_deref() == Some("bypassPermissions");
+                    rt.dangerously_skip_permissions != want_skip
+                })
+        };
+        if !initial_mismatch {
+            return;
+        }
+        let rt_skip = rt.dangerously_skip_permissions;
+        let IdleDetachOutcome::Detached {
+            runtime: old_rt,
+            closing_lease,
+            ..
+        } = self
+            .try_detach_idle_runtime(
+                thread_id,
+                IdleDetachSpec {
+                    expected_runtime: Some(&rt),
+                    protect_unsettled_command: true,
+                    lease_reason: "set_permissions_turn_end",
+                },
+                |conv| {
+                    let want_skip = conv.permission_mode.as_deref() == Some("bypassPermissions");
+                    rt_skip != want_skip
+                },
+                |_| true,
+            )
+            .await
+        else {
+            return;
+        };
+        let old_nid = old_rt.native_session_id.clone();
+        let _ = spawn_close_runtime_with_lease(
+            self.acp_pool.clone(),
+            old_rt,
+            closing_lease,
+            CloseRuntimeMode::SessionCloseThenClose,
+        )
+        .await;
+        let cur_rt = self
+            .runtimes
+            .lock()
+            .await
+            .get(thread_id)
+            .filter(|cur| cur.client.is_live())
+            .cloned();
+        if let Some(conv) = self.saved.read_snapshot().conversations.get(thread_id)
+            && !conv.deleted
+            && !old_nid.is_empty()
+        {
+            self.acp_pool.drain_hosts_holding_native(
+                &conv.config.instance_id(),
+                &old_nid,
+                "permission_mode_switched",
+            );
+        }
+        self.publish_settled_permission_settings(thread_id, cur_rt.as_deref());
+    }
+
+    /// 当某个已从 `self.runtimes` 摘除的旧运行时与当前会话已保存权限组不一致（即此前曾使该会话处于 `permissionPending: true`），
+    /// 且当前会话已无其他权限组不匹配的存活运行时时，补发 `thread/settings/updated` 转正事件，
+    /// 覆盖转录同步驱逐（`transcript_sync_evict`）、死连接清理与空闲回收等全部分离路径，杜绝前端滞留 `· 待生效`。
+    pub(super) async fn notify_permission_settled_on_runtime_detached(
+        &self,
+        thread_id: &str,
+        detached_skip_permissions: bool,
+    ) {
+        let want_skip = {
+            let saved = self.saved.read_snapshot();
+            let Some(c) = saved.conversations.get(thread_id).filter(|c| !c.deleted) else {
+                return;
+            };
+            c.permission_mode.as_deref() == Some("bypassPermissions")
+        };
+        if detached_skip_permissions == want_skip {
+            return;
+        }
+        let cur_rt = self
+            .runtimes
+            .lock()
+            .await
+            .get(thread_id)
+            .filter(|cur| cur.client.is_live())
+            .cloned();
+        self.publish_settled_permission_settings(thread_id, cur_rt.as_deref());
+    }
+
+    async fn has_pending_permission_runtime_mismatch(&self, thread_id: &str) -> bool {
+        let Some(rt) = self
+            .runtimes
+            .lock()
+            .await
+            .get(thread_id)
+            .filter(|rt| rt.client.is_live())
+            .cloned()
+        else {
+            return false;
+        };
+        self.saved
+            .read_snapshot()
+            .conversations
+            .get(thread_id)
+            .filter(|c| !c.deleted)
+            .is_some_and(|c| {
+                let want_skip = c.permission_mode.as_deref() == Some("bypassPermissions");
+                rt.dangerously_skip_permissions != want_skip
+            })
+    }
+
+    fn publish_settled_permission_settings(&self, thread_id: &str, cur_rt: Option<&ActiveRuntime>) {
+        let latest = {
+            let saved = self.saved.read_snapshot();
+            saved
+                .conversations
+                .get(thread_id)
+                .filter(|c| !c.deleted)
+                .map(|c| {
+                    (
+                        c.config.instance_id(),
+                        c.permission_mode
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or("default")
+                            .to_owned(),
+                        c.permission_revision,
+                    )
+                })
+        };
+        let Some((instance_id, mode, rev)) = latest else {
+            return;
+        };
+        let (native_settings, is_pending, pending_reason) =
+            build_antigravity_native_permission_settings(Some(&mode), cur_rt);
+        if !is_pending {
+            self.publish(json!({
+                "method": "thread/settings/updated",
+                "params": {
+                    "threadId": thread_id,
+                    "instanceId": instance_id,
+                    "permissionMode": mode,
+                    "permissionRevision": rev,
+                    "appliesTo": "immediate",
+                    "permissionPending": false,
+                    "pendingReason": pending_reason,
+                    "nativeSettings": native_settings,
+                }
+            }));
+        }
+    }
+}
+
+/// 从 ACP `session/new` / `session/load` / `session/resume` / `session/fork` 返回的 setup 中提取当前常规模式 ID，
+/// 同时兼容 `modes.currentModeId` 与 `configOptions`（`id == "mode"` 或 `category == "mode"`）的 `currentValue`。
+fn extract_setup_current_mode(setup: &Value) -> Option<&str> {
+    if let Some(id) = setup["modes"]["currentModeId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(id);
+    }
+    setup["configOptions"]
+        .as_array()?
+        .iter()
+        .find(|opt| opt["id"].as_str() == Some("mode") || opt["category"].as_str() == Some("mode"))
+        .and_then(|opt| opt["currentValue"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// 用户定稿（方案 A）：构建 Antigravity `nativeSettings` 投影与权限待生效原因。
+/// 仅当存在存活 ACP 运行时且其 `--dangerously-skip-permissions` 与会话目标权限组不一致时标为 pending；
+/// 提示文案固定以“本轮结束后自动生效。”结尾，严禁写“自动重连生效”。
+pub(super) fn build_antigravity_native_permission_settings(
+    requested_mode: Option<&str>,
+    live_runtime: Option<&ActiveRuntime>,
+) -> (Value, bool, Option<String>) {
+    let req_mode = requested_mode
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
+    let want_skip = req_mode == "bypassPermissions";
+    if let Some(rt) = live_runtime
+        && rt.client.is_live()
+        && rt.dangerously_skip_permissions != want_skip
+    {
+        let effective_mode = rt.effective_permission_mode();
+        let effective_label = crate::approval_view::agy_permission_short_label(&effective_mode);
+        let reason = if want_skip {
+            format!("当前轮次（含运行中引导）仍按“{effective_label}”执行，本轮结束后自动生效。")
+        } else {
+            "当前轮次仍按“无限制”执行，本轮结束后自动生效。".to_owned()
+        };
+        let settings = json!({
+            "permissionMode": effective_mode,
+            "changes": {
+                "permissionMode": {
+                    "requested": req_mode,
+                    "state": "pending",
+                    "reason": reason,
+                }
+            }
+        });
+        return (settings, true, Some(reason));
+    }
+    (
+        json!({
+            "permissionMode": req_mode,
+            "changes": {
+                "permissionMode": Value::Null
+            }
+        }),
+        false,
+        None,
+    )
 }

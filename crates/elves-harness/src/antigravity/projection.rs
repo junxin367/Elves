@@ -3495,6 +3495,14 @@ pub(crate) fn apply_configured_context_window(
     effective
 }
 
+/// Antigravity 审批投影时的会话与运行时权限上下文，用于生成审批卡顶部同行内联提示 `approvalHeaderHint`。
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct AgyPermissionRequestContext<'a> {
+    pub requested_mode: Option<&'a str>,
+    pub runtime_skip_permissions: bool,
+    pub runtime_effective_mode: Option<&'a str>,
+}
+
 /// 将 ACP `session/request_permission` 映射为 Elves 审批或用户提问请求。
 #[derive(Clone)]
 pub(crate) struct MappedPermission {
@@ -3502,12 +3510,90 @@ pub(crate) struct MappedPermission {
     pub is_user_input: bool,
     pub tool_call_id: String,
     pub options: Vec<(String, String, String)>, // (optionId, kind, name)
+    pub(crate) raw_params: Value,
+    pub(crate) auto_review_desc: Option<String>,
+    pub(crate) first_file_path: Option<String>,
 }
 
+impl MappedPermission {
+    /// 运行中切换会话权限后，按最新会话/运行时权限上下文原地刷新挂起审批的 `approvalHeaderHint` 与 `approvalDescription`。
+    /// 返回 `true` 表示展示字段发生变化，需同步刷新挂起请求列表。
+    pub(crate) fn refresh_approval_header_hint(
+        &mut self,
+        ctx: AgyPermissionRequestContext<'_>,
+    ) -> bool {
+        if self.is_user_input {
+            return false;
+        }
+        let has_allow_always = self
+            .options
+            .iter()
+            .any(|(_, kind, _)| kind == "allow_always");
+        let header_hint = crate::approval_view::resolve_agy_approval_header_hint(
+            &self.raw_params,
+            ctx.requested_mode,
+            ctx.runtime_skip_permissions,
+            ctx.runtime_effective_mode,
+            has_allow_always,
+            self.first_file_path.as_deref(),
+        );
+        let Some(params) = self.elves_request["params"].as_object_mut() else {
+            return false;
+        };
+        let old_hint = params.get("approvalHeaderHint").cloned();
+        let old_desc = params.get("approvalDescription").cloned();
+        let title_trimmed = params
+            .get("approvalTitle")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        // 用户定稿：当顶部身份行已有内联原因提示时，清空 `approvalDescription` 避免原因在两行重复显示；
+        // 无顶部提示时按常规 autoReview 副标题规则恢复。
+        if let Some(hint) = header_hint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            params.insert("approvalHeaderHint".into(), json!(hint));
+            params.remove("approvalDescription");
+        } else {
+            params.remove("approvalHeaderHint");
+            if let Some(desc) = self
+                .auto_review_desc
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != title_trimmed)
+            {
+                params.insert("approvalDescription".into(), json!(desc));
+            } else {
+                params.remove("approvalDescription");
+            }
+        }
+        params.get("approvalHeaderHint") != old_hint.as_ref()
+            || params.get("approvalDescription") != old_desc.as_ref()
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn map_permission_request(
     thread_id: &str,
     request_id: &str,
     params: &Value,
+) -> MappedPermission {
+    map_permission_request_with_context(
+        thread_id,
+        request_id,
+        params,
+        AgyPermissionRequestContext::default(),
+    )
+}
+
+pub(crate) fn map_permission_request_with_context(
+    thread_id: &str,
+    request_id: &str,
+    params: &Value,
+    ctx: AgyPermissionRequestContext<'_>,
 ) -> MappedPermission {
     let tool_call = &params["toolCall"];
     let tool_call_id = tool_call["toolCallId"]
@@ -3566,6 +3652,9 @@ pub(crate) fn map_permission_request(
             is_user_input: true,
             tool_call_id,
             options,
+            raw_params: params.clone(),
+            auto_review_desc: None,
+            first_file_path: None,
         };
     }
 
@@ -3890,10 +3979,34 @@ pub(crate) fn map_permission_request(
         payload: json!({ "outcome": { "outcome": "cancelled" } }),
     });
 
+    let has_allow_always = options.iter().any(|(_, kind, _)| kind == "allow_always");
+    // 多文件审批时优先匹配首个命中敏感受保护路径的文件，防止前序普通文件掩盖后续敏感文件。
+    let matched_sensitive_file = approval_files
+        .iter()
+        .find(|f| crate::approval_view::is_agy_sensitive_protected_path(&f.path))
+        .or_else(|| approval_files.first())
+        .map(|f| f.path.clone());
+    // 用户定稿（2026-12-25）：无限制强制询问与待生效提示内联在顶部身份行 `approvalHeaderHint`，
+    // 不占 `approvalDescription` 副标题行；常规模式继续保留原有 `auto_review_desc`。
+    let header_hint = crate::approval_view::resolve_agy_approval_header_hint(
+        params,
+        ctx.requested_mode,
+        ctx.runtime_skip_permissions,
+        ctx.runtime_effective_mode,
+        has_allow_always,
+        matched_sensitive_file.as_deref(),
+    );
+    let description = if header_hint.is_some() {
+        None
+    } else {
+        auto_review_desc.clone()
+    };
+
     let view = crate::approval_view::ApprovalViewSpec {
         category: approval_category,
         title: approval_title,
-        description: auto_review_desc,
+        description,
+        header_hint,
         risk_level: if auto_review_high_risk {
             "high"
         } else {
@@ -3914,6 +4027,9 @@ pub(crate) fn map_permission_request(
         is_user_input: false,
         tool_call_id,
         options,
+        raw_params: params.clone(),
+        auto_review_desc,
+        first_file_path: matched_sensitive_file,
     }
 }
 
