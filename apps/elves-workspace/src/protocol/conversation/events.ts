@@ -194,7 +194,7 @@ function receiveClaudeHistory(params?: any, dispatched: any = null): any {
   if (id !== selectedId) {
     const ingestResult: any = ingestForThread(scope, id, claudeEvent, params);
     dispatchBusEvent(id, { kind: "event", event: claudeEvent, params, ingestResult }, dispatched);
-    if (!params.preview) scheduleSidebarRefresh();
+    scheduleSidebarRefresh();
     return;
   }
   if (!params.thread || params.thread.id !== id || !Array.isArray(params.turns)) return;
@@ -205,7 +205,7 @@ function receiveClaudeHistory(params?: any, dispatched: any = null): any {
   const activeEditReceipt: any = receiptForPayload({ threadId: id });
   const hasLocalEditor: any = typeof editingMessage !== "undefined" && editingMessage?.threadId === id;
   const hasEditReceipt: any = activeEditReceipt?.action === "editMessage" && activeEditReceipt.payload?.threadId === id;
-  const localEditInFlight: any = !params.preview && (hasLocalEditor || hasEditReceipt) && isLocalMessageEditInFlight(id, activeEditReceipt);
+  const localEditInFlight: any = (hasLocalEditor || hasEditReceipt) && isLocalMessageEditInFlight(id, activeEditReceipt);
   let confirmedEditHandoff: any = false;
   let prunedEditTurnIds: any = null;
   if (localEditInFlight) {
@@ -251,7 +251,7 @@ function receiveClaudeHistory(params?: any, dispatched: any = null): any {
     }
   }
 
-  if (!params.preview && !params.metadataOnly && Array.isArray(params.turns) && params.turns.length) {
+  if (!params.metadataOnly && Array.isArray(params.turns) && params.turns.length) {
     clearThreadInlineError(id);
   }
   const ingestResult: any = ingestForThread(scope, id, claudeEvent, params, { prunedEditTurnIds });
@@ -266,7 +266,7 @@ function receiveClaudeHistory(params?: any, dispatched: any = null): any {
     },
     dispatched,
   );
-  if (!params.preview) scheduleSidebarRefresh();
+  scheduleSidebarRefresh();
 }
 
 function applyAnchoredCompactionsEvent(eventThreadId?: any, entries?: any, event?: any, rawParams?: any, dispatched?: any): any {

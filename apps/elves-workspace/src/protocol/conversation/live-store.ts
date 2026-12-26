@@ -96,13 +96,7 @@ export function cloneTurnsMap(source?: any, filterFn: any = null): any {
 
 function isEphemeralProjectionItem(item?: any): any {
   if (!item || typeof item.id !== "string") return true;
-  return (
-    item.remotePendingInput === true ||
-    item._nativePreview === true ||
-    item.id.startsWith("native-live-") ||
-    item.id.startsWith("native-retry-") ||
-    item.id.startsWith("agy-question-reply-")
-  );
+  return item.remotePendingInput === true || item.id.startsWith("native-retry-") || item.id.startsWith("agy-question-reply-");
 }
 
 function reasoningPartsLen(parts?: any): any {

@@ -125,6 +125,112 @@ function pendingSteeringInsertIndex(items?: any): any {
   return index;
 }
 
+// 用户要求 Claude 正文稳定（阶段 0.5 统一经 item/updated 使用正式编号推流）：
+// 迟到的未完成更新不得覆盖已完成正式正文，进行中流式正文不得变短（含末尾空白回退）或内容倒退。
+export function shouldIgnoreStaleAgentMessageUpdate(previous?: any, incoming?: any): boolean {
+  if (!previous || !incoming || previous.type !== "agentMessage" || incoming.type !== "agentMessage") return false;
+  const prevDone: boolean = Boolean(completedItem(previous));
+  const nextDone: boolean = Boolean(completedItem(incoming));
+  if (prevDone && !nextDone) return true;
+  if (!prevDone && !nextDone && typeof previous.text === "string" && typeof incoming.text === "string") {
+    const before: string = previous.text.replace(/\s/gu, "");
+    const after: string = incoming.text.replace(/\s/gu, "");
+    if (before.length > 0 && (!after.startsWith(before) || (before === after && incoming.text.length < previous.text.length))) return true;
+  }
+  return false;
+}
+
+// 阶段 0.5 统一推送后，Claude 完整历史轮次与实时 item/updated 共用正式条目编号：
+// 合并读取或滞后 claude/history/updated 期间已上屏的单条目更新（contextCompaction / 流式 agentMessage），
+// 校验前缀一致性不截断不回退、无前驱时插入待生效引导之前，且不复活已移除旧项。
+export function mergeClaudeLiveItemsIntoSnapshot(
+  snapshotItems: readonly any[],
+  prevItems: readonly any[],
+  isItemTouchedAfter: (itemId: string) => boolean,
+  snapshotStatus?: unknown,
+): any[] {
+  const items: any[] = [...snapshotItems];
+  const rawStatus = typeof snapshotStatus === "string" ? snapshotStatus : (snapshotStatus as { readonly type?: string } | null | undefined)?.type || "";
+  const turnTerminal = ["completed", "failed", "interrupted", "cancelled", "canceled"].includes(rawStatus);
+  const insertPreservedItem = (live: any, prevIndex: number) => {
+    const afterId = prevIndex > 0 ? prevItems[prevIndex - 1]?.id : undefined;
+    const after = afterId ? items.findIndex((item: any) => item.id === afterId) : -1;
+    if (after >= 0) {
+      items.splice(after + 1, 0, live);
+    } else {
+      items.splice(pendingSteeringInsertIndex(items), 0, live);
+    }
+  };
+  for (let i = 0; i < prevItems.length; i += 1) {
+    const live = prevItems[i];
+    if (!live || typeof live.id !== "string" || !live.id) continue;
+    if (live.type === "contextCompaction") {
+      const at = items.findIndex((item: any) => item.id === live.id);
+      if (at >= 0) {
+        items[at] = mergeItemProjection(live, items[at]);
+      } else if (isItemTouchedAfter(live.id) && i > 0) {
+        const afterId = prevItems[i - 1]?.id;
+        const after = afterId ? items.findIndex((item: any) => item.id === afterId) : -1;
+        if (after >= 0) items.splice(after + 1, 0, live);
+      }
+      continue;
+    }
+    if (live.type === "agentMessage") {
+      const touchedAfterStart = isItemTouchedAfter(live.id);
+      const at = items.findIndex((item: any) => item.id === live.id);
+      const liveDone = Boolean(completedItem(live));
+      if (at >= 0) {
+        const snapItem = items[at];
+        const snapDone = Boolean(completedItem(snapItem));
+        if (liveDone && !snapDone) {
+          items[at] = mergeItemProjection(snapItem, live);
+        } else if (!liveDone && !snapDone) {
+          const liveText = typeof live.text === "string" ? live.text : "";
+          const snapText = typeof snapItem.text === "string" ? snapItem.text : "";
+          const liveNoWs = liveText.replace(/\s/gu, "");
+          const snapNoWs = snapText.replace(/\s/gu, "");
+          const isMonotonicPrefix = snapNoWs.length === 0 || liveNoWs.startsWith(snapNoWs);
+          if (isMonotonicPrefix && (liveText.length > snapText.length || (touchedAfterStart && liveText.length >= snapText.length))) {
+            items[at] = mergeItemProjection(snapItem, live);
+          }
+        }
+      } else if (touchedAfterStart && (liveDone || !turnTerminal)) {
+        insertPreservedItem(live, i);
+      }
+    }
+  }
+  return items;
+}
+
+/**
+ * 合并滞后到达的 claude/history/updated 轮次与本地已有实时流式条目：
+ * 仅当双方属于同一进行中轮次与进程代次时，保护本地刚经 item/updated 上屏的未完成 agentMessage 不被旧快照截断或抹除。
+ */
+export function mergeClaudeIncomingTurnWithExisting(existingTurn: any, incomingTurn: any): any {
+  if (!existingTurn || !incomingTurn || !Array.isArray(existingTurn.items) || !Array.isArray(incomingTurn.items)) {
+    return incomingTurn;
+  }
+  const sameLiveRun =
+    incomingTurn.status === "inProgress" &&
+    !incomingTurn._nativeDone &&
+    Boolean(incomingTurn._nativeUserId) &&
+    existingTurn._nativeUserId === incomingTurn._nativeUserId &&
+    (!incomingTurn._process || !existingTurn._process || existingTurn._process === incomingTurn._process);
+  if (!sameLiveRun) return incomingTurn;
+  const hasLiveAgent = existingTurn.items.some((item: any) => item?.type === "agentMessage" && !completedItem(item));
+  if (!hasLiveAgent) return incomingTurn;
+  const mergedItems = mergeClaudeLiveItemsIntoSnapshot(
+    incomingTurn.items,
+    existingTurn.items,
+    (itemId: string) => {
+      const live = existingTurn.items.find((item: any) => item?.id === itemId);
+      return Boolean(live && live.type === "agentMessage" && live.status === "inProgress");
+    },
+    incomingTurn.status,
+  );
+  return { ...incomingTurn, items: mergedItems };
+}
+
 function applyItemToTurn(store?: any, turn?: any, method?: any, params?: any): any {
   if (!params?.item) return;
   let index: any = turn.items.findIndex((item: any) => item.id === params.item.id);
@@ -132,6 +238,7 @@ function applyItemToTurn(store?: any, turn?: any, method?: any, params?: any): a
     index = turn.items.findIndex((item: any) => item.remotePendingInput && item.clientId === params.item.clientId);
   const previous: any = index >= 0 ? turn.items[index] : null;
   if (method === "item/started" && completedItem(previous)) return;
+  if (method === "item/updated" && shouldIgnoreStaleAgentMessageUpdate(previous, params.item)) return;
   const skipRemoteCompleted: any = params.item?.type === "collabAgentToolCall" && params.item.source === "antigravity" && !completedItem(params.item);
   let item: any = {
     ...mergeItemProjection(previous, params.item),
@@ -299,58 +406,57 @@ export function ingestBackgroundThreadEvent(scope?: any, event?: any, rawParams?
 
   if (method === "claude/history/updated") {
     if (!params.thread || params.thread.id !== threadId || !Array.isArray(params.turns)) return false;
-    if (!params.preview) {
-      if (Array.isArray(params.sessionPlan)) {
-        store.sessionPlan = params.sessionPlan;
-        store.touchedFields?.add("$session:plan");
+    if (Array.isArray(params.sessionPlan)) {
+      store.sessionPlan = params.sessionPlan;
+      store.touchedFields?.add("$session:plan");
+    }
+    const incomingThread: any = { ...params.thread };
+    const hasQueuePayload: any = Array.isArray(incomingThread.queuedMessages) || isVersionedQueueSnapshot(incomingThread);
+    if (hasQueuePayload) {
+      if (!(store.retiredQueueEpochs instanceof Set)) store.retiredQueueEpochs = new Set<any>();
+      if (!store.queueSnapshotVersion && isVersionedQueueSnapshot(store.thread)) {
+        store.queueSnapshotVersion = {
+          queueEpoch: store.thread.queueEpoch,
+          queueRevision: store.thread.queueRevision,
+        };
       }
-      const incomingThread: any = { ...params.thread };
-      const hasQueuePayload: any = Array.isArray(incomingThread.queuedMessages) || isVersionedQueueSnapshot(incomingThread);
-      if (hasQueuePayload) {
-        if (!(store.retiredQueueEpochs instanceof Set)) store.retiredQueueEpochs = new Set<any>();
-        if (!store.queueSnapshotVersion && isVersionedQueueSnapshot(store.thread)) {
-          store.queueSnapshotVersion = {
-            queueEpoch: store.thread.queueEpoch,
-            queueRevision: store.thread.queueRevision,
-          };
-        }
-        const queueEval: any = evaluateQueueSnapshot({
-          currentVersion: store.queueSnapshotVersion,
-          retiredEpochs: store.retiredQueueEpochs,
-          snapshot: incomingThread,
-          authoritative: false,
-        });
-        if (queueEval.decision === "apply") {
-          if (queueEval.retireEpoch) store.retiredQueueEpochs.add(queueEval.retireEpoch);
-          store.queueSnapshotVersion = queueEval.nextVersion;
-        } else {
-          if (queueEval.decision === "needsReload") store.syncState = "stale";
-          delete incomingThread.queuedMessages;
-          delete incomingThread.queuedEdits;
-          delete incomingThread.queueEpoch;
-          delete incomingThread.queueRevision;
-        }
-      }
-      store.thread = store.thread ? { ...store.thread, ...incomingThread } : incomingThread;
-      if (Array.isArray(params.turnIds)) {
-        const valid = new Set<any>(params.turnIds);
-        for (const [key, value] of [...store.turns.entries()]) {
-          if (value?._nativeUserId && !valid.has(key)) {
-            store.turns.delete(key);
-            store.touchedTurns?.add(key);
-          }
-        }
-        store.claudeOrder = [...params.turnIds];
-        store.touchedFields?.add("$session:claudeOrder");
-        store.knownTurnCount = params.turnIds.length;
+      const queueEval: any = evaluateQueueSnapshot({
+        currentVersion: store.queueSnapshotVersion,
+        retiredEpochs: store.retiredQueueEpochs,
+        snapshot: incomingThread,
+        authoritative: false,
+      });
+      if (queueEval.decision === "apply") {
+        if (queueEval.retireEpoch) store.retiredQueueEpochs.add(queueEval.retireEpoch);
+        store.queueSnapshotVersion = queueEval.nextVersion;
+      } else {
+        if (queueEval.decision === "needsReload") store.syncState = "stale";
+        delete incomingThread.queuedMessages;
+        delete incomingThread.queuedEdits;
+        delete incomingThread.queueEpoch;
+        delete incomingThread.queueRevision;
       }
     }
-    let applied: any = false;
+    store.thread = store.thread ? { ...store.thread, ...incomingThread } : incomingThread;
+    if (Array.isArray(params.turnIds)) {
+      const valid = new Set<any>(params.turnIds);
+      for (const [key, value] of [...store.turns.entries()]) {
+        if (value?._nativeUserId && !valid.has(key)) {
+          store.turns.delete(key);
+          store.touchedTurns?.add(key);
+        }
+      }
+      store.claudeOrder = [...params.turnIds];
+      store.touchedFields?.add("$session:claudeOrder");
+      store.knownTurnCount = params.turnIds.length;
+    }
     for (const snapshot of [...params.turns].reverse()) {
       if (!snapshot?.id || !Array.isArray(snapshot.items)) continue;
-      let value: any = { ...snapshot, items: normalizeDisplayedTurnItems(snapshot.items) };
-      if (!params.preview && value.items.some((i: any) => i.type === "contextCompaction")) {
-        const prior: any = store.turns.get(value.id)?.items || [];
+      const priorTurn: any = store.turns.get(snapshot.id);
+      const normalizedTurn: any = { ...snapshot, items: normalizeDisplayedTurnItems(snapshot.items) };
+      const value: any = mergeClaudeIncomingTurnWithExisting(priorTurn, normalizedTurn);
+      if (value.items.some((i: any) => i.type === "contextCompaction")) {
+        const prior: any = priorTurn?.items || [];
         value.items = value.items.map((i: any) =>
           i.type === "contextCompaction"
             ? mergeItemProjection(
@@ -360,49 +466,18 @@ export function ingestBackgroundThreadEvent(scope?: any, event?: any, rawParams?
             : i,
         );
       }
-      if (params.preview) {
-        // 用户要求 Claude 正文稳定：终端预览只能更新当前临时气泡，不能用其附带的旧快照覆盖正式消息。
-        const current: any = store.turns.get(value.id),
-          basis: any = value._nativePreviewBasis;
-        if (
-          !current ||
-          current.status !== "inProgress" ||
-          !/^[0-9a-f]{64}$/i.test(basis || "") ||
-          current._nativePreviewBasis !== basis ||
-          !current._process ||
-          current._process !== value._process ||
-          current._nativeUserId !== value._nativeUserId
-        )
-          continue;
-        const previewId = `native-live-${current._nativeUserId}`;
-        const preview: any = value.items.find(
-          (item: any) =>
-            item.id === previewId && item.type === "agentMessage" && item._nativePreview === true && typeof item.text === "string" && item.text.trim(),
-        );
-        if (!preview) continue;
-        // 与前台 events.js 保持一致的单调前缀校验，防止乱序短预览覆盖较长实时预览。
-        const previous: any = current.items?.find((item: any) => item.id === previewId && item._nativePreview === true);
-        if (previous) {
-          const before: any = previous.text.replace(/\s/gu, ""),
-            after: any = preview.text.replace(/\s/gu, "");
-          if (before === after || !after.startsWith(before)) continue;
-        }
-        value = { ...current, items: [...(current.items || []).filter((item: any) => item.id !== previewId), preview] };
-      }
       store.turns.set(value.id, enrichTurnTranscriptEvents(value, store.transcriptEvents));
-      applied = true;
-      if (!params.preview) store.touchedTurns?.add(value.id);
+      store.touchedTurns?.add(value.id);
       for (const item of value.items) {
-        if (params.preview && item._nativePreview !== true) continue;
         if (typeof item?.id === "string") store.touchedItems?.add(`${value.id}:${item.id}`);
       }
     }
-    if (!params.preview && !Array.isArray(params.turnIds) && Array.isArray(prunedEditTurnIds) && prunedEditTurnIds.length && Array.isArray(store.claudeOrder)) {
+    if (!Array.isArray(params.turnIds) && Array.isArray(prunedEditTurnIds) && prunedEditTurnIds.length && Array.isArray(store.claudeOrder)) {
       const removedSet = new Set<any>(prunedEditTurnIds);
       store.claudeOrder = store.claudeOrder.filter((turnKey: any) => !removedSet.has(turnKey));
       store.touchedFields?.add("$session:claudeOrder");
     }
-    if (!params.preview && Array.isArray(store.claudeOrder)) {
+    if (Array.isArray(store.claudeOrder)) {
       const known = new Set<any>(store.claudeOrder);
       const ordered: any = store.claudeOrder.filter((id: any) => store.turns.has(id)).map((id: any) => [id, store.turns.get(id)]);
       ordered.push(...[...store.turns.entries()].filter(([id]: any) => !known.has(id)));
@@ -415,8 +490,7 @@ export function ingestBackgroundThreadEvent(scope?: any, event?: any, rawParams?
       touchLiveThreadStore(store);
       pruneLiveThreadStores(scope, selectedId);
     }
-    if (params.preview) return applied ? { ingested: true, preview: true } : false;
-    return { ingested: true, preview: false };
+    return { ingested: true };
   }
 
   if (method === "remote/sideIdleReleased") {

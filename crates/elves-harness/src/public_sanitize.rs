@@ -34,7 +34,7 @@ mod tests {
                     "id": "t-1",
                     "_nativeDone": true,
                     "_stopRequested": true,
-                    "items": [{ "id": "i-1", "_nativePreview": true, "_claudeAgentId": "strip", "result": { "_id": "user-doc-1", "_meta": { "v": 1 } } }]
+                    "items": [{ "id": "i-1", "_claudeAgentId": "strip", "result": { "_id": "user-doc-1", "_meta": { "v": 1 } } }]
                 }
             }
         });

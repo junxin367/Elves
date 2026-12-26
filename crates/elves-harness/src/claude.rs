@@ -267,11 +267,16 @@ crate::session_store_bridge::impl_backend_store_test_helpers!(
 );
 
 #[derive(Clone)]
+struct SharedPreviewItem {
+    id: String,
+    text: String,
+}
+
+#[derive(Clone)]
 struct SharedPreview {
     generation: String,
     native_user_id: String,
-    basis: String,
-    text: String,
+    items: Vec<SharedPreviewItem>,
 }
 
 impl SharedPreview {
@@ -283,7 +288,37 @@ impl SharedPreview {
         ) && !turn_ref.native_done()
             && turn_ref.process() == Some(self.generation.as_str())
             && turn_ref.native_user_id() == Some(self.native_user_id.as_str())
-            && turn_ref.native_preview_basis() == Some(self.basis.as_str())
+    }
+
+    fn text_for(&self, id: &str) -> Option<&str> {
+        self.items
+            .iter()
+            .find(|item| item.id == id)
+            .map(|item| item.text.as_str())
+    }
+
+    fn upsert(&mut self, id: String, text: String) {
+        if let Some(existing) = self.items.iter_mut().find(|item| item.id == id) {
+            existing.text = text;
+        } else {
+            self.items.push(SharedPreviewItem { id, text });
+        }
+    }
+
+    /// 移除已在正式轮次中落盘的同编号条目；全部接替或轮次不再匹配时返回 true 以便清理。
+    fn retain_unsettled(&mut self, turn: &Value) -> bool {
+        if !self.matches(turn) {
+            return true;
+        }
+        let settled_ids: std::collections::HashSet<&str> = turn["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item["id"].as_str())
+            .collect();
+        self.items
+            .retain(|item| !settled_ids.contains(item.id.as_str()));
+        self.items.is_empty()
     }
 }
 
@@ -291,12 +326,6 @@ impl SharedPreview {
 // 统一复用 service_history::project_message_timestamps，只消费原生记录时间且不给流式未完成回复提前填时间。
 fn project_claude_message_timestamps(turn: &mut Value) {
     crate::service_history::project_message_timestamps(turn);
-}
-
-fn shared_preview_basis(frame: &Value) -> Option<&str> {
-    frame["preview_basis"]
-        .as_str()
-        .filter(|value| elves_core::is_hex_len(value, 64, false))
 }
 
 fn claude_backend() -> String {
@@ -314,11 +343,47 @@ fn is_displayed_claude_item(item: &Value) -> bool {
                     && item["event"].is_string())
 }
 
+/// 将匹配当前轮次的未落盘实时流式正文条目（同正式编号）叠加进轮次 `items`；
+/// 供 `project_claude_displayed_turn` 与 `detail_authorized` 的 `historyFingerprint` 共用，
+/// 避免流式输出中切回会话时前后端 `incompleteItemCount` 失配触发多余 `/api/read/history` 重拉。
+fn append_unsettled_live_preview_items(turn: &mut Value, live_preview: Option<&SharedPreview>) {
+    let preview_status = if turn["status"] == "inProgress" {
+        "inProgress"
+    } else {
+        "unknown"
+    };
+    let preview_entries: Vec<Value> = live_preview
+        .filter(|preview| preview.matches(turn))
+        .map(|preview| {
+            preview
+                .items
+                .iter()
+                .map(|entry| {
+                    json!({
+                        "id": entry.id,
+                        "type": "agentMessage",
+                        "text": entry.text,
+                        "status": preview_status,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(items) = turn["items"].as_array_mut() {
+        for entry in preview_entries {
+            // 同编号正式条目已落盘时不再重复追加实时预览。
+            if !items.iter().any(|existing| existing["id"] == entry["id"]) {
+                items.push(entry);
+            }
+        }
+    }
+}
+
 /// 对 Claude 轮次执行与 `Conversation::displayed_turn` 完全一致的展示投影与公开清洗：
 /// - 补齐消息时间戳（`project_claude_message_timestamps`）；
 /// - 按 `is_displayed_claude_item` 过滤 `statusOnly: true` 的 `claudeTaskNotification` 等内部控制项；
 /// - 为可见 `userMessage` 补齐 `messageMetadata`（`turnId`、`messageId`、`editable`）；
-/// - 可选叠加当前会话匹配轮次的实时 `live_preview`；
+/// - 可选叠加当前会话匹配轮次的实时 `live_preview`（与流式 `item/updated` 使用同一正式编号）；
 /// - 末尾统一经 `ClaudeCompat` 白名单执行公开边界清洗。
 fn project_claude_displayed_turn(
     turn: &mut Value,
@@ -327,18 +392,6 @@ fn project_claude_displayed_turn(
 ) {
     let turn_id = turn["id"].clone();
     let native_editable = shared && elves_protocol_types::TurnRef::new(turn).native_editable();
-    let preview_entry = live_preview
-        .filter(|preview| preview.matches(turn))
-        .map(|preview| {
-            let mut item = json!({
-                "id": format!("native-live-{}", preview.native_user_id),
-                "type": "agentMessage",
-                "text": preview.text,
-                "status": if turn["status"] == "inProgress" { "inProgress" } else { "unknown" }
-            });
-            elves_protocol_types::ItemMut::new(&mut item).set_native_preview(true);
-            item
-        });
     project_claude_message_timestamps(turn);
     if let Some(items) = turn["items"].as_array_mut() {
         // 原始控制记录用于轮次归属，不是可见续跑证据；历史读取、共享推送、指纹计算与 turnsAround 窗口走同一过滤谓词。
@@ -354,13 +407,11 @@ fn project_claude_displayed_turn(
                 "editable": native_editable,
             });
         }
-        if let Some(entry) = preview_entry {
-            items.push(entry);
-        }
     }
+    append_unsettled_live_preview_items(turn, live_preview);
     // 在完成时间戳、编辑态与流式预览投影后，统一经白名单剥离全部非契约内部 `_` 字段
     // （含 _metrics*、_claudePlan*、_claudeTasks*、_stopRequested、_nativeEditable、_claudeMessage、
-    // _sdkTaskResult、_claudeAgentId 及 content[*]._nativePath），同时保留前端已依赖的 8 个契约键。
+    // _sdkTaskResult、_claudeAgentId 及 content[*]._nativePath），同时保留前端已依赖的 6 个契约键。
     crate::public_sanitize::sanitize_public_turn(
         turn,
         crate::public_sanitize::SanitizeProfile::ClaudeCompat,

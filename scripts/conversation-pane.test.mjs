@@ -2742,12 +2742,12 @@ test("[LP-0112] deferOutput 单/多字段不可变写回闭环与 DETACHED 无�
     assert.equal(live.getState().byThreadId[threadId].hasNewer, false, "claude/history/updated metadataOnly: true 绝不得误置 hasNewer");
     assert.strictEqual(live.getState().byThreadId[threadId].turns, frozenTurnsRef);
 
-    // 2c) claude/history/updated preview: true 必须置位 hasNewer 且不改窗口 turns
+    // 2c) claude/history/updated 正式历史推送必须置位 hasNewer 且不改窗口 turns
     bridge.receive({
       method: "claude/history/updated",
-      params: { threadId, thread: { id: threadId }, turns: [{ id: "t-199", status: "inProgress", items: [] }], preview: true },
+      params: { threadId, thread: { id: threadId }, turns: [{ id: "t-199", status: "inProgress", items: [] }] },
     });
-    assert.equal(live.getState().byThreadId[threadId].hasNewer, true, "DETACHED 下 claude/history/updated preview: true 必须置位 hasNewer");
+    assert.equal(live.getState().byThreadId[threadId].hasNewer, true, "DETACHED 下 claude/history/updated 必须置位 hasNewer");
     assert.strictEqual(live.getState().byThreadId[threadId].turns, frozenTurnsRef);
 
     // 2d) 窗外 delta / item / turn 事件均置 hasNewer、冻结 turns 不变，且 turn/completed 不触发已读上报
@@ -2756,6 +2756,7 @@ test("[LP-0112] deferOutput 单/多字段不可变写回闭环与 DETACHED 无�
       { method: "item/commandExecution/outputDelta", params: { threadId, turnId: "t-199", itemId: "cmd-199", delta: "out" } },
       { method: "item/fileChange/patchUpdated", params: { threadId, turnId: "t-199", itemId: "fc-199", changes: [] } },
       { method: "item/started", params: { threadId, turnId: "t-199", item: { id: "a-199", type: "agentMessage" } } },
+      { method: "item/updated", params: { threadId, turnId: "t-199", item: { id: "a-199", type: "agentMessage", text: "chunk-1", status: "inProgress" } } },
       { method: "item/completed", params: { threadId, turnId: "t-199", item: { id: "a-199", type: "agentMessage" } } },
       { method: "turn/started", params: { threadId, turnId: "t-199" } },
       { method: "turn/completed", params: { threadId, turnId: "t-199" } },

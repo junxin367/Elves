@@ -1269,22 +1269,13 @@ export function createSessionDataController({
     return { activeTurnId, passiveActiveTurnId };
   }
 
-  function isActiveOrPreviewLiveTurn(liveTurnId?: any, liveTurn?: any, { activeTurnId = null, passiveActiveTurnId = null }: any = {}): any {
+  function isActiveLiveTurn(liveTurnId?: any, liveTurn?: any, { activeTurnId = null, passiveActiveTurnId = null }: any = {}): any {
     if (!liveTurnId || !liveTurn || typeof liveTurn !== "object" || legacySentDisplayTurn(liveTurn)) return false;
     if (liveTurn.status === "inProgress") return true;
     if (Boolean(activeTurnId) && liveTurnId === activeTurnId && !TERMINAL_TURN_STATUSES.has(liveTurn.status)) {
       return true;
     }
     if (state.thread?.viewKind !== "subagent" && Boolean(passiveActiveTurnId) && liveTurnId === passiveActiveTurnId) {
-      return true;
-    }
-    if (
-      Boolean(liveTurn._nativeUserId) &&
-      !liveTurn._nativeDone &&
-      ["inProgress", "pending", "unknown"].includes(liveTurn.status) &&
-      Array.isArray(liveTurn.items) &&
-      liveTurn.items.some((it: any) => it?._nativePreview === true || (typeof it?.id === "string" && it.id.startsWith("native-live-")))
-    ) {
       return true;
     }
     return false;
@@ -1372,7 +1363,7 @@ export function createSessionDataController({
       if (!liveTurnId || !liveTurn || typeof liveTurn !== "object" || legacySentDisplayTurn(liveTurn)) continue;
       const serverTurn: any = serverTurnById.get(liveTurnId) || null;
       const inPage = serverTurn !== null;
-      const isActiveOrPreview: any = isActiveOrPreviewLiveTurn(liveTurnId, liveTurn, activeIds);
+      const isActiveLive: any = isActiveLiveTurn(liveTurnId, liveTurn, activeIds);
       const touchedAfterStart: any = afterStartProbe.isTurnTouchedAfter(liveTurnId);
       const touchedSinceDetached: any = sinceDetachedProbe.isTurnTouchedAfter(liveTurnId);
       const touchedInLiveStore: any = Boolean(liveStore.touchedTurns?.has?.(liveTurnId));
@@ -1389,13 +1380,13 @@ export function createSessionDataController({
       }
 
       const include: any = inPage
-        ? isActiveOrPreview ||
+        ? isActiveLive ||
           touchedAfterStart ||
           liveCompletedVsServerPending ||
           (touchedInLiveStore && TERMINAL_TURN_STATUSES.has(liveTurn.status)) ||
           anyItemTouchedAfterStart ||
           elevatedFields.length > 0
-        : (isActiveOrPreview || touchedAfterStart || touchedSinceDetached) &&
+        : (isActiveLive || touchedAfterStart || touchedSinceDetached) &&
           canIncludeUnpersistedTailTurn({
             turnId: liveTurnId,
             turn: liveTurn,
@@ -1484,7 +1475,7 @@ export function createSessionDataController({
         if (!liveTurnId || !liveTurn || typeof liveTurn !== "object" || legacySentDisplayTurn(liveTurn)) continue;
         const serverTurn: any = aroundTurnById.get(liveTurnId) || null;
         const inAround = serverTurn !== null;
-        const isActiveOrPreview: any = isActiveOrPreviewLiveTurn(liveTurnId, liveTurn, activeIds);
+        const isActiveLive: any = isActiveLiveTurn(liveTurnId, liveTurn, activeIds);
         const touchedAfterStart: any = afterStartProbe.isTurnTouchedAfter(liveTurnId);
         const touchedSinceDetached: any = sinceDetachedProbe.isTurnTouchedAfter(liveTurnId);
         const touchedInLiveStore: any = Boolean(liveStore.touchedTurns?.has?.(liveTurnId));
@@ -1503,13 +1494,13 @@ export function createSessionDataController({
           if (afterStartProbe.isFieldTouchedAfter(`${liveTurnId}:${field}`)) elevatedFields.add(field);
         }
         const include: any = inAround
-          ? isActiveOrPreview ||
+          ? isActiveLive ||
             touchedAfterStart ||
             liveCompletedVsServerPending ||
             (touchedInLiveStore && TERMINAL_TURN_STATUSES.has(liveTurn.status)) ||
             elevatedItemKeys.size > 0 ||
             elevatedFields.size > 0
-          : (isActiveOrPreview || touchedAfterStart || (wasDetached && touchedSinceDetached)) &&
+          : (isActiveLive || touchedAfterStart || (wasDetached && touchedSinceDetached)) &&
             canIncludeUnpersistedTailTurn({
               turnId: liveTurnId,
               turn: liveTurn,
@@ -1547,7 +1538,7 @@ export function createSessionDataController({
         if (!tid || !turn || typeof turn !== "object" || legacySentDisplayTurn(turn) || candidates.has(tid)) continue;
         const serverTurn: any = aroundTurnById.get(tid) || null;
         const inAround = serverTurn !== null;
-        const isActiveOrPreview: any = isActiveOrPreviewLiveTurn(tid, turn, activeIds);
+        const isActiveLive: any = isActiveLiveTurn(tid, turn, activeIds);
         const stateTurnNewer = (state.turnVersions.get(tid) || 0) > readVersion;
         const localCompletedVsServerPending: any =
           TERMINAL_TURN_STATUSES.has(turn.status) && Boolean(serverTurn) && !TERMINAL_TURN_STATUSES.has(serverTurn.status);
@@ -1564,8 +1555,8 @@ export function createSessionDataController({
           if ((state.turnFieldVersions.get(`${tid}:${field}`) || 0) > readVersion) elevatedFields.add(field);
         }
         const include: any = inAround
-          ? isActiveOrPreview || stateTurnNewer || localCompletedVsServerPending || elevatedItemKeys.size > 0 || elevatedFields.size > 0
-          : (isActiveOrPreview || stateTurnNewer) &&
+          ? isActiveLive || stateTurnNewer || localCompletedVsServerPending || elevatedItemKeys.size > 0 || elevatedFields.size > 0
+          : (isActiveLive || stateTurnNewer) &&
             canIncludeUnpersistedTailTurn({
               turnId: tid,
               turn,
@@ -2283,19 +2274,8 @@ export function createSessionDataController({
     const params: any = rawParams && typeof rawParams === "object" ? rawParams : event?.params || {};
     const method: any = event?.method || "";
     if (method === "claude/history/updated") {
-      if (params.preview) {
-        if (isDetachedWindow()) {
-          // ARCH-004 Phase 4（Round 2 P2-1）：分离历史窗口收到 Claude 实时预览时，
-          // 必须在 !ingestResult?.ingested 早退前无条件置位 hasNewer 并同步控件（不依赖 liveStore 是否为空），且跳过整页重绘。
-          markDetachedHasNewer();
-          onSyncWindowControls?.();
-          onEventApplied?.(event, params, { nativeError, synced: false, ingestResult, editHandoff });
-          return;
-        }
-        if (!ingestResult?.ingested) return;
-      }
       const synced: any = pullStateFromLiveStore({ fromLiveEvent: true });
-      if (!params.preview && state.thread?.id === threadId) {
+      if (state.thread?.id === threadId) {
         state.goalVersion++;
         state.notifiedGoal = state.thread.goal;
         if (state.thread.compaction) reconcileCompaction(threadId, state.thread.compaction);
@@ -2342,7 +2322,7 @@ export function createSessionDataController({
         return;
       }
       const postResult: any = onEventApplied?.(event, params, { nativeError, synced, ingestResult, editHandoff }) || null;
-      if (!isDetachedWindow() && !params.preview && params.completed && writableMode && isVisible() && !document.hidden) {
+      if (!isDetachedWindow() && params.completed && writableMode && isVisible() && !document.hidden) {
         onMarkVisibleRead?.(false);
       }
       if (!isVisible()) {
@@ -2350,10 +2330,6 @@ export function createSessionDataController({
         return;
       }
       if (postResult?.renderedSync === true) return;
-      if (params.preview) {
-        onScheduleMessages?.();
-        return;
-      }
       onUpdateComposer?.();
       onScheduleMessages?.();
       return;

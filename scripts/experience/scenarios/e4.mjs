@@ -20,27 +20,34 @@ function evaluateToggleResult({ id, data, transitions, answerBefore, answerAfter
   if (failedSteps.length > 0) {
     reasons.push(`面板宽度未实际变化（${failedSteps.map(s => `${s.action}:${s.beforeW}→${s.afterW}`).join("，")}）`);
   }
+  // G3/H2 用户要求：采不到正文区或正文虚拟列表不可见的帧不能丢弃，直接算不通过并在汇总写“正文消失 N 帧”。
+  if (data.frames.length === 0) {
+    reasons.push("开关标签页期间未采到任何帧");
+  }
+  const missingPaneFrames = data.frames.filter(f => !f.contentShown || !(typeof f.off === "number" && Number.isFinite(f.off))).length;
   const frameAnswers = data.frames.map(f => f.turn?.answer).filter(v => typeof v === "number");
   const minAnswer = frameAnswers.length ? Math.min(answerBefore, ...frameAnswers) : answerBefore;
   const maxAnswer = frameAnswers.length ? Math.max(answerAfter, ...frameAnswers) : answerAfter;
   const answerDelta = Math.max(0, maxAnswer - minAnswer);
-  if (answerDelta <= 0) {
+  if (missingPaneFrames === 0 && answerDelta <= 0) {
     reasons.push(`开关期间页面正文未增长（开始 ${answerBefore} 字，结束 ${answerAfter} 字）`);
   }
   const offs = data.frames.map(f => f.off).filter(v => typeof v === "number" && Number.isFinite(v));
   const maxOffPx = offs.length ? round1(Math.max(...offs)) : 999;
   const lim = limits[`${id}.offPx`];
+  const passed = missingPaneFrames === 0 && maxOffPx <= lim;
+  const missingNote = missingPaneFrames > 0 ? `正文消失 ${missingPaneFrames} 帧，` : "";
   return makeCheckResult({
     id,
     target: "antigravity",
     device: "电脑",
-    passed: maxOffPx <= lim,
+    passed,
     errors: data.errors,
     unmeasuredReasons: reasons,
-    preconditions: { transitions, answerDelta, answerBefore, answerAfter },
-    value: maxOffPx,
-    limit: lim,
-    summary: `${summaryPrefix}最大离底 ${maxOffPx}px，上限 ${lim}px`,
+    preconditions: { transitions, answerDelta, answerBefore, answerAfter, frameCount: data.frames.length },
+    value: missingPaneFrames > 0 ? { maxOffPx, missingPaneFrames } : maxOffPx,
+    limit: missingPaneFrames > 0 ? { maxOffPx: lim, missingPaneFrames: 0 } : lim,
+    summary: `${summaryPrefix}${missingNote}最大离底 ${maxOffPx}px，上限 ${lim}px`,
     rerunCmd: `npm run experience:check -- --only ${id}`,
   });
 }

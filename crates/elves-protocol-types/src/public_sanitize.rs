@@ -7,12 +7,11 @@
 use serde_json::Value;
 
 use crate::internal_keys::{
-    KEY_CLAUDE_AUTO_TURN, KEY_NATIVE_DONE, KEY_NATIVE_ENDED_WITHOUT_REPLY, KEY_NATIVE_PREVIEW,
-    KEY_NATIVE_PREVIEW_BASIS, KEY_NATIVE_USER_ID, KEY_NATIVE_WITHDRAWN, KEY_OFFSET, KEY_ORDER,
-    KEY_PROCESS,
+    KEY_CLAUDE_AUTO_TURN, KEY_NATIVE_DONE, KEY_NATIVE_ENDED_WITHOUT_REPLY, KEY_NATIVE_USER_ID,
+    KEY_NATIVE_WITHDRAWN, KEY_OFFSET, KEY_ORDER, KEY_PROCESS,
 };
 
-/// 红线白名单：Claude 前端历史对齐与流式预览已直接依赖的 7 个轮次级历史契约键。
+/// 红线白名单：Claude 前端历史对齐已直接依赖的 6 个轮次级历史契约键。
 /// 严禁随意剥离或改名；任何协议演进须同步修改前端与兼容旧 Android 客户端。
 pub const CLAUDE_PUBLIC_UNDERSCORE_TURN_KEYS: &[&str] = &[
     KEY_NATIVE_USER_ID,
@@ -21,12 +20,7 @@ pub const CLAUDE_PUBLIC_UNDERSCORE_TURN_KEYS: &[&str] = &[
     KEY_NATIVE_ENDED_WITHOUT_REPLY,
     KEY_CLAUDE_AUTO_TURN,
     KEY_NATIVE_WITHDRAWN,
-    KEY_NATIVE_PREVIEW_BASIS,
 ];
-
-/// 红线白名单：Claude 前端流式预览已直接依赖的条目级历史契约键。
-/// 严禁随意剥离或改名；变更须同步前端。
-pub const CLAUDE_PUBLIC_UNDERSCORE_ITEM_KEYS: &[&str] = &[KEY_NATIVE_PREVIEW];
 
 /// 红线白名单：第三方官方协议保留键（MCP / ACP / Codex `item._meta`、`result._meta`、`params._meta`）。
 /// 另注：前端入参草稿键 `composerDraft.skills[*]._offset`、`composerDraft.*._order` 属于入参契约，不在出站轮次/条目剥离路径中，不得误伤。
@@ -56,7 +50,7 @@ pub const OPAQUE_TOOL_PAYLOAD_FIELDS: &[&str] = &[
 pub enum SanitizeProfile {
     /// AGY 与 Codex：在 Elves 结构层中除 `_meta` 外，剥离全部 `_` 前缀内部键。
     Strict,
-    /// Claude：在 Elves 结构层中除 `_meta` 与显式登记的 8 个前端契约键外，剥离全部 `_` 前缀内部键。
+    /// Claude：在 Elves 结构层中除 `_meta` 与显式登记的 6 个轮次前端契约键外，剥离全部 `_` 前缀内部键。
     ClaudeCompat,
 }
 
@@ -98,12 +92,8 @@ fn key_allowed_in_scope(scope: SanitizeScope, key: &str, profile: SanitizeProfil
     if scope == SanitizeScope::ComposerDraftEntry && matches!(key, KEY_OFFSET | KEY_ORDER) {
         return true;
     }
-    if profile == SanitizeProfile::ClaudeCompat {
-        match scope {
-            SanitizeScope::Turn => return CLAUDE_PUBLIC_UNDERSCORE_TURN_KEYS.contains(&key),
-            SanitizeScope::Item => return CLAUDE_PUBLIC_UNDERSCORE_ITEM_KEYS.contains(&key),
-            _ => {}
-        }
+    if profile == SanitizeProfile::ClaudeCompat && scope == SanitizeScope::Turn {
+        return CLAUDE_PUBLIC_UNDERSCORE_TURN_KEYS.contains(&key);
     }
     false
 }
@@ -537,18 +527,17 @@ mod tests {
     }
 
     #[test]
-    fn claude_compat_keeps_8_contract_keys_and_strips_all_leaked_internal_keys() {
+    fn claude_compat_keeps_6_contract_keys_and_strips_all_leaked_internal_keys() {
         let mut turn = json!({
             "id": "turn-claude-1",
             "status": "completed",
-            // 7 个 Claude 轮次级契约键必须保留
+            // 6 个 Claude 轮次级契约键必须保留
             "_nativeUserId": "uuid-user-1",
             "_nativeDone": true,
             "_process": "gen-1",
             "_nativeEndedWithoutReply": false,
             "_claudeAutoTurn": true,
             "_nativeWithdrawn": false,
-            "_nativePreviewBasis": "hash-abc",
             // 协议保留键
             "_meta": { "source": "mcp" },
             // 必须剥离的 12+ 轮次级内部键
@@ -579,7 +568,6 @@ mod tests {
                     "id": "a-live",
                     "type": "agentMessage",
                     "text": "streaming...",
-                    "_nativePreview": true,
                     "_sdkTaskResult": { "secret": 1 },
                     "_claudeAgentId": "agent-123",
                     "_meta": { "k": "v" }
@@ -590,6 +578,7 @@ mod tests {
         sanitize_public_turn(&mut turn, SanitizeProfile::ClaudeCompat);
         assert_no_leaked_internal_keys(&turn, SanitizeProfile::ClaudeCompat);
 
+        assert_eq!(CLAUDE_PUBLIC_UNDERSCORE_TURN_KEYS.len(), 6);
         for kept in CLAUDE_PUBLIC_UNDERSCORE_TURN_KEYS {
             assert!(
                 turn.get(*kept).is_some(),
@@ -618,7 +607,6 @@ mod tests {
 
         assert!(turn["items"][0]["content"][0].get("_nativePath").is_none());
         let assistant = &turn["items"][1];
-        assert_eq!(assistant["_nativePreview"], true);
         assert_eq!(assistant["_meta"]["k"], "v");
         assert!(assistant.get("_sdkTaskResult").is_none());
         assert!(assistant.get("_claudeAgentId").is_none());
@@ -806,8 +794,8 @@ mod tests {
                 .is_none()
         );
 
-        // 2) ClaudeCompat 事件帧与线程：仅在 turn / turns[*] 层保留 7 个契约键、在 item / items[*] 层保留 _nativePreview，
-        //    绝不放行顶层误挂的 _nativeUserId、params 中的 _nativePreview 或 requests 中的 _claude，
+        // 2) ClaudeCompat 事件帧与线程：仅在 turn / turns[*] 层保留 6 个契约键，item / items[*] 层除 _meta 外全部剥离，
+        //    绝不放行顶层误挂的 _nativeUserId、params 中的内部键或 requests 中的 _claude，
         //    同时原样保留工具 result 里的用户业务字段（如 _id）。
         let mut claude_frame = json!({
             "method": "claude/history/updated",
@@ -815,7 +803,7 @@ mod tests {
             "_targetDevice": "dev-1",
             "params": {
                 "threadId": "claude-1",
-                "_nativePreview": "params-must-strip",
+                "_internalParam": "params-must-strip",
                 "turns": [
                     {
                         "id": "turn-c1",
@@ -825,7 +813,7 @@ mod tests {
                         "items": [
                             {
                                 "id": "a-1",
-                                "_nativePreview": true,
+                                "_claudeAgentId": "item-agent-strip",
                                 "_nativeUserId": "item-must-strip",
                                 "result": { "_id": "mongo-user-obj-1", "_meta": { "ok": true } }
                             }
@@ -839,7 +827,7 @@ mod tests {
         assert_no_leaked_internal_keys(&claude_frame, SanitizeProfile::ClaudeCompat);
         assert!(claude_frame.get("_nativeUserId").is_none());
         assert!(claude_frame.get("_targetDevice").is_none());
-        assert!(claude_frame["params"].get("_nativePreview").is_none());
+        assert!(claude_frame["params"].get("_internalParam").is_none());
         assert_eq!(claude_frame["params"]["turns"][0]["_nativeUserId"], "u-1");
         assert_eq!(claude_frame["params"]["turns"][0]["_nativeDone"], true);
         assert!(
@@ -847,9 +835,10 @@ mod tests {
                 .get("_metricsRequests")
                 .is_none()
         );
-        assert_eq!(
-            claude_frame["params"]["turns"][0]["items"][0]["_nativePreview"],
-            true
+        assert!(
+            claude_frame["params"]["turns"][0]["items"][0]
+                .get("_claudeAgentId")
+                .is_none()
         );
         assert!(
             claude_frame["params"]["turns"][0]["items"][0]
@@ -884,7 +873,7 @@ mod tests {
                     "id": "t-1",
                     "_nativeDone": true,
                     "_stopRequested": true,
-                    "items": [{ "id": "i-1", "_nativePreview": true, "_secret": 1 }]
+                    "items": [{ "id": "i-1", "_claudeAgentId": "strip", "_secret": 1 }]
                 }
             ],
             "requests": [{ "id": "r-1", "_claude": { "x": 1 }, "params": { "_inner": 2 } }]
@@ -894,7 +883,11 @@ mod tests {
         assert!(thread.get("_internal").is_none());
         assert_eq!(thread["turns"][0]["_nativeDone"], true);
         assert!(thread["turns"][0].get("_stopRequested").is_none());
-        assert_eq!(thread["turns"][0]["items"][0]["_nativePreview"], true);
+        assert!(
+            thread["turns"][0]["items"][0]
+                .get("_claudeAgentId")
+                .is_none()
+        );
         assert!(thread["turns"][0]["items"][0].get("_secret").is_none());
         assert!(thread["requests"][0].get("_claude").is_none());
         assert!(thread["requests"][0]["params"].get("_inner").is_none());
@@ -1005,9 +998,6 @@ mod tests {
         for key in item_keys_non_claude {
             item[key] = json!("strip");
         }
-        for key in CLAUDE_PUBLIC_UNDERSCORE_ITEM_KEYS {
-            item[*key] = json!(true);
-        }
 
         let mut turn = json!({ "id": "turn-all", "items": [item] });
         for key in turn_keys_non_claude {
@@ -1062,11 +1052,8 @@ mod tests {
             assert!(s_turn.get(*key).is_none(), "Strict 未剥离 turn.{key}");
         }
         let s_item = &s_turn["items"][0];
-        for key in item_keys_non_claude
-            .iter()
-            .chain(CLAUDE_PUBLIC_UNDERSCORE_ITEM_KEYS.iter())
-        {
-            assert!(s_item.get(*key).is_none(), "Strict 未剥离 item.{key}");
+        for key in item_keys_non_claude {
+            assert!(s_item.get(key).is_none(), "Strict 未剥离 item.{key}");
         }
         assert!(s_item["content"][0].get("_nativePath").is_none());
         assert_eq!(s_item["result"]["_id"], "keep-user-id");
@@ -1087,7 +1074,7 @@ mod tests {
         }
         assert_eq!(s_req["params"]["arguments"]["_id"], "keep-req-arg");
 
-        // ClaudeCompat 模式：7 个 turn 契约键与 1 个 item 契约键保留，其余全部结构层内部键均须剥离。
+        // ClaudeCompat 模式：6 个 turn 契约键保留，其余全部结构层内部键均须剥离。
         let mut claude_frame = frame;
         sanitize_public_frame_with_profile(&mut claude_frame, SanitizeProfile::ClaudeCompat);
         assert_no_leaked_internal_keys(&claude_frame, SanitizeProfile::ClaudeCompat);
@@ -1105,7 +1092,6 @@ mod tests {
         for key in item_keys_non_claude {
             assert!(c_item.get(key).is_none(), "ClaudeCompat 未剥离 item.{key}");
         }
-        assert!(c_item.get("_nativePreview").is_some());
         assert!(c_item["content"][0].get("_nativePath").is_none());
         assert_eq!(c_item["result"]["_id"], "keep-user-id");
     }

@@ -5175,7 +5175,7 @@ test("[LP-0301] AGY 子代理卡片合并经 mergeItemProjection 保留已绑定
   sidebarStore.getState().dispose();
 });
 
-test("[LP-0040] Claude 终端预览按 _nativePreviewBasis 单调更新临时气泡防覆盖正式正文 + sidebarController 冷启动旧缓存清洗合成项目与 externalWriter（搬运 09-claude-codex-history-models.case.mjs:4930,5973）", async () => {
+test("[LP-0040] Claude 统一 item/updated 正式编号单调更新防倒退防覆盖已完成正文 + sidebarController 冷启动旧缓存清洗合成项目与 externalWriter（搬运 09-claude-codex-history-models.case.mjs:4930,5973）", async () => {
   const { sessionStore, sidebarStore, threadLiveStore, receiptStore } = await createSidebarEventsRuntimeFixture();
   let sidebarRefreshes = 0;
   const bridge = eventsBridgeMod.createWorkspaceEventsBridge({
@@ -5188,63 +5188,95 @@ test("[LP-0040] Claude 终端预览按 _nativePreviewBasis 单调更新临时气
     },
   });
 
-  // 1) Claude 终端预览保护（搬运 09-claude-codex-history-models.case.mjs:4930）
+  // 1) Claude 统一 item/updated 正式编号单调更新保护（搬运并按阶段 0.5 演进 09-claude-codex-history-models.case.mjs:4930）
   const canonical = {
     id: "turn",
     _nativeUserId: "native-user",
     _process: "generation",
-    _nativePreviewBasis: "b".repeat(64),
     status: "inProgress",
     items: [
       { id: "user", type: "userMessage", text: "question" },
-      { id: "official", type: "agentMessage", text: "正式 **Markdown** 正文" },
+      { id: "msg_1-0", type: "agentMessage", text: "正式 **Markdown** 正文", status: "completed" },
     ],
   };
   const baseEvent = {
-    threadId: "claude-preview",
-    thread: { id: "claude-preview", status: { type: "active" }, queuedMessages: [], queuedEdits: [] },
+    threadId: "claude-stream",
+    thread: { id: "claude-stream", status: { type: "active" }, queuedMessages: [], queuedEdits: [] },
     turns: [canonical],
     turnIds: ["turn"],
   };
   bridge.receive({ method: "claude/history/updated", params: baseEvent });
-  const revAfterCanonical = threadLiveStore.getState().byThreadId["claude-preview"].turnsRev;
-  const sendPreview = (basis, text) =>
+  const revAfterCanonical = threadLiveStore.getState().byThreadId["claude-stream"].turnsRev;
+  const sendItemUpdate = (itemId, text, status = "inProgress", threadId = "claude-stream") =>
     bridge.receive({
-      method: "claude/history/updated",
+      method: "item/updated",
       params: {
-        ...baseEvent,
-        preview: true,
-        turns: [
-          {
-            ...canonical,
-            _nativePreviewBasis: basis,
-            items: [
-              { id: "user", type: "userMessage", text: "迟到副本不能覆盖的旧内容" },
-              { id: "native-live-native-user", type: "agentMessage", text, status: "inProgress", _nativePreview: true },
-            ],
-          },
-        ],
+        threadId,
+        turnId: "turn",
+        item: { id: itemId, type: "agentMessage", text, status },
       },
     });
-  sendPreview("a".repeat(64), "旧的终端片段");
-  const sliceAfterStale = threadLiveStore.getState().byThreadId["claude-preview"];
-  assert.equal(sliceAfterStale.turns[0].items.length, 2);
-  assert.equal(sliceAfterStale.turns[0].items[1].id, "official", "迟到预览不能把正式回复替换掉");
-  assert.equal(sliceAfterStale.turnsRev, revAfterCanonical, "无效预览不递增 turnsRev 触发页面重绘");
 
-  sendPreview("b".repeat(64), "下一段回复");
-  const sliceAfterValid = threadLiveStore.getState().byThreadId["claude-preview"];
+  // 同编号已完成正式正文不能被迟到的 inProgress item/updated 覆盖回退
+  sendItemUpdate("msg_1-0", "旧的流式片段");
+  const sliceAfterStale = threadLiveStore.getState().byThreadId["claude-stream"];
+  assert.equal(sliceAfterStale.turns[0].items.length, 2);
+  assert.equal(sliceAfterStale.turns[0].items[1].id, "msg_1-0", "迟到流式更新不能把正式回复替换掉");
+  assert.equal(sliceAfterStale.turns[0].items[1].text, "正式 **Markdown** 正文");
+  assert.equal(sliceAfterStale.turns[0].items[1].status, "completed");
+  assert.equal(sliceAfterStale.turnsRev, revAfterCanonical, "无效迟到更新不递增 turnsRev 触发页面重绘");
+
+  // 新段落经 item/updated 使用正式编号推入
+  sendItemUpdate("msg_2-0", "下一段回复");
+  const sliceAfterValid = threadLiveStore.getState().byThreadId["claude-stream"];
   assert.equal(sliceAfterValid.turns[0].items[0].text, "question");
   assert.equal(sliceAfterValid.turns[0].items[1].text, "正式 **Markdown** 正文");
+  assert.equal(sliceAfterValid.turns[0].items[2].id, "msg_2-0");
   assert.equal(sliceAfterValid.turns[0].items[2].text, "下一段回复");
 
-  // 缩短文本不得倒退
+  // 同编号缩短文本不得倒退且不递增 turnsRev
   const revBeforeShort = sliceAfterValid.turnsRev;
-  sendPreview("b".repeat(64), "下一段");
-  assert.equal(threadLiveStore.getState().byThreadId["claude-preview"].turns[0].items[2].text, "下一段回复");
-  assert.equal(threadLiveStore.getState().byThreadId["claude-preview"].turnsRev, revBeforeShort);
+  sendItemUpdate("msg_2-0", "下一段");
+  assert.equal(threadLiveStore.getState().byThreadId["claude-stream"].turns[0].items[2].text, "下一段回复");
+  assert.equal(threadLiveStore.getState().byThreadId["claude-stream"].turnsRev, revBeforeShort);
 
-  // 新正式回复更新 _nativePreviewBasis 后，旧 basis 预览必须被忽略
+  // 同编号重复相同文本也不递增 turnsRev
+  sendItemUpdate("msg_2-0", "下一段回复");
+  assert.equal(threadLiveStore.getState().byThreadId["claude-stream"].turnsRev, revBeforeShort);
+
+  // 同编号单调增长正常推进（含末尾换行）且迟到去尾换行帧不得倒退
+  sendItemUpdate("msg_2-0", "下一段回复继续\n\n");
+  assert.equal(threadLiveStore.getState().byThreadId["claude-stream"].turns[0].items[2].text, "下一段回复继续\n\n");
+  const revBeforeTrimmedStale = threadLiveStore.getState().byThreadId["claude-stream"].turnsRev;
+  sendItemUpdate("msg_2-0", "下一段回复继续");
+  assert.equal(threadLiveStore.getState().byThreadId["claude-stream"].turns[0].items[2].text, "下一段回复继续\n\n", "仅缺少末尾换行的迟到帧不得回退正文");
+  assert.equal(threadLiveStore.getState().byThreadId["claude-stream"].turnsRev, revBeforeTrimmedStale);
+
+  // 进行中收到滞后 claude/history/updated（不含刚推的 msg_2-0 或同编号未完成文本更短）不得截断或抹除已上屏流式正文
+  bridge.receive({
+    method: "claude/history/updated",
+    params: {
+      ...baseEvent,
+      turns: [{ ...canonical, items: [...canonical.items, { id: "msg_2-0", type: "agentMessage", text: "下一段", status: "inProgress" }] }],
+    },
+  });
+  assert.equal(
+    threadLiveStore.getState().byThreadId["claude-stream"].turns[0].items[2]?.text,
+    "下一段回复继续\n\n",
+    "滞后 claude/history/updated 不得截断同编号未完成流式正文",
+  );
+  bridge.receive({
+    method: "claude/history/updated",
+    params: { ...baseEvent, turns: [canonical] },
+  });
+  assert.equal(
+    threadLiveStore.getState().byThreadId["claude-stream"].turns[0].items[2]?.id,
+    "msg_2-0",
+    "滞后 claude/history/updated 不得抹除同轮刚到达的未完成流式正文",
+  );
+  assert.equal(threadLiveStore.getState().byThreadId["claude-stream"].turns[0].items[2]?.text, "下一段回复继续\n\n");
+
+  // 正式快照落定同编号 msg_2-0 为 completed 后，同编号迟到 item/updated 必须被忽略
   bridge.receive({
     method: "claude/history/updated",
     params: {
@@ -5252,20 +5284,25 @@ test("[LP-0040] Claude 终端预览按 _nativePreviewBasis 单调更新临时气
       turns: [
         {
           ...canonical,
-          _nativePreviewBasis: "c".repeat(64),
-          items: [...canonical.items, { id: "official-next", type: "agentMessage", text: "下一段**回复**" }],
+          items: [...canonical.items, { id: "msg_2-0", type: "agentMessage", text: "下一段**回复**继续", status: "completed" }],
         },
       ],
     },
   });
-  sendPreview("b".repeat(64), "下一段回复的迟到片段");
+  const revAfterSecondCanonical = threadLiveStore.getState().byThreadId["claude-stream"].turnsRev;
+  sendItemUpdate("msg_2-0", "下一段回复的迟到片段");
+  const sliceAfterCompleted = threadLiveStore.getState().byThreadId["claude-stream"];
   assert.deepEqual(
-    threadLiveStore.getState().byThreadId["claude-preview"].turns[0].items.map(item => item.id),
-    ["user", "official", "official-next"],
+    sliceAfterCompleted.turns[0].items.map(item => item.id),
+    ["user", "msg_1-0", "msg_2-0"],
   );
+  assert.equal(sliceAfterCompleted.turns[0].items[2].text, "下一段**回复**继续");
+  assert.equal(sliceAfterCompleted.turns[0].items[2].status, "completed");
+  assert.equal(sliceAfterCompleted.turnsRev, revAfterSecondCanonical);
+
   const refreshesBefore = sidebarRefreshes;
-  bridge.receive({ method: "claude/history/updated", params: { ...baseEvent, threadId: "another", preview: true } });
-  assert.equal(sidebarRefreshes, refreshesBefore, "其他会话的预览不触发重复侧栏读取");
+  sendItemUpdate("msg_other-0", "其他会话流式片段", "inProgress", "another");
+  assert.equal(sidebarRefreshes, refreshesBefore, "其他会话的流式 item/updated 不触发重复侧栏读取");
 
   // 2) 旧服务缓存去除合成项目后保留无项目会话及已有项目名称和顺序（搬运 09-claude-codex-history-models.case.mjs:5973）
   const controller = sidebarControllerMod.createSidebarController({

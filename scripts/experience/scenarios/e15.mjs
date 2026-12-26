@@ -231,7 +231,44 @@ function exprMatchesTarget(node, matcher, aliases, seen = new Set()) {
       return exprMatchesTarget(cur.left, matcher, aliases, seen) || exprMatchesTarget(cur.right, matcher, aliases, seen);
     }
   }
+  // G5 用户要求：返回对象或数组字面量时逐个字段/元素检查，防止包成对象或元组绕过整会话订阅统计。
+  if (cur.type === "ObjectExpression") {
+    for (const prop of cur.properties || []) {
+      if (prop.type === "ObjectProperty" && exprMatchesTarget(prop.value, matcher, aliases, seen)) {
+        return true;
+      }
+      if (prop.type === "SpreadElement" && exprMatchesTarget(prop.argument, matcher, aliases, seen)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (cur.type === "ArrayExpression") {
+    for (const el of cur.elements || []) {
+      if (!el) continue;
+      if (el.type === "SpreadElement") {
+        if (exprMatchesTarget(el.argument, matcher, aliases, seen)) return true;
+      } else if (exprMatchesTarget(el, matcher, aliases, seen)) {
+        return true;
+      }
+    }
+    return false;
+  }
   return false;
+}
+
+// G5 用户要求：选择函数外面包了一层或多层调用（如 useShallow(s => s.byThreadId[id])）时，解包取里面的选择函数。
+function unwrapSelectorFn(argNode) {
+  const cur = unwrapExpr(argNode);
+  if (!cur) return null;
+  if (cur.type === "ArrowFunctionExpression" || cur.type === "FunctionExpression") return cur;
+  if (cur.type === "CallExpression") {
+    for (const innerArg of cur.arguments || []) {
+      const found = unwrapSelectorFn(innerArg);
+      if (found) return found;
+    }
+  }
+  return null;
 }
 
 function isParamId(node, paramName) {
@@ -289,8 +326,8 @@ function countHookWholeSubscribes(source, hookName, matcherFactory, opts) {
       count += 1;
       return;
     }
-    const selector = unwrapExpr(node.arguments[0]);
-    if (!selector || (selector.type !== "ArrowFunctionExpression" && selector.type !== "FunctionExpression")) return;
+    const selector = unwrapSelectorFn(node.arguments[0]);
+    if (!selector) return;
     const firstParam = selector.params?.[0];
     if (!firstParam) return;
     const paramName = firstParam.type === "Identifier" ? firstParam.name : null;

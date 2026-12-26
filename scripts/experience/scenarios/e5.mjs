@@ -69,7 +69,10 @@ export async function runE5({ device, assetRoot, fixturesDir, limits }) {
     })()`);
 
     await cdp.eval(`window.__ux.watch = () => {
-      const s = window.__ux.scroller(); if (!s) return null;
+      const s = window.__ux.scroller();
+      if (!s) return { missingPane: true, y: null, dist: null, sh: null, answerChars: 0 };
+      const list = s.querySelector('[data-role="virtual-transcript-list"]');
+      if (list && !window.__ux.visible(list, s)) return { missingPane: true, y: null, dist: null, sh: null, answerChars: 0 };
       const sRect = s.getBoundingClientRect();
       const top = sRect.top;
       const r = ${JSON.stringify(anchor.row)} ? s.querySelector('[data-row-id="' + ${JSON.stringify(anchor.row)} + '"]') : null;
@@ -85,21 +88,26 @@ export async function runE5({ device, assetRoot, fixturesDir, limits }) {
         const a = s.querySelector('[data-row-id="' + id + '"]');
         if (a && window.__ux.visible(a)) answerChars += a.textContent.length;
       }
-      return { y, dist: +(s.scrollHeight - s.clientHeight - s.scrollTop).toFixed(2), sh: s.scrollHeight, answerChars };
+      return { missingPane: false, y, dist: +(s.scrollHeight - s.clientHeight - s.scrollTop).toFixed(2), sh: s.scrollHeight, answerChars };
     }; window.__ux.start({ light: false }); 1`);
     await sleep(1500);
     const readData = await cdp.eval("window.__ux.stop()");
 
-    const watchSamples = readData.frames.map(f => f.watch).filter(Boolean);
+    // G3/H2 用户要求：采不到正文区或正文虚拟列表不可见的帧不能丢弃，直接算不通过并在汇总写“正文消失 N 帧”。
+    const readMissingPaneFrames = readData.frames.filter(
+      f => !f.watch || f.watch.missingPane || !f.contentShown || !(typeof f.off === "number" && Number.isFinite(f.off)),
+    ).length;
+    const watchSamples = readData.frames.map(f => f.watch).filter(w => w && !w.missingPane);
     const firstWatch = watchSamples[0];
     const lastWatch = watchSamples.at(-1);
     const scrollHeightDelta = firstWatch && lastWatch ? lastWatch.sh - firstWatch.sh : 0;
     const answerCharDelta = firstWatch && lastWatch ? lastWatch.answerChars - firstWatch.answerChars : 0;
 
     const reasons = [];
+    if (readData.frames.length === 0) reasons.push("上翻阅读期间未采到任何帧");
     if (!(anchor.dist > 100)) reasons.push(`上翻后离底 ${anchor.dist}px ≤ 100px`);
     if (anchor.row === null || anchor.y === null) reasons.push("上翻后未找到锚定阅读行");
-    if (scrollHeightDelta <= 0 && answerCharDelta <= 0) {
+    if (readMissingPaneFrames === 0 && scrollHeightDelta <= 0 && answerCharDelta <= 0) {
       reasons.push(`阅读 1.5 秒内页面未收到新正文推送（scrollHeight 变化 ${scrollHeightDelta}px，正文字数变化 ${answerCharDelta}）`);
     }
 
@@ -116,12 +124,16 @@ export async function runE5({ device, assetRoot, fixturesDir, limits }) {
     await cdp.eval("window.__ux.watch = null; window.__ux.start({ light: false }); 1");
     await sleep(1200);
     const backData = await cdp.eval("window.__ux.stop()");
+    if (backData.frames.length === 0) reasons.push("回到底部后未采到任何帧");
+    const backMissingPaneFrames = backData.frames.filter(f => !f.contentShown || !(typeof f.off === "number" && Number.isFinite(f.off))).length;
     const backOffs = backData.frames.map(f => f.off).filter(v => typeof v === "number" && Number.isFinite(v));
     const maxBackOffPx = backOffs.length ? round1(Math.max(...backOffs)) : 999;
+    const missingPaneFrames = readMissingPaneFrames + backMissingPaneFrames;
 
     const limRead = limits["E5.readMovePx"];
     const limBack = limits["E5.backOffPx"];
-    const passed = missingAnchorFrames === 0 && maxReadMovePx <= limRead && maxBackOffPx <= limBack;
+    const passed = missingPaneFrames === 0 && missingAnchorFrames === 0 && maxReadMovePx <= limRead && maxBackOffPx <= limBack;
+    const panePrefix = missingPaneFrames > 0 ? `正文消失 ${missingPaneFrames} 帧，` : "";
     const readSummary =
       missingAnchorFrames > 0 ? `正在读的内容不见了（${missingAnchorFrames} 帧找不到原阅读行）` : `上翻 1.5s 位移 ${maxReadMovePx}px（上限 ${limRead}px）`;
     return [
@@ -136,10 +148,12 @@ export async function runE5({ device, assetRoot, fixturesDir, limits }) {
           distAfterScrollUpPx: anchor.dist,
           scrollHeightDeltaPx: scrollHeightDelta,
           answerCharDelta,
+          readFrames: readData.frames.length,
+          backFrames: backData.frames.length,
         },
-        value: { readMovePx: maxReadMovePx, missingAnchorFrames, backOffPx: maxBackOffPx },
-        limit: { readMovePx: limRead, missingAnchorFrames: 0, backOffPx: limBack },
-        summary: `${readSummary}，回底后离底 ${maxBackOffPx}px（上限 ${limBack}px）`,
+        value: { readMovePx: maxReadMovePx, missingAnchorFrames, missingPaneFrames, backOffPx: maxBackOffPx },
+        limit: { readMovePx: limRead, missingAnchorFrames: 0, missingPaneFrames: 0, backOffPx: limBack },
+        summary: `${panePrefix}${readSummary}，回底后离底 ${maxBackOffPx}px（上限 ${limBack}px）`,
         rerunCmd: "npm run experience:check -- --only E5",
       }),
     ];

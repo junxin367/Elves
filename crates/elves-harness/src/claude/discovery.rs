@@ -988,6 +988,7 @@ impl Claude {
             if let Some(items) = filtered["items"].as_array_mut() {
                 items.retain(is_displayed_claude_item);
             }
+            super::append_unsettled_live_preview_items(&mut filtered, c.live_preview.as_ref());
             filtered
         });
         let mut thread = c.view();

@@ -32,13 +32,61 @@ function splitObserveFrames(frames, clickedAt) {
   return { preFrames, segFrames };
 }
 
+function collectRowIds(frames, predicate) {
+  const ids = new Set();
+  for (const f of frames) {
+    if (!predicate(f.view)) continue;
+    for (const r of f.view?.rows || []) {
+      if (typeof r?.[0] === "string" && r[0]) ids.add(r[0]);
+    }
+  }
+  return ids;
+}
+
+function collectHistoryRowSpec(turns) {
+  const rowIds = new Set();
+  const turnPrefixes = [];
+  for (const turn of turns || []) {
+    if (typeof turn?.id === "string" && turn.id) {
+      rowIds.add(turn.id);
+      turnPrefixes.push(`${turn.id}-`);
+    }
+    for (const item of turn?.items || []) {
+      if (typeof item?.id === "string" && item.id) rowIds.add(item.id);
+    }
+  }
+  return { rowIds, turnPrefixes };
+}
+
+function hasOverlapRowIds(rows, oldRowIds, oldTurnPrefixes = []) {
+  if ((!oldRowIds.size && !oldTurnPrefixes.length) || !Array.isArray(rows)) return false;
+  return rows.some(r => {
+    const id = r?.[0];
+    if (typeof id !== "string" || !id) return false;
+    return oldRowIds.has(id) || oldTurnPrefixes.some(prefix => id.startsWith(prefix));
+  });
+}
+
 /** 分析一次会话切换（fromId → toId）从点击起 900ms 内的逐帧表现。 */
-export function analyzeSwitchSegment({ label, fromId, toId, isColdOpen, clickedAt, frames, activeThread }) {
+export function analyzeSwitchSegment({ label, fromId, toId, isColdOpen, clickedAt, frames, activeThread, knownOldRowIds = null, knownOldTurnPrefixes = null }) {
   const { preFrames, segFrames } = splitObserveFrames(frames, clickedAt);
   const startVisible = preFrames.some(f => f.view.thread === fromId && f.view.hasContent);
+  // G4/H1/R3 用户要求：从实际页面采样的点击前旧会话行核对 DOM 行编号存在性（防 data-row-id 丢失静默失效），
+  // 同时并入旧会话全量历史行编号与轮次前缀，覆盖上翻到中间时切会话闪出旧会话首/尾行的场景。
+  const measuredPreRowIds = collectRowIds(preFrames, v => Boolean(v && v.paneVisible && v.hasContent && v.thread === fromId));
+  const oldRowIds = new Set(measuredPreRowIds);
+  if (knownOldRowIds) {
+    for (const id of knownOldRowIds) {
+      if (typeof id === "string" && id) oldRowIds.add(id);
+    }
+  }
+  const oldTurnPrefixes = Array.isArray(knownOldTurnPrefixes) ? knownOldTurnPrefixes.filter(Boolean) : [];
   const classify = v => {
     if (!v || !v.paneVisible || !v.hasContent) return "blank";
-    if (v.thread === toId) return "new";
+    if (v.thread === toId) {
+      if (hasOverlapRowIds(v.rows, oldRowIds, oldTurnPrefixes)) return "stale-old";
+      return "new";
+    }
     if (v.thread === fromId) return "old";
     return "other";
   };
@@ -46,6 +94,10 @@ export function analyzeSwitchSegment({ label, fromId, toId, isColdOpen, clickedA
   const firstNewIdx = states.indexOf("new");
   const lastSampleT = segFrames.at(-1) ? (segFrames.at(-1).now ?? segFrames.at(-1).t) : 0;
   const endVisible = segFrames.some((f, idx) => (f.now ?? f.t) >= lastSampleT - 150 && states[idx] === "new");
+  const measuredEndRowIds = collectRowIds(
+    segFrames.filter((f, idx) => (f.now ?? f.t) >= lastSampleT - 150 && states[idx] === "new"),
+    v => Boolean(v && v.paneVisible && v.hasContent),
+  );
 
   let blankBeforeNewFrames = 0;
   let postNewBlankFrames = 0;
@@ -78,6 +130,9 @@ export function analyzeSwitchSegment({ label, fromId, toId, isColdOpen, clickedA
         }
       } else if (st === "old" && leftOld) {
         flashbackCount += 1;
+      } else if (st === "stale-old") {
+        // G4：顶栏会话编号已换为目标会话，但正文行与点击前旧会话行重合，判定为旧内容残留/闪回
+        flashbackCount += 1;
       } else if (st === "other") {
         // P6 ② 修复：切换途中无论目标是否已出现，闪出任何第三者无关会话均计为闪回
         flashbackCount += 1;
@@ -99,6 +154,8 @@ export function analyzeSwitchSegment({ label, fromId, toId, isColdOpen, clickedA
     frameCount: segFrames.length,
     startVisible,
     endVisible,
+    hasPreRowIds: measuredPreRowIds.size > 0,
+    hasEndRowIds: measuredEndRowIds.size > 0,
     activeThread,
     activeOk: activeThread === toId,
     blankTotalFrames: blankBeforeNewFrames + postNewBlankFrames,
@@ -111,7 +168,17 @@ export function analyzeSwitchSegment({ label, fromId, toId, isColdOpen, clickedA
 }
 
 /** 分析 new-delete 的单一步骤（新建会话 / 点回原会话 / 删除当前会话）。 */
-export function analyzeNewDeleteStep({ label, expectedStart, expectedEnd, deletedThreadId = null, clickedAt, frames, activeThread }) {
+export function analyzeNewDeleteStep({
+  label,
+  expectedStart,
+  expectedEnd,
+  deletedThreadId = null,
+  clickedAt,
+  frames,
+  activeThread,
+  knownOldRowIds = null,
+  knownOldTurnPrefixes = null,
+}) {
   const { preFrames, segFrames } = splitObserveFrames(frames, clickedAt);
 
   const matchTarget = (v, target) => {
@@ -122,12 +189,26 @@ export function analyzeNewDeleteStep({ label, expectedStart, expectedEnd, delete
     return false;
   };
 
+  // G4/H1/R3 用户要求：起点为会话时从页面实采行编号（用于 H1 缺失校验）并并入旧会话全量行编号与轮次前缀，
+  // 目标会话编号对上后若行编号与旧会话重合，按旧内容计闪回。
+  const measuredPreRowIds = expectedStart.kind === "conversation" ? collectRowIds(preFrames, v => matchTarget(v, expectedStart)) : new Set();
+  const oldRowIds = new Set(measuredPreRowIds);
+  if (expectedStart.kind === "conversation" && knownOldRowIds) {
+    for (const id of knownOldRowIds) {
+      if (typeof id === "string" && id) oldRowIds.add(id);
+    }
+  }
+  const oldTurnPrefixes = expectedStart.kind === "conversation" && Array.isArray(knownOldTurnPrefixes) ? knownOldTurnPrefixes.filter(Boolean) : [];
+
   // P6 ③ 修复：删除步骤锁定首个出现的非被删目标视图身份，防止删后在多个剩余会话/新建页间乱跳被全归为 "new"
   let lockedEndKey = null;
   const classify = v => {
     if (!v || !v.paneVisible) return "blank";
     if (deletedThreadId && v.thread === deletedThreadId && v.hasContent) return "old";
     if (matchTarget(v, expectedEnd)) {
+      if (v.viewKind === "conversation" && hasOverlapRowIds(v.rows, oldRowIds, oldTurnPrefixes)) {
+        return "stale-old";
+      }
       if (expectedEnd.kind === "not-deleted") {
         const key = `${v.viewKind}:${v.thread}`;
         if (lockedEndKey === null) lockedEndKey = key;
@@ -143,7 +224,10 @@ export function analyzeNewDeleteStep({ label, expectedStart, expectedEnd, delete
   const startVisible = preFrames.some(f => matchTarget(f.view, expectedStart));
   const states = segFrames.map(f => classify(f.view));
   const lastSampleT = segFrames.at(-1) ? (segFrames.at(-1).now ?? segFrames.at(-1).t) : 0;
-  const endVisible = segFrames.some((f, idx) => (f.now ?? f.t) >= lastSampleT - 150 && states[idx] === "new");
+  const endTailNewFrames = segFrames.filter((f, idx) => (f.now ?? f.t) >= lastSampleT - 150 && states[idx] === "new");
+  const endVisible = endTailNewFrames.length > 0;
+  const endHasConversation = endTailNewFrames.some(f => f.view?.viewKind === "conversation");
+  const measuredEndRowIds = collectRowIds(endTailNewFrames, v => Boolean(v && v.paneVisible && v.hasContent && v.viewKind === "conversation"));
 
   let leftOld = false;
   let sawNew = false;
@@ -175,6 +259,8 @@ export function analyzeNewDeleteStep({ label, expectedStart, expectedEnd, delete
     } else {
       prevNewView = null;
       if (st === "old" && leftOld) {
+        flashbackCount += 1;
+      } else if (st === "stale-old") {
         flashbackCount += 1;
       } else if (st === "blank") {
         if (!sawNew) blankBeforeNewFrames += 1;
@@ -209,6 +295,10 @@ export function analyzeNewDeleteStep({ label, expectedStart, expectedEnd, delete
     frameCount: segFrames.length,
     startVisible,
     endVisible,
+    expectsStartRowIds: expectedStart.kind === "conversation",
+    expectsEndRowIds: expectedEnd.kind === "conversation" || endHasConversation,
+    hasPreRowIds: measuredPreRowIds.size > 0,
+    hasEndRowIds: measuredEndRowIds.size > 0,
     activeThread: activeThread ?? "",
     activeOk,
     flashbackCount,
@@ -251,14 +341,16 @@ export async function runE8({ assetRoot, limits, wantIds = null }) {
   const want = id => !wantIds || wantIds.has(id);
   const collectE23 = want("E23");
   const [A, B, C, D] = THREAD_IDS;
+  const histories = {
+    [A]: buildHistory(30),
+    [B]: buildHistory(12, { prefix: "b" }),
+    [C]: buildHistory(12, { prefix: "c" }),
+    [D]: buildHistory(12, { prefix: "d" }),
+  };
+  const threadRowSpecs = Object.fromEntries(Object.entries(histories).map(([id, turns]) => [id, collectHistoryRowSpec(turns)]));
   const app = await openWorkspaceApp({
     assetRoot,
-    history: {
-      [A]: buildHistory(30),
-      [B]: buildHistory(12, { prefix: "b" }),
-      [C]: buildHistory(12, { prefix: "c" }),
-      [D]: buildHistory(12, { prefix: "d" }),
-    },
+    history: histories,
     startThread: A,
     width: 1440,
     height: 1000,
@@ -285,6 +377,7 @@ export async function runE8({ assetRoot, limits, wantIds = null }) {
       await sleep(OBSERVE_MS + 40);
       const activeThread = await readActiveThreadId(cdp);
       const data = await cdp.eval("window.__ux.stop()");
+      const oldSpec = threadRowSpecs[fromId];
       switchRecords.push(
         analyzeSwitchSegment({
           label: `${isColdOpen ? "首开" : "切回"}:${fromId}→${toId}`,
@@ -294,6 +387,8 @@ export async function runE8({ assetRoot, limits, wantIds = null }) {
           clickedAt,
           frames: data.frames,
           activeThread,
+          knownOldRowIds: oldSpec?.rowIds,
+          knownOldTurnPrefixes: oldSpec?.turnPrefixes,
         }),
       );
       curThread = toId;
@@ -405,6 +500,8 @@ export async function runE8({ assetRoot, limits, wantIds = null }) {
         if (rec.frameCount < 10) switchReasons.push(`${rec.label} 仅量到 ${rec.frameCount} 帧（单次要求 ≥ 10 帧）`);
         if (!rec.startVisible) switchReasons.push(`${rec.label} 开始前看不到旧会话内容`);
         if (!rec.endVisible) switchReasons.push(`${rec.label} 结束时看不到目标会话内容`);
+        if (!rec.hasPreRowIds) switchReasons.push(`${rec.label} 开始前采不到旧会话行编号（data-row-id 缺失）`);
+        if (!rec.hasEndRowIds) switchReasons.push(`${rec.label} 结束时采不到目标会话行编号（data-row-id 缺失）`);
         if (!rec.activeOk) switchReasons.push(`${rec.label} 切换后当前会话是 ${rec.activeThread ?? "空"}（应为 ${rec.toId}）`);
       }
       const returnRecs = switchRecords.filter(r => !r.isColdOpen);
@@ -475,6 +572,7 @@ export async function runE8({ assetRoot, limits, wantIds = null }) {
       await sleep(OBSERVE_MS + 40);
       const threadAfterNew = await readActiveThreadId(cdp);
       const newData = await cdp.eval("window.__ux.stop()");
+      const specA = threadRowSpecs[A];
       const stepNew = analyzeNewDeleteStep({
         label: "新建会话",
         expectedStart: { kind: "conversation", threadId: A },
@@ -482,6 +580,8 @@ export async function runE8({ assetRoot, limits, wantIds = null }) {
         clickedAt: newClickAt,
         frames: newData.frames,
         activeThread: threadAfterNew,
+        knownOldRowIds: specA?.rowIds,
+        knownOldTurnPrefixes: specA?.turnPrefixes,
       });
 
       // 步骤 2：点回原来的会话 A
@@ -531,6 +631,8 @@ export async function runE8({ assetRoot, limits, wantIds = null }) {
           clickedAt: delClickAt,
           frames: delData.frames,
           activeThread: threadAfterDelete,
+          knownOldRowIds: specA?.rowIds,
+          knownOldTurnPrefixes: specA?.turnPrefixes,
         });
       } catch (err) {
         deletePreError = String(err?.message || err);
@@ -543,6 +645,8 @@ export async function runE8({ assetRoot, limits, wantIds = null }) {
         if (st.frameCount < 20) ndReasons.push(`${st.label} 仅量到 ${st.frameCount} 帧（要求 ≥ 20 帧）`);
         if (!st.startVisible) ndReasons.push(`${st.label} 开始前看不到原内容`);
         if (!st.endVisible) ndReasons.push(`${st.label} 结束时看不到目标内容`);
+        if (st.expectsStartRowIds && !st.hasPreRowIds) ndReasons.push(`${st.label} 开始前采不到会话行编号（data-row-id 缺失）`);
+        if (st.expectsEndRowIds && !st.hasEndRowIds) ndReasons.push(`${st.label} 结束时采不到会话行编号（data-row-id 缺失）`);
         if (!st.activeOk) ndReasons.push(`${st.label} 后当前会话不正确（${st.activeThread || "空"}）`);
       }
       if (deletePreError) {

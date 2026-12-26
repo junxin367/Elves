@@ -6637,7 +6637,7 @@ test("LP-0054：跨 queueEpoch 迟到快照（事件与发送回执）保持排�
 });
 
 // 来源旧用例：scripts/harness-ui-state/09-claude-codex-history-models.case.mjs:3984,4346,4401,4564,4610,4641,5000,5071
-test("LP-0098：Codex 任务计划防回滚、Claude 预览接替防复活、长历史顺序保护与 AGY 表单边界校验", async () => {
+test("LP-0098：Codex 任务计划防回滚、Claude 统一 item/updated 流式合流防截断回退、长历史顺序保护与 AGY 表单边界校验", async () => {
   const { createSidebarStore } = await importWorkspaceModule("apps/elves-workspace/src/stores/sidebarStore.ts");
   const elicitationMod = await importWorkspaceModule("apps/elves-workspace/src/workspace/conversation/approvalElicitationModel.ts");
   const sessionStore = sessionStoreMod.useSessionStore;
@@ -6741,7 +6741,7 @@ test("LP-0098：Codex 任务计划防回滚、Claude 预览接替防复活、长
   assert.equal(liveStore.getState().byThreadId.main?.turns[0]?.plan, undefined, "升级前没有代次标识的缓存不能冒充新引擎计划");
   ctrl.dispose();
 
-  // --- B. C2-0820：Claude HTTP 完整历史接替预览且迟到读取不能复活旧预览 ---
+  // --- B. C2-0820：Claude 统一经 item/updated 推送正式编号正文，HTTP 完整历史合流防截断/防抹除且迟到读取不能回退正式正文 ---
   const claudeId = "claude-01234567-89ab-4cde-8fab-0123456789ab";
   const claudeLive = createThreadLiveStore();
   const claudeReceipt = createReceiptStore();
@@ -6756,23 +6756,20 @@ test("LP-0098：Codex 任务计划防回滚、Claude 预览接替防复活、长
     id: "turn",
     _nativeUserId: "native-user",
     _process: "generation",
-    _nativePreviewBasis: "a".repeat(64),
     status: "inProgress",
     itemsComplete: true,
     itemsView: "full",
     items: [{ id: "user", type: "userMessage", text: "question" }],
   };
-  const previewItem = {
-    id: "native-live-native-user",
+  const liveItem = {
+    id: "msg_1-0",
     type: "agentMessage",
     text: "partial reply",
     status: "inProgress",
-    _nativePreview: true,
   };
   const officialTurn = {
     ...baseTurn,
-    _nativePreviewBasis: "b".repeat(64),
-    items: [...baseTurn.items, { id: "official", type: "agentMessage", text: "partial **reply**", status: "completed" }],
+    items: [...baseTurn.items, { id: "msg_1-0", type: "agentMessage", text: "partial **reply**", status: "completed" }],
   };
   let claudeHistoryPayload = { data: [baseTurn], nextCursor: null, totalTurns: 1 };
   let deferClaudeHistory = null;
@@ -6800,27 +6797,53 @@ test("LP-0098：Codex 任务计划防回滚、Claude 预览接替防复活、长
   });
   await claudeCtrl.selectAndLoadThread(claudeId);
   claudeBridge.receive({
-    method: "claude/history/updated",
-    params: { threadId: claudeId, preview: true, turns: [{ ...baseTurn, items: [...baseTurn.items, previewItem] }] },
+    method: "item/updated",
+    params: { threadId: claudeId, turnId: "turn", item: liveItem },
   });
+  assert.equal(claudeLive.getState().byThreadId[claudeId]?.turns[0]?.items.at(-1)?.id, "msg_1-0");
   assert.equal(claudeLive.getState().byThreadId[claudeId]?.turns[0]?.items.at(-1)?.text, "partial reply");
 
-  // 正文基线未变时 HTTP 重读保留已显示预览
-  claudeHistoryPayload = { data: [baseTurn], nextCursor: null, totalTurns: 1 };
+  // 进行中 HTTP 重读返回同编号较短快照时，不得截断本地已展示的更长流式正文
+  claudeHistoryPayload = { data: [{ ...baseTurn, items: [...baseTurn.items, { ...liveItem, text: "partial" }] }], nextCursor: null, totalTurns: 1 };
   await claudeCtrl.reloadThread(claudeId);
-  assert.equal(claudeLive.getState().byThreadId[claudeId]?.turns[0]?.items.at(-1)?.text, "partial reply", "正文基线未变时保留已显示预览");
+  assert.equal(claudeLive.getState().byThreadId[claudeId]?.turns[0]?.items.at(-1)?.text, "partial reply", "同编号未完成快照更短时不得截断本地流式正文");
 
-  // 正式正文基线变化时退役旧预览
+  // 先发起 HTTP 读取期间刚收到 item/updated 推送的正式编号正文，旧快照返回不得抹掉新正文，且插在待生效引导之前
+  claudeLive.getState().ingestTurnsPatch(claudeId, { mode: "replace", turns: [baseTurn] });
+  let resolveInFlightStreamRead;
+  deferClaudeHistory = () => new Promise(resolve => (resolveInFlightStreamRead = resolve));
+  const inFlightStreamRead = claudeCtrl.reloadThread(claudeId);
+  await new Promise(r => setTimeout(r, 0));
+  claudeBridge.receive({
+    method: "item/updated",
+    params: { threadId: claudeId, turnId: "turn", item: liveItem },
+  });
+  resolveInFlightStreamRead({
+    data: [{ ...baseTurn, items: [...baseTurn.items, { id: "steer-q", type: "userMessage", text: "steer", pendingSteering: true }] }],
+    nextCursor: null,
+    totalTurns: 1,
+  });
+  const readClaudeItems = () => claudeLive.getState().byThreadId[claudeId]?.turns[0]?.items ?? [];
+  const expectOfficialItems = (expectedIds, msg, expectedText = "partial **reply**", expectedStatus = "completed") => {
+    const items = readClaudeItems();
+    assert.deepEqual(
+      items.map(i => i.id),
+      expectedIds,
+      msg,
+    );
+    if (expectedText !== null) assert.equal(items[1]?.text, expectedText);
+    if (expectedStatus !== null) assert.equal(items[1]?.status, expectedStatus);
+  };
+  await inFlightStreamRead;
+  expectOfficialItems(["user", "msg_1-0", "steer-q"], "先发起的 HTTP 读取不能抹掉流式正文，且须排在待生效引导之前", "partial reply", null);
+
+  // 正式落盘后 HTTP 重读返回同编号 completed 条目，原位升格且不产生重复条目
   claudeHistoryPayload = { data: [officialTurn], nextCursor: null, totalTurns: 1 };
   await claudeCtrl.reloadThread(claudeId);
-  assert.deepEqual(
-    claudeLive.getState().byThreadId[claudeId]?.turns[0]?.items.map(i => i.id),
-    ["user", "official"],
-    "正式正文基线变化必须退役旧预览",
-  );
+  expectOfficialItems(["user", "msg_1-0"], "同编号正式正文落盘后应原位升格无重复条目");
 
-  // 迟到 HTTP 带着旧基线+旧预览回来不能复活旧预览或回退正式正文（发起 HTTP 时页面处于 baseTurn+preview，挂起期间实时通知推进至 officialTurn）
-  claudeLive.getState().ingestTurnsPatch(claudeId, { mode: "replace", turns: [{ ...baseTurn, items: [...baseTurn.items, previewItem] }] });
+  // 迟到 HTTP 带着旧进行中快照回来不能回退正式正文（发起 HTTP 时页面处于 baseTurn+liveItem，挂起期间实时通知推进至 officialTurn）
+  claudeLive.getState().ingestTurnsPatch(claudeId, { mode: "replace", turns: [{ ...baseTurn, items: [...baseTurn.items, liveItem] }] });
   let resolveLateClaude;
   deferClaudeHistory = () => new Promise(resolve => (resolveLateClaude = resolve));
   const lateClaudeReq = claudeCtrl.reloadThread(claudeId);
@@ -6829,14 +6852,9 @@ test("LP-0098：Codex 任务计划防回滚、Claude 预览接替防复活、长
     method: "claude/history/updated",
     params: { threadId: claudeId, thread: { id: claudeId, status: { type: "active" } }, turns: [officialTurn], turnIds: ["turn"] },
   });
-  resolveLateClaude({ data: [{ ...baseTurn, items: [...baseTurn.items, previewItem] }], nextCursor: null, totalTurns: 1 });
+  resolveLateClaude({ data: [{ ...baseTurn, items: [...baseTurn.items, liveItem] }], nextCursor: null, totalTurns: 1 });
   await lateClaudeReq;
-  assert.deepEqual(
-    claudeLive.getState().byThreadId[claudeId]?.turns[0]?.items.map(i => i.id),
-    ["user", "official"],
-    "迟到 HTTP 读取不能复活旧预览",
-  );
-  assert.equal(claudeLive.getState().byThreadId[claudeId]?.turns[0]?._nativePreviewBasis, officialTurn._nativePreviewBasis);
+  expectOfficialItems(["user", "msg_1-0"], "迟到 HTTP 读取不能回退正式正文");
 
   // 先发起 HTTP 读取保护期间刚收到的 contextCompaction 小事件，但不复活已被更新权威历史移除的压缩项
   claudeLive.getState().ingestTurnsPatch(claudeId, { mode: "replace", turns: [baseTurn] });
@@ -6854,18 +6872,10 @@ test("LP-0098：Codex 任务计划防回滚、Claude 预览接替防复活、长
   });
   resolveCompactRead({ data: [officialTurn], nextCursor: null, totalTurns: 1 });
   await compactRead;
-  assert.deepEqual(
-    claudeLive.getState().byThreadId[claudeId]?.turns[0]?.items.map(i => i.id),
-    ["user", "compact", "official"],
-    "先发起的 HTTP 读取不能抹掉期间新开始的压缩事件",
-  );
+  expectOfficialItems(["user", "compact", "msg_1-0"], "先发起的 HTTP 读取不能抹掉期间新开始的压缩事件", null, null);
   claudeHistoryPayload = { data: [officialTurn], nextCursor: null, totalTurns: 1 };
   await claudeCtrl.reloadThread(claudeId);
-  assert.deepEqual(
-    claudeLive.getState().byThreadId[claudeId]?.turns[0]?.items.map(i => i.id),
-    ["user", "official"],
-    "不复活已被更新权威历史移除的压缩条目",
-  );
+  expectOfficialItems(["user", "msg_1-0"], "不复活已被更新权威历史移除的压缩条目", null, null);
 
   // --- C. C2-0821：Claude 长历史按原生顺序补齐实时快照，迟到 HTTP 顺序不能覆盖较新原生顺序 ---
   const ids = Array.from({ length: 30 }, (_, index) => `turn-${index + 1}`);

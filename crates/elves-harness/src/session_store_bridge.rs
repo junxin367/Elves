@@ -2754,7 +2754,6 @@ mod tests {
 
         let claude_thread = "claude-11111111-2222-3333-4444-555555555555";
         let mut cu0 = user_message_item("cu0", "Claude 问题");
-        cu0["_nativePreview"] = json!("keep-preview");
         cu0["_internalItemSecret"] = json!("must-strip");
         cu0["content"][0]["_nativePath"] = json!("/secret");
         let mut claude_t0 = sample_turn("claude-turn-0", None, vec![cu0]);
@@ -2879,10 +2878,6 @@ mod tests {
         let claude_payload = &claude_win["turns"][0]["payload"];
         assert_eq!(claude_payload["_nativeUserId"], json!("u-keep"));
         assert!(claude_payload.get("_claudeInternalSecret").is_none());
-        assert_eq!(
-            claude_payload["items"][0]["_nativePreview"],
-            json!("keep-preview")
-        );
         assert!(
             claude_payload["items"][0]
                 .get("_internalItemSecret")
@@ -3135,7 +3130,6 @@ mod tests {
         );
 
         let mut cu0 = user_message_item("cu-0", "Claude 历史提问一");
-        cu0["_nativePreview"] = json!("keep-preview");
         cu0["_internalOnly"] = json!("strip-me");
         let mut c_turn_0 = sample_turn(
             "claude-legacy-turn-0",
@@ -3234,7 +3228,6 @@ mod tests {
         let c_turn0 = &claude_win["turns"][0]["payload"];
         assert_eq!(c_turn0["_nativeUserId"], json!("native-user-keep"));
         assert!(c_turn0.get("_claudeInternalSecret").is_none());
-        assert_eq!(c_turn0["items"][0]["_nativePreview"], json!("keep-preview"));
         assert!(c_turn0["items"][0].get("_internalOnly").is_none());
         assert_eq!(
             c_turn0["items"][0]["messageMetadata"]["turnId"],

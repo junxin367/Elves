@@ -555,6 +555,8 @@ export const PROBE_SOURCE = `(() => {
       const pane = s.closest(".conversation-pane");
       f.thread = pane ? pane.getAttribute("data-thread-id") : (/thread=([^&]+)/.exec(location.hash) || [])[1] || location.hash;
       const list = s.querySelector('[data-role="virtual-transcript-list"]');
+      // G3/H2 要求：同时校验正文虚拟列表容器本身可见性，防止仅隐藏内层列表时因外层滚动容器仍可见而漏报正文消失。
+      f.contentShown = list ? visible(list, s) : visible(s);
       f.n = list ? list.querySelectorAll(":scope > [data-index]").length : s.querySelectorAll(".message[data-item-id]").length;
       if (P.answerIds.length > 0) {
         f.turn = sampleTurn(s);

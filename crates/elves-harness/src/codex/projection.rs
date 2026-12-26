@@ -3943,4 +3943,124 @@ mod tests {
             crate::public_sanitize::SanitizeProfile::Strict,
         );
     }
+
+    #[test]
+    fn codex_streaming_push_contract_preserves_ids_isolates_item_and_grows_monotonically() {
+        let mut projection = Projection::default();
+        let thread_id = "codex-stream-contract";
+        let turn_id = "codex-turn-1";
+        let item_id = "msg-codex-1";
+        projection.ingest(json!({
+            "method": "turn/started",
+            "params": { "threadId": thread_id, "turn": { "id": turn_id, "status": "inProgress", "items": [] } }
+        }));
+        projection.ingest(json!({
+            "method": "item/started",
+            "params": {
+                "threadId": thread_id,
+                "turnId": turn_id,
+                "item": { "id": "step-1", "type": "commandExecution", "command": "rg -n test", "status": "inProgress" }
+            }
+        }));
+        projection.ingest(json!({
+            "method": "item/completed",
+            "params": {
+                "threadId": thread_id,
+                "turnId": turn_id,
+                "item": {
+                    "id": "step-1",
+                    "type": "commandExecution",
+                    "command": "rg -n test",
+                    "aggregatedOutput": "step-1-tool-output",
+                    "status": "completed"
+                }
+            }
+        }));
+        projection.ingest(json!({
+            "method": "item/started",
+            "params": {
+                "threadId": thread_id,
+                "turnId": turn_id,
+                "item": { "id": item_id, "type": "agentMessage", "text": "", "phase": "final_answer", "status": "inProgress" }
+            }
+        }));
+        for delta in ["第一段", "完整正文", "，结束"] {
+            projection.ingest(json!({
+                "method": "item/agentMessage/delta",
+                "params": { "threadId": thread_id, "turnId": turn_id, "itemId": item_id, "delta": delta }
+            }));
+        }
+        projection.ingest(json!({
+            "method": "item/completed",
+            "params": {
+                "threadId": thread_id,
+                "turnId": turn_id,
+                "item": {
+                    "id": item_id,
+                    "type": "agentMessage",
+                    "text": "第一段完整正文，结束",
+                    "phase": "final_answer",
+                    "status": "completed"
+                }
+            }
+        }));
+        projection.ingest(json!({
+            "method": "turn/completed",
+            "params": { "threadId": thread_id, "turn": { "id": turn_id, "status": "completed", "items": [] } }
+        }));
+
+        let events: Vec<&Value> = projection.events.iter().map(|(_, ev)| ev).collect();
+        let deltas: Vec<&Value> = events
+            .iter()
+            .copied()
+            .filter(|ev| ev["method"] == "item/agentMessage/delta")
+            .collect();
+        assert_eq!(deltas.len(), 3, "Codex 应推送 3 次正向增量 delta");
+
+        // 断言 ① 与 ②：出字事件只含该条目 delta，不含其他步骤，且编号全程与 item/started、item/completed 一致。
+        let started_id = events
+            .iter()
+            .find(|ev| {
+                ev["method"] == "item/started" && ev["params"]["item"]["type"] == "agentMessage"
+            })
+            .expect("应推送正文 item/started")["params"]["item"]["id"]
+            .as_str()
+            .unwrap();
+        let completed_item = &events
+            .iter()
+            .find(|ev| {
+                ev["method"] == "item/completed" && ev["params"]["item"]["type"] == "agentMessage"
+            })
+            .expect("应推送正文 item/completed")["params"]["item"];
+        assert_eq!(started_id, item_id);
+        assert_eq!(completed_item["id"].as_str(), Some(item_id));
+        let mut accumulated = String::new();
+        let mut snapshots = Vec::new();
+        for ev in &deltas {
+            let params = &ev["params"];
+            assert_eq!(params["threadId"], thread_id);
+            assert_eq!(params["turnId"], turn_id);
+            assert_eq!(params["itemId"].as_str(), Some(item_id));
+            assert!(params.get("turns").is_none());
+            assert!(params.get("items").is_none());
+            assert!(
+                !ev.to_string().contains("step-1"),
+                "出字增量不得携带过程步骤 step-1：{ev}"
+            );
+            let piece = params["delta"].as_str().unwrap();
+            assert!(!piece.is_empty(), "出字增量必须非空");
+            accumulated.push_str(piece);
+            snapshots.push(accumulated.clone());
+        }
+
+        // 断言 ③：累计正文只增不减，并与写完后的正式正文完全一致。
+        assert_eq!(
+            snapshots,
+            vec!["第一段", "第一段完整正文", "第一段完整正文，结束"]
+        );
+        for pair in snapshots.windows(2) {
+            assert!(pair[1].starts_with(&pair[0]) && pair[1].len() > pair[0].len());
+        }
+        assert_eq!(completed_item["text"], "第一段完整正文，结束");
+    }
 }

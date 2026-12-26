@@ -221,10 +221,6 @@ impl<'a> ItemRef<'a> {
         self.0.get(KEY_SDK_TASK_RESULT).and_then(Value::as_bool) == Some(true)
     }
 
-    pub fn is_native_preview(self) -> bool {
-        self.0.get(KEY_NATIVE_PREVIEW).and_then(Value::as_bool) == Some(true)
-    }
-
     pub fn naming_prompt(self) -> Option<&'a str> {
         self.0.get(KEY_NAMING_PROMPT).and_then(Value::as_str)
     }
@@ -364,14 +360,6 @@ impl<'a> ItemMut<'a> {
             set_obj_field(self.0, KEY_SDK_TASK_RESULT, json!(true));
         } else {
             remove_obj_field(self.0, KEY_SDK_TASK_RESULT);
-        }
-    }
-
-    pub fn set_native_preview(&mut self, preview: bool) {
-        if preview {
-            set_obj_field(self.0, KEY_NATIVE_PREVIEW, json!(true));
-        } else {
-            remove_obj_field(self.0, KEY_NATIVE_PREVIEW);
         }
     }
 
@@ -531,10 +519,6 @@ impl<'a> TurnRef<'a> {
             .get(KEY_NATIVE_REQUEST_TIMESTAMPS)
             .and_then(Value::as_bool)
             == Some(true)
-    }
-
-    pub fn native_preview_basis(self) -> Option<&'a str> {
-        self.0.get(KEY_NATIVE_PREVIEW_BASIS).and_then(Value::as_str)
     }
 
     pub fn native_withdrawn(self) -> bool {
@@ -825,10 +809,6 @@ impl<'a> TurnMut<'a> {
         } else {
             remove_obj_field(self.0, KEY_NATIVE_REQUEST_TIMESTAMPS);
         }
-    }
-
-    pub fn set_native_preview_basis(&mut self, basis: impl Into<String>) {
-        set_obj_field(self.0, KEY_NATIVE_PREVIEW_BASIS, json!(basis.into()));
     }
 
     pub fn set_native_withdrawn(&mut self, withdrawn: bool) {
@@ -1885,7 +1865,6 @@ mod tests {
             im.set_acp_diff_from_content(true);
             im.set_agy_timer_accepted(true);
             im.set_sdk_task_result(true);
-            im.set_native_preview(true);
         }
         let ir = ItemRef::new(&item);
         assert_eq!(ir.agy_subagent_native_id(), Some("child-42"));
@@ -1894,7 +1873,6 @@ mod tests {
         assert!(ir.acp_diff_from_content());
         assert!(ir.agy_timer_accepted());
         assert!(ir.is_sdk_task_result());
-        assert!(ir.is_native_preview());
         assert!(ItemMut::new(&mut item).remove_acp_raw_output().is_some());
         assert!(ItemRef::new(&item).acp_raw_output().is_none());
 

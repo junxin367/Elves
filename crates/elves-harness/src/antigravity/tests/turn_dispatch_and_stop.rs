@@ -1470,3 +1470,106 @@ async fn linux_cwd_strips_extended_prefix_and_projectless_create_cleans_up_works
         "无项目会话创建失败后不应残留空隔离目录：{remaining:?}"
     );
 }
+
+#[tokio::test]
+async fn agy_streaming_push_contract_preserves_ids_isolates_item_and_grows_monotonically() {
+    let (_dir, ag, auth, rt) = audit_fixture(
+        r#"if(q.method==="session/prompt"){
+            const emit = update => console.log(JSON.stringify({method:"session/update",params:{sessionId:"audit",update}}));
+            emit({sessionUpdate:"tool_call",toolCallId:"step-1",kind:"execute",title:"rg",status:"in_progress"});
+            emit({sessionUpdate:"tool_call_update",toolCallId:"step-1",status:"completed",rawOutput:"step-1-tool-output"});
+            emit({sessionUpdate:"agent_thought_chunk",content:{type:"text",text:"先分析步骤输出"}});
+            emit({sessionUpdate:"agent_message_chunk",content:{type:"text",text:"第一段"}});
+            emit({sessionUpdate:"agent_message_chunk",content:{type:"text",text:"完整正文"}});
+            emit({sessionUpdate:"agent_message_chunk",content:{type:"text",text:"，结束"}});
+            console.log(JSON.stringify({id:q.id,result:{stopReason:"end_turn"}}));
+        } else {
+            console.log(JSON.stringify({id:q.id,result:{}}));
+        }"#,
+        false,
+        false,
+    )
+    .await;
+    ag.published_events.lock().unwrap().clear();
+
+    ag.command(
+        "send",
+        &json!({
+            "threadId": AUDIT_THREAD_ID,
+            "clientUserMessageId": "agy-contract-u1",
+            "prompt": "跑一步命令并作答"
+        }),
+        &auth,
+    )
+    .await
+    .unwrap();
+    wait_until_inactive(&ag, AUDIT_THREAD_ID, AUDIT_ACTION_TIMEOUT).await;
+    rt.client.close().await;
+
+    let events = ag.published_events.lock().unwrap().clone();
+    let text_updates: Vec<_> = events
+        .iter()
+        .filter(|ev| {
+            ev["method"] == "item/updated"
+                && ev["params"]["item"]["type"] == "agentMessage"
+                && ev["params"]["item"]["status"] == "inProgress"
+        })
+        .collect();
+    assert_eq!(
+        text_updates.len(),
+        3,
+        "AGY 应推送 3 次流式 agentMessage item/updated：{events:?}"
+    );
+
+    // 断言 ②：每次出字只包含这一条 agentMessage，不含其他步骤与整轮数组。
+    for ev in &text_updates {
+        let params = &ev["params"];
+        assert_eq!(params["threadId"], AUDIT_THREAD_ID);
+        assert!(params.get("turns").is_none());
+        assert!(params.get("items").is_none());
+        assert!(
+            !ev.to_string().contains("step-1"),
+            "出字事件不得携带过程步骤 step-1：{ev}"
+        );
+    }
+
+    // 断言 ①：同一段正文从第一个字到 turn/completed 编号不变。
+    let streamed_ids: Vec<&str> = text_updates
+        .iter()
+        .map(|ev| ev["params"]["item"]["id"].as_str().unwrap())
+        .collect();
+    let first_id = streamed_ids[0];
+    assert!(
+        streamed_ids.iter().all(|id| *id == first_id),
+        "AGY 流式出字编号不得中途变化：{streamed_ids:?}"
+    );
+    let completed = events
+        .iter()
+        .find(|ev| ev["method"] == "turn/completed")
+        .expect("应推送 turn/completed");
+    let final_agent = completed["params"]["turn"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "agentMessage")
+        .expect("turn/completed 应包含最终 agentMessage");
+    assert_eq!(
+        final_agent["id"].as_str(),
+        Some(first_id),
+        "AGY 流式编号必须与写完后的正式编号一致"
+    );
+
+    // 断言 ③：文字只增不减，并与写完后的正文一致。
+    let streamed_texts: Vec<&str> = text_updates
+        .iter()
+        .map(|ev| ev["params"]["item"]["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        streamed_texts,
+        vec!["第一段", "第一段完整正文", "第一段完整正文，结束"]
+    );
+    for pair in streamed_texts.windows(2) {
+        assert!(pair[1].starts_with(pair[0]) && pair[1].len() > pair[0].len());
+    }
+    assert_eq!(final_agent["text"], "第一段完整正文，结束");
+}

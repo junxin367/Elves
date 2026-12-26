@@ -110,10 +110,9 @@ pub(super) struct PeerState {
     last_turn_users: Vec<String>,
     /// 最近一次已写入 CLI 的命令/客户端消息 UUID，用于尚未经过 `status: requesting` 即报错时的兜底归属。
     last_sent_user: Option<String>,
-    /// 当前流式消息的各内容块文字；只用于临时预览，正式正文以 JSONL 为准。
+    /// 当前流式消息的各正文内容块（块序号 → 累计文字）；与正式条目 `<message_id>-<index>` 一一对应。
     streaming: BTreeMap<u64, String>,
     message_id: String,
-    preview_text: String,
     preview_user: String,
     // 每次主请求的 CLI 原生首字耗时（ttft_ms）独立于对话状态和后台任务；只经合成快照交给统计，不渲染正文。
     first_tokens: Option<Value>,
@@ -146,7 +145,6 @@ impl PeerState {
             last_sent_user: None,
             streaming: BTreeMap::new(),
             message_id: String::new(),
-            preview_text: String::new(),
             preview_user: String::new(),
             first_tokens: None,
             api_retry: None,
@@ -214,7 +212,8 @@ impl PeerState {
                 self.last_turn_users = std::mem::take(&mut self.turn_users);
             }
             self.streaming.clear();
-            self.preview_text.clear();
+            self.message_id.clear();
+            self.preview_user.clear();
             self.api_retry = None;
             self.streaming_recovered = false;
             // 不在此清空 sdk_turn_error：CLI 报错后若立即退出，上层队列与视图仍须看到最后一轮错误并暂停续发。
@@ -284,15 +283,12 @@ impl PeerState {
                     self.streaming_recovered = true;
                     seen.dirty = true;
                 }
-                // 完整的助手消息会落进 JSONL，由读取器的快照接替；这里只让流式缓冲不再重复展示。
-                if let Some(id) = frame["message"]["id"].as_str()
-                    && id == self.message_id
-                {
-                    self.streaming.clear();
-                }
+                // Claude CLI 每写完一个内容块就会发一次同 message.id 的 assistant 帧；
+                // 不在此清空 streaming，避免多块消息或 120ms 合并窗口内的尾段丢失，由新消息、result 或空闲收敛清理。
             }
             Some("result") => {
                 self.streaming.clear();
+                self.message_id.clear();
                 self.api_retry = None;
                 self.streaming_recovered = false;
                 if frame["is_error"] == true {
@@ -379,6 +375,7 @@ impl PeerState {
                         self.last_turn_users = std::mem::take(&mut self.turn_users);
                     }
                     self.streaming.clear();
+                    self.message_id.clear();
                     self.api_retry = None;
                     self.streaming_recovered = false;
                 }
@@ -449,8 +446,11 @@ impl PeerState {
                     if !self.turn_users.is_empty() {
                         self.last_turn_users = self.turn_users.clone();
                     }
-                    self.preview_user = self.turn_users.first().cloned().unwrap_or_default();
-                    self.preview_text.clear();
+                    // 复核 R2 修复：多 UUID（含执行中被吸收的引导）时默认锚定最后一条用户消息；
+                    // 若该消息在 JSONL 中以 queued_command 附件生成新 uuid，再由 preview_frame_with_users 按 source_uuid 解析。
+                    self.preview_user = self.turn_users.last().cloned().unwrap_or_default();
+                    self.message_id.clear();
+                    self.streaming.clear();
                     self.api_retry = None;
                     self.streaming_recovered = false;
                     self.sdk_turn_error = None;
@@ -633,16 +633,14 @@ impl PeerState {
             }
             Some("content_block_delta") if event["delta"]["type"] == "text_delta" => {
                 let index = event["index"].as_u64().unwrap_or(0);
-                if let Some(text) = event["delta"]["text"].as_str() {
-                    self.streaming.entry(index).or_default().push_str(text);
-                    self.preview_text = self
-                        .streaming
-                        .values()
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join("");
-                    seen.preview =
-                        !self.preview_text.trim().is_empty() && !self.preview_user.is_empty();
+                if let Some(text) = event["delta"]["text"].as_str()
+                    && !text.is_empty()
+                {
+                    let entry = self.streaming.entry(index).or_default();
+                    entry.push_str(text);
+                    seen.preview = !self.message_id.is_empty()
+                        && !self.preview_user.is_empty()
+                        && !entry.trim().is_empty();
                 }
             }
             _ => {}
@@ -877,16 +875,57 @@ impl PeerState {
         frame
     }
 
-    /// 正文预览：绑定当前轮次的用户消息和读取器给出的正式正文基线。
-    pub(super) fn preview_frame(&self, basis: &str) -> Option<Value> {
-        let text = self.preview_text.trim();
-        if text.is_empty() || self.preview_user.is_empty() || basis.len() != 64 {
+    fn resolve_preview_user<'a>(&'a self, reader_users: &'a [(String, Option<String>)]) -> &'a str {
+        if !self.turn_users.is_empty()
+            && !reader_users.is_empty()
+            && let Some((row_uuid, _)) =
+                reader_users.iter().rev().find(|(row_uuid, source_uuid)| {
+                    self.turn_users.iter().any(|candidate| {
+                        candidate == row_uuid || source_uuid.as_deref() == Some(candidate.as_str())
+                    })
+                })
+        {
+            return row_uuid.as_str();
+        }
+        self.preview_user.as_str()
+    }
+
+    /// 正文预览：绑定当前轮次的用户消息（含被吸收 `queued_command` 引导的附件行 UUID 映射）与正式条目编号
+    /// （`<message_id>-<index>`），一条消息有几段文字就是几个独立条目，不再拼成一段。
+    pub(super) fn preview_frame_with_users(
+        &self,
+        reader_users: &[(String, Option<String>)],
+    ) -> Option<Value> {
+        let native_user_id = self.resolve_preview_user(reader_users);
+        if self.message_id.is_empty() || native_user_id.is_empty() {
             return None;
         }
-        Some(
-            json!({"type":"shared_preview","native_user_id":self.preview_user,
-            "preview_basis":basis,"text":self.preview_text}),
-        )
+        let items: Vec<Value> = self
+            .streaming
+            .iter()
+            .filter(|(_, text)| !text.trim().is_empty())
+            .map(|(index, text)| {
+                json!({
+                    "id": format!("{}-{index}", self.message_id),
+                    "index": index,
+                    "text": text,
+                })
+            })
+            .collect();
+        if items.is_empty() {
+            return None;
+        }
+        Some(json!({
+            "type": "shared_preview",
+            "native_user_id": native_user_id,
+            "message_id": self.message_id,
+            "items": items,
+        }))
+    }
+
+    #[cfg(test)]
+    pub(super) fn preview_frame(&self) -> Option<Value> {
+        self.preview_frame_with_users(&[])
     }
 }
 
@@ -1124,35 +1163,108 @@ mod tests {
             &json!({"type":"system","subtype":"status","status":"requesting","user_message_uuids":["u1"]}),
             2,
         );
+        // 尚未收到 message_start 携带正式消息编号时，不能生成无主预览。
+        assert!(state.preview_frame().is_none());
         state.observe_cli(
             &json!({"type":"stream_event","event":{"type":"message_start","message":{"id":"m1"}}}),
             3,
         );
-        let seen = state.observe_cli(
+        // 思考块（index 0）不进入正文预览，但保留后续正文块的真实段落序号。
+        let thinking = state.observe_cli(
             &json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,
-                "delta":{"type":"text_delta","text":"你好"}}}),
+                "delta":{"type":"thinking_delta","thinking":"先想一想"}}}),
             4,
+        );
+        assert!(!thinking.preview);
+        assert!(state.preview_frame().is_none());
+
+        let seen = state.observe_cli(
+            &json!({"type":"stream_event","event":{"type":"content_block_delta","index":1,
+                "delta":{"type":"text_delta","text":"你好"}}}),
+            5,
         );
         assert!(seen.preview);
         state.observe_cli(
-            &json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,
+            &json!({"type":"stream_event","event":{"type":"content_block_delta","index":1,
                 "delta":{"type":"text_delta","text":"，世界"}}}),
-            5,
-        );
-        let basis = "a".repeat(64);
-        let frame = state.preview_frame(&basis).unwrap();
-        assert_eq!(frame["native_user_id"], "u1");
-        assert_eq!(frame["text"], "你好，世界");
-        assert!(state.preview_frame("short").is_none());
-
-        // 完整消息到达（已写入 JSONL）后不再重复展示流式缓冲。
-        state.observe_cli(
-            &json!({"type":"assistant","message":{"id":"m1","content":[]}}),
             6,
         );
-        assert!(
-            state.preview_frame(&basis).is_some(),
-            "预览保留到正式正文接替，避免中间闪烁"
+        // 完整块到达后预览仍保留，直到正式快照或新消息/轮次结束接替，且不影响同一消息的第二段正文。
+        state.observe_cli(
+            &json!({"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"你好，世界"}]}}),
+            7,
+        );
+        let seen_second = state.observe_cli(
+            &json!({"type":"stream_event","event":{"type":"content_block_delta","index":2,
+                "delta":{"type":"text_delta","text":"第二段"}}}),
+            8,
+        );
+        assert!(seen_second.preview);
+
+        let frame = state.preview_frame().unwrap();
+        assert_eq!(frame["native_user_id"], "u1");
+        assert_eq!(frame["message_id"], "m1");
+        assert_eq!(
+            frame["items"],
+            json!([
+                { "id": "m1-1", "index": 1, "text": "你好，世界" },
+                { "id": "m1-2", "index": 2, "text": "第二段" }
+            ])
+        );
+
+        // 本轮结束后清空流式预览缓冲。
+        state.observe_cli(&json!({"type":"result","is_error":false}), 9);
+        assert!(state.preview_frame().is_none());
+    }
+
+    #[test]
+    fn preview_frame_resolves_absorbed_queued_command_uuid_after_steering() {
+        let mut state = state();
+        state.set_alive(true, 1);
+        state.observe_cli(
+            &json!({"type":"system","subtype":"status","status":"requesting","user_message_uuids":["u1","steer-src"]}),
+            2,
+        );
+        state.observe_cli(
+            &json!({"type":"stream_event","event":{"type":"message_start","message":{"id":"m-steer"}}}),
+            3,
+        );
+        state.observe_cli(
+            &json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,
+                "delta":{"type":"text_delta","text":"收到引导"}}}),
+            4,
+        );
+        // 附件行尚未写入快照前仍匹配旧首轮 u1，避免早丢字；写入后按 source_uuid 精准映射到新附件行 att-u2。
+        let before_steer_row = vec![("u1".to_owned(), None)];
+        assert_eq!(
+            state.preview_frame_with_users(&before_steer_row).unwrap()["native_user_id"],
+            "u1"
+        );
+        let after_steer_row = vec![
+            ("u1".to_owned(), None),
+            ("att-u2".to_owned(), Some("steer-src".to_owned())),
+        ];
+        assert_eq!(
+            state.preview_frame_with_users(&after_steer_row).unwrap()["native_user_id"],
+            "att-u2"
+        );
+        // 即使 CLI 仅上报单条引导 source_uuid，也能映射到附件行 UUID。
+        state.observe_cli(
+            &json!({"type":"system","subtype":"status","status":"requesting","user_message_uuids":["steer-src"]}),
+            5,
+        );
+        state.observe_cli(
+            &json!({"type":"stream_event","event":{"type":"message_start","message":{"id":"m-steer-2"}}}),
+            6,
+        );
+        state.observe_cli(
+            &json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,
+                "delta":{"type":"text_delta","text":"继续作答"}}}),
+            7,
+        );
+        assert_eq!(
+            state.preview_frame_with_users(&after_steer_row).unwrap()["native_user_id"],
+            "att-u2"
         );
     }
 
@@ -1284,7 +1396,7 @@ mod tests {
         let reader = json!({"type":"shared_snapshot","native_id":"n","job_id":"stale",
             "native_status":{"tempo":"idle"},"messages":[{"uuid":"u1","type":"user"}],
             "history_head":"h","clients":{"old":"x"},"pending":[{"id":"old"}],
-            "requests":{"native-x":{}},"preview_basis":"b",
+            "requests":{"native-x":{}},
             "native_control":{"settings":{"model":"m","permissionMode":"default","changes":{"model":{"state":"pending"}}},
                 "dialog":{"kind":"unknown"},"versionRecovery":{"state":"pending"}}});
         let frame = state.compose(&reader, &json!({}));

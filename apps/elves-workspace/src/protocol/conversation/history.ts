@@ -17,6 +17,7 @@ import {
   setRecentHistoryPage,
 } from "./history-state";
 import { WINDOW_MODES, reconcileLiveTailTurns } from "./windowed-transcript";
+import { mergeClaudeLiveItemsIntoSnapshot } from "./live-ingest";
 import { preserveUnchangedHistoryItems, removeLiveThreadStore } from "./live-store";
 import {
   enrichTurnTranscriptEvents,
@@ -769,6 +770,8 @@ export function pruneCachedHistory(snapshots?: any, readVersion?: any, protected
   return earlier.length > 0;
 }
 
+export { mergeClaudeLiveItemsIntoSnapshot };
+
 export function mergeHistoryTurn(
   snapshot?: any,
   readVersion?: any,
@@ -816,41 +819,18 @@ export function mergeHistoryTurn(
   // 跨页补投影的轮次开头和压缩输入不能充当当前页的定位点。
   const snapshotAnchor: any = snapshot.items?.find((item: any) => !item.remoteCompactionInput && !item.remoteHistoryContext)?.id || null;
   if (snapshot._nativeUserId && snapshot.itemsComplete === true) {
-    // Claude 每页提供完整轮次；不能套用 Codex 增量“保留所有新条目”的规则，否则正式正文到达后仍留下旧终端预览。
-    // 读取开始后收到的正式通知优先；同一正文基线内只合并可延长的临时气泡，不混合两份正式内容。
+    // Claude 每页提供完整轮次且实时正文已统一使用正式编号；读取开始后收到的完整通知优先，
+    // 单条目实时更新（contextCompaction / 流式 agentMessage）只保护对应条目，不截断不回退、不复活已移除项。
     const authoritative: any = current && (stateTurnVersions.get(snapshot.id) || 0) > readVersion ? current : snapshot;
-    const isPreview = (item: any) => item._nativePreview === true || (typeof item.id === "string" && item.id.startsWith("native-live-"));
-    const items: any = (authoritative.items || []).filter((item: any) => !isPreview(item));
-    if (authoritative === snapshot && current) {
-      // 读取旧完整轮次期间刚收到的压缩小事件只保护该条目，不用旧轮正文覆盖此次读到的新消息。
-      for (const [i, live] of (current.items || []).entries()) {
-        if (live.type !== "contextCompaction") continue;
-        const at: any = items.findIndex((item: any) => item.id === live.id);
-        if (at >= 0) items[at] = mergeItemProjection(live, items[at]);
-        else if ((stateItemVersions.get(`${snapshot.id}:${live.id}`) || 0) > readVersion && i > 0) {
-          const after: any = items.findIndex((item: any) => item.id === current.items[i - 1].id);
-          if (after >= 0) items.splice(after + 1, 0, live);
-        }
-      }
-    }
-    const basis: any = authoritative._nativePreviewBasis;
-    let preview: any = null;
-    if (["inProgress", "pending", "unknown"].includes(authoritative.status) && !authoritative._nativeDone && /^[0-9a-f]{64}$/i.test(basis || "")) {
-      for (const candidate of [authoritative, current]) {
-        if (
-          !candidate ||
-          candidate._nativeUserId !== authoritative._nativeUserId ||
-          candidate._process !== authoritative._process ||
-          candidate._nativePreviewBasis !== basis
-        )
-          continue;
-        const next: any = candidate.items?.find(
-          (item: any) => item._nativePreview === true && item.id === `native-live-${authoritative._nativeUserId}` && typeof item.text === "string",
-        );
-        if (next && (!preview || next.text.replace(/\s/gu, "").startsWith(preview.text.replace(/\s/gu, "")))) preview = next;
-      }
-    }
-    if (preview) items.push(preview);
+    const items: any =
+      authoritative === snapshot && current
+        ? mergeClaudeLiveItemsIntoSnapshot(
+            authoritative.items || [],
+            current.items || [],
+            (itemId: string) => (stateItemVersions.get(`${snapshot.id}:${itemId}`) || 0) > readVersion,
+            snapshot.status,
+          )
+        : [...(authoritative.items || [])];
     const previousItems: any = current ? new Map<any, any>((current.items || []).map((item: any) => [item.id, item])) : null;
     const withImg: any = withImages({
       ...authoritative,
@@ -1284,10 +1264,6 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
       const curThread: any = pane.state.thread;
       const method: any = event?.method || "";
       if (method === "claude/history/updated") {
-        if (params?.preview) {
-          if (sending?.phase === "syncing") updateComposer();
-          return null;
-        }
         if (curThread?.id === id) {
           reconcileSentMessageDisplays(id, curThread.queuedMessages);
           rememberThreadDisplay(curThread);

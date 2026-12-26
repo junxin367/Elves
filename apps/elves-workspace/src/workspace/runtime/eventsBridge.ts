@@ -6,7 +6,7 @@
 import { replaceApprovalRequests } from "../../protocol/approval-state";
 import { setPendingPassiveReadThreadId } from "../../protocol/conversation/event-sync";
 import { completedItem, normalizeDisplayedTurnItems, normalizeDisplayedUserMessage } from "../../protocol/conversation/history-state";
-import { applyAgyAskQuestionDedupe } from "../../protocol/conversation/live-ingest";
+import { applyAgyAskQuestionDedupe, mergeClaudeIncomingTurnWithExisting, shouldIgnoreStaleAgentMessageUpdate } from "../../protocol/conversation/live-ingest";
 import { acceptedSendItem } from "../../protocol/conversation/pending-state";
 import { applySideIdleReleasedToThread, applyThreadSettingsUpdate, visibleQueueMessageKey } from "../../protocol/conversation/session-model";
 import { mergeItemProjection } from "../../protocol/conversation/transcript-events";
@@ -518,6 +518,7 @@ function upsertTurnItem(
   }
   const previous = idx >= 0 ? items[idx] : null;
   if (previous && method === "item/started" && completedItem(previous)) return null;
+  if (previous && method === "item/updated" && shouldIgnoreStaleAgentMessageUpdate(previous, nextItem)) return null;
   const replacingConfirmedPlaceholder = Boolean(
     previous &&
       (previous.remotePendingInput === true || previous.remoteConfirmedInput === true) &&
@@ -539,6 +540,17 @@ function upsertTurnItem(
     mergedItem = promoted as unknown as ThreadTurnItem;
   }
   const agyDedup = applyAgyAskQuestionDedupe(items, mergedItem, idx);
+  if (
+    previous &&
+    method === "item/updated" &&
+    previous.type === "agentMessage" &&
+    agyDedup.index === idx &&
+    !agyDedup.replacedFallbackInPlace &&
+    !agyDedup.skipInsertFallback &&
+    mergedItem === previous
+  ) {
+    return null;
+  }
   if (!agyDedup.skipInsertFallback && !agyDedup.replacedFallbackInPlace) {
     if (agyDedup.index >= 0) {
       if (previous?.pendingSteering === true && mergedItem.pendingSteering !== true) {
@@ -1179,7 +1191,7 @@ class WorkspaceEventsBridgeImpl {
     // 用户要求（2026-12-03）：Claude 权威快照已携带本次编辑确认的新消息时，立即在同一帧内原位退出编辑态、清理旧分支并接替正文：
     // 1) 未带回本次编辑确认的新消息时，暂不写入 liveStore 或刷新主面板，保住行内编辑框与分阶段进度；
     // 2) 带回确认新消息时，先退出编辑态并在共享 liveStore 上裁剪旧分支，再经单源路径合并与同帧渲染。（LP-0106 按 6072e9be6 恢复）
-    const activeEdit = !params.preview ? this.findInFlightEditForThread(threadId) : null;
+    const activeEdit = this.findInFlightEditForThread(threadId);
     let confirmedClaudeEditHandoff: {
       readonly editedTurnId: string | null;
       readonly editedMessageId: string | null;
@@ -1226,9 +1238,9 @@ class WorkspaceEventsBridgeImpl {
         this.options.onWakeEditReceipt?.(threadId, activeEdit.clientMessageId);
       }
     }
-    const turns = !params.preview ? rawTurns.filter(turn => !isTurnEvictedByEdit(threadId, turn)) : rawTurns;
-    const turnIds = !params.preview && rawTurnIds ? rawTurnIds.filter(id => !isTurnIdEvictedByEdit(threadId, id)) : rawTurnIds;
-    if (!params.preview && threadObj.id === threadId) {
+    const turns = rawTurns.filter(turn => !isTurnEvictedByEdit(threadId, turn));
+    const turnIds = rawTurnIds ? rawTurnIds.filter(id => !isTurnIdEvictedByEdit(threadId, id)) : rawTurnIds;
+    if (threadObj.id === threadId) {
       const { queuedMessages, queuedEdits, queueEpoch, queueRevision, ...meta } = threadObj;
       const nowMs = this.now();
       const prevUsage = this.threadLiveStore.getState().byThreadId[threadId]?.thread?.tokenUsage;
@@ -1296,63 +1308,15 @@ class WorkspaceEventsBridgeImpl {
     const isMetadataOnly = params.metadataOnly === true;
     const existingSlice = this.threadLiveStore.getState().byThreadId[threadId];
     const existingTurns = existingSlice?.turns ?? [];
-    const isDetached = existingSlice?.windowMode === "detached";
-    let turnsToApply: readonly ThreadTurnRecord[] = params.preview === true ? turns : orderClaudeIncomingTurns(turns, turnIds);
-    let previewTouchItems: string[] | undefined;
-    if (params.preview === true) {
-      // 用户要求 Claude 正文稳定：终端预览只能更新当前临时气泡，不能用其附带的旧快照覆盖正式消息。（LP-0040 按 6072e9be6 恢复）
-      const currentTurnsById = new Map(existingTurns.map(t => [t.id, t]));
-      const acceptedPreviewTurns: ThreadTurnRecord[] = [];
-      const touchedPreviewItemKeys: string[] = [];
-      for (const value of turns) {
-        const current = value?.id ? currentTurnsById.get(value.id) : undefined;
-        const basis = typeof value?._nativePreviewBasis === "string" ? value._nativePreviewBasis : "";
-        if (
-          !current ||
-          current.status !== "inProgress" ||
-          !/^[0-9a-f]{64}$/i.test(basis) ||
-          current._nativePreviewBasis !== basis ||
-          !current._process ||
-          current._process !== value._process ||
-          current._nativeUserId !== value._nativeUserId
-        ) {
-          continue;
-        }
-        const previewId = `native-live-${String(current._nativeUserId)}`;
-        const preview = (Array.isArray(value.items) ? value.items : []).find(
-          item =>
-            item?.id === previewId &&
-            item.type === "agentMessage" &&
-            item._nativePreview === true &&
-            typeof item.text === "string" &&
-            item.text.trim().length > 0,
-        );
-        if (!preview) continue;
-        const previous = current.items.find(item => item.id === previewId && item._nativePreview === true);
-        if (previous && typeof previous.text === "string" && typeof preview.text === "string") {
-          const before = previous.text.replace(/\s/gu, "");
-          const after = preview.text.replace(/\s/gu, "");
-          if (before === after || !after.startsWith(before)) continue;
-        }
-        acceptedPreviewTurns.push({
-          ...current,
-          items: [...current.items.filter(item => item.id !== previewId), preview],
-        });
-        touchedPreviewItemKeys.push(`${current.id}:${previewId}`);
-      }
-      turnsToApply = acceptedPreviewTurns;
-      previewTouchItems = touchedPreviewItemKeys;
-    }
-    const sessionPlanPatch = !params.preview && Array.isArray(params.sessionPlan) ? { sessionPlan: params.sessionPlan as readonly unknown[] } : {};
-    const staleNativeTurnIds = !params.preview && !isMetadataOnly ? computeStaleClaudeTurnIds(threadId, existingTurns, turnsToApply, turnIds) : [];
-    const hasAuthoritativeMetaPatch = !params.preview && !isMetadataOnly && (turnIds !== undefined || Array.isArray(params.sessionPlan));
-    if (
-      turnsToApply.length > 0 ||
-      staleNativeTurnIds.length > 0 ||
-      hasAuthoritativeMetaPatch ||
-      confirmedClaudeEditHandoff !== null ||
-      (isDetached && params.preview === true && !isMetadataOnly)
-    ) {
+    const existingById = new Map(existingTurns.map(turn => [turn.id, turn]));
+    // 复核 R1 修复：对同轮同代次的进行中快照保留本地经 item/updated 已推进的未完成流式正文，防止滞后快照截断或抹除刚上屏文字。
+    const turnsToApply: readonly ThreadTurnRecord[] = orderClaudeIncomingTurns(turns, turnIds).map(turn =>
+      mergeClaudeIncomingTurnWithExisting(existingById.get(turn.id), turn),
+    );
+    const sessionPlanPatch = Array.isArray(params.sessionPlan) ? { sessionPlan: params.sessionPlan as readonly unknown[] } : {};
+    const staleNativeTurnIds = !isMetadataOnly ? computeStaleClaudeTurnIds(threadId, existingTurns, turnsToApply, turnIds) : [];
+    const hasAuthoritativeMetaPatch = !isMetadataOnly && (turnIds !== undefined || Array.isArray(params.sessionPlan));
+    if (turnsToApply.length > 0 || staleNativeTurnIds.length > 0 || hasAuthoritativeMetaPatch || confirmedClaudeEditHandoff !== null) {
       if (confirmedClaudeEditHandoff) {
         const authoritativeIds = new Set(turnIds ?? turnsToApply.map(t => t.id));
         const cutIndex = confirmedClaudeEditHandoff.editedTurnId ? existingTurns.findIndex(t => t.id === confirmedClaudeEditHandoff.editedTurnId) : -1;
@@ -1391,9 +1355,12 @@ class WorkspaceEventsBridgeImpl {
         // 对齐 live-ingest.ts:335-346 与 LP-0293：
         // 1) 全量识别 sentMessageIdentities 及 _nativeUserId，移除已被原生轮次接替的 remote-confirmed-turn:* 合成轮；
         // 2) 同步剔除不在权威 turnIds 内（已回退或 _nativeUserId 晋升为 clientId）的陈旧原生轮，杜绝新旧 ID 双气泡与旧轮滞留。
-        const incomingUserIdentities = !params.preview ? collectIncomingNativeUserIdentities(turnsToApply) : new Set<string>();
+        const incomingUserIdentities = collectIncomingNativeUserIdentities(turnsToApply);
         const hasSupersededSyntheticTurn =
-          !params.preview && incomingUserIdentities.size > 0 && existingTurns.some(turn => syntheticTurnSupersededByIdentities(turn, incomingUserIdentities));
+          incomingUserIdentities.size > 0 && existingTurns.some(turn => syntheticTurnSupersededByIdentities(turn, incomingUserIdentities));
+        let patchMode: "replace" | "upsert" = "upsert";
+        let patchTurns: readonly ThreadTurnRecord[] = turnsToApply;
+        let removeTurnIds: readonly string[] | undefined = staleNativeTurnIds.length > 0 ? staleNativeTurnIds : undefined;
         if (hasSupersededSyntheticTurn) {
           const staleSet = new Set(staleNativeTurnIds);
           const incomingById = new Map(turnsToApply.map(t => [t.id, t]));
@@ -1402,28 +1369,17 @@ class WorkspaceEventsBridgeImpl {
             if (syntheticTurnSupersededByIdentities(turn, incomingUserIdentities)) return false;
             return !incomingById.has(turn.id);
           });
-          const orderedTurns = orderClaudeIncomingTurns([...filteredExisting, ...turnsToApply], turnIds);
-          if (
-            this.threadLiveStore.getState().ingestTurnsPatch(threadId, {
-              mode: "replace",
-              turns: orderedTurns,
-              ...(turnIds ? { order: turnIds, touchFields: ["$session:claudeOrder"] } : {}),
-              ...sessionPlanPatch,
-              fromLiveTail: true,
-              metadataOnly: isMetadataOnly,
-              updatedAt: this.now(),
-            })
-          ) {
-            touched.add("threadLive");
-          }
-        } else if (
+          patchMode = "replace";
+          patchTurns = orderClaudeIncomingTurns([...filteredExisting, ...turnsToApply], turnIds);
+          removeTurnIds = undefined;
+        }
+        if (
           this.threadLiveStore.getState().ingestTurnsPatch(threadId, {
-            mode: "upsert",
-            turns: turnsToApply,
-            ...(staleNativeTurnIds.length > 0 ? { removeTurnIds: staleNativeTurnIds } : {}),
-            ...(!params.preview && turnIds ? { order: turnIds, touchFields: ["$session:claudeOrder"] } : {}),
+            mode: patchMode,
+            turns: patchTurns,
+            ...(removeTurnIds ? { removeTurnIds } : {}),
+            ...(turnIds ? { order: turnIds, touchFields: ["$session:claudeOrder"] } : {}),
             ...sessionPlanPatch,
-            ...(params.preview === true ? { touchTurns: [], touchItems: previewTouchItems } : {}),
             fromLiveTail: true,
             metadataOnly: isMetadataOnly,
             updatedAt: this.now(),
@@ -1432,7 +1388,7 @@ class WorkspaceEventsBridgeImpl {
           touched.add("threadLive");
         }
       }
-      if (!params.preview && turnsToApply.length > 0) {
+      if (turnsToApply.length > 0) {
         this.acknowledgeOwnersNativeTurns(threadId, turnsToApply, touched, turnIds);
         if (
           this.resolvePendingIfMatched(
@@ -1444,10 +1400,9 @@ class WorkspaceEventsBridgeImpl {
         }
       }
     }
-    const refresh = !params.preview;
-    if (refresh) this.options.onScheduleSidebarRefresh?.("claude/history/updated");
-    if (!params.preview) this.options.onLiveTurnActivity?.(threadId);
-    return this.result("claude/history/updated", threadId, touched, refresh);
+    this.options.onScheduleSidebarRefresh?.("claude/history/updated");
+    this.options.onLiveTurnActivity?.(threadId);
+    return this.result("claude/history/updated", threadId, touched, true);
   }
 
   private syncTokenUsageDisplay(targetThreadId: string, selectedId: string | null, rawUsage: unknown): void {

@@ -1342,10 +1342,6 @@ impl<'a, 'g> AnchoredHistoryProjector<'a, 'g> {
         std::collections::HashSet<&'a str>,
     ) {
         project_shared_setting_changes(self.frame, &mut self.turns, &self.native_owners);
-        if let (Some(turn), Some(basis)) = (self.turns.last_mut(), shared_preview_basis(self.frame))
-        {
-            TurnMut::new(turn).set_native_preview_basis(basis);
-        }
         // 保留最近可定位的原生 UUID 即可；无需为手机的单条开始通知常驻整份消息索引。
         let anchor = self.frame["compaction_anchor"].as_str().and_then(|uuid| {
             let (i, item) = self.native_positions.get(uuid)?;

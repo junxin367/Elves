@@ -255,6 +255,9 @@ struct Inner {
     reader_generation: AtomicU64,
     reader_pending: ReaderWaiters,
     reader_frame: StdMutex<Option<Value>>,
+    /// 已通过 FIFO `out` 发出给上层的快照用户行 `(uuid, attachment.source_uuid)` 列表：
+    /// 保证 `preview_loop` 只在上层已收到对应 `queued_command` 附件行后才切换 `native_user_id`，零竞态。
+    emitted_reader_users: StdMutex<Vec<(String, Option<String>)>>,
     /// 当前 CLI 由预热启动且还没有写入过用户消息：空闲回收按 `WARM_IDLE_STOP`。
     warm_only: AtomicBool,
     /// 最近一份读取器快照的原始字节数，用来估算下游处理成本。
@@ -327,6 +330,7 @@ pub(super) fn start(
         reader_generation: AtomicU64::new(0),
         reader_pending: StdMutex::new(HashMap::new()),
         reader_frame: StdMutex::new(None),
+        emitted_reader_users: StdMutex::new(Vec::new()),
         warm_only: AtomicBool::new(false),
         reader_bytes: AtomicUsize::new(0),
         reader_rev: AtomicU64::new(0),
@@ -576,7 +580,12 @@ impl Inner {
         let changes = lock(&self.changes).clone();
         let frame = self.state(|state| state.compose(reader, &changes));
         *lock(&self.emitted) = signature;
-        self.out.send(frame).is_ok()
+        let sent = self.out.send(frame).is_ok();
+        if sent {
+            *lock(&self.emitted_reader_users) = extract_reader_users(reader);
+            self.preview_dirty.notify_one();
+        }
+        sent
     }
 
     /// 读取器和实时状态都没有变化时，上层手里的就是最新状态，不再复制并重发整份历史。
@@ -2294,6 +2303,23 @@ async fn emit_loop(inner: Arc<Inner>) {
     }
 }
 
+fn extract_reader_users(reader: &Value) -> Vec<(String, Option<String>)> {
+    reader["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| row["type"] == "user")
+        .filter_map(|row| {
+            let uuid = row["uuid"].as_str().filter(|id| !id.is_empty())?.to_owned();
+            let source_uuid = row["attachment"]["source_uuid"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned);
+            Some((uuid, source_uuid))
+        })
+        .collect()
+}
+
 async fn preview_loop(inner: Arc<Inner>) {
     loop {
         inner.preview_dirty.notified().await;
@@ -2301,16 +2327,14 @@ async fn preview_loop(inner: Arc<Inner>) {
             return;
         }
         tokio::time::sleep(PREVIEW_INTERVAL).await;
-        let basis = lock(&inner.reader_frame)
-            .as_ref()
-            .and_then(|frame| frame["preview_basis"].as_str().map(str::to_owned));
-        let Some(basis) = basis else {
+        let frame = {
+            let reader_users = lock(&inner.emitted_reader_users);
+            inner.state(|state| state.preview_frame_with_users(&reader_users))
+        };
+        let Some(frame) = frame else {
             continue;
         };
-        let Some(frame) = inner.state(|state| state.preview_frame(&basis)) else {
-            continue;
-        };
-        let key = format!("{basis}|{}|{}", frame["native_user_id"], frame["text"]);
+        let key = frame.to_string();
         {
             let mut last = lock(&inner.last_preview);
             if *last == key {

@@ -577,7 +577,7 @@ function runStagedOuter(args) {
     }
   }
 
-  if (!onlyE20 && !args.only && !args.limitsBase && stagedHash && readPassFingerprints(root).includes(stagedHash)) {
+  if (!onlyE20 && !args.only && !args.limitsBase && !args.fixtures && stagedHash && readPassFingerprints(root).includes(stagedHash)) {
     console.log(`[放行] 暂存区内容与上次通过的会话体验检查一致（指纹 ${stagedHash.slice(0, 12)}），跳过重复运行。`);
     process.exit(0);
   }
@@ -623,9 +623,11 @@ function runStagedOuter(args) {
     if (args.limitsBase) childArgs.push("--limits-base", path.resolve(args.limitsBase));
     if (args.fixtures) childArgs.push("--fixtures", path.resolve(args.fixtures));
 
+    const stagedHashAfterExport = onlyE20 ? null : computeStagedFingerprint(root);
     const runRes = spawnHiddenSync(process.execPath, childArgs, { cwd: root, stdio: "inherit" });
     exitCode = runRes.status ?? 1;
-    if (exitCode === 0 && stagedHash && !args.only && !args.limitsBase) {
+    // G1/G2 用户要求：带 --fixtures 不记为已通过；且导出前后暂存区指纹一致才记录，防止并发修改混入通过指纹。
+    if (exitCode === 0 && stagedHash && stagedHashAfterExport === stagedHash && !args.only && !args.limitsBase && !args.fixtures) {
       recordPassFingerprint(root, stagedHash);
     }
   } catch (err) {
@@ -652,6 +654,9 @@ async function main() {
   const fixturesDir = args.fixtures ? path.resolve(args.fixtures) : workFixturesDir;
   const limitsPath = path.join(workRoot, "scripts", "experience", "limits.json");
   const limitsConfig = JSON.parse(fs.readFileSync(limitsPath, "utf8"));
+  // G1/G2 用户要求：非 --fixtures 的完整运行在开跑前算一次工作目录指纹，跑完后再算一次，两次相同才记录。
+  const shouldTrackWorktreeFingerprint = !isStagedChild && !args.fps && !args.only && !args.assets && !args.limitsBase && !args.fixtures;
+  const worktreeHashBefore = shouldTrackWorktreeFingerprint ? computeWorktreeFingerprint(gitRoot) : null;
 
   if (args.fps) {
     const assetRoot = args.assets ? path.resolve(args.assets) : path.join(workRoot, "assets", "harness");
@@ -837,9 +842,13 @@ async function main() {
 
   // R1 退出码约定：有硬失败或过期允许项返回 1；仅存在“没测到”返回 2；全部合格返回 0
   const exitCode = hardFails > 0 || staleAllowed > 0 ? 1 : unmeasuredCount > 0 ? 2 : 0;
-  // 只有完整运行（无 --only / --assets / --fps / --limits-base）全部合格时才记录工作目录指纹
-  if (exitCode === 0 && !isStagedChild && !args.only && !args.assets && !args.limitsBase) {
-    recordPassFingerprint(gitRoot, computeWorktreeFingerprint(gitRoot));
+  // G1/G2 用户要求：只有完整运行（无 --only / --assets / --fps / --limits-base / --fixtures）全部合格，
+  // 且跑完后指纹与开跑前完全一致时才记录工作目录指纹。
+  if (exitCode === 0 && shouldTrackWorktreeFingerprint && worktreeHashBefore) {
+    const worktreeHashAfter = computeWorktreeFingerprint(gitRoot);
+    if (worktreeHashAfter && worktreeHashAfter === worktreeHashBefore) {
+      recordPassFingerprint(gitRoot, worktreeHashAfter);
+    }
   }
 
   await flushPendingBrowserUserDataDirs({ waitRetry: true });

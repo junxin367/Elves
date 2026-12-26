@@ -12,7 +12,6 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use crate::item_ref::ItemRef;
 use crate::storage::{self, Domain};
 
 const MAX_JSON: u64 = 64 * 1024 * 1024;
@@ -887,8 +886,9 @@ fn migrate_claude(pending: &mut Pending, value: &mut Value) -> anyhow::Result<()
             };
             for turn in turns.as_array_mut().context("Claude 正文不是轮次数组")? {
                 if let Some(items) = turn["items"].as_array_mut() {
+                    // 仅保留旧存档升级清理：移除历史版本曾误落盘的 `_nativePreview` 与 `native-live-*` 临时预览气泡。
                     items.retain(|item| {
-                        !ItemRef::new(item).is_native_preview()
+                        item.get("_nativePreview").and_then(Value::as_bool) != Some(true)
                             && !item["id"]
                                 .as_str()
                                 .is_some_and(|id| id.starts_with("native-live-"))
@@ -1304,3 +1304,67 @@ pub(crate) fn migrate_fixture(state: &Path) -> anyhow::Result<Report> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod legacy_preview_cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn upgrade_claude_strips_legacy_native_live_and_preview_items() {
+        let directory = tempfile::tempdir().unwrap();
+        let native_id = "11111111-2222-4333-8444-555555555555";
+        let thread_id = format!("claude-{native_id}");
+        let legacy = json!({
+            "conversations": {
+                &thread_id: {
+                    "id": thread_id,
+                    "backend": "claude",
+                    "nativeId": native_id,
+                    "title": "旧版存档",
+                    "cwd": "E:\\fixture",
+                    "linuxCwd": "/fixture",
+                    "config": { "distribution": "wsl-elves-us", "user": "elves-test", "executable": "claude" },
+                    "projectId": "p1",
+                    "model": "claude-sonnet-4-5",
+                    "effort": "low",
+                    "createdAt": 1,
+                    "updatedAt": 2,
+                    "pinned": false,
+                    "unread": false,
+                    "deleted": false,
+                    "resumed": true,
+                    "shared": true,
+                    "turns": [{
+                        "id": "turn-1",
+                        "status": "completed",
+                        "items": [
+                            { "id": "u-1", "type": "userMessage", "content": [{ "type": "text", "text": "question" }] },
+                            { "id": "native-live-native-user", "type": "agentMessage", "text": "legacy live fragment" },
+                            { "id": "a-preview", "type": "agentMessage", "text": "legacy marked fragment", "_nativePreview": true },
+                            { "id": "reply-0", "type": "agentMessage", "text": "canonical reply", "status": "completed" }
+                        ]
+                    }]
+                }
+            }
+        });
+        std::fs::write(
+            directory.path().join("remote-claude-sessions.json"),
+            serde_json::to_vec(&legacy).unwrap(),
+        )
+        .unwrap();
+        migrate_fixture(directory.path()).unwrap();
+        let upgraded: Value = serde_json::from_slice(
+            &std::fs::read(
+                directory
+                    .path()
+                    .join("claude-session-turns")
+                    .join(format!("{thread_id}.json")),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let items = upgraded[0]["items"].as_array().unwrap();
+        let ids: Vec<&str> = items.iter().map(|i| i["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, vec!["u-1", "reply-0"]);
+    }
+}

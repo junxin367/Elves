@@ -12,7 +12,7 @@ import {
   setPendingOpenReadVersion,
   setPendingPassiveReadThreadId,
 } from "../../protocol/conversation/event-sync";
-import { unpackTurnsAroundResult } from "../../protocol/conversation/history";
+import { mergeClaudeLiveItemsIntoSnapshot, unpackTurnsAroundResult } from "../../protocol/conversation/history";
 import { clearThreadInlineError, completedItem, legacySentDisplayTurn } from "../../protocol/conversation/history-state";
 import { currentLiveThreadLimit, isVirtualSentTurn, liveThreadMatchesFingerprint } from "../../protocol/conversation/live-store";
 import { acceptedSendItem } from "../../protocol/conversation/pending-state";
@@ -1190,7 +1190,6 @@ type PlanAnnotatedTurn = ThreadTurnRecord & {
   readonly remotePlanRevision?: unknown;
   readonly _nativeUserId?: unknown;
   readonly _process?: unknown;
-  readonly _nativePreviewBasis?: unknown;
   readonly _nativeDone?: unknown;
   readonly itemsComplete?: unknown;
 };
@@ -1247,8 +1246,9 @@ function reconcileTurnPlanWithLive(
   return nextTurn;
 }
 
-// 按 6072e9be6 恢复（LP-0098）：旧位置 assets/harness/features/conversation/history.js:790-833 & 09-claude-codex-history-models.case.mjs:5000
-// Claude 完整历史轮次接替终端预览：基线未变保留已显示预览，正式正文基线变化或完成彻底退役旧预览，读取期间新压缩项保留且不复活已移除项。
+// 按 6072e9be6 恢复（LP-0098）并按阶段 0.5 统一推送演进：
+// Claude 完整历史轮次与实时 item/updated 共用正式条目编号，不再维护临时预览；
+// 读取开始后收到的完整通知优先，单条目更新委托 mergeClaudeLiveItemsIntoSnapshot 保序合流。
 function mergeClaudeCompleteHistoryTurn(
   prevTurn: ThreadTurnRecord | undefined,
   serverTurn: ThreadTurnRecord,
@@ -1258,55 +1258,15 @@ function mergeClaudeCompleteHistoryTurn(
   if (!snap._nativeUserId || snap.itemsComplete !== true) return null;
   const prev = prevTurn as PlanAnnotatedTurn | undefined;
   const authoritative = prev && afterStartProbe?.isTurnTouchedAfter(serverTurn.id) ? prev : snap;
-  const isPreviewItem = (item: ThreadTurnItem): boolean =>
-    (item as ThreadTurnItem & { readonly _nativePreview?: unknown })._nativePreview === true ||
-    (typeof item.id === "string" && item.id.startsWith("native-live-"));
-  const items: ThreadTurnItem[] = (authoritative.items ?? []).filter(item => !isPreviewItem(item));
-  if (authoritative === snap && prev) {
-    const prevItems = prev.items ?? [];
-    for (let i = 0; i < prevItems.length; i += 1) {
-      const live = prevItems[i]!;
-      if (live.type !== "contextCompaction") continue;
-      const at = items.findIndex(item => item.id === live.id);
-      if (at >= 0) {
-        items[at] = mergeItemProjection(live, items[at]) as ThreadTurnItem;
-      } else if (afterStartProbe?.isItemTouchedAfter(`${serverTurn.id}:${live.id}`) && i > 0) {
-        const afterId = prevItems[i - 1]?.id;
-        const after = afterId ? items.findIndex(item => item.id === afterId) : -1;
-        if (after >= 0) items.splice(after + 1, 0, live);
-      }
-    }
-  }
-  const basis = typeof authoritative._nativePreviewBasis === "string" ? authoritative._nativePreviewBasis : "";
-  const statusStr = typeof authoritative.status === "string" ? authoritative.status : "";
-  let preview: ThreadTurnItem | null = null;
-  if (["inProgress", "pending", "unknown"].includes(statusStr) && !authoritative._nativeDone && /^[0-9a-f]{64}$/i.test(basis)) {
-    const previewId = `native-live-${String(authoritative._nativeUserId)}`;
-    for (const candidate of [authoritative, prev]) {
-      if (
-        !candidate ||
-        candidate._nativeUserId !== authoritative._nativeUserId ||
-        candidate._process !== authoritative._process ||
-        candidate._nativePreviewBasis !== basis
-      ) {
-        continue;
-      }
-      const next = (candidate.items ?? []).find(
-        item =>
-          (item as ThreadTurnItem & { readonly _nativePreview?: unknown })._nativePreview === true && item.id === previewId && typeof item.text === "string",
-      );
-      if (
-        next &&
-        (!preview ||
-          String(next.text ?? "")
-            .replace(/\s/gu, "")
-            .startsWith(String(preview.text ?? "").replace(/\s/gu, "")))
-      ) {
-        preview = next;
-      }
-    }
-  }
-  if (preview) items.push(preview);
+  const items: ThreadTurnItem[] =
+    authoritative === snap && prev
+      ? (mergeClaudeLiveItemsIntoSnapshot(
+          authoritative.items ?? [],
+          prev.items ?? [],
+          itemId => afterStartProbe?.isItemTouchedAfter(`${serverTurn.id}:${itemId}`) === true,
+          snap.status,
+        ) as ThreadTurnItem[])
+      : [...(authoritative.items ?? [])];
   return { ...authoritative, items };
 }
 

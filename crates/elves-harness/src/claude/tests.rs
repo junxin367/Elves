@@ -2049,7 +2049,10 @@ async fn shared_unread_tracks_new_content_not_previews_status_or_reconnections()
             &c.id,
             "first",
             &json!({
-        "native_user_id":"native-user","text":"临时预览"}),
+                "native_user_id": "native-user",
+                "message_id": "reply",
+                "items": [{ "index": 0, "text": "临时预览" }]
+            }),
         )
         .await
         .unwrap();
@@ -2242,7 +2245,10 @@ async fn shared_unread_background_state_changes_remain_read_after_restart() {
 #[tokio::test]
 async fn shared_preview_survives_metadata_snapshots_without_persisting_or_reviving_after_canonical_text()
  {
-    let (directory, service, c) = shared_empty_fixture().await;
+    let (directory, _auth_dir, service, mut c, _auth, mut rx) = subscribed_fixture().await;
+    c.shared = true;
+    c.turns.clear();
+    insert_conversation(&service, &c).await;
     service
         .processes
         .lock()
@@ -2251,38 +2257,93 @@ async fn shared_preview_survives_metadata_snapshots_without_persisting_or_revivi
     let mut frame = json!({"type":"shared_snapshot","native_id":c.native_id,
         "job_id":&c.native_id[..8],"native_status":{"tempo":"active"},
         "clients":{"native-user":"client"},"pending":[],"requests":{},
-        "preview_basis":"a".repeat(64),
         "messages":[{"type":"user","uuid":"native-user","message":{"content":"question"}}]});
     service
         .ingest_shared(&c.id, "preview-fixture", &frame)
         .await
         .unwrap();
-    let preview = json!({"native_user_id":"native-user","text":"partial response","preview_basis":"a".repeat(64)});
+    while rx.try_recv().is_ok() {}
+    let preview = json!({
+        "native_user_id": "native-user",
+        "message_id": "reply",
+        "items": [{ "index": 0, "text": "partial response" }]
+    });
     service
         .ingest_shared_preview(&c.id, "preview-fixture", &preview)
         .await
         .unwrap();
-    assert_eq!(first_turn_items(&service, &c.id).await.len(), 2);
+    let streamed_events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    assert!(
+        streamed_events
+            .iter()
+            .all(|ev| ev["method"] != "claude/history/updated"),
+        "流式出字不再推送整轮 claude/history/updated：{streamed_events:?}"
+    );
+    let updated = streamed_events
+        .iter()
+        .find(|ev| ev["method"] == "item/updated")
+        .expect("流式出字必须推送单条 item/updated");
+    assert_eq!(updated["params"]["threadId"], c.id);
+    assert_eq!(updated["params"]["turnId"], "client");
+    assert_eq!(updated["params"]["item"]["id"], "reply-0");
+    assert_eq!(updated["params"]["item"]["type"], "agentMessage");
+    assert_eq!(updated["params"]["item"]["text"], "partial response");
+    assert_eq!(updated["params"]["item"]["status"], "inProgress");
+    let assert_reply0 = async |expected_text: &str, reason: &str| {
+        let items = first_turn_items(&service, &c.id).await;
+        assert_eq!(items.len(), 2, "{reason}");
+        assert_eq!(items[1]["id"], "reply-0", "{reason}");
+        assert_eq!(items[1]["text"], expected_text, "{reason}");
+    };
+    assert_reply0("partial response", "首次预览应展示 reply-0 正文").await;
+    let assert_preview_ignored =
+        async |rx: &mut tokio::sync::broadcast::Receiver<Value>, frames: &[Value], reason: &str| {
+            for frame in frames {
+                service
+                    .ingest_shared_preview(&c.id, "preview-fixture", frame)
+                    .await
+                    .unwrap();
+            }
+            assert!(rx.try_recv().is_err(), "{reason}");
+        };
+    // 变短或内容不同的迟到帧必须忽略，不产生倒退推送。
+    assert_preview_ignored(
+        &mut rx,
+        &[
+            json!({"native_user_id":"native-user","message_id":"reply","items":[{"index":0,"text":"partial"}]}),
+            json!({"native_user_id":"native-user","message_id":"reply","items":[{"index":0,"text":"divergent text"}]}),
+        ],
+        "变短或内容不同的迟到预览帧不得推送 item/updated",
+    )
+    .await;
+    assert_eq!(
+        first_turn_items(&service, &c.id).await[1]["text"],
+        "partial response"
+    );
     frame["native_status"]["detail"] = json!("metadata changed");
     service
         .ingest_shared(&c.id, "preview-fixture", &frame)
         .await
         .unwrap();
+    let items = first_turn_items(&service, &c.id).await;
     assert_eq!(
-        first_turn_items(&service, &c.id).await.len(),
+        items.len(),
         2,
         "正式正文尚未变化时，状态快照不能反复删除预览"
     );
+    assert_eq!(items[1]["id"], "reply-0");
     frame["native_status"]["tempo"] = json!("idle");
     service
         .ingest_shared(&c.id, "preview-fixture", &frame)
         .await
         .unwrap();
+    let items = first_turn_items(&service, &c.id).await;
     assert_eq!(
-        first_turn_items(&service, &c.id).await.len(),
+        items.len(),
         2,
         "短暂空闲且没有结束证据时，已经展示的预览也不能消失"
     );
+    assert_eq!(items[1]["id"], "reply-0");
     frame["native_status"]["tempo"] = json!("active");
     mutate_conversation(&service, &c.id, |conv| conv.pinned = true).await;
     let stored: Value = serde_json::from_slice(
@@ -2309,35 +2370,8 @@ async fn shared_preview_survives_metadata_snapshots_without_persisting_or_revivi
     assert_eq!(
         turns[0]["items"].as_array().unwrap().len(),
         1,
-        "其他设置落盘也不能把终端预览保存为正式历史"
+        "其他设置落盘也不能把实时预览保存为正式历史"
     );
-    // 旧版的主存档把正文内联；同时覆盖旧布局读取与迁移。
-    let mut legacy = stored;
-    legacy["conversations"][&c.id]["turns"] = turns;
-    legacy["conversations"][&c.id]["turns"][0]["items"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({"id":"native-live-native-user",
-            "type":"agentMessage","text":"legacy terminal fragment"}));
-    let directory = tempfile::tempdir().unwrap();
-    std::fs::write(
-        directory.path().join("remote-claude-sessions.json"),
-        serde_json::to_vec(&legacy).unwrap(),
-    )
-    .unwrap();
-    crate::storage_upgrade::migrate_fixture(directory.path()).unwrap();
-    let reopened = Claude::open_for_test(directory.path())
-        .unwrap()
-        .conversation(&c.id)
-        .await
-        .unwrap();
-    assert_eq!(
-        reopened.turns[0]["items"].as_array().unwrap().len(),
-        1,
-        "升级重开时清理旧版曾持久化的终端气泡"
-    );
-    assert!(reopened.live_preview.is_none());
-    frame["preview_basis"] = json!("b".repeat(64));
     frame["messages"].as_array_mut().unwrap().push(json!({
         "type":"assistant","uuid":"reply-row","message":{
             "id":"reply","content":[{"type":"text","text":"partial **response** complete"}]}}));
@@ -2345,18 +2379,30 @@ async fn shared_preview_survives_metadata_snapshots_without_persisting_or_revivi
         .ingest_shared(&c.id, "preview-fixture", &frame)
         .await
         .unwrap();
-    service
-        .ingest_shared_preview(&c.id, "preview-fixture", &preview)
-        .await
-        .unwrap();
-    let items = first_turn_items(&service, &c.id).await;
-    assert_eq!(items.len(), 2);
-    assert_eq!(
-        items[1]["text"], "partial **response** complete",
-        "正式 Markdown 接替后，迟到终端预览不能复活"
-    );
-    let next_preview = json!({"native_user_id":"native-user",
-        "text":"next response fragment","preview_basis":"b".repeat(64)});
+    while rx.try_recv().is_ok() {}
+    assert_preview_ignored(
+        &mut rx,
+        &[
+            preview.clone(),
+            json!({
+                "native_user_id": "native-user",
+                "message_id": "reply",
+                "items": [{ "index": 0, "text": "partial **response** complete extra" }]
+            }),
+        ],
+        "同编号正式条目已完成时，迟到流式预览必须被忽略",
+    )
+    .await;
+    assert_reply0(
+        "partial **response** complete",
+        "正式 Markdown 接替后，迟到流式预览不能覆盖正式正文",
+    )
+    .await;
+    let next_preview = json!({
+        "native_user_id": "native-user",
+        "message_id": "reply-2",
+        "items": [{ "index": 0, "text": "next response fragment" }]
+    });
     service
         .ingest_shared_preview(&c.id, "retired-generation", &next_preview)
         .await
@@ -2373,7 +2419,9 @@ async fn shared_preview_survives_metadata_snapshots_without_persisting_or_revivi
         .ingest_shared_preview(&c.id, "preview-fixture", &next_preview)
         .await
         .unwrap();
-    assert_eq!(first_turn_items(&service, &c.id).await.len(), 3);
+    let items = first_turn_items(&service, &c.id).await;
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[2]["id"], "reply-2-0");
     frame["messages"]
         .as_array_mut()
         .unwrap()
@@ -5632,7 +5680,6 @@ async fn claude_public_exports_strip_leaked_internal_keys_and_keep_contract_keys
         "type": "agentMessage",
         "status": "inProgress",
         "text": "hello",
-        "_nativePreview": true,
         "_sdkTaskResult": { "raw": true },
         "_claudeAgentId": "agent-secret"
     });
@@ -5648,7 +5695,6 @@ async fn claude_public_exports_strip_leaked_internal_keys_and_keep_contract_keys
         ("_nativeEndedWithoutReply", json!(false)),
         ("_claudeAutoTurn", json!(false)),
         ("_nativeWithdrawn", json!(false)),
-        ("_nativePreviewBasis", json!("basis-1")),
         ("_meta", json!({ "trace": "ok" })),
         ("_metricsRequests", json!([{ "id": "req-m1" }])),
         ("_metricsFirstTokenObservedAtMs", json!(1000)),
@@ -5665,7 +5711,7 @@ async fn claude_public_exports_strip_leaked_internal_keys_and_keep_contract_keys
         raw_turn[key] = value;
     }
 
-    // 1) displayed_turn 必须剥离 6 类内部泄漏字段并保留 8 个前端契约键与 editable 投影。
+    // 1) displayed_turn 必须剥离 6 类内部泄漏字段并保留 6 个轮次前端契约键与 editable 投影。
     let shown = c.displayed_turn(&raw_turn);
     crate::public_sanitize::assert_no_leaked_internal_keys(
         &shown,
@@ -5673,7 +5719,6 @@ async fn claude_public_exports_strip_leaked_internal_keys_and_keep_contract_keys
     );
     assert_eq!(shown["items"][0]["messageMetadata"]["editable"], true);
     assert!(shown["items"][0]["content"][0].get("_nativePath").is_none());
-    assert_eq!(shown["items"][1]["_nativePreview"], true);
     assert!(shown["items"][1].get("_sdkTaskResult").is_none());
     assert!(shown["items"][1].get("_claudeAgentId").is_none());
     assert!(shown.get("_nativeEditable").is_none());
@@ -6883,4 +6928,475 @@ async fn claude_send_and_native_command_payload_do_not_overwrite_session_permiss
             .as_deref(),
         Some("bypassPermissions")
     );
+}
+
+#[tokio::test]
+async fn claude_streaming_push_contract_preserves_ids_isolates_item_and_grows_monotonically() {
+    use tokio::io::AsyncWriteExt;
+
+    struct StreamContractBackend {
+        native_id: String,
+        initial_snapshot: Value,
+        cli_rx: Mutex<Option<mpsc::UnboundedReceiver<Value>>>,
+        reader_rx: Mutex<Option<mpsc::UnboundedReceiver<Value>>>,
+    }
+
+    fn spawn_mock_json_duplex(
+        mut frame_rx: mpsc::UnboundedReceiver<Value>,
+        initial_greeting: Option<Value>,
+        on_initialize: Option<Value>,
+    ) -> sdk::Io {
+        let (writer, peer_in) = tokio::io::duplex(1 << 20);
+        let (mut peer_out, reader) = tokio::io::duplex(1 << 20);
+        tokio::spawn(async move {
+            if let Some(greeting) = initial_greeting {
+                let _ = peer_out.write_all(format!("{greeting}\n").as_bytes()).await;
+                let _ = peer_out.flush().await;
+            }
+            let mut lines = BufReader::new(peer_in).lines();
+            loop {
+                tokio::select! {
+                    line = lines.next_line() => {
+                        let Ok(Some(text)) = line else { break };
+                        let Ok(frame) = serde_json::from_str::<Value>(&text) else { continue };
+                        if frame["type"] == "control_request"
+                            && let Some(req_id) = frame["request_id"].as_str()
+                        {
+                            if frame["request"]["subtype"] == "initialize"
+                                && let Some(init_frame) = &on_initialize
+                            {
+                                let _ = peer_out
+                                    .write_all(format!("{init_frame}\n").as_bytes())
+                                    .await;
+                            }
+                            let resp = json!({
+                                "type": "control_response",
+                                "response": { "subtype": "success", "request_id": req_id, "response": {} }
+                            });
+                            let _ = peer_out.write_all(format!("{resp}\n").as_bytes()).await;
+                            let _ = peer_out.flush().await;
+                        }
+                    }
+                    maybe_frame = frame_rx.recv() => {
+                        let Some(frame) = maybe_frame else { break };
+                        if peer_out
+                            .write_all(format!("{frame}\n").as_bytes())
+                            .await
+                            .is_err()
+                            || peer_out.flush().await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        sdk::Io {
+            writer: Box::new(writer),
+            reader: Box::new(reader),
+            stderr: None,
+            guard: Box::new(()),
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl sdk::Backend for StreamContractBackend {
+        async fn spawn_cli(&self, _spec: &sdk::CliSpec) -> anyhow::Result<sdk::Io> {
+            let cli_rx = self
+                .cli_rx
+                .lock()
+                .await
+                .take()
+                .expect("CLI 帧接收端只消费一次");
+            Ok(spawn_mock_json_duplex(
+                cli_rx,
+                Some(json!({"type":"host_hello","pid":1,"state":"idle"})),
+                None,
+            ))
+        }
+
+        async fn spawn_reader(&self, _native_id: &str) -> anyhow::Result<sdk::Io> {
+            let reader_rx = self
+                .reader_rx
+                .lock()
+                .await
+                .take()
+                .expect("读取器帧接收端只消费一次");
+            let _native_id = self.native_id.clone();
+            Ok(spawn_mock_json_duplex(
+                reader_rx,
+                None,
+                Some(self.initial_snapshot.clone()),
+            ))
+        }
+    }
+
+    let (_dir, _auth_dir, service, mut c, _auth, mut rx) = subscribed_fixture().await;
+    c.shared = true;
+    c.turns.clear();
+    insert_conversation(&service, &c).await;
+
+    let generation = "claude-stream-contract";
+    service
+        .processes
+        .lock()
+        .await
+        .insert(c.id.clone(), mock_passive_process(generation));
+
+    let base_messages = vec![
+        json!({"type":"user","uuid":"native-u1","timestampMs":1000,"message":{"content":"先跑命令再分两段作答"}}),
+        json!({"type":"assistant","uuid":"step-call","timestampMs":1100,"message":{"id":"msg_step","content":[
+            {"type":"tool_use","id":"step-1","name":"Bash","input":{"command":"rg -n test"}}
+        ]}}),
+        json!({"type":"user","uuid":"step-result","timestampMs":1200,"message":{"content":[
+            {"type":"tool_result","tool_use_id":"step-1","content":"step-1-tool-output"}
+        ]}}),
+    ];
+    let initial_snapshot = json!({
+        "type": "shared_snapshot",
+        "native_id": c.native_id,
+        "job_id": "",
+        "native_status": { "tempo": "active" },
+        "messages": base_messages,
+        "history_head": "head-1",
+        "retired_usage": [],
+        "clients": { "native-u1": "web-turn-1" },
+        "pending": [],
+        "requests": {},
+        "updated_at": 1200,
+        "context_configuration": {},
+        "native_control": { "settings": {}, "commands": [] }
+    });
+
+    let (cli_tx, cli_rx) = mpsc::unbounded_channel();
+    let (reader_tx, reader_rx) = mpsc::unbounded_channel();
+    let backend = Arc::new(StreamContractBackend {
+        native_id: c.native_id.clone(),
+        initial_snapshot: initial_snapshot.clone(),
+        cli_rx: Mutex::new(Some(cli_rx)),
+        reader_rx: Mutex::new(Some(reader_rx)),
+    });
+    let (mut peer_writer, peer_reader) =
+        sdk::connect_with(backend, &c.native_id, true, Duration::from_secs(60));
+
+    let (init_tx, init_rx) = oneshot::channel::<Value>();
+    let init_tx = Arc::new(Mutex::new(Some(init_tx)));
+    let ingest_service = service.clone();
+    let ingest_id = c.id.clone();
+    let init_tx_reader = init_tx.clone();
+    let pump = tokio::spawn(async move {
+        let mut lines = BufReader::new(peer_reader).lines();
+        while let Ok(Some(text)) = lines.next_line().await {
+            let Ok(frame) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            if frame["type"] == "control_response" {
+                if let Some(tx) = init_tx_reader.lock().await.take() {
+                    let _ = tx.send(frame);
+                }
+                continue;
+            }
+            ingest_service
+                .ingest(&ingest_id, generation, frame)
+                .await
+                .unwrap();
+        }
+    });
+
+    let init_req = json!({
+        "type": "control_request",
+        "request_id": "init-1",
+        "request": {
+            "subtype": "initialize",
+            "eager_cli": true,
+            "catalog": { "permissionModes": ["default"] }
+        }
+    });
+    peer_writer
+        .write_all(format!("{init_req}\n").as_bytes())
+        .await
+        .unwrap();
+    peer_writer.flush().await.unwrap();
+    let init_resp = tokio::time::timeout(Duration::from_secs(5), init_rx)
+        .await
+        .expect("初始化应及时返回")
+        .unwrap();
+    assert_eq!(init_resp["response"]["subtype"], "success");
+
+    // 喂入 CLI 状态：本轮正在执行，绑定用户消息 native-u1。
+    cli_tx
+        .send(json!({"type":"system","subtype":"session_state_changed","state":"running"}))
+        .unwrap();
+    cli_tx
+        .send(json!({"type":"system","subtype":"status","status":"requesting","user_message_uuids":["native-u1"]}))
+        .unwrap();
+
+    let wait_active_turn = async |expected_turn_id: &str| {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(conv) = service.conversation(&c.id).await
+                    && conv
+                        .turns
+                        .last()
+                        .is_some_and(|t| t["id"] == expected_turn_id && t["status"] == "inProgress")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("活跃轮次 {expected_turn_id} 应进入进行中状态"));
+    };
+
+    // 等初始快照落入内存（含 step-1 工具步骤），再开始收集出字阶段的事件。
+    wait_active_turn("web-turn-1").await;
+    while rx.try_recv().is_ok() {}
+
+    // 模拟真实 Claude CLI 帧序列：先思考（block 0），再写两段正文（block 1、block 2）。
+    cli_tx
+        .send(json!({"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_01"}}}))
+        .unwrap();
+    cli_tx
+        .send(json!({"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}}))
+        .unwrap();
+    cli_tx
+        .send(json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"先分析步骤输出"}}}))
+        .unwrap();
+    cli_tx
+        .send(json!({"type":"stream_event","event":{"type":"content_block_stop","index":0}}))
+        .unwrap();
+    cli_tx
+        .send(json!({"type":"assistant","message":{"id":"msg_01","content":[{"type":"thinking","thinking":"先分析步骤输出"}]}}))
+        .unwrap();
+
+    // 第一段正文（block 1）：分两次 delta 到达，中间留足 > PREVIEW_INTERVAL（120ms）窗口。
+    cli_tx
+        .send(json!({"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}}))
+        .unwrap();
+    cli_tx
+        .send(json!({"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"第一段"}}}))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    cli_tx
+        .send(json!({"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"完整说明"}}}))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    cli_tx
+        .send(json!({"type":"stream_event","event":{"type":"content_block_stop","index":1}}))
+        .unwrap();
+    cli_tx
+        .send(json!({"type":"assistant","message":{"id":"msg_01","content":[{"type":"text","text":"第一段完整说明"}]}}))
+        .unwrap();
+
+    // 第二段正文（block 2）：分两次 delta 到达，同样独立成条、不与第一段拼接。
+    cli_tx
+        .send(json!({"type":"stream_event","event":{"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}}))
+        .unwrap();
+    cli_tx
+        .send(json!({"type":"stream_event","event":{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"第二段"}}}))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    cli_tx
+        .send(json!({"type":"stream_event","event":{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"最终结论"}}}))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    cli_tx
+        .send(json!({"type":"stream_event","event":{"type":"content_block_stop","index":2}}))
+        .unwrap();
+    cli_tx
+        .send(json!({"type":"assistant","message":{"id":"msg_01","content":[{"type":"text","text":"第二段最终结论"}]}}))
+        .unwrap();
+
+    // 收集“出字阶段”（正式完成快照之前）推送的全部事件。
+    let streaming_events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+
+    // 本轮结束：CLI 发出 result + idle，读取器发出带 apiBlockIndex 的正式落盘快照。
+    cli_tx
+        .send(json!({"type":"result","subtype":"success","is_error":false}))
+        .unwrap();
+    cli_tx
+        .send(json!({"type":"system","subtype":"session_state_changed","state":"idle"}))
+        .unwrap();
+    let mut final_messages = base_messages;
+    final_messages.extend([
+        json!({"type":"assistant","uuid":"a-think","apiBlockIndex":0,"timestampMs":1300,"message":{"id":"msg_01","content":[{"type":"thinking","thinking":"先分析步骤输出"}]}}),
+        json!({"type":"assistant","uuid":"a-text-1","apiBlockIndex":1,"timestampMs":1400,"message":{"id":"msg_01","content":[{"type":"text","text":"第一段完整说明"}]}}),
+        json!({"type":"assistant","uuid":"a-text-2","apiBlockIndex":2,"timestampMs":1500,"message":{"id":"msg_01","stop_reason":"end_turn","content":[{"type":"text","text":"第二段最终结论"}]}}),
+        json!({"type":"system","uuid":"done-1","subtype":"turn_duration","timestampMs":1600,"durationMs":600}),
+    ]);
+    let mut final_snapshot = initial_snapshot.clone();
+    final_snapshot["native_status"] = json!({"tempo": "idle"});
+    final_snapshot["messages"] = Value::Array(final_messages.clone());
+    final_snapshot["updated_at"] = json!(1600);
+    reader_tx.send(final_snapshot).unwrap();
+
+    let final_event = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ev = rx.recv().await.unwrap();
+            if ev["method"] == "claude/history/updated" && ev["params"]["completed"] == true {
+                return ev;
+            }
+        }
+    })
+    .await
+    .expect("应收到最终完成的 claude/history/updated 快照");
+
+    // 复核 R2 & #4 端到端验证：执行中被吸收的引导（queued_command，行 uuid != source_uuid）
+    // 流式出字必须按 source_uuid 解析并归属到引导轮次 web-steer-2，且流式期间 historyFingerprint 计入进行中条目。
+    let mut steer_messages = final_messages;
+    steer_messages.push(json!({
+        "type": "user",
+        "uuid": "att-steer-u2",
+        "timestampMs": 1700,
+        "attachment": { "type": "queued_command", "source_uuid": "steer-src-u2" },
+        "message": { "content": "请补充一句总结" }
+    }));
+    let mut steer_snapshot = initial_snapshot;
+    steer_snapshot["native_status"] = json!({"tempo": "active"});
+    steer_snapshot["messages"] = Value::Array(steer_messages);
+    steer_snapshot["clients"] = json!({"native-u1": "web-turn-1", "att-steer-u2": "web-steer-2"});
+    steer_snapshot["updated_at"] = json!(1700);
+    reader_tx.send(steer_snapshot).unwrap();
+    cli_tx
+        .send(json!({"type":"system","subtype":"session_state_changed","state":"running"}))
+        .unwrap();
+    cli_tx
+        .send(json!({"type":"system","subtype":"status","status":"requesting","user_message_uuids":["native-u1","steer-src-u2"]}))
+        .unwrap();
+    wait_active_turn("web-steer-2").await;
+    while rx.try_recv().is_ok() {}
+    cli_tx
+        .send(json!({"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_steer"}}}))
+        .unwrap();
+    cli_tx
+        .send(json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"引导回复"}}}))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    cli_tx
+        .send(json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"完成"}}}))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let steer_updates: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter(|ev| ev["method"] == "item/updated" && ev["params"]["turnId"] == "web-steer-2")
+        .collect();
+    assert_eq!(
+        steer_updates
+            .iter()
+            .map(|ev| (
+                ev["params"]["item"]["id"].as_str().unwrap().to_owned(),
+                ev["params"]["item"]["text"].as_str().unwrap().to_owned(),
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            ("msg_steer-0".to_owned(), "引导回复".to_owned()),
+            ("msg_steer-0".to_owned(), "引导回复完成".to_owned()),
+        ],
+        "被吸收的 queued_command 引导后必须继续按附件行 UUID 推送流式 item/updated"
+    );
+    let detail = service.detail_authorized(&c.id, None).await.unwrap();
+    assert_eq!(
+        detail["thread"]["historyFingerprint"]["latestItemId"], "msg_steer-0",
+        "流式输出中 historyFingerprint 末条应为实时 live_preview 正式编号"
+    );
+    assert_eq!(
+        detail["thread"]["historyFingerprint"]["incompleteItemCount"], 2,
+        "流式输出中 historyFingerprint 应同步计入 userMessage 与实时 live_preview（共 2 项），与前端口径一致"
+    );
+
+    drop(peer_writer);
+    drop(cli_tx);
+    drop(reader_tx);
+    let _ = tokio::time::timeout(Duration::from_secs(2), pump).await;
+
+    // 断言 ②：出字阶段的事件只含单条 item/updated，不含整轮 claude/history/updated 或其他过程步骤。
+    assert!(
+        !streaming_events.is_empty(),
+        "出字阶段必须产生实时正文推送事件"
+    );
+    assert!(
+        streaming_events
+            .iter()
+            .all(|ev| ev["method"] != "claude/history/updated" || ev["params"]["preview"] != true),
+        "出字阶段不得再发送 preview=true 的整轮 claude/history/updated：{streaming_events:?}"
+    );
+    let text_updates: Vec<_> = streaming_events
+        .iter()
+        .filter(|ev| ev["method"] == "item/updated")
+        .collect();
+    assert!(
+        text_updates.len() >= 4,
+        "两段正文各有两次增量，至少应收到 4 次 item/updated，实际为：{}，全部事件：{streaming_events:?}",
+        text_updates.len()
+    );
+    for ev in &text_updates {
+        let params = &ev["params"];
+        assert_eq!(params["threadId"], c.id);
+        assert_eq!(params["turnId"], "web-turn-1");
+        assert!(params.get("turns").is_none(), "出字事件不得携带整轮 turns");
+        assert!(
+            params.get("items").is_none(),
+            "出字事件不得携带其他条目数组"
+        );
+        assert!(
+            !ev.to_string().contains("step-1"),
+            "出字事件不得携带过程步骤 step-1：{ev}"
+        );
+        assert_eq!(params["item"]["type"], "agentMessage");
+    }
+
+    // 断言 ① 与 ③：两段正文从第一个字到写完都使用正式编号 msg_01-1 / msg_01-2，且各自文字只增不减。
+    let mut seen_by_id: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for ev in &text_updates {
+        let id = ev["params"]["item"]["id"]
+            .as_str()
+            .expect("item.id 应为字符串")
+            .to_owned();
+        let text = ev["params"]["item"]["text"]
+            .as_str()
+            .expect("item.text 应为字符串")
+            .to_owned();
+        seen_by_id.entry(id).or_default().push(text);
+    }
+    let final_items = final_event["params"]["turns"][0]["items"]
+        .as_array()
+        .expect("最终快照应包含 items");
+    let final_texts: BTreeMap<String, String> = final_items
+        .iter()
+        .filter(|item| item["type"] == "agentMessage")
+        .map(|item| {
+            (
+                item["id"].as_str().unwrap().to_owned(),
+                item["text"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        final_texts,
+        BTreeMap::from([
+            ("msg_01-1".to_owned(), "第一段完整说明".to_owned()),
+            ("msg_01-2".to_owned(), "第二段最终结论".to_owned()),
+        ]),
+        "最终正式快照应有独立的两段正文"
+    );
+    assert_eq!(
+        seen_by_id.keys().cloned().collect::<Vec<_>>(),
+        vec!["msg_01-1".to_owned(), "msg_01-2".to_owned()],
+        "流式出字必须从第一个字起就与最终正式条目编号一一对应"
+    );
+    for (id, expected_final) in &final_texts {
+        let seq = &seen_by_id[id];
+        assert!(seq.len() >= 2, "{id} 应收到多次增量推送：{seq:?}");
+        for pair in seq.windows(2) {
+            assert!(
+                pair[1].starts_with(&pair[0]) && pair[1].len() > pair[0].len(),
+                "{id} 文字必须只增不减：{seq:?}"
+            );
+        }
+        assert_eq!(
+            seq.last().unwrap(),
+            expected_final,
+            "{id} 最终流式正文应与正式落盘正文一致"
+        );
+    }
 }

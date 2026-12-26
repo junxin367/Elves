@@ -1766,10 +1766,13 @@ impl Claude {
                     }
                     c.turns.set(projected);
                 }
-                // 用户要求正文不反复出现/隐藏：元数据快照沿用同一预览，正式正文或轮次变化时一次性退役。
-                if c.live_preview.as_ref().is_some_and(|preview| {
-                    !c.turns.last().is_some_and(|turn| preview.matches(turn))
-                }) {
+                // 用户要求正文不反复出现/隐藏：元数据快照沿用同一预览，同编号正式正文落盘或轮次变化时逐条退役。
+                let clear_preview = match (c.live_preview.as_mut(), c.turns.last()) {
+                    (Some(preview), Some(turn)) => preview.retain_unsettled(turn),
+                    (Some(_), None) => true,
+                    (None, _) => false,
+                };
+                if clear_preview {
                     c.live_preview = None;
                 }
                 c.remote_queue.observe_turns(&c.turns, &c.native_status);
@@ -1947,61 +1950,114 @@ impl Claude {
         {
             return Ok(());
         }
+        let (Some(native_user_id), Some(message_id), Some(entries)) = (
+            frame["native_user_id"]
+                .as_str()
+                .filter(|value| !value.is_empty()),
+            frame["message_id"]
+                .as_str()
+                .filter(|value| !value.is_empty()),
+            frame["items"].as_array().filter(|items| !items.is_empty()),
+        ) else {
+            return Ok(());
+        };
         let mut saved = self.saved.lock().await;
-        // 终端预览只属于当前连接的内存视图（`live_preview` 不序列化），不记入改动，避免每个预览帧都触发落盘。
         let Some(c) = saved
             .conversations
-            .get_mut_silent(id)
+            .get(id)
             .filter(|c| c.shared && !c.deleted)
         else {
             return Ok(());
         };
-        let (Some(basis), Some(text), Some(native_user_id)) = (
-            shared_preview_basis(frame),
-            frame["text"].as_str(),
-            frame["native_user_id"].as_str(),
-        ) else {
+        let Some(turn) = c.turns.last().filter(|turn| {
+            let turn_ref = TurnRef::new(turn);
+            turn["status"] == "inProgress"
+                && !turn_ref.native_done()
+                && turn_ref.process() == Some(generation)
+                && turn_ref.native_user_id() == Some(native_user_id)
+        }) else {
             return Ok(());
         };
-        // 预览最多 64 KiB，超过时等待正式历史；不把不完整终端数据扩展成无界正文。
-        if text.trim().is_empty() || text.len() > 64 * 1024 {
-            return Ok(());
-        }
-        let preview = SharedPreview {
-            generation: generation.into(),
-            native_user_id: native_user_id.into(),
-            basis: basis.into(),
-            text: text.into(),
-        };
-        let Some(turn) = c
-            .turns
-            .last()
-            .filter(|turn| turn["status"] == "inProgress" && preview.matches(turn))
-        else {
-            return Ok(());
-        };
-        if let Some(previous) = c
-            .live_preview
-            .as_ref()
-            .filter(|previous| previous.matches(turn))
-        {
-            let compact = |text: &str| {
-                text.chars()
-                    .filter(|character| !character.is_whitespace())
-                    .collect::<String>()
+        let turn_id = turn["id"].clone();
+        let existing_preview = c.live_preview.as_ref().filter(|prev| prev.matches(turn));
+        let mut accepted: Vec<(String, String)> = Vec::new();
+        for entry in entries {
+            let (Some(block_index), Some(text)) = (entry["index"].as_u64(), entry["text"].as_str())
+            else {
+                continue;
             };
-            let old = compact(&previous.text);
-            let next = compact(text);
-            if next == old || !next.starts_with(&old) {
-                return Ok(());
+            // 预览最多 64 KiB，超过时等待正式历史；不把未落盘流式数据扩展成无界正文。
+            if text.trim().is_empty() || text.len() > 64 * 1024 {
+                continue;
             }
+            let item_id = format!("{message_id}-{block_index}");
+            if accepted.iter().any(|(seen_id, _)| seen_id == &item_id) {
+                continue;
+            }
+            // 迟到的流式内容不能覆盖正式正文：同编号条目已完成，或文字不是接着现有内容往下写（变短或内容不同），直接忽略。
+            if let Some(canonical) = turn["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|item| item["id"] == item_id)
+            {
+                if canonical["status"] != "inProgress" {
+                    continue;
+                }
+                if let Some(existing_text) = canonical["text"].as_str()
+                    && (text.len() <= existing_text.len() || !text.starts_with(existing_text))
+                {
+                    continue;
+                }
+            }
+            if let Some(prev_text) = existing_preview.and_then(|prev| prev.text_for(&item_id))
+                && (text.len() <= prev_text.len() || !text.starts_with(prev_text))
+            {
+                continue;
+            }
+            accepted.push((item_id, text.to_owned()));
         }
-        c.live_preview = Some(preview);
-        let turn = c.displayed_turn(c.turns.last().unwrap());
-        let thread = c.view();
+        if accepted.is_empty() {
+            return Ok(());
+        }
+        // 实时正文只属于当前连接的内存视图（`live_preview` 不序列化），不记入改动，避免每个流式帧都触发落盘。
+        let Some(c) = saved.conversations.get_mut_silent(id) else {
+            return Ok(());
+        };
+        let preview =
+            match c.live_preview.as_mut().filter(|prev| {
+                prev.generation == generation && prev.native_user_id == native_user_id
+            }) {
+                Some(prev) => prev,
+                None => c.live_preview.insert(SharedPreview {
+                    generation: generation.into(),
+                    native_user_id: native_user_id.into(),
+                    items: Vec::new(),
+                }),
+            };
+        for (item_id, text) in &accepted {
+            preview.upsert(item_id.clone(), text.clone());
+        }
+        // 在释放 saved 写锁前同步更新只读快照并发出 item/updated（与 AGY 一致），避免与正式快照先后颠倒；
+        // 内联 item 字段结构以便 E20 推送契约指纹独立追踪流式推送字段变更。
+        self.saved.publish(&saved);
+        self.saved.suppress_drop_publish();
+        for (item_id, text) in accepted {
+            self.publish(json!({
+                "method": "item/updated",
+                "params": {
+                    "threadId": id,
+                    "turnId": turn_id,
+                    "item": {
+                        "id": item_id,
+                        "type": "agentMessage",
+                        "text": text,
+                        "status": "inProgress",
+                    }
+                }
+            }));
+        }
         drop(saved);
-        self.publish(json!({"method":"claude/history/updated","params":{
-            "threadId":id,"thread":thread,"turns":[turn],"preview":true}}));
         Ok(())
     }
 
