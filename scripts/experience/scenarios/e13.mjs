@@ -1,5 +1,5 @@
 // E13：结束后、切走再切回、整页重载三种状态的排版一致性（差 ≤ 1px）。
-// 切回和重载时模拟后端返回录制里“结束后读到的真实历史”。
+// 切回和重载时模拟后端原样返回录制里“结束后读到的真实历史”（不篡改轮次状态），并对比顶、高、左、宽及与上一轮的距离。
 
 import { makeCheckResult, round1, sleep } from "../probe.mjs";
 import { buildHistory, loadRecording, openWorkspaceApp, patchThreadBackend, prepareRecording, resolveFixturePath, syncMockTurn } from "../replay.mjs";
@@ -21,9 +21,18 @@ function compareSnapshots(a, b) {
     } else {
       const dt = Math.abs(prev[2] - x[2]);
       const dh = Math.abs(prev[3] - x[3]);
-      const d = Math.max(dt, dh);
+      const dl = Math.abs((prev[4] ?? 0) - (x[4] ?? 0));
+      const dw = Math.abs((prev[5] ?? 0) - (x[5] ?? 0));
+      const d = Math.max(dt, dh, dl, dw);
       if (d > maxDiffPx) maxDiffPx = d;
-      if (d > 1) notes.push(`${x[0]} 顶${prev[2]}→${x[2]} 高${prev[3]}→${x[3]}`);
+      if (d > 1) {
+        const parts = [];
+        if (dt > 1) parts.push(`顶${prev[2]}→${x[2]}`);
+        if (dh > 1) parts.push(`高${prev[3]}→${x[3]}`);
+        if (dl > 1) parts.push(`左${prev[4]}→${x[4]}`);
+        if (dw > 1) parts.push(`宽${prev[5]}→${x[5]}`);
+        notes.push(`${x[0]} ${parts.join(" ")}`);
+      }
     }
   }
   for (const prev of a) {
@@ -61,35 +70,56 @@ export async function runE13({ fixtureName, device, assetRoot, fixturesDir, limi
 
   try {
     const { mock, cdp } = app;
-    // R7 用户要求：包含直接放在 .markdown 下的表格（.markdown > .table-scroll），并仅统计可见行与可见块
+    // R7 + T8 ① 用户要求：包含 .markdown > .table-scroll、仅统计可见行块，并记录与上一轮的距离、左边、宽度
     const snap = () =>
       cdp.eval(`(() => {
         const s = window.__ux.scroller();
         const list = s?.querySelector('[data-role="virtual-transcript-list"]');
         if (!list) return null;
+        const sLeft = s.getBoundingClientRect().left;
         const all = [...list.children].filter(r => r.hasAttribute("data-index") && window.__ux.visible(r));
-        const u = all.filter(r => r.querySelector(".user-bubble")).at(-1);
-        if (!u) return null;
-        const base = u.getBoundingClientRect().top;
+        let uIdx = -1;
+        for (let i = all.length - 1; i >= 0; i -= 1) {
+          if (all[i].querySelector(".user-bubble")) {
+            uIdx = i;
+            break;
+          }
+        }
+        if (uIdx < 0) return null;
+        const u = all[uIdx];
+        const uRect = u.getBoundingClientRect();
+        const base = uRect.top;
+        const prevRow = uIdx > 0 ? all[uIdx - 1] : null;
+        const prevTurnGap = prevRow ? +(base - prevRow.getBoundingClientRect().bottom).toFixed(1) : null;
         const answerIds = ${JSON.stringify(prepared.ids)};
         const items = [];
+        if (prevTurnGap !== null) {
+          items.push(["prev-turn-gap", "距上一轮", prevTurnGap, 0, 0, 0]);
+        }
         let answerBlocks = 0;
         for (const row of all) {
           const r = row.getBoundingClientRect();
           if (r.top < base - 1) continue;
           const isAnswer = answerIds.includes(row.getAttribute("data-row-id"));
           const id = row === u ? "u" : isAnswer ? "a" : row.getAttribute("data-row-id");
-          items.push([id, "行", +(r.top - base).toFixed(1), +r.height.toFixed(1)]);
+          items.push([id, "行", +(r.top - base).toFixed(1), +r.height.toFixed(1), +(r.left - sLeft).toFixed(1), +r.width.toFixed(1)]);
           if (isAnswer) {
             const blocks = [...row.querySelectorAll(".md-block, .code-block, .markdown > .table-scroll")].filter(window.__ux.visible);
             blocks.forEach((b, i) => {
               const br = b.getBoundingClientRect();
-              items.push([id + "#" + i, (b.textContent || "").slice(0, 10), +(br.top - base).toFixed(1), +br.height.toFixed(1)]);
+              items.push([
+                id + "#" + i,
+                (b.textContent || "").slice(0, 10),
+                +(br.top - base).toFixed(1),
+                +br.height.toFixed(1),
+                +(br.left - sLeft).toFixed(1),
+                +br.width.toFixed(1),
+              ]);
             });
             answerBlocks += blocks.length;
           }
         }
-        return { items, answerBlocks };
+        return { items, answerBlocks, prevTurnGap };
       })()`);
 
     for (let i = 0; i < prepared.events.length; i += 1) {
@@ -101,9 +131,9 @@ export async function runE13({ fixtureName, device, assetRoot, fixturesDir, limi
     await sleep(1600);
     const doneSnap = await snap();
 
+    // T8 ① 用户要求：原样返回录制历史里的轮次，不改写 status
     if (prepared.history.length > 0) {
       const settledTurn = structuredClone(prepared.history.at(-1));
-      settledTurn.status = "completed";
       syncMockTurn(mock, THREAD_A, settledTurn, baseA);
     }
 
@@ -112,13 +142,15 @@ export async function runE13({ fixtureName, device, assetRoot, fixturesDir, limi
     await cdp.eval(`location.hash = "#thread=${THREAD_A}"; 1`);
     await sleep(1000);
     const backSnap = await snap();
+    const errorsBeforeReload = await cdp.eval("window.__ux.errors");
 
     await cdp.navigateAndWaitLoad(`${mock.baseUrl}/#thread=${THREAD_A}`);
     await sleep(150);
     await cdp.send("Page.reload");
     await sleep(2400);
     const reloadSnap = await snap();
-    const errors = await cdp.eval("window.__ux.errors");
+    const errorsAfterReload = await cdp.eval("window.__ux.errors");
+    const errors = [...(Array.isArray(errorsBeforeReload) ? errorsBeforeReload : []), ...(Array.isArray(errorsAfterReload) ? errorsAfterReload : [])];
 
     const doneBlocks = doneSnap?.answerBlocks ?? 0;
     const backBlocks = backSnap?.answerBlocks ?? 0;
@@ -130,6 +162,8 @@ export async function runE13({ fixtureName, device, assetRoot, fixturesDir, limi
       reasons.push(`正文可见块数不足 10 个（结束 ${doneBlocks}，切回 ${backBlocks}，重载 ${reloadBlocks}）`);
     } else if (doneBlocks !== backBlocks || doneBlocks !== reloadBlocks) {
       reasons.push(`三种状态正文块数不同（结束 ${doneBlocks}，切回 ${backBlocks}，重载 ${reloadBlocks}）`);
+    } else if (doneSnap.prevTurnGap === null || backSnap.prevTurnGap === null || reloadSnap.prevTurnGap === null) {
+      reasons.push("未测到与上一轮的距离");
     }
 
     const diffBack = compareSnapshots(doneSnap?.items ?? null, backSnap?.items ?? null);
@@ -137,7 +171,7 @@ export async function runE13({ fixtureName, device, assetRoot, fixturesDir, limi
     const maxDiffPx = Math.max(diffBack.maxDiffPx, diffReload.maxDiffPx);
     const missingOrExtra = diffBack.missingOrExtra + diffReload.missingOrExtra;
     const lim = limits["E13.diffPx"];
-    const passed = maxDiffPx <= lim && missingOrExtra === 0 && errors.length === 0;
+    const passed = maxDiffPx <= lim && missingOrExtra === 0;
     const detail = [...diffBack.notes.map(n => `切回:${n}`), ...diffReload.notes.map(n => `重载:${n}`)].join("；");
     return [
       makeCheckResult({
@@ -145,8 +179,14 @@ export async function runE13({ fixtureName, device, assetRoot, fixturesDir, limi
         target: fixtureName,
         device,
         passed,
+        errors,
         unmeasuredReasons: reasons,
-        preconditions: { doneBlocks, backBlocks, reloadBlocks },
+        preconditions: {
+          doneBlocks,
+          backBlocks,
+          reloadBlocks,
+          prevTurnGap: { done: doneSnap?.prevTurnGap ?? null, back: backSnap?.prevTurnGap ?? null, reload: reloadSnap?.prevTurnGap ?? null },
+        },
         value: { maxDiffPx, missingOrExtra },
         limit: { maxDiffPx: lim, missingOrExtra: 0 },
         summary: `最大偏差 ${maxDiffPx}px（切回 ${diffBack.maxDiffPx}px / 重载 ${diffReload.maxDiffPx}px），增减块 ${missingOrExtra}，上限 ${lim}px${detail ? ` [${detail}]` : ""}`,

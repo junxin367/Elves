@@ -254,19 +254,59 @@ export function buildHeadlessBrowserArgs({ executablePath, userDataDir, windowSi
   return args;
 }
 
-async function removeUserDataDirWithRetry(userDataDir) {
-  const delays = [0, 80, 200, 400];
-  for (const delayMs of delays) {
+const pendingUserDataDirs = new Set();
+let beforeExitFlushRegistered = false;
+
+function ensureBeforeExitFlushRegistered() {
+  if (beforeExitFlushRegistered) return;
+  beforeExitFlushRegistered = true;
+  process.on("beforeExit", () => {
+    if (pendingUserDataDirs.size > 0) {
+      void flushPendingBrowserUserDataDirs({ waitRetry: true });
+    }
+  });
+}
+
+async function removeUserDataDirWithRetry(userDataDir, procPid = null, delays = [0, 100, 200, 400, 800, 1200, 1500]) {
+  let killedTree = false;
+  for (let i = 0; i < delays.length; i += 1) {
+    const delayMs = delays[i];
     if (delayMs > 0) {
       await new Promise(resolve => setTimeout(resolve, delayMs));
     }
     try {
       await rm(userDataDir, { recursive: true, force: true });
-      return;
+      pendingUserDataDirs.delete(userDataDir);
+      return true;
     } catch {
-      // Windows 上浏览器进程退出瞬间偶发 EBUSY/EPERM，短退避重试
+      // Windows 并发退出时偶发子进程短时占用 chrome_debug.log / DIPS-wal，遇阻时强制清理进程树并退避重试
+      if (!killedTree && i >= 1 && process.platform === "win32" && procPid) {
+        killedTree = true;
+        try {
+          spawnHiddenSync("taskkill", ["/PID", String(procPid), "/T", "/F"], { encoding: "utf8" });
+        } catch {}
+      }
     }
   }
+  if (existsSync(userDataDir)) {
+    pendingUserDataDirs.add(userDataDir);
+    ensureBeforeExitFlushRegistered();
+    return false;
+  }
+  pendingUserDataDirs.delete(userDataDir);
+  return true;
+}
+
+/** 集中回收本进程内因 Windows 文件句柄延迟释放而暂留的临时浏览器配置目录，绝不触碰其他进程的目录。 */
+export async function flushPendingBrowserUserDataDirs({ waitRetry = true } = {}) {
+  for (const dir of [...pendingUserDataDirs]) {
+    if (!existsSync(dir)) {
+      pendingUserDataDirs.delete(dir);
+      continue;
+    }
+    await removeUserDataDirWithRetry(dir, null, waitRetry ? [0, 300, 600, 1200, 2000] : [0]);
+  }
+  return pendingUserDataDirs.size;
 }
 
 function waitForWebSocketOpen(ws, { timeoutMs, timeoutMessage }) {
@@ -423,6 +463,16 @@ function createBrowserControlClient(wsBrowserUrl) {
   };
 }
 
+function bindChildKillOnExit(proc) {
+  const onProcessExit = () => {
+    try {
+      if (proc.exitCode === null) proc.kill();
+    } catch {}
+  };
+  process.once("exit", onProcessExit);
+  return () => process.off("exit", onProcessExit);
+}
+
 /**
  * 启动受双层防线保护的无头浏览器进程，并返回已就绪的 CDP 端点、隔离页面工厂与幂等 close() 句柄。
  */
@@ -453,22 +503,21 @@ export async function launchHeadlessBrowserProcess({
   let wsBrowserUrl = "";
   let browserControl = null;
 
-  const onProcessExit = () => {
-    try {
-      if (proc.exitCode === null) proc.kill();
-    } catch {}
-  };
-  process.once("exit", onProcessExit);
+  const unbindExit = bindChildKillOnExit(proc);
 
   const close = async () => {
     if (closed) return;
     closed = true;
-    process.off("exit", onProcessExit);
+    unbindExit();
     try {
       browserControl?.close();
     } catch {}
     await closeBrowserGracefully(wsBrowserUrl, proc);
-    await removeUserDataDirWithRetry(userDataDir);
+    // 单次关闭仅快速重试 80ms，避免阻塞并发 worker；若 Windows 句柄暂占则入队由后续关闭顺手清理并在退出前统一回收
+    await removeUserDataDirWithRetry(userDataDir, proc.pid, [0, 80]);
+    if (pendingUserDataDirs.size > 0) {
+      await flushPendingBrowserUserDataDirs({ waitRetry: false });
+    }
   };
 
   try {
@@ -622,10 +671,12 @@ export async function launchElvesDebugProcess({ executablePath = "", repoRoot = 
 
   const proc = spawnHidden(exe, args, { stdio: "ignore" });
   let closed = false;
+  const unbindExit = bindChildKillOnExit(proc);
 
   const close = async () => {
     if (closed) return;
     closed = true;
+    unbindExit();
     try {
       if (proc.exitCode === null) proc.kill();
     } catch {}

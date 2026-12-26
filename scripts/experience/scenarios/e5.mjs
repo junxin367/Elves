@@ -13,13 +13,13 @@ async function dispatchUserScroll(cdp, box, dy, mobile) {
     const times = Math.min(14, Math.ceil(Math.abs(dy) / 420));
     for (let t = 0; t < times; t += 1) {
       await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y: y0 }] });
-      for (let k = 1; k <= 12; k += 1) {
-        await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x, y: Math.round(y0 + (dist * k) / 12) }] });
-        await sleep(16);
+      for (let k = 1; k <= 8; k += 1) {
+        await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x, y: Math.round(y0 + (dist * k) / 8) }] });
+        await sleep(12);
       }
-      await sleep(50);
+      await sleep(40);
       await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
-      await sleep(50);
+      await sleep(40);
     }
     return;
   }
@@ -54,7 +54,7 @@ export async function runE5({ device, assetRoot, fixturesDir, limits }) {
     );
 
     await dispatchUserScroll(cdp, box, -320, mobile);
-    await sleep(350);
+    await sleep(250);
 
     const anchor = await cdp.eval(`(() => {
       const s = window.__ux.scroller();
@@ -70,14 +70,22 @@ export async function runE5({ device, assetRoot, fixturesDir, limits }) {
 
     await cdp.eval(`window.__ux.watch = () => {
       const s = window.__ux.scroller(); if (!s) return null;
-      const top = s.getBoundingClientRect().top;
+      const sRect = s.getBoundingClientRect();
+      const top = sRect.top;
       const r = ${JSON.stringify(anchor.row)} ? s.querySelector('[data-row-id="' + ${JSON.stringify(anchor.row)} + '"]') : null;
+      let y = null;
+      if (r && window.__ux.visible(r)) {
+        const rr = r.getBoundingClientRect();
+        if (rr.bottom > sRect.top && rr.top < sRect.bottom) {
+          y = +(rr.top - top).toFixed(2);
+        }
+      }
       let answerChars = 0;
       for (const id of ${JSON.stringify(stream.answerIds)}) {
         const a = s.querySelector('[data-row-id="' + id + '"]');
         if (a && window.__ux.visible(a)) answerChars += a.textContent.length;
       }
-      return { y: r ? +(r.getBoundingClientRect().top - top).toFixed(2) : null, dist: +(s.scrollHeight - s.clientHeight - s.scrollTop).toFixed(2), sh: s.scrollHeight, answerChars };
+      return { y, dist: +(s.scrollHeight - s.clientHeight - s.scrollTop).toFixed(2), sh: s.scrollHeight, answerChars };
     }; window.__ux.start({ light: false }); 1`);
     await sleep(1500);
     const readData = await cdp.eval("window.__ux.stop()");
@@ -95,6 +103,8 @@ export async function runE5({ device, assetRoot, fixturesDir, limits }) {
       reasons.push(`阅读 1.5 秒内页面未收到新正文推送（scrollHeight 变化 ${scrollHeightDelta}px，正文字数变化 ${answerCharDelta}）`);
     }
 
+    // T10 ① 用户要求：阅读期间找不到原来那一行的帧不能丢弃，直接算不通过并在汇总写“正在读的内容不见了”
+    const missingAnchorFrames = watchSamples.filter(w => w.y === null).length;
     const readMoves = watchSamples
       .map(w => w.y)
       .filter(v => typeof v === "number")
@@ -111,23 +121,25 @@ export async function runE5({ device, assetRoot, fixturesDir, limits }) {
 
     const limRead = limits["E5.readMovePx"];
     const limBack = limits["E5.backOffPx"];
-    const errs = readData.errors.length + backData.errors.length;
-    const passed = maxReadMovePx <= limRead && maxBackOffPx <= limBack && errs === 0;
+    const passed = missingAnchorFrames === 0 && maxReadMovePx <= limRead && maxBackOffPx <= limBack;
+    const readSummary =
+      missingAnchorFrames > 0 ? `正在读的内容不见了（${missingAnchorFrames} 帧找不到原阅读行）` : `上翻 1.5s 位移 ${maxReadMovePx}px（上限 ${limRead}px）`;
     return [
       makeCheckResult({
         id: "E5",
         target: "antigravity",
         device,
         passed,
+        errors: backData.errors,
         unmeasuredReasons: reasons,
         preconditions: {
           distAfterScrollUpPx: anchor.dist,
           scrollHeightDeltaPx: scrollHeightDelta,
           answerCharDelta,
         },
-        value: { readMovePx: maxReadMovePx, backOffPx: maxBackOffPx },
-        limit: { readMovePx: limRead, backOffPx: limBack },
-        summary: `上翻 1.5s 位移 ${maxReadMovePx}px（上限 ${limRead}px），回底后离底 ${maxBackOffPx}px（上限 ${limBack}px）`,
+        value: { readMovePx: maxReadMovePx, missingAnchorFrames, backOffPx: maxBackOffPx },
+        limit: { readMovePx: limRead, missingAnchorFrames: 0, backOffPx: limBack },
+        summary: `${readSummary}，回底后离底 ${maxBackOffPx}px（上限 ${limBack}px）`,
         rerunCmd: "npm run experience:check -- --only E5",
       }),
     ];

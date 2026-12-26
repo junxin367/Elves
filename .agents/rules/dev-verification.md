@@ -21,7 +21,7 @@ trigger: always_on
 
 ## 会话体验自动检查与回放录制约束
 
-- 改到会话相关路径（`apps/elves-workspace/src/**` 且排除 `apps/elves-workspace/src/pages/**`、`apps/elves-workspace/vite.config.ts`、`packages/elves-ui/src/**`、`assets/harness/**/*.{js,css}` 且排除 `assets/harness/app/**` / `assets/harness/management/**` / `assets/harness/vendor/**`、`scripts/experience/**`、`scripts/parity/mock-harness-server.mjs`、`package-lock.json`）时，必须跑 `npm run experience:check`，不算私自扩大测试。
+- 改到会话相关路径（`apps/elves-workspace/src/**` 且排除 `apps/elves-workspace/src/pages/**`、`apps/elves-workspace/vite.config.ts`、`apps/elves-workspace/scripts/build-workspace.mjs`、`packages/elves-ui/src/**`、`assets/harness/**/*.{js,css}` 与 `assets/harness/*.html` 且排除 `assets/harness/app/**` / `assets/harness/management/**` / `assets/harness/vendor/**`、`scripts/experience/**`、`scripts/parity/mock-harness-server.mjs`、`package-lock.json`）时，必须跑 `npm run experience:check`，不算私自扩大测试。
 - 先跑 `npm run experience:check` 通过再提交，内容没变时提交前钩子会直接放行；提交命令的超时至少给 5 分钟。
 - 改了后端推送（`crates/elves-harness/src/{claude,antigravity,codex}*`、`crates/elves-harness/src/{claude,antigravity,codex}*/**`）的事件种类、字段或间隔，必须重新录制回放数据（`npm run experience:record`）。
 

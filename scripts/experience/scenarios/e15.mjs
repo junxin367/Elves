@@ -5,7 +5,9 @@
 
 import fs from "node:fs";
 import { createRequire } from "node:module";
+import os from "node:os";
 import path from "node:path";
+import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
 import { stripJsComments } from "../../harness-test-hygiene.mjs";
 import { makeCheckResult } from "../probe.mjs";
 import { REPO_ROOT } from "../replay.mjs";
@@ -23,17 +25,28 @@ function findMissingDirs(root, relDirs) {
   return relDirs.filter(rel => !fs.existsSync(path.join(root, rel)));
 }
 
-function countCompilerBailouts(root, gitRoot = REPO_ROOT) {
-  const pkgPath = fs.existsSync(path.join(root, "node_modules", "@babel", "core"))
+function resolveBabelPkgPath(root = REPO_ROOT, gitRoot = REPO_ROOT) {
+  return fs.existsSync(path.join(root, "node_modules", "@babel", "core"))
     ? path.join(root, "package.json")
     : fs.existsSync(path.join(gitRoot, "node_modules", "@babel", "core"))
       ? path.join(gitRoot, "package.json")
       : path.join(REPO_ROOT, "package.json");
-  const req = createRequire(pkgPath);
-  const babel = req("@babel/core");
-  const plugin = req("babel-plugin-react-compiler");
-  const files = [...collectTsFiles(path.join(root, "apps", "elves-workspace", "src")), ...collectTsFiles(path.join(root, "packages", "elves-ui", "src"))];
-  const failed = new Set();
+}
+
+function resolveBabelRequire(root = REPO_ROOT, gitRoot = REPO_ROOT) {
+  return createRequire(resolveBabelPkgPath(root, gitRoot));
+}
+
+let cachedBabel = null;
+function getBabel(root = REPO_ROOT, gitRoot = REPO_ROOT) {
+  if (!cachedBabel) {
+    cachedBabel = resolveBabelRequire(root, gitRoot)("@babel/core");
+  }
+  return cachedBabel;
+}
+
+function scanCompilerBailoutsChunk(files, root, babel, plugin) {
+  const failed = [];
   for (const f of files) {
     const src = fs.readFileSync(f, "utf8");
     if (!/from "react"|\.tsx$/.test(src) && !f.endsWith(".tsx")) continue;
@@ -61,15 +74,66 @@ function countCompilerBailouts(root, gitRoot = REPO_ROOT) {
         ],
       });
     } catch {
-      failed.add(`${path.relative(root, f).replaceAll("\\", "/")}:0`);
+      failed.push(`${path.relative(root, f).replaceAll("\\", "/")}:0`);
       continue;
     }
     for (const e of events) {
       if (e.kind !== "CompileSuccess") {
-        failed.add(`${path.relative(root, f).replaceAll("\\", "/")}:${e.fnLoc?.start?.line ?? 0}`);
+        failed.push(`${path.relative(root, f).replaceAll("\\", "/")}:${e.fnLoc?.start?.line ?? 0}`);
       }
     }
   }
+  return failed;
+}
+
+if (!isMainThread && workerData?.kind === "e15-compiler-worker") {
+  const req = createRequire(workerData.pkgPath);
+  const babel = req("@babel/core");
+  const plugin = req("babel-plugin-react-compiler");
+  parentPort.postMessage(scanCompilerBailoutsChunk(workerData.files, workerData.root, babel, plugin));
+}
+
+async function countCompilerBailouts(root, gitRoot = REPO_ROOT) {
+  const pkgPath = resolveBabelPkgPath(root, gitRoot);
+  const files = [...collectTsFiles(path.join(root, "apps", "elves-workspace", "src")), ...collectTsFiles(path.join(root, "packages", "elves-ui", "src"))];
+  const workerCount = Math.min(8, Math.max(1, os.availableParallelism ? os.availableParallelism() : os.cpus().length), files.length);
+  if (workerCount <= 1) {
+    const req = createRequire(pkgPath);
+    const failed = new Set(scanCompilerBailoutsChunk(files, root, req("@babel/core"), req("babel-plugin-react-compiler")));
+    return { bailouts: failed.size, fileCount: files.length };
+  }
+  const chunks = Array.from({ length: workerCount }, () => []);
+  files.forEach((f, idx) => chunks[idx % workerCount].push(f));
+  const parts = await Promise.all(
+    chunks.map(
+      chunk =>
+        new Promise((resolve, reject) => {
+          const w = new Worker(new URL(import.meta.url), {
+            execArgv: [],
+            workerData: { kind: "e15-compiler-worker", files: chunk, root, pkgPath },
+          });
+          let settled = false;
+          w.once("message", msg => {
+            settled = true;
+            resolve(msg);
+          });
+          w.once("error", err => {
+            if (!settled) {
+              settled = true;
+              reject(err);
+            }
+          });
+          w.once("exit", code => {
+            if (!settled) {
+              settled = true;
+              if (code === 0) resolve([]);
+              else reject(new Error(`E15 compiler worker 退出异常（code=${code}）`));
+            }
+          });
+        }),
+    ),
+  );
+  const failed = new Set(parts.flat());
   return { bailouts: failed.size, fileCount: files.length };
 }
 
@@ -77,99 +141,193 @@ function stripStringsAndComments(source) {
   return stripJsComments(source).replace(/(["'])(?:\\.|(?!\1)[^\\\n])*\1/g, '""');
 }
 
-/**
- * 提取指定 hook 调用的参数表达式列表（排除 hookName.getState() 等成员访问）。
- */
-function extractHookCallArgs(cleanedSource, hookName) {
-  const out = [];
-  const callRe = new RegExp(`\\b${hookName}\\s*\\(`, "g");
-  for (const m of cleanedSource.matchAll(callRe)) {
-    const start = m.index + m[0].length;
-    let depth = 1;
-    let i = start;
-    while (i < cleanedSource.length && depth > 0) {
-      const ch = cleanedSource[i];
-      if (ch === "(") depth += 1;
-      else if (ch === ")") depth -= 1;
-      i += 1;
-    }
-    out.push(cleanedSource.slice(start, Math.max(start, i - 1)).trim());
+function unwrapExpr(node) {
+  let cur = node;
+  while (
+    cur &&
+    (cur.type === "ParenthesizedExpression" ||
+      cur.type === "TSAsExpression" ||
+      cur.type === "TSSatisfiesExpression" ||
+      cur.type === "TSNonNullExpression" ||
+      cur.type === "TSTypeAssertion")
+  ) {
+    cur = cur.expression;
   }
-  return out;
+  return cur;
 }
 
-/** 判定 selector 是否恒等返回整个 state（如 s => s、(s) => (s)、s => { return s; }）。 */
-function isIdentitySelector(argBody) {
-  const arrow = /^\(?\s*([A-Za-z_$][\w$]*)\s*\)?\s*=>\s*([\s\S]+)$/.exec(argBody);
-  if (!arrow) return false;
-  const param = arrow[1];
-  const body = arrow[2].trim();
-  const unwrapped = body.replace(/^\(\s*([\s\S]+?)\s*\)$/, "$1").trim();
-  if (unwrapped === param) return true;
-  const block = /^\{\s*return\s+([\s\S]+?);?\s*\}$/.exec(body);
-  if (
-    block &&
-    block[1]
-      .trim()
-      .replace(/^\(\s*([\s\S]+?)\s*\)$/, "$1")
-      .trim() === param
-  )
-    return true;
+function walkAst(node, visitor) {
+  if (!node || typeof node !== "object") return;
+  if (Array.isArray(node)) {
+    for (const item of node) walkAst(item, visitor);
+    return;
+  }
+  if (typeof node.type === "string") visitor(node);
+  for (const [k, v] of Object.entries(node)) {
+    if (k === "loc" || k === "start" || k === "end" || k === "tokens" || k === "comments") continue;
+    if (v && typeof v === "object") walkAst(v, visitor);
+  }
+}
+
+function parseTsxAst(source, { root = REPO_ROOT, gitRoot = REPO_ROOT, filename = "check.tsx" } = {}) {
+  const babel = getBabel(root, gitRoot);
+  const isJsx = /\.[jt]sx$/i.test(filename);
+  return babel.parseSync(source, {
+    filename,
+    babelrc: false,
+    configFile: false,
+    sourceType: "unambiguous",
+    parserOpts: { plugins: isJsx ? ["typescript", "jsx"] : ["typescript"] },
+  });
+}
+
+function extractReturnExprsAndAliases(fnNode) {
+  const aliases = new Map();
+  const returns = [];
+  if (fnNode.body.type !== "BlockStatement") {
+    returns.push(fnNode.body);
+    return { returns, aliases };
+  }
+  // 仅遍历当前函数块体内的语句（不跨入嵌套子函数，避免误收子函数的 return）
+  const visitBlock = node => {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const item of node) visitBlock(item);
+      return;
+    }
+    if (node.type === "ArrowFunctionExpression" || node.type === "FunctionExpression" || node.type === "FunctionDeclaration") {
+      return;
+    }
+    if (node.type === "VariableDeclarator" && node.id?.type === "Identifier" && node.init) {
+      aliases.set(node.id.name, node.init);
+    } else if (node.type === "ReturnStatement" && node.argument) {
+      returns.push(node.argument);
+      return;
+    }
+    for (const [k, v] of Object.entries(node)) {
+      if (k === "loc" || k === "start" || k === "end") continue;
+      if (v && typeof v === "object") visitBlock(v);
+    }
+  };
+  visitBlock(fnNode.body.body);
+  return { returns, aliases };
+}
+
+function exprMatchesTarget(node, matcher, aliases, seen = new Set()) {
+  const cur = unwrapExpr(node);
+  if (!cur) return false;
+  if (matcher(cur)) return true;
+  if (cur.type === "Identifier" && aliases.has(cur.name) && !seen.has(cur.name)) {
+    const nextSeen = new Set(seen);
+    nextSeen.add(cur.name);
+    return exprMatchesTarget(aliases.get(cur.name), matcher, aliases, nextSeen);
+  }
+  if (cur.type === "ConditionalExpression") {
+    return exprMatchesTarget(cur.consequent, matcher, aliases, seen) || exprMatchesTarget(cur.alternate, matcher, aliases, seen);
+  }
+  if (cur.type === "LogicalExpression") {
+    if (cur.operator === "&&") return exprMatchesTarget(cur.right, matcher, aliases, seen);
+    if (cur.operator === "??" || cur.operator === "||") {
+      return exprMatchesTarget(cur.left, matcher, aliases, seen) || exprMatchesTarget(cur.right, matcher, aliases, seen);
+    }
+  }
   return false;
 }
 
-/** 统计 useSessionStore() 无参或恒等返回整个 store（s => s）的订阅点。 */
-export function countWholeSessionStoreSubscribes(cleanedSource) {
-  let count = 0;
-  for (const argBody of extractHookCallArgs(cleanedSource, "useSessionStore")) {
-    if (argBody === "" || isIdentitySelector(argBody)) count += 1;
+function isParamId(node, paramName) {
+  const cur = unwrapExpr(node);
+  return Boolean(cur && cur.type === "Identifier" && cur.name === paramName);
+}
+
+function isByThreadIdMapExpr(node, paramName, byThreadIdBindings = null) {
+  const cur = unwrapExpr(node);
+  if (!cur) return false;
+  if (cur.type === "Identifier" && byThreadIdBindings?.has(cur.name)) return true;
+  if (!paramName || (cur.type !== "MemberExpression" && cur.type !== "OptionalMemberExpression")) return false;
+  if (!isParamId(cur.object, paramName)) return false;
+  if (!cur.computed && cur.property?.type === "Identifier" && cur.property.name === "byThreadId") return true;
+  if (cur.computed && cur.property?.type === "StringLiteral" && cur.property.value === "byThreadId") return true;
+  return false;
+}
+
+function isWholeThreadSliceExpr(node, paramName, byThreadIdBindings = null) {
+  const cur = unwrapExpr(node);
+  if (!cur) return false;
+  if (paramName && isParamId(cur, paramName)) return true;
+  if (isByThreadIdMapExpr(cur, paramName, byThreadIdBindings)) return true;
+  if (
+    (cur.type === "MemberExpression" || cur.type === "OptionalMemberExpression") &&
+    cur.computed &&
+    isByThreadIdMapExpr(cur.object, paramName, byThreadIdBindings)
+  ) {
+    return true;
   }
+  return false;
+}
+
+function extractByThreadIdBindings(paramNode) {
+  const bindings = new Set();
+  if (!paramNode || paramNode.type !== "ObjectPattern") return bindings;
+  for (const prop of paramNode.properties || []) {
+    if (prop.type !== "ObjectProperty") continue;
+    const keyName = !prop.computed && prop.key?.type === "Identifier" ? prop.key.name : prop.key?.type === "StringLiteral" ? prop.key.value : null;
+    if (keyName !== "byThreadId") continue;
+    const target = prop.value?.type === "AssignmentPattern" ? prop.value.left : prop.value;
+    if (target?.type === "Identifier") bindings.add(target.name);
+  }
+  return bindings;
+}
+
+function countHookWholeSubscribes(source, hookName, matcherFactory, opts) {
+  if (!source || !source.includes(hookName)) return 0;
+  const ast = parseTsxAst(source, opts);
+  let count = 0;
+  walkAst(ast, node => {
+    if (node.type !== "CallExpression") return;
+    if (node.callee?.type !== "Identifier" || node.callee.name !== hookName) return;
+    if (node.arguments.length === 0) {
+      count += 1;
+      return;
+    }
+    const selector = unwrapExpr(node.arguments[0]);
+    if (!selector || (selector.type !== "ArrowFunctionExpression" && selector.type !== "FunctionExpression")) return;
+    const firstParam = selector.params?.[0];
+    if (!firstParam) return;
+    const paramName = firstParam.type === "Identifier" ? firstParam.name : null;
+    const byThreadIdBindings = extractByThreadIdBindings(firstParam);
+    if (!paramName && byThreadIdBindings.size === 0) return;
+    const { returns, aliases } = extractReturnExprsAndAliases(selector);
+    const matcher = matcherFactory(paramName, byThreadIdBindings);
+    if (returns.some(ret => exprMatchesTarget(ret, matcher, aliases))) {
+      count += 1;
+    }
+  });
   return count;
 }
 
 /**
- * 统计 useThreadLiveStore(...) 中订阅整个 store 或整个会话对象的订阅点：
- * - 无参 useThreadLiveStore()
- * - 恒等返回整个 store（s => s）或整个 byThreadId 字典（s => s.byThreadId）
- * - 直接返回 byThreadId[...] 整个会话切片（排除只取子字段如 byThreadId[id]?.thread 与 .getState() 非订阅访问）
+ * T8 ② 用户要求：用 AST 统计 useSessionStore 无参或恒等返回整个 store 的订阅点，
+ * 准确覆盖跨行、尾随逗号、泛型（useSessionStore<T>(...)）及块体返回。
  */
-export function countWholeThreadLiveSubscribes(cleanedSource) {
-  let count = 0;
-  for (const argBody of extractHookCallArgs(cleanedSource, "useThreadLiveStore")) {
-    if (argBody === "" || isIdentitySelector(argBody)) {
-      count += 1;
-      continue;
-    }
-    const wholeMapMatch = /^\(?\s*([A-Za-z_$][\w$]*)\s*\)?\s*=>\s*\(?\s*([A-Za-z_$][\w$]*)\.byThreadId\s*\)?$/.exec(argBody);
-    if (wholeMapMatch && wholeMapMatch[1] === wholeMapMatch[2]) {
-      count += 1;
-      continue;
-    }
-    const sliceRe = /\bbyThreadId\s*\[/g;
-    let wholeMatch = false;
-    for (const sm of argBody.matchAll(sliceRe)) {
-      let bDepth = 1;
-      let j = sm.index + sm[0].length;
-      while (j < argBody.length && bDepth > 0) {
-        const ch = argBody[j];
-        if (ch === "[") bDepth += 1;
-        else if (ch === "]") bDepth -= 1;
-        j += 1;
-      }
-      let k = j;
-      while (k < argBody.length && /[\s)]/.test(argBody[k])) k += 1;
-      const tail = argBody.slice(k);
-      if (!tail.startsWith(".") && !tail.startsWith("?.") && !tail.startsWith("[")) {
-        wholeMatch = true;
-        break;
-      }
-    }
-    if (wholeMatch) count += 1;
-  }
-  return count;
+export function countWholeSessionStoreSubscribes(source, opts) {
+  return countHookWholeSubscribes(source, "useSessionStore", paramName => node => Boolean(paramName) && isParamId(node, paramName), opts);
 }
 
-export function runE15({ root = REPO_ROOT, gitRoot = REPO_ROOT, limits }) {
+/**
+ * T8 ② 用户要求：用 AST 统计 useThreadLiveStore 中订阅整个 store、整个 byThreadId 字典
+ * 或直接返回 byThreadId[...] 整个会话切片的订阅点（含对象解构写法）；排除 Boolean(s.byThreadId[id])、
+ * 子字段访问（s.byThreadId[id]?.thread）及 .getState() 非订阅访问。
+ */
+export function countWholeThreadLiveSubscribes(source, opts) {
+  return countHookWholeSubscribes(
+    source,
+    "useThreadLiveStore",
+    (paramName, byThreadIdBindings) => node => isWholeThreadSliceExpr(node, paramName, byThreadIdBindings),
+    opts,
+  );
+}
+
+export async function runE15({ root = REPO_ROOT, gitRoot = REPO_ROOT, limits }) {
   const results = [];
 
   // ① 未被 React Compiler 优化的函数数
@@ -187,7 +345,7 @@ export function runE15({ root = REPO_ROOT, gitRoot = REPO_ROOT, limits }) {
       }),
     );
   } else {
-    const { bailouts, fileCount } = countCompilerBailouts(root, gitRoot);
+    const { bailouts, fileCount } = await countCompilerBailouts(root, gitRoot);
     const lim = limits["E15.compilerBailouts"];
     results.push(
       makeCheckResult({
@@ -307,10 +465,12 @@ export function runE15({ root = REPO_ROOT, gitRoot = REPO_ROOT, limits }) {
     const workspaceFiles = collectTsFiles(path.join(root, workspaceRel));
     let sessionStoreSubs = 0;
     let threadLiveWholeSubs = 0;
+    const parseOpts = { root, gitRoot };
     for (const f of workspaceFiles) {
-      const cleaned = stripStringsAndComments(fs.readFileSync(f, "utf8"));
-      sessionStoreSubs += countWholeSessionStoreSubscribes(cleaned);
-      threadLiveWholeSubs += countWholeThreadLiveSubscribes(cleaned);
+      const raw = fs.readFileSync(f, "utf8");
+      const fileOpts = { ...parseOpts, filename: f };
+      sessionStoreSubs += countWholeSessionStoreSubscribes(raw, fileOpts);
+      threadLiveWholeSubs += countWholeThreadLiveSubscribes(raw, fileOpts);
     }
     const wholeSessionSubscribes = sessionStoreSubs + threadLiveWholeSubs;
     const lim = limits["E15.wholeSessionSubscribes"];

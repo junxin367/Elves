@@ -6,15 +6,17 @@ import { buildHistory, clickElement, openWorkspaceApp, readActiveThreadId } from
 const THREAD_A = "th-conv-rich";
 const THREAD_B = "th-tools";
 
-async function readDraftLineCount(cdp) {
+async function readDraftState(cdp) {
   return cdp.eval(`(() => {
     const ed = document.querySelector(".ProseMirror, .prompt-editor");
-    if (!ed || !window.__ux.visible(ed)) return 0;
-    return (ed.innerText || "")
-      .replace(/\\u200b/g, "")
+    if (!ed || !window.__ux.visible(ed)) return { lines: 0, chars: 0 };
+    const cleaned = (ed.innerText || "").replace(/\\u200b/g, "");
+    const lines = cleaned
       .split(/\\r?\\n/)
       .map(s => s.trim())
       .filter(Boolean).length;
+    const chars = cleaned.replace(/\\s+/g, "").length;
+    return { lines, chars };
   })()`);
 }
 
@@ -43,25 +45,30 @@ export async function runE7({ assetRoot, limits }) {
       }
     }
     await sleep(700);
-    const draftLinesBefore = await readDraftLineCount(cdp);
+    const draftBefore = await readDraftState(cdp);
 
     await go(THREAD_B);
     await sleep(1400);
     const threadAfterB = await readActiveThreadId(cdp);
+    // T10 ② 用户要求：切到会话 B 后必须核对 B 的编辑框为空，否则记“没测到”
+    const draftAtB = await readDraftState(cdp);
     const offB = round1(await readOff());
 
     await go(THREAD_A);
     await sleep(1400);
     const threadAfterA = await readActiveThreadId(cdp);
-    const draftLinesAfter = await readDraftLineCount(cdp);
+    const draftAfter = await readDraftState(cdp);
     const offA = round1(await readOff());
     const errors = await cdp.eval("window.__ux.errors");
 
     const reasons = [];
-    if (draftLinesBefore !== 8) reasons.push(`切换前 A 草稿仅 ${draftLinesBefore} 行（要求 8 行）`);
+    if (draftBefore.lines !== 8) reasons.push(`切换前 A 草稿仅 ${draftBefore.lines} 行（要求 8 行）`);
     if (threadAfterB !== THREAD_B) reasons.push(`切到 B 后当前会话是 ${threadAfterB ?? "空"}（应为 ${THREAD_B}）`);
+    if (draftAtB.lines !== 0 || draftAtB.chars !== 0) {
+      reasons.push(`切到 B 后编辑框不为空（实测 ${draftAtB.lines} 行 / ${draftAtB.chars} 字，要求为空）`);
+    }
     if (threadAfterA !== THREAD_A) reasons.push(`切回 A 后当前会话是 ${threadAfterA ?? "空"}（应为 ${THREAD_A}）`);
-    if (draftLinesAfter !== 8) reasons.push(`切回 A 后草稿仅剩 ${draftLinesAfter} 行（要求 8 行仍在）`);
+    if (draftAfter.lines !== 8) reasons.push(`切回 A 后草稿仅剩 ${draftAfter.lines} 行（要求 8 行仍在）`);
 
     const maxOff = Math.max(offA, offB);
     const lim = limits["E7.offPx"];
@@ -70,9 +77,17 @@ export async function runE7({ assetRoot, limits }) {
         id: "E7",
         target: "desktop",
         device: "电脑",
-        passed: maxOff <= lim && errors.length === 0,
+        passed: maxOff <= lim,
+        errors,
         unmeasuredReasons: reasons,
-        preconditions: { draftLinesBefore, threadAfterB, threadAfterA, draftLinesAfter },
+        preconditions: {
+          draftLinesBefore: draftBefore.lines,
+          threadAfterB,
+          draftLinesAtB: draftAtB.lines,
+          draftCharsAtB: draftAtB.chars,
+          threadAfterA,
+          draftLinesAfter: draftAfter.lines,
+        },
         value: { offB, offA },
         limit: lim,
         summary: `切到 B 离底 ${offB}px、切回 A 离底 ${offA}px，上限 ${lim}px`,

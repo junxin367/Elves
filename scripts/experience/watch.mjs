@@ -238,6 +238,41 @@ async function main() {
   };
 
   let mock = null;
+  let debugSession = null;
+  let shuttingDown = false;
+  // T9 ③ 用户要求：任意播放或启动错误都走 shutdown，关闭 Elves Debug 进程和模拟后端，绝不留在后台。
+  const shutdown = async (exitCode = 0) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    runSeq += 1;
+    if (debugSession) {
+      try {
+        await debugSession.close();
+      } catch {}
+      debugSession = null;
+    }
+    if (mock) {
+      try {
+        await mock.close();
+      } catch {}
+      mock = null;
+    }
+    process.exit(exitCode);
+  };
+  process.on("SIGINT", () => {
+    void shutdown(0);
+  });
+  process.on("SIGTERM", () => {
+    void shutdown(0);
+  });
+  process.on("unhandledRejection", err => {
+    console.error("[回放未捕获异步异常]", err?.stack || err);
+    void shutdown(1);
+  });
+  process.on("uncaughtException", err => {
+    console.error("[回放未捕获异常]", err?.stack || err);
+    void shutdown(1);
+  });
 
   const startPlayback = async ({ instance, scenario, speed } = {}) => {
     if (instance && INSTANCES.includes(instance)) controller.instance = instance;
@@ -303,7 +338,10 @@ async function main() {
       if (controller.runId === myRunId) {
         controller.running = false;
       }
-    })();
+    })().catch(err => {
+      console.error("[回放播放失败]", err?.stack || err);
+      void shutdown(1);
+    });
 
     return { ...controller };
   };
@@ -319,18 +357,28 @@ async function main() {
       }
       if (pathname.startsWith("/__experience/api/")) {
         const action = pathname.slice("/__experience/api/".length);
-        const body = req.method === "POST" ? await readBody(req) : {};
-        if (action === "play") await startPlayback(body);
-        else if (action === "pause") controller.paused = true;
-        else if (action === "resume") controller.paused = false;
-        else if (action === "speed" && (body.speed === 0.25 || body.speed === 1)) controller.speed = body.speed;
-        else if (action === "stop") {
-          runSeq += 1;
-          controller.running = false;
-          controller.paused = false;
+        try {
+          const body = req.method === "POST" ? await readBody(req) : {};
+          if (action === "play") await startPlayback(body);
+          else if (action === "pause") controller.paused = true;
+          else if (action === "resume") controller.paused = false;
+          else if (action === "speed" && (body.speed === 0.25 || body.speed === 1)) controller.speed = body.speed;
+          else if (action === "stop") {
+            runSeq += 1;
+            controller.running = false;
+            controller.paused = false;
+          }
+          res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+          res.end(JSON.stringify(controller));
+        } catch (err) {
+          // P7 修复：控制栏切换实例/场景触发播放准备出错时，先响应错误并走 shutdown 清理 Elves Debug，防止后台残留
+          console.error("[控制栏回放操作失败]", err?.stack || err);
+          if (!res.writableEnded) {
+            res.writeHead(500, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+            res.end(JSON.stringify({ ok: false, message: String(err?.message || err) }));
+          }
+          void shutdown(1);
         }
-        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
-        res.end(JSON.stringify(controller));
         return true;
       }
       return false;
@@ -343,44 +391,36 @@ async function main() {
   console.log(`回放服务已启动：${watchUrl}`);
   console.log(`控制项：实例（Antigravity / Claude / Codex）、场景（直接回答 / 带过程步骤 / 输出中开关标签页）、暂停/继续、1x / 1/4x 速度。`);
 
-  let debugSession = null;
-  const shutdown = async () => {
-    runSeq += 1;
-    if (debugSession) {
-      await debugSession.close();
-      debugSession = null;
+  try {
+    if (args.noOpen) {
+      await startPlayback();
+      return;
     }
-    await mock.close();
-    process.exit(0);
-  };
-  process.on("SIGINT", shutdown);
-  process.on("SIGTERM", shutdown);
 
-  if (args.noOpen) {
-    await startPlayback();
-    return;
-  }
-
-  if (args.browser) {
-    if (process.platform === "win32") {
-      spawnHidden("cmd.exe", ["/c", "start", "", watchUrl], { stdio: "ignore" });
+    if (args.browser) {
+      if (process.platform === "win32") {
+        spawnHidden("cmd.exe", ["/c", "start", "", watchUrl], { stdio: "ignore" });
+      }
+      await startPlayback();
+      return;
     }
-    await startPlayback();
-    return;
-  }
 
-  debugSession = await launchElvesDebugProcess({
-    executablePath: args.exe || "",
-    repoRoot: REPO_ROOT,
-    replayUrl: `${mock.baseUrl}/`,
-    enableRemoteDebugging: true,
-  });
-  console.log(`Elves Debug 已打开（远程调试端口 ${debugSession.port}），窗口关闭或按 Ctrl+C 结束回放。`);
-  debugSession.proc.once("exit", () => {
-    shutdown();
-  });
-  await sleep(1800);
-  await startPlayback();
+    debugSession = await launchElvesDebugProcess({
+      executablePath: args.exe || "",
+      repoRoot: REPO_ROOT,
+      replayUrl: `${mock.baseUrl}/`,
+      enableRemoteDebugging: true,
+    });
+    console.log(`Elves Debug 已打开（远程调试端口 ${debugSession.port}），窗口关闭或按 Ctrl+C 结束回放。`);
+    debugSession.proc.once("exit", () => {
+      void shutdown(0);
+    });
+    await sleep(1800);
+    await startPlayback();
+  } catch (err) {
+    console.error(err?.stack || err);
+    await shutdown(err?.isEnvError ? 2 : 1);
+  }
 }
 
 main().catch(err => {

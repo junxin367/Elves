@@ -86,12 +86,18 @@ export async function runE12({ assetRoot, fixturesDir, limits }) {
         }
         topLevelItems = Math.max(topLevelItems, rowTopItems);
       }
-      return { added: window.__e12Added, finalNodes, topLevelItems, errors: window.__ux.errors.length };
+      return { added: window.__e12Added, finalNodes, topLevelItems, errors: [...window.__ux.errors] };
     })()`);
 
     const reasons = [];
     if (measured.topLevelItems !== 60) {
       reasons.push(`最后可见顶层列表项为 ${measured.topLevelItems} 个（要求正好 60 个）`);
+    }
+    // T10 ③ 用户要求：新增节点总数不能少于最后节点数，防止节点计数失灵算成 0 倍误判通过
+    if (measured.finalNodes <= 0) {
+      reasons.push(`最后可见节点数为 ${measured.finalNodes}（要求 > 0）`);
+    } else if (measured.added < measured.finalNodes) {
+      reasons.push(`新增节点总数 ${measured.added} < 最后节点数 ${measured.finalNodes}（节点计数未生效）`);
     }
 
     const ratio = round1(measured.added / Math.max(1, measured.finalNodes));
@@ -101,9 +107,10 @@ export async function runE12({ assetRoot, fixturesDir, limits }) {
         id: "E12",
         target: "agy-list-60",
         device: "电脑",
-        passed: measured.finalNodes > 100 && ratio <= lim && measured.errors === 0,
+        passed: measured.finalNodes > 100 && ratio <= lim,
+        errors: measured.errors,
         unmeasuredReasons: reasons,
-        preconditions: { topLevelItems: measured.topLevelItems, finalNodes: measured.finalNodes },
+        preconditions: { topLevelItems: measured.topLevelItems, addedNodes: measured.added, finalNodes: measured.finalNodes },
         value: { ratio, added: measured.added, finalNodes: measured.finalNodes },
         limit: lim,
         summary: `新增节点 ${measured.added} / 最终 ${measured.finalNodes} = ${ratio} 倍，上限 ${lim} 倍`,

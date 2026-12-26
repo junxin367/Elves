@@ -297,14 +297,17 @@ export async function startMockHarnessServer({ assetRoot, extraRouteHandler = nu
       return { status: 200, data: { version: 1, channels: [] } };
     }
     if (pathname === "/api/read/sidebar") {
-      const alphaThreads = ["th-conv-rich", "th-stream-code", "th-tools", "th-approvals", "th-queued", "th-empty", "th-error"].map(id => {
-        const base = state.threads[id];
-        if (id === "th-stream-code") {
-          return { ...base, status: state.streamPhase === "end" ? { type: "idle" } : { type: "active", activeFlags: [] } };
-        }
-        return base;
-      });
-      const betaThreads = [state.threads["th-beta-1"]];
+      const alphaThreads = ["th-conv-rich", "th-stream-code", "th-tools", "th-approvals", "th-queued", "th-empty", "th-error"]
+        .map(id => {
+          const base = state.threads[id];
+          if (!base) return null;
+          if (id === "th-stream-code") {
+            return { ...base, status: state.streamPhase === "end" ? { type: "idle" } : { type: "active", activeFlags: [] } };
+          }
+          return base;
+        })
+        .filter(Boolean);
+      const betaThreads = [state.threads["th-beta-1"]].filter(Boolean);
       const allThreads = [...alphaThreads, ...betaThreads];
       return {
         status: 200,
@@ -321,7 +324,7 @@ export async function startMockHarnessServer({ assetRoot, extraRouteHandler = nu
           ],
           recent: allThreads,
           threads: allThreads,
-          pinnedThreads: [state.threads["th-conv-rich"]],
+          pinnedThreads: [state.threads["th-conv-rich"]].filter(Boolean),
           hasMore: false,
           nextCursor: null,
         },
@@ -342,8 +345,12 @@ export async function startMockHarnessServer({ assetRoot, extraRouteHandler = nu
       };
     }
     if (pathname === "/api/read/thread") {
-      const tid = String(body.threadId || "th-conv-rich");
-      const raw = state.threads[tid] || state.threads["th-conv-rich"];
+      const requestedId = typeof body.threadId === "string" ? body.threadId.trim() : "";
+      const tid = requestedId || "th-conv-rich";
+      const raw = requestedId ? state.threads[tid] : state.threads[tid] || Object.values(state.threads)[0];
+      if (!raw) {
+        return { status: 404, data: { ok: false, message: "会话不存在或已删除" } };
+      }
       const threadStatus = tid === "th-stream-code" ? (state.streamPhase === "end" ? { type: "idle" } : { type: "active", activeFlags: [] }) : raw.status;
       const requests = resolveRequestsForThread(tid);
       const queuedMessages = tid === "th-queued" ? PARITY_QUEUED_MESSAGES : [];
@@ -843,6 +850,19 @@ export async function startMockHarnessServer({ assetRoot, extraRouteHandler = nu
 
       if (pathname.startsWith("/api/action/")) {
         const receiptId = String(req.headers["idempotency-key"] || "parity-act-1");
+        if (pathname === "/api/action/deleteThread") {
+          const tid = String(body.threadId || "").trim();
+          if (tid) {
+            delete state.threads[tid];
+            delete state.historyByThread[tid];
+          }
+          sendJson(200, {
+            requestId: receiptId,
+            state: "completed",
+            result: { ok: true, deleted: true, threadId: tid },
+          });
+          return;
+        }
         sendJson(200, { requestId: receiptId, state: "completed", result: { ok: true } });
         return;
       }

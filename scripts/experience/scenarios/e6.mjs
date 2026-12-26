@@ -76,7 +76,7 @@ export async function runE6({ assetRoot, fixturesDir, limits }) {
         readerWidth,
         visibleTabs,
         hasSecondThought,
-        errors: window.__ux.errors.length,
+        errors: [...window.__ux.errors],
       };
     })()`);
 
@@ -95,7 +95,8 @@ export async function runE6({ assetRoot, fixturesDir, limits }) {
         id: "E6",
         target: "antigravity",
         device: "电脑",
-        passed: blankPx <= lim && measured.errors === 0,
+        passed: blankPx <= lim,
+        errors: measured.errors,
         unmeasuredReasons: reasons,
         preconditions: {
           readerWidth: measured.readerWidth,

@@ -1,10 +1,11 @@
-// E11 补充场景：打 20 个字重算组件数；首次打开会话内容出现前重算组件总数与根组件重算次数。
+// E11 补充场景：打 20 个字重算组件数（单次提交中位 + 每次按键合计中位）；首次打开会话 1200ms 内重算组件总数与根组件重算次数。
 
 import { makeCheckResult, pct, sleep } from "../probe.mjs";
 import { buildHistory, clickElement, openWorkspaceApp, readActiveThreadId } from "../replay.mjs";
 
 const THREAD_A = "th-conv-rich";
 const THREAD_B = "th-tools";
+const COLD_OPEN_WINDOW_MS = 1200;
 
 export async function runE11Typing({ assetRoot, limits }) {
   const app = await openWorkspaceApp({
@@ -21,13 +22,16 @@ export async function runE11Typing({ assetRoot, limits }) {
     await sleep(200);
     await cdp.eval("window.__ux.start({ light: false }); 1");
     const sample = "abcdefghij1234567890";
+    const keyTimes = [];
     for (let k = 0; k < sample.length; k += 1) {
+      keyTimes.push(await cdp.eval("performance.now()"));
       const c = sample[k];
       await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: c, text: c, unmodifiedText: c });
       await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: c });
       await sleep(60);
     }
     await sleep(150);
+    const endT = await cdp.eval("performance.now()");
     const editorText = await cdp.eval(`(() => {
       const ed = document.querySelector("form.composer .prompt-editor, .ProseMirror, .prompt-editor, [contenteditable='true']");
       if (!ed || !window.__ux.visible(ed)) return "";
@@ -37,11 +41,25 @@ export async function runE11Typing({ assetRoot, limits }) {
     const workList = data.commits.map(c => c[1]).filter(n => n > 0);
     const total = workList.reduce((a, b) => a + b, 0);
     const perKeyMedian = Math.round(pct(workList, 0.5) ?? 0);
+    // T7 ① 用户要求：按每次按键区间合计引发的重算组件数，取 20 次按键的中位数，避免多次小提交拉低单次提交中位
+    const perKeyTotals = keyTimes.map((startT, idx) => {
+      const nextT = idx + 1 < keyTimes.length ? keyTimes[idx + 1] : endT;
+      return data.commits.filter(c => c[0] >= startT && c[0] < nextT).reduce((sum, c) => sum + (c[1] || 0), 0);
+    });
+    const perKeyTotalMedian = Math.round(pct(perKeyTotals, 0.5) ?? 0);
+
     const lim = limits["E11.typing.perKey"];
+    const limTotal = limits["E11.typing.perKeyTotal"];
 
     const reasons = [];
+    if (!data.commitHookWorked) {
+      reasons.push("React 提交计数钩子未工作（页面加载以来未数出任何组件提交）");
+    }
     if (editorText.length !== sample.length) {
       reasons.push(`编辑框里实测 ${editorText.length} 个字（要求 ${sample.length} 个字）`);
+    }
+    if (typeof limTotal !== "number" || !Number.isFinite(limTotal)) {
+      reasons.push("缺少有效的上限配置 E11.typing.perKeyTotal");
     }
 
     return [
@@ -49,12 +67,13 @@ export async function runE11Typing({ assetRoot, limits }) {
         id: "E11",
         target: "typing-20",
         device: "电脑",
-        passed: perKeyMedian <= lim && data.errors.length === 0,
+        passed: perKeyMedian <= lim && typeof limTotal === "number" && perKeyTotalMedian <= limTotal,
+        errors: data.errors,
         unmeasuredReasons: reasons,
-        preconditions: { editorCharCount: editorText.length },
-        value: { perKeyMedian, total, commits: workList.length },
-        limit: lim,
-        summary: `打 20 字每次按键中位重算 ${perKeyMedian} 个组件（共 ${total} / ${workList.length} 次提交），上限 ${lim}`,
+        preconditions: { commitHookWorked: data.commitHookWorked, editorCharCount: editorText.length },
+        value: { perKeyMedian, perKeyTotalMedian, total, commits: workList.length },
+        limit: { perKey: lim, perKeyTotal: limTotal },
+        summary: `打 20 字单次提交中位 ${perKeyMedian}（上限 ${lim}）、每次按键合计中位 ${perKeyTotalMedian}（上限 ${limTotal ?? "未定"}；共 ${total} / ${workList.length} 次提交）`,
         rerunCmd: "npm run experience:check -- --only E11",
       }),
     ];
@@ -87,7 +106,7 @@ export async function runE11ColdOpen({ assetRoot, limits }) {
     const t0 = await cdp.eval("performance.now()");
     await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x: targetBox.x, y: targetBox.y, button: "left", clickCount: 1 });
     await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: targetBox.x, y: targetBox.y, button: "left", clickCount: 1 });
-    await sleep(1200);
+    await sleep(COLD_OPEN_WINDOW_MS);
     const activeThread = await readActiveThreadId(cdp);
     const visibleContent = await cdp.eval(`(() => {
       const s = window.__ux?.scroller?.();
@@ -96,15 +115,21 @@ export async function runE11ColdOpen({ assetRoot, limits }) {
       return { visibleRows: rows.length, visibleChars: window.__ux.visibleTextNoWs(s) };
     })()`);
     const data = await cdp.eval("window.__ux.stop()");
-    const firstFrame = data.frames.find(f => (f.now ?? f.t) >= t0 && f.thread === THREAD_B && f.n > 0);
-    // 统计整个首次打开落定窗口（1000ms）内全部提交，避免在异步测量/历史回包中段截断导致剧烈方差
-    const commits = data.commits.filter(c => c[0] >= t0 && c[0] <= t0 + 1000);
+    // T7 ① 用户要求：首次打开的统计时间和“内容出现了”使用同一个 1200ms 窗口
+    const firstFrame = data.frames.find(f => (f.now ?? f.t) >= t0 && (f.now ?? f.t) <= t0 + COLD_OPEN_WINDOW_MS && f.thread === THREAD_B && f.n > 0);
+    const commits = data.commits.filter(c => c[0] >= t0 && c[0] <= t0 + COLD_OPEN_WINDOW_MS);
     const total = commits.reduce((sum, c) => sum + (c[1] || 0), 0);
     const rootCommits = commits.filter(c => Boolean(c[4])).length;
     const limTotal = limits["E11.coldOpen.total"];
     const limRoot = limits["E11.coldOpen.rootCommits"];
 
     const reasons = [];
+    if (!data.commitHookWorked) {
+      reasons.push("React 提交计数钩子未工作（页面加载以来未数出任何组件提交）");
+    }
+    if (!(total > 0)) {
+      reasons.push(`首次打开统计到重算组件总数为 ${total}（要求 > 0）`);
+    }
     if (!firstFrame || activeThread !== THREAD_B || visibleContent.visibleRows <= 0 || visibleContent.visibleChars < 50) {
       reasons.push(
         `首次打开 ${THREAD_B} 后内容未出现（当前会话=${activeThread ?? "空"}，首帧=${Boolean(firstFrame)}，可见行=${visibleContent.visibleRows}，可见字=${visibleContent.visibleChars}）`,
@@ -116,9 +141,12 @@ export async function runE11ColdOpen({ assetRoot, limits }) {
         id: "E11",
         target: "cold-open",
         device: "电脑",
-        passed: total <= limTotal && rootCommits <= limRoot && data.errors.length === 0,
+        passed: total <= limTotal && rootCommits <= limRoot,
+        errors: data.errors,
         unmeasuredReasons: reasons,
         preconditions: {
+          commitHookWorked: data.commitHookWorked,
+          totalPositive: total > 0,
           activeThread,
           hasFirstFrame: Boolean(firstFrame),
           visibleRows: visibleContent.visibleRows,

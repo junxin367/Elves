@@ -507,9 +507,10 @@ export async function clickElement(cdp, selectors, text = "", exact = false, but
   })()`);
   if (!box) throw new Error(`找不到可点击元素 ${selectors.join(" | ")} ${text}`);
   await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: box.x, y: box.y });
+  const clickedAt = await cdp.eval("performance.now()");
   await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x: box.x, y: box.y, button, clickCount: 1 });
   await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: box.x, y: box.y, button, clickCount: 1 });
-  return box;
+  return { ...box, clickedAt };
 }
 
 export async function openFileTabFromMenu(cdp) {
@@ -685,7 +686,7 @@ export async function runRecordedTurnMetrics({
     });
     const expectedVisibleAnswerChars = plainMode ? prepared.answer.length : expectedVisibleMarkdownChars(prepared.answer);
     return {
-      metrics: { ...metrics, finalVisibleAnswerChars, expectedVisibleAnswerChars },
+      metrics: { ...metrics, finalVisibleAnswerChars, expectedVisibleAnswerChars, commitHookWorked: Boolean(data.commitHookWorked) },
       errors: data.errors,
       backend: prepared.backend,
     };
@@ -791,64 +792,78 @@ export async function openWorkspaceApp({
   let browser = null;
   let session = null;
   let cdp = externalCdp;
+  let scriptRes = null;
 
-  if (!cdp) {
-    const exe = await findHeadlessBrowserExecutable();
-    if (!exe) {
-      if (ownsMock) await mock.close();
-      const err = new Error("未检测到可用无头浏览器");
-      err.isEnvError = true;
-      throw err;
+  const closeResources = async () => {
+    if (externalCdp && scriptRes?.identifier) {
+      try {
+        await externalCdp.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: scriptRes.identifier });
+      } catch {}
     }
-    browser = await launchHeadlessBrowserProcess({
-      executablePath: exe,
-      prefix: "elves-ux-",
-      windowSize: `${width},${height}`,
-    });
-    session = await openIsolatedCdpPage(browser, { width, height, deviceScaleFactor: 1, mobile });
-    cdp = session.cdp;
-  }
+    if (session) {
+      try {
+        await session.close();
+      } catch {}
+      session = null;
+    }
+    if (browser) {
+      try {
+        await browser.close();
+      } catch {}
+      browser = null;
+    }
+    if (ownsMock) {
+      try {
+        await mock.close();
+      } catch {}
+    }
+  };
 
-  if (mobile && !externalCdp) {
-    await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1 });
-  }
-  const scriptRes = await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
-    source: `${desktop && !externalCdp ? DESKTOP_BRIDGE : ""}${PROBE_SOURCE}`,
-  });
-  await cdp.send("Performance.enable");
-  await cdp.navigateAndWaitLoad(`${mock.baseUrl}/parity-seed.html`);
-  await cdp.eval(buildStorageSeedScript({ theme: seedTheme }));
-  await cdp.navigateAndWaitLoad(`${mock.baseUrl}/#thread=${startThread}`);
-  await waitForPageCondition(
-    cdp,
-    `(() => { const s = window.__ux?.scroller?.(); return !!s && s.querySelectorAll('[data-index], .message[data-item-id]').length > 2; })()`,
-    { timeoutMs: 20000 },
-  );
-  await sleep(500);
-  if (cpu > 1 && !externalCdp) {
-    await cdp.send("Emulation.setCPUThrottlingRate", { rate: cpu });
+  // T9 ① 用户要求：打开浏览器后任意加载步骤失败时，必须先关浏览器（清理临时目录）和模拟后端，再抛出异常。
+  try {
+    if (!cdp) {
+      const exe = await findHeadlessBrowserExecutable();
+      if (!exe) {
+        const err = new Error("未检测到可用无头浏览器");
+        err.isEnvError = true;
+        throw err;
+      }
+      browser = await launchHeadlessBrowserProcess({
+        executablePath: exe,
+        prefix: "elves-ux-",
+        windowSize: `${width},${height}`,
+      });
+      session = await openIsolatedCdpPage(browser, { width, height, deviceScaleFactor: 1, mobile });
+      cdp = session.cdp;
+    }
+
+    if (mobile && !externalCdp) {
+      await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1 });
+    }
+    scriptRes = await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+      source: `${desktop && !externalCdp ? DESKTOP_BRIDGE : ""}${PROBE_SOURCE}`,
+    });
+    await cdp.send("Performance.enable");
+    await cdp.navigateAndWaitLoad(`${mock.baseUrl}/parity-seed.html`);
+    await cdp.eval(buildStorageSeedScript({ theme: seedTheme }));
+    await cdp.navigateAndWaitLoad(`${mock.baseUrl}/#thread=${startThread}`);
+    await waitForPageCondition(
+      cdp,
+      `(() => { const s = window.__ux?.scroller?.(); return !!s && s.querySelectorAll('[data-index], .message[data-item-id]').length > 2; })()`,
+      { timeoutMs: 20000 },
+    );
+    await sleep(500);
+    if (cpu > 1 && !externalCdp) {
+      await cdp.send("Emulation.setCPUThrottlingRate", { rate: cpu });
+    }
+  } catch (err) {
+    await closeResources();
+    throw err;
   }
 
   return {
     mock,
     cdp,
-    async close() {
-      if (externalCdp && scriptRes?.identifier) {
-        try {
-          await externalCdp.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: scriptRes.identifier });
-        } catch {}
-      }
-      if (session) {
-        try {
-          await session.close();
-        } catch {}
-      }
-      if (browser) {
-        await browser.close();
-      }
-      if (ownsMock) {
-        await mock.close();
-      }
-    },
+    close: closeResources,
   };
 }

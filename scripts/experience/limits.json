@@ -33,6 +33,7 @@
     "E11.answer.claude-plain": 24760,
     "E11.answer.codex-plain": 298550,
     "E11.typing.perKey": 420,
+    "E11.typing.perKeyTotal": 435,
     "E11.coldOpen.total": 5336,
     "E11.coldOpen.rootCommits": 12,
     "E12.nodeRatio": 15,
@@ -42,7 +43,16 @@
     "E15.scrollTimeWindows": 7,
     "E15.transcriptScrollWrites": 7,
     "E15.wholeSessionSubscribes": 5,
-    "E20.mismatch": 0
+    "E20.mismatch": 0,
+    "E23.streamBlankFrames": 0,
+    "E23.streamMaxDropPct": 10,
+    "E23.switchReturnBlankFrames": 0,
+    "E23.switchFlashback": 0,
+    "E23.switchMovePx": 1,
+    "E23.switchColdBlankMs": 535,
+    "E23.newDeleteFlashback": 0,
+    "E23.newDeletePostBlankFrames": 0,
+    "E23.newDeleteMovePx": 1
   },
   "allowedFailures": {
     "E1/agy-plain/电脑": "阶段 1",

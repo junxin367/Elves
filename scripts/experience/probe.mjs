@@ -45,12 +45,17 @@ export function expectedVisibleMarkdownChars(md) {
   return kept.join("").replace(/\s+/g, "").length;
 }
 
-/** 构造统一检查结果；只要有未成立的前置条件，结论即为“没测到”，不受“允许暂时不通过”名单影响。 */
+/**
+ * 构造统一检查结果：
+ * - T4：存在页面报错时一律判“不通过”，不受“允许暂时不通过”名单影响，汇总开头写明“页面报错 N 个：<第一条>”；
+ * - R1：无页面报错但有未成立的前置条件时，结论为“没测到”，不受“允许暂时不通过”名单影响。
+ */
 export function makeCheckResult({
   id,
   target,
   device,
   passed = false,
+  errors = [],
   unmeasuredReasons = [],
   preconditions = null,
   value = null,
@@ -61,6 +66,37 @@ export function makeCheckResult({
   details = [],
 }) {
   const reasons = unmeasuredReasons.filter(Boolean);
+  const pageErrors = Array.isArray(errors)
+    ? errors
+        .map(e =>
+          String(e || "")
+            .replace(/\s+/g, " ")
+            .trim(),
+        )
+        .filter(Boolean)
+    : [];
+  if (pageErrors.length > 0) {
+    const firstErr = pageErrors[0].slice(0, 160);
+    const prefix = `页面报错 ${pageErrors.length} 个：${firstErr}`;
+    const tail = reasons.length > 0 ? `未满足前置条件：${reasons.join("；")}` : summary;
+    return {
+      id,
+      target,
+      device,
+      status: "failed",
+      passed: false,
+      hasPageErrors: true,
+      pageErrors,
+      retryable: false,
+      unmeasuredReasons: reasons,
+      preconditions,
+      value,
+      limit,
+      summary: tail ? `${prefix}；${tail}` : prefix,
+      details,
+      rerunCmd,
+    };
+  }
   if (reasons.length > 0) {
     return {
       id,
@@ -68,6 +104,8 @@ export function makeCheckResult({
       device,
       status: "unmeasured",
       passed: false,
+      hasPageErrors: false,
+      pageErrors: [],
       retryable: false,
       unmeasuredReasons: reasons,
       preconditions,
@@ -84,6 +122,8 @@ export function makeCheckResult({
     device,
     status: passed ? "passed" : "failed",
     passed: Boolean(passed),
+    hasPageErrors: false,
+    pageErrors: [],
     retryable: Boolean(retryable),
     unmeasuredReasons: [],
     preconditions,
@@ -125,10 +165,13 @@ export const PROBE_SOURCE = `(() => {
   if (window.__ux) return;
   const P = (window.__ux = {
     on: false,
+    runToken: 0,
     light: false,
     names: false,
     answerIds: [],
     trackCodeColor: false,
+    trackView: false,
+    commitHookWorked: false,
     watch: null,
     frames: [],
     long: [],
@@ -187,13 +230,20 @@ export const PROBE_SOURCE = `(() => {
       return rid;
     },
     onCommitFiberRoot(_id, root) {
-      if (!P.on) return;
+      // T3 用户要求：从页面加载起，只要有一次提交数出 ≥ 1 个组件就置真，避免 React 提交钩子失灵被误判通过。
+      if (!P.on) {
+        if (!P.commitHookWorked && root && root.current) {
+          if (countWork(root.current).n >= 1) P.commitHookWorked = true;
+        }
+        return;
+      }
       const t = performance.now();
       if (P.light) {
         P.commits.push([t, 0, null, null, false]);
         return;
       }
       const w = countWork(root.current);
+      if (w.n >= 1) P.commitHookWorked = true;
       P.commits.push([
         t,
         w.n,
@@ -212,6 +262,11 @@ export const PROBE_SOURCE = `(() => {
     const msg = String(e.message || "");
     if (!msg.includes("ResizeObserver loop")) P.errors.push(msg);
   });
+  addEventListener("unhandledrejection", e => {
+    const r = e.reason;
+    const msg = String((r && (r.message || r)) || "Unhandled promise rejection");
+    if (!msg.includes("ResizeObserver loop")) P.errors.push(msg);
+  });
   try {
     new PerformanceObserver(l => {
       if (P.on) for (const e of l.getEntries()) P.long.push([e.startTime, e.duration]);
@@ -223,20 +278,26 @@ export const PROBE_SOURCE = `(() => {
     }).observe({ type: "layout-shift" });
   } catch {}
 
-  const visible = el => {
-    if (!el || !el.isConnected) return false;
-    const r = el.getBoundingClientRect();
-    if (r.width <= 0 || r.height <= 0) return false;
-    const st = getComputedStyle(el);
-    return st.display !== "none" && st.visibility !== "hidden" && Number(st.opacity) > 0.05;
-  };
-  const ancestorShown = (el, stopAt) => {
-    for (let cur = el; cur && cur !== stopAt; cur = cur.parentElement) {
-      if (cur.nodeType !== 1) continue;
+  // P5 修复：CSS opacity 不继承且不改变子元素宽高，必须沿整条祖先链检查 display/visibility/opacity；
+  // 支持传入已验证可见的祖先边界 stopAt，避免同一帧内对子块重复向上回溯整条公共祖先链。
+  const ancestorsShown = (el, stopAt = null) => {
+    for (let cur = el; cur && cur !== stopAt && cur.nodeType === 1; cur = cur.parentElement) {
       const st = getComputedStyle(cur);
       if (st.display === "none" || st.visibility === "hidden" || Number(st.opacity) <= 0.05) return false;
     }
     return true;
+  };
+  const visible = (el, stopAt = null) => {
+    if (!el || !el.isConnected) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    return ancestorsShown(el, stopAt);
+  };
+  const isElShown = el => {
+    const st = getComputedStyle(el);
+    if (st.display === "none" || st.visibility === "hidden" || Number(st.opacity) <= 0.05) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
   };
   P.visible = visible;
   P.readerWidth = () => {
@@ -248,23 +309,39 @@ export const PROBE_SOURCE = `(() => {
     const visibleRightSpan = Math.max(0, innerWidth - r.left);
     return Math.round(Math.max(0, Math.min(r.width, visibleRightSpan)));
   };
-  P.visibleTextNoWs = root => {
-    if (!root || !visible(root)) return 0;
+  // 向下剪枝遍历，每个元素仅校验一次样式与包围盒，避免逐文本节点向上回溯祖先链拖慢逐帧采样
+  P.visibleTextNoWs = (root, stopAt = null) => {
+    if (!root || !visible(root, stopAt)) return 0;
     let total = 0;
-    const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-    while (w.nextNode()) {
-      const n = w.currentNode;
-      const text = (n.data || "").replace(/\\s+/g, "");
-      if (!text) continue;
-      const parent = n.parentElement;
-      if (!parent) continue;
-      if (parent.closest("button, .code-block-header, .code-block-toolbar")) continue;
-      if (!ancestorShown(parent, root.parentElement)) continue;
-      const pr = parent.getBoundingClientRect();
-      if (pr.width <= 0 || pr.height <= 0) continue;
-      total += text.length;
-    }
+    const walk = node => {
+      for (let child = node.firstChild; child; child = child.nextSibling) {
+        if (child.nodeType === 3) {
+          const text = (child.data || "").replace(/\\s+/g, "");
+          if (text) total += text.length;
+        } else if (child.nodeType === 1) {
+          if (child.tagName === "BUTTON" || child.classList.contains("code-block-header") || child.classList.contains("code-block-toolbar")) continue;
+          if (!isElShown(child)) continue;
+          walk(child);
+        }
+      }
+    };
+    walk(root);
     return total;
+  };
+  P.hasVisibleText = (root, stopAt = null) => {
+    if (!root || !visible(root, stopAt)) return false;
+    const walk = node => {
+      for (let child = node.firstChild; child; child = child.nextSibling) {
+        if (child.nodeType === 3) {
+          if (child.data && /\\S/.test(child.data)) return true;
+        } else if (child.nodeType === 1) {
+          if (!isElShown(child)) continue;
+          if (walk(child)) return true;
+        }
+      }
+      return false;
+    };
+    return walk(root);
   };
   P.finalVisibleAnswerChars = answerIds => {
     const s = P.scroller();
@@ -345,51 +422,122 @@ export const PROBE_SOURCE = `(() => {
   const sampleTurn = s => {
     const box = s.getBoundingClientRect();
     const list = s.querySelector('[data-role="virtual-transcript-list"]');
+    // s 在 P.scroller() 中已经完成全祖先链校验，此处只需查 list 到 s 之间的中间祖先
+    const listShown = !list || visible(list, s);
+    const rowBoundary = list || s;
     const rowNodes = list ? list.querySelectorAll(":scope > [data-index]") : s.querySelectorAll(".message[data-item-id]");
     const blocks = [];
     const rows = [];
     let answer = 0;
+    let visibleAnswer = 0;
     let colored = 0;
     let codeLines = null;
-    for (const row of rowNodes) {
-      const id = row.getAttribute("data-row-id") || row.dataset.itemId || "";
-      const r = row.getBoundingClientRect();
-      const rowShown = visible(row);
-      if (rowShown && r.bottom > box.top && r.top < box.bottom) {
-        rows.push([id, +(r.top - box.top).toFixed(1), +r.height.toFixed(1)]);
-      }
-      if (id === "u" || row.querySelector(".user-bubble")) continue;
-      if (!rowShown || r.bottom < box.top || r.top > box.bottom) continue;
-      const isAnswer = P.answerIds.includes(id);
-      if (isAnswer) {
-        const md = row.querySelector(".markdown");
-        const contentShown = md ? visible(md) : true;
-        if (contentShown) {
-          answer += (md || row).textContent.length;
-          colored += row.querySelectorAll('span[class*="elves-hl-"]').length;
-          if (P.trackCodeColor && !codeLines) codeLines = sampleCodeLines(row);
+    if (listShown) {
+      for (const row of rowNodes) {
+        const id = row.getAttribute("data-row-id") || row.dataset.itemId || "";
+        const r = row.getBoundingClientRect();
+        const rowShown = visible(row, rowBoundary);
+        if (rowShown && r.bottom > box.top && r.top < box.bottom) {
+          rows.push([id, +(r.top - box.top).toFixed(1), +r.height.toFixed(1)]);
+        }
+        if (id === "u" || row.querySelector(".user-bubble")) continue;
+        if (!rowShown || r.bottom < box.top || r.top > box.bottom) continue;
+        const isAnswer = P.answerIds.includes(id);
+        if (isAnswer) {
+          const md = row.querySelector(".markdown");
+          const contentShown = md ? visible(md, row) : true;
+          if (contentShown) {
+            answer += (md || row).textContent.length;
+            visibleAnswer += P.visibleTextNoWs(md || row, row);
+            colored += row.querySelectorAll('span[class*="elves-hl-"]').length;
+            if (P.trackCodeColor && !codeLines) codeLines = sampleCodeLines(row);
+          }
+        }
+        for (const b of row.querySelectorAll(list ? ".md-block, .code-block, .markdown > .table-scroll, .command-group" : "p, li, h1, h2, h3, table, pre")) {
+          if (!visible(b, row)) continue;
+          const q = b.getBoundingClientRect();
+          if (q.bottom < box.top || q.top > box.bottom) continue;
+          blocks.push([idOf(b), isAnswer ? 1 : 0, +(q.top - box.top).toFixed(1), +q.height.toFixed(1), b.textContent.length, b.textContent.slice(0, 24)]);
         }
       }
-      for (const b of row.querySelectorAll(list ? ".md-block, .code-block, .markdown > .table-scroll, .command-group" : "p, li, h1, h2, h3, table, pre")) {
-        if (!visible(b)) continue;
-        const q = b.getBoundingClientRect();
-        if (q.bottom < box.top || q.top > box.bottom) continue;
-        blocks.push([idOf(b), isAnswer ? 1 : 0, +(q.top - box.top).toFixed(1), +q.height.toFixed(1), b.textContent.length, b.textContent.slice(0, 24)]);
-      }
     }
-    const lastRow = [...rowNodes].filter(visible).at(-1);
+    const lastRow = listShown ? [...rowNodes].filter(el => visible(el, rowBoundary)).at(-1) : null;
     const blankPx = lastRow ? +(box.bottom - lastRow.getBoundingClientRect().bottom).toFixed(1) : 0;
     const shrinkBuf = parseFloat(getComputedStyle(s).getPropertyValue("--messages-shrink-buffer")) || 0;
     return {
       blocks,
       rows,
       answer,
+      visibleAnswer,
       colored,
       codeLines,
-      thinking: P.hasThinkingRow(s),
+      thinking: listShown && P.hasThinkingRow(s),
       off: +(s.scrollHeight - s.clientHeight - s.scrollTop).toFixed(2),
       blankPx,
       shrinkBuf: +shrinkBuf.toFixed(1),
+    };
+  };
+
+  const sampleView = () => {
+    let pane = null;
+    for (const candidate of document.querySelectorAll('.conversation-pane[data-pane-kind="main"]')) {
+      if (visible(candidate)) {
+        pane = candidate;
+        break;
+      }
+    }
+    if (!pane) {
+      return { paneVisible: false, thread: null, viewKind: "blank", hasContent: false, visibleRows: 0, visibleChars: 0, rows: [], anchorTop: null };
+    }
+    const paneRect = pane.getBoundingClientRect();
+    const thread = (pane.getAttribute("data-thread-id") || "").trim();
+    const s = pane.querySelector('[role="log"]');
+    const sShown = Boolean(s && visible(s, pane));
+    const list = sShown ? s.querySelector('[data-role="virtual-transcript-list"]') : null;
+    const listShown = !list || visible(list, s);
+    const rowBoundary = list || s;
+    const rowNodes = sShown && listShown ? (list ? list.querySelectorAll(":scope > [data-index]") : s.querySelectorAll(".message[data-item-id]")) : [];
+    const sBox = sShown ? s.getBoundingClientRect() : paneRect;
+    const rows = [];
+    for (const row of rowNodes) {
+      if (!visible(row, rowBoundary)) continue;
+      const r = row.getBoundingClientRect();
+      if (r.bottom <= sBox.top || r.top >= sBox.bottom) continue;
+      const id = row.getAttribute("data-row-id") || row.dataset.itemId || "";
+      if (P.hasVisibleText(row, rowBoundary)) {
+        rows.push([id, +(r.top - sBox.top).toFixed(1), +r.height.toFixed(1)]);
+      }
+    }
+    if (thread) {
+      const hasContent = sShown && rows.length > 0;
+      return {
+        paneVisible: true,
+        thread,
+        viewKind: hasContent ? "conversation" : "blank",
+        hasContent,
+        visibleRows: rows.length,
+        rows,
+        anchorTop: rows[0]?.[1] ?? null,
+      };
+    }
+    // 新建会话 / 欢迎页视图：data-thread-id 为空，检测可见欢迎/表单内容并记录稳定锚点纵坐标
+    const anchorEl =
+      pane.querySelector("#new-chat-backend") ||
+      pane.querySelector("#project-select") ||
+      pane.querySelector(".welcome-stage, [data-role='welcome-stage']") ||
+      pane.querySelector("form.composer .ProseMirror, form.composer .prompt-editor") ||
+      pane.querySelector("form.composer");
+    const anchorShown = Boolean(anchorEl && visible(anchorEl));
+    const hasContent = anchorShown && rows.length === 0;
+    const anchorTop = anchorShown ? +(anchorEl.getBoundingClientRect().top - paneRect.top).toFixed(1) : null;
+    return {
+      paneVisible: true,
+      thread: "",
+      viewKind: hasContent ? "new-chat" : rows.length > 0 ? "stale-conversation" : "blank",
+      hasContent,
+      visibleRows: rows.length,
+      rows,
+      anchorTop,
     };
   };
 
@@ -412,6 +560,7 @@ export const PROBE_SOURCE = `(() => {
         f.turn = sampleTurn(s);
       }
     }
+    if (P.trackView) f.view = sampleView();
     if (P.watch) f.watch = P.watch();
     P.frames.push(f);
   };
@@ -421,34 +570,48 @@ export const PROBE_SOURCE = `(() => {
       ? fn => window.scheduler.postTask(fn, { priority: "user-blocking" })
       : fn => setTimeout(fn, 0);
 
-  const loop = t => {
-    if (!P.on) return;
+  const runLoop = token => {
+    const loop = t => {
+      if (!P.on || token !== P.runToken) return;
+      requestAnimationFrame(loop);
+      if (P.light) {
+        P.frames.push({ t });
+      } else {
+        post(() => {
+          if (P.on && token === P.runToken) sample(t);
+        });
+      }
+    };
     requestAnimationFrame(loop);
-    if (P.light) {
-      P.frames.push({ t });
-    } else {
-      post(() => {
-        if (P.on) sample(t);
-      });
-    }
   };
 
-  P.start = ({ light = false, names = false, answerIds = [], trackCodeColor = false } = {}) => {
+  P.start = ({ light = false, names = false, answerIds = [], trackCodeColor = false, trackView = false } = {}) => {
+    P.runToken += 1;
+    const token = P.runToken;
     P.light = Boolean(light);
     P.names = Boolean(names);
     P.answerIds = Array.isArray(answerIds) ? [...answerIds] : [];
     P.trackCodeColor = Boolean(trackCodeColor);
+    P.trackView = Boolean(trackView);
     P.frames = [];
     P.long = [];
     P.shifts = [];
     P.commits = [];
     P.on = true;
-    requestAnimationFrame(loop);
+    runLoop(token);
   };
 
   P.stop = () => {
     P.on = false;
-    return { frames: P.frames, long: P.long, shifts: P.shifts, commits: P.commits, errors: P.errors };
+    P.runToken += 1;
+    return {
+      frames: P.frames,
+      long: P.long,
+      shifts: P.shifts,
+      commits: P.commits,
+      errors: P.errors,
+      commitHookWorked: P.commitHookWorked,
+    };
   };
 })();`;
 
@@ -495,6 +658,7 @@ export function analyzeTurnReplay({
 
   let prevTurn = null;
   let prevAnswerLen = 0;
+  const medianOf = arr => (arr.length ? [...arr].sort((a, b) => a - b)[Math.floor(arr.length / 2)] : 0);
   for (const f of frames) {
     const w = f.turn;
     if (!w) continue;
@@ -505,32 +669,45 @@ export function analyzeTurnReplay({
     if (prevTurn) {
       const byId = new Map(prevTurn.blocks.map(b => [b[0], b]));
       const byText = new Map(prevTurn.blocks.map(b => [`${b[4]}|${b[5]}`, b]));
-      const dys = [];
+      // T7 ② 用户要求：E2a 只看正文以外的块（b[1]===0），E2b 只看正文的块（b[1]===1），避免彼此稀释中位数
+      const nonAnswerDys = [];
+      const answerDys = [];
       let swapped = 0;
       let matchedAnswerBlocks = 0;
       for (const b of w.blocks) {
         const old = byId.get(b[0]);
         if (old && old[4] === b[4] && Math.abs(old[3] - b[3]) < 0.6) {
-          dys.push(b[2] - old[2]);
-          if (b[1] === 1) matchedAnswerBlocks += 1;
+          const diff = b[2] - old[2];
+          if (b[1] === 1) {
+            answerDys.push(diff);
+            matchedAnswerBlocks += 1;
+          } else {
+            nonAnswerDys.push(diff);
+          }
         } else if (!old) {
           const same = byText.get(`${b[4]}|${b[5]}`);
           if (same) {
+            const diff = b[2] - same[2];
             swapped += 1;
-            dys.push(b[2] - same[2]);
-            if (b[1] === 1) matchedAnswerBlocks += 1;
+            if (b[1] === 1) {
+              answerDys.push(diff);
+              matchedAnswerBlocks += 1;
+            } else {
+              nonAnswerDys.push(diff);
+            }
           }
         }
       }
       if (!capturedSwitchTransition && prevAnswerLen === 0 && w.answer > 0) {
         capturedSwitchTransition = true;
-        switchTransitionMatchedBlocks = dys.length;
+        switchTransitionMatchedBlocks = nonAnswerDys.length;
       }
-      const dy = dys.length ? dys.sort((a, b) => a - b)[Math.floor(dys.length / 2)] : 0;
       if (phase === "出字") {
+        const dy = medianOf(nonAnswerDys);
         if (dy > typingMaxDownPx) typingMaxDownPx = dy;
         if (-dy > typingMaxUpPx) typingMaxUpPx = -dy;
       } else if (phase === "结束") {
+        const dy = medianOf(answerDys);
         if (dy > endMaxDownPx) endMaxDownPx = dy;
         if (-dy > endMaxUpPx) endMaxUpPx = -dy;
         endRebuiltBlocks += swapped;
@@ -616,7 +793,8 @@ export function analyzeTurnReplay({
     }
   }
 
-  // E3：代码行首次出现与首次上色延迟（按时间折算帧数）及已上色又变无色次数
+  // E3：代码行首次出现与首次上色延迟（按时间折算帧数）及已上色又掉色次数
+  // T7 ③ 用户要求：一行的已上色字数比上一帧少一半以上（含掉到 0），算 1 次掉色
   const lineFirstAt = new Map();
   const lineColoredAt = new Map();
   let codeRevertedCount = 0;
@@ -627,9 +805,11 @@ export function analyzeTurnReplay({
     lines.forEach(([len, col], idx) => {
       if (len < 12) return;
       if (!lineFirstAt.has(idx)) lineFirstAt.set(idx, f.t);
-      if (col > 0) {
-        if (!lineColoredAt.has(idx)) lineColoredAt.set(idx, f.t);
-      } else if (prevLines?.[idx]?.[1] > 0) {
+      if (col > 0 && !lineColoredAt.has(idx)) {
+        lineColoredAt.set(idx, f.t);
+      }
+      const prevCol = prevLines?.[idx]?.[1] ?? 0;
+      if (prevCol > 0 && (col === 0 || col <= prevCol * 0.5)) {
         codeRevertedCount += 1;
       }
     });
@@ -655,6 +835,42 @@ export function analyzeTurnReplay({
   const endSettledBlankPx = finalTurn ? Math.max(0, finalTurn.blankPx) : 0;
   const endSettledOffPx = finalTurn ? Math.max(0, finalTurn.off) : 0;
   const endSettledBufPx = finalTurn ? Math.max(0, finalTurn.shrinkBuf) : 0;
+
+  // E23（不闪，录制 12 项）：从开始出字（正文首次可见）到结束 1 秒后，正文整段消失 0 帧，相邻帧可见字数下降不超过 10%
+  const e23WindowEndT = endMarkT > 0 ? endMarkT + 1000 : Infinity;
+  const e23FirstVisibleIdx = frames.findIndex(f => {
+    const p = phaseOf(sampleAt(f));
+    return (p === "出字" || p === "结束") && (f.turn?.visibleAnswer ?? 0) > 0;
+  });
+  let e23FrameCount = 0;
+  let e23StartVisible = false;
+  let e23EndVisible = false;
+  let e23BlankFrames = 0;
+  let e23MaxDropPct = 0;
+  let e23DropOver10Count = 0;
+  let e23PeakVisibleChars = 0;
+  if (e23FirstVisibleIdx >= 0) {
+    const e23Frames = frames.slice(e23FirstVisibleIdx).filter(f => sampleAt(f) <= e23WindowEndT);
+    e23FrameCount = e23Frames.length;
+    e23StartVisible = (e23Frames[0]?.turn?.visibleAnswer ?? 0) > 0;
+    // 窗口末尾 150ms 内存在可见正文帧（防止单次 2 帧闪烁恰好踩中最后一帧导致把真闪烁错判为“没测到”）
+    const endTailStartT = (e23Frames.at(-1) ? sampleAt(e23Frames.at(-1)) : 0) - 150;
+    e23EndVisible = e23Frames.some(f => sampleAt(f) >= endTailStartT && (f.turn?.visibleAnswer ?? 0) > 0);
+    let prevVis = 0;
+    for (const f of e23Frames) {
+      const curVis = f.turn?.visibleAnswer ?? 0;
+      if (curVis > e23PeakVisibleChars) e23PeakVisibleChars = curVis;
+      if (curVis <= 0) {
+        e23BlankFrames += 1;
+      }
+      if (prevVis > 0 && curVis < prevVis) {
+        const dropPct = ((prevVis - curVis) / prevVis) * 100;
+        if (dropPct > e23MaxDropPct) e23MaxDropPct = dropPct;
+        if (dropPct > 10) e23DropOver10Count += 1;
+      }
+      prevVis = curVis;
+    }
+  }
 
   // E11：出字阶段的重算组件总数（排除过程步骤阶段，与检查项“一段回答”口径一致）
   const typingStartT = marks.find(m => m[0] === "出字")?.[1] ?? 0;
@@ -693,6 +909,15 @@ export function analyzeTurnReplay({
     codeRevertedCount: codeRevertedCount + colorDropped,
     answerRecomputeTotal,
     answerCommitCount: typingCommits.length,
+    e23: {
+      frameCount: e23FrameCount,
+      startVisible: e23StartVisible,
+      endVisible: e23EndVisible,
+      blankFrames: e23BlankFrames,
+      maxDropPct: round1(e23MaxDropPct),
+      dropOver10Count: e23DropOver10Count,
+      peakVisibleChars: e23PeakVisibleChars,
+    },
     frameStats: frameStats(typing),
   };
 }

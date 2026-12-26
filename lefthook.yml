@@ -29,8 +29,10 @@ pre-commit:
       glob:
         - "apps/elves-workspace/src/**"
         - "apps/elves-workspace/vite.config.ts"
+        - "apps/elves-workspace/scripts/build-workspace.mjs"
         - "packages/elves-ui/src/**"
         - "assets/harness/**/*.{js,css}"
+        - "assets/harness/*.html"
         - "scripts/experience/**"
         - "scripts/parity/mock-harness-server.mjs"
         - "package-lock.json"

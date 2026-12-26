@@ -157,7 +157,8 @@ export async function runE10({ assetRoot, limits }) {
         id: "E10",
         target: "open-file-2000",
         device: "电脑",
-        passed: toW > fromW && preSlideNodes <= lim && errors.length === 0,
+        passed: toW > fromW && preSlideNodes <= lim,
+        errors,
         unmeasuredReasons: reasons,
         preconditions: {
           fromW,

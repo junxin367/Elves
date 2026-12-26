@@ -1,4 +1,5 @@
-// E1（出字节奏、不停顿、不拖延）、E2a（首字不下移）、E3（代码即时稳定上色、结束不重建）、E11（单段回答重算组件总数）。
+// E1（出字节奏、不停顿、不拖延）、E2a（首字不下移）、E3（代码即时稳定上色、结束不重建）、
+// E11（单段回答重算组件总数）、E23（流式正文不闪）。
 // 一次回放同时产出多个检查项，减少浏览器启动开销。
 
 import { makeCheckResult } from "../probe.mjs";
@@ -38,6 +39,55 @@ function collectAnswerLengthReason(metrics, label = "正文") {
   return null;
 }
 
+/** T2 / E23（录制 12 项共用）：从开始出字到结束 1 秒后，正文整段消失 0 帧且单帧可见字数降幅 ≤ 10%。 */
+export function buildStreamNoFlickerResult({ fixtureName, device, metrics, errors, limits }) {
+  const e23 = metrics.e23 || {
+    frameCount: 0,
+    startVisible: false,
+    endVisible: false,
+    blankFrames: 0,
+    maxDropPct: 0,
+    dropOver10Count: 0,
+    peakVisibleChars: 0,
+  };
+  const minPeakChars = Math.ceil((metrics.expectedVisibleAnswerChars || 0) * 0.95);
+  const reasons = [];
+  if (e23.frameCount < 20) {
+    reasons.push(`仅量到 ${e23.frameCount} 帧（要求 ≥ 20 帧）`);
+  }
+  if (!e23.startVisible) {
+    reasons.push("开始出字时看不到正文内容");
+  }
+  if (!e23.endVisible) {
+    reasons.push("结束 1 秒后看不到正文内容");
+  }
+  if (minPeakChars <= 0 || (e23.peakVisibleChars ?? 0) < minPeakChars) {
+    reasons.push(`正文峰值可见字数 ${e23.peakVisibleChars ?? 0} < 应有字数的 95%（${minPeakChars}）`);
+  }
+  const limBlank = limits["E23.streamBlankFrames"];
+  const limDrop = limits["E23.streamMaxDropPct"];
+  const passed = e23.blankFrames <= limBlank && e23.maxDropPct <= limDrop;
+  return makeCheckResult({
+    id: "E23",
+    target: fixtureName,
+    device,
+    passed,
+    errors,
+    unmeasuredReasons: reasons,
+    preconditions: {
+      frameCount: e23.frameCount,
+      startVisible: e23.startVisible,
+      endVisible: e23.endVisible,
+      peakVisibleChars: e23.peakVisibleChars,
+      expectedVisibleAnswerChars: metrics.expectedVisibleAnswerChars,
+    },
+    value: { blankFrames: e23.blankFrames, maxDropPct: e23.maxDropPct, dropOver10Count: e23.dropOver10Count },
+    limit: { blankFrames: limBlank, maxDropPct: limDrop },
+    summary: `正文整段消失 ${e23.blankFrames} 帧（上限 ${limBlank}），单帧可见字数最多减少 ${e23.maxDropPct}%（上限 ${limDrop}%）`,
+    rerunCmd: "npm run experience:check -- --only E23",
+  });
+}
+
 export function collectE1PreconditionReasons(metrics, lagMetrics) {
   const reasons = [];
   const paceLenReason = collectAnswerLengthReason(metrics, "正文");
@@ -67,7 +117,8 @@ function buildE2aResult({ target, device, metrics, errors, limits }) {
     id: "E2a",
     target,
     device,
-    passed: metrics.typingMaxDownPx <= lim && errors.length === 0,
+    passed: metrics.typingMaxDownPx <= lim,
+    errors,
     unmeasuredReasons: reasons,
     preconditions: {
       sawThinkingRow: metrics.sawThinkingRow,
@@ -145,7 +196,7 @@ export async function runPlainBundle({ fixtureName, device, assetRoot, fixturesD
       device,
       passed: ev.passed && errors.length === 0,
       metrics,
-      errorsCount: errors.length,
+      errors,
     });
   }
 
@@ -161,8 +212,8 @@ export async function runPlainBundle({ fixtureName, device, assetRoot, fixturesD
     const okRev = metrics.codeRevertedCount <= limRev;
     const okReb = metrics.endRebuiltBlocks <= limReb;
     const okLag = metrics.codeLagP95Frames <= limLag;
-    const passed = okRev && okReb && okLag && errors.length === 0;
-    // 检查项第 3 节：只有上色快慢允许首轮失败后重跑一次；已上色掉色或正文重建失败不重跑
+    const passed = okRev && okReb && okLag;
+    // 检查项第 3 节：只有上色快慢允许首轮失败后重跑一次；已上色掉色、正文重建或页面报错失败不重跑
     const onlyLagFailed = reasons.length === 0 && !passed && okRev && okReb && errors.length === 0;
     out.push(
       makeCheckResult({
@@ -170,6 +221,7 @@ export async function runPlainBundle({ fixtureName, device, assetRoot, fixturesD
         target: fixtureName,
         device,
         passed,
+        errors,
         retryable: onlyLagFailed,
         unmeasuredReasons: reasons,
         preconditions: { codeLineCount: metrics.codeLineCount },
@@ -189,15 +241,26 @@ export async function runPlainBundle({ fixtureName, device, assetRoot, fixturesD
   if (want("E11") && device === "电脑" && fixtureName.endsWith("-plain")) {
     const key = `E11.answer.${fixtureName}`;
     const lim = limits[key];
+    const reasons = [];
+    if (!metrics.commitHookWorked) {
+      reasons.push("React 提交计数钩子未工作（页面加载以来未数出任何组件提交）");
+    }
+    if (!(metrics.answerRecomputeTotal > 0)) {
+      reasons.push(`本次回答重算组件总数为 ${metrics.answerRecomputeTotal}（要求 > 0）`);
+    }
     const lenReason = collectAnswerLengthReason(metrics, "正文");
+    if (lenReason) reasons.push(lenReason);
     out.push(
       makeCheckResult({
         id: "E11",
         target: fixtureName,
         device,
-        passed: metrics.answerRecomputeTotal <= lim && errors.length === 0,
-        unmeasuredReasons: lenReason ? [lenReason] : [],
+        passed: metrics.answerRecomputeTotal <= lim,
+        errors,
+        unmeasuredReasons: reasons,
         preconditions: {
+          commitHookWorked: metrics.commitHookWorked,
+          totalPositive: metrics.answerRecomputeTotal > 0,
           finalVisibleAnswerChars: metrics.finalVisibleAnswerChars,
           expectedVisibleAnswerChars: metrics.expectedVisibleAnswerChars,
         },
@@ -207,6 +270,10 @@ export async function runPlainBundle({ fixtureName, device, assetRoot, fixturesD
         rerunCmd: "npm run experience:check -- --only E11",
       }),
     );
+  }
+
+  if (want("E23") && fixtureName.endsWith("-plain")) {
+    out.push(buildStreamNoFlickerResult({ fixtureName, device, metrics, errors, limits }));
   }
 
   return out;
@@ -229,7 +296,7 @@ export async function runPlainLagE1({ fixtureName, device, assetRoot, fixturesDi
       target: fixtureName,
       device,
       metrics,
-      errorsCount: errors.length,
+      errors,
     },
   ];
 }

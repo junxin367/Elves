@@ -2,8 +2,12 @@
 
 import "../harness-test-safety.mjs";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
-import { ALLOWED_TEST_PROJECT_DIR, deleteThreadSafely, isAllowedTestProjectDir, normalizeProjectDir } from "./record.mjs";
+import { ALLOWED_TEST_PROJECT_DIR, deleteThreadSafely, isAllowedTestProjectDir, normalizeProjectDir, validateAndSaveRecording } from "./record.mjs";
+import { DEFAULT_FIXTURES_DIR, LONG_ANSWER, loadRecording } from "./replay.mjs";
 
 test("仅 E:\\code\\junes\\test（含正斜杠/末尾斜杠/大小写/WSL 路径）通过项目目录校验", () => {
   assert.equal(normalizeProjectDir("E:\\code\\junes\\test"), "e:/code/junes/test");
@@ -94,5 +98,39 @@ test("会话确属 E:\\code\\junes\\test 时才放行并按后端参数调用 de
     assert.equal(res.deleted, true, threadId);
     assert.equal(calls.length, 2);
     assert.deepEqual(calls[1], { url: "/api/action/deleteThread", body: expectedBody });
+  }
+});
+
+test("T9 ②：不合格录制绝不覆盖已有合格文件，合格录制才写入", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "elves-rec-test-"));
+  try {
+    const outFile = path.join(tmpDir, "agy-plain.json.gz");
+    const sentinel = Buffer.from("EXISTING_VALID_RECORDING");
+    fs.writeFileSync(outFile, sentinel);
+
+    // 1. 不合格录制（正文缺失且包含未脱敏本机路径）：不得覆盖原文件
+    const badRecord = {
+      name: "agy-plain",
+      kind: "plain",
+      threadId: "antigravity-bad",
+      events: [[0, { method: "turn/started", params: { cwd: "C:\\Users\\realname\\work" } }]],
+      history: { data: [] },
+    };
+    const badRes = validateAndSaveRecording({ out: outFile, record: badRecord, expectedAnswer: LONG_ANSWER });
+    assert.equal(badRes.ok, false);
+    assert.equal(badRes.saved, false);
+    assert.ok(badRes.problems.length > 0);
+    assert.deepEqual(fs.readFileSync(outFile), sentinel, "不合格录制不能覆盖已有文件");
+
+    // 2. 合格录制（读取已有脱敏 fixture）：校验通过并写入
+    const goodRecord = loadRecording(path.join(DEFAULT_FIXTURES_DIR, "agy-plain.json.gz"));
+    const goodRes = validateAndSaveRecording({ out: outFile, record: goodRecord, expectedAnswer: LONG_ANSWER });
+    assert.equal(goodRes.ok, true);
+    assert.equal(goodRes.saved, true);
+    assert.deepEqual(goodRes.problems, []);
+    const reloaded = loadRecording(outFile);
+    assert.equal(reloaded.name, goodRecord.name);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
