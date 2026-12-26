@@ -136,3 +136,11 @@ Harness 与工作区资源内嵌于 Elves 客户端，代理管理器单独编�
 ## 代理管理器前端检查入口
 
 在仓库根目录执行代理管理器前端检查时，使用 `npm --prefix apps/elves-management run check`；构建使用 `npm --prefix apps/elves-management run build:manager`，输出为 `apps/elves-management/dist/manager/`，由 `apps/elves-manager/` 的 Tauri 壳提供。
+
+## 会话体验防退化约定
+
+修跳动、闪烁、掉帧时，先加一条修复前会失败的回放，否则不算修好。
+
+## 临时约定：会话体验修复期间的文件占用
+
+2026-12-26 用户确认：会话体验修复的阶段 1～3 完成前，`apps/elves-workspace/src/engines/`、`src/workspace/WorkspaceRootApp.tsx`、`src/workspace/useWorkspaceRootAux.ts`、`src/workspace/runtime/eventsBridge.ts`、`src/workspace/conversation/MainTranscriptKeepAlivePool.tsx` 只由执行该修复的会话修改。其他会话的需求必须改到这些文件时，停下告诉用户，由用户决定先后。执行该修复的会话在上下文压缩后，先重读本机的 `docs/待跟进/2026-12-26-会话体验修复-执行提示词.md` 第 0 节列出的文件和 `temp/experience-progress.md` 再继续。阶段 3 验收后删除本节。

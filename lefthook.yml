@@ -25,6 +25,30 @@ pre-commit:
       run: cargo fmt --all -- --check
       fail_text: "存在未格式化的 Rust 文件，请运行 `npm --prefix apps/elves-management run format:changed` 修复后重新暂存再提交。"
 
+    - name: experience-check
+      glob:
+        - "apps/elves-workspace/src/**"
+        - "apps/elves-workspace/vite.config.ts"
+        - "packages/elves-ui/src/**"
+        - "assets/harness/**/*.{js,css}"
+        - "scripts/experience/**"
+        - "scripts/parity/mock-harness-server.mjs"
+        - "package-lock.json"
+      exclude:
+        - "apps/elves-workspace/src/pages/**"
+        - "assets/harness/app/**"
+        - "assets/harness/management/**"
+        - "assets/harness/vendor/**"
+      run: node scripts/experience/check.mjs --staged
+      fail_text: "会话体验检查没有通过：先看上面不通过的编号，按提示单独重跑；修好前不要提交，放宽上限要用户同意。"
+
+    - name: push-contract-check
+      glob:
+        - "crates/elves-harness/src/{claude,antigravity,codex}*"
+        - "crates/elves-harness/src/{claude,antigravity,codex}*/**"
+      run: node scripts/experience/check.mjs --staged --only E20
+      fail_text: "后端推送的事件变了，回放数据可能过期：影响到回放用到的事件就重新录制（npm run experience:record）。"
+
 format-changed:
   jobs:
     - name: biome-format-tracked

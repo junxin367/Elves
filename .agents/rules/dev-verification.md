@@ -19,6 +19,12 @@ trigger: always_on
 | 改动跨多个 Rust crate 或受影响单测范围不明 | 先列出拟执行的最小定向单测清单向用户确认，再执行 | 未确认直接全量跑测 |
 | 用户明确要求编译客户端 / 安装包 / Android | 仅执行 `AGENTS.md` 指定的对应专用脚本 | 未请求的平台构建、Android 构建或发布标签操作 |
 
+## 会话体验自动检查与回放录制约束
+
+- 改到会话相关路径（`apps/elves-workspace/src/**` 且排除 `apps/elves-workspace/src/pages/**`、`apps/elves-workspace/vite.config.ts`、`packages/elves-ui/src/**`、`assets/harness/**/*.{js,css}` 且排除 `assets/harness/app/**` / `assets/harness/management/**` / `assets/harness/vendor/**`、`scripts/experience/**`、`scripts/parity/mock-harness-server.mjs`、`package-lock.json`）时，必须跑 `npm run experience:check`，不算私自扩大测试。
+- 先跑 `npm run experience:check` 通过再提交，内容没变时提交前钩子会直接放行；提交命令的超时至少给 5 分钟。
+- 改了后端推送（`crates/elves-harness/src/{claude,antigravity,codex}*`、`crates/elves-harness/src/{claude,antigravity,codex}*/**`）的事件种类、字段或间隔，必须重新录制回放数据（`npm run experience:record`）。
+
 ## 禁止捷径与反合理化约束
 
 - **禁止改完源码后私自跳过定向测试**：仅运行 `cargo check` 不能验证运行时行为与边界回归，除用户明确说明“跳过测试 / 先改着”外不得省略定向测试。

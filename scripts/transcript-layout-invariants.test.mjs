@@ -195,6 +195,8 @@ function TranscriptInvariantsApp() {
   const workspaceRef = useRef<HTMLDivElement | null>(null);
   const scrollAnchorRef = useRef<any>(null);
   const transitionTimerRef = useRef<number | null>(null);
+  const transitionCleanupRef = useRef<(() => void) | null>(null);
+  const motionPendingRef = useRef<boolean>(false);
   const runtimeErrorsRef = useRef<string[]>([]);
   const motionTokenRef = useRef<number>(0);
   const orchestratorRef = useRef<ReturnType<typeof createPanelMotionAnchorOrchestrator> | null>(null);
@@ -220,10 +222,15 @@ function TranscriptInvariantsApp() {
   );
 
   const clearTransitionTimer = useCallback(() => {
+    if (transitionCleanupRef.current) {
+      transitionCleanupRef.current();
+      transitionCleanupRef.current = null;
+    }
     if (transitionTimerRef.current !== null) {
       window.clearTimeout(transitionTimerRef.current);
       transitionTimerRef.current = null;
     }
+    motionPendingRef.current = false;
   }, []);
 
   const openReaderAnimated = useCallback(
@@ -272,29 +279,39 @@ function TranscriptInvariantsApp() {
     (propertyName: string, fallbackMs: number, onDone: () => void, isSettled?: () => boolean) => {
       const ws = workspaceRef.current;
       let finished = false;
-      const finish = () => {
-        if (finished) return;
-        finished = true;
+      motionPendingRef.current = true;
+      const cleanup = () => {
         if (ws) ws.removeEventListener("transitionend", onEnd);
         if (transitionTimerRef.current !== null) {
           window.clearTimeout(transitionTimerRef.current);
           transitionTimerRef.current = null;
         }
+      };
+      const finish = () => {
+        if (finished) return;
+        finished = true;
+        cleanup();
+        transitionCleanupRef.current = null;
+        motionPendingRef.current = false;
         onDone();
       };
       const onEnd = (ev: TransitionEvent) => {
         if (ev.target === ws && ev.propertyName === propertyName) {
-          // 反向打断（如展开中途立即收起）时，忽略上一阶段过渡抵达终点派发的陈旧 transitionend，待目标轨道真实收敛后再解锁锚点。
+          // 忽略上一段过渡残留派发的陈旧 transitionend，待目标轨道真实收敛后再解锁锚点。
           if (isSettled && !isSettled()) return;
           finish();
         }
       };
+      transitionCleanupRef.current = () => {
+        finished = true;
+        cleanup();
+      };
       if (ws) ws.addEventListener("transitionend", onEnd);
-      // 8 槽高并发 + 4x CPU 节流下兜底定时器可能早于 CSS 轨道过渡完成，若目标仍未收敛则按 120ms 步长最多顺延 6 次。
+      // 8 槽高并发 + 4x CPU 节流下兜底定时器可能早于 CSS 轨道过渡完成，若目标仍未收敛则按 120ms 步长最多顺延 10 次。
       let retries = 0;
       const onFallback = () => {
         if (finished) return;
-        if (isSettled && !isSettled() && retries < 6) {
+        if (isSettled && !isSettled() && retries < 10) {
           retries += 1;
           transitionTimerRef.current = window.setTimeout(onFallback, 120);
           return;
@@ -306,10 +323,16 @@ function TranscriptInvariantsApp() {
     [],
   );
 
+  const readTrackPx = useCallback((propertyName: string) => {
+    const raw = workspaceRef.current ? window.getComputedStyle(workspaceRef.current).getPropertyValue(propertyName) : "";
+    return parseFloat(raw) || 0;
+  }, []);
+
   const openReaderWithOrchestrator = useCallback(
     (widthPx: number) => {
       clearTransitionTimer();
       const token = ++motionTokenRef.current;
+      motionPendingRef.current = true;
       orchestratorRef.current?.onLockAnchor(token);
       setReaderWidth(widthPx);
       setReaderClosing(false);
@@ -318,32 +341,44 @@ function TranscriptInvariantsApp() {
       requestAnimationFrame(() => {
         void workspaceRef.current?.offsetWidth;
         setReaderOpen(true);
-        waitTrackTransitionEnd("--workspace-reader-track", 560, () => {
-          setReaderEntering(false);
-          orchestratorRef.current?.onUnlockAnchor(token);
-        });
+        waitTrackTransitionEnd(
+          "--workspace-reader-track",
+          560,
+          () => {
+            setReaderEntering(false);
+            orchestratorRef.current?.onUnlockAnchor(token);
+          },
+          () => Math.abs(readTrackPx("--workspace-reader-track") - widthPx) <= 1,
+        );
       });
     },
-    [clearTransitionTimer, waitTrackTransitionEnd],
+    [clearTransitionTimer, readTrackPx, waitTrackTransitionEnd],
   );
 
   const closeReaderWithOrchestrator = useCallback(() => {
     clearTransitionTimer();
     const token = ++motionTokenRef.current;
+    motionPendingRef.current = true;
     orchestratorRef.current?.onLockAnchor(token);
     setReaderEntering(false);
     setReaderClosing(true);
-    waitTrackTransitionEnd("--workspace-reader-track", 520, () => {
-      setReaderOpen(false);
-      setReaderClosing(false);
-      orchestratorRef.current?.onUnlockAnchor(token);
-    });
-  }, [clearTransitionTimer, waitTrackTransitionEnd]);
+    waitTrackTransitionEnd(
+      "--workspace-reader-track",
+      520,
+      () => {
+        setReaderOpen(false);
+        setReaderClosing(false);
+        orchestratorRef.current?.onUnlockAnchor(token);
+      },
+      () => readTrackPx("--workspace-reader-track") <= 0.5,
+    );
+  }, [clearTransitionTimer, readTrackPx, waitTrackTransitionEnd]);
 
   const interruptOpenThenCloseWithOrchestrator = useCallback(
     (widthPx: number) => {
       clearTransitionTimer();
       const token = ++motionTokenRef.current;
+      motionPendingRef.current = true;
       orchestratorRef.current?.onLockAnchor(token);
       setReaderWidth(widthPx);
       setReaderClosing(false);
@@ -364,21 +399,19 @@ function TranscriptInvariantsApp() {
               setReaderClosing(false);
               orchestratorRef.current?.onUnlockAnchor(token);
             },
-            () => {
-              const raw = workspaceRef.current ? window.getComputedStyle(workspaceRef.current).getPropertyValue("--workspace-reader-track") : "";
-              return (parseFloat(raw) || 0) <= 0.5;
-            },
+            () => readTrackPx("--workspace-reader-track") <= 0.5,
           );
         }, 80);
       });
     },
-    [clearTransitionTimer, waitTrackTransitionEnd],
+    [clearTransitionTimer, readTrackPx, waitTrackTransitionEnd],
   );
 
   const toggleSidebarWithOrchestrator = useCallback(
     (collapse: boolean) => {
       clearTransitionTimer();
       const token = ++motionTokenRef.current;
+      motionPendingRef.current = true;
       orchestratorRef.current?.onLockAnchor(token);
       if (collapse) {
         setSidebarEntering(false);
@@ -386,10 +419,15 @@ function TranscriptInvariantsApp() {
         requestAnimationFrame(() => {
           void workspaceRef.current?.offsetWidth;
           setSidebarCollapsed(true);
-          waitTrackTransitionEnd("--sidebar-layout-width", 520, () => {
-            setSidebarClosing(false);
-            orchestratorRef.current?.onUnlockAnchor(token);
-          });
+          waitTrackTransitionEnd(
+            "--sidebar-layout-width",
+            520,
+            () => {
+              setSidebarClosing(false);
+              orchestratorRef.current?.onUnlockAnchor(token);
+            },
+            () => readTrackPx("--sidebar-layout-width") <= 0.5,
+          );
         });
       } else {
         setSidebarClosing(false);
@@ -397,14 +435,19 @@ function TranscriptInvariantsApp() {
         requestAnimationFrame(() => {
           void workspaceRef.current?.offsetWidth;
           setSidebarCollapsed(false);
-          waitTrackTransitionEnd("--sidebar-layout-width", 560, () => {
-            setSidebarEntering(false);
-            orchestratorRef.current?.onUnlockAnchor(token);
-          });
+          waitTrackTransitionEnd(
+            "--sidebar-layout-width",
+            560,
+            () => {
+              setSidebarEntering(false);
+              orchestratorRef.current?.onUnlockAnchor(token);
+            },
+            () => Math.abs(readTrackPx("--sidebar-layout-width") - 280) <= 1,
+          );
         });
       }
     },
-    [clearTransitionTimer, waitTrackTransitionEnd],
+    [clearTransitionTimer, readTrackPx, waitTrackTransitionEnd],
   );
 
   const dragResizeWithOrchestrator = useCallback(
@@ -525,6 +568,7 @@ function TranscriptInvariantsApp() {
         setItems(buildInitialFixtureItems());
       },
       getScrollAnchor: () => scrollAnchorRef.current,
+      isMotionPending: () => motionPendingRef.current,
       getRuntimeErrors: () => [...runtimeErrorsRef.current],
     };
     return () => {
@@ -1092,6 +1136,7 @@ test("T1 长期浏览器不变式验证：主会话正常流排版与滚动锚�
               : `window.__t1.interruptOpenThenCloseWithOrchestrator(${panelWidth})`;
         await cdp.eval(call);
         await new Promise(resolve => setTimeout(resolve, waitMs));
+        await waitForPageCondition(cdp, `!window.__t1.isMotionPending()`, { timeoutMs: 4000 });
       } else {
         await cdp.eval(action === "open" ? `window.__t1.openReaderAnimated(${panelWidth})` : `window.__t1.closeReaderAnimated()`);
         await new Promise(resolve => setTimeout(resolve, 680));
@@ -1231,8 +1276,10 @@ test("T1 长期浏览器不变式验证：主会话正常流排版与滚动锚�
       await cdp.eval(`window.__t1Probe.start({ mode: "reading", useCenterAnchor: true })`);
       await cdp.eval(`window.__t1.toggleSidebarWithOrchestrator(true)`);
       await new Promise(resolve => setTimeout(resolve, 460));
+      await waitForPageCondition(cdp, `!window.__t1.isMotionPending()`, { timeoutMs: 4000 });
       await cdp.eval(`window.__t1.toggleSidebarWithOrchestrator(false)`);
       await new Promise(resolve => setTimeout(resolve, 560));
+      await waitForPageCondition(cdp, `!window.__t1.isMotionPending()`, { timeoutMs: 4000 });
       await waitFrames(4);
       const report = await cdp.eval(`window.__t1Probe.stop()`);
       await cdp.send("Emulation.setCPUThrottlingRate", { rate: 1 });

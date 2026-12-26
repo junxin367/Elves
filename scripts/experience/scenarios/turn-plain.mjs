@@ -1,0 +1,247 @@
+// E1（出字节奏、不停顿、不拖延）、E2a（首字不下移）、E3（代码即时稳定上色、结束不重建）、E11（单段回答重算组件总数）。
+// 一次回放同时产出多个检查项，减少浏览器启动开销。
+
+import { makeCheckResult } from "../probe.mjs";
+import { PLAIN_ANSWER, runRecordedTurnMetrics } from "../replay.mjs";
+
+async function runSinglePlayback({
+  fixtureName,
+  device,
+  assetRoot,
+  fixturesDir,
+  noThought = false,
+  plainText = false,
+  trackCodeColor = false,
+  speed = 1,
+  speedScope = "all-before-end",
+  stallGapFrames = 6,
+}) {
+  return runRecordedTurnMetrics({
+    fixtureName,
+    device,
+    assetRoot,
+    fixturesDir,
+    prepareOpts: { noThought, text: plainText ? PLAIN_ANSWER : null },
+    playOpts: { speed, speedScope, stopAtEnd: plainText },
+    trackCodeColor,
+    postEndWaitMs: plainText ? 200 : 1600,
+    stallGapFrames,
+    plainMode: plainText,
+  });
+}
+
+function collectAnswerLengthReason(metrics, label = "正文") {
+  const minChars = Math.ceil((metrics.expectedVisibleAnswerChars || 0) * 0.95);
+  if (minChars <= 0 || (metrics.finalVisibleAnswerChars ?? 0) < minChars) {
+    return `最后画出来的${label}字数 ${metrics.finalVisibleAnswerChars ?? 0} < 应有字数的 95%（${minChars}）`;
+  }
+  return null;
+}
+
+export function collectE1PreconditionReasons(metrics, lagMetrics) {
+  const reasons = [];
+  const paceLenReason = collectAnswerLengthReason(metrics, "正文");
+  if (paceLenReason) reasons.push(paceLenReason);
+  if ((metrics.typingNewCharFrames ?? 0) < 20) {
+    reasons.push(`出字期间仅 ${metrics.typingNewCharFrames ?? 0} 帧出现新字（要求 ≥ 20 帧）`);
+  }
+  if (lagMetrics) {
+    const lagLenReason = collectAnswerLengthReason(lagMetrics, "纯文字正文");
+    if (lagLenReason) reasons.push(lagLenReason);
+    if ((lagMetrics.typingNewCharFrames ?? 0) < 20) {
+      reasons.push(`纯文字延迟回放仅 ${lagMetrics.typingNewCharFrames ?? 0} 帧出现新字（要求 ≥ 20 帧）`);
+    }
+  }
+  return reasons;
+}
+
+function buildE2aResult({ target, device, metrics, errors, limits }) {
+  const reasons = [];
+  if (!metrics.sawThinkingRow) reasons.push("“正在思考”那一行未出现过");
+  if (!metrics.sawFirstAnswerChar) reasons.push("正文第一个字未出现过");
+  if ((metrics.switchTransitionMatchedBlocks ?? 0) < 1) {
+    reasons.push(`切换前后两帧仅对上 ${metrics.switchTransitionMatchedBlocks ?? 0} 个块（要求 ≥ 1）`);
+  }
+  const lim = limits["E2a.downPx"];
+  return makeCheckResult({
+    id: "E2a",
+    target,
+    device,
+    passed: metrics.typingMaxDownPx <= lim && errors.length === 0,
+    unmeasuredReasons: reasons,
+    preconditions: {
+      sawThinkingRow: metrics.sawThinkingRow,
+      sawFirstAnswerChar: metrics.sawFirstAnswerChar,
+      switchTransitionMatchedBlocks: metrics.switchTransitionMatchedBlocks,
+    },
+    value: metrics.typingMaxDownPx,
+    limit: lim,
+    summary: `首字下移 ${metrics.typingMaxDownPx}px，上限 ${lim}px`,
+    rerunCmd: "npm run experience:check -- --only E2a",
+  });
+}
+
+export function evaluateE1(metrics, lagMetrics, limits) {
+  const medLimit = Math.max(limits["E1.jumpMedianMin"], limits["E1.jumpMedianArrivalMult"] * metrics.arrivalPerFrame);
+  const p95Limit = Math.max(limits["E1.jumpP95Min"], limits["E1.jumpP95ArrivalMult"] * metrics.arrivalPerFrame);
+  const stallLimit = limits["E1.stallRatioPct"];
+  const lagMedLimit = limits["E1.lagMedianMs"];
+  const lagP95Limit = limits["E1.lagP95Ms"];
+
+  const unmeasuredReasons = collectE1PreconditionReasons(metrics, lagMetrics);
+  const okPace = metrics.jumpMedian <= medLimit && metrics.jumpP95 <= p95Limit;
+  const okStall = metrics.stallRatioPct <= stallLimit;
+  const okLag = !lagMetrics || (lagMetrics.lagMedianMs <= lagMedLimit && lagMetrics.lagP95Ms <= lagP95Limit);
+  const passed = unmeasuredReasons.length === 0 && okPace && okStall && okLag;
+  const lagPart = lagMetrics ? `；延迟中位 ${lagMetrics.lagMedianMs}ms/P95 ${lagMetrics.lagP95Ms}ms（上限 ${lagMedLimit}/${lagP95Limit}ms）` : "";
+  return {
+    passed,
+    unmeasuredReasons,
+    preconditions: {
+      finalVisibleAnswerChars: metrics.finalVisibleAnswerChars,
+      expectedVisibleAnswerChars: metrics.expectedVisibleAnswerChars,
+      typingNewCharFrames: metrics.typingNewCharFrames,
+      lagFinalVisibleAnswerChars: lagMetrics?.finalVisibleAnswerChars ?? null,
+      lagExpectedVisibleAnswerChars: lagMetrics?.expectedVisibleAnswerChars ?? null,
+      lagTypingNewCharFrames: lagMetrics?.typingNewCharFrames ?? null,
+    },
+    value: {
+      jumpMedian: metrics.jumpMedian,
+      jumpP95: metrics.jumpP95,
+      arrivalPerFrame: metrics.arrivalPerFrame,
+      stallRatioPct: metrics.stallRatioPct,
+      lagMedianMs: lagMetrics?.lagMedianMs ?? null,
+      lagP95Ms: lagMetrics?.lagP95Ms ?? null,
+    },
+    limit: {
+      jumpMedian: +medLimit.toFixed(1),
+      jumpP95: +p95Limit.toFixed(1),
+      stallRatioPct: stallLimit,
+      lagMedianMs: lagMedLimit,
+      lagP95Ms: lagP95Limit,
+    },
+    summary: `每帧 ${metrics.jumpMedian}/${metrics.jumpP95} 字（上限 ${medLimit.toFixed(1)}/${p95Limit.toFixed(1)}），停顿 ${metrics.stallRatioPct}%（上限 ${stallLimit}%）${lagPart}`,
+  };
+}
+
+export async function runPlainBundle({ fixtureName, device, assetRoot, fixturesDir, limits, wantIds }) {
+  const want = id => !wantIds || wantIds.has(id);
+  const trackCodeColor = want("E3");
+  const { metrics, errors } = await runSinglePlayback({
+    fixtureName,
+    device,
+    assetRoot,
+    fixturesDir,
+    trackCodeColor,
+    stallGapFrames: limits["E1.stallGapFrames"],
+  });
+
+  const out = [];
+  if (want("E1")) {
+    const ev = evaluateE1(metrics, null, limits);
+    out.push({
+      id: "E1_PACE",
+      target: fixtureName,
+      device,
+      passed: ev.passed && errors.length === 0,
+      metrics,
+      errorsCount: errors.length,
+    });
+  }
+
+  if (want("E2a") && fixtureName.endsWith("-plain")) {
+    out.push(buildE2aResult({ target: fixtureName, device, metrics, errors, limits }));
+  }
+
+  if (want("E3") && fixtureName.endsWith("-plain")) {
+    const limLag = limits["E3.lagP95Frames"];
+    const limRev = limits["E3.reverted"];
+    const limReb = limits["E3.rebuilt"];
+    const reasons = metrics.codeLineCount === 13 ? [] : [`仅测到 ${metrics.codeLineCount} 行代码（要求正好 13 行）`];
+    const okRev = metrics.codeRevertedCount <= limRev;
+    const okReb = metrics.endRebuiltBlocks <= limReb;
+    const okLag = metrics.codeLagP95Frames <= limLag;
+    const passed = okRev && okReb && okLag && errors.length === 0;
+    // 检查项第 3 节：只有上色快慢允许首轮失败后重跑一次；已上色掉色或正文重建失败不重跑
+    const onlyLagFailed = reasons.length === 0 && !passed && okRev && okReb && errors.length === 0;
+    out.push(
+      makeCheckResult({
+        id: "E3",
+        target: fixtureName,
+        device,
+        passed,
+        retryable: onlyLagFailed,
+        unmeasuredReasons: reasons,
+        preconditions: { codeLineCount: metrics.codeLineCount },
+        value: {
+          reverted: metrics.codeRevertedCount,
+          rebuilt: metrics.endRebuiltBlocks,
+          lagP95Frames: metrics.codeLagP95Frames,
+          lines: metrics.codeLineCount,
+        },
+        limit: { reverted: limRev, rebuilt: limReb, lagP95Frames: limLag },
+        summary: `掉色 ${metrics.codeRevertedCount} 次、重建 ${metrics.endRebuiltBlocks} 块、上色 P95 晚 ${metrics.codeLagP95Frames} 帧（上限 ${limRev}/${limReb}/${limLag} 帧）`,
+        rerunCmd: "npm run experience:check -- --only E3",
+      }),
+    );
+  }
+
+  if (want("E11") && device === "电脑" && fixtureName.endsWith("-plain")) {
+    const key = `E11.answer.${fixtureName}`;
+    const lim = limits[key];
+    const lenReason = collectAnswerLengthReason(metrics, "正文");
+    out.push(
+      makeCheckResult({
+        id: "E11",
+        target: fixtureName,
+        device,
+        passed: metrics.answerRecomputeTotal <= lim && errors.length === 0,
+        unmeasuredReasons: lenReason ? [lenReason] : [],
+        preconditions: {
+          finalVisibleAnswerChars: metrics.finalVisibleAnswerChars,
+          expectedVisibleAnswerChars: metrics.expectedVisibleAnswerChars,
+        },
+        value: metrics.answerRecomputeTotal,
+        limit: lim,
+        summary: `回答重算 ${metrics.answerRecomputeTotal} 个组件（${metrics.answerCommitCount} 次提交），上限 ${lim}`,
+        rerunCmd: "npm run experience:check -- --only E11",
+      }),
+    );
+  }
+
+  return out;
+}
+
+export async function runPlainLagE1({ fixtureName, device, assetRoot, fixturesDir, limits }) {
+  const { metrics, errors } = await runSinglePlayback({
+    fixtureName,
+    device,
+    assetRoot,
+    fixturesDir,
+    plainText: true,
+    speed: fixtureName.endsWith("-steps") ? 4 : 1,
+    speedScope: "steps-only",
+    stallGapFrames: limits["E1.stallGapFrames"],
+  });
+  return [
+    {
+      id: "E1_LAG",
+      target: fixtureName,
+      device,
+      metrics,
+      errorsCount: errors.length,
+    },
+  ];
+}
+
+export async function runAgyNoThoughtE2a({ device, assetRoot, fixturesDir, limits }) {
+  const { metrics, errors } = await runSinglePlayback({
+    fixtureName: "agy-plain",
+    device,
+    assetRoot,
+    fixturesDir,
+    noThought: true,
+    stallGapFrames: limits["E1.stallGapFrames"],
+  });
+  return [buildE2aResult({ target: "agy-plain-no-thought", device, metrics, errors, limits })];
+}

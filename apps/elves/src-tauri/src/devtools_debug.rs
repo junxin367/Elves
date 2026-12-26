@@ -28,6 +28,8 @@ use tokio::sync::{Semaphore, watch};
 pub const ENDPOINT_FILE: &str = "devtools-endpoint.json";
 const LAST_PORT_FILE: &str = "devtools-port.json";
 pub const ARG_REMOTE_DEBUGGING_PORT: &str = "--remote-debugging-port";
+#[cfg(feature = "debug-edition")]
+pub const ARG_REPLAY_URL: &str = "--replay-url";
 /// Wry 在 Windows 下对 WebView2 的默认参数；使用 `additional_browser_args` 会覆盖该默认值，
 /// 必须显式补回禁用项及 `--autoplay-policy=no-user-gesture-required` 保持媒体行为一致。
 const WRY_DEFAULT_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required";
@@ -219,6 +221,34 @@ fn parse_port_spec_value(raw: &str) -> anyhow::Result<RemoteDebuggingPortArg> {
     Ok(RemoteDebuggingPortArg::Fixed(port))
 }
 
+fn parse_cli_flag_arg<I, S, T, F>(
+    args: I,
+    flag: &str,
+    missing_message: &str,
+    parse_value: F,
+) -> anyhow::Result<Option<T>>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+    F: Fn(&str) -> anyhow::Result<T>,
+{
+    let prefix = format!("{flag}=");
+    let mut iter = args.into_iter();
+    let mut parsed = None;
+    while let Some(arg) = iter.next() {
+        let text = arg.as_ref();
+        if let Some(value) = text.strip_prefix(&prefix) {
+            parsed = Some(parse_value(value)?);
+        } else if text == flag {
+            let value = iter
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("{missing_message}"))?;
+            parsed = Some(parse_value(value.as_ref())?);
+        }
+    }
+    Ok(parsed)
+}
+
 /// 校验并解析命令行 `--remote-debugging-port=<port|auto>`。
 pub fn parse_remote_debugging_port_spec<I, S>(
     args: I,
@@ -227,20 +257,41 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    let mut iter = args.into_iter();
-    let mut parsed = None;
-    while let Some(arg) = iter.next() {
-        let text = arg.as_ref();
-        if let Some(value) = text.strip_prefix("--remote-debugging-port=") {
-            parsed = Some(parse_port_spec_value(value)?);
-        } else if text == ARG_REMOTE_DEBUGGING_PORT {
-            let value = iter
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("--remote-debugging-port 缺少端口号或 auto"))?;
-            parsed = Some(parse_port_spec_value(value.as_ref())?);
-        }
-    }
-    Ok(parsed)
+    parse_cli_flag_arg(
+        args,
+        ARG_REMOTE_DEBUGGING_PORT,
+        "--remote-debugging-port 缺少端口号或 auto",
+        parse_port_spec_value,
+    )
+}
+
+#[cfg(feature = "debug-edition")]
+fn parse_replay_url_value(raw: &str) -> anyhow::Result<url::Url> {
+    let trimmed = raw.trim();
+    anyhow::ensure!(!trimmed.is_empty(), "--replay-url 缺少回放地址");
+    let url =
+        url::Url::parse(trimmed).with_context(|| format!("--replay-url 地址无效：{trimmed}"))?;
+    anyhow::ensure!(
+        url.scheme() == "http" && url.host_str() == Some("127.0.0.1") && url.port().is_some(),
+        "--replay-url 仅接受 http://127.0.0.1:<端口>/ 回环地址：{trimmed}"
+    );
+    Ok(url)
+}
+
+/// 仅 Debug 版（OPT-043）：校验并解析命令行 `--replay-url=http://127.0.0.1:<端口>/`。
+/// 只接受本机 IPv4 回环地址，跳过本机 Harness 授权、后台守护与内置网页包缓存，直接加载回放页面。
+#[cfg(feature = "debug-edition")]
+pub fn parse_replay_url_spec<I, S>(args: I) -> anyhow::Result<Option<url::Url>>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    parse_cli_flag_arg(
+        args,
+        ARG_REPLAY_URL,
+        "--replay-url 缺少回放地址",
+        parse_replay_url_value,
+    )
 }
 
 /// 从命令行参数中提取原始 `--remote-debugging-port` 值（供单实例二次启动检测使用）。
@@ -1883,5 +1934,39 @@ mod tests {
             err.to_string().contains(&busy_port.to_string()),
             "错误信息应包含冲突端口号，实际：{err:#}"
         );
+    }
+
+    #[cfg(feature = "debug-edition")]
+    #[test]
+    fn parse_replay_url_accepts_loopback_ipv4_and_rejects_invalid_specs() {
+        assert_eq!(parse_replay_url_spec(["elves-debug.exe"]).unwrap(), None);
+        let parsed =
+            parse_replay_url_spec(["elves-debug.exe", "--replay-url=http://127.0.0.1:51234/"])
+                .unwrap()
+                .unwrap();
+        assert_eq!(parsed.as_str(), "http://127.0.0.1:51234/");
+        let separated = parse_replay_url_spec([
+            "elves-debug.exe",
+            "--replay-url",
+            "http://127.0.0.1:51235/#thread=th-1",
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(separated.as_str(), "http://127.0.0.1:51235/#thread=th-1");
+
+        for invalid in [
+            vec!["elves-debug.exe", "--replay-url"],
+            vec!["elves-debug.exe", "--replay-url="],
+            vec!["elves-debug.exe", "--replay-url=http://localhost:51234/"],
+            vec!["elves-debug.exe", "--replay-url=http://[::1]:51234/"],
+            vec!["elves-debug.exe", "--replay-url=http://192.168.1.2:51234/"],
+            vec!["elves-debug.exe", "--replay-url=https://127.0.0.1:51234/"],
+            vec!["elves-debug.exe", "--replay-url=http://127.0.0.1/"],
+        ] {
+            assert!(
+                parse_replay_url_spec(invalid.iter().copied()).is_err(),
+                "必须拒绝非法 --replay-url 参数：{invalid:?}"
+            );
+        }
     }
 }

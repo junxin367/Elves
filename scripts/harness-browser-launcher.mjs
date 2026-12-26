@@ -14,11 +14,11 @@
 //    同时保持每次测试完全隔离，绝不读写或共享用户真实浏览器配置目录。
 // 4. 所有子进程统一通过 scripts/hidden-process.mjs 的 spawnHidden 无窗口启动（遵循 AGENTS.md 后台无闪窗强制约束）。
 
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { spawnHidden } from "./hidden-process.mjs";
+import { spawnHidden, spawnHiddenSync } from "./hidden-process.mjs";
 
 // Windows FILETIME 纪元（1601-01-01T00:00:00Z）相对 Unix 纪元（1970-01-01T00:00:00Z）的毫秒偏移量，
 // 与 Chromium base::Time::kTimeTToMicrosecondsOffset（11644473600000000LL 微秒）精确一致。
@@ -556,6 +556,121 @@ export async function launchHeadlessBrowserProcess({
       pageTarget,
       pageWsUrl: pageTarget.webSocketDebuggerUrl,
       openIsolatedPage,
+      close,
+    };
+  } catch (err) {
+    await close();
+    throw err;
+  }
+}
+
+/**
+ * 统一受控启动 Elves Debug 独立客户端（OPT-043 回放与真窗帧率测量）。
+ * 放在本启动原语模块内以集中管理所有带远程调试端口参数的启动路径，确保经 spawnHidden 无闪窗启动，
+ * 且绝不触碰正式版 elves.exe。
+ */
+export function resolveMainRepoRoot(fromDir = import.meta.dirname) {
+  const candidate = path.resolve(fromDir, "..");
+  // 若当前处于 .worktrees/<name> 工作树内，主工作区位于其上两级
+  const parentName = path.basename(path.dirname(candidate));
+  if (parentName === ".worktrees") {
+    return path.resolve(candidate, "../..");
+  }
+  return candidate;
+}
+
+export function findElvesDebugExecutable({ executablePath = "", repoRoot = "" } = {}) {
+  if (executablePath && existsSync(executablePath)) return path.resolve(executablePath);
+  const roots = [repoRoot ? path.resolve(repoRoot) : "", resolveMainRepoRoot()].filter(Boolean);
+  for (const root of [...new Set(roots)]) {
+    const exe = path.join(root, "target", "release-fast", "elves-debug.exe");
+    if (existsSync(exe)) return exe;
+  }
+  return null;
+}
+
+export function isElvesDebugRunning() {
+  if (process.platform !== "win32") return false;
+  const res = spawnHiddenSync("tasklist", ["/FI", "IMAGENAME eq elves-debug.exe", "/FO", "CSV", "/NH"], {
+    encoding: "utf8",
+  });
+  return res.status === 0 && /"elves-debug\.exe"/i.test(res.stdout || "");
+}
+
+export async function launchElvesDebugProcess({ executablePath = "", repoRoot = "", replayUrl = "", enableRemoteDebugging = true, timeoutMs = 35000 } = {}) {
+  const exe = findElvesDebugExecutable({ executablePath, repoRoot });
+  if (!exe) {
+    const err = new Error("未找到 target/release-fast/elves-debug.exe，请先在主工作区构建 Elves Debug");
+    err.isEnvError = true;
+    throw err;
+  }
+  if (isElvesDebugRunning()) {
+    const err = new Error("检测到已有 Elves Debug 正在运行，为避免干扰当前窗口已中止启动");
+    err.isEnvError = true;
+    throw err;
+  }
+
+  const endpointPath = path.join(os.homedir(), ".elves-debug", "devtools-endpoint.json");
+  let prevStartedAt = 0;
+  try {
+    prevStartedAt = JSON.parse(readFileSync(endpointPath, "utf8")).startedAtMs || 0;
+  } catch {}
+
+  const args = [];
+  if (replayUrl) args.push(`--replay-url=${replayUrl}`);
+  if (enableRemoteDebugging) args.push("--remote-debugging-port=auto");
+
+  const proc = spawnHidden(exe, args, { stdio: "ignore" });
+  let closed = false;
+
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    try {
+      if (proc.exitCode === null) proc.kill();
+    } catch {}
+    // 等待进程退出，超时后强制终止进程树，防止遗留本会话拉起的 elves-debug.exe 窗口
+    const deadline = Date.now() + 2500;
+    while (proc.exitCode === null && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    if (proc.exitCode === null && process.platform === "win32" && proc.pid) {
+      spawnHiddenSync("taskkill", ["/PID", String(proc.pid), "/T", "/F"], { encoding: "utf8" });
+    }
+  };
+
+  if (!enableRemoteDebugging) {
+    return { executablePath: exe, proc, port: null, pageWsUrl: null, close };
+  }
+
+  try {
+    const deadline = Date.now() + timeoutMs;
+    let endpoint = null;
+    while (Date.now() < deadline) {
+      if (proc.exitCode !== null) {
+        throw new Error(`Elves Debug 提前退出（exitCode=${proc.exitCode}）`);
+      }
+      try {
+        const parsed = JSON.parse(readFileSync(endpointPath, "utf8"));
+        if (parsed.port && parsed.startedAtMs > prevStartedAt) {
+          endpoint = parsed;
+          break;
+        }
+      } catch {}
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+    if (!endpoint) {
+      throw new Error("等待 Elves Debug 远程调试端点就绪超时");
+    }
+
+    const pageTarget = await discoverPageTarget(endpoint.port, 12000);
+    return {
+      executablePath: exe,
+      proc,
+      port: endpoint.port,
+      endpoint,
+      pageTarget,
+      pageWsUrl: pageTarget.webSocketDebuggerUrl,
       close,
     };
   } catch (err) {

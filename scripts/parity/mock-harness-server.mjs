@@ -198,7 +198,7 @@ function resolveWsRpcPath(action) {
   return `/api/read/${clean}`;
 }
 
-export async function startMockHarnessServer({ assetRoot } = {}) {
+export async function startMockHarnessServer({ assetRoot, extraRouteHandler = null, injectScriptSrc = "" } = {}) {
   if (!assetRoot) {
     throw new Error("startMockHarnessServer 必须显式传入 assetRoot");
   }
@@ -649,6 +649,10 @@ export async function startMockHarnessServer({ assetRoot } = {}) {
     const pathname = reqUrl.pathname;
     const method = req.method || "GET";
 
+    if (extraRouteHandler && (await extraRouteHandler(req, res, pathname))) {
+      return;
+    }
+
     if (pathname === "/parity-seed.html") {
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
       res.end("<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'></head><body></body></html>");
@@ -913,6 +917,13 @@ export async function startMockHarnessServer({ assetRoot } = {}) {
       res.setHeader("Content-Security-Policy", buildProductionParityCsp(port, { desktop: state.transportMode === "desktop" }));
       res.setHeader("X-Frame-Options", "DENY");
     }
+    if (injectScriptSrc && (pathname === "/" || pathname === "/index.html")) {
+      const indexPath = path.join(resolvedAssetRoot, "index.html");
+      const html = readFileSync(indexPath, "utf8").replace("</body>", `<script type="module" src="${injectScriptSrc}"></script></body>`);
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(html);
+      return;
+    }
     await serveHarnessStaticAsset(res, pathname, { assetRoot: resolvedAssetRoot, defaultIndex: true });
   });
 
@@ -997,6 +1008,7 @@ export async function startManagerStaticServer({ assetRoot } = {}) {
   const resolvedAssetRoot = path.resolve(assetRoot);
   const server = http.createServer(async (req, res) => {
     const pathname = (req.url || "/").split("?")[0];
+
     if (pathname === "/parity-seed.html") {
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
       res.end("<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'></head><body></body></html>");

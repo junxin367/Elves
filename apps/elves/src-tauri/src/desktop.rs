@@ -188,6 +188,10 @@ struct ClientState {
     // Debug 版运行期间独占持有 `<state_dir>/elves-gui.lock`，防止 `--reset-debug-state` 在窗口打开时停服删库。
     #[cfg(feature = "debug-edition")]
     _debug_gui_lock: Option<std::fs::File>,
+    // 用户要求（OPT-043，仅 Debug 版）：传入 `--replay-url=http://127.0.0.1:<端口>/` 时直接打开回放服务页面，
+    // 跳过本机 Harness 授权、后台守护进程与内置网页包缓存，供观察最新前端构建产物。
+    #[cfg(feature = "debug-edition")]
+    replay_url: Option<Url>,
     settings: Mutex<Settings>,
     home: Mutex<Option<Url>>,
     // 仅本次会话生效的本机回环 WebView2 CDP 调试状态（默认 Disabled，不持久化）。
@@ -527,11 +531,18 @@ async fn open_workspace(app: tauri::AppHandle) -> Result<(), String> {
         }
         // 本机入口与当前客户端为同一可执行文件，且刚经 localProof 与 /api/connect 强验证，
         // 首启直接使用内嵌 builtin 快照免去同步请求 /app-resources.json，后台延迟 8s 静默核对。
-        state
-            .cache
-            .prepare(&url, true)
-            .await
-            .map_err(|error| error.to_string())?;
+        // Debug 回放模式下跳过 cache.prepare，避免被内嵌旧版网页包拦截回放页面。
+        #[cfg(feature = "debug-edition")]
+        let skip_cache_prepare = state.replay_url.is_some();
+        #[cfg(not(feature = "debug-edition"))]
+        let skip_cache_prepare = false;
+        if !skip_cache_prepare {
+            state
+                .cache
+                .prepare(&url, true)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
         // 经主 UI 线程事件循环串行置位 initial_navigation_claimed 并调用 navigate()，
         // 与 native_cache 220ms 延迟任务及 show_startup_page 绝对串行且绝不持锁阻塞主线程。
         let (nav_tx, nav_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
@@ -584,6 +595,11 @@ async fn authorize_workspace(app: &tauri::AppHandle) -> Result<Url, String> {
     let mut identity = state.desktop_identity.lock().await;
     if state.lifecycle.is_exiting() {
         return Err("Elves 正在退出。".into());
+    }
+    #[cfg(feature = "debug-edition")]
+    if let Some(replay_url) = state.replay_url.clone() {
+        *state.home.lock().unwrap() = Some(replay_url.clone());
+        return Ok(replay_url);
     }
     // 用户要求直接进入 Elves：只启动本机 Harness，不读取远程地址、不打开远程开关、不要求访问密钥。
     // service_admin_request 内部已统一完成 ensure_running_endpoint 与直连发包，省去前置重复 /health。
@@ -3289,6 +3305,7 @@ fn create_client_window(
 
 pub fn run(
     remote_debugging_port_spec: Option<crate::devtools_debug::RemoteDebuggingPortArg>,
+    #[cfg(feature = "debug-edition")] replay_url: Option<Url>,
 ) -> anyhow::Result<()> {
     let last_devtools_port = match crate::devtools_debug::load_last_port() {
         Ok(port) => port,
@@ -3403,10 +3420,16 @@ pub fn run(
             let cache = ResourceCache::new(directory.join("web-resources"))?;
             let (cache_ready_tx, cache_ready_rx) = tokio::sync::watch::channel(false);
             let desktop_updates = Arc::new(DesktopUpdateCoordinator::new(directory.clone()));
+            #[cfg(feature = "debug-edition")]
+            let replay_mode = replay_url.is_some();
+            #[cfg(not(feature = "debug-edition"))]
+            let replay_mode = false;
             app.manage(ClientState {
                 directory: directory.clone(),
                 #[cfg(feature = "debug-edition")]
                 _debug_gui_lock: debug_gui_lock,
+                #[cfg(feature = "debug-edition")]
+                replay_url,
                 settings: Mutex::new(settings.clone()),
                 home: Mutex::new(None),
                 devtools_debug_state: Mutex::new(DevtoolsDebugState::Disabled),
@@ -3453,10 +3476,12 @@ pub fn run(
                 enable_ai_devtools(app.handle(), spec);
             }
             let startup_app = app.handle().clone();
-            let client = app.handle().clone();
-            tauri::async_runtime::spawn(elves_harness::supervise_desktop_service(move || {
-                !client.state::<ClientState>().lifecycle.is_exiting()
-            }));
+            if !replay_mode {
+                let client = app.handle().clone();
+                tauri::async_runtime::spawn(elves_harness::supervise_desktop_service(move || {
+                    !client.state::<ClientState>().lifecycle.is_exiting()
+                }));
+            }
             tauri::async_runtime::spawn(async move {
                 let _ = open_workspace(startup_app).await;
             });
@@ -3930,6 +3955,8 @@ mod tests {
             directory: dir.path().to_path_buf(),
             #[cfg(feature = "debug-edition")]
             _debug_gui_lock: None,
+            #[cfg(feature = "debug-edition")]
+            replay_url: None,
             settings: Mutex::new(Settings::default()),
             home: Mutex::new(None),
             devtools_debug_state: Mutex::new(DevtoolsDebugState::Disabled),

@@ -453,9 +453,22 @@ pub fn run() {
                 std::process::exit(1);
             }
         };
+    #[cfg(all(windows, feature = "debug-edition"))]
+    let replay_url_spec = match crate::devtools_debug::parse_replay_url_spec(std::env::args()) {
+        Ok(spec) => spec,
+        Err(error) => {
+            crate::desktop::show_startup_error(&error.to_string());
+            std::process::exit(1);
+        }
+    };
     // 本地代理拉起与守护已移入 desktop::run() 单实例门禁与建窗之后的异步任务，
     // 避免单实例唤回白跑端口探测，也避免启动主线程被临时 Tokio Runtime 与代理检查同步阻塞。
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "debug-edition"))]
+    if let Err(error) = crate::desktop::run(remote_debugging_port_spec, replay_url_spec) {
+        crate::desktop::show_startup_error(&error.to_string());
+        std::process::exit(1);
+    }
+    #[cfg(all(windows, not(feature = "debug-edition")))]
     if let Err(error) = crate::desktop::run(remote_debugging_port_spec) {
         crate::desktop::show_startup_error(&error.to_string());
         std::process::exit(1);

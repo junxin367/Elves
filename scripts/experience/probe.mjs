@@ -1,0 +1,698 @@
+// 会话体验自动检查：页面内逐帧探针与帧/位移/出字/代码上色分析（不依赖测试框架）。
+
+export const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+export const pct = (arr, p) => {
+  if (!arr.length) return null;
+  const sorted = [...arr].sort((a, b) => a - b);
+  return sorted[Math.min(sorted.length - 1, Math.round((sorted.length - 1) * p))];
+};
+
+export const round1 = v => (v === null || v === undefined || !Number.isFinite(v) ? null : Math.round(v * 10) / 10);
+
+/**
+ * 估算 Markdown 正文渲染为页面可见文本后的非空白字符数（剥离块级/行内语法标记，不删正文内容）。
+ * 用于 E1/E2b/E11 同口径核验“最后画出来的正文字数 ≥ 录制正文的 95%”，避免 Markdown 语法符造成误报。
+ */
+export function expectedVisibleMarkdownChars(md) {
+  const lines = String(md || "")
+    .replace(/\r\n/g, "\n")
+    .split("\n");
+  let inFence = false;
+  const kept = [];
+  for (const line of lines) {
+    if (/^\s*```/.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) {
+      kept.push(line);
+      continue;
+    }
+    if (/^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/.test(line)) continue;
+    let s = line;
+    if (/^\s*#{1,6}\s+/.test(s)) {
+      s = s.replace(/^\s*#{1,6}\s+/, "");
+    } else {
+      s = s
+        .replace(/^\s*>\s?/, "")
+        .replace(/^\s*[-*+]\s+/, "")
+        .replace(/^\s*\d+\.\s+/, "");
+    }
+    s = s.replace(/\*\*|__|~~|`/g, "").replace(/\|/g, " ");
+    kept.push(s);
+  }
+  return kept.join("").replace(/\s+/g, "").length;
+}
+
+/** 构造统一检查结果；只要有未成立的前置条件，结论即为“没测到”，不受“允许暂时不通过”名单影响。 */
+export function makeCheckResult({
+  id,
+  target,
+  device,
+  passed = false,
+  unmeasuredReasons = [],
+  preconditions = null,
+  value = null,
+  limit = null,
+  summary = "",
+  rerunCmd = "",
+  retryable = false,
+  details = [],
+}) {
+  const reasons = unmeasuredReasons.filter(Boolean);
+  if (reasons.length > 0) {
+    return {
+      id,
+      target,
+      device,
+      status: "unmeasured",
+      passed: false,
+      retryable: false,
+      unmeasuredReasons: reasons,
+      preconditions,
+      value,
+      limit,
+      summary: `未满足前置条件：${reasons.join("；")}`,
+      details,
+      rerunCmd,
+    };
+  }
+  return {
+    id,
+    target,
+    device,
+    status: passed ? "passed" : "failed",
+    passed: Boolean(passed),
+    retryable: Boolean(retryable),
+    unmeasuredReasons: [],
+    preconditions,
+    value,
+    limit,
+    summary,
+    details,
+    rerunCmd,
+  };
+}
+
+export function frameStats(frames) {
+  const diffs = [];
+  for (let i = 1; i < frames.length; i += 1) {
+    const dt = frames[i].t - frames[i - 1].t;
+    if (dt > 0) diffs.push(dt);
+  }
+  if (!diffs.length) {
+    return { frames: 0, avgFps: 0, medianMs: 0, p95Ms: 0, maxMs: 0, slowFramePct: 0, over50MsCount: 0 };
+  }
+  const total = diffs.reduce((a, b) => a + b, 0);
+  return {
+    frames: diffs.length,
+    avgFps: round1((diffs.length * 1000) / Math.max(1, total)),
+    medianMs: round1(pct(diffs, 0.5)),
+    p95Ms: round1(pct(diffs, 0.95)),
+    maxMs: round1(Math.max(...diffs)),
+    slowFramePct: round1((100 * diffs.filter(x => x > 20).length) / diffs.length),
+    over50MsCount: diffs.filter(x => x > 50).length,
+  };
+}
+
+/**
+ * 注入真实工作区页面的轻量探针。
+ * 约束（检查项.md 第 3 节）：所有离底、位移与代码上色采样都在这一帧排版完成后通过 user-blocking 任务执行，
+ * 不在内容更新与浏览器排版之间采样。
+ */
+export const PROBE_SOURCE = `(() => {
+  if (window.__ux) return;
+  const P = (window.__ux = {
+    on: false,
+    light: false,
+    names: false,
+    answerIds: [],
+    trackCodeColor: false,
+    watch: null,
+    frames: [],
+    long: [],
+    shifts: [],
+    commits: [],
+    errors: [],
+    ids: new WeakMap(),
+    nextId: 1,
+  });
+  const idOf = el => {
+    let id = P.ids.get(el);
+    if (!id) {
+      id = P.nextId++;
+      P.ids.set(el, id);
+    }
+    return id;
+  };
+  let rid = 0;
+  const countWork = fiber => {
+    let n = 0;
+    let rootWorked = false;
+    const stack = [[fiber, false]];
+    const names = P.names ? new Map() : null;
+    const origins = P.names ? new Map() : null;
+    while (stack.length) {
+      const [f, up] = stack.pop();
+      if (!f) continue;
+      const fn = f.tag === 0 || f.tag === 11 || f.tag === 14 || f.tag === 15 || f.tag === 1;
+      const worked = fn && (f.flags & 1) !== 0;
+      if (worked && (f.alternate === null || f.alternate !== f)) {
+        n += 1;
+        if (f.memoizedProps && typeof f.memoizedProps === "object" && "hostDeps" in f.memoizedProps) {
+          rootWorked = true;
+        }
+        if (names) {
+          const nm =
+            (f.type && (f.type.displayName || f.type.name || (f.type.type && f.type.type.name) || (f.type.render && f.type.render.name))) || "?";
+          names.set(nm, (names.get(nm) || 0) + 1);
+          if (!up) origins.set(nm, (origins.get(nm) || 0) + 1);
+        }
+      }
+      if (f.sibling) stack.push([f.sibling, up]);
+      if (f.child && (f.alternate === null || f.child !== f.alternate.child)) {
+        stack.push([f.child, up || (worked && (f.alternate === null || f.alternate !== f))]);
+      }
+    }
+    return { n, rootWorked, names, origins };
+  };
+  window.__REACT_DEVTOOLS_GLOBAL_HOOK__ = {
+    renderers: new Map(),
+    supportsFiber: true,
+    isDisabled: false,
+    inject(r) {
+      rid += 1;
+      this.renderers.set(rid, r);
+      return rid;
+    },
+    onCommitFiberRoot(_id, root) {
+      if (!P.on) return;
+      const t = performance.now();
+      if (P.light) {
+        P.commits.push([t, 0, null, null, false]);
+        return;
+      }
+      const w = countWork(root.current);
+      P.commits.push([
+        t,
+        w.n,
+        w.names ? [...w.names].sort((a, b) => b[1] - a[1]).slice(0, 14) : null,
+        w.origins ? [...w.origins.keys()] : null,
+        w.rootWorked,
+      ]);
+    },
+    onCommitFiberUnmount() {},
+    onPostCommitFiberRoot() {},
+    onScheduleFiberRoot() {},
+    setStrictMode() {},
+    checkDCE() {},
+  };
+  addEventListener("error", e => {
+    const msg = String(e.message || "");
+    if (!msg.includes("ResizeObserver loop")) P.errors.push(msg);
+  });
+  try {
+    new PerformanceObserver(l => {
+      if (P.on) for (const e of l.getEntries()) P.long.push([e.startTime, e.duration]);
+    }).observe({ type: "longtask" });
+  } catch {}
+  try {
+    new PerformanceObserver(l => {
+      if (P.on) for (const e of l.getEntries()) P.shifts.push([e.startTime, e.value]);
+    }).observe({ type: "layout-shift" });
+  } catch {}
+
+  const visible = el => {
+    if (!el || !el.isConnected) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const st = getComputedStyle(el);
+    return st.display !== "none" && st.visibility !== "hidden" && Number(st.opacity) > 0.05;
+  };
+  const ancestorShown = (el, stopAt) => {
+    for (let cur = el; cur && cur !== stopAt; cur = cur.parentElement) {
+      if (cur.nodeType !== 1) continue;
+      const st = getComputedStyle(cur);
+      if (st.display === "none" || st.visibility === "hidden" || Number(st.opacity) <= 0.05) return false;
+    }
+    return true;
+  };
+  P.visible = visible;
+  P.readerWidth = () => {
+    const p = document.querySelector(".workspace-reader");
+    if (!p) return 0;
+    const st = getComputedStyle(p);
+    if (st.display === "none" || st.visibility === "hidden") return 0;
+    const r = p.getBoundingClientRect();
+    const visibleRightSpan = Math.max(0, innerWidth - r.left);
+    return Math.round(Math.max(0, Math.min(r.width, visibleRightSpan)));
+  };
+  P.visibleTextNoWs = root => {
+    if (!root || !visible(root)) return 0;
+    let total = 0;
+    const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    while (w.nextNode()) {
+      const n = w.currentNode;
+      const text = (n.data || "").replace(/\\s+/g, "");
+      if (!text) continue;
+      const parent = n.parentElement;
+      if (!parent) continue;
+      if (parent.closest("button, .code-block-header, .code-block-toolbar")) continue;
+      if (!ancestorShown(parent, root.parentElement)) continue;
+      const pr = parent.getBoundingClientRect();
+      if (pr.width <= 0 || pr.height <= 0) continue;
+      total += text.length;
+    }
+    return total;
+  };
+  P.finalVisibleAnswerChars = answerIds => {
+    const s = P.scroller();
+    if (!s || !Array.isArray(answerIds) || !answerIds.length) return 0;
+    const list = s.querySelector('[data-role="virtual-transcript-list"]');
+    const rowNodes = list ? list.querySelectorAll(":scope > [data-index]") : s.querySelectorAll(".message[data-item-id]");
+    let total = 0;
+    for (const row of rowNodes) {
+      const id = row.getAttribute("data-row-id") || row.dataset.itemId || "";
+      if (!answerIds.includes(id) || !visible(row)) continue;
+      const md = row.querySelector(".markdown");
+      total += P.visibleTextNoWs(md || row);
+    }
+    return total;
+  };
+  P.hasThinkingRow = s => {
+    if (!s) return false;
+    const box = s.getBoundingClientRect();
+    for (const el of s.querySelectorAll('[data-thinking="true"], .thinking-group, .thinking-status, [data-role="pending-steering-indicator"], .command-group, [role="status"]')) {
+      if (!visible(el)) continue;
+      const r = el.getBoundingClientRect();
+      if (r.bottom <= box.top || r.top >= box.bottom) continue;
+      if (
+        el.getAttribute("data-thinking") === "true" ||
+        el.classList.contains("thinking-group") ||
+        el.classList.contains("thinking-status") ||
+        el.getAttribute("data-role") === "pending-steering-indicator" ||
+        (el.innerText || "").includes("正在思考")
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+  P.scroller = () => {
+    for (const pane of document.querySelectorAll('.conversation-pane[data-pane-kind="main"]')) {
+      if (!visible(pane)) continue;
+      const s = pane.querySelector('[role="log"]');
+      if (s && visible(s)) return s;
+    }
+    const old = document.querySelector("#messages");
+    return old && visible(old) ? old : null;
+  };
+
+  const sampleCodeLines = row => {
+    const pre = row.querySelector("pre");
+    if (!pre || !visible(pre)) return null;
+    const code = pre.querySelector("code") || pre;
+    const out = [];
+    let acc = "";
+    let col = 0;
+    const walk = (node, colored) => {
+      if (node.nodeType === 3) {
+        for (const ch of node.data) {
+          if (ch === "\\n") {
+            out.push([acc.trim().length, col]);
+            acc = "";
+            col = 0;
+          } else {
+            acc += ch;
+            if (colored && ch.trim()) col += 1;
+          }
+        }
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      const nextColored =
+        colored ||
+        (/elves-hl-|shiki/.test(String(node.className || "")) && node.tagName === "SPAN") ||
+        Boolean(node.style && node.style.color);
+      for (const child of node.childNodes) walk(child, nextColored);
+    };
+    walk(code, false);
+    if (acc) out.push([acc.trim().length, col]);
+    return out;
+  };
+
+  const sampleTurn = s => {
+    const box = s.getBoundingClientRect();
+    const list = s.querySelector('[data-role="virtual-transcript-list"]');
+    const rowNodes = list ? list.querySelectorAll(":scope > [data-index]") : s.querySelectorAll(".message[data-item-id]");
+    const blocks = [];
+    const rows = [];
+    let answer = 0;
+    let colored = 0;
+    let codeLines = null;
+    for (const row of rowNodes) {
+      const id = row.getAttribute("data-row-id") || row.dataset.itemId || "";
+      const r = row.getBoundingClientRect();
+      const rowShown = visible(row);
+      if (rowShown && r.bottom > box.top && r.top < box.bottom) {
+        rows.push([id, +(r.top - box.top).toFixed(1), +r.height.toFixed(1)]);
+      }
+      if (id === "u" || row.querySelector(".user-bubble")) continue;
+      if (!rowShown || r.bottom < box.top || r.top > box.bottom) continue;
+      const isAnswer = P.answerIds.includes(id);
+      if (isAnswer) {
+        const md = row.querySelector(".markdown");
+        const contentShown = md ? visible(md) : true;
+        if (contentShown) {
+          answer += (md || row).textContent.length;
+          colored += row.querySelectorAll('span[class*="elves-hl-"]').length;
+          if (P.trackCodeColor && !codeLines) codeLines = sampleCodeLines(row);
+        }
+      }
+      for (const b of row.querySelectorAll(list ? ".md-block, .code-block, .markdown > .table-scroll, .command-group" : "p, li, h1, h2, h3, table, pre")) {
+        if (!visible(b)) continue;
+        const q = b.getBoundingClientRect();
+        if (q.bottom < box.top || q.top > box.bottom) continue;
+        blocks.push([idOf(b), isAnswer ? 1 : 0, +(q.top - box.top).toFixed(1), +q.height.toFixed(1), b.textContent.length, b.textContent.slice(0, 24)]);
+      }
+    }
+    const lastRow = [...rowNodes].filter(visible).at(-1);
+    const blankPx = lastRow ? +(box.bottom - lastRow.getBoundingClientRect().bottom).toFixed(1) : 0;
+    const shrinkBuf = parseFloat(getComputedStyle(s).getPropertyValue("--messages-shrink-buffer")) || 0;
+    return {
+      blocks,
+      rows,
+      answer,
+      colored,
+      codeLines,
+      thinking: P.hasThinkingRow(s),
+      off: +(s.scrollHeight - s.clientHeight - s.scrollTop).toFixed(2),
+      blankPx,
+      shrinkBuf: +shrinkBuf.toFixed(1),
+    };
+  };
+
+  const sample = t => {
+    const s = P.scroller();
+    const f = { t, now: performance.now() };
+    if (s) {
+      const box = s.getBoundingClientRect();
+      f.st = s.scrollTop;
+      f.sh = s.scrollHeight;
+      f.ch = s.clientHeight;
+      f.w = box.width;
+      f.rw = P.readerWidth();
+      f.off = +(s.scrollHeight - s.clientHeight - s.scrollTop).toFixed(2);
+      const pane = s.closest(".conversation-pane");
+      f.thread = pane ? pane.getAttribute("data-thread-id") : (/thread=([^&]+)/.exec(location.hash) || [])[1] || location.hash;
+      const list = s.querySelector('[data-role="virtual-transcript-list"]');
+      f.n = list ? list.querySelectorAll(":scope > [data-index]").length : s.querySelectorAll(".message[data-item-id]").length;
+      if (P.answerIds.length > 0) {
+        f.turn = sampleTurn(s);
+      }
+    }
+    if (P.watch) f.watch = P.watch();
+    P.frames.push(f);
+  };
+
+  const post =
+    window.scheduler && typeof window.scheduler.postTask === "function"
+      ? fn => window.scheduler.postTask(fn, { priority: "user-blocking" })
+      : fn => setTimeout(fn, 0);
+
+  const loop = t => {
+    if (!P.on) return;
+    requestAnimationFrame(loop);
+    if (P.light) {
+      P.frames.push({ t });
+    } else {
+      post(() => {
+        if (P.on) sample(t);
+      });
+    }
+  };
+
+  P.start = ({ light = false, names = false, answerIds = [], trackCodeColor = false } = {}) => {
+    P.light = Boolean(light);
+    P.names = Boolean(names);
+    P.answerIds = Array.isArray(answerIds) ? [...answerIds] : [];
+    P.trackCodeColor = Boolean(trackCodeColor);
+    P.frames = [];
+    P.long = [];
+    P.shifts = [];
+    P.commits = [];
+    P.on = true;
+    requestAnimationFrame(loop);
+  };
+
+  P.stop = () => {
+    P.on = false;
+    return { frames: P.frames, long: P.long, shifts: P.shifts, commits: P.commits, errors: P.errors };
+  };
+})();`;
+
+/**
+ * 分析一轮真实录制回放的逐帧数据，同时提取：
+ * - E1①②（每次出现字数按 16.7ms 折算、连续超过 stallGapFrames 帧无新字占比，排除原生 ≥400ms 间隔段落）
+ * - E1③（纯文字版每个字到达→绘制延迟，当 plainMode=true 时准确）
+ * - E2a（出字阶段上方内容最大向下位移）
+ * - E2b（结束阶段正文最大向下/向上位移、结束 1 秒后底部空白与缓冲）
+ * - E3（代码行上色延迟帧数、已上色又变无色次数、结束时正文重建块数）
+ * - E11（出字+结束期间 React 重算组件总数）
+ */
+export function analyzeTurnReplay({
+  frames,
+  commits,
+  marks,
+  arrivals,
+  pageOffset,
+  answerLength,
+  arrivalSpanMs,
+  bigGapWindows = [],
+  stallGapFrames = 6,
+  plainMode = false,
+}) {
+  const phaseOf = t => marks.reduce((label, m) => (m[1] <= t + 1 ? m[0] : label), "准备");
+  const sampleAt = f => f.now ?? f.t;
+  const typing = frames.filter(f => phaseOf(sampleAt(f)) === "出字");
+  const ending = frames.filter(f => phaseOf(sampleAt(f)) === "结束");
+
+  // 逐帧块位移、重建、整块掉色与前提条件统计（E2a 切换配对块、E2b 结束前后正文块配对帧数）
+  let typingMaxDownPx = 0;
+  let typingMaxUpPx = 0;
+  let endMaxDownPx = 0;
+  let endMaxUpPx = 0;
+  let endRebuiltBlocks = 0;
+  let colorDropped = 0;
+  let sawThinkingRow = false;
+  let sawFirstAnswerChar = false;
+  let switchTransitionMatchedBlocks = 0;
+  let capturedSwitchTransition = false;
+  let endMatchedAnswerBlockFrames = 0;
+
+  const endMarkT = marks.find(m => m[0] === "结束")?.[1] ?? 0;
+
+  let prevTurn = null;
+  let prevAnswerLen = 0;
+  for (const f of frames) {
+    const w = f.turn;
+    if (!w) continue;
+    if (w.thinking) sawThinkingRow = true;
+    if (w.answer > 0) sawFirstAnswerChar = true;
+    const sampleT = sampleAt(f);
+    const phase = phaseOf(sampleT);
+    if (prevTurn) {
+      const byId = new Map(prevTurn.blocks.map(b => [b[0], b]));
+      const byText = new Map(prevTurn.blocks.map(b => [`${b[4]}|${b[5]}`, b]));
+      const dys = [];
+      let swapped = 0;
+      let matchedAnswerBlocks = 0;
+      for (const b of w.blocks) {
+        const old = byId.get(b[0]);
+        if (old && old[4] === b[4] && Math.abs(old[3] - b[3]) < 0.6) {
+          dys.push(b[2] - old[2]);
+          if (b[1] === 1) matchedAnswerBlocks += 1;
+        } else if (!old) {
+          const same = byText.get(`${b[4]}|${b[5]}`);
+          if (same) {
+            swapped += 1;
+            dys.push(b[2] - same[2]);
+            if (b[1] === 1) matchedAnswerBlocks += 1;
+          }
+        }
+      }
+      if (!capturedSwitchTransition && prevAnswerLen === 0 && w.answer > 0) {
+        capturedSwitchTransition = true;
+        switchTransitionMatchedBlocks = dys.length;
+      }
+      const dy = dys.length ? dys.sort((a, b) => a - b)[Math.floor(dys.length / 2)] : 0;
+      if (phase === "出字") {
+        if (dy > typingMaxDownPx) typingMaxDownPx = dy;
+        if (-dy > typingMaxUpPx) typingMaxUpPx = -dy;
+      } else if (phase === "结束") {
+        if (dy > endMaxDownPx) endMaxDownPx = dy;
+        if (-dy > endMaxUpPx) endMaxUpPx = -dy;
+        endRebuiltBlocks += swapped;
+        if (matchedAnswerBlocks > 0 && sampleT <= endMarkT + 1050) {
+          endMatchedAnswerBlockFrames += 1;
+        }
+      }
+      if (prevTurn.colored > 20 && w.colored < prevTurn.colored * 0.5) {
+        colorDropped += 1;
+      }
+    }
+    prevTurn = w;
+    prevAnswerLen = w.answer;
+  }
+
+  // E1①：每次出现字数，按这一帧的帧间隔折算到每 16.7ms
+  // E1②：连续超过 stallGapFrames 帧无新字的帧占比（排除录制本身相邻推送间隔 ≥ 400ms 的时间窗口）
+  const inBigGap = frameT => {
+    const nodeT = frameT - pageOffset;
+    return bigGapWindows.some(([start, end]) => nodeT >= start - 10 && nodeT <= end + 30);
+  };
+  const scaledJumps = [];
+  const rawJumps = [];
+  const changeIndices = [];
+  let prevLen = null;
+  let prevFrameT = null;
+  for (let i = 0; i < typing.length; i += 1) {
+    const f = typing[i];
+    const len = f.turn?.answer;
+    if (len === undefined) continue;
+    if (prevLen !== null && len > prevLen) {
+      const delta = len - prevLen;
+      const frameDt = prevFrameT !== null ? Math.max(16.7, f.t - prevFrameT) : 16.7;
+      rawJumps.push(delta);
+      scaledJumps.push(delta * (16.7 / frameDt));
+      changeIndices.push(i);
+    }
+    prevLen = len;
+    prevFrameT = f.t;
+  }
+
+  let eligibleFrames = 0;
+  let stalledFrames = 0;
+  if (changeIndices.length >= 2) {
+    const firstChange = changeIndices[0];
+    const lastChange = changeIndices.at(-1);
+    const changeSet = new Set(changeIndices);
+    let silentRun = 0;
+    for (let i = firstChange + 1; i <= lastChange; i += 1) {
+      const excluded = inBigGap(typing[i].t);
+      if (changeSet.has(i)) {
+        if (silentRun > stallGapFrames) stalledFrames += silentRun;
+        silentRun = 0;
+        if (!excluded) eligibleFrames += 1;
+      } else if (!excluded) {
+        eligibleFrames += 1;
+        silentRun += 1;
+      }
+    }
+    if (silentRun > stallGapFrames) stalledFrames += silentRun;
+  }
+
+  // E1③：每个字从到达页面到画出来的延迟；R7 要求结束时还没画出来的字按“结束时刻 − 到达时刻”计入
+  const shownMax = Math.max(1, ...frames.map(f => f.turn?.answer ?? 0));
+  const lags = [];
+  if (arrivals.length > 0) {
+    let seen = 0;
+    for (const f of typing) {
+      const n = f.turn?.answer ?? 0;
+      for (; seen < n; seen += 1) {
+        const srcPos = plainMode ? seen + 1 : ((seen + 1) * answerLength) / shownMax;
+        const hit = arrivals.find(a => a[1] >= srcPos - 0.5);
+        if (hit) lags.push(Math.max(0, f.t - pageOffset - hit[0]));
+      }
+    }
+    if (plainMode && seen < answerLength) {
+      const endNodeT = endMarkT > 0 ? endMarkT - pageOffset : (frames.at(-1)?.t ?? 0) - pageOffset;
+      for (; seen < answerLength; seen += 1) {
+        const srcPos = seen + 1;
+        const hit = arrivals.find(a => a[1] >= srcPos - 0.5);
+        if (hit) lags.push(Math.max(0, endNodeT - hit[0]));
+      }
+    }
+  }
+
+  // E3：代码行首次出现与首次上色延迟（按时间折算帧数）及已上色又变无色次数
+  const lineFirstAt = new Map();
+  const lineColoredAt = new Map();
+  let codeRevertedCount = 0;
+  let prevLines = null;
+  for (const f of frames) {
+    const lines = f.turn?.codeLines;
+    if (!lines) continue;
+    lines.forEach(([len, col], idx) => {
+      if (len < 12) return;
+      if (!lineFirstAt.has(idx)) lineFirstAt.set(idx, f.t);
+      if (col > 0) {
+        if (!lineColoredAt.has(idx)) lineColoredAt.set(idx, f.t);
+      } else if (prevLines?.[idx]?.[1] > 0) {
+        codeRevertedCount += 1;
+      }
+    });
+    prevLines = lines;
+  }
+  const codeLagFrames = [];
+  for (const [idx, firstT] of lineFirstAt.entries()) {
+    const coloredT = lineColoredAt.get(idx);
+    if (coloredT !== undefined) {
+      codeLagFrames.push(Math.max(0, (coloredT - firstT) / 16.7));
+    } else {
+      codeLagFrames.push(999);
+    }
+  }
+
+  // E2b：结束前一帧、结束 1 秒后正文块可见性与底部空白/缓冲
+  const preEndFrame = frames.filter(f => sampleAt(f) < endMarkT && f.turn).at(-1) ?? null;
+  const preEndHasAnswerBlock = Boolean(preEndFrame?.turn?.blocks?.some(b => b[1] === 1));
+  const settledFrames = ending.filter(f => sampleAt(f) >= endMarkT + 1000 && f.turn);
+  const settledFinalTurn = settledFrames.at(-1)?.turn ?? null;
+  const postEnd1sHasAnswerBlock = Boolean(settledFinalTurn?.blocks?.some(b => b[1] === 1));
+  const finalTurn = settledFinalTurn ?? ending.at(-1)?.turn ?? prevTurn;
+  const endSettledBlankPx = finalTurn ? Math.max(0, finalTurn.blankPx) : 0;
+  const endSettledOffPx = finalTurn ? Math.max(0, finalTurn.off) : 0;
+  const endSettledBufPx = finalTurn ? Math.max(0, finalTurn.shrinkBuf) : 0;
+
+  // E11：出字阶段的重算组件总数（排除过程步骤阶段，与检查项“一段回答”口径一致）
+  const typingStartT = marks.find(m => m[0] === "出字")?.[1] ?? 0;
+  const typingCommits = commits.filter(c => c[0] >= typingStartT && c[0] <= endMarkT + 50);
+  const answerRecomputeTotal = typingCommits.reduce((sum, c) => sum + (c[1] || 0), 0);
+
+  const arrivalPerFrame = answerLength / (Math.max(1, arrivalSpanMs) / 16.7);
+
+  return {
+    arrivalPerFrame: round1(arrivalPerFrame),
+    jumpMedian: round1(pct(scaledJumps, 0.5) ?? 0),
+    jumpP95: round1(pct(scaledJumps, 0.95) ?? 0),
+    rawJumpMedian: round1(pct(rawJumps, 0.5) ?? 0),
+    rawJumpP95: round1(pct(rawJumps, 0.95) ?? 0),
+    typingNewCharFrames: changeIndices.length,
+    stallRatioPct: round1((stalledFrames / Math.max(1, eligibleFrames)) * 100),
+    lagMedianMs: Math.round(pct(lags, 0.5) ?? 0),
+    lagP95Ms: Math.round(pct(lags, 0.95) ?? 0),
+    typingMaxDownPx: round1(typingMaxDownPx),
+    typingMaxUpPx: round1(typingMaxUpPx),
+    sawThinkingRow,
+    sawFirstAnswerChar,
+    switchTransitionMatchedBlocks,
+    endMaxDownPx: round1(endMaxDownPx),
+    endMaxUpPx: round1(endMaxUpPx),
+    preEndHasAnswerBlock,
+    postEnd1sHasAnswerBlock,
+    endMatchedAnswerBlockFrames,
+    endSettledBlankPx: round1(endSettledBlankPx),
+    endSettledOffPx: round1(endSettledOffPx),
+    endSettledBufPx: round1(endSettledBufPx),
+    endRebuiltBlocks,
+    codeLineCount: lineFirstAt.size,
+    codeLagP95Frames: round1(pct(codeLagFrames, 0.95) ?? 0),
+    codeLagMedianFrames: round1(pct(codeLagFrames, 0.5) ?? 0),
+    codeRevertedCount: codeRevertedCount + colorDropped,
+    answerRecomputeTotal,
+    answerCommitCount: typingCommits.length,
+    frameStats: frameStats(typing),
+  };
+}

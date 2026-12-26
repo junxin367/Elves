@@ -1,0 +1,785 @@
+// 会话体验自动检查统一入口（阶段 0 起）。
+// 参数：
+//   无参数               构建当前目录，跑全部检查项、全部实例和端
+//   --staged             导出暂存区至 temp/experience-staged-<pid>/，构建并测暂存区产物；同内容指纹命中则直接放行
+//   --assets <目录>      不构建，直接测指定 assets/harness
+//   --only <编号,编号>   只跑这几项（如 E1,E2b,E6,E20）
+//   --jobs <N>           同时最多开几个浏览器，默认 8
+//   --fps [--debug]      只测帧率（单场景串行 3 轮取中位；--debug 在 Elves Debug 窗口里量）
+//   --limits-base <文件> 指定和哪份 limits.json 比较，默认 HEAD 里的 limits.json
+//   --fixtures <目录>    指定录制文件目录，默认 scripts/experience/fixtures
+
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { spawnHidden, spawnHiddenSync } from "../hidden-process.mjs";
+import { runPushContractCheck } from "./contract.mjs";
+import { makeCheckResult } from "./probe.mjs";
+import { REPO_ROOT } from "./replay.mjs";
+import { runE10 } from "./scenarios/e10.mjs";
+import { runE11ColdOpen, runE11Typing } from "./scenarios/e11-extra.mjs";
+import { runE12 } from "./scenarios/e12.mjs";
+import { runE13 } from "./scenarios/e13.mjs";
+import { runE14 } from "./scenarios/e14.mjs";
+import { runE15 } from "./scenarios/e15.mjs";
+import { runE2b } from "./scenarios/e2b.mjs";
+import { runE4a, runE4b } from "./scenarios/e4.mjs";
+import { runE5 } from "./scenarios/e5.mjs";
+import { runE6 } from "./scenarios/e6.mjs";
+import { runE7 } from "./scenarios/e7.mjs";
+import { runE8 } from "./scenarios/e8.mjs";
+import { runE9 } from "./scenarios/e9.mjs";
+import { evaluateE1, runAgyNoThoughtE2a, runPlainBundle, runPlainLagE1 } from "./scenarios/turn-plain.mjs";
+
+const DEFAULT_JOBS = 8;
+const KNOWN_ONLY_IDS = new Set([
+  "E1",
+  "E2a",
+  "E2b",
+  "E2b①",
+  "E2b②",
+  "E2b③",
+  "E3",
+  "E4",
+  "E4a",
+  "E4b",
+  "E5",
+  "E6",
+  "E7",
+  "E8",
+  "E9",
+  "E10",
+  "E11",
+  "E12",
+  "E13",
+  "E14",
+  "E15",
+  "E20",
+]);
+
+function parseArgs(argv) {
+  const get = name => {
+    const idx = argv.indexOf(`--${name}`);
+    return idx >= 0 ? argv[idx + 1] : null;
+  };
+  const onlyRaw = get("only");
+  let only = null;
+  if (argv.includes("--only")) {
+    const list = (onlyRaw || "")
+      .split(",")
+      .map(s => s.trim())
+      .filter(Boolean);
+    const unknown = list.filter(id => !KNOWN_ONLY_IDS.has(id));
+    if (list.length === 0 || unknown.length > 0) {
+      const err = new Error(
+        list.length === 0 ? "--only 缺少检查编号" : `--only 包含未知检查编号：${unknown.join("、")}（合法编号：${[...KNOWN_ONLY_IDS].join(", ")}）`,
+      );
+      err.isEnvError = true;
+      throw err;
+    }
+    only = new Set(list);
+  }
+  const jobsRaw = get("jobs");
+  let jobs = DEFAULT_JOBS;
+  if (jobsRaw !== null) {
+    const parsed = Number(jobsRaw);
+    if (!Number.isInteger(parsed) || parsed < 1) {
+      const err = new Error(`--jobs 参数必须是 ≥ 1 的整数，收到：${jobsRaw}`);
+      err.isEnvError = true;
+      throw err;
+    }
+    jobs = parsed;
+  }
+  return {
+    staged: argv.includes("--staged"),
+    fromStagedExport: get("from-staged-export"),
+    origRoot: get("orig-root"),
+    fps: argv.includes("--fps"),
+    debug: argv.includes("--debug"),
+    assets: get("assets"),
+    fixtures: get("fixtures"),
+    limitsBase: get("limits-base"),
+    jobs,
+    only,
+  };
+}
+
+function matchOnly(onlySet, id) {
+  if (!onlySet) return true;
+  if (onlySet.has(id)) return true;
+  if (id.startsWith("E2b") && onlySet.has("E2b")) return true;
+  if (id.startsWith("E4") && onlySet.has("E4")) return true;
+  return false;
+}
+
+/** 与 lefthook.yml experience-check 完全一致的触发路径匹配（用于指纹计算）。 */
+function isExperienceTriggerPath(relPath) {
+  const p = relPath.replaceAll("\\", "/");
+  if (p.startsWith("apps/elves-workspace/src/pages/")) return false;
+  if (p.startsWith("assets/harness/app/") || p.startsWith("assets/harness/management/") || p.startsWith("assets/harness/vendor/")) return false;
+  if (p.startsWith("apps/elves-workspace/src/")) return true;
+  if (p === "apps/elves-workspace/vite.config.ts") return true;
+  if (p.startsWith("packages/elves-ui/src/")) return true;
+  if (p.startsWith("assets/harness/") && /\.(js|css)$/.test(p)) return true;
+  if (p.startsWith("scripts/experience/")) return true;
+  if (p === "scripts/parity/mock-harness-server.mjs") return true;
+  if (p === "package-lock.json") return true;
+  return false;
+}
+
+function computeStagedFingerprint(root) {
+  const res = spawnHiddenSync("git", ["-c", "core.quotepath=false", "--no-pager", "ls-files", "-s"], {
+    cwd: root,
+    encoding: "utf8",
+    maxBuffer: 32 * 1024 * 1024,
+  });
+  if (res.status !== 0) return null;
+  const entries = [];
+  for (const line of res.stdout.split(/\r?\n/)) {
+    if (!line) continue;
+    const tab = line.indexOf("\t");
+    if (tab < 0) continue;
+    const rel = line.slice(tab + 1);
+    if (!isExperienceTriggerPath(rel)) continue;
+    const blobHash = line.slice(0, tab).split(/\s+/)[1];
+    entries.push(`${blobHash} ${rel}`);
+  }
+  entries.sort();
+  return createHash("sha256").update(entries.join("\n")).digest("hex");
+}
+
+function computeWorktreeFingerprint(root) {
+  const res = spawnHiddenSync("git", ["-c", "core.quotepath=false", "--no-pager", "ls-files", "--cached", "--others", "--exclude-standard"], {
+    cwd: root,
+    encoding: "utf8",
+    maxBuffer: 32 * 1024 * 1024,
+  });
+  if (res.status !== 0) return null;
+  const files = [...new Set(res.stdout.split(/\r?\n/).filter(Boolean))]
+    .filter(rel => isExperienceTriggerPath(rel) && fs.existsSync(path.join(root, rel)))
+    .sort();
+  if (!files.length) return createHash("sha256").update("").digest("hex");
+  const hashRes = spawnHiddenSync("git", ["-c", "core.quotepath=false", "--no-pager", "hash-object", "--stdin-paths"], {
+    cwd: root,
+    input: `${files.join("\n")}\n`,
+    encoding: "utf8",
+    maxBuffer: 32 * 1024 * 1024,
+  });
+  if (hashRes.status !== 0) return null;
+  const hashes = hashRes.stdout.split(/\r?\n/).filter(Boolean);
+  if (hashes.length !== files.length) return null;
+  const entries = files.map((rel, i) => `${hashes[i]} ${rel}`).sort();
+  return createHash("sha256").update(entries.join("\n")).digest("hex");
+}
+
+function readPassFingerprints(root) {
+  const file = path.join(root, "temp", "experience", "pass-fingerprints.json");
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+    return Array.isArray(parsed?.hashes) ? parsed.hashes : [];
+  } catch {
+    return [];
+  }
+}
+
+function recordPassFingerprint(root, hash) {
+  if (!hash) return;
+  const dir = path.join(root, "temp", "experience");
+  fs.mkdirSync(dir, { recursive: true });
+  const prev = readPassFingerprints(root).filter(h => h !== hash);
+  prev.unshift(hash);
+  fs.writeFileSync(path.join(dir, "pass-fingerprints.json"), JSON.stringify({ updatedAt: new Date().toISOString(), hashes: prev.slice(0, 16) }, null, 2));
+}
+
+function checkLimitsRatchet({ currentLimits, limitsBasePath, root }) {
+  let baseObj = null;
+  if (limitsBasePath) {
+    baseObj = JSON.parse(fs.readFileSync(path.resolve(limitsBasePath), "utf8"));
+  } else {
+    const res = spawnHiddenSync("git", ["--no-pager", "show", "HEAD:scripts/experience/limits.json"], {
+      cwd: root,
+      encoding: "utf8",
+    });
+    if (res.status === 0 && res.stdout.trim()) {
+      baseObj = JSON.parse(res.stdout);
+    }
+  }
+  if (!baseObj) return [];
+  const errors = [];
+  for (const [k, baseVal] of Object.entries(baseObj.limits || {})) {
+    const curVal = currentLimits.limits?.[k];
+    if (curVal === undefined) {
+      errors.push(`limits.json 删掉了上限项 ${k}（放宽上限要用户同意）`);
+    } else if (typeof baseVal === "number" && (typeof curVal !== "number" || !Number.isFinite(curVal) || curVal > baseVal)) {
+      errors.push(`limits.json 放宽或破坏了 ${k}：${baseVal} → ${curVal}（放宽上限要用户同意）`);
+    }
+  }
+  const baseAllowed = baseObj.allowedFailures || {};
+  for (const k of Object.keys(currentLimits.allowedFailures || {})) {
+    if (!Object.prototype.hasOwnProperty.call(baseAllowed, k)) {
+      errors.push(`limits.json 新增了允许暂时不通过项 ${k}（放宽上限要用户同意）`);
+    }
+  }
+  return errors;
+}
+
+function buildWorkspaceAsync(targetRoot) {
+  return new Promise((resolve, reject) => {
+    const scriptPath = path.join(targetRoot, "apps", "elves-workspace", "scripts", "build-workspace.mjs");
+    const child = spawnHidden(process.execPath, [scriptPath], {
+      cwd: path.join(targetRoot, "apps", "elves-workspace"),
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let output = "";
+    child.stdout.on("data", c => {
+      output += c.toString("utf8");
+    });
+    child.stderr.on("data", c => {
+      output += c.toString("utf8");
+    });
+    child.on("error", err => reject(err));
+    child.on("close", code => {
+      if (code === 0) resolve(output);
+      else reject(new Error(`工作区构建失败（exit=${code}）：\n${output.slice(-800)}`));
+    });
+  });
+}
+
+/** 将单个任务抛出的异常转换为对应的“没测到”结果，绝不中断其余检查项。 */
+function exceptionToUnmeasured(expectedItems, err) {
+  const msg = String(err?.message || err || "未知异常")
+    .split(/\r?\n/)[0]
+    .slice(0, 240);
+  return expectedItems.map(item =>
+    makeCheckResult({
+      id: item.id,
+      target: item.target,
+      device: item.device,
+      unmeasuredReasons: [`执行异常：${msg}`],
+      rerunCmd: item.rerunCmd,
+    }),
+  );
+}
+
+async function runPool(tasks, concurrency) {
+  const results = [];
+  const queue = [...tasks];
+  const worker = async () => {
+    while (queue.length > 0) {
+      const task = queue.shift();
+      try {
+        const out = await task.run();
+        results.push(...out);
+      } catch (err) {
+        results.push(...exceptionToUnmeasured(task.expectedItems, err));
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(1, tasks.length)) }, worker));
+  return results;
+}
+
+function buildBrowserTasks({ assetRoot, fixturesDir, limits, only, staged }) {
+  const tasks = [];
+  const devices = ["电脑", "手机"];
+  const plainFixtures = ["agy-plain", "claude-plain", "codex-plain"];
+  const stepsFixtures = ["agy-steps", "claude-steps", "codex-steps"];
+
+  const want = id => matchOnly(only, id);
+
+  if (["E1", "E2a", "E3", "E11"].some(want)) {
+    for (const fixtureName of plainFixtures) {
+      for (const device of devices) {
+        const wantIds = new Set();
+        const expectedItems = [];
+        if (want("E1") && !(staged && device === "手机" && fixtureName !== "agy-plain")) {
+          wantIds.add("E1");
+          expectedItems.push({ id: "E1_PACE", target: fixtureName, device, rerunCmd: "npm run experience:check -- --only E1" });
+        }
+        if (want("E2a") && !(staged && device === "手机")) {
+          wantIds.add("E2a");
+          expectedItems.push({ id: "E2a", target: fixtureName, device, rerunCmd: "npm run experience:check -- --only E2a" });
+        }
+        if (want("E3") && !(staged && device === "手机")) {
+          wantIds.add("E3");
+          expectedItems.push({ id: "E3", target: fixtureName, device, rerunCmd: "npm run experience:check -- --only E3" });
+        }
+        if (want("E11") && device === "电脑") {
+          wantIds.add("E11");
+          expectedItems.push({ id: "E11", target: fixtureName, device, rerunCmd: "npm run experience:check -- --only E11" });
+        }
+        if (wantIds.size === 0) continue;
+        tasks.push({
+          weight: 95,
+          expectedItems,
+          run: () => runPlainBundle({ fixtureName, device, assetRoot, fixturesDir, limits, wantIds }),
+        });
+      }
+    }
+    if (want("E1")) {
+      for (const fixtureName of [...plainFixtures, "agy-steps"]) {
+        for (const device of devices) {
+          if (staged && device === "手机" && !fixtureName.startsWith("agy-")) continue;
+          if (fixtureName === "agy-steps") {
+            tasks.push({
+              weight: 98,
+              expectedItems: [{ id: "E1_PACE", target: fixtureName, device, rerunCmd: "npm run experience:check -- --only E1" }],
+              run: () => runPlainBundle({ fixtureName, device, assetRoot, fixturesDir, limits, wantIds: new Set(["E1"]) }),
+            });
+          }
+          tasks.push({
+            weight: 90,
+            expectedItems: [{ id: "E1_LAG", target: fixtureName, device, rerunCmd: "npm run experience:check -- --only E1" }],
+            run: () => runPlainLagE1({ fixtureName, device, assetRoot, fixturesDir, limits }),
+          });
+        }
+      }
+    }
+    if (want("E2a")) {
+      for (const device of staged ? ["电脑"] : devices) {
+        tasks.push({
+          weight: 65,
+          expectedItems: [{ id: "E2a", target: "agy-plain-no-thought", device, rerunCmd: "npm run experience:check -- --only E2a" }],
+          run: () => runAgyNoThoughtE2a({ device, assetRoot, fixturesDir, limits }),
+        });
+      }
+    }
+  }
+
+  for (const variant of ["E2b①", "E2b②", "E2b③"]) {
+    if (!want(variant)) continue;
+    const fixtures = variant === "E2b③" ? ["agy-steps"] : stepsFixtures;
+    for (const fixtureName of fixtures) {
+      for (const device of devices) {
+        if (staged && device === "手机" && fixtureName !== "agy-steps") continue;
+        tasks.push({
+          weight: variant === "E2b②" ? 88 : 75,
+          expectedItems: [{ id: variant, target: fixtureName, device, rerunCmd: "npm run experience:check -- --only E2b" }],
+          run: () => runE2b({ variant, fixtureName, device, assetRoot, fixturesDir, limits }),
+        });
+      }
+    }
+  }
+
+  if (want("E4a")) {
+    tasks.push({
+      weight: 68,
+      expectedItems: [{ id: "E4a", target: "antigravity", device: "电脑", rerunCmd: "npm run experience:check -- --only E4a" }],
+      run: () => runE4a({ assetRoot, fixturesDir, limits }),
+    });
+  }
+  if (want("E4b")) {
+    tasks.push({
+      weight: 82,
+      expectedItems: [{ id: "E4b", target: "antigravity", device: "电脑", rerunCmd: "npm run experience:check -- --only E4b" }],
+      run: () => runE4b({ assetRoot, fixturesDir, limits }),
+    });
+  }
+  if (want("E5")) {
+    for (const device of devices) {
+      tasks.push({
+        weight: 78,
+        expectedItems: [{ id: "E5", target: "antigravity", device, rerunCmd: "npm run experience:check -- --only E5" }],
+        run: () => runE5({ device, assetRoot, fixturesDir, limits }),
+      });
+    }
+  }
+  if (want("E6")) {
+    tasks.push({
+      weight: 60,
+      expectedItems: [{ id: "E6", target: "antigravity", device: "电脑", rerunCmd: "npm run experience:check -- --only E6" }],
+      run: () => runE6({ assetRoot, fixturesDir, limits }),
+    });
+  }
+  if (want("E7")) {
+    tasks.push({
+      weight: 62,
+      expectedItems: [{ id: "E7", target: "desktop", device: "电脑", rerunCmd: "npm run experience:check -- --only E7" }],
+      run: () => runE7({ assetRoot, limits }),
+    });
+  }
+  if (want("E8")) {
+    tasks.push({
+      weight: 74,
+      expectedItems: [{ id: "E8", target: "desktop", device: "电脑", rerunCmd: "npm run experience:check -- --only E8" }],
+      run: () => runE8({ assetRoot, limits }),
+    });
+  }
+  if (want("E9")) {
+    tasks.push({
+      weight: 58,
+      expectedItems: [{ id: "E9", target: "desktop", device: "电脑", rerunCmd: "npm run experience:check -- --only E9" }],
+      run: () => runE9({ assetRoot, limits }),
+    });
+  }
+  if (want("E10")) {
+    tasks.push({
+      weight: 72,
+      expectedItems: [{ id: "E10", target: "open-file-2000", device: "电脑", rerunCmd: "npm run experience:check -- --only E10" }],
+      run: () => runE10({ assetRoot, limits }),
+    });
+  }
+  if (want("E11")) {
+    tasks.push({
+      weight: 52,
+      expectedItems: [{ id: "E11", target: "typing-20", device: "电脑", rerunCmd: "npm run experience:check -- --only E11" }],
+      run: () => runE11Typing({ assetRoot, limits }),
+    });
+    tasks.push({
+      weight: 50,
+      expectedItems: [{ id: "E11", target: "cold-open", device: "电脑", rerunCmd: "npm run experience:check -- --only E11" }],
+      run: () => runE11ColdOpen({ assetRoot, limits }),
+    });
+  }
+  if (want("E12")) {
+    tasks.push({
+      weight: 86,
+      expectedItems: [{ id: "E12", target: "agy-list-60", device: "电脑", rerunCmd: "npm run experience:check -- --only E12" }],
+      run: () => runE12({ assetRoot, fixturesDir, limits }),
+    });
+  }
+  if (want("E13")) {
+    for (const fixtureName of plainFixtures) {
+      for (const device of staged ? ["电脑"] : devices) {
+        tasks.push({
+          weight: 70,
+          expectedItems: [{ id: "E13", target: fixtureName, device, rerunCmd: "npm run experience:check -- --only E13" }],
+          run: () => runE13({ fixtureName, device, assetRoot, fixturesDir, limits }),
+        });
+      }
+    }
+  }
+  if (want("E14")) {
+    for (const device of staged ? ["电脑"] : devices) {
+      tasks.push({
+        weight: 40,
+        expectedItems: [{ id: "E14", target: "dividers", device, rerunCmd: "npm run experience:check -- --only E14" }],
+        run: () => runE14({ device, assetRoot, limits }),
+      });
+    }
+  }
+
+  tasks.sort((a, b) => b.weight - a.weight);
+  return tasks;
+}
+
+function mergeE1Pair(pace, lag, limits) {
+  const target = pace?.target ?? lag?.target ?? "unknown";
+  const device = pace?.device ?? lag?.device ?? "电脑";
+  const reasons = [];
+  if (!pace) reasons.push("缺少 E1①② 出字节奏回放结果");
+  else if (pace.status === "unmeasured") reasons.push(...(pace.unmeasuredReasons || [pace.summary]));
+  if (!lag) reasons.push("缺少 E1③ 延迟回放结果");
+  else if (lag.status === "unmeasured") reasons.push(...(lag.unmeasuredReasons || [lag.summary]));
+
+  if (reasons.length > 0) {
+    return makeCheckResult({
+      id: "E1",
+      target,
+      device,
+      unmeasuredReasons: reasons,
+      rerunCmd: "npm run experience:check -- --only E1",
+    });
+  }
+
+  const ev = evaluateE1(pace.metrics, lag.metrics, limits);
+  const errs = (pace.errorsCount || 0) + (lag.errorsCount || 0);
+  return makeCheckResult({
+    id: "E1",
+    target,
+    device,
+    passed: ev.passed && errs === 0,
+    retryable: ev.unmeasuredReasons.length === 0,
+    unmeasuredReasons: ev.unmeasuredReasons,
+    preconditions: ev.preconditions,
+    value: ev.value,
+    limit: ev.limit,
+    summary: errs > 0 ? `${ev.summary}；页面报错 ${errs}` : ev.summary,
+    rerunCmd: "npm run experience:check -- --only E1",
+  });
+}
+
+/** 暂存区导出模式：将暂存区文件导出至独立目录，在其中执行构建与体验检查，结束后无论成功/失败/异常均先删除导出目录再退出。 */
+function runStagedOuter(args) {
+  const root = REPO_ROOT;
+  const onlyE20 = args.only && args.only.size === 1 && args.only.has("E20");
+  const stagedHash = onlyE20 ? null : computeStagedFingerprint(root);
+
+  // 先核对暂存区里的 limits.json 是否放宽（即便指纹命中也不允许放宽上限）
+  const showLimits = spawnHiddenSync("git", ["--no-pager", "show", ":scripts/experience/limits.json"], {
+    cwd: root,
+    encoding: "utf8",
+  });
+  if (showLimits.status === 0 && showLimits.stdout.trim()) {
+    const stagedLimits = JSON.parse(showLimits.stdout);
+    const ratchetErrors = checkLimitsRatchet({ currentLimits: stagedLimits, limitsBasePath: args.limitsBase, root });
+    if (ratchetErrors.length > 0) {
+      for (const err of ratchetErrors) console.error(`[上限校验失败] ${err}`);
+      process.exit(1);
+    }
+  }
+
+  if (!onlyE20 && !args.only && !args.limitsBase && stagedHash && readPassFingerprints(root).includes(stagedHash)) {
+    console.log(`[放行] 暂存区内容与上次通过的会话体验检查一致（指纹 ${stagedHash.slice(0, 12)}），跳过重复运行。`);
+    process.exit(0);
+  }
+
+  const exportDir = path.join(root, "temp", `experience-staged-${process.pid}`);
+  fs.rmSync(exportDir, { recursive: true, force: true });
+  fs.mkdirSync(exportDir, { recursive: true });
+  const prefix = `temp/experience-staged-${process.pid}/`;
+
+  // R3 用户要求：不在 try 中直接 process.exit，先记下退出码，在 finally 删除导出目录后再退出。
+  let exitCode = 1;
+  try {
+    if (onlyE20) {
+      const listed = spawnHiddenSync("git", ["-c", "core.quotepath=false", "--no-pager", "ls-files", "--", "crates/elves-harness/src", "scripts/experience"], {
+        cwd: root,
+        encoding: "utf8",
+        maxBuffer: 16 * 1024 * 1024,
+      });
+      if (listed.status !== 0) throw new Error(`列出暂存文件失败：${listed.stderr}`);
+      const checkout = spawnHiddenSync("git", ["--no-pager", "checkout-index", "-f", `--prefix=${prefix}`, "--stdin"], {
+        cwd: root,
+        input: listed.stdout,
+        encoding: "utf8",
+      });
+      if (checkout.status !== 0) throw new Error(`导出暂存区失败：${checkout.stderr}`);
+    } else {
+      const checkout = spawnHiddenSync("git", ["--no-pager", "checkout-index", "-a", "-f", `--prefix=${prefix}`], {
+        cwd: root,
+        encoding: "utf8",
+      });
+      if (checkout.status !== 0) throw new Error(`导出暂存区失败：${checkout.stderr}`);
+    }
+
+    const exportedEntry = path.join(exportDir, "scripts", "experience", "check.mjs");
+    // 优先使用导出目录中的检查脚本；阶段 0 首次提交前 scripts/experience 尚未入库、仅暂存其他路径时回退当前脚本
+    const childEntry = fs.existsSync(exportedEntry) ? exportedEntry : path.join(root, "scripts", "experience", "check.mjs");
+    const childArgs = [childEntry, "--from-staged-export", exportDir, "--orig-root", root, "--jobs", String(args.jobs)];
+    if (args.only) childArgs.push("--only", [...args.only].join(","));
+    if (args.limitsBase) childArgs.push("--limits-base", path.resolve(args.limitsBase));
+    if (args.fixtures) childArgs.push("--fixtures", path.resolve(args.fixtures));
+
+    const runRes = spawnHiddenSync(process.execPath, childArgs, { cwd: root, stdio: "inherit" });
+    exitCode = runRes.status ?? 1;
+    if (exitCode === 0 && stagedHash && !args.only && !args.limitsBase) {
+      recordPassFingerprint(root, stagedHash);
+    }
+  } catch (err) {
+    console.error(err?.stack || err);
+    exitCode = err?.isEnvError ? 2 : 1;
+  } finally {
+    fs.rmSync(exportDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+  process.exit(exitCode);
+}
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2));
+  if (args.staged && !args.fromStagedExport) {
+    runStagedOuter(args);
+    return;
+  }
+
+  const startedAt = Date.now();
+  const isStagedChild = Boolean(args.fromStagedExport);
+  const workRoot = isStagedChild ? path.resolve(args.fromStagedExport) : REPO_ROOT;
+  const gitRoot = args.origRoot ? path.resolve(args.origRoot) : REPO_ROOT;
+  const workFixturesDir = path.join(workRoot, "scripts", "experience", "fixtures");
+  const fixturesDir = args.fixtures
+    ? path.resolve(args.fixtures)
+    : fs.existsSync(workFixturesDir)
+      ? workFixturesDir
+      : path.join(gitRoot, "scripts", "experience", "fixtures");
+  const workLimitsPath = path.join(workRoot, "scripts", "experience", "limits.json");
+  const limitsPath = fs.existsSync(workLimitsPath) ? workLimitsPath : path.join(gitRoot, "scripts", "experience", "limits.json");
+  const limitsConfig = JSON.parse(fs.readFileSync(limitsPath, "utf8"));
+
+  if (args.fps) {
+    const assetRoot = args.assets ? path.resolve(args.assets) : path.join(workRoot, "assets", "harness");
+    if (!fs.existsSync(path.join(assetRoot, "app", "workspace-islands.js"))) {
+      console.error(`[环境错误] 找不到工作区构建产物：${path.join(assetRoot, "app", "workspace-islands.js")}`);
+      process.exit(2);
+    }
+    const { runFpsSuite } = await import("./scenarios/fps.mjs");
+    await runFpsSuite({ assetRoot, fixturesDir, debug: args.debug, outRoot: gitRoot });
+    return;
+  }
+
+  const ratchetErrors = checkLimitsRatchet({ currentLimits: limitsConfig, limitsBasePath: args.limitsBase, root: gitRoot });
+  if (ratchetErrors.length > 0) {
+    for (const err of ratchetErrors) console.error(`[上限校验失败] ${err}`);
+    process.exit(1);
+  }
+
+  const assetRoot = args.assets ? path.resolve(args.assets) : path.join(workRoot, "assets", "harness");
+  const browserTasks = buildBrowserTasks({
+    assetRoot,
+    fixturesDir,
+    limits: limitsConfig.limits,
+    only: args.only,
+    staged: isStagedChild,
+  });
+
+  const needBuild = !args.assets && browserTasks.length > 0;
+  const needE15 = matchOnly(args.only, "E15");
+  const needE20 = matchOnly(args.only, "E20");
+
+  const allResults = [];
+
+  // 关键优化（阶段 0 第 4 节）：构建与 E15（~25s）并行执行，压缩总耗时至 120 秒以内
+  const buildPromise = needBuild ? buildWorkspaceAsync(workRoot) : Promise.resolve();
+  if (needE20) {
+    try {
+      allResults.push(...runPushContractCheck({ root: workRoot, gitRoot, fixturesDir }));
+    } catch (err) {
+      allResults.push(
+        ...exceptionToUnmeasured(
+          ["claude", "antigravity", "codex"].map(t => ({ id: "E20", target: t, device: "静态", rerunCmd: "npm run experience:check -- --only E20" })),
+          err,
+        ),
+      );
+    }
+  }
+  if (needE15) {
+    try {
+      allResults.push(...runE15({ root: workRoot, gitRoot, limits: limitsConfig.limits }));
+    } catch (err) {
+      allResults.push(
+        ...exceptionToUnmeasured(
+          ["compiler-bailouts", "scroll-time-windows", "transcript-scroll-writes", "whole-session-subscribes"].map(t => ({
+            id: "E15",
+            target: t,
+            device: "静态",
+            rerunCmd: "npm run experience:check -- --only E15",
+          })),
+          err,
+        ),
+      );
+    }
+  }
+  await buildPromise;
+
+  const allowed = limitsConfig.allowedFailures || {};
+  if (browserTasks.length > 0) {
+    if (!fs.existsSync(path.join(assetRoot, "app", "workspace-islands.js"))) {
+      console.error(`[环境错误] 找不到构建产物：${path.join(assetRoot, "app", "workspace-islands.js")}`);
+      process.exit(2);
+    }
+    const rawResults = await runPool(browserTasks, args.jobs);
+    const paceMap = new Map();
+    const lagMap = new Map();
+    const mergedResults = [];
+    for (const r of rawResults) {
+      if (r.id === "E1_PACE") paceMap.set(`${r.target}|${r.device}`, r);
+      else if (r.id === "E1_LAG") lagMap.set(`${r.target}|${r.device}`, r);
+      else mergedResults.push(r);
+    }
+    const e1Keys = new Set([...paceMap.keys(), ...lagMap.keys()]);
+    for (const k of e1Keys) {
+      mergedResults.push(mergeE1Pair(paceMap.get(k) ?? null, lagMap.get(k) ?? null, limitsConfig.limits));
+    }
+
+    for (const r of mergedResults) {
+      const key = `${r.id}/${r.target}/${r.device}`;
+      // 仅对正常测到但未通过的可重跑项（E1 / E3 上色延迟）允许首轮失败后重跑一次；“没测到”不重跑
+      if (r.status === "failed" && r.retryable && !allowed[key] && (r.id === "E1" || r.id === "E3")) {
+        if (r.id === "E1") {
+          try {
+            const [pOut, lOut] = await Promise.all([
+              runPlainBundle({ fixtureName: r.target, device: r.device, assetRoot, fixturesDir, limits: limitsConfig.limits, wantIds: new Set(["E1"]) }),
+              runPlainLagE1({ fixtureName: r.target, device: r.device, assetRoot, fixturesDir, limits: limitsConfig.limits }),
+            ]);
+            const retried = mergeE1Pair(pOut[0] ?? null, lOut[0] ?? null, limitsConfig.limits);
+            retried.retried = true;
+            allResults.push(retried);
+          } catch (err) {
+            allResults.push(...exceptionToUnmeasured([{ id: "E1", target: r.target, device: r.device, rerunCmd: r.rerunCmd }], err));
+          }
+          continue;
+        }
+        try {
+          const retryOut = await runPlainBundle({
+            fixtureName: r.target,
+            device: r.device,
+            assetRoot,
+            fixturesDir,
+            limits: limitsConfig.limits,
+            wantIds: new Set(["E3"]),
+          });
+          const retryItem = retryOut.find(x => x.id === "E3");
+          if (retryItem) {
+            retryItem.retried = true;
+            allResults.push(retryItem);
+            continue;
+          }
+        } catch (err) {
+          allResults.push(...exceptionToUnmeasured([{ id: "E3", target: r.target, device: r.device, rerunCmd: r.rerunCmd }], err));
+          continue;
+        }
+      }
+      allResults.push(r);
+    }
+  }
+
+  if (allResults.length === 0) {
+    console.error("[参数错误] 未命中任何检查项（共检查 0 项），请核对 --only 参数。");
+    process.exit(2);
+  }
+
+  let hardFails = 0;
+  let staleAllowed = 0;
+  let unmeasuredCount = 0;
+  allResults.sort((a, b) => `${a.id}|${a.target}|${a.device}`.localeCompare(`${b.id}|${b.target}|${b.device}`));
+
+  for (const r of allResults) {
+    const key = `${r.id}/${r.target}/${r.device}`;
+    const allowStage = allowed[key];
+    const isUnmeasured = r.status === "unmeasured";
+    let statusText = r.passed ? "通过" : "不通过";
+    if (isUnmeasured) {
+      // R1 用户要求：“没测到”不受“允许暂时不通过”名单影响
+      statusText = "没测到";
+      unmeasuredCount += 1;
+    } else if (r.passed && allowStage) {
+      statusText = "已通过(需移出名单)";
+      staleAllowed += 1;
+    } else if (!r.passed && allowStage) {
+      statusText = `不通过（允许暂时不通过：${allowStage}）`;
+    } else if (!r.passed) {
+      hardFails += 1;
+    }
+    const retryNote = r.retried ? " [重跑 1 次]" : "";
+    console.log(`${r.id.padEnd(6)} ${r.target.padEnd(24)} ${r.device.padEnd(4)} ${statusText}  ${r.summary}${retryNote}`);
+    if (isUnmeasured || !r.passed) {
+      if (r.details?.length) {
+        for (const d of r.details.slice(0, 12)) console.log(`      变化：${d}`);
+      }
+      console.log(`      重跑：${r.rerunCmd}`);
+    }
+  }
+
+  const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
+  const outDir = path.join(gitRoot, "temp", "experience");
+  fs.mkdirSync(outDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(outDir, "last.json"),
+    JSON.stringify({ generatedAt: new Date().toISOString(), elapsedSec: Number(elapsedSec), results: allResults }, null, 2),
+  );
+
+  // R1 退出码约定：有硬失败或过期允许项返回 1；仅存在“没测到”返回 2；全部合格返回 0
+  const exitCode = hardFails > 0 || staleAllowed > 0 ? 1 : unmeasuredCount > 0 ? 2 : 0;
+  // 只有完整运行（无 --only / --assets / --fps / --limits-base）全部合格时才记录工作目录指纹
+  if (exitCode === 0 && !isStagedChild && !args.only && !args.assets && !args.limitsBase) {
+    recordPassFingerprint(gitRoot, computeWorktreeFingerprint(gitRoot));
+  }
+
+  console.log(`\n共检查 ${allResults.length} 项：硬失败 ${hardFails}，没测到 ${unmeasuredCount}，过期允许项 ${staleAllowed}，用时 ${elapsedSec} 秒。`);
+  process.exit(exitCode);
+}
+
+main().catch(err => {
+  console.error(err?.stack || err);
+  process.exit(err?.isEnvError ? 2 : 1);
+});
